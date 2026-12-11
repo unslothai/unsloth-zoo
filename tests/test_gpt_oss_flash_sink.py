@@ -853,6 +853,11 @@ class _PeerMask:
         self.device = torch.device("cuda", index)
         self.streams, self.copies = streams, []
 
+        self.contiguous = True
+
+    def is_contiguous(self):
+        return self.contiguous
+
     def to(self, device):
         self.copies.append(self.streams[self.device.index])
         return types.SimpleNamespace(device = device)
@@ -878,6 +883,8 @@ def test_peer_cuda_mask_capture_copies_off_the_default_stream(monkeypatch):
     monkeypatch.setattr(torch.cuda, "Stream", lambda device = None: "side")
     monkeypatch.setattr(torch.cuda, "stream", use)
     monkeypatch.setattr(asink, "_PEER_COPY_STREAMS", {})
+    peer_access = {(0, 1)}
+    monkeypatch.setattr(torch.cuda, "can_device_access_peer", lambda d, p: (d, p) in peer_access)
     peer = _PeerMask(1, streams)
     assert check(peer, torch.device("cuda", 0)) is peer and peer.copies == []
     cuda.capturing = {0}
@@ -886,6 +893,31 @@ def test_peer_cuda_mask_capture_copies_off_the_default_stream(monkeypatch):
     streams[1] = "user"
     check(peer, torch.device("cuda", 0))
     assert peer.copies == ["side", "user"] and cuda.current == 0
+
+
+def test_peer_mask_capture_refuses_copies_it_cannot_hold(monkeypatch):
+    # Inside a capture a peer mask must be one device-to-device memcpy. Without peer access the copy is staged
+    # through the host; a strided mask is first made contiguous on the source GPU before its stream joins the
+    # capture, so the replay would copy a stale temporary. Both are refused with the fix, not copied.
+    asink = _flex_modules_on_cpu(monkeypatch)
+    check = asink._mask_for_capture
+    cuda = _FakeCudaDevices(monkeypatch, current = 0)
+    streams = {1: "user"}
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda d = None: (d.index, streams[d.index]))
+    monkeypatch.setattr(torch.cuda, "default_stream", lambda d = None: (d.index, "default"))
+    peer_access = {(0, 1)}
+    monkeypatch.setattr(torch.cuda, "can_device_access_peer", lambda d, p: (d, p) in peer_access)
+    peer = _PeerMask(1, streams)
+    peer.contiguous = False
+    check(peer, torch.device("cuda", 0))   # not capturing: unchanged, the eager copy handles strides
+    cuda.capturing = {0}
+    with pytest.raises(RuntimeError, match = "move the mask to cuda:0"):
+        check(peer, torch.device("cuda", 0))
+    peer.contiguous = True
+    peer_access.clear()
+    with pytest.raises(RuntimeError, match = "move the mask to cuda:0"):
+        check(peer, torch.device("cuda", 0))
+    assert peer.copies == []
 
 
 def _pinning_build(monkeypatch):
@@ -918,6 +950,63 @@ def test_captured_block_mask_outlives_cache_eviction(monkeypatch):
     assert sum(m is captured for m in pinned) == 1 and all(m is not other for m in pinned)
 
 
+class _FakeGraph:
+    """Stands in for the CUDAGraph being captured (weak referenceable, like torch.cuda.CUDAGraph)."""
+
+
+class _FakeMask:
+    pass
+
+
+def test_cold_capture_masks_are_shared_in_the_capture_and_die_with_its_graph(monkeypatch):
+    # A capture that misses the cache builds the mask inside the graph: one per key for that graph, not one per call,
+    # and freed with the graph, so repeated cold captures do not accumulate masks.
+    import gc
+    import weakref
+    build, utils, pins = _pinning_build(monkeypatch)
+    builds = [0]
+
+    def builder(*a, **k):
+        builds[0] += 1
+        return _FakeMask()
+
+    monkeypatch.setitem(build.__globals__, "compiled_create_block_mask", builder)
+    built = build.__globals__["_CAPTURE_BUILT_BLOCK_MASKS"]
+    dev = torch.device("cuda", 0)
+    cuda = _FakeCudaDevices(monkeypatch)
+    alive = []
+    for cycle in range(20):
+        utils.clear_block_mask_cache()
+        graph = _FakeGraph()
+        monkeypatch.setitem(build.__globals__, "_capturing_graph", lambda: graph)
+        cuda.capturing = {0}
+        masks = [build(utils.causal_mask, None, None, 256, 256, device = dev) for _ in range(4)]
+        cuda.capturing = set()
+        assert all(m is masks[0] for m in masks) and builds[0] == cycle + 1
+        alive.append(weakref.ref(masks[0]))
+        del masks, graph
+        gc.collect()
+    assert len(built) == 0 and all(r() is None for r in alive) and len(_pinned(pins)) == 0
+
+
+def test_cold_capture_without_a_graph_handle_keeps_nothing(monkeypatch):
+    # torch without CUDAGraph.get_currently_capturing_graph: each call builds its own mask, a graph temporary that
+    # nothing outside the caller keeps alive.
+    import gc
+    import weakref
+    build, utils, pins = _pinning_build(monkeypatch)
+    monkeypatch.setitem(build.__globals__, "compiled_create_block_mask", lambda *a, **k: _FakeMask())
+    monkeypatch.setitem(build.__globals__, "_capturing_graph", None)
+    dev = torch.device("cuda", 0)
+    _FakeCudaDevices(monkeypatch, capturing = {0})
+    first = build(utils.causal_mask, None, None, 256, 256, device = dev)
+    assert build(utils.causal_mask, None, None, 256, 256, device = dev) is not first
+    ref = weakref.ref(first)
+    del first
+    gc.collect()
+    assert ref() is None and len(_pinned(pins)) == 0
+
+
 def test_mask_built_inside_a_capture_is_never_handed_out(monkeypatch):
     build, utils, pins = _pinning_build(monkeypatch)
     built = build.__globals__["_CAPTURE_BUILT_BLOCK_MASKS"]
@@ -927,8 +1016,10 @@ def test_mask_built_inside_a_capture_is_never_handed_out(monkeypatch):
     build(utils.causal_mask, None, None, *A, device = dev)
     build(utils.causal_mask, None, None, *B, device = dev)
     cuda.capturing = {0}
+    graph = _FakeGraph()
+    monkeypatch.setitem(build.__globals__, "_capturing_graph", lambda: graph)
     recorded = build(utils.causal_mask, None, None, *A, device = dev)
-    assert any(m is recorded for m in built)
+    assert any(m is recorded for m in built[graph].values())
     assert all(m is not recorded for m in _pinned(pins))
     assert all(m is not recorded for m in utils._BLOCK_MASK_CACHE.values())
     cuda.capturing = set()
@@ -1009,17 +1100,34 @@ def test_recaptured_shape_reuses_its_pinned_mask(monkeypatch):
     assert len(_pinned(pins)) == 0
 
 
-def test_mask_reuse_off_stays_in_the_compiled_graph(monkeypatch):
+def test_mask_reuse_off_breaks_the_compiled_graph_no_more_than_reuse_on(monkeypatch):
+    # The real builder cannot be traced: create_block_mask(_compile = True) warns, and Dynamo breaks on the warning.
+    # With reuse off it must sit behind the same disabled lookup as reuse on, not be traced into.
+    import warnings
+    from torch._dynamo.utils import counters
     build, utils, pins = _pinning_build(monkeypatch)
-    monkeypatch.setitem(build.__globals__, "compiled_create_block_mask", lambda *a, **k: None)
-    monkeypatch.setenv("UNSLOTH_FLEX_MASK_REUSE", "0")
+
+    def builder(*a, **k):
+        warnings.warn("_compile flag on create_block_mask is deprecated", DeprecationWarning)
+        return None
+
+    monkeypatch.setitem(build.__globals__, "compiled_create_block_mask", builder)
+    _FakeCudaDevices(monkeypatch)
 
     def step(x):
         mask = build(utils.causal_mask, None, None, 128, 128, device = torch.device("cuda", 0))
         return x + 1 if mask is None else x
 
-    torch._dynamo.reset()
-    assert torch.compile(step, backend = "eager", fullgraph = True)(torch.zeros(2)).tolist() == [1.0, 1.0]
+    graphs = {}
+    for reuse in ("1", "0"):
+        monkeypatch.setenv("UNSLOTH_FLEX_MASK_REUSE", reuse)
+        torch._dynamo.reset()
+        counters.clear()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            assert torch.compile(step, backend = "eager")(torch.zeros(2)).tolist() == [1.0, 1.0]
+        graphs[reuse] = counters["stats"]["unique_graphs"]
+    assert graphs["0"] == graphs["1"], graphs
 
 
 def _fake_sdpa_gate(monkeypatch, flash_on = {1}):
@@ -1126,43 +1234,51 @@ def test_mask_built_inside_a_real_capture_is_not_read_before_replay():
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason = "needs 2 GPUs")
+@pytest.mark.parametrize("layout", ["contiguous", "strided"])
 @pytest.mark.parametrize("source_stream", ["default", "side"])
 @pytest.mark.parametrize("training", [True, False])
-def test_peer_mask_capture_on_a_real_second_gpu(source_stream, training):
+def test_peer_mask_capture_on_a_real_second_gpu(layout, source_stream, training):
     # Regression: a source GPU on its legacy default stream once broke the capture (cudaErrorStreamCaptureImplicit).
+    # Without peer access, or with a strided mask, the capture refuses the mask with the fix instead.
     if not _flex_ok():
         pytest.skip("needs FlexAttention")
     import contextlib, types
     from unsloth_zoo.flex_attention import flex_attention_with_sink
     d0, d1 = torch.device("cuda", 0), torch.device("cuda", 1)
     B, S, H, D = 2, 256, 4, 64
-    q, k, v = (torch.randn(B, H, S, D, device = d1, dtype = torch.float16) for _ in range(3))
+    qkv = [torch.randn(B, H, S, D, device = d1, dtype = torch.float16) for _ in range(3)]
+    q, k, v = (t.clone() for t in qkv)   # the graph's inputs; the generation branch pads them in place
     attn = types.SimpleNamespace(sinks = torch.zeros(H, device = d1, dtype = torch.float32), training = training,
                                  num_key_value_groups = 1, scaling = D ** -0.5, sliding_window = None)
-    mask = torch.ones(B, S, dtype = torch.long, device = d0)
+    mask = torch.ones(B, 2 * S, dtype = torch.long, device = d0)[:, ::2] if layout == "strided" else \
+        torch.ones(B, S, dtype = torch.long, device = d0)
     mask[1, :40] = 0
 
-    def step():
+    def step(q, k, v):
         with torch.no_grad():
             return flex_attention_with_sink(attn, q, k, v, attention_mask = mask)
 
+    refused = layout == "strided" or not torch.cuda.can_device_access_peer(1, 0)
     source = torch.cuda.stream(torch.cuda.Stream(device = d0)) if source_stream == "side" else contextlib.nullcontext()
     with torch.cuda.device(d1), source:
         side = torch.cuda.Stream(device = d1)
         side.wait_stream(torch.cuda.current_stream(d1))
         with torch.cuda.stream(side):
             for _ in range(2):
-                step()
+                step(q, k, v)
         torch.cuda.current_stream(d1).wait_stream(side)
         torch.cuda.synchronize(d0)
         torch.cuda.synchronize(d1)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream = side):
-            out = step()
+        with pytest.raises(RuntimeError, match = "move the mask to cuda:1") if refused else contextlib.nullcontext():
+            with torch.cuda.graph(graph, stream = side):
+                out = step(q, k, v)
+        if refused:
+            return
         mask[1, :40] = 1
         mask[1, :70] = 0
         torch.cuda.synchronize(d0)
-        want = step()
+        want = step(*(t.clone() for t in qkv))   # independent inputs: a stale padding index cannot match
         graph.replay()
         torch.cuda.synchronize(d0)
         torch.cuda.synchronize(d1)

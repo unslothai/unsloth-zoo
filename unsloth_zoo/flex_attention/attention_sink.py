@@ -175,16 +175,20 @@ def _mask_for_capture(attention_mask, device):
         capturing = torch.cuda.is_current_stream_capturing()
     if not capturing:
         return attention_mask
-    if attention_mask.device.type == "cpu":
-        # Pinned host copies also break capture: they synchronize the capture stream.
+    source = attention_mask.device
+    if source.type == "cuda" and source.index is None:
+        source = torch.device("cuda", torch.cuda.current_device())
+    # Captured, a peer copy must be one device-to-device memcpy. A host copy breaks capture (pinned ones synchronize
+    # the capture stream), and so does a peer copy without peer access (staged through the host). A strided mask is
+    # first made contiguous on the source GPU, before its stream joins the capture: the replay would copy that stale
+    # temporary.
+    if source.type == "cpu" or not attention_mask.is_contiguous() or \
+            not torch.cuda.can_device_access_peer(device.index, source.index):
         raise RuntimeError(
             f"Unsloth: attention_mask is on {attention_mask.device} but the query is on {device}. A CUDA graph "
             f"capture cannot copy it; move the mask to {device} before warm-up and capture."
         )
     # A copy on the legacy default stream invalidates the capture (cudaErrorStreamCaptureImplicit): use a side stream.
-    source = attention_mask.device
-    if source.index is None:
-        source = torch.device("cuda", torch.cuda.current_device())
     if torch.cuda.current_stream(source) != torch.cuda.default_stream(source):
         return attention_mask.to(device)
     stream = _PEER_COPY_STREAMS.get(source.index)
