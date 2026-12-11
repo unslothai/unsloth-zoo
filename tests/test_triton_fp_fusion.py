@@ -45,6 +45,12 @@ _NOT_LAUNCHES = {
     # looked up by name and the head metric functions keyed by metric.
     "cpu/ops.py": {"ACT2FN", "_HEAD_METRICS"},
 }
+# PEFT keeps each adapter's modules in ModuleDicts keyed by adapter name: `self.lora_B[adapter](hidden)` calls
+# an nn.Module, never a kernel, in whichever file rewrites a LoRA forward (zoo#3608's cpu/ops.py).
+_PEFT_ADAPTER_DICTS = {
+    "self.lora_A", "self.lora_B", "self.lora_dropout", "self.lora_embedding_A", "self.lora_embedding_B",
+    "self.lora_magnitude_vector",
+}
 # Launches that deliberately disable contraction to match an eager reference bit for bit.
 _DELIBERATE_FALSE = {
     "merged_rollout_exact.py:_exact_merge_kernel",
@@ -228,7 +234,7 @@ def _launch_sites():
                 continue
             if isinstance(node.func, ast.Subscript):
                 name = ast.get_source_segment(src, node.func.value)
-                if name in _NOT_LAUNCHES.get(rel, ()):
+                if name in _NOT_LAUNCHES.get(rel, ()) or name in _PEFT_ADAPTER_DICTS:
                     continue
                 # A Triton launch always passes its tensors: `ref[2]()` (a weakref read out of a tuple) is not one.
                 if not node.args and not node.keywords:
@@ -244,6 +250,19 @@ def _launch_sites():
             else:
                 continue
             yield rel, name, node, splats.get(id(node), [])
+
+
+def test_peft_adapter_calls_are_not_launches():
+    """The CPU LoRA forward calls its adapters through PEFT's ModuleDicts; the scan still covers that file."""
+    calls = [
+        (rel, ast.get_source_segment(src, node.func.value))
+        for rel, src, tree in _module_trees()
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Subscript)
+        and ast.get_source_segment(src, node.func.value) in _PEFT_ADAPTER_DICTS
+    ]
+    assert ("cpu/ops.py", "self.lora_B") in calls, calls
+    assert not [s for s in _launch_sites() if s[1] in _PEFT_ADAPTER_DICTS]
 
 
 def test_every_launch_states_fp_fusion():
