@@ -2616,7 +2616,6 @@ def _grouped_mm_runs_on(device):
 _GROUPED_MM_PROBE_COUNTS = (8, 0, 5, 19)
 _GROUPED_MM_TRAINING_PROBE_FAILURE = None
 _GROUPED_MM_LAST_REFUSAL = [None]
-# The home probe ran out of memory: no verdict yet, so select_moe_backend must not cache this call's fallback.
 _GROUPED_MM_SUPPORT_DEFERRED = [False]
 
 
@@ -2763,7 +2762,7 @@ def _resolve_transposed_view_verdict():
 
 @_assume_constant_result
 def _view_verdict_at_trace():
-    # Baked in once per trace. make_fx/export (fake or proxy tensors) and CUDA graph capture can't run the probe: they copy.
+    # Frozen per trace; fake/proxy tracing and CUDA graph capture can't probe, so they copy.
     try:
         modes = torch._C._TorchDispatchModeKey
         if any(torch._C._get_dispatch_mode(key) is not None for key in (modes.FAKE, modes.PROXY)): return False

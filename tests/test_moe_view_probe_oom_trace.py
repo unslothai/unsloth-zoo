@@ -51,7 +51,6 @@ def flaky(monkeypatch):
     real_view_probe = M._transposed_view_probe
 
     def view_probe(device):
-        # Counted here, not by grouped_mm calls: a trace may call the stand-in any number of times.
         state["view_probes"] += 1
         if state["view_oom"] > 0:
             state["view_oom"] -= 1
