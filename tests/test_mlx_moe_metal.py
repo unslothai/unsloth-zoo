@@ -2330,3 +2330,80 @@ def test_scoped_moe_ffn_rejects_a_restored_packed_projection(monkeypatch, bits):
         restored = restored or select()
         _equal(restored(x, x), restored.finish(x, x))
         assert next(iter(restored.graphs.values())) is not next(iter(plan.graphs.values()))
+
+
+@pytest.mark.parametrize("bits", [4, 5])
+@pytest.mark.parametrize("rows", [2, 3, 8])
+def test_short_rows_read_the_gate_up_pack_without_copying_bitwise_as_contiguous(bits, rows, monkeypatch):
+    from mlx_vlm.models import fast_ops
+    _skip_unless_gate_up_resolves(vlm_qwen)
+    switch = _model(vlm, dims = (512, 64), quantization = (bits, "affine", 64), bias = False)
+    x = (mx.random.normal((1, rows, 512)) * 0.5).astype(mx.bfloat16)
+    indices = mx.array([[[(r * 3 + k * 5) % 8 for k in range(4)] for r in range(rows)]], mx.int32)
+    upstream = getattr(fast_ops.exact_affine_switch_gate_up, "unsloth_upstream", fast_ops.exact_affine_switch_gate_up)
+    launches, build = [], fusion._strided_gate_up_kernel
+
+    def counted(*key):
+        kernel = build(*key)
+        return lambda **launch: launches.append(key) or kernel(**launch)
+
+    monkeypatch.setattr(fusion, "_strided_gate_up_kernel", counted)
+
+    def short_path(strided):
+        want = upstream(switch, x, indices)   # unwrapped: mlx-vlm's contiguous kernel
+        mx.eval(want)
+        launches.clear()
+        mx.synchronize()
+        mx.reset_peak_memory()
+        before = mx.get_active_memory()
+        got = fast_ops.exact_affine_switch_gate_up(switch, x, indices)
+        mx.eval(got)
+        assert bool(launches) == strided, "the short path read the wrong weights"
+        if strided:
+            assert mx.get_peak_memory() - before < switch.up_proj.weight.nbytes, "the strided kernel copied the experts"
+        for g, w in zip(got, want):
+            _identical(g, w)
+
+    with fused_moe_gate_up(switch):
+        short_path(True)
+    short_path(True)  # the projections keep the pack's views after the scope
+    switch.up_proj.biases[:] = 0   # new storage, here broadcast, under the same view object
+    short_path(False)
+    with fused_moe_gate_up(switch):
+        switch.up_proj.scales[:] = 0.01
+        short_path(False)
+    with fused_moe_gate_up(switch):
+        scales = switch.gate_proj.scales
+        scales[:] = mx.broadcast_to(scales[:, :1], scales.shape)   # contiguous within a row, not across rows
+        short_path(False)
+    with fused_moe_gate_up(switch):
+        switch.up_proj.weight = mx.contiguous(switch.up_proj.weight)
+        short_path(False)
+    with fused_moe_gate_up(switch):
+        switch.gate_proj = copy(switch.gate_proj)
+        short_path(True)   # the arrays are still the pack's views
+    with fused_moe_gate_up(switch):
+        pass
+    pack = fusion._MOE_GATE_UP_PACKS[id(switch)]
+    kept, pack.gate = pack.gate, None   # midway through a close on another thread, views not yet cleared
+    short_path(False)
+    pack.gate = kept
+    short_path(True)
+    del switch.up_proj
+    assert fast_ops.exact_affine_switch_gate_up(switch, x, indices) is None
+
+
+def test_clearing_the_gate_up_kernel_cache_clears_the_strided_variants():
+    from mlx_vlm.models import fast_ops
+    _skip_unless_gate_up_resolves(vlm_qwen)
+    switch = _model(vlm, dims = (512, 64), quantization = (4, "affine", 64), bias = False)
+    with fused_moe_gate_up(switch):
+        pass
+    builder = fast_ops._affine_switch_gate_up_kernel
+    key = (4, mx.bfloat16, 2, 512, 64, 4, 64)
+    fusion._strided_gate_up_kernel(*key)
+    builder.unsloth_upstream(*key)
+    assert builder.__module__ == fast_ops.__name__   # the loader clears the caches it finds in fast_ops by module
+    builder.cache_clear()
+    assert fusion._strided_gate_up_kernel.cache_info().currsize == 0
+    assert builder.unsloth_upstream.cache_info().currsize == 0

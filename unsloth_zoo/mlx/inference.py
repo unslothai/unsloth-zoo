@@ -21,6 +21,7 @@ Qwen exact speculative verify blocks, wide-head decode and Gemma 4 verify-block 
 QSA indexer blocks kept across cache trims, dilated depthwise convolutions, and SSD-backed PLE row reads."""
 
 import ast
+import contextvars
 import functools
 import copy
 import gc
@@ -523,6 +524,94 @@ class _PackedMoEGateUp:
         return mx.split(result, 2, axis = -1)
 
 
+# mlx-vlm's short-sequence gate/up kernel copied a pack's strided views whole per call; this variant reads each expert
+# at the stride of the array it is given.
+_STRIDED_GATE_UP_CONTRACT = {"mlx_vlm.models.fast_ops": {
+    "exact_affine_switch_gate_up": "0efec46de80b6c84", "_affine_switch_gate_up_kernel": None, "_affine_source": "501ec0eb4c013693"}}
+_STRIDED_GATE_UP_EDITS = tuple(edit for p in ("up", "gate") for edit in (
+    (f"(const device uint8_t*){p}_w +\n    expert * W_EXPERT_BYTES +", f"(const device uint8_t*){p}_w +\n    int64_t(expert) * {p}_w_strides[0] * 4 +"),
+    (f"{p}_scales + expert * S_EXPERT_SIZE +", f"{p}_scales + int64_t(expert) * {p}_scales_strides[0] +"),
+    (f"{p}_biases + expert * S_EXPERT_SIZE +", f"{p}_biases + int64_t(expert) * {p}_biases_strides[0] +"),
+))
+_STRIDED_GATE_UP = contextvars.ContextVar("unsloth_strided_gate_up", default = False)
+
+
+@functools.cache
+def _strided_gate_up_kernel(bits, dtype, length, k_size, n_size, top_k, group_size):
+    fast_ops = sys.modules["mlx_vlm.models.fast_ops"]
+    source = fast_ops._affine_source(fast_ops._AFFINE5_SWITCH_GATE_UP_SOURCE, bits)
+    for old, new in _STRIDED_GATE_UP_EDITS:
+        if source.count(old) != 1:
+            return None
+        source = source.replace(old, new)
+    return mx.fast.metal_kernel(
+        name = f"unsloth_strided_affine{bits}_switch_gate_up_{fast_ops._dtype_name(dtype)}_t{length}_k{k_size}_n{n_size}_e{top_k}_g{group_size}",
+        input_names = ["x", "indices", "up_w", "up_scales", "up_biases", "gate_w", "gate_scales", "gate_biases"],
+        output_names = ["up_y", "gate_y"], header = fast_ops._affine_exact_header(bits, group_size, 4, 2), source = source,
+        ensure_row_contiguous = False)
+
+
+def _holds_gate_up_views(switch):
+    """Whether every gate/up array is a view of the switch's pack with contiguous rows, as the strided kernel reads."""
+    pack = _MOE_GATE_UP_PACKS.get(id(switch))
+    if pack is None or pack.owner() is not switch:
+        return False
+    gate, views = pack.gate, dict(pack.views)   # a scope closing on another thread may clear these
+    views = {name: tuple(v() if isinstance(v, ref) else v for v in pair) for name, pair in views.items()}
+    if ((gate() if isinstance(gate, ref) else gate) is None or not views
+            or any(view is None for pair in views.values() for view in pair)):
+        return False
+    for name in _MOE_PROJECTION_FIELDS:
+        for projection, view in zip(("gate_proj", "up_proj"), views.get(name, (None, None))):
+            if getattr(getattr(switch, projection, None), name, None) is not view:
+                return False
+    # An in-place assignment can give a view broadcast or transposed storage under the same object. A memoryview of an
+    # evaluated array reads its strides without waiting on the GPU, as evaluating a fresh view would.
+    for pair in views.values():
+        for view in map(memoryview, pair):
+            if view.strides[-1] != view.itemsize or view.strides[-2] != view.shape[-1] * view.itemsize:
+                return False
+    return True
+
+
+def _strided_switch_gate_up(upstream, build, bindings):
+    def exact_affine_switch_gate_up(switch, x, indices):
+        token = _STRIDED_GATE_UP.set(_bindings_intact(bindings) and _holds_gate_up_views(switch))
+        try:
+            return upstream(switch, x, indices)
+        finally:
+            _STRIDED_GATE_UP.reset(token)
+
+    def _affine_switch_gate_up_kernel(*key):
+        kernel = _strided_gate_up_kernel(*key) if _STRIDED_GATE_UP.get() else None
+        return build(*key) if kernel is None else kernel
+
+    def cache_clear():  # loader._ensure_exact_verify_sums_promoted clears every fast_ops cache after rewriting the headers
+        build.cache_clear()
+        _strided_gate_up_kernel.cache_clear()
+
+    exact_affine_switch_gate_up.unsloth_upstream = upstream
+    _affine_switch_gate_up_kernel.unsloth_upstream = build
+    _affine_switch_gate_up_kernel.cache_clear = cache_clear
+    _affine_switch_gate_up_kernel.__module__ = build.__module__
+    return exact_affine_switch_gate_up, _affine_switch_gate_up_kernel
+
+
+def _install_strided_gate_up():
+    try:
+        fast_ops = importlib.import_module("mlx_vlm.models.fast_ops")  # mlx-vlm imports it only at the first short call
+    except ImportError:
+        return
+    if getattr(getattr(fast_ops, "exact_affine_switch_gate_up", None), "unsloth_upstream", None) is not None:
+        return
+    bindings = _resolved_bindings(_STRIDED_GATE_UP_CONTRACT, report = False)
+    if bindings is not None:
+        replaced = ("exact_affine_switch_gate_up", "_affine_switch_gate_up_kernel")
+        kept = [binding for binding in bindings if binding[1] not in replaced]
+        fast_ops.exact_affine_switch_gate_up, fast_ops._affine_switch_gate_up_kernel = _strided_switch_gate_up(
+            fast_ops.exact_affine_switch_gate_up, fast_ops._affine_switch_gate_up_kernel, kept)
+
+
 def _fused_moe_gate_up_class(original_class, projection_type, scatter_unsort, decode_block, bindings):
     key = (original_class, projection_type, scatter_unsort, decode_block)  # each class guards its own resolution
     if key not in _MOE_GATE_UP_CLASSES:
@@ -632,6 +721,7 @@ def fused_moe_gate_up(model, *, _modules = None):
                                 or not packed.reopen(module)):
                             packed = _PackedMoEGateUp(module)
                             packed.attach()
+                        _install_strided_gate_up()
                         _MOE_GATE_UP_PACKS[id(module)] = packed
                     packed.active_scopes += 1
                     restore.callback(_close_moe_gate_up, module, fused, packed)
