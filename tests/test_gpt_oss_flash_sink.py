@@ -959,6 +959,63 @@ def test_traced_caller_still_refuses_a_mask_the_capture_cannot_copy(monkeypatch)
         torch._dynamo.reset()
 
 
+def test_off_device_padding_mask_moves_only_its_indices(monkeypatch):
+    # Unequal query and key lengths read only each row's first valid index. Outside a capture argmax runs where the
+    # mask is and one index per row moves, as before the traced capture check; inside one the mask is copied first.
+    from unittest.mock import patch
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    asink = _flex_modules_on_cpu(monkeypatch)
+    if getattr(asink, "_PEER_MASK_TO_DEVICE", None) is None:
+        pytest.skip("torch.library.custom_op unavailable")
+    asink.compiled_create_block_mask = lambda mask_mod, bsz, *a, **k: mask_mod(*(torch.arange(bsz, device = k["device"]),) * 4)
+    asink.uncompiled_flex_attention = lambda q, k, v, *, block_mask, **kw: (q * block_mask[:, None, None, None], q[..., 0])
+    asink.flex_output_and_lse = lambda result: result
+    moved = []
+
+    def backend(gm, inputs):
+        for node in gm.graph.nodes:
+            val = node.meta.get("example_value", node.meta.get("val"))
+            ins = [a.meta.get("example_value") for a in node.all_input_nodes]
+            if isinstance(val, torch.Tensor) and val.device.type == "cuda" and \
+                    any(isinstance(t, torch.Tensor) and t.device.type == "cpu" for t in ins):
+                moved.append(tuple(val.shape))
+        return gm.forward
+
+    def step(q, k, mask, module):
+        return asink.flex_attention_with_sink(module, q, k, k, attention_mask = mask, compile = False)
+
+    with FakeTensorMode():
+        cuda = torch.device("cuda", 0)
+        q = torch.empty(2, 2, 256, 64, device = cuda)
+        k = torch.empty(2, 2, 384, 64, device = cuda)
+        mask = torch.ones(2, 384, dtype = torch.long)
+        module = types.SimpleNamespace(sinks = torch.zeros(2, device = cuda), training = True)
+        with patch.object(torch.cuda, "is_available", return_value = False):
+            torch._dynamo.reset()
+            try:
+                out = torch.compile(step, backend = backend, fullgraph = True)(q, k, mask, module)
+            finally:
+                torch._dynamo.reset()
+        assert out[0].device == cuda
+    assert moved == [(2,)], moved
+
+    # Run time: what the op (or the eager caller) copies, outside and inside a capture.
+    fake = _FakeCudaDevices(monkeypatch, current = 0)
+    copies = []
+    monkeypatch.setattr(torch.Tensor, "to", lambda self, *a, **k: copies.append((tuple(self.shape), a, k)) or
+                        (self.clone() if not (a and a[0] is torch.int64) else self.long()), raising = False)
+    mask = torch.ones(2, 384, dtype = torch.long)
+    mask[1, :100] = 0
+    got = asink._padding_start_on_device(mask, cuda)
+    assert got.tolist() == [0, 100]
+    assert [c[0] for c in copies if c[1] and isinstance(c[1][0], torch.device)] == [(2,)]
+    copies.clear()
+    fake.capturing = {0}
+    with pytest.raises(RuntimeError, match = "move the mask to cuda:0"):
+        asink._padding_start_on_device(mask, cuda)
+
+
 def _pinning_build(monkeypatch):
     asink = _flex_modules_on_cpu(monkeypatch)
     build = asink.reused_compiled_create_block_mask

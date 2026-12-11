@@ -230,6 +230,41 @@ def _mask_to_query_device(attention_mask, device):
     return _PEER_MASK_TO_DEVICE(attention_mask, device)
 
 
+def _padding_start_on_device(attention_mask: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """First valid index per row on `device`. Outside a capture argmax runs where the mask is and only the indices
+    move; inside one the mask is copied first (_mask_for_capture), as a source-side argmax would not be replayed."""
+    captured = _mask_for_capture(attention_mask, device)
+    if captured is not attention_mask:
+        return captured.to(torch.int64).argmax(1)
+    # int64 since argmax rejects bool masks (TRL PPO).
+    return attention_mask.to(torch.int64).argmax(1).to(device)
+
+
+def _register_padding_start_op():
+    try:
+        return torch.ops.unsloth_zoo.flex_peer_padding_start
+    except Exception:
+        pass
+    try:
+        op = torch.library.custom_op("unsloth_zoo::flex_peer_padding_start", mutates_args = ())(_padding_start_on_device)
+        op.register_fake(lambda attention_mask, device: attention_mask.new_empty(
+            attention_mask.shape[:1], dtype = torch.int64, device = device))
+        return torch.ops.unsloth_zoo.flex_peer_padding_start
+    except Exception:   # torch without torch.library.custom_op
+        return None
+
+
+_PEER_PADDING_START = _register_padding_start_op()
+
+
+def _padding_start_to_query_device(attention_mask, device):
+    if not torch.compiler.is_compiling():
+        return _padding_start_on_device(attention_mask, device)
+    if _PEER_PADDING_START is None:
+        return attention_mask.to(torch.int64).argmax(1).to(device)
+    return _PEER_PADDING_START(attention_mask, device)
+
+
 def flex_attention_with_sink(
     self_attn,
     query,
@@ -261,9 +296,9 @@ def flex_attention_with_sink(
             not is_training and (not has_flex_cache or qlen_Q != 1)
         ):
             assert attention_mask.dim() == 2, f"Unsloth: Attention_mask has dim = {attention_mask.dim()}"
-            if attention_mask.device != query.device:
-                attention_mask = _mask_to_query_device(attention_mask, query.device)
             if is_training and attention_mask.shape[-1] == qlen_KV == qlen_Q:
+                if attention_mask.device != query.device:
+                    attention_mask = _mask_to_query_device(attention_mask, query.device)
                 # Training reads the mask itself, not just its first valid index: right padding, gaps and empty rows
                 # are exact, and the mask stays a device input (CUDA graph replay sees a changed mask).
                 valid = attention_mask.to(device = query.device, dtype = torch.bool)
@@ -273,7 +308,11 @@ def flex_attention_with_sink(
                     generate_causal_mask_with_valid_tokens(valid)
             else:
                 # Left padding (generation); int64 since argmax rejects bool masks (TRL PPO).
-                padding_start_idx = attention_mask.to(torch.int64).argmax(1).to(query.device)
+                if attention_mask.device != query.device:
+                    # Off-device mask: argmax before the copy, so only one index per row moves.
+                    padding_start_idx = _padding_start_to_query_device(attention_mask, query.device)
+                else:
+                    padding_start_idx = attention_mask.to(torch.int64).argmax(1).to(query.device)
                 mask_mod = \
                     generate_sliding_window_mask_with_padding(sliding_window, padding_start_idx) \
                     if type(sliding_window) is int and sliding_window != 0 else \
