@@ -649,7 +649,14 @@ def _drop_reverse_fp8_conversions(model):
 
 def _resolve_dtype(dtype):
     if isinstance(dtype, str):
-        dtype = getattr(torch, dtype.replace("torch.", ""), None)
+        # torch's dtype names are lowercase, so "Float32" must not fall through to the default.
+        name = dtype.strip().replace("torch.", "").lower()
+        resolved = getattr(torch, name, None)
+        if not isinstance(resolved, torch.dtype):
+            raise ValueError(f"Unsloth: unknown dtype {dtype!r}. Use a torch dtype such as 'bfloat16' or 'float32'.")
+        dtype = resolved
+    elif dtype is not None and not isinstance(dtype, torch.dtype):
+        raise ValueError(f"Unsloth: unknown dtype {dtype!r}. Use a torch dtype such as 'bfloat16' or 'float32'.")
     if dtype is None:
         return torch.bfloat16 if cpu_bf16_supported() else torch.float32
     if dtype == torch.float16:
