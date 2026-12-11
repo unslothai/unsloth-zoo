@@ -636,8 +636,11 @@ def smart_resize(
     w_bar = max(factor, round_by_factor(width, factor))
     if h_bar * w_bar > max_pixels:
         beta = math.sqrt((height * width) / max_pixels)
-        h_bar = floor_by_factor(height / beta, factor)
-        w_bar = floor_by_factor(width / beta, factor)
+        h_bar = max(factor, floor_by_factor(height / beta, factor))
+        w_bar = max(factor, floor_by_factor(width / beta, factor))
+        # A side held at one factor leaves less room for the other.
+        h_bar = max(factor, min(h_bar, floor_by_factor(max_pixels / w_bar, factor)))
+        w_bar = max(factor, min(w_bar, floor_by_factor(max_pixels / h_bar, factor)))
     elif h_bar * w_bar < min_pixels:
         beta = math.sqrt(min_pixels / (height * width))
         h_bar = ceil_by_factor(height * beta, factor)
