@@ -49,6 +49,10 @@ def cpu_probe(monkeypatch):
     monkeypatch.setattr(M, "_TORCH_GROUPED_MM_AVAILABLE", True)
     monkeypatch.setattr(M, "_TRANSPOSED_VIEW_GROUPED_MM_SAFE", None)
     monkeypatch.setattr(M, "_TRANSPOSED_VIEW_SAFE_BY_KIND", {})
+    # Earlier GPU tests in the session anchor a real home card; start from an unprobed, mixed-host state.
+    monkeypatch.setattr(M, "_TORCH_GROUPED_MM_SUPPORTED", None)
+    monkeypatch.setattr(M, "_GROUPED_MM_HOME", None, raising = False)
+    monkeypatch.setattr(M, "_GROUPED_MM_HOMOGENEOUS", False, raising = False)
     monkeypatch.setattr(M, "_grouped_mm_survives_out_of_process", lambda device: True)
     monkeypatch.setattr(M, "_grouped_mm_home", lambda: torch.device("cpu"))
     monkeypatch.setattr(M, "_grouped_mm_probe_device", lambda: torch.device("cpu"))
