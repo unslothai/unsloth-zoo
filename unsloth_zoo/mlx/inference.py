@@ -10769,7 +10769,7 @@ _VERIFY_GDN_PATHSUM_FOLD_SOURCE = _gdn_pathsum_source(_VERIFY_GDN_TREE_FOLD_SOUR
 _VERIFY_GDN_ROWS = 16  # simdgroups per value head: 8 and 32, or two state rows in flight each, measured no faster
 # Block rows the threadgroup holds; the row count is an input, so every verify width shares one pipeline build.
 _VERIFY_GDN_MAX_ROWS = 16
-# Causal verify rows `_native_causal_attention` takes outside an engine-deepened round, and in one pass over the KV prefix.
+# The rows of one fused SDPA chunk, where a sparse target's sized draft trees end.
 _NATIVE_CAUSAL_ROWS = 8
 _EXACT_ATTENTION_MAX_ROWS = 32
 # The verifier's own q/k normalization keeps 1e-6; the loader's replacement uses the layer's.
@@ -12259,10 +12259,9 @@ def _native_causal_attention(queries, keys, values, scale, cache, mask, per_row)
     blocks = _causal_rows_blocks(gqa, dim, prefix, length, forced) if len(chunks) > 1 else None
     rows_kernel = blocks is not None and _exact_attention_kernels() is not None
     one_pass = lambda: _exact_attention_rows(queries, keys, values, scale, blocks)
-    fits = length <= getattr(_VERIFY_STATE, "causal_rows", _NATIVE_CAUSAL_ROWS)
     if getattr(_VERIFY_STATE, "lane", False) and not getattr(_VERIFY_STATE, "lane_low", False):
         if not rows_kernel:
-            return chunked() if fits else None
+            return chunked()
         key = (queries.shape[:3], "causal attention", keys.shape[1], queries.dtype, dim, blocks)
         if key not in _VERIFY_VERDICTS and _launched_rows(queries, keys, values, scale, blocks) is None:
             return chunked()
@@ -12275,7 +12274,7 @@ def _native_causal_attention(queries, keys, values, scale, cache, mask, per_row)
     if rows_kernel and ((key := ("causal attention", blocks, *plan)) in _VERIFY_VERDICTS
                         or _launched_rows(queries, keys, values, scale, blocks) is not None):
         return _verify_admitted(key, per_row, one_pass)
-    return _verify_admitted(("causal chunks", *plan), per_row, chunked) if fits else None
+    return _verify_admitted(("causal chunks", *plan), per_row, chunked)
 
 
 def _exact_attention(queries, keys, values, scale, cache, mask, per_row):
@@ -16245,17 +16244,6 @@ def verify_block_attention():
         yield
     finally:
         _VERIFY_STATE.attention = outer
-
-
-@contextmanager
-def deeper_causal_verify(rows: int):
-    """Admit causal verify blocks of up to ``rows`` query rows to `_native_causal_attention` for the forwards built inside."""
-    outer = getattr(_VERIFY_STATE, "causal_rows", _NATIVE_CAUSAL_ROWS)
-    _VERIFY_STATE.causal_rows = rows
-    try:
-        yield
-    finally:
-        _VERIFY_STATE.causal_rows = outer
 
 
 _TREE_HEAD_LAYERS = 1  # layers a sized tree's verify runs over every drafted row while its lattice is read

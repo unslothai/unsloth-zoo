@@ -1007,13 +1007,17 @@ def test_a_verify_block_row_has_its_one_row_sdpa_bits_where_the_vector_kernel_ch
             q = mx.random.normal((1, heads[0], width, dim), key = mx.random.key(last + width)).astype(mx.bfloat16)
             out = inference._native_causal_attention(q, k[:, :, :last], v[:, :, :last], scale, None, None, lambda: one_row(q, last))
             assert mx.array_equal(out.view(mx.uint16), one_row(q, last).view(mx.uint16)).item(), (last, width)
-    # An unmodelled change at a chunk boundary in one block and inside a chunk in the next.
+    # An unmodelled change at a chunk boundary in one block and inside a chunk in the next; a block wider than one launch
+    # runs as chunks, which Fast Verify's lane scope takes unchecked.
     monkeypatch.setattr(inference, "_VERIFY_VERDICTS", {})
     monkeypatch.setattr(inference, "_exact_attention_kernels", lambda: None)
-    for last in (8195, 8196, 8197):
-        q = mx.random.normal((1, heads[0], 8, dim), key = mx.random.key(last)).astype(mx.bfloat16)
+    for last, width in ((last, width) for last in (8195, 8196, 8197) * 2 for width in (8, 24)):
+        q = mx.random.normal((1, heads[0], width, dim), key = mx.random.key(last)).astype(mx.bfloat16)
         out = inference._native_causal_attention(q, k[:, :, :last], v[:, :, :last], scale, None, None, lambda: one_row(q, last))
-        assert mx.array_equal(out.view(mx.uint16), one_row(q, last).view(mx.uint16)).item(), last
+        assert mx.array_equal(out.view(mx.uint16), one_row(q, last).view(mx.uint16)).item(), (last, width)
+    monkeypatch.setattr(inference._VERIFY_STATE, "lane", True, raising = False)
+    out = inference._native_causal_attention(q, k[:, :, :last], v[:, :, :last], scale, None, None, None)
+    assert mx.allclose(out.astype(mx.float32), one_row(q, last).astype(mx.float32), atol = 1e-2).item()
 
 
 # Preorder, row 0 the anchor: a depth-5 main path with branches at depths 1 to 3.
@@ -1634,7 +1638,7 @@ def test_the_verify_scope_serves_only_its_own_models_and_restores_the_verifier(q
         with monkeypatch.context() as patch:
             # An unscoped model's verify call made inside a served one stays native, and the served one goes on.
             patch.setitem(layer, "input_layernorm", nested)   # pytest >= 9.2 setattr undo drops an mlx Module child
-            assert _verified(lm, cache, block, 0) and {key[0][1] for key in verdicts} == {12} and not verdicts.clear()
+            assert _verified(lm, cache, block, 0) and {"causal chunks" if key[0] == "causal chunks" else key[0][1] for key in verdicts} == {12, "causal chunks"} and not verdicts.clear()
         # Native: an unscoped model, a block inside mlx-vlm's fused bound, training, thawed projections, a drifted binding.
         _verified(unscoped, cache, block, 0)
         _verified(lm, cache, block[:, :8], 0)

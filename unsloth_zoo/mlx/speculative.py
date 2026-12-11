@@ -1972,11 +1972,6 @@ class SpeculativeEngine:
             lane = getattr(self.lm, "_unsloth_lane_verify_scopes", 0) and not self.lm.training
             budget.enter_context(_round_buffer_budget(lane, rows))
 
-    def _verify_scope(self, plan: RoundPlan):
-        from .inference import deeper_causal_verify
-
-        return deeper_causal_verify(plan.width) if plan.controller_depth else nullcontext()
-
     def _extend(self, plan: RoundPlan, states: list[RowState]) -> RoundPlan:
         candidate = self._extension_candidate(plan, states)
         if candidate is None or not self._extension_streak:
@@ -2348,7 +2343,7 @@ class SpeculativeEngine:
                     inputs = mx.concatenate([inputs[:, :1], mx.where(columns < drafting, padded, inputs[:, 1:])], axis = 1)
         self._size_round_budget(inputs.shape[0] * inputs.shape[1])
         entries = list(self._cache)
-        with mx.stream(self._stream), _defer_gdn_replay(deferred), self._verify_scope(plan):
+        with mx.stream(self._stream), _defer_gdn_replay(deferred):
             logits, hidden, transaction = self._verify(inputs)
         if any(now is not before for now, before in zip(self._cache, entries)):
             self._cache[:] = entries
