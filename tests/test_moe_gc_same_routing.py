@@ -189,6 +189,33 @@ def test_aligned_weights_slot_matching():
     assert torch.equal(w1.grad, torch.tensor([[1.0, 10.0], [0.0, 0.0]]))
 
 
+def test_aligned_repeated_masked_ids_need_the_same_set_both_ways():
+    idx0 = torch.tensor([[0, 8, 8], [0, 8, 8]])
+    w0 = torch.tensor([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    idx1 = torch.tensor([[0, 1, 8], [8, 0, 8]])
+    w1 = torch.tensor([[0.6, 0.4, 0.0], [0.0, 1.0, 0.0]], requires_grad = True)
+    out = gcm._blend_checkpoint_routing(idx1, w1, idx0, w0)
+    assert torch.equal(out.detach(), w0)
+    (out * torch.tensor([[10.0, 2.0, 3.0], [10.0, 2.0, 3.0]])).sum().backward()
+    # Token 1 keeps its set reordered: expert 0 (stored slot 0, x10) is replay slot 1.
+    assert w1.grad[0].tolist() == [0.0, 0.0, 0.0]
+    assert w1.grad[1, 1].item() == 10.0
+
+
+def test_aligned_nonfinite_slot_stays_in_its_slot():
+    idx0 = torch.tensor([[0, 8]])
+    w0 = torch.tensor([[1.0, 0.0]])
+    w1 = torch.tensor([[1.0, float("inf")]], requires_grad = True)
+    out = gcm._blend_checkpoint_routing(torch.tensor([[0, 8]]), w1, idx0, w0)
+    assert torch.isfinite(out[0, 0])
+    out[0, 0].backward()
+    assert w1.grad.tolist() == [[1.0, 0.0]]
+    w1 = torch.tensor([[0.4, 0.6]], dtype = torch.float16, requires_grad = True)
+    out = gcm._blend_checkpoint_routing(torch.tensor([[1, 0]]), w1, torch.tensor([[0, 1]]), w1.detach().flip(-1))
+    out.backward(torch.tensor([[float("inf"), 1.0]], dtype = torch.float16))
+    assert w1.grad[0, 0].item() == 1.0 and w1.grad[0, 1].item() == float("inf")
+
+
 def _softmax_topk_renorm(logits, k, index = None):
     """Qwen3-MoE routing: softmax over experts, top-k (or the given ids), renormalized over the chosen set."""
     probs = torch.softmax(logits, dim = -1)
