@@ -473,3 +473,34 @@ def test_windows_without_msvc_keeps_the_eager_step_silently(monkeypatch, tmp_pat
     assert "Unsloth" not in capsys.readouterr().out
     for cmd in native._windows_commands():
         assert "/fp:precise" in cmd and not any(c.startswith("/fp:fast") for c in cmd)
+
+
+def test_vcvars_environment_keeps_a_non_ascii_profile_path(monkeypatch):
+    # Western European Windows: cmd writes `set` to a pipe in the OEM code page (cp850), or UTF-16LE under /u, while
+    # Python's text mode decodes with the ANSI one (cp1252).
+    import platform
+    import shutil
+    import subprocess
+    from types import SimpleNamespace
+    from unsloth_zoo.cpu import stochastic_rounding_native as native
+    temp = "C:\\Users\\Zo\u00eb\\AppData\\Local\\Temp"
+
+    def run(cmd, **kwargs):
+        if isinstance(cmd, list):  # vswhere
+            return SimpleNamespace(stdout = "C:\\VS\n", returncode = 0)
+        raw = f"PATH=C:\\VS\\bin\r\nTEMP={temp}\r\n".encode("utf-16-le" if "/u " in cmd.lower() else "cp850")
+        if kwargs.get("text") or kwargs.get("encoding"):
+            raw = raw.decode(kwargs.get("encoding") or "cp1252", kwargs.get("errors") or "strict").replace("\r\n", "\n")
+        return SimpleNamespace(stdout = raw, returncode = 0)
+
+    monkeypatch.setattr(shutil, "which", lambda *args, **kwargs: None)
+    monkeypatch.setattr(platform, "machine", lambda: "AMD64")
+    monkeypatch.setattr(native.os.path, "isfile", lambda path: True)
+    monkeypatch.setattr(subprocess, "run", run)
+    native._msvc_env.cache_clear()
+    try:
+        env = native._msvc_env()
+    finally:
+        monkeypatch.undo()
+        native._msvc_env.cache_clear()
+    assert env is not None and env["TEMP"] == temp, env

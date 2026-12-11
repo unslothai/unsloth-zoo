@@ -545,9 +545,10 @@ def _msvc_env():
     vcvars = os.path.join(found.splitlines()[0], "VC", "Auxiliary", "Build", "vcvarsall.bat") if found else ""
     if not os.path.isfile(vcvars):
         return None
+    # cmd pipes `set` in the OEM code page, not the ANSI one Python decodes: /u makes it UTF-16 (as setuptools does).
     # VSCMD_SKIP_SENDTELEMETRY: see loader._load_msvc_environment.
-    run = subprocess.run(f'cmd /s /c ""{vcvars}" {"arm64" if arm else "x64"} >nul && set"', capture_output = True,
-                         text = True, errors = "replace", timeout = 300,
+    run = subprocess.run(f'cmd /u /s /c ""{vcvars}" {"arm64" if arm else "x64"} >nul && set"', capture_output = True,
+                         encoding = "utf-16-le", errors = "replace", timeout = 300,
                          env = {**os.environ, "VSCMD_SKIP_SENDTELEMETRY": "1"})
     env = dict(line.split("=", 1) for line in run.stdout.splitlines() if "=" in line and not line.startswith("="))
     return env if run.returncode == 0 and any(k.upper() == "PATH" for k in env) else None
