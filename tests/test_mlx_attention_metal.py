@@ -1096,17 +1096,17 @@ def test_qsa_fast_prefill_matches_fp32_attention():
     probe_fast_prefill()
 
 
-@pytest.mark.parametrize("change", [None, "batch", "heads", "kv_heads", "width", "dtype", "topk", "block", "rows"])
+@pytest.mark.parametrize("change", [None, "qwen4", "batch", "heads", "kv_heads", "width", "dtype", "topk", "block", "rows"])
 def test_qsa_fast_prefill_covers_only_the_measured_layout(change):
     B, H, KV, D, L, topk, block, dtype = 1, 24, 2, 256, 64, 512, 4, mx.bfloat16
-    B, H, KV, D, L, topk, block, dtype = {
+    B, H, KV, D, L, topk, block, dtype = {"qwen4": (B, 16, KV, D, L, topk, block, dtype),
         "batch": (2, H, KV, D, L, topk, block, dtype), "heads": (B, 12, KV, D, L, topk, block, dtype),
         "kv_heads": (B, H, 4, D, L, topk, block, dtype), "width": (B, H, KV, 128, L, topk, block, dtype),
         "dtype": (B, H, KV, D, L, topk, block, mx.float16), "topk": (B, H, KV, D, L, 256, block, dtype),
         "block": (B, H, KV, D, L, topk, 8, dtype), "rows": (B, H, KV, D, 63, topk, block, dtype),
     }.get(change, (B, H, KV, D, L, topk, block, dtype))
     queries, keys = mx.zeros((B, H, L, D), dtype), mx.zeros((B, KV, 4096, D), dtype)
-    assert fast_prefill_supported(queries, keys, mx.zeros((B, L, topk), mx.int32), block) == (change is None)
+    assert fast_prefill_supported(queries, keys, mx.zeros((B, L, topk), mx.int32), block) == (change in (None, "qwen4"))
 
 
 def test_qsa_prefill_reference_matches_mlx_vlm():
