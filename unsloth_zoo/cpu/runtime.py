@@ -106,10 +106,27 @@ def cpu_bf16_supported():
         return _bf16_autocast_is_fast()
     machine = platform.machine().lower()
     if machine in ("x86_64", "amd64", "i686", "x86"):
-        return bool(flags & {"amx_bf16", "avx512_bf16"})
-    if machine in ("aarch64", "arm64"):
-        return "bf16" in flags
-    return False
+        native = bool(flags & {"amx_bf16", "avx512_bf16"})
+    elif machine in ("aarch64", "arm64"):
+        native = "bf16" in flags
+    else:
+        return False
+    if native and _onednn_isa_capped():
+        # The CPU has bf16 but this process caps oneDNN below it (ONEDNN_MAX_CPU_ISA=AVX2 turns a 0.3x bf16 matmul
+        # into a 100x one): time it. The probe cache key already includes the oneDNN environment.
+        return _bf16_autocast_is_fast()
+    return native
+
+
+# oneDNN reads either spelling; "ALL" (or unset) is its own default and caps nothing.
+_ONEDNN_ISA_CAP_VARS = ("ONEDNN_MAX_CPU_ISA", "DNNL_MAX_CPU_ISA")
+
+
+def _onednn_isa_capped():
+    return any(
+        os.environ.get(name, "").strip().upper() not in ("", "ALL", "DEFAULT")
+        for name in _ONEDNN_ISA_CAP_VARS
+    )
 
 
 # Child interpreter: bf16 matmul on unsupported instructions (exit 132) would kill the user.
@@ -251,8 +268,9 @@ def _probe_cache_store(path, key, fast, illegal_instruction):
 def _bf16_autocast_is_fast():
     """Probes bf16 autocast matmul vs fp32: native bf16 (AVX512-BF16, AMX, Arm BF16 via oneDNN or ACL) runs 2-3x faster,
     the reference fallback 30-200x slower; a 1.5x threshold separates them. Only reached where /proc/cpuinfo is
-    unreadable (Windows, macOS). The probe runs in a short child process (once: cpu_bf16_supported is cached), so a
-    crash, a timeout or any failure means bf16 is not fast and training stays fp32. Settled answers are kept on disk
+    unreadable (Windows, macOS), or where it reports bf16 under a oneDNN ISA cap that may exclude it. The probe runs in
+    a short child process (once: cpu_bf16_supported is cached), so a crash, a timeout or any failure means bf16 is
+    not fast and training stays fp32. Settled answers are kept on disk
     across processes (UNSLOTH_CPU_PROBE_CACHE=0 disables, UNSLOTH_CPU_PROBE_CACHE_DIR moves it)."""
     try:
         path = _probe_cache_path()
