@@ -861,8 +861,7 @@ def _own_storage(t):
 
 
 def _copy_keeping_mode(dst, src):
-    """dst.copy_(src) under dst's own inference mode: a host copy made under inference_mode stays writable.
-    no_grad inside: inference_mode(False) turns grad mode back on, which would link a grad-requiring src."""
+    """dst.copy_(src) under dst's own inference mode; no_grad inside, as inference_mode(False) re-enables grad."""
     with torch.inference_mode(dst.is_inference()), torch.no_grad():
         dst.copy_(src)
 

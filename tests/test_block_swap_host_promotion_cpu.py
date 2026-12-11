@@ -135,7 +135,6 @@ def test_concurrent_demotions_one_moves_the_other_is_a_no_op():
     results, entered = [], []
 
     def nested_demote(_dev):
-        # A second caller enters while the first is draining.
         if not entered:
             entered.append(True)
             results.append(sw.demote_host_promotions())
