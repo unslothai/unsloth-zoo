@@ -319,17 +319,31 @@ def ready_record(experts):
     return rec
 
 
-def _fallback_traced(projs):
-    if _moe_utils._raw_triton_launch_traced():
-        return True
+def _quant_tensors(weight):
+    # Every tensor _quant_key reads.
+    qs = weight.quant_state
+    out = [weight, qs.absmax, qs.code]
+    if getattr(qs, "nested", False):
+        out += [qs.state2.absmax, qs.state2.code, qs.offset]
+    return out
+
+
+def _any_fake(projs):
+    """Whether any tensor the cache key reads is fake. Only on a cache miss: eager steady state hits the cache."""
     if _is_fake is None:
         return False
-    for p in (projs[0], projs[-1]):   # experts are faked together; the ends suffice
-        weight = getattr(p, "base_layer", p).weight
-        qs = getattr(weight, "quant_state", None)
-        if _is_fake(weight) or (qs is not None and isinstance(qs.absmax, torch.Tensor) and _is_fake(qs.absmax)):
-            return True
-    return False
+    return any(isinstance(t, torch.Tensor) and _is_fake(t)
+               for p in projs for t in _quant_tensors(getattr(p, "base_layer", p).weight))
+
+
+def _fallback_key(projs):
+    """The cache key, or None under a trace / mode (no storage to key on) or when a pointer cannot be read."""
+    if _moe_utils._raw_triton_launch_traced():
+        return None
+    try:
+        return tuple(_quant_key(getattr(p, "base_layer", p).weight) for p in projs)
+    except Exception:
+        return None
 
 
 try:
@@ -344,7 +358,7 @@ def _bnb_fallback_stack(projs, dtype):
     from bitsandbytes.functional import QuantState
     # Keyed on every expert's quant tensors (storage and version). Under a trace or with fake tensors there is no
     # storage to key on, and a cached fake absmax would leak into eager: no cache.
-    key = None if _fallback_traced(projs) else tuple(_quant_key(getattr(p, "base_layer", p).weight) for p in projs)
+    key = _fallback_key(projs)
     cached = getattr(projs, "_unsloth_grouped_cat_qs", None) if key is not None else None
     cache = cached[1] if cached is not None and cached[0] == key else None
     if cache is None:
@@ -361,7 +375,7 @@ def _bnb_fallback_stack(projs, dtype):
             absmax = torch.cat(absmax), shape = torch.Size((len(projs),) + tuple(q0.shape)),
             code = q0.code, blocksize = q0.blocksize, quant_type = q0.quant_type, dtype = q0.dtype,
         )
-        if key is not None:
+        if key is not None and not _any_fake(projs):   # a partly fake state (no mode active) is never cached
             projs._unsloth_grouped_cat_qs = (key, cache)
     CALLS["bnb_fallback_dequant"] += 1
     data = torch.cat([getattr(p, "base_layer", p).weight.data.reshape(-1, 1) for p in projs])
