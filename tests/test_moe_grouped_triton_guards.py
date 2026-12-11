@@ -529,3 +529,12 @@ def test_gpt_oss_grouped_qlora_fold_scale_gate(scale):
     before = dict(GQ.FOLD_STATS)
     assert GQ._folded(None, None, None, (None, scale), None, False, None) is None
     assert GQ.FOLD_STATS == before
+
+
+@pytest.mark.parametrize("scale, dtype", [(0.5, torch.float16), (-0.25, torch.float16)])
+def test_gpt_oss_grouped_qlora_fold_keeps_fp16_subunit_scale_separated(scale, dtype):
+    # Same gate as lora_fold_prepare: fp16 with |s| < 1 would round s * B and s * T to fp16 (underflow).
+    from unsloth_zoo.temporary_patches import gpt_oss_grouped_qlora as GQ
+    before = dict(GQ.FOLD_STATS)
+    assert GQ._folded(None, None, None, (None, scale), None, False, dtype) is None
+    assert GQ.FOLD_STATS == before

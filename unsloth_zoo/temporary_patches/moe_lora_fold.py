@@ -300,14 +300,19 @@ def _differentiable_backward(ctx, g, x, t, first, second, weight, offsets, s):
 _SCALE_MIN, _SCALE_MAX = 2.0 ** -24, 2.0 ** 24
 
 
+def _scale_folds(scaling, dtype):
+    """Whether a LoRA scaling can take the fold for compute dtype `dtype` (shared with gpt_oss_grouped_qlora)."""
+    if isinstance(scaling, bool) or not isinstance(scaling, (int, float)):
+        return False   # a tensor scaling would need a host read
+    if not _SCALE_MIN <= abs(scaling) <= _SCALE_MAX:   # also NaN
+        return False
+    # fp16, |s| < 1: s * B and s * T would underflow small entries in fp16; the separated path scales dY.
+    return not (dtype == torch.float16 and abs(scaling) < 1.0)
+
+
 def _prepare_lora(inputs, lora):
     first, second, scaling = lora
-    if isinstance(scaling, bool) or not isinstance(scaling, (int, float)):
-        return None   # a tensor scaling would need a host read
-    if not _SCALE_MIN <= abs(scaling) <= _SCALE_MAX:   # also NaN
-        return None
-    if inputs.dtype == torch.float16 and abs(scaling) < 1.0:
-        # fp16, |s| < 1: s * B and s * T would underflow small entries in fp16; the separated path scales dY.
+    if not _scale_folds(scaling, inputs.dtype):
         return None
     first = first.to(inputs.dtype).contiguous()
     second = second.to(inputs.dtype).contiguous()
