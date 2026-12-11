@@ -249,7 +249,7 @@ def _compiled_graphs(model, sizes, patched, stock):
 
     torch._dynamo.reset()
     try:
-        # The tuned module: PeftModel.forward's context manager breaks fullgraph capture on torch 2.6.
+        # Compile the inner module: PeftModel.forward's context manager breaks fullgraph capture on torch 2.6.
         compiled = torch.compile(model.base_model.model, backend = backend, fullgraph = True, dynamic = True)
         outs = [compiled(torch.randn(n, WIDTH, generator = torch.Generator().manual_seed(n))) for n in sizes]
     finally:

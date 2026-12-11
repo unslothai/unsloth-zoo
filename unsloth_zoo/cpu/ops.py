@@ -1258,7 +1258,7 @@ def _rank_side_scaling(layer, x, args, kwargs):
     if not isinstance(x, torch.Tensor) or x.device.type != "cpu" or args or kwargs:
         return None
     # Compiled: keep PEFT's graph (Inductor fuses the multiply; moving it was +2.4% per step, Qwen3-0.6B, 4 threads).
-    # Checked before the row cutoff, which would otherwise be traced as a shape guard.
+    # Must precede the row cutoff, which would otherwise trace as a shape guard.
     if torch.compiler.is_compiling():
         return None
     # Below 32 rows the check costs more than the multiply it saves (net +2-27 us per call).
