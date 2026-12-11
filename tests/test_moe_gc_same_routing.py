@@ -190,8 +190,8 @@ def test_aligned_weights_slot_matching():
 
 
 def test_aligned_repeated_masked_ids_need_the_same_set_both_ways():
-    """E = 8 masks a slot with id 8. First pass [0, 8, 8], replay [0, 1, 8]: every replay id is in the
-    stored row and every stored id is in the replay row, but expert 1 is new, so no router gradient."""
+    """E = 8 masks a slot with id 8 (expert parallel). First pass [0, 8, 8], replay [0, 1, 8]: every
+    stored id is in the replay row, but expert 1 is new, so token 0 takes no router gradient."""
     idx0 = torch.tensor([[0, 8, 8], [0, 8, 8]])
     w0 = torch.tensor([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
     idx1 = torch.tensor([[0, 1, 8], [8, 0, 8]])   # token 0 gained expert 1, token 1 same multiset reordered
@@ -199,7 +199,7 @@ def test_aligned_repeated_masked_ids_need_the_same_set_both_ways():
     out = gcm._blend_checkpoint_routing(idx1, w1, idx0, w0)
     assert torch.equal(out.detach(), w0)
     (out * torch.tensor([[10.0, 2.0, 3.0], [10.0, 2.0, 3.0]])).sum().backward()
-    # Token 1: expert 0 (stored slot 0, x10) is replay slot 1. Masked slots route nowhere, so only token 0 matters.
+    # Token 1 keeps its set reordered: expert 0 (stored slot 0, x10) is replay slot 1.
     assert w1.grad[0].tolist() == [0.0, 0.0, 0.0]
     assert w1.grad[1, 1].item() == 10.0
 
