@@ -2558,8 +2558,8 @@ def _check_save_method(save_method):
         raise NotImplementedError(f"Unsloth (CPU): save_method = {save_method!r} is not supported on CPU.")
 
 
-def save_pretrained_merged(self, save_directory, tokenizer = None, save_method = "merged_16bit", **kwargs):
-    """CPU save_pretrained_merged: "lora" (adapters) or "merged_16bit"."""
+def save_pretrained_merged(self, save_directory, tokenizer = None, save_method = "merged_16bit", push_to_hub = False, token = None, **kwargs):
+    """CPU save_pretrained_merged: "lora" (adapters) or "merged_16bit". push_to_hub also uploads to the repo save_directory, as on GPU."""
     _check_save_method(save_method)
     for key in ("maximum_memory_usage", "temporary_location", "max_shard_size_gb"):
         kwargs.pop(key, None)
@@ -2569,6 +2569,8 @@ def save_pretrained_merged(self, save_directory, tokenizer = None, save_method =
         _save_merged(self, save_directory, save_method, **kwargs)
     if tokenizer is not None:
         tokenizer.save_pretrained(save_directory)
+    if push_to_hub:
+        push_to_hub_merged(self, save_directory, tokenizer, save_method, token = token)
     return save_directory
 
 

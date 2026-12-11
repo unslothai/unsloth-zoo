@@ -908,6 +908,28 @@ def test_create_pr_puts_the_tokenizer_in_the_model_pr():
     assert calls[1][1]["create_pr"] is False and calls[1][1]["revision"] == "refs/pr/7"
 
 
+@pytest.mark.parametrize("push_to_hub", [False, True])
+def test_save_pretrained_merged_pushes_only_when_asked(tmp_path, push_to_hub):
+    from types import SimpleNamespace
+    from unsloth_zoo.cpu.loader import save_pretrained_merged
+    calls = []
+    model = SimpleNamespace(
+        save_pretrained = lambda path, **kw: calls.append(("save", path)),
+        push_to_hub = lambda repo, **kw: calls.append(("push", repo, kw["token"])),
+    )
+    tokenizer = SimpleNamespace(
+        save_pretrained = lambda path, **kw: None,
+        push_to_hub = lambda repo, **kw: calls.append(("push_tokenizer", repo, kw["token"])),
+    )
+    save_pretrained_merged(
+        model, str(tmp_path / "user" / "m"), tokenizer, save_method = "lora", push_to_hub = push_to_hub, token = "tok",
+    )
+    expected = [("save", str(tmp_path / "user" / "m"))]
+    if push_to_hub:
+        expected += [("push", str(tmp_path / "user" / "m"), "tok"), ("push_tokenizer", str(tmp_path / "user" / "m"), "tok")]
+    assert calls == expected
+
+
 def test_gguf_imatrix_quants_fail_before_the_merge(monkeypatch, tmp_path):
     from unsloth_zoo.cpu import loader
     merged = []
