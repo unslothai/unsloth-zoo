@@ -2512,7 +2512,7 @@ def _check_torch_grouped_mm_supported(device = None):
             if not _TORCH_GROUPED_MM_AVAILABLE: return False
             return _run_probe_eagerly(lambda: _probe_torch_grouped_mm_supported(device))
     if _TORCH_GROUPED_MM_SUPPORTED is not None: return _TORCH_GROUPED_MM_SUPPORTED
-    # Deferred by an OOM: a trace takes the fallback (a probe there breaks the graph); eager calls probe again.
+    # Deferred by an OOM: a trace takes the fallback, since a probe there breaks the graph.
     if _GROUPED_MM_SUPPORT_DEFERRED[0] and torch.compiler.is_compiling(): return False
     # Definitive negatives stay traceable so fullgraph traces don't break.
     if not _TORCH_GROUPED_MM_AVAILABLE or _grouped_mm_probe_device() is None:
@@ -2679,7 +2679,7 @@ def _grouped_mm_runs_on(device):
         # Out of memory says nothing about the kernel: no verdict, so the next call probes again.
         return None if _is_out_of_memory(exc) else False
     refusal = _grouped_mm_trains_on(device)
-    if refusal is _PROBE_OUT_OF_MEMORY: return None   # never a pass: the gradients were not checked
+    if refusal is _PROBE_OUT_OF_MEMORY: return None
     _GROUPED_MM_LAST_REFUSAL[0] = refusal
     return refusal is None
 
@@ -2688,9 +2688,8 @@ _GROUPED_MM_PROBE_COUNTS = (8, 0, 5, 19)
 _GROUPED_MM_TRAINING_PROBE_FAILURE = None
 _GROUPED_MM_LAST_REFUSAL = [None]
 _GROUPED_MM_SUPPORT_DEFERRED = [False]
-# _grouped_mm_trains_on ran out of memory (BLAS allocation failures too): no verdict, unlike None (it trains).
+# Out of memory in _grouped_mm_trains_on (BLAS allocation failures too): no verdict; None means it trains.
 _PROBE_OUT_OF_MEMORY = "out of memory"
-# Fallback an eager select_moe_backend chose while support was deferred: a trace reads it instead of probing.
 _PROVISIONAL_MOE_BACKEND = [None]
 
 
@@ -3042,7 +3041,6 @@ def select_moe_backend():
     global _SELECTED_MOE_BACKEND
     if _SELECTED_MOE_BACKEND is not None:
         return _SELECTED_MOE_BACKEND
-    # Support deferred by an OOM: a trace reuses the eager fallback rather than re-selecting (probes break graphs).
     if _PROVISIONAL_MOE_BACKEND[0] is not None and torch.compiler.is_compiling():
         return _PROVISIONAL_MOE_BACKEND[0]
     backend = _select_moe_backend()
@@ -3050,7 +3048,7 @@ def select_moe_backend():
     # None guard and recompiles the caller once.
     if not _unsloth_importing() and not torch.compiler.is_compiling():
         if _GROUPED_MM_SUPPORT_DEFERRED[0]:
-            _PROVISIONAL_MOE_BACKEND[0] = backend   # eager calls keep re-selecting until support has a verdict
+            _PROVISIONAL_MOE_BACKEND[0] = backend
         else:
             _PROVISIONAL_MOE_BACKEND[0] = None
             _SELECTED_MOE_BACKEND = backend

@@ -261,7 +261,6 @@ def test_an_oom_in_the_probe_is_no_verdict(fresh):
             raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 2.00 MiB")
         return _reference_grouped_mm(x, w, offs)
     fresh.setattr(torch, "_grouped_mm", grouped_mm, raising = False)
-    # The gradients were never checked: neither a pass nor a refusal, so the next call probes again.
     assert mu._check_torch_grouped_mm_supported() is False
     assert mu._TORCH_GROUPED_MM_SUPPORTED is None
     assert mu._GROUPED_MM_TRAINING_PROBE_FAILURE is None
