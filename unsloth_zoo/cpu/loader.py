@@ -2561,6 +2561,8 @@ def _check_save_method(save_method):
 def save_pretrained_merged(self, save_directory, tokenizer = None, save_method = "merged_16bit", **kwargs):
     """CPU save_pretrained_merged: "lora" (adapters) or "merged_16bit"."""
     _check_save_method(save_method)
+    if not kwargs.pop("is_main_process", True):
+        return  # only the main rank exports, as on GPU
     for key in ("maximum_memory_usage", "temporary_location", "max_shard_size_gb"):
         kwargs.pop(key, None)
     if save_method == "lora":
@@ -2629,6 +2631,8 @@ def save_pretrained_gguf(self, save_directory, tokenizer = None, quantization_me
             f"Unsloth (CPU): {needs_imatrix} need an importance matrix, which the CPU GGUF export does not build. "
             "Use q4_k_m / q5_k_m / q8_0 / bf16, or quantize the bf16 GGUF with llama-quantize --imatrix."
         )
+    if not kwargs.pop("is_main_process", True):
+        return  # only the main rank exports, as on GPU
     os.makedirs(save_directory, exist_ok = True)
     merged_directory = os.path.join(save_directory, "merged_16bit")
     # Merged weights stay fp32 so converter casts once; fp16 (no native bf16) clips bf16 range.
