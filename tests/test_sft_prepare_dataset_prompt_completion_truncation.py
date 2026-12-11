@@ -92,3 +92,26 @@ def test_unsloth_truncation_guard_anchor_is_kept():
     # unsloth's sft_trainer_prepare_dataset _require_replace()s this line; losing it fails every patched SFTTrainer.
     import inspect
     assert inspect.getsource(sft_prepare_dataset).count("if do_truncation and max_seq_length > 0:") == 1
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_empty_dataset_has_a_clear_error(streaming):
+    dataset = Dataset.from_dict({"text": [PROMPT]})
+    dataset = dataset.to_iterable_dataset().take(0) if streaming else dataset.select([])
+    with pytest.raises(ValueError, match = "The train dataset is empty"):
+        sft_prepare_dataset(Trainer(), dataset, Tokenizer(), Args(8), False, None, "train")
+
+
+def test_truncation_can_filter_out_every_row():
+    class ChatTokenizer(Tokenizer):
+        chat_template = "{% generation %}{% endgeneration %}"
+
+        def apply_chat_template(self, messages, **kwargs):
+            return {"input_ids": [1, 2], "assistant_masks": [0, 1]}
+
+    dataset = Dataset.from_dict({"messages": [[
+        {"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"},
+    ]]})
+    args = Args(1, assistant_only_loss = True)
+    with pytest.raises(ValueError, match = "The train dataset is empty after preprocessing"):
+        sft_prepare_dataset(Trainer(), dataset, ChatTokenizer(), args, False, None, "train")

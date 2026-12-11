@@ -3057,9 +3057,12 @@ def standardize_data_formats(
         if hasattr(tokenizer, "image_processor") or hasattr(tokenizer, "tokenizer"):
             is_vlm = True
 
-    column_names = set(next(iter(dataset)).keys())
-    if "conversations" not in column_names:
+    # A 0-row dataset has no conversations to standardize; probing its absent first
+    # row would raise a bare StopIteration with no hint of the real cause.
+    first_row = next(iter(dataset), None)
+    if first_row is None or "conversations" not in first_row:
         return dataset
+    column_names = set(first_row.keys())
 
     examples = itertools.islice(dataset, 10)
     uniques = collections.defaultdict(list)
@@ -3558,8 +3561,11 @@ def sft_prepare_dataset(
     do_prompt_completion = False
     do_messages = False
 
+    first_row = next(iter(dataset), None)
+    if first_row is None:
+        raise ValueError(f"Unsloth: The {dataset_name} dataset is empty.")
     # remove_columns gets the row's key order: a list of the set follows PYTHONHASHSEED and misses the datasets cache.
-    source_column_names = list(next(iter(dataset)).keys())
+    source_column_names = list(first_row.keys())
     column_names = set(source_column_names)
     used_column_names = ["input_ids"]
     if "attention_mask" in column_names:
@@ -3593,7 +3599,7 @@ def sft_prepare_dataset(
         used_column_names.append("completion_mask")
     elif (dataset_text_field not in column_names or getattr(args, "assistant_only_loss", False)) and \
         formatting_func is None and "messages" in column_names and \
-        isinstance(_first_messages := next(iter(dataset))["messages"], list) and \
+        isinstance(_first_messages := first_row["messages"], list) and \
         len(_first_messages) != 0 and isinstance(_first_messages[0], dict) and \
         "role" in _first_messages[0]:
         # Text columns carry no assistant masks, so assistant_only_loss prefers "messages" even if text exists.
@@ -3611,14 +3617,13 @@ def sft_prepare_dataset(
 
     if do_tokenize:
         if do_formatting_func:
-            test_text = formatting_func(next(iter(dataset)))
+            test_text = formatting_func(first_row)
             if not isinstance(test_text, list):
                 raise ValueError(
                     "Unsloth: The `formatting_func` should return a list of processed strings."
                 )
             test_text = test_text[0]
         elif do_prompt_completion:
-            _first_ex = next(iter(dataset))
             try:
                 from trl import is_conversational as _sft_is_conversational
             except ImportError:
@@ -3629,13 +3634,13 @@ def sft_prepare_dataset(
                             if "role" in val[0] and "content" in val[0]:
                                 return True
                     return False
-            _is_conv = _sft_is_conversational(_first_ex)
+            _is_conv = _sft_is_conversational(first_row)
             if not _is_conv:
                 if getattr(args, "assistant_only_loss", False):
                     raise ValueError(
                         "Unsloth: assistant_only_loss needs conversational prompt/completion messages, not plain strings."
                     )
-                test_text = _first_ex["prompt"]
+                test_text = first_row["prompt"]
             else:
                 test_text = None  # chat template handles BOS
         elif do_messages:
@@ -3643,7 +3648,7 @@ def sft_prepare_dataset(
         else:
             # No [0] on a str: that is the first CHARACTER, so startswith(bos_token)
             # below could never match. Only unwrap when the field really is a list.
-            test_text = next(iter(dataset))[dataset_text_field]
+            test_text = first_row[dataset_text_field]
             if isinstance(test_text, (list, tuple)):
                 test_text = test_text[0] if len(test_text) != 0 else None
 
@@ -4036,7 +4041,10 @@ def sft_prepare_dataset(
 
     # Imported here: this function's source is copied into the compiled trainer module.
     from unsloth_zoo.dataset_utils import trl_collator_applies_masks, trl_collator_ignores_labels
-    column_names = set(next(iter(dataset)).keys())
+    first_row = next(iter(dataset), None)
+    if first_row is None:
+        raise ValueError(f"Unsloth: The {dataset_name} dataset is empty after preprocessing.")
+    column_names = set(first_row.keys())
     if "labels" not in column_names and not trl_collator_applies_masks():
         completion_only_loss = getattr(self, "completion_only_loss", None)
         if completion_only_loss is None:
