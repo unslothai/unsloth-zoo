@@ -868,7 +868,8 @@ def _patch_post_init(cls):
 
 def _patch_cpu_fp16_accelerator(trainer_cls):
     """accelerate turns fp16 into a silent fp32 CPU run (no autocast, no scaler); when fp16 is kept
-    (no native bf16), enable CPU autocast and CPU GradScaler before prepare()."""
+    (no native bf16), enable CPU autocast and CPU GradScaler before prepare(). Also clamps accelerate's
+    gradient accumulation to 1, as the GPU route does."""
     original = trainer_cls.create_accelerator_and_postprocess
     if getattr(original, "_unsloth_cpu", False):
         return
@@ -877,6 +878,10 @@ def _patch_cpu_fp16_accelerator(trainer_cls):
     def create_accelerator_and_postprocess(self, *args, **kwargs):
         result = original(self, *args, **kwargs)
         accelerator = getattr(self, "accelerator", None)
+        # transformers 5.0 to 5.5 passes num_steps = gradient_accumulation_steps, so accelerator.backward divides a
+        # loss already normalized over the whole window by num_items_in_batch again (gradients 1 / GA too small).
+        if accelerator is not None and getattr(accelerator, "gradient_accumulation_steps", 1) > 1:
+            accelerator.gradient_accumulation_steps = 1
         if (
             accelerator is not None
             and getattr(self.args, "fp16", False)
