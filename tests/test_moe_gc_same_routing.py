@@ -189,6 +189,37 @@ def test_aligned_weights_slot_matching():
     assert torch.equal(w1.grad, torch.tensor([[1.0, 10.0], [0.0, 0.0]]))
 
 
+def test_aligned_repeated_masked_ids_need_the_same_set_both_ways():
+    """E = 8 masks a slot with id 8. First pass [0, 8, 8], replay [0, 1, 8]: every replay id is in the
+    stored row and every stored id is in the replay row, but expert 1 is new, so no router gradient."""
+    idx0 = torch.tensor([[0, 8, 8], [0, 8, 8]])
+    w0 = torch.tensor([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    idx1 = torch.tensor([[0, 1, 8], [8, 0, 8]])   # token 0 gained expert 1, token 1 same multiset reordered
+    w1 = torch.tensor([[0.6, 0.4, 0.0], [0.0, 1.0, 0.0]], requires_grad = True)
+    out = gcm._blend_checkpoint_routing(idx1, w1, idx0, w0)
+    assert torch.equal(out.detach(), w0)
+    (out * torch.tensor([[10.0, 2.0, 3.0], [10.0, 2.0, 3.0]])).sum().backward()
+    # Token 1: expert 0 (stored slot 0, x10) is replay slot 1. Masked slots route nowhere, so only token 0 matters.
+    assert w1.grad[0].tolist() == [0.0, 0.0, 0.0]
+    assert w1.grad[1, 1].item() == 10.0
+
+
+def test_aligned_nonfinite_slot_stays_in_its_slot():
+    """A nonfinite value in one slot (masked or overflowed) must not turn another slot's value or gradient NaN."""
+    idx0 = torch.tensor([[0, 8]])
+    w0 = torch.tensor([[1.0, 0.0]])
+    w1 = torch.tensor([[1.0, float("inf")]], requires_grad = True)
+    out = gcm._blend_checkpoint_routing(torch.tensor([[0, 8]]), w1, idx0, w0)
+    assert torch.isfinite(out[0, 0])
+    out[0, 0].backward()
+    assert w1.grad.tolist() == [[1.0, 0.0]]
+    # Overflowed upstream gradient on one slot of a reordered row: the other slot keeps its finite gradient.
+    w1 = torch.tensor([[0.4, 0.6]], dtype = torch.float16, requires_grad = True)
+    out = gcm._blend_checkpoint_routing(torch.tensor([[1, 0]]), w1, torch.tensor([[0, 1]]), w1.detach().flip(-1))
+    out.backward(torch.tensor([[float("inf"), 1.0]], dtype = torch.float16))
+    assert w1.grad[0, 0].item() == 1.0 and w1.grad[0, 1].item() == float("inf")
+
+
 def _softmax_topk_renorm(logits, k, index = None):
     """Qwen3-MoE routing: softmax over experts, top-k (or the given ids), renormalized over the chosen set."""
     probs = torch.softmax(logits, dim = -1)
