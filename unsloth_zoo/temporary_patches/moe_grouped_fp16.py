@@ -171,8 +171,9 @@ if triton is not None:
                          + offs_n[None, :] * stride_b2n, mask = mask_k2[:, None] & mask_n[None, :], other = 0.0)
             if SCALE_ACC:
                 # fp16, |scale| > 1: scale * a2 or scale * b2 can overflow fp16 (40000 * 2), so the scale is applied
-                # to the fp32 accumulator: acc / scale + a2 @ b2, then * scale (exact for a power-of-two scale).
-                acc = tl.dot(a2, b2, acc / a2_scale) * a2_scale
+                # to the fp32 accumulator: acc * (1 / scale) + a2 @ b2, then * scale (exact for a power-of-two scale;
+                # one scalar division, two tile multiplies).
+                acc = tl.dot(a2, b2, acc * (1.0 / a2_scale)) * a2_scale
             else:
                 a2 = (a2.to(tl.float32) * a2_scale).to(b2.dtype)
                 acc = tl.dot(a2, b2, acc)
