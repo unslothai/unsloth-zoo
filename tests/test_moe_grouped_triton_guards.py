@@ -683,7 +683,6 @@ def test_traced_grouped_mm_saves_its_input_once_not_per_expert(dtype):
     w = torch.randn(experts, k, n, generator = gen).to(dtype).requires_grad_()
     offsets = torch.arange(1, experts + 1, dtype = torch.int32) * (rows // experts)
     out, saved = _saved_bytes(lambda: MU._grouped_mm_traced(x, w, offsets))
-    # inputs + weight + routing: a masked [M, K] copy per expert would add experts * M * K elements.
     budget = x.numel() * x.element_size() + w.numel() * w.element_size() + rows * 8 + 4 * experts
     assert saved <= budget, (saved, budget)
     g = torch.randn(out.shape, generator = gen).to(dtype)
