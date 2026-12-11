@@ -160,6 +160,8 @@ try:
     # Block masks a CUDA graph captured, by cache key: a replay reads their buffers, so the cache's shape eviction must
     # not free them, and a later miss on the same key reuses the pinned mask instead of building (and pinning) a copy.
     _CAPTURED_BLOCK_MASKS = {}
+    # Built inside a capture: written only on replay, so never handed to another caller; kept alive for its graph.
+    _CAPTURE_BUILT_BLOCK_MASKS = []
 
     def clear_block_mask_cache(release_captured = False):
         """Frees the cached block masks. release_captured = True also frees those a CUDA graph captured: only once
@@ -167,6 +169,7 @@ try:
         _BLOCK_MASK_CACHE.clear()
         if release_captured:
             _CAPTURED_BLOCK_MASKS.clear()
+            _CAPTURE_BUILT_BLOCK_MASKS.clear()
 
     # Fixed at import, like the memory reads above: a single GPU host skips the per-call current-device read.
     _MULTI_GPU = torch.cuda.device_count() > 1
@@ -179,29 +182,32 @@ try:
             return torch.cuda.is_current_stream_capturing()
 
     def _reused_block_mask(mask_mod, bsz, head, M, N, device):
-        if os.environ.get("UNSLOTH_FLEX_MASK_REUSE", "1") == "0":
-            _BLOCK_MASK_CACHE.clear()   # turning reuse off also frees the retained masks
-            return compiled_create_block_mask(mask_mod, bsz, head, M, N, device = device)
         dev = torch.device(device)
         if dev.type == "cuda" and dev.index is None:   # "cuda" means the current device
             dev = torch.device("cuda", torch.cuda.current_device())
+        capturing = dev.type == "cuda" and (
+            torch.cuda.is_current_stream_capturing() or (_MULTI_GPU and _capturing_on_other_device(dev))
+        )
         # Inference tensors cannot be saved for backward, so keep inference mode masks apart
         key = (mask_mod, bsz, head, M, N, dev, torch.is_inference_mode_enabled())
         block_mask = _BLOCK_MASK_CACHE.get(key)
         if block_mask is None:
+            block_mask = _CAPTURED_BLOCK_MASKS.get(key)
+            if block_mask is None and capturing:
+                block_mask = compiled_create_block_mask(mask_mod, bsz, head, M, N, device = dev)
+                _CAPTURE_BUILT_BLOCK_MASKS.append(block_mask)
+                return block_mask
             # Masks grow ~quadratically; only current-shape masks are kept, others are freed.
             for k in [k for k in _BLOCK_MASK_CACHE if k[1:] != key[1:]]:
                 del _BLOCK_MASK_CACHE[k]
             if len(_BLOCK_MASK_CACHE) >= _BLOCK_MASK_CACHE_SIZE:
                 _BLOCK_MASK_CACHE.pop(next(iter(_BLOCK_MASK_CACHE)))
-            block_mask = _CAPTURED_BLOCK_MASKS.get(key)
             if block_mask is None:
                 block_mask = compiled_create_block_mask(mask_mod, bsz, head, M, N, device = dev)
             _BLOCK_MASK_CACHE[key] = block_mask
-        if dev.type == "cuda" and (
-            torch.cuda.is_current_stream_capturing() or (_MULTI_GPU and _capturing_on_other_device(dev))
-        ):
-            _CAPTURED_BLOCK_MASKS.setdefault(key, block_mask)
+        if capturing:
+            # Replay the mask an earlier capture pinned for this key, if any, not this build.
+            block_mask = _CAPTURED_BLOCK_MASKS.setdefault(key, block_mask)
         return block_mask
 
     # An enclosing torch.compile already breaks the graph here (is_inference_mode_enabled is not traceable): run the
@@ -210,6 +216,9 @@ try:
 
     def reused_compiled_create_block_mask(mask_mod, bsz, head, M, N, device = "cuda"):
         """compiled_create_block_mask cached for stateless mask_mods. UNSLOTH_FLEX_MASK_REUSE=0 disables"""
+        if os.environ.get("UNSLOTH_FLEX_MASK_REUSE", "1") == "0":
+            _BLOCK_MASK_CACHE.clear()
+            return compiled_create_block_mask(mask_mod, bsz, head, M, N, device = device)
         if torch.compiler.is_compiling():
             return _reused_block_mask_eager(mask_mod, bsz, head, M, N, device)
         return _reused_block_mask(mask_mod, bsz, head, M, N, device)
