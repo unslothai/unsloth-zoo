@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""gpt-oss 4-bit experts on CPU: the per-expert loop under an enclosing torch.compile, and the bitsandbytes fallback
-stack under traces and fake tensors."""
-
 import types
 
 import pytest
@@ -30,7 +27,7 @@ H, I, E, TOP_K = 16, 8, 4, 2
 
 
 class _Experts(torch.nn.Module):
-    """The attributes torch_native_forward reads, with plain Linear experts (no _grouped_bnb4bit_ready: the loop)."""
+    """Plain Linear experts (no _grouped_bnb4bit_ready), so torch_native_forward takes the loop."""
 
     def __init__(self):
         super().__init__()
@@ -52,9 +49,8 @@ def _routing(tokens, seed):
 @pytest.mark.usefixtures("compile_enabled")
 @pytest.mark.parametrize("scalars", [False, True])
 def test_compiled_caller_does_not_recompile_per_routing(monkeypatch, scalars):
-    # Train mode with LoRA dropout (or the reference with adapters disabled) takes the loop. Its bincount().tolist()
-    # must neither guard an enclosing compile on the per-expert counts (a recompile per routing) nor, with
-    # capture_scalar_outputs (patch_torch_compile sets it), branch on unbacked counts.
+    # The loop's bincount().tolist() must neither guard an enclosing compile on per-expert counts (a recompile per
+    # routing) nor, with capture_scalar_outputs (patch_torch_compile sets it), branch on unbacked counts.
     from torch._dynamo.testing import CompileCounter
     monkeypatch.setattr(GO, "_checkpoint_routing", lambda module, i, w: (i, w))
     experts = _Experts().train()
@@ -119,5 +115,5 @@ def test_fallback_stack_caches_nothing_under_a_dispatch_mode(monkeypatch):
     with _PassDispatch():
         GQ._bnb_fallback_stack(projs, torch.bfloat16)
     assert not hasattr(projs, "_unsloth_grouped_cat_qs")
-    GQ._bnb_fallback_stack(projs, torch.bfloat16)   # eager still caches
+    GQ._bnb_fallback_stack(projs, torch.bfloat16)
     assert hasattr(projs, "_unsloth_grouped_cat_qs")

@@ -320,7 +320,6 @@ def ready_record(experts):
 
 
 def _fallback_traced(projs):
-    """A trace / mode is recording, or a quant tensor is fake (no data_ptr)."""
     if _moe_utils._raw_triton_launch_traced():
         return True
     if _is_fake is None:
@@ -343,8 +342,8 @@ def _bnb_fallback_stack(projs, dtype):
     """Concat-and-dequant through bitsandbytes (the pre-existing grouped path)."""
     import bitsandbytes as bnb
     from bitsandbytes.functional import QuantState
-    # Keyed on every expert's quant tensors (storage and version), so any requantize or edit rebuilds it. Under a trace
-    # or with fake tensors there is no storage to key on, and a cached fake absmax would leak into eager: no cache.
+    # Keyed on every expert's quant tensors (storage and version). Under a trace or with fake tensors there is no
+    # storage to key on, and a cached fake absmax would leak into eager: no cache.
     key = None if _fallback_traced(projs) else tuple(_quant_key(getattr(p, "base_layer", p).weight) for p in projs)
     cached = getattr(projs, "_unsloth_grouped_cat_qs", None) if key is not None else None
     cache = cached[1] if cached is not None and cached[0] == key else None

@@ -3230,17 +3230,14 @@ TEMPORARY_PATCHES.append(patch_mxfp4_gpt_oss_for_lora)
 
 @torch.compiler.disable
 def _bnb4bit_expert_loop(self, hidden_states, router_indices, routing_weights, batch_size, num_tokens, num_experts, top_k):
-    """The per-expert loop of torch_native_forward. Opaque to an enclosing torch.compile: its bincount().tolist()
-    would otherwise break the graph mid-forward and guard the resumed frame on the per-expert counts (a recompile per
-    routing). Eager runs the same code."""
+    """Per-expert loop of torch_native_forward, opaque to torch.compile: its bincount().tolist() would break the graph and recompile per routing."""
     with torch.no_grad():
-        flat_experts = router_indices.flatten()  # [tokens * topk]
+        flat_experts = router_indices.flatten()
         token_ids = torch.arange(num_tokens, device=hidden_states.device).repeat_interleave(top_k)
 
         sorted_idx = flat_experts.argsort(stable=True)
         sorted_tokens = token_ids[sorted_idx]
 
-        # bincount on purpose: the .tolist() below already syncs.
         counts = torch.bincount(flat_experts, minlength=num_experts).tolist()
 
     next_states = torch.zeros_like(hidden_states, dtype=torch.float32, device=hidden_states.device)
@@ -3251,7 +3248,6 @@ def _bnb4bit_expert_loop(self, hidden_states, router_indices, routing_weights, b
         if count == 0:
             continue
 
-        # Use pre-computed indices (no torch.where needed)
         token_idx = sorted_tokens[offset:offset + count]
         current_state = hidden_states[token_idx]
 
