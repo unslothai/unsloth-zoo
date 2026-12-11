@@ -17500,15 +17500,16 @@ _QSA_PREFILL_CONTRACT = {
 }
 
 
-def _qsa_prefill_route(native, bindings, plan_of, indexed, supported, attend):
+def _qsa_prefill_route(native, bindings, plan_of, indexed, routes):
     def dispatch_qsa_attention(queries, keys, values, block_indices, query_ends, *, cache, scale, block_size,
                                causal, mask, mask_factory, allow_sparse_decode = False):
         from .utils import mlx_training_patches_active  # training takes native, the training wrapper once installed
         if (not mlx_training_patches_active() and _bindings_intact(bindings)
                 and plan_of(queries, keys, values, block_indices, query_ends, block_size = block_size, causal = causal,
-                            allow_sparse_decode = allow_sparse_decode) is indexed
-                and supported(queries, keys, block_indices, block_size)):
-            return attend(queries, keys, values, block_indices, query_ends, scale)
+                            allow_sparse_decode = allow_sparse_decode) is indexed):
+            for supported, attend in routes:
+                if supported(queries, keys, block_indices, block_size):
+                    return attend(queries, keys, values, block_indices, query_ends, scale)
         return native(queries, keys, values, block_indices, query_ends, cache = cache, scale = scale,
                       block_size = block_size, causal = causal, mask = mask, mask_factory = mask_factory,
                       allow_sparse_decode = allow_sparse_decode)
@@ -17573,8 +17574,8 @@ def fused_qsa_attention(model, *, _modules = None):
 
 
 def fast_qsa_prefill(model, *, _modules = None):
-    """Run mlx-vlm's indexed QSA prefill on the neural accelerators (Qwen3.8 layout), or on GPUs without
-    them on simdgroup matrices, once the kernel passes a probe. Not bitwise, as its fp32 sums run in another
+    """Run mlx-vlm's indexed QSA prefill on the neural accelerators where their kernel covers the layout (Qwen3.8),
+    else on simdgroup matrices, each once its kernel passes a probe. Not bitwise, as its fp32 sums run in another
     order, but measured no less accurate than stock against fp32 attention. Other calls keep the native
     kernel. `dispatch_qsa_attention` is rebound process-wide while any scope is open.
     `UNSLOTH_MLX_FAST_QSA=0` turns the route off."""
@@ -17582,17 +17583,19 @@ def fast_qsa_prefill(model, *, _modules = None):
         kernels = sys.modules.get("mlx_vlm.models.qwen4_exp.qsa_kernel")
         if kernels is None or os.environ.get("UNSLOTH_MLX_FAST_QSA", "1") == "0":
             return
+        # The tensor-unit kernel covers one measured layout; other layouts take the simdgroup kernel.
+        routes = []
         if nax.kernel_probe_passed(attention.PREFILL_PROBE_KEY, attention.__name__, "probe_fast_prefill"):
-            supported, attend = attention.fast_prefill_supported, attention.fast_prefill_attention
-        elif nax.kernel_probe_passed(attention.SIMD_PREFILL_PROBE_KEY, attention.__name__, "probe_simd_prefill",
-                                     mx.metal.is_available):
-            supported, attend = attention.simd_prefill_supported, attention.simd_prefill_attention
-        else:
+            routes.append((attention.fast_prefill_supported, attention.fast_prefill_attention))
+        if nax.kernel_probe_passed(attention.SIMD_PREFILL_PROBE_KEY, attention.__name__, "probe_simd_prefill",
+                                   mx.metal.is_available):
+            routes.append((attention.simd_prefill_supported, attention.simd_prefill_attention))
+        if not routes:
             return
         _qsa_enter(entered, "prefill", _QSA_PREFILL_CONTRACT, language, "dispatch_qsa_attention",
                    lambda native, bindings: _qsa_prefill_route(
                        native, bindings, kernels.select_qsa_execution_plan,
-                       kernels.QSAExecutionPlan.INDEXED_SPARSE_PREFILL, supported, attend))
+                       kernels.QSAExecutionPlan.INDEXED_SPARSE_PREFILL, routes))
 
     return _qsa_routes(model, _modules, enter)
 

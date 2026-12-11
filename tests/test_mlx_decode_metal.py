@@ -1231,6 +1231,25 @@ def test_qsa_prefill_route_takes_the_simdgroup_kernel_without_tensor_units(monke
     assert calls == [20, 30, 41]
 
 
+def test_qsa_prefill_route_takes_the_simdgroup_kernel_for_a_layout_the_tensor_units_skip(monkeypatch):
+    from mlx_vlm.models.qwen4_exp import qsa_kernel
+    attention, fast, simd = _qsa_layer(), [], []
+    _qsa_prefill_scope(monkeypatch, fast)
+    monkeypatch.setattr(mlx_attention, "fast_prefill_supported", lambda queries, *args: queries.shape[2] >= 35)
+    monkeypatch.setattr(mlx_attention, "simd_prefill_supported", lambda queries, *args: queries.shape[2] >= 25)
+    monkeypatch.setattr(mlx_attention, "simd_prefill_attention", lambda q, k, v, blocks, ends, scale: simd.append(
+        q.shape[2]) or qsa_kernel.qsa_sparse_attention(q, k, v, blocks, ends, scale = scale, block_size = 4))
+    expected = _qsa_run(attention)
+    with decode.inference_scopes(attention):
+        for actual, out in zip(_qsa_run(attention), expected):
+            _equal(actual, out)
+    assert fast == [41] and simd == [30]  # the 20-row call is covered by neither and stays native
+    monkeypatch.setattr(nax, "kernel_probe_passed", lambda key, *args: key != mlx_attention.SIMD_PREFILL_PROBE_KEY)
+    with decode.inference_scopes(attention):
+        _qsa_run(attention)
+    assert fast == [41, 41] and simd == [30]  # a failed simdgroup probe leaves its layouts native
+
+
 def test_qsa_prefill_route_keeps_working_after_training(monkeypatch):
     from unsloth_zoo.mlx import utils
     attention, calls = _qsa_layer(), []
