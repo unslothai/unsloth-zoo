@@ -2421,9 +2421,7 @@ class BlockSwap:
         return moved, nbytes
 
     def promote_host_to_vram(self, budgets):
-        """Serve raw host-RAM layers from spare card memory (`budgets`: card -> bytes it may give): each gets a card
-        copy of its stored bytes, the state a codec-refused VRAM-tier layer already has, so a fetch becomes an on-card
-        copy instead of a PCIe transfer. The swap schedule and the slot pool stay as they are. Returns (layers, bytes)."""
+        """Copy host RAM layers to card memory (`budgets`: card -> bytes); schedule and slot pool are unchanged."""
         if not budgets or os.environ.get("UNSLOTH_OFFLOAD_HOST_TO_VRAM", "1").strip().lower() in (
                 "0", "false", "no", "off"):
             return 0, 0
@@ -2716,7 +2714,7 @@ class BlockSwap:
                     f"by a {'trainable ' if cur.requires_grad else ''}{tuple(cur.shape)} {cur.dtype} weight on "
                     f"{cur.device} (was {tuple(shape)} {dt}). Replace swapped weights only in place, with the same "
                     "shape and dtype, or turn offload_layers off for this model.")
-            # A raw layer on its card (promote_host_to_vram, the raw VRAM tier) takes the value like a host RAM one.
+            # A raw layer on its card (promote_host_to_vram) takes the value like a host RAM one.
             if b.disk is not None or b.compressed() or len(b.host) != len(b.params) or any(h is None for h in b.host):
                 raise ValueError(
                     f"Unsloth: offload_layers keeps layer {li}'s {name} "
