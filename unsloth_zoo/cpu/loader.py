@@ -1590,6 +1590,7 @@ class FastCPUModel:
 
         # Raises before PEFT touches the model.
         lora_dtype = _cpu_lora_dtype(kwargs.pop("lora_dtype", None))
+        _pop_gpu_loader_kwargs({"qat_scheme": kwargs.pop("qat_scheme", None)})
         if isinstance(model, PeftModel):
             # Reloaded LoRA checkpoint: a second get_peft_model would reset the saved adapter weights.
             _print("this model already has LoRA adapters, keeping them.")
@@ -1639,9 +1640,21 @@ class FastCPUModel:
                 target_modules = [m for m in target_modules if m not in embeddings]
                 modules_to_save = list(dict.fromkeys([*(modules_to_save or []), *embeddings]))
             target_modules = _with_fused_projections(list(target_modules), leaf_names)
-        for key in ("finetune_vision_layers", "finetune_language_layers", "finetune_attention_modules",
-                    "finetune_mlp_modules", "temporary_location", "qat_scheme"):
-            kwargs.pop(key, None)
+        kwargs.pop("temporary_location", None)
+        selected = {key: kwargs.pop(key, True) for key in (
+            "finetune_vision_layers", "finetune_language_layers", "finetune_attention_modules", "finetune_mlp_modules")}
+        # As on GPU: switching off attention or MLP narrows the targets (a custom regex string stays as written).
+        narrowed = not (selected["finetune_attention_modules"] and selected["finetune_mlp_modules"])
+        if narrowed and not remapped_targets and (target_modules == "all-linear" or not isinstance(target_modules, str)):
+            from unsloth_zoo.peft_utils import get_peft_regex
+            regex = get_peft_regex(
+                model, target_modules = None if isinstance(target_modules, str) else target_modules, **selected)
+            if layers_to_transform is None:
+                target_modules = regex
+            else:
+                # PEFT refuses layers_to_transform beside a regex and skips it for full names, so drop the root.
+                target_modules = sorted({name.split(".", 1)[-1] for name, _ in model.named_modules()
+                                         if re.fullmatch(regex, name)})
         torch.manual_seed(random_state)
         import inspect
         ensure_weight_tying = kwargs.pop("ensure_weight_tying", None)
