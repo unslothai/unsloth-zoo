@@ -37,6 +37,9 @@ def test_every_training_return_goes_through_it():
     native = inspect.getsource(gpt_oss.torch_native_forward)
     assert "return grouped\n" not in native
     assert "torch.float32 if self.training" not in native
-    assert native.count("_bnb4bit_training_out(") == 2
+    # The grouped return here, the per-expert loop's in its compile-opaque helper.
+    loop = inspect.getsource(gpt_oss._bnb4bit_expert_loop)
+    assert native.count("_bnb4bit_training_out(") == 1 and loop.count("_bnb4bit_training_out(") == 1
+    assert "return _bnb4bit_expert_loop(" in native and "torch.float32 if self.training" not in loop
     cls = next(c for c in vars(gpt_oss).values() if inspect.isclass(c) and hasattr(c, "_forward_grouped_bnb4bit"))
     assert "_bnb4bit_training_out(grouped, hidden_states)" in inspect.getsource(cls.forward)
