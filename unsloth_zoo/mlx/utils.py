@@ -7291,8 +7291,9 @@ def _shuffled_full_batch_schedule(
     sort_key,
     num_batches,
     seed,
+    keep_remainder=False,
 ):
-    if row_count < batch_size:
+    if row_count < (1 if keep_remainder else batch_size):
         raise ValueError(
             f"Dataset must have at least batch_size={batch_size}"
             f" examples but only has {row_count}."
@@ -7300,7 +7301,7 @@ def _shuffled_full_batch_schedule(
     indices = sorted(range(row_count), key=sort_key)
     groups = [
         tuple(indices[start : start + batch_size])
-        for start in range(0, row_count - batch_size + 1, batch_size)
+        for start in range(0, row_count if keep_remainder else row_count - batch_size + 1, batch_size)
     ]
     # Plan-local RNG through _normalize_seed: same permutation stream as the
     # historical np.random.seed(int(seed)) global path for explicit seeds,
@@ -7318,7 +7319,7 @@ def _shuffled_full_batch_schedule(
 
 
 def _create_tokenized_text_plan(tokenized, batch_size, max_seq_length,
-                                num_batches=None, seed=42, pad_id=0):
+                                num_batches=None, seed=42, pad_id=0, keep_remainder=False):
     """Plan pretokenized rows with mlx-lm's sorting and shuffle contract."""
     tokenized = [
         row for row in tokenized
@@ -7330,6 +7331,7 @@ def _create_tokenized_text_plan(tokenized, batch_size, max_seq_length,
         sort_key=lambda index: len(tokenized[index][0]),
         num_batches=num_batches,
         seed=seed,
+        keep_remainder=keep_remainder,
     )
     return FiniteTextBatchPlan(
         _finite_text_rows(tokenized),
@@ -12789,6 +12791,7 @@ def _create_default_text_plan(
     *,
     num_batches=None,
     seed=42,
+    keep_remainder=False,
 ):
     """Build the CPU equivalent of mlx-lm's finite text batch schedule."""
     schedule, cycle_length = _shuffled_full_batch_schedule(
@@ -12797,6 +12800,7 @@ def _create_default_text_plan(
         sort_key=dataset.itemlen,
         num_batches=num_batches,
         seed=seed,
+        keep_remainder=keep_remainder,
     )
     rows = _finite_text_rows(
         [dataset[index] for index in range(len(dataset))],
@@ -12827,6 +12831,8 @@ def _create_text_batch_plan(dataset, tokenizer, batch_size, max_seq_length,
     """Build a finite CPU text plan via mlx_lm iterate_batches: length-sorted, padded to the batch max rounded to a
     multiple of 32, capped at max_seq_length; tokenized by TextDataset to match mlx_lm.lora; DDP batch_size is
     per-rank, comm_group pads tail batches so ranks get equal counts."""
+    # "empty" padding means eval, which scores every row; training keeps mlx-lm's full batches.
+    keep_remainder = distributed_pad_mode == "empty"
     dataset = _ensure_reiterable_text_dataset(dataset)
     tokenized, saw_pretokenized = _prepare_pretokenized_text_dataset(
         dataset,
@@ -12842,6 +12848,7 @@ def _create_text_batch_plan(dataset, tokenizer, batch_size, max_seq_length,
             num_batches=num_batches,
             seed=seed,
             pad_id=_mlx_text_pad_id(tokenizer),
+            keep_remainder=keep_remainder,
         )
     if assistant_only_loss:
         _validate_mlx_text_assistant_only_dataset(dataset)
@@ -12872,6 +12879,7 @@ def _create_text_batch_plan(dataset, tokenizer, batch_size, max_seq_length,
                 num_batches=num_batches,
                 seed=seed,
                 pad_id=_mlx_text_pad_id(tokenizer),
+                keep_remainder=keep_remainder,
             )
         if assistant_only_loss:
             raise ValueError(
@@ -12916,6 +12924,7 @@ def _create_text_batch_plan(dataset, tokenizer, batch_size, max_seq_length,
         max_seq_length,
         num_batches=num_batches,
         seed=seed,
+        keep_remainder=keep_remainder,
     )
 
 
