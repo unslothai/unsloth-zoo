@@ -1250,6 +1250,68 @@ def patch_peft_lora_autocast_input():
     return True
 
 
+def _rank_side_scaling(layer, x, args, kwargs):
+    """PEFT forms lora_B(lora_A(x)) * scaling: a full [tokens, out_features] multiply forward and backward per LoRA
+    layer, even at scaling 1. A power of two scales exactly, so lora_B(lora_A(x) * scaling) has the same bits with the
+    multiply on the [tokens, r] side (or none at scaling 1). Returns the active (adapter, scaling) pairs when every
+    one is vanilla, bias free and power of two scaled on a CPU input, else None (PEFT's forward runs)."""
+    if not isinstance(x, torch.Tensor) or x.device.type != "cpu" or args or kwargs:
+        return None
+    if getattr(layer, "disable_adapters", True) or getattr(layer, "merged", True):
+        return None
+    lora_A, lora_B = getattr(layer, "lora_A", None), getattr(layer, "lora_B", None)
+    dropouts, scalings = getattr(layer, "lora_dropout", None), getattr(layer, "scaling", None)
+    variants = getattr(layer, "lora_variant", None)
+    if lora_A is None or lora_B is None or dropouts is None or not isinstance(scalings, dict) or variants is None:
+        return None
+    plan = []
+    for adapter in layer.active_adapters:
+        if adapter not in lora_A:
+            continue
+        if adapter in variants or adapter not in lora_B or adapter not in dropouts:
+            return None
+        A, B, scaling = lora_A[adapter], lora_B[adapter], scalings.get(adapter)
+        if type(A) is not torch.nn.Linear or type(B) is not torch.nn.Linear or B.bias is not None:
+            return None
+        if type(scaling) not in (int, float) or not math.isfinite(scaling) or scaling <= 0 or \
+                math.frexp(scaling)[0] != 0.5:
+            return None
+        plan.append((adapter, float(scaling)))
+    return plan
+
+
+def patch_peft_lora_rank_side_scaling():
+    """CPU LoRA: scale on the rank side (exact for power of two scalings); UNSLOTH_CPU_LORA_RANK_SCALING=0 disables."""
+    try:
+        from peft.tuners.lora.layer import Linear as LoraLinear
+    except Exception:
+        return False
+    original = LoraLinear.forward
+    if getattr(original, "_unsloth_cpu", False):
+        return True
+
+    @functools.wraps(original)
+    def forward(self, x, *args, **kwargs):
+        plan = _rank_side_scaling(self, x, args, kwargs)
+        if plan is None:
+            return original(self, x, *args, **kwargs)
+        result = self.base_layer(x)
+        result_dtype = result.dtype
+        for adapter, scaling in plan:
+            lora_A = self.lora_A[adapter]
+            x = self._cast_input_dtype(x, lora_A.weight.dtype)
+            hidden = lora_A(self.lora_dropout[adapter](x))
+            if scaling != 1.0:
+                hidden = hidden * scaling
+            result = result + self.lora_B[adapter](hidden)
+        return result.to(result_dtype)
+
+    forward._unsloth_cpu = True
+    forward._unsloth_original = original
+    LoraLinear.forward = forward
+    return True
+
+
 class _Bf16StoredLinearFunction(torch.autograd.Function):
     """F.linear with a frozen bf16 weight upcast per call; saves the bf16 weight, backward is dX = dY @ W."""
 
