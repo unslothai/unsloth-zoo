@@ -1048,8 +1048,10 @@ class _FakeGraph:
 
     def __init__(self):
         self.callbacks = []
+        self.synchronized = False
 
-    def register_destroy_callback(self, cb):
+    def register_destroy_callback(self, cb, *, synchronize_before_release = False):
+        self.synchronized |= synchronize_before_release
         self.callbacks.append(cb)
 
     def reset(self):   # torch fires the cycle's destroy callbacks on reset; the graph may then be captured again
@@ -1108,6 +1110,8 @@ def test_warm_captured_mask_is_unpinned_when_its_last_graph_retires(monkeypatch)
         assert build(utils.causal_mask, None, None, 128, 128, device = dev) is warm
         assert build(utils.causal_mask, None, None, 128, 128, device = dev) is warm
         cuda.capturing = set()
+    # Unpinning can free what an in-flight replay reads, so torch must sync the graph's streams before the callback.
+    assert all(graph.synchronized for graph in graphs)
     build(utils.causal_mask, None, None, 256, 256, device = dev)   # evicts the 128 shape from the eager cache
     graphs[0].reset()
     assert sum(m is warm for m in _pinned(pins)) == 1

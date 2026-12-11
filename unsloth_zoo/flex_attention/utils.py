@@ -225,7 +225,8 @@ try:
                         _unpin_captured(keys)
                         keys.clear()
 
-                    graph.register_destroy_callback(release)
+                    # Dropping the pin can free buffers a replay still in flight reads: sync its streams first.
+                    graph.register_destroy_callback(release, synchronize_before_release = True)
                     _CAPTURE_PINNED_KEYS[graph] = keys
             except Exception:   # no graph object or per-cycle release hook (torch < 2.14), or not weak referenceable
                 keys = None
