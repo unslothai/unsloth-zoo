@@ -595,6 +595,9 @@ def _layout_case(layout):
     buf = _route_buffer(ids, ltk, old.clone(), sampling, mask)
     if "tool_mask" in loss_kwargs:
         buf["tool_mask"] = loss_kwargs["tool_mask"]
+    # On the route's device already: the loss must get the buffered pi_old object itself, keep mask attached.
+    buf = {k: v.to(route.DEVICE) for k, v in buf.items()}
+    loss_kwargs = {k: v.to(route.DEVICE) for k, v in loss_kwargs.items()}
     return route, ids, buf, old, sampling, adv, mask, extra, loss_kwargs
 
 
@@ -617,20 +620,20 @@ def test_retained_count_equals_the_scored_set_fp64(monkeypatch, layout, threshol
                                adv = adv, use_vllm = True, is_correction = True, _buffered_inputs = buffered,
                                completion_mask = mask, mini_batch = ids.shape[0], loss_kwargs = loss_kwargs, **extra)
     n = int(buffered[0][rr._ROLLOUT_RS_RETAINED_KEY].item())
-    loss_mask = out[6].to(torch.bool)
-    keep = buf["old_per_token_logps"]._unsloth_rollout_rs_keep
-    scored = (out[4].detach().reshape(loss_mask.shape) > 0) & loss_mask
+    loss_mask = out[6].cpu().to(torch.bool)
+    keep = buf["old_per_token_logps"]._unsloth_rollout_rs_keep.cpu()
+    scored = (out[4].detach().cpu().reshape(loss_mask.shape) > 0) & loss_mask
     assert int(scored.sum()) == n == int(keep.sum()) > 0, (int(scored.sum()), n)
     assert torch.equal(scored, keep)
     if threshold == "1e9":
         assert n == int(loss_mask.sum())
-    coef = out[5].detach().double().reshape(loss_mask.shape)
-    aligned = rr.align_logprobs_with_mask(sampling.double(), out[6].long())
+    coef = out[5].detach().cpu().double().reshape(loss_mask.shape)
+    aligned = rr.align_logprobs_with_mask(sampling.double(), loss_mask.long())
     w = torch.exp(old.double() - aligned).clamp(max = 3.0)
     a = adv.double().unsqueeze(1)
     pol = -torch.min(coef * a, coef.clamp(0.8, 1.28) * a) * w
     want = torch.where(scored, pol, torch.zeros_like(pol)).sum() / n
-    torch.testing.assert_close(out[0].detach().double(), want, rtol = 1e-5, atol = 1e-7)
+    torch.testing.assert_close(out[0].detach().cpu().double(), want, rtol = 1e-5, atol = 1e-7)
     assert all(torch.isfinite(g).all() for g in grads.values())
 
 
