@@ -81,7 +81,7 @@ def _step(model, x, amp_dtype):
     x = x.clone().requires_grad_(True)
     with torch.autocast("cpu", dtype = amp_dtype, enabled = amp_dtype is not None, cache_enabled = False):
         out = model(x)
-        loss = (out.float() * torch.linspace(-1, 1, out.numel()).view_as(out)).sum()  # no scalar multiply
+        loss = (out.float() * torch.linspace(-1, 1, out.numel()).view_as(out)).sum()
     loss.backward()
     grads = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
     grads["input"] = x.grad.clone()
@@ -152,7 +152,7 @@ def test_peft_forward_kept_or_same_bits(case, stock_forward):
     if case in ("dropout", "two_adapters"):
         assert ref[3] > 0 and new[3] == 0  # vanilla adapters: still the rank-side path
     else:
-        assert new[3] == ref[3]  # PEFT's own forward
+        assert new[3] == ref[3]
     assert torch.equal(new[1], ref[1])
     for name in ref[2]:
         assert torch.equal(new[2][name], ref[2][name]), name
