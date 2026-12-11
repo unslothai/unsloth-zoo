@@ -3689,9 +3689,22 @@ def sft_prepare_dataset(
                 return text
             return text + _text_eos
 
+        # The tokenizer's own truncation keeps the start, so keep_end slices the end here, as the other row layouts do.
+        text_keep_end = do_truncation and isinstance(max_seq_length, int) and max_seq_length > 0 and \
+            getattr(args, "truncation_mode", "keep_start") == "keep_end" and \
+            not locals().get("_unsloth_wrapped_packing", False)
+        text_cut = slice(-max_seq_length, None) if text_keep_end else None
+
         def _tokenize(example):
             texts = example[dataset_text_field] if not do_formatting_func else formatting_func(example)
             texts = [_with_eos(t) for t in texts] if isinstance(texts, (list, tuple)) else _with_eos(texts)
+            if text_keep_end:
+                full = tokenizer(
+                    texts, return_token_type_ids = _needs_token_type_ids, add_special_tokens = add_special_tokens,
+                )
+                if isinstance(texts, str):
+                    return {k: v[text_cut] for k, v in full.items()}
+                return {k: [row[text_cut] for row in v] for k, v in full.items()}
             return tokenizer(
                 texts,
                 truncation = do_truncation,
