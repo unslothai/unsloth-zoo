@@ -222,21 +222,22 @@ def _pread_into(fd, view, offset, need):
 
 def read_ranges(jobs, alongside = ()):
     """Fill each (fd, offset, writable memoryview) job; positional reads release the GIL, so a batch spread over the pool runs at the storage's queue depth.
-    The ``alongside`` jobs, reads the page cache likely holds, run on the calling thread meanwhile."""
+    Meanwhile the calling thread runs ``alongside``: jobs the page cache likely holds, or a callable."""
 
     def run(part):
         for fd, offset, view in part:
             _read_all(fd, view, offset)
 
+    beside = alongside if callable(alongside) else lambda: run(alongside)
     if len(jobs) <= _SERIAL_READS:
         run(jobs)
-        run(alongside)
+        beside()
         return
     parts = min(_READ_THREADS, len(jobs))
     pool = _reader_pool()
     futures = [pool.submit(run, jobs[i::parts]) for i in range(parts)]
     try:
-        run(alongside)
+        beside()
     finally:
         # Every worker is done with the views before a failure is raised: their caller may then reuse them.
         wait(futures)
@@ -334,7 +335,8 @@ class _Field:
         self.row_bytes = int(np.prod(self.shape)) * np.dtype(self.transport).itemsize
         self.map = None
         if mapped:
-            self.map = np.memmap(path, dtype = np.uint8, mode = "r", offset = offset, shape = (shape[0], self.row_bytes))
+            # A plain view: np.memmap's subclass hooks make each fancy-indexed gather cost a third more.
+            self.map = np.memmap(path, dtype = np.uint8, mode = "r", offset = offset, shape = (shape[0], self.row_bytes)).view(np.ndarray)
         self.apart = None
         if tensor is not tensors[0]:
             self.apart = [(store.fd(store.specs[t][0]), store.specs[t][3]) for t in tensors]
@@ -460,6 +462,7 @@ class DiskEmbedding(nn.Module):
                 for table, fd in zip(tables, fds):
                     table.fields[0].fd = fd
         object.__setattr__(self, "_cache", cache)
+        object.__setattr__(self, "_planes", None)
         self.dims = dims
         self.normalize_zero = normalize_zero
 
@@ -526,8 +529,8 @@ class DiskEmbedding(nn.Module):
         return self._shaped(values, x), fill
 
     def _read(self, shard, local, views):
-        """Read row ``local[i]`` of table ``shard[i]`` into ``views[f][i]`` for each field ``f``. With a row cache, misses
-        are read uncached on the pool. Otherwise rows read before, which the page cache likely holds, are read on this
+        """Read row ``local[i]`` of table ``shard[i]`` into ``views[f][i]`` for each field ``f``. With a row cache, misses'
+        codes are read uncached on the pool. Otherwise rows read before, which the page cache likely holds, are read on this
         thread while the pool reads the new ones; when a sampled one has left the page cache, all go to the pool."""
         if self._cache is not None:
             return self._read_uncached(shard, local, views)
@@ -558,12 +561,28 @@ class DiskEmbedding(nn.Module):
                 for view, start, end in zip(views, [0] + ends, ends):
                     view[at] = rows[:, start:end]
         miss = np.flatnonzero(~hit)
+        shards, rows = shard[miss], local[miss]
+        with cache.lock:
+            warming = self._planes
+            if miss.size and warming is None:
+                object.__setattr__(self, "_planes", _warm_planes(self._tables))
+        first = self._tables[int(shards[0])].fields if miss.size else ()
+        # Warm planes are gathered here while the pool reads the codes: one pool job a row, not three.
+        here = (len(first) > 1 and warming is not None and not warming.is_alive()
+                and _in_core(first[1].map, int(rows[0]), first[1].row_bytes))
         jobs = []
-        for position, index, row in zip(miss.tolist(), shard[miss].tolist(), local[miss].tolist()):
+        for position, index, row in zip(miss.tolist(), shards.tolist(), rows.tolist()):
             table = self._tables[index]
-            for field, view in zip(table.fields, views):
+            for field, view in zip(table.fields[:1] if here else table.fields, views):
                 jobs.append((field.fd, field.offset + row * field.row_bytes, memoryview(view[position])))
-        read_ranges(jobs)
+
+        def gather():
+            for index in np.unique(shards).tolist():
+                chosen = shards == index
+                for field, view in zip(self._tables[index].fields[1:], views[1:]):
+                    view[miss[chosen]] = field.map[rows[chosen]]
+
+        read_ranges(jobs, gather if here else ())
         if miss.size:
             with cache.lock:
                 cache.rows[slots[miss]] = np.concatenate([view[miss] for view in views], axis = 1)
@@ -763,7 +782,8 @@ def offload_ple(model, model_dir, fraction, *, cast_dtype = None):
         sharded = type(module).__name__ == "ShardedEmbedding"
         dims = module.dims if sharded or quantization is not None else module["weight"].shape[-1]
         replacement = DiskEmbedding(tables, quantization, dims, normalize_zero = sharded)
-        object.__setattr__(replacement, "_planes", _warm_planes(tables))
+        if replacement._cache is None:  # with a row cache, the first read warms them: the weight load would evict them
+            object.__setattr__(replacement, "_planes", _warm_planes(tables))
         _replace_module(model, path, replacement)
         on_disk, resident = replacement.offload_bytes()
         report["tables"] += 1

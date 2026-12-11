@@ -655,6 +655,7 @@ def test_staged_spins_skip_plain_steps_and_turn_off_after_repeated_bound_hits(mo
 
 
 def test_offloaded_quantized_tables_warm_their_scale_planes(tmp_path, monkeypatch):
+    monkeypatch.setattr(zoo_offload.sys, "platform", "linux")
     name, module = _table("sharded_quantized")
     model = _lazy_copy(lambda: _holder(name, module), str(tmp_path))
     read, spans = os.preadv, []
@@ -729,10 +730,20 @@ def test_offloaded_rows_are_read_uncached_once_then_from_the_row_cache(tmp_path,
     offload_ple(model, str(tmp_path), 1.0)
     table, reads, read = _site(model, name), [], zoo_offload.read_ranges
     monkeypatch.setattr(zoo_offload, "read_ranges", lambda jobs, alongside = (): (reads.append(jobs), read(jobs, alongside)))
+    monkeypatch.setattr(zoo_offload, "_warm_planes", lambda tables, warm = zoo_offload._warm_planes: (thread := warm(tables)).join() or thread)  # done at once
+    assert table._planes is None  # warmed at the first read, after the load
     for ids, reference in zip(steps, expected):
         np.testing.assert_array_equal(_bits(table(ids)), _bits(reference))
+    object.__setattr__(table, "_planes", threading.Thread(target = (gate := threading.Event()).wait))  # a warm-up still running
+    table._planes.start()
+    np.testing.assert_array_equal(_bits(table(mx.array([[150]]))), _bits(module(mx.array([[150]]))))
+    gate.set() or table._planes.join()
+    many = mx.arange(11, 1000, 37)[None]  # misses in every shard, past the serial reads
+    np.testing.assert_array_equal(_bits(table(many)), _bits(module(many)))
+    monkeypatch.setattr(zoo_offload, "_in_core", lambda mapped, row, row_bytes: row_bytes == table._tables[0].fields[0].row_bytes)  # planes evicted
+    np.testing.assert_array_equal(_bits(table(mx.array([[143]]))), _bits(module(mx.array([[143]]))))
     fields = len(table._tables[0].fields)
-    assert [len(jobs) for jobs in reads] == [3 * fields, fields, 0]
+    assert [len(jobs) for jobs in reads] == [3 * fields, 1, 0, fields, many.size, fields]
     assert [job[0] in zoo_offload._UNCACHED for job in reads[0]] == ([True] + [False] * (fields - 1)) * 3
     monkeypatch.setattr(zoo_offload, "_ROW_CACHE_BYTES", 1)  # two slots for three rows: one must miss again
     object.__setattr__(table, "_cache", zoo_offload._RowCache(sum(f.row_bytes for f in table._tables[0].fields)))
