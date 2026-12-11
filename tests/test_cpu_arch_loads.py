@@ -121,9 +121,16 @@ model = LlamaForCausalLM(LlamaConfig(vocab_size = 64, hidden_size = 32, intermed
                                      num_hidden_layers = 1, num_attention_heads = 4, num_key_value_heads = 4))
 attn = model.model.layers[0].self_attn
 attn.q_proj = Gemma4ClippableLinear(SimpleNamespace(use_clipped_linears = True), 32, 32)
+# PEFT < 0.22 saves rank_pattern with sorted keys and takes the first key that matches, so a catch-all ".*"
+# beside "q_proj" reloads q_proj at the catch-all rank in plain PEFT whatever Zoo writes. Keep it only where
+# PEFT preserves the order.
+import peft.config as peft_config
+rank_pattern = {"q_proj": 8}
+if "rank_pattern" in getattr(peft_config, "CONFIG_KEYS_WITH_PRESERVED_ORDER", ()):
+    rank_pattern[".*"] = 4
 try:
     peft_model = FastCPUModel.get_peft_model(model, r = 4, target_modules = ["q_proj", "v_proj"],
-                                             rank_pattern = {"q_proj": 8, ".*": 4}, layers_to_transform = [0],
+                                             rank_pattern = rank_pattern, layers_to_transform = [0],
                                              exclude_modules = ["o_proj"])
     ids = torch.tensor([[1, 2, 3, 4]])
     peft_model(input_ids = ids, labels = ids).loss.backward()
