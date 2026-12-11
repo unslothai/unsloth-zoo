@@ -670,13 +670,20 @@ def test_compile_ops_bitwise_eager(monkeypatch):
 
 
 @needs_kernel
-def test_compile_recompiles_at_most_once_across_threshold(monkeypatch):
-    """Under dynamic shapes M <= limit * E is a guard: crossing it recompiles once, then nothing."""
+def test_compile_never_recompiles_across_threshold(monkeypatch, request):
     _skip_unless_forcing_engages()
     if not MU._check_torch_grouped_mm_supported():
         pytest.skip("torch._grouped_mm unsupported here")
     from torch._dynamo.testing import CompileCounterWithBackend
     _force_on(monkeypatch, max_rows = 16)     # E = 4: Triton up to 64 rows
+    # No FX graph cache: an older checkout's identical graph would reload its M guards.
+    import torch._inductor.config as inductor_config
+    no_cache = inductor_config.patch(fx_graph_cache = False)   # the config's own patch: setattr / delattr breaks it
+    no_cache.__enter__()
+    request.addfinalizer(lambda: no_cache.__exit__(None, None, None))
+    # Eager first, above and below the cutoff: the one-time grouped_mm probes then never flip a global under the trace.
+    for counts in ([8, 0, 20, 12], [40, 0, 50, 20]):
+        _lora_run(_lora_block, _lora_case(counts, torch.bfloat16))
     torch._dynamo.reset()
     counter = CompileCounterWithBackend("inductor")
     compiled_fn = torch.compile(_lora_block, fullgraph = True, dynamic = True, backend = counter)
@@ -685,12 +692,13 @@ def test_compile_recompiles_at_most_once_across_threshold(monkeypatch):
         case = _lora_case(counts, torch.bfloat16)
         before = _calls()
         out = _lora_run(compiled_fn, case)
+        engaged = _calls()["gemm"] > before["gemm"]   # before the eager reference, which launches too
         ref = _lora_run(_lora_block, case)
-        engaged = _calls()["gemm"] > before["gemm"]
         seen.append((sum(counts), engaged))
         assert engaged == (sum(counts) <= 64), seen
         assert torch.allclose(out[0].float(), ref[0].float(), rtol = 2e-2, atol = 2e-2)
-    assert counter.frame_count <= 2, (counter.frame_count, seen)
+    from torch._dynamo.utils import guard_failures
+    assert counter.frame_count == 1, (counter.frame_count, seen, {k.co_name: v for k, v in guard_failures.items()})
 
 
 @needs_kernel

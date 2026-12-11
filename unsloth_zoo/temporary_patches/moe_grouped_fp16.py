@@ -86,6 +86,7 @@ if triton is not None:
         E_POW2: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,  # num experts pow2 / tile M / N / K
         ENDS: tl.constexpr, GROUP_M: tl.constexpr = 0, EVEN_K: tl.constexpr = False,  # cumulative ends / L2 row-tile group / K % BLOCK_K == 0
         HAS_A2: tl.constexpr = False, ACC_IN: tl.constexpr = False, BLOCK_K2: tl.constexpr = 16,  # LoRA K segment / C += / K2 tile
+        SCALE_B2: tl.constexpr = False,
     ):
         # ENDS: COUNTS holds cumulative row ends. GROUP_M > 0: 1D grid, GROUP_M row tiles at a time (L2 reuse).
         # HAS_A2: a second K segment, C = A @ B + a2_scale * (A2 @ B2[e]) in one fp32 accumulator (K2 <= BLOCK_K2): a
@@ -168,8 +169,13 @@ if triton is not None:
                          mask = mask_m[:, None] & mask_k2[None, :], other = 0.0)
             b2 = tl.load(B2 + (e - E_LO).to(tl.int64) * stride_b2e + offs_k2[:, None] * stride_b2k
                          + offs_n[None, :] * stride_b2n, mask = mask_k2[:, None] & mask_n[None, :], other = 0.0)
-            a2 = (a2.to(tl.float32) * a2_scale).to(b2.dtype)
-            acc = tl.dot(a2, b2, acc)
+            if SCALE_B2:
+                # fp16, |scale| > 1: scale * a2 can overflow (40000 * 2); B entries stay far below 65504 / scale.
+                b2 = (b2.to(tl.float32) * a2_scale).to(b2.dtype)
+                acc = tl.dot(a2.to(b2.dtype), b2, acc)
+            else:
+                a2 = (a2.to(tl.float32) * a2_scale).to(b2.dtype)
+                acc = tl.dot(a2, b2, acc)
         if HAS_BIAS:
             bias = tl.load(BIAS + e.to(tl.int64) * stride_bias_e + offs_n, mask = mask_n, other = 0.0)
             acc += bias.to(tl.float32)[None, :]
@@ -552,7 +558,8 @@ def grouped_gemm(a, b, counts, out_dtype, *, b_trans, e_lo = 0, e_hi = None, num
             grid = (grid[0] * grid[1],)
     if lora is not None:
         a2, b2, a2_scale = lora
-        extra.update(HAS_A2 = True, BLOCK_K2 = max(16, _pow2(a2.shape[1])))
+        extra.update(HAS_A2 = True, BLOCK_K2 = max(16, _pow2(a2.shape[1])),
+                     SCALE_B2 = b2.dtype == torch.float16 and abs(float(a2_scale)) > 1.0)
     else:
         a2, b2, a2_scale = a, b, 1.0
     if acc_in:
