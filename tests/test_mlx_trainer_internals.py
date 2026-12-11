@@ -1637,6 +1637,76 @@ def test_text_conversational_prompt_completion_uses_generation_boundary():
     assert labels.tolist() == [[-100, -100, -100, -100, -100, -100, 3, 4]]
 
 
+class _TextChatTemplateTokenizer:
+    """Renders text; 9 is the default system turn a template opens every conversation with, 30 the tool schema."""
+
+    chat_template = "{{ messages }}"
+    eos_token_id = 99
+
+    def apply_chat_template(
+        self,
+        messages,
+        tokenize=False,
+        add_generation_prompt=False,
+        tools=None,
+        extra_token=0,
+    ):
+        ids = [9] + ([30] if tools else []) + ([extra_token] if extra_token else [])
+        for message in messages:
+            ids.append(10 if message["role"] == "user" else 20)
+            ids.extend(int(part) for part in message["content"].split())
+        if add_generation_prompt:
+            ids.append(20)
+        return "".join(f"{token} " for token in ids)
+
+    def encode(self, text, add_special_tokens=True):
+        return [int(part) for part in text.split()]
+
+
+def _trained_text_tokens(row, **kwargs):
+    from unsloth_zoo.mlx.utils import create_batches
+
+    batch, lengths, _ = create_batches(
+        dataset=[row],
+        tokenizer=_TextChatTemplateTokenizer(),
+        batch_size=1,
+        max_seq_length=16,
+        seed=0,
+        append_eos=False,
+        **kwargs,
+    )[0]
+    start, length = lengths.tolist()[0]
+    return batch.tolist()[0][start:start + length]
+
+
+@pytest.mark.parametrize(("field", "dataset_text_field"), [("messages", "text"), ("chat", "chat")])
+def test_text_messages_row_renders_with_its_tools_and_chat_template_kwargs(field, dataset_text_field):
+    row = {
+        field: [
+            {"role": "user", "content": "1 2"},
+            {"role": "assistant", "content": "3 4"},
+        ],
+        "tools": [{"type": "function"}],
+        "chat_template_kwargs": {"extra_token": 5},
+    }
+
+    tokens = _trained_text_tokens(row, dataset_text_field=dataset_text_field)
+
+    assert tokens == [9, 30, 5, 10, 1, 2, 20, 3, 4]
+
+
+def test_text_conversational_prompt_completion_renders_one_conversation():
+    row = {
+        "prompt": [{"role": "user", "content": "1 2"}],
+        "completion": [{"role": "assistant", "content": "3 4"}],
+        "tools": [{"type": "function"}],
+    }
+
+    tokens = _trained_text_tokens(row, completion_only_loss=False)
+
+    assert tokens == [9, 30, 10, 1, 2, 20, 3, 4]
+
+
 class _AssistantMaskTokenizer:
     chat_template = "{{ messages }}"
     eos_token_id = None
