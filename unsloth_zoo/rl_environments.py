@@ -973,8 +973,9 @@ def create_locked_down_function(function, *, builtins_policy: str = "allowlist")
     _SAFE_IMPORT_MODULES, or walk dunder attributes. Pass "full" for the old
     permissive behaviour.
 
-    Defence in depth, not a real sandbox. It does not bound CPU, memory or
-    recursion. Run genuinely untrusted code in a container.
+    Defence in depth, not a real sandbox. It does not bound CPU or recursion, and
+    memory only when run in a child with memory_limit_mb / UNSLOTH_RL_REWARD_MAX_MEMORY_MB
+    set (see execute_with_time_limit). Run genuinely untrusted code in a container.
     """
     f = load_single_function(function, builtins_policy = builtins_policy)
     # An empty dict is not enough: CPython injects the real builtins module into any globals without a __builtins__ key, undoing the policy.
@@ -1131,31 +1132,91 @@ import traceback
 class RemoteTracebackError(RuntimeError):
     pass
 
-def _run_in_subprocess(func, seconds, args, kwargs, *, start_method="spawn", kill_grace=1.0):
+_MEMORY_LIMIT_ENV = "UNSLOTH_RL_REWARD_MAX_MEMORY_MB"
+
+def _resolve_memory_limit(memory_limit_mb = None):
+    """Bytes a reward child may allocate, from the argument or UNSLOTH_RL_REWARD_MAX_MEMORY_MB; None = unbounded."""
+    if memory_limit_mb is None:
+        value = os.environ.get(_MEMORY_LIMIT_ENV, "").strip()
+        if not value:
+            return None
+        try:
+            memory_limit_mb = float(value)
+        except ValueError:
+            raise ValueError(f"Unsloth: {_MEMORY_LIMIT_ENV} must be a number of MiB, got {value!r}")
+    if memory_limit_mb <= 0:
+        return None
+    return int(memory_limit_mb * 1024 * 1024)
+pass
+
+def _data_segment_bytes():
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmData:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+pass
+
+def _apply_memory_limit(limit_bytes):
+    """
+    Caps new private memory in this (child) process at limit_bytes on top of what it already maps.
+
+    RLIMIT_DATA, not RLIMIT_AS: a child forked from a CUDA trainer inherits a huge virtual address space,
+    so an address space cap fails at once. Since Linux 4.7 RLIMIT_DATA also counts anonymous mmaps, which
+    is where large Python and numpy allocations go, and a refused allocation raises MemoryError.
+    The budget is relative because a forked child already holds the trainer's heap. Linux only.
+    """
+    if not limit_bytes or not sys.platform.startswith("linux"):
+        return False
+    try:
+        import resource
+        cap = _data_segment_bytes() + limit_bytes
+        _, hard = resource.getrlimit(resource.RLIMIT_DATA)
+        if hard != resource.RLIM_INFINITY:
+            cap = min(cap, hard)
+        # The hard limit too, so the reward cannot raise it back.
+        resource.setrlimit(resource.RLIMIT_DATA, (cap, cap))
+        return True
+    except (ImportError, OSError, ValueError):
+        return False
+pass
+
+# Module level, not nested: spawn and forkserver pickle the process target.
+def _subprocess_child(entry_conn, f, a, kw, memory_limit = None):
+    try:
+        _apply_memory_limit(memory_limit)
+        res = f(*a, **(kw or {}))
+        entry_conn.send(("ok", res))
+    except BaseException as e:
+        entry_conn.send(("err", (e.__class__.__name__, str(e), traceback.format_exc())))
+    finally:
+        try:
+            entry_conn.close()
+        except Exception:
+            pass
+pass
+
+def _run_in_subprocess(func, seconds, args, kwargs, *, start_method="spawn", kill_grace=1.0, memory_limit=None):
     ctx = mp.get_context(start_method)
     parent_conn, child_conn = ctx.Pipe(duplex=False)
 
-    def _child(entry_conn, f, a, kw):
-        try:
-            res = f(*a, **(kw or {}))
-            entry_conn.send(("ok", res))
-        except BaseException as e:
-            entry_conn.send(("err", (e.__class__.__name__, str(e), traceback.format_exc())))
-        finally:
-            try:
-                entry_conn.close()
-            except Exception:
-                pass
-
     generated = any(_is_generated_code(v) for v in (*args, *(kwargs or {}).values()))
-    proc = ctx.Process(target=_child, args=(child_conn, func, args, kwargs))
+    proc = ctx.Process(target=_subprocess_child, args=(child_conn, func, args, kwargs, memory_limit))
     proc.daemon = False
     proc.start()
     child_conn.close()
 
     try:
         if parent_conn.poll(seconds):
-            data = parent_conn.recv_bytes()
+            try:
+                data = parent_conn.recv_bytes()
+            except EOFError:
+                # The child died without replying (killed, or out of memory while replying).
+                proc.join(kill_grace)
+                raise RemoteTracebackError(f"Child process exited with code {proc.exitcode} before replying")
             # Alive after replying means stuck past the deadline (e.g. an exit finalizer): kill it.
             proc.join(kill_grace)
             if proc.is_alive():
@@ -1229,7 +1290,10 @@ from multiprocessing.connection import Connection
 spec = importlib.util.spec_from_file_location("_unsloth_rl_sandbox", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
-module._catch_all_helper_main(Connection(int(sys.argv[2]), writable = False), Connection(int(sys.argv[3]), readable = False))
+module._catch_all_helper_main(
+    Connection(int(sys.argv[2]), writable = False), Connection(int(sys.argv[3]), readable = False),
+    memory_limit = int(sys.argv[4]) if len(sys.argv) > 4 else 0,
+)
 """
 
 _catch_all_ids = itertools.count()
@@ -1243,8 +1307,9 @@ def _runs_in_helper(value):
     )
 pass
 
-# (process, request conn, reply conn, owner pid); replaced only after a timeout kills it.
+# (process, request conn, reply conn, owner pid, memory limit); replaced only after a timeout kills it.
 _catch_all_helper = None
+_KEEP_LIMIT = object()
 
 # The helper can write any bytes to the reply pipe: rebuild only plain data (pickle's "Restricting Globals").
 _INERT_GLOBALS = _NARROW_EXCEPTIONS | {"complex", "set", "frozenset", "bytearray", "range", "slice"}
@@ -1271,7 +1336,8 @@ def _send_inert(conn, reply):
     conn.send_bytes(data)
 pass
 
-def _catch_all_helper_main(requests_conn, replies_conn):
+def _catch_all_helper_main(requests_conn, replies_conn, memory_limit = 0):
+    _apply_memory_limit(memory_limit)  # after the imports, so they do not count against the budget
     _send_inert(replies_conn, None)  # ready: imports done, so the first call is not charged for them
     compiled = collections.OrderedDict()
     while True:
@@ -1298,17 +1364,23 @@ def _stop_catch_all_helper():
     helper, _catch_all_helper = _catch_all_helper, None
     if helper is None or helper[3] != os.getpid():
         return
-    process, requests_conn, replies_conn, _ = helper
+    process, requests_conn, replies_conn = helper[:3]
     process.kill()
     process.wait()
     requests_conn.close()
     replies_conn.close()
 pass
 
-def _ensure_catch_all_helper():
+def _ensure_catch_all_helper(memory_limit = _KEEP_LIMIT):
     global _catch_all_helper
     helper = _catch_all_helper
-    if helper is not None and helper[3] == os.getpid() and helper[0].poll() is None:
+    if memory_limit is _KEEP_LIMIT:
+        # A restart keeps the running helper's limit; a first start reads the environment.
+        memory_limit = helper[4] if helper is not None else _resolve_memory_limit()
+    if (
+        helper is not None and helper[3] == os.getpid() and helper[0].poll() is None
+        and helper[4] == memory_limit
+    ):
         return True
     _stop_catch_all_helper()
     from multiprocessing.connection import Connection
@@ -1316,7 +1388,10 @@ def _ensure_catch_all_helper():
     reply_r, reply_w = os.pipe()
     try:
         process = subprocess.Popen(
-            [sys.executable, "-c", _CATCH_ALL_HELPER, os.path.abspath(__file__), str(request_r), str(reply_w)],
+            [
+                sys.executable, "-c", _CATCH_ALL_HELPER, os.path.abspath(__file__), str(request_r), str(reply_w),
+                str(memory_limit or 0),
+            ],
             pass_fds = (request_r, reply_w), stdin = subprocess.DEVNULL,
         )
     except (OSError, ValueError):  # ValueError: pass_fds on Windows
@@ -1325,7 +1400,10 @@ def _ensure_catch_all_helper():
         return False
     os.close(request_r)
     os.close(reply_w)
-    _catch_all_helper = (process, Connection(request_w, readable = False), Connection(reply_r, writable = False), os.getpid())
+    _catch_all_helper = (
+        process, Connection(request_w, readable = False), Connection(reply_r, writable = False), os.getpid(),
+        memory_limit,
+    )
     try:
         if _catch_all_helper[2].poll(60):
             _inert_loads(_catch_all_helper[2].recv_bytes())
@@ -1343,7 +1421,7 @@ def _call_in_catch_all_helper(fn, deadline, seconds, args, kwargs):
     try:
         if not _ensure_catch_all_helper():
             raise RuntimeError("Unsloth: could not restart the strategy helper process")
-        _, requests_conn, replies_conn, _ = _catch_all_helper
+        requests_conn, replies_conn = _catch_all_helper[1:3]
         requests_conn.send((fn._unsloth_catch_all, args, kwargs))
         if not replies_conn.poll(max(deadline - time.monotonic(), 0.0)):
             raise TimeoutError(f"Timed out after {seconds:g}s")
@@ -1411,6 +1489,7 @@ def execute_with_time_limit(
     backend: str = "signal",
     start_method: str = "fork",
     kill_grace: float = 1.0,
+    memory_limit_mb: float = None,
 ) -> Callable[[Callable[..., T]], Callable[..., T]]:
     """
     Decorator that enforces a time limit.
@@ -1429,6 +1508,14 @@ def execute_with_time_limit(
       - "fork": copies parent process memory (fast, works in notebooks/Colab).
       - "spawn": starts fresh Python interpreter (slower, safer for CUDA).
       - "forkserver": reuses a server process for forking (balance of both).
+
+    memory_limit_mb (default: the UNSLOTH_RL_REWARD_MAX_MEMORY_MB env var, else unbounded):
+      Linux only. Caps how much new memory the function may allocate when it runs in a
+      child process (the process backend, and the strategy helper used for generated code
+      that can catch every exception). Going over raises MemoryError in the child, which
+      comes back as RemoteTracebackError (process backend) or MemoryError (helper), and the
+      trainer process is untouched. Code run in-process by the signal backend is not capped:
+      a limit there would apply to the trainer itself.
     """
     if seconds <= 0:
         raise ValueError("seconds must be > 0")
@@ -1455,7 +1542,8 @@ def execute_with_time_limit(
         def wrapper(*args, **kwargs) -> T:
             if effective_backend == "signal":
                 if any(_runs_in_helper(v) for v in (*args, *kwargs.values())):
-                    _ensure_catch_all_helper()  # started before the clock, not on the strategy's time
+                    # Started before the clock, not on the strategy's time.
+                    _ensure_catch_all_helper(_resolve_memory_limit(memory_limit_mb))
                 deadline = time.monotonic() + seconds
                 args = tuple(_stop_generated_code_at_deadline(a, deadline, seconds) for a in args)
                 kwargs = {k: _stop_generated_code_at_deadline(v, deadline, seconds) for k, v in kwargs.items()}
@@ -1463,7 +1551,8 @@ def execute_with_time_limit(
                     return func(*args, **kwargs)
             elif effective_backend == "process":
                 return _run_in_subprocess(func, seconds, args, kwargs,
-                                          start_method=start_method, kill_grace=kill_grace)
+                                          start_method=start_method, kill_grace=kill_grace,
+                                          memory_limit=_resolve_memory_limit(memory_limit_mb))
             else:
                 raise ValueError("backend must be 'signal', 'process', or 'auto'")
         return wrapper
