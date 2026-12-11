@@ -273,8 +273,6 @@ def test_disabled_adapters_run_grouped_on_the_base(monkeypatch):
 @needs_grouped_mm
 @pytest.mark.parametrize("dropout", [0.0, 0.1])
 def test_reference_matches_policy_at_zero_lora_b(dropout, monkeypatch):
-    # DPO / KTO / GRPO score the reference with every adapter disabled while the policy trains: at LoRA B = 0 the
-    # two must run the same expert path and agree bitwise. Training-time dropout keeps both on the loop.
     ex = _lora_wrap(_Experts(True), lora_dropout = dropout).train()
     with torch.no_grad():
         for m in list(ex.gate_up_projs) + list(ex.down_projs):
@@ -295,8 +293,6 @@ def test_reference_matches_policy_at_zero_lora_b(dropout, monkeypatch):
 
 @needs_grouped_mm
 def test_reference_oom_on_the_stack_retries_on_the_loop(monkeypatch):
-    # The grouped reference dequantizes a whole [E, N, K] stack; under no_grad with every adapter disabled an OOM
-    # there falls back to the per-expert loop (one expert at a time). A training pass still surfaces the OOM.
     ex = _lora_wrap(_Experts(True)).train()
     for m in list(ex.gate_up_projs) + list(ex.down_projs):
         m.enable_adapters(False)
@@ -320,8 +316,6 @@ def test_reference_oom_on_the_stack_retries_on_the_loop(monkeypatch):
 
 @needs_stacked
 def test_stacked_dequant_declines_under_a_dispatch_mode():
-    # A dispatcher trace (make_fx, export) cannot see the raw Triton launch and would record an unwritten
-    # torch.empty: under any dispatch mode the stacked kernel declines (None), so the provider takes bitsandbytes.
     from torch.utils._python_dispatch import TorchDispatchMode
 
     class _Seen(TorchDispatchMode):

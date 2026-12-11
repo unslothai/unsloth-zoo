@@ -526,9 +526,7 @@ def _projs_lora(projs):
         if lora_A.weight.dtype != lora_B.weight.dtype:
             return "lora_A / lora_B dtypes differ"
     if disabled:
-        # Every adapter disabled: PEFT's forward is exactly base_layer, run grouped with no LoRA. Only when the
-        # enabled adapter would also be grouped (checks above), so the reference (adapters off) and the policy
-        # take the same expert path and agree bitwise at LoRA B = 0 (training-time dropout keeps both on the loop).
+        # Adapters off (= base_layer): grouped, no LoRA. The checks above keep this in step with the enabled path.
         return None
     return (name, scaling, rank)
 
@@ -828,7 +826,7 @@ def _experts_grouped_state(experts, spec, device, dtype):
         st = _projs_lora(projs)
         if isinstance(st, str):
             return f"{name} LoRA: {st}"
-        # LoRA-wrapped with every adapter disabled too: the policy forward keeps the loop under the kill switch.
+        # Disabled LoRA (st is None) declines too, or the reference groups while the policy loops.
         if (st is not None or hasattr(projs[0], "lora_A")) \
                 and os.environ.get("UNSLOTH_MOE_GROUPED_LORA", "1") == "0":
             return "UNSLOTH_MOE_GROUPED_LORA=0"

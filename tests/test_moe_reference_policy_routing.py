@@ -14,10 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A reference forward with every expert adapter disabled takes the grouped path only when the policy forward
-(adapters enabled, same train / eval mode) would too, so the two run the same expert kernels and agree bitwise at
-LoRA B = 0. Training-time LoRA dropout and UNSLOTH_MOE_GROUPED_LORA=0 keep the policy on the per-expert loop, so the
-reference stays there as well. Routing only: runs on CPU."""
+"""Routing decisions only (CPU): a reference with every expert adapter disabled takes the policy's expert path."""
 import os
 
 import pytest
@@ -81,7 +78,6 @@ def test_projs_lora_reference_follows_policy(dropout, training):
     policy_grouped = isinstance(policy, tuple)
     reference_grouped = reference is None
     assert policy_grouped == reference_grouped, (policy, reference)
-    # Grouping is kept wherever it is safe: no dropout, or dropout in eval mode.
     assert policy_grouped == (dropout == 0.0 or not training)
 
 
@@ -109,7 +105,6 @@ def test_kill_switch_keeps_reference_on_loop(monkeypatch):
     _set_disabled([getattr(ex, n) for ex in experts for n in spec], True)
     reference = ML._experts_grouped_state(experts, spec, dev, dt)
     assert isinstance(policy, str) and isinstance(reference, str), (policy, reference)
-    # Without the switch every-adapter-disabled stays grouped on the base (no LoRA).
     monkeypatch.delenv("UNSLOTH_MOE_GROUPED_LORA")
     assert ML._experts_grouped_state(experts, spec, dev, dt) == {"gate": None, "up": None, "down": None}
 

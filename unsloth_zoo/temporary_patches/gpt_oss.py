@@ -3249,8 +3249,7 @@ def _try_grouped_bnb4bit(self, hidden_states, router_indices, routing_weights,
         if isinstance(exc, control):
             raise
         if isinstance(exc, torch.cuda.OutOfMemoryError):
-            # A no-grad pass with no adapter (the DPO / GRPO reference, eval) retries on the loop, which dequantizes
-            # one expert at a time instead of the whole stack; training passes surface the OOM.
+            # Adapter-free no-grad passes retry on the loop: it dequantizes one expert at a time, not the whole stack.
             if torch.is_grad_enabled() or getattr(self, "_unsloth_grouped_lora", None) is not None:
                 raise
             del exc

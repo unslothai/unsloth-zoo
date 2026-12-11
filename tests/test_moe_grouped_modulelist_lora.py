@@ -840,7 +840,6 @@ def test_disabled_adapters_run_grouped_on_the_base():
 @pytest.mark.parametrize("base", ["bf16", "nf4"])
 @pytest.mark.parametrize("dropout", [0.0, 0.1])
 def test_reference_matches_policy_at_zero_lora_b(base, dropout):
-    # The reference forward (every adapter disabled) runs the policy's expert path: bitwise equal at LoRA B = 0.
     model, blk = build("qwen3", base = base, lora_dropout = dropout)
     enable(model, blk)
     with torch.no_grad():
