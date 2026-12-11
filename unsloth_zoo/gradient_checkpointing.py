@@ -3649,6 +3649,7 @@ def unpatch_unsloth_smart_gradient_checkpointing():
         global BUFFER_EVENTS_B
         global NEXT_BUFFER_SLOT
         _release_pool_pinned()
+        dropped_pinned = any(getattr(x, HOST_PINNED_ATTR, False) for x in CPU_BUFFERS)
         for i in range(len(CPU_BUFFERS)):
             if hasattr(CPU_BUFFERS[i], "resize_"): CPU_BUFFERS[i].resize_(0)
             if type(CPU_BUFFERS) is list: CPU_BUFFERS[i] = None
@@ -3670,6 +3671,9 @@ def unpatch_unsloth_smart_gradient_checkpointing():
         if DEVICE_TYPE == "npu": torch.npu.empty_cache()
         elif DEVICE_TYPE == "xpu": torch.xpu.empty_cache()
         else: torch.cuda.empty_cache()
+        # Freed pinned blocks sit in torch's host cache, still page-locked, until it is emptied.
+        if dropped_pinned:
+            with _PINNED_LOCK: _empty_host_cache()
 
     if (torch.utils.checkpoint.checkpoint.__name__ == "unsloth_checkpoint") and \
         hasattr(torch.utils.checkpoint, "_old_checkpoint"):
