@@ -45,7 +45,7 @@ import mlx.nn as nn
 import numpy as np
 from mlx.utils import tree_flatten
 
-from .generate import BatchRowRefused, SamplingParams
+from .generate import BatchRowRefused, SamplingParams, _overlapped_prefill
 
 __all__ = [
     "AssistantDrafter",
@@ -2568,8 +2568,9 @@ class SpeculativeDraft:
 
         ar = importlib.import_module("mlx_vlm.generate.ar")
         self._request = row
+        generate_step = _overlapped_prefill(ar.generate_step) or ar.generate_step
         with layer_tap_requests():
-            for _ in ar.generate_step(input_ids, model, pixel_values, mask, draft_model = self, draft_kind = self.draft_kind, **kwargs):
+            for _ in generate_step(input_ids, model, pixel_values, mask, draft_model = self, draft_kind = self.draft_kind, **kwargs):
                 pass
         admitted, self._admitted = self._admitted, None
         # Cached-prefix rows pass primed positions as kwargs, which the model never stores.

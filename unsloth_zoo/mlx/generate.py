@@ -2496,6 +2496,54 @@ def vlm_prefill_progress(callback: Callable[[int, int], None]):
                 pass
 
 
+_CHUNK_SETTLE = "mx.eval([c.state for c in prompt_cache])"
+
+
+@functools.cache
+def _overlapped_prefill(generate_step):
+    """``generate_step`` whose last prefill chunk is submitted rather than awaited, so the first-token step is built
+    while that chunk runs, and whose buffer cache is released once that step is submitted; earlier chunks still wait
+    and release. None if the source differs. Exact: only when work is submitted changes."""
+    from .inference import _function_from_ast
+
+    body = getattr(generate_step, "__wrapped__", None)
+    # Only mlx-vlm's own layout: its source under one on_generation_stream, which is rebuilt around the rewrite.
+    if not isinstance(body, types.FunctionType) or body.__closure__:
+        return None
+    try:
+        tree = ast.parse(textwrap.dedent(inspect.getsource(body))).body[0]
+    except (OSError, TypeError, SyntaxError):
+        return None
+    loops = [node for node in ast.walk(tree) if isinstance(node, ast.While) and ast.unparse(node.test) == "inputs_embeds.shape[1] > 1"]
+    stream = body.__globals__.get("on_generation_stream")
+    if len(loops) != 1 or stream is None or [ast.unparse(node) for node in tree.decorator_list] != ["on_generation_stream"]:
+        return None
+    statements = [ast.unparse(node) for node in loops[0].body]
+    if (statements.count(_CHUNK_SETTLE) != 1 or statements.count("mx.clear_cache()") != 1
+            or "inputs_embeds = inputs_embeds[:, n_to_process:]" not in statements[statements.index(_CHUNK_SETTLE):statements.index("mx.clear_cache()")]):
+        return None
+    submits = [index for index, node in enumerate(tree.body) if ast.unparse(node) == "mx.async_eval(y, logprobs)"]
+    if len(submits) != 1 or not any(loops[0] in ast.walk(node) for node in tree.body[:submits[0]]):
+        return None
+    settle, release = statements.index(_CHUNK_SETTLE), statements.index("mx.clear_cache()")
+    loops[0].body[settle] = ast.parse(f"(mx.eval if inputs_embeds.shape[1] > n_to_process + 1 else mx.async_eval)({_CHUNK_SETTLE[8:-1]})").body[0]
+    loops[0].body[release] = ast.parse("if inputs_embeds.shape[1] > 1:\n    mx.clear_cache()\nelse:\n    _unsloth_release = True").body[0]
+    # Released before this submit, the last chunk's in-flight buffers would return to the cache after the release.
+    tree.body.insert(submits[0] + 1, ast.parse("if _unsloth_release:\n    mx.clear_cache()").body[0])
+    tree.body.insert(int(ast.get_docstring(tree) is not None), ast.parse("_unsloth_release = False").body[0])
+    return functools.wraps(generate_step)(stream(_function_from_ast(body, tree)))
+
+
+def install_overlapped_prefill() -> None:
+    """Route mlx-vlm's ``stream_generate`` through ``_overlapped_prefill``; a ``generate_step`` someone else installed stays."""
+    try:
+        ar, dispatch = importlib.import_module("mlx_vlm.generate.ar"), importlib.import_module("mlx_vlm.generate.dispatch")
+    except ImportError:
+        return
+    if getattr(dispatch, "generate_step", None) is ar.generate_step and (overlapped := _overlapped_prefill(ar.generate_step)):
+        dispatch.generate_step = overlapped
+
+
 def _probe_vlm_api(batch_module):
     """Verify the event-level mlx-vlm control surface used by this adapter."""
 

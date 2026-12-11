@@ -10624,6 +10624,9 @@ class FastMLXModel:
             _ensure_omlx_layout(model_type)
             _ensure_native_vlm_weight_names(model_type)
             _ensure_vlm_checkpoint_quantization()
+            from .generate import install_overlapped_prefill
+
+            install_overlapped_prefill()
 
             quant_state = _ensure_quantization_compatible(
                 config_data, quantization_spec, model_name,
