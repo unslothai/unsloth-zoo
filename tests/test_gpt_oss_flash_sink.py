@@ -874,8 +874,11 @@ def test_captured_block_mask_outlives_cache_eviction(monkeypatch):
     # The shape cache frees old shapes; a CUDA graph that captured one still replays its buffers, so it is kept.
     build, utils, pins = _pinning_build(monkeypatch)
     dev = torch.device("cuda", 0)
-    cuda = _FakeCudaDevices(monkeypatch, capturing = {0})
+    cuda = _FakeCudaDevices(monkeypatch)
+    warm = build(utils.causal_mask, None, None, 128, 128, device = dev)   # warm-up, outside the capture
+    cuda.capturing = {0}
     captured = build(utils.causal_mask, None, None, 128, 128, device = dev)
+    assert captured is warm
     assert build(utils.causal_mask, None, None, 128, 128, device = dev) is captured
     cuda.capturing = set()
     other = build(utils.causal_mask, None, None, 256, 256, device = dev)
@@ -884,13 +887,58 @@ def test_captured_block_mask_outlives_cache_eviction(monkeypatch):
     assert sum(m is captured for m in pinned) == 1 and all(m is not other for m in pinned)
 
 
+def test_mask_built_inside_a_capture_is_never_handed_out(monkeypatch):
+    # A mask built during capture is only recorded: its buffers are garbage until that graph replays. Neither an
+    # eager caller nor another capture may ever get it, before or after the shape cache evicts the key.
+    build, utils, pins = _pinning_build(monkeypatch)
+    built = build.__globals__["_CAPTURE_BUILT_BLOCK_MASKS"]
+    dev = torch.device("cuda", 0)
+    cuda = _FakeCudaDevices(monkeypatch)
+    A, B = (256, 256), (384, 384)
+    build(utils.causal_mask, None, None, *A, device = dev)
+    build(utils.causal_mask, None, None, *B, device = dev)   # evicts A
+    cuda.capturing = {0}
+    recorded = build(utils.causal_mask, None, None, *A, device = dev)   # capture miss: built inside the capture
+    assert any(m is recorded for m in built)
+    assert all(m is not recorded for m in _pinned(pins))
+    assert all(m is not recorded for m in utils._BLOCK_MASK_CACHE.values())
+    cuda.capturing = set()
+    assert build(utils.causal_mask, None, None, *A, device = dev) is not recorded   # eager, before any replay
+    build(utils.causal_mask, None, None, *B, device = dev)
+    eager = build(utils.causal_mask, None, None, *A, device = dev)   # after eviction
+    assert eager is not recorded
+    cuda.capturing = {0}
+    assert build(utils.causal_mask, None, None, *A, device = dev) is eager   # another capture: the written mask
+    utils.clear_block_mask_cache(release_captured = True)
+    assert len(built) == 0 and len(_pinned(pins)) == 0
+
+
+def test_capture_takes_the_pinned_mask_over_a_concurrent_build(monkeypatch):
+    # Two callers missed the same key and built two masks; one is pinned. A later capture must replay the pinned
+    # one, or the other is freed by the next eviction while the graph still reads it.
+    build, utils, pins = _pinning_build(monkeypatch)
+    dev = torch.device("cuda", 0)
+    cuda = _FakeCudaDevices(monkeypatch)
+    first = build(utils.causal_mask, None, None, 128, 128, device = dev)
+    cuda.capturing = {0}
+    assert build(utils.causal_mask, None, None, 128, 128, device = dev) is first
+    cuda.capturing = set()
+    (key,) = list(utils._BLOCK_MASK_CACHE)
+    utils._BLOCK_MASK_CACHE[key] = second = object()   # the other caller's build overwrote the cache entry
+    cuda.capturing = {0}
+    assert build(utils.causal_mask, None, None, 128, 128, device = dev) is first
+    assert _pinned(pins) == [first] and second is not first
+
+
 def test_block_mask_pin_reads_the_mask_device_stream(monkeypatch):
     # A capture on cuda:1 while cuda:0 is current must still pin the cuda:1 mask.
     build, utils, pins = _pinning_build(monkeypatch)
     monkeypatch.setitem(build.__globals__, "_MULTI_GPU", True)
-    _FakeCudaDevices(monkeypatch, current = 0, capturing = {1})
+    cuda = _FakeCudaDevices(monkeypatch, current = 0)
+    warm = build(utils.causal_mask, None, None, 128, 128, device = torch.device("cuda", 1))
+    cuda.capturing = {1}
     captured = build(utils.causal_mask, None, None, 128, 128, device = torch.device("cuda", 1))
-    assert any(m is captured for m in _pinned(pins))
+    assert captured is warm and any(m is captured for m in _pinned(pins))
 
 
 def test_compiled_caller_pins_its_captured_mask(monkeypatch):
@@ -915,23 +963,39 @@ def test_compiled_caller_pins_its_captured_mask(monkeypatch):
 
 
 def test_recaptured_shape_reuses_its_pinned_mask(monkeypatch):
-    # Capture, evict and recapture the same shape: the pinned mask is reused, so pins do not grow with churn, and
-    # clear_block_mask_cache(release_captured = True) frees them once the graphs are gone.
+    # Warm up, capture, evict and recapture the same shape: the pinned mask is reused, so pins do not grow with churn,
+    # and clear_block_mask_cache(release_captured = True) frees them once the graphs are gone.
     build, utils, pins = _pinning_build(monkeypatch)
     dev = torch.device("cuda", 0)
     cuda = _FakeCudaDevices(monkeypatch)
     first = None
     for cycle in range(40):
+        cuda.capturing = set()
+        warm = build(utils.causal_mask, None, None, 128, 128, device = dev)
         cuda.capturing = {0}
         mask = build(utils.causal_mask, None, None, 128, 128, device = dev)
         first = first or mask
-        assert mask is first
+        assert mask is first and warm is first
         cuda.capturing = set()
         build(utils.causal_mask, None, None, 256 + 128 * (cycle % 3), 256, device = dev)
         utils.clear_block_mask_cache()
     assert len(_pinned(pins)) == 1
     utils.clear_block_mask_cache(release_captured = True)
     assert len(_pinned(pins)) == 0
+
+
+def test_mask_reuse_off_stays_in_the_compiled_graph(monkeypatch):
+    # UNSLOTH_FLEX_MASK_REUSE=0 builds every call and never pins: the eager-lookup break must not apply to it.
+    build, utils, pins = _pinning_build(monkeypatch)
+    monkeypatch.setitem(build.__globals__, "compiled_create_block_mask", lambda *a, **k: None)
+    monkeypatch.setenv("UNSLOTH_FLEX_MASK_REUSE", "0")
+
+    def step(x):
+        mask = build(utils.causal_mask, None, None, 128, 128, device = torch.device("cuda", 0))
+        return x + 1 if mask is None else x
+
+    torch._dynamo.reset()
+    assert torch.compile(step, backend = "eager", fullgraph = True)(torch.zeros(2)).tolist() == [1.0, 1.0]
 
 
 def _fake_sdpa_gate(monkeypatch, flash_on = {1}):
