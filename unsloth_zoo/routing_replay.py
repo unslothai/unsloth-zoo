@@ -855,7 +855,9 @@ def _known_prefix(prompt_ids):
     if earlier is None:
         return 0
     known = ~(earlier < 0).all(dim = -1) | (earlier == _DISPUTED).all(dim = -1)
-    known = known.reshape(known.shape[0], -1).all(-1)
+    known = known.reshape(known.shape[0], -1)
+    # A layer no earlier row routed is dense (vLLM leaves its column zero): it does not stop the prefix.
+    known = (known | ~known.any(0, keepdim = True)).all(-1) & known.any(-1)
     unknown = (~known).nonzero()
     n = int(unknown[0, 0]) if unknown.numel() else int(known.shape[0])
     # vLLM asserts the start lies inside the prompt.
