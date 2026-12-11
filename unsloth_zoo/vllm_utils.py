@@ -4266,7 +4266,8 @@ def _normal_tensors_after_rebuild(new_model, quant_state_dict):
     shared = set()
     for value in quant_state_dict.values():
         value = getattr(value, "data", value)
-        if isinstance(value, torch.Tensor):
+        # vLLM's weights are normal tensors; one the extraction built (BnB dequantize, torch.cat) is not shared.
+        if isinstance(value, torch.Tensor) and not value.is_inference():
             try: shared.add(value.untyped_storage().data_ptr())
             except Exception: pass
     replaced = {}  # id -> (original, clone): tied tensors stay tied; holding the original keeps ids unique
