@@ -16,6 +16,8 @@
 
 """promote_host_to_vram / demote_host_promotions on CPU: the card is emulated, so these run without a GPU."""
 
+import gc
+import weakref
 from unittest.mock import patch
 
 import pytest
@@ -108,3 +110,36 @@ def test_swap_installed_under_inference_mode_takes_a_rebound_weight(promote):
     sw._rekey(b)
     assert torch.equal(b.host[0], torch.full((2, 2), 7.0))
     _load(layer, 4.0)
+
+
+@pytest.mark.parametrize("inference_install", [False, True])
+def test_load_from_keep_vars_keeps_no_autograd_link(inference_install):
+    # A grad-requiring source (state_dict(keep_vars = True)) must be copied, not linked into the host copy's graph.
+    layer, sw, b = _swap(inference_install)
+    for value in (2.0, 3.0):
+        source = torch.nn.Linear(2, 2, bias = False)
+        with torch.no_grad():
+            source.weight.fill_(value)
+        alive = weakref.ref(source.weight)
+        layer.load_state_dict(source.state_dict(keep_vars = True))
+        del source
+        gc.collect()
+        assert alive() is None
+        assert not b.host[0].requires_grad and b.host[0].grad_fn is None
+        assert torch.equal(b.host[0], torch.full((2, 2), value))
+
+
+def test_concurrent_demotions_one_moves_the_other_is_a_no_op():
+    _, sw, b = _swap(False)
+    _promote(sw)
+    results, entered = [], []
+
+    def nested_demote(_dev):
+        # A second caller enters while the first is draining.
+        if not entered:
+            entered.append(True)
+            results.append(sw.demote_host_promotions())
+
+    with patch.object(torch.cuda, "synchronize", side_effect = nested_demote):
+        results.append(sw.demote_host_promotions())
+    assert sorted(results) == [(0, 0), (1, 512)] and b.ram_copy is None
