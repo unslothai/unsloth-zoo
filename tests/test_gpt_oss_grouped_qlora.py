@@ -319,23 +319,21 @@ def test_reference_oom_on_the_stack_retries_on_the_loop(monkeypatch):
 
 
 @needs_stacked
-def test_stacked_dequant_under_dispatcher_trace_uses_bitsandbytes():
-    # make_fx cannot see the raw Triton launch (it would record an unwritten torch.empty): the stack provider must
-    # take the bitsandbytes dequant there, so the traced graph replays the eager stack.
-    from torch.fx.experimental.proxy_tensor import make_fx
+def test_stacked_dequant_declines_under_a_dispatch_mode():
+    # A dispatcher trace (make_fx, export) cannot see the raw Triton launch and would record an unwritten
+    # torch.empty: under any dispatch mode the stacked kernel declines (None), so the provider takes bitsandbytes.
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class _Seen(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+            return func(*args, **(kwargs or {}))
+
     ex = _Experts(True)
     state = gq._tables(ex, DT)
     assert state is not None
-    projs = ex.gate_up_projs
-    provider = gq._StackProvider(state["gate_up"], DT, lambda: gq._bnb_fallback_stack(projs, DT))
-    want = provider.transposed().clone()
-    gm = make_fx(lambda: provider.transposed(), tracing_mode = "real")()
-    ops = {str(n.target) for n in gm.graph.nodes if n.op == "call_function"}
-    assert ops - {"aten.empty.memory_format"}, ops
-    torch.cuda.empty_cache()
-    junk = torch.full_like(want, 7.0)
-    del junk
-    assert torch.equal(gm(), want)
+    assert gq.nf4_dequant_expert_stack(state["gate_up"], DT) is not None
+    with _Seen():
+        assert gq.nf4_dequant_expert_stack(state["gate_up"], DT) is None
 
 
 @needs_grouped_mm
