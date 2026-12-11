@@ -2697,6 +2697,9 @@ def _decoder_for_training(pipeline, full_finetuning, r, lora_alpha, target_modul
         if target_modules is None or "all-linear" in named:
             # Expanded here as the loader would, without the stacked experts; names given beside it are kept.
             defaults = [name for name in _CLEF_LORA_TARGETS if not reaches({name})]
+            if getattr(pipeline.model, "model_type", None) == "deepseek_v4" and lora.get("finetune_attention_modules", True):
+                # DeepSeek V4 attention uses these linear names; wo_a is a MultiLinear.
+                defaults += ["wq_a", "wq_b", "wkv", "wo_b"]
             named = [name for name in named if name != "all-linear"]
             target_modules = defaults + [name for name in named if name not in defaults]
         if hit := reaches(set(named)):
