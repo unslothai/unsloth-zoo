@@ -967,7 +967,10 @@ def unsloth_train(trainer):
     leftover_ga = math.ceil(leftover_samples / bsz)
     if leftover_samples == 0: leftover_ga = ga
 
+    # Like Trainer: a value below 1 is a ratio of the total steps, and 0 means never log.
     logging_steps = training_args.logging_steps
+    if 0 < logging_steps < 1: logging_steps = math.ceil(max_steps * logging_steps)
+    logging_steps = int(logging_steps)
     start_time = time.time()
     with ProgressBar(total = max_steps, dynamic_ncols = True) as progress_bar:
         for epoch in range(num_train_epochs):
@@ -1027,7 +1030,7 @@ def unsloth_train(trainer):
                     if float16_scaler.get_scale() >= scale: lr_scheduler.step()
                 optimizer.zero_grad()
 
-                if step % logging_steps == 0:
+                if logging_steps > 0 and step % logging_steps == 0:
                     progress_bar.write(f"{step}, {round(accumulated_loss.cpu().item(), 4)}")
                 pass
                 accumulated_loss.zero_()
