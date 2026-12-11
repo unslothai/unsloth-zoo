@@ -490,6 +490,10 @@ def _decline_case(name):
         model, blk = build("qwen3")
         enable(model, blk)
         ctx = model.disable_adapter
+    elif name == "partly_disabled":
+        model, blk = build("qwen3")
+        enable(model, blk)
+        blk.experts[3].up_proj._disable_adapters = True
     elif name == "merged":
         model, blk = build("qwen3")
         enable(model, blk)
@@ -530,7 +534,7 @@ def _decline_case(name):
     return model, blk, ctx
 
 
-DECLINES = ["dropout_train", "dora", "lora_bias", "two_adapters", "disabled", "merged", "mixed_batch",
+DECLINES = ["dropout_train", "dora", "lora_bias", "two_adapters", "partly_disabled", "merged", "mixed_batch",
             "hetero_rank", "hetero_scaling", "partial_wrap", "trainable_base", "lora_dtype_mismatch",
             "kill_switch"]
 
@@ -722,9 +726,13 @@ def test_adapter_disable_enable_merge_unmerge_and_train_eval():
     ok, out = _engages(blk, x)
     assert ok and rel(out, want) < 1e-2
 
-    with model.disable_adapter():                # disabled -> loop (base only)
+    with model.disable_adapter():
+        with torch.no_grad():
+            want_base = loop(blk, x)[0]
+        before = ML.CALLS["grouped"]
         ok, out = _engages(blk, x)
-        assert not ok
+        assert not ok and ML.CALLS["grouped"] == before + 1
+        assert rel(out, want_base) < 1e-2 and rel(out, want) > 1e-2
     ok, out = _engages(blk, x)                   # re-enabled -> grouped again
     assert ok and rel(out, want) < 1e-2
 
@@ -809,3 +817,22 @@ if __name__ == "__main__":
                     tag = f"{kind}/{base}/r{r}/{str(lora_dtype)[6:]}/ac={int(ac)}"
                     print(f"{tag:38s} {le[0]:9.2e} {le[1]:9.2e} {le[2]:9.2e} | "
                           f"{ge[0]:9.2e} {ge[1]:9.2e} {ge[2]:9.2e} | {gl:.2e} eng={eng}")
+
+
+def test_disabled_adapters_run_grouped_on_the_base():
+    model, blk = build("qwen3", base = "nf4")
+    enable(model, blk)
+    torch.manual_seed(5)
+    x = torch.randn(1, 64, H, device = DEV, dtype = DT)
+    with torch.no_grad():
+        with_lora = loop(blk, x)[0]
+    with model.disable_adapter():
+        assert ML._projs_lora([ex.up_proj for ex in blk.experts]) is None
+        with torch.no_grad():
+            want = loop(blk, x)[0]
+            before, before_lora = ML.CALLS["grouped"], ML.CALLS["grouped_lora"]
+            got = blk.forward(x)[0]
+        assert ML.CALLS["grouped"] == before + 1 and ML.CALLS["grouped_lora"] == before_lora
+    assert rel(got, want) < 1e-2
+    assert rel(with_lora, want) > 1e-2
+

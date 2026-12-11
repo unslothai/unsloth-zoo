@@ -156,16 +156,29 @@ def test_gate_needs_a_flash_attention_build(monkeypatch):
     assert fs.flash_sink_attention_available(_fake_cuda_query(), 64) is False
 
 
-def test_gate_without_build_probe_keeps_flash(monkeypatch):
-    # torch 2.4 (the declared floor) has the windowed flash ops but no is_flash_attention_available.
-    fs = _fs()
+def test_gate_without_build_probe_asks_sdpa(monkeypatch):
+    # torch 2.4 (the declared floor) has the windowed flash ops but no is_flash_attention_available: a Linux build can
+    # still lack FlashAttention, so SDPA's own flash gate (build and GPU) decides, once per device.
+    monkeypatch.delenv("UNSLOTH_FLASH_SINK_ATTENTION", raising = False)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device = None: (8, 0))
+    _cuda_wheel(monkeypatch)
     monkeypatch.delattr(torch.backends.cuda, "is_flash_attention_available", raising = False)
-    monkeypatch.setattr(fs, "os", types.SimpleNamespace(name = "posix"))
-    assert fs._flash_attention_built() is True
-    monkeypatch.setattr(fs, "os", types.SimpleNamespace(name = "nt"))
-    assert fs._flash_attention_built() is False
+    fs = _fresh_flash_sink()
+    assert fs._flash_attention_built() is None and fs._FLASH_BUILT is None
+    monkeypatch.setattr(fs, "_HAS_WINDOW", True)
+    asked = []
+    gate = [False]
+    monkeypatch.setattr(fs, "_sdpa_flash_gate", lambda device: asked.append(device) or gate[0])
+    assert fs.flash_sink_attention_available(_fake_cuda_query(), 64) is False
+    assert fs.flash_sink_attention_available(_fake_cuda_query(), 64) is False
+    assert asked == [torch.device("cuda", 0)]
+    fs._FLASH_RUNS_ON.clear()
+    gate[0] = True
+    assert fs.flash_sink_attention_available(_fake_cuda_query(), 64) is True
+    monkeypatch.setattr(fs, "_sdpa_flash_gate", lambda device: 1 / 0)
+    fs._FLASH_RUNS_ON.clear()
+    assert fs.flash_sink_attention_available(_fake_cuda_query(), 64) is False
     monkeypatch.setattr(torch.backends.cuda, "is_flash_attention_available", lambda: False, raising = False)
-    monkeypatch.setattr(fs, "os", types.SimpleNamespace(name = "posix"))
     assert fs._flash_attention_built() is False
 
 
@@ -239,7 +252,7 @@ def test_side_stream_keeps_tensor_masks_on_flex(monkeypatch, compiled):
     monkeypatch.setattr(fs, "flash_sink_attention_available", lambda *a, **k: True)
     monkeypatch.setattr(fs, "flash_attention_with_sink", lambda q, k, v, sinks, **kw: q * 2)
     side = [False]
-    monkeypatch.setattr(fs, "_off_default_stream", lambda device: side[0])
+    monkeypatch.setattr(fs, "_off_default_stream", lambda device: side[0], raising = False)
     attn = _attn_stub()
 
     def call(q, mask):
@@ -267,7 +280,7 @@ def test_decode_steps_never_reach_the_stream_routing(monkeypatch):
     def no_stream_query(device):
         raise AssertionError("decode step reached the stream check")
 
-    monkeypatch.setattr(fs, "_off_default_stream", no_stream_query)
+    monkeypatch.setattr(fs, "_off_default_stream", no_stream_query, raising = False)
     q = torch.randn(2, 4, 1, 64)
     kv = torch.randn(2, 4, 9, 64)
     assert fs.flash_attention_with_sink_or_none(_attn_stub(), q, kv, kv, _padded_mask(9)) is None
@@ -609,10 +622,7 @@ def _capture_replay_check(compiled, kind):
             out = flex_attention_with_sink(attn, q, k, v, attention_mask = mask)
         return out
 
-    dev = torch.device("cuda", torch.cuda.current_device())
-    assert not fs._off_default_stream(dev)
-    with torch.cuda.stream(torch.cuda.Stream()):
-        assert fs._off_default_stream(dev)
+    assert torch.cuda.current_stream() == torch.cuda.default_stream()
     fn = torch.compile(caller, dynamic = False) if compiled else caller
     q = torch.randn(bsz, heads, seq, dim, device = "cuda", dtype = torch.bfloat16)
     k = torch.randn(bsz, kv, seq, dim, device = "cuda", dtype = torch.bfloat16)
@@ -740,3 +750,101 @@ def test_compiled_backward_through_dispatcher():
     env = dict(os.environ, UNSLOTH_FLASH_SINK_ATTENTION = "1")
     out = subprocess.run([sys.executable, "-c", code], capture_output = True, text = True, env = env)
     assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-3000:]
+
+
+def _inference_mask(length):
+    with torch.inference_mode():
+        mask = torch.ones(2, length, dtype = torch.bool)
+        mask[1, :10] = False
+    return mask
+
+
+@pytest.mark.parametrize("length", [255, 256])
+def test_inference_mode_mask_trains_through_flex(monkeypatch, length):
+    # A bool mask made under inference_mode, reused with gradients: at whole-block lengths the padded copy used to be
+    # the mask itself, and FlexAttention cannot save an inference tensor for backward.
+    asink = _flex_modules_on_cpu(monkeypatch)
+    import torch.nn.attention.flex_attention as tflex
+
+    # FlexAttention has no CPU backward; skip only its device check so the forward-time autograd save still runs.
+    monkeypatch.setattr(tflex, "_validate_device", lambda *a, **k: None, raising = False)
+    attn = types.SimpleNamespace(sinks = torch.zeros(2), scaling = 0.125, sliding_window = 128, training = True,
+                                 num_key_value_groups = 1)
+    q, k, v = (torch.randn(2, 2, length, 64, requires_grad = True) for _ in range(3))
+    out = asink.flex_attention_with_sink(attn, q, k, v, attention_mask = _inference_mask(length), compile = False)
+    assert out.shape == (2, length, 2, 64) and out.requires_grad
+
+
+@pytest.mark.parametrize("window", [None, 128])
+def test_valid_token_mask_one_graph_across_block_alignment(monkeypatch, window):
+    # The block padding must not branch on the length: dynamic shapes keep one graph at and off 128 alignment.
+    utils = _flex_modules_on_cpu(monkeypatch)
+    from torch._dynamo.utils import counters
+
+    def predicate(mask):
+        valid = mask.to(torch.bool)
+        mask_mod = (
+            utils.generate_causal_mask_with_valid_tokens(valid) if window is None
+            else utils.generate_sliding_window_mask_with_valid_tokens(window, valid)
+        )
+        b, q = torch.tensor([0, 1, 1]), torch.tensor([0, 9, 10])
+        return mask_mod(b, torch.zeros_like(b), q, q)
+
+    torch._dynamo.reset()
+    counters.clear()
+    fn = torch.compile(predicate, backend = "eager", dynamic = True, fullgraph = True)
+    for length in (255, 256, 257, 384, 385):
+        mask = torch.ones(2, length, dtype = torch.long)
+        mask[1, :10] = 0
+        assert fn(mask).tolist() == [True, False, True]
+    assert counters["stats"]["unique_graphs"] == 1
+
+
+def test_host_mask_declines_inside_cuda_graph_capture(monkeypatch):
+    # A host-to-device copy cannot be captured: say so, and name the fix, instead of a CUDA capture error.
+    asink = _flex_modules_on_cpu(monkeypatch)
+    check = asink._check_mask_copy_outside_capture
+    mask = torch.ones(2, 8, dtype = torch.long)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    check(mask, torch.device("cuda", 0))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    check(mask, torch.device("cpu"))
+    with pytest.raises(RuntimeError, match = "move the mask to cuda:0"):
+        check(mask, torch.device("cuda", 0))
+
+
+def test_captured_block_mask_outlives_cache_eviction(monkeypatch):
+    # The shape cache frees old shapes; a CUDA graph that captured one still replays its buffers, so it is kept.
+    asink = _flex_modules_on_cpu(monkeypatch)
+    build = asink.reused_compiled_create_block_mask
+    utils = types.SimpleNamespace(**build.__globals__)  # the copy of utils this asink imported from
+    monkeypatch.setitem(build.__globals__, "compiled_create_block_mask", lambda *a, **k: object())
+    monkeypatch.delenv("UNSLOTH_FLEX_MASK_REUSE", raising = False)
+    dev = torch.device("cuda", 0)
+    capturing = [True]
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0])
+    captured = build(utils.causal_mask, None, None, 128, 128, device = dev)
+    assert build(utils.causal_mask, None, None, 128, 128, device = dev) is captured
+    capturing[0] = False
+    other = build(utils.causal_mask, None, None, 256, 256, device = dev)
+    assert all(m is not captured for m in utils._BLOCK_MASK_CACHE.values())
+    pinned = build.__globals__["_CAPTURED_BLOCK_MASKS"]
+    assert sum(m is captured for m in pinned) == 1 and all(m is not other for m in pinned)
+
+
+def test_cached_flash_probe_stays_in_a_fullgraph_compile(monkeypatch):
+    # torch < 2.5: once a device is probed, the gate's cached answer must trace, so fullgraph compiles keep working.
+    fs = _fs()
+    monkeypatch.setattr(fs, "_FLASH_RUNS_ON", {0: True})
+    monkeypatch.setattr(fs, "_sdpa_flash_gate", lambda device: 1 / 0)
+
+    def step(x):
+        return x + 1 if fs._flash_runs_on(torch.device("cuda", 0)) else x
+
+    torch._dynamo.reset()
+    assert torch.compile(step, backend = "eager", fullgraph = True)(torch.zeros(2)).tolist() == [1.0, 1.0]
+    asked = []
+    monkeypatch.setattr(fs, "_FLASH_RUNS_ON", {})
+    monkeypatch.setattr(fs, "_sdpa_flash_gate", lambda device: asked.append(device) or False)
+    assert fs._flash_runs_on(torch.device("cuda", 1)) is False and fs._flash_runs_on(torch.device("cuda", 1)) is False
+    assert asked == [torch.device("cuda", 1)]
