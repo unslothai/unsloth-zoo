@@ -1285,12 +1285,15 @@ def _offsets_read_is_traced():
     return False
 
 
-_IS_EXPORTING = getattr(torch.compiler, "is_exporting", None)
+def _exporting():
+    # The flag, not is_exporting(): Dynamo on torch < 2.12 folds is_exporting() to True inside torch.compile.
+    flag = getattr(torch.compiler, "_is_exporting_flag", None)
+    return flag if isinstance(flag, bool) else False
 
 
 def _offsets_traced_here():
     """torch.export (strict or not), or a recording trace outside torch.compile: never read offsets on the host."""
-    if _IS_EXPORTING is not None and _IS_EXPORTING():
+    if _exporting():
         return True
     return not torch.compiler.is_compiling() and _offsets_read_is_traced()
 

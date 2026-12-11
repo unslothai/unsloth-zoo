@@ -626,8 +626,8 @@ def test_captured_wgrad_keeps_the_kernel_past_its_own_dw_limit(sim, monkeypatch)
 
 @pytest.mark.parametrize("strict", [False, True])
 def test_grad_enabled_export_replays_new_offsets_without_grouped_mm(monkeypatch, strict):
-    if not hasattr(torch, "export") or getattr(torch.compiler, "is_exporting", None) is None:
-        pytest.skip("needs torch.export and torch.compiler.is_exporting")
+    if not hasattr(torch, "export") or not isinstance(getattr(torch.compiler, "_is_exporting_flag", None), bool):
+        pytest.skip(reason = "torch without torch.export or its export flag: the fallback keeps its compile route")
     monkeypatch.setattr(MU, "_grouped_mm_supported_on", lambda device: False)
     gen = torch.Generator().manual_seed(0)
 
@@ -645,3 +645,26 @@ def test_grad_enabled_export_replays_new_offsets_without_grouped_mm(monkeypatch,
     rerouted = torch.tensor([1, 4], dtype = torch.int32)
     with torch.no_grad():
         torch.testing.assert_close(exported.module()(x, rerouted), _reference(x, module.weight.detach(), rerouted))
+
+
+def test_compiled_grad_call_ignores_a_folded_is_exporting(monkeypatch):
+    # torch < 2.12 folds is_exporting() to True under torch.compile: only export's own flag may pick the traced path.
+    monkeypatch.setattr(torch.compiler, "is_exporting", lambda: True)
+    monkeypatch.setattr(MU, "_IS_EXPORTING", lambda: True, raising = False)
+    monkeypatch.setattr(torch.compiler, "_is_exporting_flag", False, raising = False)
+    assert MU._offsets_traced_here() is False
+
+
+def test_compiled_grad_call_keeps_its_route(monkeypatch):
+    monkeypatch.setattr(MU, "_grouped_mm_supported_on", lambda device: False)
+    seen = []
+    real = MU._grouped_mm_traced
+    monkeypatch.setattr(MU, "_grouped_mm_traced", lambda *a: seen.append(1) or real(*a))
+    gen = torch.Generator().manual_seed(0)
+    x = torch.randint(-2, 3, (6, 8), generator = gen).float()
+    w = torch.randint(-2, 3, (2, 8, 4), generator = gen).float().requires_grad_()
+    offsets = torch.tensor([2, 6], dtype = torch.int32)
+    torch._dynamo.reset()
+    out = torch.compile(MU._grouped_mm_with_backward_fix, backend = "eager")(x, w, offsets)
+    torch.testing.assert_close(out, _reference(x, w.detach(), offsets))
+    assert seen == []
