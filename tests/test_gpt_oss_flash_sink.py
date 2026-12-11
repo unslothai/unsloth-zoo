@@ -959,13 +959,47 @@ def test_traced_caller_still_refuses_a_mask_the_capture_cannot_copy(monkeypatch)
         torch._dynamo.reset()
 
 
-def test_off_device_padding_mask_moves_only_its_indices(monkeypatch):
+_NO_CUDA_LINKED = "not linked with support for cuda"
+
+
+def _fake_cuda_index_unsupported():
+    """The reason a torch build cannot trace a tensor-indexed read of a fake cuda tensor, or None when it can.
+
+    A CPU-only torch build (the Core CI runners) raises "PyTorch is not linked with support for cuda devices" from
+    `aten.index` on a FakeTensor placed on cuda, while gather / index_select on the same tensors work. Only that
+    exact error is treated as "unsupported"; anything else propagates so a real tracing failure is never skipped."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    try:
+        with FakeTensorMode():
+            rows = torch.arange(2, device = "cuda:0")
+            torch.zeros(2, dtype = torch.long, device = "cuda:0")[rows]
+    except RuntimeError as error:
+        if _NO_CUDA_LINKED in str(error):
+            return str(error)
+        raise
+    return None
+
+
+def test_fake_cuda_index_probe_only_fails_on_a_cpu_only_build():
+    # The traced padding-mask test skips on the probe: a CUDA-linked build must never take that skip.
+    reason = _fake_cuda_index_unsupported()
+    if torch.backends.cuda.is_built():
+        assert reason is None, reason
+    else:
+        assert reason is not None and _NO_CUDA_LINKED in reason
+
+
+def test_off_device_padding_mask_moves_only_its_indices_when_traced(monkeypatch):
     from unittest.mock import patch
     from torch._subclasses.fake_tensor import FakeTensorMode
 
     asink = _flex_modules_on_cpu(monkeypatch)
     if getattr(asink, "_PEER_MASK_TO_DEVICE", None) is None:
         pytest.skip("torch.library.custom_op unavailable")
+    unsupported = _fake_cuda_index_unsupported()
+    if unsupported is not None:
+        pytest.skip(f"this torch build cannot index a fake cuda tensor: {unsupported}")
     asink.compiled_create_block_mask = lambda mask_mod, bsz, *a, **k: mask_mod(*(torch.arange(bsz, device = k["device"]),) * 4)
     asink.uncompiled_flex_attention = lambda q, k, v, *, block_mask, **kw: (q * block_mask[:, None, None, None], q[..., 0])
     asink.flex_output_and_lse = lambda result: result
@@ -998,6 +1032,13 @@ def test_off_device_padding_mask_moves_only_its_indices(monkeypatch):
         assert out[0].device == cuda
     assert moved == [(2,)], moved
 
+
+def test_off_device_padding_mask_moves_only_its_indices(monkeypatch):
+    # The eager half needs no fake-tensor indexing, so it runs on every build, CPU-only included.
+    asink = _flex_modules_on_cpu(monkeypatch)
+    if getattr(asink, "_PEER_MASK_TO_DEVICE", None) is None:
+        pytest.skip("torch.library.custom_op unavailable")
+    cuda = torch.device("cuda", 0)
     fake = _FakeCudaDevices(monkeypatch, current = 0)
     copies = []
     monkeypatch.setattr(torch.Tensor, "to", lambda self, *a, **k: copies.append((tuple(self.shape), a, k)) or
