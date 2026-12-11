@@ -42,8 +42,8 @@ _NOT_LAUNCHES = {
     # The routing weight formulas, plain torch functions keyed by name: `_formulas()[formula](logits, ids)`.
     "routing_replay.py": {"_formulas()"},
     # The CPU backend mentions TRL's `_use_triton` (so it is scanned) but launches no kernel: an activation
-    # looked up by name and the head metric functions keyed by metric.
-    "cpu/ops.py": {"ACT2FN", "_HEAD_METRICS"},
+    # looked up by name, the head metric functions keyed by metric, and PEFT LoRA submodules keyed by adapter.
+    "cpu/ops.py": {"ACT2FN", "_HEAD_METRICS", "self.lora_dropout", "self.lora_B"},
 }
 # Launches that deliberately disable contraction to match an eager reference bit for bit.
 _DELIBERATE_FALSE = {

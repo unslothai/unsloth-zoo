@@ -235,3 +235,34 @@ def test_fp16_keeps_output_side_scaling(stock_forward):
     LoraLinear.forward = stock_forward
     assert torch.isfinite(ref).all()
     assert torch.equal(new, ref)
+
+
+def _compiled_graphs(model, sizes, patched, stock):
+    LoraLinear.forward = stock
+    if patched:
+        assert ops.patch_peft_lora_rank_side_scaling()
+    graphs = []
+
+    def backend(gm, example_inputs):
+        graphs.append(gm)
+        return gm.forward
+
+    torch._dynamo.reset()
+    try:
+        # The tuned module: PeftModel.forward's context manager breaks fullgraph capture on torch 2.6.
+        compiled = torch.compile(model.base_model.model, backend = backend, fullgraph = True, dynamic = True)
+        outs = [compiled(torch.randn(n, WIDTH, generator = torch.Generator().manual_seed(n))) for n in sizes]
+    finally:
+        torch._dynamo.reset()
+        LoraLinear.forward = stock
+    return len(graphs), outs
+
+
+def test_row_cutoff_adds_no_compile_guard(stock_forward):
+    # The row cutoff must not be traced: with dynamic rows it guarded on 32 and recompiled when crossing it.
+    model = _model(torch.float32)
+    sizes = (24, 40, 30, 48)
+    ref_graphs, ref = _compiled_graphs(copy.deepcopy(model), sizes, False, stock_forward)
+    new_graphs, new = _compiled_graphs(model, sizes, True, stock_forward)
+    assert new_graphs == ref_graphs == 1
+    assert all(torch.equal(a, b) for a, b in zip(new, ref))
