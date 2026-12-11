@@ -1778,3 +1778,18 @@ def test_a_trimmed_round_samples_its_overhead_once_its_cycles_are_timed():
     assert not controller.round_overhead
     sample()
     assert controller.round_overhead[1].count == 1
+
+
+def test_a_close_plain_rival_is_probed_only_once_its_price_is_stale():
+    # Rounds win by under the probe margin; plain samples no acceptance, so only a stale price warrants its windows.
+    controller = DraftController(max_depth = 2, can_copy = False, optimism = 0.0)
+    controller._warmup, controller.plain_cost[1], controller.verify_cost[1], controller.draft_cost = [], _Ema(1.0), {2: _Ema(1.6)}, {1: _Ema(0.1)}
+    controller.draft_acceptance[:] = [_Ema(0.9, 400), _Ema(0.9, 400)]
+    states = [RowState(controller.new_reply())]
+    candidates = [RoundPlan("plain", 8), controller._round_at(2, states)]
+    assert controller.score(candidates[0], states) * controller.probe_margin >= controller.score(candidates[1], states) > controller.score(candidates[0], states) * controller.plain_margin
+    controller.steps, plain = 2000, controller._identity(candidates[0], 1)
+    for measured, probed in ((1990, False), (2000 - controller.stale_after, True)):
+        controller._next_probe, controller._measured_at[plain], controller._credit = 0, measured, 10.0
+        chosen, probing = controller._choose(candidates, states, 1)
+        assert (chosen.kind, probing) == (("plain", True) if probed else ("round", False))
