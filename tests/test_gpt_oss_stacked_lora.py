@@ -34,6 +34,7 @@ from unsloth_zoo.temporary_patches import gpt_oss_grouped_qlora as gq  # noqa: E
 from unsloth_zoo.temporary_patches import gpt_oss_routed as gr  # noqa: E402
 from unsloth_zoo.temporary_patches import moe_grouped_modulelist as ML  # noqa: E402
 from unsloth_zoo.temporary_patches import moe_utils  # noqa: E402
+from _stale_torchao import with_prelude  # noqa: E402
 
 bnb = G.bnb
 STACK = ML._STACK_NAME
@@ -375,7 +376,7 @@ def test_save_pretrained_keys_values_and_plain_peft_reload(tmp_path):
     torch.manual_seed(0)
     torch.save({"E": G.E, "H": G.H, "I": G.I, "weights": weights, "x": torch.randn(5, G.H)}, tmp_path / "base.pt")
     script = tmp_path / "plain.py"
-    script.write_text(PLAIN_SCRIPT)
+    script.write_text(with_prelude(PLAIN_SCRIPT))
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     p = subprocess.run([sys.executable, str(script), str(tmp_path / "base.pt"), str(tmp_path / "res.json"), str(ds), str(du)],
                        env = env, cwd = str(tmp_path), capture_output = True, text = True)

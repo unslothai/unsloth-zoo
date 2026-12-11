@@ -561,7 +561,8 @@ def vlm_batch_adds_special_tokens(model, processor) -> bool:
     <bos> itself, so this is False; when True, a caller whose prompt opens with BOS strips it."""
     model_type = getattr(getattr(model, "config", None), "model_type", None)
     if model_type in ("gemma3", "gemma3n", "gemma4", "gemma4_unified"):
-        return getattr(processor, "chat_template", None) is None
+        tokenizer = getattr(processor, "tokenizer", None)
+        return (getattr(processor, "chat_template", None) or getattr(tokenizer, "chat_template", None)) is None
     return True
 
 
@@ -1335,6 +1336,20 @@ def _restore_metal_limits(snapshot: dict[str, int] | None):
         raise first_error
 
 
+def _already_evaluating(model, modules, states) -> bool:
+    """Whether `model.eval()` would change nothing: every walked module reports `training` off, and neither the model's
+    walk and switches nor any module's mode setter is overridden."""
+    import mlx.nn as nn
+
+    bound = lambda owner, name: getattr(owner, name, None)
+    stock = lambda method, owner, function: getattr(method, "__self__", None) is owner and getattr(method, "__func__", None) is function
+    return (len(states) == len({id(module) for _, module in modules}) > 0
+            and all(stock(bound(model, name), model, getattr(nn.Module, name))
+                    for name in ("eval", "train", "named_modules", "apply_to_modules"))
+            and not any(training or not stock(bound(module, "_set_training_mode"), module, nn.Module._set_training_mode)
+                        for module, training in states))
+
+
 def _require_evaluable(model):
     """The model's eval(), or a refusal: what switches a model out of training."""
     switch = getattr(model, "eval", None)
@@ -1364,7 +1379,9 @@ def generation_mode(model, int8_prefill = None, call = None, ane_prefill = None,
         # One walk serves the flags and every scope: eval and the scopes leave the module graph alone.
         modules = tuple(_fusion_modules(model, None))
         training_states = _snapshot_training_flags([module for _, module in modules] or [model])
-        _require_evaluable(model)()
+        switch = _require_evaluable(model)
+        if not _already_evaluating(model, modules, training_states):
+            switch()
         _GENERATION_MODE_DEPTH += 1
         entered = True
         with inference_scopes(model, call, int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify,

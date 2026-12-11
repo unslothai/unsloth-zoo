@@ -36,9 +36,13 @@ __all__ = [
     "generate_sliding_window_mask",
     "generate_sliding_window_mask_with_padding",
     "generate_decoding_sliding_window_mask_with_padding",
+
+    "generate_causal_mask_with_valid_tokens",
+    "generate_sliding_window_mask_with_valid_tokens",
 ]
 
 import os
+import weakref
 import torch
 import functools
 from unsloth_zoo.temporary_patches.common import torch_compile, _torch_compile
@@ -154,29 +158,152 @@ try:
     _BLOCK_MASK_CACHE = {}
     _BLOCK_MASK_CACHE_SIZE = 32
 
-    def clear_block_mask_cache():
-        _BLOCK_MASK_CACHE.clear()
+    # Block masks a CUDA graph captured, by cache key: a replay reads their buffers, so the cache's shape eviction must
+    # not free them, and a later miss on the same key reuses the pinned mask instead of building (and pinning) a copy.
+    _CAPTURED_BLOCK_MASKS = {}
+    # Built inside a capture: written only on replay, so never handed to another caller. Its buffers come from the
+    # graph's private pool, which lives as long as the graph. Shared by key within one capture where torch can name the
+    # capturing graph and release with its capture cycle; otherwise each call builds its own (a graph temporary).
+    # reset() lets a graph be captured again, and a mask from the earlier cycle is written only by that cycle's replay.
+    # Also per capturing stream: a stream forked before another built the mask has no captured dependency on its write.
+    _CAPTURE_BUILT_BLOCK_MASKS = weakref.WeakKeyDictionary()
+    _capturing_graph = getattr(getattr(torch.cuda, "CUDAGraph", None), "get_currently_capturing_graph", None)
 
-    def reused_compiled_create_block_mask(mask_mod, bsz, head, M, N, device = "cuda"):
-        """compiled_create_block_mask cached for stateless mask_mods. UNSLOTH_FLEX_MASK_REUSE=0 disables"""
+    def _capture_built_masks(dev):
+        if _capturing_graph is None:
+            return None
+        try:
+            with torch.cuda.device(dev):
+                graph = _capturing_graph()
+            stream = torch.cuda.current_stream(dev)
+            built = _CAPTURE_BUILT_BLOCK_MASKS.get(graph)
+            if built is None:
+                graph_ref = weakref.ref(graph)
+
+                def release():   # must not hold the graph itself
+                    g = graph_ref()
+                    if g is not None:
+                        _CAPTURE_BUILT_BLOCK_MASKS.pop(g, None)
+
+                graph.register_destroy_callback(release)
+                built = _CAPTURE_BUILT_BLOCK_MASKS[graph] = {}
+            return built.setdefault(stream, {})
+        except Exception:   # no graph object or per-cycle release hook (torch < 2.14), or not weak referenceable
+            return None
+
+    # Live graphs per pinned key; None: captured by a graph torch cannot name, so pinned until clear_block_mask_cache.
+    _CAPTURED_BLOCK_MASK_USERS = {}
+    _CAPTURE_PINNED_KEYS = weakref.WeakKeyDictionary()
+
+    def _unpin_captured(keys):
+        for key in keys:
+            users = _CAPTURED_BLOCK_MASK_USERS.get(key)
+            if users is None:
+                continue
+            if users > 1:
+                _CAPTURED_BLOCK_MASK_USERS[key] = users - 1
+            else:
+                _CAPTURED_BLOCK_MASK_USERS.pop(key, None)
+                _CAPTURED_BLOCK_MASKS.pop(key, None)
+
+    def _pin_captured(key, block_mask, dev):
+        block_mask = _CAPTURED_BLOCK_MASKS.setdefault(key, block_mask)
+        keys = None
+        if _capturing_graph is not None:
+            try:
+                with torch.cuda.device(dev):
+                    graph = _capturing_graph()
+                keys = _CAPTURE_PINNED_KEYS.get(graph)
+                if keys is None:
+                    graph_ref = weakref.ref(graph)
+                    keys = set()
+
+                    def release(keys = keys):   # must not hold the graph itself
+                        g = graph_ref()
+                        if g is not None and _CAPTURE_PINNED_KEYS.get(g) is keys:
+                            del _CAPTURE_PINNED_KEYS[g]
+                        _unpin_captured(keys)
+                        keys.clear()
+
+                    # Dropping the pin can free buffers a replay still in flight reads: sync its streams first.
+                    graph.register_destroy_callback(release, synchronize_before_release = True)
+                    _CAPTURE_PINNED_KEYS[graph] = keys
+            except Exception:   # no graph object or per-cycle release hook (torch < 2.14), or not weak referenceable
+                keys = None
+        if keys is None:
+            _CAPTURED_BLOCK_MASK_USERS[key] = None
+        elif key not in keys:
+            keys.add(key)
+            users = _CAPTURED_BLOCK_MASK_USERS.get(key, 0)
+            if users is not None:
+                _CAPTURED_BLOCK_MASK_USERS[key] = users + 1
+        return block_mask
+
+    def clear_block_mask_cache(release_captured = False):
+        """Frees the cached block masks. release_captured = True also frees those a CUDA graph captured: only once
+        every such graph is gone."""
+        _BLOCK_MASK_CACHE.clear()
+        if release_captured:
+            _CAPTURED_BLOCK_MASKS.clear()
+            _CAPTURED_BLOCK_MASK_USERS.clear()
+            _CAPTURE_PINNED_KEYS.clear()
+            _CAPTURE_BUILT_BLOCK_MASKS.clear()
+
+    # Fixed at import, like the memory reads above: a single GPU host skips the per-call current-device read.
+    _MULTI_GPU = torch.cuda.device_count() > 1
+
+    def _capturing_on_other_device(dev):
+        # is_current_stream_capturing asks about the current device's stream; dev's own stream is the one that matters.
+        if dev.index == torch.cuda.current_device():
+            return False
+        with torch.cuda.device(dev):
+            return torch.cuda.is_current_stream_capturing()
+
+    def _reused_block_mask(mask_mod, bsz, head, M, N, device):
         if os.environ.get("UNSLOTH_FLEX_MASK_REUSE", "1") == "0":
             _BLOCK_MASK_CACHE.clear()   # turning reuse off also frees the retained masks
             return compiled_create_block_mask(mask_mod, bsz, head, M, N, device = device)
         dev = torch.device(device)
         if dev.type == "cuda" and dev.index is None:   # "cuda" means the current device
             dev = torch.device("cuda", torch.cuda.current_device())
+        capturing = dev.type == "cuda" and (
+            torch.cuda.is_current_stream_capturing() or (_MULTI_GPU and _capturing_on_other_device(dev))
+        )
         # Inference tensors cannot be saved for backward, so keep inference mode masks apart
         key = (mask_mod, bsz, head, M, N, dev, torch.is_inference_mode_enabled())
         block_mask = _BLOCK_MASK_CACHE.get(key)
         if block_mask is None:
+            block_mask = _CAPTURED_BLOCK_MASKS.get(key)
+            if block_mask is None and capturing:
+                built = _capture_built_masks(dev)
+                block_mask = None if built is None else built.get(key)
+                if block_mask is None:
+                    block_mask = compiled_create_block_mask(mask_mod, bsz, head, M, N, device = dev)
+                    if built is not None:
+                        built[key] = block_mask
+                return block_mask
             # Masks grow ~quadratically; only current-shape masks are kept, others are freed.
             for k in [k for k in _BLOCK_MASK_CACHE if k[1:] != key[1:]]:
                 del _BLOCK_MASK_CACHE[k]
             if len(_BLOCK_MASK_CACHE) >= _BLOCK_MASK_CACHE_SIZE:
                 _BLOCK_MASK_CACHE.pop(next(iter(_BLOCK_MASK_CACHE)))
-            block_mask = compiled_create_block_mask(mask_mod, bsz, head, M, N, device = dev)
+            if block_mask is None:
+                block_mask = compiled_create_block_mask(mask_mod, bsz, head, M, N, device = dev)
             _BLOCK_MASK_CACHE[key] = block_mask
+        if capturing:
+            block_mask = _pin_captured(key, block_mask, dev)
         return block_mask
+
+    # An enclosing torch.compile already breaks the graph here (is_inference_mode_enabled is not traceable): run the
+    # lookup eagerly instead, so a compiled caller under CUDA graph capture pins its mask as an eager caller does.
+    _reused_block_mask_eager = torch.compiler.disable(_reused_block_mask)
+
+    def reused_compiled_create_block_mask(mask_mod, bsz, head, M, N, device = "cuda"):
+        """compiled_create_block_mask cached for stateless mask_mods. UNSLOTH_FLEX_MASK_REUSE=0 disables"""
+        # Reuse off too: the builder cannot be traced (create_block_mask's _compile warning breaks fullgraph).
+        if torch.compiler.is_compiling():
+            return _reused_block_mask_eager(mask_mod, bsz, head, M, N, device)
+        return _reused_block_mask(mask_mod, bsz, head, M, N, device)
 
     def causal_mask(batch_idx, head_idx, q_idx, kv_idx):
         """Causal mask for Flex Attention"""
@@ -272,6 +399,33 @@ try:
             k_padded = kv_idx >= padding_start_idx[batch_idx]
             return q_padded & k_padded & causal_mask & windowed_mask
         sliding_window.__name__ = sliding_window.__doc__ = f"sliding_window_with_left_padding_{window_size}"
+        return sliding_window
+
+    def _pad_valid_to_blocks(valid):
+        # torch 2.5 evaluates mask_mod at block-rounded q / kv positions: pad with False so those reads stay in bounds.
+        # Always a new tensor, also at whole-block lengths: no length branch for torch.compile to guard on, and a mask
+        # made under inference_mode becomes a normal tensor that FlexAttention can save for backward.
+        return torch.nn.functional.pad(valid, (0, -valid.shape[1] % FLEX_ATTENTION_BLOCK_SIZE))
+
+    def generate_causal_mask_with_valid_tokens(valid):
+        """Causal mask from a (bsz, seq) bool mask: left or right padding, gaps and empty rows. Padded queries attend
+        to nothing, so their output is 0, as on the packed flash path."""
+        assert type(valid) is torch.Tensor and valid.dim() == 2 and valid.dtype == torch.bool
+        valid = _pad_valid_to_blocks(valid)
+        def causal_mask(batch_idx, head_idx, q_idx, kv_idx):
+            return valid[batch_idx, q_idx] & valid[batch_idx, kv_idx] & (q_idx >= kv_idx)
+        causal_mask.__name__ = causal_mask.__doc__ = "causal_mask_with_valid_tokens"
+        return causal_mask
+
+    def generate_sliding_window_mask_with_valid_tokens(window_size: int, valid):
+        """generate_causal_mask_with_valid_tokens plus q_idx - kv_idx < window_size on positions."""
+        assert type(valid) is torch.Tensor and valid.dim() == 2 and valid.dtype == torch.bool
+        valid = _pad_valid_to_blocks(valid)
+        def sliding_window(batch_idx, head_idx, q_idx, kv_idx):
+            keep = valid[batch_idx, q_idx] & valid[batch_idx, kv_idx]
+            return keep & (q_idx >= kv_idx) & (q_idx - kv_idx < window_size)
+        # No window in the name: formatting a symbolic window_size is a Dynamo error on torch 2.11 to 2.13.
+        sliding_window.__name__ = sliding_window.__doc__ = "sliding_window_with_valid_tokens"
         return sliding_window
 
     def generate_decoding_sliding_window_mask_with_padding(window_size: int, padding_start_idx = None):
@@ -423,6 +577,8 @@ except:
     clear_block_mask_cache = None
     FLEX_LSE_KWARGS = {"return_lse": True}
     flex_output_and_lse = None
+    generate_causal_mask_with_valid_tokens = None
+    generate_sliding_window_mask_with_valid_tokens = None
 pass
 
 

@@ -102,6 +102,33 @@ def test_generation_mode_restores_flags_and_limits_when_nested_or_raised():
             getattr(mx, f"set_{name}_limit")(value)
 
 @metal_only
+@pytest.mark.parametrize("case", ["evaluating", "training", "override", "instance", "instance_mode", "delegated", "walk", "untracked"])
+def test_generation_mode_switches_to_eval_only_where_that_changes_something(case, monkeypatch):
+    from unsloth_zoo.mlx.generate import generation_mode
+    Override = type("Override", (nn.Linear,), {"_set_training_mode": lambda self, mode: nn.Linear._set_training_mode(self, mode)})
+    model = nn.Sequential(nn.Linear(4, 4), (Override if case == "override" else nn.Linear)(4, 4))
+    model.eval()
+    if case == "training":
+        model.layers[1].train()
+    calls, train = [], nn.Module.train
+    monkeypatch.setattr(nn.Module, "train", lambda self, mode = True: calls.append(mode) or train(self, mode))
+    if case == "instance":
+        model.eval = lambda: calls.append(False) or train(model, False)
+    elif case == "instance_mode":
+        model.layers[1]._set_training_mode = lambda mode: nn.Module._set_training_mode(model.layers[1], mode)
+    elif case == "delegated":   # switches bound to a module the walk does not reach
+        inner = nn.Linear(4, 4)
+        model.eval, model.train = inner.eval, inner.train
+    elif case == "walk":   # a walk that leaves out what eval() would reach
+        model.named_modules = lambda: [("", model)]
+    elif case == "untracked":   # a module with no flag to snapshot, which eval() would give one
+        del model.layers[1].__dict__["_training"]
+    with generation_mode(model):
+        assert not any(module.training for module in model.modules())
+    assert calls == ([] if case == "evaluating" else [False]) and model.layers[1].training is (case == "training")
+
+
+@metal_only
 def test_batched_greedy_matches_sequential_and_preserves_sampled_ids():
     from mlx_lm import load, stream_generate
     from mlx_lm.sample_utils import make_sampler
@@ -3217,7 +3244,7 @@ def test_terminal_vlm_batch_skips_discarded_forward_and_preserves_multistep_rows
     gen.apc = object()  # BatchGenerator keeps its prefix cache manager as `apc`
     assert not _is_terminal_vlm_batch(gen, b)
     gen.apc = None
-    pinned = Version("0.7.12") <= Version(mlx_vlm.__version__) <= Version("0.8.3")
+    pinned = Version("0.7.12") <= Version(mlx_vlm.__version__) <= Version("0.8.4")
     _, r2 = _next_vlm_batch(gen)
     assert lm.call_count == (1 if pinned else 2) and len(r2) == 1 and r2[0].finish_reason == "length" and len(b) == 0
     assert "_step" not in b.__dict__ and "filter" not in b.__dict__

@@ -400,7 +400,7 @@ def test_load_vllm_wiring():
     budget = src.find("draft_gb = _speculative_draft_gb(user_speculative_config, model_name)", max(async_refusal, 0))
     sizing = src.find("approximate_vllm_memory_usage(", max(budget, 0))
     counted = src.find("extra_weight_bytes=int(draft_gb * 1024 ** 3)", max(sizing, 0))
-    tiers = src.find("if memory_left_for_kv_cache_gb <= 2:", max(counted, 0))
+    tiers = src.find("_vllm_scheduler_table(memory_left_for_kv_cache_gb)", max(counted, 0))
     bnb = src.find("LoadConfig(load_format='auto')", max(tiers, 0))
     assign = src.find("engine_args['speculative_config'] = user_speculative_config", max(bnb, 0))
     depth = src.find("_resolve_speculative_depth(engine_args, AsyncEngineArgs if use_async else EngineArgs)", max(assign, 0))

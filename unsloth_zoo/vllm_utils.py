@@ -290,6 +290,55 @@ def torchrun_ranks_agree(local_ok):
     return _all_reduce_int(1 if local_ok else 0, dist.ReduceOp.MIN) == 1
 pass
 
+def _all_gather_ints(values, group = None):
+    """Every rank's list of ints over `group` (default: the job's group), on a backend that takes them."""
+    import torch.distributed as dist
+    tensor = torch.tensor([int(v) for v in values], dtype = torch.int64)
+    if not _group_takes_cpu_tensors(group):
+        cpu_group = _cpu_reduce_group(group)
+        if cpu_group is not None:
+            group = cpu_group
+        else:
+            tensor = tensor.to(get_target_device())
+    gathered = [torch.empty_like(tensor) for _ in range(dist.get_world_size(group))]
+    dist.all_gather(gathered, tensor, group = group)
+    return [[int(x) for x in row.tolist()] for row in gathered]
+pass
+
+def _vllm_tp_engine_min(launch_info, tp, advisory, explicit = ()):
+    """Element-wise MIN of `advisory` ints over the ranks of this rank's external_launcher TP engine.
+
+    vLLM's external_launcher runs one engine per rank and the tp ranks of one engine must
+    schedule the same batches: max_num_seqs, max_num_batched_tokens, max_model_len and the
+    CUDA graph sizes all feed the scheduler and the padded forward shapes. vLLM only reduces
+    the profiled KV bytes (determine_available_memory), so a rank with less free VRAM would
+    otherwise pick a smaller tuple than its peers. TP groups are consecutive world ranks,
+    rank // tp, as in vLLM's initialize_model_parallel and the shared seed. `explicit` user
+    values must already agree. One small all_gather on the job's group, every rank."""
+    advisory = [int(v) for v in advisory]
+    tp = int(tp or 1)
+    if launch_info is None or tp <= 1:
+        return advisory
+    import torch.distributed as dist
+    _init_torchrun_process_group(launch_info)
+    world = dist.get_world_size()
+    if world % tp != 0:
+        # _setup_vllm_external_launcher raises the same error on every rank.
+        return advisory
+    explicit = [int(v) for v in explicit]
+    rows = _all_gather_ints(advisory + explicit)
+    start = (dist.get_rank() // tp) * tp
+    rows = rows[start : start + tp]
+    n = len(advisory)
+    if any(row[n:] != explicit for row in rows):
+        raise ValueError(
+            f"Unsloth: the {tp} ranks {start}..{start + tp - 1} of one tensor parallel vLLM engine got different "
+            f"max_seq_length / max_num_seqs / max_num_batched_tokens ({[row[n:] for row in rows]}); "
+            "pass the same values on every rank."
+        )
+    return [min(row[i] for row in rows) for i in range(n)]
+pass
+
 # Times vLLM's external_launcher executor finished its cross-rank MIN of free memory.
 _EXTERNAL_LAUNCHER_MEMORY_REDUCES = 0
 
@@ -4929,6 +4978,22 @@ def approximate_vllm_memory_usage(
 pass
 
 
+def _vllm_scheduler_table(memory_left_for_kv_cache_gb):
+    """(max_num_batched_tokens, max_num_seqs) for the estimated KV cache GB (see the benchmarks in load_vllm)."""
+    gb = memory_left_for_kv_cache_gb
+    if   gb <=  2: return 2048, 8   # - 8
+    elif gb <=  4: return 2048, 16  # - 16
+    elif gb <=  8: return 4096, 32  # - 16
+    elif gb <= 12: return 4096, 48  # - 16
+    elif gb <= 16: return 6144, 64  # Default
+    elif gb <= 24: return 6144, 80  # + 16
+    elif gb <= 40: return 8192, 96  # + 16
+    elif gb <= 48: return 8192, 112 # + 16
+    elif gb <= 80: return 8192, 128 # + 16
+    elif gb >  80: return 8192, 256 # + 16
+    return None
+pass
+
 def _fit_max_seq_length_to_kv_cache(max_seq_length, kv_cache_tokens):
     # Report the requested length, not the clamped one: printing 256 twice hid why prompts failed (#2666).
     requested = max_seq_length
@@ -6710,6 +6775,80 @@ def _speculation_lookahead(speculative_config):
     return k if k >= 0 else None
 
 
+# Most sequences the KV-sized rule picks; the memory table above it (up to 256 on 80 GB+) still wins when larger.
+_KV_SIZED_MAX_NUM_SEQS_CEILING = 128
+# The estimate ran 3.9% over vLLM's profiled cache on an L4 (52,736 vs 50,752 tokens): keep a margin under it.
+_KV_SIZED_MAX_NUM_SEQS_MARGIN = 0.95
+
+
+def _kv_sized_max_num_seqs(table_max_num_seqs, kv_max_num_seqs, config):
+    """max_num_seqs from the memory table, raised to the full-length sequences the KV cache holds.
+
+    The table keys on KV gigabytes only, so a short max_seq_length leaves most of the cache idle: 7.5 GB of
+    Qwen3-4B KV holds 49 sequences of 1024 tokens but the table runs 32, and a 64-row GRPO generate call then
+    decodes in two waves. With a 5% margin under the estimate every admitted sequence fits at max_seq_length, so
+    the rule does not over-commit the cache (vLLM would preempt and recompute, not run out of memory).
+    Only for caches that grow per token on every attention layer: sliding-window and linear-attention layers
+    size their cache differently, so those models keep the table. UNSLOTH_VLLM_KV_SIZED_MAX_NUM_SEQS=0 turns it off."""
+    table_max_num_seqs = max(int(table_max_num_seqs), 1)
+    if os.environ.get("UNSLOTH_VLLM_KV_SIZED_MAX_NUM_SEQS", "1").strip().lower() in ("0", "false", "no", "off"):
+        return table_max_num_seqs
+    try:
+        kv_max_num_seqs = int(kv_max_num_seqs)
+        full, sliding = _kv_cache_elements_per_token(config)
+        layer_types = list(getattr(config, "layer_types", None) or [])
+    except Exception:
+        return table_max_num_seqs
+    if sliding or full <= 0 or any(t != "full_attention" for t in layer_types) or _config_has_state_layers(config):
+        return table_max_num_seqs
+    if _wide_cudagraph_default_device():
+        # vLLM widens its default CUDA graph grids on SM100 unless the capture range is pinned, which this rule needs.
+        return table_max_num_seqs
+    kv_max_num_seqs = int(kv_max_num_seqs * _KV_SIZED_MAX_NUM_SEQS_MARGIN)
+    # At most the decode batches the table's CUDA graphs already cover (2 x table), so no decode step runs eager.
+    ceiling = min(_KV_SIZED_MAX_NUM_SEQS_CEILING, _table_cudagraph_capture_size(table_max_num_seqs))
+    return max(table_max_num_seqs, min(kv_max_num_seqs, ceiling))
+
+
+def _config_has_state_layers(config):
+    # Mamba / SSM hybrids (Nemotron-H, Jamba, Falcon-H1) describe layers outside layer_types; their per-sequence
+    # state is not in the KV estimate, so more sequences can cost memory the estimate never saw.
+    from .routing_replay import _config_is_hybrid_attention
+    if _config_is_hybrid_attention(config):
+        return True
+    for sub in (config, getattr(config, "text_config", None)):
+        if sub is None:
+            continue
+        for name in ("layers_block_type", "hybrid_override_pattern", "attn_layer_period", "ssm_state_size",
+                     "mamba_d_state", "mamba_expand", "ssm_cfg"):
+            if getattr(sub, name, None) not in (None, "", [], ()):
+                return True
+    return False
+
+
+def _wide_cudagraph_default_device():
+    try:
+        return torch.cuda.is_available() and torch.version.cuda is not None and torch.cuda.get_device_capability()[0] == 10
+    except Exception:
+        return False
+
+
+def _table_cudagraph_capture_size(table_max_num_seqs):
+    # vLLM's default capture ceiling for max_num_seqs = table (min(2 x max_num_seqs, 512) without speculation).
+    return min(2 * max(int(table_max_num_seqs), 1), 512)
+
+
+def _cudagraph_capture_pinned(compilation_config, table_max_num_seqs, enforce_eager = False):
+    """True when compilation_config caps CUDA graph capture at the table's size (or enforce_eager captures none)."""
+    if enforce_eager:
+        return True
+    if compilation_config is None or isinstance(compilation_config, int):
+        # An int sets only the compile mode: vLLM V1 still captures FULL_DECODE_ONLY graphs over its default range.
+        return False
+    size = getattr(compilation_config, "max_cudagraph_capture_size", None)
+    return size is not None and int(size) <= _table_cudagraph_capture_size(table_max_num_seqs)
+
+
 def _fit_max_num_seqs_to_speculation(max_num_seqs, max_num_batched_tokens, speculative_config):
     # vLLM with LoRA and speculation refuses max_num_batched_tokens < max_num_seqs * (k + 1) (EngineArgs.create_engine_config).
     k = _speculation_lookahead(speculative_config)
@@ -7784,6 +7923,20 @@ def load_vllm(
         expert_parallel_size = expert_parallel_size,
         moe_lora_layout = _vllm_moe_lora_layout(config) if enable_lora else None,
     )
+    # One external_launcher TP engine schedules on every rank: size it from the rank with the least free VRAM.
+    # Each rank keeps its own gpu_memory_utilization; vLLM's profile still sizes the real KV cache.
+    _tp_launch_info = None if (return_args or use_async) else _torchrun_launch_info()
+    _tp_total_memory = None
+    if _tp_launch_info is not None and int(tensor_parallel_size or 1) > 1:
+        _tp_total_memory = int(get_mem_info()[1])
+        max_num_batched_tokens, approx_max_num_seqs, _kv_left_bytes, _tp_total_memory = _vllm_tp_engine_min(
+            _tp_launch_info, tensor_parallel_size,
+            (max_num_batched_tokens, approx_max_num_seqs,
+             int(memory_left_for_kv_cache_gb * 1024 ** 3), _tp_total_memory),
+            explicit = (-1 if max_seq_length is None else max_seq_length, -1 if max_num_seqs is None else max_num_seqs,
+                        -1 if requested_max_num_batched_tokens is None else requested_max_num_batched_tokens),
+        )
+        memory_left_for_kv_cache_gb = _kv_left_bytes / 1024 / 1024 / 1024
 
     if draft_gb > 0:
         print(
@@ -7845,6 +7998,7 @@ def load_vllm(
             dtype = torch.float16
 
     free_memory, total_memory = get_mem_info()
+    if _tp_total_memory is not None: total_memory = _tp_total_memory
 
     total_memory_gb = round(total_memory / 1024 / 1024 / 1024, 2)
 
@@ -8007,18 +8161,12 @@ def load_vllm(
         | 16384         | 16384              | 8            | 11.21s         | 8.89GiB       | 1.20GiB    | 0.13GiB           | 7.56GiB |
         | 32768         | 32768              | 8            | 11.27s         | 10.07GiB      | 2.38GiB    | 0.13GiB           | 7.56GiB |
         """
+        # Full-length sequences the estimated KV cache holds (KV tokens / max_seq_length), from the estimate above.
+        kv_max_num_seqs = approx_max_num_seqs
         approx_max_num_seqs = max_num_seqs # vLLM default is 256
         max_num_batched_tokens = 2048 # vLLM default
-        if   memory_left_for_kv_cache_gb <=  2: max_num_batched_tokens, approx_max_num_seqs = 2048, 8   # - 8
-        elif memory_left_for_kv_cache_gb <=  4: max_num_batched_tokens, approx_max_num_seqs = 2048, 16  # - 16
-        elif memory_left_for_kv_cache_gb <=  8: max_num_batched_tokens, approx_max_num_seqs = 4096, 32  # - 16
-        elif memory_left_for_kv_cache_gb <= 12: max_num_batched_tokens, approx_max_num_seqs = 4096, 48  # - 16
-        elif memory_left_for_kv_cache_gb <= 16: max_num_batched_tokens, approx_max_num_seqs = 6144, 64  # Default
-        elif memory_left_for_kv_cache_gb <= 24: max_num_batched_tokens, approx_max_num_seqs = 6144, 80  # + 16
-        elif memory_left_for_kv_cache_gb <= 40: max_num_batched_tokens, approx_max_num_seqs = 8192, 96  # + 16
-        elif memory_left_for_kv_cache_gb <= 48: max_num_batched_tokens, approx_max_num_seqs = 8192, 112 # + 16
-        elif memory_left_for_kv_cache_gb <= 80: max_num_batched_tokens, approx_max_num_seqs = 8192, 128 # + 16
-        elif memory_left_for_kv_cache_gb >  80: max_num_batched_tokens, approx_max_num_seqs = 8192, 256 # + 16
+        _table_tuple = _vllm_scheduler_table(memory_left_for_kv_cache_gb)
+        if _table_tuple is not None: max_num_batched_tokens, approx_max_num_seqs = _table_tuple
 
         # 256 is the signature default, so only another value is an explicit request (as for vision).
         explicit_max_num_seqs = max_num_seqs not in (None, 256)
@@ -8064,6 +8212,15 @@ def load_vllm(
                 max_num_batched_tokens = approx_max_num_seqs
             elif not explicit_max_num_seqs:
                 approx_max_num_seqs = max_num_batched_tokens
+
+        # Everything above sized from the table value; only max_num_seqs itself is raised to what the KV cache holds.
+        table_max_num_seqs = approx_max_num_seqs
+        # Speculation sizes its own decode graphs from max_num_seqs x (k + 1), which a table-sized pin would cut.
+        if not explicit_max_num_seqs and not is_vision_model and user_speculative_config is None:
+            approx_max_num_seqs = min(
+                _kv_sized_max_num_seqs(approx_max_num_seqs, kv_max_num_seqs, mem_config),
+                max(int(max_num_batched_tokens), table_max_num_seqs),
+            )
 
         # Check max RAM usage for vLLM (swap space) default is 4GB
         memory = psutil.virtual_memory()
@@ -8207,6 +8364,10 @@ def load_vllm(
                         print("Unsloth: Failed getting `from vllm.config import CUDAGraphMode` and `CUDAGraphMode.FULL_AND_PIECEWISE`")
                 else:
                     print("Unsloth: `cudagraph_mode` is not in `from vllm.config import CompilationConfig`")
+                # A KV-sized max_num_seqs keeps the CUDA graphs the table value would capture (vLLM's default is
+                # 2 x max_num_seqs): wider capture costs engine init time and KV memory on every run.
+                if approx_max_num_seqs > table_max_num_seqs and "max_cudagraph_capture_size" in good_keys:
+                    compile_flags["max_cudagraph_capture_size"] = _table_cudagraph_capture_size(table_max_num_seqs)
                 old_keys = list(compile_flags.keys())
                 for key in old_keys:
                     if key not in good_keys:
@@ -8219,6 +8380,10 @@ def load_vllm(
                 print(f"Unsloth: FAILED getting compilation_config with error = {str(e)}")
         pass
 
+        # The KV-sized max_num_seqs only stands when the CUDA graph capture range is pinned to the table's.
+        if approx_max_num_seqs > table_max_num_seqs and not _cudagraph_capture_pinned(
+            compilation_config, table_max_num_seqs, enforce_eager):
+            approx_max_num_seqs = table_max_num_seqs
         engine_args = dict(
             model                  = model_name,
             gpu_memory_utilization = actual_gpu_memory_utilization,
@@ -8746,6 +8911,13 @@ def load_vllm(
                 finally:
                     if agree:
                         _external_launcher_retry_agreed(retrying, error)
+                        # Ranks of one TP engine can take different retry branches (race vs shrink): rejoin on one tuple.
+                        if retrying and "max_num_seqs" in engine_args and int(tensor_parallel_size or 1) > 1:
+                            approx_max_num_seqs, max_num_batched_tokens = _vllm_tp_engine_min(
+                                torchrun_info, tensor_parallel_size, (approx_max_num_seqs, max_num_batched_tokens),
+                            )
+                            engine_args["max_num_seqs"] = approx_max_num_seqs
+                            engine_args["max_num_batched_tokens"] = max_num_batched_tokens
             finally:
                 # Every failed exit drops the engine's registry roots; its frames were cleared above.
                 if not loaded: _release_failed_vllm_engine(registries_before)

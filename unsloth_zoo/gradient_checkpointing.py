@@ -102,6 +102,9 @@ def _keep_on_device_indices():
 
 _WARNED_KEEP_ON_DEVICE = False
 _WARNED_KEEP_LOW_MEMORY = False
+GC_AUTO_STREAM_INFLIGHT = 2
+GC_AUTO_STREAM_FACTOR = 4
+GC_AUTO_STREAM_MIN_FREE = 1024 * 1024 * 1024
 # Free memory below which unified devices offload again; their budget may be under host RAM.
 KEEP_ON_DEVICE_HEADROOM_MIN  = 2 * 1024 * 1024 * 1024
 KEEP_ON_DEVICE_HEADROOM_FRAC = 0.05
@@ -2693,7 +2696,9 @@ pass
 def _new_offload_stats():
     stats = {"pinned": 0, "pageable": 0, "kept": 0, "prefetched": 0, "prefetch_hits": 0, "forwards": 0,
              "offloaded": 0, "offloaded_bytes": 0, "restored": 0, "restored_bytes": 0, "prefetched_bytes": 0,
-             "shared": 0, "shared_bytes": 0, "fp8": 0, "fp8_saved_bytes": 0, "fp8_scale_bytes": 0}
+             "shared": 0, "shared_bytes": 0, "fp8": 0, "fp8_saved_bytes": 0, "fp8_scale_bytes": 0,
+             "auto_stream": 0, "auto_stream_declined": 0, "kept_snapshots": 0, "snapshot_oom": 0,
+             "layout_oom": 0}
     for reason in ("small", "expanded", "unified", "param"):
         stats["kept_" + reason] = 0
         stats["kept_" + reason + "_bytes"] = 0
@@ -2745,7 +2750,7 @@ pass
 class _ForwardOrder(list):
     """Weak refs to one forward's records in pack order. Records hold their own order, so the offloader keeps only
     the newest and an abandoned forward's metadata dies with its records."""
-    __slots__ = ("forward_id", "backward_started", "counted", "host_copies", "__weakref__")
+    __slots__ = ("forward_id", "backward_started", "counted", "host_copies", "snapshots", "__weakref__")
 
     def __init__(self, forward_id = 0):
         super().__init__()
@@ -2753,6 +2758,7 @@ class _ForwardOrder(list):
         self.backward_started = False
         self.counted = False
         self.host_copies = {}  # _host_copy_key -> (StorageWeakRef, weakref to the record holding the host copy)
+        self.snapshots = {}
 pass
 
 
@@ -2787,11 +2793,39 @@ def _check_saved_version(x, version):
 pass
 
 
+def _empty_device_cache(device):
+    if device.type == "cpu": return
+    if DEVICE_TYPE == "npu": torch.npu.empty_cache()
+    elif DEVICE_TYPE == "xpu": torch.xpu.empty_cache()
+    else: torch.cuda.empty_cache()
+pass
+
+
+def _gapped_layout(x):
+    """(shape, stride, span, compact) if a clone changes the layout, else None. span None: overlap unproven, stays dense."""
+    if x.is_contiguous() or x.numel() == 0:
+        return None
+    shape, stride = tuple(x.shape), tuple(x.stride())
+    compact = tuple(1 if st == 0 else sz for sz, st in zip(shape, stride))
+    dims = sorted((st, sz) for sz, st in zip(compact, stride) if sz != 1)
+    span, dense = 1, True
+    for st, sz in dims:
+        if st < span:
+            return (shape, stride, None, compact)
+        dense = dense and st == span
+        span += st * (sz - 1)
+    if dense:
+        return None if compact == shape else (shape, stride, 0, compact)
+    return (shape, stride, span, compact)
+pass
+
+
 class _OffloadedActivation:
     """One saved activation: a host copy (`copied` marks the D2H), or still a device tensor."""
     __slots__ = ("device", "host", "copied", "device_tensor", "ready", "ready_stream", "index", "pinned_bytes",
                  "unpacked", "group", "keepalive", "order", "nbytes", "version", "version_error", "shares",
-                 "shareable", "resident", "visited", "fp8", "param", "__weakref__")
+                 "shareable", "resident", "visited", "fp8", "param", "snapshot", "share_key", "layout", "snap_stream",
+                 "__weakref__")
 
     def __init__(self, device, index, order = None):
         self.order         = order
@@ -2815,6 +2849,10 @@ class _OffloadedActivation:
         self.visited       = False # resident: the prefetch a copied one would have had was already queued
         self.fp8           = None  # (device scales, shape, dtype) when the host copy holds fp8 codes
         self.param         = False # a parameter or a view of one: its host copy is never quantized
+        self.snapshot      = False
+        self.share_key     = None  # with snapshot: the packed tensor's _host_copy_key, taken before the copy
+        self.layout        = None
+        self.snap_stream   = None
 
     def __del__(self):
         try:
@@ -2838,7 +2876,7 @@ class NonReentrantActivationOffloader:
     UNSLOTH_GC_OFFLOAD_BACKEND=unsloth_stream (from the datta0/unsloth-zoo FSDP2 prototype)
     also keeps the last UNSLOTH_GC_STREAM_KEEP_LAST (default 1) activations on the device,
     whose backward comes first, and reloads layer i-1 on a second side stream while layer i
-    recomputes. Costs up to one more layer's checkpoint inputs of VRAM each way.
+    recomputes. A kept input is copied at its pack (UNSLOTH_GC_OFFLOAD_SNAPSHOT=0 keeps the caller's tensor).
 
     Saved tensors under UNSLOTH_GC_OFFLOAD_MIN_BYTES (default 0, off) and expanded views stay on
     the device. Prefetch and keep-last stay inside the forward a record belongs to. Parameters and views of them
@@ -2851,8 +2889,13 @@ class NonReentrantActivationOffloader:
     (UNSLOTH_GC_OFFLOAD_SHARE=0 copies it for every checkpoint).
     """
     def __init__(self, stream_mode = None):
+        backend = os.environ.get("UNSLOTH_GC_OFFLOAD_BACKEND", "").strip().lower()
+        self._auto_stream = (
+            stream_mode is None and backend in ("", "auto") and "UNSLOTH_GC_MAX_INFLIGHT_COPIES" not in os.environ
+            and DEVICE_TYPE == "cuda" and not is_hip() and not is_distributed()
+        )
         if stream_mode is None:
-            stream_mode = os.environ.get("UNSLOTH_GC_OFFLOAD_BACKEND", "").strip().lower() == "unsloth_stream"
+            stream_mode = backend == "unsloth_stream"
         self.stream_mode = bool(stream_mode)
         try:
             self.keep_last = max(0, int(os.environ.get("UNSLOTH_GC_STREAM_KEEP_LAST", "1")))
@@ -2912,6 +2955,20 @@ class NonReentrantActivationOffloader:
             order.counted = True
             self.stats["forwards"] += 1
         return order
+    pass
+
+    def _restore_layout(self, x, layout):
+        shape, stride, span, compact = layout
+        if not span: return x.expand(shape)
+        try:
+            buffer = x.new_empty(span)
+        except torch.cuda.OutOfMemoryError:
+            # A dense stand-in would change the layout the recompute sees; a block branching on it computes other grads.
+            self.stats["layout_oom"] += 1
+            _empty_device_cache(x.device)
+            buffer = x.new_empty(span)
+        x = buffer.as_strided(compact, stride).copy_(x)
+        return x if compact == shape else x.as_strided(shape, stride)
     pass
 
     def _keep_reason(self, x, nbytes):
@@ -2983,11 +3040,15 @@ class NonReentrantActivationOffloader:
         return self.fp8 and x.dtype in _FP8_SOURCE_DTYPES and x.numel() >= _FP8_MIN_NUMEL and \
             x.is_contiguous() and self._fp8_capable(x)
 
-    def _to_host(self, record, x):
+    def _to_host(self, record, x, in_order = False):
         nbytes = x.numel() * x.element_size()
-        key = self._host_copy_key(x) if record.shareable else None
+        if record.snapshot:
+            key = record.share_key
+        else:
+            key = self._host_copy_key(x) if record.shareable else None
         if key is not None and self._share_host_copy(record, key, nbytes): return
-        if not record.param and self._fp8_eligible(x):
+        # A gapped input's snapshot is dense: eligibility follows the input as packed.
+        if not record.param and record.layout is None and self._fp8_eligible(x):
             # Quantized on the compute stream; only the 1 byte per element codes are copied below. Keep-last
             # eviction can run on another stream than x's, so x's free must wait for the quantize.
             self._record_stream(x, self._current_stream(x.device.index))
@@ -3000,7 +3061,9 @@ class NonReentrantActivationOffloader:
             nbytes = x.numel()
         if PINNED_MEMORY_AVAILABLE and not _pinned_memory_disabled():
             with _PINNED_LOCK:  # held through allocation: no double-spent headroom
-                if _reserve_pinned(nbytes) and self._to_pinned(record, x, nbytes, fresh = record.fp8 is not None):
+                fresh = record.fp8 is not None or record.snapshot
+                if _reserve_pinned(nbytes) and (self._to_pinned_in_order(record, x, nbytes) if in_order else
+                                                self._to_pinned(record, x, nbytes, fresh = fresh)):
                     self._remember_host_copy(record, key, x)
                     return
         record.host = self._host_copy(x, non_blocking = False)
@@ -3034,6 +3097,8 @@ class NonReentrantActivationOffloader:
         if holder is None or holder.host is None or ref.expired() or holder.device != record.device:
             order.host_copies.pop(key, None)
             return False
+        # A snapshot's host copy is its compact or dense form: only a record restoring the same layout reads it.
+        if holder.layout != record.layout: return False
         record.host, record.copied, record.shares, record.fp8 = holder.host, holder.copied, holder, holder.fp8
         self.stats["shared"] += 1
         self.stats["shared_bytes"] += nbytes
@@ -3057,17 +3122,7 @@ class NonReentrantActivationOffloader:
         """Non_blocking D2H into a pinned block; False (released) if pinning failed. fresh: x is held only by this record."""
         device_index = x.device.index
         if self.max_inflight == 0:
-            try:
-                host = self._host_copy(x)
-            except RuntimeError as e:
-                _release_pinned(nbytes)
-                if not _is_host_alloc_oom(e): raise
-                _warn_pinned_unavailable(e)
-                return False
-            record.host, record.pinned_bytes = host, nbytes
-            self.stats["pinned"] += 1
-            self._count_offload(nbytes)
-            return True
+            return self._to_pinned_in_order(record, x, nbytes)
         inflight = self.inflight.get(device_index)
         if inflight is None:
             inflight = self.inflight[device_index] = collections.deque()
@@ -3080,8 +3135,10 @@ class NonReentrantActivationOffloader:
             self._record_stream(x, compute)
             try:
                 x = x.clone()
+            except torch.cuda.OutOfMemoryError:
+                self.stats["snapshot_oom"] += 1
+                return self._to_pinned_in_order(record, x, nbytes)
             except BaseException:
-                # An OOM here is the caller's to handle; we only return the pinned reservation.
                 _release_pinned(nbytes)
                 raise
         side.wait_stream(compute)
@@ -3104,6 +3161,26 @@ class NonReentrantActivationOffloader:
             self.stats["pinned"] += 1
             self._count_offload(nbytes)
             return True
+    pass
+
+    def _to_pinned_in_order(self, record, x, nbytes):
+        try:
+            host = self._host_copy(x)
+        except RuntimeError as e:
+            _release_pinned(nbytes)
+            if not _is_host_alloc_oom(e):
+                raise
+            _warn_pinned_unavailable(e)
+            return False
+        # Another stream's prefetch or unpack waits for the copy on this one.
+        stream, copied = self._current_stream(x.device.index), None
+        if stream is not None:
+            copied = self._new_event()
+            copied.record(stream)
+        record.host, record.copied, record.pinned_bytes = host, copied, nbytes
+        self.stats["pinned"] += 1
+        self._count_offload(nbytes)
+        return True
     pass
 
     @staticmethod
@@ -3138,6 +3215,9 @@ class NonReentrantActivationOffloader:
             return x.device, x.to("cpu", non_blocking = True)
         nbytes = x.numel() * x.element_size()
         reason = self._keep_reason(x, nbytes)
+        # Sized on the first streamable offloaded input: a kept one (small, expanded, a weight) says nothing about it.
+        if self._auto_stream and reason is None and self._streamable(x):
+            self._decide_auto_stream(x.device.index, nbytes)
         # A parameter kept on the device still gets the record a copied one did, so keep-last eviction, prefetch,
         # and the end of a forward see the same order; the record just never goes to the host.
         resident = reason == "param" and self._streamable(x)
@@ -3165,14 +3245,71 @@ class NonReentrantActivationOffloader:
             record.device_tensor = x
             record.version = _saved_version(x)
             if self.stream_mode and self.keep_last > 0: self._evict_keep_last(order, record.index)
-        elif self.stream_mode and self.keep_last > 0:
-            record.device_tensor = x
-            record.version = _saved_version(x)
+        elif self.stream_mode and self.keep_last > 0 and (not self.snapshot or self._snapshot_kept(record, x, order)):
+            if record.device_tensor is None:
+                record.device_tensor = x
+            record.version = _saved_version(record.device_tensor)
             self.stats["kept"] += 1
             self._evict_keep_last(order, record.index)
         else:
-            self._to_host(record, x)
+            # Snapshot OOM: copy in stream order instead of cloning again.
+            kept = self.stream_mode and self.keep_last > 0
+            self._to_host(record, x, in_order = kept)
+            if kept:
+                self._evict_keep_last(order, record.index)
         return record
+    pass
+
+    def _snapshot_kept(self, record, x, order):
+        """Snapshot x now: keep-last reads it at backward, and .data writes skip the version counter."""
+        layout = _gapped_layout(x)
+        key = self._host_copy_key(x) if record.shareable else None
+        if key is not None:
+            entry = order.snapshots.get(key[0])
+            snap = entry[1]() if entry is not None and not entry[0].expired() else None
+            if snap is not None:
+                record.device_tensor, record.snapshot, record.share_key = snap, True, key
+                record.layout, record.snap_stream = layout, entry[2]
+                return True
+            if entry is not None:
+                order.snapshots.pop(key[0], None)
+        try:
+            # An expanded input copies one repeat; unpack expands it again.
+            snap = (x if layout is None or layout[3] == layout[0] else
+                    x.as_strided(layout[3], layout[1], x.storage_offset())).clone()
+        except torch.cuda.OutOfMemoryError:
+            self.stats["snapshot_oom"] += 1
+            return False
+        stream = self._current_stream(x.device.index)
+        record.device_tensor, record.snapshot, record.share_key = snap, True, key
+        record.layout, record.snap_stream = layout, stream
+        self.stats["kept_snapshots"] += 1
+        if key is not None:
+            order.snapshots[key[0]] = (key[1], weakref.ref(snap), stream)
+        return True
+    pass
+
+    def _after_snapshot(self, record):
+        stream = self._current_stream(record.device.index)
+        if record.snap_stream is not None and stream is not None and stream != record.snap_stream:
+            stream.wait_stream(record.snap_stream)
+            self._record_stream(record.device_tensor, stream)
+        return stream
+    pass
+
+    def _decide_auto_stream(self, device_index, nbytes):
+        """Side-stream copies with prefetch if free VRAM has headroom for what they keep, else compute-stream copies."""
+        self._auto_stream = False
+        try:
+            free, _ = _device_free_bytes(device_index)
+        except Exception:
+            return
+        need = (GC_AUTO_STREAM_INFLIGHT + self.keep_last + 1) * nbytes
+        if free >= max(GC_AUTO_STREAM_MIN_FREE, GC_AUTO_STREAM_FACTOR * need):
+            self.stream_mode, self.max_inflight = True, GC_AUTO_STREAM_INFLIGHT
+            self.stats["auto_stream"] += 1
+        else:
+            self.stats["auto_stream_declined"] += 1
     pass
 
     def _evict_keep_last(self, order, index):
@@ -3183,6 +3320,8 @@ class NonReentrantActivationOffloader:
             # Copied now, not at its own pack: a change made in between is raised at unpack.
             older.version_error = _saved_version_error(older.device_tensor, older.version)
             older.version = None
+            if older.snapshot:
+                self._after_snapshot(older)
             self._to_host(older, older.device_tensor)
             older.device_tensor = None
             self.stats["kept"] -= 1
@@ -3271,6 +3410,9 @@ class NonReentrantActivationOffloader:
             x = record.device_tensor
             # Still the forward's tensor (a prefetched reload has no version to check).
             if record.ready is None: _check_saved_version(x, record.version)
+            if record.ready is None and record.snapshot:
+                self._after_snapshot(record)
+                if record.layout is not None: x = self._restore_layout(x, record.layout)
             if record.ready is not None:
                 compute.wait_event(record.ready)
                 # Consumed on another stream than it was allocated on: its free must wait for this one.
@@ -3280,11 +3422,13 @@ class NonReentrantActivationOffloader:
                 self.stats["prefetch_hits"] += 1
                 self._count_restore(record.nbytes)
                 if record.fp8 is not None: x = self._dequantize(record, x, compute)
+                if record.layout is not None: x = self._restore_layout(x, record.layout)
         else:
             if record.copied is not None: compute.wait_event(record.copied)
             x = self._device_copy(record.host, record.device)
             self._count_restore(record.nbytes)
             if record.fp8 is not None: x = self._dequantize(record, x, compute)
+            if record.layout is not None: x = self._restore_layout(x, record.layout)
         if self.stream_mode: self._prefetch(self._prefetch_target(record.index, record.group, order), order)
         return x
     pass

@@ -1995,6 +1995,21 @@ def test_the_row_invariant_attention_contract_takes_each_release_extract(tmp_pat
     assert inference._ast_fingerprint(module.BatchKVCache.extract) in accepted
 
 
+def test_a_gemma_batch_adds_no_bos_when_either_chat_template_writes_it():
+    from unsloth_zoo.mlx.generate import vlm_batch_adds_special_tokens
+
+    model = types.SimpleNamespace(config = types.SimpleNamespace(model_type = "gemma3"))
+    tokenizer = types.SimpleNamespace(chat_template = None)
+    processor = types.SimpleNamespace(chat_template = None, tokenizer = tokenizer)
+    assert vlm_batch_adds_special_tokens(model, processor)
+    tokenizer.chat_template = "{{ bos_token }}{{ messages[0].content }}"
+    assert not vlm_batch_adds_special_tokens(model, processor)
+    processor.chat_template, tokenizer.chat_template = tokenizer.chat_template, None
+    assert not vlm_batch_adds_special_tokens(model, processor)
+    model.config.model_type = "llama"
+    assert vlm_batch_adds_special_tokens(model, processor)
+
+
 def test_a_vision_stream_runs_the_prefill_with_the_fewest_tokens_left():
     from unsloth_zoo.mlx.generate import _schedules_prefill
 

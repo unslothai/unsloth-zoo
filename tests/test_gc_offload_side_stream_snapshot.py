@@ -189,15 +189,81 @@ def test_fresh_source_is_not_snapshot(G):
     assert seen[0] is x and seen[1] is not x and torch.equal(seen[1], x)
 
 
+def test_a_snapshot_without_room_copies_in_stream_order(G, monkeypatch):
+    released = []
+    monkeypatch.setattr(G, "_release_pinned", released.append)
+
+    class Source(torch.Tensor):
+        def clone(self, *args, **kwargs):
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory. Tried to allocate 2.00 MiB")
+
+    x = torch.arange(4.0).as_subclass(Source)
+    off = _offloader(G, inflight = 2)
+    copies = []
+    off._host_copy = lambda t, non_blocking = True: copies.append(t) or t.as_subclass(torch.Tensor).clone()
+    record = G._OffloadedActivation(x.device, 0)
+    assert off._to_pinned(record, x, 16)
+    assert len(copies) == 1 and copies[0] is x and record.keepalive is None and record.copied is not None
+    assert record.pinned_bytes == 16 and not released and off.stats["snapshot_oom"] == 1
+    assert G.PINNED_MEMORY_AVAILABLE
+
+
 def test_a_failed_snapshot_returns_its_pinned_reservation(G, monkeypatch):
     released = []
     monkeypatch.setattr(G, "_release_pinned", released.append)
 
     class Source(torch.Tensor):
         def clone(self, *args, **kwargs):
-            raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 2.00 MiB")
+            raise RuntimeError("not an allocation failure")
 
     x = torch.arange(4.0).as_subclass(Source)
-    with pytest.raises(torch.OutOfMemoryError):
+    with pytest.raises(RuntimeError, match = "not an allocation failure"):
         _offloader(G, inflight = 2)._to_pinned(G._OffloadedActivation(x.device, 0), x, 16)
     assert released == [16] and G.PINNED_MEMORY_AVAILABLE
+
+
+def _stream_offloader(G, keep_last):
+    off = _offloader(G, inflight = 2)
+    off.stream_mode, off.keep_last = True, keep_last
+    return off
+
+
+@pytest.mark.parametrize("keep_last", [1, 2])
+@pytest.mark.parametrize("write_after_pack", [False, True])
+def test_keep_last_reads_the_input_as_packed(G, keep_last, write_after_pack):
+    def grads(off):
+        w = torch.tensor([1.5, -2.0, 0.5, 3.0], requires_grad = True)
+        x = torch.tensor([1.0, 2.0, 3.0, 4.0], requires_grad = True)
+        h = x * 1.0
+        hs, outs = [], []
+        for i in range(3):
+            with off.hooks():
+                out = ckpt.checkpoint(lambda t: _block(t, w), h, use_reentrant = False)
+            if write_after_pack:
+                h.data.mul_(10.0)
+            hs.append(h)
+            outs.append(out)
+            h = out * 0.1
+        if write_after_pack:
+            h.data.mul_(10.0)
+        sum(o.sum() for o in outs).backward()
+        return x.grad.clone(), w.grad.clone()
+
+    base = grads(_offloader(G, inflight = 0))
+    off = _stream_offloader(G, keep_last)
+    kept = grads(off)
+    assert all(torch.equal(a, b) for a, b in zip(base, kept)), (base, kept)
+    assert off.stats.get("kept_snapshots", 0) > 0 and off.stats["offloaded"] > 0
+
+
+def test_keep_last_snapshot_is_taken_once_per_shared_input(G):
+    off = _stream_offloader(G, keep_last = 1)
+    w = torch.tensor([1.5, -2.0, 0.5, 3.0], requires_grad = True)
+    shared = torch.tensor([1.0, 2.0, 3.0, 4.0], requires_grad = True) * 1.0
+    outs = []  # alive: a dropped graph's records die, and the next pack starts a new forward
+    for _ in range(4):
+        with off.hooks():
+            outs.append(ckpt.checkpoint(_block, shared, w, use_reentrant = False))
+    # w is a leaf, not a parameter: one snapshot for it and one for `shared`, each copied to the host once.
+    assert off.stats["kept_snapshots"] == 2, off.stats
+    assert off.stats["offloaded"] == 2 and off.stats["shared"] == 5, off.stats

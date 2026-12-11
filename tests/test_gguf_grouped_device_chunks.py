@@ -17,7 +17,11 @@
 """Grouped GGUF fallback on device-side expert windows: above the fused row cap each chunk of experts decodes and one
 Triton grouped GEMM writes that chunk's rows, found on the device (no counts.tolist(), no per-chunk upload)."""
 
+import os
 import warnings
+import weakref
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -33,6 +37,7 @@ cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA")
 def fresh(monkeypatch):
     monkeypatch.setattr(gguf_ops, "_DEVICE_CHUNKS_DEFAULT", {})
     monkeypatch.setattr(gguf_ops, "_DEVICE_CHUNKS_FAILED", set())
+    monkeypatch.setattr(gguf_ops, "_DOT_LOWERS", {})
     monkeypatch.delenv("UNSLOTH_GGUF_GROUPED_DEVICE", raising = False)
 
 
@@ -43,6 +48,7 @@ def _fake_cuda_x(monkeypatch, cap, rocm = False, dtype = torch.bfloat16):
     X.dtype = dtype
     monkeypatch.setattr(gguf_ops, "is_rocm_torch", lambda *a: rocm)
     monkeypatch.setattr(gguf_ops, "_TENSOR_CORE_DOT", {})
+    monkeypatch.setattr(gguf_ops, "_OLD_TRITON", False)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda index = None: cap)
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
     monkeypatch.setattr(mg, "triton_grouped_available", lambda device: True)
@@ -81,6 +87,17 @@ def _oracle(x, w, counts, transpose_b):
     return torch.bmm(x.double().unsqueeze(1), b).squeeze(1)
 
 
+def _count_completed(monkeypatch, seen, record = lambda a: 1):
+    """A launch error the caller swallows must not count as engagement."""
+    real = gguf_ops._grouped_device_chunks
+
+    def counted(*a, **k):
+        y = real(*a, **k)
+        seen.append(record(a))
+        return y
+    monkeypatch.setattr(gguf_ops, "_grouped_device_chunks", counted)
+
+
 def _device_case(monkeypatch, ggml_type, transpose_b, counts_l, dtype, E = 9, N = 64, K = 256):
     if gguf_ops.is_rocm_torch():
         pytest.skip(reason = "ROCm keeps the fused kernel at every row count; the device-window chunks are CUDA only")
@@ -111,8 +128,7 @@ def test_device_chunks_vs_fp64_and_host_chunks(ggml_type, transpose_b, dtype, ch
     x, packed, w, counts, shape = _device_case(monkeypatch, ggml_type, transpose_b, counts_l, dtype)
     monkeypatch.setattr(gguf_ops, "_GROUPED_CHUNK_ELEMS", chunk_experts * shape[1] * shape[2])
     seen = []
-    real = gguf_ops._grouped_device_chunks
-    monkeypatch.setattr(gguf_ops, "_grouped_device_chunks", lambda *a, **k: seen.append(1) or real(*a, **k))
+    _count_completed(monkeypatch, seen)
     # No host read of the counts on this path.
     real_tolist = torch.Tensor.tolist
     monkeypatch.setattr(torch.Tensor, "tolist", lambda t: (_ for _ in ()).throw(AssertionError("host read")) if t.is_cuda else real_tolist(t))
@@ -139,8 +155,7 @@ def test_backward_takes_the_device_chunks(fresh, monkeypatch):
     dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
     x, packed, w, counts, shape = _device_case(monkeypatch, T.Q4_K, True, [40, 0, 70, 3, 9, 0, 1, 50, 8], dtype)
     seen = []
-    real = gguf_ops._grouped_device_chunks
-    monkeypatch.setattr(gguf_ops, "_grouped_device_chunks", lambda *a, **k: seen.append(a[5]) or real(*a, **k))
+    _count_completed(monkeypatch, seen, lambda a: a[5])
     x.requires_grad_()
     y = gguf_grouped_mm(x, packed, T.Q4_K, shape, counts)
     g = torch.randn_like(y)
@@ -293,6 +308,7 @@ def test_shared_grouped_gemm_probe_old_triton_blackwell(cap, version, want_probe
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda index = None: cap)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(mg, "is_rocm_torch", lambda *a, **k: False)
     checked = []
     monkeypatch.setattr(mg, "_self_check_generic", lambda device: checked.append(device))
 
@@ -366,8 +382,7 @@ def test_device_chunks_sparse_routing_vs_fp64(transpose_b, counts_l, fresh, monk
     x, packed, w, counts, shape = _device_case(monkeypatch, T.Q4_K, transpose_b, counts_l, dtype)
     monkeypatch.setattr(gguf_ops, "_GROUPED_CHUNK_ELEMS", 2 * shape[1] * shape[2])
     seen = []
-    real = gguf_ops._grouped_device_chunks
-    monkeypatch.setattr(gguf_ops, "_grouped_device_chunks", lambda *a, **k: seen.append(1) or real(*a, **k))
+    _count_completed(monkeypatch, seen)
     # NaN-poisoned windows: a grouped GEMM reading a skipped expert's slice would put NaN into the output.
     window = gguf_ops._dequant_window
     def poisoned(packed, ggml_type, shape, dtype, counts, e0, out = None):
@@ -380,3 +395,110 @@ def test_device_chunks_sparse_routing_vs_fp64(transpose_b, counts_l, fresh, monk
     stock = _oracle(x.float(), w.to(dtype).float(), counts, transpose_b).to(dtype)
     assert torch.isfinite(y).all()
     assert (y.double() - ref).abs().mean() <= 1.5 * (stock.double() - ref).abs().mean() + 1e-6
+
+
+def test_old_triton_guard_uses_the_rocm_detector(monkeypatch):
+    # AMD wheels can leave torch.version.hip unset: the guard must use the ROCm detector, else gfx11 reads as Blackwell.
+    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
+    monkeypatch.setattr(mg, "triton", SimpleNamespace(__version__ = "3.2.0"))
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch, "__version__", "2.11.0+rocm7.13.0")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda index = None: (11, 5))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    assert mg._old_triton_blackwell(torch.device("cuda", 0)) is False
+    monkeypatch.setattr(mg, "_GENERIC_SELF_CHECKED", {})
+    monkeypatch.setattr(mg, "_GENERIC_DISABLED_REASON", None)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    checked = []
+    monkeypatch.setattr(mg, "_self_check_generic", lambda device: checked.append(device))
+    assert mg.triton_grouped_available(torch.device("cuda", 0)) is True and len(checked) == 1
+    monkeypatch.setattr(torch, "__version__", "2.11.0+cu130")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda index = None: (12, 0))
+    assert mg._old_triton_blackwell(torch.device("cuda", 0)) is True
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)], ids = ["blackwell_first", "ampere_first"])
+def test_unindexed_device_is_keyed_by_the_current_device(order, monkeypatch):
+    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
+    import unsloth_zoo.rocm_build as rocm_build
+    caps = {0: (12, 0), 1: (8, 0)}
+    current = [0]
+    checked = []
+    monkeypatch.setattr(mg, "triton", SimpleNamespace(__version__ = "3.2.0"))
+    monkeypatch.setattr(mg, "is_rocm_torch", lambda *a, **k: False)
+    monkeypatch.setattr(rocm_build, "is_rocm_torch", lambda *a, **k: False)
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda index = None: caps[current[0] if index is None else index])
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(mg, "_GENERIC_SELF_CHECKED", {})
+    monkeypatch.setattr(mg, "_GENERIC_DISABLED_REASON", None)
+    monkeypatch.setattr(mg, "_self_check_generic", lambda device: checked.append(device))
+    got = {}
+    for index in order:
+        current[0] = index
+        got[index] = mg.triton_grouped_available(torch.device("cuda"))
+    assert got == {0: False, 1: True}
+    assert checked == [torch.device("cuda", 1)]
+    assert mg._GENERIC_SELF_CHECKED == {0: False, 1: True}
+
+
+def test_failed_device_launch_retries_with_one_output_alive(fresh, monkeypatch):
+    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
+    shape = (2, 32, 256)
+    E, N, K = shape
+    rows = 40
+    counts = torch.tensor([rows, 0], dtype = torch.int32)
+    x = torch.ones(rows, K, dtype = torch.bfloat16)
+    packed = random_packed(T.Q4_K, E * N, K, seed = 15, special = False)
+    refs, events = {}, []
+
+    def failed_gemm(a, w, counts, dtype, *, out, **kwargs):
+        refs["out"], refs["window"] = weakref.ref(out), weakref.ref(w)
+        raise RuntimeError("synthetic launch rejection")
+
+    def fused(x, p, ggml_type, out, *args):
+        events.append(("fused", refs["out"]() is None, refs["window"]() is None))
+        return out.fill_(3)
+    for name, value in (
+        ("_grouped_gemv_ok", lambda *a: False), ("_fused_ok", lambda *a: True), ("_fma_dot", lambda device: False),
+        ("_no_host_sync", lambda device: False), ("_WARNED", set()),
+        ("_device_chunks_ok", lambda x: gguf_ops._device_index(x.device) not in gguf_ops._DEVICE_CHUNKS_FAILED),
+        ("_grouped_row_cap", lambda *a: 32), ("_device_chunk_row_cap", lambda *a: 2), ("_mm_launch", fused),
+    ):
+        monkeypatch.setattr(gguf_ops, name, value)
+    monkeypatch.setattr(mg, "generic_gemm_config", lambda *a: ())
+    monkeypatch.setattr(mg, "grouped_gemm", failed_gemm)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        y = gguf_grouped_mm(x, packed, T.Q4_K, shape, counts)
+    assert gguf_ops._DEVICE_CHUNKS_FAILED
+    assert events == [("fused", True, True)]
+    assert torch.equal(y, torch.full_like(y, 3))
+
+
+def test_window_offset_is_not_specialised():
+    pytest.importorskip("triton")
+    from unsloth_zoo.gguf_kernels import triton_kernels as tk
+    kernel = getattr(tk, "dequantize_experts_kernel", None)
+    if kernel is None or not hasattr(kernel, "params"):
+        pytest.skip(reason = "no Triton JIT window decoder here")
+    params = {p.name: p for p in kernel.params}
+    assert params["E_OFF"].do_not_specialize
+    assert not params["ROWS"].do_not_specialize
+
+
+def test_triton_grouped_available_bare_cuda_device_without_gpu():
+    import subprocess
+    import sys
+    code = (
+        "import torch\n"
+        "from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg\n"
+        "assert not torch.cuda.is_available()\n"
+        "print(mg.triton_grouped_available(torch.device('cuda')))\n"
+    )
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES = "", UNSLOTH_IS_PRESENT = "1")
+    out = subprocess.run([sys.executable, "-c", code], env = env, capture_output = True, text = True, timeout = 600)
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert out.stdout.strip().splitlines()[-1] == "False"

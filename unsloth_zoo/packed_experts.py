@@ -41,6 +41,7 @@ __all__ = [
     "mxfp4_weight_quant_method",
     "quantize_experts_mxfp4",
     "quantize_experts_mxfp8",
+    "quantize_experts_fp8_block",
     "PACKED_EXPERT_STATS",
     "PACKED_EXPERT_OWN_GROUPED_LINEAR",
     "PACKED_EXPERT_OWN_GROUPED_MM",
@@ -1412,13 +1413,37 @@ def quantize_experts_mxfp8(rows, dtype = torch.bfloat16, transposed = False, chu
 
 
 
+FP8_BLOCK = (128, 128)
+
+
+def quantize_experts_fp8_block(rows, dtype = torch.bfloat16, transposed = False, block = FP8_BLOCK, chunk_experts = 8):
+    E, N, K = rows.shape
+    bn, bk = int(block[0]), int(block[1])
+    P, Q = -(-N // bn), -(-K // bk)
+    codes = torch.empty((E, N, K), dtype = torch.uint8, device = rows.device)
+    scales = torch.empty((E, P, Q), dtype = torch.float32, device = rows.device)
+    for e0 in range(0, E, chunk_experts):
+        e1 = min(E, e0 + chunk_experts)
+        w = rows[e0:e1].to(torch.float32)
+        if P * bn != N or Q * bk != K:  # ragged edge tiles: zero padding never raises a tile's amax
+            w = torch.nn.functional.pad(w, (0, Q * bk - K, 0, P * bn - N))
+        tiles = w.view(e1 - e0, P, bn, Q, bk)
+        amax = tiles.abs().amax(dim = (2, 4))
+        scale = torch.where(amax > 0, amax / _E4M3_MAX, torch.ones_like(amax))
+        q = (tiles / scale[:, :, None, :, None]).clamp(-_E4M3_MAX, _E4M3_MAX).to(torch.float8_e4m3fn)
+        codes[e0:e1] = q.view(torch.uint8).view(e1 - e0, P * bn, Q * bk)[:, :N, :K]
+        scales[e0:e1] = scale
+    return Fp8BlockExpertParam(
+        codes, packed_scales = scales, packed_block = (bn, bk), packed_transposed = transposed, packed_dtype = dtype,
+    )
+
+
 EXPERTS_QUANTIZE_ENV = "UNSLOTH_MOE_EXPERTS_QUANTIZE"
-EXPERTS_QUANTIZE_FORMATS = ("nvfp4", "mxfp4", "nf4")
+EXPERTS_QUANTIZE_FORMATS = ("nvfp4", "mxfp4", "nf4", "fp8_block")
 _STACK_NAMES = (("gate_up_proj", "gate_up"), ("down_proj", "down"))
 
 
 def experts_quantize_format():
-    """UNSLOTH_MOE_EXPERTS_QUANTIZE = nvfp4 | mxfp4 | nf4 (off when unset / 0): RTN of 16-bit routed-expert stacks."""
     value = os.environ.get(EXPERTS_QUANTIZE_ENV, "").strip().lower()
     if value in ("", "0", "off", "false", "none", "no"):
         return None
@@ -1516,7 +1541,7 @@ def quantize_moe_expert_stacks(model, fmt, dtype = None, summary = None):
         if fmt == "nf4" and not _nf4_device_ok(plan[0][1]):
             keep_dense("not on a CUDA device (bitsandbytes quantizes there)", experts)
             continue   # bitsandbytes quantizes on the GPU
-        if fmt != "nf4":
+        if fmt in ("nvfp4", "mxfp4"):
             mult = 16 if fmt == "nvfp4" else 32
             if any((p.shape[-2] if t else p.shape[-1]) % mult for _, p, t in plan):
                 keep_dense(f"contraction dim not a multiple of {mult}", experts)
@@ -1530,7 +1555,9 @@ def quantize_moe_expert_stacks(model, fmt, dtype = None, summary = None):
                     new[name] = _quantize_nf4_stack(param.data, compute, experts)
                     continue
                 rows = param.data.transpose(-2, -1) if transposed else param.data
-                quantize = quantize_experts_nvfp4 if fmt == "nvfp4" else quantize_experts_mxfp4
+                quantize = {
+                    "nvfp4": quantize_experts_nvfp4, "mxfp4": quantize_experts_mxfp4, "fp8_block": quantize_experts_fp8_block,
+                }[fmt]
                 new[name] = quantize(rows, compute, transposed = transposed)
         for name, value in new.items():
             experts._parameters[name] = value

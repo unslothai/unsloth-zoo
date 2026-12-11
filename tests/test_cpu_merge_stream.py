@@ -23,6 +23,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from _stale_torchao import with_prelude
 import torch
 
 
@@ -318,7 +319,7 @@ print("OK")
 def test_streamed_merge_into_the_directory_the_model_was_loaded_from(tmp_path, dtype):
     """In-place overwrite of mmapped weights destroyed the source (SIGBUS); write aside, move."""
     script = tmp_path / "run.py"
-    script.write_text(_SOURCE_DIR_SCRIPT)
+    script.write_text(with_prelude(_SOURCE_DIR_SCRIPT))
     env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1]) + os.pathsep + os.environ.get("PYTHONPATH", "")}
     result = subprocess.run([sys.executable, str(script), str(tmp_path / "src"), str(tmp_path / "ref"), dtype],
                             capture_output = True, text = True, env = env, timeout = 600)
