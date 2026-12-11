@@ -293,6 +293,8 @@ def resolve_tensor_locations(
 # ----------------------------------------------------------------------------------------------
 _GGUF_MAGIC = b"GGUF"
 _GGUF_PREFIX = "GGUF_"  # TensorLocation.dtype of a GGUF tensor: "GGUF_" + ggml type name
+# ggml type 43 as 33-byte [e8m0 scale, 32 x e4m3] blocks (DeepSeek-V4.1 engram), not plain F8_E4M3: span tells them apart.
+_GGUF_F8_E4M3_B32 = _GGUF_PREFIX + "F8_E4M3_B32"
 # value type -> struct format of a scalar; 8 = string, 9 = array
 _GGUF_SCALARS = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
 _GGUF_MAX_STRING = 1 << 30
@@ -382,8 +384,10 @@ def resolve_gguf_tensor_locations(
     wanted = set(names)
     out = {}
     for path in files:
-        _, infos, _ = read_gguf_header(path)
+        metadata, infos, _ = read_gguf_header(path)
         size = os.path.getsize(path)
+        align = int(metadata.get("general.alignment", 32) or 32)
+        ends = sorted({info["offset"] for info in infos} | {size})
         for info in infos:
             if info["name"] not in wanted:
                 continue
@@ -395,12 +399,19 @@ def resolve_gguf_tensor_locations(
             for x in shape[:-1]:
                 rows *= x
             nbytes = ggml_packed_bytes(ggml_type, shape)
+            dtype = _GGUF_PREFIX + GGML_TYPE_NAMES[ggml_type]
+            if ggml_type == 43 and int(shape[-1]) % 32 == 0:
+                blocked = rows * (int(shape[-1]) // 32) * 33
+                span = next(e for e in ends if e > info["offset"]) - info["offset"]
+                # Padding (< align bytes) can't explain a span that holds the 1/32 scale bytes.
+                if span >= blocked and blocked - nbytes >= align:
+                    dtype, nbytes = _GGUF_F8_E4M3_B32, blocked
             if info["offset"] + nbytes > size:
                 raise ValueError(f"Unsloth: GGUF tensor {info['name']} extends past the end of {path}.")
             out[info["name"]] = TensorLocation(
                 path=os.path.realpath(path),
                 name=info["name"],
-                dtype=_GGUF_PREFIX + GGML_TYPE_NAMES[ggml_type],
+                dtype=dtype,
                 shape=(rows, int(shape[-1])),
                 offset=info["offset"],
                 nbytes=nbytes,
@@ -430,10 +441,39 @@ def gguf_row_range(loc: TensorLocation, start: int, count: int) -> TensorLocatio
 
 
 def _gguf_type_of(st_dtype: str) -> Optional[int]:
-    if not isinstance(st_dtype, str) or not st_dtype.startswith(_GGUF_PREFIX):
+    if not isinstance(st_dtype, str) or not st_dtype.startswith(_GGUF_PREFIX) or st_dtype == _GGUF_F8_E4M3_B32:
         return None
     from unsloth_zoo.gguf_kernels.formats import ggml_type_id
     return ggml_type_id(st_dtype[len(_GGUF_PREFIX):])
+
+
+def make_f8_e4m3_block32_decode(columns: int):
+    columns = int(columns)
+    if columns % 32:
+        raise ValueError(f"Unsloth: F8_E4M3 block rows hold whole 32-value blocks, got a row of {columns}.")
+    blocks = columns // 32
+
+    def decode(planes: Dict[str, torch.Tensor], dtype: Optional[torch.dtype] = None) -> torch.Tensor:
+        (raw,) = planes.values()
+        if raw.dim() != 2 or raw.shape[-1] != blocks * 33:
+            raise ValueError(f"Unsloth: F8_E4M3 block rows of {columns} columns take {blocks * 33} bytes, got "
+                             f"{tuple(raw.shape)}.")
+        raw = raw.view(raw.shape[0], blocks, 33)
+        scale = torch.exp2(raw[..., :1].float() - 127.0)
+        values = raw[..., 1:].contiguous().view(torch.float8_e4m3fn).float()
+        return (values * scale).reshape(raw.shape[0], columns).to(dtype or torch.float32)
+
+    decode.ggml_type = 43
+    decode.columns = columns
+    decode.st_dtype = _GGUF_F8_E4M3_B32
+    return decode
+
+
+def _gguf_decode_for(st_dtype: str, columns: int):
+    if st_dtype == _GGUF_F8_E4M3_B32:
+        return make_f8_e4m3_block32_decode(columns)
+    ggml_type = _gguf_type_of(st_dtype)
+    return None if ggml_type is None else make_gguf_decode(ggml_type, columns)
 
 
 def make_gguf_decode(ggml_type, columns: int):
@@ -832,8 +872,9 @@ class FrozenTableStore:
             if len(self.planes) != 1:
                 raise ValueError(f"Unsloth: frozen table {name} has {len(self.planes)} planes and needs a decoder.")
             (only,) = self.planes.values()
-            if _gguf_type_of(only.st_dtype) is not None:
-                decode = make_gguf_decode(_gguf_type_of(only.st_dtype), only.cols[-1])
+            gguf_decode = _gguf_decode_for(only.st_dtype, only.cols[-1])
+            if gguf_decode is not None:
+                decode = gguf_decode
             elif only.st_dtype not in _ST_DTYPES:
                 raise ValueError(f"Unsloth: frozen table {name} has unsupported dtype {only.st_dtype}.")
             else:
@@ -919,7 +960,7 @@ class FrozenTableStore:
         if num_rows is None:
             num_rows = loc.shape[0] - row_start
         loc = gguf_row_range(loc, int(row_start), int(num_rows))
-        kwargs.setdefault("decode", make_gguf_decode(_gguf_type_of(loc.dtype), loc.shape[-1]))
+        kwargs.setdefault("decode", _gguf_decode_for(loc.dtype, loc.shape[-1]))
         kwargs.setdefault("name", tensor_name)
         return cls({"weight": [loc]}, **kwargs)
 

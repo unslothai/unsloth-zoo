@@ -260,3 +260,51 @@ def test_full_save_preparation_includes_gguf_table(table_file):
     assert fts._prepare_full_table_save(model, (), {"state_dict": supplied})
     assert list(supplied) == ["engram.weight"] and _bits_equal(supplied["engram.weight"], want) == 0
     store.close()
+
+
+def _write_f8_e4m3(path, tensors):
+    """Writes I8, then patches each tensor to ggml type 43 with its logical width: gguf-py has no type 43 writer."""
+    import struct
+    writer = gguf.GGUFWriter(str(path), "unsloth_test")
+    for name, (raw, cols) in tensors.items():
+        writer.add_tensor(name, raw.contiguous().numpy().view(np.int8), raw_dtype = gguf.GGMLQuantizationType.I8)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    data = bytearray(path.read_bytes())
+    for name, (raw, cols) in tensors.items():
+        key = struct.pack("<Q", len(name)) + name.encode()
+        at = data.index(key) + len(key)
+        assert struct.unpack_from("<I", data, at)[0] == 2
+        struct.pack_into("<Q", data, at + 4, cols)
+        struct.pack_into("<I", data, at + 20, 43)
+    path.write_bytes(bytes(data))
+
+
+@pytest.mark.parametrize("mode", ["disk", "ram", "gpu"])
+def test_f8_e4m3_engram_blocks_decode_with_their_scale(tmp_path, mode):
+    rows, cols = 64, 64
+    g = torch.Generator().manual_seed(0)
+    codes = torch.randint(0, 256, (rows, cols), generator = g, dtype = torch.uint8)
+    codes[(codes & 0x7F) == 0x7F] = 0x11
+    scales = torch.randint(110, 135, (rows, cols // 32, 1), generator = g, dtype = torch.uint8)
+    blocked = torch.cat([scales, codes.view(rows, cols // 32, 32)], -1).view(rows, cols // 32 * 33)
+    plain = torch.randint(0, 0x7E, (rows, cols), generator = g, dtype = torch.uint8)
+    path = tmp_path / "f8.gguf"
+    _write_f8_e4m3(path, {"plain.weight": (plain, cols), "per_layer_token_embd.weight": (blocked, cols)})
+    want = codes.view(torch.float8_e4m3fn).float() * torch.exp2(scales.float() - 127).repeat_interleave(32, 1).view(rows, cols)
+    locs = resolve_gguf_tensor_locations(str(path), ["plain.weight", "per_layer_token_embd.weight"])
+    assert locs["per_layer_token_embd.weight"].nbytes == rows * cols // 32 * 33
+    assert locs["plain.weight"].nbytes == rows * cols
+    device = torch.device("cuda") if mode == "gpu" and torch.cuda.is_available() else torch.device("cpu")
+    store = FrozenTableStore.from_gguf(str(path), "per_layer_token_embd.weight", row_start = 8, num_rows = 50,
+                                       mode = mode, device = device)
+    ids = torch.tensor([0, 49, 7, 7], device = device)
+    got = store.gather(ids)
+    assert got.device.type == device.type and got.dtype == torch.float32
+    assert _bits_equal(got, want[8 + ids.cpu()]) == 0
+    store.close()
+    store = FrozenTableStore.from_gguf(str(path), "plain.weight")
+    assert _bits_equal(store.gather(torch.arange(rows)), plain.view(torch.float8_e4m3fn).float()) == 0
+    store.close()
