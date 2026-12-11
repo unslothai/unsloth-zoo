@@ -2613,7 +2613,7 @@ from unsloth_zoo.llama_cpp import loaded_remote_code as _loaded_remote_code  # n
 from unsloth_zoo.llama_cpp import converter_remote_code_guard as _converter_remote_code  # noqa: E402
 
 
-def save_pretrained_gguf(self, save_directory, tokenizer = None, quantization_method = "q8_0", **kwargs):
+def save_pretrained_gguf(self, save_directory, tokenizer = None, quantization_method = "q8_0", imatrix_file = None, **kwargs):
     """Merge to 16-bit, then llama.cpp's converter (+ llama-quantize for k-quants). Returns the GGUF paths."""
     from unsloth_zoo.llama_cpp import install_llama_cpp, convert_to_gguf, quantize_gguf
 
@@ -2623,12 +2623,25 @@ def save_pretrained_gguf(self, save_directory, tokenizer = None, quantization_me
     methods = list(dict.fromkeys(aliases.get(str(m).lower(), str(m).lower()) for m in methods))
     from unsloth_zoo.llama_cpp import quant_requires_imatrix
     needs_imatrix = [m for m in methods if quant_requires_imatrix(m)]
-    if needs_imatrix:
-        # Fail before the merge and conversion, not after them.
+    # Everything below fails before the merge and conversion, not after them.
+    if imatrix_file is True:
+        raise NotImplementedError(
+            "Unsloth (CPU): imatrix_file=True fetches an upstream imatrix, which the CPU GGUF export does not do. "
+            "Pass imatrix_file='/path/to/imatrix'."
+        )
+    imatrix = None
+    if imatrix_file:
+        imatrix = os.path.expanduser(os.fspath(imatrix_file))
+        if not os.path.isfile(imatrix):
+            raise FileNotFoundError(f"Unsloth (CPU): imatrix_file '{imatrix}' does not exist.")
+    if needs_imatrix and imatrix is None:
         raise NotImplementedError(
             f"Unsloth (CPU): {needs_imatrix} need an importance matrix, which the CPU GGUF export does not build. "
-            "Use q4_k_m / q5_k_m / q8_0 / bf16, or quantize the bf16 GGUF with llama-quantize --imatrix."
+            "Pass imatrix_file='/path/to/imatrix', use q4_k_m / q5_k_m / q8_0 / bf16, "
+            "or quantize the bf16 GGUF with llama-quantize --imatrix."
         )
+    if imatrix is not None and all(m in ("bf16", "f16", "f32", "q8_0") for m in methods):
+        _print(f"imatrix_file is ignored: {', '.join(methods)} is written without a llama-quantize pass.")
     os.makedirs(save_directory, exist_ok = True)
     merged_directory = os.path.join(save_directory, "merged_16bit")
     # Merged weights stay fp32 so converter casts once; fp16 (no native bf16) clips bf16 range.
@@ -2664,7 +2677,8 @@ def save_pretrained_gguf(self, save_directory, tokenizer = None, quantization_me
         target = first_file.replace(f".{first.upper()}.gguf", f".{method.upper()}.gguf")
         if target == first_file:
             target = os.path.join(save_directory, f"{base_name}.{method.upper()}.gguf")
-        quantize_gguf(first_file, target, method, quantizer_location = quantizer, print_output = False)
+        quantize_gguf(first_file, target, method, quantizer_location = quantizer, print_output = False,
+                      **({} if imatrix is None else {"imatrix": imatrix}))
         results.append(target)
     if first not in methods:
         # The bf16 GGUF only fed llama-quantize; drop it (all shards) like the GPU export does.
