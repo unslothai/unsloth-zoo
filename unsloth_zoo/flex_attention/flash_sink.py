@@ -78,23 +78,29 @@ _FLASH_RUNS_ON = {}
 
 
 def _sdpa_flash_gate(device):
-    q = torch.zeros(1, 1, 8, 64, device = device, dtype = torch.float16)
-    try:
-        params = torch.backends.cuda.SDPAParams(q, q, q, None, 0.0, True)
-    except TypeError:
-        params = torch.backends.cuda.SDPAParams(q, q, q, None, 0.0, True, False)
-    enabled = torch.backends.cuda.flash_sdp_enabled()
-    torch.backends.cuda.enable_flash_sdp(True)
-    try:
-        return bool(torch.backends.cuda.can_use_flash_attention(params, False))
-    finally:
-        torch.backends.cuda.enable_flash_sdp(enabled)
+    # SDPA's gate reads the current device's properties, not the operands': make the probed device current.
+    with torch.cuda.device(device):
+        q = torch.zeros(1, 1, 8, 64, device = device, dtype = torch.float16)
+        try:
+            params = torch.backends.cuda.SDPAParams(q, q, q, None, 0.0, True)
+        except TypeError:
+            params = torch.backends.cuda.SDPAParams(q, q, q, None, 0.0, True, False)
+        if torch.backends.cuda.flash_sdp_enabled():
+            return bool(torch.backends.cuda.can_use_flash_attention(params, False))
+        # The gate also checks the user's flash toggle: lift it for the probe only.
+        torch.backends.cuda.enable_flash_sdp(True)
+        try:
+            return bool(torch.backends.cuda.can_use_flash_attention(params, False))
+        finally:
+            torch.backends.cuda.enable_flash_sdp(False)
 
 
 @torch.compiler.disable
 def _probe_flash_runs_on(index):
     try:
         ok = _sdpa_flash_gate(torch.device("cuda", index))
+    except torch.cuda.OutOfMemoryError:
+        return False   # transient: decline this call, probe again on the next
     except Exception:
         ok = False
     _FLASH_RUNS_ON[index] = ok
