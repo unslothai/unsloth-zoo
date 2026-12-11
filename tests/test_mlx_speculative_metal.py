@@ -2249,7 +2249,7 @@ def _decoded(lm, prompt, steps, block):
     return _state(stepped, cache) + _state(SimpleNamespace(logits = logits, hidden_states = [hidden]), run)
 
 
-def test_only_a_speculative_qwen4_batch_runs_narrow_projections_row_by_row(qwen4, monkeypatch):
+def test_only_a_speculative_qwen4_batch_verifies_narrow_projections_row_by_row(qwen4, monkeypatch):
     from mlx_vlm.models.cache import make_prompt_cache
     from unsloth_zoo.mlx import inference
     operands = tuple(mx.zeros((1, 1, n), dtype) for n, dtype in ((4, mx.uint32), (1, mx.bfloat16), (1, mx.bfloat16)))
@@ -2261,11 +2261,14 @@ def test_only_a_speculative_qwen4_batch_runs_narrow_projections_row_by_row(qwen4
     caches = [make_prompt_cache(lm) for _ in ids[:2]]
     for cache, prompt in zip(caches, ids):
         mx.eval(lm(mx.array([prompt[:8]]), cache = cache).logits)
-    for call, served in (((), False), (("speculative",), True)):
-        rows.clear()
+    merged = lambda: [type(a).merge([a, b]) for a, b in zip(*caches)]
+    for call in ((), ("speculative",)):   # a decode step runs batched in either call
         with inference.inference_scopes(model, call):
-            mx.eval(lm(mx.array([[prompt[8]] for prompt in ids[:2]]), cache = [type(a).merge([a, b]) for a, b in zip(*caches)]).logits)
-        assert bool(rows) == served
+            mx.eval(lm(mx.array([[prompt[8]] for prompt in ids[:2]]), cache = merged()).logits)
+        assert not rows
+    with inference.inference_scopes(model, ("speculative",)):
+        lm.speculative_verify_logits(mx.array([prompt[8:11] for prompt in ids[:2]]), merged(), lambda logits: logits)[2].abort()
+    assert rows
 
 
 def test_qwen4_decode_steps_and_verify_blocks_run_the_routed_experts_bit_for_bit(qwen4, monkeypatch):
@@ -2941,7 +2944,7 @@ def test_qwen4_decode_steps_read_disk_ple_rows_after_the_forward_bit_for_bit(qwe
         pending.add(id(fill))
 
         def read():
-            assert not after or len(held) <= (1 if verify else after)
+            assert not after or len(held) <= (1 if x.shape[1] > 1 else after)
             fill()
             pending.remove(id(fill))
             if held and hasattr(read, "ready"): early.append(read.ready)
@@ -2986,10 +2989,10 @@ def test_qwen4_decode_steps_read_disk_ple_rows_after_the_forward_bit_for_bit(qwe
             roots = [arrays for arrays in submits if not is_ids(arrays) and not any(len(arrays) == 1 and arrays[0] is r for r in early)]
             ids_submitted = [arrays[0] for arrays in submits if is_ids(arrays)]
             # One ID submission per staged lookup; every layer root follows its row read, in native order.
-            assert (len(staged) >= 4 if not verify or after else not staged) and not pending
+            assert len(staged) >= 4 and not pending   # a speculative call's decode steps stage as plain ones do
             assert any(x.shape[1] == verify for x in staged) == (0 < verify <= 4 and bool(after))
             assert _same(tree_flatten(ids_submitted), tree_flatten([x.astype(mx.int64).reshape(-1) for x in staged]))
-            assert _same(tree_flatten(roots), tree_flatten(unstaged)) and set(windows) == {not verify}
+            assert _same(tree_flatten(roots), tree_flatten(unstaged)) and set(windows) == {True, not verify}
             if not verify:   # rows built from given embeddings keep the window closed
                 windows.clear(); lm(mx.array([ids[0][24:25]]), lm.model.embed_tokens(mx.array([ids[0][24:25]])), cache = _clone(cache)); assert windows == [False]
         assert not inference._STAGED_ROWS_OFF
@@ -3001,6 +3004,32 @@ def test_qwen4_decode_steps_read_disk_ple_rows_after_the_forward_bit_for_bit(qwe
         offload.STAGED_FILLS.fills = None
         for path, module in sites + glus:
             offload._replace_module(model, path, module)
+
+
+def test_a_speculative_calls_decode_steps_run_as_plain_decode_steps(qwen4, monkeypatch):
+    from mlx_vlm.models.cache import make_prompt_cache
+    from unsloth_zoo.mlx import inference
+    (model, ids), seen = qwen4, []
+    lm, rows = model.language_model, inference._staged_forward_rows
+    monkeypatch.setattr(inference, "_staged_forward_rows", lambda inputs: seen.append(inference._VERIFY_STATE.plain_decode) or rows(inputs))
+    prompts = [make_prompt_cache(lm) for _ in ids]
+    for cache, prompt in zip(prompts, ids):
+        mx.eval(lm(mx.array([prompt[:20]]), cache = cache).logits)
+    cache = lambda: [type(a).merge([a, b]) for a, b in zip(*prompts)]
+    step, block = mx.array([prompt[20:21] for prompt in ids]), mx.array([prompt[20:23] for prompt in ids])
+    with inference.inference_scopes(model, ()):
+        native = lm(step, cache = cache()).logits
+    with inference.inference_scopes(model, ("speculative",)):
+        seen.clear()
+        out = lm(step, cache = cache()).logits
+        assert seen == [True] and mx.array_equal(out.view(mx.uint16), native.view(mx.uint16)).item()
+        seen.clear()
+        mx.eval(lm._batch_invariant_decode(block, cache = cache()).logits)   # several tokens outside any speculative window
+        assert seen == [False]
+        for verified in (block, step):   # a one-token verify block holds a speculative window as a wider one does
+            seen.clear()
+            lm.speculative_verify_logits(verified, cache(), lambda logits: logits)[2].abort()
+            assert seen and not any(seen), verified.shape
 
 
 @pytest.mark.parametrize("flag, prompt, batch", [("0", 40, False), ("0", 1200, False), ("1", 1200, False), ("low", 1200, False),
