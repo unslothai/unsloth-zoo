@@ -383,6 +383,28 @@ def _in_core(mapped, row, row_bytes):
     return all(page & 1 for page in pages)
 
 
+_madvise = None
+# Up to this many missed rows are advised here, waking no pool workers after an idle step; more read faster on the pool.
+_ADVISED_READS = 32
+
+
+def _advise(mapped, row, row_bytes):
+    """Start the kernel reading ``row`` of ``mapped``; ``False`` without ``madvise`` or when it fails."""
+    global _madvise
+    if _madvise is None:
+        try:
+            libc = ctypes.CDLL(None, use_errno = True)
+            libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+            _madvise = libc.madvise
+        except (OSError, AttributeError):
+            _madvise = False
+    if not _madvise:
+        return False
+    start = mapped.ctypes.data + row * row_bytes
+    first = start // mmap.PAGESIZE * mmap.PAGESIZE
+    return _madvise(first, start + row_bytes - first, mmap.MADV_WILLNEED) == 0
+
+
 class _RowTable:
     """A [rows, ...] tensor and its quantization siblings, read by row: the first `resident` rows are held in memory, the
     rest read with pread, and `seen` marks the rows read before."""
@@ -529,8 +551,8 @@ class DiskEmbedding(nn.Module):
         return self._shaped(values, x), fill
 
     def _read(self, shard, local, views):
-        """Read row ``local[i]`` of table ``shard[i]`` into ``views[f][i]`` for each field ``f``. With a row cache, misses'
-        codes are read uncached on the pool. Otherwise rows read before, which the page cache likely holds, are read on this
+        """Read row ``local[i]`` of table ``shard[i]`` into ``views[f][i]`` for each field ``f``. With a row cache, few misses
+        are advised here, more read uncached on the pool. Otherwise rows read before, which the page cache likely holds, are read on this
         thread while the pool reads the new ones; when a sampled one has left the page cache, all go to the pool."""
         if self._cache is not None:
             return self._read_uncached(shard, local, views)
@@ -570,8 +592,16 @@ class DiskEmbedding(nn.Module):
         # Warm planes are gathered here while the pool reads the codes: one pool job a row, not three.
         here = (len(first) > 1 and warming is not None and not warming.is_alive()
                 and _in_core(first[1].map, int(rows[0]), first[1].row_bytes))
+        found = list(zip(miss.tolist(), shards.tolist(), rows.tolist()))
+        if 0 < len(found) <= _ADVISED_READS and all(
+                _advise(field.map, row, field.row_bytes)
+                for _, index, row in found for field in self._tables[index].fields[:1 if here else None]):
+            for position, index, row in found:
+                for field, view in zip(self._tables[index].fields, views):
+                    view[position] = field.map[row]
+            found, here = (), False
         jobs = []
-        for position, index, row in zip(miss.tolist(), shards.tolist(), rows.tolist()):
+        for position, index, row in found:
             table = self._tables[index]
             for field, view in zip(table.fields[:1] if here else table.fields, views):
                 jobs.append((field.fd, field.offset + row * field.row_bytes, memoryview(view[position])))

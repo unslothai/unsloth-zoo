@@ -731,6 +731,7 @@ def test_offloaded_rows_are_read_uncached_once_then_from_the_row_cache(tmp_path,
     table, reads, read = _site(model, name), [], zoo_offload.read_ranges
     monkeypatch.setattr(zoo_offload, "read_ranges", lambda jobs, alongside = (): (reads.append(jobs), read(jobs, alongside)))
     monkeypatch.setattr(zoo_offload, "_warm_planes", lambda tables, warm = zoo_offload._warm_planes: (thread := warm(tables)).join() or thread)  # done at once
+    monkeypatch.setattr(zoo_offload, "_ADVISED_READS", 0)  # the pool's path first
     assert table._planes is None  # warmed at the first read, after the load
     for ids, reference in zip(steps, expected):
         np.testing.assert_array_equal(_bits(table(ids)), _bits(reference))
@@ -745,6 +746,14 @@ def test_offloaded_rows_are_read_uncached_once_then_from_the_row_cache(tmp_path,
     fields = len(table._tables[0].fields)
     assert [len(jobs) for jobs in reads] == [3 * fields, 1, 0, fields, many.size, fields]
     assert [job[0] in zoo_offload._UNCACHED for job in reads[0]] == ([True] + [False] * (fields - 1)) * 3
+    advised, advise = [], zoo_offload._advise
+    monkeypatch.setattr(zoo_offload, "_advise", lambda mapped, row, row_bytes: advised.append(row) or advise(mapped, row, row_bytes))
+    for limit, ids in ((32, [[160, 420]]), (1, [[190, 301]])):  # two shards advised, evicted planes too; then past the limit
+        monkeypatch.setattr(zoo_offload, "_ADVISED_READS", limit)
+        np.testing.assert_array_equal(_bits(table(mx.array(ids))), _bits(module(mx.array(ids))))
+    monkeypatch.setattr(zoo_offload, "_advise", lambda mapped, row, row_bytes: False)  # without madvise: the pool
+    np.testing.assert_array_equal(_bits(table(mx.array([[180]]))), _bits(module(mx.array([[180]]))))
+    assert len(advised) == 2 * fields and [len(jobs) for jobs in reads[-3:]] == [0, 2 * fields, fields]
     monkeypatch.setattr(zoo_offload, "_ROW_CACHE_BYTES", 1)  # two slots for three rows: one must miss again
     object.__setattr__(table, "_cache", zoo_offload._RowCache(sum(f.row_bytes for f in table._tables[0].fields)))
     for _ in range(2):
