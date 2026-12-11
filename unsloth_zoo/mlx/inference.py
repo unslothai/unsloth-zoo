@@ -3193,6 +3193,7 @@ _QWEN4_TILED_HC_NORM_DOWN_SOURCE = """
     }
 """
 _QWEN4_TILED_HC_FUSED_SPLITS = 16
+_QWEN4_TILED_HC_UNUSED = mx.zeros((8,), mx.bfloat16)
 
 
 def _qwen4_tiled_hc_kernels():
@@ -3282,10 +3283,9 @@ def _qwen4_tiled_hc_fused_project(x, folded, norm, constants, down, up, injectio
     padded_rows, tiles = _qwen4_tiled_hc_padded_rows(rows), rank // _QWEN4_TILED_HC_DOWN_COLUMNS
     if not _qwen4_tiled_hc_fused_fits(width, rank):
         raise ValueError(f"a tile's K slice must stay inside one stream, got width {width} and rank {rank}")
-    unused = mx.zeros((8,), mx.bfloat16)
-    branch, weights = folded or (unused, unused)
+    branch, weights = folded or (_QWEN4_TILED_HC_UNUSED, _QWEN4_TILED_HC_UNUSED)
     inject = injection is not None
-    wi, si, bi = (injection.weight, injection.scales, injection.biases) if inject else (unused,) * 3
+    wi, si, bi = (injection.weight, injection.scales, injection.biases) if inject else (_QWEN4_TILED_HC_UNUSED,) * 3
     low_rows, normed, inj_parts, hidden = kernels[2](
         inputs = [x, branch, weights, norm, *constants, *_qwen4_tiled_hc_down_operands(down), wi, si, bi, rows],
         template = [("G", width), ("K", k), ("WIDTH", rank), ("COLUMNS", _QWEN4_TILED_HC_DOWN_COLUMNS), ("TILE_ROWS", padded_rows),
