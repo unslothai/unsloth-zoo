@@ -1984,6 +1984,8 @@ class SpeculativeEngine:
         return plan if plan.tree else None
 
     def _tree_plan(self, plan: RoundPlan, states: list[RowState]) -> RoundPlan:
+        from .inference import tree_verify_fits
+
         budget = getattr(self.drafter, "tree_budget", None)
         yields = getattr(budget, "yields_to_controller", None)
         # Tree rounds account the drafter's trained depth, so a controller capped below it keeps its chain.
@@ -2005,7 +2007,8 @@ class SpeculativeEngine:
             if width in budget.tree_work:
                 rows = width
         remaining = states[0].remaining
-        if not rows or (remaining is not None and (remaining <= 1 or rows > remaining)):
+        if (not rows or (remaining is not None and (remaining <= 1 or rows > remaining))
+                or not tree_verify_fits(self.lm, self._cache, rows)):
             draft.tree_rows = 0
             return plan
         return replace(plan, tree = rows)
@@ -3892,7 +3895,8 @@ def warm_speculative_rounds(model) -> None:
         return
     drafter.tree_budget = drafter.copy_work = drafter.deepened_work = None
     engine = SpeculativeEngine(model, DraftController(max_depth = drafter.max_depth), drafter)
-    if not engine._exact:
+    # The invariant forward verifies every drafted row, so it serves no tree its lattice sizes.
+    if not (engine._exact or drafter.tree_widths and not drafter.sized_trees):
         return
     from mlx_vlm.models.cache import make_prompt_cache
 
@@ -3902,6 +3906,10 @@ def warm_speculative_rounds(model) -> None:
     tile, tensor_units = 0 if drafter.sized_trees else lane_tile_rows(model), _verify_nax_gpu()
     work = lambda width: _verify_work(width, tile, drafter.sized_trees, tensor_units, _LANE_LOW_ROWS)
     with generation_mode(model, call = ("batch", "speculative")):
+        if not engine._exact:   # the invariant forward serves a drafter's layer taps only inside the verify scope
+            engine = SpeculativeEngine(model, DraftController(max_depth = drafter.max_depth), drafter)
+            if not engine._invariant:
+                return
         prompt, cache = list(range(1, _WARM_ROUNDS_PROMPT + 1)), make_prompt_cache(lm)
         with mx.stream(engine._stream):
             out = lm(mx.array([prompt]), cache = cache, **_capture(drafter))
@@ -3910,6 +3918,9 @@ def warm_speculative_rounds(model) -> None:
             widest = trained
         pending = int(mx.argmax(out.logits[0, -1]).item())
         engine.add(EngineRow(cache, pending, prompt, hidden = hidden))
+        if not engine._exact:   # its chain rounds settle their checks as they serve; a tree's need settling first
+            _warm_trees(engine, drafter, work, tensor_units)
+            return
         # The normal warm rounds can slice a prefetched trained block and skip building the tail's shorter drafts.
         with mx.stream(engine._stream):
             _warm_draft_depths(drafter, prompt, hidden, pending, widest, tensor_units)

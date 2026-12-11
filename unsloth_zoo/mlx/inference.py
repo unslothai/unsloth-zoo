@@ -9254,9 +9254,13 @@ def _verify_with_lazy_replay(model, inputs, cache, sampler):
                 and _bindings_intact(plan[1])):
             verify = functools.partial(plan[0], model)
     result = verify(inputs, cache, sampler)
-    # Inside an engine round (it set `deferred`), a lone chain moves its per-cache tapes onto the transaction.
-    if (inputs.shape[0] == 1 and getattr(_VERIFY_STATE, "deferred", None) is not None
-            and getattr(_VERIFY_STATE, "tree", None) is None):
+    # Inside an engine round (it set `deferred`), a lone chain moves its tapes onto the transaction; a tree always does.
+    if getattr(_VERIFY_STATE, "tree", None) is not None:
+        _promote_qwen4_tapes(result[2])
+        if not vars(result[2]).get("_unsloth_tapes"):
+            result[2].abort()
+            raise RuntimeError("a draft tree's gated delta layers need their replay tapes")
+    elif inputs.shape[0] == 1 and getattr(_VERIFY_STATE, "deferred", None) is not None:
         _promote_qwen4_tapes(result[2])
     return result
 
@@ -10287,17 +10291,24 @@ def _verify_gdn_kernel(fold = False, split = False):
 
 
 @functools.cache
-def _verify_gdn_tree_kernel(fold = False, pathsum = False):
+def _verify_gdn_tree_kernel(fold = False, pathsum = False, split = False):
     header = nax._mlx_kernel_header("unary_ops.h") + nax._mlx_kernel_header("binary_ops.h")
+    source = ((_VERIFY_GDN_PATHSUM_FOLD_SOURCE if fold else _VERIFY_GDN_PATHSUM_SOURCE) if pathsum else
+              (_VERIFY_GDN_TREE_FOLD_SOURCE if fold else _VERIFY_GDN_TREE_SOURCE))
+    if split:
+        address = ("conv_input[(int(tap) < int(K - 1) - depth[t] ? tap + depth[t] : "
+                   "K - 1 + path[t * path_shape[1] + depth[t] + tap - (K - 1)]) * C + c]")
+        assert source.count(address) == 1
+        # The path width is a template constant here: its shape buffer would take the folded kernel past 31 buffers.
+        source = source.replace(address, "(int(tap) < int(K - 1) - depth[t] ? prefix[(tap + depth[t]) * C + c] : "
+                                         "conv_input[path[t * PW + depth[t] + tap - (K - 1)] * C + c])")
     return mx.fast.metal_kernel(
-        name = "unsloth_gated_delta_verify_tree" + "_pathsum" * pathsum + "_folded" * fold,
-        input_names = ["conv_input", "conv_weight", "a", "b", "A_log", "dt_bias", "z", "norm_weight", "q_scale",
+        name = "unsloth_gated_delta_verify_tree" + "_pathsum" * pathsum + "_folded" * fold + "_split" * split,
+        input_names = ["conv_input", *(["prefix"] if split else []), "conv_weight", "a", "b", "A_log", "dt_bias", "z", "norm_weight", "q_scale",
                        "k_scale", "qk_eps", "norm_eps", "state_in", "length", "depth", "path", *(() if pathsum else ("fork", "back")),
                        *(("pending_k", "pending_v", "pending_a", "pending_b", "retained", "pending_path") if fold else ())],
         output_names = ["y", *(() if pathsum else ("state_out",)), "q_out", "k_out", "v_out", *(("advanced",) if fold else ())], header = header,
-        compile_options = {"math_mode": "safe"}, source = (
-            (_VERIFY_GDN_PATHSUM_FOLD_SOURCE if fold else _VERIFY_GDN_PATHSUM_SOURCE) if pathsum else
-            (_VERIFY_GDN_TREE_FOLD_SOURCE if fold else _VERIFY_GDN_TREE_SOURCE)))
+        compile_options = {"math_mode": "safe"}, source = source)
 
 
 @functools.cache
@@ -10317,11 +10328,11 @@ def _verify_gdn_launch(conv_input, weight, a, b, A_log, dt_bias, z, norm_weight,
         q_scale = k_scale
     extra = [state.shape] if pending else []
     if pathsum:
-        kernel = _verify_gdn_tree_kernel(bool(pending), True)
+        kernel = _verify_gdn_tree_kernel(bool(pending), True, split = isinstance(conv_input, _GDNConvWindow))
         rows = _gdn_chain_path(L) if tree is None else (tree.depth, tree.path)
     else:
         kernel = (_verify_gdn_kernel(bool(pending), isinstance(conv_input, _GDNConvWindow))
-                  if tree is None else _verify_gdn_tree_kernel(bool(pending)))
+                  if tree is None else _verify_gdn_tree_kernel(bool(pending), split = isinstance(conv_input, _GDNConvWindow)))
         rows = () if tree is None else tree
     final_shape = [] if pathsum else [state.shape]
     conv_operands = ((conv_input.current, conv_input.prefix) if isinstance(conv_input, _GDNConvWindow)
@@ -10331,7 +10342,8 @@ def _verify_gdn_launch(conv_input, weight, a, b, A_log, dt_bias, z, norm_weight,
                   state, L, *rows, *pending],
         template = [("T", dtype), ("PT", a.dtype if a.dtype == dt_bias.dtype else mx.float32), ("K", weight.shape[1]),
                     ("LMAX", _VERIFY_GDN_MAX_ROWS), ("Hk", key_heads), ("Hv", value_heads), ("Dk", Dk), ("Dv", Dv),
-                    ("TY", _VERIFY_GDN_ROWS), ("QK_L2", l2), ("SIGMOID_GATE", sigmoid)],
+                    ("TY", _VERIFY_GDN_ROWS), ("QK_L2", l2), ("SIGMOID_GATE", sigmoid),
+                    *([("PW", tree.path.shape[1])] if tree is not None and len(conv_operands) == 2 else [])],
         grid = (32, _VERIFY_GDN_ROWS, B * value_heads), threadgroup = (32, _VERIFY_GDN_ROWS, 1),
         output_shapes = [z.shape, *final_shape, (B, L, key_heads, Dk), (B, L, key_heads, Dk), z.shape, *extra],
         output_dtypes = [dtype, *(state.dtype for _ in final_shape), dtype, dtype, dtype, *(state.dtype for _ in extra)],
@@ -10358,7 +10370,7 @@ _PATHSUM_PROBE_KEY = "gdn_pathsum_fold_v2:" + hashlib.sha256(
     (_VERIFY_GDN_PATHSUM_SOURCE + _VERIFY_GDN_PATHSUM_FOLD_SOURCE).encode()).hexdigest()[:12]
 
 
-def probe_gdn_pathsum():
+def probe_gdn_pathsum(l2 = False, sigmoid = False):
     D, K, L, Hk = 128, 4, 16, 16
     paths = [[*range(i + 1)] if i < 8 else [0, *range(8, i + 1)] for i in range(L)]
     tree = TreeBlock(mx.array([len(p) - 1 for p in paths], mx.int32),
@@ -10371,12 +10383,13 @@ def probe_gdn_pathsum():
         state = 0.1 * rand(5, 1, Hv, D, D).astype(mx.float32)
         gates, bias, norm = rand(6, Hv), rand(7, Hv), rand(8, D)
 
-        def block(rows, tree = None, pathsum = True, entry = state, pending = None):
-            taps = mx.array([*range(K - 1), *(K - 1 + i for i in rows)])
-            args = (conv[:, taps], weight, a[:, rows], b[:, rows], gates, bias, z[:, rows], norm, 1e-6, 1e-6, entry, Hk)
+        def block(rows, tree = None, pathsum = True, entry = state, pending = None, window = False):
+            taps = conv[:, mx.array([*range(K - 1), *(K - 1 + i for i in rows)])]
+            taps = _GDNConvWindow(taps[:, : K - 1], taps[:, K - 1 :]) if window else taps
+            args = (taps, weight, a[:, rows], b[:, rows], gates, bias, z[:, rows], norm, 1e-6, 1e-6, entry, Hk)
             if pending is None:
-                return _verify_gdn_block(*args, tree = tree, pathsum = pathsum)
-            return _verify_gdn_folded_block(*args, tree = tree, pathsum = pathsum, pending = pending)
+                return _verify_gdn_block(*args, tree = tree, pathsum = pathsum, l2 = l2, sigmoid = sigmoid)
+            return _verify_gdn_folded_block(*args, tree = tree, pathsum = pathsum, pending = pending, l2 = l2, sigmoid = sigmoid)
 
         rows = list(range(L))
         chain, stock = block(rows), block(rows, pathsum = False)
@@ -10395,6 +10408,65 @@ def probe_gdn_pathsum():
         folded = block(rows, tree, pending = (*pending, retained, path))
         assert mx.array_equal(advanced.view(mx.uint8), folded[-1].view(mx.uint8)).item()
         assert mx.array_equal(block(rows, tree, entry = advanced)[0].view(mx.uint8), folded[0].view(mx.uint8)).item()
+        if l2:
+            assert mx.array_equal(block(rows, tree, window = True)[0].view(mx.uint8), fork).item()
+            assert all(mx.array_equal(x.view(mx.uint8), y.view(mx.uint8)).item() for x, y in zip(
+                block(rows, tree, pending = (*pending, retained, path), window = True), folded))
+
+
+# Under Fast Verify, qwen4_exp's draft trees verify on the path-sum kernel: its chains keep the scan.
+_TREE_PATHSUM_PROBE_KEY = "gdn_tree_pathsum_v2:" + _PATHSUM_PROBE_KEY.split(":")[1]
+
+
+def _probe_tree_pathsum_fp32():
+    # A broken kernel lands orders of magnitude off float32 ops, where the scan's own error is its output rounding.
+    from mlx_vlm.models.qwen3_5.gated_delta import gated_delta_update_with_states
+    from mlx_vlm.models.qwen4_exp.language import _qwen4_normalize_gated_delta_qk
+    D, K, Hk, f32 = 128, 4, 16, lambda x: x.astype(mx.float32)
+    for parents, dtype, Hv in itertools.product(([-1, *range(7), 0, *range(8, 15)], [-1, 0, 0, 1, 1, 2, 3, 3]),
+                                                (mx.bfloat16, mx.float16), (32, 48)):
+        paths = []
+        for row, parent in enumerate(parents):
+            paths.append((paths[parent] if parent >= 0 else []) + [row])
+        L, C = len(parents), (2 * Hk + Hv) * D
+        rand = lambda seed, *shape: mx.random.normal(shape, key = mx.random.key(seed)).astype(dtype)
+        conv, weight = rand(0, 1, K - 1 + L, C), rand(1, C, K)
+        a, b, z = rand(2, 1, L, Hv), rand(3, 1, L, Hv), rand(4, 1, L, Hv, D)
+        state = 0.1 * rand(5, 1, Hv, D, D).astype(mx.float32)
+        gates, bias, norm = rand(6, Hv), rand(7, Hv), rand(8, D)
+
+        def taps(rows):
+            return conv[:, mx.array([*range(K - 1), *(K - 1 + i for i in rows)])]
+
+        def scan(rows):
+            return _verify_gdn_block(taps(rows), weight, a[:, rows], b[:, rows], gates, bias, z[:, rows], norm, 1e-6, 1e-6,
+                                     state, Hk, l2 = True, sigmoid = True)[0][:, -1]
+
+        def reference(rows):
+            x = nn.silu(mx.conv1d(f32(taps(rows)), f32(weight)[..., None], groups = C))
+            q, k, v = [y.reshape(1, len(rows), h, D) for y, h in zip(mx.split(x, [Hk * D, 2 * Hk * D], -1), (Hk, Hk, Hv))]
+            q, k = _qwen4_normalize_gated_delta_qk(q, k)
+            out = gated_delta_update_with_states(q, k, v, f32(a)[:, rows], f32(b)[:, rows], f32(gates), f32(bias), state,
+                                                 use_kernel = False, state_steps = 0)[0]
+            return (mx.fast.rms_norm(out, f32(norm), 1e-6) * mx.sigmoid(f32(z)[:, rows]))[:, -1]
+
+        tree = TreeBlock(mx.array([len(p) - 1 for p in paths], mx.int32), mx.array([p + [0] * (L - len(p)) for p in paths], mx.int32), None, None)
+        pathsum = _verify_gdn_block(taps(range(L)), weight, a, b, gates, bias, z, norm, 1e-6, 1e-6, state, Hk,
+                                    l2 = True, sigmoid = True, tree = tree, pathsum = True)[0]
+        ref = mx.stack([reference(p) for p in paths], axis = 1)
+        error = lambda y: mx.abs(f32(y) - ref).max().item()
+        scale, scanned = mx.abs(ref).max().item(), error(mx.stack([scan(p) for p in paths], axis = 1))
+        assert scanned <= scale / 32 and error(pathsum) <= max(4 * scanned, scale / 256)
+
+
+def probe_gdn_tree_pathsum():
+    probe_gdn_pathsum(l2 = True, sigmoid = True)
+    _probe_tree_pathsum_fp32()
+
+
+@functools.cache
+def _tree_pathsum_ready():
+    return nax.kernel_probe_passed(_TREE_PATHSUM_PROBE_KEY, __name__, "probe_gdn_tree_pathsum", mx.metal.is_available)
 
 
 def _pathsum_head_layout(key_heads, value_heads):
@@ -10446,6 +10518,79 @@ class _TreeRows:
     def update_and_fetch(self, keys, values):
         self._cache._unsloth_tree_rows = keys, values
         return self._cache.update_and_fetch(keys, values)
+
+
+def _path_window(tree, width):
+    """Per row, its path's last `width` rows, oldest first, indexed into a `width - 1` row window and the block."""
+    back = tree.depth[:, None] - mx.arange(width - 1, -1, -1)[None]
+    ancestors = mx.take_along_axis(tree.path, mx.maximum(back, 0), axis = 1)
+    return mx.where(back < 0, width - 1 + back, width - 1 + ancestors)
+
+
+class _PathHistory:
+    """A cache holding one row per tree row: that row's path history, for a module that reads its window off slot 3."""
+
+    def __init__(self, history):
+        self.history = history
+
+    def __getitem__(self, index):
+        return self.history
+
+    def update_window(self, index, source, width):
+        pass
+
+
+class _TreePLE:
+    """A qwen4_exp PLE layer whose rows hash and convolve their own paths; the cache keeps the chain's windows."""
+
+    def __init__(self, module, tree):
+        self._module, self._tree = module, tree
+        self.ple_embedding = functools.partial(self._ngram, module.ple_embedding)
+
+    def __getattr__(self, name):
+        return getattr(self._module, name)
+
+    def _ngram(self, ngram, input_ids, cache):
+        ids, context = input_ids.astype(mx.int64), cache[3]
+        if context is None:
+            context = mx.full((1, ngram.context_len), ngram.eos_token_id, mx.int64)
+        history = mx.concatenate([context, ids], axis = 1)
+        cache.update_window(3, history, ngram.context_len)
+        paths = mx.take(history[0], _path_window(self._tree, ngram.context_len + 1), axis = 0)
+        hashed = _tree_ple_hashed(ngram, paths)
+        if hashed is not None:
+            return hashed
+        rows = ngram(paths[:, -1:], _PathHistory(paths[:, :-1]))
+        return rows.reshape(1, *rows.shape[::2])
+
+    def _short_conv(self, x, cache):
+        module, state = self._module, cache[2]
+        width = module.short_conv_state_len
+        if state is None:
+            state = mx.zeros((1, width, x.shape[-1]), dtype = x.dtype)
+        window = mx.concatenate([state, x], axis = 1)
+        cache.update_window(2, window, width)
+        rows = nn.silu(module.conv1d(mx.take(window[0], _path_window(self._tree, width + 1), axis = 0)))
+        return rows.reshape(1, *rows.shape[::2])
+
+
+def _tree_layer_held(layer, cache, held):
+    indexer = getattr(getattr(layer, "self_attn", None), "indexer", None)
+    return (id(cache) in held and ("ple" not in layer or (id(cache), "ple") in held)
+            and (indexer is None or (id(cache), "index") in held))
+
+
+def _qsa_tree_fits(indexer, cache, rows):
+    # Below the indexer's sparse start every row attends its whole prefix, so a tree's rows can each attend their path.
+    past = getattr(cache, "index_offset", getattr(cache, "offset", None))
+    return type(past) is int and past + rows < (indexer.block_topk + 1) * indexer.compress_ratio
+
+
+def tree_verify_fits(language_model, cache, rows) -> bool:
+    """Whether a draft tree of `rows` can verify on `language_model`'s `cache`, else the round verifies a chain."""
+    layers = getattr(getattr(language_model, "model", None), "layers", ())
+    return all(_qsa_tree_fits(indexer, entry, rows) for layer, entry in zip(layers, cache)
+               if (indexer := getattr(getattr(layer, "self_attn", None), "indexer", None)) is not None)
 
 
 def _tree_attention(queries, keys, values, scale, tree, invariant):
@@ -10590,11 +10735,14 @@ def _verify_gdn(self, layer, inputs, cache, route, with_states, qk_eps, l2 = Fal
     tree = getattr(_VERIFY_STATE, "tree", None)
     sigmoid = getattr(layer.norm, "activation", None) == "sigmoid"
     fits = all(t.dtype == dtype for t in (z, a, b)) and a.shape == b.shape == (batch, length, layer.num_v_heads)
-    pathsum = (_pathsum_rows(length) and K == 4 and _pathsum_head_layout(Hk, layer.num_v_heads)
-               and layer.A_log.dtype == layer.dt_bias.dtype == dtype == inputs.dtype and not l2 and not sigmoid)
+    pathsum_fits = (K == 4 and _pathsum_head_layout(Hk, layer.num_v_heads)
+                    and layer.A_log.dtype == layer.dt_bias.dtype == dtype == inputs.dtype)
+    tree_pathsum = (pathsum_fits and tree is not None and l2 and sigmoid and getattr(_VERIFY_STATE, "lane", False)
+                    and not getattr(_VERIFY_STATE, "lane_low", False) and _tree_pathsum_ready())
+    pathsum = tree_pathsum or pathsum_fits and _pathsum_rows(length) and not l2 and not sigmoid
     lengths = cache.lengths
     channels = 2 * Hk * layer.head_k_dim + layer.num_v_heads * Dv
-    split = (split_window and batch == 1 and length >= K - 1 and tree is None and not pathsum
+    split = (split_window and batch == 1 and length >= K - 1 and (not pathsum or tree_pathsum)
              and lengths is None and conv_state.shape == (batch, K - 1, channels)
              and mixed_qkv.shape == (batch, length, channels) and conv_state.dtype == mixed_qkv.dtype)
     conv_input = (_GDNConvWindow(conv_state, mixed_qkv) if split
@@ -12421,8 +12569,22 @@ def _build_exact_verify_class(base, name, *cache_key):
         held_model = FunctionType(model_body.__code__, {**model_body.__globals__, "mx": _HELD_MX}, model_body.__name__,
                                   model_body.__defaults__, model_body.__closure__)
 
+    tree_pins = family.capabilities.get("tree_verify") if entry == "__call__" else None
+    tree_bindings = None if tree_pins is None else _resolved_bindings(tree_pins)
+
+    def path_ple(self, module, hidden, tokens, cache, mask):
+        tree = getattr(_VERIFY_STATE, "tree", None)
+        if tree is None:
+            return base._ple(self, module, hidden, tokens, cache, mask)
+        if (tree_bindings is None or cache is None or hidden.shape[0] != 1 or isinstance(mask, mx.array)
+                or not _verify_bindings_intact(tree_bindings)):
+            raise RuntimeError("a draft tree's PLE layer needs its rows' path histories")
+        output = base._ple(self, _TreePLE(module, tree), hidden, tokens, cache, mask)
+        _VERIFY_STATE.tree_layers.add((id(cache), "ple"))
+        return output
+
     def staged_ple(self, *args, **kwargs):
-        output = base._ple(self, *args, **kwargs)
+        output = path_ple(self, *args, **kwargs)
         fills = getattr(offload.STAGED_FILLS, "fills", None)
         if fills and isinstance(output, mx.array):
             fills[-1].ready = output
@@ -12501,8 +12663,14 @@ def _build_exact_verify_class(base, name, *cache_key):
         offload.STAGED_FILLS.submit_after = submit_after if staged else 0
         offload.STAGED_FILLS.plain_step = _VERIFY_STATE.plain_decode and staged_rows == 1
         work = _FIRST_USE_WORK[0]
+        tree, outer_layers = getattr(_VERIFY_STATE, "tree", None), getattr(_VERIFY_STATE, "tree_layers", None)
+        if tree is not None:
+            _VERIFY_STATE.tree_layers = set()
         try:
             output = native_entry(self, language_model, *args, **kwargs)
+            if tree is not None and not all(_tree_layer_held(layer, entry, _VERIFY_STATE.tree_layers) for layer, entry
+                                            in zip(language_model.model.layers, kwargs.get("cache") or ())):
+                raise RuntimeError("a layer verified a draft tree's block as a chain")
             _staged_ready()
             caches = {}
             for tape in _VERIFY_STATE.tapes or ():
@@ -12515,6 +12683,8 @@ def _build_exact_verify_class(base, name, *cache_key):
             for fill in getattr(offload.STAGED_FILLS, "fills", None) or ():
                 fill.abandon()
             quiet[0] = _FIRST_USE_WORK[0] == work
+            if tree is not None:
+                _VERIFY_STATE.tree_layers = outer_layers
             offload.STAGED_FILLS.fills, offload.STAGED_FILLS.held = outer_fills, outer_held
             offload.STAGED_FILLS.submit_after = outer_after
             offload.STAGED_FILLS.plain_step = outer_step
@@ -12697,8 +12867,8 @@ def _build_exact_verify_class(base, name, *cache_key):
             methods[entry] = tapped_entry
     if held_model is not None:
         methods["_model"] = held_model
-        if getattr(base, "_ple", None) is not None:
-            methods["_ple"] = staged_ple
+    if getattr(base, "_ple", None) is not None and (held_model is not None or tree_bindings is not None):
+        methods["_ple"] = staged_ple if held_model is not None else path_ple
     if taped is not None:
         methods["_gated_delta"] = taped_gated_delta
     pins = family.capabilities.get("attention")
@@ -12776,6 +12946,18 @@ def _build_exact_verify_class(base, name, *cache_key):
         # mlx-vlm verifies a sparse-regime block wider than two rows as ordered pairs. Its own selection branch takes the
         # whole block, each row scored, selected and attended as its decode step (one geometry for any row count).
         indexer, length = attention.indexer, x.shape[1] if x.ndim == 3 else 0
+        if getattr(_VERIFY_STATE, "tree", None) is not None:
+            if "_unsloth_qsa_pending" in getattr(cache, "__dict__", ()):
+                _flush_qsa_pending(cache)
+            if (type(cache) is not language.QSAKVCache or x.shape[0] != 1 or tree_bindings is None
+                    or not _qsa_tree_fits(indexer, cache, length) or not _verify_bindings_intact(tree_bindings)):
+                raise RuntimeError("a draft tree's QSA block needs the indexer's dense regime")
+            start = 0 if cache.index_keys is None else cache.index_keys.shape[1]
+            output = base._qsa_attention(self, attention, x, cache, position_ids, mask)
+            # The commit appends its path's index keys again, at the positions its decode steps give them.
+            cache._unsloth_tree_index = cache.index_keys[:, start:], cache.index_position_ids[..., start:]
+            _VERIFY_STATE.tree_layers.add((id(cache), "index"))
+            return output
         cache_base = getattr(type(cache), "_unsloth_deferred_qsa_native", type(cache))
         if (length == 1 and getattr(_VERIFY_STATE, "serving", False)
                 and cache_base in (language.QSAKVCache, language.QSAQuantizedKVCache, language.BatchQSAKVCache)
@@ -14333,6 +14515,14 @@ _TREE_VERIFY_CONTRACT = {
     "mlx_vlm.models.cache": {"ArraysCache.record_speculative_window": "5d1e2ca5ac5b2419",
                              "ArraysCache.abort_speculation": "b029b95363a7f3ff", "KVCache.trim": "8c4d89141d5ceded"},
 }
+# qwen4_exp's per-row history reads a tree verify reruns along each row's path, and the indexer append its commit repeats.
+_QWEN4_TREE_VERIFY_CONTRACT = {
+    "mlx_vlm.models.cache": {**_TREE_VERIFY_CONTRACT["mlx_vlm.models.cache"], "ArraysCache.update_window": "5580299b90d3a0b1"},
+    "mlx_vlm.models.qwen3_5.language": _TREE_VERIFY_CONTRACT["mlx_vlm.models.qwen3_5.language"],
+    "mlx_vlm.models.qwen4_exp.language": {
+        "Qwen4ExpBatchInvariantForward._ple": "6052befee9fd3189", "Qwen4ExpPLELayer._short_conv": "46e7f19e4673fb9e",
+        "Qwen4ExpNGramEmbedding.__call__": "9abc42a47687e91f", "QSAKVCache.update_indexer": "58105eff796345be"},
+}
 
 
 @contextmanager
@@ -15537,15 +15727,17 @@ def tree_commit(transaction, caches, path):
     by writing their keys and values at the front of the block, and leaving each gated delta layer the path's replay, which
     the next tree block folds in reading the rows where they are."""
     blocks = [vars(entry).pop("_unsloth_tree_rows", None) for entry in caches]
+    indexed = [vars(entry).pop("_unsloth_tree_index", None) for entry in caches]
     if path == list(range(len(path))):
         transaction.commit([len(path)])
         return
     rows, tapes = mx.array(path, mx.int32), transaction.__dict__.pop("_unsloth_tapes", ())
-    windows = [cache._speculation["records"][0] for cache, *_ in tapes]
+    windows = [(entry, slot, record[1], record[2]) for entry in caches if getattr(entry, "_speculation", None)
+               for slot, record in entry._speculation["records"].items() if record[0] == "window"]
     transaction.abort()
     store = getattr(_VERIFY_STATE, "deferred", None)
     retained, taps = mx.array([len(path)], mx.uint32), {}
-    for (cache, index, replay, mask, folds, _), (_, source, width) in zip(tapes, windows):
+    for cache, index, replay, mask, folds, _ in tapes:
         q, k, v, a, b, A_log, dt_bias, entry = replay.args
         path_info = (k, v, a, b, rows)
         if not (folds and _install_deferred_replay(cache, index, replay, retained, mask, None, path_info)):
@@ -15557,15 +15749,24 @@ def tree_commit(transaction, caches, path):
             cache[index] = path_replay(mask = mask)[1]
             cache._unsloth_pending = (cache[index], path_replay, retained)
             cache._unsloth_pending_path = path_info
+    for cache, slot, source, width in windows:
         if width not in taps:   # built on the host, once: as arrays per layer they were most of the commit's GPU ops
-            taps[width] = mx.array([*range(width), *(row + width for row in path)][-width:], mx.int32)
-        cache[0] = mx.take(source, taps[width], axis = 1)
-    for entry, block in zip(caches, blocks):
+            order = [*range(width), *(row + width for row in path)][-width:]
+            taps[width] = (mx.array(order, mx.int32), [i for i in order if i < width], mx.array([i - width for i in order if i >= width], mx.int32))
+        whole, early, late = taps[width]
+        if isinstance(source, _GDNConvWindow):   # a path shorter than the window keeps the prefix's last rows
+            tail = mx.take(source.current, late, axis = 1)
+            cache[slot] = mx.concatenate([source.prefix[:, early[0]:], tail], axis = 1) if early else tail
+        else:
+            cache[slot] = mx.take(source, whole, axis = 1)
+    for entry, block, index in zip(caches, blocks, indexed):
         if block is not None:
             prefix, length = entry.offset, len(path)
             entry.keys[..., prefix : prefix + length, :] = mx.take(block[0], rows, axis = 2)
             entry.values[..., prefix : prefix + length, :] = mx.take(block[1], rows, axis = 2)
             entry.offset = prefix + length
+        if index is not None:
+            entry.update_indexer(mx.take(index[0], rows, axis = 1), index[1][..., : len(path)])
 
 
 def _tree_rows_exact(language_model):
@@ -15574,10 +15775,14 @@ def _tree_rows_exact(language_model):
 
 def tree_verify_matches(engine, width = 4) -> bool:
     """Whether, on `engine`'s live caches, a chain-shaped tree verifies as the chain does and a forked tree's rows as their
-    paths' chains do: bit for bit under `row_invariant_attention`, else by each row's argmax. Every verify here is undone."""
+    paths' chains do: bit for bit under `row_invariant_attention`, else by each row's argmax. Fast Verify's kernels may
+    round a row by its place in the block, so there a forked tree's rows are checked on the tree kernels alone, bit for
+    bit: its spine as a chain-shaped tree's, and each path's rows unchanged by new tokens off that path. Every verify here
+    is undone."""
     pending = engine._rows[0].pending
     tokens = [pending, *((pending + i) % 1000 for i in range(1, width))]
     exact = _tree_rows_exact(engine.lm)
+    lanes = not exact and bool(getattr(engine.lm, "_unsloth_lane_verify_scopes", 0)) and not engine.lm.training
 
     def verify(rows, block = None):
         with mx.stream(engine._stream), tree_verify(block) if block is not None else nullcontext():
@@ -15591,7 +15796,7 @@ def tree_verify_matches(engine, width = 4) -> bool:
     def same(x, y):
         if x.shape != y.shape or x.dtype != y.dtype:
             return False
-        if exact:
+        if exact or lanes:
             return mx.array_equal(x.view(mx.uint8), y.view(mx.uint8)).item()
         return mx.array_equal(mx.argmax(x, axis = -1), mx.argmax(y, axis = -1)).item()
     rows, path = _gdn_chain_path(width)
@@ -15602,6 +15807,20 @@ def tree_verify_matches(engine, width = 4) -> bool:
     forked = TreeBlock(mx.array([len(p) - 1 for p in paths], mx.int32), mx.array([p + [0] * (width - len(p)) for p in paths], mx.int32),
                        mx.where(rows == 0, 0, none), mx.where(rows == split, 0, none))
     try:
+        if lanes:
+            spine, branch = mx.array(paths[split - 1]), mx.array(paths[-1])
+            off = lambda kept: [t if i in kept else (t + 1) % 1000 for i, t in enumerate(tokens)]
+
+            def blocks():
+                return (verify(tokens, chain), verify(tokens, forked), verify(off(paths[split - 1]), forked),
+                        verify(off(paths[-1]), forked))
+            verify(tokens)   # settles the fused block a tree's rows take
+            work = first_use_work()
+            chained, tree, on_spine, on_branch = blocks()
+            if first_use_work() != work:
+                chained, tree, on_spine, on_branch = blocks()
+            return (same(tree[:split], chained[:split]) and same(tree[spine], on_spine[spine])
+                    and same(tree[branch], on_branch[branch]))
         work = first_use_work()
         straight = verify(tokens)
         if first_use_work() != work:
@@ -16467,16 +16686,19 @@ def _checked_ple_hash(base, module, ids, prefix):
     return None
 
 
-@functools.cache
-def _ple_hash_class(base):
+def _ple_hash_ready(module):
     from .utils import mlx_training_patches_active
 
+    active = vars(module).get("_unsloth_ple_hash")
+    return (active is not None and not module.training and not mlx_training_patches_active() and module.ngram_embedding is active[0]
+            and getattr(_VERIFY_STATE, "serving", False) and mx.default_device() == mx.gpu and _bindings_intact(active[1]))
+
+
+@functools.cache
+def _ple_hash_class(base):
     def __call__(self, input_ids, cache):
-        active = vars(self).get("_unsloth_ple_hash")
-        if (active is None or self.training or mlx_training_patches_active() or self.ngram_embedding is not active[0]
-                or cache is None or input_ids.ndim != 2 or input_ids.shape[0] != 1 or not 4 <= input_ids.shape[1] <= 8
-                or not getattr(_VERIFY_STATE, "serving", False) or mx.default_device() != mx.gpu
-                or not _bindings_intact(active[1])):
+        if (cache is None or input_ids.ndim != 2 or input_ids.shape[0] != 1 or not 4 <= input_ids.shape[1] <= 8
+                or not _ple_hash_ready(self)):
             return base.__call__(self, input_ids, cache)
         ctx = self.context_len
         prefix = cache[3]
@@ -16493,6 +16715,14 @@ def _ple_hash_class(base):
         return embeddings.reshape(*embeddings.shape[:-2], -1)
 
     return type(f"_GpuHash{base.__name__}", (base,), {"__call__": __call__})
+
+
+def _tree_ple_hashed(ngram, paths):
+    """A draft tree's n-gram rows, each hashing its own path history (`paths`, a row per tree row), in one fused hash."""
+    result = _checked_ple_hash(type(ngram).__base__, ngram, paths[:, -1:], paths[:, :-1]) if _ple_hash_ready(ngram) else None
+    if result is None:
+        return None
+    return ngram.ngram_embedding(result[1].reshape(1, paths.shape[0], -1)).reshape(1, paths.shape[0], -1)
 
 
 @contextmanager
@@ -17129,7 +17359,8 @@ SPECULATIVE_FAMILIES = {
         entry = "__call__", submit_layers = False, contract = _QWEN4_FORWARD_CONTRACT,
         gdn_layer = "Qwen4ExpGatedDeltaNet", gdn_norm = "Qwen4ExpRMSNormGated", gdn_contract = _QWEN4_VERIFY_GDN_CONTRACT,
         gdn_qk_eps = _qwen4_qk_eps, gdn_l2 = True, capabilities = {"attention": _QWEN4_ATTENTION_CONTRACT, "lanes": {},
-                                                                   "layer_taps": _QWEN4_TAPS_CONTRACT},
+                                                                   "layer_taps": _QWEN4_TAPS_CONTRACT,
+                                                                   "tree_verify": _QWEN4_TREE_VERIFY_CONTRACT},
         causal_mask = _qwen4_causal_mask),
 }
 # Model type -> language module whose speculative calls take lane projections with no exact verifier (Gemma 4 measured slower).
