@@ -16643,7 +16643,7 @@ def _qsa_decode_route(native, bindings, kernel):
         kwargs = dict(scale = scale, block_size = block_size, allow_sparse_decode = allow_sparse_decode, _plan = _plan)
         reference = lambda: native(*args, **kwargs)
         if (mlx_training_patches_active() or not _bindings_intact(bindings) or not isinstance(queries, mx.array)
-                or queries.ndim != 4 or not 1 <= queries.shape[2] <= 4):
+                or queries.ndim != 4 or not 1 <= queries.shape[2] <= 8):
             return reference()
         key = ("indexed decode strides", queries.dtype, queries.shape, keys.shape[:2], keys.shape[3], block_size, block_indices.shape)
         return _qwen4_verified(key, lambda: fused(*args, **kwargs), reference, "indexed decode strides")
