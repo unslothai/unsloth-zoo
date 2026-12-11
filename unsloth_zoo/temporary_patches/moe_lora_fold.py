@@ -136,9 +136,7 @@ def _fold_mm_impl(inputs, weight, offsets, lora_in, lora_w, scale):
         if mg.triton_grouped_available(inputs.device):
             return mg.generic_grouped_mm_lora(inputs, weight, offsets, lora_in, lora_w, scale)
         mg.GENERIC_CALLS["fallback"] += 1
-    # Separated, as the unfolded compiled path runs it: the base GEMM on the eager route, the rank-r GEMM on its own
-    # class's route (Triton when on: no host read of offsets). Both keep every input row; autocast off: the op returns
-    # the inputs' dtype.
+    # Separated, as the unfolded compiled path runs it; autocast off so the result keeps the inputs' dtype.
     with torch.autocast(device_type = inputs.device.type, enabled = False):
         base = mu._grouped_mm_eager_all_rows(inputs, weight, offsets)
         E, r, N = lora_w.shape
@@ -301,12 +299,11 @@ _SCALE_MIN, _SCALE_MAX = 2.0 ** -24, 2.0 ** 24
 
 
 def _scale_folds(scaling, dtype):
-    """Whether a LoRA scaling can take the fold for compute dtype `dtype` (shared with gpt_oss_grouped_qlora)."""
     if isinstance(scaling, bool) or not isinstance(scaling, (int, float)):
         return False   # a tensor scaling would need a host read
     if not _SCALE_MIN <= abs(scaling) <= _SCALE_MAX:   # also NaN
         return False
-    # fp16, |s| < 1: s * B and s * T would underflow small entries in fp16; the separated path scales dY.
+    # fp16, |s| < 1: s * B and s * T would underflow in fp16.
     return not (dtype == torch.float16 and abs(scaling) < 1.0)
 
 

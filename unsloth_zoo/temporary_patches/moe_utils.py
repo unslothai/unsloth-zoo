@@ -902,8 +902,7 @@ def _triton_grouped_mm_rows_ok_at_run(inputs, E, K, N, rows = None):
 
 def _grouped_mm_triton_op_impl(inputs, weight, offsets):
     E, K, N = weight.shape
-    # Above the cutoff the eager route may read offsets on the host, which a CUDA graph capture cannot take: a capture
-    # keeps the kernel (these ops carry no cudagraph_unsafe tag).
+    # Under CUDA graph capture keep the kernel: the eager route may read offsets on the host (ops are not cudagraph_unsafe).
     if not _triton_grouped_mm_rows_ok_at_run(inputs, E, K, N) and not _cuda_capturing(inputs.device):
         return _grouped_mm_eager_all_rows(inputs, weight, offsets)
     return _grouped_mm_triton_impl(inputs, weight, offsets)
@@ -1266,8 +1265,7 @@ def _autocast_dtype(device_type):
 
 
 def _offsets_read_is_traced():
-    """Under a recording trace (torch.jit.trace, make_fx / export proxies, fake or functional tensors), where a host
-    read of offsets would become a constant of the trace and a replay would keep the traced expert boundaries."""
+    """Under a recording trace: a host read of offsets would bake the traced expert boundaries into every replay."""
     if torch.jit.is_tracing():
         return True
     keys = getattr(torch._C, "_TorchDispatchModeKey", None)
@@ -1281,15 +1279,13 @@ def _offsets_read_is_traced():
             continue
         if get_mode(key) is not None:
             return True
-        if get_pre is not None and name != "FAKE" and get_pre(key) is not None:   # pre-dispatch: PROXY / FUNCTIONAL
+        if get_pre is not None and name != "FAKE" and get_pre(key) is not None:
             return True
     return False
 
 
 def _grouped_mm_traced(inputs, weight, offsets):
-    """torch._grouped_mm semantics without reading offsets on the host, for recording traces: the opaque loop op
-    (its body reads the live offsets each run) when no grad is recorded, else a masked sum over experts from
-    tensor ops only (E full-size GEMMs: traces only). Rows past offsets[-1] are zero."""
+    """Trace-safe torch._grouped_mm: opaque op without grad, else masked expert sum; rows past offsets[-1] are zero."""
     if not (torch.is_grad_enabled() and (inputs.requires_grad or weight.requires_grad)):
         if _MANUAL_GROUPED_MM_OP is not None:
             return _MANUAL_GROUPED_MM_OP(inputs, weight, offsets, _autocast_dtype(inputs.device.type))
@@ -1303,7 +1299,7 @@ def _grouped_mm_traced(inputs, weight, offsets):
 
 
 def _row_experts(inputs, offsets):
-    # Expert index of each row from the cumulative ends; rows past offsets[-1] get E (no expert).
+    # Rows past offsets[-1] get index E, which matches no expert.
     rows = offsets.new_ones(inputs.shape[0]).cumsum(0) - 1
     return torch.searchsorted(offsets.contiguous(), rows.to(offsets.dtype), right = True)
 

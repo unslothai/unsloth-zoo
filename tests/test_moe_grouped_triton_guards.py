@@ -268,7 +268,6 @@ def test_slice_op_body_applies_the_row_cutoff(sim, monkeypatch, rows_per_expert,
 
 @pytest.mark.parametrize("rows_per_expert, route", [(4096, ["fold"]), (4097, ["eager", "triton"])])
 def test_fold_op_body_applies_the_row_cutoff(sim, monkeypatch, rows_per_expert, route):
-    # Above the base cutoff only the base GEMM leaves Triton: the rank-r GEMM (class "lora", no limit) keeps it.
     make, calls = sim
     monkeypatch.setattr(MG, "generic_grouped_mm_lora", lambda *a, **k: calls.append("fold"))
     x, w, offsets = _problem(make, rows_per_expert)
@@ -278,7 +277,6 @@ def test_fold_op_body_applies_the_row_cutoff(sim, monkeypatch, rows_per_expert, 
 
 @pytest.mark.parametrize("op", ["fold", "grouped", "wgrad"])
 def test_op_bodies_keep_the_kernel_inside_a_cuda_graph_capture(sim, monkeypatch, op):
-    # Above the cutoff the eager route can read offsets on the host, which a capture cannot take.
     make, calls = sim
     monkeypatch.setattr(MU, "_cuda_capturing", lambda device: True)
     monkeypatch.setattr(MG, "generic_grouped_mm_lora", lambda *a, **k: calls.append("triton"))
@@ -296,7 +294,6 @@ def test_op_bodies_keep_the_kernel_inside_a_cuda_graph_capture(sim, monkeypatch,
 
 @pytest.fixture
 def no_native(sim, monkeypatch):
-    # The simulated A100 without torch._grouped_mm: the real fallback (the per-expert loop) runs, not a stand-in.
     make, calls = sim
     monkeypatch.setattr(MU, "_grouped_mm_eager", _REAL_GROUPED_MM_EAGER)
     monkeypatch.setattr(MU, "_grouped_mm_supported_on", lambda device: False)
@@ -330,8 +327,6 @@ def _small(make, rows = 6, ends = (2, 4), D = 16, seed = 0):
 
 
 def test_fold_op_body_above_the_cutoff_reads_offsets_once_and_keeps_every_row(no_native, monkeypatch):
-    # gate rank 16 x 64: "lora" class (no limit) keeps Triton; the base [48, 64] stack is past its 4096-row cutoff. The
-    # only host read left is the base GEMM's own loop, as in the separated path; rows past offsets[-1] stay (zero).
     make, calls = no_native
     x, w, offsets = _problem(make, 4097)
     offsets[-1] -= 3
@@ -486,7 +481,6 @@ for activation, adapter, scale in ((40000.0, 2.0 ** -10, 2.0), (2.0 ** -10, 4000
     print(repr((fold.float().unique().tolist(), acc.float().unique().tolist())))
 """
 
-# A trivial kernel: when this fails too, the interpreter itself cannot run here (a NumPy / Triton mismatch).
 _INTERPRETER_PROBE = r"""
 import torch, triton, triton.language as tl
 @triton.jit
@@ -500,8 +494,6 @@ assert y.float().tolist() == [1.0] * 8
 
 
 def test_fold_kernel_keeps_the_scaled_rank_product_in_fp32():
-    # 1 + scale * T * B with either factor large: scale on the fp16 rank activation or on the fp16 B tile overflows;
-    # on the fp32 accumulator it is exact (79.125, 79.125, 1025, all exact in fp16).
     root = str(Path(MU.__file__).resolve().parents[2])
     if torch.cuda.is_available() and MG.triton_grouped_available(torch.device("cuda")):
         env = {**os.environ, "UNSLOTH_IS_PRESENT": "1"}
@@ -533,7 +525,6 @@ def test_gpt_oss_grouped_qlora_fold_scale_gate(scale):
 
 @pytest.mark.parametrize("scale, dtype", [(0.5, torch.float16), (-0.25, torch.float16)])
 def test_gpt_oss_grouped_qlora_fold_keeps_fp16_subunit_scale_separated(scale, dtype):
-    # Same gate as lora_fold_prepare: fp16 with |s| < 1 would round s * B and s * T to fp16 (underflow).
     from unsloth_zoo.temporary_patches import gpt_oss_grouped_qlora as GQ
     before = dict(GQ.FOLD_STATS)
     assert GQ._folded(None, None, None, (None, scale), None, False, dtype) is None

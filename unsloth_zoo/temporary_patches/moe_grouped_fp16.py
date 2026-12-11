@@ -86,7 +86,7 @@ if triton is not None:
         E_POW2: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,  # num experts pow2 / tile M / N / K
         ENDS: tl.constexpr, GROUP_M: tl.constexpr = 0, EVEN_K: tl.constexpr = False,  # cumulative ends / L2 row-tile group / K % BLOCK_K == 0
         HAS_A2: tl.constexpr = False, ACC_IN: tl.constexpr = False, BLOCK_K2: tl.constexpr = 16,  # LoRA K segment / C += / K2 tile
-        SCALE_ACC: tl.constexpr = False,  # fp16 LoRA with |scale| > 1: scale the fp32 accumulator, not A2 or B2
+        SCALE_ACC: tl.constexpr = False,
     ):
         # ENDS: COUNTS holds cumulative row ends. GROUP_M > 0: 1D grid, GROUP_M row tiles at a time (L2 reuse).
         # HAS_A2: a second K segment, C = A @ B + a2_scale * (A2 @ B2[e]) in one fp32 accumulator (K2 <= BLOCK_K2): a
@@ -170,9 +170,7 @@ if triton is not None:
             b2 = tl.load(B2 + (e - E_LO).to(tl.int64) * stride_b2e + offs_k2[:, None] * stride_b2k
                          + offs_n[None, :] * stride_b2n, mask = mask_k2[:, None] & mask_n[None, :], other = 0.0)
             if SCALE_ACC:
-                # fp16, |scale| > 1: scale * a2 or scale * b2 can overflow fp16 (40000 * 2), so the scale is applied
-                # to the fp32 accumulator: acc * (1 / scale) + a2 @ b2, then * scale (exact for a power-of-two scale;
-                # one scalar division, two tile multiplies).
+                # fp16, |scale| > 1: scaling a2 or b2 can overflow fp16; scale the fp32 acc (exact for power-of-two scales).
                 acc = tl.dot(a2, b2, acc * (1.0 / a2_scale)) * a2_scale
             else:
                 a2 = (a2.to(tl.float32) * a2_scale).to(b2.dtype)

@@ -579,7 +579,7 @@ def _folded(x, offsets, projs, lora, weight_provider, recompute, dtype):
     if lora is None:
         return None
     from . import moe_lora_fold as lf
-    if not lf.lora_fold_enabled() or not lf._scale_folds(lora[1], dtype):   # fp16 with |s| < 1 stays separated
+    if not lf.lora_fold_enabled() or not lf._scale_folds(lora[1], dtype):
         return None
     A, B = _lora_operands(projs, lora[0], dtype, x)
     if lf.lora_fold_decline_reason(x, A, B, _base_layer_params(projs[0])["weight"]) is not None:
