@@ -2716,7 +2716,8 @@ class BlockSwap:
                     f"by a {'trainable ' if cur.requires_grad else ''}{tuple(cur.shape)} {cur.dtype} weight on "
                     f"{cur.device} (was {tuple(shape)} {dt}). Replace swapped weights only in place, with the same "
                     "shape and dtype, or turn offload_layers off for this model.")
-            if b.disk is not None or b.compressed() or b.in_vram() or len(b.host) != len(b.params):
+            # A raw layer on its card (promote_host_to_vram, the raw VRAM tier) takes the value like a host RAM one.
+            if b.disk is not None or b.compressed() or len(b.host) != len(b.params) or any(h is None for h in b.host):
                 raise ValueError(
                     f"Unsloth: offload_layers keeps layer {li}'s {name} "
                     f"{'on disk' if b.disk is not None else 'compressed'}, so it cannot take the new weight a module "

@@ -394,3 +394,35 @@ def test_host_and_reversible_disk_promotions_compose(monkeypatch):
     got, _ = _train(layers, sw)
     _equal(ref, got)
     sw.remove()
+
+
+@_gpu
+@pytest.mark.parametrize("promote", [False, True])
+def test_promoted_host_layer_takes_a_rebound_weight(monkeypatch, promote):
+    """A module that rebinds a swapped weight (merged QAT-LoRA) keeps working once its layer is served from the card:
+    the new value becomes the card copy, as it becomes the host copy of an unpromoted layer."""
+    base = _stack()
+    layers, sw = _ram_swap(base, monkeypatch)
+    if promote:
+        assert sw.promote_host_to_vram({"cuda": 100 * _per(base)})[0] == 11
+    ref = copy.deepcopy(base)
+    for k in (3, 7):
+        for m in (layers, ref):
+            w = m[k].base.weight
+            m[k].base._parameters["weight"] = nn.Parameter(base[k].base.weight.detach() * 1.5, requires_grad = False)
+            assert m[k].base.weight is not w
+    x = torch.randn(2, 8, base[0].norm.numel(), device = "cuda", dtype = torch.bfloat16)
+    with torch.no_grad():
+        outs = []
+        for m in (ref, layers, layers):
+            h = x
+            for layer in m:
+                h = layer(h)
+            outs.append(h)
+    torch.cuda.synchronize()
+    assert torch.equal(outs[0], outs[1]) and torch.equal(outs[0], outs[2])
+    want = {k: v for k, v in ref.state_dict().items() if "lora_" not in k}
+    sd = layers.state_dict()
+    for k, v in want.items():
+        assert torch.equal(sd[k].to(v.device), v), k
+    sw.remove()
