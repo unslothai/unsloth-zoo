@@ -931,6 +931,25 @@ def test_native_checkpoints_restore_stock_layouts(monkeypatch, tmp_path):
         assert np.array_equal(np.array(fresh_head[name].view(mx.uint8)), data)
 
 
+@pytest.mark.parametrize("bits", [3, 4])
+@pytest.mark.parametrize("change", ["save_weights", "set_dtype", "restore_model"])
+def test_restoring_a_repacked_projection_makes_an_inference_only_model_enter_afresh(monkeypatch, tmp_path, bits, change):
+    model, head, _ = _setup_compact_head(monkeypatch, fast_verify=True, env="0", bits=bits)
+    assert type(head) is not nn.QuantizedLinear
+    inference.serve_inference_only(model)
+    resident = vars(model)[inference._RESIDENT_SCOPES]
+    version = resident.version()
+    if change == "save_weights":
+        model.save_weights(str(tmp_path / "model.safetensors"))
+    elif change == "set_dtype":
+        model.set_dtype(mx.float16)
+    else:
+        monkeypatch.setattr(repack, "has_tiles", lambda: True)
+        repack.restore_model(model)
+    assert resident.version() != version
+    inference.release_inference_only(model)
+
+
 def test_frozen_repacked_record_input_vjp(monkeypatch):
     _, head, _ = _setup_compact_head(monkeypatch, fast_verify=True, env="0")
     assert not head.trainable_parameters()

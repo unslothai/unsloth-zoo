@@ -1374,14 +1374,17 @@ def generation_mode(model, int8_prefill = None, call = None, ane_prefill = None,
     try:
         if _GENERATION_MODE_DEPTH == 0:
             _GENERATION_LIMIT_SNAPSHOT = _snapshot_metal_limits()
-        from .inference import _fusion_modules, inference_scopes
+        from .inference import _RESIDENT_SCOPES, _fusion_modules, inference_scopes
         from .utils import gradient_checkpointing_bypassed
-        # One walk serves the flags and every scope: eval and the scopes leave the module graph alone.
-        modules = tuple(_fusion_modules(model, None))
-        training_states = _snapshot_training_flags([module for _, module in modules] or [model])
         switch = _require_evaluable(model)
-        if not _already_evaluating(model, modules, training_states):
-            switch()
+        modules = None
+        # An inference-only model in eval mode stays there, and its scopes walk the modules only when they enter.
+        if getattr(model, "__dict__", {}).get(_RESIDENT_SCOPES) is None or getattr(model, "training", True):
+            # One walk serves the flags and every scope: eval and the scopes leave the module graph alone.
+            modules = tuple(_fusion_modules(model, None))
+            training_states = _snapshot_training_flags([module for _, module in modules] or [model])
+            if not _already_evaluating(model, modules, training_states):
+                switch()
         _GENERATION_MODE_DEPTH += 1
         entered = True
         with inference_scopes(model, call, int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify,
@@ -3423,6 +3426,11 @@ class _VLMBatchAdapter:
         # Set unconditionally: chunked-prefill embeds before the generator exists, so the limit
         # cannot wait.
         stream = getattr(module, "generation_stream", None)
+        from .inference import _sized_wired_limit
+
+        sized = _sized_wired_limit(module.wired_limit, self.model, [stream] if stream else None)
+        if sized is not None:
+            return sized
         try:
             return module.wired_limit(self.model, [stream] if stream else None)
         except TypeError:

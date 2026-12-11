@@ -1997,6 +1997,29 @@ def test_inference_scopes_hold_fast_verify_around_every_scope_they_enter(monkeyp
         assert type(model.proj) is nn.QuantizedLinear and model.lm_head is head
 
 
+
+@apple_gpu_only
+def test_an_inference_only_model_holds_stock_modules_between_fast_verify_generations(monkeypatch):
+    from mlx.utils import tree_flatten
+    from unsloth_zoo.mlx import inference
+    head = nn.QuantizedLinear(512, 136, bias = False, group_size = 64, bits = 4)
+    head._unsloth_lane_qmm = True
+    head.__class__ = inference._lane_module_class(type(head))
+    model = nn.Module()
+    model.proj, model.lm_head = nn.QuantizedLinear(512, 512, bias = False, group_size = 64, bits = 4), head
+    monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", "1")
+    keys = lambda: [key for key, _ in tree_flatten(model.parameters())]
+    stock = keys()
+    inference.serve_inference_only(model)
+    try:
+        for _ in range(2):
+            with inference.inference_scopes(model, ("speculative",)):
+                assert isinstance(model.lm_head, inference._TargetHeadFP32)
+            assert model.lm_head is head and keys() == stock   # what a save between generations reads
+        assert vars(model)[inference._RESIDENT_SCOPES].stack is not None   # the other scopes stay kept
+    finally:
+        inference.release_inference_only(model)
+
 def test_lane_qmm_covers_affine_2_to_8_bit_weights_on_apple_gpus(monkeypatch):
     from unsloth_zoo.mlx import matmul, nax
 
