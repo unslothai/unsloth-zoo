@@ -140,6 +140,29 @@ def _pop_gpu_loader_kwargs(kwargs):
         kwargs.pop("rope_scaling")
 
 
+def _complete_rope_override(kwargs, model_name, token, revision, trust_remote_code, **probe_kwargs):
+    """transformers 5 replaces all of rope_parameters, rope_theta included, with a rope_scaling / rope_parameters
+    override, and reads its type from `rope_type`. As on GPU, keep the checkpoint's base and take `type` as `rope_type`."""
+    for key in ("rope_scaling", "rope_parameters"):
+        override = kwargs.get(key)
+        if not isinstance(override, dict):
+            continue
+        override = dict(override)
+        if "rope_type" not in override and "type" in override:
+            override["rope_type"] = override["type"]
+        if "rope_theta" not in override:
+            try:
+                from transformers import AutoConfig
+                config = AutoConfig.from_pretrained(model_name, token = token, revision = revision,
+                                                    trust_remote_code = trust_remote_code, **probe_kwargs)
+                current = getattr(config, "rope_parameters", None)
+                if isinstance(current, dict) and current.get("rope_theta") is not None:
+                    override["rope_theta"] = current["rope_theta"]
+            except Exception:
+                pass
+        kwargs[key] = override
+
+
 # fp32 weights + fp32 grads + AdamW's two fp32 states, per parameter.
 _FP32_MASTER_BYTES_PER_PARAM = 16
 
@@ -1282,6 +1305,7 @@ class FastCPUModel:
             _print(f"{adapter_name} is a LoRA adapter; loading its base {model_name} first.")
         # The config the model load reads: an explicit config= decides, else the checkpoint's (in its subfolder).
         probe_kwargs = dict(hub_kwargs, **({"subfolder": kwargs["subfolder"]} if kwargs.get("subfolder") else {}))
+        _complete_rope_override(kwargs, model_name, token, revision, trust_remote_code, **probe_kwargs)
         if use_4bit:
             # A checkpoint quantized with another method (fp8, compressed-tensors, mxfp4) keeps its own config, as
             # on GPU: transformers refuses a BitsAndBytesConfig on top of it.
