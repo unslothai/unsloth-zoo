@@ -290,6 +290,55 @@ def torchrun_ranks_agree(local_ok):
     return _all_reduce_int(1 if local_ok else 0, dist.ReduceOp.MIN) == 1
 pass
 
+def _all_gather_ints(values, group = None):
+    """Every rank's list of ints over `group` (default: the job's group), on a backend that takes them."""
+    import torch.distributed as dist
+    tensor = torch.tensor([int(v) for v in values], dtype = torch.int64)
+    if not _group_takes_cpu_tensors(group):
+        cpu_group = _cpu_reduce_group(group)
+        if cpu_group is not None:
+            group = cpu_group
+        else:
+            tensor = tensor.to(get_target_device())
+    gathered = [torch.empty_like(tensor) for _ in range(dist.get_world_size(group))]
+    dist.all_gather(gathered, tensor, group = group)
+    return [[int(x) for x in row.tolist()] for row in gathered]
+pass
+
+def _vllm_tp_engine_min(launch_info, tp, advisory, explicit = ()):
+    """Element-wise MIN of `advisory` ints over the ranks of this rank's external_launcher TP engine.
+
+    vLLM's external_launcher runs one engine per rank and the tp ranks of one engine must
+    schedule the same batches: max_num_seqs, max_num_batched_tokens, max_model_len and the
+    CUDA graph sizes all feed the scheduler and the padded forward shapes. vLLM only reduces
+    the profiled KV bytes (determine_available_memory), so a rank with less free VRAM would
+    otherwise pick a smaller tuple than its peers. TP groups are consecutive world ranks,
+    rank // tp, as in vLLM's initialize_model_parallel and the shared seed. `explicit` user
+    values must already agree. One small all_gather on the job's group, every rank."""
+    advisory = [int(v) for v in advisory]
+    tp = int(tp or 1)
+    if launch_info is None or tp <= 1:
+        return advisory
+    import torch.distributed as dist
+    _init_torchrun_process_group(launch_info)
+    world = dist.get_world_size()
+    if world % tp != 0:
+        # _setup_vllm_external_launcher raises the same error on every rank.
+        return advisory
+    explicit = [int(v) for v in explicit]
+    rows = _all_gather_ints(advisory + explicit)
+    start = (dist.get_rank() // tp) * tp
+    rows = rows[start : start + tp]
+    n = len(advisory)
+    if any(row[n:] != explicit for row in rows):
+        raise ValueError(
+            f"Unsloth: the {tp} ranks {start}..{start + tp - 1} of one tensor parallel vLLM engine got different "
+            f"max_seq_length / max_num_seqs / max_num_batched_tokens ({[row[n:] for row in rows]}); "
+            "pass the same values on every rank."
+        )
+    return [min(row[i] for row in rows) for i in range(n)]
+pass
+
 # Times vLLM's external_launcher executor finished its cross-rank MIN of free memory.
 _EXTERNAL_LAUNCHER_MEMORY_REDUCES = 0
 
@@ -4929,6 +4978,22 @@ def approximate_vllm_memory_usage(
 pass
 
 
+def _vllm_scheduler_table(memory_left_for_kv_cache_gb):
+    """(max_num_batched_tokens, max_num_seqs) for the estimated KV cache GB (see the benchmarks in load_vllm)."""
+    gb = memory_left_for_kv_cache_gb
+    if   gb <=  2: return 2048, 8   # - 8
+    elif gb <=  4: return 2048, 16  # - 16
+    elif gb <=  8: return 4096, 32  # - 16
+    elif gb <= 12: return 4096, 48  # - 16
+    elif gb <= 16: return 6144, 64  # Default
+    elif gb <= 24: return 6144, 80  # + 16
+    elif gb <= 40: return 8192, 96  # + 16
+    elif gb <= 48: return 8192, 112 # + 16
+    elif gb <= 80: return 8192, 128 # + 16
+    elif gb >  80: return 8192, 256 # + 16
+    return None
+pass
+
 def _fit_max_seq_length_to_kv_cache(max_seq_length, kv_cache_tokens):
     # Report the requested length, not the clamped one: printing 256 twice hid why prompts failed (#2666).
     requested = max_seq_length
@@ -7858,6 +7923,20 @@ def load_vllm(
         expert_parallel_size = expert_parallel_size,
         moe_lora_layout = _vllm_moe_lora_layout(config) if enable_lora else None,
     )
+    # One external_launcher TP engine schedules on every rank: size it from the rank with the least free VRAM.
+    # Each rank keeps its own gpu_memory_utilization; vLLM's profile still sizes the real KV cache.
+    _tp_launch_info = None if (return_args or use_async) else _torchrun_launch_info()
+    _tp_total_memory = None
+    if _tp_launch_info is not None and int(tensor_parallel_size or 1) > 1:
+        _tp_total_memory = int(get_mem_info()[1])
+        max_num_batched_tokens, approx_max_num_seqs, _kv_left_bytes, _tp_total_memory = _vllm_tp_engine_min(
+            _tp_launch_info, tensor_parallel_size,
+            (max_num_batched_tokens, approx_max_num_seqs,
+             int(memory_left_for_kv_cache_gb * 1024 ** 3), _tp_total_memory),
+            explicit = (-1 if max_seq_length is None else max_seq_length, -1 if max_num_seqs is None else max_num_seqs,
+                        -1 if requested_max_num_batched_tokens is None else requested_max_num_batched_tokens),
+        )
+        memory_left_for_kv_cache_gb = _kv_left_bytes / 1024 / 1024 / 1024
 
     if draft_gb > 0:
         print(
@@ -7919,6 +7998,7 @@ def load_vllm(
             dtype = torch.float16
 
     free_memory, total_memory = get_mem_info()
+    if _tp_total_memory is not None: total_memory = _tp_total_memory
 
     total_memory_gb = round(total_memory / 1024 / 1024 / 1024, 2)
 
@@ -8085,16 +8165,8 @@ def load_vllm(
         kv_max_num_seqs = approx_max_num_seqs
         approx_max_num_seqs = max_num_seqs # vLLM default is 256
         max_num_batched_tokens = 2048 # vLLM default
-        if   memory_left_for_kv_cache_gb <=  2: max_num_batched_tokens, approx_max_num_seqs = 2048, 8   # - 8
-        elif memory_left_for_kv_cache_gb <=  4: max_num_batched_tokens, approx_max_num_seqs = 2048, 16  # - 16
-        elif memory_left_for_kv_cache_gb <=  8: max_num_batched_tokens, approx_max_num_seqs = 4096, 32  # - 16
-        elif memory_left_for_kv_cache_gb <= 12: max_num_batched_tokens, approx_max_num_seqs = 4096, 48  # - 16
-        elif memory_left_for_kv_cache_gb <= 16: max_num_batched_tokens, approx_max_num_seqs = 6144, 64  # Default
-        elif memory_left_for_kv_cache_gb <= 24: max_num_batched_tokens, approx_max_num_seqs = 6144, 80  # + 16
-        elif memory_left_for_kv_cache_gb <= 40: max_num_batched_tokens, approx_max_num_seqs = 8192, 96  # + 16
-        elif memory_left_for_kv_cache_gb <= 48: max_num_batched_tokens, approx_max_num_seqs = 8192, 112 # + 16
-        elif memory_left_for_kv_cache_gb <= 80: max_num_batched_tokens, approx_max_num_seqs = 8192, 128 # + 16
-        elif memory_left_for_kv_cache_gb >  80: max_num_batched_tokens, approx_max_num_seqs = 8192, 256 # + 16
+        _table_tuple = _vllm_scheduler_table(memory_left_for_kv_cache_gb)
+        if _table_tuple is not None: max_num_batched_tokens, approx_max_num_seqs = _table_tuple
 
         # 256 is the signature default, so only another value is an explicit request (as for vision).
         explicit_max_num_seqs = max_num_seqs not in (None, 256)
@@ -8839,6 +8911,13 @@ def load_vllm(
                 finally:
                     if agree:
                         _external_launcher_retry_agreed(retrying, error)
+                        # Ranks of one TP engine can take different retry branches (race vs shrink): rejoin on one tuple.
+                        if retrying and "max_num_seqs" in engine_args and int(tensor_parallel_size or 1) > 1:
+                            approx_max_num_seqs, max_num_batched_tokens = _vllm_tp_engine_min(
+                                torchrun_info, tensor_parallel_size, (approx_max_num_seqs, max_num_batched_tokens),
+                            )
+                            engine_args["max_num_seqs"] = approx_max_num_seqs
+                            engine_args["max_num_batched_tokens"] = max_num_batched_tokens
             finally:
                 # Every failed exit drops the engine's registry roots; its frames were cleared above.
                 if not loaded: _release_failed_vllm_engine(registries_before)
