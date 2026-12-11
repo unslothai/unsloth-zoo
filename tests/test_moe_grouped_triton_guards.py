@@ -320,9 +320,12 @@ def _reference(inputs, weight, offsets):
 
 def _small(make, rows = 6, ends = (2, 4), D = 16, seed = 0):
     gen = torch.Generator().manual_seed(seed)
-    x = make(rows, D); x.copy_(torch.randint(-2, 3, (rows, D), generator = gen))
-    w = make(len(ends), D, D); w.copy_(torch.randint(-2, 3, w.shape, generator = gen))
-    offsets = make(len(ends), dtype = torch.int32); offsets.copy_(torch.tensor(ends, dtype = torch.int32))
+    x = make(rows, D)
+    x.copy_(torch.randint(-2, 3, (rows, D), generator = gen))
+    w = make(len(ends), D, D)
+    w.copy_(torch.randint(-2, 3, w.shape, generator = gen))
+    offsets = make(len(ends), dtype = torch.int32)
+    offsets.copy_(torch.tensor(ends, dtype = torch.int32))
     return x, w, offsets
 
 
@@ -425,11 +428,14 @@ def test_fold_backward_overflows_only_where_the_separated_path_does(monkeypatch,
     monkeypatch.setattr(LF, "_rank_mm", lambda a, b, offsets: _fp16_mm(a, b[0]))
     monkeypatch.setattr(LF, "_wgrad", lambda a, b, offsets: _fp16_mm(a.T, b)[None])
     D, r = 16, 16
-    x0 = torch.zeros(2, D, dtype = torch.float16); x0[0, 0] = x00
+    x0 = torch.zeros(2, D, dtype = torch.float16)
+    x0[0, 0] = x00
     w = torch.zeros(1, D, D, dtype = torch.float16)
     a0 = torch.eye(D, r, dtype = torch.float16)[None]
-    b0 = torch.zeros(1, r, D, dtype = torch.float16); b0[0, 0, 0] = b00
-    g = torch.zeros(2, D, dtype = torch.float16); g[0, 0] = dy
+    b0 = torch.zeros(1, r, D, dtype = torch.float16)
+    b0[0, 0, 0] = b00
+    g = torch.zeros(2, D, dtype = torch.float16)
+    g[0, 0] = dy
 
     x, a, b = (t.clone().requires_grad_(True) for t in (x0, a0, b0))
     LF._GroupedLoraFold.apply(x, a, b, torch.tensor([2], dtype = torch.int32), s, lambda: w, False, None).backward(g)
@@ -523,9 +529,110 @@ def test_gpt_oss_grouped_qlora_fold_scale_gate(scale):
     assert GQ.FOLD_STATS == before
 
 
+def test_gpt_oss_fp16_grouped_qlora_never_folds():
+    # The model's fp16 entry: grouped_qlora_forward dispatches "fp16" to _grouped_qlora_forward_fp16, whose LoRA goes
+    # through _lora_add_fp16 (fp32 second GEMM and scale), never the fold.
+    from unsloth_zoo.temporary_patches import gpt_oss_grouped_qlora as GQ
+    names = GQ._grouped_qlora_forward_fp16.__code__.co_names
+    assert "_lora_add_fp16" in names and "_folded" not in names and "lora_fold_base_mm" not in names
+    assert "_grouped_qlora_forward_fp16" in GQ.grouped_qlora_forward.__wrapped__.__code__.co_names \
+        if hasattr(GQ.grouped_qlora_forward, "__wrapped__") else True
+
+
 @pytest.mark.parametrize("scale, dtype", [(0.5, torch.float16), (-0.25, torch.float16)])
-def test_gpt_oss_grouped_qlora_fold_keeps_fp16_subunit_scale_separated(scale, dtype):
+def test_gpt_oss_grouped_qlora_fold_helper_keeps_fp16_subunit_scale_separated(scale, dtype):
+    # The helper's own gate (the model never calls it in fp16; see the test above).
     from unsloth_zoo.temporary_patches import gpt_oss_grouped_qlora as GQ
     before = dict(GQ.FOLD_STATS)
     assert GQ._folded(None, None, None, (None, scale), None, False, dtype) is None
     assert GQ.FOLD_STATS == before
+
+
+def test_fold_op_body_above_the_cutoff_zeroes_rows_the_rank_kernel_left_unwritten(no_native, monkeypatch):
+    # The rank kernel stores only routed rows of a torch.empty output; the tail must not reach the result.
+    make, calls = no_native
+
+    def unwritten_tail(inputs, weight, offsets):
+        calls.append("triton")
+        out = _reference(inputs, weight, offsets)
+        out[int(offsets[-1]):] = 123
+        return out
+
+    monkeypatch.setattr(MU, "_grouped_mm_triton_impl", unwritten_tail)
+    x, w, offsets = _problem(make, 4097)
+    offsets[-1] -= 3
+    lora_in, lora_w = make(x.shape[0], R), make(E, R, N)
+    out = LF._fold_mm_impl(x, w, offsets, lora_in, lora_w, 2.0)
+    assert calls == ["triton"]
+    assert (out[int(offsets[-1]):] == 0).all()
+
+
+def _nonfinite_problem():
+    x = torch.ones(4, 3, dtype = torch.float64)
+    w = torch.ones(2, 3, 2, dtype = torch.float64)
+    w[1, 0, 0] = float("inf")
+    return x, w, torch.tensor([2, 4], dtype = torch.int32)
+
+
+def test_traced_grouped_mm_keeps_another_experts_nonfinite_weight_out_of_the_gradients():
+    x, w, offsets = _nonfinite_problem()
+    x.requires_grad_(True)
+    w.requires_grad_(True)
+    out = MU._grouped_mm_traced(x, w, offsets)
+    g = torch.ones_like(out)
+    g[2:] = 0   # expert 1's rows carry no gradient: its inf must not reach expert 0
+    out.backward(g)
+    assert torch.isfinite(w.grad[0]).all() and torch.isfinite(x.grad[:2]).all()
+    torch.testing.assert_close(w.grad[0], x[:2].detach().T @ g[:2])
+
+
+def test_traced_wgrad_keeps_another_experts_nonfinite_grad_out():
+    x = torch.ones(5, 2)
+    g = torch.ones(5, 3)
+    g[3:] = float("inf")   # expert 2's rows
+    offsets = torch.tensor([3, 3, 5], dtype = torch.int32)   # expert 1 is empty
+    dw = MU._grouped_wgrad_traced(x, g, offsets)
+    torch.testing.assert_close(dw[0], x[:3].T @ g[:3])
+    assert (dw[1] == 0).all()
+
+
+def test_traced_wgrad_keeps_the_eager_loops_dtype_under_autocast():
+    x, g = torch.randn(4, 2), torch.randn(4, 3)
+    offsets = torch.tensor([2, 4], dtype = torch.int32)
+    with torch.autocast("cpu", dtype = torch.bfloat16):
+        assert MU._grouped_wgrad_traced(x, g, offsets).dtype == torch.float32
+
+
+def test_captured_wgrad_keeps_the_kernel_past_its_own_dw_limit(sim, monkeypatch):
+    # The op body's capture check skips the outer cutoff; the inner dW limit (A100 dw_few: 128 rows/expert) must not
+    # send the capture to the eager dW either.
+    make, calls = sim
+    monkeypatch.setattr(MU, "_cuda_capturing", lambda device: True)
+    monkeypatch.setattr(MG, "generic_grouped_wgrad", lambda *a: calls.append("triton") or torch.zeros(E, K, N))
+    monkeypatch.setattr(MU, "_grouped_mm_fp16_wgrad_eager", lambda *a: calls.append("eager") or torch.zeros(E, K, N))
+    x, _, offsets = _problem(make, 200)
+    torch.ops.unsloth_zoo.grouped_mm_triton_wgrad(x, make(x.shape[0], N), offsets)
+    assert calls == ["triton"]
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_grad_enabled_export_replays_new_offsets_without_grouped_mm(monkeypatch, strict):
+    if not hasattr(torch, "export") or getattr(torch.compiler, "is_exporting", None) is None:
+        pytest.skip("needs torch.export and torch.compiler.is_exporting")
+    monkeypatch.setattr(MU, "_grouped_mm_supported_on", lambda device: False)
+    gen = torch.Generator().manual_seed(0)
+
+    class Experts(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.randint(-2, 3, (2, 8, 4), generator = gen).float())
+
+        def forward(self, x, offsets):
+            return MU._grouped_mm_with_backward_fix(x, self.weight, offsets)
+
+    x = torch.randint(-2, 3, (6, 8), generator = gen).float()
+    module = Experts()
+    exported = torch.export.export(module, (x, torch.tensor([2, 4], dtype = torch.int32)), strict = strict)
+    rerouted = torch.tensor([1, 4], dtype = torch.int32)
+    with torch.no_grad():
+        torch.testing.assert_close(exported.module()(x, rerouted), _reference(x, module.weight.detach(), rerouted))
