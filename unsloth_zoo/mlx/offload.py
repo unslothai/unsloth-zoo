@@ -24,6 +24,7 @@ import ctypes
 import glob
 import inspect
 import json
+import logging
 import math
 import mmap
 import os
@@ -31,11 +32,14 @@ import re
 import struct
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, wait
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "CheckpointTensors",
@@ -78,19 +82,86 @@ def _staged_ids(x):
     return ids
 
 
+# A GPU idling through every verify round's staged read makes Apple's power controller drop its clock after some
+# seconds (M3 Max: 1372 to ~500 MHz), so one GPU thread spins until the read ends. A running kernel sees a CPU store
+# only behind a system-scope fence, which Metal's public headers leave out.
+_AWAKE_HEADER = """
+#pragma METAL internals : enable
+constexpr constant metal::thread_scope unsloth_system_scope = static_cast<metal::thread_scope>(3);
+"""
+_AWAKE_SOURCE = """
+    volatile coherent(system) device const uint* released = (volatile coherent(system) device const uint*)(&flag[0]);
+    uint loads = 0;
+    for (; loads < LOADS; ++loads) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, unsloth_system_scope);
+        if (released[0] != 0u) break;
+    }
+    out[0] = loads;
+"""
+_AWAKE_LOADS = 40000
+_AWAKE_MISSES = 3
+_AWAKE_SHORT = 0.005
+_AWAKE_OFF = []
+_AWAKE = threading.local()
+
+
+def _awake_kernel():
+    if not hasattr(_awake_kernel, "kernel"):
+        _awake_kernel.kernel = mx.fast.metal_kernel(
+            name = "unsloth_ple_awake", input_names = ["flag"], output_names = ["out"], source = _AWAKE_SOURCE,
+            header = _AWAKE_HEADER)
+    return _awake_kernel.kernel
+
+
+def _awake():
+    if _AWAKE_OFF or not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        return None
+    state = _AWAKE.__dict__
+    ring = state.setdefault("ring", [])
+    if len(ring) < 4:
+        flag = mx.zeros((64,), dtype = mx.uint32)  # too small an input would bind as a constant
+        mx.eval(flag)
+        ring.insert(0, [flag, np.asarray(flag), None, 0.0])
+    slot = ring.pop(0)
+    ring.append(slot)
+    try:
+        if slot[2] is not None:
+            # Waiting for the slot's last spin before resetting its flag, which that spin would read as unreleased.
+            missed = int(np.asarray(slot[2])[0]) >= _AWAKE_LOADS and slot[3] < _AWAKE_SHORT
+            state["misses"] = state.get("misses", 0) + 1 if missed else 0
+            if state["misses"] >= _AWAKE_MISSES:
+                raise RuntimeError("spins miss their release")
+        slot[1][0], slot[3] = 0, _AWAKE_SHORT
+        slot[2] = _awake_kernel()(inputs = [slot[0]], template = [("LOADS", _AWAKE_LOADS)], grid = (1, 1, 1),
+                                  threadgroup = (1, 1, 1), output_shapes = [(1,)], output_dtypes = [mx.uint32])[0]
+        mx.async_eval(slot[2])
+    except (RuntimeError, ValueError) as error:
+        _AWAKE_OFF.append(True)
+        logger.warning("the GPU idles through staged PLE reads from now on: %s", error)
+        return None
+    return slot
+
+
 def read_staged():
     """Fill staged rows, submit what it held; call before host reads, as rows may be unfilled."""
     fills = getattr(STAGED_FILLS, "fills", None)
     if not fills:
         return
     held, STAGED_FILLS.fills, STAGED_FILLS.held = getattr(STAGED_FILLS, "held", None), None, None
+    start, spin = time.perf_counter(), None
     try:
+        # A plain step's read already runs beside the step before it.
+        spin = None if getattr(STAGED_FILLS, "plain_step", True) else _awake()
         for fill in fills:
             fill()
     except BaseException:
         for fill in fills:
             fill.abandon()
         raise
+    finally:
+        if spin is not None:
+            spin[1][0] = 1
+            spin[3] = time.perf_counter() - start
     # Start PLE while the host encodes the held layers that consume it.
     if held:
         ready = []

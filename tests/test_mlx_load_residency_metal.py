@@ -2,6 +2,7 @@
 """Load residency: finished loads own their weights; offloaded PLE rows and experts stay bit-exact."""
 
 import concurrent.futures
+import contextlib
 import copy
 import gc
 import inspect
@@ -11,6 +12,7 @@ import os
 import re
 import sys
 import threading
+import time
 import warnings
 import weakref
 
@@ -610,6 +612,45 @@ def test_staged_rows_read_before_are_read_on_the_filling_thread(tmp_path, monkey
     cap = zoo_offload._STAGED_ROWS
     assert table._staged(mx.zeros((1, cap + 1), mx.int32)) is None
     table._staged(mx.zeros((1, cap), mx.int32))[1].abandon()
+
+
+def test_staged_verify_reads_keep_the_gpu_spinning_until_released(monkeypatch):
+    if "Paravirtual" in mx.device_info().get("device_name", ""):
+        pytest.skip("a paravirtual GPU does not see the host's release before the spin's bound")
+    monkeypatch.setattr(zoo_offload, "_AWAKE_OFF", [])
+    monkeypatch.setattr(zoo_offload, "_AWAKE", threading.local())
+    held, outs, short, stall = mx.ones((4,)) * 3, [], (lambda: time.sleep(0.003)), (lambda: time.sleep(0.1))
+    reads = [short] * 6 + [lambda: (short(), 1 / 0), lambda: None, stall, lambda: (stall(), 1 / 0)] + [short] * 4
+    for plain_step, fill in [(True, short)] + [(False, read) for read in reads]:
+        fill.abandon = lambda: None
+        zoo_offload.STAGED_FILLS.fills, zoo_offload.STAGED_FILLS.held, zoo_offload.STAGED_FILLS.plain_step = [fill], [(held,)], plain_step
+        with contextlib.suppress(ZeroDivisionError):
+            zoo_offload.read_staged()
+        del zoo_offload.STAGED_FILLS.plain_step
+        ring = getattr(zoo_offload._AWAKE, "ring", [])
+        outs.append(ring[-1][2] if ring else None)
+    zoo_offload.STAGED_FILLS.fills = zoo_offload.STAGED_FILLS.held = None
+    loads = [int(np.asarray(out)[0]) for out in outs[1:]]
+    assert outs[0] is None and len(outs) == 15 and all(0 < n < zoo_offload._AWAKE_LOADS for n in loads[:7]) and loads[7] < min(loads[:7])
+    assert loads[8:10] == [zoo_offload._AWAKE_LOADS] * 2  # stalled reads: each spin ends at its bound
+
+
+def test_staged_spins_skip_plain_steps_and_turn_off_after_repeated_bound_hits(monkeypatch):
+    monkeypatch.setattr(zoo_offload, "_AWAKE_OFF", [])
+    monkeypatch.setattr(zoo_offload, "_AWAKE", threading.local())
+    held, stall = mx.ones((4,)) * 3, (lambda: time.sleep(0.02))
+    stall.abandon = lambda: None
+    for plain_step in (True, False, False, False, False):  # fills the spin ring, so ring[0] is checked next
+        zoo_offload.STAGED_FILLS.fills, zoo_offload.STAGED_FILLS.held, zoo_offload.STAGED_FILLS.plain_step = [stall], [(held,)], plain_step
+        zoo_offload.read_staged()
+        del zoo_offload.STAGED_FILLS.plain_step
+        assert bool(getattr(zoo_offload._AWAKE, "ring", None)) != plain_step  # a plain step doesn't spin
+    zoo_offload.STAGED_FILLS.fills = zoo_offload.STAGED_FILLS.held = None
+    for strike in range(zoo_offload._AWAKE_MISSES):
+        slot = zoo_offload._AWAKE.ring[0]
+        slot[2], slot[3] = mx.array([zoo_offload._AWAKE_LOADS], dtype = mx.uint32), 0.0
+        assert (zoo_offload._awake() is None) == (strike == zoo_offload._AWAKE_MISSES - 1)  # unreleased: ends at its bound
+    assert zoo_offload._AWAKE_OFF and zoo_offload._awake() is None
 
 
 def test_offloaded_quantized_tables_warm_their_scale_planes(tmp_path, monkeypatch):

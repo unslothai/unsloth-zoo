@@ -3024,13 +3024,15 @@ def test_qwen4_decode_steps_read_disk_ple_rows_after_the_forward_bit_for_bit(qwe
         read.abandon = fill.abandon
         return rows, read
     monkeypatch.setattr(offload.DiskEmbedding, "_staged", tracked_stage)
-    submits, submit = [], mx.async_eval
+    submits, submit, spins = [], mx.async_eval, []  # the awake spin reads no rows and starts before them
 
     def is_ids(arrays):
         return len(arrays) == 1 and isinstance(arrays[0], mx.array) and arrays[0].dtype == mx.int64 and arrays[0].ndim == 1
 
     def submitted(*arrays):
-        if not is_ids(arrays):
+        if len(arrays) == 1 and any(arrays[0] is slot[2] for slot in getattr(offload._AWAKE, "ring", ())):
+            spins.append(arrays)
+        elif not is_ids(arrays):
             assert not pending, "layer submitted before its staged rows were read"
         submits.append(arrays)
         return submit(*arrays)
@@ -3059,7 +3061,7 @@ def test_qwen4_decode_steps_read_disk_ple_rows_after_the_forward_bit_for_bit(qwe
             monkeypatch.setattr(inference, "_STAGED_ROWS_OFF", [])
             assert _same(native, decoded())
             assert (experts or bool(early) == bool(staged)) and all(any(len(a) == 1 and a[0] is r for a in submits) for r in early)
-            roots = [arrays for arrays in submits if not is_ids(arrays) and not any(len(arrays) == 1 and arrays[0] is r for r in early)]
+            roots = [arrays for arrays in submits if not (is_ids(arrays) or any(arrays is s for s in spins) or any(len(arrays) == 1 and arrays[0] is r for r in early))]
             ids_submitted = [arrays[0] for arrays in submits if is_ids(arrays)]
             # One ID submission per staged lookup; every layer root follows its row read, in native order.
             assert len(staged) >= 4 and not pending   # a speculative call's decode steps stage as plain ones do
