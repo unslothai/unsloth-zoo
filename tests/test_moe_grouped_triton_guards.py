@@ -548,9 +548,18 @@ def test_gpt_oss_grouped_qlora_fold_helper_keeps_fp16_subunit_scale_separated(sc
     assert GQ.FOLD_STATS == before
 
 
-def test_fold_op_body_above_the_cutoff_zeroes_rows_the_rank_kernel_left_unwritten(no_native, monkeypatch):
-    # The rank kernel stores only routed rows of a torch.empty output; the tail must not reach the result.
+@pytest.mark.parametrize("base_tail", ["loop_zeros", "unwritten"])
+def test_fold_op_body_above_the_cutoff_zeroes_rows_the_rank_kernel_left_unwritten(no_native, monkeypatch, base_tail):
+    # The rank kernel stores only routed rows of a torch.empty output, and torch._grouped_mm (the base GEMM where it
+    # exists) leaves the same rows unwritten: neither tail may reach the result.
     make, calls = no_native
+    if base_tail == "unwritten":
+        def native_like(inputs, weight, offsets):
+            out = _reference(inputs, weight, offsets)
+            out[int(offsets[-1]):] = float("nan")
+            return out
+
+        monkeypatch.setattr(MU, "_grouped_mm_eager", native_like)
 
     def unwritten_tail(inputs, weight, offsets):
         calls.append("triton")
