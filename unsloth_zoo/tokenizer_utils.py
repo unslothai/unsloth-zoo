@@ -19,12 +19,15 @@ try:
 except ImportError:
     # MLX is torch-free: keep torch optional so patch_tokenizer and get_chat_template work there.
     torch = None
+import base64
 import copy
 import contextlib
 import copyreg
 import functools
 import gc
 import inspect
+import io
+import os
 import numpy as np
 import itertools
 import datasets
@@ -997,12 +1000,48 @@ def _patched_processor_deepcopy(self, memo):
 pass
 
 
+_IMAGE_FILE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".avif", ".heic")
+
+
+def _is_plain_text(value):
+    """True for a string (or list of strings) transformers' image loader refuses: not a URL, a file, a data URI
+    or base64 image bytes. A list is judged by its first string, the one the loader reads first."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    if isinstance(value, (list, tuple)):
+        if len(value) == 0 or not all(isinstance(item, str) for item in value):
+            return False
+        value = value[0]
+    elif not isinstance(value, str):
+        return False
+    if value.startswith(("http://", "https://", "data:image/")):
+        return False
+    # A mistyped image path keeps the loader's error.
+    name = value.strip()
+    if name.lower().endswith(_IMAGE_FILE_SUFFIXES) and not any(c.isspace() for c in name):
+        return False
+    try:
+        if os.path.isfile(value):
+            return False
+    except (OSError, ValueError):
+        pass
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(base64.decodebytes(value.encode()))):
+            return False
+    except Exception:
+        return True
+
+
 def patch_processor_call(processor):
     """
     Patch processor's __call__ to auto-apply the chat template when text is in
     conversation format. VLM processors (e.g. Qwen3VL) expect a string; passing
     a list of dicts otherwise raises
     `AttributeError: 'dict' object has no attribute 'replace'`.
+
+    Also lets the tokenizer call `tokenizer([prompt], return_tensors = "pt")` work on
+    images-first processors (Gemma 4, Qwen3.5), where the prompt lands in `images` and
+    raises `ValueError: Incorrect image source`.
     """
     # All Unsloth Zoo code licensed under LGPLv3
     if not hasattr(processor, "apply_chat_template"):
@@ -1022,11 +1061,33 @@ def patch_processor_call(processor):
          if p.name == "text" and p.kind is p.POSITIONAL_OR_KEYWORD),
         None,
     )
+    images_index = next(
+        (i for i, p in enumerate(parameters)
+         if p.name == "images" and p.kind is p.POSITIONAL_OR_KEYWORD),
+        None,
+    )
+    images_first = (
+        text_index is not None and images_index is not None and images_index < text_index
+    )
 
     def patched_call(self, *args, **kwargs):
         args = list(args)
         text_in_args = text_index is not None and text_index < len(args)
         text = args[text_index] if text_in_args else kwargs.get("text")
+        if (
+            text is None
+            and images_first
+            and images_index < len(args)
+            # Only tensor calls: as lists a processor differs from a tokenizer ([[ids]] for one string, Gemma 4 pads).
+            and kwargs.get("return_tensors") is not None
+            and _is_plain_text(args[images_index])
+        ):
+            # tokenizer([prompt], return_tensors = "pt"): text that cannot be an image, with no text given.
+            text, args[images_index] = args[images_index], None
+            if text_in_args:
+                args[text_index] = text
+            else:
+                kwargs["text"] = text
         if text is not None and _is_conversation_format(text):
             add_generation_prompt = kwargs.pop("add_generation_prompt", True)
             text = self.apply_chat_template(
