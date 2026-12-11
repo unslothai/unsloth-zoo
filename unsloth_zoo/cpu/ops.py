@@ -625,8 +625,8 @@ def cpu_chunked_log_probs(hidden, weight, bias, targets, temperature, chunk_size
 
 _TRL_LOGPROB_ARGS = ("hidden", "weight", "bias", "targets", "temperature", "chunk_size",
                      "final_logit_softcapping", "logit_scale", "outputs")
-# Appended args -> extra outputs (TRL 1.17).
-_TRL_LOGPROB_EXTRA_ARGS = {"support_ids": 0, "score_ids": 1}
+# Appended args -> extra outputs (TRL 1.17; vocab_size, the scored head rows of a padded head, adds none).
+_TRL_LOGPROB_EXTRA_ARGS = {"support_ids": 0, "score_ids": 1, "vocab_size": 0}
 
 
 def _trl_logprob_contract(kernel):
@@ -682,6 +682,8 @@ def patch_trl_fused_lm_head():
     if getattr(kernel, "_unsloth_cpu_dispatch", False):
         return True
     names, n_outputs, known = _trl_logprob_contract(kernel)
+    # No kernel to read: bind trailing positionals by TRL's known order, so a vocab_size bound is never dropped.
+    bind_names = names[1:] if kernel is not None else (_TRL_LOGPROB_ARGS + tuple(_TRL_LOGPROB_EXTRA_ARGS))[1:]
 
     class _DeviceDispatch:
         _unsloth_cpu_dispatch = True
@@ -691,12 +693,20 @@ def patch_trl_fused_lm_head():
         def apply(hidden, *args, **kwargs):
             if kernel is not None and (hidden.device.type in ("cuda", "xpu") or not known):
                 return kernel.apply(hidden, *args, **kwargs)
-            bound = dict(zip(names[1:], args))
+            bound = dict(zip(bind_names, args))
             bound.update(kwargs)
             if kernel is not None and any(bound.get(name) is not None for name in _TRL_LOGPROB_EXTRA_ARGS):
                 return kernel.apply(hidden, *args, **kwargs)
-            result = cpu_chunked_log_probs(hidden, *args[:len(_TRL_LOGPROB_ARGS) - 1],
-                                           **{k: v for k, v in kwargs.items() if k in _TRL_LOGPROB_ARGS})
+            call_args = args[:len(_TRL_LOGPROB_ARGS) - 1]
+            call_kwargs = {k: v for k, v in kwargs.items() if k in _TRL_LOGPROB_ARGS}
+            vocab_size = bound.get("vocab_size")
+            if vocab_size is not None:
+                # No TRL kernel to take the bound: score only the first vocab_size head rows (exact, gradient included).
+                weight, bias = bound["weight"], bound.get("bias")
+                bound_args = {"weight": weight[:vocab_size], "bias": bias[:vocab_size] if bias is not None else None}
+                call_args = tuple(bound_args.get(name, value) for name, value in zip(bind_names, call_args))
+                call_kwargs = {k: bound_args.get(k, v) for k, v in call_kwargs.items()}
+            result = cpu_chunked_log_probs(hidden, *call_args, **call_kwargs)
             if isinstance(result, tuple) and len(result) < n_outputs:
                 result = result + (None,) * (n_outputs - len(result))
             return result
