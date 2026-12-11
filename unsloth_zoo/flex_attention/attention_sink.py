@@ -163,6 +163,16 @@ def is_flex_attention_decoding(self_attn, query):
 pass
 
 
+def _check_mask_copy_outside_capture(attention_mask, device):
+    # A copy from host memory cannot be captured (pageable copies are rejected, pinned ones synchronize the capture
+    # stream): fail with the fix rather than a CUDA capture error.
+    if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            f"Unsloth: attention_mask is on {attention_mask.device} but the query is on {device}. A CUDA graph "
+            f"capture cannot copy it; move the mask to {device} before warm-up and capture."
+        )
+
+
 def flex_attention_with_sink(
     self_attn,
     query,
@@ -194,6 +204,8 @@ def flex_attention_with_sink(
             not is_training and (not has_flex_cache or qlen_Q != 1)
         ):
             assert attention_mask.dim() == 2, f"Unsloth: Attention_mask has dim = {attention_mask.dim()}"
+            if attention_mask.device != query.device and not torch.compiler.is_compiling():
+                _check_mask_copy_outside_capture(attention_mask, query.device)
             if is_training and attention_mask.shape[-1] == qlen_KV == qlen_Q:
                 # Training reads the mask itself, not just its first valid index: right padding, gaps and empty rows
                 # are exact, and the mask stays a device input (CUDA graph replay sees a changed mask).
