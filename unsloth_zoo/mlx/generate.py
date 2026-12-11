@@ -4115,6 +4115,24 @@ def _should_clear_mlx_cache() -> bool:
         return True
 
 
+@functools.cache
+def _owed_release_admission(advance):
+    """mlx-vlm's ``BatchGenerator._advance_prompt_batch`` with the buffer-cache release after a prompt's first token
+    left owed (``_unsloth_release_owed``), or None if the source differs."""
+    from .inference import _function_from_ast
+
+    if not isinstance(advance, types.FunctionType) or advance.__closure__:
+        return None
+    try:
+        tree = ast.parse(textwrap.dedent(inspect.getsource(advance))).body[0]
+    except (OSError, TypeError, SyntaxError):
+        return None
+    if tree.decorator_list or [ast.unparse(node) for node in tree.body[-2:]] != ["mx.clear_cache()", "return prompt_responses"]:
+        return None
+    tree.body[-2] = ast.parse("self._unsloth_release_owed = True").body[0]
+    return _function_from_ast(advance, tree)
+
+
 class _VLMCacheMaterializer:
 
     def __init__(self, generator):
@@ -4126,8 +4144,29 @@ class _VLMCacheMaterializer:
             generator._cache_eval_interval = 0
             if "MLX_VLM_BATCH_CACHE_EVAL_INTERVAL" not in os.environ:
                 self.interval = max(self.interval, _VLM_CACHE_EVAL_INTERVAL)
+        advance = _owed_release_admission(getattr(type(generator), "_advance_prompt_batch", None))
+        if advance is not None:
+            generator._advance_prompt_batch = types.MethodType(advance, generator)
 
     def next(self):
+        # A prompt's first token is returned by the step after its admission, so its release waits one more step:
+        # by then that token is out and the release runs while the following decode step is in flight.
+        generator = self.generator
+        if generator.__dict__.pop("_unsloth_release_due", False):
+            self.drain(clear_cache = True)
+        owed = generator.__dict__.pop("_unsloth_release_owed", False)
+        result = self._next()
+        if owed:
+            generator._unsloth_release_due = True
+        return result
+
+    def release_owed(self):
+        """Run a release still owed, for a stream left with no row to step."""
+        state = getattr(self.generator, "__dict__", {})
+        if any([state.pop(name, False) for name in ("_unsloth_release_owed", "_unsloth_release_due")]):
+            self.drain(clear_cache = True)
+
+    def _next(self):
         if not self.interval:
             return _next_vlm_batch(self.generator)
         import mlx.core as mx
@@ -4175,6 +4214,10 @@ class _VLMCacheMaterializer:
             self.pending = []
             if self.interval:
                 self.generator._cache_eval_interval = self.restore
+            if self.generator is not None:
+                # The bound admission refers back to its generator; the releases it owed ran in the drain above.
+                for name in ("_advance_prompt_batch", "_unsloth_release_owed", "_unsloth_release_due"):
+                    self.generator.__dict__.pop(name, None)
             self.generator = None
             self.interval = 0
 
@@ -4608,6 +4651,8 @@ class _VLMBatchSession:
         self.sampler.release(uid)
         if not self._pending:
             self._row_signature = None
+            # A stream held open while idle must not keep the buffers its last admission left to release.
+            self._cache_materializer.release_owed()
 
     def _consume(self, event) -> Iterator[GenerationEvent]:
         tokenizer = self.tokenizer

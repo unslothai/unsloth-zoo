@@ -3090,6 +3090,43 @@ def test_vlm_cache_materialization_preserves_a_disabled_generator():
 
 
 @metal_only
+@pytest.mark.parametrize("max_tokens", [6, 1])
+def test_a_batch_row_releases_the_buffer_cache_after_its_first_token(monkeypatch, max_tokens):
+    from mlx_vlm import load
+    from mlx_vlm.prompt_utils import apply_chat_template
+    from unsloth_zoo.mlx import generate
+    from unsloth_zoo.mlx.generate import BatchStream, GenerationDefaults, GenerationRequest, SamplingParams
+
+    model, processor = load(QWEN_VLM_MODEL)
+    model._is_vlm_model = True
+    prompt, marks, clear = apply_chat_template(processor, model.config, "Name a fruit. " * 40, num_images=0), [], mx.clear_cache
+    monkeypatch.setattr(mx, "clear_cache", lambda: marks.append("clear") or clear())
+    defaults = GenerationDefaults(max_tokens=max_tokens, prefill_step_size=64, sampling=SamplingParams(temperature=0.0))
+
+    def run(deferred):
+        marks.clear()
+        with monkeypatch.context() as patched:
+            deferred or patched.setattr(generate, "_owed_release_admission", lambda _: None)
+            with BatchStream(model, processor, defaults=defaults) as stream:
+                stream.add(GenerationRequest(prompt=prompt))
+                result = None
+                while result is None:
+                    for event in stream.step():
+                        marks.append("token") if event.generated_tokens else None
+                        result = event.result or result
+                generator, end = stream._session.generator, len(marks)
+        first = marks.index("token")
+        return list(result.token_ids), marks[:first].count("clear"), marks[first:end].count("clear"), vars(generator)
+
+    stock, deferred = run(False), run(True)
+    # The same tokens; the release after admission moves past the first token. A reply ending at that token releases
+    # as its row retires, which BatchStream.step runs before returning the event, so it keeps stock's place.
+    moved = int(max_tokens > 1)
+    assert deferred[0] == stock[0] and (deferred[1] + moved, deferred[2] - moved) == stock[1:3]
+    assert not {"_advance_prompt_batch", "_unsloth_release_owed", "_unsloth_release_due"} & set(deferred[3])
+
+
+@metal_only
 def test_vlm_cache_materialization_drains_before_a_failed_step(monkeypatch):
     from unsloth_zoo.mlx.generate import _VLMCacheMaterializer
 
