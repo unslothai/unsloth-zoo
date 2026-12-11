@@ -263,11 +263,8 @@ def test_host_auto_encode_skips_promoted_layers(monkeypatch):
 
 @_gpu
 def test_reversible_promotion_goes_back_to_disk_bitwise(monkeypatch):
-    """Generation borrows spare card memory for disk layers; demote_vram_promotions puts them back on the disk tier
-    (card memory freed, reads back to the unpromoted count), and training stays bitwise equal throughout."""
     base = _stack()
     want = _frozen(base)
-    # Two training runs in a row on one copy: the second starts from the adapters the first trained.
     plain = copy.deepcopy(base)
     ref, _ = _train(plain, _NoSwap())
     ref2, _ = _train(plain, _NoSwap())
@@ -279,7 +276,7 @@ def test_reversible_promotion_goes_back_to_disk_bitwise(monkeypatch):
     assert torch.cuda.memory_allocated() - before >= 3 * per
     got, reads = _train(layers, sw)
     _equal(ref, got)
-    # Training keeps its own state (grads, optimizer): measure what the demotion itself gives back.
+    # Training's results stay allocated: measure only what the demotion itself gives back.
     torch.cuda.synchronize()
     held = torch.cuda.memory_allocated()
     assert sw.demote_vram_promotions() == (3, 3 * per)
@@ -290,7 +287,6 @@ def test_reversible_promotion_goes_back_to_disk_bitwise(monkeypatch):
     assert held - torch.cuda.memory_allocated() >= 3 * per
     got2, reads2 = _train(layers, sw)
     _equal(ref2, got2)
-    # Back on disk: every layer is read again, as an unpromoted swap reads it.
     layers3, sw3 = _disk_swap(base, monkeypatch)
     _, reads3 = _train(layers3, sw3)
     assert reads2[-1] == reads3[-1] and reads[-1] < reads2[-1], (reads, reads2, reads3)
@@ -300,7 +296,6 @@ def test_reversible_promotion_goes_back_to_disk_bitwise(monkeypatch):
 
 @_gpu
 def test_a_permanent_promotion_is_not_demoted(monkeypatch):
-    """The trainer's own promotion (training-sized headroom) stays: only generation's reversible one goes back."""
     base = _stack()
     layers, sw = _disk_swap(base, monkeypatch)
     per = _per(base)

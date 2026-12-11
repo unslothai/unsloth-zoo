@@ -2341,8 +2341,7 @@ class BlockSwap:
 
     def promote_disk_to_vram(self, budgets, reversible = False):
         """Serve raw disk-tier layers from spare card memory (`budgets`: card -> bytes it may give); encoded ones keep
-        the disk tier's decoders. Returns (layers, bytes) moved. `reversible`: for generation, demote_vram_promotions
-        puts them back on disk (a disk-tier layer's bytes are written before it joins the tier, and stay)."""
+        the disk tier's decoders. `reversible` layers keep their disk bytes, so demote_vram_promotions can restore them."""
         tier = getattr(self, "_disk_tier", None)
         if tier is None or not budgets:
             return 0, 0
@@ -2399,12 +2398,10 @@ class BlockSwap:
         return moved, nbytes
 
     def demote_vram_promotions(self):
-        """Put the layers promote_disk_to_vram(reversible = True) moved back on the disk tier, freeing their card
-        memory: their next fetch reads the drive again. Returns (layers, bytes) given back."""
         undo = self.__dict__.get("_vram_demotable")
         if not undo:
             return 0, 0
-        # A fetch may still be copying out of a card copy: let every queued copy finish before it goes.
+        # Queued fetches may still read these card copies: finish them before the memory is freed.
         for d in {next(iter(self.blocks[k].sizes)) for k, _, _ in undo}:
             if torch.device(d).type == "cuda":
                 torch.cuda.synchronize(d)
@@ -4184,7 +4181,6 @@ def _disk_placement(movable, n_disk, depth):
     return {m[j] for j in pick}
 
 
-# What promote() changes on a disk block, saved so demote_vram_promotions can put it back.
 _DEMOTE_FIELDS = ("host", "host_buf", "disk", "disk_store", "disk_runs", "disk_state", "disk_ready", "disk_futs",
                   "stage", "tier")
 
