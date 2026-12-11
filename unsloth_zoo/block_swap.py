@@ -3477,8 +3477,12 @@ class BlockSwap:
                         if oom:
                             # A region the codec refused stays raw on its card, and a second raw copy beside it
                             # may not fit: the region moves to the host and its VRAM goes back before the uploads.
-                            b.host = [h.cpu() for h in b.host]
-                            b.host_buf = {}
+                            if getattr(b, "ram_copy", None) is not None:
+                                b.host_buf, b.host = b.ram_copy
+                                b.ram_copy = None
+                            else:
+                                b.host = [h.cpu() for h in b.host]
+                                b.host_buf = {}
                             torch.cuda.empty_cache()
                             _restore_raw_weights(b)
                     b.resident = True

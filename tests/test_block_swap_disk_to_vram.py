@@ -501,3 +501,32 @@ def test_demote_host_promotions_frees_the_card_copies_bitwise(monkeypatch):
     got2, _ = _train(layers, sw)
     _equal(ref2, got2)
     sw.remove()
+
+
+@_gpu
+def test_remove_oom_on_a_promoted_host_layer_serves_its_host_ram_copy(monkeypatch):
+    """remove() without room for a second raw copy of a promoted layer falls back to the host RAM copy it kept,
+    allocating no new host copy, and the weights come back bitwise."""
+    base = _stack()
+    want = _frozen(base)
+    layers, sw = _ram_swap(base, monkeypatch)
+    assert sw.promote_host_to_vram({"cuda": 100 * _per(base)})[0] == 11
+    target = next(b for b in sw.blocks if not b.resident and b.in_vram())
+    ram_buf = target.ram_copy[0]
+    real = _mod._restore_raw_weights
+    seen = []
+
+    def restore_raw(b):
+        if b is target:
+            seen.append(b.host_buf)
+            if len(seen) == 1:
+                raise torch.cuda.OutOfMemoryError("simulated: no room for a second raw copy")
+        return real(b)
+
+    monkeypatch.setattr(_mod, "_restore_raw_weights", restore_raw)
+    sw.remove()
+    assert len(seen) == 2 and seen[1] is ram_buf, seen
+    sd = layers.state_dict()
+    for k, v in want.items():
+        assert torch.equal(sd[k].to(v.device), v), k
+        assert sd[k].device.type == "cuda", k
