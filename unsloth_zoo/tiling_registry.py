@@ -632,7 +632,23 @@ def _child(obj, name):
 pass
 
 
+def _join_tile_records(collected, before, rows):
+    """transformers 5.x output capturing records a submodule's output each time it runs, so a tiled MoE block's router
+    added one [tile_rows, E] router_logits entry per tile instead of one [rows, E] per layer. Join each call's
+    per-tile records back in row order (entries that do not split the call's rows are left as they are)."""
+    for key, records in collected.items():
+        start = before.get(key, 0)
+        new = records[start:]
+        if len(new) < 2 or not all(torch.is_tensor(t) and t.dim() == 2 for t in new):
+            continue
+        total = sum(t.shape[0] for t in new)
+        per_tile = total // rows if total % rows == 0 else 0
+        if per_tile and len(new) > per_tile and len(new) % per_tile == 0:
+            records[start:] = [torch.cat(new[j::per_tile]) for j in range(per_tile)]
+
+
 def _run_tiled(module, state, x, n_tiles, compile_tile = False):
+    from unsloth_zoo.block_swap_layer_major import _capture_collector
     contract = state.spec.output_contract
     if _is_compiling() and not compile_tile and _floats_may_be_symbolic():
         _realize_float_attrs(module, state)
@@ -641,11 +657,15 @@ def _run_tiled(module, state, x, n_tiles, compile_tile = False):
     fn = functools.partial(_tile_fn, module, x.dim() >= 3, tuple(contract))
     if compile_tile:
         fn = _sequence_tiling._compiled_tile_fn(fn)
+    collected = None if _is_compiling() else _capture_collector()  # dynamo cannot trace ContextVar.get
+    before = {key: len(records) for key, records in collected.items()} if collected else None
     out = _sequence_tiling.tiled_call(
         fn, x2,
         n_tiles = n_tiles, needs_rng = needs_rng_replay(module, state.spec),
         output_contract = _engine_contract(contract),
     )
+    if before is not None:
+        _join_tile_records(collected, before, x2.shape[0])
     if torch.is_tensor(out):
         return _unflat(out, contract[0], lead)
     return tuple(_unflat(o, contract[k] if k < len(contract) else "rows", lead) for k, o in enumerate(out))
