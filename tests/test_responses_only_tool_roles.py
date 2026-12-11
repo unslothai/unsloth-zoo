@@ -67,6 +67,12 @@ def test_glm_observation_ends_the_assistant_span():
     assert _trained(markers, text, "<|user|>", "<|assistant|>") == "CALLANSWERB"
 
 
+def test_phi_tool_ends_the_assistant_span():
+    markers = ("<|user|>", "<|assistant|>", "<|tool|>", "<|end|>")
+    text = "<|user|>Q<|end|><|assistant|>CALL<|end|><|tool|>RESULT<|end|><|assistant|>ANSWER<|end|><|user|>Q2<|end|><|assistant|>B<|end|>"
+    assert _trained(markers, text, "<|user|>", "<|assistant|>") == "CALL<|end|>ANSWER<|end|>B<|end|>"
+
+
 @pytest.mark.parametrize("last_response_only, expected", [(False, "CALL</s>ANSWER</s>"), (True, "ANSWER</s>")])
 def test_mistral_answer_after_tool_results_is_trained(last_response_only, expected):
     markers = ("[INST]", "[/INST]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "</s>")
