@@ -974,7 +974,7 @@ class _GroupedMMTriton(torch.autograd.Function):
 
 
 def _rows_to(out, rows):
-    # The per-expert loop stops at offsets[-1]; a dX must keep every input row (autograd checks the shape).
+    # The per-expert loop stops at offsets[-1]; autograd needs dX to keep every input row.
     return out if out.shape[0] == rows else F.pad(out, (0, 0, 0, rows - out.shape[0]))
 
 
@@ -1265,7 +1265,7 @@ def _autocast_dtype(device_type):
 
 
 def _offsets_read_is_traced():
-    """Under a recording trace: a host read of offsets would bake the traced expert boundaries into every replay."""
+    """Under a recording trace, a host read of offsets would bake expert boundaries into every replay."""
     if torch.jit.is_tracing():
         return True
     keys = getattr(torch._C, "_TorchDispatchModeKey", None)
@@ -1285,7 +1285,6 @@ def _offsets_read_is_traced():
 
 
 def _grouped_mm_traced(inputs, weight, offsets):
-    """Trace-safe torch._grouped_mm: opaque op without grad, else masked expert sum; rows past offsets[-1] are zero."""
     if not (torch.is_grad_enabled() and (inputs.requires_grad or weight.requires_grad)):
         if _MANUAL_GROUPED_MM_OP is not None:
             return _MANUAL_GROUPED_MM_OP(inputs, weight, offsets, _autocast_dtype(inputs.device.type))

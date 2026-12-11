@@ -136,7 +136,7 @@ def _fold_mm_impl(inputs, weight, offsets, lora_in, lora_w, scale):
         if mg.triton_grouped_available(inputs.device):
             return mg.generic_grouped_mm_lora(inputs, weight, offsets, lora_in, lora_w, scale)
         mg.GENERIC_CALLS["fallback"] += 1
-    # Separated, as the unfolded compiled path runs it; autocast off so the result keeps the inputs' dtype.
+    # Separated, as the unfolded compiled path runs it; autocast off keeps the inputs' dtype.
     with torch.autocast(device_type = inputs.device.type, enabled = False):
         base = mu._grouped_mm_eager_all_rows(inputs, weight, offsets)
         E, r, N = lora_w.shape

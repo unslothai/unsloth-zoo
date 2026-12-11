@@ -170,7 +170,7 @@ if triton is not None:
             b2 = tl.load(B2 + (e - E_LO).to(tl.int64) * stride_b2e + offs_k2[:, None] * stride_b2k
                          + offs_n[None, :] * stride_b2n, mask = mask_k2[:, None] & mask_n[None, :], other = 0.0)
             if SCALE_ACC:
-                # fp16, |scale| > 1: scaling a2 or b2 can overflow fp16; scale the fp32 acc (exact for power-of-two scales).
+                # fp16, |scale| > 1: scaling a2 can overflow fp16; scale the fp32 acc instead (exact for power-of-two scales).
                 acc = tl.dot(a2, b2, acc * (1.0 / a2_scale)) * a2_scale
             else:
                 a2 = (a2.to(tl.float32) * a2_scale).to(b2.dtype)
