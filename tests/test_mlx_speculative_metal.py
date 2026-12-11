@@ -4951,6 +4951,23 @@ def test_a_context_block_projects_only_the_rows_its_sliding_layers_keep(qwen, mo
         assert a.offset == b.offset == 40 and all(mx.allclose(x, y, rtol = 2e-2, atol = 2e-2).item() for x, y in zip(a.state, b.state))
 
 
+def test_a_context_started_from_its_windows_last_rows_drafts_as_from_the_whole_prompt(qwen):
+    """A prompt-cache hit hands over only the window's rows; they must sit at the positions the whole prompt gives them."""
+    from unsloth_zoo.mlx import speculative
+    from unsloth_zoo.mlx.speculative import ContextDrafter
+    model, _ = qwen
+    drafter = speculative._built(ContextDrafter, _tiny_companion(model, "incoai/Qwen3.8-27B-DFlash2", sliding_window = 24), model.language_model, quantize = True)
+    hidden = mx.random.normal((1, 40, len(drafter.config.target_layer_ids) * drafter.config.hidden_size), key = mx.random.key(0)).astype(mx.bfloat16)
+    drafted = []
+    for features in (hidden, hidden[:, -drafter.context_rows :]):
+        row, _ = drafter.start(list(range(1, 41)), features, 5)
+        drafted.append((drafter.draft([], [row], drafter.max_depth, []), [entry.offset for entry in row.cache]))
+    (whole, offsets), (resumed, resumed_offsets) = drafted
+    assert mx.array_equal(whole, resumed).item() and offsets == resumed_offsets
+    row, _ = drafter.start(list(range(1, 41)), hidden[:, -1:], 5)   # a hit with nothing kept still drafts
+    assert drafter.draft([], [row], drafter.max_depth, []).shape == whole.shape
+
+
 def test_predraft_context_rows_append_in_place_and_wrap_once_the_window_fills():
     from mlx_vlm.models.cache import RotatingKVCache
     from unsloth_zoo.mlx import inference
