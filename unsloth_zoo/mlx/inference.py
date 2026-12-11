@@ -3300,6 +3300,282 @@ def _qwen4_tiled_hc_fused_project(x, folded, norm, constants, down, up, injectio
     return mixed, hidden if folded is not None else None, gates if inject else None
 
 
+# SIMD-group-matrix HC tile for GPUs without tensor units. Each 8x8 fragment is C^T = W x^T: lane (fm, fn) holds weight
+# column fm and two K positions of its 16 contiguous code bytes, and the staged rows use the same K order.
+_QWEN4_SG_HC_COMMON = """
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint tid = thread_index_in_threadgroup;
+    const uint fm = (lane >> 2 & 4) | (lane >> 1 & 3);
+    const uint fn = ((lane >> 2 & 2) | (lane & 1)) * 2;
+    const uint rows = active_rows;
+    const uint tile = threadgroup_position_in_grid.x;
+    typedef vec<bfloat16_t, 4> b4;
+    const auto code_pair = [&](uint4 q, uint s) {
+        const uint word = q[s / 2] >> ((s & 1) * 16);
+        return float2(float(word & 0xFF), float(word >> 8 & 0xFF));
+    };
+"""
+
+_QWEN4_SG_HC_NORM_DOWN_SOURCE = "#pragma clang fp contract(off) reassociate(off)\n" + _QWEN4_SG_HC_COMMON + """
+    constexpr uint THREADS = 32 * SPLITS, SPS = SPLITS / 4, TILES = WIDTH / COLUMNS, SLICE = K / TILES;
+    constexpr uint NF = COLUMNS / 8, groups = K / 64, stream_groups = G / 64;
+    const uint stream = sg / SPS;
+    threadgroup bfloat16_t staged[SPLITS][8 * 64];
+    threadgroup bfloat16_t* buf = staged[sg];
+    simdgroup_float8x8 acc[NF];
+    for (uint f = 0; f < NF; ++f) acc[f] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint row_sub = lane / 8, kq = (lane % 8) * 8;
+    b4 xr[2][2], br[2][2], wr[2];
+    bfloat16_t gate[2];
+    float squares[2] = {0.0f, 0.0f};
+    for (uint p = 0; p < 2; ++p) {
+        const uint r = row_sub + 4 * p;
+        gate[p] = FOLD && r < rows ? weights[r * 4 + stream] : bfloat16_t(0.0f);
+    }
+    const auto load = [&](uint g) {
+        const uint k0 = g * 64 + kq;
+        wr[0] = *(const device b4*)(w + k0);
+        wr[1] = *(const device b4*)(w + k0 + 4);
+        for (uint p = 0; p < 2; ++p) {
+            const uint r = row_sub + 4 * p;
+            if (r < rows) {
+                xr[p][0] = *(const device b4*)(x + r * K + k0);
+                xr[p][1] = *(const device b4*)(x + r * K + k0 + 4);
+                if (FOLD) {
+                    br[p][0] = *(const device b4*)(branch + r * G + k0 % G);
+                    br[p][1] = *(const device b4*)(branch + r * G + k0 % G + 4);
+                }
+            }
+        }
+    };
+    const uint first_group = stream * stream_groups + sg % SPS;
+    load(first_group);
+    for (uint g = first_group; g < (stream + 1) * stream_groups; g += SPS) {
+        uint4 q[NF];
+        float scale[NF], bias[NF];
+        for (uint f = 0; f < NF; ++f) {
+            const uint n = tile * COLUMNS + f * 8 + fm;
+            q[f] = *(const device uint4*)((const device uint8_t*)codes + n * K + g * 64 + 8 * fn);
+            scale[f] = float(scales[n * groups + g]);
+            bias[f] = float(biases[n * groups + g]);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint p = 0; p < 2; ++p) {
+            const uint r = row_sub + 4 * p;
+            for (uint h = 0; h < 2; ++h) {
+                for (uint i = 0; i < 4; ++i) {
+                    bfloat16_t out = bfloat16_t(0.0f);
+                    if (r < rows) {
+                        const bfloat16_t hv = FOLD ? bfloat16_t(xr[p][h][i] + bfloat16_t(br[p][h][i] * gate[p])) : xr[p][h][i];
+                        const float v = float(hv);
+                        squares[p] += v * v;
+                        out = bfloat16_t(v * (1.0f + float(wr[h][i])));
+                    }
+                    const uint k = kq + 4 * h + i;
+                    buf[((k >> 1 & 7) * 8 + (k >> 4) * 2 + (k & 1)) * 8 + r] = out;
+                }
+            }
+        }
+        if (g + SPS < (stream + 1) * stream_groups) load(g + SPS);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 0; s < 8; ++s) {
+            simdgroup_float8x8 b;
+            b.thread_elements()[0] = float(buf[(s * 8 + fm) * 8 + fn]);
+            b.thread_elements()[1] = float(buf[(s * 8 + fm) * 8 + fn + 1]);
+            for (uint f = 0; f < NF; ++f) {
+                simdgroup_float8x8 a;
+                const float2 c = code_pair(q[f], s);
+                a.thread_elements()[0] = fma(c.x, scale[f], bias[f]);
+                a.thread_elements()[1] = fma(c.y, scale[f], bias[f]);
+                simdgroup_multiply_accumulate(acc[f], a, b, acc[f]);
+            }
+        }
+    }
+
+    threadgroup float tile_out[SPLITS * COLUMNS * 8];
+    threadgroup float square_parts[SPLITS][8];
+    threadgroup float inv[4][8];
+    for (uint f = 0; f < NF; ++f) {
+        tile_out[(sg * COLUMNS + f * 8 + fm) * 8 + fn] = acc[f].thread_elements()[0];
+        tile_out[(sg * COLUMNS + f * 8 + fm) * 8 + fn + 1] = acc[f].thread_elements()[1];
+    }
+    for (uint p = 0; p < 2; ++p) {
+        float s = squares[p];
+        for (ushort d = 1; d < 8; d <<= 1) s += simd_shuffle_xor(s, d);
+        if (lane % 8 == 0) square_parts[sg][row_sub + 4 * p] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32) {
+        float total = 0.0f;
+        for (uint part = 0; part < SPS; ++part) total += square_parts[tid / 8 * SPS + part][tid % 8];
+        inv[tid / 8][tid % 8] = metal::precise::rsqrt(total * inv_n + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = tid; i < 8 * COLUMNS; i += THREADS) {
+        const uint r = i / COLUMNS, c = i % COLUMNS;
+        float low = 0.0f;
+        if (r < rows) {
+            for (uint part = 0; part < SPLITS; ++part)
+                low += tile_out[(part * COLUMNS + c) * 8 + r] * inv[part / SPS][r];
+            low *= 0.25f;
+        }
+        activated[r * WIDTH + tile * COLUMNS + c] = bfloat16_t(low / (1.0f + fast::exp(-low)));
+    }
+
+    threadgroup float dots[SPLITS][8 * 4];
+    const uint first = tile * SLICE;
+    for (uint r = 0; r < rows; ++r) {
+        float dot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint k = first + tid; k < first + SLICE; k += THREADS) {
+            const bfloat16_t h = FOLD ? bfloat16_t(x[r * K + k] + bfloat16_t(branch[r * G + k % G] * weights[r * 4 + k / G])) : x[r * K + k];
+            const bfloat16_t nv = bfloat16_t((float(h) * inv[k / G][r]) * (1.0f + float(w[k])));
+            normed[r * K + k] = nv;
+            if (FOLD) hidden[r * K + k] = h;
+            if (INJECT) {
+                const float v = float(nv);
+                for (uint j = 0; j < 4; ++j) {
+                    const uint q = j * (K / IGS) + k / IGS;
+                    dot[j] += v * fma(float(((const device uint8_t*)wi)[j * K + k]), float(si[q]), float(bi[q]));
+                }
+            }
+        }
+        if (INJECT) {
+            for (uint j = 0; j < 4; ++j) {
+                const float d = simd_sum(dot[j]);
+                if (lane == 0) dots[sg][r * 4 + j] = d;
+            }
+        }
+    }
+    if (INJECT) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < rows * 4) {
+            float total = 0.0f;
+            for (uint part = 0; part < SPLITS; ++part) total += dots[part][tid];
+            inj_parts[(tid / 4 * TILES + tile) * 4 + tid % 4] = total;
+        }
+    }
+"""
+
+_QWEN4_SG_HC_UP_SOURCE = _QWEN4_SG_HC_COMMON + """
+    constexpr uint groups = K / 64;
+    threadgroup bfloat16_t staged[K * 8];
+    for (uint i = tid; i < K * 8; i += 128) {
+        const uint r = i / K, k = i % K, kp = k % 64;
+        staged[(((k / 64) * 8 + (kp >> 1 & 7)) * 8 + (kp >> 4) * 2 + (kp & 1)) * 8 + r] = x[r * K + k];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_float8x8 acc[4];
+    for (uint f = 0; f < 4; ++f) acc[f] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint g = 0; g < groups; ++g) {
+        uint4 q[4];
+        float scale[4], bias[4];
+        for (uint f = 0; f < 4; ++f) {
+            const uint n = sg * WIDTH + tile * 32 + f * 8 + fm;
+            q[f] = *(const device uint4*)((const device uint8_t*)codes + n * K + g * 64 + 8 * fn);
+            scale[f] = float(scales[n * groups + g]);
+            bias[f] = float(biases[n * groups + g]);
+        }
+        for (uint s = 0; s < 8; ++s) {
+            simdgroup_float8x8 b;
+            const uint at = ((g * 8 + s) * 8 + fm) * 8 + fn;
+            b.thread_elements()[0] = float(staged[at]);
+            b.thread_elements()[1] = float(staged[at + 1]);
+            for (uint f = 0; f < 4; ++f) {
+                simdgroup_float8x8 a;
+                const float2 c = code_pair(q[f], s);
+                a.thread_elements()[0] = fma(c.x, scale[f], bias[f]);
+                a.thread_elements()[1] = fma(c.y, scale[f], bias[f]);
+                simdgroup_multiply_accumulate(acc[f], a, b, acc[f]);
+            }
+        }
+    }
+    threadgroup float tile_out[4 * 32 * 8];
+    for (uint f = 0; f < 4; ++f) {
+        tile_out[(sg * 32 + f * 8 + fm) * 8 + fn] = acc[f].thread_elements()[0];
+        tile_out[(sg * 32 + f * 8 + fm) * 8 + fn + 1] = acc[f].thread_elements()[1];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < rows * 32; i += 128) {
+        const uint row = i / 32, feature = tile * 32 + i % 32;
+        float gated[4];
+        for (uint stream = 0; stream < 4; ++stream) {
+            const float value = tile_out[(stream * 32 + i % 32) * 8 + row];
+            gated[stream] = float(normed[(row * 4 + stream) * WIDTH + feature]) / (1.0f + fast::exp(-value));
+        }
+        mixed[row * WIDTH + feature] = bfloat16_t(((gated[0] + gated[1]) + (gated[2] + gated[3])) * 0.25f);
+    }
+    if (INJECT && tile == 0 && tid < rows * 4) {
+        float sum = 0.0f;
+        for (uint h = 0; h < PARTS; ++h) sum += inj_parts[(tid / 4 * PARTS + h) * 4 + tid % 4];
+        inject[tid] = bfloat16_t(2.0f / (1.0f + fast::exp(-sum * 0.25f)));
+    }
+"""
+_QWEN4_SG_HC_SPLITS = 16
+_QWEN4_SG_HC_COLUMNS = 8
+_QWEN4_SG_HC_ROWS = (6, 7, 8)   # below six rows the padded tile saves no round time over the per-row reads
+
+
+def _qwen4_sg_hc_fits(width, rank):
+    # Each tile's normalize slice stays inside one stream; the up kernel stages every row of the low rank.
+    tiles = rank // _QWEN4_SG_HC_COLUMNS
+    return rank % 64 == 0 and rank <= 1024 and width % 64 == 0 and 4 * width % tiles == 0 and width % (4 * width // tiles) == 0
+
+
+@functools.cache
+def _qwen4_sg_hc_kernels():
+    if nax.nax_available() or not _simd_matrix_gpu():
+        return None
+    try:
+        header = "#include <metal_simdgroup_matrix>\n"
+        down = mx.fast.metal_kernel(
+            name = "unsloth_qwen4_hc_sg_norm_down", header = header, source = _QWEN4_SG_HC_NORM_DOWN_SOURCE,
+            input_names = ["x", "branch", "weights", "w", "inv_n", "eps", "codes", "scales", "biases",
+                           "wi", "si", "bi", "active_rows"],
+            output_names = ["activated", "normed", "inj_parts", "hidden"], compile_options = _QWEN4_SAFE_MATH,
+        )
+        up = mx.fast.metal_kernel(
+            name = "unsloth_qwen4_hc_sg_up", header = header, source = _QWEN4_SG_HC_UP_SOURCE,
+            input_names = ["x", "codes", "scales", "biases", "active_rows", "normed", "inj_parts"],
+            output_names = ["mixed", "inject"], compile_options = _QWEN4_SAFE_MATH,
+        )
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as error:
+        _unless_failed_buffer(error)
+        return None
+    return down, up
+
+
+def _qwen4_sg_hc_project(x, folded, norm, constants, down, up, injection, kernels, unused):
+    """`_qwen4_tiled_hc_fused_project` on SIMD-group matrices: one 8-row tile, one weight read per block."""
+    rows, k = x.size // x.shape[-1], x.shape[-1]
+    if rows > 8:
+        raise ValueError(f"the SIMD-group Qwen4 HC tile takes at most 8 rows, got {rows}")
+    rank, width, columns = down.weight.shape[0], k // 4, _QWEN4_SG_HC_COLUMNS
+    tiles = rank // columns
+    branch, weights = folded or (unused, unused)
+    inject = injection is not None
+    wi, si, bi = (injection.weight, injection.scales, injection.biases) if inject else (unused,) * 3
+    low_rows, normed, inj_parts, hidden = kernels[0](
+        inputs = [x, branch, weights, norm, *constants, down.weight, down.scales, down.biases, wi, si, bi, rows],
+        template = [("G", width), ("K", k), ("WIDTH", rank), ("COLUMNS", columns), ("SPLITS", _QWEN4_SG_HC_SPLITS),
+                    ("FOLD", folded is not None), ("INJECT", inject), ("IGS", injection.group_size if inject else 64)],
+        grid = (32 * _QWEN4_SG_HC_SPLITS * tiles, 1, 1), threadgroup = (32 * _QWEN4_SG_HC_SPLITS, 1, 1),
+        output_shapes = [(8, rank), (1, rows, k), (rows, tiles, 4) if inject else (1,),
+                         (1, rows, k) if folded is not None else (1,)],
+        output_dtypes = [mx.bfloat16, mx.bfloat16, mx.float32, mx.bfloat16],
+    )
+    mixed, gates = kernels[1](
+        inputs = [low_rows, up.weight, up.scales, up.biases, rows, normed, inj_parts],
+        template = [("K", rank), ("WIDTH", width), ("INJECT", inject), ("PARTS", tiles)],
+        grid = (128 * (width // 32), 1, 1), threadgroup = (128, 1, 1),
+        output_shapes = [(1, rows, width), (1, rows, 4) if inject else (1,)],
+        output_dtypes = [mx.bfloat16, mx.bfloat16],
+    )
+    return mixed, hidden if folded is not None else None, gates if inject else None
+
+
 def _qwen4_fast_hc_plan(module):
     exact = vars(module).get("_unsloth_qwen4_decode_plan")
     down, up = module.input_mix_weight_down, module.input_mix_weight_up
@@ -3335,6 +3611,9 @@ def _qwen4_fast_hc_plan(module):
     tiled = (_qwen4_tiled_hc_kernels() if wide is not None
              and (down.bits, down.group_size, up.bits, up.group_size) == (8, 64, 8, 64) else None)
     fused = tiled is not None and _qwen4_tiled_hc_fused_fits(g, lr) and (not inject or projection.bits == 8)
+    sg = (_qwen4_sg_hc_kernels() if tiled is None and narrow and _qwen4_sg_hc_fits(g, lr)
+          and (down.bits, down.group_size, up.bits, up.group_size) == (8, 64, 8, 64)
+          and (not inject or projection.bits == 8) else None)
     if not narrow and wide is None:
         return None
     wide_min = _QWEN4_FAST_HC_WIDE_MIN_NAX if nax._nax_gpu() else _QWEN4_FAST_HC_WIDE_MIN_SIMD
@@ -3366,15 +3645,20 @@ def _qwen4_fast_hc_plan(module):
         # The fused tile reads the norm weight and folded branch as bf16 vectors.
         use_fused = (use_tiled and fused and n.weight.dtype == mx.bfloat16
                      and (folded is None or folded[0].dtype == mx.bfloat16))
-        verdict_key = (*key, rows, folded is not None, use_wide, use_tiled, use_fused)
+        use_sg = (sg is not None and x.shape[0] == 1 and rows in _QWEN4_SG_HC_ROWS and n.weight.dtype == mx.bfloat16
+                  and (folded is None or folded[0].dtype == mx.bfloat16))
+        verdict_key = (*key, rows, folded is not None, use_wide, use_tiled, use_fused, use_sg)
         # A fused tile that failed to build or verify keeps the three-launch tile.
         if use_fused and _QWEN4_FAST_HC_VERDICTS.get(verdict_key) is False:
             use_fused = False
-            verdict_key = verdict_key[:-1] + (False,)
+            verdict_key = verdict_key[:-2] + (False, use_sg)
         if _QWEN4_FAST_HC_VERDICTS.get(verdict_key) is False:
             return None
         branch, weights, hidden = folded or (unused, unused, x)
-        if use_fused:
+        if use_sg:
+            mixed, h, injection = _qwen4_sg_hc_project(
+                hidden, folded[:2] if folded else None, n.weight, constants, d, u, projection if inject else None, sg, unused)
+        elif use_fused:
             try:
                 mixed, h, injection = _qwen4_tiled_hc_fused_project(
                     hidden, folded[:2] if folded else None, n.weight, constants, d, u, projection if inject else None, tiled)
@@ -5823,6 +6107,42 @@ METAL_FUNC void grouped_dot(thread typename Dots<T, GS, BITS, OUT, FAST>::Proj* 
   UNROLL for (int r = 0; r < ROWS; ++r) if (r < count)
     UNROLL for (int i = 0; i < P * OUT; ++i) result[r][i] = simd_sum(result[r][i]);
 }
+
+// grouped_dot with the loops turned, so more outputs fit a SIMD group: a block's activations load once per row, then
+// each output's codes load and meet every row. Each route's sum keeps grouped_dot's expression and order.
+template <typename T, int GS, int BITS, int OUT, int FAST, int ROWS, int P, typename X>
+METAL_FUNC void grouped_dot_wide(thread typename Dots<T, GS, BITS, OUT, FAST>::Proj* proj, const device X* x,
+                                 thread uint* rr, uint count, int K, int top_k, uint lane,
+                                 thread float (&result)[ROWS][P * OUT]) {
+  static_assert(8 % BITS == 0, "whole-byte codes");
+  typedef Dots<T, GS, BITS, OUT, FAST> D;
+  constexpr int V = D::values_per_thread;
+  for (int k = 0; k < K; k += D::block_size) {
+    if (FAST || k + lane * V < K) {
+      thread float xt[ROWS][V];
+      float sum[ROWS];
+      UNROLL for (int r = 0; r < ROWS; ++r) if (r < count)
+        sum[r] = load_terms_x<T, float, V, BITS>(x + size_t(rr[r] / top_k) * K + k + lane * V, xt[r]);
+      UNROLL for (int p = 0; p < P; ++p) {
+        UNROLL for (int o = 0; o < OUT; ++o) {
+          Terms<float, V, BITS> terms;
+          terms.load(proj[p].w + o * K * D::lane::bytes_per_pack / D::lane::pack_factor);
+          const float scale = proj[p].s[o * (K / GS)] * code_unit<BITS>();
+          const float bias = proj[p].b[o * (K / GS)];
+          UNROLL for (int r = 0; r < ROWS; ++r) if (r < count)
+            result[r][p * OUT + o] += scale * terms.dot(xt[r]) + sum[r] * bias;
+        }
+      }
+    }
+    UNROLL for (int p = 0; p < P; ++p) {
+      proj[p].w += D::block_size * D::lane::bytes_per_pack / D::lane::pack_factor;
+      proj[p].s += D::block_size / GS;
+      proj[p].b += D::block_size / GS;
+    }
+  }
+  UNROLL for (int r = 0; r < ROWS; ++r) if (r < count)
+    UNROLL for (int i = 0; i < P * OUT; ++i) result[r][i] = simd_sum(result[r][i]);
+}
 """
 
 _GROUPED_COMBINE = r"""
@@ -5912,6 +6232,20 @@ def _grouped_down_kernel(half_codes):
 
 
 @functools.cache
+def _grouped_gate_up_wide(half_codes):
+    try:
+        return mx.fast.metal_kernel(
+            name = "unsloth_moe_grouped_gate_up_wide",
+            input_names = ["wg", "sg", "bg", "wu", "su", "bu", "x", "experts", "routes", "counts"],
+            output_names = ["y"], header = _grouped_header(half_codes),
+            source = _grouped_projection_source(True).replace("grouped_dot<", "grouped_dot_wide<"),
+            ensure_row_contiguous = False,
+        )
+    except (AttributeError, OSError, RuntimeError, TypeError):
+        return None
+
+
+@functools.cache
 def _grouped_inputs():
     return mx.fast.metal_kernel(
         name = "unsloth_grouped_inputs", input_names = ["x"], output_names = ["prepared"],
@@ -5955,7 +6289,7 @@ def _grouped_kernels(half_codes = False):
 
 
 def _grouped_routed(x, inds, scores, shared, s, tensors, group_size, bits, down_quant = None, half_codes = False,
-                    combine_down = False):
+                    combine_down = False, wide_gate_up = False):
     """`_routed_down(_routed_gate_up(...))` of affine experts with each expert's routes grouped into tiles, or None.
 
     Each route keeps the routed kernels' dot product and the combine preserves slot order.
@@ -5993,8 +6327,9 @@ def _grouped_routed(x, inds, scores, shared, s, tensors, group_size, bits, down_
         k, n = a.shape[-1], weights[0][0].shape[1]
         group_size, bits = quants[not gate]
         fast = _one_row_kernel("affine", group_size, bits, a.dtype, k, n, *weights[0])
-        per_simd = _GATE_UP_ROWS if gate else _DOWN_ROWS
-        return (gate_up if gate else down)(
+        wide = gate and wide_gate_up and _grouped_gate_up_wide(half_codes)
+        per_simd = _WIDE_GATE_UP_ROWS if wide else _GATE_UP_ROWS if gate else _DOWN_ROWS
+        return (wide or (gate_up if gate else down))(
             inputs = [*(t for p in weights for t in p), operand(a, bits, fast), owners, routed, counts],
             template = [("T", a.dtype), ("GS", group_size), ("BITS", bits), ("OUT", per_simd), ("FAST", fast), ("TILE", tile),
                         ("P", 2 if gate else 1), ("TOP", top_k if gate else 1), ("K", k), ("N", n)],
@@ -6024,14 +6359,17 @@ def _grouped_routed(x, inds, scores, shared, s, tensors, group_size, bits, down_
 
 _GROUPED_ROW_BITS_WITH_NAX = 20
 _GROUPED_THREE_BIT_ROWS_WITH_NAX = 3
+# Fast Verify blocks from this many rows read gate/up through grouped_dot_wide; narrower blocks lose by it.
+_GROUPED_WIDE_GATE_UP_MIN_ROWS = 7
+_WIDE_GATE_UP_ROWS = 4
 
 
 def _grouped_verify_options(rows, bits, down_bits, fast_verify):
     if not (fast_verify and 4 < rows <= _VERIFY_FUSED_ROWS and _verify_nax_available()):
-        return False, False
+        return False, False, False
     half_codes = 8 % bits != 0 or 8 % down_bits != 0
     combine = down_bits in (4, 5, 6)
-    return half_codes, rows <= _GROUPED_DOWN_SIMDS and combine
+    return half_codes, rows <= _GROUPED_DOWN_SIMDS and combine, rows >= _GROUPED_WIDE_GATE_UP_MIN_ROWS and 8 % bits == 0
 
 
 def _grouped_choice_key(base, operands, tensors, gate_quant, down_quant, options):
@@ -15484,7 +15822,8 @@ _WIDE_ATTENTION_LOCK = RLock()
 _WIDE_ATTENTION_VERDICTS = {}
 _WIDE_ATTENTION_CONTRACT = {
     "mlx_lm.models.base": {"scaled_dot_product_attention": "9b23a7140848b172"},
-    "mlx_vlm.models.base": {"scaled_dot_product_attention": ("9b23a7140848b172", "2bc5644af48b66c9")},
+    "mlx_vlm.models.base": {"scaled_dot_product_attention": ("9b23a7140848b172", "2bc5644af48b66c9",
+                                                             "e60b7b1fe5f73af8")},
 }
 
 
@@ -16450,8 +16789,8 @@ def exact_ple_row_reads(model, *, _modules = None):
 
 
 # mlx-vlm's resident sharded n-gram table reads its ids on the host at every lookup to pick shards, and a gather from a
-# whole shard ends the command buffer at MLX's per-buffer input cap. Each head's ids stay in its own run of shards, so
-# a kernel per head picks the row's shard on the GPU through views of the shards' first rows, which alias their buffers.
+# whole shard ends the command buffer at MLX's per-buffer input cap. The shards are packed into runs a kernel can bind
+# at once, which picks each row's run on the GPU through views of the runs' first rows, which alias their buffers.
 _PLE_LANGUAGE = "mlx_vlm.models.qwen4_exp.language"
 _PLE_LOOKUP_CONTRACT = {_PLE_LANGUAGE: {"ShardedEmbedding.__call__": "da51d8f347b76e88",
                                         # Each head's ids are its offset plus a remainder of its size.
@@ -16461,7 +16800,7 @@ _PLE_LOOKUP_TRAINING_CONTRACT = {_PLE_LANGUAGE: {
     "ShardedEmbedding.__call__": "c8c9453d1604423c",
     "ShardedEmbedding.__call__._unsloth_native": _PLE_LOOKUP_CONTRACT[_PLE_LANGUAGE]["ShardedEmbedding.__call__"],
 }}
-_PLE_WINDOW = (31 - 4) // 3  # Metal's 31 buffer slots: three per shard, the ids and the three outputs
+_PLE_WINDOW = (31 - 4) // 3  # Metal's 31 buffer slots: three per run of shards, the ids and the three outputs
 _PLE_LOOKUP_LOCK = RLock()
 _PLE_LOOKUP_CLASSES = {}
 _PLE_LOOKUP_VERDICTS = {}
@@ -16469,12 +16808,12 @@ _PLE_FIELDS = ("weight", "scales", "biases")
 
 
 @functools.cache
-def _ple_lookup_kernel(window, strided = False, decoded = False):
-    index = "n * HEADS + HEAD" if strided else "n"
+def _ple_lookup_kernel(window, decoded = False):
     pick = "\n".join(f"else if (row < O{k + 1}) {{ w = w{k}; s = s{k}; b = b{k}; local = row - O{k}; }}"
                      for k in range(window - 1))
     last = window - 1
-    row_axis = "y" if decoded else "x"
+    # Every head in one launch: rows are (row, head) pairs, in the ids' order.
+    row_axis, head_axis = ("y", "z") if decoded else ("x", "y")
     if decoded:
         outputs = ["values"]
         store = """
@@ -16483,15 +16822,15 @@ def _ple_lookup_kernel(window, strided = False, decoded = False):
             const uint q = (word >> ((col * BITS) % 32)) & ((1u << BITS) - 1);
             const int64_t group = local * GROUPS + col / GS;
             const T v = q * s[group] + b[group];
-            values[n * DIMS + col] = T(0) + v;
+            values[at * DIMS + col] = T(0) + v;
         """
     else:
         outputs = ["packed", "scales", "biases"]
         store = """
-            for (int j = 0; j < WORDS; ++j) packed[n * WORDS + j] = w[local * WORDS + j];
+            for (int j = 0; j < WORDS; ++j) packed[at * WORDS + j] = w[local * WORDS + j];
             for (int g = 0; g < GROUPS; ++g) {
-                scales[n * GROUPS + g] = s[local * GROUPS + g];
-                biases[n * GROUPS + g] = b[local * GROUPS + g];
+                scales[at * GROUPS + g] = s[local * GROUPS + g];
+                biases[at * GROUPS + g] = b[local * GROUPS + g];
             }
         """
     return mx.fast.metal_kernel(
@@ -16499,8 +16838,8 @@ def _ple_lookup_kernel(window, strided = False, decoded = False):
         input_names = ["idx", *(f"{name[0]}{k}" for name in _PLE_FIELDS for k in range(window))],
         output_names = outputs,
         source = f"""
-            uint n = thread_position_in_grid.{row_axis};
-            int64_t row = idx[{index}];
+            const int64_t at = int64_t(thread_position_in_grid.{row_axis}) * HEADS + thread_position_in_grid.{head_axis};
+            int64_t row = idx[at];
             const device uint32_t* w = w{last}; const device T* s = s{last}; const device T* b = b{last};
             int64_t local = row - O{last};
             if (false) {{}}
@@ -16509,13 +16848,48 @@ def _ple_lookup_kernel(window, strided = False, decoded = False):
         """)
 
 
+def _ple_address(x):
+    return np.frombuffer(memoryview(x), np.uint8).ctypes.data  # refuses a strided array
+
+
 def _ple_bound_rows(a):
     # MLX counts an input's own bytes toward its per-buffer cap, and binds one under eight elements as `constant`,
-    # which the kernel's `device` pointers cannot take. The kernel reads the shard past the view.
+    # which the kernel's `device` pointers cannot take. The kernel reads the run past the view.
     view = a[: max(1, -(-8 // a.shape[-1]))]
     mx.eval(view)
-    address = lambda x: np.frombuffer(memoryview(x), np.uint8).ctypes.data  # refuses a strided array
-    return view if address(a) == address(view) else a
+    return view if _ple_address(a) == _ple_address(view) else a
+
+
+def _ple_packed(arrays):
+    try:
+        start = _ple_address(arrays[0])
+        return all(_ple_address(a) == start + offset for a, offset in zip(arrays, np.cumsum([0] + [a.nbytes for a in arrays[:-1]])))
+    except (BufferError, ValueError):
+        return False
+
+
+def _ple_runs(shards):
+    """The first shard of each run of `shards` packed into at most `_PLE_WINDOW` runs, each field of a run one array its
+    shards view, or None if a run outgrows a Metal buffer. Packing a run at a time holds at most one run's fields twice."""
+    per, limit = -(-len(shards) // _PLE_WINDOW), mx.device_info().get("max_buffer_length", 0)
+    firsts = range(0, len(shards), per)
+    runs = [shards[first : first + per] for first in firsts]
+    if any(sum(shard[name].nbytes for shard in run) > limit for run in runs for name in _PLE_FIELDS):
+        return None
+    for run in runs:
+        for name in _PLE_FIELDS:
+            arrays = [shard[name] for shard in run]
+            if len(run) == 1 or _ple_packed(arrays):
+                continue
+            whole, ends = mx.concatenate(arrays), np.cumsum([0] + [a.shape[0] for a in arrays]).tolist()
+            del arrays
+            views = [whole[start:end] for start, end in zip(ends, ends[1:])]
+            mx.eval(views)  # an allocation failure here leaves the shards' own arrays in place
+            for shard, view in zip(run, views):
+                shard[name] = view
+            del whole, views
+            mx.clear_cache()
+    return list(firsts)
 
 
 def _ple_lookup_plan(ngram, table, bindings):
@@ -16527,16 +16901,16 @@ def _ple_lookup_plan(ngram, table, bindings):
     if offsets[-1] > np.iinfo(np.int32).max or not stock(shards[0]) or shards[0].mode != "affine" or shards[0].get("biases") is None or any(
             layout(shard) != layout(shards[0]) for shard in shards):
         return None
-    starts, sizes = np.asarray(ngram.ngram_heads_offsets), np.asarray(ngram.ngram_heads_vocab_sizes)
-    windows = (np.searchsorted(offsets, np.stack([starts, starts + sizes - 1], axis = 1), side = "right") - 1).tolist()
-    if any(last - first >= _PLE_WINDOW for first, last in windows):
-        return None
     # Binding the views evaluates every shard, so the plan is kept while the table holds the same shards and arrays.
     cached = table.__dict__.get("_unsloth_ple_plan")
     if cached and len(cached[0]) == len(shards) and all(map(operator.is_, cached[0], shards)) and _bindings_intact(cached[1][1]):
         return cached[1]
-    heads = [([(f"O{k}", offset) for k, offset in enumerate(offsets[first : last + 2].tolist())],
-              [_ple_bound_rows(shards[k][name]) for name in _PLE_FIELDS for k in range(first, last + 1)]) for first, last in windows]
+    firsts = _ple_runs(shards)
+    if firsts is None:
+        return None
+    runs = ([(f"O{k}", offset) for k, offset in enumerate(offsets[[*firsts, -1]].tolist())],
+            [_ple_bound_rows(shards[first][name]) for name in _PLE_FIELDS for first in firsts])
+    heads = [runs] * len(ngram.ngram_heads_offsets)
     # A shard or routing array replaced after this plan was built would leave the views reading the old one.
     plan = heads, [*bindings, *((ngram, name, ngram[name]) for name in ("ngram_heads_offsets", "ngram_heads_vocab_sizes")),
                    *((shard, name, shard[name]) for shard in shards for name in _PLE_FIELDS)], (
@@ -16545,31 +16919,27 @@ def _ple_lookup_plan(ngram, table, bindings):
     return plan
 
 
-def _ple_lookup_decoded(table, heads, indices, strided):
-    shard, flat = table.shards[0], indices.reshape(-1, indices.shape[-1])
+def _ple_lookup_decoded(table, heads, indices):
+    shard, flat, (offsets, views) = table.shards[0], indices.reshape(-1, indices.shape[-1]), heads[0]
     words, groups, dtype = shard.weight.shape[-1], shard.scales.shape[-1], shard.scales.dtype
     n, h = flat.shape
     dims = table.dims
-    rows = [_ple_lookup_kernel(len(views) // 3, True, True)(
+    rows = _ple_lookup_kernel(len(views) // 3, True)(
         inputs = [flat, *views], template = [("T", dtype), ("WORDS", words), ("GROUPS", groups), ("BITS", shard.bits),
-                    ("GS", shard.group_size), ("DIMS", dims), ("HEADS", h), ("HEAD", head), *offsets],
-        grid = (dims, n, 1), threadgroup = (min(128, dims), 1, 1),
-        output_shapes = [(n, dims)], output_dtypes = [dtype])[0]
-        for head, (offsets, views) in enumerate(heads)]
-    return mx.stack(rows, axis = 1).reshape(*indices.shape, dims)
+                    ("GS", shard.group_size), ("DIMS", dims), ("HEADS", h), *offsets],
+        grid = (dims, n, h), threadgroup = (min(128, dims), 1, 1),
+        output_shapes = [(n * h, dims)], output_dtypes = [dtype])[0]
+    return rows.reshape(*indices.shape, dims)
 
 
-def _ple_lookup(table, heads, indices, strided):
-    shard, flat = table.shards[0], indices.reshape(-1, indices.shape[-1])
-    words, groups, dtype, n = shard["weight"].shape[-1], shard["scales"].shape[-1], shard["scales"].dtype, flat.shape[0]
-    rows = [_ple_lookup_kernel(len(views) // 3, strided)(
-        inputs = [flat if strided else flat[:, head], *views],
-        template = [("T", dtype), ("WORDS", words), ("GROUPS", groups), *offsets,
-                    *([("HEAD", head), ("HEADS", flat.shape[1])] if strided else [])],
-        grid = (n, 1, 1), threadgroup = (min(n, 32), 1, 1),
-        output_shapes = [(n, words), (n, groups), (n, groups)], output_dtypes = [mx.uint32, dtype, dtype])
-        for head, (offsets, views) in enumerate(heads)]
-    packed, scales, biases = (mx.stack(part, axis = 1).reshape(n * len(heads), -1) for part in zip(*rows))
+def _ple_lookup(table, heads, indices):
+    shard, flat, (offsets, views) = table.shards[0], indices.reshape(-1, indices.shape[-1]), heads[0]
+    words, groups, dtype = shard["weight"].shape[-1], shard["scales"].shape[-1], shard["scales"].dtype
+    n, h = flat.shape
+    packed, scales, biases = _ple_lookup_kernel(len(views) // 3)(
+        inputs = [flat, *views], template = [("T", dtype), ("WORDS", words), ("GROUPS", groups), ("HEADS", h), *offsets],
+        grid = (n, h, 1), threadgroup = (min(n, 32), 1, 1),
+        output_shapes = [(n * h, words), (n * h, groups), (n * h, groups)], output_dtypes = [mx.uint32, dtype, dtype])
     values = mx.dequantize(packed, scales = scales, biases = biases, group_size = shard.group_size, bits = shard.bits, mode = shard.mode)
     # The stock lookup scatter-adds rows into zeros, which turns -0.0 into +0.0.
     return (mx.zeros(values.shape, values.dtype) + values).reshape(*indices.shape, table.dims)
@@ -16587,28 +16957,26 @@ def _ple_lookup_class(base):
                     or not indices.size or indices.shape[-1] != len(heads) or mx.default_device() != mx.gpu
                     or not _bindings_intact(bindings)):
                 return base.__call__(self, indices)
-            strided = (indices.ndim == 3 and indices.shape[0] == 1 and 4 <= indices.shape[1] <= 8
-                       and getattr(_VERIFY_STATE, "serving", False))
             shard = self.shards[0]
             decoded = (getattr(_VERIFY_STATE, "lane", False) and indices.ndim == 3 and indices.shape[0] == 1
                        and 2 <= indices.shape[1] <= _VERIFY_FUSED_ROWS and shard.bits in (4, 8)
                        and shard.scales.dtype == shard.biases.dtype == mx.bfloat16)
-            key = (layout, "decoded") if decoded else (layout, strided)
+            key = (layout, decoded)
             verdict = _PLE_LOOKUP_VERDICTS.get(key)
             if decoded and verdict is False:
-                decoded, key = False, (layout, strided)
+                decoded, key = False, (layout, False)
                 verdict = _PLE_LOOKUP_VERDICTS.get(key)
             lookup = _ple_lookup_decoded if decoded else _ple_lookup
             if verdict is False:
                 return base.__call__(self, indices)
             if verdict:
-                return lookup(self, heads, indices, strided)
+                return lookup(self, heads, indices)
             # A specialization's first lookup checks the stock rows bit for bit.
             reference = base.__call__(self, indices)
             _staged_ready()
             mx.eval(reference)
             try:
-                candidate = lookup(self, heads, indices, strided)
+                candidate = lookup(self, heads, indices)
                 verdict = _settled(candidate.dtype == reference.dtype and candidate.shape == reference.shape
                                    and mx.array_equal(candidate.view(mx.uint8), reference.view(mx.uint8)).item())
             except Exception as error:  # a layout the kernel cannot compile for

@@ -31,17 +31,33 @@ def _traceable_grouped_mm(x, w, offs):
     return torch.bmm(x.unsqueeze(1), w[groups]).squeeze(1)
 
 
+_REAL_RUNS_ON = M._grouped_mm_runs_on
+
+
 @pytest.fixture
 def flaky(monkeypatch):
-    state = {"fail": 0, "exc": None, "eager_calls": 0}
+    state = {"fail": 0, "exc": None, "eager_calls": 0, "pass_first": 0, "view_probes": 0, "view_oom": 0}
 
     def grouped_mm(x, w, offs = None):
         if not torch.compiler.is_compiling():
             state["eager_calls"] += 1
-            if state["fail"] > 0:
+            if state["pass_first"] > 0:
+                state["pass_first"] -= 1
+            elif state["fail"] > 0:
                 state["fail"] -= 1
                 raise state["exc"]
         return _traceable_grouped_mm(x, w, offs)
+
+    real_view_probe = M._transposed_view_probe
+
+    def view_probe(device):
+        state["view_probes"] += 1
+        if state["view_oom"] > 0:
+            state["view_oom"] -= 1
+            return None
+        return real_view_probe(device)
+
+    monkeypatch.setattr(M, "_transposed_view_probe", view_probe)
 
     monkeypatch.setattr(torch, "_grouped_mm", grouped_mm, raising = False)
     monkeypatch.setattr(M, "_TORCH_GROUPED_MM_AVAILABLE", True)
@@ -60,7 +76,14 @@ def flaky(monkeypatch):
     def arm(fail, exc = None):
         state["fail"], state["exc"] = fail, exc if exc is not None else _OOM("CUDA out of memory. Tried to allocate 2 MiB")
     state["arm"] = arm
-    return state
+    yield state
+    # Dynamo caches its rule for the stand-in torch._grouped_mm: clear it so later tests trace the native op (torch 2.9).
+    monkeypatch.undo()
+    torch._dynamo.reset()
+    from torch._dynamo import trace_rules
+    for value in list(vars(trace_rules).values()):
+        if callable(getattr(value, "cache_clear", None)):
+            value.cache_clear()
 
 
 def _compiled_block(fullgraph):
@@ -104,16 +127,76 @@ def test_home_view_probe_oom_never_graph_breaks(flaky, monkeypatch, fullgraph):
     assert M._TRANSPOSED_VIEW_GROUPED_MM_SAFE is None
     compiled, copies = _compiled_block(fullgraph)
     counters.clear()
-    calls = flaky["eager_calls"]
+    probes = flaky["view_probes"]
     for rows in (12, 20, 28):
         _check(compiled, rows)
     assert not counters["graph_break"], dict(counters["graph_break"])
-    assert flaky["eager_calls"] == calls, "a trace ran the view probe"
-    assert M._TRANSPOSED_VIEW_GROUPED_MM_SAFE is None and copies and all(copies), copies
-    assert M._transposed_view_grouped_mm_is_safe() is True
-    seen = len(copies)
+    assert flaky["view_probes"] == probes + 1, flaky["view_probes"] - probes
+    assert M._TRANSPOSED_VIEW_GROUPED_MM_SAFE is True and copies and not any(copies), copies
+    graphs = len(copies)
+    for rows in (12, 28):
+        _check(compiled, rows)
+    assert len(copies) == graphs, ("the verdict latched during the trace recompiled the caller", copies)
+
+
+def test_home_view_reprobe_in_trace_compiles_once(flaky, monkeypatch):
+    monkeypatch.setattr(M, "_GROUPED_MM_HOMOGENEOUS", True)
+    flaky["arm"](1)
+    assert M._probe_torch_grouped_mm_supported() is True
+    compiled, copies = _compiled_block(True)
+    for _ in range(3):
+        _check(compiled, 12)
+    assert copies == [0], copies
+
+
+@pytest.mark.parametrize("fullgraph", [True, False])
+def test_trace_reprobe_still_out_of_memory_copies_without_device_guard(flaky, monkeypatch, fullgraph):
+    from torch._dynamo.utils import counters
+    monkeypatch.setattr(M, "_GROUPED_MM_HOMOGENEOUS", True)
+    current = {"index": 0}
+    monkeypatch.setattr(M, "_grouped_mm_probe_device", lambda: torch.device("cpu", current["index"]))
+    flaky["view_oom"] = 2
+    assert M._probe_torch_grouped_mm_supported() is True
+    assert M._TRANSPOSED_VIEW_GROUPED_MM_SAFE is None
+    compiled, copies = _compiled_block(fullgraph)
+    counters.clear()
     _check(compiled, 12)
-    assert len(copies) > seen and copies[-1] == 0, copies
+    assert copies == [1], copies
+    assert M._TRANSPOSED_VIEW_GROUPED_MM_SAFE is None
+    current["index"] = 1
+    _check(compiled, 12)
+    assert copies == [1], ("a current-device switch recompiled the copy graph", copies)
+    assert not counters["graph_break"], dict(counters["graph_break"])
+    assert M._transposed_view_grouped_mm_is_safe() is True
+    _check(compiled, 12)
+    assert copies[-1] == 0, copies
+
+
+def test_training_probe_cublas_alloc_failure_is_no_verdict(flaky):
+    alloc = RuntimeError("CUDA error: CUBLAS_STATUS_ALLOC_FAILED when calling `cublasCreate(handle)`")
+    flaky["arm"](1, alloc)
+    assert M._grouped_mm_trains_on(_CPU) is None
+    assert flaky["fail"] == 0, "the training-shaped probe never ran"
+    flaky["arm"](1, alloc)
+    flaky["pass_first"] = 1
+    assert _REAL_RUNS_ON(_CPU) is True, M._GROUPED_MM_LAST_REFUSAL[0]
+    assert M._GROUPED_MM_LAST_REFUSAL[0] is None
+
+
+def test_backend_not_cached_while_support_probe_is_out_of_memory(flaky, monkeypatch):
+    monkeypatch.setattr(M, "_grouped_mm_runs_on", _REAL_RUNS_ON)
+    monkeypatch.setattr(M, "_SELECTED_MOE_BACKEND", None)
+    monkeypatch.setattr(M, "_GROUPED_MM_SUPPORT_DEFERRED", [False], raising = False)
+    monkeypatch.delenv("UNSLOTH_MOE_BACKEND", raising = False)
+    for name, value in (("_unsloth_importing", False), ("_rocm_arch_prefers_unsloth_triton", False),
+                        ("_select_grouped_mm_on_triton", False), ("_check_grouped_gemm_available", False),
+                        ("apply_cublaslt_grouped_gemm_preference", False)):
+        monkeypatch.setattr(M, name, lambda *args, _value = value, **kwargs: _value)
+    flaky["arm"](1)
+    assert M.select_moe_backend() == "native_torch"
+    assert M._TORCH_GROUPED_MM_SUPPORTED is None
+    assert M.select_moe_backend() == "grouped_mm", "an out-of-memory probe cached the fallback backend"
+    assert M._SELECTED_MOE_BACKEND == "grouped_mm"
 
 
 def test_cold_trace_still_probes_eagerly(flaky, monkeypatch):
