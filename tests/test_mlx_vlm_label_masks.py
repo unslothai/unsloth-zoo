@@ -4490,6 +4490,36 @@ def test_glm4v_pipeline_positions_equal_its_upstream_rope_index(arch):
         np.asarray(built["position_ids"])[:, real], np.asarray(upstream)[:, real])
 
 
+def test_glm_ocr_pipeline_positions_cover_every_image_in_a_row():
+    """glm_ocr has its own builder; it must give every image in a row its grid, or later images read as text and the next row takes the wrong grid."""
+    from unsloth_zoo.mlx.utils import _vlm_positions_for_compile
+
+    start, end, image = 59256, 59257, 59280
+    config = {"model_type": "glm_ocr", "image_start_token_id": start, "image_token_id": image,
+              "video_token_id": 59281, "vision_config": {"spatial_merge_size": 2}}
+    grids = ((1, 4, 4), (1, 4, 6), (1, 2, 4))
+    rows = [[1, 2, start] + [image] * 4 + [end, 3, start] + [image] * 6 + [end, 4, 5],
+            [6, start] + [image] * 2 + [end, 7, 8, 9]]
+    width = max(map(len, rows))
+    ids = np.array([row + [0] * (width - len(row)) for row in rows], np.int32)
+    mask = np.array([[1] * len(row) + [0] * (width - len(row)) for row in rows], np.int32)
+
+    built = np.asarray(_vlm_positions_for_compile(
+        {"input_ids": ids, "attention_mask": mask, "image_grid_thw": grids}, config)["position_ids"])
+
+    # transformers' GlmOcrModel.get_rope_index on this batch: (t, h, w) per row.
+    expected = [
+        [[0, 1, 2, 3, 3, 3, 3, 5, 6, 7, 8, 8, 8, 8, 8, 8, 11, 12, 13],
+         [0, 1, 2, 3, 3, 4, 4, 5, 6, 7, 8, 8, 8, 9, 9, 9, 11, 12, 13],
+         [0, 1, 2, 3, 4, 3, 4, 5, 6, 7, 8, 9, 10, 8, 9, 10, 11, 12, 13]],
+        [[0, 1, 2, 2, 4, 5, 6, 7],
+         [0, 1, 2, 2, 4, 5, 6, 7],
+         [0, 1, 2, 3, 4, 5, 6, 7]],
+    ]
+    for row, positions in enumerate(expected):
+        np.testing.assert_array_equal(built[:, row, :len(rows[row])], positions)
+
+
 # --- audio alignment from stated spans, for families whose run carries no id ---
 
 

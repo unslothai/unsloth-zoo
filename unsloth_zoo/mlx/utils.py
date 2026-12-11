@@ -4290,7 +4290,12 @@ def _build_glm_ocr_position_ids(
                 if vision_start_index + 1 < len(masked_tokens)
                 else None
             )
-            image_nums = int(vision_token == image_token_id)
+            # Count every image block in the row; video still reads only the first block, as before.
+            image_nums = sum(
+                masked_tokens[idx + 1] == image_token_id
+                for idx, token in enumerate(masked_tokens[:-1])
+                if token == image_start_token_id
+            )
             video_nums = int(vision_token == video_token_id)
         except ValueError:
             image_nums = 0
