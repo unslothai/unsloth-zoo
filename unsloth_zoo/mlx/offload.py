@@ -21,6 +21,7 @@ splits from safetensors headers first."""
 import contextlib
 import copy
 import ctypes
+import fcntl
 import glob
 import inspect
 import json
@@ -189,9 +190,30 @@ def _reader_pool():
         return _pool
 
 
+# F_NOCACHE descriptors, read in whole 4 KiB blocks: on macOS a cold block read skips the page cache's 16 KiB page
+# fill, which halves a verify round's PLE row reads from an external NVMe disk.
+_UNCACHED = set()
+_BLOCK = 4096
+_blocks = threading.local()
+
+
 def _read_all(fd, view, offset):
+    if fd in _UNCACHED and len(view):
+        start = offset // _BLOCK * _BLOCK
+        need = offset + len(view) - start
+        size = -(-need // _BLOCK) * _BLOCK
+        block = getattr(_blocks, "buffer", None)
+        if block is None or len(block) < size:
+            block = _blocks.buffer = mmap.mmap(-1, size)
+        _pread_into(fd, memoryview(block)[:size], start, need)  # a block past the file's end reads short
+        view[:] = block[offset - start:need]
+        return
+    _pread_into(fd, view, offset, len(view))
+
+
+def _pread_into(fd, view, offset, need):
     done = 0
-    while done < len(view):
+    while done < need:
         got = os.preadv(fd, [view[done:]], offset + done)
         if got <= 0:
             raise OSError(f"short read at byte {offset + done}")
@@ -238,15 +260,25 @@ class CheckpointTensors:
         self._fds = {}
         self._lock = threading.Lock()
 
-    def fd(self, path):
+    def fd(self, path, uncached = False):
         with self._lock:
-            if path not in self._fds:
-                self._fds[path] = os.open(path, os.O_RDONLY)
-            return self._fds[path]
+            if (path, uncached) not in self._fds:
+                fd = os.open(path, os.O_RDONLY)
+                if uncached:
+                    try:
+                        fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
+                        fcntl.fcntl(fd, fcntl.F_RDAHEAD, 0)
+                    except (AttributeError, OSError) as error:  # not macOS, or a file system without them
+                        os.close(fd)
+                        raise OSError(f"cannot read {path} uncached") from error
+                    _UNCACHED.add(fd)
+                self._fds[(path, uncached)] = fd
+            return self._fds[(path, uncached)]
 
     def close(self):
         with self._lock:
             fds, self._fds = list(self._fds.values()), {}
+        _UNCACHED.difference_update(fds)
         for fd in fds:
             os.close(fd)
 
@@ -364,6 +396,7 @@ class _RowTable:
             rows = shape[0]
             self.fields.append(_Field(store, field, name, casts.get(field), mapped = True))
         self.rows = rows
+        self._first_path = store.specs[names[self.fields[0].name]][0]
         self.seen = np.zeros((rows + 7) // 8, dtype = np.uint8)
         self.resident = min(int(resident), rows)
         self.held = []
@@ -372,6 +405,10 @@ class _RowTable:
             for field in self.fields:
                 self.held.append(field.to_mx(field.map[:self.resident]))
                 mx.eval(self.held[-1])
+
+    def uncache(self):
+        """Read the first field (a quantized table's codes) uncached; scales and biases stay in the page cache."""
+        self.fields[0].fd = self.store.fd(self._first_path, uncached = True)
 
     def buffers(self, count):
         return [np.empty((count, field.row_bytes), dtype = np.uint8) for field in self.fields]
@@ -388,6 +425,19 @@ def _by_shard(shard):
             yield int(shard[start]), np.arange(start, end)
 
 
+_ROW_CACHE_BYTES = 144 << 20  # rows' pages are committed as rows arrive; their ids take 8 bytes a slot up front
+
+
+class _RowCache:
+    """Rows read uncached, each with all its fields, in the slot its id hashes to."""
+
+    def __init__(self, row_bytes):
+        self.bits = min(21, max(1, (_ROW_CACHE_BYTES // row_bytes).bit_length() - 1))
+        self.rows = np.zeros((1 << self.bits, row_bytes), dtype = np.uint8)
+        self.ids = np.full(1 << self.bits, -1, dtype = np.int64)
+        self.lock = threading.Lock()
+
+
 class DiskEmbedding(nn.Module):
     """Stand-in for nn.Embedding, nn.QuantizedEmbedding or sharded; same dequantize, bit-exact."""
 
@@ -398,6 +448,18 @@ class DiskEmbedding(nn.Module):
         object.__setattr__(self, "_tables", tuple(tables))
         object.__setattr__(self, "_offsets", offsets)
         object.__setattr__(self, "quantization", quantization)
+        # Rows narrower than a block, as Qwen4's n-gram rows: a cold page-cache read fills a whole page for each.
+        cache, widths = None, {tuple(field.row_bytes for field in table.fields) for table in tables}
+        if sys.platform == "darwin" and len(widths) == 1 and sum(next(iter(widths))) <= _BLOCK:
+            fds = [table.fields[0].fd for table in tables]
+            try:
+                for table in tables:
+                    table.uncache()
+                cache = _RowCache(sum(next(iter(widths))))
+            except OSError:
+                for table, fd in zip(tables, fds):
+                    table.fields[0].fd = fd
+        object.__setattr__(self, "_cache", cache)
         self.dims = dims
         self.normalize_zero = normalize_zero
 
@@ -464,9 +526,11 @@ class DiskEmbedding(nn.Module):
         return self._shaped(values, x), fill
 
     def _read(self, shard, local, views):
-        """Read row ``local[i]`` of table ``shard[i]`` into ``views[f][i]`` for each field ``f``. Rows read before, which
-        the page cache likely holds, are read on this thread while the pool reads the new ones; when a sampled one has
-        left the page cache, all go to the pool."""
+        """Read row ``local[i]`` of table ``shard[i]`` into ``views[f][i]`` for each field ``f``. With a row cache, misses
+        are read uncached on the pool. Otherwise rows read before, which the page cache likely holds, are read on this
+        thread while the pool reads the new ones; when a sampled one has left the page cache, all go to the pool."""
+        if self._cache is not None:
+            return self._read_uncached(shard, local, views)
         new, seen, fresh, sample = [], [], [], None
         for position, (index, row) in enumerate(zip(shard.tolist(), local.tolist())):
             table = self._tables[index]
@@ -482,6 +546,28 @@ class DiskEmbedding(nn.Module):
         read_ranges(new, seen)
         for table, row in fresh:
             table.seen[row >> 3] |= 1 << (row & 7)
+
+    def _read_uncached(self, shard, local, views):
+        cache, ids = self._cache, self._offsets[shard] + local
+        slots = ((ids.astype(np.uint64) * np.uint64(0x9E3779B97F4A7C15)) >> np.uint64(64 - cache.bits)).astype(np.int64)
+        ends = np.cumsum([field.row_bytes for field in self._tables[0].fields]).tolist()
+        with cache.lock:
+            hit = cache.ids[slots] == ids
+            if hit.any():
+                at, rows = np.flatnonzero(hit), cache.rows[slots[hit]]
+                for view, start, end in zip(views, [0] + ends, ends):
+                    view[at] = rows[:, start:end]
+        miss = np.flatnonzero(~hit)
+        jobs = []
+        for position, index, row in zip(miss.tolist(), shard[miss].tolist(), local[miss].tolist()):
+            table = self._tables[index]
+            for field, view in zip(table.fields, views):
+                jobs.append((field.fd, field.offset + row * field.row_bytes, memoryview(view[position])))
+        read_ranges(jobs)
+        if miss.size:
+            with cache.lock:
+                cache.rows[slots[miss]] = np.concatenate([view[miss] for view in views], axis = 1)
+                cache.ids[slots[miss]] = ids[miss]
 
     def _lookup(self, unique):
         tables, offsets = self._tables, self._offsets

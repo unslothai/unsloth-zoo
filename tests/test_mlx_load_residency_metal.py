@@ -592,6 +592,7 @@ def test_staged_rows_match_stock_once_filled(tmp_path, kind, monkeypatch):
 
 
 def test_staged_rows_read_before_are_read_on_the_filling_thread(tmp_path, monkeypatch):
+    monkeypatch.setattr(zoo_offload.sys, "platform", "linux")  # the page-cached reads
     name, module = _table("sharded_quantized")
     model = _lazy_copy(lambda: _holder(name, module), str(tmp_path))
     steps = [mx.array([[7, 401, 999]]), mx.array([[401, 3, 50, 7, 60]]), mx.array([[3, 401, 7]])]
@@ -675,6 +676,7 @@ def test_offloaded_quantized_tables_warm_their_scale_planes(tmp_path, monkeypatc
 
 
 def test_offloaded_rows_the_page_cache_dropped_are_read_again(tmp_path, monkeypatch):
+    monkeypatch.setattr(zoo_offload.sys, "platform", "linux")
     name, module = _table("sharded_quantized")
     model = _lazy_copy(lambda: _holder(name, module), str(tmp_path))
     ids, many = mx.array([[7, 400, 999, 3]]), mx.arange(0, 1000, 5)[None]
@@ -706,6 +708,48 @@ def test_offloaded_rows_the_page_cache_dropped_are_read_again(tmp_path, monkeypa
     # The last three rows span a resident page and an evicted one.
     rows = ((0, 1), (2, 1), (3, 1), (1, 2), (0, 3), (2, 1.5), (4, 0.875))
     assert [in_core(pages, r, int(n * mmap.PAGESIZE)) for r, n in rows] == [False, True, True, True, False, False, False]
+
+
+def test_offloaded_rows_are_read_uncached_once_then_from_the_row_cache(tmp_path, monkeypatch):
+    import fcntl
+    (probe := tmp_path / "probe").write_bytes(bytes(4096))
+    fd = os.open(probe, os.O_RDONLY)
+    try:
+        fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
+        fcntl.fcntl(fd, fcntl.F_RDAHEAD, 0)
+    except (AttributeError, OSError):
+        pytest.skip("this file system cannot read uncached (F_NOCACHE)")
+    finally:
+        os.close(fd)
+    monkeypatch.setattr(zoo_offload.sys, "platform", "darwin")
+    name, module = _table("sharded_quantized")
+    model = _lazy_copy(lambda: _holder(name, module), str(tmp_path))
+    steps = [mx.array([[7, 401, 999, 7]]), mx.array([[401, 3, 999]]), mx.array([[3, 7]])]
+    expected = [_site(model, name)(ids) for ids in steps]
+    offload_ple(model, str(tmp_path), 1.0)
+    table, reads, read = _site(model, name), [], zoo_offload.read_ranges
+    monkeypatch.setattr(zoo_offload, "read_ranges", lambda jobs, alongside = (): (reads.append(jobs), read(jobs, alongside)))
+    for ids, reference in zip(steps, expected):
+        np.testing.assert_array_equal(_bits(table(ids)), _bits(reference))
+    fields = len(table._tables[0].fields)
+    assert [len(jobs) for jobs in reads] == [3 * fields, fields, 0]
+    assert [job[0] in zoo_offload._UNCACHED for job in reads[0]] == ([True] + [False] * (fields - 1)) * 3
+    monkeypatch.setattr(zoo_offload, "_ROW_CACHE_BYTES", 1)  # two slots for three rows: one must miss again
+    object.__setattr__(table, "_cache", zoo_offload._RowCache(sum(f.row_bytes for f in table._tables[0].fields)))
+    for _ in range(2):
+        np.testing.assert_array_equal(_bits(table(steps[0])), _bits(expected[0]))
+    assert 0 < len(reads[-1]) < 3 * fields
+    path, data = tmp_path / "tail.bin", np.random.default_rng(0).integers(0, 256, 9000, dtype = np.uint8).tobytes()
+    path.write_bytes(data)
+    store, out = zoo_offload.CheckpointTensors(str(tmp_path)), bytearray(5000)
+    fd, preadv, starts = store.fd(str(path), uncached = True), os.preadv, []
+    monkeypatch.setattr(zoo_offload.os, "preadv", lambda f, views, at: (f == fd and starts.append((at, len(views[0]))), preadv(f, views, at))[1])
+    for offset, size in ((9000 - 37, 37), (4000, 5000)):
+        zoo_offload._read_all(fd, memoryview(out)[:size], offset)
+        assert bytes(out[:size]) == data[offset:offset + size]
+    assert starts == [(8192, 4096), (0, 12288)]
+    store.close()
+    assert fd not in zoo_offload._UNCACHED
 
 
 def test_offloaded_rows_are_never_loaded(tmp_path):
