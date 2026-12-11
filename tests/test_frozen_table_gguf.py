@@ -357,6 +357,16 @@ def test_plain_f8_e4m3_wins_when_both_layouts_fit(tmp_path, align):
     store.close()
 
 
+def test_f8_e4m3_span_fitting_neither_layout_is_refused(tmp_path):
+    """300 bytes before the next tensor fit neither a plain (64) nor a blocked (66) 1 x 64 table: refuse, never
+    decode the bytes as plain."""
+    path = tmp_path / "neither.gguf"
+    _write_f8_e4m3(path, {"odd.weight": (torch.zeros(1, 300, dtype = torch.uint8), 64),
+                          "after.weight": (torch.zeros(4, 32, dtype = torch.uint8), 32)})
+    with pytest.raises(ValueError, match = "neither"):
+        resolve_gguf_tensor_locations(str(path), ["odd.weight"])
+
+
 def test_e8m0_nan_scale_makes_its_block_nan(tmp_path):
     """OCP MX: e8m0 0xff is NaN for all 32 values of its block, not +-inf; other blocks are untouched."""
     rows, cols = 64, 64

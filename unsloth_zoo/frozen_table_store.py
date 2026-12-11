@@ -448,12 +448,19 @@ def _gguf_f8_e4m3_layout(name: str, path: str, rows: int, columns: int, span: in
     """(dtype, nbytes) of a ggml type 43 tensor from the bytes the file gives it (``span``: up to the next tensor
     or the end of the file). A payload fits when it is no longer than the span and the span is no longer than the
     payload padded to the alignment. Type 43 is plain one-byte F8_E4M3 upstream, so plain wins whenever it fits;
-    [e8m0, 32 x e4m3] blocks only when they fit and plain cannot (the 1/32 scale bytes are really there)."""
+    [e8m0, 32 x e4m3] blocks only when they fit and plain cannot (the 1/32 scale bytes are really there).
+    A span that fits neither is refused."""
     plain, blocked = rows * columns, rows * (columns // 32) * 33
     pad = lambda n: (n + align - 1) // align * align  # noqa: E731
-    if blocked <= span <= pad(blocked) and not plain <= span <= pad(plain):
+    if plain <= span <= pad(plain):
+        return _GGUF_PREFIX + "F8_E4M3", plain
+    if blocked <= span <= pad(blocked):
         return _GGUF_F8_E4M3_B32, blocked
-    return _GGUF_PREFIX + "F8_E4M3", plain
+    raise ValueError(
+        f"Unsloth: GGUF tensor {name} in {path} is ggml type 43 with {span} bytes before the next tensor; plain "
+        f"F8_E4M3 takes {plain} ({pad(plain)} aligned) and [e8m0, 32 x e4m3] blocks take {blocked} "
+        f"({pad(blocked)} aligned), so its layout is neither."
+    )
 
 
 def _fp8_view_supported(device: torch.device) -> bool:
