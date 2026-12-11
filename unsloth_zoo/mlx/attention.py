@@ -19,6 +19,7 @@ once the `[B, HQ, L, S]` scores the runtimes materialize would cost more than th
 Qwen Sparse Attention (QSA) in mlx-vlm's qwen4_exp."""
 import functools
 import hashlib
+import inspect
 import itertools
 import math
 import os
@@ -266,6 +267,9 @@ def dequantized_sdpa(queries, q_keys, q_values, scale, mask=None, group_size=64,
 
 def quantized_sdpa_over(unfused):
     """Wrap a runtime's `quantized_scaled_dot_product_attention`; it still answers below the tie."""
+    # mlx-vlm 0.8.4 added `sinks` together with casting its result to the query dtype.
+    to_query_dtype = "sinks" in inspect.signature(unfused).parameters
+
     @functools.wraps(unfused)
     def quantized_sdpa(queries, q_keys, q_values, scale, mask=None, group_size=64, bits=8,
                        **kwargs):
@@ -274,8 +278,8 @@ def quantized_sdpa_over(unfused):
         if (set(kwargs) <= {"sinks"} and kwargs.get("sinks") is None
                 and runtime_fuses(queries, q_keys, q_values, group_size, mask)
                 and dequantizing_is_smaller(queries, q_keys, q_values, group_size)):
-            return dequantized_sdpa(queries, q_keys, q_values, scale, mask,
-                                    group_size=group_size, bits=bits)
+            out = dequantized_sdpa(queries, q_keys, q_values, scale, mask, group_size=group_size, bits=bits)
+            return out.astype(queries.dtype) if to_query_dtype and out.dtype != queries.dtype else out
         return unfused(queries, q_keys, q_values, scale, mask, group_size=group_size, bits=bits,
                        **kwargs)
     return quantized_sdpa

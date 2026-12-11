@@ -466,6 +466,22 @@ def test_the_result_dtype_is_the_one_the_runtime_returns(query_dtype, key_dtype,
     assert _divergence(expected, actual) < MAX_DIVERGENCE
 
 
+@pytest.mark.parametrize("runtime", ["mlx_lm", "mlx_vlm"])
+def test_a_fused_call_returns_the_dtype_its_runtime_returns(monkeypatch, runtime):
+    """mlx-vlm 0.8.4 casts to the query dtype where a float32 cache widens the scores."""
+    import unsloth_zoo.mlx.attention as attention
+
+    unfused = _runtime(runtime)
+    monkeypatch.setattr(attention, "runtime_fuses", lambda *args: True)
+    monkeypatch.setattr(attention, "dequantizing_is_smaller", lambda *args: True)
+    cache, queries = _cache(1, 8, 256, 128, 4, dtype=mx.float32), _queries(1, 32, 128, 128)
+    call = dict(scale=128 ** -0.5, mask="causal", group_size=GS, bits=4)
+    expected = unfused(mx.array(queries), *cache, **call)
+    actual = quantized_sdpa_over(unfused)(queries, *cache, **call)
+    assert actual.dtype == expected.dtype
+    assert _divergence(expected, actual) < MAX_DIVERGENCE
+
+
 @pytest.mark.parametrize("mask_dtype", [mx.bfloat16, mx.float16, mx.float32])
 def test_an_additive_mask_the_fused_kernel_would_reject_stays_on_the_runtime(mask_dtype):
     """`scores += mask` widens the runtime's result, where the fused kernel refuses any mask that
