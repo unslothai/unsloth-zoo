@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A transposed-view probe that ran out of memory leaves no verdict. A trace must then take the contiguous copy without
-calling the compiler-disabled probe (a graph break, fatal under fullgraph=True), and an eager warm-up must probe again
-so compiled code returns to the view. cuBLAS allocation failures count as out of memory. A Gemma 4 card whose
-capability query fails keeps float32 SDPA operands."""
 import types
 
 import pytest
@@ -37,7 +33,6 @@ def _traceable_grouped_mm(x, w, offs):
 
 @pytest.fixture
 def flaky(monkeypatch):
-    """torch._grouped_mm stand-in: eager calls raise `exc` while `state['fail']` > 0; traced calls always compute."""
     state = {"fail": 0, "exc": None, "eager_calls": 0}
 
     def grouped_mm(x, w, offs = None):
@@ -48,7 +43,7 @@ def flaky(monkeypatch):
                 raise state["exc"]
         return _traceable_grouped_mm(x, w, offs)
 
-    monkeypatch.setattr(torch, "_grouped_mm", grouped_mm, raising = False)   # absent on torch 2.4
+    monkeypatch.setattr(torch, "_grouped_mm", grouped_mm, raising = False)
     monkeypatch.setattr(M, "_TORCH_GROUPED_MM_AVAILABLE", True)
     monkeypatch.setattr(M, "_TORCH_GROUPED_MM_SUPPORTED", None)
     monkeypatch.setattr(M, "_TORCH_GROUPED_MM_SUPPORTED_BY_KIND", {})
@@ -85,7 +80,7 @@ def _compiled_block(fullgraph):
 def _inputs(rows):
     gen = torch.Generator().manual_seed(rows)
     x = torch.randn(rows, 8, generator = gen, requires_grad = True)
-    w = torch.randn(4, 16, 8, generator = gen).transpose(-2, -1).requires_grad_(True)   # stored [E, N, K]
+    w = torch.randn(4, 16, 8, generator = gen).transpose(-2, -1).requires_grad_(True)
     offs = torch.arange(1, 5, dtype = torch.int32) * (rows // 4)
     return x, w, offs
 
@@ -104,18 +99,17 @@ def _check(compiled, rows):
 def test_home_view_probe_oom_never_graph_breaks(flaky, monkeypatch, fullgraph):
     from torch._dynamo.utils import counters
     monkeypatch.setattr(M, "_GROUPED_MM_HOMOGENEOUS", True)
-    flaky["arm"](1)   # the support probe passes (stubbed); its view probe runs out of memory
+    flaky["arm"](1)
     assert M._probe_torch_grouped_mm_supported() is True
     assert M._TRANSPOSED_VIEW_GROUPED_MM_SAFE is None
     compiled, copies = _compiled_block(fullgraph)
     counters.clear()
     calls = flaky["eager_calls"]
     for rows in (12, 20, 28):
-        _check(compiled, rows)   # main: fullgraph=True raised Unsupported on the compiler-disabled probe
+        _check(compiled, rows)
     assert not counters["graph_break"], dict(counters["graph_break"])
     assert flaky["eager_calls"] == calls, "a trace ran the view probe"
     assert M._TRANSPOSED_VIEW_GROUPED_MM_SAFE is None and copies and all(copies), copies
-    # Eager warm-up probes again; the compiled block recompiles onto the view.
     assert M._transposed_view_grouped_mm_is_safe() is True
     seen = len(copies)
     _check(compiled, 12)
@@ -123,7 +117,6 @@ def test_home_view_probe_oom_never_graph_breaks(flaky, monkeypatch, fullgraph):
 
 
 def test_cold_trace_still_probes_eagerly(flaky, monkeypatch):
-    """No support verdict yet: the trace keeps the eager probe (unchanged), it does not assume an OOM."""
     monkeypatch.setattr(M, "_GROUPED_MM_HOMOGENEOUS", True)
     compiled, copies = _compiled_block(False)
     _check(compiled, 12)
@@ -148,7 +141,6 @@ def test_foreign_card_warmup_retries_view_after_oom(foreign):
     compiled, copies = _compiled_block(True)
     _check(compiled, 12)
     assert copies == [1], copies   # copy while the verdict is unset
-    # Device warm-up (installer / backend warm) reuses the cached support verdict and must still ask the view probe.
     M._warm_grouped_mm_devices([card])
     assert M._TRANSPOSED_VIEW_SAFE_BY_KIND.get(_KIND) is True, "warm-up skipped the unset view verdict"
     _check(compiled, 20)
@@ -195,5 +187,5 @@ def _fp16_sdpa_cards(monkeypatch, capabilities):
 def test_gemma4_failed_capability_query_keeps_float32(monkeypatch):
     patches, cards = _fp16_sdpa_cards(monkeypatch, {0: (8, 0), 1: RuntimeError("CUDA error: unspecified launch failure"),
                                                    2: (7, 5)})
-    assert cards == (False, False, True), cards   # sm80 fp32, failed query fp32 (main: fp16), T4 fp16
+    assert cards == (False, False, True), cards
     assert patches._gemma4_native_bf16(1) is None
