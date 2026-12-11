@@ -524,3 +524,28 @@ def test_remove_oom_on_a_promoted_host_layer_serves_its_host_ram_copy(monkeypatc
     for k, v in want.items():
         assert torch.equal(sd[k].to(v.device), v), k
         assert sd[k].device.type == "cuda", k
+
+
+@_gpu
+def test_swap_installed_under_inference_mode_then_promoted_takes_load_state_dict(monkeypatch):
+    base = _stack()
+    monkeypatch.setenv("UNSLOTH_BLOCK_SWAP_COMPRESS", "0")
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK", "0")
+    layers = copy.deepcopy(base)
+    with torch.inference_mode():
+        sw = BlockSwap(layers, 11, prefetch_depth = 2, placement = "spread")
+    assert sw.promote_host_to_vram({"cuda": 100 * _per(base)})[0] == 11
+    kept = [h for b in sw.blocks if b.ram_copy is not None for h in b.ram_copy[1]]
+    assert kept and all(h.is_inference() for h in kept)
+    new = copy.deepcopy(base)
+    with torch.no_grad():
+        for k in (2, 5, 9):
+            new[k].base.weight.mul_(1.25)
+    frozen = {k: v for k, v in new.state_dict().items() if "lora_" not in k}
+    _, unexpected = layers.load_state_dict(frozen, strict = False)
+    assert not unexpected
+    assert sw.demote_host_promotions()[0] == 11
+    sd = layers.state_dict()
+    for k, v in frozen.items():
+        assert torch.equal(sd[k].to(v.device), v), k
+    sw.remove()

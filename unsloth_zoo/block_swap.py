@@ -860,6 +860,12 @@ def _own_storage(t):
         return t
 
 
+def _copy_keeping_mode(dst, src):
+    """dst.copy_(src) under dst's own inference mode: a host copy made under inference_mode stays writable."""
+    with torch.inference_mode(dst.is_inference()):
+        dst.copy_(src)
+
+
 def _restore_raw_weights(b):
     """Each of block b's weights back in its own storage on its card from the raw copy: all copies first, then
     rebind, so an OOM midway leaves every weight as it was."""
@@ -2762,7 +2768,7 @@ class BlockSwap:
                 b.host[k].copy_(cur.data)
                 if b.ram_copy is not None:
                     # demote_host_promotions serves this RAM copy again, so keep it current.
-                    b.ram_copy[1][k].copy_(cur.data)
+                    _copy_keeping_mode(b.ram_copy[1][k], cur.data)
                 if b.resident and b.slot is not None:
                     old.data.copy_(cur.data)
                     cur.data = old.data
@@ -3327,7 +3333,7 @@ class BlockSwap:
                             event.synchronize()
                         host[idx].copy_(value)
                         if getattr(b, "ram_copy", None) is not None:
-                            b.ram_copy[1][idx].copy_(value)
+                            _copy_keeping_mode(b.ram_copy[1][idx], value)
                         if b.resident and p.numel() == shape.numel():
                             p.data.copy_(value)
                 else:
