@@ -57,6 +57,16 @@ GLM = (
     "{%- if add_generation_prompt %}{{ '<|assistant|>' }}{%- endif %}"
 )
 
+# Qwen3.8 shape: every turn opens a think block filled only from `reasoning_content`; the content is never parsed.
+FIELD = (
+    "{%- for m in messages %}"
+    "{%- if m['role'] == 'user' %}{{ '<|im_start|>user\n' + m['content'] + '<|im_end|>\n' }}"
+    "{%- else %}{{ '<|im_start|>assistant\n<think>\n' + (m['reasoning_content'] or '') + '\n</think>\n\n' }}"
+    "{{ m['content'] + '<|im_end|>\n' }}"
+    "{%- endif %}{%- endfor %}"
+    "{%- if add_generation_prompt %}{{ '<|im_start|>assistant\n<think>\n' }}{%- endif %}"
+)
+
 # A template that always emits the empty tag, even on the trained turn: the strip is verified rather than assumed, so the tag must be kept.
 ALWAYS = (
     "{%- for m in messages %}"
@@ -109,6 +119,21 @@ def test_lone_close_think_stripped_to_header():
     ins, res = get_chat_template_parts(tok)
     assert res == "<|assistant|>", res
     tr = _trained(tok, ins, res, REASON_MSGS, train_on_responses_only)
+    assert tr("REASONTWO") and tr("ANSWERTWO") and tr("ANSWERONE")
+    assert not tr("Q1 alpha") and not tr("Q2 bravo")
+
+
+def test_empty_think_stripped_when_reasoning_comes_from_its_own_field():
+    tok, get_chat_template_parts, train_on_responses_only = _setup()
+    tok.chat_template = FIELD
+    ins, res = get_chat_template_parts(tok)
+    assert "</think>" not in res, res
+    msgs = [
+        {"role": "user", "content": "Q1 alpha"}, {"role": "assistant", "content": "ANSWERONE"},
+        {"role": "user", "content": "Q2 bravo"},
+        {"role": "assistant", "reasoning_content": "REASONTWO", "content": "ANSWERTWO"},
+    ]
+    tr = _trained(tok, ins, res, msgs, train_on_responses_only)
     assert tr("REASONTWO") and tr("ANSWERTWO") and tr("ANSWERONE")
     assert not tr("Q1 alpha") and not tr("Q2 bravo")
 

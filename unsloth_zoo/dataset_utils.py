@@ -402,22 +402,24 @@ def get_chat_template_parts(tokenizer):
     #   lone close tag   - "<|assistant|></think>"                  (GLM-4.x)
     # Re-probe with a reasoning-filled turn and drop the scaffold only when confirmed gone
     # (templates that always emit it keep it). Dropping only shortens the marker to the
-    # assistant header, so it can never unmask user content.
+    # assistant header, so it can never unmask user content. The reasoning goes inline and
+    # as `reasoning_content`: Qwen3.8 reads only the field.
     mt = re.search(r"<([^\s/>]+)>\s*</\1>\s*$", response_part) or \
          re.search(r"</([^\s/>]+)>\s*$", response_part)
     if mt and mt.start() > 0:
         tag = mt.group(1)
         scaffold = response_part[mt.start():]
         header = response_part[:mt.start()]
-        try:
-            filled = render([{"role": "user", "content": uwrap(U)},
-                             {"role": "assistant", "content": awrap(f"<{tag}>rZ9</{tag}>{A}")}], False)
+        for reply in ({"content": awrap(f"<{tag}>rZ9</{tag}>{A}")},
+                      {"content": awrap(A), "reasoning_content": "rZ9"}):
+            try:
+                filled = render([{"role": "user", "content": uwrap(U)}, {"role": "assistant", **reply}], False)
+            except Exception:
+                continue
             pos = filled.rfind(header)
-            after = filled[pos + len(header):] if pos != -1 else ""
-            if pos != -1 and not after.startswith(scaffold):
+            if pos != -1 and not filled[pos + len(header):].startswith(scaffold):
                 response_part = header
-        except Exception:
-            pass
+                break
 
     # Last assistant header may differ (ERNIE-4.5-Thinking <think></think>): use the shared prefix.
     _a_starts = starts(full, A)
