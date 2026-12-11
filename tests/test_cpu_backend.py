@@ -1870,6 +1870,13 @@ model.save_pretrained(out_dir)
 assert resolved == [model_dir], resolved
 assert len(losses) == 3 and all(math.isfinite(x) for x in losses), losses
 assert os.path.isfile(os.path.join(out_dir, "adapter_model.safetensors"))
+# An unset max_length is the load's max_seq_length (32), as on GPU, not TRL's 1024; a set one wins.
+long_rows = Dataset.from_dict({"text": [" ".join(words * 8)] * 4})
+for kwargs, length in (({}, 32), ({"max_length": 8}, 8), ({"max_seq_length": 16}, 16)):
+    built = SFTTrainer(model = model, tokenizer = tokenizer, train_dataset = long_rows,
+                       args = SFTConfig(output_dir = out_dir, report_to = [], **kwargs))
+    widths = {len(ids) for ids in built.train_dataset["input_ids"]}
+    assert built.args.max_length == length and widths == {length}, (kwargs, built.args.max_length, widths)
 print("CPU_SFT_OK", losses)
 '''
 

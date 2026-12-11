@@ -1476,6 +1476,28 @@ def _patch_max_seq_length_alias(config_cls):
     config_cls.__init__ = __init__
 
 
+def _patch_note_unset_max_length(config_cls):
+    """Remember whether the caller chose a length: afterwards TRL's default looks like a chosen 1024."""
+    original = config_cls.__init__
+    if getattr(original, "_unsloth_cpu_notes_length", False):
+        return
+
+    @functools.wraps(original)
+    def __init__(self, *args, **kwargs):
+        self._unsloth_cpu_length_unset = "max_length" not in kwargs and kwargs.get("max_seq_length") is None
+        return original(self, *args, **kwargs)
+
+    __init__._unsloth_cpu_notes_length = True
+    config_cls.__init__ = __init__
+
+
+def _default_max_length_to_model(model, training_args):
+    """As on GPU: a max_length the caller did not set is the load's max_seq_length, not TRL's 1024."""
+    length = getattr(model, "max_seq_length", None)
+    if isinstance(length, int) and length > 0 and getattr(training_args, "_unsloth_cpu_length_unset", False):
+        training_args.max_length = length
+
+
 def _sft_loss_takes_num_items(trainer):
     """The CPU SFT loss (chunked CE or TRL's fused LM head) divides by num_items_in_batch itself, whatever the
     model's accepts_loss_kwargs says."""
@@ -1536,6 +1558,8 @@ def _make_cpu_sft_trainer(base):
             # (under spawn its child re-imports an unguarded __main__): stock TRL must see None while it maps.
             training_args = kwargs.get("args", args[1] if len(args) > 1 else None)
             if training_args is not None:
+                if "max_seq_length" not in legacy:
+                    _default_max_length_to_model(kwargs.get("model", args[0] if args else None), training_args)
                 _check_cpu_packing(kwargs.get("model", args[0] if args else None), training_args)
                 _auto_cpu_gradient_checkpointing(kwargs.get("model", args[0] if args else None), training_args,
                                                  kwargs.get("compute_loss_func") is not None)
@@ -1609,6 +1633,7 @@ def install_cpu_training_defaults():
             _patch_post_init(cls)
     if getattr(trl, "SFTConfig", None) is not None:
         _patch_max_seq_length_alias(trl.SFTConfig)
+        _patch_note_unset_max_length(trl.SFTConfig)
     _patch_sft_compute_loss(sft_trainer.SFTTrainer)
     from .ops import patch_trl_fused_lm_head
     patch_trl_fused_lm_head()
