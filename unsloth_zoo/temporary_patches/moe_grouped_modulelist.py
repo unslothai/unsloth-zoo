@@ -526,7 +526,7 @@ def _projs_lora(projs):
         if lora_A.weight.dtype != lora_B.weight.dtype:
             return "lora_A / lora_B dtypes differ"
     if disabled:
-        # Adapters off (= base_layer): grouped, no LoRA. The checks above keep this in step with the enabled path.
+        # Disabled adapters (= base_layer) return None only after the checks above, so declines still apply.
         return None
     return (name, scaling, rank)
 

@@ -14,7 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Routing decisions only (CPU): a reference with every expert adapter disabled takes the policy's expert path."""
 import os
 
 import pytest
