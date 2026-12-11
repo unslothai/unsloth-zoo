@@ -9324,8 +9324,12 @@ def _partition_cpt_targets(model, target_modules, modules_to_save):
 
 
 def _unfreeze_full_modules(full_specs):
-    """Unfreeze the CPT full modules at their load dtype; the trainer scales only their `.weight` by `embedding_learning_rate`."""
+    """Unfreeze the CPT full modules, float16 ones as float32 like CUDA (Adam's 1e-8 eps is 0 in fp16, so one step is nan);
+    the trainer scales only their `.weight` by `embedding_learning_rate`."""
+    import mlx.core as mx
+
     for _path, module in full_specs:
+        module.apply(lambda p: p.astype(mx.float32) if p.dtype == mx.float16 else p)
         module.unfreeze(recurse=True)
 
 

@@ -392,3 +392,18 @@ def test_reloaded_cpt_adapter_rebuilds_the_scoped_lr_keys():
         dict(mu.tree_flatten(r.trainable_parameters())))
     assert getattr(r, "_unsloth_cpt_full_module_weight_keys", set()) == {
         "model.tok_embeddings.weight"}
+
+
+def test_float16_full_modules_train_in_float32():
+    import mlx.optimizers as optim
+
+    m = _tiny()
+    m.apply(lambda p: p.astype(mx.float16))
+    _peft(m, target_modules=["q_proj", "embed_tokens"], modules_to_save=["lm_head"])
+    weights = lambda: (m.model.embed_tokens.weight, m.lm_head.weight)
+    assert {w.dtype for w in weights()} == {mx.float32}
+    ids = mx.array([[1, 2, 3, 4]])  # most embedding rows get a zero gradient
+    grads = nn.value_and_grad(m, lambda m: nn.losses.cross_entropy(m(ids), ids, reduction="mean"))(m)[1]
+    optim.AdamW(learning_rate=1e-3).update(m, grads)
+    mx.eval(m.parameters())
+    assert not any(mx.isnan(w).any().item() for w in weights())
