@@ -2710,7 +2710,7 @@ def test_qwen4_attention_fuses_qkv_and_prep_qk_bit_for_bit(monkeypatch, caplog):
         verified(5)
         assert not qk_calls
     from unsloth_zoo.mlx import matmul
-    if matmul.lane_qmm_available():   # lane verify scopes need the lane kernel
+    if matmul.lane_qmm_available():
         with inference.exact_batch_invariant_decode(model), inference.row_invariant_lane_projections(model):
             for width in (3, 5):
                 with monkeypatch.context() as patch:
@@ -3130,11 +3130,11 @@ def _qwen4_verified(lm, cache, tokens, block = None):
 
 
 def _qwen4_trees_settled(model, prompt, width):
-    # As load does, a chain verify as wide settles the unsplit fused gated delta block a tree's rows take.
     from unsloth_zoo.mlx import inference, speculative as S
     from unsloth_zoo.mlx.generate import SamplingParams
     engine = S.SpeculativeEngine(model, _rounds_only())
     engine.add(S.EngineRow(cache = _prefill(model.language_model, prompt, SamplingParams())[0], pending = 2, prompt = prompt))
+    # As load does, a chain verify as wide settles the unsplit fused gated delta block a tree's rows take.
     assert inference.tree_verify_matches(engine, width)
 
 
@@ -3187,21 +3187,19 @@ def test_qwen4_tree_rows_verify_and_commit_as_their_paths_chains(qwen4, monkeypa
             siblings, transaction = _qwen4_verified(lm, _clone(cache), [t if i in kept else t + 1 for i, t in enumerate(tokens)], block)
             transaction.abort()
             assert _bits(siblings[mx.array(kept)], logits[mx.array(kept)]), width
-            # Off the path-sum kernel, a chain-shaped tree verifies as the chain; its probe checks that kernel against FP32.
             chained = _tree_block([-1, *range(width - 1)])[0]
+            # Off the path-sum kernel, a chain-shaped tree verifies as the chain; its probe checks that kernel against FP32.
             with monkeypatch.context() as patch:
                 patch.setattr(inference, "_tree_pathsum_ready", lambda: False)
                 scanned, transaction = _qwen4_verified(lm, _clone(cache), tokens, chained)
                 transaction.abort()
             assert _bits(scanned, _qwen4_verified(lm, _clone(cache), tokens)[0]), width
             for row, path in enumerate(paths):
-                # A row is its path's row in a chain-shaped tree as wide, the rows after it filler: bit for bit at the
-                # same block row, else to the attention chunks' rounding.
+                # A row matches its path's row in a chain-shaped tree: bit for bit at the same block row, else to the attention chunks' rounding.
                 chain, transaction = _qwen4_verified(lm, _clone(cache), [tokens[i] for i in path] + ids[0][: width - len(path)], chained)
                 transaction.abort()
                 same = _bits if row == len(path) - 1 else lambda x, y: mx.allclose(x, y, atol = 0.01).item()
                 assert same(logits[row], chain[len(path) - 1]), (width, row)
-            # A path off the block's front, and a prefix of it, keep the state committing the path as a chain-shaped tree keeps.
             for path in (kept, kept[:2]):
                 run, chain = _clone(cache), _clone(cache)
                 inference.tree_commit(_qwen4_verified(lm, run, tokens, block)[1], run, path)
@@ -3280,9 +3278,9 @@ def test_load_warms_a_qwen4_drafters_tree_widths_but_not_sized_trees(qwen4, monk
     drafter._tree = lambda anchor, context, cache, width, scan = None: _crafted_tree(drafter, anchor, list(range(2, 9)), width, context, cache)
     S.warm_speculative_rounds(model)
     assert drafter.sized_trees and drafter.tree_budget is None
-    drafter.sized_trees, drafter.tree_widths = False, (8,)
+    drafter, drafter._tree = monkeypatch.setattr(inference, "predraft_attention", lambda model: 0) or _tree_drafter(model), drafter._tree
     S.warm_speculative_rounds(model)
-    assert list(drafter.tree_budget.tree_work) == [8]
+    assert drafter.tree_widths == (8,) and list(drafter.tree_budget.tree_work) == [8] and list(drafter.tree_budget.chain_work) == list(range(2, 9))
 
 
 def test_qwen4_tree_rounds_keep_the_reply_and_each_committed_paths_history(qwen4, monkeypatch):

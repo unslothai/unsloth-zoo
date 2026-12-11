@@ -10769,7 +10769,6 @@ _TREE_PATHSUM_PROBE_KEY = "gdn_tree_pathsum_v2:" + _PATHSUM_PROBE_KEY.split(":")
 
 
 def _probe_tree_pathsum_fp32():
-    # A broken kernel lands orders of magnitude off float32 ops, where the scan's own error is its output rounding.
     from mlx_vlm.models.qwen3_5.gated_delta import gated_delta_update_with_states
     from mlx_vlm.models.qwen4_exp.language import _qwen4_normalize_gated_delta_qk
     D, K, Hk, f32 = 128, 4, 16, lambda x: x.astype(mx.float32)
@@ -10806,6 +10805,7 @@ def _probe_tree_pathsum_fp32():
         ref = mx.stack([reference(p) for p in paths], axis = 1)
         error = lambda y: mx.abs(f32(y) - ref).max().item()
         scale, scanned = mx.abs(ref).max().item(), error(mx.stack([scan(p) for p in paths], axis = 1))
+        # A broken kernel lands orders of magnitude off float32 ops, where the scan's own error is its output rounding.
         assert scanned <= scale / 32 and error(pathsum) <= max(4 * scanned, scale / 256)
 
 
@@ -10879,7 +10879,6 @@ def _path_window(tree, width):
 
 class _PathHistory:
     """A cache holding one row per tree row: that row's path history, for a module that reads its window off slot 3."""
-
     def __init__(self, history):
         self.history = history
 
@@ -10906,8 +10905,6 @@ def _qwen4_group_norm(norm, x):
 
 
 class _TreePLE:
-    """A qwen4_exp PLE layer whose rows hash and convolve their own paths; the cache keeps the chain's windows."""
-
     def __init__(self, module, tree):
         self._module, self._tree, self._paths = module, tree, None
         self.ple_embedding = functools.partial(self._ngram, module.ple_embedding)
@@ -10962,7 +10959,6 @@ def _qsa_tree_fits(indexer, cache, rows):
 
 
 def tree_verify_fits(language_model, cache, rows) -> bool:
-    """Whether a draft tree of `rows` can verify on `language_model`'s `cache`, else the round verifies a chain."""
     layers = getattr(getattr(language_model, "model", None), "layers", ())
     return all(_qsa_tree_fits(indexer, entry, rows) for layer, entry in zip(layers, cache)
                if (indexer := getattr(getattr(layer, "self_attn", None), "indexer", None)) is not None)
@@ -13261,8 +13257,6 @@ def _build_exact_verify_class(base, name, *cache_key):
         pair = isinstance(mask, str) and mask == "causal" or isinstance(mask, mx.array) and mask.ndim >= 4
         # A layer `row_invariant_attention` holds attends one-row blocks as its decode steps do.
         invariant, tree = _invariant_attention_held(attention), getattr(_VERIFY_STATE, "tree", None)
-        # A Fast Verify block whose mask the indexer built causal, or a draft tree at its rows' positions, preps its queries
-        # and keys as a causal block does.
         wide_lane = getattr(_VERIFY_STATE, "lane", False) and x.ndim == 3 and x.shape[1] >= _PREP_QK_VERIFY_MIN_ROWS
         causal_lane = (wide_lane and tree is None and isinstance(mask, mx.array) and family.causal_mask is not None
                        and family.causal_mask(attention, cache, x.shape[1]))
@@ -13273,6 +13267,8 @@ def _build_exact_verify_class(base, name, *cache_key):
                                      cache, _tree_position_ids(tree.depth, cache.offset, position_ids) if tree_lane
                                      else position_ids, position_embeddings)
                    and _verify_bindings_intact(prep_qk_bindings))
+        # A Fast Verify block whose mask the indexer built causal, or a draft tree at its rows' positions, preps its queries
+        # and keys as a causal block does.
         if (not getattr(_VERIFY_STATE, "serving", False) or x.ndim != 3
                 or x.shape[1] < 2 and not invariant and not prep_qk
                 or x.shape[1] == 2 and not pair or not _verify_bindings_intact(attention_bindings)):
@@ -14895,7 +14891,6 @@ _TREE_VERIFY_CONTRACT = {
     "mlx_vlm.models.cache": {"ArraysCache.record_speculative_window": "5d1e2ca5ac5b2419",
                              "ArraysCache.abort_speculation": "b029b95363a7f3ff", "KVCache.trim": "8c4d89141d5ceded"},
 }
-# qwen4_exp's per-row history reads a tree verify reruns along each row's path, and the indexer append its commit repeats.
 _QWEN4_TREE_VERIFY_CONTRACT = {
     "mlx_vlm.models.cache": {**_TREE_VERIFY_CONTRACT["mlx_vlm.models.cache"], "ArraysCache.update_window": "5580299b90d3a0b1"},
     "mlx_vlm.models.qwen3_5.language": _TREE_VERIFY_CONTRACT["mlx_vlm.models.qwen3_5.language"],
@@ -16104,9 +16099,7 @@ def _tree_head_rows(hidden, cache):
 
 
 def tree_commit(transaction, caches, path):
-    """Commit block rows `path` (a list from the anchor) of a tree verify: a prefix of the block as any block's, others
-    by writing their keys and values at the front of the block, and leaving each gated delta layer the path's replay, which
-    the next tree block folds in reading the rows where they are."""
+    """Commit block rows `path` (from the anchor) of a tree verify: a prefix as any block's, else their keys and values at the block's front, and each gated delta layer left the path's replay, which the next tree block folds in, reading the rows where they are."""
     blocks = [vars(entry).pop("_unsloth_tree_rows", None) for entry in caches]
     indexed = [vars(entry).pop("_unsloth_tree_index", None) for entry in caches]
     if path == list(range(len(path))):
@@ -16156,10 +16149,7 @@ def _tree_rows_exact(language_model):
 
 def tree_verify_matches(engine, width = 4) -> bool:
     """Whether, on `engine`'s live caches, a chain-shaped tree verifies as the chain does and a forked tree's rows as their
-    paths' chains do: bit for bit under `row_invariant_attention`, else by each row's argmax. Fast Verify's kernels may
-    round a row by its place in the block, so there a forked tree's rows are checked on the tree kernels alone, bit for
-    bit: its spine as a chain-shaped tree's, and each path's rows unchanged by new tokens off that path. Every verify here
-    is undone."""
+    paths' chains do: bit for bit under `row_invariant_attention`, else by each row's argmax. Under Fast Verify's lanes, rounding follows a row's place in the block, so only the spine and branch rows, unchanged by off-path tokens, are checked, bit for bit."""
     pending = engine._rows[0].pending
     tokens = [pending, *((pending + i) % 1000 for i in range(1, width))]
     exact = _tree_rows_exact(engine.lm)
@@ -17128,7 +17118,6 @@ def _ple_hash_class(base):
 
 
 def _tree_ple_hashed(ngram, paths):
-    """A draft tree's n-gram rows, each hashing its own path history (`paths`, a row per tree row), in one fused hash."""
     result = _checked_ple_hash(type(ngram).__base__, ngram, paths[:, -1:], paths[:, :-1]) if _ple_hash_ready(ngram) else None
     if result is None:
         return None
