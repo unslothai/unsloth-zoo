@@ -3283,6 +3283,8 @@ class BlockSwap:
         except TypeError:   # not weak-referenceable (a stand-in object), so never registered
             pass
         self.__dict__.pop("_held", None)
+        # Undo snapshots of reversible promotions hold the disk stores and weights: removal ends them.
+        self.__dict__.pop("_vram_demotable", None)
         for h in self.handles:
             h.remove()
         self.handles = []

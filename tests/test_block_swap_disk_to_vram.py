@@ -304,3 +304,14 @@ def test_a_permanent_promotion_is_not_demoted(monkeypatch):
     assert sw.demote_vram_promotions() == (2, 2 * per)
     assert sw.stats()["disk_layers"] == 4 and sum(b.in_vram() for b in sw.blocks) == 2
     sw.remove()
+
+
+@_gpu
+def test_remove_drops_reversible_promotion_snapshots(monkeypatch):
+    base = _stack()
+    layers, sw = _disk_swap(base, monkeypatch)
+    per = _per(base)
+    assert sw.promote_disk_to_vram({"cuda": 2 * per + per // 2}, reversible = True) == (2, 2 * per)
+    assert sw.__dict__.get("_vram_demotable")
+    sw.remove()
+    assert "_vram_demotable" not in sw.__dict__ and sw.demote_vram_promotions() == (0, 0)
