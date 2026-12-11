@@ -607,6 +607,9 @@ def test_staged_rows_read_before_are_read_on_the_filling_thread(tmp_path, monkey
     finally:
         zoo_offload.STAGED_FILLS.fills = None
     assert reads == [(3 * fields, 0), (3 * fields, 2 * fields), (0, 3 * fields)]
+    cap = zoo_offload._STAGED_ROWS
+    assert table._staged(mx.zeros((1, cap + 1), mx.int32)) is None
+    table._staged(mx.zeros((1, cap), mx.int32))[1].abandon()
 
 
 def test_offloaded_quantized_tables_warm_their_scale_planes(tmp_path, monkeypatch):

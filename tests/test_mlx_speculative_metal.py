@@ -2980,16 +2980,18 @@ def test_resident_ple_lookup_serves_the_stock_rows_of_a_layout_it_cannot_read(qw
     assert lookups.call_count == (layout != "strided")
 
 
-@pytest.mark.parametrize("tensor_units", [False, True])
-def test_staged_submit_window_holds_plain_steps_on_tensor_unit_gpus(monkeypatch, tensor_units):
+def test_staged_submit_window_opens_on_every_known_gpu(monkeypatch):
     from unsloth_zoo.mlx import inference
     window = inference._staged_submit_window.__wrapped__
-    monkeypatch.setattr(inference.nax, "_nax_gpu", lambda: False)
-    if window(False) == 0:
+    if window() == 0:
         pytest.skip("the submit window needs MLX 0.32.5 on a known Apple GPU")
-    monkeypatch.setattr(inference.nax, "_nax_gpu", lambda: tensor_units)
-    assert window(True) == inference._STAGED_SUBMIT_ROOTS
-    assert window(False) == (0 if tensor_units else inference._STAGED_SUBMIT_ROOTS)
+    for tensor_units in (False, True):
+        monkeypatch.setattr(inference.nax, "_nax_gpu", lambda: tensor_units)
+        assert window() == inference._STAGED_SUBMIT_ROOTS
+    monkeypatch.setattr(inference.nax, "_gpu_generation", lambda: None)
+    assert window() == 0
+    bound = inference._STAGED_FORWARD_ROWS
+    assert [inference._staged_forward_rows(mx.zeros((1, n), mx.int32)) for n in (bound, bound + 1)] == [bound, 0]
 
 
 @pytest.mark.parametrize("experts", [False, True])  # experts on disk read their routes on the host mid-forward
@@ -2998,8 +3000,7 @@ def test_qwen4_decode_steps_read_disk_ple_rows_after_the_forward_bit_for_bit(qwe
     from mlx.utils import tree_flatten
     from mlx_vlm.models.cache import make_prompt_cache
     from unsloth_zoo.mlx import inference, offload
-    windows = []   # one-row plain steps ask for the window that tensor-unit GPUs also hold
-    monkeypatch.setattr(inference, "_staged_submit_window", lambda plain = False: windows.append(plain) or after)
+    monkeypatch.setattr(inference, "_staged_submit_window", lambda: after)
     model, ids = qwen4
     lm, sites = model.language_model, list(offload.ple_sites(model))
     glus = list(offload.expert_sites(model)) if experts else []
@@ -3062,11 +3063,9 @@ def test_qwen4_decode_steps_read_disk_ple_rows_after_the_forward_bit_for_bit(qwe
             ids_submitted = [arrays[0] for arrays in submits if is_ids(arrays)]
             # One ID submission per staged lookup; every layer root follows its row read, in native order.
             assert len(staged) >= 4 and not pending   # a speculative call's decode steps stage as plain ones do
-            assert any(x.shape[1] == verify for x in staged) == (0 < verify <= 4 and bool(after))
+            assert any(x.shape[1] == verify for x in staged) == (0 < verify and bool(after))
             assert _same(tree_flatten(ids_submitted), tree_flatten([x.astype(mx.int64).reshape(-1) for x in staged]))
-            assert _same(tree_flatten(roots), tree_flatten(unstaged)) and set(windows) == {True, not verify}
-            if not verify:   # rows built from given embeddings keep the window closed
-                windows.clear(); lm(mx.array([ids[0][24:25]]), lm.model.embed_tokens(mx.array([ids[0][24:25]])), cache = _clone(cache)); assert windows == [False]
+            assert _same(tree_flatten(roots), tree_flatten(unstaged))
         assert not inference._STAGED_ROWS_OFF
         # A check settling while rows wait unread may have evaluated them unfilled: staging turns off for good.
         offload.STAGED_FILLS.fills = [lambda: None]

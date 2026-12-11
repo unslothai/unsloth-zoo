@@ -246,6 +246,7 @@ def _staged_ready():
 
 
 _STAGED_SUBMIT_ROOTS = 40
+_STAGED_FORWARD_ROWS = 64
 
 
 def _staged_forward_rows(inputs):
@@ -254,7 +255,7 @@ def _staged_forward_rows(inputs):
         return 0
     batch, rows = inputs.shape
 
-    if batch != 1 or not 0 < rows <= offload._STAGED_ROWS:
+    if batch != 1 or not 0 < rows <= _STAGED_FORWARD_ROWS:
         return 0
     return rows
 
@@ -264,13 +265,10 @@ def _simd_matrix_gpu():
 
 
 @functools.cache
-def _staged_submit_window(plain = False):
+def _staged_submit_window():
     if mx.__version__ != "0.32.5":
         return 0
-    if not mx.metal.is_available():
-        return 0
-    # Tensor-unit GPUs hold one-row plain steps only; their speculative forwards keep submitting per layer.
-    if not (_simd_matrix_gpu() or plain and nax._gpu_generation() is not None):
+    if not mx.metal.is_available() or nax._gpu_generation() is None:
         return 0
     return _STAGED_SUBMIT_ROOTS
 
@@ -13215,8 +13213,7 @@ def _build_exact_verify_class(base, name, *cache_key):
         outer_fills, outer_held, outer_after, outer_step = (getattr(offload.STAGED_FILLS, name, True if name == "plain_step" else None)
                                                           for name in ("fills", "held", "submit_after", "plain_step"))
         staged_rows = _staged_forward_rows(inputs)
-        embeds = args[1] if len(args) > 1 else kwargs.get("inputs_embeds")
-        submit_after = _staged_submit_window(_VERIFY_STATE.plain_decode and staged_rows == 1 and embeds is None)
+        submit_after = _staged_submit_window()
         if _VERIFY_STATE.plain_decode:
             submit_after = submit_after if staged_rows == 1 else 0
         else:

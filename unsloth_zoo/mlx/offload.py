@@ -66,7 +66,7 @@ _TRANSPORT = {np.dtype(np.uint16): mx.uint16, np.dtype(np.float16): mx.float16, 
 # A forward that lists its fills here gets a lookup of at most this many rows staged instead of read at once, and
 # lists in `held` the submissions it defers until they are read.
 STAGED_FILLS = threading.local()
-_STAGED_ROWS = 64
+_STAGED_ROWS = 1024  # a 64-token verify block of Qwen4's 16 n-gram heads
 _STAGING = threading.local()
 
 
