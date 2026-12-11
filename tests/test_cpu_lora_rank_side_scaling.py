@@ -215,3 +215,23 @@ def test_kill_switch(monkeypatch, stock_forward):
     monkeypatch.setenv("UNSLOTH_CPU_LORA_RANK_SCALING", "0")
     trainer.install_cpu_training_defaults()
     assert LoraLinear.forward is stock_forward
+
+
+def test_fp16_keeps_output_side_scaling(stock_forward):
+    # fp16's narrow range: a rank-side multiply can overflow where PEFT's output-side one stays finite.
+    model = _model(torch.float32, r = 1, alpha = 16)
+    for name, p in model.named_parameters():
+        if "lora_A" in name:
+            torch.nn.init.constant_(p, 8192.0 / WIDTH)
+        if "lora_B" in name:
+            torch.nn.init.constant_(p, 1e-3)
+    layer = model.base_model.model.up
+    x = torch.ones(ROWS, WIDTH)
+    with torch.autocast("cpu", dtype = torch.float16):
+        LoraLinear.forward = stock_forward
+        ref = layer(x)
+        assert ops.patch_peft_lora_rank_side_scaling()
+        new = layer(x)
+    LoraLinear.forward = stock_forward
+    assert torch.isfinite(ref).all()
+    assert torch.equal(new, ref)

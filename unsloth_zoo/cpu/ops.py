@@ -1306,9 +1306,13 @@ def patch_peft_lora_rank_side_scaling():
             lora_A = self.lora_A[adapter]
             x = self._cast_input_dtype(x, lora_A.weight.dtype)
             hidden = lora_A(self.lora_dropout[adapter](x))
-            if scaling != 1.0:
-                hidden = hidden * scaling
-            result = result + self.lora_B[adapter](hidden)
+            if scaling == 1.0:
+                result = result + self.lora_B[adapter](hidden)
+            elif hidden.dtype == torch.float16:
+                # fp16 range: a scaled hidden can overflow where PEFT's scaled output does not.
+                result = result + self.lora_B[adapter](hidden) * scaling
+            else:
+                result = result + self.lora_B[adapter](hidden * scaling)
         return result.to(result_dtype)
 
     forward._unsloth_cpu = True
