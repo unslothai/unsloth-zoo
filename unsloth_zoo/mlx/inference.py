@@ -16716,7 +16716,7 @@ def fused_qsa_attention(model, *, _modules = None):
 
 
 def fast_qsa_prefill(model, *, _modules = None):
-    """Run mlx-vlm's indexed QSA prefill on the neural accelerators where their kernel covers the layout (Qwen3.8),
+    """Run mlx-vlm's indexed QSA prefill on the neural accelerators where their kernel covers the layout (Qwen3.8, Qwen4-Exp),
     else on simdgroup matrices, each once its kernel passes a probe. Not bitwise, as its fp32 sums run in another
     order, but measured no less accurate than stock against fp32 attention. Other calls keep the native
     kernel. `dispatch_qsa_attention` is rebound process-wide while any scope is open.
@@ -16725,7 +16725,7 @@ def fast_qsa_prefill(model, *, _modules = None):
         kernels = sys.modules.get("mlx_vlm.models.qwen4_exp.qsa_kernel")
         if kernels is None or os.environ.get("UNSLOTH_MLX_FAST_QSA", "1") == "0":
             return
-        # The tensor-unit kernel covers one measured layout; other layouts take the simdgroup kernel.
+        # The tensor-unit kernel covers measured layouts only; other layouts take the simdgroup kernel.
         routes = []
         if nax.kernel_probe_passed(attention.PREFILL_PROBE_KEY, attention.__name__, "probe_fast_prefill"):
             routes.append((attention.fast_prefill_supported, attention.fast_prefill_attention))
