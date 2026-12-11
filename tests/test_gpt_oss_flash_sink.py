@@ -828,7 +828,7 @@ class _FakeCudaDevices:
 def test_host_mask_declines_inside_cuda_graph_capture(monkeypatch):
     # A host-to-device copy cannot be captured: say so, and name the fix, instead of a CUDA capture error.
     asink = _flex_modules_on_cpu(monkeypatch)
-    check = asink._check_mask_copy_outside_capture
+    check = asink._mask_for_capture
     mask = torch.ones(2, 8, dtype = torch.long)
     cuda = _FakeCudaDevices(monkeypatch)
     check(mask, torch.device("cuda", 0))
@@ -841,30 +841,55 @@ def test_host_mask_declines_inside_cuda_graph_capture(monkeypatch):
 def test_host_mask_check_reads_the_query_device_stream(monkeypatch):
     # Capture on cuda:1 while cuda:0 is current: the query device's stream decides, not the current device's.
     asink = _flex_modules_on_cpu(monkeypatch)
-    check = asink._check_mask_copy_outside_capture
+    check = asink._mask_for_capture
     cuda = _FakeCudaDevices(monkeypatch, current = 0, capturing = {1})
     with pytest.raises(RuntimeError, match = "move the mask to cuda:1"):
         check(torch.ones(2, 8, dtype = torch.long), torch.device("cuda", 1))
     assert cuda.current == 0
 
 
-def test_peer_cuda_mask_capture_check_reads_the_source_stream(monkeypatch):
-    # A peer GPU copy runs on the source GPU's current stream, which joins the capture: the legacy default stream
-    # cannot (cudaErrorStreamCaptureImplicit), an explicit stream can.
+class _PeerMask:
+    """A mask on another GPU: records the stream each copy ran on."""
+
+    def __init__(self, index, streams):
+        self.device = torch.device("cuda", index)
+        self.streams, self.copies = streams, []
+
+    def to(self, device):
+        self.copies.append(self.streams[self.device.index])
+        return types.SimpleNamespace(device = device)
+
+
+def test_peer_cuda_mask_capture_copies_off_the_default_stream(monkeypatch):
+    # A peer copy runs on the source GPU's current stream, which joins the capture: the legacy default stream cannot
+    # (cudaErrorStreamCaptureImplicit). Inside a capture the copy moves to a side stream; outside, nothing changes.
+    import contextlib
     asink = _flex_modules_on_cpu(monkeypatch)
-    check = asink._check_mask_copy_outside_capture
+    check = asink._mask_for_capture
     cuda = _FakeCudaDevices(monkeypatch, current = 0)
     streams = {1: "default"}
+
+    @contextlib.contextmanager
+    def use(stream):
+        previous, streams[1] = streams[1], stream
+        try:
+            yield
+        finally:
+            streams[1] = previous
+
     monkeypatch.setattr(torch.cuda, "current_stream", lambda d = None: (d.index, streams[d.index]))
     monkeypatch.setattr(torch.cuda, "default_stream", lambda d = None: (d.index, "default"))
-    peer = types.SimpleNamespace(device = torch.device("cuda", 1))
-    check(peer, torch.device("cuda", 0))   # not capturing
+    monkeypatch.setattr(torch.cuda, "Stream", lambda device = None: "side")
+    monkeypatch.setattr(torch.cuda, "stream", use)
+    monkeypatch.setattr(asink, "_PEER_COPY_STREAMS", {})
+    peer = _PeerMask(1, streams)
+    assert check(peer, torch.device("cuda", 0)) is peer and peer.copies == []   # not capturing: unchanged
     cuda.capturing = {0}
-    with pytest.raises(RuntimeError, match = "move the mask to cuda:0"):
-        check(peer, torch.device("cuda", 0))
-    streams[1] = "side"
+    assert check(peer, torch.device("cuda", 0)).device == torch.device("cuda", 0)
+    assert peer.copies == ["side"] and streams[1] == "default"
+    streams[1] = "user"   # the source GPU is already on an explicit stream: copy there
     check(peer, torch.device("cuda", 0))
-    assert cuda.current == 0
+    assert peer.copies == ["side", "user"] and cuda.current == 0
 
 
 def _pinning_build(monkeypatch):
@@ -1114,46 +1139,45 @@ def test_mask_built_inside_a_real_capture_is_not_read_before_replay():
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason = "needs 2 GPUs")
-def test_peer_mask_capture_on_a_real_second_gpu():
-    # Query on cuda:1, mask on cuda:0. Source on its default stream: refused with the fix, not a CUDA capture error.
-    # Source on an explicit stream: captured, and a replay sees a mask changed in place.
+@pytest.mark.parametrize("source_stream", ["default", "side"])
+@pytest.mark.parametrize("training", [True, False])
+def test_peer_mask_capture_on_a_real_second_gpu(source_stream, training):
+    # Query on cuda:1, mask on cuda:0. A source GPU on its legacy default stream used to invalidate the capture
+    # (cudaErrorStreamCaptureImplicit). Both must capture, and a replay must see a mask changed in place.
     if not _flex_ok():
         pytest.skip("needs FlexAttention")
-    import types
+    import contextlib, types
     from unsloth_zoo.flex_attention import flex_attention_with_sink
     d0, d1 = torch.device("cuda", 0), torch.device("cuda", 1)
     B, S, H, D = 2, 256, 4, 64
     q, k, v = (torch.randn(B, H, S, D, device = d1, dtype = torch.float16) for _ in range(3))
-    attn = types.SimpleNamespace(sinks = torch.zeros(H, device = d1, dtype = torch.float32), training = True,
+    attn = types.SimpleNamespace(sinks = torch.zeros(H, device = d1, dtype = torch.float32), training = training,
                                  num_key_value_groups = 1, scaling = D ** -0.5, sliding_window = None)
     mask = torch.ones(B, S, dtype = torch.long, device = d0)
-    mask[1, 40:60] = 0
+    mask[1, :40] = 0   # left padding: both the training and the generation branches read it
 
     def step():
         with torch.no_grad():
             return flex_attention_with_sink(attn, q, k, v, attention_mask = mask)
 
-    def capture():
+    source = torch.cuda.stream(torch.cuda.Stream(device = d0)) if source_stream == "side" else contextlib.nullcontext()
+    with torch.cuda.device(d1), source:
         side = torch.cuda.Stream(device = d1)
         side.wait_stream(torch.cuda.current_stream(d1))
         with torch.cuda.stream(side):
             for _ in range(2):
                 step()
         torch.cuda.current_stream(d1).wait_stream(side)
+        torch.cuda.synchronize(d0)
         torch.cuda.synchronize(d1)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream = side):
             out = step()
-        return graph, out
-
-    with torch.cuda.device(d1):
-        with pytest.raises(RuntimeError, match = "move the mask to cuda:1"):
-            capture()
-        with torch.cuda.stream(torch.cuda.Stream(device = d0)):
-            graph, out = capture()
-            mask[0, 100:130] = 0
-            want = step()
-            graph.replay()
-            torch.cuda.synchronize(d0)
-            torch.cuda.synchronize(d1)
+        mask[1, :40] = 1
+        mask[1, :70] = 0
+        torch.cuda.synchronize(d0)
+        want = step()
+        graph.replay()
+        torch.cuda.synchronize(d0)
+        torch.cuda.synchronize(d1)
     torch.testing.assert_close(out.float(), want.float(), atol = 0, rtol = 0)
