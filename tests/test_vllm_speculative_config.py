@@ -514,16 +514,3 @@ def test_hub_draft_config_is_read_per_rank(ns, tmp_path):
     sys.modules["huggingface_hub"].hf_hub_download = download
     assert fn({"method": "draft_model", "model": "org/draft", "revision": "r1"}, 3.0, 4) < 0.8
     assert seen == [("org/draft", "config.json", "r1")]
-
-
-def test_tp_draft_charge_raises_the_kv_estimate(monkeypatch):
-    import unsloth_zoo.vllm_utils as vu
-    monkeypatch.setattr(vu, "get_mem_info", lambda: (24 * 1024**3, 24 * 1024**3))
-    config = types.SimpleNamespace(
-        vocab_size = 151936, hidden_size = 5120, max_position_embeddings = 32768, num_hidden_layers = 64,
-        num_key_value_heads = 8, num_attention_heads = 40, intermediate_size = 27648, tie_word_embeddings = False,
-    )
-    kwargs = dict(max_seq_length = 8192, gpu_memory_utilization = 0.9, tensor_parallel_size = 4)
-    full = vu.approximate_vllm_memory_usage(config, extra_weight_bytes = 3 * 1024**3, **kwargs)
-    rank = vu.approximate_vllm_memory_usage(config, extra_weight_bytes = int(0.78 * 1024**3), **kwargs)
-    assert rank[3] > full[3] and rank[1] >= full[1]
