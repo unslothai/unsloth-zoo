@@ -10439,16 +10439,28 @@ _VERIFY_GDN_FOLD_SOURCE = (
     .replace("        for (uint t = 0; t < L; ++t) {\n", _VERIFY_GDN_PENDING_STEPS[1:] + "        for (uint t = 0; t < L; ++t) {\n"))
 # A draft tree's block (`TreeBlock`, row 0 the anchor, rows in preorder): each row's taps follow its path through the
 # conv window and the block, and the recurrence runs on from its parent's state, kept where a row has several children.
+# Which rows keep or restore a state, and in which slot, sit in registers read once: no index load on the serial scan.
+_VERIFY_GDN_TREE_SLOTS = """    uint keeps = 0, restores = 0;
+    ulong keep_slot = 0, restore_slot = 0;
+    for (uint t = 0; t < L; ++t) {
+        keeps |= uint(fork[t] >= 0) << t;
+        restores |= uint(back[t] >= 0) << t;
+        keep_slot |= ulong(max(fork[t], 0)) << (3 * t);
+        restore_slot |= ulong(max(back[t], 0)) << (3 * t);
+    }
+"""
 _VERIFY_GDN_TREE_SOURCE = (
     _VERIFY_GDN_SOURCE.replace(
         "conv_input[(row * (K - 1 + L) + t + tap) * C + c]",
         "conv_input[(int(tap) < int(K - 1) - depth[t] ? tap + depth[t] : K - 1 + path[t * path_shape[1] + depth[t] + tap - (K - 1)]) * C + c]")
+    .replace("    threadgroup T ys[LMAX * Dv];\n", "    threadgroup T ys[LMAX * Dv];\n" + _VERIFY_GDN_TREE_SLOTS)
     .replace("        for (uint t = 0; t < L; ++t) {\n            float kv_mem = 0.0f;",
              "        float forks[8][4];\n        for (uint t = 0; t < L; ++t) {\n"
-             "            if (back[t] >= 0) for (int i = 0; i < 4; ++i) state[i] = forks[back[t]][i];\n            float kv_mem = 0.0f;")
+             "            if ((restores >> t) & 1u) for (int i = 0; i < 4; ++i) state[i] = forks[(restore_slot >> (3 * t)) & 7][i];\n"
+             "            float kv_mem = 0.0f;")
     .replace("                ys[t * Dv + dv] = static_cast<T>(out);\n            }\n",
              "                ys[t * Dv + dv] = static_cast<T>(out);\n            }\n"
-             "            if (fork[t] >= 0) for (int i = 0; i < 4; ++i) forks[fork[t]][i] = state[i];\n"))
+             "            if ((keeps >> t) & 1u) for (int i = 0; i < 4; ++i) forks[(keep_slot >> (3 * t)) & 7][i] = state[i];\n"))
 _VERIFY_GDN_TREE_FOLD_SOURCE = (
     _VERIFY_GDN_TREE_SOURCE.replace("    threadgroup T beta[LMAX];\n", "    threadgroup T beta[LMAX];" + _VERIFY_GDN_PENDING_LOADS.replace(
         "    const uint PL = pending_length;\n", "").replace("row * PL + i / Dk", "pending_path[i / Dk]").replace(
@@ -10878,15 +10890,40 @@ class _PathHistory:
         pass
 
 
+def _qwen4_group_norm_fits(norm):
+    language, bindings, group = sys.modules.get("mlx_vlm.models.qwen4_exp.language"), _QWEN4_PREFILL_BINDINGS[0], getattr(norm, "group_size", None)
+    return (language is not None and bindings is not None and type(norm).__call__ is language.Qwen4ExpRMSNorm.__call__
+            and not norm.training and group and 1024 < group <= 4096 and not group % 128 and norm.weight.ndim == 1
+            and not norm.weight.size % group and _verify_bindings_intact(bindings))
+
+
+def _qwen4_group_norm(norm, x):
+    """`norm(x)` in one launch, once that shape matched the native norm bit for bit (MLX's reduction varies with rows)."""
+    if x.dtype not in _HALF or x.shape[-1] != norm.weight.size:
+        return norm(x)
+    key = ("group norm", x.shape, x.dtype, norm.weight.dtype, norm.group_size)
+    return _qwen4_verified(key, lambda: _qwen4_hc_norm(x, norm.weight, norm.group_size, norm.eps), lambda: norm(x), "group norm")
+
+
 class _TreePLE:
     """A qwen4_exp PLE layer whose rows hash and convolve their own paths; the cache keeps the chain's windows."""
 
     def __init__(self, module, tree):
-        self._module, self._tree = module, tree
+        self._module, self._tree, self._paths = module, tree, None
         self.ple_embedding = functools.partial(self._ngram, module.ple_embedding)
+        for name in ("norm_key", "norm_query", "norm_conv"):
+            if _qwen4_group_norm_fits(norm := getattr(module, name, None)):
+                setattr(self, name, functools.partial(_qwen4_group_norm, norm))
 
     def __getattr__(self, name):
         return getattr(self._module, name)
+
+    def _window(self, width):
+        # The n-gram and conv windows share their path rows: derive both from the wider one.
+        widest = max(self._module.short_conv_state_len, self._module.ple_embedding.context_len) + 1
+        if self._paths is None:
+            self._paths = _path_window(self._tree, widest)
+        return self._paths if width == widest else self._paths[:, widest - width :] - (widest - width)
 
     def _ngram(self, ngram, input_ids, cache):
         ids, context = input_ids.astype(mx.int64), cache[3]
@@ -10894,7 +10931,7 @@ class _TreePLE:
             context = mx.full((1, ngram.context_len), ngram.eos_token_id, mx.int64)
         history = mx.concatenate([context, ids], axis = 1)
         cache.update_window(3, history, ngram.context_len)
-        paths = mx.take(history[0], _path_window(self._tree, ngram.context_len + 1), axis = 0)
+        paths = mx.take(history[0], self._window(ngram.context_len + 1), axis = 0)
         hashed = _tree_ple_hashed(ngram, paths)
         if hashed is not None:
             return hashed
@@ -10908,7 +10945,7 @@ class _TreePLE:
             state = mx.zeros((1, width, x.shape[-1]), dtype = x.dtype)
         window = mx.concatenate([state, x], axis = 1)
         cache.update_window(2, window, width)
-        rows = nn.silu(module.conv1d(mx.take(window[0], _path_window(self._tree, width + 1), axis = 0)))
+        rows = nn.silu(module.conv1d(mx.take(window[0], self._window(width + 1), axis = 0)))
         return rows.reshape(1, *rows.shape[::2])
 
 
@@ -13224,13 +13261,17 @@ def _build_exact_verify_class(base, name, *cache_key):
         pair = isinstance(mask, str) and mask == "causal" or isinstance(mask, mx.array) and mask.ndim >= 4
         # A layer `row_invariant_attention` holds attends one-row blocks as its decode steps do.
         invariant, tree = _invariant_attention_held(attention), getattr(_VERIFY_STATE, "tree", None)
-        # A Fast Verify block whose mask the indexer built causal preps its queries and keys as a causal block does.
-        causal_lane = (getattr(_VERIFY_STATE, "lane", False) and isinstance(mask, mx.array) and x.ndim == 3
-                       and x.shape[1] >= _PREP_QK_VERIFY_MIN_ROWS and family.causal_mask is not None
+        # A Fast Verify block whose mask the indexer built causal, or a draft tree at its rows' positions, preps its queries
+        # and keys as a causal block does.
+        wide_lane = getattr(_VERIFY_STATE, "lane", False) and x.ndim == 3 and x.shape[1] >= _PREP_QK_VERIFY_MIN_ROWS
+        causal_lane = (wide_lane and tree is None and isinstance(mask, mx.array) and family.causal_mask is not None
                        and family.causal_mask(attention, cache, x.shape[1]))
-        prep_qk = (tree is None and prep_qk_bindings is not None
-                   and _prep_qk_fits(attention, qwen4_rms_norm, x, "causal" if causal_lane else mask, cache, position_ids,
-                                     position_embeddings)
+        tree_lane = (wide_lane and tree is not None and position_embeddings is None
+                     and isinstance(getattr(cache, "offset", None), int))
+        prep_qk = ((tree is None or tree_lane) and prep_qk_bindings is not None
+                   and _prep_qk_fits(attention, qwen4_rms_norm, x, None if tree_lane else "causal" if causal_lane else mask,
+                                     cache, _tree_position_ids(tree.depth, cache.offset, position_ids) if tree_lane
+                                     else position_ids, position_embeddings)
                    and _verify_bindings_intact(prep_qk_bindings))
         if (not getattr(_VERIFY_STATE, "serving", False) or x.ndim != 3
                 or x.shape[1] < 2 and not invariant and not prep_qk
@@ -13244,7 +13285,8 @@ def _build_exact_verify_class(base, name, *cache_key):
                 raise RuntimeError("a draft tree attends with one row's rotary positions")
             # Each row at its one-token decode's position: the block's first, any rope delta in it, plus its depth.
             position_ids = _tree_position_ids(tree.depth, cache.offset, position_ids)
-        prepared = _prepare_qkv_fused(attention, q_proj_output, keys, values, cache, position_ids, prep_qk_bindings) if prep_qk else None
+        prepared = _prepare_qkv_fused(attention, q_proj_output, keys, values, cache if tree is None else _TreeRows(cache),
+                                      position_ids, prep_qk_bindings) if prep_qk else None
         if prepared is not None:
             queries, keys, values, gate = prepared
         else:

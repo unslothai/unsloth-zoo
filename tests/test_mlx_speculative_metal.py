@@ -3117,7 +3117,7 @@ def test_a_qwen4_mask_is_causal_only_while_no_row_passes_the_indexer_top_k(qwen4
 
 
 # Per width, a tree whose branch rows' parents, grandparents and convolution taps are not their neighbours in the block.
-QWEN4_TREES = {3: [-1, 0, 0], 4: [-1, 0, 1, 0], 5: [-1, 0, 1, 0, 3], 6: [-1, 0, 1, 2, 0, 4], 7: [-1, 0, 1, 0, 3, 4, 5],
+QWEN4_TREES = {3: [-1, 0, 0], 4: [-1, 0, 1, 0], 5: [-1, 0, 1, 1, 0], 6: [-1, 0, 1, 2, 0, 4], 7: [-1, 0, 1, 0, 3, 4, 5],
                8: [-1, 0, 1, 0, 3, 4, 5, 6]}
 
 
@@ -3212,6 +3212,62 @@ def test_qwen4_tree_rows_verify_and_commit_as_their_paths_chains(qwen4, monkeypa
         monkeypatch.setattr(inference, "_promote_qwen4_tapes", lambda transaction: None)
         with pytest.raises(RuntimeError, match = "replay tapes"):
             _qwen4_verified(lm, _clone(cache), tokens, block)
+
+
+def test_a_qwen4_draft_tree_preps_its_queries_and_keys_in_one_kernel(qwen4, monkeypatch):
+    from mlx_vlm.models.cache import make_prompt_cache
+    from unsloth_zoo.mlx import inference, speculative as S
+    (model, ids), lm, width = qwen4, qwen4[0].language_model, 5
+    monkeypatch.setattr(inference, "_VERIFY_GDN_VERDICTS", {})
+    monkeypatch.setattr(inference, "_PREP_QK_VERDICTS", {})
+    cache, kernel, rows = make_prompt_cache(lm), inference._prep_qk_kernel(), []
+    lm(mx.array([ids[0][:30]]), cache = cache)
+    monkeypatch.setattr(inference, "_prep_qk_kernel", lambda: lambda **kw: rows.append(kw["output_shapes"][0][2]) or kernel(**kw))
+    with _tree_mode(model, monkeypatch, held = False):
+        engine = S.SpeculativeEngine(model, _rounds_only())
+        engine.add(S.EngineRow(cache = _clone(cache), pending = ids[0][30], prompt = ids[0][:30]))
+        assert inference.tree_verify_matches(engine, width)
+        (block, _), tokens = _tree_block(QWEN4_TREES[width]), ids[1][:width]
+        with monkeypatch.context() as patch:
+            patch.setattr(inference, "_PREP_QK_VERIFY_MIN_ROWS", 99)
+            stock, transaction = _qwen4_verified(lm, _clone(cache), tokens, block)
+        transaction.abort()
+        rows.clear()
+        for _ in range(2):   # the first use checks the kernel against mlx-vlm's prep, the second serves it
+            logits, transaction = _qwen4_verified(lm, _clone(cache), tokens, block)
+            transaction.abort()
+            assert _bits(logits, stock)
+    assert rows == [width] * 2 * sum(not layer.is_linear for layer in lm.layers)
+
+
+def test_a_qwen4_draft_trees_ple_norms_take_one_kernel_each_bit_for_bit(monkeypatch):
+    from mlx_vlm.models.cache import make_prompt_cache
+    from unsloth_zoo.mlx import inference, speculative as S
+    model, ids = _qwen4_model(hidden_size = 2048)   # the released width, where the norm kernel's reduction applies
+    lm, width = model.language_model, 5
+    monkeypatch.setattr(inference, "_VERIFY_GDN_VERDICTS", {})
+    monkeypatch.setattr(inference, "_QWEN4_PREFILL_VERDICTS", {})
+    ple = [layer.ple for layer in lm.layers if "ple" in layer]
+    weights, kernel, normed = {id(getattr(m, n).weight) for m in ple for n in ("norm_key", "norm_query", "norm_conv")}, inference._qwen4_hc_norm, []
+    monkeypatch.setattr(inference, "_qwen4_hc_norm", lambda x, w, *a: normed.append(id(w) in weights) or kernel(x, w, *a))
+    cache = make_prompt_cache(lm)
+    lm(mx.array([ids[0][:30]]), cache = cache)
+    with _tree_mode(model, monkeypatch, held = False):
+        engine = S.SpeculativeEngine(model, _rounds_only())
+        engine.add(S.EngineRow(cache = _clone(cache), pending = ids[0][30], prompt = ids[0][:30]))
+        assert inference.tree_verify_matches(engine, width)
+        (block, _), tokens = _tree_block(QWEN4_TREES[width]), ids[1][:width]
+        with monkeypatch.context() as patch:
+            patch.setattr(inference, "_qwen4_group_norm_fits", lambda norm: False)
+            stock, transaction = _qwen4_verified(lm, _clone(cache), tokens, block)
+        transaction.abort()
+        normed.clear()
+        for _ in range(2):   # the first use checks each norm against mlx-vlm's, the second serves it
+            logits, transaction = _qwen4_verified(lm, _clone(cache), tokens, block)
+            transaction.abort()
+            assert _bits(logits, stock)
+    assert normed.count(True) == 2 * 3 * len(ple) > 0
+    assert [v for k, v in inference._QWEN4_PREFILL_VERDICTS.items() if k[0] == "group norm"] == [True]
 
 
 def test_load_warms_a_qwen4_drafters_tree_widths_but_not_sized_trees(qwen4, monkeypatch):
@@ -5320,6 +5376,9 @@ def test_fused_gdn_reads_split_windows():
         assert all(mx.array_equal(x, y).item() for x, y in zip(reference, split, strict = True))
         tree = _tree_block([-1, 0, 1, 0, 3])[0]
         pending = (*reference[3:5], a, b, mx.array([3], mx.uint32), mx.array([0, 3, 4], mx.int32))
+        # The recurrence's serial row loop reads no tree index from memory.
+        assert not any(name in source.split("for (uint dv = sg;")[1] for name in ("back[", "fork[")
+                       for source in (inference._VERIFY_GDN_TREE_SOURCE, inference._VERIFY_GDN_TREE_FOLD_SOURCE))
         for folded in (False, True):
             block = functools.partial(inference._verify_gdn_folded_block, pending = pending) if folded else inference._verify_gdn_block
             assert all(mx.array_equal(x, y).item() for x, y in zip(block(joined, *args, tree = tree), block(window, *args, tree = tree), strict = True))
