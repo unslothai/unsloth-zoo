@@ -400,14 +400,11 @@ def resolve_gguf_tensor_locations(
                 rows *= x
             nbytes = ggml_packed_bytes(ggml_type, shape)
             dtype = _GGUF_PREFIX + GGML_TYPE_NAMES[ggml_type]
-            if ggml_type == 43 and int(shape[-1]) % 32 == 0:
-                blocked = rows * (int(shape[-1]) // 32) * 33
-                span = next(e for e in ends if e > info["offset"]) - info["offset"]
-                # Padding (< align bytes) can't explain a span that holds the 1/32 scale bytes.
-                if span >= blocked and blocked - nbytes >= align:
-                    dtype, nbytes = _GGUF_F8_E4M3_B32, blocked
             if info["offset"] + nbytes > size:
                 raise ValueError(f"Unsloth: GGUF tensor {info['name']} extends past the end of {path}.")
+            if ggml_type == 43 and int(shape[-1]) % 32 == 0:
+                span = next((e for e in ends if e > info["offset"]), size) - info["offset"]
+                dtype, nbytes = _gguf_f8_e4m3_layout(info["name"], path, rows, int(shape[-1]), span, align)
             out[info["name"]] = TensorLocation(
                 path=os.path.realpath(path),
                 name=info["name"],
@@ -447,6 +444,40 @@ def _gguf_type_of(st_dtype: str) -> Optional[int]:
     return ggml_type_id(st_dtype[len(_GGUF_PREFIX):])
 
 
+def _gguf_f8_e4m3_layout(name: str, path: str, rows: int, columns: int, span: int, align: int):
+    """(dtype, nbytes) of a ggml type 43 tensor: plain F8_E4M3 (one byte per value) or [e8m0, 32 x e4m3] blocks,
+    whichever payload fits the bytes the file gives it (``span``: up to the next tensor or the end of the file).
+    A payload fits when it is no longer than the span and the span is no longer than the payload padded to the
+    alignment. When both or neither fit, the layout is refused rather than guessed."""
+    plain, blocked = rows * columns, rows * (columns // 32) * 33
+    pad = lambda n: (n + align - 1) // align * align  # noqa: E731
+    fits = [(dt, n) for dt, n in ((_GGUF_PREFIX + "F8_E4M3", plain), (_GGUF_F8_E4M3_B32, blocked))
+            if n <= span <= pad(n)]
+    if len(fits) == 1:
+        return fits[0]
+    raise ValueError(
+        f"Unsloth: GGUF tensor {name} in {path} is ggml type 43 with {span} bytes before the next tensor; plain "
+        f"F8_E4M3 takes {plain} ({pad(plain)} aligned) and [e8m0, 32 x e4m3] blocks take {blocked} "
+        f"({pad(blocked)} aligned), so its layout is " + ("ambiguous." if fits else "neither.")
+    )
+
+
+def _fp8_view_supported(device: torch.device) -> bool:
+    # CUDA and CPU cast float8_e4m3fn natively; MPS (torch 2.10) and others may not, so they decode with bit math.
+    return device.type in ("cuda", "cpu")
+
+
+def _e4m3_bits_to_float(raw: torch.Tensor) -> torch.Tensor:
+    """e4m3fn bytes to float32 with integer ops only (any device): exact, 0x7f / 0xff are NaN."""
+    x = raw.to(torch.int32)
+    mag = x & 0x7F
+    e, m = mag >> 3, mag & 7
+    normal = (((e + 120) << 23) | (m << 20)).view(torch.float32)
+    value = torch.where(e == 0, m.float() * (2.0 ** -9), normal)
+    value = torch.where((x & 0x80) != 0, -value, value)
+    return torch.where(mag == 0x7F, torch.full_like(value, float("nan")), value)
+
+
 def make_f8_e4m3_block32_decode(columns: int):
     columns = int(columns)
     if columns % 32:
@@ -459,8 +490,13 @@ def make_f8_e4m3_block32_decode(columns: int):
             raise ValueError(f"Unsloth: F8_E4M3 block rows of {columns} columns take {blocks * 33} bytes, got "
                              f"{tuple(raw.shape)}.")
         raw = raw.view(raw.shape[0], blocks, 33)
-        scale = torch.exp2(raw[..., :1].float() - 127.0)
-        values = raw[..., 1:].contiguous().view(torch.float8_e4m3fn).float()
+        e8m0 = raw[..., :1]
+        # OCP MX: an e8m0 scale of 0xff is NaN for the whole block.
+        scale = torch.where(e8m0 == 0xFF, float("nan"), torch.exp2(e8m0.float() - 127.0))
+        if _fp8_view_supported(raw.device):
+            values = raw[..., 1:].contiguous().view(torch.float8_e4m3fn).float()
+        else:
+            values = _e4m3_bits_to_float(raw[..., 1:])
         return (values * scale).reshape(raw.shape[0], columns).to(dtype or torch.float32)
 
     decode.ggml_type = 43
