@@ -660,3 +660,70 @@ def test_compiled_grad_call_keeps_its_route(monkeypatch):
     out = torch.compile(MU._grouped_mm_with_backward_fix, backend = "eager")(x, w, offsets)
     torch.testing.assert_close(out, _reference(x, w.detach(), offsets))
     assert seen == []
+
+
+def _saved_bytes(fn):
+    seen = {}
+
+    def pack(t):
+        storage = t.untyped_storage()
+        seen[storage.data_ptr()] = storage.nbytes()
+        return t
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+        out = fn()
+    return out, sum(seen.values())
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_traced_grouped_mm_saves_its_input_once_not_per_expert(dtype):
+    gen = torch.Generator().manual_seed(0)
+    experts, rows, k, n = 16, 64, 32, 8
+    x = torch.randn(rows, k, generator = gen).to(dtype).requires_grad_()
+    w = torch.randn(experts, k, n, generator = gen).to(dtype).requires_grad_()
+    offsets = torch.arange(1, experts + 1, dtype = torch.int32) * (rows // experts)
+    out, saved = _saved_bytes(lambda: MU._grouped_mm_traced(x, w, offsets))
+    # inputs + weight + routing: a masked [M, K] copy per expert would add experts * M * K elements.
+    budget = x.numel() * x.element_size() + w.numel() * w.element_size() + rows * 8 + 4 * experts
+    assert saved <= budget, (saved, budget)
+    g = torch.randn(out.shape, generator = gen).to(dtype)
+    dx, dw = torch.autograd.grad(out, (x, w), g)
+    x64, w64 = x.detach().double().requires_grad_(), w.detach().double().requires_grad_()
+    want = _reference(x64, w64, offsets)
+    want_dx, want_dw = torch.autograd.grad(want, (x64, w64), g.double())
+    tol = dict(rtol = 1e-5, atol = 1e-5) if dtype == torch.float32 else dict(rtol = 2e-2, atol = 2e-2)
+    torch.testing.assert_close(out.double(), want, **tol)
+    torch.testing.assert_close(dx.double(), want_dx, **tol)
+    torch.testing.assert_close(dw.double(), want_dw, **tol)
+
+
+def test_traced_grouped_mm_training_trace_replays_new_offsets():
+    from torch.fx.experimental.proxy_tensor import make_fx
+    gen = torch.Generator().manual_seed(0)
+    x = torch.randint(-2, 3, (6, 8), generator = gen).float()
+    w = torch.randint(-2, 3, (2, 8, 4), generator = gen).float()
+    g = torch.randint(-2, 3, (6, 4), generator = gen).float()
+
+    def step(x, w, offsets, g):
+        x, w = x.requires_grad_(), w.requires_grad_()
+        out = MU._grouped_mm_traced(x, w, offsets)
+        return (out, *torch.autograd.grad(out, (x, w), g))
+
+    gm = make_fx(step)(x.clone(), w.clone(), torch.tensor([2, 4], dtype = torch.int32), g)
+    for offsets in ([1, 4], [3, 6]):
+        offsets = torch.tensor(offsets, dtype = torch.int32)
+        x64, w64 = x.double().requires_grad_(), w.double().requires_grad_()
+        want = _reference(x64, w64, offsets)
+        want = (want, *torch.autograd.grad(want, (x64, w64), g.double()))
+        for got, ref in zip(gm(x.clone(), w.clone(), offsets, g), want):
+            torch.testing.assert_close(got.double(), ref)
+
+
+@pytest.mark.parametrize("pair", [(torch.float16, torch.bfloat16), (torch.bfloat16, torch.float16)])
+def test_traced_wgrad_under_the_other_16bit_autocast(pair):
+    operand, autocast = pair
+    x, g = torch.randn(4, 2).to(operand), torch.randn(4, 3).to(operand)
+    offsets = torch.tensor([2, 4], dtype = torch.int32)
+    with torch.autocast("cpu", dtype = autocast):
+        dw = MU._grouped_wgrad_traced(x, g, offsets)
+    assert dw.dtype == operand
