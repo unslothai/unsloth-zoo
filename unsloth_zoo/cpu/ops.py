@@ -670,7 +670,7 @@ def _score_labelled_rows_only(trl_utils):
 def patch_trl_fused_lm_head():
     """TRL 1.x SFTTrainer always computes loss through a fused LM head whose Triton kernel is None without Triton, so
     CPU training and evaluate() fail; keep it on CUDA/XPU, route other devices to cpu_chunked_log_probs. Idempotent.
-    """
+    Id-set calls or an unknown contract stay on TRL's kernel."""
     try:
         from trl.trainer import utils as trl_utils
     except Exception:
