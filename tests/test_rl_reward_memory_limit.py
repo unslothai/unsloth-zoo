@@ -34,6 +34,7 @@ pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason = "
 
 BIG = 4 << 30      # 4 GiB, far above the cap
 SMALL = 64 << 20   # 64 MiB, well inside it
+MID = 1 << 30      # 1 GiB, above the 512 MiB cap: proves no cap without committing 4 GiB uncapped
 
 
 def _reward(n):
@@ -73,9 +74,9 @@ def test_default_is_unbounded(monkeypatch):
     monkeypatch.delenv("UNSLOTH_RL_REWARD_MAX_MEMORY_MB", raising = False)
     assert R._resolve_memory_limit(None) is None
     assert R._resolve_memory_limit(0) is None
-    # No cap configured: the same 4 GiB request is served, as before (zero filled lazily, so cheap).
+    # No cap configured: a request above the cap is served, as before.
     uncapped = execute_with_time_limit(60, backend = "process", start_method = "fork")(lambda n: len(bytearray(n)))
-    assert uncapped(BIG) == BIG
+    assert uncapped(MID) == MID
 
 
 def test_bad_env_value_is_rejected(monkeypatch):
@@ -115,7 +116,7 @@ def test_catch_all_helper_caps_memory(monkeypatch):
         assert play(strategy, SMALL) == SMALL  # same helper, still alive
         assert R._catch_all_helper[0] is helper and helper.poll() is None
         # A different limit respawns the helper with it.
-        assert execute_with_time_limit(60)(_play)(strategy, BIG) == BIG
+        assert execute_with_time_limit(60)(_play)(strategy, MID) == MID
         assert R._catch_all_helper[4] is None and R._catch_all_helper[0] is not helper
     finally:
         R._stop_catch_all_helper()
