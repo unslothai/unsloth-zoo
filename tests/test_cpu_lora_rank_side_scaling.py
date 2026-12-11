@@ -168,6 +168,18 @@ def test_peft_forward_kept_for_adapter_names(stock_forward):
     assert torch.equal(model(x, adapter_names = names), ref)
 
 
+def test_peft_forward_kept_for_decode_rows(stock_forward):
+    model = _model(torch.float32)
+    layer = model.base_model.model.up
+    assert ops._rank_side_scaling(layer, torch.randn(ROWS, WIDTH), (), {}) == [("default", 2.0)]
+    assert ops._rank_side_scaling(layer, torch.randn(2, ROWS // 2 - 1, WIDTH), (), {}) is None
+    assert ops._rank_side_scaling(layer, torch.randn(1, 1, WIDTH), (), {}) is None
+    x = torch.randn(1, WIDTH)
+    ref = _run(copy.deepcopy(model), x, None, False, stock_forward)
+    new = _run(model, x, None, True, stock_forward)
+    assert torch.equal(new[0], ref[0]) and torch.equal(new[1], ref[1])
+
+
 def test_peft_forward_kept_under_compile(monkeypatch, stock_forward):
     model = _model(torch.float32)
     x = torch.randn(ROWS, WIDTH)

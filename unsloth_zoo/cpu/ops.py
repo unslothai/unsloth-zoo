@@ -1250,9 +1250,15 @@ def patch_peft_lora_autocast_input():
     return True
 
 
+_RANK_SCALING_MIN_ROWS = 32
+
+
 def _rank_side_scaling(layer, x, args, kwargs):
     """(adapter, scaling) pairs for the rank side, or None for PEFT's forward. Power-of-two scales keep bits exact."""
     if not isinstance(x, torch.Tensor) or x.device.type != "cpu" or args or kwargs:
+        return None
+    # Decode-sized inputs: the saved multiply is cheaper than this check (net +2-27 us per call below 32 rows).
+    if x.dim() == 0 or x.numel() < _RANK_SCALING_MIN_ROWS * x.shape[-1]:
         return None
     # Compiled: keep PEFT's graph (Inductor fuses the multiply; moving it was +2.4% per step, Qwen3-0.6B, 4 threads).
     if torch.compiler.is_compiling():
