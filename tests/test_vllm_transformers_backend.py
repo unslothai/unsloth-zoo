@@ -169,8 +169,9 @@ def _linear(weight, output_sizes = None):
     return module
 
 
-def _vllm_transformers_backend_llama(hf):
-    """vLLM's layout when the QKV fuser does not fire: q / k / v stay separate linears."""
+def _vllm_transformers_backend_llama(hf, fused_mlp = True):
+    """vLLM's layout when the QKV fuser does not fire: q / k / v stay separate linears.
+    The GLU fuser rewrites the forward the same way, so on a compiled MLP gate / up stay separate too."""
     sd = hf.state_dict()
     root, model, layers = torch.nn.Module(), torch.nn.Module(), torch.nn.ModuleList()
     model.embed_tokens = _linear(sd["model.embed_tokens.weight"])
@@ -182,7 +183,10 @@ def _vllm_transformers_backend_llama(hf):
             setattr(attn, name, _linear(sd[f"{p}.self_attn.{name}.weight"]))
         layer.self_attn = attn
         gate, up = sd[f"{p}.mlp.gate_proj.weight"], sd[f"{p}.mlp.up_proj.weight"]
-        mlp.gate_up_proj = _linear(torch.cat([gate, up]), [gate.shape[0], up.shape[0]])
+        if fused_mlp:
+            mlp.gate_up_proj = _linear(torch.cat([gate, up]), [gate.shape[0], up.shape[0]])
+        else:
+            mlp.gate_proj, mlp.up_proj = _linear(gate), _linear(up)
         mlp.down_proj = _linear(sd[f"{p}.mlp.down_proj.weight"])
         layer.mlp = mlp
         layer.input_layernorm = _linear(sd[f"{p}.input_layernorm.weight"])
@@ -191,13 +195,14 @@ def _vllm_transformers_backend_llama(hf):
     model.layers = layers
     root.model = model
     root.lm_head = _linear(sd["lm_head.weight"])
-    root.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+    root.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]} if fused_mlp else {}
     engine = types.SimpleNamespace(model_executor = types.SimpleNamespace(
         driver_worker = types.SimpleNamespace(model_runner = types.SimpleNamespace(model = root))))
     return types.SimpleNamespace(llm_engine = engine)
 
 
-def test_separate_qkv_linears_reach_training():
+@pytest.mark.parametrize("fused_mlp", [True, False])
+def test_separate_qkv_linears_reach_training(fused_mlp):
     vllm_utils = _vllm_utils()
     transformers = pytest.importorskip("transformers")
     config = transformers.LlamaConfig(
@@ -209,11 +214,12 @@ def test_separate_qkv_linears_reach_training():
     for param in hf.parameters():
         torch.nn.init.normal_(param)
     state_dict, _ = vllm_utils._get_vllm_state_dict(
-        _vllm_transformers_backend_llama(hf), return_state_dict = True, config = config,
+        _vllm_transformers_backend_llama(hf, fused_mlp), return_state_dict = True, config = config,
     )
     for kk in range(config.num_hidden_layers):
-        for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
-            key = f"model.layers.{kk}.self_attn.{name}.weight"
+        keys = [f"model.layers.{kk}.self_attn.{name}.weight" for name in ("q_proj", "k_proj", "v_proj", "o_proj")]
+        keys += [f"model.layers.{kk}.mlp.{name}.weight" for name in ("gate_proj", "up_proj", "down_proj")]
+        for key in keys:
             assert key in state_dict, key
             assert torch.equal(state_dict[key], hf.state_dict()[key]), key
 
