@@ -7005,11 +7005,12 @@ def quantize_gguf(
         return shlex.quote(s)
 
     # Q2_K_L is an Unsloth preset (q2_k base + selective upcasts), not a native
-    # llama.cpp ftype. Recipe: token_embd->Q4_K, output->Q6_K, every
-    # ffn_down/ffn_down_exps->Q3_K. llama-quantize matches --tensor-type via
-    # regex_search first-match-wins, so chain the more-specific MoE pattern
-    # first; the leading `\.` anchors on the GGUF path separator so the
-    # override doesn't leak into other tensors containing "ffn_down".
+    # llama.cpp ftype. Recipe: token_embd->Q6_K, output->Q6_K, every
+    # ffn_down/ffn_down_exps->Q3_K. token_embd must not go below Q6_K: on a
+    # tied-embedding GGUF (no output.weight) --token-embedding-type also sets
+    # the shared LM head, so Q4_K would leave Q2_K_L worse than plain q2_k.
+    # --tensor-type is regex_search first-match-wins: MoE pattern first, and
+    # the leading `\.` keeps it off other tensors containing "ffn_down".
     _display_quant_type = quant_type
     _extra_flags = ""
     _is_q2_k_l_preset = str(quant_type).strip().lower() == "q2_k_l"
@@ -7018,7 +7019,7 @@ def quantize_gguf(
             '--tensor-type "\\.ffn_down_exps=Q3_K" '
             '--tensor-type "\\.ffn_down=Q3_K" '
             '--output-tensor-type Q6_K '
-            '--token-embedding-type Q4_K '
+            '--token-embedding-type Q6_K '
         )
         quant_type = "q2_k"
 
@@ -7044,7 +7045,7 @@ def quantize_gguf(
             print(
                 "Unsloth: Expanding Q2_K_L preset "
                 "(q2_k base, .ffn_down_exps=Q3_K + .ffn_down=Q3_K, "
-                "output=Q6_K, token_embd=Q4_K)."
+                "output=Q6_K, token_embd=Q6_K)."
             )
 
     try:
