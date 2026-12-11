@@ -2939,6 +2939,38 @@ def test_ple_runs_leave_the_shards_alone_when_packing_fails(monkeypatch):
     assert all(shard[name] is array for shard, arrays in zip(shards, before) for name, array in zip(inference._PLE_FIELDS, arrays))
 
 
+def test_disk_ple_read_ahead_reads_the_next_chunks_rows(qwen4, monkeypatch):
+    from mlx_vlm.models.cache import ArraysCache
+    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpNGramEmbedding
+    from unsloth_zoo.mlx import inference, offload
+
+    model, ids = qwen4
+    ngram = next(m for _, m in model.named_modules() if type(m) is Qwen4ExpNGramEmbedding)
+    table, ctx, eos = ngram.ngram_embedding, ngram.context_len, ngram.eos_token_id
+    prompt = ids[0][:50]  # repeats every 29 tokens
+    prompt[9] = prompt[38] = eos  # resets inside chunks' histories
+    prompt[47] += 1  # the chunk at 29 then shares only its first 16 tokens with the one at 0
+    monkeypatch.setattr(offload, "DiskEmbedding", type(table))  # the read-ahead serves tables with a row cache
+    monkeypatch.setattr(table, "_cache", object(), raising = False)
+    monkeypatch.setattr(table, "prefetch", prefetch := Mock(), raising = False)
+    monkeypatch.setattr(inference, "_PLE_AHEAD_TOKENS", 4)
+
+    def stock_rows(start, end):  # the rows the model hashes for prompt[start:end]
+        probe = inference._PLEHashProbe(ngram, mx.array([([eos] * ctx + prompt)[start:start + ctx]], mx.int64))
+        Qwen4ExpNGramEmbedding.__call__(probe, mx.array([prompt[start:end]]), probe)
+        return probe.indices.tolist()
+
+    with inference.disk_ple_read_ahead(model):
+        inference.note_prefill_prompt(model, prompt)
+        # In order, from inside the prompt (a cached prefix), then a decode-sized call that reads nothing ahead.
+        for start, end in ((0, 20), (20, 40), (29, 49), (0, 3)):
+            ngram(mx.array([prompt[start:end]]), ArraysCache(4))
+            inference._ple_ahead_pool().submit(lambda: None).result()
+        assert type(ngram) is not Qwen4ExpNGramEmbedding
+    assert type(ngram) is Qwen4ExpNGramEmbedding and inference._PLE_AHEAD_PROMPTS not in vars(model)
+    assert [call.args[0].tolist() for call in prefetch.call_args_list] == [stock_rows(20, 40), stock_rows(40, 50), stock_rows(49, 50)]
+
+
 def test_resident_ple_lookup_accepts_the_training_wrapper_in_eval(qwen4, monkeypatch):
     from mlx_vlm.models.qwen4_exp import language
     from unsloth_zoo.mlx import compile as mc, inference, utils

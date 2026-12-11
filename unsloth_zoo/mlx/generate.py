@@ -4180,6 +4180,8 @@ class _VLMBatchSession:
         input_ids, prompt_kwargs = self._prepare(request)
         row_processors = adapter._row_logits_processors([request])
         token_ids = input_ids.tolist()
+        from .inference import note_prefill_prompt
+        note_prefill_prompt(adapter.model, token_ids[0])
         prefill, row_ids, row_kwargs = self._resume(request, token_ids[0], prompt_kwargs)
         layout = None if prefill is None else _decode_layout(prefill.cache, prefill.quantize)
         if self._pending and layout != self._cache_layout:
@@ -4638,6 +4640,8 @@ class _SpeculativeBatchSession:
             processors = _row_processors(request), uid = row, drafts = request.drafts,
         )
         prefix = self._resume(request.prompt_cache_state, pending.prompt, input_ids, mask, extra)
+        from .inference import note_prefill_prompt
+        note_prefill_prompt(adapter.model, pending.prompt)
         state = _PendingResult(
             detokenizer = _new_detokenizer(self.tokenizer, require_independent = True),
             scanner = _StopStringScanner(adapter.defaults.stop_strings),

@@ -618,6 +618,18 @@ class DiskEmbedding(nn.Module):
                 cache.rows[slots[miss]] = np.concatenate([view[miss] for view in views], axis = 1)
                 cache.ids[slots[miss]] = ids[miss]
 
+    def prefetch(self, ids):
+        """Read the rows of ``ids`` the row cache lacks into it, as a lookup would; nothing without a row cache."""
+        if self._cache is None:
+            return
+        ids = np.unique(np.asarray(ids, dtype = np.int64).reshape(-1))
+        ids = ids[(ids >= 0) & (ids < self._offsets[-1])]
+        shard = np.searchsorted(self._offsets, ids, side = "right") - 1
+        local = ids - self._offsets[shard]
+        on_disk = local >= np.asarray([table.resident for table in self._tables], dtype = np.int64)[shard]
+        if on_disk.any():
+            self._read_uncached(shard[on_disk], local[on_disk], self._tables[0].buffers(int(on_disk.sum())))
+
     def _lookup(self, unique):
         tables, offsets = self._tables, self._offsets
         shard = np.searchsorted(offsets, unique, side = "right") - 1
