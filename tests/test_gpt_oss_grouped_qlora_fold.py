@@ -1,3 +1,19 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 """gpt-oss NF4 grouped QLoRA: the expert LoRA goes through moe_lora_fold (base + s (x @ A) @ B, fp32 accumulate, one
 rounding) where the Triton grouped policy takes the base GEMM. The fold keeps a LoRA delta far below half a bf16 ulp of
 the base output, which the separated sum (base rounded first) drops; UNSLOTH_MOE_LORA_FOLD=0 restores the separated
@@ -14,7 +30,7 @@ if not torch.cuda.is_available():
 pytest.importorskip("bitsandbytes")
 pytest.importorskip("peft")
 
-from test_gpt_oss_grouped_qlora import E, H, _Experts, _lora_wrap, _rel, _routing, _run, needs_grouped_mm
+from test_gpt_oss_grouped_qlora import H, _Experts, _lora_wrap, _rel, _routing, _run, needs_grouped_mm
 
 from unsloth_zoo.temporary_patches import gpt_oss_grouped_qlora as gq
 from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
