@@ -259,7 +259,6 @@ def _compiled_graphs(model, sizes, patched, stock):
 
 
 def test_row_cutoff_adds_no_compile_guard(stock_forward):
-    # The row cutoff must not be traced: with dynamic rows it guarded on 32 and recompiled when crossing it.
     model = _model(torch.float32)
     sizes = (24, 40, 30, 48)
     ref_graphs, ref = _compiled_graphs(copy.deepcopy(model), sizes, False, stock_forward)

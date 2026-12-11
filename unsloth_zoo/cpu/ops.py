@@ -1261,7 +1261,7 @@ def _rank_side_scaling(layer, x, args, kwargs):
     # Checked before the row cutoff, which would otherwise be traced as a shape guard.
     if torch.compiler.is_compiling():
         return None
-    # Decode-sized inputs: the saved multiply is cheaper than this check (net +2-27 us per call below 32 rows).
+    # Below 32 rows the check costs more than the multiply it saves (net +2-27 us per call).
     if x.dim() == 0 or x.numel() < _RANK_SCALING_MIN_ROWS * x.shape[-1]:
         return None
     if getattr(layer, "disable_adapters", True) or getattr(layer, "merged", True):
