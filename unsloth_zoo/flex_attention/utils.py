@@ -165,6 +165,7 @@ try:
     # graph's private pool, which lives as long as the graph. Shared by key within one capture where torch can name the
     # capturing graph and release with its capture cycle; otherwise each call builds its own (a graph temporary).
     # reset() lets a graph be captured again, and a mask from the earlier cycle is written only by that cycle's replay.
+    # Also per capturing stream: a stream forked before another built the mask has no captured dependency on its write.
     _CAPTURE_BUILT_BLOCK_MASKS = weakref.WeakKeyDictionary()
     _capturing_graph = getattr(getattr(torch.cuda, "CUDAGraph", None), "get_currently_capturing_graph", None)
 
@@ -174,6 +175,7 @@ try:
         try:
             with torch.cuda.device(dev):
                 graph = _capturing_graph()
+            stream = torch.cuda.current_stream(dev)
             built = _CAPTURE_BUILT_BLOCK_MASKS.get(graph)
             if built is None:
                 graph_ref = weakref.ref(graph)
@@ -185,7 +187,7 @@ try:
 
                 graph.register_destroy_callback(release)
                 built = _CAPTURE_BUILT_BLOCK_MASKS[graph] = {}
-            return built
+            return built.setdefault(stream, {})
         except Exception:   # no graph object or per-cycle release hook (torch < 2.14), or not weak referenceable
             return None
 
@@ -373,7 +375,8 @@ try:
         def sliding_window(batch_idx, head_idx, q_idx, kv_idx):
             keep = valid[batch_idx, q_idx] & valid[batch_idx, kv_idx]
             return keep & (q_idx >= kv_idx) & (q_idx - kv_idx < window_size)
-        sliding_window.__name__ = sliding_window.__doc__ = f"sliding_window_with_valid_tokens_{window_size}"
+        # No window in the name: formatting a symbolic window_size is a Dynamo error on torch 2.11 to 2.13.
+        sliding_window.__name__ = sliding_window.__doc__ = "sliding_window_with_valid_tokens"
         return sliding_window
 
     def generate_decoding_sliding_window_mask_with_padding(window_size: int, padding_start_idx = None):
