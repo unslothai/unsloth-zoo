@@ -101,7 +101,6 @@ class _GatherCountingHead(PackedHead):
 
 @pytest.mark.parametrize("transform", [{}, {"logit_softcapping": 3.0}, {"logit_scale_multiply": 0.6}])
 def test_packed_head_target_rows_gathered_in_bounded_groups(monkeypatch, transform):
-    # The target-row correction after the vocab loop must not hold [n, H] fp32 copies of every target row.
     monkeypatch.setattr(packed_head, "_VOCAB_CHUNK", 7)
     torch.manual_seed(3)
     V, H = 100, 32
