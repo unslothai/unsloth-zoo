@@ -1083,14 +1083,17 @@ def test_cold_capture_masks_are_shared_in_the_capture_and_die_with_its_graph(mon
     alive = []
     for cycle in range(20):
         utils.clear_block_mask_cache()
-        graph = _FakeGraph()
-        monkeypatch.setitem(build.__globals__, "_capturing_graph", lambda: graph)
+        # The graph lives in a dict the patched lookup reads, so clearing it drops the last reference (a
+        # closure over a `del`eted local is F821 to ruff).
+        current = {"graph": _FakeGraph()}
+        monkeypatch.setitem(build.__globals__, "_capturing_graph", lambda: current["graph"])
         cuda.capturing = {0}
         masks = [build(utils.causal_mask, None, None, 256, 256, device = dev) for _ in range(4)]
         cuda.capturing = set()
         assert all(m is masks[0] for m in masks) and builds[0] == cycle + 1
         alive.append(weakref.ref(masks[0]))
-        del masks, graph
+        del masks
+        current.clear()
         gc.collect()
     assert len(built) == 0 and all(r() is None for r in alive) and len(_pinned(pins)) == 0
 
