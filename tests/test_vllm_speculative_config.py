@@ -400,7 +400,6 @@ def test_load_vllm_wiring():
     budget = src.find("draft_gb = _speculative_draft_gb(user_speculative_config, model_name)", max(async_refusal, 0))
     sizing = src.find("approximate_vllm_memory_usage(", max(budget, 0))
     counted = src.find("extra_weight_bytes=int(draft_gb * 1024 ** 3)", max(sizing, 0))
-    # The KV tiers are picked from the budget left after the draft is charged (a helper since #3595).
     tiers = src.find("_vllm_scheduler_table(memory_left_for_kv_cache_gb)", max(counted, 0))
     bnb = src.find("LoadConfig(load_format='auto')", max(tiers, 0))
     assign = src.find("engine_args['speculative_config'] = user_speculative_config", max(bnb, 0))
