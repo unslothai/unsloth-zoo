@@ -2659,6 +2659,7 @@ def _grouped_mm_runs_on(device):
 _GROUPED_MM_PROBE_COUNTS = (8, 0, 5, 19)
 _GROUPED_MM_TRAINING_PROBE_FAILURE = None
 _GROUPED_MM_LAST_REFUSAL = [None]
+_GROUPED_MM_SUPPORT_DEFERRED = [False]
 
 
 def _grouped_mm_probe_dtype(device):
@@ -2724,9 +2725,8 @@ def _grouped_mm_trains_on(device):
                 if got.shape != ref.shape or not float((got.detach().float() - ref).abs().max()) <= 0.5:
                     raise RuntimeError(f"{name} differs from per-expert matmuls")
         return None
-    except torch.OutOfMemoryError:
-        return None
     except Exception as exc:
+        if _is_out_of_memory(exc): return None
         reason = f"{str(dtype).replace('torch.', '')}, {len(counts)} experts: {type(exc).__name__}: {exc}"
         return reason.splitlines()[0][:240]
 
@@ -2754,6 +2754,7 @@ def _probe_torch_grouped_mm_supported(device = None):
         _TORCH_GROUPED_MM_SUPPORTED = False
     else:
         supported = _grouped_mm_runs_on(device)
+        _GROUPED_MM_SUPPORT_DEFERRED[0] = supported is None
         if supported is None: return False  # out of memory: loop for now, probe again next call
         _TORCH_GROUPED_MM_SUPPORTED = supported
     _GROUPED_MM_TRAINING_PROBE_FAILURE = _GROUPED_MM_LAST_REFUSAL[0]
@@ -2789,12 +2790,29 @@ def _transposed_view_grouped_mm_is_safe():
     global _TRANSPOSED_VIEW_GROUPED_MM_SAFE
     if _TRANSPOSED_VIEW_GROUPED_MM_SAFE is not None:
         return _TRANSPOSED_VIEW_GROUPED_MM_SAFE
+    # Unset after an OOM: a trace re-probes, since an eager probe would graph-break and compiled-only runs never make one.
+    if _TORCH_GROUPED_MM_SUPPORTED is not None and torch.compiler.is_compiling(): return _view_verdict_at_trace()
+    return _resolve_transposed_view_verdict()
+
+
+def _resolve_transposed_view_verdict():
+    global _TRANSPOSED_VIEW_GROUPED_MM_SAFE
     if not _TORCH_GROUPED_MM_AVAILABLE or _grouped_mm_probe_device() is None:
         _TRANSPOSED_VIEW_GROUPED_MM_SAFE = False
         return False
-    # View verdict unset after an OOM: a trace copies (probing there graph-breaks under fullgraph=True); eager calls re-probe.
-    if _TORCH_GROUPED_MM_SUPPORTED is not None and torch.compiler.is_compiling(): return False
     return _run_probe_eagerly(_probe_transposed_view_grouped_mm_is_safe)
+
+
+@_assume_constant_result
+def _view_verdict_at_trace():
+    # Frozen per trace; fake/proxy tracing and CUDA graph capture can't probe, so they copy.
+    try:
+        modes = torch._C._TorchDispatchModeKey
+        if any(torch._C._get_dispatch_mode(key) is not None for key in (modes.FAKE, modes.PROXY)): return False
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing(): return False
+    except Exception:
+        return False
+    return bool(_resolve_transposed_view_verdict())
 
 
 _TRANSPOSED_VIEW_SAFE_BY_KIND = {}
@@ -2981,7 +2999,7 @@ def select_moe_backend():
     backend = _select_moe_backend()
     # Not cached while unsloth imports (its Triton kernels cannot load yet) or in a trace, where the write fails the is
     # None guard and recompiles the caller once.
-    if not _unsloth_importing() and not torch.compiler.is_compiling():
+    if not _unsloth_importing() and not torch.compiler.is_compiling() and not _GROUPED_MM_SUPPORT_DEFERRED[0]:
         _SELECTED_MOE_BACKEND = backend
         apply_cublaslt_grouped_gemm_preference()
     return backend
