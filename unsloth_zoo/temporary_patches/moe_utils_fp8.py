@@ -1294,8 +1294,7 @@ def _fp8_requant_blockwise(W: torch.Tensor, block_shape: tuple, scale_dtype: tor
     _e8m0 = getattr(torch, "float8_e8m0fnu", None)
     if scale_dtype == torch.uint8 or (_e8m0 is not None and scale_dtype == _e8m0):
         # MXFP8: power-of-two scales stored as e8m0 bytes, the smallest 2**e with block_max / 2**e <= 448.
-        # Native float8_e8m0fnu scales take this branch too: encoding against an fp32 scale and rounding it
-        # to e8m0 afterwards leaves the saved values and exponents out of step.
+        # Native e8m0 must take this branch: an fp32 scale rounded to e8m0 later desyncs values and exponents.
         e = torch.ceil(torch.log2((block_max / _FP8_E4M3_MAX).clamp_min(2.0 ** -127))).clamp(-127, 127)
         W_scaled = (W_blocks / torch.exp2(e).unsqueeze(-1).unsqueeze(1)).clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX)
         W_fp8 = W_scaled.reshape(srows * bm, scols * bn)[:rows, :cols].to(torch.float8_e4m3fn)

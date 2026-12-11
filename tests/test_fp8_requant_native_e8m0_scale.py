@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""FP8 expert merge export with native float8_e8m0fnu scales must requantize on the power-of-two grid,
-so the saved E4M3 values and the saved exponents agree (same bytes as the uint8 e8m0 layout)."""
-
 import json
 import mmap
 
@@ -61,7 +58,6 @@ def _export(path, codes, scales, delta):
 
 
 def _oracle(W):
-    # Blockwise power-of-two E4M3 quantization in fp64.
     out = torch.empty_like(W, dtype = torch.float64)
     for c in range(0, W.shape[1], BLOCK[1]):
         blk = W[:, c:c + BLOCK[1]].double()
@@ -72,7 +68,7 @@ def _oracle(W):
 
 def _source():
     raw = torch.arange(3 * 65, dtype = torch.float32).reshape(3, 65).remainder(17).sub(8).mul(0.21875)
-    raw[-1].zero_()  # zero row and a partial final block
+    raw[-1].zero_()
     codes, exps = _fp8_requant_blockwise(raw, BLOCK, torch.uint8)
     return codes, exps, _fp8_dequant_blockwise(codes, exps, block_size = BLOCK)
 
