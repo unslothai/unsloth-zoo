@@ -7857,6 +7857,8 @@ def load_vllm(
     if return_args and (speculative_config not in (None, False) or os.environ.get(_SPECULATIVE_CONFIG_ENV, "").strip()):
         print("Unsloth: speculative_config is not passed on with return_args = True; give it to `vllm serve` directly.")
     user_speculative_config = None if return_args else _vllm_speculative_config(speculative_config, training = training)
+    # Resolved first: prefix caching off turns routing replay off, which keeps the speculation.
+    enable_prefix_caching = _vllm_prefix_caching(enable_prefix_caching)
     # Routing replay drops speculation Model Runner V2 cannot run; decide that before the draft is charged below.
     if _routing_replay_will_drop_speculation(config, user_speculative_config, enable_prefix_caching) \
             and not (use_async or use_engine):
@@ -8126,8 +8128,6 @@ def load_vllm(
             if os.environ.get("VLLM_ATTENTION_BACKEND", "") == "FLASHINFER":
                 del os.environ["VLLM_ATTENTION_BACKEND"]
         pass
-
-        enable_prefix_caching = _vllm_prefix_caching(enable_prefix_caching)
 
         # Use VLLM_USE_V1 for vllm >= 0.7.4 and CUDA >= 8.0
         # [FAILS] for bitsandbytes - https://github.com/unslothai/unsloth/issues/2102
