@@ -2616,6 +2616,8 @@ def _grouped_mm_runs_on(device):
 _GROUPED_MM_PROBE_COUNTS = (8, 0, 5, 19)
 _GROUPED_MM_TRAINING_PROBE_FAILURE = None
 _GROUPED_MM_LAST_REFUSAL = [None]
+# The home probe ran out of memory: no verdict yet, so select_moe_backend must not cache this call's fallback.
+_GROUPED_MM_SUPPORT_DEFERRED = [False]
 
 
 def _grouped_mm_probe_dtype(device):
@@ -2681,9 +2683,8 @@ def _grouped_mm_trains_on(device):
                 if got.shape != ref.shape or not float((got.detach().float() - ref).abs().max()) <= 0.5:
                     raise RuntimeError(f"{name} differs from per-expert matmuls")
         return None
-    except torch.OutOfMemoryError:
-        return None
     except Exception as exc:
+        if _is_out_of_memory(exc): return None   # cuBLAS / hipBLAS allocation failures too: no verdict
         reason = f"{str(dtype).replace('torch.', '')}, {len(counts)} experts: {type(exc).__name__}: {exc}"
         return reason.splitlines()[0][:240]
 
@@ -2711,6 +2712,7 @@ def _probe_torch_grouped_mm_supported(device = None):
         _TORCH_GROUPED_MM_SUPPORTED = False
     else:
         supported = _grouped_mm_runs_on(device)
+        _GROUPED_MM_SUPPORT_DEFERRED[0] = supported is None
         if supported is None: return False  # out of memory: loop for now, probe again next call
         _TORCH_GROUPED_MM_SUPPORTED = supported
     _GROUPED_MM_TRAINING_PROBE_FAILURE = _GROUPED_MM_LAST_REFUSAL[0]
@@ -2746,12 +2748,32 @@ def _transposed_view_grouped_mm_is_safe():
     global _TRANSPOSED_VIEW_GROUPED_MM_SAFE
     if _TRANSPOSED_VIEW_GROUPED_MM_SAFE is not None:
         return _TRANSPOSED_VIEW_GROUPED_MM_SAFE
+    # View verdict unset after an OOM: a trace re-probes at trace time (a graph break would abort fullgraph=True, and
+    # copying until some eager call re-probes copies the whole stack every call of a compiled-only run).
+    if _TORCH_GROUPED_MM_SUPPORTED is not None and torch.compiler.is_compiling(): return _view_verdict_at_trace()
+    return _resolve_transposed_view_verdict()
+
+
+def _resolve_transposed_view_verdict():
+    global _TRANSPOSED_VIEW_GROUPED_MM_SAFE
     if not _TORCH_GROUPED_MM_AVAILABLE or _grouped_mm_probe_device() is None:
         _TRANSPOSED_VIEW_GROUPED_MM_SAFE = False
         return False
-    # View verdict unset after an OOM: a trace copies (probing there graph-breaks under fullgraph=True); eager calls re-probe.
-    if _TORCH_GROUPED_MM_SUPPORTED is not None and torch.compiler.is_compiling(): return False
     return _run_probe_eagerly(_probe_transposed_view_grouped_mm_is_safe)
+
+
+@_assume_constant_result
+def _view_verdict_at_trace():
+    # Dynamo runs this eagerly once per trace and bakes the answer in: no graph break, and no guard on the current
+    # device. Still out of memory: this trace copies. A make_fx / export trace (fake or proxy tensors) or a CUDA graph
+    # capture never runs the probe kernels.
+    try:
+        modes = torch._C._TorchDispatchModeKey
+        if any(torch._C._get_dispatch_mode(key) is not None for key in (modes.FAKE, modes.PROXY)): return False
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing(): return False
+    except Exception:
+        return False
+    return bool(_resolve_transposed_view_verdict())
 
 
 _TRANSPOSED_VIEW_SAFE_BY_KIND = {}
@@ -2938,7 +2960,7 @@ def select_moe_backend():
     backend = _select_moe_backend()
     # Not cached while unsloth imports (its Triton kernels cannot load yet) or in a trace, where the write fails the is
     # None guard and recompiles the caller once.
-    if not _unsloth_importing() and not torch.compiler.is_compiling():
+    if not _unsloth_importing() and not torch.compiler.is_compiling() and not _GROUPED_MM_SUPPORT_DEFERRED[0]:
         _SELECTED_MOE_BACKEND = backend
         apply_cublaslt_grouped_gemm_preference()
     return backend
