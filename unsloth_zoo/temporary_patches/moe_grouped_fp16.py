@@ -86,7 +86,7 @@ if triton is not None:
         E_POW2: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,  # num experts pow2 / tile M / N / K
         ENDS: tl.constexpr, GROUP_M: tl.constexpr = 0, EVEN_K: tl.constexpr = False,  # cumulative ends / L2 row-tile group / K % BLOCK_K == 0
         HAS_A2: tl.constexpr = False, ACC_IN: tl.constexpr = False, BLOCK_K2: tl.constexpr = 16,  # LoRA K segment / C += / K2 tile
-        SCALE_ACC: tl.constexpr = False,
+        SCALE_ACC: tl.constexpr = False,  # fp16 LoRA with |scale| > 1: scale the fp32 acc, not A2, so A2 cannot overflow
     ):
         # ENDS: COUNTS holds cumulative row ends. GROUP_M > 0: 1D grid, GROUP_M row tiles at a time (L2 reuse).
         # HAS_A2: a second K segment, C = A @ B + a2_scale * (A2 @ B2[e]) in one fp32 accumulator (K2 <= BLOCK_K2): a
