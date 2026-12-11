@@ -2619,7 +2619,8 @@ def _probe_torch_grouped_mm_supported(device = None):
             _TORCH_GROUPED_MM_SUPPORTED_BY_KIND[kind] = supported
             # Same eager region: a traced first use of this model must not break again on the view check.
             if kind not in _TRANSPOSED_VIEW_SAFE_BY_KIND:
-                _TRANSPOSED_VIEW_SAFE_BY_KIND[kind] = supported and _transposed_view_probe(device)
+                safe = supported and _transposed_view_probe(device)
+                if safe is not None: _TRANSPOSED_VIEW_SAFE_BY_KIND[kind] = safe  # None = out of memory: ask again
         return supported
     if _TORCH_GROUPED_MM_SUPPORTED is not None: return _TORCH_GROUPED_MM_SUPPORTED
 
@@ -2693,15 +2694,19 @@ def _probe_transposed_view_grouped_mm_is_safe(device = None):
     kind = _grouped_mm_foreign_kind(device)
     if kind is not None:
         if kind not in _TRANSPOSED_VIEW_SAFE_BY_KIND:
-            _TRANSPOSED_VIEW_SAFE_BY_KIND[kind] = _transposed_view_probe(device)
+            safe = _transposed_view_probe(device)
+            if safe is None: return False  # out of memory: copy this call, probe again next call
+            _TRANSPOSED_VIEW_SAFE_BY_KIND[kind] = safe
         return _TRANSPOSED_VIEW_SAFE_BY_KIND[kind]
     if _TRANSPOSED_VIEW_GROUPED_MM_SAFE is not None:
         return _TRANSPOSED_VIEW_GROUPED_MM_SAFE
     _TRANSPOSED_VIEW_GROUPED_MM_SAFE = _transposed_view_probe(_grouped_mm_home())
-    return _TRANSPOSED_VIEW_GROUPED_MM_SAFE
+    return bool(_TRANSPOSED_VIEW_GROUPED_MM_SAFE)  # None (out of memory) stays unlatched: copy now, probe again later
 
 
 def _transposed_view_probe(device):
+    """True / False, or None when the probe ran out of memory: no verdict, so callers must not cache it (one OOM at
+    the first MoE forward would otherwise copy the whole expert stack on every later grouped_mm call)."""
     safe = False
     try:
         if _TORCH_GROUPED_MM_AVAILABLE and device is not None and _grouped_mm_survives_out_of_process(device):
@@ -2728,8 +2733,9 @@ def _transposed_view_probe(device):
                 elif (r_view - ref).abs().max().item() > 1e-2:      # view not stable across calls
                     ok = False; break
             safe = ok
-    except Exception:
-        safe = False   # anything unexpected -> keep the safe contiguous copy
+    except Exception as exc:
+        # Out of memory says nothing about the view path; anything else unexpected -> keep the safe contiguous copy.
+        safe = None if _is_out_of_memory(exc) else False
     return safe
 
 
