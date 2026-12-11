@@ -77,13 +77,15 @@ def flaky(monkeypatch):
         state["fail"], state["exc"] = fail, exc if exc is not None else _OOM("CUDA out of memory. Tried to allocate 2 MiB")
     state["arm"] = arm
     yield state
-    # Dynamo caches its rule for the stand-in torch._grouped_mm: clear it so later tests trace the native op (torch 2.9).
+    # Dynamo caches its rule for the stand-in torch._grouped_mm: rebuild that map now, with the real op restored, so later
+    # tests trace the native op (torch 2.9). Rebuilt lazily instead, it would capture whatever the next fixture mocks.
     monkeypatch.undo()
     torch._dynamo.reset()
     from torch._dynamo import trace_rules
-    for value in list(vars(trace_rules).values()):
-        if callable(getattr(value, "cache_clear", None)):
-            value.cache_clear()
+    rule_map = getattr(trace_rules, "get_torch_obj_rule_map", None)
+    if callable(getattr(rule_map, "cache_clear", None)):
+        rule_map.cache_clear()
+        rule_map()
 
 
 def _compiled_block(fullgraph):
@@ -175,12 +177,25 @@ def test_trace_reprobe_still_out_of_memory_copies_without_device_guard(flaky, mo
 def test_training_probe_cublas_alloc_failure_is_no_verdict(flaky):
     alloc = RuntimeError("CUDA error: CUBLAS_STATUS_ALLOC_FAILED when calling `cublasCreate(handle)`")
     flaky["arm"](1, alloc)
-    assert M._grouped_mm_trains_on(_CPU) is None
+    assert M._grouped_mm_trains_on(_CPU) is M._PROBE_OUT_OF_MEMORY   # distinct from None (it trains)
     assert flaky["fail"] == 0, "the training-shaped probe never ran"
     flaky["arm"](1, alloc)
     flaky["pass_first"] = 1
-    assert _REAL_RUNS_ON(_CPU) is True, M._GROUPED_MM_LAST_REFUSAL[0]
+    # The gradients were never checked: no verdict (None), never a pass, and no refusal either.
+    assert _REAL_RUNS_ON(_CPU) is None
     assert M._GROUPED_MM_LAST_REFUSAL[0] is None
+    assert _REAL_RUNS_ON(_CPU) is True
+
+
+@pytest.mark.parametrize("exc", [None, RuntimeError("HIPBLAS_STATUS_ALLOC_FAILED when calling `hipblasCreate(handle)`")])
+def test_training_probe_out_of_memory_defers_support(flaky, monkeypatch, exc):
+    monkeypatch.setattr(M, "_grouped_mm_runs_on", _REAL_RUNS_ON)
+    monkeypatch.setattr(M, "_GROUPED_MM_SUPPORT_DEFERRED", [False], raising = False)
+    flaky["arm"](1, exc)
+    flaky["pass_first"] = 1   # the single-expert smoke call passes; the training-shaped probe runs out of memory
+    assert M._probe_torch_grouped_mm_supported() is False
+    assert M._TORCH_GROUPED_MM_SUPPORTED is None, "an out-of-memory training probe latched support"
+    assert M._probe_torch_grouped_mm_supported() is True
 
 
 def test_backend_not_cached_while_support_probe_is_out_of_memory(flaky, monkeypatch):
@@ -197,6 +212,104 @@ def test_backend_not_cached_while_support_probe_is_out_of_memory(flaky, monkeypa
     assert M._TORCH_GROUPED_MM_SUPPORTED is None
     assert M.select_moe_backend() == "grouped_mm", "an out-of-memory probe cached the fallback backend"
     assert M._SELECTED_MOE_BACKEND == "grouped_mm"
+
+
+def _deferred_selector(flaky, monkeypatch):
+    monkeypatch.setattr(M, "_grouped_mm_runs_on", _REAL_RUNS_ON)
+    monkeypatch.setattr(M, "_SELECTED_MOE_BACKEND", None)
+    monkeypatch.setattr(M, "_GROUPED_MM_SUPPORT_DEFERRED", [False], raising = False)
+    monkeypatch.setattr(M, "_PROVISIONAL_MOE_BACKEND", [None], raising = False)
+    monkeypatch.delenv("UNSLOTH_MOE_BACKEND", raising = False)
+    for name, value in (("_unsloth_importing", False), ("_rocm_arch_prefers_unsloth_triton", False),
+                        ("_select_grouped_mm_on_triton", False), ("_check_grouped_gemm_available", False),
+                        ("apply_cublaslt_grouped_gemm_preference", False)):
+        monkeypatch.setattr(M, name, lambda *args, _value = value, **kwargs: _value)
+    flaky["arm"](1)
+
+
+def _compiled_selector(fullgraph):
+    from torch._dynamo.utils import counters
+    torch._dynamo.reset()
+    counters.clear()
+    graphs = []
+
+    def backend(gm, example_inputs):
+        graphs.append(gm)
+        return gm.forward
+
+    def route(x):
+        return x * 2 if M.select_moe_backend() == "grouped_mm" else x * 3
+
+    return torch.compile(route, backend = backend, fullgraph = fullgraph), graphs, counters
+
+
+@pytest.mark.parametrize("fullgraph", [True, False])
+def test_compiled_forward_after_deferred_support_never_probes(flaky, monkeypatch, fullgraph):
+    _deferred_selector(flaky, monkeypatch)
+    assert M.select_moe_backend() == "native_torch"   # the last eager warm-up: support deferred by an OOM
+    compiled, graphs, counters = _compiled_selector(fullgraph)
+    calls = flaky["eager_calls"]
+    x = torch.ones(4)
+    assert torch.equal(compiled(x), x * 3)   # the eager fallback, no probe in the trace
+    assert flaky["eager_calls"] == calls and not counters["graph_break"], dict(counters["graph_break"])
+    assert M.select_moe_backend() == "grouped_mm"   # an eager call re-probes and caches
+    assert torch.equal(compiled(x), x * 2)
+
+
+@pytest.mark.parametrize("fullgraph", [True, False])
+def test_deferred_support_check_is_traceable(flaky, monkeypatch, fullgraph):
+    from torch._dynamo.utils import counters
+    _deferred_selector(flaky, monkeypatch)
+    assert M._check_torch_grouped_mm_supported() is False and M._TORCH_GROUPED_MM_SUPPORTED is None
+    torch._dynamo.reset()
+    counters.clear()
+    calls = flaky["eager_calls"]
+    compiled = torch.compile(lambda x: x * 2 if M._check_torch_grouped_mm_supported() else x * 3,
+                             backend = "eager", fullgraph = fullgraph)
+    x = torch.ones(4)
+    assert torch.equal(compiled(x), x * 3)
+    assert flaky["eager_calls"] == calls and not counters["graph_break"], dict(counters["graph_break"])
+
+
+def test_strict_export_never_runs_the_view_probe(flaky, monkeypatch):
+    if not isinstance(getattr(torch.compiler, "_is_exporting_flag", None), bool):
+        pytest.skip("this torch has no export flag to read")
+    monkeypatch.setattr(M, "_GROUPED_MM_HOMOGENEOUS", True)
+    flaky["arm"](1)
+    assert M._probe_torch_grouped_mm_supported() is True and M._TRANSPOSED_VIEW_GROUPED_MM_SAFE is None
+    probes = flaky["view_probes"]
+
+    class Block(torch.nn.Module):
+        def forward(self, x, w, offs):
+            return M._grouped_mm_native(x, w, offs)
+
+    x, w, offs = _inputs(12)
+    torch._dynamo.reset()
+    torch.export.export(Block(), (x.detach(), w.detach(), offs), strict = True)
+    assert flaky["view_probes"] == probes and M._TRANSPOSED_VIEW_GROUPED_MM_SAFE is None
+
+
+def test_trace_view_probe_skips_a_capture_on_the_probed_card(flaky, monkeypatch):
+    import contextlib
+    current = {"index": 1}
+
+    @contextlib.contextmanager
+    def device(index):
+        saved, current["index"] = current["index"], getattr(index, "index", index)
+        try:
+            yield
+        finally:
+            current["index"] = saved
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device", device)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: current["index"] == 0)
+    monkeypatch.setattr(M, "_GROUPED_MM_HOME", ("cuda", 0), raising = False)
+    monkeypatch.setattr(M, "_TORCH_GROUPED_MM_SUPPORTED", True)
+    probes = flaky["view_probes"]
+    # cuda:1 is current while cuda:0, where the probe runs and syncs, is capturing.
+    assert M._view_verdict_at_trace() is False
+    assert flaky["view_probes"] == probes and M._TRANSPOSED_VIEW_GROUPED_MM_SAFE is None
 
 
 def test_cold_trace_still_probes_eagerly(flaky, monkeypatch):

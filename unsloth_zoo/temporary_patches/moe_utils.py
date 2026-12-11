@@ -2512,6 +2512,8 @@ def _check_torch_grouped_mm_supported(device = None):
             if not _TORCH_GROUPED_MM_AVAILABLE: return False
             return _run_probe_eagerly(lambda: _probe_torch_grouped_mm_supported(device))
     if _TORCH_GROUPED_MM_SUPPORTED is not None: return _TORCH_GROUPED_MM_SUPPORTED
+    # Deferred by an OOM: a trace takes the fallback (a probe there breaks the graph); eager calls probe again.
+    if _GROUPED_MM_SUPPORT_DEFERRED[0] and torch.compiler.is_compiling(): return False
     # Definitive negatives stay traceable so fullgraph traces don't break.
     if not _TORCH_GROUPED_MM_AVAILABLE or _grouped_mm_probe_device() is None:
         _TORCH_GROUPED_MM_SUPPORTED = False
@@ -2676,14 +2678,20 @@ def _grouped_mm_runs_on(device):
     except Exception as exc:
         # Out of memory says nothing about the kernel: no verdict, so the next call probes again.
         return None if _is_out_of_memory(exc) else False
-    _GROUPED_MM_LAST_REFUSAL[0] = _grouped_mm_trains_on(device)
-    return _GROUPED_MM_LAST_REFUSAL[0] is None
+    refusal = _grouped_mm_trains_on(device)
+    if refusal is _PROBE_OUT_OF_MEMORY: return None   # never a pass: the gradients were not checked
+    _GROUPED_MM_LAST_REFUSAL[0] = refusal
+    return refusal is None
 
 
 _GROUPED_MM_PROBE_COUNTS = (8, 0, 5, 19)
 _GROUPED_MM_TRAINING_PROBE_FAILURE = None
 _GROUPED_MM_LAST_REFUSAL = [None]
 _GROUPED_MM_SUPPORT_DEFERRED = [False]
+# _grouped_mm_trains_on ran out of memory (BLAS allocation failures too): no verdict, unlike None (it trains).
+_PROBE_OUT_OF_MEMORY = "out of memory"
+# Fallback an eager select_moe_backend chose while support was deferred: a trace reads it instead of probing.
+_PROVISIONAL_MOE_BACKEND = [None]
 
 
 def _grouped_mm_probe_dtype(device):
@@ -2750,7 +2758,7 @@ def _grouped_mm_trains_on(device):
                     raise RuntimeError(f"{name} differs from per-expert matmuls")
         return None
     except Exception as exc:
-        if _is_out_of_memory(exc): return None
+        if _is_out_of_memory(exc): return _PROBE_OUT_OF_MEMORY
         reason = f"{str(dtype).replace('torch.', '')}, {len(counts)} experts: {type(exc).__name__}: {exc}"
         return reason.splitlines()[0][:240]
 
@@ -2827,13 +2835,27 @@ def _resolve_transposed_view_verdict():
     return _run_probe_eagerly(_probe_transposed_view_grouped_mm_is_safe)
 
 
+def _probe_card_capturing():
+    """A CUDA / XPU graph capture on the current device or on the card the view probe runs on (it syncs)."""
+    for backend in (getattr(torch, "cuda", None), getattr(torch, "xpu", None)):
+        capturing = getattr(backend, "is_current_stream_capturing", None)
+        if capturing is None or not backend.is_available(): continue
+        if capturing(): return True
+        home = _GROUPED_MM_HOME
+        if home is not None and home[0] == ("cuda" if backend is torch.cuda else "xpu"):
+            with backend.device(home[1]):
+                if capturing(): return True
+    return False
+
+
 @_assume_constant_result
 def _view_verdict_at_trace():
     # Frozen per trace; fake/proxy tracing and CUDA graph capture can't probe, so they copy.
     try:
         modes = torch._C._TorchDispatchModeKey
         if any(torch._C._get_dispatch_mode(key) is not None for key in (modes.FAKE, modes.PROXY)): return False
-        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing(): return False
+        if _exporting(): return False   # strict export traces with Dynamo too: no real kernels at export time
+        if _probe_card_capturing(): return False
     except Exception:
         return False
     return bool(_resolve_transposed_view_verdict())
@@ -3020,18 +3042,26 @@ def select_moe_backend():
     global _SELECTED_MOE_BACKEND
     if _SELECTED_MOE_BACKEND is not None:
         return _SELECTED_MOE_BACKEND
+    # Support deferred by an OOM: a trace reuses the eager fallback rather than re-selecting (probes break graphs).
+    if _PROVISIONAL_MOE_BACKEND[0] is not None and torch.compiler.is_compiling():
+        return _PROVISIONAL_MOE_BACKEND[0]
     backend = _select_moe_backend()
     # Not cached while unsloth imports (its Triton kernels cannot load yet) or in a trace, where the write fails the is
     # None guard and recompiles the caller once.
-    if not _unsloth_importing() and not torch.compiler.is_compiling() and not _GROUPED_MM_SUPPORT_DEFERRED[0]:
-        _SELECTED_MOE_BACKEND = backend
-        apply_cublaslt_grouped_gemm_preference()
+    if not _unsloth_importing() and not torch.compiler.is_compiling():
+        if _GROUPED_MM_SUPPORT_DEFERRED[0]:
+            _PROVISIONAL_MOE_BACKEND[0] = backend   # eager calls keep re-selecting until support has a verdict
+        else:
+            _PROVISIONAL_MOE_BACKEND[0] = None
+            _SELECTED_MOE_BACKEND = backend
+            apply_cublaslt_grouped_gemm_preference()
     return backend
 
 
 def _clear_selected_moe_backend():
     global _SELECTED_MOE_BACKEND
     _SELECTED_MOE_BACKEND = None
+    _PROVISIONAL_MOE_BACKEND[0] = None
 
 
 select_moe_backend.cache_clear = _clear_selected_moe_backend
