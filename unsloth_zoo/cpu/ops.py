@@ -1254,8 +1254,12 @@ def _rank_side_scaling(layer, x, args, kwargs):
     """PEFT forms lora_B(lora_A(x)) * scaling: a full [tokens, out_features] multiply forward and backward per LoRA
     layer, even at scaling 1. A power of two scales exactly, so lora_B(lora_A(x) * scaling) has the same bits with the
     multiply on the [tokens, r] side (or none at scaling 1). Returns the active (adapter, scaling) pairs when every
-    one is vanilla, bias free and power of two scaled on a CPU input, else None (PEFT's forward runs)."""
+    one is vanilla, bias free and power of two scaled on a CPU input, else None (PEFT's forward runs). Compiled
+    layers keep PEFT's graph: Inductor fuses the multiply there, and the moved one measured slower (Qwen3-0.6B, 4
+    threads: +2.4% per step)."""
     if not isinstance(x, torch.Tensor) or x.device.type != "cpu" or args or kwargs:
+        return None
+    if torch.compiler.is_compiling():
         return None
     if getattr(layer, "disable_adapters", True) or getattr(layer, "merged", True):
         return None

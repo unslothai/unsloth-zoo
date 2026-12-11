@@ -173,6 +173,27 @@ def test_peft_forward_kept_for_adapter_names(stock_forward):
     assert torch.equal(model(x, adapter_names = names), ref)
 
 
+def test_peft_forward_kept_under_compile(monkeypatch, stock_forward):
+    model = _model(torch.float32)
+    x = torch.randn(ROWS, WIDTH)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    ref, new = _run(copy.deepcopy(model), x, None, False, stock_forward), _run(model, x, None, True, stock_forward)
+    assert new[3] == ref[3] == 4
+
+
+def test_same_bits_compiled(stock_forward):
+    model = _model(torch.float32)
+    x = torch.randn(ROWS, WIDTH)
+    torch._dynamo.reset()
+    LoraLinear.forward = stock_forward
+    ref = torch.compile(copy.deepcopy(model))(x)
+    assert ops.patch_peft_lora_rank_side_scaling()
+    torch._dynamo.reset()
+    new = torch.compile(model)(x)
+    torch._dynamo.reset()
+    assert torch.equal(new, ref)
+
+
 def test_installed_by_cpu_training_defaults(monkeypatch, stock_forward):
     from unsloth_zoo.cpu import trainer
     monkeypatch.delenv("UNSLOTH_CPU_LORA_RANK_SCALING", raising = False)
