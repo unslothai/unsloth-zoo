@@ -2420,6 +2420,64 @@ class BlockSwap:
         self._vram_promoted_bytes = max(0, getattr(self, "_vram_promoted_bytes", 0) - nbytes)
         return moved, nbytes
 
+    def promote_host_to_vram(self, budgets):
+        """Copy host RAM layers to card memory (`budgets`: card -> bytes); schedule and slot pool are unchanged."""
+        if not budgets or os.environ.get("UNSLOTH_OFFLOAD_HOST_TO_VRAM", "1").strip().lower() in (
+                "0", "false", "no", "off"):
+            return 0, 0
+
+        def card(d):
+            d = torch.device(d)
+            return torch.device(d.type, torch.cuda.current_device()) if d.type == "cuda" and d.index is None else d
+
+        left = {}
+        for d, n in budgets.items():
+            left[card(d)] = left.get(card(d), 0) + max(0, int(n))
+        host = [k for k, b in enumerate(self.blocks)
+                if getattr(b, "disk", None) is None and not getattr(b, "disk_state", 0) and len(b.sizes) == 1
+                and len(b.host_buf) == 1 and not b.compressed() and not b.in_vram()
+                and len(b.host) == len(b.params) and card(next(iter(b.sizes))).type == "cuda"]
+        if not host:
+            return 0, 0
+        # No fetch may still be reading a host copy while it is replaced.
+        for dev in self.streams:
+            try:
+                torch.cuda.synchronize(dev)
+            except Exception:
+                pass
+        moved, nbytes = 0, 0
+        for k in _promotion_order(host, len(self.blocks), self.depth):
+            b = self.blocks[k]
+            key = next(iter(b.host_buf))
+            src = b.host_buf[key]
+            d = card(next(iter(b.sizes)))
+            need = src.numel() * src.element_size()
+            if need > left.get(d, 0):
+                continue
+            try:
+                with _no_inference_mode():
+                    region = torch.empty(need, dtype = torch.uint8, device = d)
+            except torch.cuda.OutOfMemoryError:
+                break
+            with torch.no_grad():
+                region.copy_(src.view(torch.uint8).reshape(-1))
+            b.host_buf = {key: region}
+            b.host = [region[off:off + torch.Size(shape).numel() * torch.empty(0, dtype = dt).element_size()]
+                      .view(dt).view(shape) for shape, dt, _, off in b.sig]
+            if isinstance(self._to_spill, set):
+                self._to_spill.discard(k)
+            left[d] -= need
+            moved += 1
+            nbytes += need
+        if moved:
+            self._vram_promoted = getattr(self, "_vram_promoted", 0) + moved
+            self._vram_promoted_bytes = getattr(self, "_vram_promoted_bytes", 0) + nbytes
+            still = sum(1 for b in self.blocks if getattr(b, "disk", None) is None and not b.in_vram())
+            print(f"Unsloth: offload_layers copied {moved} host RAM layers ({nbytes / 2**30:.2f} GiB) into GPU memory "
+                  f"the training step does not need, so they no longer cross PCIe ({still} still stream from host "
+                  "RAM). UNSLOTH_OFFLOAD_HOST_TO_VRAM=0 turns this off.")
+        return moved, nbytes
+
     def _decodes_here(self, b):
         """A raw block, or an encoded one the host-tier decoders have buffers for."""
         c = next((c for c in b.codec.values() if c is not None), None) if b.codec else None
@@ -2656,10 +2714,15 @@ class BlockSwap:
                     f"by a {'trainable ' if cur.requires_grad else ''}{tuple(cur.shape)} {cur.dtype} weight on "
                     f"{cur.device} (was {tuple(shape)} {dt}). Replace swapped weights only in place, with the same "
                     "shape and dtype, or turn offload_layers off for this model.")
-            if b.disk is not None or b.compressed() or b.in_vram() or len(b.host) != len(b.params):
+            # A raw layer on its card (promote_host_to_vram) takes the value like a host RAM one; a reversible disk
+            # promotion does not (demote_vram_promotions would bring back the old disk bytes).
+            pos = self.blocks.index(b) if b in self.blocks else -1
+            lent = any(j == pos for j, _, _ in self.__dict__.get("_vram_demotable") or ())
+            if (lent or b.disk is not None or b.compressed() or len(b.host) != len(b.params)
+                    or any(h is None for h in b.host)):
                 raise ValueError(
                     f"Unsloth: offload_layers keeps layer {li}'s {name} "
-                    f"{'on disk' if b.disk is not None else 'compressed'}, so it cannot take the new weight a module "
+                    f"{'on disk' if b.disk is not None or lent else 'compressed'}, so it cannot take the new weight a module "
                     "bound there. Set UNSLOTH_OFFLOAD_DISK=0 and UNSLOTH_BLOCK_SWAP_COMPRESS=0 to keep swapped layers "
                     "raw in host RAM, or turn offload_layers off for this model.")
             with torch.no_grad(), _no_inference_mode():
