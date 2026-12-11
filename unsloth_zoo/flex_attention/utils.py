@@ -42,6 +42,7 @@ __all__ = [
 ]
 
 import os
+import weakref
 import torch
 import functools
 from unsloth_zoo.temporary_patches.common import torch_compile, _torch_compile
@@ -160,8 +161,33 @@ try:
     # Block masks a CUDA graph captured, by cache key: a replay reads their buffers, so the cache's shape eviction must
     # not free them, and a later miss on the same key reuses the pinned mask instead of building (and pinning) a copy.
     _CAPTURED_BLOCK_MASKS = {}
-    # Built inside a capture: written only on replay, so never handed to another caller; kept alive for its graph.
-    _CAPTURE_BUILT_BLOCK_MASKS = []
+    # Built inside a capture: written only on replay, so never handed to another caller. Its buffers come from the
+    # graph's private pool, which lives as long as the graph. Shared by key within one capture where torch can name the
+    # capturing graph and release with its capture cycle; otherwise each call builds its own (a graph temporary).
+    # reset() lets a graph be captured again, and a mask from the earlier cycle is written only by that cycle's replay.
+    _CAPTURE_BUILT_BLOCK_MASKS = weakref.WeakKeyDictionary()
+    _capturing_graph = getattr(getattr(torch.cuda, "CUDAGraph", None), "get_currently_capturing_graph", None)
+
+    def _capture_built_masks(dev):
+        if _capturing_graph is None:
+            return None
+        try:
+            with torch.cuda.device(dev):
+                graph = _capturing_graph()
+            built = _CAPTURE_BUILT_BLOCK_MASKS.get(graph)
+            if built is None:
+                graph_ref = weakref.ref(graph)
+
+                def release():   # must not hold the graph itself
+                    g = graph_ref()
+                    if g is not None:
+                        _CAPTURE_BUILT_BLOCK_MASKS.pop(g, None)
+
+                graph.register_destroy_callback(release)
+                built = _CAPTURE_BUILT_BLOCK_MASKS[graph] = {}
+            return built
+        except Exception:   # no graph object or per-cycle release hook (torch < 2.14), or not weak referenceable
+            return None
 
     def clear_block_mask_cache(release_captured = False):
         """Frees the cached block masks. release_captured = True also frees those a CUDA graph captured: only once
@@ -182,6 +208,9 @@ try:
             return torch.cuda.is_current_stream_capturing()
 
     def _reused_block_mask(mask_mod, bsz, head, M, N, device):
+        if os.environ.get("UNSLOTH_FLEX_MASK_REUSE", "1") == "0":
+            _BLOCK_MASK_CACHE.clear()   # turning reuse off also frees the retained masks
+            return compiled_create_block_mask(mask_mod, bsz, head, M, N, device = device)
         dev = torch.device(device)
         if dev.type == "cuda" and dev.index is None:   # "cuda" means the current device
             dev = torch.device("cuda", torch.cuda.current_device())
@@ -194,8 +223,12 @@ try:
         if block_mask is None:
             block_mask = _CAPTURED_BLOCK_MASKS.get(key)
             if block_mask is None and capturing:
-                block_mask = compiled_create_block_mask(mask_mod, bsz, head, M, N, device = dev)
-                _CAPTURE_BUILT_BLOCK_MASKS.append(block_mask)
+                built = _capture_built_masks(dev)
+                block_mask = None if built is None else built.get(key)
+                if block_mask is None:
+                    block_mask = compiled_create_block_mask(mask_mod, bsz, head, M, N, device = dev)
+                    if built is not None:
+                        built[key] = block_mask
                 return block_mask
             # Masks grow ~quadratically; only current-shape masks are kept, others are freed.
             for k in [k for k in _BLOCK_MASK_CACHE if k[1:] != key[1:]]:
@@ -216,9 +249,7 @@ try:
 
     def reused_compiled_create_block_mask(mask_mod, bsz, head, M, N, device = "cuda"):
         """compiled_create_block_mask cached for stateless mask_mods. UNSLOTH_FLEX_MASK_REUSE=0 disables"""
-        if os.environ.get("UNSLOTH_FLEX_MASK_REUSE", "1") == "0":
-            _BLOCK_MASK_CACHE.clear()
-            return compiled_create_block_mask(mask_mod, bsz, head, M, N, device = device)
+        # Reuse off too: the builder cannot be traced (create_block_mask's _compile warning breaks fullgraph).
         if torch.compiler.is_compiling():
             return _reused_block_mask_eager(mask_mod, bsz, head, M, N, device)
         return _reused_block_mask(mask_mod, bsz, head, M, N, device)
