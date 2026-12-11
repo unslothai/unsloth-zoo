@@ -163,7 +163,8 @@ try:
     _CAPTURED_BLOCK_MASKS = {}
     # Built inside a capture: written only on replay, so never handed to another caller. Its buffers come from the
     # graph's private pool, which lives as long as the graph. Shared by key within one capture where torch can name the
-    # capturing graph, and dropped with that graph; otherwise each call builds its own (freed like any graph temporary).
+    # capturing graph and release with its capture cycle; otherwise each call builds its own (a graph temporary).
+    # reset() lets a graph be captured again, and a mask from the earlier cycle is written only by that cycle's replay.
     _CAPTURE_BUILT_BLOCK_MASKS = weakref.WeakKeyDictionary()
     _capturing_graph = getattr(getattr(torch.cuda, "CUDAGraph", None), "get_currently_capturing_graph", None)
 
@@ -173,8 +174,19 @@ try:
         try:
             with torch.cuda.device(dev):
                 graph = _capturing_graph()
-            return _CAPTURE_BUILT_BLOCK_MASKS.setdefault(graph, {})
-        except Exception:   # no graph object for this capture, or not weak referenceable
+            built = _CAPTURE_BUILT_BLOCK_MASKS.get(graph)
+            if built is None:
+                graph_ref = weakref.ref(graph)
+
+                def release():   # must not hold the graph itself
+                    g = graph_ref()
+                    if g is not None:
+                        _CAPTURE_BUILT_BLOCK_MASKS.pop(g, None)
+
+                graph.register_destroy_callback(release)
+                built = _CAPTURE_BUILT_BLOCK_MASKS[graph] = {}
+            return built
+        except Exception:   # no graph object or per-cycle release hook (torch < 2.14), or not weak referenceable
             return None
 
     def clear_block_mask_cache(release_captured = False):

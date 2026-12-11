@@ -183,7 +183,7 @@ def _mask_for_capture(attention_mask, device):
     # first made contiguous on the source GPU, before its stream joins the capture: the replay would copy that stale
     # temporary.
     if source.type == "cpu" or not attention_mask.is_contiguous() or \
-            not torch.cuda.can_device_access_peer(device.index, source.index):
+            not torch.cuda.can_device_access_peer(source.index, device.index):
         raise RuntimeError(
             f"Unsloth: attention_mask is on {attention_mask.device} but the query is on {device}. A CUDA graph "
             f"capture cannot copy it; move the mask to {device} before warm-up and capture."
