@@ -4202,10 +4202,14 @@ def grpo_policy_is_stochastic(model):
             if _grpo_positive_rate(getattr(module, name, None)):
                 return True
     config = getattr(model, "config", None)
-    for cfg in (config, getattr(config, "text_config", None)):
+    # DBRX / MPT nest router jitter and attention dropout in sub-configs (plain dicts under remote code).
+    for cfg in (
+        config, getattr(config, "text_config", None),
+        getattr(config, "ffn_config", None), getattr(config, "attn_config", None),
+    ):
         if cfg is None:
             continue
-        values = cfg.to_dict() if hasattr(cfg, "to_dict") else dict(vars(cfg))
+        values = cfg if isinstance(cfg, dict) else cfg.to_dict() if hasattr(cfg, "to_dict") else dict(vars(cfg))
         for key, value in values.items():
             if (
                 ("dropout" in key or key.endswith("pdrop") or "jitter" in key)
@@ -4221,7 +4225,8 @@ RL_REPLACEMENTS["grpo_policy_is_stochastic"] = grpo_policy_is_stochastic
 def grpo_policy_has_experts(model):
     """MoE policy: dropping rows can leave an expert with a None (not zero) grad, changing AdamW."""
     config = getattr(model, "config", None)
-    for cfg in (config, getattr(config, "text_config", None)):
+    # DBRX keeps moe_num_experts in a nested ffn_config.
+    for cfg in (config, getattr(config, "text_config", None), getattr(config, "ffn_config", None)):
         if cfg is None:
             continue
         for name in ("num_experts", "num_local_experts", "n_routed_experts", "moe_num_experts", "num_experts_per_tok"):
