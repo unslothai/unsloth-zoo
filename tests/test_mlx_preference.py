@@ -4748,7 +4748,7 @@ def test_grpo_plan_generates_scores_and_replays_each_generation(monkeypatch):
     assert [r.prompt_token_ids for r in requests] == [(14,), (14,), (14, 14), (14, 14)]
     assert seen["ids"] == [[1, 2], [1, 1, 1]] * 2 and seen["completions"][:2] == ["b", "bbb"] and seen["answer"] == [0, 0, 1, 1]  # noqa: E501
     tokens, lengths, normalizers, advantages, kept, old, ref = first
-    assert normalizers.tolist() == [2.0, 10.0] and tokens.shape == (2, 6)
+    assert normalizers.tolist() == [2.0, 4.0] and tokens.shape == (2, 6)  # the two stopped rows; truncated rows train nothing
     assert plan[1][4].tolist() == [0, 1]  # the seeded shuffle moved a truncated row ahead of a stopped one
     for micro in (first, plan[1]):
         ends = [end for _, end in micro[1].tolist()]

@@ -1488,7 +1488,7 @@ class GRPOBatchPlan:
         return _Generation(
             visit=visit, sequences=sequences, prompt_lengths=prompt_lengths,
             advantages=advantages[order], kept=kept[order].astype(np.int32), old=old, ref=ref,
-            generation_tokens=int(lengths.sum()), media=media, skipped=skipped,
+            generation_tokens=int((lengths * kept).sum()), media=media, skipped=skipped,
             weights=None if weights is None else weights[order], eager=eager, features=self._features, vision_inputs=held,
         )
 
