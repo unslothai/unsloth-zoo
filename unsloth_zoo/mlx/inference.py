@@ -2768,7 +2768,7 @@ def _qwen4_fast_hc_down(reuse):
 
 
 _QWEN4_FAST_HC_VERDICTS = {}
-_QWEN4_FAST_HC_MAX_ROWS = 16
+_QWEN4_FAST_HC_MAX_ROWS = 32
 _QWEN4_FAST_HC_WIDE_MIN_NAX = 6
 _QWEN4_FAST_HC_WIDE_MIN_SIMD = 10
 _QWEN4_TILED_HC_ROWS = (3, 4, 5, 6, 7, 8)
@@ -3707,6 +3707,8 @@ def _qwen4_fast_hc_plan(module):
               and not (lr % step or up.group_size % step or (g * streams) % out or g > 256 * (lr // 32 + inject))
               and pieces * (out + 1) * 4 + lr * 2 + out * 4 <= 32768)
     wide = (_qwen4_wide_hc_kernels() if lr % 32 == 0 and 32 * lr + 6144 <= 32768 else None)
+    # The up kernel stages 8 bf16 activation rows of `lr` per row block beside 6 KB of weight and output tiles.
+    wide_rows = min(_QWEN4_FAST_HC_MAX_ROWS, 8 * ((32768 - 6144) // (16 * lr)))
     tiled = (_qwen4_tiled_hc_kernels() if wide is not None
              and (down.bits, down.group_size, up.bits, up.group_size) == (8, 64, 8, 64) else None)
     fused = tiled is not None and _qwen4_tiled_hc_fused_fits(g, lr) and (not inject or projection.bits == 8)
@@ -3737,7 +3739,7 @@ def _qwen4_fast_hc_plan(module):
     def launch(x, folded):
         rows = x.size // x.shape[-1]
         use_tiled = tiled is not None and x.shape[0] == 1 and rows in _QWEN4_TILED_HC_ROWS
-        use_wide = wide is not None and wide_min <= rows <= _QWEN4_FAST_HC_MAX_ROWS
+        use_wide = wide is not None and wide_min <= rows <= wide_rows
         if not (use_tiled or use_wide) and (not narrow or rows > 9):
             return None
         n, d, u = module.hc_norm, module.input_mix_weight_down, module.input_mix_weight_up
@@ -3768,7 +3770,7 @@ def _qwen4_fast_hc_plan(module):
         elif use_tiled or use_wide:
             norm_inj, up_mat = wide
             padded_rows = _qwen4_tiled_hc_padded_rows(rows) if use_tiled else 0
-            bm = 2 if rows > 8 else 1
+            bm = -(-rows // 8)
             normed, inj_parts, h = norm_inj(
                 inputs = [hidden, branch, weights, n.weight, *constants,
                           *((projection.weight, projection.scales, projection.biases) if inject else (unused,) * 3)],
@@ -3822,7 +3824,7 @@ def _qwen4_fast_hc_plan(module):
         return output
 
     launch._min_rows = 1 if narrow else (min((wide_min, *_QWEN4_TILED_HC_ROWS)) if tiled is not None else wide_min)
-    launch._max_rows = _QWEN4_FAST_HC_MAX_ROWS if wide is not None else 9
+    launch._max_rows = wide_rows if wide is not None else 9
     return launch
 
 

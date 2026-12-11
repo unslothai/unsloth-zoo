@@ -2307,7 +2307,7 @@ def test_fast_qwen4_hc_unexpected_inputs_keep_native(monkeypatch, shape, dtype):
     dict(hidden_size = 2560, lowrank = 320, down = (3, 64), up = (5, 64), inject = (3, 64)),
     dict(hidden_size = 2560, lowrank = 320, down = (2, 32), up = (6, 64), inject = (2, 32)),
 ])
-@pytest.mark.parametrize("combine,fold,rows", [(True, False, 6), (True, True, 8), (True, True, 10), (True, False, 16), (False, False, 10)])
+@pytest.mark.parametrize("combine,fold,rows", [(True, False, 6), (True, True, 8), (True, True, 10), (True, False, 16), (False, False, 10), (True, True, 21), (True, True, 32)])
 def test_fast_qwen4_hc_wide_rows_fold_and_reverse(spec, combine, fold, rows, monkeypatch):
     mx.random.seed(409); module = _stream_read(combine = combine, **spec); hidden = spec["hidden_size"]
     x = mx.random.normal((1, rows, 4 * hidden)).astype(mx.bfloat16)
@@ -2549,23 +2549,23 @@ def test_fast_qwen4_hc_wide_crossover_and_gating(monkeypatch):
         with monkeypatch.context() as p:
             p.setattr(decode.nax, "_nax_gpu", lambda: True); p.setattr(decode, "_qwen4_fast_hc_kernel", lambda: None)
             with decode.fast_qwen4_hc(module, _modules = modules):
-                orig = module._unsloth_qwen4_fast_hc_plan; assert (orig._min_rows, orig._max_rows) == (6, 16)
+                orig = module._unsloth_qwen4_fast_hc_plan; assert (orig._min_rows, orig._max_rows) == (6, 32)
                 entered = []; spy = lambda x, f: (entered.append(x.size // x.shape[-1]), orig(x, f))[1]
                 spy._min_rows, spy._max_rows = orig._min_rows, orig._max_rows; vars(module)["_unsloth_qwen4_fast_hc_plan"] = spy
                 p.setattr(decode._VERIFY_STATE, "lane", False, raising = False)
                 forward._hyper_connection(module, mx.random.normal((1, 8, 10240)).astype(mx.bfloat16))
                 p.setattr(decode._VERIFY_STATE, "lane", True, raising = False)
-                for n in (5, 17): forward._hyper_connection(module, mx.random.normal((1, n, 10240)).astype(mx.bfloat16))
+                for n in (5, 33): forward._hyper_connection(module, mx.random.normal((1, n, 10240)).astype(mx.bfloat16))
                 assert entered == [] and calls == []
-                for n in (6, 16): forward._hyper_connection(module, mx.random.normal((1, n, 10240)).astype(mx.bfloat16))
-                assert entered == [6, 16] and calls == [6, 16]
+                for n in (6, 16, 32): forward._hyper_connection(module, mx.random.normal((1, n, 10240)).astype(mx.bfloat16))
+                assert entered == [6, 16, 32] and calls == [6, 16, 32]
             p.setattr(decode, "_qwen4_wide_hc_kernels", lambda: None); assert decode._qwen4_fast_hc_plan(module) is None
         calls.clear()
         with monkeypatch.context() as p:
             p.setattr(decode.nax, "_nax_gpu", lambda: False)
             if decode._qwen4_fast_hc_kernel() is not None:
                 with decode.fast_qwen4_hc(module, _modules = modules):
-                    assert (module._unsloth_qwen4_fast_hc_plan._min_rows, module._unsloth_qwen4_fast_hc_plan._max_rows) == (1, 16)
+                    assert (module._unsloth_qwen4_fast_hc_plan._min_rows, module._unsloth_qwen4_fast_hc_plan._max_rows) == (1, 32)
                     p.setattr(decode._VERIFY_STATE, "lane", True, raising = False)
                     forward._hyper_connection(module, mx.random.normal((1, 9, 10240)).astype(mx.bfloat16))
                     assert calls == []
@@ -2580,11 +2580,12 @@ def test_fast_qwen4_hc_wide_crossover_and_gating(monkeypatch):
                 p.setattr(decode, "_qwen4_wide_hc_kernels", lambda: (real_norm, fail_up))
                 plan = decode._qwen4_fast_hc_plan(module); x6 = mx.zeros((1, 6, 10240), mx.bfloat16)
                 assert plan(x6, None) is None and plan(x6, None) is None and hits[0] == 1 and list(decode._QWEN4_FAST_HC_VERDICTS.values()) == [False]
-    big = _stream_read(lowrank = 896, down = (8, 64), up = (8, 64), inject = (8, 64))
-    with decode.fused_qwen4_decode(big, _modules = [("hc", big)]):
-        with monkeypatch.context() as p:
-            p.setattr(decode.nax, "_nax_gpu", lambda: True); p.setattr(decode, "_qwen4_fast_hc_kernel", lambda: None)
-            assert decode._qwen4_fast_hc_plan(big) is None
+    for lowrank, ceiling in ((640, 16), (896, None)):
+        big = _stream_read(lowrank = lowrank, down = (8, 64), up = (8, 64), inject = (8, 64))
+        with decode.fused_qwen4_decode(big, _modules = [("hc", big)]):
+            with monkeypatch.context() as p:
+                p.setattr(decode.nax, "_nax_gpu", lambda: True); p.setattr(decode, "_qwen4_fast_hc_kernel", lambda: None)
+                assert getattr(decode._qwen4_fast_hc_plan(big), "_max_rows", None) == ceiling
 
 
 @pytest.mark.parametrize("shared", [True, False])
