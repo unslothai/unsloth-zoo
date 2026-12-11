@@ -265,7 +265,7 @@ def _probe_cache_store(path, key, fast, illegal_instruction):
 def _bf16_autocast_is_fast():
     """Probes bf16 autocast matmul vs fp32: native bf16 (AVX512-BF16, AMX, Arm BF16 via oneDNN or ACL) runs 2-3x faster,
     the reference fallback 30-200x slower; a 1.5x threshold separates them. Only reached where /proc/cpuinfo is
-    unreadable, or under a oneDNN ISA cap. A probe crash, timeout or failure means not fast; settled answers are kept on disk
+    unreadable, or under a oneDNN ISA cap. Any probe failure means not fast (fp32); settled answers are kept on disk
     across processes (UNSLOTH_CPU_PROBE_CACHE=0 disables, UNSLOTH_CPU_PROBE_CACHE_DIR moves it)."""
     try:
         path = _probe_cache_path()
