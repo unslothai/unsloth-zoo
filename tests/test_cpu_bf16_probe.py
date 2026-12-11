@@ -164,6 +164,20 @@ def test_override_wins_over_onednn_cap(monkeypatch, override, expected):
     assert calls == []
 
 
+@pytest.mark.parametrize("cap, expected", [(None, True), ("ALL", True), ("AVX2", False)])
+def test_onednn_cap_keeps_fp16_off_amx_fp16(monkeypatch, cap, expected):
+    """After a capped bf16 probe says slow, fp16 must not take over on the same capped oneDNN."""
+    runtime = _linux_bf16_runtime(monkeypatch, {"amx_fp16", "amx_bf16"})
+    monkeypatch.delenv("UNSLOTH_CPU_FP16", raising = False)
+    if cap is not None:
+        monkeypatch.setenv("ONEDNN_MAX_CPU_ISA", cap)
+    runtime.cpu_fp16_supported.cache_clear()
+    try:
+        assert runtime.cpu_fp16_supported() is expected
+    finally:
+        runtime.cpu_fp16_supported.cache_clear()
+
+
 def test_real_probe_child_answers():
     """The child really runs here and returns a bool without touching this process."""
     from unsloth_zoo.cpu import runtime

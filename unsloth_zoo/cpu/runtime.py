@@ -345,7 +345,8 @@ def cpu_fp16_supported():
         return False
     if override in ("1", "true", "yes", "on"):
         return True
-    return "amx_fp16" in cpu_flags()
+    # No fp16 probe: under a oneDNN ISA cap AMX-FP16 may be excluded and fp16 emulated, so stay fp32.
+    return "amx_fp16" in cpu_flags() and not _onednn_isa_capped()
 
 
 def cpu_autocast_dtype():
