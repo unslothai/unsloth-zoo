@@ -294,6 +294,51 @@ def test_reference_matches_policy_at_zero_lora_b(dropout, monkeypatch):
 
 
 @needs_grouped_mm
+def test_reference_oom_on_the_stack_retries_on_the_loop(monkeypatch):
+    # The grouped reference dequantizes a whole [E, N, K] stack; under no_grad with every adapter disabled an OOM
+    # there falls back to the per-expert loop (one expert at a time). A training pass still surfaces the OOM.
+    ex = _lora_wrap(_Experts(True)).train()
+    for m in list(ex.gate_up_projs) + list(ex.down_projs):
+        m.enable_adapters(False)
+    T = 64
+    x = torch.randn(1, T, H, device = "cuda", dtype = DT)
+    idx, w = _routing(T)
+    monkeypatch.setenv("UNSLOTH_GPTOSS_GROUPED", "0")
+    with torch.no_grad():
+        want = ex(x, idx, w).float()
+
+    def _oom(self):
+        raise torch.cuda.OutOfMemoryError("injected")
+    monkeypatch.setattr(gq._StackProvider, "transposed", _oom)
+    monkeypatch.setenv("UNSLOTH_GPTOSS_GROUPED", "1")
+    with torch.no_grad():
+        got = ex(x, idx, w).float()
+    assert torch.equal(got, want)
+    with pytest.raises(torch.cuda.OutOfMemoryError):
+        ex(x.clone().requires_grad_(True), idx, w)
+
+
+@needs_stacked
+def test_stacked_dequant_under_dispatcher_trace_uses_bitsandbytes():
+    # make_fx cannot see the raw Triton launch (it would record an unwritten torch.empty): the stack provider must
+    # take the bitsandbytes dequant there, so the traced graph replays the eager stack.
+    from torch.fx.experimental.proxy_tensor import make_fx
+    ex = _Experts(True)
+    state = gq._tables(ex, DT)
+    assert state is not None
+    projs = ex.gate_up_projs
+    provider = gq._StackProvider(state["gate_up"], DT, lambda: gq._bnb_fallback_stack(projs, DT))
+    want = provider.transposed().clone()
+    gm = make_fx(lambda: provider.transposed(), tracing_mode = "real")()
+    ops = {str(n.target) for n in gm.graph.nodes if n.op == "call_function"}
+    assert ops - {"aten.empty.memory_format"}, ops
+    torch.cuda.empty_cache()
+    junk = torch.full_like(want, 7.0)
+    del junk
+    assert torch.equal(gm(), want)
+
+
+@needs_grouped_mm
 def test_lora_free_grouped_uses_stacked_dequant(monkeypatch):
     ex = _Experts(True).train()
     T = 64
