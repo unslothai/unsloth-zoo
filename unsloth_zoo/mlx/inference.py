@@ -7051,6 +7051,12 @@ class _RoutedExperts:
         for tables in list(self.plan_sets.values()):
             yield from tables
 
+    def drop_plans(self):
+        self.plain_plan, self.plain_built = None, False
+        for tables in self._plan_tables():
+            tables.clear()
+        self.plan_sets.clear()
+
     def plans(self):
         if self.plain_plan is not None:
             yield self.plain_plan
@@ -7720,6 +7726,9 @@ def _release_kept_moe_plans(model):
         for _, module in _fusion_modules(model, None):
             if isinstance(module, dict):
                 module.__dict__.pop("_unsloth_moe_routed_kept", None)
+                experts = module.__dict__.get("_unsloth_moe_routed")   # plans adopted into the open scope hold the weights too
+                if experts is not None:
+                    experts.drop_plans()
 
 
 # Bodies the NAX small-M routes stand in for: each falls back to exactly this call.

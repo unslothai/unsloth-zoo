@@ -217,6 +217,25 @@ def test_plain_moe_qwen4_keeps_its_plans_across_scopes_until_they_change(change,
     assert sys.getrefcount(weight) < held or change in ("training", "contract", "plain_off")
 
 
+def test_repack_target_releases_plans_adopted_into_an_open_scope(monkeypatch):
+    from unsloth_zoo.mlx import repack
+    block, x = _plain_qwen4(256), mx.ones((1, 1, 512), mx.bfloat16)
+    reference = block(x)
+    mx.eval(reference)
+    with fusion.inference_scopes(block):
+        block._unsloth_moe_routed.plain(block, x, lambda: reference)
+    weight = block.shared_expert.down_proj.weight
+    monkeypatch.setattr(repack, "_target_repackable", lambda model: True)
+    monkeypatch.setattr(fusion, "_lane_coverage", lambda *a: (None, None, [], ()))
+    with fusion.inference_scopes(block):
+        experts = block._unsloth_moe_routed
+        assert experts.plain_plan is not None   # adopted from the first scope
+        held = sys.getrefcount(weight)
+        repack.repack_target(block)
+        assert experts.plain_plan is None and sys.getrefcount(weight) < held
+        _equal(experts.plain(block, x, lambda: reference), reference)   # rebuilt as a fresh scope would
+
+
 def test_plain_moe_qwen4_checks_batched_rows_apart_from_a_settled_verify_width():
     block, x = _plain_qwen4(256), mx.random.normal((3, 1, 512)).astype(mx.bfloat16)
     reference = mx.concatenate([block(x[i:i + 1]) for i in range(3)])
