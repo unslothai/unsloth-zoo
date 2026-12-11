@@ -231,8 +231,7 @@ def _mask_to_query_device(attention_mask, device):
 
 
 def _padding_start_on_device(attention_mask: torch.Tensor, device: torch.device) -> torch.Tensor:
-    """First valid index per row on `device`. Outside a capture argmax runs where the mask is and only the indices
-    move; inside one the mask is copied first (_mask_for_capture), as a source-side argmax would not be replayed."""
+    """First valid index per row on `device`; under capture the mask is copied first, as a source-side argmax would not replay."""
     captured = _mask_for_capture(attention_mask, device)
     if captured is not attention_mask:
         return captured.to(torch.int64).argmax(1)
@@ -250,7 +249,7 @@ def _register_padding_start_op():
         op.register_fake(lambda attention_mask, device: attention_mask.new_empty(
             attention_mask.shape[:1], dtype = torch.int64, device = device))
         return torch.ops.unsloth_zoo.flex_peer_padding_start
-    except Exception:   # torch without torch.library.custom_op
+    except Exception:
         return None
 
 
@@ -309,7 +308,6 @@ def flex_attention_with_sink(
             else:
                 # Left padding (generation); int64 since argmax rejects bool masks (TRL PPO).
                 if attention_mask.device != query.device:
-                    # Off-device mask: argmax before the copy, so only one index per row moves.
                     padding_start_idx = _padding_start_to_query_device(attention_mask, query.device)
                 else:
                     padding_start_idx = attention_mask.to(torch.int64).argmax(1).to(query.device)

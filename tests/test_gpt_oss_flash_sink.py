@@ -960,8 +960,6 @@ def test_traced_caller_still_refuses_a_mask_the_capture_cannot_copy(monkeypatch)
 
 
 def test_off_device_padding_mask_moves_only_its_indices(monkeypatch):
-    # Unequal query and key lengths read only each row's first valid index. Outside a capture argmax runs where the
-    # mask is and one index per row moves, as before the traced capture check; inside one the mask is copied first.
     from unittest.mock import patch
     from torch._subclasses.fake_tensor import FakeTensorMode
 
@@ -1000,7 +998,6 @@ def test_off_device_padding_mask_moves_only_its_indices(monkeypatch):
         assert out[0].device == cuda
     assert moved == [(2,)], moved
 
-    # Run time: what the op (or the eager caller) copies, outside and inside a capture.
     fake = _FakeCudaDevices(monkeypatch, current = 0)
     copies = []
     monkeypatch.setattr(torch.Tensor, "to", lambda self, *a, **k: copies.append((tuple(self.shape), a, k)) or
@@ -1097,9 +1094,6 @@ def test_cold_capture_masks_are_shared_in_the_capture_and_die_with_its_graph(mon
 
 
 def test_warm_captured_mask_is_unpinned_when_its_last_graph_retires(monkeypatch):
-    # A mask built before capture and replayed by two graphs stays one shared mask while either graph lives, and is
-    # released once both are destroyed or reset (after the shape cache evicted it). A graph torch cannot name keeps
-    # the conservative lifetime: pinned until clear_block_mask_cache(release_captured = True).
     import gc
     import weakref
     build, utils, pins = _pinning_build(monkeypatch)
@@ -1119,15 +1113,15 @@ def test_warm_captured_mask_is_unpinned_when_its_last_graph_retires(monkeypatch)
     assert sum(m is warm for m in _pinned(pins)) == 1
     cuda.capturing = {0}
     monkeypatch.setitem(build.__globals__, "_capturing_graph", lambda: graphs[0])
-    assert build(utils.causal_mask, None, None, 128, 128, device = dev) is warm   # recapture shares the live pin
+    assert build(utils.causal_mask, None, None, 128, 128, device = dev) is warm
     cuda.capturing = set()
     graphs[1].reset()
     assert sum(m is warm for m in _pinned(pins)) == 1
-    graphs[0].reset()   # torch fires the same callbacks when the graph is destroyed
+    graphs[0].reset()
     assert _pinned(pins) == []
     ref = weakref.ref(warm)
     del warm
-    utils.clear_block_mask_cache()   # the eager shape cache, not the pins: nothing else holds the mask now
+    utils.clear_block_mask_cache()
     gc.collect()
     assert ref() is None
 

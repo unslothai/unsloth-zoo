@@ -191,8 +191,7 @@ try:
         except Exception:   # no graph object or per-cycle release hook (torch < 2.14), or not weak referenceable
             return None
 
-    # Live graphs per pinned key: a warm mask is unpinned when the last graph that captured it is destroyed or reset.
-    # None: a capture whose graph torch cannot name kept it, so it stays pinned until clear_block_mask_cache.
+    # Live graphs per pinned key; None: captured by a graph torch cannot name, so pinned until clear_block_mask_cache.
     _CAPTURED_BLOCK_MASK_USERS = {}
     _CAPTURE_PINNED_KEYS = weakref.WeakKeyDictionary()
 
@@ -291,7 +290,6 @@ try:
                 block_mask = compiled_create_block_mask(mask_mod, bsz, head, M, N, device = dev)
             _BLOCK_MASK_CACHE[key] = block_mask
         if capturing:
-            # Replay the mask an earlier capture pinned for this key, if any, not this build; pinned while this graph lives.
             block_mask = _pin_captured(key, block_mask, dev)
         return block_mask
 
