@@ -1744,13 +1744,16 @@ def test_qwen4_prefix_keeps_other_states_and_leaves_replay_lazy(qwen4, monkeypat
     value = (lambda *args, **kw: native(*args, **kw)) if callable(native) else (lambda _: False) if field == "_bindings_intact" else field == "_training"
     if field and field != "_unsloth_verify_scopes":
         monkeypatch.setattr(inference if field == "_bindings_intact" else lm, field, value)
-    monkeypatch.setattr(mx, "async_eval", submitted := Mock(side_effect = RuntimeError("prefix roots")))
+    monkeypatch.setattr(mx, "async_eval", submitted := Mock(side_effect = [RuntimeError("prefix roots"), None]))
     engine = object.__new__(speculative.SpeculativeEngine)
     engine._exact, engine._invariant, engine._mrope, engine.lm, engine._cache = False, True, False, lm, cache
     with pytest.raises(RuntimeError, match = "prefix roots"):
         engine._verify(mx.array([[2, 3, 4]]))
-    seen, expected = [array for _, array in tree_flatten(submitted.call_args.args)], arrays if field else [arrays[0], arrays[3], arrays[4]]
+    # The lazy-replay verifier submits no committed state up front: each layer's submit takes what it may leave unread.
+    seen, expected = [array for _, array in tree_flatten(submitted.call_args_list[0].args)], arrays if field else []
     assert len(seen) == len(expected) and all(a is b for a, b in zip(seen, expected))
+    # Nor afterwards: these caches hold no indexer arrays, so the pending replay and every other state stays lazy.
+    assert field or not [array for call in submitted.call_args_list[1:] for _, array in tree_flatten(call.args)]
 
 
 @pytest.mark.parametrize("width", [3, 5, 16])
@@ -2522,8 +2525,19 @@ def test_a_qwen4_verify_block_taped_and_fused_commits_what_stock_commits(qwen4, 
                 else:
                     tx.abort()
             if keep == 2:
+                # The folding verify submits each cache's committed state with that cache's layer, not all up front.
+                taken, submit = [], inference._HELD_MX.async_eval
+
+                def counted(*arrays):
+                    queued = inference._VERIFY_STATE.prefix_states
+                    before = len(queued)
+                    submit(*arrays)
+                    taken.append(before - len(queued))
+                monkeypatch.setattr(inference._HELD_MX, "async_eval", counted)
                 with inference._defer_gdn_replay(deferred):
                     _, _, next_tx, folded = inference._verify_with_lazy_replay(lm, next_block, copied, lambda x: x)
+                    monkeypatch.setattr(inference._HELD_MX, "async_eval", submit)
+                    assert taken == [1] * len(lm.layers) and inference._VERIFY_STATE.prefix_states is None
                     assert len(folds) == linear
                     assert _bits(folded, next_logits)
                     next_tx.abort()

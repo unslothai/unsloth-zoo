@@ -1835,6 +1835,9 @@ class SpeculativeEngine:
         self._cache = value
 
     def _materialize_deferred(self) -> None:
+        owed = self.__dict__.pop("_owed_state", None)
+        if owed:
+            mx.async_eval(owed)
         deferred = self.__dict__.get("_deferred")
         if deferred:
             from .inference import _materialize_all_deferred
@@ -2121,6 +2124,8 @@ class SpeculativeEngine:
                 else:
                     self.lm._rope_deltas = self._row_deltas()
             with self._tapped() as tapped:
+                # The verify submits the committed state the last round left owed.
+                self.__dict__.pop("_owed_state", None)
                 hidden, _, transaction, logits = _verify_with_lazy_replay(self.lm, inputs, self._cache, lambda logits: logits)
                 try:
                     out = tapped(SimpleNamespace(hidden_states = [hidden]))
@@ -2264,7 +2269,13 @@ class SpeculativeEngine:
             raise
         if row.finished:
             self._materialize_deferred()
-        if row.finished or not self._exact or self.draft_cache:
+        if self._invariant and not self._exact and not row.finished:
+            # The next verify submits each cache's state with its own layer, so its first layer is not held behind them;
+            # anything else that runs first submits them in `_materialize_deferred`.
+            self._owed_state = [_committed_eval_state(entry, deferred) for entry in self._cache]
+            if self.draft_cache:
+                mx.async_eval([_committed_eval_state(entry, deferred) for entry in self.draft_cache])
+        elif row.finished or not self._exact or self.draft_cache:
             mx.async_eval([_committed_eval_state(entry, deferred) for entry in [*self._cache, *(self.draft_cache or [])]])
         seconds, first_use = time.perf_counter() - start, first_use_work() != work
         if isinstance(budget, SizedTreeBudget):

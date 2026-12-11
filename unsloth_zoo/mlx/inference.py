@@ -38,6 +38,7 @@ import re
 import struct
 import sys
 import textwrap
+from collections import deque
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -2622,13 +2623,16 @@ def _qwen4_pending_inject(x):
 
 
 def _qwen4_submit(*arrays):
+    queued = getattr(_VERIFY_STATE, "prefix_states", None)
+    # A layer's submit also takes what its cache holds that the layer may not read, queued by the verify in layer order.
+    state = (queued.popleft(),) if queued else ()
     if (len(arrays) == 1 and getattr(offload.STAGED_FILLS, "plain_step", True)
             and getattr(offload.STAGED_FILLS, "submit_after", 0)):
         pending = _qwen4_pending_inject(arrays[0])
         if pending is not None:
             # The next read folds the tail; submit every producer without materializing the add.
-            return _submit(*pending)
-    return _submit(*arrays)
+            return _submit(*pending, *state)
+    return _submit(*arrays, *state)
 
 
 _HELD_MX.async_eval = _qwen4_submit
@@ -9760,8 +9764,7 @@ def _lazy_replay_verifier(verify, body):
     submission.args[0].elt = ast.Call(func = ast.Name(id = "_unsloth_prefix_state", ctx = ast.Load()),
                                     args = [ast.Name(id = "entry", ctx = ast.Load())], keywords = [])
     function = _function_from_ast(body, tree)
-    from .speculative import _committed_eval_state
-    namespace = {**body.__globals__, "_unsloth_prefix_state": _committed_eval_state}
+    namespace = {**body.__globals__, "_unsloth_prefix_state": _queued_prefix_state}
     bindings += [(body.__globals__, name, body.__globals__[name])
                  for name in body.__code__.co_names if name in body.__globals__]
     routed = FunctionType(function.__code__, namespace, function.__name__, body.__defaults__, body.__closure__)
@@ -9789,8 +9792,25 @@ def _promote_qwen4_tapes(transaction):
     transaction._unsloth_tapes = tapes
 
 
+_UNREAD_STATE = ("index_keys", "index_position_ids", "index_block_keys")
+
+
+def _queued_prefix_state(entry):
+    """Replaces the verify's up-front submission of `entry`'s committed state, whose encoding delays the first layer
+    while the GPU has nothing queued: the layer's own submit evaluates what it reads, plus what this queues."""
+    queued = getattr(_VERIFY_STATE, "prefix_states", None)
+    if queued is None:
+        from .speculative import _committed_eval_state
+
+        return _committed_eval_state(entry)
+    # The layer evaluates everything it reads, its keys and values among them: a view of those held past its in-place
+    # update would make MLX copy the whole buffer. Only a sparse indexer's arrays may go unread.
+    queued.append(tuple(state for name in _UNREAD_STATE if isinstance(state := getattr(entry, name, None), mx.array)))
+    return []
+
+
 def _verify_with_lazy_replay(model, inputs, cache, sampler):
-    verify = model.speculative_verify_logits
+    verify, queued = model.speculative_verify_logits, None
     if any("_unsloth_pending" in vars(entry) for entry in cache):
         body = getattr(model, "_speculative_verify", None)
         bound = getattr(verify, "__self__", None) is model and getattr(body, "__self__", None) is model
@@ -9798,8 +9818,15 @@ def _verify_with_lazy_replay(model, inputs, cache, sampler):
                 if bound else None)
         if (plan is not None and not model.training and getattr(model, "_unsloth_verify_scopes", 0)
                 and _bindings_intact(plan[1])):
-            verify = functools.partial(plan[0], model)
-    result = verify(inputs, cache, sampler)
+            verify, queued = functools.partial(plan[0], model), deque()
+    outer = getattr(_VERIFY_STATE, "prefix_states", None)
+    _VERIFY_STATE.prefix_states = queued
+    try:
+        result = verify(inputs, cache, sampler)
+    finally:
+        _VERIFY_STATE.prefix_states = outer
+        if queued:
+            mx.async_eval(list(queued))
     # Inside an engine round (it set `deferred`), a lone chain moves its tapes onto the transaction; a tree always does.
     if getattr(_VERIFY_STATE, "tree", None) is not None:
         _promote_qwen4_tapes(result[2])

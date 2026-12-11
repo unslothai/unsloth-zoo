@@ -861,6 +861,21 @@ def test_committed_cache_submission_defers_only_a_pending_fold_replay():
     assert _committed_eval_state(Cache(first, replay)) is first
 
 
+def test_state_owed_to_the_next_verify_is_submitted_by_anything_else_first(monkeypatch):
+    from unsloth_zoo.mlx import speculative
+    from unsloth_zoo.mlx.speculative import SpeculativeEngine
+
+    submitted = []
+    monkeypatch.setattr(speculative.mx, "async_eval", lambda *arrays: submitted.append(arrays))
+    engine = _bare_engine(SpeculativeEngine)
+    owed = [object()]
+    engine._owed_state = owed
+    engine._materialize_deferred()
+    assert submitted == [(owed,)] and "_owed_state" not in vars(engine)
+    engine._materialize_deferred()
+    assert len(submitted) == 1
+
+
 def test_only_the_verify_forward_is_built_as_a_verify_block():
     import importlib
     from unsloth_zoo.mlx.speculative import SpeculativeEngine
