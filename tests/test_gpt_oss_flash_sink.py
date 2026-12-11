@@ -303,24 +303,23 @@ def _flex_modules_on_cpu(monkeypatch):
     pkg = types.ModuleType(package)
     pkg.__path__ = [os.path.dirname(FA.__file__)]
     names = [package, package + ".utils", package + ".attention_sink"]
-    sys.modules[package] = pkg
+    # Registered until teardown, not just while importing: Dynamo imports a module by name to build its guards.
+    for name in names:
+        monkeypatch.delitem(sys.modules, name, raising = False)
+    monkeypatch.setitem(sys.modules, package, pkg)
     # One fake GPU only while importing: later torch code must still see a CPU host.
     with pytest.MonkeyPatch.context() as fake_gpu:
         fake_gpu.setattr(torch.cuda, "device_count", lambda: 1)
         fake_gpu.setattr(torch.cuda, "get_device_properties",
                          lambda i = 0: types.SimpleNamespace(total_memory = 80 << 30, is_integrated = False))
-        try:
-            mods = []
-            for name in ("utils", "attention_sink"):
-                path = os.path.join(pkg.__path__[0], name + ".py")
-                spec = importlib.util.spec_from_file_location(package + "." + name, path)
-                module = importlib.util.module_from_spec(spec)
-                sys.modules[spec.name] = module
-                spec.loader.exec_module(module)
-                mods.append(module)
-        finally:
-            for name in names:
-                sys.modules.pop(name, None)
+        mods = []
+        for name in ("utils", "attention_sink"):
+            path = os.path.join(pkg.__path__[0], name + ".py")
+            spec = importlib.util.spec_from_file_location(package + "." + name, path)
+            module = importlib.util.module_from_spec(spec)
+            monkeypatch.setitem(sys.modules, spec.name, module)
+            spec.loader.exec_module(module)
+            mods.append(module)
     utils, asink = mods
     if not utils.HAS_FLEX_ATTENTION:
         pytest.skip("FlexAttention unavailable")
@@ -800,36 +799,186 @@ def test_valid_token_mask_one_graph_across_block_alignment(monkeypatch, window):
     assert counters["stats"]["unique_graphs"] == 1
 
 
+class _FakeCudaDevices:
+    """CPU stand-in for the current-device state: torch.cuda.device switches it, and only the streams of the
+    devices in `capturing` are capturing."""
+
+    def __init__(self, monkeypatch, current = 0, capturing = ()):
+        import contextlib
+
+        self.current = current
+        self.capturing = set(capturing)
+        self.entered = []
+
+        @contextlib.contextmanager
+        def device(d):
+            index = d.index if isinstance(d, torch.device) else int(d)
+            self.entered.append(index)
+            previous, self.current = self.current, index
+            try:
+                yield
+            finally:
+                self.current = previous
+
+        monkeypatch.setattr(torch.cuda, "device", device)
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: self.current)
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: self.current in self.capturing)
+
+
 def test_host_mask_declines_inside_cuda_graph_capture(monkeypatch):
     # A host-to-device copy cannot be captured: say so, and name the fix, instead of a CUDA capture error.
     asink = _flex_modules_on_cpu(monkeypatch)
     check = asink._check_mask_copy_outside_capture
     mask = torch.ones(2, 8, dtype = torch.long)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    cuda = _FakeCudaDevices(monkeypatch)
     check(mask, torch.device("cuda", 0))
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    cuda.capturing = {0}
     check(mask, torch.device("cpu"))
     with pytest.raises(RuntimeError, match = "move the mask to cuda:0"):
         check(mask, torch.device("cuda", 0))
 
 
-def test_captured_block_mask_outlives_cache_eviction(monkeypatch):
-    # The shape cache frees old shapes; a CUDA graph that captured one still replays its buffers, so it is kept.
+def test_host_mask_check_reads_the_query_device_stream(monkeypatch):
+    # Capture on cuda:1 while cuda:0 is current: the query device's stream decides, not the current device's.
+    asink = _flex_modules_on_cpu(monkeypatch)
+    check = asink._check_mask_copy_outside_capture
+    cuda = _FakeCudaDevices(monkeypatch, current = 0, capturing = {1})
+    with pytest.raises(RuntimeError, match = "move the mask to cuda:1"):
+        check(torch.ones(2, 8, dtype = torch.long), torch.device("cuda", 1))
+    assert cuda.current == 0
+
+
+def test_peer_cuda_mask_passes_the_capture_check(monkeypatch):
+    # A device-to-device copy captures fine: only host masks are refused.
+    asink = _flex_modules_on_cpu(monkeypatch)
+    check = asink._check_mask_copy_outside_capture
+    _FakeCudaDevices(monkeypatch, current = 0, capturing = {0, 1})
+    peer = types.SimpleNamespace(device = torch.device("cuda", 1))
+    check(peer, torch.device("cuda", 0))
+
+
+def _pinning_build(monkeypatch):
     asink = _flex_modules_on_cpu(monkeypatch)
     build = asink.reused_compiled_create_block_mask
     utils = types.SimpleNamespace(**build.__globals__)  # the copy of utils this asink imported from
     monkeypatch.setitem(build.__globals__, "compiled_create_block_mask", lambda *a, **k: object())
     monkeypatch.delenv("UNSLOTH_FLEX_MASK_REUSE", raising = False)
+    return build, utils, build.__globals__["_CAPTURED_BLOCK_MASKS"]
+
+
+def _pinned(pins):
+    return list(pins.values()) if isinstance(pins, dict) else list(pins)
+
+
+def test_captured_block_mask_outlives_cache_eviction(monkeypatch):
+    # The shape cache frees old shapes; a CUDA graph that captured one still replays its buffers, so it is kept.
+    build, utils, pins = _pinning_build(monkeypatch)
     dev = torch.device("cuda", 0)
-    capturing = [True]
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0])
+    cuda = _FakeCudaDevices(monkeypatch, capturing = {0})
     captured = build(utils.causal_mask, None, None, 128, 128, device = dev)
     assert build(utils.causal_mask, None, None, 128, 128, device = dev) is captured
-    capturing[0] = False
+    cuda.capturing = set()
     other = build(utils.causal_mask, None, None, 256, 256, device = dev)
     assert all(m is not captured for m in utils._BLOCK_MASK_CACHE.values())
-    pinned = build.__globals__["_CAPTURED_BLOCK_MASKS"]
+    pinned = _pinned(pins)
     assert sum(m is captured for m in pinned) == 1 and all(m is not other for m in pinned)
+
+
+def test_block_mask_pin_reads_the_mask_device_stream(monkeypatch):
+    # A capture on cuda:1 while cuda:0 is current must still pin the cuda:1 mask.
+    build, utils, pins = _pinning_build(monkeypatch)
+    monkeypatch.setitem(build.__globals__, "_MULTI_GPU", True)
+    _FakeCudaDevices(monkeypatch, current = 0, capturing = {1})
+    captured = build(utils.causal_mask, None, None, 128, 128, device = torch.device("cuda", 1))
+    assert any(m is captured for m in _pinned(pins))
+
+
+def test_compiled_caller_pins_its_captured_mask(monkeypatch):
+    # Under an enclosing torch.compile the cache lookup must still run (and pin) at call time: a raw CUDA graph
+    # capturing the compiled caller replays the mask's buffers after the cache evicted it.
+    build, utils, pins = _pinning_build(monkeypatch)
+    dev = torch.device("cuda", 0)
+    cuda = _FakeCudaDevices(monkeypatch)
+
+    def step(x):
+        mask = build(utils.causal_mask, None, None, 128, 128, device = dev)
+        return x + 1 if mask is not None else x
+
+    torch._dynamo.reset()
+    fn = torch.compile(step, backend = "eager")
+    for _ in range(2):
+        fn(torch.zeros(1))
+    assert len(_pinned(pins)) == 0
+    cuda.capturing = {0}
+    fn(torch.zeros(1))
+    assert len(_pinned(pins)) == 1
+
+
+def test_recaptured_shape_reuses_its_pinned_mask(monkeypatch):
+    # Capture, evict and recapture the same shape: the pinned mask is reused, so pins do not grow with churn, and
+    # clear_block_mask_cache(release_captured = True) frees them once the graphs are gone.
+    build, utils, pins = _pinning_build(monkeypatch)
+    dev = torch.device("cuda", 0)
+    cuda = _FakeCudaDevices(monkeypatch)
+    first = None
+    for cycle in range(40):
+        cuda.capturing = {0}
+        mask = build(utils.causal_mask, None, None, 128, 128, device = dev)
+        first = first or mask
+        assert mask is first
+        cuda.capturing = set()
+        build(utils.causal_mask, None, None, 256 + 128 * (cycle % 3), 256, device = dev)
+        utils.clear_block_mask_cache()
+    assert len(_pinned(pins)) == 1
+    utils.clear_block_mask_cache(release_captured = True)
+    assert len(_pinned(pins)) == 0
+
+
+def _fake_sdpa_gate(monkeypatch, flash_on = {1}):
+    # SDPA's flash gate as torch 2.4 runs it: it inspects the *current* device, not the operands'.
+    cuda = _FakeCudaDevices(monkeypatch, current = 0)
+    flips = []
+    monkeypatch.setattr(torch, "zeros", lambda *a, **k: torch.empty(0))
+    monkeypatch.setattr(torch.backends.cuda, "SDPAParams", lambda *a: object(), raising = False)
+    monkeypatch.setattr(torch.backends.cuda, "can_use_flash_attention",
+                        lambda params, debug: cuda.current in flash_on, raising = False)
+    monkeypatch.setattr(torch.backends.cuda, "enable_flash_sdp", lambda on: flips.append(on))
+    return cuda, flips
+
+
+def test_sdpa_flash_probe_runs_on_the_query_device(monkeypatch):
+    # cuda:0 (say a T4) current, the query on cuda:1 (an L4): the probe must judge, and cache, cuda:1 itself.
+    fs = _fs()
+    monkeypatch.setattr(fs, "_FLASH_RUNS_ON", {})
+    cuda, _ = _fake_sdpa_gate(monkeypatch, flash_on = {1})
+    monkeypatch.setattr(torch.backends.cuda, "flash_sdp_enabled", lambda: True)
+    assert fs._flash_runs_on(torch.device("cuda", 1)) is True
+    assert fs._flash_runs_on(torch.device("cuda", 0)) is False
+    assert fs._FLASH_RUNS_ON == {1: True, 0: False} and cuda.current == 0
+
+
+def test_sdpa_flash_probe_keeps_the_flash_toggle(monkeypatch):
+    # Flash SDPA on (the default): the probe must not toggle the process-wide flag; off: lifted and restored.
+    fs = _fs()
+    _, flips = _fake_sdpa_gate(monkeypatch, flash_on = {0})
+    monkeypatch.setattr(torch.backends.cuda, "flash_sdp_enabled", lambda: True)
+    assert fs._sdpa_flash_gate(torch.device("cuda", 0)) is True and flips == []
+    monkeypatch.setattr(torch.backends.cuda, "flash_sdp_enabled", lambda: False)
+    assert fs._sdpa_flash_gate(torch.device("cuda", 0)) is True and flips == [True, False]
+
+
+def test_sdpa_flash_probe_out_of_memory_is_not_cached(monkeypatch):
+    # A transient OOM declines this call only; the next call probes again.
+    fs = _fs()
+    monkeypatch.setattr(fs, "_FLASH_RUNS_ON", {})
+
+    def oom(device):
+        raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+
+    monkeypatch.setattr(fs, "_sdpa_flash_gate", oom)
+    assert fs._flash_runs_on(torch.device("cuda", 0)) is False and fs._FLASH_RUNS_ON == {}
+    monkeypatch.setattr(fs, "_sdpa_flash_gate", lambda device: True)
+    assert fs._flash_runs_on(torch.device("cuda", 0)) is True
 
 
 def test_cached_flash_probe_stays_in_a_fullgraph_compile(monkeypatch):
