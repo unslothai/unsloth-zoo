@@ -1298,14 +1298,28 @@ def _offsets_traced_here():
 
 
 def _grouped_mm_traced(inputs, weight, offsets):
-    if not (torch.is_grad_enabled() and (inputs.requires_grad or weight.requires_grad)):
+    # torch.func: the opaque op has no forward-AD rule (jvp tangents read as zero); the Function lacks setup_context/jvp.
+    functorch = _functorch_transform_active()
+    if not functorch and not (torch.is_grad_enabled() and (inputs.requires_grad or weight.requires_grad)):
         if _MANUAL_GROUPED_MM_OP is not None:
             return _MANUAL_GROUPED_MM_OP(inputs, weight, offsets, _autocast_dtype(inputs.device.type))
     if weight.shape[0] == 0:
         return inputs.new_zeros((inputs.shape[0], weight.shape[-1]))
-    if torch.jit.is_tracing() or _exporting():  # strict export drops a Python autograd.Function's grad_fn; jit cannot record one
+    # Strict export drops an autograd.Function's grad_fn, jit cannot record one, and inference tensors cannot be saved.
+    if (
+        functorch or torch.jit.is_tracing() or _exporting()
+        or (weight.requires_grad and inputs.is_inference())
+        or (inputs.requires_grad and weight.is_inference())
+    ):
         return _grouped_mm_traced_loop(inputs, weight, _row_experts(inputs, offsets))
     return _TracedGroupedMM.apply(inputs, weight, offsets)
+
+
+def _functorch_transform_active():
+    try:
+        return torch._C._functorch.peek_interpreter_stack() is not None
+    except Exception:
+        return False
 
 
 def _grouped_mm_traced_loop(inputs, weight, expert):
@@ -1320,38 +1334,48 @@ def _grouped_mm_traced_loop(inputs, weight, expert):
 
 
 class _TracedGroupedMM(torch.autograd.Function):
-    """Saves inputs and weight once: autograd through the masked loop would keep an [M, K] masked copy per expert."""
+    """Saves inputs and weight once each: autograd through the masked loop would keep an [M, K] copy per expert."""
 
     @staticmethod
     def forward(ctx, inputs, weight, offsets):
         expert = _row_experts(inputs, offsets)
         out = _grouped_mm_traced_loop(inputs, weight, expert)
-        ctx.save_for_backward(inputs, weight, expert)
+        ctx.save_for_backward(
+            inputs if weight.requires_grad else None, weight if inputs.requires_grad else None, expert,
+        )
         ctx.compute_dtype = out.dtype
+        ctx.input_dtype, ctx.weight_dtype = inputs.dtype, weight.dtype
+        ctx.experts = weight.shape[0]
         return out
 
     @staticmethod
     def backward(ctx, grad):
         inputs, weight, expert = ctx.saved_tensors
         dtype = ctx.compute_dtype
-        with torch.autocast(inputs.device.type, enabled = False):
-            x, w, g = inputs.to(dtype), weight.to(dtype), grad.to(dtype)
-            zero_x, zero_g = x.new_zeros(()), g.new_zeros(())
-            dx = dw = None
-            if ctx.needs_input_grad[1]:
-                dw = []
-            for e in range(w.shape[0]):
+        want_dx = ctx.needs_input_grad[0] and weight is not None
+        want_dw = ctx.needs_input_grad[1] and inputs is not None
+        # Only with autocast on: a disabled context still looks up the device's autocast dtype, which meta lacks.
+        off = _autocast_dtype(grad.device.type) is not None
+        with torch.autocast(grad.device.type, enabled = False) if off else contextlib.nullcontext():
+            g = grad.to(dtype)
+            x = inputs.to(dtype) if want_dw else None
+            w = weight.to(dtype) if want_dx else None
+            zero_g = g.new_zeros(())
+            zero_x = g.new_zeros(()) if x is None else x.new_zeros(())
+            dx = None
+            dw = [] if want_dw else None
+            for e in range(ctx.experts):
                 mask = (expert == e).unsqueeze(-1)
                 ge = torch.where(mask, g, zero_g)
-                if ctx.needs_input_grad[0]:
+                if want_dx:
                     d = torch.where(mask, ge @ w[e].transpose(0, 1), zero_x)
                     dx = d if dx is None else dx + d
                 if dw is not None:
                     dw.append(torch.where(mask, x, zero_x).transpose(0, 1) @ ge)
             if dx is not None:
-                dx = dx.to(inputs.dtype)
+                dx = dx.to(ctx.input_dtype)
             if dw is not None:
-                dw = torch.stack(dw).to(weight.dtype)
+                dw = torch.stack(dw).to(ctx.weight_dtype)
         return dx, dw, None
 
 
