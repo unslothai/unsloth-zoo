@@ -430,6 +430,12 @@ def _active_merge_device():
     return "cpu"
 pass
 
+
+def _merge_non_blocking():
+    # torch 2.11: a non-blocking bf16/fp16 -> fp32 copy from CPU to MPS returns wrong values.
+    return _active_merge_device() != "mps"
+pass
+
 # Dequant base only where quant error swamps the delta; it regresses Qwen2.5 ~20%.
 _DEQUANT_MERGE_BASE_MODEL_TYPES = frozenset({"falcon_h1"})
 
@@ -568,9 +574,9 @@ def _merge_lora(W, lora_stats, name, use_dequant_base = False):
         if tuple(W_dq.shape) == tuple(W.shape):
             W = W_dq
         # A shape mismatch is structural (e.g. vocab resize), not a dequant failure, so keep the 16bit W and let the resize path reconcile it.
-    W = W.to(device, dtype = torch.float32, non_blocking = True)
-    lora_B = lora_stats.lora_B.to(device, dtype = torch.float32, non_blocking = True)
-    lora_A = lora_stats.lora_A.to(device, dtype = torch.float32, non_blocking = True)
+    W = W.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking())
+    lora_B = lora_stats.lora_B.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking())
+    lora_A = lora_stats.lora_A.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking())
     module = getattr(lora_stats, "module", None)
     live = getattr(module, "weight", None)
     if live is not None and live.device.type != "meta" and tuple(live.shape) == (lora_B.shape[0], W.shape[1]) \
@@ -587,7 +593,7 @@ def _merge_lora(W, lora_stats, name, use_dequant_base = False):
     # DoRA as in PEFT: the merged W0 + delta is scaled by m / (per-output-row L2 norm over the input dim); W already holds it, so fold m onto it.
     magnitude = getattr(lora_stats, "magnitude", None)
     if magnitude is not None:
-        magnitude = magnitude.to(device, dtype = torch.float32, non_blocking = True).reshape(-1)
+        magnitude = magnitude.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking()).reshape(-1)
         if magnitude.shape[0] != W.shape[0]:
             raise ValueError(
                 f"Unsloth: DoRA magnitude for `{name}` has {magnitude.shape[0]} entries but the "
@@ -2008,19 +2014,19 @@ def _merge_moe_gate_or_up_expert(W, lora_stats, expert_idx, num_experts, output_
         a_slice = lora_stats.lora_A[start:end, :]
         b_slice = lora_stats.lora_B[:, _moe_lora_b_expert_columns(expert_idx, num_experts, r)]
         device  = _active_merge_device()
-        a_f     = a_slice.to(device, dtype = torch.float32, non_blocking = True)
-        b_f     = b_slice.to(device, dtype = torch.float32, non_blocking = True)
+        a_f     = a_slice.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking())
+        b_f     = b_slice.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking())
 
         if layout == "swapped":
             half = a_f if ungated else (a_f[:, :I] if role == "gate" else a_f[:, I:])
             delta = b_f @ half
-            merged = W.to(device, dtype = torch.float32, non_blocking = True).add(
+            merged = W.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking()).add(
                 delta.transpose(0, 1), alpha = lora_stats.alpha,
             )
         else:
             half = b_f if ungated else (b_f[:I, :] if role == "gate" else b_f[I:, :])
             delta = half @ a_f
-            merged = W.to(device, dtype = torch.float32, non_blocking = True).add(
+            merged = W.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking()).add(
                 delta, alpha = lora_stats.alpha,
             )
 
@@ -2095,16 +2101,16 @@ def _merge_moe_down_proj_expert(down_W, lora_stats, expert_idx, num_experts, out
         a_slice = lora_stats.lora_A[start:end, :]
         b_slice = lora_stats.lora_B[:, _moe_lora_b_expert_columns(expert_idx, num_experts, r)]
         device  = _active_merge_device()
-        a_f     = a_slice.to(device, dtype = torch.float32, non_blocking = True)
-        b_f     = b_slice.to(device, dtype = torch.float32, non_blocking = True)
+        a_f     = a_slice.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking())
+        b_f     = b_slice.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking())
 
         delta = b_f @ a_f
         if layout == "swapped":
-            merged = down_W.to(device, dtype = torch.float32, non_blocking = True).add(
+            merged = down_W.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking()).add(
                 delta.transpose(0, 1), alpha = lora_stats.alpha,
             )
         else:
-            merged = down_W.to(device, dtype = torch.float32, non_blocking = True).add(
+            merged = down_W.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking()).add(
                 delta, alpha = lora_stats.alpha,
             )
 
@@ -2302,7 +2308,7 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                 continue
             _num_experts_disk = _fused_W.shape[0]
             _device = _active_merge_device()
-            _fused_dev = _fused_W.to(_device, dtype = torch.float32, non_blocking = True)
+            _fused_dev = _fused_W.to(_device, dtype = torch.float32, non_blocking = _merge_non_blocking())
             _merged_any = False
             for _idx, (_lk, _ls) in _experts.items():
                 if _idx >= _num_experts_disk or _ls.lora_A is None or _ls.lora_B is None:
@@ -2609,10 +2615,10 @@ def _merge_moe_fused_gate_up_expert(gate_up_W, lora_stats, output_dtype, is_tran
             return gate_up_W
 
         device = _active_merge_device()
-        gate_up_merged = gate_up_W.to(device, dtype=torch.float32, non_blocking=True)
+        gate_up_merged = gate_up_W.to(device, dtype=torch.float32, non_blocking=_merge_non_blocking())
         # Move lora_A/lora_B to device once, then slice per expert.
-        lora_A_dev = lora_stats.lora_A.to(device, dtype=torch.float32, non_blocking=True)
-        lora_B_dev = lora_stats.lora_B.to(device, dtype=torch.float32, non_blocking=True)
+        lora_A_dev = lora_stats.lora_A.to(device, dtype=torch.float32, non_blocking=_merge_non_blocking())
+        lora_B_dev = lora_stats.lora_B.to(device, dtype=torch.float32, non_blocking=_merge_non_blocking())
 
         gate_up_merged = _apply_fused_expert_lora_delta(
             gate_up_merged, lora_A_dev, lora_B_dev, num_experts, rank,
@@ -2694,10 +2700,10 @@ def _merge_moe_fused_down_proj_expert(down_W, lora_stats, output_dtype, is_trans
             return down_W
 
         device = _active_merge_device()
-        down_merged = down_W.to(device, dtype=torch.float32, non_blocking=True)
+        down_merged = down_W.to(device, dtype=torch.float32, non_blocking=_merge_non_blocking())
         # Move lora_A/lora_B to device once, then slice per expert.
-        lora_A_dev = lora_stats.lora_A.to(device, dtype=torch.float32, non_blocking=True)
-        lora_B_dev = lora_stats.lora_B.to(device, dtype=torch.float32, non_blocking=True)
+        lora_A_dev = lora_stats.lora_A.to(device, dtype=torch.float32, non_blocking=_merge_non_blocking())
+        lora_B_dev = lora_stats.lora_B.to(device, dtype=torch.float32, non_blocking=_merge_non_blocking())
 
         down_merged = _apply_fused_expert_lora_delta(
             down_merged, lora_A_dev, lora_B_dev, num_experts, rank,
