@@ -271,6 +271,29 @@ def test_disabled_adapters_run_grouped_on_the_base(monkeypatch):
 
 
 @needs_grouped_mm
+@pytest.mark.parametrize("dropout", [0.0, 0.1])
+def test_reference_matches_policy_at_zero_lora_b(dropout, monkeypatch):
+    # DPO / KTO / GRPO score the reference with every adapter disabled while the policy trains: at LoRA B = 0 the
+    # two must run the same expert path and agree bitwise. Training-time dropout keeps both on the loop.
+    ex = _lora_wrap(_Experts(True), lora_dropout = dropout).train()
+    with torch.no_grad():
+        for m in list(ex.gate_up_projs) + list(ex.down_projs):
+            m.lora_B["default"].weight.zero_()
+    T = 64
+    x = torch.randn(1, T, H, device = "cuda", dtype = DT)
+    idx, w = _routing(T)
+    policy, _, calls = _run(ex, x, idx, w, True, monkeypatch)
+    for m in list(ex.gate_up_projs) + list(ex.down_projs):
+        m.enable_adapters(False)
+    before = dict(gq.CALLS)
+    with torch.no_grad():
+        reference = ex(x, idx, w).float()
+    ref_grouped = gq.CALLS["forward"] - before["forward"]
+    assert calls["forward"] == ref_grouped == (1 if dropout == 0.0 else 0)
+    assert torch.equal(policy, reference)
+
+
+@needs_grouped_mm
 def test_lora_free_grouped_uses_stacked_dequant(monkeypatch):
     ex = _Experts(True).train()
     T = 64
