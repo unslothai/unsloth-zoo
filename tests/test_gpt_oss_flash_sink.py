@@ -848,13 +848,23 @@ def test_host_mask_check_reads_the_query_device_stream(monkeypatch):
     assert cuda.current == 0
 
 
-def test_peer_cuda_mask_passes_the_capture_check(monkeypatch):
-    # A device-to-device copy captures fine: only host masks are refused.
+def test_peer_cuda_mask_capture_check_reads_the_source_stream(monkeypatch):
+    # A peer GPU copy runs on the source GPU's current stream, which joins the capture: the legacy default stream
+    # cannot (cudaErrorStreamCaptureImplicit), an explicit stream can.
     asink = _flex_modules_on_cpu(monkeypatch)
     check = asink._check_mask_copy_outside_capture
-    _FakeCudaDevices(monkeypatch, current = 0, capturing = {0, 1})
+    cuda = _FakeCudaDevices(monkeypatch, current = 0)
+    streams = {1: "default"}
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda d = None: (d.index, streams[d.index]))
+    monkeypatch.setattr(torch.cuda, "default_stream", lambda d = None: (d.index, "default"))
     peer = types.SimpleNamespace(device = torch.device("cuda", 1))
+    check(peer, torch.device("cuda", 0))   # not capturing
+    cuda.capturing = {0}
+    with pytest.raises(RuntimeError, match = "move the mask to cuda:0"):
+        check(peer, torch.device("cuda", 0))
+    streams[1] = "side"
     check(peer, torch.device("cuda", 0))
+    assert cuda.current == 0
 
 
 def _pinning_build(monkeypatch):
@@ -1061,3 +1071,89 @@ def test_cached_flash_probe_stays_in_a_fullgraph_compile(monkeypatch):
     monkeypatch.setattr(fs, "_sdpa_flash_gate", lambda device: asked.append(device) or False)
     assert fs._flash_runs_on(torch.device("cuda", 1)) is False and fs._flash_runs_on(torch.device("cuda", 1)) is False
     assert asked == [torch.device("cuda", 1)]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA")
+def test_mask_built_inside_a_real_capture_is_not_read_before_replay():
+    # Warm A, evict it, capture a miss on A: an eager caller (and a second graph) must get a written mask, not the
+    # one the first graph only recorded.
+    if not _flex_ok():
+        pytest.skip("needs FlexAttention")
+    from unsloth_zoo.flex_attention import utils
+    dev = torch.device("cuda", torch.cuda.current_device())
+    A, B = 1024, 2048
+    build = lambda n: utils.reused_compiled_create_block_mask(utils.causal_mask, None, None, n, n, device = dev)
+    fresh = utils.compiled_create_block_mask(utils.causal_mask, None, None, A, A, device = dev)
+    side = torch.cuda.Stream(device = dev)
+    side.wait_stream(torch.cuda.current_stream(dev))
+    with torch.cuda.stream(side):
+        build(A)
+        build(B)
+    torch.cuda.current_stream(dev).wait_stream(side)
+    torch.cuda.synchronize()
+    zeros = torch.zeros(64 << 20, dtype = torch.uint8, device = dev)   # no stale copy of the right mask to reuse
+    del zeros
+    try:
+        graphs = []
+        for _ in range(2):
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream = side):
+                snap = build(A).kv_num_blocks.clone()
+            graphs.append((graph, snap))
+        graphs[1][0].replay()
+        torch.cuda.synchronize()
+        assert torch.equal(graphs[1][1], fresh.kv_num_blocks)
+        for _ in range(2):
+            assert torch.equal(build(A).kv_num_blocks, fresh.kv_num_blocks)
+            build(B)
+        graphs[0][0].replay()
+        torch.cuda.synchronize()
+        assert torch.equal(graphs[0][1], fresh.kv_num_blocks)
+    finally:
+        utils.clear_block_mask_cache(release_captured = True)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason = "needs 2 GPUs")
+def test_peer_mask_capture_on_a_real_second_gpu():
+    # Query on cuda:1, mask on cuda:0. Source on its default stream: refused with the fix, not a CUDA capture error.
+    # Source on an explicit stream: captured, and a replay sees a mask changed in place.
+    if not _flex_ok():
+        pytest.skip("needs FlexAttention")
+    import types
+    from unsloth_zoo.flex_attention import flex_attention_with_sink
+    d0, d1 = torch.device("cuda", 0), torch.device("cuda", 1)
+    B, S, H, D = 2, 256, 4, 64
+    q, k, v = (torch.randn(B, H, S, D, device = d1, dtype = torch.float16) for _ in range(3))
+    attn = types.SimpleNamespace(sinks = torch.zeros(H, device = d1, dtype = torch.float32), training = True,
+                                 num_key_value_groups = 1, scaling = D ** -0.5, sliding_window = None)
+    mask = torch.ones(B, S, dtype = torch.long, device = d0)
+    mask[1, 40:60] = 0
+
+    def step():
+        with torch.no_grad():
+            return flex_attention_with_sink(attn, q, k, v, attention_mask = mask)
+
+    def capture():
+        side = torch.cuda.Stream(device = d1)
+        side.wait_stream(torch.cuda.current_stream(d1))
+        with torch.cuda.stream(side):
+            for _ in range(2):
+                step()
+        torch.cuda.current_stream(d1).wait_stream(side)
+        torch.cuda.synchronize(d1)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream = side):
+            out = step()
+        return graph, out
+
+    with torch.cuda.device(d1):
+        with pytest.raises(RuntimeError, match = "move the mask to cuda:1"):
+            capture()
+        with torch.cuda.stream(torch.cuda.Stream(device = d0)):
+            graph, out = capture()
+            mask[0, 100:130] = 0
+            want = step()
+            graph.replay()
+            torch.cuda.synchronize(d0)
+            torch.cuda.synchronize(d1)
+    torch.testing.assert_close(out.float(), want.float(), atol = 0, rtol = 0)

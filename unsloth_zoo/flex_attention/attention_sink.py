@@ -165,16 +165,23 @@ pass
 
 def _check_mask_copy_outside_capture(attention_mask, device):
     # A copy from host memory cannot be captured (pageable copies are rejected, pinned ones synchronize the capture
-    # stream): fail with the fix rather than a CUDA capture error. Device-to-device copies capture fine.
-    if device.type != "cuda" or attention_mask.device.type != "cpu":
+    # stream). A peer GPU copy runs on the source GPU's current stream, which joins the capture: the legacy default
+    # stream cannot (cudaErrorStreamCaptureImplicit). Fail with the fix rather than a CUDA capture error.
+    if device.type != "cuda" or attention_mask.device.type not in ("cpu", "cuda"):
         return
+    source = attention_mask.device
+    if source.type == "cuda":
+        if source.index is None:
+            source = torch.device("cuda", torch.cuda.current_device())
+        if source == device or torch.cuda.current_stream(source) != torch.cuda.default_stream(source):
+            return
     # is_current_stream_capturing asks about the current device's stream: ask about the query device's.
     with torch.cuda.device(device):
         capturing = torch.cuda.is_current_stream_capturing()
     if capturing:
         raise RuntimeError(
             f"Unsloth: attention_mask is on {attention_mask.device} but the query is on {device}. A CUDA graph "
-            f"capture cannot copy it; move the mask to {device} before warm-up and capture."
+            f"capture cannot copy it from there; move the mask to {device} before warm-up and capture."
         )
 
 
