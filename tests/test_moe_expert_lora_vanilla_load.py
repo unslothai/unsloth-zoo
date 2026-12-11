@@ -24,6 +24,7 @@ import sys
 import textwrap
 
 import pytest
+from _stale_torchao import with_prelude
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -241,7 +242,8 @@ def _run(code, family, work, zoo, **extra):
         env.update(PYTHONPATH = REPO, UNSLOTH_IS_PRESENT = "1", **extra)
     else:
         env.pop("PYTHONPATH", None)
-    proc = subprocess.run([sys.executable, "-c", textwrap.dedent(code), family, work], env = env, cwd = work,
+    code = with_prelude(textwrap.dedent(code))
+    proc = subprocess.run([sys.executable, "-c", code, family, work], env = env, cwd = work,
                           capture_output = True, text = True, timeout = 1800)
     assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-4000:]
     lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("{")]

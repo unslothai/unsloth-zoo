@@ -140,6 +140,9 @@ def nf4_dequant_expert_stack(tb, dtype, out = None):
     blocksize = int(tb["blocksize"])
     if (N * K) % 2 != 0 or blocksize % 2 != 0 or tb["lut"].numel() != 16:
         return None
+    # Traces can't see the raw Triton launch and would record an unwritten torch.empty: use bitsandbytes.
+    if _moe_utils._raw_triton_launch_traced():
+        return None
     if out is None:
         out = torch.empty((E, N, K), dtype = dtype, device = device)
     BLOCK = 1024
@@ -316,13 +319,44 @@ def ready_record(experts):
     return rec
 
 
+def _quant_tensors(weight):
+    qs = weight.quant_state
+    out = [weight, qs.absmax, qs.code]
+    if getattr(qs, "nested", False):
+        out += [qs.state2.absmax, qs.state2.code, qs.offset]
+    return out
+
+
+def _any_fake(projs):
+    if _is_fake is None:
+        return False
+    return any(isinstance(t, torch.Tensor) and _is_fake(t)
+               for p in projs for t in _quant_tensors(getattr(p, "base_layer", p).weight))
+
+
+def _fallback_key(projs):
+    if _moe_utils._raw_triton_launch_traced():
+        return None
+    try:
+        return tuple(_quant_key(getattr(p, "base_layer", p).weight) for p in projs)
+    except Exception:
+        return None
+
+
+try:
+    from torch._subclasses.fake_tensor import is_fake as _is_fake
+except Exception:
+    _is_fake = None
+
+
 def _bnb_fallback_stack(projs, dtype):
     """Concat-and-dequant through bitsandbytes (the pre-existing grouped path)."""
     import bitsandbytes as bnb
     from bitsandbytes.functional import QuantState
-    # Keyed on every expert's quant tensors (storage and version), so any requantize or edit rebuilds it.
-    key = tuple(_quant_key(getattr(p, "base_layer", p).weight) for p in projs)
-    cached = getattr(projs, "_unsloth_grouped_cat_qs", None)
+    # Keyed on every expert's quant tensors (storage and version). Under a trace or with fake tensors there is no
+    # storage to key on, and a cached fake absmax would leak into eager: no cache.
+    key = _fallback_key(projs)
+    cached = getattr(projs, "_unsloth_grouped_cat_qs", None) if key is not None else None
     cache = cached[1] if cached is not None and cached[0] == key else None
     if cache is None:
         states = [getattr(p, "base_layer", p).weight.quant_state for p in projs]
@@ -338,7 +372,8 @@ def _bnb_fallback_stack(projs, dtype):
             absmax = torch.cat(absmax), shape = torch.Size((len(projs),) + tuple(q0.shape)),
             code = q0.code, blocksize = q0.blocksize, quant_type = q0.quant_type, dtype = q0.dtype,
         )
-        projs._unsloth_grouped_cat_qs = (key, cache)
+        if key is not None and not _any_fake(projs):   # a partly fake state (no mode active) is never cached
+            projs._unsloth_grouped_cat_qs = (key, cache)
     CALLS["bnb_fallback_dequant"] += 1
     data = torch.cat([getattr(p, "base_layer", p).weight.data.reshape(-1, 1) for p in projs])
     return bnb.functional.dequantize_4bit(data, cache).to(dtype)
@@ -520,7 +555,14 @@ def grouped_qlora_forward(experts, hidden_states, router_indices, routing_weight
     xg = hidden_states[sorted_tokens]
     gu_lora = lora["gate_up"] if lora is not None else None
     dn_lora = lora["down"] if lora is not None else None
-    gate_up = mu._base_grouped_mm(xg, offsets, gu_w, recompute)
+    # LoRA folded into the base GEMM (moe_lora_fold): base + s (x @ A) @ B accumulates in fp32 and rounds once. The
+    # separated sum rounds the base to bf16 first, which drops most of a LoRA delta below half a bf16 ulp (early in
+    # training) and costs two more launches; the fold returns None where it does not apply (separated path then).
+    gate_up = _folded(xg, offsets, gu_projs, gu_lora, gu_w, recompute, dtype)
+    if gate_up is not None:
+        gu_lora = None
+    else:
+        gate_up = mu._base_grouped_mm(xg, offsets, gu_w, recompute)
     # Fused epilogues (gpt_oss_fused_glue): the same roundings in one pass each, else the eager chain below.
     # The kernel adds the bias unrounded: equal to eager's bias.to(acc_dtype) only for a bf16 bias or fp32 accumulate
     # (checked before _fused_glue, whose first call runs the self-check).
@@ -540,7 +582,11 @@ def grouped_qlora_forward(experts, hidden_states, router_indices, routing_weight
             gate_up = gate_up + (d_gu * gu_lora[1]).to(acc_dtype)
         gated = _gpt_oss().swiglu_torch_forward(gate_up, experts.alpha, experts.limit, dtype = torch.float32).to(dtype)
     del gate_up, d_gu
-    out = mu._base_grouped_mm(gated, offsets, dn_w, recompute)
+    out = _folded(gated, offsets, dn_projs, dn_lora, dn_w, recompute, dtype)
+    if out is not None:
+        dn_lora = None
+    else:
+        out = mu._base_grouped_mm(gated, offsets, dn_w, recompute)
     d_dn = _lora_unscaled(gated, offsets, dn_projs, dn_lora, dtype) if dn_lora is not None else None
     y = None
     if glue is not None:
@@ -553,6 +599,26 @@ def grouped_qlora_forward(experts, hidden_states, router_indices, routing_weight
     del out, d_dn
     return _combine(y, routing_weights, sorted_tokens, expert_ids, sorted_idx, num_tokens, top_k).view(
         batch_size, -1, experts.hidden_size)
+
+
+FOLD_STATS = {"folded": 0, "declined": 0}
+
+
+def _folded(x, offsets, projs, lora, weight_provider, recompute, dtype):
+    """x @ W + scaling * (x @ A) @ B for one projection via moe_lora_fold, or None (no LoRA, a non-float, zero or
+    extreme scaling, UNSLOTH_MOE_LORA_FOLD=0, a trace, or a GEMM the Triton grouped policy keeps on the per-expert
+    loop)."""
+    if lora is None:
+        return None
+    from . import moe_lora_fold as lf
+    if not lf.lora_fold_enabled() or not lf._scale_folds(lora[1], dtype):
+        return None
+    A, B = _lora_operands(projs, lora[0], dtype, x)
+    if lf.lora_fold_decline_reason(x, A, B, _base_layer_params(projs[0])["weight"]) is not None:
+        FOLD_STATS["declined"] += 1
+        return None
+    FOLD_STATS["folded"] += 1
+    return lf._GroupedLoraFold.apply(x.contiguous(), A, B, offsets, float(lora[1]), weight_provider, recompute, None)
 
 
 def _lora_unscaled(x, offsets, projs, lora, dtype):

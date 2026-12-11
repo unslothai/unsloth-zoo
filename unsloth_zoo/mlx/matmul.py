@@ -1809,7 +1809,7 @@ def _lane_packed_simdgroups(K, group_size, bits):
 
 
 def _lane_tensor_kernel(geometry, Ns, K, group_size, bits, dtype, output_dtype, groups, reader, interleaved,
-                        simdgroups = None):
+                        simdgroups = None, fold = False):
     row_tiles, halves, variant = geometry
     simdgroups = simdgroups or {
         "slices": _lane_tensor_simdgroups(K, group_size, bits), "interleaved": _LANE_SIMDGROUPS,
@@ -1817,9 +1817,10 @@ def _lane_tensor_kernel(geometry, Ns, K, group_size, bits, dtype, output_dtype, 
         "packed": _LANE_SIMDGROUPS if interleaved else _lane_packed_simdgroups(K, group_size, bits)}[reader]
     # H: row halves a tile can fill; up to 8 rows the second half is padding, and skipping it per group is not free.
     constants = dict(K = K, GS = group_size, BITS = bits, RT = row_tiles, NSG = simdgroups, H = halves, RG = groups,
-                     ILV = int(reader == "interleaved"), CG = _LANE_STAGED_GROUPS, XT = int(bits == 8),
+                     ILV = int(reader == "interleaved"), CG = _LANE_STAGED_GROUPS, XT = int(bits == 8 and not fold),
                      # Deep weights run faster with the partials in the spent scale stages; the rest slower.
-                     **(dict(REUSE = int(K // group_size >= _LANE_DEEP_GROUPS)) if reader == "scales" else {}))
+                     **(dict(REUSE = int(K // group_size >= _LANE_DEEP_GROUPS)) if reader == "scales" else {}),
+                     **(dict(ROWS = variant) if fold else {}))
     header = (nax._QMM_HEADER + _LANE_TYPE.format("T", _LANE_METAL_TYPES[dtype])
               + _LANE_TYPE.format("Y", _LANE_METAL_TYPES[output_dtype])
               + "".join(_LANE_CONSTANT.format(key, value, "constant int") for key, value in constants.items()))
@@ -1841,20 +1842,24 @@ def _lane_tensor_kernel(geometry, Ns, K, group_size, bits, dtype, output_dtype, 
         if reader == "packed":
             loop = loop.replace("* 16 * 32];", "* 8 * 32];")
             reduce = _LANE_PACKED_SHORT_REDUCE
+    sums = ("sums", "sums_hi", "sums_lo") if reader == "bias" else ("sums",)
+    if fold:
+        name, sums = name + "_fold", ()
+        head = head.replace("decltype(sums) xs[RT][2];", "const threadgroup float* xs[RT][2];")
+        loop = loop.replace("(device T*)sums_", "(threadgroup T*)sums_")
     kernel = mx.fast.metal_kernel(name = "_".join(map(str, ("unsloth_lane_tensor_qmm", name, _LANE_METAL_TYPES[dtype],
                                                             _LANE_METAL_TYPES[output_dtype], *constants.values(), *(Ns if len(Ns) > 1 else ())))),
-                                  input_names = ["x", *weights, *(("sums", "sums_hi", "sums_lo") if reader == "bias" else ("sums",))],
-                                  output_names = outputs, header = header,
-                                  source = _LANE_PREAMBLE + (prelude or _LANE_TENSOR_ONE) + head + loop
+                                  input_names = ["x", *weights, *sums], output_names = outputs, header = header,
+                                  source = _LANE_PREAMBLE + (prelude or _LANE_TENSOR_ONE) + _LANE_FOLD_SUMS * fold + head + loop
                                   + reduce + _LANE_TENSOR_TAIL)
     return kernel, simdgroups
 
 
 @functools.cache
 def _lane_tensor_launch(M, Ns, K, group_size, bits, dtype, output_dtype, groups, reader, *, interleaved = False,
-                        simdgroups = None):
+                        simdgroups = None, fold = False):
     kernel, simdgroups = _lane_tensor_kernel(_lane_tensor_geometry(M, reader), Ns, K, group_size, bits, dtype,
-                                             output_dtype, groups, reader, interleaved, simdgroups)
+                                             output_dtype, groups, reader, interleaved, simdgroups, fold)
     return functools.partial(kernel, grid = (32 * simdgroups, sum(Ns) // _LANE_TENSOR_COLUMNS, 1), threadgroup = (32 * simdgroups, 1, 1),
                              output_shapes = [(M, N) for N in Ns], output_dtypes = [output_dtype] * len(Ns))
 
@@ -2074,75 +2079,66 @@ def _lane_sums_launch(M, K, group_size, dtype, split = False):
                              output_dtypes = [mx.float32, *(dtype,) * (2 * split)])
 
 
-_LANE_FUSED_SUMS = """
+# The bias reader's operands at 5-8 rows, made by each threadgroup in the separate preparation's order: the group sums
+# and their high and low halves in threadgroup memory, x read in place.
+_LANE_FOLD_SUMS = """
+    threadgroup float sums[ROWS * (K / GS)];
+    threadgroup T sums_hi[ROWS * (K / GS)], sums_lo[ROWS * (K / GS)];
+    {
 #pragma clang fp contract(off) reassociate(off)
-    const uint g = threadgroup_position_in_grid.x;
-    const uint t = thread_position_in_threadgroup.x;
-    threadgroup T values[ROWS * (GS + 1)];
-    for (uint i = t; i < ROWS * GS; i += 64) {
-        const uint row = i / GS, col = i % GS;
-        values[row * (GS + 1) + col] = x[row * K + g * GS + col];
+        for (uint p = simdgroup_index_in_threadgroup * 32 + thread_index_in_simdgroup; p < uint(ROWS * (K / GS)); p += 32 * NSG) {
+            const device vec<T, 8>* v = (const device vec<T, 8>*)((const device T*)x + p / (K / GS) * K + p % (K / GS) * GS);
+            float first = 0.0f, second = 0.0f;
+            for (uint i = 0; i < GS / 16; ++i) {
+                const vec<T, 8> a = v[i], b = v[i + GS / 16];
+                for (int j = 0; j < 8; ++j) {
+                    first += float(a[j]);
+                    second += float(b[j]);
+                }
+            }
+            const float total = first + second;
+            sums[p] = total;
+            sums_hi[p] = T(total);
+            sums_lo[p] = T(total - float(T(total)));
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (t < ROWS) {
-        const threadgroup T* row = values + t * (GS + 1);
-        float first = 0.0f, second = 0.0f;
-        for (uint i = 0; i < GS / 2; ++i) {
-            first += float(row[i]);
-            second += float(row[i + GS / 2]);
-        }
-        const float total = first + second;
-        sums[t * (K / GS) + g] = total;
-        sums_hi[t * (K / GS) + g] = T(total);
-        sums_lo[t * (K / GS) + g] = T(total - float(T(total)));
-    }
-    for (uint i = t; i < GS * ROWS; i += 64) {
-        const uint col = i / ROWS, row = i % ROWS;
-        xt[(g * GS + col) * ROWS + row] = values[row * (GS + 1) + col];
-    }
 """
+_LANE_FOLD_VERDICTS = {}
 
 
-@functools.cache
-def _lane_fused_sums_launch(rows, width, group, dtype):
-    kernel = mx.fast.metal_kernel(
-        name = "unsloth_lane_fused_sums", input_names = ["x"],
-        output_names = ["sums", "sums_hi", "sums_lo", "xt"], source = _LANE_FUSED_SUMS)
-    shape = rows, width // group
-    return functools.partial(
-        kernel, template = [("T", dtype), ("ROWS", rows), ("K", width), ("GS", group)],
-        grid = (64 * (width // group), 1, 1), threadgroup = (64, 1, 1),
-        output_shapes = [shape, shape, shape, (width, rows)],
-        output_dtypes = [mx.float32, dtype, dtype, dtype])
-
-
-_LANE_FUSED_SUMS_VERDICTS = {}
-
-
-def _lane_fused_operands(x, group):
+def _lane_folded(x, weights, group_size, output_dtype, groups):
+    """x by each 8-bit `(w, scales, biases)` of `weights` through the folded bias reader, or None where it does not
+    apply or its first use differed from separate preparation."""
     from .inference import _settled, _staged_ready
 
-    key = (*x.shape, group, x.dtype)
-    verdict = _LANE_FUSED_SUMS_VERDICTS.get(key)
+    (M, K), Ns = x.shape, tuple(w.shape[0] for w, _, _ in weights)
+    if not (qwen4_verify_operands.get() and M in _LANE_TENSOR_SHORT_ROWS and x.dtype == mx.bfloat16 and K // group_size >= 8):
+        return None
+    key = (M, Ns, K, group_size, output_dtype, groups)
+    verdict = _LANE_FOLD_VERDICTS.get(key)
     if verdict is False:
         return None
-    launch = _lane_fused_sums_launch(*key)
+    operands = [a for weight in weights for a in weight]
+    fold = _lane_tensor_launch(M, Ns, K, group_size, 8, x.dtype, output_dtype, groups, "bias", fold = True)
     if verdict:
-        return launch(inputs = [x])
+        return fold(inputs = [x, *operands])
     if nax._SCOPED_MOE_TRACE.get():
         return None
     _staged_ready()
-    reference = (*_lane_sums_launch(*key, True)(inputs = [x]), _lane_tensor_x(x, 8))
+    sums = _lane_sums_launch(M, K, group_size, x.dtype, True)(inputs = [x])
+    reference = _lane_tensor_launch(M, Ns, K, group_size, 8, x.dtype, output_dtype, groups, "bias")(
+        inputs = [_lane_tensor_x(x, 8), *operands, *sums])
     mx.eval(*reference)
     try:
-        result = launch(inputs = [x])
+        result = fold(inputs = [x, *operands])
         verdict = _settled(all(_settled_equal(got, expected) for got, expected in zip(result, reference, strict = True)))
     except (RuntimeError, ValueError) as error:
         _unless_failed_buffer(error)
         verdict = False
-    _LANE_FUSED_SUMS_VERDICTS[key] = verdict
+    _LANE_FOLD_VERDICTS[key] = verdict
     if not verdict:
-        logging.getLogger(__name__).warning("the fused lane operands differ from separate preparation; using separate preparation")
+        logging.getLogger(__name__).warning("the folded lane projection differs from separate preparation; using separate preparation")
     return result if verdict else reference
 
 
@@ -2150,7 +2146,7 @@ def _lane_qmm_probe_key():
     generators = (
         lane_qmm, lane_qmm_geometry, _lane_launch, _lane_parts, _lane_tensor_launch.__wrapped__, _lane_simd_launch,
         _lane_simd_kernel.__wrapped__, _lane_simd_layout, _lane_simdgroups, _lane_paired_half,
-        _lane_sums_launch.__wrapped__, _lane_fused_sums_launch.__wrapped__, _lane_fused_operands, _lane_tensor_inputs, _lane_tensor_x,
+        _lane_sums_launch.__wrapped__, _lane_folded, _lane_tensor_inputs, _lane_tensor_x,
         _lane_staged_codes, _lane_code_reader, _lane_code_geometry, _lane_code_launch.__wrapped__, _lane_code_recheck.__wrapped__,
         _lane_tensor_short_rows, _lane_tensor_geometry, _lane_tensor_kernel, probe_lane_qmm,
         _lane_operand, _lane_column_tiles, _lane_paired, _lane_tensor_units, _lane_tensor_reader, _lane_tensor_simdgroups,
@@ -2166,18 +2162,13 @@ def _lane_qmm_probe_key():
         (LANE_QMM_MAX_ROWS, _LANE_BITS, _LANE_GROUP_SIZES, _LANE_SIMDGROUPS, _LANE_SIMD_ROWS, _LANE_TILED_DEPTH, _LANE_TENSOR_ROWS,
          _LANE_TENSOR_BITS, _LANE_TENSOR_COLUMNS, _LANE_TENSOR_WIDE,
          _LANE_STAGED_GROUPS, _LANE_DEEP_GROUPS, _LANE_WIDE_COLUMNS, _LANE_STAGED_COLUMNS, _LANE_TENSOR_SHORT_ROWS),
-        _LANE_SUMS_SOURCE, _LANE_SUMS_SPLIT, _LANE_FUSED_SUMS, _LANE_CODE_TILE, _LANE_ADJACENT_CODE_TILE,
+        _LANE_SUMS_SOURCE, _LANE_SUMS_SPLIT, _LANE_FOLD_SUMS, _LANE_CODE_TILE, _LANE_ADJACENT_CODE_TILE,
         _LANE_GUARDED_CODE_TILE, _LANE_CODE_RECHECK,
     )
     return "lane_qmm:" + hashlib.sha256(repr((sources, templates)).encode()).hexdigest()[:12]
 
 
 def _lane_tensor_inputs(x, group_size, bits, reader, prepared):
-    rows, width = x.shape
-    if (qwen4_verify_operands.get() and bits == 8 and reader == "bias" and prepared is None
-            and 5 <= rows <= 8 and x.dtype == mx.bfloat16 and width // group_size >= 8
-            and (result := _lane_fused_operands(x, group_size)) is not None):
-        return result[-1], result[:3]
     split = reader == "bias"
     if prepared and prepared[0].shape == (x.shape[0], x.shape[1] // group_size):
         if not split and len(prepared) == 1:
@@ -2219,6 +2210,9 @@ def lane_qmm(x, w, scales, biases, group_size, bits, *, output_dtype = None, gro
     geometry = lane_qmm_geometry(M, N, K, group_size, bits = bits, dtype = x.dtype, packed = False, reader = reader)
     if geometry[1] == "codes_guarded" and (output_dtype not in (None, mx.bfloat16) or groups not in (None, K // group_size)):
         geometry = lane_qmm_geometry(M, N, K, group_size, bits = bits, dtype = x.dtype, packed = False, reader = reader, codes = False)
+    if (geometry[1] == "bias" and bits == 8 and prepared is None
+            and (ys := _lane_folded(x, ((w, scales, biases),), group_size, output_dtype or x.dtype, groups or K // group_size))):
+        return ys[0]
     operand, sums = x, ()
     if geometry[1] != "simd":
         operand, sums = _lane_tensor_inputs(x, group_size, bits, geometry[1], prepared)
@@ -2244,6 +2238,8 @@ def lane_qmms(x, weights, group_size, bits, *, prepared = None):
     if isinstance(reader, tuple):
         launch = _lane_simd_launch(M, Ns, K, group_size, bits, x.dtype, x.dtype, K // group_size, None, layout = reader)
         return launch(inputs = [x, *(a for weight in weights for a in weight)])
+    if reader == "bias" and bits == 8 and prepared is None and (ys := _lane_folded(x, weights, group_size, x.dtype, K // group_size)):
+        return ys
     operand, sums = _lane_tensor_inputs(x, group_size, bits, reader, prepared)
     launch = (_lane_code_launch(M, Ns, K, bits, x.dtype, x.dtype, K // group_size, guarded = reader == "codes_guarded",
                                 group_size = group_size)

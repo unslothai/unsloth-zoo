@@ -1,4 +1,4 @@
-"""Tests the Unsloth-side Q2_K_L preset: llama-quantize q2_k with Q3_K ffn_down overrides, Q6_K output and Q4_K token
+"""Tests the Unsloth-side Q2_K_L preset: llama-quantize q2_k with Q3_K ffn_down overrides, Q6_K output and Q6_K token
 embeddings; ffn_down_exps must precede ffn_down (first match wins), both dot-anchored."""
 
 from __future__ import annotations
@@ -62,7 +62,7 @@ def test_q2_k_l_expands_to_q2_k_with_dynamic_recipe(monkeypatch):  # noqa: D401
     assert "q2_k_l" not in cmd, f"q2_k_l leaked into llama-quantize command: {cmd!r}"
     assert " q2_k " in cmd, f"q2_k token missing: {cmd!r}"
     assert "--output-tensor-type Q6_K" in cmd, f"--output-tensor-type Q6_K missing: {cmd!r}"
-    assert "--token-embedding-type Q4_K" in cmd, f"--token-embedding-type Q4_K missing: {cmd!r}"
+    assert "--token-embedding-type Q6_K" in cmd, f"--token-embedding-type Q6_K missing: {cmd!r}"
     assert '--tensor-type "\\.ffn_down_exps=Q3_K"' in cmd, (
         f'--tensor-type "\\.ffn_down_exps=Q3_K" missing: {cmd!r}'
     )
@@ -133,7 +133,7 @@ def test_q2_k_l_is_case_insensitive(monkeypatch):
         cmd = captured["cmd"]
         assert " q2_k " in cmd, f"variant {variant!r}: expansion missing: {cmd!r}"
         assert "--output-tensor-type Q6_K" in cmd
-        assert "--token-embedding-type Q4_K" in cmd
+        assert "--token-embedding-type Q6_K" in cmd
         assert '--tensor-type "\\.ffn_down_exps=Q3_K"' in cmd
         assert '--tensor-type "\\.ffn_down=Q3_K"' in cmd
 
@@ -197,8 +197,8 @@ def test_q2_k_l_print_output_path_logs_preset_expansion(capsys, monkeypatch):
     assert "Expanding Q2_K_L preset" in out, out
     # Recipe details should appear in the log so users can audit what landed.
     assert "ffn_down" in out, out
-    assert "Q6_K" in out, out
-    assert "Q4_K" in out, out
+    assert "output=Q6_K" in out, out
+    assert "token_embd=Q6_K" in out, out
     assert "Q3_K" in out, out
 
 

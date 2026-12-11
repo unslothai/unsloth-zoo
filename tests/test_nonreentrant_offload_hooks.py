@@ -466,6 +466,7 @@ def fake_cuda(gc_module, monkeypatch):
 
 def _pack_on_side_stream(gc_module, alloc_stream):
     offloader = gc_module.NonReentrantActivationOffloader(stream_mode = False)
+    offloader.snapshot = False  # these follow the copy source's own lifetime (the snapshot would stand in for it)
     record = gc_module._OffloadedActivation(None, 0)
     guards = []
     x = _Source(alloc_stream, guards)
@@ -483,6 +484,21 @@ def test_d2h_source_is_reused_only_after_its_copy(gc_module, fake_cuda, same_str
     # The usual case costs no delayed reuse: nothing is recorded on the side stream.
     assert fake_cuda["side"] not in uses
     assert uses == ([] if same_stream else [fake_cuda["current"]])
+
+
+@pytest.mark.parametrize("same_stream", [True, False])
+def test_a_snapshot_source_is_reused_only_after_its_clone(gc_module, fake_cuda, same_stream):
+    alloc = fake_cuda["current"] if same_stream else _Stream("producer")
+    offloader = gc_module.NonReentrantActivationOffloader(stream_mode = False)
+    assert offloader.snapshot
+    record = gc_module._OffloadedActivation(None, 0)
+    x = _Source(alloc, [fake_cuda["current"]])  # the clone reads x on the compute stream
+    x.clone = lambda: _Source(fake_cuda["current"], [])
+    freed = x.freed
+    offloader._to_host(record, x)
+    del x  # the caller drops the source right after the pack; the keepalive holds only the clone
+    assert freed == [True]
+    offloader._drain()
 
 
 @pytest.mark.parametrize("same_stream", [True, False])

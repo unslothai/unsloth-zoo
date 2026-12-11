@@ -21,6 +21,7 @@ import gc
 import functools
 import inspect
 import itertools
+import json
 import os
 import re
 import sys
@@ -486,6 +487,48 @@ def _checkpoint_quant_method(model_name, config = None, **kwargs):
     except Exception:
         return None
     return _quant_method_of(config_dict) if isinstance(config_dict, dict) else None
+
+
+def _checkpoint_model_types(model_name, config = None, **kwargs):
+    """All model_types in the checkpoint (sub-configs included), read without remote code; an explicit config wins."""
+    try:
+        if config is not None and not isinstance(config, (str, os.PathLike)):
+            config_dict = config if isinstance(config, dict) else config.to_dict()
+        else:
+            from transformers import PretrainedConfig
+            config_dict, _ = PretrainedConfig.get_config_dict(config or model_name, **kwargs)
+    except Exception:
+        return []
+    found, stack = [], [config_dict]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            value = item.get("model_type")
+            if isinstance(value, str) and value not in found:
+                found.append(value)
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+    return found
+
+
+def _with_extra_skip_modules(quantization_config, extra):
+    """Returns the config with ``extra`` added to llm_int8_skip_modules; the caller's object is never mutated."""
+    if not extra:
+        return quantization_config
+    current = getattr(quantization_config, "llm_int8_skip_modules", None)
+    if current is None:
+        from unsloth_zoo.peft_utils import SKIP_QUANTIZATION_MODULES
+        merged = list(SKIP_QUANTIZATION_MODULES)
+    else:
+        merged = list(current)
+    missing = [m for m in extra if m not in merged]
+    if current is not None and not missing:
+        return quantization_config
+    import copy
+    config = copy.deepcopy(quantization_config)
+    config.llm_int8_skip_modules = merged + missing
+    return config
 
 
 def _is_fp8_dequantize(op):
@@ -1169,9 +1212,11 @@ class FastCPUModel:
         fast_inference = False,
         use_gradient_checkpointing = "unsloth",
         attn_implementation = None,
+        # model_types -> module names kept 16-bit, the list the GPU loaders add to SKIP_QUANTIZATION_MODULES.
+        architecture_skip_modules = None,
         **kwargs,
     ):
-        from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+        from transformers import AutoTokenizer, BitsAndBytesConfig
 
         if fast_inference:
             raise NotImplementedError("Unsloth (CPU): fast_inference (vLLM) needs a GPU.")
@@ -1321,17 +1366,24 @@ class FastCPUModel:
                        "and can be 100x slower. LoRA (get_peft_model) or a smaller model fits.")
 
         quantization_config = None
+        extra_skip = []
+        if use_4bit and callable(architecture_skip_modules) and not _PREQUANTIZED_SUFFIX.search(model_name):
+            model_types = _checkpoint_model_types(
+                model_name, config = kwargs.get("config"), token = token, revision = revision, **probe_kwargs,
+            )
+            extra_skip = list(dict.fromkeys(architecture_skip_modules(model_types) or ()))
         if use_4bit and caller_bnb_4bit is not None and not _PREQUANTIZED_SUFFIX.search(model_name):
-            quantization_config = caller_bnb_4bit
+            quantization_config = _with_extra_skip_modules(caller_bnb_4bit, extra_skip)
         elif use_4bit and not _PREQUANTIZED_SUFFIX.search(model_name):
             from unsloth_zoo.peft_utils import SKIP_QUANTIZATION_MODULES
+            skip_modules = list(SKIP_QUANTIZATION_MODULES)
+            skip_modules += [m for m in extra_skip if m not in skip_modules]
             quantization_config = BitsAndBytesConfig(
                 load_in_4bit = True,
                 bnb_4bit_quant_type = "nf4",
                 bnb_4bit_use_double_quant = True,
                 bnb_4bit_compute_dtype = dtype,
-                # As the GPU loaders: lm_head, MoE routers, Mamba and vision / audio towers stay 16-bit.
-                llm_int8_skip_modules = list(SKIP_QUANTIZATION_MODULES),
+                llm_int8_skip_modules = skip_modules,
             )
 
         if quantization_config is None and kwargs.get("gguf_file"):
@@ -1377,7 +1429,7 @@ class FastCPUModel:
             warnings.simplefilter("ignore")
             model = None
             try:
-                model = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, **kwargs)
+                model = _causal_lm_from_pretrained(model_name, load_kwargs, kwargs)
             except RuntimeError as error:
                 # bitsandbytes' CPU packing rejects very narrow layers (hidden size < 64).
                 if quantization_config is None or not use_4bit:
@@ -1389,7 +1441,7 @@ class FastCPUModel:
                 gc.collect()
                 kwargs.pop("quantization_config", None)
                 use_4bit, skipped_4bit = False, "bnb_load_failed"
-                model = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, **kwargs)
+                model = _causal_lm_from_pretrained(model_name, load_kwargs, kwargs)
         _drop_reverse_fp8_conversions(model)
         # The load may import a modeling module for the first time (Unsloth's native DeepSeek-V4.1 is imported
         # lazily): its device-independent patches (checkpoint replay, config aliases) apply only once it exists.
@@ -1482,12 +1534,21 @@ class FastCPUModel:
             if use_gradient_checkpointing in (True, "unsloth") and hasattr(model, "enable_input_require_grads"):
                 model.enable_input_require_grads()
             embeddings = model.get_input_embeddings()
-            if embeddings is not None and len(tokenizer) > embeddings.num_embeddings:
-                # Tokens added during finetuning: the saved embed_tokens / lm_head are that size.
-                model.resize_token_embeddings(len(tokenizer))
+            if embeddings is not None:
+                # Size from the adapter, as on GPU, not the tokenizer: a base table smaller than its tokenizer is kept.
+                tables = tuple(name.rsplit(".", 1)[-1] + ".weight" for name, module in model.named_modules()
+                               if name and module in (embeddings, model.get_output_embeddings()))
+                rows = _adapter_vocab_rows(adapter_name, token = token, revision = adapter_revision,
+                                           table_suffixes = tables, **adapter_kwargs)
+                if rows is None:
+                    rows = len(tokenizer)
+                if rows > embeddings.num_embeddings:
+                    model.resize_token_embeddings(rows)
+            _install_wrapped_linear_lora(model)
             model = PeftModel.from_pretrained(
                 model, adapter_name, is_trainable = True, token = token, revision = adapter_revision, **adapter_kwargs,
             )
+            _portable_wrapped_linear_targets(model)
             model.max_seq_length = max_seq_length
             FastCPUModel._attach(model)
         return model, tokenizer
@@ -1604,7 +1665,9 @@ class FastCPUModel:
         FastCPUModel._prepare(model, use_gradient_checkpointing)
         if use_gradient_checkpointing in (True, "unsloth") and hasattr(model, "enable_input_require_grads"):
             model.enable_input_require_grads()
+        _install_wrapped_linear_lora(model)
         peft_model = get_peft_model(model, config)
+        _portable_wrapped_linear_targets(peft_model)
         _frozen_bf16_for(peft_model, training = True)  # after PEFT froze the base weights
         if lora_dtype is not None:
             model_dtype = _model_dtype(model)
@@ -1658,6 +1721,9 @@ class FastCPUModel:
         # do_sample on CPU: torch.multinomial's one draw without the serial exponential_ fill (same samples).
         from .sampling import install as _install_fast_multinomial
         _install_fast_multinomial()
+        if not isinstance(getattr(model, "warnings_issued", None), dict):
+            # transformers >= 5.1 dropped it, but TRL's trainers still write to it.
+            model.warnings_issued = {}
         model.for_training = types.MethodType(lambda self, *a, **k: FastCPUModel.for_training(self, *a, **k), model)
         model.for_inference = types.MethodType(lambda self: FastCPUModel.for_inference(self), model)
         model.save_pretrained_merged = types.MethodType(save_pretrained_merged, model)
@@ -1678,6 +1744,95 @@ def _with_fused_projections(target_modules, leaf_names):
         if fused and fused in leaf_names and name not in leaf_names and fused not in out:
             out.append(fused)
     return out
+
+
+def _install_wrapped_linear_lora(model):
+    """LoRA on the inner .linear of Gemma4ClippableLinear (PEFT cannot target it); shares the GPU patch's marker."""
+    if not any(type(m).__name__ == "Gemma4ClippableLinear" for m in model.modules()):
+        return
+    from peft.tuners.lora.model import LoraModel
+    original = LoraModel._create_and_replace
+    if getattr(original, "_unsloth_gemma4_clippable_linear_patched", False):
+        return
+
+    def create_and_replace(self, peft_config, adapter_name, target, target_name, parent, current_key = None, **kwargs):
+        if type(target).__name__ == "Gemma4ClippableLinear" and hasattr(target, "linear"):
+            return original(self, peft_config, adapter_name, target.linear, "linear", target,
+                            current_key = current_key, **kwargs)
+        return original(self, peft_config, adapter_name, target, target_name, parent,
+                        current_key = current_key, **kwargs)
+
+    create_and_replace._unsloth_gemma4_clippable_linear_patched = True
+    create_and_replace._unsloth_original_create_and_replace = original
+    LoraModel._create_and_replace = create_and_replace
+
+
+def _portable_wrapped_linear_targets(peft_model):
+    """Regex of the LoRA-wrapped modules as target_modules, so plain PEFT (not the Gemma4 wrapper) can reload it."""
+    import re
+    if not hasattr(peft_model, "get_base_model") or not isinstance(getattr(peft_model, "peft_config", None), dict):
+        return
+    base_model = peft_model.get_base_model()
+    for adapter_name, config in peft_model.peft_config.items():
+        wrapped, redirected = [], False
+        for name, module in base_model.named_modules():
+            lora = getattr(module, "lora_A", None), getattr(module, "lora_embedding_A", None)
+            if not hasattr(module, "base_layer") or not any(hasattr(d, "keys") and adapter_name in d for d in lora):
+                continue
+            wrapped.append(name)
+            if name.endswith(".linear"):
+                parent = base_model.get_submodule(name[: -len(".linear")])
+                redirected = redirected or type(parent).__name__ == "Gemma4ClippableLinear"
+        if not redirected:
+            continue
+        all_names = [n for n, _ in base_model.named_modules() if n and ".lora_" not in n and ".base_layer" not in n]
+        collapsed = sorted({re.sub(r"\\\.\d+(?=\\\.|$)", r"\\.\\d+", re.escape(n)) for n in wrapped})
+        regex = "(?:" + "|".join(collapsed) + ")"
+        if {n for n in all_names if re.fullmatch(regex, n)} != set(wrapped):
+            regex = "(?:" + "|".join(re.escape(n) for n in sorted(wrapped)) + ")"
+        config.target_modules = regex
+        # Rank / alpha keys fullmatch the inner .linear on reload, so each one matching a wrapper gets a .linear twin.
+        inner = [n[: -len(".linear")] for n in wrapped if n.endswith(".linear")]
+        for field in ("rank_pattern", "alpha_pattern"):
+            patterns = getattr(config, field, None)
+            if isinstance(patterns, dict) and patterns:
+                # PEFT takes the first matching key, so each twin sits right after its key.
+                out = {}
+                for key, value in patterns.items():
+                    out[key] = value
+                    twin = f"(?:{key})\\.linear"
+                    if twin not in patterns and any(re.match(rf"(.*\.)?({key})$", n) for n in inner):
+                        out[twin] = value
+                setattr(config, field, out)
+        # The regex names exactly the wrapped modules: layer selectors (PEFT rejects them beside a str target) and
+        # exclusions (which could drop an inner .linear the regex names) no longer apply.
+        config.layers_to_transform = None
+        config.layers_pattern = None
+        if hasattr(config, "exclude_modules"):
+            config.exclude_modules = None
+
+
+def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
+    """Configs with no causal LM class (Inkling 2) load their text model, as transformers does for Qwen3.5/Qwen4."""
+    from transformers import AutoConfig, AutoModelForCausalLM
+    try:
+        return AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, **kwargs)
+    except ValueError as error:
+        if kwargs.get("config") is not None or "Unrecognized configuration class" not in str(error):
+            raise
+        config_kwargs = {k: v for k, v in kwargs.items() if k in ("cache_dir", "local_files_only", "subfolder")}
+        config = AutoConfig.from_pretrained(
+            model_name, token = load_kwargs.get("token"), revision = load_kwargs.get("revision"),
+            trust_remote_code = load_kwargs.get("trust_remote_code", False), **config_kwargs,
+        )
+        text = config.get_text_config() if hasattr(config, "get_text_config") else None
+        if text is None or text is config or type(text) not in AutoModelForCausalLM._model_mapping:
+            raise
+        quantization_config = getattr(config, "quantization_config", None)
+        if quantization_config is not None and getattr(text, "quantization_config", None) is None:
+            text.quantization_config = quantization_config
+        _print(f"{type(config).__name__} has no causal LM class; loading its text model ({type(text).__name__}).")
+        return AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, config = text, **kwargs)
 
 
 def _adapter_base_model(model_name, token, revision, **hub_kwargs):
@@ -1703,6 +1858,60 @@ def _adapter_base_model(model_name, token, revision, **hub_kwargs):
                 "Refusing to load it: download the base model and load the adapter from a local folder instead."
             )
     return base
+
+
+_ADAPTER_VOCAB_SUFFIXES = (
+    "embed_tokens.weight", "lm_head.weight", "wte.weight", "word_embeddings.weight", "embed_in.weight",
+    "embed_out.weight",
+)
+
+
+def _adapter_vocab_rows(adapter_name, token = None, revision = None, subfolder = None, table_suffixes = (),
+                        **hub_kwargs):
+    """Vocab rows the adapter's embedding/lm_head tensors need, from the safetensors header; None if unreadable."""
+    try:
+        from safetensors import safe_open
+        local = os.path.join(adapter_name, subfolder or "")
+        if os.path.isdir(local):
+            path = os.path.join(local, "adapter_model.safetensors")
+            if not os.path.isfile(path):
+                return None
+        else:
+            from huggingface_hub import hf_hub_download
+            path = hf_hub_download(adapter_name, "adapter_model.safetensors", subfolder = subfolder,
+                                   revision = revision, token = token, **hub_kwargs)
+        rows, trainable_tokens = 0, False
+        with safe_open(path, framework = "pt") as f:
+            for key in f.keys():
+                shape = f.get_slice(key).get_shape()
+                trainable_tokens = trainable_tokens or "trainable_tokens_delta" in key
+                if len(shape) != 2:
+                    continue
+                name = key.replace(".base_layer.", ".").replace(".token_adapter.", ".").replace(".lora_B.", ".")
+                tables = _ADAPTER_VOCAB_SUFFIXES + tuple(table_suffixes)
+                if name.endswith(tables):
+                    rows = max(rows, shape[0])
+                elif ".lora_embedding_A" in name:
+                    # Only a vocabulary table's LoRA: GPT-2's wpe (positions) would read as the vocabulary size.
+                    if (name.split(".lora_embedding_A", 1)[0] + ".weight").endswith(tables):
+                        rows = max(rows, shape[1])
+        if trainable_tokens:
+            # Added tokens trained as trainable_token_indices deltas: the table must reach the highest index.
+            if os.path.isdir(local):
+                config_path = os.path.join(local, "adapter_config.json")
+            else:
+                config_path = hf_hub_download(adapter_name, "adapter_config.json", subfolder = subfolder,
+                                              revision = revision, token = token, **hub_kwargs)
+            with open(config_path, "r", encoding = "utf-8") as f:
+                indices = json.load(f).get("trainable_token_indices")
+            groups = indices.values() if isinstance(indices, dict) else [indices]
+            flat = [int(i) for group in groups for i in (group or [])]
+            if not flat:
+                return None
+            rows = max(rows, max(flat) + 1)
+        return rows
+    except Exception:
+        return None
 
 
 def _clamp_to_learned_positions(model, max_seq_length):

@@ -16,6 +16,8 @@
 
 """Zero-advantage skip steps must share one compiled loss graph; a mid-run recompile costs 15-25 s."""
 
+import ast
+import builtins
 import inspect
 import sys
 import textwrap
@@ -66,7 +68,7 @@ def _skip(advantages, loss_type, seed):
         "os": rr.os, "torch": torch, "trainer": _trainer(), "_training": True,
         "pixel_values": None, "token_type_ids": None, "mm_token_type_ids": None,
         "_sampler_kl_coef": 0.0, "_need_entropy": False, "_rollout_logps_as_old": False,
-        "_rollout_metrics_on": False, "_collective_forwards": False,
+        "_rollout_metrics_on": False, "_collective_forwards": False, "_rs_retained": False,
         "kwargs": dict(loss_type = loss_type), "advantages": advantages.clone(), "total_rows": ROWS,
         "input_ids": torch.randint(1, 50, (ROWS, COLS + 3), generator = g),
         "attention_mask": torch.ones(ROWS, COLS + 3, dtype = torch.long),
@@ -77,8 +79,34 @@ def _skip(advantages, loss_type, seed):
         "autotune_batch_and_chunks": rr.autotune_batch_and_chunks,
         "seq_len": COLS + 3, "hidden_dim": 8, "vocab_dim": 50, "dtype_bytes": 32, "B": 1, "multiplier": 1,
     }
-    exec(_skip_block(), ns)
+    block = _skip_block()
+    missing = sorted(_free_names(block) - set(ns) - set(dir(builtins)))
+    # The block is cut out of grpo_accumulated_loss, so a local it starts reading has to be added
+    # above; say which, instead of a NameError from inside the exec.
+    assert not missing, f"the skip block now reads locals this test does not set: {missing}"
+    exec(block, ns)
     return ns
+
+
+def _free_names(source):
+    """Names the block reads before (or without) assigning them itself."""
+    tree = ast.parse(source)
+    assigned = {
+        node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+    }
+    assigned |= {
+        alias.asname or alias.name.split(".")[0]
+        for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))
+        for alias in node.names
+    }
+    assigned |= {node.arg for node in ast.walk(tree) if isinstance(node, ast.arg)}
+    assigned |= {
+        node.name for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    loaded = {
+        node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+    }
+    return loaded - assigned
 
 
 def _loss(ns, loss_type):

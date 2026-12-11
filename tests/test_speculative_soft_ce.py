@@ -285,8 +285,9 @@ def test_fusable_declines_under_modes_transforms_and_views():
     assert not soft_ce._fusable(torch._neg_view(x), t)
     assert not soft_ce._fusable(x, torch._neg_view(t))
     torch.func.vmap(lambda a: seen.append(soft_ce._fusable(x, t)) or a)(torch.zeros(2))
-    torch.jit.trace(lambda a: seen.append(soft_ce._fusable(x, t)) or a * 1, torch.zeros(2), check_trace = False)
-    assert seen == [False, False, False]
+    if hasattr(torch.jit, "trace"):  # removed in torch 2.16
+        torch.jit.trace(lambda a: seen.append(soft_ce._fusable(x, t)) or a * 1, torch.zeros(2), check_trace = False)
+    assert seen == [False] * (3 if hasattr(torch.jit, "trace") else 2)
 
 
 def _ref64(student, teacher):

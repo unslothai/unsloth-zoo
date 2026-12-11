@@ -135,4 +135,9 @@ def test_block_swap_pin_budget_uses_the_cgroup(host, monkeypatch):
 
     monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
     _v2(host, 16 * GiB, 4 * GiB)
-    assert bs._pin_budget() == 12 * GiB - 4 * GiB
+    # The cgroup's 12 GiB free, less the reserve its 16 GiB limit keeps. The reserve policy itself (4 GiB, plus the
+    # 2.5 GiB training headroom of a host under 24 GiB) is pinned in test_block_swap.py; this test is about which
+    # memory the budget reads, so it takes the reserve from there instead of restating it.
+    reserve = bs._host_reserve(16 * GiB)
+    assert 4 * GiB <= reserve < 12 * GiB
+    assert bs._pin_budget() == 12 * GiB - reserve

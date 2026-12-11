@@ -199,6 +199,58 @@ def test_free_ram_refusal_under_a_looser_cap_still_names_the_reserve(monkeypatch
     assert "free for the system" in msg and "caps the offloaded layers" not in msg
 
 
+def test_host_fit_counts_the_staging_ring_apart_and_names_it(monkeypatch):
+    """Every swapped layer already on disk and a cap below the staging ring alone: the refusal names the ring and
+    the cap it needs, not "enable the disk tier" (it is on) or disk layers as layers held in host RAM."""
+    monkeypatch.setattr(_mod, "_host_free", lambda: (64 << 30, 32 << 30))
+    monkeypatch.setattr(_disk, "disk_tier_reason", lambda: None)
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_HOST_LIMIT", "1MiB")
+    with pytest.raises(ValueError) as e:
+        _mod._check_host_fit([0] * 16, staging = 3 << 19)
+    msg = str(e.value)
+    assert "asked for 0 layers in host RAM plus 1.5 MiB of disk tier staging" in msg, msg
+    assert "below the disk tier's staging alone" in msg and "at least 1.5 MiB" in msg, msg
+    assert "enable the disk tier" not in msg, msg
+    # The ring fits: no refusal, and it counts toward what this rank holds.
+    assert _mod._check_host_fit([0] * 16, staging = 1 << 19) == 1 << 19
+
+
+@pytest.mark.parametrize("tier_on", [True, False])
+def test_capped_refusal_asks_to_enable_the_disk_tier_only_when_it_is_off(monkeypatch, tier_on):
+    monkeypatch.setattr(_mod, "_host_free", lambda: (64 << 30, 32 << 30))
+    monkeypatch.setattr(_disk, "disk_tier_reason", lambda: None if tier_on else "UNSLOTH_OFFLOAD_DISK=0")
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_HOST_LIMIT", "1MB")
+    with pytest.raises(ValueError, match = "At most 2 layers") as e:
+        _mod._check_host_fit([400_000] * 3)
+    assert ("enable the disk tier" in str(e.value)) is (not tier_on), str(e.value)
+
+
+@pytest.mark.parametrize("slots", [1, 2])
+def test_plan_disk_sizes_the_staging_ring_by_its_slots(monkeypatch, slots):
+    """Under a cap that holds one staging slot but not two, the one-slot ring plans (every layer to disk) and the
+    two-slot ring refuses, naming the cap it needs."""
+    from types import SimpleNamespace
+    mib = 1 << 20
+    blocks = [SimpleNamespace(disk = None, sizes = {"cpu": 100 * mib}, params = [object()],
+                              nbytes = (lambda: 100 * mib)) for _ in range(4)]
+    stub = SimpleNamespace(blocks = blocks, _host_credit = [0] * 4, depth = 1, _staging_slots = slots)
+    monkeypatch.setattr(_mod, "_host_free", lambda: (64 << 30, 32 << 30))
+    monkeypatch.setattr(_mod, "_can_register", lambda: True)
+    monkeypatch.setattr(_disk, "disk_tier_reason", lambda: None)
+    monkeypatch.setattr(_disk, "host_limit_bytes", lambda: 150 * mib)
+    monkeypatch.setattr(_disk, "_shared_spill", lambda nbytes: None)
+    monkeypatch.setattr(_disk, "staging_slot_bytes", lambda n: n)
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_PLACEMENT", "tail")
+    if slots == 1:
+        assert BlockSwap._plan_disk(stub, "refused") is True
+        assert stub._to_spill == {0, 1, 2, 3}
+    else:
+        with pytest.raises(ValueError) as e:
+            BlockSwap._plan_disk(stub, "refused")
+        assert "2 slots of the largest" in str(e.value) and "raise it to at least 0.2 GiB" in str(e.value)
+
+
 def test_auto_swap_indices_names_the_disk_tier():
     # CPU layers: auto_swap_indices plans CUDA cards only, so its picks go through the helper directly.
     layers = nn.ModuleList([nn.Linear(64, 64, bias = False).requires_grad_(False) for _ in range(10)])
@@ -429,6 +481,37 @@ def test_disk_tier_trains_bitwise_like_host_ram(monkeypatch, depth, reentrant):
     for a, b in zip(base.parameters(), disk_layers.parameters()):
         if not a.requires_grad:
             assert torch.equal(a, b)
+
+
+@_cuda
+def test_tight_host_limit_stages_through_one_slot(monkeypatch, capsys):
+    """A cap that holds one staging slot but not two: every layer goes to disk behind a one-slot ring and trains
+    bitwise like no swap, where a two-slot ring alone was refused before."""
+    base = _stack()
+    ref = _train(copy.deepcopy(base))
+    layers = copy.deepcopy(base)
+    per = _layer_bytes(base)
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_HOST_LIMIT", str(_disk.staging_slot_bytes(per) + 1024))
+    sw = BlockSwap(layers, 9, prefetch_depth = 1, placement = "tail")
+    assert sw._staging_slots == 1 and len(sw._disk_tier.ring) == 1
+    assert "one buffer" in capsys.readouterr().out
+    st = sw.stats()
+    assert st["disk_layers"] == 9, st
+    _equal(ref, _train(layers))
+    assert sw.stats()["disk_reads"] >= 3 * 9
+    sw.remove()
+
+
+@_cuda
+def test_host_limit_below_one_staging_slot_names_the_cap(monkeypatch):
+    base = _stack()
+    per = _layer_bytes(base)
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_HOST_LIMIT", str(_disk.staging_slot_bytes(per) // 2))
+    with pytest.raises(ValueError) as e:
+        BlockSwap(copy.deepcopy(base), 9, prefetch_depth = 1, placement = "tail")
+    msg = str(e.value)
+    assert "one slot of the largest swapped layer" in msg and "UNSLOTH_OFFLOAD_HOST_LIMIT" in msg, msg
+    assert "enable the disk tier" not in msg, msg
 
 
 @_cuda
