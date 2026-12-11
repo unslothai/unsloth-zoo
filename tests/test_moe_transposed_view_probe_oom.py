@@ -59,7 +59,7 @@ def cpu_probe(monkeypatch):
 
     def install(fail, exc = None):
         fake = _FlakyGroupedMM(fail, exc if exc is not None else _OOM("CUDA out of memory. Tried to allocate 2.00 MiB"))
-        monkeypatch.setattr(torch, "_grouped_mm", fake)
+        monkeypatch.setattr(torch, "_grouped_mm", fake, raising = False)
         return fake
     return install
 
