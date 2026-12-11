@@ -1903,6 +1903,37 @@ def test_cpu_lora_sft_end_to_end(tmp_path, serial_spawn):
     assert done.returncode == 0 and "CPU_SFT_OK" in done.stdout, (done.stdout[-3000:], done.stderr[-5000:])
 
 
+
+def test_cpu_sft_text_rows_keep_one_bos_and_one_eos(tmp_path):
+    """Chat-templated text already carries BOS and its own end token: the CPU SFTTrainer adds neither again (as the
+    GPU route's sft_prepare_dataset), while plain text still gets BOS and EOS. Stock TRL doubles both."""
+    from datasets import Dataset
+    from tokenizers import Tokenizer, models, pre_tokenizers, processors
+    from transformers import PreTrainedTokenizerFast
+    from trl import SFTConfig
+    from trl.trainer import sft_trainer
+    from unsloth_zoo.cpu.trainer import _make_cpu_sft_trainer
+    words = ["hi", "there", "<s>", "</s>", "<|im_end|>"]
+    vocab = {"<pad>": 0, "<unk>": 1, **{w: i + 2 for i, w in enumerate(words)}}
+    backend = Tokenizer(models.WordLevel(vocab, unk_token = "<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    backend.post_processor = processors.TemplateProcessing(single = "<s> $A", special_tokens = [("<s>", vocab["<s>"])])
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object = backend, pad_token = "<pad>", unk_token = "<unk>",
+                                        bos_token = "<s>", eos_token = "</s>", additional_special_tokens = ["<|im_end|>"])
+    base = sft_trainer.SFTTrainer
+    base = base.__mro__[1] if getattr(base, "_unsloth_cpu", False) else base
+    rows = ["<s> hi there", "hi there", "<s> hi <|im_end|>\n"]
+    trainer = _make_cpu_sft_trainer(base)(
+        model = _tiny_llama(), processing_class = tokenizer, train_dataset = Dataset.from_dict({"text": rows}),
+        args = SFTConfig(output_dir = str(tmp_path), max_length = 16, report_to = [], use_cpu = True),
+    )
+    ids = [tokenizer.convert_ids_to_tokens(row["input_ids"]) for row in trainer.train_dataset]
+    assert ids == [
+        ["<s>", "hi", "there", "</s>"],
+        ["<s>", "hi", "there", "</s>"],
+        ["<s>", "hi", "<|im_end|>"],
+    ], ids
+
 @pytest.mark.parametrize("requested, seen", [(1, None), (0, None), (None, None), (4, 4), (True, True), (-1, -1)])
 def test_serial_dataset_num_proc_maps_in_process(requested, seen):
     """Stock TRL sees None for a serial 0 / 1 during __init__; the caller's config keeps its value."""

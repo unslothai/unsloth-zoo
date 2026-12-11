@@ -1501,6 +1501,47 @@ def _count_items_for_sft_loss(trainer):
     return True
 
 
+def _tokenize_text_row(example, tokenizer, field, eos, ends):
+    text = example[field]
+    bos = tokenizer.bos_token
+    add_special_tokens = not (bos and text.startswith(bos))
+    if eos and not text.rstrip().endswith(ends):
+        text = text + eos
+    return {"input_ids": tokenizer(text, add_special_tokens = add_special_tokens)["input_ids"]}
+
+
+def _tokenize_text_rows(dataset, processing_class, args, formatting_func):
+    """Plain-text rows tokenized as the GPU route's sft_prepare_dataset does: text that already starts with BOS (a
+    chat template's output) gets no second one, and text already ending in a special token (a ChatML row ends in
+    `<|im_end|>` and a newline) gets no EOS. Stock TRL adds both. TRL still builds labels, truncates and packs;
+    every other dataset shape is left to it."""
+    from datasets import Dataset
+    from transformers import PreTrainedTokenizerBase
+    field = getattr(args, "dataset_text_field", None) or "text"
+    columns = getattr(dataset, "column_names", None)
+    if (
+        formatting_func is not None
+        or (getattr(args, "dataset_kwargs", None) or {}).get("skip_prepare_dataset")
+        or not isinstance(processing_class, PreTrainedTokenizerBase)
+        or not isinstance(columns, list)
+        or field not in columns
+        or "input_ids" in columns
+        or not isinstance(next(iter(dataset), {}).get(field), str)
+    ):
+        return dataset
+    eos = processing_class.eos_token
+    ends = tuple(t for t in processing_class.all_special_tokens if isinstance(t, str) and t)
+    ends += tuple(str(t) for t in processing_class.added_tokens_decoder.values() if getattr(t, "special", False))
+    if eos:
+        ends += (eos,)
+        if processing_class("a")["input_ids"][-1:] == [processing_class.eos_token_id]:
+            eos = None  # the tokenizer appends EOS itself
+    map_kwargs = {"fn_kwargs": {"tokenizer": processing_class, "field": field, "eos": eos, "ends": ends}}
+    if isinstance(dataset, Dataset):
+        map_kwargs["num_proc"] = args.dataset_num_proc
+    return dataset.map(_tokenize_text_row, **map_kwargs)
+
+
 def _make_cpu_sft_trainer(base):
     if getattr(base, "_unsloth_cpu", False):
         return base
@@ -1550,6 +1591,10 @@ def _make_cpu_sft_trainer(base):
                     training_args.dataset_num_proc = num_proc
             _count_items_for_sft_loss(self)
             _install_compile_gate(self)
+
+        def _prepare_dataset(self, dataset, processing_class, args, packing, formatting_func, dataset_name):
+            dataset = _tokenize_text_rows(dataset, processing_class, args, formatting_func)
+            return super()._prepare_dataset(dataset, processing_class, args, packing, formatting_func, dataset_name)
 
     # Pickled by reference: by value (TRL's tokenize map, dataset_num_proc > 1) fails on torch config modules.
     SFTTrainer.__module__ = __name__
