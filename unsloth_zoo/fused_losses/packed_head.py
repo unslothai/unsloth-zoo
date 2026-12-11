@@ -131,9 +131,16 @@ def _packed_head_pass_impl(head, hidden, targets, dtype, chunk, multiply, divide
         if dtype == torch.float16:
             acc.div_(_FP16_PRESCALE)
         target_scale = torch.ones_like(t) if not softcap else 1.0 - (t / softcap) ** 2
-        rows = head.unsloth_gather_rows(targets, dtype).float()
-        grad = acc.div_(s.unsqueeze(1)).sub_(rows * target_scale.unsqueeze(1))
-        del rows
+        grad = acc.div_(s.unsqueeze(1))
+        # Target rows in groups: full [n, H] fp32 copies would outgrow the vocab loop's own scratch.
+        size = torch.empty((), dtype = dtype).element_size()
+        budget = chunk * ((4 + size) * n + (size + 4) * H)
+        group = max(1, min(n, budget // ((size + 8) * H)))
+        for begin in range(0, n, group):
+            end = min(n, begin + group)
+            rows = head.unsloth_gather_rows(targets[begin:end], dtype).float()
+            grad[begin:end].sub_(rows * target_scale[begin:end].unsqueeze(1))
+            del rows
         scale = (multiply or 1.0) / (divide or 1.0)
         if scale != 1.0:
             grad.mul_(scale)
@@ -158,7 +165,7 @@ class _PackedHeadCE(torch.autograd.Function):
     def forward(ctx, hidden, head, targets, divisor, scale, dtype, chunk, multiply, divide, softcap):
         lse, t, grad = _packed_head_pass(head, hidden, targets, dtype, chunk, multiply, divide, softcap, True)
         loss = (lse - t).sum() / divisor
-        grad = (grad * (scale / divisor)).to(hidden.dtype)
+        grad = grad.mul_(scale / divisor).to(hidden.dtype)
         ctx.save_for_backward(grad, scale)
         return loss
 
