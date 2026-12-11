@@ -614,6 +614,8 @@ def _grouped_mm_fp16_wgrad_eager(inputs, grad_output, offsets):
         raise   # the dense loop below needs as much memory again
     except RuntimeError:
         pass
+    if not torch.compiler.is_compiling() and _offsets_read_is_traced():
+        return _grouped_wgrad_traced(inputs, grad_output, offsets)
     _count_grouped_mm_sync("loop")
     out = inputs.new_zeros((offsets.shape[0], inputs.shape[1], grad_output.shape[1]))
     start = 0
@@ -900,13 +902,16 @@ def _triton_grouped_mm_rows_ok_at_run(inputs, E, K, N, rows = None):
 
 def _grouped_mm_triton_op_impl(inputs, weight, offsets):
     E, K, N = weight.shape
-    if not _triton_grouped_mm_rows_ok_at_run(inputs, E, K, N):
+    # Above the cutoff the eager route may read offsets on the host, which a CUDA graph capture cannot take: a capture
+    # keeps the kernel (these ops carry no cudagraph_unsafe tag).
+    if not _triton_grouped_mm_rows_ok_at_run(inputs, E, K, N) and not _cuda_capturing(inputs.device):
         return _grouped_mm_eager_all_rows(inputs, weight, offsets)
     return _grouped_mm_triton_impl(inputs, weight, offsets)
 
 
 def _grouped_mm_triton_wgrad_op_impl(inputs, grad, offsets):
-    if not _triton_grouped_mm_rows_ok_at_run(inputs, offsets.shape[0], inputs.shape[1], grad.shape[1]):
+    if not _triton_grouped_mm_rows_ok_at_run(inputs, offsets.shape[0], inputs.shape[1], grad.shape[1]) \
+            and not _cuda_capturing(inputs.device):
         return _grouped_mm_fp16_wgrad_eager(inputs, grad, offsets).contiguous()
     return _grouped_mm_triton_wgrad_impl(inputs, grad, offsets)
 
@@ -969,9 +974,14 @@ class _GroupedMMTriton(torch.autograd.Function):
         return gx, gw, None
 
 
+def _rows_to(out, rows):
+    # The per-expert loop stops at offsets[-1]; a dX must keep every input row (autograd checks the shape).
+    return out if out.shape[0] == rows else F.pad(out, (0, 0, 0, rows - out.shape[0]))
+
+
 def _grouped_mm_differentiable_backward(ctx, x, w, offs, grad):
     # create_graph=True: the raw kernels would detach the grads, so take torch._grouped_mm (double backward).
-    gx = _grouped_mm_eager(grad, w.transpose(-2, -1), offs) if ctx.needs_input_grad[0] else None
+    gx = _rows_to(_grouped_mm_eager(grad, w.transpose(-2, -1), offs), grad.shape[0]) if ctx.needs_input_grad[0] else None
     gw = _grouped_mm_fp16_wgrad_eager(x, grad, offs) if ctx.needs_input_grad[1] else None
     return gx, gw, None
 
@@ -1255,9 +1265,62 @@ def _autocast_dtype(device_type):
     return None
 
 
+def _offsets_read_is_traced():
+    """Under a recording trace (torch.jit.trace, make_fx / export proxies, fake or functional tensors), where a host
+    read of offsets would become a constant of the trace and a replay would keep the traced expert boundaries."""
+    if torch.jit.is_tracing():
+        return True
+    keys = getattr(torch._C, "_TorchDispatchModeKey", None)
+    get_mode = getattr(torch._C, "_get_dispatch_mode", None)
+    if keys is None or get_mode is None:
+        return _raw_triton_launch_traced()
+    get_pre = getattr(getattr(torch, "_ops", None), "_get_dispatch_mode_pre_dispatch", None)
+    for name in ("PROXY", "FAKE", "FUNCTIONAL"):
+        key = getattr(keys, name, None)
+        if key is None:
+            continue
+        if get_mode(key) is not None:
+            return True
+        if get_pre is not None and name != "FAKE" and get_pre(key) is not None:   # pre-dispatch: PROXY / FUNCTIONAL
+            return True
+    return False
+
+
+def _grouped_mm_traced(inputs, weight, offsets):
+    """torch._grouped_mm semantics without reading offsets on the host, for recording traces: the opaque loop op
+    (its body reads the live offsets each run) when no grad is recorded, else a masked sum over experts from
+    tensor ops only (E full-size GEMMs: traces only). Rows past offsets[-1] are zero."""
+    if not (torch.is_grad_enabled() and (inputs.requires_grad or weight.requires_grad)):
+        if _MANUAL_GROUPED_MM_OP is not None:
+            return _MANUAL_GROUPED_MM_OP(inputs, weight, offsets, _autocast_dtype(inputs.device.type))
+    expert = _row_experts(inputs, offsets)
+    out = None
+    for e in range(weight.shape[0]):
+        y = torch.matmul(inputs, weight[e])
+        y = torch.where((expert == e).unsqueeze(-1), y, torch.zeros_like(y))
+        out = y if out is None else out + y
+    return out if out is not None else inputs.new_zeros((inputs.shape[0], weight.shape[-1]))
+
+
+def _row_experts(inputs, offsets):
+    # Expert index of each row from the cumulative ends; rows past offsets[-1] get E (no expert).
+    rows = offsets.new_ones(inputs.shape[0]).cumsum(0) - 1
+    return torch.searchsorted(offsets.contiguous(), rows.to(offsets.dtype), right = True)
+
+
+def _grouped_wgrad_traced(inputs, grad_output, offsets):
+    expert = _row_experts(inputs, offsets)
+    return torch.stack([
+        torch.where((expert == e).unsqueeze(-1), inputs, torch.zeros_like(inputs)).transpose(0, 1) @ grad_output
+        for e in range(offsets.shape[0])
+    ]) if offsets.shape[0] else inputs.new_zeros((0, inputs.shape[1], grad_output.shape[1]))
+
+
 def _manual_grouped_mm(inputs: torch.Tensor, weight: torch.Tensor, offsets: torch.Tensor) -> torch.Tensor:
     """Compiled no-grad calls use the opaque op; others use the eager loop, whose ctx-held routing list (not a tensor)
     survives non-reentrant checkpoint replay, so rerouting still raises."""
+    if not torch.compiler.is_compiling() and _offsets_read_is_traced():
+        return _grouped_mm_traced(inputs, weight, offsets)
     if (
         _MANUAL_GROUPED_MM_OP is not None
         and torch.compiler.is_compiling()

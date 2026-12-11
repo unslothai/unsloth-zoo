@@ -82,6 +82,7 @@ def sim(monkeypatch):
     monkeypatch.setattr(MU, "_grouped_mm_triton_impl", raw)
     monkeypatch.setattr(MU, "_grouped_mm_eager", eager)
     monkeypatch.setattr(MG, "triton_grouped_available", lambda device: True)
+    monkeypatch.setattr(MU, "_cuda_capturing", lambda device: False)
 
     def make(*shape, dtype = torch.float16):
         tensor = torch.ones(*shape, dtype = dtype)
@@ -265,13 +266,133 @@ def test_slice_op_body_applies_the_row_cutoff(sim, monkeypatch, rows_per_expert,
     assert calls == [route]
 
 
-@pytest.mark.parametrize("rows_per_expert, route", [(4096, "triton"), (4097, "eager")])
+@pytest.mark.parametrize("rows_per_expert, route", [(4096, ["fold"]), (4097, ["eager", "triton"])])
 def test_fold_op_body_applies_the_row_cutoff(sim, monkeypatch, rows_per_expert, route):
+    # Above the base cutoff only the base GEMM leaves Triton: the rank-r GEMM (class "lora", no limit) keeps it.
     make, calls = sim
-    monkeypatch.setattr(MG, "generic_grouped_mm_lora", lambda *a, **k: calls.append("triton"))
+    monkeypatch.setattr(MG, "generic_grouped_mm_lora", lambda *a, **k: calls.append("fold"))
     x, w, offsets = _problem(make, rows_per_expert)
     LF._fold_mm_impl(x, w, offsets, make(x.shape[0], R), make(E, R, N), 2.0)
-    assert calls[0] == route
+    assert calls == route
+
+
+@pytest.mark.parametrize("op", ["fold", "grouped", "wgrad"])
+def test_op_bodies_keep_the_kernel_inside_a_cuda_graph_capture(sim, monkeypatch, op):
+    # Above the cutoff the eager route can read offsets on the host, which a capture cannot take.
+    make, calls = sim
+    monkeypatch.setattr(MU, "_cuda_capturing", lambda device: True)
+    monkeypatch.setattr(MG, "generic_grouped_mm_lora", lambda *a, **k: calls.append("triton"))
+    monkeypatch.setattr(MU, "_grouped_mm_triton_wgrad_impl", lambda *a: calls.append("triton") or torch.zeros(E, K, N))
+    monkeypatch.setattr(MU, "_grouped_mm_fp16_wgrad_eager", lambda *a: calls.append("eager") or torch.zeros(E, K, N))
+    x, w, offsets = _problem(make, 4097)
+    if op == "fold":
+        LF._fold_mm_impl(x, w, offsets, make(x.shape[0], R), make(E, R, N), 2.0)
+    elif op == "grouped":
+        torch.ops.unsloth_zoo.grouped_mm_triton(x, w, offsets)
+    else:
+        torch.ops.unsloth_zoo.grouped_mm_triton_wgrad(x, make(x.shape[0], N), offsets)
+    assert calls == ["triton"]
+
+
+@pytest.fixture
+def no_native(sim, monkeypatch):
+    # The simulated A100 without torch._grouped_mm: the real fallback (the per-expert loop) runs, not a stand-in.
+    make, calls = sim
+    monkeypatch.setattr(MU, "_grouped_mm_eager", _REAL_GROUPED_MM_EAGER)
+    monkeypatch.setattr(MU, "_grouped_mm_supported_on", lambda device: False)
+
+    def raw(inputs, weight, offsets):
+        calls.append("triton")
+        return _reference(inputs, weight, offsets)
+
+    monkeypatch.setattr(MU, "_grouped_mm_triton_impl", raw)
+    return make, calls
+
+
+_REAL_GROUPED_MM_EAGER = MU._grouped_mm_eager
+
+
+def _reference(inputs, weight, offsets):
+    out = torch.zeros(inputs.shape[0], weight.shape[-1], dtype = inputs.dtype)
+    start = 0
+    for e, end in enumerate(offsets.tolist()):
+        out[start:end] = (inputs[start:end].float() @ weight[e].float()).to(inputs.dtype)
+        start = end
+    return out
+
+
+def _small(make, rows = 6, ends = (2, 4), D = 16, seed = 0):
+    gen = torch.Generator().manual_seed(seed)
+    x = make(rows, D); x.copy_(torch.randint(-2, 3, (rows, D), generator = gen))
+    w = make(len(ends), D, D); w.copy_(torch.randint(-2, 3, w.shape, generator = gen))
+    offsets = make(len(ends), dtype = torch.int32); offsets.copy_(torch.tensor(ends, dtype = torch.int32))
+    return x, w, offsets
+
+
+def test_fold_op_body_above_the_cutoff_reads_offsets_once_and_keeps_every_row(no_native, monkeypatch):
+    # gate rank 16 x 64: "lora" class (no limit) keeps Triton; the base [48, 64] stack is past its 4096-row cutoff. The
+    # only host read left is the base GEMM's own loop, as in the separated path; rows past offsets[-1] stay (zero).
+    make, calls = no_native
+    x, w, offsets = _problem(make, 4097)
+    offsets[-1] -= 3
+    lora_in, lora_w = make(x.shape[0], R), make(E, R, N)
+    before = MU.grouped_mm_sync_calls()["loop"]
+    out = LF._fold_mm_impl(x, w, offsets, lora_in, lora_w, 2.0)
+    assert MU.grouped_mm_sync_calls()["loop"] - before == 1
+    assert calls == ["triton"]
+    assert out.shape == (x.shape[0], N)
+    expect = _reference(x, w, offsets).float() + 2.0 * _reference(lora_in, lora_w, offsets).float()
+    torch.testing.assert_close(out.float(), expect.to(out.dtype).float())
+
+
+@pytest.mark.parametrize("grad", [False, True])
+def test_make_fx_replays_new_offsets_without_grouped_mm(no_native, grad):
+    from torch.fx.experimental.proxy_tensor import make_fx
+    make, _ = no_native
+    x, w, offsets = _small(make)
+
+    def fn(x, w, offsets):
+        if grad:
+            x = x.detach().requires_grad_(True)
+        return _route(x, w, offsets)
+
+    with torch.enable_grad() if grad else torch.no_grad():
+        gm = make_fx(fn)(x, w, offsets)
+    rerouted = torch.tensor([1, 4], dtype = torch.int32)
+    with torch.no_grad():
+        torch.testing.assert_close(gm(x, w, rerouted), _reference(x, w, rerouted))
+        torch.testing.assert_close(gm(x, w, offsets), _reference(x, w, offsets))
+
+
+def test_jit_trace_replays_new_offsets_without_grouped_mm(no_native):
+    make, _ = no_native
+    x, w, offsets = _small(make)
+    with torch.no_grad():
+        traced = torch.jit.trace(_route, (x, w, offsets), check_trace = False)
+        rerouted = torch.tensor([1, 4], dtype = torch.int32)
+        torch.testing.assert_close(traced(x, w, rerouted), _reference(x, w, rerouted))
+
+
+def test_make_fx_wgrad_replays_new_offsets_without_grouped_mm(no_native):
+    from torch.fx.experimental.proxy_tensor import make_fx
+    x, g = torch.randn(6, 5), torch.randn(6, 3)
+    offsets = torch.tensor([2, 4], dtype = torch.int32)
+    gm = make_fx(MU._grouped_mm_fp16_wgrad_eager)(x, g, offsets)
+    rerouted = torch.tensor([1, 4], dtype = torch.int32)
+    out = gm(x, g, rerouted)
+    torch.testing.assert_close(out[0], x[:1].T @ g[:1])
+    torch.testing.assert_close(out[1], x[1:4].T @ g[1:4])
+
+
+def test_backward_under_a_dispatch_mode_keeps_every_row_without_grouped_mm(no_native):
+    make, _ = no_native
+    x, w, offsets = _small(make)
+    x.requires_grad_(True)
+    out = MU._GroupedMMTriton.apply(x, w, offsets)
+    with _PassDispatch():
+        out.backward(torch.ones_like(out))
+    assert x.grad.shape == x.shape
+    assert (x.grad[4:] == 0).all()
 
 
 @pytest.mark.parametrize("rows_per_expert, route", [(4096, "triton"), (4097, "eager")])
@@ -353,16 +474,34 @@ import sys, torch
 sys.path.insert(0, sys.argv[1])
 from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
 assert mg.__file__.startswith(sys.argv[1]), mg.__file__
-x = torch.zeros(4, 16, dtype = torch.float16); x[:, 0] = 1
-w = torch.zeros(2, 16, 16, dtype = torch.float16); w[:, 0, :] = 1
-t = torch.zeros(4, 16, dtype = torch.float16); t[:, 0] = 40000
-b = torch.zeros(2, 16, 16, dtype = torch.float16); b[:, 0, :] = 2.0 ** -10
-out = mg.generic_grouped_mm_lora(x, w, torch.tensor([2, 4], dtype = torch.int32), t, b, 2.0)
-print(repr(out.float().unique().tolist()))
+for activation, adapter, scale in ((40000.0, 2.0 ** -10, 2.0), (2.0 ** -10, 40000.0, 2.0), (2.0 ** -7, 0.125, 2.0 ** 20)):
+    x = torch.zeros(4, 16, dtype = torch.float16); x[:, 0] = 1
+    w = torch.zeros(2, 16, 16, dtype = torch.float16); w[:, 0, :] = 1
+    t = torch.zeros(4, 16, dtype = torch.float16); t[:, 0] = activation
+    b = torch.zeros(2, 16, 16, dtype = torch.float16); b[:, 0, :] = adapter
+    offsets = torch.tensor([2, 4], dtype = torch.int32)
+    fold = mg.generic_grouped_mm_lora(x, w, offsets, t, b, scale)
+    kept = torch.ones_like(fold)
+    acc = mg.generic_lora_accumulate_(torch.empty_like(fold), t, b, offsets, scale, base = kept)
+    print(repr((fold.float().unique().tolist(), acc.float().unique().tolist())))
+"""
+
+# A trivial kernel: when this fails too, the interpreter itself cannot run here (a NumPy / Triton mismatch).
+_INTERPRETER_PROBE = r"""
+import torch, triton, triton.language as tl
+@triton.jit
+def _add(X, Y, n, BLOCK: tl.constexpr):
+    offs = tl.arange(0, BLOCK)
+    tl.store(Y + offs, tl.load(X + offs, mask = offs < n) + 1.0, mask = offs < n)
+x = torch.zeros(8, dtype = torch.float16); y = torch.empty_like(x)
+_add[(1,)](x, y, 8, BLOCK = 8)
+assert y.float().tolist() == [1.0] * 8
 """
 
 
 def test_fold_kernel_keeps_the_scaled_rank_product_in_fp32():
+    # 1 + scale * T * B with either factor large: scale on the fp16 rank activation or on the fp16 B tile overflows;
+    # on the fp32 accumulator it is exact (79.125, 79.125, 1025, all exact in fp16).
     root = str(Path(MU.__file__).resolve().parents[2])
     if torch.cuda.is_available() and MG.triton_grouped_available(torch.device("cuda")):
         env = {**os.environ, "UNSLOTH_IS_PRESENT": "1"}
@@ -371,12 +510,16 @@ def test_fold_kernel_keeps_the_scaled_rank_product_in_fp32():
     else:
         env = {**os.environ, "TRITON_INTERPRET": "1", "UNSLOTH_IS_PRESENT": "1", "CUDA_VISIBLE_DEVICES": ""}
         script = _INTERPRETER
+        probe = subprocess.run([sys.executable, "-c", _INTERPRETER_PROBE], env = env, capture_output = True,
+                               text = True, timeout = 600)
+        if probe.returncode != 0:
+            pytest.skip("this Triton's CPU interpreter cannot run a kernel: " + probe.stderr.strip().splitlines()[-1])
     result = subprocess.run([sys.executable, "-c", script, root], env = env, capture_output = True,
                             text = True, timeout = 600)
-    if result.returncode != 0 and script is _INTERPRETER and "triton/runtime/interpreter.py" in result.stderr:
-        pytest.skip("this Triton's CPU interpreter cannot run the kernel: " + result.stderr.strip().splitlines()[-1])
     assert result.returncode == 0, result.stderr[-2000:]
-    assert result.stdout.strip().splitlines()[-1] == "[79.125]"   # 1 + 2 * 40000 * 2^-10, exact in fp16
+    assert result.stdout.strip().splitlines()[-3:] == [
+        "([79.125], [79.125])", "([79.125], [79.125])", "([1025.0], [1025.0])",
+    ]
 
 
 @pytest.mark.parametrize("scale", [0.0, 0, 1e-30, float("inf"), float("nan")])
