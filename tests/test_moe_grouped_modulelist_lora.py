@@ -836,3 +836,27 @@ def test_disabled_adapters_run_grouped_on_the_base():
     assert rel(got, want) < 1e-2
     assert rel(with_lora, want) > 1e-2
 
+
+@pytest.mark.parametrize("base", ["bf16", "nf4"])
+@pytest.mark.parametrize("dropout", [0.0, 0.1])
+def test_reference_matches_policy_at_zero_lora_b(base, dropout):
+    model, blk = build("qwen3", base = base, lora_dropout = dropout)
+    enable(model, blk)
+    with torch.no_grad():
+        for n, p in model.named_parameters():
+            if "lora_B" in n:
+                p.zero_()
+    blk.train()
+    torch.manual_seed(5)
+    x = torch.randn(1, 64, H, device = DEV, dtype = DT)
+    before = ML.CALLS["grouped"]
+    policy = blk.forward(x)[0]
+    policy_grouped = ML.CALLS["grouped"] - before
+    with model.disable_adapter():
+        with torch.no_grad():
+            before = ML.CALLS["grouped"]
+            reference = blk.forward(x)[0]
+            reference_grouped = ML.CALLS["grouped"] - before
+    assert policy_grouped == reference_grouped == (1 if dropout == 0.0 else 0)
+    assert torch.equal(policy.detach(), reference)
+

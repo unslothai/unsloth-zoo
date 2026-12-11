@@ -271,6 +271,66 @@ def test_disabled_adapters_run_grouped_on_the_base(monkeypatch):
 
 
 @needs_grouped_mm
+@pytest.mark.parametrize("dropout", [0.0, 0.1])
+def test_reference_matches_policy_at_zero_lora_b(dropout, monkeypatch):
+    ex = _lora_wrap(_Experts(True), lora_dropout = dropout).train()
+    with torch.no_grad():
+        for m in list(ex.gate_up_projs) + list(ex.down_projs):
+            m.lora_B["default"].weight.zero_()
+    T = 64
+    x = torch.randn(1, T, H, device = "cuda", dtype = DT)
+    idx, w = _routing(T)
+    policy, _, calls = _run(ex, x, idx, w, True, monkeypatch)
+    for m in list(ex.gate_up_projs) + list(ex.down_projs):
+        m.enable_adapters(False)
+    before = dict(gq.CALLS)
+    with torch.no_grad():
+        reference = ex(x, idx, w).float()
+    ref_grouped = gq.CALLS["forward"] - before["forward"]
+    assert calls["forward"] == ref_grouped == (1 if dropout == 0.0 else 0)
+    assert torch.equal(policy, reference)
+
+
+@needs_grouped_mm
+def test_reference_oom_on_the_stack_retries_on_the_loop(monkeypatch):
+    ex = _lora_wrap(_Experts(True)).train()
+    for m in list(ex.gate_up_projs) + list(ex.down_projs):
+        m.enable_adapters(False)
+    T = 64
+    x = torch.randn(1, T, H, device = "cuda", dtype = DT)
+    idx, w = _routing(T)
+    monkeypatch.setenv("UNSLOTH_GPTOSS_GROUPED", "0")
+    with torch.no_grad():
+        want = ex(x, idx, w).float()
+
+    def _oom(self):
+        raise torch.cuda.OutOfMemoryError("injected")
+    monkeypatch.setattr(gq._StackProvider, "transposed", _oom)
+    monkeypatch.setenv("UNSLOTH_GPTOSS_GROUPED", "1")
+    with torch.no_grad():
+        got = ex(x, idx, w).float()
+    assert torch.equal(got, want)
+    with pytest.raises(torch.cuda.OutOfMemoryError):
+        ex(x.clone().requires_grad_(True), idx, w)
+
+
+@needs_stacked
+def test_stacked_dequant_declines_under_a_dispatch_mode():
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class _Seen(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+            return func(*args, **(kwargs or {}))
+
+    ex = _Experts(True)
+    state = gq._tables(ex, DT)
+    assert state is not None
+    assert gq.nf4_dequant_expert_stack(state["gate_up"], DT) is not None
+    with _Seen():
+        assert gq.nf4_dequant_expert_stack(state["gate_up"], DT) is None
+
+
+@needs_grouped_mm
 def test_lora_free_grouped_uses_stacked_dequant(monkeypatch):
     ex = _Experts(True).train()
     T = 64

@@ -495,10 +495,7 @@ def _projs_lora(projs):
         if getattr(proj, "merged", False):
             return "adapter merged into the base weight"
         disabled += bool(getattr(proj, "disable_adapters", False))
-    if disabled == len(projs):
-        # Every adapter disabled: PEFT's forward is exactly base_layer, which the grouped path runs with no LoRA.
-        return None
-    if disabled:
+    if disabled and disabled != len(projs):
         return "adapters disabled"
     active = list(first.active_adapters)
     if len(active) != 1:
@@ -528,6 +525,9 @@ def _projs_lora(projs):
             return "scaling / rank differ across experts"
         if lora_A.weight.dtype != lora_B.weight.dtype:
             return "lora_A / lora_B dtypes differ"
+    if disabled:
+        # Disabled adapters (= base_layer) return None only after the checks above, so declines still apply.
+        return None
     return (name, scaling, rank)
 
 
@@ -826,9 +826,11 @@ def _experts_grouped_state(experts, spec, device, dtype):
         st = _projs_lora(projs)
         if isinstance(st, str):
             return f"{name} LoRA: {st}"
+        # Disabled LoRA (st is None) declines too, or the reference groups while the policy loops.
+        if (st is not None or hasattr(projs[0], "lora_A")) \
+                and os.environ.get("UNSLOTH_MOE_GROUPED_LORA", "1") == "0":
+            return "UNSLOTH_MOE_GROUPED_LORA=0"
         if st is not None:
-            if os.environ.get("UNSLOTH_MOE_GROUPED_LORA", "1") == "0":
-                return "UNSLOTH_MOE_GROUPED_LORA=0"
             if any(p.lora_A[st[0]].weight.device != device or p.lora_B[st[0]].weight.device != device
                    for p in projs):
                 return f"{name} LoRA weights on another device"
@@ -1047,8 +1049,9 @@ def _block_is_eligible(block):
             if not (is_4bit or is_plain_frozen):
                 return None
     for name in (g_name, u_name, d_name):
-        st = _projs_lora([getattr(ex, name) for ex in experts])
-        if st is None:
+        projs = [getattr(ex, name) for ex in experts]
+        st = _projs_lora(projs)
+        if st is None and not hasattr(projs[0], "lora_A"):
             continue
         if isinstance(st, str):
             _decline(f"{name} LoRA: {st}", count=False)

@@ -140,6 +140,9 @@ def nf4_dequant_expert_stack(tb, dtype, out = None):
     blocksize = int(tb["blocksize"])
     if (N * K) % 2 != 0 or blocksize % 2 != 0 or tb["lut"].numel() != 16:
         return None
+    # Traces can't see the raw Triton launch and would record an unwritten torch.empty: use bitsandbytes.
+    if _moe_utils._raw_triton_launch_traced():
+        return None
     if out is None:
         out = torch.empty((E, N, K), dtype = dtype, device = device)
     BLOCK = 1024
