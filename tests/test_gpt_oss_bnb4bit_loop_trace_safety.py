@@ -59,7 +59,6 @@ def test_compiled_caller_does_not_recompile_per_routing(monkeypatch, scalars):
         return GO.torch_native_forward(experts, x, idx, w) * 2
 
     frames = []
-    # recompile_limit is cache_size_limit on older torch (2.4).
     limit = "recompile_limit" if hasattr(torch._dynamo.config, "recompile_limit") else "cache_size_limit"
     config = {"capture_scalar_outputs": scalars, "capture_dynamic_output_shape_ops": scalars,
               "suppress_errors": False, limit: 1024}
@@ -136,7 +135,6 @@ def _nested_projs(n = 3):
 
 @pytest.mark.parametrize("where", ["middle_absmax", "first_state2_absmax", "last_offset", "middle_code"])
 def test_fallback_stack_never_caches_a_partly_fake_state_without_a_mode(monkeypatch, where):
-    # No dispatch mode active: only one tensor the cache key reads is fake.
     from torch._subclasses.fake_tensor import FakeTensorMode
     bnb = pytest.importorskip("bitsandbytes")
     monkeypatch.setattr(bnb.functional, "QuantState", lambda **kw: types.SimpleNamespace(**kw))

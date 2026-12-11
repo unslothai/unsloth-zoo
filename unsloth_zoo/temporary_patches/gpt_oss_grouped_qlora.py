@@ -320,7 +320,6 @@ def ready_record(experts):
 
 
 def _quant_tensors(weight):
-    # Every tensor _quant_key reads.
     qs = weight.quant_state
     out = [weight, qs.absmax, qs.code]
     if getattr(qs, "nested", False):
@@ -329,7 +328,6 @@ def _quant_tensors(weight):
 
 
 def _any_fake(projs):
-    """Whether any tensor the cache key reads is fake. Only on a cache miss: eager steady state hits the cache."""
     if _is_fake is None:
         return False
     return any(isinstance(t, torch.Tensor) and _is_fake(t)
@@ -337,7 +335,6 @@ def _any_fake(projs):
 
 
 def _fallback_key(projs):
-    """The cache key, or None under a trace / mode (no storage to key on) or when a pointer cannot be read."""
     if _moe_utils._raw_triton_launch_traced():
         return None
     try:

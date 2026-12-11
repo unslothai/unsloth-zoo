@@ -530,8 +530,6 @@ def test_gpt_oss_grouped_qlora_fold_scale_gate(scale):
 
 
 def test_gpt_oss_fp16_grouped_qlora_never_folds():
-    # The model's fp16 entry: grouped_qlora_forward dispatches "fp16" to _grouped_qlora_forward_fp16, whose LoRA goes
-    # through _lora_add_fp16 (fp32 second GEMM and scale), never the fold.
     from unsloth_zoo.temporary_patches import gpt_oss_grouped_qlora as GQ
     names = GQ._grouped_qlora_forward_fp16.__code__.co_names
     assert "_lora_add_fp16" in names and "_folded" not in names and "lora_fold_base_mm" not in names
@@ -541,7 +539,6 @@ def test_gpt_oss_fp16_grouped_qlora_never_folds():
 
 @pytest.mark.parametrize("scale, dtype", [(0.5, torch.float16), (-0.25, torch.float16)])
 def test_gpt_oss_grouped_qlora_fold_helper_keeps_fp16_subunit_scale_separated(scale, dtype):
-    # The helper's own gate (the model never calls it in fp16; see the test above).
     from unsloth_zoo.temporary_patches import gpt_oss_grouped_qlora as GQ
     before = dict(GQ.FOLD_STATS)
     assert GQ._folded(None, None, None, (None, scale), None, False, dtype) is None
@@ -550,8 +547,6 @@ def test_gpt_oss_grouped_qlora_fold_helper_keeps_fp16_subunit_scale_separated(sc
 
 @pytest.mark.parametrize("base_tail", ["loop_zeros", "unwritten"])
 def test_fold_op_body_above_the_cutoff_zeroes_rows_the_rank_kernel_left_unwritten(no_native, monkeypatch, base_tail):
-    # The rank kernel stores only routed rows of a torch.empty output, and torch._grouped_mm (the base GEMM where it
-    # exists) leaves the same rows unwritten: neither tail may reach the result.
     make, calls = no_native
     if base_tail == "unwritten":
         def native_like(inputs, weight, offsets):
@@ -589,7 +584,7 @@ def test_traced_grouped_mm_keeps_another_experts_nonfinite_weight_out_of_the_gra
     w.requires_grad_(True)
     out = MU._grouped_mm_traced(x, w, offsets)
     g = torch.ones_like(out)
-    g[2:] = 0   # expert 1's rows carry no gradient: its inf must not reach expert 0
+    g[2:] = 0
     out.backward(g)
     assert torch.isfinite(w.grad[0]).all() and torch.isfinite(x.grad[:2]).all()
     torch.testing.assert_close(w.grad[0], x[:2].detach().T @ g[:2])
@@ -598,8 +593,8 @@ def test_traced_grouped_mm_keeps_another_experts_nonfinite_weight_out_of_the_gra
 def test_traced_wgrad_keeps_another_experts_nonfinite_grad_out():
     x = torch.ones(5, 2)
     g = torch.ones(5, 3)
-    g[3:] = float("inf")   # expert 2's rows
-    offsets = torch.tensor([3, 3, 5], dtype = torch.int32)   # expert 1 is empty
+    g[3:] = float("inf")
+    offsets = torch.tensor([3, 3, 5], dtype = torch.int32)
     dw = MU._grouped_wgrad_traced(x, g, offsets)
     torch.testing.assert_close(dw[0], x[:3].T @ g[:3])
     assert (dw[1] == 0).all()
@@ -613,8 +608,6 @@ def test_traced_wgrad_keeps_the_eager_loops_dtype_under_autocast():
 
 
 def test_captured_wgrad_keeps_the_kernel_past_its_own_dw_limit(sim, monkeypatch):
-    # The op body's capture check skips the outer cutoff; the inner dW limit (A100 dw_few: 128 rows/expert) must not
-    # send the capture to the eager dW either.
     make, calls = sim
     monkeypatch.setattr(MU, "_cuda_capturing", lambda device: True)
     monkeypatch.setattr(MG, "generic_grouped_wgrad", lambda *a: calls.append("triton") or torch.zeros(E, K, N))
@@ -648,7 +641,6 @@ def test_grad_enabled_export_replays_new_offsets_without_grouped_mm(monkeypatch,
 
 
 def test_compiled_grad_call_ignores_a_folded_is_exporting(monkeypatch):
-    # torch < 2.12 folds is_exporting() to True under torch.compile: only export's own flag may pick the traced path.
     monkeypatch.setattr(torch.compiler, "is_exporting", lambda: True)
     monkeypatch.setattr(MU, "_IS_EXPORTING", lambda: True, raising = False)
     monkeypatch.setattr(torch.compiler, "_is_exporting_flag", False, raising = False)

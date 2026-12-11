@@ -1292,7 +1292,6 @@ def _exporting():
 
 
 def _offsets_traced_here():
-    """torch.export (strict or not), or a recording trace outside torch.compile: never read offsets on the host."""
     if _exporting():
         return True
     return not torch.compiler.is_compiling() and _offsets_read_is_traced()
@@ -1321,7 +1320,6 @@ def _row_experts(inputs, offsets):
 
 
 def _grouped_wgrad_traced(inputs, grad_output, offsets):
-    # Both operands masked (another expert's nonfinite dY stays out); the eager loop's dtype (inputs').
     expert = _row_experts(inputs, offsets)
     zero_x, zero_g = inputs.new_zeros(()), grad_output.new_zeros(())
     masks = [(expert == e).unsqueeze(-1) for e in range(offsets.shape[0])]
