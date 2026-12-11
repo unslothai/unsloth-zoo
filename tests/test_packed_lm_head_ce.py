@@ -89,6 +89,40 @@ def test_packed_head_loss_and_grad_match_float64(monkeypatch, chunk, transform):
     torch.testing.assert_close(hidden.grad.double(), h64.grad, rtol = 1e-5, atol = 1e-7)
 
 
+class _GatherCountingHead(PackedHead):
+    def __init__(self, table):
+        super().__init__(table)
+        self.max_gathered = 0
+
+    def unsloth_gather_rows(self, index, dtype = None):
+        self.max_gathered = max(self.max_gathered, int(index.numel()))
+        return super().unsloth_gather_rows(index, dtype)
+
+
+@pytest.mark.parametrize("transform", [{}, {"logit_softcapping": 3.0}, {"logit_scale_multiply": 0.6}])
+def test_packed_head_target_rows_gathered_in_bounded_groups(monkeypatch, transform):
+    # The target-row correction after the vocab loop must not hold [n, H] fp32 copies of every target row.
+    monkeypatch.setattr(packed_head, "_VOCAB_CHUNK", 7)
+    torch.manual_seed(3)
+    V, H = 100, 32
+    table = torch.randn(V, H) * 0.3
+    hidden = torch.randn(4, 60, H, requires_grad = True)
+    labels = torch.randint(0, V, (4, 60))
+    labels[1, 5:20] = -100
+    head = _GatherCountingHead(table)
+    loss = unsloth_fused_ce_loss(None, hidden, None, None, labels, lm_head_module = head, **transform)
+    loss.backward()
+    n = int((torch.cat((labels[:, 1:], torch.full_like(labels[:, :1], -100)), 1) != -100).sum())
+    assert 0 < head.max_gathered < n // 2
+    h64 = hidden.detach().double().requires_grad_()
+    ref = _reference(h64, table, labels,
+                     multiply = transform.get("logit_scale_multiply", 0.0),
+                     softcap = transform.get("logit_softcapping", 0.0))
+    ref.backward()
+    torch.testing.assert_close(loss.double(), ref, rtol = 1e-6, atol = 1e-6)
+    torch.testing.assert_close(hidden.grad.double(), h64.grad, rtol = 1e-5, atol = 1e-7)
+
+
 def test_packed_head_n_items_scaler_and_eval():
     torch.manual_seed(1)
     V, H = 50, 16
