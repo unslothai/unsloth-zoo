@@ -3229,6 +3229,58 @@ TEMPORARY_PATCHES.append(patch_mxfp4_gpt_oss_for_lora)
 
 
 @torch.compiler.disable
+def _bnb4bit_expert_loop(self, hidden_states, router_indices, routing_weights, batch_size, num_tokens, num_experts, top_k):
+    """The per-expert loop of torch_native_forward. Opaque to an enclosing torch.compile: its bincount().tolist()
+    would otherwise break the graph mid-forward and guard the resumed frame on the per-expert counts (a recompile per
+    routing). Eager runs the same code."""
+    with torch.no_grad():
+        flat_experts = router_indices.flatten()  # [tokens * topk]
+        token_ids = torch.arange(num_tokens, device=hidden_states.device).repeat_interleave(top_k)
+
+        sorted_idx = flat_experts.argsort(stable=True)
+        sorted_tokens = token_ids[sorted_idx]
+
+        # bincount on purpose: the .tolist() below already syncs.
+        counts = torch.bincount(flat_experts, minlength=num_experts).tolist()
+
+    next_states = torch.zeros_like(hidden_states, dtype=torch.float32, device=hidden_states.device)
+    offset = 0
+
+    for expert_idx in range(num_experts):
+        count = counts[expert_idx]
+        if count == 0:
+            continue
+
+        # Use pre-computed indices (no torch.where needed)
+        token_idx = sorted_tokens[offset:offset + count]
+        current_state = hidden_states[token_idx]
+
+        gate_up = self.gate_up_projs[expert_idx](current_state)
+        down_proj = self.down_projs[expert_idx]
+        gated_output = swiglu_torch_forward(gate_up, self.alpha, self.limit, dtype = torch.float32)
+
+        gated_output = gated_output.to(torch.float32)
+        device_type = gated_output.device.type if isinstance(gated_output.device.type, str) and gated_output.device.type != "mps" else "cpu"
+        # Float32 via _pre_set_compute_dtype (forced-float32 path only, else compute dtype incl.
+        # bfloat16), float32 gated_output Linear4bit restores, autocast off for unquantized
+        # F.linear; adapter matmuls are not fp32 (forced-float32 LoRA casts to float16).
+        if not self.training:
+            # Eval also reaches here with unquantized 16-bit experts (llm_int8_skip_modules).
+            w = getattr(getattr(down_proj, "base_layer", down_proj), "weight", None)
+            if w is not None and w.dtype.is_floating_point:
+                gated_output = gated_output.to(w.dtype)
+        with torch.autocast(device_type=device_type, enabled=False):
+            out = down_proj(gated_output)
+
+        weighted_output = out.to(torch.float32) * routing_weights[token_idx, expert_idx, None].to(torch.float32)
+        next_states.index_add_(0, token_idx, weighted_output)
+
+        offset += count
+    next_states = next_states.view(batch_size, -1, self.hidden_size)
+    return _bnb4bit_training_out(next_states, hidden_states) if self.training else next_states.to(hidden_states.dtype)
+
+
+@torch.compiler.disable
 def _try_grouped_bnb4bit(self, hidden_states, router_indices, routing_weights,
                          batch_size, num_tokens, num_experts, top_k):
     """Grouped bnb-4bit forward, or None to fall back; one opaque call, a single graph break."""
@@ -3313,51 +3365,9 @@ def torch_native_forward(
                 return grouped.to(hidden_states.dtype)
 
     if self.training or eval_routed:
-        with torch.no_grad():
-            flat_experts = router_indices.flatten()  # [tokens * topk]
-            token_ids = torch.arange(num_tokens, device=hidden_states.device).repeat_interleave(top_k)
-            
-            sorted_idx = flat_experts.argsort(stable=True)
-            sorted_tokens = token_ids[sorted_idx]
-            
-            # bincount on purpose: the .tolist() below already syncs.
-            counts = torch.bincount(flat_experts, minlength=num_experts).tolist()
-        
-        next_states = torch.zeros_like(hidden_states, dtype=torch.float32, device=hidden_states.device)
-        offset = 0
-        
-        for expert_idx in range(num_experts):
-            count = counts[expert_idx]
-            if count == 0:
-                continue
-            
-            # Use pre-computed indices (no torch.where needed)
-            token_idx = sorted_tokens[offset:offset + count]
-            current_state = hidden_states[token_idx]
-            
-            gate_up = self.gate_up_projs[expert_idx](current_state)
-            down_proj = self.down_projs[expert_idx]
-            gated_output = swiglu_torch_forward(gate_up, self.alpha, self.limit, dtype = torch.float32)
-
-            gated_output = gated_output.to(torch.float32)
-            device_type = gated_output.device.type if isinstance(gated_output.device.type, str) and gated_output.device.type != "mps" else "cpu"
-            # Float32 via _pre_set_compute_dtype (forced-float32 path only, else compute dtype incl.
-            # bfloat16), float32 gated_output Linear4bit restores, autocast off for unquantized
-            # F.linear; adapter matmuls are not fp32 (forced-float32 LoRA casts to float16).
-            if not self.training:
-                # Eval also reaches here with unquantized 16-bit experts (llm_int8_skip_modules).
-                w = getattr(getattr(down_proj, "base_layer", down_proj), "weight", None)
-                if w is not None and w.dtype.is_floating_point:
-                    gated_output = gated_output.to(w.dtype)
-            with torch.autocast(device_type=device_type, enabled=False):
-                out = down_proj(gated_output)
-            
-            weighted_output = out.to(torch.float32) * routing_weights[token_idx, expert_idx, None].to(torch.float32)
-            next_states.index_add_(0, token_idx, weighted_output)
-            
-            offset += count
-        next_states = next_states.view(batch_size, -1, self.hidden_size)
-        return _bnb4bit_training_out(next_states, hidden_states) if self.training else next_states.to(hidden_states.dtype)
+        return _bnb4bit_expert_loop(
+            self, hidden_states, router_indices, routing_weights, batch_size, num_tokens, num_experts, top_k,
+        )
     elif (
         num_tokens * top_k <= ROUTED_MAX_SLOTS
         and (routed := routed_experts_forward(self, hidden_states, router_indices, routing_weights)) is not None

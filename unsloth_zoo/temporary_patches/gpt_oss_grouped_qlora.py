@@ -319,13 +319,34 @@ def ready_record(experts):
     return rec
 
 
+def _fallback_traced(projs):
+    """A trace / mode is recording, or a quant tensor is fake (no data_ptr)."""
+    if _moe_utils._raw_triton_launch_traced():
+        return True
+    if _is_fake is None:
+        return False
+    for p in (projs[0], projs[-1]):   # experts are faked together; the ends suffice
+        weight = getattr(p, "base_layer", p).weight
+        qs = getattr(weight, "quant_state", None)
+        if _is_fake(weight) or (qs is not None and isinstance(qs.absmax, torch.Tensor) and _is_fake(qs.absmax)):
+            return True
+    return False
+
+
+try:
+    from torch._subclasses.fake_tensor import is_fake as _is_fake
+except Exception:
+    _is_fake = None
+
+
 def _bnb_fallback_stack(projs, dtype):
     """Concat-and-dequant through bitsandbytes (the pre-existing grouped path)."""
     import bitsandbytes as bnb
     from bitsandbytes.functional import QuantState
-    # Keyed on every expert's quant tensors (storage and version), so any requantize or edit rebuilds it.
-    key = tuple(_quant_key(getattr(p, "base_layer", p).weight) for p in projs)
-    cached = getattr(projs, "_unsloth_grouped_cat_qs", None)
+    # Keyed on every expert's quant tensors (storage and version), so any requantize or edit rebuilds it. Under a trace
+    # or with fake tensors there is no storage to key on, and a cached fake absmax would leak into eager: no cache.
+    key = None if _fallback_traced(projs) else tuple(_quant_key(getattr(p, "base_layer", p).weight) for p in projs)
+    cached = getattr(projs, "_unsloth_grouped_cat_qs", None) if key is not None else None
     cache = cached[1] if cached is not None and cached[0] == key else None
     if cache is None:
         states = [getattr(p, "base_layer", p).weight.quant_state for p in projs]
@@ -341,7 +362,8 @@ def _bnb_fallback_stack(projs, dtype):
             absmax = torch.cat(absmax), shape = torch.Size((len(projs),) + tuple(q0.shape)),
             code = q0.code, blocksize = q0.blocksize, quant_type = q0.quant_type, dtype = q0.dtype,
         )
-        projs._unsloth_grouped_cat_qs = (key, cache)
+        if key is not None:
+            projs._unsloth_grouped_cat_qs = (key, cache)
     CALLS["bnb_fallback_dequant"] += 1
     data = torch.cat([getattr(p, "base_layer", p).weight.data.reshape(-1, 1) for p in projs])
     return bnb.functional.dequantize_4bit(data, cache).to(dtype)
