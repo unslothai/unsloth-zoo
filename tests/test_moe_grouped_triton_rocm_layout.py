@@ -254,6 +254,8 @@ def _kernel_mock(monkeypatch, kernel):
         return MU._grouped_mm_eager(i, w, o)
 
     monkeypatch.setattr(MG, "generic_grouped_mm", generic)
+    # CPU tensors have no device policy; the row cutoff is tested in test_moe_grouped_triton_guards.
+    monkeypatch.setattr(MU, "_triton_grouped_mm_rows_ok_at_run", lambda *args, **kwargs: True)
 
 
 @pytest.mark.parametrize("declines, capturing", [(False, False), (True, False), (True, True)])

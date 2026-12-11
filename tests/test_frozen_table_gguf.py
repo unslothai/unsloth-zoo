@@ -260,3 +260,163 @@ def test_full_save_preparation_includes_gguf_table(table_file):
     assert fts._prepare_full_table_save(model, (), {"state_dict": supplied})
     assert list(supplied) == ["engram.weight"] and _bits_equal(supplied["engram.weight"], want) == 0
     store.close()
+
+
+def _write_f8_e4m3(path, tensors, align = None):
+    """Writes I8, then patches each tensor to ggml type 43 with its logical width: gguf-py has no type 43 writer."""
+    import struct
+    writer = gguf.GGUFWriter(str(path), "unsloth_test")
+    if align is not None:
+        writer.add_custom_alignment(align)
+    for name, (raw, cols) in tensors.items():
+        writer.add_tensor(name, raw.contiguous().numpy().view(np.int8), raw_dtype = gguf.GGMLQuantizationType.I8)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    data = bytearray(path.read_bytes())
+    for name, (raw, cols) in tensors.items():
+        key = struct.pack("<Q", len(name)) + name.encode()
+        at = data.index(key) + len(key)
+        assert struct.unpack_from("<I", data, at)[0] == 2
+        struct.pack_into("<Q", data, at + 4, cols)
+        struct.pack_into("<I", data, at + 20, 43)
+    path.write_bytes(bytes(data))
+
+
+@pytest.mark.parametrize("mode", ["disk", "ram", "gpu"])
+def test_f8_e4m3_engram_blocks_decode_with_their_scale(tmp_path, mode):
+    rows, cols = 64, 64
+    g = torch.Generator().manual_seed(0)
+    codes = torch.randint(0, 256, (rows, cols), generator = g, dtype = torch.uint8)
+    codes[(codes & 0x7F) == 0x7F] = 0x11
+    scales = torch.randint(110, 135, (rows, cols // 32, 1), generator = g, dtype = torch.uint8)
+    blocked = torch.cat([scales, codes.view(rows, cols // 32, 32)], -1).view(rows, cols // 32 * 33)
+    plain = torch.randint(0, 0x7E, (rows, cols), generator = g, dtype = torch.uint8)
+    path = tmp_path / "f8.gguf"
+    _write_f8_e4m3(path, {"plain.weight": (plain, cols), "per_layer_token_embd.weight": (blocked, cols)})
+    want = codes.view(torch.float8_e4m3fn).float() * torch.exp2(scales.float() - 127).repeat_interleave(32, 1).view(rows, cols)
+    locs = resolve_gguf_tensor_locations(str(path), ["plain.weight", "per_layer_token_embd.weight"])
+    assert locs["per_layer_token_embd.weight"].nbytes == rows * cols // 32 * 33
+    assert locs["plain.weight"].nbytes == rows * cols
+    device = torch.device("cuda") if mode == "gpu" and torch.cuda.is_available() else torch.device("cpu")
+    store = FrozenTableStore.from_gguf(str(path), "per_layer_token_embd.weight", row_start = 8, num_rows = 50,
+                                       mode = mode, device = device)
+    ids = torch.tensor([0, 49, 7, 7], device = device)
+    got = store.gather(ids)
+    assert got.device.type == device.type and got.dtype == torch.float32
+    assert _bits_equal(got, want[8 + ids.cpu()]) == 0
+    store.close()
+    store = FrozenTableStore.from_gguf(str(path), "plain.weight")
+    assert _bits_equal(store.gather(torch.arange(rows)), plain.view(torch.float8_e4m3fn).float()) == 0
+    store.close()
+
+
+def _blocks(rows, cols, seed, scales = None):
+    """[e8m0, 32 x e4m3] block rows, finite codes, and their float32 decode."""
+    g = torch.Generator().manual_seed(seed)
+    codes = torch.randint(0, 256, (rows, cols), generator = g, dtype = torch.uint8)
+    codes[(codes & 0x7F) == 0x7F] = 0x38  # 1.0, no NaN codes
+    if scales is None:
+        scales = torch.randint(110, 135, (rows, cols // 32, 1), generator = g, dtype = torch.uint8)
+    blocked = torch.cat([scales, codes.view(rows, cols // 32, 32)], -1).view(rows, cols // 32 * 33)
+    want = codes.view(torch.float8_e4m3fn).float().view(rows, cols // 32, 32) * torch.exp2(scales.float() - 127)
+    return blocked, want.view(rows, cols)
+
+
+@pytest.mark.parametrize("rows,cols,align,last", [(2, 32, 32, False), (2, 256, 32, True), (2, 256, 32, False),
+                                                  (64, 32, 128, False), (1, 32, 32, True)])
+def test_small_and_high_alignment_f8_e4m3_blocks_are_not_read_as_plain(tmp_path, rows, cols, align, last):
+    """Exact byte arithmetic: the scale bytes need not fill an alignment unit to tell the layouts apart."""
+    blocked, want = _blocks(rows, cols, seed = rows * cols + align)
+    tensors = {"per_layer_token_embd.weight": (blocked, cols)}
+    if not last:
+        tensors["after.weight"] = (torch.zeros(4, 32, dtype = torch.uint8), 32)
+    path = tmp_path / "small.gguf"
+    _write_f8_e4m3(path, tensors, align = align)
+    loc = resolve_gguf_tensor_locations(str(path), ["per_layer_token_embd.weight"])["per_layer_token_embd.weight"]
+    assert loc.nbytes == rows * cols // 32 * 33
+    store = FrozenTableStore.from_gguf(str(path), "per_layer_token_embd.weight")
+    assert _bits_equal(store.gather(torch.arange(rows)), want) == 0
+    store.close()
+
+
+@pytest.mark.parametrize("align", [32, 64, 128])
+def test_plain_f8_e4m3_wins_when_both_layouts_fit(tmp_path, align):
+    """Upstream type 43 is plain one-byte e4m3: a 1 x 32 plain table pads to 64 bytes at alignment 64, where the
+    33-byte block layout would also fit. It loads as plain at every alignment, never refused or read as blocks."""
+    plain = torch.full((1, 32), 0x38, dtype = torch.uint8)
+    plain[0, 5] = 0xB8
+    path = tmp_path / "plain.gguf"
+    _write_f8_e4m3(path, {"plain.weight": (plain, 32), "after.weight": (torch.zeros(4, 32, dtype = torch.uint8), 32)},
+                   align = align)
+    loc = resolve_gguf_tensor_locations(str(path), ["plain.weight"])["plain.weight"]
+    assert loc.nbytes == 32 and loc.dtype == "GGUF_F8_E4M3"
+    store = FrozenTableStore.from_gguf(str(path), "plain.weight")
+    assert _bits_equal(store.gather(torch.tensor([0])), plain.view(torch.float8_e4m3fn).float()) == 0
+    store.close()
+
+
+def test_f8_e4m3_span_fitting_neither_layout_is_refused(tmp_path):
+    """300 bytes before the next tensor fit neither a plain (64) nor a blocked (66) 1 x 64 table: refuse, never
+    decode the bytes as plain."""
+    path = tmp_path / "neither.gguf"
+    _write_f8_e4m3(path, {"odd.weight": (torch.zeros(1, 300, dtype = torch.uint8), 64),
+                          "after.weight": (torch.zeros(4, 32, dtype = torch.uint8), 32)})
+    with pytest.raises(ValueError, match = "neither"):
+        resolve_gguf_tensor_locations(str(path), ["odd.weight"])
+
+
+def test_e8m0_nan_scale_makes_its_block_nan(tmp_path):
+    """OCP MX: e8m0 0xff is NaN for all 32 values of its block, not +-inf; other blocks are untouched."""
+    rows, cols = 64, 64
+    scales = torch.full((rows, cols // 32, 1), 127, dtype = torch.uint8)
+    scales[3, 1] = 0xFF
+    blocked, want = _blocks(rows, cols, seed = 5, scales = scales)
+    path = tmp_path / "nan.gguf"
+    _write_f8_e4m3(path, {"per_layer_token_embd.weight": (blocked, cols)})
+    store = FrozenTableStore.from_gguf(str(path), "per_layer_token_embd.weight")
+    got = store.gather(torch.arange(rows))
+    store.close()
+    assert torch.isnan(got[3, 32:]).all() and not torch.isinf(got).any()
+    keep = torch.ones_like(got, dtype = torch.bool)
+    keep[3, 32:] = False
+    assert _bits_equal(got[keep], want[keep]) == 0
+
+
+def test_truncated_final_f8_e4m3_payload_names_the_tensor(tmp_path):
+    blocked, _ = _blocks(64, 64, seed = 7)
+    path = tmp_path / "cut.gguf"
+    _write_f8_e4m3(path, {"plain.weight": (torch.zeros(4, 32, dtype = torch.uint8), 32),
+                          "per_layer_token_embd.weight": (blocked, 64)})
+    _, infos, _ = read_gguf_header(str(path))
+    (info,) = [i for i in infos if i["name"] == "per_layer_token_embd.weight"]
+    with open(path, "r+b") as f:
+        f.truncate(info["offset"])
+    with pytest.raises(ValueError, match = "per_layer_token_embd.weight extends past the end"):
+        resolve_gguf_tensor_locations(str(path), ["per_layer_token_embd.weight"])
+
+
+def test_f8_e4m3_blocks_decode_without_a_float8_cast(tmp_path, monkeypatch):
+    """Devices whose torch cannot cast float8_e4m3fn (MPS on torch 2.10) decode the e4m3 bytes with integer ops,
+    bitwise equal to the native cast, all 256 codes included."""
+    codes = torch.arange(256, dtype = torch.uint8)
+    native = codes.view(torch.float8_e4m3fn).float()
+    assert torch.equal(fts._e4m3_bits_to_float(codes).view(torch.int32), native.view(torch.int32))
+    blocked, want = _blocks(64, 64, seed = 9)
+    path = tmp_path / "nofp8.gguf"
+    _write_f8_e4m3(path, {"per_layer_token_embd.weight": (blocked, 64)})
+    monkeypatch.setattr(fts, "_fp8_view_supported", lambda device: False)
+    real_view = torch.Tensor.view
+
+    def view(self, *args, **kwargs):
+        if args and args[0] in (torch.float8_e4m3fn, torch.float8_e5m2):
+            raise RuntimeError("float8 cast unsupported on this device")
+        return real_view(self, *args, **kwargs)
+
+    store = FrozenTableStore.from_gguf(str(path), "per_layer_token_embd.weight")
+    monkeypatch.setattr(torch.Tensor, "view", view)
+    got = store.gather(torch.arange(64))
+    monkeypatch.undo()
+    store.close()
+    assert _bits_equal(got, want) == 0

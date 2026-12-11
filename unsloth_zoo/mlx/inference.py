@@ -3193,6 +3193,7 @@ _QWEN4_TILED_HC_NORM_DOWN_SOURCE = """
     }
 """
 _QWEN4_TILED_HC_FUSED_SPLITS = 16
+_QWEN4_TILED_HC_UNUSED = mx.zeros((8,), mx.bfloat16)
 
 
 def _qwen4_tiled_hc_kernels():
@@ -3282,10 +3283,9 @@ def _qwen4_tiled_hc_fused_project(x, folded, norm, constants, down, up, injectio
     padded_rows, tiles = _qwen4_tiled_hc_padded_rows(rows), rank // _QWEN4_TILED_HC_DOWN_COLUMNS
     if not _qwen4_tiled_hc_fused_fits(width, rank):
         raise ValueError(f"a tile's K slice must stay inside one stream, got width {width} and rank {rank}")
-    unused = mx.zeros((8,), mx.bfloat16)
-    branch, weights = folded or (unused, unused)
+    branch, weights = folded or (_QWEN4_TILED_HC_UNUSED, _QWEN4_TILED_HC_UNUSED)
     inject = injection is not None
-    wi, si, bi = (injection.weight, injection.scales, injection.biases) if inject else (unused,) * 3
+    wi, si, bi = (injection.weight, injection.scales, injection.biases) if inject else (_QWEN4_TILED_HC_UNUSED,) * 3
     low_rows, normed, inj_parts, hidden = kernels[2](
         inputs = [x, branch, weights, norm, *constants, *_qwen4_tiled_hc_down_operands(down), wi, si, bi, rows],
         template = [("G", width), ("K", k), ("WIDTH", rank), ("COLUMNS", _QWEN4_TILED_HC_DOWN_COLUMNS), ("TILE_ROWS", padded_rows),
@@ -15969,6 +15969,14 @@ def _qsa_select_route(native, bindings):
     direct_bindings = [*bindings, *plan[1]] if plan is not None else None
 
     def select_from_projected(self, qk, cache, position_ids):
+        if cache is None or qk.shape[1] == 1:  # a rollback trims only a multi-row block
+            return select(self, qk, cache, position_ids)
+        blocks, ratio = getattr(cache, "index_block_keys", None), getattr(cache, "index_block_ratio", None)
+        selection = select(self, qk, cache, position_ids)
+        _note_pooled_prefix(self, cache, qk.shape[0], blocks, ratio)
+        return selection
+
+    def select(self, qk, cache, position_ids):
         if plan is not None:
             if self.training or not _bindings_intact(direct_bindings):
                 return native(self, qk, cache, position_ids)
@@ -16833,14 +16841,29 @@ _QSA_TRIM_LOCK = RLock()
 _QSA_TRIM_HELD = []  # [open scopes, [(cache class, native trim, route)]]
 
 
+def _note_pooled_prefix(indexer, cache, batch, blocks, ratio):
+    """Record the cached blocks a multi-row select extended, so a trim back inside them keeps them instead of
+    slicing the select's lazy concatenation."""
+    pooled = getattr(cache, "index_block_keys", None)
+    # The pinned select reuses cached blocks as a prefix under exactly these conditions (and drops them under left padding).
+    if (isinstance(blocks, mx.array) and isinstance(pooled, mx.array) and blocks.ndim == pooled.ndim == 4
+            and blocks.dtype == pooled.dtype and blocks.shape[0] == batch and blocks.shape[1] == 1
+            and blocks.shape[-1] == indexer.head_dim and blocks.shape[2] <= pooled.shape[2] and ratio == indexer.compress_ratio):
+        cache.__dict__["_unsloth_pooled_prefix"] = (pooled, blocks)
+    else:
+        cache.__dict__.pop("_unsloth_pooled_prefix", None)
+
+
 def _qsa_trim_route(native, bindings):
     def trim(self, n):
-        blocks, ratio = self.index_block_keys, self.index_block_ratio
+        blocks, ratio, noted = self.index_block_keys, self.index_block_ratio, self.__dict__.pop("_unsloth_pooled_prefix", None)
         trimmed = native(self, n)
         if blocks is not None and ratio and self.index_keys is not None and _bindings_intact(bindings):
             # A block below the kept complete-block count pools only keys the trim left in place.
-            length = getattr(self, "index_offset", self.index_keys.shape[1])
-            self.index_block_keys, self.index_block_ratio = blocks[:, :, : length // ratio], ratio
+            kept = getattr(self, "index_offset", self.index_keys.shape[1]) // ratio
+            if noted is not None and noted[0] is blocks and kept <= noted[1].shape[2]:
+                blocks = noted[1]
+            self.index_block_keys, self.index_block_ratio = blocks if blocks.shape[2] == kept else blocks[:, :, :kept], ratio
         return trimmed
 
     return trim

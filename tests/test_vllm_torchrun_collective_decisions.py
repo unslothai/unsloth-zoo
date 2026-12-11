@@ -164,7 +164,7 @@ def test_load_vllm_agrees_before_any_retry_and_after_success():
 def test_all_failed_attempt_takes_the_same_next_step_on_every_rank(tmp_path, errors, trials, attempts):
     """load_vllm's real retry loop with an engine that fails once after vLLM's memory MIN."""
     r = _torchrun(tmp_path, f"""
-        import ast, contextlib, json, os, sys, time
+        import ast, contextlib, inspect, json, os, sys, time
         import torch.distributed as dist
         import unsloth_zoo.vllm_utils as vu
         rank = int(os.environ["RANK"])
@@ -174,6 +174,10 @@ def test_all_failed_attempt_takes_the_same_next_step_on_every_rank(tmp_path, err
         loop = next(n for n in ast.walk(load) if isinstance(n, ast.While)
                     and any(isinstance(k, ast.Name) and k.id == "reduces_before" for k in ast.walk(n)))
         ns = dict(vu.__dict__)
+        # load_vllm's parameters at their defaults, so a loop that starts reading one (#3595's
+        # tensor_parallel_size) keeps running here; the explicit locals below still override.
+        ns.update({{k: p.default for k, p in inspect.signature(vu.load_vllm).parameters.items()
+                   if p.default is not inspect.Parameter.empty}})
         calls = []
         def engine(**kwargs):
             calls.append(1)

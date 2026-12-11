@@ -174,7 +174,7 @@ def test_stand_in_forces_triton_for_every_kind(fresh):
     if moe_grouped_fp16.triton is None or mu._GROUPED_MM_TRITON_OP is None:
         pytest.skip("needs triton and the grouped_mm_triton op")
     fresh.setattr(mu, "is_rocm_torch", lambda torch_module: False)
-    for kind in ("lora", "many", "few", "dw", "dw_few"):
+    for kind in ("lora", "many", "mid", "few", "dw", "dw_few"):
         assert mu._triton_grouped_mm_policy(0, kind, None, None, None) == 0
         assert mu._triton_grouped_mm_policy(0, kind, None, None, None, True) == -1
         assert mu._triton_grouped_mm_policy(0, kind, "0", None, None, True) == 0

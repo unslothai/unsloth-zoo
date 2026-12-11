@@ -509,3 +509,76 @@ def test_concurrent_reservations_cannot_spend_the_same_headroom(monkeypatch, gc_
     b.join(10)
     assert "a" in out and "b" in out and live is not None
     assert fake.peak <= 11 * MIB
+
+
+@pytest.mark.parametrize("available_gib, flushes_expected", [(2, 1), (8, 0)])
+def test_a_new_block_size_on_a_tight_host_frees_the_idle_cached_blocks_first(
+    monkeypatch, gc_module, pin_requests, available_gib, flushes_expected
+):
+    """Offload buffers of every size a run used stay pinned in torch's host cache after release. When a new block
+    size comes while host RAM is short (under max(2 GiB, 20%) left), the idle cached blocks go back first; with room
+    to spare nothing is flushed, so runs with enough RAM keep their cache."""
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
+    _fake_host(monkeypatch, total_gib = 12, available_gib = available_gib)
+    flushes = []
+    monkeypatch.setattr(gc_module, "_empty_host_cache", lambda: flushes.append(1) or False)
+    a = gc_module._new_host_buffer(1000, torch.float16)
+    assert getattr(a, gc_module.HOST_PINNED_ATTR)
+    assert len(flushes) == flushes_expected
+
+
+def test_counted_tight_host_keeps_reusing_cached_blocks_of_the_same_size(monkeypatch, gc_module, counted):
+    """torch 2.14+ routes every request through the counted path. On a tight host the next step's blocks of the same
+    size must come back from torch's cache, not be flushed and pinned again every step."""
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
+    _fake_host(monkeypatch, total_gib = 12, available_gib = 2)
+    fake = counted("pinned_max_round_threshold_mb:1")
+    step = [pin(gc_module, fake, 3 * MIB) for _ in range(4)]
+    assert all(step)
+    for block in step: unpin(gc_module, fake, 3 * MIB, block)
+    assert sorted(pin(gc_module, fake, 3 * MIB) for _ in range(4)) == sorted(step)
+
+
+def test_counted_tight_host_frees_idle_cached_blocks_for_a_new_size(monkeypatch, gc_module, counted):
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
+    _fake_host(monkeypatch, total_gib = 12, available_gib = 2)
+    fake = counted("pinned_max_round_threshold_mb:1")
+    step = [pin(gc_module, fake, 3 * MIB) for _ in range(4)]
+    for block in step: unpin(gc_module, fake, 3 * MIB, block)
+    assert fake.held() == 12 * MIB
+    assert pin(gc_module, fake, 6 * MIB) and fake.held() == 6 * MIB
+
+
+def test_counted_tight_host_never_trial_pins_a_block_that_does_not_fit(monkeypatch, gc_module, counted):
+    # Two cached 32 MiB blocks cannot serve a 64 MiB request, and a fresh 64 MiB pin would not fit: no probe pin.
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
+    host = _fake_host(monkeypatch, total_gib = 12, available_gib = 2)
+    fake = counted("pinned_max_round_threshold_mb:1")
+    step = [pin(gc_module, fake, 32 * MIB) for _ in range(2)]
+    for block in step: unpin(gc_module, fake, 32 * MIB, block)
+    host.available = (1 << 30) + 48 * MIB
+    assert pin(gc_module, fake, 64 * MIB) is None
+    assert fake.peak == 64 * MIB and fake.held() == 0
+
+
+def test_counted_tight_host_reuses_blocks_released_after_completed_copies(monkeypatch, gc_module, counted):
+    # Blocks freed after a non_blocking copy read as in use until an allocation drains their completed events.
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
+    _fake_host(monkeypatch, total_gib = 12, available_gib = 2)
+    fake = counted("pinned_max_round_threshold_mb:1")
+    step = [pin(gc_module, fake, 3 * MIB) for _ in range(4)]
+    for block in step: unpin(gc_module, fake, 3 * MIB, block, copy_event = True)
+    fake.events_done = True
+    assert sorted(pin(gc_module, fake, 3 * MIB) for _ in range(4)) == sorted(step)
+
+
+def test_tight_host_reuses_a_block_released_after_a_completed_copy_without_counting(monkeypatch, gc_module, counted):
+    # Before torch 2.13 (no allocator knobs) the cached-block path must also drain completed events before trimming.
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
+    _fake_host(monkeypatch, total_gib = 12, available_gib = 2)
+    fake = counted("")
+    assert not gc_module._host_alloc_settings_active()
+    step = [pin(gc_module, fake, 4 * MIB) for _ in range(4)]
+    for block in step: unpin(gc_module, fake, 4 * MIB, block, copy_event = True)
+    fake.events_done = True
+    assert sorted(pin(gc_module, fake, 4 * MIB) for _ in range(4)) == sorted(step)

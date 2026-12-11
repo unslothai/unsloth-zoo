@@ -790,6 +790,7 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
                 raise
             _warn_fallback("grouped GEMM", err)
     per = max(1, _GROUPED_CHUNK_ELEMS // max(N * K, 1))
+    packed_in = packed
     packed = packed.reshape(E, N, -1)
     # A capture keeps its own branch below (the Triton grouped GEMM self-checks on first use, which a capture forbids).
     if not _no_host_sync(x.device) and _device_chunks_ok(x):
@@ -799,8 +800,11 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
         except Exception as err:
             if not _launch_ok(err):
                 raise
-            _DEVICE_CHUNKS_FAILED.add(x.device.index)
+            _DEVICE_CHUNKS_FAILED.add(_device_index(x.device))
             _warn_fallback("grouped GEMM over device-side chunks", err)
+        # Retry after the handler frees the failed window's decode; `del out` first so recovery peaks at one output, not two.
+        del out
+        return _grouped_impl(x, packed_in, ggml_type, shape, counts, trans_b)
     if _no_host_sync(x.device):
         # Inside a CUDA graph capture (or a decode step planned for one) the expert bounds stay on the device.
         ends = torch.cumsum(counts.to(torch.int64), 0)
@@ -870,14 +874,21 @@ def _device_chunk_row_cap(device, ggml_type, trans_b):
     return _DEVICE_CHUNK_ROW_CAPS[key]
 
 
+def _device_index(device):
+    if device.index is not None or device.type != "cuda":
+        return device.index
+    return torch.cuda.current_device()
+
+
 def _device_chunks_ok(x):
     if not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16) or is_rocm_torch():
         return False
     mode = os.environ.get("UNSLOTH_GGUF_GROUPED_DEVICE", "auto").strip().lower()
     if mode in ("0", "false", "no", "off") or not _env_on("UNSLOTH_GGUF_TRITON"):
         return False
-    index = x.device.index if x.device.index is not None else torch.cuda.current_device()
-    if index in _DEVICE_CHUNKS_FAILED or not _tensor_core_dot(index):
+    index = _device_index(x.device)
+    # _dot_lowers: Triton < 3.3 aborts the process lowering tl.dot on sm_100 / sm_120, as for the fused kernel.
+    if index in _DEVICE_CHUNKS_FAILED or not _tensor_core_dot(index) or not _dot_lowers(index):
         return False
     if mode not in ("1", "true", "yes", "on"):
         on = _DEVICE_CHUNKS_DEFAULT.get(index)
@@ -895,7 +906,7 @@ def _device_chunks_ok(x):
 
 def _grouped_device_chunks(x, packed, ggml_type, shape, counts, trans_b, out, per):
     """Chunked fallback without host reads: experts [e0, e1) decode together and one Triton grouped GEMM writes their
-    rows, found on the device from ``counts`` (every other row is left alone). Empty experts in a chunk still decode."""
+    rows, found on the device from ``counts`` (every other row is left alone). Experts without rows are not decoded."""
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
     E, N, K = shape
     inner, outer = (K, N) if trans_b else (N, K)
@@ -906,7 +917,7 @@ def _grouped_device_chunks(x, packed, ggml_type, shape, counts, trans_b, out, pe
     config = mg.generic_gemm_config(M, E, outer, inner, x.device, x.dtype)
     for e0 in range(0, E, per):
         e1 = min(E, e0 + per)
-        w = _dequantize_impl(packed[e0:e1], ggml_type, (e1 - e0, N, K), x.dtype)
+        w = _dequant_window(packed[e0:e1], ggml_type, (e1 - e0, N, K), x.dtype, counts, e0)
         # w[e] is (N, K): read transposed for x @ W^T, as is for x @ W.
         mg.grouped_gemm(x, w, counts, x.dtype, b_trans = trans_b, e_lo = e0, e_hi = e1, num_experts = E, out = out,
                         config = config, backend = "triton")
@@ -914,6 +925,32 @@ def _grouped_device_chunks(x, packed, ggml_type, shape, counts, trans_b, out, pe
         # Free before the next decode allocates, else two chunks are alive at once.
         del w
     GROUPED_DEVICE_CHUNK_STATS["calls"] += 1
+    return out
+
+
+def _dequant_window(packed, ggml_type, shape, dtype, counts, e0, out = None):
+    """Decoded experts [e0, e0 + shape[0]) for the device-side chunks. Experts with no rows in ``counts`` are skipped on
+    the device (their slices stay uninitialised: the grouped GEMM never reads them), so a skewed call decodes only
+    its active experts, as the host-counts loop does, without reading the counts on the host."""
+    if ggml_type in _PASSTHROUGH or not _triton_ok(packed):
+        return _dequantize_impl(packed, ggml_type, shape, dtype)
+    packed = packed.contiguous()
+    qk, bs = GGML_BLOCK[ggml_type]
+    n_exp, N, K = shape
+    if out is None:
+        out = torch.empty(shape, dtype = dtype, device = packed.device)
+    if out.numel() == 0:
+        return out
+    NB = max(1, 256 // qk)
+    BLOCK_R = 16
+    rows = n_exp * N
+    grid = (-(-rows // BLOCK_R), -(-(K // qk) // NB))
+    with torch.cuda.device(packed.device):
+        _tk.dequantize_experts_kernel[grid](
+            packed, out, _table(packed.device), counts, rows, K, ggml_row_bytes(ggml_type, K), N, e0,
+            TYPE = ggml_type, QK = qk, BS = bs, BLOCK_R = BLOCK_R, NB = NB, SPLIT = True,
+            num_warps = 4, enable_fp_fusion = False,
+        )
     return out
 
 

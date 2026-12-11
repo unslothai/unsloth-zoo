@@ -49,6 +49,9 @@ from .utils import (
     generate_sliding_window_mask,
     generate_sliding_window_mask_with_padding,
     generate_decoding_sliding_window_mask_with_padding,
+
+    generate_causal_mask_with_valid_tokens,
+    generate_sliding_window_mask_with_valid_tokens,
 )
 
 try:
@@ -160,6 +163,73 @@ def is_flex_attention_decoding(self_attn, query):
 pass
 
 
+_PEER_COPY_STREAMS = {}
+
+
+def _mask_for_capture(attention_mask, device):
+    """Inside a capture, refuse a host mask and copy a peer-GPU mask to `device` so the graph replays that copy."""
+    if device.type != "cuda" or attention_mask.device.type not in ("cpu", "cuda"):
+        return attention_mask
+    # is_current_stream_capturing asks about the current device's stream: ask about the query device's.
+    with torch.cuda.device(device):
+        capturing = torch.cuda.is_current_stream_capturing()
+    if not capturing:
+        return attention_mask
+    source = attention_mask.device
+    if source.type == "cuda" and source.index is None:
+        source = torch.device("cuda", torch.cuda.current_device())
+    # Captured, a peer copy must run between the two streams' barriers. A host copy breaks capture (pinned ones
+    # synchronize the capture stream). Without peer access the copy is staged through the host, and a strided or
+    # non-strided-layout mask is first made contiguous on the source GPU before its stream joins the capture, so the
+    # replay would copy that stale temporary. With peer access a same-dtype strided copy is a direct copy kernel.
+    if source.type == "cpu" or attention_mask.layout != torch.strided or \
+            not torch.cuda.can_device_access_peer(source.index, device.index):
+        raise RuntimeError(
+            f"Unsloth: attention_mask is on {attention_mask.device} but the query is on {device}. A CUDA graph "
+            f"capture cannot copy it; move the mask to {device} before warm-up and capture."
+        )
+    # A copy on the legacy default stream invalidates the capture (cudaErrorStreamCaptureImplicit): use a side stream.
+    if torch.cuda.current_stream(source) != torch.cuda.default_stream(source):
+        return attention_mask.to(device)
+    stream = _PEER_COPY_STREAMS.get(source.index)
+    if stream is None:
+        stream = _PEER_COPY_STREAMS[source.index] = torch.cuda.Stream(device = source)
+    with torch.cuda.stream(stream):
+        return attention_mask.to(device)
+
+
+def _peer_mask_to_device(attention_mask: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """_mask_for_capture, then the copy to `device`, both at run time: always a new tensor on `device`."""
+    attention_mask = _mask_for_capture(attention_mask, device)
+    return attention_mask if attention_mask.device == device else attention_mask.to(device)
+
+
+def _register_peer_mask_op():
+    # A traced caller must still check for a capture at run time, which a trace cannot decide: an opaque op does,
+    # without a graph break. Its output matches .to(device): same shape, dtype and strides.
+    try:
+        return torch.ops.unsloth_zoo.flex_peer_mask_to_device   # registered by an earlier load of this module
+    except Exception:
+        pass
+    try:
+        op = torch.library.custom_op("unsloth_zoo::flex_peer_mask_to_device", mutates_args = ())(_peer_mask_to_device)
+        op.register_fake(lambda attention_mask, device: torch.empty_like(attention_mask, device = device))
+        return torch.ops.unsloth_zoo.flex_peer_mask_to_device
+    except Exception:   # torch without torch.library.custom_op
+        return None
+
+
+_PEER_MASK_TO_DEVICE = _register_peer_mask_op()
+
+
+def _mask_to_query_device(attention_mask, device):
+    if not torch.compiler.is_compiling():
+        return _mask_for_capture(attention_mask, device)
+    if _PEER_MASK_TO_DEVICE is None:
+        return attention_mask
+    return _PEER_MASK_TO_DEVICE(attention_mask, device)
+
+
 def flex_attention_with_sink(
     self_attn,
     query,
@@ -191,12 +261,23 @@ def flex_attention_with_sink(
             not is_training and (not has_flex_cache or qlen_Q != 1)
         ):
             assert attention_mask.dim() == 2, f"Unsloth: Attention_mask has dim = {attention_mask.dim()}"
-            # Left padding; int64 since argmax rejects bool masks (TRL PPO).
-            padding_start_idx = attention_mask.to(torch.int64).argmax(1).to(query.device)
-            mask_mod = \
-                generate_sliding_window_mask_with_padding(sliding_window, padding_start_idx) \
-                if type(sliding_window) is int and sliding_window != 0 else \
-                generate_causal_mask_with_padding(padding_start_idx)
+            if attention_mask.device != query.device:
+                attention_mask = _mask_to_query_device(attention_mask, query.device)
+            if is_training and attention_mask.shape[-1] == qlen_KV == qlen_Q:
+                # Training reads the mask itself, not just its first valid index: right padding, gaps and empty rows
+                # are exact, and the mask stays a device input (CUDA graph replay sees a changed mask).
+                valid = attention_mask.to(device = query.device, dtype = torch.bool)
+                mask_mod = \
+                    generate_sliding_window_mask_with_valid_tokens(sliding_window, valid) \
+                    if type(sliding_window) is int and sliding_window != 0 else \
+                    generate_causal_mask_with_valid_tokens(valid)
+            else:
+                # Left padding (generation); int64 since argmax rejects bool masks (TRL PPO).
+                padding_start_idx = attention_mask.to(torch.int64).argmax(1).to(query.device)
+                mask_mod = \
+                    generate_sliding_window_mask_with_padding(sliding_window, padding_start_idx) \
+                    if type(sliding_window) is int and sliding_window != 0 else \
+                    generate_causal_mask_with_padding(padding_start_idx)
             if is_training:
                 if has_flex_cache:
                     del self_attn._flex_attention_cache
