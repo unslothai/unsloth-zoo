@@ -1096,6 +1096,55 @@ def test_cold_capture_masks_are_shared_in_the_capture_and_die_with_its_graph(mon
     assert len(built) == 0 and all(r() is None for r in alive) and len(_pinned(pins)) == 0
 
 
+def test_warm_captured_mask_is_unpinned_when_its_last_graph_retires(monkeypatch):
+    # A mask built before capture and replayed by two graphs stays one shared mask while either graph lives, and is
+    # released once both are destroyed or reset (after the shape cache evicted it). A graph torch cannot name keeps
+    # the conservative lifetime: pinned until clear_block_mask_cache(release_captured = True).
+    import gc
+    import weakref
+    build, utils, pins = _pinning_build(monkeypatch)
+    monkeypatch.setitem(build.__globals__, "compiled_create_block_mask", lambda *a, **k: _FakeMask())
+    dev = torch.device("cuda", 0)
+    cuda = _FakeCudaDevices(monkeypatch)
+    warm = build(utils.causal_mask, None, None, 128, 128, device = dev)
+    graphs = [_FakeGraph(), _FakeGraph()]
+    for graph in graphs:
+        monkeypatch.setitem(build.__globals__, "_capturing_graph", lambda graph = graph: graph)
+        cuda.capturing = {0}
+        assert build(utils.causal_mask, None, None, 128, 128, device = dev) is warm
+        assert build(utils.causal_mask, None, None, 128, 128, device = dev) is warm
+        cuda.capturing = set()
+    build(utils.causal_mask, None, None, 256, 256, device = dev)   # evicts the 128 shape from the eager cache
+    graphs[0].reset()
+    assert sum(m is warm for m in _pinned(pins)) == 1
+    cuda.capturing = {0}
+    monkeypatch.setitem(build.__globals__, "_capturing_graph", lambda: graphs[0])
+    assert build(utils.causal_mask, None, None, 128, 128, device = dev) is warm   # recapture shares the live pin
+    cuda.capturing = set()
+    graphs[1].reset()
+    assert sum(m is warm for m in _pinned(pins)) == 1
+    graphs[0].reset()   # torch fires the same callbacks when the graph is destroyed
+    assert _pinned(pins) == []
+    ref = weakref.ref(warm)
+    del warm
+    utils.clear_block_mask_cache()   # the eager shape cache, not the pins: nothing else holds the mask now
+    gc.collect()
+    assert ref() is None
+
+    class _NoHook:
+        pass
+
+    kept = build(utils.causal_mask, None, None, 64, 64, device = dev)
+    monkeypatch.setitem(build.__globals__, "_capturing_graph", lambda: _NoHook())
+    cuda.capturing = {0}
+    assert build(utils.causal_mask, None, None, 64, 64, device = dev) is kept
+    cuda.capturing = set()
+    gc.collect()
+    assert _pinned(pins) == [kept]
+    utils.clear_block_mask_cache(release_captured = True)
+    assert _pinned(pins) == []
+
+
 def test_recapture_after_reset_builds_a_fresh_mask(monkeypatch):
     # reset() lets the same graph be captured again; the earlier cycle's mask is written only by that cycle's replay,
     # so the new capture must build its own. A graph without a per-cycle release hook does not share at all.

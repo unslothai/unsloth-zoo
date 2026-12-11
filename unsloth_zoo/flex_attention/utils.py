@@ -191,12 +191,62 @@ try:
         except Exception:   # no graph object or per-cycle release hook (torch < 2.14), or not weak referenceable
             return None
 
+    # Live graphs per pinned key: a warm mask is unpinned when the last graph that captured it is destroyed or reset.
+    # None: a capture whose graph torch cannot name kept it, so it stays pinned until clear_block_mask_cache.
+    _CAPTURED_BLOCK_MASK_USERS = {}
+    _CAPTURE_PINNED_KEYS = weakref.WeakKeyDictionary()
+
+    def _unpin_captured(keys):
+        for key in keys:
+            users = _CAPTURED_BLOCK_MASK_USERS.get(key)
+            if users is None:
+                continue
+            if users > 1:
+                _CAPTURED_BLOCK_MASK_USERS[key] = users - 1
+            else:
+                _CAPTURED_BLOCK_MASK_USERS.pop(key, None)
+                _CAPTURED_BLOCK_MASKS.pop(key, None)
+
+    def _pin_captured(key, block_mask, dev):
+        block_mask = _CAPTURED_BLOCK_MASKS.setdefault(key, block_mask)
+        keys = None
+        if _capturing_graph is not None:
+            try:
+                with torch.cuda.device(dev):
+                    graph = _capturing_graph()
+                keys = _CAPTURE_PINNED_KEYS.get(graph)
+                if keys is None:
+                    graph_ref = weakref.ref(graph)
+                    keys = set()
+
+                    def release(keys = keys):   # must not hold the graph itself
+                        g = graph_ref()
+                        if g is not None and _CAPTURE_PINNED_KEYS.get(g) is keys:
+                            del _CAPTURE_PINNED_KEYS[g]
+                        _unpin_captured(keys)
+                        keys.clear()
+
+                    graph.register_destroy_callback(release)
+                    _CAPTURE_PINNED_KEYS[graph] = keys
+            except Exception:   # no graph object or per-cycle release hook (torch < 2.14), or not weak referenceable
+                keys = None
+        if keys is None:
+            _CAPTURED_BLOCK_MASK_USERS[key] = None
+        elif key not in keys:
+            keys.add(key)
+            users = _CAPTURED_BLOCK_MASK_USERS.get(key, 0)
+            if users is not None:
+                _CAPTURED_BLOCK_MASK_USERS[key] = users + 1
+        return block_mask
+
     def clear_block_mask_cache(release_captured = False):
         """Frees the cached block masks. release_captured = True also frees those a CUDA graph captured: only once
         every such graph is gone."""
         _BLOCK_MASK_CACHE.clear()
         if release_captured:
             _CAPTURED_BLOCK_MASKS.clear()
+            _CAPTURED_BLOCK_MASK_USERS.clear()
+            _CAPTURE_PINNED_KEYS.clear()
             _CAPTURE_BUILT_BLOCK_MASKS.clear()
 
     # Fixed at import, like the memory reads above: a single GPU host skips the per-call current-device read.
@@ -241,8 +291,8 @@ try:
                 block_mask = compiled_create_block_mask(mask_mod, bsz, head, M, N, device = dev)
             _BLOCK_MASK_CACHE[key] = block_mask
         if capturing:
-            # Replay the mask an earlier capture pinned for this key, if any, not this build.
-            block_mask = _CAPTURED_BLOCK_MASKS.setdefault(key, block_mask)
+            # Replay the mask an earlier capture pinned for this key, if any, not this build; pinned while this graph lives.
+            block_mask = _pin_captured(key, block_mask, dev)
         return block_mask
 
     # An enclosing torch.compile already breaks the graph here (is_inference_mode_enabled is not traceable): run the
