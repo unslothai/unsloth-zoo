@@ -115,7 +115,6 @@ def _linux_bf16_runtime(monkeypatch, flags, machine = "x86_64"):
 @pytest.mark.parametrize("flags, machine", [({"amx_bf16", "avx512_bf16"}, "x86_64"), ({"bf16"}, "aarch64")])
 @pytest.mark.parametrize("stdout, expected", [("UNSLOTH_BF16_FAST=0\n", False), ("UNSLOTH_BF16_FAST=1\n", True)])
 def test_onednn_isa_cap_consults_the_probe(monkeypatch, name, flags, machine, stdout, expected):
-    """A bf16 CPU in a process that caps oneDNN below the bf16 ISA: the flags alone would pick an emulated bf16 lane."""
     runtime = _linux_bf16_runtime(monkeypatch, flags, machine)
     monkeypatch.setenv(name, "AVX2")
     calls = _spoof(monkeypatch, (0, stdout))
@@ -125,7 +124,7 @@ def test_onednn_isa_cap_consults_the_probe(monkeypatch, name, flags, machine, st
     finally:
         runtime.cpu_bf16_supported.cache_clear()
     assert len(calls) == 1
-    assert calls[0][1]["env"][name] == "AVX2"  # the child runs under the same cap
+    assert calls[0][1]["env"][name] == "AVX2"
 
 
 @pytest.mark.parametrize("value", ["", "ALL", "all", "DEFAULT"])
@@ -166,7 +165,6 @@ def test_override_wins_over_onednn_cap(monkeypatch, override, expected):
 
 @pytest.mark.parametrize("cap, expected", [(None, True), ("ALL", True), ("AVX2", False)])
 def test_onednn_cap_keeps_fp16_off_amx_fp16(monkeypatch, cap, expected):
-    """After a capped bf16 probe says slow, fp16 must not take over on the same capped oneDNN."""
     runtime = _linux_bf16_runtime(monkeypatch, {"amx_fp16", "amx_bf16"})
     monkeypatch.delenv("UNSLOTH_CPU_FP16", raising = False)
     if cap is not None:
