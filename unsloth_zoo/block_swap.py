@@ -1565,6 +1565,33 @@ def swapped_weights_resident(module):
                 sw._release(b)
 
 
+@contextmanager
+def deferred_swapped_state_dict():
+    """`state_dict()` inside this scope hands out a meta stand-in for each weight of a disk-backed or compressed
+    block instead of reading the whole block back to the host. Yields `resolve(value)`: None when `value` is no
+    stand-in, else the weight read from its resident block (enter `swapped_weights_resident` on its layer first;
+    the value views the reused slot, so copy it before the next layer is fetched). For an export that fetches
+    every layer anyway: the eager read would be a second read of each such block, every copy held until the
+    state dict is dropped. Keys, aliases and renamed child keys are the ones a plain `state_dict()` gives."""
+    prev = getattr(_ADAPTER_SAVE, "deferred", None)
+    refs = _ADAPTER_SAVE.deferred = {}
+    try:
+        yield functools.partial(_resolve_deferred, refs)
+    finally:
+        _ADAPTER_SAVE.deferred = prev
+
+
+def _resolve_deferred(refs, value):
+    ref = refs.get(id(value))
+    if ref is None or ref[0] is not value:
+        return None
+    _, b, p, packed = ref
+    if not b.resident:
+        raise RuntimeError("Unsloth: a deferred swapped weight was read outside its layer's resident scope.")
+    with _no_inference_mode():
+        return _packed_value(p, p.data) if packed else p.data
+
+
 def remove_block_swaps(model):
     found = {id(sw): sw for sw, _ in _swapped_blocks_of(model.parameters())}
     for sw in found.values():
@@ -3258,11 +3285,16 @@ class BlockSwap:
             host = None if (b.compressed() or b.disk is not None) else b.host
             if host is not None and getattr(b, "ram_copy", None) is not None:
                 host = b.ram_copy[1]
-            use_placeholders = left is not None and host is None
+            deferred = getattr(_ADAPTER_SAVE, "deferred", None) if left is None else None
+            use_placeholders = (left is not None or deferred is not None) and host is None
             own, renamed = {}, []
 
             def host_value(p, idx, packed):
                 nonlocal host
+                if use_placeholders and deferred is not None:
+                    stand_in = torch.empty(b.sig[idx][0], dtype = p.dtype, device = "meta")
+                    deferred[id(stand_in)] = (stand_in, b, p, packed)
+                    return stand_in
                 if use_placeholders:
                     left.add(id(b.empties[idx]))
                     return b.empties[idx]
@@ -3290,7 +3322,7 @@ class BlockSwap:
             # A child's own state_dict hook ran first and saved p's data under another key (DeepSeek-V4.1's packed
             # experts write `<prefix>gate_up_blocks`): that value is the evicted placeholder or a reused slot view.
             for key, v in list(state_dict.items()):
-                if not key.startswith(prefix) or not isinstance(v, torch.Tensor):
+                if not key.startswith(prefix) or not isinstance(v, torch.Tensor) or v.is_meta:
                     continue
                 for data, p, idx in renamed:
                     if v.is_set_to(data):
