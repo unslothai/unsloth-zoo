@@ -143,7 +143,6 @@ def test_installed_trl_fused_head_runs_on_cpu(monkeypatch):
 
 
 class _KernelVocab(torch.autograd.Function):
-    """The newer TRL kernel: a trailing vocab_size (None for ordinary heads) after score_ids."""
     seen = []
 
     @staticmethod
@@ -186,7 +185,6 @@ def test_vocab_size_bound_on_cpu_stays_on_the_torch_path(monkeypatch, as_kwarg):
     out = dispatch.apply(*args, vocab_size = 30) if as_kwarg else dispatch.apply(*args, 30)
     assert len(out) == 6 and _KernelVocab.seen == []
     torch.testing.assert_close(out[0], _sliced_oracle(hidden, weight, None, targets, 30), rtol = 1e-5, atol = 1e-5)
-    # An id set still needs TRL's kernel, which then takes the bound too.
     dispatch.apply(*args[:9], torch.zeros(6, 2, dtype = torch.long), None, 30)
     assert _KernelVocab.seen == [30]
 
@@ -241,7 +239,7 @@ def test_trl_fused_head_with_vocab_size_on_cpu(monkeypatch, unpadded):
     trl_utils.add_fused_lm_head(model, outputs = ("log_probs",))
     out = model(input_ids = ids, labels = ids, fused_lm_head = True)
     torch.testing.assert_close(out.log_probs, want, rtol = 1e-5, atol = 1e-5)
-    assert torch_calls  # padded or not, the zoo torch path serves CPU
+    assert torch_calls
 
 
 @pytest.mark.parametrize("outputs", [("log_probs",), ("log_probs", "entropy", "mean_logits", "is_top1")])

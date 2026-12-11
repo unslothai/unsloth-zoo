@@ -625,7 +625,7 @@ def cpu_chunked_log_probs(hidden, weight, bias, targets, temperature, chunk_size
 
 _TRL_LOGPROB_ARGS = ("hidden", "weight", "bias", "targets", "temperature", "chunk_size",
                      "final_logit_softcapping", "logit_scale", "outputs")
-# Appended args -> extra outputs (TRL 1.17; vocab_size, the scored rows of a padded head, adds none).
+# Appended args -> extra outputs (TRL 1.17); vocab_size adds none.
 _TRL_LOGPROB_EXTRA_ARGS = {"support_ids": 0, "score_ids": 1, "vocab_size": 0}
 
 
@@ -670,8 +670,7 @@ def _score_labelled_rows_only(trl_utils):
 def patch_trl_fused_lm_head():
     """TRL 1.x SFTTrainer always computes loss through a fused LM head whose Triton kernel is None without Triton, so
     CPU training and evaluate() fail; keep it on CUDA/XPU, route other devices to cpu_chunked_log_probs. Idempotent.
-    TRL 1.17 unpacks six outputs, so the torch path pads; id-set calls or an unknown contract stay on TRL's kernel,
-    a vocab_size bound is applied on the torch path by slicing the head."""
+    """
     try:
         from trl.trainer import utils as trl_utils
     except Exception:
@@ -703,7 +702,6 @@ def patch_trl_fused_lm_head():
             call_kwargs = {k: v for k, v in kwargs.items() if k in _TRL_LOGPROB_ARGS}
             vocab_size = bound.get("vocab_size")
             if vocab_size is not None:
-                # A padded head: score only the first vocab_size rows, as TRL's kernel does (exact, gradient included).
                 weight, bias = bound["weight"], bound.get("bias")
                 bound_args = {"weight": weight[:vocab_size], "bias": bias[:vocab_size] if bias is not None else None}
                 call_args = tuple(bound_args.get(name, value) for name, value in zip(bind_names, call_args))
