@@ -2319,7 +2319,15 @@ def extract_gdn_layers(gdn_module, prefix, state_dict, quant_state_dict, get_sta
             layer = getattr(gdn, name)
             layer = getattr(layer, "base_layer", layer)
             raw_weight = layer.weight
-            store(f"{prefix}.{name}.weight", _unwrap(raw_weight))
+            weight = _unwrap(raw_weight)
+            scale = getattr(layer, "weight_scale", None)
+            if (
+                weight.dtype == torch.float8_e4m3fn and scale is not None and scale.ndim == 2 and scale.shape[1] == 1
+                and not isinstance(getattr(layer, "weight_block_size", None), (list, tuple))
+            ):
+                # Row FP8: vLLM keeps the weight as (in, out); HF wants (out, in), as get_state_dict hands it over.
+                weight = weight.T
+            store(f"{prefix}.{name}.weight", weight)
             qs = getattr(raw_weight, "bnb_quant_state", None)
             if isinstance(qs, dict):
                 if len(qs) != 1:
