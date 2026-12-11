@@ -943,7 +943,6 @@ class _Block:
         self.auto_region = None
         self.disk_ready, self.disk_futs, self.stage, self.tier = {}, None, None, None
         self.fences = None
-        # (host_buf, host) in host RAM while promote_host_to_vram serves this layer from a card copy.
         self.ram_copy = None
         if any(r is not None for r in refs):
             # The load-time spill keeps small 1-D weights (norms, biases) in host RAM; they join the region here,
@@ -2456,8 +2455,7 @@ class BlockSwap:
             need = src.numel() * src.element_size()
             if need > left.get(d, 0):
                 continue
-            # Allocated, copied and viewed outside inference mode: a promotion under inference_mode (generate, Studio)
-            # must not leave inference tensors that a later load_state_dict or weight rebind writes in place.
+            # Outside inference mode: inference tensors would fail a later in-place load_state_dict write.
             try:
                 with _no_inference_mode():
                     region = torch.empty(need, dtype = torch.uint8, device = d)
@@ -2466,7 +2464,7 @@ class BlockSwap:
                              .view(dt).view(shape) for shape, dt, _, off in b.sig]
             except torch.cuda.OutOfMemoryError:
                 break
-            # The host copy stays (its arena is shared with other layers): checkpoint reads and demote use it.
+            # Host copy stays: its arena is shared, and checkpoints and demote read it.
             b.ram_copy = (b.host_buf, b.host)
             b.host_buf = {key: region}
             b.host = views
@@ -2486,8 +2484,6 @@ class BlockSwap:
         return moved, nbytes
 
     def demote_host_promotions(self):
-        """Undo promote_host_to_vram: every promoted layer streams from its host RAM copy again and its card copy is
-        freed. Returns (layers, bytes)."""
         promoted = self.__dict__.pop("_host_promoted", None)
         if not promoted:
             return 0, 0
@@ -2765,7 +2761,7 @@ class BlockSwap:
                     event.synchronize()
                 b.host[k].copy_(cur.data)
                 if b.ram_copy is not None:
-                    # A promoted layer's host RAM copy is what demote_host_promotions serves again.
+                    # demote_host_promotions serves this RAM copy again, so keep it current.
                     b.ram_copy[1][k].copy_(cur.data)
                 if b.resident and b.slot is not None:
                     old.data.copy_(cur.data)
@@ -3255,7 +3251,6 @@ class BlockSwap:
             left = getattr(_ADAPTER_SAVE, "left", None)
             host = None if (b.compressed() or b.disk is not None) else b.host
             if host is not None and getattr(b, "ram_copy", None) is not None:
-                # A promoted host layer: its host RAM copy holds the same bytes, read without a device readback.
                 host = b.ram_copy[1]
             use_placeholders = left is not None and host is None
             own, renamed = {}, []
@@ -3528,7 +3523,6 @@ class BlockSwap:
         return sum(b.nbytes() for b in self.blocks)
 
     def ram_bytes(self):
-        # A promoted host layer keeps its host RAM copy.
         return sum(b.nbytes() for b in self.blocks if getattr(b, "disk", None) is None
                    and (not b.in_vram() or getattr(b, "ram_copy", None) is not None))
 

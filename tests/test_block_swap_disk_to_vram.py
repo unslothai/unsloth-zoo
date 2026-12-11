@@ -93,7 +93,7 @@ class _NoSwap:
 
 def _train(layers, sw, steps = 3, ga = 2, reentrant = False, seed = 1):
     g = torch.Generator(device = "cuda").manual_seed(seed)
-    # A swapped first layer may be evicted between calls (its norm is then a 0-element placeholder).
+    # Not layers[0]: evicted layers hold a 0-element norm placeholder.
     w = max(layer.norm.numel() for layer in layers)
     xs = [torch.randn(4, 32, w, device = "cuda", generator = g, dtype = torch.bfloat16) for _ in range(steps * ga + 1)]
     params = [p for n, p in layers.named_parameters() if "lora_" in n]
@@ -338,7 +338,6 @@ def test_spare_vram_takes_host_ram_layers_bitwise(monkeypatch, reentrant):
     ram_before = sw.ram_bytes()
     moved, nbytes = sw.promote_host_to_vram({"cuda": 4 * per + per // 2})
     assert (moved, nbytes) == (4, 4 * per)
-    # The host RAM copies stay (their arena is shared), so host RAM accounting does not drop.
     assert sum(b.in_vram() for b in sw.blocks) == 4 and sw.ram_bytes() == ram_before
     st = sw.stats()
     assert st["host_vram_promoted"] == 4 and st["host_vram_promoted_bytes"] == 4 * per and st["disk_vram_promoted"] == 0
@@ -440,8 +439,6 @@ def test_reversible_disk_promotion_refuses_a_rebound_weight(monkeypatch):
 
 @_gpu
 def test_host_promotion_under_inference_mode_then_load_state_dict(monkeypatch):
-    """A promotion run under inference_mode (generate, Studio) leaves normal tensors: a later load_state_dict and a
-    rebound weight update them in place, and training then matches the same weights without any swap."""
     base = _stack()
     layers, sw = _ram_swap(base, monkeypatch)
     with torch.inference_mode():
@@ -457,7 +454,6 @@ def test_host_promotion_under_inference_mode_then_load_state_dict(monkeypatch):
     ref, _ = _train(copy.deepcopy(new), _NoSwap())
     got, _ = _train(layers, sw)
     _equal(ref, got)
-    # Demoting serves the host RAM copies again, which took the loaded values too.
     assert sw.demote_host_promotions()[0] == 11 and not any(b.in_vram() for b in sw.blocks)
     sd = layers.state_dict()
     for k, v in frozen.items():
@@ -505,8 +501,6 @@ def test_demote_host_promotions_frees_the_card_copies_bitwise(monkeypatch):
 
 @_gpu
 def test_remove_oom_on_a_promoted_host_layer_serves_its_host_ram_copy(monkeypatch):
-    """remove() without room for a second raw copy of a promoted layer falls back to the host RAM copy it kept,
-    allocating no new host copy, and the weights come back bitwise."""
     base = _stack()
     want = _frozen(base)
     layers, sw = _ram_swap(base, monkeypatch)
