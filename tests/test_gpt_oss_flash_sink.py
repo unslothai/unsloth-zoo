@@ -1236,10 +1236,11 @@ def test_mask_built_inside_a_real_capture_is_not_read_before_replay():
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason = "needs 2 GPUs")
 @pytest.mark.parametrize("layout", ["contiguous", "strided"])
 @pytest.mark.parametrize("source_stream", ["default", "side"])
-@pytest.mark.parametrize("training", [True, False])
-def test_peer_mask_capture_on_a_real_second_gpu(layout, source_stream, training):
+def test_peer_mask_capture_on_a_real_second_gpu(layout, source_stream):
     # Regression: a source GPU on its legacy default stream once broke the capture (cudaErrorStreamCaptureImplicit).
-    # Without peer access, or with a strided mask, the capture refuses the mask with the fix instead.
+    # Without peer access, or with a strided mask, the capture refuses the mask with the fix instead. Training branch
+    # only: a generation prefill cannot be captured at all (FlexAttentionCache copies its offset from the host).
+    training = True
     if not _flex_ok():
         pytest.skip("needs FlexAttention")
     import contextlib, types
