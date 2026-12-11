@@ -860,6 +860,12 @@ def _own_storage(t):
         return t
 
 
+def _copy_keeping_mode(dst, src):
+    """dst.copy_(src) under dst's own inference mode: a host copy made under inference_mode stays writable."""
+    with torch.inference_mode(dst.is_inference()):
+        dst.copy_(src)
+
+
 def _restore_raw_weights(b):
     """Each of block b's weights back in its own storage on its card from the raw copy: all copies first, then
     rebind, so an OOM midway leaves every weight as it was."""
@@ -898,7 +904,7 @@ class _Block:
                  "pending", "layout", "sizes", "src", "empties", "host_buf", "home",
                  "t_copy", "copy_open", "copy_pending", "marks", "mark_open", "codec", "decoders",
                  "disk", "disk_store", "disk_runs", "disk_state", "disk_ready", "disk_futs", "stage", "tier",
-                 "fences", "auto_region", "pkey", "where")
+                 "fences", "auto_region", "pkey", "where", "ram_copy")
 
     def __init__(self, layer, streams, device, shared = ()):
         self.params, self.host, self.devices = [], [], []
@@ -943,6 +949,7 @@ class _Block:
         self.auto_region = None
         self.disk_ready, self.disk_futs, self.stage, self.tier = {}, None, None, None
         self.fences = None
+        self.ram_copy = None
         if any(r is not None for r in refs):
             # The load-time spill keeps small 1-D weights (norms, biases) in host RAM; they join the region here,
             # in whatever dtype they have now. Anything else missing a ref is a layer only partly spilled.
@@ -2454,28 +2461,57 @@ class BlockSwap:
             need = src.numel() * src.element_size()
             if need > left.get(d, 0):
                 continue
+            # Outside inference mode: inference tensors would fail a later in-place load_state_dict write.
             try:
                 with _no_inference_mode():
                     region = torch.empty(need, dtype = torch.uint8, device = d)
+                    region.copy_(src.view(torch.uint8).reshape(-1))
+                    views = [region[off:off + torch.Size(shape).numel() * torch.empty(0, dtype = dt).element_size()]
+                             .view(dt).view(shape) for shape, dt, _, off in b.sig]
             except torch.cuda.OutOfMemoryError:
                 break
-            with torch.no_grad():
-                region.copy_(src.view(torch.uint8).reshape(-1))
+            # Host copy stays: its arena is shared, and checkpoints and demote read it.
+            b.ram_copy = (b.host_buf, b.host)
             b.host_buf = {key: region}
-            b.host = [region[off:off + torch.Size(shape).numel() * torch.empty(0, dtype = dt).element_size()]
-                      .view(dt).view(shape) for shape, dt, _, off in b.sig]
+            b.host = views
+            self.__dict__.setdefault("_host_promoted", []).append(k)
             if isinstance(self._to_spill, set):
                 self._to_spill.discard(k)
             left[d] -= need
             moved += 1
             nbytes += need
         if moved:
-            self._vram_promoted = getattr(self, "_vram_promoted", 0) + moved
-            self._vram_promoted_bytes = getattr(self, "_vram_promoted_bytes", 0) + nbytes
+            self._host_vram_promoted = getattr(self, "_host_vram_promoted", 0) + moved
+            self._host_vram_promoted_bytes = getattr(self, "_host_vram_promoted_bytes", 0) + nbytes
             still = sum(1 for b in self.blocks if getattr(b, "disk", None) is None and not b.in_vram())
             print(f"Unsloth: offload_layers copied {moved} host RAM layers ({nbytes / 2**30:.2f} GiB) into GPU memory "
                   f"the training step does not need, so they no longer cross PCIe ({still} still stream from host "
                   "RAM). UNSLOTH_OFFLOAD_HOST_TO_VRAM=0 turns this off.")
+        return moved, nbytes
+
+    def demote_host_promotions(self):
+        promoted = self.__dict__.pop("_host_promoted", None)
+        if not promoted:
+            return 0, 0
+        # Queued fetches may still read the card copies.
+        for dev in self.streams:
+            try:
+                torch.cuda.synchronize(dev)
+            except Exception:
+                pass
+        moved = nbytes = 0
+        for k in promoted:
+            if k >= len(self.blocks):
+                continue
+            b = self.blocks[k]
+            if b.ram_copy is None:
+                continue
+            nbytes += sum(t.numel() * t.element_size() for t in b.host_buf.values())
+            b.host_buf, b.host = b.ram_copy
+            b.ram_copy = None
+            moved += 1
+        self._host_vram_promoted = max(0, getattr(self, "_host_vram_promoted", 0) - moved)
+        self._host_vram_promoted_bytes = max(0, getattr(self, "_host_vram_promoted_bytes", 0) - nbytes)
         return moved, nbytes
 
     def _decodes_here(self, b):
@@ -2730,6 +2766,9 @@ class BlockSwap:
                 for event in (getattr(b, "events", None) or {}).values():
                     event.synchronize()
                 b.host[k].copy_(cur.data)
+                if b.ram_copy is not None:
+                    # demote_host_promotions serves this RAM copy again, so keep it current.
+                    _copy_keeping_mode(b.ram_copy[1][k], cur.data)
                 if b.resident and b.slot is not None:
                     old.data.copy_(cur.data)
                     cur.data = old.data
@@ -3217,6 +3256,8 @@ class BlockSwap:
             b = self.blocks[i]
             left = getattr(_ADAPTER_SAVE, "left", None)
             host = None if (b.compressed() or b.disk is not None) else b.host
+            if host is not None and getattr(b, "ram_copy", None) is not None:
+                host = b.ram_copy[1]
             use_placeholders = left is not None and host is None
             own, renamed = {}, []
 
@@ -3291,6 +3332,8 @@ class BlockSwap:
                         for event in (getattr(b, "events", None) or {}).values():
                             event.synchronize()
                         host[idx].copy_(value)
+                        if getattr(b, "ram_copy", None) is not None:
+                            _copy_keeping_mode(b.ram_copy[1][idx], value)
                         if b.resident and p.numel() == shape.numel():
                             p.data.copy_(value)
                 else:
@@ -3435,8 +3478,12 @@ class BlockSwap:
                         if oom:
                             # A region the codec refused stays raw on its card, and a second raw copy beside it
                             # may not fit: the region moves to the host and its VRAM goes back before the uploads.
-                            b.host = [h.cpu() for h in b.host]
-                            b.host_buf = {}
+                            if getattr(b, "ram_copy", None) is not None:
+                                b.host_buf, b.host = b.ram_copy
+                                b.ram_copy = None
+                            else:
+                                b.host = [h.cpu() for h in b.host]
+                                b.host_buf = {}
                             torch.cuda.empty_cache()
                             _restore_raw_weights(b)
                     b.resident = True
@@ -3482,7 +3529,8 @@ class BlockSwap:
         return sum(b.nbytes() for b in self.blocks)
 
     def ram_bytes(self):
-        return sum(b.nbytes() for b in self.blocks if getattr(b, "disk", None) is None and not b.in_vram())
+        return sum(b.nbytes() for b in self.blocks if getattr(b, "disk", None) is None
+                   and (not b.in_vram() or getattr(b, "ram_copy", None) is not None))
 
     def vram_codec_stats(self):
         """The compressed VRAM tier: layers kept encoded on their card, stored vs raw bytes, decoded fetches."""
@@ -3936,7 +3984,9 @@ class BlockSwap:
                "disk_promoted": getattr(self, "_promoted", 0),
                # Disk layers moved into spare card memory after the adapters were attached.
                "disk_vram_promoted": getattr(self, "_vram_promoted", 0),
-               "disk_vram_promoted_bytes": getattr(self, "_vram_promoted_bytes", 0)}
+               "disk_vram_promoted_bytes": getattr(self, "_vram_promoted_bytes", 0),
+               "host_vram_promoted": getattr(self, "_host_vram_promoted", 0),
+               "host_vram_promoted_bytes": getattr(self, "_host_vram_promoted_bytes", 0)}
         now = tier.stats() if tier is not None else {}
         seen = getattr(self, "_disk_seen", None) or {}
         for k in ("disk_reads", "disk_staged_reads", "disk_read_bytes", "disk_read_ms", "disk_wait_ms"):
