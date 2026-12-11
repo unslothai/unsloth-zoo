@@ -7744,6 +7744,12 @@ def _build_reversed_key_index(safetensor_keys):
     return index, keys
 pass
 
+def _is_key_prefix(prefix, k):
+    """A prefix ends a path component ("pre_classifier" is not "classifier" under "pre_"), except that
+    "model.*" keys also rename onto "language_model.*"."""
+    return prefix.endswith(".") or k.startswith("model.")
+pass
+
 def _indexed_prefix_candidates(index, keys, k):
     """Same list, in the same order, as the linear scan in `_infer_prefix_and_remap`."""
     import bisect
@@ -7755,7 +7761,7 @@ def _indexed_prefix_candidates(index, keys, k):
             end += 1
         for position in sorted(position for _, position in index[start:end]):
             prefix = keys[position][: -len(suffix)]
-            if prefix:
+            if prefix and _is_key_prefix(prefix, k):
                 candidates.append(prefix)
     return list(dict.fromkeys(candidates))
 pass
@@ -7807,6 +7813,7 @@ def _infer_prefix_and_remap(lora_weights, safetensor_keys):
                 for suffix in (k + ".weight", k + ".linear.weight")
                 for sf_key in safetensor_keys
                 if sf_key.endswith(suffix) and sf_key[: -len(suffix)]
+                and _is_key_prefix(sf_key[: -len(suffix)], k)
             ))
         if len(candidates) == 1:
             remapped[candidates[0] + k] = v
