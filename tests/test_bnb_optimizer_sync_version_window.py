@@ -40,7 +40,7 @@ def _known_shape():
 
 def test_installed_step_shape_is_known_in_window():
     if not S._bnb_version_in_window():
-        pytest.skip(f"bitsandbytes {bnb.__version__} outside the patch window")
+        pytest.skip(reason = f"bitsandbytes {bnb.__version__} is outside the patch window, so the step stays unpatched")
     assert _known_shape(), bnb.__version__
 
 
@@ -53,9 +53,9 @@ def test_installed_step_shape_is_known_in_window():
 ])
 def test_version_window(version, engaged, monkeypatch):
     if not hasattr(torch._C, "_cuda_getCurrentRawStream"):
-        pytest.skip("this torch has no _cuda_getCurrentRawStream")
+        pytest.skip(reason = "this torch build has no _cuda_getCurrentRawStream, so the patch never engages")
     if not _known_shape():
-        pytest.skip(f"installed bitsandbytes {bnb.__version__} has another step shape")
+        pytest.skip(reason = f"installed bitsandbytes {bnb.__version__} has another step shape, so the window cannot be exercised")
     import importlib.metadata
     import bitsandbytes.optim.optimizer as m
     monkeypatch.setattr(m.Optimizer8bit, "step", _original_step())  # restored after the test
