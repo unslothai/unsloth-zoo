@@ -3217,7 +3217,7 @@ def test_terminal_vlm_batch_skips_discarded_forward_and_preserves_multistep_rows
     gen.apc = object()  # BatchGenerator keeps its prefix cache manager as `apc`
     assert not _is_terminal_vlm_batch(gen, b)
     gen.apc = None
-    pinned = Version("0.7.12") <= Version(mlx_vlm.__version__) <= Version("0.8.3")
+    pinned = Version("0.7.12") <= Version(mlx_vlm.__version__) <= Version("0.8.4")
     _, r2 = _next_vlm_batch(gen)
     assert lm.call_count == (1 if pinned else 2) and len(r2) == 1 and r2[0].finish_reason == "length" and len(b) == 0
     assert "_step" not in b.__dict__ and "filter" not in b.__dict__

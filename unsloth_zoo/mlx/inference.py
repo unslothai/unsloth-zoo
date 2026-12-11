@@ -15785,7 +15785,8 @@ _WIDE_ATTENTION_LOCK = RLock()
 _WIDE_ATTENTION_VERDICTS = {}
 _WIDE_ATTENTION_CONTRACT = {
     "mlx_lm.models.base": {"scaled_dot_product_attention": "9b23a7140848b172"},
-    "mlx_vlm.models.base": {"scaled_dot_product_attention": ("9b23a7140848b172", "2bc5644af48b66c9")},
+    "mlx_vlm.models.base": {"scaled_dot_product_attention": ("9b23a7140848b172", "2bc5644af48b66c9",
+                                                             "e60b7b1fe5f73af8")},
 }
 
 

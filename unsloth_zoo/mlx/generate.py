@@ -561,7 +561,8 @@ def vlm_batch_adds_special_tokens(model, processor) -> bool:
     <bos> itself, so this is False; when True, a caller whose prompt opens with BOS strips it."""
     model_type = getattr(getattr(model, "config", None), "model_type", None)
     if model_type in ("gemma3", "gemma3n", "gemma4", "gemma4_unified"):
-        return getattr(processor, "chat_template", None) is None
+        tokenizer = getattr(processor, "tokenizer", None)
+        return (getattr(processor, "chat_template", None) or getattr(tokenizer, "chat_template", None)) is None
     return True
 
 

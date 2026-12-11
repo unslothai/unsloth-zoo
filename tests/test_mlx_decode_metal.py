@@ -916,6 +916,14 @@ def test_wide_decode_attention_keeps_unsupported_calls_native(monkeypatch):
     assert decode._wide_head_decode_attention(q, k, v, 1.0, None) is None
 
 
+def test_the_wide_decode_route_accepts_each_installed_runtimes_attention():
+    for path in decode._WIDE_ATTENTION_CONTRACT:
+        base = pytest.importorskip(path)
+        accepted = decode._WIDE_ATTENTION_CONTRACT[path]["scaled_dot_product_attention"]
+        accepted = (accepted,) if isinstance(accepted, str) else accepted
+        assert decode._ast_fingerprint(base.scaled_dot_product_attention) in accepted, path
+
+
 @wide_decode_only
 def test_wide_decode_attention_remembers_mismatch_and_defers_transformed_checks(monkeypatch):
     monkeypatch.setattr(decode, "_WIDE_ATTENTION_VERDICTS", {})
