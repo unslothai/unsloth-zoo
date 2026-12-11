@@ -389,6 +389,33 @@ def test_token_ids_only_rows_skip_text_and_host_reads_and_keep_logprobs_on_devic
     with pytest.raises(ValueError, match="token_ids_only"): GenerationDefaults(token_ids_only=True, stop_strings=("x",))  # noqa: E701
 
 
+def test_metal_limit_snapshots_leave_a_held_wired_limit_alone(monkeypatch):
+    import mlx.core as mx
+    from unsloth_zoo.mlx import generate as generate_module
+
+    limits, sets = {"memory": 7, "cache": 5, "wired": 3}, []
+
+    def setter(name):
+        def set_limit(value):
+            sets.append((name, value))
+            previous, limits[name] = limits[name], value
+            return previous
+        return set_limit
+
+    monkeypatch.setattr(mx.metal, "is_available", lambda: True)
+    monkeypatch.setattr(generate_module, "_METAL_LIMIT_PROBES", {})
+    for name in limits:
+        monkeypatch.setattr(mx, f"set_{name}_limit", setter(name))
+    assert generate_module._snapshot_metal_limits() == {"memory": 7, "cache": 5, "wired": 3}
+    sets.clear()
+    limits["cache"] = 6   # changed by someone else in between: still read, then put back
+    assert generate_module._snapshot_metal_limits() == {"memory": 7, "cache": 6, "wired": 3}
+    assert sets == [("memory", 7), ("cache", 5), ("cache", 6), ("wired", 3)] and limits["cache"] == 6
+    sets.clear()
+    generate_module._snapshot_metal_limits()   # the changed value is the next probe
+    assert sets == [("memory", 7), ("cache", 6), ("wired", 3)]
+
+
 def test_generation_mode_releases_lock_when_limit_restore_raises(monkeypatch):
     model = types.SimpleNamespace(training=True)
     model.named_modules = lambda: [("", model)]

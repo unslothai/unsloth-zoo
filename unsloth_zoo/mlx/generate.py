@@ -1299,6 +1299,9 @@ def _restore_training_flags(states: Sequence[tuple[Any, bool]]):
         raise first_error
 
 
+_METAL_LIMIT_PROBES: dict[str, int] = {}
+
+
 def _snapshot_metal_limits() -> dict[str, int]:
     """Read process-global Metal limits through their return-previous setters."""
 
@@ -1310,9 +1313,13 @@ def _snapshot_metal_limits() -> dict[str, int]:
     try:
         for name in ("memory", "cache", "wired"):
             setter = getattr(mx, f"set_{name}_limit")
-            previous = setter(0)
-            snapshot[name] = int(previous)
-            setter(previous)
+            # Probed with the value read last time, which is a no-op while it holds: probing a held wired limit with 0
+            # would unwire the model and wire it again.
+            probe = _METAL_LIMIT_PROBES.get(name, 0)
+            previous = setter(probe)
+            snapshot[name] = _METAL_LIMIT_PROBES[name] = int(previous)
+            if previous != probe:
+                setter(previous)
     except BaseException:
         _restore_metal_limits(snapshot)
         raise
