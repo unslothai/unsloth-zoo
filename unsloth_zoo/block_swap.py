@@ -2517,15 +2517,13 @@ class BlockSwap:
         return moved, nbytes
 
     def demote_host_promotions(self):
-        promoted = self.__dict__.pop("_host_promoted", None)
-        if not promoted:
+        if not self.__dict__.get("_host_promoted"):
             return 0, 0
-        # Queued fetches may still read the card copies.
+        # Queued fetches may still read the card copies: a failed drain raises and keeps every promotion.
         for dev in self.streams:
-            try:
+            if torch.device(dev).type == "cuda":
                 torch.cuda.synchronize(dev)
-            except Exception:
-                pass
+        promoted = self.__dict__.pop("_host_promoted")
         moved = nbytes = 0
         for k in promoted:
             if k >= len(self.blocks):
@@ -3363,11 +3361,12 @@ class BlockSwap:
                         # No fetch may still be reading the host copy, nor writing the slot.
                         for event in (getattr(b, "events", None) or {}).values():
                             event.synchronize()
-                        host[idx].copy_(value)
+                        # A swap installed under inference_mode holds inference host copies.
+                        _copy_keeping_mode(host[idx], value)
                         if getattr(b, "ram_copy", None) is not None:
                             _copy_keeping_mode(b.ram_copy[1][idx], value)
                         if b.resident and p.numel() == shape.numel():
-                            p.data.copy_(value)
+                            _copy_keeping_mode(p.data, value)
                 else:
                     if stored is None:
                         stored = b.host_views()
