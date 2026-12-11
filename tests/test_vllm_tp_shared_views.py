@@ -459,3 +459,75 @@ def test_tp_equal_inputs_ignore_tensor_bearing_lora_requests(tmp_path):
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
     for i in range(2):
         assert json.load(open(tmp_path / f"r{i}.json")) == {"same": True, "differ": False}
+
+
+_SCHEDULER_WORKER = """
+    import json, os, sys, types
+    import torch.distributed as dist
+    import unsloth_zoo.vllm_utils as vu
+    gib = 1024 ** 3
+    rank, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
+    info = (rank, int(os.environ["LOCAL_RANK"]), world)
+    # 16 GiB cards; rank 1 has 8 GiB free, every other rank 14 GiB. TP2 engines: (0, 1) and (2, 3).
+    free = 8 * gib if rank == 1 else 14 * gib
+    vu.get_mem_info = lambda: (free, 16 * gib)
+    config = types.SimpleNamespace(
+        vocab_size = 32000, hidden_size = 4096, max_position_embeddings = 32768, num_hidden_layers = 32,
+        intermediate_size = 11008, num_attention_heads = 32, num_key_value_heads = 8, tie_word_embeddings = False,
+    )
+    tokens, seqs, _, left_gb = vu.approximate_vllm_memory_usage(
+        config, max_seq_length = 2048, gpu_memory_utilization = 0.9, account_for_gradients = False,
+        weight_bytes = 6 * gib, tensor_parallel_size = 2,
+    )
+
+    def plan(tokens, seqs, left_gb):
+        return [vu._fit_max_seq_length_to_kv_cache(2048, tokens), seqs, *vu._vllm_scheduler_table(left_gb)]
+
+    local = plan(tokens, seqs, left_gb)
+    explicit = (2048, 256, -1)
+    a_tokens, a_seqs, a_left = vu._vllm_tp_engine_min(
+        info, 2, (tokens, seqs, int(left_gb * gib)), explicit = explicit)
+    agreed = plan(a_tokens, a_seqs, a_left / gib)
+    try:
+        vu._vllm_tp_engine_min(info, 2, (1,), explicit = (2048, 64 if rank == 1 else 256, -1))
+        mismatch = None
+    except ValueError as error:
+        mismatch = str(error)
+    json.dump({"local": local, "agreed": agreed, "mismatch": mismatch},
+              open(os.path.join(sys.argv[1], "r%d.json" % rank), "w"))
+    dist.destroy_process_group()
+"""
+
+
+def test_tp_engine_ranks_agree_on_the_scheduler_plan(tmp_path):
+    """Each TP engine plans from its tightest rank; another engine in the same torchrun keeps its own plan."""
+    r = _torchrun(tmp_path, _SCHEDULER_WORKER, nproc = 4)
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+    out = [json.load(open(tmp_path / f"r{i}.json")) for i in range(4)]
+    # Without agreement the two ranks of engine (0, 1) plan different schedulers.
+    assert out[0]["local"] != out[1]["local"]
+    # Engine (0, 1) takes rank 1's plan on both ranks; engine (2, 3) is untouched by rank 1.
+    assert out[0]["agreed"] == out[1]["agreed"] == out[1]["local"]
+    assert out[2]["agreed"] == out[3]["agreed"] == out[2]["local"] == out[0]["local"]
+    # Explicit limits are compared, never reduced: only engine (0, 1) disagrees, on both of its ranks.
+    assert out[0]["mismatch"] and out[1]["mismatch"] and "max_num_seqs" in out[0]["mismatch"]
+    assert out[2]["mismatch"] is None and out[3]["mismatch"] is None
+
+
+def test_tp_engine_min_needs_no_collective_off_tp(monkeypatch):
+    def boom(*args, **kwargs):
+        raise AssertionError("collective on a single-engine path")
+
+    monkeypatch.setattr(vu, "_all_gather_ints", boom)
+    monkeypatch.setattr(vu, "_init_torchrun_process_group", boom)
+    assert vu._vllm_tp_engine_min(None, 2, (4096, 32), explicit = (1, 2)) == [4096, 32]
+    assert vu._vllm_tp_engine_min((0, 0, 2), 1, (4096, 32)) == [4096, 32]
+    assert vu._vllm_tp_engine_min((0, 0, 2), None, (4096, 32)) == [4096, 32]
+
+
+def test_load_vllm_agrees_before_clamp_and_on_retry():
+    import inspect
+    src = inspect.getsource(vu.load_vllm)
+    first = src.index("_vllm_tp_engine_min(")
+    assert first < src.index("_fit_max_seq_length_to_kv_cache(") < src.index("_vllm_scheduler_table(")
+    assert src.index("_vllm_tp_engine_min(", first + 1) > src.index("_external_launcher_retry_agreed(")
