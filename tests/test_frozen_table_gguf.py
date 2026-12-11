@@ -292,7 +292,6 @@ def test_f8_e4m3_engram_blocks_decode_with_their_scale(tmp_path, mode):
     blocked = torch.cat([scales, codes.view(rows, cols // 32, 32)], -1).view(rows, cols // 32 * 33)
     plain = torch.randint(0, 0x7E, (rows, cols), generator = g, dtype = torch.uint8)
     path = tmp_path / "f8.gguf"
-    # Plain first: its span ends at the next tensor and must not read as blocks.
     _write_f8_e4m3(path, {"plain.weight": (plain, cols), "per_layer_token_embd.weight": (blocked, cols)})
     want = codes.view(torch.float8_e4m3fn).float() * torch.exp2(scales.float() - 127).repeat_interleave(32, 1).view(rows, cols)
     locs = resolve_gguf_tensor_locations(str(path), ["plain.weight", "per_layer_token_embd.weight"])
