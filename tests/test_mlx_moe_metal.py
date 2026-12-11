@@ -2372,3 +2372,19 @@ def test_short_rows_read_the_gate_up_pack_without_copying_bitwise_as_contiguous(
     short_path(True)
     del switch.up_proj
     assert fast_ops.exact_affine_switch_gate_up(switch, x, indices) is None
+
+
+def test_clearing_the_gate_up_kernel_cache_clears_the_strided_variants():
+    from mlx_vlm.models import fast_ops
+    _skip_unless_gate_up_resolves(vlm_qwen)
+    switch = _model(vlm, dims = (512, 64), quantization = (4, "affine", 64), bias = False)
+    with fused_moe_gate_up(switch):
+        pass
+    builder = fast_ops._affine_switch_gate_up_kernel
+    key = (4, mx.bfloat16, 2, 512, 64, 4, 64)
+    fusion._strided_gate_up_kernel(*key)
+    builder.unsloth_upstream(*key)
+    assert builder.__module__ == fast_ops.__name__   # the loader clears the caches it finds in fast_ops by module
+    builder.cache_clear()
+    assert fusion._strided_gate_up_kernel.cache_info().currsize == 0
+    assert builder.unsloth_upstream.cache_info().currsize == 0

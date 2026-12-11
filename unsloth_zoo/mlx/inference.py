@@ -586,7 +586,14 @@ def _strided_switch_gate_up(upstream, build, bindings):
         kernel = _strided_gate_up_kernel(*key) if _STRIDED_GATE_UP.get() else None
         return build(*key) if kernel is None else kernel
 
+    def cache_clear():  # loader._ensure_exact_verify_sums_promoted clears every fast_ops cache after rewriting the headers
+        build.cache_clear()
+        _strided_gate_up_kernel.cache_clear()
+
     exact_affine_switch_gate_up.unsloth_upstream = upstream
+    _affine_switch_gate_up_kernel.unsloth_upstream = build
+    _affine_switch_gate_up_kernel.cache_clear = cache_clear
+    _affine_switch_gate_up_kernel.__module__ = build.__module__
     return exact_affine_switch_gate_up, _affine_switch_gate_up_kernel
 
 
