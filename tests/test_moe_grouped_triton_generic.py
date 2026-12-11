@@ -671,14 +671,12 @@ def test_compile_ops_bitwise_eager(monkeypatch):
 
 @needs_kernel
 def test_compile_never_recompiles_across_threshold(monkeypatch, request):
-    """Under dynamic shapes the traced gate never guards on M: the op body applies M <= limit * E, one graph."""
     _skip_unless_forcing_engages()
     if not MU._check_torch_grouped_mm_supported():
         pytest.skip("torch._grouped_mm unsupported here")
     from torch._dynamo.testing import CompileCounterWithBackend
     _force_on(monkeypatch, max_rows = 16)     # E = 4: Triton up to 64 rows
-    # Inductor's FX graph cache reloads the guards of an identical graph compiled earlier, for instance by an older
-    # checkout in the same cache directory, whose gate guarded on M: compile this one fresh.
+    # No FX graph cache: an older checkout's identical graph would reload its M guards.
     import torch._inductor.config as inductor_config
     no_cache = inductor_config.patch(fx_graph_cache = False)   # the config's own patch: setattr / delattr breaks it
     no_cache.__enter__()

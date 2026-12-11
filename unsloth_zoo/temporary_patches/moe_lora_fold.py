@@ -114,7 +114,7 @@ def lora_fold_decline_reason(inputs, first, second, source):
     if not mu._triton_grouped_mm_rows_ok(inputs.device, inputs.shape[0], E, K, second.shape[2]):
         return "policy"
     if not compiling and mu._raw_triton_launch_traced():
-        return "traced"   # make_fx / jit.trace / a dispatch mode would record the kernel's output unwritten
+        return "traced"
     if mu._triton_grouped_mm_needs_k_major(inputs.device.index):
         # Fold fwd and dX read both layouts (gfx1151: 2-7x slower on N-major); the separated path picks per GEMM.
         return "layout"
@@ -132,7 +132,6 @@ def lora_fold_decline_reason(inputs, first, second, source):
 def _fold_mm_impl(inputs, weight, offsets, lora_in, lora_w, scale):
     mg = _mg()
     mu = _mu()
-    # Traced, the row cutoff is checked here rather than guarded (see _triton_grouped_mm_rows_ok).
     if mu._triton_grouped_mm_rows_ok_at_run(inputs, *weight.shape):
         if mg.triton_grouped_available(inputs.device):
             return mg.generic_grouped_mm_lora(inputs, weight, offsets, lora_in, lora_w, scale)
@@ -264,10 +263,7 @@ class _GroupedLoraFold(torch.autograd.Function):
 
 
 def _scale_sites(s):
-    """(pre, post): where the backward applies s. The separated path scales dY first; scaling the small operands B and
-    T (rank sized) instead is cheap. |s| <= 1 shrinks them, so it goes before the rank GEMMs, where the unscaled
-    dY @ B^T or T^T @ dY could overflow fp16 although the scaled result is finite; |s| > 1 goes after them, where
-    s * B or s * T could overflow first. Either way a result overflows only where the separated path's does."""
+    """(pre, post): s on the rank operands for |s| <= 1 (unscaled dY @ B^T could overflow), else on the results."""
     return (s, 1.0) if abs(s) <= 1.0 else (1.0, s)
 
 
@@ -292,7 +288,6 @@ def _differentiable_backward(ctx, g, x, t, first, second, weight, offsets, s):
     return gx, ga, gb, None, None, None, None, None
 
 
-# Zero (a disabled adapter) has nothing to fold; a non-finite or extreme scale stays on the separated path.
 _SCALE_MIN, _SCALE_MAX = 2.0 ** -24, 2.0 ** 24
 
 
@@ -303,8 +298,7 @@ def _prepare_lora(inputs, lora):
     if not _SCALE_MIN <= abs(scaling) <= _SCALE_MAX:   # also NaN
         return None
     if inputs.dtype == torch.float16 and abs(scaling) < 1.0:
-        # The fold backward rounds s * B and s * T to fp16 before the rank GEMMs (unscaled, they could overflow), which
-        # can underflow small entries; the separated path scales dY instead.
+        # fp16, |s| < 1: s * B and s * T would underflow small entries in fp16; the separated path scales dY.
         return None
     first = first.to(inputs.dtype).contiguous()
     second = second.to(inputs.dtype).contiguous()

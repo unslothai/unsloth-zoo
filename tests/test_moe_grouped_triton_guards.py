@@ -14,9 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Grouped GEMM routing guards, CPU only: tensors are tagged as cuda:0 on a simulated A100 and the Triton launches
-are stand-ins, so only the dispatch decisions run. Raw launches under traces and dispatch modes, zero / extreme LoRA
-scales, the row cutoff under torch.compile, and an OOM in the dense dW fallback."""
+"""Grouped GEMM routing decisions on CPU: tagged tensors simulate an A100, and the Triton launches are stand-ins."""
+
 import os
 import subprocess
 import sys
@@ -53,14 +52,12 @@ class _PassDispatch(TorchDispatchMode):
 
 
 def _simulate_nvidia(monkeypatch):
-    # The policy tables differ on ROCm: these tests simulate the NVIDIA table on any host.
     monkeypatch.setattr(MU, "is_rocm_torch", lambda *args: False)
     monkeypatch.setattr(MU, "_TRITON_GROUPED_MM_POLICY", {})
 
 
 @pytest.fixture
 def sim(monkeypatch):
-    """Tagged tensors report cuda:0 (sm80); raw Triton launches and torch._grouped_mm are recorded stand-ins."""
     for key in _ENV:
         monkeypatch.delenv(key, raising = False)
     _simulate_nvidia(monkeypatch)
@@ -105,8 +102,6 @@ def _problem(make, rows_per_expert = 513):
 def _route(x, w, offsets):
     return MU._grouped_mm_with_backward_fix(x, w, offsets)
 
-
-# Finding: newly eligible GEMMs entered the raw Triton launch under traces and dispatch modes.
 
 def test_plain_eager_call_takes_triton(sim):
     make, calls = sim
@@ -154,7 +149,6 @@ def test_fold_declines_under_a_dispatch_mode(sim):
 
 
 def test_backward_under_a_dispatch_mode_keeps_the_dispatched_op(sim):
-    # A mode entered for backward only (make_fx of the backward, a dispatch-mode observer) must see ATen ops too.
     make, calls = sim
     x, w, offsets = _problem(make)
     x.requires_grad_(True)
@@ -164,9 +158,6 @@ def test_backward_under_a_dispatch_mode_keeps_the_dispatched_op(sim):
     assert calls == ["triton", "eager"]
 
 
-# Finding: a zero-scale adapter entered the fold. Extreme or non-finite scales decline too: the kernel divides its
-# accumulator by the scale around the rank dot.
-
 @pytest.mark.parametrize("scale, folds, dtype", [
     (2.0, True, torch.float16), (-1.0, True, torch.float16), (-0.5, True, torch.bfloat16),
     (-0.5, False, torch.float16), (2.0 ** -6, False, torch.float16),
@@ -174,7 +165,6 @@ def test_backward_under_a_dispatch_mode_keeps_the_dispatched_op(sim):
     (1e30, False, torch.float16), (float("inf"), False, torch.float16), (float("nan"), False, torch.float16),
 ])
 def test_fold_scale_gate(sim, monkeypatch, scale, folds, dtype):
-    # fp16 with |scale| < 1 stays separated: the fold backward would round s * B to fp16 (B 2**-20 at s 2**-6 -> 0).
     make, _ = sim
     rows = E * 513
     x, w = make(rows, K, dtype = dtype), make(E, K, N, dtype = dtype)
@@ -189,9 +179,6 @@ def test_fold_scale_gate(sim, monkeypatch, scale, folds, dtype):
     if not folds:
         assert LF.LAST_DECLINE["reason"] == "scaling"
 
-
-# Finding: the row cutoff was a guard on the symbolic row count (one more graph at the cutoff, and a
-# ConstraintViolationError for a mark_dynamic range across it). Traced, the class decides; the op body checks rows.
 
 def _compiled_route_count(monkeypatch, dynamic, mark_dynamic):
     from torch._dynamo.testing import CompileCounter
@@ -227,8 +214,7 @@ def test_traced_gate_has_no_row_guard(monkeypatch, dynamic, mark_dynamic):
 
 
 def test_symbolic_rows_add_no_guard_outside_dynamo(monkeypatch):
-    # AOT autograd and make_fx trace with SymInt rows while torch.compiler.is_compiling() can be False: the gate must
-    # not guard on them either (gfx1151 compiled a second graph on `M <= 16 * E` from there).
+    # SymInt rows under make_fx / AOT (is_compiling() can be False): no guard there either, or gfx1151 compiles a second graph.
     from torch.fx.experimental.proxy_tensor import make_fx
     for key in _ENV:
         monkeypatch.delenv(key, raising = False)
@@ -249,9 +235,9 @@ def test_traced_gate_follows_the_class(monkeypatch):
     _simulate_nvidia(monkeypatch)
     monkeypatch.setattr(MU, "_TRITON_GROUPED_MM_CAPABILITY", {0: (8, 0), 1: (7, 5)})
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
-    assert MU._triton_grouped_mm_rows_ok(_CUDA0, 10 ** 9, E, K, N) is True                      # mid on sm80
-    assert MU._triton_grouped_mm_rows_ok(torch.device("cuda", 1), 1, E, K, N) is False          # mid off on T4
-    assert MU._triton_grouped_mm_rows_ok(torch.device("cuda", 1), 10 ** 9, E, K, R) is True     # lora on T4
+    assert MU._triton_grouped_mm_rows_ok(_CUDA0, 10 ** 9, E, K, N) is True
+    assert MU._triton_grouped_mm_rows_ok(torch.device("cuda", 1), 1, E, K, N) is False
+    assert MU._triton_grouped_mm_rows_ok(torch.device("cuda", 1), 10 ** 9, E, K, R) is True
 
 
 @pytest.mark.parametrize("rows_per_expert, route", [(4096, "triton"), (4097, "eager")])
@@ -262,8 +248,7 @@ def test_triton_op_body_applies_the_row_cutoff(sim, rows_per_expert, route):
 
 
 def test_op_body_leaves_a_class_off_call_to_the_twin(sim, monkeypatch):
-    # sm75 keeps "mid" off (limit 0): the traced gate never picks the op then, and a direct call (forced, a test)
-    # must match the eager twin, which takes Triton without a row check.
+    # sm75 keeps "mid" off, so the traced gate never picks the op; a direct call must match the eager twin (no row check).
     make, calls = sim
     monkeypatch.setattr(MU, "_TRITON_GROUPED_MM_CAPABILITY", {0: (7, 5), None: (7, 5)})
     torch.ops.unsloth_zoo.grouped_mm_triton(*_problem(make, 4097))
@@ -320,7 +305,6 @@ def _fp16_mm(a, b):
     (0.5, 2.0, 0.0, 40000.0),        # dB: unscaled T^T dY = 80000 overflowed; separated T^T (s dY) = 40000
 ])
 def test_fold_backward_overflows_only_where_the_separated_path_does(monkeypatch, s, x00, b00, dy):
-    """fp16, one expert: the folded dX, dA, dB against the separated autograd chain x @ W + s * ((x @ A) @ B)."""
     monkeypatch.setattr(LF, "_fold_mm", lambda i, w, o, li, lw, sc: (i.float() @ w[0].float() + sc * (li.float() @ lw[0].float())).to(i.dtype))
     monkeypatch.setattr(LF, "_rank_mm", lambda a, b, offsets: _fp16_mm(a, b[0]))
     monkeypatch.setattr(LF, "_wgrad", lambda a, b, offsets: _fp16_mm(a.T, b)[None])
@@ -340,9 +324,6 @@ def test_fold_backward_overflows_only_where_the_separated_path_does(monkeypatch,
         assert torch.isfinite(fold).all()
         torch.testing.assert_close(fold.float(), ref.float().reshape(fold.shape), rtol = 1e-3, atol = 0)
 
-
-# Finding: the dense dW fallback swallowed an OutOfMemoryError from torch._grouped_mm and retried with a host-synced
-# per-expert loop.
 
 def _wgrad_with(monkeypatch, exc):
     def failing(*args, **kwargs):
@@ -365,8 +346,7 @@ def test_wgrad_fallback_still_loops_on_a_refusal(monkeypatch):
     assert torch.allclose(dw[0], x[:3].T @ g[:3]) and torch.allclose(dw[1], x[3:].T @ g[3:])
 
 
-# Finding: the fold kernel rounded scale * (X @ A) to fp16 before the second dot, so a finite rank activation of
-# 40000 at scale 2 overflowed. Runs the real kernel in Triton's CPU interpreter (bf16 dots are not emulated there).
+# Runs the real kernel in Triton's CPU interpreter (bf16 dots are not emulated there).
 
 _INTERPRETER = r"""
 import sys, torch
@@ -385,7 +365,6 @@ print(repr(out.float().unique().tolist()))
 def test_fold_kernel_keeps_the_scaled_rank_product_in_fp32():
     root = str(Path(MU.__file__).resolve().parents[2])
     if torch.cuda.is_available() and MG.triton_grouped_available(torch.device("cuda")):
-        # A GPU (CUDA or ROCm): the compiled kernel itself.
         env = {**os.environ, "UNSLOTH_IS_PRESENT": "1"}
         script = _INTERPRETER.replace("dtype = torch.float16)", "dtype = torch.float16, device = 'cuda')") \
             .replace("dtype = torch.int32)", "dtype = torch.int32, device = 'cuda')")

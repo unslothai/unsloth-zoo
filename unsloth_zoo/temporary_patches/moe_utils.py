@@ -811,9 +811,7 @@ _DeviceContext = None
 
 
 def _raw_triton_launch_traced():
-    """An eager call a raw Triton launch must not take: a JIT trace, a TorchDispatchMode (make_fx, fake tensors) or a
-    TorchFunctionMode other than `with torch.device(...)`. The kernels write their output outside the dispatcher, so
-    a trace would record an empty tensor; torch._grouped_mm stays a dispatched op. torch.compile takes the custom op."""
+    """Under a trace or a non-device mode, where a raw Triton launch would record an unwritten output."""
     if torch.jit.is_tracing():
         return True
     for probe in _DISPATCH_STACK_LENS:
@@ -873,7 +871,6 @@ def _triton_grouped_mm_layout_declines(device, weight):
 
 def _triton_grouped_mm_rows_ok(device, M, E, K, N):
     if torch.compiler.is_compiling() or not isinstance(M, int):   # a SymInt: AOT / make_fx tracing too
-        # No row guard (one graph across the cutoff); the op bodies check M at run time.
         return _triton_grouped_mm_class_on(device.index, K, N, E)
     kind = _triton_grouped_mm_kind(K, N, E)
     limit = _triton_grouped_mm_max_rows(device.index, kind)
@@ -884,7 +881,6 @@ def _triton_grouped_mm_rows_ok(device, M, E, K, N):
 
 
 def _triton_grouped_mm_class_on(index, K, N, E):
-    """Whether the GEMM's class takes Triton at some row count; K * N is read only when mid and few disagree."""
     if min(K, N) <= 32:
         return _triton_grouped_mm_max_rows(index, "lora") != 0
     if E >= 64:
@@ -896,8 +892,7 @@ def _triton_grouped_mm_class_on(index, K, N, E):
 
 
 def _triton_grouped_mm_rows_ok_at_run(inputs, E, K, N, rows = None):
-    """The row cutoff inside a traced op's body, which sees concrete shapes. Only the cutoff: a class the policy keeps
-    off never reaches a traced op (the traced gate checks it), and a direct call stays the eager twin's result."""
+    """The row cutoff in a traced op's body (concrete shapes); the traced gate has already checked the class."""
     if _triton_grouped_mm_max_rows(inputs.device.index, _triton_grouped_mm_kind(K, N, E)) == 0:
         return True
     return _triton_grouped_mm_rows_ok(inputs.device, inputs.shape[0] if rows is None else rows, E, K, N)
@@ -4176,7 +4171,6 @@ def _lora_rank_pad_needed(inputs, first_weight, second_weight = None) -> bool:
             return True
     # A failed self-check falls back to torch._grouped_mm, which needs the pad.
     if torch.compiler.is_compiling():
-        # Traced, a finite row limit is applied at run time inside the op, whose fallback is torch._grouped_mm.
         index = inputs.device.index
         if _triton_grouped_mm_max_rows(index, _triton_grouped_mm_kind(*first_weight.shape[1:], first_weight.shape[0])) > 0:
             return True
