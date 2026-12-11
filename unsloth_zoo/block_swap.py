@@ -2339,9 +2339,9 @@ class BlockSwap:
             ends.append(used)
         return used
 
-    def promote_disk_to_vram(self, budgets):
+    def promote_disk_to_vram(self, budgets, reversible = False):
         """Serve raw disk-tier layers from spare card memory (`budgets`: card -> bytes it may give); encoded ones keep
-        the disk tier's decoders. Returns (layers, bytes) moved."""
+        the disk tier's decoders. `reversible` layers keep their disk bytes, so demote_vram_promotions can restore them."""
         tier = getattr(self, "_disk_tier", None)
         if tier is None or not budgets:
             return 0, 0
@@ -2364,6 +2364,7 @@ class BlockSwap:
         if not disk:
             return 0, 0
         moved, nbytes = 0, 0
+        undo = self.__dict__.setdefault("_vram_demotable", []) if reversible else None
         for k in _promotion_order(disk, len(self.blocks), self.depth):
             b = self.blocks[k]
             d = card(next(iter(b.sizes)))
@@ -2375,8 +2376,13 @@ class BlockSwap:
                     region = torch.empty(need, dtype = torch.uint8, device = d)
             except torch.cuda.OutOfMemoryError:
                 break
+            if undo is not None:
+                saved = {name: getattr(b, name) for name in _DEMOTE_FIELDS}
+                saved["params"] = [(p, p.__dict__.get("_unsloth_disk")) for p in b.params]
             b.promote(region)
-            if isinstance(self._to_spill, set):
+            if undo is not None:
+                undo.append((k, saved, need))
+            elif isinstance(self._to_spill, set):
                 self._to_spill.discard(k)
             left[d] -= need
             moved += 1
@@ -2384,9 +2390,34 @@ class BlockSwap:
         if moved:
             self._vram_promoted = getattr(self, "_vram_promoted", 0) + moved
             self._vram_promoted_bytes = getattr(self, "_vram_promoted_bytes", 0) + nbytes
-            still = sum(getattr(b, "disk", None) is not None for b in self.blocks)
-            print(f"Unsloth: offload_layers moved {moved} disk layers ({nbytes / 2**30:.2f} GiB) into GPU memory the "
-                  f"training step does not need, so they are no longer read from the drive ({still} stay on disk).")
+            if not reversible:
+                still = sum(getattr(b, "disk", None) is not None for b in self.blocks)
+                print(f"Unsloth: offload_layers moved {moved} disk layers ({nbytes / 2**30:.2f} GiB) into GPU memory "
+                      f"the training step does not need, so they are no longer read from the drive ({still} stay on "
+                      "disk).")
+        return moved, nbytes
+
+    def demote_vram_promotions(self):
+        undo = self.__dict__.get("_vram_demotable")
+        if not undo:
+            return 0, 0
+        # Queued fetches may still read these card copies: finish them before the memory is freed.
+        for d in {next(iter(self.blocks[k].sizes)) for k, _, _ in undo}:
+            if torch.device(d).type == "cuda":
+                torch.cuda.synchronize(d)
+        moved = nbytes = 0
+        while undo:
+            k, saved, need = undo.pop()
+            b = self.blocks[k]
+            for p, ref in saved.pop("params"):
+                if ref is not None:
+                    p.__dict__["_unsloth_disk"] = ref
+            for name, value in saved.items():
+                setattr(b, name, value)
+            moved += 1
+            nbytes += need
+        self._vram_promoted = max(0, getattr(self, "_vram_promoted", 0) - moved)
+        self._vram_promoted_bytes = max(0, getattr(self, "_vram_promoted_bytes", 0) - nbytes)
         return moved, nbytes
 
     def _decodes_here(self, b):
@@ -3252,6 +3283,8 @@ class BlockSwap:
         except TypeError:   # not weak-referenceable (a stand-in object), so never registered
             pass
         self.__dict__.pop("_held", None)
+        # Undo snapshots of reversible promotions hold the disk stores and weights: removal ends them.
+        self.__dict__.pop("_vram_demotable", None)
         for h in self.handles:
             h.remove()
         self.handles = []
@@ -4148,6 +4181,10 @@ def _disk_placement(movable, n_disk, depth):
     if left > 0:
         pick += [rest[(2 * t + 1) * len(rest) // (2 * left)] for t in range(left)]
     return {m[j] for j in pick}
+
+
+_DEMOTE_FIELDS = ("host", "host_buf", "disk", "disk_store", "disk_runs", "disk_state", "disk_ready", "disk_futs",
+                  "stage", "tier")
 
 
 def _promotion_order(disk, n_blocks, depth):
