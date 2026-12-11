@@ -343,6 +343,8 @@ def test_small_and_high_alignment_f8_e4m3_blocks_are_not_read_as_plain(tmp_path,
 
 @pytest.mark.parametrize("align", [32, 64, 128])
 def test_plain_f8_e4m3_wins_when_both_layouts_fit(tmp_path, align):
+    """Upstream type 43 is plain one-byte e4m3: a 1 x 32 plain table pads to 64 bytes at alignment 64, where the
+    33-byte block layout would also fit. It loads as plain at every alignment, never refused or read as blocks."""
     plain = torch.full((1, 32), 0x38, dtype = torch.uint8)
     plain[0, 5] = 0xB8
     path = tmp_path / "plain.gguf"
@@ -356,7 +358,8 @@ def test_plain_f8_e4m3_wins_when_both_layouts_fit(tmp_path, align):
 
 
 def test_f8_e4m3_span_fitting_neither_layout_is_refused(tmp_path):
-    """300 bytes fit neither a plain (64) nor a blocked (66) 1 x 64 table: refuse, never decode them as plain."""
+    """300 bytes before the next tensor fit neither a plain (64) nor a blocked (66) 1 x 64 table: refuse, never
+    decode the bytes as plain."""
     path = tmp_path / "neither.gguf"
     _write_f8_e4m3(path, {"odd.weight": (torch.zeros(1, 300, dtype = torch.uint8), 64),
                           "after.weight": (torch.zeros(4, 32, dtype = torch.uint8), 32)})
