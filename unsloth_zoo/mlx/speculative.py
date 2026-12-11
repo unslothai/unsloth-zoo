@@ -558,6 +558,15 @@ class DraftController:
             return 0.0
         return self._draft_seconds(self.draft_depth(row.length)) + state.catch_up * self._catch_up_seconds()
 
+    def _prefetch_seconds(self, rows: Sequence[RowState], width: int) -> float:
+        """Per drafting row, the next block a trimmed round drafts after its verify, which only its cycle time sees."""
+        if not (self.trims and self._cycle_ready(rows)):
+            return 0.0
+        bucket, width = _bucket(len(rows)), min(width, self.max_depth + 1)  # cycles are timed only at drafted widths
+        drafting = len(rows) * self._draft_seconds(self.draft_depth(self.max_depth))
+        verified = self._verify_seconds(bucket, width) + self._drafting_paid(bucket, drafting)
+        return max(self.cycle_cost[bucket].seconds(width) - verified, 0.0) / len(rows)
+
     def _replay_pairs(self, rows: Sequence[RowState]) -> int:
         return sum(state.catch_up for state in rows) if any(state.catch_up and not state.folded_replay for state in rows) else 0
 
@@ -583,7 +592,9 @@ class DraftController:
         if not replay:
             drafting += sum(state.catch_up for state in draft_rows) * self._catch_up_seconds()
         verify = self._copy_seconds if all(row.source == "copy" for row in plan.rows) else self._verify_seconds
-        return verify(bucket, width or plan.width) + self._replay_seconds(replay, rows, expected) + self._drafting_paid(bucket, drafting)
+        prefetch = len(draft_rows) * self._prefetch_seconds(rows, width or plan.width)
+        return (verify(bucket, width or plan.width) + self._replay_seconds(replay, rows, expected)
+                + self._drafting_paid(bucket, drafting) + prefetch)
 
     def score(self, plan: RoundPlan, rows: Sequence[RowState], width: int | None = None, optimism: float = 0.0,
               planning: bool = True) -> float:
@@ -600,6 +611,7 @@ class DraftController:
         # Drafting rows add tokens and their own forward to one shared verify. Scored at the
         # nominal width, so the first row to draft does not carry the whole widening alone.
         base, options = [], []
+        prefetch = self._prefetch_seconds(rows, width)
         for i, state in enumerate(rows):
             copy = self._cap(state, min(state.copy_available, self.max_copy, width - 1))
             base.append(RowPlan("copy", copy) if copy else RowPlan())
@@ -609,7 +621,7 @@ class DraftController:
                 gain = state.stats.expected(draft) - state.stats.expected(base[i])
                 cost = self._row_seconds(draft, state)
                 replay = state.catch_up * self._catch_up_seconds()
-                options.append((gain, cost, i, draft, cost - replay))
+                options.append((gain, cost + prefetch, i, draft, cost - replay))
         bucket = _bucket(len(rows))
         tokens = sum(state.stats.expected(row) for row, state in zip(base, rows))
         verify = self._verify_seconds(bucket, width)
@@ -637,7 +649,7 @@ class DraftController:
             replay = self._replay_seconds(pairs, rows, tokens + gain) if pairs else 0.0
             if has_replay and not replay:
                 drafting += sum(rows[option[2]].catch_up for option in chosen) * self._catch_up_seconds()
-            rate = (tokens + gain) / (verify + replay + self._drafting_paid(bucket, drafting))
+            rate = (tokens + gain) / (verify + replay + self._drafting_paid(bucket, drafting) + len(chosen) * prefetch)
             if rate > best_score:
                 plan = list(base)
                 for _, _, i, draft, _ in chosen:
@@ -657,7 +669,7 @@ class DraftController:
                         "_probe", "_probe_left", "_window", "_current")
 
     def _cycle_ready(self, rows: Sequence[RowState]) -> bool:
-        cycle = self.cycle_cost.get(len(rows))
+        cycle = self.cycle_cost.get(_bucket(len(rows)))
         return cycle is not None and cycle.ready
 
     def prepare_plan(self, rows: Sequence[RowState]) -> _PreparedPlan:
@@ -697,7 +709,7 @@ class DraftController:
         if self.fixed_depth:
             exact = tuple(self._exact_row(state) for state in rows)
             return RoundPlan("round", rows = exact) if any(row.length for row in exact) else RoundPlan("plain", 1)
-        cycle = self.cycle_cost.get(len(rows))
+        cycle = self.cycle_cost.get(_bucket(len(rows)))
         trimmed_ready = self.trims and cycle is not None and cycle.ready
         if self.trims and not trimmed_ready and all(state.can_draft for state in rows) and room > 1:
             return RoundPlan("round", rows = tuple(RowPlan("draft", self._cap(state, self.max_depth)) for state in rows),
@@ -743,7 +755,7 @@ class DraftController:
     def trim(self, plan: RoundPlan, rows: Sequence[RowState], confidences: Sequence[Sequence[float] | None]) -> RoundPlan:
         """The width to verify of a ``trim`` round, from each row's drafted-position probabilities (None for a row
         without them: its reply's acceptance stands in)."""
-        cycle = self.cycle_cost.get(len(rows))
+        cycle = self.cycle_cost.get(_bucket(len(rows)))
         deepest = max(row.length for row in plan.rows)
 
         def expected(row, state, confidence, depth):
@@ -989,7 +1001,7 @@ class DraftController:
             self.deepened_cost.update_time(cycle_seconds, self.cost_alpha)
             self.deepened_reference.update(self._deepened_baseline[1], self.cost_alpha)
         elif not cold and all(state.remaining is None or state.remaining > self.max_depth + 1 for state in rows):
-            self.cycle_cost.setdefault(len(rows), _CycleCosts()).observe(plan.width, cycle_seconds)
+            self.cycle_cost.setdefault(_bucket(len(rows)), _CycleCosts()).observe(plan.width, cycle_seconds)
 
     def record_round(
         self,
