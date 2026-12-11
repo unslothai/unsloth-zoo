@@ -5309,7 +5309,8 @@ def grpo_accumulated_loss(
                 )
                 B = max(1, -(-total_rows // B))
             else:
-                B = min(B, total_rows)
+                # B is a split count: keep the rows per forward, or the kept two rows run as two one-row forwards.
+                B = max(1, -(-total_rows // -(-_full_rows // B)))
             trainer._unsloth_zero_advantage_rows_skipped = (
                 getattr(trainer, "_unsloth_zero_advantage_rows_skipped", 0) + _full_rows - total_rows
             )

@@ -59,13 +59,15 @@ def _trainer():
     )
 
 
-def _skip(advantages, loss_type, seed):
+def _skip(advantages, loss_type, seed, splits = None):
     g = torch.Generator().manual_seed(seed)
     lengths = torch.randint(2, COLS + 1, (ROWS,), generator = g)
     mask = (torch.arange(COLS)[None] < lengths[:, None]).to(torch.float32)
     old = -torch.rand(ROWS, COLS, generator = g)
+    trainer = _trainer()
+    trainer.args.unsloth_grpo_mini_batch = splits
     ns = {
-        "os": rr.os, "torch": torch, "trainer": _trainer(), "_training": True,
+        "os": rr.os, "torch": torch, "trainer": trainer, "_training": True,
         "pixel_values": None, "token_type_ids": None, "mm_token_type_ids": None,
         "_sampler_kl_coef": 0.0, "_need_entropy": False, "_rollout_logps_as_old": False,
         "_rollout_metrics_on": False, "_collective_forwards": False, "_rs_retained": False,
@@ -77,7 +79,7 @@ def _skip(advantages, loss_type, seed):
         "old_logps": old, "ref_logps": None, "sampling_per_token_logps": None,
         "left_pad_tokens_per_prompt": torch.zeros(ROWS, dtype = torch.long), "pad_eos_rows": None,
         "autotune_batch_and_chunks": rr.autotune_batch_and_chunks,
-        "seq_len": COLS + 3, "hidden_dim": 8, "vocab_dim": 50, "dtype_bytes": 32, "B": 1, "multiplier": 1,
+        "seq_len": COLS + 3, "hidden_dim": 8, "vocab_dim": 50, "dtype_bytes": 32, "B": splits or 1, "multiplier": 1,
     }
     block = _skip_block()
     missing = sorted(_free_names(block) - set(ns) - set(dir(builtins)))
@@ -175,6 +177,15 @@ def test_keep_at_least_two_rows():
     assert rr.grpo_zero_advantage_keep(torch.zeros(6), 6, group_size = 3).tolist() == [0, 1]
     assert rr.grpo_zero_advantage_keep(torch.zeros(2), 2) is None
     assert rr.grpo_zero_advantage_keep(torch.zeros(1), 1) is None
+
+
+@pytest.mark.parametrize("splits", range(1, ROWS + 1))
+def test_an_all_zero_step_keeps_the_rows_per_forward_with_a_set_mini_batch(splits):
+    # unsloth_grpo_mini_batch is a split count; the kept two rows must not run as one-row forwards.
+    ns = _skip(_advantages("zero", 0), "grpo", 0, splits = splits)
+    assert ns["total_rows"] == 2
+    ordinary = -(-ROWS // splits)
+    assert -(-ns["total_rows"] // ns["B"]) == min(ordinary, 2)
 
 
 def test_sliced_logps_offset_does_not_recompile_the_loss(monkeypatch):
