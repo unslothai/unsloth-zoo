@@ -402,22 +402,45 @@ def get_chat_template_parts(tokenizer):
     #   lone close tag   - "<|assistant|></think>"                  (GLM-4.x)
     # Re-probe with a reasoning-filled turn and drop the scaffold only when confirmed gone
     # (templates that always emit it keep it). Dropping only shortens the marker to the
-    # assistant header, so it can never unmask user content.
+    # assistant header, so it can never unmask user content. Reasoning goes inline or in a
+    # message field: Qwen4 reads only reasoning_content and renders inline tags after its own
+    # empty block, so an inline-only probe kept the scaffold and every reasoning turn trained nothing.
     mt = re.search(r"<([^\s/>]+)>\s*</\1>\s*$", response_part) or \
          re.search(r"</([^\s/>]+)>\s*$", response_part)
     if mt and mt.start() > 0:
         tag = mt.group(1)
         scaffold = response_part[mt.start():]
         header = response_part[:mt.start()]
-        try:
-            filled = render([{"role": "user", "content": uwrap(U)},
-                             {"role": "assistant", "content": awrap(f"<{tag}>rZ9</{tag}>{A}")}], False)
+        for i, reasoned in enumerate((
+            {"content": awrap(f"<{tag}>rZ9</{tag}>{A}")},
+            {"content": awrap(A), "reasoning_content": "rZ9"},
+            {"content": awrap(A), "reasoning": "rZ9"},
+        )):
+            try:
+                filled = render([{"role": "user", "content": uwrap(U)},
+                                 {"role": "assistant", **reasoned}], False)
+            except Exception:
+                continue
             pos = filled.rfind(header)
             after = filled[pos + len(header):] if pos != -1 else ""
-            if pos != -1 and not after.startswith(scaffold):
+            # A field the template ignores renders no reasoning and proves nothing.
+            if pos != -1 and (i == 0 or "rZ9" in after) and not after.startswith(scaffold):
                 response_part = header
-        except Exception:
-            pass
+                # Keep a prefilled open tag (Qwen4 "<think>") out of the loss when every assistant
+                # turn starts with it, plain or reasoning; templates stripping it from history
+                # (Qwen3-Thinking) fail this and keep the bare header.
+                opener = f"<{tag}>"
+                if scaffold.startswith(opener) and i > 0:
+                    try:
+                        reasoned_full = render([{"role": "user", "content": uwrap(U)},
+                                                {"role": "assistant", **reasoned}] * 3, False)
+                        if all(text.count(header) == 3 and all(
+                            text.startswith(opener, s + len(header)) for s in starts(text, header))
+                            for text in (full, reasoned_full)):
+                            response_part = header + opener
+                    except Exception:
+                        pass
+                break
 
     # Last assistant header may differ (ERNIE-4.5-Thinking <think></think>): use the shared prefix.
     _a_starts = starts(full, A)

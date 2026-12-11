@@ -66,6 +66,16 @@ ALWAYS = (
     "{%- if add_generation_prompt %}{{ '<|im_start|>assistant\n<think></think>' }}{%- endif %}"
 )
 
+# Qwen4 shape: reasoning only from reasoning_content; inline tags in content land after its own empty block.
+QWEN4 = (
+    "{{- '<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n' }}"
+    "{%- for m in messages %}"
+    "{%- if m['role'] == 'user' %}{{ '<|im_start|>user\n' + m['content'] + '<|im_end|>\n' }}"
+    "{%- else %}{{ '<|im_start|>assistant\n<think>' + (m.get('reasoning_content') or '') + '</think>' + m['content'] + '<|im_end|>\n' }}"
+    "{%- endif %}{%- endfor %}"
+    "{%- if add_generation_prompt %}{{ '<|im_start|>assistant\n<think>' }}{%- endif %}"
+)
+
 REASON_MSGS = [
     {"role": "user", "content": "Q1 alpha"},
     {"role": "assistant", "content": "<think>reason one</think>ANSWERONE"},
@@ -121,6 +131,22 @@ def test_always_empty_think_is_kept():
     tr = _trained(tok, ins, res, PLAIN_MSGS, train_on_responses_only)
     assert tr("ANSWERONE") and tr("ANSWERTWO")
     assert not tr("Q1 alpha") and not tr("Q2 bravo")
+
+
+def test_reasoning_content_field_scaffold_stripped_to_header():
+    tok, get_chat_template_parts, train_on_responses_only = _setup()
+    tok.chat_template = QWEN4
+    ins, res = get_chat_template_parts(tok)
+    # Prefilled "<think>" stays in the marker (untrained); the empty "</think>" does not.
+    assert res.strip().endswith("assistant\n<think>"), res
+    msgs = [
+        {"role": "user", "content": "Q1 alpha"}, {"role": "assistant", "content": "ANSWERONE"},
+        {"role": "user", "content": "Q2 bravo"},
+        {"role": "assistant", "reasoning_content": "REASONTWO", "content": "ANSWERTWO"},
+    ]
+    tr = _trained(tok, ins, res, msgs, train_on_responses_only)
+    assert tr("REASONTWO") and tr("ANSWERTWO") and tr("ANSWERONE")
+    assert not tr("Q1 alpha") and not tr("Q2 bravo") and not tr("Reasoning effort")
 
 
 if __name__ == "__main__":
