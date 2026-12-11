@@ -445,11 +445,7 @@ def _gguf_type_of(st_dtype: str) -> Optional[int]:
 
 
 def _gguf_f8_e4m3_layout(name: str, path: str, rows: int, columns: int, span: int, align: int):
-    """(dtype, nbytes) of a ggml type 43 tensor from the bytes the file gives it (``span``: up to the next tensor
-    or the end of the file). A payload fits when it is no longer than the span and the span is no longer than the
-    payload padded to the alignment. Type 43 is plain one-byte F8_E4M3 upstream, so plain wins whenever it fits;
-    [e8m0, 32 x e4m3] blocks only when they fit and plain cannot (the 1/32 scale bytes are really there).
-    A span that fits neither is refused."""
+    """(dtype, nbytes) of a type 43 tensor from its span: plain F8_E4M3 upstream, so plain wins when both fit."""
     plain, blocked = rows * columns, rows * (columns // 32) * 33
     pad = lambda n: (n + align - 1) // align * align  # noqa: E731
     if plain <= span <= pad(plain):
@@ -469,7 +465,6 @@ def _fp8_view_supported(device: torch.device) -> bool:
 
 
 def _e4m3_bits_to_float(raw: torch.Tensor) -> torch.Tensor:
-    """e4m3fn bytes to float32 with integer ops only (any device), bitwise equal to the native cast."""
     x = raw.to(torch.int32)
     mag = x & 0x7F
     e, m = mag >> 3, mag & 7
@@ -481,7 +476,7 @@ def _e4m3_bits_to_float(raw: torch.Tensor) -> torch.Tensor:
     return torch.where(mag == 0x7F, nan, value)
 
 
-# 2^(e - 127) for every e8m0 byte, NaN at 0xff (OCP MX): one gather per block instead of exp2 + a NaN select.
+# 2^(e - 127) per e8m0 byte; 0xff is NaN (OCP MX), not inf.
 _E8M0_SCALE = torch.exp2(torch.arange(256, dtype=torch.float32) - 127.0)
 _E8M0_SCALE[255] = float("nan")
 _E8M0_SCALE_ON: Dict[torch.device, torch.Tensor] = {}
@@ -491,7 +486,6 @@ def _e8m0_scale(e8m0: torch.Tensor) -> torch.Tensor:
     table = _E8M0_SCALE_ON.get(e8m0.device)
     if table is None:
         table = _E8M0_SCALE_ON.setdefault(e8m0.device, _E8M0_SCALE.to(e8m0.device))
-    # take is the cheapest gather on CUDA / CPU; plain indexing elsewhere (MPS).
     return torch.take(table, e8m0.long()) if _fp8_view_supported(e8m0.device) else table[e8m0.long()]
 
 
