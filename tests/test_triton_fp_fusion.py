@@ -41,9 +41,8 @@ _NOT_LAUNCHES = {
     "block_swap.py": {"tensors"},
     # The routing weight formulas, plain torch functions keyed by name: `_formulas()[formula](logits, ids)`.
     "routing_replay.py": {"_formulas()"},
-    # The CPU backend mentions TRL's `_use_triton` (so it is scanned) but launches no kernel: an activation
-    # looked up by name and the head metric functions keyed by metric.
-    "cpu/ops.py": {"ACT2FN", "_HEAD_METRICS"},
+    # The CPU backend mentions TRL's `_use_triton` (so it is scanned) but launches no kernel.
+    "cpu/ops.py": {"ACT2FN", "_HEAD_METRICS", "self.lora_dropout", "self.lora_B"},
 }
 # PEFT keeps each adapter's modules in ModuleDicts keyed by adapter name: `self.lora_B[adapter](hidden)` calls
 # an nn.Module, never a kernel, in whichever file rewrites a LoRA forward (zoo#3608's cpu/ops.py).

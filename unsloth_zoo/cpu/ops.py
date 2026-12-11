@@ -1257,11 +1257,12 @@ def _rank_side_scaling(layer, x, args, kwargs):
     """Power-of-two scales keep bits exact."""
     if not isinstance(x, torch.Tensor) or x.device.type != "cpu" or args or kwargs:
         return None
-    # Decode-sized inputs: the saved multiply is cheaper than this check (net +2-27 us per call below 32 rows).
-    if x.dim() == 0 or x.numel() < _RANK_SCALING_MIN_ROWS * x.shape[-1]:
-        return None
     # Compiled: keep PEFT's graph (Inductor fuses the multiply; moving it was +2.4% per step, Qwen3-0.6B, 4 threads).
+    # Must precede the row cutoff, which would otherwise trace as a shape guard.
     if torch.compiler.is_compiling():
+        return None
+    # Below 32 rows the check costs more than the multiply it saves (net +2-27 us per call).
+    if x.dim() == 0 or x.numel() < _RANK_SCALING_MIN_ROWS * x.shape[-1]:
         return None
     if getattr(layer, "disable_adapters", True) or getattr(layer, "merged", True):
         return None
