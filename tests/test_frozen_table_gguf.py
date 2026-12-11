@@ -263,8 +263,7 @@ def test_full_save_preparation_includes_gguf_table(table_file):
 
 
 def _write_f8_e4m3(path, tensors):
-    """tensors: {name: uint8 rows (rows, row_bytes) with the logical column count}. Written as I8 and patched to
-    ggml type 43 with the logical width, since gguf-py has no type 43 writer."""
+    """Writes I8, then patches each tensor to ggml type 43 with its logical width: gguf-py has no type 43 writer."""
     import struct
     writer = gguf.GGUFWriter(str(path), "unsloth_test")
     for name, (raw, cols) in tensors.items():
@@ -285,17 +284,15 @@ def _write_f8_e4m3(path, tensors):
 
 @pytest.mark.parametrize("mode", ["disk", "ram", "gpu"])
 def test_f8_e4m3_engram_blocks_decode_with_their_scale(tmp_path, mode):
-    """DeepSeek-V4.1's GGUF engram table is ggml type 43 in 33-byte blocks [e8m0 scale, 32 x e4m3]. Read as one
-    byte per value it drifts a byte per block and drops the 2^(e - 127) scale."""
     rows, cols = 64, 64
     g = torch.Generator().manual_seed(0)
     codes = torch.randint(0, 256, (rows, cols), generator = g, dtype = torch.uint8)
-    codes[(codes & 0x7F) == 0x7F] = 0x11  # no NaN codes
+    codes[(codes & 0x7F) == 0x7F] = 0x11
     scales = torch.randint(110, 135, (rows, cols // 32, 1), generator = g, dtype = torch.uint8)
     blocked = torch.cat([scales, codes.view(rows, cols // 32, 32)], -1).view(rows, cols // 32 * 33)
     plain = torch.randint(0, 0x7E, (rows, cols), generator = g, dtype = torch.uint8)
     path = tmp_path / "f8.gguf"
-    # The plain table first: its span ends where the next tensor starts, which must not read as blocks.
+    # Plain first: its span ends at the next tensor and must not read as blocks.
     _write_f8_e4m3(path, {"plain.weight": (plain, cols), "per_layer_token_embd.weight": (blocked, cols)})
     want = codes.view(torch.float8_e4m3fn).float() * torch.exp2(scales.float() - 127).repeat_interleave(32, 1).view(rows, cols)
     locs = resolve_gguf_tensor_locations(str(path), ["plain.weight", "per_layer_token_embd.weight"])

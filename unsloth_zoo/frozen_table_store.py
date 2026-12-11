@@ -293,8 +293,7 @@ def resolve_tensor_locations(
 # ----------------------------------------------------------------------------------------------
 _GGUF_MAGIC = b"GGUF"
 _GGUF_PREFIX = "GGUF_"  # TensorLocation.dtype of a GGUF tensor: "GGUF_" + ggml type name
-# ggml type 43 stored as 33-byte blocks [e8m0 scale, 32 x e4m3] (Unsloth's DeepSeek-V4.1 engram table), not the
-# plain one byte per value F8_E4M3: the tensor's span in the file tells the two apart.
+# ggml type 43 as 33-byte [e8m0 scale, 32 x e4m3] blocks (DeepSeek-V4.1 engram), not plain F8_E4M3: span tells them apart.
 _GGUF_F8_E4M3_B32 = _GGUF_PREFIX + "F8_E4M3_B32"
 # value type -> struct format of a scalar; 8 = string, 9 = array
 _GGUF_SCALARS = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
@@ -404,7 +403,7 @@ def resolve_gguf_tensor_locations(
             if ggml_type == 43 and int(shape[-1]) % 32 == 0:
                 blocked = rows * (int(shape[-1]) // 32) * 33
                 span = next(e for e in ends if e > info["offset"]) - info["offset"]
-                # Alignment padding (< align bytes) never explains a span that holds the 1/32 scale bytes.
+                # Padding (< align bytes) can't explain a span that holds the 1/32 scale bytes.
                 if span >= blocked and blocked - nbytes >= align:
                     dtype, nbytes = _GGUF_F8_E4M3_B32, blocked
             if info["offset"] + nbytes > size:
@@ -449,7 +448,6 @@ def _gguf_type_of(st_dtype: str) -> Optional[int]:
 
 
 def make_f8_e4m3_block32_decode(columns: int):
-    """Rows of 33-byte blocks [e8m0 scale, 32 x e4m3]: value = e4m3 * 2^(scale - 127), exact in float32."""
     columns = int(columns)
     if columns % 32:
         raise ValueError(f"Unsloth: F8_E4M3 block rows hold whole 32-value blocks, got a row of {columns}.")
