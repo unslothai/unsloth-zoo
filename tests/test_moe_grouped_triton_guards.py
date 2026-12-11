@@ -377,3 +377,12 @@ def test_fold_kernel_keeps_the_scaled_rank_product_in_fp32():
         pytest.skip("this Triton's CPU interpreter cannot run the kernel: " + result.stderr.strip().splitlines()[-1])
     assert result.returncode == 0, result.stderr[-2000:]
     assert result.stdout.strip().splitlines()[-1] == "[79.125]"   # 1 + 2 * 40000 * 2^-10, exact in fp16
+
+
+@pytest.mark.parametrize("scale", [0.0, 0, 1e-30, float("inf"), float("nan")])
+def test_gpt_oss_grouped_qlora_fold_scale_gate(scale):
+    # The gpt-oss 4-bit grouped QLoRA path builds its own fold operands: the same scale gate applies before any work.
+    from unsloth_zoo.temporary_patches import gpt_oss_grouped_qlora as GQ
+    before = dict(GQ.FOLD_STATS)
+    assert GQ._folded(None, None, None, (None, scale), None, False, None) is None
+    assert GQ.FOLD_STATS == before

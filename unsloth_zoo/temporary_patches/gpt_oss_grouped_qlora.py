@@ -520,7 +520,14 @@ def grouped_qlora_forward(experts, hidden_states, router_indices, routing_weight
     xg = hidden_states[sorted_tokens]
     gu_lora = lora["gate_up"] if lora is not None else None
     dn_lora = lora["down"] if lora is not None else None
-    gate_up = mu._base_grouped_mm(xg, offsets, gu_w, recompute)
+    # LoRA folded into the base GEMM (moe_lora_fold): base + s (x @ A) @ B accumulates in fp32 and rounds once. The
+    # separated sum rounds the base to bf16 first, which drops most of a LoRA delta below half a bf16 ulp (early in
+    # training) and costs two more launches; the fold returns None where it does not apply (separated path then).
+    gate_up = _folded(xg, offsets, gu_projs, gu_lora, gu_w, recompute, dtype)
+    if gate_up is not None:
+        gu_lora = None
+    else:
+        gate_up = mu._base_grouped_mm(xg, offsets, gu_w, recompute)
     # Fused epilogues (gpt_oss_fused_glue): the same roundings in one pass each, else the eager chain below.
     # The kernel adds the bias unrounded: equal to eager's bias.to(acc_dtype) only for a bf16 bias or fp32 accumulate
     # (checked before _fused_glue, whose first call runs the self-check).
@@ -540,7 +547,11 @@ def grouped_qlora_forward(experts, hidden_states, router_indices, routing_weight
             gate_up = gate_up + (d_gu * gu_lora[1]).to(acc_dtype)
         gated = _gpt_oss().swiglu_torch_forward(gate_up, experts.alpha, experts.limit, dtype = torch.float32).to(dtype)
     del gate_up, d_gu
-    out = mu._base_grouped_mm(gated, offsets, dn_w, recompute)
+    out = _folded(gated, offsets, dn_projs, dn_lora, dn_w, recompute, dtype)
+    if out is not None:
+        dn_lora = None
+    else:
+        out = mu._base_grouped_mm(gated, offsets, dn_w, recompute)
     d_dn = _lora_unscaled(gated, offsets, dn_projs, dn_lora, dtype) if dn_lora is not None else None
     y = None
     if glue is not None:
@@ -553,6 +564,26 @@ def grouped_qlora_forward(experts, hidden_states, router_indices, routing_weight
     del out, d_dn
     return _combine(y, routing_weights, sorted_tokens, expert_ids, sorted_idx, num_tokens, top_k).view(
         batch_size, -1, experts.hidden_size)
+
+
+FOLD_STATS = {"folded": 0, "declined": 0}
+
+
+def _folded(x, offsets, projs, lora, weight_provider, recompute, dtype):
+    """x @ W + scaling * (x @ A) @ B for one projection via moe_lora_fold, or None (no LoRA, a non-float, zero or
+    extreme scaling, UNSLOTH_MOE_LORA_FOLD=0, a trace, or a GEMM the Triton grouped policy keeps on the per-expert
+    loop)."""
+    if lora is None or not isinstance(lora[1], (int, float)) or isinstance(lora[1], bool):
+        return None
+    from . import moe_lora_fold as lf
+    if not lf.lora_fold_enabled() or not lf._SCALE_MIN <= abs(lora[1]) <= lf._SCALE_MAX:
+        return None
+    A, B = _lora_operands(projs, lora[0], dtype, x)
+    if lf.lora_fold_decline_reason(x, A, B, _base_layer_params(projs[0])["weight"]) is not None:
+        FOLD_STATS["declined"] += 1
+        return None
+    FOLD_STATS["folded"] += 1
+    return lf._GroupedLoraFold.apply(x.contiguous(), A, B, offsets, float(lora[1]), weight_provider, recompute, None)
 
 
 def _lora_unscaled(x, offsets, projs, lora, dtype):
