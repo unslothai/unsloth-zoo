@@ -1231,13 +1231,12 @@ def _blend_checkpoint_routing(top_k_index, top_k_weights, index, weights):
     picked a different set takes no router gradient: the replay's weights are normalized over experts
     the loss never used, so their gradient would reach an expert the first pass did not select, and the
     first pass's set has no differentiable weights here. Aligned [T, k] weights are matched per slot;
-    dense [T, E] weights line up already. The set check runs both ways: one way suffices for distinct
-    ids, but a repeated masked id (E, expert parallel) can hide a new expert ([0, E, E] then [0, 1, E]). ``where`` keeps a nonfinite value in one slot out of
-    the others. When nothing changed (``index`` equals ``top_k_index``) the values are bitwise
-    ``top_k_weights`` and so is the gradient."""
+    dense [T, E] weights line up already. The set check runs both ways: a repeated masked id (E, expert
+    parallel) can hide a new expert ([0, E, E] then [0, 1, E]). ``where`` keeps a nonfinite value out of
+    the other slots. When nothing changed the values and gradient are bitwise ``top_k_weights``'s."""
     if top_k_weights.shape == top_k_index.shape:
         match = index.unsqueeze(-1) == top_k_index.unsqueeze(-2)          # [T, k, k]
-        same_set = (match.any(-1) & match.any(-2)).all(-1, keepdim = True)  # [T, 1]
+        same_set = (match.any(-1) & match.any(-2)).all(-1, keepdim = True)
         aligned = torch.where(match, top_k_weights.unsqueeze(-2), 0).sum(-1)
         delta = aligned - aligned.detach()
     else:
