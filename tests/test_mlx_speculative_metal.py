@@ -2685,6 +2685,26 @@ def test_qwen4_attention_fuses_qkv_and_prep_qk_bit_for_bit(monkeypatch, caplog):
     c_fus2 = make_prompt_cache(lm)[-1]
     fus_out2 = inference._prepare_qkv_fused(attn, q_p, k_p, v_p, c_fus2, pos3, bindings)
     assert all(mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item() for a, b in zip(ref_out, fus_out2))
+
+    def verified(width):
+        run = _clone(cache)
+        hidden, _, transaction, logits = lm.speculative_verify_logits(mx.array([ids[0][24 : 24 + width]]), run, lambda lg: lg)
+        transaction.abort()
+        return _state(SimpleNamespace(logits = logits, hidden_states = [hidden]), run)
+    with inference.exact_batch_invariant_decode(model):   # Exact keeps mlx-vlm's prep
+        qk_calls.clear()
+        verified(5)
+        assert not qk_calls
+    from unsloth_zoo.mlx import matmul
+    if matmul.lane_qmm_available():   # lane verify scopes need the lane kernel
+        with inference.exact_batch_invariant_decode(model), inference.row_invariant_lane_projections(model):
+            for width in (3, 5):
+                with monkeypatch.context() as patch:
+                    patch.setattr(inference, "_PREP_QK_VERIFY_MIN_ROWS", 99)
+                    stock = verified(width)
+                qk_calls.clear()
+                assert _same(stock, verified(width)) and _same(stock, verified(width))
+                assert qk_calls == [[(1, h, width, attn.head_dim) for h in (attn.num_attention_heads, attn.num_key_value_heads)]] * 2 * full_attn
     qkv_calls.clear()
     qk_calls.clear()
     monkeypatch.setenv("UNSLOTH_MLX_FUSED_QWEN4_ATTN", "0")
