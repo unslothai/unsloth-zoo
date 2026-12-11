@@ -6711,6 +6711,57 @@ def _speculative_draft_gb(speculative_config, target_model_name, target_revision
     return _select_draft_weight_files(files, load_format, index)
 
 
+def _speculative_draft_config(speculative_config):
+    draft = speculative_config.get("model", None)
+    if not draft or not isinstance(draft, str): return None
+    try:
+        if os.path.isdir(draft):
+            path = os.path.join(draft, "config.json")
+        elif _HUB_REPO_ID.match(draft):
+            from huggingface_hub import hf_hub_download
+            path = hf_hub_download(draft, "config.json", revision = speculative_config.get("revision", None))
+        else:
+            return None
+        with open(path, "r", encoding = "utf-8") as f:
+            config = json.load(f)
+    except Exception:
+        return None
+    return config if isinstance(config, dict) else None
+
+
+_DRAFT_MOE_KEYS = ("num_experts", "num_local_experts", "n_routed_experts", "moe_num_experts")
+
+
+def _speculative_draft_rank_gb(speculative_config, draft_gb, tensor_parallel_size):
+    # vLLM gives a dense draft the target's TP unless draft_tensor_parallel_size says otherwise.
+    tp = max(int(tensor_parallel_size or 1), 1)
+    if tp <= 1 or not draft_gb or draft_gb <= 0: return draft_gb
+    if speculative_config.get("method", None) != "draft_model": return draft_gb
+    if speculative_config.get("draft_tensor_parallel_size", None) not in (None, tp): return draft_gb
+    if speculative_config.get("quantization", None) is not None: return draft_gb
+    config = _speculative_draft_config(speculative_config)
+    if config is None or config.get("model_type", None) == "mlp_speculator": return draft_gb
+    if config.get("quantization_config", None) or config.get("compression_config", None): return draft_gb
+    if any(config.get(k, None) for k in _DRAFT_MOE_KEYS): return draft_gb
+    try:
+        hidden = int(config["hidden_size"])
+        layers = int(config["num_hidden_layers"])
+        heads  = int(config["num_attention_heads"])
+        kv     = int(config.get("num_key_value_heads", None) or heads)
+        head_dim = int(config.get("head_dim", None) or hidden // heads)
+    except Exception:
+        return draft_gb
+    if min(hidden, layers, heads, kv, head_dim) <= 0 or heads % tp: return draft_gb
+    dtype = str(config.get("torch_dtype", None) or config.get("dtype", None) or "")
+    element = 4 if "float32" in dtype else 2
+    # Replicated on every rank: up to 4 norms per layer, q / k norms and the final norm.
+    replicated = (layers * (4 * hidden + 2 * head_dim) + hidden) * (1 - 1 / tp)
+    # KV heads fewer than tp: each rank keeps one whole KV head instead of kv / tp of them.
+    if kv < tp: replicated += layers * 2 * hidden * head_dim * (1 - kv / tp)
+    rank_gb = draft_gb / tp * 1.03 + replicated * element / (1024 ** 3)  # 3% for padding, biases and layout slack
+    return min(rank_gb, draft_gb)
+
+
 def _routing_replay_will_drop_speculation(config, speculative_config, enable_prefix_caching = True):
     # Before the memory estimate: True when _routing_replay_model_runner will drop this speculation (routing replay on
     # an MoE model needs Model Runner V2 on vLLM 0.31+), so the draft is never charged. Mirrors its replay_off exits.
@@ -7887,6 +7938,8 @@ def load_vllm(
                 "KV cache estimate; lower gpu_memory_utilization if vLLM runs out of memory."
             )
             draft_gb = 0.0
+    draft_rank_gb = _speculative_draft_rank_gb(user_speculative_config, draft_gb, tensor_parallel_size) \
+        if draft_gb > 0 else draft_gb
 
     # The EP engine is data_parallel_size = world size at tp = 1 (see _vllm_expert_parallel_engine_args), and vLLM
     # splits the routed experts over ep = tp * dp ranks, so each rank holds 1 / world size of them.
@@ -7912,7 +7965,7 @@ def load_vllm(
             config, load_in_4bit = use_bitsandbytes, load_in_8bit = is_fp8,
             expert_parallel_size = expert_parallel_size,
         ),
-        extra_weight_bytes = int(draft_gb * (1024 ** 3)),
+        extra_weight_bytes = int(draft_rank_gb * (1024 ** 3)),
         # Sliding layers hold the prefill budget past their window: max(8192, max_seq_length) for vision models.
         max_num_batched_tokens = max(
             8192,
@@ -7940,7 +7993,8 @@ def load_vllm(
 
     if draft_gb > 0:
         print(
-            f"Unsloth: speculative draft weights take {draft_gb:.2f} GB, leaving about "
+            f"Unsloth: speculative draft weights take {draft_gb:.2f} GB"
+            f"{f' ({draft_rank_gb:.2f} GB per rank)' if draft_rank_gb != draft_gb else ''}, leaving about "
             f"{memory_left_for_kv_cache_gb:.2f} GB for vLLM's KV cache."
         )
 
