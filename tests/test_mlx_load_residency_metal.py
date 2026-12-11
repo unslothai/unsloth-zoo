@@ -589,6 +589,47 @@ def test_staged_rows_match_stock_once_filled(tmp_path, kind, monkeypatch):
         np.testing.assert_array_equal(_bits(actual), _bits(reference))
 
 
+def test_staged_rows_read_before_are_read_on_the_filling_thread(tmp_path, monkeypatch):
+    name, module = _table("sharded_quantized")
+    model = _lazy_copy(lambda: _holder(name, module), str(tmp_path))
+    steps = [mx.array([[7, 401, 999]]), mx.array([[401, 3, 50, 7, 60]]), mx.array([[3, 401, 7]])]
+    expected = [_site(model, name)(ids) for ids in steps]
+    offload_ple(model, str(tmp_path), 1.0)
+    table, reads, read = _site(model, name), [], zoo_offload.read_ranges
+    monkeypatch.setattr(zoo_offload, "read_ranges", lambda jobs, alongside: (reads.append((len(jobs), len(alongside))), read(jobs, alongside)))
+    fields = len(table._tables[0].fields)
+    zoo_offload.STAGED_FILLS.fills = fills = []
+    try:
+        for ids, reference in zip(steps, expected):
+            actual = table(ids)
+            fills.pop()()
+            np.testing.assert_array_equal(_bits(actual), _bits(reference))
+    finally:
+        zoo_offload.STAGED_FILLS.fills = None
+    assert reads == [(3 * fields, 0), (3 * fields, 2 * fields), (0, 3 * fields)]
+
+
+def test_offloaded_quantized_tables_warm_their_scale_planes(tmp_path, monkeypatch):
+    name, module = _table("sharded_quantized")
+    model = _lazy_copy(lambda: _holder(name, module), str(tmp_path))
+    read, spans = os.preadv, []
+
+    def preadv(fd, buffers, offset):
+        got = read(fd, buffers, offset)
+        if threading.current_thread().name == "unsloth-ple-planes":
+            spans.append((fd, offset, got))
+        return got
+
+    monkeypatch.setattr(os, "preadv", preadv)
+    offload_ple(model, str(tmp_path), 0.5)
+    table = _site(model, name)
+    table._planes.join()
+    wanted = sorted((f.fd, f.offset + t.resident * f.row_bytes, (t.rows - t.resident) * f.row_bytes)
+                    for t in table._tables for f in t.fields if f.name != "weight")
+    ours = {f.fd for t in table._tables for f in t.fields}  # other tests' warming threads may still run
+    assert len(wanted) == 2 * len(table._tables) and sorted(s for s in spans if s[0] in ours) == wanted
+
+
 def test_offloaded_rows_the_page_cache_dropped_are_read_again(tmp_path, monkeypatch):
     name, module = _table("sharded_quantized")
     model = _lazy_copy(lambda: _holder(name, module), str(tmp_path))
@@ -596,36 +637,31 @@ def test_offloaded_rows_the_page_cache_dropped_are_read_again(tmp_path, monkeypa
     expected, expected_many = _site(model, name)(ids), _site(model, name)(many)
     offload_ple(model, str(tmp_path), 1.0)
     reads, read, in_core = [], zoo_offload.read_ranges, zoo_offload._in_core
-    monkeypatch.setattr(zoo_offload, "read_ranges", lambda jobs: (reads.append(len(jobs)), read(jobs)))
+    monkeypatch.setattr(zoo_offload, "read_ranges", lambda jobs, alongside: (reads.append((len(jobs), len(alongside))), read(jobs, alongside)))
     table = _site(model, name)
     fields = sum(len(t.fields) for t in table._tables[:1])
+    # Rows read before go on this thread; once a sampled one has left the page cache, every row goes to the pool.
     for evicted in (False, False, True):
         if evicted:
-            monkeypatch.setattr(zoo_offload, "_in_core", lambda mapped, rows, row_bytes: rows >= 10)
+            monkeypatch.setattr(zoo_offload, "_in_core", lambda mapped, row, row_bytes: row >= 10)
         np.testing.assert_array_equal(_bits(table(ids)), _bits(expected))
-    assert reads == [4 * fields, 0, 2 * fields]
+    assert reads == [(4 * fields, 0), (0, 4 * fields), (4 * fields, 0)]
     for resident in (False, True, False):
-        monkeypatch.setattr(zoo_offload, "_in_core", lambda mapped, rows, row_bytes: np.full(rows.size, resident or row_bytes > 8))
+        monkeypatch.setattr(zoo_offload, "_in_core", lambda mapped, row, row_bytes: resident)
         np.testing.assert_array_equal(_bits(table(mx.array([[143]]))), _bits(module(mx.array([[143]]))))
-        assert reads[-1] == fields * (not resident)
-    # More seen rows than the sample: a spread sample of every field checked row by row, or all rows when one was evicted (here late rows of scales and biases).
+        assert reads[-1] == (fields * (not resident), fields * resident)
     table(many)
     for evicted in (False, True):
-        checks = []  # (field, rows checked, first row, last row)
-        monkeypatch.setattr(zoo_offload, "_in_core", lambda mapped, rows, row_bytes: (checks.append((id(mapped), rows.size, rows[0], rows[-1])), (rows < 100) | (row_bytes > 8) | (not evicted))[1])
+        checks = []
+        monkeypatch.setattr(zoo_offload, "_in_core", lambda mapped, row, row_bytes: (checks.append(row), not evicted)[1])
         np.testing.assert_array_equal(_bits(table(many)), _bits(expected_many))
-        assert (max(check[1] for check in checks) > 1) == evicted
-        if not evicted:  # every field of every shard, from its first seen rows to its last
-            assert len({check[0] for check in checks}) == sum(len(shard.fields) for shard in table._tables)
-            assert min(check[2] for check in checks) < 10 and max(check[3] for check in checks) > 130
+        assert len(checks) == 1 and reads[-1] == ((0, 200 * fields), (200 * fields, 0))[evicted]
     import mmap
     pages = np.frombuffer(mmap.mmap(-1, 6 * mmap.PAGESIZE), dtype = np.uint8)
     pages[[2 * mmap.PAGESIZE + 5, 3 * mmap.PAGESIZE, 5 * mmap.PAGESIZE]] = 1
-    assert in_core(pages, np.array([0, 2, 3]), mmap.PAGESIZE).tolist() == [False, True, True]
-    assert in_core(pages, np.array([0, 1]), 3 * mmap.PAGESIZE).tolist() == [False, False]
-    # One row at a time, as the sample is checked; the last two rows span a resident page and an evicted one.
-    rows = ((0, 1), (2, 1), (1, 2), (2, 1.5), (4, 0.875))
-    assert [in_core(pages, np.array([r]), int(n * mmap.PAGESIZE)).tolist() for r, n in rows] == [[False], [True], [True], [False], [False]]
+    # The last three rows span a resident page and an evicted one.
+    rows = ((0, 1), (2, 1), (3, 1), (1, 2), (0, 3), (2, 1.5), (4, 0.875))
+    assert [in_core(pages, r, int(n * mmap.PAGESIZE)) for r, n in rows] == [False, True, True, True, False, False, False]
 
 
 def test_offloaded_rows_are_never_loaded(tmp_path):
