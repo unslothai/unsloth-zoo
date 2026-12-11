@@ -341,14 +341,20 @@ def test_small_and_high_alignment_f8_e4m3_blocks_are_not_read_as_plain(tmp_path,
     store.close()
 
 
-def test_ambiguous_f8_e4m3_layout_is_refused(tmp_path):
-    """At alignment 64 a 1 x 32 table pads to 64 bytes plain or blocked: refuse instead of guessing."""
-    blocked, _ = _blocks(1, 32, seed = 3)
-    path = tmp_path / "amb.gguf"
-    _write_f8_e4m3(path, {"per_layer_token_embd.weight": (blocked, 32),
-                          "after.weight": (torch.zeros(4, 32, dtype = torch.uint8), 32)}, align = 64)
-    with pytest.raises(ValueError, match = "ambiguous"):
-        resolve_gguf_tensor_locations(str(path), ["per_layer_token_embd.weight"])
+@pytest.mark.parametrize("align", [32, 64, 128])
+def test_plain_f8_e4m3_wins_when_both_layouts_fit(tmp_path, align):
+    """Upstream type 43 is plain one-byte e4m3: a 1 x 32 plain table pads to 64 bytes at alignment 64, where the
+    33-byte block layout would also fit. It loads as plain at every alignment, never refused or read as blocks."""
+    plain = torch.full((1, 32), 0x38, dtype = torch.uint8)  # 1.0
+    plain[0, 5] = 0xB8  # -1.0
+    path = tmp_path / "plain.gguf"
+    _write_f8_e4m3(path, {"plain.weight": (plain, 32), "after.weight": (torch.zeros(4, 32, dtype = torch.uint8), 32)},
+                   align = align)
+    loc = resolve_gguf_tensor_locations(str(path), ["plain.weight"])["plain.weight"]
+    assert loc.nbytes == 32 and loc.dtype == "GGUF_F8_E4M3"
+    store = FrozenTableStore.from_gguf(str(path), "plain.weight")
+    assert _bits_equal(store.gather(torch.tensor([0])), plain.view(torch.float8_e4m3fn).float()) == 0
+    store.close()
 
 
 def test_e8m0_nan_scale_makes_its_block_nan(tmp_path):
@@ -386,7 +392,8 @@ def test_f8_e4m3_blocks_decode_without_a_float8_cast(tmp_path, monkeypatch):
     bitwise equal to the native cast, all 256 codes included."""
     codes = torch.arange(256, dtype = torch.uint8)
     native = codes.view(torch.float8_e4m3fn).float()
-    assert _bits_equal(fts._e4m3_bits_to_float(codes), native) == 0
+    # Every code, NaNs (0x7f / 0xff) included, has the native cast's exact float32 bits.
+    assert torch.equal(fts._e4m3_bits_to_float(codes).view(torch.int32), native.view(torch.int32))
     blocked, want = _blocks(64, 64, seed = 9)
     path = tmp_path / "nofp8.gguf"
     _write_f8_e4m3(path, {"per_layer_token_embd.weight": (blocked, 64)})

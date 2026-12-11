@@ -445,21 +445,15 @@ def _gguf_type_of(st_dtype: str) -> Optional[int]:
 
 
 def _gguf_f8_e4m3_layout(name: str, path: str, rows: int, columns: int, span: int, align: int):
-    """(dtype, nbytes) of a ggml type 43 tensor: plain F8_E4M3 (one byte per value) or [e8m0, 32 x e4m3] blocks,
-    whichever payload fits the bytes the file gives it (``span``: up to the next tensor or the end of the file).
-    A payload fits when it is no longer than the span and the span is no longer than the payload padded to the
-    alignment. When both or neither fit, the layout is refused rather than guessed."""
+    """(dtype, nbytes) of a ggml type 43 tensor from the bytes the file gives it (``span``: up to the next tensor
+    or the end of the file). A payload fits when it is no longer than the span and the span is no longer than the
+    payload padded to the alignment. Type 43 is plain one-byte F8_E4M3 upstream, so plain wins whenever it fits;
+    [e8m0, 32 x e4m3] blocks only when they fit and plain cannot (the 1/32 scale bytes are really there)."""
     plain, blocked = rows * columns, rows * (columns // 32) * 33
     pad = lambda n: (n + align - 1) // align * align  # noqa: E731
-    fits = [(dt, n) for dt, n in ((_GGUF_PREFIX + "F8_E4M3", plain), (_GGUF_F8_E4M3_B32, blocked))
-            if n <= span <= pad(n)]
-    if len(fits) == 1:
-        return fits[0]
-    raise ValueError(
-        f"Unsloth: GGUF tensor {name} in {path} is ggml type 43 with {span} bytes before the next tensor; plain "
-        f"F8_E4M3 takes {plain} ({pad(plain)} aligned) and [e8m0, 32 x e4m3] blocks take {blocked} "
-        f"({pad(blocked)} aligned), so its layout is " + ("ambiguous." if fits else "neither.")
-    )
+    if blocked <= span <= pad(blocked) and not plain <= span <= pad(plain):
+        return _GGUF_F8_E4M3_B32, blocked
+    return _GGUF_PREFIX + "F8_E4M3", plain
 
 
 def _fp8_view_supported(device: torch.device) -> bool:
@@ -468,14 +462,30 @@ def _fp8_view_supported(device: torch.device) -> bool:
 
 
 def _e4m3_bits_to_float(raw: torch.Tensor) -> torch.Tensor:
-    """e4m3fn bytes to float32 with integer ops only (any device): exact, 0x7f / 0xff are NaN."""
+    """e4m3fn bytes to float32 with integer ops only (any device), bitwise equal to the native cast."""
     x = raw.to(torch.int32)
     mag = x & 0x7F
     e, m = mag >> 3, mag & 7
     normal = (((e + 120) << 23) | (m << 20)).view(torch.float32)
     value = torch.where(e == 0, m.float() * (2.0 ** -9), normal)
     value = torch.where((x & 0x80) != 0, -value, value)
-    return torch.where(mag == 0x7F, torch.full_like(value, float("nan")), value)
+    # NaN with the native cast's bits (sign | 0x7ff00000), so every code matches it bitwise.
+    nan = (((x & 0x80) << 24) | 0x7FF00000).view(torch.float32)
+    return torch.where(mag == 0x7F, nan, value)
+
+
+# 2^(e - 127) for every e8m0 byte, NaN at 0xff (OCP MX): one gather per block instead of exp2 + a NaN select.
+_E8M0_SCALE = torch.exp2(torch.arange(256, dtype=torch.float32) - 127.0)
+_E8M0_SCALE[255] = float("nan")
+_E8M0_SCALE_ON: Dict[torch.device, torch.Tensor] = {}
+
+
+def _e8m0_scale(e8m0: torch.Tensor) -> torch.Tensor:
+    table = _E8M0_SCALE_ON.get(e8m0.device)
+    if table is None:
+        table = _E8M0_SCALE_ON.setdefault(e8m0.device, _E8M0_SCALE.to(e8m0.device))
+    # take is the cheapest gather on CUDA / CPU; plain indexing elsewhere (MPS).
+    return torch.take(table, e8m0.long()) if _fp8_view_supported(e8m0.device) else table[e8m0.long()]
 
 
 def make_f8_e4m3_block32_decode(columns: int):
@@ -490,9 +500,7 @@ def make_f8_e4m3_block32_decode(columns: int):
             raise ValueError(f"Unsloth: F8_E4M3 block rows of {columns} columns take {blocks * 33} bytes, got "
                              f"{tuple(raw.shape)}.")
         raw = raw.view(raw.shape[0], blocks, 33)
-        e8m0 = raw[..., :1]
-        # OCP MX: an e8m0 scale of 0xff is NaN for the whole block.
-        scale = torch.where(e8m0 == 0xFF, float("nan"), torch.exp2(e8m0.float() - 127.0))
+        scale = _e8m0_scale(raw[..., :1])
         if _fp8_view_supported(raw.device):
             values = raw[..., 1:].contiguous().view(torch.float8_e4m3fn).float()
         else:
