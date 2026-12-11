@@ -1298,16 +1298,14 @@ def _offsets_traced_here():
 
 
 def _grouped_mm_traced(inputs, weight, offsets):
-    # torch.func transforms: the opaque op has no forward-AD rule (jvp tangents read as zero) and the Function below
-    # lacks the setup_context / jvp form, so both take the plain loop.
+    # torch.func: the opaque op has no forward-AD rule (jvp tangents read as zero); the Function lacks setup_context/jvp.
     functorch = _functorch_transform_active()
     if not functorch and not (torch.is_grad_enabled() and (inputs.requires_grad or weight.requires_grad)):
         if _MANUAL_GROUPED_MM_OP is not None:
             return _MANUAL_GROUPED_MM_OP(inputs, weight, offsets, _autocast_dtype(inputs.device.type))
     if weight.shape[0] == 0:
         return inputs.new_zeros((inputs.shape[0], weight.shape[-1]))
-    # Strict export drops a Python autograd.Function's grad_fn, jit cannot record one, and inference tensors cannot be
-    # saved: those keep the plain loop too.
+    # Strict export drops an autograd.Function's grad_fn, jit cannot record one, and inference tensors cannot be saved.
     if (
         functorch or torch.jit.is_tracing() or _exporting()
         or (weight.requires_grad and inputs.is_inference())
@@ -1336,8 +1334,7 @@ def _grouped_mm_traced_loop(inputs, weight, expert):
 
 
 class _TracedGroupedMM(torch.autograd.Function):
-    """Saves inputs (for dW) and weight (for dX) once each: autograd through the masked loop would keep an [M, K]
-    masked copy per expert."""
+    """Saves inputs and weight once each: autograd through the masked loop would keep an [M, K] copy per expert."""
 
     @staticmethod
     def forward(ctx, inputs, weight, offsets):
@@ -1357,7 +1354,7 @@ class _TracedGroupedMM(torch.autograd.Function):
         dtype = ctx.compute_dtype
         want_dx = ctx.needs_input_grad[0] and weight is not None
         want_dw = ctx.needs_input_grad[1] and inputs is not None
-        # Only when autocast is on: a disabled autocast context still looks up the device's autocast dtype (meta has none).
+        # Only with autocast on: a disabled context still looks up the device's autocast dtype, which meta lacks.
         off = _autocast_dtype(grad.device.type) is not None
         with torch.autocast(grad.device.type, enabled = False) if off else contextlib.nullcontext():
             g = grad.to(dtype)

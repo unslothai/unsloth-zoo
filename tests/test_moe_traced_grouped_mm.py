@@ -14,7 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The traced grouped GEMM fallback runs on ATen alone: no Triton or custom-op gate."""
 import pytest
 import torch
 from torch.fx.experimental.proxy_tensor import make_fx
