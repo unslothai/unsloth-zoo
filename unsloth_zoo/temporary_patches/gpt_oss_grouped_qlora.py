@@ -576,10 +576,10 @@ def _folded(x, offsets, projs, lora, weight_provider, recompute, dtype):
     """x @ W + scaling * (x @ A) @ B for one projection via moe_lora_fold, or None (no LoRA, a non-float, zero or
     extreme scaling, UNSLOTH_MOE_LORA_FOLD=0, a trace, or a GEMM the Triton grouped policy keeps on the per-expert
     loop)."""
-    if lora is None or not isinstance(lora[1], (int, float)) or isinstance(lora[1], bool):
+    if lora is None:
         return None
     from . import moe_lora_fold as lf
-    if not lf.lora_fold_enabled() or not lf._SCALE_MIN <= abs(lora[1]) <= lf._SCALE_MAX:
+    if not lf.lora_fold_enabled() or not lf._scale_folds(lora[1], dtype):
         return None
     A, B = _lora_operands(projs, lora[0], dtype, x)
     if lf.lora_fold_decline_reason(x, A, B, _base_layer_params(projs[0])["weight"]) is not None:

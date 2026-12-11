@@ -132,13 +132,19 @@ def lora_fold_decline_reason(inputs, first, second, source):
 def _fold_mm_impl(inputs, weight, offsets, lora_in, lora_w, scale):
     mg = _mg()
     mu = _mu()
-    if mu._triton_grouped_mm_rows_ok_at_run(inputs, *weight.shape):
+    if mu._triton_grouped_mm_rows_ok_at_run(inputs, *weight.shape) or mu._cuda_capturing(inputs.device):
         if mg.triton_grouped_available(inputs.device):
             return mg.generic_grouped_mm_lora(inputs, weight, offsets, lora_in, lora_w, scale)
         mg.GENERIC_CALLS["fallback"] += 1
-    # Autocast off: the op returns the inputs' dtype.
+    # Separated, as the unfolded compiled path runs it; autocast off keeps the inputs' dtype.
     with torch.autocast(device_type = inputs.device.type, enabled = False):
-        out = mu._grouped_mm_eager(inputs, weight, offsets) + mu._grouped_mm_eager(lora_in, lora_w, offsets) * scale
+        base = mu._grouped_mm_eager_all_rows(inputs, weight, offsets)
+        E, r, N = lora_w.shape
+        if mu._triton_grouped_mm_class_on(inputs.device.index, r, N, E):
+            delta = mu._grouped_mm_triton_op_impl(lora_in, lora_w, offsets)
+        else:
+            delta = mu._grouped_mm_eager_all_rows(lora_in, lora_w, offsets)
+        out = base + delta * scale
     return out.contiguous()
 
 
@@ -277,10 +283,11 @@ def _differentiable_backward(ctx, g, x, t, first, second, weight, offsets, s):
     need_x, need_a, need_b = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
     gx = ga = gb = None
     pre, post = _scale_sites(s)
-    u = mu._grouped_mm_eager(g, _scaled(second, pre).transpose(-2, -1), offsets) if (need_x or need_a) else None
+    u = mu._rows_to(mu._grouped_mm_eager(g, _scaled(second, pre).transpose(-2, -1), offsets), g.shape[0]) \
+        if (need_x or need_a) else None
     if need_x:
-        gx = mu._grouped_mm_eager(g, _weight_t(ctx.weight_provider, weight), offsets) \
-            + _scaled(mu._grouped_mm_eager(u, first.transpose(-2, -1), offsets), post)
+        gx = mu._rows_to(mu._grouped_mm_eager(g, _weight_t(ctx.weight_provider, weight), offsets)
+                         + _scaled(mu._grouped_mm_eager(u, first.transpose(-2, -1), offsets), post), g.shape[0])
     if need_a:
         ga = _scaled(mu._grouped_mm_fp16_wgrad_eager(x, u, offsets), post)
     if need_b:
@@ -291,14 +298,18 @@ def _differentiable_backward(ctx, g, x, t, first, second, weight, offsets, s):
 _SCALE_MIN, _SCALE_MAX = 2.0 ** -24, 2.0 ** 24
 
 
+def _scale_folds(scaling, dtype):
+    if isinstance(scaling, bool) or not isinstance(scaling, (int, float)):
+        return False   # a tensor scaling would need a host read
+    if not _SCALE_MIN <= abs(scaling) <= _SCALE_MAX:   # also NaN
+        return False
+    # fp16, |s| < 1: s * B and s * T would underflow in fp16.
+    return not (dtype == torch.float16 and abs(scaling) < 1.0)
+
+
 def _prepare_lora(inputs, lora):
     first, second, scaling = lora
-    if isinstance(scaling, bool) or not isinstance(scaling, (int, float)):
-        return None   # a tensor scaling would need a host read
-    if not _SCALE_MIN <= abs(scaling) <= _SCALE_MAX:   # also NaN
-        return None
-    if inputs.dtype == torch.float16 and abs(scaling) < 1.0:
-        # fp16, |s| < 1: s * B and s * T would underflow small entries in fp16; the separated path scales dY.
+    if not _scale_folds(scaling, inputs.dtype):
         return None
     first = first.to(inputs.dtype).contiguous()
     second = second.to(inputs.dtype).contiguous()
