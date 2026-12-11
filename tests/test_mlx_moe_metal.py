@@ -615,13 +615,16 @@ def test_plain_moe_keeps_qwen35_on_its_existing_route():
         assert not block._unsloth_moe_routed.plain_enabled
 
 
-def test_plain_moe_qwen4_leaves_speculative_calls_native():
-    block = _plain_qwen4(256)
+def test_plain_moe_qwen4_serves_a_speculative_calls_decode_steps():
+    block, x = _plain_qwen4(256), mx.random.normal((3, 1, 512)).astype(mx.bfloat16)
+    reference, single = block(x), block(x[:1])
+    mx.eval(reference, single)
     with fusion.inference_scopes(block):
         block.__dict__["_unsloth_speculative_call"] = 1
         routed = block._unsloth_moe_routed
-        assert routed.plain(block, mx.ones((1, 1, 512), mx.bfloat16), lambda: None) is None
-        assert not routed.plain_built
+        _equal(routed.plain(block, x[:1], lambda: single), single)
+        _equal(routed.batch(block, x, lambda: reference), reference)
+        assert routed.plain_plan.verdict is True and routed.batch_plans[3].verdict is True
 
 
 @pytest.mark.parametrize("low", [0, 4])
