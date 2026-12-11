@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU LoRA scales on the rank side: no [tokens, out_features] multiply, same bits for power of two scalings."""
-
 from __future__ import annotations
 
 import copy
@@ -44,8 +42,6 @@ class _Net(torch.nn.Module):
 
 
 class _WideMuls(TorchDispatchMode):
-    """Counts multiplies over a whole LoRA output (ROWS x out_features), forward and backward."""
-
     def __init__(self):
         super().__init__()
         self.count = 0
@@ -111,7 +107,6 @@ def _run(model, x, amp, patched, stock):
     return out, loss, grads, muls.count
 
 
-# (dtype of the frozen weights and input, autocast dtype)
 _PRECISIONS = [(torch.float32, None), (torch.bfloat16, torch.bfloat16), (torch.float32, torch.bfloat16)]
 
 
@@ -199,7 +194,7 @@ def test_installed_by_cpu_training_defaults(monkeypatch, stock_forward):
     monkeypatch.delenv("UNSLOTH_CPU_LORA_RANK_SCALING", raising = False)
     trainer.install_cpu_training_defaults()
     assert getattr(LoraLinear.forward, "_unsloth_cpu", False)
-    assert ops.patch_peft_lora_rank_side_scaling()  # idempotent
+    assert ops.patch_peft_lora_rank_side_scaling()
     assert LoraLinear.forward._unsloth_original is stock_forward
 
 

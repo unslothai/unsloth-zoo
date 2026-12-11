@@ -1251,14 +1251,10 @@ def patch_peft_lora_autocast_input():
 
 
 def _rank_side_scaling(layer, x, args, kwargs):
-    """PEFT forms lora_B(lora_A(x)) * scaling: a full [tokens, out_features] multiply forward and backward per LoRA
-    layer, even at scaling 1. A power of two scales exactly, so lora_B(lora_A(x) * scaling) has the same bits with the
-    multiply on the [tokens, r] side (or none at scaling 1). Returns the active (adapter, scaling) pairs when every
-    one is vanilla, bias free and power of two scaled on a CPU input, else None (PEFT's forward runs). Compiled
-    layers keep PEFT's graph: Inductor fuses the multiply there, and the moved one measured slower (Qwen3-0.6B, 4
-    threads: +2.4% per step)."""
+    """(adapter, scaling) pairs for the rank side, or None for PEFT's forward. Power-of-two scales keep bits exact."""
     if not isinstance(x, torch.Tensor) or x.device.type != "cpu" or args or kwargs:
         return None
+    # Compiled: keep PEFT's graph (Inductor fuses the multiply; moving it was +2.4% per step, Qwen3-0.6B, 4 threads).
     if torch.compiler.is_compiling():
         return None
     if getattr(layer, "disable_adapters", True) or getattr(layer, "merged", True):
@@ -1285,7 +1281,6 @@ def _rank_side_scaling(layer, x, args, kwargs):
 
 
 def patch_peft_lora_rank_side_scaling():
-    """CPU LoRA: scale on the rank side (exact for power of two scalings); UNSLOTH_CPU_LORA_RANK_SCALING=0 disables."""
     try:
         from peft.tuners.lora.layer import Linear as LoraLinear
     except Exception:
