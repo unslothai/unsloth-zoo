@@ -119,3 +119,43 @@ def test_catch_all_helper_caps_memory(monkeypatch):
         assert R._catch_all_helper[4] is None and R._catch_all_helper[0] is not helper
     finally:
         R._stop_catch_all_helper()
+
+
+@pytest.mark.parametrize("value", ["inf", "nan"])
+def test_non_finite_limit_is_rejected(monkeypatch, value):
+    monkeypatch.setenv("UNSLOTH_RL_REWARD_MAX_MEMORY_MB", value)
+    with pytest.raises(ValueError, match = "finite"):
+        R._resolve_memory_limit(None)
+
+
+def test_non_linux_limit_warns(monkeypatch):
+    monkeypatch.setattr(R.sys, "platform", "darwin")
+    monkeypatch.setattr(R, "_memory_limit_warned", False)
+    with pytest.warns(UserWarning, match = "Linux only"):
+        R._resolve_memory_limit(512)
+
+
+def _play_after_helper_died(strategy, n):
+    R._stop_catch_all_helper()  # what a broken reply pipe does mid-call
+    return strategy(n)
+
+
+def test_helper_restart_keeps_requested_limit(monkeypatch):
+    monkeypatch.delenv("UNSLOTH_RL_REWARD_MAX_MEMORY_MB", raising = False)
+    strategy = create_locked_down_function(
+        "def strategy(n):\n"
+        "    try:\n"
+        "        return len(bytearray(n))\n"
+        "    except ValueError:\n"
+        "        return -1\n"
+        "    finally:\n"
+        "        pass\n"
+    )
+    R._stop_catch_all_helper()
+    try:
+        play = execute_with_time_limit(60, memory_limit_mb = 512)(_play_after_helper_died)
+        with pytest.raises(MemoryError):
+            play(strategy, BIG)
+        assert R._catch_all_helper[4] == 512 << 20
+    finally:
+        R._stop_catch_all_helper()

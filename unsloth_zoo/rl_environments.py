@@ -35,7 +35,7 @@ import types
 import __future__
 import builtins as _py_builtins
 import unicodedata
-import os, gc, time, statistics
+import os, gc, time, statistics, math, warnings
 import collections
 import io
 import pickle
@@ -1133,6 +1133,7 @@ class RemoteTracebackError(RuntimeError):
     pass
 
 _MEMORY_LIMIT_ENV = "UNSLOTH_RL_REWARD_MAX_MEMORY_MB"
+_memory_limit_warned = False
 
 def _resolve_memory_limit(memory_limit_mb = None):
     """Bytes a reward child may allocate, from the argument or UNSLOTH_RL_REWARD_MAX_MEMORY_MB; None = unbounded."""
@@ -1144,8 +1145,15 @@ def _resolve_memory_limit(memory_limit_mb = None):
             memory_limit_mb = float(value)
         except ValueError:
             raise ValueError(f"Unsloth: {_MEMORY_LIMIT_ENV} must be a number of MiB, got {value!r}")
+    if not math.isfinite(memory_limit_mb):
+        raise ValueError(f"Unsloth: the reward memory limit must be a finite number of MiB, got {memory_limit_mb!r}")
     if memory_limit_mb <= 0:
         return None
+    if not sys.platform.startswith("linux"):
+        global _memory_limit_warned
+        if not _memory_limit_warned:
+            _memory_limit_warned = True
+            warnings.warn("Unsloth: the RL reward memory limit is Linux only and is ignored on " + sys.platform, stacklevel = 3)
     return int(memory_limit_mb * 1024 * 1024)
 pass
 
@@ -1310,6 +1318,8 @@ pass
 # (process, request conn, reply conn, owner pid, memory limit); replaced only after a timeout kills it.
 _catch_all_helper = None
 _KEEP_LIMIT = object()
+# Last limit a caller asked for, so a restart after the helper dies keeps it.
+_catch_all_limit = _KEEP_LIMIT
 
 # The helper can write any bytes to the reply pipe: rebuild only plain data (pickle's "Restricting Globals").
 _INERT_GLOBALS = _NARROW_EXCEPTIONS | {"complex", "set", "frozenset", "bytearray", "range", "slice"}
@@ -1372,11 +1382,12 @@ def _stop_catch_all_helper():
 pass
 
 def _ensure_catch_all_helper(memory_limit = _KEEP_LIMIT):
-    global _catch_all_helper
+    global _catch_all_helper, _catch_all_limit
     helper = _catch_all_helper
     if memory_limit is _KEEP_LIMIT:
-        # A restart keeps the running helper's limit; a first start reads the environment.
-        memory_limit = helper[4] if helper is not None else _resolve_memory_limit()
+        # A restart keeps the last requested limit; a first start reads the environment.
+        memory_limit = _catch_all_limit if _catch_all_limit is not _KEEP_LIMIT else _resolve_memory_limit()
+    _catch_all_limit = memory_limit
     if (
         helper is not None and helper[3] == os.getpid() and helper[0].poll() is None
         and helper[4] == memory_limit
