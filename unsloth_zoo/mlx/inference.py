@@ -5823,6 +5823,42 @@ METAL_FUNC void grouped_dot(thread typename Dots<T, GS, BITS, OUT, FAST>::Proj* 
   UNROLL for (int r = 0; r < ROWS; ++r) if (r < count)
     UNROLL for (int i = 0; i < P * OUT; ++i) result[r][i] = simd_sum(result[r][i]);
 }
+
+// grouped_dot with the loops turned, so more outputs fit a SIMD group: a block's activations load once per row, then
+// each output's codes load and meet every row. Each route's sum keeps grouped_dot's expression and order.
+template <typename T, int GS, int BITS, int OUT, int FAST, int ROWS, int P, typename X>
+METAL_FUNC void grouped_dot_wide(thread typename Dots<T, GS, BITS, OUT, FAST>::Proj* proj, const device X* x,
+                                 thread uint* rr, uint count, int K, int top_k, uint lane,
+                                 thread float (&result)[ROWS][P * OUT]) {
+  static_assert(8 % BITS == 0, "whole-byte codes");
+  typedef Dots<T, GS, BITS, OUT, FAST> D;
+  constexpr int V = D::values_per_thread;
+  for (int k = 0; k < K; k += D::block_size) {
+    if (FAST || k + lane * V < K) {
+      thread float xt[ROWS][V];
+      float sum[ROWS];
+      UNROLL for (int r = 0; r < ROWS; ++r) if (r < count)
+        sum[r] = load_terms_x<T, float, V, BITS>(x + size_t(rr[r] / top_k) * K + k + lane * V, xt[r]);
+      UNROLL for (int p = 0; p < P; ++p) {
+        UNROLL for (int o = 0; o < OUT; ++o) {
+          Terms<float, V, BITS> terms;
+          terms.load(proj[p].w + o * K * D::lane::bytes_per_pack / D::lane::pack_factor);
+          const float scale = proj[p].s[o * (K / GS)] * code_unit<BITS>();
+          const float bias = proj[p].b[o * (K / GS)];
+          UNROLL for (int r = 0; r < ROWS; ++r) if (r < count)
+            result[r][p * OUT + o] += scale * terms.dot(xt[r]) + sum[r] * bias;
+        }
+      }
+    }
+    UNROLL for (int p = 0; p < P; ++p) {
+      proj[p].w += D::block_size * D::lane::bytes_per_pack / D::lane::pack_factor;
+      proj[p].s += D::block_size / GS;
+      proj[p].b += D::block_size / GS;
+    }
+  }
+  UNROLL for (int r = 0; r < ROWS; ++r) if (r < count)
+    UNROLL for (int i = 0; i < P * OUT; ++i) result[r][i] = simd_sum(result[r][i]);
+}
 """
 
 _GROUPED_COMBINE = r"""
@@ -5912,6 +5948,20 @@ def _grouped_down_kernel(half_codes):
 
 
 @functools.cache
+def _grouped_gate_up_wide(half_codes):
+    try:
+        return mx.fast.metal_kernel(
+            name = "unsloth_moe_grouped_gate_up_wide",
+            input_names = ["wg", "sg", "bg", "wu", "su", "bu", "x", "experts", "routes", "counts"],
+            output_names = ["y"], header = _grouped_header(half_codes),
+            source = _grouped_projection_source(True).replace("grouped_dot<", "grouped_dot_wide<"),
+            ensure_row_contiguous = False,
+        )
+    except (AttributeError, OSError, RuntimeError, TypeError):
+        return None
+
+
+@functools.cache
 def _grouped_inputs():
     return mx.fast.metal_kernel(
         name = "unsloth_grouped_inputs", input_names = ["x"], output_names = ["prepared"],
@@ -5955,7 +6005,7 @@ def _grouped_kernels(half_codes = False):
 
 
 def _grouped_routed(x, inds, scores, shared, s, tensors, group_size, bits, down_quant = None, half_codes = False,
-                    combine_down = False):
+                    combine_down = False, wide_gate_up = False):
     """`_routed_down(_routed_gate_up(...))` of affine experts with each expert's routes grouped into tiles, or None.
 
     Each route keeps the routed kernels' dot product and the combine preserves slot order.
@@ -5993,8 +6043,9 @@ def _grouped_routed(x, inds, scores, shared, s, tensors, group_size, bits, down_
         k, n = a.shape[-1], weights[0][0].shape[1]
         group_size, bits = quants[not gate]
         fast = _one_row_kernel("affine", group_size, bits, a.dtype, k, n, *weights[0])
-        per_simd = _GATE_UP_ROWS if gate else _DOWN_ROWS
-        return (gate_up if gate else down)(
+        wide = gate and wide_gate_up and _grouped_gate_up_wide(half_codes)
+        per_simd = _WIDE_GATE_UP_ROWS if wide else _GATE_UP_ROWS if gate else _DOWN_ROWS
+        return (wide or (gate_up if gate else down))(
             inputs = [*(t for p in weights for t in p), operand(a, bits, fast), owners, routed, counts],
             template = [("T", a.dtype), ("GS", group_size), ("BITS", bits), ("OUT", per_simd), ("FAST", fast), ("TILE", tile),
                         ("P", 2 if gate else 1), ("TOP", top_k if gate else 1), ("K", k), ("N", n)],
@@ -6024,14 +6075,17 @@ def _grouped_routed(x, inds, scores, shared, s, tensors, group_size, bits, down_
 
 _GROUPED_ROW_BITS_WITH_NAX = 20
 _GROUPED_THREE_BIT_ROWS_WITH_NAX = 3
+# Fast Verify blocks from this many rows read gate/up through grouped_dot_wide; narrower blocks lose by it.
+_GROUPED_WIDE_GATE_UP_MIN_ROWS = 7
+_WIDE_GATE_UP_ROWS = 4
 
 
 def _grouped_verify_options(rows, bits, down_bits, fast_verify):
     if not (fast_verify and 4 < rows <= _VERIFY_FUSED_ROWS and _verify_nax_available()):
-        return False, False
+        return False, False, False
     half_codes = 8 % bits != 0 or 8 % down_bits != 0
     combine = down_bits in (4, 5, 6)
-    return half_codes, rows <= _GROUPED_DOWN_SIMDS and combine
+    return half_codes, rows <= _GROUPED_DOWN_SIMDS and combine, rows >= _GROUPED_WIDE_GATE_UP_MIN_ROWS and 8 % bits == 0
 
 
 def _grouped_choice_key(base, operands, tensors, gate_quant, down_quant, options):
