@@ -1,0 +1,25 @@
+"""smart_resize shrank the short side to 0 for an extreme aspect ratio under a small max_pixels, so fetch_image then failed in PIL."""
+from PIL import Image
+
+from unsloth_zoo.vision_utils import fetch_image, smart_resize
+
+
+def test_extreme_aspect_ratio_keeps_one_factor_on_the_short_side():
+    height, width = smart_resize(28, 5600, max_pixels = 100352)
+    assert height == 28
+    assert width > 0 and width % 28 == 0
+
+
+def test_both_dimensions_are_always_positive_multiples_of_the_factor():
+    for h, w in [(28, 5600), (5600, 28), (30, 6000), (6000, 30)]:
+        out = smart_resize(h, w, max_pixels = 100352)
+        assert all(d >= 28 and d % 28 == 0 for d in out), (h, w, out)
+
+
+def test_ordinary_downscale_is_unchanged():
+    assert smart_resize(4000, 3000, max_pixels = 1_000_000) == (1148, 840)
+
+
+def test_fetch_image_with_a_thin_strip_and_a_small_max_pixels():
+    image = fetch_image({"image": Image.new("RGB", (5600, 28)), "max_pixels": 100352})
+    assert image.height == 28 and image.width > 0
