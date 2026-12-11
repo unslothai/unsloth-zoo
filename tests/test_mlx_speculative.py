@@ -542,7 +542,8 @@ def test_a_trimmed_round_verifies_the_width_its_drafts_pay_for(monkeypatch):
         pytest.skip("the engine round below needs real mlx streams and mlx_vlm.speculative; the controller checks above ran")
     from unsloth_zoo.mlx.speculative import ContextDrafter, ContextRow, mx
     c = DraftController(max_depth = 7, max_copy = 12, min_window = 4, probe_every = 2, probe_backoff = 8)
-    c.trims, c.cycle_cost[1], s = True, controller.cycle_cost[1], [RowState(c.new_reply(), remaining = 200)]
+    c.trims, c.cycle_cost[1], s = True, _CycleCosts(), [RowState(c.new_reply(), remaining = 200)]
+    [c.cycle_cost[1].observe(w, 0.02 + 0.002 * w) for w in range(2, 9) for _ in range(2)]   # cycles priced like the verifies below
     assert c.plan(s).kind == "plain" and [c.record_plain(s, 4, 0.058, 0.0145) for _ in range(2)]
     c.verify_cost.update({1: {w: _Ema(0.02 + 0.002 * w, 5) for w in range(2, 9)}, 2: {11: _Ema(0.04, 5)}})
     c.draft_cost[7], c.steps, c._next_probe, c._credit, c._measured_at[(1, "plain")] = _Ema(0.005, 5), 100.0, 0.0, 1.0, 100.0
@@ -556,6 +557,8 @@ def test_a_trimmed_round_verifies_the_width_its_drafts_pay_for(monkeypatch):
     emitted = _bare_engine(SpeculativeEngine, controller = c, drafter = drafter, _rows = r, _cache = [], _stream = mx.default_stream(mx.default_device()), _verify = lambda x: (mx.zeros((2, x.shape[1], 4)), mx.zeros((2, x.shape[1], 4)), SimpleNamespace(validate = lambda _a: None, commit = committed.append)), _observe_extension = lambda *_a: None, _prepare_next_plan = lambda: None, _time_cycle = lambda *_a: None)._round(mixed, s2)
     c.record_round(RoundPlan("round", rows = (RowPlan("draft", 2), RowPlan("draft", 5)), split = True), s2, [1, 1], seconds = 0.06, draft_seconds = 0.01)
     c.draft_acceptance[:], s[0].stats.draft[:], c.verify_cost[1], c._current, c._next_probe, s[0].stats.probe_at["draft"] = [_Ema(0.1, 50) for _ in range(7)], [_Ema(0.1, 50) for _ in range(7)], {w: _Ema(0.03 + 0.005 * w, 5) for w in range(2, 9)}, (1, "plain"), 1000, s[0].stats.tokens
+    c.cycle_cost[1] = _CycleCosts()
+    [c.cycle_cost[1].observe(w, 0.03 + 0.005 * w) for w in range(2, 9) for _ in range(2)]
     d2, d7 = (c._regret(RoundPlan("round", rows = (RowPlan("draft", d),)), RoundPlan("plain", 4), s) for d in (2, 7))
     assert sizes == [8, 8] and emitted == [[10, 11, 12, 99], [*range(50, 60), 88]] and [row.draft_n_accepted for row in r] == [3, 10] and committed == [[4, 11]] and c.draft_cost[7].count == 7 and c.draft_cost[3].value is None and c.draft_cost[2].value is None and d2 < (d2 + d7) / 2 < d7 and [(setattr(c, "_credit", cr) or (c.plan(s), dict(c._probing_sources))) for cr in ((d2 + d7) / 2, d7 + 1e-3)] == [(RoundPlan("plain", 4), {}), (RoundPlan("round", rows = (RowPlan("draft", 7),), split = True, trim = True), {0: "draft"})] and [SpeculativeEngine(SimpleNamespace(language_model = SimpleNamespace()), DraftController(max_depth = 3, fixed_depth = f), drafter).controller.draft_depth(2) for f in (False, True)] == [7, 2] and DraftController(max_depth = 7).draft_depth(3) == 3
     waited, done, live = [], SimpleNamespace(finished = True, draft = SimpleNamespace(prefetched = "unread")), SimpleNamespace(finished = False, draft = SimpleNamespace(prefetched = "next", prefetched_confidence = "sure"))
@@ -600,6 +603,34 @@ def test_drafter_confidences_are_calibrated_against_acceptance():
     fresh = _Calibration(2)
     assert fresh.expected([1.1, 0.9]) == pytest.approx(2.33)
     assert fresh.expected([0.9, -0.1]) == pytest.approx(2.53)
+
+
+@pytest.mark.parametrize("drafting", [(True,) * 3, (True,) * 4, (True, True, True, False)])
+def test_a_batch_falls_back_to_plain_when_its_trimmed_cycles_cost_more_than_their_verifies(drafting):
+    # Each row drafts its next block after the verify: the verify alone looks cheap, the completed cycle does not.
+    # The cycles were timed on three rows; a batch of another size in their bucket prices its rounds from them, not from a new warm-up,
+    # and a round with a row that cannot draft, or a row choosing between copying and drafting, still pays that block.
+    def planned(cycle_seconds):
+        c = DraftController(max_depth = 7)
+        c.trims, c.draft_block_depth = True, 7
+        c.draft_acceptance = [_Ema(0.8, 500) for _ in range(7)]
+        c.plain_cost[4] = _Ema(0.02, 5)
+        c.verify_cost[4] = {w: _Ema(0.02 + 0.004 * w, 5) for w in range(2, 9)}
+        c.draft_cost[7] = _Ema(1e-5, 5)
+        timed = [RowState(c.new_reply(), remaining = 500) for _ in range(3)]
+        for width in range(2, 9):
+            for _ in range(2):
+                c.observe_cycle(RoundPlan("round", rows = (RowPlan("draft", width - 1),) * 3, trim = True), timed, cycle_seconds(width))
+        c.copy_acceptance = _Ema(0.79, 500)
+        copying = [RowState(c.new_reply(), copy_available = 7, remaining = 500) for _ in drafting]
+        rows = [RowState(c.new_reply(), can_draft = d, remaining = 500) for d in drafting]
+        mixed = RoundPlan("round", rows = tuple(RowPlan("draft", 7) if d else RowPlan() for d in drafting))
+        # Each drafting row pays its share of the bucket's cycle beyond the verify.
+        share = sum(drafting) / len(drafting) * (cycle_seconds(8) - 0.052)
+        assert c.round_seconds(mixed, rows) == pytest.approx(0.052 + share, abs = 1e-3)
+        return c.plan(rows).kind, c._round_at(8, copying).rows[0].source
+    assert planned(lambda w: 0.14 + 0.004 * w) == ("plain", "copy")
+    assert planned(lambda w: 0.02 + 0.004 * w) == ("round", "draft")
 
 
 def test_completed_cycle_costs_keep_width_coverage_and_clip_stalls():
