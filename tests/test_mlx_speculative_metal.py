@@ -5158,3 +5158,9 @@ def test_fast_verify_residual_inject_keeps_the_rounded_product_and_pending_input
     assert all(a is b for a, b in zip(I._qwen4_pending_inject(output), (branch, hidden, weights))) and I._resolved_bindings(I._QWEN4_DECODE_CONTRACT, report = False) is not None
     monkeypatch.setattr(language, "_qwen4_inject", lambda *args: args[1])
     assert I._resolved_bindings(I._QWEN4_DECODE_CONTRACT, report = False) is None
+
+
+def test_the_engine_times_each_round_to_the_next_plan(qwen):
+    from unsloth_zoo.mlx.generate import SamplingParams
+    _, _, engine = _run(*qwen, 24, controller := _rounds_only(), SamplingParams())
+    assert controller.round_overhead and engine._round_started is None
