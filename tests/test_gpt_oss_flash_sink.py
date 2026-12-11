@@ -943,7 +943,6 @@ def test_mask_built_inside_a_capture_is_never_handed_out(monkeypatch):
 
 
 def test_capture_takes_the_pinned_mask_over_a_concurrent_build(monkeypatch):
-    # The capture must replay the pinned mask: the unpinned one is freed by the next eviction under the graph.
     build, utils, pins = _pinning_build(monkeypatch)
     dev = torch.device("cuda", 0)
     cuda = _FakeCudaDevices(monkeypatch)

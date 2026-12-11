@@ -176,7 +176,7 @@ def _mask_for_capture(attention_mask, device):
     if not capturing:
         return attention_mask
     if attention_mask.device.type == "cpu":
-        # A host copy cannot be captured (pageable copies are rejected, pinned ones synchronize the capture stream).
+        # Pinned host copies also break capture: they synchronize the capture stream.
         raise RuntimeError(
             f"Unsloth: attention_mask is on {attention_mask.device} but the query is on {device}. A CUDA graph "
             f"capture cannot copy it; move the mask to {device} before warm-up and capture."
