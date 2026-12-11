@@ -2876,6 +2876,19 @@ def test_ple_verify_hash_and_strided_lookup_match_causal_history(qwen4, monkeypa
     assert lookup.call_count == 6 and list(inference._PLE_LOOKUP_VERDICTS.values()) == [True]
 
 
+def test_ple_runs_leave_the_shards_alone_when_packing_fails(monkeypatch):
+    from mlx_vlm.models.qwen4_exp import language
+    from unsloth_zoo.mlx import inference
+    model, _ = _qwen4_model(split_ngram_parts = 129)
+    ngram = next(module for _, module in model.language_model.named_modules() if isinstance(module, language.Qwen4ExpNGramEmbedding))
+    shards = ngram.ngram_embedding.shards
+    before = [[shard[name] for name in inference._PLE_FIELDS] for shard in shards]
+    monkeypatch.setattr(mx, "eval", Mock(side_effect = RuntimeError("out of memory")))
+    with pytest.raises(RuntimeError):
+        inference._ple_runs(shards)
+    assert all(shard[name] is array for shard, arrays in zip(shards, before) for name, array in zip(inference._PLE_FIELDS, arrays))
+
+
 def test_resident_ple_lookup_accepts_the_training_wrapper_in_eval(qwen4, monkeypatch):
     from mlx_vlm.models.qwen4_exp import language
     from unsloth_zoo.mlx import compile as mc, inference, utils

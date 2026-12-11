@@ -16279,10 +16279,11 @@ def _ple_runs(shards):
                 continue
             whole, ends = mx.concatenate(arrays), np.cumsum([0] + [a.shape[0] for a in arrays]).tolist()
             del arrays
-            for shard, start, end in zip(run, ends, ends[1:]):
-                shard[name] = whole[start:end]
-            mx.eval([shard[name] for shard in run])
-            del whole
+            views = [whole[start:end] for start, end in zip(ends, ends[1:])]
+            mx.eval(views)  # an allocation failure here leaves the shards' own arrays in place
+            for shard, view in zip(run, views):
+                shard[name] = view
+            del whole, views
             mx.clear_cache()
     return list(firsts)
 
