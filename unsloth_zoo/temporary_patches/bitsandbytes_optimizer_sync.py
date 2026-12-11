@@ -30,7 +30,7 @@ from .utils import logger, raise_error
 __all__ = ["patch_bitsandbytes_optimizer_step_sync"]
 
 _BNB_MIN_VERSION = "0.45.0"
-_BNB_MAX_VERSION = "0.52.0"  # exclusive; bump after checking the new step shape (0.51.0: unchanged)
+_BNB_MAX_VERSION = "0.52.0"  # exclusive; bump after checking the new step shape
 _KILL_SWITCH = "UNSLOTH_BNB_OPTIMIZER_SYNC"
 _PATCHED_FLAG = "_unsloth_no_per_param_sync"
 

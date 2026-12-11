@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU: which bitsandbytes releases the Optimizer8bit.step sync patch engages on (versions mocked)."""
-
 import inspect
 
 import pytest
@@ -46,9 +44,9 @@ def test_installed_step_shape_is_known_in_window():
 
 @pytest.mark.parametrize("version, engaged", [
     ("0.50.2", True),
-    ("0.51.0", True),   # Optimizer8bit.step unchanged from 0.50.x
+    ("0.51.0", True),
     ("0.51.3", True),
-    ("0.52.0", False),  # off until its step is checked
+    ("0.52.0", False),
     ("0.44.1", False),
 ])
 def test_version_window(version, engaged, monkeypatch):
@@ -58,7 +56,7 @@ def test_version_window(version, engaged, monkeypatch):
         pytest.skip(reason = f"installed bitsandbytes {bnb.__version__} has another step shape, so the window cannot be exercised")
     import importlib.metadata
     import bitsandbytes.optim.optimizer as m
-    monkeypatch.setattr(m.Optimizer8bit, "step", _original_step())  # restored after the test
+    monkeypatch.setattr(m.Optimizer8bit, "step", _original_step())
     real_version = importlib.metadata.version
     monkeypatch.setattr(
         importlib.metadata, "version",
