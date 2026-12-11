@@ -865,7 +865,7 @@ class DraftController:
                 plan for plan in candidates
                 if plan is not best
                 and not (trimmed_ready and self._all_draft(plan))
-                and (self.score(plan, rows) * self.probe_margin >= top or stale(plan))
+                and (plan.kind != "plain" and self.score(plan, rows) * self.probe_margin >= top or stale(plan))
             ]
             probe = min(rivals, key = lambda plan: self._measured_at.get(self._identity(plan, bucket), -1), default = None)
             if probe is not None and self._affordable(self._shorten(probe), best, rows, self.probe_rounds):
