@@ -41,7 +41,7 @@ _NOT_LAUNCHES = {
     "block_swap.py": {"tensors"},
     # The routing weight formulas, plain torch functions keyed by name: `_formulas()[formula](logits, ids)`.
     "routing_replay.py": {"_formulas()"},
-    # The CPU backend mentions TRL's `_use_triton` (so it is scanned) but launches no kernel: an activation
+    # The CPU backend mentions TRL's `_use_triton` (so it is scanned) but launches no kernel.
     "cpu/ops.py": {"ACT2FN", "_HEAD_METRICS", "self.lora_dropout", "self.lora_B"},
 }
 # Launches that deliberately disable contraction to match an eager reference bit for bit.
