@@ -163,13 +163,11 @@ def is_flex_attention_decoding(self_attn, query):
 pass
 
 
-# One side stream per source GPU for peer mask copies inside a capture, made on first need.
 _PEER_COPY_STREAMS = {}
 
 
 def _mask_for_capture(attention_mask, device):
-    """Only called for a mask on another device. Outside a capture: unchanged. Inside one: a host mask is refused, a
-    peer GPU mask is copied to `device` first, so the copy (not the reads after it) is what the graph replays."""
+    """Inside a capture, refuse a host mask and copy a peer-GPU mask to `device` so the graph replays that copy."""
     if device.type != "cuda" or attention_mask.device.type not in ("cpu", "cuda"):
         return attention_mask
     # is_current_stream_capturing asks about the current device's stream: ask about the query device's.
@@ -178,14 +176,12 @@ def _mask_for_capture(attention_mask, device):
     if not capturing:
         return attention_mask
     if attention_mask.device.type == "cpu":
-        # A copy from host memory cannot be captured (pageable copies are rejected, pinned ones synchronize the
-        # capture stream): fail with the fix rather than a CUDA capture error.
+        # A host copy cannot be captured (pageable copies are rejected, pinned ones synchronize the capture stream).
         raise RuntimeError(
             f"Unsloth: attention_mask is on {attention_mask.device} but the query is on {device}. A CUDA graph "
             f"capture cannot copy it; move the mask to {device} before warm-up and capture."
         )
-    # A peer copy runs on the source GPU's current stream, which joins the capture. Its legacy default stream cannot
-    # (cudaErrorStreamCaptureImplicit, the capture is lost): copy on a side stream of the source GPU instead.
+    # A copy on the legacy default stream invalidates the capture (cudaErrorStreamCaptureImplicit): use a side stream.
     source = attention_mask.device
     if source.index is None:
         source = torch.device("cuda", torch.cuda.current_device())

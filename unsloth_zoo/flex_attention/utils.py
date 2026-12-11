@@ -159,10 +159,8 @@ try:
 
     # Block masks a CUDA graph captured, by cache key: a replay reads their buffers, so the cache's shape eviction must
     # not free them, and a later miss on the same key reuses the pinned mask instead of building (and pinning) a copy.
-    # Only masks built outside a capture land here: their buffers are already written.
     _CAPTURED_BLOCK_MASKS = {}
-    # Masks built inside a capture: their buffers are written only when that graph replays, so no other caller (eager
-    # or another graph) may ever be handed one. Kept alive here for their graph's replays, never looked up.
+    # Built inside a capture: written only on replay, so never handed to another caller; kept alive for its graph.
     _CAPTURE_BUILT_BLOCK_MASKS = []
 
     def clear_block_mask_cache(release_captured = False):
@@ -196,7 +194,6 @@ try:
         if block_mask is None:
             block_mask = _CAPTURED_BLOCK_MASKS.get(key)
             if block_mask is None and capturing:
-                # A build here is only recorded: its buffers hold garbage until this graph replays. Keep it private.
                 block_mask = compiled_create_block_mask(mask_mod, bsz, head, M, N, device = dev)
                 _CAPTURE_BUILT_BLOCK_MASKS.append(block_mask)
                 return block_mask
@@ -209,7 +206,7 @@ try:
                 block_mask = compiled_create_block_mask(mask_mod, bsz, head, M, N, device = dev)
             _BLOCK_MASK_CACHE[key] = block_mask
         if capturing:
-            # Two callers can build the same key at once: the capture takes the pinned one, so it stays owned.
+            # Replay the mask an earlier capture pinned for this key, if any, not this build.
             block_mask = _CAPTURED_BLOCK_MASKS.setdefault(key, block_mask)
         return block_mask
 
@@ -220,7 +217,7 @@ try:
     def reused_compiled_create_block_mask(mask_mod, bsz, head, M, N, device = "cuda"):
         """compiled_create_block_mask cached for stateless mask_mods. UNSLOTH_FLEX_MASK_REUSE=0 disables"""
         if os.environ.get("UNSLOTH_FLEX_MASK_REUSE", "1") == "0":
-            _BLOCK_MASK_CACHE.clear()   # turning reuse off also frees the retained masks
+            _BLOCK_MASK_CACHE.clear()
             return compiled_create_block_mask(mask_mod, bsz, head, M, N, device = device)
         if torch.compiler.is_compiling():
             return _reused_block_mask_eager(mask_mod, bsz, head, M, N, device)

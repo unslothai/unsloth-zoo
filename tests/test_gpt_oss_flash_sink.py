@@ -849,8 +849,6 @@ def test_host_mask_check_reads_the_query_device_stream(monkeypatch):
 
 
 class _PeerMask:
-    """A mask on another GPU: records the stream each copy ran on."""
-
     def __init__(self, index, streams):
         self.device = torch.device("cuda", index)
         self.streams, self.copies = streams, []
@@ -861,8 +859,6 @@ class _PeerMask:
 
 
 def test_peer_cuda_mask_capture_copies_off_the_default_stream(monkeypatch):
-    # A peer copy runs on the source GPU's current stream, which joins the capture: the legacy default stream cannot
-    # (cudaErrorStreamCaptureImplicit). Inside a capture the copy moves to a side stream; outside, nothing changes.
     import contextlib
     asink = _flex_modules_on_cpu(monkeypatch)
     check = asink._mask_for_capture
@@ -883,11 +879,11 @@ def test_peer_cuda_mask_capture_copies_off_the_default_stream(monkeypatch):
     monkeypatch.setattr(torch.cuda, "stream", use)
     monkeypatch.setattr(asink, "_PEER_COPY_STREAMS", {})
     peer = _PeerMask(1, streams)
-    assert check(peer, torch.device("cuda", 0)) is peer and peer.copies == []   # not capturing: unchanged
+    assert check(peer, torch.device("cuda", 0)) is peer and peer.copies == []
     cuda.capturing = {0}
     assert check(peer, torch.device("cuda", 0)).device == torch.device("cuda", 0)
     assert peer.copies == ["side"] and streams[1] == "default"
-    streams[1] = "user"   # the source GPU is already on an explicit stream: copy there
+    streams[1] = "user"
     check(peer, torch.device("cuda", 0))
     assert peer.copies == ["side", "user"] and cuda.current == 0
 
@@ -910,7 +906,7 @@ def test_captured_block_mask_outlives_cache_eviction(monkeypatch):
     build, utils, pins = _pinning_build(monkeypatch)
     dev = torch.device("cuda", 0)
     cuda = _FakeCudaDevices(monkeypatch)
-    warm = build(utils.causal_mask, None, None, 128, 128, device = dev)   # warm-up, outside the capture
+    warm = build(utils.causal_mask, None, None, 128, 128, device = dev)
     cuda.capturing = {0}
     captured = build(utils.causal_mask, None, None, 128, 128, device = dev)
     assert captured is warm
@@ -923,34 +919,31 @@ def test_captured_block_mask_outlives_cache_eviction(monkeypatch):
 
 
 def test_mask_built_inside_a_capture_is_never_handed_out(monkeypatch):
-    # A mask built during capture is only recorded: its buffers are garbage until that graph replays. Neither an
-    # eager caller nor another capture may ever get it, before or after the shape cache evicts the key.
     build, utils, pins = _pinning_build(monkeypatch)
     built = build.__globals__["_CAPTURE_BUILT_BLOCK_MASKS"]
     dev = torch.device("cuda", 0)
     cuda = _FakeCudaDevices(monkeypatch)
     A, B = (256, 256), (384, 384)
     build(utils.causal_mask, None, None, *A, device = dev)
-    build(utils.causal_mask, None, None, *B, device = dev)   # evicts A
+    build(utils.causal_mask, None, None, *B, device = dev)
     cuda.capturing = {0}
-    recorded = build(utils.causal_mask, None, None, *A, device = dev)   # capture miss: built inside the capture
+    recorded = build(utils.causal_mask, None, None, *A, device = dev)
     assert any(m is recorded for m in built)
     assert all(m is not recorded for m in _pinned(pins))
     assert all(m is not recorded for m in utils._BLOCK_MASK_CACHE.values())
     cuda.capturing = set()
-    assert build(utils.causal_mask, None, None, *A, device = dev) is not recorded   # eager, before any replay
+    assert build(utils.causal_mask, None, None, *A, device = dev) is not recorded
     build(utils.causal_mask, None, None, *B, device = dev)
-    eager = build(utils.causal_mask, None, None, *A, device = dev)   # after eviction
+    eager = build(utils.causal_mask, None, None, *A, device = dev)
     assert eager is not recorded
     cuda.capturing = {0}
-    assert build(utils.causal_mask, None, None, *A, device = dev) is eager   # another capture: the written mask
+    assert build(utils.causal_mask, None, None, *A, device = dev) is eager
     utils.clear_block_mask_cache(release_captured = True)
     assert len(built) == 0 and len(_pinned(pins)) == 0
 
 
 def test_capture_takes_the_pinned_mask_over_a_concurrent_build(monkeypatch):
-    # Two callers missed the same key and built two masks; one is pinned. A later capture must replay the pinned
-    # one, or the other is freed by the next eviction while the graph still reads it.
+    # The capture must replay the pinned mask: the unpinned one is freed by the next eviction under the graph.
     build, utils, pins = _pinning_build(monkeypatch)
     dev = torch.device("cuda", 0)
     cuda = _FakeCudaDevices(monkeypatch)
@@ -959,7 +952,7 @@ def test_capture_takes_the_pinned_mask_over_a_concurrent_build(monkeypatch):
     assert build(utils.causal_mask, None, None, 128, 128, device = dev) is first
     cuda.capturing = set()
     (key,) = list(utils._BLOCK_MASK_CACHE)
-    utils._BLOCK_MASK_CACHE[key] = second = object()   # the other caller's build overwrote the cache entry
+    utils._BLOCK_MASK_CACHE[key] = second = object()
     cuda.capturing = {0}
     assert build(utils.causal_mask, None, None, 128, 128, device = dev) is first
     assert _pinned(pins) == [first] and second is not first
@@ -998,8 +991,6 @@ def test_compiled_caller_pins_its_captured_mask(monkeypatch):
 
 
 def test_recaptured_shape_reuses_its_pinned_mask(monkeypatch):
-    # Warm up, capture, evict and recapture the same shape: the pinned mask is reused, so pins do not grow with churn,
-    # and clear_block_mask_cache(release_captured = True) frees them once the graphs are gone.
     build, utils, pins = _pinning_build(monkeypatch)
     dev = torch.device("cuda", 0)
     cuda = _FakeCudaDevices(monkeypatch)
@@ -1020,7 +1011,6 @@ def test_recaptured_shape_reuses_its_pinned_mask(monkeypatch):
 
 
 def test_mask_reuse_off_stays_in_the_compiled_graph(monkeypatch):
-    # UNSLOTH_FLEX_MASK_REUSE=0 builds every call and never pins: the eager-lookup break must not apply to it.
     build, utils, pins = _pinning_build(monkeypatch)
     monkeypatch.setitem(build.__globals__, "compiled_create_block_mask", lambda *a, **k: None)
     monkeypatch.setenv("UNSLOTH_FLEX_MASK_REUSE", "0")
@@ -1100,8 +1090,6 @@ def test_cached_flash_probe_stays_in_a_fullgraph_compile(monkeypatch):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA")
 def test_mask_built_inside_a_real_capture_is_not_read_before_replay():
-    # Warm A, evict it, capture a miss on A: an eager caller (and a second graph) must get a written mask, not the
-    # one the first graph only recorded.
     if not _flex_ok():
         pytest.skip("needs FlexAttention")
     from unsloth_zoo.flex_attention import utils
@@ -1116,7 +1104,7 @@ def test_mask_built_inside_a_real_capture_is_not_read_before_replay():
         build(B)
     torch.cuda.current_stream(dev).wait_stream(side)
     torch.cuda.synchronize()
-    zeros = torch.zeros(64 << 20, dtype = torch.uint8, device = dev)   # no stale copy of the right mask to reuse
+    zeros = torch.zeros(64 << 20, dtype = torch.uint8, device = dev)
     del zeros
     try:
         graphs = []
@@ -1142,8 +1130,7 @@ def test_mask_built_inside_a_real_capture_is_not_read_before_replay():
 @pytest.mark.parametrize("source_stream", ["default", "side"])
 @pytest.mark.parametrize("training", [True, False])
 def test_peer_mask_capture_on_a_real_second_gpu(source_stream, training):
-    # Query on cuda:1, mask on cuda:0. A source GPU on its legacy default stream used to invalidate the capture
-    # (cudaErrorStreamCaptureImplicit). Both must capture, and a replay must see a mask changed in place.
+    # Regression: a source GPU on its legacy default stream once broke the capture (cudaErrorStreamCaptureImplicit).
     if not _flex_ok():
         pytest.skip("needs FlexAttention")
     import contextlib, types
@@ -1154,7 +1141,7 @@ def test_peer_mask_capture_on_a_real_second_gpu(source_stream, training):
     attn = types.SimpleNamespace(sinks = torch.zeros(H, device = d1, dtype = torch.float32), training = training,
                                  num_key_value_groups = 1, scaling = D ** -0.5, sliding_window = None)
     mask = torch.ones(B, S, dtype = torch.long, device = d0)
-    mask[1, :40] = 0   # left padding: both the training and the generation branches read it
+    mask[1, :40] = 0
 
     def step():
         with torch.no_grad():
