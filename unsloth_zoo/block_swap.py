@@ -861,8 +861,8 @@ def _own_storage(t):
 
 
 def _copy_keeping_mode(dst, src):
-    """dst.copy_(src) under dst's own inference mode: a host copy made under inference_mode stays writable."""
-    with torch.inference_mode(dst.is_inference()):
+    """dst.copy_(src) under dst's own inference mode; no_grad inside, as inference_mode(False) re-enables grad."""
+    with torch.inference_mode(dst.is_inference()), torch.no_grad():
         dst.copy_(src)
 
 
@@ -2523,7 +2523,10 @@ class BlockSwap:
         for dev in self.streams:
             if torch.device(dev).type == "cuda":
                 torch.cuda.synchronize(dev)
-        promoted = self.__dict__.pop("_host_promoted")
+        # A concurrent demotion may have taken the list while this one drained.
+        promoted = self.__dict__.pop("_host_promoted", None)
+        if not promoted:
+            return 0, 0
         moved = nbytes = 0
         for k in promoted:
             if k >= len(self.blocks):
