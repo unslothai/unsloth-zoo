@@ -2684,7 +2684,7 @@ def _grouped_mm_trains_on(device):
                     raise RuntimeError(f"{name} differs from per-expert matmuls")
         return None
     except Exception as exc:
-        if _is_out_of_memory(exc): return None   # cuBLAS / hipBLAS allocation failures too: no verdict
+        if _is_out_of_memory(exc): return None
         reason = f"{str(dtype).replace('torch.', '')}, {len(counts)} experts: {type(exc).__name__}: {exc}"
         return reason.splitlines()[0][:240]
 
@@ -2748,8 +2748,7 @@ def _transposed_view_grouped_mm_is_safe():
     global _TRANSPOSED_VIEW_GROUPED_MM_SAFE
     if _TRANSPOSED_VIEW_GROUPED_MM_SAFE is not None:
         return _TRANSPOSED_VIEW_GROUPED_MM_SAFE
-    # View verdict unset after an OOM: a trace re-probes at trace time (a graph break would abort fullgraph=True, and
-    # copying until some eager call re-probes copies the whole stack every call of a compiled-only run).
+    # Unset after an OOM: a trace re-probes, since an eager probe would graph-break and compiled-only runs never make one.
     if _TORCH_GROUPED_MM_SUPPORTED is not None and torch.compiler.is_compiling(): return _view_verdict_at_trace()
     return _resolve_transposed_view_verdict()
 
@@ -2764,9 +2763,7 @@ def _resolve_transposed_view_verdict():
 
 @_assume_constant_result
 def _view_verdict_at_trace():
-    # Dynamo runs this eagerly once per trace and bakes the answer in: no graph break, and no guard on the current
-    # device. Still out of memory: this trace copies. A make_fx / export trace (fake or proxy tensors) or a CUDA graph
-    # capture never runs the probe kernels.
+    # Baked in once per trace. make_fx/export (fake or proxy tensors) and CUDA graph capture can't run the probe: they copy.
     try:
         modes = torch._C._TorchDispatchModeKey
         if any(torch._C._get_dispatch_mode(key) is not None for key in (modes.FAKE, modes.PROXY)): return False

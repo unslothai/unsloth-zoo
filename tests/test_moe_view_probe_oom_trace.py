@@ -78,8 +78,7 @@ def flaky(monkeypatch):
         state["fail"], state["exc"] = fail, exc if exc is not None else _OOM("CUDA out of memory. Tried to allocate 2 MiB")
     state["arm"] = arm
     yield state
-    # Dynamo caches its rule for the torch._grouped_mm it first saw: restore the real op, then drop that cache so later
-    # tests in this process trace the native op, not the stand-in (torch 2.9).
+    # Dynamo caches its rule for the stand-in torch._grouped_mm: clear it so later tests trace the native op (torch 2.9).
     monkeypatch.undo()
     torch._dynamo.reset()
     from torch._dynamo import trace_rules
@@ -133,7 +132,6 @@ def test_home_view_probe_oom_never_graph_breaks(flaky, monkeypatch, fullgraph):
     for rows in (12, 20, 28):
         _check(compiled, rows)
     assert not counters["graph_break"], dict(counters["graph_break"])
-    # A compiled-only run gets no eager call: the trace itself re-probes, once, and takes the view (no stack copy).
     assert flaky["view_probes"] == probes + 1, flaky["view_probes"] - probes
     assert M._TRANSPOSED_VIEW_GROUPED_MM_SAFE is True and copies and not any(copies), copies
     graphs = len(copies)
@@ -149,7 +147,7 @@ def test_home_view_reprobe_in_trace_compiles_once(flaky, monkeypatch):
     compiled, copies = _compiled_block(True)
     for _ in range(3):
         _check(compiled, 12)
-    assert copies == [0], copies   # one graph, on the view
+    assert copies == [0], copies
 
 
 @pytest.mark.parametrize("fullgraph", [True, False])
@@ -157,7 +155,6 @@ def test_trace_reprobe_still_out_of_memory_copies_without_device_guard(flaky, mo
     from torch._dynamo.utils import counters
     monkeypatch.setattr(M, "_GROUPED_MM_HOMOGENEOUS", True)
     current = {"index": 0}
-    # The real lookup reads torch.cuda.current_device(): a trace that reads it guards on it and recompiles per card.
     monkeypatch.setattr(M, "_grouped_mm_probe_device", lambda: torch.device("cpu", current["index"]))
     flaky["view_oom"] = 2
     assert M._probe_torch_grouped_mm_supported() is True
@@ -165,13 +162,13 @@ def test_trace_reprobe_still_out_of_memory_copies_without_device_guard(flaky, mo
     compiled, copies = _compiled_block(fullgraph)
     counters.clear()
     _check(compiled, 12)
-    assert copies == [1], copies   # the trace's re-probe ran out of memory too: this trace copies
+    assert copies == [1], copies
     assert M._TRANSPOSED_VIEW_GROUPED_MM_SAFE is None
     current["index"] = 1
     _check(compiled, 12)
     assert copies == [1], ("a current-device switch recompiled the copy graph", copies)
     assert not counters["graph_break"], dict(counters["graph_break"])
-    assert M._transposed_view_grouped_mm_is_safe() is True   # an eager call re-probes and latches the view
+    assert M._transposed_view_grouped_mm_is_safe() is True
     _check(compiled, 12)
     assert copies[-1] == 0, copies
 
@@ -179,7 +176,6 @@ def test_trace_reprobe_still_out_of_memory_copies_without_device_guard(flaky, mo
 def test_training_probe_cublas_alloc_failure_is_no_verdict(flaky):
     alloc = RuntimeError("CUDA error: CUBLAS_STATUS_ALLOC_FAILED when calling `cublasCreate(handle)`")
     flaky["arm"](1, alloc)
-    # Like a typed OOM: the smoke call already passed, so no refusal is recorded (main latched the kernel off here).
     assert M._grouped_mm_trains_on(_CPU) is None
     assert flaky["fail"] == 0, "the training-shaped probe never ran"
     flaky["arm"](1, alloc)
@@ -198,7 +194,7 @@ def test_backend_not_cached_while_support_probe_is_out_of_memory(flaky, monkeypa
                         ("apply_cublaslt_grouped_gemm_preference", False)):
         monkeypatch.setattr(M, name, lambda *args, _value = value, **kwargs: _value)
     flaky["arm"](1)
-    assert M.select_moe_backend() == "native_torch"   # out of memory: the loop for this call only
+    assert M.select_moe_backend() == "native_torch"
     assert M._TORCH_GROUPED_MM_SUPPORTED is None
     assert M.select_moe_backend() == "grouped_mm", "an out-of-memory probe cached the fallback backend"
     assert M._SELECTED_MOE_BACKEND == "grouped_mm"
