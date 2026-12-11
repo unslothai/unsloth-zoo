@@ -2714,11 +2714,15 @@ class BlockSwap:
                     f"by a {'trainable ' if cur.requires_grad else ''}{tuple(cur.shape)} {cur.dtype} weight on "
                     f"{cur.device} (was {tuple(shape)} {dt}). Replace swapped weights only in place, with the same "
                     "shape and dtype, or turn offload_layers off for this model.")
-            # A raw layer on its card (promote_host_to_vram) takes the value like a host RAM one.
-            if b.disk is not None or b.compressed() or len(b.host) != len(b.params) or any(h is None for h in b.host):
+            # A raw layer on its card (promote_host_to_vram) takes the value like a host RAM one; a reversible disk
+            # promotion does not (demote_vram_promotions would bring back the old disk bytes).
+            pos = self.blocks.index(b) if b in self.blocks else -1
+            lent = any(j == pos for j, _, _ in self.__dict__.get("_vram_demotable") or ())
+            if (lent or b.disk is not None or b.compressed() or len(b.host) != len(b.params)
+                    or any(h is None for h in b.host)):
                 raise ValueError(
                     f"Unsloth: offload_layers keeps layer {li}'s {name} "
-                    f"{'on disk' if b.disk is not None else 'compressed'}, so it cannot take the new weight a module "
+                    f"{'on disk' if b.disk is not None or lent else 'compressed'}, so it cannot take the new weight a module "
                     "bound there. Set UNSLOTH_OFFLOAD_DISK=0 and UNSLOTH_BLOCK_SWAP_COMPRESS=0 to keep swapped layers "
                     "raw in host RAM, or turn offload_layers off for this model.")
             with torch.no_grad(), _no_inference_mode():

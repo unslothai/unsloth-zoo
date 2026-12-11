@@ -417,3 +417,18 @@ def test_promoted_host_layer_takes_a_rebound_weight(monkeypatch, promote):
     for k, v in want.items():
         assert torch.equal(sd[k].to(v.device), v), k
     sw.remove()
+
+
+@_gpu
+def test_reversible_disk_promotion_refuses_a_rebound_weight(monkeypatch):
+    base = _stack()
+    layers, sw = _disk_swap(base, monkeypatch)
+    assert sw.promote_disk_to_vram({"cuda": 100 * _per(base)}, reversible = True)[0] == 6
+    k = sw.indices[sw._vram_demotable[0][0]]
+    layers[k].base._parameters["weight"] = nn.Parameter(base[k].base.weight.detach() * 1.5, requires_grad = False)
+    x = torch.randn(2, 8, base[0].norm.numel(), device = "cuda", dtype = torch.bfloat16)
+    with pytest.raises(ValueError, match = "on disk"), torch.no_grad():
+        h = x
+        for layer in layers:
+            h = layer(h)
+    sw.remove()
