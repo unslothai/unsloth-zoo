@@ -470,10 +470,8 @@ def test_draft_is_charged_per_rank_at_default_draft_tp(ns, tmp_path):
     draft = _write_draft(tmp_path / "d")
     spec = {"method": "draft_model", "model": draft, "num_speculative_tokens": 4}
     rank = fn(spec, 3.0, 4)
-    # 1 / 4 of the weights plus norms and a small margin; far below the full 3 GiB charged on main.
     assert 0.75 < rank < 0.8, rank
     assert fn({**spec, "draft_tensor_parallel_size": 4}, 3.0, 4) == rank
-    # 2 KV heads over 4 ranks: each rank keeps a whole KV head, so the charge grows by that replication.
     few_kv = fn({"method": "draft_model", "model": _write_draft(tmp_path / "kv", num_key_value_heads = 2)}, 3.0, 4)
     extra = 16 * 2 * 2048 * 64 * (1 - 2 / 4) * 2 / 1024 ** 3
     assert few_kv == pytest.approx(rank + extra)
@@ -483,8 +481,8 @@ def test_draft_keeps_the_full_charge_when_not_sharded(ns, tmp_path):
     fn = ns()["_speculative_draft_rank_gb"]
     draft = _write_draft(tmp_path / "d")
     spec = {"method": "draft_model", "model": draft}
-    assert fn({**spec, "draft_tensor_parallel_size": 1}, 3.0, 4) == 3.0    # explicit draft TP 1
-    assert fn(spec, 3.0, 1) == 3.0 and fn(spec, 3.0, None) == 3.0          # TP 1 target: unchanged
+    assert fn({**spec, "draft_tensor_parallel_size": 1}, 3.0, 4) == 3.0
+    assert fn(spec, 3.0, 1) == 3.0 and fn(spec, 3.0, None) == 3.0
     assert fn({**spec, "quantization": "fp8"}, 3.0, 4) == 3.0
     assert fn({"method": "eagle3", "model": draft}, 3.0, 4) == 3.0
     assert fn({"method": "ngram"}, 0.0, 4) == 0.0
@@ -494,10 +492,10 @@ def test_draft_of_unknown_layout_keeps_the_full_charge(ns, tmp_path):
     class Api: pass
     fn = ns(hf_api = Api)["_speculative_draft_rank_gb"]
     sys.modules["huggingface_hub"].hf_hub_download = lambda *a, **k: (_ for _ in ()).throw(OSError("offline"))
-    assert fn({"method": "draft_model", "model": str(tmp_path / "none")}, 3.0, 4) == 3.0    # no such folder
-    assert fn({"method": "draft_model", "model": "org/offline"}, 3.0, 4) == 3.0             # config unreadable
+    assert fn({"method": "draft_model", "model": str(tmp_path / "none")}, 3.0, 4) == 3.0
+    assert fn({"method": "draft_model", "model": "org/offline"}, 3.0, 4) == 3.0
     (tmp_path / "empty").mkdir()
-    assert fn({"method": "draft_model", "model": str(tmp_path / "empty")}, 3.0, 4) == 3.0   # no config.json
+    assert fn({"method": "draft_model", "model": str(tmp_path / "empty")}, 3.0, 4) == 3.0
     for name, over in (("nested", {"hidden_size": None}), ("moe", {"num_local_experts": 8}),
                        ("quant", {"quantization_config": {"quant_method": "fp8"}}), ("odd", {"num_attention_heads": 6})):
         draft = _write_draft(tmp_path / name, **over)

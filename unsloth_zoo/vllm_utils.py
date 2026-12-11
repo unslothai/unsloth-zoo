@@ -6712,7 +6712,6 @@ def _speculative_draft_gb(speculative_config, target_model_name, target_revision
 
 
 def _speculative_draft_config(speculative_config):
-    # The draft's config.json as a dict (a local folder or a Hub repo id), else None.
     draft = speculative_config.get("model", None)
     if not draft or not isinstance(draft, str): return None
     try:
@@ -6734,10 +6733,7 @@ _DRAFT_MOE_KEYS = ("num_experts", "num_local_experts", "n_routed_experts", "moe_
 
 
 def _speculative_draft_rank_gb(speculative_config, draft_gb, tensor_parallel_size):
-    # Draft GiB held by one tensor parallel rank. vLLM gives the draft the target's TP when draft_tensor_parallel_size
-    # is unset, so a dense draft is sharded like the target, apart from its norms and the KV heads it replicates when
-    # num_key_value_heads < tp. Anything else (TP 1, an explicit draft TP of 1, a quantized, MoE or unreadable
-    # draft, EAGLE / MTP heads) keeps the full charge.
+    # vLLM gives a dense draft the target's TP unless draft_tensor_parallel_size says otherwise.
     tp = max(int(tensor_parallel_size or 1), 1)
     if tp <= 1 or not draft_gb or draft_gb <= 0: return draft_gb
     if speculative_config.get("method", None) != "draft_model": return draft_gb
@@ -7942,7 +7938,6 @@ def load_vllm(
                 "KV cache estimate; lower gpu_memory_utilization if vLLM runs out of memory."
             )
             draft_gb = 0.0
-    # Per rank: a dense draft is sharded over the target's tensor parallel ranks unless the config pins it to 1.
     draft_rank_gb = _speculative_draft_rank_gb(user_speculative_config, draft_gb, tensor_parallel_size) \
         if draft_gb > 0 else draft_gb
 
