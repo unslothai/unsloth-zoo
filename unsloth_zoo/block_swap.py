@@ -2790,12 +2790,12 @@ class BlockSwap:
                 # No fetch may still be reading the host copy, nor writing the slot.
                 for event in (getattr(b, "events", None) or {}).values():
                     event.synchronize()
-                b.host[k].copy_(cur.data)
+                _copy_keeping_mode(b.host[k], cur.data)
                 if b.ram_copy is not None:
                     # demote_host_promotions serves this RAM copy again, so keep it current.
                     _copy_keeping_mode(b.ram_copy[1][k], cur.data)
                 if b.resident and b.slot is not None:
-                    old.data.copy_(cur.data)
+                    _copy_keeping_mode(old.data, cur.data)
                     cur.data = old.data
                 elif not b.resident:
                     cur.data = b.empties[k]

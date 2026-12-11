@@ -549,3 +549,42 @@ def test_swap_installed_under_inference_mode_then_promoted_takes_load_state_dict
     for k, v in frozen.items():
         assert torch.equal(sd[k].to(v.device), v), k
     sw.remove()
+
+
+@_gpu
+@pytest.mark.parametrize("promote", [False, True])
+def test_swap_installed_under_inference_mode_takes_loads_and_rebinds_after_demote(monkeypatch, promote):
+    base = _stack()
+    monkeypatch.setenv("UNSLOTH_BLOCK_SWAP_COMPRESS", "0")
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK", "0")
+    layers = copy.deepcopy(base)
+    with torch.inference_mode():
+        sw = BlockSwap(layers, 11, prefetch_depth = 2, placement = "spread")
+    if promote:
+        assert sw.promote_host_to_vram({"cuda": 100 * _per(base)})[0] == 11
+        assert sw.demote_host_promotions()[0] == 11
+    ref = copy.deepcopy(base)
+    with torch.no_grad():
+        for k in (2, 5, 9):
+            ref[k].base.weight.mul_(1.25)
+    frozen = {k: v for k, v in ref.state_dict().items() if "lora_" not in k}
+    _, unexpected = layers.load_state_dict(frozen, strict = False)
+    assert not unexpected
+    for k in (3, 7):
+        for m in (layers, ref):
+            m[k].base._parameters["weight"] = nn.Parameter(ref[k].base.weight.detach() * 1.5, requires_grad = False)
+    x = torch.randn(2, 8, base[0].norm.numel(), device = "cuda", dtype = torch.bfloat16)
+    with torch.no_grad():
+        outs = []
+        for m in (ref, layers, layers):
+            h = x
+            for layer in m:
+                h = layer(h)
+            outs.append(h)
+    torch.cuda.synchronize()
+    assert torch.equal(outs[0], outs[1]) and torch.equal(outs[0], outs[2])
+    sd = layers.state_dict()
+    for k, v in ref.state_dict().items():
+        if "lora_" not in k:
+            assert torch.equal(sd[k].to(v.device), v), k
+    sw.remove()

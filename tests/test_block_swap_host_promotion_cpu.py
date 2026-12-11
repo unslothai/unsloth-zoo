@@ -96,3 +96,15 @@ def test_failed_drain_keeps_the_promotions():
     assert b.ram_copy is not None and b.host is not b.ram_copy[1]
     assert _demote(sw)[0] == 1 and b.ram_copy is None
     assert _demote(sw) == (0, 0)
+
+
+@pytest.mark.parametrize("promote", [False, True])
+def test_swap_installed_under_inference_mode_takes_a_rebound_weight(promote):
+    layer, sw, b = _swap(True)
+    if promote:
+        _promote(sw)
+        assert _demote(sw)[0] == 1
+    layer._parameters["weight"] = torch.nn.Parameter(torch.full((2, 2), 7.0), requires_grad = False)
+    sw._rekey(b)
+    assert torch.equal(b.host[0], torch.full((2, 2), 7.0))
+    _load(layer, 4.0)
