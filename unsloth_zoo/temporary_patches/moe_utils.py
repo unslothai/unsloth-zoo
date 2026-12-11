@@ -2585,7 +2585,11 @@ def _run_grouped_mm_crash_probe(device):
 
 def _is_out_of_memory(exc):
     oom = getattr(torch, "OutOfMemoryError", None)
-    return (isinstance(oom, type) and isinstance(exc, oom)) or "out of memory" in str(exc).lower()
+    if isinstance(oom, type) and isinstance(exc, oom): return True
+    message = str(exc)
+    # cuBLAS / hipBLAS report a failed workspace or handle allocation as a status code, not as an allocator OOM.
+    return "out of memory" in message.lower() or "CUBLAS_STATUS_ALLOC_FAILED" in message \
+        or "HIPBLAS_STATUS_ALLOC_FAILED" in message
 
 
 def _grouped_mm_runs_on(device):
@@ -2727,7 +2731,9 @@ def _warm_grouped_mm_devices(devices):
             kind = _grouped_mm_foreign_kind(device)
             if kind is None or kind in seen: continue
             seen.add(kind)
-            _check_torch_grouped_mm_supported(device)
+            # The view verdict too: an earlier view probe that ran out of memory left it unset while support was
+            # cached, and a trace reads an unset verdict as the contiguous copy for as long as it stays unset.
+            if _check_torch_grouped_mm_supported(device): _transposed_view_safe_on(device)
         except Exception:
             pass
 
@@ -2744,6 +2750,10 @@ def _transposed_view_grouped_mm_is_safe():
     if not _TORCH_GROUPED_MM_AVAILABLE or _grouped_mm_probe_device() is None:
         _TRANSPOSED_VIEW_GROUPED_MM_SAFE = False
         return False
+    # Support already probed, so the view probe ran with it and ran out of memory (no verdict). Inside a trace take the
+    # contiguous copy (correct, traceable): the compiler-disabled probe would graph-break and abort fullgraph=True. The
+    # next eager call or warm-up probes again, and the guard on this flag recompiles onto the view once it is set.
+    if _TORCH_GROUPED_MM_SUPPORTED is not None and torch.compiler.is_compiling(): return False
     return _run_probe_eagerly(_probe_transposed_view_grouped_mm_is_safe)
 
 

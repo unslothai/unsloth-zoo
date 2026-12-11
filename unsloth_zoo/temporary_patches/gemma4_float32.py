@@ -451,7 +451,7 @@ TEMPORARY_PATCHES.append(patch_Gemma4ClippableLinear)
 
 def _gemma4_native_bf16(device = None):
     """bfloat16 in hardware (sm80+, ROCm) on `device` (default: current). torch.cuda.is_bf16_supported() also counts
-    T4's emulation."""
+    T4's emulation. None when the capability query fails: unknown, so callers must not read it as "no bfloat16"."""
     try:
         if not torch.cuda.is_available():
             return False
@@ -459,7 +459,7 @@ def _gemma4_native_bf16(device = None):
             return True
         return torch.cuda.get_device_capability(device)[0] >= 8
     except Exception:
-        return False
+        return None
 
 
 def _patch_gemma4_text_attention(module, prefix):
@@ -482,7 +482,8 @@ def _patch_gemma4_text_attention(module, prefix):
         n_cards = torch.cuda.device_count() if fp16_sdpa_env and torch.cuda.is_available() else 0
     except Exception:
         n_cards = 0
-    fp16_sdpa_cards = tuple(not _gemma4_native_bf16(index) for index in range(n_cards))
+    # A card whose capability query failed keeps float32 (`is False`, not `not`): float16 on sm80+ lands on cuDNN.
+    fp16_sdpa_cards = tuple(_gemma4_native_bf16(index) is False for index in range(n_cards))
     fp16_sdpa = any(fp16_sdpa_cards)
 
     def forward(
