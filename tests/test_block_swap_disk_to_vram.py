@@ -93,7 +93,8 @@ class _NoSwap:
 
 def _train(layers, sw, steps = 3, ga = 2, reentrant = False, seed = 1):
     g = torch.Generator(device = "cuda").manual_seed(seed)
-    w = layers[0].norm.numel()
+    # A swapped first layer may be evicted between calls (its norm is then a 0-element placeholder).
+    w = max(layer.norm.numel() for layer in layers)
     xs = [torch.randn(4, 32, w, device = "cuda", generator = g, dtype = torch.bfloat16) for _ in range(steps * ga + 1)]
     params = [p for n, p in layers.named_parameters() if "lora_" in n]
     opt = torch.optim.SGD(params, lr = 0.5)
@@ -337,7 +338,10 @@ def test_spare_vram_takes_host_ram_layers_bitwise(monkeypatch, reentrant):
     ram_before = sw.ram_bytes()
     moved, nbytes = sw.promote_host_to_vram({"cuda": 4 * per + per // 2})
     assert (moved, nbytes) == (4, 4 * per)
-    assert sum(b.in_vram() for b in sw.blocks) == 4 and sw.ram_bytes() == ram_before - 4 * per
+    # The host RAM copies stay (their arena is shared), so host RAM accounting does not drop.
+    assert sum(b.in_vram() for b in sw.blocks) == 4 and sw.ram_bytes() == ram_before
+    st = sw.stats()
+    assert st["host_vram_promoted"] == 4 and st["host_vram_promoted_bytes"] == 4 * per and st["disk_vram_promoted"] == 0
     for b in sw.blocks:
         if b.in_vram():
             assert all(t.device.type == "cuda" for t in b.host_buf.values())
@@ -431,4 +435,69 @@ def test_reversible_disk_promotion_refuses_a_rebound_weight(monkeypatch):
         h = x
         for layer in layers:
             h = layer(h)
+    sw.remove()
+
+
+@_gpu
+def test_host_promotion_under_inference_mode_then_load_state_dict(monkeypatch):
+    """A promotion run under inference_mode (generate, Studio) leaves normal tensors: a later load_state_dict and a
+    rebound weight update them in place, and training then matches the same weights without any swap."""
+    base = _stack()
+    layers, sw = _ram_swap(base, monkeypatch)
+    with torch.inference_mode():
+        assert sw.promote_host_to_vram({"cuda": 100 * _per(base)})[0] == 11
+    assert not any(h.is_inference() for b in sw.blocks for h in b.host)
+    new = copy.deepcopy(base)
+    with torch.no_grad():
+        for k in (2, 5, 9):
+            new[k].base.weight.mul_(1.25)
+    frozen = {k: v for k, v in new.state_dict().items() if "lora_" not in k}
+    missing, unexpected = layers.load_state_dict(frozen, strict = False)
+    assert not unexpected
+    ref, _ = _train(copy.deepcopy(new), _NoSwap())
+    got, _ = _train(layers, sw)
+    _equal(ref, got)
+    # Demoting serves the host RAM copies again, which took the loaded values too.
+    assert sw.demote_host_promotions()[0] == 11 and not any(b.in_vram() for b in sw.blocks)
+    sd = layers.state_dict()
+    for k, v in frozen.items():
+        assert torch.equal(sd[k].to(v.device), v), k
+    sw.remove()
+
+
+@_gpu
+def test_promoted_host_layers_checkpoint_without_device_readback(monkeypatch):
+    base = _stack()
+    layers, sw = _ram_swap(base, monkeypatch)
+    assert sw.promote_host_to_vram({"cuda": 100 * _per(base)})[0] == 11
+    readback = []
+    real = _mod._own_storage
+    monkeypatch.setattr(_mod, "_own_storage", lambda t: readback.append(t.device.type) or real(t))
+    sd = layers.state_dict()
+    assert readback and set(readback) == {"cpu"}, readback
+    for k, v in _frozen(base).items():
+        assert torch.equal(sd[k].to(v.device), v), k
+    sw.remove()
+
+
+@_gpu
+def test_demote_host_promotions_frees_the_card_copies_bitwise(monkeypatch):
+    base = _stack()
+    plain = copy.deepcopy(base)
+    ref, _ = _train(plain, _NoSwap())
+    ref2, _ = _train(plain, _NoSwap())
+    layers, sw = _ram_swap(base, monkeypatch)
+    per = _per(base)
+    assert sw.promote_host_to_vram({"cuda": 5 * per + per // 2}) == (5, 5 * per)
+    got, _ = _train(layers, sw)
+    _equal(ref, got)
+    torch.cuda.synchronize()
+    held = torch.cuda.memory_allocated()
+    assert sw.demote_host_promotions() == (5, 5 * per)
+    assert sw.demote_host_promotions() == (0, 0)
+    torch.cuda.synchronize()
+    assert held - torch.cuda.memory_allocated() >= 5 * per
+    assert not any(b.in_vram() for b in sw.blocks) and sw.stats()["host_vram_promoted"] == 0
+    got2, _ = _train(layers, sw)
+    _equal(ref2, got2)
     sw.remove()
