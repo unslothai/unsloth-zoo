@@ -7862,9 +7862,10 @@ def load_vllm(
             and not (use_async or use_engine):
         method = _speculative_method(user_speculative_config)
         what = "suffix decoding" if method == "suffix" else f"speculative method {method!r}"
+        from .routing_replay import ROUTING_REPLAY_ENV
         print(
             f"Unsloth: {what} is off for this engine: vLLM Model Runner V2 does not run it, and "
-            "routing replay (UNSLOTH_ROUTING_REPLAY=1) needs V2 on this vLLM."
+            f"routing replay ({ROUTING_REPLAY_ENV}=1) needs V2 on this vLLM."
         )
         user_speculative_config = None
     if user_speculative_config is not None and (use_async or use_engine) and _padded_vocab_ids(config):
