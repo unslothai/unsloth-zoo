@@ -197,20 +197,21 @@ def test_vectorized_path_ignores_a_tag_that_does_not_explain_the_grid(grid_block
 
 
 def _floored_gate_up(E, M, N, tag):
-    # transformers' FP8Experts gate_up: one declared row tile, scale rows floored at 2 (decoded as the declared rows).
+    # Fused gate_up of independently quantized halves (one declared row tile each): one scale row per half.
     torch.manual_seed(0)
     w = torch.randint(-4, 5, (E, M, N)).float().to(torch.float8_e4m3fn)
     q = -(-N // tag[1])
     s = 2.0 ** (torch.arange(E * 2 * q) % 5 - 2).float().reshape(E, 2, q)
-    ref = w.double() * s[:, :1].double().repeat_interleave(tag[1], 2)[:, :, :N]
+    ref = w.double() * s.double().repeat_interleave(M // 2, 1).repeat_interleave(tag[1], 2)[:, :, :N]
     F._try_attach_block_size(w, list(tag))
     F._try_attach_block_size(s, list(tag))
     return w, s, ref
 
 
-def test_fused_gate_up_floor_keeps_the_declared_rows():
+def test_fused_gate_up_floor_scales_each_half():
     w, s, ref = _floored_gate_up(2, 128, 192, BLOCK)
-    assert F._expert_scale_block(w, s, 128, 192, 2, 2, gate_up_row_floor = True) == BLOCK
+    assert F._expert_scale_block(w, s, 128, 192, 2, 2, gate_up_row_floor = True) == (64, 128)
+    assert F._expert_scale_block(w, s, 128, 192, 2, 2) == (64, 96)  # Triton keeps the merge base's inference
     assert torch.equal(F._dequantize_full_expert_weights_vectorized(w, s, torch.float32).double(), ref)
 
 
@@ -231,12 +232,13 @@ def test_fused_gate_up_floor_keeps_the_merge_base_triton_eligibility(triton_rout
     assert torch.equal(F._dequantize_full_expert_weights(w, s, torch.float32).double(), ref)
 
 
-def test_fused_gate_up_floor_single_column_tile_stays_off_the_triton_route(triton_route):
-    # (2, 128, 64) with a (128, 128) tag: merge base inferred 64 x 64 tiles on CUDA and applied the padding row.
+def test_fused_gate_up_floor_single_column_tile_keeps_the_merge_base_triton_route(triton_route):
+    # unsloth's Mistral converter: (2, 128, 64) bank, (2, 2, 1) grid, (128, 128) tag -> 64 x 64 tiles, one per half.
     w, s, ref = _floored_gate_up(2, 128, 64, BLOCK)
-    assert F._dequantize_full_expert_weights_unsloth(w, s, torch.float32) is None
-    assert triton_route == []
-    assert torch.equal(F._dequantize_full_expert_weights(w, s, torch.float32).double(), ref)
+    out = F._dequantize_full_expert_weights_unsloth(w, s, torch.float32)
+    assert {b for _, b in triton_route} == {64}
+    assert torch.equal(out.double(), ref)
+    assert torch.equal(F._dequantize_full_expert_weights_vectorized(w, s, torch.float32).double(), ref)
 
 
 def test_trainable_fp8_bank_backward_across_chunks(monkeypatch):
@@ -248,3 +250,15 @@ def test_trainable_fp8_bank_backward_across_chunks(monkeypatch):
     out = F._dequantize_full_expert_weights_vectorized(w, s, torch.bfloat16)
     out.float().sum().backward()
     assert s.grad is not None and s.grad.abs().sum() > 0
+
+
+def test_trainable_non_addable_scale_backward_across_chunks(monkeypatch):
+    if not hasattr(torch, "float8_e8m0fnu"):
+        pytest.skip("no float8_e8m0fnu")
+    w, _, _ = _case(4, 256, 256)
+    s = torch.nn.Parameter(torch.ones(4, 2, 2).to(torch.float8_e8m0fnu), requires_grad = False)
+    s.requires_grad_(True)
+    monkeypatch.setattr(F, "_VECTORIZED_DEQUANT_CHUNK_BYTES", 1)
+    out = F._dequantize_full_expert_weights_vectorized(w, s, torch.bfloat16)
+    out.float().sum().backward()
+    assert s.grad is not None
