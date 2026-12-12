@@ -465,11 +465,9 @@ def _gemma4_native_bf16(device = None):
 def _patch_gemma4_text_attention(module, prefix):
     apply_rotary_pos_emb = module.apply_rotary_pos_emb
     ALL_ATTENTION_FUNCTIONS = module.ALL_ATTENTION_FUNCTIONS
-    scaled_dot_product_attention = torch.nn.functional.scaled_dot_product_attention
-    scaled_dot_product_attention = torch.compiler.disable(scaled_dot_product_attention, recursive = True)
     from .gemma4_banded_attention import _packed_document_sdpa
     from .sdpa_gqa import make_gqa_sdpa
-    gqa_sdpa = make_gqa_sdpa(scaled_dot_product_attention)
+    gqa_sdpa = make_gqa_sdpa()
     # Eager: the mask check syncs to host.
     packed_document_sdpa = torch.compiler.disable(_packed_document_sdpa, recursive = True)
     packed_documents = os.environ.get("UNSLOTH_GEMMA4_PACKED_DOCUMENTS", "1") != "0"

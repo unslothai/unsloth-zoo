@@ -746,11 +746,9 @@ def patch_Gemma3Attention():
         return raise_error("Gemma3Attention.forward", e)
 
     _publish_boundary_helpers(transformers.models.gemma3.modeling_gemma3)
-    scaled_dot_product_attention = torch.nn.functional.scaled_dot_product_attention
-    scaled_dot_product_attention = torch.compiler.disable(scaled_dot_product_attention, recursive = True)
     torch_jit_is_tracing = torch.jit.is_tracing
     from .sdpa_gqa import make_gqa_sdpa
-    gqa_sdpa = make_gqa_sdpa(scaled_dot_product_attention)
+    gqa_sdpa = make_gqa_sdpa()
 
     def prepare(
         hidden_states,
@@ -1001,11 +999,9 @@ def patch_Gemma3Attention_generic():
         return raise_error("Gemma3Attention.forward", e)
 
     _publish_boundary_helpers(transformers.models.gemma3.modeling_gemma3)
-    scaled_dot_product_attention = torch.nn.functional.scaled_dot_product_attention
-    scaled_dot_product_attention = torch.compiler.disable(scaled_dot_product_attention, recursive = True)
     torch_jit_is_tracing = torch.jit.is_tracing
     from .sdpa_gqa import make_gqa_sdpa
-    gqa_sdpa = make_gqa_sdpa(scaled_dot_product_attention)
+    gqa_sdpa = make_gqa_sdpa()
 
     def prepare(
         hidden_states,
