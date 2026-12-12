@@ -1532,9 +1532,10 @@ class UnslothFrozenTableEmbedding(nn.Module):
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys,
                               error_msgs):
         # Frozen, and read from its own checkpoint files: nothing is ever copied in. The exported views of the bound
-        # mapping load back as a no-op; any other tensor under this prefix would be dropped while lookups keep the
-        # bound rows, so it is reported as not loaded (an unexpected key: strict=True raises, strict=False returns
-        # it). Compares tensor metadata only: the table is never read. A load without table keys (adapters only)
+        # mapping load back as a no-op, and so does the same table read from another file (a Trainer resume of a
+        # full checkpoint), recognised by a few sampled rows; any other tensor under this prefix would be dropped
+        # while lookups keep the bound rows, so it is reported as not loaded (an unexpected key: strict=True raises, strict=False returns
+        # it). Reads at most _FINGERPRINT_ROWS rows per shard on each side, never the whole table. A load without table keys (adapters only)
         # is untouched. torch always passes strict=True here and applies the caller's strict afterwards.
         incoming = [k for k in state_dict if k.startswith(prefix)]
         if not incoming:
@@ -1546,7 +1547,7 @@ class UnslothFrozenTableEmbedding(nn.Module):
         refused = []
         for key in incoming:
             want = exported.get(key)
-            if want is None or not _same_view(state_dict[key], want):
+            if want is None or not (_same_view(state_dict[key], want) or _same_sampled_rows(state_dict[key], want)):
                 refused.append(key)
         if not refused:
             return
@@ -1633,6 +1634,33 @@ def _same_view(a, b) -> bool:
         isinstance(a, torch.Tensor) and a.device == b.device and a.dtype == b.dtype and a.shape == b.shape
         and a.stride() == b.stride() and a.data_ptr() == b.data_ptr()
     )
+
+
+_FINGERPRINT_ROWS = 8
+_SMALL_EXTRA_NUMEL = 4096
+
+
+def _same_sampled_rows(a, b) -> bool:
+    """Cheap same-content check of an incoming table tensor ``a`` against the exported ``b``: same dtype and shape,
+    and bitwise equal first, last and evenly strided rows (``_FINGERPRINT_ROWS`` at most, so a few KiB per shard;
+    the table is never read whole). Small tensors (a per-tensor scale) are compared whole. A table that differs
+    only in rows outside the sample is not detected."""
+    if not isinstance(a, torch.Tensor) or a.dtype != b.dtype or a.shape != b.shape:
+        return False
+    if b.dim() == 0 or b.numel() <= _SMALL_EXTRA_NUMEL:
+        idx = None
+    else:
+        n = b.shape[0]
+        k = min(n, _FINGERPRINT_ROWS)
+        idx = torch.linspace(0, n - 1, k).round().long().unique() if k > 1 else torch.zeros(1, dtype=torch.long)
+    try:
+        # index_select: advanced indexing (t[idx]) of a mapped tensor costs tens of ms on a 1 GiB table.
+        x = (a if idx is None else a.index_select(0, idx.to(a.device))).detach().to("cpu").contiguous().reshape(-1)
+        y = (b if idx is None else b.index_select(0, idx)).detach().to("cpu").contiguous().reshape(-1)
+        # Bytes, not values: NaN rows and fp8 dtypes compare too.
+        return torch.equal(x.view(torch.uint8), y.view(torch.uint8))
+    except Exception:
+        return False
 
 
 _MODULES: Dict[int, "weakref.ref"] = {}

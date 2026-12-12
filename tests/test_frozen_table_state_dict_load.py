@@ -14,8 +14,11 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""load_state_dict on a mmap'd frozen table: the bound mapping's own views load back, any other table tensor is
-reported as an unexpected key (strict=True raises), never silently dropped while lookups keep the old rows."""
+"""load_state_dict on a mmap'd frozen table: the bound mapping's own views and the same rows from another file load
+back silently; a different table is reported as an unexpected key (strict=True raises), never silently dropped
+while lookups keep the old rows."""
+
+import warnings
 
 import pytest
 import torch
@@ -107,9 +110,81 @@ def test_unbound_table_with_keys_is_refused(two_tables):
         assert model.load_state_dict(load_file(b), strict=False).unexpected_keys == ["emb.weight"]
 
 
-def test_copied_view_of_same_rows_is_refused(two_tables, monkeypatch):
-    (a, _), _ = two_tables
+def test_copied_rows_from_another_storage_are_accepted(two_tables, monkeypatch):
+    (a, _), (ta, _) = two_tables
     model = _bound(a, monkeypatch)
     state = {k: v.clone() for k, v in model.state_dict().items()}  # same bytes, another storage
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        assert not model.load_state_dict(state, strict=True).unexpected_keys
+    assert torch.equal(_rows(model), ta)
+
+
+@pytest.fixture
+def big_tables(tmp_path):
+    """Tables past the whole-compare size, so only the sampled rows are read."""
+    torch.manual_seed(1)
+    rows, dim = 4096, 64
+    paths, tables = [], []
+    for name in ("a", "b"):
+        table = torch.randn(rows, dim).to(torch.bfloat16)
+        path = str(tmp_path / f"big_{name}.safetensors")
+        save_file({"emb.weight": table}, path)
+        paths.append(path)
+        tables.append(table)
+    return paths, tables, rows, dim
+
+
+def _big_model(path, rows, dim, monkeypatch):
+    monkeypatch.setenv("UNSLOTH_FROZEN_TABLE", "disk")
+    model = torch.nn.Module()
+    model.emb = UnslothFrozenTableEmbedding(rows, dim, dtype=torch.bfloat16, table_name="emb")
+    model.proj = torch.nn.Linear(dim, 2)
+    bind_frozen_tables(model, path)
+    return model
+
+
+def test_trainer_resume_like_reload_from_saved_file_is_silent(big_tables, monkeypatch, tmp_path):
+    (a, _), (ta, _), rows, dim = big_tables
+    model = _big_model(a, rows, dim, monkeypatch)
+    saved = str(tmp_path / "checkpoint-1.safetensors")
+    save_file({k: v.contiguous() for k, v in model.state_dict().items()}, saved)  # the table rows, another file
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        result = model.load_state_dict(load_file(saved), strict=False)
+    assert not result.unexpected_keys and not result.missing_keys
+    with torch.no_grad():
+        assert torch.equal(model.emb(torch.arange(rows)), ta)
+
+
+def test_different_table_same_shape_is_refused(big_tables, monkeypatch):
+    (a, b), (ta, _), rows, dim = big_tables
+    model = _big_model(a, rows, dim, monkeypatch)
+    state = {**load_file(b), **{f"proj.{k}": v for k, v in model.proj.state_dict().items()}}
+    with pytest.warns(UserWarning, match="bind_frozen_tables"):
+        assert model.load_state_dict(state, strict=False).unexpected_keys == ["emb.weight"]
     with pytest.warns(UserWarning), pytest.raises(RuntimeError, match=r"emb\.weight"):
         model.load_state_dict(state, strict=True)
+    with torch.no_grad():
+        assert torch.equal(model.emb(torch.arange(rows)), ta)
+
+
+def test_fingerprint_reads_only_sampled_rows():
+    import unittest.mock as um
+    from unsloth_zoo.frozen_table_store import _FINGERPRINT_ROWS, _same_sampled_rows
+
+    big = torch.randn(1 << 16, 32)
+    seen = []
+    real = torch.Tensor.index_select
+
+    def index_select(self, dim, index):
+        out = real(self, dim, index)
+        seen.append(out.numel())
+        return out
+
+    with um.patch.object(torch.Tensor, "index_select", index_select):
+        assert _same_sampled_rows(big.clone(), big)
+        other = big.clone()
+        other[-1] += 1  # the last row is always sampled
+        assert not _same_sampled_rows(other, big)
+    assert len(seen) == 4 and max(seen) <= _FINGERPRINT_ROWS * 32

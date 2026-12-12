@@ -397,19 +397,25 @@ def test_tiny_qwen4_disk_model_saves_and_reloads(tiny_qwen4, monkeypatch, tmp_pa
 
 
 @needs_qwen4
-def test_tiny_qwen4_disk_model_refuses_other_table_state(tiny_qwen4, monkeypatch, tmp_path):
-    """After the HF post-load bind, the bound views load back silently; the same table read from another file is
-    reported as not loaded (lookups keep the bound mapping) instead of "All keys matched"."""
+def test_tiny_qwen4_disk_model_state_dict_reloads(tiny_qwen4, monkeypatch, tmp_path):
+    """After the HF post-load bind: the bound views and a save_pretrained checkpoint (a Trainer resume) load back
+    silently; a different table of the same shape is reported as not loaded instead of "All keys matched"."""
     import warnings
     from safetensors.torch import load_file
     path, shard_keys = tiny_qwen4
     model = _load(path, "disk", monkeypatch, torch.bfloat16)
+    out = tmp_path / "checkpoint-1"
+    model.save_pretrained(str(out), max_shard_size="40KB")
+    saved = {}
+    for fn in sorted(set(json.loads((out / "model.safetensors.index.json").read_text())["weight_map"].values())):
+        saved.update(load_file(str(out / fn)))
     with warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
         assert not model.load_state_dict(model.state_dict(), strict=True).unexpected_keys
-    other = {}
-    for fn in sorted(set(json.loads(open(os.path.join(path, "model.safetensors.index.json")).read())["weight_map"].values())):
-        other.update(load_file(os.path.join(path, fn)))
+        result = model.load_state_dict(saved, strict=False)
+    assert not [k for k in result.unexpected_keys if "ngram_embedding" in k]
+    torch.manual_seed(2)
+    other = {k: (torch.randn_like(v.float()).to(v.dtype) if "ngram_embedding" in k else v) for k, v in saved.items()}
     with pytest.warns(UserWarning, match="bind_frozen_tables"):
         result = model.load_state_dict(other, strict=False)
     assert sorted(k for k in result.unexpected_keys if "ngram_embedding" in k) == shard_keys
