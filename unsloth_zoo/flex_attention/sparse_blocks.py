@@ -382,7 +382,6 @@ def dsa_select_topk(indexer, hidden_states, q_resid, position_embeddings, attent
     if len(ranges) > 1:
         out = torch.empty((batch_size, seq_len, topk), device = q.device, dtype = torch.int32)
     for start, end in ranges:
-        # No grad and only the ids leave: scale, ReLU and mask the private score tiles in place.
         scores = torch.matmul(q[:, start:end].float(), k_t)
         if isinstance(indexer.softmax_scale, (float, int)):
             scores.mul_(indexer.softmax_scale)

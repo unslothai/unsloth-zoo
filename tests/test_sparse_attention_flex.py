@@ -1158,7 +1158,6 @@ def _synthetic_select(indexer, x, qr, mask):
 @pytest.mark.parametrize("mask_kind", ["bool", "float", "bool_batch1"])
 @pytest.mark.parametrize("tensor_scale", [False, True])
 def test_dsa_indexer_ragged_chunks_match_one_chunk(monkeypatch, mask_kind, tensor_scale):
-    """In place score epilogue + preallocated int32 ids: ragged query chunks pick the same ids as one chunk."""
     torch.manual_seed(0)
     B, S = 2, 77
     indexer = _SyntheticDSAIndexer()
@@ -1174,7 +1173,7 @@ def test_dsa_indexer_ragged_chunks_match_one_chunk(monkeypatch, mask_kind, tenso
         mask = torch.zeros(B, S, S).masked_fill(~keep, float("-inf"))
     whole = _synthetic_select(indexer, x, qr, mask)
     before = _stat("indexer_chunked", "dsa_synthetic")
-    monkeypatch.setenv("UNSLOTH_SPARSE_INDEXER_Q_CHUNK", "24")  # 24 + 24 + 24 + 5
+    monkeypatch.setenv("UNSLOTH_SPARSE_INDEXER_Q_CHUNK", "24")
     chunked = _synthetic_select(indexer, x, qr, mask)
     assert _stat("indexer_chunked", "dsa_synthetic") == before + 1
     assert whole.dtype == chunked.dtype == torch.int32 and whole.shape == (B, S, 12)
