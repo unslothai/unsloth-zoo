@@ -2831,10 +2831,20 @@ def _jsd_compiled(device):
     return fn
 
 
+def _jsd_hidden_rows(x, indices, start, stop, all_rows):
+    # A shifted [batch, time, hidden] view has a gap between examples.
+    # Select from its two leading axes without copying the whole window.
+    if x.ndim == 3:
+        positions = indices[start:stop]
+        width = x.shape[1]
+        return x[positions // width, positions % width]
+    return x[start:stop] if all_rows else x.index_select(0, indices[start:stop])
+
+
 def _jsd_impl(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divisor, scaling, beta, temperature,
               s_scale, s_cap, t_scale, t_cap, compute_dtype, t_dtype, need_h, need_w, need_b, rows):
     device = weight.device
-    N, H = hidden.shape
+    N, H = mask.numel(), hidden.shape[-1]
     V = weight.shape[0]
     sd = _stat_dtype(compute_dtype)
     acc = torch.float64 if device.type in ("cuda", "cpu") else torch.float32
@@ -2880,8 +2890,8 @@ def _jsd_impl(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divisor, s
         with torch.autocast(device.type, enabled = False):
             for a in range(0, n_keep, R):
                 b = min(a + R, n_keep)
-                h = (hidden[a:b] if n_keep == N else hidden.index_select(0, idx[a:b])).to(compute_dtype)
-                ht = t_hidden[a:b] if n_keep == N else t_hidden.index_select(0, t_idx[a:b])
+                h = _jsd_hidden_rows(hidden, idx, a, b, n_keep == N).to(compute_dtype)
+                ht = _jsd_hidden_rows(t_hidden, t_idx, a, b, n_keep == N)
                 if fused is not None:
                     n = b - a
                     # One static shape for the compiled body: pad the tail (rows of zeros, sliced off below).
@@ -2949,7 +2959,7 @@ def _jsd_impl(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divisor, s
             acc_b.mul_(ratio)
     grad_w = acc_w.to(weight.dtype) if need_w else hidden.new_empty(0)
     grad_b = acc_b.to(bias.dtype) if need_b else hidden.new_empty(0)
-    return loss, grad_h, grad_w, grad_b
+    return loss, grad_h.view_as(hidden) if need_h else grad_h, grad_w, grad_b
 
 
 _OPS["jsd_impl"] = _jsd_impl
@@ -3576,11 +3586,18 @@ def fused_linear_jsd(
         raise ValueError(f"Unsloth: GKD student vocabulary {student_weight.shape[0]} != teacher vocabulary "
                          f"{teacher_weight.shape[0]}.")
     device = student_weight.device
-    hidden2 = student_hidden.reshape(-1, student_hidden.shape[-1]).to(device)
-    t_hidden2 = teacher_hidden.detach().reshape(-1, teacher_hidden.shape[-1])
-    if t_hidden2.shape[0] != hidden2.shape[0]:
-        raise ValueError(f"Unsloth: GKD student has {hidden2.shape[0]} rows, teacher {t_hidden2.shape[0]}.")
-    keep = torch.ones(hidden2.shape[0], device = device, dtype = torch.bool)
+    def prepare_rows(x):
+        if candidate_k is None and x.ndim == 3 and x.shape[0] > 1 and not x.is_contiguous():
+            return x, x.shape[0] * x.shape[1]
+        flat = x.reshape(-1, x.shape[-1])
+        return flat, flat.shape[0]
+
+    hidden2, n_student = prepare_rows(student_hidden)
+    hidden2 = hidden2.to(device)
+    t_hidden2, n_teacher = prepare_rows(teacher_hidden.detach())
+    if n_teacher != n_student:
+        raise ValueError(f"Unsloth: GKD student has {n_student} rows, teacher {n_teacher}.")
+    keep = torch.ones(n_student, device = device, dtype = torch.bool)
     if mask is not None:
         keep = keep & (mask.reshape(-1).to(device) != 0)
     if labels is not None:
