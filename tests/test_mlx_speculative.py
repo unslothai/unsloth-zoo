@@ -1579,6 +1579,66 @@ def test_a_sized_budget_hands_the_controller_poor_drafts():
         assert next(engine.step()).tokens == [2, 3] and seen == [(*expected, expected[0], 0 if expected[0] else 2)] and bool(calls) == (not expected[0])
 
 
+def test_a_sized_budget_yields_while_its_trees_emit_slower_than_plain_steps():
+    controller = DraftController(max_depth = 7)
+    budget = SizedTreeBudget({3: 1.0, 8: 1.3})
+    engine = object.__new__(SpeculativeEngine)
+    engine.drafter = SimpleNamespace(trained_depth = 7, tree_budget = budget)
+    engine.lm, engine.controller, engine.cache = SimpleNamespace(_unsloth_tree_verify = True), controller, []
+    engine._rows = [SimpleNamespace(draft = SimpleNamespace(tree_rows = None, prefetched_tree = None), history_only = True,
+                                    sample = SimpleNamespace(temperature = 0), processors = [])]
+
+    def reply(rate):
+        stats = controller.new_reply()
+        for position in range(7):
+            stats.draft[position].value, stats.draft_seen[position] = rate, True
+        return stats
+
+    def yields(stats):
+        plan = RoundPlan("round", rows = (RowPlan("draft", 7),), split = True, trim = True)
+        return not engine._tree_plan(plan, [RowState(stats)]).tree
+
+    def rounds(stats, accepted, seconds, count = 8, first_use = False):
+        for _ in range(count):   # as _tree_round: sized, observed, then recorded
+            budget.reply_round(stats)
+            budget.observe(3, list(range(accepted)), seconds, first_use)
+            stats.tokens += accepted + 1
+
+    poor = reply(0.45)   # the trained block's chain emits under two tokens
+    controller.plain_cost[1] = _Ema(0.01, 2)
+    rounds(poor, 1, 0.016, first_use = True)
+    rounds(poor, 2, 0.016, count = 15)
+    assert yields(poor)   # fewer than sixteen timed trees: the chain decides
+    rounds(poor, 2, 0.016, count = 1)
+    assert not yields(poor)   # 3 tokens in 1.6 plain steps
+    rounds(poor, 0, 0.3, count = 2)
+    assert not yields(poor) and not yields(reply(0.45))   # stalls move no price
+    controller.plain_cost[1] = _Ema(0.005, 2)
+    assert yields(poor)   # against plain steps twice as fast, the same trees lose
+    controller.plain_cost[1] = _Ema(0.01, 2)
+    # A reply's first tree, drafted before its first token, is held to the same rule.
+    from unsloth_zoo.mlx.speculative import ContextDrafter, _initial_tree_rows
+    drafter = object.__new__(ContextDrafter)
+    drafter.tree_budget, drafter.trained_depth = budget, 7
+    first = SimpleNamespace(drafts = True, sampling = SimpleNamespace(temperature = 0), processors = [], cache = [],
+                            max_tokens = None, emitted = 0)
+    for ema in controller.draft_acceptance:
+        ema.value = 0.45
+    assert _initial_tree_rows(engine.lm, controller, drafter, first) == 8
+    indexer = SimpleNamespace(block_topk = 15, compress_ratio = 128)
+    sparse = SimpleNamespace(_unsloth_tree_verify = True, model = SimpleNamespace(layers = [SimpleNamespace(self_attn = SimpleNamespace(indexer = indexer))]))
+    for offset, rows in ((2039, 8), (2040, 0)):   # a tree fits while every row attends its whole prefix
+        assert _initial_tree_rows(sparse, controller, drafter, SimpleNamespace(**{**vars(first), "cache": [SimpleNamespace(offset = offset)]})) == rows
+    controller.plain_cost[1] = _Ema(0.01)
+    assert yields(poor) and _initial_tree_rows(engine.lm, controller, drafter, first) == 0   # one plain sample may have paid one-off work
+    controller.plain_cost[1] = _Ema(0.01, 2)
+    rounds(reply(0.45), 0, 0.016, count = 40)
+    assert yields(poor)   # the load's trees now emit under one token a plain step
+    for position in range(7):
+        poor.draft[position].value = 0.6
+    assert not yields(poor)   # a chain over two tokens keeps trees, whatever their rate
+
+
 def test_a_controller_capped_below_the_drafters_trained_depth_keeps_its_chain():
     from unsloth_zoo.mlx.speculative import SpeculativeEngine
 
