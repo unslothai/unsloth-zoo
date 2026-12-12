@@ -229,11 +229,22 @@ def _additive(allowed, dtype):
     return mask.masked_fill(~allowed, torch.finfo(dtype).min)
 
 
+def _cast_min(dtype, mask_dtype):
+    return torch.tensor(torch.finfo(dtype).min, dtype = dtype, device = "cpu").to(mask_dtype).item()
+
+
+# Built eagerly at import: a traced `.item()` is a graph break without capture_scalar_outputs.
+_FLOATS = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+_BLOCKED = {(a, b): _cast_min(a, b) for a in _FLOATS for b in _FLOATS}
+
+
 def _ttt_bias(valid, T, steps, dtype, mask_dtype, device):
     """Padded rows keep their diagonal so no row is fully masked; row stride is a multiple of 8 for SDPA's kernel."""
     width = steps * T
     # Match autocast's cast of finfo(dtype).min (may be -inf), not finfo(mask_dtype).min.
-    blocked = torch.tensor(torch.finfo(dtype).min, dtype = dtype).to(mask_dtype).item()
+    blocked = _BLOCKED.get((dtype, mask_dtype))
+    if blocked is None:
+        blocked = _cast_min(dtype, mask_dtype)
     rows = 1 if valid is None else valid.shape[0]
     bias = torch.full((rows, 1, T, (width + 7) // 8 * 8), blocked, dtype = mask_dtype, device = device)
     first = bias[..., :T]
