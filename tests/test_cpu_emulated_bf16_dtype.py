@@ -101,7 +101,6 @@ def _load_emulated(monkeypatch, tmp_path, ram, **kwargs):
 
 @pytest.mark.parametrize("resize, expect_fp32", [(None, True), (4096, False)])
 def test_fit_check_counts_a_pending_vocab_resize(monkeypatch, tmp_path, resize, expect_fp32):
-    # 1 MiB free: the 64-token model fits a quarter of it in float32, the 4096-token resize does not.
     _, model, _ = _load_emulated(monkeypatch, tmp_path, 1 << 20,
                                  **({"resize_model_vocab": resize} if resize else {}))
     assert model.model.norm.weight.dtype == (torch.float32 if expect_fp32 else torch.bfloat16)

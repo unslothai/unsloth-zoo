@@ -164,8 +164,6 @@ def _multi_process():
 
 
 def _loaded_parameter_count(model_name, token, revision, trust_remote_code, resize_vocab = None, /, **kwargs):
-    """Dense parameter count of the model the load builds: an explicit config object decides, else the checkpoint's
-    config with the load's overrides (``vocab_size`` included); a pending ``resize_vocab`` counts when larger."""
     try:
         from transformers import AutoConfig, PretrainedConfig
         config = kwargs.pop("config", None)
@@ -184,11 +182,8 @@ def _loaded_parameter_count(model_name, token, revision, trust_remote_code, resi
 
 
 def _fp32_master_fit(model_name, token, revision, trust_remote_code, resize_vocab = None, /, **kwargs):
-    """(bytes, free RAM, fits) for float32 full finetuning: weights, grads and AdamW states take at most half of the
-    free RAM; activations are sized separately (gradient checkpointing auto-off). ``kwargs`` are the model load's: an
-    explicit config object decides, else the checkpoint's config with the load's overrides (as AutoModel reads it,
-    ``vocab_size`` included). ``resize_vocab`` is a pending resize, counted when larger. Positional-only, so no load
-    kwarg can collide with them. None when the parameter count or the free RAM is unknown."""
+    """(bytes, free RAM, fits) for float32 full finetuning: weights, grads and AdamW states within half the free RAM.
+    None when the parameter count or the free RAM is unknown."""
     count = _loaded_parameter_count(model_name, token, revision, trust_remote_code, resize_vocab, **kwargs)
     available = available_ram()
     if count is None or available is None:
@@ -1304,7 +1299,6 @@ class FastCPUModel:
         if dtype == torch.bfloat16 and not cpu_bf16_supported():
             # Emulated bf16 matmuls ran a LoRA step ~40x slower than float32 (SmolLM2-135M, AVX2 EPYC 7B12). Full
             # finetuning stays bf16: float32 would double its weights and AdamW states.
-            # Sized like the load: its config overrides and a pending vocabulary resize.
             if not full_finetuning and _fp32_model_fits(
                     model_name, token, revision, trust_remote_code, kwargs.get("resize_model_vocab"),
                     **{k: v for k, v in kwargs.items() if k not in ("resize_model_vocab", "on_model_resolved")}):
@@ -1545,7 +1539,7 @@ class FastCPUModel:
         model._unsloth_cpu_load_mode = _cpu_load_mode(model)
         model._unsloth_cpu_load_in_4bit_requested = requested_4bit
         if requested_dtype is not None:
-            model._unsloth_cpu_requested_dtype = requested_dtype  # merged 16-bit saves write it
+            model._unsloth_cpu_requested_dtype = requested_dtype
         model._unsloth_cpu_4bit_skipped = skipped_4bit if requested_4bit and not use_4bit else None
         if full_finetuning:
             for param in model.parameters():
