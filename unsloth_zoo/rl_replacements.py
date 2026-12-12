@@ -133,7 +133,7 @@ def _truncated_support_keep(chunk_logits, chunk_index, top_k, top_p, min_p, trit
         detached = detached.index_fill(-1, excluded_ids.to(detached.device), float("-inf"))
     keep = _truncated_support_mask(detached, top_k, top_p, min_p, triton_sampler)
     selected_kept = torch.gather(keep, dim = -1, index = index)
-    # Kept entries are finite. min returns the first tied id, or zero on an empty row.
+    # Kept entries are finite; min returns the first tied id, or index 0 on an empty row.
     smallest_kept, boundary = detached.masked_fill(~keep, float("inf")).min(dim = -1, keepdim = True)
     tied = (~selected_kept) & (selected_logits == smallest_kept)
     keep = keep.scatter(-1, boundary, torch.gather(keep, dim = -1, index = boundary) & ~tied)
@@ -824,7 +824,7 @@ def _kept_set_chunk_forward(z, chunk_index, support):
     # Target excluded from the normaliser (softmax collapse), as _truncated_support_logps.
     others = (z - selected).masked_fill_(~keep, float("-inf"))
     others.scatter_(-1, index, torch.finfo(others.dtype).min)
-    # Private FP32 scratch, shifted like logsumexp (infinite maxima included); keep z intact for sparse replay.
+    # Private FP32 scratch, logsumexp-shifted (infinite maxima included); keep z intact for sparse replay.
     maximum = others.amax(dim = -1)
     maximum.masked_fill_(maximum.abs() == math.inf, 0.0)
     lse_others = others.sub_(maximum[:, None]).exp_().sum(-1).log_().add_(maximum)

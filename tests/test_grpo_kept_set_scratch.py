@@ -87,7 +87,7 @@ def test_kept_set_and_logp_unchanged(triton_sampler, top_k, top_p, min_p):
 
 @pytest.mark.parametrize("triton_sampler, budget", [(False, 2), (True, 4)])
 def test_top_k_mask_and_boundary_skip_full_vocab_copies(monkeypatch, triton_sampler, budget):
-    # Eager so the mask's ops are visible. Budget: boundary min's masked copy, plus Triton's row-min copy and tie rank.
+    # Eager so the mask's ops are visible. Budget: boundary min's masked copy, Triton's row-min copy, tie rank.
     monkeypatch.setattr(rr, "_truncated_support_mask", rr._truncated_support_mask_impl)
     z = _logits(3)
     index = torch.randint(0, VOCAB, (ROWS,), generator = torch.Generator().manual_seed(2))
@@ -110,5 +110,5 @@ def test_kept_set_forward_peak_cuda():
     rr._kept_set_chunk_forward(z, index, (64, 1.0, 0.0, True, None))
     torch.cuda.synchronize()
     per_logit = (torch.cuda.max_memory_allocated() - start) / z.numel()
-    # T4 measured ~7 bytes per logit now, ~11 before; the bound sits between.
+    # T4 measured ~7 bytes/logit now, ~11 before; the bound sits between.
     assert per_logit < 9.0, per_logit
