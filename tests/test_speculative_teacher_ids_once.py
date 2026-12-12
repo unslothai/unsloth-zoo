@@ -172,7 +172,7 @@ class _TargetProjectionRows(TorchDispatchMode):
 
 @pytest.mark.parametrize("prompt", [0, 9, 20])
 def test_trainer_skips_unsupervised_teacher_chunks(tmp_path, monkeypatch, prompt):
-    """Prompt-only projection chunks are skipped; loss, stats and grads stay bitwise equal to projecting every row."""
+    """Prompt-only projection chunks are skipped; loss and stats stay bitwise equal to projecting every row."""
     from datasets import Dataset
     from unsloth_zoo.speculative.trainer import MTPDataCollator, UnslothMTPTrainer
 
@@ -208,7 +208,12 @@ def test_trainer_skips_unsupervised_teacher_chunks(tmp_path, monkeypatch, prompt
     )
     assert torch.equal(loss.detach(), ref_loss)
     assert stats is None or stats == ref_stats
-    assert len(grads) == len(ref_grads) > 0 and all(torch.equal(a, b) for a, b in zip(grads, ref_grads))
+    assert len(grads) == len(ref_grads) > 0
+    for a, b in zip(grads, ref_grads):
+        if DEVICE == "cpu":
+            assert torch.equal(a, b)
+        else:  # two identical CUDA backward calls differ by ~1e-8 without deterministic algorithms
+            torch.testing.assert_close(a, b, rtol = 1e-5, atol = 1e-7)
     # Teacher position j is needed only when label j + 1 is supervised.
     needed = _shift_window(batch["labels"] != -100, 1, batch["labels"].shape[1], False).flatten()
     expected = sum(c.numel() for c in needed.split(4) if bool(c.any()))
