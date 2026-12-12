@@ -2213,7 +2213,7 @@ def _score_tail(hidden, weight, bias, ids, inset, inv_t, scale, cap, compute_dty
     V = weight.shape[0]
     out = torch.zeros(N, device = weight.device, dtype = _stat_dtype(compute_dtype))
     w = weight.to(compute_dtype).t()
-    # ~4 live [step, V] fp32 temporaries (logits, transform, exp).
+    # Keep the same conservative tile limit even when reusing logits for the transform.
     step = max(1, min(N, (1 << 26) // max(V, 1), _budget_bytes(weight.device) // (16 * max(V, 1))))
     if rows != 0:
         step = max(1, min(step, abs(rows)))
@@ -2223,13 +2223,19 @@ def _score_tail(hidden, weight, bias, ids, inset, inv_t, scale, cap, compute_dty
             x = _mm_fp32(hidden[a:b].to(compute_dtype), w)
             if half_logits:
                 x = x.to(compute_dtype).to(out.dtype)
+            # The projection is private to this forward. No transform derivative is consumed.
             if bias is not None:
-                x = x + bias.to(x.dtype)
-            z = _torch_transform(x, scale, cap)[0] * inv_t
+                x.add_(bias.to(x.dtype))
+            if scale != 1.0:
+                x.mul_(scale)
+            if cap != 0.0:
+                x.div_(cap).tanh_().mul_(cap)
+            z = x.mul_(inv_t)
             lse_in = torch.where(inset[a:b], z.gather(1, ids[a:b]), -math.inf).logsumexp(-1)
             hit = torch.where(inset[a:b], -math.inf, math.inf).to(z.dtype)
             z.scatter_reduce_(1, ids[a:b], hit, "amin")
             out[a:b] = -torch.nn.functional.softplus(lse_in - torch.logsumexp(z, -1))
+            del z, x
     return out.clamp_min(math.log(torch.finfo(torch.float32).tiny))
 
 
