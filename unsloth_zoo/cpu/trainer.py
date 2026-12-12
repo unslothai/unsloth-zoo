@@ -1539,10 +1539,8 @@ def _make_cpu_sft_trainer(base):
 
         def _wrap_model(self, model, training = True, *args, **kwargs):
             wrapped = super()._wrap_model(model, training, *args, **kwargs)
-            # Full finetuning under CPU DDP: gradients become views of the reduction buckets, one copy instead of
-            # two, as the GPU route does. Set after transformers 4.x replaces the DDP handler in _wrap_model and
-            # before Accelerate builds DDP. Gradient accumulation gains nothing (the buckets outlive the step).
-            # UNSLOTH_DDP_GRADIENT_AS_BUCKET_VIEW=0 opts out.
+            # Set after super()._wrap_model replaces the DDP handler and before Accelerate builds DDP.
+            # Gradient accumulation gains nothing: the buckets outlive the step.
             if (
                 training
                 and wrapped is model

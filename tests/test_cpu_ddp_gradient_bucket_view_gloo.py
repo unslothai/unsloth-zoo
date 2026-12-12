@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Two gloo ranks of CPU full finetuning through the CPU SFTTrainer: DDP keeps gradients as views of its
-reduction buckets (one copy instead of two), the trained weights are bitwise those of the copying path,
-and LoRA, gradient accumulation and UNSLOTH_DDP_GRADIENT_AS_BUCKET_VIEW=0 keep torch's default."""
-
 import importlib.util
 import json
 import os
@@ -100,7 +96,7 @@ def _run(tmp_path, mode, ga, extra = None):
 
     port = free_port()
     model_dir = _tiny_llama(tmp_path.parent / "tiny_llama")
-    # Markers the zoo import in this process exported would make the child skip its own CPU backend setup.
+    # Zoo import markers in this process would make the child skip its CPU backend setup.
     drop = ("UNSLOTH_DDP_GRADIENT_AS_BUCKET_VIEW", "UNSLOTH_PATCHED", "UNSLOTH_ZOO_IS_PRESENT", "UNSLOTH_ALLOW_CPU",
             "UNSLOTH_DISABLE_CPU_FALLBACK")
     env = {k: v for k, v in os.environ.items() if k not in drop}
@@ -129,7 +125,6 @@ def _run(tmp_path, mode, ga, extra = None):
         assert line, stdout[-3000:] + stderr[-3000:]
         results.append(json.loads(line[-1][7:]))
     assert all(r["ddp"] for r in results), results
-    # Replicas agree.
     assert results[0]["grads"] == results[1]["grads"] and results[0]["weights"] == results[1]["weights"]
     return results[0]
 
@@ -139,7 +134,6 @@ def test_full_finetuning_gradients_are_bucket_views(tmp_path):
     copies = _run(tmp_path, "full", 1, {"UNSLOTH_DDP_GRADIENT_AS_BUCKET_VIEW": "0"})
     assert views["view"] is True
     assert copies["view"] is False
-    # The same reduced gradients and trained weights, bit for bit.
     assert views["grads"] == copies["grads"] and views["weights"] == copies["weights"]
 
 
