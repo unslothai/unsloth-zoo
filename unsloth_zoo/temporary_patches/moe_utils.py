@@ -6798,7 +6798,17 @@ def forward_native_grouped_mm(
 
     # Routing: count tokens per expert, sort to group by expert, gather inputs.
     flat_top_k = top_k_index.view(-1)
-    num_tokens_per_expert, sorted_indices, offsets = moe_routing_sort(top_k_index, self.num_experts)
+    _routing_inv = None
+    if _TRITON_ROUTING is None:
+        moe_routing_sort(top_k_index[:0], self.num_experts)
+    if _TRITON_ROUTING is not False and _TRITON_ROUTING is not None and top_k_index.is_cuda and not torch.compiler.is_compiling():
+        try:
+            from unsloth_zoo.temporary_patches.moe_routing_triton import moe_routing_sort_with_inv as _sort_inv
+            num_tokens_per_expert, sorted_indices, offsets, _routing_inv = _sort_inv(top_k_index, self.num_experts)
+        except Exception:
+            num_tokens_per_expert, sorted_indices, offsets = moe_routing_sort(top_k_index, self.num_experts)
+    else:
+        num_tokens_per_expert, sorted_indices, offsets = moe_routing_sort(top_k_index, self.num_experts)
     permuted_input = gather_routed_rows(hidden_states, sorted_indices, top_k_index.shape[-1])
 
     # Inside an Unsloth checkpoint: keep (first pass) or reuse (replay) the frozen base outputs.
@@ -7128,6 +7138,7 @@ def forward_native_grouped_mm(
         batch_size * sequence_length,
         top_k_index.shape[-1],
         out_dtype = hidden_states.dtype,
+        inv = _routing_inv,
     )
     if final_hidden_states is None:
         mm2_out = mm2_out * permuted_weights.unsqueeze(-1)

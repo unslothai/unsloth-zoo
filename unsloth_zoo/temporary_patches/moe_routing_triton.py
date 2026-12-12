@@ -22,6 +22,7 @@ forces it (e.g. ROCm); the first call per (device, E, launch shape) is verified 
 
 __all__ = [
     "moe_routing_sort",
+    "moe_routing_sort_with_inv",
     "torch_moe_routing_sort",
     "triton_routing_available",
     "ROUTING_CALLS",
@@ -76,8 +77,8 @@ if triton is not None:
     @triton.jit(do_not_specialize = ["N"])
     def _route_single_kernel(
         ids_ptr, N, K_COLS: tl.constexpr, stride_row: tl.constexpr, stride_col, E: tl.constexpr,  # top-k, top-k, n_experts
-        counts_ptr, offsets_ptr, out_ptr,
-        BLOCK: tl.constexpr, NUM_BINS: tl.constexpr,  # slots per program / histogram bins pow2
+        counts_ptr, offsets_ptr, out_ptr, inv_ptr,
+        BLOCK: tl.constexpr, NUM_BINS: tl.constexpr, HAS_INV: tl.constexpr = False,  # slots per program / histogram bins pow2 / also store inverse perm
     ):
         pos = tl.arange(0, BLOCK)
         key = _load_keys(ids_ptr, pos.to(tl.int64), N, K_COLS, stride_row, stride_col, E)
@@ -87,7 +88,10 @@ if triton is not None:
         tl.store(offsets_ptr + bins, tl.cumsum(hist, 0).to(tl.int32), mask = bins < E)
         order = tl.sort(key * BLOCK + pos)
         src = order % BLOCK
-        tl.store(out_ptr + pos, src.to(tl.int64), mask = pos < N)
+        in_range = pos < N
+        tl.store(out_ptr + pos, src.to(tl.int64), mask = in_range)
+        if HAS_INV:
+            tl.store(inv_ptr + src.to(tl.int64), pos.to(tl.int64), mask = in_range)
 
     @triton.jit(do_not_specialize = ["N"])
     def _route_hist_kernel(
@@ -136,8 +140,8 @@ if triton is not None:
     @triton.jit(do_not_specialize = ["N"])
     def _route_scatter_kernel(
         ids_ptr, N, K_COLS: tl.constexpr, stride_row: tl.constexpr, stride_col, E: tl.constexpr,  # top-k, top-k, n_experts
-        rank_base_ptr, starts_ptr, out_ptr,
-        BLOCK: tl.constexpr,  # slots per program
+        rank_base_ptr, starts_ptr, out_ptr, inv_ptr,
+        BLOCK: tl.constexpr, HAS_INV: tl.constexpr = False,  # slots per program / also store inverse perm
     ):
         b = tl.program_id(0)
         pos = tl.arange(0, BLOCK)
@@ -151,7 +155,10 @@ if triton is not None:
             + tl.load(rank_base_ptr + b.to(tl.int64) * (E + 1) + e, mask = real, other = 0)
             + pos
         )
-        tl.store(out_ptr + dest, b.to(tl.int64) * BLOCK + src, mask = real)
+        orig = b.to(tl.int64) * BLOCK + src
+        tl.store(out_ptr + dest, orig, mask = real)
+        if HAS_INV:
+            tl.store(inv_ptr + orig, dest.to(tl.int64), mask = real)
 
 
 def _pow2(n):
@@ -184,7 +191,7 @@ def torch_moe_routing_sort(top_k_index, num_experts):
     return counts, sorted_indices, offsets
 
 
-def _launch(top_k_index, num_experts, single_block_max = None, block = None):
+def _launch(top_k_index, num_experts, single_block_max = None, block = None, return_inv = False):
     ids = _as_2d(top_k_index)
     N = ids.numel()
     E = int(num_experts)
@@ -192,6 +199,7 @@ def _launch(top_k_index, num_experts, single_block_max = None, block = None):
     counts = torch.empty(E, dtype = torch.int32, device = device)
     offsets = torch.empty(E, dtype = torch.int32, device = device)
     out = torch.empty(N, dtype = torch.int64, device = device)
+    inv = torch.empty(N, dtype = torch.int64, device = device) if return_inv else out
     K_COLS = max(ids.shape[1], 1)
     s_row, s_col = ids.stride(0), ids.stride(1)
     single_block_max = _SINGLE_BLOCK_MAX if single_block_max is None else single_block_max
@@ -200,11 +208,11 @@ def _launch(top_k_index, num_experts, single_block_max = None, block = None):
         if N <= single_block_max:
             BLOCK = max(_pow2(N), 16)
             _route_single_kernel[(1,)](
-                ids, N, K_COLS, s_row, s_col, E, counts, offsets, out,
-                BLOCK = BLOCK, NUM_BINS = _pow2(E + 2),
+                ids, N, K_COLS, s_row, s_col, E, counts, offsets, out, inv,
+                BLOCK = BLOCK, NUM_BINS = _pow2(E + 2), HAS_INV = return_inv,
                 num_warps = 4 if BLOCK <= 1024 else 8, enable_fp_fusion = True,
             )
-            return counts, out, offsets
+            return (counts, out, offsets, inv) if return_inv else (counts, out, offsets)
         BLOCK = _MULTI_BLOCK if block is None else block
         NB = (N + BLOCK - 1) // BLOCK
         hist, rank_base, starts = _route_scratch(NB, E, device)
@@ -222,10 +230,10 @@ def _launch(top_k_index, num_experts, single_block_max = None, block = None):
             counts, starts, offsets, E, EP = _pow2(E + 1), num_warps = 4, enable_fp_fusion = True,
         )
         _route_scatter_kernel[(NB,)](
-            ids, N, K_COLS, s_row, s_col, E, rank_base, starts, out,
-            BLOCK = BLOCK, num_warps = _WARPS[2], enable_fp_fusion = True,
+            ids, N, K_COLS, s_row, s_col, E, rank_base, starts, out, inv,
+            BLOCK = BLOCK, HAS_INV = return_inv, num_warps = _WARPS[2], enable_fp_fusion = True,
         )
-    return counts, out, offsets
+    return (counts, out, offsets, inv) if return_inv else (counts, out, offsets)
 
 
 def _disable(exc):
@@ -352,3 +360,36 @@ def moe_routing_sort(top_k_index, num_experts):
             return _OP(top_k_index, num_experts)
         return _routing_impl(top_k_index, num_experts)
     return torch_moe_routing_sort(top_k_index, num_experts)
+
+
+_INV_ENABLED = os.environ.get("UNSLOTH_MOE_ROUTING_INV", "1") != "0"
+
+
+def moe_routing_sort_with_inv(top_k_index, num_experts):
+    """(counts, sorted_indices, offsets, inv) where inv[sorted_indices[j]] == j.
+    Produces inv in the same Triton scatter/single kernel with zero extra scatter_ launch."""
+    num_experts = int(num_experts)
+    if (
+        _INV_ENABLED
+        and _OP is not None
+        and not _KILLED
+        and top_k_index.is_cuda
+        and (not is_rocm_torch(torch) or _FORCED)
+        and not top_k_index.is_floating_point()
+        and not torch.compiler.is_compiling()
+    ):
+        N = top_k_index.numel()
+        if 0 < N <= _MAX_ROWS and 0 < num_experts <= _MAX_EXPERTS and triton_routing_available(top_k_index.device):
+            try:
+                counts, out, offsets, inv = _launch(top_k_index, num_experts, return_inv = True)
+                ROUTING_CALLS["triton"] += 1
+                return counts, out, offsets, inv
+            except Exception as exc:
+                if isinstance(exc, torch.OutOfMemoryError):
+                    raise
+                _disable(exc)
+                ROUTING_CALLS["fallback"] += 1
+    counts, sorted_indices, offsets = moe_routing_sort(top_k_index, num_experts)
+    inv = torch.empty_like(sorted_indices)
+    inv.scatter_(0, sorted_indices, torch.arange(sorted_indices.numel(), device = sorted_indices.device, dtype = sorted_indices.dtype))
+    return counts, sorted_indices, offsets, inv
