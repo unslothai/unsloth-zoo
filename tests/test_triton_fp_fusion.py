@@ -260,7 +260,8 @@ def test_peft_adapter_calls_are_not_launches():
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Subscript)
         and ast.get_source_segment(src, node.func.value) in _PEFT_ADAPTER_DICTS
     ]
-    assert ("cpu/ops.py", "self.lora_B") in calls, calls
+    # Anchor on the file, not one dict name: #3672 bound `B = self.lora_B[adapter]` first, breaking a pinned name.
+    assert any(rel == "cpu/ops.py" for rel, _ in calls), calls
     assert not [s for s in _launch_sites() if s[1] in _PEFT_ADAPTER_DICTS]
 
 
