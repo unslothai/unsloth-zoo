@@ -95,7 +95,7 @@ def _cudnn_takes_gqa(query, key, value, attn_mask, dropout_p, is_causal, scale):
 
 
 def make_gqa_sdpa(scaled_dot_product_attention = None):
-    # None reads torch's SDPA per call, so a wrapper installed after this patch (unsloth's ROCm guard) still applies.
+    # None: read torch's SDPA per call, so a wrapper installed later (ROCm guard) still applies.
     functional = torch.nn.functional
 
     @torch.compiler.disable(recursive = True)

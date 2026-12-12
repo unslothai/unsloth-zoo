@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Temporary patches run before unsloth wraps torch SDPA (ROCm guard): bind it per call, not at patch time."""
-
 import ast
 import pathlib
 
