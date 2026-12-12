@@ -92,7 +92,7 @@ def _tiny_llama(path):
 
 
 def _run(tmp_path, mode, ga, extra = None):
-    from tests._rendezvous_port import free_port
+    from _rendezvous_port import free_port
 
     port = free_port()
     model_dir = _tiny_llama(tmp_path.parent / "tiny_llama")
