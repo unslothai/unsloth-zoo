@@ -231,7 +231,14 @@ def _keep_float32_moments(optimizer, state_dict):
     if not isinstance(saved_state, dict) or not isinstance(saved_groups, (list, tuple)) \
             or len(saved_groups) != len(optimizer.param_groups):
         return None  # torch raises on the mismatch itself
-    kept = []
+    # Empty stand-ins skip torch's throwaway bfloat16 casts; only safe when no other hook can see them.
+    hooks = lambda name: tuple(getattr(optimizer, name, {}).values())
+    private = hooks("_optimizer_load_state_dict_pre_hooks") == (_keep_float32_moments,) and \
+        hooks("_optimizer_load_state_dict_post_hooks") == (_restore_float32_moments,)
+    if private:
+        ids = [key for group in saved_groups for key in group.get("params", ())]
+        private = len(ids) == len(set(ids))
+    kept, stand_in = [], None
     for saved_group, group in zip(saved_groups, optimizer.param_groups):
         if len(saved_group.get("params", ())) != len(group["params"]):
             return None
@@ -241,10 +248,23 @@ def _keep_float32_moments(optimizer, state_dict):
                 continue
             moments = {name: value for name in _MOMENT_KEYS
                        if torch.is_tensor(value := state.get(name)) and value.dtype == torch.float32}
-            if moments:
-                kept.append((p, moments))
+            if not moments:
+                continue
+            kept.append((p, moments))
+            if not private or type(p) not in (torch.Tensor, torch.nn.Parameter):
+                continue
+            for name, value in moments.items():
+                if type(value) is torch.Tensor and value.device.type == "cpu" and value.layout == torch.strided \
+                        and value.shape == p.shape:
+                    if stand_in is None:
+                        stand_in = dict(saved_state)  # never mutate the caller's checkpoint
+                    if stand_in[key] is state:
+                        stand_in[key] = dict(state)
+                    stand_in[key][name] = value.new_empty(0)
     if kept:
         optimizer.__dict__["_unsloth_cpu_sr_loaded_moments"] = kept
+        if stand_in is not None:
+            return {**state_dict, "state": stand_in}
     return None
 
 
