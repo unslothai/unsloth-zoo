@@ -71,8 +71,6 @@ def _truncated_support_mask_impl(
             # Its pivot cannot go below the row's smallest finite logit, so when the k-th logit is that
             # minimum it keeps only the logits above it, fewer than top_k. Rows with at most top_k
             # finite logits (after min_p or excluded ids) skip top-k entirely (num_finite_total > k).
-            # topk gives the right values but arbitrary ids on ties. Count the slots at the
-            # cutoff, then spend them from left to right to match the stable descending sort.
             values = torch.topk(logits, top_k, dim = -1).values
             kth = values[:, -1:]
             slots = (values == kth).sum(dim = -1, keepdim = True, dtype = torch.int32)

@@ -166,7 +166,6 @@ def test_triton_sampler_bf16_rows_keep_k_in_vocab_order():
 
 
 def _triton_top_k_reference(logits, top_k):
-    # The kept set by a stable descending sort over the whole row (the vocabulary-order tie rule).
     finite = torch.isfinite(logits)
     row_min = logits.masked_fill(~finite, float("inf")).amin(dim = -1, keepdim = True)
     uniform = (logits.amax(dim = -1, keepdim = True) == row_min) & finite.any(dim = -1, keepdim = True)
@@ -193,7 +192,6 @@ def test_triton_sampler_top_k_ties_match_stable_sort_without_sorting(top_k, monk
 
     def no_sort(*args, **kwargs):
         raise AssertionError("top-k replay sorted the whole vocabulary")
-    # Only the top-p cutoff needs a sort: Triton top-k replay reads the k largest values and counts the ties.
     monkeypatch.setattr(torch, "sort", no_sort)
     got = rr._truncated_support_mask_impl(logits, top_k, 1.0, 0.0, True)
     assert torch.equal(got, want)
