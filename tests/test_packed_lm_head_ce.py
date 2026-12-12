@@ -284,3 +284,101 @@ def test_packed_head_ignores_fp16_autocast():
         loss = packed_head.packed_head_ce_loss(PackedHead(table), hidden, labels)
     assert torch.isfinite(loss)
     assert float(loss) == pytest.approx(0.0, abs = 1e-4)
+
+
+def _grad_pass_rows(monkeypatch):
+    seen = []
+    impl = packed_head._packed_head_pass_impl
+
+    def spy(head, hidden, targets, dtype, chunk, multiply, divide, softcap, need_grad):
+        if need_grad:
+            seen.append(int(hidden.shape[0]))
+        return impl(head, hidden, targets, dtype, chunk, multiply, divide, softcap, need_grad)
+
+    monkeypatch.setattr(packed_head, "_packed_head_pass_impl", spy)
+    return seen
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("transform", [{}, {"logit_softcapping": 3.0}, {"logit_scale_multiply": 0.6}])
+def test_packed_head_long_rows_tile_the_fp32_accumulator(monkeypatch, dtype, transform):
+    # 4 x 60 rows x 32 hidden x 4 bytes is past a 2 KiB allowance: the fp32 accumulator must cover a row tile only.
+    monkeypatch.setattr(packed_head, "_ROW_TILE_BYTES", 2048, raising = False)
+    torch.manual_seed(5)
+    V, H = 100, 32
+    table = (torch.randn(V, H) * 0.3).to(dtype)
+    hidden = (torch.randn(4, 60, H) * 2).to(dtype).requires_grad_()
+    labels = torch.randint(0, V, (4, 60))
+    labels[1, 5:20] = -100
+    head = PackedHead(table)
+    seen = _grad_pass_rows(monkeypatch)
+    loss = unsloth_fused_ce_loss(None, hidden, None, None, labels, lm_head_module = head, **transform)
+    loss.backward()
+    n = int((torch.cat((labels[:, 1:], torch.full_like(labels[:, :1], -100)), 1) != -100).sum())
+    assert sum(seen) == n
+    assert max(seen) * H * 4 <= 2048 // 4
+    assert head.decoded_rows == V * len(seen)
+    h64 = hidden.detach().double().requires_grad_()
+    ref = _reference(h64, table.double(), labels,
+                     multiply = transform.get("logit_scale_multiply", 0.0),
+                     softcap = transform.get("logit_softcapping", 0.0))
+    ref.backward()
+    torch.testing.assert_close(loss.double(), ref, rtol = 1e-5, atol = 1e-5)
+    torch.testing.assert_close(hidden.grad.double(), h64.grad, rtol = 2e-2, atol = 2e-4)
+    # Same math as one untiled pass: each row's loss and gradient do not depend on the other rows.
+    monkeypatch.setattr(packed_head, "_ROW_TILE_BYTES", 1 << 40, raising = False)
+    hidden_one = hidden.detach().clone().requires_grad_()
+    loss_one = unsloth_fused_ce_loss(None, hidden_one, None, None, labels, lm_head_module = PackedHead(table),
+                                     **transform)
+    loss_one.backward()
+    assert seen[-1] == n
+    torch.testing.assert_close(loss, loss_one, rtol = 1e-6, atol = 1e-6)
+    torch.testing.assert_close(hidden.grad, hidden_one.grad, rtol = 0, atol = 0)
+
+
+def test_packed_head_short_rows_keep_one_pass(monkeypatch):
+    # Default allowance: a short sequence decodes the head once, as before tiling existed.
+    torch.manual_seed(6)
+    V, H = 100, 32
+    table = (torch.randn(V, H) * 0.3).bfloat16()
+    hidden = torch.randn(2, 50, H).bfloat16().requires_grad_()
+    labels = torch.randint(0, V, (2, 50))
+    head = PackedHead(table)
+    seen = _grad_pass_rows(monkeypatch)
+    unsloth_fused_ce_loss(None, hidden, None, None, labels, lm_head_module = head).backward()
+    assert seen == [98]
+    assert head.decoded_rows == V
+
+
+def test_packed_head_float32_never_tiles(monkeypatch):
+    # A float32 saved gradient is as large as the accumulator, so tiling would only add decodes.
+    monkeypatch.setattr(packed_head, "_ROW_TILE_BYTES", 64, raising = False)
+    assert packed_head._row_tile(1000, 32, torch.float32, torch.device("cpu")) == 1000
+    assert packed_head._row_tile(1000, 32, torch.bfloat16, torch.device("cpu")) == 1
+    monkeypatch.setattr(packed_head, "_ROW_TILE_BYTES", 32 * 4 * 100, raising = False)
+    assert packed_head._row_tile(100, 32, torch.bfloat16, torch.device("cpu")) == 100
+    assert packed_head._row_tile(101, 32, torch.bfloat16, torch.device("cpu")) == 21
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA for the device peak")
+def test_packed_head_long_rows_cuda_peak_below_full_accumulator(monkeypatch):
+    monkeypatch.setattr(packed_head, "_VOCAB_CHUNK", 1024)
+    monkeypatch.setattr(packed_head, "_ROW_TILE_BYTES", 32 * 2 ** 20, raising = False)
+    torch.manual_seed(7)
+    V, H, n = 8192, 2048, 16384
+    device = torch.device("cuda")
+    table = (torch.randn(V, H, device = device) * 0.05).bfloat16()
+    hidden = torch.randn(1, n + 1, H, device = device).bfloat16().requires_grad_()
+    labels = torch.randint(0, V, (1, n + 1), device = device)
+    head = PackedHead(table)
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    base = torch.cuda.memory_allocated()
+    loss = unsloth_fused_ce_loss(None, hidden, None, None, labels, lm_head_module = head)
+    torch.cuda.synchronize()
+    peak = torch.cuda.max_memory_allocated() - base
+    loss.backward()
+    assert torch.isfinite(loss)
+    # One pass holds the fp32 [n, H] accumulator (128 MiB) beside the copied rows (64 MiB) and the scratch: about
+    # 345 MiB on an L4. Tiles of 8 MiB leave the copied rows, the saved gradient and the scratch: about 151 MiB.
+    assert peak < n * H * 6, peak / 2 ** 20

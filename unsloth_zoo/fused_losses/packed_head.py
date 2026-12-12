@@ -31,6 +31,9 @@ from unsloth_zoo.fused_losses import chunked_logprob as _chunked_logprob
 
 PACKED_LM_HEAD_CE = 1
 _VOCAB_CHUNK = int(os.environ.get("UNSLOTH_PACKED_HEAD_VOCAB_CHUNK", "0") or 0)
+# Allowance for the fp32 [rows, hidden] gradient accumulator; past it rows run in tiles of a quarter of it, each
+# decoding the head once. 0 = an eighth of the chunked logprob budget (256 MiB at its 2 GB default).
+_ROW_TILE_BYTES = int(float(os.environ.get("UNSLOTH_PACKED_HEAD_ROW_TILE_MB", "0") or 0) * 1024 * 1024)
 _PACKED_HEAD_CE_CALLS = 0
 # Prescale so p ~ 1e-9 gradient terms do not underflow in fp16; a power of two divides back exactly.
 _FP16_PRESCALE = 2.0 ** 14
@@ -72,6 +75,24 @@ def _vocab_chunk(n_rows, vocab_size, hidden_size, dtype, device):
     if chunk >= 256:
         chunk = chunk // 256 * 256
     return max(1, min(chunk, vocab_size))
+
+
+def _row_tile(n_rows, hidden_size, dtype, device):
+    """Rows per tile of the gradient pass; n_rows (one pass, no extra head decodes) when the accumulator fits."""
+    n_rows = max(int(n_rows), 1)
+    if dtype == torch.float32:
+        # The saved gradient is already as large as the accumulator: tiling would only add decodes.
+        return n_rows
+    budget = _ROW_TILE_BYTES
+    if budget <= 0:
+        budget = int(_chunked_logprob._default_chunk_gb(device) * (1024 ** 3) / 8)
+    need = n_rows * hidden_size * 4
+    if need <= budget:
+        return n_rows
+    # The saved 16-bit gradient alone is half the old accumulator, so tiles hold a quarter of the allowance:
+    # two tiles would save nothing, eight or more save most of it.
+    tiles = -(-need // max(budget // 4, 1))
+    return max(1, -(-n_rows // tiles))
 
 
 def _chunk_softmax(z, local, m, s, t, multiply: float, divide: float, softcap: float, need_grad: bool, out_dtype):
@@ -163,9 +184,27 @@ class _PackedHeadCE(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, hidden, head, targets, divisor, scale, dtype, chunk, multiply, divide, softcap):
-        lse, t, grad = _packed_head_pass(head, hidden, targets, dtype, chunk, multiply, divide, softcap, True)
-        loss = (lse - t).sum() / divisor
-        grad = grad.mul_(scale / divisor).to(hidden.dtype)
+        n, H = hidden.shape
+        tile = _row_tile(n, H, dtype, hidden.device)
+        if tile >= n:
+            lse, t, grad = _packed_head_pass(head, hidden, targets, dtype, chunk, multiply, divide, softcap, True)
+            loss = (lse - t).sum() / divisor
+            grad = grad.mul_(scale / divisor).to(hidden.dtype)
+        else:
+            # Row tiles bound the fp32 accumulator; each tile's scaled gradient lands in one half precision tensor.
+            grad = torch.empty_like(hidden)
+            factor = scale / divisor
+            lse, t = [], []
+            for begin in range(0, n, tile):
+                end = min(n, begin + tile)
+                sub_chunk = _vocab_chunk(end - begin, int(head.out_features), H, dtype, hidden.device)
+                part_lse, part_t, part = _packed_head_pass(head, hidden[begin:end], targets[begin:end], dtype,
+                                                           sub_chunk, multiply, divide, softcap, True)
+                grad[begin:end].copy_(part.mul_(factor))
+                del part
+                lse.append(part_lse)
+                t.append(part_t)
+            loss = (torch.cat(lse) - torch.cat(t)).sum() / divisor
         ctx.save_for_backward(grad, scale)
         return loss
 
