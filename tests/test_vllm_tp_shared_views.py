@@ -461,7 +461,6 @@ def test_tp_equal_inputs_ignore_tensor_bearing_lora_requests(tmp_path):
         assert json.load(open(tmp_path / f"r{i}.json")) == {"same": True, "differ": False}
 
 
-
 _DIGEST_WORKER = """
     import json, os, pickle, sys, types
     import torch.distributed as dist

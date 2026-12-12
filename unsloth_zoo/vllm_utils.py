@@ -758,14 +758,12 @@ pass
 
 def _tp_group_equal_inputs(group, payload):
     """Gather every rank's payload; compare only the first 3 fields, since equal tensors pickle unequally.
-    Once a call found the ranks equal (TRL's vllm_tensor_parallel_size > 1 gathers the group's prompts before
-    generate), later calls first exchange a digest of those fields, so no rank receives the others' full prompt
-    lists just to find them equal. A digest mismatch falls back to the full gather on every rank. The mode is set
-    from gathered results only, so every rank of the group takes the same branch."""
+    After a call found the ranks equal, the next one exchanges only a digest first (full gather on mismatch);
+    the mode is set from gathered results only, so every rank takes the same branch."""
     # All Unsloth Zoo code licensed under LGPLv3
     import pickle
     import torch.distributed as dist
-    # UNSLOTH_VLLM_TP_INPUT_DIGEST = 0 (on every rank) always runs the full gather.
+    # UNSLOTH_VLLM_TP_INPUT_DIGEST = 0 must be set on every rank.
     if getattr(group, "_unsloth_tp_digest_first", False) and \
             os.environ.get("UNSLOTH_VLLM_TP_INPUT_DIGEST", "1") != "0":
         import hashlib
