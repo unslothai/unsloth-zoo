@@ -217,14 +217,13 @@ def test_resume_skips_throwaway_bfloat16_moment_casts(amsgrad, extra_hook):
                                 amsgrad = amsgrad)
     assert sr.enable_cpu_bf16_stochastic_rounding(resumed, seed = 0) is True
     seen = []
-    if extra_hook:  # another hook might read the moments: torch's own load path stays
+    if extra_hook:  # falls back to torch's load path
         resumed.register_load_state_dict_post_hook(lambda o: seen.append(o.state[again]["exp_avg"].numel()))
     casts = _bfloat16_moment_casts(resumed, saved, n)
     moments = 3 if amsgrad else 2
     assert casts == (moments if extra_hook else 0)
     assert seen == ([n] if extra_hook else [])
 
-    # The caller's checkpoint is untouched, the resumed state equals the saved one, and the next step matches.
     for key in (0, 1):
         for name, value in reference["state"][key].items():
             assert torch.equal(saved["state"][key][name], value), (key, name)

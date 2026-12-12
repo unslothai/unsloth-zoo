@@ -231,9 +231,7 @@ def _keep_float32_moments(optimizer, state_dict):
     if not isinstance(saved_state, dict) or not isinstance(saved_groups, (list, tuple)) \
             or len(saved_groups) != len(optimizer.param_groups):
         return None  # torch raises on the mismatch itself
-    # torch would cast each noted moment to a bfloat16 copy the post-hook then drops (4 bytes a weight, 6 with
-    # amsgrad, all alive at once): hand torch empty stand-ins instead, only while this hook pair is the only one
-    # (another hook would see the stand-ins) and saved ids are unique (one saved entry per weight).
+    # Empty stand-ins skip torch's throwaway bfloat16 casts; only safe when no other hook can see them.
     hooks = lambda name: tuple(getattr(optimizer, name, {}).values())
     private = hooks("_optimizer_load_state_dict_pre_hooks") == (_keep_float32_moments,) and \
         hooks("_optimizer_load_state_dict_post_hooks") == (_restore_float32_moments,)
@@ -259,7 +257,7 @@ def _keep_float32_moments(optimizer, state_dict):
                 if type(value) is torch.Tensor and value.device.type == "cpu" and value.layout == torch.strided \
                         and value.shape == p.shape:
                     if stand_in is None:
-                        stand_in = dict(saved_state)  # a shallow copy: the caller's checkpoint stays as it was
+                        stand_in = dict(saved_state)  # never mutate the caller's checkpoint
                     if stand_in[key] is state:
                         stand_in[key] = dict(state)
                     stand_in[key][name] = value.new_empty(0)
