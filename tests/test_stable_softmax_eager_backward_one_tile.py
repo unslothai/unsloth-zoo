@@ -100,6 +100,5 @@ def test_backward_peak_is_one_accumulation_tile(dtype):
     ss._rows_backward_eager(chunk, target, logp, lse_c, m, grad_nll)
     peak = _peak_bytes(lambda: ss._rows_backward_eager(chunk, target, logp, lse_c, m, grad_nll))
     tile = rows * vocab * 4
-    # One fp32 tile plus, for half logits, the cast back; the out of place formula held two fp32 tiles at once.
     budget = tile + (rows * vocab * chunk.element_size() if dtype != torch.float32 else 0) + (1 << 16)
     assert peak <= budget, (peak, budget)

@@ -132,9 +132,7 @@ def _rows_forward_eager(chunk, target):
 
 
 def _rows_backward_eager(chunk, target, logp, lse_c, m, grad_nll):
-    # One private accumulation dtype tile, the rest in place on it. A float32 / float64 chunk is the saved logits:
-    # the out of place subtract makes the tile without writing them (and without an extra copy pass); a half chunk's
-    # upcast is already a fresh tile (a mixed dtype subtract would cast into a second one on CPU).
+    # One private tile, in place after: a same dtype chunk is the saved logits, so its subtract stays out of place.
     if chunk.dtype == logp.dtype:
         p = chunk - m.unsqueeze(-1)
     else:
