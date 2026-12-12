@@ -286,9 +286,8 @@ def _dequantize_full_expert_weights_vectorized(weight: torch.Tensor, quant_state
     E, M, N = weight.shape
     s = quant_state
 
-    # Multiply in FP32 and round once into the target dtype, as the Triton kernel does (a BF16 scale would round
-    # twice; FP16 also flushes small scales).
-    scale_dtype = torch.float64 if target_dtype == torch.float64 else torch.float32
+    # FP16 flushes small scales: multiply in FP32 and round once into the target dtype.
+    scale_dtype = torch.float32 if target_dtype == torch.float16 else target_dtype
 
     if s.numel() == 1:
         return weight.to(target_dtype).mul_(s.to(scale_dtype).view(1, 1, 1))
@@ -302,15 +301,19 @@ def _dequantize_full_expert_weights_vectorized(weight: torch.Tensor, quant_state
         if p == 0 or q == 0:
             return None
         bm, bn = _expert_scale_block(weight, s, M, N, p, q)
+        # Block grids also take the Triton kernel, which rounds an FP32 product once: match it (a BF16 scale
+        # rounds twice). Chunked below, so CPU's FP32 temporaries for the mixed-dtype mul_ stay bounded.
+        block_scale_dtype = torch.float64 if target_dtype == torch.float64 else torch.float32
         # Chunk over experts: whole-stack expansion peaked at 3x the dequantized size.
         out = torch.empty((E, M, N), dtype=target_dtype, device=weight.device)
-        # A chunk holds the converted weight and the expanded scale (FP32 when the target is FP16).
-        per_expert = M * N * (out.element_size() + torch.finfo(scale_dtype).bits // 8)
+        scale_bytes = torch.finfo(block_scale_dtype).bits // 8
+        # Converted weight + expanded scale, plus the FP32 copies a CPU mixed-dtype mul_ makes.
+        per_expert = M * N * (out.element_size() + scale_bytes + (2 * scale_bytes if out.dtype != block_scale_dtype else 0))
         step = max(1, _VECTORIZED_DEQUANT_CHUNK_BYTES // max(per_expert, 1))
         for e0 in range(0, E, step):
             e1 = min(E, e0 + step)
             s_expanded = (
-                s[e0:e1].to(scale_dtype)
+                s[e0:e1].to(block_scale_dtype)
                 .repeat_interleave(bm, dim=1)[:, :M, :]
                 .repeat_interleave(bn, dim=2)[:, :, :N]
             )

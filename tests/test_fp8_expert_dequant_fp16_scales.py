@@ -67,12 +67,15 @@ def test_vectorized_fp16_rounds_once(device, scale, layout):
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("layout", list(_layouts("cpu", 1.0)))
-def test_vectorized_bf16_rounds_once(device, layout):
-    # FP32 product rounded once into BF16, as the Triton kernel does; a BF16 scale would round twice.
+def test_vectorized_bf16(device, layout):
+    # Block grids round an FP32 product once, as the Triton kernel; other layouts keep the BF16 scale.
     q = _fp8((E, M, N), device)
     s, expand = _layouts(device, 3e-5)[layout]
     out = F._dequantize_full_expert_weights_vectorized(q, s, torch.bfloat16)
-    assert torch.equal(out, (q.float() * expand(s).float()).to(torch.bfloat16))
+    if layout == "block":
+        assert torch.equal(out, (q.float() * expand(s).float()).to(torch.bfloat16))
+    else:
+        assert torch.equal(out, q.to(torch.bfloat16) * expand(s).to(torch.bfloat16))
 
 
 @pytest.mark.parametrize("device", DEVICES)
