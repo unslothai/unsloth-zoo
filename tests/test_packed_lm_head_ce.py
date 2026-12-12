@@ -363,22 +363,28 @@ def test_packed_head_float32_never_tiles(monkeypatch):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA for the device peak")
 def test_packed_head_long_rows_cuda_peak_below_full_accumulator(monkeypatch):
     monkeypatch.setattr(packed_head, "_VOCAB_CHUNK", 1024)
-    monkeypatch.setattr(packed_head, "_ROW_TILE_BYTES", 32 * 2 ** 20, raising = False)
     torch.manual_seed(7)
     V, H, n = 8192, 2048, 16384
     device = torch.device("cuda")
     table = (torch.randn(V, H, device = device) * 0.05).bfloat16()
-    hidden = torch.randn(1, n + 1, H, device = device).bfloat16().requires_grad_()
     labels = torch.randint(0, V, (1, n + 1), device = device)
-    head = PackedHead(table)
-    torch.cuda.synchronize()
-    torch.cuda.reset_peak_memory_stats()
-    base = torch.cuda.memory_allocated()
-    loss = unsloth_fused_ce_loss(None, hidden, None, None, labels, lm_head_module = head)
-    torch.cuda.synchronize()
-    peak = torch.cuda.max_memory_allocated() - base
-    loss.backward()
-    assert torch.isfinite(loss)
-    # One pass holds the fp32 [n, H] accumulator (128 MiB) beside the copied rows (64 MiB) and the scratch: about
-    # 345 MiB on an L4. Tiles of 8 MiB leave the copied rows, the saved gradient and the scratch: about 151 MiB.
-    assert peak < n * H * 6, peak / 2 ** 20
+
+    def peak(tile_bytes):
+        monkeypatch.setattr(packed_head, "_ROW_TILE_BYTES", tile_bytes, raising = False)
+        hidden = torch.randn(1, n + 1, H, device = device).bfloat16().requires_grad_()
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        base = torch.cuda.memory_allocated()
+        loss = unsloth_fused_ce_loss(None, hidden, None, None, labels, lm_head_module = PackedHead(table))
+        torch.cuda.synchronize()
+        used = torch.cuda.max_memory_allocated() - base
+        loss.backward()
+        assert torch.isfinite(loss)
+        return used
+
+    # Warm up first: cuBLAS workspaces and allocator state from the first call are not the accumulator.
+    peak(1 << 40)
+    untiled = peak(1 << 40)
+    tiled = peak(32 * 2 ** 20)
+    # One pass holds the fp32 [n, H] accumulator (128 MiB); 8 MiB tiles must give back at least half of it.
+    assert tiled + n * H * 2 <= untiled, (tiled / 2 ** 20, untiled / 2 ** 20)
