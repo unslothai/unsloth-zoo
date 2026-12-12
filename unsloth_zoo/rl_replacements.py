@@ -61,7 +61,8 @@ def _truncated_support_mask_impl(
         # vLLM's Triton top-k / top-p kernels search for a pivot logit; a row whose logits are all
         # equal has none, so they keep the whole row (apply_top_k_top_p_triton, vLLM >= 0.17).
         finite = torch.isfinite(logits)
-        uniform = logits.amax(dim = -1, keepdim = True) == logits.masked_fill(~finite, float("inf")).amin(dim = -1, keepdim = True)
+        row_min = logits.masked_fill(~finite, float("inf")).amin(dim = -1, keepdim = True)
+        uniform = logits.amax(dim = -1, keepdim = True) == row_min
         uniform = uniform & finite.any(dim = -1, keepdim = True)
     if top_k > 0 and top_k < logits.shape[-1]:
         if triton_sampler:
@@ -70,16 +71,23 @@ def _truncated_support_mask_impl(
             # Its pivot cannot go below the row's smallest finite logit, so when the k-th logit is that
             # minimum it keeps only the logits above it, fewer than top_k. Rows with at most top_k
             # finite logits (after min_p or excluded ids) skip top-k entirely (num_finite_total > k).
-            sorted_logits, order = torch.sort(logits, dim = -1, descending = True, stable = True)
-            dropped = torch.zeros_like(logits, dtype = torch.bool).scatter(-1, order[:, top_k:], True)
-            kth = sorted_logits[:, top_k - 1 : top_k]
-            row_min = logits.masked_fill(~finite, float("inf")).amin(dim = -1, keepdim = True)
-            more_than_k = finite.sum(dim = -1, keepdim = True) > top_k
-            dropped = dropped | (more_than_k & (kth == row_min) & (logits <= kth))
+            values = torch.topk(logits, top_k, dim = -1).values
+            kth = values[:, -1:]
+            slots = (values == kth).sum(dim = -1, keepdim = True, dtype = torch.int32)
+            more_than_k = finite.sum(dim = -1, keepdim = True, dtype = torch.int32) > top_k
+            slots = slots.masked_fill(more_than_k & (kth == row_min), 0)
+            tied = logits == kth
+            rank = tied.cumsum(dim = -1, dtype = torch.int32)
+            # In descending order NaNs come first. A NaN cutoff leaves no finite tokens.
+            dropped = (logits < kth) | kth.isnan() | (tied & (rank > slots))
+            del values, kth, tied, rank
             logits = logits.masked_fill(dropped & ~uniform, float("-inf"))
+            del dropped
         else:
             kth = torch.topk(logits, top_k, dim = -1).values[:, -1:]
             logits = logits.masked_fill(logits < kth, float("-inf"))
+    if triton_sampler:
+        del finite, row_min
     if top_p < 1.0:
         # Per sorted position, as vLLM does: a cutoff inside a run of equal logits keeps only part of it.
         sorted_logits, sorted_idx = torch.sort(logits, dim = -1)
