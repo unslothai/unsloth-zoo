@@ -203,8 +203,19 @@ def _dequantize_expert_slice(
     if s.ndim == 1:
         s = s.view(-1, 1)
 
+    block_size = getattr(expert_weight, "block_size", None) or getattr(s, "block_size", None)
+    # A one-column block grid ((ceil(m/bm), 1) with n <= bn) is not a per-row or per-sub-projection scale:
+    # its last row block can be partial, so expand at the declared block rows below.
+    one_block_column = (
+        block_size is not None and len(block_size) == 2
+        and s.ndim == 2 and s.shape[1] == 1 and s.shape[0] > 1
+        and int(block_size[0]) > 0 and int(block_size[1]) > 0
+        and _ceil_div(w.shape[0], int(block_size[0])) == s.shape[0]
+        and w.shape[1] <= int(block_size[1])
+    )
+
     # Per-row scale: (m, 1)
-    if s.ndim == 2 and s.shape[1] == 1:
+    if s.ndim == 2 and s.shape[1] == 1 and not one_block_column:
         # Per-sub-projection scalar scales (e.g. 2 scales for gate+up stacked weight).
         if (
             s.shape[0] > 1
@@ -222,7 +233,6 @@ def _dequantize_expert_slice(
 
     # Block scale: (ceil(m/bm), ceil(n/bn)) — expand to weight shape
     if s.ndim == 2:
-        block_size = getattr(expert_weight, "block_size", None) or getattr(s, "block_size", None)
         M, N = w.shape
         p, q = s.shape
 
@@ -343,8 +353,16 @@ def _dequantize_full_expert_weights_unsloth(weight, scale, target_dtype):
         return None
     bm = _ceil_div(M, p)
     bn = _ceil_div(N, q)
-    if bm != bn:
-        # weight_dequant_block uses a single BLOCK_SIZE; fall through to caller.
+    # The grid counts partial tiles, so dividing an extent by it loses the block edges (192 rows in two
+    # 128-row blocks infer 96); a declared block size that explains the grid wins.
+    block = getattr(weight, "block_size", None) or getattr(scale, "block_size", None)
+    if block is not None and len(block) == 2:
+        tag_bm, tag_bn = int(block[0]), int(block[1])
+        if tag_bm > 0 and tag_bn > 0 and _ceil_div(M, tag_bm) == p and _ceil_div(N, tag_bn) == q:
+            bm, bn = tag_bm, tag_bn
+    if bm != bn or bm & (bm - 1):
+        # weight_dequant_block uses one BLOCK_SIZE for both axes, and tl.arange needs a power of two;
+        # fall through to caller.
         return None
     if bm * bn > _triton_max_tensor_numel():
         # A coarse scale makes the BLOCK_SIZE x BLOCK_SIZE tile exceed Triton's max tensor numel; a per-expert
