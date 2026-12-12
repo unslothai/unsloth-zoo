@@ -398,8 +398,6 @@ def test_tiny_qwen4_disk_model_saves_and_reloads(tiny_qwen4, monkeypatch, tmp_pa
 
 @needs_qwen4
 def test_tiny_qwen4_disk_model_state_dict_reloads(tiny_qwen4, monkeypatch, tmp_path):
-    """After the HF post-load bind: the bound views and a save_pretrained checkpoint (a Trainer resume) load back
-    silently; a different table of the same shape is reported as not loaded instead of "All keys matched"."""
     import warnings
     from safetensors.torch import load_file
     path, shard_keys = tiny_qwen4
@@ -715,7 +713,6 @@ def test_dequantized_fp8_table_full_save_writes_scaled_rows(tmp_path, dequantize
         assert sorted(sd) == stored
         return
     assert sorted(sd) == ["tbl.weight"] and torch.equal(sd["tbl.weight"], want)
-    # That checkpoint loads back as a no-op (Trainer resume); the stored shards keep serving lookups.
     assert not model.load_state_dict({"tbl.weight": want.clone()}, strict=True).unexpected_keys
     # A state dict collected before the save (Trainer / FSDP) gets the decoded rows instead of the shards.
     supplied = model.state_dict()

@@ -196,7 +196,6 @@ def test_frozen_embedding_module(table_file):
 
 
 def test_full_save_reloads_through_load_state_dict(table_file):
-    """A full save writes the GGUF table decoded; loading that checkpoint back is a no-op, another table is refused."""
     import warnings
     path, rows, _ = table_file
     store = FrozenTableStore.from_gguf(str(path), f"tbl_{int(T.Q4_K)}.weight", mode = "disk")

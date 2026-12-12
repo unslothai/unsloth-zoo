@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""load_state_dict on a mmap'd frozen table: the bound mapping's own views and the same rows from another file load
-back silently; a different table is reported as an unexpected key (strict=True raises), never silently dropped
-while lookups keep the old rows."""
-
 import warnings
 
 import pytest
@@ -72,7 +68,7 @@ def test_other_table_is_refused_not_silently_dropped(two_tables, monkeypatch):
     with pytest.warns(UserWarning, match="keeps reading the checkpoint rows it is bound to"):
         result = model.load_state_dict(state, strict=False)
     assert result.unexpected_keys == ["emb.weight"]
-    assert torch.equal(_rows(model), ta)  # still the bound table, and the caller was told
+    assert torch.equal(_rows(model), ta)
 
 
 def test_same_mapping_reloads(two_tables, monkeypatch):
@@ -87,7 +83,7 @@ def test_absent_table_keys_stay_valid(two_tables, monkeypatch):
     (a, _), (ta, _) = two_tables
     model = _bound(a, monkeypatch)
     new = {f"proj.{k}": torch.zeros_like(v) for k, v in model.proj.state_dict().items()}
-    model.load_state_dict(new, strict=True)  # adapter / trainable weights only
+    model.load_state_dict(new, strict=True)
     assert torch.count_nonzero(model.proj.weight) == 0
     assert torch.equal(_rows(model), ta)
 
@@ -113,7 +109,7 @@ def test_unbound_table_with_keys_is_refused(two_tables):
 def test_copied_rows_from_another_storage_are_accepted(two_tables, monkeypatch):
     (a, _), (ta, _) = two_tables
     model = _bound(a, monkeypatch)
-    state = {k: v.clone() for k, v in model.state_dict().items()}  # same bytes, another storage
+    state = {k: v.clone() for k, v in model.state_dict().items()}
     with warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
         assert not model.load_state_dict(state, strict=True).unexpected_keys
@@ -148,7 +144,7 @@ def test_trainer_resume_like_reload_from_saved_file_is_silent(big_tables, monkey
     (a, _), (ta, _), rows, dim = big_tables
     model = _big_model(a, rows, dim, monkeypatch)
     saved = str(tmp_path / "checkpoint-1.safetensors")
-    save_file({k: v.contiguous() for k, v in model.state_dict().items()}, saved)  # the table rows, another file
+    save_file({k: v.contiguous() for k, v in model.state_dict().items()}, saved)
     with warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
         result = model.load_state_dict(load_file(saved), strict=False)

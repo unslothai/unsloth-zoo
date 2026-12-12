@@ -1531,23 +1531,21 @@ class UnslothFrozenTableEmbedding(nn.Module):
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys,
                               error_msgs):
-        # Nothing is ever copied in. The bound mapping's views, or the same table from another file (a Trainer resume
-        # of a full checkpoint, sampled rows), load as a no-op; any other table key is reported unexpected instead of
-        # being dropped while lookups keep the bound rows. torch passes strict=True and applies the caller's strict.
+        # Views of the bound mapping, or the same table from another file, load as a no-op; other table keys are reported
+        # unexpected. torch passes strict=True and applies the caller's strict.
         incoming = [k for k in state_dict if k.startswith(prefix)]
         if not incoming:
             return
         exported = {}
-        # Decoded rows (a load inside a full save) are never views of the mapping: skip decoding them.
+        # Inside a full save, decoded rows (GGUF, dequantized FP8) are never views of the mapping: skip decoding them.
         if self.frozen_table_store is not None and not (_FULL_SAVE[0] > 0 and _decoded_export_name(self, True)):
             self._save_to_state_dict(exported, prefix, True)
-        # GGUF and dequantized FP8 tables are saved decoded by a full save: compare those against decoded rows.
         d = _decoded_export_name(self, True) if self.frozen_table_store is not None else None
         decoded = prefix + d if d else None
         refused = []
         for key in incoming:
             want, got = exported.get(key), state_dict[key]
-            # An unsharded FP8 table exports its stored plane under the same name the decoded rows are saved as.
+            # An unsharded FP8 table exports its stored plane under the decoded-rows name.
             ok = want is not None and (_same_view(got, want) or _same_sampled_rows(got, want))
             if not ok and not (key == decoded and self._same_decoded_rows(got)):
                 refused.append(key)
@@ -1641,8 +1639,6 @@ class UnslothFrozenTableEmbedding(nn.Module):
 
 
 def _same_view(a, b) -> bool:
-    """True when ``a`` is the exported tensor ``b`` or a view of exactly its bytes (same storage address, device,
-    dtype, shape and strides)."""
     return (
         isinstance(a, torch.Tensor) and a.device == b.device and a.dtype == b.dtype and a.shape == b.shape
         and a.stride() == b.stride() and a.data_ptr() == b.data_ptr()
@@ -1654,7 +1650,6 @@ _SMALL_EXTRA_NUMEL = 4096
 
 
 def _fingerprint_index(n: int) -> torch.Tensor:
-    """First, last and evenly strided row ids, ``_FINGERPRINT_ROWS`` at most."""
     k = min(n, _FINGERPRINT_ROWS)
     return torch.linspace(0, n - 1, k).round().long().unique() if k > 1 else torch.zeros(1, dtype=torch.long)
 
@@ -1666,15 +1661,14 @@ def _same_bytes(x, y) -> bool:
 
 
 def _same_sampled_rows(a, b) -> bool:
-    """Same dtype and shape, and bitwise equal sampled rows (``_fingerprint_index``); small tensors (a per-tensor
-    scale) compared whole. A table differing only outside the sample is not detected."""
+    """Bitwise equal on the sampled rows (all of it if small); a difference outside the sample goes undetected."""
     if not isinstance(a, torch.Tensor) or a.dtype != b.dtype or a.shape != b.shape:
         return False
     try:
         if b.dim() == 0 or b.numel() <= _SMALL_EXTRA_NUMEL:
             return _same_bytes(a, b)
         idx = _fingerprint_index(b.shape[0])
-        # index_select: advanced indexing (t[idx]) of a mapped tensor costs tens of ms on a 1 GiB table.
+        # index_select, not t[idx]: advanced indexing of a mapped tensor costs tens of ms on a 1 GiB table.
         return _same_bytes(a.index_select(0, idx.to(a.device)), b.index_select(0, idx.to(b.device)))
     except Exception:
         return False
