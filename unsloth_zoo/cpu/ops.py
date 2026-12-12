@@ -1350,8 +1350,7 @@ def patch_peft_lora_rank_side_scaling():
             x = self._cast_input_dtype(x, lora_A.weight.dtype)
             hidden = lora_A(self.lora_dropout[adapter](x))
             B = self.lora_B[adapter]
-            # With no hook to see or replace it, B's product is a fresh tensor: add the base output into it in
-            # place, one [rows, out_features] buffer fewer per adapted Linear. Decided before B runs.
+            # No hook can keep or swap B's output, so its fresh product takes the base output in place (decided before B runs).
             hooks = torch.nn.modules.module
             private = (
                 type(hidden) is torch.Tensor and _plain_head_weight(B) is not None

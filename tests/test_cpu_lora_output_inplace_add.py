@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The CPU rank-side LoRA forward adds the base output into B's fresh product instead of allocating a third
-[rows, out_features] tensor, with the same bits as PEFT's forward. Hooks on B (or global hooks) keep the
-out-of-place sum, since they can hold on to or replace B's output."""
+"""CPU LoRA adds the base output into B's fresh product in place, bit identical to PEFT; hooks keep the out-of-place sum."""
 
 from __future__ import annotations
 
@@ -109,7 +107,6 @@ def test_in_place_sum_same_bits(stock_forward, dtype, amp, batch):
 
 
 def test_narrower_adapter_keeps_out_of_place_sum(stock_forward):
-    # bf16 B with an fp32 base output: the sum is fp32, so B's product cannot hold it.
     model = _model(torch.float32)
     for name, p in model.named_parameters():
         if "lora_" in name:
@@ -133,7 +130,6 @@ def test_hooks_keep_out_of_place_sum(stock_forward):
         handle.remove()
     _same(ref[0], new[0])
     assert new[3][0] == 1  # only the unhooked Linear adds in place
-    # The hooked output is still B's own product, untouched by the base output.
     assert not any(torch.equal(o, ref[0]) for o in kept)
     handle = torch.nn.modules.module.register_module_forward_hook(lambda m, i, o: None)
     try:
