@@ -1323,7 +1323,6 @@ class SizedTreeBudget:
         self._retest_at, self._retesting = {}, 0
         if frontier:
             self._prices = dict(sorted(tree_work.items()))
-            self._next_price_round = 0
             self._probe_due, self._probe_attempted = 0, False
         else:
             self._prices = None
@@ -1369,24 +1368,9 @@ class SizedTreeBudget:
             if durations
         }
         scale = median(value / self.prior_work[rows] for rows, value in observed.items())
+        # A timed width is priced by its own durations; a prior only places one serving has not timed yet.
         for rows, work in self.prior_work.items():
-            samples = len(self._durations[rows])
-            age = (self._rounds - self._last_sample_round[rows]) / self.PROBE_EVERY
-            weight = samples / (max(samples, self.PROBE_SAMPLES) + age)
-            prior = work * scale
-            self._prices[rows] = prior + weight * (observed.get(rows, prior) - prior)
-
-    def _cost_frontier(self, offered: int) -> list[int]:
-        frontier, cheapest_live, cheapest_prior = [], math.inf, math.inf
-        for rows in reversed(self._prices):
-            if rows > offered:
-                continue
-            cost, prior = self._prices[rows], self.prior_work[rows]
-            if cost < cheapest_live or prior < cheapest_prior:
-                frontier.append(rows)
-            cheapest_live, cheapest_prior = min(cost, cheapest_live), min(prior, cheapest_prior)
-        frontier.reverse()
-        return frontier
+            self._prices[rows] = observed.get(rows, work * scale)
 
     def size(self, nodes: Sequence[tuple[float, int]]) -> int:
         """The rows to verify, from each node after the anchor, best first: its path probability and depth."""
@@ -1426,7 +1410,8 @@ class SizedTreeBudget:
             if not self._probe_due:
                 return best
             probe_round = self._probe_due
-            frontier = self._cost_frontier(offered)
+            # Every width serving could choose is probed: a prior that makes one look dominated only orders them.
+            frontier = [rows for rows in self._prices if rows <= offered]
         elif not due:
             return best
         stale = min(
@@ -1464,14 +1449,12 @@ class SizedTreeBudget:
         win.append(seconds)
         self._last_sample_round[rows] = self._rounds
         obs = self._observed_duration(win)
-        recovered = False
         if prev is not None and len(win) > self.PROBE_SAMPLES:
             if retesting == rows and obs < prev * (1 - self.PRICE_CHANGE):
                 fresh = [x for x in list(win)[-self.PROBE_SAMPLES:] if x <= obs]
                 win.clear()
                 win.extend(fresh)
                 obs = self._observed_duration(win)
-                recovered = True
             elif obs > prev * (1 + self.PRICE_CHANGE):
                 self._retest_at.setdefault(rows, self._rounds + 3 * self.PROBE_EVERY)
             elif (self._rounds - prev_round >= self.PROBE_EVERY
@@ -1482,9 +1465,7 @@ class SizedTreeBudget:
             self.live[rows].value = obs
         else:
             self._probe_due = 0
-            if self._rounds >= self._next_price_round or recovered:
-                self._update_prices()
-                self._next_price_round = self._rounds + self.PROBE_EVERY
+            self._update_prices()
         self.samples[rows] += 1
         self._emitted.update(1 + len(ranks), self.RATE_ALPHA)
         self._spent.update(self._cost(rows), self.RATE_ALPHA)
@@ -3875,7 +3856,7 @@ def _verify_work(rows: int, tile: int, sparse: bool, tensor_units: bool, exact_r
     if sparse:
         if rows < _MIN_SIZED_TREE:
             return 1.0 + 0.06 * (rows - _MIN_SIZED_TREE)
-        extra = (0.08 * (rows - _MIN_SIZED_TREE) if tensor_units else 0.25) if rows <= exact_rows else 0
+        extra = 0.08 * (rows - _MIN_SIZED_TREE) if tensor_units and rows <= exact_rows else 0
         return 1.0 + 0.06 * (rows - _MIN_SIZED_TREE) + extra
     return 1.0 + 0.008 * (rows - 1) + (0.10 * ((rows - 1) // tile) if tile else 0)
 

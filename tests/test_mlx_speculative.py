@@ -1470,6 +1470,41 @@ def test_a_sized_tree_budget_verifies_the_rows_its_lattice_pays_for():
 
 
 @pytest.mark.parametrize("frontier", [False, True])
+@pytest.mark.parametrize("served, served_most", [
+    ({3: 0.016, 4: 0.0172, 5: 0.019, 6: 0.020, 7: 0.021, 8: 0.022}, 3),
+    ({3: 0.0184, 4: 0.01855, 5: 0.0190, 6: 0.0200, 7: 0.0210, 8: 0.0220}, 4),
+])
+def test_a_width_its_prior_prices_too_high_is_served_once_timed_cheaper(frontier, served, served_most):
+    # Priors that price narrow widths dearer than five rows, as a GPU without tensor units was once assumed to.
+    budget = SizedTreeBudget({3: 1.25, 4: 1.31, 5: 1.12, 6: 1.18, 7: 1.24, 8: 1.3}, frontier = frontier, settle_each_reply = frontier)
+    nodes = [(0.6, 1), (0.25, 2), (0.05, 2), (0.04, 3), (0.03, 3), (0.02, 4), (0.01, 4)]
+    chosen = Counter()
+    for round in range(600):
+        if round % 50 == 0:
+            budget.reply_round(object())
+        rows = budget.size(nodes)
+        chosen[rows] += round >= 300
+        budget.observe(rows, [0], served[rows])
+    assert chosen.most_common(1)[0][0] == served_most and chosen[served_most] > 270
+    assert min(budget.samples.values()) >= budget.PROBE_SAMPLES
+    from unsloth_zoo.mlx.speculative import _verify_work
+    assert _verify_work(3, 0, True, False, 4) < _verify_work(4, 0, True, False, 4) < _verify_work(5, 0, True, False, 4)
+
+
+def test_a_frontier_budget_prices_a_width_by_its_first_timing():
+    budget = SizedTreeBudget({5: 1.12, 6: 1.18}, frontier = True)
+    for rows, seconds in ((5, 0.019), (6, 0.0185)):   # the second lands before any periodic refresh would
+        budget.observe(rows, [0], seconds)
+    assert budget._prices == {5: pytest.approx(0.019), 6: pytest.approx(0.0185)}
+    for _ in range(200):   # however long since, a timing is not traded back for the prior
+        budget.size([(0.5, 1)] * 5)
+        budget.observe(5, [0], 0.019)
+    assert budget._prices[6] == pytest.approx(0.0185)
+    budget.observe(6, [0], 0.017)
+    assert budget._prices[6] == pytest.approx(0.017)   # and a later timing reprices it at once
+
+
+@pytest.mark.parametrize("frontier", [False, True])
 def test_sized_tree_budget_reprices_slow_short_replies(frontier):
     budget = SizedTreeBudget({5: 1.0}, frontier = frontier, settle_each_reply = frontier)
     for seconds in (0.010, 0.065):
