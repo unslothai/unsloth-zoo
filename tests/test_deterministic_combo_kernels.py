@@ -30,7 +30,7 @@ def _minor():
 
 
 def _node():
-    return types.SimpleNamespace(get_device = lambda: torch.device("cpu"))
+    return types.SimpleNamespace(get_device = lambda: torch.device("cpu"), is_reduction = lambda: False)
 
 
 def test_combo_kernel_grouping_skipped_only_under_determinism():
