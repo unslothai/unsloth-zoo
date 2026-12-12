@@ -3094,14 +3094,17 @@ def _jsd_cand_impl(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divis
                     rid = ids[c - a:d - a]
                     with torch.no_grad():
                         # Same gathered product as the student, so identical heads give exactly 0 loss and grad.
-                        lt, _, _ = _cand_logprobs(wt, ht[c - a:d - a], rid.to(t_device), t_bias, t_scale, t_cap,
-                                                  inv_t, sd)
-                        lt = lt.to(device)
+                        # Keep only log probabilities. Tuple unpacking into "_" here
+                        # retains the entire teacher weight gather into the next tile.
+                        lt = _cand_logprobs(
+                            wt, ht[c - a:d - a], rid.to(t_device), t_bias, t_scale, t_cap, inv_t, sd,
+                        )[0].to(device)
                     h = (hidden[c:d] if n_keep == N else hidden.index_select(0, idx[c:d])).to(compute_dtype)
                     ls, u, ws = _cand_logprobs(w, h, rid, bias, s_scale, s_cap, inv_t, sd)
                     row, dz = _jsd_chunk(ls, lt, beta, grad)
                     total += row.sum(dtype = acc)
                     if not grad:
+                        del ws, ls, lt, dz, row, u
                         continue
                     dz.mul_(factor)
                     if u is not None:
@@ -3118,7 +3121,7 @@ def _jsd_cand_impl(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divis
                     if need_w:
                         acc_w.index_add_(0, rid.reshape(-1),
                                          (dz.to(acc_w.dtype).unsqueeze(-1) * h.to(acc_w.dtype).unsqueeze(1)).reshape(-1, H))
-                    del ws, ls, lt, dz, dzc, row
+                    del ws, ls, lt, dz, dzc, row, u
     loss = (total / divisor.to(acc)).float()
     grad_w = acc_w.to(weight.dtype) if need_w else hidden.new_empty(0)
     grad_b = acc_b.to(bias.dtype) if need_b else hidden.new_empty(0)

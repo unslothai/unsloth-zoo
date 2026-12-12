@@ -181,3 +181,37 @@ def test_identical_student_and_teacher_give_exactly_zero(beta, dtype):
     loss.backward()
     assert loss.item() == 0.0, loss.item()
     assert torch.count_nonzero(hs.grad) == 0, hs.grad.abs().max().item()
+
+
+@pytest.mark.parametrize("grad", [True, False], ids = ["grad", "no_grad"])
+@pytest.mark.parametrize("cap", [0.0, 3.0], ids = ["plain", "softcap"])
+def test_candidate_weight_gathers_are_freed_before_the_next_gather(monkeypatch, grad, cap):
+    # Each [rows, K, H] head gather is up to UNSLOTH_FUSED_LINEAR_JSD_GATHER_MB: the teacher's must be gone
+    # before the student scores, and no earlier gather may survive into the next one.
+    import weakref
+
+    monkeypatch.setattr(fl, "_JSD_CAND_GATHER_BYTES", 1)
+    original = fl._cand_logprobs
+    live = []
+    seen = []
+
+    def tracked(w, *args):
+        seen.append(sum(ref() is not None for ref in live))
+        out = original(w, *args)
+        live.append(weakref.ref(out[2]))
+        return out
+
+    monkeypatch.setattr(fl, "_cand_logprobs", tracked)
+    hs, ws, bs, ht, wt, bt, labels = _inputs(N = 12)
+    kw = dict(beta = 0.5, candidate_k = 7, rows_per_chunk = 5, student_logit_softcapping = cap,
+              teacher_logit_softcapping = cap)
+    with torch.set_grad_enabled(grad):
+        got = _run(kw, hs, ws, bs, ht, wt, bt, labels) if grad else (
+            fl.fused_linear_jsd(hs, ws, ht, wt, labels = labels, student_bias = bs, teacher_bias = bt, **kw),)
+    monkeypatch.setattr(fl, "_cand_logprobs", original)
+    want = _run(kw, hs, ws, bs, ht, wt, bt, labels) if grad else (
+        fl.fused_linear_jsd(hs, ws, ht, wt, labels = labels, student_bias = bs, teacher_bias = bt, **kw),)
+    assert len(seen) == 2 * int((labels != -100).sum())
+    assert seen == [0] * len(seen), seen
+    for g, w in zip(got, want):
+        assert (g is None and w is None) or torch.equal(g, w)
