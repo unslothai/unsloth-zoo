@@ -338,8 +338,6 @@ def test_packed_head_long_rows_tile_the_fp32_accumulator(monkeypatch, dtype, tra
 
 @pytest.mark.parametrize("tile_bytes", [1 << 40, 2048])
 def test_packed_head_bf16_backward_multiplier_rounds_once(monkeypatch, tile_bytes):
-    # A fractional grad_output (loss / 3 for accumulation) multiplies the saved bf16 gradient in fp32 and rounds
-    # once; a bf16 factor (1/3 is 0.333984) would bias every element by the same 0.2%.
     monkeypatch.setattr(packed_head, "_ROW_TILE_BYTES", tile_bytes, raising = False)
     torch.manual_seed(6)
     V, H = 100, 32
