@@ -59,7 +59,7 @@ def _peak_extra(fn):
 @pytest.mark.parametrize("spec", [QWEN, MIXTRAL], ids=["qwen3", "mixtral"])
 def test_stacks_bitwise_and_single_copy(spec, quant, monkeypatch):
     if quant and not mgm.HAS_BNB:
-        pytest.skip("needs bitsandbytes")
+        pytest.skip("bitsandbytes not installed: the NF4 decode-fallback case dequantizes through it")
     # The pointer-table kernel declines: the per-expert bitsandbytes decode path runs.
     monkeypatch.setattr(mgm, "_nf4_stack", lambda *args, **kwargs: None)
     experts = _experts(spec, quant)
