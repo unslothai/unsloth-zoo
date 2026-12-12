@@ -305,18 +305,24 @@ def _dequantize_full_expert_weights_vectorized(weight: torch.Tensor, quant_state
             return None
         bm, bn = _expert_scale_block(weight, s, M, N, p, q, gate_up_row_floor = True)
         # Block grids also take the Triton kernel, which rounds an FP32 product once: match it (a BF16 scale
-        # rounds twice). Chunked below, so CPU's FP32 temporaries for the mixed-dtype mul_ stay bounded.
-        block_scale_dtype = torch.float64 if target_dtype == torch.float64 else torch.float32
+        # rounds twice). Chunked below, so CPU's FP32 temporaries for the mixed-dtype mul_ stay bounded. Under
+        # autograd the expanded scales are kept for backward: keep the merge base's dtype and budget there.
+        tracked = torch.is_grad_enabled() and (weight.requires_grad or s.requires_grad)
+        if tracked:
+            block_scale_dtype = scale_dtype
+        else:
+            block_scale_dtype = torch.float64 if target_dtype == torch.float64 else torch.float32
         # Chunk over experts: whole-stack expansion peaked at 3x the dequantized size.
         out = torch.empty((E, M, N), dtype=target_dtype, device=weight.device)
         scale_bytes = torch.finfo(block_scale_dtype).bits // 8
         # Converted weight + expanded scale, plus the FP32 copies a CPU mixed-dtype mul_ makes.
-        per_expert = M * N * (out.element_size() + scale_bytes + (2 * scale_bytes if out.dtype != block_scale_dtype else 0))
+        per_expert = M * N * (out.element_size() + scale_bytes + (0 if tracked or out.dtype == block_scale_dtype else 2 * scale_bytes))
         step = max(1, _VECTORIZED_DEQUANT_CHUNK_BYTES // max(per_expert, 1))
-        # Slicing a trainable FP8 bank per chunk sends slice grads back in FP8, which autograd cannot add: cast once.
-        trainable = step < E and torch.is_grad_enabled()
-        src = weight.to(target_dtype) if trainable and weight.requires_grad else weight
-        s_src = s.to(block_scale_dtype) if trainable and s.requires_grad else s  # e.g. UE8M0 has no add either
+        # Slicing a trainable FP8 bank per chunk sends slice grads back in FP8 (UE8M0 scales likewise), which autograd
+        # cannot add: cast once. Only when the bank spans several chunks, where this used to raise in backward.
+        split = tracked and step < E
+        src = weight.to(target_dtype) if split and weight.requires_grad else weight
+        s_src = s.to(block_scale_dtype) if split and s.requires_grad else s
         for e0 in range(0, E, step):
             e1 = min(E, e0 + step)
             s_expanded = (

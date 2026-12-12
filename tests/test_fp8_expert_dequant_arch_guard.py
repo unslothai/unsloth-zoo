@@ -148,5 +148,5 @@ def test_block_dequant_accepts_scales_that_require_grad():
     # FP8Experts holds its scales as Parameters; the dequant must run under autograd like main's mul_.
     w, s = _block_scaled(3, 256, 256, "cpu")
     out = F._dequantize_full_expert_weights_vectorized(w, torch.nn.Parameter(s), torch.bfloat16)
-    ref = (w.float() * s.float().repeat_interleave(128, 1).repeat_interleave(128, 2)).to(torch.bfloat16)  # one rounding, as the kernel
+    ref = w.to(torch.bfloat16) * s.to(torch.bfloat16).repeat_interleave(128, 1).repeat_interleave(128, 2)  # merge base numerics under autograd
     torch.testing.assert_close(out.detach(), ref, rtol = 0, atol = 0)
