@@ -17014,32 +17014,47 @@ def _qsa_tree_select(indexer, qk, cache, positions, tree, kernel = None):
         blocks = mx.concatenate([blocks, fresh], axis = 2) if first else fresh
     cache.index_block_keys, cache.index_block_ratio = blocks, ratio
     scores = query @ blocks.astype(mx.float32).transpose(0, 1, 3, 2)
+    meta = _qsa_tree_meta(tree, past, rows, ratio)
+    if meta.gather is not None:
+        extra = meta.gather.shape[1] // ratio
+        starts = mx.take(ids, meta.gather[:, ::ratio], axis = -1)
+        path = _qsa_pool(indexer, mx.take(keys[0], meta.gather.reshape(-1), axis = 0).reshape(rows, extra, ratio, width),
+                         starts[0] if ids.ndim == 2 else starts[:, 0], keys.dtype)
+        own = query.transpose(2, 1, 0, 3) @ path.astype(mx.float32).transpose(0, 1, 3, 2)
+        scores = mx.concatenate([scores, own.transpose(2, 1, 0, 3)], axis = -1)
+    complete, topk = meta.complete, indexer.block_topk
+    if _qsa_tree_kernel_picks(indexer) if kernel is None else kernel:
+        picks = attention.select_blocks(scores, complete, topk, width)   # ascending
+    else:
+        scores = mx.sum(mx.maximum(scores, 0), axis = 1) / math.sqrt(width)
+        scores = mx.where(mx.arange(scores.shape[-1])[None, None] < complete[..., None], scores, -mx.inf)
+        picks = mx.argpartition(scores, kth = -topk, axis = -1)[..., -topk:].astype(mx.int32)
+        picks = mx.sort(mx.where(picks < complete[..., None], picks, -1), axis = -1)
+    return SimpleNamespace(selected_blocks = picks, query_ends = meta.ends, rows = meta.table, past = meta.past, block_size = ratio)
+
+
+def _qsa_tree_meta(tree, past, rows, ratio):
+    """A tree's path metadata at `past`, built once for the QSA layers of one verify."""
+    held = getattr(_VERIFY_STATE, "qsa_tree_meta", None)
+    if held is not None and held[0] is tree and held[1] == (past, rows, ratio):
+        return held[2]
+    shared = past // ratio
     extra = (past + rows) // ratio - shared   # blocks a path of up to `rows` tokens completes; `complete` masks each row's
+    gather = None
     if extra:
         # Each such block's tokens: committed below `past`, past it the row's own path row at that depth.
         tokens = shared * ratio + mx.arange(extra * ratio)
         depth = mx.minimum(mx.maximum(tokens - past, 0)[None], tree.depth[:, None])
         gather = mx.where(tokens[None] < past, tokens[None], past + mx.take_along_axis(tree.path, depth, axis = 1))
-        starts = mx.take(ids, gather[:, ::ratio], axis = -1)
-        path = _qsa_pool(indexer, mx.take(keys[0], gather.reshape(-1), axis = 0).reshape(rows, extra, ratio, width),
-                         starts[0] if ids.ndim == 2 else starts[:, 0], keys.dtype)
-        own = query.transpose(2, 1, 0, 3) @ path.astype(mx.float32).transpose(0, 1, 3, 2)
-        scores = mx.concatenate([scores, own.transpose(2, 1, 0, 3)], axis = -1)
     ends = (past + tree.depth + 1)[None]
-    complete, topk = ends // ratio, indexer.block_topk
-    if _qsa_tree_kernel_picks(indexer) if kernel is None else kernel:
-        picks = attention.select_blocks(scores, complete, topk, width)
-    else:
-        scores = mx.sum(mx.maximum(scores, 0), axis = 1) / math.sqrt(width)
-        scores = mx.where(mx.arange(scores.shape[-1])[None, None] < complete[..., None], scores, -mx.inf)
-        picks = mx.argpartition(scores, kth = -topk, axis = -1)[..., -topk:].astype(mx.int32)
-        picks = mx.where(picks < complete[..., None], picks, -1)
     # One specialization per width: a narrowed tree keeps its offered tree's path columns, none past its own depth.
     table = tree.path[:, :rows].astype(mx.int32)
     if table.shape[1] < rows:
         table = mx.pad(table, [(0, 0), (0, rows - table.shape[1])])
-    return SimpleNamespace(selected_blocks = picks, query_ends = ends, rows = mx.contiguous(table),
-                           past = mx.array([past], mx.int32), block_size = ratio)
+    meta = SimpleNamespace(gather = gather, ends = ends, complete = ends // ratio, table = mx.contiguous(table),
+                           past = mx.array([past], mx.int32))
+    _VERIFY_STATE.qsa_tree_meta = (tree, (past, rows, ratio), meta)   # holding `tree` keeps its identity unique
+    return meta
 
 
 def _qsa_tree_attention(queries, keys, values, scale, selection):
@@ -17050,9 +17065,9 @@ def _qsa_tree_attention(queries, keys, values, scale, selection):
     topk = selection.selected_blocks.shape[-1]
     if getattr(selection, "split", False):
         return attention.split_attention(queries, keys, values, selection.selected_blocks, selection.query_ends, scale,
-                                         selection.rows, selection.past)
+                                         selection.rows, selection.past, ascending = True)
     return _qsa_tree_kernel(kernels._QSA_SPARSE_ATTENTION_SOURCE)(
-        inputs = [mx.contiguous(queries), keys, values, mx.contiguous(mx.sort(selection.selected_blocks, axis = -1)),
+        inputs = [mx.contiguous(queries), keys, values, mx.contiguous(selection.selected_blocks),
                   mx.contiguous(selection.query_ends.astype(mx.int32)),
                   *kernels._qsa_sparse_attention_scalars(float(scale), int(keys.shape[2])), selection.rows, selection.past],
         template = [("T", queries.dtype), ("D_SIZE", dim), ("Q_LEN", rows), ("NUM_Q_HEADS", heads),
@@ -17064,9 +17079,10 @@ def _qsa_tree_attention(queries, keys, values, scale, selection):
 
 def _qsa_tree_checked(attention, dtype, rows, routes):
     # A forked tree on synthetic keys past the sparse start, its prefix ending inside a block so path blocks mix both:
-    # each row's picks on each pick route, and its output, must be its path's chain row's, bit for bit, through mlx-vlm's
-    # own select and kernel (not the routes, whose first-use verdicts belong to live inputs). The split kernel's rows must
-    # be its own rows on their paths laid out as chains, bit for bit, and fp32 attention's to rounding.
+    # each row's picks on each pick route (ascending, as the kernels read them), and its output, must be its path's chain
+    # row's, bit for bit, through mlx-vlm's own select and kernel (not the routes, whose first-use verdicts belong to live
+    # inputs). The split kernel's rows must be its own rows on their paths laid out as chains, bit for bit, and fp32
+    # attention's to rounding.
     from .attention import _fp32_prefill, rounding_close, split_attention, split_attention_supported
     indexer, language, kernels = attention.indexer, sys.modules[_QSA_LANGUAGE], sys.modules[_QSA_KERNELS]
     select, attend = (_exact_route_native(f) or f for f in (type(indexer).select_from_projected, kernels.qsa_sparse_attention))
@@ -17093,7 +17109,7 @@ def _qsa_tree_checked(attention, dtype, rows, routes):
         for route in routes:
             try:
                 picked = _qsa_tree_select(indexer, qk, scratch(), past + tree.depth[None], tree, route).selected_blocks
-                passed[route] = passed[route] and all(mx.array_equal(mx.sort(chain.selected_blocks[0, -1]), mx.sort(picked[0, row])).item()
+                passed[route] = passed[route] and all(mx.array_equal(mx.sort(chain.selected_blocks[0, -1]), picked[0, row]).item()
                                                       for row, chain in enumerate(chains))
             except (RuntimeError, ValueError) as error:
                 _unless_failed_buffer(error)

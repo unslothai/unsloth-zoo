@@ -1229,9 +1229,10 @@ def split_attention_supported(queries, keys, values, block_size):
             and queries.dtype in (mx.bfloat16, mx.float16) and keys.dtype == values.dtype == queries.dtype)
 
 
-def split_attention(queries, keys, values, block_indices, query_ends, scale, rows = None, past = None):
+def split_attention(queries, keys, values, block_indices, query_ends, scale, rows = None, past = None, ascending = False):
     """mlx-vlm's indexed QSA attention (inexact: fp32 sums in another order), for `split_attention_supported` calls. With
-    `rows` and `past` (a draft tree's path table and prefix), a key position p >= past reads past + rows[row, p - past]."""
+    `rows` and `past` (a draft tree's path table and prefix), a key position p >= past reads past + rows[row, p - past].
+    `ascending` picks skip the sort that makes a row's sums independent of its picks' order."""
     _, H, L, D = queries.shape
     topk, kv = block_indices.shape[-1], keys.shape[1]
     splits = -(-(topk + 1) // SPLIT_BLOCKS)
@@ -1239,7 +1240,7 @@ def split_attention(queries, keys, values, block_indices, query_ends, scale, row
         rows, past = mx.zeros((L, L), mx.int32), mx.array([keys.shape[2]], mx.int32)
     first, merge = _split_kernels()
     o, m, l = first(
-        inputs = [mx.contiguous(queries), keys, values, mx.contiguous(mx.sort(block_indices.astype(mx.int32), axis = -1)),
+        inputs = [mx.contiguous(queries), keys, values, mx.contiguous(block_indices.astype(mx.int32) if ascending else mx.sort(block_indices.astype(mx.int32), axis = -1)),
                   mx.contiguous(query_ends.astype(mx.int32)), mx.contiguous(rows.astype(mx.int32)), past,
                   mx.array([scale], dtype = mx.float32)],
         template = [("T", queries.dtype), ("D_SIZE", D), ("GQA", H // kv), ("TOPK", topk), ("SPLIT_BLOCKS", SPLIT_BLOCKS)],

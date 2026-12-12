@@ -3538,14 +3538,14 @@ def test_a_qwen4_tree_reaching_the_indexers_sparse_start_verifies_as_a_chain(qwe
         assert inference._QSA_TREE_SPLIT and all(inference._QSA_TREE_SPLIT.values())
         split = attention.split_attention
 
-        def nudged(*args):
-            out = split(*args)
+        def nudged(*args, **kwargs):
+            out = split(*args, **kwargs)
             if len(args) < 8:   # a path laid out as a chain
                 return out
             bits = out.view(mx.uint16).reshape(-1)
             return mx.concatenate([bits[:1] + 1, bits[1:]]).reshape(out.shape).view(out.dtype)
 
-        def failing(*args):
+        def failing(*args, **kwargs):
             raise RuntimeError("Unable to build metal library from source")
         with monkeypatch.context() as patch:   # admitted on the split kernel alone when mlx-vlm's kernel is off its chains
             native = inference._qsa_tree_attention
@@ -3558,7 +3558,7 @@ def test_a_qwen4_tree_reaching_the_indexers_sparse_start_verifies_as_a_chain(qwe
             patch.setattr(attention, "split_attention", failing)
             inference._qsa_tree_admit(lm, cache, 8)   # a recheck keeps the settled split verdict, and its trees
             assert all(inference._QSA_TREE_VERDICTS.values()) and all(inference._QSA_TREE_SPLIT.values())
-        for broken in (lambda *args: split(*args) * 1.1, nudged, failing):
+        for broken in (lambda *args, **kwargs: split(*args, **kwargs) * 1.1, nudged, failing):
             with monkeypatch.context() as patch:
                 patch.setattr(attention, "split_attention", spy := Mock(side_effect = broken))
                 patch.setattr(inference, "_QSA_TREE_VERDICTS", {})
