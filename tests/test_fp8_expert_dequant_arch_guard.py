@@ -51,9 +51,13 @@ def test_unsupported_device_declines_and_fallback_dequantizes(monkeypatch):
         raise AssertionError("fp8e4nv triton kernel launched on a device that cannot compile it")
 
     monkeypatch.setattr(fp8, "weight_dequant_block", _no_kernel)
-    monkeypatch.setattr(fp8, "_fp8_kernel_unsupported", lambda *a, **k: True)
+    unsupported_calls = []
+    monkeypatch.setattr(fp8, "_fp8_kernel_unsupported", lambda *a, **k: unsupported_calls.append(1) or True)
+    # Admit DEV past the device guard so the arch guard itself is what declines.
+    monkeypatch.setattr(F, "_TRITON_DEQUANT_DEVICES", (*F._TRITON_DEQUANT_DEVICES, torch.device(DEV).type))
     w, s = _expert_stack()
     assert F._dequantize_full_expert_weights_unsloth(w, s, torch.bfloat16) is None
+    assert unsupported_calls
 
     out = F._dequantize_full_expert_weights(w, s, torch.bfloat16)
     assert out is not None
@@ -89,7 +93,8 @@ def _block_scaled(E, M, N, device):
 def test_vectorized_block_dequant_in_chunks_matches_one_shot(monkeypatch):
     w, s = _block_scaled(5, 256, 384, "cpu")
     ref = (w.float() * s.float().repeat_interleave(128, 1).repeat_interleave(128, 2)).to(torch.bfloat16)  # one rounding, as the kernel
-    monkeypatch.setattr(F, "_VECTORIZED_DEQUANT_CHUNK_BYTES", 2 * 2 * 256 * 384 * 2)  # 2 experts per chunk, 2 temporaries each
+    # 2 experts per chunk: BF16 out + FP32 scale + the two FP32 copies of CPU's mixed-dtype mul_, so 5 = 2 + 2 + 1.
+    monkeypatch.setattr(F, "_VECTORIZED_DEQUANT_CHUNK_BYTES", 2 * 256 * 384 * (2 + 4 + 2 * 4))
     torch.testing.assert_close(F._dequantize_full_expert_weights_vectorized(w, s, torch.bfloat16), ref, rtol = 0, atol = 0)
 
 
