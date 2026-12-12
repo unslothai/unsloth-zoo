@@ -258,9 +258,9 @@ def _expert_scale_block(weight, scale, M, N, p, q, gate_up_row_floor = False):
     """Block size of a (E, p, q) scale grid over (E, M, N) weights; p, q > 0."""
     # The grid counts partial tiles, so dividing an extent by it loses the block edges (192 rows in two
     # 128-row blocks infer 96); a declared block size wins only when it explains the grid (a stale tag would
-    # misplace or overflow the scales). Fused gate_up concatenates independently quantized halves (unsloth's
-    # Mistral converter, transformers' FP8Experts `min_sf_out=2` floor): a one-row-tile tag over a 2-row grid
-    # means one scale row per half. Vectorized path only, so Triton eligibility stays the merge base's.
+    # misplace or overflow the scales). transformers' FP8Experts floors fused gate_up scale rows at 2
+    # (`min_sf_out`): a one-row-tile tag over that grid keeps the declared rows, as transformers' decoder and the
+    # merge base's vectorized path do. Vectorized path only, so Triton eligibility stays the merge base's.
     bm, bn = _ceil_div(M, p), _ceil_div(N, q)
     block = getattr(weight, "block_size", None) or getattr(scale, "block_size", None)
     if block is None or len(block) != 2:
@@ -271,8 +271,8 @@ def _expert_scale_block(weight, scale, M, N, p, q, gate_up_row_floor = False):
     row_tiles = _ceil_div(M, tag_bm)
     if row_tiles == p:
         return tag_bm, tag_bn
-    if gate_up_row_floor and p == 2 and row_tiles == 1 and M % 2 == 0:
-        return M // 2, tag_bn
+    if gate_up_row_floor and p == 2 and row_tiles == 1:
+        return tag_bm, tag_bn
     return bm, bn
 
 

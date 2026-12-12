@@ -197,28 +197,22 @@ def test_vectorized_path_ignores_a_tag_that_does_not_explain_the_grid(grid_block
 
 
 def _floored_gate_up(E, M, N, tag):
-    # Fused gate_up of independently quantized halves (one declared row tile each): one scale row per half.
+    # transformers' FP8Experts gate_up: one declared row tile, scale rows floored at 2 (decoded as the declared rows).
     torch.manual_seed(0)
     w = torch.randint(-4, 5, (E, M, N)).float().to(torch.float8_e4m3fn)
     q = -(-N // tag[1])
     s = 2.0 ** (torch.arange(E * 2 * q) % 5 - 2).float().reshape(E, 2, q)
-    ref = w.double() * s.double().repeat_interleave(M // 2, 1).repeat_interleave(tag[1], 2)[:, :, :N]
+    ref = w.double() * s[:, :1].double().repeat_interleave(tag[1], 2)[:, :, :N]
     F._try_attach_block_size(w, list(tag))
     F._try_attach_block_size(s, list(tag))
     return w, s, ref
 
 
-def test_fused_gate_up_floor_scales_each_half():
+def test_fused_gate_up_floor_keeps_the_declared_rows():
     w, s, ref = _floored_gate_up(2, 128, 192, BLOCK)
-    assert F._expert_scale_block(w, s, 128, 192, 2, 2, gate_up_row_floor = True) == (64, 128)
+    assert F._expert_scale_block(w, s, 128, 192, 2, 2, gate_up_row_floor = True) == BLOCK
     assert F._expert_scale_block(w, s, 128, 192, 2, 2) == (64, 96)  # Triton keeps the merge base's inference
-    assert torch.equal(F._dequantize_full_expert_weights(w, s, torch.float32).double(), ref)
-
-
-def test_fused_gate_up_floor_single_column_tile_matches_the_halves():
-    # unsloth's Mistral converter: (2, 128, 64) bank, (2, 2, 1) grid, (128, 128) tag.
-    w, s, ref = _floored_gate_up(2, 128, 64, BLOCK)
-    assert torch.equal(F._dequantize_full_expert_weights(w, s, torch.float32).double(), ref)
+    assert torch.equal(F._dequantize_full_expert_weights_vectorized(w, s, torch.float32).double(), ref)
 
 
 def test_a_half_stale_tag_is_discarded_whole():
