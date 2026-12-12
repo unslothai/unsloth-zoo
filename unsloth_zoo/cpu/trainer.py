@@ -1537,6 +1537,26 @@ def _make_cpu_sft_trainer(base):
     class SFTTrainer(base):
         _unsloth_cpu = True
 
+        def _wrap_model(self, model, training = True, *args, **kwargs):
+            wrapped = super()._wrap_model(model, training, *args, **kwargs)
+            # Set after super()._wrap_model replaces the DDP handler and before Accelerate builds DDP.
+            # Gradient accumulation gains nothing: the buckets outlive the step.
+            if (
+                training
+                and wrapped is model
+                and "_unsloth_cpu_load_mode" in vars(model)
+                and _name(self.accelerator.distributed_type) == "MULTI_CPU"
+                and os.environ.get("UNSLOTH_DDP_GRADIENT_AS_BUCKET_VIEW", "1") != "0"
+                and self.args.gradient_accumulation_steps == 1
+                and type(self.optimizer) in (torch.optim.AdamW, torch.optim.SGD)
+                and not getattr(model, "peft_config", None)
+                and all(p.requires_grad for p in model.parameters())
+            ):
+                handler = getattr(self.accelerator, "ddp_handler", None)
+                if hasattr(handler, "gradient_as_bucket_view"):
+                    handler.gradient_as_bucket_view = True
+            return wrapped
+
         def __init__(self, *args, **kwargs):
             tokenizer = kwargs.pop("tokenizer", None)
             if tokenizer is not None and kwargs.get("processing_class") is None:
