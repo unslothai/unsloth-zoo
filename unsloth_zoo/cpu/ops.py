@@ -1826,10 +1826,19 @@ def patch_chunked_causal_lm_loss(model):
             # targets[:, t] is scored by position t: L - 1 targets (ORPO) drop the last position, L (DPO / KTO) keep it.
             hidden = hidden[:, :length].to(head_weight.dtype)
             wanted = ("mean_logits", "log_sum_sq_probs") if vars(self).get("_unsloth_cpu_logps_sq", False) else ("mean_logits",)
+            keep = vars(self).get("_unsloth_cpu_logps_mask", None)
+            if keep is not None and keep.shape != logps_targets.shape:
+                keep = None
             log_probs, _, sq, mean_logits, _ = cpu_chunked_log_probs(
-                hidden.reshape(batch_size * length, hidden.shape[-1]), head_weight, None, logps_targets.reshape(-1), 1.0, None,
+                hidden[keep] if keep is not None else hidden.reshape(batch_size * length, hidden.shape[-1]),
+                head_weight, None, logps_targets[keep] if keep is not None else logps_targets.reshape(-1), 1.0, None,
                 final_logit_softcapping = softcap, logit_scale = logit_scale, outputs = wanted,
             )
+            if keep is not None:
+                # Back to [B, L] with 0 at the skipped positions (the caller only reads the kept ones).
+                restore = lambda values: values.new_zeros(keep.shape).masked_scatter(keep, values)  # noqa: E731
+                log_probs, mean_logits = restore(log_probs), restore(mean_logits)
+                sq = restore(sq) if sq is not None else None
             result = {"log_probs": log_probs.view(batch_size, length), "mean_logits": mean_logits.view(batch_size, length)}
             if sq is not None:
                 result["log_sum_sq_probs"] = sq.view(batch_size, length)
