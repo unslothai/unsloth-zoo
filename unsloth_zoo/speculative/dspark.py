@@ -532,12 +532,29 @@ class UnslothDSparkTrainer(Trainer):
     def compute_loss(self, model, inputs, return_outputs = False, num_items_in_batch = None):
         input_ids = inputs["input_ids"]
         attention_mask = inputs.get("attention_mask")
-        if attention_mask is not None and bool((attention_mask[:, 0] == 0).any()):
-            raise ValueError("Unsloth: UnslothDSparkTrainer needs right-padded batches (left padding misaligns positions).")
-        loss_mask = _loss_mask(inputs)
         anchors = None
         if inputs.get("dspark_anchors") is not None:
             anchors = (inputs["dspark_anchors"], inputs["dspark_anchor_keep"])
+        checks = {}
+        if attention_mask is not None:
+            checks["left_pad"] = (attention_mask[:, 0] == 0).any()
+        if anchors is not None and anchors[1].numel():
+            # Blocks after the last kept column attend only to themselves and are never scored, so cut them.
+            # Round to 8 blocks (odd counts run slower on misaligned attention); at least 1 so an empty batch still runs the drafter.
+            keep = anchors[1]
+            columns = torch.arange(1, keep.shape[1] + 1, device = keep.device)
+            checks["width"] = (columns * keep.any(0)).amax().clamp_min(1)
+        if checks:
+            device = next(iter(checks.values())).device
+            values = dict(zip(checks, torch.stack([v.to(device = device, dtype = torch.long) for v in checks.values()]).tolist()))
+            if values.get("left_pad"):
+                raise ValueError("Unsloth: UnslothDSparkTrainer needs right-padded batches (left padding misaligns positions).")
+            width = values.get("width")
+            if width is not None:
+                width = (width + 7) // 8 * 8
+            if width is not None and width < anchors[0].shape[1]:
+                anchors = (anchors[0][:, :width], anchors[1][:, :width])
+        loss_mask = _loss_mask(inputs)
         normalizer = None
         if num_items_in_batch is not None and anchors is not None:
             normalizer = torch.as_tensor(num_items_in_batch, dtype = torch.float32).reshape(-1)[0]
