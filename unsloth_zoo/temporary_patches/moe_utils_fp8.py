@@ -306,8 +306,9 @@ def _dequantize_full_expert_weights_vectorized(weight: torch.Tensor, quant_state
         bm, bn = _expert_scale_block(weight, s, M, N, p, q, gate_up_row_floor = True)
         # Block grids also take the Triton kernel, which rounds an FP32 product once: match it (a BF16 scale
         # rounds twice). Chunked below, so CPU's FP32 temporaries for the mixed-dtype mul_ stay bounded. Under
-        # autograd the expanded scales are kept for backward: keep the merge base's dtype and budget there.
-        tracked = torch.is_grad_enabled() and (weight.requires_grad or s.requires_grad)
+        # autograd the expanded scales are kept for backward: keep the merge base's dtype and budget there. Keyed on
+        # requires_grad alone, so a checkpoint's no_grad forward and its replay decode identical weights.
+        tracked = weight.requires_grad or s.requires_grad
         if tracked:
             block_scale_dtype = scale_dtype
         else:
@@ -318,15 +319,15 @@ def _dequantize_full_expert_weights_vectorized(weight: torch.Tensor, quant_state
         # Converted weight + expanded scale, plus the FP32 copies a CPU mixed-dtype mul_ makes.
         per_expert = M * N * (out.element_size() + scale_bytes + (0 if tracked or out.dtype == block_scale_dtype else 2 * scale_bytes))
         step = max(1, _VECTORIZED_DEQUANT_CHUNK_BYTES // max(per_expert, 1))
-        # Slicing a trainable FP8 bank per chunk sends slice grads back in FP8 (UE8M0 scales likewise), which autograd
-        # cannot add: cast once. Only when the bank spans several chunks, where this used to raise in backward.
-        split = tracked and step < E
+        # Slicing a trainable FP8 bank per chunk sends slice grads back in FP8, which autograd cannot add: cast once.
+        # Only when the bank spans several chunks, where this used to raise in backward. Scales are left alone: a
+        # UE8M0 scale grad cannot be stored faithfully either way.
+        split = torch.is_grad_enabled() and step < E
         src = weight.to(target_dtype) if split and weight.requires_grad else weight
-        s_src = s.to(block_scale_dtype) if split and s.requires_grad else s
         for e0 in range(0, E, step):
             e1 = min(E, e0 + step)
             s_expanded = (
-                s_src[e0:e1].to(block_scale_dtype)
+                s[e0:e1].to(block_scale_dtype)
                 .repeat_interleave(bm, dim=1)[:, :M, :]
                 .repeat_interleave(bn, dim=2)[:, :, :N]
             )

@@ -251,14 +251,11 @@ def test_trainable_fp8_bank_backward_across_chunks(monkeypatch):
     out.float().sum().backward()
     assert s.grad is not None and s.grad.abs().sum() > 0
 
-
-def test_trainable_non_addable_scale_backward_across_chunks(monkeypatch):
-    if not hasattr(torch, "float8_e8m0fnu"):
-        pytest.skip("no float8_e8m0fnu")
-    w, _, _ = _case(4, 256, 256)
-    s = torch.nn.Parameter(torch.ones(4, 2, 2).to(torch.float8_e8m0fnu), requires_grad = False)
-    s.requires_grad_(True)
-    monkeypatch.setattr(F, "_VECTORIZED_DEQUANT_CHUNK_BYTES", 1)
-    out = F._dequantize_full_expert_weights_vectorized(w, s, torch.bfloat16)
-    out.float().sum().backward()
-    assert s.grad is not None
+def test_frozen_bank_decodes_alike_with_and_without_grad_mode():
+    # Reentrant checkpointing: a no_grad forward and the grad-mode replay must decode the same weights.
+    w, s, _ = _case(2, 256, 256)
+    s = torch.nn.Parameter(s * 1.0038)
+    with torch.no_grad():
+        a = F._dequantize_full_expert_weights_vectorized(w, s, torch.bfloat16)
+    b = F._dequantize_full_expert_weights_vectorized(w, s, torch.bfloat16)
+    assert torch.equal(a, b.detach())
