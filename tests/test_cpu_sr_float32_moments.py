@@ -174,3 +174,67 @@ def test_resume_with_bfloat16_moments_opt_out_keeps_torch_cast(monkeypatch):
     resumed = _adamw(again)
     resumed.load_state_dict(opt.state_dict())
     assert resumed.state[again]["exp_avg"].dtype == torch.bfloat16
+
+
+def _bfloat16_moment_casts(opt, saved, n):
+    """Weight-sized float32 -> bfloat16 copies made while loading the checkpoint."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class Count(TorchDispatchMode):
+        casts = 0
+
+        def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+            out = func(*args, **(kwargs or {}))
+            if func is torch.ops.aten._to_copy.default and torch.is_tensor(out) \
+                    and out.dtype == torch.bfloat16 and out.numel() == n and args[0].dtype == torch.float32:
+                Count.casts += 1
+            return out
+
+    with Count():
+        opt.load_state_dict(saved)
+    return Count.casts
+
+
+@pytest.mark.parametrize("amsgrad", [False, True])
+@pytest.mark.parametrize("extra_hook", [False, True])
+def test_resume_skips_throwaway_bfloat16_moment_casts(amsgrad, extra_hook):
+    import copy
+
+    torch.manual_seed(0)
+    n = 4 * N
+    p = torch.nn.Parameter(torch.randn(n, dtype = torch.bfloat16))
+    fp32 = torch.nn.Parameter(torch.randn(16))
+    opt = torch.optim.AdamW([{"params": [p]}, {"params": [fp32]}], lr = 1e-3, fused = True, amsgrad = amsgrad)
+    assert sr.enable_cpu_bf16_stochastic_rounding(opt, seed = 0) is True
+    for _ in range(3):
+        p.grad, fp32.grad = torch.randn_like(p), torch.randn_like(fp32)
+        opt.step()
+    saved = copy.deepcopy(opt.state_dict())
+    reference = copy.deepcopy(saved)
+
+    again, fp32_again = torch.nn.Parameter(p.detach().clone()), torch.nn.Parameter(fp32.detach().clone())
+    resumed = torch.optim.AdamW([{"params": [again]}, {"params": [fp32_again]}], lr = 1e-3, fused = True,
+                                amsgrad = amsgrad)
+    assert sr.enable_cpu_bf16_stochastic_rounding(resumed, seed = 0) is True
+    seen = []
+    if extra_hook:  # another hook might read the moments: torch's own load path stays
+        resumed.register_load_state_dict_post_hook(lambda o: seen.append(o.state[again]["exp_avg"].numel()))
+    casts = _bfloat16_moment_casts(resumed, saved, n)
+    moments = 3 if amsgrad else 2
+    assert casts == (moments if extra_hook else 0)
+    assert seen == ([n] if extra_hook else [])
+
+    # The caller's checkpoint is untouched, the resumed state equals the saved one, and the next step matches.
+    for key in (0, 1):
+        for name, value in reference["state"][key].items():
+            assert torch.equal(saved["state"][key][name], value), (key, name)
+    for name, value in opt.state[p].items():
+        assert resumed.state[again][name].dtype == value.dtype, name
+        assert torch.equal(resumed.state[again][name], value), name
+    for name, value in opt.state[fp32].items():
+        assert torch.equal(resumed.state[fp32_again][name], value), name
+    grad, grad32 = torch.randn_like(p), torch.randn_like(fp32)
+    p.grad, again.grad, fp32.grad, fp32_again.grad = grad, grad.clone(), grad32, grad32.clone()
+    opt.step()
+    resumed.step()
+    assert torch.equal(again.detach(), p.detach()) and torch.equal(fp32_again.detach(), fp32.detach())
