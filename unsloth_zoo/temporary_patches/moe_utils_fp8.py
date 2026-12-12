@@ -288,8 +288,9 @@ def _dequantize_full_expert_weights_vectorized(weight: torch.Tensor, quant_state
     E, M, N = weight.shape
     s = quant_state
 
-    # FP16 flushes small scales: multiply in FP32 and round once into the target dtype.
-    scale_dtype = torch.float32 if target_dtype == torch.float16 else target_dtype
+    # Multiply in FP32 and round once into the target dtype, as the Triton kernel does (a BF16 scale would round
+    # twice; FP16 also flushes small scales).
+    scale_dtype = torch.float64 if target_dtype == torch.float64 else torch.float32
 
     if s.numel() == 1:
         return weight.to(target_dtype).mul_(s.to(scale_dtype).view(1, 1, 1))

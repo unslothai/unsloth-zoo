@@ -184,8 +184,8 @@ def test_broadcast_and_expansion_agree_exactly():
 
     got = F._dequantize_full_expert_weights_vectorized(w, s, torch.bfloat16)
     expanded = (
-        s.to(torch.bfloat16)
+        s.float()
         .repeat_interleave(M, dim=1)[:, :M, :]
         .repeat_interleave(N, dim=2)[:, :, :N]
     )
-    assert torch.equal(got, w.to(torch.bfloat16) * expanded)
+    assert torch.equal(got, (w.float() * expanded).to(torch.bfloat16))

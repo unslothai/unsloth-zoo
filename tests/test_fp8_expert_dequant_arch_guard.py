@@ -88,7 +88,7 @@ def _block_scaled(E, M, N, device):
 
 def test_vectorized_block_dequant_in_chunks_matches_one_shot(monkeypatch):
     w, s = _block_scaled(5, 256, 384, "cpu")
-    ref = w.to(torch.bfloat16) * s.to(torch.bfloat16).repeat_interleave(128, 1).repeat_interleave(128, 2)
+    ref = (w.float() * s.float().repeat_interleave(128, 1).repeat_interleave(128, 2)).to(torch.bfloat16)  # one rounding, as the kernel
     monkeypatch.setattr(F, "_VECTORIZED_DEQUANT_CHUNK_BYTES", 2 * 2 * 256 * 384 * 2)  # 2 experts per chunk, 2 temporaries each
     torch.testing.assert_close(F._dequantize_full_expert_weights_vectorized(w, s, torch.bfloat16), ref, rtol = 0, atol = 0)
 
@@ -148,5 +148,5 @@ def test_block_dequant_accepts_scales_that_require_grad():
     # FP8Experts holds its scales as Parameters; the dequant must run under autograd like main's mul_.
     w, s = _block_scaled(3, 256, 256, "cpu")
     out = F._dequantize_full_expert_weights_vectorized(w, torch.nn.Parameter(s), torch.bfloat16)
-    ref = w.to(torch.bfloat16) * s.to(torch.bfloat16).repeat_interleave(128, 1).repeat_interleave(128, 2)
+    ref = (w.float() * s.float().repeat_interleave(128, 1).repeat_interleave(128, 2)).to(torch.bfloat16)  # one rounding, as the kernel
     torch.testing.assert_close(out.detach(), ref, rtol = 0, atol = 0)
