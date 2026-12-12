@@ -2346,6 +2346,9 @@ def _safetensors_dtype_rank():
             torch.bfloat16, torch.float16, torch.int16, torch.int8, torch.uint8, torch.bool))}
 
 
+_WRITE_CAST_ELEMENTS = 1 << 22  # 16 MB of float32 read, 8 MB of 16-bit output per write
+
+
 def _write_safetensors(path, entries, rank = None):
     """Streams safetensors one tensor at a time, header from shapes/dtypes, unlike save_file's
     whole-file buffer; same layout (dtype, then name); returns payload bytes."""
@@ -2366,11 +2369,20 @@ def _write_safetensors(path, entries, rank = None):
         f.write(struct.pack("<Q", len(encoded)))
         f.write(encoded)
         for out, make, dtype, numel, shape in entries:
-            value = make().to(dtype).contiguous()
+            value = make()
             if tuple(value.shape) != shape:
                 raise RuntimeError(f"Unsloth (CPU): merged {out} has shape {tuple(value.shape)}, expected {shape}")
-            if value.numel():
-                f.write(memoryview(value.view(-1).view(torch.uint8).numpy()))
+            if value.dtype != dtype and value.is_contiguous():
+                # A float32 weight saved as 16 bit: cast and write a bounded run at a time instead of
+                # allocating the whole converted tensor (the largest one, often the embedding, sets the peak).
+                flat = value.view(-1)
+                for start in range(0, flat.numel(), _WRITE_CAST_ELEMENTS):
+                    f.write(memoryview(flat[start:start + _WRITE_CAST_ELEMENTS].to(dtype).view(torch.uint8).numpy()))
+                del flat
+            else:
+                value = value.to(dtype).contiguous()
+                if value.numel():
+                    f.write(memoryview(value.view(-1).view(torch.uint8).numpy()))
             del value
     return offset
 
