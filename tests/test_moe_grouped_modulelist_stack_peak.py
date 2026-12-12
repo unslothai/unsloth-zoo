@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Frozen ModuleList builders (transformers<5 grouped MoE): the 16-bit gate/up stack is one torch.stack of the
-alternating gate / up weights, bitwise the per-expert cat + stack reference without a second full copy of the stack.
-The bitsandbytes decode fallback and the down stack keep their builders (checked bitwise only)."""
+"""Grouped ModuleList MoE stacks: bitwise the per-expert cat + stack reference; 16-bit gate/up builds no second copy."""
 import pytest
 import torch
 import torch.nn as nn
@@ -76,7 +74,7 @@ def _peak_extra(fn):
 def test_stacks_bitwise_and_single_copy(spec, quant, monkeypatch):
     if quant and not mgm.HAS_BNB:
         pytest.skip("bitsandbytes not installed: the NF4 decode-fallback case dequantizes through it")
-    # The pointer-table kernel declines: the per-expert bitsandbytes decode path runs.
+    # Force the per-expert bitsandbytes decode path.
     monkeypatch.setattr(mgm, "_nf4_stack", lambda *args, **kwargs: None)
     experts = _experts(spec, quant)
     dtype = torch.bfloat16
@@ -87,5 +85,4 @@ def test_stacks_bitwise_and_single_copy(spec, quant, monkeypatch):
         assert torch.equal(got.view(torch.int16), ref.view(torch.int16))
         if build is mgm._build_gate_up_stack and not quant:
             out_bytes = got.numel() * got.element_size()
-            # The stack plus allocator rounding: no second full copy.
             assert extra <= out_bytes + (1 << 20), (extra, out_bytes)
