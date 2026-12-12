@@ -30,7 +30,7 @@ import pytest
 pytest.importorskip("trl")
 pytest.importorskip("accelerate")
 if importlib.util.find_spec("unsloth") is None:
-    pytest.skip("the CPU trainer runs under unsloth", allow_module_level = True)
+    pytest.skip(reason = "needs unsloth: its CPU backend installs the zoo CPU SFTTrainer under test", allow_module_level = True)
 
 _ROOT = Path(__file__).resolve().parents[1]
 
