@@ -752,6 +752,14 @@ def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
         str(_name(getattr(training_args, "loss_type", None) or "nll")) == "nll" and any(
         candidate is not None and vars(candidate).get("_unsloth_cpu_chunked_ce", False) and chunked_ce_head_ready(candidate)
         for candidate in (model, getattr(model, "base_model", None), getattr(getattr(model, "base_model", None), "model", None)))
+    # TRL's padding-free collator (also implied by packing_strategy = "bfd") concatenates the micro-batch into one
+    # row: eager / math-path attention scores then grow with (batch x length) squared, not batch x length squared.
+    if getattr(training_args, "padding_free", False) or (
+            getattr(training_args, "packing", False) and getattr(training_args, "packing_strategy", None) == "bfd"):
+        batch, length = 1, batch * length
+    multiple = getattr(training_args, "pad_to_multiple_of", None)
+    if isinstance(multiple, int) and not isinstance(multiple, bool) and multiple > 1:
+        length = -(-length // multiple) * multiple
     estimate = _activation_bytes_without_checkpointing(model, batch, length, chunked, parts = True)
     available = available_ram()
     if estimate is None or available is None:

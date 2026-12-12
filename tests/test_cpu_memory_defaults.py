@@ -214,6 +214,47 @@ def test_auto_gradient_checkpointing_counts_sdpa_dropout_scores(monkeypatch, dro
     assert args.gradient_checkpointing is (not expect_off)
 
 
+@pytest.mark.parametrize("flags, expect_off", [
+    ({}, True),
+    ({"padding_free": True}, False),
+    ({"packing": True, "packing_strategy": "bfd"}, False),
+    ({"packing": True, "packing_strategy": "wrapped"}, True),
+])
+def test_auto_gradient_checkpointing_budgets_the_flattened_padding_free_row(monkeypatch, flags, expect_off):
+    """Padding-free collators (packing_strategy = "bfd" implies one) concatenate batch 2 x 1024 into one 2048 row:
+    2 layers of eager scores then take ~537 MB, not ~268 MB, so 1 GB free (a ~510 MB budget) must keep checkpointing."""
+    from unsloth_zoo.cpu import trainer
+    monkeypatch.setattr(trainer, "available_ram", lambda: 1 << 30)
+    monkeypatch.setenv("UNSLOTH_CPU_PARTIAL_GC", "0")
+    monkeypatch.delenv("UNSLOTH_CPU_AUTO_GC", raising = False)
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
+    model = _config_llama("eager")
+    args = _GcArgs(length = 1024, batch = 2)
+    for key, value in flags.items():
+        setattr(args, key, value)
+    assert bool(trainer._auto_cpu_gradient_checkpointing(model, args)) is expect_off
+    assert args.gradient_checkpointing is (not expect_off)
+
+
+def test_auto_gradient_checkpointing_rounds_up_to_pad_to_multiple_of(monkeypatch):
+    """Rows padded up to pad_to_multiple_of are budgeted at the padded length."""
+    from unsloth_zoo.cpu import trainer
+    seen = []
+    real = trainer._activation_bytes_without_checkpointing
+    monkeypatch.setattr(trainer, "_activation_bytes_without_checkpointing",
+                        lambda model, batch, length, *a, **k: seen.append((batch, length)) or real(model, batch, length, *a, **k))
+    monkeypatch.setattr(trainer, "available_ram", lambda: 1 << 40)
+    monkeypatch.delenv("UNSLOTH_CPU_AUTO_GC", raising = False)
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
+    args = _GcArgs(length = 1000, batch = 3)
+    args.pad_to_multiple_of = 64
+    trainer._auto_cpu_gradient_checkpointing(_config_llama("sdpa"), args)
+    args = _GcArgs(length = 1000, batch = 3)
+    args.padding_free, args.pad_to_multiple_of = True, 64
+    trainer._auto_cpu_gradient_checkpointing(_config_llama("sdpa"), args)
+    assert seen == [(3, 1024), (1, 3008)]
+
+
 def test_available_ram_honours_a_cgroup_v1_container_limit(monkeypatch, tmp_path):
     """cgroup v1 sees host MemAvailable: use the container limit, or a host-fitting model OOMs."""
     import types
