@@ -49,15 +49,22 @@ def test_dynamic_reduction_group_is_skipped():
 
 
 @_needs_options
-def test_other_errors_still_raise():
+@pytest.mark.parametrize("torch_version", [(2, 13), (2, 14)])
+def test_other_errors_still_raise(monkeypatch, torch_version):
+    # Pinned on both sides of the 2.14 cut and with the benchmark on: with it off, torch 2.10 - 2.13 refuse a group
+    # whose nodes can't be read (these stand-ins) before the original runs, so nothing would reach the except branch.
     import torch._inductor.config as config
-    wrapped, _ = _wrapped(RuntimeError("some other Inductor failure"))
+    from unsloth_zoo.temporary_patches import common
+    monkeypatch.setattr(common, "_torch_major_minor", lambda: torch_version)
+    wrapped, calls = _wrapped(RuntimeError("some other Inductor failure"))
     with config.patch({"deterministic": False, "benchmark_combo_kernel": True}):
         with pytest.raises(RuntimeError, match = "some other Inductor failure"):
             wrapped(object(), ["a"])
-    wrapped, _ = _wrapped(ValueError("Dynamic shape on reduction dimension is not supported"))
-    with pytest.raises(ValueError):
-        wrapped(object(), ["a"])
+    wrapped, calls_value = _wrapped(ValueError("Dynamic shape on reduction dimension is not supported"))
+    with config.patch({"deterministic": False, "benchmark_combo_kernel": True}):
+        with pytest.raises(ValueError):
+            wrapped(object(), ["a"])
+    assert calls == [["a"]] and calls_value == [["a"]]
 
 
 @_needs_options
