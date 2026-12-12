@@ -83,7 +83,6 @@ def _truncated_support_mask_impl(
             del rank
             dropped = (logits < kth) | kth.isnan() | tied
             del values, kth, tied
-            # No nucleus pass needs the filtered scores. Reuse the private finite mask.
             if top_p == 1.0:
                 return finite.masked_fill_(dropped & ~uniform, False)
             logits = logits.masked_fill(dropped & ~uniform, float("-inf"))
@@ -825,8 +824,7 @@ def _kept_set_chunk_forward(z, chunk_index, support):
     # Target excluded from the normaliser (softmax collapse), as _truncated_support_logps.
     others = (z - selected).masked_fill_(~keep, float("-inf"))
     others.scatter_(-1, index, torch.finfo(others.dtype).min)
-    # Private FP32 scratch. Follow logsumexp's max shift, including infinite maxima,
-    # without a second vocabulary-sized buffer. Keep z intact for sparse replay.
+    # Private FP32 scratch, shifted like logsumexp (infinite maxima included); keep z intact for sparse replay.
     maximum = others.amax(dim = -1)
     maximum.masked_fill_(maximum.abs() == math.inf, 0.0)
     lse_others = others.sub_(maximum[:, None]).exp_().sum(-1).log_().add_(maximum)

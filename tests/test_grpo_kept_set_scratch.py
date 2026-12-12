@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Kept-set scorer scratch: the top-k mask, boundary swap and normaliser make no extra full-vocabulary
-4-byte copies, with the same kept set, log-probs and tie handling as before."""
 import pytest
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
@@ -29,17 +27,16 @@ ROWS, VOCAB = 8, 512
 def _logits(seed = 0):
     g = torch.Generator().manual_seed(seed)
     z = ((torch.randn(ROWS, VOCAB, generator = g) * 6).round() / 2)  # exact ties at every cutoff
-    z[0] = 1.5                       # uniform row
+    z[0] = 1.5
     z[1, : VOCAB // 2] = float("-inf")
-    z[2] = float("-inf")             # empty row
+    z[2] = float("-inf")
     z[3, 5] = float("nan")
-    z[4, : VOCAB - 3] = float("-inf")  # fewer finite logits than top_k
-    z[5] = z[5].clamp(max = -1.0)    # cutoff at the row minimum
+    z[4, : VOCAB - 3] = float("-inf")
+    z[5] = z[5].clamp(max = -1.0)
     return z
 
 
 def _reference_keep(z, index, top_k, top_p, min_p, triton_sampler):
-    # The kept set as built before: mask through masked_fill + isfinite, boundary via eq + int32 argmax.
     index = index.unsqueeze(-1)
     selected = torch.gather(z, -1, index)
     keep = rr._truncated_support_mask_impl(z, top_k, top_p, min_p, triton_sampler)
@@ -52,7 +49,6 @@ def _reference_keep(z, index, top_k, top_p, min_p, triton_sampler):
 
 
 class _FullVocab4Byte(TorchDispatchMode):
-    """Counts fresh [ROWS, VOCAB] tensors with 4-byte elements produced by the ops it sees."""
     def __init__(self):
         super().__init__()
         self.count = 0
@@ -80,7 +76,6 @@ def test_kept_set_and_logp_unchanged(triton_sampler, top_k, top_p, min_p):
     assert torch.equal(keep, expected)
     before = z.clone()
     logp, lse, kept = rr._kept_set_chunk_forward(z, index, (top_k, top_p, min_p, triton_sampler, None))
-    # z is reused by the sparse backward: the in-place normaliser must not touch it.
     assert torch.equal(z.nan_to_num(9.0), before.nan_to_num(9.0))
     assert torch.equal(kept, expected)
     z64 = z.double().masked_fill(~kept, float("-inf"))
@@ -92,16 +87,13 @@ def test_kept_set_and_logp_unchanged(triton_sampler, top_k, top_p, min_p):
 
 @pytest.mark.parametrize("triton_sampler, budget", [(False, 2), (True, 4)])
 def test_top_k_mask_and_boundary_skip_full_vocab_copies(monkeypatch, triton_sampler, budget):
-    # Run the mask in eager so its ops are visible. Before: a float32 masked_fill copy of the logits in the
-    # mask, an extra int32 copy for the Triton tie cumsum and an int32 equality copy for the boundary argmax
-    # (4 and 7 copies; now 2 and 4).
+    # Eager so the mask's ops are visible. Budget: boundary min's masked copy, plus Triton's row-min copy and tie rank.
     monkeypatch.setattr(rr, "_truncated_support_mask", rr._truncated_support_mask_impl)
     z = _logits(3)
     index = torch.randint(0, VOCAB, (ROWS,), generator = torch.Generator().manual_seed(2))
     mode = _FullVocab4Byte()
     with mode:
         rr._truncated_support_keep(z, index, 64, 1.0, 0.0, triton_sampler)
-    # Left: isfinite and the boundary min's masked copy, plus the Triton row minimum and tie rank.
     assert mode.count <= budget, mode.count
 
 
@@ -118,5 +110,5 @@ def test_kept_set_forward_peak_cuda():
     rr._kept_set_chunk_forward(z, index, (64, 1.0, 0.0, True, None))
     torch.cuda.synchronize()
     per_logit = (torch.cuda.max_memory_allocated() - start) / z.numel()
-    # T4: 11.0 bytes per logit before (logsumexp's float32 temporary beside the shifted copy), 7.0 now.
+    # T4 measured ~7 bytes per logit now, ~11 before; the bound sits between.
     assert per_logit < 9.0, per_logit
