@@ -13788,8 +13788,9 @@ def _build_exact_verify_class(base, name, *cache_key):
             start = 0 if cache.index_keys is None else cache.index_keys.shape[1]
             if sparse:
                 first = mx.full((1, 1), cache.offset, mx.int32) if position_ids is None else position_ids[..., :1]
-                _VERIFY_STATE.tree_selection = _qsa_tree_select(
-                    indexer, self._linear(indexer.index_qk_proj, x), cache, first + tree.depth, tree)
+                selection = _qsa_tree_select(indexer, self._linear(indexer.index_qk_proj, x), cache, first + tree.depth, tree)
+                selection.split = _QSA_TREE_SPLIT.get((_qsa_tree_geometry(attention, cache.keys.dtype), length), False)
+                _VERIFY_STATE.tree_selection = selection
                 try:
                     output = self._attention(attention, x, None, cache, position_ids, None)
                 finally:
@@ -16955,6 +16956,7 @@ def _qsa_tree_kernel(source):
 
 _QSA_KERNELS = "mlx_vlm.models.qwen4_exp.qsa_kernel"
 _QSA_TREE_VERDICTS = {}   # (geometry, rows, kernel picks) -> whether sparse tree rows select and attend as their paths' chains
+_QSA_TREE_SPLIT = {}   # (geometry, rows) -> whether they attend on `attention.split_attention`
 
 
 @functools.cache
@@ -17041,10 +17043,14 @@ def _qsa_tree_select(indexer, qk, cache, positions, tree, kernel = None):
 
 
 def _qsa_tree_attention(queries, keys, values, scale, selection):
-    """Each tree row's indexed QSA attention, as its path's chain row attends with the same picks."""
+    """Each tree row's indexed QSA attention, as its path's chain row attends with the same picks: bit for bit on mlx-vlm's
+    kernel, or to rounding on the split kernel where admitted."""
     kernels, ratio = sys.modules[_QSA_KERNELS], selection.block_size
     batch, heads, rows, dim = queries.shape
     topk = selection.selected_blocks.shape[-1]
+    if getattr(selection, "split", False):
+        return attention.split_attention(queries, keys, values, selection.selected_blocks, selection.query_ends, scale,
+                                         selection.rows, selection.past)
     return _qsa_tree_kernel(kernels._QSA_SPARSE_ATTENTION_SOURCE)(
         inputs = [mx.contiguous(queries), keys, values, mx.contiguous(mx.sort(selection.selected_blocks, axis = -1)),
                   mx.contiguous(selection.query_ends.astype(mx.int32)),
@@ -17059,7 +17065,9 @@ def _qsa_tree_attention(queries, keys, values, scale, selection):
 def _qsa_tree_checked(attention, dtype, rows, routes):
     # A forked tree on synthetic keys past the sparse start, its prefix ending inside a block so path blocks mix both:
     # each row's picks on each pick route, and its output, must be its path's chain row's, bit for bit, through mlx-vlm's
-    # own select and kernel (not the routes, whose first-use verdicts belong to live inputs).
+    # own select and kernel (not the routes, whose first-use verdicts belong to live inputs). The split kernel's rows must
+    # be its own rows on their paths laid out as chains, bit for bit, and fp32 attention's to rounding.
+    from .attention import _fp32_prefill, rounding_close, split_attention, split_attention_supported
     indexer, language, kernels = attention.indexer, sys.modules[_QSA_LANGUAGE], sys.modules[_QSA_KERNELS]
     select, attend = (_exact_route_native(f) or f for f in (type(indexer).select_from_projected, kernels.qsa_sparse_attention))
     ratio, topk, width = indexer.compress_ratio, indexer.block_topk, indexer.head_dim
@@ -17070,7 +17078,7 @@ def _qsa_tree_checked(attention, dtype, rows, routes):
     tree = TreeBlock(mx.array(depths, mx.int32), mx.array([p + [0] * (rows - len(p)) for p in paths], mx.int32), zeros, zeros)
     rng, key = np.random.default_rng(rows), mx.random.key(rows)
     same = lambda x, y: x.shape == y.shape and mx.array_equal(x.view(mx.uint16), y.view(mx.uint16)).item()
-    start, passed = (topk + 1) * ratio, dict.fromkeys(routes, True)
+    start, passed, native, split_ok = (topk + 1) * ratio, dict.fromkeys(routes, True), True, None
     # Just past the start a missing path block changes the picks; at twice it about half the blocks lose.
     for past in (start + 2, 2 * start + 1):
         key, *parts = mx.random.split(key, 5)
@@ -17091,7 +17099,8 @@ def _qsa_tree_checked(attention, dtype, rows, routes):
                 _unless_failed_buffer(error)
                 passed[route] = False
         heads, kv, dim = attention.num_attention_heads, attention.num_key_value_heads, attention.head_dim
-        queries = mx.random.normal((1, heads, rows, dim), key = parts[2]).astype(dtype)
+        # The second prefix's scores are peaked, so few keys carry each row.
+        queries = mx.random.normal((1, heads, rows, dim), key = parts[2]).astype(dtype) * (1 if past == start + 2 else 8)
         held = mx.random.normal((2, 1, kv, past + rows + ratio, dim), key = parts[3]).astype(dtype)
         keys, values = held[0, :, :, : past + rows], held[1, :, :, : past + rows]   # strided, as a cache's buffer
         # Every block a row's path completes, and prefix blocks to fill the budget.
@@ -17099,17 +17108,26 @@ def _qsa_tree_checked(attention, dtype, rows, routes):
         picks = np.stack([np.sort(np.concatenate([rng.choice(past // ratio, topk - (n - past // ratio), replace = False),
                                                   np.arange(past // ratio, n)])) for n in complete]).astype(np.int32)
         ends = (past + depths + 1)[None].astype(np.int32)
-        out = _qsa_tree_attention(queries, keys, values, attention.scale, SimpleNamespace(
-            selected_blocks = mx.array(picks[None]), query_ends = mx.array(ends), rows = tree.path,
-            past = mx.array([past], mx.int32), block_size = ratio))
+        selection = SimpleNamespace(selected_blocks = mx.array(picks[None]), query_ends = mx.array(ends), rows = tree.path,
+                                    past = mx.array([past], mx.int32), block_size = ratio)
+        out, chains = _qsa_tree_attention(queries, keys, values, attention.scale, selection), []
         for row, path in enumerate(paths):
             chain = [mx.concatenate([x[:, :, :past], mx.take(x, past + mx.array(path), axis = 2)], axis = 2) for x in (keys, values)]
-            reference = attend(
-                queries[:, :, path], *chain, mx.array(picks[path][None]), mx.array(ends[:, path]), scale = attention.scale,
-                block_size = ratio, allow_sparse_decode = True)
-            if not same(reference[:, :, -1], out[:, :, row]):
-                return dict.fromkeys(routes, False)
-    return passed
+            chains.append((queries[:, :, path], *chain, mx.array(picks[path][None]), mx.array(ends[:, path])))
+            reference = attend(*chains[-1], scale = attention.scale, block_size = ratio, allow_sparse_decode = True)
+            native = native and same(reference[:, :, -1], out[:, :, row])
+        split_ok = split_ok is not False and split_attention_supported(queries, keys, values, ratio)
+        if split_ok:
+            selection.split = True
+            try:
+                fast = _qsa_tree_attention(queries, keys, values, attention.scale, selection)
+                split_ok = all(same(split_attention(*inputs, attention.scale)[:, :, -1], fast[:, :, row])
+                               and rounding_close(fast[:, :, row], _fp32_prefill(*inputs, attention.scale)[:, :, -1])
+                               for row, inputs in enumerate(chains))
+            except (RuntimeError, ValueError) as error:   # a failing split kernel refuses that kernel only
+                _unless_failed_buffer(error)
+                split_ok = False
+    return passed, native, split_ok
 
 
 def _qsa_tree_admit(language_model, cache, rows):
@@ -17125,7 +17143,10 @@ def _qsa_tree_admit(language_model, cache, rows):
             continue
         _staged_ready()
         try:
-            verdicts = {route: _settled(verdict) for route, verdict in _qsa_tree_checked(attention, entry.keys.dtype, rows, routes).items()}
+            picks, native, split = _qsa_tree_checked(attention, entry.keys.dtype, rows, routes)
+            # Settled once, so a route admitted on the split kernel never serves on a native kernel that failed.
+            split = _QSA_TREE_SPLIT.setdefault((geometry, rows), _settled(split))
+            verdicts = {route: _settled(verdict and (native or split)) for route, verdict in picks.items()}
         except (RuntimeError, ValueError) as error:
             _unless_failed_buffer(error)
             verdicts = dict.fromkeys(routes, False)

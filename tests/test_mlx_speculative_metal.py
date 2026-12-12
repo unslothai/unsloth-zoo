@@ -3281,6 +3281,8 @@ def test_qwen4_tree_rows_verify_and_commit_as_their_paths_chains(qwen4, monkeypa
     monkeypatch.setattr(lm, "_position_ids", None, raising = False)
     sparse = Mock(wraps = inference._qsa_tree_attention)
     monkeypatch.setattr(inference, "_qsa_tree_attention", sparse)
+    split = Mock(wraps = inference.attention.split_attention)
+    monkeypatch.setattr(inference.attention, "split_attention", split)
     cache = make_prompt_cache(lm)
     lm(mx.array([stream[:prompt]]), cache = cache)
     monkeypatch.setattr(lm, "_rope_deltas", mx.array([[delta]]))   # as an image prompt's row sets it each round
@@ -3306,11 +3308,11 @@ def test_qwen4_tree_rows_verify_and_commit_as_their_paths_chains(qwen4, monkeypa
             (block, paths), tokens = _tree_block(parents), [*ids[1][:width]]
             tokens[1] = 1   # an end of sequence on the spine, in a branch row's neighbours but not its history
             built.clear()
-            called = sparse.call_count
+            called, split_called = sparse.call_count, split.call_count
             with monkeypatch.context() as patch:
                 patch.setattr(inference, "_verify_gdn_tree_kernel", spy)
                 logits, transaction = _qwen4_verified(lm, _clone(cache), tokens, block)
-            assert built and all(built) and (sparse.call_count > called) == (prompt > 2048), width
+            assert built and all(built) and (sparse.call_count > called) == (split.call_count > split_called) == (prompt > 2048), width
             transaction.abort()
             assert inference._PLE_HASH_VERDICTS[next(key for key in inference._PLE_HASH_VERDICTS if key[0] == (width, 1))], width
             kept = paths[-1]
@@ -3318,12 +3320,14 @@ def test_qwen4_tree_rows_verify_and_commit_as_their_paths_chains(qwen4, monkeypa
             transaction.abort()
             assert _bits(siblings[mx.array(kept)], logits[mx.array(kept)]), width
             chained = _tree_block([-1, *range(width - 1)])[0]
-            # Off the path-sum kernel, a chain-shaped tree verifies as the chain; its probe checks that kernel against FP32.
+            # Off the path-sum kernel, a chain-shaped tree verifies as the chain (past the sparse start, to the split
+            # attention's rounding); its probe checks that kernel against FP32.
             with monkeypatch.context() as patch:
                 patch.setattr(inference, "_tree_pathsum_ready", lambda: False)
                 scanned, transaction = _qwen4_verified(lm, _clone(cache), tokens, chained)
                 transaction.abort()
-            assert _bits(scanned, _qwen4_verified(lm, _clone(cache), tokens)[0]), width
+            alike = _bits if prompt < 2048 else lambda x, y: mx.allclose(x, y, atol = 0.01).item()
+            assert alike(scanned, _qwen4_verified(lm, _clone(cache), tokens)[0]), width
             for row, path in enumerate(paths):
                 # A row matches its path's row in a chain-shaped tree: bit for bit at the same block row, else to the attention chunks' rounding.
                 chain, transaction = _qwen4_verified(lm, _clone(cache), [tokens[i] for i in path] + ids[0][: width - len(path)], chained)
@@ -3529,6 +3533,42 @@ def test_a_qwen4_tree_reaching_the_indexers_sparse_start_verifies_as_a_chain(qwe
                 patch.setattr(attention, "select_blocks", Mock(side_effect = ValueError("unsupported")))
                 inference._qsa_tree_admit(lm, cache, 8)
                 assert {key[2]: verdict for key, verdict in inference._QSA_TREE_VERDICTS.items()} == {False: True, True: False}
+        # The split kernel is admitted on its own checks; off fp32 by more than rounding, a tree row one bit off its row
+        # as a chain, or failing, it is refused and trees keep mlx-vlm's kernel.
+        assert inference._QSA_TREE_SPLIT and all(inference._QSA_TREE_SPLIT.values())
+        split = attention.split_attention
+
+        def nudged(*args):
+            out = split(*args)
+            if len(args) < 8:   # a path laid out as a chain
+                return out
+            bits = out.view(mx.uint16).reshape(-1)
+            return mx.concatenate([bits[:1] + 1, bits[1:]]).reshape(out.shape).view(out.dtype)
+
+        def failing(*args):
+            raise RuntimeError("Unable to build metal library from source")
+        with monkeypatch.context() as patch:   # admitted on the split kernel alone when mlx-vlm's kernel is off its chains
+            native = inference._qsa_tree_attention
+            patch.setattr(inference, "_QSA_TREE_VERDICTS", {})
+            patch.setattr(inference, "_QSA_TREE_SPLIT", {})
+            patch.setattr(inference, "_qsa_tree_attention", lambda *args: native(*args) * (1 if getattr(args[-1], "split", False) else 1.1))
+            inference._qsa_tree_admit(lm, cache, 8)
+            assert all(inference._QSA_TREE_VERDICTS.values()) and all(inference._QSA_TREE_SPLIT.values())
+            patch.setattr(inference, "_QSA_TREE_VERDICTS", {})
+            patch.setattr(attention, "split_attention", failing)
+            inference._qsa_tree_admit(lm, cache, 8)   # a recheck keeps the settled split verdict, and its trees
+            assert all(inference._QSA_TREE_VERDICTS.values()) and all(inference._QSA_TREE_SPLIT.values())
+        for broken in (lambda *args: split(*args) * 1.1, nudged, failing):
+            with monkeypatch.context() as patch:
+                patch.setattr(attention, "split_attention", spy := Mock(side_effect = broken))
+                patch.setattr(inference, "_QSA_TREE_VERDICTS", {})
+                patch.setattr(inference, "_QSA_TREE_SPLIT", {})
+                inference._qsa_tree_admit(lm, cache, 8)
+                assert all(inference._QSA_TREE_VERDICTS.values()) and inference._QSA_TREE_SPLIT and not any(inference._QSA_TREE_SPLIT.values())
+                if not exact:
+                    spy.reset_mock()
+                    _qwen4_verified(lm, _clone(cache), [first, *ids[1][:7]], _tree_block(QWEN4_TREES[8])[0])[1].abort()
+                    assert not spy.called
         for route in inference._qsa_tree_pick_routes():
             monkeypatch.setattr(inference, "_qsa_tree_kernel_picks", lambda indexer: route)
             for served, refused in itertools.product((route, not route), (5, 8)):

@@ -1016,6 +1016,239 @@ def simd_prefill_attention(queries, keys, values, block_indices, query_ends, sca
     )[0]
 
 
+# Indexed QSA attention for the few rows of a verify block, split over the picks so a short block fills the GPU: one
+# simdgroup per (SPLIT_BLOCKS picks, row, KV head) scores the KV head's query heads as one 8x8 fragment, fp32 online
+# softmax; a second pass merges the splits in order, so a row's bits depend only on its query, picks and keys.
+_SPLIT_SOURCE = """
+    constexpr int D = D_SIZE;
+    constexpr int BK = 32;
+    constexpr int DC = 32;
+    const ushort lane = thread_index_in_simdgroup;
+    const int split = threadgroup_position_in_grid.x;
+    const int r = threadgroup_position_in_grid.y;
+    const int kvh = threadgroup_position_in_grid.z;
+    const int L = queries_shape[2];
+    const int H = queries_shape[1];
+    const int past = tree_past[0];
+    const int kL = keys_shape[2];
+    const float scale2 = scale[0] * 1.44269504089f;
+    threadgroup T qs[8 * DC];
+    threadgroup T ts[BK * DC];
+    threadgroup int rows[BK];
+
+    // MLX's 8x8 fragment layout (steel/attn/mma.h): this lane holds row fm, columns fn and fn + 1.
+    const short qid = lane >> 2;
+    const short fm = (qid & 4) + ((lane >> 1) & 3);
+    const short fn = (qid & 2) * 2 + (lane & 1) * 2;
+
+    const int qe = query_ends[r];
+    const int complete = qe >> 2;
+    const int ntail = qe - (complete << 2);
+    auto blk = sel + size_t(r) * TOPK;
+    const int A = tree_rows_shape[1];
+    auto path = tree_rows + size_t(r) * A;
+    const int u0 = split * SPLIT_BLOCKS;
+    const int NK = 4 * (min(u0 + SPLIT_BLOCKS, TOPK + 1) - u0);   // the picks, then the partial tail as one more block
+    const device T* qh = queries + (size_t(kvh * GQA) * L + r) * D;
+    const device T* kh = keys + kvh * keys_strides[1];
+    const device T* vh = values + kvh * values_strides[1];
+    const int ks = keys_strides[2], kd = keys_strides[3], vs = values_strides[2], vd = values_strides[3];
+    // Vector loads need every row aligned, which a sliced view's offset or row stride can break.
+    const bool qvec = (reinterpret_cast<ulong>(qh) & (alignof(vec<T, 8>) - 1)) == 0;
+    const bool kvec = kd == 1 && ks % 8 == 0 && (reinterpret_cast<ulong>(kh) & (alignof(vec<T, 8>) - 1)) == 0;
+    const bool vvec = vd == 1 && vs % 8 == 0 && (reinterpret_cast<ulong>(vh) & (alignof(vec<T, 8>) - 1)) == 0;
+
+    simdgroup_matrix<float, 8, 8> o[D / 8];
+    UNROLL for (short d = 0; d < D / 8; d++) o[d] = simdgroup_matrix<float, 8, 8>(0);
+    float m = -INFINITY;
+    float l = 0.0f;
+
+    for (int t0 = 0; t0 < NK; t0 += BK) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      {
+        const int slot = t0 + lane, u = u0 + (slot >> 2), j = slot & 3;
+        int pos = -1;
+        if (slot < NK) {
+          if (u < TOPK) {
+            const int b = blk[u];
+            if (b >= 0 && b < complete) pos = 4 * b + j;
+          } else if (j < ntail) {
+            pos = 4 * complete + j;
+          }
+        }
+        if (pos >= past) pos = pos - past < A ? past + path[pos - past] : -1;
+        rows[lane] = pos < kL ? pos : -1;
+      }
+
+      simdgroup_matrix<float, 8, 8> sc[BK / 8];
+      UNROLL for (short j = 0; j < BK / 8; j++) sc[j] = simdgroup_matrix<float, 8, 8>(0);
+      for (short c = 0; c < D; c += DC) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        UNROLL for (int i = lane; i < BK * DC / 8; i += 32) {
+          const int rr = i / (DC / 8), cc = (i % (DC / 8)) * 8;
+          const device T* src = kh + size_t(max(rows[rr], 0)) * ks + size_t(c + cc) * kd;
+          vec<T, 8> x;
+          if (kvec) {
+            x = *(const device vec<T, 8>*)src;
+          } else {
+            UNROLL for (short e = 0; e < 8; e++) x[e] = src[e * kd];
+          }
+          *(threadgroup vec<T, 8>*)(ts + rr * DC + cc) = x;
+        }
+        {
+          const int rr = lane / (DC / 8), cc = (lane % (DC / 8)) * 8;
+          vec<T, 8> x(0);
+          if (rr < GQA) {
+            const device T* src = qh + size_t(rr) * L * D + c + cc;
+            if (qvec) {
+              x = *(const device vec<T, 8>*)src;
+            } else {
+              UNROLL for (short e = 0; e < 8; e++) x[e] = src[e];
+            }
+          }
+          *(threadgroup vec<T, 8>*)(qs + rr * DC + cc) = x;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        UNROLL for (short kk = 0; kk < DC; kk += 8) {
+          simdgroup_matrix<float, 8, 8> a;
+          a.thread_elements()[0] = float(qs[fm * DC + kk + fn]);
+          a.thread_elements()[1] = float(qs[fm * DC + kk + fn + 1]);
+          UNROLL for (short j = 0; j < BK / 8; j++) {
+            simdgroup_matrix<float, 8, 8> b;  // b[r][n] = K[key 8j + n][dim kk + r]
+            b.thread_elements()[0] = float(ts[(8 * j + fn) * DC + kk + fm]);
+            b.thread_elements()[1] = float(ts[(8 * j + fn + 1) * DC + kk + fm]);
+            simdgroup_multiply_accumulate(sc[j], a, b, sc[j]);
+          }
+        }
+      }
+
+      float smax = -INFINITY;
+      UNROLL for (short j = 0; j < BK / 8; j++) {
+        UNROLL for (short e = 0; e < 2; e++) {
+          const float x = rows[8 * j + fn + e] >= 0 ? sc[j].thread_elements()[e] * scale2 : -INFINITY;
+          sc[j].thread_elements()[e] = x;
+          smax = metal::max(smax, x);
+        }
+      }
+      const float mnew = metal::max(m, row_max(smax));
+      const float mref = mnew == -INFINITY ? 0.0f : mnew;
+      const float factor = fast::exp2(m - mref);
+      m = mnew;
+      float psum = 0.0f;
+      UNROLL for (short j = 0; j < BK / 8; j++) {
+        UNROLL for (short e = 0; e < 2; e++) {
+          const float p = fast::exp2(sc[j].thread_elements()[e] - mref);
+          sc[j].thread_elements()[e] = p;
+          psum += p;
+        }
+      }
+      l = l * factor + row_sum(psum);
+      UNROLL for (short d = 0; d < D / 8; d++) {
+        o[d].thread_elements()[0] *= factor;
+        o[d].thread_elements()[1] *= factor;
+      }
+
+      UNROLL for (short c = 0; c < D; c += DC) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        UNROLL for (int i = lane; i < BK * DC / 8; i += 32) {
+          const int rr = i / (DC / 8), cc = (i % (DC / 8)) * 8;
+          const device T* src = vh + size_t(max(rows[rr], 0)) * vs + size_t(c + cc) * vd;
+          vec<T, 8> x;
+          if (vvec) {
+            x = *(const device vec<T, 8>*)src;
+          } else {
+            UNROLL for (short e = 0; e < 8; e++) x[e] = src[e * vd];
+          }
+          *(threadgroup vec<T, 8>*)(ts + rr * DC + cc) = x;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        UNROLL for (short dd = 0; dd < DC; dd += 8) {
+          UNROLL for (short j = 0; j < BK / 8; j++) {
+            simdgroup_matrix<float, 8, 8> b;  // b[r][n] = V[key 8j + r][dim dd + n]
+            b.thread_elements()[0] = float(ts[(8 * j + fm) * DC + dd + fn]);
+            b.thread_elements()[1] = float(ts[(8 * j + fm) * DC + dd + fn + 1]);
+            simdgroup_multiply_accumulate(o[(c + dd) / 8], sc[j], b, o[(c + dd) / 8]);
+          }
+        }
+      }
+    }
+
+    if (fm < GQA) {
+      const size_t at = (size_t(split) * L + r) * H + kvh * GQA + fm;
+      device float* orow = part_o + at * D + fn;
+      UNROLL for (short d = 0; d < D / 8; d++) {
+        orow[8 * d] = o[d].thread_elements()[0];
+        orow[8 * d + 1] = o[d].thread_elements()[1];
+      }
+      if (fn == 0) {
+        part_m[at] = m;
+        part_l[at] = l;
+      }
+    }"""
+
+_SPLIT_MERGE_SOURCE = """
+    const int d = thread_position_in_threadgroup.x;
+    const int at = threadgroup_position_in_grid.y;   // row * heads + head
+    const int splits = part_m_shape[0], L = part_m_shape[1], H = part_m_shape[2];
+    const int stride = L * H;
+    float M = -INFINITY;
+    for (int s = 0; s < splits; s++) M = metal::max(M, part_m[s * stride + at]);
+    const float mref = M == -INFINITY ? 0.0f : M;
+    float den = 0.0f, num = 0.0f;
+    for (int s = 0; s < splits; s++) {
+      const float w = fast::exp2(part_m[s * stride + at] - mref);
+      den += part_l[s * stride + at] * w;
+      num += part_o[size_t(s * stride + at) * D_SIZE + d] * w;
+    }
+    const int r = at / H, head = at - r * H;
+    out[(size_t(head) * L + r) * D_SIZE + d] = static_cast<T>(den == 0.0f ? 0.0f : num / den);"""
+
+SPLIT_BLOCKS = 16  # enough simdgroups to hide latency at 3 to 8 rows, few enough partials to merge
+
+
+@functools.cache
+def _split_kernels():
+    if not mx.metal.is_available():
+        return None
+    return (mx.fast.metal_kernel(
+                name = "unsloth_qsa_split", input_names = ["queries", "keys", "values", "sel", "query_ends", "tree_rows",
+                                                          "tree_past", "scale"],
+                output_names = ["part_o", "part_m", "part_l"], header = _SIMD_PREFILL_HEADER, source = _SPLIT_SOURCE,
+                ensure_row_contiguous = False),
+            mx.fast.metal_kernel(
+                name = "unsloth_qsa_split_merge", input_names = ["part_o", "part_m", "part_l"], output_names = ["out"],
+                source = _SPLIT_MERGE_SOURCE))
+
+
+def split_attention_supported(queries, keys, values, block_size):
+    """Whether `split_attention` covers this indexed QSA call."""
+    B, H, L, D = queries.shape
+    KV = keys.shape[1]
+    return (B == 1 and block_size == 4 and D % 32 == 0 and D <= 256 and H % KV == 0 and H // KV <= 8
+            and values.shape[1] == KV and keys.shape[-1] == values.shape[-1] == D
+            and queries.dtype in (mx.bfloat16, mx.float16) and keys.dtype == values.dtype == queries.dtype)
+
+
+def split_attention(queries, keys, values, block_indices, query_ends, scale, rows = None, past = None):
+    """mlx-vlm's indexed QSA attention (inexact: fp32 sums in another order), for `split_attention_supported` calls. With
+    `rows` and `past` (a draft tree's path table and prefix), a key position p >= past reads past + rows[row, p - past]."""
+    _, H, L, D = queries.shape
+    topk, kv = block_indices.shape[-1], keys.shape[1]
+    splits = -(-(topk + 1) // SPLIT_BLOCKS)
+    if rows is None:
+        rows, past = mx.zeros((L, L), mx.int32), mx.array([keys.shape[2]], mx.int32)
+    first, merge = _split_kernels()
+    o, m, l = first(
+        inputs = [mx.contiguous(queries), keys, values, mx.contiguous(mx.sort(block_indices.astype(mx.int32), axis = -1)),
+                  mx.contiguous(query_ends.astype(mx.int32)), mx.contiguous(rows.astype(mx.int32)), past,
+                  mx.array([scale], dtype = mx.float32)],
+        template = [("T", queries.dtype), ("D_SIZE", D), ("GQA", H // kv), ("TOPK", topk), ("SPLIT_BLOCKS", SPLIT_BLOCKS)],
+        grid = (32 * splits, L, kv), threadgroup = (32, 1, 1),
+        output_shapes = [(splits, L, H, D), (splits, L, H), (splits, L, H)], output_dtypes = [mx.float32] * 3)
+    return merge(inputs = [o, m, l], template = [("T", queries.dtype), ("D_SIZE", D)], grid = (D, L * H, 1),
+                 threadgroup = (D, 1, 1), output_shapes = [queries.shape], output_dtypes = [queries.dtype])[0]
+
+
 def probe_fast_prefill():
     """Check the tensor-unit kernel against fp32 attention."""
     _probe_prefill(fast_prefill_attention)
