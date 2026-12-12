@@ -273,8 +273,11 @@ def _expert_scale_block(weight, scale, M, N, p, q, gate_up_row_floor = False):
         return tag_bm, tag_bn
     if gate_up_row_floor and p == 2 and row_tiles == 1 and M % 2 == 0:
         return M // 2, tag_bn
-    # Vectorized path: the tag still explains the columns, which the merge base read from it.
-    return bm, (tag_bn if gate_up_row_floor else bn)
+    # Vectorized path: rows that fit two concatenated halves of p / 2 tiles each still vouch for the tag, so its
+    # columns stand, as the merge base read them; any other row mismatch marks the tag stale and it is dropped whole.
+    if gate_up_row_floor and M % 2 == 0 and p % 2 == 0 and 2 * _ceil_div(M // 2, tag_bm) == p:
+        return bm, tag_bn
+    return bm, bn
 
 
 # Budget for one chunk's temporaries in the block-scaled vectorized dequant (converted weight + expanded scale).

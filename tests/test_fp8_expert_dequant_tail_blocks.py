@@ -298,3 +298,12 @@ def test_trainable_bank_across_chunks_keeps_one_full_copy(monkeypatch):
     assert out.shape == (16, 1024, 1024)
     # Result + the expanded scales autograd keeps; a second converted bank would add another result_bytes.
     assert torch.cuda.max_memory_allocated() - base < 2.5 * result_bytes
+
+
+def test_a_tag_explaining_only_the_columns_is_discarded_whole():
+    # 127 x 127 on a 64 x 64 grid with a (128, 96) tag: columns fit two tiles, rows fit neither layout; keep the grid.
+    w, s, ref = _case(2, 127, 127, block = (64, 64), tag = False)
+    F._try_attach_block_size(w, [128, 96])
+    F._try_attach_block_size(s, [128, 96])
+    assert F._expert_scale_block(w, s, 127, 127, 2, 2, gate_up_row_floor = True) == (64, 64)
+    assert torch.equal(F._dequantize_full_expert_weights_vectorized(w, s, torch.float32).double(), ref)
