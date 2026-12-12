@@ -258,8 +258,9 @@ def _expert_scale_block(weight, scale, M, N, p, q):
     """Block size of a (E, p, q) scale grid over (E, M, N) weights; p, q > 0."""
     # The grid counts partial tiles, so dividing an extent by it loses the block edges (192 rows in two
     # 128-row blocks infer 96); a declared block size wins only when it explains the grid (a stale tag would
-    # misplace or overflow the scales). transformers' FP8Experts floors fused gate_up scale rows at 2
-    # (`min_sf_out`); its decoder (`_dequantize_fp8_weight`) keeps the declared rows, the extra row is padding.
+    # misplace or overflow the scales). Fused gate_up concatenates independently quantized halves (unsloth's
+    # Mistral converter, transformers' FP8Experts `min_sf_out=2` floor): a one-row-tile tag over a 2-row grid
+    # means one scale row per half.
     bm, bn = _ceil_div(M, p), _ceil_div(N, q)
     block = getattr(weight, "block_size", None) or getattr(scale, "block_size", None)
     if block is None or len(block) != 2:
@@ -268,8 +269,10 @@ def _expert_scale_block(weight, scale, M, N, p, q):
     if tag_bm <= 0 or tag_bn <= 0 or _ceil_div(N, tag_bn) != q:
         return bm, bn
     row_tiles = _ceil_div(M, tag_bm)
-    if row_tiles == p or (p == 2 and row_tiles == 1):
+    if row_tiles == p:
         return tag_bm, tag_bn
+    if p == 2 and row_tiles == 1 and M % 2 == 0:
+        return M // 2, tag_bn
     return bm, bn
 
 
@@ -379,9 +382,6 @@ def _dequantize_full_expert_weights_unsloth(weight, scale, target_dtype):
     if p == 0 or q == 0:
         return None
     bm, bn = _expert_scale_block(weight, scale, M, N, p, q)
-    if _ceil_div(M, bm) != p:
-        # Padded gate_up floor grid: the vectorized path keeps transformers' layout.
-        return None
     if bm != bn or bm & (bm - 1):
         # weight_dequant_block uses one BLOCK_SIZE for both axes, and tl.arange needs a power of two;
         # fall through to caller.
