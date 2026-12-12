@@ -81,8 +81,12 @@ def _shift_window(tensor, start, length, fill):
     return out
 
 
+def _teacher_chunk_rows(w, args):
+    return max(1, min(args.mtp_chunk_size, losses.LOGITS_BUDGET_BYTES // (w.shape[0] * w.element_size())))
+
+
 def mtp_step_losses(head, parts, final_hidden, input_ids, attention_mask, data_labels, args, normalizer = None,
-                    head_hidden = None):
+                    head_hidden = None, teacher_chunks = None):
     """Weighted MTP loss and per-step (loss, n_tokens, n_correct); normalizer = supervised tokens in the accumulated
     batch, so microbatches are weighted by tokens, not means; chain p starts from (final_hidden[p-1], x[p]); step k
     predicts x[p+k+1] with teacher final_hidden[:, p+k]."""
@@ -101,12 +105,17 @@ def mtp_step_losses(head, parts, final_hidden, input_ids, attention_mask, data_l
     if args.mtp_label_source == "teacher":
         # One [rows, V] projection shared by all depths; same logits budget as chunked_lm_loss.
         w = target_lm_head_weight
-        per_row = w.shape[0] * w.element_size()
-        rows = max(1, min(args.mtp_chunk_size, losses.LOGITS_BUDGET_BYTES // per_row))
+        rows = _teacher_chunk_rows(w, args)
         with torch.no_grad():
+            chunks = final_hidden.reshape(-1, final_hidden.shape[-1]).split(rows)
+            live = None
+            if teacher_chunks is not None and teacher_chunks[0] == rows and final_hidden.shape[:2] == data_labels.shape:
+                live = teacher_chunks[1]
+            # Skip only whole chunks so every used argmax sees the same GEMM shape and row order.
             teacher_ids_all = torch.cat([
                 (chunk.to(device = w.device, dtype = w.dtype) @ w.T).argmax(-1)
-                for chunk in final_hidden.reshape(-1, final_hidden.shape[-1]).split(rows)
+                if live is None or live[i] else torch.zeros(chunk.shape[0], dtype = torch.long, device = w.device)
+                for i, chunk in enumerate(chunks)
             ]).view(final_hidden.shape[:2])
             # Rows past the end are zero hidden states (all-zero logits, argmax 0); their labels are -100.
     total = final_hidden.new_zeros((), dtype = torch.float32)
@@ -187,7 +196,19 @@ class UnslothMTPTrainer(Trainer):
         input_ids = inputs["input_ids"]
         attention_mask = inputs.get("attention_mask")
         data_labels = inputs.get("labels", input_ids)
-        if attention_mask is not None and bool((attention_mask[:, 0] == 0).any()):
+        teacher_chunks = None
+        left_pad = (attention_mask[:, 0] == 0).any() if attention_mask is not None else False
+        if (self.args.mtp_label_source == "teacher" and attention_mask is not None
+                and data_labels.shape == input_ids.shape and data_labels.device == attention_mask.device):
+            w = getattr(self.target_parts["lm_head"], "weight", None)
+            if type(w) in (torch.Tensor, torch.nn.Parameter) and data_labels.numel() > (rows := _teacher_chunk_rows(w, self.args)):
+                # At every depth, teacher position j can be used only for supervised label j+1.
+                # Read one flag per chunk together with the existing right-padding check.
+                needed = _shift_window(data_labels != -100, 1, input_ids.shape[1], False).flatten()
+                live = torch.nn.functional.pad(needed, (0, -needed.numel() % rows)).view(-1, rows).any(1)
+                left_pad, *flags = torch.cat([left_pad.view(1), live]).tolist()
+                teacher_chunks = (rows, flags)
+        if left_pad:
             raise ValueError("Unsloth: UnslothMTPTrainer needs right-padded batches (left padding misaligns MTP positions).")
         head_module = getattr(model, "module", model)
         pre_norm = getattr(head_module, "h_source", "final") == "last_layer"
@@ -202,7 +223,7 @@ class UnslothMTPTrainer(Trainer):
             normalizer = torch.as_tensor(num_items_in_batch, device = param.device, dtype = torch.float32).clamp(min = 1)
         loss, stats = mtp_step_losses(
             model, self.target_parts, final_hidden, input_ids, attention_mask, data_labels, self.args,
-            normalizer = normalizer, head_hidden = head_hidden,
+            normalizer = normalizer, head_hidden = head_hidden, teacher_chunks = teacher_chunks,
         )
         if model.training:
             self._mtp_log.append(stats)
