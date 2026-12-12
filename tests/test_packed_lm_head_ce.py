@@ -167,6 +167,66 @@ def test_label_smoothing_scores_the_head_forward():
     torch.testing.assert_close(loss, ref, rtol = 1e-5, atol = 1e-6)
 
 
+def _rows_into_pass(monkeypatch):
+    seen = []
+    impl = packed_head._packed_head_pass_impl
+
+    def spy(head, hidden, *args):
+        seen.append(hidden)
+        return impl(head, hidden, *args)
+
+    monkeypatch.setattr(packed_head, "_packed_head_pass_impl", spy)
+    return seen
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_packed_head_shift_only_rows_are_a_view(monkeypatch, dtype):
+    # One sequence, every label kept: the shift masks only the final row, so no copy of the hidden rows is made.
+    torch.manual_seed(10)
+    V, H = 80, 16
+    table = (torch.randn(V, H) * 0.3).to(dtype)
+    hidden = torch.randn(1, 40, H).to(dtype).requires_grad_()
+    labels = torch.randint(0, V, (1, 40))
+    seen = _rows_into_pass(monkeypatch)
+    loss = unsloth_fused_ce_loss(None, hidden, None, None, labels, lm_head_module = PackedHead(table))
+    loss.backward()
+    assert seen[0].shape[0] == 39 and seen[0].data_ptr() == hidden.data_ptr()
+    # Same rows through the general selection (pre-shifted labels): bitwise the same loss and gradient.
+    shifted = torch.cat((labels[:, 1:], torch.full_like(labels[:, :1], -100)), 1)
+    hidden_sel = hidden.detach().clone().requires_grad_()
+    loss_sel = unsloth_fused_ce_loss(None, hidden_sel, None, None, shifted, lm_head_module = PackedHead(table),
+                                     shift_labels = False)
+    loss_sel.backward()
+    assert seen[1].data_ptr() != hidden_sel.data_ptr()
+    assert torch.equal(loss, loss_sel) and torch.equal(hidden.grad, hidden_sel.grad)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA for a second device")
+def test_packed_head_moves_only_supervised_rows_to_the_head_device(monkeypatch):
+    monkeypatch.setattr(packed_head, "_VOCAB_CHUNK", 512)
+    torch.manual_seed(11)
+    V, H, n = 512, 1024, 8192
+    cuda = torch.device("cuda")
+    table = (torch.randn(V, H, device = cuda) * 0.05).bfloat16()
+    labels = torch.randint(0, V, (1, n))
+    labels[0, torch.randperm(n)[: n * 3 // 4]] = -100
+    hidden = torch.randn(1, n, H).bfloat16().requires_grad_()
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    base = torch.cuda.memory_allocated()
+    loss = unsloth_fused_ce_loss(None, hidden, None, None, labels, lm_head_module = PackedHead(table))
+    torch.cuda.synchronize()
+    peak = torch.cuda.max_memory_allocated() - base
+    loss.backward()
+    # The whole hidden tensor (16 MiB) used to land on the head device before a quarter of it was selected.
+    assert peak < n * H * 2, peak / 2 ** 20
+    hidden_dev = hidden.detach().to(cuda).requires_grad_()
+    loss_dev = unsloth_fused_ce_loss(None, hidden_dev, None, None, labels, lm_head_module = PackedHead(table))
+    loss_dev.backward()
+    assert hidden.grad.device.type == "cpu"
+    assert torch.equal(loss.cpu(), loss_dev.cpu()) and torch.equal(hidden.grad, hidden_dev.grad.cpu())
+
+
 def test_forward_adapter_never_reads_the_packed_weight():
     torch.manual_seed(3)
     table = torch.randn(40, 8)

@@ -225,10 +225,9 @@ def packed_head_ce_loss(head, hidden_states, labels, mask = None, n_items = None
     meta = head.unsloth_weight_meta()
     dtype = meta.dtype
     hidden = hidden_states.reshape(-1, hidden_states.shape[-1])
-    if hidden.device != meta.device and meta.device.type != "meta":
-        hidden = hidden.to(meta.device)
-    targets = _chunked_logprob._ce_targets(labels.to(torch.long), mask, shift_labels, ignore_index, hidden.device)
-    divisor = _chunked_logprob._ce_divisor(n_items, targets, ignore_index, hidden.device)
+    device = hidden.device if meta.device.type == "meta" else meta.device
+    targets = _chunked_logprob._ce_targets(labels.to(torch.long), mask, shift_labels, ignore_index, device)
+    divisor = _chunked_logprob._ce_divisor(n_items, targets, ignore_index, device)
     V = int(head.out_features)
     bad = (targets != ignore_index) & ((targets < 0) | (targets >= V))
     if targets.is_cuda:
@@ -237,7 +236,16 @@ def packed_head_ce_loss(head, hidden_states, labels, mask = None, n_items = None
         raise IndexError(f"Unsloth: cross entropy target {int(targets[bad][0])} is out of bounds for a vocabulary "
                          f"of {V} (ignore_index = {ignore_index}).")
     keep = (targets != ignore_index).nonzero().reshape(-1)
-    rows = hidden.index_select(0, keep).to(dtype)
+    # Select on the device holding hidden_states, then move only the supervised rows (and, in backward, only
+    # their gradient). All rows labelled, or a shift masking just the final row, is a view with no copy.
+    if keep.numel() == hidden.shape[0] == targets.numel():
+        rows = hidden
+    elif shift_labels and hidden.shape[0] == targets.numel() == keep.numel() + 1:
+        # The shift pads the final target, so it is the only unlabelled row.
+        rows = hidden[:-1]
+    else:
+        rows = hidden.index_select(0, keep.to(hidden.device))
+    rows = rows.to(device = device, dtype = dtype)
     targets = targets.index_select(0, keep)
     multiply = float(kwargs.get("logit_scale_multiply", 0.0) or 0.0)
     divide = float(kwargs.get("logit_scale_divide", 0.0) or 0.0)
