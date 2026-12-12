@@ -388,7 +388,9 @@ def get_torch_compile_options(
         # No cuda.* knobs: CUTLASS only (never selected), and deprecated cutlass.* aliases that warn on 2.16.
         # cuda.use_fast_math is left off: it causes incompatible gradient sizes on 2.6 and TypeError: bad operand type for unary -: 'SymbolicCallArg'.
         "combo_kernels"                       : combo_kernels,
-        "benchmark_combo_kernel"              : True,
+        # ROCm: benchmarking each combo group added ~70 s (20%) to a 7900 XTX full finetune's cold first step,
+        # with no steady-step gain; groups are then always combined. CUDA keeps the benchmark.
+        "benchmark_combo_kernel"              : getattr(torch.version, "hip", None) is None,
         "combo_kernel_foreach_dynamic_shapes" : True,
     }
     # Options outrank the global config, so carry the 2.10-2.14 correctness workaround here too.
