@@ -377,21 +377,31 @@ def dsa_select_topk(indexer, hidden_states, q_resid, position_embeddings, attent
     weights = indexer.weights_proj(x).float() * (indexer.n_heads ** -0.5)
     topk = min(indexer.index_topk, k.shape[1])
     attention_mask = _broadcast_mask(attention_mask, batch_size, seq_len, k.shape[1])
-    out = []
-    for start, end in _q_ranges(seq_len, batch_size * indexer.n_heads * k.shape[1]):
-        scores = torch.matmul(q[:, start:end].float(), k_t) * indexer.softmax_scale
-        scores = F.relu(scores)
+    ranges = _q_ranges(seq_len, batch_size * indexer.n_heads * k.shape[1])
+    out = None
+    if len(ranges) > 1:
+        out = torch.empty((batch_size, seq_len, topk), device = q.device, dtype = torch.int32)
+    for start, end in ranges:
+        scores = torch.matmul(q[:, start:end].float(), k_t)
+        if isinstance(indexer.softmax_scale, (float, int)):
+            scores.mul_(indexer.softmax_scale)
+        else:
+            scores = scores * indexer.softmax_scale
+        scores.relu_()
         index_scores = torch.matmul(weights[:, start:end].unsqueeze(-2), scores).squeeze(-2)
         del scores
         mask = attention_mask[:, start:end]
         if mask.dtype == torch.bool:
-            index_scores = index_scores.masked_fill(~mask, float("-inf"))
+            index_scores.masked_fill_(~mask, float("-inf"))
         else:
             index_scores = index_scores + mask
-        out.append(index_scores.topk(topk, dim = -1).indices.to(torch.int32))
-    if len(out) > 1:
-        _count("indexer_chunked", model_type)
-    return torch.cat(out, dim = 1) if len(out) > 1 else out[0]
+        indices = index_scores.topk(topk, dim = -1).indices
+        if out is None:
+            return indices.to(torch.int32)
+        out[:, start:end].copy_(indices)
+        del indices, index_scores
+    _count("indexer_chunked", model_type)
+    return out
 
 
 def dsa_flex_attention(query, key, value, topk_indices, attention_mask, scaling, model_type = "dsa"):
