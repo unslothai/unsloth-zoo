@@ -812,8 +812,7 @@ def _check_tp_outputs_agree(group, outputs):
     import array
     import hashlib
     import torch.distributed as dist
-    # Framed: completions per request and tokens per completion, so a regrouping or an empty request differs too,
-    # plus each completion's index and stop reasons. Token bytes, not their repr, hash several times faster.
+    # Framed per request and per completion, else a regrouping or an empty request hashes the same.
     digest = hashlib.sha256()
     for output in outputs:
         completions = list(getattr(output, "outputs", ()))
@@ -826,7 +825,6 @@ def _check_tp_outputs_agree(group, outputs):
             digest.update(tokens)
             digest.update(repr((getattr(completion, "index", None), getattr(completion, "finish_reason", None),
                                 getattr(completion, "stop_reason", None))).encode())
-    # One fixed size all_gather instead of all_gather_object's size exchange plus payload.
     mine = torch.frombuffer(bytearray(digest.digest()), dtype = torch.uint8)
     gathered = [torch.empty_like(mine) for _ in range(group.world_size)]
     dist.all_gather(gathered, mine, group = group.cpu_group)
