@@ -53,6 +53,8 @@ def triton_route(monkeypatch):
     monkeypatch.setitem(sys.modules, "unsloth", root)
     monkeypatch.setitem(sys.modules, "unsloth.kernels", kernels)
     monkeypatch.setitem(sys.modules, "unsloth.kernels.fp8", fp8)
+    # The stand-in runs on CPU tensors; the real kernel is GPU only, so CPU is admitted for this fixture alone.
+    monkeypatch.setattr(F, "_TRITON_DEQUANT_DEVICES", (*F._TRITON_DEQUANT_DEVICES, "cpu"))
     return calls
 
 
@@ -160,3 +162,148 @@ def test_real_kernel_matches_the_reference(M, N, dtype):
     assert out is not None, "the Triton route declined a declared 128 x 128 grid"
     assert torch.equal(out, ref.to(dtype)), int((out.double() != ref.to(dtype).double()).sum())
     assert torch.equal(F._dequantize_full_expert_weights(w, s, dtype), ref.to(dtype))
+
+
+def test_cpu_weights_never_reach_the_gpu_kernel(monkeypatch):
+    # Triton has no CPU driver: a tagged, aligned CPU stack must take the vectorized path, not launch the kernel.
+    def gpu_only(*args, **kwargs):
+        raise RuntimeError("0 active drivers ([]). There should only be one.")
+
+    fp8 = types.ModuleType("unsloth.kernels.fp8")
+    fp8.weight_dequant_block = gpu_only
+    fp8._fp8_kernel_unsupported = lambda tensor: False
+    kernels = types.ModuleType("unsloth.kernels")
+    kernels.fp8 = fp8
+    root = types.ModuleType("unsloth")
+    root.kernels = kernels
+    monkeypatch.setitem(sys.modules, "unsloth", root)
+    monkeypatch.setitem(sys.modules, "unsloth.kernels", kernels)
+    monkeypatch.setitem(sys.modules, "unsloth.kernels.fp8", fp8)
+    assert "cpu" not in F._TRITON_DEQUANT_DEVICES
+    w, s, ref = _case(2, 256, 192)
+    assert F._dequantize_full_expert_weights_unsloth(w, s, torch.float32) is None
+    out = F._dequantize_full_expert_weights(w, s, torch.float32)
+    assert torch.equal(out.double(), ref)
+
+
+@pytest.mark.parametrize("grid_block, stale_tag", [((64, 64), (128, 128)), ((128, 128), (64, 64))])
+def test_vectorized_path_ignores_a_tag_that_does_not_explain_the_grid(grid_block, stale_tag):
+    # CPU stacks and archs the Triton kernel declines dequantize here; a stale tag must not misplace the scales.
+    w, s, ref = _case(2, 256, 256, block = grid_block, tag = False)
+    F._try_attach_block_size(w, list(stale_tag))
+    F._try_attach_block_size(s, list(stale_tag))
+    out = F._dequantize_full_expert_weights_vectorized(w, s, torch.float32)
+    assert torch.equal(out.double(), ref), int((out.double() != ref).sum())
+
+
+def _floored_gate_up(E, M, N, tag):
+    # Fused gate_up of independently quantized halves (one declared row tile each): one scale row per half.
+    torch.manual_seed(0)
+    w = torch.randint(-4, 5, (E, M, N)).float().to(torch.float8_e4m3fn)
+    q = -(-N // tag[1])
+    s = 2.0 ** (torch.arange(E * 2 * q) % 5 - 2).float().reshape(E, 2, q)
+    ref = w.double() * s.double().repeat_interleave(M // 2, 1).repeat_interleave(tag[1], 2)[:, :, :N]
+    F._try_attach_block_size(w, list(tag))
+    F._try_attach_block_size(s, list(tag))
+    return w, s, ref
+
+
+def test_fused_gate_up_floor_scales_each_half():
+    w, s, ref = _floored_gate_up(2, 128, 192, BLOCK)
+    assert F._expert_scale_block(w, s, 128, 192, 2, 2, gate_up_row_floor = True) == (64, 128)
+    assert F._expert_scale_block(w, s, 128, 192, 2, 2) == (64, 96)  # Triton keeps the merge base's inference
+    assert torch.equal(F._dequantize_full_expert_weights_vectorized(w, s, torch.float32).double(), ref)
+
+
+def test_a_half_stale_tag_is_discarded_whole():
+    # 127 x 128 on a 64 x 64 grid with a (96, 128) tag: rows fit two tiles but columns do not; keep the grid.
+    w, s, ref = _case(2, 127, 128, block = (64, 64), tag = False)
+    F._try_attach_block_size(w, [96, 128])
+    F._try_attach_block_size(s, [96, 128])
+    assert F._expert_scale_block(w, s, 127, 128, 2, 2) == (64, 64)
+    assert torch.equal(F._dequantize_full_expert_weights_vectorized(w, s, torch.float32).double(), ref)
+
+
+def test_fused_gate_up_floor_keeps_the_merge_base_triton_eligibility(triton_route):
+    # (2, 128, 96), tag (128, 64), (2, 2) grid: base inferred (64, 48), not square -> vectorized (scales may train).
+    w, s, ref = _floored_gate_up(2, 128, 96, (128, 64))
+    assert F._dequantize_full_expert_weights_unsloth(w, s, torch.float32) is None
+    assert triton_route == []
+    assert torch.equal(F._dequantize_full_expert_weights(w, s, torch.float32).double(), ref)
+
+
+def test_fused_gate_up_floor_single_column_tile_keeps_the_merge_base_triton_route(triton_route):
+    # unsloth's Mistral converter: (2, 128, 64) bank, (2, 2, 1) grid, (128, 128) tag -> 64 x 64 tiles, one per half.
+    w, s, ref = _floored_gate_up(2, 128, 64, BLOCK)
+    out = F._dequantize_full_expert_weights_unsloth(w, s, torch.float32)
+    assert {b for _, b in triton_route} == {64}
+    assert torch.equal(out.double(), ref)
+    assert torch.equal(F._dequantize_full_expert_weights_vectorized(w, s, torch.float32).double(), ref)
+
+
+def test_trainable_fp8_bank_backward_across_chunks(monkeypatch):
+    # FP8Experts weights are float Parameters (requires_grad): chunk slices must not send FP8 grads back.
+    w, s, ref = _case(4, 256, 256)
+    monkeypatch.setattr(F, "_VECTORIZED_DEQUANT_CHUNK_BYTES", 1)  # one expert per chunk
+    w = torch.nn.Parameter(w)
+    s = torch.nn.Parameter(s)
+    out = F._dequantize_full_expert_weights_vectorized(w, s, torch.bfloat16)
+    out.float().sum().backward()
+    assert s.grad is not None and s.grad.abs().sum() > 0
+
+def test_frozen_bank_decodes_alike_with_and_without_grad_mode():
+    # Reentrant checkpointing: a no_grad forward and the grad-mode replay must decode the same weights.
+    w, s, _ = _case(2, 256, 256)
+    s = torch.nn.Parameter(s * 1.0038)
+    with torch.no_grad():
+        a = F._dequantize_full_expert_weights_vectorized(w, s, torch.bfloat16)
+    b = F._dequantize_full_expert_weights_vectorized(w, s, torch.bfloat16)
+    assert torch.equal(a, b.detach())
+
+
+def test_a_row_mismatch_keeps_the_declared_column_tile():
+    # 4 scale rows over 384 rows cannot be a 128-row grid; the 128-column tag still explains the columns, as the
+    # merge base read them (inferring 96 from the grid moved the column boundary).
+    w = torch.ones(2, 384, 192).to(torch.float8_e4m3fn)
+    s = torch.tensor([1.0, 4.0]).repeat(2, 4, 1)
+    F._try_attach_block_size(w, [128, 128])
+    F._try_attach_block_size(s, [128, 128])
+    out = F._dequantize_full_expert_weights_vectorized(w, s, torch.float32)
+    ref = torch.tensor([1.0, 4.0]).repeat_interleave(128)[:192].expand(2, 384, 192)
+    assert torch.equal(out, ref), int((out != ref).sum())
+
+
+def test_trainable_fp8_bank_weight_grad_across_chunks(monkeypatch):
+    w, s, _ = _case(4, 256, 256)
+    monkeypatch.setattr(F, "_VECTORIZED_DEQUANT_CHUNK_BYTES", 1)
+    w = torch.nn.Parameter(w)
+    out = F._dequantize_full_expert_weights_vectorized(w, torch.nn.Parameter(s.clone()), torch.float32)
+    out.sum().backward()
+    expected = s.repeat_interleave(128, 1).repeat_interleave(128, 2).to(torch.float8_e4m3fn)
+    assert w.grad is not None and torch.equal(w.grad.float(), expected.float())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA for the peak memory check")
+def test_trainable_bank_across_chunks_keeps_one_full_copy(monkeypatch):
+    g = torch.Generator(device = "cpu").manual_seed(0)
+    w = torch.nn.Parameter((torch.randn(16, 1024, 1024, generator = g) * 0.5).to(torch.float8_e4m3fn).cuda())
+    s = (torch.rand(16, 8, 8, generator = g) + 0.5).cuda()
+    monkeypatch.setattr(F, "_VECTORIZED_DEQUANT_CHUNK_BYTES", 4 * 1024 * 1024 * 4)
+    result_bytes = 16 * 1024 * 1024 * 2
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    base = torch.cuda.memory_allocated()
+    out = F._dequantize_full_expert_weights_vectorized(w, s, torch.bfloat16)
+    torch.cuda.synchronize()
+    assert out.shape == (16, 1024, 1024)
+    # Result + the expanded scales autograd keeps; a second converted bank would add another result_bytes.
+    assert torch.cuda.max_memory_allocated() - base < 2.5 * result_bytes
+
+
+def test_a_tag_explaining_only_the_columns_is_discarded_whole():
+    # 127 x 127 on a 64 x 64 grid with a (128, 96) tag: columns fit two tiles, rows fit neither layout; keep the grid.
+    w, s, ref = _case(2, 127, 127, block = (64, 64), tag = False)
+    F._try_attach_block_size(w, [128, 96])
+    F._try_attach_block_size(s, [128, 96])
+    assert F._expert_scale_block(w, s, 127, 127, 2, 2, gate_up_row_floor = True) == (64, 64)
+    assert torch.equal(F._dequantize_full_expert_weights_vectorized(w, s, torch.float32).double(), ref)
