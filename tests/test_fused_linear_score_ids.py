@@ -166,6 +166,28 @@ def test_frozen_head_and_no_grad():
     torch.testing.assert_close(s2, s.detach())
 
 
+@pytest.mark.parametrize("tail", [False, True])
+def test_detached_score_entropy(tail):
+    h, w, b, t, ids, mask, _, _ = _case(91, 7, torch.float32, bias = True)
+    h.requires_grad_()
+    w.requires_grad_()
+    t[2] = -1  # No valid score id or target in this row.
+    kw = dict(score_ids = ids, return_score_tail = tail, bias = b, mask = mask, temperature = 0.8)
+    before = fl.CALLS["score_logprobs"]
+    joined = fl.fused_linear_logprobs(h, w, t, return_score_entropy = True, **kw)
+    assert fl.CALLS["score_logprobs"] == before + 1
+    assert not joined[-1].requires_grad
+    lp = ((h.detach().double() @ w.detach().double().t() + b.double()) / 0.8).log_softmax(-1)
+    active = mask & (((t >= 0) & (t < V)) | ((ids >= 0) & (ids < V)).any(-1))
+    ref = torch.where(active, -(lp.exp() * lp).sum(-1), 0.0)
+    torch.testing.assert_close(joined[-1].double(), ref, rtol = 2e-5, atol = 2e-5)
+    old = fl.fused_linear_logprobs(h, w, t, **kw)
+    torch.testing.assert_close(joined[:-1], old)
+    def grads(values):
+        return torch.autograd.grad(sum(x.sum() for x in values), (h, w))
+    torch.testing.assert_close(grads(joined[:-1]), grads(old))
+
+
 def test_rejects_extras_and_bad_shape():
     h, w, b, t, ids, mask, gw, gt = _case(6, 4, torch.float32)
     with pytest.raises(ValueError):
