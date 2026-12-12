@@ -373,6 +373,11 @@ def _dequantize_full_expert_weights_unsloth(weight, scale, target_dtype):
     if p == 0 or q == 0:
         return None
     bm, bn = _expert_scale_block(weight, scale, M, N, p, q)
+    # A one-tile axis takes any block covering its extent: square it so the single-BLOCK_SIZE kernel still runs.
+    if q == 1 and bm >= N:
+        bn = bm
+    elif p == 1 and bn >= M:
+        bm = bn
     if bm != bn or bm & (bm - 1):
         # weight_dequant_block uses one BLOCK_SIZE for both axes, and tl.arange needs a power of two;
         # fall through to caller.
