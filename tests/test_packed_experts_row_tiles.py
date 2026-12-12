@@ -14,7 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Row-tiled NVFP4 / MXFP4 expert packing must give the same bytes as the one-pass conversion it replaced."""
 import pytest
 import torch
 
@@ -22,7 +21,6 @@ import unsloth_zoo.packed_experts as pe
 
 
 def _ref_nvfp4(rows, chunk_experts, method):
-    # The previous one-pass body.
     method = pe.nvfp4_weight_quant_method(method)
     top = pe._E4M3_MAX_4OVER6 if method == "4over6" else pe._E4M3_MAX
     E, N, K = rows.shape
@@ -60,17 +58,16 @@ def _ref_mxfp4(rows, chunk_experts, method):
 def _stack(dtype, transposed, E = 5, N = 13, K = 64, seed = 0):
     g = torch.Generator().manual_seed(seed)
     w = torch.randn(E, N, K, generator = g) * torch.logspace(-3, 2, K)[None, None, :]
-    w[1].zero_()                      # zero expert
-    w[2, 3, :32] = 0                  # zero blocks inside a live expert
-    w[-1, -1, -1] = -1024.0           # largest value in the last row of the last expert
-    w[3] *= 1e-30                     # tiny amax, global scale clamp
+    w[1].zero_()
+    w[2, 3, :32] = 0
+    w[-1, -1, -1] = -1024.0
+    w[3] *= 1e-30
     w = w.to(dtype)
     if transposed:
         w = w.transpose(1, 2).contiguous().transpose(1, 2)   # same values, (E, N, K) view of an (E, K, N) stack
     return w
 
 
-# budgets: one row per tile (minimum), a few rows, uneven tiles, and the default (one pass)
 BUDGETS = [1, 2 * 64 * 3, 2 * 64 * 5, None]
 
 
@@ -82,7 +79,7 @@ def test_nvfp4_row_tiles_bitwise(monkeypatch, method, dtype, transposed, budget)
     if budget is not None:
         monkeypatch.setattr(pe, "_EXPERT_TILE_ELEMS", budget)
     x = _stack(dtype, transposed)
-    codes, scales, glob = _ref_nvfp4(x, 2, method)    # E = 5, chunk 2: ragged last batch
+    codes, scales, glob = _ref_nvfp4(x, 2, method)
     out = pe.quantize_experts_nvfp4(x, dtype, transposed = transposed, chunk_experts = 2, method = method)
     assert torch.equal(out.data, codes)
     assert torch.equal(out.packed_scales.view(torch.uint8), scales.view(torch.uint8))

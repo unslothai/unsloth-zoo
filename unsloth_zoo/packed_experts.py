@@ -73,7 +73,6 @@ _EXPERT_TILE_ELEMS = 1 << 25
 
 
 def _expert_row_step(experts, K):
-    """Rows per tile so an (experts, rows, K) FP32 slice stays within _EXPERT_TILE_ELEMS, at least one row."""
     return max(1, _EXPERT_TILE_ELEMS // max(1, experts * K))
 
 
@@ -1411,7 +1410,6 @@ def quantize_experts_mxfp4(rows, dtype = torch.bfloat16, transposed = False, chu
     for e0 in range(0, E, chunk_experts):
         e1 = min(E, e0 + chunk_experts)
         step = _expert_row_step(e1 - e0, K)
-        # Every 32-value block is self-contained, so row tiles give the same codes and exponents.
         for r0 in range(0, N, step):
             r1 = min(N, r0 + step)
             w = rows[e0:e1, r0:r1].to(torch.float32).view(e1 - e0, r1 - r0, G, MX_GROUP)
