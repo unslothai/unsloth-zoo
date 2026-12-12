@@ -2213,7 +2213,7 @@ def _score_tail(hidden, weight, bias, ids, inset, inv_t, scale, cap, compute_dty
     V = weight.shape[0]
     out = torch.zeros(N, device = weight.device, dtype = _stat_dtype(compute_dtype))
     w = weight.to(compute_dtype).t()
-    # 16 B per element: headroom over the in place fp32 tile and the logsumexp temporaries.
+    # 16 B/element: headroom for the in-place fp32 tile and logsumexp temporaries.
     step = max(1, min(N, (1 << 26) // max(V, 1), _budget_bytes(weight.device) // (16 * max(V, 1))))
     if rows != 0:
         step = max(1, min(step, abs(rows)))
@@ -2223,7 +2223,7 @@ def _score_tail(hidden, weight, bias, ids, inset, inv_t, scale, cap, compute_dty
             x = _mm_fp32(hidden[a:b].to(compute_dtype), w)
             if half_logits:
                 x = x.to(compute_dtype).to(out.dtype)
-            # The projection is private to this forward. No transform derivative is consumed.
+            # Safe to mutate: x is private here and no transform derivative consumes it.
             if bias is not None:
                 x.add_(bias.to(x.dtype))
             if scale != 1.0:

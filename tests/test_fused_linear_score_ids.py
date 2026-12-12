@@ -450,7 +450,6 @@ def _score_tail_reference(hidden, weight, bias, ids, inset, inv_t, scale, cap, c
                                                   (True, 1.0, 0.5, 1.0)])
 @pytest.mark.parametrize("rows", [0, 3])
 def test_score_tail_in_place_transform_matches_out_of_place(dtype, half_logits, bias, scale, cap, T, rows):
-    # The tail pass transforms each projection tile in place; it must equal the out-of-place transform bitwise.
     g = torch.Generator().manual_seed(3)
     h = (torch.randn(9, H, generator = g) * 2).to(dtype)
     w = torch.randn(V, H, generator = g).to(dtype)
