@@ -184,3 +184,13 @@ def test_cpu_weights_never_reach_the_gpu_kernel(monkeypatch):
     assert F._dequantize_full_expert_weights_unsloth(w, s, torch.float32) is None
     out = F._dequantize_full_expert_weights(w, s, torch.float32)
     assert torch.equal(out.double(), ref)
+
+
+@pytest.mark.parametrize("grid_block, stale_tag", [((64, 64), (128, 128)), ((128, 128), (64, 64))])
+def test_vectorized_path_ignores_a_tag_that_does_not_explain_the_grid(grid_block, stale_tag):
+    # CPU stacks and archs the Triton kernel declines dequantize here; a stale tag must not misplace the scales.
+    w, s, ref = _case(2, 256, 256, block = grid_block, tag = False)
+    F._try_attach_block_size(w, list(stale_tag))
+    F._try_attach_block_size(s, list(stale_tag))
+    out = F._dequantize_full_expert_weights_vectorized(w, s, torch.float32)
+    assert torch.equal(out.double(), ref), int((out.double() != ref).sum())

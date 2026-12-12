@@ -254,6 +254,19 @@ def _dequantize_expert_slice(
     return expert_weight.to(target_dtype)
 
 
+def _expert_scale_block(weight, scale, M, N, p, q):
+    """Block size of a (E, p, q) scale grid over (E, M, N) weights; p, q > 0."""
+    # The grid counts partial tiles, so dividing an extent by it loses the block edges (192 rows in two
+    # 128-row blocks infer 96); a declared block size wins only when it explains the grid (a stale tag would
+    # misplace or overflow the scales).
+    block = getattr(weight, "block_size", None) or getattr(scale, "block_size", None)
+    if block is not None and len(block) == 2:
+        tag_bm, tag_bn = int(block[0]), int(block[1])
+        if tag_bm > 0 and tag_bn > 0 and _ceil_div(M, tag_bm) == p and _ceil_div(N, tag_bn) == q:
+            return tag_bm, tag_bn
+    return _ceil_div(M, p), _ceil_div(N, q)
+
+
 # Budget for one chunk's temporaries in the block-scaled vectorized dequant (converted weight + expanded scale).
 _VECTORIZED_DEQUANT_CHUNK_BYTES = 256 * 1024 * 1024
 
@@ -275,16 +288,13 @@ def _dequantize_full_expert_weights_vectorized(weight: torch.Tensor, quant_state
 
     # 3D block scales: (E, ceil(M/bm), ceil(N/bn))
     if s.ndim == 3 and s.shape[0] == E:
-        block_size = getattr(weight, "block_size", None) or getattr(s, "block_size", None)
         p, q = s.shape[1], s.shape[2]
         if p == 1 and q == 1:
             # One scale per expert already broadcasts over (E, M, N).
             return weight.to(target_dtype).mul_(s.to(scale_dtype))
-        if block_size is not None and len(block_size) == 2:
-            bm, bn = block_size
-        else:
-            bm = _ceil_div(M, p)
-            bn = _ceil_div(N, q)
+        if p == 0 or q == 0:
+            return None
+        bm, bn = _expert_scale_block(weight, s, M, N, p, q)
         # Chunk over experts: whole-stack expansion peaked at 3x the dequantized size.
         out = torch.empty((E, M, N), dtype=target_dtype, device=weight.device)
         # A chunk holds the converted weight and the expanded scale (FP32 when the target is FP16).
@@ -358,15 +368,7 @@ def _dequantize_full_expert_weights_unsloth(weight, scale, target_dtype):
     p, q = scale.shape[1], scale.shape[2]
     if p == 0 or q == 0:
         return None
-    bm = _ceil_div(M, p)
-    bn = _ceil_div(N, q)
-    # The grid counts partial tiles, so dividing an extent by it loses the block edges (192 rows in two
-    # 128-row blocks infer 96); a declared block size that explains the grid wins.
-    block = getattr(weight, "block_size", None) or getattr(scale, "block_size", None)
-    if block is not None and len(block) == 2:
-        tag_bm, tag_bn = int(block[0]), int(block[1])
-        if tag_bm > 0 and tag_bn > 0 and _ceil_div(M, tag_bm) == p and _ceil_div(N, tag_bn) == q:
-            bm, bn = tag_bm, tag_bn
+    bm, bn = _expert_scale_block(weight, scale, M, N, p, q)
     if bm != bn or bm & (bm - 1):
         # weight_dequant_block uses one BLOCK_SIZE for both axes, and tl.arange needs a power of two;
         # fall through to caller.
