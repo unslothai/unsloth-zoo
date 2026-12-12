@@ -107,14 +107,22 @@ def _chunk_softmax(z, local, m, s, t, multiply: float, divide: float, softcap: f
     t = torch.where(inside, z.gather(1, local.clamp(0, width - 1).unsqueeze(1)).squeeze(1), t)
     new_m = torch.maximum(m, z.amax(1))
     alpha = torch.exp(m - new_m)
-    e = torch.exp(z - new_m.unsqueeze(1))
+    # Eager only (compiled code reuses buffers itself): the caller drops z after this call, so the exponential
+    # overwrites it instead of holding z, z - max and exp(z - max) at once. A softcap needs z for its derivative.
+    # Half z (CPU, ROCm, no fp32-out GEMM) must promote to fp32 before the exponential, so it is never reused.
+    reuse = (z.dtype == torch.float32 and not softcap and not torch.is_grad_enabled()
+             and not torch.compiler.is_compiling())
+    if reuse:
+        e = z.sub_(new_m.unsqueeze(1)).exp_()
+    else:
+        e = torch.exp(z - new_m.unsqueeze(1))
     s = s * alpha + e.sum(1)
     if not need_grad:
         return None, new_m, s, t, alpha
     if softcap:
         e = e * (1.0 - (z / softcap) ** 2)
     if out_dtype == torch.float16:
-        e = e * _FP16_PRESCALE
+        e = e.mul_(_FP16_PRESCALE) if reuse else e * _FP16_PRESCALE
     return e.to(out_dtype), new_m, s, t, alpha
 
 
