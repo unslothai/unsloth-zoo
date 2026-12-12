@@ -2296,8 +2296,15 @@ class _RawLogitsEntropy(torch.autograd.Function):
             if ctx.clamp:
                 log_p.clamp_(min = _FP32_MIN)
             scale = (grad[lo : lo + step] / -temperature).unsqueeze(-1)
-            grad_logits[lo : lo + step] = (log_p.exp() * (log_p + out[lo : lo + step].unsqueeze(-1)) * scale).to(grad_logits.dtype)
-            del log_p
+            entropy = out[lo : lo + step].unsqueeze(-1)
+            if torch.is_grad_enabled():
+                # create_graph: out of place, so autograd can differentiate through the backward.
+                chunk_grad = log_p.exp() * (log_p + entropy) * scale
+            else:
+                # First order: reuse the private log_softmax tile, so the slice needs two fp32 tiles, not four.
+                chunk_grad = log_p.exp().mul_(log_p.add_(entropy)).mul_(scale)
+            grad_logits[lo : lo + step] = chunk_grad
+            del log_p, chunk_grad
         return grad_logits.reshape(logits.shape), None
 pass
 
