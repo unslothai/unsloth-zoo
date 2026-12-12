@@ -874,9 +874,7 @@ def _causal_pad_wanted():
     return os.environ.get("UNSLOTH_CPU_SDPA_CAUSAL_PAD", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
-# Masks of up to _MASK_FULL_CHECK_ELEMENTS (batch x length x length, 64 MB of bool: 8K tokens) are checked whole, as
-# fast as ever. Larger ones compare query-row stripes of about _MASK_CHECK_ELEMENTS (a 4 MB scratch) instead of
-# building copies of the whole mask (768 MB at 16K tokens), and check no slower.
+# Masks above _MASK_FULL_CHECK_ELEMENTS (batch x q x k) are checked in query-row stripes of ~_MASK_CHECK_ELEMENTS.
 _MASK_FULL_CHECK_ELEMENTS = 1 << 26
 _MASK_CHECK_ELEMENTS = 1 << 22
 
@@ -902,7 +900,6 @@ def _is_causal_right_pad_mask(mask, q_len, k_len):
         causal = torch.ones(q_len, k_len, dtype = torch.bool).tril_()
         ok = torch.equal(mask[:, 0], causal[None] & valid[:, None, :])
     elif ok:
-        # Compare every bit, but bound the temporary to a stripe of query rows.
         positions = torch.arange(k_len, device = mask.device)
         rows = max(1, _MASK_CHECK_ELEMENTS // max(1, k_len * mask.shape[0]))
         for i in range(0, q_len, rows):
@@ -994,8 +991,7 @@ def _packed_causal_segments(mask, q_len, k_len):
                 segments = None
                 break
         else:
-            # A document starts exactly where the preceding key is invisible. This only proposes boundaries: every
-            # entry is validated below, one stripe of query rows at a time.
+            # Proposed starts (preceding key hidden); the stripe loop validates every entry.
             starts = torch.cat((row[0, :1], ~row.diagonal(offset = -1)))
             if not bool(starts[0]):
                 segments = None
