@@ -4492,7 +4492,9 @@ def grpo_fused_policy_loss(
         temperature = temperature, logit_scale_multiply = logit_scale_multiply,
         logit_scale_divide = logit_scale_divide, logit_softcapping = logit_softcapping,
         scaling = scaling, token_weights = token_weights, rows_per_chunk = -_grpo_max_rows_per_chunk(),
-        entropy_weights = gather(entropy_weights) if entropy_weights is not None else torch.zeros_like(token_weights),
+        # No bonus: decline the entropy (its metric is not read from this route), so the kernels skip it.
+        entropy_weights = gather(entropy_weights) if entropy_weights is not None else None,
+        return_entropy = entropy_weights is not None,
     )
     loss = _GRPOFusedUpstream.apply(loss, scaling, upstream_scale)
     new_logprobs = torch.zeros(B * W + 1, device = device, dtype = torch.float32).index_put(
