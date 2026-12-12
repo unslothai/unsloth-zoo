@@ -1683,16 +1683,14 @@ def _gather_expert_bias(bias, expert_ids):
 
 
 def _add_expert_bias(output, bias, expert_ids):
-    """output + bias[expert_ids], summed into the freshly gathered rows: no separate sum buffer, and no expanded bias
-    kept alive for the rest of the forward. Bitwise equal to output + rows (the add is commutative)."""
-    # A frozen bias is cast before the gather (same values, fewer bytes); a trainable one keeps its dtype, so
-    # _ExpertBiasGather.backward reduces in it.
+    """output + bias[expert_ids], summed into the gathered rows (no extra buffer); bitwise equal to output + rows."""
+    # A trainable bias keeps its dtype so _ExpertBiasGather.backward reduces in it.
     if not torch.compiler.is_compiling() and not bias.requires_grad and expert_ids.numel() > bias.shape[0]:
         bias = bias.to(output.dtype)
     rows = _gather_expert_bias(bias, expert_ids).to(device = output.device, dtype = output.dtype)
     if torch.compiler.is_compiling() or rows.shape != output.shape:
         return output + rows
-    # Both gathers return fresh index_select storage: neither the projection nor the bias table is written.
+    # Safe in place: both gathers return fresh index_select storage.
     return rows.add_(output)
 
 

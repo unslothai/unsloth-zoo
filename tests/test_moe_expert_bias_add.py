@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The grouped MoE forward adds the per-expert bias into the gathered rows: the sum lives in the gathered storage (no
-extra buffer), is bitwise equal to the old out-of-place add (values and grads), and never writes the inputs."""
+"""_add_expert_bias: bitwise equal to the out-of-place add (values, grads), sums in place, never writes inputs."""
 
 import pytest
 import torch
