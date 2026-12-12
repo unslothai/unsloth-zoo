@@ -127,3 +127,17 @@ def test_trainer_adapter_declines_entropy_only_without_a_bonus(monkeypatch):
     rr.grpo_fused_policy_loss(items, head, None, rows, W, old, None, None, targets, m, adv, 0.0, None, kw,
                               None, -0.01 * m.float() / m.sum())
     assert calls == [False, True]
+
+
+@pytest.mark.parametrize("loss_type", ["dapo", "cispo", "grpo"])
+def test_trainer_adapter_runs_at_other_temperatures(loss_type):
+    # The entropy work stays on here, without rebuilding the policy normaliser (num_items_in_batch is not forwarded).
+    hidden, head, targets, mask, old, adv = _inputs(torch.float32)
+    items = [(hidden.reshape(-1, H).requires_grad_(True), targets.reshape(-1).clamp(min = 0), torch.arange(B * T))]
+    kw = dict(loss_type = loss_type, max_completion_length = T, num_items_in_batch = int(mask.sum()))
+    m = mask.long()
+    out = rr.grpo_fused_policy_loss(items, head, None, B, T, old, None, None, targets, m, adv, 0.0, None, kw,
+                                    temperature = 0.7)
+    ref = rr.grpo_fused_policy_loss(items, head, None, B, T, old, None, None, targets, m, adv, 0.0, None, kw,
+                                    None, torch.zeros(B, T), temperature = 0.7)
+    assert torch.equal(out[0], ref[0]) and torch.equal(out[-1], ref[-1])

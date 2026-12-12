@@ -124,10 +124,13 @@ def grpo_token_weights(mask, loss_type, *, num_items_in_batch = None, max_comple
     if max_completion_length is not None:
         kw["max_completion_length"] = max_completion_length
     w = grpo_loss_token_weights(mask, kw)
+    return w, _entropy_token_weights(mask, entropy_coef, gradient_accumulation_steps, training)
+
+
+def _entropy_token_weights(mask, entropy_coef, gradient_accumulation_steps, training):
     m = mask.to(torch.float32)
     ga = float(gradient_accumulation_steps) if training else 1.0
-    e = -float(entropy_coef) * m / m.sum().clamp(min = 1.0) / ga if entropy_coef else torch.zeros_like(m)
-    return w, e
+    return -float(entropy_coef) * m / m.sum().clamp(min = 1.0) / ga if entropy_coef else torch.zeros_like(m)
 
 
 fl.CALLS.setdefault("grpo_fwd_grad", 0)
@@ -307,13 +310,16 @@ def fused_linear_grpo_loss(
                                       gradient_accumulation_steps = gradient_accumulation_steps,
                                       steps_per_generation = steps_per_generation, num_processes = num_processes,
                                       entropy_coef = entropy_coef, training = training) \
-        if token_weights is None or (entropy_weights is None and not skip_ent) else (None, None)
+        if token_weights is None else (None, None)
     if token_weights is not None:
         w_tok = token_weights.to(device = device, dtype = torch.float32).reshape(B, T)
     if skip_ent:
         e_tok = None
     elif entropy_weights is not None:
         e_tok = entropy_weights.to(device = device, dtype = torch.float32).reshape(B, T)
+    elif e_tok is None:
+        # Given policy weights: only the entropy term is missing, so the policy normaliser is not rebuilt.
+        e_tok = _entropy_token_weights(mask.to(device), entropy_coef, gradient_accumulation_steps, training)
     old = old_logps.to(device = device, dtype = torch.float32).reshape(B, T) if old_logps is not None else None
     ref = ref_logps.to(device = device, dtype = torch.float32).reshape(B, T) if beta != 0.0 else None
     isr = None
