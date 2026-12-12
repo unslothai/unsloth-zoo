@@ -186,7 +186,6 @@ def test_split_absolute_and_hub_cache_gguf_files_are_indexed(tmp_path, monkeypat
 
 @_tier
 def test_the_loaded_gguf_source_is_indexed_when_the_hub_lookup_misses(tmp_path, monkeypatch):
-    # A load with a custom cache_dir: the default-cache lookup misses, the recorded source does not.
     layers = _layers(4)
     tensors = list(_tensors(layers).items())
     folder = tmp_path / "custom_cache" / "snap"
@@ -206,7 +205,6 @@ def test_the_loaded_gguf_source_is_indexed_when_the_hub_lookup_misses(tmp_path, 
     region = _disk.inplace_region(index, params, layout, size)
     assert region.ckpt_bytes == sum(p.data.nbytes for p in params) and region.written == 0
     _check_region(region, params, layout)
-    # A dense GGUF load is never indexed, whatever it recorded; a vanished source falls back to the lookups.
     dense = _Named("org/m-GGUF", names[0])
     dense._unsloth_gguf_source = str(folder / names[0])
     dense._unsloth_gguf_load_args["gguf_packed"] = False
