@@ -457,7 +457,6 @@ def test_context_states_from_layers_on_different_devices():
 
 
 def test_trainer_trims_unused_anchor_blocks_without_changing_loss_or_gradients(tmp_path):
-    # Short answers keep few of the sampled anchors; blocks after the last kept column are isolated and never scored.
     target = _target().double()
     drafter = _drafter(target, num_draft_layers = 2, confidence_head = True).train()
     gen = torch.Generator().manual_seed(3)

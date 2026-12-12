@@ -539,15 +539,12 @@ class UnslothDSparkTrainer(Trainer):
         if attention_mask is not None:
             checks["left_pad"] = (attention_mask[:, 0] == 0).any()
         if anchors is not None and anchors[1].numel():
-            # A dropped block attends only to itself and is never scored, so blocks after the last one any row keeps
-            # are pure waste in every draft layer (short answers keep few of the default 512 anchors). The width rounds
-            # up to 8 blocks (odd block counts give misaligned attention shapes that run slower), so an empty batch
-            # still runs the drafter.
+            # Blocks after the last kept column attend only to themselves and are never scored, so cut them.
+            # Round to 8 blocks (odd counts run slower on misaligned attention); at least 1 so an empty batch still runs the drafter.
             keep = anchors[1]
             columns = torch.arange(1, keep.shape[1] + 1, device = keep.device)
             checks["width"] = (columns * keep.any(0)).amax().clamp_min(1)
         if checks:
-            # One host read for the padding check and the trim width.
             device = next(iter(checks.values())).device
             values = dict(zip(checks, torch.stack([v.to(device = device, dtype = torch.long) for v in checks.values()]).tolist()))
             if values.get("left_pad"):
