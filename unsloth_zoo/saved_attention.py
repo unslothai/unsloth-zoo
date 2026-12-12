@@ -945,18 +945,19 @@ def _plan_host(t, require_pinned):
 def _copy_to_host(t, plan):
     device = t.device
     nbytes = _bytes(t)
-    stream = _side_stream(device)
-    stream.wait_stream(torch.cuda.current_stream(device))
-    if plan is _PRIVATE:
-        host = torch.empty_like(t, device = "cpu", pin_memory = True)
-        block, epoch, pinned = None, _HOST_POOL_EPOCH[0], True
-    else:
-        block, ready, epoch = plan
-        pinned = _block_pinned(block)
-        host = block[:nbytes].view(t.dtype).as_strided(t.shape, t.stride())
-        if ready is not None:
-            stream.wait_event(ready)  # the block's last reload, if it ran on another stream
+    block, epoch = (None, _HOST_POOL_EPOCH[0]) if plan is _PRIVATE else (plan[0], plan[2])
     try:
+        stream = _side_stream(device)
+        stream.wait_stream(torch.cuda.current_stream(device))
+        if plan is _PRIVATE:
+            host = torch.empty_like(t, device = "cpu", pin_memory = True)
+            pinned = True
+        else:
+            ready = plan[1]
+            pinned = _block_pinned(block)
+            host = block[:nbytes].view(t.dtype).as_strided(t.shape, t.stride())
+            if ready is not None:
+                stream.wait_event(ready)  # the block's last reload, if it ran on another stream
         with torch.cuda.stream(stream):
             host.copy_(t, non_blocking = pinned)
             event = torch.cuda.Event()

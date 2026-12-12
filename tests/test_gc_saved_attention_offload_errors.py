@@ -208,3 +208,18 @@ def test_refused_offload_returns_blocks_and_success_keeps_them(monkeypatch):
     assert SA._offload_entry(entry) == 3 * 4 * _N
     assert len(copies) == 3 and _held(None) == 3 * 4 * _N and SA.host_pool_bytes() == 0
     assert all(isinstance(o, SA._OnHost) for o in entry[0][2])
+
+
+def test_copy_that_fails_before_copying_returns_its_block(monkeypatch):
+    _pool(monkeypatch)
+    t = torch.ones(_N)
+    plan = SA._plan_host(t, False)
+    assert plan is not SA._PRIVATE and _held(None) == 4 * _N
+
+    def no_stream(device):
+        raise RuntimeError("side stream failed")
+
+    monkeypatch.setattr(SA, "_side_stream", no_stream)
+    with pytest.raises(RuntimeError, match = "side stream failed"):
+        SA._copy_to_host(t, plan)
+    assert _held(None) == 0 and SA.host_pool_bytes() == 4 * _N
