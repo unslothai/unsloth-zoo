@@ -257,14 +257,18 @@ def _dequantize_expert_slice(
 def _expert_scale_block(weight, scale, M, N, p, q):
     """Block size of a (E, p, q) scale grid over (E, M, N) weights; p, q > 0."""
     # The grid counts partial tiles, so dividing an extent by it loses the block edges (192 rows in two
-    # 128-row blocks infer 96); a declared block size wins only when it explains the grid (a stale tag would
-    # misplace or overflow the scales).
+    # 128-row blocks infer 96); a declared axis wins only when it explains that axis of the grid (a stale tag
+    # would misplace or overflow the scales). Per axis: transformers' FP8Experts floors fused gate_up scale rows
+    # at 2 (`min_sf_out`), so only the row axis disagrees when 2 * intermediate < block.
+    bm, bn = _ceil_div(M, p), _ceil_div(N, q)
     block = getattr(weight, "block_size", None) or getattr(scale, "block_size", None)
     if block is not None and len(block) == 2:
         tag_bm, tag_bn = int(block[0]), int(block[1])
-        if tag_bm > 0 and tag_bn > 0 and _ceil_div(M, tag_bm) == p and _ceil_div(N, tag_bn) == q:
-            return tag_bm, tag_bn
-    return _ceil_div(M, p), _ceil_div(N, q)
+        if tag_bm > 0 and _ceil_div(M, tag_bm) == p:
+            bm = tag_bm
+        if tag_bn > 0 and _ceil_div(N, tag_bn) == q:
+            bn = tag_bn
+    return bm, bn
 
 
 # Budget for one chunk's temporaries in the block-scaled vectorized dequant (converted weight + expanded scale).

@@ -194,3 +194,14 @@ def test_vectorized_path_ignores_a_tag_that_does_not_explain_the_grid(grid_block
     F._try_attach_block_size(s, list(stale_tag))
     out = F._dequantize_full_expert_weights_vectorized(w, s, torch.float32)
     assert torch.equal(out.double(), ref), int((out.double() != ref).sum())
+
+
+def test_fused_gate_up_floor_keeps_the_declared_column_block():
+    # transformers floors fused gate_up scale rows at 2: 2 * 64 rows over a 128 x 128 tag -> (2, 2) grid over
+    # (128, 192), i.e. 64-row halves but 128-column blocks; inferring 96 columns would apply scale 2 at column 96.
+    w, s, ref = _case(2, 128, 192, block = (64, 128), tag = False)
+    F._try_attach_block_size(w, list(BLOCK))
+    F._try_attach_block_size(s, list(BLOCK))
+    assert F._expert_scale_block(w, s, 128, 192, 2, 2) == (64, 128)
+    out = F._dequantize_full_expert_weights(w, s, torch.float32)
+    assert torch.equal(out.double(), ref), int((out.double() != ref).sum())
