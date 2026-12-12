@@ -1349,13 +1349,28 @@ def patch_peft_lora_rank_side_scaling():
             lora_A = self.lora_A[adapter]
             x = self._cast_input_dtype(x, lora_A.weight.dtype)
             hidden = lora_A(self.lora_dropout[adapter](x))
+            B = self.lora_B[adapter]
+            # No hook can keep or swap B's output, so its fresh product takes the base output in place (decided before B runs).
+            hooks = torch.nn.modules.module
+            private = (
+                type(hidden) is torch.Tensor and _plain_head_weight(B) is not None
+                and not (hooks._global_forward_hooks or hooks._global_forward_pre_hooks
+                         or hooks._global_backward_hooks or getattr(hooks, "_global_backward_pre_hooks", None))
+            )
             if scaling == 1.0:
-                result = result + self.lora_B[adapter](hidden)
+                delta = B(hidden)
             elif hidden.dtype == torch.float16:
                 # fp16 range: a scaled hidden can overflow where PEFT's scaled output does not.
-                result = result + self.lora_B[adapter](hidden) * scaling
+                delta = B(hidden) * scaling
             else:
-                result = result + self.lora_B[adapter](hidden * scaling)
+                delta = B(hidden * scaling)
+            if (private and type(delta) is type(result) is torch.Tensor and delta._base is None
+                    and torch.promote_types(delta.dtype, result.dtype) == delta.dtype and delta.shape == result.shape):
+                # Same bits: fp addition commutes, and a 16-bit base output is promoted to B's dtype either way.
+                result = delta.add_(result)
+            else:
+                result = result + delta
+            del delta
         return result.to(result_dtype)
 
     forward._unsloth_cpu = True
