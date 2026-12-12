@@ -354,3 +354,30 @@ def test_attended_eos_row_is_not_replayed_to_the_row_without_it(r2, masked):
     # The recorded row itself still replays.
     model(input_ids = with_eos, attention_mask = torch.ones_like(with_eos) if masked else None)
     assert rr.routing_replay_stats().get("r2_replayed_tokens", 0) == with_eos.numel()
+
+
+@pytest.mark.parametrize("inference", [False, True])
+def test_r2_unpadded_rows_share_the_exact_rows(r2, inference):
+    # Both tables are filled by the same forward and only read: the pad-stripped rows of a new
+    # history are a slice of its exact rows, not a second copy of the same expert ids.
+    import numpy as np
+
+    model = _model()
+    _install(model)
+    _rollout(model)
+    # Row 0 has no pad id; row 1 ends on an attended pad id (pad == eos), so its stripped key drops it.
+    ids = torch.tensor([[0, 3, 4, 5, 6], [7, 8, 9, 0, 0]])
+    mask = torch.tensor([[0, 1, 1, 1, 1], [1, 1, 1, 1, 0]])
+    ctx = torch.inference_mode() if inference else torch.no_grad()
+    with ctx:
+        model(input_ids = ids, attention_mask = mask)
+    exact, unpadded = rr._STATE.r2_exact, rr._STATE.r2_unpadded
+    assert list(exact) == [(3, 4, 5, 6), (7, 8, 9, 0)]
+    assert list(unpadded) == [(3, 4, 5, 6), (7, 8, 9)]
+    assert np.shares_memory(exact[(3, 4, 5, 6)], unpadded[(3, 4, 5, 6)])
+    assert np.shares_memory(exact[(7, 8, 9, 0)], unpadded[(7, 8, 9)])
+    assert np.array_equal(unpadded[(7, 8, 9)], exact[(7, 8, 9, 0)][:3])
+    # Each stored history owns its rows: no row keeps another one alive.
+    assert not np.shares_memory(exact[(3, 4, 5, 6)], exact[(7, 8, 9, 0)])
+    # Lookups are usable outside inference mode.
+    assert (rr._r2_lookup((7, 8, 9), exact = False).long() + 1).shape == (3, NUM_LAYERS, TOP_K)
