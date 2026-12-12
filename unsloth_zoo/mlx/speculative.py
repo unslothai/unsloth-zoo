@@ -496,6 +496,11 @@ class DraftController:
     def _reply_stats(self) -> ReplyStats:
         return ReplyStats(self.draft_acceptance, self.copy_acceptance, self._base_backoff, self.seed_weight)
 
+    def plain_seconds(self) -> float | None:
+        """A one-row plain step's timed seconds, once two samples confirm it."""
+        cost = self.plain_cost.get(_bucket(1))
+        return cost.value if cost is not None and cost.count >= 2 else None
+
     def _plain_step(self, bucket: int) -> float:
         measured = {b: ema.value for b, ema in self.plain_cost.items() if ema.value is not None}
         if bucket in measured:
@@ -1163,7 +1168,7 @@ class TreeBudget:
         self.tree_work, self.chain_work, self.trained_rows = tree_work, chain_work, trained_rows
         self.reset_samples()
 
-    def yields_to_controller(self, state: RowState, trained: int) -> bool:
+    def yields_to_controller(self, state: RowState, trained: int, plain_seconds: float | None = None) -> bool:
         return state.stats.expected(RowPlan("draft", trained)) < self.MIN_ROUND_TOKENS
 
     def reset_samples(self) -> None:
@@ -1328,9 +1333,17 @@ class SizedTreeBudget:
         """The rows to draft, every width being a prefix of the widest."""
         return max(self.prior_work)
 
-    def yields_to_controller(self, state: RowState, trained: int) -> bool:
-        """Drafts not paying a round yield; exploring costs ~2% where trees serve text well."""
-        return state.stats.expected(RowPlan("draft", trained)) < self.MIN_ROUND_TOKENS
+    def yields_to_controller(self, state: RowState, trained: int, plain_seconds: float | None = None) -> bool:
+        """Drafts not paying a round yield: when the trained block's chain would emit under two tokens, unless the load's
+        trees, as sized and priced, emit more tokens a second than timed plain steps. A reply's dip does not yield: once
+        trees stop, nothing would sample their recovery."""
+        if state.stats.expected(RowPlan("draft", trained)) >= self.MIN_ROUND_TOKENS:
+            return False
+        rate = self._rate()
+        return plain_seconds is None or rate is None or rate * plain_seconds < 1.0
+
+    def _rate(self) -> float | None:
+        return self._emitted.value / self._spent.value if self._emitted.count >= self.RATE_ROUNDS else None
 
     def _cost(self, rows: int) -> float:
         if self._prices is not None:
@@ -1380,7 +1393,7 @@ class SizedTreeBudget:
         self._retesting = 0
         if self.pinned:
             return min(self.pinned, len(nodes) + 1)
-        rate = self._emitted.value / self._spent.value if self._emitted.count >= self.RATE_ROUNDS else None
+        rate = self._rate()
         tokens, best, most = 1.0, min(self.prior_work), -math.inf
         for rows, (probability, _) in enumerate(nodes, 2):
             tokens += probability
@@ -1764,6 +1777,8 @@ def _committed_eval_state(cache, deferred = None):
 
 
 def _initial_tree_rows(model, controller, drafter, row):
+    from .inference import tree_verify_fits
+
     if (not isinstance(drafter, ContextDrafter) or (budget := getattr(drafter, "tree_budget", None)) is None
             or not row.drafts or row.sampling.temperature != 0
             or not _history_only(row.processors)
@@ -1776,11 +1791,12 @@ def _initial_tree_rows(model, controller, drafter, row):
         return 0
     rows = getattr(budget, "peek", budget.choose)()
     remaining = None if row.max_tokens is None else row.max_tokens - row.emitted
-    if not rows or remaining is not None and (remaining <= 1 or rows > remaining):
+    if (not rows or remaining is not None and (remaining <= 1 or rows > remaining)
+            or not tree_verify_fits(getattr(model, "language_model", model), row.cache, rows)):
         return 0
     if (yields := getattr(budget, "yields_to_controller", None)) is not None:
         state = RowState(controller._reply_stats(), can_draft=False)
-        if yields(state, drafter.trained_depth):
+        if yields(state, drafter.trained_depth, controller.plain_seconds()):
             return 0
     return rows
 
@@ -2072,7 +2088,7 @@ class SpeculativeEngine:
         yields = getattr(budget, "yields_to_controller", None)
         # Tree rounds account the drafter's trained depth, so a controller capped below it keeps its chain.
         if (budget is None or self.controller.fixed_depth or self.controller.max_depth < getattr(self.drafter, "trained_depth", 0)
-                or (yields is not None and yields(states[0], self.drafter.trained_depth))
+                or (yields is not None and yields(states[0], self.drafter.trained_depth, self.controller.plain_seconds()))
                 or not self.lm.__dict__.get("_unsloth_tree_verify") or plan.kind != "round" or len(plan.rows) != 1
                 or plan.rows[0].source != "draft" or (plan.split and not plan.trim) or self.controller._reference is not None
                 or self._rows[0].sample.temperature != 0 or not self._rows[0].history_only or _packed_kv(self._cache)):
