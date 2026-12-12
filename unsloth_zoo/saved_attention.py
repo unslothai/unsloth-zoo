@@ -1026,27 +1026,38 @@ def _offload_entry(entry, require_pinned = False):
     tensors = []
     for _, _, out in entry:
         _leaves(out, tensors)
-    if not tensors:
-        return 0
-    # Blocks taken but not yet handed to a copy; a copy owns its block from then on (a failed copy
-    # returns it), so a refusal or an exception returns exactly the ones never used.
-    plans = collections.deque()
-
-    def move(t):
-        return _copy_to_host(t, plans.popleft()[1]) if _offloadable(t) else t
-
+    plans = []
     try:
         for t in tensors:
             plan = _plan_host(t, require_pinned)
             if plan is None:
+                _give_plans(tensors, plans)
                 return 0
-            plans.append((t.device.index, plan))
+            plans.append(plan)
+    except BaseException:
+        _give_plans(tensors, plans)
+        raise
+    if not plans:
+        return 0
+    plans = iter(plans)
+
+    def move(t):
+        return _copy_to_host(t, next(plans)) if _offloadable(t) else t
+
+    try:
         entry[:] = [(func, sig, _map_outputs(move, out)) for func, sig, out in entry]
-        return sum(_bytes(t) for t in tensors)
-    finally:
-        for device_index, plan in plans:
-            if plan is not _PRIVATE:
-                _give_block(device_index, plan[0], plan[1], plan[2])
+    except BaseException:
+        # A started copy owns its block (a failed one returns it); give back the ones never started.
+        rest = list(plans)
+        _give_plans(tensors[len(tensors) - len(rest):], rest)
+        raise
+    return sum(_bytes(t) for t in tensors)
+
+
+def _give_plans(tensors, plans):
+    for t, plan in zip(tensors, plans):
+        if plan is not _PRIVATE:
+            _give_block(t.device.index, plan[0], plan[1], plan[2])
 
 
 def _register_offloaded(frame):
