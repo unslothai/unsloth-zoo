@@ -3105,17 +3105,19 @@ def test_a_speculative_calls_decode_steps_run_as_plain_decode_steps(qwen4, monke
 
 
 @pytest.mark.parametrize("flag, prompt, batch", [("0", 40, False), ("0", 1200, False), ("1", 1200, False), ("low", 1200, False),
-                                                 ("0", 2100, False), ("0", 2100, True)])
+                                                 ("0", 2100, False), ("0", 2100, True), ("mid", 2100, False)])
 def test_a_qwen4_verify_block_attends_and_projects_as_its_decode_steps(qwen4, flag, prompt, batch, monkeypatch):
     from mlx_vlm.models.cache import make_prompt_cache
     from unsloth_zoo.mlx import inference, matmul
     if flag != "0" and not matmul.lane_qmm_available():
         pytest.skip("the row-invariant mode needs the lane kernel")
-    low, flag = flag == "low", "1" if flag == "low" else flag
-    monkeypatch.setattr(inference, "_LANE_LOW_ROWS", 6 if low else 0)
+    low, mid, flag = flag == "low", flag == "mid", "1" if flag in ("low", "mid") else flag
+    monkeypatch.setattr(inference, "_LANE_LOW_ROWS", 6 if low else 4 if mid else 0)
     monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", flag)
     (model, _), served, lanes, lane_qmm = qwen4, _serving(monkeypatch), [], matmul.lane_qmm
-    monkeypatch.setattr(matmul, "lane_qmm", lambda *args, **kwargs: lanes.append(args[0].shape[0]) or lane_qmm(*args, **kwargs))
+    # "mid": the shipped split, its lanes rounding apart from the exact routes as at the real model's widths.
+    lane = (lambda *args, **kwargs: lane_qmm(*args, **kwargs) * (1 + 2 ** -7)) if mid else lane_qmm
+    monkeypatch.setattr(matmul, "lane_qmm", lambda *args, **kwargs: lanes.append(args[0].shape[0]) or lane(*args, **kwargs))
     lm, tokens = model.language_model, [(7 * i + 3) % 1000 + 2 for i in range(prompt + 6)]
     from mlx_vlm.models.qwen4_exp import qsa_kernel
     sparse, kernel = [], qsa_kernel._qsa_sparse_attention_kernel
@@ -3134,12 +3136,16 @@ def test_a_qwen4_verify_block_attends_and_projects_as_its_decode_steps(qwen4, fl
             lanes.clear(), sparse.clear()
             *_, transaction, logits = lm.speculative_verify_logits(mx.array([tokens[prompt:]]), cache, lambda x: x)
             transaction.abort()
-            assert _same([("logits", steps)], [("logits", logits)])
+            if mid:
+                assert mx.allclose(logits.astype(mx.float32), steps.astype(mx.float32), atol = 5e-2).item()
+            else:
+                assert _same([("logits", steps)], [("logits", logits)])
     # Its dense-regime mask is the causal one, so its attention takes the exact route; past the indexer's budget the
     # block is selected and attended whole, the served block in one sparse call. The opt-in mode's rows take the lanes.
     assert prompt > 2048 or any("causal" in str(part) for key in served for part in key)
     # A batch cache keeps mlx-vlm's pairs.
     assert any(key[0] == "qsa_block" and verdict for key, verdict in inference._VERIFY_VERDICTS.items()) == (prompt > 2048 and not batch)
+    assert not mid or inference._VERIFY_VERDICTS.get(("qsa_block", (1, 6), mx.bfloat16, True))
     assert set(sparse) == (set() if prompt < 2048 else {2} if batch else {6})
     assert (max(lanes, default = 0) == 6) == (flag == "1" and not low)
 
