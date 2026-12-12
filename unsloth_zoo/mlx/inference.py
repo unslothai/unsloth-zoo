@@ -13444,6 +13444,22 @@ def _build_exact_verify_class(base, name, *cache_key):
                 return output
 
             methods[entry] = tapped_entry
+    if tree_bindings is not None:
+        inner_layer = methods.get("_layer")
+
+        def narrowed_layer(self, layer, hidden, input_ids, *args):
+            # `_model` submits each layer as it is built and hands each the whole block's ids and positions: past a sized
+            # tree's first layers, which run while its size waits for the lattice, each layer takes the rows it pays for.
+            if getattr(_VERIFY_STATE, "tree_head", None) is not None:
+                wide, hidden = input_ids.shape[1], _tree_head_rows(hidden, args[1])
+                if (rows := hidden.shape[1]) < wide:
+                    input_ids = input_ids[:, :rows]
+                    args = tuple(a[..., :rows] if isinstance(a, mx.array) and a.shape[-1] == wide else a for a in args)
+                    if (taps := getattr(_VERIFY_STATE, "layer_taps", None)) is not None:   # taken before the block narrowed
+                        taps.hidden[:] = [h if h is None or h.shape[1] != wide else h[:, :rows] for h in taps.hidden]
+            return (inner_layer or base._layer)(self, layer, hidden, input_ids, *args)
+
+        methods["_layer"] = narrowed_layer
     if held_model is not None:
         methods["_model"] = held_model
     if getattr(base, "_ple", None) is not None and (held_model is not None or tree_bindings is not None):
