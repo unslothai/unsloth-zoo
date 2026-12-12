@@ -77,7 +77,7 @@ def _block(store, base, raw, sig, c):
 def _encode(raw):
     enc = _codec.encode_region(raw, device = "cpu")
     if enc is None:
-        pytest.skip("the codec does not take this region")
+        pytest.skip(reason = "encode_region declined this region (codec off via UNSLOTH_BLOCK_SWAP_CODEC, or no size saving)")
     parts, c = enc
     blob = torch.empty(c.nbytes, dtype = torch.uint8)
     _codec.write_parts(blob, parts)
