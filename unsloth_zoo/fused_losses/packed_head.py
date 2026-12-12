@@ -236,12 +236,11 @@ def packed_head_ce_loss(head, hidden_states, labels, mask = None, n_items = None
         raise IndexError(f"Unsloth: cross entropy target {int(targets[bad][0])} is out of bounds for a vocabulary "
                          f"of {V} (ignore_index = {ignore_index}).")
     keep = (targets != ignore_index).nonzero().reshape(-1)
-    # Select on the device holding hidden_states, then move only the supervised rows (and, in backward, only
-    # their gradient). All rows labelled, or a shift masking just the final row, is a view with no copy.
+    # Select before moving, so only supervised rows (and their gradient) cross devices.
     if keep.numel() == hidden.shape[0] == targets.numel():
         rows = hidden
     elif shift_labels and hidden.shape[0] == targets.numel() == keep.numel() + 1:
-        # The shift pads the final target, so it is the only unlabelled row.
+        # The shift always pads the final target, so it is the only unlabelled row.
         rows = hidden[:-1]
     else:
         rows = hidden.index_select(0, keep.to(hidden.device))
