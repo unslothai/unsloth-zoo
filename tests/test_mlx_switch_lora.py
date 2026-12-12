@@ -783,5 +783,6 @@ def test_dora_request_refusals_and_positional_compatibility():
     positional = _model()
     FastMLXModel.get_peft_model(
         positional, 4, ["proj"], 8, 0.0, "none", False, True,
+        use_gradient_checkpointing=False,
     )
     assert type(positional.model.layers[0].proj).__name__ == "LoRALinear"

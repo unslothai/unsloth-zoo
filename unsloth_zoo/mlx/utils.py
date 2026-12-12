@@ -1177,7 +1177,11 @@ def exempt_from_gradient_checkpointing(model):
 
 def _patch_layer_class_for_gc(layer_cls):
     if getattr(layer_cls, '_orig_call', None) is not None:
-        return  # already patched
+        return  # already patched, or inherits a patched __call__
+    # Plain nn.Module layers would wrap every module in the process.
+    if layer_cls is nn.Module:
+        print("Unsloth: gradient checkpointing skipped: the layers are plain nn.Module, not a layer class.")
+        return
     layer_cls._orig_call = layer_cls.__call__
     fn = layer_cls.__call__
 
@@ -1259,7 +1263,8 @@ def _patch_layer_class_for_gc(layer_cls):
 
 
 def _unpatch_layer_class_gc(layer_cls):
-    orig = getattr(layer_cls, '_orig_call', None)
+    # Only this class's own patch: a subclass must not delete its parent's marker.
+    orig = layer_cls.__dict__.get('_orig_call')
     if orig is not None:
         layer_cls.__call__ = orig
         del layer_cls._orig_call
