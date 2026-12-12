@@ -260,7 +260,7 @@ def _expert_scale_block(weight, scale, M, N, p, q, gate_up_row_floor = False):
     # 128-row blocks infer 96); a declared block size wins only when it explains the grid (a stale tag would
     # misplace or overflow the scales). transformers' FP8Experts floors fused gate_up scale rows at 2
     # (`min_sf_out`): a one-row-tile tag over that grid keeps the declared rows, as transformers' decoder and the
-    # merge base's vectorized path do. Vectorized path only, so Triton eligibility stays the merge base's.
+    # merge base's vectorized path do; the Triton route declines it.
     bm, bn = _ceil_div(M, p), _ceil_div(N, q)
     block = getattr(weight, "block_size", None) or getattr(scale, "block_size", None)
     if block is None or len(block) != 2:
@@ -313,6 +313,8 @@ def _dequantize_full_expert_weights_vectorized(weight: torch.Tensor, quant_state
         # Converted weight + expanded scale, plus the FP32 copies a CPU mixed-dtype mul_ makes.
         per_expert = M * N * (out.element_size() + scale_bytes + (2 * scale_bytes if out.dtype != block_scale_dtype else 0))
         step = max(1, _VECTORIZED_DEQUANT_CHUNK_BYTES // max(per_expert, 1))
+        # Slicing a trainable FP8 bank per chunk sends slice grads back in FP8, which autograd cannot add: cast once.
+        src = weight.to(target_dtype) if step < E and weight.requires_grad and torch.is_grad_enabled() else weight
         for e0 in range(0, E, step):
             e1 = min(E, e0 + step)
             s_expanded = (
@@ -321,7 +323,7 @@ def _dequantize_full_expert_weights_vectorized(weight: torch.Tensor, quant_state
                 .repeat_interleave(bn, dim=2)[:, :, :N]
             )
             # In place, not mul(out=): autograd rejects out= when the scale requires grad (FP8Experts parameters).
-            out[e0:e1].copy_(weight[e0:e1]).mul_(s_expanded)
+            out[e0:e1].copy_(src[e0:e1]).mul_(s_expanded)
         return out
 
     w = weight.to(target_dtype)
@@ -381,7 +383,10 @@ def _dequantize_full_expert_weights_unsloth(weight, scale, target_dtype):
     p, q = scale.shape[1], scale.shape[2]
     if p == 0 or q == 0:
         return None
-    bm, bn = _expert_scale_block(weight, scale, M, N, p, q)
+    bm, bn = _expert_scale_block(weight, scale, M, N, p, q, gate_up_row_floor = True)
+    if _ceil_div(M, bm) != p:
+        # Floored gate_up grid (one declared row tile, padding row): the vectorized path decodes it like transformers.
+        return None
     if bm != bn or bm & (bm - 1):
         # weight_dequant_block uses one BLOCK_SIZE for both axes, and tl.arange needs a power of two;
         # fall through to caller.

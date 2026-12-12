@@ -211,7 +211,6 @@ def _floored_gate_up(E, M, N, tag):
 def test_fused_gate_up_floor_keeps_the_declared_rows():
     w, s, ref = _floored_gate_up(2, 128, 192, BLOCK)
     assert F._expert_scale_block(w, s, 128, 192, 2, 2, gate_up_row_floor = True) == BLOCK
-    assert F._expert_scale_block(w, s, 128, 192, 2, 2) == (64, 96)  # Triton keeps the merge base's inference
     assert torch.equal(F._dequantize_full_expert_weights_vectorized(w, s, torch.float32).double(), ref)
 
 
@@ -230,3 +229,22 @@ def test_fused_gate_up_floor_keeps_the_merge_base_triton_eligibility(triton_rout
     assert F._dequantize_full_expert_weights_unsloth(w, s, torch.float32) is None
     assert triton_route == []
     assert torch.equal(F._dequantize_full_expert_weights(w, s, torch.float32).double(), ref)
+
+
+def test_fused_gate_up_floor_single_column_tile_stays_off_the_triton_route(triton_route):
+    # (2, 128, 64) with a (128, 128) tag: merge base inferred 64 x 64 tiles on CUDA and applied the padding row.
+    w, s, ref = _floored_gate_up(2, 128, 64, BLOCK)
+    assert F._dequantize_full_expert_weights_unsloth(w, s, torch.float32) is None
+    assert triton_route == []
+    assert torch.equal(F._dequantize_full_expert_weights(w, s, torch.float32).double(), ref)
+
+
+def test_trainable_fp8_bank_backward_across_chunks(monkeypatch):
+    # FP8Experts weights are float Parameters (requires_grad): chunk slices must not send FP8 grads back.
+    w, s, ref = _case(4, 256, 256)
+    monkeypatch.setattr(F, "_VECTORIZED_DEQUANT_CHUNK_BYTES", 1)  # one expert per chunk
+    w = torch.nn.Parameter(w)
+    s = torch.nn.Parameter(s)
+    out = F._dequantize_full_expert_weights_vectorized(w, s, torch.bfloat16)
+    out.float().sum().backward()
+    assert s.grad is not None and s.grad.abs().sum() > 0
