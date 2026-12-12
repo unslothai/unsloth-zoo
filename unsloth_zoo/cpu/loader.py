@@ -407,6 +407,32 @@ def _fp32_frozen_storage_pays():
     return False
 
 
+def _fp32_model_fits(model_name, token, revision, trust_remote_code, **kwargs):
+    """True when the whole model in float32 takes at most a quarter of the free RAM (one training process)."""
+    if _multi_process():
+        return False
+    try:
+        from transformers import AutoConfig
+        config = kwargs.get("config")
+        if config is None:
+            config = AutoConfig.from_pretrained(model_name, token = token, revision = revision,
+                                                trust_remote_code = trust_remote_code,
+                                                **{k: v for k, v in kwargs.items() if k != "config"})
+    except Exception:
+        return False
+    count = _dense_parameter_count(config)
+    available = available_ram()
+    return count is not None and available is not None and 4 * count <= _FP32_FROZEN_RAM_SHARE * available
+
+
+def _merged_16bit_dtype(model):
+    """16-bit dtype of a merged save of a float32 model: the bfloat16 the user asked for (see from_pretrained), else
+    bfloat16 where it is native, else float16."""
+    if getattr(model, "_unsloth_cpu_requested_dtype", None) == torch.bfloat16:
+        return torch.bfloat16
+    return torch.bfloat16 if cpu_bf16_supported() else torch.float16
+
+
 def _fp32_weights_fit(model_name, token, revision, trust_remote_code, **kwargs):
     """(bytes, free RAM) when float32 frozen storage pays on this host (``_fp32_frozen_storage_pays``) and the whole
     model in float32 takes at most a quarter of the free RAM, else None (also when either is unknown). Then the frozen
@@ -657,8 +683,6 @@ def _resolve_dtype(dtype):
         replacement = torch.bfloat16 if cpu_bf16_supported() else torch.float32
         _print(f"float16 is slow and unstable on CPU, using {replacement} instead.")
         return replacement
-    if dtype == torch.bfloat16 and not cpu_bf16_supported():
-        _print("this CPU has no native bfloat16 (AMX / AVX512-BF16 / Arm BF16); bfloat16 will be emulated and slow.")
     return dtype
 
 
@@ -1282,6 +1306,21 @@ class FastCPUModel:
             _print(f"{adapter_name} is a LoRA adapter; loading its base {model_name} first.")
         # The config the model load reads: an explicit config= decides, else the checkpoint's (in its subfolder).
         probe_kwargs = dict(hub_kwargs, **({"subfolder": kwargs["subfolder"]} if kwargs.get("subfolder") else {}))
+        requested_dtype = None
+        if dtype == torch.bfloat16 and not cpu_bf16_supported():
+            # Emulated bf16 matmuls ran a LoRA step ~40x slower than float32 (SmolLM2-135M, AVX2 EPYC 7B12). Compute in
+            # float32 (what dtype = None picks here) when that cannot cost the user: LoRA (full finetuning would double
+            # the trained weights and AdamW states) and a float32 model within a quarter of the free RAM. Merged saves
+            # still write the bfloat16 asked for.
+            if not full_finetuning and _fp32_model_fits(model_name, token, revision, trust_remote_code, **probe_kwargs,
+                                                        **({"config": kwargs["config"]} if "config" in kwargs else {})):
+                dtype, requested_dtype = torch.float32, torch.bfloat16
+                _print("this CPU has no native bfloat16 (AMX / AVX512-BF16 / Arm BF16), so training computes in "
+                       "float32 (emulated bfloat16 is many times slower); merged saves stay bfloat16. "
+                       "UNSLOTH_CPU_BF16=1 keeps bfloat16.")
+            else:
+                _print("this CPU has no native bfloat16 (AMX / AVX512-BF16 / Arm BF16); bfloat16 will be emulated and "
+                       "many times slower than float32 (dtype = None picks float32 here).")
         if use_4bit:
             # A checkpoint quantized with another method (fp8, compressed-tensors, mxfp4) keeps its own config, as
             # on GPU: transformers refuses a BitsAndBytesConfig on top of it.
@@ -1511,6 +1550,8 @@ class FastCPUModel:
         # load_in_4bit = True can end up 16-bit on CPU (see skipped_4bit).
         model._unsloth_cpu_load_mode = _cpu_load_mode(model)
         model._unsloth_cpu_load_in_4bit_requested = requested_4bit
+        if requested_dtype is not None:
+            model._unsloth_cpu_requested_dtype = requested_dtype  # merged 16-bit saves write it
         model._unsloth_cpu_4bit_skipped = skipped_4bit if requested_4bit and not use_4bit else None
         if full_finetuning:
             for param in model.parameters():
@@ -2232,9 +2273,10 @@ def _merged_copy(model, save_method):
         # bf16-stored frozen weights: merge in fp32 so the merged / GGUF weights are unrounded.
         if isinstance(module, Bf16StoredLinear) and module.weight.dtype == torch.bfloat16:
             module.weight.data = module.weight.data.float()
+    target = _merged_16bit_dtype(model)
     merged = merged.merge_and_unload()
     if save_method == "merged_16bit" and merged.dtype == torch.float32:
-        merged = merged.to(torch.bfloat16 if cpu_bf16_supported() else torch.float16)
+        merged = merged.to(target)
     return merged, False
 
 
@@ -2459,8 +2501,7 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
     lora = {name: module for name, module in hf.named_modules() if isinstance(module, LoraLayer)}
     bf16_stored = {name.replace(".base_layer", "") for name, module in hf.named_modules() if isinstance(module, Bf16StoredLinear)}
     model_dtype = _model_dtype(hf)
-    target = (torch.bfloat16 if cpu_bf16_supported() else torch.float16) \
-        if save_method == "merged_16bit" and model_dtype == torch.float32 else None
+    target = _merged_16bit_dtype(hf) if save_method == "merged_16bit" and model_dtype == torch.float32 else None
     # bf16-stored frozen weights are upcast to fp32 first, as the copying path does (unrounded merge / GGUF staging).
     shared = {}
     for name, module in hf.named_parameters(remove_duplicate = False):
