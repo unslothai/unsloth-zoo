@@ -522,8 +522,17 @@ def saved_attention_scope(frame, replay):
             _auto_release(frame, True)
         if frame.offload:
             if replay:
-                _reload_frame(frame)
-                _prefetch_before(frame)
+                try:
+                    _reload_frame(frame)
+                except RuntimeError as exception:
+                    # The kept outputs are optional: without room to reload them, drop them (with any
+                    # partial reload) and recompute attention, as a replay without saved outputs does.
+                    if not _is_oom(exception):
+                        raise
+                    frame.entries.clear()
+                    SAVED_ATTENTION_STATS["reload_oom"] += 1
+                else:
+                    _prefetch_before(frame)
             else:
                 _register_offloaded(frame)
     _TLS.frame = frame
@@ -1017,24 +1026,27 @@ def _offload_entry(entry, require_pinned = False):
     tensors = []
     for _, _, out in entry:
         _leaves(out, tensors)
-    plans = []
-    for t in tensors:
-        plan = _plan_host(t, require_pinned)
-        if plan is None:
-            for held, taken in zip(tensors, plans):
-                if taken is not _PRIVATE:
-                    _give_block(held.device.index, taken[0], taken[1], taken[2])
-            return 0
-        plans.append(plan)
-    if not plans:
+    if not tensors:
         return 0
-    plans = iter(plans)
+    # Blocks taken but not yet handed to a copy; a copy owns its block from then on (a failed copy
+    # returns it), so a refusal or an exception returns exactly the ones never used.
+    plans = collections.deque()
 
     def move(t):
-        return _copy_to_host(t, next(plans)) if _offloadable(t) else t
+        return _copy_to_host(t, plans.popleft()[1]) if _offloadable(t) else t
 
-    entry[:] = [(func, sig, _map_outputs(move, out)) for func, sig, out in entry]
-    return sum(_bytes(t) for t in tensors)
+    try:
+        for t in tensors:
+            plan = _plan_host(t, require_pinned)
+            if plan is None:
+                return 0
+            plans.append((t.device.index, plan))
+        entry[:] = [(func, sig, _map_outputs(move, out)) for func, sig, out in entry]
+        return sum(_bytes(t) for t in tensors)
+    finally:
+        for device_index, plan in plans:
+            if plan is not _PRIVATE:
+                _give_block(device_index, plan[0], plan[1], plan[2])
 
 
 def _register_offloaded(frame):
