@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""UNSLOTH_GC_SAVE_ATTENTION=offload failure paths, on CPU with the host copies faked: a reload that
-cannot allocate falls back to recompute, and a failed offload returns every pooled block it took."""
 import gc
 import types
 
@@ -69,7 +67,6 @@ def _reference(monkeypatch, params, x):
 
 
 def _fake_offload(monkeypatch, fail_at = None, error = None):
-    """Host copies are clones; reload number ``fail_at`` (1-based) raises ``error`` before it allocates."""
     calls = []
 
     def copy(t, plan):
@@ -105,8 +102,7 @@ def test_offload_reload_success_reuses_every_layer(monkeypatch):
     assert stats["reused"] == 3 and stats["reload_oom"] == 0 and len(calls) > 0
 
 
-# 1: the last layer's demanded reload fails on its first output; 2: on its logsumexp, after the
-# output was already reloaded (a partial reload the fallback must drop).
+# fail_at 1: the output's reload fails; 2: the logsumexp reload fails after the output reloaded (a partial reload).
 @pytest.mark.parametrize("fail_at", [1, 2])
 def test_reload_allocation_oom_recomputes_attention(monkeypatch, fail_at):
     params, x = _make()
@@ -143,7 +139,7 @@ def _entry():
 
 
 def _fake_copy(monkeypatch, fail_at = None):
-    """Mirrors _copy_to_host's ownership: a failed copy returns its own block before raising."""
+    """Like _copy_to_host, a failed copy returns its own block before raising."""
     copies = []
 
     def copy(t, plan):
@@ -188,8 +184,7 @@ def test_failed_offload_copy_returns_the_unused_blocks(monkeypatch):
     entry = _entry()
     with pytest.raises(RuntimeError, match = "copy failed"):
         SA._offload_entry(entry)
-    # The failed copy returned its own block and the discarded first host copy queues its block: once
-    # the queue drains, every block is back in the pool and nothing stays charged.
+    # The discarded first host copy returns its block only once gc runs and the return queue drains.
     gc.collect()
     with SA._HOST_POOL_LOCK:
         SA._drain_returns_locked([])

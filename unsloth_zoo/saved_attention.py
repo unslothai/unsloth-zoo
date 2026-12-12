@@ -525,8 +525,7 @@ def saved_attention_scope(frame, replay):
                 try:
                     _reload_frame(frame)
                 except RuntimeError as exception:
-                    # The kept outputs are optional: without room to reload them, drop them (with any
-                    # partial reload) and recompute attention, as a replay without saved outputs does.
+                    # Kept outputs are optional: on OOM, drop them (and any partial reload) and recompute attention.
                     if not _is_oom(exception):
                         raise
                     frame.entries.clear()
@@ -957,7 +956,7 @@ def _copy_to_host(t, plan):
             pinned = _block_pinned(block)
             host = block[:nbytes].view(t.dtype).as_strided(t.shape, t.stride())
             if ready is not None:
-                stream.wait_event(ready)  # the block's last reload, if it ran on another stream
+                stream.wait_event(ready)  # the block's last reload, if on another stream
         with torch.cuda.stream(stream):
             host.copy_(t, non_blocking = pinned)
             event = torch.cuda.Event()
@@ -1048,7 +1047,7 @@ def _offload_entry(entry, require_pinned = False):
     try:
         entry[:] = [(func, sig, _map_outputs(move, out)) for func, sig, out in entry]
     except BaseException:
-        # A started copy owns its block (a failed one returns it); give back the ones never started.
+        # Started copies return their own blocks on failure; give back only the unstarted ones.
         rest = list(plans)
         _give_plans(tensors[len(tensors) - len(rest):], rest)
         raise
