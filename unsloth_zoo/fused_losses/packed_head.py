@@ -169,9 +169,10 @@ def _packed_head_pass_impl(head, hidden, targets, dtype, chunk, multiply, divide
 
 
 def _scale_grad(grad, factor, dtype):
-    # float16 multiplies in float32: an outside GradScaler (grad_output 65536, scale 1) is past float16's 65504.
+    # Half precision multiplies in float32: an outside GradScaler (grad_output 65536, scale 1) is past float16's
+    # 65504, and a bfloat16 factor (1/3 is 0.333984) would bias every element by up to 0.4%.
     factor = factor.to(grad.device)
-    if torch.float16 in (grad.dtype, dtype):
+    if torch.float16 in (grad.dtype, dtype) or grad.dtype == torch.bfloat16:
         if grad.dtype == torch.float32 or grad.dim() == 0:
             return (grad.float() * factor).to(dtype)
         # A 1-element (not 0-dim) factor joins type promotion: float32 math written as `dtype`, no float32 copies.

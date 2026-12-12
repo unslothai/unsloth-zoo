@@ -336,6 +336,30 @@ def test_packed_head_long_rows_tile_the_fp32_accumulator(monkeypatch, dtype, tra
     torch.testing.assert_close(hidden.grad, hidden_one.grad, rtol = 0, atol = 0)
 
 
+@pytest.mark.parametrize("tile_bytes", [1 << 40, 2048])
+def test_packed_head_bf16_backward_multiplier_rounds_once(monkeypatch, tile_bytes):
+    # A fractional grad_output (loss / 3 for accumulation) multiplies the saved bf16 gradient in fp32 and rounds
+    # once; a bf16 factor (1/3 is 0.333984) would bias every element by the same 0.2%.
+    monkeypatch.setattr(packed_head, "_ROW_TILE_BYTES", tile_bytes, raising = False)
+    torch.manual_seed(6)
+    V, H = 100, 32
+    table = (torch.randn(V, H) * 0.3).to(torch.bfloat16)
+    labels = torch.randint(0, V, (2, 40))
+    hidden = (torch.randn(2, 40, H) * 2).to(torch.bfloat16)
+    grads = {}
+    for g in (1.0, 1 / 3):
+        h = hidden.clone().requires_grad_()
+        unsloth_fused_ce_loss(None, h, None, None, labels, lm_head_module = PackedHead(table)).backward(
+            torch.tensor(g))
+        grads[g] = h.grad
+    expected = (grads[1.0].float() * torch.tensor(1 / 3)).to(torch.bfloat16)
+    torch.testing.assert_close(grads[1 / 3], expected, rtol = 0, atol = 0)
+    h64 = hidden.double().requires_grad_()
+    (_reference(h64, table, labels) / 3).backward()
+    bias = ((grads[1 / 3].double() - h64.grad)[h64.grad != 0] / h64.grad[h64.grad != 0]).mean()
+    assert abs(float(bias)) < 5e-4
+
+
 def test_packed_head_short_rows_keep_one_pass(monkeypatch):
     # Default allowance: a short sequence decodes the head once, as before tiling existed.
     torch.manual_seed(6)

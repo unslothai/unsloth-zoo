@@ -104,10 +104,8 @@ def test_scale_grad_matches_float32_multiply(shape, grad_dtype, dtype):
     for factor in (65536.0, 1.0, 1.0 / 3):
         factor = torch.tensor(factor)
         got = packed_head._scale_grad(grad, factor, dtype)
-        if torch.float16 in (grad_dtype, dtype):
-            want = (grad.float() * factor).to(dtype)
-        else:
-            want = (grad * factor.to(grad_dtype)).to(dtype)
+        # One rounding from float32 math: float16 cannot hold 65536 and a bfloat16 1/3 would bias every element.
+        want = (grad.float() * factor).to(dtype)
         assert got.dtype == dtype and got.shape == grad.shape
         assert torch.equal(got, want)
 
