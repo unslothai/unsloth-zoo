@@ -733,6 +733,37 @@ def _set_mlx_train_qmm(enabled: bool) -> None:
         nn.QuantizedLinear.__call__ = original
 
 
+def _lora_activation_dtype_call(native):
+    def call(self, x):
+        # bfloat16 only. float16 keeps mlx-lm's float32 LoRA: unscaled float16 gradients are small enough to underflow
+        # in a float16 LoRA backward (held-out loss +0.0007 to +0.0012 at 2k tokens), and float32 has nothing to gain.
+        # addmm takes a Python scale; an array scale (someone else's override) keeps mlx-lm's forward too.
+        if (not mlx_training_patches_active() or x.dtype != mx.bfloat16
+                or not isinstance(self.scale, (int, float))):
+            return native(self, x)
+        # mlx-lm keeps lora_a/lora_b in float32, which promotes x and runs both LoRA matmuls and their VJPs in float32.
+        # CUDA Unsloth (matmul_lora) casts A and B to the activation dtype instead; addmm folds the add into the matmul.
+        u = self.dropout(x) @ self.lora_a.astype(x.dtype)
+        return mx.addmm(self.linear(x), u, self.lora_b.astype(x.dtype), alpha=float(self.scale))
+
+    call._unsloth_original = native
+    return call
+
+
+def _set_mlx_lora_activation_dtype(enabled: bool) -> None:
+    try:
+        from mlx_lm.tuner.lora import LoRALinear as cls
+    except ImportError:
+        return
+    current = cls.__call__
+    original = getattr(current, "_unsloth_original", None)
+    # As with QuantizedLinear: a __call__ someone else rebound keeps its behaviour.
+    if enabled and original is None and getattr(current, "__module__", "").startswith("mlx_lm."):
+        cls.__call__ = _lora_activation_dtype_call(current)
+    elif not enabled and original is not None:
+        cls.__call__ = original
+
+
 def acquire_mlx_training_patches() -> None:
     """Reference-counted because the mlx.core patches are process-wide while trainer runs are not, so an inner run must not unpatch an outer one."""
     global _MLX_TRAINING_PATCH_DEPTH
@@ -743,6 +774,7 @@ def acquire_mlx_training_patches() -> None:
             _set_mlx_index_gradient_stop(True)
             _set_mlx_windowed_attention(True)
             _set_mlx_train_qmm(True)
+            _set_mlx_lora_activation_dtype(True)
         _MLX_TRAINING_PATCH_DEPTH += 1
     _MLX_TRAINING_ACTIVE_DEPTH.set(_MLX_TRAINING_ACTIVE_DEPTH.get() + 1)
 
@@ -757,6 +789,7 @@ def release_mlx_training_patches() -> None:
             _set_mlx_index_gradient_stop(False)
             _set_mlx_windowed_attention(False)
             _set_mlx_train_qmm(False)
+            _set_mlx_lora_activation_dtype(False)
     _MLX_TRAINING_ACTIVE_DEPTH.set(max(0, _MLX_TRAINING_ACTIVE_DEPTH.get() - 1))
 
 
@@ -775,6 +808,7 @@ def pause_mlx_training_patches() -> bool:
         _set_mlx_index_gradient_stop(False)
         _set_mlx_windowed_attention(False)
         _set_mlx_train_qmm(False)
+        _set_mlx_lora_activation_dtype(False)
         return True
 
 
@@ -789,6 +823,7 @@ def resume_mlx_training_patches(paused: bool) -> None:
                 _set_mlx_index_gradient_stop(True)
                 _set_mlx_windowed_attention(True)
                 _set_mlx_train_qmm(True)
+                _set_mlx_lora_activation_dtype(True)
             _MLX_TRAINING_PATCH_DEPTH += 1
     stack = _MLX_TRAINING_PAUSE_STACK.get()
     if stack:
