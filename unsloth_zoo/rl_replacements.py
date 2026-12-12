@@ -4450,10 +4450,12 @@ def grpo_fused_policy_loss(
     completion grid, total_rows * width for a token outside it. Returns UnslothEfficientGRPO's outputs and the
     [rows, width] log-probs; metrics come from grpo_compute_loss on the returned log-probs, so they mean the same."""
     from unsloth_zoo.fused_losses.fused_grpo import fused_linear_grpo_loss
-    hidden = torch.cat([x[0].reshape(-1, x[0].shape[-1]) for x in items])
     device = lm_head.device
-    targets = torch.cat([x[1].reshape(-1).to(device) for x in items])
-    slots = torch.cat([x[2].reshape(-1).to(device) for x in items])
+    # A single block is reused uncopied: the fused op and the log-prob fallback only read hidden.
+    cat = lambda xs: xs[0].contiguous() if len(xs) == 1 else torch.cat(xs)  # noqa: E731
+    hidden = cat([x[0].reshape(-1, x[0].shape[-1]) for x in items])
+    targets = cat([x[1].reshape(-1).to(device) for x in items])
+    slots = cat([x[2].reshape(-1).to(device) for x in items])
     B, W = total_rows, width
     mask = completion_mask.to(device)
 
@@ -6377,9 +6379,10 @@ def grpo_accumulated_loss(
 
         def _score_deferred(items, need_entropy):
             # The deferred lm_head rows scored with the log-prob op: ([rows, W] log-probs, entropies or None)
-            h = torch.cat([_x[0] for _x in items]).unsqueeze(0)
-            t = torch.cat([_x[1] for _x in items]).unsqueeze(0)
-            slots = torch.cat([_x[2] for _x in items])
+            _one = len(items) == 1
+            h = (items[0][0].contiguous() if _one else torch.cat([_x[0] for _x in items])).unsqueeze(0)
+            t = (items[0][1] if _one else torch.cat([_x[1] for _x in items])).unsqueeze(0)
+            slots = items[0][2] if _one else torch.cat([_x[2] for _x in items])
             grid = lambda v: torch.zeros(  # noqa: E731
                 total_rows * _fused_W + 1, dtype = torch.float32, device = slots.device,
             ).index_put((slots,), v[0].to(torch.float32))[:-1].view(total_rows, _fused_W)
