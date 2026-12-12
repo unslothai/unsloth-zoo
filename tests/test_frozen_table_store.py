@@ -1442,6 +1442,24 @@ def test_mmap_read_worker_start_failure_reads_inline_and_leaves_no_late_writer(t
     store.close()
 
 
+def test_mmap_serial_read_copies_one_tile_at_a_time(tmp_path, monkeypatch):
+    # One reader: each np.take stays inside a read tile, so its bounds-checked output buffer stays tile sized.
+    store, plane, full = _disk_store(tmp_path, monkeypatch, 1)
+    real_take, sizes = fts.np.take, []
+
+    def take(source, ids, *args, **kwargs):
+        sizes.append(len(ids))
+        return real_take(source, ids, *args, **kwargs)
+
+    monkeypatch.setattr(fts.np, "take", take)
+    ids = torch.arange(0, 4096, 3)
+    out = torch.empty((ids.numel(), plane.row_bytes), dtype=torch.uint8)
+    store._read_mmap(plane, ids, out)
+    assert torch.equal(out.view(torch.bfloat16), full[ids])
+    assert sizes and max(sizes) <= 64 and sum(sizes) == ids.numel()
+    store.close()
+
+
 def test_mmap_read_concurrency_never_exceeds_the_stores_thread_count(tmp_path, monkeypatch):
     import time
 

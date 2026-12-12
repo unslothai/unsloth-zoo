@@ -1241,7 +1241,11 @@ class FrozenTableStore:
         if n <= 1 or (self.mode == "ram" and uniq.numel() <= step) or getattr(self, "_read_submit_failed", False):
             for s, local, a, b in segments:
                 with slots:
-                    np.take(s.view.numpy(), local.numpy(), axis=0, out=out[a:b].numpy())
+                    source, ids, dst = s.view.numpy(), local.numpy(), out[a:b].numpy()
+                    # NumPy buffers take's output with its default bounds-checking mode.
+                    for lo in range(0, b - a, step):
+                        hi = min(lo + step, b - a)
+                        np.take(source, ids[lo:hi], axis=0, out=dst[lo:hi])
             return
         tasks = []
         for s, local, a, b in segments:
