@@ -1697,6 +1697,7 @@ def test_a_sized_budget_yields_while_its_trees_emit_slower_than_plain_steps():
     poor = reply(0.45)   # the trained block's chain emits under two tokens
     controller.plain_cost[1] = _Ema(0.01, 2)
     rounds(poor, 1, 0.016, first_use = True)
+    assert not budget._recent[0].count   # untimed widths are priced in prior units, not seconds
     rounds(poor, 2, 0.016, count = 15)
     assert yields(poor)   # fewer than sixteen timed trees: the chain decides
     rounds(poor, 2, 0.016, count = 1)
@@ -1724,6 +1725,25 @@ def test_a_sized_budget_yields_while_its_trees_emit_slower_than_plain_steps():
     controller.plain_cost[1] = _Ema(0.01, 2)
     rounds(reply(0.45), 0, 0.016, count = 40)
     assert yields(poor)   # the load's trees now emit under one token a plain step
+    rounds(reply(0.45), 0, 0.016, count = 64)
+    # Yet after three yields trees run until one is sampled (a reply's first tree and its first round ask alike),
+    assert [yields(poor) for _ in range(5)] == [True, True, True, False, False]
+    budget.observe(3, [], 0.016)
+    assert [yields(poor) for _ in range(7)] == [True] * 6 + [False]   # and a sample that stays poor doubles the wait.
+    budget.observe(8, [0, 1, 2, 3, 4], 0.016, first_use = True)   # one serving this reply well, timed or not,
+    assert budget._rate() * 0.01 < 1 and not yields(poor)   # resumes trees before the load's rate does.
+    rounds(reply(0.45), 0, 0.016, count = 8)
+    assert [yields(poor) for _ in range(3)] == [True] * 3
+    controller.plain_cost[1] = _Ema(1.0, 2)
+    assert not yields(poor)   # trees that beat plain steps clear the wait,
+    controller.plain_cost[1] = _Ema(0.01, 2)
+    budget.observe(3, [], 0.016)
+    assert [yields(poor) for _ in range(4)] == [True, True, True, False]   # so the next poor stretch waits three again.
+    for _ in range(5):
+        budget.observe(3, [], 0.016)
+        assert not all([yields(poor) for _ in range(49)])
+    assert budget._probe_after == 48   # at most
+    budget.observe(3, [], 0.016)
     for position in range(7):
         poor.draft[position].value = 0.6
     assert not yields(poor)   # a chain over two tokens keeps trees, whatever their rate
