@@ -4444,7 +4444,7 @@ def grpo_fused_policy_loss(
     [rows, width] log-probs; metrics come from grpo_compute_loss on the returned log-probs, so they mean the same."""
     from unsloth_zoo.fused_losses.fused_grpo import fused_linear_grpo_loss
     device = lm_head.device
-    # One deferred block (one forward, the common case) is reused, not copied: the fused op only reads hidden.
+    # A single block is reused uncopied: the fused op and the log-prob fallback only read hidden.
     cat = lambda xs: xs[0].contiguous() if len(xs) == 1 else torch.cat(xs)  # noqa: E731
     hidden = cat([x[0].reshape(-1, x[0].shape[-1]) for x in items])
     targets = cat([x[1].reshape(-1).to(device) for x in items])
@@ -6372,7 +6372,6 @@ def grpo_accumulated_loss(
 
         def _score_deferred(items, need_entropy):
             # The deferred lm_head rows scored with the log-prob op: ([rows, W] log-probs, entropies or None)
-            # One deferred block is reused, not copied (the log-prob op only reads its hidden rows).
             _one = len(items) == 1
             h = (items[0][0].contiguous() if _one else torch.cat([_x[0] for _x in items])).unsqueeze(0)
             t = (items[0][1] if _one else torch.cat([_x[1] for _x in items])).unsqueeze(0)
