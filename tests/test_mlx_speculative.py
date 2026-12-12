@@ -542,7 +542,8 @@ def test_a_trimmed_round_verifies_the_width_its_drafts_pay_for(monkeypatch):
         pytest.skip("the engine round below needs real mlx streams and mlx_vlm.speculative; the controller checks above ran")
     from unsloth_zoo.mlx.speculative import ContextDrafter, ContextRow, mx
     c = DraftController(max_depth = 7, max_copy = 12, min_window = 4, probe_every = 2, probe_backoff = 8)
-    c.trims, c.cycle_cost[1], s = True, controller.cycle_cost[1], [RowState(c.new_reply(), remaining = 200)]
+    c.trims, c.cycle_cost[1], s = True, _CycleCosts(), [RowState(c.new_reply(), remaining = 200)]
+    [c.cycle_cost[1].observe(w, 0.02 + 0.002 * w) for w in range(2, 9) for _ in range(2)]   # cycles priced like the verifies below
     assert c.plan(s).kind == "plain" and [c.record_plain(s, 4, 0.058, 0.0145) for _ in range(2)]
     c.verify_cost.update({1: {w: _Ema(0.02 + 0.002 * w, 5) for w in range(2, 9)}, 2: {11: _Ema(0.04, 5)}})
     c.draft_cost[7], c.steps, c._next_probe, c._credit, c._measured_at[(1, "plain")] = _Ema(0.005, 5), 100.0, 0.0, 1.0, 100.0
@@ -556,6 +557,8 @@ def test_a_trimmed_round_verifies_the_width_its_drafts_pay_for(monkeypatch):
     emitted = _bare_engine(SpeculativeEngine, controller = c, drafter = drafter, _rows = r, _cache = [], _stream = mx.default_stream(mx.default_device()), _verify = lambda x: (mx.zeros((2, x.shape[1], 4)), mx.zeros((2, x.shape[1], 4)), SimpleNamespace(validate = lambda _a: None, commit = committed.append)), _observe_extension = lambda *_a: None, _prepare_next_plan = lambda: None, _time_cycle = lambda *_a: None)._round(mixed, s2)
     c.record_round(RoundPlan("round", rows = (RowPlan("draft", 2), RowPlan("draft", 5)), split = True), s2, [1, 1], seconds = 0.06, draft_seconds = 0.01)
     c.draft_acceptance[:], s[0].stats.draft[:], c.verify_cost[1], c._current, c._next_probe, s[0].stats.probe_at["draft"] = [_Ema(0.1, 50) for _ in range(7)], [_Ema(0.1, 50) for _ in range(7)], {w: _Ema(0.03 + 0.005 * w, 5) for w in range(2, 9)}, (1, "plain"), 1000, s[0].stats.tokens
+    c.cycle_cost[1] = _CycleCosts()
+    [c.cycle_cost[1].observe(w, 0.03 + 0.005 * w) for w in range(2, 9) for _ in range(2)]
     d2, d7 = (c._regret(RoundPlan("round", rows = (RowPlan("draft", d),)), RoundPlan("plain", 4), s) for d in (2, 7))
     assert sizes == [8, 8] and emitted == [[10, 11, 12, 99], [*range(50, 60), 88]] and [row.draft_n_accepted for row in r] == [3, 10] and committed == [[4, 11]] and c.draft_cost[7].count == 7 and c.draft_cost[3].value is None and c.draft_cost[2].value is None and d2 < (d2 + d7) / 2 < d7 and [(setattr(c, "_credit", cr) or (c.plan(s), dict(c._probing_sources))) for cr in ((d2 + d7) / 2, d7 + 1e-3)] == [(RoundPlan("plain", 4), {}), (RoundPlan("round", rows = (RowPlan("draft", 7),), split = True, trim = True), {0: "draft"})] and [SpeculativeEngine(SimpleNamespace(language_model = SimpleNamespace()), DraftController(max_depth = 3, fixed_depth = f), drafter).controller.draft_depth(2) for f in (False, True)] == [7, 2] and DraftController(max_depth = 7).draft_depth(3) == 3
     waited, done, live = [], SimpleNamespace(finished = True, draft = SimpleNamespace(prefetched = "unread")), SimpleNamespace(finished = False, draft = SimpleNamespace(prefetched = "next", prefetched_confidence = "sure"))
@@ -600,6 +603,34 @@ def test_drafter_confidences_are_calibrated_against_acceptance():
     fresh = _Calibration(2)
     assert fresh.expected([1.1, 0.9]) == pytest.approx(2.33)
     assert fresh.expected([0.9, -0.1]) == pytest.approx(2.53)
+
+
+@pytest.mark.parametrize("drafting", [(True,) * 3, (True,) * 4, (True, True, True, False)])
+def test_a_batch_falls_back_to_plain_when_its_trimmed_cycles_cost_more_than_their_verifies(drafting):
+    # Each row drafts its next block after the verify: the verify alone looks cheap, the completed cycle does not.
+    # The cycles were timed on three rows; a batch of another size in their bucket prices its rounds from them, not from a new warm-up,
+    # and a round with a row that cannot draft, or a row choosing between copying and drafting, still pays that block.
+    def planned(cycle_seconds):
+        c = DraftController(max_depth = 7)
+        c.trims, c.draft_block_depth = True, 7
+        c.draft_acceptance = [_Ema(0.8, 500) for _ in range(7)]
+        c.plain_cost[4] = _Ema(0.02, 5)
+        c.verify_cost[4] = {w: _Ema(0.02 + 0.004 * w, 5) for w in range(2, 9)}
+        c.draft_cost[7] = _Ema(1e-5, 5)
+        timed = [RowState(c.new_reply(), remaining = 500) for _ in range(3)]
+        for width in range(2, 9):
+            for _ in range(2):
+                c.observe_cycle(RoundPlan("round", rows = (RowPlan("draft", width - 1),) * 3, trim = True), timed, cycle_seconds(width))
+        c.copy_acceptance = _Ema(0.79, 500)
+        copying = [RowState(c.new_reply(), copy_available = 7, remaining = 500) for _ in drafting]
+        rows = [RowState(c.new_reply(), can_draft = d, remaining = 500) for d in drafting]
+        mixed = RoundPlan("round", rows = tuple(RowPlan("draft", 7) if d else RowPlan() for d in drafting))
+        # Each drafting row pays its share of the bucket's cycle beyond the verify.
+        share = sum(drafting) / len(drafting) * (cycle_seconds(8) - 0.052)
+        assert c.round_seconds(mixed, rows) == pytest.approx(0.052 + share, abs = 1e-3)
+        return c.plan(rows).kind, c._round_at(8, copying).rows[0].source
+    assert planned(lambda w: 0.14 + 0.004 * w) == ("plain", "copy")
+    assert planned(lambda w: 0.02 + 0.004 * w) == ("round", "draft")
 
 
 def test_completed_cycle_costs_keep_width_coverage_and_clip_stalls():
@@ -704,15 +735,38 @@ def test_unlucky_rounds_do_not_end_drafting():
 
 
 def test_plain_must_beat_drafting_at_the_rates_the_loads_samples_allow():
-    # Depth 2 at rates 0.8 runs 1.13x plain at these costs, at 0.4 0.72x: four samples of 0.4 do not rule 0.8 out, forty do.
     for optimistic, first in ((True, "round"), (False, "plain")):
         controller = DraftController(max_depth = 2, can_copy = False, **({} if optimistic else {"optimism": 0.0}))
-        controller._warmup, controller._next_probe, controller.plain_cost[1], controller.draft_acceptance, controller.verify_cost[1], controller.draft_cost = [], float("inf"), _Ema(1.0), [_Ema(0.4, 4) for _ in range(2)], {w: _Ema(1.7 + 0.03 * (w - 1)) for w in (2, 3)}, {d: _Ema(0.2 * d) for d in (1, 2)}
+        controller._warmup, controller._next_probe, controller.plain_cost[1], controller.draft_acceptance, controller.verify_cost[1], controller.draft_cost = [], float("inf"), _Ema(1.0), [_Ema(0.4, 4) for _ in range(2)], {w: _Ema(1.4 + 0.03 * (w - 2)) for w in (2, 3)}, {d: _Ema(0.2 * d) for d in (1, 2)}
         choose = lambda states: controller._choose([RoundPlan("plain", 8)] + [controller._round_at(w, states) for w in (2, 3)], states, 1)[0].kind
         assert choose(states := [RowState(controller.new_reply())]) == first
         controller.draft_acceptance[:] = [_Ema(0.4, 40) for _ in range(2)]  # samples the load gathers while this reply runs
         assert choose(states) == "plain"
+        if optimistic:   # the doubt fades over plain steps; a probe's round leaves it faded, a chosen round restores it
+            controller.draft_acceptance[:] = [_Ema(0.4, 4) for _ in range(2)]
+            controller.record_plain(states, 4 * controller.doubt_half_life, 1.0)
+            for reference, kind in ((1.0, "plain"), (None, "round")):
+                controller._reference = reference
+                controller.record_round(RoundPlan("round", rows = (RowPlan("draft", 1),)), states, [1], seconds = 1.6, first_use = True)
+                assert choose(states) == kind
     assert _upper(0.0, 8, 2.0) == pytest.approx(1 / 3) and 0.4 < _upper(0.4, 4000, 2.0) < 0.42
+
+
+def test_a_rounds_unpriced_wall_time_scales_its_score_and_probe_charges():
+    controller = DraftController(max_depth = 2, can_copy = False)
+    controller.plain_cost[1], controller.verify_cost[1], controller.draft_cost = _Ema(1.0), {2: _Ema(1.4, 2), 3: _Ema(1.45, 2)}, {d: _Ema(0.2 * d) for d in (1, 2)}
+    plan, rival = (controller._round_at(w, states := [RowState(controller.new_reply())]) for w in (2, 3))
+    for record, wall in ((replace(plan, split = True), 3.0), (plan, 1.5), (plan, 1.5), (plan, 0.5)):   # a split round is no sample
+        controller.record_round(record, states, [1], seconds = 1.6, draft_seconds = 0.2)
+        controller.observe_interval(wall * controller.round_seconds(plan, states))
+    scale, reference = controller.round_overhead[1].value, controller.score(plan, states)   # three samples, a wall below its price counted as it
+    assert scale == pytest.approx(1.5 - 0.5 / 3) and reference * controller.round_seconds(plan, states) * scale == pytest.approx(states[0].stats.expected(plan.rows[0]))
+    assert controller._regret(plan, rival, states) == pytest.approx(controller.round_seconds(plan, states) * scale * (1 - controller.score(plan, states, planning = False) / controller.score(rival, states)))
+    controller._credit, controller._reference = 0.0, reference
+    controller.record_round(plan, states, [0], seconds = 1.6)   # a probe pays for the wall time its rate is scored at
+    assert controller._credit == pytest.approx(controller.explore_fraction * 1.6 * scale - 1.6 * scale * (1 - 1 / (1.6 * scale * reference)))
+    controller.record_plain(states, 64 * controller.stale_after, 1.0)   # its excess decays while plain runs
+    assert controller.round_overhead[1].value == pytest.approx(1.0)
 
 
 def test_a_fresh_loads_first_reply_drafts_on_its_own_accepted_rounds():
@@ -1673,3 +1727,69 @@ def test_a_drafting_rows_step_carries_its_capture_but_no_rope_deltas():
     engine = _bare_engine(SpeculativeEngine, lm = lm, _mrope = True, _rows = [row])
     assert engine._kwargs() == {"return_hidden": True}
     assert lm._rope_deltas.tolist() == [[2]]
+
+
+def test_overhead_sampling_boundaries():
+    controller = DraftController(max_depth = 2, can_copy = False)
+    controller.plain_cost[1], controller.verify_cost[1], controller.draft_cost = _Ema(1.0), {2: _Ema(1.4), 3: _Ema(1.45)}, {d: _Ema(0.2 * d) for d in (1, 2)}
+    states = [RowState(controller.new_reply())]
+    plan = controller._round_at(2, states)
+    expected = lambda: sum(state.stats.expected(row) for row, state in zip(plan.rows, states))
+    for record in (plan, replace(plan, split = True)):   # a width measured once, then a split round measuring it
+        controller.record_round(record, states, [1], seconds = 1.6, draft_seconds = 0.2)
+        controller.observe_interval(3 * controller.round_seconds(plan, states))
+    assert not controller.round_overhead and controller.verify_cost[1][plan.width].count == 2
+    for after in (lambda: controller.record_plain(states, 4, 4.0, 1.0),
+                  lambda: controller.record_round(plan, states, [1], seconds = 1.6, first_use = True),
+                  lambda: controller.observe_cycle(plan, states, 2.0, cold = True)):
+        controller.record_round(plan, states, [1], seconds = 1.6)
+        after()
+        controller.observe_interval(3 * controller.round_seconds(plan, states))
+    assert not controller.round_overhead
+    for wall in (1.5, 1.5, 0.5):
+        controller.record_round(plan, states, [1], seconds = 1.6)
+        controller.observe_interval(wall * controller.round_seconds(plan, states))
+        if controller.round_overhead[1].count == 1:   # one sample does not move the price yet
+            assert controller.score(plan, states) * controller.round_seconds(plan, states) == pytest.approx(expected())
+    controller.record_round(plan, states, [1], seconds = 1.6)
+    controller.observe_interval(10 * controller.round_seconds(plan, states))   # an outlier counts as twice the price
+    assert controller.round_overhead[1].value == pytest.approx(4 / 3 + 0.25 * (2.0 - 4 / 3))
+    for seconds in (1.6, 10 * controller.round_seconds(plan, states)):   # the second stalls: it pays its capped price
+        reference, scale = controller.score(plan, states), controller.round_overhead[1].value
+        charged = min(seconds * scale, controller._STALL_RATIO * controller.round_seconds(plan, states) * scale)
+        controller._credit, controller._reference = 0.0, reference
+        controller.record_round(plan, states, [0], seconds = seconds)
+        assert controller._credit == pytest.approx(controller.explore_fraction * seconds * scale - charged * (1 - 1 / (charged * reference)))
+
+
+def test_a_trimmed_round_samples_its_overhead_once_its_cycles_are_timed():
+    controller = DraftController(max_depth = 2, can_copy = False)
+    controller.trims, controller.plain_cost[1], controller.verify_cost[1] = True, _Ema(1.0), {3: _Ema(1.45, 2)}
+    states = [RowState(controller.new_reply())]
+    plan = RoundPlan("round", rows = (RowPlan("draft", 2),), split = True, trim = True)
+    sample = lambda: (controller.record_round(plan, states, [2], seconds = 1.6), controller.observe_interval(1.5 * controller.round_seconds(plan, states)))
+    sample()
+    assert not controller.round_overhead
+    for width in (2, 3, 2, 3):
+        controller.observe_cycle(replace(plan, rows = (RowPlan("draft", width - 1),)), states, 1.8)
+    controller.record_round(plan, states, [2], seconds = 1.6)
+    controller.observe_cycle(plan, states, 2.5, cold = True)
+    controller.observe_interval(1.5 * controller.round_seconds(plan, states))
+    assert not controller.round_overhead
+    sample()
+    assert controller.round_overhead[1].count == 1
+
+
+def test_a_close_plain_rival_is_probed_only_once_its_price_is_stale():
+    # Rounds win by under the probe margin; plain samples no acceptance, so only a stale price warrants its windows.
+    controller = DraftController(max_depth = 2, can_copy = False, optimism = 0.0)
+    controller._warmup, controller.plain_cost[1], controller.verify_cost[1], controller.draft_cost = [], _Ema(1.0), {2: _Ema(1.6)}, {1: _Ema(0.1)}
+    controller.draft_acceptance[:] = [_Ema(0.9, 400), _Ema(0.9, 400)]
+    states = [RowState(controller.new_reply())]
+    candidates = [RoundPlan("plain", 8), controller._round_at(2, states)]
+    assert controller.score(candidates[0], states) * controller.probe_margin >= controller.score(candidates[1], states) > controller.score(candidates[0], states) * controller.plain_margin
+    controller.steps, plain = 2000, controller._identity(candidates[0], 1)
+    for measured, probed in ((1990, False), (2000 - controller.stale_after, True)):
+        controller._next_probe, controller._measured_at[plain], controller._credit = 0, measured, 10.0
+        chosen, probing = controller._choose(candidates, states, 1)
+        assert (chosen.kind, probing) == (("plain", True) if probed else ("round", False))
