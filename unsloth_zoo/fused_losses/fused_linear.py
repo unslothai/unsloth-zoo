@@ -2213,7 +2213,7 @@ def _score_tail(hidden, weight, bias, ids, inset, inv_t, scale, cap, compute_dty
     V = weight.shape[0]
     out = torch.zeros(N, device = weight.device, dtype = _stat_dtype(compute_dtype))
     w = weight.to(compute_dtype).t()
-    # Keep the same conservative tile limit even when reusing logits for the transform.
+    # 16 B per element: headroom over the in place fp32 tile and the logsumexp temporaries.
     step = max(1, min(N, (1 << 26) // max(V, 1), _budget_bytes(weight.device) // (16 * max(V, 1))))
     if rows != 0:
         step = max(1, min(step, abs(rows)))
