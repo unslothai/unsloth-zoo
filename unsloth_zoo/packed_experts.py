@@ -68,7 +68,7 @@ PACKED_EXPERT_STATS = {"calls": 0, "chunks": 0, "fused": 0}
 _TORCH_CHUNK_ELEMS = 1 << 24
 
 
-# FP4 expert packing tile: 128 MiB of FP32 per tile was as fast as or faster than a whole eight-expert batch on L4.
+# FP4 expert packing tile in FP32 values (128 MiB).
 _EXPERT_TILE_ELEMS = 1 << 25
 
 
@@ -1332,8 +1332,7 @@ def quantize_experts_nvfp4(rows, dtype = torch.bfloat16, transposed = False, chu
             w = rows[e0:e1].to(torch.float32)
             amax = w.abs().amax(dim = (1, 2))
         else:
-            # Row tiles keep the FP32 working copy near _EXPERT_TILE_ELEMS; the max is exact in any order, so the
-            # per-expert global scale is the same as a whole-matrix reduction.
+            # Max is exact in any order, so the tiled amax gives the same global scale.
             w = None
             amax = torch.zeros(n, dtype = torch.float32, device = rows.device)
             for r0 in range(0, N, step):

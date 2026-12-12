@@ -6,7 +6,7 @@ import unsloth_zoo.packed_experts as pe
 
 
 def _ref_nvfp4(rows, chunk_experts, method):
-    # One-pass reference: the whole expert batch in FP32 at once (the previous body).
+    # The previous one-pass body.
     method = pe.nvfp4_weight_quant_method(method)
     top = pe._E4M3_MAX_4OVER6 if method == "4over6" else pe._E4M3_MAX
     E, N, K = rows.shape
