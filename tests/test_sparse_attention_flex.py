@@ -1146,10 +1146,13 @@ class _SyntheticDSAIndexer(torch.nn.Module):
         self.layer_idx = 0
 
 
+def _synthetic_rope(q, k, cos, sin, unsqueeze_dim = 2):
+    return q * cos.unsqueeze(unsqueeze_dim), k * sin.unsqueeze(unsqueeze_dim)
+
+
 def _synthetic_select(indexer, x, qr, mask):
     cos = sin = torch.ones(1, x.shape[1], indexer.qk_rope_head_dim, device = x.device)
-    rope = lambda q, k, cos, sin, unsqueeze_dim = 2: (q * cos.unsqueeze(unsqueeze_dim), k * sin.unsqueeze(unsqueeze_dim))
-    return sb.dsa_select_topk(indexer, x, qr, (cos, sin), mask, None, rope, "dsa_synthetic")
+    return sb.dsa_select_topk(indexer, x, qr, (cos, sin), mask, None, _synthetic_rope, "dsa_synthetic")
 
 
 @pytest.mark.parametrize("mask_kind", ["bool", "float", "bool_batch1"])
