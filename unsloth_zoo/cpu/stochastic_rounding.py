@@ -404,8 +404,7 @@ def enable_cpu_bf16_stochastic_rounding(optimizer, seed = 3407):
                     p.grad = grad
             return loss
         if indexed_groups[0] < len(optimizer.param_groups):
-            # add_param_group between steps: index the new groups in parameter order, as an optimizer built with
-            # them (a resume) does, not in the order their weights first get a gradient.
+            # add_param_group: index new groups in parameter order, as a resumed optimizer does.
             for group in optimizer.param_groups[indexed_groups[0]:]:
                 for p in group["params"]:
                     indices.setdefault(id(p), len(indices))

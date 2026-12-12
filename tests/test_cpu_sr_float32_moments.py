@@ -178,8 +178,7 @@ def test_resume_with_bfloat16_moments_opt_out_keeps_torch_cast(monkeypatch):
 
 @pytest.mark.parametrize("native_on", [False, True])
 def test_group_added_mid_run_gets_the_noise_of_a_rebuilt_optimizer(native_on, monkeypatch):
-    """add_param_group([p, q]) then a step where only q has a gradient: q's rounding noise must match an optimizer
-    built with both groups (what a resume rebuilds), not depend on which new weight got a gradient first."""
+    """q's noise after add_param_group([p, q]) must match an optimizer built with both groups (a resume)."""
     _native_or_skip(native_on, monkeypatch)
     g = torch.Generator().manual_seed(0)
     start = [torch.randn(N, generator = g).to(torch.bfloat16) for _ in range(3)]
