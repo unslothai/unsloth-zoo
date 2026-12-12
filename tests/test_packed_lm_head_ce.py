@@ -167,6 +167,77 @@ def test_label_smoothing_scores_the_head_forward():
     torch.testing.assert_close(loss, ref, rtol = 1e-5, atol = 1e-6)
 
 
+class _RowCountingHead(PackedHead):
+    def __init__(self, table):
+        super().__init__(table)
+        self.max_rows = self.total_rows = 0
+
+    def forward(self, x):
+        rows = x.reshape(-1, x.shape[-1]).shape[0]
+        self.max_rows, self.total_rows = max(self.max_rows, rows), self.total_rows + rows
+        return super().forward(x)
+
+
+def _smoothed_reference(hidden, table, labels, label_smoothing = 0.0, bias = None, softcap = 0.0):
+    z = hidden.double() @ table.double().t()
+    if bias is not None:
+        z = z + bias.double()
+    if softcap:
+        z = torch.tanh(z / softcap) * softcap
+    shifted = torch.cat((labels[:, 1:], torch.full_like(labels[:, :1], -100)), 1).reshape(-1)
+    return torch.nn.functional.cross_entropy(z.reshape(-1, z.shape[-1]), shifted, ignore_index = -100,
+                                             label_smoothing = label_smoothing)
+
+
+@pytest.mark.parametrize("transform", [{"label_smoothing": 0.1}, {"bias": True},
+                                       {"label_smoothing": 0.2, "logit_softcapping": 3.0, "bias": True}])
+def test_packed_head_smoothing_or_bias_scores_supervised_row_chunks(monkeypatch, transform):
+    import unsloth_zoo.fused_losses.cross_entropy_loss as ce
+
+    monkeypatch.setattr(ce, "_MODULE_HEAD_ROWS", 16)
+    torch.manual_seed(8)
+    V, H = 300, 32
+    table = torch.randn(V, H) * 0.3
+    bias = torch.randn(V) * 0.5 if transform.get("bias") else None
+    kwargs = {k: v for k, v in transform.items() if k != "bias"}
+    if bias is not None:
+        kwargs["logits_bias"] = bias
+    hidden = torch.randn(4, 64, H, requires_grad = True)
+    labels = torch.randint(0, V, (4, 64))
+    labels[:, :20] = -100
+    head = _RowCountingHead(table)
+    loss = unsloth_fused_ce_loss(None, hidden, None, None, labels, lm_head_module = head, **kwargs)
+    loss.backward()
+    supervised = int((torch.cat((labels[:, 1:], torch.full_like(labels[:, :1], -100)), 1) != -100).sum())
+    assert head.max_rows <= 16 and head.total_rows == supervised
+    h64 = hidden.detach().double().requires_grad_()
+    ref = _smoothed_reference(h64, table, labels, transform.get("label_smoothing", 0.0), bias,
+                              transform.get("logit_softcapping", 0.0))
+    ref.backward()
+    torch.testing.assert_close(loss.double(), ref, rtol = 1e-6, atol = 1e-6)
+    torch.testing.assert_close(hidden.grad.double(), h64.grad, rtol = 1e-5, atol = 1e-7)
+
+
+def test_packed_head_trainable_bias_keeps_the_all_rows_forward(monkeypatch):
+    import unsloth_zoo.fused_losses.cross_entropy_loss as ce
+
+    monkeypatch.setattr(ce, "_MODULE_HEAD_ROWS", 16)
+    torch.manual_seed(9)
+    V, H = 60, 16
+    table = torch.randn(V, H) * 0.3
+    bias = (torch.randn(V) * 0.5).requires_grad_()
+    hidden = torch.randn(2, 30, H, requires_grad = True)
+    labels = torch.randint(0, V, (2, 30))
+    head = _RowCountingHead(table)
+    loss = unsloth_fused_ce_loss(None, hidden, None, None, labels, lm_head_module = head, logits_bias = bias)
+    loss.backward()
+    assert head.max_rows == 60
+    b64 = bias.detach().double().requires_grad_()
+    ref = _smoothed_reference(hidden.detach(), table, labels, bias = b64)
+    ref.backward()
+    torch.testing.assert_close(bias.grad.double(), b64.grad, rtol = 1e-5, atol = 1e-7)
+
+
 def _rows_into_pass(monkeypatch):
     seen = []
     impl = packed_head._packed_head_pass_impl

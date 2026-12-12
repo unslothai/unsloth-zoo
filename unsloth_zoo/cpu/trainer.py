@@ -723,6 +723,23 @@ def _args_checkpointing_off(training_args):
         training_args.activation_checkpointing = False
 
 
+def _trl_flattens_batch(model, training_args):
+    if getattr(training_args, "padding_free", False):
+        return True
+    if not getattr(training_args, "packing", False) or _packing_strategy(training_args) not in _PADDING_FREE_STRATEGIES:
+        return False
+    try:
+        from importlib.metadata import version
+        from packaging.version import Version
+        if Version(version("trl")) < Version("1.19.0"):
+            return True
+    except Exception:
+        return True
+    config = getattr(model, "config", None)
+    text = getattr(config, "get_text_config", lambda: config)()
+    return bool(set(getattr(text, "layer_types", None) or []) - {"full_attention", "sliding_attention"})
+
+
 def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
     """use_gradient_checkpointing = "unsloth" on CPU means offloading to host RAM, which is where activations already
     live, so it is plain recomputation (one more forward per step). When the activations of a full micro-batch fit in
@@ -752,6 +769,18 @@ def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
         str(_name(getattr(training_args, "loss_type", None) or "nll")) == "nll" and any(
         candidate is not None and vars(candidate).get("_unsloth_cpu_chunked_ce", False) and chunked_ce_head_ready(candidate)
         for candidate in (model, getattr(model, "base_model", None), getattr(getattr(model, "base_model", None), "model", None)))
+    # Flattened into one row, eager / math-path scores scale with (batch x length)^2, not batch x length^2.
+    if _trl_flattens_batch(model, training_args):
+        batch, length = 1, batch * length
+    multiple = getattr(training_args, "pad_to_multiple_of", None)
+    if multiple == "auto":
+        # TRL >= 1.20 resolves "auto" in SFTTrainer.__init__, after this runs.
+        config = getattr(model, "config", None)
+        text = getattr(config, "get_text_config", lambda: config)()
+        attention = getattr(text, "_attn_implementation", None) or getattr(config, "_attn_implementation", None)
+        multiple = 128 if attention == "sdpa" else None
+    if isinstance(multiple, int) and not isinstance(multiple, bool) and multiple > 1:
+        length = -(-length // multiple) * multiple
     estimate = _activation_bytes_without_checkpointing(model, batch, length, chunked, parts = True)
     available = available_ram()
     if estimate is None or available is None:
