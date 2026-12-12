@@ -409,13 +409,13 @@ def _dequantize_full_expert_weights_unsloth(weight, scale, target_dtype):
     bm, bn, _ = _expert_scale_block(weight, scale, M, N, p, q)
     vbm, vbn, vhalf = _expert_scale_block(weight, scale, M, N, p, q, vectorized = True)
     if (vbm, vbn, vhalf) != (bm, bn, None) and (
-        not torch.equal(_expert_scale_rows(M, p, bm, None), _expert_scale_rows(M, p, vbm, vhalf))
-        or not torch.equal(torch.arange(N) // bn, torch.arange(N) // vbn)
+        not torch.equal(_expert_scale_rows(M, p, bm, None, "cpu"), _expert_scale_rows(M, p, vbm, vhalf, "cpu"))
+        or not torch.equal(torch.arange(N, device = "cpu") // bn, torch.arange(N, device = "cpu") // vbn)
     ):
         # The kernel's single-tile mapping disagrees with the declared layout (concatenated gate/up halves):
         # the vectorized path decodes it, so both devices read the same scales.
         return None
-    if bm != bn or bm & (bm - 1):
+    if bm != bn or bm <= 0 or bm & (bm - 1):
         # weight_dequant_block uses one BLOCK_SIZE for both axes, and tl.arange needs a power of two;
         # fall through to caller.
         return None

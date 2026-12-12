@@ -341,3 +341,16 @@ def test_trainable_bank_across_chunks_keeps_one_full_copy(monkeypatch):
     assert out.shape == (16, 1024, 1024)
     # Result + the expanded scales autograd keeps; a second converted bank would add another result_bytes.
     assert torch.cuda.max_memory_allocated() - base < 2.5 * result_bytes
+
+
+def test_triton_layout_check_ignores_the_default_device(triton_route):
+    w, s, ref = _concatenated_halves(2, 128, 128, (96, 96))
+    with torch.device("meta"):
+        assert F._dequantize_full_expert_weights_unsloth(w, s, torch.float32) is None
+
+
+def test_an_empty_bank_never_reaches_the_kernel(triton_route):
+    w = torch.zeros(2, 0, 0).to(torch.float8_e4m3fn)
+    s = torch.ones(2, 1, 2)
+    assert F._dequantize_full_expert_weights_unsloth(w, s, torch.float32) is None
+    assert triton_route == []
