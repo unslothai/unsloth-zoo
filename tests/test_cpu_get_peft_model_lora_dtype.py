@@ -29,8 +29,7 @@ from _tiny_qwen3 import tiny_snapshot  # noqa: E402
 
 @pytest.fixture(autouse = True)
 def _native_bf16_cpu(monkeypatch):
-    # These tests are about lora_dtype on a bfloat16 model, not the host. Since #3667 a CPU without native bf16
-    # (AMX / AVX512-BF16, e.g. the AVX2 CI runners) loads a bfloat16 request as float32, so pin native bf16.
+    # Since #3667, CPUs without AMX/AVX512-BF16 load bf16 as float32, so pin native bf16 for host-independent tests.
     from unsloth_zoo.cpu import runtime
 
     monkeypatch.setenv("UNSLOTH_CPU_BF16", "1")
