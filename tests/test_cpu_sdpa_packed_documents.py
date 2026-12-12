@@ -288,3 +288,43 @@ def test_segment_detection_checks_in_bounded_stripes(monkeypatch):
     segments, largest = _largest_op_output(lambda: ops._packed_causal_segments(mask, seq, seq))
     assert segments == [[128, 384], [300, 212]]
     assert largest <= 1 << 13, largest  # index vectors and one stripe; the mask itself is 512 KB
+
+
+@pytest.mark.parametrize("rows", [[[64] * 16], [[77, 99, 117, 159] * 2 + [24]], [[40, 7, 81, 1, 31] * 6 + [64]]])
+def test_packed_spans_skip_row_sized_slice_gradients(mapping, monkeypatch, rows):
+    # One slice per document made autograd zero and accumulate a whole-row Q/K/V gradient for every document.
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from unsloth_zoo.cpu import ops
+    table, original = mapping
+    seq = sum(rows[0])
+    mask = _packed_mask(rows)
+    go = torch.randn(1, seq, 4, 32, generator = torch.Generator().manual_seed(1))
+    assert ops.patch_cpu_sdpa_packed_documents() is True
+
+    class Count(TorchDispatchMode):
+        slice_bytes = 0
+
+        def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+            out = func(*args, **(kwargs or {}))
+            if func is torch.ops.aten.slice_backward.default:
+                Count.slice_bytes += out.nbytes
+            return out
+
+    def run():
+        Count.slice_bytes = 0
+        q, k, v = _qkv(1, seq)
+        o = table["sdpa"](_Attn(), q, k, v, mask, dropout = 0.0, scaling = None)[0]
+        with Count():
+            o.backward(go)
+        return [o.detach(), q.grad, k.grad, v.grad], Count.slice_bytes
+
+    grouped, grouped_bytes = run()
+    plain_views = lambda tensors, ranges: [tuple(x[:, :, a:b] for x in tensors) for a, b in ranges]
+    monkeypatch.setattr(ops, "_packed_qkv_views", plain_views, raising = False)
+    plain, plain_bytes = run()
+    assert ops.SDPA_PACKED_ENGAGED[0] == 2
+    for a, b in zip(grouped, plain):
+        assert torch.equal(a, b)
+    row_bytes = seq * (4 + 2 + 2) * 32 * 4
+    assert plain_bytes >= 8 * row_bytes
+    assert grouped_bytes <= 2 * row_bytes, (grouped_bytes, row_bytes)

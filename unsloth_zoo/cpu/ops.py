@@ -1036,6 +1036,39 @@ def _packed_spans(lengths, multiple = None):
     return spans
 
 
+def _packed_qkv_views(tensors, ranges):
+    # A separate slice backward per document zeroes an entire packed row each time.
+    # Rounded spans can overlap. Split disjoint spans together, leaving gaps unused.
+    if len(ranges) <= 2 or not torch.is_grad_enabled():
+        return [tuple(x[:, :, start:stop] for x in tensors) for start, stop in ranges]
+    groups = []
+    for i, (start, stop) in enumerate(ranges):
+        for group in groups:
+            if group[-1][2] <= start:
+                break
+        else:
+            group = []
+            groups.append(group)
+        group.append((i, start, stop))
+
+    views = [None] * len(ranges)
+    for group in groups:
+        if len(group) == 1:
+            i, start, stop = group[0]
+            views[i] = tuple(x[:, :, start:stop] for x in tensors)
+            continue
+        sizes = []
+        pos = 0
+        for _, start, stop in group:
+            sizes.extend((start - pos, stop - start))
+            pos = stop
+        sizes.append(tensors[0].shape[2] - pos)
+        pieces = [x.split(sizes, dim = 2)[1::2] for x in tensors]
+        for (i, _, _), qkv in zip(group, zip(*pieces)):
+            views[i] = qkv
+    return views
+
+
 def _packed_documents_attention(original, module, query, key, value, mask, plans, kwargs):
     """Per-span attention; a rounded-up one-doc span's extra trailing keys are causally hidden from its real queries."""
     q_len = query.shape[-2]
@@ -1043,19 +1076,18 @@ def _packed_documents_attention(original, module, query, key, value, mask, plans
     rows = []
     for b, spans in enumerate(plans):
         q, k, v = (x[b:b + 1] for x in (query, key, value))
-        reach = max((start + -(-(end - start) // multiple) * multiple for start, end, docs in spans if docs == 1),
-                    default = 0)
-        if reach > q_len:
-            q, k, v = (F.pad(x, (0, 0, 0, reach - q_len)) for x in (q, k, v))
-        outs = []
+        ranges = []
         for start, end, docs in spans:
             stop = start + -(-(end - start) // multiple) * multiple
-            if docs == 1:
-                block = None
-            else:
-                stop = stop if stop <= q_len else end
-                block = mask[b:b + 1, :, start:stop, start:stop]
-            out = original(module, q[:, :, start:stop], k[:, :, start:stop], v[:, :, start:stop], block, **kwargs)[0]
+            ranges.append((start, end if docs > 1 and stop > q_len else stop))
+        reach = max(stop for _, stop in ranges)
+        if reach > q_len:
+            q, k, v = (F.pad(x, (0, 0, 0, reach - q_len)) for x in (q, k, v))
+        views = _packed_qkv_views((q, k, v), ranges)
+        outs = []
+        for (start, end, docs), (_, stop), qkv in zip(spans, ranges, views):
+            block = None if docs == 1 else mask[b:b + 1, :, start:stop, start:stop]
+            out = original(module, *qkv, block, **kwargs)[0]
             outs.append(out[:, :end - start])
         rows.append(torch.cat(outs, dim = 1))
     return rows[0] if len(rows) == 1 else torch.cat(rows, dim = 0)
