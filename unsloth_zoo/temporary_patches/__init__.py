@@ -61,6 +61,7 @@ from .ernie4_5_moe import *
 from .pixtral import *
 from .ministral import *
 from .amd_aiter import *
+from .ascend_pto_rmsnorm import *
 from .mxfp4 import *
 from .conversion_mapping_rescope import *
 from .bitsandbytes import *

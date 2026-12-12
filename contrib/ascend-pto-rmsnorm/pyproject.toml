@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "unsloth-pto-rmsnorm"
+version = "0.1.0"
+description = "Optional Ascend PTO BF16 RMSNorm for Qwen3 inference"
+requires-python = ">=3.11"
+dependencies = ["torch==2.6.0", "torch-npu==2.6.0.post3"]
+
+[tool.setuptools]
+packages = ["unsloth_pto_rmsnorm"]
