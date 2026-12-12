@@ -2346,7 +2346,7 @@ def _safetensors_dtype_rank():
             torch.bfloat16, torch.float16, torch.int16, torch.int8, torch.uint8, torch.bool))}
 
 
-_WRITE_CAST_ELEMENTS = 1 << 24  # 64 MB of float32 read, 32 MB of 16-bit output per write; fewer parallel casts on busy many-core hosts
+_WRITE_CAST_ELEMENTS = 1 << 24  # fewer parallel casts on busy many-core hosts
 
 
 def _write_safetensors(path, entries, rank = None):
@@ -2373,8 +2373,7 @@ def _write_safetensors(path, entries, rank = None):
             if tuple(value.shape) != shape:
                 raise RuntimeError(f"Unsloth (CPU): merged {out} has shape {tuple(value.shape)}, expected {shape}")
             if value.dtype != dtype and value.is_contiguous():
-                # A float32 weight saved as 16 bit: cast and write a bounded run at a time instead of
-                # allocating the whole converted tensor (the largest one, often the embedding, sets the peak).
+                # Cast in bounded runs so the largest converted tensor never sets peak memory.
                 flat = value.view(-1)
                 for start in range(0, flat.numel(), _WRITE_CAST_ELEMENTS):
                     f.write(memoryview(flat[start:start + _WRITE_CAST_ELEMENTS].to(dtype).view(torch.uint8).numpy()))

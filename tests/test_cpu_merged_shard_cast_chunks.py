@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The CPU merged 16-bit shard writer casts float32 weights a bounded run at a time, byte-identical to save_file."""
-
 import pytest
 import torch
 
@@ -60,7 +58,7 @@ def test_chunked_cast_matches_save_file_and_bounds_the_cast(tmp_path, monkeypatc
     path = tmp_path / "streamed.safetensors"
     with Casts():
         loader._write_safetensors(str(path), entries)
-    assert largest[0] <= 256  # not the 257 x 41 embedding at once
+    assert largest[0] <= 256
 
     reference = tmp_path / "reference.safetensors"
     safetensors_torch.save_file({name: t.to(dtype[name]).contiguous() for name, t in tensors.items()},
