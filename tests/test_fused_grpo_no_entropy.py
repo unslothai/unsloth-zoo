@@ -61,7 +61,7 @@ def _run(dtype, train_head, decline, loss_type, monkeypatch = None):
     hidden.requires_grad_(True)
     head.requires_grad_(train_head)
     kw = dict(mask = mask, advantages = adv, old_logps = old, loss_type = loss_type, num_items_in_batch = 11,
-              max_completion_length = T, temperature = 0.7, fp32_head_grad = True)
+              max_completion_length = T, temperature = 1.0, fp32_head_grad = True)
     if decline:
         loss, lp, en = fg.fused_linear_grpo_loss(hidden, head, targets, return_entropy = False, **kw)
         assert en is None
@@ -96,6 +96,15 @@ def test_entropy_term_keeps_the_entropy_work(monkeypatch):
     seen = _spy(monkeypatch)
     loss, lp, en = fg.fused_linear_grpo_loss(hidden.requires_grad_(True), head, targets, mask = mask, advantages = adv,
                                              old_logps = old, entropy_coef = 0.01, return_entropy = False)
+    loss.backward()
+    assert en is not None and all(seen["want_ent"]) and all(seen["ge"])
+
+
+def test_other_temperatures_keep_the_entropy_work(monkeypatch):
+    hidden, head, targets, mask, old, adv = _inputs(torch.float32)
+    seen = _spy(monkeypatch)
+    loss, lp, en = fg.fused_linear_grpo_loss(hidden.requires_grad_(True), head, targets, mask = mask, advantages = adv,
+                                             old_logps = old, temperature = 0.7, return_entropy = False)
     loss.backward()
     assert en is not None and all(seen["want_ent"]) and all(seen["ge"])
 

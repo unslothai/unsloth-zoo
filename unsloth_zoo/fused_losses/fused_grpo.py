@@ -292,15 +292,16 @@ def fused_linear_grpo_loss(
 ):
     """TRL GRPO loss on hidden [B, T, H]; logps/entropy are metrics, the loss carries the gradient;
     UNSLOTH_FUSED_LINEAR_GRPO_FWD_GRAD=0 builds it from fused_linear_logprobs plus torch.
-    return_entropy=False with no entropy term (entropy_coef 0, entropy_weights None) skips the entropy work and
-    returns None for it; loss, logps and gradients are unchanged."""
+    return_entropy=False with no entropy term (entropy_coef 0, entropy_weights None) and temperature 1 skips the
+    entropy work and returns None for it; loss, logps and gradients are unchanged. Other temperatures keep it: the
+    entropy-free kernel contracts x * inv_t into an FMA differently, moving logps by 1 ulp."""
     if loss_type not in _KIND:
         raise ValueError(f"Unsloth: GRPO loss type {loss_type} has no forward gradient.")
     device = weight.device
     B, T = mask.shape
     adv = advantages.to(device = device, dtype = torch.float32)
     adv = (adv.reshape(B, 1) if adv.numel() == B else adv.reshape(B, T)).expand(B, T)
-    skip_ent = not return_entropy and entropy_weights is None and not entropy_coef
+    skip_ent = not return_entropy and entropy_weights is None and not entropy_coef and float(temperature) == 1.0
     w_tok, e_tok = grpo_token_weights(mask.to(device), loss_type, num_items_in_batch = num_items_in_batch,
                                       max_completion_length = max_completion_length,
                                       gradient_accumulation_steps = gradient_accumulation_steps,
