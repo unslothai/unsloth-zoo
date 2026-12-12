@@ -27,6 +27,17 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _tiny_qwen3 import tiny_snapshot  # noqa: E402
 
 
+@pytest.fixture(autouse = True)
+def _native_bf16_cpu(monkeypatch):
+    # Since #3667, CPUs without AMX/AVX512-BF16 load bf16 as float32, so pin native bf16 for host-independent tests.
+    from unsloth_zoo.cpu import runtime
+
+    monkeypatch.setenv("UNSLOTH_CPU_BF16", "1")
+    runtime.cpu_bf16_supported.cache_clear()
+    yield
+    runtime.cpu_bf16_supported.cache_clear()
+
+
 def _load():
     from unsloth_zoo.cpu.loader import FastCPUModel
     model, _ = FastCPUModel.from_pretrained(tiny_snapshot(), load_in_4bit = False, dtype = torch.float32)
