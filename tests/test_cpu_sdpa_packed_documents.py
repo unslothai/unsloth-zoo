@@ -232,3 +232,59 @@ def test_cpu_training_defaults_install_it(mapping, monkeypatch):
     except Exception:
         pass
     assert seen == [1]
+
+
+def _largest_op_output(fn):
+    """Bytes of the largest new tensor any aten op allocates while fn runs."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+    largest = [0]
+
+    class Track(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+            out = func(*args, **(kwargs or {}))
+            inputs = {t.untyped_storage().data_ptr() for t in torch.utils._pytree.tree_leaves((args, kwargs))
+                      if isinstance(t, torch.Tensor)}
+            for t in torch.utils._pytree.tree_leaves(out):
+                if isinstance(t, torch.Tensor) and t.untyped_storage().data_ptr() not in inputs:  # a new allocation
+                    largest[0] = max(largest[0], t.untyped_storage().nbytes())
+            return out
+    with Track():
+        result = fn()
+    return result, largest[0]
+
+
+def _reference_segments(mask):
+    """Independent oracle: rebuild each row's block-diagonal causal mask from its own document starts."""
+    q_len = mask.shape[-1]
+    segments = []
+    for row in mask[:, 0]:
+        if not bool(row[0, 0]):
+            return None
+        starts = [i for i in range(q_len) if i == 0 or not bool(row[i, i - 1])]
+        lengths = [b - a for a, b in zip(starts, starts[1:] + [q_len])]
+        if not torch.equal(row, _packed_mask([lengths])[0, 0]):
+            return None
+        segments.append(lengths)
+    return segments if max(len(x) for x in segments) >= 2 else None
+
+
+def test_segment_detection_checks_in_bounded_stripes(monkeypatch):
+    """Masks above the whole-mask limit: every bit is still compared in query-row stripes (flips on and around stripe
+    edges), and no op allocates a length x length temporary."""
+    from unsloth_zoo.cpu import ops
+    monkeypatch.setattr(ops, "_MASK_FULL_CHECK_ELEMENTS", 0, raising = False)  # every mask counts as large
+    monkeypatch.setattr(ops, "_MASK_CHECK_ELEMENTS", 3 * 32, raising = False)  # 3-row stripes
+    for rows in ([[10, 22]], [[1, 31], [31, 1]], [[2, 1, 4, 25]]):
+        base = _packed_mask(rows)
+        assert ops._packed_causal_segments(base.clone(), 32, 32) == rows
+        for i in (0, 1, 2, 3, 5, 6, 10, 11, 30, 31):
+            for j in range(32):
+                flipped = base.clone()
+                flipped[-1, 0, i, j] ^= True
+                assert ops._packed_causal_segments(flipped, 32, 32) == _reference_segments(flipped), (rows, i, j)
+    seq = 512
+    mask = _packed_mask([[128, 384], [300, 212]])
+    monkeypatch.setattr(ops, "_MASK_CHECK_ELEMENTS", 1 << 12, raising = False)
+    segments, largest = _largest_op_output(lambda: ops._packed_causal_segments(mask, seq, seq))
+    assert segments == [[128, 384], [300, 212]]
+    assert largest <= 1 << 13, largest  # index vectors and one stripe; the mask itself is 512 KB

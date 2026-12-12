@@ -874,6 +874,13 @@ def _causal_pad_wanted():
     return os.environ.get("UNSLOTH_CPU_SDPA_CAUSAL_PAD", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
+# Masks of up to _MASK_FULL_CHECK_ELEMENTS (batch x length x length, 64 MB of bool: 8K tokens) are checked whole, as
+# fast as ever. Larger ones compare query-row stripes of about _MASK_CHECK_ELEMENTS (a 4 MB scratch) instead of
+# building copies of the whole mask (768 MB at 16K tokens), and check no slower.
+_MASK_FULL_CHECK_ELEMENTS = 1 << 26
+_MASK_CHECK_ELEMENTS = 1 << 22
+
+
 def _is_causal_right_pad_mask(mask, q_len, k_len):
     """Right-padded causal mask? is_causal matches on real rows; padded rows differ, so they must carry no loss."""
     # Keep above the length checks: under torch.compile they would guard (and specialize) dynamic lengths.
@@ -891,9 +898,18 @@ def _is_causal_right_pad_mask(mask, q_len, k_len):
     valid = mask[:, 0, -1, :]  # last query row sees every non-padding key
     lengths = valid.sum(-1)
     ok = bool((lengths > 0).all()) and torch.equal(valid, torch.arange(k_len) < lengths[:, None])
-    if ok:
+    if ok and mask.shape[0] * q_len * k_len <= _MASK_FULL_CHECK_ELEMENTS:
         causal = torch.ones(q_len, k_len, dtype = torch.bool).tril_()
         ok = torch.equal(mask[:, 0], causal[None] & valid[:, None, :])
+    elif ok:
+        # Compare every bit, but bound the temporary to a stripe of query rows.
+        positions = torch.arange(k_len, device = mask.device)
+        rows = max(1, _MASK_CHECK_ELEMENTS // max(1, k_len * mask.shape[0]))
+        for i in range(0, q_len, rows):
+            causal = positions[i : i + rows, None] >= positions[None, :]
+            if not torch.equal(mask[:, 0, i : i + rows], causal[None] & valid[:, None, :]):
+                ok = False
+                break
     if cache:
         try:
             mask._unsloth_causal_pad = (_CAUSAL_PAD_EPOCH[0], ok)
@@ -960,19 +976,39 @@ def _packed_causal_segments(mask, q_len, k_len):
     segments = []
     positions = torch.arange(q_len)
     causal = None
+    whole = mask.shape[0] * q_len * k_len <= _MASK_FULL_CHECK_ELEMENTS
+    rows = max(1, _MASK_CHECK_ELEMENTS // k_len)
     for row in mask[:, 0]:
-        # Document starts where the first visible key is the position itself; the equality below rejects anything else.
-        first = row.to(torch.uint8).argmax(-1)
-        starts = first == positions
-        if not bool(starts[0]):
-            segments = None
-            break
-        seg = starts.cumsum(0)
-        if causal is None:
-            causal = torch.ones(q_len, k_len, dtype = torch.bool).tril_()
-        if not torch.equal(row, (seg[:, None] == seg[None, :]) & causal):
-            segments = None
-            break
+        if whole:
+            # Document starts where the first visible key is the position itself; the equality below rejects anything
+            # else.
+            first = row.to(torch.uint8).argmax(-1)
+            starts = first == positions
+            if not bool(starts[0]):
+                segments = None
+                break
+            seg = starts.cumsum(0)
+            if causal is None:
+                causal = torch.ones(q_len, k_len, dtype = torch.bool).tril_()
+            if not torch.equal(row, (seg[:, None] == seg[None, :]) & causal):
+                segments = None
+                break
+        else:
+            # A document starts exactly where the preceding key is invisible. This only proposes boundaries: every
+            # entry is validated below, one stripe of query rows at a time.
+            starts = torch.cat((row[0, :1], ~row.diagonal(offset = -1)))
+            if not bool(starts[0]):
+                segments = None
+                break
+            seg = starts.cumsum(0)
+            for i in range(0, q_len, rows):
+                expected = seg[i : i + rows, None] == seg[None, :]
+                expected.logical_and_(positions[i : i + rows, None] >= positions[None, :])
+                if not torch.equal(row[i : i + rows], expected):
+                    segments = None
+                    break
+            if segments is None:
+                break
         bounds = starts.nonzero().squeeze(-1).tolist() + [q_len]
         segments.append([b - a for a, b in zip(bounds[:-1], bounds[1:])])
     if segments is not None and max(len(x) for x in segments) < 2:
