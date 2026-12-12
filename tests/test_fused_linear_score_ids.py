@@ -451,3 +451,35 @@ def test_score_tail_honours_rows_per_chunk(monkeypatch):
     ids = torch.randint(0, 64, (40, 3), generator = g).to(DEV)
     fl.fused_linear_logprobs(h, w, ids[:, 0], score_ids = ids, return_score_tail = True, rows_per_chunk = 4)
     assert rows_seen and max(rows_seen) <= 4, rows_seen
+
+
+def _score_tail_reference(hidden, weight, bias, ids, inset, inv_t, scale, cap, compute_dtype, half_logits):
+    x = fl._mm_fp32(hidden.to(compute_dtype), weight.to(compute_dtype).t())
+    if half_logits:
+        x = x.to(compute_dtype).to(fl._stat_dtype(compute_dtype))
+    if bias is not None:
+        x = x + bias.to(x.dtype)
+    z = fl._torch_transform(x, scale, cap)[0] * inv_t
+    lse_in = torch.where(inset, z.gather(1, ids), -math.inf).logsumexp(-1)
+    z = z.scatter_reduce(1, ids, torch.where(inset, -math.inf, math.inf).to(z.dtype), "amin")
+    out = -torch.nn.functional.softplus(lse_in - torch.logsumexp(z, -1))
+    return out.clamp_min(math.log(torch.finfo(torch.float32).tiny))
+
+
+@pytest.mark.parametrize("dtype, half_logits", [(torch.float32, False), (torch.float64, False),
+                                                (torch.bfloat16, True), (torch.float16, True)])
+@pytest.mark.parametrize("bias, scale, cap, T", [(False, 1.0, 0.0, 1.0), (True, 0.5, 30.0, 0.7),
+                                                  (True, 1.0, 0.5, 1.0)])
+@pytest.mark.parametrize("rows", [0, 3])
+def test_score_tail_in_place_transform_matches_out_of_place(dtype, half_logits, bias, scale, cap, T, rows):
+    g = torch.Generator().manual_seed(3)
+    h = (torch.randn(9, H, generator = g) * 2).to(dtype)
+    w = torch.randn(V, H, generator = g).to(dtype)
+    b = torch.randn(V, generator = g).to(dtype) if bias else None
+    ids = torch.randint(0, V, (9, 5), generator = g)
+    inset = torch.rand(9, 5, generator = g) > 0.3
+    got = fl._score_tail(h, w, b, ids, inset, 1.0 / T, scale, cap, dtype, half_logits, rows)
+    step = rows or h.shape[0]
+    ref = torch.cat([_score_tail_reference(h[a:a + step], w, b, ids[a:a + step], inset[a:a + step], 1.0 / T, scale,
+                                           cap, dtype, half_logits) for a in range(0, h.shape[0], step)])
+    assert torch.equal(got, ref)
