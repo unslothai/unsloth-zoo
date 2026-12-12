@@ -238,6 +238,68 @@ def test_packed_head_trainable_bias_keeps_the_all_rows_forward(monkeypatch):
     torch.testing.assert_close(bias.grad.double(), b64.grad, rtol = 1e-5, atol = 1e-7)
 
 
+def _rows_into_pass(monkeypatch):
+    seen = []
+    impl = packed_head._packed_head_pass_impl
+
+    def spy(head, hidden, *args):
+        seen.append(hidden)
+        return impl(head, hidden, *args)
+
+    monkeypatch.setattr(packed_head, "_packed_head_pass_impl", spy)
+    return seen
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_packed_head_shift_only_rows_are_a_view(monkeypatch, dtype):
+    torch.manual_seed(10)
+    V, H = 80, 16
+    table = (torch.randn(V, H) * 0.3).to(dtype)
+    hidden = torch.randn(1, 40, H).to(dtype).requires_grad_()
+    labels = torch.randint(0, V, (1, 40))
+    seen = _rows_into_pass(monkeypatch)
+    loss = unsloth_fused_ce_loss(None, hidden, None, None, labels, lm_head_module = PackedHead(table))
+    loss.backward()
+    assert seen[0].shape[0] == 39 and seen[0].data_ptr() == hidden.data_ptr()
+    shifted = torch.cat((labels[:, 1:], torch.full_like(labels[:, :1], -100)), 1)
+    hidden_sel = hidden.detach().clone().requires_grad_()
+    loss_sel = unsloth_fused_ce_loss(None, hidden_sel, None, None, shifted, lm_head_module = PackedHead(table),
+                                     shift_labels = False)
+    loss_sel.backward()
+    assert seen[1].data_ptr() != hidden_sel.data_ptr()
+    assert torch.equal(loss, loss_sel) and torch.equal(hidden.grad, hidden_sel.grad)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA for a second device")
+def test_packed_head_moves_only_supervised_rows_to_the_head_device(monkeypatch):
+    monkeypatch.setattr(packed_head, "_VOCAB_CHUNK", 64)
+    torch.manual_seed(11)
+    V, H, n = 512, 1024, 8192
+    cuda = torch.device("cuda")
+    table = (torch.randn(V, H, device = cuda) * 0.05).bfloat16()
+    labels = torch.randint(0, V, (1, n))
+    labels[0, torch.randperm(n)[: n * 7 // 8]] = -100
+    kept = int((labels[0, 1:] != -100).sum())
+    hidden = torch.randn(1, n, H).bfloat16().requires_grad_()
+    # All-GPU reference first: it also warms one-time allocations (cuBLAS workspace) out of the measured peak.
+    hidden_dev = hidden.detach().to(cuda).requires_grad_()
+    loss_dev = unsloth_fused_ce_loss(None, hidden_dev, None, None, labels, lm_head_module = PackedHead(table))
+    loss_dev.backward()
+    seen = _rows_into_pass(monkeypatch)
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    base = torch.cuda.memory_allocated()
+    loss = unsloth_fused_ce_loss(None, hidden, None, None, labels, lm_head_module = PackedHead(table))
+    torch.cuda.synchronize()
+    peak = torch.cuda.max_memory_allocated() - base
+    loss.backward()
+    assert seen[0].device.type == "cuda" and seen[0].shape[0] == kept
+    # Supervised rows, their fp32 accumulator and gradient stay near 8 MiB; the whole 16 MiB hidden tensor never lands.
+    assert peak < n * H * 2, peak / 2 ** 20
+    assert hidden.grad.device.type == "cpu"
+    assert torch.equal(loss.cpu(), loss_dev.cpu()) and torch.equal(hidden.grad, hidden_dev.grad.cpu())
+
+
 def test_forward_adapter_never_reads_the_packed_weight():
     torch.manual_seed(3)
     table = torch.randn(40, 8)
@@ -405,6 +467,28 @@ def test_packed_head_long_rows_tile_the_fp32_accumulator(monkeypatch, dtype, tra
     assert seen[-1] == n
     torch.testing.assert_close(loss, loss_one, rtol = 1e-6, atol = 1e-6)
     torch.testing.assert_close(hidden.grad, hidden_one.grad, rtol = 0, atol = 0)
+
+
+@pytest.mark.parametrize("tile_bytes", [1 << 40, 2048])
+def test_packed_head_bf16_backward_multiplier_rounds_once(monkeypatch, tile_bytes):
+    monkeypatch.setattr(packed_head, "_ROW_TILE_BYTES", tile_bytes, raising = False)
+    torch.manual_seed(6)
+    V, H = 100, 32
+    table = (torch.randn(V, H) * 0.3).to(torch.bfloat16)
+    labels = torch.randint(0, V, (2, 40))
+    hidden = (torch.randn(2, 40, H) * 2).to(torch.bfloat16)
+    grads = {}
+    for g in (1.0, 1 / 3):
+        h = hidden.clone().requires_grad_()
+        unsloth_fused_ce_loss(None, h, None, None, labels, lm_head_module = PackedHead(table)).backward(
+            torch.tensor(g))
+        grads[g] = h.grad
+    expected = (grads[1.0].float() * torch.tensor(1 / 3)).to(torch.bfloat16)
+    torch.testing.assert_close(grads[1 / 3], expected, rtol = 0, atol = 0)
+    h64 = hidden.double().requires_grad_()
+    (_reference(h64, table, labels) / 3).backward()
+    bias = ((grads[1 / 3].double() - h64.grad)[h64.grad != 0] / h64.grad[h64.grad != 0]).mean()
+    assert abs(float(bias)) < 5e-4
 
 
 def test_packed_head_short_rows_keep_one_pass(monkeypatch):

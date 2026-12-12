@@ -461,6 +461,62 @@ def test_tp_equal_inputs_ignore_tensor_bearing_lora_requests(tmp_path):
         assert json.load(open(tmp_path / f"r{i}.json")) == {"same": True, "differ": False}
 
 
+_DIGEST_WORKER = """
+    import json, os, pickle, sys, types
+    import torch.distributed as dist
+    import unsloth_zoo.vllm_utils as vu
+    dist.init_process_group("gloo")
+    rank, world = dist.get_rank(), dist.get_world_size()
+    group = types.SimpleNamespace(world_size = world, cpu_group = None)
+    received = []
+    original = dist.all_gather_object
+    def counting(out, obj, group = None):
+        original(out, obj, group = group)
+        received.append(sum(len(pickle.dumps(x)) for i, x in enumerate(out) if i != rank))
+    dist.all_gather_object = counting
+    # TRL's vllm_tensor_parallel_size > 1 hands every rank the same gathered token prompts.
+    shared = [{"prompt_token_ids": list(range(1000, 1000 + 4096))} for _ in range(16)]
+    own = [{"prompt_token_ids": [rank] * 4096}]
+    steps = []
+    for prompts in (shared, shared, shared, own, shared, shared):
+        received.clear()
+        gathered, same = vu._tp_group_equal_inputs(group, (prompts, None, 1, None))
+        rows = None if gathered is None else [p["prompt_token_ids"][0] for x in gathered for p in x[0]]
+        steps.append({"same": same, "bytes": sum(received), "calls": len(received), "rows": rows if not same else None})
+    json.dump(steps, open(os.path.join(sys.argv[1], "r%d.json" % rank), "w"))
+    dist.destroy_process_group()
+"""
+
+
+@pytest.mark.parametrize("nproc", [2, 4])
+def test_tp_equal_inputs_exchange_a_digest_once_ranks_matched(tmp_path, nproc):
+    """Equal inputs: after the first full gather, ranks exchange a digest, not every rank's prompt list."""
+    r = _torchrun(tmp_path, _DIGEST_WORKER, nproc = nproc)
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+    full = None
+    for i in range(nproc):
+        steps = json.load(open(tmp_path / f"r{i}.json"))
+        assert [s["same"] for s in steps] == [True, True, True, False, True, True]
+        full = steps[0]["bytes"]
+        assert full > 100_000 * (nproc - 1) and steps[0]["calls"] == 1
+        # Digest only: no full prompt list crosses ranks.
+        for k in (1, 2, 5):
+            assert steps[k]["calls"] == 1 and steps[k]["bytes"] < 200 * nproc, steps[k]
+        # Unequal inputs after a match: digest, then the full gather, concatenated in rank order.
+        assert steps[3]["calls"] == 2 and steps[3]["rows"] == list(range(nproc))
+        # Back on equal inputs, the first call is a full gather again.
+        assert steps[4]["calls"] == 1 and steps[4]["bytes"] >= full
+
+
+def test_tp_equal_inputs_digest_opt_out(tmp_path):
+    r = _torchrun(tmp_path, _DIGEST_WORKER, UNSLOTH_VLLM_TP_INPUT_DIGEST = "0")
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+    for i in range(2):
+        steps = json.load(open(tmp_path / f"r{i}.json"))
+        assert [s["same"] for s in steps] == [True, True, True, False, True, True]
+        assert all(s["calls"] == 1 and s["bytes"] > 4096 for s in steps)
+
+
 _SCHEDULER_WORKER = """
     import json, os, sys, types
     import torch.distributed as dist

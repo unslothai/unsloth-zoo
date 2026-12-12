@@ -169,9 +169,9 @@ def _packed_head_pass_impl(head, hidden, targets, dtype, chunk, multiply, divide
 
 
 def _scale_grad(grad, factor, dtype):
-    # float16 multiplies in float32: an outside GradScaler (grad_output 65536, scale 1) is past float16's 65504.
+    # Multiply in float32: float16 overflows past 65504 (GradScaler's 65536); a bfloat16 factor biases every element.
     factor = factor.to(grad.device)
-    if torch.float16 in (grad.dtype, dtype):
+    if torch.float16 in (grad.dtype, dtype) or grad.dtype == torch.bfloat16:
         if grad.dtype == torch.float32 or grad.dim() == 0:
             return (grad.float() * factor).to(dtype)
         # A 1-element (not 0-dim) factor joins type promotion: float32 math written as `dtype`, no float32 copies.
@@ -225,10 +225,9 @@ def packed_head_ce_loss(head, hidden_states, labels, mask = None, n_items = None
     meta = head.unsloth_weight_meta()
     dtype = meta.dtype
     hidden = hidden_states.reshape(-1, hidden_states.shape[-1])
-    if hidden.device != meta.device and meta.device.type != "meta":
-        hidden = hidden.to(meta.device)
-    targets = _chunked_logprob._ce_targets(labels.to(torch.long), mask, shift_labels, ignore_index, hidden.device)
-    divisor = _chunked_logprob._ce_divisor(n_items, targets, ignore_index, hidden.device)
+    device = hidden.device if meta.device.type == "meta" else meta.device
+    targets = _chunked_logprob._ce_targets(labels.to(torch.long), mask, shift_labels, ignore_index, device)
+    divisor = _chunked_logprob._ce_divisor(n_items, targets, ignore_index, device)
     V = int(head.out_features)
     bad = (targets != ignore_index) & ((targets < 0) | (targets >= V))
     if targets.is_cuda:
@@ -237,7 +236,15 @@ def packed_head_ce_loss(head, hidden_states, labels, mask = None, n_items = None
         raise IndexError(f"Unsloth: cross entropy target {int(targets[bad][0])} is out of bounds for a vocabulary "
                          f"of {V} (ignore_index = {ignore_index}).")
     keep = (targets != ignore_index).nonzero().reshape(-1)
-    rows = hidden.index_select(0, keep).to(dtype)
+    # Select before moving, so only supervised rows (and their gradient) cross devices.
+    if keep.numel() == hidden.shape[0] == targets.numel():
+        rows = hidden
+    elif shift_labels and hidden.shape[0] == targets.numel() == keep.numel() + 1:
+        # The shift always pads the final target, so it is the only unlabelled row.
+        rows = hidden[:-1]
+    else:
+        rows = hidden.index_select(0, keep.to(hidden.device))
+    rows = rows.to(device = device, dtype = dtype)
     targets = targets.index_select(0, keep)
     multiply = float(kwargs.get("logit_scale_multiply", 0.0) or 0.0)
     divide = float(kwargs.get("logit_scale_divide", 0.0) or 0.0)

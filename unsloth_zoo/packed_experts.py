@@ -68,6 +68,14 @@ PACKED_EXPERT_STATS = {"calls": 0, "chunks": 0, "fused": 0}
 _TORCH_CHUNK_ELEMS = 1 << 24
 
 
+# FP4 expert packing tile in FP32 values (128 MiB).
+_EXPERT_TILE_ELEMS = 1 << 25
+
+
+def _expert_row_step(experts, K):
+    return max(1, _EXPERT_TILE_ELEMS // max(1, experts * K))
+
+
 def _use_triton(t):
     return _HAS_TRITON and t.device.type == "cuda" and os.environ.get("UNSLOTH_PACKED_EXPERTS_TRITON", "1") != "0"
 
@@ -1317,17 +1325,31 @@ def quantize_experts_nvfp4(rows, dtype = torch.bfloat16, transposed = False, chu
     glob = torch.empty((E, 1), dtype = torch.float32, device = rows.device)
     for e0 in range(0, E, chunk_experts):
         e1 = min(E, e0 + chunk_experts)
-        w = rows[e0:e1].to(torch.float32)
-        amax = w.abs().amax(dim = (1, 2))
+        n = e1 - e0
+        step = _expert_row_step(n, K)
+        if N <= step:
+            w = rows[e0:e1].to(torch.float32)
+            amax = w.abs().amax(dim = (1, 2))
+        else:
+            # Max is exact in any order, so the tiled amax gives the same global scale.
+            w = None
+            amax = torch.zeros(n, dtype = torch.float32, device = rows.device)
+            for r0 in range(0, N, step):
+                amax = torch.maximum(amax, rows[e0:e1, r0:r0 + step].to(torch.float32).abs().amax(dim = (1, 2)))
         g = torch.where(amax > 0, (top * _E2M1_MAX) / amax, torch.ones_like(amax))
         # A tiny amax (below about 1e-35) overflows the global scale to inf, and zero blocks then decode 0 * inf = NaN.
         g = g.clamp(max = 2.0 ** 127)
-        blocks = w.view(e1 - e0, N, K // NVFP4_GROUP, NVFP4_GROUP)
-        bmax = blocks.abs().amax(dim = -1)
-        q, s = _nvfp4_pick_scales(blocks, bmax, g[:, None, None], method)
-        codes[e0:e1] = _pack_nibbles(q.reshape(e1 - e0, N, K))
-        scales[e0:e1] = s
         glob[e0:e1, 0] = g
+        for r0 in range(0, N, step):
+            r1 = min(N, r0 + step)
+            tile = w if w is not None else rows[e0:e1, r0:r1].to(torch.float32)
+            blocks = tile.view(n, r1 - r0, K // NVFP4_GROUP, NVFP4_GROUP)
+            bmax = blocks.abs().amax(dim = -1)
+            q, s = _nvfp4_pick_scales(blocks, bmax, g[:, None, None], method)
+            codes[e0:e1, r0:r1] = _pack_nibbles(q.reshape(n, r1 - r0, K))
+            scales[e0:e1, r0:r1] = s
+            del tile, blocks, bmax, q, s
+        del w
     return Nvfp4ExpertParam(codes, packed_scales = scales, packed_global = glob, packed_transposed = transposed,
                             packed_dtype = dtype)
 
@@ -1387,10 +1409,14 @@ def quantize_experts_mxfp4(rows, dtype = torch.bfloat16, transposed = False, chu
     scales = torch.empty((E, N, G), dtype = torch.uint8, device = rows.device)
     for e0 in range(0, E, chunk_experts):
         e1 = min(E, e0 + chunk_experts)
-        w = rows[e0:e1].to(torch.float32).view(e1 - e0, N, G, MX_GROUP)
-        q, e = _mxfp4_pick_exponents(w, method)
-        blocks[e0:e1] = _pack_nibbles(q)
-        scales[e0:e1] = (e + 127).to(torch.uint8)
+        step = _expert_row_step(e1 - e0, K)
+        for r0 in range(0, N, step):
+            r1 = min(N, r0 + step)
+            w = rows[e0:e1, r0:r1].to(torch.float32).view(e1 - e0, r1 - r0, G, MX_GROUP)
+            q, e = _mxfp4_pick_exponents(w, method)
+            blocks[e0:e1, r0:r1] = _pack_nibbles(q)
+            scales[e0:e1, r0:r1] = (e + 127).to(torch.uint8)
+            del w, q, e
     return Mxfp4ExpertParam(blocks, mxfp4_scales = scales, mxfp4_transposed = transposed, mxfp4_dtype = dtype)
 
 
