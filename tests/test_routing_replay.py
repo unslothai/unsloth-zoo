@@ -872,3 +872,39 @@ def test_replay_ids_stay_int16_until_a_layer_reads_them(replay, reentrant):
     for out in seen:
         assert out.dtype == torch.int64
         assert torch.equal(out[:-1].sort(-1).values, want.sort(-1).values)
+
+
+@pytest.mark.parametrize("weights", [None, "fp32", "bf16", "wrong_shape"])
+@pytest.mark.parametrize("same_natural", [True, False])
+def test_recompute_with_one_recorded_forward_skips_candidate_ranking(monkeypatch, weights, same_natural):
+    # One recorded forward: its own natural routing alone decides, so the recompute neither stacks nor
+    # sorts candidate sets; it returns copies, never the record's own tensors.
+    ids2 = torch.tensor([[1, 0], [2, 3], [5, 4]])
+    fp = rr._fingerprint(ids2 if same_natural else torch.tensor([[1, 0], [2, 3], [6, 4]]))
+    forced_ids = torch.tensor([[4, 5], [6, 7], [0, 1]], dtype = torch.int16)
+    valid = torch.tensor([[True], [False], [True]])
+    w = {
+        None: None, "fp32": torch.rand(3, 2), "bf16": torch.rand(3, 2).bfloat16(), "wrong_shape": torch.rand(3, 3),
+    }[weights]
+    record = (fp, forced_ids, valid, torch.randn(3, 2), torch.tensor([1234, 0]), w)
+    saved = rr._STATE.pending, rr._STATE.recomputed
+    stacks = []
+    real_stack = torch.stack
+    monkeypatch.setattr(torch, "stack", lambda *a, **k: stacks.append(1) or real_stack(*a, **k))
+    try:
+        rr._STATE.pending = [{0: record}]
+        out = rr._recomputed_routes(0, ids2, torch.randn(3, 2), torch.tensor([99, 0]))
+    finally:
+        rr._STATE.pending, rr._STATE.recomputed = saved
+    assert not stacks
+    forced, ok = out[0], out[1]
+    assert forced.dtype == torch.int16 and torch.equal(forced, forced_ids)
+    assert torch.equal(ok, valid & same_natural)
+    assert forced.data_ptr() != forced_ids.data_ptr()
+    if w is None:
+        assert len(out) == 2
+    else:
+        expected = w.float() if w.shape == forced.shape else torch.full((3, 2), float("nan"))
+        assert out[2].dtype == torch.float32
+        torch.testing.assert_close(out[2], expected, equal_nan = True, rtol = 0, atol = 0)
+        assert out[2].data_ptr() != w.data_ptr()

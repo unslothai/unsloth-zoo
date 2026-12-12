@@ -1322,6 +1322,8 @@ def _pick_recorded(layer_index, ids2, signature, layer_input):
         # No replay: recompute as it ran; non-reentrant checkpoint rejects extra saved tensors.
         return _NATURAL
     fp = _fingerprint(ids2)
+    if len(candidates) == 1:
+        return _pick_only(candidates[0], fp)
     match = (torch.stack([c[0] for c in candidates]) == fp).flatten(1).all(-1)
     if torch.is_tensor(layer_input):
         # Most-shared-address forward wins; mask, as compiled addresses are known at run time.
@@ -1357,6 +1359,23 @@ def _pick_recorded(layer_index, ids2, signature, layer_input):
         else torch.full(forced.shape, float("nan"), dtype = torch.float32, device = forced.device)
         for c in candidates
     ]).index_select(0, pick.to(forced.device))[0]
+    return forced, valid, weights
+
+
+def _pick_only(record, fp):
+    # One recorded forward: the address mask keeps a sole candidate, the signature only breaks ties and a
+    # forward agrees with itself, so only its natural routing decides, as in the general path below. Copies, as
+    # the stacked path returns: the record stays untouched.
+    match = (record[0] == fp).all()
+    forced = record[1].clone()
+    valid = record[2] & match
+    if len(record) <= 5 or record[5] is None:
+        return forced, valid
+    weights = record[5]
+    if weights.shape == forced.shape:
+        weights = weights.to(forced.device, torch.float32, copy = True)
+    else:
+        weights = torch.full(forced.shape, float("nan"), dtype = torch.float32, device = forced.device)
     return forced, valid, weights
 
 
