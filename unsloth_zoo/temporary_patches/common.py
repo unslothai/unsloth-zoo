@@ -139,8 +139,7 @@ pass
 def _wrap_speedup_by_combo_kernel(original):
     """Skip a combo-kernel group instead of failing the compile: under determinism (the benchmark is banned), and on
     torch 2.10 - 2.13 when a member is a persistent reduction over a dynamic size (combo codegen raises). With the
-    benchmark on, that raise is caught here; with it off (ROCm) the group would only fail at final codegen, so any
-    reduction over a dynamic size is kept out of a group up front."""
+    benchmark off (ROCm) that raise would hit final codegen instead, so such groups are refused up front."""
     import torch._inductor.config as inductor_config
     from torch._inductor.virtualized import V
     dynamic_reduction_raises = (2, 10) <= _torch_major_minor() < (2, 14)

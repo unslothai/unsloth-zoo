@@ -113,7 +113,6 @@ class _Node:
 
 @_needs_options
 def test_dynamic_reduction_kept_out_of_group_without_benchmark(monkeypatch):
-    # benchmark_combo_kernel off (ROCm): the raise would hit final codegen, past the wrapper, so skip up front.
     import sympy
     import torch._inductor.config as config
     from unsloth_zoo.temporary_patches import common
