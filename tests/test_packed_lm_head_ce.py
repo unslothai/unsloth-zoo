@@ -388,3 +388,39 @@ def test_packed_head_long_rows_cuda_peak_below_full_accumulator(monkeypatch):
     tiled = peak(32 * 2 ** 20)
     # One pass holds the fp32 [n, H] accumulator (128 MiB); 8 MiB tiles must give back at least half of it.
     assert tiled + n * H * 2 <= untiled, (tiled / 2 ** 20, untiled / 2 ** 20)
+
+
+@pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("need_grad", [True, False])
+def test_eager_chunk_softmax_overwrites_the_scores_it_owns(out_dtype, need_grad):
+    # The eager vocab loop drops z after each chunk: exp(z - max) is written into z, not into two new fp32 buffers.
+    torch.manual_seed(3)
+    z = torch.randn(37, 19) * 4
+    local = torch.randint(-5, 24, (37,))
+    m = torch.full((37,), float("-inf"))
+    s, t = torch.zeros(37), torch.zeros(37)
+    args = (local, m, s, t, 0.0, 0.0, 0.0, need_grad, out_dtype)
+    with torch.enable_grad():
+        expected = packed_head._chunk_softmax(z.clone(), *args)
+    scores = z.clone()
+    with torch.no_grad():
+        got = packed_head._chunk_softmax(scores, *args)
+    for a, b in zip(expected, got):
+        assert (a is None and b is None) or torch.equal(a, b)
+    assert not torch.equal(scores, z)
+    if need_grad and out_dtype == torch.float32:
+        assert got[0].data_ptr() == scores.data_ptr()
+
+
+def test_eager_chunk_softmax_keeps_the_scores_under_softcap():
+    # The softcap derivative reads the capped scores after the exponential.
+    torch.manual_seed(4)
+    z = torch.randn(11, 13) * 4
+    scores = z.clone()
+    local = torch.randint(0, 13, (11,))
+    with torch.no_grad():
+        packed_head._chunk_softmax(
+            scores, local, torch.full((11,), float("-inf")), torch.zeros(11), torch.zeros(11),
+            0.0, 0.0, 30.0, True, torch.float32,
+        )
+    assert torch.equal(scores, z)
