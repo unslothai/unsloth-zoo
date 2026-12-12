@@ -396,6 +396,31 @@ def test_tiny_qwen4_disk_model_saves_and_reloads(tiny_qwen4, monkeypatch, tmp_pa
             assert torch.equal(got, want), mode
 
 
+@needs_qwen4
+def test_tiny_qwen4_disk_model_state_dict_reloads(tiny_qwen4, monkeypatch, tmp_path):
+    import warnings
+    from safetensors.torch import load_file
+    path, shard_keys = tiny_qwen4
+    model = _load(path, "disk", monkeypatch, torch.bfloat16)
+    out = tmp_path / "checkpoint-1"
+    model.save_pretrained(str(out), max_shard_size="40KB")
+    saved = {}
+    for fn in sorted(set(json.loads((out / "model.safetensors.index.json").read_text())["weight_map"].values())):
+        saved.update(load_file(str(out / fn)))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        assert not model.load_state_dict(model.state_dict(), strict=True).unexpected_keys
+        result = model.load_state_dict(saved, strict=False)
+    assert not [k for k in result.unexpected_keys if "ngram_embedding" in k]
+    torch.manual_seed(2)
+    other = {k: (torch.randn_like(v.float()).to(v.dtype) if "ngram_embedding" in k else v) for k, v in saved.items()}
+    with pytest.warns(UserWarning, match="bind_frozen_tables"):
+        result = model.load_state_dict(other, strict=False)
+    assert sorted(k for k in result.unexpected_keys if "ngram_embedding" in k) == shard_keys
+    with pytest.warns(UserWarning), pytest.raises(RuntimeError, match="ngram_embedding"):
+        model.load_state_dict(other, strict=True)
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
 def test_table_is_read_in_its_checkpoint_dtype(tmp_path, dtype):
     torch.manual_seed(0)
@@ -688,6 +713,7 @@ def test_dequantized_fp8_table_full_save_writes_scaled_rows(tmp_path, dequantize
         assert sorted(sd) == stored
         return
     assert sorted(sd) == ["tbl.weight"] and torch.equal(sd["tbl.weight"], want)
+    assert not model.load_state_dict({"tbl.weight": want.clone()}, strict=True).unexpected_keys
     # A state dict collected before the save (Trainer / FSDP) gets the decoded rows instead of the shards.
     supplied = model.state_dict()
     assert fts._prepare_full_table_save(model, (), {"state_dict": supplied})

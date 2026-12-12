@@ -1531,8 +1531,47 @@ class UnslothFrozenTableEmbedding(nn.Module):
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys,
                               error_msgs):
-        # Frozen, and read from its own checkpoint files: the exported views are accepted and not copied anywhere.
-        pass
+        # Views of the bound mapping, or the same table from another file, load as a no-op; other table keys are reported
+        # unexpected. torch passes strict=True and applies the caller's strict.
+        incoming = [k for k in state_dict if k.startswith(prefix)]
+        if not incoming:
+            return
+        exported = {}
+        # Inside a full save, decoded rows (GGUF, dequantized FP8) are never views of the mapping: skip decoding them.
+        if self.frozen_table_store is not None and not (_FULL_SAVE[0] > 0 and _decoded_export_name(self, True)):
+            self._save_to_state_dict(exported, prefix, True)
+        d = _decoded_export_name(self, True) if self.frozen_table_store is not None else None
+        decoded = prefix + d if d else None
+        refused = []
+        for key in incoming:
+            want, got = exported.get(key), state_dict[key]
+            # An unsharded FP8 table exports its stored plane under the decoded-rows name.
+            ok = want is not None and (_same_view(got, want) or _same_sampled_rows(got, want))
+            if not ok and not (key == decoded and self._same_decoded_rows(got)):
+                refused.append(key)
+        if not refused:
+            return
+        unexpected_keys.extend(refused)
+        where = "is not bound to a checkpoint" if self.frozen_table_store is None else \
+            "keeps reading the checkpoint rows it is bound to"
+        warnings.warn(
+            f"Unsloth: {refused[:3]} not loaded: frozen table {self.table_name or prefix.rstrip('.')} {where}, and "
+            "load_state_dict never copies a frozen table. To read it from another checkpoint call "
+            "unsloth_zoo.frozen_table_store.bind_frozen_tables(model, checkpoint) (the model's own state_dict() then "
+            "loads back), or drop the table keys from the state dict.",
+            stacklevel=2,
+        )
+
+    def _same_decoded_rows(self, a) -> bool:
+        if not isinstance(a, torch.Tensor) or a.dtype != self.table_dtype or \
+                tuple(a.shape) != (self.num_embeddings, *self.row_shape):
+            return False
+        idx = _fingerprint_index(self.num_embeddings)
+        try:
+            want = self.frozen_table_store.gather(idx, dtype=a.dtype)
+            return _same_bytes(a.index_select(0, idx.to(a.device)), want)
+        except Exception:
+            return False
 
     def _apply(self, fn, recurse=True):
         # Track dtype casts (model.to(torch.float32), .half()) without owning any tensor.
@@ -1597,6 +1636,44 @@ class UnslothFrozenTableEmbedding(nn.Module):
         # FIFO: promoting a hit would evict a micro-batch still awaiting backward (1F1B: F1 F2 B1 F3).
         _bump(memo_hits=1)
         return entry[3]
+
+
+def _same_view(a, b) -> bool:
+    return (
+        isinstance(a, torch.Tensor) and a.device == b.device and a.dtype == b.dtype and a.shape == b.shape
+        and a.stride() == b.stride() and a.data_ptr() == b.data_ptr()
+    )
+
+
+_FINGERPRINT_ROWS = 8
+_SMALL_EXTRA_NUMEL = 4096
+
+
+def _fingerprint_index(n: int) -> torch.Tensor:
+    k = min(n, _FINGERPRINT_ROWS)
+    # Integer math: linspace follows the default dtype (bf16 rounds n - 1 past the last row, fp16 overflows).
+    rows = sorted({(i * (n - 1) + (k - 1) // 2) // (k - 1) for i in range(k)}) if k > 1 else [0]
+    return torch.tensor(rows, dtype=torch.long)
+
+
+def _same_bytes(x, y) -> bool:
+    # Bytes, not values: NaN rows and fp8 dtypes compare too.
+    x, y = (t.detach().to("cpu").contiguous().reshape(-1).view(torch.uint8) for t in (x, y))
+    return torch.equal(x, y)
+
+
+def _same_sampled_rows(a, b) -> bool:
+    """Bitwise equal on the sampled rows (all of it if small); a difference outside the sample goes undetected."""
+    if not isinstance(a, torch.Tensor) or a.dtype != b.dtype or a.shape != b.shape:
+        return False
+    try:
+        if b.dim() == 0 or b.numel() <= _SMALL_EXTRA_NUMEL:
+            return _same_bytes(a, b)
+        idx = _fingerprint_index(b.shape[0])
+        # index_select, not t[idx]: advanced indexing of a mapped tensor costs tens of ms on a 1 GiB table.
+        return _same_bytes(a.index_select(0, idx.to(a.device)), b.index_select(0, idx.to(b.device)))
+    except Exception:
+        return False
 
 
 _MODULES: Dict[int, "weakref.ref"] = {}
