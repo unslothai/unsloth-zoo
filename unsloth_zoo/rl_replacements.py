@@ -4353,6 +4353,100 @@ GRPO_FUSED_TRAINABLE_HEAD = os.environ.get("UNSLOTH_GRPO_FUSED_TRAINABLE_HEAD", 
 GRPO_FUSED_WITHOUT_ENTROPY = os.environ.get("UNSLOTH_GRPO_FUSED_WITHOUT_ENTROPY", "0") == "1"
 
 
+def _grpo_clear_hf_hook_io_flag(hook):
+    if hasattr(hook, "io_same_decice"):
+        hook.io_same_decice = False
+    subhooks = getattr(hook, "hooks", None)
+    if subhooks:
+        for sub in subhooks:
+            _grpo_clear_hf_hook_io_flag(sub)
+
+
+def _grpo_model_needs_offload_sync(unwrapped_model, lm_head = None):
+    """Live per-step check (no stale cache) for CPU/disk offload, accelerate/custom hooks, block-swap, or multi-device
+    dispatch. Preserves the legacy io_same_decice = False fix on every _hf_hook (including SequentialHook children)."""
+    force_sync = os.environ.get("UNSLOTH_GRPO_FORCE_SYNC", "0") == "1"
+    needs_sync = force_sync
+    ref_device = None
+
+    if lm_head is not None:
+        lm_dev = getattr(lm_head, "device", None)
+        if lm_dev is not None:
+            if lm_dev.type in ("cpu", "meta"):
+                needs_sync = True
+            else:
+                ref_device = lm_dev
+
+    if not needs_sync:
+        hf_map = getattr(unwrapped_model, "hf_device_map", None)
+        if isinstance(hf_map, dict) and hf_map:
+            vals = set(hf_map.values())
+            if "cpu" in vals or "disk" in vals or len(vals) > 1:
+                needs_sync = True
+
+    if not needs_sync and hasattr(unwrapped_model, "get_input_embeddings"):
+        try:
+            emb = unwrapped_model.get_input_embeddings()
+        except Exception:
+            emb = None
+        if emb is not None:
+            if "offload" in type(emb).__name__.lower():
+                needs_sync = True
+            else:
+                w = getattr(emb, "weight", None)
+                w_dev = getattr(w, "device", None)
+                if w_dev is not None:
+                    if w_dev.type in ("cpu", "meta"):
+                        needs_sync = True
+                    elif ref_device is None:
+                        ref_device = w_dev
+                    elif w_dev != ref_device:
+                        needs_sync = True
+
+    for module in unwrapped_model.modules():
+        d = module.__dict__
+        hook = d.get("_hf_hook")
+        if hook is not None:
+            needs_sync = True
+            _grpo_clear_hf_hook_io_flag(hook)
+        if needs_sync:
+            continue
+        if d.get("_unsloth_block_swap") is not None or d.get("_block_swap_state") is not None:
+            needs_sync = True
+            continue
+        fwd = d.get("forward")
+        if fwd is not None and getattr(fwd, "_unsloth_block_swap", None) is not None:
+            needs_sync = True
+            continue
+        if "offload" in type(module).__name__.lower():
+            needs_sync = True
+            continue
+        pre_hooks = d.get("_forward_pre_hooks")
+        if pre_hooks:
+            for pre in pre_hooks.values():
+                pname = (getattr(pre, "__name__", None) or type(pre).__name__).lower()
+                if "offload" in pname or "dispatch" in pname or "align" in pname:
+                    needs_sync = True
+                    break
+            if needs_sync:
+                continue
+        params = d.get("_parameters")
+        if params:
+            for p in params.values():
+                if p is None:
+                    continue
+                pdev = p.device
+                if pdev.type in ("cpu", "meta"):
+                    needs_sync = True
+                    break
+                if ref_device is None:
+                    ref_device = pdev
+                elif pdev != ref_device:
+                    needs_sync = True
+                    break
+    return needs_sync
+
+
 def grpo_fused_route_ok(kwargs, entropy_mask_on = False, rollout_logps_as_old = False, support_kwargs = None,
                         pixel_values = None, zero3_head = None, lm_head = None, fp16_unscaled = False,
                         entropy_bonus_on = True):
@@ -5342,9 +5436,8 @@ def grpo_accumulated_loss(
             except Exception:
                 pass
 
-        for module in unwrapped_model.modules():
-            if hasattr(module, "_hf_hook") and hasattr(module._hf_hook, "io_same_decice"):
-                module._hf_hook.io_same_decice = False
+        from unsloth_zoo.rl_replacements import _grpo_model_needs_offload_sync as _grpo_check_offload_sync
+        _grpo_needs_offload_sync = _grpo_check_offload_sync(unwrapped_model, lm_head)
         pass
 
         all_logprobs_list = []
@@ -5801,7 +5894,8 @@ def grpo_accumulated_loss(
                                     lm_head_bias = lm_head_bias,
                                 )[0]))
                         # GPT-OSS offload race guard (matches the padded loop)
-                        device_synchronize()
+                        if _grpo_needs_offload_sync:
+                            device_synchronize()
                         # each completion logprob's (row, col), so [:, -_pack_W:] matches padded
                         _pack_tgt = (_pack_nz_idx[1:, 0] * _pack_L + _pack_nz_idx[1:, 1])[_pack_ctgt_idx]
                         if _fused_bin is not None:
@@ -5880,7 +5974,8 @@ def grpo_accumulated_loss(
                                 _pack_rcols = _pack_rmask.nonzero(as_tuple = False).squeeze(1)[1:] - (_pack_L - _pack_W)
                                 _pack_rkeep = _pack_rcols >= 0
                                 _pack_ref[_pack_i, _pack_rcols[_pack_rkeep]] = _pack_rsel[_pack_rkeep].to(torch.float32)
-                        device_synchronize()
+                        if _grpo_needs_offload_sync:
+                            device_synchronize()
                         # compare over the exact loss-mask region (same mask the loss uses; pure
                         # create_completion_attention_mask, before any tool_mask is applied)
                         _pack_cm = create_completion_attention_mask(
@@ -5988,7 +6083,8 @@ def grpo_accumulated_loss(
                             _pg_lay.flat_ids[0, _pg_lay.tgt_flat].to(_pg_dev),
                             _fused_slots(_pg_lay.tgt_rows.to(_pg_dev), _pg_lay.tgt_cols.to(_pg_dev), _pg_lay.L),
                         )
-                        device_synchronize()
+                        if _grpo_needs_offload_sync:
+                            device_synchronize()
                         return torch.zeros(total_rows, _fused_W, device = _pg_dev, dtype = torch.float32), _pg_items
                     _pg_fn = chunked_hidden_states_selective_log_softmax
                     if lm_head_bias is not None:
@@ -6019,7 +6115,8 @@ def grpo_accumulated_loss(
                         logit_softcapping, temperature,
                     )
                 # GPT-OSS offload race guard
-                device_synchronize()
+                if _grpo_needs_offload_sync:
+                    device_synchronize()
                 return _pg_lp
 
         if _pg_layout is not None:
@@ -6374,7 +6471,8 @@ def grpo_accumulated_loss(
                         new_hidden_states_chunk = new_hidden_states_chunk[:, :-1, :]
                         logprobs_chunk = compute_logprobs_chunk(new_hidden_states_chunk, completion_ids, input_ids_chunk)
                     # Avoids race conditions with GPT OSS offload_embbed=True; no measurable slowdown.
-                    device_synchronize()
+                    if _grpo_needs_offload_sync:
+                        device_synchronize()
                 all_logprobs_list.append(logprobs_chunk)
 
         if new_logprobs is None:
