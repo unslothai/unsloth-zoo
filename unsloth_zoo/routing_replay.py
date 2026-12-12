@@ -1363,9 +1363,7 @@ def _pick_recorded(layer_index, ids2, signature, layer_input):
 
 
 def _pick_only(record, fp):
-    # One recorded forward: the address mask keeps a sole candidate, the signature only breaks ties and a
-    # forward agrees with itself, so only its natural routing decides, as in the general path below. Copies, as
-    # the stacked path returns: the record stays untouched.
+    # Sole candidate: address mask, signature tie-break and agreement are no-ops, so only its natural routing decides.
     match = (record[0] == fp).all()
     forced = record[1].clone()
     valid = record[2] & match

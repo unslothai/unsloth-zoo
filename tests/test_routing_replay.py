@@ -877,8 +877,6 @@ def test_replay_ids_stay_int16_until_a_layer_reads_them(replay, reentrant):
 @pytest.mark.parametrize("weights", [None, "fp32", "bf16", "wrong_shape"])
 @pytest.mark.parametrize("same_natural", [True, False])
 def test_recompute_with_one_recorded_forward_skips_candidate_ranking(monkeypatch, weights, same_natural):
-    # One recorded forward: its own natural routing alone decides, so the recompute neither stacks nor
-    # sorts candidate sets; it returns copies, never the record's own tensors.
     ids2 = torch.tensor([[1, 0], [2, 3], [5, 4]])
     fp = rr._fingerprint(ids2 if same_natural else torch.tensor([[1, 0], [2, 3], [6, 4]]))
     forced_ids = torch.tensor([[4, 5], [6, 7], [0, 1]], dtype = torch.int16)
