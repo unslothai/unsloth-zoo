@@ -184,3 +184,19 @@ def test_fingerprint_reads_only_sampled_rows():
         other[-1] += 1  # the last row is always sampled
         assert not _same_sampled_rows(other, big)
     assert len(seen) == 4 and max(seen) <= _FINGERPRINT_ROWS * 32
+
+
+@pytest.mark.parametrize("default", [torch.bfloat16, torch.float16])
+def test_fingerprint_rows_stay_in_range_under_a_low_precision_default_dtype(default):
+    from unsloth_zoo.frozen_table_store import _fingerprint_index, _same_sampled_rows
+
+    n = 262144
+    old = torch.get_default_dtype()
+    torch.set_default_dtype(default)
+    try:
+        idx = _fingerprint_index(n)
+        assert idx.dtype == torch.long and int(idx[0]) == 0 and int(idx[-1]) == n - 1
+        table = torch.zeros(n, 2, dtype=torch.bfloat16)
+        assert _same_sampled_rows(table.clone(), table)
+    finally:
+        torch.set_default_dtype(old)

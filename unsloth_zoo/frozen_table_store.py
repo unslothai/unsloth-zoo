@@ -1651,7 +1651,9 @@ _SMALL_EXTRA_NUMEL = 4096
 
 def _fingerprint_index(n: int) -> torch.Tensor:
     k = min(n, _FINGERPRINT_ROWS)
-    return torch.linspace(0, n - 1, k).round().long().unique() if k > 1 else torch.zeros(1, dtype=torch.long)
+    # Integer math: linspace follows the default dtype (bf16 rounds n - 1 past the last row, fp16 overflows).
+    rows = sorted({(i * (n - 1) + (k - 1) // 2) // (k - 1) for i in range(k)}) if k > 1 else [0]
+    return torch.tensor(rows, dtype=torch.long)
 
 
 def _same_bytes(x, y) -> bool:
