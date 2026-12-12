@@ -424,3 +424,20 @@ def test_eager_chunk_softmax_keeps_the_scores_under_softcap():
             0.0, 0.0, 30.0, True, torch.float32,
         )
     assert torch.equal(scores, z)
+
+
+@pytest.mark.parametrize("z_dtype", [torch.bfloat16, torch.float16])
+def test_eager_chunk_softmax_half_scores_promote_before_the_exponential(z_dtype):
+    # CPU, ROCm and torch without an fp32-out GEMM hand back half scores: an in place exponential would stay half.
+    torch.manual_seed(5)
+    z = (torch.randn(64, 512) * 4).to(z_dtype)
+    local = torch.randint(0, 512, (64,))
+    args = (local, torch.full((64,), float("-inf")), torch.zeros(64), torch.zeros(64), 0.0, 0.0, 0.0, True, z_dtype)
+    with torch.enable_grad():
+        expected = packed_head._chunk_softmax(z.clone(), *args)
+    scores = z.clone()
+    with torch.no_grad():
+        got = packed_head._chunk_softmax(scores, *args)
+    for a, b in zip(expected, got):
+        assert torch.equal(a, b)
+    assert torch.equal(scores, z)
