@@ -203,7 +203,6 @@ class UnslothMTPTrainer(Trainer):
             w = getattr(self.target_parts["lm_head"], "weight", None)
             if type(w) in (torch.Tensor, torch.nn.Parameter) and data_labels.numel() > (rows := _teacher_chunk_rows(w, self.args)):
                 # At every depth, teacher position j can be used only for supervised label j+1.
-                # Read one flag per chunk together with the existing right-padding check.
                 needed = _shift_window(data_labels != -100, 1, input_ids.shape[1], False).flatten()
                 live = torch.nn.functional.pad(needed, (0, -needed.numel() % rows)).view(-1, rows).any(1)
                 left_pad, *flags = torch.cat([left_pad.view(1), live]).tolist()

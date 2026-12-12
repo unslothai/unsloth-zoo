@@ -158,8 +158,6 @@ def test_one_teacher_projection_per_batch(tmp_path, steps):
 
 
 class _TargetProjectionRows(TorchDispatchMode):
-    """Rows of every matmul that reads the target lm_head (the teacher argmax projection)."""
-
     def __init__(self, weight):
         super().__init__()
         self.ptr, self.rows = weight.untyped_storage().data_ptr(), []
