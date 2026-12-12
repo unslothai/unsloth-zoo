@@ -3163,6 +3163,7 @@ def patch_vllm(debug = True):
     patch_vllm_processed_logprobs_fast_path()
     global LORA_REQUEST_ID
     LORA_REQUEST_ID = 1
+    _RESERVED_LORA_IDS.clear()
 pass
 
 
@@ -11060,6 +11061,28 @@ def _merged_rollout_require_attention_folded(keys):
 pass
 
 
+# lora_int_ids a caller passed explicitly at or above the automatic counter. vLLM's LoRA cache is keyed on the
+# id, so an automatic request reusing one would be served the explicit request's (cached) weights.
+_RESERVED_LORA_IDS = set()
+
+def _reserve_lora_id(lora_request_id):
+    # All Unsloth Zoo code licensed under LGPLv3
+    if LORA_REQUEST_ID is not None and isinstance(lora_request_id, int) and lora_request_id >= LORA_REQUEST_ID:
+        _RESERVED_LORA_IDS.add(lora_request_id)
+pass
+
+def _next_auto_lora_id():
+    """The automatic counter, moved past any explicitly reserved id."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    global LORA_REQUEST_ID
+    if LORA_REQUEST_ID is None: LORA_REQUEST_ID = 1
+    while LORA_REQUEST_ID in _RESERVED_LORA_IDS:
+        _RESERVED_LORA_IDS.discard(LORA_REQUEST_ID)
+        LORA_REQUEST_ID += 1
+    return LORA_REQUEST_ID
+pass
+
+
 def _merged_rollout_lora_fallback(request, reason):
     # All Unsloth Zoo code licensed under LGPLv3
     global LORA_REQUEST_ID
@@ -11070,10 +11093,9 @@ def _merged_rollout_lora_fallback(request, reason):
     _merged_rollout_log_once(
         f"Unsloth: merged-weight rollout used vLLM LoRA (punica) for a call because {reason}."
     )
-    if LORA_REQUEST_ID is None: LORA_REQUEST_ID = 1
     with torch.inference_mode():
         return _build_lora_request(
-            model, _merged_rollout_config_directory(request), True, LORA_REQUEST_ID, reuse_gathered = True,
+            model, _merged_rollout_config_directory(request), True, _next_auto_lora_id(), reuse_gathered = True,
         )
 pass
 
@@ -11101,9 +11123,8 @@ def _merged_rollout_rest_request(request, scope = None):
     model = state.model_ref()
     if model is None:
         raise RuntimeError("Unsloth: the model behind this merged-rollout LoRA request was freed.")
-    if LORA_REQUEST_ID is None: LORA_REQUEST_ID = 1
     with torch.inference_mode():
-        rest = _build_lora_request(model, _merged_rollout_config_directory(request), True, LORA_REQUEST_ID,
+        rest = _build_lora_request(model, _merged_rollout_config_directory(request), True, _next_auto_lora_id(),
                                    exclude = state.folded, reuse_gathered = True)
     if scope is not None: scope.requests[key] = rest
     return rest
@@ -11466,7 +11487,9 @@ def load_lora(model, save_directory, load_tensors = False, lora_request_id = Non
     if LORA_REQUEST_ID is None: LORA_REQUEST_ID = 1
 
     if lora_request_id is None:
-        lora_request_id = LORA_REQUEST_ID
+        lora_request_id = _next_auto_lora_id()
+    else:
+        _reserve_lora_id(lora_request_id)
 
     if not load_tensors:
         request = _saved_adapter_merged_request(model, save_directory, lora_request_id)
