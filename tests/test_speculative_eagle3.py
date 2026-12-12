@@ -628,7 +628,6 @@ def test_data_parallel_loss_is_the_gathered_token_mean(tmp_path):
 
 
 def _reference_ttt_masks(valid, T, steps, dtype):
-    # The per-depth masks forward_train built before sharing one buffer: causal over valid rows plus every diagonal.
     idx = torch.arange(T)
     allowed = (idx[None, :, None] >= idx[None, None, :]) & valid[:, :, None] & valid[:, None, :]
     diag = (idx[:, None] == idx[None, :]).unsqueeze(0).expand(valid.shape[0], -1, -1)
@@ -674,7 +673,6 @@ def test_ttt_masks_equal_the_reference_and_share_one_buffer(monkeypatch, T, step
         assert got.dtype == want.dtype and torch.equal(got, want)
         assert got.untyped_storage().data_ptr() == seen[0].untyped_storage().data_ptr()
         assert got.stride(-2) % 8 == 0
-    # No padding: one mask row serves the whole batch, equal to every per-row reference.
     seen.clear()
     with torch.no_grad():
         drafter.forward_train(aux, ids, None, steps)
@@ -694,7 +692,6 @@ def test_sdpa_ttt_mask_is_built_in_the_autocast_dtype(monkeypatch):
         drafter.forward_train(aux, ids, None, 3)
     ref = _reference_ttt_masks(torch.ones(2, 12, dtype = torch.bool), 12, 3, torch.float32)
     for got, want in zip(seen, ref):
-        # Exactly what SDPA's autocast cast of the fp32 mask gives (finfo(fp32).min rounds to -inf in bf16).
         assert got.dtype == torch.bfloat16 and torch.equal(got.expand_as(want), want.to(torch.bfloat16))
 
 

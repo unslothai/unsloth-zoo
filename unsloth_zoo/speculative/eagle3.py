@@ -230,12 +230,9 @@ def _additive(allowed, dtype):
 
 
 def _ttt_bias(valid, T, steps, dtype, mask_dtype, device):
-    """Additive bias for every TTT depth at once: depth k reads the prefix view [..., :(k + 1) * T]. Block 0 is causal
-    over valid rows, later blocks only their diagonal (padded rows included), the same values `_additive` gives.
-    valid None = no padding: one row broadcast over the batch. The row stride rounds up to 8 so SDPA's memory-efficient
-    kernel never copies a misaligned mask."""
+    """Padded rows keep their diagonal so no row is fully masked; row stride is a multiple of 8 for SDPA's kernel."""
     width = steps * T
-    # The value autocast would give `_additive`'s mask when it casts it to mask_dtype.
+    # Match autocast's cast of finfo(dtype).min (may be -inf), not finfo(mask_dtype).min.
     blocked = torch.tensor(torch.finfo(dtype).min, dtype = dtype).to(mask_dtype).item()
     rows = 1 if valid is None else valid.shape[0]
     bias = torch.full((rows, 1, T, (width + 7) // 8 * 8), blocked, dtype = mask_dtype, device = device)
@@ -250,8 +247,7 @@ def _ttt_bias(valid, T, steps, dtype, mask_dtype, device):
 
 
 def _sdpa_mask_dtype(config, dtype, device):
-    """SDPA under autocast casts a float mask to the autocast dtype (a fresh copy per depth, each kept for backward):
-    build it in that dtype instead. Eager attention adds the mask in its own dtype, so it keeps the parameter dtype."""
+    """SDPA casts a float mask to the autocast dtype, so build it there (eager adds it in the parameter dtype)."""
     if getattr(config, "_attn_implementation", "sdpa") != "sdpa" or not dtype.is_floating_point:
         return dtype
     device_type = torch.device(device).type
@@ -355,7 +351,6 @@ class Eagle3Drafter(nn.Module):
         hidden = self.fuse(aux_hidden[:, :-1])
         ids = input_ids[:, 1:]
         positions = torch.arange(1, S, device = device).unsqueeze(0).expand(B, -1)
-        # One buffer for every depth instead of a growing Boolean mask plus a fresh additive copy per depth.
         bias = _ttt_bias(valid, T, max(int(ttt_steps), 1), dtype, _sdpa_mask_dtype(self.config, dtype, device), device)
         cache = DynamicCache()
         out = []
@@ -704,7 +699,6 @@ class UnslothEagle3Trainer(Trainer):
         labels = inputs.get("labels", input_ids)
         draft_mask = attention_mask
         if attention_mask is not None:
-            # One host read for the padding check and the no-padding case (the drafter then broadcasts one mask row).
             left_pad, padded = torch.stack(((attention_mask[:, 0] == 0).any(), (attention_mask == 0).any())).tolist()
             if left_pad:
                 raise ValueError("Unsloth: UnslothEagle3Trainer needs right-padded batches.")
