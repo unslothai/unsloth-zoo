@@ -2349,6 +2349,45 @@ def _safetensors_dtype_rank():
 _WRITE_CAST_ELEMENTS = 1 << 24  # fewer parallel casts on busy many-core hosts
 
 
+_TABLE_DECODE_THREADS = 16
+
+
+class _ScaledTableSource:
+    """A scaled fp8 table's merged weight. Called, it decodes the whole table; `write_blocks` decodes and writes it
+    in bounded runs instead, so a large table (Qwen4's FP8 n-gram embedding) never holds a full 16 / 32-bit copy."""
+
+    def __init__(self, weight, scale):
+        self.weight, self.scale = weight, scale
+
+    def __call__(self):
+        return _dequantized_fp8_table(self.weight, self.scale)
+
+    def write_blocks(self, f, shape, dtype):
+        weight, scale = self.weight.detach(), self.scale.detach()
+        if (not weight.is_contiguous() or tuple(weight.shape) != shape or weight.numel() <= _WRITE_CAST_ELEMENTS
+                or scale.dtype not in (torch.float32, torch.bfloat16, torch.float16)):
+            return False
+        flat, scale = weight.view(-1), scale.reshape(())
+        # Two reused buffers: a fresh block per run page faults every time. A few threads per run: on many-core hosts
+        # a full thread pool woken between file writes made the blocked decode slower than the whole-table one.
+        decoded = torch.empty(_WRITE_CAST_ELEMENTS, dtype = scale.dtype)
+        cast = decoded if dtype == scale.dtype else torch.empty(_WRITE_CAST_ELEMENTS, dtype = dtype)
+        threads = torch.get_num_threads()
+        torch.set_num_threads(min(threads, _TABLE_DECODE_THREADS))
+        try:
+            for start in range(0, flat.numel(), _WRITE_CAST_ELEMENTS):
+                # Same per-element math as _dequantized_fp8_table + the writer's cast: scale precision, then dtype.
+                codes = flat[start:start + _WRITE_CAST_ELEMENTS]
+                block = decoded[:codes.numel()].copy_(codes).mul_(scale)
+                if cast is not decoded:
+                    block = cast[:codes.numel()].copy_(block)
+                f.write(memoryview(block.view(torch.uint8).numpy()))
+        finally:
+            torch.set_num_threads(threads)
+        del decoded, cast
+        return True
+
+
 def _write_safetensors(path, entries, rank = None):
     """Streams safetensors one tensor at a time, header from shapes/dtypes, unlike save_file's
     whole-file buffer; same layout (dtype, then name); returns payload bytes."""
@@ -2369,6 +2408,8 @@ def _write_safetensors(path, entries, rank = None):
         f.write(struct.pack("<Q", len(encoded)))
         f.write(encoded)
         for out, make, dtype, numel, shape in entries:
+            if isinstance(make, _ScaledTableSource) and make.write_blocks(f, shape, dtype):
+                continue
             value = make()
             if tuple(value.shape) != shape:
                 raise RuntimeError(f"Unsloth (CPU): merged {out} has shape {tuple(value.shape)}, expected {shape}")
@@ -2483,7 +2524,7 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
             if key.endswith(".weight"):
                 weight, scale = tables[owner_key]
                 table_dtype = target or scale.dtype
-                entries.append((key, (lambda w = weight, s = scale: _dequantized_fp8_table(w, s)), table_dtype,
+                entries.append((key, _ScaledTableSource(weight, scale), table_dtype,
                                 weight.numel(), tuple(weight.shape)))
                 continue
         out = key.replace(".base_layer.", ".")
