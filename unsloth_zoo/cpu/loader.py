@@ -163,12 +163,7 @@ def _multi_process():
         return False
 
 
-def _fp32_master_fit(model_name, token, revision, trust_remote_code, resize_vocab = None, /, **kwargs):
-    """(bytes, free RAM, fits) for float32 full finetuning: weights, grads and AdamW states take at most half of the
-    free RAM; activations are sized separately (gradient checkpointing auto-off). ``kwargs`` are the model load's: an
-    explicit config object decides, else the checkpoint's config with the load's overrides (as AutoModel reads it,
-    ``vocab_size`` included). ``resize_vocab`` is a pending resize, counted when larger. Positional-only, so no load
-    kwarg can collide with them. None when the parameter count or the free RAM is unknown."""
+def _loaded_parameter_count(model_name, token, revision, trust_remote_code, resize_vocab = None, /, **kwargs):
     try:
         from transformers import AutoConfig, PretrainedConfig
         config = kwargs.pop("config", None)
@@ -183,7 +178,13 @@ def _fp32_master_fit(model_name, token, revision, trust_remote_code, resize_voca
         loaded = getattr(getattr(config, "get_text_config", lambda: config)(), "vocab_size", None)
         if isinstance(loaded, int) and not isinstance(loaded, bool):
             vocab_size = max(loaded, resize_vocab)
-    count = _dense_parameter_count(config, vocab_size = vocab_size)
+    return _dense_parameter_count(config, vocab_size = vocab_size)
+
+
+def _fp32_master_fit(model_name, token, revision, trust_remote_code, resize_vocab = None, /, **kwargs):
+    """(bytes, free RAM, fits) for float32 full finetuning: weights, grads and AdamW states within half the free RAM.
+    None when the parameter count or the free RAM is unknown."""
+    count = _loaded_parameter_count(model_name, token, revision, trust_remote_code, resize_vocab, **kwargs)
     available = available_ram()
     if count is None or available is None:
         return None
@@ -405,6 +406,20 @@ def _fp32_frozen_storage_pays():
         from .runtime import cpu_flags
         return "avx512f" in cpu_flags()
     return False
+
+
+def _fp32_model_fits(model_name, token, revision, trust_remote_code, resize_vocab = None, /, **kwargs):
+    if _multi_process():
+        return False
+    count = _loaded_parameter_count(model_name, token, revision, trust_remote_code, resize_vocab, **kwargs)
+    available = available_ram()
+    return count is not None and available is not None and 4 * count <= _FP32_FROZEN_RAM_SHARE * available
+
+
+def _merged_16bit_dtype(model):
+    if getattr(model, "_unsloth_cpu_requested_dtype", None) == torch.bfloat16:
+        return torch.bfloat16
+    return torch.bfloat16 if cpu_bf16_supported() else torch.float16
 
 
 def _fp32_weights_fit(model_name, token, revision, trust_remote_code, **kwargs):
@@ -657,8 +672,6 @@ def _resolve_dtype(dtype):
         replacement = torch.bfloat16 if cpu_bf16_supported() else torch.float32
         _print(f"float16 is slow and unstable on CPU, using {replacement} instead.")
         return replacement
-    if dtype == torch.bfloat16 and not cpu_bf16_supported():
-        _print("this CPU has no native bfloat16 (AMX / AVX512-BF16 / Arm BF16); bfloat16 will be emulated and slow.")
     return dtype
 
 
@@ -1282,6 +1295,20 @@ class FastCPUModel:
             _print(f"{adapter_name} is a LoRA adapter; loading its base {model_name} first.")
         # The config the model load reads: an explicit config= decides, else the checkpoint's (in its subfolder).
         probe_kwargs = dict(hub_kwargs, **({"subfolder": kwargs["subfolder"]} if kwargs.get("subfolder") else {}))
+        requested_dtype = None
+        if dtype == torch.bfloat16 and not cpu_bf16_supported():
+            # Emulated bf16 matmuls ran a LoRA step ~40x slower than float32 (SmolLM2-135M, AVX2 EPYC 7B12). Full
+            # finetuning stays bf16: float32 would double its weights and AdamW states.
+            if not full_finetuning and _fp32_model_fits(
+                    model_name, token, revision, trust_remote_code, kwargs.get("resize_model_vocab"),
+                    **{k: v for k, v in kwargs.items() if k not in ("resize_model_vocab", "on_model_resolved")}):
+                dtype, requested_dtype = torch.float32, torch.bfloat16
+                _print("this CPU has no native bfloat16 (AMX / AVX512-BF16 / Arm BF16), so training computes in "
+                       "float32 (emulated bfloat16 is many times slower); merged saves stay bfloat16. "
+                       "UNSLOTH_CPU_BF16=1 keeps bfloat16.")
+            else:
+                _print("this CPU has no native bfloat16 (AMX / AVX512-BF16 / Arm BF16); bfloat16 will be emulated and "
+                       "many times slower than float32 (dtype = None picks float32 here).")
         if use_4bit:
             # A checkpoint quantized with another method (fp8, compressed-tensors, mxfp4) keeps its own config, as
             # on GPU: transformers refuses a BitsAndBytesConfig on top of it.
@@ -1511,6 +1538,8 @@ class FastCPUModel:
         # load_in_4bit = True can end up 16-bit on CPU (see skipped_4bit).
         model._unsloth_cpu_load_mode = _cpu_load_mode(model)
         model._unsloth_cpu_load_in_4bit_requested = requested_4bit
+        if requested_dtype is not None:
+            model._unsloth_cpu_requested_dtype = requested_dtype
         model._unsloth_cpu_4bit_skipped = skipped_4bit if requested_4bit and not use_4bit else None
         if full_finetuning:
             for param in model.parameters():
@@ -2216,7 +2245,7 @@ def _merged_copy(model, save_method):
             # Before .to(): it would cast the fp8 codes without their scale.
             _dequantize_fp8_tables(model)
             if save_method == "merged_16bit" and model.dtype == torch.float32:
-                model = model.to(torch.bfloat16 if cpu_bf16_supported() else torch.float16)
+                model = model.to(_merged_16bit_dtype(model))
         return model, False
     if getattr(getattr(model, "config", None), "quantization_config", None) is not None or any(
         type(m).__name__ == "Linear4bit" for m in model.modules()
@@ -2232,9 +2261,10 @@ def _merged_copy(model, save_method):
         # bf16-stored frozen weights: merge in fp32 so the merged / GGUF weights are unrounded.
         if isinstance(module, Bf16StoredLinear) and module.weight.dtype == torch.bfloat16:
             module.weight.data = module.weight.data.float()
+    target = _merged_16bit_dtype(model)
     merged = merged.merge_and_unload()
     if save_method == "merged_16bit" and merged.dtype == torch.float32:
-        merged = merged.to(torch.bfloat16 if cpu_bf16_supported() else torch.float16)
+        merged = merged.to(target)
     return merged, False
 
 
@@ -2459,8 +2489,7 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
     lora = {name: module for name, module in hf.named_modules() if isinstance(module, LoraLayer)}
     bf16_stored = {name.replace(".base_layer", "") for name, module in hf.named_modules() if isinstance(module, Bf16StoredLinear)}
     model_dtype = _model_dtype(hf)
-    target = (torch.bfloat16 if cpu_bf16_supported() else torch.float16) \
-        if save_method == "merged_16bit" and model_dtype == torch.float32 else None
+    target = _merged_16bit_dtype(hf) if save_method == "merged_16bit" and model_dtype == torch.float32 else None
     # bf16-stored frozen weights are upcast to fp32 first, as the copying path does (unrounded merge / GGUF staging).
     shared = {}
     for name, module in hf.named_parameters(remove_duplicate = False):
