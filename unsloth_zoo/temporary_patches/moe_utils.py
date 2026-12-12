@@ -1682,6 +1682,20 @@ def _gather_expert_bias(bias, expert_ids):
     return bias.index_select(0, expert_ids)
 
 
+def _add_expert_bias(output, bias, expert_ids):
+    """output + bias[expert_ids], summed into the freshly gathered rows: no separate sum buffer, and no expanded bias
+    kept alive for the rest of the forward. Bitwise equal to output + rows (the add is commutative)."""
+    # A frozen bias is cast before the gather (same values, fewer bytes); a trainable one keeps its dtype, so
+    # _ExpertBiasGather.backward reduces in it.
+    if not torch.compiler.is_compiling() and not bias.requires_grad and expert_ids.numel() > bias.shape[0]:
+        bias = bias.to(output.dtype)
+    rows = _gather_expert_bias(bias, expert_ids).to(device = output.device, dtype = output.dtype)
+    if torch.compiler.is_compiling() or rows.shape != output.shape:
+        return output + rows
+    # Both gathers return fresh index_select storage: neither the projection nor the bias table is written.
+    return rows.add_(output)
+
+
 def _base_grouped_mm(inputs, offsets, weight_provider, recompute, plan = None):
     """With recompute, rebuild W in backward (only the planned experts, chunk by chunk, when a plan is given); otherwise use the eager grouped_mm."""
     if recompute:
@@ -6912,8 +6926,7 @@ def forward_native_grouped_mm(
             # repeat_interleave without output_size= forces a D2H sync; sorted_indices is already in expert order, so
             # gathering by expert id matches it and is sync-free.
             sorted_expert_ids = flat_top_k[sorted_indices]
-            bias_expanded = _gather_expert_bias(self.gate_up_proj_bias, sorted_expert_ids)
-            mm1_out = mm1_out + bias_expanded.to(mm1_out.dtype)
+            mm1_out = _add_expert_bias(mm1_out, self.gate_up_proj_bias, sorted_expert_ids)
 
         _interleaved = _gate_up_is_interleaved(self)
         if _interleaved:
@@ -7089,8 +7102,7 @@ def forward_native_grouped_mm(
         if hasattr(self, "down_proj_bias") and self.down_proj_bias is not None:
             # Capture-safe gather; see gate_up_proj_bias above.
             sorted_expert_ids = flat_top_k[sorted_indices]
-            bias_expanded = _gather_expert_bias(self.down_proj_bias, sorted_expert_ids).to(mm2_out.device)
-            mm2_out = mm2_out + bias_expanded.to(mm2_out.dtype)
+            mm2_out = _add_expert_bias(mm2_out, self.down_proj_bias, sorted_expert_ids)
 
     elif hasattr(self, "w2"):
         w2_base = _get_base_weight(self.w2)
