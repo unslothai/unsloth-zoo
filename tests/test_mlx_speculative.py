@@ -633,7 +633,10 @@ def test_completed_cycle_costs_keep_width_coverage_and_clip_stalls():
     curve.observe(8, 24.0)
     assert curve.ready and curve.seconds(5) == 18.0
     curve.observe(8, 1e6)
-    assert curve.seconds(8) == pytest.approx(32.0)
+    assert curve.seconds(8) == pytest.approx(24.0)   # one stalled cycle, clipped to twice the price, moves no median
+    curve.observe(8, 30.0)
+    curve.observe(8, 30.0)
+    assert curve.seconds(8) == pytest.approx(30.0)   # slower cycles that persist do
     before = dict(curve.points)
     for bad in (0, -1, float("nan"), float("inf")):
         curve.observe(8, bad)
@@ -644,6 +647,10 @@ def test_completed_cycle_costs_keep_width_coverage_and_clip_stalls():
     curve.observe(8, 24.0)
     curve.observe(8, 24.0)
     assert curve.ready and curve.seconds(6) == 21.0
+    curve = _CycleCosts()
+    for seconds in (24.0, 24.0, 1e6, 1e6):
+        curve.observe(8, seconds)
+    assert curve.points[8] == (36.0, 4)   # stalls enough to move a median count at twice the price
     curve.points = {2: (23.0, 2), 4: (21.0, 6), 8: (28.0, 8)}
     assert [curve.seconds(w) for w in (2, 4, 6, 8)] == [21.5, 21.5, 24.75, 28.0]
 
@@ -748,17 +755,38 @@ def test_a_rounds_unpriced_wall_time_scales_its_score_and_probe_charges():
     controller = DraftController(max_depth = 2, can_copy = False)
     controller.plain_cost[1], controller.verify_cost[1], controller.draft_cost = _Ema(1.0), {2: _Ema(1.4, 2), 3: _Ema(1.45, 2)}, {d: _Ema(0.2 * d) for d in (1, 2)}
     plan, rival = (controller._round_at(w, states := [RowState(controller.new_reply())]) for w in (2, 3))
-    for record, wall in ((replace(plan, split = True), 3.0), (plan, 1.5), (plan, 1.5), (plan, 0.5)):   # a split round is no sample
+    for record, wall in ((replace(plan, split = True), 3.0), (plan, 1.5), (plan, 0.5), (plan, 1.5)):   # a split round is no sample
         controller.record_round(record, states, [1], seconds = 1.6, draft_seconds = 0.2)
         controller.observe_interval(wall * controller.round_seconds(plan, states))
-    scale, reference = controller.round_overhead[1].value, controller.score(plan, states)   # three samples, a wall below its price counted as it
-    assert scale == pytest.approx(1.5 - 0.5 / 3) and reference * controller.round_seconds(plan, states) * scale == pytest.approx(states[0].stats.expected(plan.rows[0]))
+    scale, reference = controller.round_overhead[1].value, controller.score(plan, states)   # a wall below its price counts as it
+    assert scale == pytest.approx(1.25) and reference * controller.round_seconds(plan, states) * scale == pytest.approx(states[0].stats.expected(plan.rows[0]))
     assert controller._regret(plan, rival, states) == pytest.approx(controller.round_seconds(plan, states) * scale * (1 - controller.score(plan, states, planning = False) / controller.score(rival, states)))
     controller._credit, controller._reference = 0.0, reference
     controller.record_round(plan, states, [0], seconds = 1.6)   # a probe pays for the wall time its rate is scored at
     assert controller._credit == pytest.approx(controller.explore_fraction * 1.6 * scale - 1.6 * scale * (1 - 1 / (1.6 * scale * reference)))
     controller.record_plain(states, 64 * controller.stale_after, 1.0)   # its excess decays while plain runs
     assert controller.round_overhead[1].value == pytest.approx(1.0)
+
+
+def test_a_lone_stalled_round_does_not_buy_plain_decoding():
+    controller = DraftController(max_depth = 2, can_copy = False)
+    controller.plain_cost[1], controller.verify_cost[1], controller.draft_cost = _Ema(1.0, 2), {2: _Ema(1.4, 2), 3: _Ema(1.45, 2)}, {d: _Ema(0.2 * d, 2) for d in (1, 2)}
+    plan = controller._round_at(2, states := [RowState(controller.new_reply())])
+
+    def walls(*ratios):
+        for ratio in ratios:
+            controller.record_round(plan, states, [1], seconds = 1.6, draft_seconds = 0.2)
+            controller.observe_interval(ratio * controller.round_seconds(plan, states))
+        return controller.round_overhead[1].value
+
+    assert walls(1.0, 1.0, 1.0, 8.0, 1.0, 1.0) == pytest.approx(1.0)   # a stall, even first among a reply's rounds
+    controller.round_overhead.clear(), controller._overhead_ratios.clear()
+    assert walls(8.0, 1.0) == pytest.approx(1.0)
+    assert walls(*[1.2] * 24) == pytest.approx(1.2, abs = 0.01)   # a lasting slowdown is taken whole
+    controller.record_plain(states, 64, 64.0, 1.0)
+    assert controller.round_overhead[1].value == pytest.approx(1.1, abs = 0.01)   # its excess halves over 64 plain steps
+    controller.record_plain(states, 512, 512.0, 1.0)
+    assert walls(1.0, 1.0) == pytest.approx(1.0, abs = 0.01)   # and healthy rounds after plain are not judged by the slow ones before
 
 
 def test_a_fresh_loads_first_reply_drafts_on_its_own_accepted_rounds():
@@ -1898,22 +1926,26 @@ def test_overhead_sampling_boundaries():
     for record in (plan, replace(plan, split = True)):   # a width measured once, then a split round measuring it
         controller.record_round(record, states, [1], seconds = 1.6, draft_seconds = 0.2)
         controller.observe_interval(3 * controller.round_seconds(plan, states))
-    assert not controller.round_overhead and controller.verify_cost[1][plan.width].count == 2
+    assert not controller._overhead_ratios and controller.verify_cost[1][plan.width].count == 2
     for after in (lambda: controller.record_plain(states, 4, 4.0, 1.0),
                   lambda: controller.record_round(plan, states, [1], seconds = 1.6, first_use = True),
                   lambda: controller.observe_cycle(plan, states, 2.0, cold = True)):
         controller.record_round(plan, states, [1], seconds = 1.6)
         after()
         controller.observe_interval(3 * controller.round_seconds(plan, states))
-    assert not controller.round_overhead
+    assert not controller.round_overhead and not controller._overhead_ratios.get(1)
     for wall in (1.5, 1.5, 0.5):
         controller.record_round(plan, states, [1], seconds = 1.6)
         controller.observe_interval(wall * controller.round_seconds(plan, states))
-        if controller.round_overhead[1].count == 1:   # one sample does not move the price yet
+        if controller.round_overhead.get(1) is None or controller.round_overhead[1].count == 1:   # nor one price sample
             assert controller.score(plan, states) * controller.round_seconds(plan, states) == pytest.approx(expected())
+    assert controller.round_overhead[1].value == pytest.approx(1.5)   # medians of the last three ratios
     controller.record_round(plan, states, [1], seconds = 1.6)
-    controller.observe_interval(10 * controller.round_seconds(plan, states))   # an outlier counts as twice the price
-    assert controller.round_overhead[1].value == pytest.approx(4 / 3 + 0.25 * (2.0 - 4 / 3))
+    controller.observe_interval(10 * controller.round_seconds(plan, states))   # one outlier of three keeps the median
+    assert controller.round_overhead[1].value == pytest.approx(1.5)
+    controller.record_round(plan, states, [1], seconds = 1.6)
+    controller.observe_interval(10 * controller.round_seconds(plan, states))   # two of three: an outlier counts as twice the price
+    assert controller.round_overhead[1].value == pytest.approx(1.5 + 0.25 * (2.0 - 1.5))
     for seconds in (1.6, 10 * controller.round_seconds(plan, states)):   # the second stalls: it pays its capped price
         reference, scale = controller.score(plan, states), controller.round_overhead[1].value
         charged = min(seconds * scale, controller._STALL_RATIO * controller.round_seconds(plan, states) * scale)
@@ -1929,15 +1961,15 @@ def test_a_trimmed_round_samples_its_overhead_once_its_cycles_are_timed():
     plan = RoundPlan("round", rows = (RowPlan("draft", 2),), split = True, trim = True)
     sample = lambda: (controller.record_round(plan, states, [2], seconds = 1.6), controller.observe_interval(1.5 * controller.round_seconds(plan, states)))
     sample()
-    assert not controller.round_overhead
+    assert not controller._overhead_ratios
     for width in (2, 3, 2, 3):
         controller.observe_cycle(replace(plan, rows = (RowPlan("draft", width - 1),)), states, 1.8)
     controller.record_round(plan, states, [2], seconds = 1.6)
     controller.observe_cycle(plan, states, 2.5, cold = True)
     controller.observe_interval(1.5 * controller.round_seconds(plan, states))
-    assert not controller.round_overhead
+    assert not controller._overhead_ratios
     sample()
-    assert controller.round_overhead[1].count == 1
+    assert len(controller._overhead_ratios[1]) == 1
 
 
 def test_a_close_plain_rival_is_probed_only_once_its_price_is_stale():

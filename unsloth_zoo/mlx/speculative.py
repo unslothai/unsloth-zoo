@@ -226,11 +226,11 @@ class _CycleCosts:
             expected = self.seconds(width)
             seconds = min(max(seconds, 0.5 * expected), 2.0 * expected)
         self._samples.append((width, seconds))
-        totals = {}
+        by_width = {}
         for key, value in self._samples:
-            total, count = totals.get(key, (0.0, 0))
-            totals[key] = (total + value, count + 1)
-        self.points = {key: (total / count, count) for key, (total, count) in totals.items()}
+            by_width.setdefault(key, []).append(value)
+        # Medians: one stalled cycle among a width's few samples does not reprice it.
+        self.points = {key: (median(values), len(values)) for key, values in by_width.items()}
 
     @property
     def ready(self):
@@ -471,6 +471,7 @@ class DraftController:
         self._plan_epoch = 0
         # Per bucket, a round's wall time to the next plan over its price: the bookkeeping and planning no part times.
         self.round_overhead: dict[int, _Ema] = {}
+        self._overhead_ratios: dict[int, deque] = {}
         self._priced_round: tuple[int, float] | None = None
 
     _PRIOR_ACCEPTANCE = 0.7
@@ -483,6 +484,8 @@ class DraftController:
     _COPY_PROBE = 4
     _STALL_RATIO = 2.0
     _EXHAUSTIVE_ROWS = 6
+    # Plain steps at which an unsampled overhead excess halves: rounds soon re-measure one that persists.
+    _OVERHEAD_HALF_LIFE = 64
     _DEEPENED_TRIAL = 8
 
     def new_reply(self) -> ReplyStats:
@@ -963,8 +966,12 @@ class DraftController:
             return
         (bucket, priced), self._priced_round = self._priced_round, None
         if math.isfinite(seconds) and seconds > 0 and priced > 0:
+            ratios = self._overhead_ratios.setdefault(bucket, deque(maxlen = 3))
+            ratios.append(min(max(seconds / priced, 1.0), 2.0))
+            # A lone stalled round is not the scale rounds run at; two slow rounds of three are.
             # A plan prepared during the round keeps the old scale for one round rather than being planned again.
-            self.round_overhead.setdefault(bucket, _Ema()).update(min(max(seconds / priced, 1.0), 2.0), self.cost_alpha)
+            if len(ratios) > 1:
+                self.round_overhead.setdefault(bucket, _Ema()).update(median(ratios) if len(ratios) == 3 else min(ratios), self.cost_alpha)
 
     def record_plain(self, rows: Sequence[RowState], steps: int, seconds: float, step_seconds: float | None = None) -> None:
         if steps <= 0:
@@ -982,7 +989,8 @@ class DraftController:
         # Only rounds sample the overhead: its excess decays while plain runs, so a stale one lets rounds measure it again.
         overhead = self.round_overhead.get(bucket)
         if overhead is not None:
-            overhead.value = 1.0 + (overhead.value - 1.0) * 0.5 ** (steps / self.stale_after)
+            overhead.value = 1.0 + (overhead.value - 1.0) * 0.5 ** (steps / self._OVERHEAD_HALF_LIFE)
+        self._overhead_ratios.pop(bucket, None)   # the rounds after plain are judged on their own
         self._account(steps * len(rows), seconds)
         self._reference = None
         self._measured_at[(bucket, "plain")] = self.steps
