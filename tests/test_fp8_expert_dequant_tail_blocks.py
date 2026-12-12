@@ -162,10 +162,10 @@ def test_real_kernel_matches_the_reference(M, N, dtype):
     try:
         from unsloth.kernels.fp8 import _fp8_kernel_unsupported, weight_dequant_block  # noqa: F401
     except Exception as e:  # noqa: BLE001
-        pytest.skip(f"unsloth.kernels.fp8 is not importable ({type(e).__name__}: {e})")
+        pytest.skip(reason = f"needs unsloth installed for its Triton FP8 kernel ({type(e).__name__}: {e})")
     w, s, ref = _case(4, M, N, device = "cuda")
     if _fp8_kernel_unsupported(w):
-        pytest.skip("this GPU cannot compile the e4m3 Triton kernel")
+        pytest.skip(reason = "fp8e4nv Triton needs sm89+ CUDA or a supported ROCm arch")
     out = F._dequantize_full_expert_weights_unsloth(w, s, dtype)
     assert out is not None, "the Triton route declined a declared 128 x 128 grid"
     assert torch.equal(out, ref.to(dtype)), int((out.double() != ref.to(dtype).double()).sum())
