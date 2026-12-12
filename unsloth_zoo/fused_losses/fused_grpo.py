@@ -144,6 +144,8 @@ def _grpo_impl(hidden, weight, bias, targets, mask, adv, old, ref, isr, w_tok, e
     f32 = dict(device = device, dtype = torch.float32)
     acc = torch.float64 if device.type in ("cuda", "cpu") else torch.float32
     logps = torch.zeros(N, **f32)
+    # An empty e_tok: the caller declined entropy (no bonus, metric unread), so the kernels skip its sums and grad.
+    want_ent = e_tok.numel() > 0
     ent = torch.zeros(N, **f32)
     grad_h = torch.zeros((N, H), device = device, dtype = hidden.dtype) if need_h else hidden.new_empty(0)
     acc_w = None
@@ -174,24 +176,31 @@ def _grpo_impl(hidden, weight, bias, targets, mask, adv, old, ref, isr, w_tok, e
                 x = fl._project(h, w, buf, n, fp32_logits)
                 exact = fl._exact_target(h, w, bias, t) if exact_mode else None
                 st, _ = fl._row_forward(device, x, None, t, bias, exact, None, (inv_t, scale, cap, 1.0, 0.0),
-                                        (True, False, False, False), False)
-                lp, en = st["logp"], st["ent"]
+                                        (want_ent, False, False, False), False)
+                lp, en = st["logp"], st.get("ent")
                 ell, dl = _token_terms(lp, pick(adv), pick(old) if has_old else None, pick(ref) if has_ref else None,
                                        pick(isr) if has_isr else None, kind, eps_low, eps_high, delta, beta,
                                        sapo_pos, sapo_neg, bias_kl)
-                wt, et = pick(w_tok), pick(e_tok)
-                loss += (ell.to(acc) * wt.to(acc)).sum() + (en.to(acc) * et.to(acc)).sum()
+                wt = pick(w_tok)
+                et = pick(e_tok) if want_ent else None
+                if want_ent:
+                    loss += (ell.to(acc) * wt.to(acc)).sum() + (en.to(acc) * et.to(acc)).sum()
+                else:
+                    loss += (ell.to(acc) * wt.to(acc)).sum()
                 if full:
                     logps[a:b].copy_(lp)
-                    ent[a:b].copy_(en)
+                    if want_ent:
+                        ent[a:b].copy_(en)
                 else:
                     logps.index_copy_(0, idx[a:b], lp)
-                    ent.index_copy_(0, idx[a:b], en)
+                    if want_ent:
+                        ent.index_copy_(0, idx[a:b], en)
                 if not grad:
                     continue
                 # dz = g * d logp / dz + ge * d H / dz, written over the chunk's own logits (no recompute).
                 dz = fl._row_backward(device, x, buf.grad_view(n, compute_dtype), t, bias, st["lse"], st["lpt"], en,
-                                      (dl * wt * s).contiguous(), (et * s).contiguous(), (inv_t, scale, cap), 0, V)
+                                      (dl * wt * s).contiguous(), (et * s).contiguous() if want_ent else None,
+                                      (inv_t, scale, cap), 0, V)
                 if need_h:
                     gh = fl._dz_w(dz, w)
                     if full:
@@ -279,24 +288,30 @@ def fused_linear_grpo_loss(
     rows_per_chunk = None,
     fp32_head_grad = None,
     token_weights = None, entropy_weights = None,
+    return_entropy = True,
 ):
     """TRL GRPO loss on hidden [B, T, H]; logps/entropy are metrics, the loss carries the gradient;
-    UNSLOTH_FUSED_LINEAR_GRPO_FWD_GRAD=0 builds it from fused_linear_logprobs plus torch."""
+    UNSLOTH_FUSED_LINEAR_GRPO_FWD_GRAD=0 builds it from fused_linear_logprobs plus torch.
+    return_entropy=False with no entropy term (entropy_coef 0, entropy_weights None) skips the entropy work and
+    returns None for it; loss, logps and gradients are unchanged."""
     if loss_type not in _KIND:
         raise ValueError(f"Unsloth: GRPO loss type {loss_type} has no forward gradient.")
     device = weight.device
     B, T = mask.shape
     adv = advantages.to(device = device, dtype = torch.float32)
     adv = (adv.reshape(B, 1) if adv.numel() == B else adv.reshape(B, T)).expand(B, T)
+    skip_ent = not return_entropy and entropy_weights is None and not entropy_coef
     w_tok, e_tok = grpo_token_weights(mask.to(device), loss_type, num_items_in_batch = num_items_in_batch,
                                       max_completion_length = max_completion_length,
                                       gradient_accumulation_steps = gradient_accumulation_steps,
                                       steps_per_generation = steps_per_generation, num_processes = num_processes,
                                       entropy_coef = entropy_coef, training = training) \
-        if token_weights is None or entropy_weights is None else (None, None)
+        if token_weights is None or (entropy_weights is None and not skip_ent) else (None, None)
     if token_weights is not None:
         w_tok = token_weights.to(device = device, dtype = torch.float32).reshape(B, T)
-    if entropy_weights is not None:
+    if skip_ent:
+        e_tok = None
+    elif entropy_weights is not None:
         e_tok = entropy_weights.to(device = device, dtype = torch.float32).reshape(B, T)
     old = old_logps.to(device = device, dtype = torch.float32).reshape(B, T) if old_logps is not None else None
     ref = ref_logps.to(device = device, dtype = torch.float32).reshape(B, T) if beta != 0.0 else None
@@ -313,12 +328,19 @@ def fused_linear_grpo_loss(
                                           logit_scale_divide = logit_scale_divide,
                                           logit_softcapping = logit_softcapping, return_entropy = True,
                                           entropy_requires_grad = bool(entropy_coef) or entropy_weights is not None,
-                                          rows_per_chunk = rows_per_chunk)
-        lp, en = lp.reshape(B, T).float(), en.reshape(B, T).float()
+                                          rows_per_chunk = rows_per_chunk) if not skip_ent else \
+            (fl.fused_linear_logprobs(hidden, weight, targets, bias = bias, temperature = temperature,
+                                      logit_scale_multiply = logit_scale_multiply,
+                                      logit_scale_divide = logit_scale_divide, logit_softcapping = logit_softcapping,
+                                      rows_per_chunk = rows_per_chunk), None)
+        lp = lp.reshape(B, T).float()
+        en = en.reshape(B, T).float() if en is not None else None
         # Zero masked tokens first so an overflowed exp on padding cannot make the loss NaN.
         live = mask.to(device = device, dtype = torch.bool).reshape(B, T)
         z = lambda x: torch.where(live, x, torch.zeros_like(x)) if x is not None else None  # noqa: E731
         ell, _ = _token_terms(z(lp), adv, z(old), z(ref), z(isr), kind, *args)
+        if skip_ent:
+            return (ell * w_tok).sum(), lp.detach(), None
         loss = (ell * w_tok).sum() + (en * e_tok).sum()
         return loss, lp.detach(), en.detach()
     f32 = dict(device = device, dtype = torch.float32)
@@ -342,4 +364,4 @@ def fused_linear_grpo_loss(
         need_h, need_w, need_b, int(rows_per_chunk or 0),
         GRPO_FP32_HEAD_GRAD if fp32_head_grad is None else bool(fp32_head_grad),
     )
-    return loss, lp.reshape(B, T), en.reshape(B, T)
+    return loss, lp.reshape(B, T), (None if skip_ent else en.reshape(B, T))
