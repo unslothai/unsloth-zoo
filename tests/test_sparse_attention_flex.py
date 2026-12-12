@@ -1132,3 +1132,69 @@ def test_failed_backward_probe_frees_its_graph():
     gc.collect()
     assert probed, "the probe did not run"
     assert probed[0].expired(), "the failed probe's forward graph outlived the probe"
+
+
+class _SyntheticDSAIndexer(torch.nn.Module):
+    def __init__(self, hidden = 32, q_rank = 24, heads = 4, head_dim = 16, rope = 8, topk = 12, scale = 16 ** -0.5):
+        super().__init__()
+        self.n_heads, self.head_dim, self.qk_rope_head_dim, self.index_topk = heads, head_dim, rope, topk
+        self.wq_b = torch.nn.Linear(q_rank, heads * head_dim, bias = False)
+        self.wk = torch.nn.Linear(hidden, head_dim, bias = False)
+        self.k_norm = torch.nn.LayerNorm(head_dim)
+        self.weights_proj = torch.nn.Linear(hidden, heads, bias = False)
+        self.softmax_scale = scale
+        self.layer_idx = 0
+
+
+def _synthetic_select(indexer, x, qr, mask):
+    cos = sin = torch.ones(1, x.shape[1], indexer.qk_rope_head_dim, device = x.device)
+    rope = lambda q, k, cos, sin, unsqueeze_dim = 2: (q * cos.unsqueeze(unsqueeze_dim), k * sin.unsqueeze(unsqueeze_dim))
+    return sb.dsa_select_topk(indexer, x, qr, (cos, sin), mask, None, rope, "dsa_synthetic")
+
+
+@pytest.mark.parametrize("mask_kind", ["bool", "float", "bool_batch1"])
+@pytest.mark.parametrize("tensor_scale", [False, True])
+def test_dsa_indexer_ragged_chunks_match_one_chunk(monkeypatch, mask_kind, tensor_scale):
+    """In place score epilogue + preallocated int32 ids: ragged query chunks pick the same ids as one chunk."""
+    torch.manual_seed(0)
+    B, S = 2, 77
+    indexer = _SyntheticDSAIndexer()
+    if tensor_scale:
+        indexer.softmax_scale = torch.tensor(16 ** -0.5)
+    x, qr = torch.randn(B, S, 32), torch.randn(B, S, 24)
+    keep = torch.ones(S, S, dtype = torch.bool).tril()
+    if mask_kind == "bool":
+        mask = keep[None].expand(B, S, S)
+    elif mask_kind == "bool_batch1":
+        mask = keep[None]
+    else:
+        mask = torch.zeros(B, S, S).masked_fill(~keep, float("-inf"))
+    whole = _synthetic_select(indexer, x, qr, mask)
+    before = _stat("indexer_chunked", "dsa_synthetic")
+    monkeypatch.setenv("UNSLOTH_SPARSE_INDEXER_Q_CHUNK", "24")  # 24 + 24 + 24 + 5
+    chunked = _synthetic_select(indexer, x, qr, mask)
+    assert _stat("indexer_chunked", "dsa_synthetic") == before + 1
+    assert whole.dtype == chunked.dtype == torch.int32 and whole.shape == (B, S, 12)
+    assert torch.equal(whole, chunked)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or getattr(torch.cuda, "_unsloth_consolidated_spoof", False),
+    reason = "needs a CUDA device",
+)
+def test_dsa_indexer_keeps_one_score_tile_per_chunk(monkeypatch):
+    """Out-of-place scale and ReLU kept a second fp32 score tile alive per chunk (T4: 2.68 tiles); in place it is 1.68."""
+    torch.manual_seed(0)
+    B, S, H, chunk = 1, 1024, 16, 256
+    indexer = _SyntheticDSAIndexer(hidden = 64, q_rank = 32, heads = H, head_dim = 64, rope = 16, topk = 64).cuda()
+    x, qr = torch.randn(B, S, 64, device = "cuda"), torch.randn(B, S, 32, device = "cuda")
+    mask = torch.ones(S, S, dtype = torch.bool, device = "cuda").tril()[None]
+    monkeypatch.setenv("UNSLOTH_SPARSE_INDEXER_Q_CHUNK", str(chunk))
+    _synthetic_select(indexer, x, qr, mask)
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    start = torch.cuda.memory_allocated()
+    _synthetic_select(indexer, x, qr, mask)
+    peak = torch.cuda.max_memory_allocated() - start
+    tile = B * chunk * H * S * 4
+    assert peak < 2.2 * tile, (peak / tile, tile)
