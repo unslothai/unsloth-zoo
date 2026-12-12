@@ -2346,7 +2346,7 @@ def _safetensors_dtype_rank():
             torch.bfloat16, torch.float16, torch.int16, torch.int8, torch.uint8, torch.bool))}
 
 
-_WRITE_CAST_ELEMENTS = 1 << 22  # 16 MB of float32 read, 8 MB of 16-bit output per write
+_WRITE_CAST_ELEMENTS = 1 << 24  # 64 MB of float32 read, 32 MB of 16-bit output per write; fewer parallel casts on busy many-core hosts
 
 
 def _write_safetensors(path, entries, rank = None):
