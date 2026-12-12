@@ -209,7 +209,6 @@ def test_packed_head_smoothing_or_bias_scores_supervised_row_chunks(monkeypatch,
     loss = unsloth_fused_ce_loss(None, hidden, None, None, labels, lm_head_module = head, **kwargs)
     loss.backward()
     supervised = int((torch.cat((labels[:, 1:], torch.full_like(labels[:, :1], -100)), 1) != -100).sum())
-    # Row chunks of supervised rows only, never all-rows [tokens, vocab] logits.
     assert head.max_rows <= 16 and head.total_rows == supervised
     h64 = hidden.detach().double().requires_grad_()
     ref = _smoothed_reference(h64, table, labels, transform.get("label_smoothing", 0.0), bias,

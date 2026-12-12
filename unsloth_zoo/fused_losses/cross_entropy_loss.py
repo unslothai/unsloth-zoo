@@ -1204,13 +1204,10 @@ _LOGIT_TRANSFORM_KEYS = ("label_smoothing", "logit_scale_multiply", "logit_scale
 
 
 def _packed_head_chunkable(lm_head, hidden_states, n_targets, scaling, kwargs):
-    """A bare frozen packed head (label smoothing or a vocabulary bias keeps it off packed_head_ce_loss) is row-wise:
-    score it in row chunks of supervised rows instead of all-rows [tokens, vocab] logits."""
     if not _CHUNKED_MODULE_HEAD or torch.compiler.is_compiling():
         return False
     if packed_lm_head(lm_head) is None or hidden_states.shape[:-1].numel() != n_targets:
         return False
-    # Hooks and overrides run once per forward on the all-rows path; per chunk they could differ.
     if ("forward" in vars(lm_head) or lm_head._forward_hooks or lm_head._forward_pre_hooks
             or lm_head._backward_hooks or lm_head._backward_pre_hooks):
         return False
@@ -1220,7 +1217,7 @@ def _packed_head_chunkable(lm_head, hidden_states, n_targets, scaling, kwargs):
         return False
     if _fp16_without_scaler(lm_head, hidden_states, scaling):
         return False
-    # The chunk loop differentiates hidden rows only: a trainable or per-row bias keeps the all-rows forward.
+    # Chunks differentiate hidden rows only: a trainable or per-row bias needs the all-rows forward.
     bias = kwargs.get("logits_bias", None)
     if bias is not None:
         V = int(lm_head.out_features)
