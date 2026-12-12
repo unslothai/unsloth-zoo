@@ -201,14 +201,20 @@ def test_packed_head_shift_only_rows_are_a_view(monkeypatch, dtype):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA for a second device")
 def test_packed_head_moves_only_supervised_rows_to_the_head_device(monkeypatch):
-    monkeypatch.setattr(packed_head, "_VOCAB_CHUNK", 512)
+    monkeypatch.setattr(packed_head, "_VOCAB_CHUNK", 64)
     torch.manual_seed(11)
     V, H, n = 512, 1024, 8192
     cuda = torch.device("cuda")
     table = (torch.randn(V, H, device = cuda) * 0.05).bfloat16()
     labels = torch.randint(0, V, (1, n))
-    labels[0, torch.randperm(n)[: n * 3 // 4]] = -100
+    labels[0, torch.randperm(n)[: n * 7 // 8]] = -100
+    kept = int((labels[0, 1:] != -100).sum())
     hidden = torch.randn(1, n, H).bfloat16().requires_grad_()
+    # All-GPU reference first: it also warms one-time allocations (cuBLAS workspace) out of the measured peak.
+    hidden_dev = hidden.detach().to(cuda).requires_grad_()
+    loss_dev = unsloth_fused_ce_loss(None, hidden_dev, None, None, labels, lm_head_module = PackedHead(table))
+    loss_dev.backward()
+    seen = _rows_into_pass(monkeypatch)
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
     base = torch.cuda.memory_allocated()
@@ -216,11 +222,9 @@ def test_packed_head_moves_only_supervised_rows_to_the_head_device(monkeypatch):
     torch.cuda.synchronize()
     peak = torch.cuda.max_memory_allocated() - base
     loss.backward()
-    # Below the whole 16 MiB hidden tensor: only a quarter of the rows reached the GPU.
+    assert seen[0].device.type == "cuda" and seen[0].shape[0] == kept
+    # Supervised rows, their fp32 accumulator and gradient stay near 8 MiB; the whole 16 MiB hidden tensor never lands.
     assert peak < n * H * 2, peak / 2 ** 20
-    hidden_dev = hidden.detach().to(cuda).requires_grad_()
-    loss_dev = unsloth_fused_ce_loss(None, hidden_dev, None, None, labels, lm_head_module = PackedHead(table))
-    loss_dev.backward()
     assert hidden.grad.device.type == "cpu"
     assert torch.equal(loss.cpu(), loss_dev.cpu()) and torch.equal(hidden.grad, hidden_dev.grad.cpu())
 
