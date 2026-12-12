@@ -2213,7 +2213,7 @@ def _score_tail(hidden, weight, bias, ids, inset, inv_t, scale, cap, compute_dty
     V = weight.shape[0]
     out = torch.zeros(N, device = weight.device, dtype = _stat_dtype(compute_dtype))
     w = weight.to(compute_dtype).t()
-    # 16 B/element: headroom for the in-place fp32 tile and logsumexp temporaries.
+    # 16 B/element: headroom for the in-place fp32 tile and its reduction temporaries.
     step = max(1, min(N, (1 << 26) // max(V, 1), _budget_bytes(weight.device) // (16 * max(V, 1))))
     if rows != 0:
         step = max(1, min(step, abs(rows)))
@@ -2234,7 +2234,11 @@ def _score_tail(hidden, weight, bias, ids, inset, inv_t, scale, cap, compute_dty
             lse_in = torch.where(inset[a:b], z.gather(1, ids[a:b]), -math.inf).logsumexp(-1)
             hit = torch.where(inset[a:b], -math.inf, math.inf).to(z.dtype)
             z.scatter_reduce_(1, ids[a:b], hit, "amin")
-            out[a:b] = -torch.nn.functional.softplus(lse_in - torch.logsumexp(z, -1))
+            # logsumexp in place on the dead tile (no second fp32 tile); inf maxima zeroed as torch does.
+            maximum = z.amax(-1)
+            maximum.masked_fill_(maximum.abs() == math.inf, 0.0)
+            lse_out = z.sub_(maximum[:, None]).exp_().sum(-1).log_().add_(maximum)
+            out[a:b] = -torch.nn.functional.softplus(lse_in - lse_out)
             del z, x
     return out.clamp_min(math.log(torch.finfo(torch.float32).tiny))
 

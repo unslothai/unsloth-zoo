@@ -483,3 +483,23 @@ def test_score_tail_in_place_transform_matches_out_of_place(dtype, half_logits, 
     ref = torch.cat([_score_tail_reference(h[a:a + step], w, b, ids[a:a + step], inset[a:a + step], 1.0 / T, scale,
                                            cap, dtype, half_logits) for a in range(0, h.shape[0], step)])
     assert torch.equal(got, ref)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_score_tail_reduces_in_place_with_full_and_empty_supports(dtype):
+    # The tail reduction reuses the masked projection tile: a row whose ids cover the whole vocabulary must still
+    # reduce to -inf (then the clamp), a row without ids to 0, and large logits must not overflow the exp.
+    g = torch.Generator().manual_seed(5)
+    h = (torch.randn(4, H, generator = g) * 40).to(dtype)
+    w = torch.randn(V, H, generator = g).to(dtype)
+    ids = torch.randint(0, V, (4, V), generator = g)
+    ids[0] = torch.arange(V)
+    inset = torch.ones(4, V, dtype = torch.bool)
+    inset[1] = False
+    inset[2, V // 2:] = False
+    inset[3, 1:] = False
+    got = fl._score_tail(h, w, None, ids, inset, 1.0, 1.0, 0.0, dtype, False, 0)
+    ref = _score_tail_reference(h, w, None, ids, inset, 1.0, 1.0, 0.0, dtype, False)
+    assert torch.equal(got, ref)
+    assert got[0] == math.log(torch.finfo(torch.float32).tiny)
+    assert got[1] == 0
