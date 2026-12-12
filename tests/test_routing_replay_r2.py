@@ -358,8 +358,6 @@ def test_attended_eos_row_is_not_replayed_to_the_row_without_it(r2, masked):
 
 @pytest.mark.parametrize("inference", [False, True])
 def test_r2_unpadded_rows_share_the_exact_rows(r2, inference):
-    # Both tables are filled by the same forward and only read: the pad-stripped rows of a new
-    # history are a slice of its exact rows, not a second copy of the same expert ids.
     import numpy as np
 
     model = _model()

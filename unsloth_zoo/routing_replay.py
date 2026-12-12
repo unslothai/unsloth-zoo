@@ -1116,8 +1116,7 @@ def _r2_store_forward():
     for layer_index, routed in capture.items():
         if layer_index < width and routed.shape == (rows * T, k):
             full[:, layer_index] = routed.to("cpu", torch.int16)
-    # numpy: forwards under inference_mode make inference tensors. No copy: the per-row fancy indexing below
-    # already gives every stored row its own array, so `full` is freed when this returns.
+    # numpy: inference_mode makes inference tensors. No copy needed: fancy indexing below copies per row.
     full = full.numpy()
     pad = _STATE.pad_token_id
     ids_list = ids.tolist()
@@ -1144,8 +1143,7 @@ def _r2_store_forward():
             key = _make_key(tokens, pad)
             if key not in _STATE.r2_unpadded:
                 if new_exact:
-                    # Pads sit only at the edges here, so the stripped rows are a slice of the exact rows just
-                    # stored from this same forward: share them (lookups only read) instead of a second copy.
+                    # Only edge pads remain here: share a slice of the exact rows (lookups only read).
                     real = [i for i, t in enumerate(tokens) if pad is None or t != pad]
                     rows_kept = exact_rows[real[0] : real[-1] + 1] if real else exact_rows[:0]
                 else:
