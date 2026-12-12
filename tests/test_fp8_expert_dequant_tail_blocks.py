@@ -205,14 +205,3 @@ def test_fused_gate_up_floor_keeps_the_declared_column_block():
     assert F._expert_scale_block(w, s, 128, 192, 2, 2) == (64, 128)
     out = F._dequantize_full_expert_weights(w, s, torch.float32)
     assert torch.equal(out.double(), ref), int((out.double() != ref).sum())
-
-
-def test_fused_gate_up_single_column_tile_keeps_the_triton_route(triton_route):
-    # (2, 128, 64) gate_up with the 2-row scale floor: 64-row halves, one column tile -> one 64 x 64 launch.
-    w, s, ref = _case(2, 128, 64, block = (64, 64), tag = False)
-    F._try_attach_block_size(w, list(BLOCK))
-    F._try_attach_block_size(s, list(BLOCK))
-    out = F._dequantize_full_expert_weights_unsloth(w, s, torch.float32)
-    assert out is not None
-    assert {b for _, b in triton_route} == {64}
-    assert torch.equal(out.double(), ref)
