@@ -1315,6 +1315,7 @@ class SizedTreeBudget:
     PRICE_SAMPLES, PRICE_CHANGE = 32, 0.05
     RATE_ALPHA, RATE_ROUNDS = 1 / 64, 16   # until this many rounds set the rate, a round sizes by its own best ratio
     PROBE_EVERY, PROBE_SETTLED_EVERY, PROBE_SAMPLES = 8, 64, 4
+    RECENT_ALPHA, YIELD_PROBES = 1 / 4, (3, 48)   # yields before trees are sampled again: first, and at most after doubling
     # A round costs about two plain steps.
     MIN_ROUND_TOKENS = 2.0
     pinned = 0
@@ -1322,6 +1323,7 @@ class SizedTreeBudget:
     def __init__(self, tree_work: dict[int, float], *, frontier: bool = False, settle_each_reply: bool = False):
         self.prior_work = dict(tree_work)
         self._emitted, self._spent = _Ema(), _Ema()
+        self._recent, self._yielded, self._probe_after = (_Ema(), _Ema()), 0, self.YIELD_PROBES[0]
         self._rounds, self._reply = 0, None
         self._reply_widths = set() if settle_each_reply else None
         self._best, self._unpriced = None, None
@@ -1342,12 +1344,23 @@ class SizedTreeBudget:
 
     def yields_to_controller(self, state: RowState, trained: int, plain_seconds: float | None = None) -> bool:
         """Drafts not paying a round yield: when the trained block's chain would emit under two tokens, unless the load's
-        trees, as sized and priced, emit more tokens a second than timed plain steps. A reply's dip does not yield: once
-        trees stop, nothing would sample their recovery."""
+        trees, or its latest few, as sized and priced, emit more tokens a second than timed plain steps."""
         if state.stats.expected(RowPlan("draft", trained)) >= self.MIN_ROUND_TOKENS:
             return False
         rate = self._rate()
-        return plain_seconds is None or rate is None or rate * plain_seconds < 1.0
+        if plain_seconds is None or rate is None:
+            return True
+        emitted, spent = self._recent
+        if rate * plain_seconds >= 1.0 or emitted.count and emitted.value / spent.value * plain_seconds >= 1.0:
+            self._probe_after, self._yielded = self.YIELD_PROBES[0], 0
+            return False
+        # The load's rate freezes while trees yield, so after a few yields trees run until one is sampled: a reply the
+        # trees serve well is not left to plain steps for a rate earlier replies set. Each sample that does not bring
+        # the recent rate above plain doubles the yields before the next.
+        if self._yielded >= self._probe_after:
+            return False
+        self._yielded += 1
+        return True
 
     def _rate(self) -> float | None:
         return self._emitted.value / self._spent.value if self._emitted.count >= self.RATE_ROUNDS else None
@@ -1443,6 +1456,14 @@ class SizedTreeBudget:
 
     def observe(self, rows: int, ranks: Sequence[int], seconds: float, first_use: bool = False) -> None:
         retesting, self._retesting = self._retesting, 0
+        if self._spent.count:
+            # By the price of its width, once prices are timed, as the load's rate: a sample whose duration is not kept
+            # still counts its tokens.
+            self._recent[0].update(1 + len(ranks), self.RECENT_ALPHA)
+            self._recent[1].update(self._cost(rows), self.RECENT_ALPHA)
+        if self._yielded >= self._probe_after:
+            self._probe_after = min(2 * self._probe_after, self.YIELD_PROBES[1])
+        self._yielded = 0
         hot = not first_use
         if self._reply_widths is not None:
             hot = hot and rows in self._reply_widths
