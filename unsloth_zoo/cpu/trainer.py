@@ -688,7 +688,8 @@ def _activation_bytes_without_checkpointing(model, batch, length, chunked = Fals
     widest = 2 * max(widths) * element * batch * length
     vocab = getattr(text, "vocab_size", None) or 0
     if chunked:
-        rows = max(16, int(os.environ.get("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", 16 * 1024 * 1024)) // max(1, vocab))
+        from .ops import _CE_MIN_ROWS, _ce_chunk_rows
+        rows = _ce_chunk_rows(vocab, _CE_MIN_ROWS if element == 4 else 16)
         loss = min(rows, batch * length) * vocab * (4 + element)
     else:
         loss = batch * length * vocab * (element + 12)

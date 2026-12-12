@@ -360,15 +360,15 @@ def test_frozen_bf16_get_peft_model_restores_bf16_and_forced_storage_stays():
 
 @pytest.mark.parametrize("chunked, ram_mib, trainable, expect_off", [
     (False, 4180, False, True), (False, 4180, True, False),  # stock CE: full logits budgeted
-    (True, 430, False, True), (True, 430, True, False),      # chunked CE: one chunk of logits
-    (False, 430, False, False),                              # same RAM without the chunked CE keeps checkpointing
-    ("smoothed", 430, False, False),                         # label smoothing pops labels: full logits again
-    ("hooked_head", 430, False, False),                      # a hooked (e.g. adapted) head runs the stock forward
+    (True, 680, False, True), (True, 680, True, False),      # chunked CE: one chunk of logits
+    (False, 680, False, False),                              # same RAM without the chunked CE keeps checkpointing
+    ("smoothed", 680, False, False),                         # label smoothing pops labels: full logits again
+    ("hooked_head", 680, False, False),                      # a hooked (e.g. adapted) head runs the stock forward
 ])
 def test_auto_gradient_checkpointing_budget_leaves_room_for_optimizer_states(monkeypatch, chunked, ram_mib, trainable,
                                                                               expect_off):
     """2 x 2048 tokens of a 2 layer fp32 SDPA model with a 32k vocabulary budget ~78 MiB of activations plus ~1996 MiB
-    of stock CE logits (~124 MiB as one CE chunk). Full fine-tuning first reserves a gradient and two AdamW moments for
+    of stock CE logits (~250 MiB as one 1024-row CE chunk). Full fine-tuning first reserves a gradient and two AdamW moments for
     its ~4.2M weights (~64 MiB), which leaves too little at the same free RAM."""
     from transformers import LlamaConfig, LlamaForCausalLM
     from unsloth_zoo.cpu import trainer
