@@ -277,7 +277,7 @@ def _expert_scale_block(weight, scale, M, N, p, q, vectorized = False):
 
 
 def _expert_scale_rows(M, p, bm, half_bm, device = None):
-    """Scale row of each weight row."""
+    """Scale row of each weight row (layout comparison only; the dequant expands with repeat_interleave)."""
     if half_bm is None:
         return torch.arange(M, device = device) // bm
     half = torch.arange(M // 2, device = device) // half_bm
@@ -312,7 +312,6 @@ def _dequantize_full_expert_weights_vectorized(weight: torch.Tensor, quant_state
         if p == 0 or q == 0:
             return None
         bm, bn, half_bm = _expert_scale_block(weight, s, M, N, p, q, vectorized = True)
-        row_index = _expert_scale_rows(M, p, bm, half_bm, device = s.device)
         # Block grids also take the Triton kernel, which rounds an FP32 product once: match it (a BF16 scale
         # rounds twice). Chunked below, so CPU's FP32 temporaries for the mixed-dtype mul_ stay bounded. Under
         # autograd the expanded scales are kept for backward: keep the merge base's dtype and budget there. Keyed on
@@ -337,11 +336,16 @@ def _dequantize_full_expert_weights_vectorized(weight: torch.Tensor, quant_state
         s_src = s.to(block_scale_dtype) if split and s.requires_grad else s
         for e0 in range(0, E, step):
             e1 = min(E, e0 + step)
-            s_expanded = (
-                s_src[e0:e1].to(block_scale_dtype)
-                .index_select(1, row_index)
-                .repeat_interleave(bn, dim=2)[:, :, :N]
-            )
+            # repeat_interleave, not index_select: its backward sums the repeats in a wide accumulator, while
+            # index_add_ rounds every repeat in the scale dtype (BF16 scale grads cancelled to zero).
+            chunk = s_src[e0:e1].to(block_scale_dtype)
+            if half_bm is None:
+                rows = chunk.repeat_interleave(bm, dim=1)[:, :M, :]
+            else:
+                rows = torch.cat([
+                    part.repeat_interleave(half_bm, dim=1)[:, :M // 2, :] for part in chunk.split(p // 2, dim=1)
+                ], dim=1)
+            s_expanded = rows.repeat_interleave(bn, dim=2)[:, :, :N]
             # In place, not mul(out=): autograd rejects out= when the scale requires grad (FP8Experts parameters).
             if cast_weight:
                 out[e0:e1].mul_(s_expanded)

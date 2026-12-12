@@ -354,3 +354,20 @@ def test_an_empty_bank_never_reaches_the_kernel(triton_route):
     s = torch.ones(2, 1, 2)
     assert F._dequantize_full_expert_weights_unsloth(w, s, torch.float32) is None
     assert triton_route == []
+
+
+@pytest.mark.parametrize("chunk_bytes", [1, 1 << 30])
+def test_trainable_scale_grad_sums_repeats_like_the_merge_base(monkeypatch, chunk_bytes):
+    # +1 / -1 on the first / last row of each 128-row block and 1/256 elsewhere: the exact grad is 126 * 64 / 256.
+    # Accumulating the repeats in BF16 (index_add_) loses the small terms and cancels the grad to zero.
+    monkeypatch.setattr(F, "_VECTORIZED_DEQUANT_CHUNK_BYTES", chunk_bytes)
+    w = torch.nn.Parameter(torch.ones(2, 256, 128).to(torch.float8_e4m3fn))
+    s = torch.nn.Parameter(torch.ones(2, 2, 2))
+    F._try_attach_block_size(w, [128, 64])
+    F._try_attach_block_size(s, [128, 64])
+    g = torch.full((2, 256, 128), 1 / 256)
+    g[:, 0::128] = 1.0
+    g[:, 127::128] = -1.0
+    out = F._dequantize_full_expert_weights_vectorized(w, s, torch.bfloat16)
+    out.backward(g.to(torch.bfloat16))
+    assert torch.allclose(s.grad, torch.full_like(s.grad, 126 * 64 / 256))
