@@ -322,6 +322,9 @@ def _dequantize_full_expert_weights_vectorized(weight: torch.Tensor, quant_state
     return None
 
 
+_TRITON_DEQUANT_DEVICES = ("cuda", "xpu")
+
+
 def _dequantize_full_expert_weights_unsloth(weight, scale, target_dtype):
     """
     Dequantize 3-D FP8 expert weights using unsloth.kernels.fp8.weight_dequant_block.
@@ -334,6 +337,10 @@ def _dequantize_full_expert_weights_unsloth(weight, scale, target_dtype):
     if weight.ndim != 3 or weight.dtype != torch.float8_e4m3fn:
         return None
     if not isinstance(scale, torch.Tensor) or scale.ndim != 3 or scale.shape[0] != weight.shape[0]:
+        return None
+    # weight_dequant_block is a Triton GPU kernel: CPU (or meta) weights take the vectorized path, since Triton has
+    # no CPU driver ("0 active drivers") and the launch would raise.
+    if weight.device.type not in _TRITON_DEQUANT_DEVICES:
         return None
     try:
         from unsloth.kernels.fp8 import weight_dequant_block

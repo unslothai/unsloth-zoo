@@ -72,6 +72,8 @@ def test_supported_device_keeps_the_triton_kernel(monkeypatch):
 
     monkeypatch.setattr(fp8, "weight_dequant_block", _stub)
     monkeypatch.setattr(fp8, "_fp8_kernel_unsupported", lambda *a, **k: False)
+    # The stub runs on any device; the real kernel only on GPUs, so admit DEV for this test.
+    monkeypatch.setattr(F, "_TRITON_DEQUANT_DEVICES", (*F._TRITON_DEQUANT_DEVICES, torch.device(DEV).type))
     w, s = _expert_stack()
     assert F._dequantize_full_expert_weights_unsloth(w, s, torch.bfloat16) is not None
     assert calls == [128]

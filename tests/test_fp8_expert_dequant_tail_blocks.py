@@ -53,6 +53,8 @@ def triton_route(monkeypatch):
     monkeypatch.setitem(sys.modules, "unsloth", root)
     monkeypatch.setitem(sys.modules, "unsloth.kernels", kernels)
     monkeypatch.setitem(sys.modules, "unsloth.kernels.fp8", fp8)
+    # The stand-in runs on CPU tensors; the real kernel is GPU only, so CPU is admitted for this fixture alone.
+    monkeypatch.setattr(F, "_TRITON_DEQUANT_DEVICES", (*F._TRITON_DEQUANT_DEVICES, "cpu"))
     return calls
 
 
@@ -160,3 +162,25 @@ def test_real_kernel_matches_the_reference(M, N, dtype):
     assert out is not None, "the Triton route declined a declared 128 x 128 grid"
     assert torch.equal(out, ref.to(dtype)), int((out.double() != ref.to(dtype).double()).sum())
     assert torch.equal(F._dequantize_full_expert_weights(w, s, dtype), ref.to(dtype))
+
+
+def test_cpu_weights_never_reach_the_gpu_kernel(monkeypatch):
+    # Triton has no CPU driver: a tagged, aligned CPU stack must take the vectorized path, not launch the kernel.
+    def gpu_only(*args, **kwargs):
+        raise RuntimeError("0 active drivers ([]). There should only be one.")
+
+    fp8 = types.ModuleType("unsloth.kernels.fp8")
+    fp8.weight_dequant_block = gpu_only
+    fp8._fp8_kernel_unsupported = lambda tensor: False
+    kernels = types.ModuleType("unsloth.kernels")
+    kernels.fp8 = fp8
+    root = types.ModuleType("unsloth")
+    root.kernels = kernels
+    monkeypatch.setitem(sys.modules, "unsloth", root)
+    monkeypatch.setitem(sys.modules, "unsloth.kernels", kernels)
+    monkeypatch.setitem(sys.modules, "unsloth.kernels.fp8", fp8)
+    assert "cpu" not in F._TRITON_DEQUANT_DEVICES
+    w, s, ref = _case(2, 256, 192)
+    assert F._dequantize_full_expert_weights_unsloth(w, s, torch.float32) is None
+    out = F._dequantize_full_expert_weights(w, s, torch.float32)
+    assert torch.equal(out.double(), ref)
