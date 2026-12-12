@@ -210,15 +210,8 @@ def _floored_gate_up(E, M, N, tag):
 
 def test_fused_gate_up_floor_scales_each_half():
     w, s, ref = _floored_gate_up(2, 128, 192, BLOCK)
-    assert F._expert_scale_block(w, s, 128, 192, 2, 2) == (64, 128)
-    assert torch.equal(F._dequantize_full_expert_weights(w, s, torch.float32).double(), ref)
-
-
-def test_fused_gate_up_floor_with_a_rectangular_tag_stays_off_the_triton_route(triton_route):
-    # (128, 96) tag on a (2, 2) grid: (64, 96) blocks, no inferred 64 x 64 launch moving the column edge.
-    w, s, ref = _floored_gate_up(2, 128, 128, (128, 96))
-    assert F._dequantize_full_expert_weights_unsloth(w, s, torch.float32) is None
-    assert triton_route == []
+    assert F._expert_scale_block(w, s, 128, 192, 2, 2, gate_up_row_floor = True) == (64, 128)
+    assert F._expert_scale_block(w, s, 128, 192, 2, 2) == (64, 96)  # Triton keeps the merge base's inference
     assert torch.equal(F._dequantize_full_expert_weights(w, s, torch.float32).double(), ref)
 
 
@@ -235,3 +228,11 @@ def test_a_half_stale_tag_is_discarded_whole():
     F._try_attach_block_size(s, [96, 128])
     assert F._expert_scale_block(w, s, 127, 128, 2, 2) == (64, 64)
     assert torch.equal(F._dequantize_full_expert_weights_vectorized(w, s, torch.float32).double(), ref)
+
+
+def test_fused_gate_up_floor_keeps_the_merge_base_triton_eligibility(triton_route):
+    # (2, 128, 96), tag (128, 64), (2, 2) grid: base inferred (64, 48), not square -> vectorized (scales may train).
+    w, s, ref = _floored_gate_up(2, 128, 96, (128, 64))
+    assert F._dequantize_full_expert_weights_unsloth(w, s, torch.float32) is None
+    assert triton_route == []
+    assert torch.equal(F._dequantize_full_expert_weights(w, s, torch.float32).double(), ref)
