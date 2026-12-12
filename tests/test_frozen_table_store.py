@@ -396,6 +396,27 @@ def test_tiny_qwen4_disk_model_saves_and_reloads(tiny_qwen4, monkeypatch, tmp_pa
             assert torch.equal(got, want), mode
 
 
+@needs_qwen4
+def test_tiny_qwen4_disk_model_refuses_other_table_state(tiny_qwen4, monkeypatch, tmp_path):
+    """After the HF post-load bind, the bound views load back silently; the same table read from another file is
+    reported as not loaded (lookups keep the bound mapping) instead of "All keys matched"."""
+    import warnings
+    from safetensors.torch import load_file
+    path, shard_keys = tiny_qwen4
+    model = _load(path, "disk", monkeypatch, torch.bfloat16)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        assert not model.load_state_dict(model.state_dict(), strict=True).unexpected_keys
+    other = {}
+    for fn in sorted(set(json.loads(open(os.path.join(path, "model.safetensors.index.json")).read())["weight_map"].values())):
+        other.update(load_file(os.path.join(path, fn)))
+    with pytest.warns(UserWarning, match="bind_frozen_tables"):
+        result = model.load_state_dict(other, strict=False)
+    assert sorted(k for k in result.unexpected_keys if "ngram_embedding" in k) == shard_keys
+    with pytest.warns(UserWarning), pytest.raises(RuntimeError, match="ngram_embedding"):
+        model.load_state_dict(other, strict=True)
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
 def test_table_is_read_in_its_checkpoint_dtype(tmp_path, dtype):
     torch.manual_seed(0)

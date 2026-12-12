@@ -1531,8 +1531,35 @@ class UnslothFrozenTableEmbedding(nn.Module):
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys,
                               error_msgs):
-        # Frozen, and read from its own checkpoint files: the exported views are accepted and not copied anywhere.
-        pass
+        # Frozen, and read from its own checkpoint files: nothing is ever copied in. The exported views of the bound
+        # mapping load back as a no-op; any other tensor under this prefix would be dropped while lookups keep the
+        # bound rows, so it is reported as not loaded (an unexpected key: strict=True raises, strict=False returns
+        # it). Compares tensor metadata only: the table is never read. A load without table keys (adapters only)
+        # is untouched. torch always passes strict=True here and applies the caller's strict afterwards.
+        incoming = [k for k in state_dict if k.startswith(prefix)]
+        if not incoming:
+            return
+        exported = {}
+        # Decoded rows (a load inside a full save) are never views of the mapping: skip decoding them.
+        if self.frozen_table_store is not None and not (_FULL_SAVE[0] > 0 and _decoded_export_name(self, True)):
+            self._save_to_state_dict(exported, prefix, True)
+        refused = []
+        for key in incoming:
+            want = exported.get(key)
+            if want is None or not _same_view(state_dict[key], want):
+                refused.append(key)
+        if not refused:
+            return
+        unexpected_keys.extend(refused)
+        where = "is not bound to a checkpoint" if self.frozen_table_store is None else \
+            "keeps reading the checkpoint rows it is bound to"
+        warnings.warn(
+            f"Unsloth: {refused[:3]} not loaded: frozen table {self.table_name or prefix.rstrip('.')} {where}, and "
+            "load_state_dict never copies a frozen table. To read it from another checkpoint call "
+            "unsloth_zoo.frozen_table_store.bind_frozen_tables(model, checkpoint) (the model's own state_dict() then "
+            "loads back), or drop the table keys from the state dict.",
+            stacklevel=2,
+        )
 
     def _apply(self, fn, recurse=True):
         # Track dtype casts (model.to(torch.float32), .half()) without owning any tensor.
@@ -1597,6 +1624,15 @@ class UnslothFrozenTableEmbedding(nn.Module):
         # FIFO: promoting a hit would evict a micro-batch still awaiting backward (1F1B: F1 F2 B1 F3).
         _bump(memo_hits=1)
         return entry[3]
+
+
+def _same_view(a, b) -> bool:
+    """True when ``a`` is the exported tensor ``b`` or a view of exactly its bytes (same storage address, device,
+    dtype, shape and strides)."""
+    return (
+        isinstance(a, torch.Tensor) and a.device == b.device and a.dtype == b.dtype and a.shape == b.shape
+        and a.stride() == b.stride() and a.data_ptr() == b.data_ptr()
+    )
 
 
 _MODULES: Dict[int, "weakref.ref"] = {}
