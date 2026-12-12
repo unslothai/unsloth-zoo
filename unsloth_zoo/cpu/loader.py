@@ -408,7 +408,6 @@ def _fp32_frozen_storage_pays():
 
 
 def _fp32_model_fits(model_name, token, revision, trust_remote_code, **kwargs):
-    """True when the whole model in float32 takes at most a quarter of the free RAM (one training process)."""
     if _multi_process():
         return False
     try:
@@ -426,8 +425,6 @@ def _fp32_model_fits(model_name, token, revision, trust_remote_code, **kwargs):
 
 
 def _merged_16bit_dtype(model):
-    """16-bit dtype of a merged save of a float32 model: the bfloat16 the user asked for (see from_pretrained), else
-    bfloat16 where it is native, else float16."""
     if getattr(model, "_unsloth_cpu_requested_dtype", None) == torch.bfloat16:
         return torch.bfloat16
     return torch.bfloat16 if cpu_bf16_supported() else torch.float16
@@ -1308,10 +1305,8 @@ class FastCPUModel:
         probe_kwargs = dict(hub_kwargs, **({"subfolder": kwargs["subfolder"]} if kwargs.get("subfolder") else {}))
         requested_dtype = None
         if dtype == torch.bfloat16 and not cpu_bf16_supported():
-            # Emulated bf16 matmuls ran a LoRA step ~40x slower than float32 (SmolLM2-135M, AVX2 EPYC 7B12). Compute in
-            # float32 (what dtype = None picks here) when that cannot cost the user: LoRA (full finetuning would double
-            # the trained weights and AdamW states) and a float32 model within a quarter of the free RAM. Merged saves
-            # still write the bfloat16 asked for.
+            # Emulated bf16 matmuls ran a LoRA step ~40x slower than float32 (SmolLM2-135M, AVX2 EPYC 7B12). Full
+            # finetuning stays bf16: float32 would double its weights and AdamW states.
             if not full_finetuning and _fp32_model_fits(model_name, token, revision, trust_remote_code, **probe_kwargs,
                                                         **({"config": kwargs["config"]} if "config" in kwargs else {})):
                 dtype, requested_dtype = torch.float32, torch.bfloat16

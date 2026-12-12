@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""An explicit dtype = bfloat16 on a CPU without native bf16: LoRA training computes in float32 (as dtype = None
-does) when the float32 model fits comfortably in RAM, merged 16-bit saves still write bfloat16; low RAM, full
-finetuning and native bf16 keep bfloat16."""
-
 import json
 import struct
 
@@ -56,17 +52,17 @@ def _safetensors_dtypes(directory):
 
 
 @pytest.mark.parametrize("native, parameters, full_finetuning, expect_fp32", [
-    (False, None, False, True),        # emulated bf16, plenty of RAM: float32 compute
+    (False, None, False, True),
     (False, 3 << 30, False, False),    # 12 GB in float32 is over a quarter of 16 GB free: keep bfloat16
-    (False, None, True, False),        # full finetuning: float32 would double weights and AdamW states
-    (True, None, False, False),        # AMX / AVX512-BF16 / Arm BF16: bfloat16
+    (False, None, True, False),
+    (True, None, False, False),
 ])
 def test_explicit_bfloat16_on_emulated_cpu(monkeypatch, tmp_path, native, parameters, full_finetuning, expect_fp32):
     import transformers
     from unsloth_zoo.cpu import loader
     monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: native)
     monkeypatch.setattr(loader, "available_ram", lambda: 16 << 30)
-    if parameters is not None:  # the size the fit check reads, as for a 3B model
+    if parameters is not None:
         monkeypatch.setattr(loader, "_dense_parameter_count", lambda config, vocab_size = None: parameters)
     monkeypatch.setattr(loader, "_multi_process", lambda: False)
     monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: _Tok())
@@ -85,7 +81,7 @@ def test_explicit_bfloat16_on_emulated_cpu(monkeypatch, tmp_path, native, parame
 def test_merged_16bit_dtype_without_a_request(monkeypatch):
     from unsloth_zoo.cpu import loader
     monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: False)
-    assert loader._merged_16bit_dtype(torch.nn.Linear(1, 1)) == torch.float16  # dtype = None on this CPU: unchanged
+    assert loader._merged_16bit_dtype(torch.nn.Linear(1, 1)) == torch.float16
     module = torch.nn.Linear(1, 1)
     module._unsloth_cpu_requested_dtype = torch.bfloat16
     assert loader._merged_16bit_dtype(module) == torch.bfloat16
