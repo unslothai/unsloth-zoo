@@ -379,6 +379,7 @@ def enable_cpu_bf16_stochastic_rounding(optimizer, seed = 3407):
     for group in optimizer.param_groups:
         for p in group["params"]:
             indices.setdefault(id(p), len(indices))
+    indexed_groups = [len(optimizer.param_groups)]
     original = optimizer.step
     hooked = type(optimizer).step
     # torch wraps the class's step in its pre / post hook runner: take the step body underneath, and wrap the whole
@@ -402,6 +403,12 @@ def enable_cpu_bf16_stochastic_rounding(optimizer, seed = 3407):
                 for p, grad in hidden:
                     p.grad = grad
             return loss
+        if indexed_groups[0] < len(optimizer.param_groups):
+            # add_param_group: index new groups in parameter order, as a resumed optimizer does.
+            for group in optimizer.param_groups[indexed_groups[0]:]:
+                for p in group["params"]:
+                    indices.setdefault(id(p), len(indices))
+            indexed_groups[0] = len(optimizer.param_groups)
         taken = []
         try:
             for group in optimizer.param_groups:

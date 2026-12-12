@@ -174,3 +174,29 @@ def test_resume_with_bfloat16_moments_opt_out_keeps_torch_cast(monkeypatch):
     resumed = _adamw(again)
     resumed.load_state_dict(opt.state_dict())
     assert resumed.state[again]["exp_avg"].dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize("native_on", [False, True])
+def test_group_added_mid_run_gets_the_noise_of_a_rebuilt_optimizer(native_on, monkeypatch):
+    """q's noise after add_param_group([p, q]) must match an optimizer built with both groups (a resume)."""
+    _native_or_skip(native_on, monkeypatch)
+    g = torch.Generator().manual_seed(0)
+    start = [torch.randn(N, generator = g).to(torch.bfloat16) for _ in range(3)]
+    grad = torch.randn(N, generator = g).to(torch.bfloat16)
+
+    def run(late):
+        w, p, q = (torch.nn.Parameter(x.clone()) for x in start)
+        groups = [{"params": [w]}] if late else [{"params": [w]}, {"params": [p, q]}]
+        opt = torch.optim.AdamW(groups, lr = 1e-2, weight_decay = 0.0, fused = True)
+        assert sr.enable_cpu_bf16_stochastic_rounding(opt, seed = 0) is True
+        if late:
+            opt.add_param_group({"params": [p, q]})
+        q.grad = grad.clone()
+        opt.step()
+        p.grad = grad.clone()
+        opt.step()
+        return p.detach().clone(), q.detach().clone()
+
+    late, built = run(True), run(False)
+    assert not torch.equal(late[1], start[2])  # the step moved q
+    assert torch.equal(late[0], built[0]) and torch.equal(late[1], built[1])
