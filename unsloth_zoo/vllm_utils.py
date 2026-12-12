@@ -757,18 +757,33 @@ pass
 
 
 def _tp_group_equal_inputs(group, payload):
-    """Gather every rank's payload; compare only the first 3 fields, since equal tensors pickle unequally."""
+    """Gather every rank's payload; compare only the first 3 fields, since equal tensors pickle unequally.
+    After a call found the ranks equal, the next one exchanges only a digest first (full gather on mismatch);
+    the mode is set from gathered results only, so every rank takes the same branch."""
     # All Unsloth Zoo code licensed under LGPLv3
     import pickle
     import torch.distributed as dist
+    # UNSLOTH_VLLM_TP_INPUT_DIGEST = 0 must be set on every rank.
+    if getattr(group, "_unsloth_tp_digest_first", False) and \
+            os.environ.get("UNSLOTH_VLLM_TP_INPUT_DIGEST", "1") != "0":
+        import hashlib
+        digests = [None] * group.world_size
+        digest = hashlib.sha256(pickle.dumps(payload[:3])).digest()
+        dist.all_gather_object(digests, digest, group = group.cpu_group)
+        if all(x == digests[0] for x in digests[1:]):
+            TP_GROUP_GENERATE_CALLS["digest_same"] += 1
+            return None, True
     gathered = [None] * group.world_size
     dist.all_gather_object(gathered, payload, group = group.cpu_group)
     first = pickle.dumps(gathered[0][:3])
-    return gathered, all(pickle.dumps(x[:3]) == first for x in gathered[1:])
+    same = all(pickle.dumps(x[:3]) == first for x in gathered[1:])
+    try: group._unsloth_tp_digest_first = same
+    except Exception: pass
+    return gathered, same
 pass
 
 
-TP_GROUP_GENERATE_CALLS = {"concatenated": 0, "same": 0, "rng_synced": 0, "diverged": 0}
+TP_GROUP_GENERATE_CALLS = {"concatenated": 0, "same": 0, "digest_same": 0, "rng_synced": 0, "diverged": 0}
 
 def _sync_tp_sampling_rng(group):
     """Every tp rank samples from the group's first rank's RNG states, else the ranks pick different tokens."""
