@@ -1788,6 +1788,12 @@ def _gguf_files(model, name, revision):
     record = getattr(model, "_unsloth_gguf_load_args", None)
     if not isinstance(record, dict) or not record.get("gguf_packed"):
         return []
+    # The file the load read: found even when a custom cache_dir or another repo name hides it from the lookups below.
+    source = getattr(model, "_unsloth_gguf_source", None)
+    if isinstance(source, str) and os.path.isabs(source) and os.path.isfile(source):
+        files = _gguf_shards(source)
+        if files:
+            return files
     gguf_file = record.get("gguf_file")
     if not isinstance(gguf_file, str) or not gguf_file.lower().endswith(".gguf"):
         return []
