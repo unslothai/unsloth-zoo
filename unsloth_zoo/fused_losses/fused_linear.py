@@ -2234,7 +2234,13 @@ def _score_tail(hidden, weight, bias, ids, inset, inv_t, scale, cap, compute_dty
             lse_in = torch.where(inset[a:b], z.gather(1, ids[a:b]), -math.inf).logsumexp(-1)
             hit = torch.where(inset[a:b], -math.inf, math.inf).to(z.dtype)
             z.scatter_reduce_(1, ids[a:b], hit, "amin")
-            out[a:b] = -torch.nn.functional.softplus(lse_in - torch.logsumexp(z, -1))
+            # The excluded logits are dead after this reduction. Reuse the
+            # projection for exp(z - max) instead of allocating a second tile.
+            # An all-excluded row must reduce to -inf, not -inf - (-inf).
+            maximum = z.amax(-1)
+            maximum.masked_fill_(maximum.abs() == math.inf, 0.0)
+            lse_out = z.sub_(maximum[:, None]).exp_().sum(-1).log_().add_(maximum)
+            out[a:b] = -torch.nn.functional.softplus(lse_in - lse_out)
             del z, x
     return out.clamp_min(math.log(torch.finfo(torch.float32).tiny))
 
