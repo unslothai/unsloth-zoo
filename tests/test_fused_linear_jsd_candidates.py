@@ -186,8 +186,7 @@ def test_identical_student_and_teacher_give_exactly_zero(beta, dtype):
 @pytest.mark.parametrize("grad", [True, False], ids = ["grad", "no_grad"])
 @pytest.mark.parametrize("cap", [0.0, 3.0], ids = ["plain", "softcap"])
 def test_candidate_weight_gathers_are_freed_before_the_next_gather(monkeypatch, grad, cap):
-    # Each [rows, K, H] head gather is up to UNSLOTH_FUSED_LINEAR_JSD_GATHER_MB: the teacher's must be gone
-    # before the student scores, and no earlier gather may survive into the next one.
+    # No earlier [rows, K, H] head gather may be alive when the next one starts.
     import weakref
 
     monkeypatch.setattr(fl, "_JSD_CAND_GATHER_BYTES", 1)

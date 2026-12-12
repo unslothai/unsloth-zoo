@@ -3094,8 +3094,7 @@ def _jsd_cand_impl(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divis
                     rid = ids[c - a:d - a]
                     with torch.no_grad():
                         # Same gathered product as the student, so identical heads give exactly 0 loss and grad.
-                        # Keep only log probabilities. Tuple unpacking into "_" here
-                        # retains the entire teacher weight gather into the next tile.
+                        # [0] only: unpacking into "_" kept the teacher weight gather alive into the next one.
                         lt = _cand_logprobs(
                             wt, ht[c - a:d - a], rid.to(t_device), t_bias, t_scale, t_cap, inv_t, sd,
                         )[0].to(device)
