@@ -367,6 +367,60 @@ def test_tp_rng_sync_and_divergence_check(tmp_path):
         assert "generated different tokens" in out["diverged"]
 
 
+
+_AGREE_WORKER = """
+    import json, os, sys, types
+    import torch
+    import torch.distributed as dist
+    import unsloth_zoo.vllm_utils as vu
+    dist.init_process_group("gloo")
+    rank = dist.get_rank()
+    group = types.SimpleNamespace(world_size = 2, cpu_group = None)
+    C = lambda tokens, finish = "length", stop = None, index = 0: types.SimpleNamespace(
+        token_ids = tokens, finish_reason = finish, stop_reason = stop, index = index)
+    R = lambda *completions: types.SimpleNamespace(outputs = list(completions))
+    same = [R(C([1, 2])), R(C([3]))]
+    cases = {
+        "equal": (same, same),
+        "none": ([], []),
+        "tokens": (same, [R(C([1, 2])), R(C([4]))]),
+        "grouping": ([R(C([1])), R(C([2], index = 0))], [R(C([1]), C([2], index = 0))]),
+        "empty_request": ([], [R()]),
+        "finish_reason": ([R(C([1], "stop"))], [R(C([1], "length"))]),
+        "stop_reason": ([R(C([1], "stop", 7))], [R(C([1], "stop", None))]),
+    }
+    calls = []
+    for name in ("all_gather", "all_gather_object"):
+        original = getattr(dist, name)
+        def counting(*a, _name = name, _original = original, **k):
+            calls.append(_name); return _original(*a, **k)
+        setattr(dist, name, counting)
+    report = {}
+    for name, (a, b) in cases.items():
+        calls.clear()
+        try:
+            vu._check_tp_outputs_agree(group, a if rank == 0 else b)
+            report[name] = [True, list(calls)]
+        except RuntimeError as e:
+            assert "generated different tokens" in str(e)
+            report[name] = [False, list(calls)]
+    json.dump(report, open(os.path.join(sys.argv[1], "r%d.json" % rank), "w"))
+    dist.destroy_process_group()
+"""
+
+
+def test_tp_outputs_agree_frames_requests_and_stop_reasons(tmp_path):
+    """Regrouped completions, an empty request and changed stop reasons count as divergence; one fixed size gather."""
+    r = _torchrun(tmp_path, _AGREE_WORKER)
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+    expect = {"equal": True, "none": True, "tokens": False, "grouping": False, "empty_request": False,
+              "finish_reason": False, "stop_reason": False}
+    for i in range(2):
+        report = json.load(open(tmp_path / f"r{i}.json"))
+        assert {k: v[0] for k, v in report.items()} == expect
+        assert all(v[1] == ["all_gather"] for v in report.values()), report
+
+
 def test_tp_group_generate_concatenates_per_prompt_lora_requests(monkeypatch):
     class Group:
         world_size, rank_in_group, cpu_group = 2, 1, None

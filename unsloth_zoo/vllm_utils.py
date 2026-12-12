@@ -794,15 +794,28 @@ pass
 def _check_tp_outputs_agree(group, outputs):
     # All Unsloth Zoo code licensed under LGPLv3
     if os.environ.get("UNSLOTH_VLLM_TP_CHECK", "1") == "0": return
+    import array
     import hashlib
     import torch.distributed as dist
-    digest = hashlib.sha1()
+    # Framed: completions per request and tokens per completion, so a regrouping or an empty request differs too,
+    # plus each completion's index and stop reasons. Token bytes, not their repr, hash several times faster.
+    digest = hashlib.sha256()
     for output in outputs:
-        for completion in getattr(output, "outputs", ()):
-            digest.update(repr(list(getattr(completion, "token_ids", ()))).encode())
-    gathered = [None] * group.world_size
-    dist.all_gather_object(gathered, digest.hexdigest(), group = group.cpu_group)
-    if len(set(gathered)) != 1:
+        completions = list(getattr(output, "outputs", ()))
+        digest.update(len(completions).to_bytes(8, "little"))
+        for completion in completions:
+            tokens = getattr(completion, "token_ids", ())
+            try: tokens = array.array("q", tokens).tobytes()
+            except (TypeError, OverflowError): tokens = repr(list(tokens)).encode()
+            digest.update(len(tokens).to_bytes(8, "little"))
+            digest.update(tokens)
+            digest.update(repr((getattr(completion, "index", None), getattr(completion, "finish_reason", None),
+                                getattr(completion, "stop_reason", None))).encode())
+    # One fixed size all_gather instead of all_gather_object's size exchange plus payload.
+    mine = torch.frombuffer(bytearray(digest.digest()), dtype = torch.uint8)
+    gathered = [torch.empty_like(mine) for _ in range(group.world_size)]
+    dist.all_gather(gathered, mine, group = group.cpu_group)
+    if any(not torch.equal(x, mine) for x in gathered):
         TP_GROUP_GENERATE_CALLS["diverged"] += 1
         raise RuntimeError(
             "Unsloth: the ranks of a tensor parallel vLLM engine generated different tokens for the same requests; "
