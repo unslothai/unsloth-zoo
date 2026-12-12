@@ -254,11 +254,12 @@ def _dequantize_expert_slice(
     return expert_weight.to(target_dtype)
 
 
-def _expert_scale_block(weight, scale, M, N, p, q, gate_up_row_floor = False):
+def _expert_scale_block(weight, scale, M, N, p, q):
     """Block size of a (E, p, q) scale grid over (E, M, N) weights; p, q > 0."""
     # The grid counts partial tiles, so dividing an extent by it loses the block edges (192 rows in two
-    # 128-row blocks infer 96); a declared block size wins only when it explains the whole grid (a stale tag
-    # would misplace or overflow the scales).
+    # 128-row blocks infer 96); a declared block size wins only when it explains the grid (a stale tag would
+    # misplace or overflow the scales). transformers' FP8Experts floors fused gate_up scale rows at 2
+    # (`min_sf_out`); its decoder (`_dequantize_fp8_weight`) keeps the declared rows, the extra row is padding.
     bm, bn = _ceil_div(M, p), _ceil_div(N, q)
     block = getattr(weight, "block_size", None) or getattr(scale, "block_size", None)
     if block is None or len(block) != 2:
@@ -266,12 +267,9 @@ def _expert_scale_block(weight, scale, M, N, p, q, gate_up_row_floor = False):
     tag_bm, tag_bn = int(block[0]), int(block[1])
     if tag_bm <= 0 or tag_bn <= 0 or _ceil_div(N, tag_bn) != q:
         return bm, bn
-    if _ceil_div(M, tag_bm) == p:
+    row_tiles = _ceil_div(M, tag_bm)
+    if row_tiles == p or (p == 2 and row_tiles == 1):
         return tag_bm, tag_bn
-    # transformers' FP8Experts floors fused gate_up scale rows at 2 (`min_sf_out`): one row tile per half, the
-    # declared column block still holds. Vectorized path only: the Triton kernel needs one square block.
-    if gate_up_row_floor and p == 2 and _ceil_div(M, tag_bm) == 1 and M % 2 == 0:
-        return M // 2, tag_bn
     return bm, bn
 
 
@@ -303,7 +301,7 @@ def _dequantize_full_expert_weights_vectorized(weight: torch.Tensor, quant_state
             return weight.to(target_dtype).mul_(s.to(scale_dtype))
         if p == 0 or q == 0:
             return None
-        bm, bn = _expert_scale_block(weight, s, M, N, p, q, gate_up_row_floor = True)
+        bm, bn = _expert_scale_block(weight, s, M, N, p, q)
         # Chunk over experts: whole-stack expansion peaked at 3x the dequantized size.
         out = torch.empty((E, M, N), dtype=target_dtype, device=weight.device)
         # A chunk holds the converted weight and the expanded scale (FP32 when the target is FP16).
@@ -378,6 +376,9 @@ def _dequantize_full_expert_weights_unsloth(weight, scale, target_dtype):
     if p == 0 or q == 0:
         return None
     bm, bn = _expert_scale_block(weight, scale, M, N, p, q)
+    if _ceil_div(M, bm) != p:
+        # Padded gate_up floor grid: the vectorized path keeps transformers' layout.
+        return None
     if bm != bn or bm & (bm - 1):
         # weight_dequant_block uses one BLOCK_SIZE for both axes, and tl.arange needs a power of two;
         # fall through to caller.
