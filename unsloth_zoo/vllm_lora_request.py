@@ -86,18 +86,15 @@ class LoRARequest(
 
     def __eq__(self, value: object) -> bool:
         """
-        Overrides the equality method to compare LoRARequest
-        instances based on lora_name. This allows for identification
-        and comparison lora adapter across engines.
+        Compares lora_name and lora_int_id. A name loaded again gets a new
+        lora_int_id while requests for the older one may still be running,
+        so both must stay distinct in a batch's set of active adapters.
         """
-        return isinstance(value,
-                          self.__class__) and self.lora_name == value.lora_name
+        return (
+            isinstance(value, self.__class__)
+            and self.lora_name == value.lora_name
+            and self.lora_int_id == value.lora_int_id
+        )
 
     def __hash__(self) -> int:
-        """
-        Overrides the hash method to hash LoRARequest instances
-        based on lora_name. This ensures that LoRARequest instances
-        can be used in hash-based collections such as sets and dictionaries,
-        identified by their names across engines.
-        """
-        return hash(self.lora_name)
+        return hash((self.lora_name, self.lora_int_id))
