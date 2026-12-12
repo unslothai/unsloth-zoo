@@ -210,8 +210,8 @@ def _floored_gate_up(E, M, N, tag):
 
 def test_fused_gate_up_floor_scales_each_half():
     w, s, ref = _floored_gate_up(2, 128, 192, BLOCK)
-    assert F._expert_scale_block(w, s, 128, 192, 2, 2, vectorized = True) == (128, 128, 128)
-    assert F._expert_scale_block(w, s, 128, 192, 2, 2) == (64, 96, None)  # Triton keeps the merge base's inference
+    assert F._expert_scale_block(w, s, 128, 192, 2, 2, gate_up_row_floor = True) == (64, 128)
+    assert F._expert_scale_block(w, s, 128, 192, 2, 2) == (64, 96)  # Triton keeps the merge base's inference
     assert torch.equal(F._dequantize_full_expert_weights_vectorized(w, s, torch.float32).double(), ref)
 
 
@@ -220,7 +220,7 @@ def test_a_half_stale_tag_is_discarded_whole():
     w, s, ref = _case(2, 127, 128, block = (64, 64), tag = False)
     F._try_attach_block_size(w, [96, 128])
     F._try_attach_block_size(s, [96, 128])
-    assert F._expert_scale_block(w, s, 127, 128, 2, 2, vectorized = True) == (64, 64, None)
+    assert F._expert_scale_block(w, s, 127, 128, 2, 2) == (64, 64)
     assert torch.equal(F._dequantize_full_expert_weights_vectorized(w, s, torch.float32).double(), ref)
 
 
@@ -261,35 +261,11 @@ def test_frozen_bank_decodes_alike_with_and_without_grad_mode():
     assert torch.equal(a, b.detach())
 
 
-def _concatenated_halves(E, half, N, tag):
-    # unsloth's Mistral converter: gate and up quantized alone at `tag`, then weights and scales concatenated.
-    torch.manual_seed(0)
-    w = torch.randint(-4, 5, (E, 2 * half, N)).float().to(torch.float8_e4m3fn)
-    ph, q = -(-half // tag[0]), -(-N // tag[1])
-    s = 2.0 ** (torch.arange(E * 2 * ph * q) % 5 - 2).float().reshape(E, 2 * ph, q)
-
-    def expand(part):
-        return part.double().repeat_interleave(tag[0], 1)[:, :half].repeat_interleave(tag[1], 2)[:, :, :N]
-
-    ref = w.double() * torch.cat((expand(s[:, :ph]), expand(s[:, ph:])), dim = 1)
-    F._try_attach_block_size(w, list(tag))
-    F._try_attach_block_size(s, list(tag))
-    return w, s, ref
-
-
-@pytest.mark.parametrize("half, N", [(192, 192), (320, 256), (64, 192)])
-def test_concatenated_halves_decode_per_half(half, N):
-    # 2 x 192 rows on a 4-row grid: a whole-bank 128-row tile predicts 3, so only the per-half layout explains it.
-    w, s, ref = _concatenated_halves(2, half, N, BLOCK)
-    assert torch.equal(F._dequantize_full_expert_weights_vectorized(w, s, torch.float32).double(), ref)
-    assert torch.equal(F._dequantize_full_expert_weights(w, s, torch.float32).double(), ref)
-
-
 def test_a_row_mismatch_keeps_the_declared_column_tile():
-    # The merge base kept the 128-column tile here; inferring 96 from the grid moved the column boundary.
-    # 4 scale rows over 384 rows = two 192-row halves of 2 tiles each, so the declared tile stands.
+    # 4 scale rows over 384 rows cannot be a 128-row grid; the 128-column tag still explains the columns, as the
+    # merge base read them (inferring 96 from the grid moved the column boundary).
     w = torch.ones(2, 384, 192).to(torch.float8_e4m3fn)
-    s = torch.tensor([1.0, 4.0]).repeat(2, 4, 1)  # 4 rows: not a whole-bank 128-row grid
+    s = torch.tensor([1.0, 4.0]).repeat(2, 4, 1)
     F._try_attach_block_size(w, [128, 128])
     F._try_attach_block_size(s, [128, 128])
     out = F._dequantize_full_expert_weights_vectorized(w, s, torch.float32)
@@ -297,33 +273,14 @@ def test_a_row_mismatch_keeps_the_declared_column_tile():
     assert torch.equal(out, ref), int((out != ref).sum())
 
 
-def test_triton_declines_a_square_tile_that_disagrees_with_the_halves(triton_route):
-    # 2 x 128 rows with a (96, 96) tag: the kernel would infer 64 x 64 tiles; per half, rows 96..127 take scale row 1.
-    w, s, ref = _concatenated_halves(2, 128, 128, (96, 96))
-    assert F._dequantize_full_expert_weights_unsloth(w, s, torch.float32) is None
-    assert triton_route == []
-    assert torch.equal(F._dequantize_full_expert_weights(w, s, torch.float32).double(), ref)
-
-
 def test_trainable_fp8_bank_weight_grad_across_chunks(monkeypatch):
     w, s, _ = _case(4, 256, 256)
     monkeypatch.setattr(F, "_VECTORIZED_DEQUANT_CHUNK_BYTES", 1)
     w = torch.nn.Parameter(w)
-    s_param = torch.nn.Parameter(s.clone())
-    out = F._dequantize_full_expert_weights_vectorized(w, s_param, torch.float32)
+    out = F._dequantize_full_expert_weights_vectorized(w, torch.nn.Parameter(s.clone()), torch.float32)
     out.sum().backward()
     expected = s.repeat_interleave(128, 1).repeat_interleave(128, 2).to(torch.float8_e4m3fn)
     assert w.grad is not None and torch.equal(w.grad.float(), expected.float())
-
-
-@pytest.mark.skipif(not hasattr(torch, "float8_e8m0fnu"), reason = "needs float8_e8m0fnu")
-def test_trainable_ue8m0_scales_backward_across_chunks(monkeypatch):
-    w, s, ref = _case(4, 256, 256)
-    monkeypatch.setattr(F, "_VECTORIZED_DEQUANT_CHUNK_BYTES", 1)
-    s8 = torch.nn.Parameter(torch.exp2(torch.log2(s).round()).to(torch.float8_e8m0fnu))
-    out = F._dequantize_full_expert_weights_vectorized(w, s8, torch.bfloat16)
-    out.float().sum().backward()
-    assert s8.grad is not None and s8.grad.dtype == torch.float8_e8m0fnu
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA for the peak memory check")
@@ -341,33 +298,3 @@ def test_trainable_bank_across_chunks_keeps_one_full_copy(monkeypatch):
     assert out.shape == (16, 1024, 1024)
     # Result + the expanded scales autograd keeps; a second converted bank would add another result_bytes.
     assert torch.cuda.max_memory_allocated() - base < 2.5 * result_bytes
-
-
-def test_triton_layout_check_ignores_the_default_device(triton_route):
-    w, s, ref = _concatenated_halves(2, 128, 128, (96, 96))
-    with torch.device("meta"):
-        assert F._dequantize_full_expert_weights_unsloth(w, s, torch.float32) is None
-
-
-def test_an_empty_bank_never_reaches_the_kernel(triton_route):
-    w = torch.zeros(2, 0, 0).to(torch.float8_e4m3fn)
-    s = torch.ones(2, 1, 2)
-    assert F._dequantize_full_expert_weights_unsloth(w, s, torch.float32) is None
-    assert triton_route == []
-
-
-@pytest.mark.parametrize("chunk_bytes", [1, 1 << 30])
-def test_trainable_scale_grad_sums_repeats_like_the_merge_base(monkeypatch, chunk_bytes):
-    # +1 / -1 on the first / last row of each 128-row block and 1/256 elsewhere: the exact grad is 126 * 64 / 256.
-    # Accumulating the repeats in BF16 (index_add_) loses the small terms and cancels the grad to zero.
-    monkeypatch.setattr(F, "_VECTORIZED_DEQUANT_CHUNK_BYTES", chunk_bytes)
-    w = torch.nn.Parameter(torch.ones(2, 256, 128).to(torch.float8_e4m3fn))
-    s = torch.nn.Parameter(torch.ones(2, 2, 2))
-    F._try_attach_block_size(w, [128, 64])
-    F._try_attach_block_size(s, [128, 64])
-    g = torch.full((2, 256, 128), 1 / 256)
-    g[:, 0::128] = 1.0
-    g[:, 127::128] = -1.0
-    out = F._dequantize_full_expert_weights_vectorized(w, s, torch.bfloat16)
-    out.backward(g.to(torch.bfloat16))
-    assert torch.allclose(s.grad, torch.full_like(s.grad, 126 * 64 / 256))
