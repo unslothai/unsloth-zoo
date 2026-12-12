@@ -3388,7 +3388,31 @@ def test_a_qwen4_draft_trees_ple_norms_take_one_kernel_each_bit_for_bit(monkeypa
     assert [v for k, v in inference._QWEN4_PREFILL_VERDICTS.items() if k[0] == "group norm"] == [True]
 
 
-def test_load_warms_a_qwen4_drafters_tree_widths_but_not_sized_trees(qwen4, monkeypatch):
+@pytest.mark.parametrize("held", [True, False])
+def test_a_sized_qwen4_tree_narrowed_inside_its_verify_verifies_as_the_narrower_tree(qwen4, monkeypatch, held):
+    from mlx_vlm.models.cache import make_prompt_cache
+    from unsloth_zoo.mlx import inference
+    (model, ids), lm = qwen4, qwen4[0].language_model
+    cache = make_prompt_cache(lm)
+    lm(mx.array([ids[0][:30]]), cache = cache)
+    with _tree_mode(model, monkeypatch, held = held):
+        for width in (3, 5, 8):   # as load settles each width a sized tree narrows to
+            _qwen4_trees_settled(model, ids[1], width)
+        (block, _), tokens, asked = _tree_block(QWEN4_TREES[8]), ids[1][:8], []
+        for rows, path in ((5, [0, 3, 4]), (3, [0, 1, 2])):
+            run, chain = _clone(cache), _clone(cache)
+            with inference.tree_verify(block, lambda: asked.append(rows) or rows), inference.layer_taps(lm, [0, 1]) as taps:
+                _, _, transaction, logits = inference._verify_with_lazy_replay(lm, mx.array([tokens]), run, lambda x: x)
+            with inference.layer_taps(lm, [0, 1]) as direct:
+                narrow, narrowed = _qwen4_verified(lm, chain, tokens[:rows], block.first(rows))
+            assert asked[-1] == rows and _bits(logits[0], narrow), rows
+            assert all(_bits(tap, kept) for tap, kept in zip(taps, direct, strict = True)), rows
+            inference.tree_commit(transaction, run, path)
+            inference.tree_commit(narrowed, chain, path)
+            assert _qwen4_held_alike(run, chain, 0.0), rows
+
+
+def test_load_warms_a_qwen4_drafters_sized_tree_widths(qwen4, monkeypatch):
     from unsloth_zoo.mlx import inference, speculative as S
     model = qwen4[0]
     monkeypatch.setattr(inference, "_VERIFY_GDN_VERDICTS", {})
@@ -3396,11 +3420,12 @@ def test_load_warms_a_qwen4_drafters_tree_widths_but_not_sized_trees(qwen4, monk
     _tree_mode(model, monkeypatch, held = False)
     drafter = _tree_drafter(model)
     drafter._tree = lambda anchor, context, cache, width, scan = None: _crafted_tree(drafter, anchor, list(range(2, 9)), width, context, cache)
-    S.warm_speculative_rounds(model)
-    assert drafter.sized_trees and drafter.tree_budget is None
-    drafter, drafter._tree = monkeypatch.setattr(inference, "predraft_attention", lambda model: 0) or _tree_drafter(model), drafter._tree
-    S.warm_speculative_rounds(model)
-    assert drafter.tree_widths == (8,) and list(drafter.tree_budget.tree_work) == [8] and list(drafter.tree_budget.chain_work) == list(range(2, 9))
+    for predrafts in (True, False):
+        if not predrafts:
+            drafter, drafter._tree = monkeypatch.setattr(inference, "predraft_attention", lambda model: 0) or _tree_drafter(model), drafter._tree
+        S.warm_speculative_rounds(model)
+        budget = drafter.tree_budget
+        assert drafter.sized_trees and isinstance(budget, S.SizedTreeBudget) and list(budget.prior_work) == list(range(3, 9)), predrafts
 
 
 def test_qwen4_tree_rounds_keep_the_reply_and_each_committed_paths_history(qwen4, monkeypatch):

@@ -3896,7 +3896,8 @@ def _build_pinned(wrapper, model, target, lazy, quantize, kwargs):
                 drafter.tree_widths = tuple(range(_MIN_SIZED_TREE, drafter.trained_depth + 2))
         elif (drafter.fast_verify and isinstance(drafter._draft, _SparseDrafter) and fast_verify_covers(target)
                 and type(language).__call__ is _language_call("qwen4_exp")):
-            drafter.tree_widths = (drafter.trained_depth + 1,)
+            drafter.sized_trees = True
+            drafter.tree_widths = tuple(range(_MIN_SIZED_TREE, drafter.trained_depth + 2))
         if (isinstance(drafter._draft, _MarkovTreeDrafter) and fast_verify_covers(target)
                 and not any(hasattr(module, "switch_mlp") for _, module in target.named_modules())):
             # The block's width verifies at the chain's cost; wider trees cross the next row tile and cost more than they gain.
@@ -4066,8 +4067,7 @@ def warm_speculative_rounds(model) -> None:
         return
     drafter.tree_budget = drafter.copy_work = drafter.deepened_work = None
     engine = SpeculativeEngine(model, DraftController(max_depth = drafter.max_depth), drafter)
-    # The invariant forward verifies every drafted row, so it serves no tree its lattice sizes.
-    if not (engine._exact or drafter.tree_widths and not drafter.sized_trees):
+    if not (engine._exact or drafter.tree_widths):
         return
     from mlx_vlm.models.cache import make_prompt_cache
 
