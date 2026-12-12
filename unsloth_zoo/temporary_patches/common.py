@@ -124,16 +124,36 @@ pass
 
 
 _COMBO_DYNAMIC_REDUCTION = "Dynamic shape on reduction dimension is not supported"
+def _has_dynamic_reduction(nodes):
+    """True if a member reduces over a symbolic size (or its sizes can't be read)."""
+    for node in nodes:
+        try:
+            if not node.is_reduction(): continue
+            if getattr(node.group[1][-1], "free_symbols", None): return True
+        except Exception:
+            return True
+    return False
+pass
+
+
 def _wrap_speedup_by_combo_kernel(original):
     """Skip a combo-kernel group instead of failing the compile: under determinism (the benchmark is banned), and on
-    torch 2.10 - 2.13 when a member is a persistent reduction over a dynamic size (benchmark codegen raises)."""
+    torch 2.10 - 2.13 when a member is a persistent reduction over a dynamic size (combo codegen raises). With the
+    benchmark on, that raise is caught here; with it off (ROCm) the group would only fail at final codegen, so any
+    reduction over a dynamic size is kept out of a group up front."""
     import torch._inductor.config as inductor_config
     from torch._inductor.virtualized import V
+    dynamic_reduction_raises = (2, 10) <= _torch_major_minor() < (2, 14)
 
     @functools.wraps(original)
     def speedup_by_combo_kernel(self, *args, **kwargs):
-        if getattr(inductor_config, "deterministic", False) and getattr(inductor_config, "benchmark_combo_kernel", False):
+        benchmark = getattr(inductor_config, "benchmark_combo_kernel", False)
+        if getattr(inductor_config, "deterministic", False) and benchmark:
             return False
+        if dynamic_reduction_raises and not benchmark:
+            nodes = args[0] if args else kwargs.get("nodes", ())
+            if _has_dynamic_reduction(nodes):
+                return False
         try:
             graph = V.graph
             saved = (graph.removed_buffers, graph.inplaced_to_remove)
@@ -388,8 +408,7 @@ def get_torch_compile_options(
         # No cuda.* knobs: CUTLASS only (never selected), and deprecated cutlass.* aliases that warn on 2.16.
         # cuda.use_fast_math is left off: it causes incompatible gradient sizes on 2.6 and TypeError: bad operand type for unary -: 'SymbolicCallArg'.
         "combo_kernels"                       : combo_kernels,
-        # ROCm: benchmarking each combo group added ~70 s (20%) to a 7900 XTX full finetune's cold first step,
-        # with no steady-step gain; groups are then always combined. CUDA keeps the benchmark.
+        # ROCm: benchmarking each combo group slows the cold compile with no steady-step gain; groups are then always combined.
         "benchmark_combo_kernel"              : getattr(torch.version, "hip", None) is None,
         "combo_kernel_foreach_dynamic_shapes" : True,
     }

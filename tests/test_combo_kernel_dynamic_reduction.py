@@ -100,3 +100,32 @@ def test_graph_state_restored_after_skip():
         assert _wrap_speedup_by_combo_kernel(original)(object(), ["a", "b"]) is False
     assert graph.removed_buffers is saved[0] and graph.removed_buffers == {"buf1"}
     assert graph.inplaced_to_remove is saved[1] and graph.inplaced_to_remove == {"buf2"}
+
+
+class _Node:
+    def __init__(self, rnumel, reduction = True):
+        self.group = ("cuda", (8, rnumel))
+        self._reduction = reduction
+
+    def is_reduction(self):
+        return self._reduction
+
+
+@_needs_options
+def test_dynamic_reduction_kept_out_of_group_without_benchmark(monkeypatch):
+    # benchmark_combo_kernel off (ROCm): the raise would hit final codegen, past the wrapper, so skip up front.
+    import sympy
+    import torch._inductor.config as config
+    from unsloth_zoo.temporary_patches import common
+    monkeypatch.setattr(common, "_torch_major_minor", lambda: (2, 13))
+    wrapped, calls = _wrapped(None)
+    s = sympy.Symbol("s27", positive = True, integer = True)
+    with config.patch({"deterministic": False, "benchmark_combo_kernel": False}):
+        assert wrapped(object(), [_Node(sympy.Integer(64)), _Node(s + 1)]) is False
+        assert wrapped(object(), [_Node(sympy.Integer(64)), _Node(s, reduction = False)]) is True
+        assert wrapped(object(), [_Node(sympy.Integer(64)), _Node(sympy.Integer(16))]) is True
+    assert len(calls) == 2
+    monkeypatch.setattr(common, "_torch_major_minor", lambda: (2, 14))
+    wrapped, calls = _wrapped(None)
+    with config.patch({"deterministic": False, "benchmark_combo_kernel": False}):
+        assert wrapped(object(), [_Node(sympy.Integer(64)), _Node(s + 1)]) is True
