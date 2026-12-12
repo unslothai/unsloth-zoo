@@ -165,6 +165,40 @@ def test_triton_sampler_bf16_rows_keep_k_in_vocab_order():
     assert torch.equal(rr._truncated_support_mask(logits, 0, 0.9, 0.0, True).sum(-1), pt)
 
 
+def _triton_top_k_reference(logits, top_k):
+    # The kept set by a stable descending sort over the whole row (the vocabulary-order tie rule).
+    finite = torch.isfinite(logits)
+    row_min = logits.masked_fill(~finite, float("inf")).amin(dim = -1, keepdim = True)
+    uniform = (logits.amax(dim = -1, keepdim = True) == row_min) & finite.any(dim = -1, keepdim = True)
+    sorted_logits, order = torch.sort(logits, dim = -1, descending = True, stable = True)
+    dropped = torch.zeros_like(logits, dtype = torch.bool).scatter(-1, order[:, top_k:], True)
+    kth = sorted_logits[:, top_k - 1 : top_k]
+    more_than_k = finite.sum(dim = -1, keepdim = True) > top_k
+    dropped = dropped | (more_than_k & (kth == row_min) & (logits <= kth))
+    return torch.isfinite(logits.masked_fill(dropped & ~uniform, float("-inf")))
+
+
+@pytest.mark.parametrize("top_k", [1, 7, 64])
+def test_triton_sampler_top_k_ties_match_stable_sort_without_sorting(top_k, monkeypatch):
+    g = torch.Generator().manual_seed(1)
+    logits = ((torch.randn(16, 3001, generator = g) * 2).round() / 2)
+    logits[0] = 1.0
+    logits[1] = 0.0; logits[1, :3] = 3.0
+    logits[2, 50:] = float("-inf")
+    logits[3, 9] = float("nan")
+    logits[4, ::3] = float("-inf"); logits[4, 5] = float("inf")
+    logits[5] = -0.0; logits[5, ::2] = 0.0; logits[5, :4] = 1.0
+    logits[6] = -1.0; logits[6, :4] = 0.0
+    want = _triton_top_k_reference(logits, top_k)
+
+    def no_sort(*args, **kwargs):
+        raise AssertionError("top-k replay sorted the whole vocabulary")
+    # Only the top-p cutoff needs a sort: Triton top-k replay reads the k largest values and counts the ties.
+    monkeypatch.setattr(torch, "sort", no_sort)
+    got = rr._truncated_support_mask_impl(logits, top_k, 1.0, 0.0, True)
+    assert torch.equal(got, want)
+
+
 def test_chunked_helpers_take_the_triton_flag():
     logits = torch.full((1, 2, 64), -10.0)
     logits[..., :4] = 3.0
