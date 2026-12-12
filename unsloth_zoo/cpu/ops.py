@@ -1037,8 +1037,7 @@ def _packed_spans(lengths, multiple = None):
 
 
 def _packed_qkv_views(tensors, ranges):
-    # A separate slice backward per document zeroes an entire packed row each time.
-    # Rounded spans can overlap. Split disjoint spans together, leaving gaps unused.
+    # Per-span slices each zero a whole packed row in backward; split disjoint (rounded spans may overlap) ones together.
     if len(ranges) <= 2 or not torch.is_grad_enabled():
         return [tuple(x[:, :, start:stop] for x in tensors) for start, stop in ranges]
     groups = []
