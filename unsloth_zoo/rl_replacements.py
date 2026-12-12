@@ -77,14 +77,21 @@ def _truncated_support_mask_impl(
             more_than_k = finite.sum(dim = -1, keepdim = True, dtype = torch.int32) > top_k
             slots = slots.masked_fill(more_than_k & (kth == row_min), 0)
             tied = logits == kth
-            rank = tied.cumsum(dim = -1, dtype = torch.int32)
+            rank = tied.to(torch.int32).cumsum_(dim = -1)
             # In descending order NaNs come first. A NaN cutoff leaves no finite tokens.
-            dropped = (logits < kth) | kth.isnan() | (tied & (rank > slots))
-            del values, kth, tied, rank
+            tied.logical_and_(rank > slots)
+            del rank
+            dropped = (logits < kth) | kth.isnan() | tied
+            del values, kth, tied
+            # No nucleus pass needs the filtered scores. Reuse the private finite mask.
+            if top_p == 1.0:
+                return finite.masked_fill_(dropped & ~uniform, False)
             logits = logits.masked_fill(dropped & ~uniform, float("-inf"))
             del dropped
         else:
             kth = torch.topk(logits, top_k, dim = -1).values[:, -1:]
+            if top_p == 1.0:
+                return torch.isfinite(logits).masked_fill_(logits < kth, False)
             logits = logits.masked_fill(logits < kth, float("-inf"))
     if triton_sampler:
         del finite, row_min
@@ -127,9 +134,9 @@ def _truncated_support_keep(chunk_logits, chunk_index, top_k, top_p, min_p, trit
         detached = detached.index_fill(-1, excluded_ids.to(detached.device), float("-inf"))
     keep = _truncated_support_mask(detached, top_k, top_p, min_p, triton_sampler)
     selected_kept = torch.gather(keep, dim = -1, index = index)
-    smallest_kept = detached.masked_fill(~keep, float("inf")).amin(dim = -1, keepdim = True)
+    # Kept entries are finite. min returns the first tied id, or zero on an empty row.
+    smallest_kept, boundary = detached.masked_fill(~keep, float("inf")).min(dim = -1, keepdim = True)
     tied = (~selected_kept) & (selected_logits == smallest_kept)
-    boundary = (keep & (detached == smallest_kept)).to(torch.int32).argmax(dim = -1, keepdim = True)
     keep = keep.scatter(-1, boundary, torch.gather(keep, dim = -1, index = boundary) & ~tied)
     return keep.scatter(-1, index, torch.ones_like(selected_kept))
 pass
@@ -818,7 +825,11 @@ def _kept_set_chunk_forward(z, chunk_index, support):
     # Target excluded from the normaliser (softmax collapse), as _truncated_support_logps.
     others = (z - selected).masked_fill_(~keep, float("-inf"))
     others.scatter_(-1, index, torch.finfo(others.dtype).min)
-    lse_others = torch.logsumexp(others, dim = -1)
+    # Private FP32 scratch. Follow logsumexp's max shift, including infinite maxima,
+    # without a second vocabulary-sized buffer. Keep z intact for sparse replay.
+    maximum = others.amax(dim = -1)
+    maximum.masked_fill_(maximum.abs() == math.inf, 0.0)
+    lse_others = others.sub_(maximum[:, None]).exp_().sum(-1).log_().add_(maximum)
     del others
     logp = -torch.nn.functional.softplus(lse_others)
     # log sum_{kept} exp(z) = z_t + softplus(lse_others): p_j = exp(z_j - lse) on the kept set.
@@ -1142,8 +1153,8 @@ def grpo_kept_set_logprobs(
                     logits = _kept_set_logits(flat_hidden_states[a:b], lm_head, lm_head_bias, fp32_out)
                     z = _kept_set_transform(logits, *transforms)
                     del logits
-                    logp, _, _ = _kept_set_chunk_forward(z, flat_index[a:b].to(lm_head.device), support)
-                    del z
+                    logp, _, keep = _kept_set_chunk_forward(z, flat_index[a:b].to(lm_head.device), support)
+                    del z, keep
                     out.append(logp.to(hidden_states.device))
             logps = torch.cat(out)
     return logps.reshape(hidden_states.shape[0], hidden_states.shape[1])
