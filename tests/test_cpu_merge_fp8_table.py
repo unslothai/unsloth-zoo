@@ -189,7 +189,6 @@ def test_auto_dtype_load_reads_the_compute_dtype(tmp_path, monkeypatch):
 @pytest.mark.parametrize("scale_dtype", [torch.bfloat16, torch.float32], ids = ["bf16_scale", "fp32_scale"])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids = ["bf16", "fp32"])
 def test_streamed_merge_decodes_a_large_fp8_table_in_blocks(tmp_path, monkeypatch, dtype, scale_dtype):
-    """A table above the writer's cast run is decoded and written run by run (ragged last run), never whole."""
     from unsloth_zoo.cpu import loader
     monkeypatch.setenv("UNSLOTH_CPU_STREAM_MERGE", "1")
     monkeypatch.setattr(loader, "_WRITE_CAST_ELEMENTS", 100)

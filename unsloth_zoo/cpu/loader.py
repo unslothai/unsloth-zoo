@@ -2353,9 +2353,6 @@ _TABLE_DECODE_THREADS = 16
 
 
 class _ScaledTableSource:
-    """A scaled fp8 table's merged weight. Called, it decodes the whole table; `write_blocks` decodes and writes it
-    in bounded runs instead, so a large table (Qwen4's FP8 n-gram embedding) never holds a full 16 / 32-bit copy."""
-
     def __init__(self, weight, scale):
         self.weight, self.scale = weight, scale
 
@@ -2368,15 +2365,13 @@ class _ScaledTableSource:
                 or scale.dtype not in (torch.float32, torch.bfloat16, torch.float16)):
             return False
         flat, scale = weight.view(-1), scale.reshape(())
-        # Two reused buffers: a fresh block per run page faults every time. A few threads per run: on many-core hosts
-        # a full thread pool woken between file writes made the blocked decode slower than the whole-table one.
+        # Reused buffers (fresh blocks per run page-fault) and capped threads (a full pool woken between writes was slower).
         decoded = torch.empty(_WRITE_CAST_ELEMENTS, dtype = scale.dtype)
         cast = decoded if dtype == scale.dtype else torch.empty(_WRITE_CAST_ELEMENTS, dtype = dtype)
         threads = torch.get_num_threads()
         torch.set_num_threads(min(threads, _TABLE_DECODE_THREADS))
         try:
             for start in range(0, flat.numel(), _WRITE_CAST_ELEMENTS):
-                # Same per-element math as _dequantized_fp8_table + the writer's cast: scale precision, then dtype.
                 codes = flat[start:start + _WRITE_CAST_ELEMENTS]
                 block = decoded[:codes.numel()].copy_(codes).mul_(scale)
                 if cast is not decoded:
