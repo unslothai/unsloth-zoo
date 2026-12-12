@@ -168,8 +168,7 @@ def _gather_bucket(dist, bucket, out):
         chunk = padded[dim]
         # Copies into a preallocated result, not torch.cat: autocast would retype cat's inputs.
         full = torch.empty(t.shape, dtype = t.dtype, device = device)
-        # Split the destination axis into (rank, chunk). The receive rows
-        # are strided by the full bucket width, including alignment holes.
+        # Receive rows are strided by the bucket width (alignment holes included), so view, never reshape.
         whole, tail = divmod(n, chunk)
         tiles = recv[:, offset:offset + nbytes].view(t.dtype).view(world, *padded)
         if whole:

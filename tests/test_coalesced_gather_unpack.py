@@ -42,8 +42,6 @@ class _Shard:
 
 
 class _Dist:
-    """all_gather_into_tensor: rank r's send buffers were recorded in a first pass."""
-
     def __init__(self, sends):
         self.sends = sends
 
@@ -104,7 +102,6 @@ def test_unpack_bitwise(world):
     for k, (shape, dim) in enumerate(shapes):
         dt = dtypes[k % len(dtypes)]
         fulls.append((_make(shape, dt, g), dim))
-    # A transposed (non-contiguous) source shard.
     fulls.append((_make((6, 5), torch.float32, g).t(), 0))
     for out in _gather(fulls, world):
         for o, (f, _) in zip(out, fulls):
