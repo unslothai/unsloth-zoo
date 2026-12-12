@@ -724,8 +724,6 @@ def _args_checkpointing_off(training_args):
 
 
 def _trl_flattens_batch(model, training_args):
-    """Whether TRL's collator concatenates the micro-batch into one row: padding_free, or BFD packing, which
-    TRL >= 1.19 flattens only for models with recurrent / convolutional layer_types."""
     if getattr(training_args, "padding_free", False):
         return True
     if not getattr(training_args, "packing", False) or _packing_strategy(training_args) not in _PADDING_FREE_STRATEGIES:
@@ -771,8 +769,7 @@ def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
         str(_name(getattr(training_args, "loss_type", None) or "nll")) == "nll" and any(
         candidate is not None and vars(candidate).get("_unsloth_cpu_chunked_ce", False) and chunked_ce_head_ready(candidate)
         for candidate in (model, getattr(model, "base_model", None), getattr(getattr(model, "base_model", None), "model", None)))
-    # TRL's padding-free collator concatenates the micro-batch into one row: eager / math-path attention scores then
-    # grow with (batch x length) squared, not batch x length squared.
+    # Flattened into one row, eager / math-path scores scale with (batch x length)^2, not batch x length^2.
     if _trl_flattens_batch(model, training_args):
         batch, length = 1, batch * length
     multiple = getattr(training_args, "pad_to_multiple_of", None)

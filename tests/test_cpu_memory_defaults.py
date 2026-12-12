@@ -224,8 +224,6 @@ def test_auto_gradient_checkpointing_counts_sdpa_dropout_scores(monkeypatch, dro
     ({"packing": True, "packing_strategy": "wrapped"}, "0.25.1", True),
 ])
 def test_auto_gradient_checkpointing_budgets_the_flattened_padding_free_row(monkeypatch, flags, trl_version, expect_off):
-    """Padding-free collators (BFD packing before TRL 1.19) concatenate batch 2 x 1024 into one 2048 row: 2 layers
-    of eager scores then take ~537 MB, not ~268 MB, so 1 GB free (a ~510 MB budget) must keep checkpointing."""
     import importlib.metadata
     from unsloth_zoo.cpu import trainer
     real_version = importlib.metadata.version
@@ -243,7 +241,6 @@ def test_auto_gradient_checkpointing_budgets_the_flattened_padding_free_row(monk
 
 
 def test_trl_flattens_bfd_packing_for_recurrent_layer_types_only(monkeypatch):
-    """TRL >= 1.19 flattens BFD-packed batches only when the model has non-attention layer_types."""
     import importlib.metadata
     import types
     from unsloth_zoo.cpu import trainer
@@ -255,7 +252,6 @@ def test_trl_flattens_bfd_packing_for_recurrent_layer_types_only(monkeypatch):
 
 
 def test_auto_gradient_checkpointing_rounds_up_to_pad_to_multiple_of(monkeypatch):
-    """Rows padded up to pad_to_multiple_of are budgeted at the padded length."""
     from unsloth_zoo.cpu import trainer
     seen = []
     real = trainer._activation_bytes_without_checkpointing
