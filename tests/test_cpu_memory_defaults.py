@@ -214,16 +214,22 @@ def test_auto_gradient_checkpointing_counts_sdpa_dropout_scores(monkeypatch, dro
     assert args.gradient_checkpointing is (not expect_off)
 
 
-@pytest.mark.parametrize("flags, expect_off", [
-    ({}, True),
-    ({"padding_free": True}, False),
-    ({"packing": True, "packing_strategy": "bfd"}, False),
-    ({"packing": True, "packing_strategy": "wrapped"}, True),
+@pytest.mark.parametrize("flags, trl_version, expect_off", [
+    ({}, "0.25.1", True),
+    ({"padding_free": True}, "0.25.1", False),
+    ({"padding_free": True}, "1.20.0", False),
+    ({"packing": True, "packing_strategy": "bfd"}, "0.25.1", False),
+    ({"packing": True, "packing_strategy": "bfd_split"}, "1.0.0", False),
+    ({"packing": True, "packing_strategy": "bfd"}, "1.20.0", True),
+    ({"packing": True, "packing_strategy": "wrapped"}, "0.25.1", True),
 ])
-def test_auto_gradient_checkpointing_budgets_the_flattened_padding_free_row(monkeypatch, flags, expect_off):
-    """Padding-free collators (packing_strategy = "bfd" implies one) concatenate batch 2 x 1024 into one 2048 row:
-    2 layers of eager scores then take ~537 MB, not ~268 MB, so 1 GB free (a ~510 MB budget) must keep checkpointing."""
+def test_auto_gradient_checkpointing_budgets_the_flattened_padding_free_row(monkeypatch, flags, trl_version, expect_off):
+    """Padding-free collators (BFD packing before TRL 1.19) concatenate batch 2 x 1024 into one 2048 row: 2 layers
+    of eager scores then take ~537 MB, not ~268 MB, so 1 GB free (a ~510 MB budget) must keep checkpointing."""
+    import importlib.metadata
     from unsloth_zoo.cpu import trainer
+    real_version = importlib.metadata.version
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: trl_version if name == "trl" else real_version(name))
     monkeypatch.setattr(trainer, "available_ram", lambda: 1 << 30)
     monkeypatch.setenv("UNSLOTH_CPU_PARTIAL_GC", "0")
     monkeypatch.delenv("UNSLOTH_CPU_AUTO_GC", raising = False)
@@ -234,6 +240,18 @@ def test_auto_gradient_checkpointing_budgets_the_flattened_padding_free_row(monk
         setattr(args, key, value)
     assert bool(trainer._auto_cpu_gradient_checkpointing(model, args)) is expect_off
     assert args.gradient_checkpointing is (not expect_off)
+
+
+def test_trl_flattens_bfd_packing_for_recurrent_layer_types_only(monkeypatch):
+    """TRL >= 1.19 flattens BFD-packed batches only when the model has non-attention layer_types."""
+    import importlib.metadata
+    import types
+    from unsloth_zoo.cpu import trainer
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "1.20.0")
+    args = types.SimpleNamespace(packing = True, packing_strategy = "bfd_split")
+    hybrid = types.SimpleNamespace(config = types.SimpleNamespace(layer_types = ["linear_attention", "full_attention"]))
+    plain = types.SimpleNamespace(config = types.SimpleNamespace(layer_types = ["sliding_attention", "full_attention"]))
+    assert trainer._trl_flattens_batch(hybrid, args) and not trainer._trl_flattens_batch(plain, args)
 
 
 def test_auto_gradient_checkpointing_rounds_up_to_pad_to_multiple_of(monkeypatch):
@@ -252,7 +270,13 @@ def test_auto_gradient_checkpointing_rounds_up_to_pad_to_multiple_of(monkeypatch
     args = _GcArgs(length = 1000, batch = 3)
     args.padding_free, args.pad_to_multiple_of = True, 64
     trainer._auto_cpu_gradient_checkpointing(_config_llama("sdpa"), args)
-    assert seen == [(3, 1024), (1, 3008)]
+    args = _GcArgs(length = 1000, batch = 3)
+    args.pad_to_multiple_of = "auto"
+    trainer._auto_cpu_gradient_checkpointing(_config_llama("sdpa"), args)
+    args = _GcArgs(length = 1000, batch = 3)
+    args.pad_to_multiple_of = "auto"
+    trainer._auto_cpu_gradient_checkpointing(_config_llama("eager"), args)
+    assert seen == [(3, 1024), (1, 3008), (3, 1024), (3, 1000)]
 
 
 def test_available_ram_honours_a_cgroup_v1_container_limit(monkeypatch, tmp_path):
