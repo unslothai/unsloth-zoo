@@ -715,6 +715,8 @@ def test_dequantized_fp8_table_full_save_writes_scaled_rows(tmp_path, dequantize
         assert sorted(sd) == stored
         return
     assert sorted(sd) == ["tbl.weight"] and torch.equal(sd["tbl.weight"], want)
+    # That checkpoint loads back as a no-op (Trainer resume); the stored shards keep serving lookups.
+    assert not model.load_state_dict({"tbl.weight": want.clone()}, strict=True).unexpected_keys
     # A state dict collected before the save (Trainer / FSDP) gets the decoded rows instead of the shards.
     supplied = model.state_dict()
     assert fts._prepare_full_table_save(model, (), {"state_dict": supplied})

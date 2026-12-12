@@ -195,6 +195,25 @@ def test_frozen_embedding_module(table_file):
     store.close()
 
 
+def test_full_save_reloads_through_load_state_dict(table_file):
+    """A full save writes the GGUF table decoded; loading that checkpoint back is a no-op, another table is refused."""
+    import warnings
+    path, rows, _ = table_file
+    store = FrozenTableStore.from_gguf(str(path), f"tbl_{int(T.Q4_K)}.weight", mode = "disk")
+    emb = UnslothFrozenTableEmbedding(rows, COLS, dtype = torch.float32, table_name = "engram")
+    emb.bind(store)
+    with fts.full_table_export():
+        saved = {k: v.clone() for k, v in emb.state_dict().items()}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        assert not emb.load_state_dict(saved, strict = True).unexpected_keys
+    other = {"weight": saved["weight"].clone()}
+    other["weight"][-1] += 1
+    with pytest.warns(UserWarning, match = "bind_frozen_tables"), pytest.raises(RuntimeError, match = "weight"):
+        emb.load_state_dict(other, strict = True)
+    store.close()
+
+
 def test_decode_shape_checks():
     decode = make_gguf_decode("IQ4_NL", COLS)
     assert decode({"weight": torch.zeros((0, 144), dtype = torch.uint8)}).shape == (0, COLS)
