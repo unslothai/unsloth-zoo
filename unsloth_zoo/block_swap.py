@@ -1193,8 +1193,7 @@ class _Block:
         buf, owner = mod.read_bytes(self.disk_store, self.disk["base"], c.nbytes if c is not None else self.nbytes())
         if c is not None:
             buf = _codec().decode_region_cpu(c, buf)
-            # The decoder allocated independent CPU storage. Retire the encoded
-            # read before allocating the per-parameter copies below.
+            # The decoder allocated independent CPU storage, so the encoded read can be released before the copies.
             owner = None
         out = []
         for shape, dt, _, off in self.sig:

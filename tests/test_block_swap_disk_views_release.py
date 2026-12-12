@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""disk_views of an encoded disk block: the encoded read is released once decoded, before the per-weight copies, and
-the weights read back are byte-identical (raw and encoded blocks, spill file and buffered file, aligned and unaligned
-bases)."""
-
 import importlib.util
 import os
 import sys
@@ -97,8 +93,6 @@ def _buffered(tmp_path, payload, offset):
 
 
 class _OwnersAtCopy(TorchDispatchMode):
-    """Counts the disk reads still alive at each per-weight copy."""
-
     def __init__(self, owners):
         super().__init__()
         self.owners, self.live = owners, []
