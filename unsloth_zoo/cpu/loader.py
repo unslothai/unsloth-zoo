@@ -163,12 +163,9 @@ def _multi_process():
         return False
 
 
-def _fp32_master_fit(model_name, token, revision, trust_remote_code, resize_vocab = None, /, **kwargs):
-    """(bytes, free RAM, fits) for float32 full finetuning: weights, grads and AdamW states take at most half of the
-    free RAM; activations are sized separately (gradient checkpointing auto-off). ``kwargs`` are the model load's: an
-    explicit config object decides, else the checkpoint's config with the load's overrides (as AutoModel reads it,
-    ``vocab_size`` included). ``resize_vocab`` is a pending resize, counted when larger. Positional-only, so no load
-    kwarg can collide with them. None when the parameter count or the free RAM is unknown."""
+def _loaded_parameter_count(model_name, token, revision, trust_remote_code, resize_vocab = None, /, **kwargs):
+    """Dense parameter count of the model the load builds: an explicit config object decides, else the checkpoint's
+    config with the load's overrides (``vocab_size`` included); a pending ``resize_vocab`` counts when larger."""
     try:
         from transformers import AutoConfig, PretrainedConfig
         config = kwargs.pop("config", None)
@@ -183,7 +180,16 @@ def _fp32_master_fit(model_name, token, revision, trust_remote_code, resize_voca
         loaded = getattr(getattr(config, "get_text_config", lambda: config)(), "vocab_size", None)
         if isinstance(loaded, int) and not isinstance(loaded, bool):
             vocab_size = max(loaded, resize_vocab)
-    count = _dense_parameter_count(config, vocab_size = vocab_size)
+    return _dense_parameter_count(config, vocab_size = vocab_size)
+
+
+def _fp32_master_fit(model_name, token, revision, trust_remote_code, resize_vocab = None, /, **kwargs):
+    """(bytes, free RAM, fits) for float32 full finetuning: weights, grads and AdamW states take at most half of the
+    free RAM; activations are sized separately (gradient checkpointing auto-off). ``kwargs`` are the model load's: an
+    explicit config object decides, else the checkpoint's config with the load's overrides (as AutoModel reads it,
+    ``vocab_size`` included). ``resize_vocab`` is a pending resize, counted when larger. Positional-only, so no load
+    kwarg can collide with them. None when the parameter count or the free RAM is unknown."""
+    count = _loaded_parameter_count(model_name, token, revision, trust_remote_code, resize_vocab, **kwargs)
     available = available_ram()
     if count is None or available is None:
         return None
@@ -407,19 +413,10 @@ def _fp32_frozen_storage_pays():
     return False
 
 
-def _fp32_model_fits(model_name, token, revision, trust_remote_code, **kwargs):
+def _fp32_model_fits(model_name, token, revision, trust_remote_code, resize_vocab = None, /, **kwargs):
     if _multi_process():
         return False
-    try:
-        from transformers import AutoConfig
-        config = kwargs.get("config")
-        if config is None:
-            config = AutoConfig.from_pretrained(model_name, token = token, revision = revision,
-                                                trust_remote_code = trust_remote_code,
-                                                **{k: v for k, v in kwargs.items() if k != "config"})
-    except Exception:
-        return False
-    count = _dense_parameter_count(config)
+    count = _loaded_parameter_count(model_name, token, revision, trust_remote_code, resize_vocab, **kwargs)
     available = available_ram()
     return count is not None and available is not None and 4 * count <= _FP32_FROZEN_RAM_SHARE * available
 
@@ -1307,8 +1304,10 @@ class FastCPUModel:
         if dtype == torch.bfloat16 and not cpu_bf16_supported():
             # Emulated bf16 matmuls ran a LoRA step ~40x slower than float32 (SmolLM2-135M, AVX2 EPYC 7B12). Full
             # finetuning stays bf16: float32 would double its weights and AdamW states.
-            if not full_finetuning and _fp32_model_fits(model_name, token, revision, trust_remote_code, **probe_kwargs,
-                                                        **({"config": kwargs["config"]} if "config" in kwargs else {})):
+            # Sized like the load: its config overrides and a pending vocabulary resize.
+            if not full_finetuning and _fp32_model_fits(
+                    model_name, token, revision, trust_remote_code, kwargs.get("resize_model_vocab"),
+                    **{k: v for k, v in kwargs.items() if k not in ("resize_model_vocab", "on_model_resolved")}):
                 dtype, requested_dtype = torch.float32, torch.bfloat16
                 _print("this CPU has no native bfloat16 (AMX / AVX512-BF16 / Arm BF16), so training computes in "
                        "float32 (emulated bfloat16 is many times slower); merged saves stay bfloat16. "
@@ -2252,7 +2251,7 @@ def _merged_copy(model, save_method):
             # Before .to(): it would cast the fp8 codes without their scale.
             _dequantize_fp8_tables(model)
             if save_method == "merged_16bit" and model.dtype == torch.float32:
-                model = model.to(torch.bfloat16 if cpu_bf16_supported() else torch.float16)
+                model = model.to(_merged_16bit_dtype(model))
         return model, False
     if getattr(getattr(model, "config", None), "quantization_config", None) is not None or any(
         type(m).__name__ == "Linear4bit" for m in model.modules()

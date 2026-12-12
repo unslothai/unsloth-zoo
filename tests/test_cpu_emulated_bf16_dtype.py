@@ -85,3 +85,30 @@ def test_merged_16bit_dtype_without_a_request(monkeypatch):
     module = torch.nn.Linear(1, 1)
     module._unsloth_cpu_requested_dtype = torch.bfloat16
     assert loader._merged_16bit_dtype(module) == torch.bfloat16
+
+
+def _load_emulated(monkeypatch, tmp_path, ram, **kwargs):
+    import transformers
+    from unsloth_zoo.cpu import loader
+    monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: False)
+    monkeypatch.setattr(loader, "available_ram", lambda: ram)
+    monkeypatch.setattr(loader, "_multi_process", lambda: False)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: _Tok())
+    _tiny_bf16_llama(tmp_path / "base")
+    return loader, *loader.FastCPUModel.from_pretrained(str(tmp_path / "base"), load_in_4bit = False,
+                                                        dtype = torch.bfloat16, **kwargs)
+
+
+@pytest.mark.parametrize("resize, expect_fp32", [(None, True), (4096, False)])
+def test_fit_check_counts_a_pending_vocab_resize(monkeypatch, tmp_path, resize, expect_fp32):
+    # 1 MiB free: the 64-token model fits a quarter of it in float32, the 4096-token resize does not.
+    _, model, _ = _load_emulated(monkeypatch, tmp_path, 1 << 20,
+                                 **({"resize_model_vocab": resize} if resize else {}))
+    assert model.model.norm.weight.dtype == (torch.float32 if expect_fp32 else torch.bfloat16)
+
+
+def test_merged_16bit_without_adapters_keeps_requested_bfloat16(monkeypatch, tmp_path):
+    loader, model, tok = _load_emulated(monkeypatch, tmp_path, 16 << 30)
+    assert model.model.norm.weight.dtype == torch.float32
+    merged, _ = loader._merged_copy(model, "merged_16bit")
+    assert merged.dtype == torch.bfloat16
