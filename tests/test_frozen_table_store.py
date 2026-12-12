@@ -1443,7 +1443,6 @@ def test_mmap_read_worker_start_failure_reads_inline_and_leaves_no_late_writer(t
 
 
 def test_mmap_serial_read_copies_one_tile_at_a_time(tmp_path, monkeypatch):
-    # One reader: each np.take stays inside a read tile, so its bounds-checked output buffer stays tile sized.
     store, plane, full = _disk_store(tmp_path, monkeypatch, 1)
     real_take, sizes = fts.np.take, []
 
