@@ -202,6 +202,25 @@ def test_fused_gate_up_floor_keeps_the_declared_column_block():
     w, s, ref = _case(2, 128, 192, block = (64, 128), tag = False)
     F._try_attach_block_size(w, list(BLOCK))
     F._try_attach_block_size(s, list(BLOCK))
-    assert F._expert_scale_block(w, s, 128, 192, 2, 2) == (64, 128)
+    assert F._expert_scale_block(w, s, 128, 192, 2, 2, gate_up_row_floor = True) == (64, 128)
     out = F._dequantize_full_expert_weights(w, s, torch.float32)
     assert torch.equal(out.double(), ref), int((out.double() != ref).sum())
+
+
+def test_a_half_stale_tag_is_discarded_whole():
+    # 127 x 128 on a 64 x 64 grid with a (96, 128) tag: rows fit two tiles but columns do not; keep the grid.
+    w, s, ref = _case(2, 127, 128, block = (64, 64), tag = False)
+    F._try_attach_block_size(w, [96, 128])
+    F._try_attach_block_size(s, [96, 128])
+    assert F._expert_scale_block(w, s, 127, 128, 2, 2, gate_up_row_floor = True) == (64, 64)
+    assert torch.equal(F._dequantize_full_expert_weights_vectorized(w, s, torch.float32).double(), ref)
+
+
+def test_gate_up_row_floor_stays_off_the_triton_route(triton_route):
+    # (2, 128, 96) gate_up, declared (128, 64), floored (2, 2) grid: vectorized (scales may train), not a 64 x 64 launch.
+    w, s, ref = _case(2, 128, 96, block = (64, 64), tag = False)
+    F._try_attach_block_size(w, [128, 64])
+    F._try_attach_block_size(s, [128, 64])
+    assert F._dequantize_full_expert_weights_unsloth(w, s, torch.float32) is None
+    assert triton_route == []
+    assert torch.equal(F._dequantize_full_expert_weights(w, s, torch.float32).double(), ref)
