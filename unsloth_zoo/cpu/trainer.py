@@ -82,14 +82,18 @@ def _packing_strategy(args):
     return str(_name(getattr(args, "packing_strategy", "bfd")) or "bfd").lower()
 
 
-def normalize_cpu_training_arguments(args):
-    args.use_cpu = True
+def _cpu_activation_offloading_off(args):
+    # TRL's offloader moves saved activations to host RAM through an accelerator stream, which a CPU run does not
+    # have, so the trainer fails before its first step. On CPU the activations are in host RAM already.
     if getattr(args, "activation_offloading", False):
-        # TRL's offloader moves saved activations to host RAM through an accelerator stream, which a CPU run does not
-        # have, so the trainer fails before its first step. On CPU the activations are in host RAM already.
         print("Unsloth (CPU): activation_offloading moves activations to host RAM, where they already are on CPU; "
               "turning it off.")
         args.activation_offloading = False
+
+
+def normalize_cpu_training_arguments(args):
+    args.use_cpu = True
+    _cpu_activation_offloading_off(args)
     if getattr(args, "fp16", False):
         # bf16 needs no loss scaling, so it wins whenever it is native; fp16 autocast (with a CPU
         # GradScaler, see _patch_cpu_fp16_accelerator) only where fp16 is native and bf16 is not.
@@ -936,6 +940,8 @@ def _patch_cpu_fp16_accelerator(trainer_cls):
 
     @functools.wraps(original)
     def create_accelerator_and_postprocess(self, *args, **kwargs):
+        # Also covers activation_offloading set on the config after it was built (read later in the trainer's init).
+        _cpu_activation_offloading_off(self.args)
         result = original(self, *args, **kwargs)
         accelerator = getattr(self, "accelerator", None)
         if (
@@ -1472,6 +1478,8 @@ def _patch_cpu_preference_trainers(trainer_cls):
 
     @functools.wraps(original)
     def create_accelerator_and_postprocess(self, *args, **kwargs):
+        # Also covers activation_offloading set on the config after it was built (read later in the trainer's init).
+        _cpu_activation_offloading_off(self.args)
         result = original(self, *args, **kwargs)
         _densify_packed_heads(self)
         _preserve_cpu_rollout_checkpointing(self)

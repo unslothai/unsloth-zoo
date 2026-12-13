@@ -335,28 +335,36 @@ def test_cpu_training_arguments_turn_off_packing_and_gpu_optimizers(dtype_policy
     assert (args.packing, args.eval_packing, args.padding_free) == (packing_supported,) * 3
 
 
-def test_activation_offloading_request_still_trains_on_cpu(monkeypatch, tmp_path):
+@pytest.mark.parametrize("set_after_config", [False, True])
+def test_activation_offloading_request_still_trains_on_cpu(monkeypatch, tmp_path, set_after_config):
     """TRL's activation offloader needs an accelerator stream, so SFTConfig(activation_offloading = True) made the CPU
-    trainer fail before its first step. Activations already live in host RAM there, so the flag is turned off."""
+    trainer fail before its first step. Activations already live in host RAM there, so the flag is turned off, also
+    when it is set on the config after it was built."""
     from datasets import Dataset
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoModelForCausalLM, AutoTokenizer, Trainer
     from trl import SFTConfig, SFTTrainer
-    from unsloth_zoo.cpu.trainer import _patch_post_init
+    from unsloth_zoo.cpu.trainer import _patch_cpu_fp16_accelerator, _patch_post_init
     if torch.cuda.is_available():
-        pytest.skip("the offloader only fails without an accelerator")
+        pytest.skip(reason = "the offloader only fails without an accelerator")
     name = "trl-internal-testing/tiny-Qwen3ForCausalLM"
     try:
         model = AutoModelForCausalLM.from_pretrained(name, dtype = torch.float32)
         tokenizer = AutoTokenizer.from_pretrained(name)
-    except Exception as error:  # offline without the tiny model cached
-        pytest.skip(f"{name} unavailable: {error}")
+    except Exception as error:
+        pytest.skip(reason = f"offline without {name} cached: {error}")
     monkeypatch.setattr(SFTConfig, "__post_init__", SFTConfig.__post_init__)
+    monkeypatch.setattr(Trainer, "create_accelerator_and_postprocess", Trainer.create_accelerator_and_postprocess)
     _patch_post_init(SFTConfig)
-    args = SFTConfig(output_dir = str(tmp_path), activation_offloading = True, per_device_train_batch_size = 2,
-                     max_steps = 1, report_to = "none", save_strategy = "no", optim = "sgd", learning_rate = 0.1)
+    _patch_cpu_fp16_accelerator(Trainer)
+    args = SFTConfig(output_dir = str(tmp_path), activation_offloading = not set_after_config,
+                     per_device_train_batch_size = 2, max_steps = 1, report_to = "none", save_strategy = "no",
+                     optim = "sgd", learning_rate = 0.1)
     assert args.activation_offloading is False and args.use_cpu
+    if set_after_config:
+        args.activation_offloading = True
     dataset = Dataset.from_dict({"text": [f"hello world number {i}" for i in range(4)]})
     trainer = SFTTrainer(model = model, args = args, train_dataset = dataset, processing_class = tokenizer)
+    assert trainer.args.activation_offloading is False
     trainer.train()
     assert trainer.state.global_step == 1
 
