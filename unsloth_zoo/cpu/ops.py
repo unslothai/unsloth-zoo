@@ -48,12 +48,12 @@ def _cpu_autocast_state():
         return torch.is_autocast_cpu_enabled(), torch.get_autocast_cpu_dtype()
 
 
-def _softmax_without_collapse(z, y, keep_logits = False):
+def _softmax_without_collapse(z, y, keep_logits = False, out = None):
     """Returns softmax(z) with target column zeroed, log p_t and shifted z_t, shifting z in place; sums other classes
     apart from exp(0)=1, else p_t rounds to 1 past a ~16.6 lead (softmax collapse, arXiv 2610.31642)."""
     z.sub_(z.amax(-1, keepdim = True))
     target = z.gather(-1, y)
-    p = torch.exp(z) if keep_logits else z.exp_()
+    p = torch.exp(z, out = out) if keep_logits else z.exp_()
     others = p.scatter_(-1, y, 0.0).sum(-1, keepdim = True)
     log_p_target = -F.softplus(torch.log(others) - target)
     p.div_(others + torch.exp(target))
@@ -484,6 +484,37 @@ def _transformed_logits(hidden, weight, bias, inv_t, softcap, logit_scale):
     return logits * inv_t, slope
 
 
+def _transformed_logits_into(hidden, weight, bias, inv_t, softcap, logit_scale, out, low = None):
+    """_transformed_logits into the reused fp32 buffer `out` (`low`: the head-dtype GEMM buffer), in place; bitwise
+    equal (a unit scale or temperature skips its multiply)."""
+    m = hidden.shape[0]
+    z = out[:m]
+    if low is not None:
+        torch.mm(hidden, weight.t(), out = low[:m])
+        z.copy_(low[:m])
+    else:
+        torch.mm(hidden, weight.t(), out = z)
+    if bias is not None:
+        z.add_(bias)
+    if logit_scale != 1.0:
+        z.mul_(logit_scale)
+    slope = logit_scale * inv_t
+    if softcap is not None:
+        capped = z.div_(softcap).tanh_()
+        slope = (1 - capped * capped) * slope
+        z.mul_(softcap)
+    if inv_t != 1.0:
+        z.mul_(inv_t)
+    return z, slope
+
+
+def _chunk_buffers(hidden, weight, rows):
+    """Reused [rows, V] fp32 logits buffer and, for a bf16 / fp16 head, the head-dtype GEMM output buffer."""
+    vocab = weight.shape[0]
+    low = torch.empty(rows, vocab, dtype = hidden.dtype) if hidden.dtype != torch.float32 else None
+    return torch.empty(rows, vocab, dtype = torch.float32), low
+
+
 class _ChunkedLogProbs(torch.autograd.Function):
     """One vocabulary pass per row chunk; d(log_prob)/d(hidden) is per row, so backward only rescales."""
 
@@ -497,15 +528,21 @@ class _ChunkedLogProbs(torch.autograd.Function):
         log_probs, entropy, sq, mean = new("log_probs"), new("entropy"), new("log_sum_sq_probs"), new("mean_logits")
         top1 = new("is_top1", torch.bool)
         rowdot = lambda x, y: torch.einsum("ij,ij->i", x, y)  # noqa: E731
+        # Reused chunk buffers: a fresh [rows, V] allocation per chunk costs page faults on every chunk.
+        z_buffer, low = _chunk_buffers(hidden, weight, min(rows, n))
+        p_buffer = torch.empty_like(z_buffer) if entropy is not None else None
+        bias32 = bias.float() if bias is not None else None
         for start in range(0, n, rows):
             end = min(start + rows, n)
             y = targets[start:end].unsqueeze(-1)
-            z, slope = _transformed_logits(hidden[start:end], weight, bias, inv_t, softcap, logit_scale)
+            z, slope = _transformed_logits_into(hidden[start:end], weight, bias32, inv_t, softcap, logit_scale,
+                                                z_buffer, low)
             if mean is not None:
                 mean[start:end] = z.mean(-1)
             if top1 is not None:
                 top1[start:end] = z.argmax(-1) == targets[start:end]
-            p, log_p, target = _softmax_without_collapse(z, y, keep_logits = entropy is not None)
+            p, log_p, target = _softmax_without_collapse(z, y, keep_logits = entropy is not None,
+                                                         out = p_buffer[:end - start] if p_buffer is not None else None)
             log_probs[start:end] = log_p.squeeze(-1)
             p_target = torch.exp(log_p).squeeze(-1)  # p's target column is zero
             if entropy is not None:
@@ -527,8 +564,11 @@ class _ChunkedLogProbs(torch.autograd.Function):
                 if exact:
                     with torch.autocast("cpu", enabled = False):
                         grad_lp[start:end] = p @ weight.float()
+                elif low is not None:
+                    low[:end - start].copy_(p)
+                    torch.mm(low[:end - start], weight, out = grad_lp[start:end])
                 else:
-                    grad_lp[start:end] = p.to(weight.dtype) @ weight
+                    torch.mm(p, weight, out = grad_lp[start:end])
         ctx.save_for_backward(hidden, weight, bias, targets, grad_lp)
         ctx.args = (inv_t, softcap, logit_scale, rows)
         result = (log_probs, entropy, sq, mean, top1)
@@ -601,6 +641,36 @@ def sft_scoring_rows(vocab):
     return max(_SFT_SCORING_MIN_ROWS, 16 * 1024 * 1024 // max(1, vocab))
 
 
+# Frozen-head log-prob chunks hold max(256 rows, 64M logits) (441 rows, 270 MB fp32 at a 152K vocabulary): every chunk
+# streams the whole [V, H] head through its GEMMs, so 110-row chunks read the head 10x per 1K rows and small GEMMs run
+# well under peak (bf16 AMX most of all), which made chunked scoring slower than full logits.
+_SCORE_MIN_ROWS = 256
+_SCORE_CHUNK_ELEMENTS = 64 * 1024 * 1024
+
+
+def _scored_log_probs(hidden, weight, bias, targets, inv_t, softcap, logit_scale, rows, outputs):
+    """No-grad log p(targets) (+ mean logits / top-1) in row chunks for reference / old-policy scoring. Two reused
+    [rows, V] buffers (no fresh allocation per chunk) and one fused in-place log_softmax instead of the gradient
+    path's max / exp / scatter / sum / divide passes; same fp32 math on the head-dtype logits."""
+    n = hidden.shape[0]
+    rows = min(rows, n)
+    z_buffer, low = _chunk_buffers(hidden, weight, rows)
+    log_probs = torch.empty(n, dtype = torch.float32)
+    mean = torch.empty(n, dtype = torch.float32) if "mean_logits" in outputs else None
+    top1 = torch.empty(n, dtype = torch.bool) if "is_top1" in outputs else None
+    bias = bias.float() if bias is not None else None
+    for start in range(0, n, rows):
+        end = min(start + rows, n)
+        z, _ = _transformed_logits_into(hidden[start:end], weight, bias, inv_t, softcap, logit_scale, z_buffer, low)
+        if mean is not None:
+            mean[start:end] = z.mean(-1)
+        if top1 is not None:
+            top1[start:end] = z.argmax(-1) == targets[start:end]
+        torch._log_softmax(z, -1, False, out = z)
+        log_probs[start:end] = z.gather(-1, targets[start:end].unsqueeze(-1)).squeeze(-1)
+    return log_probs, None, None, mean, top1
+
+
 def cpu_chunked_log_probs(hidden, weight, bias, targets, temperature, chunk_size,
                           final_logit_softcapping = None, logit_scale = 1.0, outputs = _LOGPROB_OUTPUTS, rows = None):
     """Torch twin of TRL 1.x's Triton fused-LM-head `ChunkedLogProbFunction`, in row chunks (no [N, V] logits)."""
@@ -619,12 +689,21 @@ def cpu_chunked_log_probs(hidden, weight, bias, targets, temperature, chunk_size
         pick = lambda name, value: value if name in outputs else None  # noqa: E731
         return (empty, pick("entropy", empty), pick("log_sum_sq_probs", empty.detach()),
                 pick("mean_logits", empty.detach()), pick("is_top1", empty.detach().bool()))
-    rows = rows or max(1, int(os.environ.get("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", 16 * 1024 * 1024)) // max(1, weight.shape[0]))
     inv_t = 1.0 / temperature
     head_grad = torch.is_grad_enabled() and (weight.requires_grad or (bias is not None and bias.requires_grad))
+    if not rows:
+        # A caller's rows (sft_scoring_rows) win; otherwise ~64 MB chunks, a frozen head at least _SCORE_* rows.
+        vocab = max(1, weight.shape[0])
+        rows = max(1, int(os.environ.get("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", 16 * 1024 * 1024)) // vocab)
+        if not head_grad and "UNSLOTH_CPU_CE_CHUNK_ELEMENTS" not in os.environ:
+            rows = max(rows, _SCORE_MIN_ROWS, _SCORE_CHUNK_ELEMENTS // vocab)
     if head_grad:
         result = _checkpointed_log_probs(hidden, weight, bias, targets, inv_t, final_logit_softcapping,
                                          logit_scale, rows, outputs)
+    elif not (torch.is_grad_enabled() and hidden.requires_grad) and not ({"entropy", "log_sum_sq_probs"} & set(outputs)):
+        with torch.autocast(hidden.device.type, enabled = False):
+            result = _scored_log_probs(hidden.detach(), weight.detach(), bias.detach() if bias is not None else None,
+                                       targets, inv_t, final_logit_softcapping, logit_scale, rows, outputs)
     else:
         with torch.autocast(hidden.device.type, enabled = False):
             result = _ChunkedLogProbs.apply(
