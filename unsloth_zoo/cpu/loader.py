@@ -1675,6 +1675,28 @@ class FastCPUModel:
             target_modules = _with_fused_projections(list(target_modules), leaf_names)
         attention = kwargs.get("finetune_attention_modules", True)
         mlp = kwargs.get("finetune_mlp_modules", True)
+        if kwargs.get("target_parameters") is None and mlp and kwargs.get("finetune_language_layers", True):
+            layer_filter = [layers_to_transform] if isinstance(layers_to_transform, int) and \
+                not isinstance(layers_to_transform, bool) else (layers_to_transform or None)
+            # Replicated layers do not exist yet, so a layer filter cannot be resolved to expert paths here.
+            replicated = bool(kwargs.get("layer_replication")) and layer_filter is not None
+            expert_parameters = _moe_expert_target_parameters(
+                model, requested_targets, None if replicated else layer_filter, layers_pattern,
+                kwargs.get("exclude_modules"))
+            # Options PEFT's ParamWrapper (target_parameters) refuses: keep the experts frozen rather than raise.
+            blockers = ([f"lora_dropout = {lora_dropout}"] if lora_dropout else []) + \
+                [f"{key} = {kwargs[key]!r}" for key in _PARAM_WRAPPER_BLOCKERS if kwargs.get(key)]
+            if init_lora_weights not in (True, False, "gaussian") or loftq_config is not None:
+                blockers.append(f"init_lora_weights = {init_lora_weights!r}")  # SVD inits read a .weight
+            if replicated:
+                blockers.append("layer_replication with layers_to_transform")
+            if expert_parameters and blockers:
+                _print(f"{', '.join(blockers)} cannot apply to the stacked MoE expert weights "
+                       f"{expert_parameters} (PEFT target_parameters), so they will NOT be trained. Drop "
+                       f"{'it' if len(blockers) == 1 else 'them'} to train the experts too.")
+            elif expert_parameters:
+                kwargs["target_parameters"] = expert_parameters
+                _print(f"MoE model: enabling LoRA on the stacked expert weights {expert_parameters}.")
         if not attention and not mlp and target_modules != "all-linear":
             raise RuntimeError(
                 "Unsloth: No modules to finetune - please select to finetune the attention and/or the mlp modules!"
@@ -1692,21 +1714,6 @@ class FastCPUModel:
                     kwargs.get("target_parameters"))
                 if "target_parameters" in kwargs:
                     kwargs["target_parameters"] = target_parameters
-        if kwargs.get("target_parameters") is None and mlp and kwargs.get("finetune_language_layers", True):
-            layer_filter = [layers_to_transform] if isinstance(layers_to_transform, int) and \
-                not isinstance(layers_to_transform, bool) else layers_to_transform
-            expert_parameters = _moe_expert_target_parameters(
-                model, requested_targets, layer_filter, layers_pattern, kwargs.get("exclude_modules"))
-            # Options PEFT's ParamWrapper (target_parameters) refuses: keep the experts frozen rather than raise.
-            blockers = ([f"lora_dropout = {lora_dropout}"] if lora_dropout else []) + \
-                [f"{key} = {kwargs[key]!r}" for key in _PARAM_WRAPPER_BLOCKERS if kwargs.get(key)]
-            if expert_parameters and blockers:
-                _print(f"{', '.join(blockers)} cannot apply to the stacked MoE expert weights "
-                       f"{expert_parameters} (PEFT target_parameters), so they will NOT be trained. Drop "
-                       f"{'it' if len(blockers) == 1 else 'them'} to train the experts too.")
-            elif expert_parameters:
-                kwargs["target_parameters"] = expert_parameters
-                _print(f"MoE model: enabling LoRA on the stacked expert weights {expert_parameters}.")
         ensure_weight_tying = kwargs.pop("ensure_weight_tying", None)
         if getattr(model, "_need_to_train_embeddings", False) and kwargs.get("finetune_language_layers", True):
             # A layer filter keeps LoRA inside numbered layers, so it never adapts the vocabulary tables.
@@ -1949,8 +1956,8 @@ def _moe_expert_target_parameters(model, requested, layers = None, pattern = Non
     selectors = None
     if layers is not None:
         patterns = [pattern] if isinstance(pattern, str) else list(pattern or [])
-        selectors = [re.compile(rf"(?:^|.*?\.){p}\.(\d+)\.") for p in patterns if p] or \
-            [re.compile(r".*?\.[^.]*\.(\d+)\.")]
+        selectors = [re.compile(rf"(?:^|.*?\.)(?:{p})\.(?P<idx>\d+)\.") for p in patterns if p] or \
+            [re.compile(r".*?\.[^.]*\.(?P<idx>\d+)\.")]
     kept, skipped = [], False
     for leaf in leaves:
         for module_name, param_name in stacked.get(leaf, ()):
@@ -1960,7 +1967,7 @@ def _moe_expert_target_parameters(model, requested, layers = None, pattern = Non
                 continue
             if selectors is not None:
                 match = next((m for m in (s.match(module_name + ".") for s in selectors) if m), None)
-                if match is None or int(match.group(1)) not in layers:
+                if match is None or int(match.group("idx")) not in layers:
                     skipped = True
                     continue
             kept.append((module_name, param_name))

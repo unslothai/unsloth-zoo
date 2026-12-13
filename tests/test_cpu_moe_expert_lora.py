@@ -88,6 +88,8 @@ def test_expert_lora_gradients_match_per_expert_loop_oracle(arch):
     generator = torch.Generator().manual_seed(1)
     wrappers = _expert_wrappers(model)
     assert len(wrappers) == 4
+    if not all(hasattr(m, "_did_swap_in_out_features") for m in wrappers.values()):
+        pytest.skip(reason = "PEFT before 0.19 has no ParamWrapper layout flag to build the reference delta from")
     for module in wrappers.values():
         weight = module.lora_B["default"].weight
         with torch.no_grad():
@@ -160,6 +162,33 @@ def test_exclude_modules_drops_that_expert_stack():
     model = _peft(_model("mixtral"), exclude_modules = ["model.layers.0.mlp.experts"])
     assert sorted(_expert_wrappers(model)) == ["model.layers.1.mlp.experts.down_proj",
                                                "model.layers.1.mlp.experts.gate_up_proj"]
+
+
+@pytest.mark.parametrize("init", ["pissa", "olora", "orthogonal"])
+def test_svd_style_inits_keep_experts_frozen_instead_of_raising(init, capsys):
+    model = _peft(_model("mixtral"), init_lora_weights = init)
+    assert not _expert_wrappers(model)
+    assert "will NOT be trained" in capsys.readouterr().out
+
+
+def test_mlp_only_trains_the_expert_stacks():
+    model = _peft(_model("mixtral"), finetune_attention_modules = False)
+    assert len(_expert_wrappers(model)) == 4
+    assert not any(n.endswith(("q_proj", "k_proj", "v_proj", "o_proj")) and hasattr(m, "lora_A")
+                   for n, m in model.named_modules())
+
+
+def test_layers_pattern_with_a_group_and_empty_layer_list():
+    model = _peft(_model("mixtral"), layers_to_transform = [1], layers_pattern = "(layers)")
+    assert sorted(_expert_wrappers(model)) == ["model.layers.1.mlp.experts.down_proj",
+                                               "model.layers.1.mlp.experts.gate_up_proj"]
+    assert len(_expert_wrappers(_peft(_model("mixtral"), layers_to_transform = []))) == 4
+
+
+def test_layer_replication_with_a_layer_filter_says_experts_are_not_trained(capsys):
+    model = _peft(_model("mixtral"), layer_replication = [(0, 2), (1, 2)], layers_to_transform = [2])
+    assert not _expert_wrappers(model)
+    assert "will NOT be trained" in capsys.readouterr().out
 
 
 def test_regex_targets_say_experts_are_not_trained(capsys):
