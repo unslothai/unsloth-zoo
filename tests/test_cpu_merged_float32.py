@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU save_pretrained_merged(save_method = "merged_16bit", dtype = torch.float32) writes float32 weights with the
-merged LoRA delta unrounded, as the GPU export documents; without dtype the export stays 16-bit."""
-
 import copy
 import glob
 import json
@@ -32,7 +29,7 @@ def _model(dtype, lora = True):
     from transformers import AutoModelForCausalLM
     try:
         model = AutoModelForCausalLM.from_pretrained(_TINY, dtype = dtype)
-    except Exception as error:  # offline without the tiny model cached
+    except Exception as error:
         pytest.skip(reason = f"offline: {_TINY} is not in the HF cache ({error})")
     if not lora:
         return model
@@ -96,7 +93,7 @@ def test_bf16_adapters_merge_in_float32(tmp_path, monkeypatch, stream):
     model = _model(torch.float32)
     for name, param in model.named_parameters():
         if ".lora_" in name:
-            param.data = param.data.bfloat16()  # lora_dtype = torch.bfloat16
+            param.data = param.data.bfloat16()
     reference = _reference(model)
     loader.save_pretrained_merged(model, str(tmp_path / "fp32"), save_method = "merged_16bit", dtype = torch.float32)
     tensors, _ = _read(tmp_path / "fp32")
@@ -126,4 +123,4 @@ def test_full_finetune_bf16_widens_to_float32(tmp_path):
     floats = {k: v for k, v in tensors.items() if v.is_floating_point()}
     assert all(v.dtype == torch.float32 for v in floats.values())
     assert all(torch.equal(v, reference[k]) for k, v in floats.items())
-    assert next(model.parameters()).dtype == torch.bfloat16  # the live model is untouched
+    assert next(model.parameters()).dtype == torch.bfloat16
