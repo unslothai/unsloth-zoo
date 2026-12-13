@@ -148,6 +148,24 @@ def test_compiles_fullgraph_one_graph_for_every_length():
     assert counters["stats"]["unique_graphs"] == 1
 
 
+def test_padding_saves_no_unpadded_activation_for_backward():
+    """The pad to whole chunks keeps only its index for backward: index_copy / index_add would save every unpadded
+    [B, H, T, *] source (five fp32 activations per call on the T4 path)."""
+    T = 100
+    ins = [x.float().requires_grad_() for x in _inputs(1, T, 2, 2, 16, 8)[:5]]
+    saved = []
+
+    def pack(t):
+        saved.append((tuple(t.shape), t.dtype))
+        return t
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+        o, _ = G.torch_chunk_gated_delta_rule(*ins, use_qk_l2norm_in_kernel = True)
+    o.sum().backward()
+    unpadded = [s for s in saved if s[1].is_floating_point and len(s[0]) >= 3 and s[0][1] == 2 and s[0][2] == T]
+    assert unpadded == []
+
+
 def test_packed_rows_compile_fullgraph_across_document_counts():
     """No host sync via bucketize, so no graph break; new lengths and counts reuse the graph."""
     from torch._dynamo.utils import counters
