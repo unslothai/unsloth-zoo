@@ -34,7 +34,8 @@ import sys
 import pytest
 import torch
 
-TINY = "trl-internal-testing/tiny-Qwen3ForCausalLM"
+# The local snapshot the parent resolved (tiny_snapshot): a repo id would go back to the hub, which fails offline.
+TINY = sys.argv[1]
 
 
 class _Skip(Exception):
@@ -252,7 +253,7 @@ if __name__ == "__main__":
 
 
 def test_chunked_sft_scoring_matches_the_dense_trl_path(tmp_path):
-    tiny_snapshot()
+    model_dir = tiny_snapshot()
     script = tmp_path / "check.py"
     script.write_text(_SCRIPT)
     tree = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -260,9 +261,12 @@ def test_chunked_sft_scoring_matches_the_dense_trl_path(tmp_path):
     env = dict(os.environ, CUDA_VISIBLE_DEVICES = "", OMP_NUM_THREADS = "4", UNSLOTH_CPU_CE_CHUNK_ELEMENTS = "8000000",
                PYTHONPATH = os.pathsep.join(filter(None, [tree, os.environ.get("PYTHONPATH")])))
     env.pop("UNSLOTH_ALLOW_CPU", None)
-    done = subprocess.run([sys.executable, str(script)], capture_output = True, text = True, timeout = 900, env = env,
-                          cwd = str(tmp_path))
-    assert done.returncode == 0, (done.stdout[-3000:], done.stderr[-5000:])
+    done = subprocess.run([sys.executable, str(script), model_dir], capture_output = True, text = True, timeout = 900,
+                          env = env, cwd = str(tmp_path))
+    if done.returncode != 0:
+        # pytest.fail keeps the child's traceback readable; a tuple in the assert message is cut to one line.
+        pytest.fail(f"child exited {done.returncode}\n--- stdout ---\n{done.stdout[-3000:]}\n--- stderr ---\n"
+                    f"{done.stderr[-5000:]}", pytrace = False)
     if "SKIP" in done.stdout and "CASE_OK" not in done.stdout:
         # TRL >= 1.15 scores through the fused head (no dense path to replace), or the tiny model is not cached.
         pytest.skip(reason = "legacy TRL SFT path not under test: " + done.stdout.strip().splitlines()[-1])
