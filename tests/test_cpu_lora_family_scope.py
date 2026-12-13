@@ -162,8 +162,25 @@ def test_both_families_disabled_is_an_error(targets):
                                     finetune_mlp_modules = False, use_gradient_checkpointing = False)
 
 
-def test_family_scope_keeps_caller_regex_flags():
+@pytest.mark.parametrize("pattern", ["(?i).*K_PROJ", "(?i)(?s).*K_PROJ", "(?x).*k_proj  # keys", ".*q_proj_x|.*k_proj"])
+def test_family_scope_keeps_caller_regex_meaning(pattern):
     from unsloth_zoo.cpu.loader import FastCPUModel
     peft_model = FastCPUModel.get_peft_model(_qwen3(), r = 4, target_modules = ALL, finetune_mlp_modules = False,
-                                             exclude_modules = "(?i).*K_PROJ", use_gradient_checkpointing = False)
+                                             exclude_modules = pattern, use_gradient_checkpointing = False)
     assert _trainable_leaves(peft_model) == ATTENTION - {"k_proj"}
+
+
+@pytest.mark.parametrize("flag, expected", [
+    ("finetune_attention_modules", {"0.feed_forward.w1", "0.feed_forward.w2", "1.feed_forward.w1", "1.feed_forward.w2"}),
+    ("finetune_mlp_modules", {"0.conv.in_proj", "0.conv.out_proj", "1.self_attn.q_proj", "1.self_attn.out_proj"}),
+])
+def test_lfm2_shortconv_follows_the_attention_flag(flag, expected):
+    from transformers import Lfm2Config, Lfm2ForCausalLM
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    config = Lfm2Config(vocab_size = 64, hidden_size = 32, intermediate_size = 64, num_hidden_layers = 2,
+                        num_attention_heads = 4, num_key_value_heads = 2, layer_types = ["conv", "full_attention"],
+                        max_position_embeddings = 32)
+    peft_model = FastCPUModel.get_peft_model(Lfm2ForCausalLM(config), r = 4,
+                                             target_modules = ["in_proj", "out_proj", "q_proj", "w1", "w2"],
+                                             use_gradient_checkpointing = False, **{flag: False})
+    assert {m.split(".layers.")[-1] for m in _lora_modules(peft_model)} == expected

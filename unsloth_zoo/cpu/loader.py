@@ -1679,8 +1679,8 @@ class FastCPUModel:
             if target_modules is None:
                 from peft.utils.constants import TRANSFORMERS_MODELS_TO_LORA_TARGET_MODULES_MAPPING
                 default = TRANSFORMERS_MODELS_TO_LORA_TARGET_MODULES_MAPPING.get(
-                    getattr(model.config, "model_type", None))
-                target_modules = list(default) if default else None
+                    getattr(getattr(model, "config", None), "model_type", None))
+                target_modules = default if isinstance(default, str) else (list(default) if default else None)
             # Filter bare leaf names only; paths, regexes and "all-linear" (every family, as on GPU) are used as given.
             if isinstance(target_modules, list) and all("." not in name for name in target_modules):
                 kwargs["exclude_modules"] = _exclude_disabled_family(
@@ -1792,9 +1792,19 @@ def _with_fused_projections(target_modules, leaf_names):
     return out
 
 
-_ATTENTION_PATH = re.compile(r"attention|attn")
-# Mamba / ShortConv mixers stand in for attention and hold the MLP-like projections too.
-_EITHER_FAMILY_PATH = re.compile(r"(?:^|\.)(?:mixer|conv)(?:\.|$)")
+# LFM2's ShortConv replaces attention, so it follows the attention flag as in get_peft_regex.
+_ATTENTION_PATH = re.compile(r"attention|attn|(?:^|\.)conv(?:\.|$)")
+# Mamba mixers hold both the attention-like and MLP-like projections.
+_EITHER_FAMILY_PATH = re.compile(r"(?:^|\.)mixer(?:\.|$)")
+
+
+def _scoped_regex(pattern):
+    """pattern as a group that keeps its meaning mid-expression: global flags must lead, and a verbose comment would
+    swallow the closing parenthesis."""
+    lead = re.match(r"(?:\(\?[aiLmsux]+\))*", pattern).group()
+    flags = "".join(dict.fromkeys("".join(re.findall(r"[aiLmsux]", lead))))
+    body = pattern[len(lead):] + ("\n" if "x" in flags else "")
+    return f"(?{flags}:{body})" if flags else f"(?:{body})"
 
 
 def _exclude_disabled_family(model, target_modules, attention, mlp, exclude_modules = None):
@@ -1828,8 +1838,7 @@ def _exclude_disabled_family(model, target_modules, attention, mlp, exclude_modu
         regex = "|".join(re.escape(n) for n in dropped)
     if exclude_modules:
         if isinstance(exclude_modules, str):
-            # Python rejects global (?i) flags mid-pattern, so rescope them.
-            regex += "|" + re.sub(r"^\(\?([aiLmsux]+)\)(.*)\Z", r"(?\1:\2)", exclude_modules, flags = re.DOTALL)
+            regex += "|" + _scoped_regex(exclude_modules)
         else:
             # PEFT's list form: an exact path or a dotted suffix.
             regex += "|" + "|".join(rf"(?:.*\.)?{re.escape(m)}" for m in exclude_modules)
