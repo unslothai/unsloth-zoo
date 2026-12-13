@@ -1295,8 +1295,6 @@ def read_into(store, offset, nbytes, dst):
             except Exception:
                 pass
         pool.shutdown(wait = True)
-    # Clear rather than del: fetch closes over bufs.
-    bufs.clear()
 
 
 # In-place reads from the checkpoint --------------------------------------------------------------------------------
