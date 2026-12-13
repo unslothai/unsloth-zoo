@@ -1809,9 +1809,7 @@ def _lora_targets(target_modules, name):
 
 
 def _train_added_token_rows(model, modules_to_save, target_modules, trainable_token_indices, ensure_weight_tying):
-    """add_new_tokens gives every new token the same mean row, so frozen tables can never tell them apart. As the GPU
-    get_peft_model does: train embed_tokens and lm_head in full, or with trainable_token_indices extend the rows to an
-    untied lm_head. A tied pair trains the input table once and PEFT reties the head (ensure_weight_tying)."""
+    """add_new_tokens gives new tokens identical rows that frozen tables can't separate, so train both sides, as on GPU."""
     if trainable_token_indices:
         if isinstance(trainable_token_indices, dict):
             return modules_to_save, trainable_token_indices, ensure_weight_tying
@@ -1839,8 +1837,7 @@ def _train_added_token_rows(model, modules_to_save, target_modules, trainable_to
     tied = bool(getattr(getattr(model, "config", None), "tie_word_embeddings", False))
     from peft import LoraConfig
     import inspect
-    # Two saved copies of one tied table would diverge: keep the input and let PEFT tie the head to it. Only a bare
-    # embed_tokens entry: PEFT ties tied_weight_keys minus whole modules_to_save entries, so a qualified name ties nothing.
+    # Train one tied table: PEFT re-ties the head, but only for a bare "embed_tokens" entry (qualified names tie nothing).
     if tied and ensure_weight_tying is None and "embed_tokens" in full and "lm_head" in map(_embedding_leaf, full) \
             and "ensure_weight_tying" in inspect.signature(LoraConfig).parameters:
         full = [m for m in full if _embedding_leaf(m) != "lm_head"]

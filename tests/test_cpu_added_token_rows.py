@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU LoRA after add_new_tokens trains the new rows on both sides, as the GPU get_peft_model does."""
-
 import pytest
 import torch
 
@@ -27,7 +25,6 @@ def _model(tied, marked = True):
                                          num_hidden_layers = 1, num_attention_heads = 4, num_key_value_heads = 4,
                                          tie_word_embeddings = tied))
     with torch.no_grad():
-        # As add_new_tokens: both new rows start at the same mean, then the model is marked.
         for table in (model.model.embed_tokens.weight, model.lm_head.weight):
             table[64:] = table[:64].mean(0)
     if marked:
@@ -60,10 +57,8 @@ def test_added_tokens_train_input_and_output_rows(tied, indices):
     after = _new_rows(model)
     for side, name in enumerate(("inputs", "outputs")):
         assert all((after[side][i] != before[side][i]).any() for i in range(2)), name
-    # The two new tokens no longer share one output row, so their logits can differ.
     assert (after[1][0] != after[1][1]).any()
     if tied and indices is None:
-        # One shared table, never two diverging copies.
         names = [n for n, p in model.named_parameters() if p.requires_grad and "lora_" not in n]
         assert len(names) == 1 and "embed_tokens" in names[0], names
 
