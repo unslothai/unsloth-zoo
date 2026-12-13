@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Zoo's global optimizer step hooks (MoE readiness epoch, CPU causal-pad verdicts) are pure counters marked
-_unsloth_step_observer, so Unsloth's Muon distributed_ns still splits Newton-Schulz across DDP ranks with them
-registered, bitwise equal to a local step."""
+"""Zoo's counter-only step hooks are Muon observers: distributed_ns still splits, bitwise equal to a local step."""
 import multiprocessing
 import os
 
@@ -154,6 +152,5 @@ def test_muon_distributed_ns_splits_with_zoo_step_hooks(which):
     assert len(rows) == world
     for r in rows:
         assert r["equal"], r
-        # Split: each rank orthogonalizes only its share, together exactly the local work.
         assert sum(r["owned_calls"]) < sum(r["local_calls"]), r
     assert sum(sum(r["owned_calls"]) for r in rows) == sum(rows[0]["local_calls"])
