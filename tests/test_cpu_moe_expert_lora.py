@@ -34,7 +34,7 @@ def _config(arch):
                                           num_experts_per_tok = 2)
     if arch == "gpt_oss":
         if not hasattr(transformers, "GptOssConfig"):
-            pytest.skip("transformers without GPT-OSS")
+            pytest.skip(reason = "this transformers has no GPT-OSS model")
         return transformers.GptOssConfig(**common, intermediate_size = 16, num_local_experts = 4,
                                          num_experts_per_tok = 2, sliding_window = 16,
                                          layer_types = ["sliding_attention", "full_attention"])
@@ -46,7 +46,7 @@ def _model(arch):
     torch.manual_seed(0)
     model = AutoModelForCausalLM.from_config(_config(arch), dtype = torch.float32)
     if arch != "llama" and not any(p.dim() == 3 for n, p in model.named_parameters() if "experts" in n):
-        pytest.skip("transformers keeps per-expert Linears here (PEFT reaches them by module name)")
+        pytest.skip(reason = "transformers keeps per-expert Linears here, which PEFT reaches by module name")
     return model
 
 
@@ -147,6 +147,19 @@ def test_lora_dropout_says_experts_are_not_trained(capsys):
     model = _peft(_model("mixtral"), lora_dropout = 0.1)
     assert not _expert_wrappers(model)
     assert "will NOT be trained" in capsys.readouterr().out
+
+
+def test_dora_keeps_experts_frozen_instead_of_raising(capsys):
+    model = _peft(_model("mixtral"), use_dora = True)
+    assert not _expert_wrappers(model)
+    assert "will NOT be trained" in capsys.readouterr().out
+    assert any(getattr(m, "use_dora", {}).get("default") for m in model.modules())
+
+
+def test_exclude_modules_drops_that_expert_stack():
+    model = _peft(_model("mixtral"), exclude_modules = ["model.layers.0.mlp.experts"])
+    assert sorted(_expert_wrappers(model)) == ["model.layers.1.mlp.experts.down_proj",
+                                               "model.layers.1.mlp.experts.gate_up_proj"]
 
 
 def test_regex_targets_say_experts_are_not_trained(capsys):

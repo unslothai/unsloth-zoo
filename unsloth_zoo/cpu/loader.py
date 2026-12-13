@@ -1697,10 +1697,13 @@ class FastCPUModel:
                 not isinstance(layers_to_transform, bool) else layers_to_transform
             expert_parameters = _moe_expert_target_parameters(
                 model, requested_targets, layer_filter, layers_pattern, kwargs.get("exclude_modules"))
-            if expert_parameters and lora_dropout:
-                _print(f"lora_dropout = {lora_dropout} cannot apply to the stacked MoE expert weights "
-                       f"{expert_parameters} (PEFT target_parameters), so they will NOT be trained. Set "
-                       "lora_dropout = 0 to train the experts too.")
+            # Options PEFT's ParamWrapper (target_parameters) refuses: keep the experts frozen rather than raise.
+            blockers = ([f"lora_dropout = {lora_dropout}"] if lora_dropout else []) + \
+                [f"{key} = {kwargs[key]!r}" for key in _PARAM_WRAPPER_BLOCKERS if kwargs.get(key)]
+            if expert_parameters and blockers:
+                _print(f"{', '.join(blockers)} cannot apply to the stacked MoE expert weights "
+                       f"{expert_parameters} (PEFT target_parameters), so they will NOT be trained. Drop "
+                       f"{'it' if len(blockers) == 1 else 'them'} to train the experts too.")
             elif expert_parameters:
                 kwargs["target_parameters"] = expert_parameters
                 _print(f"MoE model: enabling LoRA on the stacked expert weights {expert_parameters}.")
@@ -1910,6 +1913,8 @@ def _cpu_layer_targets(model, targets, layers, pattern):
 
 # Projection names that select the routed expert MLP, as the GPU get_peft_model reads them.
 _MOE_MLP_LEAVES = frozenset(("gate_proj", "up_proj", "down_proj", "gate_up_proj"))
+_PARAM_WRAPPER_BLOCKERS = ("use_dora", "lora_bias", "fan_in_fan_out", "velora_config", "kasa_config",
+                           "alora_invocation_tokens", "arrow_config")
 
 
 def _moe_expert_target_parameters(model, requested, layers = None, pattern = None, exclude_modules = None):
@@ -1946,19 +1951,22 @@ def _moe_expert_target_parameters(model, requested, layers = None, pattern = Non
         patterns = [pattern] if isinstance(pattern, str) else list(pattern or [])
         selectors = [re.compile(rf"(?:^|.*?\.){p}\.(\d+)\.") for p in patterns if p] or \
             [re.compile(r".*?\.[^.]*\.(\d+)\.")]
-    out = []
+    kept, skipped = [], False
     for leaf in leaves:
         for module_name, param_name in stacked.get(leaf, ()):
-            if exclude_modules and _lora_targets(exclude_modules, module_name):
+            if exclude_modules and (_lora_targets(exclude_modules, module_name) or
+                                    _lora_targets(exclude_modules, f"{module_name}.{param_name}")):
+                skipped = True
                 continue
             if selectors is not None:
                 match = next((m for m in (s.match(module_name + ".") for s in selectors) if m), None)
                 if match is None or int(match.group(1)) not in layers:
+                    skipped = True
                     continue
-                out.append(f"{module_name}.{param_name}")
-            else:
-                # Suffix form ("mlp.experts.down_proj"), as the GPU path stores it in adapter_config.json.
-                out.append(".".join(module_name.split(".")[-2:] + [param_name]))
+            kept.append((module_name, param_name))
+    # Suffix form ("mlp.experts.down_proj") as the GPU path stores it, unless a filter dropped some stacks:
+    # PEFT matches target_parameters by suffix, so a suffix would bring the dropped ones back.
+    out = [f"{m}.{p}" if skipped else ".".join(m.split(".")[-2:] + [p]) for m, p in kept]
     return list(dict.fromkeys(out)) or None
 
 
