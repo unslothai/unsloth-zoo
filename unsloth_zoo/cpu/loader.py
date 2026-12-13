@@ -1678,16 +1678,14 @@ class FastCPUModel:
         if kwargs.get("target_parameters") is None and mlp and kwargs.get("finetune_language_layers", True):
             layer_filter = [layers_to_transform] if isinstance(layers_to_transform, int) and \
                 not isinstance(layers_to_transform, bool) else (layers_to_transform or None)
-            # Replicated layers do not exist yet, so a layer filter cannot be resolved to expert paths here.
             replicated = bool(kwargs.get("layer_replication")) and layer_filter is not None
             expert_parameters = _moe_expert_target_parameters(
                 model, requested_targets, None if replicated else layer_filter, layers_pattern,
                 kwargs.get("exclude_modules"))
-            # Options PEFT's ParamWrapper (target_parameters) refuses: keep the experts frozen rather than raise.
             blockers = ([f"lora_dropout = {lora_dropout}"] if lora_dropout else []) + \
                 [f"{key} = {kwargs[key]!r}" for key in _PARAM_WRAPPER_BLOCKERS if kwargs.get(key)]
             if init_lora_weights not in (True, False, "gaussian") or loftq_config is not None:
-                blockers.append(f"init_lora_weights = {init_lora_weights!r}")  # SVD inits read a .weight
+                blockers.append(f"init_lora_weights = {init_lora_weights!r}")
             if replicated:
                 blockers.append("layer_replication with layers_to_transform")
             if expert_parameters and blockers:
@@ -1919,16 +1917,13 @@ def _cpu_layer_targets(model, targets, layers, pattern):
     return selected
 
 
-# Projection names that select the routed expert MLP, as the GPU get_peft_model reads them.
 _MOE_MLP_LEAVES = frozenset(("gate_proj", "up_proj", "down_proj", "gate_up_proj"))
 _PARAM_WRAPPER_BLOCKERS = ("use_dora", "lora_bias", "fan_in_fan_out", "velora_config", "kasa_config",
                            "alora_invocation_tokens", "arrow_config", "monteclora_config", "use_bdlora")
 
 
 def _moe_expert_target_parameters(model, requested, layers = None, pattern = None, exclude_modules = None):
-    """PEFT target_parameters for stacked expert weights (``experts.gate_up_proj`` [E, ...] and friends) that the
-    requested gate/up/down_proj leaves name, as the GPU get_peft_model adds them. Those 3D Parameters live on a
-    non-Linear experts module, so target_modules alone never reaches them. None when nothing is stacked."""
+    """target_parameters for stacked expert weights named by requested MLP leaves; target_modules cannot reach them."""
     regex = requested if isinstance(requested, str) and requested not in _MOE_MLP_LEAVES else None
     if isinstance(requested, str):
         requested = [] if regex else [requested]
@@ -1940,7 +1935,7 @@ def _moe_expert_target_parameters(model, requested, layers = None, pattern = Non
         leaves.append("gate_up_proj")
     if "down_proj" in wanted:
         leaves.append("down_proj")
-    stacked = {}  # leaf -> [(module path, parameter name)]
+    stacked = {}
     for module_name, module in model.named_modules():
         if isinstance(module, torch.nn.Linear) or module_name.rsplit(".", 1)[-1] != "experts":
             continue
@@ -1951,7 +1946,6 @@ def _moe_expert_target_parameters(model, requested, layers = None, pattern = Non
     if regex:
         return None  # PEFT may still reach them (its own MoE conversion); _warn_frozen_expert_stacks checks after
     if "gate_up_proj" in leaves and "gate_up_proj" not in stacked:
-        # Unfused stacks (NemotronH style): gate_proj / up_proj as separate 3D Parameters.
         leaves.remove("gate_up_proj")
         leaves[:0] = [leaf for leaf in ("gate_proj", "up_proj")
                       if leaf in stacked and (leaf in wanted or "gate_up_proj" in wanted)]
@@ -1973,25 +1967,22 @@ def _moe_expert_target_parameters(model, requested, layers = None, pattern = Non
                     skipped = True
                     continue
             kept.append((module_name, param_name))
-    # Suffix form ("mlp.experts.down_proj") as the GPU path stores it, unless a filter dropped some stacks:
-    # PEFT matches target_parameters by suffix, so a suffix would bring the dropped ones back.
+    # Suffix form (as on GPU) unless a filter dropped stacks: PEFT matches by suffix, so the dropped ones would return.
     out = [f"{m}.{p}" if skipped else ".".join(m.split(".")[-2:] + [p]) for m, p in kept]
     return list(dict.fromkeys(out)) or None
 
 
 def _warn_frozen_expert_stacks(peft_model, requested):
-    """A regex / 'all-linear' naming MLP projections that PEFT left off every stacked expert weight: say so."""
     if not isinstance(requested, str) or requested in _MOE_MLP_LEAVES:
         return
     if not re.search(r"gate|up_proj|down|mlp|expert|all-linear", requested):
         return
     from peft.tuners.lora.layer import ParamWrapper
-    stacked, wrapped = {}, set()  # wrapped: (id of the innermost experts module, parameter name)
+    stacked, wrapped = {}, set()
     for name, module in peft_model.named_modules():
         if isinstance(module, ParamWrapper):
             wrapped.add((id(module.get_base_layer()), module.parameter_name))
         elif ".experts" in f".{name}" and not isinstance(module, torch.nn.Linear):
-            # A wrapped experts module sits at experts(.base_layer)*, so match the path, not the leaf name.
             for n, p in module.named_parameters(recurse = False):
                 if p.dim() >= 3:
                     stacked[(id(module), n)] = n

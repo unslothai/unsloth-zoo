@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU get_peft_model trains the stacked MoE expert weights (3D experts.gate_up_proj / down_proj Parameters) for
-gate/up/down_proj targets, as the GPU path does, instead of silently leaving them frozen."""
-
 import copy
 
 import pytest
@@ -75,8 +72,6 @@ def test_expert_stacks_get_lora(arch):
 
 @pytest.mark.parametrize("arch", ["mixtral", "gpt_oss"])
 def test_expert_lora_gradients_match_per_expert_loop_oracle(arch):
-    """fp32 PEFT forward (the model's default experts kernel) vs a float64 transformers eager per-expert loop
-    whose stacks are W + scaling * B @ A built by hand."""
     from torch.func import functional_call
     base = _model(arch)
     oracle = copy.deepcopy(base).double()
