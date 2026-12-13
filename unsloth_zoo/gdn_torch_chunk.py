@@ -143,21 +143,24 @@ def _chunked(q, k, v, g, beta, scale, initial_state, output_final_state, mm_dtyp
     N = (T + C - 1) // C
     # float32 math (float64 inputs keep float64: the oracle tests run the same code exactly).
     acc = torch.float64 if q.dtype == torch.float64 else torch.float32
-    # Dense copies: a preserve-format copy of a fused-conv column slice pins the compiled backward to one length's strides.
-    q, k, v = (x.transpose(1, 2).to(acc, memory_format = torch.contiguous_format) for x in (q, k, v))
-    beta, g = (x.transpose(1, 2).to(acc, memory_format = torch.contiguous_format) for x in (beta, g))
-    # Compiled: padded to N * C by index_put into zeros, with no (-T) % C (torch 2.4's dynamic shapes fail on the
-    # modulo) and no `if pad:`, pad-sized tensor or [:T] slice (forward or backward), which all guard on T == N * C and
-    # compile aligned and unaligned lengths as two graphs. index_put's backward saves only the index (index_copy /
-    # index_add would keep every unpadded source alive). Eager keeps the cheaper cat-if-needed and output view.
+    # Compiled: padded to N * C as a masked gather of the inputs (no (-T) % C, which torch 2.4's dynamic shapes fail
+    # on, and no `if pad:`, pad-sized tensor or [:T] slice, which guard on T == N * C and compile aligned and unaligned
+    # lengths as two graphs). A gather is recomputable, so the partitioner saves the caller's inputs, not padded
+    # float32 copies (an index_put / index_copy pad cannot be recomputed). Eager keeps the cat-if-needed and output view.
     compiling = torch.compiler.is_compiling()
     pad = N * C - T
     tokens = torch.arange(T, device = q.device) if compiling else None
     if compiling:
+        padded = torch.arange(N * C, device = q.device)
+        real = padded < T
+        src = padded.clamp(max = T - 1)
         q, k, v, beta, g = (
-            torch.ops.aten.index_put(x.new_zeros(B, H, N * C, *x.shape[3:]), [None, None, tokens], x) for x in (q, k, v, beta, g)
+            torch.where(real.view(1, -1, *(1,) * (x.dim() - 2)), x.index_select(1, src), 0) for x in (q, k, v, beta, g)
         )
-    elif pad:
+    # Dense copies: a preserve-format copy of a fused-conv column slice pins the compiled backward to one length's strides.
+    q, k, v = (x.transpose(1, 2).to(acc, memory_format = torch.contiguous_format) for x in (q, k, v))
+    beta, g = (x.transpose(1, 2).to(acc, memory_format = torch.contiguous_format) for x in (beta, g))
+    if not compiling and pad:
         q, k, v, beta, g = (torch.cat([x, x.new_zeros(B, H, pad, *x.shape[3:])], dim = 2) for x in (q, k, v, beta, g))
     q = (q * scale).reshape(B, H, N, C, K)
     k = k.reshape(B, H, N, C, K)
@@ -168,7 +171,7 @@ def _chunked(q, k, v, g, beta, scale, initial_state, output_final_state, mm_dtyp
     if seg is not None:
         # Padding is a document of its own.
         if compiling:
-            seg = seg.new_full((B, N * C), -2).index_copy_(1, tokens, seg)
+            seg = torch.where(real, seg.index_select(1, src), -2)
         elif pad:
             seg = torch.cat([seg, seg.new_full((B, pad), -2)], dim = 1)
         seg = seg.reshape(B, 1, N, C)

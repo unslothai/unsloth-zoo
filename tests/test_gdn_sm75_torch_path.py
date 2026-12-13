@@ -148,13 +148,17 @@ def test_compiles_fullgraph_one_graph_for_every_length():
     assert counters["stats"]["unique_graphs"] == 1
 
 
-@pytest.mark.parametrize("compiling", [False, True])
-def test_padding_saves_no_unpadded_activation_for_backward(monkeypatch, compiling):
-    """Both pads to whole chunks (eager cat, compiled index_put) keep at most the index for backward: index_copy /
-    index_add would save every unpadded [B, H, T, *] source (five fp32 activations per call on the T4 path)."""
-    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: compiling)
-    T = 100
-    ins = [x.float().requires_grad_() for x in _inputs(1, T, 2, 2, 16, 8)[:5]]
+@pytest.mark.parametrize("compiled", [False, True])
+def test_padding_saves_no_padded_activation_for_backward(compiled):
+    """Neither pad to whole chunks (eager cat, compiled gather) leaves a flat [B, N * C, H, *] / [B, H, N * C, *]
+    float tensor for backward: compiled, the min-cut partitioner must save the caller's inputs and recompute the pad
+    (index_put / index_copy pads cannot be recomputed and saved four padded float32 activations per call)."""
+    torch._dynamo.reset()
+    T, padded = 100, 128
+    ins = [x.half().requires_grad_() for x in _inputs(1, T, 2, 2, 16, 8)[:5]]
+    fn = G.torch_chunk_gated_delta_rule
+    if compiled:
+        fn = torch.compile(fn, backend = "aot_eager_decomp_partition", fullgraph = True, dynamic = True)
     saved = []
 
     def pack(t):
@@ -162,10 +166,10 @@ def test_padding_saves_no_unpadded_activation_for_backward(monkeypatch, compilin
         return t
 
     with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
-        o, _ = G.torch_chunk_gated_delta_rule(*ins, use_qk_l2norm_in_kernel = True)
-    o.sum().backward()
-    unpadded = [s for s in saved if s[1].is_floating_point and len(s[0]) >= 3 and s[0][1] == 2 and s[0][2] == T]
-    assert unpadded == []
+        o, _ = fn(*ins, use_qk_l2norm_in_kernel = True)
+    o.float().sum().backward()
+    flat = [s for s in saved if s[1].is_floating_point and len(s[0]) == 4 and padded in s[0][1:3]]
+    assert flat == []
 
 
 def test_packed_rows_compile_fullgraph_across_document_counts():
