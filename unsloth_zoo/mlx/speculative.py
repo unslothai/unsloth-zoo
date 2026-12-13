@@ -1324,6 +1324,7 @@ class SizedTreeBudget:
         self.prior_work = dict(tree_work)
         self._emitted, self._spent = _Ema(), _Ema()
         self._recent, self._yielded, self._probe_after = (_Ema(), _Ema()), 0, self.YIELD_PROBES[0]
+        self.yields = 0
         self._rounds, self._reply = 0, None
         self._reply_widths = set() if settle_each_reply else None
         self._best, self._unpriced = None, None
@@ -1347,20 +1348,29 @@ class SizedTreeBudget:
         trees, or its latest few, as sized and priced, emit more tokens a second than timed plain steps."""
         if state.stats.expected(RowPlan("draft", trained)) >= self.MIN_ROUND_TOKENS:
             return False
-        rate = self._rate()
-        if plain_seconds is None or rate is None:
-            return True
-        emitted, spent = self._recent
-        if rate * plain_seconds >= 1.0 or emitted.count and emitted.value / spent.value * plain_seconds >= 1.0:
+        rate, (emitted, spent) = self._rate(), self._recent
+        if plain_seconds is not None and (rate is not None and rate * plain_seconds >= 1.0
+                                          or emitted.count and emitted.value / spent.value * plain_seconds >= 1.0):
             self._probe_after, self._yielded = self.YIELD_PROBES[0], 0
             return False
         # The load's rate freezes while trees yield, so after a few yields trees run until one is sampled: a reply the
-        # trees serve well is not left to plain steps for a rate earlier replies set. Each sample that does not bring
-        # the recent rate above plain doubles the yields before the next.
+        # trees serve well is not left to plain steps for a rate earlier replies set, nor a load whose first replies
+        # were hard left without a rate. Each timed sample that does not bring the recent rate above plain doubles the
+        # yields before the next.
         if self._yielded >= self._probe_after:
             return False
         self._yielded += 1
+        self.yields += 1
         return True
+
+    def plain_window(self, length: int) -> int:
+        """A plain window the controller planned on a yield, cut where the next tree sample is due: each of its steps
+        counts as a yield, so a controller that keeps choosing plain windows cannot stretch the wait between samples."""
+        return max(1, min(length, self._probe_after - self._yielded + 1))
+
+    def plain_step(self) -> None:
+        """Credits a step, after its first, of a window planned on a yield."""
+        self._yielded = min(self._yielded + 1, self._probe_after)
 
     def _rate(self) -> float | None:
         return self._emitted.value / self._spent.value if self._emitted.count >= self.RATE_ROUNDS else None
@@ -1461,9 +1471,7 @@ class SizedTreeBudget:
             # still counts its tokens.
             self._recent[0].update(1 + len(ranks), self.RECENT_ALPHA)
             self._recent[1].update(self._cost(rows), self.RECENT_ALPHA)
-        if self._yielded >= self._probe_after:
-            self._probe_after = min(2 * self._probe_after, self.YIELD_PROBES[1])
-        self._yielded = 0
+        sampled, self._yielded = self._yielded >= self._probe_after, 0
         hot = not first_use
         if self._reply_widths is not None:
             hot = hot and rows in self._reply_widths
@@ -1472,6 +1480,8 @@ class SizedTreeBudget:
             if rows != self._best:
                 self._unpriced = rows, retesting
             return
+        if sampled:   # only a timed sample stretches the wait for the next
+            self._probe_after = min(2 * self._probe_after, self.YIELD_PROBES[1])
         win = self._durations[rows]
         prev = self._observed_duration(win) if win else None
         prev_round = self._last_sample_round[rows]
@@ -1970,8 +1980,12 @@ class SpeculativeEngine:
         direct = allowed and type(self.controller).plan is DraftController.plan and "plan" not in self.controller.__dict__
         states = self._states(skip_copy = direct)
         prepared, self._prepared_plan = self._prepared_plan, None
+        tree_budget = getattr(self.drafter, "tree_budget", None)
+        yields = getattr(tree_budget, "yields", None)
         if allowed:
             plan = self._direct_tree_plan(states) if direct else None
+            # A plain window planned because this step's trees yielded counts toward their next sample.
+            yielded = yields is not None and tree_budget.yields != yields
             if plan is None:
                 if direct:
                     for row, state in zip(self._rows, states):
@@ -1982,7 +1996,10 @@ class SpeculativeEngine:
                 plan = self._extend(plan, states)
                 if not direct:
                     plan = self._tree_plan(plan, states)
+                elif plan.kind == "plain" and yielded:
+                    plan = replace(plan, length = tree_budget.plain_window(plan.length))
         else:
+            yielded = False
             room = min((row.remaining for row in self._rows if row.remaining is not None), default = None)
             plan = RoundPlan("plain", self.controller.max_window if room is None else min(room, self.controller.max_window))
         if plan.kind != "round":
@@ -1995,7 +2012,11 @@ class SpeculativeEngine:
                     emitted = self._round(plan, states) if plan.kind == "round" else None
                 finally:
                     self._round_budget = None
+            plain = 0
             for taken in [emitted] if emitted is not None else self._plain(max(1, plan.length), states, waiting):
+                plain += emitted is None
+                if yielded and plain > 1:   # credited as decoded: a consumer may stop at EOS without resuming the window
+                    tree_budget.plain_step()
                 for row, tokens in zip(self._rows, taken):
                     if tokens or emitted is not None:
                         yield StepOutput(row.uid, tokens, row.finished, row.draft_n, row.draft_n_accepted, row.scores and row.scores[len(row.scores) - len(tokens) :])
@@ -2092,11 +2113,14 @@ class SpeculativeEngine:
         budget = getattr(self.drafter, "tree_budget", None)
         yields = getattr(budget, "yields_to_controller", None)
         # Tree rounds account the drafter's trained depth, so a controller capped below it keeps its chain.
+        # The yield is asked last: a sized budget counts it toward its next tree sample, which a row that could not run a
+        # tree would spend.
         if (budget is None or self.controller.fixed_depth or self.controller.max_depth < getattr(self.drafter, "trained_depth", 0)
-                or (yields is not None and yields(states[0], self.drafter.trained_depth, self.controller.plain_seconds()))
                 or not self.lm.__dict__.get("_unsloth_tree_verify") or plan.kind != "round" or len(plan.rows) != 1
                 or plan.rows[0].source != "draft" or (plan.split and not plan.trim) or self.controller._reference is not None
-                or self._rows[0].sample.temperature != 0 or not self._rows[0].history_only or _packed_kv(self._cache)):
+                or self._rows[0].sample.temperature != 0 or not self._rows[0].history_only or _packed_kv(self._cache)
+                or (states[0].remaining is not None and states[0].remaining <= 1)
+                or (yields is not None and yields(states[0], self.drafter.trained_depth, self.controller.plain_seconds()))):
             for row in self._rows:
                 if row.draft is not None:
                     row.draft.tree_rows = 0
