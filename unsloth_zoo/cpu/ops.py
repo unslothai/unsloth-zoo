@@ -1892,6 +1892,34 @@ def _logits_to_keep_as_index(model, input_ids, inputs_embeds, logits_to_keep):
     return torch.arange(length - logits_to_keep, length, device = tokens.device)
 
 
+def _vocab_parallel_ce(head, eligible = lambda: True):
+    """unsloth's vocab-parallel CE for a vocab-sharded lm_head, else None: the head's own forward all-gathers the logits.
+    eligible() is this rank's say on the batch; every tp rank must agree before either path enters its collectives."""
+    tp_native = sys.modules.get("unsloth.models.tp_native")
+    active = getattr(tp_native, "vocab_parallel_active", None)
+    if active is None or not getattr(head, "_unsloth_vocab_parallel", False) or not active(head):
+        return None
+    loss = tp_native.vocab_parallel_cross_entropy
+    try:
+        keeps = "recompute" in inspect.signature(loss).parameters
+    except (TypeError, ValueError):
+        keeps = False
+    if not keeps:
+        # Recomputing the projection in backward is slower on CPU than the gathered stock loss.
+        return None
+    forward = vars(head).get("forward", None)
+    ok = getattr(forward, "__func__", None) is getattr(tp_native, "_vocab_head_forward", None) and not any(
+        getattr(head, name, None) for name in ("_forward_hooks", "_forward_pre_hooks", "_backward_hooks", "_backward_pre_hooks")
+    ) and bool(eligible())  # a forward or hook layered over the head acts on the module call, which this path skips
+    group = vars(head).get("_unsloth_tp_group", None)
+    if group is not None and torch.distributed.is_available() and torch.distributed.is_initialized():
+        # A hook on one rank only would otherwise send that rank to the logits gather and the rest to the CE reduce.
+        flag = torch.tensor([int(ok)], dtype = torch.int32)
+        torch.distributed.all_reduce(flag, op = torch.distributed.ReduceOp.MIN, group = group)
+        ok = bool(flag.item())
+    return functools.partial(loss, recompute = False) if ok else None
+
+
 def chunked_ce_head_ready(model):
     """Whether the patched forward's chunked CE can run on this model's current head (else it returns full logits)."""
     head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
@@ -1991,8 +2019,23 @@ def patch_chunked_causal_lm_loss(model):
             if sq is not None:
                 result["log_sum_sq_probs"] = sq.view(batch_size, length)
             return result
+        vocab_ce = None
+        if head_weight is None and packed_head is None and transform is not None and torch.is_grad_enabled() \
+                and getattr(self, "_unsloth_cpu_chunked_ce_active", False) and not torch.compiler.is_compiling():
+            def eligible():
+                # The stock forward selects logits_to_keep positions; this path scores every position.
+                if kwargs.get("ignore_index", -100) != -100 or not isinstance(logits_to_keep, int) or logits_to_keep != 0:
+                    return False
+                given = shift_labels if shift_labels is not None else labels
+                tokens = input_ids if input_ids is not None else inputs_embeds
+                if given is None or tokens is None or given.shape[-1] != tokens.shape[1]:
+                    return False
+                # No supervised target: keep the stock loss (NaN mean, as chunked CE and transformers return).
+                return bool((given if shift_labels is not None else given[..., 1:]).ne(-100).any())
+            vocab_ce = _vocab_parallel_ce(head, eligible)
         if (labels is None and shift_labels is None) or not torch.is_grad_enabled() \
-                or not getattr(self, "_unsloth_cpu_chunked_ce_active", False) or (head_weight is None and packed_head is None):
+                or not getattr(self, "_unsloth_cpu_chunked_ce_active", False) \
+                or (head_weight is None and packed_head is None and vocab_ce is None):
             if shift_labels is not None:
                 kwargs["shift_labels"] = shift_labels
             logits_to_keep = _logits_to_keep_as_index(self, input_ids, inputs_embeds, logits_to_keep)
@@ -2017,7 +2060,13 @@ def patch_chunked_causal_lm_loss(model):
             **kwargs,
         )
         hidden = outputs.last_hidden_state if hasattr(outputs, "last_hidden_state") else outputs[0]
-        if packed_head is not None:
+        if vocab_ce is not None:
+            loss = vocab_ce(
+                head, hidden, labels if shift_labels is None else shift_labels, n_items = num_items_in_batch,
+                logit_softcapping = softcap or 0, logit_scale_multiply = logit_scale if logit_scale != 1.0 else 0,
+                shift = shift_labels is None,
+            )
+        elif packed_head is not None:
             loss = _packed_head_cross_entropy(
                 packed_head, hidden, labels, num_items_in_batch = num_items_in_batch, ignore_index = ignore_index,
                 shift_labels = shift_labels, softcap = softcap, logit_scale = logit_scale,
