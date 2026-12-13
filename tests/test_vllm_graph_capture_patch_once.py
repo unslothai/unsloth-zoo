@@ -150,7 +150,6 @@ def _fake_vllm_v2_only(monkeypatch, with_v2 = True):
         "vllm": types.SimpleNamespace(__version__ = "0.35.0"),
         "vllm.v1": module("vllm.v1"),
         "vllm.v1.worker": module("vllm.v1.worker"),
-        # vLLM 0.35 removed the V1 runner module.
         "vllm.v1.worker.gpu_model_runner": None,
     }
     if with_v2:
