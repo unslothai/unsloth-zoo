@@ -152,3 +152,112 @@ def test_no_grad_softcap_scoring_skips_the_slope():
         ops.cpu_chunked_log_probs(hidden, weight, None, targets, 1.0, None, final_logit_softcapping = 30.0,
                                   outputs = ())
     assert not shapes
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_bf16_head_gradient_avoids_emulated_bf16_gemm(monkeypatch, native):
+    from torch.utils._python_dispatch import TorchDispatchMode
+    monkeypatch.setattr(ops, "_native_bf16_gemm", lambda: native)
+    monkeypatch.setattr(ops, "_FP32_HEAD_BLOCK_ELEMENTS", 7 * 24)
+    torch.manual_seed(0)
+    n, hdim, vocab = 5, 24, 40
+    hidden = torch.randn(n, hdim).bfloat16().requires_grad_()
+    weight = torch.randn(vocab, hdim).bfloat16()
+    targets = torch.randint(0, vocab, (n,))
+    head_mms = []
+
+    class Mms(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+            if func in (torch.ops.aten.mm.default, torch.ops.aten.mm.out, torch.ops.aten.addmm.default,
+                        torch.ops.aten.addmm_.default, torch.ops.aten.addmm.out):
+                a, b = args[-2:] if func not in (torch.ops.aten.mm.default, torch.ops.aten.mm.out) else args[:2]
+                if a.shape[-1] != hdim:
+                    head_mms.append(b.dtype)
+            return func(*args, **(kwargs or {}))
+
+    with Mms():
+        lp = ops.cpu_chunked_log_probs(hidden, weight, None, targets, 1.0, None, outputs = ())[0]
+    assert head_mms == ([torch.bfloat16] if native else [torch.float32] * 6)
+    lp.sum().backward()
+    h = hidden.detach().float().requires_grad_()
+    ref = torch.log_softmax(h.bfloat16().float() @ weight.float().t(), -1).gather(-1, targets[:, None]).sum()
+    ref.backward()
+    torch.testing.assert_close(hidden.grad.float(), h.grad, atol = 2e-2, rtol = 2e-2)
+
+
+def _head_mm_dtypes(hdim):
+    from torch.utils._python_dispatch import TorchDispatchMode
+    seen = []
+
+    class Mms(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+            if func in (torch.ops.aten.mm.default, torch.ops.aten.mm.out, torch.ops.aten.addmm_.default):
+                a, b = args[:2] if func is not torch.ops.aten.addmm_.default else args[1:3]
+                if a.shape[-1] != hdim:
+                    seen.append(b.dtype)
+            return func(*args, **(kwargs or {}))
+    return Mms(), seen
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_bf16_sft_ce_hidden_gradient_avoids_emulated_bf16_gemm(monkeypatch, native):
+    monkeypatch.setattr(ops, "_native_bf16_gemm", lambda: native)
+    monkeypatch.setattr(ops, "_FP32_HEAD_BLOCK_ELEMENTS", 7 * 24)
+    torch.manual_seed(0)
+    n, hdim, vocab = 5, 24, 40
+    hidden, weight = torch.randn(n, hdim).bfloat16(), torch.randn(vocab, hdim).bfloat16()
+    labels = torch.randint(0, vocab, (n,))
+    labels[1] = -100
+    mode, seen = _head_mm_dtypes(hdim)
+    with torch.autocast("cpu", dtype = torch.bfloat16), mode:
+        total, grad_hidden, _ = ops._chunked_ce_forward_loop(hidden, weight, labels, 2, -100, True, False, False,
+                                                            amp_dtype = torch.bfloat16)
+    assert seen == ([torch.bfloat16] * 3 if native else [torch.float32] * 6 * 3)
+    h = hidden.float().requires_grad_()
+    logits = (h.bfloat16().float() @ weight.float().t())
+    ref = torch.nn.functional.cross_entropy(logits, labels, ignore_index = -100, reduction = "sum")
+    ref.backward()
+    torch.testing.assert_close(total, ref.detach(), atol = 1e-3, rtol = 1e-3)
+    torch.testing.assert_close(grad_hidden.float(), h.grad, atol = 2e-2, rtol = 2e-2)
+
+
+def test_fp32_hidden_under_bf16_autocast_avoids_emulated_bf16_gemm(monkeypatch):
+    monkeypatch.setattr(ops, "_native_bf16_gemm", lambda: False)
+    monkeypatch.setattr(ops, "_FP32_HEAD_BLOCK_ELEMENTS", 7 * 24)
+    torch.manual_seed(0)
+    n, hdim, vocab = 5, 24, 40
+    hidden, weight = torch.randn(n, hdim), torch.randn(vocab, hdim)
+    labels = torch.randint(0, vocab, (n,))
+    mode, seen = _head_mm_dtypes(hdim)
+    with torch.autocast("cpu", dtype = torch.bfloat16), mode:
+        _, grad_hidden, _ = ops._chunked_ce_forward_loop(hidden, weight, labels, 2, -100, True, False, False,
+                                                        amp_dtype = torch.bfloat16)
+    assert seen == [torch.float32] * 6 * 3
+    assert grad_hidden.dtype == torch.float32 and torch.equal(grad_hidden, grad_hidden.bfloat16().float())
+    h = hidden.requires_grad_()
+    with torch.autocast("cpu", dtype = torch.bfloat16):
+        logits = h @ weight.t()
+    torch.nn.functional.cross_entropy(logits.float(), labels, reduction = "sum").backward()
+    torch.testing.assert_close(grad_hidden, h.grad, atol = 2e-2, rtol = 2e-2)
+
+
+def test_float64_head_gradient_stays_float64(monkeypatch):
+    monkeypatch.setattr(ops, "_native_bf16_gemm", lambda: False)
+    torch.manual_seed(0)
+    hidden = torch.randn(4, 8, dtype = torch.float64).requires_grad_()
+    weight = torch.randn(12, 8, dtype = torch.float64)
+    targets = torch.randint(0, 12, (4,))
+    mode, seen = _head_mm_dtypes(8)
+    with mode:
+        lp = ops.cpu_chunked_log_probs(hidden, weight, None, targets, 1.0, None, outputs = ())[0]
+    assert seen == [torch.float64]
+
+def test_bf16_log_probs_gradient_compiles_fullgraph():
+    torch.manual_seed(0)
+    hidden = torch.randn(6, 16).bfloat16().requires_grad_()
+    weight, targets = torch.randn(32, 16).bfloat16(), torch.randint(0, 32, (6,))
+    fn = lambda h: ops.cpu_chunked_log_probs(h, weight, None, targets, 1.0, None, outputs = ())[0]  # noqa: E731
+    torch._dynamo.reset()
+    out = torch.compile(fn, fullgraph = True, backend = "eager")(hidden)
+    out.sum().backward()
+    assert hidden.grad is not None and torch.isfinite(hidden.grad.float()).all()

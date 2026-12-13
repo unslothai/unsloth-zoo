@@ -136,6 +136,11 @@ def _chunked_ce_forward_loop(hidden, weight, labels, chunk_rows, ignore_index, n
     lows = []
     grad_weight = None
     total = torch.zeros((), dtype = torch.float32)
+    amp_on, amp_now = _cpu_autocast_state()
+    bf16_amp = amp_on and amp_now == torch.bfloat16
+    emulated = (need_hidden_grad and not exact and (bf16_amp or hidden.dtype == mm_weight.dtype == torch.bfloat16)
+                and not _native_bf16_gemm())
+    fp_dtypes = (torch.bfloat16, torch.float32)
     for start in range(0, rows, chunk_rows):
         end = min(start + chunk_rows, rows)
         y = labels[start:end]
@@ -170,6 +175,8 @@ def _chunked_ce_forward_loop(hidden, weight, labels, chunk_rows, ignore_index, n
                 if exact:
                     with torch.autocast("cpu", enabled = False):
                         grad_hidden[start:end] = logits @ weight.float()
+                elif emulated and low.dtype in fp_dtypes and mm_weight.dtype in fp_dtypes:
+                    _low_head_mm(low, mm_weight, grad_hidden[start:end])
                 else:
                     grad_hidden[start:end] = low @ mm_weight
             if bf16_grad:
@@ -518,6 +525,23 @@ def _chunk_buffers(hidden, weight, rows):
     return torch.empty(rows, vocab, dtype = torch.float32, device = device), low
 
 
+_FP32_HEAD_BLOCK_ELEMENTS = 16 * 1024 * 1024
+
+
+def _low_head_mm(low, weight, out):
+    """out = low @ weight as the bf16 GEMM does, via fp32 GEMMs over vocab blocks: emulated bf16 GEMMs are very slow."""
+    vocab, hdim = weight.shape
+    block = max(1, _FP32_HEAD_BLOCK_ELEMENTS // max(1, hdim))
+    acc = None
+    with torch.autocast("cpu", enabled = False):  # autocast would cast the fp32 GEMMs back to bf16
+        for v in range(0, vocab, block):
+            part = low[:, v:v + block].to(torch.bfloat16).float()
+            head = weight[v:v + block].to(torch.bfloat16).float()
+            acc = torch.mm(part, head) if acc is None else acc.addmm_(part, head)
+            del part, head
+    return out.copy_(acc.bfloat16()) if acc is not None else out.zero_()
+
+
 class _ChunkedLogProbs(torch.autograd.Function):
     """One vocabulary pass per row chunk; d(log_prob)/d(hidden) is per row, so backward only rescales."""
 
@@ -537,6 +561,9 @@ class _ChunkedLogProbs(torch.autograd.Function):
         p_buffer = torch.empty_like(z_buffer) if entropy is not None else None
         slope_buffer = torch.empty_like(z_buffer) if need_grad and softcap is not None else None
         bias32 = bias.float() if bias is not None else None
+        # Under compile keep one bf16 GEMM: the capability probe reads /proc/cpuinfo, which Dynamo cannot trace.
+        native = (low is None or low.dtype != torch.bfloat16 or exact or not need_grad or hidden.device.type != "cpu"
+                  or torch.compiler.is_compiling() or _native_bf16_gemm())
         for start in range(0, n, rows):
             end = min(start + rows, n)
             y = targets[start:end].unsqueeze(-1)
@@ -573,7 +600,10 @@ class _ChunkedLogProbs(torch.autograd.Function):
                     grad_lp[start:end] = p.to(weight.dtype) @ weight
                 elif low is not None:
                     low[:end - start].copy_(p)
-                    torch.mm(low[:end - start], weight, out = grad_lp[start:end])
+                    if native:
+                        torch.mm(low[:end - start], weight, out = grad_lp[start:end])
+                    else:
+                        _low_head_mm(low[:end - start], weight, grad_lp[start:end])
                 else:
                     torch.mm(p, weight, out = grad_lp[start:end])
         ctx.save_for_backward(hidden, weight, bias, targets, grad_lp)

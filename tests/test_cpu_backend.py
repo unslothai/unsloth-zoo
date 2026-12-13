@@ -162,7 +162,9 @@ def test_chunked_ce_casts_an_fp32_head_once_under_autocast(amp):
     class HeadCasts(TorchDispatchMode):
         count = 0
         def __torch_dispatch__(self, func, types, args = (), kwargs = None):
-            if func is torch.ops.aten._to_copy.default and tuple(args[0].shape) in ((97, 16), (16, 97)):
+            # Low-precision casts only: CPUs without native bf16 upcast head blocks to fp32 for the hidden gradient.
+            if func is torch.ops.aten._to_copy.default and tuple(args[0].shape) in ((97, 16), (16, 97)) \
+                    and (kwargs or {}).get("dtype") in (torch.bfloat16, torch.float16):
                 HeadCasts.count += 1
             return func(*args, **(kwargs or {}))
 
