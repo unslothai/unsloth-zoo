@@ -124,7 +124,7 @@ _GPU_LOADER_KWARGS_REFUSED = {
     "qat_scheme": "qat_scheme (quantization aware training) is not supported on the CPU backend",
     "auto_model": "auto_model is not supported on the CPU backend, which loads AutoModelForCausalLM",
     "user_config": "user_config is not supported on the CPU backend",
-    "target_parameters": "target_parameters is not supported on the CPU backend",
+    "target_parameters": "target_parameters is a get_peft_model option, not a from_pretrained one",
 }
 
 
@@ -1626,6 +1626,8 @@ class FastCPUModel:
             # Reloaded LoRA checkpoint: a second get_peft_model would reset the saved adapter weights.
             _print("this model already has LoRA adapters, keeping them.")
             return model
+        # The caller's projection names, before any remap: they decide whether stacked experts are trained too.
+        requested_targets = _DEFAULT_TARGET_MODULES if target_modules is None else target_modules
         # A model built by the caller (not through from_pretrained) may have imported its modeling module since.
         from . import runtime as _runtime
         _runtime.apply_cpu_security_patches()
@@ -1673,6 +1675,26 @@ class FastCPUModel:
             target_modules = _with_fused_projections(list(target_modules), leaf_names)
         attention = kwargs.get("finetune_attention_modules", True)
         mlp = kwargs.get("finetune_mlp_modules", True)
+        if kwargs.get("target_parameters") is None and mlp and kwargs.get("finetune_language_layers", True):
+            layer_filter = [layers_to_transform] if isinstance(layers_to_transform, int) and \
+                not isinstance(layers_to_transform, bool) else (layers_to_transform or None)
+            replicated = bool(kwargs.get("layer_replication")) and layer_filter is not None
+            expert_parameters = _moe_expert_target_parameters(
+                model, requested_targets, None if replicated else layer_filter, layers_pattern,
+                kwargs.get("exclude_modules"))
+            blockers = ([f"lora_dropout = {lora_dropout}"] if lora_dropout else []) + \
+                [f"{key} = {kwargs[key]!r}" for key in _PARAM_WRAPPER_BLOCKERS if kwargs.get(key)]
+            if init_lora_weights not in (True, False, "gaussian") or loftq_config is not None:
+                blockers.append(f"init_lora_weights = {init_lora_weights!r}")
+            if replicated:
+                blockers.append("layer_replication with layers_to_transform")
+            if expert_parameters and blockers:
+                _print(f"{', '.join(blockers)} cannot apply to the stacked MoE expert weights "
+                       f"{expert_parameters} (PEFT target_parameters), so they will NOT be trained. Drop "
+                       f"{'it' if len(blockers) == 1 else 'them'} to train the experts too.")
+            elif expert_parameters:
+                kwargs["target_parameters"] = expert_parameters
+                _print(f"MoE model: enabling LoRA on the stacked expert weights {expert_parameters}.")
         if not attention and not mlp and target_modules != "all-linear":
             raise RuntimeError(
                 "Unsloth: No modules to finetune - please select to finetune the attention and/or the mlp modules!"
@@ -1732,6 +1754,8 @@ class FastCPUModel:
         _install_wrapped_linear_lora(model)
         peft_model = get_peft_model(model, config)
         _portable_wrapped_linear_targets(peft_model)
+        if mlp:
+            _warn_frozen_expert_stacks(peft_model, requested_targets)
         _frozen_bf16_for(peft_model, training = True)  # after PEFT froze the base weights
         if lora_dtype is not None:
             model_dtype = _model_dtype(model)
@@ -1893,6 +1917,82 @@ def _cpu_layer_targets(model, targets, layers, pattern):
     return selected
 
 
+_MOE_MLP_LEAVES = frozenset(("gate_proj", "up_proj", "down_proj", "gate_up_proj"))
+_PARAM_WRAPPER_BLOCKERS = ("use_dora", "lora_bias", "fan_in_fan_out", "velora_config", "kasa_config",
+                           "alora_invocation_tokens", "arrow_config", "monteclora_config", "use_bdlora")
+
+
+def _moe_expert_target_parameters(model, requested, layers = None, pattern = None, exclude_modules = None):
+    """target_parameters for stacked expert weights named by requested MLP leaves; target_modules cannot reach them."""
+    regex = requested if isinstance(requested, str) and requested not in _MOE_MLP_LEAVES else None
+    if isinstance(requested, str):
+        requested = [] if regex else [requested]
+    wanted = {t for t in requested or () if isinstance(t, str) and t in _MOE_MLP_LEAVES}
+    if not wanted and not regex:
+        return None
+    leaves = []
+    if wanted & {"gate_proj", "up_proj", "gate_up_proj"}:
+        leaves.append("gate_up_proj")
+    if "down_proj" in wanted:
+        leaves.append("down_proj")
+    stacked = {}
+    for module_name, module in model.named_modules():
+        if isinstance(module, torch.nn.Linear) or module_name.rsplit(".", 1)[-1] != "experts":
+            continue
+        for param_name, param in module.named_parameters(recurse = False):
+            # Packed / low-bit stacks (GGUF blocks, fp8) cannot take a ParamWrapper delta.
+            if param.dim() >= 3 and param.is_floating_point() and not _is_low_bit_float(param.dtype):
+                stacked.setdefault(param_name, []).append((module_name, param_name))
+    if regex:
+        return None  # PEFT may still reach them (its own MoE conversion); _warn_frozen_expert_stacks checks after
+    if "gate_up_proj" in leaves and "gate_up_proj" not in stacked:
+        leaves.remove("gate_up_proj")
+        leaves[:0] = [leaf for leaf in ("gate_proj", "up_proj")
+                      if leaf in stacked and (leaf in wanted or "gate_up_proj" in wanted)]
+    selectors = None
+    if layers is not None:
+        patterns = [pattern] if isinstance(pattern, str) else list(pattern or [])
+        selectors = [re.compile(rf"(?:^|.*?\.)(?:{p})\.(?P<idx>\d+)\.") for p in patterns if p] or \
+            [re.compile(r".*?\.[^.]*\.(?P<idx>\d+)\.")]
+    kept, skipped = [], False
+    for leaf in leaves:
+        for module_name, param_name in stacked.get(leaf, ()):
+            if exclude_modules and (_lora_targets(exclude_modules, module_name) or
+                                    _lora_targets(exclude_modules, f"{module_name}.{param_name}")):
+                skipped = True
+                continue
+            if selectors is not None:
+                match = next((m for m in (s.match(module_name + ".") for s in selectors) if m), None)
+                if match is None or int(match.group("idx")) not in layers:
+                    skipped = True
+                    continue
+            kept.append((module_name, param_name))
+    # Suffix form (as on GPU) unless a filter dropped stacks: PEFT matches by suffix, so the dropped ones would return.
+    out = [f"{m}.{p}" if skipped else ".".join(m.split(".")[-2:] + [p]) for m, p in kept]
+    return list(dict.fromkeys(out)) or None
+
+
+def _warn_frozen_expert_stacks(peft_model, requested):
+    if not isinstance(requested, str) or requested in _MOE_MLP_LEAVES:
+        return
+    if not re.search(r"gate|up_proj|down|mlp|expert|all-linear", requested):
+        return
+    from peft.tuners.lora.layer import ParamWrapper
+    stacked, wrapped = {}, set()
+    for name, module in peft_model.named_modules():
+        if isinstance(module, ParamWrapper):
+            wrapped.add((id(module.get_base_layer()), module.parameter_name))
+        elif ".experts" in f".{name}" and not isinstance(module, torch.nn.Linear):
+            for n, p in module.named_parameters(recurse = False):
+                if p.dim() >= 3:
+                    stacked[(id(module), n)] = n
+    frozen = sorted({n for key, n in stacked.items() if key not in wrapped})
+    if frozen:
+        _print(f"target_modules = {requested!r} does not reach the stacked MoE expert weights {frozen}, so they "
+               "will NOT be trained. Pass a list such as ['q_proj', 'k_proj', 'v_proj', 'o_proj', 'gate_proj', "
+               "'up_proj', 'down_proj'] to train them.")
+
+
 def _with_fused_projections(target_modules, leaf_names):
     """Add fused projections for split names, else Llama-style targets freeze Phi-3's Q/K/V."""
     out = list(target_modules)
@@ -2021,6 +2121,8 @@ def _portable_wrapped_linear_targets(peft_model):
             lora = getattr(module, "lora_A", None), getattr(module, "lora_embedding_A", None)
             if not hasattr(module, "base_layer") or not any(hasattr(d, "keys") and adapter_name in d for d in lora):
                 continue
+            if hasattr(module, "parameter_name"):
+                continue  # PEFT ParamWrapper (stacked experts): reloaded via target_parameters, which collides here
             wrapped.append(name)
             if name.endswith(".linear"):
                 parent = base_model.get_submodule(name[: -len(".linear")])
