@@ -67,11 +67,11 @@ def _run(tmp_path, kind):
         trainer_cls, config_cls = getattr(trl, kind + "Trainer"), getattr(trl, kind + "Config")
         from trl.models import unwrap_model_for_generation
     except Exception as error:  # noqa: BLE001 - an incompatible optional vLLM breaks the import
-        pytest.skip(f"trl.{kind}Trainer unavailable: {error}")
+        pytest.skip(reason = f"trl.{kind}Trainer unavailable: {error}")
     if "gradient_checkpointing_kwargs" in inspect.signature(unwrap_model_for_generation).parameters:
-        pytest.skip("this TRL restores the training checkpoint options itself")
+        pytest.skip(reason = "this TRL passes gradient_checkpointing_kwargs to unwrap_model_for_generation and restores the options itself")
     if not hasattr(trainer_cls, "_generate_single_turn"):
-        pytest.skip("this TRL generates outside _generate_single_turn")
+        pytest.skip(reason = "TRL 0.22 / 0.23 generate inline in _generate_and_score_completions; the fix wraps _generate_single_turn only")
     from datasets import Dataset
     from unsloth_zoo.cpu import loader
     from unsloth_zoo.cpu.trainer import install_cpu_training_defaults
