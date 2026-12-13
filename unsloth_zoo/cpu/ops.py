@@ -1774,16 +1774,40 @@ def chunked_ce_head_ready(model):
     return _lm_head_transform(model) is not None
 
 
+_MOE_CE_HEADS = {
+    "mixtral": "MixtralForCausalLM",
+    "olmoe": "OlmoeForCausalLM",
+    "qwen2_moe": "Qwen2MoeForCausalLM",
+    "qwen3_moe": "Qwen3MoeForCausalLM",
+}
+
+
+# 1024-row floor: measured faster than the stock head + CE (fp32, bf16); the ~110-row default was up to 47% slower in fp32.
+_MOE_CE_MIN_ROWS = 1024
+
+
+def _moe_ce_chunk_rows(weight):
+    if "UNSLOTH_CPU_CE_CHUNK_ELEMENTS" in os.environ:
+        return None
+    return max(_MOE_CE_MIN_ROWS, 16 * 1024 * 1024 // max(1, weight.shape[0]))
+
+
 def patch_chunked_causal_lm_loss(model):
     """Routes training forwards with labels through chunked_linear_cross_entropy, per instance; logits come back None,
     so unsloth_zoo.cpu.trainer makes TRL skip logits-only metrics. Returns True when installed."""
     if os.environ.get("UNSLOTH_CPU_CHUNKED_CE", "1") == "0":
         return False
-    if _lm_head_transform(model) is None:
+    kind = getattr(getattr(model, "config", None), "model_type", None)
+    moe = (type(model).__name__ == _MOE_CE_HEADS.get(kind)
+           and type(model).__module__ == f"transformers.models.{kind}.modeling_{kind}")
+    if moe:
+        if getattr(model.config, "output_router_logits", False) or not _plain_head_and_inner(model):
+            return False
+    elif _lm_head_transform(model) is None:
         return False
-    if getattr(model, "_unsloth_cpu_chunked_ce", False):
+    if getattr(model, "_unsloth_cpu_chunked_ce", False) or vars(model).get("_unsloth_cpu_moe_ce"):
         return True
-    transformed = not _plain_lm_head(model)
+    transformed = not moe and not _plain_lm_head(model)
     from transformers.modeling_outputs import CausalLMOutputWithPast
 
     original_forward = model.forward
@@ -1872,6 +1896,7 @@ def patch_chunked_causal_lm_loss(model):
                 hidden, head_weight, labels,
                 num_items_in_batch = num_items_in_batch, shift_labels = shift_labels, ignore_index = ignore_index,
                 softcap = softcap, logit_scale = logit_scale, head_grad_link = link,
+                chunk_rows = _moe_ce_chunk_rows(head_weight) if moe else None,
             )
         return CausalLMOutputWithPast(
             loss = loss, logits = None,
@@ -1880,6 +1905,22 @@ def patch_chunked_causal_lm_loss(model):
             hidden_states = getattr(outputs, "hidden_states", None),
             attentions = getattr(outputs, "attentions", None),
         )
+
+    if moe:
+        if original_func is None:
+            return False
+
+        # Non-SFT, positional-arg and router-logit calls take the stock forward. Do not opt this head into preference scoring or auto-GC.
+        @functools.wraps(original_func)
+        def moe_forward(self, *args, **kwargs):
+            if (not args and getattr(self, "_unsloth_cpu_chunked_ce_active", False)
+                    and not kwargs.get("output_router_logits") and not self.config.output_router_logits):
+                return forward(self, **kwargs)
+            return original_func(self, *args, **kwargs)
+
+        model.forward = types.MethodType(moe_forward, model)
+        model._unsloth_cpu_moe_ce = True
+        return True
 
     model.forward = types.MethodType(forward, model)
     model._unsloth_cpu_chunked_ce = True

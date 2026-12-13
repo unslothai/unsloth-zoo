@@ -1545,8 +1545,9 @@ class FastCPUModel:
             for param in model.parameters():
                 param.requires_grad_(True)
             FastCPUModel._prepare(model, use_gradient_checkpointing)
-        chunked = False if return_logits else patch_chunked_causal_lm_loss(model)
+        # Chunked CE is off with return_logits, so the GA-aware router loss carries the aux loss.
         patch_cpu_router_aux_ga(model)
+        chunked = False if return_logits else patch_chunked_causal_lm_loss(model)
         _print(
             f"{type(model).__name__} on {torch.get_num_threads()} CPU threads. "
             f"dtype = {dtype}, 4-bit = {use_4bit}"

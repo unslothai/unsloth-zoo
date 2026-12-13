@@ -1435,6 +1435,14 @@ def _count_sft_tokens(trainer, model, inputs):
     metrics[mode]["num_tokens"] = [trainer._total_train_tokens]
 
 
+def _trl_fused_lm_head_available():
+    try:
+        import trl.trainer.utils as trl_utils
+    except Exception:
+        return False
+    return hasattr(trl_utils, "add_fused_lm_head")
+
+
 def _patch_sft_compute_loss(sft_trainer_cls):
     """Chunked CE returns no logits; TRL's entropy / token-accuracy metrics need them. Skip just those."""
     original = sft_trainer_cls.compute_loss
@@ -1451,6 +1459,23 @@ def _patch_sft_compute_loss(sft_trainer_cls):
             if candidate is not None and vars(candidate).get("_unsloth_cpu_chunked_ce", False):
                 chunked = candidate
                 break
+            if (candidate is not None and vars(candidate).get("_unsloth_cpu_moe_ce")
+                    and not return_outputs and not inputs.get("output_router_logits")
+                    and "logits_to_keep" not in inputs and "num_logits_to_keep" not in inputs
+                    and "labels" in inputs and not hasattr(candidate, "_loss_function")
+                    and not candidate.config.output_router_logits and not getattr(self, "aux_loss_enabled", False)
+                    and getattr(self, "compute_loss_func", None) is None and getattr(self, "label_smoother", None) is None
+                    # Defer to TRL's fused LM head when present: it skips full logits, keeps metrics and casts mixed head dtypes.
+                    and not _trl_fused_lm_head_available()):
+                from .ops import _plain_head_weight
+                from transformers.loss.loss_utils import ForCausalLMLoss
+                weight = _plain_head_weight(candidate.get_output_embeddings())
+                hooks = torch.nn.modules.module
+                if (weight is not None and weight.device.type == "cpu" and candidate.loss_function is ForCausalLMLoss
+                        and not (hooks._global_forward_hooks or hooks._global_forward_pre_hooks
+                                 or hooks._global_backward_hooks or getattr(hooks, "_global_backward_pre_hooks", None))):
+                    chunked = candidate
+                    break
         if chunked is None:
             return original(self, model, inputs, return_outputs = return_outputs, num_items_in_batch = num_items_in_batch, **kwargs)
         if not torch.is_grad_enabled():
