@@ -100,3 +100,55 @@ def test_entropy_or_grad_keeps_the_gradient_path(monkeypatch):
     lp = ops.cpu_chunked_log_probs(hidden.requires_grad_(), weight, None, targets, 1.0, None, outputs = ())[0]
     lp.sum().backward()
     assert hidden.grad is not None
+
+
+@pytest.mark.parametrize("vocab", [64, 32768])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_no_grad_scoring_keeps_confident_log_probs(dtype, vocab):
+    # Leads of 5..30 over the other logits, target at index 0 or random: z_t - logsumexp rounds log p_t to 0 (or
+    # absorbs the other classes into exp(0) = 1) in fp32; the fast path must match float64 and the gradient path.
+    torch.manual_seed(0)
+    n = 16
+    targets = torch.randint(0, vocab, (n,))
+    targets[: n // 2] = 0
+    hidden = torch.randn(n, vocab) * 0.5
+    hidden[torch.arange(n), targets] += torch.linspace(5.0, 30.0, n)
+    weight = torch.eye(vocab)
+    hidden, weight = hidden.to(dtype), weight.to(dtype)
+    with torch.no_grad():
+        lp = ops.cpu_chunked_log_probs(hidden, weight, None, targets, 1.0, None, outputs = ())[0]
+    ref = torch.log_softmax((hidden @ weight.t()).double(), -1).gather(-1, targets[:, None]).squeeze(-1)
+    assert (ref < 0).all() and (ref > -1e-7).any()
+    assert (lp < 0).all()
+    torch.testing.assert_close(lp.double(), ref, atol = 0, rtol = 1e-4)
+    grad_lp = ops.cpu_chunked_log_probs(hidden.clone().requires_grad_(), weight, None, targets, 1.0, None,
+                                        outputs = ())[0].detach()
+    torch.testing.assert_close(lp, grad_lp, atol = 0, rtol = 1e-4)
+
+
+def test_no_grad_scoring_single_finite_logit():
+    bias = torch.full((6,), float("-inf"))
+    bias[2] = 0.0
+    with torch.no_grad():
+        lp = ops.cpu_chunked_log_probs(torch.randn(3, 4), torch.randn(6, 4), bias, torch.tensor([2, 2, 1]), 1.0,
+                                       None, outputs = ())[0]
+    assert lp[:2].eq(0).all() and torch.isneginf(lp[2])
+
+
+def test_no_grad_softcap_scoring_skips_the_slope():
+    # The no-grad path never needs d(capped)/d(raw): no [rows, V] slope tensors per chunk.
+    shapes = []
+    hidden, weight, targets = torch.randn(9, 8), torch.randn(50, 8), torch.randint(0, 50, (9,))
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class Allocs(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+            out = func(*args, **(kwargs or {}))
+            if func in (torch.ops.aten.mul.Tensor, torch.ops.aten.rsub.Scalar) and out.dim() == 2:
+                shapes.append(tuple(out.shape))
+            return out
+
+    with torch.no_grad(), Allocs():
+        ops.cpu_chunked_log_probs(hidden, weight, None, targets, 1.0, None, final_logit_softcapping = 30.0,
+                                  outputs = ())
+    assert not shapes

@@ -484,8 +484,9 @@ def _transformed_logits(hidden, weight, bias, inv_t, softcap, logit_scale):
     return logits * inv_t, slope
 
 
-def _transformed_logits_into(hidden, weight, bias, inv_t, softcap, logit_scale, out, low = None):
-    """In-place _transformed_logits into `out`, bitwise equal to it."""
+def _transformed_logits_into(hidden, weight, bias, inv_t, softcap, logit_scale, out, low = None,
+                             need_slope = True, slope_out = None):
+    """In-place _transformed_logits into `out`, bitwise equal to it; a softcap slope goes into `slope_out` if given."""
     m = hidden.shape[0]
     z = out[:m]
     if low is not None:
@@ -500,7 +501,10 @@ def _transformed_logits_into(hidden, weight, bias, inv_t, softcap, logit_scale, 
     slope = logit_scale * inv_t
     if softcap is not None:
         capped = z.div_(softcap).tanh_()
-        slope = (1 - capped * capped) * slope
+        if need_slope and slope_out is None:
+            slope = (1 - capped * capped) * slope
+        elif need_slope:
+            slope = torch.mul(capped, capped, out = slope_out[:m]).neg_().add_(1).mul_(slope)
         z.mul_(softcap)
     if inv_t != 1.0:
         z.mul_(inv_t)
@@ -509,8 +513,9 @@ def _transformed_logits_into(hidden, weight, bias, inv_t, softcap, logit_scale, 
 
 def _chunk_buffers(hidden, weight, rows):
     vocab = weight.shape[0]
-    low = torch.empty(rows, vocab, dtype = hidden.dtype) if hidden.dtype != torch.float32 else None
-    return torch.empty(rows, vocab, dtype = torch.float32), low
+    device = hidden.device
+    low = torch.empty(rows, vocab, dtype = hidden.dtype, device = device) if hidden.dtype != torch.float32 else None
+    return torch.empty(rows, vocab, dtype = torch.float32, device = device), low
 
 
 class _ChunkedLogProbs(torch.autograd.Function):
@@ -529,12 +534,13 @@ class _ChunkedLogProbs(torch.autograd.Function):
         # Reused buffers: per-chunk [rows, V] allocations cost page faults.
         z_buffer, low = _chunk_buffers(hidden, weight, min(rows, n))
         p_buffer = torch.empty_like(z_buffer) if entropy is not None else None
+        slope_buffer = torch.empty_like(z_buffer) if need_grad and softcap is not None else None
         bias32 = bias.float() if bias is not None else None
         for start in range(0, n, rows):
             end = min(start + rows, n)
             y = targets[start:end].unsqueeze(-1)
             z, slope = _transformed_logits_into(hidden[start:end], weight, bias32, inv_t, softcap, logit_scale,
-                                                z_buffer, low)
+                                                z_buffer, low, need_slope = need_grad, slope_out = slope_buffer)
             if mean is not None:
                 mean[start:end] = z.mean(-1)
             if top1 is not None:
@@ -562,6 +568,8 @@ class _ChunkedLogProbs(torch.autograd.Function):
                 if exact:
                     with torch.autocast("cpu", enabled = False):
                         grad_lp[start:end] = p @ weight.float()
+                elif grad_lp.device != p.device:
+                    grad_lp[start:end] = p.to(weight.dtype) @ weight
                 elif low is not None:
                     low[:end - start].copy_(p)
                     torch.mm(low[:end - start], weight, out = grad_lp[start:end])
@@ -655,13 +663,21 @@ def _scored_log_probs(hidden, weight, bias, targets, inv_t, softcap, logit_scale
     bias = bias.float() if bias is not None else None
     for start in range(0, n, rows):
         end = min(start + rows, n)
-        z, _ = _transformed_logits_into(hidden[start:end], weight, bias, inv_t, softcap, logit_scale, z_buffer, low)
+        z, _ = _transformed_logits_into(hidden[start:end], weight, bias, inv_t, softcap, logit_scale, z_buffer, low,
+                                        need_slope = False)
         if mean is not None:
             mean[start:end] = z.mean(-1)
         if top1 is not None:
             top1[start:end] = z.argmax(-1) == targets[start:end]
+        # log p_t = -softplus(logsumexp(others) - z_t), not z_t - logsumexp(all): that rounds a p_t near 1 to
+        # log p_t = 0 (softmax collapse), as _softmax_without_collapse avoids on the gradient path.
+        y = targets[start:end].unsqueeze(-1)
+        target = z.gather(-1, y).squeeze(-1)
+        top, arg = z.scatter_(-1, y, float("-inf")).max(-1)
         torch._log_softmax(z, -1, False, out = z)
-        log_probs[start:end] = z.gather(-1, targets[start:end].unsqueeze(-1)).squeeze(-1)
+        others = top - z.gather(-1, arg.unsqueeze(-1)).squeeze(-1)
+        others = torch.where(torch.isneginf(top), top, others)
+        log_probs[start:end] = -F.softplus(others - target)
     return log_probs, None, None, mean, top1
 
 
