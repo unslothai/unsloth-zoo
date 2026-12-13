@@ -1403,6 +1403,46 @@ def _densify_packed_heads(trainer):
     return decoded
 
 
+def _preserve_cpu_rollout_checkpointing(trainer):
+    # Older TRL restores checkpointing with a bare enable(), losing every_n_layers,
+    # offload and checkpoint kwargs. Leave the checkpoint functions and hooks in place.
+    import inspect
+    import sys
+
+    generate = getattr(trainer, "_generate_single_turn", None)
+    module = getattr(generate, "__module__", None)
+    if module not in ("trl.trainer.grpo_trainer", "trl.trainer.rloo_trainer"):
+        return
+    unwrap = getattr(sys.modules.get(module), "unwrap_model_for_generation", None)
+    if getattr(generate, "_unsloth_cpu_restore_gc", False) or unwrap is None:
+        return
+    try:
+        if "gradient_checkpointing_kwargs" in inspect.signature(unwrap).parameters:
+            return
+    except (ValueError, TypeError):
+        return
+
+    @functools.wraps(generate)
+    def generate_single_turn(*args, **kwargs):
+        model = trainer.model
+        if (getattr(trainer, "use_vllm", False) or not hasattr(model, "_unsloth_cpu_load_mode")
+                or not _is_activation_checkpointing(model)):
+            return generate(*args, **kwargs)
+        # Only the modules that own the checkpoint function, not forwarding PEFT wrappers.
+        active = [m for m in model.modules() if "_gradient_checkpointing_func" in vars(m)
+                  and getattr(m, "gradient_checkpointing", False) is True]
+        try:
+            for m in active:
+                m.gradient_checkpointing = False
+            return generate(*args, **kwargs)
+        finally:
+            for m in active:
+                m.gradient_checkpointing = True
+
+    generate_single_turn._unsloth_cpu_restore_gc = True
+    trainer._generate_single_turn = generate_single_turn
+
+
 def _patch_cpu_preference_trainers(trainer_cls):
     """Trainer.__init__ builds the accelerator once per trainer: the hook that sees every TRL trainer instance without
     importing trl.experimental (which warns on import)."""
@@ -1414,6 +1454,7 @@ def _patch_cpu_preference_trainers(trainer_cls):
     def create_accelerator_and_postprocess(self, *args, **kwargs):
         result = original(self, *args, **kwargs)
         _densify_packed_heads(self)
+        _preserve_cpu_rollout_checkpointing(self)
         try:
             _install_chunked_preference_forward(self)
         except Exception:
