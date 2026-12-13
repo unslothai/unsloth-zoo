@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Frozen-head CPU log-probs: no-grad scoring (reference / old-policy log-probs) takes the buffer-reusing
-log_softmax path and matches the float64 reference and the gradient path; both use 256+ row chunks."""
-
 import os
 
 os.environ.setdefault("UNSLOTH_IS_PRESENT", "1")
@@ -51,13 +48,13 @@ def test_no_grad_scoring_matches_reference(dtype, bias, softcap, scale, temperat
     weight = torch.randn(vocab, hdim) * 0.5
     b = torch.randn(vocab) if bias else None
     if bias:
-        b[5] = float("-inf")  # a masked token keeps a -inf log-prob, finite elsewhere
+        b[5] = float("-inf")
     targets = torch.randint(0, vocab, (n,))
     targets[0] = 5 if bias else targets[0]
     calls = []
     original = ops._scored_log_probs
     monkeypatch.setattr(ops, "_scored_log_probs", lambda *a: calls.append(1) or original(*a))
-    monkeypatch.setenv("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", str(8 * vocab))  # several chunks and a ragged last one
+    monkeypatch.setenv("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", str(8 * vocab))
     with torch.no_grad():
         lp, ent, sq, mean, top1 = ops.cpu_chunked_log_probs(
             hidden.to(dtype), weight.to(dtype), b.to(dtype) if bias else None, targets, temperature, None,
@@ -70,7 +67,6 @@ def test_no_grad_scoring_matches_reference(dtype, bias, softcap, scale, temperat
     torch.testing.assert_close(lp[finite].double(), ref_lp[finite], atol = 2e-5, rtol = 1e-5)
     torch.testing.assert_close(mean.double(), ref_mean, atol = 2e-5, rtol = 1e-5)
     assert torch.equal(top1, ref_top1)
-    # The gradient path (hidden requires grad) returns the same log-probs within float32 rounding.
     grad_lp = ops.cpu_chunked_log_probs(
         hidden.to(dtype).requires_grad_(), weight.to(dtype), b.to(dtype) if bias else None, targets, temperature, None,
         final_logit_softcapping = softcap, logit_scale = scale, outputs = ())[0].detach()
@@ -79,10 +75,8 @@ def test_no_grad_scoring_matches_reference(dtype, bias, softcap, scale, temperat
 
 @pytest.mark.parametrize("hidden_grad", [False, True])
 def test_frozen_head_chunk_floor(monkeypatch, hidden_grad):
-    """Without the env override a frozen head (no-grad scoring and the policy's hidden-gradient pass) scores
-    max(_SCORE_MIN_ROWS, _SCORE_CHUNK_ELEMENTS // V) rows per GEMM, not the trainable head's 16M-element budget."""
     monkeypatch.delenv("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", raising = False)
-    vocab = 16 * 1024 * 1024 // 64 + 1  # the gradient path's budget would allow only 63 rows
+    vocab = 16 * 1024 * 1024 // 64 + 1  # trainable-head budget gives only 63 rows
     hidden, weight = torch.randn(400, 4), torch.randn(vocab, 4)
     rows = []
     real_mm = torch.mm

@@ -485,8 +485,7 @@ def _transformed_logits(hidden, weight, bias, inv_t, softcap, logit_scale):
 
 
 def _transformed_logits_into(hidden, weight, bias, inv_t, softcap, logit_scale, out, low = None):
-    """_transformed_logits into the reused fp32 buffer `out` (`low`: the head-dtype GEMM buffer), in place; bitwise
-    equal (a unit scale or temperature skips its multiply)."""
+    """In-place _transformed_logits into `out`, bitwise equal to it."""
     m = hidden.shape[0]
     z = out[:m]
     if low is not None:
@@ -509,7 +508,6 @@ def _transformed_logits_into(hidden, weight, bias, inv_t, softcap, logit_scale, 
 
 
 def _chunk_buffers(hidden, weight, rows):
-    """Reused [rows, V] fp32 logits buffer and, for a bf16 / fp16 head, the head-dtype GEMM output buffer."""
     vocab = weight.shape[0]
     low = torch.empty(rows, vocab, dtype = hidden.dtype) if hidden.dtype != torch.float32 else None
     return torch.empty(rows, vocab, dtype = torch.float32), low
@@ -528,7 +526,7 @@ class _ChunkedLogProbs(torch.autograd.Function):
         log_probs, entropy, sq, mean = new("log_probs"), new("entropy"), new("log_sum_sq_probs"), new("mean_logits")
         top1 = new("is_top1", torch.bool)
         rowdot = lambda x, y: torch.einsum("ij,ij->i", x, y)  # noqa: E731
-        # Reused chunk buffers: a fresh [rows, V] allocation per chunk costs page faults on every chunk.
+        # Reused buffers: per-chunk [rows, V] allocations cost page faults.
         z_buffer, low = _chunk_buffers(hidden, weight, min(rows, n))
         p_buffer = torch.empty_like(z_buffer) if entropy is not None else None
         bias32 = bias.float() if bias is not None else None
@@ -641,17 +639,13 @@ def sft_scoring_rows(vocab):
     return max(_SFT_SCORING_MIN_ROWS, 16 * 1024 * 1024 // max(1, vocab))
 
 
-# Frozen-head log-prob chunks hold max(256 rows, 64M logits) (441 rows, 270 MB fp32 at a 152K vocabulary): every chunk
-# streams the whole [V, H] head through its GEMMs, so 110-row chunks read the head 10x per 1K rows and small GEMMs run
-# well under peak (bf16 AMX most of all), which made chunked scoring slower than full logits.
+# Frozen-head chunks stay large: each chunk re-streams the whole [V, H] head, and small GEMMs run far below peak.
 _SCORE_MIN_ROWS = 256
 _SCORE_CHUNK_ELEMENTS = 64 * 1024 * 1024
 
 
 def _scored_log_probs(hidden, weight, bias, targets, inv_t, softcap, logit_scale, rows, outputs):
-    """No-grad log p(targets) (+ mean logits / top-1) in row chunks for reference / old-policy scoring. Two reused
-    [rows, V] buffers (no fresh allocation per chunk) and one fused in-place log_softmax instead of the gradient
-    path's max / exp / scatter / sum / divide passes; same fp32 math on the head-dtype logits."""
+    """No-grad log p(targets) (+ mean logits / top-1) in reused row chunks, for reference / old-policy scoring."""
     n = hidden.shape[0]
     rows = min(rows, n)
     z_buffer, low = _chunk_buffers(hidden, weight, rows)
@@ -692,7 +686,6 @@ def cpu_chunked_log_probs(hidden, weight, bias, targets, temperature, chunk_size
     inv_t = 1.0 / temperature
     head_grad = torch.is_grad_enabled() and (weight.requires_grad or (bias is not None and bias.requires_grad))
     if not rows:
-        # A caller's rows (sft_scoring_rows) win; otherwise ~64 MB chunks, a frozen head at least _SCORE_* rows.
         vocab = max(1, weight.shape[0])
         rows = max(1, int(os.environ.get("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", 16 * 1024 * 1024)) // vocab)
         if not head_grad and "UNSLOTH_CPU_CE_CHUNK_ELEMENTS" not in os.environ:
