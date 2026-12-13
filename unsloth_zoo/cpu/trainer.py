@@ -1477,15 +1477,107 @@ def _trl_fused_lm_head_available():
     return hasattr(trl_utils, "add_fused_lm_head")
 
 
+def _cpu_sft_token_metrics(trainer, model, inputs, num_items, target_entropy = False):
+    """Loss, entropy and token accuracy of TRL < 1.15's compute_loss from row-chunked head scores; None keeps the dense path.
+    target_entropy: entropy over the shifted targets only (TRL 1.3 - 1.14); otherwise every attended position."""
+    from .ops import _plain_lm_head, sft_scoring_rows
+    from trl.trainer import sft_trainer
+
+    labels = inputs.get("labels")
+    mask = inputs.get("attention_mask")
+    loss_type = str(_name(getattr(trainer.args, "loss_type", None) or "nll"))
+    dft = loss_type == "dft"
+    if (not isinstance(labels, torch.Tensor) or labels.ndim != 2 or "input_ids" not in inputs
+            or (mask is None and "position_ids" not in inputs) or (mask is not None and mask.shape != labels.shape)
+            or getattr(trainer, "num_virtual_tokens", 0) or getattr(trainer.args, "use_liger_kernel", False)
+            or trainer.label_smoother is not None or torch.is_autocast_enabled("cpu")
+            or trainer.compute_loss_func is not (getattr(sft_trainer, "dft_loss", False) if dft else None)
+            or (dft and "shift_labels" in inputs) or loss_type not in ("nll", "dft")
+            or inputs["input_ids"].shape != labels.shape or inputs.get("logits_to_keep") is not None
+            or "num_logits_to_keep" in inputs
+            or not hasattr(trainer, "_total_train_tokens") or not hasattr(trainer, "_metrics")
+            or getattr(trainer, "_tp_size", 1) not in (1, None)
+            # The route is chosen per rank from local shapes, and its metric gathers differ in order from TRL's.
+            or getattr(getattr(trainer, "accelerator", None), "num_processes", 1) != 1):
+        return None
+    target = _chunked_head_target(trainer, model)
+    if target is None or not _plain_lm_head(target):
+        return None
+    from transformers.loss.loss_utils import ForCausalLMLoss
+    hooks = torch.nn.modules.module
+    # A custom model loss (NLL reads it) or a global hook (sees the lm_head call) needs the stock forward.
+    if ((not dft and (hasattr(target, "_loss_function") or target.loss_function is not ForCausalLMLoss))
+            or hooks._global_forward_hooks or hooks._global_forward_pre_hooks or hooks._global_backward_hooks
+            or getattr(hooks, "_global_backward_pre_hooks", None)):
+        return None
+    weight = target.get_output_embeddings().weight
+    # Skip the checkpointed trainable head and batches under two chunks (no saving over dense).
+    if (weight.dtype != torch.float32 or hasattr(weight, "placements") or (torch.is_grad_enabled() and weight.requires_grad)
+            or labels.numel() < 2 * sft_scoring_rows(weight.size(0))):
+        return None
+    kwargs = dict(inputs, use_cache = False)
+    kwargs.pop("labels")
+    kwargs.pop("_prediction_loss_only", None)  # TRL >= 0.29 prediction_step marker, popped by its compute_loss
+    shifted = kwargs.pop("shift_labels", None)
+    if shifted is None:
+        shifted = torch.nn.functional.pad(labels, (0, 1), value = -100)[:, 1:]
+    if shifted.shape != labels.shape:
+        return None
+    valid = shifted != -100
+    if not bool(valid.any()):
+        return None  # TRL's own 0 / 0 handling differs by version
+    target._unsloth_cpu_sft_targets = shifted.masked_fill(~valid, 0)
+    try:
+        out = model(**kwargs)
+    finally:
+        target.__dict__.pop("_unsloth_cpu_sft_targets", None)
+    if not isinstance(out, dict) or "correct" not in out:
+        return None  # a wrapper replaced the patched forward
+    lp = out["log_probs"]
+    terms = -lp.exp().detach() * lp if dft else -lp
+    loss = terms.masked_fill(~valid, 0).sum()
+    counted = num_items is not None and (dft or trainer.model_accepts_loss_kwargs)
+    loss = loss / (num_items if counted else valid.sum())
+    if counted and getattr(trainer.args, "average_tokens_across_devices", False):
+        loss *= trainer.accelerator.num_processes // getattr(trainer, "get_tp_size", lambda: 1)()
+    entropy = out["entropy"]
+    gather = trainer.accelerator.gather_for_metrics
+    metrics = trainer._metrics["train" if trainer.model.training else "eval"]
+    total = gather(valid.sum()).sum()
+    if target_entropy:
+        entropy_sum = gather(entropy.masked_fill(~valid, 0).sum()).sum()
+        metrics["entropy"].append((entropy_sum / total).item() if total > 0 else 0.0)
+    else:
+        entropy = entropy.mean() if mask is None else (entropy * mask).sum() / mask.sum()
+        metrics["entropy"].append(gather(entropy).mean().item())
+    _count_sft_tokens(trainer, model, inputs)
+    correct = gather((out["correct"] & valid).sum()).sum()
+    metrics["mean_token_accuracy"].append((correct / total.clamp_min(1)).item())
+    return loss
+
+
 def _patch_sft_compute_loss(sft_trainer_cls):
     """Chunked CE returns no logits; TRL's entropy / token-accuracy metrics need them. Skip just those."""
     original = sft_trainer_cls.compute_loss
     if getattr(original, "_unsloth_cpu", False):
         return
     from transformers import Trainer
+    import inspect
+    stock = inspect.unwrap(original)
+    code = getattr(stock, "__code__", None)
+    legacy = (getattr(stock, "__module__", "") == "trl.trainer.sft_trainer"
+              and "entropy_from_logits" in getattr(code, "co_names", ()))
+    target_entropy = "entropy_sum" in getattr(code, "co_varnames", ())
 
     @functools.wraps(original)
     def compute_loss(self, model, inputs, return_outputs = False, num_items_in_batch = None, **kwargs):
+        # return_outputs: only our own prediction_step, not a subclass compute_loss reading outputs.logits.
+        if legacy and not kwargs and (not return_outputs or (getattr(self, "_cpu_loss_only", False)
+                                                             and getattr(type(self).compute_loss, "_unsloth_cpu", False))):
+            if not torch.is_grad_enabled() or str(_name(getattr(self.args, "loss_type", None) or "nll")) == "dft":
+                loss = _cpu_sft_token_metrics(self, model, inputs, num_items_in_batch, target_entropy)
+                if loss is not None:
+                    return (loss, {"loss": loss}) if return_outputs else loss
         chunked = None
         unwrapped = self.accelerator.unwrap_model(model) if getattr(self, "accelerator", None) is not None else model
         for candidate in (unwrapped, getattr(unwrapped, "base_model", None), getattr(getattr(unwrapped, "base_model", None), "model", None)):
@@ -1595,6 +1687,13 @@ def _make_cpu_sft_trainer(base):
 
     class SFTTrainer(base):
         _unsloth_cpu = True
+
+        def prediction_step(self, model, inputs, prediction_loss_only, ignore_keys = None):
+            self._cpu_loss_only = prediction_loss_only
+            try:
+                return super().prediction_step(model, inputs, prediction_loss_only, ignore_keys)
+            finally:
+                self._cpu_loss_only = False
 
         def _wrap_model(self, model, training = True, *args, **kwargs):
             wrapped = super()._wrap_model(model, training, *args, **kwargs)
