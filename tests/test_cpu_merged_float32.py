@@ -106,15 +106,20 @@ def test_bf16_adapters_merge_in_float32(tmp_path, monkeypatch, stream):
     assert {p.dtype for n, p in model.named_parameters() if ".lora_" in n} == {torch.bfloat16}
 
 
+@pytest.mark.parametrize("host_bf16", [True, False], ids = ["bf16_host", "no_bf16_host"])
 @pytest.mark.parametrize("stream", [True, False])
-def test_default_merged_16bit_stays_16bit(tmp_path, monkeypatch, stream):
+def test_default_merged_16bit_stays_16bit(tmp_path, monkeypatch, stream, host_bf16):
+    # Only dtype = torch.float32 widens the export. The 16-bit dtype follows the host (_merged_16bit_dtype): float16
+    # on a CPU without native bf16 (GitHub's AMD runners), so pin the host instead of reading the runner's.
     from unsloth_zoo.cpu import loader
     monkeypatch.setenv("UNSLOTH_CPU_STREAM_MERGE", "1" if stream else "0")
+    monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: host_bf16)
+    expected = torch.bfloat16 if host_bf16 else torch.float16
     model = _model(torch.float32)
     for name, kwargs in (("default", {}), ("bf16", {"dtype": torch.bfloat16}), ("none", {"dtype": None})):
         loader.save_pretrained_merged(model, str(tmp_path / name), save_method = "merged_16bit", **kwargs)
         tensors, _ = _read(tmp_path / name)
-        assert {v.dtype for v in tensors.values() if v.is_floating_point()} == {torch.bfloat16}, name
+        assert {v.dtype for v in tensors.values() if v.is_floating_point()} == {expected}, name
 
 
 def test_full_finetune_bf16_widens_to_float32(tmp_path):
