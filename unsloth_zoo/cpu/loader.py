@@ -1677,6 +1677,11 @@ class FastCPUModel:
         ensure_weight_tying = kwargs.pop("ensure_weight_tying", None)
         if ensure_weight_tying is not None and "ensure_weight_tying" in inspect.signature(LoraConfig).parameters:
             kwargs["ensure_weight_tying"] = ensure_weight_tying
+        if isinstance(layers_to_transform, int) and not isinstance(layers_to_transform, bool):
+            layers_to_transform = [layers_to_transform]  # PEFT can take scalar zero for an absent filter.
+        if isinstance(target_modules, str) and layers_to_transform is not None:
+            target_modules = _cpu_layer_targets(model, target_modules, layers_to_transform, layers_pattern)
+            layers_to_transform = layers_pattern = None  # The resolved names already pin the layer.
         config = LoraConfig(
             r = r,
             lora_alpha = lora_alpha,
@@ -1764,6 +1769,38 @@ class FastCPUModel:
 # Unsloth's projection names -> the fused module some architectures use instead (Phi-3: qkv_proj, gate_up_proj).
 _FUSED_PROJECTIONS = {"q_proj": "qkv_proj", "k_proj": "qkv_proj", "v_proj": "qkv_proj",
                       "gate_proj": "gate_up_proj", "up_proj": "gate_up_proj"}
+
+
+def _cpu_layer_targets(model, targets, layers, pattern):
+    """PEFT rejects or ignores layer filters on strings. Resolve them before building LoraConfig."""
+    if targets.lower() == "all-linear":
+        from peft import LoraConfig
+        from peft.tuners.tuners_utils import _maybe_include_all_linear_layers
+
+        linear = _maybe_include_all_linear_layers(LoraConfig(target_modules = "all-linear"), model).target_modules
+
+        def matches(name):
+            return name in linear or name.rsplit(".", 1)[-1] in linear
+    else:
+        matches = re.compile(targets).fullmatch
+
+    patterns = [pattern] if isinstance(pattern, str) else list(pattern or [])
+    # Like FastModel, match the first numbered layer, not a nested expert index.
+    selectors = [re.compile(rf"(?:^|.*?\.){p}\.(\d+)\.") for p in patterns if p]
+    if not selectors:
+        selectors = [re.compile(r".*?\.[^.]*\.(\d+)\.")]
+    selected = []
+    for name, _ in model.named_modules():
+        if name and matches(name):
+            for selector in selectors:
+                match = selector.match(name)
+                if match:
+                    if int(match.group(1)) in layers:
+                        selected.append(name)
+                    break
+    if not selected:
+        raise ValueError("Unsloth: no LoRA targets match the requested layers_to_transform.")
+    return selected
 
 
 def _with_fused_projections(target_modules, leaf_names):
