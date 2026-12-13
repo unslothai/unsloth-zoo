@@ -2297,28 +2297,38 @@ def _mxfp4_expert_layout(source, proj_type, hidden_dim, model_type, experts_modu
     if not is_packed_expert_param(param) or param.requires_grad:
         return None
     transposed = packed_param_transposed(param)
+    key = (proj_type, hidden_dim, model_type, transposed, tuple(param._original_shape), type(param).__name__)
     # getattr / setattr, not __dict__.setdefault: dynamo cannot trace a module __dict__ method (a graph break per layer).
     cache = getattr(experts_module, "_unsloth_mxfp4_layout", None)
+    if _TRACE_MXFP4_LAYOUT and torch.compiler.is_compiling():
+        # Read only: in-graph cache creation makes the first compile guard on its absence, so each block recompiles on
+        # call 2. A warm entry still skips preprocess_weight, which may hold an untraceable registered preprocessor.
+        if cache is not None and key in cache:
+            transpose_b = cache[key]
+        else:
+            transpose_b = _mxfp4_layout_transpose(param, proj_type, hidden_dim, model_type, transposed, experts_module)
+        return None if transpose_b is None else (param, transpose_b)
     if cache is None:
         cache = {}
         experts_module._unsloth_mxfp4_layout = cache
-    key = (proj_type, hidden_dim, model_type, transposed, tuple(param._original_shape), type(param).__name__)
     if key not in cache:
-        # preprocess_weight on a meta stand-in: identity or a transpose view, anything else is unsupported.
-        meta = torch.empty(tuple(param._original_shape), device = "meta")
-        try:
-            weight = preprocess_weight(meta, proj_type, hidden_dim, model_type, experts_module = experts_module)
-        except Exception:
-            weight = None
-        flipped = meta.transpose(-2, -1)
-        if weight is meta or (weight is not None and weight.shape == meta.shape and weight.stride() == meta.stride()):
-            cache[key] = transposed
-        elif weight is not None and weight.shape == flipped.shape and weight.stride() == flipped.stride():
-            cache[key] = not transposed
-        else:
-            cache[key] = None
+        cache[key] = _mxfp4_layout_transpose(param, proj_type, hidden_dim, model_type, transposed, experts_module)
     transpose_b = cache[key]
     return None if transpose_b is None else (param, transpose_b)
+
+
+def _mxfp4_layout_transpose(param, proj_type, hidden_dim, model_type, transposed, experts_module):
+    meta = torch.empty(tuple(param._original_shape), device = "meta")
+    try:
+        weight = preprocess_weight(meta, proj_type, hidden_dim, model_type, experts_module = experts_module)
+    except Exception:
+        weight = None
+    flipped = meta.transpose(-2, -1)
+    if weight is meta or (weight is not None and weight.shape == meta.shape and weight.stride() == meta.stride()):
+        return transposed
+    if weight is not None and weight.shape == flipped.shape and weight.stride() == flipped.stride():
+        return not transposed
+    return None
 
 
 def _mxfp4_default_max_rows(capability):
@@ -2545,6 +2555,8 @@ def _torch_version_tuple():
 _TORCH_IS_CUDA_BUILD = not is_rocm_torch(torch)
 _TORCH_GROUPED_MM_SM90_ONLY = _TORCH_IS_CUDA_BUILD and _torch_version_tuple() == (2, 8)
 _TORCH_GROUPED_MM_FALLS_BACK = _TORCH_IS_CUDA_BUILD and _torch_version_tuple() >= (2, 9)
+# torch 2.6 Dynamo raises InternalTorchDynamoError tracing the packed layout derivation: it keeps the cache path.
+_TRACE_MXFP4_LAYOUT = _torch_version_tuple() >= (2, 7)
 
 
 def _grouped_mm_falls_back_internally(device_type, kind):
