@@ -1837,9 +1837,13 @@ def _train_added_token_rows(model, modules_to_save, target_modules, trainable_to
     _print("you added new tokens, so embed_tokens and lm_head are trained too.")
     full.extend(missing)
     tied = bool(getattr(getattr(model, "config", None), "tie_word_embeddings", False))
-    if tied and "embed_tokens" in missing and "lm_head" in missing and ensure_weight_tying is None:
-        # Two saved copies of one tied table would diverge: keep the input and let PEFT tie the head to it.
-        full.remove("lm_head")
+    from peft import LoraConfig
+    import inspect
+    # Two saved copies of one tied table would diverge: keep the input and let PEFT tie the head to it. Only a bare
+    # embed_tokens entry: PEFT ties tied_weight_keys minus whole modules_to_save entries, so a qualified name ties nothing.
+    if tied and ensure_weight_tying is None and "embed_tokens" in full and "lm_head" in map(_embedding_leaf, full) \
+            and "ensure_weight_tying" in inspect.signature(LoraConfig).parameters:
+        full = [m for m in full if _embedding_leaf(m) != "lm_head"]
         ensure_weight_tying = True
     return full, None, ensure_weight_tying
 

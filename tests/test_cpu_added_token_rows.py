@@ -77,3 +77,14 @@ def test_explicit_mapping_and_unmarked_models_are_kept():
     plain = FastCPUModel.get_peft_model(_model(False, marked = False), r = 4, target_modules = ["q_proj"])
     config = plain.peft_config["default"]
     assert not config.modules_to_save and not config.trainable_token_indices
+
+
+@pytest.mark.parametrize("saved", [["lm_head"], ["embed_tokens"]])
+def test_tied_model_completing_a_saved_pair_trains_one_table(saved):
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    model = FastCPUModel.get_peft_model(_model(True), r = 4, target_modules = ["q_proj"],
+                                        use_gradient_checkpointing = False, modules_to_save = list(saved))
+    names = [n for n, p in model.named_parameters() if p.requires_grad and "lora_" not in n]
+    assert len(names) == 1 and "embed_tokens" in names[0], names
+    assert model.get_input_embeddings().weight is model.get_output_embeddings().weight or \
+        torch.equal(model.get_input_embeddings().weight, model.get_output_embeddings().weight)
