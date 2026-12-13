@@ -579,8 +579,9 @@ class _ChunkedLogProbs(torch.autograd.Function):
         ctx.save_for_backward(hidden, weight, bias, targets, grad_lp)
         ctx.args = (inv_t, softcap, logit_scale, rows)
         result = (log_probs, entropy, sq, mean, top1)
-        # "detached_entropy": no d_entropy, so compile never traces backward's data-dependent entropy branch.
-        no_grad = [entropy] if "detached_entropy" in outputs else []
+        # "detached_entropy": a static flag, so compile (which traces backward with every grad) skips its data-dependent branch.
+        ctx.entropy_grad = "detached_entropy" not in outputs
+        no_grad = [] if ctx.entropy_grad else [entropy]
         ctx.mark_non_differentiable(*[x for x in no_grad + list(result[2:]) if x is not None])
         return result
 
@@ -592,7 +593,7 @@ class _ChunkedLogProbs(torch.autograd.Function):
         dh = torch.zeros(hidden.shape, dtype = grad_lp.dtype)
         if d_log_probs is not None:
             dh += grad_lp * d_log_probs.to(grad_lp.dtype).unsqueeze(-1)
-        if d_entropy is not None and bool(torch.any(d_entropy != 0)):
+        if d_entropy is not None and ctx.entropy_grad and bool(torch.any(d_entropy != 0)):
             # Entropy is only a metric in TRL SFT: recompute dH/dz = -p (z - E_p[z]) when it gets a gradient.
             inv_t, softcap, logit_scale, rows = ctx.args
             for start in range(0, hidden.shape[0], rows):
