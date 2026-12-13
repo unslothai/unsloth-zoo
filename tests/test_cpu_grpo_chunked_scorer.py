@@ -14,6 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+"""Chunked CPU GRPO scorer must match TRL's dense full-logits scorer (TRL <= 1.15, before its fused LM head)."""
+
 import dataclasses
 import os
 import sys

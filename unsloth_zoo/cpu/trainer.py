@@ -1392,6 +1392,7 @@ _GRPO_SCORER_ARGS = ("model", "input_ids", "attention_mask", "logits_to_keep", "
 
 
 def _grpo_chunked_scorer(trainer, original, arity):
+    """TRL's dense GRPO scorer without the [B, T, V] logits: log-probs and entropies from the last hidden state, in row chunks."""
     from .ops import _plain_head_weight
 
     @functools.wraps(original)
