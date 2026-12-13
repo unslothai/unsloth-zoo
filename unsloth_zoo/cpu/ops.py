@@ -588,8 +588,21 @@ def _checkpointed_log_probs(hidden, weight, bias, targets, inv_t, softcap, logit
     return log_probs, entropy, extras.get("log_sum_sq_probs"), extras.get("mean_logits"), extras.get("is_top1")
 
 
+_SFT_SCORING_MIN_ROWS = 512
+
+
+def sft_scoring_rows(vocab):
+    """Rows per chunk when scoring legacy TRL SFT metrics (trainer._cpu_sft_token_metrics). fp32 head GEMMs of ~110
+    rows (the 64 MB default at a 152K vocabulary) run slower than TRL's dense scoring; 512 rows run faster. An explicit
+    UNSLOTH_CPU_CE_CHUNK_ELEMENTS keeps its exact rows."""
+    env = os.environ.get("UNSLOTH_CPU_CE_CHUNK_ELEMENTS")
+    if env is not None:
+        return max(1, int(env) // max(1, vocab))
+    return max(_SFT_SCORING_MIN_ROWS, 16 * 1024 * 1024 // max(1, vocab))
+
+
 def cpu_chunked_log_probs(hidden, weight, bias, targets, temperature, chunk_size,
-                          final_logit_softcapping = None, logit_scale = 1.0, outputs = _LOGPROB_OUTPUTS):
+                          final_logit_softcapping = None, logit_scale = 1.0, outputs = _LOGPROB_OUTPUTS, rows = None):
     """Torch twin of TRL 1.x's Triton fused-LM-head `ChunkedLogProbFunction`, in row chunks (no [N, V] logits)."""
     if torch.is_autocast_enabled(hidden.device.type):
         dtype = torch.get_autocast_dtype(hidden.device.type)
@@ -606,7 +619,7 @@ def cpu_chunked_log_probs(hidden, weight, bias, targets, temperature, chunk_size
         pick = lambda name, value: value if name in outputs else None  # noqa: E731
         return (empty, pick("entropy", empty), pick("log_sum_sq_probs", empty.detach()),
                 pick("mean_logits", empty.detach()), pick("is_top1", empty.detach().bool()))
-    rows = max(1, int(os.environ.get("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", 16 * 1024 * 1024)) // max(1, weight.shape[0]))
+    rows = rows or max(1, int(os.environ.get("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", 16 * 1024 * 1024)) // max(1, weight.shape[0]))
     inv_t = 1.0 / temperature
     head_grad = torch.is_grad_enabled() and (weight.requires_grad or (bias is not None and bias.requires_grad))
     if head_grad:
@@ -1837,7 +1850,8 @@ def patch_chunked_causal_lm_loss(model):
         if transform is None:
             head_weight = packed_head = None
         softcap, logit_scale = transform or (None, 1.0)
-        logps_targets = vars(self).get("_unsloth_cpu_logps_targets", None)
+        sft_targets = kwargs.pop("_unsloth_cpu_sft_targets", None)
+        logps_targets = sft_targets if sft_targets is not None else vars(self).get("_unsloth_cpu_logps_targets", None)
         if logps_targets is not None and head_weight is not None and labels is None and shift_labels is None:
             # Head runs in forward so DDP / FSDP see a trainable lm_head as used (trainer.py).
             kwargs.pop("return_dict", None)
@@ -1852,17 +1866,24 @@ def patch_chunked_causal_lm_loss(model):
             wanted = ("mean_logits", "log_sum_sq_probs") if vars(self).get("_unsloth_cpu_logps_sq", False) else ("mean_logits",)
             # Compiled: a data-dependent row count breaks the graph (fullgraph raises), so score every row.
             keep = None if torch.compiler.is_compiling() else vars(self).get("_unsloth_cpu_logps_mask", None)
+            if sft_targets is not None:
+                # Legacy TRL SFT metrics (trainer._cpu_sft_token_metrics): entropy covers every position.
+                wanted, keep = ("entropy", "is_top1"), None
             if keep is not None and keep.shape != logps_targets.shape:
                 keep = None
-            log_probs, _, sq, mean_logits, _ = cpu_chunked_log_probs(
+            log_probs, entropy, sq, mean_logits, correct = cpu_chunked_log_probs(
                 hidden[keep] if keep is not None else hidden.reshape(batch_size * length, hidden.shape[-1]),
                 head_weight, None, logps_targets[keep] if keep is not None else logps_targets.reshape(-1), 1.0, None,
                 final_logit_softcapping = softcap, logit_scale = logit_scale, outputs = wanted,
+                rows = sft_scoring_rows(head_weight.shape[0]) if sft_targets is not None else None,
             )
             if keep is not None:
                 restore = lambda values: values.new_zeros(keep.shape).masked_scatter(keep, values)  # noqa: E731
                 log_probs, mean_logits = restore(log_probs), restore(mean_logits)
                 sq = restore(sq) if sq is not None else None
+            if sft_targets is not None:
+                return {"log_probs": log_probs.view_as(sft_targets), "entropy": entropy.detach().view_as(sft_targets),
+                        "correct": correct.view_as(sft_targets)}
             result = {"log_probs": log_probs.view(batch_size, length), "mean_logits": mean_logits.view(batch_size, length)}
             if sq is not None:
                 result["log_sum_sq_probs"] = sq.view(batch_size, length)
