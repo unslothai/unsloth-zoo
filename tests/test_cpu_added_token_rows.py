@@ -93,3 +93,33 @@ def test_qualified_lora_embedding_target_is_not_also_saved(targets):
     saved = model.peft_config["default"].modules_to_save or []
     assert not any(str(m).endswith("embed_tokens") for m in saved), saved
     assert any(str(m).endswith("lm_head") for m in saved), saved
+
+
+@pytest.mark.parametrize("tied", [False, True])
+@pytest.mark.parametrize("saved", [None, ["lm_head"]])
+def test_gpt2_named_tables_are_trained(tied, saved):
+    from transformers import GPT2Config, GPT2LMHeadModel
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    torch.manual_seed(0)
+    model = GPT2LMHeadModel(GPT2Config(vocab_size = 66, n_embd = 32, n_layer = 1, n_head = 4, n_positions = 16,
+                                       tie_word_embeddings = tied))
+    with torch.no_grad():
+        model.transformer.wte.weight[64:] = model.transformer.wte.weight[:64].mean(0)
+        if not tied:
+            model.lm_head.weight[64:] = model.lm_head.weight[:64].mean(0)
+    model._need_to_train_embeddings = True
+    model = FastCPUModel.get_peft_model(model, r = 4, target_modules = ["c_attn"], use_gradient_checkpointing = False,
+                                        modules_to_save = saved)
+    before = _new_rows(model)
+    optimizer = torch.optim.SGD([p for p in model.parameters() if p.requires_grad], lr = 1.0)
+    ids = torch.tensor([[1, 64, 2, 65, 3, 64, 65, 4]])
+    for _ in range(2):
+        model(input_ids = ids, labels = ids).loss.backward()
+        optimizer.step()
+        optimizer.zero_grad()
+    after = _new_rows(model)
+    for side in range(2):
+        assert all((after[side][i] != before[side][i]).any() for i in range(2)), side
+    names = [n for n, p in model.named_parameters() if p.requires_grad and "lora_" not in n]
+    # PEFT reties only an embed_tokens input, so a tied GPT-2 trains two copies of the table.
+    assert len(names) == 2, names

@@ -1828,23 +1828,31 @@ def _train_added_token_rows(model, modules_to_save, target_modules, trainable_to
         return modules_to_save, {input_name: trainable_token_indices, output_name: trainable_token_indices}, \
             ensure_weight_tying
     full = [modules_to_save] if isinstance(modules_to_save, str) else list(modules_to_save or ())
+    inputs, outputs = model.get_input_embeddings(), model.get_output_embeddings()
     names = {id(m): n for n, m in model.named_modules()}
-    paths = {"embed_tokens": names.get(id(model.get_input_embeddings())),
-             "lm_head": names.get(id(model.get_output_embeddings()))}
-    trained = {_embedding_leaf(m) for m in full} | \
-        {m for m in ("embed_tokens", "lm_head") if _lora_targets(target_modules, paths[m] or m)}
-    missing = [m for m in ("embed_tokens", "lm_head") if m not in trained]
+    tables = [(names.get(id(inputs)), "embed_tokens")]
+    if outputs is not None:
+        tables.append((names.get(id(outputs)), "lm_head"))
+    # The model's own leaf names (GPT-2: wte); PEFT resolves a bare modules_to_save entry by suffix.
+    leaves = [path.rsplit(".", 1)[-1] if path else default for path, default in tables]
+    def trained(path, leaf):
+        return any(type(m) is str and (m == path or m.rsplit(".", 1)[-1] == leaf) for m in full) or \
+            _lora_targets(target_modules, path or leaf)
+    missing = [leaf for (path, _), leaf in zip(tables, leaves) if not trained(path, leaf)]
     if not missing:
         return full, None, ensure_weight_tying
-    _print("you added new tokens, so embed_tokens and lm_head are trained too.")
+    _print(f"you added new tokens, so {' and '.join(missing)} are trained too.")
     full.extend(missing)
-    tied = bool(getattr(getattr(model, "config", None), "tie_word_embeddings", False))
+    tied = outputs is not None and (getattr(outputs, "weight", None) is inputs.weight or
+                                    bool(getattr(getattr(model, "config", None), "tie_word_embeddings", False)))
     from peft import LoraConfig
     import inspect
-    # Train one tied table: PEFT re-ties the head, but only for a bare "embed_tokens" entry (qualified names tie nothing).
-    if tied and ensure_weight_tying is None and "embed_tokens" in full and "lm_head" in map(_embedding_leaf, full) \
-            and "ensure_weight_tying" in inspect.signature(LoraConfig).parameters:
-        full = [m for m in full if _embedding_leaf(m) != "lm_head"]
+    # Train one tied table: PEFT re-ties the head only for a bare "embed_tokens" entry (qualified names and other
+    # leaves such as GPT-2's wte tie nothing, so those keep both trained copies).
+    if tied and ensure_weight_tying is None and leaves[0] == "embed_tokens" and leaves[0] in full and \
+            any(type(m) is str and m.rsplit(".", 1)[-1] == leaves[1] for m in full) and \
+            "ensure_weight_tying" in inspect.signature(LoraConfig).parameters:
+        full = [m for m in full if not (type(m) is str and m.rsplit(".", 1)[-1] == leaves[1])]
         ensure_weight_tying = True
     return full, None, ensure_weight_tying
 
