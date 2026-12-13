@@ -106,3 +106,35 @@ def test_float32_scale_path_unchanged():
     block_max = W.reshape(4, 1, 3, 32).abs().amax(dim = (1, 3))
     assert s.dtype == torch.float32
     assert torch.equal(s, (block_max / 448.0).clamp_min(1e-12))
+
+
+@pytest.fixture
+def flush_denormal():
+    if not torch.set_flush_denormal(True):
+        pytest.skip("CPU without denormal flushing support")
+    try:
+        yield
+    finally:
+        torch.set_flush_denormal(False)
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_zero_block_export_finite_with_flush_denormal(tmp_path, flush_denormal, native):
+    # A zero block gets exponent -127, whose scale 2**-127 is subnormal: flushing must not turn 0 / scale into NaN.
+    codes, exps, real = _source()
+    scales = exps.view(E8M0) if native else exps
+    q, s = _export(tmp_path / "flush.safetensors", codes, scales, torch.zeros_like(real))
+    assert not torch.isnan(q.float()).any()
+    assert torch.equal(q[-1].view(torch.uint8), torch.zeros_like(q[-1].view(torch.uint8)))
+    assert torch.equal(s.view(torch.uint8), exps)
+
+
+@pytest.mark.parametrize("scale_dtype", ["e8m0", "uint8"])
+def test_requant_zero_block_finite_with_flush_denormal(flush_denormal, scale_dtype):
+    W = torch.randn(3, 96) * 5
+    W[1].zero_()
+    W[2, 32:64].zero_()
+    q, s = _fp8_requant_blockwise(W, BLOCK, E8M0 if scale_dtype == "e8m0" else torch.uint8)
+    assert not torch.isnan(q.float()).any()
+    assert int((q.view(torch.uint8) != 0)[1].sum()) == 0
+    assert int((q.view(torch.uint8) != 0)[2, 32:64].sum()) == 0
