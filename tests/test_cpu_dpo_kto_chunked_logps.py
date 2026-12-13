@@ -455,8 +455,7 @@ def test_kto_precomputed_reference_encoder_decoder_falls_back(calculate_kl):
     try:
         ref = stock(batch)
     except KeyError as error:
-        # TRL < 1's reference pass has no encoder-decoder branch and reads completion_input_ids itself: handing the
-        # batch to TRL then means raising exactly what TRL raises.
+        # TRL < 1 has no encoder-decoder reference branch: falling back means raising TRL's own KeyError.
         with pytest.raises(KeyError, match = str(error.args[0])):
             trainer.compute_reference_log_probs(batch)
         return
