@@ -4846,6 +4846,8 @@ def test_a_causal_predraft_reads_its_wrapped_ring_in_place_and_drops_what_its_wi
     read, kernel, concatenate = [], kernels.draft_causal_attention, mx.concatenate
     monkeypatch.setattr(kernels, "draft_causal_attention", lambda q, k, *args: read.append(k.shape[2]) or kernel(q, k, *args))
     got = predraft()
+    with mx.stream(mx.cpu):   # stock attention where the kernel cannot dispatch
+        predraft()
     assert read == [held]
     joined = []
     monkeypatch.setattr(mx, "concatenate", lambda arrays, *args, **kwargs: joined.append(sum(a.shape[2] for a in arrays if a.ndim == 4)) or concatenate(arrays, *args, **kwargs))
