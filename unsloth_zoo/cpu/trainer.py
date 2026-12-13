@@ -1380,7 +1380,6 @@ def _kto_chunked_forward(trainer, original):
 
 
 def _install_kto_chunked_reference(trainer, scores):
-    """Completion-only chunked stand-in for TRL's precomputed reference log-probs (no full [B, L, V] logits)."""
     module = type(trainer).get_batch_loss_metrics.__module__
     original = getattr(trainer, "compute_reference_log_probs", None)
     if original is None or (getattr(type(trainer).compute_reference_log_probs, "__module__", "") or "") != module \

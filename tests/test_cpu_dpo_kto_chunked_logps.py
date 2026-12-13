@@ -413,7 +413,7 @@ def test_kto_precomputed_reference_is_chunked(tmp_path, monkeypatch, lora, calcu
     monkeypatch.setattr(ops, "cpu_chunked_log_probs", route)
     prefixes = ("", "KL_") if calculate_kl else ("",)
     labelled = [int((batch[p + "completion_labels"][:, 1:] != -100).sum()) for p in prefixes]
-    assert rows == labelled, (rows, labelled)  # completion positions only, not every [B, L] row
+    assert rows == labelled, (rows, labelled)
     (out_s, calls_s) = _count_head_calls(ref_model, lambda: stock(batch))
     assert calls_c == 0 and calls_s == (2 if calculate_kl else 1)
     _close(out_c[0], out_s[0], 1e-5, "completion_logps")
