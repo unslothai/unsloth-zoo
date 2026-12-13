@@ -43,6 +43,11 @@ def _env(tmp_path, monkeypatch):
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_DIR", str(spill))
     for k in ("UNSLOTH_OFFLOAD_DISK", "UNSLOTH_OFFLOAD_HOST_LIMIT", "UNSLOTH_OFFLOAD_DISK_INPLACE"):
         monkeypatch.delenv(k, raising = False)
+    # The host budget reads live free RAM less a max(4 GiB, 15%) reserve. On a 16 GB runner whose other xdist
+    # workers hold memory it reaches 0 and the "enough host RAM" load spills, so pin a roomy host: the cap these
+    # tests set is the only limit.
+    total = 64 << 30
+    monkeypatch.setattr(_mod, "_host_memory", lambda: (total, _mod._host_reserve(total) + (32 << 30)))
     _disk._SPILL[:] = []
     yield
     _disk._SPILL[:] = []
