@@ -1831,7 +1831,8 @@ def _exclude_disabled_family(model, target_modules, attention, mlp, exclude_modu
         regex = "|".join(re.escape(n) for n in dropped)
     if exclude_modules:
         if isinstance(exclude_modules, str):
-            regex += "|" + exclude_modules
+            # Leading global flags must become a scoped group once the pattern is not at the start.
+            regex += "|" + re.sub(r"^\(\?([aiLmsux]+)\)(.*)\Z", r"(?\1:\2)", exclude_modules, flags = re.DOTALL)
         else:
             # PEFT's list form: an exact path or a dotted suffix.
             regex += "|" + "|".join(rf"(?:.*\.)?{re.escape(m)}" for m in exclude_modules)

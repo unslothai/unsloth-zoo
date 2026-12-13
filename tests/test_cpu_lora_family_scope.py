@@ -162,3 +162,10 @@ def test_both_families_disabled_is_an_error(targets):
     with pytest.raises(RuntimeError, match = "No modules to finetune"):
         FastCPUModel.get_peft_model(model, r = 4, target_modules = targets, finetune_attention_modules = False,
                                     finetune_mlp_modules = False, use_gradient_checkpointing = False)
+
+
+def test_family_scope_keeps_caller_regex_flags():
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    peft_model = FastCPUModel.get_peft_model(_qwen3(), r = 4, target_modules = ALL, finetune_mlp_modules = False,
+                                             exclude_modules = "(?i).*K_PROJ", use_gradient_checkpointing = False)
+    assert _trainable_leaves(peft_model) == ATTENTION - {"k_proj"}
