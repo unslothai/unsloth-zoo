@@ -870,6 +870,10 @@ def invalidate_causal_pad_verdicts(*args, **kwargs):
     _CAUSAL_PAD_EPOCH[0] += 1
 
 
+# Registered as a global step post hook: a pure counter, so Unsloth's Muon distributed_ns may still split.
+invalidate_causal_pad_verdicts._unsloth_step_observer = True
+
+
 def _causal_pad_wanted():
     return os.environ.get("UNSLOTH_CPU_SDPA_CAUSAL_PAD", "1").strip().lower() not in ("0", "false", "no", "off")
 
