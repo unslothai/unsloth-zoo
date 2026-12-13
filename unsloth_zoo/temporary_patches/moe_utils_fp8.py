@@ -1354,9 +1354,11 @@ def _fp8_requant_blockwise(W: torch.Tensor, block_shape: tuple, scale_dtype: tor
         # MXFP8: power-of-two scales stored as e8m0 bytes, the smallest 2**e with block_max / 2**e <= 448.
         # Native e8m0 must take this branch: an fp32 scale rounded to e8m0 later desyncs values and exponents.
         e = torch.ceil(torch.log2((block_max / _FP8_E4M3_MAX).clamp_min(2.0 ** -127))).clamp(-127, 127)
-        # Multiply by 2**-e (always a normal fp32) instead of dividing by 2**e: 2**-127 is subnormal, so with
-        # denormal flushing on, a zero block would compute 0 / 0 = NaN. Exact for powers of two, so bitwise equal.
-        W_scaled = (W_blocks * torch.exp2(-e).unsqueeze(-1).unsqueeze(1)).clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX)
+        # Scale by 2**-e through powers of two >= 1 only: 2**-127 is subnormal, so dividing by it made zero blocks
+        # 0 / 0 = NaN under denormal flushing, and CUDA exp2(-127) returns 2**-126.
+        up = torch.exp2((-e).clamp_min(0)).unsqueeze(-1).unsqueeze(1)
+        down = torch.exp2(e.clamp_min(0)).unsqueeze(-1).unsqueeze(1)
+        W_scaled = (W_blocks * up / down).clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX)
         W_fp8 = W_scaled.reshape(srows * bm, scols * bn)[:rows, :cols].to(torch.float8_e4m3fn)
         codes = (e + 127).to(torch.uint8)
         return W_fp8, (codes if scale_dtype == torch.uint8 else codes.view(scale_dtype))

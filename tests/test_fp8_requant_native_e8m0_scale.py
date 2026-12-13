@@ -29,7 +29,7 @@ from unsloth_zoo.temporary_patches.moe_utils_fp8 import (
 )
 
 E8M0 = getattr(torch, "float8_e8m0fnu", None)
-pytestmark = pytest.mark.skipif(E8M0 is None, reason = "torch without float8_e8m0fnu")
+needs_e8m0 = pytest.mark.skipif(E8M0 is None, reason = "torch without float8_e8m0fnu (added in 2.7); uint8 scales still run")
 
 WEIGHT = "model.layers.0.mlp.experts.0.down_proj.weight"
 SCALE = "model.layers.0.mlp.experts.0.down_proj.weight_scale_inv"
@@ -73,6 +73,7 @@ def _source():
     return codes, exps, _fp8_dequant_blockwise(codes, exps, block_size = BLOCK)
 
 
+@needs_e8m0
 @pytest.mark.parametrize("case", ["identity", "rank_one"])
 def test_native_e8m0_export_matches_uint8_layout(tmp_path, case):
     assert S._apply_moe_quant_load is not None
@@ -91,6 +92,7 @@ def test_native_e8m0_export_matches_uint8_layout(tmp_path, case):
         assert torch.equal(decoded, real)
 
 
+@needs_e8m0
 def test_requant_native_e8m0_returns_native_dtype():
     W = torch.randn(4, 96) * 5
     q, s = _fp8_requant_blockwise(W, (1, 32), E8M0)
@@ -108,17 +110,22 @@ def test_float32_scale_path_unchanged():
     assert torch.equal(s, (block_max / 448.0).clamp_min(1e-12))
 
 
+def _flushing():
+    return bool(torch.tensor([2.0 ** -127]).mul(1.0)[0] == 0)
+
+
 @pytest.fixture
 def flush_denormal():
+    previous = _flushing()
     if not torch.set_flush_denormal(True):
         pytest.skip(reason = "torch.set_flush_denormal is unsupported on this CPU (needs SSE3 / ARM FZ), so the subnormal scale cannot be flushed")
     try:
         yield
     finally:
-        torch.set_flush_denormal(False)
+        torch.set_flush_denormal(previous)
 
 
-@pytest.mark.parametrize("native", [True, False])
+@pytest.mark.parametrize("native", [pytest.param(True, marks = needs_e8m0), False])
 def test_zero_block_export_finite_with_flush_denormal(tmp_path, flush_denormal, native):
     # A zero block gets exponent -127, whose scale 2**-127 is subnormal: flushing must not turn 0 / scale into NaN.
     codes, exps, real = _source()
@@ -129,7 +136,7 @@ def test_zero_block_export_finite_with_flush_denormal(tmp_path, flush_denormal, 
     assert torch.equal(s.view(torch.uint8), exps)
 
 
-@pytest.mark.parametrize("scale_dtype", ["e8m0", "uint8"])
+@pytest.mark.parametrize("scale_dtype", [pytest.param("e8m0", marks = needs_e8m0), "uint8"])
 def test_requant_zero_block_finite_with_flush_denormal(flush_denormal, scale_dtype):
     W = torch.randn(3, 96) * 5
     W[1].zero_()
@@ -138,3 +145,37 @@ def test_requant_zero_block_finite_with_flush_denormal(flush_denormal, scale_dty
     assert not torch.isnan(q.float()).any()
     assert int((q.view(torch.uint8) != 0)[1].sum()) == 0
     assert int((q.view(torch.uint8) != 0)[2, 32:64].sum()) == 0
+
+
+@pytest.mark.parametrize("flush", [False, True])
+def test_requant_inf_block_saturates(flush, request):
+    # An inf block (an overflowed fp16 merge) gets e = 127, whose 2**-127 is subnormal: inf must still saturate.
+    if flush:
+        request.getfixturevalue("flush_denormal")
+    W = torch.randn(2, 64)
+    W[0, 3] = float("inf")
+    W[1, 40] = float("-inf")
+    q, s = _fp8_requant_blockwise(W, BLOCK, torch.uint8)
+    assert not torch.isnan(q.float()).any()
+    assert q[0, 3].float() == 448 and q[1, 40].float() == -448
+    assert s[0, 0] == 254 and s[1, 1] == 254
+
+
+@pytest.mark.parametrize("fmt", ["mxfp8", "mxfp4"])
+def test_packed_experts_zero_and_inf_blocks_with_flush_denormal(flush_denormal, fmt):
+    from unsloth_zoo import packed_experts as P
+    W = torch.randn(2, 4, 64)
+    W[1].zero_()
+    W[0, 0, 32:].zero_()
+    W[0, 1, 5] = float("inf")
+    if fmt == "mxfp8":
+        p = P.quantize_experts_mxfp8(W)
+        codes, scales = p.data, p.packed_scales
+        assert not torch.isnan(codes.view(torch.float8_e4m3fn).float()).any()
+        assert int(codes[1].count_nonzero()) == 0 and int(codes[0, 0, 32:].count_nonzero()) == 0
+        assert codes[0, 1, 5].view(torch.float8_e4m3fn).float() == 448
+    else:
+        p = P.quantize_experts_mxfp4(W, method = "rtn")
+        codes, scales = p.data, p.mxfp4_scales
+        assert int(codes[1].count_nonzero()) == 0 and int(codes[0, 0, 1].count_nonzero()) == 0
+    assert int(scales[1].count_nonzero()) == 0

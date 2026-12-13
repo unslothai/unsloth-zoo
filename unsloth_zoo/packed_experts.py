@@ -1361,6 +1361,12 @@ def _mx_exponent(bmax, emax_elem):
     return e.clamp(-127, 127)
 
 
+def _mx_scale_down(w, e):
+    # w / 2**e through powers of two >= 1 only: 2**-127 is subnormal, so dividing by it made zero blocks 0 / 0 = NaN
+    # under denormal flushing, and CUDA exp2(-127) returns 2**-126.
+    return w * torch.exp2((-e).clamp_min(0))[..., None] / torch.exp2(e.clamp_min(0))[..., None]
+
+
 MXFP4_WEIGHT_QUANT_ENV = "UNSLOTH_MXFP4_WEIGHT_QUANT"   # same name and values as unsloth's MXFP4 quantiser
 _MXFP4_METHODS = {
     "rtn": "rtn", "ocp": "rtn", "off": "rtn", "0": "rtn",
@@ -1393,7 +1399,7 @@ def _mxfp4_pick_exponents(w, method):
         if idx[0].numel():
             ax, ec = w[idx].abs(), e[idx]
             e[idx] = torch.where(_block_error(ax, torch.exp2(ec + 1)) < _block_error(ax, torch.exp2(ec)), ec + 1, ec)
-    return _round_e2m1(w / torch.exp2(e)[..., None]), e
+    return _round_e2m1(_mx_scale_down(w, e)), e
 
 
 def quantize_experts_mxfp4(rows, dtype = torch.bfloat16, transposed = False, chunk_experts = 8, method = None):
@@ -1432,7 +1438,7 @@ def quantize_experts_mxfp8(rows, dtype = torch.bfloat16, transposed = False, chu
         e1 = min(E, e0 + chunk_experts)
         w = rows[e0:e1].to(torch.float32).view(e1 - e0, N, G, MXFP8_GROUP)
         e = _mx_exponent(w.abs().amax(dim = -1), 8)
-        y = (w / torch.exp2(e)[..., None]).clamp(-_E4M3_MAX, _E4M3_MAX)
+        y = _mx_scale_down(w, e).clamp(-_E4M3_MAX, _E4M3_MAX)
         codes[e0:e1] = y.to(torch.float8_e4m3fn).view(torch.uint8).reshape(e1 - e0, N, K)
         scales[e0:e1] = (e + 127).to(torch.uint8)
     return Mxfp8ExpertParam(codes, packed_scales = scales, packed_transposed = transposed, packed_dtype = dtype)
