@@ -1907,7 +1907,7 @@ def patch_chunked_causal_lm_loss(model):
                 hidden, head_weight, labels,
                 num_items_in_batch = num_items_in_batch, shift_labels = shift_labels, ignore_index = ignore_index,
                 softcap = softcap, logit_scale = logit_scale, head_grad_link = link,
-                chunk_rows = _ce_chunk_rows(head_weight.shape[0]) if moe else None,
+                chunk_rows = _ce_chunk_rows(head_weight.shape[0]) if moe else vars(self).get("_unsloth_cpu_ce_chunk_rows"),
             )
         return CausalLMOutputWithPast(
             loss = loss, logits = None,

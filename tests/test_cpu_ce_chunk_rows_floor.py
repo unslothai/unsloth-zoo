@@ -88,19 +88,46 @@ def test_bf16_head_gemms_keep_small_chunks(monkeypatch, case):
     assert seen == [16 * 1024 * 1024 // V]
 
 
-@pytest.mark.parametrize("moe", [True, False])
-def test_bf16_activation_estimate_counts_the_moe_floor(moe):
-    from transformers import Qwen3Config, Qwen3ForCausalLM, Qwen3MoeConfig, Qwen3MoeForCausalLM
+def _gc_llama(monkeypatch, ram_mib):
+    from transformers import LlamaConfig, LlamaForCausalLM
     from unsloth_zoo.cpu import trainer
+    monkeypatch.setattr(trainer, "available_ram", lambda: ram_mib << 20)
+    for name in ("UNSLOTH_CPU_AUTO_GC", "LOCAL_WORLD_SIZE", "UNSLOTH_CPU_PARTIAL_GC"):
+        monkeypatch.delenv(name, raising = False)
+    config = LlamaConfig(vocab_size = 32000, hidden_size = 64, intermediate_size = 128, num_hidden_layers = 2,
+                         num_attention_heads = 4, num_key_value_heads = 2, attn_implementation = "sdpa")
+    model = LlamaForCausalLM(config)
+    model.requires_grad_(False)
+    model._unsloth_cpu_chunked_ce = True
+    model._unsloth_cpu_gradient_checkpointing = "unsloth"
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs = {"use_reentrant": False})
+    args = type("Args", (), dict(gradient_checkpointing = True, max_length = 2048, per_device_train_batch_size = 2,
+                                 label_smoothing_factor = 0.0, gradient_checkpointing_kwargs = None))()
+    return trainer, model, args
 
-    kwargs = dict(hidden_size = 16, num_hidden_layers = 1, num_attention_heads = 2, num_key_value_heads = 1,
-                  intermediate_size = 32, vocab_size = 32000, head_dim = 8)
-    if moe:
-        model = Qwen3MoeForCausalLM(Qwen3MoeConfig(num_experts = 2, num_experts_per_tok = 1, moe_intermediate_size = 16,
-                                                   **kwargs))
-    else:
-        model = Qwen3ForCausalLM(Qwen3Config(**kwargs))
-    model = model.to(torch.bfloat16)
-    loss = trainer._activation_bytes_without_checkpointing(model, 1, 4096, chunked = True, parts = True)[1]
-    rows = 1024 if moe else 16 * 1024 * 1024 // 32000
-    assert loss == rows * 32000 * (4 + 2)
+
+@pytest.mark.parametrize("bf16, expect_off", [(True, True), (False, False)])
+def test_fp32_weights_under_bf16_autocast_budget_small_chunks(monkeypatch, bf16, expect_off):
+    """600 MiB fits 2 x 2048 tokens with a ~125 MiB small chunk, not with a ~250 MiB 1024-row chunk."""
+    trainer, model, args = _gc_llama(monkeypatch, 600)
+    args.bf16 = bf16
+    assert bool(trainer._auto_cpu_gradient_checkpointing(model, args)) is expect_off
+    assert "_unsloth_cpu_ce_chunk_rows" not in vars(model)
+
+
+@pytest.mark.parametrize("ram_mib, rows", [(520, 16 * 1024 * 1024 // 32000), (680, None)])
+def test_fp32_floor_falls_back_when_it_cannot_fit(monkeypatch, ram_mib, rows):
+    """Checkpointing cannot shrink the loss: a 1024-row chunk that does not fit even with every layer recomputed
+    keeps the small chunks, and the patched forward runs them."""
+    trainer, model, args = _gc_llama(monkeypatch, ram_mib)
+    model._unsloth_cpu_ce_chunk_rows = 7  # a previous trainer's choice is cleared first
+    trainer._auto_cpu_gradient_checkpointing(model, args)
+    assert vars(model).get("_unsloth_cpu_ce_chunk_rows") == rows
+    del model._unsloth_cpu_chunked_ce
+    assert ops.patch_chunked_causal_lm_loss(model)
+    model._unsloth_cpu_chunked_ce_active = True
+    seen = _spy_rows(monkeypatch)
+    ids = torch.randint(0, 32000, (1, 40))
+    model.train().requires_grad_(True)
+    model(input_ids = ids, labels = ids).loss.backward()
+    assert seen == [rows or 1024]
