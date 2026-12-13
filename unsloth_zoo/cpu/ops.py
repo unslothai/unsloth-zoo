@@ -138,7 +138,6 @@ def _chunked_ce_forward_loop(hidden, weight, labels, chunk_rows, ignore_index, n
     total = torch.zeros((), dtype = torch.float32)
     amp_on, amp_now = _cpu_autocast_state()
     bf16_amp = amp_on and amp_now == torch.bfloat16
-    # The hidden gradient is a bf16 GEMM when both operands are bf16 or bf16 autocast casts them.
     emulated = (need_hidden_grad and not exact and (bf16_amp or hidden.dtype == mm_weight.dtype == torch.bfloat16)
                 and not _native_bf16_gemm())
     fp_dtypes = (torch.bfloat16, torch.float32)
@@ -530,8 +529,7 @@ _FP32_HEAD_BLOCK_ELEMENTS = 16 * 1024 * 1024
 
 
 def _low_head_mm(low, weight, out):
-    """out = low @ weight as the bf16 GEMM forms it (bf16 operands, fp32 accumulation, bf16 result), via fp32 GEMMs
-    over vocab blocks: CPUs without native bf16 emulate this [rows, V] @ [V, H] GEMM very slowly."""
+    """out = low @ weight as the bf16 GEMM does, via fp32 GEMMs over vocab blocks: emulated bf16 GEMMs are very slow."""
     vocab, hdim = weight.shape
     block = max(1, _FP32_HEAD_BLOCK_ELEMENTS // max(1, hdim))
     acc = None

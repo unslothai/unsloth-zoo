@@ -55,7 +55,7 @@ def _case(hidden_dtype, seed = 0, N = 300, H = 64, V = 2003):
 @pytest.mark.parametrize("amp_dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("hidden_dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("need_weight_grad", [False, True])
-@pytest.mark.parametrize("native", [False, True])  # False: blocked fp32 GEMMs for the hidden gradient
+@pytest.mark.parametrize("native", [False, True])
 def test_fp32_head_cast_once_same_bits(monkeypatch, native, amp_dtype, hidden_dtype, need_weight_grad):
     monkeypatch.setattr(ops, "_native_bf16_gemm", lambda: native)
     monkeypatch.setattr(ops, "_FP32_HEAD_BLOCK_ELEMENTS", 64 * 300)

@@ -156,7 +156,6 @@ def test_no_grad_softcap_scoring_skips_the_slope():
 
 @pytest.mark.parametrize("native", [False, True])
 def test_bf16_head_gradient_avoids_emulated_bf16_gemm(monkeypatch, native):
-    # Without AMX/AVX512-BF16, torch's bf16 GEMM is a slow scalar loop: the head gradient must be fp32 GEMMs there.
     from torch.utils._python_dispatch import TorchDispatchMode
     monkeypatch.setattr(ops, "_native_bf16_gemm", lambda: native)
     monkeypatch.setattr(ops, "_FP32_HEAD_BLOCK_ELEMENTS", 7 * 24)
@@ -172,7 +171,7 @@ def test_bf16_head_gradient_avoids_emulated_bf16_gemm(monkeypatch, native):
             if func in (torch.ops.aten.mm.default, torch.ops.aten.mm.out, torch.ops.aten.addmm.default,
                         torch.ops.aten.addmm_.default, torch.ops.aten.addmm.out):
                 a, b = args[-2:] if func not in (torch.ops.aten.mm.default, torch.ops.aten.mm.out) else args[:2]
-                if a.shape[-1] != hdim:  # head gradient only; the logits matmul has inner dim hdim
+                if a.shape[-1] != hdim:
                     head_mms.append(b.dtype)
             return func(*args, **(kwargs or {}))
 
@@ -202,7 +201,6 @@ def _head_mm_dtypes(hdim):
 
 @pytest.mark.parametrize("native", [False, True])
 def test_bf16_sft_ce_hidden_gradient_avoids_emulated_bf16_gemm(monkeypatch, native):
-    # Same [rows, V] @ [V, H] bf16 GEMM in the SFT CE loop, under bf16 autocast as the trainer runs it.
     monkeypatch.setattr(ops, "_native_bf16_gemm", lambda: native)
     monkeypatch.setattr(ops, "_FP32_HEAD_BLOCK_ELEMENTS", 7 * 24)
     torch.manual_seed(0)
@@ -214,7 +212,7 @@ def test_bf16_sft_ce_hidden_gradient_avoids_emulated_bf16_gemm(monkeypatch, nati
     with torch.autocast("cpu", dtype = torch.bfloat16), mode:
         total, grad_hidden, _ = ops._chunked_ce_forward_loop(hidden, weight, labels, 2, -100, True, False, False,
                                                             amp_dtype = torch.bfloat16)
-    assert seen == ([torch.bfloat16] * 3 if native else [torch.float32] * 6 * 3)  # 3 row chunks
+    assert seen == ([torch.bfloat16] * 3 if native else [torch.float32] * 6 * 3)
     h = hidden.float().requires_grad_()
     logits = (h.bfloat16().float() @ weight.float().t())
     ref = torch.nn.functional.cross_entropy(logits, labels, ignore_index = -100, reduction = "sum")
@@ -224,8 +222,6 @@ def test_bf16_sft_ce_hidden_gradient_avoids_emulated_bf16_gemm(monkeypatch, nati
 
 
 def test_fp32_hidden_under_bf16_autocast_avoids_emulated_bf16_gemm(monkeypatch):
-    # fp32 masters under bf16 autocast: autocast would cast the hidden gradient GEMM to bf16; same bits as that GEMM's
-    # bf16 operands and bf16 result, formed in fp32.
     monkeypatch.setattr(ops, "_native_bf16_gemm", lambda: False)
     monkeypatch.setattr(ops, "_FP32_HEAD_BLOCK_ELEMENTS", 7 * 24)
     torch.manual_seed(0)
@@ -254,11 +250,9 @@ def test_float64_head_gradient_stays_float64(monkeypatch):
     mode, seen = _head_mm_dtypes(8)
     with mode:
         lp = ops.cpu_chunked_log_probs(hidden, weight, None, targets, 1.0, None, outputs = ())[0]
-    assert seen == [torch.float64]  # one fp64 GEMM, not fp32 blocks
-
+    assert seen == [torch.float64]
 
 def test_bf16_log_probs_gradient_compiles_fullgraph():
-    # The real capability probe reads /proc/cpuinfo (or runs a subprocess): forward must not call it while tracing.
     torch.manual_seed(0)
     hidden = torch.randn(6, 16).bfloat16().requires_grad_()
     weight, targets = torch.randn(32, 16).bfloat16(), torch.randint(0, 32, (6,))
