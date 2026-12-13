@@ -1626,6 +1626,8 @@ class FastCPUModel:
             # Reloaded LoRA checkpoint: a second get_peft_model would reset the saved adapter weights.
             _print("this model already has LoRA adapters, keeping them.")
             return model
+        # The caller's projection names, before any remap: they decide whether stacked experts are trained too.
+        requested_targets = _DEFAULT_TARGET_MODULES if target_modules is None else target_modules
         # A model built by the caller (not through from_pretrained) may have imported its modeling module since.
         from . import runtime as _runtime
         _runtime.apply_cpu_security_patches()
@@ -1690,6 +1692,18 @@ class FastCPUModel:
                     kwargs.get("target_parameters"))
                 if "target_parameters" in kwargs:
                     kwargs["target_parameters"] = target_parameters
+        if kwargs.get("target_parameters") is None and mlp and kwargs.get("finetune_language_layers", True):
+            layer_filter = [layers_to_transform] if isinstance(layers_to_transform, int) and \
+                not isinstance(layers_to_transform, bool) else layers_to_transform
+            expert_parameters = _moe_expert_target_parameters(
+                model, requested_targets, layer_filter, layers_pattern, kwargs.get("exclude_modules"))
+            if expert_parameters and lora_dropout:
+                _print(f"lora_dropout = {lora_dropout} cannot apply to the stacked MoE expert weights "
+                       f"{expert_parameters} (PEFT target_parameters), so they will NOT be trained. Set "
+                       "lora_dropout = 0 to train the experts too.")
+            elif expert_parameters:
+                kwargs["target_parameters"] = expert_parameters
+                _print(f"MoE model: enabling LoRA on the stacked expert weights {expert_parameters}.")
         ensure_weight_tying = kwargs.pop("ensure_weight_tying", None)
         if getattr(model, "_need_to_train_embeddings", False) and kwargs.get("finetune_language_layers", True):
             # A layer filter keeps LoRA inside numbered layers, so it never adapts the vocabulary tables.
@@ -1732,6 +1746,7 @@ class FastCPUModel:
         _install_wrapped_linear_lora(model)
         peft_model = get_peft_model(model, config)
         _portable_wrapped_linear_targets(peft_model)
+        _warn_frozen_expert_stacks(peft_model, requested_targets)
         _frozen_bf16_for(peft_model, training = True)  # after PEFT froze the base weights
         if lora_dtype is not None:
             model_dtype = _model_dtype(model)
@@ -1891,6 +1906,80 @@ def _cpu_layer_targets(model, targets, layers, pattern):
     if not selected:
         raise ValueError("Unsloth: no LoRA targets match the requested layers_to_transform.")
     return selected
+
+
+# Projection names that select the routed expert MLP, as the GPU get_peft_model reads them.
+_MOE_MLP_LEAVES = frozenset(("gate_proj", "up_proj", "down_proj", "gate_up_proj"))
+
+
+def _moe_expert_target_parameters(model, requested, layers = None, pattern = None, exclude_modules = None):
+    """PEFT target_parameters for stacked expert weights (``experts.gate_up_proj`` [E, ...] and friends) that the
+    requested gate/up/down_proj leaves name, as the GPU get_peft_model adds them. Those 3D Parameters live on a
+    non-Linear experts module, so target_modules alone never reaches them. None when nothing is stacked."""
+    regex = requested if isinstance(requested, str) and requested not in _MOE_MLP_LEAVES else None
+    if isinstance(requested, str):
+        requested = [] if regex else [requested]
+    wanted = {t for t in requested or () if isinstance(t, str) and t in _MOE_MLP_LEAVES}
+    if not wanted and not regex:
+        return None
+    leaves = []
+    if wanted & {"gate_proj", "up_proj", "gate_up_proj"}:
+        leaves.append("gate_up_proj")
+    if "down_proj" in wanted:
+        leaves.append("down_proj")
+    stacked = {}  # leaf -> [(module path, parameter name)]
+    for module_name, module in model.named_modules():
+        if isinstance(module, torch.nn.Linear) or module_name.rsplit(".", 1)[-1] != "experts":
+            continue
+        for param_name, param in module.named_parameters(recurse = False):
+            if param.dim() >= 3:
+                stacked.setdefault(param_name, []).append((module_name, param_name))
+    if regex:
+        return None  # PEFT may still reach them (its own MoE conversion); _warn_frozen_expert_stacks checks after
+    if "gate_up_proj" in leaves and "gate_up_proj" not in stacked:
+        # Unfused stacks (NemotronH style): gate_proj / up_proj as separate 3D Parameters.
+        leaves.remove("gate_up_proj")
+        leaves[:0] = [leaf for leaf in ("gate_proj", "up_proj")
+                      if leaf in stacked and (leaf in wanted or "gate_up_proj" in wanted)]
+    selectors = None
+    if layers is not None:
+        patterns = [pattern] if isinstance(pattern, str) else list(pattern or [])
+        selectors = [re.compile(rf"(?:^|.*?\.){p}\.(\d+)\.") for p in patterns if p] or \
+            [re.compile(r".*?\.[^.]*\.(\d+)\.")]
+    out = []
+    for leaf in leaves:
+        for module_name, param_name in stacked.get(leaf, ()):
+            if exclude_modules and _lora_targets(exclude_modules, module_name):
+                continue
+            if selectors is not None:
+                match = next((m for m in (s.match(module_name + ".") for s in selectors) if m), None)
+                if match is None or int(match.group(1)) not in layers:
+                    continue
+                out.append(f"{module_name}.{param_name}")
+            else:
+                # Suffix form ("mlp.experts.down_proj"), as the GPU path stores it in adapter_config.json.
+                out.append(".".join(module_name.split(".")[-2:] + [param_name]))
+    return list(dict.fromkeys(out)) or None
+
+
+def _warn_frozen_expert_stacks(peft_model, requested):
+    """A regex / 'all-linear' naming MLP projections that PEFT left off every stacked expert weight: say so."""
+    if not isinstance(requested, str) or requested in _MOE_MLP_LEAVES:
+        return
+    if not re.search(r"gate|up_proj|down|mlp|expert|all-linear", requested):
+        return
+    from peft.tuners.lora.layer import ParamWrapper
+    stacked, wrapped = set(), set()
+    for name, module in peft_model.named_modules():
+        if isinstance(module, ParamWrapper):
+            wrapped.add(module.parameter_name)
+        elif name.rsplit(".", 1)[-1] == "experts" and not isinstance(module, torch.nn.Linear):
+            stacked.update(n for n, p in module.named_parameters(recurse = False) if p.dim() >= 3)
+    frozen = sorted(stacked - wrapped)
+    if frozen:
+        _print(f"target_modules = {requested!r} does not reach the stacked MoE expert weights {frozen}, so they "
+               "will NOT be trained. Pass a list such as ['q_proj', 'k_proj', 'v_proj', 'o_proj', 'gate_proj', "
+               "'up_proj', 'down_proj'] to train them.")
 
 
 def _with_fused_projections(target_modules, leaf_names):
