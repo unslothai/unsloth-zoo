@@ -1706,8 +1706,7 @@ def _cpu_sft_token_metrics(trainer, model, inputs, num_items, target_entropy = F
 
 
 def _cp_eval_sft_metrics(trainer, model, inputs, num_items, group):
-    """TRL < 1.3's compute_loss for context parallel evaluation. Its entropy is a per-rank mean, so a
-    shard holding only padding gives 0 / 0 and uneven shards are mis-weighted: reduce the sums over the CP group."""
+    """TRL < 1.3 compute_loss for CP eval: reduce the sums over the CP group, since per-rank means give 0 / 0 on padding-only shards and misweight uneven ones."""
     from transformers import Trainer
     from trl.trainer.sft_trainer import entropy_from_logits
 
@@ -1723,7 +1722,7 @@ def _cp_eval_sft_metrics(trainer, model, inputs, num_items, group):
     ))
     torch.distributed.all_reduce(totals, group = group)
     entropy_sum, attended, correct, total = totals
-    # Every rank of a CP group now holds its batch's values; a mean / sum over all ranks keeps TRL's DP weighting.
+    # CP ranks hold identical totals, so gathering over all ranks keeps TRL's DP weighting.
     gather = trainer.accelerator.gather_for_metrics
     metrics = trainer._metrics["eval"]
     metrics["entropy"].append(gather((entropy_sum / attended).float()).mean().item())
