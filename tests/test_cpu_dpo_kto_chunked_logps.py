@@ -327,8 +327,7 @@ def test_chunked_nll_keeps_completion_token_id_zero(tmp_path, config):
                                     dict(use_logits_to_keep = True)],
                          ids = ["default", "rpo,wpo", "ipo,ld", "logits_to_keep"])
 def test_frozen_head_dpo_scores_only_completion_rows(tmp_path, monkeypatch, config):
-    """A frozen lm_head (LoRA) sends only the completion positions through the head; loss, metrics and adapter
-    gradients match scoring every row, a completion token id 0 included."""
+    """A frozen lm_head scores only completion rows; loss, metrics and adapter grads match scoring every row."""
     from unsloth_zoo.cpu import ops, trainer as cpu_trainer
     trainer, model, method = _trainer(tmp_path, "DPO", lora = True, **config)
     chunked = getattr(trainer, method)
@@ -355,7 +354,6 @@ def test_frozen_head_dpo_scores_only_completion_rows(tmp_path, monkeypatch, conf
     monkeypatch.setattr(cpu_trainer, "_chunked_token_logps",
                         lambda *a, score_mask = None, **k: every_row(*a, **k))
     loss_s, metrics_s, grads_s, rows_s = run()
-    # Policy (with grad) and the reference (adapters off) pass: completion rows only, minus truncation.
     assert len(rows_c) == len(rows_s) == 2
     assert all(r <= completion for r in rows_c)
     assert sum(rows_c) < sum(rows_s) / 2, (rows_c, rows_s)

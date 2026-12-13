@@ -1244,8 +1244,7 @@ def _dpo_chunked_forward(trainer, original):
         loss_mask = torch.roll(loss_mask, shifts = -1, dims = 1).bool()
         labels = labels.masked_fill(~loss_mask, 0)  # TRL's dummy token on ignored positions
         use_weighting = bool(getattr(trainer, "use_weighting", False))
-        # Every head output below is read only at loss_mask positions, so a frozen head scores just those rows
-        # (prompt and padding rows skipped). A trainable head keeps every row: its weight gradient sums over rows.
+        # Outputs are read only at loss_mask positions; a trainable head keeps every row (its gradient sums over rows).
         frozen_head = not _plain_head_weight(target.get_output_embeddings()).requires_grad
         outputs = _chunked_token_logps(target, model, input_ids, attention_mask, labels, log_sum_sq = use_weighting,
                                        score_mask = loss_mask if frozen_head else None)

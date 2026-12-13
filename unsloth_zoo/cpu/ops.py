@@ -1835,7 +1835,6 @@ def patch_chunked_causal_lm_loss(model):
                 final_logit_softcapping = softcap, logit_scale = logit_scale, outputs = wanted,
             )
             if keep is not None:
-                # Back to [B, L] with 0 at the skipped positions (the caller only reads the kept ones).
                 restore = lambda values: values.new_zeros(keep.shape).masked_scatter(keep, values)  # noqa: E731
                 log_probs, mean_logits = restore(log_probs), restore(mean_logits)
                 sq = restore(sq) if sq is not None else None
