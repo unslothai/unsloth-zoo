@@ -4480,6 +4480,56 @@ def test_speculative_batch_stream_leaves_no_row_behind_when_admission_fails(qwen
         assert stream.add(replace(request, max_tokens = 12)) is not None and next(events := stream.iter_step()) and (state := stream._session.engine._rows[0]) and (before := state.emitted) and stream.close() is None and (list(events), state.emitted) == ([], before)
 
 
+def test_a_speculative_batch_row_that_reads_no_logprobs_verifies_as_a_greedy_row(qwen, qwen4, monkeypatch):
+    from types import SimpleNamespace
+    from unsloth_zoo.mlx import generate, inference, speculative
+    from unsloth_zoo.mlx.speculative import SpeculativeDraft
+    model, ids = qwen4
+    replay, seen = inference._verify_with_lazy_replay, []
+
+    def spy(lm, inputs, cache, sampler, greedy_rows = ()):   # the target head's shortlist is gated on these flags
+        seen.append(tuple(greedy_rows))
+        return replay(lm, inputs, cache, sampler, greedy_rows)
+
+    monkeypatch.setattr(inference, "_verify_with_lazy_replay", spy)
+    normalize, skipped = speculative._Row.normalize, []
+
+    def normalized(row, logits):   # the fixture's random weights make a near-tie that rounding flips a matter of luck
+        out = normalize(row, logits)
+        skipped.append(out is logits)
+        return out
+
+    monkeypatch.setattr(speculative._Row, "normalize", normalized)
+    monkeypatch.setattr(model, "_is_vlm_model", True, raising = False)
+    processor = SimpleNamespace(tokenizer = qwen[0]._processor.tokenizer)
+    alone = {}
+    for prompt, logprobs in ((0, True), (0, False), (1, True)):
+        seen.clear()
+        with generate.BatchStream(model, processor, speculative = SpeculativeDraft(_rounds_only())) as stream:
+            row = stream.add(generate.GenerationRequest(prompt_token_ids = ids[prompt], max_tokens = 12, **({} if logprobs else {"logprobs": False})))
+            alone[prompt, logprobs] = next(event.result for _ in range(24) for event in stream.iter_step() if event.index == row and event.result is not None)
+        assert seen and set(seen) == {(not logprobs,)}
+        assert len(alone[prompt, logprobs].token_ids) == 12 and len(alone[prompt, logprobs].logprobs) == (12 if logprobs else 0)
+    # Off the shortlist (this head is 4-bit), opting out changes what is reported, not which tokens are drawn.
+    assert alone[0, False].token_ids == alone[0, True].token_ids and skipped and not any(skipped)
+    skipped.clear()
+    for order in ((0, 1), (1, 0)):   # prompt 0 opts out, prompt 1 keeps its logprobs; plain steps, then rounds
+        seen.clear()
+        with generate.BatchStream(model, processor, speculative = SpeculativeDraft(_script(("plain", 2), ("copy", 4)))) as stream:
+            rows = {i: stream.add(generate.GenerationRequest(prompt_token_ids = ids[i], max_tokens = 12, logprobs = i == 1)) for i in order}
+            results = {}
+            for _ in range(48):
+                results.update((event.index, event.result) for event in stream.iter_step() if event.result is not None)
+                if len(results) == 2:
+                    break
+        flags = tuple(i == 0 for i in order)
+        assert flags in seen and all(seen_flags == flags for seen_flags in seen if len(seen_flags) == 2)
+        # The batch-invariant forward decodes each row as it decodes alone.
+        for i, row in rows.items():
+            assert (results[row].token_ids, results[row].logprobs) == (alone[i, i == 1].token_ids, alone[i, i == 1].logprobs)
+    assert skipped and not any(skipped)
+
+
 def test_speculative_batch_rows_prefill_on_the_batch_step(qwen, monkeypatch):
     from unsloth_zoo.mlx import generate
     from unsloth_zoo.mlx.speculative import SpeculativeDraft

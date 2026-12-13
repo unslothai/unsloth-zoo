@@ -297,6 +297,11 @@ class GenerationRequest:
     ``drafts=False`` keeps a row of a speculative batch off the draft: its tokens are the
     target's own, as a reply decoded without speculation draws them. Other batches ignore it.
 
+    ``logprobs=False`` says the caller never reads this row's per-token logprobs: a speculative
+    ``BatchStream`` then reports none for it (an empty list), and under Fast Verify a greedy row's
+    verify blocks may score the 8-bit target head through its approximate shortlist. Other paths
+    ignore it.
+
     ``prompt_progress(processed, total, cached)`` is called per prefill chunk, counting columns past
     the ``cached`` prefix; chunks run on join (speculative or image text rows) report from ``add``.
     Unchunked vision prefills, and vision batches whose ``PromptProcessingBatch`` another library
@@ -316,6 +321,7 @@ class GenerationRequest:
     videos: Sequence[str | os.PathLike] | None = None
     fps: float | None = None
     prompt_progress: Callable[[int, int, int], None] | None = None
+    logprobs: bool = True
 
     def __post_init__(self):
         state = self.prompt_cache_state
@@ -4702,7 +4708,7 @@ class _SpeculativeBatchSession:
         self.engine = SpeculativeEngine(adapter.model, speculative.controller, speculative.drafter, logprobs = True)
         self._pending: dict[int, _PendingResult] = {}
         # Rows whose prefill drew tokens the next step reports.
-        self._drawn: dict[int, tuple[list[int], list[float], bool]] = {}
+        self._drawn: dict[int, tuple[list[int], list[float] | None, bool]] = {}
         # A lone row waits for the next step, which may prime its first tree unless another row joins first.
         self._held = None
         self._next_row = 0
@@ -4728,7 +4734,7 @@ class _SpeculativeBatchSession:
         pending = EngineRow(
             cache = None, pending = 0, prompt = input_ids[0].tolist(), sampling = request.sampling or adapter.defaults.sampling,
             max_tokens = int(request.max_tokens or adapter.defaults.max_tokens), stop_tokens = self.stop_tokens,
-            processors = _row_processors(request), uid = row, drafts = request.drafts,
+            processors = _row_processors(request), uid = row, drafts = request.drafts, logprobs = request.logprobs,
         )
         prefix = self._resume(request.prompt_cache_state, pending.prompt, input_ids, mask, extra)
         state = _PendingResult(
@@ -4769,7 +4775,7 @@ class _SpeculativeBatchSession:
             retire(lambda: list(admitted.cache))
         self._next_row += 1
         self._pending[row] = state
-        self._drawn[row] = ([admitted.pending], [logprob], finished)
+        self._drawn[row] = ([admitted.pending], [logprob] if request.logprobs else None, finished)
         return row
 
     def _resume(self, state, prompt: list[int], input_ids, mask, extra: dict) -> int:
@@ -4885,11 +4891,11 @@ class _SpeculativeBatchSession:
         self._drawn.clear()
         self._stack.close()
 
-    def _consume(self, row: int, tokens: list[int], logprobs: list[float], finished: bool) -> Iterator[GenerationEvent]:
+    def _consume(self, row: int, tokens: list[int], logprobs: list[float] | None, finished: bool) -> Iterator[GenerationEvent]:
         state = self._pending.get(row)
         if state is None:
             return
-        for i, (token, logprob) in enumerate(zip(tokens, logprobs)):
+        for i, (token, logprob) in enumerate(zip(tokens, logprobs or [None] * len(tokens))):
             if finished and i == len(tokens) - 1:
                 # The last token of a finished row ends it as mlx-vlm's batch reports it: a stop token is not text.
                 if token not in self.stop_tokens:

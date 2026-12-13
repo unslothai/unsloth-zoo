@@ -1491,6 +1491,8 @@ class EngineRow:
     drafts: bool = True
     # The prefill's position ids on the model (text: 2D, image / video: 3D); a lone row's step puts them back.
     rope_positions: Any = None
+    # False: the row's tokens report no logprobs, even from an engine that keeps them.
+    logprobs: bool = True
 
 
 @dataclass(frozen = True)
@@ -1514,7 +1516,7 @@ def _history_only(processors) -> bool:
 
 
 class _Row:
-    def __init__(self, row: EngineRow, controller: DraftController, scored: bool = False):
+    def __init__(self, row: EngineRow, controller: DraftController, scored: bool = False, normalizes: bool | None = None):
         self.uid = row.uid
         self.pending = int(row.pending)
         self.tokens = [int(token) for token in row.prompt] + [self.pending]
@@ -1537,6 +1539,8 @@ class _Row:
         self.draft_n_accepted = 0
         self.draft = None
         self.scores: list[float] | None = [] if scored else None
+        # An engine that keeps logprobs draws every row from normalized logits, so a row's opt-out never moves its argmax.
+        self.normalizes = scored if normalizes is None else normalizes
 
     @property
     def remaining(self) -> int | None:
@@ -1576,8 +1580,8 @@ class _Row:
         return mx.concatenate(shown)
 
     def normalize(self, logits: mx.array) -> mx.array:
-        # A greedy draw is the argmax, which normalizing leaves unchanged.
-        return logits if self.sample.temperature == 0 and self.scores is None else logits - mx.logsumexp(logits, axis = -1, keepdims = True)
+        # A greedy draw is the argmax; an engine that keeps logprobs still normalizes, whose rounding can break a near-tie.
+        return logits if self.sample.temperature == 0 and not self.normalizes else logits - mx.logsumexp(logits, axis = -1, keepdims = True)
 
     def draw(self, logprobs: mx.array, position: int) -> tuple[mx.array, mx.array | None]:
         """Tokens for ``logprobs`` from ``position`` on, with their logprobs when the row keeps them."""
@@ -1857,7 +1861,7 @@ class SpeculativeEngine:
         if any(existing.uid == row.uid for existing in self._rows):
             raise ValueError(f"row {row.uid!r} is already in the engine")
         self._materialize_deferred()
-        state = _Row(row, self.controller, self.logprobs)
+        state = _Row(row, self.controller, self.logprobs and row.logprobs, self.logprobs)
         if self.drafter is not None:
             if not state.speculates or (getattr(self.drafter, "reads_target_kv", False) and _packed_kv(row.cache)):
                 draft_cache = self.drafter.new_cache()
@@ -2101,7 +2105,7 @@ class SpeculativeEngine:
         with self._tapped() as tapped:
             out = tapped(self.lm(inputs, cache = self._cache, **self._kwargs()))
         drawn = [row.draw(row.logprobs(out.logits[i : i + 1, -1], inputs[i], ahead), row.emitted + ahead) for i, row in enumerate(self._rows)]
-        scores = mx.concatenate([score for _, score in drawn]) if self.logprobs else None
+        scores = mx.concatenate([mx.zeros(token.shape) if score is None else score for token, score in drawn]) if self.logprobs else None
         return mx.concatenate([token for token, _ in drawn]), scores, self._hidden(out)
 
     def _verify(self, inputs: mx.array):
