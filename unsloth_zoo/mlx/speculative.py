@@ -1542,6 +1542,11 @@ class _Row:
     def remaining(self) -> int | None:
         return None if self.max_tokens is None else max(0, self.max_tokens - self.emitted)
 
+    @property
+    def greedy(self) -> bool:
+        """Its draws read verify logits only through their argmax, and it drafts: a row kept off the draft takes the target's own tokens."""
+        return self.speculates and not self.processors and self.sample.temperature == 0 and self.scores is None
+
     def logprobs(self, logits: mx.array, unseen: mx.array | None = None, ahead: int = 0) -> mx.array:
         """``logits [n, vocab]`` for the next n positions, through this row's processors: position j
         is shown the history and then ``unseen[: ahead + j]``, the tokens proposed before it."""
@@ -2126,7 +2131,8 @@ class SpeculativeEngine:
             with self._tapped() as tapped:
                 # The verify submits the committed state the last round left owed.
                 self.__dict__.pop("_owed_state", None)
-                hidden, _, transaction, logits = _verify_with_lazy_replay(self.lm, inputs, self._cache, lambda logits: logits)
+                hidden, _, transaction, logits = _verify_with_lazy_replay(self.lm, inputs, self._cache, lambda logits: logits,
+                                                                          [row.greedy for row in self._rows])
                 try:
                     out = tapped(SimpleNamespace(hidden_states = [hidden]))
                 except BaseException:

@@ -1997,6 +1997,70 @@ def test_inference_scopes_hold_fast_verify_around_every_scope_they_enter(monkeyp
         assert type(model.proj) is nn.QuantizedLinear and model.lm_head is head
 
 
+@apple_gpu_only
+def test_greedy_fast_verify_blocks_score_the_8_bit_target_head_at_each_rows_shortlist(monkeypatch):
+    from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward as native
+    from unsloth_zoo.mlx import inference, matmul
+
+    def lane_head(bits):
+        head = nn.QuantizedLinear(512, 1536, bias = False, group_size = 64, bits = bits)
+        head.eval().set_dtype(mx.bfloat16)
+        head._unsloth_lane_qmm, head._unsloth_lane_verify_scopes = True, 1   # as Fast Verify's lane scope leaves it
+        head.__class__ = inference._lane_module_class(nn.QuantizedLinear)
+        return head
+
+    head = lane_head(8)
+    fp32 = inference._TargetHeadFP32(head, ())
+    verifier = inference._lane_verify_class(inference._exact_verify_class(native, "qwen3_5", "head_scan"))()
+    verifier._unsloth_lane_bindings = inference._resolved_bindings(inference._NAX_QMM_CONTRACT)
+    x = mx.random.normal((1, 6, 512), key = mx.random.key(3)).astype(mx.bfloat16)
+    scan = mx.quantize(mx.dequantize(head.weight, head.scales, head.biases, 64, 8)[:, :256], 64, 4)
+
+    def expected(rows):   # each row's 512 best ids under the 4-bit half-width copy, scored by the 8-bit head in fp32
+        ids = matmul.radix_shortlist(matmul.lane_qmm(rows[:, :256], *scan, 64, 4))
+        values = matmul._lane_indexed(rows.astype(mx.float32), head.weight, head.scales, head.biases, ids, 64, 8)
+        return mx.put_along_axis(mx.full((rows.shape[0], 1536), -mx.inf, mx.float32), ids.astype(mx.int32), values, axis = -1)
+
+    state = types.SimpleNamespace(lane = True, serving = True)
+    monkeypatch.setattr(inference, "_VERIFY_STATE", state)
+
+    def verify(inputs, cache, sampler):   # the engine's verify block, as `_verify_with_lazy_replay` runs it
+        return None, {}, types.SimpleNamespace(), [verifier._linear(fp32, x[:, rows]) for rows in (slice(0, 3), slice(3, 6), slice(0, 6))]
+
+    # Plain steps and prefill (no engine verify) keep the head's own path: the stock head at low-row widths.
+    assert verifier._linear(fp32, x[:, :3]).dtype == mx.bfloat16 and "_unsloth_verify_head_scan" not in vars(head)
+    blocks = inference._verify_with_lazy_replay(types.SimpleNamespace(speculative_verify_logits = verify), mx.zeros((1, 3)), [], None, [True])[3]
+    assert state.greedy_rows == ()
+    assert _same_bits([y[0] for y in blocks], [expected(x[0, :3]), expected(x[0, 3:]), expected(x[0])])
+    assert all(mx.isfinite(y).sum(axis = -1).tolist() == [[512] * y.shape[1]] for y in blocks)
+    held = vars(head)["_unsloth_verify_head_scan"]
+    assert _same_bits(list(held[1]), list(scan))
+    state.greedy_rows = (True,)
+    verifier._linear(fp32, x)
+    assert vars(head)["_unsloth_verify_head_scan"] is held   # built once per set of head arrays
+    pair = mx.concatenate([x[:, 3:], x[:, :3]])
+    state.greedy_rows = (True, True)
+    assert _same_bits([fp32.verify_rows(pair).reshape(6, -1)], [expected(pair.reshape(6, -1))])
+    # A row that samples, has processors or keeps logprobs, or flags not covering the block's rows: the full head.
+    for greedy, rows in (((False,), x), ((True, False), pair), ((False, True), pair), ((True,), pair)):
+        state.greedy_rows = greedy
+        assert fp32.verify_rows(rows) is None
+    state.greedy_rows = (True,)
+    assert fp32.verify_rows(mx.zeros((1, matmul.LANE_QMM_MAX_ROWS + 1, 512), mx.bfloat16)) is None
+    head.biases = head.biases + 1   # same codes, new affine terms: the scan follows
+    fp32.verify_rows(x)
+    rebuilt = mx.quantize(mx.dequantize(head.weight, head.scales, head.biases, 64, 8)[:, :256], 64, 4)
+    assert _same_bits(list(vars(head)["_unsloth_verify_head_scan"][1]), list(rebuilt))
+    with inference.native_lane_projections():
+        assert fp32.verify_rows(x) is None
+    state.lane = False   # an Exact verify block
+    assert fp32.verify_rows(x) is None
+    state.lane = True
+    assert inference._TargetHeadFP32(lane_head(4), ()).verify_rows(x) is None
+    monkeypatch.setenv("UNSLOTH_MLX_VERIFY_HEAD_SHORTLIST", "0")
+    assert fp32.verify_rows(x) is None
+
+
 def test_lane_qmm_covers_affine_2_to_8_bit_weights_on_apple_gpus(monkeypatch):
     from unsloth_zoo.mlx import matmul, nax
 

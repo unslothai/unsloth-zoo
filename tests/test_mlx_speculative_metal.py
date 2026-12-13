@@ -1746,7 +1746,7 @@ def test_qwen4_prefix_keeps_other_states_and_leaves_replay_lazy(qwen4, monkeypat
         monkeypatch.setattr(inference if field == "_bindings_intact" else lm, field, value)
     monkeypatch.setattr(mx, "async_eval", submitted := Mock(side_effect = [RuntimeError("prefix roots"), None]))
     engine = object.__new__(speculative.SpeculativeEngine)
-    engine._exact, engine._invariant, engine._mrope, engine.lm, engine._cache = False, True, False, lm, cache
+    engine._exact, engine._invariant, engine._mrope, engine.lm, engine._cache, engine._rows = False, True, False, lm, cache, []
     with pytest.raises(RuntimeError, match = "prefix roots"):
         engine._verify(mx.array([[2, 3, 4]]))
     # The lazy-replay verifier submits no committed state up front: each layer's submit takes what it may leave unread.
