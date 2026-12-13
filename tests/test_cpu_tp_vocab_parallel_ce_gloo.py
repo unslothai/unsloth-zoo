@@ -1,0 +1,138 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
+
+"""CPU SFT with a vocab-parallel tensor parallel lm_head (unsloth's tp_native) scores each rank's vocab rows.
+
+The chunked CE forward (cpu/ops.patch_chunked_causal_lm_loss) only read a plain head weight, so a head sharded by
+vocab rows took the stock forward: its instance forward all-gathered the whole-vocabulary float32 logits on every
+rank each step. The chunked forward now calls unsloth's vocab_parallel_cross_entropy (what the GPU forward calls)
+and only per-row statistics cross ranks. Loss and gradients equal one process with a replicated head; batches
+with no supervised target keep the stock forward."""
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import textwrap
+
+import pytest
+import torch
+
+if not torch.distributed.is_available():
+    pytest.skip("torch.distributed unavailable", allow_module_level = True)
+
+ZOO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+_WORKER = textwrap.dedent(
+    r"""
+    import datetime, json, os, sys
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    os.environ.setdefault("UNSLOTH_FORCE_CPU", "1")
+    sys.path.insert(0, sys.argv[1])
+    out_path = sys.argv[2]
+    rank, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
+    import unsloth  # noqa: F401  (tp_native lives in unsloth)
+    import torch
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+    import unsloth_zoo
+    from unsloth_zoo.cpu.ops import patch_chunked_causal_lm_loss
+    from unsloth.models import tp_native
+
+    assert os.path.realpath(unsloth_zoo.__file__).startswith(os.path.realpath(sys.argv[1])), unsloth_zoo.__file__
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", timeout = datetime.timedelta(seconds = 120))
+    V = 512
+    cfg = Qwen3Config(vocab_size = V, hidden_size = 64, num_hidden_layers = 2, num_attention_heads = 4,
+                      num_key_value_heads = 2, head_dim = 16, intermediate_size = 128, tie_word_embeddings = False,
+                      max_position_embeddings = 64)
+    torch.manual_seed(0)
+    model = Qwen3ForCausalLM(cfg).float()
+    for name, p in model.named_parameters():
+        p.requires_grad_(name.endswith("self_attn.q_proj.weight") or name == "model.norm.weight")
+    g = torch.Generator().manual_seed(1)
+    ids = torch.randint(0, V, (2, 24), generator = g)
+    cases = {
+        "labels": dict(labels = ids.clone()),
+        "completion": dict(labels = ids.masked_fill(torch.arange(24) < 16, -100)),
+        "shifted": dict(labels = ids.clone(), shift_labels = torch.nn.functional.pad(ids[:, 1:], (0, 1), value = -100)),
+    }
+    ref = {}
+    for key, kw in cases.items():
+        model.zero_grad()
+        loss = model(input_ids = ids, num_items_in_batch = torch.tensor(29), **kw).loss
+        loss.backward()
+        ref[key] = (float(loss), model.model.norm.weight.grad.clone(), model.model.layers[0].self_attn.q_proj.weight.grad.clone())
+    assert patch_chunked_causal_lm_loss(model)
+    mesh = init_device_mesh("cpu", (world,), mesh_dim_names = ("tp",))
+    tp_native.apply_tensor_parallel(model, mesh["tp"], config = tp_native.TPConfig(vocab_parallel_head = True))
+    assert tp_native.vocab_parallel_active(model.lm_head)
+    result = {}
+    def full(t):
+        return t.full_tensor() if hasattr(t, "full_tensor") else t
+    for key, kw in cases.items():
+        model.zero_grad()
+        before = dict(tp_native.VOCAB_PARALLEL_CALLS)
+        model._unsloth_cpu_chunked_ce_active = True
+        try:
+            out = model(input_ids = ids, num_items_in_batch = torch.tensor(29), **kw)
+        finally:
+            model._unsloth_cpu_chunked_ce_active = False
+        out.loss.backward()
+        loss, norm_ref, q_ref = ref[key]
+        torch.testing.assert_close(full(model.model.norm.weight.grad), norm_ref, rtol = 1e-4, atol = 2e-6)
+        torch.testing.assert_close(full(model.model.layers[0].self_attn.q_proj.weight.grad), q_ref, rtol = 1e-4, atol = 2e-6)
+        result[key] = dict(
+            loss = float(out.loss), ref = loss,
+            gather = tp_native.VOCAB_PARALLEL_CALLS["gather"] - before["gather"],
+            ce = tp_native.VOCAB_PARALLEL_CALLS["cross_entropy"] - before["cross_entropy"],
+        )
+    # Every target ignored: the stock forward (its NaN mean), not a zero loss from the sharded CE.
+    before = dict(tp_native.VOCAB_PARALLEL_CALLS)
+    model._unsloth_cpu_chunked_ce_active = True
+    try:
+        out = model(input_ids = ids, labels = torch.full_like(ids, -100))
+    finally:
+        model._unsloth_cpu_chunked_ce_active = False
+    result["ignored"] = dict(nan = bool(torch.isnan(out.loss)), ce = tp_native.VOCAB_PARALLEL_CALLS["cross_entropy"] - before["cross_entropy"])
+    with open(out_path + f".{rank}", "w") as f:
+        json.dump(result, f)
+    dist.destroy_process_group()
+    """
+)
+
+
+def _free_port():
+    import socket
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def test_cpu_sft_vocab_parallel_head_scores_shards_like_one_process(tmp_path):
+    if importlib.util.find_spec("unsloth") is None:
+        pytest.skip("unsloth (tp_native) is not installed")
+    script = tmp_path / "worker.py"
+    script.write_text(_WORKER)
+    out = tmp_path / "result.json"
+    port = _free_port()
+    procs = []
+    for rank in range(2):
+        env = dict(os.environ, RANK = str(rank), WORLD_SIZE = "2", LOCAL_RANK = str(rank), LOCAL_WORLD_SIZE = "2",
+                   MASTER_ADDR = "127.0.0.1", MASTER_PORT = str(port), CUDA_VISIBLE_DEVICES = "",
+                   OMP_NUM_THREADS = "1")
+        procs.append(subprocess.Popen([sys.executable, str(script), ZOO, str(out)], env = env,
+                                      stdout = subprocess.PIPE, stderr = subprocess.STDOUT, text = True))
+    logs = [p.communicate(timeout = 600)[0] for p in procs]
+    for p, log in zip(procs, logs):
+        assert p.returncode == 0, log[-4000:]
+    for rank in range(2):
+        res = json.loads((tmp_path / f"result.json.{rank}").read_text())
+        for key in ("labels", "completion", "shifted"):
+            r = res[key]
+            assert r["gather"] == 0 and r["ce"] == 1, (rank, key, r)
+            assert r["loss"] == pytest.approx(r["ref"], rel = 1e-5), (rank, key, r)
+        assert res["ignored"] == {"nan": True, "ce": 0}, (rank, res["ignored"])

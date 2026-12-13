@@ -1766,6 +1766,21 @@ def _logits_to_keep_as_index(model, input_ids, inputs_embeds, logits_to_keep):
     return torch.arange(length - logits_to_keep, length, device = tokens.device)
 
 
+def _vocab_parallel_ce(head):
+    """unsloth's vocab-parallel CE for a tensor parallel lm_head sharded by vocab rows (models/tp_native), else None.
+    Its instance forward all-gathers the whole-vocabulary logits; the GPU forward scores the shard instead."""
+    tp_native = sys.modules.get("unsloth.models.tp_native")
+    active = getattr(tp_native, "vocab_parallel_active", None)
+    if active is None or not getattr(head, "_unsloth_vocab_parallel", False) or not active(head):
+        return None
+    forward = vars(head).get("forward", None)
+    if getattr(forward, "__func__", None) is not getattr(tp_native, "_vocab_head_forward", None) or any(
+        getattr(head, name, None) for name in ("_forward_hooks", "_forward_pre_hooks", "_backward_hooks", "_backward_pre_hooks")
+    ):
+        return None  # a forward or hook layered over the sharded head acts on the module call
+    return tp_native.vocab_parallel_cross_entropy
+
+
 def chunked_ce_head_ready(model):
     """Whether the patched forward's chunked CE can run on this model's current head (else it returns full logits)."""
     head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
@@ -1867,8 +1882,16 @@ def patch_chunked_causal_lm_loss(model):
             if sq is not None:
                 result["log_sum_sq_probs"] = sq.view(batch_size, length)
             return result
+        vocab_ce = None
+        if head_weight is None and packed_head is None and transform is not None and torch.is_grad_enabled() \
+                and getattr(self, "_unsloth_cpu_chunked_ce_active", False) and kwargs.get("ignore_index", -100) == -100:
+            targets = shift_labels if shift_labels is not None else labels[..., 1:] if labels is not None else None
+            # No supervised target: keep the stock loss (NaN mean, as chunked CE and transformers return).
+            if targets is not None and (targets != -100).any():
+                vocab_ce = _vocab_parallel_ce(head)
         if (labels is None and shift_labels is None) or not torch.is_grad_enabled() \
-                or not getattr(self, "_unsloth_cpu_chunked_ce_active", False) or (head_weight is None and packed_head is None):
+                or not getattr(self, "_unsloth_cpu_chunked_ce_active", False) \
+                or (head_weight is None and packed_head is None and vocab_ce is None):
             if shift_labels is not None:
                 kwargs["shift_labels"] = shift_labels
             logits_to_keep = _logits_to_keep_as_index(self, input_ids, inputs_embeds, logits_to_keep)
@@ -1893,7 +1916,14 @@ def patch_chunked_causal_lm_loss(model):
             **kwargs,
         )
         hidden = outputs.last_hidden_state if hasattr(outputs, "last_hidden_state") else outputs[0]
-        if packed_head is not None:
+        if vocab_ce is not None:
+            # Each rank scores its vocab rows; only per-row max / sum statistics cross ranks, never the logits.
+            loss = vocab_ce(
+                head, hidden, labels if shift_labels is None else shift_labels, n_items = num_items_in_batch,
+                logit_softcapping = softcap or 0, logit_scale_multiply = logit_scale if logit_scale != 1.0 else 0,
+                shift = shift_labels is None,
+            )
+        elif packed_head is not None:
             loss = _packed_head_cross_entropy(
                 packed_head, hidden, labels, num_items_in_batch = num_items_in_batch, ignore_index = ignore_index,
                 shift_labels = shift_labels, softcap = softcap, logit_scale = logit_scale,
