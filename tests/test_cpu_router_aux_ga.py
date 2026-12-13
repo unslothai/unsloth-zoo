@@ -52,11 +52,22 @@ if sys.argv[2] == "JetMoe":
     # JetMoE names the router coefficient aux_loss_coef (config and model attribute).
     from transformers import JetMoeConfig, JetMoeForCausalLM
     ATTR = "aux_loss_coef"
-    JetMoeForCausalLM(JetMoeConfig(
+    stock = JetMoeForCausalLM(JetMoeConfig(
         vocab_size = 64, hidden_size = 32, intermediate_size = 64, num_hidden_layers = 2, num_key_value_heads = 2,
         kv_channels = 8, num_local_experts = 4, num_experts_per_tok = 2, max_position_embeddings = 64,
         output_router_logits = True, aux_loss_coef = COEF, tie_word_embeddings = False,
-    )).save_pretrained(sys.argv[1])
+    ))
+    # transformers 4.x JetMoE cannot compute its router loss (AttributeError on num_experts): nothing to weight.
+    probe = torch.randint(1, 64, (1, 5))
+    try:
+        with torch.no_grad():
+            stock_aux = stock(input_ids = probe, labels = probe, output_router_logits = True).aux_loss
+    except AttributeError:
+        stock_aux = None
+    if stock_aux is None:
+        print("RESULT " + json.dumps({"skip": "stock JetMoE forward computes no router aux loss here"}), flush = True)
+        sys.exit(0)
+    stock.save_pretrained(sys.argv[1])
 else:
     ATTR = "router_aux_loss_coef"
     config = Qwen3MoeConfig(
@@ -69,11 +80,12 @@ else:
 model, _ = FastCPUModel.from_pretrained(sys.argv[1], load_in_4bit = False, dtype = torch.float32)
 
 def terms(m, ids, labels, n):
+    # Explicit: JetMoE on transformers 4.x ignores config.output_router_logits and adds no aux term without it.
     with torch.no_grad():
-        out = m(input_ids = ids, labels = labels, num_items_in_batch = n)
+        out = m(input_ids = ids, labels = labels, output_router_logits = True, num_items_in_batch = n)
         setattr(m, ATTR, 0.0)
         try:
-            ce = m(input_ids = ids, labels = labels, num_items_in_batch = n).loss
+            ce = m(input_ids = ids, labels = labels, output_router_logits = True, num_items_in_batch = n).loss
         finally:
             setattr(m, ATTR, COEF)
     return float(out.loss - ce), float(out.aux_loss)
@@ -88,8 +100,8 @@ plain, aux_plain = terms(model, ids, labels, None)
 clone = copy.deepcopy(model)
 with torch.no_grad():
     clone.lm_head.weight.zero_()
-    a = model(input_ids = ids, labels = labels, num_items_in_batch = torch.tensor(local)).loss
-    b = clone(input_ids = ids, labels = labels, num_items_in_batch = torch.tensor(local)).loss
+    a = model(input_ids = ids, labels = labels, output_router_logits = True, num_items_in_batch = torch.tensor(local)).loss
+    b = clone(input_ids = ids, labels = labels, output_router_logits = True, num_items_in_batch = torch.tensor(local)).loss
 print("RESULT " + json.dumps({
     "share": share, "aux": aux, "plain": plain, "aux_plain": aux_plain, "copy_differs": not torch.allclose(a, b),
 }), flush = True)
@@ -115,8 +127,10 @@ def _run(extra = None, arch = "Qwen3Moe"):
 @pytest.mark.parametrize("arch", ["Qwen3Moe", "JetMoe"])
 def test_router_aux_carries_the_micro_batch_token_share(arch):
     if not hasattr(transformers, arch + "ForCausalLM"):
-        pytest.skip(f"transformers without {arch}")
+        pytest.skip(reason = f"this transformers release does not ship {arch}ForCausalLM, so there is no model to load")
     res = _run(arch = arch)
+    if "skip" in res:
+        pytest.skip(reason = res["skip"])
     assert res["aux"] > 0, res
     # loss - cross entropy = coef x aux x local / num_items_in_batch (a quarter here), not coef x aux.
     assert res["share"] == pytest.approx(0.5 * res["aux"] / 4, rel = 1e-4), res
