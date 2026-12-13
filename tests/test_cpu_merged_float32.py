@@ -14,6 +14,9 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+"""CPU save_pretrained_merged(save_method = "merged_16bit", dtype = torch.float32) writes float32 weights with the
+merged LoRA delta unrounded, as the GPU export documents; without dtype the export stays 16-bit."""
+
 import copy
 import glob
 import json

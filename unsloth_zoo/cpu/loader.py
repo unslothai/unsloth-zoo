@@ -2552,7 +2552,8 @@ def _save_keeps_live_layout(hf, entries):
 
 
 def _merged_weight(module, to_float, float_adapters = False):
-    """Merge on a scratch copy of the base weight; float_adapters upcasts 16-bit factors so the delta is not rounded."""
+    """PEFT's own merge on a scratch copy of the base weight: bit-identical to merge_and_unload, live model unchanged.
+    float_adapters: 16-bit adapter factors join on fp32 scratch too (PEFT returns the delta in the adapter dtype)."""
     base = module.get_base_layer()
     live = base.weight.data
     scratch = live.float() if to_float else live.clone()
@@ -2872,12 +2873,14 @@ def _requests_float32(dtype):
 
 
 def _merged_save_method(save_method, kwargs):
-    """Mirrors the GPU API: merged_16bit with dtype = torch.float32 saves float32 weights."""
+    """As on GPU: merged_16bit with dtype = torch.float32 (or "float32") writes float32 weights, the merged LoRA
+    delta unrounded; any other dtype keeps the 16-bit export."""
     dtype = kwargs.pop("dtype", None)
     return "merged_float32" if save_method == "merged_16bit" and _requests_float32(dtype) else save_method
 
 
 def save_pretrained_merged(self, save_directory, tokenizer = None, save_method = "merged_16bit", **kwargs):
+    """CPU save_pretrained_merged: "lora" (adapters) or "merged_16bit" (float32 with dtype = torch.float32)."""
     _check_save_method(save_method)
     save_method = _merged_save_method(save_method, kwargs)
     for key in ("maximum_memory_usage", "temporary_location", "max_shard_size_gb"):
