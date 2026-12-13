@@ -1916,7 +1916,7 @@ def patch_chunked_causal_lm_loss(model):
         # router wrapper outside SFT. Do not opt this head into preference scoring or auto-GC.
         @functools.wraps(original_func)
         def moe_forward(self, *args, **kwargs):
-            if (not args and vars(self).get("_unsloth_cpu_chunked_ce_active")
+            if (not args and getattr(self, "_unsloth_cpu_chunked_ce_active", False)
                     and not kwargs.get("output_router_logits") and not self.config.output_router_logits):
                 return forward(self, **kwargs)
             return original_func(self, *args, **kwargs)

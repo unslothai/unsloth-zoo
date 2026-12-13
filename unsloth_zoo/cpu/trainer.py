@@ -1435,6 +1435,14 @@ def _count_sft_tokens(trainer, model, inputs):
     metrics[mode]["num_tokens"] = [trainer._total_train_tokens]
 
 
+def _trl_fused_lm_head_available():
+    try:
+        import trl.trainer.utils as trl_utils
+    except Exception:
+        return False
+    return hasattr(trl_utils, "add_fused_lm_head")
+
+
 def _patch_sft_compute_loss(sft_trainer_cls):
     """Chunked CE returns no logits; TRL's entropy / token-accuracy metrics need them. Skip just those."""
     original = sft_trainer_cls.compute_loss
@@ -1456,7 +1464,10 @@ def _patch_sft_compute_loss(sft_trainer_cls):
                     and "logits_to_keep" not in inputs and "num_logits_to_keep" not in inputs
                     and "labels" in inputs and not hasattr(candidate, "_loss_function")
                     and not candidate.config.output_router_logits and not getattr(self, "aux_loss_enabled", False)
-                    and getattr(self, "compute_loss_func", None) is None and getattr(self, "label_smoother", None) is None):
+                    and getattr(self, "compute_loss_func", None) is None and getattr(self, "label_smoother", None) is None
+                    # TRL's fused LM head (patch_trl_fused_lm_head on CPU) already skips full logits, keeps the
+                    # metrics and casts mixed head dtypes.
+                    and not _trl_fused_lm_head_available()):
                 from .ops import _plain_head_weight
                 from transformers.loss.loss_utils import ForCausalLMLoss
                 weight = _plain_head_weight(candidate.get_output_embeddings())

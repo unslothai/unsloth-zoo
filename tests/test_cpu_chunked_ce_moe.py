@@ -108,3 +108,25 @@ def test_moe_ce_chunks_keep_at_least_1024_rows(monkeypatch):
     assert _moe_ce_chunk_rows(torch.empty(1000, 1)) == 16 * 1024 * 1024 // 1000
     monkeypatch.setenv("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", "4096")
     assert _moe_ce_chunk_rows(torch.empty(151936, 1)) is None
+
+
+def test_moe_chunked_ce_defers_to_trl_fused_lm_head(monkeypatch):
+    from types import SimpleNamespace
+    from unsloth_zoo.cpu import ops, trainer
+    model = _build("qwen3_moe").train()
+    assert ops.patch_chunked_causal_lm_loss(model)
+    calls = []
+
+    class Stock:
+        def compute_loss(self, model, inputs, return_outputs = False, num_items_in_batch = None):
+            calls.append(model._unsloth_cpu_chunked_ce_active if "_unsloth_cpu_chunked_ce_active" in vars(model) else None)
+            return "stock"
+
+    trainer._patch_sft_compute_loss(Stock)
+    ids, labels = _batch()
+    stub = Stock()
+    stub.accelerator = None
+    stub.args = SimpleNamespace(loss_type = "nll")
+    monkeypatch.setattr(trainer, "_trl_fused_lm_head_available", lambda: True)
+    assert stub.compute_loss(model, {"input_ids": ids, "labels": labels}) == "stock"
+    assert calls == [None]  # TRL's fused head path, the MoE chunked loss never turned on
