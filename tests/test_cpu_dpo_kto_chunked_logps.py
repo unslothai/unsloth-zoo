@@ -388,3 +388,73 @@ def test_score_mask_under_fullgraph_compile():
         _close(out["log_probs"][mask], eager["log_probs"][mask], 1e-5, "log_probs")
         _close(out["mean_logits"][mask], eager["mean_logits"][mask], 1e-5, "mean_logits")
         assert torch.count_nonzero(eager["log_probs"][~mask]) == 0
+
+
+@pytest.mark.parametrize("calculate_kl", [True, False], ids = ["kl", "no_kl"])
+@pytest.mark.parametrize("lora", [True, False], ids = ["lora", "full"])
+def test_kto_precomputed_reference_is_chunked(tmp_path, monkeypatch, lora, calculate_kl):
+    from unsloth_zoo.cpu import ops
+    _kto_reference_cls()
+    config = dict(precompute_ref_log_probs = True)
+    if not calculate_kl:
+        config["loss_type"] = "apo_zero_unpaired"
+    trainer, model, method = _trainer(tmp_path, "KTO", lora = lora, **config)
+    assert trainer.calculate_KL == calculate_kl
+    chunked = trainer.compute_reference_log_probs
+    assert getattr(chunked, "_unsloth_cpu", False), "the chunked reference scorer was not installed"
+    stock = type(trainer).compute_reference_log_probs.__get__(trainer)
+    batch = next(iter(trainer.get_train_dataloader()))
+    for key in ("reference_logps", "reference_KL_logps"):
+        batch.pop(key, None)
+    ref_model = trainer.ref_model if trainer.ref_model is not None else model
+    rows = []
+    route = ops.cpu_chunked_log_probs
+    monkeypatch.setattr(ops, "cpu_chunked_log_probs", lambda h, *a, **k: rows.append(h.shape[0]) or route(h, *a, **k))
+    (out_c, calls_c) = _count_head_calls(ref_model, lambda: chunked(batch))
+    monkeypatch.setattr(ops, "cpu_chunked_log_probs", route)
+    prefixes = ("", "KL_") if calculate_kl else ("",)
+    labelled = [int((batch[p + "completion_labels"][:, 1:] != -100).sum()) for p in prefixes]
+    assert rows == labelled, (rows, labelled)
+    (out_s, calls_s) = _count_head_calls(ref_model, lambda: stock(batch))
+    assert calls_c == 0 and calls_s == (2 if calculate_kl else 1)
+    _close(out_c[0], out_s[0], 1e-5, "completion_logps")
+    if calculate_kl:
+        _close(out_c[1], out_s[1], 1e-5, "KL_logps")
+    else:
+        assert out_c[1] is None and out_s[1] is None
+    trainer.args.max_steps = 1
+    trainer.train()
+
+
+def _kto_reference_cls():
+    _, trainer_cls, _ = _trl_cls("KTO")
+    if getattr(trainer_cls, "compute_reference_log_probs", None) is None \
+            or getattr(trainer_cls, "get_batch_loss_metrics", None) is None:
+        pytest.skip("this TRL's KTOTrainer has no compute_reference_log_probs / get_batch_loss_metrics layout")
+    return trainer_cls
+
+
+@pytest.mark.parametrize("calculate_kl", [True, False], ids = ["kl", "no_kl"])
+def test_kto_precomputed_reference_encoder_decoder_falls_back(calculate_kl):
+    """Encoder-decoder batches have no completion_input_ids: the installed wrapper must hand them to TRL."""
+    from transformers import T5Config, T5ForConditionalGeneration
+    from unsloth_zoo.cpu.trainer import _install_chunked_preference_forward
+    trainer_cls = _kto_reference_cls()
+    torch.manual_seed(0)
+    trainer = object.__new__(trainer_cls)
+    trainer.is_encoder_decoder = True
+    trainer.label_pad_token_id = -100
+    trainer.calculate_KL = calculate_kl
+    trainer.model = trainer.ref_model = T5ForConditionalGeneration(T5Config(
+        vocab_size = 32, d_model = 16, d_kv = 8, d_ff = 32, num_layers = 1, num_heads = 2, decoder_start_token_id = 0)).eval()
+    stock = trainer.compute_reference_log_probs
+    _install_chunked_preference_forward(trainer)
+    assert getattr(trainer.compute_reference_log_probs, "_unsloth_cpu", False)
+    shapes = [("prompt_input_ids", 5), ("prompt_attention_mask", 5), ("completion_labels", 3), ("completion_attention_mask", 3)]
+    batch = {p + k: torch.ones(2, n, dtype = torch.long) for p in (("", "KL_") if calculate_kl else ("",)) for k, n in shapes}
+    out, ref = trainer.compute_reference_log_probs(batch), stock(batch)
+    _close(out[0], ref[0], 0, "completion_logps")
+    if calculate_kl:
+        _close(out[1], ref[1], 0, "KL_logps")
+    else:
+        assert out[1] is None and ref[1] is None
