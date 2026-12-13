@@ -1037,8 +1037,13 @@ def _stock_selection(scores, complete, topk):
     return mx.sort(mx.where(picks < complete[..., None], picks, -1), axis = -1)
 
 
+@pytest.mark.parametrize("threads", [1024, 512])
 @pytest.mark.parametrize("kind", ["normal", "ties", "zeros", "nan", "negzero"])
-def test_qsa_block_selection_picks_argpartitions_set(kind):
+def test_qsa_block_selection_picks_argpartitions_set(kind, threads, monkeypatch):
+    from unsloth_zoo.mlx import attention
+    if threads > attention._select_threads():
+        pytest.skip("this GPU launches fewer selection threads")
+    monkeypatch.setattr(attention, "_select_threads", lambda: threads)
     mx.random.seed(len(kind))
     for B, L, nb in [(1, 1, 1025), (1, 2, 70000), (2, 3, 4096), (1, 300, 1500), (1, 64, 40000)]:
         scores = mx.random.normal((B, 4, L, nb))
@@ -1049,6 +1054,18 @@ def test_qsa_block_selection_picks_argpartitions_set(kind):
         # Rows straddle the top-k: some see fewer complete blocks than it, the rest more.
         complete = mx.broadcast_to(nb - L + mx.arange(L, dtype = mx.int32), (B, L)) - (B * L > 3) * (nb - 600)
         assert mx.array_equal(select_blocks(scores, complete, 512, 128), _stock_selection(scores, complete, 512)).item()
+
+
+@pytest.mark.parametrize("architecture, threads", [("applegpu_g13s", 512), ("applegpu_g14d", 512),
+                                                   ("applegpu_g15s", 1024), ("applegpu_g17p", 1024), ("", 512)])
+def test_qsa_block_selection_fits_the_gpu_family(architecture, threads, monkeypatch):
+    from unsloth_zoo.mlx import attention
+    monkeypatch.setattr(mx, "device_info", lambda: {"architecture": architecture})
+    attention._select_threads.cache_clear()
+    try:
+        assert attention._select_threads() == threads
+    finally:
+        attention._select_threads.cache_clear()
 
 
 @pytest.mark.parametrize("kind", ["normal", "ties"])
