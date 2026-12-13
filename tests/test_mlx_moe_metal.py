@@ -260,7 +260,7 @@ def test_plain_moe_qwen4_runs_on_tensor_unit_gpus(rows, monkeypatch):
     reference = mx.concatenate([block(x[:, i:i + 1]) for i in range(rows)], axis = 1)
     mx.eval(reference)
     monkeypatch.setattr(fusion, "_simd_matrix_gpu", lambda: False)
-    fusion._plain_moe_kernels.cache_clear()
+    fusion._plain_moe_kernels.cache_clear(); fusion._union_down_kernels.cache_clear()
     try:
         with fusion.inference_scopes(block):
             experts = block._unsloth_moe_routed
@@ -270,7 +270,76 @@ def test_plain_moe_qwen4_runs_on_tensor_unit_gpus(rows, monkeypatch):
             plan = experts.verify_plans[rows] if rows > 1 else experts.plain_plan
             assert plan is not None and plan.verdict is True
     finally:
-        fusion._plain_moe_kernels.cache_clear()
+        fusion._plain_moe_kernels.cache_clear(); fusion._union_down_kernels.cache_clear()
+
+
+@pytest.mark.parametrize("config", [{}, {"quantization": (4, 64), "shared": (8, 64), "down": (5, 64), "num_experts": 256, "num_experts_per_tok": 8}])
+@pytest.mark.parametrize("broken", [None, "scale", "place", "mates"])
+def test_union_moe_down_serves_fast_verify_blocks_row_by_row(config, broken, monkeypatch):
+    if fusion._union_down_kernels() is None:
+        pytest.skip("the union down needs a SIMD-group-matrix GPU without tensor units")
+    monkeypatch.setattr(fusion, "_UNION_MOE_VERDICTS", {})
+    monkeypatch.delenv("UNSLOTH_MLX_UNION_MOE", raising = False)
+    rows, narrow = 8, fusion._UNION_DOWN_MIN_ROWS - 1
+    block = _plain_qwen4(256, **config)
+    x = mx.random.normal((1, rows, 512)).astype(mx.bfloat16) * 2
+    other = mx.concatenate([x[:, :1], mx.random.normal((1, rows - 1, 512)).astype(mx.bfloat16)], axis = 1)
+    native = lambda x: mx.concatenate([block(x[:, i:i + 1]) for i in range(x.shape[1])], axis = 1)
+    expected, other_expected, narrow_expected = native(x), native(other), native(x[:, :narrow])
+    mx.eval(expected, other_expected, narrow_expected)
+    unions, run = [], fusion._PlainMoE.run
+
+    def spied(self, x, union = False):
+        out = run(self, x, union)
+        unions.append(union)
+        if union and broken == "scale":
+            return out * 1.5
+        # Rounding-close changes to four elements of the block's last row: always, or by its difference from the row before.
+        nudge = lambda row, by: mx.concatenate([row[..., :4] * (1 + by / 64), row[..., 4:]], axis = -1)
+        if union and broken == "place":
+            return mx.concatenate([out[:, :-1], nudge(out[:, -1:], 1)], axis = 1)
+        if union and broken == "mates":
+            return mx.concatenate([out[:, :-1], nudge(out[:, -1:], mx.tanh(out[:, -2:-1, :4] - out[:, -1:, :4]))], axis = 1)
+        return out
+    monkeypatch.setattr(fusion._PlainMoE, "run", spied)
+    tiles, down, combine = fusion._union_down_kernels()
+    launched, failing = [], []
+
+    def launch(**kwargs):
+        launched.append(1)
+        if failing:
+            raise ValueError("a launch that cannot run")
+        return down(**kwargs)
+    monkeypatch.setattr(fusion, "_union_down_kernels", lambda: (tiles, launch, combine))
+    with fusion.inference_scopes(block):
+        experts = block._unsloth_moe_routed
+        exact = experts.verify(block, x, lambda: expected)
+        plan = experts.verify_plans[rows]
+        plain_down, plan.down = plan.down, lambda **kwargs: unions.append(False) or plain_down(**kwargs)
+        _equal(exact, expected)   # Exact keeps the plan
+        assert plan.union is not None and plan.union_verdict is None and unions and not any(unions)
+        unions.clear()
+        monkeypatch.setattr(fusion._VERIFY_STATE, "lane", True, raising = False)
+        fast = experts.verify(block, x, lambda: expected)
+        assert plan.union_verdict is (broken is None) and any(unions)
+        if broken:
+            _equal(fast, exact)
+            assert unions[-1] is False
+            return
+        assert fusion.attention.rounding_close(fast, exact) and all(unions) and launched   # served, the plan never ran
+        unions.clear()
+        _equal(experts.verify(block, other, lambda: other_expected)[:, 0], fast[:, 0])   # its tile mates changed
+        _equal(experts.verify(block, x[:, :narrow], lambda: narrow_expected), narrow_expected)
+        assert unions == [True, False] and experts.verify_plans[narrow].union is None
+        failing.append(1)   # an admitted union that stops running falls back to the plan
+        _equal(experts.verify(block, x, lambda: expected), exact)
+        assert plan.union_verdict is False
+    monkeypatch.setenv("UNSLOTH_MLX_UNION_MOE", "0")
+    failing.clear()
+    with fusion.inference_scopes(block):
+        unions.clear()
+        _equal(block._unsloth_moe_routed.verify(block, x, lambda: expected), exact)
+        assert unions and not any(unions)
 
 
 def test_verify_moe_qwen4_refuses_strided_native_router():
