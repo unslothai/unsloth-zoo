@@ -146,12 +146,12 @@ def _chunked(q, k, v, g, beta, scale, initial_state, output_final_state, mm_dtyp
     # Dense copies: a preserve-format copy of a fused-conv column slice pins the compiled backward to one length's strides.
     q, k, v = (x.transpose(1, 2).to(acc, memory_format = torch.contiguous_format) for x in (q, k, v))
     beta, g = (x.transpose(1, 2).to(acc, memory_format = torch.contiguous_format) for x in (beta, g))
-    # Padded to N * C by index_copy into zeros: no (-T) % C (torch 2.4's dynamic shapes fail on the modulo), and no
+    # Padded to N * C by index_copy_ into fresh zeros: no (-T) % C (torch 2.4's dynamic shapes fail on the modulo), and no
     # `if pad:`, pad-sized tensor or [:T] slice (forward or backward), which all guard on T == N * C and compile
     # aligned and unaligned lengths as two graphs.
     tokens = torch.arange(T, device = q.device)
-    q, k, v = (x.new_zeros(B, H, N * C, x.shape[-1]).index_copy(2, tokens, x) for x in (q, k, v))
-    beta, g = (x.new_zeros(B, H, N * C).index_copy(2, tokens, x) for x in (beta, g))
+    q, k, v = (x.new_zeros(B, H, N * C, x.shape[-1]).index_copy_(2, tokens, x) for x in (q, k, v))
+    beta, g = (x.new_zeros(B, H, N * C).index_copy_(2, tokens, x) for x in (beta, g))
     q = (q * scale).reshape(B, H, N, C, K)
     k = k.reshape(B, H, N, C, K)
     v = v.reshape(B, H, N, C, V)
@@ -160,7 +160,7 @@ def _chunked(q, k, v, g, beta, scale, initial_state, output_final_state, mm_dtyp
     blocked = torch.ones(C, C, dtype = torch.bool, device = q.device).triu(1)
     if seg is not None:
         # Padding is a document of its own.
-        seg = seg.new_full((B, N * C), -2).index_copy(1, tokens, seg)
+        seg = seg.new_full((B, N * C), -2).index_copy_(1, tokens, seg)
         seg = seg.reshape(B, 1, N, C)
         blocked = blocked | (seg.unsqueeze(-1) != seg.unsqueeze(-2))
         # The state entering chunk n belongs to the document of the token before it (none before chunk 0).

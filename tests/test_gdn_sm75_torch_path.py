@@ -138,7 +138,7 @@ def test_compiles_fullgraph_one_graph_for_every_length():
     torch._dynamo.reset()
     counters.clear()
     f = torch.compile(G.torch_chunk_gated_delta_rule, backend = "aot_eager", fullgraph = True, dynamic = True)
-    for T in (70, 130):
+    for T in (128, 70, 130):
         ins = [x.float().requires_grad_() for x in _inputs(1, T, 2, 2, 16, 8)[:5]]
         o, _ = f(*ins, use_qk_l2norm_in_kernel = True)
         o_eager, _ = G.torch_chunk_gated_delta_rule(*ins, use_qk_l2norm_in_kernel = True)
@@ -154,7 +154,7 @@ def test_packed_rows_compile_fullgraph_across_document_counts():
     torch._dynamo.reset()
     counters.clear()
     f = torch.compile(G.torch_chunk_gated_delta_rule, backend = "aot_eager", fullgraph = True, dynamic = True)
-    for lengths in ([70, 50], [1, 64, 65, 7]):
+    for lengths in ([64, 64], [70, 50], [1, 64, 65, 7]):
         T = sum(lengths)
         cu = torch.tensor([0] + list(torch.tensor(lengths).cumsum(0)), dtype = torch.int32)
         ins = [x.float().requires_grad_() for x in _inputs(1, T, 2, 2, 16, 8)[:5]]
@@ -346,12 +346,12 @@ def test_sm75_budget_compiles_without_graph_break(monkeypatch):
     counters.clear()
     fn = package.chunk_gated_delta_rule
     f = torch.compile(lambda *a: fn(*a, use_qk_l2norm_in_kernel = True)[0], backend = "aot_eager", fullgraph = True, dynamic = True)
-    for T in (70, 130, 200):
+    for T in (128, 70, 200):
         ins = [x.float().requires_grad_() for x in _inputs(1, T, 2, 2, 16, 8)[:5]]
         o = f(*ins)
         o.sum().backward()
     assert sum(counters["graph_break"].values()) == 0 and calls == []
-    assert counters["stats"]["unique_graphs"] <= 2
+    assert counters["stats"]["unique_graphs"] == 1
     g = torch.compile(lambda *a: fn(*a, use_qk_l2norm_in_kernel = True)[0], backend = "aot_eager", dynamic = True)
     ins = [x.float() for x in _inputs(1, 201, 2, 2, 16, 8)[:5]]
     assert g(*ins) == "fla" and len(calls) == 1
