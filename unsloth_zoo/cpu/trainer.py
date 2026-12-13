@@ -1337,7 +1337,6 @@ def _kto_chunked_forward(trainer, original):
         loss_mask = shifted != pad
         # One target per position (the last one a dummy) so every position's logits sum is scored, as TRL sums them.
         targets = torch.cat((shifted.masked_fill(~loss_mask, 0), shifted.new_zeros(shifted.shape[0], 1)), dim = 1)
-        # logps_only (no-grad reference precompute): only completion positions go through the head.
         keep = torch.cat((loss_mask, loss_mask.new_zeros(loss_mask.shape[0], 1)), dim = 1) if logps_only else None
         outputs = _chunked_token_logps(target, model, input_ids, attention_mask, targets, score_mask = keep)
         if outputs is None:
@@ -1381,9 +1380,7 @@ def _kto_chunked_forward(trainer, original):
 
 
 def _install_kto_chunked_reference(trainer, scores):
-    """precompute_ref_log_probs = True: TRL 0.2x KTO's compute_reference_log_probs scores the whole dataset before
-    training with full [B, L, V] completion and KL logits; score only the completion positions, in row chunks (same
-    summed log-probs)."""
+    """Completion-only chunked stand-in for TRL's precomputed reference log-probs (no full [B, L, V] logits)."""
     module = type(trainer).get_batch_loss_metrics.__module__
     original = getattr(trainer, "compute_reference_log_probs", None)
     if original is None or (getattr(type(trainer).compute_reference_log_probs, "__module__", "") or "") != module \

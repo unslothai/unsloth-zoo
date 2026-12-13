@@ -393,8 +393,6 @@ def test_score_mask_under_fullgraph_compile():
 @pytest.mark.parametrize("calculate_kl", [True, False], ids = ["kl", "no_kl"])
 @pytest.mark.parametrize("lora", [True, False], ids = ["lora", "full"])
 def test_kto_precomputed_reference_is_chunked(tmp_path, monkeypatch, lora, calculate_kl):
-    """precompute_ref_log_probs = True: the dataset's reference columns come from the chunked scorer (no full
-    [B, L, V] logits through the lm_head, only completion rows scored), equal to TRL's compute_reference_log_probs."""
     from unsloth_zoo.cpu import ops
     config = dict(precompute_ref_log_probs = True)
     if not calculate_kl:
@@ -423,6 +421,5 @@ def test_kto_precomputed_reference_is_chunked(tmp_path, monkeypatch, lora, calcu
         _close(out_c[1], out_s[1], 1e-5, "KL_logps")
     else:
         assert out_c[1] is None and out_s[1] is None
-    # Training then reads the precomputed columns.
     trainer.args.max_steps = 1
     trainer.train()
