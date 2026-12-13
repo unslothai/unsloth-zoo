@@ -169,7 +169,8 @@ def chunked_lm_loss(
     lm_head_weight = lm_head_weight.to(hidden.device)
     if teacher_lm_head_weight is None:
         teacher_lm_head_weight = lm_head_weight
-    teacher_lm_head_weight = teacher_lm_head_weight.to(hidden.device)
+    # The teacher is a constant: no_grad stops reverse-mode AD only, detach also drops forward-mode tangents.
+    teacher_lm_head_weight = teacher_lm_head_weight.detach().to(hidden.device)
     valid = labels != ignore_index
     hidden = hidden[valid]
     labels = labels[valid]
@@ -183,13 +184,16 @@ def chunked_lm_loss(
         # Keep the graph connected so backward on an all-ignored batch is a no-op, not an error.
         return loss_sum + hidden.sum() * 0.0, 0, 0
     needs_grad = torch.is_grad_enabled() and (hidden.requires_grad or lm_head_weight.requires_grad)
+    # Forward-mode AD and jit.trace run the chunks directly: neither _FrozenChunkCE nor torch's non-reentrant
+    # checkpoint (_NoopSaveInputs, torch 2.10) defines a jvp, and a traced checkpoint differs across invocations.
+    forward_ad = _fwd_ad.unpack_dual(hidden).tangent is not None or _fwd_ad.unpack_dual(lm_head_weight).tangent is not None
+    direct = forward_ad or torch.jit.is_tracing()
     precompute = (
         needs_grad and not lm_head_weight.requires_grad and loss_type == "ce" and logit_softcap is None
         and ignore_index == -100 and labels.dtype == torch.long and hidden.device.type == "cpu"
         and hidden.dtype == lm_head_weight.dtype == torch.float32
-        and not torch.is_autocast_enabled("cpu") and not torch.compiler.is_compiling() and not torch.jit.is_tracing()
-        # _FrozenChunkCE has no jvp: forward-mode AD keeps the checkpointed path.
-        and _fwd_ad.unpack_dual(hidden).tangent is None and _fwd_ad.unpack_dual(lm_head_weight).tangent is None
+        and not torch.is_autocast_enabled("cpu") and not torch.compiler.is_compiling()
+        and not direct
     )
     for start in range(0, n_tokens, chunk_size):
         end = min(start + chunk_size, n_tokens)
@@ -205,7 +209,7 @@ def chunked_lm_loss(
         )
         if precompute:
             chunk_sum, chunk_correct = _FrozenChunkCE.apply(hidden[start:end], lm_head_weight, labels[start:end])
-        elif needs_grad:
+        elif needs_grad and not direct:
             chunk_sum, chunk_correct = _checkpoint()(_chunk_loss, *args, use_reentrant = False)
         else:
             chunk_sum, chunk_correct = _chunk_loss(*args)

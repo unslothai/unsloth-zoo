@@ -154,12 +154,14 @@ def _chunked(q, k, v, g, beta, scale, initial_state, output_final_state, mm_dtyp
         padded = torch.arange(N * C, device = q.device)
         real = padded < T
         src = padded.clamp(max = T - 1)
-        q, k, v, beta, g = (
-            torch.where(real.view(1, -1, *(1,) * (x.dim() - 2)), x.index_select(1, src), 0) for x in (q, k, v, beta, g)
-        )
+        q, k, v = (torch.where(real.view(1, -1, 1, 1), x.index_select(1, src), 0) for x in (q, k, v))
     # Dense copies: a preserve-format copy of a fused-conv column slice pins the compiled backward to one length's strides.
     q, k, v = (x.transpose(1, 2).to(acc, memory_format = torch.contiguous_format) for x in (q, k, v))
     beta, g = (x.transpose(1, 2).to(acc, memory_format = torch.contiguous_format) for x in (beta, g))
+    if compiling:
+        # Gathered from the dense [B, H, T] copy: on dim 1 of [B, T, H], torch 2.10 Inductor CPU fuses the backward
+        # index_add with the transpose and scatters head h at offset h * H (wrong dg / dbeta, out-of-bounds writes).
+        beta, g = (torch.where(real, x.index_select(2, src), 0) for x in (beta, g))
     if not compiling and pad:
         q, k, v, beta, g = (torch.cat([x, x.new_zeros(B, H, pad, *x.shape[3:])], dim = 2) for x in (q, k, v, beta, g))
     q = (q * scale).reshape(B, H, N, C, K)

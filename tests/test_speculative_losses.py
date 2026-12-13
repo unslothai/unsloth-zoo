@@ -227,6 +227,29 @@ def test_frozen_fp32_ce_forward_ad_and_trace():
     assert torch.allclose(traced(hidden, weight, labels), losses.chunked_lm_loss(hidden, weight, labels)[0])
 
 
+@pytest.mark.parametrize("loss_type", ["ce", "kl_div", "tv", "lk_hybrid"])
+def test_forward_ad_skips_checkpoint_and_matches_reverse(loss_type, monkeypatch):
+    """Forward AD on hidden and the head never enters the checkpoint (no jvp on torch 2.10) and the teacher stays constant."""
+    torch.manual_seed(0)
+    hidden = torch.randn(9, 4, dtype = torch.float64, requires_grad = True)
+    weight = torch.randn(7, 4, dtype = torch.float64, requires_grad = True)
+    teacher = torch.randn(9, 4, dtype = torch.float64)
+    labels = torch.randint(0, 7, (9,))
+    th, tw = torch.randn_like(hidden), torch.randn_like(weight)
+    kw = dict(teacher_hidden = teacher) if loss_type != "ce" else {}
+    loss, _, _ = losses.chunked_lm_loss(hidden, weight, labels, loss_type, chunk_size = 4, **kw)
+    gh, gw = torch.autograd.grad(loss, (hidden, weight))
+    def _no_checkpoint():
+        raise AssertionError("forward AD must not use the checkpoint")
+    monkeypatch.setattr(losses, "_checkpoint", _no_checkpoint)
+    with torch.autograd.forward_ad.dual_level():
+        dual_h = torch.autograd.forward_ad.make_dual(hidden, th)
+        dual_w = torch.autograd.forward_ad.make_dual(weight, tw)
+        out, _, _ = losses.chunked_lm_loss(dual_h, dual_w, labels, loss_type, chunk_size = 4, **kw)
+        jvp = torch.autograd.forward_ad.unpack_dual(out).tangent
+    assert torch.allclose(jvp, (gh * th).sum() + (gw * tw).sum(), rtol = 1e-8, atol = 1e-10)
+
+
 def test_errors():
     h, w, y = torch.randn(2, 3), torch.randn(4, 3), torch.zeros(2, dtype = torch.long)
     with pytest.raises(ValueError):

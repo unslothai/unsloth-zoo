@@ -59,6 +59,7 @@ __all__ = [
     "placeholder_like",
     "disk_ref",
     "read_bytes",
+    "read_into",
     "consume_cuda_error",
     "inplace_reason",
     "CheckpointIndex",
@@ -1245,6 +1246,56 @@ def read_bytes(store, offset, nbytes):
     owner, buf = _aligned_empty(max(hi - lo, ALIGN), pin = False)
     store.read(lo, buf[:hi - lo] if hi > lo else buf)
     return buf[offset - lo:offset - lo + nbytes], owner
+
+
+def read_into(store, offset, nbytes, dst):
+    """Copy `nbytes` at file `offset` into uint8 `dst` via a few small staging buffers, not one for the whole region."""
+    if nbytes <= 0:
+        return
+    depth = _qd()
+    piece = max(ALIGN, _round_up(_chunk() // 4))
+    pieces, pos = [], 0
+    while pos < nbytes:
+        # Pieces after the first start on ALIGN, so each aligned window fits in one piece.
+        size = min(nbytes - pos, piece - (offset + pos) % ALIGN)
+        pieces.append((pos, size))
+        pos += size
+    room = max(_round_up((offset + p) % ALIGN + n) for p, n in pieces)
+    depth = min(depth, len(pieces))
+    with torch.inference_mode(False):
+        bufs = [_aligned_empty(room, pin = False) for _ in range(depth + (len(pieces) > depth))]
+
+    def fetch(i):
+        p, n = pieces[i]
+        lo = offset + p - (offset + p) % ALIGN
+        hi = _round_up(offset + p + n)
+        buf = bufs[i % len(bufs)][1]
+        store.read(lo, buf[:hi - lo])
+        return buf[offset + p - lo:offset + p - lo + n]
+
+    if len(pieces) == 1:
+        dst[:nbytes].copy_(fetch(0))
+        return
+    pool = ThreadPoolExecutor(max_workers = depth, thread_name_prefix = "unsloth_disk_promote")
+    futs = deque()
+    try:
+        for i in range(depth):
+            futs.append(pool.submit(fetch, i))
+        for i, (p, n) in enumerate(pieces):
+            view = futs.popleft().result()
+            # Piece i + depth reuses the buffer of piece i - 1, whose (blocking) copy has returned.
+            if i + depth < len(pieces):
+                futs.append(pool.submit(fetch, i + depth))
+            dst[p:p + n].copy_(view)
+    finally:
+        # A failed read or copy: let the pending reads finish before their buffers go.
+        for f in futs:
+            try:
+                f.result()
+            except Exception:
+                pass
+        pool.shutdown(wait = True)
+    del bufs
 
 
 # In-place reads from the checkpoint --------------------------------------------------------------------------------
