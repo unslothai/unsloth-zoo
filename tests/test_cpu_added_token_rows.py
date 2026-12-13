@@ -83,3 +83,13 @@ def test_tied_model_completing_a_saved_pair_trains_one_table(saved):
     assert len(names) == 1 and "embed_tokens" in names[0], names
     assert model.get_input_embeddings().weight is model.get_output_embeddings().weight or \
         torch.equal(model.get_input_embeddings().weight, model.get_output_embeddings().weight)
+
+
+@pytest.mark.parametrize("targets", [["q_proj", "model.embed_tokens"], r"model\.embed_tokens|.*q_proj"])
+def test_qualified_lora_embedding_target_is_not_also_saved(targets):
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    model = FastCPUModel.get_peft_model(_model(False), r = 4, target_modules = targets,
+                                        use_gradient_checkpointing = False)
+    saved = model.peft_config["default"].modules_to_save or []
+    assert not any(str(m).endswith("embed_tokens") for m in saved), saved
+    assert any(str(m).endswith("lm_head") for m in saved), saved

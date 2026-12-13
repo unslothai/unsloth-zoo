@@ -1828,7 +1828,11 @@ def _train_added_token_rows(model, modules_to_save, target_modules, trainable_to
         return modules_to_save, {input_name: trainable_token_indices, output_name: trainable_token_indices}, \
             ensure_weight_tying
     full = [modules_to_save] if isinstance(modules_to_save, str) else list(modules_to_save or ())
-    trained = {_embedding_leaf(m) for m in full} | {m for m in ("embed_tokens", "lm_head") if _lora_targets(target_modules, m)}
+    names = {id(m): n for n, m in model.named_modules()}
+    paths = {"embed_tokens": names.get(id(model.get_input_embeddings())),
+             "lm_head": names.get(id(model.get_output_embeddings()))}
+    trained = {_embedding_leaf(m) for m in full} | \
+        {m for m in ("embed_tokens", "lm_head") if _lora_targets(target_modules, paths[m] or m)}
     missing = [m for m in ("embed_tokens", "lm_head") if m not in trained]
     if not missing:
         return full, None, ensure_weight_tying
