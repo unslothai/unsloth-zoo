@@ -235,7 +235,11 @@ def _traced():
 
 def _plain(t):
     # The kernels read raw storage: subclasses (FakeTensor, DTensor, ...) and negative / conjugate view bits are lost.
-    return type(t) in (torch.Tensor, torch.nn.Parameter) and not (t.is_neg() or t.is_conj())
+    # Forward-mode AD duals are plain tensors too, but _SoftKLSum has no jvp.
+    return (
+        type(t) in (torch.Tensor, torch.nn.Parameter) and not (t.is_neg() or t.is_conj())
+        and torch.autograd.forward_ad.unpack_dual(t).tangent is None
+    )
 
 
 def _fusable(student, teacher):

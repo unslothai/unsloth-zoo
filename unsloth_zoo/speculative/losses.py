@@ -169,7 +169,8 @@ def chunked_lm_loss(
     lm_head_weight = lm_head_weight.to(hidden.device)
     if teacher_lm_head_weight is None:
         teacher_lm_head_weight = lm_head_weight
-    teacher_lm_head_weight = teacher_lm_head_weight.to(hidden.device)
+    # The teacher is a constant: no_grad stops reverse-mode AD only, detach also drops forward-mode tangents.
+    teacher_lm_head_weight = teacher_lm_head_weight.detach().to(hidden.device)
     valid = labels != ignore_index
     hidden = hidden[valid]
     labels = labels[valid]
