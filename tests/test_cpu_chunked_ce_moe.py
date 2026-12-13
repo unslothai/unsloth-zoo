@@ -29,14 +29,19 @@ def _build(name, aux = False):
               num_key_value_heads = 2, head_dim = 16, vocab_size = 512, num_experts_per_tok = 2,
               output_router_logits = aux, router_aux_loss_coef = 0.05, tie_word_embeddings = False)
     if name == "mixtral":
-        return T.MixtralForCausalLM(T.MixtralConfig(**kw, num_local_experts = 4))
-    if name == "olmoe":
-        return T.OlmoeForCausalLM(T.OlmoeConfig(**kw, num_experts = 4))
-    if name == "qwen2_moe":
-        return T.Qwen2MoeForCausalLM(T.Qwen2MoeConfig(**kw, num_experts = 4, moe_intermediate_size = 48,
-                                                      shared_expert_intermediate_size = 64))
-    return T.Qwen3MoeForCausalLM(T.Qwen3MoeConfig(**kw, num_experts = 4, moe_intermediate_size = 48,
-                                                  decoder_sparse_step = 1))
+        model = T.MixtralForCausalLM(T.MixtralConfig(**kw, num_local_experts = 4))
+    elif name == "olmoe":
+        model = T.OlmoeForCausalLM(T.OlmoeConfig(**kw, num_experts = 4))
+    elif name == "qwen2_moe":
+        model = T.Qwen2MoeForCausalLM(T.Qwen2MoeConfig(**kw, num_experts = 4, moe_intermediate_size = 48,
+                                                       shared_expert_intermediate_size = 64))
+    else:
+        model = T.Qwen3MoeForCausalLM(T.Qwen3MoeConfig(**kw, num_experts = 4, moe_intermediate_size = 48,
+                                                       decoder_sparse_step = 1))
+    # The float64 oracle needs eager experts: grouped_mm rejects float64 on CPU (torch 2.15).
+    if hasattr(model, "set_experts_implementation"):
+        model.set_experts_implementation("eager")
+    return model
 
 
 def _batch():
