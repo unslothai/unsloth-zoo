@@ -136,6 +136,7 @@ def _chunked_ce_forward_loop(hidden, weight, labels, chunk_rows, ignore_index, n
     lows = []
     grad_weight = None
     total = torch.zeros((), dtype = torch.float32)
+    native = not need_hidden_grad or exact or _native_bf16_gemm()
     for start in range(0, rows, chunk_rows):
         end = min(start + chunk_rows, rows)
         y = labels[start:end]
@@ -170,6 +171,8 @@ def _chunked_ce_forward_loop(hidden, weight, labels, chunk_rows, ignore_index, n
                 if exact:
                     with torch.autocast("cpu", enabled = False):
                         grad_hidden[start:end] = logits @ weight.float()
+                elif low.dtype == mm_weight.dtype == grad_dtype == torch.bfloat16:
+                    _low_head_mm(low, mm_weight, grad_hidden[start:end], native)
                 else:
                     grad_hidden[start:end] = low @ mm_weight
             if bf16_grad:
@@ -528,9 +531,10 @@ def _low_head_mm(low, weight, out, native):
     vocab, hdim = weight.shape
     block = max(1, _FP32_HEAD_BLOCK_ELEMENTS // max(1, hdim))
     acc = None
-    for v in range(0, vocab, block):
-        part, head = low[:, v:v + block].float(), weight[v:v + block].float()
-        acc = torch.mm(part, head) if acc is None else acc.addmm_(part, head)
+    with torch.autocast("cpu", enabled = False):  # autocast would cast the fp32 GEMMs back to bf16
+        for v in range(0, vocab, block):
+            part, head = low[:, v:v + block].float(), weight[v:v + block].float()
+            acc = torch.mm(part, head) if acc is None else acc.addmm_(part, head)
     return out.copy_(acc) if acc is not None else out.zero_()
 
 
