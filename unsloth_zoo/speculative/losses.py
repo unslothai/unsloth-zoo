@@ -16,6 +16,7 @@
 
 import torch
 import torch.nn.functional as F
+from torch.autograd import forward_ad as _fwd_ad
 
 __all__ = [
     "fastmtp_step_weights",
@@ -188,7 +189,9 @@ def chunked_lm_loss(
         needs_grad and not lm_head_weight.requires_grad and loss_type == "ce" and logit_softcap is None
         and ignore_index == -100 and labels.dtype == torch.long and hidden.device.type == "cpu"
         and hidden.dtype == lm_head_weight.dtype == torch.float32
-        and not torch.is_autocast_enabled("cpu") and not torch.compiler.is_compiling()
+        and not torch.is_autocast_enabled("cpu") and not torch.compiler.is_compiling() and not torch.jit.is_tracing()
+        # _FrozenChunkCE has no jvp: forward-mode AD keeps the checkpointed path.
+        and _fwd_ad.unpack_dual(hidden).tangent is None and _fwd_ad.unpack_dual(lm_head_weight).tangent is None
     )
     for start in range(0, n_tokens, chunk_size):
         end = min(start + chunk_size, n_tokens)
