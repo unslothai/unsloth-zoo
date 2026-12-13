@@ -60,6 +60,8 @@ def _run(tmp_path, kind):
         trainer_cls, config_cls = getattr(trl, kind + "Trainer"), getattr(trl, kind + "Config")
     except Exception as error:  # noqa: BLE001 - an incompatible optional vLLM breaks the import
         pytest.skip(reason = f"trl.{kind}Trainer unavailable: {error}")
+    if not hasattr(trainer_cls, "_generate_and_score_completions"):
+        pytest.skip(reason = f"trl.{kind}Trainer is the legacy PPO-style trainer in this TRL, without reward_funcs")
     from datasets import Dataset
     from unsloth_zoo.cpu import loader
     from unsloth_zoo.cpu.trainer import install_cpu_training_defaults
