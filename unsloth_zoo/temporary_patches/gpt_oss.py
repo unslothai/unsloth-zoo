@@ -2543,6 +2543,18 @@ def _byte_packed_not_mxfp4(param):
     return param.dtype == torch.uint8 and is_new_packed_expert_param(param) and not is_mxfp4_expert_param(param)
 
 
+def _has_byte_packed_experts(experts):
+    for name in ("gate_up_proj", "down_proj"):
+        param = getattr(experts, name, None)
+        if hasattr(param, "get_param"):
+            param = param.get_param()
+        elif hasattr(param, "weight"):
+            param = param.weight
+        if isinstance(param, torch.Tensor) and _byte_packed_not_mxfp4(param):
+            return True
+    return False
+
+
 def moe_forward_inference_bf16(self, hidden_states):
     """Wrapper that extracts weights from ParameterModule before calling the compiled kernel."""
     out = _mxfp4_ogs_decode(self, hidden_states)
@@ -2553,8 +2565,8 @@ def moe_forward_inference_bf16(self, hidden_states):
         out = self(hidden_states)
         return out[0] if isinstance(out, tuple) else out
     moe = _unwrap_peft_experts(self.experts)
-    if _has_packed_bnb4bit_experts(moe):
-        # Fused experts quantized to bnb 4-bit hold packed 2D storage that the bmm kernel cannot read; the module forward dequantizes them.
+    if _has_packed_bnb4bit_experts(moe) or _has_byte_packed_experts(moe):
+        # bnb 4-bit / block FP8 / NVFP4 / MXFP8 stacks hold packed codes the bmm kernel cannot read; the module forward dequantizes them.
         out = self(hidden_states)
         return out[0] if isinstance(out, tuple) else out
     router_scores, router_indices = moe_router_forward(self.router, hidden_states)
@@ -2572,11 +2584,6 @@ def moe_forward_inference_bf16(self, hidden_states):
         down_proj = down_proj.get_param()
     elif hasattr(down_proj, "weight"):
         down_proj = down_proj.weight
-
-    if _byte_packed_not_mxfp4(gate_up_proj) or _byte_packed_not_mxfp4(down_proj):
-        # Block FP8 / NVFP4 / MXFP8 stacks hold uint8 codes the bmm kernel cannot read; the module forward dequantizes.
-        out = self(hidden_states)
-        return out[0] if isinstance(out, tuple) else out
 
     if (
         is_mxfp4_expert_param(gate_up_proj) and is_mxfp4_expert_param(down_proj)
