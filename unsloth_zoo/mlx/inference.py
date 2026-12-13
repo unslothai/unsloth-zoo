@@ -16997,14 +16997,151 @@ def _qsa_pool(indexer, raw, positions, dtype):
     return indexer._apply_rope(mx.expand_dims(pooled, axis = 1), positions)
 
 
+# `_qsa_tree_select`'s query heads and path blocks, a simdgroup per (row, head or block). Bitwise only where the sums take
+# MLX's order: a norm's as one simdgroup's row reduce (width <= 512; a power of two, so contracting `* (1/W) + eps` into
+# an fma cannot round), a mean's as the small column reduce (MEAN_Y = min(8, ratio) strided partials folded in order).
+_QSA_INDEX_PREP_SOURCE = """
+    const uint lane = thread_index_in_simdgroup;
+    const int s = threadgroup_position_in_grid.x;
+    const int r = threadgroup_position_in_grid.y;
+    const int N = keys_shape[1];
+    const bool is_q = s < H;
+    const int e = s - H;
+    constexpr int BLOCKS = W / 128;
+    float vals[BLOCKS * 4];
+    float total = 0.0f;
+    for (int bi = 0; bi < BLOCKS; ++bi) {
+        for (int i = 0; i < 4; ++i) {
+            const int d = bi * 128 + int(lane) * 4 + i;
+            float v;
+            if (is_q) {
+                v = float(qk[(r * (H + 1) + s) * W + d]);
+            } else {
+                const int block = (r * EXTRA + e) * RATIO;
+                float sum = 0.0f;
+                for (int y = 0; y < MEAN_Y; ++y) {
+                    float part = 0.0f;
+                    for (int j = y; j < RATIO; j += MEAN_Y) part = float(keys[gather[block + j] * W + d]) + part;
+                    sum = y == 0 ? part : part + sum;
+                }
+                v = float(T(sum * (1.0f / float(RATIO))));
+            }
+            vals[bi * 4 + i] = v;
+            total = (v * v) + total;
+        }
+    }
+    total = simd_sum(total);
+    const float inv = metal::precise::rsqrt(total * (1.0f / float(W)) + eps[0]);
+    const device WT* w = is_q ? q_w : k_w;
+    constexpr int HALF = ROT / 2;
+    threadgroup T rot_buf[ROT];
+    device float* out = is_q ? query + (s * ROWS + r) * W : path + (r * EXTRA + e) * W;
+    for (int bi = 0; bi < BLOCKS; ++bi) {
+        for (int i = 0; i < 4; ++i) {
+            const int d = bi * 128 + int(lane) * 4 + i;
+            const T n = T((vals[bi * 4 + i] * inv) * (1.0f + float(w[d])));
+            if (d < ROT) rot_buf[d] = n;
+            else out[d] = float(n);
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    const int token = is_q ? 0 : gather[(r * EXTRA + e) * RATIO];
+    for (int slot = int(lane); slot < HALF; slot += 32) {
+        const int axis = POS3 ? int(selector[slot]) : 0;
+        const float p = is_q ? float(qpos[axis * ROWS + r]) : float(kpos[axis * N + token]);
+        const float theta = p * float(inv_freq[slot]);
+        const float c = metal::cos(theta);
+        const float sn = metal::sin(theta);
+        const float x0 = float(rot_buf[slot]);
+        const float x1 = float(rot_buf[slot + HALF]);
+        out[slot] = float(T(x0 * c - x1 * sn));
+        out[slot + HALF] = float(T(x1 * c + x0 * sn));
+    }
+"""
+_QSA_INDEX_PREP_VERDICTS = {}
+_QSA_NO_GATHER = mx.zeros((1, 1), mx.int32)
+
+
+def _qsa_tree_fused():
+    return os.environ.get("UNSLOTH_MLX_QSA_TREE_FUSED", "1") != "0"
+
+
+@functools.cache
+def _qsa_index_prep_kernel():
+    try:
+        return mx.metal.is_available() and mx.fast.metal_kernel(
+            name = "unsloth_qsa_index_prep",
+            input_names = ["qk", "keys", "gather", "q_w", "k_w", "eps", "qpos", "kpos", "inv_freq", "selector"],
+            output_names = ["query", "path"], compile_options = {"math_mode": "safe"},
+            source = _QSA_INDEX_PREP_SOURCE) or None
+    except (AttributeError, TypeError):
+        return None
+
+
+def _qsa_index_prep(indexer, qk, keys, ids, positions, gather, extra):
+    """`_qsa_tree_select`'s fp32 query heads and path blocks from one launch, where their first use matched its ops
+    bit for bit; None where it does not serve."""
+    ratio, heads, width, rows = indexer.compress_ratio, indexer.n_heads, indexer.head_dim, qk.shape[1]
+    rotary, q_norm, k_norm = indexer.rotary_emb, indexer.q_layernorm, indexer.k_layernorm
+    language = sys.modules.get(_QSA_LANGUAGE)
+    pos3 = positions.ndim == 3
+    if (_qsa_index_prep_kernel() is None or mx.default_device() != mx.gpu or language is None or indexer.kv_heads != 1
+            or width not in (128, 256, 512) or not 1 < ratio < 32 or qk.dtype not in (mx.bfloat16, mx.float16)
+            or keys.dtype != qk.dtype or keys.ndim != 3 or keys.shape[0] != 1 or qk.shape[0] != 1
+            or any(type(norm) is not language.Qwen4ExpRMSNorm or "__call__" in vars(norm) or norm.group_size is not None
+                   or norm.weight.shape != (width,) for norm in (q_norm, k_norm)) or q_norm.eps != k_norm.eps
+            or q_norm.weight.dtype != k_norm.weight.dtype or "_apply_rope" in vars(indexer)
+            or type(indexer)._apply_rope is not language.Qwen4ExpQSAIndexer._apply_rope
+            or type(rotary).apply_rotary is not getattr(sys.modules.get("mlx_vlm.models.rope_utils"), "MRoPERotaryEmbedding", None).apply_rotary
+            or not _class_methods(type(rotary)).isdisjoint(vars(rotary))
+            or not getattr(rotary, "fused_apply", False) or getattr(rotary, "pairing", None) != "half_split"
+            or getattr(rotary, "attention_scaling", 1.0) != 1.0 or rotary.position_selector is None
+            or not (0 < rotary.dim <= width and rotary.dim % 2 == 0) or rotary.inv_freq.shape != (rotary.dim // 2,)
+            or positions.shape != ((3, 1, rows) if pos3 else (1, rows)) or ids.ndim != positions.ndim):
+        return None
+    key = (heads, width, ratio, extra > 0, rotary.dim, qk.dtype, q_norm.weight.dtype, q_norm.eps, pos3, ids.dtype,
+           positions.dtype, gather is None or gather.dtype)
+    verdict = _QSA_INDEX_PREP_VERDICTS.get(key)
+    if verdict is False:
+        return None
+    query, path = _qsa_index_prep_kernel()(
+        inputs = [qk.reshape(rows, (heads + 1) * width), keys, _QSA_NO_GATHER if gather is None else gather,
+                  q_norm.weight, k_norm.weight, _prep_qk_eps(q_norm.eps), positions, ids, rotary.inv_freq,
+                  rotary.position_selector],
+        template = [("T", qk.dtype), ("WT", q_norm.weight.dtype), ("H", heads), ("W", width), ("RATIO", ratio),
+                    ("MEAN_Y", min(8, ratio)), ("EXTRA", extra), ("ROWS", rows), ("ROT", rotary.dim), ("POS3", pos3)],
+        grid = (32 * (heads + extra), rows, 1), threadgroup = (32, 1, 1),
+        output_shapes = [(1, heads, rows, width), (rows, 1, max(extra, 1), width)], output_dtypes = [mx.float32] * 2)
+    path = path if extra else None
+    if verdict is None:
+        q_ref = indexer._apply_rope(q_norm(qk.reshape(1, rows, heads + 1, width)[:, :, :heads]).transpose(0, 2, 1, 3),
+                                    positions).astype(mx.float32)
+        refs = [(q_ref, query)]
+        if extra:
+            starts = mx.take(ids, gather[:, ::ratio], axis = -1)
+            p_ref = _qsa_pool(indexer, mx.take(keys[0], gather.reshape(-1), axis = 0).reshape(rows, extra, ratio, width),
+                              starts[0] if ids.ndim == 2 else starts[:, 0], keys.dtype).astype(mx.float32)
+            refs.append((p_ref, path))
+        _staged_ready()
+        try:
+            verdict = _settled(all(a.shape == b.shape and mx.array_equal(a.view(mx.uint32), b.view(mx.uint32)).item()
+                                   for a, b in refs))
+        except (RuntimeError, ValueError) as error:
+            _unless_failed_buffer(error)
+            return None
+        _QSA_INDEX_PREP_VERDICTS[key] = verdict
+        if not verdict:
+            logger.warning("the fused QSA indexer prep differs from its ops for %s; its ops stay in use", key)
+            return None
+    return query, path
+
+
 def _qsa_tree_select(indexer, qk, cache, positions, tree, kernel = None):
     """Each tree row's QSA picks over the committed prefix's pooled blocks, which the cache keeps as the pinned select
     keeps them, and the blocks its own path completes from committed and path keys, which it never keeps."""
     ratio, heads, width, past, rows = indexer.compress_ratio, indexer.n_heads, indexer.head_dim, cache.offset, qk.shape[1]
-    qk = qk.reshape(1, rows, heads + indexer.kv_heads, width)
-    query = indexer.q_layernorm(qk[:, :, :heads]).transpose(0, 2, 1, 3)
+    projected, qk = qk, qk.reshape(1, rows, heads + indexer.kv_heads, width)
     keys, ids = cache.update_indexer(qk[:, :, heads:].squeeze(2), positions)
-    query = indexer._apply_rope(query, positions).astype(mx.float32)
     shared, blocks, kept = past // ratio, cache.index_block_keys, cache.index_block_ratio
     first = (blocks.shape[2] if isinstance(blocks, mx.array) and blocks.ndim == 4 and blocks.shape[:2] == (1, 1)
              and blocks.shape[-1] == width and blocks.shape[2] <= shared and kept == ratio else 0)
@@ -17013,18 +17150,27 @@ def _qsa_tree_select(indexer, qk, cache, positions, tree, kernel = None):
                           ids[..., mx.arange(first, shared) * ratio], keys.dtype)
         blocks = mx.concatenate([blocks, fresh], axis = 2) if first else fresh
     cache.index_block_keys, cache.index_block_ratio = blocks, ratio
-    scores = query @ blocks.astype(mx.float32).transpose(0, 1, 3, 2)
+    fused = _qsa_tree_fused()
     meta = _qsa_tree_meta(tree, past, rows, ratio)
-    if meta.gather is not None:
-        extra = meta.gather.shape[1] // ratio
-        starts = mx.take(ids, meta.gather[:, ::ratio], axis = -1)
-        path = _qsa_pool(indexer, mx.take(keys[0], meta.gather.reshape(-1), axis = 0).reshape(rows, extra, ratio, width),
-                         starts[0] if ids.ndim == 2 else starts[:, 0], keys.dtype)
-        own = query.transpose(2, 1, 0, 3) @ path.astype(mx.float32).transpose(0, 1, 3, 2)
-        scores = mx.concatenate([scores, own.transpose(2, 1, 0, 3)], axis = -1)
+    extra = 0 if meta.gather is None else meta.gather.shape[1] // ratio
+    prepared = _qsa_index_prep(indexer, projected, keys, ids, positions, meta.gather, extra) if fused else None
+    if prepared is None:
+        query = indexer._apply_rope(indexer.q_layernorm(qk[:, :, :heads]).transpose(0, 2, 1, 3), positions).astype(mx.float32)
+        if extra:
+            starts = mx.take(ids, meta.gather[:, ::ratio], axis = -1)
+            path = _qsa_pool(indexer, mx.take(keys[0], meta.gather.reshape(-1), axis = 0).reshape(rows, extra, ratio, width),
+                             starts[0] if ids.ndim == 2 else starts[:, 0], keys.dtype).astype(mx.float32)
+    else:
+        query, path = prepared
+    scores, own = query @ blocks.astype(mx.float32).transpose(0, 1, 3, 2), None
+    if extra:
+        own = query.transpose(2, 1, 0, 3) @ path.transpose(0, 1, 3, 2)
     complete, topk = meta.complete, indexer.block_topk
-    if _qsa_tree_kernel_picks(indexer) if kernel is None else kernel:
-        picks = attention.select_blocks(scores, complete, topk, width)   # ascending
+    kernel = _qsa_tree_kernel_picks(indexer) if kernel is None else kernel
+    if extra and not (fused and kernel):
+        scores, own = mx.concatenate([scores, own.transpose(2, 1, 0, 3)], axis = -1), None
+    if kernel:
+        picks = attention.select_blocks(scores, complete, topk, width, own)   # ascending
     else:
         scores = mx.sum(mx.maximum(scores, 0), axis = 1) / math.sqrt(width)
         scores = mx.where(mx.arange(scores.shape[-1])[None, None] < complete[..., None], scores, -mx.inf)

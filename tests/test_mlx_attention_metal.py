@@ -1051,6 +1051,22 @@ def test_qsa_block_selection_picks_argpartitions_set(kind):
         assert mx.array_equal(select_blocks(scores, complete, 512, 128), _stock_selection(scores, complete, 512)).item()
 
 
+@pytest.mark.parametrize("kind", ["normal", "ties"])
+def test_qsa_block_selection_of_a_trees_rows_reads_their_own_path_blocks(kind):
+    mx.random.seed(len(kind))
+    L, nb, extra = 8, 1500, 3
+    scores, own = mx.random.normal((1, 4, L, nb)), mx.random.normal((L, 4, 1, extra))
+    if kind == "ties":
+        scores, own = mx.round(scores * 2) / 2, mx.round(own * 2) / 2
+    own = own + 100 * (mx.arange(L) % 2 == 0)[:, None, None, None] * (mx.arange(4) == 2)[None, :, None, None] * (
+        mx.arange(extra) == 0)   # one head's pick of the even rows' first path block
+    whole = mx.concatenate([scores, own.transpose(2, 1, 0, 3)], axis = -1)
+    complete = nb - 1 + mx.arange(L, dtype = mx.int32)[None] % 5   # rows completing none to all of their path blocks
+    assert mx.array_equal(select_blocks(scores, complete, 512, 128, own), _stock_selection(whole, complete, 512)).item()
+    with pytest.raises(ValueError, match = "do not fit"):
+        select_blocks(scores, complete, 512, 128, own[:-1])
+
+
 def test_qsa_block_selection_refuses_a_zero_budget():
     scores, complete = mx.random.normal((1, 4, 2, 64)), mx.full((1, 2), 64, dtype = mx.int32)
     with pytest.raises(ValueError, match = "topk >= 1"):

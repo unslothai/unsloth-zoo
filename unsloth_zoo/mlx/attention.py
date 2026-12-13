@@ -570,13 +570,27 @@ _SELECT_SOURCE = """
 """
 
 
+# A draft tree's selection: blocks past the prefix's `nb` take their scores from `own`, [L, H, 1, extra] (one row's
+# blocks its path completes), instead of a concatenated copy of both.
+_SELECT_OWN_SOURCE = _SELECT_SOURCE.replace(
+    "const uint nb = uint(dims[0]);", "const uint nb = uint(dims[0]) + uint(dims[2]);").replace(
+    "key = qsa_order_key(qsa_block_score(row_scores + e, head_stride, H, div));",
+    """key = qsa_order_key(e < uint(dims[0]) ? qsa_block_score(row_scores + e, head_stride, H, div)
+                                     : qsa_block_score(own + (size_t(row - b * L) * H) * dims[2] + (e - uint(dims[0])),
+                                                       size_t(dims[2]), H, div));""").replace(
+    "const device float* row_scores = scores + (size_t(b) * H * L + (row - b * L)) * nb;",
+    "const device float* row_scores = scores + (size_t(b) * H * L + (row - b * L)) * uint(dims[0]);").replace(
+    "const size_t head_stride = size_t(L) * nb;", "const size_t head_stride = size_t(L) * uint(dims[0]);")
+assert _SELECT_OWN_SOURCE.count("dims[2]") == 3 and _SELECT_OWN_SOURCE.count("dims[0]") == 5
+
+
 @functools.cache
-def _select_kernel():
+def _select_kernel(own = False):
     if not mx.metal.is_available():
         return None
     return mx.fast.metal_kernel(
-        name = "unsloth_qsa_select_blocks", input_names = ["scores", "complete", "divisor", "dims"],
-        output_names = ["out", "scratch"], header = _SELECT_HEADER, source = _SELECT_SOURCE,
+        name = "unsloth_qsa_select_blocks" + "_own" * own, input_names = ["scores", "complete", "divisor", "dims", *["own"] * own],
+        output_names = ["out", "scratch"], header = _SELECT_HEADER, source = _SELECT_OWN_SOURCE if own else _SELECT_SOURCE,
     )
 
 
@@ -586,18 +600,22 @@ def _divisor(head_dim):
     return mx.array([math.sqrt(head_dim)], dtype = mx.float32)
 
 
-def select_blocks(scores, complete, topk, head_dim):
+def select_blocks(scores, complete, topk, head_dim, own = None):
     """mlx-vlm QSA block selection on float32 [B, H, L, blocks] scores, one launch; returns [B, L, topk] int32:
-    argpartition's picks among each row's first complete blocks, -1 per missing pick first, then ascending."""
+    argpartition's picks among each row's first complete blocks, -1 per missing pick first, then ascending. With `own`,
+    a one-row-batch tree's [L, H, 1, extra] scores of the blocks each row's path completes follow the prefix's."""
     B, H, L, nb = scores.shape
     if topk < 1:
         raise ValueError(f"Unsloth: QSA block selection needs topk >= 1, got {topk}")
-    out, _ = _select_kernel()(
+    extra = 0 if own is None else own.shape[-1]
+    if own is not None and (B != 1 or own.shape != (L, H, 1, extra)):
+        raise ValueError(f"Unsloth: QSA path block scores {own.shape} do not fit {scores.shape}")
+    out, _ = (_select_kernel() if own is None else _select_kernel(True))(
         inputs = [mx.contiguous(scores), mx.contiguous(complete.astype(mx.int32)), _divisor(head_dim),
-                  mx.array([nb, L], dtype = mx.int32)],
+                  mx.array([nb, L, extra], dtype = mx.int32), *([] if own is None else [mx.contiguous(own)])],
         template = [("H", H), ("TOPK", topk)],
         grid = (1024, B * L, 1), threadgroup = (1024, 1, 1),
-        output_shapes = [(B, L, topk), (B * L, max(nb, 1))], output_dtypes = [mx.int32, mx.uint32],
+        output_shapes = [(B, L, topk), (B * L, max(nb + extra, 1))], output_dtypes = [mx.int32, mx.uint32],
     )
     return out
 

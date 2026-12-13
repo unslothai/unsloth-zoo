@@ -3582,6 +3582,67 @@ def test_a_qwen4_tree_reaching_the_indexers_sparse_start_verifies_as_a_chain(qwe
                 _qwen4_verified(lm, cache, [first, *ids[1][:7]], _tree_block(QWEN4_TREES[8])[0])
 
 
+@pytest.mark.parametrize("picks", [False, True])
+def test_a_qwen4_sparse_tree_preps_its_indexer_rows_in_one_kernel(qwen4, monkeypatch, picks):
+    from unsloth_zoo.mlx import attention, inference
+    from unsloth_zoo.mlx.generate import SamplingParams
+    (model, ids), lm = qwen4, qwen4[0].language_model
+    indexer = next(layer.self_attn.indexer for layer in lm.model.layers if not layer.is_linear)
+    past = (indexer.block_topk + 1) * indexer.compress_ratio - 1
+    cache = _prefill(lm, (ids[0] * 64)[:past], SamplingParams())[0]
+    kernel, select, launches, owns, blocks = inference._qsa_index_prep_kernel(), attention.select_blocks, [], [], []
+    monkeypatch.setattr(inference, "_QSA_INDEX_PREP_VERDICTS", {})
+    monkeypatch.setattr(inference, "_qsa_index_prep_kernel", lambda: lambda **kw: launches.append(kw) or kernel(**kw))
+    monkeypatch.setattr(attention, "select_blocks", lambda *args: owns.append(args[4] is not None) or blocks.append(
+        args[0].shape[-1]) or select(*args))
+    monkeypatch.setattr(inference, "_qsa_tree_kernel_picks", lambda indexer: picks)   # argpartition's route, or the kernel's
+    (block, _), tokens, layers = _tree_block(QWEN4_TREES[8]), ids[1][:8], sum(not layer.is_linear for layer in lm.layers)
+    with _tree_mode(model, monkeypatch, held = False):
+        _qwen4_trees_settled(model, ids[1], 8)
+        assert inference.tree_verify_fits(lm, cache, 8)
+        with monkeypatch.context() as patch:
+            patch.setenv("UNSLOTH_MLX_QSA_TREE_FUSED", "0")
+            launches.clear(), owns.clear()
+            stock, transaction = _qwen4_verified(lm, _clone(cache), tokens, block)
+            transaction.abort()
+            assert not launches and owns == [False] * layers * picks
+        owns.clear()
+        for _ in range(2):
+            logits, transaction = _qwen4_verified(lm, _clone(cache), tokens, block)
+            transaction.abort()
+            assert _bits(logits, stock)
+        assert len(launches) == 2 * layers and all(dict(kw["template"])["EXTRA"] == 2 for kw in launches)
+        assert owns == [True] * 2 * layers * picks and inference._QSA_INDEX_PREP_VERDICTS and all(
+            inference._QSA_INDEX_PREP_VERDICTS.values())
+        run = _clone(cache)   # a one-token commit completes a prefix block, which the next tree's scores read
+        inference.tree_commit(_qwen4_verified(lm, run, tokens, block)[1], run, [0])
+        with monkeypatch.context() as patch:
+            patch.setenv("UNSLOTH_MLX_QSA_TREE_FUSED", "0")
+            want = _qwen4_verified(lm, _clone(run), tokens, block)[0]
+        blocks.clear()
+        assert _bits(_qwen4_verified(lm, run, tokens, block)[0], want) and blocks == [(past + 1) // indexer.compress_ratio] * picks
+        qk, keys, ids = mx.zeros((1, 3, 5 * 128), mx.bfloat16), mx.zeros((1, 8, 128), mx.bfloat16), mx.arange(8)[None]
+        assert inference._qsa_index_prep(indexer, qk, keys, ids, ids[:, :3], None, 0) is not None
+        with monkeypatch.context() as patch:
+            patch.setattr(indexer, "compress_ratio", 1)   # MLX's mean over one key keeps -0
+            assert inference._qsa_index_prep(indexer, qk, keys, ids, ids[:, :3], mx.zeros((3, 1), mx.int32), 1) is None
+
+        def nudged(**kw):   # one path block's dim off by a bit
+            query, path = kernel(**kw)
+            bits = path.view(mx.uint32).reshape(-1)
+            return query, mx.concatenate([bits[:-1], bits[-1:] ^ 1]).reshape(path.shape).view(mx.float32)
+        def negated(**kw):   # picks that differ
+            query, path = kernel(**kw)
+            return -query, path
+        for broken in (nudged, negated):
+            monkeypatch.setattr(inference, "_QSA_INDEX_PREP_VERDICTS", {})
+            monkeypatch.setattr(inference, "_qsa_index_prep_kernel", lambda: broken)
+            for _ in range(2):   # the check refuses it, then the ops serve
+                logits, transaction = _qwen4_verified(lm, _clone(cache), tokens, block)
+                transaction.abort()
+                assert _bits(logits, stock) and list(inference._QSA_INDEX_PREP_VERDICTS.values()) == [False]
+
+
 @pytest.mark.parametrize("scoped", [False, True])
 def test_qwen4_rounds_verify_and_commit_ragged_rows_as_their_own_decode_steps(qwen4, scoped):
     from mlx_vlm.models.cache import make_prompt_cache
