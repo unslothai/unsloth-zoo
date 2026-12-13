@@ -513,7 +513,9 @@ class _ChunkedLogProbs(torch.autograd.Function):
                 z.clamp_min_(torch.finfo(z.dtype).min)
                 ent = (target - log_p).squeeze(-1) - rowdot(p, z) - p_target * target.squeeze(-1)
                 masked = torch.isneginf(target.squeeze(-1))
-                if bool(masked.any()):
+                if torch.compiler.is_compiling():  # no data-dependent branch (fullgraph)
+                    ent = torch.where(masked, torch.logsumexp(z, -1) - rowdot(p, z), ent)
+                elif bool(masked.any()):
                     ent[masked] = torch.logsumexp(z[masked], -1) - rowdot(p[masked], z[masked])
                 entropy[start:end] = ent
             if sq is not None:
@@ -588,8 +590,19 @@ def _checkpointed_log_probs(hidden, weight, bias, targets, inv_t, softcap, logit
     return log_probs, entropy, extras.get("log_sum_sq_probs"), extras.get("mean_logits"), extras.get("is_top1")
 
 
+_SFT_SCORING_MIN_ROWS = 512
+
+
+def sft_scoring_rows(vocab):
+    """Rows per chunk for legacy TRL SFT metrics; floored at 512, since the 64 MB default (~110 rows at 152K vocab) ran slower than TRL's dense scoring."""
+    env = os.environ.get("UNSLOTH_CPU_CE_CHUNK_ELEMENTS")
+    if env is not None:
+        return max(1, int(env) // max(1, vocab))
+    return max(_SFT_SCORING_MIN_ROWS, 16 * 1024 * 1024 // max(1, vocab))
+
+
 def cpu_chunked_log_probs(hidden, weight, bias, targets, temperature, chunk_size,
-                          final_logit_softcapping = None, logit_scale = 1.0, outputs = _LOGPROB_OUTPUTS):
+                          final_logit_softcapping = None, logit_scale = 1.0, outputs = _LOGPROB_OUTPUTS, rows = None):
     """Torch twin of TRL 1.x's Triton fused-LM-head `ChunkedLogProbFunction`, in row chunks (no [N, V] logits)."""
     if torch.is_autocast_enabled(hidden.device.type):
         dtype = torch.get_autocast_dtype(hidden.device.type)
@@ -606,7 +619,7 @@ def cpu_chunked_log_probs(hidden, weight, bias, targets, temperature, chunk_size
         pick = lambda name, value: value if name in outputs else None  # noqa: E731
         return (empty, pick("entropy", empty), pick("log_sum_sq_probs", empty.detach()),
                 pick("mean_logits", empty.detach()), pick("is_top1", empty.detach().bool()))
-    rows = max(1, int(os.environ.get("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", 16 * 1024 * 1024)) // max(1, weight.shape[0]))
+    rows = rows or max(1, int(os.environ.get("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", 16 * 1024 * 1024)) // max(1, weight.shape[0]))
     inv_t = 1.0 / temperature
     head_grad = torch.is_grad_enabled() and (weight.requires_grad or (bias is not None and bias.requires_grad))
     if head_grad:
@@ -868,6 +881,10 @@ _CAUSAL_PAD_STEP_HOOK = []
 def invalidate_causal_pad_verdicts(*args, **kwargs):
     """Recheck every stamped mask on its next use (after editing a mask in place)."""
     _CAUSAL_PAD_EPOCH[0] += 1
+
+
+# Registered as a global step post hook: a pure counter, so Unsloth's Muon distributed_ns may still split.
+invalidate_causal_pad_verdicts._unsloth_step_observer = True
 
 
 def _causal_pad_wanted():
@@ -1566,6 +1583,28 @@ def patch_causal_conv1d_fallback(model):
     return patched
 
 
+# Default chunks are ~64 MB of fp32 logits. fp32 head GEMMs (no native bf16) and MoE heads take at least this many
+# rows: every chunk pays two head GEMMs that stream the whole [V, H] head, and ~110-row chunks (151k vocab) made fp32
+# head + CE up to 47% slower than the unchunked loss on AVX2-only CPUs, while 1024 rows was faster than both. bf16 head
+# GEMMs keep the small chunks: 1024 rows was no faster there (EPYC 9B45, AVX512-BF16) and held ~1.2 GB more logits.
+_CE_MIN_ROWS = 1024
+
+
+def _ce_chunk_rows(vocab, min_rows = _CE_MIN_ROWS):
+    """Rows per CE chunk: an explicit UNSLOTH_CPU_CE_CHUNK_ELEMENTS keeps its exact rows (at least 16)."""
+    elements = os.environ.get("UNSLOTH_CPU_CE_CHUNK_ELEMENTS")
+    if elements is not None:
+        return max(16, int(elements) // max(1, vocab))
+    return max(min_rows, 16 * 1024 * 1024 // max(1, vocab))
+
+
+def _fp32_head_gemm(hidden, weight):
+    amp, amp_dtype = _cpu_autocast_state()
+    if amp and amp_dtype in (torch.bfloat16, torch.float16):
+        return False
+    return hidden.dtype == torch.float32 and weight.dtype == torch.float32
+
+
 def chunked_linear_cross_entropy(hidden, weight, labels, num_items_in_batch = None,
                                  ignore_index = -100, shift_labels = None, chunk_rows = None,
                                  softcap = None, logit_scale = 1.0, head_grad_link = None):
@@ -1593,8 +1632,7 @@ def chunked_linear_cross_entropy(hidden, weight, labels, num_items_in_batch = No
             rows = valid.nonzero().squeeze(-1)
             hidden, shift_labels = hidden.index_select(0, rows), shift_labels.index_select(0, rows)
     if chunk_rows is None:
-        # ~64 MB of fp32 logits per chunk.
-        chunk_rows = max(16, int(os.environ.get("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", 16 * 1024 * 1024)) // weight.shape[0])
+        chunk_rows = _ce_chunk_rows(weight.shape[0], _CE_MIN_ROWS if _fp32_head_gemm(hidden, weight) else 16)
     return _ChunkedLinearCrossEntropy.apply(
         hidden, weight, shift_labels, divisor, chunk_rows, ignore_index, float(softcap or 0.0), float(logit_scale),
         head_grad_link,
@@ -1782,16 +1820,6 @@ _MOE_CE_HEADS = {
 }
 
 
-# 1024-row floor: measured faster than the stock head + CE (fp32, bf16); the ~110-row default was up to 47% slower in fp32.
-_MOE_CE_MIN_ROWS = 1024
-
-
-def _moe_ce_chunk_rows(weight):
-    if "UNSLOTH_CPU_CE_CHUNK_ELEMENTS" in os.environ:
-        return None
-    return max(_MOE_CE_MIN_ROWS, 16 * 1024 * 1024 // max(1, weight.shape[0]))
-
-
 def patch_chunked_causal_lm_loss(model):
     """Routes training forwards with labels through chunked_linear_cross_entropy, per instance; logits come back None,
     so unsloth_zoo.cpu.trainer makes TRL skip logits-only metrics. Returns True when installed."""
@@ -1837,7 +1865,8 @@ def patch_chunked_causal_lm_loss(model):
         if transform is None:
             head_weight = packed_head = None
         softcap, logit_scale = transform or (None, 1.0)
-        logps_targets = vars(self).get("_unsloth_cpu_logps_targets", None)
+        sft_targets = vars(self).get("_unsloth_cpu_sft_targets", None)
+        logps_targets = sft_targets if sft_targets is not None else vars(self).get("_unsloth_cpu_logps_targets", None)
         if logps_targets is not None and head_weight is not None and labels is None and shift_labels is None:
             # Head runs in forward so DDP / FSDP see a trainable lm_head as used (trainer.py).
             kwargs.pop("return_dict", None)
@@ -1852,17 +1881,24 @@ def patch_chunked_causal_lm_loss(model):
             wanted = ("mean_logits", "log_sum_sq_probs") if vars(self).get("_unsloth_cpu_logps_sq", False) else ("mean_logits",)
             # Compiled: a data-dependent row count breaks the graph (fullgraph raises), so score every row.
             keep = None if torch.compiler.is_compiling() else vars(self).get("_unsloth_cpu_logps_mask", None)
+            if sft_targets is not None:
+                # Legacy TRL SFT metrics (trainer._cpu_sft_token_metrics): entropy covers every position.
+                wanted, keep = ("entropy", "is_top1"), None
             if keep is not None and keep.shape != logps_targets.shape:
                 keep = None
-            log_probs, _, sq, mean_logits, _ = cpu_chunked_log_probs(
+            log_probs, entropy, sq, mean_logits, correct = cpu_chunked_log_probs(
                 hidden[keep] if keep is not None else hidden.reshape(batch_size * length, hidden.shape[-1]),
                 head_weight, None, logps_targets[keep] if keep is not None else logps_targets.reshape(-1), 1.0, None,
                 final_logit_softcapping = softcap, logit_scale = logit_scale, outputs = wanted,
+                rows = sft_scoring_rows(head_weight.shape[0]) if sft_targets is not None else None,
             )
             if keep is not None:
                 restore = lambda values: values.new_zeros(keep.shape).masked_scatter(keep, values)  # noqa: E731
                 log_probs, mean_logits = restore(log_probs), restore(mean_logits)
                 sq = restore(sq) if sq is not None else None
+            if sft_targets is not None:
+                return {"log_probs": log_probs.view_as(sft_targets), "entropy": entropy.detach().view_as(sft_targets),
+                        "correct": correct.view_as(sft_targets)}
             result = {"log_probs": log_probs.view(batch_size, length), "mean_logits": mean_logits.view(batch_size, length)}
             if sq is not None:
                 result["log_sum_sq_probs"] = sq.view(batch_size, length)
@@ -1905,7 +1941,7 @@ def patch_chunked_causal_lm_loss(model):
                 hidden, head_weight, labels,
                 num_items_in_batch = num_items_in_batch, shift_labels = shift_labels, ignore_index = ignore_index,
                 softcap = softcap, logit_scale = logit_scale, head_grad_link = link,
-                chunk_rows = _moe_ce_chunk_rows(head_weight) if moe else None,
+                chunk_rows = _ce_chunk_rows(head_weight.shape[0]) if moe else vars(self).get("_unsloth_cpu_ce_chunk_rows"),
             )
         return CausalLMOutputWithPast(
             loss = loss, logits = None,

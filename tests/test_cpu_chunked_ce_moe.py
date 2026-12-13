@@ -99,12 +99,12 @@ def test_moe_chunked_ce_kill_switch(monkeypatch):
 
 
 def test_moe_ce_chunks_keep_at_least_1024_rows(monkeypatch):
-    from unsloth_zoo.cpu.ops import _moe_ce_chunk_rows
+    from unsloth_zoo.cpu.ops import _ce_chunk_rows
     monkeypatch.delenv("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", raising = False)
-    assert _moe_ce_chunk_rows(torch.empty(151936, 1)) == 1024
-    assert _moe_ce_chunk_rows(torch.empty(1000, 1)) == 16 * 1024 * 1024 // 1000
+    assert _ce_chunk_rows(151936) == 1024
+    assert _ce_chunk_rows(1000) == 16 * 1024 * 1024 // 1000
     monkeypatch.setenv("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", "4096")
-    assert _moe_ce_chunk_rows(torch.empty(151936, 1)) is None
+    assert _ce_chunk_rows(151936) == 16
 
 
 def test_moe_chunked_ce_defers_to_trl_fused_lm_head(monkeypatch):

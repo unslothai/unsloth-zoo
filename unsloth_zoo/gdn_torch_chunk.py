@@ -141,16 +141,27 @@ def _chunked(q, k, v, g, beta, scale, initial_state, output_final_state, mm_dtyp
     V = v.shape[-1]
     C = CHUNK
     N = (T + C - 1) // C
-    pad = N * C - T
     # float32 math (float64 inputs keep float64: the oracle tests run the same code exactly).
     acc = torch.float64 if q.dtype == torch.float64 else torch.float32
+    # Compiled: padded to N * C as a masked gather of the inputs (no (-T) % C, which torch 2.4's dynamic shapes fail
+    # on, and no `if pad:`, pad-sized tensor or [:T] slice, which guard on T == N * C and compile aligned and unaligned
+    # lengths as two graphs). A gather is recomputable, so the partitioner saves the caller's inputs, not padded
+    # float32 copies (an index_put / index_copy pad cannot be recomputed). Eager keeps the cat-if-needed and output view.
+    compiling = torch.compiler.is_compiling()
+    pad = N * C - T
+    tokens = torch.arange(T, device = q.device) if compiling else None
+    if compiling:
+        padded = torch.arange(N * C, device = q.device)
+        real = padded < T
+        src = padded.clamp(max = T - 1)
+        q, k, v, beta, g = (
+            torch.where(real.view(1, -1, *(1,) * (x.dim() - 2)), x.index_select(1, src), 0) for x in (q, k, v, beta, g)
+        )
     # Dense copies: a preserve-format copy of a fused-conv column slice pins the compiled backward to one length's strides.
     q, k, v = (x.transpose(1, 2).to(acc, memory_format = torch.contiguous_format) for x in (q, k, v))
     beta, g = (x.transpose(1, 2).to(acc, memory_format = torch.contiguous_format) for x in (beta, g))
-    if pad:
-        # Zeros concatenated and the pad as N * C - T, not F.pad / (-T) % C: torch 2.4's dynamic shapes fail on the modulo.
-        q, k, v = (torch.cat([x, x.new_zeros(B, H, pad, x.shape[-1])], dim = 2) for x in (q, k, v))
-        beta, g = (torch.cat([x, x.new_zeros(B, H, pad)], dim = 2) for x in (beta, g))
+    if not compiling and pad:
+        q, k, v, beta, g = (torch.cat([x, x.new_zeros(B, H, pad, *x.shape[3:])], dim = 2) for x in (q, k, v, beta, g))
     q = (q * scale).reshape(B, H, N, C, K)
     k = k.reshape(B, H, N, C, K)
     v = v.reshape(B, H, N, C, V)
@@ -158,13 +169,16 @@ def _chunked(q, k, v, g, beta, scale, initial_state, output_final_state, mm_dtyp
     cum = g.reshape(B, H, N, C).cumsum(-1)
     blocked = torch.ones(C, C, dtype = torch.bool, device = q.device).triu(1)
     if seg is not None:
-        if pad:
-            # Padding is a document of its own.
+        # Padding is a document of its own.
+        if compiling:
+            seg = torch.where(real, seg.index_select(1, src), -2)
+        elif pad:
             seg = torch.cat([seg, seg.new_full((B, pad), -2)], dim = 1)
         seg = seg.reshape(B, 1, N, C)
         blocked = blocked | (seg.unsqueeze(-1) != seg.unsqueeze(-2))
         # The state entering chunk n belongs to the document of the token before it (none before chunk 0).
-        before = torch.cat([seg.new_full((B, 1, 1), -1), seg[..., :-1, -1]], dim = 2)
+        # Sliced after the cat: a seg[..., :-1, -1] dim of N - 1 is 1 for two chunks, which pins the graph to N == 2.
+        before = torch.cat([seg.new_full((B, 1, 1), -1), seg[..., -1]], dim = 2)[..., :N]
         reads_state = (seg == before.unsqueeze(-1)).to(acc)  # token continues the carried document
         in_last = (seg == seg[..., -1:]).to(acc)              # token belongs to the document the chunk hands on
         keeps_state = reads_state[..., -1]                    # that document is the carried one
@@ -195,7 +209,9 @@ def _chunked(q, k, v, g, beta, scale, initial_state, output_final_state, mm_dtyp
     states, vn, final = scan(w.contiguous(), u.contiguous(), kd.contiguous(), d.contiguous(), s0.contiguous())
     # Outputs of every chunk at once: read of the state entering the chunk + intra-chunk attention.
     o = mm(q * read.unsqueeze(-1), states) + mm(attn, vn)
-    o = o.reshape(B, H, N * C, V)[:, :, :T].transpose(1, 2)
+    o = o.reshape(B, H, N * C, V)
+    # The first T tokens: gathered when compiled (see the padding above), a view in eager.
+    o = (o.index_select(2, tokens) if compiling else o[:, :, :T]).transpose(1, 2)
     return o, (final if output_final_state else None)
 
 

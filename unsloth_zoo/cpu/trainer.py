@@ -666,11 +666,12 @@ def _layer_widths(text, hidden, heads, layers):
     return widths
 
 
-def _activation_bytes_without_checkpointing(model, batch, length, chunked = False, parts = False):
+def _activation_bytes_without_checkpointing(model, batch, length, chunked = False, parts = False, ce_floor = None):
     """Upper estimate of RAM one batch x length micro-batch needs without checkpointing: 9 hidden + 3 kv +
     4 intermediate per token per layer, doubled for fp32 upcasts and LoRA (Qwen3 0.6B LoRA frees 1.3-1.8x
     the undoubled figure); plus the loss, which checkpointing does not shrink: one chunk of fp32 logits with
-    the chunked CE, else full logits with their fp32 upcast, log-softmax and gradient. Eager or
+    the chunked CE (ce_floor: whether it takes the fp32 1024-row floor, default for fp32 weights), else full logits
+    with their fp32 upcast, log-softmax and gradient. Eager or
     non-SDPA/flash attention adds heads x length^2 fp32 softmax, doubled."""
     config = getattr(model, "config", None)
     text = getattr(config, "get_text_config", lambda: config)()
@@ -688,7 +689,8 @@ def _activation_bytes_without_checkpointing(model, batch, length, chunked = Fals
     widest = 2 * max(widths) * element * batch * length
     vocab = getattr(text, "vocab_size", None) or 0
     if chunked:
-        rows = max(16, int(os.environ.get("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", 16 * 1024 * 1024)) // max(1, vocab))
+        from .ops import _CE_MIN_ROWS, _ce_chunk_rows
+        rows = _ce_chunk_rows(vocab, _CE_MIN_ROWS if (element == 4 if ce_floor is None else ce_floor) else 16)
         loss = min(rows, batch * length) * vocab * (4 + element)
     else:
         loss = batch * length * vocab * (element + 12)
@@ -740,6 +742,11 @@ def _trl_flattens_batch(model, training_args):
     return bool(set(getattr(text, "layer_types", None) or []) - {"full_attention", "sliding_attention"})
 
 
+def _chunked_ce_candidates(model):
+    base = getattr(model, "base_model", None)
+    return [m for m in (model, base, getattr(base, "model", None)) if isinstance(m, torch.nn.Module)]
+
+
 def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
     """use_gradient_checkpointing = "unsloth" on CPU means offloading to host RAM, which is where activations already
     live, so it is plain recomputation (one more forward per step). When the activations of a full micro-batch fit in
@@ -747,8 +754,10 @@ def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
     True / False from the user, or UNSLOTH_CPU_AUTO_GC=0, keep theirs."""
     if not isinstance(model, torch.nn.Module) or not _args_checkpointing(training_args):
         return None
-    # Each trainer decides partial checkpointing for its own lengths.
+    # Each trainer decides partial checkpointing and CE chunk rows for its own lengths.
     restore_partial_checkpointing(model)
+    for candidate in _chunked_ce_candidates(model):
+        vars(candidate).pop("_unsloth_cpu_ce_chunk_rows", None)
     if (getattr(training_args, "gradient_checkpointing_kwargs", None) or {}).get("selective"):
         return None  # TRL's selective checkpointing wraps every layer and needs gradient_checkpointing kept on
     choice = getattr(model, "_unsloth_cpu_gradient_checkpointing", None)
@@ -768,7 +777,7 @@ def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
     chunked = not custom_loss and not (getattr(training_args, "label_smoothing_factor", 0) or 0) and \
         str(_name(getattr(training_args, "loss_type", None) or "nll")) == "nll" and any(
         candidate is not None and vars(candidate).get("_unsloth_cpu_chunked_ce", False) and chunked_ce_head_ready(candidate)
-        for candidate in (model, getattr(model, "base_model", None), getattr(getattr(model, "base_model", None), "model", None)))
+        for candidate in _chunked_ce_candidates(model))
     # Flattened into one row, eager / math-path scores scale with (batch x length)^2, not batch x length^2.
     if _trl_flattens_batch(model, training_args):
         batch, length = 1, batch * length
@@ -781,11 +790,15 @@ def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
         multiple = 128 if attention == "sdpa" else None
     if isinstance(multiple, int) and not isinstance(multiple, bool) and multiple > 1:
         length = -(-length // multiple) * multiple
-    estimate = _activation_bytes_without_checkpointing(model, batch, length, chunked, parts = True)
+    # bf16 / fp16 autocast and packed heads never take the fp32 chunk floor.
+    head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
+    from .ops import _plain_head_weight
+    amp = bool(getattr(training_args, "bf16", False) or getattr(training_args, "fp16", False))
+    ce_floor = False if amp or _plain_head_weight(head) is None else None
+    estimate = _activation_bytes_without_checkpointing(model, batch, length, chunked, parts = True, ce_floor = ce_floor)
     available = available_ram()
     if estimate is None or available is None:
         return None
-    needed = estimate[0]
     ranks = 1
     try:
         ranks = max(1, int(os.environ.get("LOCAL_WORLD_SIZE", "1")))
@@ -796,6 +809,19 @@ def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
     for parameter in model.parameters():
         if parameter.requires_grad:
             states += parameter.numel() * (2 * parameter.element_size() + 8)
+    if chunked and ce_floor is None:
+        # Checkpointing cannot shrink the loss: when 1024-row fp32 chunks would not fit even with every layer
+        # recomputed, keep the small (~64 MB) chunks.
+        small = _activation_bytes_without_checkpointing(model, batch, length, chunked, parts = True, ce_floor = False)
+        _, loss, layers, kept_input, widest = estimate
+        if small is not None and loss > small[1] and \
+                loss + layers * kept_input + widest > (available - states * ranks) // 2 // ranks:
+            from .ops import _ce_chunk_rows
+            vocab = getattr(getattr(getattr(model, "config", None), "get_text_config", lambda: None)(), "vocab_size", 0)
+            for candidate in _chunked_ce_candidates(model):
+                candidate._unsloth_cpu_ce_chunk_rows = _ce_chunk_rows(vocab or 0, 16)
+            estimate = small
+    needed = estimate[0]
     if needed * ranks > (available - states * ranks) // 2:
         return _partial_cpu_gradient_checkpointing(model, training_args, estimate, (available - states * ranks) // 2 // ranks)
     _args_checkpointing_off(training_args)
@@ -1492,15 +1518,107 @@ def _trl_fused_lm_head_available():
     return hasattr(trl_utils, "add_fused_lm_head")
 
 
+def _cpu_sft_token_metrics(trainer, model, inputs, num_items, target_entropy = False):
+    """Loss, entropy and token accuracy of TRL < 1.15's compute_loss from row-chunked head scores; None keeps the dense path.
+    target_entropy: entropy over the shifted targets only (TRL 1.3 - 1.14); otherwise every attended position."""
+    from .ops import _plain_lm_head, sft_scoring_rows
+    from trl.trainer import sft_trainer
+
+    labels = inputs.get("labels")
+    mask = inputs.get("attention_mask")
+    loss_type = str(_name(getattr(trainer.args, "loss_type", None) or "nll"))
+    dft = loss_type == "dft"
+    if (not isinstance(labels, torch.Tensor) or labels.ndim != 2 or "input_ids" not in inputs
+            or (mask is None and "position_ids" not in inputs) or (mask is not None and mask.shape != labels.shape)
+            or getattr(trainer, "num_virtual_tokens", 0) or getattr(trainer.args, "use_liger_kernel", False)
+            or trainer.label_smoother is not None or torch.is_autocast_enabled("cpu")
+            or trainer.compute_loss_func is not (getattr(sft_trainer, "dft_loss", False) if dft else None)
+            or (dft and "shift_labels" in inputs) or loss_type not in ("nll", "dft")
+            or inputs["input_ids"].shape != labels.shape or inputs.get("logits_to_keep") is not None
+            or "num_logits_to_keep" in inputs
+            or not hasattr(trainer, "_total_train_tokens") or not hasattr(trainer, "_metrics")
+            or getattr(trainer, "_tp_size", 1) not in (1, None)
+            # The route is chosen per rank from local shapes, and its metric gathers differ in order from TRL's.
+            or getattr(getattr(trainer, "accelerator", None), "num_processes", 1) != 1):
+        return None
+    target = _chunked_head_target(trainer, model)
+    if target is None or not _plain_lm_head(target):
+        return None
+    from transformers.loss.loss_utils import ForCausalLMLoss
+    hooks = torch.nn.modules.module
+    # A custom model loss (NLL reads it) or a global hook (sees the lm_head call) needs the stock forward.
+    if ((not dft and (hasattr(target, "_loss_function") or target.loss_function is not ForCausalLMLoss))
+            or hooks._global_forward_hooks or hooks._global_forward_pre_hooks or hooks._global_backward_hooks
+            or getattr(hooks, "_global_backward_pre_hooks", None)):
+        return None
+    weight = target.get_output_embeddings().weight
+    # Skip the checkpointed trainable head and batches under two chunks (no saving over dense).
+    if (weight.dtype != torch.float32 or hasattr(weight, "placements") or (torch.is_grad_enabled() and weight.requires_grad)
+            or labels.numel() < 2 * sft_scoring_rows(weight.size(0))):
+        return None
+    kwargs = dict(inputs, use_cache = False)
+    kwargs.pop("labels")
+    kwargs.pop("_prediction_loss_only", None)  # TRL >= 0.29 prediction_step marker, popped by its compute_loss
+    shifted = kwargs.pop("shift_labels", None)
+    if shifted is None:
+        shifted = torch.nn.functional.pad(labels, (0, 1), value = -100)[:, 1:]
+    if shifted.shape != labels.shape:
+        return None
+    valid = shifted != -100
+    if not bool(valid.any()):
+        return None  # TRL's own 0 / 0 handling differs by version
+    target._unsloth_cpu_sft_targets = shifted.masked_fill(~valid, 0)
+    try:
+        out = model(**kwargs)
+    finally:
+        target.__dict__.pop("_unsloth_cpu_sft_targets", None)
+    if not isinstance(out, dict) or "correct" not in out:
+        return None  # a wrapper replaced the patched forward
+    lp = out["log_probs"]
+    terms = -lp.exp().detach() * lp if dft else -lp
+    loss = terms.masked_fill(~valid, 0).sum()
+    counted = num_items is not None and (dft or trainer.model_accepts_loss_kwargs)
+    loss = loss / (num_items if counted else valid.sum())
+    if counted and getattr(trainer.args, "average_tokens_across_devices", False):
+        loss *= trainer.accelerator.num_processes // getattr(trainer, "get_tp_size", lambda: 1)()
+    entropy = out["entropy"]
+    gather = trainer.accelerator.gather_for_metrics
+    metrics = trainer._metrics["train" if trainer.model.training else "eval"]
+    total = gather(valid.sum()).sum()
+    if target_entropy:
+        entropy_sum = gather(entropy.masked_fill(~valid, 0).sum()).sum()
+        metrics["entropy"].append((entropy_sum / total).item() if total > 0 else 0.0)
+    else:
+        entropy = entropy.mean() if mask is None else (entropy * mask).sum() / mask.sum()
+        metrics["entropy"].append(gather(entropy).mean().item())
+    _count_sft_tokens(trainer, model, inputs)
+    correct = gather((out["correct"] & valid).sum()).sum()
+    metrics["mean_token_accuracy"].append((correct / total.clamp_min(1)).item())
+    return loss
+
+
 def _patch_sft_compute_loss(sft_trainer_cls):
     """Chunked CE returns no logits; TRL's entropy / token-accuracy metrics need them. Skip just those."""
     original = sft_trainer_cls.compute_loss
     if getattr(original, "_unsloth_cpu", False):
         return
     from transformers import Trainer
+    import inspect
+    stock = inspect.unwrap(original)
+    code = getattr(stock, "__code__", None)
+    legacy = (getattr(stock, "__module__", "") == "trl.trainer.sft_trainer"
+              and "entropy_from_logits" in getattr(code, "co_names", ()))
+    target_entropy = "entropy_sum" in getattr(code, "co_varnames", ())
 
     @functools.wraps(original)
     def compute_loss(self, model, inputs, return_outputs = False, num_items_in_batch = None, **kwargs):
+        # return_outputs: only our own prediction_step, not a subclass compute_loss reading outputs.logits.
+        if legacy and not kwargs and (not return_outputs or (getattr(self, "_cpu_loss_only", False)
+                                                             and getattr(type(self).compute_loss, "_unsloth_cpu", False))):
+            if not torch.is_grad_enabled() or str(_name(getattr(self.args, "loss_type", None) or "nll")) == "dft":
+                loss = _cpu_sft_token_metrics(self, model, inputs, num_items_in_batch, target_entropy)
+                if loss is not None:
+                    return (loss, {"loss": loss}) if return_outputs else loss
         chunked = None
         unwrapped = self.accelerator.unwrap_model(model) if getattr(self, "accelerator", None) is not None else model
         for candidate in (unwrapped, getattr(unwrapped, "base_model", None), getattr(getattr(unwrapped, "base_model", None), "model", None)):
@@ -1610,6 +1728,13 @@ def _make_cpu_sft_trainer(base):
 
     class SFTTrainer(base):
         _unsloth_cpu = True
+
+        def prediction_step(self, model, inputs, prediction_loss_only, ignore_keys = None):
+            self._cpu_loss_only = prediction_loss_only
+            try:
+                return super().prediction_step(model, inputs, prediction_loss_only, ignore_keys)
+            finally:
+                self._cpu_loss_only = False
 
         def _wrap_model(self, model, training = True, *args, **kwargs):
             wrapped = super()._wrap_model(model, training, *args, **kwargs)
