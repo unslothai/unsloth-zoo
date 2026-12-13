@@ -152,3 +152,37 @@ def test_no_grad_softcap_scoring_skips_the_slope():
         ops.cpu_chunked_log_probs(hidden, weight, None, targets, 1.0, None, final_logit_softcapping = 30.0,
                                   outputs = ())
     assert not shapes
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_bf16_head_gradient_avoids_emulated_bf16_gemm(monkeypatch, native):
+    # Without AMX / AVX512-BF16 torch emulates the bf16 [rows, V] @ [V, H] GEMM in a strided scalar loop (minutes for
+    # a 32k x 32k head on an EPYC 7763): the gradient path must form it as fp32 GEMMs there, and keep bf16 elsewhere.
+    from torch.utils._python_dispatch import TorchDispatchMode
+    monkeypatch.setattr(ops, "_native_bf16_gemm", lambda: native)
+    monkeypatch.setattr(ops, "_FP32_HEAD_BLOCK_ELEMENTS", 7 * 24)  # several vocabulary blocks, one partial
+    torch.manual_seed(0)
+    n, hdim, vocab = 5, 24, 40
+    hidden = torch.randn(n, hdim).bfloat16().requires_grad_()
+    weight = torch.randn(vocab, hdim).bfloat16()
+    targets = torch.randint(0, vocab, (n,))
+    head_mms = []
+
+    class Mms(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+            if func in (torch.ops.aten.mm.default, torch.ops.aten.mm.out, torch.ops.aten.addmm.default,
+                        torch.ops.aten.addmm_.default, torch.ops.aten.addmm.out):
+                a, b = args[-2:] if func not in (torch.ops.aten.mm.default, torch.ops.aten.mm.out) else args[:2]
+                if a.shape[-1] != hdim:  # [rows, V-block] @ [V-block, H]: the head gradient, not the logits
+                    head_mms.append(b.dtype)
+            return func(*args, **(kwargs or {}))
+
+    with Mms():
+        lp = ops.cpu_chunked_log_probs(hidden, weight, None, targets, 1.0, None, outputs = ())[0]
+    assert head_mms == ([torch.bfloat16] if native else [torch.float32] * 6)  # ceil(40 / 7) blocks
+    lp.sum().backward()
+    # Reference: autograd through bf16-rounded logit gradients and an fp32 GEMM against the bf16 head.
+    h = hidden.detach().float().requires_grad_()
+    ref = torch.log_softmax(h.bfloat16().float() @ weight.float().t(), -1).gather(-1, targets[:, None]).sum()
+    ref.backward()
+    torch.testing.assert_close(hidden.grad.float(), h.grad, atol = 2e-2, rtol = 2e-2)

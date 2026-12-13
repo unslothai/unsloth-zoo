@@ -518,6 +518,25 @@ def _chunk_buffers(hidden, weight, rows):
     return torch.empty(rows, vocab, dtype = torch.float32, device = device), low
 
 
+_FP32_HEAD_BLOCK_ELEMENTS = 16 * 1024 * 1024
+
+
+def _low_head_mm(low, weight, out, native):
+    """out = low @ weight for a bf16 chunk and head. Without native bf16 GEMMs torch emulates this [rows, V] @ [V, H]
+    form in a strided scalar loop (EPYC 7763, 16 x 152k @ 152k x 1024: 12 s vs 0.25 s in fp32), so it runs as fp32
+    GEMMs over vocabulary blocks: fp32 accumulation and one rounding, as the bf16 GEMM, and a [block, H] fp32 head
+    copy at a time."""
+    if native or low.device.type != "cpu":
+        return torch.mm(low, weight, out = out)
+    vocab, hdim = weight.shape
+    block = max(1, _FP32_HEAD_BLOCK_ELEMENTS // max(1, hdim))
+    acc = None
+    for v in range(0, vocab, block):
+        part, head = low[:, v:v + block].float(), weight[v:v + block].float()
+        acc = torch.mm(part, head) if acc is None else acc.addmm_(part, head)
+    return out.copy_(acc) if acc is not None else out.zero_()
+
+
 class _ChunkedLogProbs(torch.autograd.Function):
     """One vocabulary pass per row chunk; d(log_prob)/d(hidden) is per row, so backward only rescales."""
 
@@ -537,6 +556,7 @@ class _ChunkedLogProbs(torch.autograd.Function):
         p_buffer = torch.empty_like(z_buffer) if entropy is not None else None
         slope_buffer = torch.empty_like(z_buffer) if need_grad and softcap is not None else None
         bias32 = bias.float() if bias is not None else None
+        native = low is None or exact or not need_grad or _native_bf16_gemm()
         for start in range(0, n, rows):
             end = min(start + rows, n)
             y = targets[start:end].unsqueeze(-1)
@@ -573,7 +593,7 @@ class _ChunkedLogProbs(torch.autograd.Function):
                     grad_lp[start:end] = p.to(weight.dtype) @ weight
                 elif low is not None:
                     low[:end - start].copy_(p)
-                    torch.mm(low[:end - start], weight, out = grad_lp[start:end])
+                    _low_head_mm(low[:end - start], weight, grad_lp[start:end], native)
                 else:
                     torch.mm(p, weight, out = grad_lp[start:end])
         ctx.save_for_backward(hidden, weight, bias, targets, grad_lp)
