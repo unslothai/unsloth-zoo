@@ -148,9 +148,11 @@ def test_compiles_fullgraph_one_graph_for_every_length():
     assert counters["stats"]["unique_graphs"] == 1
 
 
-def test_padding_saves_no_unpadded_activation_for_backward():
-    """The pad to whole chunks keeps only its index for backward: index_copy / index_add would save every unpadded
-    [B, H, T, *] source (five fp32 activations per call on the T4 path)."""
+@pytest.mark.parametrize("compiling", [False, True])
+def test_padding_saves_no_unpadded_activation_for_backward(monkeypatch, compiling):
+    """Both pads to whole chunks (eager cat, compiled index_put) keep at most the index for backward: index_copy /
+    index_add would save every unpadded [B, H, T, *] source (five fp32 activations per call on the T4 path)."""
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: compiling)
     T = 100
     ins = [x.float().requires_grad_() for x in _inputs(1, T, 2, 2, 16, 8)[:5]]
     saved = []
