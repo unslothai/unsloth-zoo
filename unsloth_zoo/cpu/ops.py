@@ -1892,10 +1892,11 @@ def patch_chunked_causal_lm_loss(model):
         vocab_ce = None
         if head_weight is None and packed_head is None and transform is not None and torch.is_grad_enabled() \
                 and getattr(self, "_unsloth_cpu_chunked_ce_active", False) and kwargs.get("ignore_index", -100) == -100:
+            vocab_ce = _vocab_parallel_ce(head)
             targets = shift_labels if shift_labels is not None else labels[..., 1:] if labels is not None else None
             # No supervised target: keep the stock loss (NaN mean, as chunked CE and transformers return).
-            if targets is not None and (targets != -100).any():
-                vocab_ce = _vocab_parallel_ce(head)
+            if vocab_ce is not None and (targets is None or not (targets != -100).any()):
+                vocab_ce = None
         if (labels is None and shift_labels is None) or not torch.is_grad_enabled() \
                 or not getattr(self, "_unsloth_cpu_chunked_ce_active", False) \
                 or (head_weight is None and packed_head is None and vocab_ce is None):
