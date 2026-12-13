@@ -3476,11 +3476,14 @@ def test_qwen4_tree_rounds_keep_the_reply_and_each_committed_paths_history(qwen4
         sequence, commit, held = ids[0] + expected, inference.tree_commit, []
 
         def checked(transaction, cache, path):
+            held.append(len(found := inference.tree_index_rows(cache)) == 2 * len(qsa) and (submitted.keys() >= set(map(id, found))) != inference._verify_nax_gpu())
             commit(transaction, cache, path)
             fed = cache[qsa[0]].offset   # the n-gram history and every indexed key are the fed tokens'
             held.append(cache[ple][3].tolist() == [sequence[fed - 2 : fed]] and all(
                 cache[i].index_keys.shape[1] == fed and cache[i].index_position_ids.tolist() == [list(range(fed))] for i in qsa))
         monkeypatch.setattr(inference, "tree_commit", checked)
+        submitted, submit = {}, mx.async_eval
+        monkeypatch.setattr(mx, "async_eval", lambda *a: submitted.update((id(x), x) for x in (a[0] if len(a) == 1 and isinstance(a[0], list) else a)) or submit(*a))
         tokens, _ = _scored_reply(model, ids, engine, 64)
     assert tokens == expected and held and all(held) and sparse.called == (prompt > 2000)
     assert sum(path != list(range(len(path))) for path in commits) >= 4

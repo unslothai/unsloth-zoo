@@ -16642,6 +16642,10 @@ def _tree_head_rows(hidden, cache):
     return hidden if hidden.shape[1] == rows else hidden[:, :rows]
 
 
+def tree_index_rows(caches) -> list:
+    return [x for entry in caches for x in (vars(entry).get("_unsloth_tree_index") or ())]
+
+
 def tree_commit(transaction, caches, path):
     """Commit block rows `path` (from the anchor) of a tree verify: a prefix as any block's, else their keys and values at the block's front, and each gated delta layer left the path's replay, which the next tree block folds in, reading the rows where they are."""
     blocks = [vars(entry).pop("_unsloth_tree_rows", None) for entry in caches]
