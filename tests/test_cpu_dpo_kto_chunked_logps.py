@@ -447,7 +447,14 @@ def test_kto_precomputed_reference_encoder_decoder_falls_back(calculate_kl):
     trainer.calculate_KL = calculate_kl
     trainer.model = trainer.ref_model = T5ForConditionalGeneration(T5Config(
         vocab_size = 32, d_model = 16, d_kv = 8, d_ff = 32, num_layers = 1, num_heads = 2, decoder_start_token_id = 0)).eval()
-    stock = trainer.compute_reference_log_probs
+    stock, handed = trainer.compute_reference_log_probs, []
+
+    def spy(padded_batch):
+        handed.append(padded_batch)
+        return stock(padded_batch)
+
+    # The wrapper wraps the instance attribute, so the spy proves the batch reached TRL's method.
+    trainer.compute_reference_log_probs = spy
     _install_chunked_preference_forward(trainer)
     assert getattr(trainer.compute_reference_log_probs, "_unsloth_cpu", False)
     shapes = [("prompt_input_ids", 5), ("prompt_attention_mask", 5), ("completion_labels", 3), ("completion_attention_mask", 3)]
@@ -456,10 +463,12 @@ def test_kto_precomputed_reference_encoder_decoder_falls_back(calculate_kl):
         ref = stock(batch)
     except KeyError as error:
         # TRL < 1 has no encoder-decoder reference branch: falling back means raising TRL's own KeyError.
-        with pytest.raises(KeyError, match = str(error.args[0])):
+        with pytest.raises(KeyError) as raised:
             trainer.compute_reference_log_probs(batch)
+        assert raised.value.args == error.args and handed == [batch]
         return
     out = trainer.compute_reference_log_probs(batch)
+    assert handed == [batch]
     _close(out[0], ref[0], 0, "completion_logps")
     if calculate_kl:
         _close(out[1], ref[1], 0, "KL_logps")
