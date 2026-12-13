@@ -1805,8 +1805,7 @@ def _logits_to_keep_as_index(model, input_ids, inputs_embeds, logits_to_keep):
 
 
 def _vocab_parallel_ce(head):
-    """unsloth's vocab-parallel CE for a tensor parallel lm_head sharded by vocab rows (models/tp_native), else None.
-    Its instance forward all-gathers the whole-vocabulary logits; the GPU forward scores the shard instead."""
+    """unsloth's vocab-parallel CE for a vocab-sharded lm_head, else None: the head's own forward all-gathers the logits."""
     tp_native = sys.modules.get("unsloth.models.tp_native")
     active = getattr(tp_native, "vocab_parallel_active", None)
     if active is None or not getattr(head, "_unsloth_vocab_parallel", False) or not active(head):
@@ -1815,14 +1814,13 @@ def _vocab_parallel_ce(head):
     if getattr(forward, "__func__", None) is not getattr(tp_native, "_vocab_head_forward", None) or any(
         getattr(head, name, None) for name in ("_forward_hooks", "_forward_pre_hooks", "_backward_hooks", "_backward_pre_hooks")
     ):
-        return None  # a forward or hook layered over the sharded head acts on the module call
+        return None  # a forward or hook layered over the head acts on the module call, which this path skips
     loss = tp_native.vocab_parallel_cross_entropy
     try:
         keeps = "recompute" in inspect.signature(loss).parameters
     except (TypeError, ValueError):
         keeps = False
-    # Keep each rank's 1/tp logits for backward: replaying the projection costs a second matmul, slower than
-    # the gathered stock loss on CPU. Without that option the stock forward stays.
+    # Keep each rank's 1/tp logits for backward: recomputing the projection is slower on CPU than the gathered stock loss.
     return functools.partial(loss, recompute = False) if keeps else None
 
 
@@ -1961,7 +1959,6 @@ def patch_chunked_causal_lm_loss(model):
         )
         hidden = outputs.last_hidden_state if hasattr(outputs, "last_hidden_state") else outputs[0]
         if vocab_ce is not None:
-            # Each rank scores its vocab rows; only per-row max / sum statistics cross ranks, never the logits.
             loss = vocab_ce(
                 head, hidden, labels if shift_labels is None else shift_labels, n_items = num_items_in_batch,
                 logit_softcapping = softcap or 0, logit_scale_multiply = logit_scale if logit_scale != 1.0 else 0,
