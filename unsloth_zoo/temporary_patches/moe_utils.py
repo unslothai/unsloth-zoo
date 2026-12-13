@@ -2298,8 +2298,7 @@ def _mxfp4_expert_layout(source, proj_type, hidden_dim, model_type, experts_modu
         return None
     transposed = packed_param_transposed(param)
     if torch.compiler.is_compiling():
-        # Traced: derive it at trace time and leave the module alone. Creating the cache attribute inside the graph
-        # makes the first compile guard on its absence, so every compiled block recompiles on its second call.
+        # In-graph cache creation makes the first compile guard on its absence: each block recompiles on call 2.
         transpose_b = _mxfp4_layout_transpose(param, proj_type, hidden_dim, model_type, transposed, experts_module)
         return None if transpose_b is None else (param, transpose_b)
     # getattr / setattr, not __dict__.setdefault: dynamo cannot trace a module __dict__ method (a graph break per layer).
@@ -2315,8 +2314,6 @@ def _mxfp4_expert_layout(source, proj_type, hidden_dim, model_type, experts_modu
 
 
 def _mxfp4_layout_transpose(param, proj_type, hidden_dim, model_type, transposed, experts_module):
-    """transpose_b for a packed stack, or None: preprocess_weight on a meta stand-in must be the identity or a
-    transpose view, anything else is unsupported."""
     meta = torch.empty(tuple(param._original_shape), device = "meta")
     try:
         weight = preprocess_weight(meta, proj_type, hidden_dim, model_type, experts_module = experts_module)

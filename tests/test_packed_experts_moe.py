@@ -230,8 +230,6 @@ def test_layout_and_compute_dtype_trace_without_a_graph_break():
 
 
 def test_layout_trace_does_not_recompile_on_the_second_call():
-    """The traced layout must not create the module cache: the first compile would guard on its absence and every
-    compiled block would recompile once on its next call."""
     from torch._dynamo.testing import CompileCounter
 
     gate_up, down = _stacks("nvfp4", "cpu", 4, 64, 32, torch.bfloat16)
