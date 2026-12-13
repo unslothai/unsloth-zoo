@@ -452,7 +452,15 @@ def test_kto_precomputed_reference_encoder_decoder_falls_back(calculate_kl):
     assert getattr(trainer.compute_reference_log_probs, "_unsloth_cpu", False)
     shapes = [("prompt_input_ids", 5), ("prompt_attention_mask", 5), ("completion_labels", 3), ("completion_attention_mask", 3)]
     batch = {p + k: torch.ones(2, n, dtype = torch.long) for p in (("", "KL_") if calculate_kl else ("",)) for k, n in shapes}
-    out, ref = trainer.compute_reference_log_probs(batch), stock(batch)
+    try:
+        ref = stock(batch)
+    except KeyError as error:
+        # TRL < 1's reference pass has no encoder-decoder branch and reads completion_input_ids itself: handing the
+        # batch to TRL then means raising exactly what TRL raises.
+        with pytest.raises(KeyError, match = str(error.args[0])):
+            trainer.compute_reference_log_probs(batch)
+        return
+    out = trainer.compute_reference_log_probs(batch)
     _close(out[0], ref[0], 0, "completion_logps")
     if calculate_kl:
         _close(out[1], ref[1], 0, "KL_logps")
