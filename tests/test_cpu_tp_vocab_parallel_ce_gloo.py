@@ -6,7 +6,7 @@
 The chunked CE forward (cpu/ops.patch_chunked_causal_lm_loss) only read a plain head weight, so a head sharded by
 vocab rows took the stock forward: its instance forward all-gathered the whole-vocabulary float32 logits on every
 rank each step. The chunked forward now calls unsloth's vocab_parallel_cross_entropy (what the GPU forward calls)
-and only per-row statistics cross ranks. Loss and gradients equal one process with a replicated head; batches
+with recompute=False (each rank keeps its 1/tp logits for backward) and only per-row statistics cross ranks. Loss and gradients equal one process with a replicated head; batches
 with no supervised target keep the stock forward."""
 
 import importlib.util
@@ -112,9 +112,29 @@ def _free_port():
         return s.getsockname()[1]
 
 
+def _unsloth_keeps_local_logits():
+    """unsloth's vocab_parallel_cross_entropy takes recompute (else the CPU forward keeps the stock loss)."""
+    import ast
+
+    spec = importlib.util.find_spec("unsloth")
+    if spec is None or not spec.submodule_search_locations:
+        return None
+    path = os.path.join(list(spec.submodule_search_locations)[0], "models", "tp_native.py")
+    if not os.path.exists(path):
+        return None
+    tree = ast.parse(open(path, encoding = "utf-8").read())
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "vocab_parallel_cross_entropy":
+            return any(a.arg == "recompute" for a in node.args.args + node.args.kwonlyargs)
+    return False
+
+
 def test_cpu_sft_vocab_parallel_head_scores_shards_like_one_process(tmp_path):
-    if importlib.util.find_spec("unsloth") is None:
+    keeps = _unsloth_keeps_local_logits()
+    if keeps is None:
         pytest.skip("unsloth (tp_native) is not installed")
+    if not keeps:
+        pytest.skip("this unsloth's vocab_parallel_cross_entropy has no recompute option: the stock loss is kept")
     script = tmp_path / "worker.py"
     script.write_text(_WORKER)
     out = tmp_path / "result.json"
@@ -136,3 +156,36 @@ def test_cpu_sft_vocab_parallel_head_scores_shards_like_one_process(tmp_path):
             assert r["gather"] == 0 and r["ce"] == 1, (rank, key, r)
             assert r["loss"] == pytest.approx(r["ref"], rel = 1e-5), (rank, key, r)
         assert res["ignored"] == {"nan": True, "ce": 0}, (rank, res["ignored"])
+
+
+def test_vocab_parallel_ce_needs_the_no_recompute_option(monkeypatch):
+    """Replaying the projection is slower than the gathered stock loss on CPU: without recompute the stock stays."""
+    import types
+
+    from unsloth_zoo.cpu import ops
+
+    head = torch.nn.Linear(4, 8, bias = False)
+
+    def sharded_forward(self, x):
+        return x
+
+    stub = types.ModuleType("unsloth.models.tp_native")
+    stub._vocab_head_forward = sharded_forward
+    stub.vocab_parallel_active = lambda h: True
+    head._unsloth_vocab_parallel = True
+    head.forward = types.MethodType(sharded_forward, head)
+    monkeypatch.setitem(sys.modules, "unsloth.models.tp_native", stub)
+
+    def old(head, hidden_states, labels, n_items = None, logit_softcapping = 0, shift = True):
+        return None
+
+    def new(head, hidden_states, labels, n_items = None, logit_softcapping = 0, shift = True, recompute = True):
+        return recompute
+
+    stub.vocab_parallel_cross_entropy = old
+    assert ops._vocab_parallel_ce(head) is None
+    stub.vocab_parallel_cross_entropy = new
+    loss = ops._vocab_parallel_ce(head)
+    assert loss is not None and loss(head, None, None) is False
+    head.register_forward_hook(lambda *a: None)
+    assert ops._vocab_parallel_ce(head) is None

@@ -1778,7 +1778,14 @@ def _vocab_parallel_ce(head):
         getattr(head, name, None) for name in ("_forward_hooks", "_forward_pre_hooks", "_backward_hooks", "_backward_pre_hooks")
     ):
         return None  # a forward or hook layered over the sharded head acts on the module call
-    return tp_native.vocab_parallel_cross_entropy
+    loss = tp_native.vocab_parallel_cross_entropy
+    try:
+        keeps = "recompute" in inspect.signature(loss).parameters
+    except (TypeError, ValueError):
+        keeps = False
+    # Keep each rank's 1/tp logits for backward: replaying the projection costs a second matmul, slower than
+    # the gathered stock loss on CPU. Without that option the stock forward stays.
+    return functools.partial(loss, recompute = False) if keeps else None
 
 
 def chunked_ce_head_ready(model):
