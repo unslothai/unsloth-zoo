@@ -1,5 +1,6 @@
 # Unsloth Zoo - Utilities for Unsloth
 
+import itertools
 import random
 from collections import Counter
 from math import prod
@@ -1695,11 +1696,18 @@ def test_a_sized_budget_yields_while_its_trees_emit_slower_than_plain_steps():
             stats.tokens += accepted + 1
 
     poor = reply(0.45)   # the trained block's chain emits under two tokens
+    # A load whose first replies are hard has no tree rate, nor plain steps timed, yet still samples a tree.
+    assert [yields(poor) for _ in range(4)] == [True] * 3 + [False]
     controller.plain_cost[1] = _Ema(0.01, 2)
     rounds(poor, 1, 0.016, first_use = True)
     assert not budget._recent[0].count   # untimed widths are priced in prior units, not seconds
-    rounds(poor, 2, 0.016, count = 15)
-    assert yields(poor)   # fewer than sixteen timed trees: the chain decides
+    assert [yields(poor) for _ in range(4)] == [True] * 3 + [False]   # nor do untimed samples stretch the wait
+    rounds(poor, 1, 0.016, count = 1)
+    assert [yields(poor) for _ in range(7)] == [True] * 6 + [False]
+    rounds(poor, 0, 0.016, count = 1, first_use = True)
+    assert [yields(poor) for _ in range(7)] == [True] * 6 + [False]   # even once a tree is timed
+    rounds(poor, 2, 0.016, count = 14)
+    assert budget._rate() is None and not yields(poor)   # fewer than sixteen timed trees: the recent ones decide
     rounds(poor, 2, 0.016, count = 1)
     assert not yields(poor)   # 3 tokens in 1.6 plain steps
     rounds(poor, 0, 0.3, count = 2)
@@ -1744,9 +1752,47 @@ def test_a_sized_budget_yields_while_its_trees_emit_slower_than_plain_steps():
         assert not all([yields(poor) for _ in range(49)])
     assert budget._probe_after == 48   # at most
     budget.observe(3, [], 0.016)
+    engine._rows[0].sample.temperature, asked = 0.7, budget.yields
+    assert yields(poor) and budget.yields == asked   # a row that runs no tree asks no yield, so spends no sample
+    engine._rows[0].sample.temperature = 0
     for position in range(7):
         poor.draft[position].value = 0.6
     assert not yields(poor)   # a chain over two tokens keeps trees, whatever their rate
+
+
+def test_plain_steps_count_toward_a_yielded_sized_budgets_next_tree_sample(monkeypatch):
+    from unsloth_zoo.mlx.speculative import SpeculativeEngine
+    budget, asked, ran = SizedTreeBudget({3: 1.0, 8: 1.3}), [], [None]
+    stats = DraftController(max_depth = 7).new_reply()
+    for position in range(7):
+        stats.draft[position].value, stats.draft_seen[position] = 0.45, True   # a chain under two tokens
+    monkeypatch.setattr(DraftController, "plan", lambda self, states, prepared = None: RoundPlan("plain", 256))
+
+    def plain(length, states, waiting):
+        asked.append(length)
+        for _ in range(min(length, ran[0] or length)):   # the controller or `waiting` may end a window early
+            yield [[1]]
+
+    def step(tree, consumed = None):
+        row = SimpleNamespace(uid = 0, finished = False, draft_n = 0, draft_n_accepted = 0, scores = None, speculates = False)
+        state = RowState(stats)
+        engine = _bare_engine(SpeculativeEngine, controller = DraftController(max_depth = 7), _rows = [row],
+                              drafter = SimpleNamespace(tree_budget = budget), _plain = plain,
+                              _states = lambda snapshot = False, skip_copy = False: [state], _extend = lambda plan, states: plan,
+                              _direct_tree_plan = lambda states: (tree and budget.yields_to_controller(state, 7, 0.01), None)[1],
+                              _materialize_deferred = lambda: None)
+        return len(list(itertools.islice(engine.step(), consumed)))
+
+    budget.observe(8, [], 0.02)   # a timed tree, so later samples inform the yield
+    assert step(True) == 3 and asked == [3]   # one yield of three: the window ends where a tree is due
+    assert budget._yielded == 3 and not budget.yields_to_controller(RowState(stats), 7, 0.01)
+    budget.observe(3, [], 0.016)   # a sample that stays poor doubles the wait, still counted in plain steps
+    ran[0] = 2
+    assert step(True) == 2 and asked[-1] == 6 and budget._yielded == 2   # a window ended early credits what it ran
+    ran[0] = None
+    # A window no yield planned (a batch, or rounds the drafter cannot serve) is neither cut nor counted.
+    assert step(False) == 256 and asked[-1] == 256 and budget._yielded == 2
+    assert step(True, consumed = 3) == 3 and asked[-1] == 4 and budget._yielded == 5   # a consumer stopping at EOS keeps what decoded
 
 
 def test_a_controller_capped_below_the_drafters_trained_depth_keeps_its_chain():
