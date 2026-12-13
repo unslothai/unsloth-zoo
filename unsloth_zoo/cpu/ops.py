@@ -1522,7 +1522,8 @@ def patch_cpu_router_aux_ga(model):
     forwards whose source adds exactly that term (zoo's own rewriter recognises it). Returns True when installed."""
     if os.environ.get("UNSLOTH_CPU_ROUTER_AUX_GA", "1") == "0":
         return False
-    target = next((m for m in model.modules() if "router_aux_loss_coef" in vars(m)), None)
+    # JetMoE calls the same load-balancing coefficient aux_loss_coef.
+    target = next((m for m in model.modules() if "router_aux_loss_coef" in vars(m) or "aux_loss_coef" in vars(m)), None)
     if target is None or vars(target).get("_unsloth_cpu_router_aux_ga", False):
         return False
     # Only for a model with a router: the fused_losses package imports temporary_patches, which a dense CPU load
@@ -1541,7 +1542,7 @@ def patch_cpu_router_aux_ga(model):
         labels = kwargs.get("labels")
         n_items = kwargs.get("num_items_in_batch")
         aux = getattr(out, "aux_loss", None)
-        coef = getattr(self, "router_aux_loss_coef", None)
+        coef = getattr(self, "router_aux_loss_coef", getattr(self, "aux_loss_coef", None))
         if getattr(out, "loss", None) is None or aux is None or labels is None or n_items is None or not coef:
             return out
         weighted = unsloth_ga_scale_aux_loss(aux, labels, kwargs.get("attention_mask"), kwargs, n_items, model = self)
