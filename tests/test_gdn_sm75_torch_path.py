@@ -145,7 +145,7 @@ def test_compiles_fullgraph_one_graph_for_every_length():
         torch.testing.assert_close(o, o_eager, atol = 1e-6, rtol = 1e-5)
         o.sum().backward()
     assert sum(counters["graph_break"].values()) == 0
-    assert counters["stats"]["unique_graphs"] <= 2
+    assert counters["stats"]["unique_graphs"] == 1
 
 
 def test_packed_rows_compile_fullgraph_across_document_counts():
@@ -163,13 +163,16 @@ def test_packed_rows_compile_fullgraph_across_document_counts():
         torch.testing.assert_close(o, o_eager, atol = 1e-6, rtol = 1e-5)
         o.sum().backward()
     assert sum(counters["graph_break"].values()) == 0
-    assert counters["stats"]["unique_graphs"] <= 2
+    assert counters["stats"]["unique_graphs"] == 1
 
 
 @pytest.mark.parametrize("packed", [False, True])
 def test_inductor_backward_column_slices_across_lengths(packed):
-    """q / k / v as column slices of one fused activation: one dynamic Inductor graph serves every length."""
+    """q / k / v as column slices of one fused activation: one dynamic Inductor graph serves every length, aligned to
+    the chunk or not (a recompile doubles the cold Inductor compile)."""
+    from torch._dynamo.utils import counters
     torch._dynamo.reset()
+    counters.clear()
     H, K, V = 2, 16, 16
     D = 2 * H * K + H * V
 
@@ -181,7 +184,7 @@ def test_inductor_backward_column_slices_across_lengths(packed):
 
     cf = torch.compile(f, backend = "inductor", dynamic = True)
     gen = torch.Generator().manual_seed(0)
-    for T in (128, 192):
+    for T in (128, 200):
         ins = (
             torch.randn(1, T, D, generator = gen).half(),
             -torch.rand(1, T, H, generator = gen),
@@ -197,6 +200,7 @@ def test_inductor_backward_column_slices_across_lengths(packed):
         torch.testing.assert_close(o.float(), o_ref.float(), atol = 2e-3, rtol = 2e-3)
         for x, y in zip(grads, refs):
             torch.testing.assert_close(x.float(), y.float(), atol = 2e-3, rtol = 2e-3)
+    assert counters["stats"]["unique_graphs"] == 1
 
 
 def _fake_fla(monkeypatch):
