@@ -1992,6 +1992,20 @@ def patch_chunked_causal_lm_loss(model):
             )
             hidden = outputs.last_hidden_state if hasattr(outputs, "last_hidden_state") else outputs[0]
             batch_size, length = logps_targets.shape
+            rollout = vars(self).get("_unsloth_cpu_logps_rollout", None)
+            if rollout is not None:
+                # GRPO: the last `length` input tokens, each scored by the position before it, at TRL's temperature.
+                temperature, entropy = rollout
+                hidden = hidden[:, -length - 1:-1].to(head_weight.dtype)
+                log_probs, ent, _, _, _ = cpu_chunked_log_probs(
+                    hidden.reshape(batch_size * length, hidden.shape[-1]), head_weight, None, logps_targets.reshape(-1),
+                    temperature, None, final_logit_softcapping = softcap, logit_scale = logit_scale,
+                    outputs = ("entropy",) if entropy else (),
+                )
+                result = {"log_probs": log_probs.view(batch_size, length)}
+                if ent is not None:
+                    result["entropy"] = ent.detach().view(batch_size, length)
+                return result
             # targets[:, t] is scored by position t: L - 1 targets (ORPO) drop the last position, L (DPO / KTO) keep it.
             hidden = hidden[:, :length].to(head_weight.dtype)
             wanted = ("mean_logits", "log_sum_sq_probs") if vars(self).get("_unsloth_cpu_logps_sq", False) else ("mean_logits",)

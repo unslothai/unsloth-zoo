@@ -1388,11 +1388,83 @@ _CHUNKED_PREFERENCE_FORWARDS = {
 }
 
 
+_GRPO_SCORER_ARGS = ("model", "input_ids", "attention_mask", "logits_to_keep", "batch_size", "compute_entropy")
+
+
+def _grpo_chunked_scorer(trainer, original, arity):
+    """TRL's dense GRPO _get_per_token_logps_and_entropies (0.2x to 1.15, before its fused LM head) without the
+    [B, T, V] logits: the completion log-probs (and detached entropies) at TRL's temperature from the last hidden
+    state in row chunks. A trainable or non-fp32 lm_head, CPU autocast, vision / extra inputs, a differentiable
+    entropy bonus or the MoE aux loss keep TRL's own scorer."""
+    from .ops import _plain_head_weight
+
+    @functools.wraps(original)
+    def score(model, input_ids, attention_mask, logits_to_keep, batch_size = None, compute_entropy = False, *args, **kwargs):
+        target = _chunked_head_target(trainer, model)
+        head = _plain_head_weight(target.get_output_embeddings()) if target is not None else None
+        temperature = getattr(trainer, "temperature", None)
+        # fp32 head, autocast off: the gradient pass's per-chunk fp32 softmax costs more than TRL's bf16 logits there.
+        if (head is None or head.requires_grad or head.dtype != torch.float32 or torch.is_autocast_enabled("cpu") or args or any(v is not None and v is not False for v in kwargs.values())
+                or not isinstance(logits_to_keep, int) or not 0 < logits_to_keep < input_ids.shape[1]
+                or not isinstance(temperature, (int, float)) or temperature <= 0
+                or (compute_entropy and getattr(trainer, "_entropy_bonus_enabled", False))):
+            return original(model, input_ids, attention_mask, logits_to_keep, batch_size, compute_entropy, *args, **kwargs)
+        size = batch_size or input_ids.shape[0]
+        all_logps, all_entropies = [], []
+        target._unsloth_cpu_logps_rollout = (float(temperature), bool(compute_entropy))
+        try:
+            for start in range(0, input_ids.shape[0], size):
+                ids = input_ids[start:start + size]
+                outputs = _chunked_token_logps(target, model, ids, attention_mask[start:start + size], ids[:, -logits_to_keep:])
+                if outputs is None:
+                    break
+                all_logps.append(outputs["log_probs"])
+                if compute_entropy:
+                    all_entropies.append(outputs["entropy"])
+        finally:
+            target.__dict__.pop("_unsloth_cpu_logps_rollout", None)
+        if outputs is None:  # a wrapper replaced the patched forward
+            return original(model, input_ids, attention_mask, logits_to_keep, batch_size, compute_entropy, *args, **kwargs)
+        result = (torch.cat(all_logps, dim = 0), torch.cat(all_entropies, dim = 0) if compute_entropy else None)
+        return result + (None,) * (arity - 2)
+
+    score._unsloth_cpu = True
+    return score
+
+
+def _install_grpo_chunked_scorer(trainer):
+    """Stock TRL GRPOTrainer whose scorer still builds the full logits and log-softmaxes them (TRL <= 1.15)."""
+    import inspect
+    name = "_get_per_token_logps_and_entropies"
+    method = getattr(type(trainer), name, None)
+    if method is None or (getattr(method, "__module__", "") or "") != "trl.trainer.grpo_trainer" or name in vars(trainer):
+        return False
+    try:
+        func = inspect.unwrap(method)
+        params = tuple(inspect.signature(func).parameters)[1:]
+        source = inspect.getsource(func)
+    except (TypeError, ValueError, OSError):
+        return False
+    if params[:len(_GRPO_SCORER_ARGS)] != _GRPO_SCORER_ARGS or "selective_log_softmax" not in func.__code__.co_names \
+            or "fused_lm_head" in source:
+        return False
+    if "return logps, entropies, aux_loss" in source:
+        arity = 3
+    elif "return logps, entropies\n" in source:
+        arity = 2
+    else:
+        return False
+    setattr(trainer, name, _grpo_chunked_scorer(trainer, getattr(trainer, name), arity))
+    return True
+
+
 def _install_chunked_preference_forward(trainer):
     """TRL's own ORPO / CPO trainers and TRL 0.2x DPO / KTO (1.x's fused LM head is already chunked), not a
     subclass overriding the replaced method or what it relies on / feeds."""
     if os.environ.get("UNSLOTH_CPU_CHUNKED_PREFERENCE", "1").strip().lower() in ("0", "false", "no", "off"):
         return False
+    if _install_grpo_chunked_scorer(trainer):
+        return True
     module = getattr(getattr(type(trainer), "get_batch_loss_metrics", None), "__module__", "") or ""
     if not module.startswith("trl."):
         return False
