@@ -15708,6 +15708,11 @@ def _draft_attention_on():
                                    attention.invariant_attention_available)
 
 
+def _draft_causal_attention_on():
+    return nax.kernel_probe_passed(attention.DRAFT_CAUSAL_PROBE_KEY, attention.__name__, "probe_draft_causal_attention",
+                                   attention.invariant_attention_available)
+
+
 @functools.cache
 def _predraft_class(base):
     def __call__(self, x, x_ctx, rope, cache, projected_context = None):
@@ -15746,7 +15751,13 @@ def _predraft_class(base):
         keys = mx.concatenate([prop_keys, ctx_keys], axis = 2)
         values = mx.concatenate([prop_values, ctx_values], axis = 2)
         mask = mx.concatenate([mx.ones((L,), mx.bool_), cache.valid])
-        if self.is_causal:
+        if (self.is_causal and held and _draft_causal_attention_on()
+                and attention.draft_attention_supported(queries, old_keys, old_values, keys, values)):
+            o = attention.draft_causal_attention(
+                queries, old_keys, old_values, getattr(cache.cache, "_idx", held), cache.cache.offset - held, keys, values, mask,
+                mx.concatenate([cache.position + mx.arange(L), cache.cache.offset + mx.arange(S)]), cache.position,
+                self.sliding_window if self.is_sliding else 1 << 30, self.attention_sink_bias, self.scale)
+        elif self.is_causal:
             # By position, as the native mask reads a cache in temporal order: each query sees the window up to itself.
             at = mx.concatenate([cache.position + mx.arange(L), cache.cache.offset + mx.arange(S)])
             if held:
@@ -15795,7 +15806,9 @@ def predraft_attention(model) -> int:
     for attention in attentions:
         attention.__class__ = _predraft_class(module.DFlashAttention)
         attention.__dict__["_unsloth_lane_bindings"] = bindings
-    _draft_attention_on()   # its probe at load, not in a reply's first round
+    # The layers' kernel probe at load, not in a reply's first round.
+    any(a.is_causal for a in attentions) and _draft_causal_attention_on()
+    all(a.is_causal for a in attentions) or _draft_attention_on()
     # Past a sliding layer's window, the native call would trim the rows the predraft masks.
     return min([a.sliding_window - 1 for a in attentions if a.is_sliding] or [1 << 30])
 

@@ -1385,7 +1385,7 @@ def _draft_depths(rows):
 
 
 def draft_attention_supported(queries, keys, values, block_keys, block_values):
-    return (invariant_attention_supported(queries, keys, values) and keys.shape[0] == 1
+    return (invariant_attention_supported(queries, keys, values) and keys.shape[0] == 1 and mx.default_device() == mx.gpu
             and block_keys.shape[1:2] == keys.shape[1:2] and block_keys.shape[3] == keys.shape[3]
             and block_keys.dtype == block_values.dtype == keys.dtype and block_keys.shape == block_values.shape)
 
@@ -1431,6 +1431,87 @@ def probe_draft_attention():
                                                         scale = D ** -0.5, mask = mask[None, None, None], sinks = sinks)
             error = mx.abs((got - want).astype(mx.float32)).max().item()
             assert error <= 0.02 * mx.abs(want.astype(mx.float32)).max().item(), (n, error)
+
+
+# A causal drafter layer's rows: held ring slot c lies (c - written) mod N past the oldest held position, visible to a
+# row from `lo` on (its sliding window); the block's own keys by position, as in stock's positional mask.
+_DRAFT_CAUSAL_SOURCE = _INVARIANT_SOURCE.replace(
+    "x[j] = j * 32 + lane < visible ?",
+    "x[j] = j * 32 + lane < visible && (k0 + j * 32 + lane + N - written) % N >= lo[f % L] ?")
+_DRAFT_CAUSAL_TAIL = _DRAFT_TAIL.replace(
+    "if (!valid[i]) continue;", "if (!valid[i] || qpos[r] < kpos[i] || qpos[r] - kpos[i] >= W) continue;")
+assert _DRAFT_CAUSAL_SOURCE != _INVARIANT_SOURCE and _DRAFT_CAUSAL_TAIL != _DRAFT_TAIL
+DRAFT_CAUSAL_PROBE_KEY = "draft_causal_attention:" + hashlib.sha256(
+    (_DRAFT_CAUSAL_SOURCE + _DRAFT_CAUSAL_TAIL + _DRAFT_HEADER + _INVARIANT_REDUCE + str(INVARIANT_KEYS)).encode()).hexdigest()[:12]
+
+
+@functools.cache
+def _draft_causal_kernels():
+    from .nax import _QMM_HEADER
+    return (mx.fast.metal_kernel(name = "unsloth_draft_causal_attention", input_names = ["q", "k", "v", "scale", "depth", "lo", "written"],
+                                 output_names = ["partials", "stats"], header = _QMM_HEADER + _DRAFT_HEADER,
+                                 source = _DRAFT_CAUSAL_SOURCE, ensure_row_contiguous = False),
+            mx.fast.metal_kernel(name = "unsloth_draft_causal_attention_tail",
+                                 input_names = ["q", "k", "v", "scale", "sinks", "valid", "qpos", "kpos"],
+                                 output_names = ["tail", "tail_stats"], source = _DRAFT_CAUSAL_TAIL, ensure_row_contiguous = False),
+            _draft_kernels()[2])
+
+
+def draft_causal_attention(queries, keys, values, written, oldest, block_keys, block_values, valid, block_positions, position,
+                           window, sinks, scale):
+    """Causal attention of `[1, H, L, D]` queries at positions `position + i` (`position` an int or device scalar) over a
+    held ring read in place, slot c at position `oldest + (c - written) mod N`, and a block's own keys at
+    `block_positions`, those not `valid` left out; a key counts when it is behind its query by less than `window`.
+    Close to stock's, not its bits."""
+    B, H, L, D = queries.shape
+    kv_heads, N = keys.shape[1], keys.shape[2]
+    G, frag = H // kv_heads, _invariant_frag()
+    rows, splits = L * G, -(-N // INVARIANT_KEYS)
+    first, tail, second = _draft_causal_kernels()
+    depth = _draft_depths(L)
+    queries = mx.contiguous(queries)
+    qpos = (position + mx.arange(L)).astype(mx.int32)
+    partials, stats = first(
+        inputs = [queries, keys, values, scale, depth, qpos - (window - 1 + oldest), written],
+        template = [("T", queries.dtype), ("D", D), ("G", G), ("FM", frag), ("S", INVARIANT_KEYS)],
+        grid = (INVARIANT_KEYS * kv_heads, B, splits * -(-rows // frag)), threadgroup = (INVARIANT_KEYS, 1, 1),
+        output_shapes = [(B * kv_heads * rows * splits * D,), (B * kv_heads * rows * splits * 2,)],
+        output_dtypes = [mx.float32, mx.float32])
+    tails, tail_stats = tail(
+        inputs = [queries, block_keys, block_values, scale, _INVARIANT_NO_PATH if sinks is None else sinks.astype(mx.float32), valid,
+                  qpos, block_positions.astype(mx.int32)],
+        template = [("T", queries.dtype), ("D", D), ("G", G), ("SINK", sinks is not None), ("W", window)],
+        grid = (32 * H, L, B), threadgroup = (32, 1, 1),
+        output_shapes = [(B * H * L * D,), (B * H * L * 2,)], output_dtypes = [mx.float32, mx.float32])
+    return second(inputs = [partials, stats, tails, tail_stats, depth, L, N], template = [("T", queries.dtype), ("D", D), ("S", INVARIANT_KEYS)],
+                  grid = (D, B * kv_heads * rows, 1), threadgroup = (D, 1, 1),
+                  output_shapes = [queries.shape], output_dtypes = [queries.dtype])[0]
+
+
+def probe_draft_causal_attention():
+    """Within 2% of stock's positionally masked attention's largest output, over wrapped rings whose window drops their
+    oldest keys row by row, on both sides of a key split and past a whole split."""
+    H, KV, D, L, W = 16, 2, 128, 8, 600
+    for dtype in (mx.bfloat16, mx.float16):
+        k, v = (mx.random.normal((1, KV, W - 1, D), key = mx.random.key(i)).astype(dtype) for i in (1, 2))
+        block_k, block_v = (mx.random.normal((1, KV, L + 3, D), key = mx.random.key(i)).astype(dtype) for i in (3, 4))
+        q = mx.random.normal((1, H, L, D), key = mx.random.key(5)).astype(dtype)
+        valid = mx.concatenate([mx.ones((L,), mx.bool_), mx.array([True, False, True])])
+        sinks = mx.random.normal((H,), key = mx.random.key(6)).astype(dtype)
+        for n, written, sink, ahead in ((1, 1, None, 3), (255, 100, sinks, 3), (257, 257, None, 3), (W - 1, 0, sinks, 3),
+                                        (W - 1, 300, None, 3), (W - 1, 0, None, 300)):
+            offset = 5000
+            position = offset + ahead
+            slots = mx.arange(n)
+            at = mx.concatenate([offset - n + (slots + n - written) % n, position + mx.arange(L), offset + mx.arange(3)])
+            got = draft_causal_attention(q, k[:, :, :n], v[:, :, :n], written, offset - n, block_k, block_v, valid,
+                                         at[n:], mx.array(position, mx.int32), W, sink, D ** -0.5)
+            behind = position + mx.arange(L)[:, None] - at[None]
+            mask = (behind >= 0) & (behind < W) & mx.concatenate([mx.ones((n,), mx.bool_), valid])[None]
+            want = mx.fast.scaled_dot_product_attention(q, mx.concatenate([k[:, :, :n], block_k], axis = 2), mx.concatenate([v[:, :, :n], block_v], axis = 2),
+                                                        scale = D ** -0.5, mask = mask[None, None], sinks = sink)
+            error = mx.abs((got - want).astype(mx.float32)).max().item()
+            assert error <= 0.02 * mx.abs(want.astype(mx.float32)).max().item(), (n, written, error)
 
 
 def probe_invariant_half_attention():
