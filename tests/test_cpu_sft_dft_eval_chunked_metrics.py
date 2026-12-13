@@ -193,7 +193,8 @@ def test_chunked_sft_scoring_matches_the_dense_trl_path(tmp_path):
                           cwd = str(tmp_path))
     assert done.returncode == 0, (done.stdout[-3000:], done.stderr[-5000:])
     if "SKIP" in done.stdout and "CASE_OK" not in done.stdout:
-        pytest.skip(done.stdout.strip().splitlines()[-1])
+        # TRL >= 1.15 scores through the fused head (no dense path to replace), or the tiny model is not cached.
+        pytest.skip(reason = "legacy TRL SFT path not under test: " + done.stdout.strip().splitlines()[-1])
     assert done.stdout.count("CASE_OK") + done.stdout.count("CASE_SKIP") == 6, done.stdout[-3000:]
     # TRL 0.21 - 0.23 have no DFT; loss-only evaluation is checked on every TRL < 1.15.
     for case in ("nll-False", "nll_train", "evaluate"):
