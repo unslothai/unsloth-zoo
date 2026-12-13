@@ -1671,8 +1671,7 @@ class FastCPUModel:
             target_modules = _with_fused_projections(list(target_modules), leaf_names)
         attention = kwargs.get("finetune_attention_modules", True)
         mlp = kwargs.get("finetune_mlp_modules", True)
-        # As on GPU (FastModel.get_peft_model), finetune_attention_modules / finetune_mlp_modules = False scope the
-        # default or explicit projection leaves; without this the disabled family is still trained.
+        # Match GPU FastModel.get_peft_model: skipping this would still train the disabled family.
         if (
             not remapped_targets and (not attention or not mlp)
             and isinstance(target_modules, list) and all("." not in name for name in target_modules)
@@ -1688,7 +1687,7 @@ class FastCPUModel:
                 finetune_mlp_modules = mlp,
                 target_modules = target_modules,
             )
-            # PEFT skips the layer filter for exact module paths, so apply layers_to_transform to the leaves here.
+            # PEFT skips the layer filter for exact module paths, so layers_to_transform is applied here.
             scope = LoraConfig(target_modules = target_modules, layers_to_transform = layers_to_transform,
                                layers_pattern = layers_pattern)
             target_modules = [

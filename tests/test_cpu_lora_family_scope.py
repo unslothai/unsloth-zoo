@@ -15,8 +15,6 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
-"""CPU get_peft_model: finetune_attention_modules / finetune_mlp_modules = False keep that family frozen (as on GPU)."""
-
 import pytest
 
 ALL = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
