@@ -2454,13 +2454,16 @@ def _merged_copy(model, save_method):
     has_tables = any(_scaled_fp8_table(m) is not None for m in model.modules())
     if not hasattr(model, "merge_and_unload"):
         # Full finetuning: nothing to merge, but merged_16bit still means 16-bit weights on disk.
-        if (save_method == "merged_16bit" and getattr(model, "dtype", None) == torch.float32) or has_tables:
+        widen = save_method == "merged_float32" and getattr(model, "dtype", None) != torch.float32
+        if (save_method == "merged_16bit" and getattr(model, "dtype", None) == torch.float32) or has_tables or widen:
             import copy
             model = copy.deepcopy(model)
             # Before .to(): it would cast the fp8 codes without their scale.
             _dequantize_fp8_tables(model)
             if save_method == "merged_16bit" and model.dtype == torch.float32:
                 model = model.to(_merged_16bit_dtype(model))
+            elif save_method == "merged_float32":
+                model = model.to(torch.float32)
         return model, False
     if getattr(getattr(model, "config", None), "quantization_config", None) is not None or any(
         type(m).__name__ == "Linear4bit" for m in model.modules()
@@ -2480,6 +2483,8 @@ def _merged_copy(model, save_method):
     merged = merged.merge_and_unload()
     if save_method == "merged_16bit" and merged.dtype == torch.float32:
         merged = merged.to(target)
+    elif save_method == "merged_float32":
+        merged = merged.to(torch.float32)
     return merged, False
 
 
@@ -2741,6 +2746,8 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
     bf16_stored = {name.replace(".base_layer", "") for name, module in hf.named_modules() if isinstance(module, Bf16StoredLinear)}
     model_dtype = _model_dtype(hf)
     target = _merged_16bit_dtype(hf) if save_method == "merged_16bit" and model_dtype == torch.float32 else None
+    if save_method == "merged_float32":
+        target = torch.float32
     # bf16-stored frozen weights are upcast to fp32 first, as the copying path does (unrounded merge / GGUF staging).
     shared = {}
     for name, module in hf.named_parameters(remove_duplicate = False):
@@ -2849,9 +2856,23 @@ def _check_save_method(save_method):
         raise NotImplementedError(f"Unsloth (CPU): save_method = {save_method!r} is not supported on CPU.")
 
 
+def _requests_float32(dtype):
+    if isinstance(dtype, str):
+        return dtype.strip().lower().removeprefix("torch.") in ("float32", "fp32", "f32")
+    return dtype is torch.float32
+
+
+def _merged_save_method(save_method, kwargs):
+    """As on GPU: merged_16bit with dtype = torch.float32 (or "float32") writes float32 weights, the merged LoRA
+    delta unrounded; any other dtype keeps the 16-bit export."""
+    dtype = kwargs.pop("dtype", None)
+    return "merged_float32" if save_method == "merged_16bit" and _requests_float32(dtype) else save_method
+
+
 def save_pretrained_merged(self, save_directory, tokenizer = None, save_method = "merged_16bit", **kwargs):
-    """CPU save_pretrained_merged: "lora" (adapters) or "merged_16bit"."""
+    """CPU save_pretrained_merged: "lora" (adapters) or "merged_16bit" (float32 with dtype = torch.float32)."""
     _check_save_method(save_method)
+    save_method = _merged_save_method(save_method, kwargs)
     for key in ("maximum_memory_usage", "temporary_location", "max_shard_size_gb"):
         kwargs.pop(key, None)
     if save_method == "lora":
@@ -2885,6 +2906,7 @@ def _refuse_public_repo_for_private_push(repo_id, token, private):
 
 def push_to_hub_merged(self, repo_id, tokenizer = None, save_method = "merged_16bit", token = None, private = None, **kwargs):
     _check_save_method(save_method)
+    save_method = _merged_save_method(save_method, kwargs)
     _refuse_public_repo_for_private_push(repo_id, token, private)
     model, _ = _merged_copy(self, save_method)
     # Branch / PR / message options shared by model and tokenizer push_to_hub on transformers 4.57 and 5.x.
