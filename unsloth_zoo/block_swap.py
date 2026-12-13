@@ -1256,9 +1256,7 @@ class _Block:
         d = next(iter(self.sizes))
         c = self.codec.get(d)
         n = self.stored_bytes()
-        # Staged through a few small buffers (reads in flight overlap copies), not one buffer of the whole layer.
-        # Copies run in the caller's mode, like pack(): the arena is an inference tensor when installed under
-        # inference_mode.
+        # Copies run in the caller's mode: the arena is an inference tensor when installed under inference_mode.
         with torch.no_grad():
             mod.read_into(self.disk_store, self.disk["base"], n, region)
         self.host_buf = {d: region[:n]}

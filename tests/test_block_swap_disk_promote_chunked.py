@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""read_into, used when a disk layer is promoted into host RAM or card memory: bounded aligned reads, same bytes."""
-
 import threading
 
 import pytest
@@ -25,8 +23,6 @@ from unsloth_zoo import block_swap_disk as disk
 
 
 class _Store:
-    """Spill-file stand-in: aligned windows only, records every read."""
-
     def __init__(self, data, fail_at = None):
         self.data, self.reads, self.fail_at = data, [], fail_at
         self.lock = threading.Lock()
@@ -57,7 +53,6 @@ def test_read_into_bounded_and_bitwise(monkeypatch, offset, nbytes):
     disk.read_into(store, offset, nbytes, dst)
     assert torch.equal(dst[:nbytes], data[offset:offset + nbytes])
     assert torch.all(dst[nbytes:] == 7)
-    # Every staged window is at most one chunk, not the whole region.
     assert max(n for _, n in store.reads) <= 1 << 20
     # Windows (read concurrently) cover the region once, without rereading it.
     reads = sorted(store.reads)
@@ -76,7 +71,6 @@ def test_read_into_failed_read_raises(monkeypatch):
 
 
 def test_read_into_inference_mode_destination(monkeypatch):
-    # An arena installed under inference_mode is an inference tensor: the copies run in the caller's mode.
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_CHUNK_MB", "1")
     data = _data(3 << 20)
     with torch.inference_mode():

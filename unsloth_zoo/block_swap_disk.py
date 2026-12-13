@@ -1249,9 +1249,7 @@ def read_bytes(store, offset, nbytes):
 
 
 def read_into(store, offset, nbytes, dst):
-    """Copy `nbytes` at any file `offset` into uint8 `dst` (host or card) through a few small staging buffers rather
-    than one buffer of the whole region: UNSLOTH_OFFLOAD_DISK_QD reads of a quarter disk chunk each stay in flight
-    while finished pieces are copied out, so host memory stays bounded and reads keep the drive busy."""
+    """Copy `nbytes` at file `offset` into uint8 `dst` via a few small staging buffers, not one for the whole region."""
     if nbytes <= 0:
         return
     depth = _qd()
