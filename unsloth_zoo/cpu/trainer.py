@@ -1705,6 +1705,34 @@ def _cpu_sft_token_metrics(trainer, model, inputs, num_items, target_entropy = F
     return loss
 
 
+def _cp_eval_sft_metrics(trainer, model, inputs, num_items, group):
+    """TRL < 1.3's compute_loss for context parallel evaluation. Its entropy is a per-rank mean, so a
+    shard holding only padding gives 0 / 0 and uneven shards are mis-weighted: reduce the sums over the CP group."""
+    from transformers import Trainer
+    from trl.trainer.sft_trainer import entropy_from_logits
+
+    inputs["use_cache"] = False
+    mask, shifted = inputs["attention_mask"], inputs["shift_labels"]
+    loss, outputs = Trainer.compute_loss(trainer, model, inputs, return_outputs = True, num_items_in_batch = num_items)
+    logits = outputs.logits
+    valid = shifted != -100
+    entropy = entropy_from_logits(logits)
+    totals = torch.stack((
+        (entropy * mask).sum().double(), mask.sum().double(),
+        ((logits.argmax(-1) == shifted) & valid).sum().double(), valid.sum().double(),
+    ))
+    torch.distributed.all_reduce(totals, group = group)
+    entropy_sum, attended, correct, total = totals
+    # Every rank of a CP group now holds its batch's values; a mean / sum over all ranks keeps TRL's DP weighting.
+    gather = trainer.accelerator.gather_for_metrics
+    metrics = trainer._metrics["eval"]
+    metrics["entropy"].append(gather((entropy_sum / attended).float()).mean().item())
+    _count_sft_tokens(trainer, model, inputs)
+    correct, total = gather(correct).sum(), gather(total).sum()
+    metrics["mean_token_accuracy"].append((correct / total).item() if total > 0 else 0.0)
+    return loss
+
+
 def _patch_sft_compute_loss(sft_trainer_cls):
     """Chunked CE returns no logits; TRL's entropy / token-accuracy metrics need them. Skip just those."""
     original = sft_trainer_cls.compute_loss
@@ -1723,6 +1751,14 @@ def _patch_sft_compute_loss(sft_trainer_cls):
         # return_outputs: only our own prediction_step, not a subclass compute_loss reading outputs.logits.
         if legacy and not kwargs and (not return_outputs or (getattr(self, "_cpu_loss_only", False)
                                                              and getattr(type(self).compute_loss, "_unsloth_cpu", False))):
+            manager = getattr(self, "_context_parallel_manager", None)
+            if (manager is not None and not target_entropy and not return_outputs and not model.training
+                    and not torch.is_grad_enabled() and getattr(manager, "mesh", None) is not None
+                    and isinstance(inputs.get("attention_mask"), torch.Tensor) and isinstance(inputs.get("shift_labels"), torch.Tensor)
+                    and inputs["attention_mask"].shape == inputs["shift_labels"].shape
+                    and not getattr(self, "num_virtual_tokens", 0) and not getattr(self, "aux_loss_enabled", False)
+                    and not getattr(self.args, "use_liger_kernel", False)):
+                return _cp_eval_sft_metrics(self, model, inputs, num_items_in_batch, manager.mesh.get_group())
             if not torch.is_grad_enabled() or str(_name(getattr(self.args, "loss_type", None) or "nll")) == "dft":
                 loss = _cpu_sft_token_metrics(self, model, inputs, num_items_in_batch, target_entropy)
                 if loss is not None:
