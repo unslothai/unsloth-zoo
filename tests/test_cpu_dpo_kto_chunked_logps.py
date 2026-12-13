@@ -394,6 +394,7 @@ def test_score_mask_under_fullgraph_compile():
 @pytest.mark.parametrize("lora", [True, False], ids = ["lora", "full"])
 def test_kto_precomputed_reference_is_chunked(tmp_path, monkeypatch, lora, calculate_kl):
     from unsloth_zoo.cpu import ops
+    _kto_reference_cls()
     config = dict(precompute_ref_log_probs = True)
     if not calculate_kl:
         config["loss_type"] = "apo_zero_unpaired"
@@ -423,3 +424,37 @@ def test_kto_precomputed_reference_is_chunked(tmp_path, monkeypatch, lora, calcu
         assert out_c[1] is None and out_s[1] is None
     trainer.args.max_steps = 1
     trainer.train()
+
+
+def _kto_reference_cls():
+    _, trainer_cls, _ = _trl_cls("KTO")
+    if getattr(trainer_cls, "compute_reference_log_probs", None) is None \
+            or getattr(trainer_cls, "get_batch_loss_metrics", None) is None:
+        pytest.skip("this TRL's KTOTrainer has no compute_reference_log_probs / get_batch_loss_metrics layout")
+    return trainer_cls
+
+
+@pytest.mark.parametrize("calculate_kl", [True, False], ids = ["kl", "no_kl"])
+def test_kto_precomputed_reference_encoder_decoder_falls_back(calculate_kl):
+    """Encoder-decoder batches have no completion_input_ids: the installed wrapper must hand them to TRL."""
+    from transformers import T5Config, T5ForConditionalGeneration
+    from unsloth_zoo.cpu.trainer import _install_chunked_preference_forward
+    trainer_cls = _kto_reference_cls()
+    torch.manual_seed(0)
+    trainer = object.__new__(trainer_cls)
+    trainer.is_encoder_decoder = True
+    trainer.label_pad_token_id = -100
+    trainer.calculate_KL = calculate_kl
+    trainer.model = trainer.ref_model = T5ForConditionalGeneration(T5Config(
+        vocab_size = 32, d_model = 16, d_kv = 8, d_ff = 32, num_layers = 1, num_heads = 2, decoder_start_token_id = 0)).eval()
+    stock = trainer.compute_reference_log_probs
+    _install_chunked_preference_forward(trainer)
+    assert getattr(trainer.compute_reference_log_probs, "_unsloth_cpu", False)
+    shapes = [("prompt_input_ids", 5), ("prompt_attention_mask", 5), ("completion_labels", 3), ("completion_attention_mask", 3)]
+    batch = {p + k: torch.ones(2, n, dtype = torch.long) for p in (("", "KL_") if calculate_kl else ("",)) for k, n in shapes}
+    out, ref = trainer.compute_reference_log_probs(batch), stock(batch)
+    _close(out[0], ref[0], 0, "completion_logps")
+    if calculate_kl:
+        _close(out[1], ref[1], 0, "KL_logps")
+    else:
+        assert out[1] is None and ref[1] is None

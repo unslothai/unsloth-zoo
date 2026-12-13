@@ -1393,7 +1393,11 @@ def _install_kto_chunked_reference(trainer, scores):
         model = trainer.model if ref_model is None else ref_model
         prefixes = ("", "KL_") if trainer.calculate_KL else ("",)
         out = []
-        if all(padded_batch[p + "completion_input_ids"].shape == padded_batch[p + "completion_labels"].shape for p in prefixes):
+        # Encoder-decoder batches carry no completion_input_ids: TRL's method.
+        if not getattr(trainer, "is_encoder_decoder", False) and all(
+                p + "completion_input_ids" in padded_batch and
+                padded_batch[p + "completion_input_ids"].shape == padded_batch[p + "completion_labels"].shape
+                for p in prefixes):
             with torch.no_grad(), (trainer.null_ref_context() if ref_model is None else nullcontext()):
                 target = _chunked_head_target(trainer, model)
                 for p in prefixes if target is not None else ():
