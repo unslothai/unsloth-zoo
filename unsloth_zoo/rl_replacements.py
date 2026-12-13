@@ -4380,17 +4380,30 @@ def grpo_zero_advantage_keep(advantages, total_rows, group_size = None, prompt_g
             return None
         zero_host = zero.cpu()
         gid = prompt_groups[0]
-        all_rows = torch.ones(total_rows, dtype = torch.bool)
-        base_pg, base_cost = _grpo_forward_cost(all_rows, prompt_groups)
-        group_zero = torch.ones(int(gid.max()) + 1, dtype = torch.bool).scatter_reduce(
+        n_groups = int(gid.max()) + 1
+        _, base_cost = _grpo_forward_cost(torch.ones(total_rows, dtype = torch.bool), prompt_groups)
+        group_zero = torch.ones(n_groups, dtype = torch.bool).scatter_reduce(
             0, gid, zero_host, reduce = "amin"
         )[gid]
         chosen = None
         for candidate in (zero_host, group_zero):
             if not bool(candidate.any()):
                 continue
-            use_pg, cost = _grpo_forward_cost(~candidate, prompt_groups)
-            if use_pg == base_pg or use_pg or cost <= base_cost:
+            # Cost the rows actually scored, two-row floor included: refilled rows from a kept prompt
+            # (else the largest) share PrefixGrouper's prefix.
+            need = min(2, total_rows) - int((~candidate).sum())
+            if need > 0:
+                candidate = candidate.clone()
+                idx = candidate.nonzero().squeeze(1)
+                kept_g = torch.zeros(n_groups, dtype = torch.bool)
+                kept_g[gid[~candidate]] = True
+                sizes = torch.bincount(gid, minlength = n_groups)
+                g = gid[idx]
+                rank = (~kept_g[g]).to(torch.long) * (total_rows + 1) * n_groups + (total_rows - sizes[g]) * n_groups + g
+                candidate[idx[torch.argsort(rank, stable = True)[:need]]] = False
+                if not bool(candidate.any()):
+                    continue
+            if _grpo_forward_cost(~candidate, prompt_groups)[1] <= base_cost:
                 chosen = candidate
                 break
         if chosen is None:

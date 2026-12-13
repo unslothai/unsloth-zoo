@@ -862,3 +862,17 @@ def test_prompt_groups_match_by_content():
     assert gid[0] == gid[3] and gid[1] == gid[4] and gid[2] == gid[5]
     assert len(set(gid.tolist())) == 3
     assert (P + R).tolist() == real.sum(1).tolist()
+
+
+def test_prefix_grouper_keep_costs_the_two_row_floor(monkeypatch):
+    """A nearly all-zero micro-batch keeps two rows; the forward is costed on those rows, not on zero or one."""
+    monkeypatch.setattr(rr, "_grpo_prefix_grouper_gate", lambda: (1.3, 1024), raising = False)
+    keep = rr.grpo_zero_advantage_keep
+    # One 600-token prompt, 4 rows: shared forward 600 + 40 tokens, two packed rows 1220 > 640.
+    groups = _groups([(600, 10, 4)])
+    assert keep(torch.zeros(4), 4, prompt_groups = groups) is None
+    assert keep(torch.tensor([0.0, 1.0, 0.0, 0.0]), 4, prompt_groups = groups) is None
+    # Refilled rows come from the kept row's prompt, which still shares its prefix with the kept row.
+    groups = _groups([(10, 10, 2), (2000, 10, 3)])
+    out = keep(torch.tensor([0.0, 0.0, 1.0, 0.0, 0.0]), 5, prompt_groups = groups)
+    assert out is not None and out.tolist() == [2, 3]
