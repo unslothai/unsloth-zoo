@@ -528,7 +528,8 @@ class _ChunkedLogProbs(torch.autograd.Function):
         exact = hidden.dtype == torch.float16  # fp16 gradients overflow before GradScaler: keep them fp32
         grad_lp = torch.empty(hidden.shape, dtype = torch.float32 if exact else hidden.dtype) if need_grad else None
         new = lambda name, dtype = torch.float32: torch.empty(n, dtype = dtype) if name in outputs else None  # noqa: E731
-        log_probs, entropy, sq, mean = new("log_probs"), new("entropy"), new("log_sum_sq_probs"), new("mean_logits")
+        log_probs, sq, mean = new("log_probs"), new("log_sum_sq_probs"), new("mean_logits")
+        entropy = new("entropy") if "entropy" in outputs else new("detached_entropy")
         top1 = new("is_top1", torch.bool)
         rowdot = lambda x, y: torch.einsum("ij,ij->i", x, y)  # noqa: E731
         # Reused buffers: per-chunk [rows, V] allocations cost page faults.
@@ -578,7 +579,10 @@ class _ChunkedLogProbs(torch.autograd.Function):
         ctx.save_for_backward(hidden, weight, bias, targets, grad_lp)
         ctx.args = (inv_t, softcap, logit_scale, rows)
         result = (log_probs, entropy, sq, mean, top1)
-        ctx.mark_non_differentiable(*[x for x in result[2:] if x is not None])
+        # "detached_entropy": a static flag, so compile (which traces backward with every grad) skips its data-dependent branch.
+        ctx.entropy_grad = "detached_entropy" not in outputs
+        no_grad = [] if ctx.entropy_grad else [entropy]
+        ctx.mark_non_differentiable(*[x for x in no_grad + list(result[2:]) if x is not None])
         return result
 
     @staticmethod
@@ -589,7 +593,7 @@ class _ChunkedLogProbs(torch.autograd.Function):
         dh = torch.zeros(hidden.shape, dtype = grad_lp.dtype)
         if d_log_probs is not None:
             dh += grad_lp * d_log_probs.to(grad_lp.dtype).unsqueeze(-1)
-        if d_entropy is not None and bool(torch.any(d_entropy != 0)):
+        if d_entropy is not None and ctx.entropy_grad and bool(torch.any(d_entropy != 0)):
             # Entropy is only a metric in TRL SFT: recompute dH/dz = -p (z - E_p[z]) when it gets a gradient.
             inv_t, softcap, logit_scale, rows = ctx.args
             for start in range(0, hidden.shape[0], rows):
@@ -696,7 +700,7 @@ def cpu_chunked_log_probs(hidden, weight, bias, targets, temperature, chunk_size
     if hidden.shape[0] == 0:
         logits = hidden @ weight.t() if bias is None else hidden @ weight.t() + bias
         empty = logits.float().sum(-1) * 0  # every head parameter gets a zero grad, as with labelled rows
-        pick = lambda name, value: value if name in outputs else None  # noqa: E731
+        pick = lambda name, value: value if name in outputs or (name == "entropy" and "detached_entropy" in outputs) else None  # noqa: E731
         return (empty, pick("entropy", empty), pick("log_sum_sq_probs", empty.detach()),
                 pick("mean_logits", empty.detach()), pick("is_top1", empty.detach().bool()))
     inv_t = 1.0 / temperature
@@ -706,10 +710,12 @@ def cpu_chunked_log_probs(hidden, weight, bias, targets, temperature, chunk_size
         rows = max(1, int(os.environ.get("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", 16 * 1024 * 1024)) // vocab)
         if not head_grad and "UNSLOTH_CPU_CE_CHUNK_ELEMENTS" not in os.environ:
             rows = max(rows, _SCORE_MIN_ROWS, _SCORE_CHUNK_ELEMENTS // vocab)
+    if head_grad and "detached_entropy" in outputs:
+        outputs = tuple("entropy" if name == "detached_entropy" else name for name in outputs)
     if head_grad:
         result = _checkpointed_log_probs(hidden, weight, bias, targets, inv_t, final_logit_softcapping,
                                          logit_scale, rows, outputs)
-    elif not (torch.is_grad_enabled() and hidden.requires_grad) and not ({"entropy", "log_sum_sq_probs"} & set(outputs)):
+    elif not (torch.is_grad_enabled() and hidden.requires_grad) and not ({"entropy", "detached_entropy", "log_sum_sq_probs"} & set(outputs)):
         with torch.autocast(hidden.device.type, enabled = False):
             result = _scored_log_probs(hidden.detach(), weight.detach(), bias.detach() if bias is not None else None,
                                        targets, inv_t, final_logit_softcapping, logit_scale, rows, outputs)
@@ -721,6 +727,7 @@ def cpu_chunked_log_probs(hidden, weight, bias, targets, temperature, chunk_size
                 torch.is_grad_enabled() and hidden.requires_grad,
             )
     names = ("log_probs", "entropy", "log_sum_sq_probs", "mean_logits", "is_top1")
+    outputs = set(outputs) | ({"entropy"} if "detached_entropy" in outputs else set())
     return tuple(value if name == "log_probs" or name in outputs else None for name, value in zip(names, result))
 
 
@@ -1993,6 +2000,20 @@ def patch_chunked_causal_lm_loss(model):
             )
             hidden = outputs.last_hidden_state if hasattr(outputs, "last_hidden_state") else outputs[0]
             batch_size, length = logps_targets.shape
+            rollout = vars(self).get("_unsloth_cpu_logps_rollout", None)
+            if rollout is not None:
+                # GRPO: the last `length` input tokens, each scored by the position before it.
+                temperature, entropy = rollout
+                hidden = hidden[:, -length - 1:-1].to(head_weight.dtype)
+                log_probs, ent, _, _, _ = cpu_chunked_log_probs(
+                    hidden.reshape(batch_size * length, hidden.shape[-1]), head_weight, None, logps_targets.reshape(-1),
+                    temperature, None, final_logit_softcapping = softcap, logit_scale = logit_scale,
+                    outputs = ("detached_entropy",) if entropy else (),
+                )
+                result = {"log_probs": log_probs.view(batch_size, length)}
+                if ent is not None:
+                    result["entropy"] = ent.detach().view(batch_size, length)
+                return result
             # targets[:, t] is scored by position t: L - 1 targets (ORPO) drop the last position, L (DPO / KTO) keep it.
             hidden = hidden[:, :length].to(head_weight.dtype)
             wanted = ("mean_logits", "log_sum_sq_probs") if vars(self).get("_unsloth_cpu_logps_sq", False) else ("mean_logits",)
