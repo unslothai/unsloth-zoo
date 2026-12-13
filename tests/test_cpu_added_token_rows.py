@@ -121,7 +121,7 @@ def test_gpt2_named_tables_are_trained(tied, saved):
     for side in range(2):
         assert all((after[side][i] != before[side][i]).any() for i in range(2)), side
     names = [n for n, p in model.named_parameters() if p.requires_grad and "lora_" not in n]
-    # PEFT reties only an embed_tokens input, so a tied GPT-2 trains two copies of the table.
+    # PEFT re-ties only a bare embed_tokens entry, so a tied GPT-2 trains two table copies.
     assert len(names) == 2, names
 
 

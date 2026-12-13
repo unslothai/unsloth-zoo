@@ -1853,8 +1853,7 @@ def _train_added_token_rows(model, modules_to_save, target_modules, trainable_to
                                     bool(getattr(getattr(model, "config", None), "tie_word_embeddings", False)))
     from peft import LoraConfig
     import inspect
-    # Train one tied table: PEFT re-ties the head only for a bare "embed_tokens" entry (qualified names and other
-    # leaves such as GPT-2's wte tie nothing, so those keep both trained copies).
+    # Train one tied table: PEFT re-ties the head only for a bare "embed_tokens" entry; other names keep two copies.
     if tied and ensure_weight_tying is None and leaves[0] == "embed_tokens" and leaves[0] in full and \
             any(type(m) is str and m.rsplit(".", 1)[-1] == leaves[1] for m in full) and \
             "ensure_weight_tying" in inspect.signature(LoraConfig).parameters:
