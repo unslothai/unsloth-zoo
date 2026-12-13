@@ -2297,6 +2297,11 @@ def _mxfp4_expert_layout(source, proj_type, hidden_dim, model_type, experts_modu
     if not is_packed_expert_param(param) or param.requires_grad:
         return None
     transposed = packed_param_transposed(param)
+    if torch.compiler.is_compiling():
+        # Traced: derive it at trace time and leave the module alone. Creating the cache attribute inside the graph
+        # makes the first compile guard on its absence, so every compiled block recompiles on its second call.
+        transpose_b = _mxfp4_layout_transpose(param, proj_type, hidden_dim, model_type, transposed, experts_module)
+        return None if transpose_b is None else (param, transpose_b)
     # getattr / setattr, not __dict__.setdefault: dynamo cannot trace a module __dict__ method (a graph break per layer).
     cache = getattr(experts_module, "_unsloth_mxfp4_layout", None)
     if cache is None:
@@ -2304,21 +2309,25 @@ def _mxfp4_expert_layout(source, proj_type, hidden_dim, model_type, experts_modu
         experts_module._unsloth_mxfp4_layout = cache
     key = (proj_type, hidden_dim, model_type, transposed, tuple(param._original_shape), type(param).__name__)
     if key not in cache:
-        # preprocess_weight on a meta stand-in: identity or a transpose view, anything else is unsupported.
-        meta = torch.empty(tuple(param._original_shape), device = "meta")
-        try:
-            weight = preprocess_weight(meta, proj_type, hidden_dim, model_type, experts_module = experts_module)
-        except Exception:
-            weight = None
-        flipped = meta.transpose(-2, -1)
-        if weight is meta or (weight is not None and weight.shape == meta.shape and weight.stride() == meta.stride()):
-            cache[key] = transposed
-        elif weight is not None and weight.shape == flipped.shape and weight.stride() == flipped.stride():
-            cache[key] = not transposed
-        else:
-            cache[key] = None
+        cache[key] = _mxfp4_layout_transpose(param, proj_type, hidden_dim, model_type, transposed, experts_module)
     transpose_b = cache[key]
     return None if transpose_b is None else (param, transpose_b)
+
+
+def _mxfp4_layout_transpose(param, proj_type, hidden_dim, model_type, transposed, experts_module):
+    """transpose_b for a packed stack, or None: preprocess_weight on a meta stand-in must be the identity or a
+    transpose view, anything else is unsupported."""
+    meta = torch.empty(tuple(param._original_shape), device = "meta")
+    try:
+        weight = preprocess_weight(meta, proj_type, hidden_dim, model_type, experts_module = experts_module)
+    except Exception:
+        weight = None
+    flipped = meta.transpose(-2, -1)
+    if weight is meta or (weight is not None and weight.shape == meta.shape and weight.stride() == meta.stride()):
+        return transposed
+    if weight is not None and weight.shape == flipped.shape and weight.stride() == flipped.stride():
+        return not transposed
+    return None
 
 
 def _mxfp4_default_max_rows(capability):

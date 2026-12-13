@@ -229,6 +229,31 @@ def test_layout_and_compute_dtype_trace_without_a_graph_break():
     assert mu._mxfp4_expert_layout(experts.gate_up_proj, "gate_up", 64, None, experts) == eager
 
 
+def test_layout_trace_does_not_recompile_on_the_second_call():
+    """The traced layout must not create the module cache: the first compile would guard on its absence and every
+    compiled block would recompile once on its next call."""
+    from torch._dynamo.testing import CompileCounter
+
+    gate_up, down = _stacks("nvfp4", "cpu", 4, 64, 32, torch.bfloat16)
+    experts = _QwenExperts(gate_up, down, 4, 64, 32)
+    eager = mu._mxfp4_expert_layout(experts.gate_up_proj, "gate_up", 64, None, experts)
+    experts.__dict__.pop("_unsloth_mxfp4_layout", None)
+
+    def step(x):
+        layout = mu._mxfp4_expert_layout(experts.gate_up_proj, "gate_up", 64, None, experts)
+        return x * (2 if layout[1] else 3)
+
+    torch._dynamo.reset()
+    counter = CompileCounter()
+    compiled = torch.compile(step, backend = counter)
+    x = torch.ones(2, 64)
+    for _ in range(3):
+        torch.testing.assert_close(compiled(x), x * (2 if eager[1] else 3))
+    assert counter.frame_count == 1, counter.frame_count
+    torch._dynamo.reset()
+    assert mu._mxfp4_expert_layout(experts.gate_up_proj, "gate_up", 64, None, experts) == eager
+
+
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
 def test_merge_and_unmerge(grouped_mm_device, fmt):
     packed_model, dense_model = _pair(fmt, grouped_mm_device)
