@@ -1774,7 +1774,6 @@ def chunked_ce_head_ready(model):
     return _lm_head_transform(model) is not None
 
 
-# Stock text MoEs with plain lm_head(hidden) and an optional router loss.
 _MOE_CE_HEADS = {
     "mixtral": "MixtralForCausalLM",
     "olmoe": "OlmoeForCausalLM",
@@ -1783,8 +1782,7 @@ _MOE_CE_HEADS = {
 }
 
 
-# MoE heads (151k / 50k vocabs): 1024-row chunks were faster than the stock head + CE in fp32 and bf16 on an AVX2-only
-# EPYC 7B12 and an AMX host, while the default ~110-row chunks were up to 47% slower than stock in fp32.
+# 1024-row floor: measured faster than the stock head + CE (fp32, bf16); the ~110-row default was up to 47% slower in fp32.
 _MOE_CE_MIN_ROWS = 1024
 
 
@@ -1912,8 +1910,7 @@ def patch_chunked_causal_lm_loss(model):
         if original_func is None:
             return False
 
-        # Preserve the MoE signature (including positional output_router_logits), outputs and
-        # router wrapper outside SFT. Do not opt this head into preference scoring or auto-GC.
+        # Non-SFT, positional-arg and router-logit calls take the stock forward. Do not opt this head into preference scoring or auto-GC.
         @functools.wraps(original_func)
         def moe_forward(self, *args, **kwargs):
             if (not args and getattr(self, "_unsloth_cpu_chunked_ce_active", False)

@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU chunked cross entropy covers the stock Qwen2 MoE, Qwen3 MoE, OLMoE and Mixtral heads while their router
-aux loss is off: the SFT loss and gradients match the stock forward (float64 oracle) without [B, S, V] logits.
-Router logits asked for in the config or the call keep the stock forward, aux loss included."""
+"""Chunked CE matches the stock forward (float64) for MoE heads with router aux loss off; requested router logits keep the stock forward."""
 
 import pytest
 import torch
@@ -67,7 +65,7 @@ def test_moe_chunked_ce_matches_stock_float64(name):
     assert ops.patch_chunked_causal_lm_loss(model)
     model._unsloth_cpu_chunked_ce_active = True
     out = model(input_ids = ids, labels = labels, num_items_in_batch = 53)
-    assert out.logits is None  # the chunked path ran
+    assert out.logits is None
     out.loss.backward()
     torch.testing.assert_close(out.loss, ref.loss, rtol = 1e-6, atol = 1e-7)
     for n, p in model.named_parameters():
@@ -79,7 +77,6 @@ def test_moe_router_logits_keep_stock_forward():
     from unsloth_zoo.cpu import ops
     torch.manual_seed(0)
     ids, labels = _batch()
-    # Router loss on at load: not patched.
     assert not ops.patch_chunked_causal_lm_loss(_build("qwen3_moe", aux = True))
     model = _build("qwen3_moe").train()
     assert ops.patch_chunked_causal_lm_loss(model)
@@ -92,7 +89,7 @@ def test_moe_router_logits_keep_stock_forward():
     model.config.output_router_logits = False
     model._unsloth_cpu_chunked_ce_active = False
     plain = model(input_ids = ids, labels = labels)
-    assert plain.logits is not None  # outside the SFT step the forward is stock
+    assert plain.logits is not None
 
 
 def test_moe_chunked_ce_kill_switch(monkeypatch):
@@ -129,4 +126,4 @@ def test_moe_chunked_ce_defers_to_trl_fused_lm_head(monkeypatch):
     stub.args = SimpleNamespace(loss_type = "nll")
     monkeypatch.setattr(trainer, "_trl_fused_lm_head_available", lambda: True)
     assert stub.compute_loss(model, {"input_ids": ids, "labels": labels}) == "stock"
-    assert calls == [None]  # TRL's fused head path, the MoE chunked loss never turned on
+    assert calls == [None]

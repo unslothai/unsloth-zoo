@@ -1465,8 +1465,7 @@ def _patch_sft_compute_loss(sft_trainer_cls):
                     and "labels" in inputs and not hasattr(candidate, "_loss_function")
                     and not candidate.config.output_router_logits and not getattr(self, "aux_loss_enabled", False)
                     and getattr(self, "compute_loss_func", None) is None and getattr(self, "label_smoother", None) is None
-                    # TRL's fused LM head (patch_trl_fused_lm_head on CPU) already skips full logits, keeps the
-                    # metrics and casts mixed head dtypes.
+                    # Defer to TRL's fused LM head when present: it skips full logits, keeps metrics and casts mixed head dtypes.
                     and not _trl_fused_lm_head_available()):
                 from .ops import _plain_head_weight
                 from transformers.loss.loss_utils import ForCausalLMLoss
