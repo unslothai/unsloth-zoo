@@ -159,7 +159,6 @@ def _saved_bytes(fn):
 
 @pytest.mark.parametrize("train_head", [False, True])
 def test_saved_activations_scale_with_chunk_not_rows(monkeypatch, train_head):
-    # Neither precomputed dHidden nor checkpointed chunks should save [N, V] logits.
     torch.manual_seed(0)
     N, H, V = 256, 2, 4096
     weight = torch.randn(V, H)
@@ -177,8 +176,7 @@ def test_saved_activations_scale_with_chunk_not_rows(monkeypatch, train_head):
     loss.backward()
     grad_ckpt = hidden.grad.clone()
     if not train_head:
-        assert sum(calls) == N  # Each valid row reaches the frozen projection only once.
-    # Compare against a dense reference independently of the dispatch under test.
+        assert sum(calls) == N
     hidden.grad = None
     plain_bytes, loss = _saved_bytes(lambda: F.cross_entropy(hidden @ weight.T, labels, reduction = "sum"))
     loss.backward()
@@ -191,7 +189,6 @@ def test_saved_activations_scale_with_chunk_not_rows(monkeypatch, train_head):
 
 
 def test_frozen_fp32_ce_matches_fp64():
-    # Frozen fp32 CPU CE takes the precomputed dHidden path: loss, accuracy, scaled and second-order grads vs fp64.
     torch.manual_seed(0)
     N, H, V = 21, 8, 64
     weight = torch.randn(V, H)
@@ -215,7 +212,6 @@ def test_frozen_fp32_ce_matches_fp64():
 
 
 def test_frozen_fp32_ce_forward_ad_and_trace():
-    # Forward-mode AD and torch.jit.trace keep working on the frozen fp32 CPU route.
     torch.manual_seed(0)
     hidden = torch.randn(5, 4, requires_grad = True)
     weight = torch.randn(7, 4)

@@ -93,8 +93,6 @@ def _chunk_loss(hidden, labels, teacher_hidden, weight, teacher_weight, loss_typ
 
 
 class _FrozenChunkCE(torch.autograd.Function):
-    """A frozen fp32 projection only needs dHidden. Compute it while the CE tile is live."""
-
     @staticmethod
     def forward(ctx, hidden, weight, labels):
         logits = F.linear(hidden, weight)
@@ -111,7 +109,7 @@ class _FrozenChunkCE(torch.autograd.Function):
     def backward(ctx, upstream, unused):
         dh, hidden, weight, labels = ctx.saved_tensors
         if torch.is_grad_enabled():
-            # A higher derivative needs the dependence on hidden, not just the saved first derivative.
+            # Higher-order grads need the graph through hidden, not just the saved dh.
             with torch.autocast("cpu", enabled = False):
                 loss = F.cross_entropy(F.linear(hidden, weight), labels, reduction = "sum")
                 dh, = torch.autograd.grad(loss, hidden, upstream, create_graph = True)
@@ -146,7 +144,7 @@ def chunked_lm_loss(
     logit_softcap = None,
 ):
     """Returns (loss_sum, n_tokens, n_correct) over rows with label != ignore_index so callers
-    normalize across microbatches. Frozen fp32 CPU CE computes dHidden per chunk, other paths replay logits."""
+    normalize across microbatches."""
     if loss_type not in LOSS_TYPES:
         raise ValueError(f"Unsloth: loss_type must be one of {LOSS_TYPES}, got {loss_type!r}.")
     if loss_type != "ce" and teacher_hidden is None:
