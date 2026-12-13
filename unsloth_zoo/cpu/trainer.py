@@ -1089,11 +1089,14 @@ def _chunked_head_target(trainer, model):
     return target
 
 
-def _chunked_token_logps(target, model, input_ids, attention_mask, targets, log_sum_sq = False):
+def _chunked_token_logps(target, model, input_ids, attention_mask, targets, log_sum_sq = False, score_mask = None):
     """Per-token log p(targets[:, t]) and vocabulary-mean logits at position t (dict), or None if a wrapper replaced
     the patched forward. The head runs inside the patched forward (ops.patch_chunked_causal_lm_loss), so a trainable
-    lm_head under DDP is used inside the wrapped forward, and accelerate's autocast covers it as it covers TRL's."""
+    lm_head under DDP is used inside the wrapped forward, and accelerate's autocast covers it as it covers TRL's.
+    score_mask ([B, L] bool): only those positions go through the head; the others come back as 0."""
     target._unsloth_cpu_logps_targets = targets
+    if score_mask is not None:
+        target._unsloth_cpu_logps_mask = score_mask
     if log_sum_sq:
         target._unsloth_cpu_logps_sq = True
     try:
@@ -1101,6 +1104,7 @@ def _chunked_token_logps(target, model, input_ids, attention_mask, targets, log_
     finally:
         target.__dict__.pop("_unsloth_cpu_logps_targets", None)
         target.__dict__.pop("_unsloth_cpu_logps_sq", None)
+        target.__dict__.pop("_unsloth_cpu_logps_mask", None)
     if not isinstance(outputs, dict) or "log_probs" not in outputs:
         return None
     return outputs
@@ -1210,6 +1214,7 @@ def _dpo_chunked_forward(trainer, original):
     log-probs, WPO weights (logsumexp(2 log p)), RPO / SFT nll, IPO / LD-DPO arithmetic and mean-logits metrics from
     the chunked per-token values. Padding-free, vision, token_type_ids, MoE aux loss and encoder-decoder models, or
     UNSLOTH_CPU_CHUNKED_PREFERENCE=0, run TRL's own forward."""
+    from .ops import _plain_head_weight
 
     def concatenated_forward(model, batch, is_ref_model = False):
         target = _chunked_head_target(trainer, model)
@@ -1239,7 +1244,10 @@ def _dpo_chunked_forward(trainer, original):
         loss_mask = torch.roll(loss_mask, shifts = -1, dims = 1).bool()
         labels = labels.masked_fill(~loss_mask, 0)  # TRL's dummy token on ignored positions
         use_weighting = bool(getattr(trainer, "use_weighting", False))
-        outputs = _chunked_token_logps(target, model, input_ids, attention_mask, labels, log_sum_sq = use_weighting)
+        # Outputs are read only at loss_mask positions; a trainable head keeps every row (its gradient sums over rows).
+        frozen_head = not _plain_head_weight(target.get_output_embeddings()).requires_grad
+        outputs = _chunked_token_logps(target, model, input_ids, attention_mask, labels, log_sum_sq = use_weighting,
+                                       score_mask = loss_mask if frozen_head else None)
         if outputs is None:
             return original(model, batch, is_ref_model = is_ref_model)
         token_logps, mean_logits, log_sum_sq = outputs["log_probs"], outputs["mean_logits"], outputs.get("log_sum_sq_probs")

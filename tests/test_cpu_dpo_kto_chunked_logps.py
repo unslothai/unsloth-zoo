@@ -321,3 +321,70 @@ def test_chunked_nll_keeps_completion_token_id_zero(tmp_path, config):
         logps, mask = _completion_logps(trainer, model, batch)
     n = logps.shape[0] // 2
     _close(out["nll_loss"], -logps[:n][mask[:n]].mean(), 1e-5, "nll_loss")
+
+
+@pytest.mark.parametrize("config", [dict(), dict(rpo_alpha = 0.5, use_weighting = True), dict(loss_type = "ipo", ld_alpha = 0.5),
+                                    dict(use_logits_to_keep = True)],
+                         ids = ["default", "rpo,wpo", "ipo,ld", "logits_to_keep"])
+def test_frozen_head_dpo_scores_only_completion_rows(tmp_path, monkeypatch, config):
+    """A frozen lm_head scores only completion rows; loss, metrics and adapter grads match scoring every row."""
+    from unsloth_zoo.cpu import ops, trainer as cpu_trainer
+    trainer, model, method = _trainer(tmp_path, "DPO", lora = True, **config)
+    chunked = getattr(trainer, method)
+    assert getattr(chunked, "_unsloth_cpu", False)
+    monkeypatch.setenv("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", str(7 * _base_head(model).weight.shape[0]))
+    batch = next(iter(trainer.get_train_dataloader()))
+    chosen = batch["chosen_input_ids"].clone()
+    real = batch["chosen_attention_mask"].bool()
+    chosen[:, 1] = torch.where(real[:, 1], torch.zeros_like(chosen[:, 1]), chosen[:, 1])  # a real target id 0
+    batch = dict(batch, chosen_input_ids = chosen)
+    completion = int(batch["chosen_attention_mask"].sum() + batch["rejected_attention_mask"].sum())
+
+    rows = []
+    route = ops.cpu_chunked_log_probs
+    monkeypatch.setattr(ops, "cpu_chunked_log_probs", lambda h, *a, **k: rows.append(h.shape[0]) or route(h, *a, **k))
+
+    def run():
+        rows.clear()
+        loss, metrics, grads, _ = _step(trainer, model, method, chunked, batch)
+        return loss, metrics, grads, list(rows)
+
+    loss_c, metrics_c, grads_c, rows_c = run()
+    every_row = cpu_trainer._chunked_token_logps
+    monkeypatch.setattr(cpu_trainer, "_chunked_token_logps",
+                        lambda *a, score_mask = None, **k: every_row(*a, **k))
+    loss_s, metrics_s, grads_s, rows_s = run()
+    assert len(rows_c) == len(rows_s) == 2
+    assert all(r <= completion for r in rows_c)
+    assert sum(rows_c) < sum(rows_s) / 2, (rows_c, rows_s)
+    # Same per-row math; only the GEMM row count differs, which can move fp32 rounding.
+    _close(loss_c, loss_s, 1e-6, "loss")
+    assert metrics_c.keys() == metrics_s.keys()
+    for key in metrics_s:
+        _close(metrics_c[key], metrics_s[key], 1e-5, key)
+    assert grads_c.keys() == grads_s.keys() and len(grads_s) > 0
+    for name, grad in grads_s.items():
+        scale = float(grad.abs().max()) or 1.0
+        assert float((grads_c[name] - grad).abs().max()) / scale < 1e-5, name
+
+
+def test_score_mask_under_fullgraph_compile():
+    """Compiling the patched forward ignores the completion mask (data-dependent rows) and still matches eager."""
+    from unsloth_zoo.cpu import loader
+    from unsloth_zoo.cpu.trainer import _chunked_token_logps
+    model, _ = loader.FastCPUModel.from_pretrained(tiny_snapshot(), dtype = torch.float32, load_in_4bit = False)
+    model.lm_head.weight.requires_grad_(False)
+    torch._dynamo.reset()
+    compiled = torch.compile(model, fullgraph = True, backend = "eager")
+    g = torch.Generator().manual_seed(0)
+    ids = torch.randint(1, model.config.vocab_size, (2, 12), generator = g)
+    attention_mask = torch.ones_like(ids)
+    targets = torch.roll(ids, -1, dims = 1)
+    for kept in (10, 8, 5):
+        mask = torch.zeros_like(ids, dtype = torch.bool)
+        mask[:, 12 - kept // 2 - 1:-1] = True
+        eager = _chunked_token_logps(model, model, ids, attention_mask, targets, score_mask = mask)
+        out = _chunked_token_logps(model, compiled, ids, attention_mask, targets, score_mask = mask)
+        _close(out["log_probs"][mask], eager["log_probs"][mask], 1e-5, "log_probs")
+        _close(out["mean_logits"][mask], eager["mean_logits"][mask], 1e-5, "mean_logits")
+        assert torch.count_nonzero(eager["log_probs"][~mask]) == 0
