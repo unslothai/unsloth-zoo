@@ -2666,7 +2666,7 @@ def patch_vllm_graph_capture():
             capture_model._unsloth_graph_capture = True
             cls.capture_model = capture_model
         except ModuleNotFoundError as e:
-            # vLLM 0.35 removed the V1 runner module; Model Runner V2 is patched instead.
+            # vLLM 0.34 removed the V1 runner module; Model Runner V2 is patched instead.
             if absent_ok is None or e.name != absent_ok:
                 print(f"Unsloth: Could not patch vLLM {tag.upper()} graph capture: {e}")
         except Exception as e:
