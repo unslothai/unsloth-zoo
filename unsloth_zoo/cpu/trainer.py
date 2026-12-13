@@ -1452,9 +1452,8 @@ def _trl_fused_lm_head_available():
 
 
 def _cpu_sft_token_metrics(trainer, model, inputs, num_items, target_entropy = False):
-    """Loss, entropy and token accuracy of TRL < 1.15's SFTTrainer.compute_loss from row-chunked head scores, without
-    [B, L, V] logits. Accuracy and the objective use the shifted targets; entropy covers every attended position
-    (TRL < 1.3) or only the shifted targets (target_entropy, TRL 1.3 - 1.14). None: keep TRL's dense path."""
+    """Loss, entropy and token accuracy of TRL < 1.15's compute_loss from row-chunked head scores; None keeps the dense path.
+    target_entropy: entropy over the shifted targets only (TRL 1.3 - 1.14); otherwise every attended position."""
     from .ops import _plain_lm_head, sft_scoring_rows
     from trl.trainer import sft_trainer
 
@@ -1476,7 +1475,7 @@ def _cpu_sft_token_metrics(trainer, model, inputs, num_items, target_entropy = F
     if target is None or not _plain_lm_head(target):
         return None
     weight = target.get_output_embeddings().weight
-    # Avoid the checkpointed trainable head, and batches of under two chunks (no saving over dense scoring).
+    # Skip the checkpointed trainable head and batches under two chunks (no saving over dense).
     if (weight.dtype != torch.float32 or hasattr(weight, "placements") or (torch.is_grad_enabled() and weight.requires_grad)
             or labels.numel() < 2 * sft_scoring_rows(weight.size(0))):
         return None
@@ -1519,7 +1518,6 @@ def _patch_sft_compute_loss(sft_trainer_cls):
     if getattr(original, "_unsloth_cpu", False):
         return
     from transformers import Trainer
-    # TRL 0.22 - 1.14 compute entropy and accuracy from dense logits (1.15+ use the fused head, patched in ops).
     import inspect
     stock = inspect.unwrap(original)
     code = getattr(stock, "__code__", None)
@@ -1529,7 +1527,6 @@ def _patch_sft_compute_loss(sft_trainer_cls):
 
     @functools.wraps(original)
     def compute_loss(self, model, inputs, return_outputs = False, num_items_in_batch = None, **kwargs):
-        # Loss-only evaluation and DFT training (frozen head) need no logits: score the head in row chunks.
         if legacy and not kwargs and (not return_outputs or getattr(self, "_cpu_loss_only", False)):
             if not torch.is_grad_enabled() or str(_name(getattr(self.args, "loss_type", None) or "nll")) == "dft":
                 loss = _cpu_sft_token_metrics(self, model, inputs, num_items_in_batch, target_entropy)

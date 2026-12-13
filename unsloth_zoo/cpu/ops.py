@@ -592,9 +592,7 @@ _SFT_SCORING_MIN_ROWS = 512
 
 
 def sft_scoring_rows(vocab):
-    """Rows per chunk when scoring legacy TRL SFT metrics (trainer._cpu_sft_token_metrics). fp32 head GEMMs of ~110
-    rows (the 64 MB default at a 152K vocabulary) run slower than TRL's dense scoring; 512 rows run faster. An explicit
-    UNSLOTH_CPU_CE_CHUNK_ELEMENTS keeps its exact rows."""
+    """Rows per chunk for legacy TRL SFT metrics; floored at 512, since the 64 MB default (~110 rows at 152K vocab) ran slower than TRL's dense scoring."""
     env = os.environ.get("UNSLOTH_CPU_CE_CHUNK_ELEMENTS")
     if env is not None:
         return max(1, int(env) // max(1, vocab))
