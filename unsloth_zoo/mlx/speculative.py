@@ -1182,7 +1182,7 @@ class TreeCalibration:
     verified children by bounded ridge Newton steps toward PRIOR; a free fit diverges."""
 
     RECORDS, MIN_RECORDS, REFIT_EVERY, STEPS, HALVINGS = 512, 32, 32, 4, 12
-    ALPHA_BOUND, BETA_BOUNDS = 8.0, (0.1, 4.0)
+    ALPHA_BOUND, BETA_BOUNDS = 8.0, (0.4, 4.0)
     # (alpha, beta) about where DFlash2 selectors' fits settle at every depth: a confident q promises more than it keeps.
     PRIOR = (-0.5, 0.65)
 

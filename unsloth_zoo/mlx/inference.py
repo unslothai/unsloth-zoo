@@ -14049,14 +14049,22 @@ _DRAFT_TREE_KERNEL = r"""
                 for (uint j = 0; j < TOP; ++j) denominator += exp(scores[j] - top);
                 const float log_denominator = log(denominator);
                 const uint depth = min(uint(position), uint(DEPTHS) - 1u);
+                const uint base = frontier_size;
+                float prob_sum = 0.0f;
                 for (uint j = 0; j < TOP; ++j) {
                     const float logq = scores[j] - top - log_denominator;
                     const float q = clamp(exp(logq), 1e-6f, 1.0f - 1e-6f);
                     const float z = calibration[depth] + calibration[DEPTHS + depth] * log(q / (1.0f - q));
-                    frontier[frontier_size] = totals[node] - log(1.0f + exp(-z));
+                    const float neg_logp = log(1.0f + exp(-z));
+                    prob_sum += exp(-neg_logp);
+                    frontier[frontier_size] = totals[node] - neg_logp;
                     frontier_logq[frontier_size] = logq;
                     entries[frontier_size] = node | (j << 8) | (uint(position) << 16);
                     ++frontier_size;
+                }
+                if (prob_sum > 1.0f) {
+                    const float log_norm = log(prob_sum);
+                    for (uint j = 0; j < TOP; ++j) frontier[base + j] -= log_norm;
                 }
             }
             float best = -INFINITY;
