@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU frozen bf16 storage with a PEFT model: an eval-mode generate (GRPO / RLOO evaluation between optimizer steps,
-for_inference) upcasts only the frozen stored projections to fp32. A trainable one (modules_to_save) keeps its bf16
-dtype, so its AdamW moments still match and bf16 stochastic rounding keeps applying."""
+"""Eval-mode generate / for_inference on a PEFT model upcasts only frozen bf16-stored projections; modules_to_save stay bf16."""
 
 import pytest
 import torch
@@ -62,17 +60,17 @@ def test_eval_generate_keeps_trainable_stored_weights_bf16(switch):
         optimizer.step()
 
     lora.train()
-    step()  # bf16 AdamW moments for the saved projections
+    step()
     if switch == "eval_generate":
-        lora.eval()  # what transformers' evaluation loop does before TRL's eval rollout
+        lora.eval()
         lora.generate(input_ids = _IDS[:, :3], max_new_tokens = 4, do_sample = False, pad_token_id = 0)
     else:
         loader.FastCPUModel.for_inference(lora)
-    assert {w.dtype for w in frozen} == {torch.float32}  # frozen projections still decode through fp32
+    assert {w.dtype for w in frozen} == {torch.float32}
     assert {w.dtype for w in saved} == {torch.bfloat16}
     if switch == "eval_generate":
         lora.train()
     else:
         loader.FastCPUModel.for_training(lora)
-    step()  # bf16 parameter, gradient and moments: no Float / BFloat16 mismatch
+    step()  # bf16 weight vs fp32 would hit AdamW's Float / BFloat16 mismatch
     assert {w.dtype for w in saved} == {torch.bfloat16}
