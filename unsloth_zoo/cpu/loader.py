@@ -2113,7 +2113,10 @@ def _frozen_bf16_for(model, training):
     """Default frozen bf16 storage is for training only: generation upcasts the weights to fp32 (decode speed), and
     training stores them in bf16 again (half their RAM). UNSLOTH_CPU_FROZEN_BF16=1 keeps bf16 throughout."""
     if _frozen_bf16_mode(model) == "training" and isinstance(model, torch.nn.Module):
-        set_bf16_stored_dtype(model, torch.bfloat16 if training else torch.float32)
+        # GRPO evaluates with model.eval() between optimizer steps. PEFT's modules_to_save
+        # must keep their optimizer dtype. A plain inference load can still have requires_grad set.
+        set_bf16_stored_dtype(model, torch.bfloat16 if training else torch.float32,
+                              frozen_only = bool(getattr(model, "peft_config", None)))
 
 
 def _unpack_encoding_generate(generate):
