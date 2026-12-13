@@ -26,7 +26,6 @@ os.environ.setdefault("UNSLOTH_IS_PRESENT", "1")
 
 import datetime  # noqa: E402
 import importlib.util  # noqa: E402
-import sys  # noqa: E402
 import traceback  # noqa: E402
 
 import pytest  # noqa: E402
@@ -135,7 +134,6 @@ def test_muon_distributed_ns_splits_with_zoo_step_hooks(which):
     M = _load_muon()
     if not hasattr(M, "_vetoing_hooks"):
         pytest.skip("this unsloth's Muon has no distributed_ns observer support")
-    sys.path.insert(0, TESTS)
     from _rendezvous_port import free_port
 
     world = 2
