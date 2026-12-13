@@ -33,7 +33,7 @@ def _model(dtype, lora = True):
     try:
         model = AutoModelForCausalLM.from_pretrained(_TINY, dtype = dtype)
     except Exception as error:  # offline without the tiny model cached
-        pytest.skip(f"{_TINY} unavailable: {error}")
+        pytest.skip(reason = f"offline: {_TINY} is not in the HF cache ({error})")
     if not lora:
         return model
     from peft import LoraConfig, get_peft_model
@@ -53,7 +53,7 @@ def _read(directory):
 
 
 def _reference(model):
-    merged = copy.deepcopy(model)
+    merged = copy.deepcopy(model).float()
     merged = merged.merge_and_unload() if hasattr(merged, "merge_and_unload") else merged
     return {k: v.detach().float() for k, v in merged.state_dict().items()}
 
@@ -72,6 +72,21 @@ def test_float32_request_writes_unrounded_float32(tmp_path, monkeypatch, stream,
     assert config.get("dtype", config.get("torch_dtype")) == "float32"
     worst = max((v - reference[k]).abs().max().item() for k, v in floats.items())
     assert worst < 1e-6, worst
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_bf16_base_lora_merges_in_float32(tmp_path, monkeypatch, stream):
+    from unsloth_zoo.cpu import loader
+    monkeypatch.setenv("UNSLOTH_CPU_STREAM_MERGE", "1" if stream else "0")
+    model = _model(torch.bfloat16)
+    reference = _reference(model)
+    loader.save_pretrained_merged(model, str(tmp_path / "fp32"), save_method = "merged_16bit", dtype = torch.float32)
+    tensors, _ = _read(tmp_path / "fp32")
+    floats = {k: v for k, v in tensors.items() if v.is_floating_point()}
+    assert floats and all(v.dtype == torch.float32 for v in floats.values())
+    worst = max((v - reference[k]).abs().max().item() for k, v in floats.items())
+    assert worst < 1e-6, worst
+    assert next(model.parameters()).dtype == torch.bfloat16
 
 
 @pytest.mark.parametrize("stream", [True, False])

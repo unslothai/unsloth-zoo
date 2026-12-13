@@ -2475,6 +2475,8 @@ def _merged_copy(model, save_method):
     import copy
     merged = copy.deepcopy(model)
     _dequantize_fp8_tables(merged)
+    if save_method == "merged_float32":
+        merged = merged.to(torch.float32)  # merge in fp32 so a 16-bit base does not round the delta
     for module in merged.modules():
         # bf16-stored frozen weights: merge in fp32 so the merged / GGUF weights are unrounded.
         if isinstance(module, Bf16StoredLinear) and module.weight.dtype == torch.bfloat16:
@@ -2781,8 +2783,9 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
         owner = out.rsplit(".", 1)[0]
         stored = owner in bf16_stored and out.endswith(".weight") and tensor.dtype == torch.bfloat16
         if owner in lora and key.endswith(".base_layer.weight"):
-            make = functools.partial(_merged_weight, lora[owner], stored)
-            dtype = torch.float32 if stored else tensor.dtype
+            to_float = stored or (target == torch.float32 and tensor.dtype in (torch.bfloat16, torch.float16))
+            make = functools.partial(_merged_weight, lora[owner], to_float)
+            dtype = torch.float32 if to_float else tensor.dtype
         elif stored:
             make, dtype = (lambda t = tensor: t.detach().float()), torch.float32
         else:
