@@ -1677,12 +1677,11 @@ class FastCPUModel:
             )
         if not remapped_targets and not (attention and mlp):
             if target_modules is None:
-                # PEFT's per-architecture default (MPT Wqkv, GPT-2 c_attn), resolved so the family scope applies.
                 from peft.utils.constants import TRANSFORMERS_MODELS_TO_LORA_TARGET_MODULES_MAPPING
                 default = TRANSFORMERS_MODELS_TO_LORA_TARGET_MODULES_MAPPING.get(
                     getattr(model.config, "model_type", None))
                 target_modules = list(default) if default else None
-            # Full paths and regex strings already name what to train; "all-linear" means every family, as on GPU.
+            # Filter bare leaf names only; paths, regexes and "all-linear" (every family, as on GPU) are used as given.
             if isinstance(target_modules, list) and all("." not in name for name in target_modules):
                 kwargs["exclude_modules"] = _exclude_disabled_family(
                     model, target_modules, attention, mlp, kwargs.get("exclude_modules"))
@@ -1799,9 +1798,7 @@ _EITHER_FAMILY_PATH = re.compile(r"(?:^|\.)(?:mixer|conv)(?:\.|$)")
 
 
 def _exclude_disabled_family(model, target_modules, attention, mlp, exclude_modules = None):
-    """exclude_modules regex for the target leaves in the switched-off family (GPU's leaf-list rule: a path naming
-    attention / attn is attention, the rest MLP). The leaf targets stay, so layers_to_transform and layer_replication
-    still apply in PEFT."""
+    """Regex excluding modules of the switched-off family (classed by name, as on GPU); leaf targets stay so layers_to_transform and layer_replication still apply."""
     from peft import LoraConfig
     from peft.tuners.tuners_utils import check_target_module_exists
     probe = LoraConfig(target_modules = target_modules)
@@ -1831,7 +1828,7 @@ def _exclude_disabled_family(model, target_modules, attention, mlp, exclude_modu
         regex = "|".join(re.escape(n) for n in dropped)
     if exclude_modules:
         if isinstance(exclude_modules, str):
-            # Leading global flags must become a scoped group once the pattern is not at the start.
+            # Python rejects global (?i) flags mid-pattern, so rescope them.
             regex += "|" + re.sub(r"^\(\?([aiLmsux]+)\)(.*)\Z", r"(?\1:\2)", exclude_modules, flags = re.DOTALL)
         else:
             # PEFT's list form: an exact path or a dotted suffix.

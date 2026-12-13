@@ -104,11 +104,9 @@ def _mixtral():
 
 
 @pytest.mark.parametrize("build, targets, flag, expected", [
-    # Conv1D projections, and c_proj shared by attention and MLP.
     (_gpt2, ["c_attn", "c_proj", "c_fc"], "finetune_mlp_modules", {"attn.c_attn", "attn.c_proj"}),
     (_gpt2, ["c_attn", "c_proj", "c_fc"], "finetune_attention_modules", {"mlp.c_fc", "mlp.c_proj"}),
     (_gpt2, ["c_attn"], "finetune_mlp_modules", {"attn.c_attn"}),
-    # fc1 / fc2 sit on the decoder layer itself, with no mlp ancestor.
     (_opt, ["q_proj", "v_proj", "fc1", "fc2"], "finetune_attention_modules", {"fc1", "fc2"}),
     (_opt, ["q_proj", "v_proj", "fc1", "fc2"], "finetune_mlp_modules", {"self_attn.q_proj", "self_attn.v_proj"}),
 ])
@@ -133,7 +131,7 @@ def test_routed_experts_follow_the_mlp_family():
 
 def test_peft_default_targets_follow_the_family_scope():
     from unsloth_zoo.cpu.loader import FastCPUModel
-    # GPT-2's PEFT default is c_attn alone, so switching attention off leaves nothing to train.
+    # PEFT's GPT-2 default is c_attn alone, so attention off leaves nothing to train.
     with pytest.raises(RuntimeError, match = "finetune_attention_modules = False"):
         FastCPUModel.get_peft_model(_gpt2(), r = 4, finetune_attention_modules = False, use_gradient_checkpointing = False)
     peft_model = FastCPUModel.get_peft_model(_gpt2(), r = 4, finetune_mlp_modules = False, use_gradient_checkpointing = False)
