@@ -111,7 +111,7 @@ def test_float32_scale_path_unchanged():
 @pytest.fixture
 def flush_denormal():
     if not torch.set_flush_denormal(True):
-        pytest.skip("CPU without denormal flushing support")
+        pytest.skip(reason = "torch.set_flush_denormal is unsupported on this CPU (needs SSE3 / ARM FZ), so the subnormal scale cannot be flushed")
     try:
         yield
     finally:
