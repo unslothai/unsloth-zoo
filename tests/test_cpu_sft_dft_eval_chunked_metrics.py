@@ -213,6 +213,13 @@ def test_compiled_forward_scores_without_breaks(tmp_path, monkeypatch):
     shifted = torch.nn.functional.pad(inputs["labels"], (0, 1), value = -100)[:, 1:]
     target._unsloth_cpu_sft_targets = shifted.clamp_min(0)
     model.eval()
+    # transformers < 5's enable_input_require_grads hook calls output.requires_grad_(), which fullgraph refuses; it
+    # is a no-op under no_grad and not part of the patched forward under test, so it is off for this check (each
+    # copy: enable_input_require_grads may have run more than once, and disable removes only the last).
+    hooks = model.get_input_embeddings()._forward_hooks
+    held = {k: h for k, h in hooks.items() if getattr(h, "__name__", "") == "make_inputs_require_grads"}
+    for k in held:
+        del hooks[k]
     try:
         with torch.no_grad():
             eager = model(input_ids = inputs["input_ids"], attention_mask = inputs["attention_mask"], use_cache = False)
@@ -222,6 +229,7 @@ def test_compiled_forward_scores_without_breaks(tmp_path, monkeypatch):
     finally:
         target.__dict__.pop("_unsloth_cpu_sft_targets", None)
         torch._dynamo.reset()
+        hooks.update(held)
     for key in ("log_probs", "entropy"):
         torch.testing.assert_close(got[key], eager[key], rtol = 1e-5, atol = 1e-5)
     assert torch.equal(got["correct"], eager["correct"])

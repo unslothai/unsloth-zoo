@@ -121,11 +121,9 @@ _WORKER = textwrap.dedent(
 
 
 def _free_port():
-    import socket
+    from _rendezvous_port import free_port
 
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    return free_port()
 
 
 def _unsloth_keeps_local_logits():
