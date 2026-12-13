@@ -366,3 +366,25 @@ def test_frozen_head_dpo_scores_only_completion_rows(tmp_path, monkeypatch, conf
     for name, grad in grads_s.items():
         scale = float(grad.abs().max()) or 1.0
         assert float((grads_c[name] - grad).abs().max()) / scale < 1e-5, name
+
+
+def test_score_mask_under_fullgraph_compile():
+    """Compiling the patched forward ignores the completion mask (data-dependent rows) and still matches eager."""
+    from unsloth_zoo.cpu import loader
+    from unsloth_zoo.cpu.trainer import _chunked_token_logps
+    model, _ = loader.FastCPUModel.from_pretrained(tiny_snapshot(), dtype = torch.float32, load_in_4bit = False)
+    model.lm_head.weight.requires_grad_(False)
+    torch._dynamo.reset()
+    compiled = torch.compile(model, fullgraph = True, backend = "eager")
+    g = torch.Generator().manual_seed(0)
+    ids = torch.randint(1, model.config.vocab_size, (2, 12), generator = g)
+    attention_mask = torch.ones_like(ids)
+    targets = torch.roll(ids, -1, dims = 1)
+    for kept in (10, 8, 5):
+        mask = torch.zeros_like(ids, dtype = torch.bool)
+        mask[:, 12 - kept // 2 - 1:-1] = True
+        eager = _chunked_token_logps(model, model, ids, attention_mask, targets, score_mask = mask)
+        out = _chunked_token_logps(model, compiled, ids, attention_mask, targets, score_mask = mask)
+        _close(out["log_probs"][mask], eager["log_probs"][mask], 1e-5, "log_probs")
+        _close(out["mean_logits"][mask], eager["mean_logits"][mask], 1e-5, "mean_logits")
+        assert torch.count_nonzero(eager["log_probs"][~mask]) == 0

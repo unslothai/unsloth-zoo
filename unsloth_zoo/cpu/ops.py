@@ -1826,7 +1826,8 @@ def patch_chunked_causal_lm_loss(model):
             # targets[:, t] is scored by position t: L - 1 targets (ORPO) drop the last position, L (DPO / KTO) keep it.
             hidden = hidden[:, :length].to(head_weight.dtype)
             wanted = ("mean_logits", "log_sum_sq_probs") if vars(self).get("_unsloth_cpu_logps_sq", False) else ("mean_logits",)
-            keep = vars(self).get("_unsloth_cpu_logps_mask", None)
+            # Compiled: a data-dependent row count breaks the graph (fullgraph raises), so score every row.
+            keep = None if torch.compiler.is_compiling() else vars(self).get("_unsloth_cpu_logps_mask", None)
             if keep is not None and keep.shape != logps_targets.shape:
                 keep = None
             log_probs, _, sq, mean_logits, _ = cpu_chunked_log_probs(
