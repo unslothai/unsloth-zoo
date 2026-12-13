@@ -57,7 +57,10 @@ _WORKER = textwrap.dedent(
     cases = {
         "labels": dict(labels = ids.clone()),
         "completion": dict(labels = ids.masked_fill(torch.arange(24) < 16, -100)),
-        "shifted": dict(labels = ids.clone(), shift_labels = torch.nn.functional.pad(ids[:, 1:], (0, 1), value = -100)),
+        # Pre-shifted targets that differ from labels shifted by one: the path must score shift_labels, not labels.
+        "shifted": dict(labels = ids.clone(), shift_labels = torch.nn.functional.pad(ids.roll(3, 1)[:, 1:], (0, 1), value = -100)),
+        # logits_to_keep scores only the last positions: the stock forward, so the loss matches it.
+        "keep": dict(labels = ids[:, -8:].contiguous(), logits_to_keep = 8),
     }
     ref = {}
     for key, kw in cases.items():
@@ -97,6 +100,19 @@ _WORKER = textwrap.dedent(
     finally:
         model._unsloth_cpu_chunked_ce_active = False
     result["ignored"] = dict(nan = bool(torch.isnan(out.loss)), ce = tp_native.VOCAB_PARALLEL_CALLS["cross_entropy"] - before["cross_entropy"])
+    # A hook on rank 0 only: every rank keeps the stock forward together instead of entering different collectives.
+    handle = model.lm_head.register_forward_hook(lambda *a: None) if rank == 0 else None
+    before = dict(tp_native.VOCAB_PARALLEL_CALLS)
+    model._unsloth_cpu_chunked_ce_active = True
+    try:
+        out = model(input_ids = ids, labels = ids.clone())
+    finally:
+        model._unsloth_cpu_chunked_ce_active = False
+    out.loss.backward()
+    if handle is not None:
+        handle.remove()
+    result["rank_hook"] = dict(gather = tp_native.VOCAB_PARALLEL_CALLS["gather"] - before["gather"],
+                               ce = tp_native.VOCAB_PARALLEL_CALLS["cross_entropy"] - before["cross_entropy"])
     with open(out_path + f".{rank}", "w") as f:
         json.dump(result, f)
     dist.destroy_process_group()
@@ -151,10 +167,12 @@ def test_cpu_sft_vocab_parallel_head_scores_shards_like_one_process(tmp_path):
         assert p.returncode == 0, log[-4000:]
     for rank in range(2):
         res = json.loads((tmp_path / f"result.json.{rank}").read_text())
-        for key in ("labels", "completion", "shifted"):
+        for key in ("labels", "completion", "shifted", "keep"):
             r = res[key]
-            assert r["gather"] == 0 and r["ce"] == 1, (rank, key, r)
+            sharded = key != "keep"
+            assert (r["gather"], r["ce"]) == ((0, 1) if sharded else (1, 0)), (rank, key, r)
             assert r["loss"] == pytest.approx(r["ref"], rel = 1e-5), (rank, key, r)
+        assert res["rank_hook"] == {"gather": 1, "ce": 0}, (rank, res["rank_hook"])
         assert res["ignored"] == {"nan": True, "ce": 0}, (rank, res["ignored"])
 
 

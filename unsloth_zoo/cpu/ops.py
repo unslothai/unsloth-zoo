@@ -1804,24 +1804,32 @@ def _logits_to_keep_as_index(model, input_ids, inputs_embeds, logits_to_keep):
     return torch.arange(length - logits_to_keep, length, device = tokens.device)
 
 
-def _vocab_parallel_ce(head):
-    """unsloth's vocab-parallel CE for a vocab-sharded lm_head, else None: the head's own forward all-gathers the logits."""
+def _vocab_parallel_ce(head, eligible = lambda: True):
+    """unsloth's vocab-parallel CE for a vocab-sharded lm_head, else None: the head's own forward all-gathers the logits.
+    eligible() is this rank's say on the batch; every tp rank must agree before either path enters its collectives."""
     tp_native = sys.modules.get("unsloth.models.tp_native")
     active = getattr(tp_native, "vocab_parallel_active", None)
     if active is None or not getattr(head, "_unsloth_vocab_parallel", False) or not active(head):
         return None
-    forward = vars(head).get("forward", None)
-    if getattr(forward, "__func__", None) is not getattr(tp_native, "_vocab_head_forward", None) or any(
-        getattr(head, name, None) for name in ("_forward_hooks", "_forward_pre_hooks", "_backward_hooks", "_backward_pre_hooks")
-    ):
-        return None  # a forward or hook layered over the head acts on the module call, which this path skips
     loss = tp_native.vocab_parallel_cross_entropy
     try:
         keeps = "recompute" in inspect.signature(loss).parameters
     except (TypeError, ValueError):
         keeps = False
-    # Keep each rank's 1/tp logits for backward: recomputing the projection is slower on CPU than the gathered stock loss.
-    return functools.partial(loss, recompute = False) if keeps else None
+    if not keeps:
+        # Recomputing the projection in backward is slower on CPU than the gathered stock loss.
+        return None
+    forward = vars(head).get("forward", None)
+    ok = getattr(forward, "__func__", None) is getattr(tp_native, "_vocab_head_forward", None) and not any(
+        getattr(head, name, None) for name in ("_forward_hooks", "_forward_pre_hooks", "_backward_hooks", "_backward_pre_hooks")
+    ) and bool(eligible())  # a forward or hook layered over the head acts on the module call, which this path skips
+    group = vars(head).get("_unsloth_tp_group", None)
+    if group is not None and torch.distributed.is_available() and torch.distributed.is_initialized():
+        # A hook on one rank only would otherwise send that rank to the logits gather and the rest to the CE reduce.
+        flag = torch.tensor([int(ok)], dtype = torch.int32)
+        torch.distributed.all_reduce(flag, op = torch.distributed.ReduceOp.MIN, group = group)
+        ok = bool(flag.item())
+    return functools.partial(loss, recompute = False) if ok else None
 
 
 def chunked_ce_head_ready(model):
@@ -1925,12 +1933,18 @@ def patch_chunked_causal_lm_loss(model):
             return result
         vocab_ce = None
         if head_weight is None and packed_head is None and transform is not None and torch.is_grad_enabled() \
-                and getattr(self, "_unsloth_cpu_chunked_ce_active", False) and kwargs.get("ignore_index", -100) == -100:
-            vocab_ce = _vocab_parallel_ce(head)
-            targets = shift_labels if shift_labels is not None else labels[..., 1:] if labels is not None else None
-            # No supervised target: keep the stock loss (NaN mean, as chunked CE and transformers return).
-            if vocab_ce is not None and (targets is None or not (targets != -100).any()):
-                vocab_ce = None
+                and getattr(self, "_unsloth_cpu_chunked_ce_active", False) and not torch.compiler.is_compiling():
+            def eligible():
+                # The stock forward selects logits_to_keep positions; this path scores every position.
+                if kwargs.get("ignore_index", -100) != -100 or not isinstance(logits_to_keep, int) or logits_to_keep != 0:
+                    return False
+                given = shift_labels if shift_labels is not None else labels
+                tokens = input_ids if input_ids is not None else inputs_embeds
+                if given is None or tokens is None or given.shape[-1] != tokens.shape[1]:
+                    return False
+                # No supervised target: keep the stock loss (NaN mean, as chunked CE and transformers return).
+                return bool((given if shift_labels is not None else given[..., 1:]).ne(-100).any())
+            vocab_ce = _vocab_parallel_ce(head, eligible)
         if (labels is None and shift_labels is None) or not torch.is_grad_enabled() \
                 or not getattr(self, "_unsloth_cpu_chunked_ce_active", False) \
                 or (head_weight is None and packed_head is None and vocab_ce is None):
