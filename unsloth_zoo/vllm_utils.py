@@ -2633,7 +2633,7 @@ def patch_vllm_graph_capture():
             gc.collect = original_gc_collect
     pass
 
-    def wrap(load, tag, gc_cleanup = True):
+    def wrap(load, tag, gc_cleanup = True, absent_ok = None):
         try:
             cls, log = load()
             original = cls.capture_model
@@ -2665,6 +2665,10 @@ def patch_vllm_graph_capture():
             pass
             capture_model._unsloth_graph_capture = True
             cls.capture_model = capture_model
+        except ModuleNotFoundError as e:
+            # vLLM 0.35 removed the V1 runner module; Model Runner V2 is patched instead.
+            if absent_ok is None or e.name != absent_ok:
+                print(f"Unsloth: Could not patch vLLM {tag.upper()} graph capture: {e}")
         except Exception as e:
             print(f"Unsloth: Could not patch vLLM {tag.upper()} graph capture: {e}")
     pass
@@ -2686,11 +2690,11 @@ def patch_vllm_graph_capture():
         from vllm.worker.model_runner import GPUModelRunnerBase, logger
         return GPUModelRunnerBase, logger
 
-    wrap(load_v1, "v1")
     try:
         has_v2 = importlib.util.find_spec("vllm.v1.worker.gpu.model_runner") is not None
     except (ImportError, ValueError):
         has_v2 = False
+    wrap(load_v1, "v1", absent_ok = "vllm.v1.worker.gpu_model_runner" if has_v2 else None)
     if has_v2:
         wrap(load_v2, "v2", gc_cleanup = False)
     # vLLM v0 is deprecated in vLLM v0.11.0.
