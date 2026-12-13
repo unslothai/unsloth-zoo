@@ -221,3 +221,49 @@ def test_bf16_sft_ce_hidden_gradient_avoids_emulated_bf16_gemm(monkeypatch, nati
     ref.backward()
     torch.testing.assert_close(total, ref.detach(), atol = 1e-3, rtol = 1e-3)
     torch.testing.assert_close(grad_hidden.float(), h.grad, atol = 2e-2, rtol = 2e-2)
+
+
+def test_fp32_hidden_under_bf16_autocast_avoids_emulated_bf16_gemm(monkeypatch):
+    # fp32 masters under bf16 autocast: autocast would cast the hidden gradient GEMM to bf16; same bits as that GEMM's
+    # bf16 operands and bf16 result, formed in fp32.
+    monkeypatch.setattr(ops, "_native_bf16_gemm", lambda: False)
+    monkeypatch.setattr(ops, "_FP32_HEAD_BLOCK_ELEMENTS", 7 * 24)
+    torch.manual_seed(0)
+    n, hdim, vocab = 5, 24, 40
+    hidden, weight = torch.randn(n, hdim), torch.randn(vocab, hdim)
+    labels = torch.randint(0, vocab, (n,))
+    mode, seen = _head_mm_dtypes(hdim)
+    with torch.autocast("cpu", dtype = torch.bfloat16), mode:
+        _, grad_hidden, _ = ops._chunked_ce_forward_loop(hidden, weight, labels, 2, -100, True, False, False,
+                                                        amp_dtype = torch.bfloat16)
+    assert seen == [torch.float32] * 6 * 3
+    assert grad_hidden.dtype == torch.float32 and torch.equal(grad_hidden, grad_hidden.bfloat16().float())
+    h = hidden.requires_grad_()
+    with torch.autocast("cpu", dtype = torch.bfloat16):
+        logits = h @ weight.t()
+    torch.nn.functional.cross_entropy(logits.float(), labels, reduction = "sum").backward()
+    torch.testing.assert_close(grad_hidden, h.grad, atol = 2e-2, rtol = 2e-2)
+
+
+def test_float64_head_gradient_stays_float64(monkeypatch):
+    monkeypatch.setattr(ops, "_native_bf16_gemm", lambda: False)
+    torch.manual_seed(0)
+    hidden = torch.randn(4, 8, dtype = torch.float64).requires_grad_()
+    weight = torch.randn(12, 8, dtype = torch.float64)
+    targets = torch.randint(0, 12, (4,))
+    mode, seen = _head_mm_dtypes(8)
+    with mode:
+        lp = ops.cpu_chunked_log_probs(hidden, weight, None, targets, 1.0, None, outputs = ())[0]
+    assert seen == [torch.float64]  # one fp64 GEMM, not fp32 blocks
+
+
+def test_bf16_log_probs_gradient_compiles_fullgraph():
+    # The real capability probe reads /proc/cpuinfo (or runs a subprocess): forward must not call it while tracing.
+    torch.manual_seed(0)
+    hidden = torch.randn(6, 16).bfloat16().requires_grad_()
+    weight, targets = torch.randn(32, 16).bfloat16(), torch.randint(0, 32, (6,))
+    fn = lambda h: ops.cpu_chunked_log_probs(h, weight, None, targets, 1.0, None, outputs = ())[0]  # noqa: E731
+    torch._dynamo.reset()
+    out = torch.compile(fn, fullgraph = True, backend = "eager")(hidden)
+    out.sum().backward()
+    assert hidden.grad is not None and torch.isfinite(hidden.grad.float()).all()
