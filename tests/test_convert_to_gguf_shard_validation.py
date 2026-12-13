@@ -85,11 +85,11 @@ def _touch_shards(directory: Path, stem: str, total: int) -> None:
         (directory / f"{stem}-{index:05d}-of-{total:05d}.gguf").write_bytes(b"OLD")
 
 
-def _convert(llama_cpp, tmp_path: Path, own_shards: int):
+def _convert(llama_cpp, tmp_path: Path, own_shards: int, name: str = "model"):
     model_dir = tmp_path / "model"
     _write_model(model_dir)
     return llama_cpp.convert_to_gguf(
-        model_name = str(tmp_path / "out" / "model"),
+        model_name = str(tmp_path / "out" / name),
         input_folder = str(model_dir),
         converter_location = str(_write_splitting_converter(tmp_path, own_shards)),
         quantization_type = "bf16",
@@ -168,3 +168,15 @@ def test_a_stale_shard_set_with_another_total_is_not_merged_with_the_new_export(
 
     with pytest.raises(RuntimeError, match = "mismatched total counts"):
         _convert(llama_cpp, tmp_path, own_shards = 2)
+
+
+@pytest.mark.skipif(os.name == "nt", reason = "Windows file names cannot hold a newline")
+def test_a_stem_with_a_newline_inside_still_collects_its_shards(llama_cpp, tmp_path):
+    (tmp_path / "out").mkdir()
+
+    outputs, _ = _convert(llama_cpp, tmp_path, own_shards = 2, name = "mo\ndel")
+
+    assert sorted(Path(p).name for p in outputs) == [
+        "mo\ndel.BF16-00001-of-00002.gguf",
+        "mo\ndel.BF16-00002-of-00002.gguf",
+    ]

@@ -6803,7 +6803,7 @@ GGUF_CONDITIONAL_ADVISORY_KEYS = (
 # load_hparams returns early for these, so the gate must not fire on a projector; clip is the dummy architecture every mmproj file carries.
 GGUF_METADATA_EXEMPT_ARCHITECTURES = frozenset(("clip",))
 
-_GGUF_SHARD_PATTERN = re.compile(r"^(?P<stem>.+)-(?P<index>\d{5})-of-(?P<total>\d{5})\.gguf$")
+_GGUF_SHARD_PATTERN = re.compile(r"^(?P<stem>.+)-(?P<index>\d{5})-of-(?P<total>\d{5})\.gguf$", re.DOTALL)
 
 # The first and last tensor are always added on top, so the floor is 2.
 GGUF_VERIFY_SAMPLE_DEFAULT = 8
