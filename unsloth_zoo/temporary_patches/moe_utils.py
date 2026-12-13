@@ -2297,7 +2297,7 @@ def _mxfp4_expert_layout(source, proj_type, hidden_dim, model_type, experts_modu
     if not is_packed_expert_param(param) or param.requires_grad:
         return None
     transposed = packed_param_transposed(param)
-    if torch.compiler.is_compiling():
+    if _TRACE_MXFP4_LAYOUT and torch.compiler.is_compiling():
         # In-graph cache creation makes the first compile guard on its absence: each block recompiles on call 2.
         transpose_b = _mxfp4_layout_transpose(param, proj_type, hidden_dim, model_type, transposed, experts_module)
         return None if transpose_b is None else (param, transpose_b)
@@ -2551,6 +2551,8 @@ def _torch_version_tuple():
 _TORCH_IS_CUDA_BUILD = not is_rocm_torch(torch)
 _TORCH_GROUPED_MM_SM90_ONLY = _TORCH_IS_CUDA_BUILD and _torch_version_tuple() == (2, 8)
 _TORCH_GROUPED_MM_FALLS_BACK = _TORCH_IS_CUDA_BUILD and _torch_version_tuple() >= (2, 9)
+# torch 2.6 Dynamo raises InternalTorchDynamoError tracing the packed layout derivation: it keeps the cache path.
+_TRACE_MXFP4_LAYOUT = _torch_version_tuple() >= (2, 7)
 
 
 def _grouped_mm_falls_back_internally(device_type, kind):

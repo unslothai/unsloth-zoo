@@ -229,6 +229,7 @@ def test_layout_and_compute_dtype_trace_without_a_graph_break():
     assert mu._mxfp4_expert_layout(experts.gate_up_proj, "gate_up", 64, None, experts) == eager
 
 
+@pytest.mark.skipif(not mu._TRACE_MXFP4_LAYOUT, reason = "torch < 2.7 keeps the module cache under compile")
 def test_layout_trace_does_not_recompile_on_the_second_call():
     from torch._dynamo.testing import CompileCounter
 
