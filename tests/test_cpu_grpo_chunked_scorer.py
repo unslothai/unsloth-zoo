@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU GRPO on TRL's dense scorer (TRL <= 1.15, before its fused LM head): with a frozen fp32 lm_head the completion
-log-probs and entropies come from the last hidden state in row chunks, equal to TRL's full-logits scorer."""
+"""Chunked CPU GRPO scorer must match TRL's dense full-logits scorer (TRL <= 1.15, before its fused LM head)."""
 
 import dataclasses
 import os
@@ -66,7 +65,7 @@ def _batch(model, tokenizer, seed = 0):
     vocab = model.get_output_embeddings().weight.shape[0] if hasattr(model.get_output_embeddings(), "weight") else 1000
     ids = torch.randint(3, min(vocab, 1000), (4, 21), generator = g)
     mask = torch.ones_like(ids)
-    mask[0, :3] = 0  # left-padded prompt
+    mask[0, :3] = 0
     return ids, mask, 9
 
 

@@ -1994,7 +1994,7 @@ def patch_chunked_causal_lm_loss(model):
             batch_size, length = logps_targets.shape
             rollout = vars(self).get("_unsloth_cpu_logps_rollout", None)
             if rollout is not None:
-                # GRPO: the last `length` input tokens, each scored by the position before it, at TRL's temperature.
+                # GRPO: the last `length` input tokens, each scored by the position before it.
                 temperature, entropy = rollout
                 hidden = hidden[:, -length - 1:-1].to(head_weight.dtype)
                 log_probs, ent, _, _, _ = cpu_chunked_log_probs(

@@ -1392,10 +1392,7 @@ _GRPO_SCORER_ARGS = ("model", "input_ids", "attention_mask", "logits_to_keep", "
 
 
 def _grpo_chunked_scorer(trainer, original, arity):
-    """TRL's dense GRPO _get_per_token_logps_and_entropies (0.2x to 1.15, before its fused LM head) without the
-    [B, T, V] logits: the completion log-probs (and detached entropies) at TRL's temperature from the last hidden
-    state in row chunks. A trainable or non-fp32 lm_head, CPU autocast, vision / extra inputs, a differentiable
-    entropy bonus or the MoE aux loss keep TRL's own scorer."""
+    """TRL's dense GRPO scorer without the [B, T, V] logits: log-probs and entropies from the last hidden state, in row chunks."""
     from .ops import _plain_head_weight
 
     @functools.wraps(original)
@@ -1433,7 +1430,6 @@ def _grpo_chunked_scorer(trainer, original, arity):
 
 
 def _install_grpo_chunked_scorer(trainer):
-    """Stock TRL GRPOTrainer whose scorer still builds the full logits and log-softmaxes them (TRL <= 1.15)."""
     import inspect
     name = "_get_per_token_logps_and_entropies"
     method = getattr(type(trainer), name, None)
