@@ -1671,31 +1671,21 @@ class FastCPUModel:
             target_modules = _with_fused_projections(list(target_modules), leaf_names)
         attention = kwargs.get("finetune_attention_modules", True)
         mlp = kwargs.get("finetune_mlp_modules", True)
-        # Match GPU FastModel.get_peft_model: skipping this would still train the disabled family.
-        if (
-            not remapped_targets and (not attention or not mlp)
-            and isinstance(target_modules, list) and all("." not in name for name in target_modules)
-        ):
-            from ..peft_utils import get_peft_regex
-            from peft.tuners.tuners_utils import check_target_module_exists
-
-            matcher = get_peft_regex(
-                model,
-                finetune_vision_layers = kwargs.get("finetune_vision_layers", True),
-                finetune_language_layers = kwargs.get("finetune_language_layers", True),
-                finetune_attention_modules = attention,
-                finetune_mlp_modules = mlp,
-                target_modules = target_modules,
-                # PEFT adapts GPT-2 style Conv1D projections too.
-                extra_linear_types = _conv1d_types(),
+        if not attention and not mlp and target_modules != "all-linear":
+            raise RuntimeError(
+                "Unsloth: No modules to finetune - please select to finetune the attention and/or the mlp modules!"
             )
-            # PEFT skips the layer filter for exact module paths, so layers_to_transform is applied here.
-            scope = LoraConfig(target_modules = target_modules, layers_to_transform = layers_to_transform,
-                               layers_pattern = layers_pattern)
-            target_modules = [
-                name for name, _ in model.named_modules()
-                if re.fullmatch(matcher, name) and check_target_module_exists(scope, name)
-            ]
+        if not remapped_targets and not (attention and mlp):
+            if target_modules is None:
+                # PEFT's per-architecture default (MPT Wqkv, GPT-2 c_attn), resolved so the family scope applies.
+                from peft.utils.constants import TRANSFORMERS_MODELS_TO_LORA_TARGET_MODULES_MAPPING
+                default = TRANSFORMERS_MODELS_TO_LORA_TARGET_MODULES_MAPPING.get(
+                    getattr(model.config, "model_type", None))
+                target_modules = list(default) if default else None
+            # Full paths and regex strings already name what to train; "all-linear" means every family, as on GPU.
+            if isinstance(target_modules, list) and all("." not in name for name in target_modules):
+                kwargs["exclude_modules"] = _exclude_disabled_family(
+                    model, target_modules, attention, mlp, kwargs.get("exclude_modules"))
         for key in ("finetune_vision_layers", "finetune_language_layers", "finetune_attention_modules",
                     "finetune_mlp_modules", "temporary_location", "qat_scheme"):
             kwargs.pop(key, None)
@@ -1803,12 +1793,49 @@ def _with_fused_projections(target_modules, leaf_names):
     return out
 
 
-def _conv1d_types():
-    try:
-        from transformers.pytorch_utils import Conv1D
-    except ImportError:
-        return ()
-    return (Conv1D,)
+_ATTENTION_PATH = re.compile(r"attention|attn")
+# Mamba / ShortConv mixers stand in for attention and hold the MLP-like projections too.
+_EITHER_FAMILY_PATH = re.compile(r"(?:^|\.)(?:mixer|conv)(?:\.|$)")
+
+
+def _exclude_disabled_family(model, target_modules, attention, mlp, exclude_modules = None):
+    """exclude_modules regex for the target leaves in the switched-off family (GPU's leaf-list rule: a path naming
+    attention / attn is attention, the rest MLP). The leaf targets stay, so layers_to_transform and layer_replication
+    still apply in PEFT."""
+    from peft import LoraConfig
+    from peft.tuners.tuners_utils import check_target_module_exists
+    probe = LoraConfig(target_modules = target_modules)
+    kept, dropped = [], []
+    for name, _ in model.named_modules():
+        if not name or not check_target_module_exists(probe, name):
+            continue
+        lowered = name.lower()
+        if _EITHER_FAMILY_PATH.search(lowered):
+            enabled = attention or mlp
+        elif _ATTENTION_PATH.search(lowered):
+            enabled = attention
+        else:
+            enabled = mlp
+        (kept if enabled else dropped).append(name)
+    if not dropped:
+        return exclude_modules
+    if not kept:
+        family = "attention" if not attention else "mlp"
+        raise RuntimeError(
+            f"Unsloth: target_modules = {target_modules} only selects {family} modules, which "
+            f"finetune_{family}_modules = False switches off. Add the other family's projections to target_modules."
+        )
+    # Layer indices generalised so layers added by layer_replication are excluded too.
+    regex = "|".join(sorted({re.sub(r"\\\.\d+(?=\\\.|$)", r"\\.\\d+", re.escape(n)) for n in dropped}))
+    if any(re.fullmatch(regex, n) for n in kept):
+        regex = "|".join(re.escape(n) for n in dropped)
+    if exclude_modules:
+        if isinstance(exclude_modules, str):
+            regex += "|" + exclude_modules
+        else:
+            # PEFT's list form: an exact path or a dotted suffix.
+            regex += "|" + "|".join(rf"(?:.*\.)?{re.escape(m)}" for m in exclude_modules)
+    return "(?:" + regex + ")"
 
 
 def _install_wrapped_linear_lora(model):

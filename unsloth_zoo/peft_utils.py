@@ -189,7 +189,6 @@ def get_peft_regex(
     attention_tags             : List[str] = ["self_attn", "attention", "attn", "mixer",],
     mlp_tags                   : List[str] = ["mlp", "feed_forward", "ffn", "dense", "mixer",],
     finetune_audio_layers      : bool = False,
-    extra_linear_types         : tuple = (),
 ) -> str:
     """
     Create a regex pattern to apply LoRA to only select layers of a model.
@@ -209,8 +208,7 @@ def get_peft_regex(
     modules = model.named_modules()
     linear_modules = [
         name for name, module in modules
-        if (isinstance(module, torch.nn.Linear) and _linear_forward_returns_tensor(type(module)))
-        or (extra_linear_types and isinstance(module, extra_linear_types))
+        if isinstance(module, torch.nn.Linear) and _linear_forward_returns_tensor(type(module))
     ]
 
     # Gemma4 ClippableLinear wraps nn.Linear as .linear child -- detect and add those
