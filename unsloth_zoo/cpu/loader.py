@@ -1618,7 +1618,9 @@ class FastCPUModel:
     ):
         from peft import LoraConfig, PeftModel, get_peft_model
 
-        # Raises before PEFT touches the model.
+        # LoRA specifies QAT here. Apply the same CPU check before touching even a reloaded adapter.
+        if "qat_scheme" in kwargs:
+            _pop_gpu_loader_kwargs({"qat_scheme": kwargs["qat_scheme"]})
         lora_dtype = _cpu_lora_dtype(kwargs.pop("lora_dtype", None))
         if isinstance(model, PeftModel):
             # Reloaded LoRA checkpoint: a second get_peft_model would reset the saved adapter weights.
