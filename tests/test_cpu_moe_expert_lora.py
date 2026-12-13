@@ -197,6 +197,44 @@ def test_regex_targets_say_experts_are_not_trained(capsys):
     assert "will NOT be trained" in capsys.readouterr().out
 
 
+def test_all_linear_with_one_explicit_stack_says_the_other_is_frozen(capsys):
+    model = _peft(_model("gpt_oss"), target_modules = "all-linear", target_parameters = ["mlp.experts.down_proj"])
+    assert sorted(_expert_wrappers(model)) == [f"model.layers.{i}.mlp.experts.down_proj" for i in (0, 1)]
+    out = capsys.readouterr().out
+    assert "does not reach the stacked MoE expert weights ['gate_up_proj']" in out
+
+
+def test_gemma4_moe_adapter_reloads(tmp_path):
+    from peft import PeftModel
+    from transformers import AutoConfig
+    import transformers
+    if not hasattr(transformers, "Gemma4ForConditionalGeneration"):
+        pytest.skip(reason = "this transformers has no Gemma 4")
+    try:
+        config = AutoConfig.from_pretrained("trl-internal-testing/tiny-Gemma4ForConditionalGeneration")
+    except Exception as error:
+        pytest.skip(reason = f"tiny Gemma 4 config unavailable offline: {error}")
+    text = config.text_config
+    text.enable_moe_block, text.num_experts, text.top_k_experts, text.moe_intermediate_size = True, 4, 2, 16
+
+    def build():
+        torch.manual_seed(0)
+        return transformers.Gemma4ForConditionalGeneration(config).float()
+    model = _peft(build(), finetune_vision_layers = True)
+    wrappers = _expert_wrappers(model)
+    assert len(wrappers) == 2 * text.num_hidden_layers
+    for module in wrappers.values():
+        torch.nn.init.normal_(module.lora_B["default"].weight, std = 0.05)
+    model.eval()
+    ids = torch.randint(0, 100, (1, 8), generator = torch.Generator().manual_seed(3))
+    with torch.no_grad():
+        expected = model(input_ids = ids).logits
+    model.save_pretrained(tmp_path)
+    reloaded = PeftModel.from_pretrained(build(), tmp_path).eval()
+    with torch.no_grad():
+        torch.testing.assert_close(reloaded(input_ids = ids).logits, expected, rtol = 0, atol = 1e-5)
+
+
 def test_dense_model_is_unchanged():
     model = _peft(_model("llama"))
     assert not _expert_wrappers(model)
