@@ -1,6 +1,20 @@
-"""GPT-OSS single-token decode on byte-packed expert stacks (UNSLOTH_MOE_EXPERTS_QUANTIZE=fp8_block / nvfp4, or
-load_in_fp8 on a 16-bit checkpoint) with no active expert LoRA: the routed kernel declines them, and the bf16 bmm
-fallback must hand them to the module forward (which dequantizes) instead of reading the uint8 codes."""
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""GPT-OSS decode fallback must send byte-packed (fp8_block / nvfp4) expert stacks to the module forward, not the bmm."""
 
 import pytest
 import torch
