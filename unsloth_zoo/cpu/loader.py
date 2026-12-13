@@ -2551,16 +2551,23 @@ def _save_keeps_live_layout(hf, entries):
     return set(reverted) == set(meta) and all(tuple(reverted[k].shape) == tuple(meta[k].shape) for k in meta)
 
 
-def _merged_weight(module, to_float):
-    """PEFT's own merge on a scratch copy of the base weight: bit-identical to merge_and_unload, live model unchanged."""
+def _merged_weight(module, to_float, float_adapters = False):
+    """PEFT's own merge on a scratch copy of the base weight: bit-identical to merge_and_unload, live model unchanged.
+    float_adapters: 16-bit adapter factors join on fp32 scratch too (PEFT returns the delta in the adapter dtype)."""
     base = module.get_base_layer()
     live = base.weight.data
     scratch = live.float() if to_float else live.clone()
+    adapters = [(p, p.data) for n, p in module.named_parameters() if float_adapters and not n.startswith("base_layer")
+                and p.dtype in (torch.bfloat16, torch.float16)]
     base.weight.data = scratch
+    for p, data in adapters:
+        p.data = data.float()
     try:
         module.merge()
     finally:
         base.weight.data = live
+        for p, data in adapters:
+            p.data = data
         module.merged_adapters.clear()
     return scratch
 
@@ -2784,7 +2791,7 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
         stored = owner in bf16_stored and out.endswith(".weight") and tensor.dtype == torch.bfloat16
         if owner in lora and key.endswith(".base_layer.weight"):
             to_float = stored or (target == torch.float32 and tensor.dtype in (torch.bfloat16, torch.float16))
-            make = functools.partial(_merged_weight, lora[owner], to_float)
+            make = functools.partial(_merged_weight, lora[owner], to_float, target == torch.float32)
             dtype = torch.float32 if to_float else tensor.dtype
         elif stored:
             make, dtype = (lambda t = tensor: t.detach().float()), torch.float32

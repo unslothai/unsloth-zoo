@@ -90,6 +90,23 @@ def test_bf16_base_lora_merges_in_float32(tmp_path, monkeypatch, stream):
 
 
 @pytest.mark.parametrize("stream", [True, False])
+def test_bf16_adapters_merge_in_float32(tmp_path, monkeypatch, stream):
+    from unsloth_zoo.cpu import loader
+    monkeypatch.setenv("UNSLOTH_CPU_STREAM_MERGE", "1" if stream else "0")
+    model = _model(torch.float32)
+    for name, param in model.named_parameters():
+        if ".lora_" in name:
+            param.data = param.data.bfloat16()  # lora_dtype = torch.bfloat16
+    reference = _reference(model)
+    loader.save_pretrained_merged(model, str(tmp_path / "fp32"), save_method = "merged_16bit", dtype = torch.float32)
+    tensors, _ = _read(tmp_path / "fp32")
+    floats = {k: v for k, v in tensors.items() if v.is_floating_point()}
+    worst = max((v - reference[k]).abs().max().item() for k, v in floats.items())
+    assert worst < 1e-6, worst
+    assert {p.dtype for n, p in model.named_parameters() if ".lora_" in n} == {torch.bfloat16}
+
+
+@pytest.mark.parametrize("stream", [True, False])
 def test_default_merged_16bit_stays_16bit(tmp_path, monkeypatch, stream):
     from unsloth_zoo.cpu import loader
     monkeypatch.setenv("UNSLOTH_CPU_STREAM_MERGE", "1" if stream else "0")
