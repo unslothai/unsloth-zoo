@@ -13749,7 +13749,10 @@ def _build_exact_verify_class(base, name, *cache_key):
             output = (_tree_attention(queries, keys, values, attention.scale, tree, invariant) if selection is None
                       else _qsa_tree_attention(queries, keys, values, attention.scale, selection))
             _VERIFY_STATE.tree_layers.add(id(cache))
-            return self._linear(attention.o_proj, output.transpose(0, 2, 1, 3).reshape(batch, length, -1) * mx.sigmoid(gate))
+            if prepared is None:
+                return self._linear(attention.o_proj, output.transpose(0, 2, 1, 3).reshape(batch, length, -1) * mx.sigmoid(gate))
+            gate = q_proj_output.reshape(batch, length, attention.num_attention_heads, 2, -1)[:, :, :, 1]
+            return self._linear(attention.o_proj, _gated_rows(output, gate).reshape(batch, length, -1))
         output = _invariant_attention(queries, keys, values, attention.scale, cache, "causal" if causal else mask,
                                       attend = _verify_invariant_attention(length)) if invariant else None
         if output is None and (length > 1 or padded):
@@ -13787,8 +13790,9 @@ def _build_exact_verify_class(base, name, *cache_key):
                 raise RuntimeError("a draft tree's QSA block needs the indexer's dense regime or admitted sparse trees")
             start = 0 if cache.index_keys is None else cache.index_keys.shape[1]
             if sparse:
-                first = mx.full((1, 1), cache.offset, mx.int32) if position_ids is None else position_ids[..., :1]
-                selection = _qsa_tree_select(indexer, self._linear(indexer.index_qk_proj, x), cache, first + tree.depth, tree)
+                at = (mx.full((1, 1), cache.offset, mx.int32) + tree.depth if position_ids is None
+                      else _tree_position_ids(tree.depth, cache.offset, position_ids))
+                selection = _qsa_tree_select(indexer, self._linear(indexer.index_qk_proj, x), cache, at, tree)
                 selection.split = _QSA_TREE_SPLIT.get((_qsa_tree_geometry(attention, cache.keys.dtype), length), False)
                 _VERIFY_STATE.tree_selection = selection
                 try:
@@ -13797,9 +13801,9 @@ def _build_exact_verify_class(base, name, *cache_key):
                     _VERIFY_STATE.tree_selection = None
             else:
                 output = base._qsa_attention(self, attention, x, cache, position_ids, mask)
-            # The commit appends its path's index keys again, at the positions its decode steps give them.
+            # The commit appends its path's index keys again, at their decode steps' positions (a sparse select's, anchor at 0).
             positions = cache.index_position_ids[..., start:]
-            cache._unsloth_tree_index = cache.index_keys[:, start:], positions[..., :1] + tree.depth
+            cache._unsloth_tree_index = cache.index_keys[:, start:], positions if sparse else positions[..., :1] + tree.depth
             _VERIFY_STATE.tree_layers.add((id(cache), "index"))
             return output
         cache_base = getattr(type(cache), "_unsloth_deferred_qsa_native", type(cache))
@@ -16596,6 +16600,11 @@ def _tree_position_ids(depth, offset, positions):
     ids = mx.contiguous(first + depth)
     _VERIFY_STATE.tree_positions = (depth, offset, positions, ids)
     return ids
+
+
+@mx.compile
+def _gated_rows(output, gate):
+    return output.transpose(0, 2, 1, 3) * mx.sigmoid(gate)
 
 
 @contextmanager
