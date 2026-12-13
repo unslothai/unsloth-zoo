@@ -272,8 +272,7 @@ def add_new_tokens(
     else:
         model.resize_token_embeddings(resize_target)
 
-    # A resize within the spare vocabulary rows can return the original packed
-    # GGUF head. Its weight is a fresh decode, so writes to it would be lost.
+    # A resize within spare vocab rows can keep the packed head; its weight is a fresh decode, so writes would be lost.
     head = model.get_output_embeddings()
     if new_vocab_length > old_length and getattr(head, "_unsloth_packed_lm_head", False):
         del old_output_embedding

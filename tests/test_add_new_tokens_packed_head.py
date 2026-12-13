@@ -1,12 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""add_new_tokens on a model whose untied lm_head is a packed GGUF head (Unsloth's gguf_packed = True load).
-
-Reading such a head's `weight` decodes a fresh tensor, so writes into it are lost. When the new tokens fit
-inside spare vocabulary rows (tokenizer shorter than the embedding, as with Qwen GGUFs: 151936 rows), the
-resize keeps the packed head and the initialised output rows used to be dropped silently."""
-
 import pytest
 import torch
 from torch import nn
@@ -72,7 +66,6 @@ def test_new_rows_inside_spare_vocab_reach_a_packed_head(method):
     pieces = [tokenizer(t, add_special_tokens = False).input_ids for t in new_tokens]
     add_new_tokens(model, tokenizer, new_tokens = new_tokens, method = method)
 
-    # Same module object, now a writable dense Linear holding the initialised rows.
     assert model.get_output_embeddings() is head and type(head) is nn.Linear
     weight = head.weight.double()
     assert weight.shape[0] == ROWS
@@ -85,7 +78,6 @@ def test_new_rows_inside_spare_vocab_reach_a_packed_head(method):
 
 
 def test_dense_head_and_growth_are_unchanged():
-    # A dense head keeps its object; growth past the rows already builds a new writable head.
     model, tokenizer = _build(ROWS - 8, packed = False)
     head = model.get_output_embeddings()
     add_new_tokens(model, tokenizer, new_tokens = ["<a>"])
