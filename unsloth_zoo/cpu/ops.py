@@ -1566,6 +1566,28 @@ def patch_causal_conv1d_fallback(model):
     return patched
 
 
+# Default chunks are ~64 MB of fp32 logits. fp32 head GEMMs (no native bf16) and MoE heads take at least this many
+# rows: every chunk pays two head GEMMs that stream the whole [V, H] head, and ~110-row chunks (151k vocab) made fp32
+# head + CE up to 47% slower than the unchunked loss on AVX2-only CPUs, while 1024 rows was faster than both. bf16 head
+# GEMMs keep the small chunks: 1024 rows was no faster there (EPYC 9B45, AVX512-BF16) and held ~1.2 GB more logits.
+_CE_MIN_ROWS = 1024
+
+
+def _ce_chunk_rows(vocab, min_rows = _CE_MIN_ROWS):
+    """Rows per CE chunk: an explicit UNSLOTH_CPU_CE_CHUNK_ELEMENTS keeps its exact rows (at least 16)."""
+    elements = os.environ.get("UNSLOTH_CPU_CE_CHUNK_ELEMENTS")
+    if elements is not None:
+        return max(16, int(elements) // max(1, vocab))
+    return max(min_rows, 16 * 1024 * 1024 // max(1, vocab))
+
+
+def _fp32_head_gemm(hidden, weight):
+    amp, amp_dtype = _cpu_autocast_state()
+    if amp and amp_dtype in (torch.bfloat16, torch.float16):
+        return False
+    return hidden.dtype == torch.float32 and weight.dtype == torch.float32
+
+
 def chunked_linear_cross_entropy(hidden, weight, labels, num_items_in_batch = None,
                                  ignore_index = -100, shift_labels = None, chunk_rows = None,
                                  softcap = None, logit_scale = 1.0, head_grad_link = None):
@@ -1593,8 +1615,7 @@ def chunked_linear_cross_entropy(hidden, weight, labels, num_items_in_batch = No
             rows = valid.nonzero().squeeze(-1)
             hidden, shift_labels = hidden.index_select(0, rows), shift_labels.index_select(0, rows)
     if chunk_rows is None:
-        # ~64 MB of fp32 logits per chunk.
-        chunk_rows = max(16, int(os.environ.get("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", 16 * 1024 * 1024)) // weight.shape[0])
+        chunk_rows = _ce_chunk_rows(weight.shape[0], _CE_MIN_ROWS if _fp32_head_gemm(hidden, weight) else 16)
     return _ChunkedLinearCrossEntropy.apply(
         hidden, weight, shift_labels, divisor, chunk_rows, ignore_index, float(softcap or 0.0), float(logit_scale),
         head_grad_link,
@@ -1782,16 +1803,6 @@ _MOE_CE_HEADS = {
 }
 
 
-# 1024-row floor: measured faster than the stock head + CE (fp32, bf16); the ~110-row default was up to 47% slower in fp32.
-_MOE_CE_MIN_ROWS = 1024
-
-
-def _moe_ce_chunk_rows(weight):
-    if "UNSLOTH_CPU_CE_CHUNK_ELEMENTS" in os.environ:
-        return None
-    return max(_MOE_CE_MIN_ROWS, 16 * 1024 * 1024 // max(1, weight.shape[0]))
-
-
 def patch_chunked_causal_lm_loss(model):
     """Routes training forwards with labels through chunked_linear_cross_entropy, per instance; logits come back None,
     so unsloth_zoo.cpu.trainer makes TRL skip logits-only metrics. Returns True when installed."""
@@ -1905,7 +1916,7 @@ def patch_chunked_causal_lm_loss(model):
                 hidden, head_weight, labels,
                 num_items_in_batch = num_items_in_batch, shift_labels = shift_labels, ignore_index = ignore_index,
                 softcap = softcap, logit_scale = logit_scale, head_grad_link = link,
-                chunk_rows = _moe_ce_chunk_rows(head_weight) if moe else None,
+                chunk_rows = _ce_chunk_rows(head_weight.shape[0]) if moe else vars(self).get("_unsloth_cpu_ce_chunk_rows"),
             )
         return CausalLMOutputWithPast(
             loss = loss, logits = None,

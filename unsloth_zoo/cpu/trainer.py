@@ -666,11 +666,12 @@ def _layer_widths(text, hidden, heads, layers):
     return widths
 
 
-def _activation_bytes_without_checkpointing(model, batch, length, chunked = False, parts = False):
+def _activation_bytes_without_checkpointing(model, batch, length, chunked = False, parts = False, ce_floor = None):
     """Upper estimate of RAM one batch x length micro-batch needs without checkpointing: 9 hidden + 3 kv +
     4 intermediate per token per layer, doubled for fp32 upcasts and LoRA (Qwen3 0.6B LoRA frees 1.3-1.8x
     the undoubled figure); plus the loss, which checkpointing does not shrink: one chunk of fp32 logits with
-    the chunked CE, else full logits with their fp32 upcast, log-softmax and gradient. Eager or
+    the chunked CE (ce_floor: whether it takes the fp32 1024-row floor, default for fp32 weights), else full logits
+    with their fp32 upcast, log-softmax and gradient. Eager or
     non-SDPA/flash attention adds heads x length^2 fp32 softmax, doubled."""
     config = getattr(model, "config", None)
     text = getattr(config, "get_text_config", lambda: config)()
@@ -688,7 +689,8 @@ def _activation_bytes_without_checkpointing(model, batch, length, chunked = Fals
     widest = 2 * max(widths) * element * batch * length
     vocab = getattr(text, "vocab_size", None) or 0
     if chunked:
-        rows = max(16, int(os.environ.get("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", 16 * 1024 * 1024)) // max(1, vocab))
+        from .ops import _CE_MIN_ROWS, _ce_chunk_rows
+        rows = _ce_chunk_rows(vocab, _CE_MIN_ROWS if (element == 4 if ce_floor is None else ce_floor) else 16)
         loss = min(rows, batch * length) * vocab * (4 + element)
     else:
         loss = batch * length * vocab * (element + 12)
@@ -740,6 +742,11 @@ def _trl_flattens_batch(model, training_args):
     return bool(set(getattr(text, "layer_types", None) or []) - {"full_attention", "sliding_attention"})
 
 
+def _chunked_ce_candidates(model):
+    base = getattr(model, "base_model", None)
+    return [m for m in (model, base, getattr(base, "model", None)) if isinstance(m, torch.nn.Module)]
+
+
 def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
     """use_gradient_checkpointing = "unsloth" on CPU means offloading to host RAM, which is where activations already
     live, so it is plain recomputation (one more forward per step). When the activations of a full micro-batch fit in
@@ -747,8 +754,10 @@ def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
     True / False from the user, or UNSLOTH_CPU_AUTO_GC=0, keep theirs."""
     if not isinstance(model, torch.nn.Module) or not _args_checkpointing(training_args):
         return None
-    # Each trainer decides partial checkpointing for its own lengths.
+    # Each trainer decides partial checkpointing and CE chunk rows for its own lengths.
     restore_partial_checkpointing(model)
+    for candidate in _chunked_ce_candidates(model):
+        vars(candidate).pop("_unsloth_cpu_ce_chunk_rows", None)
     if (getattr(training_args, "gradient_checkpointing_kwargs", None) or {}).get("selective"):
         return None  # TRL's selective checkpointing wraps every layer and needs gradient_checkpointing kept on
     choice = getattr(model, "_unsloth_cpu_gradient_checkpointing", None)
@@ -768,7 +777,7 @@ def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
     chunked = not custom_loss and not (getattr(training_args, "label_smoothing_factor", 0) or 0) and \
         str(_name(getattr(training_args, "loss_type", None) or "nll")) == "nll" and any(
         candidate is not None and vars(candidate).get("_unsloth_cpu_chunked_ce", False) and chunked_ce_head_ready(candidate)
-        for candidate in (model, getattr(model, "base_model", None), getattr(getattr(model, "base_model", None), "model", None)))
+        for candidate in _chunked_ce_candidates(model))
     # Flattened into one row, eager / math-path scores scale with (batch x length)^2, not batch x length^2.
     if _trl_flattens_batch(model, training_args):
         batch, length = 1, batch * length
@@ -781,11 +790,15 @@ def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
         multiple = 128 if attention == "sdpa" else None
     if isinstance(multiple, int) and not isinstance(multiple, bool) and multiple > 1:
         length = -(-length // multiple) * multiple
-    estimate = _activation_bytes_without_checkpointing(model, batch, length, chunked, parts = True)
+    # bf16 / fp16 autocast and packed heads never take the fp32 chunk floor.
+    head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
+    from .ops import _plain_head_weight
+    amp = bool(getattr(training_args, "bf16", False) or getattr(training_args, "fp16", False))
+    ce_floor = False if amp or _plain_head_weight(head) is None else None
+    estimate = _activation_bytes_without_checkpointing(model, batch, length, chunked, parts = True, ce_floor = ce_floor)
     available = available_ram()
     if estimate is None or available is None:
         return None
-    needed = estimate[0]
     ranks = 1
     try:
         ranks = max(1, int(os.environ.get("LOCAL_WORLD_SIZE", "1")))
@@ -796,6 +809,19 @@ def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
     for parameter in model.parameters():
         if parameter.requires_grad:
             states += parameter.numel() * (2 * parameter.element_size() + 8)
+    if chunked and ce_floor is None:
+        # Checkpointing cannot shrink the loss: when 1024-row fp32 chunks would not fit even with every layer
+        # recomputed, keep the small (~64 MB) chunks.
+        small = _activation_bytes_without_checkpointing(model, batch, length, chunked, parts = True, ce_floor = False)
+        _, loss, layers, kept_input, widest = estimate
+        if small is not None and loss > small[1] and \
+                loss + layers * kept_input + widest > (available - states * ranks) // 2 // ranks:
+            from .ops import _ce_chunk_rows
+            vocab = getattr(getattr(getattr(model, "config", None), "get_text_config", lambda: None)(), "vocab_size", 0)
+            for candidate in _chunked_ce_candidates(model):
+                candidate._unsloth_cpu_ce_chunk_rows = _ce_chunk_rows(vocab or 0, 16)
+            estimate = small
+    needed = estimate[0]
     if needed * ranks > (available - states * ranks) // 2:
         return _partial_cpu_gradient_checkpointing(model, training_args, estimate, (available - states * ranks) // 2 // ranks)
     _args_checkpointing_off(training_args)
