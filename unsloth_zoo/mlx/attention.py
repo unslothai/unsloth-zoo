@@ -1249,6 +1249,267 @@ def split_attention(queries, keys, values, block_indices, query_ends, scale, row
                  threadgroup = (D, 1, 1), output_shapes = [queries.shape], output_dtypes = [queries.dtype])[0]
 
 
+# A draft tree's dense attention, its prefix read once for every 8 rows: a threadgroup per (8 rows, prefix split,
+# KV head) stages 16 keys and values at a time and each simdgroup scores one row's GQA heads as an 8x8-fragment row block, with fp32
+# online softmax. Padded rows keep a fragment's lanes on distinct banks.
+_TREE_SPLIT_SOURCE = """
+    constexpr int D = D_SIZE;
+    constexpr int BK = 16;
+    constexpr int KS = D + 8;
+    const ushort lane = thread_index_in_simdgroup;
+    const int sg = simdgroup_index_in_threadgroup;
+    const int r = threadgroup_position_in_grid.y * threads_per_threadgroup.y + sg;
+    const int nthreads = threads_per_threadgroup.y * 32;
+    const int KV = keys_shape[1];
+    const int kvh = threadgroup_position_in_grid.z % KV;
+    const int split = threadgroup_position_in_grid.z / KV;
+    const int L = queries_shape[2], H = queries_shape[1];
+    const int P = keys_shape[2] - L;
+    const float scale2 = scale[0] * 1.44269504089f;
+    threadgroup T kt[BK * KS];
+    threadgroup T vt[BK * KS];
+    const short qid = lane >> 2;
+    const short fm = (qid & 4) + ((lane >> 1) & 3);
+    const short fn = (qid & 2) * 2 + (lane & 1) * 2;
+    const bool live = r < L;
+
+    T qa[D / 8][2];
+    {
+        const device T* qp = queries + (kvh * GQA + min(int(fm), GQA - 1)) * queries_strides[1] + min(r, L - 1) * queries_strides[2];
+        UNROLL for (short d = 0; d < D / 8; d++) {
+            qa[d][0] = fm < GQA ? qp[(8 * d + fn) * queries_strides[3]] : T(0);
+            qa[d][1] = fm < GQA ? qp[(8 * d + fn + 1) * queries_strides[3]] : T(0);
+        }
+    }
+    simdgroup_matrix<float, 8, 8> o[D / 8];
+    UNROLL for (short d = 0; d < D / 8; d++) o[d] = simdgroup_matrix<float, 8, 8>(0);
+    float m = -INFINITY, l = 0.0f;
+    const device T* kh = keys + kvh * keys_strides[1];
+    const device T* vh = values + kvh * values_strides[1];
+    const int ks = keys_strides[2], kd = keys_strides[3], vs = values_strides[2], vd = values_strides[3];
+    // Vector loads need every row aligned, which a sliced view's offset or row stride can break.
+    const bool kvec = kd == 1 && ks % 8 == 0 && (reinterpret_cast<ulong>(kh) & (alignof(vec<T, 8>) - 1)) == 0;
+    const bool vvec = vd == 1 && vs % 8 == 0 && (reinterpret_cast<ulong>(vh) & (alignof(vec<T, 8>) - 1)) == 0;
+    const int k0 = split * SPLIT_KEYS, k1 = min(k0 + SPLIT_KEYS, P);
+    for (int t0 = k0; t0 < k1; t0 += BK) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int e = (sg * 32 + lane) * 8; e < BK * D; e += nthreads * 8) {
+            const int t = e / D, c = e % D;
+            const size_t key = min(t0 + t, P - 1);
+            vec<T, 8> x, y;
+            if (kvec) {
+                x = *(const device vec<T, 8>*)(kh + key * ks + c);
+            } else {
+                UNROLL for (short i = 0; i < 8; i++) x[i] = kh[key * ks + (c + i) * kd];
+            }
+            if (vvec) {
+                y = *(const device vec<T, 8>*)(vh + key * vs + c);
+            } else {
+                UNROLL for (short i = 0; i < 8; i++) y[i] = vh[key * vs + (c + i) * vd];
+            }
+            *(threadgroup vec<T, 8>*)(kt + t * KS + c) = x;
+            *(threadgroup vec<T, 8>*)(vt + t * KS + c) = y;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!live) continue;
+        simdgroup_matrix<float, 8, 8> sc[BK / 8];
+        UNROLL for (short j = 0; j < BK / 8; j++) sc[j] = simdgroup_matrix<float, 8, 8>(0);
+        UNROLL for (short d = 0; d < D / 8; d++) {
+            simdgroup_matrix<float, 8, 8> a;
+            a.thread_elements()[0] = float(qa[d][0]);
+            a.thread_elements()[1] = float(qa[d][1]);
+            UNROLL for (short j = 0; j < BK / 8; j++) {
+                simdgroup_matrix<float, 8, 8> b;  // b[r][n] = K[key 8j + n][dim 8d + r]
+                b.thread_elements()[0] = float(kt[(8 * j + fn) * KS + 8 * d + fm]);
+                b.thread_elements()[1] = float(kt[(8 * j + fn + 1) * KS + 8 * d + fm]);
+                simdgroup_multiply_accumulate(sc[j], a, b, sc[j]);
+            }
+        }
+        float smax = -INFINITY;
+        UNROLL for (short j = 0; j < BK / 8; j++) {
+            UNROLL for (short e = 0; e < 2; e++) {
+                const float x = t0 + 8 * j + fn + e < k1 ? sc[j].thread_elements()[e] * scale2 : -INFINITY;
+                sc[j].thread_elements()[e] = x;
+                smax = metal::max(smax, x);
+            }
+        }
+        const float mnew = metal::max(m, row_max(smax));
+        const float factor = fast::exp2(m - mnew);
+        m = mnew;
+        float psum = 0.0f;
+        UNROLL for (short j = 0; j < BK / 8; j++) {
+            UNROLL for (short e = 0; e < 2; e++) {
+                const float p = fast::exp2(sc[j].thread_elements()[e] - mnew);
+                sc[j].thread_elements()[e] = p;
+                psum += p;
+            }
+        }
+        l = l * factor + row_sum(psum);
+        UNROLL for (short d = 0; d < D / 8; d++) {
+            o[d].thread_elements()[0] *= factor;
+            o[d].thread_elements()[1] *= factor;
+            UNROLL for (short j = 0; j < BK / 8; j++) {
+                simdgroup_matrix<float, 8, 8> b;  // b[r][n] = V[key 8j + r][dim 8d + n]
+                b.thread_elements()[0] = float(vt[(8 * j + fm) * KS + 8 * d + fn]);
+                b.thread_elements()[1] = float(vt[(8 * j + fm) * KS + 8 * d + fn + 1]);
+                simdgroup_multiply_accumulate(o[d], sc[j], b, o[d]);
+            }
+        }
+    }
+    if (live && fm < GQA) {
+        const size_t at = (size_t(split) * L + r) * H + kvh * GQA + fm;
+        device float* orow = part_o + at * D + fn;
+        UNROLL for (short d = 0; d < D / 8; d++) {
+            orow[8 * d] = o[d].thread_elements()[0];
+            orow[8 * d + 1] = o[d].thread_elements()[1];
+        }
+        if (fn == 0) {
+            part_m[at] = m;
+            part_l[at] = l;
+        }
+    }"""
+
+# A threadgroup per (row, head), a thread per dim: the row's own path keys (block row path[r, d] at depth d), then the
+# prefix splits in order, merged; the output rows land [L, H, D], the layout the output projection reads.
+_TREE_MERGE_SOURCE = """
+    const int d = thread_position_in_threadgroup.x;
+    const int at = threadgroup_position_in_grid.y;   // row * H + head
+    const int splits = part_m_shape[0], L = part_m_shape[1], H = part_m_shape[2];
+    const int r = at / H, head = at - r * H, A = path_shape[1];
+    const int P = keys_shape[2] - L, n = depth[r] + 1;
+    const float scale2 = scale[0] * 1.44269504089f;
+    const int sg = d / 32, lane = d % 32;
+    threadgroup float dots[TAIL][D_SIZE / 32];
+    const device T* kh = keys + head / (H / keys_shape[1]) * keys_strides[1];
+    const device T* vh = values + head / (H / keys_shape[1]) * values_strides[1];
+    const float qd = float(queries[head * queries_strides[1] + r * queries_strides[2] + d * queries_strides[3]]);
+    float vt[TAIL];
+    for (int t = 0; t < TAIL; t++) {
+        const size_t key = P + path[r * A + min(t, n - 1)];
+        const float x = t < n ? qd * float(kh[key * keys_strides[2] + d * keys_strides[3]]) : 0.0f;
+        vt[t] = t < n ? float(vh[key * values_strides[2] + d * values_strides[3]]) : 0.0f;
+        const float s = simd_sum(x);
+        if (lane == 0) dots[t][sg] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float M = -INFINITY, sc[TAIL];
+    for (int t = 0; t < TAIL; t++) {
+        float s = 0.0f;
+        for (int g = 0; g < D_SIZE / 32; g++) s += dots[t][g];
+        sc[t] = t < n ? s * scale2 : -INFINITY;
+        M = metal::max(M, sc[t]);
+    }
+    const int stride = L * H;
+    for (int s = 0; s < splits; s++) M = metal::max(M, part_m[s * stride + at]);
+    float den = 0.0f, num = 0.0f;
+    for (int s = 0; s < splits; s++) {
+        const float w = fast::exp2(part_m[s * stride + at] - M);
+        den += part_l[s * stride + at] * w;
+        num += part_o[size_t(s * stride + at) * D_SIZE + d] * w;
+    }
+    for (int t = 0; t < TAIL; t++) {
+        const float w = t < n ? fast::exp2(sc[t] - M) : 0.0f;
+        den += w;
+        num += w * vt[t];
+    }
+    out[size_t(at) * D_SIZE + d] = static_cast<T>(num / den);"""
+
+TREE_SPLIT_KEYS = 64
+TREE_MAX_ROWS = 16
+TREE_MAX_PREFIX = 4096   # its fp32 partials grow with the prefix; past it MLX's attention serves
+
+
+@functools.cache
+def _tree_kernels():
+    if not mx.metal.is_available():
+        return None
+    return (mx.fast.metal_kernel(
+                name = "unsloth_tree_split", input_names = ["queries", "keys", "values", "scale"],
+                output_names = ["part_o", "part_m", "part_l"], header = _SIMD_PREFILL_HEADER, source = _TREE_SPLIT_SOURCE,
+                ensure_row_contiguous = False),
+            mx.fast.metal_kernel(
+                name = "unsloth_tree_merge", input_names = ["part_o", "part_m", "part_l", "queries", "keys", "values",
+                                                            "depth", "path", "scale"],
+                output_names = ["out"], source = _TREE_MERGE_SOURCE, ensure_row_contiguous = False))
+
+
+def tree_attention_supported(queries, keys, values, path):
+    """Whether `tree_attention` covers these `[1, H, L, D]` queries over `[1, KV, N, D]` keys and values."""
+    if not all(isinstance(x, mx.array) and x.ndim == 4 for x in (queries, keys, values)):
+        return False
+    B, H, L, D = queries.shape
+    KV = keys.shape[1]
+    return (B == 1 and 1 <= L <= TREE_MAX_ROWS and L <= keys.shape[2] <= TREE_MAX_PREFIX + L and D % 32 == 0 and 32 <= D <= 256
+            and KV > 0 and H % KV == 0 and H // KV <= 8 and keys.shape == values.shape and keys.shape[:1] == (1,)
+            and keys.shape[-1] == D and queries.dtype in (mx.bfloat16, mx.float16)
+            and keys.dtype == values.dtype == queries.dtype and path.ndim == 2 and path.shape[0] == L)
+
+
+def tree_attention(queries, keys, values, scale, depth, path):
+    """Attention of a draft tree's `[1, H, L, D]` query rows over keys whose last L are the block's: row r attends the
+    prefix and its path, block rows `path[r, : depth[r] + 1]` in depth order. Inexact (fp32 sums in another order than
+    mlx-vlm's); a row's bits depend only on its query, the prefix and its path's keys, never on other rows."""
+    _, H, L, D = queries.shape
+    kv = keys.shape[1]
+    splits = max(1, -(-(keys.shape[2] - L) // TREE_SPLIT_KEYS))
+    first, merge = _tree_kernels()
+    scale = mx.array([scale], dtype = mx.float32)
+    o, m, l = first(
+        inputs = [queries, keys, values, scale],
+        template = [("T", queries.dtype), ("D_SIZE", D), ("GQA", H // kv), ("SPLIT_KEYS", TREE_SPLIT_KEYS)],
+        # 8 rows per threadgroup: some GPUs (M1 class) cap this pipeline below 512 threads.
+        grid = (32, -(-L // 8) * 8, kv * splits), threadgroup = (32, 8, 1),
+        output_shapes = [(splits, L, H, D), (splits, L, H), (splits, L, H)], output_dtypes = [mx.float32] * 3)
+    out = merge(
+        inputs = [o, m, l, queries, keys, values, mx.contiguous(depth.astype(mx.int32)), mx.contiguous(path.astype(mx.int32)), scale],
+        template = [("T", queries.dtype), ("D_SIZE", D), ("TAIL", L)], grid = (D, L * H, 1), threadgroup = (D, 1, 1),
+        output_shapes = [(1, L, H, D)], output_dtypes = [queries.dtype])[0]
+    return out.transpose(0, 2, 1, 3)
+
+
+def _fp32_tree(queries, keys, values, scale, paths):
+    """fp32 attention of each tree row over the prefix and its path, on the CPU."""
+    with mx.stream(mx.cpu):
+        _, H, L, _ = queries.shape
+        P, rows = keys.shape[2] - L, []
+        for r, path in enumerate(paths):
+            order = mx.concatenate([mx.arange(P), P + mx.array(path)])
+            k, v = (mx.repeat(x[0][:, order].astype(mx.float32), H // keys.shape[1], axis = 0) for x in (keys, values))
+            rows.append(mx.softmax(queries[0, :, r : r + 1].astype(mx.float32) @ k.transpose(0, 2, 1) * scale, axis = -1) @ v)
+        return mx.concatenate(rows, axis = 1).astype(queries.dtype)[None]
+
+
+def tree_attention_matches(dtype, heads, kv_heads, dim):
+    """Whether `tree_attention` keeps every row of forked trees its own (bit for bit the row alone, its path laid out as a
+    chain) and within rounding of fp32 attention, over strided cache-like keys, on both sides of a prefix split."""
+    parents = [-1, 0, 1, 1, 0, 4, 5, 2, 7, 8, 9, 10, 11, 12, 13, 3]
+    depth, paths = [], []
+    for parent in parents:
+        depth.append(0 if parent < 0 else depth[parent] + 1)
+        paths.append(([] if parent < 0 else paths[parent]) + [len(paths)])
+    same = lambda x, y: mx.array_equal(x.view(mx.uint16), y.view(mx.uint16)).item()
+    table = lambda ps: mx.array([p + [0] * (len(ps) - len(p)) for p in ps], mx.int32)
+    for prefix, rows, peak in ((0, 3, 1), (37, 5, 8), (TREE_SPLIT_KEYS * 2 + 7, 16, 1), (TREE_SPLIT_KEYS * 5, 8, 8)):
+        key = mx.random.key(prefix + rows)
+        held = mx.random.normal((2, 1, kv_heads, prefix + rows + 9, dim), key = key).astype(dtype)
+        keys, values = held[0, :, :, : prefix + rows], held[1, :, :, : prefix + rows]
+        if prefix % 2:   # keys off their buffer's alignment, values strided along their rows: the scalar loads
+            keys = mx.pad(keys, [(0, 0), (0, 0), (0, 0), (1, 0)])[..., 1:]
+            values = mx.swapaxes(mx.contiguous(mx.swapaxes(values, 2, 3)), 2, 3)
+        # The block's query rows as the verify lays them out, [1, L, H, D] read through a transpose.
+        queries = (mx.random.normal((1, rows, heads, dim), key = mx.random.split(key)[1]) * peak).astype(dtype).transpose(0, 2, 1, 3)
+        out = tree_attention(queries, keys, values, dim ** -0.5, mx.array(depth[:rows], mx.int32), table(paths[:rows]))
+        if not mx.all(mx.isfinite(out)).item() or not rounding_close(out, _fp32_tree(queries, keys, values, dim ** -0.5, paths[:rows])):
+            return False
+        for r, path in enumerate(paths[:rows]):
+            alone = [mx.concatenate([x[:, :, :prefix], mx.take(x, prefix + mx.array(path), axis = 2)], axis = 2) for x in (keys, values)]
+            chain = tree_attention(queries[:, :, path], *alone, dim ** -0.5, mx.arange(len(path), dtype = mx.int32),
+                                   table([list(range(i + 1)) for i in range(len(path))]))
+            if not same(chain[:, :, -1], out[:, :, r]):
+                return False
+    return True
+
+
 def probe_fast_prefill():
     """Check the tensor-unit kernel against fp32 attention."""
     _probe_prefill(fast_prefill_attention)
