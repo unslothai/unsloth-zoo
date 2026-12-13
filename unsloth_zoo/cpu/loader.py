@@ -1669,6 +1669,32 @@ class FastCPUModel:
                 target_modules = [m for m in target_modules if m not in embeddings]
                 modules_to_save = list(dict.fromkeys([*(modules_to_save or []), *embeddings]))
             target_modules = _with_fused_projections(list(target_modules), leaf_names)
+        attention = kwargs.get("finetune_attention_modules", True)
+        mlp = kwargs.get("finetune_mlp_modules", True)
+        # As on GPU (FastModel.get_peft_model), finetune_attention_modules / finetune_mlp_modules = False scope the
+        # default or explicit projection leaves; without this the disabled family is still trained.
+        if (
+            not remapped_targets and (not attention or not mlp)
+            and isinstance(target_modules, list) and all("." not in name for name in target_modules)
+        ):
+            from ..peft_utils import get_peft_regex
+            from peft.tuners.tuners_utils import check_target_module_exists
+
+            matcher = get_peft_regex(
+                model,
+                finetune_vision_layers = kwargs.get("finetune_vision_layers", True),
+                finetune_language_layers = kwargs.get("finetune_language_layers", True),
+                finetune_attention_modules = attention,
+                finetune_mlp_modules = mlp,
+                target_modules = target_modules,
+            )
+            # PEFT skips the layer filter for exact module paths, so apply layers_to_transform to the leaves here.
+            scope = LoraConfig(target_modules = target_modules, layers_to_transform = layers_to_transform,
+                               layers_pattern = layers_pattern)
+            target_modules = [
+                name for name, _ in model.named_modules()
+                if re.fullmatch(matcher, name) and check_target_module_exists(scope, name)
+            ]
         for key in ("finetune_vision_layers", "finetune_language_layers", "finetune_attention_modules",
                     "finetune_mlp_modules", "temporary_location", "qat_scheme"):
             kwargs.pop(key, None)
