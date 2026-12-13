@@ -1410,7 +1410,7 @@ def _grpo_chunked_scorer(trainer, original, arity):
                 or (compute_entropy and getattr(trainer, "_entropy_bonus_enabled", False))):
             return original(model, input_ids, attention_mask, logits_to_keep, batch_size, compute_entropy, *args, **kwargs)
         size = batch_size or input_ids.shape[0]
-        all_logps, all_entropies = [], []
+        all_logps, all_entropies, outputs = [], [], None
         target._unsloth_cpu_logps_rollout = (float(temperature), bool(compute_entropy))
         try:
             for start in range(0, input_ids.shape[0], size):

@@ -39,7 +39,7 @@ def _trainer(tmp_path, lora = True, dtype = torch.float32, **config):
         import trl
         trainer_cls, config_cls = trl.GRPOTrainer, trl.GRPOConfig
     except Exception as error:  # noqa: BLE001 - an incompatible optional vLLM breaks the import
-        pytest.skip(f"trl.GRPOTrainer unavailable: {error}")
+        pytest.skip(reason = f"trl.GRPOTrainer unavailable: {error}")
     from datasets import Dataset
     from unsloth_zoo.cpu import loader
     from unsloth_zoo.cpu.trainer import install_cpu_training_defaults
@@ -57,7 +57,7 @@ def _trainer(tmp_path, lora = True, dtype = torch.float32, **config):
     trainer = trainer_cls(model = model, reward_funcs = [_reward], args = args, train_dataset = Dataset.from_list(rows),
                           processing_class = tokenizer)
     if "fused_lm_head" in __import__("inspect").getsource(getattr(type(trainer), SCORER)):
-        pytest.skip("this TRL's GRPO scorer already uses its fused LM head")
+        pytest.skip(reason = "TRL 1.15+ GRPO scorer already uses its fused LM head (no full logits)")
     return trainer, model, tokenizer
 
 
@@ -137,7 +137,7 @@ def test_trainable_or_bf16_head_keeps_trl_scorer(tmp_path, case):
     if case == "bf16":
         from unsloth_zoo.cpu.runtime import cpu_bf16_supported
         if not cpu_bf16_supported():
-            pytest.skip("no native bfloat16")
+            pytest.skip(reason = "host CPU has no native bfloat16")
         trainer, model, tokenizer = _trainer(tmp_path, dtype = torch.bfloat16)
     else:
         trainer, model, tokenizer = _trainer(tmp_path, lora = False)
