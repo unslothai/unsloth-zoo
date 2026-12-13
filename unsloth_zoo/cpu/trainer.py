@@ -1430,10 +1430,7 @@ def _densify_packed_heads(trainer):
 
 
 def _preserve_cpu_rollout_checkpointing(trainer):
-    # TRL turns checkpointing off for generation (unwrap_model_for_generation) and no-grad scoring
-    # (disable_gradient_checkpointing, TRL >= 0.26), then calls gradient_checkpointing_enable(), which checkpoints
-    # every layer again: a per-layer selection (every_n_layers, Unsloth's partial checkpointing) is lost, and before
-    # TRL 1.16 the checkpoint kwargs too. With the flags already off TRL leaves the checkpoint functions alone.
+    # TRL re-checkpoints every layer after generation and no-grad scoring, dropping a per-layer selection: keep the flags off across both.
     generate = getattr(trainer, "_generate_and_score_completions", None)
     if getattr(generate, "__module__", None) not in ("trl.trainer.grpo_trainer", "trl.trainer.rloo_trainer"):
         return
