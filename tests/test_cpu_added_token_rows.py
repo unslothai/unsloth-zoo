@@ -123,3 +123,13 @@ def test_gpt2_named_tables_are_trained(tied, saved):
     names = [n for n, p in model.named_parameters() if p.requires_grad and "lora_" not in n]
     # PEFT reties only an embed_tokens input, so a tied GPT-2 trains two copies of the table.
     assert len(names) == 2, names
+
+
+@pytest.mark.parametrize("targets", [r"model\.embed_tokens|lm_head|.*q_proj", ["q_proj", "embed_tokens", "lm_head"]])
+def test_layer_filtered_embedding_targets_still_train_the_tables(targets):
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    model = FastCPUModel.get_peft_model(_model(False), r = 4, target_modules = targets, layers_to_transform = [0],
+                                        use_gradient_checkpointing = False)
+    saved = model.peft_config["default"].modules_to_save or []
+    for table in ("embed_tokens", "lm_head"):
+        assert any(str(m).endswith(table) for m in saved), saved

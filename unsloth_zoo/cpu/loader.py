@@ -1692,8 +1692,10 @@ class FastCPUModel:
                     kwargs["target_parameters"] = target_parameters
         ensure_weight_tying = kwargs.pop("ensure_weight_tying", None)
         if getattr(model, "_need_to_train_embeddings", False) and kwargs.get("finetune_language_layers", True):
+            # A layer filter keeps LoRA inside numbered layers, so it never adapts the vocabulary tables.
+            lora_targets = target_modules if layers_to_transform is None else ()
             modules_to_save, indices, ensure_weight_tying = _train_added_token_rows(
-                model, modules_to_save, target_modules, kwargs.get("trainable_token_indices"), ensure_weight_tying)
+                model, modules_to_save, lora_targets, kwargs.get("trainable_token_indices"), ensure_weight_tying)
             if indices is not None:
                 kwargs["trainable_token_indices"] = indices
         for key in ("finetune_vision_layers", "finetune_language_layers", "finetune_attention_modules",
