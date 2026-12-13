@@ -2297,16 +2297,20 @@ def _mxfp4_expert_layout(source, proj_type, hidden_dim, model_type, experts_modu
     if not is_packed_expert_param(param) or param.requires_grad:
         return None
     transposed = packed_param_transposed(param)
-    if _TRACE_MXFP4_LAYOUT and torch.compiler.is_compiling():
-        # In-graph cache creation makes the first compile guard on its absence: each block recompiles on call 2.
-        transpose_b = _mxfp4_layout_transpose(param, proj_type, hidden_dim, model_type, transposed, experts_module)
-        return None if transpose_b is None else (param, transpose_b)
+    key = (proj_type, hidden_dim, model_type, transposed, tuple(param._original_shape), type(param).__name__)
     # getattr / setattr, not __dict__.setdefault: dynamo cannot trace a module __dict__ method (a graph break per layer).
     cache = getattr(experts_module, "_unsloth_mxfp4_layout", None)
+    if _TRACE_MXFP4_LAYOUT and torch.compiler.is_compiling():
+        # Read only: in-graph cache creation makes the first compile guard on its absence, so each block recompiles on
+        # call 2. A warm entry still skips preprocess_weight, which may hold an untraceable registered preprocessor.
+        if cache is not None and key in cache:
+            transpose_b = cache[key]
+        else:
+            transpose_b = _mxfp4_layout_transpose(param, proj_type, hidden_dim, model_type, transposed, experts_module)
+        return None if transpose_b is None else (param, transpose_b)
     if cache is None:
         cache = {}
         experts_module._unsloth_mxfp4_layout = cache
-    key = (proj_type, hidden_dim, model_type, transposed, tuple(param._original_shape), type(param).__name__)
     if key not in cache:
         cache[key] = _mxfp4_layout_transpose(param, proj_type, hidden_dim, model_type, transposed, experts_module)
     transpose_b = cache[key]
