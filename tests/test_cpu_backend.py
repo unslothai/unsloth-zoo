@@ -341,14 +341,12 @@ def test_activation_offloading_request_still_trains_on_cpu(monkeypatch, tmp_path
     from transformers import AutoModelForCausalLM, AutoTokenizer, Trainer
     from trl import SFTConfig, SFTTrainer
     from unsloth_zoo.cpu.trainer import _patch_cpu_fp16_accelerator, _patch_post_init
+    from _tiny_qwen3 import tiny_snapshot
     if torch.cuda.is_available():
         pytest.skip(reason = "the offloader only fails without an accelerator")
-    name = "trl-internal-testing/tiny-Qwen3ForCausalLM"
-    try:
-        model = AutoModelForCausalLM.from_pretrained(name, dtype = torch.float32)
-        tokenizer = AutoTokenizer.from_pretrained(name)
-    except Exception as error:
-        pytest.skip(reason = f"offline without {name} cached: {error}")
+    path = tiny_snapshot()
+    model = AutoModelForCausalLM.from_pretrained(path, dtype = torch.float32)
+    tokenizer = AutoTokenizer.from_pretrained(path)
     monkeypatch.setattr(SFTConfig, "__post_init__", SFTConfig.__post_init__)
     monkeypatch.setattr(Trainer, "create_accelerator_and_postprocess", Trainer.create_accelerator_and_postprocess)
     _patch_post_init(SFTConfig)
