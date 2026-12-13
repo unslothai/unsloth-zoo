@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Chunked CPU GRPO scorer must match TRL's dense full-logits scorer (TRL <= 1.15, before its fused LM head)."""
-
 import dataclasses
 import os
 import sys
@@ -103,7 +101,7 @@ def test_frozen_fp32_head_scores_completions_in_chunks(tmp_path, monkeypatch):
     chunked = getattr(trainer, SCORER)
     assert getattr(chunked, "_unsloth_cpu", False), "the chunked CPU GRPO scorer was not installed"
     stock = getattr(type(trainer), SCORER).__get__(trainer)
-    monkeypatch.setenv("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", str(5 * _head(model).weight.shape[0]))  # ragged row chunks
+    monkeypatch.setenv("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", str(5 * _head(model).weight.shape[0]))
     ids, mask, keep = _batch(model, tokenizer)
     for grad in (True, False):
         lp_c, ent_c, g_c, calls_c = _run(trainer, model, chunked, ids, mask, keep, grad)
@@ -145,7 +143,7 @@ def test_trainable_or_bf16_head_keeps_trl_scorer(tmp_path, case):
     ids, mask, keep = _batch(model, tokenizer)
     with trainer.accelerator.autocast():
         _, _, _, calls = _run(trainer, model, getattr(trainer, SCORER), ids, mask, keep, grad = False)
-    assert calls == 1  # TRL's own full-logits scorer ran
+    assert calls == 1
 
 
 def test_short_grpo_run_trains(tmp_path):
@@ -161,7 +159,7 @@ def test_short_grpo_run_trains(tmp_path):
     setattr(trainer, SCORER, spy)
     before = [p.detach().clone() for p in model.parameters() if p.requires_grad]
     trainer.train()
-    assert True in seen and False in seen  # the policy pass and the no-grad reference pass
+    assert True in seen and False in seen
     after = [p.detach() for p in model.parameters() if p.requires_grad]
     assert any(not torch.equal(a, b) for a, b in zip(before, after))
     assert all(torch.isfinite(torch.tensor(h["loss"])) for h in trainer.state.log_history if "loss" in h)

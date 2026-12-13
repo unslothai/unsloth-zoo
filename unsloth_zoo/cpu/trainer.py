@@ -1392,7 +1392,6 @@ _GRPO_SCORER_ARGS = ("model", "input_ids", "attention_mask", "logits_to_keep", "
 
 
 def _grpo_chunked_scorer(trainer, original, arity):
-    """TRL's dense GRPO scorer without the [B, T, V] logits: log-probs and entropies from the last hidden state, in row chunks."""
     from .ops import _plain_head_weight
 
     @functools.wraps(original)
@@ -1400,7 +1399,7 @@ def _grpo_chunked_scorer(trainer, original, arity):
         target = _chunked_head_target(trainer, model)
         head = _plain_head_weight(target.get_output_embeddings()) if target is not None else None
         temperature = getattr(trainer, "temperature", None)
-        # fp32 head, autocast off: the gradient pass's per-chunk fp32 softmax costs more than TRL's bf16 logits there.
+        # Chunk only frozen fp32 heads with autocast off: otherwise the grad pass's per-chunk fp32 softmax costs more than TRL's bf16 logits.
         if (head is None or head.requires_grad or head.dtype != torch.float32 or torch.is_autocast_enabled("cpu") or args or any(v is not None and v is not False for v in kwargs.values())
                 or not isinstance(logits_to_keep, int) or not 0 < logits_to_keep < input_ids.shape[1]
                 or not isinstance(temperature, (int, float)) or temperature <= 0
