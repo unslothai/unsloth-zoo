@@ -15,8 +15,6 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
-"""CPU get_peft_model: "all-linear" or a regex with layers_to_transform resolves to the modules in those layers (as on GPU)."""
-
 import pytest
 
 ATTENTION = {"q_proj", "k_proj", "v_proj", "o_proj"}

@@ -1678,10 +1678,10 @@ class FastCPUModel:
         if ensure_weight_tying is not None and "ensure_weight_tying" in inspect.signature(LoraConfig).parameters:
             kwargs["ensure_weight_tying"] = ensure_weight_tying
         if isinstance(layers_to_transform, int) and not isinstance(layers_to_transform, bool):
-            layers_to_transform = [layers_to_transform]  # PEFT can take scalar zero for an absent filter.
+            layers_to_transform = [layers_to_transform]  # PEFT can read a scalar 0 as an absent filter.
         if isinstance(target_modules, str) and layers_to_transform is not None:
             target_modules = _cpu_layer_targets(model, target_modules, layers_to_transform, layers_pattern)
-            layers_to_transform = layers_pattern = None  # The resolved names already pin the layer.
+            layers_to_transform = layers_pattern = None
         config = LoraConfig(
             r = r,
             lora_alpha = lora_alpha,
@@ -1772,7 +1772,6 @@ _FUSED_PROJECTIONS = {"q_proj": "qkv_proj", "k_proj": "qkv_proj", "v_proj": "qkv
 
 
 def _cpu_layer_targets(model, targets, layers, pattern):
-    """PEFT rejects or ignores layer filters on strings. Resolve them before building LoraConfig."""
     if targets.lower() == "all-linear":
         from peft import LoraConfig
         from peft.tuners.tuners_utils import _maybe_include_all_linear_layers
