@@ -184,3 +184,72 @@ def test_lfm2_shortconv_follows_the_attention_flag(flag, expected):
                                              target_modules = ["in_proj", "out_proj", "q_proj", "w1", "w2"],
                                              use_gradient_checkpointing = False, **{flag: False})
     assert {m.split(".layers.")[-1] for m in _lora_modules(peft_model)} == expected
+
+
+def _recurrent_gemma():
+    from transformers import RecurrentGemmaConfig, RecurrentGemmaForCausalLM
+    config = RecurrentGemmaConfig(vocab_size = 64, hidden_size = 32, intermediate_size = 64, num_hidden_layers = 3,
+                                  num_attention_heads = 4, num_key_value_heads = 2, lru_width = 32,
+                                  attention_window_size = 16, pad_token_id = 0)
+    return RecurrentGemmaForCausalLM(config)
+
+
+@pytest.mark.parametrize("flag, attention_adapters, mlp_adapters", [
+    ("finetune_mlp_modules", 4, 0), ("finetune_attention_modules", 0, 9),
+])
+def test_attention_classes_without_attention_in_the_path(flag, attention_adapters, mlp_adapters):
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    peft_model = FastCPUModel.get_peft_model(_recurrent_gemma(), r = 4, use_gradient_checkpointing = False,
+                                             **{flag: False})
+    lora = _lora_modules(peft_model)
+    assert sum(".temporal_block." in m for m in lora) == attention_adapters
+    assert sum(".mlp_block." in m for m in lora) == mlp_adapters
+
+
+def test_nemotron_h_mixer_blocks_follow_their_class():
+    transformers = pytest.importorskip("transformers")
+    if not hasattr(transformers, "NemotronHConfig"):
+        pytest.skip("this transformers has no Nemotron-H")
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    config = transformers.NemotronHConfig(
+        vocab_size = 64, hidden_size = 32, intermediate_size = 64, num_attention_heads = 4, num_key_value_heads = 2,
+        head_dim = 8, layers_block_type = ["mamba", "attention", "mlp"], mamba_num_heads = 4, mamba_head_dim = 8,
+        ssm_state_size = 8, n_groups = 1, chunk_size = 16, use_mamba_kernels = False, max_position_embeddings = 32)
+    targets = ["q_proj", "o_proj", "up_proj", "down_proj", "in_proj"]  # newer PEFT refuses Mamba's out_proj
+    peft_model = FastCPUModel.get_peft_model(transformers.NemotronHForCausalLM(config), r = 4, target_modules = targets,
+                                             finetune_mlp_modules = False, use_gradient_checkpointing = False)
+    lora = {m.split(".layers.")[-1] for m in _lora_modules(peft_model)}
+    assert lora == {"0.mixer.in_proj", "1.mixer.q_proj", "1.mixer.o_proj"}
+
+
+def test_dotted_targets_do_not_exempt_bare_leaves():
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    peft_model = FastCPUModel.get_peft_model(_qwen3(1), r = 4,
+                                             target_modules = ["q_proj", "up_proj", "model.layers.0.mlp.down_proj"],
+                                             finetune_mlp_modules = False, use_gradient_checkpointing = False)
+    assert _lora_modules(peft_model) == {"model.layers.0.self_attn.q_proj", "model.layers.0.mlp.down_proj"}
+
+
+def test_verbose_caller_regex_with_spaced_flags():
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    peft_model = FastCPUModel.get_peft_model(_qwen3(), r = 4, target_modules = ALL, finetune_mlp_modules = False,
+                                             exclude_modules = "(?x)  (?i).*K_PROJ", use_gradient_checkpointing = False)
+    assert _trainable_leaves(peft_model) == ATTENTION - {"k_proj"}
+
+
+@pytest.mark.parametrize("targets, flag, expected", [
+    (["q_proj", "up_proj"], "finetune_mlp_modules", {"model.layers.0.self_attn.q_proj"}),
+    (["q_proj"], "finetune_attention_modules", {"model.layers.0.mlp.down_proj"}),
+])
+def test_target_parameters_follow_the_family_scope(targets, flag, expected):
+    import inspect
+    from peft import LoraConfig
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    if "target_parameters" not in inspect.signature(LoraConfig).parameters:
+        pytest.skip("this PEFT has no target_parameters")
+    peft_model = FastCPUModel.get_peft_model(_qwen3(1), r = 4, target_modules = targets,
+                                             target_parameters = ["down_proj.weight"],
+                                             use_gradient_checkpointing = False, **{flag: False})
+    trainable = {name.split(".lora_")[0].removeprefix("base_model.model.")
+                 for name, p in peft_model.named_parameters() if p.requires_grad}
+    assert {t.replace(".base_layer", "") for t in trainable} == expected

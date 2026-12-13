@@ -1683,10 +1683,13 @@ class FastCPUModel:
                 default = TRANSFORMERS_MODELS_TO_LORA_TARGET_MODULES_MAPPING.get(
                     getattr(getattr(model, "config", None), "model_type", None))
                 target_modules = default if isinstance(default, str) else (list(default) if default else None)
-            # Filter bare leaf names only; paths, regexes and "all-linear" (every family, as on GPU) are used as given.
-            if isinstance(target_modules, list) and all("." not in name for name in target_modules):
-                kwargs["exclude_modules"] = _exclude_disabled_family(
-                    model, target_modules, attention, mlp, kwargs.get("exclude_modules"))
+            # Regex strings and "all-linear" (every family, as on GPU) are used as given.
+            if isinstance(target_modules, list) or (target_modules is None and kwargs.get("target_parameters")):
+                kwargs["exclude_modules"], target_parameters = _apply_family_scope(
+                    model, target_modules or [], attention, mlp, kwargs.get("exclude_modules"),
+                    kwargs.get("target_parameters"))
+                if "target_parameters" in kwargs:
+                    kwargs["target_parameters"] = target_parameters
         for key in ("finetune_vision_layers", "finetune_language_layers", "finetune_attention_modules",
                     "finetune_mlp_modules", "temporary_location", "qat_scheme"):
             kwargs.pop(key, None)
@@ -1830,57 +1833,89 @@ def _with_fused_projections(target_modules, leaf_names):
     return out
 
 
+# Nearest ancestor decides, by attribute name and class: RecurrentGemma's temporal_block is an attention class on
+# attention layers, and Nemotron-H keeps attention, MLP and Mamba blocks all under .mixer.
 # LFM2's ShortConv replaces attention, so it follows the attention flag as in get_peft_regex.
-_ATTENTION_PATH = re.compile(r"attention|attn|(?:^|\.)conv(?:\.|$)")
-# Mamba mixers hold both the attention-like and MLP-like projections.
-_EITHER_FAMILY_PATH = re.compile(r"(?:^|\.)mixer(?:\.|$)")
+_ATTENTION_WORDS = re.compile(r"attention|attn|shortconv")
+_MLP_WORDS = re.compile(r"mlp|feed_?forward|ffn|expert|moe")
+# Mamba mixers hold both the attention-like and the MLP-like projections.
+_EITHER_WORDS = re.compile(r"mamba")
+
+
+def _module_family(modules, name):
+    parts = name.split(".")
+    for depth in range(len(parts), 0, -1):
+        module = modules.get(".".join(parts[:depth]))
+        text = parts[depth - 1].lower() + " " + type(module).__name__.lower()
+        for words, family in ((_EITHER_WORDS, "either"), (_ATTENTION_WORDS, "attention"), (_MLP_WORDS, "mlp")):
+            if words.search(text):
+                return family
+    return "mlp"
 
 
 def _scoped_regex(pattern):
     """pattern as a group that keeps its meaning mid-expression: global flags must lead, and a verbose comment would
     swallow the closing parenthesis."""
-    lead = re.match(r"(?:\(\?[aiLmsux]+\))*", pattern).group()
-    flags = "".join(dict.fromkeys("".join(re.findall(r"[aiLmsux]", lead))))
+    def lead_flags(lead_regex):
+        lead = re.match(lead_regex, pattern).group()
+        return lead, "".join(dict.fromkeys("".join(re.findall(r"\(\?([aiLmsux]+)\)", lead))))
+    lead, flags = lead_flags(r"(?:\(\?[aiLmsux]+\)|\s+|#[^\n]*\n?)*")
+    if "x" not in flags:
+        lead, flags = lead_flags(r"(?:\(\?[aiLmsux]+\))*")
     body = pattern[len(lead):] + ("\n" if "x" in flags else "")
     return f"(?{flags}:{body})" if flags else f"(?:{body})"
 
 
-def _exclude_disabled_family(model, target_modules, attention, mlp, exclude_modules = None):
-    """Regex excluding modules of the switched-off family (classed by name, as on GPU); leaf targets stay so layers_to_transform and layer_replication still apply."""
+def _apply_family_scope(model, target_modules, attention, mlp, exclude_modules = None, target_parameters = None):
+    """(exclude_modules, target_parameters) without the switched-off family. Bare leaf targets stay leaves (so
+    layers_to_transform and layer_replication still apply) and lose that family through exclude_modules; dotted
+    paths are kept as given."""
     from peft import LoraConfig
     from peft.tuners.tuners_utils import check_target_module_exists
-    probe = LoraConfig(target_modules = target_modules)
-    kept, dropped = [], []
-    for name, _ in model.named_modules():
-        if not name or not check_target_module_exists(probe, name):
-            continue
-        lowered = name.lower()
-        if _EITHER_FAMILY_PATH.search(lowered):
-            enabled = attention or mlp
-        elif _ATTENTION_PATH.search(lowered):
-            enabled = attention
-        else:
-            enabled = mlp
-        (kept if enabled else dropped).append(name)
-    if not dropped:
-        return exclude_modules
+    modules = dict(model.named_modules())
+    enabled = {"attention": attention, "mlp": mlp, "either": attention or mlp}
+    bare = [t for t in target_modules if "." not in t]
+    dotted = [t for t in target_modules if "." in t]
+    kept, dropped = list(dotted), []
+    if bare:
+        probe = LoraConfig(target_modules = bare)
+        pinned = LoraConfig(target_modules = dotted) if dotted else None
+        for name in modules:
+            if not name or (pinned is not None and check_target_module_exists(pinned, name)):
+                continue
+            if check_target_module_exists(probe, name):
+                (kept if enabled[_module_family(modules, name)] else dropped).append(name)
+    if target_parameters:
+        selected = [p for p, _ in model.named_parameters()
+                    if any(p == t or p.endswith("." + t) for t in target_parameters)]
+        on = [p for p in selected if enabled[_module_family(modules, p.rsplit(".", 1)[0])]]
+        if len(on) != len(selected):
+            target_parameters = on or None
+        kept += on
     if not kept:
         family = "attention" if not attention else "mlp"
         raise RuntimeError(
             f"Unsloth: target_modules = {target_modules} only selects {family} modules, which "
             f"finetune_{family}_modules = False switches off. Add the other family's projections to target_modules."
         )
+    if not dropped:
+        return exclude_modules, target_parameters
     # Layer indices generalised so layers added by layer_replication are excluded too.
     regex = "|".join(sorted({re.sub(r"\\\.\d+(?=\\\.|$)", r"\\.\\d+", re.escape(n)) for n in dropped}))
     if any(re.fullmatch(regex, n) for n in kept):
         regex = "|".join(re.escape(n) for n in dropped)
+    if exclude_modules and not isinstance(exclude_modules, str):
+        # PEFT's list form: an exact path or a dotted suffix.
+        exclude_modules = "|".join(rf"(?:.*\.)?{re.escape(m)}" for m in exclude_modules)
     if exclude_modules:
-        if isinstance(exclude_modules, str):
-            regex += "|" + _scoped_regex(exclude_modules)
-        else:
-            # PEFT's list form: an exact path or a dotted suffix.
-            regex += "|" + "|".join(rf"(?:.*\.)?{re.escape(m)}" for m in exclude_modules)
-    return "(?:" + regex + ")"
+        try:
+            merged = f"(?:{regex}|{_scoped_regex(exclude_modules)})"
+            re.compile(merged)
+            return merged, target_parameters
+        except re.error:
+            # A caller regex that cannot be embedded: exclude the modules it names today instead.
+            regex += "".join("|" + re.escape(n) for n in modules if n and re.fullmatch(exclude_modules, n))
+    return f"(?:{regex})", target_parameters
 
 
 def _install_wrapped_linear_lora(model):
