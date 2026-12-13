@@ -84,6 +84,12 @@ def _packing_strategy(args):
 
 def normalize_cpu_training_arguments(args):
     args.use_cpu = True
+    if getattr(args, "activation_offloading", False):
+        # TRL's offloader moves saved activations to host RAM through an accelerator stream, which a CPU run does not
+        # have, so the trainer fails before its first step. On CPU the activations are in host RAM already.
+        print("Unsloth (CPU): activation_offloading moves activations to host RAM, where they already are on CPU; "
+              "turning it off.")
+        args.activation_offloading = False
     if getattr(args, "fp16", False):
         # bf16 needs no loss scaling, so it wins whenever it is native; fp16 autocast (with a CPU
         # GradScaler, see _patch_cpu_fp16_accelerator) only where fp16 is native and bf16 is not.

@@ -335,6 +335,32 @@ def test_cpu_training_arguments_turn_off_packing_and_gpu_optimizers(dtype_policy
     assert (args.packing, args.eval_packing, args.padding_free) == (packing_supported,) * 3
 
 
+def test_activation_offloading_request_still_trains_on_cpu(monkeypatch, tmp_path):
+    """TRL's activation offloader needs an accelerator stream, so SFTConfig(activation_offloading = True) made the CPU
+    trainer fail before its first step. Activations already live in host RAM there, so the flag is turned off."""
+    from datasets import Dataset
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from trl import SFTConfig, SFTTrainer
+    from unsloth_zoo.cpu.trainer import _patch_post_init
+    if torch.cuda.is_available():
+        pytest.skip("the offloader only fails without an accelerator")
+    name = "trl-internal-testing/tiny-Qwen3ForCausalLM"
+    try:
+        model = AutoModelForCausalLM.from_pretrained(name, dtype = torch.float32)
+        tokenizer = AutoTokenizer.from_pretrained(name)
+    except Exception as error:  # offline without the tiny model cached
+        pytest.skip(f"{name} unavailable: {error}")
+    monkeypatch.setattr(SFTConfig, "__post_init__", SFTConfig.__post_init__)
+    _patch_post_init(SFTConfig)
+    args = SFTConfig(output_dir = str(tmp_path), activation_offloading = True, per_device_train_batch_size = 2,
+                     max_steps = 1, report_to = "none", save_strategy = "no", optim = "sgd", learning_rate = 0.1)
+    assert args.activation_offloading is False and args.use_cpu
+    dataset = Dataset.from_dict({"text": [f"hello world number {i}" for i in range(4)]})
+    trainer = SFTTrainer(model = model, args = args, train_dataset = dataset, processing_class = tokenizer)
+    trainer.train()
+    assert trainer.state.global_step == 1
+
+
 @pytest.mark.parametrize("torch_version, expected", [("2.13.0+cpu", "adamw_torch_fused"), ("2.3.1", "adamw_torch")])
 @pytest.mark.parametrize("optim", ["adamw_torch", "adamw_torch_fused", "adamw_8bit", "paged_adamw_32bit"])
 def test_cpu_training_uses_the_fused_adamw_where_torch_has_it(monkeypatch, optim, torch_version, expected):
