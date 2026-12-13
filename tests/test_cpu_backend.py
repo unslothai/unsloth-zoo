@@ -337,9 +337,6 @@ def test_cpu_training_arguments_turn_off_packing_and_gpu_optimizers(dtype_policy
 
 @pytest.mark.parametrize("set_after_config", [False, True])
 def test_activation_offloading_request_still_trains_on_cpu(monkeypatch, tmp_path, set_after_config):
-    """TRL's activation offloader needs an accelerator stream, so SFTConfig(activation_offloading = True) made the CPU
-    trainer fail before its first step. Activations already live in host RAM there, so the flag is turned off, also
-    when it is set on the config after it was built."""
     from datasets import Dataset
     from transformers import AutoModelForCausalLM, AutoTokenizer, Trainer
     from trl import SFTConfig, SFTTrainer

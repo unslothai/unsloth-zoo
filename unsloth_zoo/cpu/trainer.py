@@ -83,8 +83,6 @@ def _packing_strategy(args):
 
 
 def _cpu_activation_offloading_off(args):
-    # TRL's offloader moves saved activations to host RAM through an accelerator stream, which a CPU run does not
-    # have, so the trainer fails before its first step. On CPU the activations are in host RAM already.
     if getattr(args, "activation_offloading", False):
         print("Unsloth (CPU): activation_offloading moves activations to host RAM, where they already are on CPU; "
               "turning it off.")
