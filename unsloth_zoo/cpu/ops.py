@@ -522,10 +522,7 @@ _FP32_HEAD_BLOCK_ELEMENTS = 16 * 1024 * 1024
 
 
 def _low_head_mm(low, weight, out, native):
-    """out = low @ weight for a bf16 chunk and head. Without native bf16 GEMMs torch emulates this [rows, V] @ [V, H]
-    form in a strided scalar loop (EPYC 7763, 16 x 152k @ 152k x 1024: 12 s vs 0.25 s in fp32), so it runs as fp32
-    GEMMs over vocabulary blocks: fp32 accumulation and one rounding, as the bf16 GEMM, and a [block, H] fp32 head
-    copy at a time."""
+    """out = low @ weight via fp32 GEMMs over vocab blocks when bf16 GEMM is emulated (very slow on CPU)."""
     if native or low.device.type != "cpu":
         return torch.mm(low, weight, out = out)
     vocab, hdim = weight.shape
