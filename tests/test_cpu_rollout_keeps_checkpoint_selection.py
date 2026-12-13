@@ -15,7 +15,6 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import dataclasses
-import inspect
 import os
 import sys
 
@@ -59,13 +58,8 @@ def _run(tmp_path, kind):
     try:
         import trl
         trainer_cls, config_cls = getattr(trl, kind + "Trainer"), getattr(trl, kind + "Config")
-        from trl.models import unwrap_model_for_generation
     except Exception as error:  # noqa: BLE001 - an incompatible optional vLLM breaks the import
         pytest.skip(reason = f"trl.{kind}Trainer unavailable: {error}")
-    if "gradient_checkpointing_kwargs" in inspect.signature(unwrap_model_for_generation).parameters:
-        pytest.skip(reason = "this TRL passes gradient_checkpointing_kwargs to unwrap_model_for_generation and restores the options itself")
-    if not hasattr(trainer_cls, "_generate_single_turn"):
-        pytest.skip(reason = "TRL 0.22 / 0.23 generate inline in _generate_and_score_completions; the fix wraps _generate_single_turn only")
     from datasets import Dataset
     from unsloth_zoo.cpu import loader
     from unsloth_zoo.cpu.trainer import install_cpu_training_defaults
@@ -95,6 +89,6 @@ def test_rollout_keeps_checkpoint_selection_and_hooks(tmp_path, kind):
     assert len(watch.seen) == 2
     for state in watch.seen:
         assert state == watch.first, (state, watch.first)
-    assert getattr(trainer._generate_single_turn, "_unsloth_cpu_restore_gc", False)
+    assert getattr(trainer._generate_and_score_completions, "_unsloth_cpu_restore_gc", False)
     model.get_base_model().gradient_checkpointing_enable()
     assert all(layer.gradient_checkpointing for layer in _layers(model))

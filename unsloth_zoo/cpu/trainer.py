@@ -1430,28 +1430,20 @@ def _densify_packed_heads(trainer):
 
 
 def _preserve_cpu_rollout_checkpointing(trainer):
-    # Older TRL restores checkpointing with a bare enable(), losing every_n_layers, offload and checkpoint kwargs.
-    import inspect
-    import sys
-
-    generate = getattr(trainer, "_generate_single_turn", None)
-    module = getattr(generate, "__module__", None)
-    if module not in ("trl.trainer.grpo_trainer", "trl.trainer.rloo_trainer"):
+    # TRL turns checkpointing off for generation (unwrap_model_for_generation) and no-grad scoring
+    # (disable_gradient_checkpointing, TRL >= 0.26), then calls gradient_checkpointing_enable(), which checkpoints
+    # every layer again: a per-layer selection (every_n_layers, Unsloth's partial checkpointing) is lost, and before
+    # TRL 1.16 the checkpoint kwargs too. With the flags already off TRL leaves the checkpoint functions alone.
+    generate = getattr(trainer, "_generate_and_score_completions", None)
+    if getattr(generate, "__module__", None) not in ("trl.trainer.grpo_trainer", "trl.trainer.rloo_trainer"):
         return
-    unwrap = getattr(sys.modules.get(module), "unwrap_model_for_generation", None)
-    if getattr(generate, "_unsloth_cpu_restore_gc", False) or unwrap is None:
-        return
-    try:
-        if "gradient_checkpointing_kwargs" in inspect.signature(unwrap).parameters:
-            return
-    except (ValueError, TypeError):
+    if getattr(generate, "_unsloth_cpu_restore_gc", False):
         return
 
     @functools.wraps(generate)
-    def generate_single_turn(*args, **kwargs):
+    def generate_and_score_completions(*args, **kwargs):
         model = trainer.model
-        if (getattr(trainer, "use_vllm", False) or not hasattr(model, "_unsloth_cpu_load_mode")
-                or not _is_activation_checkpointing(model)):
+        if not hasattr(model, "_unsloth_cpu_load_mode") or not _is_activation_checkpointing(model):
             return generate(*args, **kwargs)
         # Only the modules that own the checkpoint function, not forwarding PEFT wrappers.
         active = [m for m in model.modules() if "_gradient_checkpointing_func" in vars(m)
@@ -1464,8 +1456,8 @@ def _preserve_cpu_rollout_checkpointing(trainer):
             for m in active:
                 m.gradient_checkpointing = True
 
-    generate_single_turn._unsloth_cpu_restore_gc = True
-    trainer._generate_single_turn = generate_single_turn
+    generate_and_score_completions._unsloth_cpu_restore_gc = True
+    trainer._generate_and_score_completions = generate_and_score_completions
 
 
 def _patch_cpu_preference_trainers(trainer_cls):
