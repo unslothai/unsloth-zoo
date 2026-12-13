@@ -1695,7 +1695,8 @@ class FastCPUModel:
             # A layer filter keeps LoRA inside numbered layers, so it never adapts the vocabulary tables.
             lora_targets = target_modules if layers_to_transform is None else ()
             modules_to_save, indices, ensure_weight_tying = _train_added_token_rows(
-                model, modules_to_save, lora_targets, kwargs.get("trainable_token_indices"), ensure_weight_tying)
+                model, modules_to_save, lora_targets, kwargs.get("trainable_token_indices"), ensure_weight_tying,
+                kwargs.get("exclude_modules"))
             if indices is not None:
                 kwargs["trainable_token_indices"] = indices
         for key in ("finetune_vision_layers", "finetune_language_layers", "finetune_attention_modules",
@@ -1804,13 +1805,16 @@ def _embedding_leaf(name):
     return leaf if leaf in ("embed_tokens", "lm_head") else None
 
 
-def _lora_targets(target_modules, name):
+def _lora_targets(target_modules, name, exclude_modules = None):
+    if exclude_modules and _lora_targets(exclude_modules, name):
+        return False
     if isinstance(target_modules, str):
         return target_modules != "all-linear" and re.fullmatch(target_modules, name) is not None
     return any(name == t or name.endswith("." + t) for t in target_modules or ())
 
 
-def _train_added_token_rows(model, modules_to_save, target_modules, trainable_token_indices, ensure_weight_tying):
+def _train_added_token_rows(model, modules_to_save, target_modules, trainable_token_indices, ensure_weight_tying,
+                            exclude_modules = None):
     """add_new_tokens gives new tokens identical rows that frozen tables can't separate, so train both sides, as on GPU."""
     if trainable_token_indices:
         if isinstance(trainable_token_indices, dict):
@@ -1824,7 +1828,7 @@ def _train_added_token_rows(model, modules_to_save, target_modules, trainable_to
         # A LoRA head cannot also take a TrainableTokensWrapper in PEFT.
         if input_name is None or output_name is None or output_name in full or \
                 "lm_head" == _embedding_leaf(output_name) and "lm_head" in map(_embedding_leaf, full) or \
-                _lora_targets(target_modules, output_name):
+                _lora_targets(target_modules, output_name, exclude_modules):
             return modules_to_save, trainable_token_indices, ensure_weight_tying
         _print(f"you added new tokens, so `{output_name}` also trains the rows in trainable_token_indices.")
         return modules_to_save, {input_name: trainable_token_indices, output_name: trainable_token_indices}, \
@@ -1839,7 +1843,7 @@ def _train_added_token_rows(model, modules_to_save, target_modules, trainable_to
     leaves = [path.rsplit(".", 1)[-1] if path else default for path, default in tables]
     def trained(path, leaf):
         return any(type(m) is str and (m == path or m.rsplit(".", 1)[-1] == leaf) for m in full) or \
-            _lora_targets(target_modules, path or leaf)
+            _lora_targets(target_modules, path or leaf, exclude_modules)
     missing = [leaf for (path, _), leaf in zip(tables, leaves) if not trained(path, leaf)]
     if not missing:
         return full, None, ensure_weight_tying

@@ -133,3 +133,13 @@ def test_layer_filtered_embedding_targets_still_train_the_tables(targets):
     saved = model.peft_config["default"].modules_to_save or []
     for table in ("embed_tokens", "lm_head"):
         assert any(str(m).endswith(table) for m in saved), saved
+
+
+@pytest.mark.parametrize("exclude", [["model.embed_tokens", "lm_head"], r"model\.embed_tokens|lm_head"])
+def test_excluded_embedding_targets_still_train_the_tables(exclude):
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    model = FastCPUModel.get_peft_model(_model(False), r = 4, target_modules = r"model\.embed_tokens|lm_head|.*q_proj",
+                                        exclude_modules = exclude, use_gradient_checkpointing = False)
+    saved = model.peft_config["default"].modules_to_save or []
+    for table in ("embed_tokens", "lm_head"):
+        assert any(str(m).endswith(table) for m in saved), saved
