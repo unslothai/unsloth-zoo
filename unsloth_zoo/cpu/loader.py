@@ -1686,6 +1686,8 @@ class FastCPUModel:
                 finetune_attention_modules = attention,
                 finetune_mlp_modules = mlp,
                 target_modules = target_modules,
+                # PEFT adapts GPT-2 style Conv1D projections too.
+                extra_linear_types = _conv1d_types(),
             )
             # PEFT skips the layer filter for exact module paths, so layers_to_transform is applied here.
             scope = LoraConfig(target_modules = target_modules, layers_to_transform = layers_to_transform,
@@ -1799,6 +1801,14 @@ def _with_fused_projections(target_modules, leaf_names):
         if fused and fused in leaf_names and name not in leaf_names and fused not in out:
             out.append(fused)
     return out
+
+
+def _conv1d_types():
+    try:
+        from transformers.pytorch_utils import Conv1D
+    except ImportError:
+        return ()
+    return (Conv1D,)
 
 
 def _install_wrapped_linear_lora(model):

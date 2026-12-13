@@ -80,3 +80,14 @@ def test_both_families_disabled_is_an_error():
     with pytest.raises(Exception):
         FastCPUModel.get_peft_model(_qwen3(), r = 4, finetune_attention_modules = False, finetune_mlp_modules = False,
                                     use_gradient_checkpointing = False)
+
+
+@pytest.mark.parametrize("flag, expected", [("finetune_mlp_modules", {"attn.c_attn", "attn.c_proj"}),
+                                            ("finetune_attention_modules", {"mlp.c_fc", "mlp.c_proj"})])
+def test_conv1d_projections_follow_the_family_scope(flag, expected):
+    from transformers import GPT2Config, GPT2LMHeadModel
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    config = GPT2Config(vocab_size = 64, n_embd = 32, n_layer = 2, n_head = 4, n_positions = 32)
+    peft_model = FastCPUModel.get_peft_model(GPT2LMHeadModel(config), r = 4, target_modules = ["c_attn", "c_proj", "c_fc"],
+                                             use_gradient_checkpointing = False, **{flag: False})
+    assert {m.split(".", 3)[-1] for m in _lora_modules(peft_model)} == expected
