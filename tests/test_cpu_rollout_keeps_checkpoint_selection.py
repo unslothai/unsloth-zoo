@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU GRPO / RLOO on TRL's older generation interface: unwrap_model_for_generation turns checkpointing off for the
-rollout and back on with a bare gradient_checkpointing_enable(), which checkpointed every layer again (dropping a
-per-layer selection and the checkpoint kwargs) and added an input-embedding hook per rollout."""
-
 import dataclasses
 import inspect
 import os
@@ -41,8 +37,6 @@ def _layers(model):
 
 
 class _Watch(TrainerCallback):
-    """Applies a per-layer selection once the Trainer enabled checkpointing, then records it before every update."""
-
     def __init__(self, model, keep):
         self.model, self.keep, self.seen = model, keep, []
 
@@ -100,9 +94,7 @@ def test_rollout_keeps_checkpoint_selection_and_hooks(tmp_path, kind):
     assert watch.first[0] == "".join("1" if i % 2 == 0 else "0" for i in range(len(watch.first[0])))
     assert len(watch.seen) == 2
     for state in watch.seen:
-        # Same selected layers, the same checkpoint functions (kwargs), no extra input-embedding hook per rollout.
         assert state == watch.first, (state, watch.first)
     assert getattr(trainer._generate_single_turn, "_unsloth_cpu_restore_gc", False)
-    # An explicit reset by the user still checkpoints every layer.
     model.get_base_model().gradient_checkpointing_enable()
     assert all(layer.gradient_checkpointing for layer in _layers(model))

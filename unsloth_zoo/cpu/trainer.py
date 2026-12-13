@@ -1430,8 +1430,7 @@ def _densify_packed_heads(trainer):
 
 
 def _preserve_cpu_rollout_checkpointing(trainer):
-    # Older TRL restores checkpointing with a bare enable(), losing every_n_layers,
-    # offload and checkpoint kwargs. Leave the checkpoint functions and hooks in place.
+    # Older TRL restores checkpointing with a bare enable(), losing every_n_layers, offload and checkpoint kwargs.
     import inspect
     import sys
 
