@@ -157,20 +157,30 @@ def _saved_bytes(fn):
     return sum(saved), out
 
 
-def test_saved_activations_scale_with_chunk_not_rows(monkeypatch):
-    # Checkpointed chunks keep only their inputs for backward, never the [N, V] logits.
+@pytest.mark.parametrize("train_head", [False, True])
+def test_saved_activations_scale_with_chunk_not_rows(monkeypatch, train_head):
+    # Neither precomputed dHidden nor checkpointed chunks should save [N, V] logits.
     torch.manual_seed(0)
     N, H, V = 256, 2, 4096
     weight = torch.randn(V, H)
     labels = torch.randint(0, V, (N,))
+    weight.requires_grad_(train_head)
     full_logits_bytes = N * V * 4
     hidden = torch.randn(N, H, requires_grad = True)
+    linear = F.linear
+    calls = []
+    def counted(x, w, *args, **kwargs):
+        calls.append(x.shape[0])
+        return linear(x, w, *args, **kwargs)
+    monkeypatch.setattr(F, "linear", counted)
     ckpt_bytes, (loss, _, _) = _saved_bytes(lambda: losses.chunked_lm_loss(hidden, weight, labels, "ce", chunk_size = 32))
     loss.backward()
     grad_ckpt = hidden.grad.clone()
-    monkeypatch.setattr(losses, "_checkpoint", lambda: lambda fn, *args, **kwargs: fn(*args))
+    if not train_head:
+        assert sum(calls) == N  # Each valid row reaches the frozen projection only once.
+    # Compare against a dense reference independently of the dispatch under test.
     hidden.grad = None
-    plain_bytes, (loss, _, _) = _saved_bytes(lambda: losses.chunked_lm_loss(hidden, weight, labels, "ce", chunk_size = 32))
+    plain_bytes, loss = _saved_bytes(lambda: F.cross_entropy(hidden @ weight.T, labels, reduction = "sum"))
     loss.backward()
     assert plain_bytes >= full_logits_bytes
     assert ckpt_bytes < full_logits_bytes / 4
