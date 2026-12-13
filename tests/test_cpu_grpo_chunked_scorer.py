@@ -56,6 +56,7 @@ def _trainer(tmp_path, lora = True, dtype = torch.float32, **config):
     trainer = trainer_cls(model = model, reward_funcs = [_reward], args = args, train_dataset = Dataset.from_list(rows),
                           processing_class = tokenizer)
     if "fused_lm_head" in __import__("inspect").getsource(getattr(type(trainer), SCORER)):
+        assert not getattr(getattr(trainer, SCORER), "_unsloth_cpu", False)
         pytest.skip(reason = "TRL 1.15+ GRPO scorer already uses its fused LM head (no full logits)")
     return trainer, model, tokenizer
 
@@ -122,6 +123,7 @@ def test_batch_size_chunks_and_opt_out(tmp_path, monkeypatch):
     trainer, model, tokenizer = _trainer(tmp_path)
     ids, mask, keep = _batch(model, tokenizer, seed = 1)
     chunked = getattr(trainer, SCORER)
+    assert getattr(chunked, "_unsloth_cpu", False)
     with torch.no_grad():
         whole = chunked(model, ids, mask, keep)[0]
         split = chunked(model, ids, mask, keep, batch_size = 3)[0]
@@ -150,6 +152,7 @@ def test_short_grpo_run_trains(tmp_path):
     trainer, model, tokenizer = _trainer(tmp_path, max_steps = 2, logging_steps = 1)
     seen = []
     chunked = getattr(trainer, SCORER)
+    assert getattr(chunked, "_unsloth_cpu", False)
 
     def spy(*args, **kwargs):
         seen.append(torch.is_grad_enabled())
