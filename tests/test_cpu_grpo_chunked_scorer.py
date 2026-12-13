@@ -14,7 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Chunked CPU GRPO scorer must match TRL's dense full-logits scorer (TRL <= 1.15, before its fused LM head)."""
+"""Chunked CPU GRPO scorer must match TRL's dense full-logits scorer (TRL 0.22 to 1.13)."""
 
 import dataclasses
 import os
@@ -55,9 +55,10 @@ def _trainer(tmp_path, lora = True, dtype = torch.float32, **config):
     rows = [{"prompt": "the cat sat on the mat " * (1 + i)} for i in range(4)]
     trainer = trainer_cls(model = model, reward_funcs = [_reward], args = args, train_dataset = Dataset.from_list(rows),
                           processing_class = tokenizer)
-    if "fused_lm_head" in __import__("inspect").getsource(getattr(type(trainer), SCORER)):
+    source = __import__("inspect").getsource(getattr(type(trainer), SCORER))
+    if "fused_lm_head" in source or "selective_log_softmax" not in source:
         assert not getattr(getattr(trainer, SCORER), "_unsloth_cpu", False)
-        pytest.skip(reason = "TRL 1.15+ GRPO scorer already uses its fused LM head (no full logits)")
+        pytest.skip(reason = "TRL 1.14+ GRPO scorer is a dispatcher or uses its fused LM head: the chunked scorer stays off")
     return trainer, model, tokenizer
 
 
@@ -165,3 +166,35 @@ def test_short_grpo_run_trains(tmp_path):
     after = [p.detach() for p in model.parameters() if p.requires_grad]
     assert any(not torch.equal(a, b) for a, b in zip(before, after))
     assert all(torch.isfinite(torch.tensor(h["loss"])) for h in trainer.state.log_history if "loss" in h)
+
+
+def test_policy_pass_with_entropy_compiles_fullgraph():
+    """The policy pass asks for detached entropies with grad on: no data-dependent backward branch under compile."""
+    from unsloth_zoo.cpu import loader
+    model, _ = loader.FastCPUModel.from_pretrained(tiny_snapshot(), dtype = torch.float32, load_in_4bit = False)
+    model.lm_head.weight.requires_grad_(False)
+    g = torch.Generator().manual_seed(0)
+    ids = torch.randint(1, model.config.vocab_size, (2, 12), generator = g)
+    mask = torch.ones_like(ids)
+
+    def score(module):
+        model._unsloth_cpu_logps_targets = ids[:, -5:]
+        model._unsloth_cpu_logps_rollout = (0.7, True)
+        try:
+            out = module(ids, attention_mask = mask, use_cache = False)
+        finally:
+            model.__dict__.pop("_unsloth_cpu_logps_targets", None)
+            model.__dict__.pop("_unsloth_cpu_logps_rollout", None)
+        out["log_probs"].sum().backward()
+        grads = [p.grad.clone() for p in model.parameters() if p.grad is not None]
+        model.zero_grad(set_to_none = True)
+        return out, grads
+
+    eager, eager_grads = score(model)
+    torch._dynamo.reset()
+    compiled, compiled_grads = score(torch.compile(model, fullgraph = True, backend = "eager"))
+    torch.testing.assert_close(compiled["log_probs"], eager["log_probs"], rtol = 1e-5, atol = 1e-5)
+    torch.testing.assert_close(compiled["entropy"], eager["entropy"], rtol = 1e-4, atol = 1e-4)
+    assert compiled["entropy"].requires_grad is False and len(eager_grads) == len(compiled_grads) > 0
+    for a, b in zip(compiled_grads, eager_grads):
+        torch.testing.assert_close(a, b, rtol = 1e-4, atol = 1e-5)
