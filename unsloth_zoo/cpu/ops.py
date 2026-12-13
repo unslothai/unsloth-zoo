@@ -513,7 +513,9 @@ class _ChunkedLogProbs(torch.autograd.Function):
                 z.clamp_min_(torch.finfo(z.dtype).min)
                 ent = (target - log_p).squeeze(-1) - rowdot(p, z) - p_target * target.squeeze(-1)
                 masked = torch.isneginf(target.squeeze(-1))
-                if bool(masked.any()):
+                if torch.compiler.is_compiling():  # no data-dependent branch (fullgraph)
+                    ent = torch.where(masked, torch.logsumexp(z, -1) - rowdot(p, z), ent)
+                elif bool(masked.any()):
                     ent[masked] = torch.logsumexp(z[masked], -1) - rowdot(p[masked], z[masked])
                 entropy[start:end] = ent
             if sq is not None:
@@ -1848,7 +1850,7 @@ def patch_chunked_causal_lm_loss(model):
         if transform is None:
             head_weight = packed_head = None
         softcap, logit_scale = transform or (None, 1.0)
-        sft_targets = kwargs.pop("_unsloth_cpu_sft_targets", None)
+        sft_targets = vars(self).get("_unsloth_cpu_sft_targets", None)
         logps_targets = sft_targets if sft_targets is not None else vars(self).get("_unsloth_cpu_logps_targets", None)
         if logps_targets is not None and head_weight is not None and labels is None and shift_labels is None:
             # Head runs in forward so DDP / FSDP see a trainable lm_head as used (trainer.py).

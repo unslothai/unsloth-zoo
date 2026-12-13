@@ -23,6 +23,9 @@ import sys
 
 import pytest
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _tiny_qwen3 import tiny_snapshot  # noqa: E402
+
 # Under pytest the conftest's CUDA-shaped spoof imports unsloth's GPU backend, which swaps in its own SFTTrainer; the
 # checks run in a fresh driverless CPU process, as a CPU user's training does.
 _SCRIPT = r'''
@@ -56,11 +59,9 @@ def _trainer(tmp_path, loss_type, lora = True):
     field = SFTConfig.__dataclass_fields__.get("loss_type")
     if loss_type == "dft" and "dft" not in str(getattr(field, "metadata", "")):
         raise _Skip("this TRL has no DFT loss")
-    try:
-        model, tokenizer = loader.FastCPUModel.from_pretrained(TINY, dtype = torch.float32, full_finetuning = not lora,
-                                                               load_in_4bit = False)
-    except OSError as error:
-        print("SKIP", error); sys.exit(0)
+    # The parent checked the snapshot (tiny_snapshot): a loader error here is a failure, not a skip.
+    model, tokenizer = loader.FastCPUModel.from_pretrained(TINY, dtype = torch.float32, full_finetuning = not lora,
+                                                           load_in_4bit = False)
     if lora:
         model = loader.FastCPUModel.get_peft_model(model, r = 8, target_modules = ["q_proj", "v_proj"])
     g = torch.Generator().manual_seed(0)
@@ -159,6 +160,72 @@ def test_trainable_head_dft_keeps_the_dense_forward(tmp_path, monkeypatch):
     assert calls == [False]
 
 
+def test_unsafe_inputs_keep_the_dense_path(tmp_path, monkeypatch):
+    """Multi-process runs, a custom model loss, global hooks, all-masked batches and num_logits_to_keep stand down."""
+    from unsloth_zoo.cpu.trainer import _cpu_sft_token_metrics, _chunked_head_target
+    trainer, model = _trainer(tmp_path, "nll")
+    inputs = _batch(trainer)
+    model.eval()
+    target = _chunked_head_target(trainer, model)
+    score = lambda batch: _cpu_sft_token_metrics(trainer, model, batch, None)  # noqa: E731
+    with torch.no_grad():
+        assert score(dict(inputs)) is not None
+        with monkeypatch.context() as mp:
+            mp.setattr(type(trainer.accelerator), "num_processes", property(lambda self: 2))
+            assert score(dict(inputs)) is None
+        handle = torch.nn.modules.module.register_module_forward_hook(lambda m, i, o: None)
+        try:
+            assert score(dict(inputs)) is None
+        finally:
+            handle.remove()
+        masked = dict(inputs, labels = torch.full_like(inputs["labels"], -100))
+        assert score(masked) is None
+        assert score(dict(inputs, num_logits_to_keep = 0)) is None
+        assert score(dict(inputs)) is not None
+        # Last: the loss_function setter leaves _loss_function behind, which keeps the stock forward from then on.
+        target.loss_function = lambda *a, **k: torch.tensor(42.0)
+        assert score(dict(inputs)) is None
+
+
+def test_subclass_reading_logits_keeps_them(tmp_path, monkeypatch):
+    trainer, model = _trainer(tmp_path, "nll")
+    seen = []
+    base = type(trainer)
+
+    class Custom(base):
+        def compute_loss(self, model, inputs, return_outputs = False, num_items_in_batch = None):
+            loss, outputs = super().compute_loss(model, inputs, return_outputs = True, num_items_in_batch = num_items_in_batch)
+            seen.append(outputs.logits.shape[-1])
+            return (loss, outputs) if return_outputs else loss
+
+    trainer.__class__ = Custom
+    result = trainer.evaluate()
+    assert "eval_loss" in result and seen and set(seen) == {model.get_output_embeddings().weight.shape[0]}
+
+
+def test_compiled_forward_scores_without_breaks(tmp_path, monkeypatch):
+    """fullgraph compile of the patched forward with the SFT scorer: no data-dependent branch, same values."""
+    from unsloth_zoo.cpu.trainer import _chunked_head_target
+    trainer, model = _trainer(tmp_path, "dft")
+    inputs = _batch(trainer)
+    target = _chunked_head_target(trainer, model)
+    shifted = torch.nn.functional.pad(inputs["labels"], (0, 1), value = -100)[:, 1:]
+    target._unsloth_cpu_sft_targets = shifted.clamp_min(0)
+    model.eval()
+    try:
+        with torch.no_grad():
+            eager = model(input_ids = inputs["input_ids"], attention_mask = inputs["attention_mask"], use_cache = False)
+            torch._dynamo.reset()
+            compiled = torch.compile(model, backend = "eager", fullgraph = True)
+            got = compiled(input_ids = inputs["input_ids"], attention_mask = inputs["attention_mask"], use_cache = False)
+    finally:
+        target.__dict__.pop("_unsloth_cpu_sft_targets", None)
+        torch._dynamo.reset()
+    for key in ("log_probs", "entropy"):
+        torch.testing.assert_close(got[key], eager[key], rtol = 1e-5, atol = 1e-5)
+    assert torch.equal(got["correct"], eager["correct"])
+
+
 if __name__ == "__main__":
     import tempfile
     from _pytest.monkeypatch import MonkeyPatch
@@ -169,6 +236,9 @@ if __name__ == "__main__":
         "nll_train": test_nll_training_keeps_its_path,
         "evaluate": test_evaluate_scores_without_logits_and_prediction_keeps_them,
         "trainable_head": test_trainable_head_dft_keeps_the_dense_forward,
+        "unsafe_inputs": test_unsafe_inputs_keep_the_dense_path,
+        "subclass": test_subclass_reading_logits_keeps_them,
+        "compiled": test_compiled_forward_scores_without_breaks,
     }
     for case, check in cases.items():
         with MonkeyPatch.context() as mp, tempfile.TemporaryDirectory() as tmp:
@@ -182,6 +252,7 @@ if __name__ == "__main__":
 
 
 def test_chunked_sft_scoring_matches_the_dense_trl_path(tmp_path):
+    tiny_snapshot()
     script = tmp_path / "check.py"
     script.write_text(_SCRIPT)
     tree = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -195,9 +266,9 @@ def test_chunked_sft_scoring_matches_the_dense_trl_path(tmp_path):
     if "SKIP" in done.stdout and "CASE_OK" not in done.stdout:
         # TRL >= 1.15 scores through the fused head (no dense path to replace), or the tiny model is not cached.
         pytest.skip(reason = "legacy TRL SFT path not under test: " + done.stdout.strip().splitlines()[-1])
-    assert done.stdout.count("CASE_OK") + done.stdout.count("CASE_SKIP") == 6, done.stdout[-3000:]
+    assert done.stdout.count("CASE_OK") + done.stdout.count("CASE_SKIP") == 9, done.stdout[-3000:]
     # TRL 0.21 - 0.23 have no DFT; loss-only evaluation is checked on every TRL < 1.15.
-    for case in ("nll-False", "nll_train", "evaluate"):
+    for case in ("nll-False", "nll_train", "evaluate", "unsafe_inputs", "subclass"):
         assert f"CASE_OK {case}\n" in done.stdout, done.stdout[-3000:]
 
 
