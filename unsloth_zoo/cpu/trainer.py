@@ -1429,6 +1429,34 @@ def _densify_packed_heads(trainer):
     return decoded
 
 
+def _preserve_cpu_rollout_checkpointing(trainer):
+    # TRL re-checkpoints every layer after generation and no-grad scoring, dropping a per-layer selection: keep the flags off across both.
+    generate = getattr(trainer, "_generate_and_score_completions", None)
+    if getattr(generate, "__module__", None) not in ("trl.trainer.grpo_trainer", "trl.trainer.rloo_trainer"):
+        return
+    if getattr(generate, "_unsloth_cpu_restore_gc", False):
+        return
+
+    @functools.wraps(generate)
+    def generate_and_score_completions(*args, **kwargs):
+        model = trainer.model
+        if not hasattr(model, "_unsloth_cpu_load_mode") or not _is_activation_checkpointing(model):
+            return generate(*args, **kwargs)
+        # Only the modules that own the checkpoint function, not forwarding PEFT wrappers.
+        active = [m for m in model.modules() if "_gradient_checkpointing_func" in vars(m)
+                  and getattr(m, "gradient_checkpointing", False) is True]
+        try:
+            for m in active:
+                m.gradient_checkpointing = False
+            return generate(*args, **kwargs)
+        finally:
+            for m in active:
+                m.gradient_checkpointing = True
+
+    generate_and_score_completions._unsloth_cpu_restore_gc = True
+    trainer._generate_and_score_completions = generate_and_score_completions
+
+
 def _patch_cpu_preference_trainers(trainer_cls):
     """Trainer.__init__ builds the accelerator once per trainer: the hook that sees every TRL trainer instance without
     importing trl.experimental (which warns on import)."""
@@ -1440,6 +1468,7 @@ def _patch_cpu_preference_trainers(trainer_cls):
     def create_accelerator_and_postprocess(self, *args, **kwargs):
         result = original(self, *args, **kwargs)
         _densify_packed_heads(self)
+        _preserve_cpu_rollout_checkpointing(self)
         try:
             _install_chunked_preference_forward(self)
         except Exception:
