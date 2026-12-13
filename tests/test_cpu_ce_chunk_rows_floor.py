@@ -86,3 +86,21 @@ def test_bf16_head_gemms_keep_small_chunks(monkeypatch, case):
     with torch.autocast("cpu", dtype = torch.bfloat16, enabled = case != "bf16"):
         ops.chunked_linear_cross_entropy(h, w, labels).backward()
     assert seen == [16 * 1024 * 1024 // V]
+
+
+@pytest.mark.parametrize("moe", [True, False])
+def test_bf16_activation_estimate_counts_the_moe_floor(moe):
+    from transformers import Qwen3Config, Qwen3ForCausalLM, Qwen3MoeConfig, Qwen3MoeForCausalLM
+    from unsloth_zoo.cpu import trainer
+
+    kwargs = dict(hidden_size = 16, num_hidden_layers = 1, num_attention_heads = 2, num_key_value_heads = 1,
+                  intermediate_size = 32, vocab_size = 32000, head_dim = 8)
+    if moe:
+        model = Qwen3MoeForCausalLM(Qwen3MoeConfig(num_experts = 2, num_experts_per_tok = 1, moe_intermediate_size = 16,
+                                                   **kwargs))
+    else:
+        model = Qwen3ForCausalLM(Qwen3Config(**kwargs))
+    model = model.to(torch.bfloat16)
+    loss = trainer._activation_bytes_without_checkpointing(model, 1, 4096, chunked = True, parts = True)[1]
+    rows = 1024 if moe else 16 * 1024 * 1024 // 32000
+    assert loss == rows * 32000 * (4 + 2)
