@@ -1690,12 +1690,17 @@ class FastCPUModel:
                     kwargs.get("target_parameters"))
                 if "target_parameters" in kwargs:
                     kwargs["target_parameters"] = target_parameters
+        ensure_weight_tying = kwargs.pop("ensure_weight_tying", None)
+        if getattr(model, "_need_to_train_embeddings", False) and kwargs.get("finetune_language_layers", True):
+            modules_to_save, indices, ensure_weight_tying = _train_added_token_rows(
+                model, modules_to_save, target_modules, kwargs.get("trainable_token_indices"), ensure_weight_tying)
+            if indices is not None:
+                kwargs["trainable_token_indices"] = indices
         for key in ("finetune_vision_layers", "finetune_language_layers", "finetune_attention_modules",
                     "finetune_mlp_modules", "temporary_location", "qat_scheme"):
             kwargs.pop(key, None)
         torch.manual_seed(random_state)
         import inspect
-        ensure_weight_tying = kwargs.pop("ensure_weight_tying", None)
         if ensure_weight_tying is not None and "ensure_weight_tying" in inspect.signature(LoraConfig).parameters:
             kwargs["ensure_weight_tying"] = ensure_weight_tying
         if isinstance(layers_to_transform, int) and not isinstance(layers_to_transform, bool):
@@ -1790,6 +1795,53 @@ class FastCPUModel:
 # Unsloth's projection names -> the fused module some architectures use instead (Phi-3: qkv_proj, gate_up_proj).
 _FUSED_PROJECTIONS = {"q_proj": "qkv_proj", "k_proj": "qkv_proj", "v_proj": "qkv_proj",
                       "gate_proj": "gate_up_proj", "up_proj": "gate_up_proj"}
+
+
+def _embedding_leaf(name):
+    leaf = name.rsplit(".", 1)[-1] if type(name) is str else None
+    return leaf if leaf in ("embed_tokens", "lm_head") else None
+
+
+def _lora_targets(target_modules, name):
+    if isinstance(target_modules, str):
+        return target_modules != "all-linear" and re.fullmatch(target_modules, name) is not None
+    return any(name == t or name.endswith("." + t) for t in target_modules or ())
+
+
+def _train_added_token_rows(model, modules_to_save, target_modules, trainable_token_indices, ensure_weight_tying):
+    """add_new_tokens gives every new token the same mean row, so frozen tables can never tell them apart. As the GPU
+    get_peft_model does: train embed_tokens and lm_head in full, or with trainable_token_indices extend the rows to an
+    untied lm_head. A tied pair trains the input table once and PEFT reties the head (ensure_weight_tying)."""
+    if trainable_token_indices:
+        if isinstance(trainable_token_indices, dict):
+            return modules_to_save, trainable_token_indices, ensure_weight_tying
+        inputs, outputs = model.get_input_embeddings(), model.get_output_embeddings()
+        if outputs is None or getattr(outputs, "weight", None) is inputs.weight:
+            return modules_to_save, trainable_token_indices, ensure_weight_tying
+        names = {id(m): n for n, m in model.named_modules()}
+        input_name, output_name = names.get(id(inputs)), names.get(id(outputs))
+        full = [modules_to_save] if isinstance(modules_to_save, str) else list(modules_to_save or ())
+        # A LoRA head cannot also take a TrainableTokensWrapper in PEFT.
+        if input_name is None or output_name is None or output_name in full or \
+                "lm_head" == _embedding_leaf(output_name) and "lm_head" in map(_embedding_leaf, full) or \
+                _lora_targets(target_modules, output_name):
+            return modules_to_save, trainable_token_indices, ensure_weight_tying
+        _print(f"you added new tokens, so `{output_name}` also trains the rows in trainable_token_indices.")
+        return modules_to_save, {input_name: trainable_token_indices, output_name: trainable_token_indices}, \
+            ensure_weight_tying
+    full = [modules_to_save] if isinstance(modules_to_save, str) else list(modules_to_save or ())
+    trained = {_embedding_leaf(m) for m in full} | {m for m in ("embed_tokens", "lm_head") if _lora_targets(target_modules, m)}
+    missing = [m for m in ("embed_tokens", "lm_head") if m not in trained]
+    if not missing:
+        return full, None, ensure_weight_tying
+    _print("you added new tokens, so embed_tokens and lm_head are trained too.")
+    full.extend(missing)
+    tied = bool(getattr(getattr(model, "config", None), "tie_word_embeddings", False))
+    if tied and "embed_tokens" in missing and "lm_head" in missing and ensure_weight_tying is None:
+        # Two saved copies of one tied table would diverge: keep the input and let PEFT tie the head to it.
+        full.remove("lm_head")
+        ensure_weight_tying = True
+    return full, None, ensure_weight_tying
 
 
 def _cpu_layer_targets(model, targets, layers, pattern):

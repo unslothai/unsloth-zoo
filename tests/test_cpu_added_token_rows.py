@@ -1,0 +1,79 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""CPU LoRA after add_new_tokens trains the new rows on both sides, as the GPU get_peft_model does."""
+
+import pytest
+import torch
+
+
+def _model(tied, marked = True):
+    from transformers import LlamaConfig, LlamaForCausalLM
+    torch.manual_seed(0)
+    model = LlamaForCausalLM(LlamaConfig(vocab_size = 66, hidden_size = 32, intermediate_size = 64,
+                                         num_hidden_layers = 1, num_attention_heads = 4, num_key_value_heads = 4,
+                                         tie_word_embeddings = tied))
+    with torch.no_grad():
+        # As add_new_tokens: both new rows start at the same mean, then the model is marked.
+        for table in (model.model.embed_tokens.weight, model.lm_head.weight):
+            table[64:] = table[:64].mean(0)
+    if marked:
+        model._need_to_train_embeddings = True
+        model.model._need_to_train_embeddings = True
+    return model
+
+
+def _new_rows(model):
+    with torch.no_grad():
+        inputs = model.get_input_embeddings()(torch.tensor([64, 65]))
+        outputs = model.get_output_embeddings()(torch.eye(32))[:, [64, 65]].T
+    return inputs.clone(), outputs.clone()
+
+
+@pytest.mark.parametrize("tied", [False, True])
+@pytest.mark.parametrize("indices", [None, [64, 65]])
+def test_added_tokens_train_input_and_output_rows(tied, indices):
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    kwargs = {} if indices is None else {"trainable_token_indices": indices}
+    model = FastCPUModel.get_peft_model(_model(tied), r = 4, target_modules = ["q_proj", "v_proj"],
+                                        use_gradient_checkpointing = False, **kwargs)
+    before = _new_rows(model)
+    optimizer = torch.optim.SGD([p for p in model.parameters() if p.requires_grad], lr = 1.0)
+    ids = torch.tensor([[1, 64, 2, 65, 3, 64, 65, 4]])
+    for _ in range(2):
+        model(input_ids = ids, labels = ids).loss.backward()
+        optimizer.step()
+        optimizer.zero_grad()
+    after = _new_rows(model)
+    for side, name in enumerate(("inputs", "outputs")):
+        assert all((after[side][i] != before[side][i]).any() for i in range(2)), name
+    # The two new tokens no longer share one output row, so their logits can differ.
+    assert (after[1][0] != after[1][1]).any()
+    if tied and indices is None:
+        # One shared table, never two diverging copies.
+        names = [n for n, p in model.named_parameters() if p.requires_grad and "lora_" not in n]
+        assert len(names) == 1 and "embed_tokens" in names[0], names
+
+
+def test_explicit_mapping_and_unmarked_models_are_kept():
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    model = FastCPUModel.get_peft_model(_model(False), r = 4, target_modules = ["q_proj"],
+                                        trainable_token_indices = {"embed_tokens": [64, 65]})
+    config = model.peft_config["default"]
+    assert config.trainable_token_indices == {"embed_tokens": [64, 65]} and not config.modules_to_save
+    plain = FastCPUModel.get_peft_model(_model(False, marked = False), r = 4, target_modules = ["q_proj"])
+    config = plain.peft_config["default"]
+    assert not config.modules_to_save and not config.trainable_token_indices
