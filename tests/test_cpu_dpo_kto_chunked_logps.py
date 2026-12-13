@@ -388,3 +388,41 @@ def test_score_mask_under_fullgraph_compile():
         _close(out["log_probs"][mask], eager["log_probs"][mask], 1e-5, "log_probs")
         _close(out["mean_logits"][mask], eager["mean_logits"][mask], 1e-5, "mean_logits")
         assert torch.count_nonzero(eager["log_probs"][~mask]) == 0
+
+
+@pytest.mark.parametrize("calculate_kl", [True, False], ids = ["kl", "no_kl"])
+@pytest.mark.parametrize("lora", [True, False], ids = ["lora", "full"])
+def test_kto_precomputed_reference_is_chunked(tmp_path, monkeypatch, lora, calculate_kl):
+    """precompute_ref_log_probs = True: the dataset's reference columns come from the chunked scorer (no full
+    [B, L, V] logits through the lm_head, only completion rows scored), equal to TRL's compute_reference_log_probs."""
+    from unsloth_zoo.cpu import ops
+    config = dict(precompute_ref_log_probs = True)
+    if not calculate_kl:
+        config["loss_type"] = "apo_zero_unpaired"
+    trainer, model, method = _trainer(tmp_path, "KTO", lora = lora, **config)
+    assert trainer.calculate_KL == calculate_kl
+    chunked = trainer.compute_reference_log_probs
+    assert getattr(chunked, "_unsloth_cpu", False), "the chunked reference scorer was not installed"
+    stock = type(trainer).compute_reference_log_probs.__get__(trainer)
+    batch = next(iter(trainer.get_train_dataloader()))
+    for key in ("reference_logps", "reference_KL_logps"):
+        batch.pop(key, None)
+    ref_model = trainer.ref_model if trainer.ref_model is not None else model
+    rows = []
+    route = ops.cpu_chunked_log_probs
+    monkeypatch.setattr(ops, "cpu_chunked_log_probs", lambda h, *a, **k: rows.append(h.shape[0]) or route(h, *a, **k))
+    (out_c, calls_c) = _count_head_calls(ref_model, lambda: chunked(batch))
+    monkeypatch.setattr(ops, "cpu_chunked_log_probs", route)
+    prefixes = ("", "KL_") if calculate_kl else ("",)
+    labelled = [int((batch[p + "completion_labels"][:, 1:] != -100).sum()) for p in prefixes]
+    assert rows == labelled, (rows, labelled)  # completion positions only, not every [B, L] row
+    (out_s, calls_s) = _count_head_calls(ref_model, lambda: stock(batch))
+    assert calls_c == 0 and calls_s == (2 if calculate_kl else 1)
+    _close(out_c[0], out_s[0], 1e-5, "completion_logps")
+    if calculate_kl:
+        _close(out_c[1], out_s[1], 1e-5, "KL_logps")
+    else:
+        assert out_c[1] is None and out_s[1] is None
+    # Training then reads the precomputed columns.
+    trainer.args.max_steps = 1
+    trainer.train()

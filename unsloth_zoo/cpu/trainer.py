@@ -1331,16 +1331,20 @@ def _kto_chunked_forward(trainer, original):
     UNSLOTH_CPU_CHUNKED_PREFERENCE=0, run TRL's own forward."""
     from .ops import _plain_head_weight
 
-    def scores(target, model, input_ids, attention_mask, labels):
+    def scores(target, model, input_ids, attention_mask, labels, logps_only = False):
         pad = getattr(trainer, "label_pad_token_id", -100)  # TRL 0.27+ (trl.experimental.kto) hardcodes -100
         shifted = labels[:, 1:]
         loss_mask = shifted != pad
         # One target per position (the last one a dummy) so every position's logits sum is scored, as TRL sums them.
         targets = torch.cat((shifted.masked_fill(~loss_mask, 0), shifted.new_zeros(shifted.shape[0], 1)), dim = 1)
-        outputs = _chunked_token_logps(target, model, input_ids, attention_mask, targets)
+        # logps_only (no-grad reference precompute): only completion positions go through the head.
+        keep = torch.cat((loss_mask, loss_mask.new_zeros(loss_mask.shape[0], 1)), dim = 1) if logps_only else None
+        outputs = _chunked_token_logps(target, model, input_ids, attention_mask, targets, score_mask = keep)
         if outputs is None:
             return None
         logps = (outputs["log_probs"][:, :-1] * loss_mask).sum(-1)
+        if logps_only:
+            return logps, None
         vocab = _plain_head_weight(target.get_output_embeddings()).shape[0]
         return logps, outputs["mean_logits"] * float(vocab)
 
@@ -1372,7 +1376,43 @@ def _kto_chunked_forward(trainer, original):
                 completion_logit_sums[chosen_idx, ...], completion_logit_sums[rejected_idx, ...], KL_logps)
 
     forward._unsloth_cpu = True
+    _install_kto_chunked_reference(trainer, scores)
     return forward
+
+
+def _install_kto_chunked_reference(trainer, scores):
+    """precompute_ref_log_probs = True: TRL 0.2x KTO's compute_reference_log_probs scores the whole dataset before
+    training with full [B, L, V] completion and KL logits; score only the completion positions, in row chunks (same
+    summed log-probs)."""
+    module = type(trainer).get_batch_loss_metrics.__module__
+    original = getattr(trainer, "compute_reference_log_probs", None)
+    if original is None or (getattr(type(trainer).compute_reference_log_probs, "__module__", "") or "") != module \
+            or getattr(original, "_unsloth_cpu", False):
+        return
+
+    @functools.wraps(original)
+    def compute_reference_log_probs(padded_batch):
+        from contextlib import nullcontext
+        ref_model = getattr(trainer, "ref_model", None)
+        model = trainer.model if ref_model is None else ref_model
+        prefixes = ("", "KL_") if trainer.calculate_KL else ("",)
+        out = []
+        if all(padded_batch[p + "completion_input_ids"].shape == padded_batch[p + "completion_labels"].shape for p in prefixes):
+            with torch.no_grad(), (trainer.null_ref_context() if ref_model is None else nullcontext()):
+                target = _chunked_head_target(trainer, model)
+                for p in prefixes if target is not None else ():
+                    result = scores(target, model, padded_batch[p + "completion_input_ids"],
+                                    padded_batch[p + "completion_attention_mask"], padded_batch[p + "completion_labels"],
+                                    logps_only = True)
+                    if result is None:
+                        break
+                    out.append(result[0])
+        if len(out) != len(prefixes):
+            return original(padded_batch)
+        return out[0], (out[1] if trainer.calculate_KL else None)
+
+    compute_reference_log_probs._unsloth_cpu = True
+    trainer.compute_reference_log_probs = compute_reference_log_probs
 
 
 # trainer module suffix -> (the method replaced per instance, the methods it relies on / feeds, factory)
