@@ -213,8 +213,7 @@ pass
 import threading as _threading
 # Per thread: concurrent detections for other tokenizers must not see one thread's validation.
 _validating_parts = _threading.local()
-# Shortened response marker -> the full one, per chat template: last_response_only falls back to it when the
-# shortened marker's parts cannot be joined into one turn.
+# Shortened response marker -> the full one, per chat template.
 _SHORTENED_MARKERS = {}
 
 
@@ -451,9 +450,9 @@ def get_chat_template_parts(tokenizer):
         if shared.strip() and shared not in instr_gap and all(shared in g for g in _resp_gaps):
             response_part = shared
 
-    # Per-part templates (Inkling, Muse Glimmer) miss reasoning and tool-call parts unless the marker is cut back to asst_header.
+    # Per-part templates (Inkling, Muse Glimmer) miss reasoning and tool-call parts unless cut back to asst_header.
     # gpt-oss keeps its final-channel marker: train_on_responses_only handles its tool calls.
-    # The validation below masks with the shorter marker, which can auto-detect again: never nest it.
+    # Never nest: the validation below masks with the shorter marker, which can auto-detect again.
     if response_part != asst_header and response_part.startswith(asst_header) and "<|channel|>" not in response_part \
         and not getattr(_validating_parts, "on", False):
         _fn, _orig_response = "fnPROBE8w", response_part
@@ -471,15 +470,11 @@ def get_chat_template_parts(tokenizer):
             # Inkling v1 renders an empty text message before the call.
             if asst_header and asst_header in _before: _before = _before[_before.rfind(asst_header):]
             if _before and response_part not in _before:
-                # The shortened marker must still tell the model's messages from the user's. A special token it
-                # shares with the user marker separates turns only when that marker starts with it (no leading "\n").
-                # It must also never open a user or tool message: checked on a rendered call, result, answer, user.
+                # A special token shared with the user marker separates turns only when that marker starts with it (no leading "\n").
                 _instr = instruction_part.lstrip()
-                # A tool header can carry the tool's name: a name of its own keeps it apart from the call.
                 _R, _TN, _S = "⁠RESULTPROBE5m⁠", "⁠TOOLNAMEPROBE2x⁠", "⁠SYSTEMPROBE7q⁠"
                 _full = ""
-                # Templates that check a result's name against its call get the call's name instead; a system
-                # message goes first unless the template refuses one.
+                # Templates that check a result's name against its call get the call's name instead.
                 for _sys, _name, _rw in [(a, b, c) for c in (_str, _lst) for a, b in
                                          ((True, _TN), (True, _fn), (False, _TN), (False, _fn))]:
                     try:
@@ -494,8 +489,6 @@ def get_chat_template_parts(tokenizer):
                                 "name": _fn, "description": "Probe.", "parameters": {"type": "object", "properties": {}}}}],
                             tokenize = False,
                         )
-                        # A template rendering system like the model's own messages cannot tell them apart anyway.
-                        # Every probe must survive: a dropped tool result would pass as masked.
                         if all(x in _full for x in (U, _R, A)) and \
                             (not _sys or (_S in _full and not _full[:_full.find(_S)].endswith(_orig_response))): break
                         _full = ""
@@ -521,8 +514,6 @@ def get_chat_template_parts(tokenizer):
                               any(response_part[:k].endswith(s) for s in specials) and
                               _distinct(response_part[:k])), default = 0)
                     if _k: response_part = response_part[:_k]
-                # Keep the shorter marker only if masking with it trains the answer and leaves the user and the tool
-                # result masked on the rendered probe (a tool opener the masker does not stop at would leak).
                 if response_part != _orig_response:
                     try:
                         _validating_parts.on = True
@@ -1001,7 +992,6 @@ pass
 
 
 _FORGED_PROBE_CHATS = (
-    # Reasoning shows the scaffold a template puts after the opener of a thinking part.
     [
         {"role": "user", "content": "Hi there"},
         {"role": "assistant", "reasoning_content": "Thinking it over", "content": "Hello friend"},
@@ -1082,8 +1072,7 @@ def _forged_marker_rule(processor, tokenizer, special_ids, added_tokens, candida
             k = i - 1
             while k >= 0 and row[k] not in anchors and not tokenizer.decode([row[k]]).strip(): k -= 1
             return k
-        # Content-type scaffold right after an opener (Inkling "<|content_text|>") starts message text: it anchors
-        # nothing unless the template also puts it right before an opener.
+        # Content-type scaffold (Inkling "<|content_text|>") anchors nothing unless a template also puts it right before an opener.
         def after(row, i):
             k = i + 1
             while k < len(row) and not tokenizer.decode([row[k]]).strip(): k += 1
@@ -1169,7 +1158,6 @@ def train_on_responses_only(
     processor = tokenizer
     if hasattr(tokenizer, "image_processor") or hasattr(tokenizer, "tokenizer"):
         tokenizer = tokenizer.tokenizer
-    # Internal calls (marker validation, the full-marker fallback) pass explicit parts over the tokenizer's presets.
     _internal = (getattr(_validating_parts, "on", False) or getattr(_validating_parts, "override", False)) and \
         instruction_part is not None and response_part is not None
     if  _internal or not hasattr(tokenizer, "_unsloth_input_part") or \
@@ -1192,7 +1180,6 @@ def train_on_responses_only(
         response_part    = tokenizer._unsloth_output_part
     pass
 
-    # Markers handed back from get_chat_template_parts keep its per-part span joining.
     _detected_parts = False
     if not _auto_parts and not getattr(_validating_parts, "on", False):
         try:
@@ -1205,14 +1192,9 @@ def train_on_responses_only(
     Q_must, Q_left, Q_right = _find_common_token_ids(instruction_part, tokenizer, force_match)
     A_must, A_left, A_right = _find_common_token_ids(response_part,    tokenizer, force_match)
 
-    # Empty core -> named error instead of IndexError on A_must[0]. Two ways in: an
-    # explicitly-passed marker that tokenizes to nothing, and a marker whose core was
-    # never located in its own tokenization (force_match = False on templates like
-    # Phi-3, which used to mask the whole dataset instead of saying anything).
+    # Named error, not IndexError on A_must[0]: force_match = False on Phi-3 once masked the whole dataset silently.
     if len(Q_must) == 0 or len(A_must) == 0:
         _empty = "instruction_part" if len(Q_must) == 0 else "response_part"
-        # force_match = True already resolves the unlocated-core case, so only suggest
-        # it to callers who are not using it.
         _retry = "" if force_match else ", or try force_match = True"
         raise ValueError(
             f"Unsloth: {_empty} could not be resolved to a stable token sequence, so it "
@@ -1286,9 +1268,8 @@ def train_on_responses_only(
     if message_start: boundary_first.add(message_start[0])
     if sample_start:  boundary_first.add(sample_start[0])
     token_ids = {getattr(t, "content", None): i for i, t in added_tokens.items()}
-    # Role tokens that open another message end the assistant span: GLM-4.x <|observation|>, Phi-4-mini <|tool|>,
-    # Inkling <|message_tool|>; DeepSeek-V3 renders results straight after an unclosed tool call. Inkling's user
-    # opener <|message_user|> too: Inkling has no eos, and a user image part misses the "<|content_text|>" marker.
+    # Role tokens that open another message end the assistant span; DeepSeek-V3 renders results straight after an unclosed tool call.
+    # Inkling has no eos, so its user opener <|message_user|> counts too (a user image part misses the "<|content_text|>" marker).
     role_stop_ids = {token_ids[t] for t in ("<|observation|>", "<|tool|>", "<|message_tool|>", "<｜tool▁outputs▁begin｜>",
         "<｜tool▁output▁begin｜>") if t in token_ids}
     if token_ids.get("<|message_user|>") == Q_first: role_stop_ids.add(Q_first)
@@ -1318,10 +1299,8 @@ def train_on_responses_only(
     # Harmony (gpt-oss): the auto-detected marker is the final channel, but a tool call
     # "<|start|>assistant to=functions.x ... <|call|>" is the model's output too.
     harmony_call = None
-    # Per-part templates (Inkling, Muse Glimmer) write one turn as several messages, each opened by the response
-    # marker: the model emits every opener after the first, so consecutive parts form one trained span. Parts are
-    # joined only when the rendered template ends a turn with special tokens no inner part ends with (Inkling
-    # <|content_model_end_sampling|>, Muse Glimmer <|eot|>); a part after one of them starts a new turn.
+    # Per-part templates (Inkling, Muse Glimmer) open each message with the response marker: consecutive parts join into one span
+    # only when the turn ends with a special token no inner part ends with (Inkling <|content_model_end_sampling|>, Muse Glimmer <|eot|>).
     part_spans, turn_end_ids = False, {eos_token_id}
     if _auto_parts or _detected_parts:
         _render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
@@ -1333,8 +1312,6 @@ def train_on_responses_only(
             "parameters": {"type": "object", "properties": {}}}} for f in ("fnPartA", "fnPartB")]
         _probe2 = "⁠PARTPROBE2⁠"
         def _render(_reply, _sentinels, _after):
-            # Same content shapes as marker detection (some processors want structured parts), with and without
-            # tool schemas; a shape counts only if every sentinel survives.
             for _uw, _aw in ((_str, _str), (_lst, _lst), (_lst, _str)):
                 _msgs = [{"role": "user", "content": _uw(_probe)},
                          {"role": "assistant", **_reply, "content": _aw(_reply["content"])}]
@@ -1348,8 +1325,6 @@ def train_on_responses_only(
             return ""
         _ins = instruction_part.strip()
         _found, _inner, _single = [], set(), []
-        # Shapes that split a turn into parts: reasoning then answer, parallel tool calls, text then calls. The turn
-        # end is read off a final and a historical assistant message, since a template may close them differently.
         for _reply, _marks in (({"reasoning_content": "rZ9", "content": "aZ9"}, ("rZ9", "aZ9")),
                                ({"reasoning": "rZ9", "content": "aZ9"}, ("rZ9", "aZ9")),
                                ({"content": "", "tool_calls": _calls}, ("fnPartA", "fnPartB")),
@@ -1359,13 +1334,10 @@ def train_on_responses_only(
             if not _text or not _hist: continue
             _last = max(_marks, key = _text.rfind)
             if _text.count(response_part) < 2:
-                # A single-part rendering (calls grouped under one opener) still has to end its turn recognisably.
                 _hist = _hist[_hist.rfind(_last) + len(_last) : _hist.find(_probe2)]
                 if _ins and _ins in _hist: _hist = _hist[:_hist.rfind(_ins)]
                 _single.extend((_text[_text.rfind(_last) + len(_last):], _hist))
                 continue
-            # Every inner part ends right before a later opener, after the previous part's content (or opener), in
-            # the final and the historical rendering alike.
             _part_ids = set()
             for _t in (_text, _hist[:_hist.find(_probe2)]):
                 _at = _t.find(response_part)
@@ -1376,11 +1348,9 @@ def train_on_responses_only(
             _hist = _hist[_hist.rfind(_last) + len(_last) : _hist.find(_probe2)]
             if _ins and _ins in _hist: _hist = _hist[:_hist.rfind(_ins)]
             _ends = [_text[_text.rfind(_last) + len(_last):], _hist]
-            # A shape rendered as parts but without a terminator of its own vetoes joining.
             _found.extend({i for i in (tokenizer(t, add_special_tokens = False).input_ids if t else [])
                            if i in special_ids} for t in _ends)
             _inner |= _part_ids
-        # A plain reply has one part: it only adds the terminators it closes with.
         if _found:
             _plain = _render({"content": "aZ9"}, (_probe, "aZ9"), False), _render({"content": "aZ9"}, (_probe, "aZ9", _probe2), True)
             if all(_plain):
@@ -1389,15 +1359,11 @@ def train_on_responses_only(
                 _single.extend((_plain[0][_plain[0].rfind("aZ9") + 3:], _hist))
             for _end in _single:
                 _found.append({i for i in tokenizer(_end, add_special_tokens = False).input_ids if i in special_ids} if _end else set())
-        # Join only if every probed turn end keeps a terminator no inner part ends with.
         _found = [t - _inner for t in _found]
-        # An eos that also closes inner parts would end the turn at every part.
         if _found and all(_found) and eos_token_id not in _inner:
             part_spans = True
             turn_end_ids |= set().union(*_found)
 
-    # The probes above are heuristics: check the joined masker end to end on rendered conversations. Joining must
-    # keep a whole last turn (text, calls, reasoning) and never pull in an earlier assistant turn.
     if getattr(_validating_parts, "nojoin", False): part_spans = False
     if part_spans and not getattr(_validating_parts, "joincheck", False):
         _validating_parts.joincheck = True
@@ -1407,7 +1373,7 @@ def train_on_responses_only(
             _schemas = [{"type": "function", "function": {"name": n, "description": "Probe.",
                          "parameters": {"type": "object", "properties": {}}}} for n in ("fnJoinA", "fnJoinB")]
             _u = {"role": "user", "content": "⁠JOINQ⁠"}
-            _checks = [  # (messages, must keep, must mask)
+            _checks = [
                 ([_u, {"role": "assistant", "content": "", "tool_calls": _call(["fnJoinA"])},
                   {"role": "assistant", "content": "LASTq"}], ("LASTq",), ("fnJoinA",)),
                 ([_u, {"role": "assistant", "content": "", "tool_calls": _call(["fnJoinA", "fnJoinB"])},
@@ -1433,8 +1399,7 @@ def train_on_responses_only(
                 for _kw in ({}, {"tools": _schemas}):
                     try: return _render_tok.apply_chat_template(msgs, tokenize = False, **_kw)
                     except Exception: continue
-            # Templates rendering two calls in one message close call parts mid turn, so a call followed by a reply
-            # without a tool result is one turn there; only single-call templates must keep them apart.
+            # Multi-call templates end call parts mid-turn: call then reply is one turn there; single-call ones must split them.
             _multi = str(_render(_checks[3][0])).count("fnJoin") >= 2
             for _n, (_msgs, _keep, _drop) in enumerate(_checks):
                 if _n < 2 and _multi: _drop = ()
@@ -1443,7 +1408,6 @@ def train_on_responses_only(
                 _ids = tokenizer(_out, add_special_tokens = False).input_ids
                 _kept, _plain = (tokenizer.decode([i for i, l in zip(_ids, m({"input_ids": [_ids]})["labels"][0]) if l != -100])
                                  for m in (_mask, _mask_plain))
-                # Compared with separate spans: the whole last turn kept, no earlier turn added.
                 if not all(x in _kept for x in _keep) or any(x in _kept and x not in _plain for x in _drop):
                     part_spans = False
                     break
@@ -1465,13 +1429,13 @@ def train_on_responses_only(
             )
         finally:
             _validating_parts.override = _was_override
-        # A pickled masker rebuilds from the caller's arguments (presets cannot take explicit parts).
+        # Clear the parts the caller did not give: a pickled masker re-detects them (presets reject explicit parts).
         if isinstance(_result, _ResponseMasker) and _given_response_part is None:
             _result.arguments.update(instruction_part = None, response_part = None)
         return _result
 
     def _ends_turn(row, start, end):
-        # A turn terminator may sit inside the span's trailing run of added / whitespace tokens ("\n", a shared closer).
+        # A terminator may sit inside the span's trailing run of added or whitespace tokens.
         k = end - 1
         while k >= start and (_forged_is_blank(int(row[k])) or int(row[k]) in special_ids or int(row[k]) in added_tokens):
             if int(row[k]) in turn_end_ids: return True
@@ -3038,7 +3002,7 @@ def train_on_responses_only(
             # them, since passing them again hits the "already set" guard.
             coll_proc = getattr(data_collator, "processor", tokenizer)
             coll_tok = coll_proc.tokenizer if hasattr(coll_proc, "tokenizer") else coll_proc
-            # Auto-detected parts are detected again (keeping per-part span joining); given or preset ones are passed on.
+            # The nested call re-reads auto-detected and preset parts; given ones are passed on.
             parts = {} if hasattr(coll_tok, "_unsloth_input_part") or _auto_parts else \
                 dict(instruction_part = instruction_part, response_part = response_part)
             _nested = dict(force_match = force_match, tokenizer = coll_proc, return_function = True,

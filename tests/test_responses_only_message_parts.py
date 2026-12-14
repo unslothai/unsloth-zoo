@@ -146,7 +146,6 @@ SHARED_OPENER = (
 )
 
 
-# An assistant-only newline after each answer makes the user marker start with "\n".
 SHARED_OPENER_NEWLINE = SHARED_OPENER.replace("+ m['content'] + '<|end_message|>' }}{%- endif %}{%- endif %}",
                                               "+ m['content'] + '<|end_message|>\\n' }}{%- endif %}{%- endif %}")
 
@@ -205,7 +204,6 @@ def test_shared_opener_after_a_newline_on_every_message_keeps_user_turns_masked(
 @pytest.mark.parametrize("reasoning_field", ["reasoning_content", "reasoning"])
 @pytest.mark.parametrize("last_response_only", [False, True])
 def test_parts_of_one_turn_are_one_span(last_response_only, reasoning_field):
-    # The model writes every "<|message_model|>" after the generation prompt's: they stay trained.
     tok = _tokenizer(INKLING_SPECIALS)
     tok.chat_template = INKLING_EMPTY_TEXT.replace("reasoning_content", reasoning_field)
     ins, res = get_chat_template_parts(tok)
@@ -233,7 +231,6 @@ def test_last_response_only_keeps_only_the_last_of_two_answers(newline):
     assert "ATWO" in trained and "AONE" not in trained, trained
 
 
-# The generation prompt "<|start|>" opens assistant and tool messages alike; the user has its own opener.
 TOOL_SHARED_SPECIALS = ("<|message_user|>", "<|start|>", "<|message|>", "<|eot|>")
 TOOL_SHARED = (
     "{%- for m in messages %}"
@@ -261,7 +258,6 @@ def test_shortened_marker_never_opens_a_tool_result(named):
     assert masked("Q1 alpha") and masked("Q2 bravo") and masked("TOOLRESULT")
 
 
-# Reasoning and answer under separate ChatML headers, but every message ends the same way: no turn terminator.
 CHATML_PARTS = (
     "{%- for m in messages %}"
     "{%- if m['role'] == 'assistant' and m['reasoning_content'] is defined and m['reasoning_content'] %}"
@@ -361,7 +357,6 @@ def test_parts_on_the_vision_collator(preset):
     trainer.processing_class = processor
     trainer.args = type("Args", (), {"packing": False})()
     if preset:
-        # Parts preset on the trainer's tokenizer, not on the collator's: the preset marker is kept.
         trainer.processing_class = Processor(_tokenizer(INKLING_SPECIALS))
         trainer.processing_class.tokenizer.chat_template = INKLING_EMPTY_TEXT
         trainer.processing_class.tokenizer._unsloth_input_part = "<|message_user|>"
@@ -430,7 +425,6 @@ def test_parts_are_joined_when_calls_need_tool_schemas():
 
 
 def test_a_historical_turn_terminator_ends_the_turn():
-    # History closes with <|end_history|>, the final message with <|content_model_end_sampling|>.
     tok = _tokenizer(INKLING_SPECIALS + ("<|end_history|>",))
     tok.chat_template = INKLING.replace("{{ '<|content_model_end_sampling|>' }}",
                                         "{{ '<|content_model_end_sampling|>' if loop.last else '<|end_history|>' }}")
@@ -471,7 +465,6 @@ def test_message_tool_typed_at_the_start_of_an_answer_is_trained(explicit):
 
 
 def test_a_tool_call_turn_terminator_ends_the_turn():
-    # Tool-call turns close with <|end_call_turn|>, text turns with <|content_model_end_sampling|>.
     tok = _tokenizer(INKLING_SPECIALS + ("<|end_call_turn|>",))
     tok.chat_template = INKLING.replace("{{ '<|content_model_end_sampling|>' }}",
         "{{ '<|end_call_turn|>' if m['tool_calls'] is defined and m['tool_calls'] else '<|content_model_end_sampling|>' }}")
@@ -486,7 +479,6 @@ def test_a_tool_call_turn_terminator_ends_the_turn():
 
 
 def test_shortened_marker_never_opens_a_system_message():
-    # User and tool have their own openers; system shares "<|start|>" with the model's messages.
     tok = _tokenizer(TOOL_SHARED_SPECIALS + ("<|message_tool|>",))
     tok.chat_template = TOOL_SHARED.replace("'<|start|>tool<|message|>'", "'<|message_tool|>'").replace(
         "{%- if m['role'] == 'user' %}",
@@ -503,7 +495,6 @@ def test_shortened_marker_never_opens_a_system_message():
 
 
 def test_a_plain_reply_terminator_ends_the_turn():
-    # Plain replies close with <|end_plain|>, reasoning and tool-call replies with <|content_model_end_sampling|>.
     tok = _tokenizer(INKLING_SPECIALS + ("<|end_plain|>",))
     tok.chat_template = INKLING.replace("{{ '<|content_model_end_sampling|>' }}",
         "{{ '<|content_model_end_sampling|>' if (m['tool_calls'] is defined and m['tool_calls']) or "
@@ -518,7 +509,6 @@ def test_a_plain_reply_terminator_ends_the_turn():
 
 @pytest.mark.parametrize("last_response_only", [False, True])
 def test_reasoning_field_template_with_grouped_calls_keeps_one_span(last_response_only):
-    # Reads "reasoning"; all tool calls sit under one model message.
     tok = _tokenizer(INKLING_SPECIALS)
     tok.chat_template = INKLING.replace("reasoning_content", "reasoning").replace(
         "{%- for c in m['tool_calls'] %}{{ '<|message_model|><|content_invoke_tool_json|>' + c['function']['name'] + '<|end_message|>' }}{%- endfor %}",
@@ -533,7 +523,6 @@ def test_reasoning_field_template_with_grouped_calls_keeps_one_span(last_respons
 
 
 def test_text_terminator_that_also_separates_call_parts_disables_joining():
-    # <|content_model_end_sampling|> closes text turns and also separates parallel call parts.
     tok = _tokenizer(INKLING_SPECIALS + ("<|end_call_turn|>",))
     tok.chat_template = INKLING.replace(
         "{{ '<|content_model_end_sampling|>' }}",
@@ -582,7 +571,6 @@ def test_message_tool_typed_in_an_answer_is_trained_with_structured_user_content
 
 
 def test_call_turn_without_its_own_terminator_disables_joining():
-    # Reasoning and plain replies close with <|content_model_end_sampling|>; tool-call replies only with <|end_message|>.
     tok = _tokenizer(INKLING_SPECIALS)
     tok.chat_template = INKLING.replace("{{ '<|content_model_end_sampling|>' }}",
         "{{ '' if m['tool_calls'] is defined and m['tool_calls'] else '<|content_model_end_sampling|>' }}")
@@ -611,7 +599,7 @@ def test_message_tool_typed_at_the_start_of_reasoning_field_is_trained(explicit)
 
 def test_turn_terminator_before_a_plain_added_closer_ends_the_turn():
     tok = _tokenizer(INKLING_SPECIALS)
-    tok.add_tokens(["<|close|>"])  # an ordinary (special=False) added token
+    tok.add_tokens(["<|close|>"])
     tok.chat_template = INKLING.replace("'<|content_model_end_sampling|>'", "'<|content_model_end_sampling|><|close|>'")
     msgs = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "AONE"}, {"role": "assistant", "content": "ATWO"}]
     ids = tok(tok.apply_chat_template(msgs, tokenize = False), add_special_tokens = False).input_ids
@@ -622,7 +610,6 @@ def test_turn_terminator_before_a_plain_added_closer_ends_the_turn():
 
 
 def test_tool_result_dropped_from_a_string_probe_keeps_the_full_marker():
-    # Tool content is iterated as parts: a plain string result renders as nothing instead of raising.
     tok = _tokenizer(TOOL_SHARED_SPECIALS)
     tok.chat_template = TOOL_SHARED.replace(
         "{{ '<|start|>tool<|message|>' + m['content'] + '<|eot|>' }}",
@@ -666,7 +653,6 @@ def test_plain_text_header_is_not_shortened():
 
 
 def test_text_part_then_grouped_calls_stay_one_span():
-    # The text part is always rendered; all calls share one following part; the turn ends with a newline.
     tok = _tokenizer(INKLING_SPECIALS)
     tok.chat_template = INKLING_EMPTY_TEXT.replace(
         "{%- for c in m['tool_calls'] %}{{ '<|message_model|><|content_invoke_tool_json|>' + c['function']['name'] + '<|end_message|>' }}{%- endfor %}",
@@ -698,7 +684,6 @@ def test_call_turn_needing_ids_without_its_own_terminator_disables_joining():
 
 
 def test_unjoinable_parts_keep_the_full_marker():
-    # Text before the calls, and call turns end without a terminator of their own: parts cannot be joined.
     tok = _tokenizer(INKLING_SPECIALS)
     tok.chat_template = INKLING.replace("{{ '<|content_model_end_sampling|>' }}",
         "{{ '' if m['tool_calls'] is defined and m['tool_calls'] else '<|content_model_end_sampling|>' }}").replace(
@@ -762,7 +747,6 @@ def test_eos_that_closes_every_part_keeps_the_lead_text():
     tok = _tokenizer(INKLING_SPECIALS)
     tok.eos_token = "<|end_message|>"
     tok.chat_template = INKLING_EMPTY_TEXT
-    # eos ends every part, so the parts cannot be joined: the full marker keeps the lead text, as before.
     assert "LEAD" in _lead_and_calls_trained(tok)
 
 
@@ -775,7 +759,6 @@ def test_text_part_closer_is_not_a_turn_terminator():
 
 
 def test_unclosed_reasoning_part_keeps_the_forged_marker_check():
-    # Reasoning runs straight into the next opener: that transition must not switch the forged-marker check off.
     tok = _tokenizer(INKLING_SPECIALS)
     tok.chat_template = INKLING.replace("'<|message_model|><|content_thinking|>' + m['reasoning_content'] + '<|end_message|>'",
                                         "'<|message_model|><|content_thinking|>' + m['reasoning_content']")
@@ -789,7 +772,6 @@ def test_unclosed_reasoning_part_keeps_the_forged_marker_check():
 
 
 def test_grouped_call_turn_without_its_own_terminator_disables_joining():
-    # Calls share one opener and drop content; call turns end only with the part closer.
     tok = _tokenizer(INKLING_SPECIALS)
     tok.chat_template = INKLING.replace(
         "{%- for c in m['tool_calls'] %}{{ '<|message_model|><|content_invoke_tool_json|>' + c['function']['name'] + '<|end_message|>' }}{%- endfor %}{%- endif %}"
@@ -811,7 +793,6 @@ def test_grouped_call_turn_without_its_own_terminator_disables_joining():
 
 
 def test_historical_part_closer_is_not_a_turn_terminator():
-    # Historical text parts close with <|end_text|>, final ones with <|end_message|>.
     tok = _tokenizer(INKLING_SPECIALS + ("<|end_text|>",))
     tok.chat_template = INKLING_EMPTY_TEXT.replace(
         "'<|message_model|><|content_text|>' + m['content'] + '<|end_message|>'",
@@ -826,7 +807,6 @@ def test_historical_part_closer_is_not_a_turn_terminator():
 
 
 def test_single_call_turn_is_not_joined_with_the_next_reply():
-    # Only one call per turn is supported; call turns end with <|end_call_turn|>, text turns with the sampling end.
     tok = _tokenizer(INKLING_SPECIALS + ("<|end_call_turn|>",))
     tok.chat_template = INKLING.replace(
         "{%- for c in m['tool_calls'] %}", "{%- if m['tool_calls'] | length > 1 %}{{ raise_exception('one call') }}{%- endif %}"
