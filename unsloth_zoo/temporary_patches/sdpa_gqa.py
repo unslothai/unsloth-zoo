@@ -94,9 +94,13 @@ def _cudnn_takes_gqa(query, key, value, attn_mask, dropout_p, is_causal, scale):
         return False
 
 
-def make_gqa_sdpa(scaled_dot_product_attention):
+def make_gqa_sdpa(scaled_dot_product_attention = None):
+    # None: read torch's SDPA per call, so a wrapper installed later (ROCm guard) still applies.
+    functional = torch.nn.functional
+
     @torch.compiler.disable(recursive = True)
     def gqa_sdpa(query, key, value, attn_mask, dropout_p, is_causal, scale, groups):
+        sdpa = functional.scaled_dot_product_attention if scaled_dot_product_attention is None else scaled_dot_product_attention
         if groups != 1 and query.is_cuda and torch.backends.cuda.mem_efficient_sdp_enabled() and \
             not _flash_takes_gqa(query, key, attn_mask, dropout_p) and \
             not _efficient_takes(query, key, value, attn_mask, dropout_p, is_causal, True) and \
@@ -105,12 +109,12 @@ def make_gqa_sdpa(scaled_dot_product_attention):
             key_r = key[:, :, None].expand(b, h_kv, groups, s_kv, d).reshape(b, h_kv * groups, s_kv, d)
             value_r = value[:, :, None].expand(b, h_kv, groups, s_kv, value.shape[-1]).reshape(b, h_kv * groups, s_kv, value.shape[-1])
             if _efficient_takes(query, key_r, value_r, attn_mask, dropout_p, is_causal, False):
-                return scaled_dot_product_attention(
+                return sdpa(
                     query, key_r, value_r, attn_mask = attn_mask, dropout_p = dropout_p, is_causal = is_causal, scale = scale,
                 )
             # Rejected: free the repeated copies before the fallback runs (math GQA repeats k/v itself).
             del key_r, value_r
-        return scaled_dot_product_attention(
+        return sdpa(
             query, key, value, attn_mask = attn_mask, dropout_p = dropout_p, is_causal = is_causal, scale = scale,
             enable_gqa = groups != 1,
         )

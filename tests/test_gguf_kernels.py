@@ -17,6 +17,7 @@
 """GGUF kernels: torch reference bitwise vs gguf-py, Triton dequant bitwise vs the reference, fused GEMV / GEMM /
 grouped GEMM vs an fp64 oracle, compile with no graph breaks, operand checks, kill switches."""
 
+import math
 import os
 
 import pytest
@@ -157,6 +158,180 @@ def test_fused_linear_vs_fp64(ggml_type, M):
     dx = gguf_linear_backward_input(gy, packed, ggml_type, (N, K))
     ok_b, _ = _fp64_bound_ok(dx, gy, w32.t().contiguous(), gy @ w32.to(dtype))
     assert ok_b
+
+
+# The multi-row GEMV is CUDA only: never routed on ROCm (wrong float32 / Q4_1 rows on gfx1151), and without Triton
+# (AMD's Windows torch wheels) every linear takes the torch path.
+triton_kernels = pytest.mark.skipif(not gguf_ops._HAS_TRITON or bool(torch.version.hip), reason = "CUDA Triton only")
+
+
+@pytest.fixture
+def gemv_rows(monkeypatch):
+    """Route 2..16 rows of every forward linear to the multi-row GEMV on any card; counts its launches."""
+    calls = []
+    real = gguf_ops._gemv_rows_launch
+
+    def spy(*a, **k):
+        out = real(*a, **k)
+        calls.append(a[5])  # completed launches only: a launch that raised falls back silently
+        return out
+
+    monkeypatch.setattr(gguf_ops, "_gemv_rows_max", lambda device: 16)
+    monkeypatch.setattr(gguf_ops, "_FUSED_MAX_ROWS", None)  # an exported UNSLOTH_GGUF_FUSED_MAX_ROWS caps it
+    monkeypatch.setattr(gguf_ops, "_gemv_rows_launch", spy)
+    return calls
+
+
+@cuda
+@triton_kernels
+@pytest.mark.parametrize("ggml_type", QUANT_TYPES, ids = _id)
+@pytest.mark.parametrize("M", [2, 3, 4, 5, 8, 11, 16])
+def test_gemv_rows_vs_fp64(ggml_type, M, gemv_rows):
+    # Each row of x against the same decoded tile: fp64 bound per seed (reordered sums are never bitwise cuBLAS),
+    # odd N (masked output columns), K of several value steps, bias.
+    dtype = _half()
+    N, K = 77, _row_length(ggml_type, 6 if GGML_BLOCK[ggml_type][0] < 256 else 3)
+    for seed in range(3):
+        packed = random_packed(ggml_type, N, K, seed = seed * 16 + M, special = False).cuda()
+        w32 = dequantize_reference(packed, ggml_type, (N, K))
+        g = torch.Generator(device = "cuda").manual_seed(seed)
+        x = torch.randn(M, K, device = "cuda", dtype = dtype, generator = g)
+        bias = torch.randn(N, device = "cuda", dtype = dtype, generator = g)
+        stock = torch.nn.functional.linear(x, w32.to(dtype))
+        got = gguf_linear(x, packed, ggml_type, (N, K))
+        ok, _ = _fp64_bound_ok(got, x, w32, stock)
+        assert ok, seed
+        assert not _fp64_bound_ok(got * (1 + 2 ** -7), x, w32, stock)[0]
+        got_b = gguf_linear(x, packed, ggml_type, (N, K), bias)
+        ref_b = x.double() @ w32.double().t() + bias.double()
+        e_got = (got_b.double() - ref_b).abs()
+        e_stock = (torch.nn.functional.linear(x, w32.to(dtype), bias).double() - ref_b).abs()
+        assert e_got.mean() <= 1.5 * e_stock.mean() + 1e-12
+        assert e_got.max() <= e_stock.max() + torch.finfo(dtype).eps * ref_b.abs().max().item()
+        # rows in another order give the same rows bitwise: no cross-row leakage, row masks right
+        assert torch.equal(gguf_linear(x.flip(0), packed, ggml_type, (N, K)).flip(0), got), seed
+    assert gemv_rows == [M] * 9
+
+
+@cuda
+@triton_kernels
+@pytest.mark.parametrize("M", [2, 5, 16])
+def test_gemv_rows_fp32_3d_and_strided_input(M, gemv_rows):
+    packed = random_packed(T.Q6_K, 40, 512, special = False).cuda()
+    w = dequantize_reference(packed, T.Q6_K, (40, 512)).cuda()
+    x = torch.randn(M, 2 * 512, device = "cuda")[:, ::2]
+    got = gguf_linear(x, packed, T.Q6_K, (40, 512))
+    ref = x.double() @ w.double().t()
+    assert ((got.double() - ref).norm() / ref.norm()).item() < 1e-5
+    x3 = torch.randn(1, M, 512, device = "cuda", dtype = _half())
+    y3 = gguf_linear(x3, packed, T.Q6_K, (40, 512))
+    assert y3.shape == (1, M, 40)
+    assert torch.equal(y3[0], gguf_linear(x3[0].contiguous(), packed, T.Q6_K, (40, 512)))
+    assert len(gemv_rows) == 2  # float32 x stays off the multi-row GEMV (wrong rows on T4, Triton 3.6)
+
+
+@cuda
+@triton_kernels
+def test_gemv_rows_compiled_keeps_the_kernel(gemv_rows):
+    # torch.compile with x requiring grad keeps the custom op (so the multi-row GEMV forward): 0 graph breaks, bitwise
+    # eager forward and dX. Without grad a compiled graph traces dequantize + matmul (test above), as before.
+    dtype = _half()
+    packed = random_packed(T.Q4_K, 64, 512, special = False).cuda()
+    targets = []
+
+    def backend(gm, example_inputs):
+        targets.extend(str(n.target) for n in gm.graph.nodes if n.op == "call_function")
+        return gm.forward
+
+    torch._dynamo.reset()
+    from torch._dynamo.utils import counters
+    counters.clear()
+    fn = torch.compile(lambda x: gguf_linear(x, packed, T.Q4_K, (64, 512)) * 2, backend = backend, fullgraph = True)
+    x = (torch.randn(4, 512, device = "cuda") * 1e-2).to(dtype).requires_grad_()
+    x2 = x.detach().clone().requires_grad_()
+    y, y2 = fn(x), gguf_linear(x2, packed, T.Q4_K, (64, 512)) * 2
+    assert torch.equal(y, y2)
+    y.float().sum().backward()
+    y2.float().sum().backward()
+    assert torch.equal(x.grad, x2.grad)
+    assert any("unsloth_zoo.gguf_linear" in t for t in targets), targets
+    assert sum(counters["graph_break"].values()) == 0
+    assert len(gemv_rows) == 2
+    torch._dynamo.reset()
+
+
+_ROWS_VARIANTS_CHILD = r"""
+import json, sys, torch
+from unsloth_zoo.gguf_kernels import GGMLType as T, dequantize_reference, gguf_linear
+from unsloth_zoo.gguf_kernels import ops, triton_kernels as tk
+from unsloth_zoo.gguf_kernels.testing import random_packed
+assert tk.__file__.startswith(sys.argv[1]), tk.__file__
+ops._GEMV_ROWS_ENV = "16"
+calls = []
+real = ops._gemv_rows_launch
+def spy(*a, **k):
+    calls.append(a[5])
+    return real(*a, **k)
+ops._gemv_rows_launch = spy
+dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
+err = 0.0
+for N, K in ((80, 512), (96, 768)):  # same Triton alignment classes (N, K, row_bytes % 16 == 0), as gemv_kernel
+    packed = random_packed(T.Q4_K, N, K, seed = 3, special = False).cuda()
+    w32 = dequantize_reference(packed, T.Q4_K, (N, K)).cuda().double()
+    for M in (2, 3, 4, 5, 7, 8, 11, 16):
+        x = torch.randn(M, K, device = "cuda", dtype = dtype)
+        y = gguf_linear(x, packed, T.Q4_K, (N, K))
+        ref = x.double() @ w32.t()
+        err = max(err, float((y.double() - ref).norm() / ref.norm()))
+dev = torch.cuda.current_device()
+caches = getattr(tk.gemv_rows_kernel, "device_caches", None)
+n = len(caches[dev][0]) if caches is not None else len(tk.gemv_rows_kernel.cache[dev])
+print("VARIANTS " + json.dumps({"variants": n, "calls": calls, "err": err}))
+"""
+
+
+@cuda
+@triton_kernels
+def test_gemv_rows_two_variants_across_row_counts():
+    # 2..16 rows and two weight shapes of one alignment class: one compiled variant per row bucket (4, 8), never one
+    # per M or per shape.
+    import json, pathlib, subprocess, sys
+    root = pathlib.Path(__file__).resolve().parents[1]
+    env = dict(os.environ, PYTHONPATH = str(root) + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    proc = subprocess.run([sys.executable, "-c", _ROWS_VARIANTS_CHILD, str(root)], env = env,
+                          capture_output = True, text = True, timeout = 900)
+    line = next((l for l in proc.stdout.splitlines() if l.startswith("VARIANTS ")), None)
+    assert line is not None, f"stdout=\n{proc.stdout}\nstderr=\n{proc.stderr[-4000:]}"
+    got = json.loads(line[len("VARIANTS "):])
+    assert got["calls"] == [2, 3, 4, 5, 7, 8, 11, 16] * 2, got
+    assert got["variants"] <= 2, got
+    assert got["err"] < 2e-2, got
+
+
+@cuda
+@pytest.mark.parametrize("ggml_type", QUANT_TYPES, ids = _id)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids = str)
+def test_gemv_vs_fp64_every_dtype(ggml_type, dtype):
+    """Regression: gfx1151 split GEMV was wrong for Q4_0/Q8_0 at N=16 in every dtype (N=72 matched)."""
+    if not gguf_ops._fused_ok(torch.empty(1, device = "cuda", dtype = dtype), ggml_type):
+        pytest.skip("fused GGUF kernels are off for this dtype on this device")
+    small = GGML_BLOCK[ggml_type][0] < 256
+    for N, blocks in ((16, 8 if small else 1), (72, 4 if small else 2)):
+        K = _row_length(ggml_type, blocks)
+        packed = random_packed(ggml_type, N, K, seed = N, special = False).cuda()
+        w32 = dequantize_reference(packed, ggml_type, (N, K))
+        g = torch.Generator(device = "cuda").manual_seed(N)
+        x = torch.randn(1, K, device = "cuda", dtype = dtype, generator = g)
+        got = gguf_linear(x, packed, ggml_type, (N, K))
+        ref = x.double() @ w32.double().t()
+        e_got = (got.double() - ref).abs().max().item()
+        e_stock = (torch.nn.functional.linear(x, w32.to(dtype)).double() - ref).abs().max().item()
+        # Output rounding plus fp32 accumulation in another summation order (sqrt(K) eps32 sum|x||w|): rounding alone
+        # fails fp32 TQ2_0 on L4. A miscompiled layout is off by O(|ref|).
+        abs_dot = (x.double().abs() @ w32.double().abs().t()).max().item()
+        tol = (2 * torch.finfo(dtype).eps * ref.abs().max().item()
+               + math.sqrt(K) * torch.finfo(torch.float32).eps * abs_dot)
+        assert e_got <= e_stock + tol, (N, K, e_got, e_stock, tol)
 
 
 @cuda
@@ -354,6 +529,10 @@ def test_device_mismatch_raises():
 
 @cuda
 def test_kill_switches(monkeypatch):
+    # pre-sm80 routes small row counts to dequantize + matmul; force the tile kernel on every card (and keep 2 rows
+    # off the multi-row GEMV, which T4 / L4 take by default)
+    monkeypatch.setenv("UNSLOTH_GGUF_PRE_SM80_FUSED", "1")
+    monkeypatch.setattr(gguf_ops, "_GEMV_ROWS_ENV", "0")
     packed = random_packed(T.Q4_0, 16, 64, special = False).cuda()
     x = torch.randn(2, 64, device = "cuda", dtype = torch.float16)
     calls = {"ref": 0, "mm": 0}
@@ -455,6 +634,12 @@ def test_grouped_schedules(ggml_type, host_sched, monkeypatch):
         ref = torch.bmm(x.double().unsqueeze(1), w32.double()[rows].transpose(1, 2)).squeeze(1)
         stock = torch.bmm(x.unsqueeze(1), w32.to(dtype)[rows].transpose(1, 2)).squeeze(1)
         assert torch.isfinite(y).all() and (guard == 7.0).all()
+        if gguf_ops._fma_dot(x.device) and not gguf_ops._grouped_gemv_ok(x, ggml_type, x.shape[0], E, True):
+            # pre-sm80 = dequantize + one torch matmul per expert: exact; the bmm margin flaked on fp16 NVFP4
+            ends = torch.cumsum(counts.long(), 0).tolist()
+            want = torch.cat([x[e1 - c:e1] @ w32.to(dtype)[e].t() for e, (c, e1) in enumerate(zip(counts_l, ends)) if c])
+            assert torch.equal(y, want)
+            continue
         assert (y.double() - ref).abs().mean() <= 1.5 * (stock.double() - ref).abs().mean() + 1e-12
 
 
@@ -497,6 +682,7 @@ def mm(*a, **k):
     return real(*a, **k)
 ops._mm_launch = mm
 ops._FUSED_MAX_ROWS = 1 << 30  # HBM GPUs send big-block types past 8 rows to cuBLAS; keep every M on the fused path
+ops._GEMV_ROWS_ENV = "0"  # and few rows off the multi-row GEMV (T4, L4): this counts the tile kernel
 dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
 N, K = 80, 512
 packed = random_packed(T.Q4_K, N, K, seed = 3, special = False).cuda()

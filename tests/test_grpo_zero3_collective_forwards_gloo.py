@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import multiprocessing
 import os
-import socket
 import sys
 import time
 from types import ModuleType
@@ -31,9 +30,9 @@ _PARTITION_MODULE = "deepspeed.runtime.zero.partition_parameters"
 
 
 def _port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    from _rendezvous_port import free_port
+
+    return free_port()
 
 
 class _ZeroConfig:

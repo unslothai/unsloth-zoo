@@ -89,11 +89,12 @@ def test_rounding_is_unbiased_across_steps_for_each_element():
     assert (ups / draws - frac).abs().max().item() < 5 * sigma
 
 
-def test_keeps_the_exact_update_on_average_with_weight_decay():
+def test_keeps_the_exact_update_on_average_with_weight_decay(monkeypatch):
     # Random weights and gradients over 30 steps. The exact trajectory applies, in float64, the update the bfloat16
     # moments give (moments depend on the gradients only, so they are the same in every arm). Stochastic rounding
-    # keeps that whole trajectory on average (regression slope 1); round to nearest loses most of it. Moments are
-    # exactly torch's fused bfloat16 kernel's.
+    # keeps that whole trajectory on average (regression slope 1); round to nearest loses most of it. With
+    # bfloat16 moments kept, they are exactly torch's fused bfloat16 kernel's.
+    monkeypatch.setenv("UNSLOTH_CPU_SR_BF16_MOMENTS", "1")
     g = torch.Generator().manual_seed(0)
     n, lr, wd, steps, (b1, b2), eps = 1 << 19, 2e-5, 0.1, 30, (0.9, 0.999), 1e-8
     w0 = (torch.randn(n, generator = g) * 0.05).to(torch.bfloat16)
@@ -117,8 +118,9 @@ def test_keeps_the_exact_update_on_average_with_weight_decay():
     assert opt.state[p]["step"].item() == steps
 
 
-def test_chunk_boundaries_and_shapes():
-    # A 2-D weight longer than one chunk: every chunk is stepped, moments equal torch's.
+def test_chunk_boundaries_and_shapes(monkeypatch):
+    # A 2-D weight longer than one chunk: every chunk is stepped, moments (bfloat16 kept) equal torch's.
+    monkeypatch.setenv("UNSLOTH_CPU_SR_BF16_MOMENTS", "1")
     g = torch.Generator().manual_seed(1)
     shape = (sr._CHUNK // 1024 * 2 + 3, 1024)  # two and a bit chunks
     w0 = (torch.randn(shape, generator = g) * 0.02).to(torch.bfloat16)
@@ -225,8 +227,10 @@ def test_lr_scheduler_wraps_the_step():
     assert sr.enable_cpu_bf16_stochastic_rounding(opt) is True  # idempotent on the re-wrapped step
 
 
-def test_grad_scaler_unscales_and_skips_overflowing_steps():
-    # GradScaler steps a fused optimizer through its grad_scale / found_inf attributes.
+def test_grad_scaler_unscales_and_skips_overflowing_steps(monkeypatch):
+    # GradScaler steps a fused optimizer through its grad_scale / found_inf attributes (bfloat16 moments kept, to
+    # compare with torch's).
+    monkeypatch.setenv("UNSLOTH_CPU_SR_BF16_MOMENTS", "1")
     w0 = torch.ones(1 << 12, dtype = torch.bfloat16)
     a, b = torch.nn.Parameter(w0.clone()), torch.nn.Parameter(w0.clone())
     oa, ob = _adamw([a], 1e-3), _adamw([b], 1e-3, install = False)
@@ -276,6 +280,11 @@ def _float32_state(opt, p, amsgrad):
 
 def _two_groups(kwargs, steps, native_on, monkeypatch, threads, moments = "bf16"):
     monkeypatch.setenv("UNSLOTH_CPU_SR_NATIVE", "1" if native_on else "0")
+    # "default": the step creates float32 moments itself; bf16 / mixed keep bfloat16 ones.
+    if moments in ("bf16", "mixed"):
+        monkeypatch.setenv("UNSLOTH_CPU_SR_BF16_MOMENTS", "1")
+    else:
+        monkeypatch.delenv("UNSLOTH_CPU_SR_BF16_MOMENTS", raising = False)
     torch.set_num_threads(threads)
     g = torch.Generator().manual_seed(3)
     shapes = [(1,), (31,), (4099,), (64, 129), (sr._CHUNK + 37,), (2, sr._CHUNK // 2 + 5)]
@@ -303,7 +312,7 @@ def _two_groups(kwargs, steps, native_on, monkeypatch, threads, moments = "bf16"
     dict(lr = 3e-4, weight_decay = 0.1, amsgrad = True), dict(lr = 1e-4, weight_decay = 0.05, maximize = True),
 ])
 @pytest.mark.parametrize("threads", [1, 3])
-@pytest.mark.parametrize("moments", ["bf16", "fp32", "mixed"])
+@pytest.mark.parametrize("moments", ["bf16", "fp32", "mixed", "default"])
 def test_native_step_is_bit_identical_to_the_eager_step(kwargs, threads, moments, monkeypatch):
     _native()
     before = torch.get_num_threads()
@@ -357,6 +366,7 @@ def test_float32_moments_decay_and_match_float32_adamw(native_on, monkeypatch):
 def test_native_step_keeps_the_grad_scaler_contract(monkeypatch):
     _native()
     monkeypatch.setenv("UNSLOTH_CPU_SR_NATIVE", "1")
+    monkeypatch.setenv("UNSLOTH_CPU_SR_BF16_MOMENTS", "1")  # compared with torch's bfloat16 moments
     a = torch.nn.Parameter(torch.ones(1 << 12, dtype = torch.bfloat16))
     b = torch.nn.Parameter(torch.ones(1 << 12, dtype = torch.bfloat16))
     oa, ob = _adamw([a], 1e-3), _adamw([b], 1e-3, install = False)

@@ -3452,6 +3452,15 @@ def test_hadamard_packed_qwen3_5_trains_through_the_qwen3_5_compile_and_position
     assert "prism_hadamard_qwen35" in _VLM_QWEN_POSITION_MODEL_TYPES
 
 
+def test_mlx_vlm_qwen4_families_are_registered_for_compiled_training_and_qwen_positions():
+    import unsloth_zoo.mlx.compile as mc
+    from unsloth_zoo.mlx.utils import _VLM_QWEN_FRAME_SPLIT_MODEL_TYPES, _VLM_QWEN_POSITION_MODEL_TYPES
+    qwen4 = {"qwen4_exp", "qwen4", "qwen4_text", "qwen4_moe_text"}
+    assert qwen4 <= mc._VERIFIED_TRAINING_ARCHES
+    bundle = next(b for b in mc.list_compile_pattern_bundles() if b.name == "qwen4_exp_ngram_compile")
+    assert {arch for arch in qwen4 | {"qwen4_moe", "qwen3_5"} if bundle.matcher(arch, None)} == {"qwen4_exp", "qwen4_moe_text"}
+    assert {"qwen4", "qwen4_moe"} <= _VLM_QWEN_POSITION_MODEL_TYPES & _VLM_QWEN_FRAME_SPLIT_MODEL_TYPES
+
 def test_qwen3_visual_window_preserves_batched_row_ownership():
     import mlx.core as mx
     import unsloth_zoo.mlx.compile as mc
