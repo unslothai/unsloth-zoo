@@ -942,6 +942,9 @@ def _patch_cpu_fp16_accelerator(trainer_cls):
         _cpu_activation_offloading_off(self.args)
         result = original(self, *args, **kwargs)
         accelerator = getattr(self, "accelerator", None)
+        # transformers 5.2 to 5.5.3 builds accelerate with num_steps = GA: backward divides by GA twice (GPU route clamps too).
+        if accelerator is not None and getattr(accelerator, "gradient_accumulation_steps", 1) > 1:
+            accelerator.gradient_accumulation_steps = 1
         if (
             accelerator is not None
             and getattr(self.args, "fp16", False)
