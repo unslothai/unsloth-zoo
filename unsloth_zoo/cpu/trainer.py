@@ -1074,16 +1074,21 @@ def _tokenize_text_rows(dataset, processing_class, args, formatting_func):
     after a trailing special token (ChatML ends `<|im_end|>\n`). TRL still builds labels, truncates and packs."""
     from datasets import Dataset
     from transformers import PreTrainedTokenizerBase
+    from trl.data_utils import is_conversational
     field = getattr(args, "dataset_text_field", None) or "text"
     columns = getattr(dataset, "column_names", None)
+    first = next(iter(dataset), {}) if isinstance(columns, list) else {}
+    # TRL tokenizes prompt / completion and conversational columns ahead of `text` (completion / assistant masks).
     if (
         formatting_func is not None
+        or "prompt" in first
+        or is_conversational(first)
         or (getattr(args, "dataset_kwargs", None) or {}).get("skip_prepare_dataset")
         or not isinstance(processing_class, PreTrainedTokenizerBase)
         or not isinstance(columns, list)
         or field not in columns
         or "input_ids" in columns
-        or not isinstance(next(iter(dataset), {}).get(field), str)
+        or not isinstance(first.get(field), str)
     ):
         return dataset
     eos = processing_class.eos_token

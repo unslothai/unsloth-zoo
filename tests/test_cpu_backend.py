@@ -1936,6 +1936,22 @@ def test_cpu_sft_text_rows_keep_one_bos_and_one_eos(tmp_path, single):
     ], ids
 
 
+@pytest.mark.parametrize("extra", [
+    {"prompt": ["hi"], "completion": ["there"]},
+    {"messages": [[{"role": "user", "content": "hi"}, {"role": "assistant", "content": "there"}]]},
+])
+def test_cpu_sft_text_shortcut_defers_structured_rows_to_trl(extra):
+    """TRL tokenizes prompt / completion and conversational columns over `text` (completion and assistant masks)."""
+    from datasets import Dataset
+    from transformers import AutoTokenizer
+    from trl import SFTConfig
+    from unsloth_zoo.cpu.trainer import _tokenize_text_rows
+    tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Qwen3ForCausalLM")
+    dataset = Dataset.from_dict({"text": ["hi there"], **extra})
+    args = SFTConfig(output_dir = "unused", report_to = [], use_cpu = True)
+    assert _tokenize_text_rows(dataset, tokenizer, args, None) is dataset
+
+
 @pytest.mark.parametrize("requested, seen", [(1, None), (0, None), (None, None), (4, 4), (True, True), (-1, -1)])
 def test_serial_dataset_num_proc_maps_in_process(requested, seen):
     """Stock TRL sees None for a serial 0 / 1 during __init__; the caller's config keeps its value."""
