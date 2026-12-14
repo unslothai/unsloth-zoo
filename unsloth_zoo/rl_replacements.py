@@ -4293,15 +4293,122 @@ pass
 RL_REPLACEMENTS["grpo_policy_rows_change_experts"] = grpo_policy_rows_change_experts
 
 
-def grpo_zero_advantage_keep(advantages, total_rows, group_size = None):
+def grpo_prompt_groups(input_ids, real_mask, logits_to_keep, left_pad_tokens_per_prompt):
+    """(group id, prompt length P, completion length R) per row, on the host, grouped by prompt content the way
+    PrefixGrouper's build_group_layout groups a left-packed micro-batch (TRL shuffles rows, so groups are not
+    contiguous). None when the layout is not left-packed or the inputs do not fit."""
+    if not (
+        torch.is_tensor(input_ids) and input_ids.dim() == 2 and input_ids.shape[0] > 0
+        and torch.is_tensor(real_mask) and real_mask.shape == input_ids.shape
+        and torch.is_tensor(left_pad_tokens_per_prompt) and left_pad_tokens_per_prompt.dim() == 1
+        and left_pad_tokens_per_prompt.shape[0] == input_ids.shape[0]
+        and isinstance(logits_to_keep, int)
+    ):
+        return None
+    rows, L = input_ids.shape
+    host = torch.cat(
+        [
+            input_ids.to(torch.long),
+            ((L - logits_to_keep) - left_pad_tokens_per_prompt.to(input_ids.device, torch.long)).unsqueeze(1),
+            real_mask.to(device = input_ids.device, dtype = torch.long),
+        ],
+        dim = 1,
+    ).cpu()
+    ids, cs, keep = host[:, :L], host[:, L], host[:, L + 1:].bool()
+    n_real = keep.sum(dim = 1)
+    first = torch.argmax(keep.to(torch.int8), dim = 1)
+    end = first + n_real
+    ar = torch.arange(L)
+    if not bool((keep == ((ar >= first.unsqueeze(1)) & (ar < end.unsqueeze(1)))).all()):
+        return None
+    pe = torch.minimum(torch.maximum(cs, first), end)
+    P_row, R_row = pe - first, end - pe
+    ar_p = torch.arange(max(int(P_row.max()), 1))
+    prompt_tok = ids.gather(1, (first.unsqueeze(1) + ar_p).clamp(max = L - 1))
+    key = torch.cat([P_row.unsqueeze(1), torch.where(ar_p < P_row.unsqueeze(1), prompt_tok, -1)], dim = 1)
+    _, gid = torch.unique(key, dim = 0, return_inverse = True)
+    return gid, P_row, R_row
+pass
+RL_REPLACEMENTS["grpo_prompt_groups"] = grpo_prompt_groups
+
+
+def _grpo_prefix_grouper_gate():
+    try:
+        from unsloth.utils.prefix_grouper import tokr_threshold, min_saved
+        return float(tokr_threshold()), int(min_saved())
+    except Exception:
+        return (
+            float(os.environ.get("UNSLOTH_GRPO_PREFIX_GROUPER_TOKR", "1.3")),
+            int(float(os.environ.get("UNSLOTH_GRPO_PREFIX_GROUPER_MIN_SAVED", "1024"))),
+        )
+pass
+
+
+def _grpo_forward_cost(rows, groups):
+    """(PrefixGrouper engages, forward tokens) for the kept rows, by PrefixGrouper's own reuse gate."""
+    gid, P_row, R_row = groups
+    gid, P_row, R_row = gid[rows], P_row[rows], R_row[rows]
+    packed = int((P_row + R_row).sum())
+    if gid.numel() == 0:
+        return False, packed
+    n = int(gid.max()) + 1
+    sizes = torch.bincount(gid, minlength = n)
+    present = sizes > 0
+    P_g = torch.zeros(n, dtype = torch.long).scatter_reduce(0, gid, P_row, reduce = "amax")[present]
+    shared = int((P_g + torch.zeros(n, dtype = torch.long).index_add(0, gid, R_row)[present]).sum())
+    saved = int(((sizes[present] - 1) * P_g).sum())
+    tokr, min_saved = _grpo_prefix_grouper_gate()
+    use_pg = shared > 0 and packed / shared >= tokr and saved >= min_saved
+    return use_pg, (shared if use_pg else packed)
+pass
+
+
+def grpo_zero_advantage_keep(advantages, total_rows, group_size = None, prompt_groups = None):
     """Rows with a nonzero advantage (exact zeros only), or None to score all. group_size drops whole
-    groups (PrefixGrouper). Two rows are kept where possible: every rank still joins DDP's reduction, and a lone row
-    compiles graphs at size 1, then recompiles mid-run. Added zero-advantage rows leave loss and gradients unchanged."""
+    contiguous groups. prompt_groups (grpo_prompt_groups) is for PrefixGrouper, which shares each prompt across
+    its rows: drop single rows, else whole prompt groups, whichever keeps the forward no larger than scoring every
+    row (dropping rows can turn its reuse gate off). Two rows are kept where possible: every rank still joins
+    DDP's reduction, and a lone row compiles graphs at size 1, then recompiles mid-run. Added zero-advantage rows
+    leave loss and gradients unchanged."""
     if not torch.is_tensor(advantages) or total_rows <= 0 or advantages.shape[0] != total_rows:
         return None
     zero = (advantages.detach().reshape(total_rows, -1) == 0).all(dim = 1)
     if group_size is not None and group_size >= 2 and total_rows % group_size == 0:
         zero = zero.view(-1, group_size).all(dim = 1, keepdim = True).expand(-1, group_size).reshape(-1)
+    if prompt_groups is not None:
+        if not bool(zero.any()):
+            return None
+        zero_host = zero.cpu()
+        gid = prompt_groups[0]
+        n_groups = int(gid.max()) + 1
+        _, base_cost = _grpo_forward_cost(torch.ones(total_rows, dtype = torch.bool), prompt_groups)
+        group_zero = torch.ones(n_groups, dtype = torch.bool).scatter_reduce(
+            0, gid, zero_host, reduce = "amin"
+        )[gid]
+        chosen = None
+        for candidate in (zero_host, group_zero):
+            if not bool(candidate.any()):
+                continue
+            # Cost the rows actually scored, two-row floor included: refilled rows from a kept prompt
+            # (else the largest) share PrefixGrouper's prefix.
+            need = min(2, total_rows) - int((~candidate).sum())
+            if need > 0:
+                candidate = candidate.clone()
+                idx = candidate.nonzero().squeeze(1)
+                kept_g = torch.zeros(n_groups, dtype = torch.bool)
+                kept_g[gid[~candidate]] = True
+                sizes = torch.bincount(gid, minlength = n_groups)
+                g = gid[idx]
+                rank = (~kept_g[g]).to(torch.long) * (total_rows + 1) * n_groups + (total_rows - sizes[g]) * n_groups + g
+                candidate[idx[torch.argsort(rank, stable = True)[:need]]] = False
+                if not bool(candidate.any()):
+                    continue
+            if _grpo_forward_cost(~candidate, prompt_groups)[1] <= base_cost:
+                chosen = candidate
+                break
+        if chosen is None:
+            return None
+        zero = chosen.to(zero.device)
     keep = ~zero
     n_keep = int(keep.sum().item())
     if n_keep < min(2, total_rows):
@@ -5285,11 +5392,24 @@ def grpo_accumulated_loss(
             _row_policy_ok = False
         if _row_policy_ok:
             from unsloth_zoo.rl_replacements import grpo_zero_advantage_keep as _grpo_zero_advantage_keep
-            # PrefixGrouper (no vLLM) lays rows out as [groups, G]: drop whole groups so its layout survives.
-            _row_group = None
-            if not getattr(trainer, "use_vllm", False) and os.environ.get("UNSLOTH_GRPO_PREFIX_GROUPER", "1").lower() not in ("0", "false", "no", "off"):
-                _row_group = getattr(trainer, "num_generations", None)
-            _row_keep = _grpo_zero_advantage_keep(advantages, total_rows, _row_group)
+            # PrefixGrouper (no vLLM) groups rows by prompt content (TRL shuffles them): pass the groups so a
+            # dropped row never makes its forward larger.
+            _row_groups = None
+            if (
+                not getattr(trainer, "use_vllm", False)
+                and os.environ.get("UNSLOTH_GRPO_PREFIX_GROUPER", "1").lower() not in ("0", "false", "no", "off")
+                and torch.is_tensor(advantages) and advantages.shape[0] == total_rows
+            ):
+                # One host read when no row is zero (the common case), as without groups.
+                _row_groups = False
+                if bool((advantages.detach().reshape(total_rows, -1) == 0).all(dim = 1).any()):
+                    from unsloth_zoo.rl_replacements import grpo_prompt_groups as _grpo_prompt_groups
+                    _row_groups = _grpo_prompt_groups(
+                        input_ids, attention_mask.to(torch.bool), logits_to_keep, left_pad_tokens_per_prompt,
+                    ) or False
+            _row_keep = None if _row_groups is False else _grpo_zero_advantage_keep(
+                advantages, total_rows, prompt_groups = _row_groups or None,
+            )
             _row_metrics = getattr(trainer, "_metrics", None)
             if isinstance(_row_metrics, dict):
                 if "train" in _row_metrics:
