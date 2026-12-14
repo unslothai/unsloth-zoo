@@ -16100,14 +16100,15 @@ def _mark_full_state_modules(model, fs_map, adapter_weights_file,
             f"Unsloth MLX: {len(problems)} full-state entr(ies) failed to "
             f"restore on reload ({preview}). Refusing a partial adapter."
         )
+    from .loader import _has_float16_parameters, _restore_float16_full_module
     _trainable_at_save = frozenset(trainable_paths or ())
+    _float16_model = _has_float16_parameters(model)
     for p, origin in fs_map.items():
         module = by_name[p]
-        if origin == "modules_to_save":
-            module.unfreeze()
-            continue
-        target = _full_state_base_module(module)
-        if p in _trainable_at_save:
+        target = module if origin == "modules_to_save" else _full_state_base_module(module)
+        trainable = origin == "modules_to_save" or p in _trainable_at_save
+        _restore_float16_full_module(target, _float16_model, trainable)
+        if trainable:
             target.unfreeze()
         else:
             target.freeze()
@@ -19489,6 +19490,16 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
 
     # `model` is rebound below; this is what the caller still holds.
     caller_model = model
+    # Float32 masters of float16 full modules save at the checkpoint's float16.
+    full_module_params = [
+        (m, m.parameters()) for _, m in model.named_modules()
+        if getattr(m, "_unsloth_full_module_dtype", None) is not None
+    ]
+    for m, params in full_module_params:
+        m.update(mlx.utils.tree_map(
+            lambda v, d=m._unsloth_full_module_dtype: v.astype(d) if v.dtype == mx.float32 else v,
+            params,
+        ))
 
     try:
         if restore_after_save is not None:
@@ -19505,6 +19516,8 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
         if restore_after_save is not None:
             _restore_mlx_model_state(caller_model, restore_after_save)
             restore_after_save = None
+        for m, params in full_module_params:
+            m.update(params)
 
     if config:
         is_vlm = _is_vlm_model(model) or _has_vision_config(config)

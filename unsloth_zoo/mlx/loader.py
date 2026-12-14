@@ -5811,6 +5811,10 @@ def _rebuild_cpt_full_module_weight_keys(model, restored_keys):
     keys = _full_module_weight_keys(model, specs) & set(restored_keys)
     if keys:
         model._unsloth_cpt_full_module_weight_keys = keys
+        float16_model = _has_float16_parameters(model)
+        for _path, module in specs:
+            if _full_module_weight_keys(model, [(_path, module)]) & keys:
+                _restore_float16_full_module(module, float16_model)
 
 
 def _is_partial_mlx_checkpoint(model, adapter_weights_file):
@@ -9330,9 +9334,60 @@ def _partition_cpt_targets(model, target_modules, modules_to_save):
     return lora_targets, full_specs, lm_head_lora_path, desc
 
 
+def _cast_embedding_output(module, dtype):
+    """Return embeddings in `dtype` from a float32 master embedding, as CUDA casts inputs_embeds back to the model dtype;
+    else the whole decoder runs in float32. Wraps the class in place: exact-type checks find the embedding and tied head."""
+    module._unsloth_full_module_dtype = dtype
+    cls = type(module)
+    if not hasattr(module, "as_linear") or getattr(cls.__call__, "_unsloth_output_cast", False):
+        return
+    original = cls.__call__
+
+    @wraps(original)
+    def __call__(self, *args, **kwargs):
+        out = original(self, *args, **kwargs)
+        cast = getattr(self, "_unsloth_full_module_dtype", None)
+        return out if cast is None else out.astype(cast)
+
+    __call__._unsloth_output_cast = True
+    cls.__call__ = __call__
+
+
+def _upcast_float16_full_module(module):
+    """Train a float16 full module in float32 like CUDA: Adam's 1e-8 eps is 0 in float16, so one step makes it nan."""
+    import mlx.core as mx
+    import mlx.utils as _mu
+
+    if not any(p.dtype == mx.float16 for _, p in _mu.tree_flatten(module.parameters())):
+        return
+    module.apply(lambda p: p.astype(mx.float32) if p.dtype == mx.float16 else p)
+    _cast_embedding_output(module, mx.float16)
+
+
+def _restore_float16_full_module(module, float16_model, trainable=True):
+    """Reloaded full module of a float16 model: train it in float32, and feed the decoder float16 from a float32 master."""
+    import mlx.core as mx
+    import mlx.utils as _mu
+
+    if trainable:
+        _upcast_float16_full_module(module)
+    if float16_model and all(
+        v.dtype == mx.float32 for _, v in _mu.tree_flatten(module.parameters())
+    ):
+        _cast_embedding_output(module, mx.float16)
+
+
+def _has_float16_parameters(model):
+    import mlx.core as mx
+    import mlx.utils as _mu
+
+    return any(v.dtype == mx.float16 for _, v in _mu.tree_flatten(model.parameters()))
+
+
 def _unfreeze_full_modules(full_specs):
-    """Unfreeze the CPT full modules at their load dtype; the trainer scales only their `.weight` by `embedding_learning_rate`."""
+    """Unfreeze the CPT full modules; the trainer scales only their `.weight` by `embedding_learning_rate`."""
     for _path, module in full_specs:
+        _upcast_float16_full_module(module)
         module.unfreeze(recurse=True)
 
 
@@ -11426,7 +11481,6 @@ class FastMLXModel:
             model.unfreeze(keys=["lora_a", "lora_b"], strict=False)
             if use_dora:
                 _unfreeze_dora_magnitudes(model)
-            # CPT full modules train at load dtype, scaled by embedding_learning_rate.
             _unfreeze_full_modules(_cpt_full_specs)
 
         _apply_mlx_lora_initialization(model, init_lora_weights)
