@@ -434,13 +434,24 @@ _SELECT_HEADER = """
 #include <metal_simdgroup>
 using namespace metal;
 
-// mlx-vlm's sum(maximum(head_scores, 0), heads) / sqrt(d): maximum keeps NaN, the column sum adds
-// head by head, the divide is IEEE.
+// mlx-vlm's sum(maximum(head_scores, 0), heads) / sqrt(d): maximum keeps NaN, col_reduce_small
+// uses up to 8 partial accumulators (stride 8) then sums lanes 0..7, the divide is IEEE.
 inline float qsa_block_score(const device float* scores, size_t head_stride, uint heads, float divisor) {
     float total = 0.0f;
-    for (uint h = 0; h < heads; ++h) {
-        const float v = scores[h * head_stride];
-        total = (metal::isnan(v) ? v : (v > 0.0f ? v : 0.0f)) + total;
+    if (heads <= 8) {
+        for (uint h = 0; h < heads; ++h) {
+            const float v = scores[h * head_stride];
+            total = (metal::isnan(v) ? v : (v > 0.0f ? v : 0.0f)) + total;
+        }
+    } else {
+        for (uint lane = 0; lane < 8; ++lane) {
+            float part = 0.0f;
+            for (uint h = lane; h < heads; h += 8) {
+                const float v = scores[h * head_stride];
+                part = (metal::isnan(v) ? v : (v > 0.0f ? v : 0.0f)) + part;
+            }
+            total = lane == 0 ? part : part + total;
+        }
     }
     return metal::precise::divide(total, divisor);
 }
@@ -631,11 +642,16 @@ def _divisor(head_dim):
     return mx.array([math.sqrt(head_dim)], dtype = mx.float32)
 
 
+_SELECT_MAX_HEADS = 31  # MLX col_reduce_small uses 8 partial accumulators for H < 32; H >= 32 switches to col_reduce_looped
+
+
 def select_blocks(scores, complete, topk, head_dim, own = None):
     """mlx-vlm QSA block selection on float32 [B, H, L, blocks] scores, one launch; returns [B, L, topk] int32:
     argpartition's picks among each row's first complete blocks, -1 per missing pick first, then ascending. With `own`,
     a one-row-batch tree's [L, H, 1, extra] scores of the blocks each row's path completes follow the prefix's."""
     B, H, L, nb = scores.shape
+    if not 1 <= H <= _SELECT_MAX_HEADS:
+        raise ValueError(f"Unsloth: QSA block selection supports 1..{_SELECT_MAX_HEADS} heads, got {H}")
     if topk < 1:
         raise ValueError(f"Unsloth: QSA block selection needs topk >= 1, got {topk}")
     extra = 0 if own is None else own.shape[-1]
@@ -650,6 +666,266 @@ def select_blocks(scores, complete, topk, head_dim, own = None):
         output_shapes = [(B, L, topk), (B * L, max(nb + extra, 1))], output_dtypes = [mx.int32, mx.uint32],
     )
     return out
+
+
+_SELECT_KEYS_SOURCE = _SELECT_SOURCE.replace(
+    """    device uint* keys = scratch + size_t(row) * nb;
+    const device float* row_scores = scores + (size_t(b) * H * L + (row - b * L)) * nb;
+    const size_t head_stride = size_t(L) * nb;
+    const float div = divisor[0];""",
+    "    (void)b;\n    const device uint* keys = order_keys + size_t(row) * nb;",
+).replace(
+    """            uint key;
+            if (pass == 0) {
+                key = qsa_order_key(qsa_block_score(row_scores + e, head_stride, H, div));
+                keys[e] = key;
+            } else {
+                key = keys[e];
+            }""",
+    "            const uint key = keys[e];",
+)
+assert "order_keys" in _SELECT_KEYS_SOURCE and "row_scores" not in _SELECT_KEYS_SOURCE and "scratch" not in _SELECT_KEYS_SOURCE
+
+_INDEX_KEYS_NAX_HEADER = """
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#include <metal_simdgroup>
+using namespace metal;
+
+inline uint qsa_order_key(float score) {
+    return metal::isnan(score) ? 0xFFFFFFFFu : as_type<uint>(score);
+}
+"""
+
+_INDEX_KEYS_NAX_SOURCE = """
+    constexpr int KS = D + 8;
+    constexpr int VEC4_PER_ROW = D / 4;
+    const int L = dims[0];
+    const int P = dims[1];
+    const int b = int(threadgroup_position_in_grid.z);
+    const int sm_tg = int(threadgroup_position_in_grid.y) * 64;
+    const int sn_tg = int(threadgroup_position_in_grid.x) * 64;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+
+    threadgroup int tg_max_c[4];
+    int my_c = (tid < 64 && sm_tg + int(tid) < L) ? complete[size_t(b) * L + sm_tg + int(tid)] : 0;
+    my_c = simd_max(my_c);
+    if (lane == 0) tg_max_c[sg] = my_c;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sn_tg >= metal::max(tg_max_c[0], tg_max_c[1])) return;
+
+    threadgroup T Ks[64 * KS];
+    for (int idx = int(tid); idx < 64 * VEC4_PER_ROW; idx += 128) {
+        const int r = idx / VEC4_PER_ROW;
+        const int c = (idx % VEC4_PER_ROW) * 4;
+        *(threadgroup vec<T, 4>*)(Ks + r * KS + c) =
+            *(const device vec<T, 4>*)(k + (size_t(b) * P + min(sn_tg + r, P - 1)) * D + c);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int sm = sm_tg + int(sg >> 1) * 32;
+    const int sn = sn_tg + int(sg & 1) * 32;
+    const int sn_local = int(sg & 1) * 32;
+    const short qid = short(lane >> 2);
+    const short fm = short((qid & 4) | ((lane >> 1) & 3));
+    const short fn = short(((qid & 2) | (lane & 1)) * 4);
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 16, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    float acc[2][16];
+    for (short a = 0; a < 2; ++a) for (short e = 0; e < 16; ++e) acc[a][e] = 0.0f;
+
+    int qrow[2][2];
+    for (short tm = 0; tm < 2; ++tm)
+        for (short i = 0; i < 2; ++i)
+            qrow[tm][i] = min(sm + tm * 16 + fm + i * 8, L - 1);
+
+    constexpr int NL = H < 8 ? H : 8;
+    for (int lan = 0; lan < NL; ++lan) {
+        float part[2][16];
+        if (H > 8) {
+            for (short a = 0; a < 2; ++a) for (short e = 0; e < 16; ++e) part[a][e] = 0.0f;
+        }
+        for (int h = lan; h < H; h += 8) {
+            auto ct_a0 = op.template get_left_input_cooperative_tensor<T, T, float>();
+            auto ct_a1 = op.template get_left_input_cooperative_tensor<T, T, float>();
+            auto ct_b = op.template get_right_input_cooperative_tensor<T, T, float>();
+            auto c0 = op.template get_destination_cooperative_tensor<
+                metal::remove_addrspace_t<decltype(ct_a0)>, metal::remove_addrspace_t<decltype(ct_b)>, float>();
+            auto c1 = op.template get_destination_cooperative_tensor<
+                metal::remove_addrspace_t<decltype(ct_a0)>, metal::remove_addrspace_t<decltype(ct_b)>, float>();
+            for (short e = 0; e < 16; ++e) { c0[e] = 0.0f; c1[e] = 0.0f; }
+            const device T* qh = q + (size_t(b) * H + h) * L * D;
+            const device T* a00 = qh + size_t(qrow[0][0]) * D + fn;
+            const device T* a01 = qh + size_t(qrow[0][1]) * D + fn;
+            const device T* a10 = qh + size_t(qrow[1][0]) * D + fn;
+            const device T* a11 = qh + size_t(qrow[1][1]) * D + fn;
+            for (short kk = 0; kk < D; kk += 16) {
+                const vec<T, 4> va00 = *(const device vec<T, 4>*)(a00 + kk);
+                const vec<T, 4> va01 = *(const device vec<T, 4>*)(a01 + kk);
+                const vec<T, 4> va10 = *(const device vec<T, 4>*)(a10 + kk);
+                const vec<T, 4> va11 = *(const device vec<T, 4>*)(a11 + kk);
+                for (short j = 0; j < 4; ++j) {
+                    ct_a0[j] = va00[j]; ct_a0[4 + j] = va01[j];
+                    ct_a1[j] = va10[j]; ct_a1[4 + j] = va11[j];
+                }
+                for (short tn = 0; tn < 2; ++tn) {
+                    for (short i = 0; i < 2; ++i) {
+                        const vec<T, 4> vb = *(const threadgroup vec<T, 4>*)(Ks + (sn_local + tn * 16 + fm + i * 8) * KS + kk + fn);
+                        for (short j = 0; j < 4; ++j) ct_b[tn * 8 + i * 4 + j] = vb[j];
+                    }
+                }
+                op.run(ct_a0, ct_b, c0);
+                op.run(ct_a1, ct_b, c1);
+            }
+            for (short e = 0; e < 16; ++e) {
+                const float s0 = float(c0[e]), s1 = float(c1[e]);
+                const float r0 = metal::isnan(s0) ? s0 : (s0 > 0.0f ? s0 : 0.0f);
+                const float r1 = metal::isnan(s1) ? s1 : (s1 > 0.0f ? s1 : 0.0f);
+                if (H > 8) { part[0][e] = r0 + part[0][e]; part[1][e] = r1 + part[1][e]; }
+                else { acc[0][e] = r0 + acc[0][e]; acc[1][e] = r1 + acc[1][e]; }
+            }
+        }
+        if (H > 8) {
+            for (short e = 0; e < 16; ++e) {
+                acc[0][e] = lan == 0 ? part[0][e] : part[0][e] + acc[0][e];
+                acc[1][e] = lan == 0 ? part[1][e] : part[1][e] + acc[1][e];
+            }
+        }
+    }
+
+    const float div = divisor[0];
+    for (short tm = 0; tm < 2; ++tm) {
+        for (short i = 0; i < 2; ++i) {
+            const int row = sm + tm * 16 + fm + i * 8;
+            if (row >= L) continue;
+            device uint* out_row = order_keys + (size_t(b) * L + row) * P;
+            for (short tn = 0; tn < 2; ++tn) {
+                for (short j = 0; j < 4; ++j) {
+                    const int col = sn + tn * 16 + fn + j;
+                    if (col < P) {
+                        out_row[col] = qsa_order_key(metal::precise::divide(acc[tm][tn * 8 + i * 4 + j], div));
+                    }
+                }
+            }
+        }
+    }
+"""
+
+INDEX_SCORES_PROBE_KEY = _source_probe_key("qsa_index_scores", __file__)
+_INDEX_KEYS_MAX_ELEMS = 1 << 25
+
+
+@functools.cache
+def _select_keys_kernel():
+    if not mx.metal.is_available():
+        return None
+    return mx.fast.metal_kernel(
+        name = "unsloth_qsa_select_keys", input_names = ["order_keys", "complete", "dims"],
+        output_names = ["out"], header = _SELECT_HEADER, source = _SELECT_KEYS_SOURCE,
+    )
+
+
+@functools.cache
+def _index_keys_kernel():
+    from . import nax
+    if not nax.nax_available():
+        return None
+    return mx.fast.metal_kernel(
+        name = "unsloth_qsa_index_keys_nax",
+        input_names = ["q", "k", "complete", "divisor", "dims"],
+        output_names = ["order_keys"],
+        header = _INDEX_KEYS_NAX_HEADER,
+        source = _INDEX_KEYS_NAX_SOURCE,
+    )
+
+
+_INDEX_KEYS_MAX_DIM = 240  # 64 * (D + 8) * 2 B <= 32 KB threadgroup memory
+
+
+def score_and_select_shape_supported(n_heads, head_dim, rows, topk, dtype):
+    """Whether `score_and_select_blocks` covers this prefill indexer geometry and dtype."""
+    from . import nax
+    return (nax.nax_available() and 1 <= n_heads <= _SELECT_MAX_HEADS
+            and 16 <= head_dim <= _INDEX_KEYS_MAX_DIM and head_dim % 16 == 0
+            and rows >= PREFILL_MIN_ROWS and topk >= 1
+            and dtype in (mx.bfloat16, mx.float16))
+
+
+def score_and_select_supported(query, pooled_keys, topk):
+    """Whether `score_and_select_blocks` covers this prefill indexer call (tensor-unit GPUs)."""
+    return (isinstance(query, mx.array) and isinstance(pooled_keys, mx.array)
+            and query.ndim == 4 and pooled_keys.ndim == 4
+            and query.shape[0] == pooled_keys.shape[0] and pooled_keys.shape[1] == 1
+            and query.shape[3] == pooled_keys.shape[3]
+            and pooled_keys.shape[2] > topk
+            and pooled_keys.dtype == query.dtype
+            and score_and_select_shape_supported(query.shape[1], query.shape[3], query.shape[2], topk, query.dtype))
+
+
+def _index_order_keys(query, pooled_keys, complete, head_dim):
+    B, H, L, D = query.shape
+    if not 1 <= H <= _SELECT_MAX_HEADS:
+        raise ValueError(f"Unsloth: QSA block selection supports 1..{_SELECT_MAX_HEADS} heads, got {H}")
+    P = pooled_keys.shape[2]
+    return _index_keys_kernel()(
+        inputs = [mx.contiguous(query), mx.contiguous(pooled_keys), mx.contiguous(complete.astype(mx.int32)),
+                  _divisor(head_dim), mx.array([L, P], dtype = mx.int32)],
+        template = [("T", query.dtype), ("H", H), ("D", D)],
+        grid = (128 * -(-P // 64), -(-L // 64), B), threadgroup = (128, 1, 1),
+        output_shapes = [(B, L, P)], output_dtypes = [mx.uint32],
+    )[0]
+
+
+def score_and_select_blocks(query, pooled_keys, complete, topk, head_dim):
+    """Fused QSA indexer scoring and top-k selection on [B, H, L, 128] queries and [B, 1, P, 128] pooled keys."""
+    B, H, L, _ = query.shape
+    P = pooled_keys.shape[2]
+    if not 1 <= H <= _SELECT_MAX_HEADS:
+        raise ValueError(f"Unsloth: QSA block selection supports 1..{_SELECT_MAX_HEADS} heads, got {H}")
+    if topk < 1:
+        raise ValueError(f"Unsloth: QSA block selection needs topk >= 1, got {topk}")
+    threads = _select_threads()
+    select = _select_keys_kernel()
+    step = max(64, _INDEX_KEYS_MAX_ELEMS // max(B * P, 1))
+    chunks = []
+    for start in range(0, L, step):
+        stop = min(start + step, L)
+        q_chunk = query[:, :, start:stop, :] if step < L else query
+        c_chunk = complete[:, start:stop] if step < L else complete
+        keys = _index_order_keys(q_chunk, pooled_keys, c_chunk, head_dim)
+        rows = stop - start
+        picks = select(
+            inputs = [keys, mx.contiguous(c_chunk.astype(mx.int32)), mx.array([P, rows, 0], dtype = mx.int32)],
+            template = [("TOPK", topk), ("TG", threads)],
+            grid = (threads, B * rows, 1), threadgroup = (threads, 1, 1),
+            output_shapes = [(B, rows, topk)], output_dtypes = [mx.int32],
+        )[0]
+        chunks.append(picks)
+    return chunks[0] if len(chunks) == 1 else mx.concatenate(chunks, axis = 1)
+
+
+def probe_index_scores():
+    """Verify fused indexer scoring + radix select against fp32 scores on a non-multiple-of-tile geometry."""
+    B, H, L, P, D, topk = 1, 4, 97, 600, 128, 512
+    q = mx.random.normal((B, H, L, D), key = mx.random.key(31)).astype(mx.bfloat16)
+    k = mx.random.normal((B, 1, P, D), key = mx.random.key(32)).astype(mx.bfloat16)
+    complete = mx.concatenate([mx.full((B, 10), 100, mx.int32), mx.arange(513, 513 + L - 10, dtype = mx.int32)[None]], axis = 1)
+    ref_scores = q.astype(mx.float32) @ k.astype(mx.float32).transpose(0, 1, 3, 2)
+    ref_sum = mx.sum(mx.maximum(ref_scores, 0.0), axis = 1) / math.sqrt(D)
+    got_keys = _index_order_keys(q, k, complete, D)
+    got_sum = got_keys.view(mx.float32)
+    valid = mx.arange(P, dtype = mx.int32)[None, None] < complete[..., None]
+    diff = mx.where(valid, mx.abs(got_sum - ref_sum), 0.0).max().item()
+    assert diff <= 1e-2, f"fused QSA indexer scores drifted by {diff}"
+    got_picks = score_and_select_blocks(q, k, complete, topk, D)
+    ref_picks = select_blocks(ref_scores, complete, topk, D)
+    # Rows with complete <= topk must match exactly; every sparse row must share >= 95% of selected blocks.
+    assert mx.array_equal(got_picks[:, :10], ref_picks[:, :10]).item(), "trivial prefix picks differed"
+    per_row = mx.mean((mx.sort(got_picks[:, 10:], axis = -1) == mx.sort(ref_picks[:, 10:], axis = -1)).astype(mx.float32), axis = -1)
+    assert per_row.min().item() >= 0.95, f"fused QSA indexer min-row overlap {per_row.min().item():.4f} < 0.95"
 
 
 # Reductions over a fragment row: its lanes differ in bits 0 and 3 in both kernels' layouts.

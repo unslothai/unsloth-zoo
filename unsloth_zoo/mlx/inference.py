@@ -364,7 +364,7 @@ _MOE_SWITCH_GLU_CALLS = {
 def _moe_switch_specs():
     specs = {}
     for path, switch_glu_call in _MOE_SWITCH_GLU_CALLS.items():
-        native = sys.modules.get(path)
+        native = _loaded_module(path)
         if native is None or not hasattr(native, "QuantizedSwitchLinear"):
             continue
         contract = dict(_MOE_GATE_UP_FUNCTIONS, **{"SwitchGLU.__call__": switch_glu_call})
@@ -592,7 +592,7 @@ _STRIDED_GATE_UP = contextvars.ContextVar("unsloth_strided_gate_up", default = F
 
 @functools.cache
 def _strided_gate_up_kernel(bits, dtype, length, k_size, n_size, top_k, group_size):
-    fast_ops = sys.modules["mlx_vlm.models.fast_ops"]
+    fast_ops = _loaded_module("mlx_vlm.models.fast_ops")
     source = fast_ops._affine_source(fast_ops._AFFINE5_SWITCH_GATE_UP_SOURCE, bits)
     for old, new in _STRIDED_GATE_UP_EDITS:
         if source.count(old) != 1:
@@ -1171,8 +1171,8 @@ _DECODE_STEP_VERDICTS = {}
 
 def _decode_step_contract(base):
     """The functions the decode step of `base` calls, when it decodes through the pinned bodies, else None."""
-    language, source = (sys.modules.get(f"mlx_vlm.models.qwen3_5.{name}") for name in ("language", "gated_delta"))
-    cache = sys.modules.get("mlx_vlm.models.cache")
+    language, source = (_loaded_module(f"mlx_vlm.models.qwen3_5.{name}") for name in ("language", "gated_delta"))
+    cache = _loaded_module("mlx_vlm.models.cache")
     if language is None or source is None or cache is None or os.environ.get("UNSLOTH_MLX_FUSED_GDN_DECODE") == "0":
         return None
     layer = language.Qwen3_5GatedDeltaNet
@@ -3918,7 +3918,7 @@ def fused_qwen4_decode(model, *, _modules = None):
     changed, forward = [], None
     try:
         with _QWEN4_DECODE_LOCK:
-            language = sys.modules.get("mlx_vlm.models.qwen4_exp.language")
+            language = _loaded_module("mlx_vlm.models.qwen4_exp.language")
             target = getattr(language, "_QWEN4_BATCH_INVARIANT_FORWARD", None)
             hooks = [(vars(target).get(name), fn) for name, fn in (("_hyper_connection", _qwen4_decode_read),
                                                                      ("_inject", _qwen4_decode_inject))
@@ -5084,7 +5084,7 @@ def fast_qwen4_hc(model, *, _modules = None):
     changed, forward = [], None
     try:
         with _QWEN4_DECODE_LOCK:
-            language = sys.modules.get("mlx_vlm.models.qwen4_exp.language")
+            language = _loaded_module("mlx_vlm.models.qwen4_exp.language")
             target = getattr(language, "_QWEN4_BATCH_INVARIANT_FORWARD", None)
             hook = vars(target).get("_hyper_connection") if target is not None else None
             if (target is not None and _fast_verify_held(model)
@@ -8272,7 +8272,7 @@ def _code_name(code):
 
 @functools.cache
 def _moe_module_codes(module):
-    path = sys.modules[module].__file__
+    path = _loaded_module(module).__file__
     pending, codes = [compile(Path(path).read_text(), path, "exec", dont_inherit = True)], {}
     while pending:
         code = pending.pop()
@@ -8324,7 +8324,7 @@ class _MoEVerifyDispatch:
                 continue
             seen.add(id(fn))
             module = fn.__globals__.get("__name__", "")
-            owner = sys.modules.get(module)
+            owner = _loaded_module(module)
             # Repack copies the pinned affine bodies with private kernel factories. Walk those globals too.
             if owner is None or (fn.__globals__ is not vars(owner) and repack._ADAPTED_VERIFY.get(fn) is not fn.__code__):
                 raise ValueError("the verifier helper has an unverified namespace")
@@ -8419,7 +8419,7 @@ def _moe_verifier_class(cls):
     _MOE_VERIFY_METHODS[cls] = tuple(id(getattr(v, "__func__", v)) for v in vars(cls).values()
                                    if isinstance(getattr(v, "__func__", v), FunctionType))
     native = _verifier_native(cls)
-    target = getattr(sys.modules.get("mlx_vlm.models.qwen4_exp.language"), "Qwen4ExpBatchInvariantForward", None)
+    target = getattr(_loaded_module("mlx_vlm.models.qwen4_exp.language"), "Qwen4ExpBatchInvariantForward", None)
     if target is not None and issubclass(native, target):
         try:
             contracts = _resolved_bindings(_QWEN4_FORWARD_CONTRACT)
@@ -8496,7 +8496,7 @@ class _PlainMoE:
         self._router_verify = None
         if not self.router_quantized:
             self.bindings += ((vars(self.router), "_training", False),)
-            esv = sys.modules.get("mlx_vlm.models.exact_speculative_verify")
+            esv = _loaded_module("mlx_vlm.models.exact_speculative_verify")
             if esv is not None:
                 self._router_verify = getattr(esv, "exact_speculative_verify_weight", None)
                 self.bindings += ((vars(esv), "_EXACT_SPECULATIVE_VERIFY_GEMV", getattr(esv, "_EXACT_SPECULATIVE_VERIFY_GEMV", None)),)
@@ -8746,7 +8746,7 @@ def _plain_moe_plan(block, experts, rows = 1):
             or not _plain_moe_routes(block.num_experts, block.top_k)
             or not getattr(block, "norm_topk_prob", True)):  # < 0.7.8 always normalizes
         return None
-    language = sys.modules["mlx_vlm.models.qwen4_exp.language"]
+    language = _loaded_module("mlx_vlm.models.qwen4_exp.language")
     native = getattr(type(block), "_unsloth_router_native", type(block))
     common = getattr(block, "shared_expert", None)
     router_cls = _moe_router_class(native)
@@ -8832,7 +8832,7 @@ def _plain_moe_plan(block, experts, rows = 1):
                 or (rows > 1 and not all(_rows_packed(t) for t in _projection_tensors(router)))):
             return None
     else:
-        esv = sys.modules.get("mlx_vlm.models.exact_speculative_verify")
+        esv = _loaded_module("mlx_vlm.models.exact_speculative_verify")
         if (len(_projection_tensors(router)) != 1 or router.weight.dtype != mx.bfloat16
                 or router.weight.shape != (block.num_experts, hidden)
                 or (rows > 1 and (not _rows_packed(router.weight)
@@ -9203,7 +9203,7 @@ def _moe_routed_experts(block):
     if "_combine" in vars(base):  # mlx-vlm's SwitchGLU returns through this static helper
         functions[f"{base.__name__}._combine"] = "fe6e29351fdc9b1e"
     routed_bindings = _resolved_bindings({base.__module__: functions, **_CONV_SILU_CONTRACT})
-    native = sys.modules[base.__module__]
+    native = _loaded_module(base.__module__)
     family = getattr(type(block), "_unsloth_router_native", type(block))
     router = _moe_router_class(family)
     plain = family.__module__ == "mlx_vlm.models.qwen4_exp.language"
@@ -10224,7 +10224,7 @@ def _nax_switch_class(base, call, path):
 def _nax_switch_classes():
     classes = {}
     for path in _NAX_SWITCH_CONTRACT:
-        base = getattr(sys.modules.get(path), "QuantizedSwitchLinear", None)
+        base = getattr(_loaded_module(path), "QuantizedSwitchLinear", None)
         if isinstance(base, type) and base not in classes:
             swapped = _nax_switch_class(base, base.__call__, path)
             if swapped is not None:
@@ -11018,7 +11018,7 @@ def native_window_attention(model, *, _modules = None):
     """Run unpadded text-only Gemma4 sliding prefill on the native window kernel when available."""
     changed = []
     try:
-        runtime = sys.modules.get(_WINDOW_MASK_MODULE)
+        runtime = _loaded_module(_WINDOW_MASK_MODULE)
         bindings = _resolved_bindings(_WINDOW_MASK_CONTRACT) if runtime is not None else None
         if bindings is not None and attention.native_window_available():
             attention.install_fused_attention()
@@ -11189,7 +11189,7 @@ def _lazy_replay_verifier(verify, body):
 
 
 def _promote_qwen4_tapes(transaction):
-    transaction_cls = getattr(sys.modules.get("mlx_vlm.speculative.cache_state"), "SpeculativeCacheTransaction", None)
+    transaction_cls = getattr(_loaded_module("mlx_vlm.speculative.cache_state"), "SpeculativeCacheTransaction", None)
     if type(transaction) is not transaction_cls or not transaction._active or not transaction._entries:
         return
     entries, tapes = [], []
@@ -11294,7 +11294,7 @@ _QWEN4_ATTENTION_CONTRACT = {**_EXACT_ATTENTION_CONTRACT, "mlx_vlm.models.qwen4_
 
 def _qwen4_causal_mask(attention, cache, length):
     """Whether `build_mask` gave this block the causal mask: one sequence, no row past the indexer's `block_topk`."""
-    qsa = getattr(sys.modules.get("mlx_vlm.models.qwen4_exp.language"), "QSAKVCache", None)
+    qsa = getattr(_loaded_module("mlx_vlm.models.qwen4_exp.language"), "QSAKVCache", None)
     indexer, offset = getattr(attention, "indexer", None), getattr(cache, "offset", None)
     return (qsa is not None and type(cache) is qsa and type(offset) is int and indexer is not None
             and (offset + length) // indexer.compress_ratio <= indexer.block_topk)
@@ -11389,7 +11389,7 @@ def _drop_tap_requests(request, kept = ()):
 def layer_taps_served(language_model) -> bool:
     """Whether a batch-invariant forward of `language_model` run now fills `layer_taps`."""
     for family in SPECULATIVE_FAMILIES.values():
-        language = sys.modules.get(family.language)
+        language = _loaded_module(family.language)
         if "layer_taps" in family.capabilities and type(language_model).__call__ is getattr(getattr(language, "LanguageModel", None), "__call__", None):
             target = getattr(language, family.target, None)
             bindings = getattr(type(target), "_unsloth_layer_taps", None)
@@ -11740,7 +11740,7 @@ def _materialize_all_deferred(store):
 
 def _install_deferred_replay(cache, index, replay, retained, mask, rows, path_info = None):
     store = getattr(_VERIFY_STATE, "deferred", None)
-    arrays_cls = getattr(sys.modules.get("mlx_vlm.models.cache"), "ArraysCache", None)
+    arrays_cls = getattr(_loaded_module("mlx_vlm.models.cache"), "ArraysCache", None)
     if store is not None and arrays_cls is not None and type(cache) is arrays_cls and type(replay.args[-1]) is mx.array:
         cache.cache[index] = replay.args[-1]
         store[id(cache)] = (cache, index, replay, retained, mask, rows, path_info)
@@ -11782,7 +11782,7 @@ def _fast_commit_taped_single(transaction, tapes, keep):
     if (not transaction._active or transaction._rotating or not tapes
             or keep < 0 or keep > transaction.length or len(tapes) != len(transaction._entries)):
         return False
-    arrays_cls = getattr(sys.modules.get("mlx_vlm.models.cache"), "ArraysCache", None)
+    arrays_cls = getattr(_loaded_module("mlx_vlm.models.cache"), "ArraysCache", None)
     if arrays_cls is None:
         return False
     positions = transaction._positions
@@ -12541,7 +12541,7 @@ class _PathHistory:
 
 
 def _qwen4_group_norm_fits(norm):
-    language, bindings, group = sys.modules.get("mlx_vlm.models.qwen4_exp.language"), _QWEN4_PREFILL_BINDINGS[0], getattr(norm, "group_size", None)
+    language, bindings, group = _loaded_module("mlx_vlm.models.qwen4_exp.language"), _QWEN4_PREFILL_BINDINGS[0], getattr(norm, "group_size", None)
     return (language is not None and bindings is not None and type(norm).__call__ is language.Qwen4ExpRMSNorm.__call__
             and not norm.training and group and 1024 < group <= 4096 and not group % 128 and norm.weight.ndim == 1
             and not norm.weight.size % group and _verify_bindings_intact(bindings))
@@ -12615,7 +12615,7 @@ def _qsa_tree_fits(attention, cache, rows):
         return False
     if past + rows < (indexer.block_topk + 1) * indexer.compress_ratio:
         return True
-    language = sys.modules.get(_QSA_LANGUAGE)
+    language = _loaded_module(_QSA_LANGUAGE)
     if (not _qsa_tree_sparse(indexer, past) or language is None or type(cache) is not language.QSAKVCache
             or cache.keys is None or _invariant_attention_held(attention) or _qsa_tree_routes() is None):
         return False
@@ -12664,7 +12664,7 @@ def _verify_gdn_fits(layer, inputs, mask, cache):
 
 def _decode_gdn_fits(layer, inputs, mask, cache):
     """Whether the fused block can take this unmasked one-row step of a plain cache, before its projections run."""
-    arrays = sys.modules.get("mlx_vlm.models.cache")
+    arrays = _loaded_module("mlx_vlm.models.cache")
     arrays = getattr(arrays, "ArraysCache", None)
     if (inputs.ndim != 3 or inputs.shape[1] != 1 or arrays is None or not isinstance(cache, arrays)
             or getattr(cache, "history_capacity", 0)
@@ -12709,11 +12709,11 @@ def _gdn_block_fits(layer, inputs, mask, cache):
         norms = checks.get("gdn_norms")
         if norms is None:
             norms = checks["gdn_norms"] = tuple(
-                getattr(sys.modules.get(family.language), family.gdn_norm, None)
+                getattr(_loaded_module(family.language), family.gdn_norm, None)
                 for family in SPECULATIVE_FAMILIES.values())
     else:
         norms = tuple(
-            getattr(sys.modules.get(family.language), family.gdn_norm, None)
+            getattr(_loaded_module(family.language), family.gdn_norm, None)
             for family in SPECULATIVE_FAMILIES.values())
     norm_type = getattr(type(norm), "_unsloth_qwen4_prefill_native", type(norm))
     if type(conv) is not nn.Conv1d or "bias" in conv or norm_type not in norms:
@@ -13159,7 +13159,7 @@ def _prep_qk_fits(attention, rms_norm_cls, x, mask, cache, position_ids, positio
             or os.environ.get("UNSLOTH_MLX_FUSED_QWEN4_ATTN", "1") == "0" or _prep_qk_kernel() is None
             or "_prepare_projected_qkv" in vars(attention)
             or getattr(type(attention), "_prepare_projected_qkv", None) is not getattr(
-                getattr(sys.modules.get("mlx_vlm.models.qwen3_5.language"), "Qwen3_5Attention", None), "_prepare_projected_qkv", None)):
+                getattr(_loaded_module("mlx_vlm.models.qwen3_5.language"), "Qwen3_5Attention", None), "_prepare_projected_qkv", None)):
         return False
     checks = getattr(_VERIFY_STATE, "verify_checks", None)
     if checks is not None:
@@ -13180,9 +13180,9 @@ def _prep_qk_fits(attention, rms_norm_cls, x, mask, cache, position_ids, positio
             or q_norm.weight.shape != (D,) or k_norm.weight.shape != (D,)
             or q_norm.weight.dtype != k_norm.weight.dtype or q_norm.weight.dtype not in _GDN_PARAM_DTYPES):
         return False
-    if (type(rotary) is not getattr(sys.modules.get("mlx_vlm.models.qwen3_5.language"), "Qwen3_5RotaryEmbedding", None)
+    if (type(rotary) is not getattr(_loaded_module("mlx_vlm.models.qwen3_5.language"), "Qwen3_5RotaryEmbedding", None)
             or not _class_methods(type(rotary)).isdisjoint(vars(rotary))
-            or type(rotary).apply_rotary is not getattr(getattr(sys.modules.get("mlx_vlm.models.rope_utils"), "MRoPERotaryEmbedding", None), "apply_rotary", None)
+            or type(rotary).apply_rotary is not getattr(getattr(_loaded_module("mlx_vlm.models.rope_utils"), "MRoPERotaryEmbedding", None), "apply_rotary", None)
             or not getattr(rotary, "fused_apply", False) or getattr(rotary, "pairing", None) != "half_split"
             or getattr(rotary, "attention_scaling", 1.0) != 1.0 or rotary.position_selector is None
             or not (0 < rotary.dim <= D and rotary.dim % 2 == 0) or rotary.inv_freq.shape != (rotary.dim // 2,)):
@@ -13689,7 +13689,7 @@ def _launched_rows(queries, keys, values, scale, blocks, *, verdict_key = None):
 
 
 def _stores_as_kv_cache(cache):
-    native = getattr(sys.modules.get("mlx_vlm.models.cache"), "KVCache", None)
+    native = getattr(_loaded_module("mlx_vlm.models.cache"), "KVCache", None)
     return native is not None and getattr(type(cache), "update_and_fetch", None) is native.update_and_fetch
 
 
@@ -14353,13 +14353,13 @@ def _exact_verify_state_key(base, name):
         contracts.extend((_CONV_SILU_CONTRACT, _NAX_QMM_CONTRACT))
     if family.capabilities.get("attention") is not None:
         contracts.append(_PREP_QK_CONTRACT)
-    verifier = sys.modules.get("mlx_vlm.models.quantized_verifier")
-    sv = sys.modules.get("mlx_vlm.models.qwen3_5.speculative_verifier")
+    verifier = _loaded_module("mlx_vlm.models.quantized_verifier")
+    sv = _loaded_module("mlx_vlm.models.qwen3_5.speculative_verifier")
     forward = getattr(sv, "Qwen3_5BatchInvariantForward", None)
-    kernels = sys.modules.get("mlx_vlm.models.qwen3_5.gated_delta")
+    kernels = _loaded_module("mlx_vlm.models.qwen3_5.gated_delta")
     gated_delta = getattr(base, "_gated_delta", None)
     model_body = getattr(base, "_model", None)
-    language = sys.modules.get(family.language)
+    language = _loaded_module(family.language)
     state = [
         os.environ.get("UNSLOTH_MLX_FUSED_GDN_VERIFY") != "0",
         os.environ.get("UNSLOTH_MLX_STAGED_PLE_ROWS") != "0",
@@ -14383,13 +14383,13 @@ def _exact_verify_state_key(base, name):
         _SameBinding(getattr(language, "Qwen4ExpRMSNorm", None)),
     ]
     if family.language == "mlx_vlm.models.qwen4_exp.language":
-        state.append(_resolve_dotted(sys.modules.get("mlx_vlm.models.cache"), "ArraysCache"))
+        state.append(_resolve_dotted(_loaded_module("mlx_vlm.models.cache"), "ArraysCache"))
     seen = set()
     for contract in contracts:
         if not contract:
             continue
         for mod_name, names in contract.items():
-            mod = sys.modules.get(mod_name)
+            mod = _loaded_module(mod_name)
             for path in names:
                 key = (mod_name, path)
                 if key in seen:
@@ -14561,7 +14561,7 @@ def _build_exact_verify_class(base, name, *cache_key):
     family = SPECULATIVE_FAMILIES[name]
     entry = family.entry
     bindings = _resolved_bindings(family.contract)
-    verifier = sys.modules.get("mlx_vlm.models.quantized_verifier")
+    verifier = _loaded_module("mlx_vlm.models.quantized_verifier")
     if bindings is None or getattr(verifier, "_can_optimized_affine_linear", None) is None:
         return None
     norm_pins, ffn_pins = family.capabilities.get("verify_norm"), family.capabilities.get("verify_ffn")
@@ -14571,11 +14571,11 @@ def _build_exact_verify_class(base, name, *cache_key):
     native_entry = getattr(base, entry)
     tape_bindings = _resolved_bindings(_VERIFY_TAPE_CONTRACT if entry == "verify" else _CACHE_TAPE_CONTRACT)
     # A family's forward may inherit the pinned Qwen3.5 body.
-    forward = getattr(sys.modules.get("mlx_vlm.models.qwen3_5.speculative_verifier"), "Qwen3_5BatchInvariantForward", None)
+    forward = getattr(_loaded_module("mlx_vlm.models.qwen3_5.speculative_verifier"), "Qwen3_5BatchInvariantForward", None)
     native_layer = getattr(forward, "_layer", None)
     scoped_moe_ffn = ffn_pins is not None and native_layer is not None
     dense_simd_bindings = _resolved_bindings({**ffn_pins, **_CONV_SILU_CONTRACT, **_NAX_QMM_CONTRACT}) if scoped_moe_ffn else None
-    gated_delta, kernels = getattr(base, "_gated_delta", None), sys.modules.get("mlx_vlm.models.qwen3_5.gated_delta")
+    gated_delta, kernels = getattr(base, "_gated_delta", None), _loaded_module("mlx_vlm.models.qwen3_5.gated_delta")
     taped = None
     if (tape_bindings is not None and gated_delta is not None and kernels is not None
             and gated_delta is getattr(forward, "_gated_delta", None)
@@ -14597,7 +14597,7 @@ def _build_exact_verify_class(base, name, *cache_key):
                        if fused_bindings is not None and entry == "__call__" and tape_bindings is not None else None)
     split_window_bindings = (_resolved_bindings(_GDN_WINDOW_CONTRACT, report = False)
                              if fused_bindings is not None and family.language == "mlx_vlm.models.qwen4_exp.language" else None)
-    arrays_cache = _resolve_dotted(sys.modules.get("mlx_vlm.models.cache"), "ArraysCache")
+    arrays_cache = _resolve_dotted(_loaded_module("mlx_vlm.models.cache"), "ArraysCache")
     # A forward reads its disk PLE rows after its prefix is built, so the build overlaps the previous step's GPU
     # work. Only after a step that ran no first-use check: a check evaluates arrays that would read the rows unfilled.
     staged_bindings = (_resolved_bindings(_STAGED_ROWS_CONTRACT)
@@ -14929,11 +14929,11 @@ def _build_exact_verify_class(base, name, *cache_key):
         methods["_gated_delta"] = taped_gated_delta
     pins = family.capabilities.get("attention")
     attention_bindings = None if pins is None else _resolved_bindings(pins)
-    module = sys.modules.get("mlx_vlm.models.qwen3_5.speculative_verifier")
+    module = _loaded_module("mlx_vlm.models.qwen3_5.speculative_verifier")
     if attention_bindings is None or module is None:
         return _moe_verifier_class(type(f"_ScopedVerify{base.__name__}", (base,), methods))
 
-    language = sys.modules.get(family.language)
+    language = _loaded_module(family.language)
     qwen4_rms_norm = getattr(language, "Qwen4ExpRMSNorm", None)
     prep_qk_bindings = _resolved_bindings(_PREP_QK_CONTRACT) if qwen4_rms_norm is not None else None
 
@@ -15151,8 +15151,8 @@ def _exact_forwards(model, forwards, modules):
             usable = not getattr(model, "_unsloth_mlx_distributed_parallel_mode", None) and mx.metal.is_available()
             for name in forwards if usable else ():
                 family = SPECULATIVE_FAMILIES[name]
-                language = sys.modules.get(family.language)
-                native = getattr(sys.modules.get(family.module), family.forward, None)
+                language = _loaded_module(family.language)
+                native = getattr(_loaded_module(family.module), family.forward, None)
                 call = getattr(getattr(language, "LanguageModel", None), "__call__", None)
                 target = getattr(language, family.target, None)
                 if call is None or native is None or _verifier_native(type(target)) is not native:
@@ -15480,7 +15480,7 @@ def _fused_dflash2_class(base):
 def fused_drafter_ops(model) -> int:
     """Run a DFlash2 drafter's grouped dynamic convolutions and greedy candidate selection in a few kernels instead of
     hundreds; returns how many modules now do. Each produces the drafts mlx-vlm's methods do, bit for bit."""
-    module = sys.modules.get(_DFLASH2)
+    module = _loaded_module(_DFLASH2)
     bindings = _resolved_bindings(_DFLASH2_CONTRACT) if module is not None else None
     if bindings is None:
         return 0
@@ -15805,9 +15805,9 @@ def _draft_layer_class(base):
         if self.training or not _verify_bindings_intact(self._unsloth_draft_layer_bindings):
             return base.__call__(self, x, x_ctx, rope, cache, projected_context)
         if not getattr(self, "use_rope", True):
-            rope = sys.modules[_DFLASH2]._no_rope
+            rope = _loaded_module(_DFLASH2)._no_rope
         def finish(conv, hidden, dynamic, residual):
-            if (not conv.training and type(conv) is _fused_dflash2_class(sys.modules[_DFLASH2].GroupedDynamicCausalConv)
+            if (not conv.training and type(conv) is _fused_dflash2_class(_loaded_module(_DFLASH2).GroupedDynamicCausalConv)
                     and _fused_dflash2_serves(conv)):
                 out = _draft_convolution(hidden, dynamic, conv.base_kernel[1], conv.group_size, residual)
                 if out is not None:
@@ -15824,7 +15824,7 @@ def _draft_layer_class(base):
 
 def fused_drafter_layers(model) -> int:
     """Fold covered DFlash2 convolution residuals into their layer's kernels; returns covered layers."""
-    module = sys.modules.get(_DFLASH2)
+    module = _loaded_module(_DFLASH2)
     bindings = _first_resolved(_DRAFT_LAYER_CONTRACTS) if module else None
     if bindings is None:
         return 0
@@ -16162,7 +16162,7 @@ def _lane_verify_class(base):
     native = _verifier_native(base)
     qwen4 = native.__module__ == "mlx_vlm.models.qwen4_exp.language"
     entry = next(family.entry for family in SPECULATIVE_FAMILIES.values()
-                 if getattr(sys.modules.get(family.module), family.forward, None) is native)
+                 if getattr(_loaded_module(family.module), family.forward, None) is native)
 
     def verify(self, language_model, *args, **kwargs):
         outer = getattr(_VERIFY_STATE, "lane", False)
@@ -16434,13 +16434,13 @@ def _lane_coverage(model, modules):
     modules = {id(module): module for _, module in _fusion_modules(model, modules)}
     calls = []
     for family in SPECULATIVE_FAMILIES.values():
-        language = sys.modules.get(family.language)
-        native = getattr(sys.modules.get(family.module), family.forward, None)
+        language = _loaded_module(family.language)
+        native = getattr(_loaded_module(family.module), family.forward, None)
         call = getattr(getattr(language, "LanguageModel", None), "__call__", None)
         target = getattr(language, family.target, None)
         if "lanes" in family.capabilities and call is not None and native is not None and _verifier_native(type(target)) is native:
             calls.append((target, native, call))
-    calls += [(None, None, getattr(getattr(sys.modules.get(name), "LanguageModel", None), "__call__", None))
+    calls += [(None, None, getattr(getattr(_loaded_module(name), "LanguageModel", None), "__call__", None))
               for name in LANE_FAMILIES.values()]
     for target, native, call in calls:
         found = [module for module in modules.values() if call is not None and getattr(type(module), "__call__", None) is call]
@@ -16519,12 +16519,12 @@ def _invariant_attention(queries, keys, values, scale, cache, mask, *, attend = 
     if _stores_as_kv_cache(cache):
         causal = isinstance(mask, str) and mask == "causal" or mask is None and queries.shape[2] == 1
         return attend(queries, keys, values, scale) if causal else None
-    batch = getattr(sys.modules.get("mlx_vlm.models.cache"), "BatchKVCache", None)
+    batch = getattr(_loaded_module("mlx_vlm.models.cache"), "BatchKVCache", None)
     if batch is None or any(getattr(type(cache), name, None) is not getattr(batch, name)
                             for name in ("update_and_fetch", "extract", "make_mask")):
         return None
     pads = getattr(cache, "_qwen3_5_decode_left_padding", None)
-    pads = pads or (sys.modules["mlx_vlm.models.qwen3_5.language"]._qwen3_5_left_padding_info(cache) or ((),))[0]
+    pads = pads or (_loaded_module("mlx_vlm.models.qwen3_5.language")._qwen3_5_left_padding_info(cache) or ((),))[0]
     if len(pads) != queries.shape[0] or not 0 <= min(pads) <= max(pads) <= keys.shape[2] - queries.shape[2]:
         return None
     if len(set(pads)) == 1:
@@ -16642,7 +16642,7 @@ def row_invariant_tree_verify(model, *, _modules = None):
             for family in SPECULATIVE_FAMILIES.values():
                 # Trees stay off where the verifier's attention their branch runs in does not resolve.
                 parts = (family.capabilities.get("tree_verify"), family.capabilities.get("attention"), family.contract)
-                call = getattr(getattr(sys.modules.get(family.language), "LanguageModel", None), "__call__", None)
+                call = getattr(getattr(_loaded_module(family.language), "LanguageModel", None), "__call__", None)
                 if call is None or None in parts or any(_resolved_bindings(p) is None for p in parts):
                     continue
                 modules = list(_fusion_modules(model, _modules))
@@ -16871,7 +16871,7 @@ def _shared_vocabulary_class(base, bindings):
 def share_drafter_vocabulary(model, target):
     language = getattr(target, "language_model", target)
     head = language.get("lm_head")
-    module = sys.modules.get(_DFLASH2)
+    module = _loaded_module(_DFLASH2)
     bindings = _resolved_bindings({**_SPARSE_DFLASH2_CONTRACT, **_NAX_QMM_CONTRACT}, report = False)
     if (module is None or type(model) is not module.DFlash2DraftModel or model.get("lm_head") is not head
             or not bindings or not nax.nax_available() or not fast_verify_requested(target)
@@ -17106,7 +17106,7 @@ class _SparseDrafter:
 
 
 def sparse_drafter(model, target, original):
-    module = sys.modules.get(_DFLASH2)
+    module = _loaded_module(_DFLASH2)
     base = vars(type(model)).get("_unsloth_vocabulary_native", type(model))
     if (not _lane_kernel_on() or module is None or base is not module.DFlash2DraftModel
             or type(model.candidate_selector) is not _fused_dflash2_class(module.CandidateSelector)):
@@ -17182,7 +17182,7 @@ class _MarkovTreeDrafter:
 
 def markov_tree_drafter(model, original):
     """`original` able to draft trees too, for a DSpark drafter with the pairwise Markov head in the target's vocabulary."""
-    module = sys.modules.get(_DSPARK)
+    module = _loaded_module(_DSPARK)
     if (module is None or not mx.metal.is_available() or type(model) is not module.DSparkDraftModel
             or type(model.markov_head) is not module.VanillaMarkov or model.d2t is not None or original != model.draft_block
             or model.config.vocab_size < _MARKOV_TREE_TOP):
@@ -17345,7 +17345,7 @@ def _predraft_class(base):
 def predraft_attention(model) -> int:
     """Let a DFlash-family drafter draft a block through `PredraftCache`s; returns how many verified rows a block may
     then read (0 when an attention or cache is not one the predraft reproduces, or upstream changed)."""
-    module = sys.modules.get(_DFLASH)
+    module = _loaded_module(_DFLASH)
     if module is None or _resolved_bindings(_PREDRAFT_CONTRACT) is None:
         return 0
     from mlx_vlm.models.cache import KVCache, RotatingKVCache
@@ -17693,7 +17693,7 @@ def fused_decode_attention(model, *, _modules = None):
                 specs = {}
                 for path, contract in _WIDE_ATTENTION_CONTRACT.items():
                     bindings = _resolved_bindings({path: contract})
-                    cache_type = getattr(sys.modules.get(path.rsplit(".", 1)[0] + ".cache"), "KVCache", None)
+                    cache_type = getattr(_loaded_module(path.rsplit(".", 1)[0] + ".cache"), "KVCache", None)
                     if bindings and cache_type is not None:
                         specs[bindings[0][2]] = cache_type
                 for _, module in _fusion_modules(model, _modules):
@@ -18057,6 +18057,25 @@ _QSA_SELECT_CONTRACT = {
 _QSA_LOCK = RLock()
 _QSA_SCOPES = {}
 _QSA_VERDICTS = {}
+_QSA_FUSED_VERDICTS = {}
+_QSA_FAST_INDEX = [0]
+_QSA_TRIVIAL = local()
+
+
+def _qsa_mark_trivial(picks, key_len):
+    _QSA_TRIVIAL.last = (picks, key_len)
+
+
+def _qsa_fused_verified(key):
+    return bool(_QSA_FUSED_VERDICTS.get(key))
+
+
+def _qsa_is_trivial(picks, key_len, cache):
+    last = getattr(_QSA_TRIVIAL, "last", None)
+    offset = getattr(cache, "offset", None) if cache is not None else None
+    return (_INT8_PREFILL_CHECKS.get() not in (None, False)
+            and last is not None and last[0] is picks and last[1] == key_len
+            and isinstance(offset, int) and offset == key_len)
 
 
 @functools.cache
@@ -18069,14 +18088,52 @@ def _qsa_direct_selection(native):
                       for target in node.targets)]
     if len(scores) != 1 or len(counts) != 3 or not isinstance(tree.body[-1], ast.Return):
         return None
-    branch = ast.parse("if zero_padding and cache is not None and self.block_topk > 0 "
-                       "and pooled_keys.shape[2] > self.block_topk: pass").body[0]
-    branch.body = [*counts, *ast.parse("selected_blocks = _unsloth_qsa_attention.select_blocks("
-                                     "scores, complete_counts, self.block_topk, self.head_dim)").body,
-                   copy.deepcopy(tree.body[-1])]
-    tree.body.insert(scores[0] + 1, branch)
+    post_branch = ast.parse("if zero_padding and cache is not None and self.block_topk > 0 "
+                            "and pooled_keys.shape[2] > self.block_topk: pass").body[0]
+    post_branch.body = [*counts, *ast.parse("selected_blocks = _unsloth_qsa_attention.select_blocks("
+                                            "scores, complete_counts, self.block_topk, self.head_dim)").body,
+                        copy.deepcopy(tree.body[-1])]
+    pre_branch = ast.parse("if zero_padding and cache is not None and self.block_topk > 0: pass").body[0]
+    trivial_if = ast.parse(
+        "if pooled_keys.shape[2] <= self.block_topk and isinstance(past_index_len, int) "
+        "and isinstance(past_len, int) and past_index_len == past_len and past_index_len + seq_len == key_len: pass"
+    ).body[0]
+    trivial_if.body = [
+        *copy.deepcopy(counts),
+        *ast.parse(
+            "_unsloth_qsa_idx = mx.arange(self.block_topk, dtype=mx.int32)[None, None] "
+            "- (self.block_topk - complete_counts[..., None])\n"
+            "selected_blocks = mx.where(_unsloth_qsa_idx >= 0, _unsloth_qsa_idx, -1)\n"
+            "if batch == 1 and seq_len > 1 and past_index_len == past_len:\n"
+            "    _unsloth_qsa_mark_trivial(selected_blocks, key_len)"
+        ).body,
+        copy.deepcopy(tree.body[-1]),
+    ]
+    fused_if = ast.parse(
+        "if _unsloth_qsa_fast_index[0] "
+        "and _unsloth_qsa_fused_verified((self.n_heads, self.head_dim, self.block_topk, qk.dtype)) "
+        "and _unsloth_qsa_attention.score_and_select_supported(query, pooled_keys, self.block_topk): pass"
+    ).body[0]
+    fused_if.body = [
+        *copy.deepcopy(counts),
+        *ast.parse(
+            "selected_blocks = _unsloth_qsa_attention.score_and_select_blocks("
+            "query, pooled_keys, complete_counts, self.block_topk, self.head_dim)"
+        ).body,
+        copy.deepcopy(tree.body[-1]),
+    ]
+    trivial_if.orelse = [fused_if]
+    pre_branch.body = [trivial_if]
+    tree.body.insert(scores[0] + 1, post_branch)
+    tree.body.insert(scores[0], pre_branch)
     function = _function_from_ast(native, tree)
-    namespace = {**native.__globals__, "_unsloth_qsa_attention": attention}
+    namespace = {
+        **native.__globals__,
+        "_unsloth_qsa_attention": attention,
+        "_unsloth_qsa_fast_index": _QSA_FAST_INDEX,
+        "_unsloth_qsa_fused_verified": _qsa_fused_verified,
+        "_unsloth_qsa_mark_trivial": _qsa_mark_trivial,
+    }
     routed = FunctionType(function.__code__, namespace, function.__name__, native.__defaults__, native.__closure__)
     routed.__kwdefaults__ = native.__kwdefaults__
     bindings = [(native.__globals__, name, native.__globals__[name])
@@ -18100,15 +18157,39 @@ def _qsa_select_route(native, bindings):
         if plan is not None:
             if self.training or not _bindings_intact(direct_bindings):
                 return native(self, qk, cache, position_ids)
-            verdict = _QSA_VERDICTS.get((self.n_heads, self.head_dim, self.block_topk, qk.shape[1] == 1))
-            if verdict is not None:
-                return plan[0](self, qk, cache, position_ids) if verdict else native(self, qk, cache, position_ids)
+            single = qk.shape[1] == 1
+            if cache is not None and self.block_topk > 0 and not single:
+                offset = getattr(cache, "offset", None)
+                if isinstance(offset, int):
+                    past_idx = getattr(cache, "index_offset", None)
+                    if past_idx is None:
+                        idx_keys = getattr(cache, "index_keys", None)
+                        past_idx = idx_keys.shape[1] if isinstance(idx_keys, mx.array) else offset
+                    if isinstance(past_idx, int) and past_idx == offset and (past_idx + qk.shape[1]) // self.compress_ratio <= self.block_topk:
+                        return plan[0](self, qk, cache, position_ids)
+            if self.n_heads > attention._SELECT_MAX_HEADS:
+                return native(self, qk, cache, position_ids)
+            verdict = _QSA_VERDICTS.get((self.n_heads, self.head_dim, self.block_topk, single))
+            if verdict is False:
+                return native(self, qk, cache, position_ids)
+            if verdict is True:
+                idx_state = getattr(cache, "index_keys", None)
+                if not isinstance(idx_state, mx.array):
+                    idx_state = getattr(cache, "index_block_keys", None)
+                dtype_ok = qk.dtype in _HALF and (not isinstance(idx_state, mx.array) or idx_state.dtype == qk.dtype)
+                fused_pending = (not single and _QSA_FAST_INDEX[0] and dtype_ok
+                                 and attention.score_and_select_shape_supported(
+                                     self.n_heads, self.head_dim, qk.shape[1], self.block_topk, qk.dtype)
+                                 and (self.n_heads, self.head_dim, self.block_topk, qk.dtype) not in _QSA_FUSED_VERDICTS)
+                if not fused_pending:
+                    return plan[0](self, qk, cache, position_ids)
         past = cache.offset if cache is not None else 0
         selection = native(self, qk, cache, position_ids)
         pooled = getattr(cache, "index_block_keys", None)
         # The native top-k is still lazy; once the picks replace it, it is never evaluated.
         # The kernel needs a positive budget: a config whose indexer budget is under one block leaves it at 0.
         if (selection is None or not selection.zero_padding or not isinstance(pooled, mx.array) or self.block_topk < 1
+                or self.n_heads > attention._SELECT_MAX_HEADS
                 or pooled.shape[2] <= self.block_topk or self.training or not _bindings_intact(bindings)):
             return selection
         batch, rows, _ = qk.shape
@@ -18116,11 +18197,12 @@ def _qsa_select_route(native, bindings):
             position_ids = self._default_position_ids(batch, past, rows)
         query = qk.reshape(batch, rows, self.n_heads + self.kv_heads, self.head_dim)[:, :, : self.n_heads]
         query = self._apply_rope(self.q_layernorm(query).transpose(0, 2, 1, 3), position_ids)
-        scores = query.astype(mx.float32) @ pooled.astype(mx.float32).transpose(0, 1, 3, 2)
-        picks = attention.select_blocks(scores, selection.complete_counts, self.block_topk, self.head_dim)
         key = (self.n_heads, self.head_dim, self.block_topk, rows == 1)
         verdict = _QSA_VERDICTS.get(key)
+        picks = None
         if verdict is None:
+            scores = query.astype(mx.float32) @ pooled.astype(mx.float32).transpose(0, 1, 3, 2)
+            picks = attention.select_blocks(scores, selection.complete_counts, self.block_topk, self.head_dim)
             _staged_ready()
             try:
                 verdict = _settled(bool(mx.array_equal(mx.sort(selection.selected_blocks, axis = -1), picks).item()))
@@ -18131,7 +18213,27 @@ def _qsa_select_route(native, bindings):
             if not verdict:
                 logger.warning("the QSA block selection kernel picked other blocks than argpartition for %d "
                                "indexer heads of width %d and top-%d; the native selection stays in use", *key[:3])
-        if verdict:
+        if verdict and _QSA_FAST_INDEX[0] and attention.score_and_select_supported(query, pooled, self.block_topk):
+            fkey = (self.n_heads, self.head_dim, self.block_topk, qk.dtype)
+            if fkey not in _QSA_FUSED_VERDICTS:
+                fused_picks = attention.score_and_select_blocks(
+                    query, pooled, selection.complete_counts, self.block_topk, self.head_dim)
+                _staged_ready()
+                try:
+                    fverdict = _settled(bool(mx.array_equal(
+                        mx.sort(selection.selected_blocks, axis = -1), mx.sort(fused_picks, axis = -1)).item()))
+                except (RuntimeError, ValueError) as error:
+                    _unless_failed_buffer(error)
+                    if picks is None:
+                        scores = query.astype(mx.float32) @ pooled.astype(mx.float32).transpose(0, 1, 3, 2)
+                        picks = attention.select_blocks(scores, selection.complete_counts, self.block_topk, self.head_dim)
+                    selection.selected_blocks = picks
+                    return selection
+                _QSA_FUSED_VERDICTS[fkey] = fverdict
+                if not fverdict:
+                    logger.warning("the fused QSA indexer kernel picked other blocks than argpartition for %d "
+                                   "indexer heads of width %d, top-%d and %s; the unfused route stays in use", *fkey)
+        if verdict and picks is not None:
             selection.selected_blocks = picks
         return selection
 
@@ -18217,7 +18319,7 @@ def _qsa_tree_bindings():
 
 def _qsa_tree_routes():
     # The tree kernel is the indexed decode kernel's, so `UNSLOTH_MLX_QSA_DECODE=0` leaves sparse trees to chains too.
-    kernels, bindings = sys.modules.get(_QSA_KERNELS), _qsa_tree_bindings()
+    kernels, bindings = _loaded_module(_QSA_KERNELS), _qsa_tree_bindings()
     if (os.environ.get("UNSLOTH_MLX_QSA_DECODE", "1") == "0" or kernels is None or bindings is None
             or not _bindings_intact(bindings)):
         return None
@@ -18232,13 +18334,16 @@ def _qsa_tree_geometry(attention, dtype):
 
 def _qsa_tree_kernel_picks(indexer):
     # The chain's route: the selection kernel only where `fused_qsa_attention` serves it and it matched argpartition.
-    return bool(getattr(type(indexer).select_from_projected, "_unsloth_exact_route_of", None) is not None
+    return bool(1 <= indexer.n_heads <= attention._SELECT_MAX_HEADS
+                and getattr(type(indexer).select_from_projected, "_unsloth_exact_route_of", None) is not None
                 and attention._select_kernel() is not None
                 and _QSA_VERDICTS.get((indexer.n_heads, indexer.head_dim, indexer.block_topk, False)))
 
 
-def _qsa_tree_pick_routes():
-    return ((False, True) if os.environ.get("UNSLOTH_MLX_QSA_SELECT", "1") != "0" and attention._select_kernel() is not None
+def _qsa_tree_pick_routes(heads = None):
+    return ((False, True) if os.environ.get("UNSLOTH_MLX_QSA_SELECT", "1") != "0"
+            and attention._select_kernel() is not None
+            and (heads is None or 1 <= heads <= attention._SELECT_MAX_HEADS)
             else (False,))
 
 
@@ -18334,7 +18439,7 @@ def _qsa_index_prep(indexer, qk, keys, ids, positions, gather, extra):
     bit for bit; None where it does not serve."""
     ratio, heads, width, rows = indexer.compress_ratio, indexer.n_heads, indexer.head_dim, qk.shape[1]
     rotary, q_norm, k_norm = indexer.rotary_emb, indexer.q_layernorm, indexer.k_layernorm
-    language = sys.modules.get(_QSA_LANGUAGE)
+    language = _loaded_module(_QSA_LANGUAGE)
     pos3 = positions.ndim == 3
     if (_qsa_index_prep_kernel() is None or mx.default_device() != mx.gpu or language is None or indexer.kv_heads != 1
             or width not in (128, 256, 512) or not 1 < ratio < 32 or qk.dtype not in (mx.bfloat16, mx.float16)
@@ -18343,7 +18448,7 @@ def _qsa_index_prep(indexer, qk, keys, ids, positions, gather, extra):
                    or norm.weight.shape != (width,) for norm in (q_norm, k_norm)) or q_norm.eps != k_norm.eps
             or q_norm.weight.dtype != k_norm.weight.dtype or "_apply_rope" in vars(indexer)
             or type(indexer)._apply_rope is not language.Qwen4ExpQSAIndexer._apply_rope
-            or type(rotary).apply_rotary is not getattr(sys.modules.get("mlx_vlm.models.rope_utils"), "MRoPERotaryEmbedding", None).apply_rotary
+            or type(rotary).apply_rotary is not getattr(_loaded_module("mlx_vlm.models.rope_utils"), "MRoPERotaryEmbedding", None).apply_rotary
             or not _class_methods(type(rotary)).isdisjoint(vars(rotary))
             or not getattr(rotary, "fused_apply", False) or getattr(rotary, "pairing", None) != "half_split"
             or getattr(rotary, "attention_scaling", 1.0) != 1.0 or rotary.position_selector is None
@@ -18393,7 +18498,7 @@ _QSA_HISTORY_FOLD = 1024   # tail rows that fold into the base
 
 
 def _qsa_concat_positions(parts):
-    language = sys.modules[_QSA_LANGUAGE]
+    language = _loaded_module(_QSA_LANGUAGE)
     out = parts[0]
     for part in parts[1:]:
         out = language._append_indexer_positions(out, part)
@@ -18579,7 +18684,7 @@ def _qsa_tree_meta(tree, past, rows, ratio):
 def _qsa_tree_attention(queries, keys, values, scale, selection):
     """Each tree row's indexed QSA attention, as its path's chain row attends with the same picks: bit for bit on mlx-vlm's
     kernel, or to rounding on the split kernel where admitted."""
-    kernels, ratio = sys.modules[_QSA_KERNELS], selection.block_size
+    kernels, ratio = _loaded_module(_QSA_KERNELS), selection.block_size
     batch, heads, rows, dim = queries.shape
     topk = selection.selected_blocks.shape[-1]
     if getattr(selection, "split", False):
@@ -18603,7 +18708,7 @@ def _qsa_tree_checked(attention, dtype, rows, routes):
     # inputs). The split kernel's rows must be its own rows on their paths laid out as chains, bit for bit, and fp32
     # attention's to rounding.
     from .attention import _fp32_prefill, rounding_close, split_attention, split_attention_supported
-    indexer, language, kernels = attention.indexer, sys.modules[_QSA_LANGUAGE], sys.modules[_QSA_KERNELS]
+    indexer, language, kernels = attention.indexer, _loaded_module(_QSA_LANGUAGE), _loaded_module(_QSA_KERNELS)
     select, attend = (_exact_route_native(f) or f for f in (type(indexer).select_from_projected, kernels.qsa_sparse_attention))
     ratio, topk, width = indexer.compress_ratio, indexer.block_topk, indexer.head_dim
     split = rows // 2 + 1
@@ -18673,7 +18778,7 @@ def _qsa_tree_admit(language_model, cache, rows):
         if getattr(attention, "indexer", None) is None or getattr(entry, "keys", None) is None:
             continue
         geometry = _qsa_tree_geometry(attention, entry.keys.dtype)
-        routes = [route for route in _qsa_tree_pick_routes() if (geometry, rows, route) not in _QSA_TREE_VERDICTS]
+        routes = [route for route in _qsa_tree_pick_routes(attention.indexer.n_heads) if (geometry, rows, route) not in _QSA_TREE_VERDICTS]
         if not routes or _qsa_tree_routes() is None:
             continue
         _staged_ready()
@@ -18737,6 +18842,9 @@ def _qsa_prefill_route(native, bindings, plan_of, indexed, routes):
         if (not mlx_training_patches_active() and _bindings_intact(bindings)
                 and plan_of(queries, keys, values, block_indices, query_ends, block_size = block_size, causal = causal,
                             allow_sparse_decode = allow_sparse_decode) is indexed):
+            if (causal and mask is None and queries.shape[2] <= keys.shape[2]
+                    and _qsa_is_trivial(block_indices, keys.shape[2], cache)):
+                return mx.fast.scaled_dot_product_attention(queries, keys, values, scale = scale, mask = "causal")
             for supported, attend in routes:
                 if supported(queries, keys, block_indices, block_size, values):
                     return attend(queries, keys, values, block_indices, query_ends, scale, block_size)
@@ -18764,7 +18872,7 @@ def _qsa_routes(model, modules, enter):
     entered = []
     try:
         with _QSA_LOCK:
-            language = sys.modules.get("mlx_vlm.models.qwen4_exp.language")
+            language = _loaded_module("mlx_vlm.models.qwen4_exp.language")
             indexer = getattr(language, "Qwen4ExpQSAIndexer", None)
             if (indexer is not None and not getattr(model, "_unsloth_mlx_distributed_parallel_mode", None)
                     and any(isinstance(module, indexer) and not module.training
@@ -18774,6 +18882,9 @@ def _qsa_routes(model, modules, enter):
     finally:
         with _QSA_LOCK:
             for key, held in entered:
+                if key == "fast_index":
+                    _QSA_FAST_INDEX[0] -= 1
+                    continue
                 held[0] -= 1
                 if not held[0]:
                     _, owner, name, native, route = held
@@ -18793,7 +18904,7 @@ def fused_qsa_attention(model, *, _modules = None):
     def enter(entered, language, indexer):
         if os.environ.get("UNSLOTH_MLX_QSA_SELECT", "1") != "0" and attention._select_kernel() is not None:
             _qsa_enter(entered, "select", _QSA_SELECT_CONTRACT, indexer, "select_from_projected", _qsa_select_route)
-        kernels = sys.modules.get("mlx_vlm.models.qwen4_exp.qsa_kernel")
+        kernels = _loaded_module("mlx_vlm.models.qwen4_exp.qsa_kernel")
         source = getattr(kernels, "_QSA_SPARSE_ATTENTION_SOURCE", "")
         if (os.environ.get("UNSLOTH_MLX_QSA_DECODE", "1") != "0" and kernels is not None
                 and (kernel := _qsa_decode_kernel(source)) is not None):
@@ -18810,7 +18921,7 @@ def fast_qsa_prefill(model, *, _modules = None):
     kernel. `dispatch_qsa_attention` is rebound process-wide while any scope is open.
     `UNSLOTH_MLX_FAST_QSA=0` turns the route off."""
     def enter(entered, language, indexer):
-        kernels = sys.modules.get("mlx_vlm.models.qwen4_exp.qsa_kernel")
+        kernels = _loaded_module("mlx_vlm.models.qwen4_exp.qsa_kernel")
         if kernels is None or os.environ.get("UNSLOTH_MLX_FAST_QSA", "1") == "0":
             return
         # The tensor-unit kernel covers measured layouts only; other layouts take the simdgroup kernel.
@@ -18826,6 +18937,9 @@ def fast_qsa_prefill(model, *, _modules = None):
                    lambda native, bindings: _qsa_prefill_route(
                        native, bindings, kernels.select_qsa_execution_plan,
                        kernels.QSAExecutionPlan.INDEXED_SPARSE_PREFILL, routes))
+        if nax.kernel_probe_passed(attention.INDEX_SCORES_PROBE_KEY, attention.__name__, "probe_index_scores"):
+            _QSA_FAST_INDEX[0] += 1
+            entered.append(("fast_index", None))
 
     return _qsa_routes(model, _modules, enter)
 
@@ -19063,7 +19177,7 @@ def exact_ple_row_reads(model, *, _modules = None):
         with _PLE_READ_LOCK:
             if hasattr(os, "preadv") and _mincore() is not None:
                 for module_name, class_name, attribute, contract, prepare in _ple_read_sites():
-                    base = getattr(sys.modules.get(module_name), class_name, None)
+                    base = getattr(_loaded_module(module_name), class_name, None)
                     if base is None:
                         continue
                     bindings = None
@@ -19440,7 +19554,7 @@ def resident_ple_lookup(model, *, _modules = None):
     changed = []
     try:
         with _PLE_LOOKUP_LOCK:
-            language = sys.modules.get(_PLE_LANGUAGE)
+            language = _loaded_module(_PLE_LANGUAGE)
             base, ngram_type = getattr(language, "ShardedEmbedding", None), getattr(language, "Qwen4ExpNGramEmbedding", None)
             bindings, hashes = None, ()
             for _, ngram in _fusion_modules(model, _modules) if base is not None and mx.metal.is_available() else ():
@@ -19547,7 +19661,7 @@ def exact_qsa_trim(model, *, _modules = None):
     entered = False
     try:
         with _QSA_TRIM_LOCK:
-            language = sys.modules.get(_QSA_LANGUAGE)
+            language = _loaded_module(_QSA_LANGUAGE)
             indexer = getattr(language, "Qwen4ExpQSAIndexer", None)
             if (os.environ.get("UNSLOTH_MLX_QSA_TRIM_KEEPS_BLOCKS", "1") != "0" and indexer is not None
                     and any(isinstance(module, indexer) for _, module in _fusion_modules(model, _modules))):
@@ -19655,7 +19769,7 @@ def exact_padded_row_decode(model, *, _modules = None):
     entered = False
     try:
         with _PADDED_ROW_LOCK:
-            language = sys.modules.get(_PADDED_ROW_LANGUAGE)
+            language = _loaded_module(_PADDED_ROW_LANGUAGE)
             layer = getattr(language, "Qwen3_5Attention", None)
             if (os.environ.get("UNSLOTH_MLX_PADDED_ROW_DECODE", "1") != "0" and layer is not None
                     and mx.metal.is_available()
@@ -19842,7 +19956,7 @@ def _conv_tail_class(base):
         contract[cache_type.__module__][cache_type.__name__ + ".advance"] = "f636f00bee827a1f"
     bindings = _resolved_bindings(contract, report = False)
     if (not bindings or namespace.get("mx") is not mx
-            or getattr(sys.modules.get(call.__module__), base.__name__, None) is not base
+            or getattr(_loaded_module(call.__module__), base.__name__, None) is not base
             or (shared and namespace["_update_conv_cache"].__globals__ is not namespace)):
         return None
     method = "__call__" if shared else "_convolve_projected"
@@ -20359,7 +20473,7 @@ def _warm_verify_moe(model, **scopes):
     if (os.environ.get("UNSLOTH_MLX_VERIFY_MOE", "1") == "0"
             or not getattr(model, "_unsloth_speculates", False)):
         return
-    language = sys.modules.get("mlx_vlm.models.qwen4_exp.language")
+    language = _loaded_module("mlx_vlm.models.qwen4_exp.language")
     target = getattr(language, "_QWEN4_BATCH_INVARIANT_FORWARD", None)
     if target is None:
         return
@@ -20451,7 +20565,7 @@ def _warm_verify_gdn(model):
     # Whether a layer class takes the L2 q/k norm.
     speculates = getattr(model, "_unsloth_speculates", False)
     # A family decoding on its verify forward launches the block only in speculative calls.
-    l2_of = {getattr(sys.modules.get(family.language), family.gdn_layer, None): family.gdn_l2
+    l2_of = {getattr(_loaded_module(family.language), family.gdn_layer, None): family.gdn_l2
              for family in SPECULATIVE_FAMILIES.values() if speculates or family.entry == "verify"}
     l2_of.pop(None, None)
     if (not l2_of or os.environ.get("UNSLOTH_MLX_FUSED_GDN_VERIFY") == "0" or not hasattr(model, "named_modules")
@@ -20480,14 +20594,14 @@ def _warm_verify_gdn(model):
     if speculates:
         for name, family in SPECULATIVE_FAMILIES.items():
             with _exact_forwards(model, (name,), None):
-                _settle_verify_gdn(model, getattr(sys.modules.get(family.language), family.target, None), shapes)
+                _settle_verify_gdn(model, getattr(_loaded_module(family.language), family.target, None), shapes)
 
 
 def _settle_verify_gdn(model, verifier, shapes):
-    caches = sys.modules.get("mlx_vlm.models.cache")
+    caches = _loaded_module("mlx_vlm.models.cache")
     served = {id(layer) for _, owner in model.named_modules() if vars(owner).get("_unsloth_verify_scopes")
               for _, layer in owner.named_modules()}
-    transactions, widths = sys.modules.get("mlx_vlm.speculative.cache_state"), range(2, _VERIFY_GDN_MAX_ROWS + 1)
+    transactions, widths = _loaded_module("mlx_vlm.speculative.cache_state"), range(2, _VERIFY_GDN_MAX_ROWS + 1)
     if caches is None or transactions is None or not hasattr(type(verifier), "_unsloth_verify_native"):
         return
     outer = getattr(_VERIFY_STATE, "serving", False), getattr(_VERIFY_STATE, "tapes", None)

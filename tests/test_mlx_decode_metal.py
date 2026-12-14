@@ -1186,7 +1186,7 @@ def test_qsa_scope_preserves_attention_and_restores(monkeypatch, refusal):
             for actual, out in zip(_qsa_run(attention), expected):
                 _equal(actual, out)
             assert calls == [30, 41, 1, 1, 1, 2] and all(decode._QSA_VERDICTS.values())
-            assert partitions == [20, 30, 1]
+            assert partitions == [30, 1]
             if refusal == "training":
                 attention.indexer.train()
             else:
