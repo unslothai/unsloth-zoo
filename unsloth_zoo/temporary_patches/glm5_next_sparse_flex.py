@@ -139,8 +139,7 @@ def _predicted_key_len(indexer, q_len, past_key_values):
 
 def _unchunked_fits(indexer, hidden_states, past_key_values, kv_len = None, free_memory = True):
     """Upstream's one-shot scoring fits a share of free GPU memory (UNSLOTH_SPARSE_INDEXER_UNCHUNKED_FRACTION,
-    default 0.25; 0 always chunks): it is faster than query chunks, which only save memory.
-    free_memory=False keeps only the small-call cutoff (decode / short chunks stay upstream)."""
+    default 0.25; 0 always chunks). free_memory=False keeps only the small-call cutoff."""
     if torch.compiler.is_compiling() or hidden_states.device.type != "cuda":
         return False
     try:
@@ -384,8 +383,7 @@ def unsloth_glm5_next_compressed_indexer_forward(self, hidden_states, q_resid, a
     if key_len // self.index_kpool <= self.index_topk // self.index_kpool:
         upstream = not skip
     else:
-        # 5.26+ upstream scores with a matmul that copies the keys per query row: the chunked einsum is faster
-        # and smaller whenever it fits too, so only small calls (decode, short chunks) stay upstream.
+        # 5.26+: chunking beats upstream's per-row key copy even when it fits, so skip the memory check.
         upstream = not chunked or _unchunked_fits(self, hidden_states, cache, kv_len = key_len, free_memory = False)
     if upstream:
         return _REFERENCE["indexer"](self, hidden_states, q_resid, attention_mask, cache, **kwargs)

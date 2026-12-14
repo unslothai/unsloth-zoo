@@ -689,8 +689,6 @@ def test_unchunked_upstream_when_scores_fit_free_memory(monkeypatch):
 
 
 def test_compressed_layout_chunks_even_when_scores_fit_free_memory(monkeypatch):
-    # 5.26+: upstream's one-shot matmul copies the keys per query row, so the chunked einsum is used whenever
-    # scoring runs (faster and smaller); only small calls (decode, short chunks) stay upstream.
     import types
 
     g = _patched()
