@@ -508,7 +508,9 @@ def get_chat_template_parts(tokenizer):
                     lead = next((t for t in specials if m.startswith(t)), None)
                     return not _instr.startswith(m) and not _opens_other(m) and \
                         (lead is None or not _instr.startswith(lead) or instruction_part.startswith(lead))
-                if asst_header and _before.startswith(asst_header) and _distinct(asst_header):
+                # Plain text ("Assistant:") cannot tell a real turn from typed text: keep a special-token anchor.
+                if asst_header and _before.startswith(asst_header) and _distinct(asst_header) and \
+                    any(t in asst_header for t in specials):
                     response_part = asst_header
                 else:
                     _k = max((k for k in range(1, len(response_part))
@@ -1343,8 +1345,10 @@ def train_on_responses_only(
             _text = _render(_reply, (_probe, _first, _last), False)
             _hist = _render(_reply, (_probe, _first, _last, _probe2), True)
             if _text.count(response_part) < 2 or not _hist: continue
-            _part_end = _text[_text.find(_first) + len(_first):]
-            _part_end = _part_end[:_part_end.find(response_part)]
+            # An inner part ends right before the last opener: after the previous part's content (or opener).
+            _part_end = _text[:_text.rfind(response_part)]
+            _part_end = _part_end[max(_part_end.rfind(x) + len(x) for x in (_probe, _first, _last, response_part, "rZ9")
+                                      if x in _part_end):]
             _hist = _hist[_hist.rfind(_last) + len(_last) : _hist.find(_probe2)]
             if _ins and _ins in _hist: _hist = _hist[:_hist.rfind(_ins)]
             _ends = [_text[_text.rfind(_last) + len(_last):], _hist]
