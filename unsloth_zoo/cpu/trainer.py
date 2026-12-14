@@ -1368,7 +1368,7 @@ def _kto_chunked_forward(trainer, original):
         if trainer.calculate_KL:
             with torch.no_grad():
                 kl = scores(target, model, batch["KL_completion_input_ids"], batch["KL_completion_attention_mask"],
-                            batch["KL_completion_labels"])
+                            batch["KL_completion_labels"], logps_only = True)
             if kl is None:
                 return original(model, batch)
             KL_logps = kl[0]
