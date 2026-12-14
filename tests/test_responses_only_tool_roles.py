@@ -150,6 +150,25 @@ def test_deepseek_r1_row_keeps_its_wrapper_under_a_v3_1_template(monkeypatch):
     assert _trained(DEEPSEEK, text, user, assistant, eos = eos) == f"CALL{eos}ANSWER{eos}"
 
 
+@pytest.mark.parametrize("response_part, expected", [
+    ("<｜Assistant｜>", "<think>why"), ("</think>", ""),
+])
+def test_truncated_post_tool_reasoning_stays_behind_an_inner_response_marker(response_part, expected):
+    transformers = pytest.importorskip("transformers")
+    try:
+        tokenizer = transformers.AutoTokenizer.from_pretrained("unsloth/DeepSeek-R1-0528")
+    except Exception as e:  # offline runner
+        pytest.skip(f"cannot load unsloth/DeepSeek-R1-0528: {e}")
+    text = ("<｜User｜>Q<｜Assistant｜>CALL<｜end▁of▁sentence｜><｜tool▁outputs▁begin｜><｜tool▁output▁begin｜>R"
+        "<｜tool▁output▁end｜><｜tool▁outputs▁end｜><think>why")
+    input_ids = tokenizer(text, add_special_tokens = False).input_ids
+    labels = train_on_responses_only(
+        None, tokenizer = tokenizer, return_function = True,
+        instruction_part = "<｜User｜>", response_part = response_part,
+    )({"input_ids": [input_ids]})["labels"][0]
+    assert tokenizer.decode([label for label in labels if label != -100]).replace("CALL<｜end▁of▁sentence｜>", "") == expected
+
+
 TOOLS = [{"type": "function", "function": {
     "name": "multiply", "description": "Multiply.",
     "parameters": {"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}},
