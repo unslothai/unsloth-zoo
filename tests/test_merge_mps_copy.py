@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A bf16 or fp16 base must not be copied to MPS with a non-blocking cast during the LoRA merge."""
-
 from __future__ import annotations
 
 from unittest import mock
