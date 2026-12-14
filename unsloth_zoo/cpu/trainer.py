@@ -2073,14 +2073,18 @@ def _patch_cpu_preference_reference(cls):
     if getattr(init, "_unsloth_cpu_reference", False):
         return
     code = getattr(inspect.unwrap(init), "__code__", None)
-    if code is None or "create_model_from_path" not in code.co_names:
+    # GRPO / RLOO before TRL 0.26 / 0.27 reload through architecture.from_pretrained.
+    if code is None or not {"create_model_from_path", "from_pretrained"} & set(code.co_names):
         return
 
     @functools.wraps(init)
     def wrapped(self, *args, **kwargs):
         init(self, *args, **kwargs)
         model = args[0] if args else kwargs.get("model")
-        explicit = args[1] if len(args) > 1 else kwargs.get("ref_model")
+        # GRPO / RLOO take reward_funcs second and have no ref_model parameter.
+        explicit = kwargs.get("ref_model")
+        if len(args) > 1 and code.co_varnames[2:3] == ("ref_model",):
+            explicit = args[1]
         ref = getattr(self, "ref_model", None)
         if (
             explicit is not None
@@ -2162,7 +2166,7 @@ def install_cpu_training_defaults():
     _patch_sft_compute_loss(sft_trainer.SFTTrainer)
     from .ops import patch_trl_fused_lm_head
     patch_trl_fused_lm_head()
-    for name in ("DPOTrainer", "KTOTrainer"):
+    for name in ("DPOTrainer", "KTOTrainer", "GRPOTrainer", "RLOOTrainer"):
         try:
             cls = getattr(trl, name, None)
         except Exception:  # Optional trainer dependencies may be absent.
