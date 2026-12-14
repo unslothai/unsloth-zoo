@@ -126,6 +126,16 @@ def test_explicit_response_marker_keeps_reasoning_after_a_tool_result_masked(las
     ) == expected
 
 
+@pytest.mark.parametrize("last_response_only", [False, True])
+def test_deepseek_v3_results_after_an_unclosed_call_are_masked(monkeypatch, last_response_only):
+    monkeypatch.setattr(_Tokenizer, "chat_template", "<｜tool▁outputs▁end｜>", raising = False)
+    user, assistant, eos = DEEPSEEK[:3]
+    text = (f"{user}Q{assistant}CALL<｜tool▁outputs▁begin｜><｜tool▁output▁begin｜>R<｜tool▁output▁end｜>"
+        f"<｜tool▁outputs▁end｜>ANSWER{eos}{user}Q2")
+    expected = f"ANSWER{eos}" if last_response_only else f"CALLANSWER{eos}"
+    assert _trained(DEEPSEEK, text, user, assistant, eos = eos, last_response_only = last_response_only) == expected
+
+
 TOOLS = [{"type": "function", "function": {
     "name": "multiply", "description": "Multiply.",
     "parameters": {"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}},

@@ -1052,7 +1052,9 @@ def train_on_responses_only(
     if sample_start:  boundary_first.add(sample_start[0])
     token_ids = {getattr(t, "content", None): i for i, t in added_tokens.items()}
     # GLM-4.x opens a tool result with its own role token, which ends the assistant span like <|user|>.
-    role_stop_ids = {token_ids[t] for t in ("<|observation|>",) if t in token_ids} - boundary_first
+    # DeepSeek-V3's official template renders the results straight after an unclosed tool call.
+    role_stop_ids = {token_ids[t] for t in ("<|observation|>", "<｜tool▁outputs▁begin｜>", "<｜tool▁output▁begin｜>")
+        if t in token_ids} - boundary_first
     boundary_first |= role_stop_ids
     inner_stop_ids = tuple(boundary_first | {Q_first})
 
