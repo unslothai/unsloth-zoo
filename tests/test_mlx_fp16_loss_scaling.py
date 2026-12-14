@@ -177,6 +177,8 @@ def test_snapshot_restore_reads_a_resumed_per_row_packed_moment(cpu, gate_on):
 
 
 class _MixedPrecisionLM(nn.Module):
+    """float16 embedding, packed uint8 linears and many fp32 norms, like an MXFP4 model after training's norm cast."""
+
     def __init__(self):
         super().__init__()
         self.embed = mx.zeros((256, 64), dtype=mx.float16)
