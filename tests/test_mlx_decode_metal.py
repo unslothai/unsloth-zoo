@@ -1804,8 +1804,8 @@ def test_engram_reads_read_cold_rows_pages_in_and_gather_stock_bytes(tmp_path, m
         np.testing.assert_array_equal(raw(again[name]), raw(expected[name])[:, :1])
 
 
-def _qwen4_hc(combine = True, streams = 4, lowrank = 32, dtype = mx.bfloat16):
-    config = SimpleNamespace(hidden_size = 1280, hc_count = streams, hc_lowrank = lowrank, rms_norm_eps = 1e-6)
+def _qwen4_hc(combine = True, streams = 4, lowrank = 32, dtype = mx.bfloat16, hidden_size = 1280):
+    config = SimpleNamespace(hidden_size = hidden_size, hc_count = streams, hc_lowrank = lowrank, rms_norm_eps = 1e-6)
     module = qwen4.Qwen4ExpGatedResidual(config, use_combine = combine)
     module.update(nn.utils.tree_map(lambda p: mx.random.normal(p.shape) * mx.exp(mx.random.normal(p.shape)) * 0.2,
                                     module.parameters()))
@@ -1828,7 +1828,7 @@ def test_qwen4_prefill_kernels_match_mlx_vlm_bitwise(dtype, combine, monkeypatch
     expected = [hc(x) for x in chunks]
     calls = {name: [] for name in ("_qwen4_hc_norm", "_qwen4_hc_mix")}
     for name, log in calls.items():
-        monkeypatch.setattr(decode, name, lambda *a, f = getattr(decode, name), log = log: log.append(1) or f(*a))
+        monkeypatch.setattr(decode, name, lambda *a, f = getattr(decode, name), log = log, **kw: log.append(1) or f(*a, **kw))
     monkeypatch.setattr(decode, "_QWEN4_PREFILL_VERDICTS", {})
     with pytest.raises(RuntimeError, match = "cancel"), decode.fused_qwen4_prefill(hc):
         with decode.fused_qwen4_prefill(hc):
@@ -1839,6 +1839,75 @@ def test_qwen4_prefill_kernels_match_mlx_vlm_bitwise(dtype, combine, monkeypatch
     assert [len(log) for log in calls.values()] == [3, 3]   # a first-use comparison and two served calls
     assert list(decode._QWEN4_PREFILL_VERDICTS.values()) == [True]
     assert type(hc) is qwen4.Qwen4ExpGatedResidual
+
+
+@_needs_qwen4
+@pytest.mark.parametrize("dtype, bits, group_size, combine, hidden_size, streams", [
+    (mx.bfloat16, 8, 64, True, 1280, 4), (mx.float16, 8, 64, False, 1280, 4),
+    (mx.bfloat16, 2, 32, True, 384, 4), (mx.bfloat16, 3, 64, True, 768, 4),
+    (mx.bfloat16, 4, 128, True, 1152, 4), (mx.float16, 5, 64, True, 1088, 6),
+    (mx.bfloat16, 6, 32, True, 1088, 4), (mx.bfloat16, 4, 64, True, 2176, 8),
+    (mx.float16, 5, 128, True, 1280, 8),
+])
+def test_qwen4_hc_prefill_quantized_matches_mlx_vlm_bitwise(dtype, bits, group_size, combine, hidden_size, streams, monkeypatch):
+    mx.random.seed(5)
+    hc = _qwen4_hc(combine, streams = streams, lowrank = 256, dtype = dtype, hidden_size = hidden_size)
+    nn.quantize(hc, group_size = group_size, bits = bits)
+    hc.eval()
+    chunks = [
+        (mx.random.normal((1, n, streams * hidden_size)) * mx.exp(mx.random.normal((1, n, 1)))).astype(dtype)
+        for n in (96, 97, 40)
+    ]
+    expected = [hc(x) for x in chunks]
+    calls = []
+    orig = decode._qwen4_hc_norm_inject
+    monkeypatch.setattr(decode, "_qwen4_hc_norm_inject", lambda *a, **kw: calls.append(1) or orig(*a, **kw))
+    monkeypatch.setattr(decode, "_QWEN4_PREFILL_VERDICTS", {})
+    with decode.fused_qwen4_prefill(hc):
+        for x, reference in zip(chunks, expected):
+            _assert_same(hc(x), reference)
+    assert len(calls) == (3 if combine else 0)
+    assert all(decode._QWEN4_PREFILL_VERDICTS.values()) and decode._QWEN4_PREFILL_VERDICTS
+
+
+@_needs_qwen4
+@pytest.mark.parametrize("dtype, rows", [(mx.bfloat16, 260), (mx.float16, 70)])
+def test_qwen4_hc_prefill_pending_write_matches_mlx_vlm_bitwise(dtype, rows, monkeypatch):
+    hc = _qwen4_hc(True, streams = 4, lowrank = 320, dtype = dtype)
+    nn.quantize(hc, group_size = 64, bits = 8)
+    hc.eval()
+    x = mx.random.normal((1, rows, 4 * 1280), key = mx.random.key(21)).astype(dtype)
+    branch = mx.random.normal((1, rows, 1280), key = mx.random.key(22)).astype(dtype)
+    gate = mx.random.normal((1, rows, 4), key = mx.random.key(23)).astype(dtype)
+    written_ref = x + (branch[..., None, :] * gate[..., None]).reshape(*x.shape)
+    _assert_same(decode._qwen4_hc_write(x, branch, gate), written_ref)
+    expected = hc(written_ref)
+    calls = []
+    orig = decode._qwen4_hc_norm_inject
+    monkeypatch.setattr(decode, "_qwen4_hc_norm_inject", lambda *a, **kw: calls.append(len(a) > 6 and a[6] is not None) or orig(*a, **kw))
+    monkeypatch.setattr(decode, "_QWEN4_PREFILL_VERDICTS", {})
+    with decode.fused_qwen4_prefill(hc):
+        for _ in range(2):
+            _assert_same(hc._unsloth_hc_pending(x, branch, gate), expected)
+    assert calls == [True, True] and all(decode._QWEN4_PREFILL_VERDICTS.values())
+
+
+@_needs_qwen4
+def test_qwen4_hc_prefill_admits_scope_wrapped_projections(monkeypatch):
+    hc = _qwen4_hc(True, streams = 4, lowrank = 320, dtype = mx.bfloat16)
+    nn.quantize(hc, group_size = 64, bits = 8)
+    hc.eval()
+    x = mx.random.normal((1, 40, 4 * 1280), key = mx.random.key(9)).astype(mx.bfloat16)
+    expected = hc(x)
+    calls = []
+    orig = decode._qwen4_hc_norm_inject
+    monkeypatch.setattr(decode, "_qwen4_hc_norm_inject", lambda *a: calls.append(1) or orig(*a))
+    monkeypatch.setattr(decode, "_QWEN4_PREFILL_VERDICTS", {})
+    with decode.dense_prefill_linear(hc), decode.fused_qwen4_prefill(hc):
+        for _ in range(2):
+            _assert_same(hc(x), expected)
+    assert len(calls) == 2
+    assert list(decode._QWEN4_PREFILL_VERDICTS.values()) == [True]
 
 
 @_needs_qwen4

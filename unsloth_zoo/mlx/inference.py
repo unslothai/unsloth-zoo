@@ -1905,12 +1905,16 @@ _GDN_NORM_PREFILL_SPECS = (
      {"mlx_lm.models.qwen3_next": {"Qwen3NextRMSNormGated": None, "Qwen3NextRMSNormGated.__call__": "8a4b8ac466a982df",
                                    "precise_swiglu": "3738cb319d8169f1"}}),
 )
+_QWEN4_LAYER_PREFILL_CONTRACT = {
+    "mlx_vlm.models.qwen4_exp.language": {"Qwen4ExpDecoderLayer.__call__": "d723f8e559fc7d10"},
+}
 _QWEN4_PREFILL_CACHED = {"_qwen4_rms_norm": "4474fbab75e313c3", "_qwen4_hyper_pointwise": "5a6f9a76f981f7c0"}
 _QWEN4_PREFILL_LOCK = RLock()
 _QWEN4_PREFILL_VERDICTS = {}
 _QWEN4_PREFILL_BINDINGS = [None]
 _GDN_PREFILL_BINDINGS = {}
 _GDN_NORM_PREFILL_BINDINGS = {}
+_QWEN4_LAYER_PREFILL_BINDINGS = [None]
 _GDN_PREFILL_MAX_DIM = 4096
 # Below this many token rows MLX picks other reduction kernels; decode and verify widths stay native.
 _QWEN4_PREFILL_MIN_ROWS = 32
@@ -1956,21 +1960,30 @@ def _qwen4_kernels():
         return None
     pragma = "#pragma clang fp contract(off) reassociate(off)\n"
     try:
-        # MLX's simple row reduction: thread i sums 4i..4i+3 from +0, then simd_sum of threads and partials.
+        # MLX's simple row reduction: TG threads sum 4 elements per pass from +0, then simd_sum of threads and partials.
         norm = mx.fast.metal_kernel(
             name = "unsloth_qwen4_hc_norm", input_names = ["x", "w", "inv_n", "eps"], output_names = ["out"],
             compile_options = _QWEN4_SAFE_MATH, source = pragma + """
+            constexpr uint PASSES = (G + TG * 4u - 1u) / (TG * 4u);
             const uint row = threadgroup_position_in_grid.x;
             const uint t = thread_position_in_threadgroup.x;
             const uint lane = thread_index_in_simdgroup;
             const uint sg = simdgroup_index_in_threadgroup;
-            const uint weights = (row % STREAMS) * G + t * 4;
+            const uint w_stream = (row % STREAMS) * G;
             threadgroup float partial[32];
-            float y[4];
+            float y[PASSES * 4u];
             float total = 0.0f;
-            for (uint i = 0; i < 4; ++i) {
-                y[i] = float(x[size_t(row) * G + t * 4 + i]);
-                total = y[i] * y[i] + total;
+            for (uint p = 0; p < PASSES; ++p) {
+                const uint base = (p * TG + t) * 4u;
+                for (uint i = 0; i < 4u; ++i) {
+                    const uint k = base + i;
+                    if (k < G) {
+                        y[p * 4u + i] = float(x[size_t(row) * G + k]);
+                        total = y[p * 4u + i] * y[p * 4u + i] + total;
+                    } else {
+                        y[p * 4u + i] = 0.0f;
+                    }
+                }
             }
             total = simd_sum(total);
             if (sg == 0) partial[lane] = 0.0f;
@@ -1979,27 +1992,57 @@ def _qwen4_kernels():
             threadgroup_barrier(mem_flags::mem_threadgroup);
             total = simd_sum(partial[lane]);
             const float r = metal::precise::rsqrt(total * inv_n + eps);
-            for (uint i = 0; i < 4; ++i) {
-                const float gain = 1.0f + float(w[weights + i]);
-                out[size_t(row) * G + t * 4 + i] = T((y[i] * r) * gain);
+            for (uint p = 0; p < PASSES; ++p) {
+                const uint base = (p * TG + t) * 4u;
+                for (uint i = 0; i < 4u; ++i) {
+                    const uint k = base + i;
+                    if (k < G) {
+                        const float gain = 1.0f + float(w[w_stream + k]);
+                        out[size_t(row) * G + k] = T((y[p * 4u + i] * r) * gain);
+                    }
+                }
             }
             """)
         # Native small column reduction: each stream from +0 in stream order, times 1/n rounded to T.
-        mix = mx.fast.metal_kernel(
-            name = "unsloth_qwen4_hc_mix", input_names = ["up", "normed", "sigmoid", "inv_n"],
-            output_names = ["out"], compile_options = _QWEN4_SAFE_MATH, source = pragma + """
-            const uint i = thread_position_in_grid.x;
-            const size_t base = size_t(i / G) * STREAMS * G + i % G;
-            T total = T(0);
-            for (uint h = 0; h < STREAMS; ++h) {
-                const T gate = sigmoid[as_type<ushort>(up[base + h * G])];
-                const T product = gate * normed[base + h * G];
-                const T partial = product + T(0);
-                total = h == 0 ? partial : T(partial + total);
-            }
-            out[i] = total * inv_n;
-            """)
-        return norm, mix
+        unary = nax._mlx_kernel_header("unary_ops.h")
+        if unary:
+            mix = mx.fast.metal_kernel(
+                name = "unsloth_qwen4_hc_mix", input_names = ["up", "normed", "inv_n"],
+                output_names = ["out"], header = unary, source = pragma + """
+                const uint tid = thread_position_in_grid.x;
+                const uint g4 = tid % (G / 4);
+                const size_t base = size_t(tid / (G / 4)) * STREAMS * G + g4 * 4;
+                vec<T, 4> total = vec<T, 4>(T(0));
+                for (uint h = 0; h < STREAMS; ++h) {
+                    const vec<T, 4> uv = *(const device vec<T, 4>*)(up + base + h * G);
+                    const vec<T, 4> nv = *(const device vec<T, 4>*)(normed + base + h * G);
+                    for (uint k = 0; k < 4; ++k) {
+                        const T gate = Sigmoid()(uv[k]);
+                        const T product = gate * nv[k];
+                        const T partial = (as_type<ushort>(product) == 0x8000u) ? T(0) : product;
+                        total[k] = h == 0 ? partial : T(partial + total[k]);
+                    }
+                }
+                vec<T, 4> res;
+                for (uint k = 0; k < 4; ++k) res[k] = total[k] * inv_n;
+                *(device vec<T, 4>*)(out + size_t(tid) * 4) = res;
+                """, ensure_row_contiguous = True)
+        else:
+            mix = mx.fast.metal_kernel(
+                name = "unsloth_qwen4_hc_mix", input_names = ["up", "normed", "sigmoid", "inv_n"],
+                output_names = ["out"], compile_options = _QWEN4_SAFE_MATH, source = pragma + """
+                const uint i = thread_position_in_grid.x;
+                const size_t base = size_t(i / G) * STREAMS * G + i % G;
+                T total = T(0);
+                for (uint h = 0; h < STREAMS; ++h) {
+                    const T gate = sigmoid[as_type<ushort>(up[base + h * G])];
+                    const T product = gate * normed[base + h * G];
+                    const T partial = product + T(0);
+                    total = h == 0 ? partial : T(partial + total);
+                }
+                out[i] = total * inv_n;
+                """)
+        return norm, mix, bool(unary)
     except (AttributeError, TypeError, RuntimeError):
         return None
 
@@ -2010,19 +2053,338 @@ def _qwen4_rows(x):
 
 def _qwen4_hc_norm(x, weight, group, eps):
     streams = weight.size // group
+    tg = _gdn_row_tg(group, False)
     return _qwen4_kernels()[0](
         inputs = [x, weight, _qwen4_scalar(1.0 / group, mx.float32), _qwen4_scalar(eps, mx.float32)],
-        template = [("T", x.dtype), ("G", group), ("STREAMS", streams)],
-        grid = (x.size // 4, 1, 1), threadgroup = (group // 4, 1, 1),
+        template = [("T", x.dtype), ("G", group), ("STREAMS", streams), ("TG", tg)],
+        grid = ((x.size // group) * tg, 1, 1), threadgroup = (tg, 1, 1),
         output_shapes = [x.shape], output_dtypes = [x.dtype])[0]
 
 
 def _qwen4_hc_mix(up, normed, streams, group):
-    return _qwen4_kernels()[1](
+    _, mix, vec_sig = _qwen4_kernels()
+    if vec_sig:
+        return mix(
+            inputs = [up, normed, _qwen4_scalar(1.0 / streams, up.dtype)],
+            template = [("T", up.dtype), ("STREAMS", streams), ("G", group)],
+            grid = (up.size // (streams * 4), 1, 1), threadgroup = (256, 1, 1),
+            output_shapes = [(*up.shape[:-1], group)], output_dtypes = [up.dtype])[0]
+    return mix(
         inputs = [up, normed, _qwen4_table(mx.sigmoid, up.dtype), _qwen4_scalar(1.0 / streams, up.dtype)],
         template = [("T", up.dtype), ("STREAMS", streams), ("G", group)],
         grid = (up.size // streams, 1, 1), threadgroup = (256, 1, 1),
         output_shapes = [(*up.shape[:-1], group)], output_dtypes = [up.dtype])[0]
+
+
+_QWEN4_HC_QDOT_HEADER = r"""
+template <int BITS>
+inline constexpr int q4_qmv_pf() { return (BITS == 3 || BITS == 5) ? 8 : (BITS == 6 ? 4 : 32 / BITS); }
+
+template <int BITS>
+inline constexpr int q4_qmv_bpp() { return ((BITS & (BITS - 1)) == 0) ? 4 : (BITS == 5 ? 5 : 3); }
+
+template <typename T, int VPT, int BITS>
+inline float q4_load_vec_tg(const threadgroup T* x, thread float* xt) {
+    float sum = 0.0f;
+    if constexpr (BITS == 2) {
+        for (int i = 0; i < VPT; i += 4) {
+            sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);
+            xt[i] = x[i]; xt[i + 1] = x[i + 1] / 4.0f; xt[i + 2] = x[i + 2] / 16.0f; xt[i + 3] = x[i + 3] / 64.0f;
+        }
+    } else if constexpr (BITS == 3) {
+        for (int i = 0; i < VPT; i += 8) {
+            sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3])
+                 + float(x[i + 4]) + float(x[i + 5]) + float(x[i + 6]) + float(x[i + 7]);
+            xt[i] = x[i]; xt[i + 1] = x[i + 1] / 8.0f; xt[i + 2] = x[i + 2] / 64.0f; xt[i + 3] = x[i + 3] / 2.0f;
+            xt[i + 4] = x[i + 4] / 16.0f; xt[i + 5] = x[i + 5] / 128.0f; xt[i + 6] = x[i + 6] / 4.0f; xt[i + 7] = x[i + 7] / 32.0f;
+        }
+    } else if constexpr (BITS == 4) {
+        for (int i = 0; i < VPT; i += 4) {
+            sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);
+            xt[i] = x[i]; xt[i + 1] = x[i + 1] / 16.0f; xt[i + 2] = x[i + 2] / 256.0f; xt[i + 3] = x[i + 3] / 4096.0f;
+        }
+    } else if constexpr (BITS == 5) {
+        for (int i = 0; i < VPT; i += 8) {
+            sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3])
+                 + float(x[i + 4]) + float(x[i + 5]) + float(x[i + 6]) + float(x[i + 7]);
+            xt[i] = x[i]; xt[i + 1] = x[i + 1] / 32.0f; xt[i + 2] = x[i + 2] / 4.0f; xt[i + 3] = x[i + 3] / 128.0f;
+            xt[i + 4] = x[i + 4] / 16.0f; xt[i + 5] = x[i + 5] / 2.0f; xt[i + 6] = x[i + 6] / 64.0f; xt[i + 7] = x[i + 7] / 8.0f;
+        }
+    } else if constexpr (BITS == 6) {
+        for (int i = 0; i < VPT; i += 4) {
+            sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);
+            xt[i] = x[i]; xt[i + 1] = x[i + 1] / 64.0f; xt[i + 2] = x[i + 2] / 16.0f; xt[i + 3] = x[i + 3] / 4.0f;
+        }
+    } else {
+        for (int i = 0; i < VPT; ++i) { sum += float(x[i]); xt[i] = x[i]; }
+    }
+    return sum;
+}
+
+template <int VPT, int BITS>
+inline float q4_qdot(const device uint8_t* w, const thread float* xt, float scale, float bias, float sum) {
+    float accum = 0.0f;
+    if constexpr (BITS == 2) {
+        for (int i = 0; i < VPT / 4; ++i) {
+            accum += (xt[4 * i] * (w[i] & 0x03u) + xt[4 * i + 1] * (w[i] & 0x0cu)
+                    + xt[4 * i + 2] * (w[i] & 0x30u) + xt[4 * i + 3] * (w[i] & 0xc0u));
+        }
+    } else if constexpr (BITS == 3) {
+        for (int i = 0; i < VPT / 8; ++i) {
+            const thread float* x = xt + 8 * i;
+            const device uint8_t* p = w + 3 * i;
+            accum += (p[0] & 0x07u) * x[0]; accum += (p[0] & 0x38u) * x[1];
+            accum += (p[0] & 0xc0u) * x[2]; accum += (p[1] & 0x01u) * (x[2] * 256.0f);
+            accum += (p[1] & 0x0eu) * x[3]; accum += (p[1] & 0x70u) * x[4];
+            accum += (p[1] & 0x80u) * x[5]; accum += (p[2] & 0x03u) * (x[5] * 256.0f);
+            accum += (p[2] & 0x1cu) * x[6]; accum += (p[2] & 0xe0u) * x[7];
+        }
+    } else if constexpr (BITS == 4) {
+        const device uint16_t* ws = (const device uint16_t*)w;
+        for (int i = 0; i < VPT / 4; ++i) {
+            accum += (xt[4 * i] * (ws[i] & 0x000fu) + xt[4 * i + 1] * (ws[i] & 0x00f0u)
+                    + xt[4 * i + 2] * (ws[i] & 0x0f00u) + xt[4 * i + 3] * (ws[i] & 0xf000u));
+        }
+    } else if constexpr (BITS == 5) {
+        for (int i = 0; i < VPT / 8; ++i) {
+            const thread float* x = xt + 8 * i;
+            const device uint8_t* p = w + 5 * i;
+            accum += (p[0] & 0x1fu) * x[0]; accum += (p[0] & 0xe0u) * x[1];
+            accum += (p[1] & 0x03u) * (x[1] * 256.0f); accum += (p[1] & 0x7cu) * x[2];
+            accum += (p[1] & 0x80u) * x[3]; accum += (p[2] & 0x0fu) * (x[3] * 256.0f);
+            accum += (p[2] & 0xf0u) * x[4]; accum += (p[3] & 0x01u) * (x[4] * 256.0f);
+            accum += (p[3] & 0x3eu) * x[5]; accum += (p[3] & 0xc0u) * x[6];
+            accum += (p[4] & 0x07u) * (x[6] * 256.0f); accum += (p[4] & 0xf8u) * x[7];
+        }
+    } else if constexpr (BITS == 6) {
+        for (int i = 0; i < VPT / 4; ++i) {
+            const thread float* x = xt + 4 * i;
+            const device uint8_t* p = w + 3 * i;
+            accum += (p[0] & 0x3fu) * x[0]; accum += (p[0] & 0xc0u) * x[1];
+            accum += (p[1] & 0x0fu) * (x[1] * 256.0f); accum += (p[1] & 0xf0u) * x[2];
+            accum += (p[2] & 0x03u) * (x[2] * 256.0f); accum += (p[2] & 0xfcu) * x[3];
+        }
+    } else {
+        for (int i = 0; i < VPT; ++i) accum += xt[i] * w[i];
+    }
+    return scale * accum + sum * bias;
+}
+
+#pragma clang fp contract(off) reassociate(off)
+inline float q4_sq_accum(float total, float v) { return v * v + total; }
+inline float q4_rsqrt_exact(float total, float inv_n, float eps) { return metal::precise::rsqrt(total * inv_n + eps); }
+template <typename T>
+inline T q4_norm_elem(float y, float r, T w) { return T((y * r) * (1.0f + float(w))); }
+template <typename T>
+inline T q4_mul(T a, T b) { return a * b; }
+template <typename T>
+inline T q4_add(T a, T b) { return a + b; }
+#pragma clang fp contract(on)
+"""
+
+
+@functools.cache
+def _qwen4_hc_norm_inject_kernels():
+    if not mx.metal.is_available():
+        return None
+    # One 128-thread threadgroup per token row streams through HC streams in 4 KB TGEM `xs[G]`,
+    # matching `_qwen4_hc_norm` (chunked 128-element partial sums) and MLX `qmv_impl` bit-for-bit.
+    base_src = """
+    constexpr uint MLX_SG = (G <= 512u) ? 1u : ((G <= 1024u) ? 4u : ((G + 127u) / 128u));
+    constexpr uint PASSES = (G + MLX_SG * 128u - 1u) / (MLX_SG * 128u);
+    constexpr uint CHUNKS = (MLX_SG + 3u) / 4u;
+    constexpr bool FULL_G = (G == PASSES * MLX_SG * 128u);
+    constexpr uint WIDTH = STREAMS * G;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    threadgroup float partial[32];
+    @TGEM_DECL@
+    for (uint s = 0; s < STREAMS; ++s) {
+        float yv[CHUNKS * PASSES][4];
+        const size_t xbase = size_t(row) * WIDTH + size_t(s) * G;
+        @LOAD_RES@
+        for (uint c = 0; c < CHUNKS; ++c) {
+            const uint chunk = sg + c * 4u;
+            if (chunk < MLX_SG) {
+                float total = 0.0f;
+                for (uint p = 0; p < PASSES; ++p) {
+                    const uint base_k = (p * MLX_SG + chunk) * 128u + lane * 4u;
+                    const uint slot = c * PASSES + p;
+                    for (uint i = 0; i < 4u; ++i) {
+                        if (FULL_G || base_k + i < G) {
+                            @LOAD_ELEM@
+                            total = q4_sq_accum(total, yv[slot][i]);
+                        } else {
+                            yv[slot][i] = 0.0f;
+                        }
+                    }
+                }
+                total = simd_sum(total);
+                if (lane == 0) partial[chunk] = total;
+            }
+        }
+        if (sg == 0 && lane >= MLX_SG) partial[lane] = 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float sum_sq = simd_sum(partial[lane]);
+        const float r = q4_rsqrt_exact(sum_sq, inv_n, eps);
+        const size_t wbase = size_t(s) * G;
+        for (uint c = 0; c < CHUNKS; ++c) {
+            const uint chunk = sg + c * 4u;
+            if (chunk < MLX_SG) {
+                for (uint p = 0; p < PASSES; ++p) {
+                    const uint base_k = (p * MLX_SG + chunk) * 128u + lane * 4u;
+                    const uint slot = c * PASSES + p;
+                    for (uint i = 0; i < 4u; ++i) {
+                        if (FULL_G || base_k + i < G) {
+                            const T o = q4_norm_elem<T>(yv[slot][i], r, w[wbase + base_k + i]);
+                            xn[xbase + base_k + i] = o;
+                            xs[base_k + i] = o;
+                        }
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg < STREAMS) {
+            float xt[VPT];
+            const int stream_off = int(s) * int(G);
+            const int lane_off = ((int(lane) - (stream_off / VPT)) & 31) * VPT;
+            const int start_k = stream_off + lane_off;
+            int w_off = (start_k / PF) * BPP;
+            int g_off = start_k / GS;
+            for (int local_k = lane_off; local_k < int(G); local_k += BLK) {
+                const float sum = q4_load_vec_tg<T, VPT, BITS_I>(xs + local_k, xt);
+                for (uint oi = 0; oi < OUT_ITERS; ++oi) {
+                    const uint out_s = sg + oi * 4u;
+                    if (out_s < STREAMS) {
+                        const device uint8_t* ws = (const device uint8_t*)iw + int(out_s) * ROW_BYTES + w_off;
+                        const int gi = int(out_s) * GROUPS + g_off;
+                        inj_res[oi] += q4_qdot<VPT, BITS_I>(ws, xt, float(isc[gi]), float(ibs[gi]), sum);
+                    }
+                }
+                w_off += (BLK / PF) * BPP;
+                g_off += BLK / GS;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint oi = 0; oi < OUT_ITERS; ++oi) {
+        const uint out_s = sg + oi * 4u;
+        const float v = simd_sum(inj_res[oi]);
+        if (lane == 0 && out_s < STREAMS) {
+            const T q = static_cast<T>(v) / T(STREAMS);
+            const T gate = sigmoid_tbl[as_type<ushort>(q)];
+            inj_out[size_t(row) * STREAMS + out_s] = T(2) * gate;
+        }
+    }
+    """
+    tgem_combine = """threadgroup T xs[G];
+    constexpr uint OUT_ITERS = (STREAMS + 3u) / 4u;
+    float inj_res[OUT_ITERS];
+    for (uint oi = 0; oi < OUT_ITERS; ++oi) inj_res[oi] = 0.0f;
+    constexpr int PF = q4_qmv_pf<BITS_I>();
+    constexpr int BPP = q4_qmv_bpp<BITS_I>();
+    constexpr int PPT = (STREAMS % 8 == 0 && (int(WIDTH) % 512 == 0) && BITS_I != 2) ? 2 : 1;
+    constexpr int VPT = PF * PPT;
+    constexpr int BLK = VPT * 32;
+    constexpr int ROW_BYTES = int(WIDTH) * BPP / PF;
+    constexpr int GROUPS = int(WIDTH) / GS;"""
+    write_res_hdr = "const T gs = gate[size_t(row) * STREAMS + s];\n        const size_t bbase = size_t(row) * G;"
+    write_res_elem = ("const T xv = q4_add(x[xbase + base_k + i], q4_mul(branch[bbase + base_k + i], gs));\n"
+                      "                            y_out[xbase + base_k + i] = xv;\n"
+                      "                            yv[slot][i] = float(xv);")
+    plain_elem = "yv[slot][i] = float(x[xbase + base_k + i]);"
+    try:
+        kernels = {}
+        for write_res in (False, True):
+            src = (base_src
+                   .replace("@TGEM_DECL@", tgem_combine)
+                   .replace("@LOAD_RES@", write_res_hdr if write_res else "")
+                   .replace("@LOAD_ELEM@", write_res_elem if write_res else plain_elem))
+            in_names = ["x"] + (["branch", "gate"] if write_res else []) + ["inv_n", "eps", "w", "iw", "isc", "ibs", "sigmoid_tbl"]
+            out_names = (["y_out"] if write_res else []) + ["xn", "inj_out"]
+            kernels[write_res] = mx.fast.metal_kernel(
+                name = f"unsloth_qwen4_hc_norm_inject_r{int(write_res)}",
+                input_names = in_names, output_names = out_names,
+                header = _QWEN4_HC_QDOT_HEADER, source = src,
+            )
+        return kernels
+    except (AttributeError, TypeError, RuntimeError):
+        return None
+
+
+@functools.cache
+def _qwen4_hc_write_kernel():
+    if not mx.metal.is_available():
+        return None
+    try:
+        return mx.fast.metal_kernel(
+            name = "unsloth_qwen4_hc_write",
+            input_names = ["x", "branch", "gate"], output_names = ["out"],
+            header = _QWEN4_HC_QDOT_HEADER,
+            source = """
+            const uint tid = thread_position_in_grid.x;
+            const uint g4 = tid % (G / 4);
+            const uint row = tid / (G / 4);
+            const size_t bbase = size_t(row) * G + g4 * 4;
+            const vec<T, 4> bv = *(const device vec<T, 4>*)(branch + bbase);
+            for (uint s = 0; s < STREAMS; ++s) {
+                const T gs = gate[size_t(row) * STREAMS + s];
+                const size_t xbase = (size_t(row) * STREAMS + s) * G + g4 * 4;
+                const vec<T, 4> xv = *(const device vec<T, 4>*)(x + xbase);
+                vec<T, 4> ov;
+                for (uint i = 0; i < 4; ++i) ov[i] = q4_add(xv[i], q4_mul(bv[i], gs));
+                *(device vec<T, 4>*)(out + xbase) = ov;
+            }
+            """,
+            ensure_row_contiguous = True,
+        )
+    except (AttributeError, TypeError, RuntimeError):
+        return None
+
+
+def _qwen4_hc_write(x, branch, gate):
+    kernel = _qwen4_hc_write_kernel()
+    if (kernel is None or x.ndim != 3 or branch.ndim != 3 or gate.ndim != 3
+            or x.dtype not in _HALF or branch.dtype != x.dtype or gate.dtype != x.dtype):
+        return x + (branch[..., None, :] * gate[..., None]).reshape(*x.shape)
+    group, streams = branch.shape[-1], gate.shape[-1]
+    if group % 4 or x.shape[:-1] != branch.shape[:-1] or gate.shape[:-1] != branch.shape[:-1] or x.shape[-1] != group * streams:
+        return x + (branch[..., None, :] * gate[..., None]).reshape(*x.shape)
+    rows = _qwen4_rows(x)
+    return kernel(
+        inputs = [x.reshape(rows, streams * group), branch.reshape(rows, group), gate.reshape(rows, streams)],
+        template = [("T", x.dtype), ("G", group), ("STREAMS", streams)],
+        grid = (rows * (group // 4), 1, 1), threadgroup = (256, 1, 1),
+        output_shapes = [x.shape], output_dtypes = [x.dtype],
+    )[0]
+
+
+def _qwen4_hc_quant_ok(linear, dtype):
+    call = type(linear).__call__
+    return (isinstance(linear, nn.QuantizedLinear)
+            and (call is nn.QuantizedLinear.__call__ or call in _ONE_ROW_STOCK_CALLS)
+            and linear.mode == "affine" and linear.group_size in (32, 64, 128) and linear.bits in (2, 3, 4, 5, 6, 8)
+            and "bias" not in linear and linear.scales.dtype == dtype and linear.biases.dtype == dtype)
+
+
+def _qwen4_hc_norm_inject(x, weight, group, streams, eps, inject, pending = None):
+    rows, width, dtype = _qwen4_rows(x), group * streams, x.dtype
+    write_res = pending is not None
+    inputs = [x.reshape(rows, width)]
+    if write_res:
+        inputs += [pending[0].reshape(rows, group), pending[1].reshape(rows, streams)]
+    inputs += [_qwen4_scalar(1.0 / group, mx.float32), _qwen4_scalar(eps, mx.float32), weight,
+               inject.weight, inject.scales, inject.biases, _qwen4_table(mx.sigmoid, dtype)]
+    shapes = ([x.shape] if write_res else []) + [x.shape, (*x.shape[:-1], streams)]
+    dtypes = [dtype] * len(shapes)
+    return _qwen4_hc_norm_inject_kernels()[write_res](
+        inputs = inputs, template = [("T", dtype), ("G", group), ("STREAMS", streams),
+                                     ("BITS_I", inject.bits), ("GS", inject.group_size)],
+        grid = (128, rows, 1), threadgroup = (128, 1, 1),
+        output_shapes = shapes, output_dtypes = dtypes,
+    )
 
 
 def _qwen4_verified(key, fused, native, what):
@@ -2051,33 +2413,68 @@ def _qwen4_verified(key, fused, native, what):
 
 def _qwen4_hc_eligible(language, module):
     norm, group, streams = module.hc_norm, module.hidden_size, module.hc_count
-    # Kernels repeat MLX's one-pass row reduction (1024 < group <= 4096) and per-lane column sum (<= 8 streams).
+    # Kernels repeat MLX's row_reduce_simple (64 < group <= 4096, 8 KB TGEM xs[G]) and small col reduction (<= 8 streams).
     return (not module.training and type(norm).__call__ is language.Qwen4ExpRMSNorm.__call__ and 1 < streams <= 8
-            and norm.group_size == group and 1024 < group <= 4096 and not group % 128
+            and norm.group_size == group and 64 < group <= 4096 and not group % 4
             and norm.weight.shape == (group * streams,))
 
 
-def _qwen4_hc_read(module, x, native):
+def _qwen4_hc_read(module, x, native, pending = None):
     group, streams = module.hidden_size, module.hc_count
-    if (x.ndim != 3 or _qwen4_rows(x) < _QWEN4_PREFILL_MIN_ROWS or x.dtype not in _HALF
+    rows = _qwen4_rows(x)
+    if (x.ndim != 3 or rows < _QWEN4_PREFILL_MIN_ROWS or x.dtype not in _HALF
             or x.shape[-1] != group * streams):
+        if pending is not None:
+            x = _qwen4_hc_write(x, pending[0], pending[1])
         return native(module, x)
-    language, norm = sys.modules["mlx_vlm.models.qwen4_exp.language"], module.hc_norm
+    language, norm = _loaded_module("mlx_vlm.models.qwen4_exp.language"), module.hc_norm
     combine = "block_inject_weight" in module
+    inject = module.block_inject_weight if combine else None
+    down, up = module.input_mix_weight_down, module.input_mix_weight_up
+    dtype = x.dtype
+    inj_ok = (norm.weight.dtype == dtype and streams <= 8 and streams * group > 128
+              and _qwen4_hc_norm_inject_kernels() is not None
+              and (not combine or (_qwen4_hc_quant_ok(inject, dtype) and inject.weight.shape[0] == streams
+                                   and group % inject.group_size == 0)))
+    if pending is not None:
+        branch, gate = pending
+        if not (inj_ok and combine and isinstance(branch, mx.array) and isinstance(gate, mx.array)
+                and branch.dtype == dtype and gate.dtype == dtype
+                and branch.shape == (*x.shape[:-1], group) and gate.shape == (*x.shape[:-1], streams)):
+            x = _qwen4_hc_write(x, branch, gate)
+            pending = None
+    has_write = pending is not None
+    native_call = (lambda: native(module, x + (pending[0][..., None, :] * pending[1][..., None]).reshape(*x.shape))
+                   if has_write else native(module, x))
+
+    if inj_ok and combine:
+        def fused():
+            outs = _qwen4_hc_norm_inject(x, norm.weight, group, streams, norm.eps, inject, pending)
+            y_res, normed, inj_weights = outs if has_write else (x, *outs)
+            activate, mix_streams, _ = language._qwen4_hyper_pointwise(streams, group)
+            up_out = up(activate(down(normed)))
+            mixed = (_qwen4_hc_mix(up_out, normed, streams, group)
+                     if up_out.dtype == normed.dtype and up_out.shape == normed.shape
+                     else mix_streams(up_out, normed))
+            return mixed, y_res, inj_weights
+
+        key = ("hyper-connection norm inject", streams, group, dtype, inject.bits, inject.group_size, has_write)
+        return _qwen4_verified(key, fused, native_call, "hyper-connection norm inject")
 
     def fused():
         normed = _qwen4_hc_norm(x, norm.weight, group, norm.eps)
         activate, mix_streams, injection_gate = language._qwen4_hyper_pointwise(streams, group)
-        up = module.input_mix_weight_up(activate(module.input_mix_weight_down(normed)))
+        up_out = up(activate(down(normed)))
         # The table is indexed by the 16-bit gate and the kernel does not broadcast.
-        mixed = (_qwen4_hc_mix(up, normed, streams, group) if up.dtype == normed.dtype and up.shape == normed.shape
-                 else mix_streams(up, normed))
+        mixed = (_qwen4_hc_mix(up_out, normed, streams, group)
+                 if up_out.dtype == normed.dtype and up_out.shape == normed.shape
+                 else mix_streams(up_out, normed))
         if not combine:
             return mixed
-        injection = language._row_invariant_quantized_projection(module.block_inject_weight, normed)
+        injection = language._row_invariant_quantized_projection(inject, normed)
         return mixed, x, injection_gate(injection)
 
-    key = ("hyper-connection read", streams, group, x.dtype, norm.weight.dtype, combine)
+    key = ("hyper-connection read", streams, group, dtype, norm.weight.dtype, combine)
     return _qwen4_verified(key, fused, lambda: native(module, x), "hyper-connection read")
 
 
@@ -2451,7 +2848,38 @@ def _gdn_prefill_call(module, inputs, mask, cache, native, spec):
 def _qwen4_prefill_class(base):
     def call(self, hyper_input):
         return _qwen4_hc_read(self, hyper_input, base.__call__)
-    return type(f"_Qwen4Prefill{base.__name__}", (base,), {"__call__": call, "_unsloth_qwen4_prefill_native": base})
+
+    def pending(self, hyper_input, branch, gate):
+        return _qwen4_hc_read(self, hyper_input, base.__call__, (branch, gate))
+
+    return type(f"_Qwen4Prefill{base.__name__}", (base,),
+                {"__call__": call, "_unsloth_hc_pending": pending, "_unsloth_qwen4_prefill_native": base})
+
+
+@functools.cache
+def _qwen4_layer_prefill_class(base):
+    def call(self, hidden_states, input_ids, mask, cache, position_ids):
+        if (self.training or not isinstance(hidden_states, mx.array) or hidden_states.ndim != 3
+                or _qwen4_rows(hidden_states) < _QWEN4_PREFILL_MIN_ROWS or hidden_states.dtype not in _HALF
+                or _QWEN4_LAYER_PREFILL_BINDINGS[0] is None or not _bindings_intact(_QWEN4_LAYER_PREFILL_BINDINGS[0])):
+            return base.__call__(self, hidden_states, input_ids, mask, cache, position_ids)
+        if "ple" in self:
+            hidden_states = hidden_states + self.ple(hidden_states, input_ids, cache, mask)
+        mixed, hyper_input, injection_weights = self.attn_hyper_connection(hidden_states)
+        if self.is_linear:
+            branch = self.linear_attn(mixed, mask = mask, cache = cache)
+        else:
+            branch = self.self_attn(mixed, mask = mask, cache = cache, position_ids = position_ids)
+        mlp_hc = self.mlp_hyper_connection
+        pending = getattr(type(mlp_hc), "_unsloth_hc_pending", None)
+        if callable(pending):
+            mixed, hyper_input, injection_weights = pending(mlp_hc, hyper_input, branch, injection_weights)
+        else:
+            mixed, hyper_input, injection_weights = mlp_hc(_qwen4_hc_write(hyper_input, branch, injection_weights))
+        branch = self.mlp(mixed)
+        return _qwen4_hc_write(hyper_input, branch, injection_weights)
+
+    return type(f"_Qwen4LayerPrefill{base.__name__}", (base,), {"__call__": call, "_unsloth_qwen4_prefill_native": base})
 
 
 @functools.cache
@@ -2492,7 +2920,11 @@ def fused_qwen4_prefill(model, *, _modules = None):
                 hc_ok = language is not None and _qwen4_kernels() is not None
                 if hc_ok and (_QWEN4_PREFILL_BINDINGS[0] is None or not _bindings_intact(_QWEN4_PREFILL_BINDINGS[0])):
                     _QWEN4_PREFILL_BINDINGS[0] = _qwen4_bindings(_QWEN4_PREFILL_CONTRACT)
+                layer_ok = language is not None and _qwen4_hc_write_kernel() is not None
+                if layer_ok and (_QWEN4_LAYER_PREFILL_BINDINGS[0] is None or not _bindings_intact(_QWEN4_LAYER_PREFILL_BINDINGS[0])):
+                    _QWEN4_LAYER_PREFILL_BINDINGS[0] = _resolved_bindings(_QWEN4_LAYER_PREFILL_CONTRACT)
                 hc_ready = hc_ok and _QWEN4_PREFILL_BINDINGS[0] is not None
+                layer_ready = hc_ready and layer_ok and _QWEN4_LAYER_PREFILL_BINDINGS[0] is not None
                 gdn_ok = _gdn_prefill_kernels() is not None
                 gdn_specs, norm_specs = [], []
                 if gdn_ok:
@@ -2532,6 +2964,15 @@ def fused_qwen4_prefill(model, *, _modules = None):
                                 or not _qwen4_hc_eligible(language, module)):
                             continue
                         module.__class__ = _qwen4_prefill_class(type(module))
+                    elif layer_ready and isinstance(module, language.Qwen4ExpDecoderLayer):
+                        seen.add(id(module))
+                        if module.__dict__.get("_unsloth_qwen4_prefill_scopes"):
+                            module._unsloth_qwen4_prefill_scopes += 1
+                            changed.append(module)
+                            continue
+                        if type(module).__call__ is not language.Qwen4ExpDecoderLayer.__call__:
+                            continue
+                        module.__class__ = _qwen4_layer_prefill_class(type(module))
                     else:
                         matched_gdn = next(((cls, spec) for cls, spec in gdn_specs if isinstance(module, cls)), None)
                         if matched_gdn is not None:
