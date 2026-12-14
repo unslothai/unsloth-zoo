@@ -32,8 +32,6 @@ import unsloth_zoo.mlx.utils as mlx_utils
 
 
 class _TinyLM(nn.Module):
-    """float32 weights computing in a given dtype, like LoRA on a float16 model: a large scale overflows its grads."""
-
     def __init__(self, compute=mx.float16):
         super().__init__()
         self.embed = nn.Embedding(64, 8)
@@ -48,7 +46,6 @@ class _TinyLM(nn.Module):
         return h @ self.proj.weight.astype(self.compute).T
 
 
-# Each clipping mode: no clip, leaf clip (the MLX default), global clip, and value clipping, which must not hide an inf.
 _CLIPS = {
     "none": dict(max_grad_norm=0.0, max_grad_leaf_norm=0.0),
     "leaf": dict(max_grad_norm=0.0, max_grad_leaf_norm=1.0),
@@ -92,7 +89,6 @@ def cpu():
 
 @pytest.fixture(params=["fused", "snapshot"])
 def gate(request, monkeypatch):
-    """fused: the skip gate inside the donated optimizer update; snapshot: an optimizer without it (restore path)."""
     if request.param == "snapshot":
         monkeypatch.setattr(trainer_mod, "_donate_optimizer_state", lambda optimizer: optimizer)
     return request.param
@@ -118,7 +114,6 @@ def test_loss_scaling_follows_the_compute_dtype(cpu, tmp_path, compute, config, 
 @pytest.mark.parametrize("clip", sorted(_CLIPS))
 @pytest.mark.parametrize("compile_", [False, True])
 def test_overflow_step_is_skipped(cpu, gate, init_scale, tmp_path, compile_, clip):
-    # At 2^24 the float16 grads overflow: the step keeps the weights and halves the scale.
     init_scale(2.0 ** 24)
     trainer = _trainer(tmp_path, 1, compile_, clip=clip)
     before = _params(trainer)
@@ -216,7 +211,7 @@ Path(sys.argv[1], f"rank{rank}.json").write_text(json.dumps(
 
 @pytest.mark.parametrize("compile_", [False, True])
 def test_ddp_ranks_skip_together(tmp_path, compile_):
-    # The skip check sees the summed grads, so every rank skips the same steps and keeps the same scale.
+    # The skip check sees summed grads, so every rank skips the same steps.
     import subprocess
     import sys
     from pathlib import Path

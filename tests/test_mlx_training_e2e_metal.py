@@ -917,7 +917,6 @@ def test_fp32_training_attention_routes_only_fused_training_calls(monkeypatch, c
     extra = {"sinks": mx.zeros((4,), dt)} if spec["sinks"] else {}
     attend = mlx_utils._wrap_training_sdpa(original)
     token = mlx_utils._MLX_TRAINING_ACTIVE_DEPTH.set(int(spec["training"]))
-    # float16 loss scaling keeps the gradients from underflowing, so the route stays off under it.
     scaled = mlx_utils._MLX_LOSS_SCALED_TRAINING.set(spec["loss_scaled"])
     try:
         out = attend(q, k, v, scale=0.1, mask=mask, **extra)

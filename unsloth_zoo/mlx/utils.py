@@ -621,8 +621,7 @@ def _as_array_mask(q, k, mask):
 # mlx 0.32.5 fused SDPA VJP keeps its P and dS tiles in input dtype; fp32 wins only at 2047+ queries and D64/128.
 _FP32_CAUSAL_HEAD_DIMS = frozenset((64, 128))
 _FP32_CAUSAL_MIN_QUERIES = 2047
-# Set by MLXTrainer while float16 loss scaling runs: the scaled gradients no longer underflow in the fused VJP, so
-# the fp32 route only costs time. Context-local, like the training depth.
+# Set by MLXTrainer under float16 loss scaling: scaled grads no longer underflow, so the fp32 route only costs time.
 _MLX_LOSS_SCALED_TRAINING = contextvars.ContextVar("unsloth_mlx_loss_scaled_training", default=False)
 
 

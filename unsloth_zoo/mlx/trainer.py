@@ -890,8 +890,7 @@ def _donate_optimizer_state(optimizer):
 
     def _apply_single(gradient, parameter, state):
         before = dict(state)
-        # float16 loss scaling sets this bool array for one update: False keeps the parameter and its state, inside
-        # the same fused update kernel. The gradient is zeroed first so inf/nan never reaches the optimizer math.
+        # Loss-scale gate: keep the old param/state on False; zero the grad so inf/nan never reach the optimizer math.
         gate = getattr(owner(), "_unsloth_update_gate", None)
         if gate is not None:
             gradient = mx.where(gate, gradient, mx.zeros_like(gradient))
@@ -1139,10 +1138,7 @@ def _resolve_mlx_grad_clipping(args):
 
 
 class _Float16LossScaler:
-    """Dynamic loss scale for float16 training, as torch.amp.GradScaler: the loss is multiplied by the scale so small
-    float16 gradients do not underflow, and the gradients are divided by it in float32. A step whose gradients are not
-    finite is skipped (parameters and optimizer state keep their values) and halves the scale; ``growth_interval``
-    finite steps in a row double it. The state is mx arrays so a compiled step carries it."""
+    """Dynamic float16 loss scale, as torch.amp.GradScaler; the state is mx arrays so a compiled step carries it."""
 
     def __init__(self, init_scale=2.0 ** 16, growth_interval=2000, min_scale=1.0, max_scale=2.0 ** 24):
         self.growth_interval = int(growth_interval)
@@ -1158,7 +1154,6 @@ class _Float16LossScaler:
                 "skipped": int(self.state["skipped"].item())}
 
     def load_state_dict(self, saved):
-        # Fill the existing dict: mx.compile captured these containers.
         self.state["scale"] = mx.array(float(saved["scale"]), dtype=mx.float32)
         self.state["good_steps"] = mx.array(int(saved.get("good_steps", 0)), dtype=mx.int32)
         self.state["skipped"] = mx.array(int(saved.get("skipped", 0)), dtype=mx.int32)
@@ -1179,8 +1174,6 @@ class _Float16LossScaler:
 
 
 def _model_computes_in_float16(model):
-    """True when the model's frozen floating weights (all of them without frozen ones) are mostly float16. LoRA
-    adapters are float32 either way; the frozen weights set the activation dtype."""
     trainable = {name for name, _ in tree_flatten(model.trainable_parameters())}
     leaves = [(name, v) for name, v in tree_flatten(model.parameters())
               if isinstance(v, mx.array) and mx.issubdtype(v.dtype, mx.floating)]
@@ -1190,7 +1183,6 @@ def _model_computes_in_float16(model):
 
 
 def _shallow_tree_copy(tree):
-    """New containers, same arrays: a snapshot that in-place container updates do not change."""
     if isinstance(tree, dict):
         return {k: _shallow_tree_copy(v) for k, v in tree.items()}
     if isinstance(tree, (list, tuple)):
@@ -1634,9 +1626,7 @@ class MLXTrainingConfig:
     loss_type: str = "nll"
     # TRL SFTConfig.padding_free: SFT runs per-token modules on the real tokens only; appended LAST.
     padding_free: bool = False
-    # Dynamic loss scaling for float16, as torch.amp.GradScaler under fp16=True: None turns it on when the model
-    # computes in float16 (the default on M1/M2), where small gradients otherwise underflow; False turns it off.
-    # Appended LAST (positional binding).
+    # None: on when the model computes in float16. Appended LAST (positional binding).
     fp16_loss_scaling: bool | None = None
 
     def __init__(self, *args, **kwargs):
@@ -6401,9 +6391,7 @@ class MLXTrainer:
                 _loss_scaler.load_state_dict(_resume_loss_scale)
         self._fp16_loss_scaler = _loss_scaler
         if _loss_scaler is not None:
-            # train() resets it in its finally, beside the training patches.
             self._loss_scaled_token = _MLX_LOSS_SCALED_TRAINING.set(True)
-        # Arrays every compiled step carries besides the model, optimizer and RNG.
         _extra_compile_state = [*_reference_compile_state, *([_loss_scaler.state] if _loss_scaler else [])]
 
         self.callback_handler.optimizer = optimizer
@@ -6617,8 +6605,7 @@ class MLXTrainer:
                 scale = scale.astype(dtype)
             return scale
 
-        # The skip gate rides inside the donated optimizer update (no extra pass over params and state) unless a
-        # scoped rescale follows the update or the optimizer was not wrapped; then snapshot and restore instead.
+        # Gate inside the donated update; snapshot/restore if a scoped rescale follows or the optimizer is unwrapped.
         _ls_fused_gate = (
             _loss_scaler is not None
             and getattr(getattr(optimizer, "apply_single", None), "_unsloth_gated", False)
@@ -6638,7 +6625,6 @@ class MLXTrainer:
             return finite, (_shallow_tree_copy(model.trainable_parameters()), _shallow_tree_copy(optimizer.state)), None
 
         def _loss_scale_commit(snap):
-            """Undo a skipped update, then move the scale."""
             if snap is None:
                 return
             finite, before, step_before = snap
@@ -6761,7 +6747,6 @@ class MLXTrainer:
                 return (out[0] * scale.astype(out[0].dtype),) + tuple(out[1:])
 
             out, grad = nn.value_and_grad(model, _scaled)()
-            # Unscale in float32; an inf or nan stays visible to the skip check.
             inv = 1.0 / scale
             grad = tree_map(lambda g: (g.astype(mx.float32) * inv).astype(g.dtype), grad)
             return (out[0] / scale.astype(out[0].dtype),) + tuple(out[1:]), grad
@@ -8081,7 +8066,7 @@ class MLXTrainer:
                                     "best_metric": self._best_metric,
                                     "best_step": self._best_step,
                                     "es_patience_counter": self._es_patience_counter,
-                                    # float16 loss scale, so a resume continues it (HF checkpoints GradScaler too).
+                                    # Resume continues the float16 loss scale, as HF does for GradScaler.
                                     **(
                                         {"loss_scale": _loss_scaler.state_dict()}
                                         if _loss_scaler is not None else {}
