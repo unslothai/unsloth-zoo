@@ -93,7 +93,9 @@ def test_sparse_patches_install_and_decode_with_the_cache(family):
     _patch_all()
     module_name, attn_name, indexer_name = ATTENTION[family]
     modeling = importlib.import_module(f"transformers.models.{module_name}.modeling_{module_name}")
-    for name in (attn_name, indexer_name):
+    # transformers 5.26+ MiniMax M3 (count mask): only the indexer is patched, the attention stays upstream.
+    compressed = family == "minimax_m3_vl" and not hasattr(getattr(modeling, indexer_name), "build_block_mask")
+    for name in (indexer_name,) if compressed else (attn_name, indexer_name):
         assert getattr(getattr(modeling, name).forward, "_unsloth_sparse_flex", False), f"{name} left unpatched"
 
     config, model_cls = BUILDERS[family]()

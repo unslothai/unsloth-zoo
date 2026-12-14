@@ -98,6 +98,18 @@ def _minimax_config(**kw):
     return config
 
 
+def _minimax_compressed():
+    """transformers 5.26+ MiniMax M3 layout (cumulative count mask, (block ids, token ids) from the indexer): only the
+    indexer is patched there (query-chunked scoring), the attention stays upstream (no flex)."""
+    m = importlib.import_module("transformers.models.minimax_m3_vl.modeling_minimax_m3_vl")
+    return not hasattr(m.MiniMaxM3VLIndexer, "build_block_mask")
+
+
+def _needs_minimax_flex(family):
+    if family == "minimax_m3_vl" and _minimax_compressed():
+        pytest.skip("transformers 5.26+ MiniMax M3 layout: only the indexer is patched, no flex attention")
+
+
 def _dsa_config(family, **kw):
     if family == "deepseek_v32":
         from transformers.models.deepseek_v32.configuration_deepseek_v32 import DeepseekV32Config as C
@@ -167,11 +179,16 @@ def test_minimax_chunked_indexer_selects_like_upstream(monkeypatch, seq):
     (cos, sin), pos = _rope(config, "minimax_m3_vl", seq)
     h = torch.randn(2, seq, config.hidden_size)
     pos = pos.expand(2, -1)
-    ref = indexer._unsloth_original_forward(h, (cos, sin), None, pos)
+    # 5.26+: the indexer takes the cumulative count mask (unpadded here) and also returns token ids.
+    args = ((cos, sin), torch.arange(seq + 1).expand(2, -1)) if _minimax_compressed() else ((cos, sin), None, pos)
+    ref = indexer._unsloth_original_forward(h, *args)
     monkeypatch.setenv("UNSLOTH_SPARSE_INDEXER_Q_CHUNK", "64")
     before = _stat("indexer_chunked", "minimax_m3_vl")
-    got = indexer(h, (cos, sin), None, pos)
+    got = indexer(h, *args)
     assert _stat("indexer_chunked", "minimax_m3_vl") == before + 1
+    if _minimax_compressed():
+        assert torch.equal(got[1], ref[1])
+        got, ref = got[0], ref[0]
     assert got.shape == ref.shape
     assert torch.equal(got.sort(dim = -1).values, ref.sort(dim = -1).values)
 
@@ -350,6 +367,7 @@ def test_tiny_model_flex_on_vs_off(monkeypatch, family):
     """bf16 flex and bf16 dense, each against an fp32 dense run: flex must be no further off."""
     _patched()
     monkeypatch.setenv("UNSLOTH_SPARSE_ATTN_DSA_MIN_KEYS", "65")
+    _needs_minimax_flex(family)
     if family == "minimax_m3_vl":
         config = _minimax_config(num_attention_heads = 8, num_key_value_heads = 2, head_dim = 64, hidden_size = 128)
     else:
@@ -406,6 +424,7 @@ def test_tiny_model_cached_decode_after_flex_prefill(monkeypatch, family):
     because a second indexer reselects blocks from bf16 hidden states, and near-tie scores flip between backends."""
     _patched()
     monkeypatch.setenv("UNSLOTH_SPARSE_ATTN_DSA_MIN_KEYS", "65")
+    _needs_minimax_flex(family)
     if family == "minimax_m3_vl":
         config = _minimax_config(num_attention_heads = 8, num_key_value_heads = 2, head_dim = 64, hidden_size = 128,
                                  num_hidden_layers = 1, layer_types = ["minimax_m3_sparse"], mlp_layer_types = ["dense"])
@@ -534,6 +553,7 @@ def test_packed_sequences(monkeypatch, family):
     upstream, so flex must match upstream's packed result."""
     _patched()
     monkeypatch.setenv("UNSLOTH_SPARSE_ATTN_DSA_MIN_KEYS", "65")
+    _needs_minimax_flex(family)
     if family == "minimax_m3_vl":
         config = _minimax_config(num_attention_heads = 8, num_key_value_heads = 2, head_dim = 64, hidden_size = 128)
         docs = [400, 150, 333]
@@ -568,7 +588,7 @@ def test_indexer_forward_without_class_attributes(monkeypatch, family):
     x = torch.randn(1, S, config.hidden_size)
     with torch.no_grad():
         if family == "minimax_m3_vl":
-            out = indexer(x, (cos, sin), None, pos)
+            out = indexer(x, (cos, sin), torch.arange(S + 1)[None])[0] if _minimax_compressed() else indexer(x, (cos, sin), None, pos)
         else:
             mask = torch.zeros(1, S, S).masked_fill(~torch.ones(S, S, dtype = torch.bool).tril(), float("-inf"))
             out = indexer(x, torch.randn(1, S, config.q_lora_rank), (cos, sin), mask, pos)
@@ -586,6 +606,7 @@ def test_flex_runs_outside_unsloth_block_compile(monkeypatch, family):
     import torch._dynamo
     from torch._dynamo.utils import counters
     _patched()
+    _needs_minimax_flex(family)
     torch.manual_seed(0)
     monkeypatch.setenv("UNSLOTH_SPARSE_ATTN_DSA_MIN_KEYS", "65")
     if family == "minimax_m3_vl":
@@ -678,6 +699,7 @@ def test_attention_inside_torch_compile_matches_eager(monkeypatch, family):
     _patched()
     torch.manual_seed(0)
     monkeypatch.setenv("UNSLOTH_SPARSE_ATTN_DSA_MIN_KEYS", "65")
+    _needs_minimax_flex(family)
     S = 512
     if family == "minimax_m3_vl":
         config = _minimax_config(hidden_size = 128, head_dim = 64)
@@ -1229,3 +1251,106 @@ def test_dsa_indexer_chunks_do_not_copy_keys_per_row(monkeypatch):
     assert torch.equal(whole, chunked)
     # Largest legitimate tensors: the [B, c, H, T] score chunk, the [B, S, T] mask and the [B, S, H, D] queries.
     assert mode.numel <= max(B * chunk * H * S, B * S * S, B * S * H * 64), mode.numel
+
+
+# ---------------------------------------------------------------- MiniMax M3, transformers 5.26+ layout
+def _needs_minimax_compressed():
+    if not _minimax_compressed():
+        pytest.skip("transformers before 5.26: pre-compression MiniMax M3 layout")
+
+
+@needs_models
+def test_minimax_compressed_indexer_installs():
+    """5.26+: the indexer is patched (chunked scoring above the budget, the exact skip within it), the attention stays
+    upstream, and installing twice keeps the stock forward as the reference."""
+    _needs_minimax_compressed()
+    s = _patched()
+    s.patch_minimax_m3_sparse_flex()
+    m = importlib.import_module("transformers.models.minimax_m3_vl.modeling_minimax_m3_vl")
+    indexer = m.MiniMaxM3VLIndexer
+    assert getattr(indexer.forward, "_unsloth_sparse_flex", False)
+    assert not getattr(m.MiniMaxM3VLAttention.forward, "_unsloth_sparse_flex", False)
+    assert callable(m.unsloth_minimax_m3_compressed_indexer_forward)
+    assert s._skip._is_transformers_function(indexer._unsloth_original_forward, "minimax_m3_vl")
+    assert indexer._unsloth_inner_forward is s._skip.minimax_m3_compressed_indexer_forward
+
+
+@needs_models
+@pytest.mark.parametrize("attn", ["eager", "sdpa", "flex_attention"])
+@pytest.mark.parametrize("layout", ["none", "left_pad", "right_pad"])
+def test_minimax_compressed_chunked_indexer_matches_upstream(monkeypatch, attn, layout):
+    """5.26+: above the budget the query-chunked indexer engages and returns the stock indexer's block ids and token
+    ids (None outside eager / SDPA) exactly, with and without padding."""
+    _needs_minimax_compressed()
+    from transformers.masking_utils import create_compression_mask
+    _patched()
+    torch.manual_seed(0)
+    seq = 300
+    config = _minimax_config(index_block_size = 16, index_topk_blocks = 3, attn = attn)
+    m, indexer = _indexer_module("minimax_m3_vl", config)
+    (cos, sin), _ = _rope(config, "minimax_m3_vl", seq)
+    h = torch.randn(2, seq, config.hidden_size)
+    am = None
+    if layout != "none":
+        am = torch.ones(2, seq, dtype = torch.long)
+        if layout == "left_pad":
+            am[1, :37] = 0
+        else:
+            am[1, seq - 37:] = 0
+    mask = create_compression_mask(config, h, am)
+    ref = indexer._unsloth_original_forward(h, (cos, sin), mask)
+    monkeypatch.setenv("UNSLOTH_SPARSE_INDEXER_Q_CHUNK", "64")
+    before = _stat("indexer_chunked", "minimax_m3_vl")
+    got = indexer(h, (cos, sin), mask)
+    assert _stat("indexer_chunked", "minimax_m3_vl") == before + 1, sparse_gates.SPARSE_ATTN_STATS
+    assert torch.equal(got[0], ref[0])
+    assert (got[1] is None) == (ref[1] is None) == (attn not in ("eager", "sdpa"))
+    if ref[1] is not None:
+        assert torch.equal(got[1], ref[1])
+    # Within the budget (one block): the exact skip / upstream path, not the chunked one.
+    before = _stat("indexer_chunked", "minimax_m3_vl")
+    short = create_compression_mask(config, h[:, :16], None)
+    small = indexer(h[:, :16], (cos[:, :16], sin[:, :16]), short)
+    assert _stat("indexer_chunked", "minimax_m3_vl") == before
+    assert torch.equal(small[0], indexer._unsloth_original_forward(h[:, :16], (cos[:, :16], sin[:, :16]), short)[0])
+
+
+@needs_models
+@pytest.mark.parametrize("attn", ["eager", "sdpa"])
+def test_minimax_compressed_cached_decode_matches_upstream(monkeypatch, attn):
+    """5.26+: left-padded prefill above the budget (chunked indexer) and cached decode (the patched indexer writes the
+    key cache) give the stock model's logits bitwise on every valid position (fp32, CPU)."""
+    _needs_minimax_compressed()
+    _patched()
+    m = importlib.import_module("transformers.models.minimax_m3_vl.modeling_minimax_m3_vl")
+    indexer_cls = m.MiniMaxM3VLIndexer
+    config = _minimax_config(index_block_size = 16, index_topk_blocks = 3, attn = attn)
+    torch.manual_seed(0)
+    model = m.MiniMaxM3VLForCausalLM(config).float().eval()
+    prefill, steps = 150, 3
+    ids = torch.randint(0, config.vocab_size, (2, prefill + steps), generator = torch.Generator().manual_seed(1))
+    am = torch.ones(2, prefill + steps, dtype = torch.long)
+    am[1, :30] = 0
+
+    def run():
+        with torch.no_grad():
+            out = model(input_ids = ids[:, :prefill], attention_mask = am[:, :prefill], use_cache = True)
+            cache, logits = out.past_key_values, [out.logits[am[:, :prefill].bool()]]
+            for t in range(prefill, prefill + steps):
+                out = model(input_ids = ids[:, t : t + 1], attention_mask = am[:, : t + 1], cache = cache, use_cache = True)
+                cache = out.past_key_values
+                logits.append(out.logits[:, -1])
+        return torch.cat(logits)
+
+    monkeypatch.setenv("UNSLOTH_SPARSE_INDEXER_Q_CHUNK", "32")
+    before = _stat("indexer_chunked", "minimax_m3_vl")
+    got = run()
+    assert _stat("indexer_chunked", "minimax_m3_vl") == before + config.num_hidden_layers, sparse_gates.SPARSE_ATTN_STATS
+    patched = indexer_cls.forward
+    indexer_cls.forward = indexer_cls._unsloth_original_forward
+    try:
+        ref = run()
+    finally:
+        indexer_cls.forward = patched
+    assert torch.isfinite(ref).all()
+    assert torch.equal(got, ref), (got - ref).abs().max()

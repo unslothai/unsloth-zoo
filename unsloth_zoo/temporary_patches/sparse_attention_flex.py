@@ -50,10 +50,11 @@ def _modeling(name):
 
 def _indexer_base(cls, model_type, skip_forward, skip_installer):
     """Returns (upstream forward, forward to delegate within-budget calls to), or None; the exact skip installs first so
-    its bitwise-identical path runs whichever patch loads first, and above the budget this module takes over."""
+    its bitwise-identical path runs whichever patch loads first, and above the budget this module takes over.
+    `skip_forward` may be a tuple (DSA: the pre-5.26 and the 5.26+ compressed skip forwards)."""
     skip_installer()
     current = cls.forward
-    if current is skip_forward:
+    if current in (skip_forward if isinstance(skip_forward, tuple) else (skip_forward,)):
         upstream = _skip._REFERENCE.get(f"{model_type}.indexer")
         return (upstream, current) if upstream is not None else None
     if _skip._is_transformers_function(current, model_type):
@@ -125,6 +126,7 @@ def _release_failure(error):
 # its flex split mode), since inside a larger graph they miscompiled; within the budget nothing leaves.
 _flex_or_none_outside = torch.compiler.disable(_flex_or_none)
 _minimax_select_outside = torch.compiler.disable(_sb.minimax_m3_select_blocks)
+_minimax_select_compressed_outside = torch.compiler.disable(_sb.minimax_m3_select_blocks_compressed)
 _dsa_select_outside = torch.compiler.disable(_sb.dsa_select_topk)
 
 
@@ -147,6 +149,21 @@ def unsloth_minimax_m3_indexer_forward(self, hidden_states, position_embeddings,
             )
     # Within the budget: the exact skip (or upstream when the skip is off / not installed).
     return _INNER_INDEXER["minimax_m3_vl"](self, hidden_states, position_embeddings, past_key_values, position_ids)
+
+
+def unsloth_minimax_m3_compressed_indexer_forward(self, hidden_states, position_embeddings, attention_mask, cache = None, **kwargs):
+    """transformers 5.26+ indexer (count mask, keys through update_compressed_states): query-chunked scoring when the
+    keys span more blocks than index_topk_blocks; otherwise the exact skip (or upstream when the skip is off)."""
+    if sparse_indexer_chunked_enabled() and attention_mask is not None and attention_mask.ndim == 2:
+        # The count mask has one entry per key slot plus one; without a cache the keys are this call's tokens.
+        k_len = hidden_states.shape[1] if cache is None else attention_mask.shape[-1] - 1
+        if -(-k_len // self.block_size) > self.topk_blocks:
+            m = _MODELING["minimax_m3_vl"]
+            return _chunked(_sb.minimax_m3_select_blocks_compressed, _minimax_select_compressed_outside)(
+                self, hidden_states, position_embeddings, attention_mask, cache, m.apply_rotary_pos_emb,
+                m.select_topk_indices,
+            )
+    return _INNER_INDEXER["minimax_m3_vl"](self, hidden_states, position_embeddings, attention_mask, cache = cache, **kwargs)
 
 
 def unsloth_minimax_m3_sparse_attention_forward(self, hidden_states, position_embeddings, attention_mask, past_key_values = None, **kwargs):
@@ -219,9 +236,18 @@ def patch_minimax_m3_sparse_flex():
         return
     attn = getattr(m, "MiniMaxM3VLAttention", None)
     indexer = getattr(m, "MiniMaxM3VLIndexer", None)
-    if attn is None or indexer is None or getattr(attn.forward, "_unsloth_sparse_flex", False):
+    if attn is None or indexer is None or any(
+        getattr(f, "_unsloth_sparse_flex", False) for f in (attn.forward, indexer.forward)
+    ):
         return
-    base = _indexer_base(indexer, "minimax_m3_vl", _skip.minimax_m3_indexer_forward, _skip.patch_minimax_m3_sparse_skip)
+    base = _indexer_base(
+        indexer, "minimax_m3_vl",
+        (_skip.minimax_m3_indexer_forward, _skip.minimax_m3_compressed_indexer_forward),
+        _skip.patch_minimax_m3_sparse_skip,
+    )
+    if base is not None and _minimax_compressed_layout(m, indexer, base[0]):
+        _install_minimax_compressed_indexer(m, indexer, base)
+        return
     if base is None or not _source_has(attn.forward, _MINIMAX_ATTN_NEEDLES) or not _source_has(base[0], _MINIMAX_INDEXER_NEEDLES):
         if UNSLOTH_ENABLE_LOGGING:
             logger.info("Unsloth: MiniMax M3 attention source differs from the supported layout; sparse flex not installed.")
@@ -250,6 +276,53 @@ def patch_minimax_m3_sparse_flex():
     indexer.forward = indexer_forward
     if UNSLOTH_ENABLE_LOGGING:
         logger.info("Unsloth: MiniMax M3 sparse attention runs on flex attention above the selection budget.")
+
+
+# transformers 5.26+: the indexer takes the cumulative-count mask, stores its keys through update_compressed_states and
+# returns (block ids, token ids); the attention builds its mask from the token ids (build_attention_mask_from_topk), so
+# only the indexer is patched there (query-chunked scoring above the budget) and the attention stays upstream (no flex).
+_MINIMAX_COMPRESSED_NEEDLES = (
+    "idx_q = self.q_norm(self.q_proj(hidden_states).view(batch, q_len, -1, self.head_dim)).transpose(1, 2)",
+    "scores = torch.matmul(idx_q.float(), idx_k.float().transpose(-1, -2))",
+    "scores = F.pad(scores, (0, pad), value=float(\"-inf\"))",
+    "block_scores = scores.unflatten(-1, (num_blocks, self.block_size)).amax(dim=-1)",
+    "if self.local_blocks > 0:",
+    "block_positions = torch.arange(block_scores.shape[-1], device=idx_k.device)",
+    "distance = query_positions[..., None] // self.block_size - block_positions",
+    "local = (distance >= 0) & (distance < self.local_blocks)",
+    "block_scores = block_scores.masked_fill(local[:, None] & (block_scores != float(\"-inf\")), float(\"inf\"))",
+)
+
+
+def _minimax_compressed_layout(m, indexer, upstream):
+    """The 5.26+ indexer layout that minimax_m3_select_blocks_compressed mirrors line by line."""
+    return (
+        getattr(indexer, "build_block_mask", None) is None
+        and callable(getattr(m, "select_topk_indices", None))
+        and callable(getattr(m, "apply_rotary_pos_emb", None))
+        and _skip._is_transformers_function(upstream, "minimax_m3_vl")
+        and _skip._has_lines(upstream, _skip._MINIMAX_COMPRESSED_SOURCE + _MINIMAX_COMPRESSED_NEEDLES)
+    )
+
+
+def _install_minimax_compressed_indexer(m, indexer, base):
+    _MODELING["minimax_m3_vl"] = m
+    publish_to_modeling_module(
+        m, unsloth_minimax_m3_compressed_indexer_forward = unsloth_minimax_m3_compressed_indexer_forward,
+    )
+
+    def indexer_forward(self, hidden_states, position_embeddings, attention_mask, cache = None, past_key_values = None, **kwargs):
+        return unsloth_minimax_m3_compressed_indexer_forward(
+            self, hidden_states, position_embeddings, attention_mask,
+            past_key_values if cache is None else cache, **kwargs,
+        )
+
+    indexer._unsloth_original_forward, indexer._unsloth_inner_forward = base
+    _INNER_INDEXER["minimax_m3_vl"] = base[1]
+    indexer_forward._unsloth_sparse_flex = True
+    indexer.forward = indexer_forward
+    if UNSLOTH_ENABLE_LOGGING:
+        logger.info("Unsloth: MiniMax M3 indexer scores in query chunks above the selection budget (no flex on 5.26+).")
 
 
 TEMPORARY_PATCHES.append(patch_minimax_m3_sparse_flex)

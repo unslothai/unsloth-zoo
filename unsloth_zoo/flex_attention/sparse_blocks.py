@@ -22,6 +22,7 @@ __all__ = [
     "tile_block_mask",
     "minimax_m3_flex_attention",
     "minimax_m3_select_blocks",
+    "minimax_m3_select_blocks_compressed",
     "dsa_flex_attention",
     "dsa_select_topk",
 ]
@@ -280,6 +281,75 @@ def minimax_m3_select_blocks(indexer, hidden_states, position_embeddings, past_k
     if len(out) > 1:
         _count("indexer_chunked", "minimax_m3_vl")
     return torch.cat(out, dim = 2) if len(out) > 1 else out[0]
+
+
+@torch.no_grad()
+def minimax_m3_select_blocks_compressed(indexer, hidden_states, position_embeddings, attention_mask, cache, apply_rotary_pos_emb, select_topk_indices):
+    """MiniMaxM3VLIndexer.forward on the transformers 5.26+ layout (right-aligned cumulative count mask, keys stored
+    through update_compressed_states) with query-chunked scoring: the same cache write and per-query selection, so
+    (block ids [B, H_idx, S_q, topk] -1 padded, physical token ids for eager / SDPA else None)."""
+    batch, q_len, _ = hidden_states.shape
+    head_dim = indexer.head_dim
+    idx_q = indexer.q_norm(indexer.q_proj(hidden_states).view(batch, q_len, -1, head_dim)).transpose(1, 2)
+    idx_k = indexer.k_norm(indexer.k_proj(hidden_states).view(batch, q_len, 1, head_dim)).transpose(1, 2)
+    cos, sin = position_embeddings
+    idx_q, idx_k = apply_rotary_pos_emb(idx_q, idx_k, cos[..., :head_dim], sin[..., :head_dim])
+
+    # Blocks are anchored to physical KV slots, as upstream.
+    physical_counts = torch.arange(attention_mask.shape[-1], device = attention_mask.device) + attention_mask[:, :1]
+    query_positions = physical_counts[:, -q_len:] - 1
+    if cache is not None:
+        idx_k = cache.update_compressed_states(idx_k.squeeze(1), indexer.layer_idx, physical_counts, q_len).unsqueeze(1)
+
+    k_len = idx_k.shape[2]
+    device = idx_k.device
+    key_positions = torch.arange(k_len, device = device)
+    mask_positions = (key_positions - attention_mask[:, :1]).clamp_max(attention_mask.shape[-1] - 2)
+    key_valid = attention_mask.diff(dim = -1).gather(1, mask_positions) > 0
+    block = indexer.block_size
+    num_blocks = -(-k_len // block)
+    pad = num_blocks * block - k_len
+    topk = min(indexer.topk_blocks, num_blocks)
+    tokens = indexer.config._attn_implementation in ("eager", "sdpa")
+    block_positions = torch.arange(num_blocks, device = device)
+    offsets = torch.arange(block, device = device)
+    idx_k_t = idx_k.float().transpose(-1, -2)
+
+    ranges = _q_ranges(q_len, batch * indexer.num_heads * num_blocks * block)
+    blocks_out = tokens_out = None
+    for start, end in ranges:
+        qpos = query_positions[:, start:end]
+        visible = (key_positions <= qpos[..., None]) & key_valid[:, None, :]
+        scores = torch.matmul(idx_q[:, :, start:end].float(), idx_k_t)
+        scores = scores.masked_fill(~visible[:, None], float("-inf"))
+        if pad:
+            scores = F.pad(scores, (0, pad), value = float("-inf"))
+        block_scores = scores.unflatten(-1, (num_blocks, block)).amax(dim = -1)
+        del scores
+        if indexer.local_blocks > 0:
+            distance = qpos[..., None] // block - block_positions
+            local = (distance >= 0) & (distance < indexer.local_blocks)
+            block_scores = block_scores.masked_fill(local[:, None] & (block_scores != float("-inf")), float("inf"))
+        block_indices = select_topk_indices(block_scores, indexer.topk_blocks)
+        del block_scores
+        token_indices = None
+        if tokens:
+            indices = (block_indices[..., None] * block + offsets).flatten(-2).clamp_min(-1)
+            visible = visible[:, None].expand(-1, indexer.num_heads, -1, -1)
+            valid = visible.gather(-1, indices.clamp(0, k_len - 1)) & (indices < k_len)
+            token_indices = indices.masked_fill(~valid, -1)
+            del indices, valid
+        if len(ranges) == 1:
+            return block_indices, token_indices
+        if blocks_out is None:
+            blocks_out = block_indices.new_empty((batch, indexer.num_heads, q_len, topk))
+            if tokens:
+                tokens_out = token_indices.new_empty((batch, indexer.num_heads, q_len, topk * block))
+        blocks_out[:, :, start:end].copy_(block_indices)
+        if tokens:
+            tokens_out[:, :, start:end].copy_(token_indices)
+    _count("indexer_chunked", "minimax_m3_vl")
+    return blocks_out, tokens_out
 
 
 def minimax_m3_flex_attention(query, key, value, block_indices, attention_mask, position_ids, scaling, block_size):
