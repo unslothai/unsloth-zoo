@@ -60,6 +60,14 @@ def test_scalar_layer_zero_with_layers_pattern():
     assert _lora_modules(peft_model) == _layer(0, ATTENTION | MLP)
 
 
+@pytest.mark.parametrize("pattern", ["(layers)", "blocks|layers", "(?P<n>layers)"])
+def test_grouped_or_alternated_layers_pattern_with_string_targets(pattern):
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    peft_model = FastCPUModel.get_peft_model(_qwen3(), r = 4, target_modules = "all-linear", layers_to_transform = [1],
+                                             layers_pattern = pattern, use_gradient_checkpointing = False)
+    assert _lora_modules(peft_model) == _layer(1, ATTENTION | MLP)
+
+
 def test_string_targets_without_layers_are_unchanged():
     from unsloth_zoo.cpu.loader import FastCPUModel
     peft_model = FastCPUModel.get_peft_model(_qwen3(), r = 4, target_modules = "all-linear",

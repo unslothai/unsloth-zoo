@@ -77,7 +77,7 @@ def _skip(advantages, loss_type, seed):
         "old_logps": old, "ref_logps": None, "sampling_per_token_logps": None,
         "left_pad_tokens_per_prompt": torch.zeros(ROWS, dtype = torch.long), "pad_eos_rows": None,
         "autotune_batch_and_chunks": rr.autotune_batch_and_chunks,
-        "seq_len": COLS + 3, "hidden_dim": 8, "vocab_dim": 50, "dtype_bytes": 32, "B": 1, "multiplier": 1,
+        "logits_to_keep": COLS, "seq_len": COLS + 3, "hidden_dim": 8, "vocab_dim": 50, "dtype_bytes": 32, "B": 1, "multiplier": 1,
     }
     block = _skip_block()
     missing = sorted(_free_names(block) - set(ns) - set(dir(builtins)))

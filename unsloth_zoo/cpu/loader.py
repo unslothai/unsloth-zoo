@@ -1622,6 +1622,8 @@ class FastCPUModel:
         if "qat_scheme" in kwargs:
             _pop_gpu_loader_kwargs({"qat_scheme": kwargs["qat_scheme"]})
         lora_dtype = _cpu_lora_dtype(kwargs.pop("lora_dtype", None))
+        # PEFT 0.18 - 0.20 read the layer index as group(1), so a group in the pattern crashes them.
+        layers_pattern = _non_capturing_layers_pattern(layers_pattern)
         if isinstance(model, PeftModel):
             # Reloaded LoRA checkpoint: a second get_peft_model would reset the saved adapter weights.
             _print("this model already has LoRA adapters, keeping them.")
@@ -1886,6 +1888,44 @@ def _train_added_token_rows(model, modules_to_save, target_modules, trainable_to
     return full, None, ensure_weight_tying
 
 
+def _non_capturing_pattern(pattern):
+    """`pattern` with each capturing group made non-capturing; the same names match. None if it cannot be."""
+    out, i, in_class = [], 0, False
+    while i < len(pattern):
+        c = pattern[i]
+        if c == "\\":
+            if not in_class and pattern[i + 1 : i + 2].isdigit():
+                return None  # a backreference needs its group
+            out.append(pattern[i : i + 2])
+            i += 2
+            continue
+        if in_class:
+            in_class = c != "]" or out[-1] == "[" or out[-2:] == ["[", "^"]  # a leading ] is literal
+        elif c == "[":
+            in_class = True
+        elif c == "(" and pattern[i + 1 : i + 2] != "?":
+            c = "(?:"
+        elif pattern.startswith("(?P<", i):
+            return None  # a named group may be referenced by (?P=name)
+        out.append(c)
+        i += 1
+    rewritten = "".join(out)
+    try:
+        return rewritten if re.compile(rewritten).groups == 0 else None
+    except re.error:
+        return None
+
+
+def _non_capturing_layers_pattern(layers_pattern):
+    patterns = [layers_pattern] if isinstance(layers_pattern, str) else layers_pattern
+    if not isinstance(patterns, (list, tuple)) or not all(isinstance(p, str) for p in patterns):
+        return layers_pattern
+    rewritten = [_non_capturing_pattern(p) for p in patterns]
+    if any(r is None for r in rewritten):
+        return layers_pattern
+    return rewritten[0] if isinstance(layers_pattern, str) else type(layers_pattern)(rewritten)
+
+
 def _cpu_layer_targets(model, targets, layers, pattern):
     if targets.lower() == "all-linear":
         from peft import LoraConfig
@@ -1900,16 +1940,16 @@ def _cpu_layer_targets(model, targets, layers, pattern):
 
     patterns = [pattern] if isinstance(pattern, str) else list(pattern or [])
     # Like FastModel, match the first numbered layer, not a nested expert index.
-    selectors = [re.compile(rf"(?:^|.*?\.){p}\.(\d+)\.") for p in patterns if p]
+    selectors = [re.compile(rf"(?:^|.*?\.)(?:{p})\.(?P<idx>\d+)\.") for p in patterns if p]
     if not selectors:
-        selectors = [re.compile(r".*?\.[^.]*\.(\d+)\.")]
+        selectors = [re.compile(r".*?\.[^.]*\.(?P<idx>\d+)\.")]
     selected = []
     for name, _ in model.named_modules():
         if name and matches(name):
             for selector in selectors:
                 match = selector.match(name)
                 if match:
-                    if int(match.group(1)) in layers:
+                    if int(match.group("idx")) in layers:
                         selected.append(name)
                     break
     if not selected:
