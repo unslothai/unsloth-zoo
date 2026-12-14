@@ -1589,8 +1589,7 @@ def _patch_cpu_preference_trainers(trainer_cls):
         result = original(self, *args, **kwargs)
         _densify_packed_heads(self)
         _preserve_cpu_rollout_checkpointing(self)
-        # Stock TRL keys cached scores on data and weights only. LD-DPO
-        # also weights tokens beyond the shorter completion by ld_alpha.
+        # Stock TRL's score cache key omits ld_alpha, which LD-DPO scores depend on.
         if (
             type(self).__module__ == "trl.trainer.dpo_trainer"
             and getattr(self.args, "precompute_ref_log_probs", False)
@@ -2013,7 +2012,7 @@ def _patch_cpu_preference_reference(cls):
         policy, target = model.state_dict(), ref.state_dict()
         if policy.keys() != target.keys():
             return
-        # Check the complete layout first. A tied reference cannot take two different policy rows.
+        # A tied reference cannot take two different policy rows.
         policy_first, ref_first = {}, {}
         for key, src in policy.items():
             dst = target[key]

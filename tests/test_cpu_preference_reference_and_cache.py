@@ -14,12 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Stock TRL DPO / KTO on the CPU backend.
-- With ref_model=None TRL rebuilds the dense reference from model.config._name_or_path, so a policy trained
-  in memory first (SFT, then DPO) was scored against the original checkpoint, not its own starting weights.
-- precompute_ref_log_probs caches reference scores keyed on the dataset fingerprint and model hash only, so
-  switching ld_alpha on the same saved dataset reused scores computed with a different tail weight."""
-
 import dataclasses
 import inspect
 
@@ -92,7 +86,7 @@ def test_implicit_reference_is_the_trained_policy(tmp_path, kind):
     path = _fixture(tmp_path / "tiny")
     model, tokenizer = _load(path)
     original = {k: v.detach().clone() for k, v in model.state_dict().items()}
-    with torch.no_grad():  # stands in for SFT steps before preference training
+    with torch.no_grad():
         g = torch.Generator().manual_seed(2)
         for p in model.parameters():
             p.add_(torch.randn(p.shape, generator = g, dtype = p.dtype) * 0.01)
@@ -137,7 +131,7 @@ def test_precomputed_reference_cache_keys_on_ld_alpha(tmp_path):
             model = model, ref_model = None, train_dataset = dataset, processing_class = tokenizer,
             args = _config("DPO", tmp_path, precompute_ref_log_probs = True, max_length = None, ld_alpha = ld_alpha),
         )
-        assert dataset._fingerprint == fingerprint  # the caller's dataset is left alone
+        assert dataset._fingerprint == fingerprint
         data = trainer.train_dataset
         return torch.tensor([data["ref_chosen_logps"], data["ref_rejected_logps"]])
 
