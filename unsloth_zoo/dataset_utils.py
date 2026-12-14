@@ -1196,17 +1196,34 @@ def train_on_responses_only(
     if sample_start:  boundary_first.add(sample_start[0])
     token_ids = {getattr(t, "content", None): i for i, t in added_tokens.items()}
     # Role tokens that open another message end the assistant span: GLM-4.x <|observation|>, Phi-4-mini <|tool|>,
-    # Inkling <|message_tool|>, and Inkling's user marker opener <|message_user|>: Inkling has no eos, and a user
-    # image part misses the "<|content_text|>" marker.
-    role_stop_ids = {token_ids[t] for t in ("<|observation|>", "<|tool|>", "<|message_tool|>") if t in token_ids}
+    # Inkling <|message_tool|>; DeepSeek-V3 renders results straight after an unclosed tool call. Inkling's user
+    # opener <|message_user|> too: Inkling has no eos, and a user image part misses the "<|content_text|>" marker.
+    role_stop_ids = {token_ids[t] for t in ("<|observation|>", "<|tool|>", "<|message_tool|>", "<｜tool▁outputs▁begin｜>",
+        "<｜tool▁output▁begin｜>") if t in token_ids}
     if token_ids.get("<|message_user|>") == Q_first: role_stop_ids.add(Q_first)
     role_stop_ids -= boundary_first
     boundary_first |= role_stop_ids
     inner_stop_ids = tuple(boundary_first | {Q_first})
 
-    # Mistral: the answer after a tool result follows [/TOOL_RESULTS] with no [/INST]; it runs to eos.
-    resume_id = token_ids.get("[/TOOL_RESULTS]")
-    resume_stop_ids = frozenset(inner_stop_ids) | {token_ids.get("[TOOL_RESULTS]")}
+    # Mistral / DeepSeek: the answer after a tool result follows the result closer with no assistant marker.
+    resume_ids = [token_ids[t] for t in
+        ("[/TOOL_RESULTS]", "<｜tool▁outputs▁end｜>", "<｜tool▁output▁end｜>") if t in token_ids]
+    resume_stop_ids = frozenset(inner_stop_ids) | {token_ids.get(t) for t in
+        ("[TOOL_RESULTS]", "<｜tool▁outputs▁begin｜>", "<｜tool▁output▁begin｜>", "<｜tool▁outputs▁end｜>")}
+    # A response marker inside the answer (response_part="</think>") owns the post-tool answer too, even when
+    # truncation cut it off, so resume only when the marker is the template's own assistant opener.
+    if resume_ids and not _auto_parts:
+        try:
+            _auto_A = get_chat_template_parts(processor)[1].strip()
+            _given_A = response_part.strip()
+            if not (_auto_A.startswith(_given_A) or _given_A.startswith(_auto_A)): resume_ids = []
+        except Exception:
+            pass
+    # R1 wraps all results once: a row holding its opener resumes only after the outer closer. R1 and V3.1 share
+    # a vocab, so a packed chunk with neither wrapper marker follows the tokenizer's template.
+    r1_outputs = (token_ids.get("<｜tool▁outputs▁begin｜>"), token_ids.get("<｜tool▁outputs▁end｜>"))
+    _template = getattr(processor, "chat_template", None) or getattr(tokenizer, "chat_template", None)
+    r1_template = r1_outputs[1] is not None and "<｜tool▁outputs▁end｜>" in str(_template or "")
     # Harmony (gpt-oss): the auto-detected marker is the final channel, but a tool call
     # "<|start|>assistant to=functions.x ... <|call|>" is the model's output too.
     harmony_call = None
@@ -1564,10 +1581,15 @@ def train_on_responses_only(
                 j += 1
             pass
 
-            if resume_id is not None and resume_id in input_ids:
+            if not resume_ids: resume_id = None
+            elif r1_template or (r1_outputs[0] is not None and r1_outputs[0] in input_ids): resume_id = r1_outputs[1]
+            else: resume_id = next((i for i in resume_ids if i in input_ids), None)
+            if resume_id is not None:
                 for c in [i for i, t in enumerate(input_ids) if t == resume_id]:
                     j = c + 1
                     while j < n and input_ids[j] not in resume_stop_ids: j += 1
+                    # The response marker owns this answer (response_part="</think>" keeps the reasoning masked).
+                    if j < n and input_ids[j] == A_first and input_ids[j : j + len_A_must] == A_must: continue
                     if j < n and input_ids[j] == eos_token_id: j += 1
                     if j > c + 1: spans.append((c + 1, j))
                 spans.sort()
@@ -3386,25 +3408,109 @@ def _batched_columns(dataset):
 pass
 
 
-def _prompt_completion_boundary(prompt_ids, pc_ids):
-    # "Answer: " + "two" tokenizes "Answer:", " two": start where the tokenizations diverge (huggingface/trl#7463).
-    n = min(len(prompt_ids), len(pc_ids))
-    if pc_ids[:n] == prompt_ids[:n]: return n
-    shared = 0
-    while shared < n and prompt_ids[shared] == pc_ids[shared]: shared += 1
-    global _PROMPT_COMPLETION_BOUNDARY_WARNED
-    if not _PROMPT_COMPLETION_BOUNDARY_WARNED:
-        _PROMPT_COMPLETION_BOUNDARY_WARNED = True
-        print(
-            "Unsloth: Warning: the tokenized prompt is not a prefix of the tokenized prompt + completion, "
-            "usually because the prompt ends in a space or newline that merges with the completion's first "
-            "token, or because the chat template renders the prompt alone differently. The completion is "
-            "trained from where they diverge, as in TRL. To avoid it, end the prompt on a token boundary "
-            "and start the completion with the whitespace instead (\"Answer:\" + \" two\")."
-        )
-    return shared
+# Prompt ids that must continue pc_ids after a skipped span; a shorter unmatched tail counts as a merge.
+_PROMPT_COMPLETION_ANCHOR = 4
+
+
+def _match_len(a, i, b, j, step = 64):
+    # len of the common run a[i:], b[j:]; chunked slice compares instead of a per-id Python loop.
+    n, k = min(len(a) - i, len(b) - j), 0
+    while k + step <= n and a[i + k : i + k + step] == b[j + k : j + k + step]: k += step
+    while k < n and a[i + k] == b[j + k]: k += 1
+    return k
 pass
-_PROMPT_COMPLETION_BOUNDARY_WARNED = False
+
+
+def _z_function(s):
+    # z[k] = length of the longest common prefix of s and s[k:] (z[0] = len(s)).
+    n = len(s)
+    z, l, r = [0] * n, 0, 0
+    if n: z[0] = n
+    for k in range(1, n):
+        if k < r: z[k] = min(r - k, z[k - l])
+        while k + z[k] < n and s[z[k]] == s[k + z[k]]: z[k] += 1
+        if k + z[k] > r: l, r = k, k + z[k]
+    return z
+pass
+
+
+def _find_run(seq, run, start, stop):
+    # First s in [start, stop) with seq[s : s + len(run)] == run, else -1.
+    if not run or start >= stop:
+        return -1
+    first, width = run[0], len(run)
+    while True:
+        try:
+            start = seq.index(first, start, stop)
+        except ValueError:
+            return -1
+        if seq[start : start + width] == run:
+            return start
+        start += 1
+pass
+
+
+def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_ANCHOR, realign = True):
+    # "Answer: " + "two" tokenizes "Answer:", " two": start where they diverge (huggingface/trl#7463).
+    # GPT-OSS drops tool-calling turns' analysis once a final answer follows: skip each deleted prompt span.
+    # realign=False (plain strings, no template): keep the first divergence, as TRL does.
+    p = prompt_ids if type(prompt_ids) is list else list(prompt_ids)
+    q = pc_ids if type(pc_ids) is list else list(pc_ids)
+    n = min(len(p), len(q))
+    if q[:n] == p[:n]: return n
+    i = j = _match_len(p, 0, q, 0)
+    deleted = False
+    while realign and i < len(p) and j < len(q):
+        d = _find_run(p, q[j : j + anchor], i + 1, len(p) - anchor + 1) if len(q) - j >= anchor else -1
+        if d < 0:
+            break
+        k = _match_len(p, d, q, j)
+        i, j, deleted = d + k, j + k, True
+    kind = "deleted" if deleted else "diverge"
+    # Short tail = merged token or prompt-only closers (Gemma 4 "<turn|>\n"); long = rewrite (Mistral v0.3 system):
+    # start after the pc_ids match agreeing with most of the prompt's tail, not an earlier turn or an echo.
+    tails = []
+    if realign and len(p) - i >= anchor:
+        r = _find_run(q, p[-anchor:], j, len(q) - anchor + 1)
+        while r >= 0:
+            tails.append(r)
+            r = _find_run(q, p[-anchor:], r + 1, len(q) - anchor + 1)
+    tails = [r for r in tails if r + anchor <= j + len(p) - i] or tails
+    if tails:
+        p_rev, q_rev = p[::-1], q[::-1]
+        # Ids of the prompt's tail that pc_ids repeats just before tails[r] + anchor.
+        if len(tails) <= 16:
+            tail_match = lambda r: _match_len(p_rev, anchor, q_rev, len(q) - r)
+        else:
+            # Repetitive prompts give O(n) candidates: score all in one linear Z pass, not O(n) each.
+            z = _z_function(p_rev + [object()] + q_rev)[len(p) + 1 :]
+            tail_match = lambda r: z[len(q) - r - anchor]
+        kind, j = "unaligned", max(tails, key = tail_match) + anchor
+    if kind not in _PROMPT_COMPLETION_BOUNDARY_WARNED:
+        _PROMPT_COMPLETION_BOUNDARY_WARNED.add(kind)
+        if kind == "deleted":
+            print(
+                "Unsloth: Warning: the chat template renders earlier turns of the prompt differently once the "
+                "completion is appended (for example GPT-OSS drops the analysis text of tool-calling turns when "
+                "a final answer follows). The deleted text is skipped and the completion is trained from the end "
+                "of the prompt's remaining tokens, so the prompt, tool calls and tool results stay masked."
+            )
+        elif kind == "unaligned":
+            print(
+                "Unsloth: Warning: the chat template renders earlier turns into different tokens once the completion "
+                "is appended; the completion is trained from where the prompt's last tokens end. Check these labels."
+            )
+        else:
+            print(
+                "Unsloth: Warning: the tokenized prompt is not a prefix of the tokenized prompt + completion, "
+                "usually because the prompt ends in a space or newline that merges with the completion's first "
+                "token, or because the chat template renders the prompt alone differently. The completion is "
+                "trained from where they diverge, as in TRL. To avoid it, end the prompt on a token boundary "
+                "and start the completion with the whitespace instead (\"Answer:\" + \" two\")."
+            )
+    return j
+pass
+_PROMPT_COMPLETION_BOUNDARY_WARNED = set()
 
 
 def _check_batch_lengths(batch_rows, *columns):
@@ -3806,9 +3912,22 @@ def sft_prepare_dataset(
                 return text
             return text + _text_eos
 
+        # The tokenizer's own truncation keeps the start, so keep_end slices the end here, as the other row layouts do.
+        text_keep_end = do_truncation and isinstance(max_seq_length, int) and max_seq_length > 0 and \
+            getattr(args, "truncation_mode", "keep_start") == "keep_end" and \
+            not locals().get("_unsloth_wrapped_packing", False)
+        text_cut = slice(-max_seq_length, None) if text_keep_end else None
+
         def _tokenize(example):
             texts = example[dataset_text_field] if not do_formatting_func else formatting_func(example)
             texts = [_with_eos(t) for t in texts] if isinstance(texts, (list, tuple)) else _with_eos(texts)
+            if text_keep_end:
+                full = tokenizer(
+                    texts, return_token_type_ids = _needs_token_type_ids, add_special_tokens = add_special_tokens,
+                )
+                if isinstance(texts, str):
+                    return {k: v[text_cut] for k, v in full.items()}
+                return {k: [row[text_cut] for row in v] for k, v in full.items()}
             return tokenizer(
                 texts,
                 truncation = do_truncation,
@@ -3889,7 +4008,7 @@ def sft_prepare_dataset(
                 getattr(args, "truncation_mode", "keep_start") == "keep_end" else slice(None, max_seq_length)
 
             def _pc_result(prompt_ids, pc_ids, pc_masks, labels):
-                n_prompt = _prompt_completion_boundary(prompt_ids, pc_ids)
+                n_prompt = _prompt_completion_boundary(prompt_ids, pc_ids, realign = _is_conv)
                 completion_mask = [0] * n_prompt + [1] * (len(pc_ids) - n_prompt)
                 result = {"input_ids": pc_ids, "completion_mask": completion_mask}
                 if assistant_only_loss:

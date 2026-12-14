@@ -14,7 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""train_on_responses_only around tool turns: GLM <|observation|>, Mistral [/TOOL_RESULTS], gpt-oss tool calls."""
+"""train_on_responses_only around tool turns: GLM <|observation|>, Mistral [/TOOL_RESULTS], gpt-oss tool calls, DeepSeek tool outputs."""
 
 import re
 
@@ -82,6 +82,93 @@ def test_mistral_answer_after_tool_results_is_trained(last_response_only, expect
     ) == expected
 
 
+DEEPSEEK = ("<｜User｜>", "<｜Assistant｜>", "<｜end▁of▁sentence｜>", "<｜tool▁outputs▁begin｜>",
+    "<｜tool▁output▁begin｜>", "<｜tool▁output▁end｜>", "<｜tool▁outputs▁end｜>")
+
+
+@pytest.mark.parametrize("results", [
+    "<｜tool▁outputs▁begin｜><｜tool▁output▁begin｜>R1<｜tool▁output▁end｜>\n"
+    "<｜tool▁output▁begin｜>R2<｜tool▁output▁end｜><｜tool▁outputs▁end｜>",
+    "<｜tool▁output▁begin｜>R1<｜tool▁output▁end｜><｜tool▁output▁begin｜>R2<｜tool▁output▁end｜>",
+], ids = ["r1", "v3.1"])
+@pytest.mark.parametrize("last_response_only", [False, True])
+def test_deepseek_answer_after_tool_results_is_trained(results, last_response_only):
+    user, assistant, eos = DEEPSEEK[:3]
+    text = f"{user}Q{assistant}CALL{eos}{results}ANSWER{eos}{user}Q2"
+    expected = f"ANSWER{eos}" if last_response_only else f"CALL{eos}ANSWER{eos}"
+    assert _trained(
+        DEEPSEEK, text, user, assistant, eos = eos, last_response_only = last_response_only,
+    ) == expected
+
+
+@pytest.mark.parametrize("last_response_only", [False, True])
+def test_deepseek_r1_row_cut_inside_the_tool_results_trains_no_result_text(last_response_only):
+    user, assistant, eos = DEEPSEEK[:3]
+    text = (f"{user}Q{assistant}CALL{eos}<｜tool▁outputs▁begin｜><｜tool▁output▁begin｜>R1<｜tool▁output▁end｜>\n"
+        "<｜tool▁output▁begin｜>R")
+    assert _trained(
+        DEEPSEEK, text, user, assistant, eos = eos, last_response_only = last_response_only,
+    ) == f"CALL{eos}"
+
+
+@pytest.mark.parametrize("template, expected", [
+    ("<｜tool▁outputs▁end｜><｜tool▁output▁end｜>", ""), ("<｜tool▁output▁end｜>", "\nX<｜end▁of▁sentence｜>"),
+], ids = ["r1", "v3.1"])
+def test_deepseek_chunk_without_wrapper_markers_follows_the_template(monkeypatch, template, expected):
+    monkeypatch.setattr(_Tokenizer, "chat_template", template, raising = False)
+    user, assistant, eos = DEEPSEEK[:3]
+    text = "R1<｜tool▁output▁end｜>\nX<｜end▁of▁sentence｜>"
+    assert _trained(DEEPSEEK, text, user, assistant, eos = eos) == expected
+
+
+@pytest.mark.parametrize("last_response_only", [False, True])
+def test_explicit_response_marker_keeps_reasoning_after_a_tool_result_masked(last_response_only):
+    user, assistant, eos = DEEPSEEK[:3]
+    text = (f"{user}Q{assistant}</think>CALL{eos}<｜tool▁output▁begin｜>R<｜tool▁output▁end｜>"
+        f"<think>why</think>ANSWER{eos}{user}Q2")
+    expected = f"ANSWER{eos}" if last_response_only else f"CALL{eos}ANSWER{eos}"
+    assert _trained(
+        DEEPSEEK + ("</think>",), text, user, "</think>", eos = eos, last_response_only = last_response_only,
+    ) == expected
+
+
+@pytest.mark.parametrize("last_response_only", [False, True])
+def test_deepseek_v3_results_after_an_unclosed_call_are_masked(monkeypatch, last_response_only):
+    monkeypatch.setattr(_Tokenizer, "chat_template", "<｜tool▁outputs▁end｜>", raising = False)
+    user, assistant, eos = DEEPSEEK[:3]
+    text = (f"{user}Q{assistant}CALL<｜tool▁outputs▁begin｜><｜tool▁output▁begin｜>R<｜tool▁output▁end｜>"
+        f"<｜tool▁outputs▁end｜>ANSWER{eos}{user}Q2")
+    expected = f"ANSWER{eos}" if last_response_only else f"CALLANSWER{eos}"
+    assert _trained(DEEPSEEK, text, user, assistant, eos = eos, last_response_only = last_response_only) == expected
+
+
+def test_deepseek_r1_row_keeps_its_wrapper_under_a_v3_1_template(monkeypatch):
+    monkeypatch.setattr(_Tokenizer, "chat_template", "<｜tool▁output▁end｜>", raising = False)
+    user, assistant, eos = DEEPSEEK[:3]
+    text = (f"{user}Q{assistant}CALL{eos}<｜tool▁outputs▁begin｜><｜tool▁output▁begin｜>R1<｜tool▁output▁end｜>\n"
+        f"<｜tool▁output▁begin｜>R2<｜tool▁output▁end｜><｜tool▁outputs▁end｜>ANSWER{eos}")
+    assert _trained(DEEPSEEK, text, user, assistant, eos = eos) == f"CALL{eos}ANSWER{eos}"
+
+
+@pytest.mark.parametrize("response_part, expected", [
+    ("<｜Assistant｜>", "<think>why"), ("</think>", ""),
+])
+def test_truncated_post_tool_reasoning_stays_behind_an_inner_response_marker(response_part, expected):
+    transformers = pytest.importorskip("transformers")
+    try:
+        tokenizer = transformers.AutoTokenizer.from_pretrained("unsloth/DeepSeek-R1-0528")
+    except Exception as e:  # offline runner
+        pytest.skip(f"cannot load unsloth/DeepSeek-R1-0528: {e}")
+    text = ("<｜User｜>Q<｜Assistant｜>CALL<｜end▁of▁sentence｜><｜tool▁outputs▁begin｜><｜tool▁output▁begin｜>R"
+        "<｜tool▁output▁end｜><｜tool▁outputs▁end｜><think>why")
+    input_ids = tokenizer(text, add_special_tokens = False).input_ids
+    labels = train_on_responses_only(
+        None, tokenizer = tokenizer, return_function = True,
+        instruction_part = "<｜User｜>", response_part = response_part,
+    )({"input_ids": [input_ids]})["labels"][0]
+    assert tokenizer.decode([label for label in labels if label != -100]).replace("CALL<｜end▁of▁sentence｜>", "") == expected
+
+
 TOOLS = [{"type": "function", "function": {
     "name": "multiply", "description": "Multiply.",
     "parameters": {"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}},
@@ -99,6 +186,8 @@ TOOL_CHAT = [
     ("unsloth/GLM-4.5-Air", "<arg_value>77</arg_value>"),
     ("unsloth/Mistral-Small-3.2-24B-Instruct-2506", '{"a": 77, "b": 88}'),
     ("unsloth/gpt-oss-20b", '{"a": 77, "b": 88}<|call|>'),
+    ("unsloth/DeepSeek-V3.1", '{"a": 77, "b": 88}'),
+    ("unsloth/DeepSeek-R1-0528", '{"a": 77, "b": 88}'),
 ])
 def test_cached_tokenizer_tool_conversation(repo, call_text):
     transformers = pytest.importorskip("transformers")
@@ -106,7 +195,11 @@ def test_cached_tokenizer_tool_conversation(repo, call_text):
         tokenizer = transformers.AutoTokenizer.from_pretrained(repo)
     except Exception as e:  # offline runner
         pytest.skip(f"cannot load {repo}: {e}")
-    text = tokenizer.apply_chat_template(TOOL_CHAT, tools = TOOLS, tokenize = False)
+    chat = TOOL_CHAT
+    if "DeepSeek" in repo:  # these templates concatenate the arguments as a JSON string
+        function = {"name": "multiply", "arguments": '{"a": 77, "b": 88}'}
+        chat = [TOOL_CHAT[0], TOOL_CHAT[1] | {"tool_calls": [CALL | {"function": function}]}, *TOOL_CHAT[2:]]
+    text = tokenizer.apply_chat_template(chat, tools = TOOLS, tokenize = False)
     input_ids = tokenizer(text, add_special_tokens = False).input_ids
     labels = train_on_responses_only(None, tokenizer = tokenizer, return_function = True)(
         {"input_ids": [input_ids]}
