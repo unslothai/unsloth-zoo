@@ -2826,6 +2826,19 @@ def _match_len(a, i, b, j, step = 64):
 pass
 
 
+def _z_function(s):
+    # z[k] = length of the longest common prefix of s and s[k:] (z[0] = len(s)).
+    n = len(s)
+    z, l, r = [0] * n, 0, 0
+    if n: z[0] = n
+    for k in range(1, n):
+        if k < r: z[k] = min(r - k, z[k - l])
+        while k + z[k] < n and s[z[k]] == s[k + z[k]]: z[k] += 1
+        if k + z[k] > r: l, r = k, k + z[k]
+    return z
+pass
+
+
 def _find_run(seq, run, start, stop):
     # First s in [start, stop) with seq[s : s + len(run)] == run, else -1.
     if not run or start >= stop:
@@ -2871,7 +2884,12 @@ def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_
     if tails:
         p_rev, q_rev = p[::-1], q[::-1]
         # Ids of the prompt's tail that pc_ids repeats just before tails[r] + anchor.
-        tail_match = lambda r: _match_len(p_rev, anchor, q_rev, len(q) - r)
+        if len(tails) <= 16:
+            tail_match = lambda r: _match_len(p_rev, anchor, q_rev, len(q) - r)
+        else:
+            # Repetitive prompts give O(n) candidates: score all in one linear Z pass, not O(n) each.
+            z = _z_function(p_rev + [object()] + q_rev)[len(p) + 1 :]
+            tail_match = lambda r: z[len(q) - r - anchor]
         kind, j = "unaligned", max(tails, key = tail_match) + anchor
     if kind not in _PROMPT_COMPLETION_BOUNDARY_WARNED:
         _PROMPT_COMPLETION_BOUNDARY_WARNED.add(kind)
