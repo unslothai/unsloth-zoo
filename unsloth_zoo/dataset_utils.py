@@ -465,13 +465,14 @@ def get_chat_template_parts(tokenizer):
                 # shares with the user marker separates turns only when that marker starts with it (no leading "\n").
                 # It must also never open a user or tool message: checked on a rendered call, result, answer, user.
                 _instr = instruction_part.lstrip()
-                _R = "⁠RESULTPROBE5m⁠"
+                # A tool header can carry the tool's name: a name of its own keeps it apart from the call.
+                _R, _TN = "⁠RESULTPROBE5m⁠", "⁠TOOLNAMEPROBE2x⁠"
                 try:
                     _full = render_tok.apply_chat_template(
                         [{"role": "user", "content": uwrap(U)},
                          {"role": "assistant", "content": "", "tool_calls": [
                              {"type": "function", "id": "call0", "function": {"name": _fn, "arguments": {}}}]},
-                         {"role": "tool", "tool_call_id": "call0", "name": _fn, "content": _R},
+                         {"role": "tool", "tool_call_id": "call0", "name": _TN, "content": _R},
                          {"role": "assistant", "content": awrap(A)}, {"role": "user", "content": uwrap(U)}],
                         tools = [{"type": "function", "function": {
                             "name": _fn, "description": "Probe.", "parameters": {"type": "object", "properties": {}}}}],
@@ -481,8 +482,8 @@ def get_chat_template_parts(tokenizer):
                     _full = ""
                 def _opens_other(m):
                     for i in starts(_full, m):
-                        nxt = [(p, x) for x in (U, _R, A, _fn) for p in [_full.find(x, i + len(m))] if p != -1]
-                        if nxt and min(nxt)[1] in (U, _R): return True
+                        nxt = [(p, x) for x in (U, _R, _TN, A, _fn) for p in [_full.find(x, i + len(m))] if p != -1]
+                        if nxt and min(nxt)[1] in (U, _R, _TN): return True
                     return False
                 def _distinct(m):
                     m = m.lstrip()

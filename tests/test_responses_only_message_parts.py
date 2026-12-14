@@ -80,7 +80,7 @@ GLIMMER = (
 MSGS = [
     {"role": "user", "content": "Q1 alpha"},
     {"role": "assistant", "content": "", "tool_calls": [{"type": "function", "function": {"name": "lookupfn", "arguments": {}}}]},
-    {"role": "tool", "content": "TOOLRESULT"},
+    {"role": "tool", "name": "lookupfn", "content": "TOOLRESULT"},
     {"role": "assistant", "content": "ANSWERONE"},
     {"role": "user", "content": "Q2 bravo"},
     {"role": "assistant", "reasoning_content": "REASONTWO", "content": "ANSWERTWO"},
@@ -248,9 +248,11 @@ TOOL_SHARED = (
 )
 
 
-def test_shortened_marker_never_opens_a_tool_result():
+@pytest.mark.parametrize("named", [False, True])
+def test_shortened_marker_never_opens_a_tool_result(named):
     tok = _tokenizer(TOOL_SHARED_SPECIALS)
-    tok.chat_template = TOOL_SHARED
+    tok.chat_template = TOOL_SHARED.replace("'<|start|>tool<|message|>'", "'<|start|>tool ' + m['name'] + '<|message|>'") \
+        if named else TOOL_SHARED
     ins, res = get_chat_template_parts(tok)
     assert res.startswith("<|start|>assistant"), res
     trained, masked = _trained(tok, ins, res)
