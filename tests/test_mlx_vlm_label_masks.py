@@ -4462,7 +4462,7 @@ def test_glm4v_pipeline_positions_equal_its_upstream_rope_index(arch):
 
 
 def test_glm_ocr_pipeline_positions_cover_every_image_in_a_row():
-    """glm_ocr has its own builder; it must give every image in a row its grid, or later images read as text and the next row takes the wrong grid."""
+    """Every image in a row gets its own grid, not just the first."""
     from unsloth_zoo.mlx.utils import _vlm_positions_for_compile
 
     start, end, image = 59256, 59257, 59280
@@ -4478,7 +4478,7 @@ def test_glm_ocr_pipeline_positions_cover_every_image_in_a_row():
     built = np.asarray(_vlm_positions_for_compile(
         {"input_ids": ids, "attention_mask": mask, "image_grid_thw": grids}, config)["position_ids"])
 
-    # transformers' GlmOcrModel.get_rope_index on this batch: (t, h, w) per row.
+    # transformers' GlmOcrModel.get_rope_index on this batch.
     expected = [
         [[0, 1, 2, 3, 3, 3, 3, 5, 6, 7, 8, 8, 8, 8, 8, 8, 11, 12, 13],
          [0, 1, 2, 3, 3, 4, 4, 5, 6, 7, 8, 8, 8, 9, 9, 9, 11, 12, 13],
