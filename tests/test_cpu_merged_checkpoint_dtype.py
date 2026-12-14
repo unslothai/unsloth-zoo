@@ -14,10 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU merged_16bit saves of float32 weights are written in the checkpoint's own 16-bit dtype, as on GPU: a bfloat16
-checkpoint trained in float32 on a CPU without native bfloat16 stays bfloat16 (float16 turned values past 65504 into
-inf, and Gemma-3 then generated NaN logits). Float32 checkpoints keep bfloat16 where it is native, else float16.
-Every checkpoint is built locally: no hub access."""
+"""CPU merged_16bit saves keep a bfloat16 or float16 checkpoint's own dtype, even when trained in float32."""
 
 import glob
 import json
@@ -29,7 +26,6 @@ import torch
 _RANK_VARS = ("LOCAL_WORLD_SIZE", "MPI_LOCALNRANKS", "OMPI_COMM_WORLD_LOCAL_SIZE", "MV2_COMM_WORLD_LOCAL_SIZE",
               "WORLD_SIZE", "PMI_SIZE", "OMPI_COMM_WORLD_SIZE", "MV2_COMM_WORLD_SIZE")
 _EMBEDDING = "model.embed_tokens.weight"
-# LoRA or full finetuning, saved streamed from the live model or through the full merged copy (push_to_hub_merged's).
 _PATHS = ["lora-streamed", "lora-copied", "full-streamed", "full-copied"]
 
 
