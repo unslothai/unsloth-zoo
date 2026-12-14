@@ -5800,20 +5800,16 @@ def _render_mlx_messages(target, messages, *, is_vlm=False, row=None):
     messages = _normalize_mlx_messages(messages, is_vlm=False)
     if isinstance(messages, str):
         return messages
-    template_kwargs = {}
+    template_kwargs = {"add_generation_prompt": False}
     tools = _mlx_row_tools(row)
     if tools is not None:
         template_kwargs["tools"] = tools
     if isinstance(row, Mapping):
         template_kwargs.update(row.get("chat_template_kwargs") or {})
+    template_kwargs["tokenize"] = False
 
     try:
-        return tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=False,
-            **template_kwargs,
-        )
+        return tokenizer.apply_chat_template(messages, **template_kwargs)
     except Exception as exc:
         raise RuntimeError(
             "Unsloth MLX text: failed to render chat messages with this "

@@ -1715,6 +1715,23 @@ def test_text_messages_row_tools_follow_trl(tools, expected):
     assert _trained_text_tokens(row) == expected
 
 
+@pytest.mark.parametrize(("template_kwargs", "expected"), [
+    ({"add_generation_prompt": False}, [9, 10, 1, 2, 20, 3, 4]),
+    ({"add_generation_prompt": True}, [9, 10, 1, 2, 20, 3, 4, 20]),
+    ({"tokenize": True}, [9, 10, 1, 2, 20, 3, 4]),
+])
+def test_text_messages_row_chat_template_kwargs_override_renderer_defaults(template_kwargs, expected):
+    row = {
+        "messages": [
+            {"role": "user", "content": "1 2"},
+            {"role": "assistant", "content": "3 4"},
+        ],
+        "chat_template_kwargs": template_kwargs,
+    }
+
+    assert _trained_text_tokens(row) == expected
+
+
 def test_text_conversational_prompt_completion_renders_one_conversation():
     row = {
         "prompt": [{"role": "user", "content": "1 2"}],
