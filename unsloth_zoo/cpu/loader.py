@@ -3025,7 +3025,6 @@ def save_pretrained_merged(self, save_directory, tokenizer = None, save_method =
     """CPU save_pretrained_merged: "lora" (adapters) or "merged_16bit" (float32 with dtype = torch.float32).
     push_to_hub also uploads to the repo save_directory, as on GPU."""
     _check_save_method(save_method)
-    push_args = (save_method, dict(kwargs))
     save_method = _merged_save_method(save_method, kwargs)
     for key in ("maximum_memory_usage", "temporary_location", "max_shard_size_gb"):
         kwargs.pop(key, None)
@@ -3036,8 +3035,21 @@ def save_pretrained_merged(self, save_directory, tokenizer = None, save_method =
     if tokenizer is not None:
         tokenizer.save_pretrained(save_directory)
     if push_to_hub:
-        push_to_hub_merged(self, save_directory, tokenizer, push_args[0], token = token, **push_args[1])
+        _upload_saved_directory(save_directory, token, kwargs)
     return save_directory
+
+
+def _upload_saved_directory(repo_id, token, kwargs):
+    # Upload what was just written (as the GPU path does): merging a second copy could run out of RAM after the
+    # streamed save succeeded.
+    from huggingface_hub import HfApi
+    private = kwargs.get("private")
+    _refuse_public_repo_for_private_push(repo_id, token, private)
+    api = HfApi(token = token)
+    api.create_repo(repo_id = repo_id, private = private, exist_ok = True)
+    hub = {k: kwargs[k] for k in ("revision", "create_pr", "commit_message", "commit_description") if k in kwargs}
+    hub.setdefault("commit_message", "Upload model trained with Unsloth")
+    api.upload_folder(folder_path = repo_id, repo_id = repo_id, repo_type = "model", **hub)
 
 
 def _refuse_public_repo_for_private_push(repo_id, token, private):

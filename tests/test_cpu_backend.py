@@ -939,41 +939,34 @@ def test_create_pr_puts_the_tokenizer_in_the_model_pr():
     assert calls[1][1]["create_pr"] is False and calls[1][1]["revision"] == "refs/pr/7"
 
 
+@pytest.mark.parametrize("save_method", ["lora", "merged_16bit"])
 @pytest.mark.parametrize("push_to_hub", [False, True])
-def test_save_pretrained_merged_pushes_only_when_asked(tmp_path, push_to_hub):
-    from types import SimpleNamespace
-    from unsloth_zoo.cpu.loader import save_pretrained_merged
-    calls = []
-    model = SimpleNamespace(
-        save_pretrained = lambda path, **kw: calls.append(("save", path)),
-        push_to_hub = lambda repo, **kw: calls.append(("push", repo, kw["token"])),
-    )
-    tokenizer = SimpleNamespace(
-        save_pretrained = lambda path, **kw: None,
-        push_to_hub = lambda repo, **kw: calls.append(("push_tokenizer", repo, kw["token"])),
-    )
-    save_pretrained_merged(
-        model, str(tmp_path / "user" / "m"), tokenizer, save_method = "lora", push_to_hub = push_to_hub, token = "tok",
-    )
-    expected = [("save", str(tmp_path / "user" / "m"))]
-    if push_to_hub:
-        expected += [("push", str(tmp_path / "user" / "m"), "tok"), ("push_tokenizer", str(tmp_path / "user" / "m"), "tok")]
-    assert calls == expected
-
-
-def test_save_pretrained_merged_float32_push_keeps_dtype_and_hub_options(monkeypatch, tmp_path):
+def test_save_pretrained_merged_uploads_the_saved_directory(monkeypatch, tmp_path, push_to_hub, save_method):
+    import huggingface_hub
     from types import SimpleNamespace
     from unsloth_zoo.cpu import loader
     calls = []
     monkeypatch.setattr(loader, "_save_merged", lambda model, path, method, **kw: calls.append(("save", method)))
-    monkeypatch.setattr(loader, "_refuse_public_repo_for_private_push", lambda *a: None)
-    pushed = SimpleNamespace(push_to_hub = lambda repo, **kw: calls.append(("push", kw["private"], kw.get("commit_message"))))
-    monkeypatch.setattr(loader, "_merged_copy", lambda model, method: (calls.append(("merge", method)) or pushed, False))
+    monkeypatch.setattr(loader, "_merged_copy", lambda *a: pytest.fail("push must not merge a second copy"))
+    monkeypatch.setattr(loader, "_refuse_public_repo_for_private_push", lambda repo, token, private: calls.append(("guard", private)))
+
+    class Api:
+        def __init__(self, token = None): calls.append(("api", token))
+        def create_repo(self, repo_id, private, exist_ok): calls.append(("create", repo_id, private))
+        def upload_folder(self, folder_path, repo_id, repo_type, **kw): calls.append(("upload", folder_path, repo_id, kw))
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    model = SimpleNamespace(save_pretrained = lambda path, **kw: calls.append(("save", "lora")))
+    tokenizer = SimpleNamespace(save_pretrained = lambda path, **kw: calls.append(("tokenizer",)))
+    repo = str(tmp_path / "m")
     loader.save_pretrained_merged(
-        SimpleNamespace(), str(tmp_path / "m"), None, save_method = "merged_16bit", push_to_hub = True,
-        dtype = torch.float32, private = True, commit_message = "msg",
+        model, repo, tokenizer, save_method = save_method, push_to_hub = push_to_hub, token = "tok",
+        dtype = torch.float32, private = True, create_pr = True, commit_message = "msg",
     )
-    assert calls == [("save", "merged_float32"), ("merge", "merged_float32"), ("push", True, "msg")]
+    expected = [("save", "merged_float32" if save_method == "merged_16bit" else "lora"), ("tokenizer",)]
+    if push_to_hub:
+        expected += [("guard", True), ("api", "tok"), ("create", repo, True),
+                     ("upload", repo, repo, {"create_pr": True, "commit_message": "msg"})]
+    assert calls == expected
 
 
 def test_gguf_imatrix_quants_fail_before_the_merge(monkeypatch, tmp_path):
