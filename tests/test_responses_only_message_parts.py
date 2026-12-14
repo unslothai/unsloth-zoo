@@ -429,5 +429,34 @@ def test_parts_are_joined_when_calls_need_tool_schemas():
     assert "fnone" in trained and "fntwo" in trained, trained
 
 
+def test_a_historical_turn_terminator_ends_the_turn():
+    # History closes with <|end_history|>, the final message with <|content_model_end_sampling|>.
+    tok = _tokenizer(INKLING_SPECIALS + ("<|end_history|>",))
+    tok.chat_template = INKLING.replace("{{ '<|content_model_end_sampling|>' }}",
+                                        "{{ '<|content_model_end_sampling|>' if loop.last else '<|end_history|>' }}")
+    msgs = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "AONE"}, {"role": "assistant", "content": "ATWO"}]
+    ids = tok(tok.apply_chat_template(msgs, tokenize = False), add_special_tokens = False).input_ids
+    fn = train_on_responses_only(None, tokenizer = tok, return_function = True, last_response_only = True)
+    labels = fn({"input_ids": [ids]})["labels"][0]
+    trained = tok.decode([i for i, label in zip(ids, labels) if label != -100])
+    assert "ATWO" in trained and "AONE" not in trained, trained
+
+
+def test_concurrent_detection_is_not_cut_short():
+    import threading
+    import unsloth_zoo.dataset_utils as du
+
+    tok = _tokenizer(INKLING_SPECIALS)
+    tok.chat_template = INKLING
+    du._validating_parts.on = True  # another thread's validation must not leak into this one
+    try:
+        out = []
+        t = threading.Thread(target = lambda: out.append(get_chat_template_parts(tok)[1]))
+        t.start(); t.join()
+    finally:
+        du._validating_parts.on = False
+    assert out == ["<|message_model|>"], out
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v", "-s"]))

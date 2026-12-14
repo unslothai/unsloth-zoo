@@ -210,14 +210,15 @@ def _stable_marker_edges(component, original, tokenizer):
 pass
 
 
-_validating_parts = False
+import threading as _threading
+# Per thread: concurrent detections for other tokenizers must not see one thread's validation.
+_validating_parts = _threading.local()
 
 
 def get_chat_template_parts(tokenizer):
     """Auto-detect (instruction_part, response_part) from the tokenizer's chat
     template, so train_on_responses_only needs no manual markers."""
     # All Unsloth Zoo code licensed under LGPLv3
-    global _validating_parts
     import re
     from collections import Counter
 
@@ -451,7 +452,7 @@ def get_chat_template_parts(tokenizer):
     # gpt-oss keeps its final-channel marker: train_on_responses_only handles its tool calls.
     # The validation below masks with the shorter marker, which can auto-detect again: never nest it.
     if response_part != asst_header and response_part.startswith(asst_header) and "<|channel|>" not in response_part \
-        and not _validating_parts:
+        and not getattr(_validating_parts, "on", False):
         _fn, _orig_response = "fnPROBE8w", response_part
         try:
             _call = render_tok.apply_chat_template(
@@ -512,7 +513,7 @@ def get_chat_template_parts(tokenizer):
                 # result masked on the rendered probe (a tool opener the masker does not stop at would leak).
                 if response_part != _orig_response:
                     try:
-                        _validating_parts = True
+                        _validating_parts.on = True
                         _ids = tok(_full, add_special_tokens = False).input_ids
                         _mask = train_on_responses_only(
                             None, instruction_part = strip_lead(instruction_part, " ", "\t").rstrip(" \t"),
@@ -526,7 +527,7 @@ def get_chat_template_parts(tokenizer):
                     except Exception:
                         response_part = _orig_response
                     finally:
-                        _validating_parts = False
+                        _validating_parts.on = False
         except Exception:
             response_part = _orig_response
 
@@ -1269,32 +1270,40 @@ def train_on_responses_only(
         _calls = [{"type": "function", "function": {"name": f, "arguments": {}}} for f in ("fnPartA", "fnPartB")]
         _tools = [{"type": "function", "function": {"name": f, "description": "Probe.",
             "parameters": {"type": "object", "properties": {}}}} for f in ("fnPartA", "fnPartB")]
-        # Two shapes split a turn into parts: reasoning then answer, and parallel tool calls.
-        for _reply, _first, _last in (({"reasoning_content": "rZ9", "content": "aZ9"}, "rZ9", "aZ9"),
-                                      ({"content": "", "tool_calls": _calls}, "fnPartA", "fnPartB")):
-            _text = ""
+        _probe2 = "⁠PARTPROBE2⁠"
+        def _render(_reply, _sentinels, _after):
             # Same content shapes as marker detection (some processors want structured parts), with and without
             # tool schemas; a shape counts only if every sentinel survives.
             for _uw, _aw in ((_str, _str), (_lst, _lst), (_lst, _str)):
+                _msgs = [{"role": "user", "content": _uw(_probe)},
+                         {"role": "assistant", **_reply, "content": _aw(_reply["content"])}]
+                if _after: _msgs.append({"role": "user", "content": _uw(_probe2)})
                 for _kw in ({}, {"tools": _tools}):
                     try:
-                        _out = _render_tok.apply_chat_template([{"role": "user", "content": _uw(_probe)},
-                            {"role": "assistant", **_reply, "content": _aw(_reply["content"])}], tokenize = False, **_kw)
+                        _out = _render_tok.apply_chat_template(_msgs, tokenize = False, **_kw)
                     except Exception:
                         continue
-                    if all(x in _out for x in (_probe, _first, _last)):
-                        _text = _out[_out.find(_probe):]
-                        break
-                if _text: break
-            if _text.count(response_part) < 2: continue
+                    if all(x in _out for x in _sentinels): return _out[_out.find(_probe):]
+            return ""
+        _ins = instruction_part.strip()
+        # Two shapes split a turn into parts: reasoning then answer, and parallel tool calls. The turn end is read
+        # off both a final and a historical assistant message, since a template may close them differently.
+        for _reply, _first, _last in (({"reasoning_content": "rZ9", "content": "aZ9"}, "rZ9", "aZ9"),
+                                      ({"content": "", "tool_calls": _calls}, "fnPartA", "fnPartB")):
+            _text = _render(_reply, (_probe, _first, _last), False)
+            _hist = _render(_reply, (_probe, _first, _last, _probe2), True)
+            if _text.count(response_part) < 2 or not _hist: continue
             _part_end = _text[_text.find(_first) + len(_first):]
             _part_end = _part_end[:_part_end.find(response_part)]
-            _turn_end = _text[_text.rfind(_last) + len(_last):]
-            _ids = [set(tokenizer(t, add_special_tokens = False).input_ids) if t else set() for t in (_turn_end, _part_end)]
-            _terminators = {i for i in _ids[0] if i in special_ids} - _ids[1]
-            if _terminators:
+            _hist = _hist[_hist.rfind(_last) + len(_last) : _hist.find(_probe2)]
+            if _ins and _ins in _hist: _hist = _hist[:_hist.rfind(_ins)]
+            _ends = [_text[_text.rfind(_last) + len(_last):], _hist]
+            _part_ids = set(tokenizer(_part_end, add_special_tokens = False).input_ids) if _part_end else set()
+            _terminators = [{i for i in (tokenizer(t, add_special_tokens = False).input_ids if t else [])
+                             if i in special_ids} - _part_ids for t in _ends]
+            if all(_terminators):
                 part_spans = True
-                turn_end_ids |= _terminators
+                turn_end_ids |= _terminators[0] | _terminators[1]
                 break
 
     def _ends_turn(row, start, end):
