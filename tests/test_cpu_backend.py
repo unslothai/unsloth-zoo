@@ -906,6 +906,17 @@ def test_gguf_push_to_hub_is_refused_before_the_merge(monkeypatch, tmp_path):
     assert merged == [] and not (tmp_path / "user").exists()
 
 
+def test_merged_push_to_hub_uploads_instead_of_saving_locally(monkeypatch, tmp_path):
+    from unsloth_zoo.cpu import loader
+    pushed = []
+    monkeypatch.setattr(loader, "push_to_hub_merged", lambda *a, **k: pushed.append((a, k)) or a[1])
+    monkeypatch.setattr(loader, "_save_merged", lambda *a, **k: pytest.fail("saved locally"))
+    repo = str(tmp_path / "user" / "m")
+    assert loader.save_pretrained_merged("model", repo, "tok", push_to_hub = True, token = "t", private = True) == repo
+    assert pushed == [(("model", repo, "tok", "merged_16bit"), {"token": "t", "private": True})]
+    assert not (tmp_path / "user").exists()
+
+
 def test_create_pr_puts_the_tokenizer_in_the_model_pr():
     from types import SimpleNamespace
     from unsloth_zoo.cpu.loader import push_to_hub_merged

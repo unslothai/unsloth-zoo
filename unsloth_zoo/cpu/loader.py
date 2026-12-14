@@ -2350,6 +2350,9 @@ def save_pretrained_merged(self, save_directory, tokenizer = None, save_method =
     _check_save_method(save_method)
     for key in ("maximum_memory_usage", "temporary_location", "max_shard_size_gb"):
         kwargs.pop(key, None)
+    if kwargs.pop("push_to_hub", False):
+        # As on GPU, save_directory is then the Hub repo id.
+        return push_to_hub_merged(self, save_directory, tokenizer, save_method, **kwargs)
     if save_method == "lora":
         self.save_pretrained(save_directory, **{k: v for k, v in kwargs.items() if k in ("safe_serialization", "max_shard_size")})
     else:
