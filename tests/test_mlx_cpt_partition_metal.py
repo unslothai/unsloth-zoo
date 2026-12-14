@@ -432,3 +432,18 @@ def test_reloaded_float16_cpt_embedding_trains_in_float32_and_outputs_float16(sa
     _unfreeze_saved_mlx_non_adapter_parameters(r, weights)
     assert r.model.embed_tokens.weight.dtype == mx.float32
     assert r.model.embed_tokens(mx.array([[1, 2]])).dtype == mx.float16
+
+
+def test_float16_tied_cpt_embedding_keeps_its_exact_type_for_head_resolution():
+    # Head and embedding lookups match exact types; a subclass would turn the tied head "unknown" and drop CCE.
+    from unsloth_zoo.mlx.utils import describe_output_head
+
+    m = _tiny(tied=True)
+    m.apply(lambda p: p.astype(mx.float16))
+    before = describe_output_head(m)
+    _peft(m, target_modules=["embed_tokens"], finetune_language_layers=False)
+    assert type(m.model.embed_tokens) is nn.Embedding
+    after = describe_output_head(m)
+    assert (after.status, after.raw) == (before.status, before.raw) == ("tied", True)
+    assert m.model.embed_tokens(mx.array([[1, 2]])).dtype == mx.float16
+    assert nn.Embedding(4, 2)(mx.array([1])).dtype == mx.float32  # other embeddings are untouched

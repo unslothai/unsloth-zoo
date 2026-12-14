@@ -9050,23 +9050,23 @@ def _partition_cpt_targets(model, target_modules, modules_to_save):
     return lora_targets, full_specs, lm_head_lora_path, desc
 
 
-_EMBEDDING_OUTPUT_CAST_CLASSES = {}
-
-
 def _cast_embedding_output(module, dtype):
     """Return embeddings in `dtype` from a float32 master embedding, as CUDA casts inputs_embeds back to the model dtype;
-    else the whole decoder runs in float32."""
+    else the whole decoder runs in float32. Wraps the class in place: exact-type checks find the embedding and tied head."""
     module._unsloth_full_module_dtype = dtype
     cls = type(module)
-    if not hasattr(module, "as_linear") or cls in _EMBEDDING_OUTPUT_CAST_CLASSES.values():
+    if not hasattr(module, "as_linear") or getattr(cls.__call__, "_unsloth_output_cast", False):
         return
-    sub = _EMBEDDING_OUTPUT_CAST_CLASSES.get(cls)
-    if sub is None:
-        def __call__(self, *args, **kwargs):
-            return cls.__call__(self, *args, **kwargs).astype(self._unsloth_full_module_dtype)
-        sub = type(cls.__name__, (cls,), {"__call__": __call__, "__module__": cls.__module__})
-        _EMBEDDING_OUTPUT_CAST_CLASSES[cls] = sub
-    module.__class__ = sub
+    original = cls.__call__
+
+    @wraps(original)
+    def __call__(self, *args, **kwargs):
+        out = original(self, *args, **kwargs)
+        cast = getattr(self, "_unsloth_full_module_dtype", None)
+        return out if cast is None else out.astype(cast)
+
+    __call__._unsloth_output_cast = True
+    cls.__call__ = __call__
 
 
 def _upcast_float16_full_module(module):
