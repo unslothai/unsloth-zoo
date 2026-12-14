@@ -1791,6 +1791,128 @@ def test_qwen4_prefill_scope_steps_aside(reason, monkeypatch, caplog):
     assert type(hc) is cls
 
 
+@_needs_qwen4
+@pytest.mark.parametrize("dtype, activation", [(mx.bfloat16, "sigmoid"), (mx.float16, "silu")])
+def test_qwen4_gdn_prefill_kernels_match_mlx_vlm_bitwise(dtype, activation, monkeypatch):
+    from mlx_vlm.models.cache import ArraysCache
+
+    cfg = SimpleNamespace(
+        hidden_size = 512, linear_num_key_heads = 2, linear_num_value_heads = 4,
+        linear_key_head_dim = 128, linear_value_head_dim = 128, linear_conv_kernel_dim = 4,
+        rms_norm_eps = 1e-6, output_gate_type = activation, hidden_act = "silu",
+    )
+    gdn = qwen4.Qwen4ExpGatedDeltaNet(cfg)
+    gdn.update(nn.utils.tree_map(lambda x: mx.random.normal(x.shape) * 0.1, gdn.parameters()))
+    gdn.set_dtype(dtype)
+    gdn.eval()
+
+    x0 = (mx.random.normal((1, 40, 512)) * 0.5).astype(dtype)
+    x1 = (mx.random.normal((1, 36, 512)) * 0.5).astype(dtype)
+    x2 = (mx.random.normal((2, 35, 512)) * 0.5).astype(dtype)
+    xs = (mx.random.normal((1, 12, 512)) * 0.5).astype(dtype)
+    mask = mx.ones((1, 40), dtype = mx.bool_)
+
+    def run_seq(use_scope):
+        c1, c2 = ArraysCache(2), ArraysCache(2)
+        c_pad = ArraysCache(2, left_padding = [1])
+        with decode.inference_scopes(gdn, ("speculative",)) if use_scope else contextlib.nullcontext():
+            if use_scope:
+                assert hasattr(type(gdn), "_unsloth_qwen4_prefill_native")
+                assert hasattr(type(gdn.norm), "_unsloth_qwen4_prefill_native")
+                assert decode._gdn_block_fits(gdn, xs, None, ArraysCache(2))
+            y0 = gdn(x0, cache = c1)
+            y1 = gdn(x1, cache = c1)
+            y2 = gdn(x2, cache = c2)
+            ys = gdn(xs, cache = c1)
+            ym = gdn(x0, mask = mask)
+            ypad = gdn(x0, cache = c_pad)
+            mx.eval(y0, y1, y2, ys, ym, ypad, c1.state, c2.state, c_pad.state)
+        return y0, y1, y2, ys, ym, ypad, c1.state, c2.state, c_pad.state
+
+    expected = run_seq(False)
+    prework_k, norm_k = decode._gdn_prefill_kernels()
+    counts = [0, 0]
+    def counted(idx, fn):
+        def wrap(*a, **kw):
+            counts[idx] += 1
+            return fn(*a, **kw)
+        return wrap
+    monkeypatch.setattr(decode, "_gdn_prefill_kernels", lambda: (counted(0, prework_k), counted(1, norm_k)))
+    monkeypatch.setattr(decode, "_QWEN4_PREFILL_VERDICTS", {})
+    got = run_seq(True)
+    for a, b in zip(got, expected):
+        _assert_same(a, b)
+    assert counts == [3, 5]
+    assert decode._QWEN4_PREFILL_VERDICTS[("gdn prework", 2, 4, 128, 128, 4, False, False, dtype)] is True
+    assert decode._QWEN4_PREFILL_VERDICTS[("gdn norm gate", 4, 128, dtype, activation == "sigmoid")] is True
+    assert type(gdn) is qwen4.Qwen4ExpGatedDeltaNet and type(gdn.norm) is qwen4.Qwen4ExpRMSNormGated
+
+    # Generalized head dims, conv_kernel_size, and non-Qwen4 GDN/RMSNormGated families match bitwise.
+    if dtype == mx.bfloat16:
+        from mlx_vlm.models.qwen3_5 import language as q35_vlm
+        from mlx_vlm.models.qwen3_next import language as q3n_vlm
+        from mlx_lm.models import qwen3_5 as q35_lm, qwen3_next as q3n_lm
+        from mlx_lm.models.cache import ArraysCache as LmArraysCache
+        family_cases = [
+            (qwen4.Qwen4ExpGatedDeltaNet, ArraysCache, 2, 4, 64, 96, 2),
+            (qwen4.Qwen4ExpGatedDeltaNet, ArraysCache, 1, 1, 1152, 64, 32),
+            (q35_vlm.Qwen3_5GatedDeltaNet, ArraysCache, 2, 4, 192, 256, 32),
+            (q3n_vlm.Qwen3NextGatedDeltaNet, ArraysCache, 2, 4, 64, 256, 2),
+            (q35_lm.GatedDeltaNet, LmArraysCache, 2, 4, 64, 64, 5),
+            (q3n_lm.Qwen3NextGatedDeltaNet, LmArraysCache, 2, 4, 128, 64, 4),
+        ]
+        for cls, cache_cls, hk, hv, dk, dv, ck in family_cases:
+            fcfg = SimpleNamespace(
+                hidden_size = 256, linear_num_key_heads = hk, linear_num_value_heads = hv,
+                linear_key_head_dim = dk, linear_value_head_dim = dv, linear_conv_kernel_dim = ck,
+                rms_norm_eps = 1e-6, output_gate_type = activation, hidden_act = "silu",
+                num_key_value_heads = hk, num_attention_heads = hv,
+            )
+            mod = cls(fcfg)
+            mod.update(nn.utils.tree_map(lambda t: mx.random.normal(t.shape) * 0.1, mod.parameters()))
+            mod.set_dtype(dtype); mod.eval()
+            xf = (mx.random.normal((1, 40, 256)) * 0.4).astype(dtype)
+            cf_ref, cf_got = cache_cls(2), cache_cls(2)
+            yf_ref = mod(xf, cache = cf_ref)
+            before = list(counts)
+            with decode.fused_qwen4_prefill(mod):
+                assert hasattr(type(mod), "_unsloth_qwen4_prefill_native")
+                assert hasattr(type(mod.norm), "_unsloth_qwen4_prefill_native")
+                yf_got = mod(xf, cache = cf_got)
+                yf_got2 = mod(xf, cache = cf_got)
+            yf_ref2 = mod(xf, cache = cf_ref)
+            mx.eval(yf_ref, yf_ref2, yf_got, yf_got2, cf_ref[0], cf_ref[1], cf_got[0], cf_got[1])
+            assert counts[0] >= before[0] + 2 and counts[1] >= before[1] + 2
+            _assert_same((yf_got, yf_got2, cf_got[0], cf_got[1]), (yf_ref, yf_ref2, cf_ref[0], cf_ref[1]))
+            assert type(mod) is cls
+
+    # Independent out-of-order scope exit (decode closes while prefill still holds gdn) restores cleanly.
+    dec_cm, pre_cm = decode.fused_decode_conv_silu(gdn), decode.fused_qwen4_prefill(gdn)
+    dec_cm.__enter__()
+    pre_cm.__enter__()
+    dec_cm.__exit__(None, None, None)
+    assert hasattr(type(gdn), "_unsloth_qwen4_prefill_native") and not hasattr(type(gdn), "_unsloth_decode_conv")
+    pre_cm.__exit__(None, None, None)
+    assert type(gdn) is qwen4.Qwen4ExpGatedDeltaNet and type(gdn.norm) is qwen4.Qwen4ExpRMSNormGated
+
+    # Mixed-precision in_proj_qkv returning fp32 must bypass the bf16/fp16 prework kernel and keep fp32 conv_state.
+    if dtype == mx.bfloat16:
+        orig_proj = gdn.in_proj_qkv
+        gdn.in_proj_qkv = lambda inp: orig_proj(inp).astype(mx.float32)
+        try:
+            c_ref, c_got = ArraysCache(2), ArraysCache(2)
+            y_ref = gdn(x0, cache = c_ref)
+            before_pre = counts[0]
+            with decode.fused_qwen4_prefill(gdn):
+                y_got = gdn(x0, cache = c_got)
+            mx.eval(y_ref, y_got, c_ref.state, c_got.state)
+            assert counts[0] == before_pre
+            assert c_got[0].dtype == mx.float32
+            _assert_same((y_got, c_got.state), (y_ref, c_ref.state))
+        finally:
+            gdn.in_proj_qkv = orig_proj
+
+
 def _qwen4_read(combine = True, lowrank = 160, bits = 4, group_size = 32, dtype = mx.bfloat16):
     module = _qwen4_hc(combine, lowrank = lowrank, dtype = dtype)
     nn.quantize(module, group_size = group_size, bits = bits)

@@ -100,6 +100,16 @@ def _class_namespace(cls):
     return vars(cls)
 
 
+def _loaded_module(name):
+    module = sys.modules.get(name)
+    if module is not None:
+        return module
+    parent_name, _, child = name.rpartition(".")
+    parent = _loaded_module(parent_name) if parent_name else None
+    attr = getattr(parent, child, None) if parent is not None else None
+    return attr if isinstance(attr, ModuleType) else None
+
+
 def _resolved_bindings(contract, *, report=True):
     """Resolve a `{module: {dotted name: fingerprint}}` contract, None pinning the name not the body.
 
@@ -112,7 +122,7 @@ def _resolved_bindings(contract, *, report=True):
     """
     holds, found = True, {}
     for module_name, names in contract.items():
-        module = sys.modules.get(module_name)
+        module = _loaded_module(module_name)
         if module is None:
             continue  # never imported, so no model instance can use it
         for path, expected in names.items():
@@ -1167,7 +1177,8 @@ def _decode_step_route(language, bound, update, update_window, update_recurrent,
                 or getattr(type(cache), "update_window", None) is not update_window
                 or getattr(type(cache), "update_recurrent", None) is not update_recurrent
                 or any(name in getattr(cache, "__dict__", ()) for name in ("update_window", "update_recurrent"))
-                or type(self.norm).__call__ is not norm_call or not _bindings_intact(bindings)):
+                or getattr(type(self.norm), "_unsloth_qwen4_prefill_native", type(self.norm)).__call__ is not norm_call
+                or not _bindings_intact(bindings)):
             return None
         B, K, Dk, Dv = inputs.shape[0], self.conv_kernel_size, self.head_k_dim, self.head_v_dim
         conv_state, state = cache[0], cache[1]
@@ -1347,8 +1358,12 @@ def fused_decode_conv_silu(model, *, _modules = None):
             if scopes > 1:
                 module._unsloth_decode_scopes = scopes - 1
                 continue
-            if type(module) is getattr(module, "_unsloth_decode_patched", None):
-                module.__class__ = module._unsloth_decode_native
+            patched = getattr(module, "_unsloth_decode_patched", None)
+            native = getattr(module, "_unsloth_decode_native", None)
+            if type(module) is patched:
+                module.__class__ = native
+            elif getattr(type(module), "_unsloth_qwen4_prefill_native", None) is patched and native is not None:
+                module.__class__ = _gdn_prefill_class(native, getattr(type(module), "_unsloth_gdn_prefill_spec", None))
             for name in ("_unsloth_decode_scopes", "_unsloth_decode_native",
                          "_unsloth_decode_patched", "_unsloth_decode_step_weight"):
                 module.__dict__.pop(name, None)
@@ -1564,17 +1579,70 @@ _QWEN4_PREFILL_CONTRACT = {
         "_row_invariant_quantized_projection": "75dc4975ef847716",
     },
 }
+class _GdnPrefillSpec(NamedTuple):
+    module: str
+    cls_name: str
+    call_owner: str
+    rms_qk: bool
+    eps_per_dim: bool
+    vlm_cache: bool
+    qkvz_merged: bool
+    pipelined: bool
+
+
+_GDN_PREFILL_SPECS = (
+    (_GdnPrefillSpec("mlx_vlm.models.qwen4_exp.language", "Qwen4ExpGatedDeltaNet", "mlx_vlm.models.qwen3_5.language",
+                     False, False, True, False, True),
+     {"mlx_vlm.models.qwen4_exp.language": {"Qwen4ExpGatedDeltaNet": None, "Qwen4ExpGatedDeltaNet._normalize_qk": "d228724d7745492b"},
+      "mlx_vlm.models.qwen3_5.language": {"Qwen3_5GatedDeltaNet.__call__": "f8deff65c803d4da"},
+      "mlx.nn": {"silu": "78867fdb7e42731c", "Conv1d.__call__": "e6c4e02415104dd1"}}),
+    (_GdnPrefillSpec("mlx_vlm.models.qwen3_5.language", "Qwen3_5GatedDeltaNet", "mlx_vlm.models.qwen3_5.language",
+                     True, True, True, False, True),
+     {"mlx_vlm.models.qwen3_5.language": {"Qwen3_5GatedDeltaNet": None, "Qwen3_5GatedDeltaNet.__call__": "f8deff65c803d4da",
+                                          "Qwen3_5GatedDeltaNet._normalize_qk": "f23945a25dd3df5f"},
+      "mlx.nn": {"silu": "78867fdb7e42731c", "Conv1d.__call__": "e6c4e02415104dd1"}}),
+    (_GdnPrefillSpec("mlx_vlm.models.qwen3_next.language", "Qwen3NextGatedDeltaNet", "mlx_vlm.models.qwen3_next.language",
+                     True, False, False, True, False),
+     {"mlx_vlm.models.qwen3_next.language": {"Qwen3NextGatedDeltaNet": None, "Qwen3NextGatedDeltaNet.__call__": "4b7531d9eddc4f1d"},
+      "mlx.nn": {"silu": "78867fdb7e42731c", "Conv1d.__call__": "e6c4e02415104dd1"}}),
+    (_GdnPrefillSpec("mlx_lm.models.qwen3_5", "GatedDeltaNet", "mlx_lm.models.qwen3_5",
+                     True, True, False, False, True),
+     {"mlx_lm.models.qwen3_5": {"GatedDeltaNet": None, "GatedDeltaNet.__call__": "0d6f97f05c2abfdc",
+                                "normalize_qk": "b39c1a91ede917c4"},
+      "mlx.nn": {"silu": "78867fdb7e42731c", "Conv1d.__call__": "e6c4e02415104dd1"}}),
+    (_GdnPrefillSpec("mlx_lm.models.qwen3_next", "Qwen3NextGatedDeltaNet", "mlx_lm.models.qwen3_next",
+                     True, True, False, True, False),
+     {"mlx_lm.models.qwen3_next": {"Qwen3NextGatedDeltaNet": None, "Qwen3NextGatedDeltaNet.__call__": "e9d6aae0d2a27411",
+                                   "normalize_qk": "b39c1a91ede917c4"},
+      "mlx.nn": {"silu": "78867fdb7e42731c", "Conv1d.__call__": "e6c4e02415104dd1"}}),
+)
+_GDN_NORM_PREFILL_SPECS = (
+    ("mlx_vlm.models.qwen4_exp.language", "Qwen4ExpRMSNormGated",
+     {"mlx_vlm.models.qwen4_exp.language": {"Qwen4ExpRMSNormGated": None, "Qwen4ExpRMSNormGated.__call__": "46820c5ac7651e4c"}}),
+    ("mlx_vlm.models.qwen3_5.language", "Qwen3_5RMSNormGated",
+     {"mlx_vlm.models.qwen3_5.language": {"Qwen3_5RMSNormGated": None, "Qwen3_5RMSNormGated.__call__": "7c0c74be3b59d596",
+                                          "_precise_swiglu": "d5cc9afa38657b66"}}),
+    ("mlx_vlm.models.qwen3_next.language", "Qwen3NextRMSNormGated",
+     {"mlx_vlm.models.qwen3_next.language": {"Qwen3NextRMSNormGated": None, "Qwen3NextRMSNormGated.__call__": "837e854d8f45f21c",
+                                             "_precise_swiglu": "d5cc9afa38657b66"}}),
+    ("mlx_lm.models.qwen3_next", "Qwen3NextRMSNormGated",
+     {"mlx_lm.models.qwen3_next": {"Qwen3NextRMSNormGated": None, "Qwen3NextRMSNormGated.__call__": "8a4b8ac466a982df",
+                                   "precise_swiglu": "3738cb319d8169f1"}}),
+)
 _QWEN4_PREFILL_CACHED = {"_qwen4_rms_norm": "4474fbab75e313c3", "_qwen4_hyper_pointwise": "5a6f9a76f981f7c0"}
 _QWEN4_PREFILL_LOCK = RLock()
 _QWEN4_PREFILL_VERDICTS = {}
 _QWEN4_PREFILL_BINDINGS = [None]
+_GDN_PREFILL_BINDINGS = {}
+_GDN_NORM_PREFILL_BINDINGS = {}
+_GDN_PREFILL_MAX_DIM = 4096
 # Below this many token rows MLX picks other reduction kernels; decode and verify widths stay native.
 _QWEN4_PREFILL_MIN_ROWS = 32
 _QWEN4_SAFE_MATH = {"math_mode": "safe"}
 
 
 def _qwen4_bindings(contract):
-    language = sys.modules.get("mlx_vlm.models.qwen4_exp.language")
+    language = _loaded_module("mlx_vlm.models.qwen4_exp.language")
     bindings = None if language is None else _resolved_bindings(contract)
     if bindings is None:
         return None
@@ -1738,42 +1806,474 @@ def _qwen4_hc_read(module, x, native):
 
 
 @functools.cache
+def _gdn_prefill_kernels():
+    if not mx.metal.is_available():
+        return None
+    header = nax._mlx_kernel_header("unary_ops.h")
+    binary = header and nax._mlx_kernel_header("binary_ops.h")
+    if not binary:
+        return None
+    try:
+        def _build_prework(use_tg):
+            rms_reduce = ("""
+                    acc_f = simd_sum(acc_f);
+                    threadgroup float partial[32];
+                    if (sg == 0) partial[lane] = 0.0f;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (lane == 0) partial[sg] = acc_f;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    acc_f = simd_sum(partial[lane]);""" if use_tg else """
+                    acc_f = simd_sum(acc_f);
+                    acc_f = simd_sum(lane == 0 ? acc_f : 0.0f);""")
+            l2_reduce = ("""
+                    if (DK <= 64) {
+                        threadgroup T sq_buf[64];
+                        for (uint p = 0; p < PASSES; ++p) {
+                            const uint base = (p * uint(TG) + lid) * 4u;
+                            for (uint i = 0; i < 4u; ++i) {
+                                const uint d = base + i;
+                                if (d < uint(DK)) sq_buf[d] = Square()(vals[p * 4u + i]);
+                            }
+                        }
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                        T seq_t = static_cast<T>(0);
+                        if (lane == 0) {
+                            for (uint d = 0; d < uint(DK); ++d) seq_t = Add()(sq_buf[d], seq_t);
+                        }
+                        total_t = simd_broadcast(seq_t, 0);
+                    } else {
+                        total_t = simd_sum(total_t);
+                        if (TG > 32) {
+                            threadgroup T partial_t[32];
+                            if (sg == 0) partial_t[lane] = static_cast<T>(0);
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                            if (lane == 0) partial_t[sg] = total_t;
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                            total_t = simd_sum(partial_t[lane]);
+                        }
+                    }""" if use_tg else "total_t = simd_sum(total_t);")
+            return mx.fast.metal_kernel(
+                name = "unsloth_gdn_prefill_prework" + ("_tg" if use_tg else ""),
+                input_names = ["qkv", "conv_state", "conv_w", "q_scale", "k_scale", "qk_eps", "s_len"],
+                output_names = ["q_out", "k_out", "v_out", "conv_out"],
+                header = header + binary, compile_options = _QWEN4_SAFE_MATH,
+                source = f"""
+            constexpr uint STATE = uint(CK) - 1u;
+            constexpr uint MAXD = uint(DK) > uint(DV) ? uint(DK) : uint(DV);
+            constexpr uint PASSES = (MAXD + uint(TG) * 4u - 1u) / (uint(TG) * 4u);
+            constexpr bool FULL = (PASSES == 1u && uint(DK) == uint(TG) * 4u && uint(DV) == uint(TG) * 4u);
+            const uint lid = thread_position_in_threadgroup.x;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint S_rt = uint(s_len[0]);
+            const uint batch_idx = threadgroup_position_in_grid.y / S_rt;
+            const uint row = threadgroup_position_in_grid.y % S_rt;
+            const uint logical_head = threadgroup_position_in_grid.z;
+            const bool is_q = logical_head < uint(HK);
+            const bool is_k = logical_head >= uint(HK) && logical_head < uint(2 * HK);
+            const uint head = is_q ? logical_head : (is_k ? logical_head - uint(HK) : logical_head - uint(2 * HK));
+            const uint dim = (is_q || is_k) ? uint(DK) : uint(DV);
+            const uint channel_base = is_q ? head * uint(DK)
+                                           : (is_k ? uint(HK) * uint(DK) + head * uint(DK)
+                                                   : uint(2 * HK) * uint(DK) + head * uint(DV));
+            T vals[PASSES * 4u];
+            float acc_f = 0.0f;
+            T total_t = static_cast<T>(0);
+            for (uint p = 0; p < PASSES; ++p) {{
+                const uint base = (p * uint(TG) + lid) * 4u;
+                for (uint i = 0; i < 4u; ++i) {{
+                    const uint d = base + i;
+                    if (FULL || d < dim) {{
+                        const uint ch = channel_base + d;
+                        float acc = 0.0f;
+                        for (uint tap = 0; tap < uint(CK); ++tap) {{
+                            const uint in_row = row + tap;
+                            const T xv = in_row < STATE
+                                ? conv_state[(size_t(batch_idx) * STATE + in_row) * uint(C) + ch]
+                                : qkv[(size_t(batch_idx) * S_rt + in_row - STATE) * uint(C) + ch];
+                            acc += float(xv) * float(conv_w[ch * uint(CK) + tap]);
+                        }}
+                        const T conv = static_cast<T>(acc);
+                        const T act = Multiply()(conv, static_cast<T>(Sigmoid()(conv)));
+                        vals[p * 4u + i] = act;
+                        if (is_q || is_k) {{
+                            if (RMS_QK) acc_f += float(act) * float(act);
+                            else total_t = Add()(Square()(act), total_t);
+                        }}
+                    }} else {{
+                        vals[p * 4u + i] = static_cast<T>(0);
+                    }}
+                }}
+            }}
+            if (is_q || is_k) {{
+                const size_t out_base = ((size_t(batch_idx) * S_rt + row) * uint(HK) + head) * uint(DK);
+                if (RMS_QK) {{
+                    {rms_reduce}
+                    const float inv_f = metal::precise::rsqrt(acc_f / float(DK) + qk_eps);
+                    for (uint p = 0; p < PASSES; ++p) {{
+                        const uint base = (p * uint(TG) + lid) * 4u;
+                        for (uint i = 0; i < 4u; ++i) {{
+                            const uint d = base + i;
+                            if (FULL || d < uint(DK)) {{
+                                const T normed = static_cast<T>(float(vals[p * 4u + i]) * inv_f);
+                                if (is_q) q_out[out_base + d] = Multiply()(q_scale, normed);
+                                else k_out[out_base + d] = Multiply()(k_scale, normed);
+                            }}
+                        }}
+                    }}
+                }} else {{
+                    {l2_reduce}
+                    const T inv_t = Rsqrt()(Add()(total_t, static_cast<T>(qk_eps)));
+                    for (uint p = 0; p < PASSES; ++p) {{
+                        const uint base = (p * uint(TG) + lid) * 4u;
+                        for (uint i = 0; i < 4u; ++i) {{
+                            const uint d = base + i;
+                            if (FULL || d < uint(DK)) {{
+                                const T normed = Multiply()(vals[p * 4u + i], inv_t);
+                                if (is_q) q_out[out_base + d] = Multiply()(normed, q_scale);
+                                else k_out[out_base + d] = normed;
+                            }}
+                        }}
+                    }}
+                }}
+            }} else {{
+                const size_t out_base = ((size_t(batch_idx) * S_rt + row) * uint(HV) + head) * uint(DV);
+                for (uint p = 0; p < PASSES; ++p) {{
+                    const uint base = (p * uint(TG) + lid) * 4u;
+                    for (uint i = 0; i < 4u; ++i) {{
+                        const uint d = base + i;
+                        if (FULL || d < uint(DV)) v_out[out_base + d] = vals[p * 4u + i];
+                    }}
+                }}
+            }}
+            if (row + STATE >= S_rt) {{
+                const uint state_row = row + STATE - S_rt;
+                const size_t raw_base = (size_t(batch_idx) * S_rt + row) * uint(C) + channel_base;
+                const size_t state_base = (size_t(batch_idx) * STATE + state_row) * uint(C) + channel_base;
+                for (uint p = 0; p < PASSES; ++p) {{
+                    const uint base = (p * uint(TG) + lid) * 4u;
+                    for (uint i = 0; i < 4u; ++i) {{
+                        const uint d = base + i;
+                        if (FULL || d < dim) conv_out[state_base + d] = qkv[raw_base + d];
+                    }}
+                }}
+            }}
+            """)
+
+        def _build_norm_gate(use_tg):
+            reduce_code = ("""
+            threadgroup float partial[32];
+            if (sg == 0) partial[lane] = 0.0f;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (lane == 0) partial[sg] = acc;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            acc = simd_sum(partial[lane]);""" if use_tg else "acc = simd_sum(lane == 0 ? acc : 0.0f);")
+            return mx.fast.metal_kernel(
+                name = "unsloth_gdn_prefill_norm_gate" + ("_tg" if use_tg else ""),
+                input_names = ["x", "z", "norm_w", "eps"], output_names = ["out"],
+                header = header + binary, compile_options = _QWEN4_SAFE_MATH,
+                source = f"""
+            constexpr bool FULL = (uint(DV) == uint(TG) * 4u);
+            const uint lid = thread_position_in_threadgroup.x;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint row = threadgroup_position_in_grid.y;
+            const uint hv = threadgroup_position_in_grid.z;
+            const size_t row_base = (size_t(row) * uint(HV) + hv) * uint(DV);
+            const uint base = lid * 4u;
+            float xv[4];
+            float acc = 0.0f;
+            for (uint i = 0; i < 4u; ++i) {{
+                xv[i] = (FULL || base + i < uint(DV)) ? float(x[row_base + base + i]) : 0.0f;
+                acc += xv[i] * xv[i];
+            }}
+            acc = simd_sum(acc);
+            {reduce_code}
+            const float inv = metal::precise::rsqrt(acc / float(DV) + eps);
+            for (uint i = 0; i < 4u; ++i) {{
+                const uint d = base + i;
+                if (FULL || d < uint(DV)) {{
+                    const T normed = norm_w[d] * static_cast<T>(xv[i] * inv);
+                    const float zf = float(z[row_base + d]);
+                    const float gate = SIGMOID_GATE ? Sigmoid()(zf) : Multiply()(zf, Sigmoid()(zf));
+                    out[row_base + d] = static_cast<T>(Multiply()(gate, float(normed)));
+                }}
+            }}
+            """)
+
+        pre_sg, pre_tg = _build_prework(False), _build_prework(True)
+        norm_sg, norm_tg = _build_norm_gate(False), _build_norm_gate(True)
+
+        def prework(**kw):
+            tmpl = dict(kw["template"])
+            use_tg = tmpl["TG"] > 32 or (not tmpl["RMS_QK"] and tmpl["DK"] <= 64)
+            return (pre_tg if use_tg else pre_sg)(**kw)
+
+        def norm_gate(**kw):
+            use_tg = dict(kw["template"])["TG"] > 32
+            return (norm_tg if use_tg else norm_sg)(**kw)
+
+        return prework, norm_gate
+    except (AttributeError, TypeError, RuntimeError):
+        return None
+
+
+def _gdn_row_tg(dim, rms_qk):
+    if rms_qk or dim > 1024:
+        return ((dim + 127) // 128) * 32
+    return 32 if dim <= 512 else 128
+
+
+def _gdn_norm_eligible(norm_cls, module):
+    activation = getattr(module, "activation", "silu")
+    return (not module.training and type(module).__call__ is norm_cls.__call__
+            and activation in ("sigmoid", "silu")
+            and isinstance(getattr(module, "weight", None), mx.array)
+            and module.weight.ndim == 1 and 1 <= module.weight.shape[0] <= _GDN_PREFILL_MAX_DIM)
+
+
+def _gdn_norm_call(module, x, gate, native, spec_key):
+    bindings = _GDN_NORM_PREFILL_BINDINGS.get(spec_key)
+    if (module.training or gate is None or not isinstance(x, mx.array) or not isinstance(gate, mx.array)
+            or x.ndim != 4 or gate.shape != x.shape or not 1 <= x.shape[-1] <= _GDN_PREFILL_MAX_DIM
+            or x.dtype not in _HALF or gate.dtype != x.dtype or module.weight.dtype != x.dtype
+            or x.shape[0] * x.shape[1] < _QWEN4_PREFILL_MIN_ROWS
+            or bindings is None or not _bindings_intact(bindings)):
+        return native(module, x, gate)
+    B, S, Hv, Dv = x.shape
+    sigmoid = getattr(module, "activation", "silu") == "sigmoid"
+    tg = ((Dv + 127) // 128) * 32
+
+    def fused():
+        return _gdn_prefill_kernels()[1](
+            inputs = [x, gate, module.weight, _qwen4_scalar(module.eps, mx.float32)],
+            template = [("T", x.dtype), ("HV", Hv), ("DV", Dv), ("TG", tg), ("SIGMOID_GATE", sigmoid)],
+            grid = (tg, B * S, Hv), threadgroup = (tg, 1, 1),
+            output_shapes = [x.shape], output_dtypes = [x.dtype])[0]
+
+    return _qwen4_verified(("gdn norm gate", Hv, Dv, x.dtype, sigmoid), fused,
+                           lambda: native(module, x, gate), "GDN gated norm")
+
+
+def _gdn_prefill_eligible(spec, cls, module):
+    conv = getattr(module, "conv1d", None)
+    native = getattr(module, "_unsloth_decode_native", type(module)) if hasattr(type(module), "_unsloth_decode_conv") else type(module)
+    if native.__call__ is not cls.__call__:
+        return False
+    if hasattr(cls, "_normalize_qk") and getattr(native, "_normalize_qk", None) is not cls._normalize_qk:
+        return False
+    ck = getattr(module, "conv_kernel_size", None)
+    dk, dv = getattr(module, "head_k_dim", None), getattr(module, "head_v_dim", None)
+    return (not module.training and isinstance(ck, int) and 2 <= ck <= _QWEN4_PREFILL_MIN_ROWS
+            and isinstance(dk, int) and 1 <= dk <= _GDN_PREFILL_MAX_DIM
+            and isinstance(dv, int) and 1 <= dv <= _GDN_PREFILL_MAX_DIM
+            and isinstance(conv, nn.Conv1d) and type(conv).__call__ is nn.Conv1d.__call__
+            and getattr(conv, "bias", None) is None and conv.padding == 0 and conv.stride == 1
+            and conv.dilation == 1 and conv.groups == module.conv_dim
+            and isinstance(conv.weight, mx.array) and conv.weight.shape == (module.conv_dim, ck, 1))
+
+
+def _gdn_arrays_cache_ok(cache):
+    if cache is None:
+        return True
+    vlm_cache = _loaded_module("mlx_vlm.models.cache")
+    lm_cache = _loaded_module("mlx_lm.models.cache")
+    allowed = tuple(c for c in (getattr(vlm_cache, "ArraysCache", None), getattr(lm_cache, "ArraysCache", None)) if c is not None)
+    return (type(cache) in allowed and len(getattr(cache, "cache", ())) == 2
+            and not getattr(cache, "is_speculating", False)
+            and getattr(cache, "lengths", None) is None and getattr(cache, "left_padding", None) is None)
+
+
+def _gdn_prefill_call(module, inputs, mask, cache, native, spec):
+    bindings = _GDN_PREFILL_BINDINGS.get(spec.module + "." + spec.cls_name)
+    ck = module.conv_kernel_size
+    state_len = ck - 1
+    if (module.training or mask is not None or not isinstance(inputs, mx.array) or inputs.ndim != 3
+            or inputs.shape[1] < max(_QWEN4_PREFILL_MIN_ROWS, state_len) or inputs.dtype not in _HALF
+            or module.conv1d.weight.dtype != inputs.dtype
+            or getattr(module, "sharding_group", None) is not None
+            or bindings is None or not _bindings_intact(bindings) or not _gdn_arrays_cache_ok(cache)):
+        return native(module, inputs, mask = mask, cache = cache)
+    B, S, _ = inputs.shape
+    conv_state = cache[0] if cache is not None else None
+    if conv_state is not None and (
+            not isinstance(conv_state, mx.array) or conv_state.dtype != inputs.dtype
+            or conv_state.shape[1:] != (state_len, module.conv_dim)):
+        return native(module, inputs, mask = mask, cache = cache)
+    if conv_state is None or conv_state.shape[0] != B:
+        conv_state = mx.zeros((B, state_len, module.conv_dim), dtype = inputs.dtype)
+
+    if spec.qkvz_merged:
+        q0, k0, v0, z, b, a = module.fix_query_key_value_ordering(
+            module.in_proj_qkvz(inputs), module.in_proj_ba(inputs))
+        mixed_qkv = mx.concatenate([q0.reshape(B, S, -1), k0.reshape(B, S, -1), v0.reshape(B, S, -1)], axis = -1)
+    else:
+        mixed_qkv = module.in_proj_qkv(inputs)
+        if mixed_qkv.dtype != inputs.dtype:
+            return native(module, inputs, mask = mask, cache = cache)
+        z = module.in_proj_z(inputs).reshape(B, S, -1, module.head_v_dim)
+        b, a = module._project_gates(inputs) if hasattr(module, "_project_gates") else (module.in_proj_b(inputs), module.in_proj_a(inputs))
+    if mixed_qkv.dtype != inputs.dtype:
+        return native(module, inputs, mask = mask, cache = cache)
+    hk, hv, dk, dv = module.num_k_heads, module.num_v_heads, module.head_k_dim, module.head_v_dim
+    inv_scale = dk ** -0.5
+    q_scale = inv_scale ** 2 if spec.rms_qk else inv_scale
+    k_scale = inv_scale if spec.rms_qk else 1.0
+    eps_val = (1e-6 / dk) if spec.eps_per_dim else 1e-6
+    tg = _gdn_row_tg(dk, spec.rms_qk)
+
+    def fused_prework():
+        return tuple(_gdn_prefill_kernels()[0](
+            inputs = [mixed_qkv, conv_state, module.conv1d.weight,
+                      _qwen4_scalar(q_scale, inputs.dtype), _qwen4_scalar(k_scale, inputs.dtype),
+                      _qwen4_scalar(eps_val, mx.float32), mx.array([S], mx.int32)],
+            template = [("T", inputs.dtype), ("HK", hk), ("HV", hv), ("DK", dk), ("DV", dv),
+                        ("C", module.conv_dim), ("CK", ck), ("TG", tg), ("RMS_QK", spec.rms_qk)],
+            grid = (tg, B * S, 2 * hk + hv), threadgroup = (tg, 1, 1),
+            output_shapes = [(B, S, hk, dk), (B, S, hk, dk), (B, S, hv, dv), (B, state_len, module.conv_dim)],
+            output_dtypes = [inputs.dtype] * 4))
+
+    owner_mod = _loaded_module(spec.call_owner)
+
+    def native_prework():
+        conv_input = mx.concatenate([conv_state, mixed_qkv], axis = 1)
+        conv_out = nn.silu(module.conv1d(conv_input))
+        q, k, v = [t.reshape(B, S, h, d) for t, h, d in zip(
+            mx.split(conv_out, [module.key_dim, 2 * module.key_dim], -1), (hk, hk, hv), (dk, dk, dv))]
+        if hasattr(module, "_normalize_qk"):
+            q, k = module._normalize_qk(q, k)
+        elif hasattr(owner_mod, "normalize_qk"):
+            q, k = owner_mod.normalize_qk(q, k, inv_scale = inv_scale, eps = 1e-6)
+        else:
+            q = (inv_scale ** 2) * mx.fast.rms_norm(q, None, 1e-6)
+            k = inv_scale * mx.fast.rms_norm(k, None, 1e-6)
+        return q, k, v, conv_input[:, -state_len:, :]
+
+    q, k, v, next_conv = _qwen4_verified(
+        ("gdn prework", hk, hv, dk, dv, ck, spec.rms_qk, spec.eps_per_dim, inputs.dtype),
+        fused_prework, native_prework, "GDN prework")
+    if cache is not None:
+        cache[0] = next_conv
+    if spec.vlm_cache:
+        out, _ = owner_mod.gated_delta_update(
+            q, k, v, a, b, module.A_log, module.dt_bias, mask = None, use_kernel = True, cache = cache)
+        if cache is not None and hasattr(cache, "advance"):
+            cache.advance(S)
+            owner_mod._qwen3_5_advance_lengths_info(cache, S)
+    else:
+        state = cache[1] if cache is not None else None
+        out, state = owner_mod.gated_delta_update(
+            q, k, v, a, b, module.A_log, module.dt_bias, state, None, use_kernel = True)
+        if cache is not None:
+            cache[1] = state
+            if hasattr(cache, "advance"):
+                cache.advance(S)
+    return module.out_proj(module.norm(out, z).reshape(B, S, -1))
+
+
+@functools.cache
 def _qwen4_prefill_class(base):
     def call(self, hyper_input):
         return _qwen4_hc_read(self, hyper_input, base.__call__)
     return type(f"_Qwen4Prefill{base.__name__}", (base,), {"__call__": call, "_unsloth_qwen4_prefill_native": base})
 
 
+@functools.cache
+def _gdn_prefill_class(base, spec = None):
+    def call(self, inputs, mask = None, cache = None):
+        return _gdn_prefill_call(self, inputs, mask, cache, base.__call__, spec)
+    return type(f"_GdnPrefill{base.__name__}", (base,),
+                {"__call__": call, "_unsloth_qwen4_prefill_native": base, "_unsloth_gdn_prefill_spec": spec})
+
+
+@functools.cache
+def _gdn_norm_prefill_class(base, spec_key = None):
+    def call(self, x, gate = None):
+        return _gdn_norm_call(self, x, gate, base.__call__, spec_key)
+    return type(f"_GdnNormPrefill{base.__name__}", (base,), {"__call__": call, "_unsloth_qwen4_prefill_native": base})
+
+
 @contextmanager
 def fused_qwen4_prefill(model, *, _modules = None):
-    """Run Qwen4-Exp prefill's hyper-connection reads (norm and stream mix) as fused kernels.
+    """Run hyper-connection reads and GDN prework/gated norm prefill calls as fused kernels.
 
-    Calls of 32 or more token rows take kernels bit-identical to mlx-vlm, each layout and dtype compared on
-    its first use; decode, verify, training and any drifted mlx-vlm body keep the native calls. Eligibility is
+    Calls of 32 or more token rows take kernels bit-identical to upstream, each layout and dtype compared on
+    its first use; decode, verify, training and any drifted body keep the native calls. Eligibility is
     settled when the scope opens. `UNSLOTH_MLX_QWEN4_PREFILL=0` turns the route off.
     """
     changed = []
     try:
         with _QWEN4_PREFILL_LOCK:
-            language = sys.modules.get("mlx_vlm.models.qwen4_exp.language")
-            if (language is not None and os.environ.get("UNSLOTH_MLX_QWEN4_PREFILL", "1") != "0"
+            if (os.environ.get("UNSLOTH_MLX_QWEN4_PREFILL", "1") != "0"
                     and not getattr(model, "_unsloth_mlx_distributed_parallel_mode", None)
-                    and mx.default_device() == mx.gpu and _qwen4_kernels() is not None):
-                if _QWEN4_PREFILL_BINDINGS[0] is None or not _bindings_intact(_QWEN4_PREFILL_BINDINGS[0]):
+                    and mx.default_device() == mx.gpu):
+                language = _loaded_module("mlx_vlm.models.qwen4_exp.language")
+                hc_ok = language is not None and _qwen4_kernels() is not None
+                if hc_ok and (_QWEN4_PREFILL_BINDINGS[0] is None or not _bindings_intact(_QWEN4_PREFILL_BINDINGS[0])):
                     _QWEN4_PREFILL_BINDINGS[0] = _qwen4_bindings(_QWEN4_PREFILL_CONTRACT)
+                hc_ready = hc_ok and _QWEN4_PREFILL_BINDINGS[0] is not None
+                gdn_ok = _gdn_prefill_kernels() is not None
+                gdn_specs, norm_specs = [], []
+                if gdn_ok:
+                    for spec, contract in _GDN_PREFILL_SPECS:
+                        mod = _loaded_module(spec.module)
+                        cls = getattr(mod, spec.cls_name, None) if mod is not None else None
+                        if cls is None:
+                            continue
+                        key = spec.module + "." + spec.cls_name
+                        b = _GDN_PREFILL_BINDINGS.get(key)
+                        if b is None or not _bindings_intact(b):
+                            b = _GDN_PREFILL_BINDINGS[key] = _resolved_bindings(contract)
+                        if b is not None:
+                            gdn_specs.append((cls, spec))
+                    for mod_name, cls_name, contract in _GDN_NORM_PREFILL_SPECS:
+                        mod = _loaded_module(mod_name)
+                        cls = getattr(mod, cls_name, None) if mod is not None else None
+                        if cls is None:
+                            continue
+                        key = mod_name + "." + cls_name
+                        b = _GDN_NORM_PREFILL_BINDINGS.get(key)
+                        if b is None or not _bindings_intact(b):
+                            b = _GDN_NORM_PREFILL_BINDINGS[key] = _resolved_bindings(contract)
+                        if b is not None:
+                            norm_specs.append((cls, key))
                 seen = set()
-                for _, module in _fusion_modules(model, _modules) if _QWEN4_PREFILL_BINDINGS[0] is not None else ():
-                    if id(module) in seen or not isinstance(module, language.Qwen4ExpGatedResidual):
+                for _, module in _fusion_modules(model, _modules) if (hc_ready or gdn_specs or norm_specs) else ():
+                    if id(module) in seen:
                         continue
-                    seen.add(id(module))
-                    if module.__dict__.get("_unsloth_qwen4_prefill_scopes"):
-                        module._unsloth_qwen4_prefill_scopes += 1
-                        changed.append(module)
-                        continue
-                    if (type(module).__call__ is not language.Qwen4ExpGatedResidual.__call__
-                            or not _qwen4_hc_eligible(language, module)):
-                        continue
-                    module.__class__ = _qwen4_prefill_class(type(module))
+                    if hc_ready and isinstance(module, language.Qwen4ExpGatedResidual):
+                        seen.add(id(module))
+                        if module.__dict__.get("_unsloth_qwen4_prefill_scopes"):
+                            module._unsloth_qwen4_prefill_scopes += 1
+                            changed.append(module)
+                            continue
+                        if (type(module).__call__ is not language.Qwen4ExpGatedResidual.__call__
+                                or not _qwen4_hc_eligible(language, module)):
+                            continue
+                        module.__class__ = _qwen4_prefill_class(type(module))
+                    else:
+                        matched_gdn = next(((cls, spec) for cls, spec in gdn_specs if isinstance(module, cls)), None)
+                        if matched_gdn is not None:
+                            seen.add(id(module))
+                            if module.__dict__.get("_unsloth_qwen4_prefill_scopes"):
+                                module._unsloth_qwen4_prefill_scopes += 1
+                                changed.append(module)
+                                continue
+                            if not _gdn_prefill_eligible(matched_gdn[1], matched_gdn[0], module):
+                                continue
+                            module.__class__ = _gdn_prefill_class(type(module), matched_gdn[1])
+                        else:
+                            matched_norm = next(((cls, key) for cls, key in norm_specs if isinstance(module, cls)), None)
+                            if matched_norm is None:
+                                continue
+                            seen.add(id(module))
+                            if module.__dict__.get("_unsloth_qwen4_prefill_scopes"):
+                                module._unsloth_qwen4_prefill_scopes += 1
+                                changed.append(module)
+                                continue
+                            if not _gdn_norm_eligible(matched_norm[0], module):
+                                continue
+                            module.__class__ = _gdn_norm_prefill_class(type(module), matched_norm[1])
                     module._unsloth_qwen4_prefill_scopes = 1
                     changed.append(module)
         yield model
@@ -11486,7 +11986,8 @@ def _gdn_block_fits(layer, inputs, mask, cache):
         norms = tuple(
             getattr(sys.modules.get(family.language), family.gdn_norm, None)
             for family in SPECULATIVE_FAMILIES.values())
-    if type(conv) is not nn.Conv1d or "bias" in conv or type(norm) not in norms:
+    norm_type = getattr(type(norm), "_unsloth_qwen4_prefill_native", type(norm))
+    if type(conv) is not nn.Conv1d or "bias" in conv or norm_type not in norms:
         return False
     conv_w = dict.get(conv, "weight")
     norm_w = dict.get(norm, "weight")
