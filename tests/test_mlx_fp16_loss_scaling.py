@@ -201,6 +201,17 @@ def test_skips_back_off_until_training_resumes(cpu, gate, init_scale, tmp_path, 
     assert all(mx.all(mx.isfinite(v)).item() for v in after.values())
 
 
+def test_skipped_updates_hold_the_lr_schedule(cpu, init_scale, tmp_path, monkeypatch):
+    init_scale(2.0 ** 24)
+    trainer = _trainer(tmp_path, 8, False)
+    seen, set_lr = [], trainer._set_optimizer_lr_for_step
+    monkeypatch.setattr(trainer, "_set_optimizer_lr_for_step", lambda opt, step: (seen.append(step), set_lr(opt, step)))
+    trainer.train()
+    skipped = trainer._fp16_loss_scaler.state_dict()["skipped"]
+    assert 1 <= skipped < 8 and seen[:2] == [seen[0], seen[0]]
+    assert seen[-1] == seen[0] + 7 - skipped
+
+
 def test_resume_matches_an_uninterrupted_run(cpu, init_scale, tmp_path):
     init_scale(2.0 ** 24)
     straight = _trainer(tmp_path / "a", 8, False)

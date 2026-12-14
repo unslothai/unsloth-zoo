@@ -1197,7 +1197,7 @@ def _model_computes_in_float16(model):
     frozen = [v for name, v in leaves if name not in trainable] or [v for _, v in leaves]
     counts = collections.Counter()
     for v in frozen:
-        counts[v.dtype] += v.size
+        counts[v.dtype] += math.prod(v.shape)
     return bool(counts) and counts.most_common(1)[0][0] == mx.float16
 
 
@@ -8692,7 +8692,11 @@ class MLXTrainer:
             if do_update:
                 # Keep callable scheduler evaluation outside mx.compile. The
                 # compiled step reads the scalar LR already in optimizer state.
-                self._set_optimizer_lr_for_step(optimizer, self._global_step)
+                # Overflow-skipped updates hold the schedule, as HF Trainer under GradScaler.
+                _lr_step = self._global_step - (
+                    int(_loss_scaler.state["skipped"].item()) if _loss_scaler is not None else 0
+                )
+                self._set_optimizer_lr_for_step(optimizer, _lr_step)
                 # HF fires this between clipping and optimizer.step(). MLX fuses
                 # both into step_fn, so here is the last point with the update
                 # un-applied. Nothing observable is lost: MLX parameters have no
