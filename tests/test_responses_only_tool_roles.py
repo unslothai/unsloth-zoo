@@ -107,6 +107,16 @@ def test_deepseek_r1_row_cut_inside_the_tool_results_trains_no_result_text(last_
     ) == f"CALL{eos}"
 
 
+@pytest.mark.parametrize("template, expected", [
+    ("<｜tool▁outputs▁end｜><｜tool▁output▁end｜>", ""), ("<｜tool▁output▁end｜>", "\nX<｜end▁of▁sentence｜>"),
+], ids = ["r1", "v3.1"])
+def test_deepseek_chunk_without_wrapper_markers_follows_the_template(monkeypatch, template, expected):
+    monkeypatch.setattr(_Tokenizer, "chat_template", template, raising = False)
+    user, assistant, eos = DEEPSEEK[:3]
+    text = "R1<｜tool▁output▁end｜>\nX<｜end▁of▁sentence｜>"
+    assert _trained(DEEPSEEK, text, user, assistant, eos = eos) == expected
+
+
 TOOLS = [{"type": "function", "function": {
     "name": "multiply", "description": "Multiply.",
     "parameters": {"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}},
