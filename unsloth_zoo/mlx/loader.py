@@ -10786,9 +10786,10 @@ class FastMLXModel:
             if kwargs.get(name) is not False and kwargs.get(name) not in (None, [], {})
         ]
         if unsupported:
+            hint = (" To train only the last N layers, use finetune_last_n_layers."
+                    if {"layers_to_transform", "layers_pattern"} & set(unsupported) else "")
             raise NotImplementedError(
-                f"Unsloth: {', '.join(unsupported)} not supported for MLX LoRA yet. "
-                "To train only the last N layers, use finetune_last_n_layers."
+                f"Unsloth: {', '.join(unsupported)} not supported for MLX LoRA yet.{hint}"
             )
         try:
             importlib.import_module("mlx_lm.tuner.lora")

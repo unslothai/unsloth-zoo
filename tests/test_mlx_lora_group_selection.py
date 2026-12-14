@@ -234,6 +234,14 @@ def test_a_peft_option_mlx_cannot_apply_raises_and_changes_nothing(name, value):
     assert _adapters(model) == []
 
 
+def test_layer_selection_hint_only_for_layer_options():
+    with pytest.raises(NotImplementedError, match="finetune_last_n_layers"):
+        _peft(_text_model(), layers_to_transform=[1])
+    with pytest.raises(NotImplementedError) as err:
+        _peft(_text_model(), lora_bias=True)
+    assert "finetune_last_n_layers" not in str(err.value)
+
+
 def test_unset_peft_options_are_accepted():
     model = _text_model()
     _peft(model, layers_to_transform=None, layers_pattern=None, exclude_modules=None, rank_pattern={},
