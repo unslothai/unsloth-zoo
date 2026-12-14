@@ -2573,7 +2573,10 @@ def probe_lane_packed():
             if nax.nax_available():
                 assert same(repack.repacked_prefill_qmm("staged", 64, record = False)(x[:M], tile),
                             mx.quantized_matmul(x[:M], w, s, b, transpose = True, group_size = 64, bits = 4))
-            assert same(repack.repacked_prefill_qmm("int8", 64, record = False)(x[:M], tile), nax.int8_qmm(x[:M], w, s, b, 4))
+            if nax._int8_dtype_ok(dtype):
+                assert same(repack.repacked_prefill_qmm("int8", 64, record = False)(x[:M], tile), nax.int8_qmm(x[:M], w, s, b, 4))
+            else:
+                assert repack.repacked_prefill_qmm("int8", 64, record = False)(x[:M], tile) is None
         assert same(packed_dequantize(tile, 64, dtype), mx.dequantize(w, s, b, group_size = 64, bits = 4))
 
 
@@ -2892,11 +2895,8 @@ def _settled_equal(got, expected):
     return same
 
 
-LANE_PACKED_PROBE_KEY = "lane_packed:" + hashlib.sha256((LANE_QMM_PROBE_KEY + _LANE_PACKED_HEAD + _LANE_PACKED_HEAD_16 + _LANE_PACKED_LOOP
-                                                        + _LANE_PACKED_BYTE_LOOP + _LANE_PACKED_INTERLEAVED + inspect.getsource(probe_lane_packed)
-                                                        + _LANE_PACKED_SHORT_REDUCE + QMV_ROWS_PROBE_KEY + repr(_QMV_ROWS_PACKED) + repr(_LANE_SIMD_PACKED)
-                                                        + _PACKED_NATIVE_QMV + _PACKED_DEQUANTIZE + nax.INT8_QMM_PROBE_KEY
-                                                        + repr(nax._INT8_QMM_PACKED)).encode()).hexdigest()[:12]
+LANE_PACKED_PROBE_KEY = nax._source_probe_key(
+    "lane_packed_v2", __file__, nax.__file__, os.path.join(os.path.dirname(__file__), "repack.py"))
 
 
 # Dense training route: the kernel writes stock qmm's fp32-rounded `s * q + b` tile; the vjp re-dequantizes for dx.
