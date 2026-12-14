@@ -14,12 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Per-row (per-channel) FP8 layers that are not merged keep all their rows in _get_vllm_state_dict.
-
-vLLM stores a per-channel FP8 weight transposed, [in_features, out_features], with a [out_features, 1] scale.
-An o_proj whose out_features (hidden_size) exceed its in_features (heads * head_dim), as in Gemma 3 1B / 4B / 27B,
-must come back as [out_features, in_features] with its full bias.
-"""
+"""Per-row FP8 o_proj with out_features > in_features (Gemma 3 1B/4B/27B) must keep all rows and its full bias."""
 import os
 import sys
 import types
@@ -130,12 +125,11 @@ def _check(monkeypatch, head_dim):
 
 
 def test_fp8_per_row_o_proj_wider_than_attention_keeps_all_rows(monkeypatch):
-    # heads * head_dim = 16 < hidden_size = 32: o_proj is [32, 16], stored by vLLM as [16, 32].
+    # heads * head_dim = 16 < hidden_size = 32: o_proj out_features > in_features.
     _check(monkeypatch, head_dim = 4)
 
 
 def test_fp8_per_row_square_and_narrow_projections_unchanged(monkeypatch):
-    # heads * head_dim = 32 = hidden_size (square o_proj) and 64 > hidden_size (o_proj [32, 64]).
     _check(monkeypatch, head_dim = 8)
     _check(monkeypatch, head_dim = 16)
 
@@ -154,7 +148,7 @@ def _convert(monkeypatch, strategy):
 
 
 def test_compressed_tensors_per_channel_fp8_builds_row_layers(monkeypatch):
-    # A per-channel checkpoint's [N, 1] scale is per row, not a 128 x 128 block grid.
+    # Per-channel [N, 1] scales are per row, not a 128x128 block grid.
     pytest.importorskip("transformers.integrations.fbgemm_fp8")
     model = _convert(monkeypatch, "channel")
     for name in ("self_attn.q_proj", "self_attn.o_proj", "mlp.down_proj"):

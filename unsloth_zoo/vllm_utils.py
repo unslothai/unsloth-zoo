@@ -4394,7 +4394,6 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
                 weights = group_0.get('weight', None) if group_0 else None
                 block_size = weights.get('block_size', block_size) if weights else block_size
                 kwargs['block_size'] = block_size
-                # Groups are keyed "group_0", ...: per-channel weights keep an [N, 1] scale for the row kernels.
                 ct_channel_fp8 = any(
                     isinstance(group, dict) and isinstance(group.get('weights'), dict)
                     and group['weights'].get('strategy') == 'channel'
