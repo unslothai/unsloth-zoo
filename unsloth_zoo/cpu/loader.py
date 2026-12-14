@@ -3024,12 +3024,12 @@ def _merged_save_method(save_method, kwargs):
 def save_pretrained_merged(self, save_directory, tokenizer = None, save_method = "merged_16bit", **kwargs):
     """CPU save_pretrained_merged: "lora" (adapters) or "merged_16bit" (float32 with dtype = torch.float32)."""
     _check_save_method(save_method)
+    if kwargs.pop("push_to_hub", False):
+        # As on GPU, save_directory is then the Hub repo id; push_to_hub_merged reads dtype itself.
+        return push_to_hub_merged(self, save_directory, tokenizer, save_method, **kwargs)
     save_method = _merged_save_method(save_method, kwargs)
     for key in ("maximum_memory_usage", "temporary_location", "max_shard_size_gb"):
         kwargs.pop(key, None)
-    if kwargs.pop("push_to_hub", False):
-        # As on GPU, save_directory is then the Hub repo id.
-        return push_to_hub_merged(self, save_directory, tokenizer, save_method, **kwargs)
     if save_method == "lora":
         self.save_pretrained(save_directory, **{k: v for k, v in kwargs.items() if k in ("safe_serialization", "max_shard_size")})
     else:
