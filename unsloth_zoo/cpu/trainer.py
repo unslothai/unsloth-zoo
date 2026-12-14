@@ -436,8 +436,7 @@ def _patch_cpu_fp16_accelerator(trainer_cls):
     def create_accelerator_and_postprocess(self, *args, **kwargs):
         result = original(self, *args, **kwargs)
         accelerator = getattr(self, "accelerator", None)
-        # transformers 5.0 to 5.5 passes num_steps = gradient_accumulation_steps, so accelerator.backward divides a
-        # loss already normalized over the whole window by num_items_in_batch again (gradients 1 / GA too small).
+        # transformers 5.2 to 5.5.3 builds accelerate with num_steps = GA, so backward divides by GA twice.
         if accelerator is not None and getattr(accelerator, "gradient_accumulation_steps", 1) > 1:
             accelerator.gradient_accumulation_steps = 1
         if (
