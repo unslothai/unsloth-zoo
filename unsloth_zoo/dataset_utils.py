@@ -1267,21 +1267,26 @@ def train_on_responses_only(
         _probe = "⁠PARTPROBE⁠"
         _str, _lst = (lambda s: s), (lambda s: [{"type": "text", "text": s}])
         _calls = [{"type": "function", "function": {"name": f, "arguments": {}}} for f in ("fnPartA", "fnPartB")]
+        _tools = [{"type": "function", "function": {"name": f, "description": "Probe.",
+            "parameters": {"type": "object", "properties": {}}}} for f in ("fnPartA", "fnPartB")]
         # Two shapes split a turn into parts: reasoning then answer, and parallel tool calls.
         for _reply, _first, _last in (({"reasoning_content": "rZ9", "content": "aZ9"}, "rZ9", "aZ9"),
                                       ({"content": "", "tool_calls": _calls}, "fnPartA", "fnPartB")):
             _text = ""
-            # Same content shapes as marker detection: some processors want structured parts.
+            # Same content shapes as marker detection (some processors want structured parts), with and without
+            # tool schemas; a shape counts only if every sentinel survives.
             for _uw, _aw in ((_str, _str), (_lst, _lst), (_lst, _str)):
-                _msg = {**_reply, "content": _aw(_reply["content"])}
-                try:
-                    _text = _render_tok.apply_chat_template(
-                        [{"role": "user", "content": _uw(_probe)}, {"role": "assistant", **_msg}], tokenize = False)
-                    break
-                except Exception:
-                    continue
-            _text = _text[_text.find(_probe):] if _probe in _text else ""
-            if _text.count(response_part) < 2 or _first not in _text or _last not in _text: continue
+                for _kw in ({}, {"tools": _tools}):
+                    try:
+                        _out = _render_tok.apply_chat_template([{"role": "user", "content": _uw(_probe)},
+                            {"role": "assistant", **_reply, "content": _aw(_reply["content"])}], tokenize = False, **_kw)
+                    except Exception:
+                        continue
+                    if all(x in _out for x in (_probe, _first, _last)):
+                        _text = _out[_out.find(_probe):]
+                        break
+                if _text: break
+            if _text.count(response_part) < 2: continue
             _part_end = _text[_text.find(_first) + len(_first):]
             _part_end = _part_end[:_part_end.find(response_part)]
             _turn_end = _text[_text.rfind(_last) + len(_last):]

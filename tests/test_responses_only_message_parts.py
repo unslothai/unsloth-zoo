@@ -393,5 +393,34 @@ def test_an_earlier_turns_terminator_does_not_split_the_last_turn():
                       "<|message_model|><|content_invoke_tool_json|>fntwo<|end_message|><|content_model_end_sampling|>", trained
 
 
+def test_parts_are_joined_when_string_user_content_is_dropped():
+    tok = _tokenizer(INKLING_SPECIALS)
+    tok.chat_template = INKLING_EMPTY_TEXT.replace(
+        "{%- if m['role'] == 'user' %}{{ '<|message_user|><|content_text|>' + m['content'] + '<|end_message|>' }}",
+        "{%- if m['role'] == 'user' %}{{ '<|message_user|><|content_text|>' + "
+        "(m['content'][0]['text'] if m['content'] is not string else '') + '<|end_message|>' }}",
+    )
+    trained = _parallel_calls_trained(tok, [{"type": "text", "text": "Q"}])
+    assert "fnone" in trained and "fntwo" in trained, trained
+
+
+def test_parts_are_joined_when_calls_need_tool_schemas():
+    tok = _tokenizer(INKLING_SPECIALS)
+    tok.chat_template = INKLING_EMPTY_TEXT.replace("reasoning_content", "reasoning").replace(
+        "{%- for c in m['tool_calls'] %}",
+        "{%- for c in m['tool_calls'] %}{%- if c['function']['name'] not in (tools or []) | map(attribute='function') "
+        "| map(attribute='name') | list %}{{ raise_exception('undeclared tool') }}{%- endif %}",
+    )
+    calls = [{"type": "function", "function": {"name": name, "arguments": {}}} for name in ("fnone", "fntwo")]
+    tools = [{"type": "function", "function": {"name": name, "description": "d",
+              "parameters": {"type": "object", "properties": {}}}} for name in ("fnone", "fntwo")]
+    msgs = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "", "tool_calls": calls}]
+    ids = tok(tok.apply_chat_template(msgs, tools = tools, tokenize = False), add_special_tokens = False).input_ids
+    fn = train_on_responses_only(None, tokenizer = tok, return_function = True, last_response_only = True)
+    labels = fn({"input_ids": [ids]})["labels"][0]
+    trained = tok.decode([i for i, label in zip(ids, labels) if label != -100])
+    assert "fnone" in trained and "fntwo" in trained, trained
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v", "-s"]))
