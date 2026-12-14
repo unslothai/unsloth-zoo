@@ -4462,7 +4462,6 @@ def test_glm4v_pipeline_positions_equal_its_upstream_rope_index(arch):
 
 
 def test_glm_ocr_pipeline_positions_cover_every_image_in_a_row():
-    """Every image in a row gets its own grid, not just the first."""
     from unsloth_zoo.mlx.utils import _vlm_positions_for_compile
 
     start, end, image = 59256, 59257, 59280

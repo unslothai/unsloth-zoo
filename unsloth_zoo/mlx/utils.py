@@ -4274,7 +4274,6 @@ def _build_glm_ocr_position_ids(
                 if vision_start_index + 1 < len(masked_tokens)
                 else None
             )
-            # Video still reads only the first block.
             image_nums = sum(
                 masked_tokens[idx + 1] == image_token_id
                 for idx, token in enumerate(masked_tokens[:-1])
