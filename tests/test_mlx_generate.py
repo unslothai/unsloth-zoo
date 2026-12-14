@@ -1668,10 +1668,32 @@ def test_public_generate_repetition_penalty_sees_the_whole_history(monkeypatch):
     prompt, generated = list(range(30)), list(range(40, 65))
     loader._mlx_generate(model, input_ids = [prompt], max_new_tokens = 40, repetition_penalty = 2.0)
     (processor,) = seen[0]
-    # mlx-lm shows a processor the last prompt token onward.
-    out = processor(mx.array(prompt[-1:] + generated), mx.ones((1, 80)))
-    assert {i for i in range(80) if float(out[0, i]) != 1.0} == set(prompt + generated)
-    assert float(out[0, 0]) == 0.5 and float(out[0, 79]) == 1.0
+    # mlx-lm 0.31 shows a processor the last prompt token onward, 0.32 the whole prompt.
+    for history in (prompt[-1:] + generated, prompt + generated):
+        out = processor(mx.array(history), mx.ones((1, 80)))
+        assert {i for i in range(80) if float(out[0, i]) != 1.0} == set(prompt + generated)
+        assert float(out[0, 0]) == 0.5 and float(out[0, 79]) == 1.0
+
+
+def test_public_generate_keeps_mlx_lm_processor_order(monkeypatch):
+    import unsloth_zoo.mlx.loader as loader
+    mx = pytest.importorskip("mlx.core")
+    seen = []
+
+    def stream_generate(*args, logits_processors = None, **kwargs):
+        seen.append(logits_processors)
+        yield types.SimpleNamespace(token = 2, finish_reason = "stop")
+
+    monkeypatch.setattr(importlib.import_module("mlx_lm"), "stream_generate", stream_generate)
+    tokenizer = types.SimpleNamespace(bos_token = None, eos_token_ids = {2})
+    model = types.SimpleNamespace(_tokenizer = tokenizer, _is_vlm_model = False, config = None)
+    loader._mlx_generate(model, input_ids = [[3, 4]], max_new_tokens = 4, logit_bias = {3: 2.0},
+                         repetition_penalty = 2.0, presence_penalty = 3.0)
+    logits = mx.ones((1, 8))
+    for processor in seen[0]:
+        logits = processor(mx.array([4]), logits)
+    # As mlx-lm orders them: bias, then the penalty, then presence (only on the shown token).
+    assert float(logits[0, 3]) == 1.5 and float(logits[0, 4]) == -2.5
 
 
 def test_a_failed_range_read_returns_only_after_every_worker_left_its_views(monkeypatch):
