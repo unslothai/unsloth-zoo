@@ -2813,14 +2813,13 @@ def _batched_columns(dataset):
 pass
 
 
-# Prompt ids that must continue pc_ids after a skipped span; a shorter unmatched prompt tail counts as a merge.
+# Prompt ids that must continue pc_ids after a skipped span; a shorter unmatched tail counts as a merge.
 _PROMPT_COMPLETION_ANCHOR = 4
 
 
 def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_ANCHOR):
-    # "Answer: " + "two" tokenizes "Answer:", " two": start where the tokenizations diverge (huggingface/trl#7463).
-    # GPT-OSS also drops the analysis of every tool-calling turn once a final answer follows: skip each deleted
-    # prompt span (the shortest one after which `anchor` prompt ids continue pc_ids) and start where the prompt ends.
+    # "Answer: " + "two" tokenizes "Answer:", " two": start where they diverge (huggingface/trl#7463).
+    # GPT-OSS drops tool-calling turns' analysis once a final answer follows: skip each deleted prompt span.
     p, q = list(prompt_ids), list(pc_ids)
     n = min(len(p), len(q))
     if q[:n] == p[:n]: return n
@@ -2836,12 +2835,9 @@ def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_
         while i < len(p) and j < len(q) and p[i] == q[j]:
             i, j = i + 1, j + 1
     kind = "deleted" if deleted else "diverge"
-    # A short unmatched tail is a merged token or prompt-only closing tokens (Gemma 4 "<turn|>\n", DeepSeek-R1
-    # "<think>\n"). A long one is a rewrite we cannot line up (Mistral v0.3 drops the system text and re-spaces the
-    # next word): start after the place in pc_ids that matches the most of the prompt's tail, so an earlier turn's
-    # header or a completion echoing the prompt's last ids is not picked.
+    # Short tail = merged token or prompt-only closers (Gemma 4 "<turn|>\n"); long = rewrite (Mistral v0.3 system):
+    # start after the pc_ids match agreeing with most of the prompt's tail, not an earlier turn or an echo.
     tails = [r for r in range(j, len(q) - anchor + 1) if q[r : r + anchor] == p[-anchor:]] if len(p) - i >= anchor else []
-    # A template that drops or re-spaces text cannot grow the rest of the prompt, so prefer matches ending within it.
     tails = [r for r in tails if r + anchor <= j + len(p) - i] or tails
     if tails:
         def tail_match(r):
