@@ -1052,8 +1052,20 @@ def _build_replay(input_ids, position_ids, attention_mask = None, use_r2 = False
             if routed is None and use_r2:
                 routed = _r2_lookup(tuple(tokens), exact = True)
                 from_r2 = routed is not None
-            # An interior pad id is an attended eos: its stripped key names another history.
+            # An interior pad id is an attended eos: only edge pads (unmasked padding) may be dropped.
             skip_stripped = routed is None and _interior_pad(tokens, pad)
+            real = [i for i, t in enumerate(tokens) if t != pad] if skip_stripped else ()
+            if real and (real[0], real[-1] + 1) != (0, len(tokens)):
+                trimmed = tuple(tokens[real[0] : real[-1] + 1])
+                trimmed_cols = cols[real[0] : real[-1] + 1]
+                routed, weights = _r3_routes(_lookup_routes(trimmed, exact = True))
+                if routed is None:
+                    tried.append((trimmed, True, False, trimmed_cols))
+                if routed is None and use_r2:
+                    routed = _r2_lookup(trimmed, exact = True)
+                    from_r2 = routed is not None
+                if routed is not None:
+                    cols = trimmed_cols
         if routed is None and not skip_stripped:
             cols = [start + i for i, t in enumerate(tokens) if pad is None or t != pad]
             if not cols:

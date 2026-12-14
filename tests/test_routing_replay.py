@@ -858,6 +858,19 @@ def test_packed_segment_with_an_interior_pad_id_misses_the_history_without_it(re
     assert rr.routing_replay_stats()["unmatched_tokens"] == 6
 
 
+@pytest.mark.parametrize("left, right", [(2, 0), (0, 2), (1, 1)])
+def test_unmasked_edge_padding_around_an_interior_pad_id_still_replays(replay, left, right):
+    rr._STATE.pad_token_id = PAD
+    routed = np.arange(6 * NUM_LAYERS * TOP_K).reshape(6, NUM_LAYERS, TOP_K) % NUM_EXPERTS
+    rr.record_routed_experts([_request([3, 4, PAD], [5, 6, 7], routed)])
+    row = torch.tensor([[PAD] * left + [3, 4, PAD, 5, 6, 7] + [PAD] * right])
+    out = rr._build_replay(row, None)
+    assert out is not None
+    assert torch.equal(out[left : left + 5].long(), torch.as_tensor(routed[:-1]).long())
+    # Edge pads and the last sampled token stay natural.
+    assert (out[: left] == -1).all() and (out[left + 5 :] == -1).all()
+
+
 @pytest.mark.parametrize("reentrant", [True, False])
 def test_replay_ids_stay_int16_until_a_layer_reads_them(replay, reentrant):
     sequences = [([5, 6, 7], [30, 31, 32, 33])]
