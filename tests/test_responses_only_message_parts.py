@@ -609,5 +609,17 @@ def test_message_tool_typed_at_the_start_of_reasoning_field_is_trained(explicit)
     assert "<|message_tool|> HEAD TAIL" in tok.decode([i for i, label in zip(ids, labels) if label != -100])
 
 
+def test_turn_terminator_before_a_plain_added_closer_ends_the_turn():
+    tok = _tokenizer(INKLING_SPECIALS)
+    tok.add_tokens(["<|close|>"])  # an ordinary (special=False) added token
+    tok.chat_template = INKLING.replace("'<|content_model_end_sampling|>'", "'<|content_model_end_sampling|><|close|>'")
+    msgs = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "AONE"}, {"role": "assistant", "content": "ATWO"}]
+    ids = tok(tok.apply_chat_template(msgs, tokenize = False), add_special_tokens = False).input_ids
+    fn = train_on_responses_only(None, tokenizer = tok, return_function = True, last_response_only = True)
+    labels = fn({"input_ids": [ids]})["labels"][0]
+    trained = tok.decode([i for i, label in zip(ids, labels) if label != -100])
+    assert "ATWO" in trained and "AONE" not in trained, trained
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v", "-s"]))

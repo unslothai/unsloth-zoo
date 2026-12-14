@@ -1357,9 +1357,9 @@ def train_on_responses_only(
             turn_end_ids |= set().union(*_found)
 
     def _ends_turn(row, start, end):
-        # A turn terminator may sit inside the span's trailing run of special / whitespace tokens ("\n", a shared closer).
+        # A turn terminator may sit inside the span's trailing run of added / whitespace tokens ("\n", a shared closer).
         k = end - 1
-        while k >= start and (_forged_is_blank(int(row[k])) or int(row[k]) in special_ids):
+        while k >= start and (_forged_is_blank(int(row[k])) or int(row[k]) in special_ids or int(row[k]) in added_tokens):
             if int(row[k]) in turn_end_ids: return True
             k -= 1
         return False
