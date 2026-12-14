@@ -841,5 +841,36 @@ def test_single_call_turn_is_not_joined_with_the_next_reply():
     assert "LAST" in trained and "fnone" not in trained, trained
 
 
+@pytest.mark.parametrize("eos", [None, "<|end_message|>"])
+def test_preset_parts_mask_like_detected_parts(eos):
+    import pickle
+    tok = _tokenizer(INKLING_SPECIALS)
+    if eos: tok.eos_token = eos
+    tok.chat_template = INKLING
+    detected = _lead_and_calls_trained(tok)
+    tok._unsloth_input_part, tok._unsloth_output_part = get_chat_template_parts(tok)
+    assert _lead_and_calls_trained(tok) == detected
+    fn = train_on_responses_only(None, tokenizer = tok, return_function = True, last_response_only = True)
+    ids = tok("<|message_user|><|content_text|>Q<|end_message|><|message_model|><|content_text|>A<|end_message|>"
+              "<|content_model_end_sampling|>", add_special_tokens = False).input_ids
+    assert pickle.loads(pickle.dumps(fn))({"input_ids": [ids]})["labels"] == fn({"input_ids": [ids]})["labels"]
+
+
+def test_whitespace_only_shortening_does_not_recurse():
+    tok = _tokenizer(("<|user|>", "<|assistant|>", "<call>", "<|end|>"))
+    tok.chat_template = (
+        "{%- for m in messages %}"
+        "{%- if m['role'] == 'user' %}{{ '<|user|>' + m['content'] + '<|end|>' }}"
+        "{%- elif m.get('tool_calls') %}{%- for c in m['tool_calls'] %}{{ '<|assistant|><call>' + c['function']['name'] + '<|end|>' }}{%- endfor %}"
+        "{%- else %}{{ '<|assistant|> ' + m['content'] + '<|end|>' }}{%- endif %}"
+        "{%- endfor %}{%- if add_generation_prompt %}{{ '<|assistant|>' }}{%- endif %}"
+    )
+    msgs = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "LAST"}]
+    ids = tok(tok.apply_chat_template(msgs, tokenize = False), add_special_tokens = False).input_ids
+    fn = train_on_responses_only(None, tokenizer = tok, return_function = True, last_response_only = True)
+    trained = tok.decode([i for i, label in zip(ids, fn({"input_ids": [ids]})["labels"][0]) if label != -100])
+    assert "LAST" in trained and "Q" not in trained, trained
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v", "-s"]))

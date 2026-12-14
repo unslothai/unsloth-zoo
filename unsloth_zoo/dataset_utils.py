@@ -542,7 +542,7 @@ def get_chat_template_parts(tokenizer):
                         _validating_parts.on = False
         except Exception:
             response_part = _orig_response
-        if response_part != _orig_response:
+        if response_part.strip() != _orig_response.strip():
             _SHORTENED_MARKERS[(str(getattr(render_tok, "chat_template", None)), response_part.strip())] = _orig_response
 
     # Only strip whitespace from header markers: do NOT strip bos here, since for some
@@ -1169,7 +1169,10 @@ def train_on_responses_only(
     processor = tokenizer
     if hasattr(tokenizer, "image_processor") or hasattr(tokenizer, "tokenizer"):
         tokenizer = tokenizer.tokenizer
-    if  not hasattr(tokenizer, "_unsloth_input_part") or \
+    # Internal calls (marker validation, the full-marker fallback) pass explicit parts over the tokenizer's presets.
+    _internal = (getattr(_validating_parts, "on", False) or getattr(_validating_parts, "override", False)) and \
+        instruction_part is not None and response_part is not None
+    if  _internal or not hasattr(tokenizer, "_unsloth_input_part") or \
         not hasattr(tokenizer, "_unsloth_output_part"):
 
         if instruction_part is None and response_part is None:
@@ -1452,12 +1455,20 @@ def train_on_responses_only(
     # Unjoinable parts under the shortened marker would leave last_response_only with the turn's last part only.
     _full_marker = _SHORTENED_MARKERS.get((str(_template), response_part.strip()))
     if last_response_only and not part_spans and (_auto_parts or _detected_parts) and _full_marker and \
-        not hasattr(tokenizer, "_unsloth_output_part") and not getattr(_validating_parts, "on", False):
-        return train_on_responses_only(
-            trainer, instruction_part = instruction_part, response_part = _full_marker, force_match = force_match,
-            tokenizer = processor, return_function = return_function, num_proc = num_proc,
-            last_response_only = last_response_only, mask_out_tokens = mask_out_tokens,
-        )
+        _full_marker.strip() != response_part.strip() and not getattr(_validating_parts, "on", False):
+        _was_override, _validating_parts.override = getattr(_validating_parts, "override", False), True
+        try:
+            _result = train_on_responses_only(
+                trainer, instruction_part = instruction_part, response_part = _full_marker, force_match = force_match,
+                tokenizer = processor, return_function = return_function, num_proc = num_proc,
+                last_response_only = last_response_only, mask_out_tokens = mask_out_tokens,
+            )
+        finally:
+            _validating_parts.override = _was_override
+        # A pickled masker rebuilds from the caller's arguments (presets cannot take explicit parts).
+        if isinstance(_result, _ResponseMasker) and _given_response_part is None:
+            _result.arguments.update(instruction_part = None, response_part = None)
+        return _result
 
     def _ends_turn(row, start, end):
         # A turn terminator may sit inside the span's trailing run of added / whitespace tokens ("\n", a shared closer).
