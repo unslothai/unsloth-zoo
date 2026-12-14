@@ -2974,21 +2974,45 @@ def _queued_tokens_left(sequence) -> int:
     return len(sequence[1]) if embeds is None else int(embeds.shape[1])
 
 
-def _checked_int8_prefill(model, *args, cache, **kwargs):
+def _checked_int8_cache_state(cache):
     import mlx.core as mx
     from mlx.utils import tree_map
-    from mlx_vlm.models.cache import ArraysCache, BatchKVCache, KVCache
+    from mlx_vlm.models.cache import ArraysCache, BatchKVCache, KVCache, QuantizedKVCache
+    from .inference import _loaded_module
+
+    if type(cache) is not list:
+        return None
+    qwen4 = _loaded_module("mlx_vlm.models.qwen4_exp.language")
+    qsa_kv = getattr(qwen4, "QSAKVCache", None)
+    qsa_qkv = getattr(qwen4, "QSAQuantizedKVCache", None)
+    qsa_batch = getattr(qwen4, "BatchQSAKVCache", None)
+    kv_types = tuple(t for t in (BatchKVCache, KVCache, QuantizedKVCache, qsa_kv, qsa_qkv) if t is not None)
+    copy = lambda value: mx.array(value) if isinstance(value, mx.array) else value
+    state = []
+    for entry in cache:
+        if getattr(entry, "is_speculating", False):
+            return None
+        entry_type = type(entry)
+        if entry_type is ArraysCache:
+            state.append((entry, tree_map(copy, vars(entry))))
+        elif entry_type in kv_types:
+            state.append((entry, tree_map(copy, {k: v for k, v in vars(entry).items() if k not in ("keys", "values")})))
+        elif qsa_batch is not None and entry_type is qsa_batch and type(getattr(entry, "kv_cache", None)) in kv_types:
+            inner = entry.kv_cache
+            state.append((entry, tree_map(copy, {k: v for k, v in vars(entry).items() if k != "kv_cache"})))
+            state.append((inner, tree_map(copy, {k: v for k, v in vars(inner).items() if k not in ("keys", "values")})))
+        else:
+            return None
+    return state
+
+
+def _checked_int8_prefill(model, *args, cache, **kwargs):
     from .inference import _INT8_PREFILL_CHECKS, _int8_checks_pass
 
-    if type(cache) is not list or any(type(entry) not in (ArraysCache, BatchKVCache, KVCache)
-                                      or getattr(entry, "is_speculating", False) for entry in cache):
+    state = _checked_int8_cache_state(cache)
+    if state is None:
         return model(*args, cache=cache, **kwargs)
     original = tuple(cache)
-    # KV writes append past the cursor. Only recurrent caches replace the committed state.
-    state = [tree_map(lambda value: mx.array(value) if isinstance(value, mx.array) else value,
-                      vars(entry) if type(entry) is ArraysCache else
-                      {key: value for key, value in vars(entry).items() if key not in ("keys", "values")})
-             for entry in original]
     checks = []
     accepted = False
     token = _INT8_PREFILL_CHECKS.set(checks)
@@ -3001,8 +3025,8 @@ def _checked_int8_prefill(model, *args, cache, **kwargs):
         _INT8_PREFILL_CHECKS.reset(token)
         if not accepted:
             cache[:] = original
-            for entry, fields in zip(original, state):
-                entry.__dict__.update(fields)
+            for target, fields in state:
+                target.__dict__.update(fields)
 
     del output, checks
     token = _INT8_PREFILL_CHECKS.set(False)

@@ -4386,6 +4386,20 @@ def test_repacked_int8_prefill_retries_with_original_cache(dtype, tiny, bounded,
         assert runs == [1] and check.call_count == 1
 
 
+@metal_only
+def test_checked_int8_prefill_defers_and_rolls_back_qsa_caches(request):
+    from mlx_vlm.models.qwen4_exp.language import BatchQSAKVCache, QSAKVCache, QSAQuantizedKVCache
+    dt, caches, seen = mx.bfloat16, [QSAKVCache(), BatchQSAKVCache([0]), QSAQuantizedKVCache(group_size = 64, bits = 8)], []
+    kv0 = lambda c, i: [(mx.dequantize(*a, group_size = 64, bits = 8) if isinstance(a, tuple) else a)[0, 0, i, 0].item() for a in ((c.kv_cache.keys, c.kv_cache.values) if hasattr(c, "kv_cache") else (c.keys, c.values))]
+    put = lambda c, v, n, bk = None: (c.update_and_fetch(mx.full((1, 1, n, 64), v, dt), mx.full((1, 1, n, 64), v, dt)), c.update_indexer(mx.full((1, n, 8), v, dt), mx.full((1, n), v, mx.int32)), None if bk is None else setattr(c, "index_block_keys", bk))
+    def step(*, cache):
+        d = isinstance(inference._INT8_PREFILL_CHECKS.get(), list); seen.append(d)
+        assert d or all((getattr(c, "_idx", c.offset), None if c.index_block_keys is None else (c.index_block_keys.shape[2], c.index_block_keys[0, 0, 0, 0].item()), (c.index_keys.shape[1], c.index_keys[0, 0, 0].item()), c.index_position_ids[0, 0].item(), kv0(c, 0)) == (1, None if isinstance(c, QSAQuantizedKVCache) else (1, 1.0), (1, 1.0), 1, [1.0, 1.0]) for c in cache)
+        return inference._checked_int8_result((mx.array([2], dt), (mx.array([False]),))) if ([put(c, 5 - 3 * d, 2, mx.full((1, 1, 2, 8), 2, dt) if d else None) for c in cache] and d) else mx.array([5], dt)
+    [put(c, 1, 1, None if isinstance(c, QSAQuantizedKVCache) else mx.ones((1, 1, 1, 8), dt)) for c in caches]; request.addfinalizer(lambda tok = inference._INT8_PREFILL_CHECKS.set(True): inference._INT8_PREFILL_CHECKS.reset(tok))
+    assert generate._checked_int8_prefill(step, cache = caches).item() == 5.0 and seen == [True, False] and generate._checked_int8_prefill(lambda *, cache: inference._INT8_PREFILL_CHECKS.get(), cache = [object()]) is True and all(getattr(c, "_idx", c.offset) == 3 and c.index_keys.shape[1] == 3 and (c.index_keys[0, 0, 0].item(), c.index_keys[0, 1, 0].item(), c.index_position_ids[0, 0].item(), c.index_position_ids[0, 1].item()) == (1.0, 5.0, 1, 5) and kv0(c, 0) == [1.0, 1.0] and kv0(c, 1) == [5.0, 5.0] for c in caches)
+
+
 def _packed_pair(n = 64, dtype = mx.bfloat16, bias = False, k = 512, bits = 4, group_size = 64):
     p = nn.QuantizedLinear(k, n, bias = bias, group_size = group_size, bits = bits)
     p.set_dtype(dtype)
