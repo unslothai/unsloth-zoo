@@ -650,6 +650,11 @@ def test_repacked_ane_gpu_remainder_exact_suffix(group, bits):
             assert mx.array_equal(remainder(x, tile, int8=True).view(mx.uint16), expected.view(mx.uint16)).item()
             with inference.forward_tokens(1):
                 assert mx.array_equal(remainder(x, tile, int8=True).view(mx.uint16), remainder(x, tile).view(mx.uint16)).item()
+            if dtype == mx.bfloat16 and bits == 8:
+                xr = mx.where(mx.arange(k)[None] == 0, mx.array(1024.0, dtype), mx.where(mx.arange(k)[None] == group, mx.array(2.0, dtype), mx.zeros((41, k), dtype)))
+                got_r = remainder(xr, tile, int8=True)
+                assert mx.array_equal(got_r.view(mx.uint16), nax.int8_qmm(xr, w[:, start * bits // 32:], scales[:, start // group:], biases[:, start // group:], bits, rowwise=True).view(mx.uint16)).item()
+                assert not mx.array_equal(got_r.view(mx.uint16), nax.int8_qmm(xr, w[:, start * bits // 32:], scales[:, start // group:], biases[:, start // group:], bits, rowwise=False).view(mx.uint16)).item()
 
 
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])

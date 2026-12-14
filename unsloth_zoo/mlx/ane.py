@@ -768,7 +768,7 @@ class _PackedRemainder:
             x = x.astype(mx.result_type(x, self.dtype))
         n, k = tile.shape[0], x.shape[1]
         if (int8 and not inference._ONE_TOKEN_FORWARD.get() and x.dtype == self.encoding and nax._int8_dtype_ok(x.dtype)
-                and (low := nax.int8_prefill_min_rows(n, k)) and len(x) >= low
+                and (low := nax.int8_prefill_dense_min_rows(n, k, self.bits, self.group_size)) and len(x) >= low
                 and nax.int8_qmm_supported(n, k, self.group_size, self.bits, "affine")):
             result = repack._repacked_int8_qmm(x, tile, self.group_size, self.bits, check_finite = True)
             y = inference._checked_int8_result(result, checks = checks)

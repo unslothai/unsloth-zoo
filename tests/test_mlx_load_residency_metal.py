@@ -1062,6 +1062,7 @@ def test_offloaded_experts_take_the_nax_expert_routes(tmp_path, monkeypatch, int
     monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
     monkeypatch.setattr(nax, "_SORTED_GATHER_ROWS", {4: (4, 1000)})
     monkeypatch.setattr(nax, "_INT8_PREFILL_EXPERT_ROWS", {4: (4, 4)})
+    monkeypatch.setattr(nax, "int8_gather_beats_a16", lambda *args: True)
     for verified in ("_NAX_SORTED_GATHER_VERIFIED", "_NAX_INT8_QMM_VERIFIED"):
         monkeypatch.setattr(inference, verified, {})
     with inference.nax_quantized_linear(model, int8):

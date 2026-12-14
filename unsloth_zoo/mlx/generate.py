@@ -3008,6 +3008,7 @@ def _checked_int8_cache_state(cache):
 
 def _checked_int8_prefill(model, *args, cache, **kwargs):
     from .inference import _INT8_PREFILL_CHECKS, _int8_checks_pass
+    from .nax import _W8A8_ACT_CACHE
 
     state = _checked_int8_cache_state(cache)
     if state is None:
@@ -3016,12 +3017,14 @@ def _checked_int8_prefill(model, *args, cache, **kwargs):
     checks = []
     accepted = False
     token = _INT8_PREFILL_CHECKS.set(checks)
+    cache_token = _W8A8_ACT_CACHE.set([None])
     try:
         output = model(*args, cache=cache, **kwargs)
         accepted = not checks or _int8_checks_pass(checks)
         if accepted:
             return output
     finally:
+        _W8A8_ACT_CACHE.reset(cache_token)
         _INT8_PREFILL_CHECKS.reset(token)
         if not accepted:
             cache[:] = original

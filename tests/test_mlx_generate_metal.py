@@ -3477,22 +3477,82 @@ def test_nax_int8_prefill_partial_is_exact(bits, group_size):
 def test_nax_w8a8_checked_output_catches_overflow():
     from unsloth_zoo.mlx import nax
 
-    w, s, b = mx.quantize(mx.ones((128, 256), mx.float16) * 100.0, group_size = 64, bits = 8)
-    ok_x = mx.ones((128, 256), mx.float16)
+    w, s, b = mx.quantize(mx.ones((128, 256), mx.bfloat16) * 1e18, group_size = 64, bits = 8)
+    ok_x = mx.ones((128, 256), mx.bfloat16)
     y_ok, (in_ok, out_ok) = nax._int8_qmm(ok_x, w, s, b, 64, 8, (2, 2), check_finite = True)
     assert bool(mx.all(in_ok).item()) and bool(mx.all(out_ok).item())
     ref = mx.quantized_matmul(ok_x, w, s, b, transpose = True, group_size = 64, bits = 8)
-    assert mx.abs(y_ok.astype(mx.float32) - ref.astype(mx.float32)).max().item() <= 1.0
-    ov_x = mx.where(mx.arange(128)[:, None] == 70, mx.array(10.0, mx.float16), ok_x)
+    assert mx.abs(y_ok.astype(mx.float32) - ref.astype(mx.float32)).max().item() <= 1e18
+    ov_x = mx.where(mx.arange(128)[:, None] == 70, mx.array(1e20, mx.bfloat16), ok_x)
     _, (in_ov, out_ov) = nax._int8_qmm(ov_x, w, s, b, 64, 8, (2, 2), check_finite = True)
     assert bool(mx.all(in_ov).item()) and not bool(mx.all(out_ov).item())
-    bad_x = mx.where(mx.arange(128)[:, None] == 70, mx.array(float("inf"), mx.float16), ok_x)
+    bad_x = mx.where(mx.arange(128)[:, None] == 70, mx.array(float("inf"), mx.bfloat16), ok_x)
     _, (in_bad, _) = nax._int8_qmm(bad_x, w, s, b, 64, 8, (2, 2), check_finite = True)
     assert not bool(mx.all(in_bad).item())
 
 
 @nax_only
-def test_nax_q4a8_gather_swiglu_and_routing(monkeypatch):
+def test_nax_w8a8_rowwise_and_stage_a_cache(monkeypatch, tmp_path):
+    from mlx_lm.models.switch_layers import SwitchGLU
+    from unsloth_zoo.mlx import inference, nax
+    for gs in (32, 64, 128):
+        assert all(nax.int8_prefill_dense_min_rows(n, k, 8, gs) == 17 for n, k in ((512, 2048), (1024, 1024), (384, 4096)))
+        xg = mx.random.normal((70, 256), key = mx.random.key(gs)).astype(mx.bfloat16)
+        wg, sg, bg = mx.quantize(mx.random.normal((128, 256), key = mx.random.key(gs + 1)).astype(mx.bfloat16), group_size = gs, bits = 8)
+        assert all(inference._nax_int8_qmm_matches_native(xg, wg, sg, bg, gs, 8, nax.int8_qmm(xg, wg, sg, bg, 8, fallback = False, rowwise = rw), None, rowwise = rw) for rw in (False, True))
+    src = tmp_path / "m.py"; src.write_text("rowwise = True\n"); k0 = nax._source_probe_key("p", src); src.write_text("rowwise = False\n")
+    assert nax._source_probe_key("p", src) != k0 and nax.INT8_QMM_PROBE_KEY == nax._source_probe_key("int8_qmm_v5", nax.__file__, inference.__file__) and all(nax.int8_prefill_dense_min_rows(*s) == 0 for s in ((512, 2048, 4, 64), (256, 2048, 8, 64), (512, 1024, 8, 64), (384, 2048, 8, 64), (2048, 512, 8, 64)))
+    act_k, qmm_k = nax._w8a8_qmm_kernels(False, False)
+    x, x2 = (mx.random.normal((70, 256), key = mx.random.key(k)).astype(mx.bfloat16) for k in (61, 64))
+    (w1, s1, b1), (w2, s2, b2) = (mx.quantize(mx.random.normal((128, 256), key = mx.random.key(k)).astype(mx.bfloat16), group_size = 64, bits = 8) for k in (62, 63))
+    y1 = nax.int8_qmm(x, w1, s1, b1, 8, fallback = False)
+    assert nax.int8_qmm(x.astype(mx.float16), w1, s1.astype(mx.float16), b1.astype(mx.float16), 8, fallback = False, rowwise = True) is None and inference._nax_int8_qmm_matches_native(x, w1, s1, b1, 64, 8, y1, None) and not inference._nax_int8_qmm_matches_native(x, w1, s1, b1, 64, 8, y1 * 1.05, None)
+    act_calls = []
+    with monkeypatch.context() as mp:
+        mp.setattr(nax, "_w8a8_qmm_kernels", lambda p = False, c = False: ((lambda *a, **kw: act_calls.append(1) or act_k(*a, **kw)), qmm_k))
+        tok = nax._W8A8_ACT_CACHE.set([None])
+        try: c1, c2, c3 = (nax.int8_qmm(xi, wi, si, bi, 8, fallback = False, act_cache_key = xi) for xi, wi, si, bi in ((x, w1, s1, b1), (x, w2, s2, b2), (x2, w1, s1, b1)))
+        finally: nax._W8A8_ACT_CACHE.reset(tok)
+    assert len(act_calls) == 2 and mx.array_equal(c1, y1).item() and inference._nax_int8_qmm_matches_native(x, w2, s2, b2, 64, 8, c2, None) and inference._nax_int8_qmm_matches_native(x2, w1, s1, b1, 64, 8, c3, None)
+    # Packed narrow W8A8 (N=512, K=2048) matches unpacked admission; single-token batched decode stays off A8 while batched prefill hits A8.
+    p_src, p_narrow = _packed_pair(512, mx.bfloat16, False, 2048, 8); repack.prepare_repacked_int8(p_narrow, (p_src.weight, p_src.scales, p_src.biases))
+    pair = nn.Module(); pair.narrow, pair.wide, pair.packed, pair.moe = nn.QuantizedLinear(2048, 512, bias = False, group_size = 64, bits = 8), nn.QuantizedLinear(2048, 1024, bias = False, group_size = 64, bits = 8), p_narrow, SwitchGLU(2048, 512, 8, bias = False)
+    nn.quantize(pair.moe, group_size = 64, bits = 4); pair.set_dtype(mx.bfloat16); pair.eval()
+    run_pair = lambda v, idx: (pair.narrow(v), pair.wide(v), pair.packed(v), pair.moe(v, idx))
+    x_dec, idx_dec = mx.random.normal((32, 1, 2048), key = mx.random.key(65)).astype(mx.bfloat16), mx.random.randint(0, 8, (32, 1, 2), key = mx.random.key(67)).astype(mx.uint32)
+    x_pre, idx_pre = mx.random.normal((1, 32, 2048), key = mx.random.key(66)).astype(mx.bfloat16), mx.random.randint(0, 8, (1, 32, 2), key = mx.random.key(68)).astype(mx.uint32)
+    x_bat, ref_dec, a8_calls, real_low = mx.random.normal((8, 4, 2048), key = mx.random.key(69)).astype(mx.bfloat16), run_pair(x_dec, idx_dec), [], nax._int8_qmm
+    with monkeypatch.context() as mp:
+        mp.setattr(nax, "_int8_qmm", lambda *a, **kw: a8_calls.append(a[0].shape[0]) or real_low(*a, **kw))
+        mp.setattr(nax, "nax_available", lambda: True); mp.setattr(nax, "kernel_probe_passed", lambda *a: True); mp.setattr(inference, "_NAX_INT8_QMM_VERIFIED", {})
+        with inference.fused_moe_gate_up(pair), inference.nax_quantized_linear(pair, int8_prefill = True):
+            got_dec = run_pair(x_dec, idx_dec)
+            assert vars(p_narrow).get("_unsloth_repacked_int8_ready") is not None and repack.repacked_prefill_qmm("int8", 64, record = False, bits = 8)(x_dec, pair.packed.repacked) is None and a8_calls == []
+            got_bat = (pair.narrow(x_bat), pair.wide(x_bat), pair.packed(x_bat))
+            assert a8_calls == [32, 32, 32] and (a8_calls.clear() or True)
+            got_pre = run_pair(x_pre, idx_pre)
+            assert len(a8_calls) >= 5
+    assert all(mx.array_equal(a, b).item() for a, b in zip(got_dec, ref_dec)); mx.eval(*got_bat, *got_pre)
+
+
+@nax_only
+def test_nax_int8_prefill_unchunked_vlm_prompt_issues_a8(monkeypatch):
+    from types import SimpleNamespace; from mlx_vlm.generate import ar; from mlx_vlm.models.gemma4.language import LanguageModel, TextConfig
+    cfg = TextConfig(hidden_size = 256, intermediate_size = 512, num_hidden_layers = 2, num_attention_heads = 4, num_key_value_heads = 2, head_dim = 64, global_head_dim = 64, vocab_size = 64, hidden_size_per_layer_input = 0, num_kv_shared_layers = 0, layer_types = ["sliding_attention", "full_attention"])
+    vlm = nn.Module(); vlm.language_model = LanguageModel(cfg); nn.quantize(vlm.language_model, group_size = 64, bits = 8); vlm.set_dtype(mx.bfloat16); vlm.eval()
+    vlm.get_input_embeddings = lambda input_ids, *a, **kw: SimpleNamespace(inputs_embeds = vlm.language_model.model.embed_tokens(input_ids), to_dict = lambda: {})
+    a8_calls, real_low = [], nax._int8_qmm
+    with monkeypatch.context() as mp:
+        mp.setattr(nax, "_int8_qmm", lambda *a, **kw: a8_calls.append(a[0].shape[0]) or real_low(*a, **kw))
+        for k, v in (("nax_available", lambda: True), ("kernel_probe_passed", lambda *a: True), ("_INT8_PREFILL_MIN_N", 0), ("_INT8_PREFILL_MIN_K", 0)): mp.setattr(nax, k, v)
+        mp.setattr(inference, "_NAX_INT8_QMM_VERIFIED", {})
+        with inference.nax_quantized_linear(vlm, int8_prefill = True):
+            tokens = [int(t) for t, _ in ar.generate_step(mx.arange(32, dtype = mx.int32)[None], vlm, None, None, max_tokens = 2, temperature = 0.0, prefill_step_size = None)]
+    assert len(tokens) == 2 and a8_calls and all(rows == 32 for rows in a8_calls)
+
+
+@nax_only
+def test_nax_qxa8_gather_swiglu_and_routing(monkeypatch):
     from mlx_lm.models.switch_layers import SwitchGLU
     from unsloth_zoo.mlx import inference, nax
 
@@ -3501,12 +3561,13 @@ def test_nax_q4a8_gather_swiglu_and_routing(monkeypatch):
     x = mx.random.normal((131, 256), key = mx.random.key(1)).astype(mx.bfloat16)
     experts = mx.array([0] * 60 + [2] * 71, mx.uint32)
     tokens = mx.random.randint(0, 131, (131,), key = mx.random.key(2)).astype(mx.uint32)
-    for mapped in (None, tokens):
-        got = nax.int8_gather_qmm(x, w, s, b, experts, 4, mapped, fallback = False, swiglu = True)
-        assert got.shape == (131, 64) and got.dtype == mx.bfloat16
-        rows = x if mapped is None else x[mapped]
-        assert inference._nax_int8_qmm_matches_native(rows, w, s, b, 64, 4, got, experts, swiglu = True)
-        assert not inference._nax_int8_qmm_matches_native(rows, w, s, b, 64, 4, got * 1.05, experts, swiglu = True)
+    for bits, gs in ((2, 32), (3, 64), (4, 64), (5, 128), (6, 32), (8, 128)):
+        wq, sq, bq = mx.quantize((mx.random.normal((4, 128, 256), key = mx.random.key(bits + gs)) * 0.05).astype(mx.bfloat16), group_size = gs, bits = bits)
+        for sw in (False, True):
+            got = nax.int8_gather_qmm(x, wq, sq, bq, experts, bits, tokens if sw else None, fallback = False, swiglu = sw)
+            assert got.shape == (131, 64 if sw else 128) and got.dtype == mx.bfloat16 and inference._nax_int8_qmm_matches_native(x[tokens] if sw else x, wq, sq, bq, gs, bits, got, experts, swiglu = sw)
+    got = nax.int8_gather_qmm(x, w, s, b, experts, 4, None, fallback = False, swiglu = True)
+    assert not inference._nax_int8_qmm_matches_native(x, w, s, b, 64, 4, got * 1.05, experts, swiglu = True)
     # Non-staged path (K / 64 > 80) and check_finite with empty/padded tiles.
     w_big, s_big, b_big = mx.quantize((mx.random.normal((4, 128, 5184), key = mx.random.key(3)) * 0.02).astype(mx.bfloat16),
                                       group_size = 64, bits = 4)
@@ -3522,7 +3583,9 @@ def test_nax_q4a8_gather_swiglu_and_routing(monkeypatch):
     _, (in_ov, out_ov) = nax._int8_qmm(mx.ones((64, 256), mx.bfloat16) * 1e5, w_ov, s_ov, b_ov, 64, 4, (1, 2),
                                        starts, tiles, row_tiles, check_finite = True, swiglu = True)
     assert bool(mx.all(in_ov).item()) and not bool(mx.all(out_ov).item())
-    # Packed 4-bit gate/up routes to fused SwiGLU A8; 5-bit K<=512 down_proj stays on exact A16 sorted gather.
+    assert nax.int8_gather_beats_a16(2048, 512, 4, False) and not nax.int8_gather_beats_a16(1024, 512, 4, False)
+    assert not nax.int8_gather_beats_a16(2048, 512, 5, False) and nax.int8_gather_beats_a16(2048, 512, 5, True)
+    # Packed 4-bit gate/up routes to fused SwiGLU A8; 5-bit unamortized down_proj stays on exact A16 sorted gather.
     moe = SwitchGLU(256, 128, 8, bias = False)
     nn.quantize(moe, group_size = 64, bits = 4, class_predicate = lambda p, m: p in ("gate_proj", "up_proj"))
     nn.quantize(moe, group_size = 64, bits = 5, class_predicate = lambda p, m: p == "down_proj")
@@ -3538,10 +3601,28 @@ def test_nax_q4a8_gather_swiglu_and_routing(monkeypatch):
     x_m = mx.random.normal((1, 100, 256), key = mx.random.key(5)).astype(mx.bfloat16)
     idx_m = mx.random.randint(0, 8, (1, 100, 2), key = mx.random.key(6)).astype(mx.uint32)
     with inference.fused_moe_gate_up(moe), inference.nax_quantized_linear(moe, True):
-        out = moe(x_m, idx_m)
-        mx.eval(out)
-    assert calls == [(200, 4, True)]
-    assert mx.allclose(out, moe(x_m, idx_m), rtol = 5e-2, atol = 5e-2).item()
+        out = moe(x_m, idx_m); mx.eval(out)
+        assert calls == [(200, 4, True)]
+        # When A16 cannot run (cached rejection, past row cap, or cold first-use failure), fall through to A8 immediately.
+        real_a16 = nax.sorted_gather_qmm
+        for patch_fn in (
+            lambda mp: mp.setattr(inference, "_NAX_SORTED_GATHER_VERIFIED", {(8, 256, 128, 64, 5, mx.bfloat16, False, False): False}),
+            lambda mp: mp.setattr(nax, "_SORTED_GATHER_ROWS", {4: (4, 128), 5: (4, 10)}),
+            lambda mp: (mp.setattr(inference, "_NAX_SORTED_GATHER_VERIFIED", {}), mp.setattr(nax, "sorted_gather_qmm", lambda *a: real_a16(*a) * 2)),
+        ):
+            calls.clear()
+            with monkeypatch.context() as mp:
+                patch_fn(mp); mx.eval(moe(x_m, idx_m))
+            assert calls == [(200, 4, True), (200, 5, False)]
+        # On a traced/undecided cold call, A16 must not be probed twice before falling back to stock.
+        a16_bits = []
+        with monkeypatch.context() as mp:
+            mp.setattr(inference, "_NAX_SORTED_GATHER_VERIFIED", {}); mp.setattr(inference, "_NAX_INT8_QMM_VERIFIED", {})
+            mp.setattr(nax, "sorted_gather_qmm", lambda *a: a16_bits.append(a[5]) or real_a16(*a))
+            out_traced = mx.compile(lambda v, idx: moe(v, idx))(x_m, idx_m); mx.eval(out_traced)
+        assert a16_bits.count(5) == 1
+    ref = moe(x_m, idx_m)
+    assert mx.allclose(out, ref, rtol = 5e-2, atol = 5e-2).item() and mx.allclose(out_traced, ref, rtol = 1e-3, atol = 1e-3).item()
 
 
 @nax_only
@@ -3908,13 +3989,14 @@ def test_nax_int8_prefill_first_use_check_accepts_all_zero_rows():
         routed = nax.int8_qmm(x, wq, s, b, bits)
         assert inference._nax_int8_qmm_matches_native(x, wq, s, b, group_size, bits, routed, None)
         assert not inference._nax_int8_qmm_matches_native(x, wq, s, b, group_size, bits, routed * 1.05, None)
-    # The allowance for those rows stays small enough to reject a 5% error on deeper fp16 rows too.
-    x = mx.random.normal((160, 3072), key = mx.random.key(1)).astype(mx.float16)
-    wq, s, b = mx.quantize((mx.random.normal((1024, 3072), key = mx.random.key(2)) * 0.03).astype(mx.float16),
-                           group_size = 64, bits = 8)
-    routed = nax.int8_qmm(x, wq, s, b, 8)
-    assert inference._nax_int8_qmm_matches_native(x, wq, s, b, 64, 8, routed, None)
-    assert not inference._nax_int8_qmm_matches_native(x, wq, s, b, 64, 8, routed * 1.05, None)
+    # The allowance for those rows stays small enough to reject a 5% error on deeper bf16 rows, while fp16 is rejected.
+    x = mx.random.normal((160, 3072), key = mx.random.key(1)).astype(mx.bfloat16)
+    wq, s, b = mx.quantize((mx.random.normal((1024, 3072), key = mx.random.key(2)) * 0.03).astype(mx.bfloat16),
+                           group_size = 64, bits = 4)
+    routed = nax.int8_qmm(x, wq, s, b, 4)
+    assert inference._nax_int8_qmm_matches_native(x, wq, s, b, 64, 4, routed, None)
+    assert not inference._nax_int8_qmm_matches_native(x, wq, s, b, 64, 4, routed * 1.05, None)
+    assert not inference._nax_int8_qmm_matches_native(x.astype(mx.float16), wq, s.astype(mx.float16), b.astype(mx.float16), 64, 4, routed.astype(mx.float16), None)
 
 
 @nax_only
@@ -4067,6 +4149,7 @@ def test_nax_sorted_gather_routes_sorted_expert_calls_in_its_row_range(monkeypat
         assert "_unsloth_nax_sorted_gather" not in model.moe.down_proj.__dict__
     assert len(inference._NAX_SORTED_GATHER_VERIFIED) == 3 and all(inference._NAX_SORTED_GATHER_VERIFIED.values())
     with generation_mode(model, True):   # int8 keeps priority
+        monkeypatch.setattr(nax, "_INT8_PREFILL_MIN_N", 0)
         run(100)
         assert calls == [down]
         monkeypatch.setattr(nax, "_INT8_PREFILL_EXPERT_ROWS", {8: (20, 20)})
@@ -4123,12 +4206,14 @@ def test_nax_sorted_gather_stays_off_unmeasured_widths(monkeypatch):
 def test_nax_int8_prefill_probes_gate_their_own_route(monkeypatch):
     from unsloth_zoo.mlx import inference, nax
 
-    def probe_kernel(group_size, bits, _gather):
+    def probe_kernel(group_size, bits, _gather, _int8 = True, swiglu = False):
         return lambda x, w, scales, biases, *indices: (
-            nax._stock_qmm(x, w, scales, biases, group_size, bits, *indices), (mx.array(len(indices) != rejected),))
-    for rejected in range(3):
-        with patch.object(nax, "_differentiable_qmm", probe_kernel), pytest.raises(AssertionError, match="launch declined"):
-            nax.probe_int8_qmm()
+            nax._stock_qmm(x, w, scales, biases, group_size, bits, *indices, swiglu = swiglu) * (2.0 if bad_num and (len(indices), swiglu) == rejected else 1.0),
+            (mx.array(bad_num or (len(indices), swiglu) != rejected),))
+    for bad_num in (False, True):
+        for rejected in ((0, False), (1, False), (2, False), (2, True)):
+            with patch.object(nax, "_differentiable_qmm", probe_kernel), pytest.raises(AssertionError, match = None if bad_num else "launch declined"):
+                nax.probe_int8_qmm()
 
     model = _QuantizedMoE()
     monkeypatch.setattr(nax, "nax_available", lambda: True)
