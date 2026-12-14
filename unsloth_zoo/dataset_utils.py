@@ -3042,6 +3042,7 @@ pass
 
 # Only ever used to break a tie no value can break, so unconventional names are unaffected.
 _ROLE_KEY_NAMES = ("role", "from")
+_CONTENT_KEY_NAMES = ("content", "value", "text")
 
 
 def standardize_data_formats(
@@ -3075,9 +3076,21 @@ def standardize_data_formats(
     for example in examples:
         for message in example["conversations"]:
             for key, value in message.items():
-                if type(value) is not str:
-                    raise RuntimeError("Unsloth: Cannot standardize non text datasets!")
                 uniques[key].append(value)
+    pass
+
+    # Null / numeric per-turn metadata (SlimOrca, OpenHermes-2.5 "weight") is never the role or the text.
+    for key in list(uniques.keys()):
+        values = uniques[key]
+        if all(type(value) is str for value in values):
+            continue
+        # A null role / content column in the sample must raise, not hand its place to another field.
+        if str(key).strip().lower() in _ROLE_KEY_NAMES + _CONTENT_KEY_NAMES:
+            raise RuntimeError("Unsloth: Cannot standardize non text datasets!")
+        if all(value is None or type(value) in (int, float, bool) for value in values):
+            del uniques[key]
+            continue
+        raise RuntimeError("Unsloth: Cannot standardize non text datasets!")
     pass
 
     if len(uniques.keys()) != 2:
