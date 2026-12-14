@@ -244,12 +244,14 @@ def test_resume_matches_an_uninterrupted_run(cpu, init_scale, tmp_path):
     assert all(mx.allclose(a[k], c[k]).item() for k in a)
 
 
-def test_fp32_route_is_off_only_while_loss_scaling_trains(cpu, tmp_path):
+@pytest.mark.parametrize("compute, config, off", [
+    (mx.float16, {}, True), (mx.bfloat16, {}, False), (mx.bfloat16, {"fp16_loss_scaling": True}, False)])
+def test_fp32_route_is_off_only_while_fp16_loss_scaling_trains(cpu, tmp_path, compute, config, off):
     seen = []
-    trainer = _trainer(tmp_path, 2, False)
+    trainer = _trainer(tmp_path, 2, False, compute=compute, **config)
     trainer.add_step_callback(lambda *a, **k: seen.append(mlx_utils._MLX_LOSS_SCALED_TRAINING.get()))
     trainer.train()
-    assert seen == [True, True]
+    assert seen == [off, off]
     assert mlx_utils._MLX_LOSS_SCALED_TRAINING.get() is False
 
 

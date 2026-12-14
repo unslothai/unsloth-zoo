@@ -6407,16 +6407,17 @@ class MLXTrainer:
             [] if _sampling_reference is None or preference_kind == "grpo"
             else [_sampling_reference.state]
         )
+        _computes_fp16 = _model_computes_in_float16(model)
         _fp16_loss_scaling = getattr(args, "fp16_loss_scaling", None)
         if _fp16_loss_scaling is None:
-            _fp16_loss_scaling = _model_computes_in_float16(model)
+            _fp16_loss_scaling = _computes_fp16
         _loss_scaler = None
         if _fp16_loss_scaling:
             _loss_scaler = _Float16LossScaler()
             if _resume_loss_scale:
                 _loss_scaler.load_state_dict(_resume_loss_scale)
         self._fp16_loss_scaler = _loss_scaler
-        if _loss_scaler is not None:
+        if _loss_scaler is not None and _computes_fp16:
             self._loss_scaled_token = _MLX_LOSS_SCALED_TRAINING.set(True)
         _extra_compile_state = [*_reference_compile_state, *([_loss_scaler.state] if _loss_scaler else [])]
 
