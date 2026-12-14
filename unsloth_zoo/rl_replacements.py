@@ -4617,7 +4617,6 @@ def grpo_fused_policy_loss(
         temperature = temperature, logit_scale_multiply = logit_scale_multiply,
         logit_scale_divide = logit_scale_divide, logit_softcapping = logit_softcapping,
         scaling = scaling, token_weights = token_weights, rows_per_chunk = -_grpo_max_rows_per_chunk(),
-        # No bonus: decline the entropy so the kernels skip it; with a bonus, its entropies also feed TRL's entropy metric.
         entropy_weights = gather(entropy_weights) if entropy_weights is not None else None,
         return_entropy = entropy_weights is not None,
     )

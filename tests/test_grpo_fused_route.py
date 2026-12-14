@@ -196,8 +196,6 @@ def test_entropy_bonus_folds_into_the_loss(monkeypatch, packed, loss_type):
 
 @pytest.mark.parametrize("packed", [False, True], ids = ["padded", "packed"])
 def test_entropy_bonus_keeps_entropy_metric(monkeypatch, packed):
-    # Frozen head + entropy bonus is the default fused route: the entropies its op already computes feed TRL's
-    # `entropy` metric, matching the log-prob route's value.
     made = []
     make = _trainer
     monkeypatch.setitem(globals(), "_trainer", lambda *a, **k: made.append(make(*a, **k)) or made[-1])
