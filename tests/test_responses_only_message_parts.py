@@ -564,5 +564,22 @@ def test_message_tool_typed_at_the_start_of_reasoning_is_trained(explicit):
     assert "<|message_tool|> HEAD TAIL" in tok.decode([i for i, label in zip(ids, labels) if label != -100])
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+def test_message_tool_typed_in_an_answer_is_trained_with_structured_user_content(explicit):
+    tok = _tokenizer(INKLING_SPECIALS)
+    tok.chat_template = INKLING.replace(
+        "{%- if m['role'] == 'user' %}{{ '<|message_user|><|content_text|>' + m['content'] + '<|end_message|>' }}",
+        "{%- if m['role'] == 'user' %}{%- if m['content'] is string %}{{ raise_exception('parts only') }}{%- endif %}"
+        "{{ '<|message_user|><|content_text|>' + m['content'][0]['text'] + '<|end_message|>' }}",
+    )
+    parts = dict(instruction_part = "<|message_user|>", response_part = "<|message_model|>") if explicit else {}
+    msgs = [{"role": "user", "content": [{"type": "text", "text": "Q"}]},
+            {"role": "assistant", "content": "HEAD <|message_tool|> TAIL"}]
+    ids = tok(tok.apply_chat_template(msgs, tokenize = False), add_special_tokens = False).input_ids
+    fn = train_on_responses_only(None, tokenizer = tok, return_function = True, **parts)
+    labels = fn({"input_ids": [ids]})["labels"][0]
+    assert "HEAD <|message_tool|> TAIL" in tok.decode([i for i, label in zip(ids, labels) if label != -100])
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v", "-s"]))

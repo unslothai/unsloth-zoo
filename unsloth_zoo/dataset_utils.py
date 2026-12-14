@@ -1046,10 +1046,16 @@ def _forged_marker_rule(processor, tokenizer, special_ids, added_tokens, candida
         rows, rendered = [], 0
         for chat in _FORGED_PROBE_CHATS + _FORGED_PROBE_TOOL_CHATS:
             kwargs = {} if chat in _FORGED_PROBE_CHATS else {"tools": _FORGED_PROBE_TOOLS}
-            try:
-                text = render_tok.apply_chat_template(chat, tokenize = False, **kwargs)
-            except Exception:
-                continue
+            text = None
+            # Some processors want structured user (or all) content, as in marker detection.
+            for roles in ((), ("user",), ("user", "system", "assistant", "tool")):
+                shaped = [{**m, "content": [{"type": "text", "text": m["content"]}]}
+                          if m["role"] in roles and isinstance(m.get("content"), str) and m["content"] else m for m in chat]
+                try:
+                    text = render_tok.apply_chat_template(shaped, tokenize = False, **kwargs)
+                    break
+                except Exception:
+                    continue
             if not isinstance(text, str): continue
             rows.append(list(tokenizer(text, add_special_tokens = False).input_ids))
             rendered += chat in _FORGED_PROBE_CHATS
