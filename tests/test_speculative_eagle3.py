@@ -761,7 +761,6 @@ def test_ttt_bias_traces_without_a_graph_break(mask_dtype):
 
 
 def test_bf16_drafter_keeps_fp32_rope_frequencies(tmp_path):
-    # vLLM and llama.cpp build inv_freq in fp32; a bf16 copy drifts the rope phase at long positions.
     target = _target()
     reference = _drafter(target)
     expected = reference.rotary_emb.inv_freq.clone()

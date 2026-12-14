@@ -378,7 +378,6 @@ def test_empty_checkpoint_prefix_is_kept():
 
 
 def test_recasting_a_built_head_keeps_fp32_rope_and_router_bias():
-    # get_mtp_head re-casts an attached fp32 head; a plain .to(bf16) would round the router bias and reorder top-k.
     from unsloth_zoo.speculative.mtp import cast_mtp_head
     head = _randomise(build_mtp_head(_glm_config(), dtype = torch.float32))
     names = [n for n, _ in head.named_buffers() if "inv_freq" in n or "e_score_correction_bias" in n]

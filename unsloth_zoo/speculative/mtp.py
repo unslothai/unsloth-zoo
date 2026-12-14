@@ -448,11 +448,9 @@ def build_mtp_head(target_model_or_config, state_dict = None, dtype = None, devi
 
 
 def cast_mtp_head(head, dtype):
-    """head.to(dtype) for a built MTP head, keeping the tensors build_mtp_head keeps fp32 (rope frequencies, router biases)."""
     from .nextn import NextNHead, cast_nextn_head
     if isinstance(head, NextNHead):
         return cast_nextn_head(head, dtype)
-    # Keep the rope frequencies fp32: a bf16 round trip cannot be undone by .float().
     frequencies = {
         name: buffer.detach().clone().float()
         for name, buffer in head.rotary_emb.named_buffers(recurse = False) if "inv_freq" in name

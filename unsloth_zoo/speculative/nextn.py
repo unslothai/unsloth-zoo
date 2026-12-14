@@ -490,13 +490,12 @@ def build_nextn_head(config, state_dict = None, dtype = None, device = None, str
 
 
 def cast_nextn_head(head, dtype):
-    """head.to(dtype) keeping rope frequencies and _keep_in_fp32 tensors in fp32 and frozen copies in their dtype."""
     keep = {}
     if head.rotary_emb is not None:
         keep = {n: b.detach().clone().float() for n, b in head.rotary_emb.named_buffers(recurse = False) if "inv_freq" in n}
     frozen = {(i, attr): getattr(h, attr) for i, h in enumerate(head.heads)
               for attr in ("embed_weight", "lm_head_weight") if getattr(h, attr) is not None}
-    # transformers keeps e.g. MoE routing correction biases in fp32 (_keep_in_fp32_modules*); rounding them to bf16 reorders the top-k experts.
+    # transformers keeps MoE routing correction biases in fp32 (_keep_in_fp32_modules*); bf16 rounding reorders top-k experts.
     fp32_names = _keep_in_fp32_names(head.family)
     keep_fp32 = {
         name: tensor.detach().clone().float()
@@ -514,7 +513,6 @@ def cast_nextn_head(head, dtype):
             setattr(module, attr, value.to(current.device))
     for name, buffer in keep.items():
         setattr(head.rotary_emb, name, buffer)
-    # Frozen embedding / lm_head copies keep their checkpoint dtype (they can be large).
     for (i, attr), tensor in frozen.items():
         setattr(head.heads[i], attr, tensor.to(device = getattr(head.heads[i], attr).device))
     return head

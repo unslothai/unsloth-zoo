@@ -303,8 +303,7 @@ class Eagle3Drafter(nn.Module):
         self.apply(self._init_weights)
 
     def _apply(self, fn, *args, **kwargs):
-        # .to(dtype) / .bfloat16() would round the rope frequencies; vLLM and llama.cpp build them in fp32, and a
-        # bf16 round trip cannot be undone by .float(). Device moves still apply.
+        # .to(dtype) would round the rope frequencies (vLLM and llama.cpp build them fp32); bf16 rounding cannot be undone by .float().
         frequencies = {name: buffer.float() for name, buffer in self.rotary_emb.named_buffers(recurse = False)
                        if "inv_freq" in name and buffer.is_floating_point()}
         module = super()._apply(fn, *args, **kwargs)
