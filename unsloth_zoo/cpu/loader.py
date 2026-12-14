@@ -417,7 +417,7 @@ def _fp32_model_fits(model_name, token, revision, trust_remote_code, resize_voca
 
 
 def _merged_16bit_dtype(model):
-    """Requested bfloat16, else the checkpoint's 16-bit dtype (float16 would turn bfloat16 values past 65504 into inf)."""
+    """Prefer the checkpoint's own 16-bit dtype: float16 would turn bfloat16 values past 65504 into inf."""
     if getattr(model, "_unsloth_cpu_requested_dtype", None) == torch.bfloat16:
         return torch.bfloat16
     checkpoint = getattr(model, "_unsloth_cpu_checkpoint_dtype", None)

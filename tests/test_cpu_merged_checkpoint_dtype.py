@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU merged_16bit saves keep a bfloat16 or float16 checkpoint's own dtype, even when trained in float32."""
-
 import glob
 import json
 import os
