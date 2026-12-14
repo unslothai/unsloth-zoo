@@ -221,7 +221,7 @@ def test_phi_tool_typed_in_an_answer_is_trained(tool_special):
     backend.decoder = decoders.ByteLevel()
     tok = PreTrainedTokenizerFast(
         tokenizer_object = backend, eos_token = "<|endoftext|>",
-        additional_special_tokens = ["<|user|>", "<|assistant|>", "<|end|>"] + (["<|tool|>"] if tool_special else []),
+        additional_special_tokens = ["<|system|>", "<|user|>", "<|assistant|>", "<|end|>"] + (["<|tool|>"] if tool_special else []),
     )
     if not tool_special: tok.add_tokens([AddedToken("<|tool|>", special = False, normalized = False)])
     tok.chat_template = (
@@ -241,3 +241,9 @@ def test_phi_tool_typed_in_an_answer_is_trained(tool_special):
         {"role": "user", "content": "Q"}, {"role": "assistant", "content": "CALL"},
         {"role": "tool", "content": "RESULT"}, {"role": "assistant", "content": "ANSWER"},
     ]) == "CALL<|end|>ANSWER<|end|>"
+    # A system message after a reply carries Phi-4's tool definitions: neither it nor its "<|tool|>" block is trained.
+    assert trained([
+        {"role": "user", "content": "Q"}, {"role": "assistant", "content": "A1"},
+        {"role": "system", "content": "SYSNOTE <|tool|>DEFS<|/tool|>"},
+        {"role": "user", "content": "Q2"}, {"role": "assistant", "content": "A2"},
+    ]) == "A1<|end|>A2<|end|>"

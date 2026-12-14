@@ -1139,9 +1139,10 @@ def train_on_responses_only(
     if message_start: boundary_first.add(message_start[0])
     if sample_start:  boundary_first.add(sample_start[0])
     token_ids = {getattr(t, "content", None): i for i, t in added_tokens.items()}
-    # Tool-result role tokens (GLM-4.x <|observation|>, Phi-4-mini <|tool|>) end the assistant span like <|user|>.
-    # DeepSeek-V3's official template renders the results straight after an unclosed tool call.
-    role_stop_ids = {token_ids[t] for t in ("<|observation|>", "<|tool|>", "<｜tool▁outputs▁begin｜>",
+    # Tool-result role tokens (GLM-4.x <|observation|>, Phi-4-mini <|tool|>) end the assistant span like <|user|>, and
+    # so does a system message after a reply (Phi-4 puts tool definitions there). DeepSeek-V3's official template
+    # renders the results straight after an unclosed tool call.
+    role_stop_ids = {token_ids[t] for t in ("<|observation|>", "<|tool|>", "<|system|>", "<｜tool▁outputs▁begin｜>",
         "<｜tool▁output▁begin｜>") if t in token_ids} - boundary_first
     boundary_first |= role_stop_ids
     inner_stop_ids = tuple(boundary_first | {Q_first})
