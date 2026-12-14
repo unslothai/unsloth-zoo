@@ -9878,11 +9878,14 @@ def _truncate_vlm_arrays_by_side(input_ids, attention_mask, side, max_seq_length
         return input_ids, attention_mask, extras
     if side == "left":
         # Keep each row's start like CUDA's _left_truncation_index; [-max_seq_length:] cut the prompt.
-        starts = input_ids.shape[1] - np.maximum(attention_mask.sum(axis=1), max_seq_length)
+        starts = input_ids.shape[1] - np.maximum(np.count_nonzero(attention_mask, axis=1), max_seq_length)
         idx = starts[:, None] + np.arange(max_seq_length)
-        take = lambda value: np.take_along_axis(value, idx, axis=1)
-    else:
-        take = lambda value: value[:, :max_seq_length]
+
+    def take(value):
+        if side == "left":
+            return np.take_along_axis(value, idx, axis=1)
+        return value[:, :max_seq_length]
+
     return (
         take(input_ids),
         take(attention_mask),
