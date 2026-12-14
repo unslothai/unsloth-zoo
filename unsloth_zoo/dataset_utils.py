@@ -1062,6 +1062,8 @@ def train_on_responses_only(
         ("[/TOOL_RESULTS]", "<｜tool▁outputs▁end｜>", "<｜tool▁output▁end｜>") if t in token_ids]
     resume_stop_ids = frozenset(inner_stop_ids) | {token_ids.get(t) for t in
         ("[TOOL_RESULTS]", "<｜tool▁outputs▁begin｜>", "<｜tool▁output▁begin｜>", "<｜tool▁outputs▁end｜>")}
+    # R1 wraps all results once: a row cut inside that wrapper has no answer to resume.
+    r1_outputs = (token_ids.get("<｜tool▁outputs▁begin｜>"), token_ids.get("<｜tool▁outputs▁end｜>"))
     # Harmony (gpt-oss): the auto-detected marker is the final channel, but a tool call
     # "<|start|>assistant to=functions.x ... <|call|>" is the model's output too.
     harmony_call = None
@@ -1270,10 +1272,8 @@ def train_on_responses_only(
                 j += 1
             pass
 
-            resume_id = next((i for i in resume_ids if i in input_ids), None)
-            # R1 wraps all results once: a row cut inside that wrapper has no answer to resume.
-            if "<｜tool▁outputs▁begin｜>" in token_ids and token_ids["<｜tool▁outputs▁begin｜>"] in input_ids:
-                resume_id = token_ids.get("<｜tool▁outputs▁end｜>")
+            if r1_outputs[0] is not None and r1_outputs[0] in input_ids: resume_id = r1_outputs[1]
+            else: resume_id = next((i for i in resume_ids if i in input_ids), None)
             if resume_id is not None:
                 for c in [i for i, t in enumerate(input_ids) if t == resume_id]:
                     j = c + 1
