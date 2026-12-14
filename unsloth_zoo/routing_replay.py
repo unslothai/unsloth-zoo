@@ -729,13 +729,12 @@ def _pad_before_last_real(full, pad):
     return bool(real) and any(t == pad for t in full[: real[-1]])
 
 
-def _lookup_routes(key, exact = False, edge_pads_only = False, barrier = None):
+def _lookup_routes(key, exact = False, edge_pads_only = False):
     """(expert id rows, fp32 weight rows or None) for `key`; (None, None) when unrecorded.
-    edge_pads_only: the pad-stripped match may only have dropped trailing pad ids of the capture.
-    barrier: a longer exact key whose missing capture also stops older rollouts."""
+    edge_pads_only: the pad-stripped match may only have dropped trailing pad ids of the capture."""
     for rollout in reversed(_STATE.generations.values()):
         found = found_weights = None
-        missing = barrier is not None and any(barrier in getattr(store, "missing", ()) for store, _, _ in rollout)
+        missing = False
         for store, unpadded, pad in reversed(rollout):
             weights = None
             if exact or pad is None:
@@ -767,6 +766,35 @@ def _lookup_routes(key, exact = False, edge_pads_only = False, barrier = None):
             return found.clamp_min(-1), found_weights
         if missing:
             # Older captures of these tokens came from another policy.
+            return None, None
+    return None, None
+
+
+def _lookup_core_routes(core, pad):
+    """Rows of `core` (a row without its edge pad ids) from the newest rollout capturing it with or without
+    edge pad ids; (None, None) when unrecorded. Interior pad ids must match: they are attended eos."""
+    stripped = _make_key(core, pad)
+    for rollout in reversed(_STATE.generations.values()):
+        found = found_weights = None
+        missing = False
+        for store, unpadded, store_pad in reversed(rollout):
+            for full in dict.fromkeys((core, unpadded.get(stripped, None) if store_pad is not None else None)):
+                real = [] if full is None else [i for i, t in enumerate(full) if t != pad]
+                if not real or full[real[0] : real[-1] + 1] != core:
+                    continue
+                if full not in store:
+                    missing |= full in getattr(store, "missing", ())
+                    continue
+                rows = store[full][real[0] : real[-1] + 1]
+                weights = getattr(store, "weights", {}).get(full, None)
+                weights = None if weights is None else weights[real[0] : real[-1] + 1]
+                if found is None:
+                    found, found_weights = rows, weights
+                else:
+                    found = _agreed(found, rows)
+        if found is not None:
+            return found.clamp_min(-1), found_weights
+        if missing:
             return None, None
     return None, None
 
@@ -1059,7 +1087,7 @@ def _build_replay(input_ids, position_ids, attention_mask = None, use_r2 = False
             if real and (real[0], real[-1] + 1) != (0, len(tokens)):
                 trimmed = tuple(tokens[real[0] : real[-1] + 1])
                 trimmed_cols = cols[real[0] : real[-1] + 1]
-                routed, weights = _r3_routes(_lookup_routes(trimmed, exact = True, barrier = tuple(tokens)))
+                routed, weights = _r3_routes(_lookup_core_routes(trimmed, pad))
                 if routed is None:
                     tried.append((trimmed, True, False, trimmed_cols))
                 if routed is None and use_r2:

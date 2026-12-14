@@ -882,6 +882,19 @@ def test_a_missing_padded_capture_blocks_an_older_rollout_of_the_trimmed_row(rep
     assert rr._build_replay(torch.tensor([[3, PAD, 4, PAD]]), None) is None
 
 
+def test_unmasked_edge_padding_prefers_the_current_rollout_capture(replay):
+    rr._STATE.pad_token_id = PAD
+    old = np.zeros((3, NUM_LAYERS, TOP_K), dtype = np.int64)
+    rr.record_routed_experts([_request([3, PAD], [4], old)])
+    rr._STATE.forwarded_since_record = True
+    current = np.arange(4 * NUM_LAYERS * TOP_K).reshape(4, NUM_LAYERS, TOP_K) % NUM_EXPERTS
+    rr.record_routed_experts([_request([3, PAD], [4, PAD], current)])
+    out = rr._build_replay(torch.tensor([[PAD, 3, PAD, 4, PAD]]), None)
+    # [3, EOS, 4] of the current [3, EOS, 4, EOS] capture, not the older [3, EOS, 4].
+    assert torch.equal(out[1:4].long(), torch.as_tensor(current[:3]).long())
+    assert (out[0] == -1).all() and (out[4] == -1).all()
+
+
 @pytest.mark.parametrize("reentrant", [True, False])
 def test_replay_ids_stay_int16_until_a_layer_reads_them(replay, reentrant):
     sequences = [([5, 6, 7], [30, 31, 32, 33])]
