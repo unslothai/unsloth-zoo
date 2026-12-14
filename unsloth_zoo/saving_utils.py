@@ -898,7 +898,6 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
                 new_keys = expand_module_keys(name, module, set())
                 remove_keys.update(new_keys)
                 remove_keys.add(name)
-                # A head made of several layers (RoBERTa, Electra) has no weight of its own: save each layer.
                 adapter = _get_active_adapter(module)
                 head = module.modules_to_save[adapter] if adapter in module.modules_to_save else None
                 # Any other tensor (a raw parameter, a norm's running stats) would not be written: keep refusing those.
@@ -6340,7 +6339,6 @@ def merge_and_overwrite_lora(
         if _add_keys_to_index(save_directory, _seeded_head_keys) and push_to_hub:
             upload_items("model.safetensors.index.json")
     elif save_method == "merged_16bit" and _has_trained_classifier(model):
-        # A head the base already holds is rewritten in place, but its labels and size still come from training.
         _carry_over_trained_head_config(save_directory, model)
         if push_to_hub: upload_items("config.json")
 

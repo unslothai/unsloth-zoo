@@ -384,8 +384,8 @@ def _composite_head_config(family):
 
 
 @pytest.mark.parametrize("base_class", [
-    "RobertaForMaskedLM",                 # head absent from the base: seeded
-    "RobertaForSequenceClassification",   # head present: rewritten in place
+    "RobertaForMaskedLM",
+    "RobertaForSequenceClassification",
     "ElectraForSequenceClassification",
 ])
 def test_a_head_of_several_layers_survives_the_merge(tmp_path, base_class):
@@ -425,7 +425,6 @@ def test_a_head_of_several_layers_survives_the_merge(tmp_path, base_class):
 
 
 def test_a_head_holding_a_raw_parameter_is_still_refused():
-    """Only `weight` / `bias` are written, so anything else in a head must stop the export."""
     from transformers import RobertaForSequenceClassification
     from peft import LoraConfig, get_peft_model
     from unsloth_zoo.saving_utils import create_lora_statistics
@@ -438,8 +437,8 @@ def test_a_head_holding_a_raw_parameter_is_still_refused():
 
 
 @pytest.mark.parametrize("labels", [
-    {0: "spam", 1: "ham"},                 # relabelled: exported the base's names
-    {0: "spam", 1: "ham", 2: "other"},     # resized: the export did not load
+    {0: "spam", 1: "ham"},
+    {0: "spam", 1: "ham", 2: "other"},
 ], ids=["relabelled", "resized"])
 @pytest.mark.parametrize("family, head, target", [
     ("Roberta", "classifier", "query"),
