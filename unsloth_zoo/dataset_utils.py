@@ -1047,6 +1047,19 @@ def _forged_marker_rule(processor, tokenizer, special_ids, added_tokens, candida
             k = i - 1
             while k >= 0 and row[k] not in anchors and not tokenizer.decode([row[k]]).strip(): k -= 1
             return k
+        # Content-type scaffold right after an opener (Inkling "<|content_text|>") starts message text: it anchors
+        # nothing unless the template also puts it right before an opener.
+        def after(row, i):
+            k = i + 1
+            while k < len(row) and not tokenizer.decode([row[k]]).strip(): k += 1
+            return k
+        scaffold, precedes = set(), set()
+        for row in rows:
+            for i, token in enumerate(row):
+                if token in openers:
+                    if (k := after(row, i)) < len(row): scaffold.add(row[k])
+                    if (k := before(row, i)) >= 0: precedes.add(row[k])
+        anchors -= scaffold - precedes - openers - set(candidates)
         for row in rows:
             for i, token in enumerate(row):
                 if token in openers and (k := before(row, i)) >= 0 and \
