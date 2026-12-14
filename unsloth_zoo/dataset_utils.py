@@ -1306,6 +1306,7 @@ def train_on_responses_only(
         # Two shapes split a turn into parts: reasoning then answer, and parallel tool calls. The turn end is read
         # off both a final and a historical assistant message, since a template may close them differently.
         for _reply, _first, _last in (({"reasoning_content": "rZ9", "content": "aZ9"}, "rZ9", "aZ9"),
+                                      ({"reasoning": "rZ9", "content": "aZ9"}, "rZ9", "aZ9"),
                                       ({"content": "", "tool_calls": _calls}, "fnPartA", "fnPartB")):
             _text = _render(_reply, (_probe, _first, _last), False)
             _hist = _render(_reply, (_probe, _first, _last, _probe2), True)

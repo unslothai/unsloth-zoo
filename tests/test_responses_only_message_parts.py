@@ -516,5 +516,21 @@ def test_a_plain_reply_terminator_ends_the_turn():
     assert "ATWO" in trained and "AONE" not in trained, trained
 
 
+@pytest.mark.parametrize("last_response_only", [False, True])
+def test_reasoning_field_template_with_grouped_calls_keeps_one_span(last_response_only):
+    # Reads "reasoning"; all tool calls sit under one model message.
+    tok = _tokenizer(INKLING_SPECIALS)
+    tok.chat_template = INKLING.replace("reasoning_content", "reasoning").replace(
+        "{%- for c in m['tool_calls'] %}{{ '<|message_model|><|content_invoke_tool_json|>' + c['function']['name'] + '<|end_message|>' }}{%- endfor %}",
+        "{{ '<|message_model|><|content_invoke_tool_json|>' }}{%- for c in m['tool_calls'] %}{{ c['function']['name'] }}{%- endfor %}{{ '<|end_message|>' }}",
+    )
+    msgs = [{"role": "user", "content": "Q"}, {"role": "assistant", "reasoning": "REASONTWO", "content": "ANSWERTWO"}]
+    ids = tok(tok.apply_chat_template(msgs, tokenize = False), add_special_tokens = False).input_ids
+    fn = train_on_responses_only(None, tokenizer = tok, return_function = True, last_response_only = last_response_only)
+    labels = fn({"input_ids": [ids]})["labels"][0]
+    trained = tok.decode([i for i, label in zip(ids, labels) if label != -100])
+    assert "REASONTWO<|end_message|><|message_model|><|content_text|>ANSWERTWO" in trained, trained
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v", "-s"]))
