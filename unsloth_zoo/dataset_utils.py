@@ -452,14 +452,15 @@ def get_chat_template_parts(tokenizer):
             # Inkling v1 renders an empty text message before the call.
             if asst_header and asst_header in _before: _before = _before[_before.rfind(asst_header):]
             if _before and response_part not in _before:
-                if asst_header:
-                    if _before.startswith(asst_header): response_part = asst_header
+                # The shortened marker must still tell the model's messages from the user's.
+                if asst_header and _before.startswith(asst_header) and not instruction_part.startswith(asst_header):
+                    response_part = asst_header
                 else:
                     _k = max((k for k in range(1, len(response_part))
                               if response_part[:k] in _before and
-                              any(response_part[:k].endswith(s) for s in specials)), default = 0)
-                    if _k and not instruction_part.startswith(response_part[:_k]):
-                        response_part = response_part[:_k]
+                              any(response_part[:k].endswith(s) for s in specials) and
+                              not instruction_part.startswith(response_part[:k])), default = 0)
+                    if _k: response_part = response_part[:_k]
         except Exception:
             pass
 
@@ -1189,7 +1190,7 @@ def train_on_responses_only(
     # only at row start or after a special token (blanks ok), never after text or inside a closed tool result.
     forged_openers, forged_anchor_ids, forged_filler = _forged_marker_rule(
         processor, tokenizer, special_ids, added_tokens,
-        {A_first, Q_first} | ({message_start[0]} if message_start else set()),
+        {A_first, Q_first} | ({message_start[0]} if message_start else set()) | role_stop_ids,
         boundary_first | {Q_first},
         set(A_must) | set(Q_must) | set(message_start),
     )

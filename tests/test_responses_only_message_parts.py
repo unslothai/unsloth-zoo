@@ -117,5 +117,44 @@ def test_reasoning_and_tool_call_parts_are_trained(template, specials, header):
     assert masked("Q1 alpha") and masked("Q2 bravo") and masked("TOOLRESULT")
 
 
+def test_message_tool_typed_in_an_answer_is_trained():
+    tok = _tokenizer(INKLING_SPECIALS)
+    tok.chat_template = INKLING
+    ins, res = get_chat_template_parts(tok)
+    msgs = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "HEAD <|message_tool|> TAIL"}]
+    ids = tok(tok.apply_chat_template(msgs, tokenize = False), add_special_tokens = False).input_ids
+    fn = train_on_responses_only(None, instruction_part = ins, response_part = res, tokenizer = tok, return_function = True)
+    labels = fn({"input_ids": [ids]})["labels"][0]
+    assert "HEAD <|message_tool|> TAIL" in tok.decode([i for i, label in zip(ids, labels) if label != -100])
+
+
+SHARED_OPENER_SPECIALS = (
+    "<|message_start|>", "<|message_user|>", "<|message_model|>", "<|message_tool|>", "<|content_text|>",
+    "<|content_call|>", "<|end_message|>",
+)
+SHARED_OPENER = (
+    "{%- for m in messages %}"
+    "{%- if m['role'] == 'user' %}{{ '<|message_start|><|message_user|><|content_text|>' + m['content'] + '<|end_message|>' }}"
+    "{%- elif m['role'] == 'tool' %}{{ '<|message_start|><|message_tool|><|content_text|>' + m['content'] + '<|end_message|>' }}"
+    "{%- else %}"
+    "{%- if m['tool_calls'] is defined and m['tool_calls'] %}{%- for c in m['tool_calls'] %}"
+    "{{ '<|message_start|><|message_model|>' + c['function']['name'] + '<|content_call|><|end_message|>' }}"
+    "{%- endfor %}{%- endif %}"
+    "{%- if m['content'] %}{{ '<|message_start|><|message_model|><|content_text|>' + m['content'] + '<|end_message|>' }}{%- endif %}"
+    "{%- endif %}{%- endfor %}"
+    "{%- if add_generation_prompt %}{{ '<|message_start|>' }}{%- endif %}"
+)
+
+
+def test_generation_prompt_shared_by_every_role_is_not_the_marker():
+    tok = _tokenizer(SHARED_OPENER_SPECIALS)
+    tok.chat_template = SHARED_OPENER
+    ins, res = get_chat_template_parts(tok)
+    assert res == "<|message_start|><|message_model|>", res
+    trained, masked = _trained(tok, ins, res)
+    assert trained("lookupfn") and trained("ANSWERONE") and trained("ANSWERTWO")
+    assert masked("Q1 alpha") and masked("Q2 bravo") and masked("TOOLRESULT")
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v", "-s"]))
