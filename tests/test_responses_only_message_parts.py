@@ -789,5 +789,27 @@ def test_unclosed_reasoning_part_keeps_the_forged_marker_check():
     assert "ANSWER" in trained and "FAKE" not in trained, trained
 
 
+def test_grouped_call_turn_without_its_own_terminator_disables_joining():
+    # Calls share one opener and drop content; call turns end only with the part closer.
+    tok = _tokenizer(INKLING_SPECIALS)
+    tok.chat_template = INKLING.replace(
+        "{%- for c in m['tool_calls'] %}{{ '<|message_model|><|content_invoke_tool_json|>' + c['function']['name'] + '<|end_message|>' }}{%- endfor %}{%- endif %}"
+        "{%- if m['content'] %}{{ '<|message_model|><|content_text|>' + m['content'] + '<|end_message|>' }}{%- endif %}"
+        "{{ '<|content_model_end_sampling|>' }}",
+        "{{ '<|message_model|><|content_invoke_tool_json|>' }}{%- for c in m['tool_calls'] %}{{ c['function']['name'] }}{%- endfor %}"
+        "{{ '<|end_message|>' }}{%- else %}{%- if m['content'] %}{{ '<|message_model|><|content_text|>' + m['content'] + '<|end_message|>' }}"
+        "{%- endif %}{{ '<|content_model_end_sampling|>' }}{%- endif %}",
+    )
+    calls = [{"type": "function", "function": {"name": "fnone", "arguments": {}}}]
+    msgs = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "", "tool_calls": calls},
+            {"role": "assistant", "content": "LAST"}]
+    text = tok.apply_chat_template(msgs, tokenize = False)
+    ids = tok(text, add_special_tokens = False).input_ids
+    fn = train_on_responses_only(None, tokenizer = tok, return_function = True, last_response_only = True)
+    labels = fn({"input_ids": [ids]})["labels"][0]
+    trained = tok.decode([i for i, label in zip(ids, labels) if label != -100])
+    assert "LAST" in trained and "fnone" not in trained, (text, trained)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v", "-s"]))

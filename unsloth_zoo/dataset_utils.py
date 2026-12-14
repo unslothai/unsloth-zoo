@@ -1344,7 +1344,7 @@ def train_on_responses_only(
                     if all(x in _out for x in _sentinels): return _out[_out.find(_probe):]
             return ""
         _ins = instruction_part.strip()
-        _found, _inner = [], set()
+        _found, _inner, _single = [], set(), []
         # Shapes that split a turn into parts: reasoning then answer, parallel tool calls, text then calls. The turn
         # end is read off a final and a historical assistant message, since a template may close them differently.
         for _reply, _marks in (({"reasoning_content": "rZ9", "content": "aZ9"}, ("rZ9", "aZ9")),
@@ -1353,8 +1353,14 @@ def train_on_responses_only(
                                ({"content": "aZ9", "tool_calls": _calls}, ("aZ9", "fnPartA", "fnPartB"))):
             _text = _render(_reply, (_probe,) + _marks, False)
             _hist = _render(_reply, (_probe,) + _marks + (_probe2,), True)
-            if _text.count(response_part) < 2 or not _hist: continue
+            if not _text or not _hist: continue
             _last = max(_marks, key = _text.rfind)
+            if _text.count(response_part) < 2:
+                # A single-part rendering (calls grouped under one opener) still has to end its turn recognisably.
+                _hist = _hist[_hist.rfind(_last) + len(_last) : _hist.find(_probe2)]
+                if _ins and _ins in _hist: _hist = _hist[:_hist.rfind(_ins)]
+                _single.extend((_text[_text.rfind(_last) + len(_last):], _hist))
+                continue
             # Every inner part ends right before a later opener, after the previous part's content (or opener).
             _part_ids, _at = set(), _text.find(response_part)
             while (_at := _text.find(response_part, _at + 1)) != -1:
@@ -1374,8 +1380,9 @@ def train_on_responses_only(
             if all(_plain):
                 _hist = _plain[1][_plain[1].rfind("aZ9") + 3 : _plain[1].find(_probe2)]
                 if _ins and _ins in _hist: _hist = _hist[:_hist.rfind(_ins)]
-                for _end in (_plain[0][_plain[0].rfind("aZ9") + 3:], _hist):
-                    _found.append({i for i in tokenizer(_end, add_special_tokens = False).input_ids if i in special_ids} if _end else set())
+                _single.extend((_plain[0][_plain[0].rfind("aZ9") + 3:], _hist))
+            for _end in _single:
+                _found.append({i for i in tokenizer(_end, add_special_tokens = False).input_ids if i in special_ids} if _end else set())
         # Join only if every probed turn end keeps a terminator no inner part ends with.
         _found = [t - _inner for t in _found]
         # An eos that also closes inner parts would end the turn at every part.
