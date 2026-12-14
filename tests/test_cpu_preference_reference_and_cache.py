@@ -109,6 +109,54 @@ def test_implicit_reference_is_the_trained_policy(tmp_path, kind):
         assert torch.equal(value, original[key]), key
 
 
+def _reward(completions, **kwargs):
+    return [float(len(c)) for c in completions]
+
+
+def _rl_config(kind, tmp_path, **extra):
+    import trl
+
+    config_cls = getattr(trl, f"{kind}Config")
+    values = dict(output_dir = str(tmp_path / "out"), per_device_train_batch_size = 4, num_generations = 2,
+                  max_completion_length = 4, beta = 0.1, report_to = "none", use_cpu = True, bf16 = False,
+                  fp16 = False, max_steps = 1, use_vllm = False, disable_tqdm = True)
+    values.update(extra)
+    fields = {f.name for f in dataclasses.fields(config_cls)}
+    return config_cls(**{k: v for k, v in values.items() if k in fields})
+
+
+@pytest.mark.parametrize("positional", [False, True], ids = ["keyword", "positional"])
+@pytest.mark.parametrize("kind", ["GRPO", "RLOO"])
+def test_rl_implicit_reference_is_the_trained_policy(tmp_path, kind, positional):
+    import trl
+    from datasets import Dataset
+
+    trainer_cls = getattr(trl, f"{kind}Trainer")
+    if "reward_funcs" not in inspect.signature(trainer_cls.__init__).parameters:
+        pytest.skip(f"this TRL's {kind}Trainer predates reward_funcs")
+    path = _fixture(tmp_path / "tiny")
+    model, tokenizer = _load(path)
+    with torch.no_grad():
+        g = torch.Generator().manual_seed(2)
+        for p in model.parameters():
+            p.add_(torch.randn(p.shape, generator = g, dtype = p.dtype) * 0.01)
+    policy = {k: v.detach().clone() for k, v in model.state_dict().items()}
+    dataset = Dataset.from_list([{"prompt": _words(torch.Generator().manual_seed(i), 5)} for i in range(8)])
+
+    def build(**extra):
+        kwargs = dict(args = _rl_config(kind, tmp_path, **extra), train_dataset = dataset, processing_class = tokenizer)
+        if positional:
+            return trainer_cls(model, [_reward], **kwargs)
+        return trainer_cls(model = model, reward_funcs = [_reward], **kwargs)
+
+    reference = build().ref_model.state_dict()
+    assert reference.keys() == policy.keys()
+    for key, value in policy.items():
+        assert torch.equal(reference[key], value), key
+        assert reference[key].data_ptr() != model.state_dict()[key].data_ptr(), key
+    assert build(beta = 0.0).ref_model is None
+
+
 def test_precomputed_reference_cache_keys_on_ld_alpha(tmp_path):
     import trl
     from datasets import Dataset

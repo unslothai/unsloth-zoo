@@ -948,6 +948,20 @@ def test_merged_push_to_hub_uploads_instead_of_saving_locally(monkeypatch, tmp_p
     assert not (tmp_path / "user").exists()
 
 
+@pytest.mark.parametrize("dtype, expected", [(None, "merged_16bit"), (torch.float32, "merged_float32"), ("float32", "merged_float32")])
+def test_merged_push_to_hub_honours_dtype(monkeypatch, tmp_path, dtype, expected):
+    from types import SimpleNamespace
+    from unsloth_zoo.cpu import loader
+    calls = []
+    monkeypatch.setattr(loader, "_refuse_public_repo_for_private_push", lambda *a: None)
+    pushed = SimpleNamespace(push_to_hub = lambda repo, **kw: calls.append(("push", repo, kw["token"])))
+    monkeypatch.setattr(loader, "_merged_copy", lambda model, method: (calls.append(("merge", method)), (pushed, False))[1])
+    monkeypatch.setattr(loader, "_save_merged", lambda *a, **k: pytest.fail("saved locally"))
+    repo = str(tmp_path / "user" / "m")
+    loader.save_pretrained_merged("model", repo, None, push_to_hub = True, token = "t", dtype = dtype, maximum_memory_usage = 0.5)
+    assert calls == [("merge", expected), ("push", repo, "t")]
+
+
 def test_create_pr_puts_the_tokenizer_in_the_model_pr():
     from types import SimpleNamespace
     from unsloth_zoo.cpu.loader import push_to_hub_merged
@@ -966,6 +980,63 @@ def test_gguf_imatrix_quants_fail_before_the_merge(monkeypatch, tmp_path):
     with pytest.raises(NotImplementedError, match = "importance matrix"):
         loader.save_pretrained_gguf(None, str(tmp_path / "m"), quantization_method = "iq2_xxs")
     assert merged == []
+
+
+def _stub_gguf_export(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from unsloth_zoo import llama_cpp
+    from unsloth_zoo.cpu import loader
+    calls = []
+    monkeypatch.setattr(loader, "_save_merged", lambda *a, **k: calls.append("merge"))
+    monkeypatch.setattr(llama_cpp, "install_llama_cpp", lambda **k: ("quantize", "convert"))
+    monkeypatch.setattr(llama_cpp, "convert_to_gguf", lambda *a, **k: ([str(tmp_path / "m.BF16.gguf")], None))
+
+    def quantize(src, dst, method, imatrix = None, **k):
+        # The imatrix is a temporary copy, gone after the export: read it while llama-quantize would.
+        calls.append(("quantize", method, imatrix and (os.path.basename(imatrix), open(imatrix, "rb").read())))
+    monkeypatch.setattr(llama_cpp, "quantize_gguf", quantize)
+    model = SimpleNamespace(_unsloth_trust_remote_code = True, config = SimpleNamespace(_name_or_path = "org/Qwen3-0.6B-bnb-4bit"))
+    return loader, model, calls
+
+
+@pytest.mark.parametrize("method", ["q4_k_m", "iq2_xxs"])
+def test_gguf_imatrix_file_reaches_llama_quantize(monkeypatch, tmp_path, method):
+    loader, model, calls = _stub_gguf_export(monkeypatch, tmp_path)
+    imatrix = tmp_path / "imatrix.gguf_file"
+    imatrix.write_bytes(b"x")
+    loader.save_pretrained_gguf(model, str(tmp_path / "out"), quantization_method = method, imatrix_file = str(imatrix))
+    assert ("quantize", method, ("imatrix.gguf", b"x")) in calls
+    assert imatrix.read_bytes() == b"x"
+
+
+def test_gguf_imatrix_true_fetches_the_upstream_imatrix(monkeypatch, tmp_path):
+    import huggingface_hub
+    loader, model, calls = _stub_gguf_export(monkeypatch, tmp_path)
+    upstream = tmp_path / "hub" / "imatrix_unsloth.dat"
+    upstream.parent.mkdir()
+    upstream.write_bytes(b"up")
+    searched = []
+
+    class Api:
+        def __init__(self, token = None): pass
+        def list_repo_files(self, repo):
+            searched.append(repo)
+            return ["imatrix_unsloth.dat"] if repo == "unsloth/Qwen3-0.6B-GGUF" else []
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda **k: str(upstream))
+    loader.save_pretrained_gguf(model, str(tmp_path / "out"), quantization_method = "iq2_xxs", imatrix_file = True)
+    assert searched[0] == "unsloth/Qwen3-0.6B-bnb-4bit-GGUF" and searched[-1] == "unsloth/Qwen3-0.6B-GGUF"
+    assert ("quantize", "iq2_xxs", ("imatrix_unsloth.dat", b"up")) in calls
+
+
+def test_gguf_imatrix_file_is_checked_before_the_merge(monkeypatch, tmp_path):
+    loader, model, calls = _stub_gguf_export(monkeypatch, tmp_path)
+    with pytest.raises(FileNotFoundError, match = "imatrix"):
+        loader.save_pretrained_gguf(model, str(tmp_path / "out"), quantization_method = "q4_k_m",
+                                    imatrix_file = str(tmp_path / "missing.dat"))
+    with pytest.raises(TypeError, match = "imatrix_file"):
+        loader.save_pretrained_gguf(model, str(tmp_path / "out"), quantization_method = "q4_k_m", imatrix_file = 3)
+    assert calls == []
 
 
 class _StubTokenizer:
@@ -1921,6 +1992,18 @@ model.save_pretrained(out_dir)
 assert resolved == [model_dir], resolved
 assert len(losses) == 3 and all(math.isfinite(x) for x in losses), losses
 assert os.path.isfile(os.path.join(out_dir, "adapter_model.safetensors"))
+# An unset max_length is the load's max_seq_length (32), as on GPU, not TRL's 1024; a set one wins.
+long_rows = Dataset.from_dict({"text": [" ".join(words * 8)] * 4})
+for kwargs, length in (({}, 32), ({"max_length": 8}, 8), ({"max_seq_length": 16}, 16)):
+    built = SFTTrainer(model = model, tokenizer = tokenizer, train_dataset = long_rows,
+                       args = SFTConfig(output_dir = out_dir, report_to = [], **kwargs))
+    widths = {len(ids) for ids in built.train_dataset["input_ids"]}
+    assert built.args.max_length == length and widths == {length}, (kwargs, built.args.max_length, widths)
+for chosen in (8, 1024):
+    chosen_later = SFTConfig(output_dir = out_dir, report_to = [])
+    chosen_later.max_length = chosen
+    built = SFTTrainer(model = model, tokenizer = tokenizer, train_dataset = long_rows, args = chosen_later)
+    assert built.args.max_length == chosen, (chosen, built.args.max_length)
 print("CPU_SFT_OK", losses)
 '''
 
@@ -1952,6 +2035,55 @@ def test_cpu_lora_sft_end_to_end(tmp_path, serial_spawn):
     done = subprocess.run([sys.executable, *script, str(model_dir), str(tmp_path / "out")],
                           capture_output = True, text = True, timeout = 600, env = env, cwd = str(tmp_path))
     assert done.returncode == 0 and "CPU_SFT_OK" in done.stdout, (done.stdout[-3000:], done.stderr[-5000:])
+
+
+@pytest.mark.parametrize("single", ["<s> $A", "<s> $A </s>"])
+def test_cpu_sft_text_rows_keep_one_bos_and_one_eos(tmp_path, single):
+    """Chat-templated text keeps its own BOS and end token, plain text gets both once; stock TRL doubles them. A
+    tokenizer appending EOS itself (`<s> $A </s>`) skips it on BOS-led rows, which are tokenized without specials."""
+    from datasets import Dataset
+    from tokenizers import Tokenizer, models, pre_tokenizers, processors
+    from transformers import PreTrainedTokenizerFast
+    from trl import SFTConfig
+    from trl.trainer import sft_trainer
+    from unsloth_zoo.cpu.trainer import _make_cpu_sft_trainer
+    words = ["hi", "there", "<s>", "</s>", "<|im_end|>"]
+    vocab = {"<pad>": 0, "<unk>": 1, **{w: i + 2 for i, w in enumerate(words)}}
+    backend = Tokenizer(models.WordLevel(vocab, unk_token = "<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    specials = [("<s>", vocab["<s>"]), ("</s>", vocab["</s>"])]
+    backend.post_processor = processors.TemplateProcessing(single = single, special_tokens = specials)
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object = backend, pad_token = "<pad>", unk_token = "<unk>",
+                                        bos_token = "<s>", eos_token = "</s>", additional_special_tokens = ["<|im_end|>"])
+    base = sft_trainer.SFTTrainer
+    base = base.__mro__[1] if getattr(base, "_unsloth_cpu", False) else base
+    rows = ["<s> hi there", "hi there", "<s> hi <|im_end|>\n"]
+    trainer = _make_cpu_sft_trainer(base)(
+        model = _tiny_llama(), processing_class = tokenizer, train_dataset = Dataset.from_dict({"text": rows}),
+        args = SFTConfig(output_dir = str(tmp_path), max_length = 16, report_to = [], use_cpu = True),
+    )
+    ids = [tokenizer.convert_ids_to_tokens(row["input_ids"]) for row in trainer.train_dataset]
+    assert ids == [
+        ["<s>", "hi", "there", "</s>"],
+        ["<s>", "hi", "there", "</s>"],
+        ["<s>", "hi", "<|im_end|>"],
+    ], ids
+
+
+@pytest.mark.parametrize("extra", [
+    {"prompt": ["hi"], "completion": ["there"]},
+    {"messages": [[{"role": "user", "content": "hi"}, {"role": "assistant", "content": "there"}]]},
+])
+def test_cpu_sft_text_shortcut_defers_structured_rows_to_trl(extra):
+    """TRL tokenizes prompt / completion and conversational columns over `text` (completion and assistant masks)."""
+    from datasets import Dataset
+    from transformers import AutoTokenizer
+    from trl import SFTConfig
+    from unsloth_zoo.cpu.trainer import _tokenize_text_rows
+    tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Qwen3ForCausalLM")
+    dataset = Dataset.from_dict({"text": ["hi there"], **extra})
+    args = SFTConfig(output_dir = "unused", report_to = [], use_cpu = True)
+    assert _tokenize_text_rows(dataset, tokenizer, args, None) is dataset
 
 
 @pytest.mark.parametrize("requested, seen", [(1, None), (0, None), (None, None), (4, 4), (True, True), (-1, -1)])

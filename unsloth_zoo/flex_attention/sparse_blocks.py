@@ -477,9 +477,6 @@ def dsa_select_topk(indexer, hidden_states, q_resid, position_embeddings, attent
 
 
 def dsa_select_topk_compressed(indexer, hidden_states, q_resid, position_embeddings, attention_mask, cache, apply_rope, modeling, model_type = "dsa"):
-    """DSA indexer forward on the transformers 5.26+ layout (keys compacted to valid-token ranks, a right-aligned
-    cumulative valid-token count mask), scored in query chunks: the same key cache writes and the same
-    select_indexer_tokens selection per query, [B, S, index_topk] int32 physical KV indices, -1 where unavailable."""
     batch_size, seq_len, _ = hidden_states.shape
     cos, sin = position_embeddings
     q = indexer.wq_b(q_resid).view(batch_size, seq_len, indexer.n_heads, indexer.head_dim)

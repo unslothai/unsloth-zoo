@@ -1910,10 +1910,15 @@ def patch_vllm_enable_sleep_mode():
             ) from e
     else:
         # Every other device (incl. Ascend NPU) keeps the CUDA route it always took.
-        from vllm.device_allocator.cumem import (
-            CuMemAllocator as MemAllocator, AllocationData, unmap_and_release,
-            create_and_map, libcudart,
-        )
+        import vllm.device_allocator.cumem as _cumem
+        from vllm.device_allocator.cumem import CuMemAllocator as MemAllocator, AllocationData, libcudart
+        # vLLM >= 0.35 moved the module level helpers onto CuMemAllocator as static methods.
+        unmap_and_release = getattr(_cumem, "unmap_and_release", None) or MemAllocator._unmap_and_release
+        create_and_map = getattr(_cumem, "create_and_map", None) or MemAllocator._create_and_map
+    try:
+        from vllm.device_allocator import DEFERRABLE_TAGS
+    except ImportError:
+        DEFERRABLE_TAGS = ("weights", "kv_cache")
     try:
         from vllm.utils import is_pin_memory_available
     except:
@@ -2019,7 +2024,8 @@ def patch_vllm_enable_sleep_mode():
             if hasattr(data, "is_asleep") and not data.is_asleep:
                 # vLLM >= 0.34: still mapped, mapping it again would fail.
                 continue
-            if tags is None or data.tag in tags:
+            # Non-deferrable tags must be restored here: vLLM's untagged wake_up is a no-op after TRL's staged wakes.
+            if tags is None or data.tag in tags or data.tag not in DEFERRABLE_TAGS:
                 handle = data.handle
                 if DEVICE_TYPE == "xpu": create_and_map(handle)
                 else: _cumem_create_and_map(handle, create_and_map)
