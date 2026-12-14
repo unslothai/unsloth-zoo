@@ -1916,8 +1916,6 @@ def patch_vllm_enable_sleep_mode():
         unmap_and_release = getattr(_cumem, "unmap_and_release", None) or MemAllocator._unmap_and_release
         create_and_map = getattr(_cumem, "create_and_map", None) or MemAllocator._create_and_map
     try:
-        # vLLM >= 0.32 also pools "runtime" / "workspace" / "cudagraph" state; only these tags may stay asleep
-        # after a tagged wake.
         from vllm.device_allocator import DEFERRABLE_TAGS
     except ImportError:
         DEFERRABLE_TAGS = ("weights", "kv_cache")
@@ -2026,8 +2024,7 @@ def patch_vllm_enable_sleep_mode():
             if hasattr(data, "is_asleep") and not data.is_asleep:
                 # vLLM >= 0.34: still mapped, mapping it again would fail.
                 continue
-            # TRL wakes in stages (tags=["weights"], then ["kv_cache"]); after the last stage vLLM's executor is
-            # awake, so a later untagged wake_up is a no-op and anything else still unmapped would stay unmapped.
+            # Non-deferrable tags must be restored here: vLLM's untagged wake_up is a no-op after TRL's staged wakes.
             if tags is None or data.tag in tags or data.tag not in DEFERRABLE_TAGS:
                 handle = data.handle
                 if DEVICE_TYPE == "xpu": create_and_map(handle)
