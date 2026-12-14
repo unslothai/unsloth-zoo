@@ -770,23 +770,36 @@ def _lookup_routes(key, exact = False, edge_pads_only = False):
     return None, None
 
 
+def _core_index(store, pad):
+    """Captures (recorded or missing) of `store` by their key without edge pad ids, built once per store."""
+    missing = getattr(store, "missing", ())
+    stamp = (len(store), len(missing), pad)
+    cached = getattr(store, "core_index", None)
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    index = {}
+    for full in (*store.keys(), *missing):
+        real = [i for i, t in enumerate(full) if t != pad]
+        if real:
+            index.setdefault(full[real[0] : real[-1] + 1], []).append((full, real[0], real[-1] + 1))
+    if isinstance(store, _Store):
+        store.core_index = (stamp, index)
+    return index
+
+
 def _lookup_core_routes(core, pad):
     """Newest rollout first: a capture of `core` with or without edge pad ids; interior pad ids (eos) must match."""
-    stripped = _make_key(core, pad)
     for rollout in reversed(_STATE.generations.values()):
         found = found_weights = None
         missing = False
-        for store, unpadded, store_pad in reversed(rollout):
-            for full in dict.fromkeys((core, unpadded.get(stripped, None) if store_pad is not None else None)):
-                real = [] if full is None else [i for i, t in enumerate(full) if t != pad]
-                if not real or full[real[0] : real[-1] + 1] != core:
-                    continue
+        for store, _, _ in reversed(rollout):
+            for full, lo, hi in _core_index(store, pad).get(core, ()):
                 if full not in store:
-                    missing |= full in getattr(store, "missing", ())
+                    missing = True
                     continue
-                rows = store[full][real[0] : real[-1] + 1]
+                rows = store[full][lo:hi]
                 weights = getattr(store, "weights", {}).get(full, None)
-                weights = None if weights is None else weights[real[0] : real[-1] + 1]
+                weights = None if weights is None else weights[lo:hi]
                 if found is None:
                     found, found_weights = rows, weights
                 else:

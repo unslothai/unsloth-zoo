@@ -892,6 +892,23 @@ def test_unmasked_edge_padding_prefers_the_current_rollout_capture(replay):
     assert (out[0] == -1).all() and (out[4] == -1).all()
 
 
+@pytest.mark.parametrize("current_routed", [False, True])
+def test_edge_trimmed_lookup_sees_every_capture_sharing_a_stripped_key(replay, current_routed):
+    rr._STATE.pad_token_id = PAD
+    rr.record_routed_experts([_request([3, PAD], [4], np.zeros((3, NUM_LAYERS, TOP_K), dtype = np.int64))])
+    rr._STATE.forwarded_since_record = True
+    current = np.arange(4 * NUM_LAYERS * TOP_K).reshape(4, NUM_LAYERS, TOP_K) % NUM_EXPERTS + 1
+    first = SimpleNamespace(prompt_token_ids = [3, 4], outputs = [SimpleNamespace(token_ids = [PAD], routed_experts = None)])
+    second = _request([3, PAD], [4, PAD], current) if current_routed else SimpleNamespace(
+        prompt_token_ids = [3, PAD], outputs = [SimpleNamespace(token_ids = [4, PAD], routed_experts = None)])
+    rr.record_routed_experts([first, second])
+    out = rr._build_replay(torch.tensor([[PAD, 3, PAD, 4, PAD]]), None)
+    if current_routed:
+        assert torch.equal(out[1:4].long(), torch.as_tensor(current[:3]).long())
+    else:
+        assert out is None
+
+
 @pytest.mark.parametrize("reentrant", [True, False])
 def test_replay_ids_stay_int16_until_a_layer_reads_them(replay, reentrant):
     sequences = [([5, 6, 7], [30, 31, 32, 33])]
