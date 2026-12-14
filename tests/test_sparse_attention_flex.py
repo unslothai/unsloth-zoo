@@ -1349,3 +1349,28 @@ def test_dsa_indexer_chunks_do_not_copy_keys_per_row(monkeypatch):
     assert torch.equal(whole, chunked)
     # Largest legitimate tensors: the [B, c, H, T] score chunk, the [B, S, T] mask and the [B, S, H, D] queries.
     assert mode.numel <= max(B * chunk * H * S, B * S * S, B * S * H * 64), mode.numel
+
+
+@needs_models
+@pytest.mark.parametrize("family", ["deepseek_v32", "glm_moe_dsa"])
+def test_dsa_compressed_layout_accepts_einsum_scores(monkeypatch, family):
+    """Newer transformers writes the indexer score product as an einsum; the layout check must accept both spellings."""
+    if not _dsa_compressed(family):
+        pytest.skip("transformers before 5.26: pre-compression DSA layout")
+    from unsloth_zoo.temporary_patches import sparse_attention as skip
+    from unsloth_zoo.temporary_patches import sparse_attention_flex as flex
+    m = importlib.import_module(f"transformers.models.{family}.modeling_{family}")
+    indexer = {"deepseek_v32": m.DeepseekV32Indexer, "glm_moe_dsa": m.GlmMoeDsaIndexer}[family]
+    upstream = getattr(indexer, "_unsloth_original_forward", indexer.forward)
+    source = skip._source(upstream)
+    matmul = "scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))"
+    einsum = 'scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())'
+    if matmul not in source and einsum not in source:
+        pytest.skip("indexer scores use neither known spelling")
+    assert flex._dsa_compressed_layout(m, upstream, family)
+    rewritten = source.replace(matmul, einsum)
+    original_source = skip._source
+    monkeypatch.setattr(skip, "_source", lambda function: rewritten if function is upstream else original_source(function))
+    assert flex._dsa_compressed_layout(m, upstream, family)
+    monkeypatch.setattr(skip, "_source", lambda function: rewritten.replace(einsum, "scores = q @ k") if function is upstream else original_source(function))
+    assert not flex._dsa_compressed_layout(m, upstream, family)
