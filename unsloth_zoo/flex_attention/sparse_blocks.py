@@ -24,6 +24,7 @@ __all__ = [
     "minimax_m3_select_blocks",
     "dsa_flex_attention",
     "dsa_select_topk",
+    "dsa_select_topk_compressed",
 ]
 
 import functools
@@ -401,6 +402,66 @@ def dsa_select_topk(indexer, hidden_states, q_resid, position_embeddings, attent
             return indices.to(torch.int32)
         out[:, start:end].copy_(indices)
         del indices, index_scores
+    _count("indexer_chunked", model_type)
+    return out
+
+
+def dsa_select_topk_compressed(indexer, hidden_states, q_resid, position_embeddings, attention_mask, cache, apply_rope, modeling, model_type = "dsa"):
+    """DSA indexer forward on the transformers 5.26+ layout (keys compacted to valid-token ranks, a right-aligned
+    cumulative valid-token count mask), scored in query chunks: the same key cache writes and the same
+    select_indexer_tokens selection per query, [B, S, index_topk] int32 physical KV indices, -1 where unavailable."""
+    batch_size, seq_len, _ = hidden_states.shape
+    cos, sin = position_embeddings
+    q = indexer.wq_b(q_resid).view(batch_size, seq_len, indexer.n_heads, indexer.head_dim)
+    q_rot, q_pass = torch.split(q, [indexer.qk_rope_head_dim, indexer.head_dim - indexer.qk_rope_head_dim], dim = -1)
+    k = indexer.k_norm(indexer.wk(hidden_states)).unsqueeze(2)
+    k_rot, k_pass = torch.split(k, [indexer.qk_rope_head_dim, indexer.head_dim - indexer.qk_rope_head_dim], dim = -1)
+    q_rot, k_rot = apply_rope(q_rot, k_rot, cos, sin, unsqueeze_dim = 2)
+    q = torch.cat([q_rot, q_pass], dim = -1)
+    k = torch.cat([k_rot, k_pass], dim = -1).squeeze(2)
+    # Upstream helpers; the patch checks they ignore their **kwargs, so none are passed.
+    k = modeling.prepare_indexer_keys(k, attention_mask)
+    if cache is not None:
+        k = cache.update_compressed_states(k, indexer.layer_idx, attention_mask, seq_len)
+    k_f = k.float()  # [B, T, D]; einsum, not matmul with [B, 1, D, T] keys (copied per query row for B > 1)
+    w_dtype = indexer.weights_proj.weight.dtype
+    x = hidden_states if hidden_states.dtype == w_dtype else hidden_states.to(w_dtype)
+    weights = indexer.weights_proj(x).float() * (indexer.n_heads ** -0.5)
+
+    # select_indexer_tokens: per-row visible rank bounds over the whole call (cummax runs along the queries).
+    mask = torch.atleast_2d(attention_mask)
+    counts = mask[:, -(seq_len + 1):, None]
+    increments = counts.diff(dim = 1)
+    query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
+    first_token = torch.where(increments > 1, query_counts - 1, 0).cummax(dim = 1)[0]
+    num_keys = k.shape[1]
+    candidates = torch.arange(num_keys, device = k.device)
+    budget = indexer.index_topk
+
+    ranges = _q_ranges(seq_len, batch_size * indexer.n_heads * num_keys)
+    out = None
+    if len(ranges) > 1:
+        out = torch.empty((batch_size, seq_len, budget), device = q.device, dtype = torch.int32)
+    for start, end in ranges:
+        scores = torch.einsum("bshd,btd->bsht", q[:, start:end].float(), k_f)
+        scores = F.relu(scores * indexer.softmax_scale)
+        index_scores = torch.matmul(weights[:, start:end].unsqueeze(-2), scores).squeeze(-2)
+        del scores
+        invalid = (candidates < first_token[:, start:end]) | (candidates >= query_counts[:, start:end])
+        index_scores = index_scores.masked_fill(invalid, float("-inf"))
+        indices = modeling.select_topk_indices(index_scores, budget)
+        del index_scores, invalid
+        if indices.shape[-1] < budget:
+            indices = F.pad(indices, (0, budget - indices.shape[-1]), value = -1)
+        indices = (
+            torch.searchsorted(mask, indices.flatten(1), right = True, out_int32 = True).reshape_as(indices)
+            - 1
+            + mask[0, 0]
+        )
+        if out is None:
+            return indices.to(torch.int32)
+        out[:, start:end].copy_(indices)
+        del indices
     _count("indexer_chunked", model_type)
     return out
 

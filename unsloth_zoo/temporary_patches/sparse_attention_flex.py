@@ -50,10 +50,11 @@ def _modeling(name):
 
 def _indexer_base(cls, model_type, skip_forward, skip_installer):
     """Returns (upstream forward, forward to delegate within-budget calls to), or None; the exact skip installs first so
-    its bitwise-identical path runs whichever patch loads first, and above the budget this module takes over."""
+    its bitwise-identical path runs whichever patch loads first, and above the budget this module takes over.
+    `skip_forward` may be a tuple (DSA: the pre-5.26 and the 5.26+ compressed skip forwards)."""
     skip_installer()
     current = cls.forward
-    if current is skip_forward:
+    if current in (skip_forward if isinstance(skip_forward, tuple) else (skip_forward,)):
         upstream = _skip._REFERENCE.get(f"{model_type}.indexer")
         return (upstream, current) if upstream is not None else None
     if _skip._is_transformers_function(current, model_type):
@@ -126,6 +127,7 @@ def _release_failure(error):
 _flex_or_none_outside = torch.compiler.disable(_flex_or_none)
 _minimax_select_outside = torch.compiler.disable(_sb.minimax_m3_select_blocks)
 _dsa_select_outside = torch.compiler.disable(_sb.dsa_select_topk)
+_dsa_select_compressed_outside = torch.compiler.disable(_sb.dsa_select_topk_compressed)
 
 
 def _run_flex(*args):
@@ -289,6 +291,23 @@ def unsloth_dsa_indexer_forward(self, hidden_states, q_resid, position_embedding
     )
 
 
+@torch.no_grad()
+def unsloth_dsa_compressed_indexer_forward(self, hidden_states, q_resid, position_embeddings, attention_mask, cache = None, **kwargs):
+    """transformers 5.26+ indexer (counts mask, compacted keys): query-chunked scoring when the mask spans more keys
+    than index_topk; otherwise the exact skip (or upstream when the skip is off)."""
+    family = _DSA_FAMILY[type(self).__name__]
+    if sparse_indexer_chunked_enabled() and attention_mask.shape[-1] - 1 > self.index_topk:
+        m = _MODELING[family]
+        rope = getattr(m, _DSA_INDEXER_ROPE[family])
+        return _chunked(_sb.dsa_select_topk_compressed, _dsa_select_compressed_outside)(
+            self, hidden_states, q_resid, position_embeddings, attention_mask, cache, rope, m, family,
+        )
+    # Counts never exceed the mask's key span, so within it top-k keeps every visible key.
+    return _INNER_INDEXER[family](
+        self, hidden_states, q_resid, position_embeddings, attention_mask, cache = cache, **kwargs,
+    )
+
+
 def _dsa_attention(self, family, hidden_states, position_embeddings, attention_mask, past_key_values, position_ids, prev_topk_indices, kwargs):
     m = _MODELING[family]
     batch_size, seq_length = hidden_states.shape[:-1]
@@ -391,14 +410,24 @@ def _patch_dsa_family(family, attn_name, indexer_name, attention_forward):
         return False
     attn = getattr(m, attn_name, None)
     indexer = getattr(m, indexer_name, None)
-    if attn is None or indexer is None or getattr(attn.forward, "_unsloth_sparse_flex", False):
+    if attn is None or indexer is None or any(
+        getattr(f, "_unsloth_sparse_flex", False) for f in (attn.forward, indexer.forward)
+    ):
         return False
     skip_forward, skip_installer = {
-        "deepseek_v32": (_skip.deepseek_v32_indexer_forward, _skip.patch_deepseek_v32_sparse_skip),
-        "glm_moe_dsa": (_skip.glm_moe_dsa_indexer_forward, _skip.patch_glm_moe_dsa_sparse_skip),
+        "deepseek_v32": (
+            (_skip.deepseek_v32_indexer_forward, _skip.deepseek_v32_compressed_indexer_forward),
+            _skip.patch_deepseek_v32_sparse_skip,
+        ),
+        "glm_moe_dsa": (
+            (_skip.glm_moe_dsa_indexer_forward, _skip.glm_moe_dsa_compressed_indexer_forward),
+            _skip.patch_glm_moe_dsa_sparse_skip,
+        ),
     }[family]
     base = _indexer_base(indexer, family, skip_forward, skip_installer)
     rope = getattr(m, _DSA_INDEXER_ROPE[family], None)
+    if base is not None and rope is not None and _dsa_compressed_layout(m, base[0], family):
+        return _install_dsa_compressed_indexer(family, m, indexer, base)
     if (
         base is None
         or rope is None
@@ -450,13 +479,59 @@ def _patch_dsa_family(family, attn_name, indexer_name, attention_forward):
     return True
 
 
+# transformers 5.26+: the indexer compacts keys to valid-token ranks (prepare_indexer_keys), stores them through
+# update_compressed_states, gets right-aligned cumulative valid-token counts as its mask and maps ranks back to physical
+# KV indices (select_indexer_tokens). The attention builds its mask from those indices (build_attention_mask_from_topk)
+# and gets no dense causal mask, so only the indexer is patched there; flex stays on the pre-5.26 layout.
+_DSA_COMPRESSED_KEY_NEEDLES = (
+    "q = self.wq_b(q_resid).view(batch_size, seq_len, self.n_heads, self.head_dim)",
+    "q_rot, q_pass = torch.split(q, [self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1)",
+    "k = self.k_norm(self.wk(hidden_states)).unsqueeze(2)",
+    "k_rot, k_pass = torch.split(k, [self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1)",
+    "q = torch.cat([q_rot, q_pass], dim=-1)",
+    "k = torch.cat([k_rot, k_pass], dim=-1).squeeze(2)",
+    "scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))",
+    "scores = F.relu(scores * self.softmax_scale)",
+    "weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()",
+    "weights = weights * self.n_heads**-0.5",
+    "scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)",
+)
+
+
+def _dsa_compressed_layout(m, upstream, family):
+    """The 5.26+ indexer layout that dsa_select_topk_compressed mirrors (helpers checked by the skip's layout check)."""
+    rope_line = f"q_rot, k_rot = {_DSA_INDEXER_ROPE[family]}(q_rot, k_rot, cos, sin, unsqueeze_dim=2)"
+    return _skip._dsa_compressed_layout_ok(m, upstream) and _skip._has_lines(
+        upstream, _DSA_COMPRESSED_KEY_NEEDLES + (rope_line,)
+    )
+
+
+def _install_dsa_compressed_indexer(family, m, indexer, base):
+    _MODELING[family] = m
+    publish_to_modeling_module(m, unsloth_dsa_compressed_indexer_forward = unsloth_dsa_compressed_indexer_forward)
+
+    def indexer_forward(self, hidden_states, q_resid, position_embeddings, attention_mask, cache = None, past_key_values = None, **kwargs):
+        return unsloth_dsa_compressed_indexer_forward(
+            self, hidden_states, q_resid, position_embeddings, attention_mask,
+            past_key_values if cache is None else cache, **kwargs,
+        )
+
+    indexer._unsloth_original_forward, indexer._unsloth_inner_forward = base
+    _INNER_INDEXER[family] = base[1]
+    indexer_forward._unsloth_sparse_flex = True
+    indexer.forward = indexer_forward
+    if UNSLOTH_ENABLE_LOGGING:
+        logger.info(f"Unsloth: {family} DSA indexer scores in query chunks above the selection budget (no flex on 5.26+).")
+    return "indexer"
+
+
 def patch_dsa_sparse_flex():
     for family, attn_name, indexer_name, fn in (
         ("deepseek_v32", "DeepseekV32Attention", "DeepseekV32Indexer", unsloth_deepseek_v32_sparse_attention_forward),
         ("glm_moe_dsa", "GlmMoeDsaAttention", "GlmMoeDsaIndexer", unsloth_glm_moe_dsa_sparse_attention_forward),
     ):
         try:
-            if _patch_dsa_family(family, attn_name, indexer_name, fn) and UNSLOTH_ENABLE_LOGGING:
+            if _patch_dsa_family(family, attn_name, indexer_name, fn) is True and UNSLOTH_ENABLE_LOGGING:
                 logger.info(f"Unsloth: {family} sparse attention runs on flex attention above the selection budget.")
         except Exception as error:
             logger.warning(f"Unsloth: could not install {family} sparse flex attention: {error}")
