@@ -609,22 +609,26 @@ _INT8_QMM_SIMDGROUPS = {2: (1, 2), 3: (1, 2), 4: (1, 2), 5: (1, 2), 6: (1, 2), 8
 _INT8_GATHER_QMM_SIMDGROUPS = {bits: (1, 2) for bits in _INT8_QMM_BITS}
 
 
-def _stock_qmm(x, w, scales, biases, group_size, bits, indices = None, token_rows = None):
+def _stock_qmm(x, w, scales, biases, group_size, bits, indices = None, token_rows = None, swiglu = False):
     if indices is None:
         return mx.quantized_matmul(x, w, scales, biases, transpose = True, group_size = group_size, bits = bits)
     x = x if token_rows is None else x[token_rows]
-    return mx.gather_qmm(x[:, None], w, scales, biases, rhs_indices = indices, transpose = True,
-                         group_size = group_size, bits = bits, sorted_indices = True)[:, 0]
+    out = mx.gather_qmm(x[:, None], w, scales, biases, rhs_indices = indices, transpose = True,
+                        group_size = group_size, bits = bits, sorted_indices = True)[:, 0]
+    if swiglu:
+        gate, up = mx.split(out, 2, axis = -1)
+        return (gate * mx.sigmoid(gate)) * up
+    return out
 
 
 @functools.cache
-def _differentiable_qmm(group_size, bits, gather, int8 = True):
+def _differentiable_qmm(group_size, bits, gather, int8 = True, swiglu = False):
     """The kernel call with the stock op's vjp for x, scales and biases (Metal kernels have none); packed
     weights and indices, which stock cannot differentiate, get zeros."""
     @mx.custom_function
     def routed(x, w, scales, biases, *indices):
         if not int8:
-            return _sorted_gather_qmm(x, w, scales, biases, group_size, bits, *indices)
+            return _sorted_gather_qmm(x, w, scales, biases, group_size, bits, *indices, swiglu = swiglu)
         if gather:
             return _int8_gather_qmm(x, w, scales, biases, group_size, bits, *indices)
         return _int8_qmm(x, w, scales, biases, group_size, bits, _INT8_QMM_SIMDGROUPS[bits])
@@ -632,7 +636,7 @@ def _differentiable_qmm(group_size, bits, gather, int8 = True):
     @routed.vjp
     def routed_vjp(primals, cotangent, output):
         x, w, scales, biases, *indices = primals
-        stock = lambda x, s, b: _stock_qmm(x, w, s, b, group_size, bits, *indices)
+        stock = lambda x, s, b: _stock_qmm(x, w, s, b, group_size, bits, *indices, swiglu = swiglu)
         _, (dx, ds, db) = mx.vjp(stock, (x, scales, biases), (cotangent[0] if int8 else cotangent,))
         return (dx, mx.zeros_like(w), ds, db, *map(mx.zeros_like, indices))
 
@@ -731,7 +735,7 @@ def probe_int8_qmm():
 
 
 # Bit-identical to MLX's sorted NAX gather (same ops, same K order), only the schedule differs; MAP reads row i from row `rmap[i]` of x.
-_SORTED_GATHER_BITS = (4, 8)
+_SORTED_GATHER_BITS = (2, 3, 4, 5, 6, 8)
 _SORTED_GATHER_GROUP_SIZES = (32, 64, 128)
 _SORTED_GATHER_TILE = 64
 _SORTED_GATHER_TILES_PER_X = 32
@@ -746,7 +750,8 @@ _SORTED_GATHER_SOURCE = """
     constexpr int LD = 72;              // padded row stride of a dequantized weight tile
     const int E = w_shape[0];
     const int N = w_shape[1];
-    const int NB = N / 64;
+    const int H = N / 2;
+    const int NB = (N + 63) / 64;
     const uint simd = simdgroup_index_in_threadgroup;
     const ushort lane = thread_index_in_simdgroup;
     const int tile = int(threadgroup_position_in_grid.y / NB) * GX + int(threadgroup_position_in_grid.x);
@@ -758,7 +763,7 @@ _SORTED_GATHER_SOURCE = """
     }
     const int row_lo = starts[lo] + (tile - tiles[lo]) * 64;
     const int rows = min(64, starts[lo + 1] - row_lo);
-    const int col = int(threadgroup_position_in_grid.y % NB) * 64;
+    const int col = int(threadgroup_position_in_grid.y % NB) * (SWIGLU ? 32 : 64);
     const int tm = int(simd / 2) * 32;   // the simdgroup's 32 x 32 block of the tile
     const int tn = int(simd % 2) * 32;
 
@@ -766,27 +771,47 @@ _SORTED_GATHER_SOURCE = """
     threadgroup T tgw[2 * 64 * LD];
     const int wn = int(simd * 32 + lane) >> 1;
     const int wk = int(lane & 1) * 32;
-    const ulong wrow = ulong(lo) * N + col + wn;
+    const int wcol = SWIGLU ? (min(col + (wn >> 5) * 16 + (wn & 15), H - 1) + ((wn >> 4) & 1) * H)
+                            : min(col + wn, N - 1);
+    const ulong wrow = ulong(lo) * N + wcol;
     const device uint* wp = w + wrow * KW + wk * BITS / 32;
     const device T* sp = scales + wrow * KG;
     const device T* bp = biases + wrow * KG;
-    uint4 codes[BITS / 4];
-    float wscale, wbias;
+    uint codes[BITS];
+    float wscale = 0.0f, wbias = 0.0f;
     auto fetch = [&](int step) {
-        const device packed_uint4* p = (const device packed_uint4*)(wp + step * (64 * BITS / 32));
-        _Pragma("clang loop unroll(full)")
-        for (int i = 0; i < BITS / 4; ++i) codes[i] = p[i];
-        const int g = (step * 64 + wk) / GS;
+        const int k_base = step * 64 + wk;
+        const device uint* p = wp + step * (64 * BITS / 32);
+        if (BITS % 4 == 0) {
+            const device packed_uint4* p4 = (const device packed_uint4*)p;
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < BITS / 4; ++i) {
+                const uint4 v = p4[i];
+                codes[i * 4 + 0] = v.x; codes[i * 4 + 1] = v.y;
+                codes[i * 4 + 2] = v.z; codes[i * 4 + 3] = v.w;
+            }
+        } else if (BITS == 2) {
+            const uint2 v = *(const device uint2*)p;
+            codes[0] = v.x; codes[1] = v.y;
+        } else {
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < BITS; ++i) codes[i] = p[i];
+        }
+        const int g = k_base / GS;
         wscale = float(sp[g]);
         wbias = float(bp[g]);
     };
-    auto put = [&](int buffer) {
+    auto put = [&](int step, int buffer) {
         threadgroup T* dst = tgw + buffer * (64 * LD) + wn * LD + wk;
+        constexpr uint MASK = (1u << BITS) - 1u;
         _Pragma("clang loop unroll(full)")
         for (int i = 0; i < 32; ++i) {
-            const int word = i * BITS / 32;
-            const uint q = (codes[word >> 2][word & 3] >> ((i * BITS) & 31)) & ((1u << BITS) - 1);
-            dst[i] = static_cast<T>(wscale * q + wbias);
+            const int bit = i * BITS, widx = bit >> 5, sh = bit & 31;
+            uint q = (codes[widx] >> sh) & MASK;
+            if ((32 % BITS) != 0) {
+                if (sh + BITS > 32) q |= (codes[widx + 1] << (32 - sh)) & MASK;
+            }
+            dst[i] = static_cast<T>(wscale * float(q) + wbias);
         }
     };
 
@@ -808,7 +833,7 @@ _SORTED_GATHER_SOURCE = """
     acc[1].clear();
 
     fetch(0);
-    put(0);
+    put(0, 0);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int step = 0; step < STEPS; ++step) {
         const bool more = step + 1 < STEPS;
@@ -832,18 +857,53 @@ _SORTED_GATHER_SOURCE = """
                                             metal::bool_constant<true>{});
             }
         }
-        if (more) put((step + 1) & 1);
+        if (more) put(step + 1, (step + 1) & 1);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    _Pragma("clang loop unroll(full)")
-    for (int mm = 0; mm < 2; ++mm) {
-        if (!active[mm]) continue;
-        acc[mm].store_safe(y + ulong(row_lo + tm + mm * 16) * N + col + tn, N,
-                           short2(32, short(rows - tm - mm * 16)));
+    if (SWIGLU) {
+        const int out_col = col + int(simd % 2) * 16 + coord.x;
+        _Pragma("clang loop unroll(full)")
+        for (int mm = 0; mm < 2; ++mm) {
+            if (!active[mm]) continue;
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < 2; ++i) {
+                const int r_local = tm + mm * 16 + coord.y + i * 8;
+                if (r_local >= rows) continue;
+                device T* dst = y + ulong(row_lo + r_local) * H + out_col;
+                if (out_col + 3 < H) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int j = 0; j < 4; ++j) {
+                        const T g = static_cast<T>(acc[mm].frag_at(0, 0)[i * 4 + j]);
+                        const T u = static_cast<T>(acc[mm].frag_at(0, 1)[i * 4 + j]);
+                        dst[j] = Multiply()(Multiply()(g, static_cast<T>(Sigmoid()(g))), u);
+                    }
+                } else {
+                    _Pragma("clang loop unroll(full)")
+                    for (int j = 0; j < 4; ++j) {
+                        if (out_col + j < H) {
+                            const T g = static_cast<T>(acc[mm].frag_at(0, 0)[i * 4 + j]);
+                            const T u = static_cast<T>(acc[mm].frag_at(0, 1)[i * 4 + j]);
+                            dst[j] = Multiply()(Multiply()(g, static_cast<T>(Sigmoid()(g))), u);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        const int n_rem = max(0, min(32, N - (col + tn)));
+        if (n_rem > 0) {
+            _Pragma("clang loop unroll(full)")
+            for (int mm = 0; mm < 2; ++mm) {
+                if (!active[mm]) continue;
+                device T* dst = y + ulong(row_lo + tm + mm * 16) * N + col + tn;
+                if (n_rem == 32 && tm + mm * 16 + 16 <= rows) acc[mm].store(dst, N);
+                else acc[mm].store_safe(dst, N, short2(short(n_rem), short(rows - tm - mm * 16)));
+            }
+        }
     }
 """
 
-SORTED_GATHER_PROBE_KEY = "sorted_gather_qmm:" + hashlib.sha256(_SORTED_GATHER_SOURCE.encode()).hexdigest()[:12]
+SORTED_GATHER_PROBE_KEY = _source_probe_key("sorted_gather_qmm_v2", __file__)
 
 
 @functools.cache
@@ -880,38 +940,49 @@ def _mlx_kernel_header(name, stop = None):
 @functools.cache
 def _sorted_gather_kernel():
     header = _mlx_kernel_header("steel/gemm/nax.h")
-    return header and mx.fast.metal_kernel(
+    unary = header and _mlx_kernel_header("unary_ops.h")
+    binary = unary and _mlx_kernel_header("binary_ops.h")
+    return binary and mx.fast.metal_kernel(
         name = "unsloth_nax_sorted_gather_qmm", input_names = ["x", "w", "scales", "biases", "starts", "tiles", "rmap"],
-        output_names = ["y"], header = header, source = _SORTED_GATHER_SOURCE)
+        output_names = ["y"], header = header + unary + binary, source = _SORTED_GATHER_SOURCE)
 
 
 def sorted_gather_qmm_supported(N, K, group_size, bits, mode):
+    # Upstream gather_qmm_rhs_nax (BK=64) overreads past K when K % 64 != 0, invalidating first-use verification.
     return (mode == "affine" and bits in _SORTED_GATHER_BITS and group_size in _SORTED_GATHER_GROUP_SIZES
-            and N > 0 and N % 64 == 0 and K > 0 and K % 64 == 0 and K % group_size == 0)
+            and N > 0 and K > 0 and K % max(64, group_size) == 0)
 
 
-def sorted_gather_qmm(x, w, scales, biases, indices, bits, token_rows = None):
-    """Sorted transposed `gather_qmm` of 16-bit float x [T, K] by expert indices [T], bit for bit; returns [T, N];
-    `token_rows` makes row i read `x[token_rows[i]]` in place."""
-    routed = _differentiable_qmm(x.shape[-1] // scales.shape[-1], bits, True, False)
+def sorted_gather_qmm(x, w, scales, biases, indices, bits, token_rows = None, swiglu = False):
+    """Sorted transposed `gather_qmm` of 16-bit float x [T, K] by expert indices [T], bit for bit; returns [T, N]
+    (or [T, N // 2] with fused SwiGLU when `swiglu=True`); `token_rows` makes row i read `x[token_rows[i]]` in place."""
+    K, groups = x.shape[-1], scales.shape[-1]
+    group_size = K // groups if groups and K % groups == 0 else 0
+    if not sorted_gather_qmm_supported(w.shape[1], K, group_size, bits, "affine") or (swiglu and w.shape[1] % 2):
+        raise ValueError(f"unsupported sorted_gather_qmm shape: N={w.shape[1]}, K={K}, gs={group_size}, bits={bits}")
+    routed = _differentiable_qmm(group_size, bits, True, False, swiglu)
     if token_rows is None:
         return routed(x, w, scales, biases, indices)
     return routed(x, w, scales, biases, indices, token_rows)
 
 
-def _sorted_gather_qmm(x, w, scales, biases, group_size, bits, indices, token_rows = None):
+def _sorted_gather_qmm(x, w, scales, biases, group_size, bits, indices, token_rows = None, *, swiglu = False):
+    N, K = w.shape[1], x.shape[1]
+    if not sorted_gather_qmm_supported(N, K, group_size, bits, "affine") or (swiglu and N % 2):
+        raise ValueError(f"unsupported sorted_gather_qmm shape: N={N}, K={K}, gs={group_size}, bits={bits}")
     starts, tiles, row_tiles = _expert_tiles(indices, w.shape[0], _SORTED_GATHER_TILE)
-    N, mapped = w.shape[1], token_rows is not None
+    mapped = token_rows is not None
     per_x = _SORTED_GATHER_TILES_PER_X
+    nb = -(-N // 64)
     return _sorted_gather_kernel()(
         inputs = [x, w, scales, biases, starts, tiles, token_rows if mapped else starts],
-        template = [("T", x.dtype), ("K", x.shape[1]), ("GS", group_size), ("BITS", bits), ("GX", per_x),
-                    ("MAP", mapped)],
-        grid = (per_x * 32, -(-row_tiles // per_x) * (N // 64) * 2, 2), threadgroup = (32, 2, 2),
-        output_shapes = [(indices.shape[0], N)], output_dtypes = [x.dtype])[0]
+        template = [("T", x.dtype), ("K", K), ("GS", group_size), ("BITS", bits), ("GX", per_x),
+                    ("MAP", mapped), ("SWIGLU", swiglu)],
+        grid = (per_x * 32, -(-row_tiles // per_x) * nb * 2, 2), threadgroup = (32, 2, 2),
+        output_shapes = [(indices.shape[0], N // 2 if swiglu else N)], output_dtypes = [x.dtype])[0]
 
 
-_SORTED_GATHER_ROWS = {4: (4, 128), 8: (4, 128)}
+_SORTED_GATHER_ROWS = {bits: (4, 128) for bits in _SORTED_GATHER_BITS}
 # Below these rows per expert and per call MLX runs per-row kernels, which round differently.
 _SORTED_GATHER_STOCK_MIN_ROWS, _SORTED_GATHER_STOCK_MIN_CALL = 4, 16
 # Stock sorted gather_qmm was wrong past this before mlx 0.32.3 (ml-explore/mlx#3856); unmeasured beyond it.
@@ -929,7 +1000,7 @@ def probe_sorted_gather_qmm():
     assert _sorted_gather_kernel(), "the installed MLX ships no kernel headers"
     for dtype in (mx.bfloat16, mx.float16):
         for bits in _SORTED_GATHER_BITS:
-            for (N, K), group_size in itertools.product(((128, 256), (64, 384)), _SORTED_GATHER_GROUP_SIZES):
+            for (N, K), group_size in itertools.product(((128, 256), (96, 384)), _SORTED_GATHER_GROUP_SIZES):
                 w = mx.random.normal((40, N, K), key = mx.random.key(group_size)) * 0.05
                 w, scales, biases = mx.quantize(w.astype(dtype), group_size = group_size, bits = bits)
                 counts = [70, 0, 5, 33, 64, 17, 140, 11] + [9] * 32
@@ -942,3 +1013,8 @@ def probe_sorted_gather_qmm():
                                            group_size = group_size, bits = bits, sorted_indices = True)[:, 0]
                     got = sorted_gather_qmm(x, w, scales, biases, indices, bits, token_rows)
                     assert mx.array_equal(got.view(mx.uint16), native.view(mx.uint16)).item(), (bits, group_size, N)
+                    if token_rows is not None and N % 2 == 0:
+                        gate, up = mx.split(native, 2, axis = -1)
+                        native_act = (gate * mx.sigmoid(gate)) * up
+                        got_act = sorted_gather_qmm(x, w, scales, biases, indices, bits, token_rows, True)
+                        assert mx.array_equal(got_act.view(mx.uint16), native_act.view(mx.uint16)).item(), (bits, group_size, N, "swiglu")

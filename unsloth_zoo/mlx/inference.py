@@ -543,6 +543,40 @@ class _PackedMoEGateUp:
             result = result + mx.expand_dims(self.arrays["bias"][indices], -2)
         return mx.split(result, 2, axis = -1)
 
+    def project_activated(self, x, indices, sorted_indices, token_rows, activation):
+        """`activation(up, gate)` in one fused sorted gather when eligible, else `project` + `activation`."""
+        if "bias" not in self.arrays and _is_plain_swiglu(activation):
+            group_size, bits, mode = self.metadata
+            call = (self.gate, x, self.arrays["weight"], self.arrays["scales"], self.arrays.get("biases"), indices,
+                    sorted_indices, group_size, bits, mode, None, token_rows)
+            result = _nax_int8_prefill_gather(*call)
+            if result is not None:
+                x_gate, x_up = mx.split(result, 2, axis = -1)
+                return activation(x_up, x_gate)
+            result = _nax_sorted_gather(*call, swiglu = True, activation = activation)
+            if result is not None:
+                return result
+        x_gate, x_up = self.project(x, indices, sorted_indices, token_rows)
+        return activation(x_up, x_gate)
+
+
+_SWIGLU_CONTRACT = {
+    path: {"SwiGLU.__call__": "b6e81906a2a7d4c9", "swiglu": "bc9e3d24f39fe8b1"}
+    for path in ("mlx_lm.models.switch_layers", "mlx_vlm.models.switch_layers")
+}
+
+
+def _is_plain_swiglu(activation):
+    cls = type(activation)
+    if getattr(activation, "limit", None) or "__call__" in vars(activation):
+        return False
+    for path, spec in _SWIGLU_CONTRACT.items():
+        mod = _loaded_module(path)
+        base = getattr(mod, "SwiGLU", None) if mod is not None else None
+        if base is not None and isinstance(activation, base) and cls.__call__ is base.__call__:
+            return _resolved_bindings({path: spec}, report = False) is not None
+    return False
+
 
 # mlx-vlm's short-sequence gate/up kernel copied a pack's strided views whole per call; this variant reads each expert
 # at the stride of the array it is given.
@@ -652,8 +686,8 @@ def _fused_moe_gate_up_class(original_class, projection_type, scatter_unsort, de
                 order = mx.argsort(indices.flatten())
                 inv_order = mx.argsort(order)
                 x, idx, token_rows = x.flatten(0, -3), indices.flatten()[order], order // indices.shape[-1]
-            x_gate, x_up = packed.project(x, idx, do_sort, token_rows)
-            x = self.down_proj(self.activation(x_up, x_gate), idx, sorted_indices = do_sort)
+            x = self.down_proj(packed.project_activated(x, idx, do_sort, token_rows, self.activation), idx,
+                               sorted_indices = do_sort)
             if do_sort:
                 x = scatter_unsort(x, inv_order, indices.shape)
             return x.squeeze(-2)
@@ -666,9 +700,9 @@ def _fused_moe_gate_up_class(original_class, projection_type, scatter_unsort, de
                 return None
             order = mx.argsort(indices.flatten())
             x, idx, token_rows = mx.expand_dims(x, (-2, -3)).flatten(0, -3), indices.flatten()[order], order // indices.shape[-1]
-            x_gate, x_up = packed.project(x, idx, True, token_rows)
+            activated = packed.project_activated(x, idx, True, token_rows, self.activation)
             inv_order = mx.argsort(order)
-            return self.down_proj(self.activation(x_up, x_gate), idx, sorted_indices = True), inv_order
+            return self.down_proj(activated, idx, sorted_indices = True), inv_order
 
         _MOE_GATE_UP_CLASSES[key] = type(
             f"_FusedMoEGateUp{original_class.__name__}", (original_class,),
@@ -9621,26 +9655,33 @@ def _nax_int8_prefill_gather(owner, x, w, scales, biases, indices, sorted_indice
 
 
 def _nax_sorted_gather(owner, x, w, scales, biases, indices, sorted_indices, group_size, bits, mode, bindings,
-                       token_rows = None):
+                       token_rows = None, *, swiglu = False, activation = None):
     """The sorted gather kernel's result, or None for the native call."""
     T = _nax_gather_rows(owner, "_unsloth_nax_sorted_gather", x, w, indices, sorted_indices, bindings, token_rows)
     if not T or not _nax_qmm_eligible(nax.sorted_gather_qmm_supported, x.shape[-1], x.dtype, w, scales, biases,
                                       group_size, bits, mode):
         return None
     (E, N, _), K = w.shape, x.shape[-1]
+    if swiglu and N % 2:
+        return None
     low, high = nax.sorted_gather_row_range(E, bits)
     if not low <= T <= high or (token_rows is not None and token_rows.dtype not in (mx.uint32, mx.int32)):
         return None
-    key = (E, N, K, group_size, bits, x.dtype, token_rows is not None)
+    key = (E, N, K, group_size, bits, x.dtype, token_rows is not None, swiglu)
     verified = _NAX_SORTED_GATHER_VERIFIED.get(key)
     if verified is False:
         return None
-    routed = nax.sorted_gather_qmm(x.reshape(-1, K), w, scales, biases, indices, bits, token_rows).reshape(T, 1, N)
+    routed = (nax.sorted_gather_qmm(x.reshape(-1, K), w, scales, biases, indices, bits, token_rows, True) if swiglu
+              else nax.sorted_gather_qmm(x.reshape(-1, K), w, scales, biases, indices, bits, token_rows))
+    routed = routed.reshape(T, 1, N // 2 if swiglu else N)
     if verified is None:
         _staged_ready()
         try:
             native = mx.gather_qmm(x if token_rows is None else x[token_rows], w, scales, biases, rhs_indices = indices,
                                    transpose = True, group_size = group_size, bits = bits, sorted_indices = True)
+            if swiglu:
+                x_gate, x_up = mx.split(native, 2, axis = -1)
+                native = activation(x_up, x_gate)
             verified = _settled(mx.array_equal(routed.view(mx.uint16), native.view(mx.uint16)).item())
         except (RuntimeError, ValueError) as error:
             _unless_failed_buffer(error)

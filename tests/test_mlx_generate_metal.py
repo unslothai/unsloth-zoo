@@ -3833,6 +3833,62 @@ def test_nax_sorted_gather_reproduces_stock_bitwise():
     nax.probe_sorted_gather_qmm()
 
 
+def test_is_plain_swiglu_admits_stock_switch_layers(monkeypatch):
+    from mlx_vlm.models import switch_layers
+    from unsloth_zoo.mlx import inference as inf
+
+    SwiGLU = switch_layers.SwiGLU
+    stock = SwiGLU()
+    assert inf._is_plain_swiglu(stock)
+    limited = SwiGLU()
+    limited.limit = 7.0
+    assert not inf._is_plain_swiglu(limited)
+    def __call__(self, x, g):
+        return x + g
+    custom = type("SwiGLU", (SwiGLU,), {"__module__": SwiGLU.__module__, "__call__": __call__})()
+    assert not inf._is_plain_swiglu(custom)
+    inst = SwiGLU()
+    inst.__call__ = __call__
+    assert not inf._is_plain_swiglu(inst)
+    monkeypatch.setattr(SwiGLU, "__call__", __call__)
+    assert not inf._is_plain_swiglu(stock)
+    monkeypatch.undo()
+    monkeypatch.setattr(switch_layers, "swiglu", lambda g, x: x)
+    assert not inf._is_plain_swiglu(stock)
+
+
+@nax_only
+@pytest.mark.parametrize("bits, group_size, N, K", [
+    (2, 32, 96, 256), (3, 64, 128, 256), (4, 128, 128, 256),
+    (4, 64, 65, 256), (5, 64, 100, 256), (6, 32, 96, 192), (8, 128, 192, 256),
+])
+def test_nax_sorted_gather_5bit_and_swiglu_epilogue_bitwise(bits, group_size, N, K):
+    from unsloth_zoo.mlx import nax
+
+    assert not nax.sorted_gather_qmm_supported(96, 288, 32, 2, "affine")
+    for bad_k in (32, 288):
+        bw, bs, bb = mx.quantize(mx.zeros((2, 64, bad_k), mx.bfloat16), group_size = 32, bits = 4)
+        with pytest.raises(ValueError):
+            nax.sorted_gather_qmm(mx.zeros((8, bad_k), mx.bfloat16), bw, bs, bb, mx.zeros((8,), mx.uint32), 4)
+    for dtype in (mx.bfloat16, mx.float16):
+        counts = [70, 0, 5, 33, 64, 17, 11]
+        indices = mx.array([e for e, c in enumerate(counts) for _ in range(c)], mx.uint32)
+        M = indices.shape[0]
+        tokens = mx.random.randint(0, M, (M,), key = mx.random.key(7)).astype(mx.uint32)
+        w = (mx.random.normal((len(counts), N, K), key = mx.random.key(bits + group_size)) * 0.05).astype(dtype)
+        wq, s, b = mx.quantize(w, group_size = group_size, bits = bits)
+        x = mx.random.normal((M, K), key = mx.random.key(bits + 1)).astype(dtype)
+        got = nax.sorted_gather_qmm(x, wq, s, b, indices, bits, tokens)
+        native = mx.gather_qmm(x[tokens][:, None], wq, s, b, rhs_indices = indices, transpose = True,
+                               group_size = group_size, bits = bits, sorted_indices = True)[:, 0]
+        assert mx.array_equal(got.view(mx.uint16), native.view(mx.uint16)).item()
+        if N % 2 == 0:
+            got_act = nax.sorted_gather_qmm(x, wq, s, b, indices, bits, tokens, True)
+            gate, up = mx.split(native, 2, axis = -1)
+            native_act = (gate * mx.sigmoid(gate)) * up
+            assert mx.array_equal(got_act.view(mx.uint16), native_act.view(mx.uint16)).item()
+
+
 @nax_only
 def test_nax_sorted_gather_routes_sorted_expert_calls_in_its_row_range(monkeypatch):
     from unsloth_zoo.mlx import inference, nax
@@ -3909,11 +3965,15 @@ def test_nax_sorted_gather_stays_off_unmeasured_widths(monkeypatch):
     for generation in (17, 18):
         monkeypatch.setattr(nax, "_gpu_generation", lambda: generation)
         assert nax.sorted_gather_row_range(256, 8) == (1024, 32768) and nax.sorted_gather_row_range(2, 4) == (16, 256)
-    assert nax.sorted_gather_row_range(256, 5) == (1024, -256)
+    assert nax.sorted_gather_row_range(256, 7) == (1024, -256)
+    for b in (2, 3, 4, 5, 6, 8):
+        assert nax.sorted_gather_row_range(256, b) == (1024, 32768)
     assert nax.sorted_gather_row_range(512, 8) == (2048, 32768)
-    assert nax.sorted_gather_qmm_supported(1024, 2048, 64, 8, "affine")
-    for shape in ((1024, 2080, 32, 8, "affine"), (1056, 2048, 64, 8, "affine"), (1024, 2048, 64, 6, "affine"),
-                  (1024, 2048, 32, 4, "mxfp4")):
+    for shape in ((1024, 2048, 64, 8, "affine"), (2048, 512, 64, 5, "affine"),
+                  (1056, 2048, 64, 8, "affine"), (1024, 2048, 64, 6, "affine")):
+        assert nax.sorted_gather_qmm_supported(*shape)
+    for shape in ((1024, 2080, 32, 8, "affine"), (1024, 2080, 64, 8, "affine"), (1024, 2048, 16, 4, "affine"),
+                  (1024, 2048, 64, 7, "affine"), (1024, 2048, 32, 4, "mxfp4")):
         assert not nax.sorted_gather_qmm_supported(*shape)
     monkeypatch.setattr(nax, "_SORTED_GATHER_ROWS", {4: (4, 128)})
     with inference.nax_quantized_linear(model):
