@@ -60,17 +60,17 @@ def _batches(n, width=10):
     return [(ids, lengths, None) for _ in range(n)]
 
 
-def _trainer(out_dir, steps, compile_, save_steps=0, clip="none", compute=mx.float16, **config):
+def _trainer(out_dir, steps, compile_, save_steps=0, clip="none", compute=mx.float16, accum=1, **config):
     mx.random.seed(0)
     args = trainer_mod.MLXTrainingConfig(
-        max_steps=steps, gradient_accumulation_steps=1, logging_steps=1, save_steps=save_steps,
+        max_steps=steps, gradient_accumulation_steps=accum, logging_steps=1, save_steps=save_steps,
         learning_rate=1e-2, warmup_steps=0, use_cce=False, compile=compile_, gradient_checkpointing=False,
         cast_norm_output_to_input_dtype=False, disable_memory_limits=True, output_dir=str(out_dir),
         **_CLIPS[clip], **config,
     )
     trainer = trainer_mod.MLXTrainer(_TinyLM(compute), types.SimpleNamespace(pad_token_id=0, eos_token_id=2),
                                      [{"text": f"row {i}"} for i in range(4)], args=args)
-    trainer._prepare_data = lambda _is_vlm: (_batches(steps), None)
+    trainer._prepare_data = lambda _is_vlm: (_batches(steps * accum), None)
     trainer.save_model = lambda *_a, **_kw: None
     return trainer
 
@@ -111,11 +111,12 @@ def test_loss_scaling_follows_the_compute_dtype(cpu, tmp_path, compute, config, 
     assert (trainer._fp16_loss_scaler is not None) == on
 
 
+@pytest.mark.parametrize("accum", [1, 2])
 @pytest.mark.parametrize("clip", sorted(_CLIPS))
 @pytest.mark.parametrize("compile_", [False, True])
-def test_overflow_step_is_skipped(cpu, gate, init_scale, tmp_path, compile_, clip):
+def test_overflow_step_is_skipped(cpu, gate, init_scale, tmp_path, compile_, clip, accum):
     init_scale(2.0 ** 24)
-    trainer = _trainer(tmp_path, 1, compile_, clip=clip)
+    trainer = _trainer(tmp_path, 1, compile_, clip=clip, accum=accum)
     before = _params(trainer)
     trainer.train()
     after = _params(trainer)
