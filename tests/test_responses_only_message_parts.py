@@ -681,5 +681,73 @@ def test_text_part_then_grouped_calls_stay_one_span():
     assert "LEAD" in trained and "fnone" in trained, trained
 
 
+def test_call_turn_needing_ids_without_its_own_terminator_disables_joining():
+    tok = _tokenizer(INKLING_SPECIALS)
+    tok.chat_template = INKLING.replace("{{ '<|content_model_end_sampling|>' }}",
+        "{{ '' if m['tool_calls'] is defined and m['tool_calls'] else '<|content_model_end_sampling|>' }}").replace(
+        "{%- for c in m['tool_calls'] %}", "{%- for c in m['tool_calls'] %}{%- if c['id'] is not defined %}"
+        "{{ raise_exception('call id') }}{%- endif %}")
+    calls = [{"type": "function", "id": "c1", "function": {"name": "fnone", "arguments": {}}}]
+    msgs = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "", "tool_calls": calls},
+            {"role": "assistant", "content": "LAST"}]
+    ids = tok(tok.apply_chat_template(msgs, tokenize = False), add_special_tokens = False).input_ids
+    fn = train_on_responses_only(None, tokenizer = tok, return_function = True, last_response_only = True)
+    labels = fn({"input_ids": [ids]})["labels"][0]
+    trained = tok.decode([i for i, label in zip(ids, labels) if label != -100])
+    assert "LAST" in trained and "fnone" not in trained, trained
+
+
+def test_unjoinable_parts_keep_the_full_marker():
+    # Text before the calls, and call turns end without a terminator of their own: parts cannot be joined.
+    tok = _tokenizer(INKLING_SPECIALS)
+    tok.chat_template = INKLING.replace("{{ '<|content_model_end_sampling|>' }}",
+        "{{ '' if m['tool_calls'] is defined and m['tool_calls'] else '<|content_model_end_sampling|>' }}").replace(
+        "{%- if m['tool_calls'] is defined and m['tool_calls'] %}{%- for c",
+        "{%- if m['tool_calls'] is defined and m['tool_calls'] %}"
+        "{%- if m['content'] %}{{ '<|message_model|><|content_text|>' + m['content'] + '<|end_message|>' }}{%- endif %}{%- for c",
+    ).replace("{%- if m['content'] %}{{ '<|message_model|><|content_text|>' + m['content'] + '<|end_message|>' }}{%- endif %}\n", "")
+    tok.chat_template = tok.chat_template.replace(
+        "{%- endfor %}{%- endif %}{%- if m['content'] %}",
+        "{%- endfor %}{%- elif m['content'] %}",
+    )
+    calls = [{"type": "function", "function": {"name": name, "arguments": {}}} for name in ("fnone", "fntwo")]
+    msgs = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "LEAD", "tool_calls": calls}]
+    text = tok.apply_chat_template(msgs, tokenize = False)
+    assert text.count("LEAD") == 1, text
+    ids = tok(text, add_special_tokens = False).input_ids
+    fn = train_on_responses_only(None, tokenizer = tok, return_function = True, last_response_only = True)
+    labels = fn({"input_ids": [ids]})["labels"][0]
+    trained = tok.decode([i for i, label in zip(ids, labels) if label != -100])
+    assert "LEAD" in trained and "fnone" in trained and "fntwo" in trained, trained
+
+
+def test_vision_collator_keeps_resolved_parts_when_its_processor_cannot_probe():
+    from datasets import Dataset
+
+    class ImageOnlyProcessor:
+        def __init__(self, tok):
+            self.tokenizer, self.image_processor, self.chat_template = tok, object(), tok.chat_template
+        def apply_chat_template(self, *a, **k):
+            raise ValueError("an image is required")
+
+    class UnslothVisionDataCollator:
+        def __init__(self, processor):
+            self.processor, self.image_processor = processor, processor.image_processor
+
+    tok = _tokenizer(INKLING_SPECIALS)
+    tok.chat_template = INKLING
+    trainer = type("Trainer", (), {})()
+    trainer.data_collator = UnslothVisionDataCollator(ImageOnlyProcessor(_tokenizer(INKLING_SPECIALS)))
+    trainer.data_collator.processor.tokenizer.chat_template = INKLING
+    trainer.train_dataset, trainer.eval_dataset = Dataset.from_dict({"messages": [[{"role": "user", "content": "Q"}]]}), None
+    trainer.processing_class = tok
+    trainer.args = type("Args", (), {"packing": False})()
+    train_on_responses_only(trainer, tokenizer = tok)
+    msgs = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "ANSWER"}]
+    ids = tok(tok.apply_chat_template(msgs, tokenize = False), add_special_tokens = False).input_ids
+    labels = trainer.data_collator.train_on_responses_only({"input_ids": [ids]})["labels"][0]
+    assert "ANSWER" in tok.decode([i for i, label in zip(ids, labels) if label != -100])
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v", "-s"]))

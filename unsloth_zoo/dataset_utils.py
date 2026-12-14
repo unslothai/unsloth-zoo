@@ -213,6 +213,9 @@ pass
 import threading as _threading
 # Per thread: concurrent detections for other tokenizers must not see one thread's validation.
 _validating_parts = _threading.local()
+# Shortened response marker -> the full one, per chat template: last_response_only falls back to it when the
+# shortened marker's parts cannot be joined into one turn.
+_SHORTENED_MARKERS = {}
 
 
 def get_chat_template_parts(tokenizer):
@@ -539,6 +542,8 @@ def get_chat_template_parts(tokenizer):
                         _validating_parts.on = False
         except Exception:
             response_part = _orig_response
+        if response_part != _orig_response:
+            _SHORTENED_MARKERS[(str(getattr(render_tok, "chat_template", None)), response_part.strip())] = _orig_response
 
     # Only strip whitespace from header markers: do NOT strip bos here, since for some
     # tokenizers bos doubles as the turn opener (e.g. SmolLM2 bos == <|im_start|>) and
@@ -1317,7 +1322,8 @@ def train_on_responses_only(
         _render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
         _probe = "⁠PARTPROBE⁠"
         _str, _lst = (lambda s: s), (lambda s: [{"type": "text", "text": s}])
-        _calls = [{"type": "function", "function": {"name": f, "arguments": {}}} for f in ("fnPartA", "fnPartB")]
+        _calls = [{"type": "function", "id": f"call{i}", "function": {"name": f, "arguments": {}}}
+                  for i, f in enumerate(("fnPartA", "fnPartB"))]
         _tools = [{"type": "function", "function": {"name": f, "description": "Probe.",
             "parameters": {"type": "object", "properties": {}}}} for f in ("fnPartA", "fnPartB")]
         _probe2 = "⁠PARTPROBE2⁠"
@@ -1372,6 +1378,16 @@ def train_on_responses_only(
         if _found and all(_found):
             part_spans = True
             turn_end_ids |= set().union(*_found)
+
+    # Unjoinable parts under the shortened marker would leave last_response_only with the turn's last part only.
+    _full_marker = _SHORTENED_MARKERS.get((str(_template), response_part.strip()))
+    if last_response_only and not part_spans and (_auto_parts or _detected_parts) and _full_marker and \
+        not hasattr(tokenizer, "_unsloth_output_part") and not getattr(_validating_parts, "on", False):
+        return train_on_responses_only(
+            trainer, instruction_part = instruction_part, response_part = _full_marker, force_match = force_match,
+            tokenizer = processor, return_function = return_function, num_proc = num_proc,
+            last_response_only = last_response_only, mask_out_tokens = mask_out_tokens,
+        )
 
     def _ends_turn(row, start, end):
         # A turn terminator may sit inside the span's trailing run of added / whitespace tokens ("\n", a shared closer).
@@ -2944,15 +2960,15 @@ def train_on_responses_only(
             # Auto-detected parts are detected again (keeping per-part span joining); given or preset ones are passed on.
             parts = {} if hasattr(coll_tok, "_unsloth_input_part") or _auto_parts else \
                 dict(instruction_part = instruction_part, response_part = response_part)
-            data_collator.train_on_responses_only = train_on_responses_only(
-                None,
-                force_match        = force_match,
-                tokenizer          = coll_proc,
-                return_function    = True,
-                last_response_only = last_response_only,
-                mask_out_tokens    = mask_out_tokens,
-                **parts,
-            )
+            _nested = dict(force_match = force_match, tokenizer = coll_proc, return_function = True,
+                           last_response_only = last_response_only, mask_out_tokens = mask_out_tokens)
+            try:
+                data_collator.train_on_responses_only = train_on_responses_only(None, **_nested, **parts)
+            except ValueError:
+                # The collator's processor may not render text-only probes: keep the parts already resolved.
+                if not _auto_parts or hasattr(coll_tok, "_unsloth_input_part"): raise
+                data_collator.train_on_responses_only = train_on_responses_only(
+                    None, **_nested, instruction_part = instruction_part, response_part = response_part)
             print(f"Unsloth: Enabled response-only masking on your {type(data_collator).__name__} (image handling kept intact).")
             return trainer
     pass
