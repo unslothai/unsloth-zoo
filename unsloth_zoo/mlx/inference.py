@@ -1370,8 +1370,8 @@ def fused_decode_conv_silu(model, *, _modules = None):
 
 
 # The generic kernel builder is pinned because the packed kernel repeats its arithmetic.
-_GATED_DELTA_BODIES = {"gated_delta_kernel": "84cd89879cc05264", "_make_gated_delta_kernel": "d3141d83bfd26d47",
-                       "_gated_delta_kernel": None}
+_GATED_DELTA_BODIES = {"gated_delta_kernel": ("84cd89879cc05264", "69c266eb1eb1f511", "b3c0d1efbae58a80"),
+                       "_make_gated_delta_kernel": "d3141d83bfd26d47", "_gated_delta_kernel": None}
 _GATED_DELTA_CONTRACT = {"mlx_vlm.models.qwen3_5.gated_delta": _GATED_DELTA_BODIES,
                          "mlx_lm.models.gated_delta": _GATED_DELTA_BODIES}
 _GATED_DELTA_LOCK = RLock()
@@ -1478,6 +1478,203 @@ def _packed_gated_delta_kernel():
         return None
 
 
+_GATED_DELTA_PIPELINED_MIN_T = 64
+_GATED_DELTA_PIPE_TB = 12
+_GATED_DELTA_PIPE_DB = 16
+_GATED_DELTA_PIPE_THREADS = _GATED_DELTA_PIPE_DB * 8
+_GATED_DELTA_PIPE_MAX_DK = 256
+
+
+def _gdn_pipe_load_vec(arr, dst, t):
+    return (f'_Pragma("clang loop unroll(full)")\n'
+            f'for (int i = 0; i < V; ++i) {dst}[i] = float4(*(const threadgroup vec<InT, 4>*)(&{arr}[{t}][4 * (seg + 8 * i)]));\n')
+
+
+def _gdn_pipe_reduce_q(t):
+    return ("{\nfloat yq = pq_prev;\n"
+            "yq += simd_shuffle_down(yq, 4);\nyq += simd_shuffle_down(yq, 2);\nyq += simd_shuffle_down(yq, 1);\n"
+            f"if (seg == 0 && dv_ok) y_s[{t}][rg] = static_cast<InT>(yq);\n}}\n")
+
+
+def _gdn_pipe_reduce_q4(s0):
+    return ("{\nconst bool qb2 = (seg & 4) != 0, qb1 = (seg & 2) != 0;\n"
+            "float qa = qb2 ? pq4[2] : pq4[0];\nfloat qb = qb2 ? pq4[3] : pq4[1];\n"
+            "qa += simd_shuffle_xor(qb2 ? pq4[0] : pq4[2], 4);\n"
+            "qb += simd_shuffle_xor(qb2 ? pq4[1] : pq4[3], 4);\n"
+            "float qx = qb1 ? qb : qa;\n"
+            "qx += simd_shuffle_xor(qb1 ? qa : qb, 2);\nqx += simd_shuffle_xor(qx, 1);\n"
+            f"if ((seg & 1) == 0 && dv_ok) y_s[{s0} + (qb2 ? 2 : 0) + (qb1 ? 1 : 0)][rg] = static_cast<InT>(qx);\n}}\n")
+
+
+def _gdn_pipe_step(t, load_next, reduce_prev):
+    nxt = (_gdn_pipe_load_vec("k_s", "k_next", f"({t}) + 1")
+           + f"g_next = g_s[({t}) + 1]; b_next = b_s[({t}) + 1]; v_next = dv_ok ? v_s[({t}) + 1][rg] : 0.0f;\n")
+    code = '{\nfloat4 kc[V];\n_Pragma("clang loop unroll(full)")\nfor (int i = 0; i < V; ++i) kc[i] = k_next[i];\n'
+    code += "const float gc = g_next, bc = b_next, vc = v_next;\n"
+    if load_next is True:
+        code += nxt
+    elif load_next is not False:
+        code += f"if ({load_next}) {{\n{nxt}}}\n"
+    code += ('float2 a2 = 0.0f;\n_Pragma("clang loop unroll(full)")\nfor (int i = 0; i < V; ++i) {\n'
+             "    st[i] = st[i] * gc;\n    a2 = fma(st[i].xy, kc[i].xy, a2);\n"
+             "    a2 = fma(st[i].zw, kc[i].zw, a2);\n}\n")
+    if reduce_prev is None:
+        code += f"if (({t}) > 0) " + _gdn_pipe_reduce_q(f"({t}) - 1")
+    elif reduce_prev:
+        code += _gdn_pipe_reduce_q4(t - 4)
+    code += ("float p = a2.x + a2.y;\np += simd_shuffle_xor(p, 4);\np += simd_shuffle_xor(p, 2);\n"
+             "p += simd_shuffle_xor(p, 1);\nfloat4 qc[V];\n" + _gdn_pipe_load_vec("q_s", "qc", t)
+             + 'const float delta = (vc - p) * bc;\nfloat2 o2 = 0.0f;\n_Pragma("clang loop unroll(full)")\nfor (int i = 0; i < V; ++i) {\n'
+             "    st[i] = fma(kc[i], float4(delta), st[i]);\n"
+             "    o2 = fma(st[i].xy, qc[i].xy, o2);\n    o2 = fma(st[i].zw, qc[i].zw, o2);\n}\n")
+    code += "pq_prev = o2.x + o2.y;\n}\n" if reduce_prev is None else f"pq4[{t % 4}] = o2.x + o2.y;\n}}\n"
+    return code
+
+
+@functools.cache
+def _pipelined_gated_delta_kernel():
+    try:
+        if not mx.metal.is_available():
+            return None
+        tb, db, nt = _GATED_DELTA_PIPE_TB, _GATED_DELTA_PIPE_DB, _GATED_DELTA_PIPE_THREADS
+        full_block = "".join(
+            _gdn_pipe_step(t, t + 1 < tb, t > 0 and t % 4 == 0) for t in range(tb)) + _gdn_pipe_reduce_q4(tb - 4)
+        tail_block = "for (int t = 0; t < tt; ++t) " + _gdn_pipe_step("t", "t + 1 < tt", None) + _gdn_pipe_reduce_q("tt - 1")
+        first_ops = _gdn_pipe_load_vec("k_s", "k_next", "0") + "g_next = g_s[0]; b_next = b_s[0]; v_next = dv_ok ? v_s[0][rg] : 0.0f;\n"
+        source = f"""
+            constexpr int TB = {tb};
+            constexpr int DB = {db};
+            constexpr int NT = {nt};
+            constexpr int V = Dk / 32;
+            constexpr bool FULL_DV = (Dv % DB == 0);
+            const int tid = thread_position_in_threadgroup.x;
+            const int hv = threadgroup_position_in_grid.y;
+            const int b = threadgroup_position_in_grid.z;
+            const int hk = hv / (Hv / Hk);
+            const int dv0 = threadgroup_position_in_grid.x * DB;
+            const bool full_dv = FULL_DV || (dv0 + DB <= Dv);
+            const int dvn = full_dv ? DB : (Dv - dv0);
+            const int dvn4 = full_dv ? (DB / 4) : (dvn / 4);
+            const int rg = tid / 8;
+            const int seg = tid % 8;
+            const bool dv_ok = full_dv || (rg < dvn);
+
+            threadgroup InT k_s[TB][Dk];
+            threadgroup InT q_s[TB][Dk];
+            threadgroup float v_s[TB][DB];
+            threadgroup float g_s[TB];
+            threadgroup float b_s[TB];
+            threadgroup InT y_s[TB][DB];
+
+            const size_t krow = (size_t)Hk * Dk;
+            const size_t vrow = (size_t)Hv * Dv;
+            const device InT* k_base = k + ((size_t)b * T * Hk + hk) * Dk;
+            const device InT* q_base = q + ((size_t)b * T * Hk + hk) * Dk;
+            const device InT* v_base = v + ((size_t)b * T * Hv + hv) * Dv + dv0;
+            device InT* y_base = y + ((size_t)b * T * Hv + hv) * Dv + dv0;
+
+            float4 st[V];
+            if (dv_ok) {{
+                const device float4* S_in = (const device float4*)(
+                    state_in + (((size_t)b * Hv + hv) * Dv + dv0 + rg) * Dk);
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < V; ++i) st[i] = S_in[seg + 8 * i];
+            }} else {{
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < V; ++i) st[i] = float4(0.0f);
+            }}
+
+            constexpr int KQ4 = TB * Dk / 4;
+            constexpr int NKQ = (KQ4 + NT - 1) / NT;
+            constexpr int V4 = TB * DB / 4;
+            constexpr int NV = (V4 + NT - 1) / NT;
+            vec<InT, 4> pk[NKQ], pq[NKQ], pv[NV];
+            float pg = 0.0f, pb = 0.0f;
+            #define GDN_FETCH(T0N) {{ \\
+                const int ttn = min(TB, T - (T0N)); \\
+                for (int j = 0; j < NKQ; ++j) {{ \\
+                    const int p = tid + j * NT; \\
+                    if (p < ttn * (Dk / 4)) {{ \\
+                        const int r = p / (Dk / 4), c4 = p % (Dk / 4); \\
+                        const size_t off = (size_t)((T0N) + r) * krow + 4 * c4; \\
+                        pk[j] = *(const device vec<InT, 4>*)(k_base + off); \\
+                        pq[j] = *(const device vec<InT, 4>*)(q_base + off); \\
+                    }} \\
+                }} \\
+                for (int j = 0; j < NV; ++j) {{ \\
+                    const int p = tid + j * NT; \\
+                    if (p < ttn * dvn4) {{ \\
+                        const int r = full_dv ? (p / (DB / 4)) : (p / dvn4), c4 = full_dv ? (p % (DB / 4)) : (p % dvn4); \\
+                        pv[j] = *(const device vec<InT, 4>*)(v_base + (size_t)((T0N) + r) * vrow + 4 * c4); \\
+                    }} \\
+                }} \\
+                if (tid < ttn) {{ \\
+                    pg = g[((size_t)b * T + (T0N) + tid) * Hv + hv]; \\
+                    pb = static_cast<float>(beta[((size_t)b * T + (T0N) + tid) * Hv + hv]); \\
+                }} \\
+            }}
+            GDN_FETCH(0)
+
+            float4 k_next[V];
+            float g_next = 0.0f, b_next = 0.0f, v_next = 0.0f, pq_prev = 0.0f;
+            float pq4[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+            for (int t0 = 0; t0 < T; t0 += TB) {{
+                const int tt = min(TB, T - t0);
+                for (int j = 0; j < NKQ; ++j) {{
+                    const int p = tid + j * NT;
+                    if (p < tt * (Dk / 4)) {{
+                        const int r = p / (Dk / 4), c4 = p % (Dk / 4);
+                        *(threadgroup vec<InT, 4>*)(&k_s[r][4 * c4]) = pk[j];
+                        *(threadgroup vec<InT, 4>*)(&q_s[r][4 * c4]) = pq[j];
+                    }}
+                }}
+                for (int j = 0; j < NV; ++j) {{
+                    const int p = tid + j * NT;
+                    if (p < tt * dvn4) {{
+                        const int r = full_dv ? (p / (DB / 4)) : (p / dvn4), c4 = full_dv ? (p % (DB / 4)) : (p % dvn4);
+                        *(threadgroup float4*)(&v_s[r][4 * c4]) = float4(pv[j]);
+                    }}
+                }}
+                if (tid < tt) {{ g_s[tid] = pg; b_s[tid] = pb; }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (t0 + TB < T) GDN_FETCH(t0 + TB)
+                {first_ops}
+                if (tt == TB) {{ {full_block} }} else {{ {tail_block} }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (int p = tid; p < tt * dvn4; p += NT) {{
+                    const int r = full_dv ? (p / (DB / 4)) : (p / dvn4), c4 = full_dv ? (p % (DB / 4)) : (p % dvn4);
+                    *(device vec<InT, 4>*)(y_base + (size_t)(t0 + r) * vrow + 4 * c4) =
+                        *(threadgroup vec<InT, 4>*)(&y_s[r][4 * c4]);
+                }}
+            }}
+            #undef GDN_FETCH
+
+            if (dv_ok) {{
+                device float4* S_out = (device float4*)(
+                    state_out + (((size_t)b * Hv + hv) * Dv + dv0 + rg) * Dk);
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < V; ++i) S_out[seg + 8 * i] = st[i];
+            }}
+        """
+        return mx.fast.metal_kernel(
+            name = "unsloth_gated_delta_pipelined",
+            input_names = ["q", "k", "v", "g", "beta", "state_in", "T"], output_names = ["y", "state_out"],
+            source = source)
+    except (AttributeError, TypeError):
+        return None
+
+
+def _pipelined_gated_delta(q, k, v, g, beta, state):
+    B, T, Hk, Dk = k.shape
+    Hv, Dv = v.shape[2:]
+    return _pipelined_gated_delta_kernel()(
+        inputs = [q, k, v, g, beta, state, T],
+        template = [("InT", q.dtype), ("Dk", Dk), ("Dv", Dv), ("Hk", Hk), ("Hv", Hv)],
+        grid = (_GATED_DELTA_PIPE_THREADS * -(-Dv // _GATED_DELTA_PIPE_DB), Hv, B),
+        threadgroup = (_GATED_DELTA_PIPE_THREADS, 1, 1),
+        output_shapes = [(B, T, Hv, Dv), state.shape], output_dtypes = [q.dtype, state.dtype])
+
+
 def _packed_gated_delta(q, k, v, g, beta, state):
     B, T, Hk, Dk = k.shape
     Hv, Dv = v.shape[2:]
@@ -1489,10 +1686,46 @@ def _packed_gated_delta(q, k, v, g, beta, state):
     )
 
 
-def _packed_gated_delta_route(native, bindings):
+_PIPELINED_GATED_DELTA_CALLER = ContextVar("unsloth_pipelined_gated_delta_caller", default = False)
+
+
+def _packed_gated_delta_route(native, bindings, use_packed = True):
     def gated_delta_kernel(q, k, v, g, beta, state, mask = None):
-        if (mask is not None or g.ndim != 3 or k.shape[1] < 2 or k.shape[3] != 128 or v.shape[3] % 8
+        if (mask is not None or g.ndim != 3 or k.shape[1] < 2
                 or g.dtype != mx.float32 or state.dtype != mx.float32 or not _bindings_intact(bindings)):
+            return native(q, k, v, g, beta, state, mask)
+        if (_PIPELINED_GATED_DELTA_CALLER.get() and k.shape[1] >= _GATED_DELTA_PIPELINED_MIN_T
+                and 32 <= k.shape[3] <= _GATED_DELTA_PIPE_MAX_DK and k.shape[3] % 32 == 0
+                and v.shape[3] >= 4 and v.shape[3] % 4 == 0
+                and q.dtype == k.dtype == v.dtype and q.dtype in (mx.bfloat16, mx.float16, mx.float32)
+                and v.shape[2] % k.shape[2] == 0
+                and os.environ.get("UNSLOTH_MLX_PIPELINED_GATED_DELTA", "1") != "0"
+                and _pipelined_gated_delta_kernel() is not None):
+            pkey = ("pipe", k.shape[2], k.shape[3], *v.shape[2:], q.dtype, beta.dtype)
+            pverdict = _GATED_DELTA_VERDICTS.get(pkey)
+            if pverdict:
+                return _pipelined_gated_delta(q, k, v, g, beta, state)
+            if pverdict is None:
+                stock = native(q, k, v, g, beta, state, mask)
+                cand = _pipelined_gated_delta(q, k, v, g, beta, state)
+                _staged_ready()
+                try:
+                    ok = True
+                    for a, b, rtol, atol in ((cand[0], stock[0], 0.02, 1e-3), (cand[1], stock[1], 1e-4, 1e-4)):
+                        af, bf = a.astype(mx.float32), b.astype(mx.float32)
+                        ok = ok and bool(mx.all(mx.isfinite(af)).item()) and (
+                            mx.abs(af - bf).max().item() <= rtol * mx.abs(bf).max().item() + atol)
+                    pverdict = _settled(ok)
+                except (RuntimeError, ValueError) as error:
+                    _unless_failed_buffer(error)
+                    return stock
+                _GATED_DELTA_VERDICTS[pkey] = pverdict
+                if pverdict:
+                    return cand
+                logger.warning("the pipelined gated-delta kernel disagrees with the generic one for %s; "
+                               "the packed kernel stays in use", pkey)
+                return stock
+        if not use_packed or k.shape[3] != 128 or v.shape[3] % 8:
             return native(q, k, v, g, beta, state, mask)
         key = (k.shape[2], *v.shape[2:], q.dtype, k.dtype, v.dtype, beta.dtype)
         verdict = _GATED_DELTA_VERDICTS.get(key)
@@ -1522,11 +1755,11 @@ def _gated_delta_sources(modules):
     updates = set()
     for cls in {type(module) for _, module in modules}:
         for base in cls.__mro__:
-            update = getattr(sys.modules.get(base.__module__), "gated_delta_update", None)
+            update = getattr(_loaded_module(base.__module__), "gated_delta_update", None)
             if update is not None:
                 updates.add(id(update))
     return [name for name in _GATED_DELTA_CONTRACT
-            if id(getattr(sys.modules.get(name), "gated_delta_update", None)) in updates]
+            if id(getattr(_loaded_module(name), "gated_delta_update", None)) in updates]
 
 
 @contextmanager
@@ -1542,17 +1775,26 @@ def fused_packed_gated_delta(model, *, _modules = None):
             if (os.environ.get("UNSLOTH_MLX_PACKED_GATED_DELTA", "1") != "0"
                     and not getattr(model, "_unsloth_mlx_distributed_parallel_mode", None)
                     and _packed_gated_delta_kernel() is not None):
-                for name in _gated_delta_sources(_fusion_modules(model, _modules)):
-                    namespace = vars(sys.modules[name])
+                modules = _fusion_modules(model, _modules)
+                pipe_classes = tuple(
+                    cls for spec, _ in _GDN_PREFILL_SPECS if spec.pipelined
+                    if (cls := getattr(_loaded_module(spec.module), spec.cls_name, None)) is not None)
+                has_pipelined = bool(pipe_classes) and any(isinstance(m, pipe_classes) for _, m in modules)
+                for name in _gated_delta_sources(modules):
+                    namespace = vars(_loaded_module(name))
                     held = _GATED_DELTA_SCOPES.get(name)
                     if held is None:
-                        if "_gated_delta_kernel_packed" in namespace:
+                        use_packed = "_gated_delta_kernel_packed" not in namespace
+                        if not use_packed and (not has_pipelined
+                                               or os.environ.get("UNSLOTH_MLX_PIPELINED_GATED_DELTA", "1") == "0"
+                                               or _pipelined_gated_delta_kernel() is None):
                             continue
                         bindings = _resolved_bindings({name: _GATED_DELTA_BODIES})
                         if bindings is None:
                             continue
                         native = namespace["gated_delta_kernel"]
-                        route = _packed_gated_delta_route(native, [b for b in bindings if b[2] is not native])
+                        route = _packed_gated_delta_route(native, [b for b in bindings if b[2] is not native],
+                                                          use_packed = use_packed)
                         namespace["gated_delta_kernel"] = route
                         held = _GATED_DELTA_SCOPES[name] = [0, name, namespace, native, route]
                     held[0] += 1
@@ -1597,7 +1839,7 @@ _GDN_PREFILL_SPECS = (
       "mlx_vlm.models.qwen3_5.language": {"Qwen3_5GatedDeltaNet.__call__": "f8deff65c803d4da"},
       "mlx.nn": {"silu": "78867fdb7e42731c", "Conv1d.__call__": "e6c4e02415104dd1"}}),
     (_GdnPrefillSpec("mlx_vlm.models.qwen3_5.language", "Qwen3_5GatedDeltaNet", "mlx_vlm.models.qwen3_5.language",
-                     True, True, True, False, True),
+                     True, True, True, False, False),
      {"mlx_vlm.models.qwen3_5.language": {"Qwen3_5GatedDeltaNet": None, "Qwen3_5GatedDeltaNet.__call__": "f8deff65c803d4da",
                                           "Qwen3_5GatedDeltaNet._normalize_qk": "f23945a25dd3df5f"},
       "mlx.nn": {"silu": "78867fdb7e42731c", "Conv1d.__call__": "e6c4e02415104dd1"}}),
@@ -1606,7 +1848,7 @@ _GDN_PREFILL_SPECS = (
      {"mlx_vlm.models.qwen3_next.language": {"Qwen3NextGatedDeltaNet": None, "Qwen3NextGatedDeltaNet.__call__": "4b7531d9eddc4f1d"},
       "mlx.nn": {"silu": "78867fdb7e42731c", "Conv1d.__call__": "e6c4e02415104dd1"}}),
     (_GdnPrefillSpec("mlx_lm.models.qwen3_5", "GatedDeltaNet", "mlx_lm.models.qwen3_5",
-                     True, True, False, False, True),
+                     True, True, False, False, False),
      {"mlx_lm.models.qwen3_5": {"GatedDeltaNet": None, "GatedDeltaNet.__call__": "0d6f97f05c2abfdc",
                                 "normalize_qk": "b39c1a91ede917c4"},
       "mlx.nn": {"silu": "78867fdb7e42731c", "Conv1d.__call__": "e6c4e02415104dd1"}}),
@@ -2181,7 +2423,12 @@ def _qwen4_prefill_class(base):
 @functools.cache
 def _gdn_prefill_class(base, spec = None):
     def call(self, inputs, mask = None, cache = None):
-        return _gdn_prefill_call(self, inputs, mask, cache, base.__call__, spec)
+        pipe_tok = _PIPELINED_GATED_DELTA_CALLER.set(not self.training) if (spec is not None and spec.pipelined) else None
+        try:
+            return _gdn_prefill_call(self, inputs, mask, cache, base.__call__, spec)
+        finally:
+            if pipe_tok is not None:
+                _PIPELINED_GATED_DELTA_CALLER.reset(pipe_tok)
     return type(f"_GdnPrefill{base.__name__}", (base,),
                 {"__call__": call, "_unsloth_qwen4_prefill_native": base, "_unsloth_gdn_prefill_spec": spec})
 

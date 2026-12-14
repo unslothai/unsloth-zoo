@@ -499,6 +499,101 @@ def test_packed_gated_delta_kernel_matches_the_generic_kernel_bitwise(dtype):
             _equal(actual, expected)
 
 
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16, mx.float32])
+def test_pipelined_gated_delta_kernel_matches_generic_and_routes_long_prefill(dtype, monkeypatch):
+    tol_y = 2e-2 if dtype == mx.bfloat16 else (5e-3 if dtype == mx.float16 else 1e-4)
+    def _close(a, b, tol, atol = 1e-4):
+        af, bf = a.astype(mx.float32), b.astype(mx.float32)
+        assert mx.abs(af - bf).max().item() <= tol * mx.abs(bf).max().item() + atol
+
+    for shape in (dict(B = 1, T = 64, Hk = 2, Hv = 4, Dk = 64, Dv = 24),
+                  dict(B = 1, T = 65, Hk = 2, Hv = 4, Dk = 96, Dv = 32),
+                  dict(B = 2, T = 77, Hk = 4, Hv = 8, Dk = 128, Dv = 128),
+                  dict(B = 1, T = 66, Hk = 2, Hv = 4, Dk = 256, Dv = 20)):
+        args = _recurrence(dtype, **shape)
+        got, ref = decode._pipelined_gated_delta(*args), vlm_gated_delta.gated_delta_kernel(*args)
+        mx.eval(*got, *ref)
+        _close(got[0], ref[0], tol_y); _close(got[1], ref[1], 1e-4, 1e-5)
+
+    if qwen4 is None:
+        return
+    import threading
+    from mlx_vlm.models.cache import ArraysCache
+    from mlx_vlm.models.qwen3_5 import language as vlm_q35
+    from mlx_vlm.models.qwen3_next import language as vlm_q3n
+    from mlx_lm.models import qwen3_5 as lm_q35, qwen3_next as lm_q3n
+    from mlx_lm.models.cache import ArraysCache as LmArraysCache
+
+    monkeypatch.setattr(decode, "_GATED_DELTA_VERDICTS", {})
+    pipe_calls, orig_pipe = [], decode._pipelined_gated_delta
+    monkeypatch.setattr(decode, "_pipelined_gated_delta", lambda *a: pipe_calls.append(a[1].shape[1]) or orig_pipe(*a))
+    cfg = SimpleNamespace(
+        hidden_size = 512, linear_num_key_heads = 2, linear_num_value_heads = 4,
+        linear_key_head_dim = 128, linear_value_head_dim = 128, linear_conv_kernel_dim = 4,
+        rms_norm_eps = 1e-6, output_gate_type = "sigmoid", hidden_act = "silu",
+        num_key_value_heads = 2, num_attention_heads = 4,
+    )
+    def _make(cls):
+        m = cls(cfg)
+        m.update(nn.utils.tree_map(lambda p: mx.random.normal(p.shape) * 0.1, m.parameters()))
+        m.set_dtype(dtype); m.eval()
+        return m
+
+    q4_gdn = _make(qwen4.Qwen4ExpGatedDeltaNet)
+    short_args, long_args = _recurrence(dtype, B = 1, T = 16, Hk = 2, Hv = 4, Dv = 32), _recurrence(dtype, B = 1, T = 70, Hk = 2, Hv = 4, Dv = 32)
+    ref_short, ref_long = vlm_gated_delta.gated_delta_kernel(*short_args), vlm_gated_delta.gated_delta_kernel(*long_args)
+    with decode.fused_packed_gated_delta(q4_gdn):
+        route = vlm_gated_delta.gated_delta_kernel
+        for a, b in zip(route(*long_args), ref_long):
+            _equal(a, b)
+        assert pipe_calls == []
+        tok = decode._PIPELINED_GATED_DELTA_CALLER.set(True)
+        try:
+            got_short, got_long1, got_long2 = route(*short_args), route(*long_args), route(*long_args)
+        finally:
+            decode._PIPELINED_GATED_DELTA_CALLER.reset(tok)
+    assert pipe_calls == [70, 70]
+    for a, b in zip(got_short, ref_short):
+        _equal(a, b)
+    for got_l in (got_long1, got_long2):
+        mx.eval(*got_l, *ref_long)
+        _close(got_l[0], ref_long[0], tol_y); _close(got_l[1], ref_long[1], 1e-4, 1e-5)
+
+    # Qwen4 T=70 prefill pipelines and hands off to 1-token decode; non-Qwen4 families stay off the pipeline even when scoped.
+    x_pre = (mx.random.normal((1, 70, 512), key = mx.random.key(61)) * 0.3).astype(dtype)
+    x_dec = (mx.random.normal((1, 1, 512), key = mx.random.key(62)) * 0.3).astype(dtype)
+    others = [(_make(c), cc) for c, cc in ((vlm_q35.Qwen3_5GatedDeltaNet, ArraysCache), (lm_q35.GatedDeltaNet, LmArraysCache),
+                                           (vlm_q3n.Qwen3NextGatedDeltaNet, ArraysCache), (lm_q3n.Qwen3NextGatedDeltaNet, LmArraysCache))]
+    mx.eval(x_pre, x_dec, *[m.parameters() for m, _ in others])
+    c_ref, c_got = ArraysCache(2), ArraysCache(2)
+    y_pre_ref, y_dec_ref = q4_gdn(x_pre, cache = c_ref), q4_gdn(x_dec, cache = c_ref)
+    other_refs = [m(x_pre, cache = cc(2)) for m, cc in others]
+    pipe_calls.clear()
+    with decode.fused_packed_gated_delta(q4_gdn), decode.fused_qwen4_prefill(q4_gdn):
+        y_pre_got, y_dec_got = q4_gdn(x_pre, cache = c_got), q4_gdn(x_dec, cache = c_got)
+        assert pipe_calls == [70]
+        y_q35_same = others[0][0](x_pre, cache = ArraysCache(2))
+        thread_out = []
+        tok = decode._PIPELINED_GATED_DELTA_CALLER.set(True)
+        try:
+            t = threading.Thread(target = lambda: (thread_out.append(others[0][0](x_pre, cache = ArraysCache(2))), mx.eval(thread_out[0])))
+            t.start(); t.join()
+        finally:
+            decode._PIPELINED_GATED_DELTA_CALLER.reset(tok)
+        assert pipe_calls == [70]
+    other_scoped = []
+    for m, cc in others:
+        with decode.fused_packed_gated_delta(m), decode.fused_qwen4_prefill(m):
+            other_scoped.append(m(x_pre, cache = cc(2)))
+    assert pipe_calls == [70]
+    mx.eval(y_pre_ref, y_dec_ref, y_pre_got, y_dec_got, c_ref.state, c_got.state, y_q35_same, thread_out[0], *other_refs, *other_scoped)
+    _close(y_pre_got, y_pre_ref, tol_y); _close(y_dec_got, y_dec_ref, tol_y)
+    _equal(c_got[0], c_ref[0]); _close(c_got[1], c_ref[1], 1e-4, 1e-5)
+    _equal(y_q35_same, other_refs[0]); _equal(thread_out[0], other_refs[0])
+    for got_o, ref_o in zip(other_scoped, other_refs):
+        _equal(got_o, ref_o)
+
+
 @pytest.mark.parametrize("consumer, source, layer, cache_type", _PACKED_SOURCES)
 def test_packed_scope_preserves_prefill_and_decode_and_restores(consumer, source, layer, cache_type, monkeypatch):
     model = _packable_model(layer)
