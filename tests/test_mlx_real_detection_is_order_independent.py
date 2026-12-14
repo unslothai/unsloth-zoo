@@ -157,9 +157,11 @@ def _gate_assignments(tree: ast.AST) -> set:
     return names
 
 
-def _gate_lets_tests_run(value) -> bool:
+def _gate_lets_tests_run(value, name = None) -> bool:
     """A gate's verdict: a plain value by truthiness; a pytest skip / skipif mark (or a list of marks, as in
     pytestmark) by its condition, since a MarkDecorator object is always truthy whatever it decides."""
+    if name == "pytestmark" and (value is None or (isinstance(value, (list, tuple)) and not value)):
+        return True  # pytest attaches no marks, so every test runs
     marks = value if isinstance(value, (list, tuple)) else [value]
     if not marks or not all(hasattr(getattr(m, "mark", m), "name") and hasattr(getattr(m, "mark", m), "args")
                             for m in marks):
@@ -190,7 +192,7 @@ import importlib
 {helper}
 module = importlib.import_module({module!r})
 for name in {names!r}:
-    print("GATE", name, _gate_lets_tests_run(getattr(module, name)))
+    print("GATE", name, _gate_lets_tests_run(getattr(module, name), name))
 """
 
 
@@ -198,10 +200,12 @@ def test_gate_verdict_reads_skip_marks_by_their_condition():
     assert _gate_lets_tests_run(True) and not _gate_lets_tests_run(False) and not _gate_lets_tests_run(None)
     assert not _gate_lets_tests_run(pytest.mark.skipif(True, reason = "shim"))
     assert _gate_lets_tests_run(pytest.mark.skipif(False, reason = "real"))
-    assert not _gate_lets_tests_run([pytest.mark.slow, pytest.mark.skipif(True, reason = "shim")])
-    assert _gate_lets_tests_run([pytest.mark.slow, pytest.mark.skipif(False, reason = "real")])
+    assert not _gate_lets_tests_run([pytest.mark.filterwarnings("default"), pytest.mark.skipif(True, reason = "shim")])
+    assert _gate_lets_tests_run([pytest.mark.filterwarnings("default"), pytest.mark.skipif(False, reason = "real")])
     assert not _gate_lets_tests_run(pytest.mark.skip(reason = "never"))
     assert not _gate_lets_tests_run(pytest.mark.skipif(reason = "unconditional"))
+    assert _gate_lets_tests_run([], "pytestmark") and _gate_lets_tests_run(None, "pytestmark")
+    assert not _gate_lets_tests_run([], "HAS_REAL_MLX")
     assert _gate_lets_tests_run(pytest.mark.skipif(condition = False, reason = "real"))
     with pytest.raises(AssertionError, match = "string skipif"):
         _gate_lets_tests_run(pytest.mark.skipif("sys.platform == 'darwin'", reason = "str"))
