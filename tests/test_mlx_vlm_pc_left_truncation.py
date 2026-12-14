@@ -25,7 +25,6 @@ from unsloth_zoo.vision_utils import UnslothVisionDataCollator
 
 @pytest.fixture(autouse=True, scope="module")
 def _install_mlx_shim():
-    # Host-valued numpy path only; the shim stands in for mlx where it is not installed.
     try:
         import mlx.core  # noqa: F401
     except ImportError:
