@@ -732,12 +732,18 @@ def test_offloaded_rows_are_read_uncached_once_then_from_the_row_cache(tmp_path,
     model = _lazy_copy(lambda: _holder(name, module), str(tmp_path))
     steps = [mx.array([[7, 401, 999, 7]]), mx.array([[401, 3, 999]]), mx.array([[3, 7]])]
     expected = [_site(model, name)(ids) for ids in steps]
-    offload_ple(model, str(tmp_path), 1.0)
+    (split := tmp_path / "split").mkdir()  # tensors spread over two files, as a release's are
+    tensors = sorted(mx.load(str(tmp_path / "model.safetensors")).items())
+    for part in range(2):
+        mx.save_safetensors(str(split / f"model-{part}.safetensors"), dict(tensors[part::2]))
+    offload_ple(model, str(split), 1.0)
     table, reads, read = _site(model, name), [], zoo_offload.read_ranges
     monkeypatch.setattr(zoo_offload, "read_ranges", lambda jobs, alongside = (): (reads.append(jobs), read(jobs, alongside)))
     monkeypatch.setattr(zoo_offload, "_warm_planes", lambda tables, warm = zoo_offload._warm_planes: (thread := warm(tables)).join() or thread)  # done at once
     monkeypatch.setattr(zoo_offload, "_ADVISED_READS", 0)  # the pool's path first
     assert table._planes is None  # warmed at the first read, after the load
+    files = {id(field.file) for t in table._tables for field in t.fields if field.map is not None}
+    assert len(files) == 2 and all(np.shares_memory(field.map, field.file) for t in table._tables for field in t.fields if field.map is not None)
     for ids, reference in zip(steps, expected):
         np.testing.assert_array_equal(_bits(table(ids)), _bits(reference))
     object.__setattr__(table, "_planes", threading.Thread(target = (gate := threading.Event()).wait))  # a warm-up still running
@@ -746,6 +752,16 @@ def test_offloaded_rows_are_read_uncached_once_then_from_the_row_cache(tmp_path,
     gate.set() or table._planes.join()
     many = mx.arange(11, 1000, 37)[None]  # misses in every shard, past the serial reads
     np.testing.assert_array_equal(_bits(table(many)), _bits(module(many)))
+    zoo_offload.STAGED_FILLS.fills = fills = []
+    try:
+        back = mx.concatenate([mx.array([401]), mx.arange(990, 12, -41)])[None]  # a verify block's rows: a hit, then misses out of shard order
+        staged = table(back)
+        fills.pop()()
+    finally:
+        zoo_offload.STAGED_FILLS.fills = None
+    np.testing.assert_array_equal(_bits(staged), _bits(module(back)))
+    staged_reads = reads.pop()
+    assert staged_reads and all(job[0] in zoo_offload._UNCACHED for job in staged_reads)  # codes read, planes gathered
     monkeypatch.setattr(zoo_offload, "_in_core", lambda mapped, row, row_bytes: row_bytes == table._tables[0].fields[0].row_bytes)  # planes evicted
     np.testing.assert_array_equal(_bits(table(mx.array([[143]]))), _bits(module(mx.array([[143]]))))
     fields = len(table._tables[0].fields)
@@ -773,8 +789,14 @@ def test_offloaded_rows_are_read_uncached_once_then_from_the_row_cache(tmp_path,
         zoo_offload._read_all(fd, memoryview(out)[:size], offset)
         assert bytes(out[:size]) == data[offset:offset + size]
     assert starts == [(8192, 4096), (0, 12288)]
+    mapped = store.map(str(path))
+    assert bytes(mapped[100:140]) == data[100:140] and store.map(str(path)) is mapped
     store.close()
     assert fd not in zoo_offload._UNCACHED
+    (tmp_path / "next.bin").write_bytes(data[::-1])
+    os.replace(tmp_path / "next.bin", path)  # replaced after the close: a reopened store maps the new file
+    assert bytes(store.map(str(path))[:40]) == data[::-1][:40]
+    store.close()
 
 
 def test_prefetched_rows_are_looked_up_from_the_row_cache(tmp_path, monkeypatch):

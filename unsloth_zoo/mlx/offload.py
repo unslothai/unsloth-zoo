@@ -259,7 +259,15 @@ class CheckpointTensors:
                 if name != "__metadata__":
                     self.specs[name] = (path, spec["dtype"], tuple(spec["shape"]), 8 + size + spec["data_offsets"][0])
         self._fds = {}
-        self._lock = threading.Lock()
+        self._maps = {}
+        self._lock = threading.RLock()
+
+    def map(self, path):
+        """The bytes of file ``path``, mapped once for every tensor read from it."""
+        with self._lock:
+            if path not in self._maps:
+                self._maps[path] = np.frombuffer(mmap.mmap(self.fd(path), 0, access = mmap.ACCESS_READ), dtype = np.uint8)
+            return self._maps[path]
 
     def fd(self, path, uncached = False):
         with self._lock:
@@ -278,7 +286,7 @@ class CheckpointTensors:
 
     def close(self):
         with self._lock:
-            fds, self._fds = list(self._fds.values()), {}
+            fds, self._fds, self._maps = list(self._fds.values()), {}, {}
         _UNCACHED.difference_update(fds)
         for fd in fds:
             os.close(fd)
@@ -324,7 +332,7 @@ def _knob(name, value):
 class _Field:
     """One checkpoint tensor read by its leading index (a table row or an expert), or one tensor per expert for experts the checkpoint stores apart."""
 
-    __slots__ = ("name", "fd", "offset", "row_bytes", "transport", "dtype", "shape", "cast", "map", "apart")
+    __slots__ = ("name", "fd", "offset", "row_bytes", "transport", "dtype", "shape", "cast", "map", "file", "apart")
 
     def __init__(self, store, name, tensor, cast, mapped = False):
         tensors = tensor if isinstance(tensor, list) else [tensor]
@@ -333,10 +341,11 @@ class _Field:
         self.name, self.fd, self.offset, self.cast = name, store.fd(path), offset, cast
         self.shape = tuple(shape[1:]) if tensor is tensors[0] else tuple(shape)
         self.row_bytes = int(np.prod(self.shape)) * np.dtype(self.transport).itemsize
-        self.map = None
+        self.map = self.file = None
         if mapped:
-            # A plain view: np.memmap's subclass hooks make each fancy-indexed gather cost a third more.
-            self.map = np.memmap(path, dtype = np.uint8, mode = "r", offset = offset, shape = (shape[0], self.row_bytes)).view(np.ndarray)
+            # A plain view of the file's one mapping: np.memmap's subclass hooks make each fancy-indexed gather cost a third more.
+            self.file = store.map(path)
+            self.map = self.file[offset:offset + shape[0] * self.row_bytes].reshape(shape[0], self.row_bytes)
         self.apart = None
         if tensor is not tensors[0]:
             self.apart = [(store.fd(store.specs[t][0]), store.specs[t][3]) for t in tensors]
@@ -462,6 +471,20 @@ class _RowCache:
         self.lock = threading.Lock()
 
 
+def _plane_files(tables):
+    """Per field past the first: ``(a file's bytes, each table's offset of that field there or -1)`` per file holding it."""
+    planes = []
+    for position in range(1, len(tables[0].fields)):
+        files = {}
+        for index, table in enumerate(tables):
+            field = table.fields[position]
+            if id(field.file) not in files:
+                files[id(field.file)] = (field.file, np.full(len(tables), -1, dtype = np.int64))
+            files[id(field.file)][1][index] = field.offset
+        planes.append(list(files.values()))
+    return planes
+
+
 class DiskEmbedding(nn.Module):
     """Stand-in for nn.Embedding, nn.QuantizedEmbedding or sharded; same dequantize, bit-exact."""
 
@@ -485,6 +508,7 @@ class DiskEmbedding(nn.Module):
                     table.fields[0].fd = fd
         object.__setattr__(self, "_cache", cache)
         object.__setattr__(self, "_planes", None)
+        object.__setattr__(self, "_plane_files", None if cache is None else _plane_files(tables))
         self.dims = dims
         self.normalize_zero = normalize_zero
 
@@ -607,10 +631,13 @@ class DiskEmbedding(nn.Module):
                 jobs.append((field.fd, field.offset + row * field.row_bytes, memoryview(view[position])))
 
         def gather():
-            for index in np.unique(shards).tolist():
-                chosen = shards == index
-                for field, view in zip(self._tables[index].fields[1:], views[1:]):
-                    view[miss[chosen]] = field.map[rows[chosen]]
+            # One gather a file, not one a table: a verify block's rows fall in most of a sharded table's tables.
+            for view, files in zip(views[1:], self._plane_files):
+                span = np.arange(view.shape[1])
+                for flat, offsets in files:
+                    starts = offsets[shards]
+                    at = np.flatnonzero(starts >= 0)
+                    view[miss[at]] = flat[(starts[at] + rows[at] * view.shape[1])[:, None] + span]
 
         read_ranges(jobs, gather if here else ())
         if miss.size:
