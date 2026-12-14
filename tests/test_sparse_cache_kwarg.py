@@ -92,6 +92,10 @@ def test_sparse_patches_install_and_decode_with_the_cache(family):
         pytest.skip(f"transformers without {family}, or older than 5.17")
     _patch_all()
     module_name, attn_name, indexer_name = ATTENTION[family]
+    # transformers 5.26+ GLM-5.3-Flash (compression layout): only the indexer is patched, the attention stays upstream.
+    glm5_modeling = "transformers.models.glm5_next.modeling_glm5_next"
+    if family == "glm5_next" and hasattr(importlib.import_module(glm5_modeling), "select_compression_indices"):
+        attn_name = indexer_name
     modeling = importlib.import_module(f"transformers.models.{module_name}.modeling_{module_name}")
     compressed = family in ("deepseek_v32", "glm_moe_dsa") and hasattr(modeling, "select_indexer_tokens")
     for name in (indexer_name,) if compressed else (attn_name, indexer_name):
