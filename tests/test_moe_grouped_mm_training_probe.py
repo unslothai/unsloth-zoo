@@ -174,7 +174,7 @@ def test_stand_in_forces_triton_for_every_kind(fresh):
     if moe_grouped_fp16.triton is None or mu._GROUPED_MM_TRITON_OP is None:
         pytest.skip("needs triton and the grouped_mm_triton op")
     fresh.setattr(mu, "is_rocm_torch", lambda torch_module: False)
-    for kind in ("lora", "many", "few", "dw", "dw_few"):
+    for kind in ("lora", "many", "mid", "few", "dw", "dw_few"):
         assert mu._triton_grouped_mm_policy(0, kind, None, None, None) == 0
         assert mu._triton_grouped_mm_policy(0, kind, None, None, None, True) == -1
         assert mu._triton_grouped_mm_policy(0, kind, "0", None, None, True) == 0
@@ -255,11 +255,16 @@ def test_probe_opt_out_restores_the_single_expert_check(fresh):
 
 
 def test_an_oom_in_the_probe_is_no_verdict(fresh):
+    oom = [True]
     def grouped_mm(x, w, offs = None):
-        if offs.numel() > 1:
+        if offs.numel() > 1 and oom[0]:
             raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 2.00 MiB")
         return _reference_grouped_mm(x, w, offs)
     fresh.setattr(torch, "_grouped_mm", grouped_mm, raising = False)
+    assert mu._check_torch_grouped_mm_supported() is False
+    assert mu._TORCH_GROUPED_MM_SUPPORTED is None
+    assert mu._GROUPED_MM_TRAINING_PROBE_FAILURE is None
+    oom[0] = False
     assert mu._check_torch_grouped_mm_supported() is True
     assert mu._GROUPED_MM_TRAINING_PROBE_FAILURE is None
 

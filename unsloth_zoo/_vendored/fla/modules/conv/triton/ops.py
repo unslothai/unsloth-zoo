@@ -5,6 +5,8 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+import os
+
 import torch
 import triton
 from einops import rearrange
@@ -102,6 +104,7 @@ def compute_dh0_triton(
     initial_state: torch.Tensor,
     activation: str | None,
     cu_seqlens: torch.Tensor | None,
+    dht: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
     Compute dh0 (gradient w.r.t. initial_state) using a separate Triton kernel.
@@ -111,25 +114,25 @@ def compute_dh0_triton(
     N = initial_state.shape[0]
     T = dy.shape[1]
 
-    # Initialize dh0
     dh0 = torch.zeros_like(initial_state)
 
     BD = 32
-    grid = (triton.cdiv(D, BD), N)
+    grid = (triton.cdiv(D, BD) * N,)
 
     y_to_pass = y if activation in ('swish', 'silu') else None
-    # dy is [B, T, D], stride_n = T*D, stride_t = D
-    stride_dy_n = dy.stride(0)
-    stride_dy_t = dy.stride(1)
+    # dy is [B, T, D] but may be a strided view; `y` is always contiguous
+    stride_dy_n, stride_dy_t, stride_dy_d = dy.stride()
 
     compute_dh0_kernel[grid](
         dy=dy,
         y=y_to_pass,
         weight=weight,
         dh0=dh0,
+        dht=dht,
         cu_seqlens=cu_seqlens,
         stride_dy_n=stride_dy_n,
         stride_dy_t=stride_dy_t,
+        stride_dy_d=stride_dy_d,
         T=T,
         D=D,
         W=W,
@@ -154,6 +157,7 @@ def causal_conv1d_bwd(
     chunk_indices: torch.LongTensor | None = None,
     BT: int = 64,
     layout_fallback: bool = False,
+    need_dw: bool = True,
 ):
     shape = x.shape
     if x.shape[-1] != weight.shape[0]:
@@ -184,7 +188,8 @@ def causal_conv1d_bwd(
             chunk_indices=chunk_indices,
         )
     dx = torch.empty_like(x)
-    dw = weight.new_empty(B*NT, *weight.shape, dtype=torch.float) if weight is not None else None
+    need_dw = need_dw and weight is not None
+    dw = weight.new_empty(B*NT, *weight.shape, dtype=torch.float) if need_dw else None
     db = bias.new_empty(B*NT, *bias.shape, dtype=torch.float) if bias is not None else None
     dr = dy if residual is not None else None
 
@@ -220,7 +225,7 @@ def causal_conv1d_bwd(
         stride_dy_d=stride_dy_d,
         ACTIVATION=activation,
     )
-    if weight is not None:
+    if need_dw:
         dw = dw.sum(0).to(weight)
     if bias is not None:
         db = db.sum(0).to(bias)
@@ -235,6 +240,7 @@ def causal_conv1d_bwd(
             initial_state=initial_state,
             activation=activation,
             cu_seqlens=cu_seqlens,
+            dht=dht,
         )
 
     return dx.view(shape), dw, db, dr, dh0
@@ -270,7 +276,7 @@ def causal_conv1d_update_states(
     BD = min(triton.next_power_of_2(D), 256)
     BW = triton.next_power_of_2(W)
 
-    grid = (triton.cdiv(D, BD), N)
+    grid = (triton.cdiv(D, BD) * N,)
 
     causal_conv1d_states_fwd_kernel[grid](
         x=x,
@@ -356,6 +362,20 @@ def causal_conv1d_update(
     return y.view(shape), cache
 
 
+_FROZEN_FILTER_BWD = os.environ.get("UNSLOTH_CONV1D_FROZEN_FILTER_BWD", "1") != "0"
+FROZEN_FILTER_BWD_CALLS = 0
+
+
+def _need_filter_grad(ctx):
+    global FROZEN_FILTER_BWD_CALLS
+    if not _FROZEN_FILTER_BWD or ctx.needs_input_grad[1]:
+        return True
+    # A global write inside autograd.Function.backward is an unsafe side effect to Dynamo (fullgraph refuses it).
+    if not torch.compiler.is_compiling():
+        FROZEN_FILTER_BWD_CALLS += 1
+    return False
+
+
 class CausalConv1dFunction(torch.autograd.Function):
 
     @staticmethod
@@ -416,5 +436,6 @@ class CausalConv1dFunction(torch.autograd.Function):
             cu_seqlens_cpu=ctx.cu_seqlens_cpu,
             chunk_indices=ctx.chunk_indices,
             layout_fallback=ctx.layout_fallback,
+            need_dw=_need_filter_grad(ctx),
         )
         return dx, dw, db, dr, dh0, None, None, None, None, None, None

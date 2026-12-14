@@ -846,3 +846,63 @@ def test_packed_segment_with_a_real_pad_id_replays_it(replay):
     out = rr._build_replay(packed, torch.arange(6).unsqueeze(0))
     assert out is not None and torch.equal(out[:5], torch.as_tensor(routed[:5]).long())
     assert rr.routing_replay_stats()["unmatched_tokens"] == 0
+
+
+@pytest.mark.parametrize("reentrant", [True, False])
+def test_replay_ids_stay_int16_until_a_layer_reads_them(replay, reentrant):
+    sequences = [([5, 6, 7], [30, 31, 32, 33])]
+    model = _model()
+    forced = _forced_rows(model, sequences, shift = 2)
+    ids = sequences[0][0] + sequences[0][1]
+    m = _model()
+    m.train()
+    m.gradient_checkpointing_enable(gradient_checkpointing_kwargs = {"use_reentrant": reentrant})
+    m.model.embed_tokens.weight.requires_grad_(True)
+    _install(m)
+    rr.record_routed_experts([_request(*sequences[0], forced[0].numpy())])
+    seen = []
+    handle = m.model.layers[1].mlp.gate.register_forward_hook(lambda mod, a, out: seen.append(out[2].detach().clone()))
+    logits = m(input_ids = torch.tensor([ids])).logits
+    assert rr._STATE.current.dtype == torch.int16
+    records = [entry[1] for record in rr._STATE.pending for entry in record.values()]
+    assert records and all(r.dtype == torch.int16 for r in records)
+    logits.float().pow(2).mean().backward()
+    handle.remove()
+    want = forced[0][:-1, 1].long()
+    for out in seen:
+        assert out.dtype == torch.int64
+        assert torch.equal(out[:-1].sort(-1).values, want.sort(-1).values)
+
+
+@pytest.mark.parametrize("weights", [None, "fp32", "bf16", "wrong_shape"])
+@pytest.mark.parametrize("same_natural", [True, False])
+def test_recompute_with_one_recorded_forward_skips_candidate_ranking(monkeypatch, weights, same_natural):
+    ids2 = torch.tensor([[1, 0], [2, 3], [5, 4]])
+    fp = rr._fingerprint(ids2 if same_natural else torch.tensor([[1, 0], [2, 3], [6, 4]]))
+    forced_ids = torch.tensor([[4, 5], [6, 7], [0, 1]], dtype = torch.int16)
+    valid = torch.tensor([[True], [False], [True]])
+    w = {
+        None: None, "fp32": torch.rand(3, 2), "bf16": torch.rand(3, 2).bfloat16(), "wrong_shape": torch.rand(3, 3),
+    }[weights]
+    record = (fp, forced_ids, valid, torch.randn(3, 2), torch.tensor([1234, 0]), w)
+    saved = rr._STATE.pending, rr._STATE.recomputed
+    stacks = []
+    real_stack = torch.stack
+    monkeypatch.setattr(torch, "stack", lambda *a, **k: stacks.append(1) or real_stack(*a, **k))
+    try:
+        rr._STATE.pending = [{0: record}]
+        out = rr._recomputed_routes(0, ids2, torch.randn(3, 2), torch.tensor([99, 0]))
+    finally:
+        rr._STATE.pending, rr._STATE.recomputed = saved
+    assert not stacks
+    forced, ok = out[0], out[1]
+    assert forced.dtype == torch.int16 and torch.equal(forced, forced_ids)
+    assert torch.equal(ok, valid & same_natural)
+    assert forced.data_ptr() != forced_ids.data_ptr()
+    if w is None:
+        assert len(out) == 2
+    else:
+        expected = w.float() if w.shape == forced.shape else torch.full((3, 2), float("nan"))
+        assert out[2].dtype == torch.float32
+        torch.testing.assert_close(out[2], expected, equal_nan = True, rtol = 0, atol = 0)
+        assert out[2].data_ptr() != w.data_ptr()

@@ -26,6 +26,8 @@ def _apple_silicon(monkeypatch):
     """Every test runs as on Apple Silicon, where the rollout upcast applies."""
     from unsloth_zoo.cpu import loader
     monkeypatch.setattr(loader, "_slow_bf16_upcast", lambda: True, raising = False)
+    # Apple Silicon has no FBGEMM, so the x86 fp16 decode packs (test_cpu_fp16_decode) never take the rollout there.
+    monkeypatch.setenv("UNSLOTH_CPU_FP16_DECODE", "0")
 
 
 def _tiny_bf16_llama(mode):
@@ -171,7 +173,7 @@ def test_lora_rollout_under_inference_mode_leaves_trainable_weights():
 
 
 def test_train_mode_generate_stays_bf16_off_apple_silicon(monkeypatch):
-    """x86 without native bf16 gained about 2% from the fp32 copy: not worth its RAM, so nothing changes there."""
+    """x86 without native bf16 for a narrow, short rollout (1 row, 6 tokens): the fp32 copy would not pay back."""
     from unsloth_zoo.cpu import loader
     monkeypatch.setattr(loader, "_slow_bf16_upcast", lambda: False, raising = False)
     model, _ = _tiny_bf16_llama("training")

@@ -23,6 +23,7 @@ import sys
 import textwrap
 
 import pytest
+from _stale_torchao import with_prelude
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -138,7 +139,8 @@ def _run(family, work, compiled):
     env.update(HF_HUB_OFFLINE = "1", OMP_NUM_THREADS = "4", REPO = REPO, PYTHONPATH = REPO,
                UNSLOTH_IS_PRESENT = "1", UNSLOTH_COMPILE_LOCATION = os.path.join(work, "ucc"),
                CUDA_VISIBLE_DEVICES = "")
-    proc = subprocess.run([sys.executable, "-c", textwrap.dedent(CODE), family, work, "1" if compiled else "0"],
+    code = with_prelude(textwrap.dedent(CODE))
+    proc = subprocess.run([sys.executable, "-c", code, family, work, "1" if compiled else "0"],
                           env = env, cwd = work, capture_output = True, text = True, timeout = 1800)
     assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-4000:]
     lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("{")]

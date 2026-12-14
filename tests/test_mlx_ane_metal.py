@@ -23,6 +23,7 @@ import gc
 import os
 import time
 import weakref
+from unittest.mock import patch
 
 import pytest
 
@@ -35,7 +36,7 @@ if mlx_is_simulated():
 
 import mlx.nn as nn  # noqa: E402
 
-from unsloth_zoo.mlx import ane  # noqa: E402
+from unsloth_zoo.mlx import ane, inference, matmul, nax, repack  # noqa: E402
 
 if not ane.available():
     pytest.skip("no Neural Engine runtime", allow_module_level = True)
@@ -268,8 +269,17 @@ def test_overlapping_scopes_keep_the_split_until_the_last_exit(prepared):
     assert type(prepared.layers[0]) is SwiGLU
 
 
-def test_only_swiglu_mlps_are_attached(monkeypatch):
-    model = _model(act = nn.gelu)
+@pytest.mark.parametrize("multirow", [False, True])
+def test_only_swiglu_mlps_are_attached(multirow):
+    class Scaled(SwiGLU):
+        def __call__(self, x):
+            y = super().__call__(x)
+            return y * 8 if x.shape[-2] > 1 else y
+
+    model = _model(act = nn.silu if multirow else nn.gelu)
+    if multirow:
+        for layer in model.layers:
+            layer.__class__ = Scaled
     assert ane.prepare_ane_prefill(model, tile = TILE, share = 0.5).layers == 0
     assert all(ane._STATE not in layer.__dict__ for layer in model.layers)
 
@@ -348,6 +358,9 @@ def test_calibration_runs_on_the_most_common_quantization_and_keys_on_every_proj
     model.layers[2].up_proj = _projection(5, inputs = HIDDEN, outputs = CHANNELS)
     model.layers[3].gate_proj = _projection(5, inputs = HIDDEN, outputs = CHANNELS)
     assert len(keys) == 2 and len({ane._machine_key(model.layers[i], TILE, r) for i in (0, 1, 2, 3) for r in "ab"}) == 8
+    key = ane._machine_key(model.layers[2], TILE, "stock")
+    model.layers[2].up_proj.set_dtype(mx.float16)
+    assert ane._machine_key(model.layers[2], TILE, "stock") != key
 
 
 @pytest.mark.parametrize("split_ms,share", [(9.6, 0.0), (6.0, 0.625)])
@@ -442,7 +455,7 @@ def test_the_split_runs_only_on_the_gpu_route_it_was_tuned_on(monkeypatch, caplo
     assert ane.prepare_ane_prefill(model, tile = TILE, share = 0.5).layers == 2   # outside any scope
     model.__dict__["_unsloth_ane_prepared"] = True
     ran, call = [], ane._Split.__call__
-    monkeypatch.setattr(ane._Split, "__call__", lambda self, x: (ran.append(self), call(self, x))[1])
+    monkeypatch.setattr(ane._Split, "__call__", lambda self, x, route=None: (ran.append(self), call(self, x, route))[1])
     def runs(scope):
         ran.clear()
         with scope:
@@ -551,3 +564,153 @@ def test_a_cached_program_keeps_its_directory_after_the_compiling_owner_closes()
     assert os.path.isdir(programs[1].directory), "the second owner's program lost its directory"
     ane.release_ane_prefill(second)
     assert not os.path.isdir(programs[1].directory)
+
+
+def _wide_model(packed = False):
+    mx.random.seed(0)
+    model = Model()
+    model.layers = [SwiGLU(hidden = 2 * HIDDEN), SwiGLU(hidden = 2 * HIDDEN)]
+    model.set_dtype(mx.bfloat16)
+    nn.quantize(model, group_size = 64, bits = 4)
+    for mlp in model.layers if packed else ():
+        for name in ("gate_proj", "up_proj", "down_proj"):
+            p = getattr(mlp, name)
+            setattr(mlp, name, repack.RepackedLinear(matmul.lane_pack(p.weight, p.scales, p.biases, 64), p.scales.dtype))
+    return model.eval()
+
+
+def test_repacked_projections_split_as_stock_and_stay_unpacked_while_prepared(monkeypatch):
+    monkeypatch.setattr(ane, "_DOWN_SLAB", 256)
+    bank_program = ane._bank_program
+
+    def build(*args):
+        with patch.object(matmul, "lane_unpack", side_effect=AssertionError("rebuilt stock during ANE bank preparation")):
+            return bank_program(*args)
+
+    monkeypatch.setattr(ane, "_bank_program", build)
+    x = (mx.random.normal((1, 2 * TILE + 5, 2 * HIDDEN), key = mx.random.key(1)) * 0.5).astype(mx.bfloat16)
+    outputs, models = [], (_wide_model(), _wide_model(packed = True))
+    for model in models:
+        assert ane.prepare_ane_prefill(model, tile = TILE, share = 0.5).layers == 2
+        model.__dict__["_unsloth_ane_prepared"] = True
+        with ane.ane_prefill_mlp(model):
+            outputs.append([mlp(x) for mlp in model.layers])
+    assert all(mx.array_equal(a, b).item() for a, b in zip(*outputs))
+    with patch.object(matmul, "lane_unpack", side_effect=AssertionError("borrowed stock weights")):
+        split = models[1].layers[1].__dict__[ane._STATE]
+        assert mx.array_equal(split(x[0, TILE:2 * TILE]), outputs[0][1][0, TILE:2 * TILE]).item()
+    gate = models[0].layers[0].gate_proj
+    assert ane.prepared_source(gate) and not ane.prepared_source(models[0].layers[0])
+    if nax.nax_available():   # a split holding stock sources keeps them stock
+        assert repack.RepackedLinear.from_stock(gate) is None
+    held = models[0].layers[0].__dict__[ane._STATE]   # a released split can outlive its release
+    for model in models:
+        ane.release_ane_prefill(model)
+    assert not ane.prepared_source(gate) and not held.bank.users
+    assert not nax.nax_available() or repack.RepackedLinear.from_stock(gate) is not None
+
+
+@pytest.mark.parametrize("group", [32, 64, 128])
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
+def test_repacked_ane_gpu_remainder_exact_suffix(group, bits):
+    for m, n, k in ((32, 32, 128), (32, 64, 384), (64, 512, 512), (192, 2080, 1152),
+                    (192, 2112, 1152), (288, 4160, 384)):
+        start, encoding = 128, mx.float16
+        logical = mx.float32 if n == 4160 else encoding
+        x = mx.random.normal((m, k), key=mx.random.key(12)).astype(logical)
+        stock = mx.quantize(mx.random.normal((n, k + start), key=mx.random.key(13)).astype(encoding),
+                            group_size=group, bits=bits)
+        w, scales, biases = stock
+        tile = matmul.lane_pack(*stock, group, bits=bits)
+        source = repack.WeightSource((tile,), group, bits, "affine", encoding, encoding)
+        remainder = ane._PackedRemainder(source, None, start)
+        storage = mx.uint32 if logical == mx.float32 else mx.uint16
+        with mx.config.scoped_update(MLX_ENABLE_TF32=1):
+            expected = mx.quantized_matmul(x, w[:, start * bits // 32:], scales[:, start // group:].astype(logical),
+                                           biases[:, start // group:].astype(logical), transpose=True, group_size=group, bits=bits)
+            assert mx.array_equal(remainder(x, tile).view(storage), expected.view(storage)).item()
+        if n == 2112:
+            shifted = mx.concatenate([mx.zeros((1,), x.dtype), x.flatten()])[1:].reshape(x.shape)
+            assert mx.array_equal(remainder(shifted, tile).view(mx.uint16), expected.view(mx.uint16)).item()
+            rows, columns = slice(33, 97), slice(65, 265)
+            dense = mx.dequantize(*stock, group_size=group, bits=bits)[rows, columns].astype(mx.float32)
+            assert mx.array_equal(ane._dequantized((None, source), rows, columns), dense).item()
+    if nax.nax_available():
+        for dtype in (mx.float16, mx.bfloat16):
+            n, k, start = 1024, 1024, 256
+            x = mx.random.normal((41, k), key=mx.random.key(17)).astype(dtype)
+            stock = mx.quantize(mx.random.normal((n, k + start), key=mx.random.key(18)).astype(dtype),
+                                group_size=group, bits=bits)
+            w, scales, biases = stock
+            expected = nax.int8_qmm(x, w[:, start * bits // 32:], scales[:, start // group:], biases[:, start // group:], bits)
+            tile = repack._tile_view(matmul.lane_pack(*stock, group, bits=bits), dtype, dtype, group, bits)
+            remainder = ane._PackedRemainder(repack.WeightSource((tile,), group, bits, "affine", dtype, dtype), None, start)
+            assert mx.array_equal(remainder(x, tile, int8=True).view(mx.uint16), expected.view(mx.uint16)).item()
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_ane_repacked_int8_remainder_retries_on_unsafe_input(dtype, monkeypatch):
+    if not nax.nax_available():
+        pytest.skip("requires NAX")
+    k, channels, tile = 1024, 2048, 64
+    gpu_rows, groups = (mx.arange(channels) >= k)[:, None], mx.arange(k // 64)
+    gate = (mx.zeros((channels, k // 8), mx.uint32), mx.ones((channels, k // 64), dtype),
+            (gpu_rows & ((groups == groups[-1]) | (dtype == mx.float16))).astype(dtype))
+    up = (mx.zeros_like(gate[0]).at[:, 0].add(1), mx.full_like(gate[1], 1 / 64), mx.zeros_like(gate[2]))
+    down = (mx.zeros((k, channels // 8), mx.uint32).at[:, k // 8].add(1), mx.ones((k, channels // 64), dtype),
+            mx.zeros((k, channels // 64), dtype))
+    mlp = nn.Module()
+    monkeypatch.setattr(inference, "_NAX_INT8_QMM_VERIFIED", {})
+    for name, weight in zip(("gate_proj", "up_proj", "down_proj"), (gate, up, down)):
+        setattr(mlp, name, repack.RepackedLinear(matmul.lane_pack(*weight, 64), dtype))
+    repack.prepare_repacked_int8(mlp.gate_proj, gate)
+    for projection in (mlp.up_proj, mlp.down_proj):
+        vars(projection)["_unsloth_repacked_int8_ready"] = None
+    split = ane._Split(mlp, k, tile, ane._Surfaces(k, tile))
+    band = (mx.where(mx.arange(k) % 64 == 0, 64, 63.9375) if dtype == mx.float16 else
+            mx.where(mx.arange(k) == 0, 64, mx.where(mx.arange(k) >= k - 64, 2.0 ** -121, 0)))
+    x = mx.broadcast_to(band.astype(dtype), (tile, k))
+    try:
+        expected = split(x, "stock/stock/stock")
+        assert expected[-1, -1].item() == (65472 if dtype == mx.float16 else 2.0 ** -116)
+        with inference.nax_quantized_linear(mlp, int8_prefill=True):
+            route = ane._route(mlp, tile)
+            assert route == "int8/stock/stock"
+            with patch.object(nax, "_int8_qmm", wraps=nax._int8_qmm) as launch:
+                assert mx.array_equal(split(x, route), expected).item()
+                assert launch.call_count == 1
+                inference._NAX_INT8_QMM_VERIFIED[("dense", k, k, 64, 4, dtype)] = False
+                assert mx.array_equal(split(x / 4, route), split(x / 4, "stock/stock/stock")).item()
+                assert launch.call_count == 1
+    finally:
+        split.close()
+
+
+def test_repacked_ane_cold_stock_split_budget_ignores_unsloth_nax_switch(monkeypatch):
+    if not nax.nax_available() or mx.__version__ != "0.32.5":
+        pytest.skip("requires stock NAX split-K")
+    monkeypatch.setenv("UNSLOTH_MLX_NAX", "0")
+    monkeypatch.setattr(repack, "_SPLIT_BUDGET", [])
+    dtype, k = mx.bfloat16, 4096
+    x = mx.random.normal((64, k), key=mx.random.key(12)).astype(dtype)
+    stock = mx.quantize(mx.random.normal((k, k), key=mx.random.key(13)).astype(dtype), group_size=64, bits=4)
+    tile = matmul.lane_pack(*stock, 64)
+    remainder = ane._PackedRemainder(repack.WeightSource((tile,), 64, 4, "affine", dtype, dtype), None, None)
+    expected = mx.quantized_matmul(x, *stock, transpose=True, group_size=64, bits=4)
+    assert mx.array_equal(remainder(x, tile).view(mx.uint16), expected.view(mx.uint16)).item()
+
+
+def test_a_source_replaced_while_a_bank_is_built_attaches_none_of_it(monkeypatch):
+    model, built = _wide_model(), []
+    init = ane._Split.__init__
+
+    def replace_second(split, mlp, *args, **kwargs):
+        init(split, mlp, *args, **kwargs)
+        built.append(split)
+        if len(built) == 1:   # after the bank captured both layers' sources
+            model.layers[1].down_proj.scales = model.layers[1].down_proj.scales * 1
+    monkeypatch.setattr(ane._Split, "__init__", replace_second)
+    status = ane.prepare_ane_prefill(model, tile = TILE, share = 0.5)
+    assert status.layers == 0 and len(built) == 2
+    assert all(ane._STATE not in vars(mlp) for mlp in model.layers)
+    assert not built[0].bank.users and not built[0].program._finalizer.alive

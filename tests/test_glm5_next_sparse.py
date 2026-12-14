@@ -71,6 +71,49 @@ def _patched():
     return g
 
 
+def _compressed():
+    """transformers 5.26+ layout: compressed indexer keys, cumulative-count masks, no flex path."""
+    from unsloth_zoo.temporary_patches import glm5_next_sparse_flex as g
+    return g._MODELING.get("layout") == "compressed"
+
+
+def _imask(mask):
+    """The indexer's mask: the boolean padding mask, or on 5.26+ its cumulative valid-token counts (no cache)."""
+    if not _compressed():
+        return mask
+    return torch.nn.functional.pad(mask.long().cumsum(-1), (1, 0))
+
+
+def _flex_layout():
+    if _compressed():
+        pytest.skip("5.26+ compression layout: groups are valid-token ranks, the pooled flex BlockMask is not offered")
+
+
+def test_patch_installs_on_supported_transformers():
+    """Guard: from 5.21 a silent decline (source drift) must fail here, not skip the suite."""
+    from unsloth_zoo.temporary_patches import glm5_next_sparse_flex as g
+    g.patch_glm5_next_sparse()
+    release = Version(transformers.__version__).release[:2]
+    if release < (5, 21):
+        pytest.skip("glm5_next layout before 5.21 is not patched")
+    assert "indexer" in g._REFERENCE, f"GLM-5.3-Flash sparse patch did not install on transformers {transformers.__version__}"
+    m = _m()
+    assert getattr(m.Glm5NextTextIndexer.forward, "_unsloth_sparse_flex", False)
+    assert g._MODELING["layout"] == ("compressed" if release >= (5, 26) else "pooled")
+    assert getattr(m.Glm5NextTextAttention.forward, "_unsloth_sparse_flex", False) == (release < (5, 26))
+
+
+def test_attention_needles_accept_both_expand_kv_spellings():
+    """Released (expand_kv(k_pass, k_rot)) and newer (query_length passthrough) spellings both match."""
+    from unsloth_zoo.temporary_patches import glm5_next_sparse_flex as g
+    others = "\n".join(n for n in g._ATTN_NEEDLES if not isinstance(n, tuple))
+    old = others + "\nkey_states, value_states = self.expand_kv(k_pass, k_rot)"
+    new = others + "\nkey_states, value_states = self.expand_kv(k_pass, k_rot, query_length=seq_length, **kwargs)"
+    assert g._needles_match(old, g._ATTN_NEEDLES) and g._needles_match(new, g._ATTN_NEEDLES)
+    assert not g._needles_match(others, g._ATTN_NEEDLES)
+    assert g._EXPAND_KV_WITH_QUERY_LENGTH in new and g._EXPAND_KV_WITH_QUERY_LENGTH not in old
+
+
 def test_unsupported_layout_keeps_upstream():
     from unsloth_zoo.temporary_patches import glm5_next_sparse_flex as g
     g.patch_glm5_next_sparse()
@@ -90,7 +133,8 @@ def _m():
 def _upstream():
     g, m = _patched(), _m()
     attn, idx = m.Glm5NextTextAttention.forward, m.Glm5NextTextIndexer.forward
-    m.Glm5NextTextAttention.forward, m.Glm5NextTextIndexer.forward = g._REFERENCE["attention"], g._REFERENCE["indexer"]
+    m.Glm5NextTextAttention.forward = g._REFERENCE.get("attention", attn)
+    m.Glm5NextTextIndexer.forward = g._REFERENCE["indexer"]
     try:
         yield
     finally:
@@ -153,7 +197,8 @@ def _inputs(config, batch, seq, seed = 1):
 def test_patch_installs_and_is_idempotent():
     g, m = _patched(), _m()
     attn, idx = m.Glm5NextTextAttention.forward, m.Glm5NextTextIndexer.forward
-    assert getattr(attn, "_unsloth_sparse_flex", False) and getattr(idx, "_unsloth_sparse_flex", False)
+    assert getattr(idx, "_unsloth_sparse_flex", False)
+    assert getattr(attn, "_unsloth_sparse_flex", False) != _compressed()
     g.patch_glm5_next_sparse()
     assert m.Glm5NextTextAttention.forward is attn and m.Glm5NextTextIndexer.forward is idx
     assert g._is_transformers_function(g._REFERENCE["indexer"])
@@ -167,7 +212,7 @@ def test_indexer_selects_upstream_sets(monkeypatch, seq, layout, tail):
     config = _text_config(index_kpool_always_select_tail = tail)
     idx = _indexer(config)
     hidden, q_resid = _inputs(config, 2, seq)
-    mask = _mask(2, seq, layout)
+    mask = _imask(_mask(2, seq, layout))
     ref = g._REFERENCE["indexer"](idx, hidden, q_resid, mask, None)
     monkeypatch.setenv("UNSLOTH_SPARSE_INDEXER_Q_CHUNK", "16")
     ours = idx(hidden_states = hidden, q_resid = q_resid, attention_mask = mask, past_key_values = None)
@@ -176,6 +221,8 @@ def test_indexer_selects_upstream_sets(monkeypatch, seq, layout, tail):
     within = seq // KPOOL <= TOPK // KPOOL
     assert _stat("skip_full") == (1 if within else 0)
     assert _stat("indexer_chunked") == (0 if within else 1)
+    if _compressed() and layout == "hole":
+        return  # 5.26+ groups are valid-token ranks: a group across the hole is not physically contiguous
     pools = ours[..., :TOPK].view(2, seq, -1, KPOOL).long()
     first = pools[..., :1]
     whole = (pools == first + torch.arange(KPOOL)) | ((pools < 0) & (first < 0))
@@ -189,7 +236,7 @@ def test_indexer_other_pool_sizes(monkeypatch, kpool, topk):
     idx = _indexer(config)
     for seq, layout in ((20, "none"), (100, "left"), (100, "hole")):
         hidden, q_resid = _inputs(config, 2, seq)
-        mask = _mask(2, seq, layout)
+        mask = _imask(_mask(2, seq, layout))
         ref = g._REFERENCE["indexer"](idx, hidden, q_resid, mask, None)
         monkeypatch.setenv("UNSLOTH_SPARSE_INDEXER_Q_CHUNK", "16")
         ours = idx(hidden_states = hidden, q_resid = q_resid, attention_mask = mask, past_key_values = None)
@@ -204,7 +251,7 @@ def test_kill_switches_restore_upstream(monkeypatch, env):
     idx = _indexer(config)
     seq = 40 if env.endswith("SKIP_FULL") else 300
     hidden, q_resid = _inputs(config, 2, seq)
-    mask = _mask(2, seq, "left")
+    mask = _imask(_mask(2, seq, "left"))
     calls = []
     original = g._REFERENCE["indexer"]
     monkeypatch.setitem(g._REFERENCE, "indexer", lambda *a: calls.append(1) or original(*a))
@@ -230,7 +277,11 @@ def test_cached_prefill_then_decode_across_the_budget():
         cache.update(torch.zeros(2, 1, 0, 32), torch.zeros(2, 1, 0, 0), 0)
     steps = [(0, 60)] + [(i, i + 1) for i in range(60, total)]
     for start, end in steps:
-        args = (hidden[:, start:end], q_resid[:, start:end], mask[:, start:end] if end - start > 1 else torch.ones(2, 1, dtype = torch.bool))
+        if _compressed():  # counts over the whole history, as create_compression_mask builds them
+            step_mask = _imask(mask[:, :end])
+        else:
+            step_mask = mask[:, start:end] if end - start > 1 else torch.ones(2, 1, dtype = torch.bool)
+        args = (hidden[:, start:end], q_resid[:, start:end], step_mask)
         for cache in caches:
             cache.update(torch.zeros(2, 1, end - start, 32), torch.zeros(2, 1, end - start, 0), 0)
         ref = g._REFERENCE["indexer"](idx, *args, caches[0])
@@ -267,6 +318,7 @@ def _dense_from_block_mask(block_mask, batch, q_len, kv_len):
 @pytest.mark.parametrize("tail", [True, False])
 def test_block_mask_keeps_exactly_the_selection(seq, layout, tail):
     g = _patched()
+    _flex_layout()
     config = _text_config(index_kpool_always_select_tail = tail)
     idx = _indexer(config)
     hidden, q_resid = _inputs(config, 2, seq)
@@ -340,7 +392,8 @@ def test_tiny_model_logits_and_grads_match_upstream(monkeypatch, seq, attn):
         assert _stat("skip_full") == 2 and _stat("flex") == 0
     else:
         # 2 full-indexer layers chunk; 3 attention layers run flex; the shared one reuses the BlockMask.
-        assert _stat("indexer_chunked") == 2 and _stat("flex") == 3 and _stat("flex_reused") == 1
+        flex = 0 if _compressed() else 1
+        assert _stat("indexer_chunked") == 2 and _stat("flex") == 3 * flex and _stat("flex_reused") == flex
 
 
 def test_flex_kill_switch_and_cpu_gate(monkeypatch):
@@ -387,7 +440,7 @@ def test_flex_is_off_by_default(monkeypatch, opt_in):
     gates.reset_sparse_attn_stats()
     with torch.no_grad():
         model(input_ids = ids, attention_mask = mask)
-    assert _stat("flex") == 3 and len(calls) == 3
+    assert _stat("flex") == len(calls) == (0 if _compressed() else 3)
 
 
 def test_flex_failure_does_not_keep_its_tensors_alive(monkeypatch):
@@ -395,6 +448,7 @@ def test_flex_failure_does_not_keep_its_tensors_alive(monkeypatch):
     import gc
     import weakref
     _patched()
+    _flex_layout()
     model = _model()
     ids = torch.randint(0, 256, (1, 300))
     mask = torch.ones(1, 300, dtype = torch.bool)
@@ -445,7 +499,7 @@ def test_cpu_flex_forward_matches_upstream(monkeypatch, compiled):
         monkeypatch.setattr("unsloth_zoo.flex_attention.utils.flex_attention", fn)
         gates.reset_sparse_attn_stats()
         out = model(input_ids = ids, attention_mask = mask).last_hidden_state
-    assert _stat("flex") == 3
+    assert _stat("flex") == (0 if _compressed() else 3)
     torch.testing.assert_close(out, ref, atol = 2e-5, rtol = 1e-4)
 
 
@@ -489,7 +543,7 @@ def test_flex_matches_upstream_on_an_empty_real_selection(monkeypatch, attn):
         monkeypatch.setattr("unsloth_zoo.flex_attention.utils.flex_attention", flex_attention)
         gates.reset_sparse_attn_stats()
         out = model(input_ids = ids, attention_mask = mask).last_hidden_state
-    assert _stat("flex") == (3 if attn == "sdpa" else 0)
+    assert _stat("flex") == (3 if attn == "sdpa" and not _compressed() else 0)
     torch.testing.assert_close(out[mask], ref[mask], atol = 2e-5, rtol = 1e-4)
 
 
@@ -529,7 +583,9 @@ def test_flex_grads_match_upstream_on_an_empty_real_selection(monkeypatch, attn)
         except AssertionError as error:
             mismatched.append(f"{name}: {error}")
     assert not mismatched, "\n\n".join(mismatched)
-    if attn == "sdpa":
+    if _compressed():
+        assert _stat("flex") == 0 and _stat("flex_dense_empty") == 0
+    elif attn == "sdpa":
         assert _stat("flex") == 3
     else:
         assert _stat("flex") == 0 and _stat("flex_dense_empty") == 3
@@ -620,13 +676,67 @@ def test_unchunked_upstream_when_scores_fit_free_memory(monkeypatch):
 
     seq = 300
     hidden, q_resid = _inputs(config, 2, seq)
-    mask = _mask(2, seq, "left")
+    mask = _imask(_mask(2, seq, "left"))
     calls = []
     original = g._REFERENCE["indexer"]
     monkeypatch.setitem(g._REFERENCE, "indexer", lambda *a: calls.append(1) or original(*a))
-    monkeypatch.setattr(g, "_unchunked_fits", lambda *a: True)
+    monkeypatch.setattr(g, "_unchunked_fits", lambda *a, **k: True)
     idx(hidden_states = hidden, q_resid = q_resid, attention_mask = mask, past_key_values = None)
     assert calls == [1]
     monkeypatch.setenv("UNSLOTH_SPARSE_ATTN_FLEX_GLM5_NEXT", "1")
     idx(hidden_states = hidden, q_resid = q_resid, attention_mask = mask, past_key_values = None)
-    assert calls == [1]
+    assert calls == ([1, 1] if _compressed() else [1])  # no flex on 5.26+, so nothing needs our layout
+
+
+@pytest.mark.parametrize("lengths", [(70, 150, 80), (30, 20), (16, 1, 47)])
+@pytest.mark.parametrize("tail", [True, False])
+def test_compressed_indexer_packed_sequences_match_upstream(monkeypatch, lengths, tail):
+    """5.26+ packed (varlen) counts: sequence seams start new groups; same selected sets as upstream."""
+    g = _patched()
+    if not _compressed():
+        pytest.skip("packed counts masks are the 5.26+ compression layout")
+    from transformers.masking_utils import _create_varlen_compression_mask
+    config = _text_config(index_kpool_always_select_tail = tail)
+    idx = _indexer(config)
+    seq = sum(lengths)
+    hidden, q_resid = _inputs(config, 1, seq)
+    cu = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], dtype = torch.int32)
+    counts = _create_varlen_compression_mask(hidden, cu, KPOOL)
+    ref = g._REFERENCE["indexer"](idx, hidden, q_resid, counts, None)
+    monkeypatch.setenv("UNSLOTH_SPARSE_INDEXER_Q_CHUNK", "16")
+    ours = idx(hidden_states = hidden, q_resid = q_resid, attention_mask = counts, past_key_values = None)
+    assert ours.dtype == torch.int32 and ours.shape == ref.shape
+    assert torch.equal(_selected(ours, seq), _selected(ref, seq))
+    within = (counts.shape[-1] - 1) // KPOOL <= TOPK // KPOOL
+    assert _stat("skip_full" if within else "indexer_chunked") == 1
+
+
+def test_indexer_chunks_do_not_copy_pooled_keys_per_row(monkeypatch):
+    # matmul(q [B, c, H, D], keys [B, 1, D, P]) copies the keys per query row when B > 1: D/H times the scores.
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from torch.utils._pytree import tree_leaves
+
+    class Largest(TorchDispatchMode):
+        numel = 0
+
+        def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+            out = func(*args, **(kwargs or {}))
+            for t in tree_leaves(out):
+                if isinstance(t, torch.Tensor):
+                    self.numel = max(self.numel, t.numel())
+            return out
+
+    g = _patched()
+    B, seq, chunk = 2, 1024, 16
+    config = _text_config(index_n_heads = 1, index_head_dim = 64, index_kpool = 1, index_topk = 32)
+    idx = _indexer(config)
+    hidden, q_resid = _inputs(config, B, seq)
+    mask = _imask(_mask(B, seq, "none"))
+    ref = g._REFERENCE["indexer"](idx, hidden, q_resid, mask, None)
+    monkeypatch.setenv("UNSLOTH_SPARSE_INDEXER_Q_CHUNK", str(chunk))
+    with Largest() as mode:
+        ours = idx(hidden_states = hidden, q_resid = q_resid, attention_mask = mask, past_key_values = None)
+    assert torch.equal(_selected(ours, seq), _selected(ref, seq))
+    # Copy would be B*c*D*P = 64x the [B, c, 1, P] score chunk; the largest legitimate tensors are the packed
+    # [B, T, keys | gate | valid] states and the [B, c, T] visibility masks.
+    assert mode.numel <= max(4 * B * chunk * seq, B * seq * (2 * 64 + 1)), (mode.numel, B * chunk * seq)

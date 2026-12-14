@@ -50,9 +50,12 @@ class EmptyLogits:
 
 @pytest.fixture(autouse = True)
 def _pin_the_accelerate_device(monkeypatch):
-    """PartialState is process-global: earlier cuda makes the scalar meet CPU tensors; pin CPU."""
+    """PartialState is process-global: earlier cuda makes the scalar meet CPU tensors; pin CPU.
+    A private shared dict, not a "device" key in the real one: a PartialState() built while "device"
+    alone is set counts as initialized and adds keys (accelerate 1.16: fork_launched), and a real
+    dict left non-empty makes every later Accelerator() fail with no `distributed_type`."""
     state = pytest.importorskip("accelerate.state")
-    monkeypatch.setitem(state.PartialState._shared_state, "device", torch.device("cpu"))
+    monkeypatch.setattr(state.PartialState, "_shared_state", {"device": torch.device("cpu")})
 
 
 @pytest.fixture(scope="module")

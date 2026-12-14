@@ -45,6 +45,7 @@ import sys
 from typing import Tuple
 
 import torch
+from unsloth_zoo.rocm_build import is_rocm_torch
 import triton
 import triton.language as tl
 
@@ -422,7 +423,7 @@ def sparse_mqa_supported(q, kv):
     of two in [16, 512]."""
     if q.dim() != 4 or kv.dim() != 3 or kv.shape[0] != q.shape[0] or kv.shape[-1] != q.shape[-1]:
         return False
-    if not (q.is_cuda and kv.is_cuda and q.device == kv.device and torch.version.hip is None):
+    if not (q.is_cuda and kv.is_cuda and q.device == kv.device and not is_rocm_torch(torch)):
         return False
     if q.dtype not in (torch.float16, torch.bfloat16) or kv.dtype != q.dtype:
         return False
@@ -477,7 +478,20 @@ def _bwd_op(q: torch.Tensor, kv: torch.Tensor, idx: torch.Tensor, grad_out: torc
     return _index_bwd(q, kv, idx, grad_out, lse, delta, scale)
 
 
+_NONDETERMINISTIC_BWD = ("Unsloth sparse MQA attention: the index kernel's backward accumulates the key / value "
+                         "gradient with atomic adds, so it has no deterministic implementation.")
+
+
+def _check_deterministic():
+    if torch.are_deterministic_algorithms_enabled():
+        if not torch.is_deterministic_algorithms_warn_only_enabled():
+            raise RuntimeError(_NONDETERMINISTIC_BWD)
+        import warnings
+        warnings.warn(_NONDETERMINISTIC_BWD, stacklevel = 3)
+
+
 def _index_bwd(q, kv, idx, grad_out, lse, delta, scale):
+    _check_deterministic()
     b, s, h, d = q.shape
     group = b // idx.shape[0] if idx.shape[0] else 1
     q = q.contiguous()   # dq is written with q's row offsets

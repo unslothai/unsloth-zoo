@@ -73,3 +73,24 @@ def test_cuda_fast_math_stays_off(request):
 
 def test_compile_options_drop_deprecated_group_fusion():
     assert "group_fusion" not in get_torch_compile_options(group_fusion = True)
+
+
+def test_import_time_triton_env_defaults_use_setdefault():
+    # R: compile env vars use setdefault so a user's value wins. Only the explicit logging / debug branches of
+    # unsloth_zoo/__init__.py may assign Triton variables outright.
+    import ast
+    import pathlib
+
+    import unsloth_zoo
+
+    tree = ast.parse(pathlib.Path(unsloth_zoo.__file__).read_text(encoding = "utf-8"))
+    forced = [
+        node.lineno
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        for target in node.targets
+        if isinstance(target, ast.Subscript)
+        and isinstance(target.slice, ast.Constant)
+        and str(target.slice.value).startswith(("TRITON_", "TORCHINDUCTOR_"))
+    ]
+    assert forced == [], f"module-level os.environ[...] = ... at lines {forced}: use os.environ.setdefault"

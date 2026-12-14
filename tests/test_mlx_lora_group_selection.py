@@ -222,6 +222,33 @@ def test_a_group_flag_selecting_nothing_raises_and_changes_nothing(
     assert _adapters(model, "vision_tower") == []
 
 
+@pytest.mark.parametrize("name,value", [
+    ("layers_to_transform", [1]), ("layers_to_transform", 0), ("layers_pattern", "layers"),
+    ("exclude_modules", ["q_proj"]), ("rank_pattern", {"q_proj": 2}), ("alpha_pattern", {"q_proj": 8}),
+    ("trainable_token_indices", [1, 2]), ("lora_bias", True),
+])
+def test_a_peft_option_mlx_cannot_apply_raises_and_changes_nothing(name, value):
+    model = _text_model()
+    with pytest.raises(NotImplementedError, match=name):
+        _peft(model, **{name: value})
+    assert _adapters(model) == []
+
+
+def test_layer_selection_hint_only_for_layer_options():
+    with pytest.raises(NotImplementedError, match="finetune_last_n_layers"):
+        _peft(_text_model(), layers_to_transform=[1])
+    with pytest.raises(NotImplementedError) as err:
+        _peft(_text_model(), lora_bias=True)
+    assert "finetune_last_n_layers" not in str(err.value)
+
+
+def test_unset_peft_options_are_accepted():
+    model = _text_model()
+    _peft(model, layers_to_transform=None, layers_pattern=None, exclude_modules=None, rank_pattern={},
+          alpha_pattern={}, trainable_token_indices=None, lora_bias=False, use_qalora=False)
+    assert len(_adapters(model)) == 8
+
+
 def _text_only_vlm():
     model = _vlm(tower=_tower(merger=_GLM_MERGER))
     model._unsloth_text_only_vlm = True
@@ -349,6 +376,26 @@ def test_a_linear_whose_owner_reads_its_weight_stays_unadapted(targets):
                                         "compressor": Compressor}}] * 2)
     _peft(model, target_modules=targets)
     assert _adapters(model, "model.layers.1") == ["self_attn.wgate", "self_attn.wkv"]
+
+
+def test_a_linear_whose_weight_an_ancestor_reads_stays_unadapted_and_only_that_one():
+    import mlx.nn as nn
+
+    class Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = _build({"q_proj": (HIDDEN, HIDDEN), "o_proj": (HIDDEN, HIDDEN)})
+            self.cross_attn = _build({"q_proj": (HIDDEN, HIDDEN), "o_proj": (HIDDEN, HIDDEN)})
+            self.o_proj = nn.Linear(HIDDEN, HIDDEN)
+
+        def __call__(self, x):
+            return x.astype(self.self_attn.o_proj.weight.dtype)[:self.cross_attn.o_proj.weight.shape[0]] \
+                + self.o_proj.weight.shape[0]
+
+    for targets in (["q_proj", "o_proj"], None):
+        model = _text_model([Layer] * 2)
+        _peft(model, target_modules=targets)
+        assert _adapters(model, "model.layers.1") == ["cross_attn.o_proj", "cross_attn.q_proj", "self_attn.q_proj"]
 
 
 def test_a_fused_expert_stack_reports_output_width_not_expert_count():

@@ -390,12 +390,16 @@ def patch_Gemma4RMSNorm():
         boundary = getattr(_GEMMA4_BOUNDARY, "dtype", None)
         to_float32 = (boundary == torch.float32 or self.__dict__.get(_GEMMA4_RESIDUAL_OUT, False)) \
             and not torch.is_autocast_enabled(hidden_states.device.type)
+        # transformers >= 5.25 stores it as `variance_epsilon`; earlier releases as `eps`.
+        eps = self.__dict__.get("variance_epsilon", None)
+        if eps is None:
+            eps = self.eps
         if self.with_scale:
             kernel = _gemma4_rms_norm_scaled_float32 if to_float32 else _gemma4_rms_norm_scaled
-            normed = kernel(hidden_states_2d, unwrap_norm_weight(self.weight), self.eps)
+            normed = kernel(hidden_states_2d, unwrap_norm_weight(self.weight), eps)
         else:
             kernel = _gemma4_rms_norm_unscaled_float32 if to_float32 else _gemma4_rms_norm_unscaled
-            normed = kernel(hidden_states_2d, self.eps)
+            normed = kernel(hidden_states_2d, eps)
         return normed.reshape(shape)
     pass
     # No `fullgraph`: the kernels are the compiled units; compiling this wrapper too
@@ -445,32 +449,40 @@ pass
 TEMPORARY_PATCHES.append(patch_Gemma4ClippableLinear)
 
 
-def _gemma4_native_bf16():
-    """bfloat16 in hardware (sm80+, ROCm). torch.cuda.is_bf16_supported() also counts T4's emulation."""
+def _gemma4_native_bf16(device = None):
+    """bfloat16 in hardware (sm80+, ROCm) on `device` (default: current). torch.cuda.is_bf16_supported() also counts
+    T4's emulation. None when the capability query fails: unknown, so callers must not read it as "no bfloat16"."""
     try:
         if not torch.cuda.is_available():
             return False
         if torch.version.hip:
             return True
-        return torch.cuda.get_device_capability()[0] >= 8
+        return torch.cuda.get_device_capability(device)[0] >= 8
     except Exception:
-        return False
+        return None
 
 
 def _patch_gemma4_text_attention(module, prefix):
     apply_rotary_pos_emb = module.apply_rotary_pos_emb
     ALL_ATTENTION_FUNCTIONS = module.ALL_ATTENTION_FUNCTIONS
-    scaled_dot_product_attention = torch.nn.functional.scaled_dot_product_attention
-    scaled_dot_product_attention = torch.compiler.disable(scaled_dot_product_attention, recursive = True)
     from .gemma4_banded_attention import _packed_document_sdpa
     from .sdpa_gqa import make_gqa_sdpa
-    gqa_sdpa = make_gqa_sdpa(scaled_dot_product_attention)
+    gqa_sdpa = make_gqa_sdpa()
     # Eager: the mask check syncs to host.
     packed_document_sdpa = torch.compiler.disable(_packed_document_sdpa, recursive = True)
     packed_documents = os.environ.get("UNSLOTH_GEMMA4_PACKED_DOCUMENTS", "1") != "0"
     # float16 SDPA operands (kernels accumulate in float32): T4 578 -> 744 tok/s. Off: UNSLOTH_GEMMA4_FP16_SDPA=0.
     # Non-bf16 GPUs only: bf16 cards keep float32 to stay off cuDNN (B200 cuDNN 9.24: NaN dq at hd256 + mask).
-    fp16_sdpa = os.environ.get("UNSLOTH_GEMMA4_FP16_SDPA", "1") != "0" and not _gemma4_native_bf16()
+    # Per card, read from the operands' device at call time: a mixed host (sm80+ current card, Gemma 4 on a T4) must not
+    # take the current card's answer. Decided once here, so the forward only indexes a tuple.
+    fp16_sdpa_env = os.environ.get("UNSLOTH_GEMMA4_FP16_SDPA", "1") != "0"
+    try:
+        n_cards = torch.cuda.device_count() if fp16_sdpa_env and torch.cuda.is_available() else 0
+    except Exception:
+        n_cards = 0
+    # A card whose capability query failed keeps float32 (`is False`, not `not`): float16 on sm80+ lands on cuDNN.
+    fp16_sdpa_cards = tuple(_gemma4_native_bf16(index) is False for index in range(n_cards))
+    fp16_sdpa = any(fp16_sdpa_cards)
 
     def forward(
         self,
@@ -587,6 +599,7 @@ def _patch_gemma4_text_attention(module, prefix):
             attn_mask = attention_mask
             sdpa_dtype = torch.float16 if (
                 fp16_sdpa and query_states.is_cuda and query_states.dtype == torch.float32
+                and fp16_sdpa_cards[query_states.device.index]
                 and not (self.training and self.attention_dropout)
             ) else torch.float32
             if isinstance(attn_mask, torch.Tensor) and attn_mask.dtype != torch.bool:

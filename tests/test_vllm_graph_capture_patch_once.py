@@ -131,3 +131,49 @@ def test_repeated_sleep_mode_patch_wraps_generate_once(monkeypatch):
         wakes.clear()
         assert cls().generate() == "generated"
         assert len(wakes) == 1
+
+
+def _fake_vllm_v2_only(monkeypatch, with_v2 = True):
+    import importlib.machinery
+
+    class GPUModelRunner:
+        def capture_model(self, *args, **kwargs):
+            return "captured_v2"
+
+    def module(name, **attrs):
+        m = types.ModuleType(name)
+        m.__spec__ = importlib.machinery.ModuleSpec(name, None)
+        m.__dict__.update(attrs)
+        return m
+
+    modules = {
+        "vllm": types.SimpleNamespace(__version__ = "0.35.0"),
+        "vllm.v1": module("vllm.v1"),
+        "vllm.v1.worker": module("vllm.v1.worker"),
+        "vllm.v1.worker.gpu_model_runner": None,
+    }
+    if with_v2:
+        modules["vllm.v1.worker.gpu"] = module("vllm.v1.worker.gpu")
+        modules["vllm.v1.worker.gpu.model_runner"] = module(
+            "vllm.v1.worker.gpu.model_runner", GPUModelRunner = GPUModelRunner,
+            logger = types.SimpleNamespace(info = lambda *args, **kwargs: None),
+        )
+    else:
+        modules["vllm.v1.worker.gpu"] = modules["vllm.v1.worker.gpu.model_runner"] = None
+    for name, value in modules.items():
+        monkeypatch.setitem(sys.modules, name, value)
+    return GPUModelRunner
+
+
+def test_runner_v2_only_is_patched_without_v1_warning(monkeypatch, capsys):
+    v2 = _fake_vllm_v2_only(monkeypatch)
+    vllm_utils.patch_vllm_graph_capture()
+    assert getattr(v2.capture_model, "_unsloth_graph_capture", False)
+    assert v2().capture_model() == "captured_v2"
+    assert "Could not patch" not in capsys.readouterr().out
+
+
+def test_missing_v1_without_v2_still_warns(monkeypatch, capsys):
+    _fake_vllm_v2_only(monkeypatch, with_v2 = False)
+    vllm_utils.patch_vllm_graph_capture()
+    assert "Could not patch vLLM V1 graph capture" in capsys.readouterr().out
