@@ -788,14 +788,15 @@ def _core_index(store, pad):
 
 
 def _lookup_core_routes(core, pad):
-    """Newest rollout first: a capture of `core` with or without edge pad ids; interior pad ids (eos) must match.
-    Returns (rows, weights, blocked): blocked when the newest such capture is missing (no fallback may replace it)."""
+    """Newest rollout first: a capture of `core` with or without trailing pad ids; interior pad ids (eos) must match.
+    A capture's leading pad id is an attended eos (another causal prefix), so it only blocks like a missing one.
+    Returns (rows, weights, blocked): blocked when the newest such capture is unusable (no fallback may replace it)."""
     for rollout in reversed(_STATE.generations.values()):
         found = found_weights = None
         missing = False
         for store, _, _ in reversed(rollout):
             for full, lo, hi in _core_index(store, pad).get(core, ()):
-                if full not in store:
+                if lo or full not in store:
                     missing = True
                     continue
                 rows = store[full][lo:hi]

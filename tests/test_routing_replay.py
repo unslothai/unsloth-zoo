@@ -918,6 +918,14 @@ def test_a_missing_edge_padded_capture_blocks_the_prefix_fallback(replay):
     assert rr._build_replay(torch.tensor([[PAD, PAD, 3, PAD, 4]]), None) is None
 
 
+def test_edge_trimmed_lookup_never_replays_a_capture_with_a_leading_eos(replay):
+    rr._STATE.pad_token_id = PAD
+    routed = np.arange(4 * NUM_LAYERS * TOP_K).reshape(4, NUM_LAYERS, TOP_K) % NUM_EXPERTS
+    rr.record_routed_experts([_request([PAD, 3], [PAD, 4], routed)])
+    # [EOS, 3, EOS, 4] has another causal prefix than the row's [3, EOS, 4].
+    assert rr._build_replay(torch.tensor([[3, PAD, 4, PAD]]), None) is None
+
+
 @pytest.mark.parametrize("reentrant", [True, False])
 def test_replay_ids_stay_int16_until_a_layer_reads_them(replay, reentrant):
     sequences = [([5, 6, 7], [30, 31, 32, 33])]
