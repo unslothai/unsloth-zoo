@@ -71,3 +71,11 @@ def test_non_text_content_still_raises():
     ]
     with pytest.raises(RuntimeError, match = "Cannot standardize non text datasets"):
         standardize_data_formats(Dataset.from_list(rows))
+
+
+@pytest.mark.parametrize("key", ["content", "role"])
+def test_a_null_role_or_content_column_is_not_dropped(key):
+    turn = {"role": "user", "content": "real", "name": "Alice"}
+    rows = [{"conversations": [{**turn, key: None}]}] * 10 + [{"conversations": [turn]}]
+    with pytest.raises(RuntimeError, match = "Cannot standardize non text datasets"):
+        standardize_data_formats(Dataset.from_list(rows), num_proc = 1)
