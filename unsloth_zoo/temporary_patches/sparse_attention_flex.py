@@ -50,8 +50,7 @@ def _modeling(name):
 
 def _indexer_base(cls, model_type, skip_forward, skip_installer):
     """Returns (upstream forward, forward to delegate within-budget calls to), or None; the exact skip installs first so
-    its bitwise-identical path runs whichever patch loads first, and above the budget this module takes over.
-    `skip_forward` may be a tuple (DSA: the pre-5.26 and the 5.26+ compressed skip forwards)."""
+    its bitwise-identical path runs whichever patch loads first, and above the budget this module takes over."""
     skip_installer()
     current = cls.forward
     if current in (skip_forward if isinstance(skip_forward, tuple) else (skip_forward,)):
@@ -293,8 +292,6 @@ def unsloth_dsa_indexer_forward(self, hidden_states, q_resid, position_embedding
 
 @torch.no_grad()
 def unsloth_dsa_compressed_indexer_forward(self, hidden_states, q_resid, position_embeddings, attention_mask, cache = None, **kwargs):
-    """transformers 5.26+ indexer (counts mask, compacted keys): query-chunked scoring when the mask spans more keys
-    than index_topk; otherwise the exact skip (or upstream when the skip is off)."""
     family = _DSA_FAMILY[type(self).__name__]
     if sparse_indexer_chunked_enabled() and attention_mask.shape[-1] - 1 > self.index_topk:
         m = _MODELING[family]
@@ -479,10 +476,7 @@ def _patch_dsa_family(family, attn_name, indexer_name, attention_forward):
     return True
 
 
-# transformers 5.26+: the indexer compacts keys to valid-token ranks (prepare_indexer_keys), stores them through
-# update_compressed_states, gets right-aligned cumulative valid-token counts as its mask and maps ranks back to physical
-# KV indices (select_indexer_tokens). The attention builds its mask from those indices (build_attention_mask_from_topk)
-# and gets no dense causal mask, so only the indexer is patched there; flex stays on the pre-5.26 layout.
+# 5.26+ DSA: only the indexer is patched (compacted keys, count masks); the attention builds its mask from topk indices and stays upstream.
 _DSA_COMPRESSED_KEY_NEEDLES = (
     "q = self.wq_b(q_resid).view(batch_size, seq_len, self.n_heads, self.head_dim)",
     "q_rot, q_pass = torch.split(q, [self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1)",
@@ -499,7 +493,6 @@ _DSA_COMPRESSED_KEY_NEEDLES = (
 
 
 def _dsa_compressed_layout(m, upstream, family):
-    """The 5.26+ indexer layout that dsa_select_topk_compressed mirrors (helpers checked by the skip's layout check)."""
     rope_line = f"q_rot, k_rot = {_DSA_INDEXER_ROPE[family]}(q_rot, k_rot, cos, sin, unsqueeze_dim=2)"
     return _skip._dsa_compressed_layout_ok(m, upstream) and _skip._has_lines(
         upstream, _DSA_COMPRESSED_KEY_NEEDLES + (rope_line,)

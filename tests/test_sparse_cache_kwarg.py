@@ -93,7 +93,6 @@ def test_sparse_patches_install_and_decode_with_the_cache(family):
     _patch_all()
     module_name, attn_name, indexer_name = ATTENTION[family]
     modeling = importlib.import_module(f"transformers.models.{module_name}.modeling_{module_name}")
-    # transformers 5.26+ DSA (count masks): only the indexer is patched, the attention stays upstream.
     compressed = family in ("deepseek_v32", "glm_moe_dsa") and hasattr(modeling, "select_indexer_tokens")
     for name in (indexer_name,) if compressed else (attn_name, indexer_name):
         assert getattr(getattr(modeling, name).forward, "_unsloth_sparse_flex", False), f"{name} left unpatched"

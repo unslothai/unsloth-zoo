@@ -76,8 +76,6 @@ def _env(monkeypatch):
 
 
 def _dsa_compressed(family = "deepseek_v32"):
-    """transformers 5.26+ DSA layout (cumulative valid-token count masks, compacted indexer keys): only the indexer is
-    patched there, the attention stays upstream (no flex)."""
     m = importlib.import_module(f"transformers.models.{family}.modeling_{family}")
     return hasattr(m, "select_indexer_tokens")
 
@@ -169,7 +167,6 @@ def test_patches_install_and_are_idempotent(family):
     attn, indexer = getattr(m, attn), getattr(m, indexer)
     assert getattr(indexer.forward, "_unsloth_sparse_flex", False), indexer.__name__
     if family != "minimax_m3_vl" and _dsa_compressed(family):
-        # 5.26+: the indexer is patched (chunked scoring above the budget), the attention stays upstream.
         assert not getattr(attn.forward, "_unsloth_sparse_flex", False), attn.__name__
         assert callable(m.unsloth_dsa_compressed_indexer_forward)
         assert s._skip._is_transformers_function(indexer._unsloth_original_forward, family)
@@ -235,8 +232,6 @@ def _compression_mask(config, h, attention_mask = None, cu_seq_lens_q = None):
 @pytest.mark.parametrize("family", ["deepseek_v32", "glm_moe_dsa"])
 @pytest.mark.parametrize("layout", ["left_pad", "right_pad", "packed"])
 def test_dsa_compressed_chunked_indexer_matches_upstream(monkeypatch, family, layout):
-    """transformers 5.26+ indexer (count masks, compacted keys): the query-chunked path engages above the budget and
-    selects the same physical KV indices as the stock indexer, also for packed sequences."""
     if not _dsa_compressed(family):
         pytest.skip("transformers before 5.26: pre-compression DSA layout")
     import inspect
@@ -266,7 +261,6 @@ def test_dsa_compressed_chunked_indexer_matches_upstream(monkeypatch, family, la
     assert _stat("indexer_chunked", family) == before + 1, sparse_gates.SPARSE_ATTN_STATS
     assert got.dtype == ref.dtype == torch.int32 and got.shape == ref.shape == (batch, seq, config.index_topk)
     assert torch.equal(got.sort(dim = -1).values, ref.sort(dim = -1).values)
-    # One chunk (the default for this size) gives the same indices.
     monkeypatch.delenv("UNSLOTH_SPARSE_INDEXER_Q_CHUNK")
     assert torch.equal(indexer(h, q_resid, (cos, sin), mask).sort(dim = -1).values, got.sort(dim = -1).values)
 
@@ -274,8 +268,6 @@ def test_dsa_compressed_chunked_indexer_matches_upstream(monkeypatch, family, la
 @needs_models
 @pytest.mark.parametrize("family", ["deepseek_v32", "glm_moe_dsa"])
 def test_dsa_compressed_cached_decode_matches_upstream(monkeypatch, family):
-    """transformers 5.26+: left-padded prefill above the budget (chunked indexer, compacted key cache) and cached
-    decode give the stock model's logits on every valid position (fp32, eager)."""
     if not _dsa_compressed(family):
         pytest.skip("transformers before 5.26: pre-compression DSA layout")
     _patched()
@@ -693,7 +685,7 @@ def test_indexer_forward_without_class_attributes(monkeypatch, family):
             out = indexer(x, (cos, sin), None, pos)
         else:
             if _dsa_compressed(family):
-                mask = torch.arange(S + 1)[None]  # 5.26+: cumulative valid-token counts, no padding
+                mask = torch.arange(S + 1)[None]  # cumulative valid-token counts, no padding
                 out = indexer(x, torch.randn(1, S, config.q_lora_rank), (cos, sin), mask)
             else:
                 mask = torch.zeros(1, S, S).masked_fill(~torch.ones(S, S, dtype = torch.bool).tril(), float("-inf"))
