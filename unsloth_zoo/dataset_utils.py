@@ -1426,14 +1426,16 @@ def train_on_responses_only(
             try: _mask_plain = _masker()
             finally: _validating_parts.nojoin = False
             _render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
-            for _msgs, _keep, _drop in _checks:
-                _out = None
+            def _render(msgs):
                 for _kw in ({}, {"tools": _schemas}):
-                    try:
-                        _out = _render_tok.apply_chat_template(_msgs, tokenize = False, **_kw)
-                        break
-                    except Exception:
-                        continue
+                    try: return _render_tok.apply_chat_template(msgs, tokenize = False, **_kw)
+                    except Exception: continue
+            # Templates rendering two calls in one message close call parts mid turn, so a call followed by a reply
+            # without a tool result is one turn there; only single-call templates must keep them apart.
+            _multi = str(_render(_checks[3][0])).count("fnJoin") >= 2
+            for _n, (_msgs, _keep, _drop) in enumerate(_checks):
+                if _n < 2 and _multi: _drop = ()
+                _out = _render(_msgs)
                 if not isinstance(_out, str) or not all(x in _out for x in _keep + _drop): continue
                 _ids = tokenizer(_out, add_special_tokens = False).input_ids
                 _kept, _plain = (tokenizer.decode([i for i, l in zip(_ids, m({"input_ids": [_ids]})["labels"][0]) if l != -100])
