@@ -219,5 +219,16 @@ def test_parts_of_one_turn_are_one_span(last_response_only):
                       "<|message_model|><|content_invoke_tool_json|>fntwo<|end_message|><|content_model_end_sampling|>", trained
 
 
+def test_last_response_only_keeps_only_the_last_of_two_answers():
+    tok = _tokenizer(INKLING_SPECIALS)
+    tok.chat_template = INKLING
+    msgs = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "AONE"}, {"role": "assistant", "content": "ATWO"}]
+    ids = tok(tok.apply_chat_template(msgs, tokenize = False), add_special_tokens = False).input_ids
+    fn = train_on_responses_only(None, tokenizer = tok, return_function = True, last_response_only = True)
+    labels = fn({"input_ids": [ids]})["labels"][0]
+    trained = tok.decode([i for i, label in zip(ids, labels) if label != -100])
+    assert "ATWO" in trained and "AONE" not in trained, trained
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v", "-s"]))

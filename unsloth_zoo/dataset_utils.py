@@ -1203,6 +1203,9 @@ def train_on_responses_only(
             part_spans = _text[_text.find(_probe):].count(response_part) >= 2
         except Exception:
             part_spans = False
+    # A part after a turn terminator starts a new turn: Inkling ends every turn with <|content_model_end_sampling|>
+    # (its eos only in Inkling 2), Muse Glimmer with <|eot|>.
+    turn_end_ids = {eos_token_id} | {token_ids[t] for t in ("<|content_model_end_sampling|>", "<|eot|>") if t in token_ids}
     if _auto_parts and "<|call|>" in token_ids and "<|start|>" in token_ids:
         _assistant = tokenizer("<|start|>assistant", add_special_tokens = False).input_ids
         if _assistant and _assistant[0] == token_ids["<|start|>"] and A_must[:len(_assistant)] == _assistant:
@@ -1558,7 +1561,7 @@ def train_on_responses_only(
                     prev_start, prev_end = joined[-1]
                     if prev_end < start <= prev_end + len_A_must + len(A_right_forward) and \
                         list(input_ids[prev_end : prev_end + len_A_must]) == A_must and \
-                        input_ids[prev_end - 1] != eos_token_id:
+                        input_ids[prev_end - 1] not in turn_end_ids:
                         joined[-1] = (prev_start, end)
                     else:
                         joined.append((start, end))
