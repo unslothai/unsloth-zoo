@@ -3472,6 +3472,7 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
 
         ## FP8 weights (BlockQuantized only for now)
         if qweight.dtype == torch.float8_e4m3fn:
+            qweight.requires_grad_(False)
             if hasattr(proj, 'weight_scale'):
                 weight_scale = proj.weight_scale
             elif hasattr(proj, 'weight_scale_inv'):
@@ -3481,6 +3482,7 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
 
             offsets = [0] + proj.logical_widths # [q, k, v] sizes
             offsets = np.cumsum(offsets)
+            dim_offsets = offsets
             scale_suffix = '.weight_scale'
             if weight_scale.ndim == 2:
                 # A block scale over in_features <= block is [n, 1] like per-row, so check vLLM's block flag first.
@@ -3521,10 +3523,8 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
 
             state_dict[prefix + scale_suffix] = weight_scale
             quant_state_dict[prefix + scale_suffix] = weight_scale
-
         # Handle quantized weights
-        quant_states = getattr(qweight, "bnb_quant_state", None)
-        if quant_states is not None:
+        elif (quant_states := getattr(qweight, "bnb_quant_state", None)) is not None:
             offsets = qweight.bnb_shard_offsets
             if slice_weights:
                 weight = qweight[offsets[kk] : offsets[kk + 1]]
