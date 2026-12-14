@@ -145,7 +145,7 @@ def test_rl_implicit_reference_is_the_trained_policy(tmp_path, kind, positional)
 
     def build(**extra):
         kwargs = dict(args = _rl_config(kind, tmp_path, **extra), train_dataset = dataset, processing_class = tokenizer)
-        if positional:  # reward_funcs sits where DPO's ref_model does
+        if positional:
             return trainer_cls(model, [_reward], **kwargs)
         return trainer_cls(model = model, reward_funcs = [_reward], **kwargs)
 
@@ -154,7 +154,6 @@ def test_rl_implicit_reference_is_the_trained_policy(tmp_path, kind, positional)
     for key, value in policy.items():
         assert torch.equal(reference[key], value), key
         assert reference[key].data_ptr() != model.state_dict()[key].data_ptr(), key
-    # beta = 0 builds no reference at all.
     assert build(beta = 0.0).ref_model is None
 
 
