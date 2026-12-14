@@ -212,6 +212,14 @@ def test_lm_head_on_old_cuda_arch_reads_the_weight_device(monkeypatch):
     assert compiler.lm_head_on_old_cuda_arch(on(torch.device("cuda", 1))) is False
 
 
+def _imported_names(source):
+    return {
+        alias.asname or alias.name
+        for node in ast.walk(ast.parse(source)) if isinstance(node, ast.ImportFrom)
+        for alias in node.names
+    }
+
+
 def test_the_fused_lm_head_templates_consult_the_head_device():
     import unsloth_zoo.compiler as compiler
     templates = [compiler.cross_entropy_replacement_1, compiler.cross_entropy_replacement_2,
@@ -221,11 +229,22 @@ def test_the_fused_lm_head_templates_consult_the_head_device():
         assert calls == template.count(
             "torch_compile        = not UNSLOTH_COMPILE_DISABLE and not lm_head_on_old_cuda_arch(lm_head_weight),"
         )
-        assert template.count("(UNSLOTH_ENABLE_CCE and HAS_CUT_CROSS_ENTROPY)") == template.count(
-            "(UNSLOTH_ENABLE_CCE and HAS_CUT_CROSS_ENTROPY) and not lm_head_on_old_cuda_arch(self.lm_head.weight)"
+        # The gate reads the head's weight metadata: the plain weight, or lm_head_weight_meta for a head whose
+        # weight stays packed (#3222). Any other argument would not be the head's device.
+        gated = re.findall(
+            r"\(UNSLOTH_ENABLE_CCE and HAS_CUT_CROSS_ENTROPY\) and not lm_head_on_old_cuda_arch\("
+            r"(self\.lm_head\.weight|lm_head_weight_meta\(self\.lm_head\))\)",
+            template,
         )
+        assert template.count("(UNSLOTH_ENABLE_CCE and HAS_CUT_CROSS_ENTROPY)") == len(gated), template
         assert calls >= 1
     assert "from unsloth_zoo.compiler import lm_head_on_old_cuda_arch" in compiler._disabled_sdpa_code
+    # Every helper the gates call must be imported by the generated module's header.
+    header = _imported_names(compiler._disabled_sdpa_code)
+    for template in templates:
+        for name in ("lm_head_on_old_cuda_arch", "lm_head_weight_meta"):
+            if f"{name}(" in template:
+                assert name in header, name
 
 
 

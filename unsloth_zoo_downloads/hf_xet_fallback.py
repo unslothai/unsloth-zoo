@@ -1604,6 +1604,7 @@ _DETERMINISTIC_ERROR_NAMES = frozenset({
     "RepositoryNotFoundError",
     "RevisionNotFoundError",
     "EntryNotFoundError",
+    "RemoteEntryNotFoundError",  # hub >= 1.0 remote 404; unlisted it became RuntimeError, missing `except EntryNotFoundError`
     "GatedRepoError",
     "DisabledRepoError",
     "LocalEntryNotFoundError",

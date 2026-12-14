@@ -28,6 +28,7 @@ __all__ = [
     "EMPTY_LOGITS",
     "lm_head_fake_quantize",
     "lm_head_needs_module_forward",
+    "lm_head_weight_meta",
     "unsloth_fused_lm_head_loss",
 ]
 
@@ -38,6 +39,7 @@ import torch
 
 from . import cross_entropy_loss as _ce
 from .cross_entropy_loss import lm_head_needs_module_forward, unsloth_fsdp_unshard, unsloth_fused_ce_loss
+from .packed_head import lm_head_weight_meta
 
 
 EMPTY_LOGITS = torch.empty(0)
@@ -153,7 +155,7 @@ def unsloth_fused_lm_head_loss(
     unsloth_fsdp_unshard(lm_head)
     # A head on a pre-Turing card skips Inductor. Asked after unshard: FSDP2 CPUOffloadPolicy keeps
     # the shard on CPU until then.
-    if kwargs.get("torch_compile", True) and lm_head_on_old_cuda_arch(lm_head.weight):
+    if kwargs.get("torch_compile", True) and lm_head_on_old_cuda_arch(lm_head_weight_meta(lm_head)):
         kwargs["torch_compile"] = False
     hidden_states, weight = lm_head_fake_quantize(lm_head, hidden_states)
     loss = unsloth_fused_ce_loss(

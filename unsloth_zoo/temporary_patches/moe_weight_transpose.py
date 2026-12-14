@@ -64,6 +64,28 @@ if triton is not None:
         tl.store(dst_ptrs, tl.trans(tile), mask = (offs_c[:, None] < C) & (offs_r[None, :] < R))
 
 
+# make_fx, export and FakeTensorMode use their own dispatch-mode slots; the stack length misses them.
+_MODE_KEYS = getattr(torch._C, "_TorchDispatchModeKey", None)
+_INFRA_MODES = tuple(_MODE_KEYS.__members__.values()) if _MODE_KEYS is not None else ()
+try:
+    from torch.utils._device import DeviceContext as _DeviceContext
+except Exception:
+    _DeviceContext = ()
+
+
+def _traced():
+    """A tracer or transform is recording this call: it would keep the empty output and miss the raw Triton write."""
+    if torch.jit.is_tracing():
+        return True
+    if torch._C._len_torch_dispatch_stack() or any(torch._C._get_dispatch_mode(k) is not None for k in _INFRA_MODES):
+        return True
+    if torch._C._is_torch_function_mode_enabled() and any(
+        not isinstance(m, _DeviceContext) for m in torch.overrides._get_current_function_mode_stack()
+    ):
+        return True
+    return torch._C._functorch.maybe_current_level() is not None
+
+
 def _env_choice():
     value = os.environ.get("UNSLOTH_MOE_TRITON_TRANSPOSE", "auto").strip().lower()
     if value in ("0", "false", "off", "no"):
@@ -77,6 +99,9 @@ def _triton_transpose_applies(w) -> bool:
     if triton is None or type(w) not in (torch.Tensor, torch.nn.Parameter):
         return False
     if w.device.type != "cuda" or w.dim() != 3 or w.dtype not in _DTYPES or w.numel() == 0:
+        return False
+    # The kernel reads raw storage: a negative / conjugate view bit would be dropped.
+    if w.is_neg() or w.is_conj():
         return False
     # Triton 3.0's interpreter mis-read strided sources.
     if not w.is_contiguous() or w.shape[-1] == 1 or w.shape[0] > _MAX_EXPERTS:
@@ -94,7 +119,7 @@ def _launch(w):
     with torch.cuda.device(w.device):
         _transpose_last2_kernel[grid](
             w, out, R, C, w.stride(0), w.stride(1),
-            BLOCK_R = _BLOCK, BLOCK_C = _BLOCK, num_warps = _NUM_WARPS,
+            BLOCK_R = _BLOCK, BLOCK_C = _BLOCK, num_warps = _NUM_WARPS, enable_fp_fusion = True,
         )
     return out
 
@@ -121,7 +146,7 @@ _TRITON_TRANSPOSE_FAILED = set()
 
 def transpose_expert_bank(w):
     # This Unsloth Zoo code section is licensed under AGPL3
-    if torch.compiler.is_compiling():
+    if torch.compiler.is_compiling() or _traced():
         return w.transpose(-2, -1).contiguous()
     view = w.transpose(-2, -1)
     if view.is_contiguous() or not _triton_transpose_applies(w) or w.device in _TRITON_TRANSPOSE_FAILED:

@@ -1440,6 +1440,9 @@ def _get_text_backbone(model):
         backbone = getattr(tm, "backbone", None)
         if not callable(backbone):
             return None
+    # An MLX module with no forward (Molmo3's core) only holds the stack; its owner's full forward runs it.
+    if isinstance(backbone, nn.Module) and not callable(backbone) and not _has_hidden_stack(backbone):
+        return None
     return backbone
 
 
@@ -2017,12 +2020,11 @@ def _forward_text_hidden_states(model, inputs, inputs_embeds=None, **kwargs):
             position_ids = mx.broadcast_to(
                 mx.arange(inputs.shape[1]), (3, inputs.shape[0], inputs.shape[1]),
             )
-            backbone_kwargs.update(_filter_backbone_kwargs(
-                backbone, {"position_ids": position_ids},
-            ))
+            backbone_kwargs = _filter_backbone_kwargs(backbone, {**backbone_kwargs, "position_ids": position_ids})
         if inputs_embeds is not None:
             backbone_kwargs[embed_kwarg] = inputs_embeds
-        return backbone(inputs, **backbone_kwargs)
+        hidden = backbone(inputs, **backbone_kwargs)
+        return hidden[0] if isinstance(hidden, tuple) else hidden
 
     if not _has_direct_hidden_stack(model):
         raise ValueError("Text model does not expose a separable hidden-state backbone")
@@ -3612,13 +3614,14 @@ def _filter_backbone_kwargs(backbone, kwargs):
     if "image_mask" in params and "image_mask" not in kwargs:
         kwargs = dict(kwargs)
         kwargs["image_mask"] = kwargs.pop("visual_pos_masks", None)
-    cache = params.get("cache")
-    if (
-        cache is not None and cache.default is inspect.Parameter.empty
-        and cache.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-        and "cache" not in kwargs
-    ):
-        kwargs = {**kwargs, "cache": None}
+    # Required backbone arguments this call lacks (MiniCPM5's cache, capture_layers) take None.
+    required = [
+        name for name, param in list(params.items())[1:]
+        if param.default is inspect.Parameter.empty and name not in kwargs
+        and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    ]
+    if required:
+        kwargs = {**kwargs, **dict.fromkeys(required)}
     if any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()):
         return kwargs
     allowed = set(params)
@@ -3904,6 +3907,9 @@ def _normalize_grid_thw(grid_thw):
     return tuple(normalized)
 
 
+MLX_VLM_FAMILY_ALIASES = {"qwen4_moe": "qwen4_exp"}
+
+
 def _mlx_vlm_canonical_model_type(model_type):
     """Resolve exactly the module spelling mlx-vlm imports, including hyphens."""
     if not model_type:
@@ -3935,6 +3941,16 @@ _VLM_TEXT_ONLY_EMBEDDER_MODEL_TYPES = {
     "ernie4_5_moe_vl",
     "paddleocr_vl",
 }
+
+# Upstream embedders that encode images and videos in one forward.
+_VLM_MIXED_MEDIA_MODEL_TYPES = {"gemma4"}
+
+
+def _vlm_encodes_both_media(model_type):
+    # Zoo's Qwen replacements do too, but only once installed (patch_mode="unpatched" keeps upstream's one stream).
+    from unsloth_zoo.mlx.compile import _MIXED_MEDIA_ARCHES
+
+    return model_type in _VLM_MIXED_MEDIA_MODEL_TYPES or model_type in _MIXED_MEDIA_ARCHES
 
 
 # Towers that read these keys on the host (a tracer under mx.compile) get the processor's Python values, set per family
@@ -4277,7 +4293,11 @@ def _build_glm_ocr_position_ids(
                 if vision_start_index + 1 < len(masked_tokens)
                 else None
             )
-            image_nums = int(vision_token == image_token_id)
+            image_nums = sum(
+                masked_tokens[idx + 1] == image_token_id
+                for idx, token in enumerate(masked_tokens[:-1])
+                if token == image_start_token_id
+            )
             video_nums = int(vision_token == video_token_id)
         except ValueError:
             image_nums = 0
@@ -4377,9 +4397,8 @@ _VLM_WIDTH_PADDABLE_KEYS = {
 # Width-derived arrays generated AFTER width finalization (sequence axis last).
 _VLM_WIDTH_GENERATED_KEYS = ("position_ids",)
 # Model types whose position ids the position phase builds and rebuilds after planned padding; elsewhere ids are processor-authored, so the batch declines.
-# As mlx-vlm's get_rope_index for these families (qwen3_5_moe / qwen4_exp / prism_hadamard_qwen35 reuse qwen3_5's).
 _VLM_QWEN_FRAME_SPLIT_MODEL_TYPES = frozenset({
-    "qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_5_moe", "qwen4_exp", "prism_hadamard_qwen35",
+    "qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_5_moe", "qwen4_exp", "qwen4", "qwen4_moe", "prism_hadamard_qwen35",
 })
 
 _VLM_QWEN_POSITION_MODEL_TYPES = frozenset({
@@ -4391,6 +4410,8 @@ _VLM_QWEN_POSITION_MODEL_TYPES = frozenset({
     "qwen3_5",
     "qwen3_5_moe",
     "qwen4_exp",
+    "qwen4",
+    "qwen4_moe",
     "prism_hadamard_qwen35",
     # Their upstream `get_rope_index` computes the same positions.
     "qwen3_omni_moe",
@@ -5786,7 +5807,15 @@ def _looks_like_mlx_chat_messages(value):
     )
 
 
-def _render_mlx_messages(target, messages, *, is_vlm=False):
+def _mlx_row_tools(row):
+    # As TRL's SFTTrainer: JSON-string tools decoded, empty tools dropped (Llama renders tool boilerplate for []).
+    tools = row.get("tools") if isinstance(row, Mapping) else None
+    if isinstance(tools, str):
+        tools = json.loads(tools)
+    return tools or None
+
+
+def _render_mlx_messages(target, messages, *, is_vlm=False, row=None):
     if is_vlm:
         return _render_vlm_messages(target, _normalize_mlx_messages(messages, is_vlm=True))
 
@@ -5795,13 +5824,16 @@ def _render_mlx_messages(target, messages, *, is_vlm=False):
     messages = _normalize_mlx_messages(messages, is_vlm=False)
     if isinstance(messages, str):
         return messages
+    template_kwargs = {"add_generation_prompt": False}
+    tools = _mlx_row_tools(row)
+    if tools is not None:
+        template_kwargs["tools"] = tools
+    if isinstance(row, Mapping):
+        template_kwargs.update(row.get("chat_template_kwargs") or {})
+    template_kwargs["tokenize"] = False
 
     try:
-        return tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=False,
-        )
+        return tokenizer.apply_chat_template(messages, **template_kwargs)
     except Exception as exc:
         raise RuntimeError(
             "Unsloth MLX text: failed to render chat messages with this "
@@ -5834,7 +5866,7 @@ def render_mlx_chat_example(
         if isinstance(value, str):
             return value
         if _looks_like_mlx_chat_messages(value):
-            return _render_mlx_messages(target, value, is_vlm=is_vlm)
+            return _render_mlx_messages(target, value, is_vlm=is_vlm, row=item)
 
     for key in ("text", "content", "instruction"):
         value = item.get(key)
@@ -5843,9 +5875,16 @@ def render_mlx_chat_example(
 
     messages = _select_mlx_messages_or_raw(item)
     if messages is not item:
-        return _render_mlx_messages(target, messages, is_vlm=is_vlm)
+        return _render_mlx_messages(target, messages, is_vlm=is_vlm, row=item)
 
     if "prompt" in item and "completion" in item:
+        if (
+            not is_vlm
+            and _looks_like_mlx_chat_value(item["prompt"])
+            and _looks_like_mlx_chat_value(item["completion"])
+        ):
+            messages = _normalize_mlx_messages(item["prompt"]) + _normalize_mlx_messages(item["completion"])
+            return _render_mlx_messages(target, messages, row=item)
         prompt = render_mlx_chat_example(
             target, item.get("prompt"), dataset_text_field=dataset_text_field,
             is_vlm=is_vlm, allow_raw_text=allow_raw_text,
@@ -6250,7 +6289,7 @@ def _tokenize_mlx_prompt_completion_row(
             tokenizer,
             prompt,
             completion,
-            tools=item.get("tools"),
+            tools=_mlx_row_tools(item),
             chat_template_kwargs=item.get("chat_template_kwargs"),
             assistant_only_loss=assistant_only_loss,
             completion_only_loss=completion_only_loss,
@@ -6286,7 +6325,7 @@ def _tokenize_mlx_assistant_messages_row(tokenizer, item, state=None):
     if isinstance(messages, str):
         return None
     template_kwargs = (
-        dict(item.get("chat_template_kwargs", {}))
+        dict(item.get("chat_template_kwargs") or {})
         if isinstance(item, Mapping) else {}
     )
     processed = _apply_mlx_chat_template_dict(
@@ -6296,7 +6335,7 @@ def _tokenize_mlx_assistant_messages_row(tokenizer, item, state=None):
         return_dict=True,
         tokenize=True,
         return_assistant_tokens_mask=True,
-        tools=item.get("tools") if isinstance(item, Mapping) else None,
+        tools=_mlx_row_tools(item),
         **template_kwargs,
     )
     input_ids = _flatten_mlx_chat_template_field(processed, "input_ids", state=state)
@@ -7277,8 +7316,9 @@ def _shuffled_full_batch_schedule(
     sort_key,
     num_batches,
     seed,
+    keep_remainder=False,
 ):
-    if row_count < batch_size:
+    if row_count < (1 if keep_remainder else batch_size):
         raise ValueError(
             f"Dataset must have at least batch_size={batch_size}"
             f" examples but only has {row_count}."
@@ -7286,7 +7326,7 @@ def _shuffled_full_batch_schedule(
     indices = sorted(range(row_count), key=sort_key)
     groups = [
         tuple(indices[start : start + batch_size])
-        for start in range(0, row_count - batch_size + 1, batch_size)
+        for start in range(0, row_count if keep_remainder else row_count - batch_size + 1, batch_size)
     ]
     # Plan-local RNG through _normalize_seed: same permutation stream as the
     # historical np.random.seed(int(seed)) global path for explicit seeds,
@@ -7304,7 +7344,7 @@ def _shuffled_full_batch_schedule(
 
 
 def _create_tokenized_text_plan(tokenized, batch_size, max_seq_length,
-                                num_batches=None, seed=42, pad_id=0):
+                                num_batches=None, seed=42, pad_id=0, keep_remainder=False):
     """Plan pretokenized rows with mlx-lm's sorting and shuffle contract."""
     tokenized = [
         row for row in tokenized
@@ -7316,6 +7356,7 @@ def _create_tokenized_text_plan(tokenized, batch_size, max_seq_length,
         sort_key=lambda index: len(tokenized[index][0]),
         num_batches=num_batches,
         seed=seed,
+        keep_remainder=keep_remainder,
     )
     return FiniteTextBatchPlan(
         _finite_text_rows(tokenized),
@@ -7516,14 +7557,30 @@ def _video_element_dict(video):
     return {"video": video}
 
 
+def _vlm_size_factor(processor):
+    """CUDA's frame resize factor, patch_size * 2; None keeps fetch_video's default."""
+    for name in ("video_processor", "image_processor"):
+        patch = getattr(getattr(processor, name, None), "patch_size", None)
+        if isinstance(patch, dict):
+            patch = (patch.get("height"), patch.get("width"))
+        if isinstance(patch, (tuple, list)) and patch and all(isinstance(p, int) and p > 0 for p in patch):
+            # As CUDA: a non-square patch resizes on the least common multiple.
+            patch = math.lcm(*patch)
+        if isinstance(patch, int) and patch > 0:
+            return patch * 2
+    return None
+
+
 def _extract_vlm_media(
     item,
     messages,
     image_size,
     *,
     suppress_process_errors=False,
+    size_factor=None,
 ):
     """Returns (images, videos, video_kwargs); videos are decoded frame arrays, never paths."""
+    factor_kwargs = {} if size_factor is None else {"size_factor": size_factor}
     images = []
     videos = []
     video_kwargs = {}
@@ -7621,7 +7678,7 @@ def _extract_vlm_media(
         try:
             from unsloth_zoo.vision_utils import process_vision_info
 
-            extracted = process_vision_info(messages, return_video_kwargs=True)
+            extracted = process_vision_info(messages, return_video_kwargs=True, **factor_kwargs)
         except Exception:
             if not suppress_process_errors:
                 raise
@@ -7650,7 +7707,10 @@ def _extract_vlm_media(
                 if video.fps is not None:
                     sampled_fps.append(float(video.fps))
             elif isinstance(video, (str, bytes, dict)):
-                frames, fps = fetch_video(_video_element_dict(video), return_video_sample_fps=True)
+                frames, fps = fetch_video(
+                    _video_element_dict(video), return_video_sample_fps=True,
+                    **({"image_factor": size_factor} if size_factor is not None else {}),
+                )
                 decoded.append(frames)
                 sampled_fps.append(fps)
             else:
@@ -7681,7 +7741,7 @@ def _extract_vlm_images(
     return images
 
 
-def _extract_vlm_pc_media(item, prompt_messages, completion_messages, image_size):
+def _extract_vlm_pc_media(item, prompt_messages, completion_messages, image_size, size_factor=None):
     """Extract VLM PC media with CUDA's embedded-then-top-level preference."""
     messages = (prompt_messages or []) + (completion_messages or [])
     if messages:
@@ -7692,7 +7752,7 @@ def _extract_vlm_pc_media(item, prompt_messages, completion_messages, image_size
                 if key in ("video", "videos")
             }
         images, videos, video_kwargs = _extract_vlm_media(
-            item, messages, image_size, suppress_process_errors=True,
+            item, messages, image_size, suppress_process_errors=True, size_factor=size_factor,
         )
         if images or videos:
             return images, videos, video_kwargs
@@ -7719,7 +7779,9 @@ def _extract_vlm_pc_media(item, prompt_messages, completion_messages, image_size
     # No messages means no placeholder, so the weak `video` key counts as `videos`.
     clips = item.get("videos") if item.get("videos") is not None else item.get("video")
     if clips is not None:
-        _, videos, video_kwargs = _extract_vlm_media({"videos": clips}, [], image_size)
+        _, videos, video_kwargs = _extract_vlm_media(
+            {"videos": clips}, [], image_size, size_factor=size_factor,
+        )
     return _resize_vlm_images(images, image_size), videos, video_kwargs
 
 
@@ -8440,11 +8502,14 @@ _AUDIO_FEATURE_PAYLOAD_KEYS = (
 )
 
 # Some image processors keep one tensor per image when aspect-ratio preprocessing gives different shapes; the vision
-# tower consumes that ragged list, so collapsing to value[0] silently drops later images.
+# tower consumes that ragged list, so collapsing to value[0] silently drops later images. Gemma 4's per-patch positions
+# pair with its pixels entry by entry (clips of different lengths), so they stay ragged alongside.
 _VLM_RAGGED_MEDIA_PAYLOAD_KEYS = (
     *_AUDIO_FEATURE_PAYLOAD_KEYS,
     "pixel_values",
     "pixel_values_videos",
+    "image_position_ids",
+    "video_position_ids",
 )
 
 
@@ -9517,8 +9582,8 @@ def _processor_vlm_inputs(
         )
         # mlx-vlm treats each element of `videos` as one clip.
         videos = [video for row in videos for video in row]
-        if any(all_images):
-            # The Qwen-VL embedders encode one stream per forward; the other's tokens would train as text.
+        if any(all_images) and not _vlm_encodes_both_media(model_type):
+            # Other embedders encode one stream per forward; the other's tokens would train as text.
             raise ValueError(
                 "Unsloth MLX VLM: a batch cannot mix images and videos yet. Keep image and video rows "
                 "in separate datasets or batches."
@@ -9872,11 +9937,20 @@ def _truncate_vlm_arrays_by_side(input_ids, attention_mask, side, max_seq_length
     """Truncate VLM PC arrays from the same side as CUDA."""
     if max_seq_length is None or max_seq_length <= 0 or input_ids.shape[1] <= max_seq_length:
         return input_ids, attention_mask, extras
-    sl = slice(-max_seq_length, None) if side == "left" else slice(0, max_seq_length)
+    if side == "left":
+        # Keep each row's start like CUDA's _left_truncation_index; [-max_seq_length:] cut the prompt.
+        starts = input_ids.shape[1] - np.maximum(np.count_nonzero(attention_mask, axis=1), max_seq_length)
+        idx = starts[:, None] + np.arange(max_seq_length)
+
+    def take(value):
+        if side == "left":
+            return np.take_along_axis(value, idx, axis=1)
+        return value[:, :max_seq_length]
+
     return (
-        input_ids[:, sl],
-        attention_mask[:, sl],
-        {key: value[:, sl] for key, value in extras.items()},
+        take(input_ids),
+        take(attention_mask),
+        {key: take(value) for key, value in extras.items()},
     )
 
 
@@ -10006,6 +10080,7 @@ def _collate_vlm_prompt_completion_batch(
             prompt_completion_text = _render_vlm_messages(processor, combined)
             images, videos, video_kwargs = _extract_vlm_pc_media(
                 item, prompt_messages, completion_messages, image_size,
+                size_factor=_vlm_size_factor(processor),
             )
             prompt_text = _common_text_prefix(
                 prompt_text, prompt_completion_text,
@@ -10014,6 +10089,7 @@ def _collate_vlm_prompt_completion_batch(
         else:
             images, videos, video_kwargs = _extract_vlm_pc_media(
                 item, prompt_messages, completion_messages, image_size,
+                size_factor=_vlm_size_factor(processor),
             )
             completion_text = str(completion)
 
@@ -10268,7 +10344,9 @@ def _collate_vlm_batch(items, processor, max_seq_length, image_size,
                 "Unsloth MLX VLM: no text could be rendered for this dataset row. "
                 "Provide messages/conversations, a text field, or a formatting_func."
             )
-        images, videos, video_kwargs = _extract_vlm_media(item, messages, image_size)
+        images, videos, video_kwargs = _extract_vlm_media(
+            item, messages, image_size, size_factor=_vlm_size_factor(processor),
+        )
         audio = _extract_vlm_audio(item, messages, processor)
         if raw is not item or isinstance(item, list):
             split, audio = _split_audio_past_the_window(messages, audio, processor)
@@ -12747,6 +12825,7 @@ def _create_default_text_plan(
     *,
     num_batches=None,
     seed=42,
+    keep_remainder=False,
 ):
     """Build the CPU equivalent of mlx-lm's finite text batch schedule."""
     schedule, cycle_length = _shuffled_full_batch_schedule(
@@ -12755,6 +12834,7 @@ def _create_default_text_plan(
         sort_key=dataset.itemlen,
         num_batches=num_batches,
         seed=seed,
+        keep_remainder=keep_remainder,
     )
     rows = _finite_text_rows(
         [dataset[index] for index in range(len(dataset))],
@@ -12785,6 +12865,8 @@ def _create_text_batch_plan(dataset, tokenizer, batch_size, max_seq_length,
     """Build a finite CPU text plan via mlx_lm iterate_batches: length-sorted, padded to the batch max rounded to a
     multiple of 32, capped at max_seq_length; tokenized by TextDataset to match mlx_lm.lora; DDP batch_size is
     per-rank, comm_group pads tail batches so ranks get equal counts."""
+    # "empty" padding means eval, which scores every row; training keeps mlx-lm's full batches.
+    keep_remainder = distributed_pad_mode == "empty"
     dataset = _ensure_reiterable_text_dataset(dataset)
     tokenized, saw_pretokenized = _prepare_pretokenized_text_dataset(
         dataset,
@@ -12800,6 +12882,7 @@ def _create_text_batch_plan(dataset, tokenizer, batch_size, max_seq_length,
             num_batches=num_batches,
             seed=seed,
             pad_id=_mlx_text_pad_id(tokenizer),
+            keep_remainder=keep_remainder,
         )
     if assistant_only_loss:
         _validate_mlx_text_assistant_only_dataset(dataset)
@@ -12830,6 +12913,7 @@ def _create_text_batch_plan(dataset, tokenizer, batch_size, max_seq_length,
                 num_batches=num_batches,
                 seed=seed,
                 pad_id=_mlx_text_pad_id(tokenizer),
+                keep_remainder=keep_remainder,
             )
         if assistant_only_loss:
             raise ValueError(
@@ -12874,6 +12958,7 @@ def _create_text_batch_plan(dataset, tokenizer, batch_size, max_seq_length,
         max_seq_length,
         num_batches=num_batches,
         seed=seed,
+        keep_remainder=keep_remainder,
     )
 
 
@@ -15789,6 +15874,8 @@ def _lora_module_types(model):
                 f" wrapping {type(_base).__name__}" if _base is not None else ""
             )
     in_stack = re.compile(r"^model\.layers\.\d+\.")
+    # mlx-vlm text decoder; the PEFT converter maps it to the transformers path of the model family or refuses it.
+    vlm_text_stack = re.compile(r"^language_model\.model\.layers\.\d+\.")
     unsupported = {
         n: t.split(":", 1)[1]
         for n, t in wrapped.items() if t.startswith("unsupported:")
@@ -15800,7 +15887,10 @@ def _lora_module_types(model):
         in_stack.match(name) or name == "lm_head" for name in supported
     )
     if not mirrored_layout:
-        supported = {n: t for n, t in supported.items() if in_stack.match(n)}
+        supported = {
+            n: t for n, t in supported.items()
+            if in_stack.match(n) or vlm_text_stack.match(n)
+        }
     return supported, unsupported
 
 
@@ -15878,7 +15968,13 @@ def save_lora_adapters(model, path, adapter_config=None, adapter_format="mlx"):
         _save_adapter_artifacts(
             model, scratch_dir, adapter_tensors, adapter_config=adapter_config
         )
-        convert_mlx_dir_to_peft(scratch_dir, path, module_types=module_types)
+        convert_mlx_dir_to_peft(
+            scratch_dir, path, module_types=module_types,
+            model_type=(
+                _config_get(getattr(model, "config", None), "model_type")
+                or getattr(model, "model_type", None)
+            ),
+        )
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
@@ -16016,14 +16112,15 @@ def _mark_full_state_modules(model, fs_map, adapter_weights_file,
             f"Unsloth MLX: {len(problems)} full-state entr(ies) failed to "
             f"restore on reload ({preview}). Refusing a partial adapter."
         )
+    from .loader import _has_float16_parameters, _restore_float16_full_module
     _trainable_at_save = frozenset(trainable_paths or ())
+    _float16_model = _has_float16_parameters(model)
     for p, origin in fs_map.items():
         module = by_name[p]
-        if origin == "modules_to_save":
-            module.unfreeze()
-            continue
-        target = _full_state_base_module(module)
-        if p in _trainable_at_save:
+        target = module if origin == "modules_to_save" else _full_state_base_module(module)
+        trainable = origin == "modules_to_save" or p in _trainable_at_save
+        _restore_float16_full_module(target, _float16_model, trainable)
+        if trainable:
             target.unfreeze()
         else:
             target.freeze()
@@ -19360,6 +19457,8 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
     from mlx.utils import tree_unflatten
 
     refuse_released_vision(model, "saving")
+    if (repack := sys.modules.get(f"{__package__}.repack")) is not None:
+        repack.restore_model(model)   # Fast Verify layouts are not a checkpoint format
     path = Path(path)
     path.mkdir(parents=True, exist_ok=True)
     restore_after_save = None
@@ -19403,6 +19502,16 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
 
     # `model` is rebound below; this is what the caller still holds.
     caller_model = model
+    # Float32 masters of float16 full modules save at the checkpoint's float16.
+    full_module_params = [
+        (m, m.parameters()) for _, m in model.named_modules()
+        if getattr(m, "_unsloth_full_module_dtype", None) is not None
+    ]
+    for m, params in full_module_params:
+        m.update(mlx.utils.tree_map(
+            lambda v, d=m._unsloth_full_module_dtype: v.astype(d) if v.dtype == mx.float32 else v,
+            params,
+        ))
 
     try:
         if restore_after_save is not None:
@@ -19419,6 +19528,8 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
         if restore_after_save is not None:
             _restore_mlx_model_state(caller_model, restore_after_save)
             restore_after_save = None
+        for m, params in full_module_params:
+            m.update(params)
 
     if config:
         is_vlm = _is_vlm_model(model) or _has_vision_config(config)
@@ -20351,7 +20462,19 @@ def push_to_hub_merged(
 
     save_directory = Path(save_directory)
 
-    # _always_save: the folder was not chosen by the caller, so an existing save in it may be an earlier model.
+    def _stamps():
+        out = {}
+        for root, _dirs, files in os.walk(save_directory):
+            for name in files:
+                path = os.path.join(root, name)
+                try:
+                    st = os.stat(path)
+                except OSError:
+                    continue
+                out[os.path.relpath(path, save_directory).replace(os.sep, "/")] = (st.st_mtime_ns, st.st_size)
+        return out
+
+    before_save = _stamps() if _always_save else None
     if _always_save or not (save_directory / "model.safetensors.index.json").exists():
         save_merged_model(model, tokenizer, save_directory)
 
@@ -20403,6 +20526,16 @@ def push_to_hub_merged(
         except Exception as exc:
             print(f"Unsloth: Could not set tags in model card ({exc}); continuing.")
 
+    upload_filter = {}
+    if before_save is not None:
+        import glob
+        # Keep top-level sidecars: _copy_source_sidecars skips existing targets, so they can be old copies.
+        upload_filter["allow_patterns"] = sorted(
+            glob.escape(rel) for rel, stamp in _stamps().items()
+            if before_save.get(rel) != stamp
+            or ("/" not in rel and os.path.splitext(rel)[1] in _MODEL_SIDECAR_SUFFIXES)
+        )
+
     # upload_large_folder resumes and chunks multi-GB merges but drops commit_message, commit_description and create_pr; use upload_folder when any is set.
     if _caller_wants_commit_metadata:
         try:
@@ -20414,6 +20547,7 @@ def push_to_hub_merged(
                 commit_description=commit_description,
                 create_pr=create_pr,
                 revision=revision,
+                **upload_filter,
             )
         except (AttributeError, TypeError) as exc:
             # Refuse to fall back to upload_large_folder, which cannot preserve commit_message, commit_description or create_pr.
@@ -20430,6 +20564,7 @@ def push_to_hub_merged(
                 repo_id=repo_id,
                 repo_type="model",
                 revision=revision,
+                **upload_filter,
             )
     else:
         try:
@@ -20438,6 +20573,7 @@ def push_to_hub_merged(
                 repo_id=repo_id,
                 repo_type="model",
                 revision=revision,
+                **upload_filter,
             )
         except (AttributeError, TypeError):
             api.upload_folder(
@@ -20448,6 +20584,7 @@ def push_to_hub_merged(
                 commit_description=commit_description,
                 create_pr=create_pr,
                 revision=revision,
+                **upload_filter,
             )
     print(f"Unsloth: Pushed to https://huggingface.co/{repo_id}")
 

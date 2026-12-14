@@ -425,6 +425,62 @@ modifications =
       backported from fla PR #1930" comment): layer_norm_gated_bwd allocates dg
       with g's dtype, so with residual_in_fp32 / an fp32 gate the gate gradient is
       no longer rounded to x's dtype (bf16) before it returns to autograd.
+    - Modified by Unsloth in ops/common/chunk_o.py (inline "Unsloth:" comment):
+      chunk_bwd_kernel_dqkwg also offers num_stages=1 (num_warps 4, and 8 off
+      Hopper), kept by an early_config_prune only when a loaded operand is
+      4-byte and V spans more than one BV block. Every multi-stage config
+      overflowed shared memory there (fp32 V = 256 on a B200 asked for
+      458896 B), so the GDN backward raised OutOfResources. A call whose
+      operands are all 16-bit, or whose V fits one block, autotunes over the
+      same candidates as before.
+    - Modified by Unsloth in ops/common/chunk_o.py (inline "Unsloth:" comment,
+      from fla 6486267): the gated (USE_G) dq / dk dots of chunk_bwd_kernel_dqkwg
+      use input_precision tf32x3 (ieee without TF32), so fp32 q / k keep the
+      diagonal QK cancellation in dg under strong decay. 16-bit operands are
+      unaffected.
+    - Modified by Unsloth in ops/utils/cache.py (inline "Unsloth:" comment):
+      fla_cache_autotune passes warmup / rep / do_bench to Triton's Autotuner
+      only where its signature takes them (Triton 3.0, the torch 2.4 floor, has
+      no do_bench and defaults warmup / rep to 25 / 100), and CachedAutotuner
+      skips the None-safe hook override when Triton has no
+      user_defined_pre_hook / user_defined_post_hook. Newer Triton gets the
+      same arguments as before. CachedAutotuner also keeps the key names as
+      `keys` when Triton's Autotuner does not (Triton < 3.2 stores only key_idx),
+      so an FLA_CACHE_MODE other than disabled no longer raises AttributeError
+      at the first launch there.
+    - Synced the KDA backward's two KDA-only kernels to fla 717820a (inline
+      "Unsloth: synced from fla 717820a" comments), forward and shared files
+      unchanged:
+        * ops/kda/chunk_bwd.py chunk_kda_bwd_kernel_wy_dqkg_fused + wrapper:
+          fla PRs #1870 (implicit adjoint WY), #1913 (dvb reuse through the dead
+          dv buffer, restore_value=['dv'] while autotuning) and #1815 (fp32 state
+          product, the same as the Unsloth change above), with BK=128 configs on
+          A100-class shared memory and a K / V aware config prune. The #1109
+          SM100 drop stays narrowed to Triton < 3.4.
+        * ops/kda/chunk_intra.py chunk_kda_bwd_intra + its kernels: fla PRs #1869
+          (BK=64, one safe_gate diagonal), #1912 (dq / dk / dg updated in place),
+          #1924 (merged non-safe diagonal loop, fused dq / dk cast) and #1937
+          (separate safe_gate kernel). #1242 / #1554 are upstream there; the
+          forward and backward share the same lower_bound GATE_SHIFT anchor and
+          the four safe-gate dots keep SAFE_GATE_DOT_PRECISION. These kernels
+          index in int64 everywhere (fla #1329), so they take no LONG_INDEXING.
+        * ops/utils/op.py: unflatten_program_id from fla 717820a.
+      The CUDA graph (USE_GRAPH) path of those kernels is dropped. Not synced:
+      the forward's hierarchical 32x32 solve (#1885, with #1889's solve_tril
+      helpers, shared with the gated delta rule) and the unified gate cumsum
+      (#1880). A100-SXM4-80GB, B 1, H 32, K = V = 128, bf16: the KDA fwd+bwd of
+      upstream main is 1.21-1.38x the vendored one, nearly all of it in the
+      backward.
+    - Backported upstream fixes (2026-12-05): utils/_decorators.py tensor_cache
+      matches tensor mutation versions and skips inference tensors (fla
+      39e6195; identity only while tracing); ops/utils/cumsum.py and
+      ops/gated_delta_rule/gate.py reverse cumsum by reversed indices instead
+      of sum - cumsum + s (the reverse-index part of fla 6d9a924);
+      ops/utils/solve_tril.py int64 program / chunk / sequence indices as
+      upstream main; modules/conv/triton: causal_conv1d final-state gradient
+      slot index (fla c89ae76, #1992), compute_dh0_kernel with dht pass-through
+      for short sequences and states_fwd_kernel with int64 offsets on a 1-D
+      grid, as upstream at c89ae76.
     - Dropped fla/ops/gated_delta_rule/naive.py (the only einops dependency; the
       reference implementation is unused on the fast path).
     - Dropped the three heavy tilelang kernel files
@@ -775,6 +831,48 @@ modifications =
       transformers' custom_object_save opens relative-import targets as files.
     - __init__.py, sparse/__init__.py and sparse/gather_attn/__init__.py are
       narrowed to the vendored closure.
+    - 64-bit addressing at long context: _backends/triton/utils.py
+      requires_int64_offsets widens at an extent of 2**31 (was above 2**31) and
+      adds query_map_offset_dtype; triton/backward.py _build_index_query_map and
+      the impl/ops.py fake store the reverse-map CSR offsets (which reach
+      seq_len * topk) as int64 once they pass int32 instead of wrapping.
+    - Reverse map at 2**31 selections: query_map_offset_dtype widens 1024
+      entries before 2**31 so the int32 BLOCK_M tile walk cannot wrap, and
+      _build_index_query_map sorts a row longer than INT_MAX (CUDA torch.sort's
+      limit up to torch 2.15) in chunks with a stable counting placement.
+    - Fewer than 16 heads on the shared-KV schedule: primitives.py
+      can_use_shared_kv_schedule accepts 1-128 heads for bare and paired inputs and
+      treats a singleton KV head as shared whatever its stride; the forward and
+      dQ head tiles (forward.py, backward.py) are at least 16 rows, masked past H.
+    - Deterministic paired backward: triton/backward.py _gather_attn_bwd_dsparse_kv
+      takes optional RoPE operands (ROPE_DIM, part of its tuning key), and
+      _launch_backward runs it (building the reverse map when the forward did not
+      save one) instead of raising under torch.use_deterministic_algorithms.
+    - Grid limits: impl/__init__.py gather_attn runs batches whose batch * heads
+      exceeds 65535 (CUDA grid Y / Z) in slabs and rejects more than 65535 heads.
+    - triton/backward.py _gather_attn_bwd_dlocal_kv_tma forms its tile starts at
+      the offset width (int64 when selected) and narrows only tensor-map
+      coordinates to int32.
+    - _backends/triton/tune.py: under torch.use_deterministic_algorithms the tuner
+      pins the first config that launches (keyed apart from timed winners), so
+      tile sizes and accumulation order do not vary between processes.
+    - primitives.py cat_vectors / cat_rows replace tl.cat(..., dim=0) in the dK/dV
+      kernels (backward.py, shared_backward.py) with order-preserving join,
+      permute and reshape: tl.cat's dim keyword needs Triton >= 3.7.
+    - triton/backward.py: shared-KV selections whose atomic sparse-KV grid Z would
+      pass 65535 take the output-owned kernels instead.
+    - triton/backward.py: shared-KV per-head sparse-KV partials run in head chunks
+      of at most 1 GiB, reduced in FP32, when all heads would not fit that budget.
+      The chunk is a power of two heads (_head_chunk), so H (a constexpr) takes
+      few values instead of compiling new kernels per sequence length.
+    - primitives.py can_use_shared_kv_schedule takes fewer than 16 heads only on
+      capability 10.x / 11.x (SM12x shared memory fits no width-512 forward config).
+    - triton/backward.py _index_query_map_keys puts query positions and selection
+      tiles together on grid X, so packed selections past 65535 tiles launch.
+    - impl/__init__.py: shared-KV calls split batches only past 65535 batch elements
+      when every launch puts only the batch on grid Y (forward-only calls, and bare
+      inputs without a window at latent width != 512). Zero-width RoPE counts as absent
+      and forward-only stride-zero KV keeps one launch, as in the forward launcher.
 
 file_count = 18 python modules + this MANIFEST + LICENSE
 

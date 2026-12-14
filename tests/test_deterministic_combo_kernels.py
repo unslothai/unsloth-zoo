@@ -30,7 +30,7 @@ def _minor():
 
 
 def _node():
-    return types.SimpleNamespace(get_device = lambda: torch.device("cpu"))
+    return types.SimpleNamespace(get_device = lambda: torch.device("cpu"), is_reduction = lambda: False)
 
 
 def test_combo_kernel_grouping_skipped_only_under_determinism():
@@ -53,7 +53,15 @@ def test_compile_options_unchanged():
     from unsloth_zoo.temporary_patches.common import get_torch_compile_options
     options = get_torch_compile_options(combo_kernels = True)
     assert options.get("combo_kernels") is True
-    assert options.get("benchmark_combo_kernel") is True
+    assert options.get("benchmark_combo_kernel") is (torch.version.hip is None)
+
+
+def test_combo_benchmark_off_only_on_rocm(monkeypatch):
+    from unsloth_zoo.temporary_patches.common import get_torch_compile_options
+    monkeypatch.setattr(torch.version, "hip", "7.1.0", raising = False)
+    assert get_torch_compile_options(combo_kernels = True).get("benchmark_combo_kernel") is False
+    monkeypatch.setattr(torch.version, "hip", None, raising = False)
+    assert get_torch_compile_options(combo_kernels = True).get("benchmark_combo_kernel") is True
 
 
 _ROPE = textwrap.dedent('''

@@ -55,6 +55,7 @@ QWEN_VL_MERGED_QKV_TYPES = (
     "qwen3_5", "qwen3_5_vision", "qwen3_5_moe", "qwen3_5_moe_vision",
     # Qwen3.8-Flash-Next: the checkpoint's vision_config says qwen4_exp, transformers' default qwen4_exp_vision
     "qwen4_exp", "qwen4_exp_vision",
+    "qwen4_moe", "qwen4_moe_vision",
 )
 
 
@@ -902,14 +903,18 @@ def set_additional_modules(new_model, quant_state_dict, config):
         lmhead_key = "lm_head.weight"
 
     if lmhead_key in quant_state_dict:
-        weight = _unwrap_tensor(quant_state_dict[lmhead_key])
+        tagged = quant_state_dict[lmhead_key]
+        weight = _unwrap_tensor(tagged)
         from torch.nn import Linear
 
+        tp_layout = getattr(tagged, "_unsloth_vllm_tp", None) or getattr(weight, "_unsloth_vllm_tp", None)
+        full_shape = tp_layout[1] if tp_layout is not None else weight.shape
         # Zero-dim Linear skips default weight allocation before we assign the real one.
         layer = Linear(0, 0, device=weight.device, bias=False)
-        layer.in_features = weight.shape[1]
-        layer.out_features = weight.shape[0]
+        layer.in_features = full_shape[1]
+        layer.out_features = full_shape[0]
         layer.weight = torch.nn.Parameter(weight, requires_grad=False)
+        if tp_layout is not None: layer.weight._unsloth_vllm_tp = tp_layout
 
         if hasattr(new_model, "lm_head"):
             new_model.lm_head = layer
@@ -1054,22 +1059,37 @@ def finalize_huggingface_model(
                             dtype = target_buffer.dtype,
                         )
 
+    def _build_rotary(rotary_class, rotary_config):
+        # transformers 5.20 dropped device=; passing it raised, skipped the reinit and left
+        # inv_freq in the 16-bit dtype. config stays a keyword: Unsloth's rotary takes dim first.
+        try:
+            parameters = inspect.signature(rotary_class.__init__).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        if "device" in parameters:
+            return rotary_class(config = rotary_config, device = target_device)
+        return rotary_class(config = rotary_config).to(target_device)
+
+    def _is_vision_rotary(module_name, rotary):
+        if vision_config is None:
+            return False
+        # transformers 5.26 renamed the vision rotary_pos_emb to rotary_emb.
+        if any(key in module_name for key in ("visual", "vision_tower", "vision_model")):
+            return True
+        # Not bare "Vision": Granite4VisionTextRotaryEmbedding is the text rotary.
+        if "VisionRotary" in rotary.__class__.__name__:
+            return True
+        current_rotary_config = getattr(rotary, "config", None)
+        return current_rotary_config is not None and id(current_rotary_config) in vision_config_ids
+
     def _reinit_rotary_embeddings(target_model):
         local_rope_config = None
         for module_name, module in target_model.named_modules():
             if hasattr(module, "rotary_emb"):
-                current_rotary_config = getattr(module.rotary_emb, "config", None)
-                is_vision_rotary = vision_config is not None and (
-                    "vision_tower" in module_name
-                    or "vision_model" in module_name
-                    or (current_rotary_config is not None and id(current_rotary_config) in vision_config_ids)
-                )
+                is_vision_rotary = _is_vision_rotary(module_name, module.rotary_emb)
                 rotary_config = vision_config if is_vision_rotary else text_config
                 try:
-                    module.rotary_emb = module.rotary_emb.__class__(
-                        config = rotary_config,
-                        device = target_device,
-                    )
+                    module.rotary_emb = _build_rotary(module.rotary_emb.__class__, rotary_config)
                 except Exception as rotary_reinit_error:
                     logger.warning(
                         f"Unsloth: skipped rotary_emb reinit for {module_name}: {rotary_reinit_error}"
@@ -1093,14 +1113,18 @@ def finalize_huggingface_model(
                         f"Unsloth: skipped rotary_pos_emb reinit for {module_name}: {rotary_reinit_error}"
                     )
             if hasattr(module, "rotary_emb_local"):
-                if local_rope_config is None:
-                    local_rope_config = deepcopy(text_config)
-                    local_rope_config.rope_theta = text_config.rope_local_base_freq
-                    local_rope_config.rope_scaling = {"rope_type": "default"}
-                module.rotary_emb_local = module.rotary_emb_local.__class__(
-                    config = local_rope_config,
-                    device = target_device,
-                )
+                try:
+                    if local_rope_config is None:
+                        local_rope_config = deepcopy(text_config)
+                        local_rope_config.rope_theta = text_config.rope_local_base_freq
+                        local_rope_config.rope_scaling = {"rope_type": "default"}
+                    module.rotary_emb_local = _build_rotary(
+                        module.rotary_emb_local.__class__, local_rope_config,
+                    )
+                except Exception as rotary_reinit_error:
+                    logger.warning(
+                        f"Unsloth: skipped rotary_emb_local reinit for {module_name}: {rotary_reinit_error}"
+                    )
 
     if original_meta_model is not None:
         copy_attributes(original_meta_model, new_model)

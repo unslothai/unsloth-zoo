@@ -95,3 +95,33 @@ def test_reset_and_unpatch_do_not_allocate_untouched_devices(spied):
     gc_module._free_gpu_buffers_b()
     assert gc_module.GPU_BUFFERS_B is None and gc_module.USE_DOUBLE_BUFFER is False
     assert touched == before, touched
+
+
+def test_reset_frees_grown_slot_storage(spied, monkeypatch):
+    # Tensor.resize_ never shrinks a storage: a reset that only resizes keeps every grown slot resident.
+    gc_module, touched = spied
+    monkeypatch.setattr(gc_module, "_synchronize_used_devices", lambda: None)
+    gc_module._ensure_device_buffers(1)
+    initial_count = gc_module.INITIAL_CPU_BUFFER_COUNT
+    host = gc_module.CPU_BUFFERS[0]
+    host_initial = gc_module.INITIAL_CPU_BUFFER_SIZE * host.element_size()
+    gpu_initial = gc_module.INITIAL_GPU_BUFFER_SIZE * gc_module.GPU_BUFFERS[1].element_size()
+    grow = 1 << 22
+    gc_module.CPU_BUFFERS[0].resize_(grow)
+    gc_module.CPU_BUFFERS.append(torch.empty(grow, dtype = host.dtype))
+    gc_module.GPU_BUFFERS[1].resize_(grow)
+    gc_module.GPU_BUFFERS_B[1].resize_(grow)
+    host = None
+
+    gc_module.reset_unsloth_gradient_checkpointing_buffers()
+
+    assert len(gc_module.CPU_BUFFERS) == initial_count
+    slot = gc_module.CPU_BUFFERS[0]
+    assert slot.numel() == gc_module.INITIAL_CPU_BUFFER_SIZE and slot.dtype == torch.bfloat16
+    assert all(x.untyped_storage().nbytes() == host_initial for x in gc_module.CPU_BUFFERS)
+    for slots in (gc_module.GPU_BUFFERS, gc_module.GPU_BUFFERS_B):
+        held = list.__getitem__(slots, 1)
+        assert held is None or held.untyped_storage().nbytes() == gpu_initial
+        # Re-created at the initial size on the next offload, on the same device only.
+        assert slots[1].numel() == gc_module.INITIAL_GPU_BUFFER_SIZE and slots[1].dtype == torch.bfloat16
+    assert {index for _, index in touched} == {1}, touched

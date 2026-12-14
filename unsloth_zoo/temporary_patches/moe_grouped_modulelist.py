@@ -384,6 +384,10 @@ def _bnb_build_gate_up_stack(experts, spec, dtype, projs = None):
     """[E, hidden, 2*inter]: per expert cat(gate^T, up^T), as a transposed view."""
     if projs is None:
         projs = _expert_projs(experts, spec)
+    if not torch.compiler.is_compiling() and not (HAS_BNB and isinstance(_base_lin(projs.gate[0]).weight, Params4bit)):
+        # gate_up alternates g0, u0, g1, u1: its [2E, inter, hidden] stack viewed as [E, 2*inter, hidden] is cat(gate, up).
+        stack = torch.stack([_expert_weight(p, dtype) for p in projs.gate_up])
+        return stack.view(len(experts), 2 * stack.shape[1], stack.shape[2]).transpose(1, 2)
     rows = []
     for g, u in zip(projs.gate, projs.up):
         rows.append(torch.cat((_expert_weight(g, dtype), _expert_weight(u, dtype)), dim=0))
@@ -490,11 +494,13 @@ def _projs_lora(projs):
     for h in getattr(first, "_forward_pre_hooks", {}).values():
         if "adapter_names" in getattr(h, "keywords", ()):
             return "mixed-adapter batch"
+    disabled = 0
     for proj in projs:
-        if getattr(proj, "disable_adapters", False):
-            return "adapters disabled"
         if getattr(proj, "merged", False):
             return "adapter merged into the base weight"
+        disabled += bool(getattr(proj, "disable_adapters", False))
+    if disabled and disabled != len(projs):
+        return "adapters disabled"
     active = list(first.active_adapters)
     if len(active) != 1:
         return f"{len(active)} active adapters"
@@ -523,6 +529,9 @@ def _projs_lora(projs):
             return "scaling / rank differ across experts"
         if lora_A.weight.dtype != lora_B.weight.dtype:
             return "lora_A / lora_B dtypes differ"
+    if disabled:
+        # Disabled adapters (= base_layer) return None only after the checks above, so declines still apply.
+        return None
     return (name, scaling, rank)
 
 
@@ -821,9 +830,11 @@ def _experts_grouped_state(experts, spec, device, dtype):
         st = _projs_lora(projs)
         if isinstance(st, str):
             return f"{name} LoRA: {st}"
+        # Disabled LoRA (st is None) declines too, or the reference groups while the policy loops.
+        if (st is not None or hasattr(projs[0], "lora_A")) \
+                and os.environ.get("UNSLOTH_MOE_GROUPED_LORA", "1") == "0":
+            return "UNSLOTH_MOE_GROUPED_LORA=0"
         if st is not None:
-            if os.environ.get("UNSLOTH_MOE_GROUPED_LORA", "1") == "0":
-                return "UNSLOTH_MOE_GROUPED_LORA=0"
             if any(p.lora_A[st[0]].weight.device != device or p.lora_B[st[0]].weight.device != device
                    for p in projs):
                 return f"{name} LoRA weights on another device"
@@ -1042,8 +1053,9 @@ def _block_is_eligible(block):
             if not (is_4bit or is_plain_frozen):
                 return None
     for name in (g_name, u_name, d_name):
-        st = _projs_lora([getattr(ex, name) for ex in experts])
-        if st is None:
+        projs = [getattr(ex, name) for ex in experts]
+        st = _projs_lora(projs)
+        if st is None and not hasattr(projs[0], "lora_A"):
             continue
         if isinstance(st, str):
             _decline(f"{name} LoRA: {st}", count=False)

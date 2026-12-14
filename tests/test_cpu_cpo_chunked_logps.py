@@ -94,16 +94,6 @@ def _step(trainer, model, forward, backward = True):
     return float(loss.detach()), metrics, grads, len(calls)
 
 
-@pytest.fixture(autouse = True)
-def _restore_accelerate_env():
-    """TrainingArguments exports ACCELERATE_MIXED_PRECISION: a bf16 test would autocast every later trainer."""
-    saved = {k: v for k, v in os.environ.items() if k.startswith("ACCELERATE_")}
-    yield
-    for key in [k for k in os.environ if k.startswith("ACCELERATE_")]:
-        del os.environ[key]
-    os.environ.update(saved)
-
-
 @pytest.mark.parametrize("loss_type, cpo_alpha", [("sigmoid", 1.0), ("simpo", 0.0), ("simpo", 0.5), ("ipo", 1.0)])
 @pytest.mark.parametrize("dtype, bf16, tol, lora, chunk_rows", [
     (torch.float32, False, 1e-5, False, 37), (torch.bfloat16, True, 2e-2, False, None),

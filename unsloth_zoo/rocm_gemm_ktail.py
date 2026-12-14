@@ -1,0 +1,105 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""Pad the token-count K tail of LoRA weight-grad GEMMs on ROCm gfx12 (bf16 GEMM reads past K tail, unsloth#22051)."""
+
+__all__ = ["KTAIL_DEVICES", "ktail_pad", "lora_ktail_forward", "tokens_mm"]
+
+import os
+
+import torch
+
+_KTAIL = 64
+_MODE = os.environ.get("UNSLOTH_ROCM_GEMM_KTAIL_PAD", "auto").strip().lower()
+KTAIL_FORCE = _MODE in ("1", "true", "yes", "on")
+KTAIL_OFF = _MODE in ("0", "false", "no", "off")
+
+
+def _gfx12_device_indices():
+    """Read once at import: a lazy fill inside a compiled block is a graph break."""
+    if KTAIL_OFF or torch.version.hip is None:
+        return frozenset()
+    try:
+        count = torch.cuda.device_count()
+    except Exception:
+        return frozenset()
+    indices = set()
+    for index in range(count):
+        try:
+            arch = str(getattr(torch.cuda.get_device_properties(index), "gcnArchName", ""))
+        except Exception:
+            continue
+        if arch.startswith("gfx12"):
+            indices.add(index)
+    return frozenset(indices)
+
+
+KTAIL_DEVICES = _gfx12_device_indices()
+
+
+def ktail_pad(x):
+    if KTAIL_OFF:
+        return False
+    if KTAIL_FORCE:
+        return True
+    return bool(KTAIL_DEVICES) and x.is_cuda and x.device.index in KTAIL_DEVICES
+
+
+def tokens_mm(a, b, alpha = 1.0):
+    """alpha * a @ b over K = tokens; no addmm (torch 2.8/2.9 inductor miscompiles addmm with alpha, unsloth#3271)."""
+    K = a.shape[1]
+    K0 = K - K % _KTAIL
+    tail_a = a.new_zeros((a.shape[0], _KTAIL))
+    tail_a[:, : K - K0] = a[:, K0:]
+    tail_b = b.new_zeros((_KTAIL, b.shape[1]))
+    tail_b[: K - K0] = b[K0:]
+    out = torch.mm(tail_a, tail_b) + torch.mm(a[:, :K0], b[:K0])
+    return out if alpha == 1.0 else out * alpha
+
+
+class _LoRAKTail(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, result, x, A, B, scaling, no_addmm):
+        xA = x @ A.t()
+        if no_addmm:
+            out = result + scaling * (xA @ B.t())
+        else:
+            out = torch.addmm(result, xA, B.t(), alpha = scaling, beta = 1)
+        ctx.save_for_backward(x, A, B, xA)
+        ctx.scaling = scaling
+        return out
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, A, B, xA = ctx.saved_tensors
+        # Backward runs outside autocast: redo the forward's casts (xA has the compute dtype).
+        dt = xA.dtype
+        d_result = grad
+        grad, x, A, B = grad.to(dt), x.to(dt), A.to(dt), B.to(dt)
+        s = ctx.scaling
+        need_result, need_x, need_A, need_B = ctx.needs_input_grad[:4]
+        d_xA = torch.mm(grad, B).mul_(s)
+        d_B = tokens_mm(grad.t(), xA, s) if need_B else None
+        d_A = tokens_mm(d_xA.t(), x) if need_A else None
+        d_x = d_xA @ A if need_x else None
+        return (d_result if need_result else None), d_x, d_A, d_B, None, None
+
+
+def lora_ktail_forward(result, xd, A, B, scaling, no_addmm = False):
+    shape = result.shape
+    out = _LoRAKTail.apply(result.reshape(-1, shape[-1]), xd.reshape(-1, xd.shape[-1]), A, B, scaling, no_addmm)
+    return out.view(shape)

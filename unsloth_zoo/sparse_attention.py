@@ -28,7 +28,7 @@ compressed rows `compress_idxs + seq_len`. It lets the gather kernel read the wi
 
 Backends, first eligible wins (UNSLOTH_SPARSE_ATTN_BACKEND=gather|flex|torch forces one):
   gather  attention-gym gather_attn Triton fwd + bwd (vendored, unsloth_zoo/_vendored/attn_gym), its shared-KV
-          schedule only: capability >= 10, bf16, head_dim <= 128 or 512, heads padded to 16 (not ROCm).
+          schedule only: capability >= 10, bf16, head_dim <= 128 or 512, 1-128 heads (not ROCm).
   triton  Unsloth's index-gather kernel (unsloth_zoo/sparse_mqa_kernel.py): every other CUDA part, fp16 / bf16 (bf16 on
           sm80+), head_dim a power of two up to 512; tiled gather, online softmax, fp32 atomics for dKV.
   flex    torch flex_attention over a membership block mask, sink applied exactly from the logsumexp; eager only,
@@ -145,7 +145,7 @@ def _gather_eligible(q, window = 0):
     load. Its other Triton kernels unroll tl.static_range(TOPK) one row at a time (TOPK a compile key; a TOPK of
     515 compiled for over 6 minutes on B200), so those never run here. Mirrors attn-gym's
     can_use_shared_kv_schedule (capability >= 10, read from q's device; bf16, head_dim <= 128 or 512, window <= 2048,
-    heads padded up to 16, at most 128), narrowed to datacenter Blackwell (capability 10.x / 11.x, the parts it was
+    1 to 128 heads, the kernels masking head rows past H), narrowed to datacenter Blackwell (capability 10.x / 11.x, the parts it was
     written and validated for). sm120 (RTX PRO 6000 / G4 / RTX 50xx: mma.sync, no tcgen05, ~100 KB shared memory)
     and everything below sm100 (T4 / A100 / L4) take the Unsloth Triton kernel instead (sparse_mqa_kernel: one
     compiled variant per head_dim, configs sized to the part's shared memory), never the torch path."""
@@ -241,6 +241,20 @@ def _failure_key(backend, q, k):
     return (backend, q.device.type, q.device.index, q.dtype, q.shape[2], q.shape[3], k)
 
 
+def _not_failed(backend, q, k):
+    """Under compile, match the static key only: a dict lookup on `k` (sequence-dependent sizes) makes Dynamo
+    guard on its value and recompile per sequence length."""
+    if torch.compiler.is_compiling():
+        static = _failure_key(backend, q, None)[:-1]
+        return not any(key[:-1] == static for key in _FAILED)
+    return _failure_key(backend, q, k) not in _FAILED
+
+
+def _deterministic_dispatch():
+    """Automatic dispatch skips the atomic Triton index kernel; keyed on the flag so checkpoint recompute matches."""
+    return torch.are_deterministic_algorithms_enabled()
+
+
 def _order(q, k, backend = None, kv_len = None):
     forced = backend if backend in _BACKENDS else _forced_backend()
     if forced is not None:
@@ -256,7 +270,7 @@ def _order(q, k, backend = None, kv_len = None):
     order.append("torch")
     if torch.compiler.is_compiling():
         return tuple(order)
-    return tuple(b for b in order if b == "torch" or _failure_key(b, q, k) not in _FAILED)
+    return tuple(b for b in order if b == "torch" or _not_failed(b, q, k))
 
 
 def window_topk_idxs(seq_len, window_size, batch, device):
@@ -429,25 +443,20 @@ def sparse_attn_reference(q, kv, attn_sink, topk_idxs, softmax_scale):
     return torch.cat(outs, dim = 1)
 
 
-_MIN_SHARED_HEADS = 16
-
-
 def _single_kv_head(kv):
     return None if kv is None else kv.unsqueeze(1)
 
 
 def _gather_call(q, local_kv, sparse_kv, idxs, attn_sink, softmax_scale, window):
-    """q [b, s, h, d]; KV [b, n, d] expanded over heads with stride 0 (the shared schedule's layout); fewer than 16
-    heads are padded with zero queries and a -inf sink (their outputs are dropped, their gradients are zero)."""
-    b, s, h, d = q.shape
+    """q [b, s, h, d]; KV [b, n, d] as one shared KV head (the shared schedule's layout). Any 1..128 heads run as
+    given: the kernels round their head tile up to 16 rows and mask the rest, so no zero-padded queries."""
+    if q.shape[2] == 0:
+        # gather_attn rejects empty dimensions (the padding to 16 used to hide this).
+        return _connected_zeros(q, local_kv, sparse_kv, attn_sink)
     if attn_sink is None:
-        sink = torch.full((h,), float("-inf"), device = q.device, dtype = torch.float32)
+        sink = torch.full((q.shape[2],), float("-inf"), device = q.device, dtype = torch.float32)
     else:
         sink = attn_sink.float()
-    heads = max(h, _MIN_SHARED_HEADS)
-    if heads != h:
-        q = torch.cat([q, q.new_zeros((b, s, heads - h, d))], dim = 2)
-        sink = torch.cat([sink, sink.new_full((heads - h,), float("-inf"))])
     # TOPK is a constexpr + tuner key and DeepSeek's width varies with length: pad with -1 slots to a power of two
     # (>= 16). Eager only: traced, bit_length would guard on every exact width.
     k = idxs.shape[-1]
@@ -460,7 +469,7 @@ def _gather_call(q, local_kv, sparse_kv, idxs, attn_sink, softmax_scale, window)
         q.transpose(1, 2), _single_kv_head(local_kv), _single_kv_head(sparse_kv), idxs, sink,
         sliding_window_size = int(window), scale = float(softmax_scale),
     )
-    return out.transpose(1, 2)[:, :, :h].contiguous()
+    return out.transpose(1, 2).contiguous()
 
 
 def _sparse_attn_gather(q, kv, attn_sink, topk_idxs, softmax_scale):
@@ -609,6 +618,8 @@ def sparse_attn(q, kv, attn_sink, topk_idxs, softmax_scale, *, backend = None):
         _count("torch")
         return _connected_zeros(q, kv, attn_sink)
     order = _order(q, k, backend, kv.shape[1])
+    if len(order) > 1 and "triton" in order and _deterministic_dispatch():
+        order = tuple(b for b in order if b != "triton")   # automatic order only: a forced one has one entry
     if "flex" in order and not _flex_sink_ok(q, kv, attn_sink):
         order = tuple(b for b in order if b != "flex") or ("torch",)
     for i, backend in enumerate(order):
@@ -640,7 +651,7 @@ def sparse_attn_window(q, window_kv, compress_kv, compress_idxs, attn_sink, soft
     if (compress_idxs.shape[-1] == 0 or compress_kv.shape[1] == 0) and forced in (None, "hd512") and _HAS_TRITON:
         from .sparse_mqa_kernel import window_hd512_attention, window_hd512_supported
         key = ("hd512_window", int(window_size))
-        if window_hd512_supported(q, window_kv) and (forced == "hd512" or _failure_key("hd512", q, key) not in _FAILED):
+        if window_hd512_supported(q, window_kv) and (forced == "hd512" or _not_failed("hd512", q, key)):
             if torch.compiler.is_compiling() or forced == "hd512":
                 out = window_hd512_attention(q, window_kv, attn_sink, softmax_scale, window_size)
                 _count("hd512")
@@ -655,7 +666,7 @@ def sparse_attn_window(q, window_kv, compress_kv, compress_idxs, attn_sink, soft
             forced = None
     key = ("window", int(window_size), compress_idxs.shape[-1])
     use_gather = forced == "gather" or (
-        forced is None and _gather_eligible(q, int(window_size)) and _failure_key("gather", q, key) not in _FAILED)
+        forced is None and _gather_eligible(q, int(window_size)) and _not_failed("gather", q, key))
     if use_gather:
         if torch.compiler.is_compiling() or forced == "gather":
             out = _sparse_attn_window_gather(q, window_kv, compress_kv, compress_idxs, attn_sink, softmax_scale, window_size)
@@ -667,11 +678,14 @@ def sparse_attn_window(q, window_kv, compress_kv, compress_idxs, attn_sink, soft
             return out
         except Exception as error:
             _latch("gather", q, key, error)
-    if forced in (None, "triton") and _HAS_TRITON:
+    # The compressed slots go through the index kernel, whose backward is atomic.
+    has_prior = compress_idxs.shape[-1] > 0 and compress_kv.shape[1] > 0
+    if (forced == "triton" or (forced is None and not (
+            has_prior and _deterministic_dispatch()))) and _HAS_TRITON:
         from .sparse_mqa_kernel import sparse_mqa_window_attention, sparse_mqa_window_supported
         key = ("window", compress_idxs.shape[-1])
         if sparse_mqa_window_supported(q, window_kv) and (forced == "triton" or (
-                _tensor_core_triton(q) and _failure_key("triton", q, key) not in _FAILED)):
+                _tensor_core_triton(q) and _not_failed("triton", q, key))):
             # Banded window kernel over the contiguous window rows + the index kernel over the compressed slots.
             if torch.compiler.is_compiling() or forced == "triton":
                 out = sparse_mqa_window_attention(q, window_kv, compress_kv, compress_idxs, attn_sink, softmax_scale, window_size)
@@ -708,14 +722,14 @@ def sparse_gqa_attn(query, key, value, topk_idxs, softmax_scale, *, backend = No
     groups = hq // hk
     forced = backend if backend in _BACKENDS else _forced_backend()
     folded = query.new_empty((1, 1, groups, dk + dv))
-    kernel_fold = _gather_eligible(folded) or _triton_eligible(folded)
+    kernel_fold = _gather_eligible(folded) or (_triton_eligible(folded) and not _deterministic_dispatch())
     # Flex first where it compiles at the native head dims (QSA's 8 / 2 heads x 256 on G4: 4.1 ms and 0.17 GB vs
     # 36.2 ms and 0.44 GB for the [K | V] fold through the Triton kernel at 4k), the fold otherwise; flex stays out
     # of traced regions (it compiles flex_attention itself).
     if forced == "flex" or (forced is None and _flex_eligible(query.transpose(1, 2), key.shape[2])
                             and _flex_eligible(value.transpose(1, 2)) and not torch.compiler.is_compiling()):
         key_ = ("gqa_flex", dk, dv)
-        if forced == "flex" or _failure_key("flex", query.transpose(1, 2), key_) not in _FAILED:
+        if forced == "flex" or _not_failed("flex", query.transpose(1, 2), key_):
             try:
                 out = _sparse_gqa_flex(query, key, value, topk_idxs, softmax_scale)
                 _count("flex")
@@ -730,8 +744,10 @@ def sparse_gqa_attn(query, key, value, topk_idxs, softmax_scale, *, backend = No
     q = torch.cat([q, q.new_zeros((b * hk, s, groups, dv))], dim = -1)
     kv = torch.cat([key, value], dim = -1).reshape(b * hk, key.shape[2], dk + dv)
     sink = torch.full((groups,), float("-inf"), device = query.device, dtype = torch.float32)
-    if hk > 1 and backend != "torch" and forced in (None, "triton") and _triton_eligible(q, forced == "triton") and (
-            forced == "triton" or _failure_key("triton", q, topk_idxs.shape[-1]) not in _FAILED):
+    deterministic = forced is None and _deterministic_dispatch()
+    if hk > 1 and backend != "torch" and forced in (None, "triton") and not deterministic and _triton_eligible(
+            q, forced == "triton") and (
+            forced == "triton" or _not_failed("triton", q, topk_idxs.shape[-1])):
         # The Triton kernel reads one index row per hk folded batches: no [b * hk, s, K] repeated copy kept for
         # backward (128 MB per layer at 4k tokens with K = 2051, hk = 2).
         from .sparse_mqa_kernel import sparse_mqa_attention
@@ -759,7 +775,7 @@ def sparse_gqa_fast_path(query, key, value):
         return True
     groups = query.shape[1] // key.shape[1]
     folded = query.new_empty((1, 1, groups, key.shape[-1] + value.shape[-1]))
-    if _gather_eligible(folded) or _triton_eligible(folded):
+    if _gather_eligible(folded) or (_triton_eligible(folded) and not _deterministic_dispatch()):
         return True
     # Same policy as sparse_gqa_attn: flex only outside traced regions.
     return (not torch.compiler.is_compiling() and _flex_eligible(query.transpose(1, 2), key.shape[2])
