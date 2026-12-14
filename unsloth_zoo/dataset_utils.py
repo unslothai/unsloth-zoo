@@ -477,21 +477,25 @@ def get_chat_template_parts(tokenizer):
                 _full = ""
                 # Templates that check a result's name against its call get the call's name instead; a system
                 # message goes first unless the template refuses one.
-                for _sys, _name in ((True, _TN), (True, _fn), (False, _TN), (False, _fn)):
+                for _sys, _name, _rw in [(a, b, c) for c in (_str, _lst) for a, b in
+                                         ((True, _TN), (True, _fn), (False, _TN), (False, _fn))]:
                     try:
                         _full = render_tok.apply_chat_template(
                             ([{"role": "system", "content": uwrap(_S)}] if _sys else []) +
                             [{"role": "user", "content": uwrap(U)},
                              {"role": "assistant", "content": "", "tool_calls": [
                                  {"type": "function", "id": "call0", "function": {"name": _fn, "arguments": {}}}]},
-                             {"role": "tool", "tool_call_id": "call0", "name": _name, "content": _R},
+                             {"role": "tool", "tool_call_id": "call0", "name": _name, "content": _rw(_R)},
                              {"role": "assistant", "content": awrap(A)}, {"role": "user", "content": uwrap(U)}],
                             tools = [{"type": "function", "function": {
                                 "name": _fn, "description": "Probe.", "parameters": {"type": "object", "properties": {}}}}],
                             tokenize = False,
                         )
                         # A template rendering system like the model's own messages cannot tell them apart anyway.
-                        if not _sys or (_S in _full and not _full[:_full.find(_S)].endswith(_orig_response)): break
+                        # Every probe must survive: a dropped tool result would pass as masked.
+                        if all(x in _full for x in (U, _R, A)) and \
+                            (not _sys or (_S in _full and not _full[:_full.find(_S)].endswith(_orig_response))): break
+                        _full = ""
                     except Exception:
                         continue
                 def _opens_other(m):
@@ -1176,6 +1180,15 @@ def train_on_responses_only(
         response_part    = tokenizer._unsloth_output_part
     pass
 
+    # Markers handed back from get_chat_template_parts keep its per-part span joining.
+    _detected_parts = False
+    if not _auto_parts and not getattr(_validating_parts, "on", False):
+        try:
+            _detected = get_chat_template_parts(processor)
+            _detected_parts = (_detected[0].strip(), _detected[1].strip()) == (instruction_part.strip(), response_part.strip())
+        except Exception:
+            pass
+
     # Get most common tokens since tokenizers can tokenize stuff differently!
     Q_must, Q_left, Q_right = _find_common_token_ids(instruction_part, tokenizer, force_match)
     A_must, A_left, A_right = _find_common_token_ids(response_part,    tokenizer, force_match)
@@ -1298,7 +1311,7 @@ def train_on_responses_only(
     # joined only when the rendered template ends a turn with special tokens no inner part ends with (Inkling
     # <|content_model_end_sampling|>, Muse Glimmer <|eot|>); a part after one of them starts a new turn.
     part_spans, turn_end_ids = False, {eos_token_id}
-    if _auto_parts:
+    if _auto_parts or _detected_parts:
         _render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
         _probe = "⁠PARTPROBE⁠"
         _str, _lst = (lambda s: s), (lambda s: [{"type": "text", "text": s}])

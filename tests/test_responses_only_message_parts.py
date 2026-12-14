@@ -621,5 +621,30 @@ def test_turn_terminator_before_a_plain_added_closer_ends_the_turn():
     assert "ATWO" in trained and "AONE" not in trained, trained
 
 
+def test_tool_result_dropped_from_a_string_probe_keeps_the_full_marker():
+    # Tool content is iterated as parts: a plain string result renders as nothing instead of raising.
+    tok = _tokenizer(TOOL_SHARED_SPECIALS)
+    tok.chat_template = TOOL_SHARED.replace(
+        "{{ '<|start|>tool<|message|>' + m['content'] + '<|eot|>' }}",
+        "{{ '<|start|>tool<|message|>' }}{%- for c in m['content'] %}{{ c['text'] }}{%- endfor %}{{ '<|eot|>' }}",
+    )
+    ins, res = get_chat_template_parts(tok)
+    msgs = [dict(m, content = [{"type": "text", "text": m["content"]}]) if m["role"] == "tool" else m for m in MSGS]
+    text = tok.apply_chat_template(msgs, tokenize = False)
+    ids = tok(text, add_special_tokens = False).input_ids
+    fn = train_on_responses_only(None, instruction_part = ins, response_part = res, tokenizer = tok, return_function = True)
+    labels = fn({"input_ids": [ids]})["labels"][0]
+    trained = tok.decode([i for i, label in zip(ids, labels) if label != -100])
+    assert "TOOLRESULT" in text and "TOOLRESULT" not in trained and "ANSWERONE" in trained, trained
+
+
+def test_detected_markers_passed_back_keep_parts_joined():
+    tok = _tokenizer(INKLING_SPECIALS)
+    tok.chat_template = INKLING_EMPTY_TEXT
+    ins, res = get_chat_template_parts(tok)
+    trained = _parallel_calls_trained(tok, instruction_part = ins, response_part = res)
+    assert "fnone" in trained and "fntwo" in trained, trained
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v", "-s"]))
