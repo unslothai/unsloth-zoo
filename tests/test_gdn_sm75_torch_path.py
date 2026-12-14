@@ -138,14 +138,38 @@ def test_compiles_fullgraph_one_graph_for_every_length():
     torch._dynamo.reset()
     counters.clear()
     f = torch.compile(G.torch_chunk_gated_delta_rule, backend = "aot_eager", fullgraph = True, dynamic = True)
-    for T in (70, 130):
+    for T in (128, 70, 130):
         ins = [x.float().requires_grad_() for x in _inputs(1, T, 2, 2, 16, 8)[:5]]
         o, _ = f(*ins, use_qk_l2norm_in_kernel = True)
         o_eager, _ = G.torch_chunk_gated_delta_rule(*ins, use_qk_l2norm_in_kernel = True)
         torch.testing.assert_close(o, o_eager, atol = 1e-6, rtol = 1e-5)
         o.sum().backward()
     assert sum(counters["graph_break"].values()) == 0
-    assert counters["stats"]["unique_graphs"] <= 2
+    assert counters["stats"]["unique_graphs"] == 1
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_padding_saves_no_padded_activation_for_backward(compiled):
+    """Neither pad to whole chunks (eager cat, compiled gather) leaves a flat [B, N * C, H, *] / [B, H, N * C, *]
+    float tensor for backward: compiled, the min-cut partitioner must save the caller's inputs and recompute the pad
+    (index_put / index_copy pads cannot be recomputed and saved four padded float32 activations per call)."""
+    torch._dynamo.reset()
+    T, padded = 100, 128
+    ins = [x.half().requires_grad_() for x in _inputs(1, T, 2, 2, 16, 8)[:5]]
+    fn = G.torch_chunk_gated_delta_rule
+    if compiled:
+        fn = torch.compile(fn, backend = "aot_eager_decomp_partition", fullgraph = True, dynamic = True)
+    saved = []
+
+    def pack(t):
+        saved.append((tuple(t.shape), t.dtype))
+        return t
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+        o, _ = fn(*ins, use_qk_l2norm_in_kernel = True)
+    o.float().sum().backward()
+    flat = [s for s in saved if s[1].is_floating_point and len(s[0]) == 4 and padded in s[0][1:3]]
+    assert flat == []
 
 
 def test_packed_rows_compile_fullgraph_across_document_counts():
@@ -154,7 +178,7 @@ def test_packed_rows_compile_fullgraph_across_document_counts():
     torch._dynamo.reset()
     counters.clear()
     f = torch.compile(G.torch_chunk_gated_delta_rule, backend = "aot_eager", fullgraph = True, dynamic = True)
-    for lengths in ([70, 50], [1, 64, 65, 7]):
+    for lengths in ([64, 64], [70, 50], [1, 64, 65, 7]):
         T = sum(lengths)
         cu = torch.tensor([0] + list(torch.tensor(lengths).cumsum(0)), dtype = torch.int32)
         ins = [x.float().requires_grad_() for x in _inputs(1, T, 2, 2, 16, 8)[:5]]
@@ -163,7 +187,44 @@ def test_packed_rows_compile_fullgraph_across_document_counts():
         torch.testing.assert_close(o, o_eager, atol = 1e-6, rtol = 1e-5)
         o.sum().backward()
     assert sum(counters["graph_break"].values()) == 0
-    assert counters["stats"]["unique_graphs"] <= 2
+    assert counters["stats"]["unique_graphs"] == 1
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_inductor_backward_column_slices_across_lengths(packed):
+    """q / k / v as column slices of one fused activation: one dynamic Inductor graph serves every length, aligned to
+    the chunk or not (a recompile doubles the cold Inductor compile)."""
+    from torch._dynamo.utils import counters
+    torch._dynamo.reset()
+    counters.clear()
+    H, K, V = 2, 16, 16
+    D = 2 * H * K + H * V
+
+    def f(mixed, g, beta, cu):
+        B, T, _ = mixed.shape
+        q, k, v = torch.split(mixed.transpose(1, 2).contiguous().transpose(1, 2), [H * K, H * K, H * V], dim = -1)
+        q, k, v = q.reshape(B, T, H, K), k.reshape(B, T, H, K), v.reshape(B, T, H, V)
+        return G.torch_chunk_gated_delta_rule(q, k, v, g, beta, use_qk_l2norm_in_kernel = True, cu_seqlens = cu)[0]
+
+    cf = torch.compile(f, backend = "inductor", dynamic = True)
+    gen = torch.Generator().manual_seed(0)
+    for T in (128, 200):
+        ins = (
+            torch.randn(1, T, D, generator = gen).half(),
+            -torch.rand(1, T, H, generator = gen),
+            torch.rand(1, T, H, generator = gen).half(),
+        )
+        cu = torch.tensor([0, T // 3, T], dtype = torch.int32) if packed else None
+        a = [x.clone().requires_grad_() for x in ins]
+        b = [x.clone().requires_grad_() for x in ins]
+        o = cf(*a, cu)
+        grads = torch.autograd.grad(o.float().square().sum(), a)
+        o_ref = f(*b, cu)
+        refs = torch.autograd.grad(o_ref.float().square().sum(), b)
+        torch.testing.assert_close(o.float(), o_ref.float(), atol = 2e-3, rtol = 2e-3)
+        for x, y in zip(grads, refs):
+            torch.testing.assert_close(x.float(), y.float(), atol = 2e-3, rtol = 2e-3)
+    assert counters["stats"]["unique_graphs"] == 1
 
 
 def _fake_fla(monkeypatch):
@@ -309,12 +370,12 @@ def test_sm75_budget_compiles_without_graph_break(monkeypatch):
     counters.clear()
     fn = package.chunk_gated_delta_rule
     f = torch.compile(lambda *a: fn(*a, use_qk_l2norm_in_kernel = True)[0], backend = "aot_eager", fullgraph = True, dynamic = True)
-    for T in (70, 130, 200):
+    for T in (128, 70, 200):
         ins = [x.float().requires_grad_() for x in _inputs(1, T, 2, 2, 16, 8)[:5]]
         o = f(*ins)
         o.sum().backward()
     assert sum(counters["graph_break"].values()) == 0 and calls == []
-    assert counters["stats"]["unique_graphs"] <= 2
+    assert counters["stats"]["unique_graphs"] == 1
     g = torch.compile(lambda *a: fn(*a, use_qk_l2norm_in_kernel = True)[0], backend = "aot_eager", dynamic = True)
     ins = [x.float() for x in _inputs(1, 201, 2, 2, 16, 8)[:5]]
     assert g(*ins) == "fla" and len(calls) == 1

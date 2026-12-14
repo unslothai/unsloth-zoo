@@ -51,6 +51,8 @@ def _no_blas_workspace():
 @pytest.fixture(autouse = True)
 def _triton_never_fell_back():
     # A silent torch fallback would pass every accuracy test; no test may leave a device marked broken.
+    # Seeded: the torch.randn draws in the tests are otherwise unseeded.
+    torch.manual_seed(0)
     yield
     broken = set(fl._TRITON_BROKEN)
     fl._TRITON_BROKEN.clear()
@@ -229,9 +231,13 @@ def test_logprobs_match_fp64_oracle(device, train_head, with_bias, ent_grad, T, 
         robj = (ref[0] * g).sum() + ((ref[1] * ge).sum() if ent_grad else 0)
         grads = torch.autograd.grad(obj, _leaves(h, w, b))
         refs = torch.autograd.grad(robj, _leaves(hd, wd, bd))
+        gtol = tol
+        if dtype == torch.bfloat16 and (fl._IS_HIP or not fl._fp32_out_ok(h.device, dtype)):
+            # No fp32-out half GEMM (torch < 2.8, ROCm): bf16 GEMM partials round before the fp32 sum (torch 2.6, L4: worst 2.24x tol).
+            gtol = 4 * tol
         for x, y in zip(grads, refs):
             assert x.dtype == dtype
-            _close(x, y, tol, f"grad {dtype}")
+            _close(x, y, gtol, f"grad {dtype}")
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -1146,7 +1152,11 @@ def test_frozen_head_entropy_gradient_keeps_fp32_recompute():
     w.requires_grad_(True)
     lp, ent = fused_linear_logprobs(h, w, t, return_entropy = True)
     (lp.sum() + ent.sum()).backward()
-    assert fl.CALLS["exact_top"] > exact
+    # Exact-top needs an fp32-out half GEMM (torch.mm out_dtype, absent in torch 2.6).
+    if fl._fp32_out_ok(h.device, dtype):
+        assert fl.CALLS["exact_top"] > exact
+    else:
+        assert fl.CALLS["exact_top"] == exact
 
 
 @CUDA

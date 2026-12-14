@@ -83,6 +83,25 @@ def test_cpu_compile_auto_admits_gemma3_text_only_where_it_pays(monkeypatch):
     assert loader._cpu_compile_wanted(gemma3) == "explicit"
 
 
+@pytest.mark.parametrize("build, eager", [("win-amd64", True), ("win32", True), ("win-arm64", False)])
+def test_windows_x64_stays_eager_windows_on_arm_takes_the_gate(monkeypatch, build, eager):
+    """Windows x64 measured slower compiled, Windows on Arm faster: auto mode and its gate run there as on Linux."""
+    import functools
+    import platform
+    import sysconfig
+    from unsloth_zoo.cpu import loader, runtime
+    import transformers
+    monkeypatch.delenv("UNSLOTH_CPU_COMPILE", raising = False)
+    monkeypatch.setattr(loader.sys, "platform", "win32")
+    monkeypatch.setattr(runtime, "cpu_machine", functools.cache(runtime.cpu_machine.__wrapped__))
+    monkeypatch.setattr(sysconfig, "get_platform", lambda: build)
+    # Emulated x64 Python on an Arm laptop: platform.machine() names the CPU, the build decides.
+    monkeypatch.setattr(platform, "machine", lambda: "ARM64")
+    assert loader._windows_host() is eager
+    qwen3 = _tiny(transformers.Qwen3ForCausalLM, transformers.Qwen3Config)
+    assert loader._cpu_compile_wanted(qwen3) == (None if eager else "auto")
+
+
 def test_compile_layers_finds_gemma3_text_decoder(monkeypatch):
     """transformers 4.x Gemma3ForCausalLM declares base_model_prefix "language_model" but keeps its decoder in
     `model`: compile_cpu_layers compiled 0 layers there, even under UNSLOTH_CPU_COMPILE=1."""
@@ -242,14 +261,15 @@ def _host(monkeypatch, apple):
 
 
 @pytest.mark.parametrize("step_s, steps_left, expected", [
-    (8.0, 58, False),     # Qwen3-0.6B notebook (60 steps): under the 100-step floor, whatever the saving
-    (30.0, 98, False),    # slow steps still stay eager under the floor (84 s "saved" > 45 s)
+    (8.0, 58, False),     # Qwen3-0.6B notebook (60 steps): 32 s saved < 45 s
+    (30.0, 98, True),     # slow steps repay the cold compile within 98 steps: 206 s saved > 45 s
     (1.5, 400, False),    # Qwen3-0.6B on a 2 vCPU runner: 42 s saved < 45 s
     (1.5, 500, True),     # 52.5 s saved
     (2.0, 28, False),     # a 30-step smoke test
     (30.0, 0, False),     # nothing left
 ])
 def test_compile_gate_arithmetic(monkeypatch, step_s, steps_left, expected):
+    monkeypatch.delenv("UNSLOTH_CPU_COMPILE_COST_MODEL", raising = False)
     from unsloth_zoo.cpu import trainer
     _host(monkeypatch, apple = False)
     monkeypatch.delenv("UNSLOTH_CPU_COMPILE_COST_S", raising = False)
@@ -257,18 +277,21 @@ def test_compile_gate_arithmetic(monkeypatch, step_s, steps_left, expected):
     worth, saved, cost = trainer._compile_worth_it(step_s, steps_left)
     assert worth is expected and cost == 45.0 and saved == pytest.approx(0.07 * step_s * max(0, steps_left))
     monkeypatch.setenv("UNSLOTH_CPU_COMPILE_COST_S", "10")
+    assert trainer._compile_worth_it(step_s, steps_left)[0] is (0.07 * step_s * steps_left > 10)
+    monkeypatch.setenv("UNSLOTH_CPU_COMPILE_COST_MODEL", "0")  # kill switch: the fixed 100-step floor again
     assert trainer._compile_worth_it(step_s, steps_left)[0] is (steps_left >= 100 and 0.07 * step_s * steps_left > 10)
 
 
 @pytest.mark.parametrize("step_s, steps_left, apple, expected", [
     (0.76, 298, True, True),      # Qwen3-0.6B, M5 Max: compile measured faster
     (0.38, 298, True, True),      # Gemma 3 270M: 7.9 s saved > 7 s
-    (0.76, 58, True, False),      # under the 100-step floor
+    (0.76, 58, True, False),      # 3.1 s saved < 7 s
     (0.38, 58, True, False),
     (0.38, 200, True, False),     # 5.3 s saved < 7 s
     (0.76, 298, False, False),    # off Apple Silicon: 45 s
 ])
 def test_compile_gate_apple_silicon_cost(monkeypatch, step_s, steps_left, apple, expected):
+    monkeypatch.delenv("UNSLOTH_CPU_COMPILE_COST_MODEL", raising = False)
     from unsloth_zoo.cpu import trainer
     monkeypatch.delenv("UNSLOTH_CPU_COMPILE_COST_S", raising = False)
     monkeypatch.delenv("UNSLOTH_CPU_COMPILE_SAVING", raising = False)
@@ -279,7 +302,29 @@ def test_compile_gate_apple_silicon_cost(monkeypatch, step_s, steps_left, apple,
     assert trainer._compile_worth_it(step_s, steps_left)[0] is False
 
 
+@pytest.mark.parametrize("apple, record, cost_env, kill, expected", [
+    (True, False, None, False, False),    # Apple, nothing measured: the 100-step floor keeps 20 steps eager
+    (True, False, "bad", False, False),   # an unparseable override is no override
+    (True, True, None, False, True),      # a measured record decides
+    (True, False, "1", False, True),      # so does an explicit cost
+    (False, True, None, True, False),     # kill switch: the floor everywhere
+    (False, True, None, False, True),     # off Apple: no floor
+])
+def test_compile_gate_apple_floor_until_measured(monkeypatch, apple, record, cost_env, kill, expected):
+    from unsloth_zoo.cpu import trainer
+    for name in ("UNSLOTH_CPU_COMPILE_COST_MODEL", "UNSLOTH_CPU_COMPILE_COST_S", "UNSLOTH_CPU_COMPILE_SAVING"):
+        monkeypatch.delenv(name, raising = False)
+    if cost_env is not None:
+        monkeypatch.setenv("UNSLOTH_CPU_COMPILE_COST_S", cost_env)
+    if kill:
+        monkeypatch.setenv("UNSLOTH_CPU_COMPILE_COST_MODEL", "0")
+    _host(monkeypatch, apple)
+    record = {"cost_s": 1.0, "cold": False, "saving": 0.07} if record else None
+    assert trainer._compile_worth_it(10.0, 20, record = record)[0] is expected  # 14 s saved beats a 1-7 s cost
+
+
 def test_compile_gate_saving_shrinks_with_width(monkeypatch):
+    monkeypatch.delenv("UNSLOTH_CPU_COMPILE_COST_MODEL", raising = False)
     from types import SimpleNamespace
     from unsloth_zoo.cpu import trainer
     _host(monkeypatch, apple = False)
@@ -295,11 +340,16 @@ def test_compile_gate_saving_shrinks_with_width(monkeypatch):
     assert trainer._compile_saving(model(4096)) == pytest.approx(0.2)
 
 
-def _gate_run(monkeypatch, tmp_path, max_steps, cost, min_steps = 0):
+def _gate_run(monkeypatch, tmp_path, max_steps, cost, min_steps = 0, slow = None, tracker = None):
     from datasets import Dataset
     from transformers import TrainingArguments
     from unsloth_zoo.cpu import loader, trainer
     monkeypatch.setattr(trainer, "_COMPILE_MIN_STEPS", min_steps)
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
+    if min_steps:
+        monkeypatch.setenv("UNSLOTH_CPU_COMPILE_COST_MODEL", "0")
+    else:
+        monkeypatch.delenv("UNSLOTH_CPU_COMPILE_COST_MODEL", raising = False)
     monkeypatch.delenv("UNSLOTH_CPU_COMPILE", raising = False)
     monkeypatch.setattr(loader, "_windows_host", lambda: False)  # the gate itself is what is tested
     monkeypatch.setenv("UNSLOTH_CPU_COMPILE_COST_S", str(cost))
@@ -315,6 +365,16 @@ def _gate_run(monkeypatch, tmp_path, max_steps, cost, min_steps = 0):
                              report_to = "none", use_cpu = True, save_strategy = "no", logging_strategy = "no")
     t = Trainer(model = model, args = args, train_dataset = data)
     assert trainer._install_compile_gate(t) is True
+    if slow or tracker is not None:
+        import time
+        from transformers import TrainerCallback
+
+        class _Steps(TrainerCallback):  # runs after the gate's step begin: inside its timed window
+            def on_step_begin(self, args, state, control, **kwargs):
+                if tracker is not None:
+                    tracker["step"] = state.global_step + 1
+                time.sleep((slow or {}).get(state.global_step + 1, 0))
+        t.add_callback(_Steps())
     t.train()
     return compiled, model
 
@@ -334,6 +394,119 @@ def test_compile_gate_floor_keeps_short_run_eager_even_when_free(monkeypatch, tm
 def test_compile_gate_long_enough_run_compiles(monkeypatch, tmp_path):
     compiled, model = _gate_run(monkeypatch, tmp_path, max_steps = 4, cost = 0)
     assert compiled == [model]
+
+
+def test_compile_gate_record_round_trip(monkeypatch, tmp_path):
+    """A record written next to the Inductor cache replaces the default cost and saving for the same model only."""
+    import transformers
+    from unsloth_zoo.cpu import trainer
+    _host(monkeypatch, apple = False)
+    monkeypatch.delenv("UNSLOTH_CPU_COMPILE_COST_S", raising = False)
+    monkeypatch.delenv("UNSLOTH_CPU_COMPILE_SAVING", raising = False)
+    monkeypatch.delenv("UNSLOTH_CPU_COMPILE_COST_MODEL", raising = False)
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path))
+    path = trainer._compile_record_path()
+    if path is None:
+        pytest.skip(reason = "no FX graph cache in this torch, so there is nothing for a record to describe")
+    assert os.path.dirname(path) == str(tmp_path)
+    model = _tiny(transformers.LlamaForCausalLM, transformers.LlamaConfig)
+    other = _tiny(transformers.LlamaForCausalLM, transformers.LlamaConfig, num_hidden_layers = 3)
+    key = trainer._compile_key(model, 512)
+    assert key != trainer._compile_key(model, 1024) and key != trainer._compile_key(other, 512)
+    assert trainer._compile_key(model, 512, 1) != trainer._compile_key(model, 512, 2)
+    assert trainer._compile_key(model, 512, 1, "bf16") != trainer._compile_key(model, 512, 1)
+    monkeypatch.setenv("UNSLOTH_CPU_COMPILE_DYNAMIC", "0")
+    assert trainer._compile_record_path() is None  # static shapes recompile per length: nothing to predict
+    monkeypatch.delenv("UNSLOTH_CPU_COMPILE_DYNAMIC")
+    attention = model.config._attn_implementation
+    model.config._attn_implementation = "sdpa" if attention == "eager" else "eager"
+    assert trainer._compile_key(model, 512) != key
+    model.config._attn_implementation = attention
+    frozen = _tiny(transformers.LlamaForCausalLM, transformers.LlamaConfig)
+    next(frozen.parameters()).requires_grad_(False)  # another adapter rank / target set trains other weights
+    assert trainer._compile_key(frozen, 512) != key
+    dropped = _tiny(transformers.LlamaForCausalLM, transformers.LlamaConfig)
+    dropped.model.layers[0].dropout = torch.nn.Dropout(0.1)  # another lora_dropout rebuilds the graphs
+    assert trainer._compile_key(dropped, 512) != key
+    assert trainer._read_compile_record(path, key) is None
+    trainer._write_compile_record(path, key, {"cost_s": 14.0, "cold": True, "saving": 0.19})
+    record = trainer._read_compile_record(path, key)
+    assert record["cost_s"] == 14.0 and trainer._read_compile_record(path, trainer._compile_key(other, 512)) is None
+    # 20-step run at 2.4 s / step: 18 steps left save 8.2 s; the cached kernels make it a ~4.2 s warm compile.
+    worth, saved, cost = trainer._compile_worth_it(2.4, 18, model, record)
+    assert worth and cost == pytest.approx(14.0 * trainer._COMPILE_WARM_FRACTION) and saved == pytest.approx(0.19 * 2.4 * 18)
+    assert trainer._compile_worth_it(2.4, 18, model, None)[0] is False  # no record: the 45 s default
+    warm = {"cost_s": 3.0, "cold": False, "saving": 0.19}
+    assert trainer._compile_worth_it(2.4, 18, model, warm)[2] == 3.0
+    slower = {"cost_s": 3.0, "cold": False, "saving": -0.05}  # measured slower compiled: stays eager however long
+    assert trainer._compile_worth_it(2.4, 10_000, model, slower)[0] is False
+    monkeypatch.setenv("UNSLOTH_CPU_COMPILE_COST_S", "")  # an empty override does not hide the record
+    assert trainer._compile_worth_it(2.4, 18, model, record)[0]
+    monkeypatch.setenv("UNSLOTH_CPU_COMPILE_COST_S", "100")  # explicit overrides still win over a record
+    assert trainer._compile_worth_it(2.4, 18, model, record)[0] is False
+    monkeypatch.delenv("UNSLOTH_CPU_COMPILE_COST_S")
+    monkeypatch.setenv("UNSLOTH_CPU_COMPILE_COST_MODEL", "0")  # kill switch: records ignored, floor back
+    assert trainer._compile_worth_it(2.4, 18, model, record)[0] is False
+    with open(path, "w") as file:
+        file.write("not json")
+    assert trainer._read_compile_record(path, key) is None
+    if hasattr(getattr(torch.compiler, "config", None), "force_disable_caches"):
+        with torch.compiler.config.patch(force_disable_caches = True):
+            assert trainer._compile_record_path() is None  # nothing reusable: every compile is cold
+
+
+def test_compile_gate_measures_and_records(monkeypatch, tmp_path):
+    """After compiling, the gate times the compiled steps and records cost and saving for the next run."""
+    from unsloth_zoo.cpu import trainer
+    monkeypatch.delenv("UNSLOTH_CPU_COMPILE_COST_MODEL", raising = False)
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
+    if trainer._compile_record_path() is None:
+        pytest.skip(reason = "no FX graph cache in this torch, so there is nothing for a record to describe")
+    # Graphs after each step: three eager steps, then two steps that add graphs (first compile, one dynamic-shape
+    # recompile), then steady compiled steps. The eager steps and the compiling steps are made slow.
+    tracker = {"step": 0}
+    monkeypatch.setattr(trainer, "_graph_count", lambda: min(2, max(0, tracker["step"] - 3)))
+    monkeypatch.setattr(trainer, "_layers_compiled", lambda model: still_compiled)
+    path = trainer._compile_record_path()
+    max_steps = trainer._COMPILE_DECIDE_STEP + 2 + trainer._COMPILE_RECORD_STEPS
+    slow = {2: 1.0, 3: 1.0, 4: 2.0, 5: 2.0}
+
+    def run(**kwargs):
+        tracker["step"] = 0
+        return _gate_run(monkeypatch, tmp_path, max_steps = max_steps, cost = 0, tracker = tracker, **kwargs)
+    still_compiled = False  # the loader fell back to eager after a compile error: nothing to record
+    compiled, model = run(slow = slow)
+    assert compiled == [model] and not os.path.exists(path)
+    still_compiled = True
+    compiled, model = run(slow = slow)
+    assert compiled == [model]
+    with open(path) as file:
+        records = json.load(file)
+    (entry,) = records.values()
+    assert entry["cold"] is True and entry["cost_s"] >= 3.0 and entry["saving"] > 0  # two compiling steps of ~2 s
+    assert entry["eager_us_per_token"] > entry["compiled_us_per_token"] > 0  # per token: batch lengths may differ
+    # Same process again: Dynamo reuses its graphs (none added), so the recorded compile cost is kept, not zeroed.
+    monkeypatch.setattr(trainer, "_graph_count", lambda: 2)
+    monkeypatch.setenv("UNSLOTH_CPU_COMPILE_SAVING", "0.5")  # whatever the first run measured
+    _write_compile_record = trainer._write_compile_record
+    written = []
+    monkeypatch.setattr(trainer, "_write_compile_record", lambda *a: written.append(a[2]) or _write_compile_record(*a))
+    run(slow = {2: 1.0, 3: 1.0})
+    assert written and written[0]["cost_s"] == entry["cost_s"] and written[0]["cold"] is entry["cold"]
+    # A measured slowdown is not persisted: the record goes and the defaults decide the next run.
+    monkeypatch.setattr(trainer, "_graph_count", lambda: min(2, max(0, tracker["step"] - 3)))
+    run(slow = {step: 1.0 for step in range(4, max_steps + 1)})
+    with open(path) as file:
+        assert json.load(file) == {}
+
+
+def test_compile_gate_kill_switch_decides_at_step_two(monkeypatch, tmp_path):
+    """UNSLOTH_CPU_COMPILE_COST_MODEL=0 keeps the old decision after step 2."""
+    from unsloth_zoo.cpu import trainer
+    seen = []
+    monkeypatch.setattr(trainer, "_compile_worth_it", lambda seconds, left, *a: seen.append(left) or (False, 0, 0))
+    _gate_run(monkeypatch, tmp_path, max_steps = 4, cost = 0, min_steps = 100)
+    assert seen == [2]
 
 
 def test_compile_gate_not_installed_when_overridden(monkeypatch):

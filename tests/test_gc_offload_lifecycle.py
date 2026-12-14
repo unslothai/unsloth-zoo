@@ -802,3 +802,108 @@ def test_stats_reset_zeroes_every_counter(G, fake):
     offloader.stats["kept"] = 3
     G.get_activation_offload_stats(reset = True)
     assert all(v == 0 for v in offloader.stats.values())
+
+
+# ---- One host copy of a tensor several checkpoints save (cross-attention states, encoder outputs, shared KV).
+
+class _CrossLayer(torch.nn.Module):
+    def __init__(self, d = 16):
+        super().__init__()
+        self.a = torch.nn.Linear(d, d)
+        self.b = torch.nn.Linear(d, d)
+
+    def forward(self, h, enc):
+        return h + torch.tanh(self.a(h) + self.b(enc).mean(1, keepdim = True))
+
+
+def _cross_run(layers, h0, enc0, hooks, bump = False):
+    h, enc = h0, enc0 * 1.0  # one tensor every layer saves, needing grad through enc0
+    for i, layer in enumerate(layers):
+        if bump and i == 2:
+            enc.mul_(1.0)  # an in-place change between checkpoints: a new version, never shared
+        if hooks is None:
+            h = ckpt.checkpoint(layer, h, enc, use_reentrant = False)
+        else:
+            with hooks():
+                h = ckpt.checkpoint(layer, h, enc, use_reentrant = False)
+    h.square().mean().backward()
+    return _grads(layers, h0, enc0)
+
+
+@pytest.mark.parametrize("env", _params(), indirect = True)
+def test_a_tensor_saved_by_every_checkpoint_is_copied_to_the_host_once(env):
+    torch.manual_seed(0)
+    n = 5
+    layers = torch.nn.ModuleList([_CrossLayer() for _ in range(n)]).to(env["device"])
+    h0 = _input(env["device"], 2, 3, 16, seed = 1)
+    enc0 = _input(env["device"], 2, 7, 16, seed = 2)
+    ref = _cross_run(layers, h0, enc0, None)
+    offloader = env["new"]()
+    for _ in range(2):  # sharing is per forward: the second step copies once again
+        offloader.stats = env["G"]._new_offload_stats()
+        _assert_same(_cross_run(layers, h0, enc0, offloader.hooks), ref)
+        stats = offloader.stats
+        enc_bytes = enc0.numel() * enc0.element_size()
+        if env["stream"] and env["mode"] == "stream1":
+            # The newest record stays on the device by reference; every older one reaches the host.
+            assert stats["shared"] >= n - 2, stats
+        else:
+            assert stats["shared"] == n - 1, stats
+        assert stats["shared_bytes"] == stats["shared"] * enc_bytes, stats
+        assert stats["restored"] == stats["offloaded"] + stats["shared"], stats
+    _settle(env)
+    assert env["G"]._test_ledger["live"] == 0
+    if env["backend"] == "fake":
+        assert not _live(offloader.host_refs)
+
+
+def test_only_the_same_bytes_are_shared(G, fake):
+    """Same storage, view and version only: an in-place change, another view or another tensor copies again."""
+    offloader = fake()
+    offloader.begin_forward()
+    x = _input("cpu", 4, 16, seed = 1) * 1.0
+    first = offloader.pack(x)
+    assert offloader.pack(x).host is first.host  # the same tensor again: shared
+    assert offloader.pack(x.view(16, 4)).host is not first.host  # another view of the storage
+    assert offloader.pack(x[:2]).host is not first.host
+    assert offloader.pack(x * 1.0).host is not first.host  # equal values, other storage
+    with torch.no_grad():
+        x.add_(0)  # a new version
+    bumped = offloader.pack(x)
+    assert bumped.host is not first.host
+    assert offloader.pack(x).host is bumped.host
+    assert offloader.stats["shared"] == 2, offloader.stats
+    offloader.begin_forward()  # a new forward never reuses the last one's copies
+    record = offloader.pack(x)
+    assert record.host is not bumped.host and offloader.stats["shared"] == 2
+    # Parameters stay on the device; copied (UNSLOTH_GC_OFFLOAD_PARAMS=1) they never share: FSDP2 frees and refills
+    # their storage without a version bump.
+    weight = torch.nn.Parameter(torch.randn(4, 16))
+    kept = offloader.pack(weight)
+    assert kept.resident and kept.host is None and offloader.stats["kept_param"] == 1
+    offloader.offload_params = True
+    assert offloader.pack(weight).host is not offloader.pack(weight).host
+    assert offloader.stats["shared"] == 2
+
+
+def test_share_kill_switch_copies_every_save(G, fake, monkeypatch):
+    monkeypatch.setenv("UNSLOTH_GC_OFFLOAD_SHARE", "0")
+    torch.manual_seed(0)
+    layers = torch.nn.ModuleList([_CrossLayer() for _ in range(4)])
+    h0, enc0 = _input("cpu", 2, 3, 16, seed = 1), _input("cpu", 2, 7, 16, seed = 2)
+    ref = _cross_run(layers, h0, enc0, None)
+    offloader = fake()
+    _assert_same(_cross_run(layers, h0, enc0, offloader.hooks), ref)
+    assert offloader.stats["shared"] == 0 and offloader.stats["offloaded"] == 8, offloader.stats
+
+
+@pytest.mark.parametrize("view", ["neg", "conj"])
+def test_lazy_neg_and_conj_views_never_share(G, fake, view):
+    x = _input("cpu", 4, 16, seed = 1) * 1.0
+    if view == "conj": x = torch.complex(x, x * 2.0)
+    other = torch._neg_view(x) if view == "neg" else x.conj()
+    offloader = fake()
+    offloader.begin_forward()
+    first = offloader.pack(x)
+    assert offloader.pack(other).host is not first.host
+    assert torch.equal(offloader.unpack(offloader.pack(other)), other)

@@ -276,6 +276,28 @@ def test_collate_vlm_batch_reaches_the_processor_with_videos(monkeypatch):
     assert batch.inputs["input_ids"].shape[0] == 2
 
 
+@pytest.mark.parametrize(
+    "patch, factor",
+    [(16, 32), (14, 28), ((16, 16), 32), ([16, 32], 64), ({"height": 14, "width": 14}, 28), (None, None)],
+)
+def test_collate_resizes_frames_with_the_cuda_factor(monkeypatch, patch, factor):
+    import types
+
+    import unsloth_zoo.vision_utils as vu
+    from unsloth_zoo.mlx.utils import _collate_vlm_batch
+
+    factors = []
+    monkeypatch.setattr(
+        vu, "fetch_video",
+        lambda info, **k: (factors.append(k.get("image_factor")), (np.zeros((2, 4, 4, 3), np.uint8), 1.0))[1],
+    )
+    processor = _FakeVideoProcessor()
+    processor.video_processor = types.SimpleNamespace(patch_size = patch)
+    _collate_vlm_batch([_collate_row("clips/a.mp4")], processor, 64, None)
+    # CUDA's collator resizes with the vision patch size * 2; without one, fetch_video's default applies.
+    assert factors == [factor]
+
+
 def test_collate_vlm_batch_mixed_video_and_text_rows(monkeypatch):
     import unsloth_zoo.vision_utils as vu
     from unsloth_zoo.mlx.utils import _collate_vlm_batch
@@ -404,13 +426,30 @@ def test_video_accepted_for_qwen_vl_stamp():
     assert processor.seen["videos"] == ["clip-a"]
 
 
-def test_mixed_image_and_video_batch_is_refused():
+@pytest.mark.parametrize("model_type", [None, "lfm3_vl", "qwen2_5_vl"])
+def test_mixed_image_and_video_batch_is_refused_for_single_stream_embedders(model_type, monkeypatch):
+    import unsloth_zoo.mlx.compile as mc
+
+    # An uninstalled Qwen replacement (patch_mode="unpatched") leaves upstream's one-stream embedder.
+    monkeypatch.setattr(mc, "_MIXED_MEDIA_ARCHES", set())
     processor = _FakeVideoProcessor()
+    processor._unsloth_model_type = model_type
     with pytest.raises(ValueError, match = "cannot mix images and videos"):
         _processor_vlm_inputs(
             processor, ["t1", "t2"], [["img"], []], 32,
             all_videos = [[], ["clip-a"]],
         )
+
+
+@pytest.mark.parametrize("model_type", ["qwen2_5_vl", "qwen3_5", "gemma4"])
+def test_mixed_image_and_video_batch_reaches_two_stream_embedders(model_type, monkeypatch):
+    import unsloth_zoo.mlx.compile as mc
+
+    monkeypatch.setattr(mc, "_MIXED_MEDIA_ARCHES", {"qwen2_5_vl", "qwen3_5"})
+    processor = _FakeVideoProcessor()
+    processor._unsloth_model_type = model_type
+    _processor_vlm_inputs(processor, ["t1", "t2"], [["img"], []], 32, all_videos = [[], ["clip-a"]])
+    assert processor.seen["videos"] == ["clip-a"] and processor.seen["images"] is not None
 
 
 def test_pc_video_decode_failure_is_raised_not_trained_as_text(monkeypatch):
