@@ -149,6 +149,20 @@ def test_boundary_skips_spans_the_template_deleted_from_the_prompt():
     ) == 11
     # A deleted span, then the prompt's last token merges with the completion.
     assert _prompt_completion_boundary([1, 2, 8, 9, 3, 4, 5, 6, 7], [1, 2, 3, 4, 5, 6, 10, 11]) == 6
+    # [10, 11] merges into [4] before a header; [4, 2, 3, 1] also ends the last turn, so the skip alone stops at 13.
+    assert _prompt_completion_boundary(
+        [21, 28, 22, 12, 19, 2, 8, 20, 10, 11, 34, 2, 3, 1, 11, 38, 14, 4, 2, 3, 1],
+        [21, 28, 22, 12, 19, 2, 8, 20, 10, 4, 2, 3, 1, 11, 38, 14, 4, 2, 3, 1, 59, 55, 45],
+    ) == 20
+    # [0, 1] is deleted before a run of 1s: the shortest skip lines up an anchor straddling the span's end.
+    assert _prompt_completion_boundary([0, 0, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0], [0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1]) == 10
+    # The prompt's last turn repeats the ids after the deleted [6]; the shortest skip stays the right one.
+    assert _prompt_completion_boundary(
+        [7, 1, 26, 1, 6, 18, 2, 3, 1, 21, 24, 12, 27, 10, 13, 35, 22, 2, 25, 2, 2, 3, 1]
+        + [30, 2, 34, 28, 27, 11, 18, 2, 3, 1],
+        [7, 1, 26, 1, 18, 2, 3, 1, 21, 24, 12, 27, 10, 13, 35, 22, 2, 25, 39, 18, 2, 3, 1]
+        + [30, 2, 34, 28, 27, 11, 18, 2, 3, 1, 54],
+    ) == 33
 
 
 def test_boundary_keeps_the_divergence_for_prompt_only_closing_tokens():
@@ -171,8 +185,37 @@ def test_boundary_starts_after_the_prompt_tail_when_it_cannot_line_up():
     assert _prompt_completion_boundary([1, 2, 30, 31, 32, 40, 42, 5, 6, 7, 9], [1, 2, 41, 5, 6, 7, 9, 5, 6, 7, 9, 50]) == 7
     # An echo after a repeated tail id still loses to the match within the prompt's length.
     assert _prompt_completion_boundary([1, 2, 3, 8, 5, 6, 7, 8], [10, 5, 6, 7, 8, 5, 6, 7, 8, 99]) == 5
+    # An earlier merge ([10, 11] -> [16]) or split (3 -> [30, 31]) must not pull the start back into the prompt.
+    assert _prompt_completion_boundary(
+        [1, 7, 3, 10, 10, 11, 2, 3, 1, 4, 3, 16, 2, 3, 1, 5, 3, 15, 2, 3, 1, 5, 3],
+        [1, 7, 3, 10, 16, 2, 3, 1, 4, 3, 16, 2, 3, 1, 5, 3, 15, 2, 3, 1, 5, 3, 13, 2],
+    ) == 22
+    assert _prompt_completion_boundary(
+        [1, 2, 3, 50, 51, 52, 53, 4, 50, 51, 52, 53], [1, 2, 30, 31, 50, 51, 52, 53, 4, 50, 51, 52, 53, 99],
+    ) == 13
     # An earlier turn ending like the prompt [11, 5, 6, 7, 9] is not taken for the prompt's end.
     assert _prompt_completion_boundary([1, 2, 30, 31, 3, 5, 6, 7, 9, 4, 8, 12, 5, 6, 7, 9], [1, 2, 33, 3, 5, 6, 7, 9, 4, 8, 12, 5, 6, 7, 9, 50]) == 15
+    # A deleted span before a long repeated run, then a long remainder: every shift is scored in one pass.
+    assert _prompt_completion_boundary([1, 8, 9] + [0] * 8000 + [1] * 8000, [1] + [0] * 8000 + [2]) == 8001
+    # A long repeated tail scores every match in one pass (it took seconds when each match rescanned the tail).
+    assert _prompt_completion_boundary([1] + [0] * 10000, [2] + [0] * 10000 + [9]) == 10001
+
+
+def test_boundary_masks_every_prompt_id_when_earlier_turns_are_rerendered():
+    # The template deletes, merges, splits or rewrites earlier turns: the completion starts where the prompt ends.
+    import random
+    rng, header = random.Random(2583), [2, 3, 1]
+    ids = lambda n: [rng.randint(4, 39) for _ in range(n)]
+    for _ in range(3000):
+        turns = [ids(rng.randint(3, 12)) for _ in range(rng.randint(2, 6))]
+        joined = [list(t) for t in turns]
+        for k in rng.sample(range(len(turns) - 1), rng.randint(1, len(turns) - 1)):
+            t, m = turns[k], rng.randrange(len(turns[k]) - 1)
+            joined[k] = rng.choice(([], t[:m] + ids(1) + t[m + 2 :], t[:m] + ids(2) + t[m + 1 :], ids(len(t))))
+        prompt = sum((t + header for t in turns), [])
+        rendered = sum((t + header for t in joined), [])
+        answer = [rng.randint(40, 59) for _ in range(rng.randint(1, 8))]
+        assert _prompt_completion_boundary(prompt, rendered + answer) == len(rendered), (prompt, rendered)
 
 
 def test_boundary_warns_once_per_cause(monkeypatch, capsys):
