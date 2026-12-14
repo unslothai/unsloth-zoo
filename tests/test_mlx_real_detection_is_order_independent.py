@@ -169,7 +169,10 @@ def _gate_lets_tests_run(value) -> bool:
         if mark.name == "skip":
             return False
         if mark.name == "skipif":
-            conditions = list(mark.args) + ([mark.kwargs["condition"]] if "condition" in mark.kwargs else [])
+            # Same reading as pytest's evaluate_skip_marks: condition= replaces args, no condition = skip.
+            conditions = [mark.kwargs["condition"]] if "condition" in mark.kwargs else list(mark.args)
+            if not conditions:
+                return False
             if any(isinstance(c, str) for c in conditions):
                 raise AssertionError(f"string skipif condition {conditions!r}: use a boolean so the probe can read it")
             if any(conditions):
@@ -198,6 +201,8 @@ def test_gate_verdict_reads_skip_marks_by_their_condition():
     assert not _gate_lets_tests_run([pytest.mark.slow, pytest.mark.skipif(True, reason = "shim")])
     assert _gate_lets_tests_run([pytest.mark.slow, pytest.mark.skipif(False, reason = "real")])
     assert not _gate_lets_tests_run(pytest.mark.skip(reason = "never"))
+    assert not _gate_lets_tests_run(pytest.mark.skipif(reason = "unconditional"))
+    assert _gate_lets_tests_run(pytest.mark.skipif(condition = False, reason = "real"))
     with pytest.raises(AssertionError, match = "string skipif"):
         _gate_lets_tests_run(pytest.mark.skipif("sys.platform == 'darwin'", reason = "str"))
 
