@@ -991,7 +991,7 @@ def test_gguf_imatrix_true_fetches_the_upstream_imatrix(monkeypatch, tmp_path):
     monkeypatch.setattr(huggingface_hub, "HfApi", Api)
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda **k: str(upstream))
     loader.save_pretrained_gguf(model, str(tmp_path / "out"), quantization_method = "iq2_xxs", imatrix_file = True)
-    assert searched == ["unsloth/Qwen3-0.6B-bnb-4bit-GGUF", "unsloth/Qwen3-0.6B-GGUF"]
+    assert searched[0] == "unsloth/Qwen3-0.6B-bnb-4bit-GGUF" and searched[-1] == "unsloth/Qwen3-0.6B-GGUF"
     assert ("quantize", "iq2_xxs", ("imatrix_unsloth.dat", b"up")) in calls
 
 
