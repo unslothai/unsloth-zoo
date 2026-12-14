@@ -180,6 +180,17 @@ def test_layers_pattern_with_a_group_and_empty_layer_list():
     assert len(_expert_wrappers(_peft(_model("mixtral"), layers_to_transform = []))) == 4
 
 
+def test_layers_pattern_groups_become_non_capturing_for_peft():
+    # PEFT 0.18 - 0.20 read the layer index as group(1), so a capturing group in layers_pattern crashed them.
+    from unsloth_zoo.cpu.loader import _non_capturing_layers_pattern as rewrite
+    assert rewrite("(layers)") == "(?:layers)"
+    assert rewrite(["(layers|h)", "blocks"]) == ["(?:layers|h)", "blocks"]
+    assert rewrite(r"a\(b\)[(]") == r"a\(b\)[(]"     # escaped and bracketed parens are literals
+    assert rewrite("[]()]x") == "[]()]x" and rewrite("[^]()]x") == "[^]()]x"
+    assert rewrite(r"(a)\1") == r"(a)\1"               # a backreference keeps its group
+    assert rewrite("(?P<n>a)") == "(?P<n>a)" and rewrite(None) is None
+
+
 def test_layer_replication_with_a_layer_filter_says_experts_are_not_trained(capsys):
     model = _peft(_model("mixtral"), layer_replication = [(0, 2), (1, 2)], layers_to_transform = [2])
     assert not _expert_wrappers(model)
