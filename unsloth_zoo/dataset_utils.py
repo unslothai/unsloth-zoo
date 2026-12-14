@@ -1139,13 +1139,31 @@ def train_on_responses_only(
     if sample_start:  boundary_first.add(sample_start[0])
     token_ids = {getattr(t, "content", None): i for i, t in added_tokens.items()}
     # Tool-result role tokens (GLM-4.x <|observation|>, Phi-4-mini <|tool|>) end the assistant span like <|user|>.
-    role_stop_ids = {token_ids[t] for t in ("<|observation|>", "<|tool|>") if t in token_ids} - boundary_first
+    # DeepSeek-V3's official template renders the results straight after an unclosed tool call.
+    role_stop_ids = {token_ids[t] for t in ("<|observation|>", "<|tool|>", "<｜tool▁outputs▁begin｜>",
+        "<｜tool▁output▁begin｜>") if t in token_ids} - boundary_first
     boundary_first |= role_stop_ids
     inner_stop_ids = tuple(boundary_first | {Q_first})
 
-    # Mistral: the answer after a tool result follows [/TOOL_RESULTS] with no [/INST]; it runs to eos.
-    resume_id = token_ids.get("[/TOOL_RESULTS]")
-    resume_stop_ids = frozenset(inner_stop_ids) | {token_ids.get("[TOOL_RESULTS]")}
+    # Mistral / DeepSeek: the answer after a tool result follows the result closer with no assistant marker.
+    resume_ids = [token_ids[t] for t in
+        ("[/TOOL_RESULTS]", "<｜tool▁outputs▁end｜>", "<｜tool▁output▁end｜>") if t in token_ids]
+    resume_stop_ids = frozenset(inner_stop_ids) | {token_ids.get(t) for t in
+        ("[TOOL_RESULTS]", "<｜tool▁outputs▁begin｜>", "<｜tool▁output▁begin｜>", "<｜tool▁outputs▁end｜>")}
+    # A response marker inside the answer (response_part="</think>") owns the post-tool answer too, even when
+    # truncation cut it off, so resume only when the marker is the template's own assistant opener.
+    if resume_ids and not _auto_parts:
+        try:
+            _auto_A = get_chat_template_parts(processor)[1].strip()
+            _given_A = response_part.strip()
+            if not (_auto_A.startswith(_given_A) or _given_A.startswith(_auto_A)): resume_ids = []
+        except Exception:
+            pass
+    # R1 wraps all results once: a row holding its opener resumes only after the outer closer. R1 and V3.1 share
+    # a vocab, so a packed chunk with neither wrapper marker follows the tokenizer's template.
+    r1_outputs = (token_ids.get("<｜tool▁outputs▁begin｜>"), token_ids.get("<｜tool▁outputs▁end｜>"))
+    _template = getattr(processor, "chat_template", None) or getattr(tokenizer, "chat_template", None)
+    r1_template = r1_outputs[1] is not None and "<｜tool▁outputs▁end｜>" in str(_template or "")
     # Harmony (gpt-oss): the auto-detected marker is the final channel, but a tool call
     # "<|start|>assistant to=functions.x ... <|call|>" is the model's output too.
     harmony_call = None
@@ -1481,10 +1499,15 @@ def train_on_responses_only(
                 j += 1
             pass
 
-            if resume_id is not None and resume_id in input_ids:
+            if not resume_ids: resume_id = None
+            elif r1_template or (r1_outputs[0] is not None and r1_outputs[0] in input_ids): resume_id = r1_outputs[1]
+            else: resume_id = next((i for i in resume_ids if i in input_ids), None)
+            if resume_id is not None:
                 for c in [i for i, t in enumerate(input_ids) if t == resume_id]:
                     j = c + 1
                     while j < n and input_ids[j] not in resume_stop_ids: j += 1
+                    # The response marker owns this answer (response_part="</think>" keeps the reasoning masked).
+                    if j < n and input_ids[j] == A_first and input_ids[j : j + len_A_must] == A_must: continue
                     if j < n and input_ids[j] == eos_token_id: j += 1
                     if j > c + 1: spans.append((c + 1, j))
                 spans.sort()
