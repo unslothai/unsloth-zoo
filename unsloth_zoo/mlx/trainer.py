@@ -1209,15 +1209,20 @@ def _shallow_tree_copy(tree):
     return tree
 
 
-def _select_tree_inplace(keep_new, current, old):
+def _select_tree_inplace(keep_new, current, old, optimizer=None):
     """Write where(keep_new, current, old) into ``current``'s own containers (compile captures them)."""
     items = current.items() if isinstance(current, dict) else enumerate(current)
     for k, v in list(items):
         if isinstance(old, dict) and k not in old:
             continue
         o = old[k]
-        if isinstance(v, (dict, list)):
-            _select_tree_inplace(keep_new, v, o)
+        # An 8-bit packed moment beside its parameter-shaped "v": a resumed one may be in an older layout.
+        if (isinstance(v, (list, tuple)) and hasattr(optimizer, "_pack") and isinstance(current, dict)
+                and isinstance(current.get("v"), mx.array)):
+            o = _packed_like(optimizer, v, o, current["v"].shape)
+            current[k] = type(v)(mx.where(keep_new, n, p).astype(n.dtype) for n, p in zip(v, o))
+        elif isinstance(v, (dict, list)):
+            _select_tree_inplace(keep_new, v, o, optimizer)
         elif isinstance(v, mx.array) and isinstance(o, mx.array):
             current[k] = mx.where(keep_new, v, o).astype(v.dtype)
 
@@ -6654,7 +6659,7 @@ class MLXTrainer:
                 params_before, opt_before = before
                 model.update(tree_map(lambda n, o: mx.where(finite, n, o).astype(n.dtype),
                                       model.trainable_parameters(), params_before))
-                _select_tree_inplace(finite, optimizer.state, opt_before)
+                _select_tree_inplace(finite, optimizer.state, opt_before, optimizer)
             _loss_scaler.advance(finite)
 
         def _apply_update(grad, toks_f):

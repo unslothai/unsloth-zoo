@@ -159,6 +159,23 @@ def test_gate_reads_a_resumed_per_row_packed_moment(cpu, gate_on):
     assert kept is (not gate_on)
 
 
+@pytest.mark.parametrize("gate_on", [True, False])
+def test_snapshot_restore_reads_a_resumed_per_row_packed_moment(cpu, gate_on):
+    from unsloth_zoo.mlx.optimizers_quantized import QuantizedMomentAdamW
+    opt = QuantizedMomentAdamW(learning_rate=1e-2)
+    params = {"w": mx.random.normal((64, 128))}
+    opt.init(params)
+    opt.state["w"]["m"] = list(mx.quantize(mx.random.normal((64, 128)) * 1e-3, group_size=opt.group_size, bits=opt.bits))
+    opt.state["w"]["v"] = mx.full((64, 128), 1e-6)
+    legacy = opt._unpack(opt.state["w"]["m"], (64, 128))
+    snapshot = trainer_mod._shallow_tree_copy(opt.state)
+    opt.apply_gradients({"w": mx.random.normal((64, 128))}, params)
+    trainer_mod._select_tree_inplace(mx.array(gate_on), opt.state, snapshot, opt)
+    mx.eval(opt.state)
+    kept = mx.allclose(opt._unpack(opt.state["w"]["m"], (64, 128)), legacy, atol=5e-5).item()
+    assert kept is (not gate_on)
+
+
 class _MixedPrecisionLM(nn.Module):
     """float16 embedding, packed uint8 linears and many fp32 norms, like an MXFP4 model after training's norm cast."""
 
