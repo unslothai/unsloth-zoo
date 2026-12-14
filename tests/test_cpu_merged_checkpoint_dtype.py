@@ -115,3 +115,14 @@ def test_float32_checkpoint_takes_the_host_16bit_dtype(tmp_path, monkeypatch, pa
     dtype, tensors = _train_and_save(src, tmp_path / "out", path, dtype = torch.float32)
     assert dtype == str(expected).split(".")[1]
     assert {t.dtype for t in tensors.values()} == {expected}
+
+
+def test_checkpoint_dtype_probe_runs_no_config_code(tmp_path, monkeypatch):
+    import transformers
+    from unsloth_zoo.cpu.loader import _stored_checkpoint_dtype
+    src = _write_checkpoint(tmp_path / "src", torch.bfloat16, sentinel = 1.0)
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("AutoConfig would run remote config code")
+    monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", refuse)
+    assert _stored_checkpoint_dtype(src, local_files_only = True) == torch.bfloat16

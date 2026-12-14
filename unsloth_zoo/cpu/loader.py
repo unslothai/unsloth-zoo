@@ -460,6 +460,23 @@ def _checkpoint_dtype(model_name, **kwargs):
     return _config_dtype(config)
 
 
+def _stored_checkpoint_dtype(model_name, **kwargs):
+    """_checkpoint_dtype from the raw config.json: AutoConfig with trust_remote_code would run the config's code
+    again, without the caller's code_revision pin."""
+    try:
+        from transformers import PretrainedConfig
+        config, _ = PretrainedConfig.get_config_dict(model_name, **kwargs)
+    except Exception:
+        return None
+    for cfg in (config, config.get("text_config") or {}):
+        value = cfg.get("dtype") or cfg.get("torch_dtype")
+        if isinstance(value, str):
+            value = getattr(torch, value.replace("torch.", ""), None)
+        if isinstance(value, torch.dtype):
+            return value
+    return None
+
+
 def _config_dtype(config):
     for cfg in (config, getattr(config, "get_text_config", lambda: config)()):
         value = getattr(cfg, "dtype", None) or getattr(cfg, "torch_dtype", None)
@@ -1474,8 +1491,8 @@ class FastCPUModel:
                 use_4bit, skipped_4bit = False, "bnb_load_failed"
                 model = _causal_lm_from_pretrained(model_name, load_kwargs, kwargs)
         _drop_reverse_fp8_conversions(model)
-        model._unsloth_cpu_checkpoint_dtype = _checkpoint_dtype(model_name, token = token, revision = revision,
-                                                                trust_remote_code = trust_remote_code, **probe_kwargs)
+        model._unsloth_cpu_checkpoint_dtype = _stored_checkpoint_dtype(model_name, token = token, revision = revision,
+                                                                       **probe_kwargs)
         # The load may import a modeling module for the first time (Unsloth's native DeepSeek-V4.1 is imported
         # lazily): its device-independent patches (checkpoint replay, config aliases) apply only once it exists.
         from . import runtime as _runtime
