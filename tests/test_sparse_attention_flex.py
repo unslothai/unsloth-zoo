@@ -1360,7 +1360,7 @@ def test_dsa_compressed_layout_accepts_einsum_scores(monkeypatch, family):
     from unsloth_zoo.temporary_patches import sparse_attention as skip
     from unsloth_zoo.temporary_patches import sparse_attention_flex as flex
     m = importlib.import_module(f"transformers.models.{family}.modeling_{family}")
-    indexer = {"deepseek_v32": m.DeepseekV32Indexer, "glm_moe_dsa": m.GlmMoeDsaIndexer}[family]
+    indexer = getattr(m, {"deepseek_v32": "DeepseekV32Indexer", "glm_moe_dsa": "GlmMoeDsaIndexer"}[family])
     upstream = getattr(indexer, "_unsloth_original_forward", indexer.forward)
     source = skip._source(upstream)
     matmul = "scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))"
