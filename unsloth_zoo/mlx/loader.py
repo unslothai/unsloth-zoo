@@ -8326,9 +8326,16 @@ def _mlx_generate(self, *args, **kwargs):
     )
     logits_processors = kwargs.pop("logits_processors", None)
     if logits_processors is None:
-        logits_processors = make_logits_processors(
-            logit_bias=kwargs.pop("logit_bias", None),
-            repetition_penalty=kwargs.pop("repetition_penalty", None),
+        logits_processors = make_logits_processors(logit_bias=kwargs.pop("logit_bias", None))
+        repetition_penalty = kwargs.pop("repetition_penalty", None)
+        if repetition_penalty not in (None, 0, 1.0):
+            # As transformers: the whole prompt and reply, not mlx-lm's last 20 tokens.
+            from .grpo import hf_logits_warper
+            logits_processors.append(hf_logits_warper(
+                types.SimpleNamespace(repetition_penalty=float(repetition_penalty), temperature=1.0, top_k=0, top_p=1.0, min_p=0.0),
+                prompt_ids,
+            ))
+        logits_processors += make_logits_processors(
             presence_penalty=kwargs.pop("presence_penalty", None),
             frequency_penalty=kwargs.pop("frequency_penalty", None),
         )
