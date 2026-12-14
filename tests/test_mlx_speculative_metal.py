@@ -1345,6 +1345,50 @@ def _scored_reply(model, ids, engine, n, join = (0, 0), sampling = None, process
     return tokens[0], scores[0]
 
 
+def test_int8_prefill_keeps_engine_admission_and_one_token_steps_stock(monkeypatch):
+    import mlx.nn as nn
+    from mlx_vlm.models import qwen3_5_moe as family
+    from unsloth_zoo.mlx import inference, nax, speculative as S
+    from unsloth_zoo.mlx.generate import SamplingParams, generation_mode
+    if not nax.nax_available():
+        pytest.skip("int8 prefill needs NAX")
+    args = family.TextConfig.from_dict(dict(model_type = "qwen3_5_moe_text", hidden_size = 1024, vocab_size = 256, intermediate_size = 1024,
+                       num_experts = 8, num_experts_per_tok = 2, shared_expert_intermediate_size = 1024, moe_intermediate_size = 1024,
+                       num_hidden_layers = 2, full_attention_interval = 2, linear_conv_kernel_dim = 4, rms_norm_eps = 1e-6,
+                       num_attention_heads = 8, num_key_value_heads = 2, head_dim = 128, max_position_embeddings = 4096,
+                       linear_num_key_heads = 8, linear_num_value_heads = 16, linear_key_head_dim = 64, linear_value_head_dim = 64))
+    mx.random.seed(0)
+    lm = family.LanguageModel(args, family.ModelConfig(args, family.VisionConfig(), "qwen3_5_moe"))
+    lm.set_dtype(mx.bfloat16)
+    nn.quantize(lm, bits = 4, group_size = 64)
+    launches, kernel = [], nax._int8_qmm
+    monkeypatch.setattr(nax, "_int8_qmm", lambda *a, **kw: launches.append(a[0].shape[0]) or kernel(*a, **kw))
+    monkeypatch.setattr(inference, "_NAX_INT8_QMM_VERIFIED", {})
+    sampling = SamplingParams()
+    prompts = [[(7 * row + i) % 200 + 20 for i in range(6 + row % 5)] for row in range(40)]   # 40 rows pass the dense and expert minimums
+
+    def run(int8, verify = 0):
+        rows = [_prefill(lm.eval(), prompt, sampling) for prompt in prompts]
+        replies = {}
+        with generation_mode(lm, int8_prefill = int8, call = ("batch", "speculative")):
+            engine = S.SpeculativeEngine(lm, _script(("plain", 4)))
+            for uid, ((cache, first, _), prompt) in enumerate(zip(rows, prompts)):
+                engine.add(S.EngineRow(cache = cache, pending = first, prompt = prompt, max_tokens = 6, uid = uid, sampling = sampling))
+                replies[uid] = [first]
+            if verify:   # a round's verify block, cut to one token by a trim, on the route a model without exact verify takes
+                engine._exact = False
+                del launches[:]
+                mx.eval(engine._verify(mx.array([[row.pending] * verify for row in engine._rows]))[0])
+                return len(launches)
+            while engine.rows:
+                for step in engine.step():
+                    replies[step.uid] += step.tokens
+        return type(engine.lm), engine._exact, replies
+
+    assert run(True) == run(False) and not launches
+    assert run(True, verify = 1) == 0
+
+
 def test_a_lone_greedy_row_verifies_draft_trees_and_keeps_its_tokens_and_scores(qwen_4bit, monkeypatch):
     from unsloth_zoo.mlx import speculative as S
     from unsloth_zoo.mlx.generate import SamplingParams

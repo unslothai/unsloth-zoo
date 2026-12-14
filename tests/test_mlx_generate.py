@@ -161,6 +161,40 @@ def test_text_api_probe_accepts_supported_shape_and_names_gap_on_mismatch():
         _probe_sampler_api(type("Sample", (), {"make_sampler": lambda temp: None}))
     assert _eos_stop_tokens(types.SimpleNamespace(eos_token_ids={2, None})) == [[2]]
 
+
+def test_a_batch_generators_model_scopes_each_forward_by_its_tokens_per_row():
+    from unsloth_zoo.mlx import generate, inference
+
+    seen = []
+    vetoed = lambda result: lambda *args, **kwargs: seen.append(inference._ONE_TOKEN_FORWARD.get()) or result
+
+    class Language:
+        make_cache = lambda self: "cache"
+        language_model = property(lambda self: self)   # as Phi-3 Vision's
+        __call__, fused_greedy_decode, speculative_argmax_from_hidden = vetoed("logits"), vetoed("tokens"), vetoed("argmax")
+
+    model = generate._ForwardWidth(Language())
+    rows = lambda width: types.SimpleNamespace(shape = (32, width))
+    assert model(rows(1), cache = None) == "logits"
+    model(rows(7), cache = None)
+    model(rows(0), inputs_embeds = rows(1))   # image features spliced in: more positions than ids
+    assert model.fused_greedy_decode(rows(1), cache = None) == "tokens"
+    assert model.speculative_argmax_from_hidden(rows(1)) == "argmax"
+    assert seen == [True, False, True, True, True] and model.make_cache() == "cache"
+    assert getattr(model, "language_model", model) is model
+
+    class Generator:
+        def __init__(self, model, **kwargs):
+            self.model = model
+
+    adapter = object.__new__(_TextBatchAdapter)
+    adapter.model, adapter.batch_generator_type = Language(), Generator
+    adapter.defaults = GenerationDefaults(stop_token_ids = [2], logits_warp = lambda logits: vetoed(logits)())
+    seen.clear()
+    generate._TextBatchSession(adapter).generator.model(rows(1))
+    assert seen == [True, False]   # the warp, a user callback, runs outside the forward's veto
+
+
 def test_falsey_defaults_are_not_silently_replaced(monkeypatch):
     with pytest.raises(TypeError, match="defaults"):
         generate_batch(object(), None, [], defaults={})

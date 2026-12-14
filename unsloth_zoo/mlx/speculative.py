@@ -2089,15 +2089,17 @@ class SpeculativeEngine:
 
     def _step(self, inputs: mx.array, ahead: int = 0) -> tuple[mx.array, mx.array | None, mx.array | None]:
         """``ahead`` counts tokens already sampled for each row but not yet taken."""
+        from .inference import forward_tokens
         self._materialize_deferred()
-        with self._tapped() as tapped:
+        with self._tapped() as tapped, forward_tokens(inputs.shape[1]):
             out = tapped(self.lm(inputs, cache = self._cache, **self._kwargs()))
         drawn = [row.draw(row.logprobs(out.logits[i : i + 1, -1], inputs[i], ahead), row.emitted + ahead) for i, row in enumerate(self._rows)]
         scores = mx.concatenate([score for _, score in drawn]) if self.logprobs else None
         return mx.concatenate([token for token, _ in drawn]), scores, self._hidden(out)
 
     def _verify(self, inputs: mx.array):
-        with _verify_buffer_budget():
+        from .inference import forward_tokens
+        with _verify_buffer_budget(), forward_tokens(inputs.shape[1]):
             if getattr(self.lm, "_unsloth_lane_verify_scopes", 0) and inputs.size > 8 and not self.lm.training:
                 from .matmul import fast_lane_verify
 

@@ -1114,6 +1114,33 @@ def _require_batched_draw(params: SamplingParams) -> None:
         raise ValueError("batched_draws takes seeded rows sampled at a temperature with no other filter.")
 
 
+def _width_scoped(model, *args, **kwargs):
+    from .inference import forward_tokens
+
+    # Embeddings first: a model splicing image features in runs more positions than its ids hold.
+    inputs = kwargs.get("inputs_embeds")
+    shape = getattr(args[0] if inputs is None and args else inputs, "shape", ())
+    with forward_tokens(shape[1] if len(shape) >= 2 else None):
+        return model(*args, **kwargs)
+
+
+class _ForwardWidth(_Delegate):
+    """The model as a batch generator calls it, each forward scoped by its tokens per sequence: int8 prefill's row
+    minimums count the batch's rows flattened, which a decode step's one token per row also reaches."""
+
+    def __call__(self, *args, **kwargs):
+        return _width_scoped(self._target, *args, **kwargs)
+
+    def __getattr__(self, name):
+        value = super().__getattr__(name)
+        if value is self._target:   # e.g. a `language_model` property returning the model itself
+            return self
+        # mlx-vlm's fused greedy decode, and the speculative head of releases before it, run forwards of their own.
+        if name in ("fused_greedy_decode", "speculative_argmax_from_hidden") and callable(value):
+            return functools.partial(_width_scoped, value)
+        return value
+
+
 class _WarpedLogits(_Delegate):
     """The model as a batch generator calls it, its logits mapped by ``warp``."""
 
@@ -2041,7 +2068,7 @@ class _TextBatchSession:
         self.adapter = adapter
         defaults = adapter.defaults
         self.generator = adapter.batch_generator_type(
-            adapter.model if defaults.logits_warp is None else _WarpedLogits(adapter.model, defaults.logits_warp),
+            _ForwardWidth(adapter.model) if defaults.logits_warp is None else _WarpedLogits(_ForwardWidth(adapter.model), defaults.logits_warp),
             max_tokens=defaults.max_tokens,
             stop_tokens=(
                 _eos_stop_tokens(adapter.tokenizer)
@@ -3791,7 +3818,7 @@ class _VLMBatchAdapter:
                     if key in self.constructor_params
                 }
                 generator = self.generator_type(
-                    self.model.language_model,
+                    _ForwardWidth(self.model.language_model),
                     _generation_processor(self),
                     **options,
                 )
@@ -4531,7 +4558,7 @@ class _VLMBatchSession:
             **_prefill_step_option(defaults, model=adapter.model),
         }
         generator = adapter.generator_type(
-            adapter.model.language_model,
+            _ForwardWidth(adapter.model.language_model),
             _generation_processor(adapter),
             **{
                 key: value

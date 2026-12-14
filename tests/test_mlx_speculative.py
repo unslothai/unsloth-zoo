@@ -876,10 +876,11 @@ def test_only_the_verify_forward_is_built_as_a_verify_block():
     seen = []
     engine = _bare_engine(SpeculativeEngine, _kwargs = dict, _hidden = lambda out: None)
     engine._verify_forward = lambda lm, inputs, cache: seen.append((marked(), budget())) or (type("Out", (), {"logits": None}), None)
-    engine._verify(None)
+    tokens = mx.zeros((1, 2), dtype = mx.int32)
+    engine._verify(tokens)
     if raised:
         with mx.config.scoped_update(MLX_MAX_MB_PER_BUFFER = 512):
-            engine._verify(None)
+            engine._verify(tokens)
     assert seen == ([(True, max(before, 256)), (True, 512)] if raised else [(True, None)]) and not marked() and budget() == before
 
 

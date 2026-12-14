@@ -1,7 +1,9 @@
 import contextlib
 from contextvars import ContextVar
+import functools
 import re
 import sys
+import time
 import types
 from unittest.mock import Mock, patch
 
@@ -34,6 +36,7 @@ nax_only = pytest.mark.skipif(not _nax_available(), reason="requires an Apple GP
 MODEL = "mlx-community/SmolLM-135M-Instruct-4bit"
 VLM_MODEL = "mlx-community/FastVLM-0.5B-bf16"
 QWEN_VLM_MODEL = "mlx-community/Qwen3.5-0.8B-bf16"
+QWEN_VLM_4BIT_MODEL = "mlx-community/Qwen3.5-0.8B-4bit"
 
 class _CompileBlock(nn.Module):
     def __init__(self):
@@ -3487,6 +3490,123 @@ def test_nax_int8_prefill_packs_moe_gate_and_up_in_either_scope_order(monkeypatc
         assert all(type(p).__name__ == "QuantizedSwitchLinear" and "_unsloth_nax_int8_prefill" not in p.__dict__
                    for p in (model.moe.gate_proj, model.moe.up_proj, model.moe.down_proj))
     assert mx.array_equal(*outputs).item()
+
+
+def _int8_launches(monkeypatch):
+    from unsloth_zoo.mlx import inference, nax
+    launches, kernel = [], nax._int8_qmm
+    monkeypatch.setattr(nax, "_int8_qmm", lambda *a, **kw: launches.append(a[0].shape[0]) or kernel(*a, **kw))
+    monkeypatch.setattr(inference, "_NAX_INT8_QMM_VERIFIED", {})
+    return launches
+
+
+def _int8_batch_run(monkeypatch, launches, model, tokenizer, length, max_tokens, int8, **defaults):
+    """Token ids of 32 rows generated together, and the int8 launches they took."""
+    from unsloth_zoo.mlx.generate import GenerationDefaults, GenerationRequest, generate_batch
+    monkeypatch.setenv("UNSLOTH_MLX_INT8_PREFILL", "1" if int8 else "0")
+    launches.clear()
+    requests = [GenerationRequest(prompt_token_ids = [(7 * row + i) % 1900 + 100 for i in range(length)]) for row in range(32)]
+    results = generate_batch(model, tokenizer, requests, defaults = GenerationDefaults(
+        max_tokens = max_tokens, prefill_batch_size = 32, completion_batch_size = 32, stop_token_ids = (),
+        token_ids_only = True, **defaults))
+    return [result.token_ids for result in results], len(launches)
+
+
+def _int8_text_model(kind):
+    from mlx_lm import load
+    from mlx_lm.models import llama, mixtral
+
+    shape = dict(hidden_size = 1024, num_hidden_layers = 2, intermediate_size = 2048, num_attention_heads = 8,
+                 num_key_value_heads = 8, rms_norm_eps = 1e-5, vocab_size = 2048)
+    mx.random.seed(0)
+    if kind == "dense":
+        model = llama.Model(llama.ModelArgs(model_type = "llama", **shape))
+    else:
+        model = mixtral.Model(mixtral.ModelArgs(model_type = "mixtral", num_local_experts = 8, num_experts_per_tok = 2, **shape))
+    nn.quantize(model, group_size = 64, bits = 4)
+    model.set_dtype(mx.bfloat16)
+    mx.eval(model.parameters())
+    mx.random.seed(time.time_ns())   # later tests draw from a clock-seeded PRNG again, as MLX starts
+    return model.eval(), load(MODEL)[1]
+
+
+def _one_token_chunk_step(rows = 32):
+    from unsloth_zoo.mlx import generate
+    # mlx-vlm splits the step over the rows from 0.7.12; before, a chunk is the step.
+    return rows if hasattr(generate._resolve_vlm_batch_module().BatchGenerator, "_prefill_chunk_size") else 1
+
+
+def _int8_batch_checks(monkeypatch, model, tokenizer, short, short_step = None, **defaults):
+    launches = _int8_launches(monkeypatch)
+    run = functools.partial(_int8_batch_run, monkeypatch, launches, model, tokenizer)
+    # Every forward of `short`-token prompts runs one token per row: stock bitwise.
+    shorts = functools.partial(run, short, 6, **(defaults if short_step is None else {**defaults, "prefill_step_size": short_step}))
+    tokens, launched = shorts(True)
+    assert launched == 0 and tokens == shorts(False)[0]
+    run = functools.partial(run, **defaults)
+    run(40, 2, True)   # warm-up: the first int8 call of each shape also checks the kernel
+    # Prefill keeps int8; the 32-row decode steps, past every row minimum, add none.
+    assert run(40, 2, True)[1] == run(40, 6, True)[1] > 0
+
+
+@nax_only
+@pytest.mark.parametrize("kind", ["dense", "moe", "packed_moe"])
+def test_int8_prefill_skips_one_token_forwards_of_batched_text_generation(kind, monkeypatch):
+    from unsloth_zoo.mlx import inference
+
+    model, tokenizer = _int8_text_model(kind)
+    if kind == "moe":
+        monkeypatch.setattr(inference, "INFERENCE_SCOPES", [
+            scope for scope in inference.INFERENCE_SCOPES if scope.enter is not inference.fused_moe_gate_up])
+    _int8_batch_checks(monkeypatch, model, tokenizer, 2)
+
+
+@nax_only
+@pytest.mark.parametrize("vlm", [False, True])
+def test_int8_prefill_skips_one_token_forwards_after_another_stream_closes(vlm, monkeypatch):
+    from mlx_vlm import load
+    from unsloth_zoo.mlx import generate
+    from unsloth_zoo.mlx.generate import BatchStream, GenerationDefaults, GenerationRequest
+
+    step = {}
+    if vlm:
+        model, tokenizer = load(QWEN_VLM_4BIT_MODEL)
+        model._is_vlm_model = True
+        public, current = generate._row_prefill_seam()   # as in a process no row has taken the prompt-batch override yet
+        monkeypatch.setattr(public, "PromptProcessingBatch", getattr(current, "_unsloth_row_prefill_base", current))
+        step = dict(prefill_step_size = _one_token_chunk_step())
+    else:
+        model, tokenizer = _int8_text_model("dense")
+    launches = _int8_launches(monkeypatch)
+    monkeypatch.setenv("UNSLOTH_MLX_INT8_PREFILL", "1")
+    defaults = GenerationDefaults(max_tokens = 6, prefill_batch_size = 32, completion_batch_size = 32, stop_token_ids = (), **step)
+
+    def serve(stream, rows):
+        for row in range(rows):
+            stream.add(GenerationRequest(prompt_token_ids = [(7 * row + i) % 1900 + 100 for i in range(2)]))
+        done = 0
+        while done < rows:
+            done += sum(event.result is not None for event in stream.step())
+
+    first, second = BatchStream(model, tokenizer, defaults = defaults), BatchStream(model, tokenizer, defaults = defaults)
+    first.close()   # out of order: the int8 checks state the second stream entered with is reset
+    with second:
+        serve(second, 32)
+    assert not launches
+
+
+@nax_only
+@pytest.mark.parametrize("chunked", [False, True])
+def test_int8_prefill_keeps_vlm_prompts_and_skips_one_token_forwards(chunked, monkeypatch):
+    from mlx_vlm import load
+    from unsloth_zoo.mlx import generate
+    model, processor = load(QWEN_VLM_4BIT_MODEL)
+    model._is_vlm_model = True
+    if chunked:   # one-token chunks of all 32 rows, then the final token; 40-token prompts take chunks of many tokens
+        _int8_batch_checks(monkeypatch, model, processor, 2, _one_token_chunk_step(), prefill_step_size = 512)
+    else:   # the final prompt forward runs the whole prompt, one token at the shortest
+        monkeypatch.setattr(generate._resolve_vlm_batch_module(), "_chunked_prefill_enabled", lambda *a, **k: False)
+        _int8_batch_checks(monkeypatch, model, processor, 1)
 
 
 @nax_only

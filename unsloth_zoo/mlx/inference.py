@@ -8185,6 +8185,20 @@ _NAX_SORTED_GATHER_VERIFIED = {}
 _INT8_PREFILL_CHECKS = ContextVar("int8_prefill_checks", default = None)
 
 
+_ONE_TOKEN_FORWARD = ContextVar("one_token_forward", default = False)
+
+
+@contextmanager
+def forward_tokens(tokens):
+    """Scope of a forward running `tokens` tokens per sequence. At one, int8 prefill is declined: the row minimums
+    count rows after the batch is flattened, which a batched decode step also reaches."""
+    token = _ONE_TOKEN_FORWARD.set(tokens == 1)
+    try:
+        yield
+    finally:
+        _ONE_TOKEN_FORWARD.reset(token)
+
+
 class _SmallRowRoute(NamedTuple):
     """A small-row kernel, by its module and the prefix its functions share there (resolved at call time);
     its module state lives under `_unsloth_{state}_*`."""
@@ -8563,7 +8577,7 @@ def _int8_checks_pass(checks):
 def _nax_verified_int8_qmm(key, flat, w, scales, biases, group_size, bits, indices = None, token_rows = None,
                            owner = None):
     """With a packed `owner`, its tile, which conversion verified gives the stock kernel's bits, replaces the weight."""
-    if _INT8_PREFILL_CHECKS.get() is False:
+    if _INT8_PREFILL_CHECKS.get() is False or _ONE_TOKEN_FORWARD.get():
         return None
     verdicts = _packing_cache(_NAX_INT8_QMM_VERIFIED)
     verified = verdicts.get(key)
@@ -9015,8 +9029,9 @@ def nax_quantized_linear(model, int8_prefill = None, *, _modules = None):
 
     `int8_prefill=True`, or `UNSLOTH_MLX_INT8_PREFILL=1` when it is None, also runs affine 2- to
     8-bit linears and routed experts with int8 activations: faster, but lossy enough to raise the
-    loss of precision-sensitive checkpoints. Linears route from 17 rows, so batched decoding of 17
-    or more sequences and wider speculative verification also run int8. The outermost scope
+    loss of precision-sensitive checkpoints. Linears route from 17 rows, so wider speculative verification
+    also runs int8; unsloth's batch generation loops keep their one-token-per-sequence forwards, decoding steps
+    among them, off it. The outermost scope
     decides; `int8_prefill_available(model)` says whether it takes effect here.
 
     Sorted routed-expert projections run on a NAX gather kernel that reproduces `mx.gather_qmm`
