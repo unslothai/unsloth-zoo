@@ -1277,8 +1277,8 @@ def _prune_stale_checkpoints(output_dir, save_total_limit, keep_step=None):
     # Protected entry goes last before slicing (as HF); else save_total_limit + 1 dirs survive.
     protected = None if keep_step is None else int(keep_step)
     limit = save_total_limit
-    if limit == 1 and protected is not None:
-        # HF raises the limit to 2 here so the best and the latest both survive.
+    if limit == 1 and protected is not None and protected != checkpoints[-1][0]:
+        # HF raises the limit to 2 here so the best and the latest both survive; one when they are the same.
         limit = 2
     ordered = [child for step, child in checkpoints if step != protected]
     ordered += [child for step, child in checkpoints if step == protected]
