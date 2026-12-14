@@ -1589,6 +1589,29 @@ def _patch_cpu_preference_trainers(trainer_cls):
         result = original(self, *args, **kwargs)
         _densify_packed_heads(self)
         _preserve_cpu_rollout_checkpointing(self)
+        # Stock TRL's score cache key omits ld_alpha, which LD-DPO scores depend on.
+        if (
+            type(self).__module__ == "trl.trainer.dpo_trainer"
+            and getattr(self.args, "precompute_ref_log_probs", False)
+            and getattr(self.args, "ld_alpha", None) is not None
+        ):
+            precompute = getattr(self, "_precompute_ref_logps", None)
+            if callable(precompute) and not getattr(precompute, "_unsloth_ld_alpha_key", False):
+                from copy import copy
+                from datasets.fingerprint import Hasher
+
+                @functools.wraps(precompute)
+                def precompute_ld(dataset, *args, **kwargs):
+                    fingerprint = getattr(dataset, "_fingerprint", None)
+                    if isinstance(fingerprint, str):
+                        dataset = copy(dataset)
+                        dataset._fingerprint = Hasher.hash(
+                            (fingerprint, "unsloth_ld_alpha", float(self.args.ld_alpha))
+                        )
+                    return precompute(dataset, *args, **kwargs)
+
+                precompute_ld._unsloth_ld_alpha_key = True
+                self._precompute_ref_logps = precompute_ld
         try:
             _install_chunked_preference_forward(self)
         except Exception:
@@ -1957,6 +1980,56 @@ def __getattr__(name):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+def _patch_cpu_preference_reference(cls):
+    """TRL reloads model.config._name_or_path for a dense implicit reference, losing earlier SFT steps."""
+    import inspect
+
+    init = cls.__init__
+    if getattr(init, "_unsloth_cpu_reference", False):
+        return
+    code = getattr(inspect.unwrap(init), "__code__", None)
+    if code is None or "create_model_from_path" not in code.co_names:
+        return
+
+    @functools.wraps(init)
+    def wrapped(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        model = args[0] if args else kwargs.get("model")
+        explicit = args[1] if len(args) > 1 else kwargs.get("ref_model")
+        ref = getattr(self, "ref_model", None)
+        if (
+            explicit is not None
+            or ref is None
+            or self.model is not model
+            or getattr(model, "_unsloth_cpu_load_mode", None) != "16bit"
+            or self.is_deepspeed_enabled
+            or self.is_fsdp_enabled
+            or getattr(self.args, "precompute_ref_log_probs", False)
+        ):
+            return
+        while hasattr(ref, "_orig_mod"):
+            ref = ref._orig_mod
+        policy, target = model.state_dict(), ref.state_dict()
+        if policy.keys() != target.keys():
+            return
+        # A tied reference cannot take two different policy rows.
+        policy_first, ref_first = {}, {}
+        for key, src in policy.items():
+            dst = target[key]
+            if (
+                type(src) is not torch.Tensor or type(dst) is not torch.Tensor
+                    or src.device.type != "cpu" or dst.device.type != "cpu"
+                    or src.shape != dst.shape or src.dtype != dst.dtype
+                    or src.layout != torch.strided or dst.layout != torch.strided
+                or policy_first.setdefault(src.data_ptr(), key) != ref_first.setdefault(dst.data_ptr(), key)
+            ):
+                return
+        ref.load_state_dict(policy)
+
+    wrapped._unsloth_cpu_reference = True
+    cls.__init__ = wrapped
+
+
 def install_cpu_training_defaults():
     """Idempotent. Only ever called from a CPU-backend process."""
     import sys
@@ -2003,6 +2076,13 @@ def install_cpu_training_defaults():
     _patch_sft_compute_loss(sft_trainer.SFTTrainer)
     from .ops import patch_trl_fused_lm_head
     patch_trl_fused_lm_head()
+    for name in ("DPOTrainer", "KTOTrainer"):
+        try:
+            cls = getattr(trl, name, None)
+        except Exception:  # Optional trainer dependencies may be absent.
+            continue
+        if isinstance(cls, type):
+            _patch_cpu_preference_reference(cls)
     trainer = _make_cpu_sft_trainer(sft_trainer.SFTTrainer)
     globals()["_CPUSFTTrainer"] = trainer
     for module in (sft_trainer, trl, sys.modules.get("trl.trainer")):
