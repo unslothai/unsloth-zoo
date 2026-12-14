@@ -969,6 +969,26 @@ def test_save_pretrained_merged_uploads_the_saved_directory(monkeypatch, tmp_pat
     assert calls == expected
 
 
+@pytest.mark.parametrize("revision, create_pr, branched", [("dev", False, True), ("refs/pr/3", False, False), ("dev", True, False)])
+def test_save_pretrained_merged_push_creates_a_new_branch(monkeypatch, tmp_path, revision, create_pr, branched):
+    import huggingface_hub
+    from types import SimpleNamespace
+    from unsloth_zoo.cpu import loader
+    calls = []
+    monkeypatch.setattr(loader, "_refuse_public_repo_for_private_push", lambda *a: None)
+
+    class Api:
+        def __init__(self, token = None): pass
+        def create_repo(self, **kw): pass
+        def create_branch(self, repo_id, repo_type, branch, exist_ok): calls.append(("branch", branch))
+        def upload_folder(self, **kw): calls.append(("upload", kw["revision"]))
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    model = SimpleNamespace(save_pretrained = lambda path, **kw: None)
+    loader.save_pretrained_merged(model, str(tmp_path / "m"), None, save_method = "lora", push_to_hub = True,
+                                  revision = revision, create_pr = create_pr)
+    assert calls == ([("branch", revision)] if branched else []) + [("upload", revision)]
+
+
 def test_gguf_imatrix_quants_fail_before_the_merge(monkeypatch, tmp_path):
     from unsloth_zoo.cpu import loader
     merged = []

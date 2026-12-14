@@ -3049,6 +3049,10 @@ def _upload_saved_directory(repo_id, token, kwargs):
     api.create_repo(repo_id = repo_id, private = private, exist_ok = True)
     hub = {k: kwargs[k] for k in ("revision", "create_pr", "commit_message", "commit_description") if k in kwargs}
     hub.setdefault("commit_message", "Upload model trained with Unsloth")
+    revision = hub.get("revision")
+    # As transformers' push_to_hub: a new branch is created first; huggingface_hub >= 1.20 refuses create_pr + revision.
+    if revision is not None and not hub.get("create_pr") and not str(revision).startswith("refs/pr/"):
+        api.create_branch(repo_id = repo_id, repo_type = "model", branch = revision, exist_ok = True)
     api.upload_folder(folder_path = repo_id, repo_id = repo_id, repo_type = "model", **hub)
 
 
