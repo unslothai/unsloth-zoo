@@ -434,8 +434,7 @@ def get_chat_template_parts(tokenizer):
         if shared.strip() and shared not in instr_gap and all(shared in g for g in _resp_gaps):
             response_part = shared
 
-    # Per-part messages (Inkling "<|message_model|><|content_text|>", Muse Glimmer "<|start|>assistant to=user<|message|>"):
-    # a marker holding the text type misses reasoning and tool-call parts, so shorten it to what opens a tool call.
+    # Per-part templates (Inkling, Muse Glimmer) miss reasoning and tool-call parts unless the marker is cut back to asst_header.
     # gpt-oss keeps its final-channel marker: train_on_responses_only handles its tool calls.
     if response_part != asst_header and response_part.startswith(asst_header) and "<|channel|>" not in response_part:
         _fn = "fnPROBE8w"
@@ -1159,7 +1158,7 @@ def train_on_responses_only(
     if message_start: boundary_first.add(message_start[0])
     if sample_start:  boundary_first.add(sample_start[0])
     token_ids = {getattr(t, "content", None): i for i, t in added_tokens.items()}
-    # GLM-4.x <|observation|> and Inkling <|message_tool|> open a tool result: they end the assistant span like <|user|>.
+    # Tool-result openers (GLM-4.x <|observation|>, Inkling <|message_tool|>) end the assistant span like <|user|>.
     role_stop_ids = {token_ids[t] for t in ("<|observation|>", "<|message_tool|>") if t in token_ids} - boundary_first
     boundary_first |= role_stop_ids
     inner_stop_ids = tuple(boundary_first | {Q_first})

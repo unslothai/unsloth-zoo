@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Templates that write each part of the answer as its own message (Inkling, Muse Glimmer): the auto-detected response
-marker must open reasoning and tool-call parts too, and the tool result after a call must stay masked."""
+"""Per-part message templates (Inkling, Muse Glimmer): the response marker must open reasoning and tool-call parts too."""
 
 import pytest
 
@@ -34,7 +33,6 @@ def _tokenizer(specials):
     return PreTrainedTokenizerFast(tokenizer_object = backend, additional_special_tokens = list(specials))
 
 
-# Inkling shape: no eos; every part of the answer is a <|message_model|> message typed by its content token.
 INKLING_SPECIALS = (
     "<|message_user|>", "<|message_model|>", "<|message_tool|>", "<|content_text|>", "<|content_thinking|>",
     "<|content_invoke_tool_json|>", "<|end_message|>", "<|content_model_end_sampling|>",
@@ -55,17 +53,14 @@ INKLING = (
     "{%- if add_generation_prompt %}{{ '<|message_model|>' }}{%- endif %}"
 )
 
-# Inkling 2 as shipped: the same, but add_generation_prompt adds nothing.
 INKLING_NO_PROMPT = INKLING.replace("{%- if add_generation_prompt %}{{ '<|message_model|>' }}{%- endif %}", "")
 
-# Inkling as first shipped: an empty text message is rendered before a tool call.
 INKLING_EMPTY_TEXT = INKLING.replace(
     "{%- if m['tool_calls'] is defined and m['tool_calls'] %}{%- for c",
     "{%- if m['tool_calls'] is defined and m['tool_calls'] %}"
     "{{ '<|message_model|><|content_text|>' + m['content'] + '<|end_message|>' }}{%- for c",
 )
 
-# Muse Glimmer shape: every part is an assistant message addressed to its recipient (self, a tool, or user).
 GLIMMER_SPECIALS = ("<|start|>", "<|message|>", "<|eot|>", "<|eom|>")
 GLIMMER = (
     "{%- for m in messages %}"
