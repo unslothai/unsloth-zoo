@@ -370,7 +370,8 @@ def dsa_select_topk(indexer, hidden_states, q_resid, position_embeddings, attent
     k = torch.cat([k_rot, k_pass], dim = -1).squeeze(2)
     if past_key_values is not None:
         k = past_key_values.update_indexer(k, indexer.layer_idx)
-    k_t = k.transpose(-1, -2).float().unsqueeze(1)  # [B, 1, D, T]
+    # einsum, not matmul with k as [B, 1, D, T]: for B > 1 that broadcast copies the keys once per query row.
+    k_f = k.float()  # [B, T, D]
     w_dtype = indexer.weights_proj.weight.dtype
     # Cast only when needed: on macOS unsloth wraps Tensor.to, which fullgraph compile cannot trace.
     x = hidden_states if hidden_states.dtype == w_dtype else hidden_states.to(w_dtype)
@@ -382,7 +383,7 @@ def dsa_select_topk(indexer, hidden_states, q_resid, position_embeddings, attent
     if len(ranges) > 1:
         out = torch.empty((batch_size, seq_len, topk), device = q.device, dtype = torch.int32)
     for start, end in ranges:
-        scores = torch.matmul(q[:, start:end].float(), k_t)
+        scores = torch.einsum("bshd,btd->bsht", q[:, start:end].float(), k_f)
         if isinstance(indexer.softmax_scale, (float, int)):
             scores.mul_(indexer.softmax_scale)
         else:

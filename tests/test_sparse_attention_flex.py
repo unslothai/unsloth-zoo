@@ -1200,3 +1200,32 @@ def test_dsa_indexer_keeps_one_score_tile_per_chunk(monkeypatch):
     peak = torch.cuda.max_memory_allocated() - start
     tile = B * chunk * H * S * 4
     assert peak < 2.2 * tile, (peak / tile, tile)
+
+
+def test_dsa_indexer_chunks_do_not_copy_keys_per_row(monkeypatch):
+    # matmul(q [B, c, H, D], k [B, 1, D, T]) copies the keys per query row when B > 1: B*c*D*T, D/H times the scores.
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from torch.utils._pytree import tree_leaves
+
+    class Largest(TorchDispatchMode):
+        numel = 0
+
+        def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+            out = func(*args, **(kwargs or {}))
+            for t in tree_leaves(out):
+                if isinstance(t, torch.Tensor):
+                    self.numel = max(self.numel, t.numel())
+            return out
+
+    torch.manual_seed(0)
+    B, S, H, chunk = 2, 96, 2, 16
+    indexer = _SyntheticDSAIndexer(heads = H, head_dim = 64, rope = 16, topk = 12)
+    x, qr = torch.randn(B, S, 32), torch.randn(B, S, 24)
+    mask = torch.ones(S, S, dtype = torch.bool).tril()[None].expand(B, S, S)
+    whole = _synthetic_select(indexer, x, qr, mask)
+    monkeypatch.setenv("UNSLOTH_SPARSE_INDEXER_Q_CHUNK", str(chunk))
+    with Largest() as mode:
+        chunked = _synthetic_select(indexer, x, qr, mask)
+    assert torch.equal(whole, chunked)
+    # Largest legitimate tensors: the [B, c, H, T] score chunk, the [B, S, T] mask and the [B, S, H, D] queries.
+    assert mode.numel <= max(B * chunk * H * S, B * S * S, B * S * H * 64), mode.numel
