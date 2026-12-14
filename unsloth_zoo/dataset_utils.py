@@ -395,10 +395,7 @@ def get_chat_template_parts(tokenizer):
         except Exception:
             pass
 
-    # Reasoning templates put thinking scaffolding in the generation prompt that a real reasoning
-    # turn lacks: "<think></think>" (Qwen3-Thinking) or a lone "</think>" (GLM-4.x). Re-probe with
-    # reasoning inline and in the message fields (Qwen4 / Qwen3.8 read only reasoning_content) and
-    # shorten to the header only once the scaffold is confirmed gone; templates always emitting it keep it.
+    # Probe reasoning inline and as message fields (Qwen4/Qwen3.8 read only reasoning_content); shorten only if a reasoning turn lacks the scaffold.
     mt = re.search(r"<([^\s/>]+)>\s*</\1>\s*$", response_part) or \
          re.search(r"</([^\s/>]+)>\s*$", response_part)
     if mt and mt.start() > 0:
@@ -417,12 +414,10 @@ def get_chat_template_parts(tokenizer):
                 continue
             pos = filled.rfind(header)
             after = filled[pos + len(header):] if pos != -1 else ""
-            # A field the template ignores renders no reasoning and proves nothing.
             if pos == -1 or (i and "rZ9" not in after) or after.startswith(scaffold):
                 continue
             response_part = header
-            # Qwen prefills the opener and keeps it out of the loss: keep it in the marker when every
-            # assistant turn, plain or reasoning, opens with it (Qwen3-Thinking strips it from history).
+            # Keep the prefilled opener in the marker only if every assistant turn opens with it (Qwen3-Thinking drops it from history).
             if i and scaffold.startswith(opener):
                 try:
                     many = render([{"role": "user", "content": uwrap(U)}, {"role": "assistant", **reasoned}] * 3, False)
