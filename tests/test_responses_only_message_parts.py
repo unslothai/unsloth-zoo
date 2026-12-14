@@ -318,5 +318,66 @@ def test_marker_validation_does_not_recurse():
     assert len(renders) < 60, len(renders)
 
 
+def _parallel_calls_trained(tok, user_content = "Q", **kw):
+    calls = [{"type": "function", "function": {"name": name, "arguments": {}}} for name in ("fnone", "fntwo")]
+    msgs = [{"role": "user", "content": user_content}, {"role": "assistant", "content": "", "tool_calls": calls}]
+    ids = tok(tok.apply_chat_template(msgs, tokenize = False), add_special_tokens = False).input_ids
+    fn = train_on_responses_only(None, tokenizer = tok, return_function = True, last_response_only = True, **kw)
+    labels = fn({"input_ids": [ids]})["labels"][0]
+    return tok.decode([i for i, label in zip(ids, labels) if label != -100])
+
+
+def test_parts_are_joined_when_the_user_needs_structured_content():
+    tok = _tokenizer(INKLING_SPECIALS)
+    tok.chat_template = INKLING_EMPTY_TEXT.replace(
+        "{%- if m['role'] == 'user' %}{{ '<|message_user|><|content_text|>' + m['content'] + '<|end_message|>' }}",
+        "{%- if m['role'] == 'user' %}{%- if m['content'] is string %}{{ raise_exception('parts only') }}{%- endif %}"
+        "{{ '<|message_user|><|content_text|>' + m['content'][0]['text'] + '<|end_message|>' }}",
+    )
+    trained = _parallel_calls_trained(tok, [{"type": "text", "text": "Q"}])
+    assert "fnone" in trained and "fntwo" in trained, trained
+
+
+def test_parts_are_joined_on_the_vision_collator():
+    from datasets import Dataset
+
+    class Processor:
+        def __init__(self, tok):
+            self.tokenizer, self.image_processor, self.chat_template = tok, object(), tok.chat_template
+        def apply_chat_template(self, *a, **k):
+            return self.tokenizer.apply_chat_template(*a, **k)
+
+    class UnslothVisionDataCollator:
+        def __init__(self, processor):
+            self.processor, self.image_processor = processor, processor.image_processor
+
+    tok = _tokenizer(INKLING_SPECIALS)
+    tok.chat_template = INKLING_EMPTY_TEXT
+    processor = Processor(tok)
+    trainer = type("Trainer", (), {})()
+    trainer.data_collator = UnslothVisionDataCollator(processor)
+    trainer.train_dataset, trainer.eval_dataset = Dataset.from_dict({"messages": [[{"role": "user", "content": "Q"}]]}), None
+    trainer.processing_class = processor
+    trainer.args = type("Args", (), {"packing": False})()
+    train_on_responses_only(trainer, last_response_only = True)
+    calls = [{"type": "function", "function": {"name": name, "arguments": {}}} for name in ("fnone", "fntwo")]
+    msgs = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "", "tool_calls": calls}]
+    ids = tok(tok.apply_chat_template(msgs, tokenize = False), add_special_tokens = False).input_ids
+    labels = trainer.data_collator.train_on_responses_only({"input_ids": [ids]})["labels"][0]
+    trained = tok.decode([i for i, label in zip(ids, labels) if label != -100])
+    assert "fnone" in trained and "fntwo" in trained, trained
+
+
+def test_turn_terminator_before_a_shared_closer_ends_the_turn():
+    tok = _tokenizer(INKLING_SPECIALS)
+    tok.chat_template = INKLING.replace("'<|content_model_end_sampling|>'", "'<|content_model_end_sampling|><|end_message|>'")
+    msgs = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "AONE"}, {"role": "assistant", "content": "ATWO"}]
+    ids = tok(tok.apply_chat_template(msgs, tokenize = False), add_special_tokens = False).input_ids
+    fn = train_on_responses_only(None, tokenizer = tok, return_function = True, last_response_only = True)
+    labels = fn({"input_ids": [ids]})["labels"][0]
+    trained = tok.decode([i for i, label in zip(ids, labels) if label != -100])
+    assert "ATWO" in trained and "AONE" not in trained, trained
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v", "-s"]))

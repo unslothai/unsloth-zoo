@@ -1265,16 +1265,22 @@ def train_on_responses_only(
     if _auto_parts:
         _render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
         _probe = "⁠PARTPROBE⁠"
+        _str, _lst = (lambda s: s), (lambda s: [{"type": "text", "text": s}])
         _calls = [{"type": "function", "function": {"name": f, "arguments": {}}} for f in ("fnPartA", "fnPartB")]
         # Two shapes split a turn into parts: reasoning then answer, and parallel tool calls.
         for _reply, _first, _last in (({"reasoning_content": "rZ9", "content": "aZ9"}, "rZ9", "aZ9"),
                                       ({"content": "", "tool_calls": _calls}, "fnPartA", "fnPartB")):
-            try:
-                _text = _render_tok.apply_chat_template(
-                    [{"role": "user", "content": _probe}, {"role": "assistant", **_reply}], tokenize = False)
-            except Exception:
-                continue
-            _text = _text[_text.find(_probe):]
+            _text = ""
+            # Same content shapes as marker detection: some processors want structured parts.
+            for _uw, _aw in ((_str, _str), (_lst, _lst), (_lst, _str)):
+                _msg = {**_reply, "content": _aw(_reply["content"])}
+                try:
+                    _text = _render_tok.apply_chat_template(
+                        [{"role": "user", "content": _uw(_probe)}, {"role": "assistant", **_msg}], tokenize = False)
+                    break
+                except Exception:
+                    continue
+            _text = _text[_text.find(_probe):] if _probe in _text else ""
             if _text.count(response_part) < 2 or _first not in _text or _last not in _text: continue
             _part_end = _text[_text.find(_first) + len(_first):]
             _part_end = _part_end[:_part_end.find(response_part)]
@@ -1286,11 +1292,13 @@ def train_on_responses_only(
                 turn_end_ids |= _terminators
                 break
 
-    def _last_solid(row, end):
-        # Index of the last non-whitespace token before end: a template may put "\n" after a turn terminator.
+    def _ends_turn(row, end):
+        # A turn terminator may sit inside the trailing run of special / whitespace tokens ("\n", a shared closer).
         k = end - 1
-        while k > 0 and _forged_is_blank(row[k]): k -= 1
-        return k
+        while k > 0 and (_forged_is_blank(int(row[k])) or int(row[k]) in special_ids):
+            if int(row[k]) in turn_end_ids: return True
+            k -= 1
+        return False
     if _auto_parts and "<|call|>" in token_ids and "<|start|>" in token_ids:
         _assistant = tokenizer("<|start|>assistant", add_special_tokens = False).input_ids
         if _assistant and _assistant[0] == token_ids["<|start|>"] and A_must[:len(_assistant)] == _assistant:
@@ -1651,7 +1659,7 @@ def train_on_responses_only(
                     prev_start, prev_end = joined[-1]
                     if prev_end < start <= prev_end + len_A_must + len(A_right_forward) and \
                         list(input_ids[prev_end : prev_end + len_A_must]) == A_must and \
-                        input_ids[_last_solid(input_ids, prev_end)] not in turn_end_ids:
+                        not _ends_turn(input_ids, prev_end):
                         joined[-1] = (prev_start, end)
                     else:
                         joined.append((start, end))
@@ -2852,8 +2860,9 @@ def train_on_responses_only(
             # them, since passing them again hits the "already set" guard.
             coll_proc = getattr(data_collator, "processor", tokenizer)
             coll_tok = coll_proc.tokenizer if hasattr(coll_proc, "tokenizer") else coll_proc
+            # The parts as given: auto-detected ones are detected again, keeping per-part span joining.
             parts = {} if hasattr(coll_tok, "_unsloth_input_part") else \
-                dict(instruction_part = instruction_part, response_part = response_part)
+                dict(instruction_part = _given_instruction_part, response_part = _given_response_part)
             data_collator.train_on_responses_only = train_on_responses_only(
                 None,
                 force_match        = force_match,
