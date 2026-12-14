@@ -758,3 +758,37 @@ def test_ttt_bias_traces_without_a_graph_break(mask_dtype):
     with torch._dynamo.config.patch(capture_scalar_outputs = False):
         explained = torch._dynamo.explain(_ttt_bias)(valid, 15, 3, torch.float32, mask_dtype, "cpu")
     assert explained.graph_break_count == 0, explained.break_reasons
+
+
+def test_bf16_drafter_keeps_fp32_rope_frequencies(tmp_path):
+    # vLLM and llama.cpp build inv_freq in fp32; a bf16 copy drifts the rope phase at long positions.
+    target = _target()
+    reference = _drafter(target)
+    expected = reference.rotary_emb.inv_freq.clone()
+    assert expected.dtype == torch.float32
+    built = build_eagle3_drafter(target, reference.d2t, reference.t2d, dtype = torch.bfloat16)
+    save_eagle3_drafter(str(tmp_path), built, "verifier")
+    loaded = load_eagle3_drafter(str(tmp_path), target, dtype = torch.bfloat16)
+    for drafter in (built, loaded, reference.half()):
+        assert drafter.fc.weight.dtype in (torch.bfloat16, torch.float16)
+        assert drafter.rotary_emb.inv_freq.dtype == torch.float32
+        assert torch.equal(drafter.rotary_emb.inv_freq, expected)
+
+
+@pytest.mark.parametrize("S,steps", [(2, 3), (3, 5), (4, 7)])
+def test_samples_shorter_than_ttt_steps_train(S, steps):
+    target = _target()
+    drafter = _drafter(target).train()
+    ids = torch.randint(1, VOCAB, (2, S), generator = torch.Generator().manual_seed(S))
+    aux, cap = _aux(target, drafter, ids)
+    mask = torch.ones(2, S - 1, dtype = torch.bool)
+    hidden = drafter(aux, ids, None, steps, return_hidden = True)
+    assert [h.shape[1] for h in hidden] == [S - 1] * steps
+    loss, stats = eagle3_chunked_loss(drafter, hidden, cap["final"][:, 1:], target.lm_head.weight, mask)
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert stats["count"] == [float(2 * max(S - 1 - k, 0)) for k in range(steps)]
+    logits = drafter(aux, ids, None, steps)
+    teacher = drafter.target_logits(cap["final"][:, 1:], target.lm_head.weight)
+    dense, dense_stats = eagle3_loss(logits, teacher, mask)
+    assert torch.isfinite(dense) and dense_stats["count"] == stats["count"]

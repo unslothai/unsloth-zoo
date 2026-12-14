@@ -302,6 +302,18 @@ class Eagle3Drafter(nn.Module):
         object.__setattr__(self, "_embed_weight", None)
         self.apply(self._init_weights)
 
+    def _apply(self, fn, *args, **kwargs):
+        # .to(dtype) / .bfloat16() would round the rope frequencies; vLLM and llama.cpp build them in fp32, and a
+        # bf16 round trip cannot be undone by .float(). Device moves still apply.
+        frequencies = {name: buffer.float() for name, buffer in self.rotary_emb.named_buffers(recurse = False)
+                       if "inv_freq" in name and buffer.is_floating_point()}
+        module = super()._apply(fn, *args, **kwargs)
+        for name, buffer in frequencies.items():
+            current = getattr(self.rotary_emb, name)
+            if current.dtype != torch.float32 and current.device.type != "meta":
+                setattr(self.rotary_emb, name, buffer.to(current.device))
+        return module
+
     def _init_weights(self, module):
         std = self.config.initializer_range
         if isinstance(module, nn.Linear):
@@ -367,7 +379,7 @@ class Eagle3Drafter(nn.Module):
         out = []
         for k in range(ttt_steps):
             if k > 0:
-                ids = torch.cat([input_ids[:, 1 + k:], input_ids.new_zeros(B, k)], dim = 1)
+                ids = torch.cat([input_ids[:, 1 + k:], input_ids.new_zeros(B, min(k, T))], dim = 1)
             mask = bias[..., :(k + 1) * T]
             hidden = self._run(self.embed(ids), hidden, mask, positions + k, cache)
             out.append(hidden if return_hidden else self.logits(hidden))
@@ -562,7 +574,7 @@ def eagle3_loss(step_logits, teacher_logits, loss_mask, decay = 1.0):
     stats = {"loss": [], "acc": [], "count": []}
     for k, logits in enumerate(step_logits):
         T = logits.shape[1]
-        s_logits = logits[:, :T - k] if k else logits
+        s_logits = logits[:, :max(T - k, 0)] if k else logits
         s_teacher = teacher_logits[:, k:]
         s_mask = loss_mask[:, k:].to(torch.float32)
         logp = F.log_softmax(s_logits.float(), dim = -1)
@@ -617,7 +629,7 @@ def eagle3_chunked_loss(drafter, step_hidden, final_hidden, lm_head_weight, loss
     stats = {"loss": [], "acc": [], "count": []}
     for k, hidden in enumerate(step_hidden):
         T = hidden.shape[1]
-        h = hidden[:, :T - k] if k else hidden
+        h = hidden[:, :max(T - k, 0)] if k else hidden
         th = final_hidden[:, k:]
         mask = loss_mask[:, k:].bool()
         rows, trows = h[mask], th[mask]
