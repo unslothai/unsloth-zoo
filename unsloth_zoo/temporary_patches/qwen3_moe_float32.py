@@ -224,9 +224,8 @@ def patch_Qwen3MoeAttention_float32():
         _to_forced_output_dtype = _to_forced_output_dtype,
         _QWEN3_MOE_BOUNDARY     = _QWEN3_MOE_BOUNDARY,
     )
-    scaled_dot_product_attention = torch.nn.functional.scaled_dot_product_attention
     from .sdpa_gqa import make_gqa_sdpa
-    float32_sdpa = make_gqa_sdpa(scaled_dot_product_attention)
+    float32_sdpa = make_gqa_sdpa()
 
     def forward(
         self,

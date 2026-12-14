@@ -203,8 +203,19 @@ def _dequantize_expert_slice(
     if s.ndim == 1:
         s = s.view(-1, 1)
 
+    block_size = getattr(expert_weight, "block_size", None) or getattr(s, "block_size", None)
+    # A one-column block grid ((ceil(m/bm), 1) with n <= bn) is not a per-row or per-sub-projection scale:
+    # its last row block can be partial, so expand at the declared block rows below.
+    one_block_column = (
+        block_size is not None and len(block_size) == 2
+        and s.ndim == 2 and s.shape[1] == 1 and s.shape[0] > 1
+        and int(block_size[0]) > 0 and int(block_size[1]) > 0
+        and _ceil_div(w.shape[0], int(block_size[0])) == s.shape[0]
+        and w.shape[1] <= int(block_size[1])
+    )
+
     # Per-row scale: (m, 1)
-    if s.ndim == 2 and s.shape[1] == 1:
+    if s.ndim == 2 and s.shape[1] == 1 and not one_block_column:
         # Per-sub-projection scalar scales (e.g. 2 scales for gate+up stacked weight).
         if (
             s.shape[0] > 1
@@ -222,7 +233,6 @@ def _dequantize_expert_slice(
 
     # Block scale: (ceil(m/bm), ceil(n/bn)) — expand to weight shape
     if s.ndim == 2:
-        block_size = getattr(expert_weight, "block_size", None) or getattr(s, "block_size", None)
         M, N = w.shape
         p, q = s.shape
 
@@ -242,6 +252,32 @@ def _dequantize_expert_slice(
         return w.mul_(s_expanded)
 
     return expert_weight.to(target_dtype)
+
+
+def _expert_scale_block(weight, scale, M, N, p, q, gate_up_row_floor = False):
+    """Block size of a (E, p, q) scale grid over (E, M, N) weights; p, q > 0."""
+    # The grid counts partial tiles, so dividing an extent by it loses the block edges (192 rows in two
+    # 128-row blocks infer 96); a declared block size wins only when it explains the grid (a stale tag would
+    # misplace or overflow the scales). Checkpoints store gate and up separately; transformers' converter and
+    # unsloth's Mistral converter concatenate their scales, hence FP8Experts' `min_sf_out=2` floor: a one-row-tile
+    # tag over a 2-row grid means one scale row per half. Vectorized path only; Triton keeps the merge base's rule.
+    bm, bn = _ceil_div(M, p), _ceil_div(N, q)
+    block = getattr(weight, "block_size", None) or getattr(scale, "block_size", None)
+    if block is None or len(block) != 2:
+        return bm, bn
+    tag_bm, tag_bn = int(block[0]), int(block[1])
+    if tag_bm <= 0 or tag_bn <= 0 or _ceil_div(N, tag_bn) != q:
+        return bm, bn
+    row_tiles = _ceil_div(M, tag_bm)
+    if row_tiles == p:
+        return tag_bm, tag_bn
+    if gate_up_row_floor and p == 2 and row_tiles == 1 and M % 2 == 0:
+        return M // 2, tag_bn
+    # Vectorized path: rows that fit two concatenated halves of p / 2 tiles each still vouch for the tag, so its
+    # columns stand, as the merge base read them; any other row mismatch marks the tag stale and it is dropped whole.
+    if gate_up_row_floor and M % 2 == 0 and p % 2 == 0 and 2 * _ceil_div(M // 2, tag_bm) == p:
+        return bm, tag_bn
+    return bm, bn
 
 
 # Budget for one chunk's temporaries in the block-scaled vectorized dequant (converted weight + expanded scale).
@@ -265,30 +301,45 @@ def _dequantize_full_expert_weights_vectorized(weight: torch.Tensor, quant_state
 
     # 3D block scales: (E, ceil(M/bm), ceil(N/bn))
     if s.ndim == 3 and s.shape[0] == E:
-        block_size = getattr(weight, "block_size", None) or getattr(s, "block_size", None)
         p, q = s.shape[1], s.shape[2]
         if p == 1 and q == 1:
             # One scale per expert already broadcasts over (E, M, N).
             return weight.to(target_dtype).mul_(s.to(scale_dtype))
-        if block_size is not None and len(block_size) == 2:
-            bm, bn = block_size
+        if p == 0 or q == 0:
+            return None
+        bm, bn = _expert_scale_block(weight, s, M, N, p, q, gate_up_row_floor = True)
+        # Block grids also take the Triton kernel, which rounds an FP32 product once: match it (a BF16 scale
+        # rounds twice). Chunked below, so CPU's FP32 temporaries for the mixed-dtype mul_ stay bounded. Under
+        # autograd the expanded scales are kept for backward: keep the merge base's dtype and budget there. Keyed on
+        # requires_grad alone, so a checkpoint's no_grad forward and its replay decode identical weights.
+        tracked = weight.requires_grad or s.requires_grad
+        if tracked:
+            block_scale_dtype = scale_dtype
         else:
-            bm = _ceil_div(M, p)
-            bn = _ceil_div(N, q)
+            block_scale_dtype = torch.float64 if target_dtype == torch.float64 else torch.float32
         # Chunk over experts: whole-stack expansion peaked at 3x the dequantized size.
-        out = torch.empty((E, M, N), dtype=target_dtype, device=weight.device)
-        # A chunk holds the converted weight and the expanded scale (FP32 when the target is FP16).
-        per_expert = M * N * (out.element_size() + torch.finfo(scale_dtype).bits // 8)
+        scale_bytes = torch.finfo(block_scale_dtype).bits // 8
+        # Converted weight + expanded scale, plus the FP32 copies a CPU mixed-dtype mul_ makes.
+        per_expert = M * N * (torch.finfo(target_dtype).bits // 8 + scale_bytes + (0 if tracked or target_dtype == block_scale_dtype else 2 * scale_bytes))
         step = max(1, _VECTORIZED_DEQUANT_CHUNK_BYTES // max(per_expert, 1))
+        # Slicing a trainable FP8 bank per chunk sends slice grads back in FP8, which autograd cannot add. Only when
+        # the bank spans several chunks (where this used to raise in backward): the output is the one converted copy,
+        # scaled in place per chunk, so no second full-size bank. Scales are left alone: a UE8M0 scale grad cannot be
+        # stored faithfully either way.
+        cast_weight = torch.is_grad_enabled() and step < E and weight.requires_grad
+        out = weight.to(target_dtype) if cast_weight else torch.empty((E, M, N), dtype=target_dtype, device=weight.device)
         for e0 in range(0, E, step):
             e1 = min(E, e0 + step)
             s_expanded = (
-                s[e0:e1].to(scale_dtype)
+                s[e0:e1].to(block_scale_dtype)
                 .repeat_interleave(bm, dim=1)[:, :M, :]
                 .repeat_interleave(bn, dim=2)[:, :, :N]
             )
             # In place, not mul(out=): autograd rejects out= when the scale requires grad (FP8Experts parameters).
-            out[e0:e1].copy_(weight[e0:e1]).mul_(s_expanded)
+            if cast_weight:
+                out[e0:e1].mul_(s_expanded)
+            else:
+                out[e0:e1].copy_(weight[e0:e1]).mul_(s_expanded)
         return out
 
     w = weight.to(target_dtype)
@@ -312,6 +363,9 @@ def _dequantize_full_expert_weights_vectorized(weight: torch.Tensor, quant_state
     return None
 
 
+_TRITON_DEQUANT_DEVICES = ("cuda", "xpu")
+
+
 def _dequantize_full_expert_weights_unsloth(weight, scale, target_dtype):
     """
     Dequantize 3-D FP8 expert weights using unsloth.kernels.fp8.weight_dequant_block.
@@ -324,6 +378,10 @@ def _dequantize_full_expert_weights_unsloth(weight, scale, target_dtype):
     if weight.ndim != 3 or weight.dtype != torch.float8_e4m3fn:
         return None
     if not isinstance(scale, torch.Tensor) or scale.ndim != 3 or scale.shape[0] != weight.shape[0]:
+        return None
+    # weight_dequant_block is a Triton GPU kernel: CPU (or meta) weights take the vectorized path, since Triton has
+    # no CPU driver ("0 active drivers") and the launch would raise.
+    if weight.device.type not in _TRITON_DEQUANT_DEVICES:
         return None
     try:
         from unsloth.kernels.fp8 import weight_dequant_block
@@ -341,10 +399,10 @@ def _dequantize_full_expert_weights_unsloth(weight, scale, target_dtype):
     p, q = scale.shape[1], scale.shape[2]
     if p == 0 or q == 0:
         return None
-    bm = _ceil_div(M, p)
-    bn = _ceil_div(N, q)
-    if bm != bn:
-        # weight_dequant_block uses a single BLOCK_SIZE; fall through to caller.
+    bm, bn = _expert_scale_block(weight, scale, M, N, p, q)
+    if bm != bn or bm & (bm - 1):
+        # weight_dequant_block uses one BLOCK_SIZE for both axes, and tl.arange needs a power of two;
+        # fall through to caller.
         return None
     if bm * bn > _triton_max_tensor_numel():
         # A coarse scale makes the BLOCK_SIZE x BLOCK_SIZE tile exceed Triton's max tensor numel; a per-expert
@@ -1230,6 +1288,9 @@ def _fp8_dequant_blockwise(W_fp8: torch.Tensor, scale_inv: torch.Tensor, block_s
     if scale_inv.dtype == torch.uint8:
         # MXFP8 (compressed-tensors mxfp8-quantized): e8m0 exponent bytes, scale = 2 ** (byte - 127), one per 32.
         scale_inv = (scale_inv.to(torch.float32) - 127.0).exp2()
+    elif scale_inv.dtype == getattr(torch, "float8_e8m0fnu", None):
+        # e8m0 scales: exact powers of two; upcast, never compute in the 1-byte dtype.
+        scale_inv = scale_inv.to(torch.float32)
     out_dtype = scale_inv.dtype if scale_inv.dtype.is_floating_point else torch.float32
     W = W_fp8.to(out_dtype)
     if scale_inv.numel() == 1:
@@ -1288,12 +1349,19 @@ def _fp8_requant_blockwise(W: torch.Tensor, block_shape: tuple, scale_dtype: tor
         Wf = Wpad
     W_blocks = Wf.reshape(srows, bm, scols, bn)
     block_max = W_blocks.abs().amax(dim=(1, 3))
-    if scale_dtype == torch.uint8:
+    _e8m0 = getattr(torch, "float8_e8m0fnu", None)
+    if scale_dtype == torch.uint8 or (_e8m0 is not None and scale_dtype == _e8m0):
         # MXFP8: power-of-two scales stored as e8m0 bytes, the smallest 2**e with block_max / 2**e <= 448.
+        # Native e8m0 must take this branch: an fp32 scale rounded to e8m0 later desyncs values and exponents.
         e = torch.ceil(torch.log2((block_max / _FP8_E4M3_MAX).clamp_min(2.0 ** -127))).clamp(-127, 127)
-        W_scaled = (W_blocks / torch.exp2(e).unsqueeze(-1).unsqueeze(1)).clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX)
+        # Scale by 2**-e through powers of two >= 1 only: 2**-127 is subnormal, so dividing by it made zero blocks
+        # 0 / 0 = NaN under denormal flushing, and CUDA exp2(-127) returns 2**-126.
+        up = torch.exp2((-e).clamp_min(0)).unsqueeze(-1).unsqueeze(1)
+        down = torch.exp2(e.clamp_min(0)).unsqueeze(-1).unsqueeze(1)
+        W_scaled = (W_blocks * up / down).clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX)
         W_fp8 = W_scaled.reshape(srows * bm, scols * bn)[:rows, :cols].to(torch.float8_e4m3fn)
-        return W_fp8, (e + 127).to(torch.uint8)
+        codes = (e + 127).to(torch.uint8)
+        return W_fp8, (codes if scale_dtype == torch.uint8 else codes.view(scale_dtype))
     scale_inv = (block_max / _FP8_E4M3_MAX).clamp_min(1e-12)
     W_scaled = (
         W_blocks / scale_inv.unsqueeze(-1).unsqueeze(1)
@@ -1421,7 +1489,9 @@ def _experts_are_expert_parallel(module) -> bool:
 
 
 # FP8Experts keeps the config's key, so the default "unsloth" must resolve here too.
-_UNSLOTH_FP8_EXPERTS_KEYS = ("grouped_mm", "batched_mm", "deepgemm", "unsloth")
+_UNSLOTH_FP8_EXPERTS_KEYS = ("grouped_mm", "batched_mm", "deepgemm", "unsloth", "auto")
+# Wrapped only where transformers registers them: adding "auto" to an older registry would make it a valid name.
+_FP8_EXPERTS_KEYS_IF_REGISTERED = ("auto",)
 
 
 def patch_fp8_experts_interface():
@@ -1455,6 +1525,8 @@ def patch_fp8_experts_interface():
             original = ALL_FP8_EXPERTS_FUNCTIONS[key] if key in ALL_FP8_EXPERTS_FUNCTIONS else None
         except Exception:
             original = None
+        if original is None and key in _FP8_EXPERTS_KEYS_IF_REGISTERED:
+            continue
         try:
             ALL_FP8_EXPERTS_FUNCTIONS[key] = _dispatch_for(original)
         except Exception:
@@ -1562,7 +1634,7 @@ def patch_peft_param_wrapper_fp4_expert_shape():
             raise NotImplementedError(
                 "Unsloth: LoRA on FP4 experts is not supported with experts_implementation = "
                 f"{experts_impl!r}, whose forward would skip the adapter. Load with "
-                "experts_implementation = 'grouped_mm' or 'batched_mm' to train them."
+                "experts_implementation = 'grouped_mm', 'batched_mm' or 'auto' to train them."
             )
         try:
             shape = fp4_packed_expert_logical_shape(base_layer, self.parameter_name, param)

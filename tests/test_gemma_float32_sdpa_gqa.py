@@ -89,10 +89,9 @@ def _build(site, monkeypatch):
         )
         model_cls = modeling.Gemma4ForCausalLM
     monkeypatch.setattr(cls, "forward", cls.forward)
-    # The patch binds SDPA when it is installed, so the counter goes in first.
+    # The patch reads SDPA per call: keep the counter installed for the forward (monkeypatch restores it).
     monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention", counting_sdpa)
     patch()
-    monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention", _ORIGINAL_SDPA)
     config._attn_implementation = "sdpa"
     dtype = torch.bfloat16 if site == "gemma3_generic" else torch.float16
     torch.manual_seed(0)

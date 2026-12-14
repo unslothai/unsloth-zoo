@@ -52,6 +52,10 @@ def _step_hook(*args, **kwargs):
     _EPOCH[1] += 1
 
 
+# A pure counter (never touches weights, grads or optimizer state), so Unsloth's Muon distributed_ns may still split.
+_step_hook._unsloth_step_observer = True
+
+
 def stamp():
     return (_EPOCH[0], _EPOCH[1])
 

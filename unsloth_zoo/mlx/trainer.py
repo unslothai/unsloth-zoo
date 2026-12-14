@@ -5527,6 +5527,10 @@ class MLXTrainer:
                 from .loader import _fix_qwen35_attention_cache, _disable_fused_mrope
                 _fix_qwen35_attention_cache(model)
                 _unfused_mrope_modules = _disable_fused_mrope(model)
+            from .compile import prepare_sharded_ngram_tables
+            prepare_sharded_ngram_tables(model)
+            if _reference_model is not None:
+                prepare_sharded_ngram_tables(_reference_model)
             # Full fine-tuning updates projections a fusion cached once.
             from .loader import _disable_fused_input_projections
             _unfused_projection_modules = _disable_fused_input_projections(model)
