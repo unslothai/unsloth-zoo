@@ -3028,6 +3028,7 @@ def save_pretrained_merged(self, save_directory, tokenizer = None, save_method =
     save_method = _merged_save_method(save_method, kwargs)
     for key in ("maximum_memory_usage", "temporary_location", "max_shard_size_gb"):
         kwargs.pop(key, None)
+    before = _folder_state(save_directory) if push_to_hub else None
     if save_method == "lora":
         self.save_pretrained(save_directory, **{k: v for k, v in kwargs.items() if k in ("safe_serialization", "max_shard_size")})
     else:
@@ -3035,13 +3036,35 @@ def save_pretrained_merged(self, save_directory, tokenizer = None, save_method =
     if tokenizer is not None:
         tokenizer.save_pretrained(save_directory)
     if push_to_hub:
-        _upload_saved_directory(save_directory, token, kwargs)
+        after = _folder_state(save_directory)
+        written = sorted(name for name, stat in after.items() if before.get(name) != stat)
+        _upload_saved_directory(save_directory, token, kwargs, written, save_method == "lora")
     return save_directory
 
 
-def _upload_saved_directory(repo_id, token, kwargs):
-    # Upload what was just written (as the GPU path does): merging a second copy could run out of RAM after the
-    # streamed save succeeded.
+def _folder_state(folder):
+    state = {}
+    for root, _, files in os.walk(folder):
+        for name in files:
+            path = os.path.join(root, name)
+            st = os.stat(path)
+            state[os.path.relpath(path, folder).replace(os.sep, "/")] = (st.st_mtime_ns, st.st_size, st.st_ino)
+    return state
+
+
+# Remote weights of the same export kind that this upload does not rewrite (a different shard count leaves an
+# obsolete single file / index that transformers would load instead).
+_REMOTE_STALE_WEIGHTS = {
+    True: ["adapter_model.safetensors", "adapter_model.bin"],
+    False: ["model.safetensors", "model-*-of-*.safetensors", "model.safetensors.index.json",
+            "pytorch_model.bin", "pytorch_model-*-of-*.bin", "pytorch_model.bin.index.json"],
+}
+
+
+def _upload_saved_directory(repo_id, token, kwargs, written, is_lora):
+    # Upload only the files this save wrote (a reused folder can hold an earlier full model or training files), and
+    # without merging a second copy, which could run out of RAM after the streamed save succeeded.
+    import glob
     from huggingface_hub import HfApi
     private = kwargs.get("private")
     _refuse_public_repo_for_private_push(repo_id, token, private)
@@ -3053,7 +3076,11 @@ def _upload_saved_directory(repo_id, token, kwargs):
     # As transformers' push_to_hub: a new branch is created first; huggingface_hub >= 1.20 refuses create_pr + revision.
     if revision is not None and not hub.get("create_pr") and not str(revision).startswith("refs/pr/"):
         api.create_branch(repo_id = repo_id, repo_type = "model", branch = revision, exist_ok = True)
-    api.upload_folder(folder_path = repo_id, repo_id = repo_id, repo_type = "model", **hub)
+    api.upload_folder(
+        folder_path = repo_id, repo_id = repo_id, repo_type = "model",
+        allow_patterns = [glob.escape(name) for name in written],
+        delete_patterns = _REMOTE_STALE_WEIGHTS[is_lora], **hub,
+    )
 
 
 def _refuse_public_repo_for_private_push(repo_id, token, private):

@@ -966,7 +966,41 @@ def test_save_pretrained_merged_uploads_the_saved_directory(monkeypatch, tmp_pat
     if push_to_hub:
         expected += [("guard", True), ("api", "tok"), ("create", repo, True),
                      ("upload", repo, repo, {"create_pr": True, "commit_message": "msg"})]
+    for call in calls:
+        if call[0] == "upload":
+            call[3].pop("allow_patterns"), call[3].pop("delete_patterns")
     assert calls == expected
+
+
+def test_save_pretrained_merged_push_uploads_only_this_export(monkeypatch, tmp_path):
+    import fnmatch
+    import huggingface_hub
+    from types import SimpleNamespace
+    from unsloth_zoo.cpu import loader
+    folder = tmp_path / "m"
+    folder.mkdir()
+    for old in ("model.safetensors", "train_data.jsonl", "adapter_model.safetensors"):
+        (folder / old).write_text("old")
+    uploads = []
+    monkeypatch.setattr(loader, "_refuse_public_repo_for_private_push", lambda *a: None)
+
+    class Api:
+        def __init__(self, token = None): pass
+        def create_repo(self, **kw): pass
+        def upload_folder(self, **kw): uploads.append(kw)
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+
+    def save(path, **kw):
+        os.remove(os.path.join(path, "adapter_model.safetensors"))
+        (folder / "adapter_model.safetensors").write_text("new")
+        (folder / "adapter_config.json").write_text("{}")
+    model = SimpleNamespace(save_pretrained = save)
+    tokenizer = SimpleNamespace(save_pretrained = lambda path, **kw: (folder / "tokenizer.json").write_text("{}"))
+    loader.save_pretrained_merged(model, str(folder), tokenizer, save_method = "lora", push_to_hub = True)
+    (kw,) = uploads
+    sent = sorted(f for f in os.listdir(folder) if any(fnmatch.fnmatch(f, p) for p in kw["allow_patterns"]))
+    assert sent == ["adapter_config.json", "adapter_model.safetensors", "tokenizer.json"]
+    assert "model.safetensors" not in kw["delete_patterns"] and "adapter_model.bin" in kw["delete_patterns"]
 
 
 @pytest.mark.parametrize("revision, create_pr, branched", [("dev", False, True), ("refs/pr/3", False, False), ("dev", True, False)])
