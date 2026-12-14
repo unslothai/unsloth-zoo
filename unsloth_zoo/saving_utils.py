@@ -900,7 +900,7 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
                 remove_keys.add(name)
                 adapter = _get_active_adapter(module)
                 head = module.modules_to_save[adapter] if adapter in module.modules_to_save else None
-                # Any other tensor (a raw parameter, a norm's running stats) would not be written: keep refusing those.
+                # Only .weight/.bias are written out; any other tensor keeps the head refused.
                 if head is None or any(not k.endswith((".weight", ".bias")) for k in head.state_dict()): continue
                 for child_name, child in head.named_modules():
                     if getattr(child, "weight", None) is None: continue
