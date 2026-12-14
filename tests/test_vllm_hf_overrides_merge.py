@@ -37,7 +37,6 @@ def _config(inkling2):
         num_attention_heads = 4, num_key_value_heads = 2, max_position_embeddings = 32768,
     )
     if inkling2:
-        # Fixed-loop Inkling 2 (inkling2_loop): a text_config carrying loop_config.
         text = copy.deepcopy(config)
         text.model_type = "inkling2_loop_text"
         text.loop_config = {"core_start": 1, "core_end": 2, "num_passes": 2, "gate_rank": 2, "is_varloop": False}
