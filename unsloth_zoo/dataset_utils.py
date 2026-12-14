@@ -463,11 +463,31 @@ def get_chat_template_parts(tokenizer):
             if _before and response_part not in _before:
                 # The shortened marker must still tell the model's messages from the user's. A special token it
                 # shares with the user marker separates turns only when that marker starts with it (no leading "\n").
+                # It must also never open a user or tool message: checked on a rendered call, result, answer, user.
                 _instr = instruction_part.lstrip()
+                _R = "⁠RESULTPROBE5m⁠"
+                try:
+                    _full = render_tok.apply_chat_template(
+                        [{"role": "user", "content": uwrap(U)},
+                         {"role": "assistant", "content": "", "tool_calls": [
+                             {"type": "function", "id": "call0", "function": {"name": _fn, "arguments": {}}}]},
+                         {"role": "tool", "tool_call_id": "call0", "name": _fn, "content": _R},
+                         {"role": "assistant", "content": awrap(A)}, {"role": "user", "content": uwrap(U)}],
+                        tools = [{"type": "function", "function": {
+                            "name": _fn, "description": "Probe.", "parameters": {"type": "object", "properties": {}}}}],
+                        tokenize = False,
+                    )
+                except Exception:
+                    _full = ""
+                def _opens_other(m):
+                    for i in starts(_full, m):
+                        nxt = [(p, x) for x in (U, _R, A, _fn) for p in [_full.find(x, i + len(m))] if p != -1]
+                        if nxt and min(nxt)[1] in (U, _R): return True
+                    return False
                 def _distinct(m):
                     m = m.lstrip()
                     lead = next((t for t in specials if m.startswith(t)), None)
-                    return not _instr.startswith(m) and \
+                    return not _instr.startswith(m) and not _opens_other(m) and \
                         (lead is None or not _instr.startswith(lead) or instruction_part.startswith(lead))
                 if asst_header and _before.startswith(asst_header) and _distinct(asst_header):
                     response_part = asst_header
@@ -1206,6 +1226,12 @@ def train_on_responses_only(
     # A part after a turn terminator starts a new turn: Inkling ends every turn with <|content_model_end_sampling|>
     # (its eos only in Inkling 2), Muse Glimmer with <|eot|>.
     turn_end_ids = {eos_token_id} | {token_ids[t] for t in ("<|content_model_end_sampling|>", "<|eot|>") if t in token_ids}
+
+    def _last_solid(row, end):
+        # Index of the last non-whitespace token before end: a template may put "\n" after a turn terminator.
+        k = end - 1
+        while k > 0 and _forged_is_blank(row[k]): k -= 1
+        return k
     if _auto_parts and "<|call|>" in token_ids and "<|start|>" in token_ids:
         _assistant = tokenizer("<|start|>assistant", add_special_tokens = False).input_ids
         if _assistant and _assistant[0] == token_ids["<|start|>"] and A_must[:len(_assistant)] == _assistant:
@@ -1561,7 +1587,7 @@ def train_on_responses_only(
                     prev_start, prev_end = joined[-1]
                     if prev_end < start <= prev_end + len_A_must + len(A_right_forward) and \
                         list(input_ids[prev_end : prev_end + len_A_must]) == A_must and \
-                        input_ids[prev_end - 1] not in turn_end_ids:
+                        input_ids[_last_solid(input_ids, prev_end)] not in turn_end_ids:
                         joined[-1] = (prev_start, end)
                     else:
                         joined.append((start, end))

@@ -219,15 +219,43 @@ def test_parts_of_one_turn_are_one_span(last_response_only):
                       "<|message_model|><|content_invoke_tool_json|>fntwo<|end_message|><|content_model_end_sampling|>", trained
 
 
-def test_last_response_only_keeps_only_the_last_of_two_answers():
+@pytest.mark.parametrize("newline", [False, True])
+def test_last_response_only_keeps_only_the_last_of_two_answers(newline):
     tok = _tokenizer(INKLING_SPECIALS)
-    tok.chat_template = INKLING
+    tok.chat_template = INKLING.replace("'<|content_model_end_sampling|>'", "'<|content_model_end_sampling|>\\n'") \
+        if newline else INKLING
     msgs = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "AONE"}, {"role": "assistant", "content": "ATWO"}]
     ids = tok(tok.apply_chat_template(msgs, tokenize = False), add_special_tokens = False).input_ids
     fn = train_on_responses_only(None, tokenizer = tok, return_function = True, last_response_only = True)
     labels = fn({"input_ids": [ids]})["labels"][0]
     trained = tok.decode([i for i, label in zip(ids, labels) if label != -100])
     assert "ATWO" in trained and "AONE" not in trained, trained
+
+
+# The generation prompt "<|start|>" opens assistant and tool messages alike; the user has its own opener.
+TOOL_SHARED_SPECIALS = ("<|message_user|>", "<|start|>", "<|message|>", "<|eot|>")
+TOOL_SHARED = (
+    "{%- for m in messages %}"
+    "{%- if m['role'] == 'user' %}{{ '<|message_user|>' + m['content'] + '<|eot|>' }}"
+    "{%- elif m['role'] == 'tool' %}{{ '<|start|>tool<|message|>' + m['content'] + '<|eot|>' }}"
+    "{%- else %}"
+    "{%- if m['tool_calls'] is defined and m['tool_calls'] %}{%- for c in m['tool_calls'] %}"
+    "{{ '<|start|>assistant to=' + c['function']['name'] + '<|message|>CALLARGS<|eot|>' }}"
+    "{%- endfor %}{%- endif %}"
+    "{%- if m['content'] %}{{ '<|start|>assistant to=user<|message|>' + m['content'] + '<|eot|>' }}{%- endif %}"
+    "{%- endif %}{%- endfor %}"
+    "{%- if add_generation_prompt %}{{ '<|start|>' }}{%- endif %}"
+)
+
+
+def test_shortened_marker_never_opens_a_tool_result():
+    tok = _tokenizer(TOOL_SHARED_SPECIALS)
+    tok.chat_template = TOOL_SHARED
+    ins, res = get_chat_template_parts(tok)
+    assert res.startswith("<|start|>assistant"), res
+    trained, masked = _trained(tok, ins, res)
+    assert trained("ANSWERONE") and trained("ANSWERTWO")
+    assert masked("Q1 alpha") and masked("Q2 bravo") and masked("TOOLRESULT")
 
 
 if __name__ == "__main__":
