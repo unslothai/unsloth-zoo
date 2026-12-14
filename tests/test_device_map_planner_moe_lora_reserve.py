@@ -145,3 +145,167 @@ def test_explicit_reserve_has_no_basis(t4_moe):
     model, kw = t4_moe
     plan = plan_block_swap(seq_len = 1024, reserve_bytes = 2 * _GiB, **kw)
     assert plan.reserve_basis == "" and "adamw_8bit" not in plan.describe()
+
+
+def test_long_context_plans_for_dense_lora_when_expert_lora_fits_no_count(t4_moe, monkeypatch):
+    # At 24K tokens rank-16 LoRA on every expert stack (4.0 GiB of state) plus the activations fits no count on the
+    # T4, so the load used to refuse even though adapters on the attention / dense linears train there. The plan now
+    # falls back to the dense-linear reserve and says what the expert stacks would need.
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_SHARED_SLOTS", "0")
+    model, kw = t4_moe
+    from unsloth_zoo.block_swap import estimate_training_reserve_bytes, find_decoder_layers, lora_param_count
+    layers = find_decoder_layers(model)
+    full = lora_param_count(layers, 16)
+    dense = lora_param_count(layers, 16, expert_stacks = False)
+    assert 0 < dense < full // 10
+    with pytest.raises(DeviceMapInfeasible):
+        plan_block_swap(seq_len = 24576, reserve_bytes = estimate_training_reserve_bytes(
+            model.config, 24576, 1, extra_bytes = full * 10 + full // 32), **kw)
+    plan = plan_block_swap(seq_len = 24576, **kw)
+    assert 0 < plan.layers < plan.total_layers
+    assert plan.reserve_bytes == estimate_training_reserve_bytes(
+        model.config, 24576, 1, extra_bytes = dense * 10 + dense // 32
+    )
+    assert "dense linears" in plan.describe().splitlines()[0]
+    assert any("on every expert stack would need" in n for n in plan.notes)
+    adamw = next(n for n in plan.notes if "32-bit AdamW" in n)
+    assert f"{dense * 10 / _GiB:.2f} GiB more" in adamw and "expert stack" not in adamw
+
+
+def test_short_context_keeps_the_expert_lora_reserve(t4_moe, monkeypatch):
+    # Where the full assumption fits some count, nothing changes.
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_SHARED_SLOTS", "0")
+    model, kw = t4_moe
+    plan = plan_block_swap(seq_len = 1024, **kw)
+    assert plan.layers == _SWAPPED["0"][1024]
+    assert "dense linears" not in plan.describe()
+    assert not any("would need" in n for n in plan.notes)
+
+
+def test_explicit_reserve_never_falls_back(t4_moe, monkeypatch):
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_SHARED_SLOTS", "0")
+    model, kw = t4_moe
+    with pytest.raises(DeviceMapInfeasible):
+        plan_block_swap(seq_len = 8192, reserve_bytes = 13 * _GiB, **kw)
+
+
+def test_host_cap_plans_for_dense_lora_before_refusing(t4_moe, monkeypatch):
+    # A packed GGUF load has no disk tier: the swapped layers must fit host RAM. The expert-LoRA plan wants 21
+    # layers (about 10.5 GiB); with 8 GiB of host RAM the dense-linear reserve needs far fewer, so that plan is taken.
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_SHARED_SLOTS", "0")
+    model, kw = t4_moe
+    full = plan_block_swap(seq_len = 1024, **kw)
+    assert full.layers == _SWAPPED["0"][1024]
+    capped = plan_block_swap(seq_len = 1024, max_host_bytes = 8 * _GiB, **kw)
+    assert capped.layers < full.layers
+    assert capped.swapped_bytes + (capped.embedding_bytes if capped.offload_embedding else 0) <= 8 * _GiB
+    assert "dense linears" in capped.describe().splitlines()[0]
+    assert any("host RAM the offload may use" in n for n in capped.notes)
+    # Enough host RAM: unchanged.
+    roomy = plan_block_swap(seq_len = 1024, max_host_bytes = 64 * _GiB, **kw)
+    assert roomy.layers == full.layers and roomy.reserve_bytes == full.reserve_bytes
+
+
+def test_host_cap_refuses_before_loading_when_nothing_fits(t4_moe, monkeypatch):
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_SHARED_SLOTS", "0")
+    model, kw = t4_moe
+    with pytest.raises(DeviceMapInfeasible, match = "host RAM is available"):
+        plan_block_swap(seq_len = 1024, max_host_bytes = 64 << 20, **kw)
+
+
+def test_host_cap_counts_the_input_embedding(t4_moe, monkeypatch):
+    # On a 20 GiB card only the embedding (0.86 GiB) leaves; a 0.5 GiB host cap cannot take it.
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_SHARED_SLOTS", "0")
+    model, kw = t4_moe
+    kw["max_memory"] = {0: 20 * _GiB}
+    plan = plan_block_swap(seq_len = 512, **kw)
+    assert plan.layers == 0 and plan.offload_embedding
+    capped = plan_block_swap(seq_len = 512, max_host_bytes = _GiB // 2, **kw)
+    assert capped.layers == 0 and not capped.offload_embedding
+    assert "dense linears" in capped.describe().splitlines()[0]
+
+
+def test_reserve_reads_the_planned_cards_architecture(t4_moe, monkeypatch):
+    import unsloth_zoo.block_swap as bs
+    model, kw = t4_moe
+    seen = []
+    monkeypatch.setattr(bs, "_flash_attention_backward", lambda device = None: seen.append(device) or False)
+    plan_block_swap(seq_len = 1024, **kw)
+    assert seen and set(seen) == {min(int(k) for k in kw["max_memory"])}
+
+
+def _reserve_at_expert_rank(model, seq_len, rank):
+    from unsloth_zoo.block_swap import estimate_training_reserve_bytes, find_decoder_layers, lora_param_count
+    layers = find_decoder_layers(model)
+    full = lora_param_count(layers, 16)
+    dense = lora_param_count(layers, 16, expert_stacks = False)
+    params = dense + (full - dense) * rank // 16
+    return estimate_training_reserve_bytes(model.config, seq_len, 1, extra_bytes = params * 10 + params // 32)
+
+
+def test_long_context_plans_a_lower_expert_rank_before_dropping_the_experts(t4_moe, monkeypatch):
+    # Opted in. At 24K tokens rank 16 on every expert stack fits no count, but a lower rank there does: the plan keeps LoRA on
+    # the expert stacks at the highest rank that fits (halving from 16) instead of planning the dense linears only.
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_SHARED_SLOTS", "0")
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_EXPERT_LORA_LOWER_RANK", "1")
+    model, kw = t4_moe
+    plan = plan_block_swap(seq_len = 24576, **kw)
+    assert plan.expert_lora_rank in (8, 4)
+    assert 0 < plan.layers < plan.total_layers
+    assert plan.reserve_bytes == _reserve_at_expert_rank(model, 24576, plan.expert_lora_rank)
+    if plan.expert_lora_rank == 4:
+        # Rank 8 fits no count.
+        with pytest.raises(DeviceMapInfeasible):
+            plan_block_swap(seq_len = 24576, reserve_bytes = _reserve_at_expert_rank(model, 24576, 8), **kw)
+    head = plan.describe().splitlines()[0]
+    assert f"rank {plan.expert_lora_rank} on the expert stacks" in head and "dense linears" not in head
+    assert any("rank 16 on every expert stack would need" in n and "planned for rank" in n for n in plan.notes)
+    assert not any("32-bit AdamW" in n for n in plan.notes)
+
+
+def test_no_lower_rank_fits_falls_back_to_the_dense_linears(t4_moe, monkeypatch):
+    # Where even rank 4 on the expert stacks fits no count, the attention / dense-linear plan is unchanged.
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_SHARED_SLOTS", "0")
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_EXPERT_LORA_LOWER_RANK", "1")
+    model, kw = t4_moe
+    kw["max_memory"] = {0: int(10.3 * _GiB)}
+    with pytest.raises(DeviceMapInfeasible):
+        plan_block_swap(seq_len = 4096, reserve_bytes = _reserve_at_expert_rank(model, 4096, 4), **kw)
+    plan = plan_block_swap(seq_len = 4096, **kw)
+    assert plan.expert_lora_rank is None
+    assert "dense linears" in plan.describe().splitlines()[0]
+
+
+def test_host_cap_plans_a_lower_expert_rank_first(t4_moe, monkeypatch):
+    # The full plan needs more host RAM than the cap; a lower expert rank needs fewer swapped layers.
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_SHARED_SLOTS", "0")
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_EXPERT_LORA_LOWER_RANK", "1")
+    model, kw = t4_moe
+    capped = plan_block_swap(seq_len = 1024, max_host_bytes = 8 * _GiB, **kw)
+    assert capped.expert_lora_rank in (8, 4)
+    assert capped.swapped_bytes + (capped.embedding_bytes if capped.offload_embedding else 0) <= 8 * _GiB
+    assert any("host RAM the offload may use" in n and "planned for rank" in n for n in capped.notes)
+
+
+def test_a_plan_that_fits_rank_16_carries_no_expert_rank(t4_moe, monkeypatch):
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_SHARED_SLOTS", "0")
+    model, kw = t4_moe
+    plan = plan_block_swap(seq_len = 1024, **kw)
+    assert plan.expert_lora_rank is None and plan.layers == _SWAPPED["0"][1024]
+    assert plan_block_swap(seq_len = 1024, reserve_bytes = 2 * _GiB, **kw).expert_lora_rank is None
+
+
+def test_lower_expert_rank_is_opt_in_and_the_note_says_how(t4_moe, monkeypatch):
+    # By default the plan stays what it was (attention / dense linears only); its note names the rank that would fit
+    # and the switch that plans it.
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_SHARED_SLOTS", "0")
+    monkeypatch.delenv("UNSLOTH_OFFLOAD_EXPERT_LORA_LOWER_RANK", raising = False)
+    model, kw = t4_moe
+    plan = plan_block_swap(seq_len = 24576, **kw)
+    assert plan.expert_lora_rank is None
+    assert "dense linears" in plan.describe().splitlines()[0]
+    note = next(n for n in plan.notes if "expert stack would need" in n)
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_EXPERT_LORA_LOWER_RANK", "1")
+    opted = plan_block_swap(seq_len = 24576, **kw)
+    assert f"at rank {opted.expert_lora_rank}, which fits" in note
+    assert "UNSLOTH_OFFLOAD_EXPERT_LORA_LOWER_RANK=1" in note

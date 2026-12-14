@@ -272,6 +272,12 @@ def add_new_tokens(
     else:
         model.resize_token_embeddings(resize_target)
 
+    # A resize within spare vocab rows can keep the packed head; its weight is a fresh decode, so writes would be lost.
+    head = model.get_output_embeddings()
+    if new_vocab_length > old_length and getattr(head, "_unsloth_packed_lm_head", False):
+        del old_output_embedding
+        head.unsloth_densify(reason = "new vocabulary rows need a writable lm_head")
+
     # With method interpolation, new rows blend the mean embedding with the Word2Vec sum of the other vectors.
     embedding_matrix = model.get_input_embeddings ().weight
     lm_head_matrix   = model.get_output_embeddings().weight

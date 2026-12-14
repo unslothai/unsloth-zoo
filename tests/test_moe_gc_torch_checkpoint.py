@@ -41,6 +41,8 @@ def _clean(monkeypatch):
         monkeypatch.delenv(name, raising = False)
     monkeypatch.setenv("UNSLOTH_MOE_SELECTIVE_DEQUANT", "0")
     monkeypatch.setenv("UNSLOTH_MOE_LORA_FOLD", "0")
+    # sm120 / sm121 default the NF4 fused GEMM to auto (#3323); these tests count the dequant path's reuse.
+    monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "0")
     # ROCm gfx1151 auto-selects unsloth_triton; kept base outputs need grouped_mm.
     monkeypatch.setenv("UNSLOTH_MOE_BACKEND", "grouped_mm")
     monkeypatch.setattr(MU, "_SELECTED_MOE_BACKEND", None)

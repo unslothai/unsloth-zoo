@@ -18,7 +18,7 @@ S, HIDDEN, HEAD_DIM = 48, 64, 32
 def gemma4(monkeypatch):
     module = pytest.importorskip("transformers.models.gemma4.modeling_gemma4")
     monkeypatch.setattr(patch_utils, "UNSLOTH_COMPILE_DISABLE", True)
-    monkeypatch.setattr(patches, "_gemma4_native_bf16", lambda: False, raising=False)  # a T4: the float16 operands engage
+    monkeypatch.setattr(patches, "_gemma4_native_bf16", lambda device=None: False, raising=False)  # a T4: the float16 operands engage
     original = module.Gemma4TextAttention.forward
     for patched_module, prefix in patches._gemma4_text_variants("TextAttention"):  # Unified shares the patch
         cls = getattr(patched_module, prefix + "TextAttention")
@@ -118,7 +118,7 @@ def test_float16_request_on_a_bfloat16_gpu_keeps_float32_operands(gemma4, monkey
     gemma4, original = gemma4
     monkeypatch.setenv("UNSLOTH_FORCE_FLOAT32", "1")
     monkeypatch.delenv("UNSLOTH_GEMMA4_FP16_SDPA", raising=False)
-    monkeypatch.setattr(patches, "_gemma4_native_bf16", lambda: True, raising=False)
+    monkeypatch.setattr(patches, "_gemma4_native_bf16", lambda device=None: True, raising=False)
     seen = _capture(monkeypatch)
     patches.patch_Gemma4TextAttention()
     for layer in (0, 1):

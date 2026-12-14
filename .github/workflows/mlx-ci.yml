@@ -107,7 +107,6 @@ jobs:
         # silently remove the very check that is supposed to tell us whether the
         # next release is safe to adopt.
         #
-        # Also past mlx-vlm's <=0.8.1 ceiling (and transformers with it): non-gating.
         if: matrix.mlx == 'latest'
         run: |
           pip install --upgrade mlx mlx-lm mlx-vlm
@@ -186,6 +185,10 @@ jobs:
         # dropping from three to two, eligibility refusals and scope restoration.
         run: python -m pytest tests/test_mlx_moe_metal.py -v -rs
 
+      - name: tests/test_mlx_repack_metal.py
+        # Fast Verify lane-tile and compact-record repacking: bit-exact round trips, reader parity and restore paths.
+        run: python -m pytest tests/test_mlx_repack_metal.py -v -rs
+
       - name: tests/test_mlx_decode_metal.py
         # The recurrent decode conv/SiLU kernel: bit-exactness against the native
         # reduction and rounding, the prefill/decode split, restoration, and every
@@ -262,6 +265,10 @@ jobs:
 
       - name: tests/test_mlx_vlm_video_batch.py
         run: python -m pytest tests/test_mlx_vlm_video_batch.py -v -rs
+
+      - name: tests/test_mlx_vlm_mixed_media_metal.py
+        # Own process: test_mlx_preference.py's torch shim leaves stub-bound mlx helpers behind.
+        run: python -m pytest tests/test_mlx_vlm_mixed_media_metal.py -v -rs
 
       - name: tests/test_video_reader_backends.py
         # No torchvision or PyAV here: mlx-vlm's opencv-python is the decoder Apple Silicon users get.

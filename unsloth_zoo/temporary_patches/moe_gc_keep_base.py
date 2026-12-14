@@ -42,6 +42,7 @@ __all__ = [
 
 import collections
 import os
+import sys
 import weakref
 
 import torch
@@ -150,7 +151,9 @@ class KeepSlot:
             KEEP_BASE_STATS["mismatch"] += 1
             return None
         KEEP_BASE_STATS["reused"] += 1
-        return tensor
+        tiling = sys.modules.get("unsloth_zoo.sequence_tiling")
+        noted = getattr(tiling, "tile_kept_take", None)
+        return tensor if noted is None else noted(self.frame, key, tensor)
 
 
 def _grad_forward(frame):

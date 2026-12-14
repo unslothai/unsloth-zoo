@@ -478,7 +478,20 @@ def _bwd_op(q: torch.Tensor, kv: torch.Tensor, idx: torch.Tensor, grad_out: torc
     return _index_bwd(q, kv, idx, grad_out, lse, delta, scale)
 
 
+_NONDETERMINISTIC_BWD = ("Unsloth sparse MQA attention: the index kernel's backward accumulates the key / value "
+                         "gradient with atomic adds, so it has no deterministic implementation.")
+
+
+def _check_deterministic():
+    if torch.are_deterministic_algorithms_enabled():
+        if not torch.is_deterministic_algorithms_warn_only_enabled():
+            raise RuntimeError(_NONDETERMINISTIC_BWD)
+        import warnings
+        warnings.warn(_NONDETERMINISTIC_BWD, stacklevel = 3)
+
+
 def _index_bwd(q, kv, idx, grad_out, lse, delta, scale):
+    _check_deterministic()
     b, s, h, d = q.shape
     group = b // idx.shape[0] if idx.shape[0] else 1
     q = q.contiguous()   # dq is written with q's row offsets

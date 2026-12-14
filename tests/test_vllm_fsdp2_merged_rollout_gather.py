@@ -19,7 +19,6 @@ under FSDP2; any later in-place step makes them refused, and the default caches 
 
 import os
 import pathlib
-import socket
 import subprocess
 import sys
 
@@ -107,11 +106,27 @@ def counting(self, *a, **k):
     return orig(self, *a, **k)
 
 
+orig_gather = dist.all_gather_into_tensor
+
+
+def counting_gather(*a, **k):
+    calls["n"] += 1
+    return orig_gather(*a, **k)
+
+
+# Either path: per-tensor full_tensor() or the coalesced byte all_gather (one for lora_A + lora_B).
 DTensor.full_tensor = counting
+dist.all_gather_into_tensor = counting_gather
 vu._lora_state_dict(m, reuse_gathered=True)
 check(calls["n"] == 0, "reuse_gathered returns load_lora's gather without a collective")
 vu._lora_state_dict(m)
-check(calls["n"] == 2, "a plain call (load_lora) always re-gathers")
+check(calls["n"] == 1, "a plain call (load_lora) always re-gathers, in one coalesced collective")
+os.environ["UNSLOTH_COALESCED_GATHER"] = "0"
+calls["n"] = 0
+vu._lora_state_dict(m)
+check(calls["n"] == 2, "UNSLOTH_COALESCED_GATHER=0 gathers per tensor")
+os.environ.pop("UNSLOTH_COALESCED_GATHER")
+
 
 # 2. in-place steps on the shards: the DTensor-level counter (non-foreach) ...
 with torch.no_grad():
@@ -155,22 +170,22 @@ os.environ["UNSLOTH_VLLM_MERGED_ROLLOUT"] = "1"
 m = build()
 m.vllm_engine = Engine()
 calls["n"] = 0
-check(vu._fsdp2_merged_rollout_gather(m) and calls["n"] == 2, "load_lora gathers outside a scope")
-check(vu._fsdp2_merged_rollout_gather(m) and calls["n"] == 4, "every load_lora outside a scope re-gathers")
+check(vu._fsdp2_merged_rollout_gather(m) and calls["n"] == 1, "load_lora gathers outside a scope (one coalesced collective)")
+check(vu._fsdp2_merged_rollout_gather(m) and calls["n"] == 2, "every load_lora outside a scope re-gathers")
 scope = vu._RolloutScope()
-check(vu._fsdp2_merged_rollout_gather(m, scope) and calls["n"] == 6, "the first load_lora in a scope gathers")
+check(vu._fsdp2_merged_rollout_gather(m, scope) and calls["n"] == 3, "the first load_lora in a scope gathers")
 for turn in range(3):
-    check(vu._fsdp2_merged_rollout_gather(m, scope) and calls["n"] == 6, f"scope turn {turn + 2} makes no collective")
+    check(vu._fsdp2_merged_rollout_gather(m, scope) and calls["n"] == 3, f"scope turn {turn + 2} makes no collective")
 vu._lora_state_dict(m, reuse_gathered=True)
-check(calls["n"] == 6, "a fallback inside the scope reuses the gather")
+check(calls["n"] == 3, "a fallback inside the scope reuses the gather")
 m.vllm_engine = object()
-check(not vu._fsdp2_merged_rollout_gather(m) and calls["n"] == 6, "an engine without the merged wrapper never gathers")
+check(not vu._fsdp2_merged_rollout_gather(m) and calls["n"] == 3, "an engine without the merged wrapper never gathers")
 m.vllm_engine = Engine()
 m.is_loaded_in_4bit = True
-check(not vu._fsdp2_merged_rollout_gather(m) and calls["n"] == 6, "a bitsandbytes (QLoRA) base never gathers for a fold")
+check(not vu._fsdp2_merged_rollout_gather(m) and calls["n"] == 3, "a bitsandbytes (QLoRA) base never gathers for a fold")
 del m.is_loaded_in_4bit
 os.environ.pop("UNSLOTH_FSDP2_MERGED_ROLLOUT")
-check(not vu._fsdp2_merged_rollout_gather(m) and calls["n"] == 6, "without the opt-in load_lora adds no gather")
+check(not vu._fsdp2_merged_rollout_gather(m) and calls["n"] == 3, "without the opt-in load_lora adds no gather")
 os.environ.pop("UNSLOTH_VLLM_MERGED_ROLLOUT")
 
 # 7. a root group with reshard_after_forward=False (fully_shard's default for the root) keeps its adapters unsharded after a
@@ -210,9 +225,9 @@ print(f"[rank {rank}] ALL PASS", flush=True)
 
 
 def _free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    from _rendezvous_port import free_port
+
+    return free_port()
 
 
 def test_fsdp2_merged_rollout_gathered_adapters(tmp_path):
@@ -221,7 +236,10 @@ def test_fsdp2_merged_rollout_gathered_adapters(tmp_path):
     script.write_text(_WORKER)
     env = dict(os.environ, CUDA_VISIBLE_DEVICES = "", UNSLOTH_ALLOW_CPU = "1",
                PYTHONPATH = os.pathsep.join([str(_ROOT), os.environ.get("PYTHONPATH", "")]))
-    env.pop("UNSLOTH_FSDP2_MERGED_ROLLOUT", None)
+    if sys.platform == "win32":
+        env["USE_LIBUV"] = "0"  # Windows torch builds ship without libuv
+    for key in ("UNSLOTH_FSDP2_MERGED_ROLLOUT", "UNSLOTH_COALESCED_GATHER", "UNSLOTH_COALESCED_GATHER_BUCKET_MB"):
+        env.pop(key, None)
     cmd = [sys.executable, "-m", "torch.distributed.run", "--nnodes", "1", "--nproc-per-node", "2",
            "--master-addr", "127.0.0.1", "--master-port", str(_free_port()), str(script)]
     r = subprocess.run(cmd, env = env, capture_output = True, text = True, timeout = 300, cwd = tmp_path)

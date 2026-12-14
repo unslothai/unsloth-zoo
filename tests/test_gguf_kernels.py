@@ -17,6 +17,7 @@
 """GGUF kernels: torch reference bitwise vs gguf-py, Triton dequant bitwise vs the reference, fused GEMV / GEMM /
 grouped GEMM vs an fp64 oracle, compile with no graph breaks, operand checks, kill switches."""
 
+import math
 import os
 
 import pytest
@@ -171,10 +172,12 @@ def gemv_rows(monkeypatch):
     real = gguf_ops._gemv_rows_launch
 
     def spy(*a, **k):
-        calls.append(a[5])
-        return real(*a, **k)
+        out = real(*a, **k)
+        calls.append(a[5])  # completed launches only: a launch that raised falls back silently
+        return out
 
     monkeypatch.setattr(gguf_ops, "_gemv_rows_max", lambda device: 16)
+    monkeypatch.setattr(gguf_ops, "_FUSED_MAX_ROWS", None)  # an exported UNSLOTH_GGUF_FUSED_MAX_ROWS caps it
     monkeypatch.setattr(gguf_ops, "_gemv_rows_launch", spy)
     return calls
 
@@ -207,7 +210,7 @@ def test_gemv_rows_vs_fp64(ggml_type, M, gemv_rows):
         assert e_got.max() <= e_stock.max() + torch.finfo(dtype).eps * ref_b.abs().max().item()
         # rows in another order give the same rows bitwise: no cross-row leakage, row masks right
         assert torch.equal(gguf_linear(x.flip(0), packed, ggml_type, (N, K)).flip(0), got), seed
-    assert gemv_rows and all(m >= 2 for m in gemv_rows)
+    assert gemv_rows == [M] * 9
 
 
 @cuda
@@ -323,7 +326,12 @@ def test_gemv_vs_fp64_every_dtype(ggml_type, dtype):
         ref = x.double() @ w32.double().t()
         e_got = (got.double() - ref).abs().max().item()
         e_stock = (torch.nn.functional.linear(x, w32.to(dtype)).double() - ref).abs().max().item()
-        assert e_got <= e_stock + 2 * torch.finfo(dtype).eps * ref.abs().max().item(), (N, K, e_got, e_stock)
+        # Output rounding plus fp32 accumulation in another summation order (sqrt(K) eps32 sum|x||w|): rounding alone
+        # fails fp32 TQ2_0 on L4. A miscompiled layout is off by O(|ref|).
+        abs_dot = (x.double().abs() @ w32.double().abs().t()).max().item()
+        tol = (2 * torch.finfo(dtype).eps * ref.abs().max().item()
+               + math.sqrt(K) * torch.finfo(torch.float32).eps * abs_dot)
+        assert e_got <= e_stock + tol, (N, K, e_got, e_stock, tol)
 
 
 @cuda
@@ -626,7 +634,7 @@ def test_grouped_schedules(ggml_type, host_sched, monkeypatch):
         ref = torch.bmm(x.double().unsqueeze(1), w32.double()[rows].transpose(1, 2)).squeeze(1)
         stock = torch.bmm(x.unsqueeze(1), w32.to(dtype)[rows].transpose(1, 2)).squeeze(1)
         assert torch.isfinite(y).all() and (guard == 7.0).all()
-        if gguf_ops._fma_dot(x.device):
+        if gguf_ops._fma_dot(x.device) and not gguf_ops._grouped_gemv_ok(x, ggml_type, x.shape[0], E, True):
             # pre-sm80 = dequantize + one torch matmul per expert: exact; the bmm margin flaked on fp16 NVFP4
             ends = torch.cumsum(counts.long(), 0).tolist()
             want = torch.cat([x[e1 - c:e1] @ w32.to(dtype)[e].t() for e, (c, e1) in enumerate(zip(counts_l, ends)) if c])

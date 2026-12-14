@@ -21,6 +21,7 @@ import warnings
 
 import pytest
 
+_ONEDNN_CAP_VARS = ("ONEDNN_MAX_CPU_ISA", "DNNL_MAX_CPU_ISA")
 
 @pytest.fixture(autouse = True)
 def probe_cache_dir(monkeypatch, tmp_path):
@@ -87,6 +88,8 @@ def test_readable_cpu_flags_never_spawn_the_probe(monkeypatch):
     """Linux (/proc/cpuinfo) keeps its flag check: no child process."""
     from unsloth_zoo.cpu import runtime
     monkeypatch.delenv("UNSLOTH_CPU_BF16", raising = False)
+    for name in _ONEDNN_CAP_VARS:
+        monkeypatch.delenv(name, raising = False)
     monkeypatch.setattr(runtime, "cpu_flags", lambda: frozenset({"avx512_bf16", "fpu"}))
     monkeypatch.setattr(runtime.platform, "machine", lambda: "x86_64")
     calls = _spoof(monkeypatch, (0, "UNSLOTH_BF16_FAST=0\n"))
@@ -95,6 +98,82 @@ def test_readable_cpu_flags_never_spawn_the_probe(monkeypatch):
         assert runtime.cpu_bf16_supported() is True and calls == []
     finally:
         runtime.cpu_bf16_supported.cache_clear()
+
+
+def _linux_bf16_runtime(monkeypatch, flags, machine = "x86_64"):
+    from unsloth_zoo.cpu import runtime
+    monkeypatch.delenv("UNSLOTH_CPU_BF16", raising = False)
+    for name in _ONEDNN_CAP_VARS:
+        monkeypatch.delenv(name, raising = False)
+    monkeypatch.setattr(runtime, "cpu_flags", lambda: frozenset(flags))
+    monkeypatch.setattr(runtime.platform, "machine", lambda: machine)
+    runtime.cpu_bf16_supported.cache_clear()
+    return runtime
+
+
+@pytest.mark.parametrize("name", ["ONEDNN_MAX_CPU_ISA", "DNNL_MAX_CPU_ISA"])
+@pytest.mark.parametrize("flags, machine", [({"amx_bf16", "avx512_bf16"}, "x86_64"), ({"bf16"}, "aarch64")])
+@pytest.mark.parametrize("stdout, expected", [("UNSLOTH_BF16_FAST=0\n", False), ("UNSLOTH_BF16_FAST=1\n", True)])
+def test_onednn_isa_cap_consults_the_probe(monkeypatch, name, flags, machine, stdout, expected):
+    runtime = _linux_bf16_runtime(monkeypatch, flags, machine)
+    monkeypatch.setenv(name, "AVX2")
+    calls = _spoof(monkeypatch, (0, stdout))
+    try:
+        assert runtime.cpu_bf16_supported() is expected
+        assert runtime.cpu_bf16_supported() is expected
+    finally:
+        runtime.cpu_bf16_supported.cache_clear()
+    assert len(calls) == 1
+    assert calls[0][1]["env"][name] == "AVX2"
+
+
+@pytest.mark.parametrize("value", ["", "ALL", "all", "DEFAULT"])
+def test_uncapped_onednn_keeps_the_flags_path(monkeypatch, probe_cache_dir, value):
+    runtime = _linux_bf16_runtime(monkeypatch, {"avx512_bf16"})
+    monkeypatch.setenv("ONEDNN_MAX_CPU_ISA", value)
+    calls = _spoof(monkeypatch, (0, "UNSLOTH_BF16_FAST=0\n"))
+    try:
+        assert runtime.cpu_bf16_supported() is True
+    finally:
+        runtime.cpu_bf16_supported.cache_clear()
+    assert calls == [] and not probe_cache_dir.exists()
+
+
+def test_onednn_cap_without_bf16_flags_skips_the_probe(monkeypatch):
+    runtime = _linux_bf16_runtime(monkeypatch, {"avx2", "fpu"})
+    monkeypatch.setenv("ONEDNN_MAX_CPU_ISA", "AVX2")
+    calls = _spoof(monkeypatch, (0, "UNSLOTH_BF16_FAST=1\n"))
+    try:
+        assert runtime.cpu_bf16_supported() is False
+    finally:
+        runtime.cpu_bf16_supported.cache_clear()
+    assert calls == []
+
+
+@pytest.mark.parametrize("override, expected", [("0", False), ("1", True)])
+def test_override_wins_over_onednn_cap(monkeypatch, override, expected):
+    runtime = _linux_bf16_runtime(monkeypatch, {"amx_bf16"})
+    monkeypatch.setenv("ONEDNN_MAX_CPU_ISA", "AVX2")
+    monkeypatch.setenv("UNSLOTH_CPU_BF16", override)
+    calls = _spoof(monkeypatch, (0, "UNSLOTH_BF16_FAST=%d\n" % (not expected)))
+    try:
+        assert runtime.cpu_bf16_supported() is expected
+    finally:
+        runtime.cpu_bf16_supported.cache_clear()
+    assert calls == []
+
+
+@pytest.mark.parametrize("cap, expected", [(None, True), ("ALL", True), ("AVX2", False)])
+def test_onednn_cap_keeps_fp16_off_amx_fp16(monkeypatch, cap, expected):
+    runtime = _linux_bf16_runtime(monkeypatch, {"amx_fp16", "amx_bf16"})
+    monkeypatch.delenv("UNSLOTH_CPU_FP16", raising = False)
+    if cap is not None:
+        monkeypatch.setenv("ONEDNN_MAX_CPU_ISA", cap)
+    runtime.cpu_fp16_supported.cache_clear()
+    try:
+        assert runtime.cpu_fp16_supported() is expected
+    finally:
+        runtime.cpu_fp16_supported.cache_clear()
 
 
 def test_real_probe_child_answers():
@@ -290,6 +369,8 @@ def test_default_location_is_the_unsloth_user_cache(runtime, monkeypatch, tmp_pa
 def test_linux_flags_path_writes_no_cache(monkeypatch, probe_cache_dir):
     from unsloth_zoo.cpu import runtime
     monkeypatch.delenv("UNSLOTH_CPU_BF16", raising = False)
+    for name in _ONEDNN_CAP_VARS:
+        monkeypatch.delenv(name, raising = False)
     monkeypatch.setattr(runtime, "cpu_flags", lambda: frozenset({"avx512_bf16"}))
     monkeypatch.setattr(runtime.platform, "machine", lambda: "x86_64")
     runtime.cpu_bf16_supported.cache_clear()

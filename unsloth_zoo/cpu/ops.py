@@ -48,12 +48,12 @@ def _cpu_autocast_state():
         return torch.is_autocast_cpu_enabled(), torch.get_autocast_cpu_dtype()
 
 
-def _softmax_without_collapse(z, y, keep_logits = False):
+def _softmax_without_collapse(z, y, keep_logits = False, out = None):
     """Returns softmax(z) with target column zeroed, log p_t and shifted z_t, shifting z in place; sums other classes
     apart from exp(0)=1, else p_t rounds to 1 past a ~16.6 lead (softmax collapse, arXiv 2610.31642)."""
     z.sub_(z.amax(-1, keepdim = True))
     target = z.gather(-1, y)
-    p = torch.exp(z) if keep_logits else z.exp_()
+    p = torch.exp(z, out = out) if keep_logits else z.exp_()
     others = p.scatter_(-1, y, 0.0).sum(-1, keepdim = True)
     log_p_target = -F.softplus(torch.log(others) - target)
     p.div_(others + torch.exp(target))
@@ -136,6 +136,11 @@ def _chunked_ce_forward_loop(hidden, weight, labels, chunk_rows, ignore_index, n
     lows = []
     grad_weight = None
     total = torch.zeros((), dtype = torch.float32)
+    amp_on, amp_now = _cpu_autocast_state()
+    bf16_amp = amp_on and amp_now == torch.bfloat16
+    emulated = (need_hidden_grad and not exact and (bf16_amp or hidden.dtype == mm_weight.dtype == torch.bfloat16)
+                and not _native_bf16_gemm())
+    fp_dtypes = (torch.bfloat16, torch.float32)
     for start in range(0, rows, chunk_rows):
         end = min(start + chunk_rows, rows)
         y = labels[start:end]
@@ -170,6 +175,8 @@ def _chunked_ce_forward_loop(hidden, weight, labels, chunk_rows, ignore_index, n
                 if exact:
                     with torch.autocast("cpu", enabled = False):
                         grad_hidden[start:end] = logits @ weight.float()
+                elif emulated and low.dtype in fp_dtypes and mm_weight.dtype in fp_dtypes:
+                    _low_head_mm(low, mm_weight, grad_hidden[start:end])
                 else:
                     grad_hidden[start:end] = low @ mm_weight
             if bf16_grad:
@@ -484,6 +491,57 @@ def _transformed_logits(hidden, weight, bias, inv_t, softcap, logit_scale):
     return logits * inv_t, slope
 
 
+def _transformed_logits_into(hidden, weight, bias, inv_t, softcap, logit_scale, out, low = None,
+                             need_slope = True, slope_out = None):
+    """In-place _transformed_logits into `out`, bitwise equal to it; a softcap slope goes into `slope_out` if given."""
+    m = hidden.shape[0]
+    z = out[:m]
+    if low is not None:
+        torch.mm(hidden, weight.t(), out = low[:m])
+        z.copy_(low[:m])
+    else:
+        torch.mm(hidden, weight.t(), out = z)
+    if bias is not None:
+        z.add_(bias)
+    if logit_scale != 1.0:
+        z.mul_(logit_scale)
+    slope = logit_scale * inv_t
+    if softcap is not None:
+        capped = z.div_(softcap).tanh_()
+        if need_slope and slope_out is None:
+            slope = (1 - capped * capped) * slope
+        elif need_slope:
+            slope = torch.mul(capped, capped, out = slope_out[:m]).neg_().add_(1).mul_(slope)
+        z.mul_(softcap)
+    if inv_t != 1.0:
+        z.mul_(inv_t)
+    return z, slope
+
+
+def _chunk_buffers(hidden, weight, rows):
+    vocab = weight.shape[0]
+    device = hidden.device
+    low = torch.empty(rows, vocab, dtype = hidden.dtype, device = device) if hidden.dtype != torch.float32 else None
+    return torch.empty(rows, vocab, dtype = torch.float32, device = device), low
+
+
+_FP32_HEAD_BLOCK_ELEMENTS = 16 * 1024 * 1024
+
+
+def _low_head_mm(low, weight, out):
+    """out = low @ weight as the bf16 GEMM does, via fp32 GEMMs over vocab blocks: emulated bf16 GEMMs are very slow."""
+    vocab, hdim = weight.shape
+    block = max(1, _FP32_HEAD_BLOCK_ELEMENTS // max(1, hdim))
+    acc = None
+    with torch.autocast("cpu", enabled = False):  # autocast would cast the fp32 GEMMs back to bf16
+        for v in range(0, vocab, block):
+            part = low[:, v:v + block].to(torch.bfloat16).float()
+            head = weight[v:v + block].to(torch.bfloat16).float()
+            acc = torch.mm(part, head) if acc is None else acc.addmm_(part, head)
+            del part, head
+    return out.copy_(acc.bfloat16()) if acc is not None else out.zero_()
+
+
 class _ChunkedLogProbs(torch.autograd.Function):
     """One vocabulary pass per row chunk; d(log_prob)/d(hidden) is per row, so backward only rescales."""
 
@@ -494,18 +552,29 @@ class _ChunkedLogProbs(torch.autograd.Function):
         exact = hidden.dtype == torch.float16  # fp16 gradients overflow before GradScaler: keep them fp32
         grad_lp = torch.empty(hidden.shape, dtype = torch.float32 if exact else hidden.dtype) if need_grad else None
         new = lambda name, dtype = torch.float32: torch.empty(n, dtype = dtype) if name in outputs else None  # noqa: E731
-        log_probs, entropy, sq, mean = new("log_probs"), new("entropy"), new("log_sum_sq_probs"), new("mean_logits")
+        log_probs, sq, mean = new("log_probs"), new("log_sum_sq_probs"), new("mean_logits")
+        entropy = new("entropy") if "entropy" in outputs else new("detached_entropy")
         top1 = new("is_top1", torch.bool)
         rowdot = lambda x, y: torch.einsum("ij,ij->i", x, y)  # noqa: E731
+        # Reused buffers: per-chunk [rows, V] allocations cost page faults.
+        z_buffer, low = _chunk_buffers(hidden, weight, min(rows, n))
+        p_buffer = torch.empty_like(z_buffer) if entropy is not None else None
+        slope_buffer = torch.empty_like(z_buffer) if need_grad and softcap is not None else None
+        bias32 = bias.float() if bias is not None else None
+        # Under compile keep one bf16 GEMM: the capability probe reads /proc/cpuinfo, which Dynamo cannot trace.
+        native = (low is None or low.dtype != torch.bfloat16 or exact or not need_grad or hidden.device.type != "cpu"
+                  or torch.compiler.is_compiling() or _native_bf16_gemm())
         for start in range(0, n, rows):
             end = min(start + rows, n)
             y = targets[start:end].unsqueeze(-1)
-            z, slope = _transformed_logits(hidden[start:end], weight, bias, inv_t, softcap, logit_scale)
+            z, slope = _transformed_logits_into(hidden[start:end], weight, bias32, inv_t, softcap, logit_scale,
+                                                z_buffer, low, need_slope = need_grad, slope_out = slope_buffer)
             if mean is not None:
                 mean[start:end] = z.mean(-1)
             if top1 is not None:
                 top1[start:end] = z.argmax(-1) == targets[start:end]
-            p, log_p, target = _softmax_without_collapse(z, y, keep_logits = entropy is not None)
+            p, log_p, target = _softmax_without_collapse(z, y, keep_logits = entropy is not None,
+                                                         out = p_buffer[:end - start] if p_buffer is not None else None)
             log_probs[start:end] = log_p.squeeze(-1)
             p_target = torch.exp(log_p).squeeze(-1)  # p's target column is zero
             if entropy is not None:
@@ -513,7 +582,9 @@ class _ChunkedLogProbs(torch.autograd.Function):
                 z.clamp_min_(torch.finfo(z.dtype).min)
                 ent = (target - log_p).squeeze(-1) - rowdot(p, z) - p_target * target.squeeze(-1)
                 masked = torch.isneginf(target.squeeze(-1))
-                if bool(masked.any()):
+                if torch.compiler.is_compiling():  # no data-dependent branch (fullgraph)
+                    ent = torch.where(masked, torch.logsumexp(z, -1) - rowdot(p, z), ent)
+                elif bool(masked.any()):
                     ent[masked] = torch.logsumexp(z[masked], -1) - rowdot(p[masked], z[masked])
                 entropy[start:end] = ent
             if sq is not None:
@@ -525,12 +596,23 @@ class _ChunkedLogProbs(torch.autograd.Function):
                 if exact:
                     with torch.autocast("cpu", enabled = False):
                         grad_lp[start:end] = p @ weight.float()
-                else:
+                elif grad_lp.device != p.device:
                     grad_lp[start:end] = p.to(weight.dtype) @ weight
+                elif low is not None:
+                    low[:end - start].copy_(p)
+                    if native:
+                        torch.mm(low[:end - start], weight, out = grad_lp[start:end])
+                    else:
+                        _low_head_mm(low[:end - start], weight, grad_lp[start:end])
+                else:
+                    torch.mm(p, weight, out = grad_lp[start:end])
         ctx.save_for_backward(hidden, weight, bias, targets, grad_lp)
         ctx.args = (inv_t, softcap, logit_scale, rows)
         result = (log_probs, entropy, sq, mean, top1)
-        ctx.mark_non_differentiable(*[x for x in result[2:] if x is not None])
+        # "detached_entropy": a static flag, so compile (which traces backward with every grad) skips its data-dependent branch.
+        ctx.entropy_grad = "detached_entropy" not in outputs
+        no_grad = [] if ctx.entropy_grad else [entropy]
+        ctx.mark_non_differentiable(*[x for x in no_grad + list(result[2:]) if x is not None])
         return result
 
     @staticmethod
@@ -541,7 +623,7 @@ class _ChunkedLogProbs(torch.autograd.Function):
         dh = torch.zeros(hidden.shape, dtype = grad_lp.dtype)
         if d_log_probs is not None:
             dh += grad_lp * d_log_probs.to(grad_lp.dtype).unsqueeze(-1)
-        if d_entropy is not None and bool(torch.any(d_entropy != 0)):
+        if d_entropy is not None and ctx.entropy_grad and bool(torch.any(d_entropy != 0)):
             # Entropy is only a metric in TRL SFT: recompute dH/dz = -p (z - E_p[z]) when it gets a gradient.
             inv_t, softcap, logit_scale, rows = ctx.args
             for start in range(0, hidden.shape[0], rows):
@@ -588,8 +670,53 @@ def _checkpointed_log_probs(hidden, weight, bias, targets, inv_t, softcap, logit
     return log_probs, entropy, extras.get("log_sum_sq_probs"), extras.get("mean_logits"), extras.get("is_top1")
 
 
+_SFT_SCORING_MIN_ROWS = 512
+
+
+def sft_scoring_rows(vocab):
+    """Rows per chunk for legacy TRL SFT metrics; floored at 512, since the 64 MB default (~110 rows at 152K vocab) ran slower than TRL's dense scoring."""
+    env = os.environ.get("UNSLOTH_CPU_CE_CHUNK_ELEMENTS")
+    if env is not None:
+        return max(1, int(env) // max(1, vocab))
+    return max(_SFT_SCORING_MIN_ROWS, 16 * 1024 * 1024 // max(1, vocab))
+
+
+# Frozen-head chunks stay large: each chunk re-streams the whole [V, H] head, and small GEMMs run far below peak.
+_SCORE_MIN_ROWS = 256
+_SCORE_CHUNK_ELEMENTS = 64 * 1024 * 1024
+
+
+def _scored_log_probs(hidden, weight, bias, targets, inv_t, softcap, logit_scale, rows, outputs):
+    """No-grad log p(targets) (+ mean logits / top-1) in reused row chunks, for reference / old-policy scoring."""
+    n = hidden.shape[0]
+    rows = min(rows, n)
+    z_buffer, low = _chunk_buffers(hidden, weight, rows)
+    log_probs = torch.empty(n, dtype = torch.float32)
+    mean = torch.empty(n, dtype = torch.float32) if "mean_logits" in outputs else None
+    top1 = torch.empty(n, dtype = torch.bool) if "is_top1" in outputs else None
+    bias = bias.float() if bias is not None else None
+    for start in range(0, n, rows):
+        end = min(start + rows, n)
+        z, _ = _transformed_logits_into(hidden[start:end], weight, bias, inv_t, softcap, logit_scale, z_buffer, low,
+                                        need_slope = False)
+        if mean is not None:
+            mean[start:end] = z.mean(-1)
+        if top1 is not None:
+            top1[start:end] = z.argmax(-1) == targets[start:end]
+        # log p_t = -softplus(logsumexp(others) - z_t), not z_t - logsumexp(all): that rounds a p_t near 1 to
+        # log p_t = 0 (softmax collapse), as _softmax_without_collapse avoids on the gradient path.
+        y = targets[start:end].unsqueeze(-1)
+        target = z.gather(-1, y).squeeze(-1)
+        top, arg = z.scatter_(-1, y, float("-inf")).max(-1)
+        torch._log_softmax(z, -1, False, out = z)
+        others = top - z.gather(-1, arg.unsqueeze(-1)).squeeze(-1)
+        others = torch.where(torch.isneginf(top), top, others)
+        log_probs[start:end] = -F.softplus(others - target)
+    return log_probs, None, None, mean, top1
+
+
 def cpu_chunked_log_probs(hidden, weight, bias, targets, temperature, chunk_size,
-                          final_logit_softcapping = None, logit_scale = 1.0, outputs = _LOGPROB_OUTPUTS):
+                          final_logit_softcapping = None, logit_scale = 1.0, outputs = _LOGPROB_OUTPUTS, rows = None):
     """Torch twin of TRL 1.x's Triton fused-LM-head `ChunkedLogProbFunction`, in row chunks (no [N, V] logits)."""
     if torch.is_autocast_enabled(hidden.device.type):
         dtype = torch.get_autocast_dtype(hidden.device.type)
@@ -603,15 +730,25 @@ def cpu_chunked_log_probs(hidden, weight, bias, targets, temperature, chunk_size
     if hidden.shape[0] == 0:
         logits = hidden @ weight.t() if bias is None else hidden @ weight.t() + bias
         empty = logits.float().sum(-1) * 0  # every head parameter gets a zero grad, as with labelled rows
-        pick = lambda name, value: value if name in outputs else None  # noqa: E731
+        pick = lambda name, value: value if name in outputs or (name == "entropy" and "detached_entropy" in outputs) else None  # noqa: E731
         return (empty, pick("entropy", empty), pick("log_sum_sq_probs", empty.detach()),
                 pick("mean_logits", empty.detach()), pick("is_top1", empty.detach().bool()))
-    rows = max(1, int(os.environ.get("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", 16 * 1024 * 1024)) // max(1, weight.shape[0]))
     inv_t = 1.0 / temperature
     head_grad = torch.is_grad_enabled() and (weight.requires_grad or (bias is not None and bias.requires_grad))
+    if not rows:
+        vocab = max(1, weight.shape[0])
+        rows = max(1, int(os.environ.get("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", 16 * 1024 * 1024)) // vocab)
+        if not head_grad and "UNSLOTH_CPU_CE_CHUNK_ELEMENTS" not in os.environ:
+            rows = max(rows, _SCORE_MIN_ROWS, _SCORE_CHUNK_ELEMENTS // vocab)
+    if head_grad and "detached_entropy" in outputs:
+        outputs = tuple("entropy" if name == "detached_entropy" else name for name in outputs)
     if head_grad:
         result = _checkpointed_log_probs(hidden, weight, bias, targets, inv_t, final_logit_softcapping,
                                          logit_scale, rows, outputs)
+    elif not (torch.is_grad_enabled() and hidden.requires_grad) and not ({"entropy", "detached_entropy", "log_sum_sq_probs"} & set(outputs)):
+        with torch.autocast(hidden.device.type, enabled = False):
+            result = _scored_log_probs(hidden.detach(), weight.detach(), bias.detach() if bias is not None else None,
+                                       targets, inv_t, final_logit_softcapping, logit_scale, rows, outputs)
     else:
         with torch.autocast(hidden.device.type, enabled = False):
             result = _ChunkedLogProbs.apply(
@@ -620,13 +757,14 @@ def cpu_chunked_log_probs(hidden, weight, bias, targets, temperature, chunk_size
                 torch.is_grad_enabled() and hidden.requires_grad,
             )
     names = ("log_probs", "entropy", "log_sum_sq_probs", "mean_logits", "is_top1")
+    outputs = set(outputs) | ({"entropy"} if "detached_entropy" in outputs else set())
     return tuple(value if name == "log_probs" or name in outputs else None for name, value in zip(names, result))
 
 
 _TRL_LOGPROB_ARGS = ("hidden", "weight", "bias", "targets", "temperature", "chunk_size",
                      "final_logit_softcapping", "logit_scale", "outputs")
-# Appended args -> extra outputs (TRL 1.17).
-_TRL_LOGPROB_EXTRA_ARGS = {"support_ids": 0, "score_ids": 1}
+# Appended args -> extra outputs (TRL 1.17); vocab_size adds none.
+_TRL_LOGPROB_EXTRA_ARGS = {"support_ids": 0, "score_ids": 1, "vocab_size": 0}
 
 
 def _trl_logprob_contract(kernel):
@@ -670,7 +808,7 @@ def _score_labelled_rows_only(trl_utils):
 def patch_trl_fused_lm_head():
     """TRL 1.x SFTTrainer always computes loss through a fused LM head whose Triton kernel is None without Triton, so
     CPU training and evaluate() fail; keep it on CUDA/XPU, route other devices to cpu_chunked_log_probs. Idempotent.
-    TRL 1.17 unpacks six outputs, so the torch path pads; id-set calls or an unknown contract stay on TRL's kernel."""
+    Id-set calls or an unknown contract stay on TRL's kernel."""
     try:
         from trl.trainer import utils as trl_utils
     except Exception:
@@ -682,6 +820,9 @@ def patch_trl_fused_lm_head():
     if getattr(kernel, "_unsloth_cpu_dispatch", False):
         return True
     names, n_outputs, known = _trl_logprob_contract(kernel)
+    # No kernel to read: bind trailing positionals by TRL's known order, so a vocab_size bound is never dropped.
+    bind_names = names[1:] if kernel is not None else (_TRL_LOGPROB_ARGS + tuple(_TRL_LOGPROB_EXTRA_ARGS))[1:]
+    kernel_only = tuple(name for name in _TRL_LOGPROB_EXTRA_ARGS if name != "vocab_size")
 
     class _DeviceDispatch:
         _unsloth_cpu_dispatch = True
@@ -691,12 +832,19 @@ def patch_trl_fused_lm_head():
         def apply(hidden, *args, **kwargs):
             if kernel is not None and (hidden.device.type in ("cuda", "xpu") or not known):
                 return kernel.apply(hidden, *args, **kwargs)
-            bound = dict(zip(names[1:], args))
+            bound = dict(zip(bind_names, args))
             bound.update(kwargs)
-            if kernel is not None and any(bound.get(name) is not None for name in _TRL_LOGPROB_EXTRA_ARGS):
+            if kernel is not None and any(bound.get(name) is not None for name in kernel_only):
                 return kernel.apply(hidden, *args, **kwargs)
-            result = cpu_chunked_log_probs(hidden, *args[:len(_TRL_LOGPROB_ARGS) - 1],
-                                           **{k: v for k, v in kwargs.items() if k in _TRL_LOGPROB_ARGS})
+            call_args = args[:len(_TRL_LOGPROB_ARGS) - 1]
+            call_kwargs = {k: v for k, v in kwargs.items() if k in _TRL_LOGPROB_ARGS}
+            vocab_size = bound.get("vocab_size")
+            if vocab_size is not None:
+                weight, bias = bound["weight"], bound.get("bias")
+                bound_args = {"weight": weight[:vocab_size], "bias": bias[:vocab_size] if bias is not None else None}
+                call_args = tuple(bound_args.get(name, value) for name, value in zip(bind_names, call_args))
+                call_kwargs = {k: bound_args.get(k, v) for k, v in call_kwargs.items()}
+            result = cpu_chunked_log_probs(hidden, *call_args, **call_kwargs)
             if isinstance(result, tuple) and len(result) < n_outputs:
                 result = result + (None,) * (n_outputs - len(result))
             return result
@@ -860,8 +1008,17 @@ def invalidate_causal_pad_verdicts(*args, **kwargs):
     _CAUSAL_PAD_EPOCH[0] += 1
 
 
+# Registered as a global step post hook: a pure counter, so Unsloth's Muon distributed_ns may still split.
+invalidate_causal_pad_verdicts._unsloth_step_observer = True
+
+
 def _causal_pad_wanted():
     return os.environ.get("UNSLOTH_CPU_SDPA_CAUSAL_PAD", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+# Masks above _MASK_FULL_CHECK_ELEMENTS (batch x q x k) are checked in query-row stripes of ~_MASK_CHECK_ELEMENTS.
+_MASK_FULL_CHECK_ELEMENTS = 1 << 26
+_MASK_CHECK_ELEMENTS = 1 << 22
 
 
 def _is_causal_right_pad_mask(mask, q_len, k_len):
@@ -881,9 +1038,17 @@ def _is_causal_right_pad_mask(mask, q_len, k_len):
     valid = mask[:, 0, -1, :]  # last query row sees every non-padding key
     lengths = valid.sum(-1)
     ok = bool((lengths > 0).all()) and torch.equal(valid, torch.arange(k_len) < lengths[:, None])
-    if ok:
+    if ok and mask.shape[0] * q_len * k_len <= _MASK_FULL_CHECK_ELEMENTS:
         causal = torch.ones(q_len, k_len, dtype = torch.bool).tril_()
         ok = torch.equal(mask[:, 0], causal[None] & valid[:, None, :])
+    elif ok:
+        positions = torch.arange(k_len, device = mask.device)
+        rows = max(1, _MASK_CHECK_ELEMENTS // max(1, k_len * mask.shape[0]))
+        for i in range(0, q_len, rows):
+            causal = positions[i : i + rows, None] >= positions[None, :]
+            if not torch.equal(mask[:, 0, i : i + rows], causal[None] & valid[:, None, :]):
+                ok = False
+                break
     if cache:
         try:
             mask._unsloth_causal_pad = (_CAUSAL_PAD_EPOCH[0], ok)
@@ -925,6 +1090,246 @@ def patch_cpu_sdpa_causal_right_pad():
     ALL_ATTENTION_FUNCTIONS["sdpa"] = sdpa_attention_forward
     if getattr(sdpa_attention, "sdpa_attention_forward", None) is original:
         sdpa_attention.sdpa_attention_forward = sdpa_attention_forward
+    return True
+
+
+SDPA_PACKED_ENGAGED = [0]
+
+
+def _packed_wanted():
+    return os.environ.get("UNSLOTH_CPU_SDPA_PACKED", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _packed_causal_segments(mask, q_len, k_len):
+    """Per-row document lengths for an exact block-diagonal causal mask with >= 2 blocks in some row, else None."""
+    if torch.compiler.is_compiling():
+        return None
+    if not (isinstance(mask, torch.Tensor) and mask.dtype == torch.bool and mask.dim() == 4 and mask.device.type == "cpu"
+            and q_len == k_len and q_len > 1 and mask.shape[1] == 1
+            and mask.shape[-2] == q_len and mask.shape[-1] == k_len) or isinstance(mask, torch.fx.Proxy):
+        return None
+    cache = not mask.is_inference()
+    stamp = getattr(mask, "_unsloth_packed_segments", None) if cache else None
+    if stamp is not None and stamp[0] == _CAUSAL_PAD_EPOCH[0]:
+        return stamp[1]
+    segments = []
+    positions = torch.arange(q_len)
+    causal = None
+    whole = mask.shape[0] * q_len * k_len <= _MASK_FULL_CHECK_ELEMENTS
+    rows = max(1, _MASK_CHECK_ELEMENTS // k_len)
+    for row in mask[:, 0]:
+        if whole:
+            # Document starts where the first visible key is the position itself; the equality below rejects anything
+            # else.
+            first = row.to(torch.uint8).argmax(-1)
+            starts = first == positions
+            if not bool(starts[0]):
+                segments = None
+                break
+            seg = starts.cumsum(0)
+            if causal is None:
+                causal = torch.ones(q_len, k_len, dtype = torch.bool).tril_()
+            if not torch.equal(row, (seg[:, None] == seg[None, :]) & causal):
+                segments = None
+                break
+        else:
+            # Proposed starts (preceding key hidden); the stripe loop validates every entry.
+            starts = torch.cat((row[0, :1], ~row.diagonal(offset = -1)))
+            if not bool(starts[0]):
+                segments = None
+                break
+            seg = starts.cumsum(0)
+            for i in range(0, q_len, rows):
+                expected = seg[i : i + rows, None] == seg[None, :]
+                expected.logical_and_(positions[i : i + rows, None] >= positions[None, :])
+                if not torch.equal(row[i : i + rows], expected):
+                    segments = None
+                    break
+            if segments is None:
+                break
+        bounds = starts.nonzero().squeeze(-1).tolist() + [q_len]
+        segments.append([b - a for a, b in zip(bounds[:-1], bounds[1:])])
+    if segments is not None and max(len(x) for x in segments) < 2:
+        segments = None
+    if cache:
+        try:
+            mask._unsloth_packed_segments = (_CAUSAL_PAD_EPOCH[0], segments)
+        except Exception:
+            pass
+    return segments
+
+
+# Round attended lengths to this: CPU flash attention is ~3x slower off multiples of 32; new lengths grow the heap.
+_PACKED_LENGTH_MULTIPLE = 64
+
+
+def _packed_spans(lengths, multiple = None):
+    """[start, end, n_docs] per call: short docs merge up to multiple (per-doc calls cost more than the masked row)."""
+    multiple = multiple or _PACKED_LENGTH_MULTIPLE
+    spans, pos = [], 0
+    for n in lengths:
+        last = spans[-1] if spans else None
+        if n < multiple and last is not None and last[1] - last[0] < multiple:
+            last[1] += n
+            last[2] += 1
+        else:
+            spans.append([pos, pos + n, 1])
+        pos += n
+    return spans
+
+
+def _packed_qkv_views(tensors, ranges):
+    # Per-span slices each zero a whole packed row in backward; split disjoint (rounded spans may overlap) ones together.
+    if len(ranges) <= 2 or not torch.is_grad_enabled():
+        return [tuple(x[:, :, start:stop] for x in tensors) for start, stop in ranges]
+    groups = []
+    for i, (start, stop) in enumerate(ranges):
+        for group in groups:
+            if group[-1][2] <= start:
+                break
+        else:
+            group = []
+            groups.append(group)
+        group.append((i, start, stop))
+
+    views = [None] * len(ranges)
+    for group in groups:
+        if len(group) == 1:
+            i, start, stop = group[0]
+            views[i] = tuple(x[:, :, start:stop] for x in tensors)
+            continue
+        sizes = []
+        pos = 0
+        for _, start, stop in group:
+            sizes.extend((start - pos, stop - start))
+            pos = stop
+        sizes.append(tensors[0].shape[2] - pos)
+        pieces = [x.split(sizes, dim = 2)[1::2] for x in tensors]
+        for (i, _, _), qkv in zip(group, zip(*pieces)):
+            views[i] = qkv
+    return views
+
+
+def _packed_documents_attention(original, module, query, key, value, mask, plans, kwargs):
+    """Per-span attention; a rounded-up one-doc span's extra trailing keys are causally hidden from its real queries."""
+    q_len = query.shape[-2]
+    multiple = _PACKED_LENGTH_MULTIPLE
+    rows = []
+    for b, spans in enumerate(plans):
+        q, k, v = (x[b:b + 1] for x in (query, key, value))
+        ranges = []
+        for start, end, docs in spans:
+            stop = start + -(-(end - start) // multiple) * multiple
+            ranges.append((start, end if docs > 1 and stop > q_len else stop))
+        reach = max(stop for _, stop in ranges)
+        if reach > q_len:
+            q, k, v = (F.pad(x, (0, 0, 0, reach - q_len)) for x in (q, k, v))
+        views = _packed_qkv_views((q, k, v), ranges)
+        outs = []
+        for (start, end, docs), (_, stop), qkv in zip(spans, ranges, views):
+            block = None if docs == 1 else mask[b:b + 1, :, start:stop, start:stop]
+            out = original(module, *qkv, block, **kwargs)[0]
+            outs.append(out[:, :end - start])
+        rows.append(torch.cat(outs, dim = 1))
+    return rows[0] if len(rows) == 1 else torch.cat(rows, dim = 0)
+
+
+def patch_cpu_sdpa_packed_documents():
+    """Per-document is_causal for packed rows: CPU flash computes every block of a block-diagonal mask, masked or not."""
+    if not _packed_wanted():
+        return False
+    try:
+        from transformers.integrations import sdpa_attention
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+        original = ALL_ATTENTION_FUNCTIONS["sdpa"]
+    except Exception:
+        return False
+    if getattr(original, "_unsloth_cpu_packed", False):
+        return True
+
+    @functools.wraps(original)
+    def sdpa_attention_forward(module, query, key, value, attention_mask, *args, **kwargs):
+        segments = None
+        if (isinstance(query, torch.Tensor) and isinstance(key, torch.Tensor) and isinstance(value, torch.Tensor)
+                and query.device.type == "cpu" and not args and kwargs.get("is_causal", None) in (None, True)
+                and getattr(module, "is_causal", True) and kwargs.get("position_bias", None) is None
+                and kwargs.get("cache", None) is None and not kwargs.get("dropout", 0.0)
+                and query.shape[0] == key.shape[0] == value.shape[0]):
+            segments = _packed_causal_segments(attention_mask, query.shape[-2], key.shape[-2])
+        plans = None
+        if segments is not None and len(segments) == query.shape[0]:  # a broadcast mask row would drop batch rows
+            plans = [_packed_spans(lengths) for lengths in segments]
+            if all(len(spans) == 1 for spans in plans):
+                plans = None
+        if plans is None:
+            return original(module, query, key, value, attention_mask, *args, **kwargs)
+        SDPA_PACKED_ENGAGED[0] += 1
+        return _packed_documents_attention(original, module, query, key, value, attention_mask, plans, kwargs), None
+
+    sdpa_attention_forward._unsloth_cpu_packed = True
+    if not _CAUSAL_PAD_STEP_HOOK:
+        try:
+            from torch.optim.optimizer import register_optimizer_step_post_hook
+            _CAUSAL_PAD_STEP_HOOK.append(register_optimizer_step_post_hook(invalidate_causal_pad_verdicts))
+        except Exception:
+            pass
+    ALL_ATTENTION_FUNCTIONS["sdpa"] = sdpa_attention_forward
+    if getattr(sdpa_attention, "sdpa_attention_forward", None) is original:
+        sdpa_attention.sdpa_attention_forward = sdpa_attention_forward
+    return True
+
+
+COMPILED_CAUSAL_PAD_ENGAGED = [0]
+
+
+def _right_padded_rows(mask):
+    """[batch, length] mask keeps a non-empty prefix of every row."""
+    if not (isinstance(mask, torch.Tensor) and mask.dim() == 2 and mask.device.type == "cpu"
+            and mask.shape[-1] >= _CAUSAL_PAD_MIN_KEYS) or mask.is_floating_point():
+        return False
+    valid = mask.bool()
+    lengths = valid.sum(-1)
+    return bool((lengths > 0).all()) and torch.equal(valid, torch.arange(mask.shape[-1]) < lengths[:, None])
+
+
+def _full_causal_sdpa(config):
+    if config is None or getattr(config, "_attn_implementation", None) != "sdpa" or not getattr(config, "is_causal", True):
+        return False
+    layer_types = getattr(config, "layer_types", None)
+    if layer_types is not None:
+        return all(kind == "full_attention" for kind in layer_types)
+    return not (getattr(config, "sliding_window", None) and getattr(config, "use_sliding_window", True))
+
+
+def drop_right_pad_mask_before_compiled_layers(decoder):
+    """Compiled layers skip the per-call right-pad check (it would guard dynamic lengths), so the eager decoder drops
+    a right-padded training mask once per forward: is_causal, padded rows carry no loss. UNSLOTH_CPU_SDPA_CAUSAL_PAD=0 disables."""
+    if not _causal_pad_wanted() or not isinstance(decoder, torch.nn.Module) or \
+            getattr(decoder, "_unsloth_compiled_causal_pad", None) is not None:
+        return False
+    # A bidirectional layer would attend padding keys once the mask is gone.
+    if any(getattr(module, "is_causal", True) is False for module in decoder.modules()):
+        return False
+    config = getattr(decoder, "config", None)
+
+    def hook(module, args, kwargs):
+        if args or not module.training or not torch.is_grad_enabled() or torch.compiler.is_compiling():
+            return None
+        mask = kwargs.get("attention_mask", None)
+        if mask is None or isinstance(mask, dict) or kwargs.get("use_cache") or \
+                any(kwargs.get(name, None) is not None for name in ("past_key_values", "cache_position", "token_type_ids")):
+            return None
+        if not _full_causal_sdpa(config) or not _right_padded_rows(mask):
+            return None
+        position_ids = kwargs.get("position_ids", None)
+        if position_ids is not None and not torch.equal(
+                position_ids, torch.arange(mask.shape[-1], device = position_ids.device).expand_as(position_ids)):
+            return None
+        COMPILED_CAUSAL_PAD_ENGAGED[0] += 1
+        kwargs["attention_mask"] = None
+        return args, kwargs
+
+    decoder._unsloth_compiled_causal_pad = decoder.register_forward_pre_hook(hook, with_kwargs = True)
     return True
 
 
@@ -1060,6 +1465,93 @@ def patch_peft_lora_autocast_input():
     return True
 
 
+_RANK_SCALING_MIN_ROWS = 32
+
+
+def _rank_side_scaling(layer, x, args, kwargs):
+    """Power-of-two scales keep bits exact."""
+    if not isinstance(x, torch.Tensor) or x.device.type != "cpu" or args or kwargs:
+        return None
+    # Compiled: keep PEFT's graph (Inductor fuses the multiply; moving it was +2.4% per step, Qwen3-0.6B, 4 threads).
+    # Must precede the row cutoff, which would otherwise trace as a shape guard.
+    if torch.compiler.is_compiling():
+        return None
+    # Below 32 rows the check costs more than the multiply it saves (net +2-27 us per call).
+    if x.dim() == 0 or x.numel() < _RANK_SCALING_MIN_ROWS * x.shape[-1]:
+        return None
+    if getattr(layer, "disable_adapters", True) or getattr(layer, "merged", True):
+        return None
+    lora_A, lora_B = getattr(layer, "lora_A", None), getattr(layer, "lora_B", None)
+    dropouts, scalings = getattr(layer, "lora_dropout", None), getattr(layer, "scaling", None)
+    variants = getattr(layer, "lora_variant", None)
+    if lora_A is None or lora_B is None or dropouts is None or not isinstance(scalings, dict) or variants is None:
+        return None
+    plan = []
+    for adapter in layer.active_adapters:
+        if adapter not in lora_A:
+            continue
+        if adapter in variants or adapter not in lora_B or adapter not in dropouts:
+            return None
+        A, B, scaling = lora_A[adapter], lora_B[adapter], scalings.get(adapter)
+        if type(A) is not torch.nn.Linear or type(B) is not torch.nn.Linear or B.bias is not None:
+            return None
+        if type(scaling) not in (int, float) or not math.isfinite(scaling) or scaling <= 0 or \
+                math.frexp(scaling)[0] != 0.5:
+            return None
+        plan.append((adapter, float(scaling)))
+    return plan
+
+
+def patch_peft_lora_rank_side_scaling():
+    try:
+        from peft.tuners.lora.layer import Linear as LoraLinear
+    except Exception:
+        return False
+    original = LoraLinear.forward
+    if getattr(original, "_unsloth_cpu", False):
+        return True
+
+    @functools.wraps(original)
+    def forward(self, x, *args, **kwargs):
+        plan = _rank_side_scaling(self, x, args, kwargs)
+        if plan is None:
+            return original(self, x, *args, **kwargs)
+        result = self.base_layer(x)
+        result_dtype = result.dtype
+        for adapter, scaling in plan:
+            lora_A = self.lora_A[adapter]
+            x = self._cast_input_dtype(x, lora_A.weight.dtype)
+            hidden = lora_A(self.lora_dropout[adapter](x))
+            B = self.lora_B[adapter]
+            # No hook can keep or swap B's output, so its fresh product takes the base output in place (decided before B runs).
+            hooks = torch.nn.modules.module
+            private = (
+                type(hidden) is torch.Tensor and _plain_head_weight(B) is not None
+                and not (hooks._global_forward_hooks or hooks._global_forward_pre_hooks
+                         or hooks._global_backward_hooks or getattr(hooks, "_global_backward_pre_hooks", None))
+            )
+            if scaling == 1.0:
+                delta = B(hidden)
+            elif hidden.dtype == torch.float16:
+                # fp16 range: a scaled hidden can overflow where PEFT's scaled output does not.
+                delta = B(hidden) * scaling
+            else:
+                delta = B(hidden * scaling)
+            if (private and type(delta) is type(result) is torch.Tensor and delta._base is None
+                    and torch.promote_types(delta.dtype, result.dtype) == delta.dtype and delta.shape == result.shape):
+                # Same bits: fp addition commutes, and a 16-bit base output is promoted to B's dtype either way.
+                result = delta.add_(result)
+            else:
+                result = result + delta
+            del delta
+        return result.to(result_dtype)
+
+    forward._unsloth_cpu = True
+    forward._unsloth_original = original
+    LoraLinear.forward = forward
+    return True
+
+
 class _Bf16StoredLinearFunction(torch.autograd.Function):
     """F.linear with a frozen bf16 weight upcast per call; saves the bf16 weight, backward is dX = dY @ W."""
 
@@ -1155,7 +1647,8 @@ def patch_cpu_router_aux_ga(model):
     forwards whose source adds exactly that term (zoo's own rewriter recognises it). Returns True when installed."""
     if os.environ.get("UNSLOTH_CPU_ROUTER_AUX_GA", "1") == "0":
         return False
-    target = next((m for m in model.modules() if "router_aux_loss_coef" in vars(m)), None)
+    # JetMoE calls the same load-balancing coefficient aux_loss_coef.
+    target = next((m for m in model.modules() if "router_aux_loss_coef" in vars(m) or "aux_loss_coef" in vars(m)), None)
     if target is None or vars(target).get("_unsloth_cpu_router_aux_ga", False):
         return False
     # Only for a model with a router: the fused_losses package imports temporary_patches, which a dense CPU load
@@ -1174,7 +1667,7 @@ def patch_cpu_router_aux_ga(model):
         labels = kwargs.get("labels")
         n_items = kwargs.get("num_items_in_batch")
         aux = getattr(out, "aux_loss", None)
-        coef = getattr(self, "router_aux_loss_coef", None)
+        coef = getattr(self, "router_aux_loss_coef", getattr(self, "aux_loss_coef", None))
         if getattr(out, "loss", None) is None or aux is None or labels is None or n_items is None or not coef:
             return out
         weighted = unsloth_ga_scale_aux_loss(aux, labels, kwargs.get("attention_mask"), kwargs, n_items, model = self)
@@ -1216,6 +1709,28 @@ def patch_causal_conv1d_fallback(model):
     return patched
 
 
+# Default chunks are ~64 MB of fp32 logits. fp32 head GEMMs (no native bf16) and MoE heads take at least this many
+# rows: every chunk pays two head GEMMs that stream the whole [V, H] head, and ~110-row chunks (151k vocab) made fp32
+# head + CE up to 47% slower than the unchunked loss on AVX2-only CPUs, while 1024 rows was faster than both. bf16 head
+# GEMMs keep the small chunks: 1024 rows was no faster there (EPYC 9B45, AVX512-BF16) and held ~1.2 GB more logits.
+_CE_MIN_ROWS = 1024
+
+
+def _ce_chunk_rows(vocab, min_rows = _CE_MIN_ROWS):
+    """Rows per CE chunk: an explicit UNSLOTH_CPU_CE_CHUNK_ELEMENTS keeps its exact rows (at least 16)."""
+    elements = os.environ.get("UNSLOTH_CPU_CE_CHUNK_ELEMENTS")
+    if elements is not None:
+        return max(16, int(elements) // max(1, vocab))
+    return max(min_rows, 16 * 1024 * 1024 // max(1, vocab))
+
+
+def _fp32_head_gemm(hidden, weight):
+    amp, amp_dtype = _cpu_autocast_state()
+    if amp and amp_dtype in (torch.bfloat16, torch.float16):
+        return False
+    return hidden.dtype == torch.float32 and weight.dtype == torch.float32
+
+
 def chunked_linear_cross_entropy(hidden, weight, labels, num_items_in_batch = None,
                                  ignore_index = -100, shift_labels = None, chunk_rows = None,
                                  softcap = None, logit_scale = 1.0, head_grad_link = None):
@@ -1243,8 +1758,7 @@ def chunked_linear_cross_entropy(hidden, weight, labels, num_items_in_batch = No
             rows = valid.nonzero().squeeze(-1)
             hidden, shift_labels = hidden.index_select(0, rows), shift_labels.index_select(0, rows)
     if chunk_rows is None:
-        # ~64 MB of fp32 logits per chunk.
-        chunk_rows = max(16, int(os.environ.get("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", 16 * 1024 * 1024)) // weight.shape[0])
+        chunk_rows = _ce_chunk_rows(weight.shape[0], _CE_MIN_ROWS if _fp32_head_gemm(hidden, weight) else 16)
     return _ChunkedLinearCrossEntropy.apply(
         hidden, weight, shift_labels, divisor, chunk_rows, ignore_index, float(softcap or 0.0), float(logit_scale),
         head_grad_link,
@@ -1416,16 +1930,66 @@ def _logits_to_keep_as_index(model, input_ids, inputs_embeds, logits_to_keep):
     return torch.arange(length - logits_to_keep, length, device = tokens.device)
 
 
+def _vocab_parallel_ce(head, eligible = lambda: True):
+    """unsloth's vocab-parallel CE for a vocab-sharded lm_head, else None: the head's own forward all-gathers the logits.
+    eligible() is this rank's say on the batch; every tp rank must agree before either path enters its collectives."""
+    tp_native = sys.modules.get("unsloth.models.tp_native")
+    active = getattr(tp_native, "vocab_parallel_active", None)
+    if active is None or not getattr(head, "_unsloth_vocab_parallel", False) or not active(head):
+        return None
+    loss = tp_native.vocab_parallel_cross_entropy
+    try:
+        keeps = "recompute" in inspect.signature(loss).parameters
+    except (TypeError, ValueError):
+        keeps = False
+    if not keeps:
+        # Recomputing the projection in backward is slower on CPU than the gathered stock loss.
+        return None
+    forward = vars(head).get("forward", None)
+    ok = getattr(forward, "__func__", None) is getattr(tp_native, "_vocab_head_forward", None) and not any(
+        getattr(head, name, None) for name in ("_forward_hooks", "_forward_pre_hooks", "_backward_hooks", "_backward_pre_hooks")
+    ) and bool(eligible())  # a forward or hook layered over the head acts on the module call, which this path skips
+    group = vars(head).get("_unsloth_tp_group", None)
+    if group is not None and torch.distributed.is_available() and torch.distributed.is_initialized():
+        # A hook on one rank only would otherwise send that rank to the logits gather and the rest to the CE reduce.
+        flag = torch.tensor([int(ok)], dtype = torch.int32)
+        torch.distributed.all_reduce(flag, op = torch.distributed.ReduceOp.MIN, group = group)
+        ok = bool(flag.item())
+    return functools.partial(loss, recompute = False) if ok else None
+
+
+def chunked_ce_head_ready(model):
+    """Whether the patched forward's chunked CE can run on this model's current head (else it returns full logits)."""
+    head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
+    if _plain_head_weight(head) is None and _packed_head(head) is None:
+        return False
+    return _lm_head_transform(model) is not None
+
+
+_MOE_CE_HEADS = {
+    "mixtral": "MixtralForCausalLM",
+    "olmoe": "OlmoeForCausalLM",
+    "qwen2_moe": "Qwen2MoeForCausalLM",
+    "qwen3_moe": "Qwen3MoeForCausalLM",
+}
+
+
 def patch_chunked_causal_lm_loss(model):
     """Routes training forwards with labels through chunked_linear_cross_entropy, per instance; logits come back None,
     so unsloth_zoo.cpu.trainer makes TRL skip logits-only metrics. Returns True when installed."""
     if os.environ.get("UNSLOTH_CPU_CHUNKED_CE", "1") == "0":
         return False
-    if _lm_head_transform(model) is None:
+    kind = getattr(getattr(model, "config", None), "model_type", None)
+    moe = (type(model).__name__ == _MOE_CE_HEADS.get(kind)
+           and type(model).__module__ == f"transformers.models.{kind}.modeling_{kind}")
+    if moe:
+        if getattr(model.config, "output_router_logits", False) or not _plain_head_and_inner(model):
+            return False
+    elif _lm_head_transform(model) is None:
         return False
-    if getattr(model, "_unsloth_cpu_chunked_ce", False):
+    if getattr(model, "_unsloth_cpu_chunked_ce", False) or vars(model).get("_unsloth_cpu_moe_ce"):
         return True
-    transformed = not _plain_lm_head(model)
+    transformed = not moe and not _plain_lm_head(model)
     from transformers.modeling_outputs import CausalLMOutputWithPast
 
     original_forward = model.forward
@@ -1455,7 +2019,8 @@ def patch_chunked_causal_lm_loss(model):
         if transform is None:
             head_weight = packed_head = None
         softcap, logit_scale = transform or (None, 1.0)
-        logps_targets = vars(self).get("_unsloth_cpu_logps_targets", None)
+        sft_targets = vars(self).get("_unsloth_cpu_sft_targets", None)
+        logps_targets = sft_targets if sft_targets is not None else vars(self).get("_unsloth_cpu_logps_targets", None)
         if logps_targets is not None and head_weight is not None and labels is None and shift_labels is None:
             # Head runs in forward so DDP / FSDP see a trainable lm_head as used (trainer.py).
             kwargs.pop("return_dict", None)
@@ -1465,19 +2030,64 @@ def patch_chunked_causal_lm_loss(model):
             )
             hidden = outputs.last_hidden_state if hasattr(outputs, "last_hidden_state") else outputs[0]
             batch_size, length = logps_targets.shape
+            rollout = vars(self).get("_unsloth_cpu_logps_rollout", None)
+            if rollout is not None:
+                # GRPO: the last `length` input tokens, each scored by the position before it.
+                temperature, entropy = rollout
+                hidden = hidden[:, -length - 1:-1].to(head_weight.dtype)
+                log_probs, ent, _, _, _ = cpu_chunked_log_probs(
+                    hidden.reshape(batch_size * length, hidden.shape[-1]), head_weight, None, logps_targets.reshape(-1),
+                    temperature, None, final_logit_softcapping = softcap, logit_scale = logit_scale,
+                    outputs = ("detached_entropy",) if entropy else (),
+                )
+                result = {"log_probs": log_probs.view(batch_size, length)}
+                if ent is not None:
+                    result["entropy"] = ent.detach().view(batch_size, length)
+                return result
             # targets[:, t] is scored by position t: L - 1 targets (ORPO) drop the last position, L (DPO / KTO) keep it.
             hidden = hidden[:, :length].to(head_weight.dtype)
             wanted = ("mean_logits", "log_sum_sq_probs") if vars(self).get("_unsloth_cpu_logps_sq", False) else ("mean_logits",)
-            log_probs, _, sq, mean_logits, _ = cpu_chunked_log_probs(
-                hidden.reshape(batch_size * length, hidden.shape[-1]), head_weight, None, logps_targets.reshape(-1), 1.0, None,
+            # Compiled: a data-dependent row count breaks the graph (fullgraph raises), so score every row.
+            keep = None if torch.compiler.is_compiling() else vars(self).get("_unsloth_cpu_logps_mask", None)
+            if sft_targets is not None:
+                # Legacy TRL SFT metrics (trainer._cpu_sft_token_metrics): entropy covers every position.
+                wanted, keep = ("entropy", "is_top1"), None
+            if keep is not None and keep.shape != logps_targets.shape:
+                keep = None
+            log_probs, entropy, sq, mean_logits, correct = cpu_chunked_log_probs(
+                hidden[keep] if keep is not None else hidden.reshape(batch_size * length, hidden.shape[-1]),
+                head_weight, None, logps_targets[keep] if keep is not None else logps_targets.reshape(-1), 1.0, None,
                 final_logit_softcapping = softcap, logit_scale = logit_scale, outputs = wanted,
+                rows = sft_scoring_rows(head_weight.shape[0]) if sft_targets is not None else None,
             )
+            if keep is not None:
+                restore = lambda values: values.new_zeros(keep.shape).masked_scatter(keep, values)  # noqa: E731
+                log_probs, mean_logits = restore(log_probs), restore(mean_logits)
+                sq = restore(sq) if sq is not None else None
+            if sft_targets is not None:
+                return {"log_probs": log_probs.view_as(sft_targets), "entropy": entropy.detach().view_as(sft_targets),
+                        "correct": correct.view_as(sft_targets)}
             result = {"log_probs": log_probs.view(batch_size, length), "mean_logits": mean_logits.view(batch_size, length)}
             if sq is not None:
                 result["log_sum_sq_probs"] = sq.view(batch_size, length)
             return result
+        vocab_ce = None
+        if head_weight is None and packed_head is None and transform is not None and torch.is_grad_enabled() \
+                and getattr(self, "_unsloth_cpu_chunked_ce_active", False) and not torch.compiler.is_compiling():
+            def eligible():
+                # The stock forward selects logits_to_keep positions; this path scores every position.
+                if kwargs.get("ignore_index", -100) != -100 or not isinstance(logits_to_keep, int) or logits_to_keep != 0:
+                    return False
+                given = shift_labels if shift_labels is not None else labels
+                tokens = input_ids if input_ids is not None else inputs_embeds
+                if given is None or tokens is None or given.shape[-1] != tokens.shape[1]:
+                    return False
+                # No supervised target: keep the stock loss (NaN mean, as chunked CE and transformers return).
+                return bool((given if shift_labels is not None else given[..., 1:]).ne(-100).any())
+            vocab_ce = _vocab_parallel_ce(head, eligible)
         if (labels is None and shift_labels is None) or not torch.is_grad_enabled() \
-                or not getattr(self, "_unsloth_cpu_chunked_ce_active", False) or (head_weight is None and packed_head is None):
+                or not getattr(self, "_unsloth_cpu_chunked_ce_active", False) \
+                or (head_weight is None and packed_head is None and vocab_ce is None):
             if shift_labels is not None:
                 kwargs["shift_labels"] = shift_labels
             logits_to_keep = _logits_to_keep_as_index(self, input_ids, inputs_embeds, logits_to_keep)
@@ -1502,7 +2112,13 @@ def patch_chunked_causal_lm_loss(model):
             **kwargs,
         )
         hidden = outputs.last_hidden_state if hasattr(outputs, "last_hidden_state") else outputs[0]
-        if packed_head is not None:
+        if vocab_ce is not None:
+            loss = vocab_ce(
+                head, hidden, labels if shift_labels is None else shift_labels, n_items = num_items_in_batch,
+                logit_softcapping = softcap or 0, logit_scale_multiply = logit_scale if logit_scale != 1.0 else 0,
+                shift = shift_labels is None,
+            )
+        elif packed_head is not None:
             loss = _packed_head_cross_entropy(
                 packed_head, hidden, labels, num_items_in_batch = num_items_in_batch, ignore_index = ignore_index,
                 shift_labels = shift_labels, softcap = softcap, logit_scale = logit_scale,
@@ -1514,6 +2130,7 @@ def patch_chunked_causal_lm_loss(model):
                 hidden, head_weight, labels,
                 num_items_in_batch = num_items_in_batch, shift_labels = shift_labels, ignore_index = ignore_index,
                 softcap = softcap, logit_scale = logit_scale, head_grad_link = link,
+                chunk_rows = _ce_chunk_rows(head_weight.shape[0]) if moe else vars(self).get("_unsloth_cpu_ce_chunk_rows"),
             )
         return CausalLMOutputWithPast(
             loss = loss, logits = None,
@@ -1522,6 +2139,22 @@ def patch_chunked_causal_lm_loss(model):
             hidden_states = getattr(outputs, "hidden_states", None),
             attentions = getattr(outputs, "attentions", None),
         )
+
+    if moe:
+        if original_func is None:
+            return False
+
+        # Non-SFT, positional-arg and router-logit calls take the stock forward. Do not opt this head into preference scoring or auto-GC.
+        @functools.wraps(original_func)
+        def moe_forward(self, *args, **kwargs):
+            if (not args and getattr(self, "_unsloth_cpu_chunked_ce_active", False)
+                    and not kwargs.get("output_router_logits") and not self.config.output_router_logits):
+                return forward(self, **kwargs)
+            return original_func(self, *args, **kwargs)
+
+        model.forward = types.MethodType(moe_forward, model)
+        model._unsloth_cpu_moe_ce = True
+        return True
 
     model.forward = types.MethodType(forward, model)
     model._unsloth_cpu_chunked_ce = True

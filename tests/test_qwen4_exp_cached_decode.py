@@ -19,6 +19,18 @@
 import os
 
 import pytest
+
+def _qsa_selects_topk():
+    try:
+        import transformers.models.qwen4_exp.modeling_qwen4_exp as modeling
+    except Exception:
+        return False
+    return hasattr(modeling, "select_compression_indices")
+
+
+# These paths re-implement the selection-mask QSA of transformers 5.22 - 5.25; on the top-k one (5.26+) Unsloth leaves
+# the indexer and attention stock (test_qwen4_exp_transformers_5_26.py).
+pytestmark = pytest.mark.skipif(_qsa_selects_topk(), reason = "transformers' QSA selects top-k blocks; left stock")
 import torch
 
 os.environ.setdefault("UNSLOTH_IS_PRESENT", "1")

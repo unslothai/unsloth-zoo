@@ -1910,3 +1910,189 @@ def test_rollout_scope_release_retries_a_failed_reset_before_the_base_call(how):
         assert not _folded(before, llm.calls[-1][2])
         assert not llm._unsloth_merged_rollout_dirty
     _assert_bitwise(before, vllm_model)
+
+
+# load_lora(path) after save_lora(path), as the GRPO notebooks do: the folder holding the live adapter is served
+# from the fold; any difference (or a change after load_lora) keeps vLLM LoRA on the folder.
+def _save_adapter(model, directory, lora_alpha = 16, nudge = 0.0):
+    import json, os
+    from safetensors.torch import save_file
+    os.makedirs(directory, exist_ok = True)
+    state = {
+        k.replace(".default", ""): v.detach().to(torch.bfloat16).clone()
+        for k, v in model.state_dict().items() if ".lora_A." in k or ".lora_B." in k
+    }
+    if nudge:
+        key = next(k for k in state if ".lora_B." in k)
+        state[key] = state[key] + nudge
+    save_file(state, os.path.join(directory, "adapter_model.safetensors"))
+    with open(os.path.join(directory, "adapter_config.json"), "w") as f:
+        json.dump({"r": 8, "lora_alpha": lora_alpha, "peft_type": "LORA"}, f)
+
+
+@pytest.fixture
+def _saved_dir(monkeypatch, tmp_path):
+    import json, os
+    monkeypatch.setattr(vllm_utils, "_SAVED_ADAPTER_MATCH", {}, raising = False)
+    monkeypatch.setattr(vllm_utils, "_saved_adapter_lora_keys", lambda d: [])
+    monkeypatch.setattr(
+        vllm_utils, "get_peft_config",
+        lambda d: json.load(open(os.path.join(d, "adapter_config.json"))),
+    )
+    return str(tmp_path / "grpo_saved_lora")
+
+
+def test_saved_live_adapter_path_is_served_folded(_saved_dir):
+    model, llm, vllm_model = _make_model()
+    before = _snapshot(vllm_model)
+    _save_adapter(model, _saved_dir)
+    request = load_lora(model, _saved_dir)
+    assert isinstance(request, vllm_utils._SavedAdapterMergedRequest)
+    llm.generate(["hi"], lora_request = request)
+    _, seen_request, seen = llm.calls[-1]
+    assert seen_request is None
+    assert any(not torch.equal(a, b) for a, b in zip(before, seen))
+    _assert_bitwise(before, vllm_model)
+    # Same result as the load_tensors = True request GRPO uses.
+    llm.generate(["hi"], lora_request = load_lora(model, _saved_dir, load_tensors = True))
+    assert all(torch.equal(a, b) for a, b in zip(seen, llm.calls[-1][2]))
+
+
+@pytest.mark.parametrize("change", ["nudge", "alpha"])
+def test_saved_adapter_that_differs_uses_vllm_lora(_saved_dir, _isolate, change):
+    model, llm, vllm_model = _make_model()
+    _save_adapter(model, _saved_dir, **({"nudge": 1.0} if change == "nudge" else {"lora_alpha": 32}))
+    request = load_lora(model, _saved_dir)
+    assert type(request) is _isolate.LoRARequest
+    assert request.lora_path == _saved_dir
+
+
+def test_adapter_changed_after_load_lora_serves_the_folder(_saved_dir, _isolate):
+    model, llm, vllm_model = _make_model()
+    before = _snapshot(vllm_model)
+    _save_adapter(model, _saved_dir)
+    request = load_lora(model, _saved_dir)
+    assert isinstance(request, vllm_utils._SavedAdapterMergedRequest)
+    with torch.no_grad():   # more training after load_lora: optimizer steps update the parameters in place
+        for m in _lora_modules(model):
+            m.lora_B["default"].weight.add_(0.02)
+    for _ in range(2):
+        llm.generate(["hi"], lora_request = request)
+        _, seen_request, seen = llm.calls[-1]
+        assert type(seen_request) is _isolate.LoRARequest and seen_request.lora_path == _saved_dir
+        assert all(torch.equal(a, b) for a, b in zip(before, seen))
+    assert llm.calls[-1][1] is llm.calls[-2][1]   # one request id for the folder
+    # A new load_lora sees the mismatch; saving again brings the fold back.
+    assert type(load_lora(model, _saved_dir)) is _isolate.LoRARequest
+    _save_adapter(model, _saved_dir)
+    assert isinstance(load_lora(model, _saved_dir), vllm_utils._SavedAdapterMergedRequest)
+
+
+def test_folder_rewritten_after_load_lora_serves_the_folder(_saved_dir, _isolate):
+    import os, time
+    model, llm, vllm_model = _make_model()
+    _save_adapter(model, _saved_dir)
+    request = load_lora(model, _saved_dir)
+    time.sleep(0.01)
+    _save_adapter(model, _saved_dir, nudge = 1.0)
+    os.utime(os.path.join(_saved_dir, "adapter_model.safetensors"))
+    llm.generate(["hi"], lora_request = request)
+    assert type(llm.calls[-1][1]) is _isolate.LoRARequest
+
+
+def test_saved_adapter_kill_switch_keeps_vllm_lora(monkeypatch, _saved_dir, _isolate):
+    monkeypatch.setenv("UNSLOTH_VLLM_MERGED_ROLLOUT", "0")
+    model, llm, vllm_model = _make_model()
+    _save_adapter(model, _saved_dir)
+    assert type(load_lora(model, _saved_dir)) is _isolate.LoRARequest
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_rescaled_adapter_serves_the_folder(_saved_dir, _isolate, held):
+    # set_scale changes the fold's scaling but not the tensors or peft_config.
+    model, llm, vllm_model = _make_model()
+    before = _snapshot(vllm_model)
+    _save_adapter(model, _saved_dir)
+    request = load_lora(model, _saved_dir)
+    assert isinstance(request, vllm_utils._SavedAdapterMergedRequest)
+    for m in _lora_modules(model):
+        m.scaling["default"] *= 2.0
+    if not held:
+        assert type(load_lora(model, _saved_dir)) is _isolate.LoRARequest
+        return
+    llm.generate(["hi"], lora_request = request)
+    _, seen_request, seen = llm.calls[-1]
+    assert type(seen_request) is _isolate.LoRARequest and seen_request.lora_path == _saved_dir
+    assert all(torch.equal(a, b) for a, b in zip(before, seen))
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_replaced_adapter_parameter_serves_the_folder(_saved_dir, _isolate, held):
+    # The replacement carries the same _version as the one it replaces, so only its identity tells them apart.
+    model, llm, vllm_model = _make_model()
+    before = _snapshot(vllm_model)
+    _save_adapter(model, _saved_dir)
+    request = load_lora(model, _saved_dir)
+    assert isinstance(request, vllm_utils._SavedAdapterMergedRequest)
+    m = _lora_modules(model)[0]
+    old = m.lora_B["default"].weight
+    new = nn.Parameter(torch.ones_like(old))
+    # peft 0.19 initialises lora_B in place (_version 2), peft 0.22 does not (0): match whichever it is.
+    while new._version < old._version:
+        torch.autograd.graph.increment_version(new)
+    m.lora_B["default"].weight = new
+    assert m.lora_B["default"].weight._version == old._version
+    if not held:
+        assert type(load_lora(model, _saved_dir)) is _isolate.LoRARequest
+        return
+    llm.generate(["hi"], lora_request = request)
+    _, seen_request, seen = llm.calls[-1]
+    assert type(seen_request) is _isolate.LoRARequest and seen_request.lora_path == _saved_dir
+    assert all(torch.equal(a, b) for a, b in zip(before, seen))
+
+
+@pytest.mark.parametrize("call", ["attention_rest", "mixed_list"])
+def test_saved_adapter_folder_is_never_written(monkeypatch, _saved_dir, _isolate, call):
+    # Tensor requests (attention-mode rest, mixed-list fallback) must not write the user's (read-only) folder.
+    import os, stat
+    if call == "attention_rest": monkeypatch.setenv("UNSLOTH_VLLM_MERGED_ROLLOUT", "attention")
+    model, llm, vllm_model = _make_model()
+    before = _snapshot(vllm_model)
+    _save_adapter(model, _saved_dir)
+    config_path = os.path.join(_saved_dir, "adapter_config.json")
+    with open(config_path, "rb") as f: config_bytes = f.read()
+    stamp = vllm_utils._saved_adapter_stamp(_saved_dir)
+    request = load_lora(model, _saved_dir)
+    assert isinstance(request, vllm_utils._SavedAdapterMergedRequest)
+    os.chmod(_saved_dir, stat.S_IRUSR | stat.S_IXUSR)
+    try:
+        for _ in range(2):
+            if call == "mixed_list":
+                llm.generate(["a", "b"], lora_request = [request, None])
+                sent = llm.calls[-1][1][0]
+                assert type(sent) is _isolate.LoRARequest and sent.lora_tensors
+            llm.generate(["hi"], lora_request = request)
+            _, sent, seen = llm.calls[-1]
+            if call == "attention_rest":
+                assert type(sent) is _isolate.LoRARequest
+                assert sent.lora_tensors and all(".mlp.down_proj." in k for k in sent.lora_tensors)
+            else:
+                assert sent is None
+            assert _folded(before, seen)
+        assert request.path_request is None
+    finally:
+        os.chmod(_saved_dir, stat.S_IRWXU)
+    with open(config_path, "rb") as f: assert f.read() == config_bytes
+    assert vllm_utils._saved_adapter_stamp(_saved_dir) == stamp
+    _assert_bitwise(before, vllm_model)
+
+
+def test_saved_adapter_that_differs_prepares_no_fold(_saved_dir, _isolate):
+    # Another adapter's folder is served by vLLM LoRA, with no fold prepared.
+    model, llm, vllm_model = _make_model()
+    _save_adapter(model, _saved_dir, lora_alpha = 32)
+    assert type(load_lora(model, _saved_dir)) is _isolate.LoRARequest
+    assert getattr(model, "_unsloth_merged_rollout_state", None) is None
+    _save_adapter(model, _saved_dir)
+    assert isinstance(load_lora(model, _saved_dir), vllm_utils._SavedAdapterMergedRequest)
+    assert isinstance(model._unsloth_merged_rollout_state, _MergedRolloutState)
