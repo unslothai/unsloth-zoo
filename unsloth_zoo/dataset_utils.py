@@ -1060,7 +1060,7 @@ def _forged_marker_rule(processor, tokenizer, special_ids, added_tokens, candida
         filler = next((i for i in tokenizer(" .", add_special_tokens = False).input_ids[::-1]
                        if i not in anchors and i not in stop_ids), None)
         if filler is None: return (), frozenset(), None
-        rows, rendered = [], 0
+        rows, scaffold_rows, rendered = [], [], 0
         for chat in _FORGED_PROBE_CHATS + _FORGED_PROBE_TOOL_CHATS:
             kwargs = {} if chat in _FORGED_PROBE_CHATS else {"tools": _FORGED_PROBE_TOOLS}
             text = None
@@ -1074,7 +1074,9 @@ def _forged_marker_rule(processor, tokenizer, special_ids, added_tokens, candida
                 except Exception:
                     continue
             if not isinstance(text, str): continue
-            rows.append(list(tokenizer(text, add_special_tokens = False).input_ids))
+            row = list(tokenizer(text, add_special_tokens = False).input_ids)
+            # Reasoning chats only show scaffold: a part opener right after unclosed reasoning is no turn boundary.
+            (scaffold_rows if any("reasoning_content" in m or "reasoning" in m for m in chat) else rows).append(row)
             rendered += chat in _FORGED_PROBE_CHATS
         def before(row, i):
             k = i - 1
@@ -1087,7 +1089,7 @@ def _forged_marker_rule(processor, tokenizer, special_ids, added_tokens, candida
             while k < len(row) and not tokenizer.decode([row[k]]).strip(): k += 1
             return k
         scaffold, precedes = set(), set()
-        for row in rows:
+        for row in rows + scaffold_rows:
             for i, token in enumerate(row):
                 if token in openers:
                     if (k := after(row, i)) < len(row): scaffold.add(row[k])
