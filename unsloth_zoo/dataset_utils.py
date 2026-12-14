@@ -2817,9 +2817,10 @@ pass
 _PROMPT_COMPLETION_ANCHOR = 4
 
 
-def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_ANCHOR):
+def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_ANCHOR, realign = True):
     # "Answer: " + "two" tokenizes "Answer:", " two": start where they diverge (huggingface/trl#7463).
     # GPT-OSS drops tool-calling turns' analysis once a final answer follows: skip each deleted prompt span.
+    # realign=False (plain strings, no template): keep the first divergence, as TRL does.
     p, q = list(prompt_ids), list(pc_ids)
     n = min(len(p), len(q))
     if q[:n] == p[:n]: return n
@@ -2827,7 +2828,7 @@ def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_
     while shared < n and p[shared] == q[shared]: shared += 1
     i = j = shared
     deleted = False
-    while i < len(p) and j < len(q):
+    while realign and i < len(p) and j < len(q):
         d = next((k for k in range(1, len(p) - i - anchor + 1) if p[i + k : i + k + anchor] == q[j : j + anchor]), None)
         if d is None:
             break
@@ -2837,7 +2838,7 @@ def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_
     kind = "deleted" if deleted else "diverge"
     # Short tail = merged token or prompt-only closers (Gemma 4 "<turn|>\n"); long = rewrite (Mistral v0.3 system):
     # start after the pc_ids match agreeing with most of the prompt's tail, not an earlier turn or an echo.
-    tails = [r for r in range(j, len(q) - anchor + 1) if q[r : r + anchor] == p[-anchor:]] if len(p) - i >= anchor else []
+    tails = [r for r in range(j, len(q) - anchor + 1) if q[r : r + anchor] == p[-anchor:]] if realign and len(p) - i >= anchor else []
     tails = [r for r in tails if r + anchor <= j + len(p) - i] or tails
     if tails:
         def tail_match(r):
@@ -3176,7 +3177,7 @@ def sft_prepare_dataset(
                 getattr(args, "truncation_mode", "keep_start") == "keep_end" else slice(None, max_seq_length)
 
             def _pc_result(prompt_ids, pc_ids, pc_masks, labels):
-                n_prompt = _prompt_completion_boundary(prompt_ids, pc_ids)
+                n_prompt = _prompt_completion_boundary(prompt_ids, pc_ids, realign = _is_conv)
                 completion_mask = [0] * n_prompt + [1] * (len(pc_ids) - n_prompt)
                 result = {"input_ids": pc_ids, "completion_mask": completion_mask}
                 if assistant_only_loss:

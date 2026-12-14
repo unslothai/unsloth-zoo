@@ -286,3 +286,22 @@ def test_gpt_oss_tool_history_stays_masked_with_keep_end(gpt_oss_tokenizer, monk
     assert len(full) > 96 and ids == full[-96:]
     _assert_only_the_final_answer_is_trained(tok, ids, trained)
     assert "UNITS_RESULT_2" in tok.decode(ids)
+
+
+
+def test_plain_string_rows_keep_the_first_divergence(tokenizer, monkeypatch, tmp_path):
+    # No chat template, nothing to realign: a re-tokenized prompt tail found again in the answer must not move
+    # the boundary past genuine completion ids.
+    assert _prompt_completion_boundary([1, 2, 3, 4, 5, 6], [1, 2, 9, 3, 4, 5, 6, 10], realign = False) == 2
+    assert _prompt_completion_boundary([1, 2, 3, 4, 5, 6], [1, 2, 9, 3, 4, 5, 6, 10]) == 7
+    log = tmp_path / "realign.txt"  # map() may run in worker processes
+    def spy(prompt_ids, pc_ids, **kwargs):
+        with open(log, "a") as f: f.write("1" if kwargs.get("realign", True) else "0")
+        return _prompt_completion_boundary(prompt_ids, pc_ids, **kwargs)
+    monkeypatch.setattr(dataset_utils, "_prompt_completion_boundary", spy)
+    _trained_texts(Dataset.from_list(ROWS), tokenizer)
+    plain = log.read_text()
+    conv = [{"prompt": [{"role": "user", "content": "Question"}], "completion": [{"role": "assistant", "content": "Answer."}]}]
+    _trained_texts(Dataset.from_list(conv), tokenizer)
+    conv_calls = log.read_text()[len(plain):]
+    assert plain and set(plain) == {"0"} and conv_calls and set(conv_calls) == {"1"}, (plain, conv_calls)
