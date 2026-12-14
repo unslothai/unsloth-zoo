@@ -17940,8 +17940,8 @@ class InferenceScope(NamedTuple):
     """`serves`: call traits that admit it (empty admits all). `opt_in`: env switch that must be "1".
     `int8_prefill` / `ane_prefill`: pass the generation's Int8 / Neural Engine Prefill decision as the second argument.
     `speculative`: entered only by a call naming that trait, which None does not. `fast_verify`: entered only under the
-    generation's Fast Verify decision. `per_generation`: entered each generation even on an inference-only model,
-    so an idle one holds stock modules. New fields go last: callers build these positionally."""
+    generation's Fast Verify decision. `per_generation`: entered around each generation even on an inference-only
+    model, as it swaps modules the idle model must hold stock. New fields go last: callers build these positionally."""
     enter: Callable
     serves: frozenset = frozenset()
     opt_in: str = None
@@ -18046,6 +18046,8 @@ def inference_scopes(model, call = None, *, int8_prefill = None, ane_prefill = N
     while it holds them, each refusing the opposite request; an explicit `pin_fast_verify(model, False)` retires the
     `UNSLOTH_MLX_FAST_VERIFY` default for that model.
     `fast_verify_available(model)` says whether it takes effect here.
+
+    A model marked by `serve_inference_only` keeps the scopes entered between calls (see there).
     """
     if call is not None:
         call = frozenset((call,) if isinstance(call, str) else call)
@@ -18187,6 +18189,7 @@ _WIRED_LIMIT_BODY = "1ee89cc349d103a9"   # mlx_vlm.generate.common.wired_limit
 
 
 def _sized_wired_limit(wired_limit, model, streams):
+    """mlx-vlm's `wired_limit` sizing an inference-only model once per change, not per call; else None."""
     resident = getattr(model, "__dict__", {}).get(_RESIDENT_SCOPES)
     try:
         if resident is None or _ast_fingerprint(wired_limit.__wrapped__) != _WIRED_LIMIT_BODY:
@@ -18227,7 +18230,13 @@ def _wired_limit_of(model_bytes, streams):
 
 
 def serve_inference_only(model, *, int8_prefill = None, ane_prefill = None):
-    """Eval `model` and keep its scopes entered between generations; call `invalidate_inference_scopes` after changing it."""
+    """Put `model` in eval mode and mark it as serving generations only, until `release_inference_only(model)`;
+    marking it again replaces the earlier mark. Nothing may change its weights, modules, training mode or routing
+    decisions between generations except after `invalidate_inference_scopes(model)` (zoo's repacking, restores,
+    `pin_fast_verify` and `release_ane_prefill` do so themselves). Generations then keep their scopes entered, and the
+    next one entering the same scopes reuses them; fusions keep their call-time checks. A first generation entered inside
+    a scope held directly on the model (such as `nax_quantized_linear`) keeps that scope's decisions.
+    `int8_prefill` / `ane_prefill` decide Int8 and Neural Engine Prefill for generations that leave them None."""
     if not hasattr(model, "__dict__"):
         raise TypeError("serve_inference_only needs a module")
     release_inference_only(model)
@@ -18236,13 +18245,15 @@ def serve_inference_only(model, *, int8_prefill = None, ane_prefill = None):
 
 
 def invalidate_inference_scopes(model):
-    """Exit the kept scopes now, or as the generation holding them ends; the next generation enters afresh."""
+    """Exit the scopes an inference-only model keeps entered (at once, or as the generation holding them ends),
+    so the next generation enters afresh. Call before changing the model outside a generation."""
     resident = getattr(model, "__dict__", {}).get(_RESIDENT_SCOPES)
     if resident is not None:
         resident.invalidate()
 
 
 def release_inference_only(model):
+    """Undo `serve_inference_only`: exit the kept scopes and enter them per generation again."""
     resident = getattr(model, "__dict__", {}).get(_RESIDENT_SCOPES)
     if resident is not None:
         resident.invalidate()
@@ -18253,6 +18264,7 @@ _WARM_PROMPT = 64  # reaches MoE's sorted route (64 routes) and Int8 Prefill (17
 
 
 def _warm_verify_moe(model, **scopes):
+    """Settle each MoE layer geometry's verify-width checks, so none lands in a speculative reply."""
     if (os.environ.get("UNSLOTH_MLX_VERIFY_MOE", "1") == "0"
             or not getattr(model, "_unsloth_speculates", False)):
         return
