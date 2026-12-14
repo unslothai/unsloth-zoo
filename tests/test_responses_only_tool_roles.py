@@ -14,7 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""train_on_responses_only around tool turns: GLM <|observation|>, Mistral [/TOOL_RESULTS], gpt-oss tool calls, DeepSeek tool outputs."""
 
 import re
 
@@ -81,10 +80,8 @@ DEEPSEEK = ("<｜User｜>", "<｜Assistant｜>", "<｜end▁of▁sentence｜>", 
 
 
 @pytest.mark.parametrize("results", [
-    # R1: results inside an "outputs" wrapper, separated by a newline.
     "<｜tool▁outputs▁begin｜><｜tool▁output▁begin｜>R1<｜tool▁output▁end｜>\n"
     "<｜tool▁output▁begin｜>R2<｜tool▁output▁end｜><｜tool▁outputs▁end｜>",
-    # V3.1: one wrapper per result.
     "<｜tool▁output▁begin｜>R1<｜tool▁output▁end｜><｜tool▁output▁begin｜>R2<｜tool▁output▁end｜>",
 ], ids = ["r1", "v3.1"])
 @pytest.mark.parametrize("last_response_only", [False, True])

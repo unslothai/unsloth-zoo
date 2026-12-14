@@ -1056,13 +1056,11 @@ def train_on_responses_only(
     boundary_first |= role_stop_ids
     inner_stop_ids = tuple(boundary_first | {Q_first})
 
-    # Mistral and DeepSeek: the answer after a tool result follows the result's closer with no assistant
-    # marker; it runs to eos. DeepSeek R1 also closes each result inside "outputs end", so that one wins.
+    # Mistral / DeepSeek: the answer after a tool result follows the result closer with no assistant marker.
     resume_ids = [token_ids[t] for t in
         ("[/TOOL_RESULTS]", "<｜tool▁outputs▁end｜>", "<｜tool▁output▁end｜>") if t in token_ids]
     resume_stop_ids = frozenset(inner_stop_ids) | {token_ids.get(t) for t in
         ("[TOOL_RESULTS]", "<｜tool▁outputs▁begin｜>", "<｜tool▁output▁begin｜>", "<｜tool▁outputs▁end｜>")}
-    # R1 wraps all results once: a row cut inside that wrapper has no answer to resume.
     r1_outputs = (token_ids.get("<｜tool▁outputs▁begin｜>"), token_ids.get("<｜tool▁outputs▁end｜>"))
     # R1 and V3.1 share a vocab, so the template decides: a packed chunk may hold neither wrapper marker.
     _template = getattr(processor, "chat_template", None) or getattr(tokenizer, "chat_template", None)
@@ -1285,7 +1283,7 @@ def train_on_responses_only(
                 for c in [i for i, t in enumerate(input_ids) if t == resume_id]:
                     j = c + 1
                     while j < n and input_ids[j] not in resume_stop_ids: j += 1
-                    # A response marker inside the answer owns it (response_part="</think>" masks the reasoning).
+                    # The response marker owns this answer (response_part="</think>" keeps the reasoning masked).
                     if j < n and input_ids[j] == A_first and input_ids[j : j + len_A_must] == A_must: continue
                     if j < n and input_ids[j] == eos_token_id: j += 1
                     if j > c + 1: spans.append((c + 1, j))
