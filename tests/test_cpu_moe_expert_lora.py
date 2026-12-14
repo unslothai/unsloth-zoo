@@ -153,6 +153,19 @@ def test_dora_keeps_experts_frozen_instead_of_raising(capsys):
     assert any(getattr(m, "use_dora", {}).get("default") for m in model.modules())
 
 
+def test_empty_loftq_config_is_no_loftq(capsys):
+    # {} is the GPU default for "no LoftQ"; it must not keep the experts frozen.
+    model = _peft(_model("mixtral"), loftq_config = {})
+    assert sorted(_expert_wrappers(model))
+    assert "will NOT be trained" not in capsys.readouterr().out
+
+
+def test_loftq_config_with_content_still_says_experts_are_not_trained(capsys):
+    model = _peft(_model("mixtral"), loftq_config = {"loftq_bits": 4})
+    assert not _expert_wrappers(model)
+    assert "will NOT be trained" in capsys.readouterr().out
+
+
 def test_exclude_modules_drops_that_expert_stack():
     model = _peft(_model("mixtral"), exclude_modules = ["model.layers.0.mlp.experts"])
     assert sorted(_expert_wrappers(model)) == ["model.layers.1.mlp.experts.down_proj",

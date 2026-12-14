@@ -1643,6 +1643,8 @@ class FastCPUModel:
     ):
         from peft import LoraConfig, PeftModel, get_peft_model
 
+        # {} is the GPU loader's default for "no LoftQ"; only a real config counts.
+        loftq_config = loftq_config or None
         # LoRA specifies QAT here. Apply the same CPU check before touching even a reloaded adapter.
         if "qat_scheme" in kwargs:
             _pop_gpu_loader_kwargs({"qat_scheme": kwargs["qat_scheme"]})
