@@ -703,9 +703,25 @@ def check_if_quantized(module: torch.nn.Module) -> bool:
 pass
 
 
+def _state_dict_tensors(module):
+    """``module.state_dict()``, which in inference mode raises "Cannot set version_counter for inference tensor" for
+    torchao's Float8Tensor weights (load_in_fp8) as it detaches them. Then: the same keys and storage, parameters as
+    ``.data`` (what detach gives). Every other model keeps the plain state_dict."""
+    try:
+        return module.state_dict()
+    except RuntimeError as error:
+        if "inference tensor" not in str(error):
+            raise
+    return collections.OrderedDict(
+        (key, value.data if isinstance(value, torch.nn.Parameter) else value)
+        for key, value in module.state_dict(keep_vars = True).items()
+    )
+pass
+
+
 def expand_module_keys(name, module, original_keys):
     # All Unsloth Zoo code licensed under LGPLv3
-    keys = module.state_dict().keys()
+    keys = module.state_dict(keep_vars = True).keys()
     for key in keys: original_keys.add(name + "." + key)
     return original_keys
 pass
@@ -783,7 +799,7 @@ def assert_same_keys(model, new_state_dict):
 
     original_keys = {
         k
-        for k in (_normalize(x) for x in inner_model.state_dict().keys())
+        for k in (_normalize(x) for x in inner_model.state_dict(keep_vars = True).keys())
         if k and not _should_ignore(k)
     }
     new_keys = {
@@ -996,7 +1012,7 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
 
     # Also return state_dict if needed
     if return_state_dict:
-        old_state_dict = inner_model.state_dict()
+        old_state_dict = _state_dict_tensors(inner_model)
         state_dict     = collections.OrderedDict()
         for name, param in old_state_dict.items():
 
@@ -5737,6 +5753,53 @@ def _mark_config_float32(config_path):
 pass
 
 
+_FP8_SOURCE_FILE = "unsloth_fp8_source.json"
+
+
+def _fp8_artifact_source(model_name):
+    """load_in_fp8 loads a torchao FP8 copy of a 16-bit checkpoint; a 16-bit merge must read the 16-bit source, which
+    Unsloth records next to the copy. A torchao-quantized local checkpoint without that record cannot be merged: its
+    weights are FP8 tensor subclasses, and reading them as 16-bit weights writes garbage."""
+    name = str(model_name)
+    if not os.path.isdir(name):
+        return model_name
+    record = os.path.join(name, _FP8_SOURCE_FILE)
+    if os.path.isfile(record):
+        with open(record, "r", encoding = "utf-8") as f:
+            source = json.load(f)
+        revision = source.get("revision")
+        if revision is not None:
+            raise RuntimeError(
+                f"Unsloth: this model was loaded with load_in_fp8 from `{source.get('model_name')}` at revision "
+                f"`{revision}`, and a 16-bit merge reads the latest weights only. Nothing was written. Load that "
+                f"revision in 16 bit (load_in_fp8 = False) to merge, or save the LoRA adapter on its own."
+            )
+        print(f"Unsloth: merging onto `{source['model_name']}`, the 16-bit checkpoint load_in_fp8 converted.")
+        return source["model_name"]
+    config = os.path.join(name, "config.json")
+    try:
+        with open(config, "r", encoding = "utf-8") as f:
+            quant = (json.load(f) or {}).get("quantization_config") or {}
+    except Exception:
+        return model_name
+    if str(quant.get("quant_method", "")).lower() == "torchao":
+        raise RuntimeError(
+            f"Unsloth: `{name}` is a torchao quantized copy, and a 16-bit merge cannot read its weights. Nothing was "
+            f"written. If it is an Unsloth load_in_fp8 cache, delete it and load again so the 16-bit source is "
+            f"recorded, or save the LoRA adapter on its own."
+        )
+    return model_name
+pass
+
+
+def _merge_source_name(model_name, save_method):
+    # The 4bit merges fold LoRA into the loaded weights and never read the source shards.
+    if save_method in _MERGES_FROM_LOADED_WEIGHTS:
+        return model_name
+    return _fp8_artifact_source(model_name)
+pass
+
+
 @torch.inference_mode
 def merge_and_overwrite_lora(
     get_model_name,
@@ -5795,6 +5858,7 @@ def merge_and_overwrite_lora(
             except:
                 model_name = model.config._name_or_path
             pass
+            model_name = _merge_source_name(model_name, save_method)
         pass
 
         # `save_method` goes in so an unreachable Hub cannot veto a merge that never

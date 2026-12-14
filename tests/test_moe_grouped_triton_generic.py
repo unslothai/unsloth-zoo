@@ -23,12 +23,16 @@ import torch
 
 from unsloth_zoo.temporary_patches import moe_grouped_fp16 as MG
 from unsloth_zoo.temporary_patches import moe_utils as MU
+from unsloth_zoo.rocm_build import is_rocm_torch
 
 CUDA = torch.cuda.is_available()
 needs_cuda = pytest.mark.skipif(not CUDA, reason = "needs CUDA")
 needs_kernel = pytest.mark.skipif(
-    not CUDA or MG.triton is None or torch.version.hip is not None or MU._GROUPED_MM_TRITON_OP is None,
+    not CUDA or MG.triton is None or MU._GROUPED_MM_TRITON_OP is None,
     reason = "needs CUDA, Triton and torch.library.custom_op",
+)
+nvidia_policy = pytest.mark.skipif(
+    is_rocm_torch(torch), reason = "asserts the NVIDIA arch tables, which ROCm does not read",
 )
 _ENV = ("UNSLOTH_MOE_GROUPED_TRITON", "UNSLOTH_DISABLE_MOE_TRITON", "UNSLOTH_MOE_GROUPED_TRITON_MAX_ROWS")
 
@@ -115,21 +119,22 @@ def _calls():
 
 
 
-_KINDS = ("lora", "many", "few", "dw", "dw_few")
+_KINDS = ("lora", "many", "mid", "few", "dw", "dw_few")
 _AUTO = {
-    (8, 0): {"lora": -1, "many": 2048, "few": 512, "dw": 128, "dw_few": 128},
-    (12, 0): {"lora": -1, "many": 2048, "few": 256, "dw": 256, "dw_few": 64},
-    (12, 1): {"lora": -1, "many": 2048, "few": 256, "dw": 64, "dw_few": 64},
-    (8, 9): {"lora": -1, "many": 1024, "few": 32, "dw": 0, "dw_few": 0},
-    (8, 6): {"lora": -1, "many": 32, "few": 32, "dw": 0, "dw_few": 0},
-    (7, 5): {"lora": 128, "many": 0, "few": 0, "dw": 0, "dw_few": 0},
+    (8, 0): {"lora": -1, "many": 2048, "mid": 4096, "few": 512, "dw": 128, "dw_few": 128},
+    (12, 0): {"lora": -1, "many": 2048, "mid": 1024, "few": 256, "dw": 256, "dw_few": 64},
+    (12, 1): {"lora": -1, "many": 2048, "mid": 256, "few": 256, "dw": 64, "dw_few": 64},
+    (8, 9): {"lora": -1, "many": 1024, "mid": 2048, "few": 32, "dw": 0, "dw_few": 0},
+    (8, 6): {"lora": -1, "many": 32, "mid": 32, "few": 32, "dw": 0, "dw_few": 0},
+    (7, 5): {"lora": 128, "many": 0, "mid": 0, "few": 0, "dw": 0, "dw_few": 0},
 }
 
 
 @pytest.mark.parametrize("cap", [(7, 5), (8, 0), (8, 6), (8, 7), (8, 9), (9, 0), (10, 0), (12, 0), (12, 1)])
 @pytest.mark.parametrize("kind", _KINDS)
 def test_gate_table(monkeypatch, cap, kind):
-    if MG.triton is None or MU._GROUPED_MM_TRITON_OP is None or torch.version.hip is not None:
+    # Use is_rocm_torch, not torch.version.hip: some ROCm wheels leave hip unset.
+    if MG.triton is None or MU._GROUPED_MM_TRITON_OP is None or is_rocm_torch(torch):
         pytest.skip("gate is off without Triton / custom_op / on HIP")
     _mock_cap(cap)
     auto = _AUTO.get(cap, {}).get(kind, 0)
@@ -155,12 +160,21 @@ def test_gate_kind():
     assert MU._triton_grouped_mm_kind(16, 1536, 128) == "lora"     # LoRA B
     assert MU._triton_grouped_mm_kind(2048, 1536, 128) == "many"   # Qwen3 gate_up
     assert MU._triton_grouped_mm_kind(2048, 1536, 64) == "many"
-    assert MU._triton_grouped_mm_kind(4096, 28672, 8) == "few"     # Mixtral
-    assert MU._triton_grouped_mm_kind(2880, 5760, 32) == "few"     # gpt-oss
+    assert MU._triton_grouped_mm_kind(4096, 28672, 8) == "few"
+    assert MU._triton_grouped_mm_kind(5120, 16384, 16) == "few"
+    assert MU._triton_grouped_mm_kind(14336, 4096, 8) == "few"
+    assert MU._triton_grouped_mm_kind(4096, 12800, 16) == "few"
+    assert MU._triton_grouped_mm_kind(6400, 4096, 16) == "few"
+    assert MU._triton_grouped_mm_kind(4096, 6144, 32) == "few"     # exactly 24 << 20
+    assert MU._triton_grouped_mm_kind(4096, 6143, 32) == "mid"
+    assert MU._triton_grouped_mm_kind(1536, 1024, 40) == "mid"
+    assert MU._triton_grouped_mm_kind(2880, 5760, 32) == "mid"
+    assert MU._triton_grouped_mm_kind(2048, 2816, 60) == "mid"
     assert MU._triton_grouped_mm_kind(64, 2048, 128) == "many"     # LoRA r=64: base limits
 
 
 @needs_kernel
+@nvidia_policy
 @pytest.mark.parametrize("rows_per_expert, triton_dw", [(100, True), (200, False)])
 def test_base_dw_above_limit_uses_torch(rows_per_expert, triton_dw):
     """Base dW above the "dw" limit falls back to torch._grouped_mm; forward and dX stay on Triton."""
@@ -180,6 +194,7 @@ def test_base_dw_above_limit_uses_torch(rows_per_expert, triton_dw):
 
 
 @needs_kernel
+@nvidia_policy
 @pytest.mark.parametrize("cap, E, rows_per_expert, triton_dw", [
     ((12, 0), 64, 256, True), ((12, 0), 64, 257, False),       # RTX PRO 6000, >= 64 experts: "dw" 256
     ((12, 0), 4, 64, True), ((12, 0), 4, 65, False),           # < 64 experts: "dw_few" stays 64
@@ -216,22 +231,27 @@ def test_gate_off_on_hip(monkeypatch):
 
 
 @needs_kernel
+@nvidia_policy
 def test_gate_rows_threshold_and_operands(monkeypatch):
     if MU._GROUPED_MM_TRITON_OP is None or MG.triton is None:
         pytest.skip("no custom_op / Triton")
     index = torch.cuda.current_device()
     _mock_cap((8, 0), index)
-    E, K, N = 4, 40, 48                                          # "few" (< 64 experts, both dims > 32)
+    E, K, N = 4, 40, 48                                          # "mid": min(K, N) > 32 (not LoRA), E < 64 (not many)
     w = torch.empty(E, N, K, device = "cuda", dtype = torch.bfloat16).transpose(-2, -1)
     at = lambda m, dtype = torch.bfloat16, weight = w: MU._triton_grouped_mm_wanted(
         torch.empty(m, weight.shape[1], device = "cuda", dtype = dtype), weight)
-    assert at(512 * E) and not at(512 * E + 1)
+    assert at(4096 * E) and not at(4096 * E + 1)
+    # stride-0 expand: one 6144 x 4096 slice backs all E experts.
+    big = torch.empty(1, 6144, 4096, device = "cuda", dtype = torch.bfloat16).expand(E, 6144, 4096).transpose(-2, -1)
+    assert at(512 * E, weight = big) and not at(512 * E + 1, weight = big)
     many = torch.empty(64, 40, 48, device = "cuda", dtype = torch.bfloat16)
     assert at(2048 * 64, weight = many) and not at(2048 * 64 + 1, weight = many)
     lora = torch.empty(E, 40, 16, device = "cuda", dtype = torch.bfloat16)
     assert at(100000 * E, weight = lora)                          # LoRA class: no row limit
     _mock_cap((8, 9), index)
-    assert at(32 * E) and not at(32 * E + 1)                     # "few"
+    assert at(2048 * E) and not at(2048 * E + 1)
+    assert at(32 * E, weight = big) and not at(32 * E + 1, weight = big)
     assert at(1024 * 64, weight = many) and not at(1024 * 64 + 1, weight = many)
     assert at(100000 * E, weight = lora)
     _mock_cap((8, 6), index)                                      # unmeasured: sm89's former 32-row limits
@@ -269,6 +289,7 @@ def test_gate_rows_threshold_and_operands(monkeypatch):
 
 
 @needs_kernel
+@nvidia_policy
 def test_t4_lora_on_triton_at_training_rows(monkeypatch):
     if MU._GROUPED_MM_TRITON_OP is None or MG.triton is None:
         pytest.skip("no custom_op / Triton")
@@ -293,9 +314,9 @@ def test_t4_lora_on_triton_at_training_rows(monkeypatch):
 
 def test_t4_policy_table_raises_only_lora():
     table = MU._TRITON_GROUPED_MM_AUTO_ROWS
-    assert table[(7, 5)] == {"lora": 128, "many": 0, "few": 0, "dw": 0, "dw_few": 0}
-    assert table[(8, 0)] == {"lora": -1, "many": 2048, "few": 512, "dw": 128, "dw_few": 128}
-    assert table[(8, 9)] == {"lora": -1, "many": 1024, "few": 32, "dw": 0, "dw_few": 0}
+    assert table[(7, 5)] == {"lora": 128, "many": 0, "mid": 0, "few": 0, "dw": 0, "dw_few": 0}
+    assert table[(8, 0)] == {"lora": -1, "many": 2048, "mid": 4096, "few": 512, "dw": 128, "dw_few": 128}
+    assert table[(8, 9)] == {"lora": -1, "many": 1024, "mid": 2048, "few": 32, "dw": 0, "dw_few": 0}
 
 
 
@@ -391,8 +412,8 @@ def test_engagement_counter_and_modulelist(monkeypatch):
     from unsloth_zoo.temporary_patches import moe_grouped_modulelist as ML
     # K, N > 32: a base-sized GEMM (min(K, N) <= 32 is the LoRA class, which forcing does take on sm75).
     x, param, dy, offs, _ = _problem([4, 9, 0, 3], 48, 64, torch.bfloat16)
-    # auto off here (sm90 / sm100 / sm75); the declined path is torch._grouped_mm itself (absent on torch 2.7)
-    if MU._triton_grouped_mm_max_rows(torch.cuda.current_device()) == 0 and hasattr(torch, "_grouped_mm"):
+    # Declined path is torch._grouped_mm: absent on torch 2.7, refuses or crashes on some ROCm cards, so gate it on the probe.
+    if MU._triton_grouped_mm_max_rows(torch.cuda.current_device()) == 0 and MU._check_torch_grouped_mm_supported():
         before = _calls()
         ML._grouped_mm_fix(x, param.transpose(-2, -1), offs)
         MU._grouped_mm_with_backward_fix(x, param.transpose(-2, -1), offs)
@@ -649,13 +670,20 @@ def test_compile_ops_bitwise_eager(monkeypatch):
 
 
 @needs_kernel
-def test_compile_recompiles_at_most_once_across_threshold(monkeypatch):
-    """Under dynamic shapes M <= limit * E is a guard: crossing it recompiles once, then nothing."""
+def test_compile_never_recompiles_across_threshold(monkeypatch, request):
     _skip_unless_forcing_engages()
     if not MU._check_torch_grouped_mm_supported():
         pytest.skip("torch._grouped_mm unsupported here")
     from torch._dynamo.testing import CompileCounterWithBackend
     _force_on(monkeypatch, max_rows = 16)     # E = 4: Triton up to 64 rows
+    # No FX graph cache: an older checkout's identical graph would reload its M guards.
+    import torch._inductor.config as inductor_config
+    no_cache = inductor_config.patch(fx_graph_cache = False)   # the config's own patch: setattr / delattr breaks it
+    no_cache.__enter__()
+    request.addfinalizer(lambda: no_cache.__exit__(None, None, None))
+    # Eager first, above and below the cutoff: the one-time grouped_mm probes then never flip a global under the trace.
+    for counts in ([8, 0, 20, 12], [40, 0, 50, 20]):
+        _lora_run(_lora_block, _lora_case(counts, torch.bfloat16))
     torch._dynamo.reset()
     counter = CompileCounterWithBackend("inductor")
     compiled_fn = torch.compile(_lora_block, fullgraph = True, dynamic = True, backend = counter)
@@ -664,12 +692,13 @@ def test_compile_recompiles_at_most_once_across_threshold(monkeypatch):
         case = _lora_case(counts, torch.bfloat16)
         before = _calls()
         out = _lora_run(compiled_fn, case)
+        engaged = _calls()["gemm"] > before["gemm"]   # before the eager reference, which launches too
         ref = _lora_run(_lora_block, case)
-        engaged = _calls()["gemm"] > before["gemm"]
         seen.append((sum(counts), engaged))
         assert engaged == (sum(counts) <= 64), seen
         assert torch.allclose(out[0].float(), ref[0].float(), rtol = 2e-2, atol = 2e-2)
-    assert counter.frame_count <= 2, (counter.frame_count, seen)
+    from torch._dynamo.utils import guard_failures
+    assert counter.frame_count == 1, (counter.frame_count, seen, {k.co_name: v for k, v in guard_failures.items()})
 
 
 @needs_kernel
@@ -759,7 +788,7 @@ def test_gate_lora_rank_scaling(monkeypatch):
     dev = torch.device("cuda", 0)
     limits = {}
     monkeypatch.setattr(MU, "_triton_grouped_mm_max_rows", lambda index, kind = "lora": limits[kind])
-    limits.update(lora = 64, many = 0, few = 0)
+    limits.update(lora = 64, many = 0, mid = 0, few = 0)
     E = 8
     assert MU._triton_grouped_mm_rows_ok(dev, 64 * E, E, 2048, 16)
     assert not MU._triton_grouped_mm_rows_ok(dev, 64 * E + 1, E, 2048, 16)
@@ -790,9 +819,9 @@ def test_lora_pad_checks_both_gemms(monkeypatch):
 
 @pytest.mark.parametrize("platform", ["linux", "win32"])
 @pytest.mark.parametrize("cap", [(11, 5), (9, 4), (11, 0), (12, 0)])
-@pytest.mark.parametrize("kind", ["lora", "many", "few", "dw", "dw_few"])
+@pytest.mark.parametrize("kind", ["lora", "many", "mid", "few", "dw", "dw_few"])
 def test_gate_table_rocm(monkeypatch, platform, cap, kind):
-    """ROCm: auto routes only gfx1151 (11, 5) LoRA GEMMs on Linux to Triton (base-sized GEMMs and Windows stay on torch);
+    """ROCm: auto routes only gfx1151 (11, 5) LoRA and many-expert base GEMMs (<= 64 rows/expert) on Linux to Triton;
     forcing it on works on any arch and OS, and UNSLOTH_MOE_GROUPED_TRITON=0 / UNSLOTH_DISABLE_MOE_TRITON=1 keep every
     GEMM on torch._grouped_mm."""
     if MG.triton is None or MU._GROUPED_MM_TRITON_OP is None:
@@ -800,7 +829,8 @@ def test_gate_table_rocm(monkeypatch, platform, cap, kind):
     monkeypatch.setattr(MU, "is_rocm_torch", lambda *a, **k: True)
     monkeypatch.setattr(MU.sys, "platform", platform)
     _mock_cap(cap)
-    auto = -1 if cap == (11, 5) and kind == "lora" and platform == "linux" else 0
+    gfx1151_linux = cap == (11, 5) and platform == "linux"
+    auto = (-1 if kind == "lora" else 64 if kind == "many" else 0) if gfx1151_linux else 0
     assert MU._triton_grouped_mm_max_rows(0, kind) == auto
     monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "1")
     assert MU._triton_grouped_mm_max_rows(0, kind) == -1
@@ -809,3 +839,22 @@ def test_gate_table_rocm(monkeypatch, platform, cap, kind):
     monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "auto")
     monkeypatch.setenv("UNSLOTH_DISABLE_MOE_TRITON", "1")
     assert MU._triton_grouped_mm_max_rows(0, kind) == 0
+
+
+@pytest.mark.parametrize("mode, flash_next, e128", [("auto", True, False), ("1", True, True), ("0", False, False)])
+def test_gfx1151_many_row_cap(monkeypatch, mode, flash_next, e128):
+    """Linux gfx1151 auto: Qwen3.8-Flash-Next (E 512, 40 rows/expert) base GEMMs take Triton, E 128 at 256 rows/expert
+    (Triton fwd 0.66-0.75x the loop) stays on the loop; =1 routes both, =0 neither."""
+    if MG.triton is None or MU._GROUPED_MM_TRITON_OP is None:
+        pytest.skip("gate is off without Triton / custom_op")
+    monkeypatch.setattr(MU, "is_rocm_torch", lambda *a, **k: True)
+    monkeypatch.setattr(MU.sys, "platform", "linux")
+    monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", mode)
+    monkeypatch.delenv("UNSLOTH_DISABLE_MOE_TRITON", raising = False)
+    monkeypatch.delenv("UNSLOTH_MOE_GROUPED_TRITON_MAX_ROWS", raising = False)
+    _mock_cap((11, 5))
+    device = torch.device("cuda", 0)
+    for M, E, K, N in ((20480, 512, 2560, 1280), (20480, 512, 1280, 2560)):
+        assert MU._triton_grouped_mm_rows_ok(device, M, E, K, N) is flash_next
+    for M, E, K, N in ((32768, 128, 2048, 1536), (32768, 128, 768, 2048)):
+        assert MU._triton_grouped_mm_rows_ok(device, M, E, K, N) is e128

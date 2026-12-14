@@ -819,13 +819,14 @@ def _count_fallback():
         GDN_CAUSAL_CONV1D_STATS["fallback"] += 1
 
 
-def _causal_conv1d_any(x, weight, bias = None, activation = None, seq_idx = None):
+def _causal_conv1d_any(x, weight, bias = None, activation = None, seq_idx = None, dilation = 1):
     seq_idx = _check_seq_idx(x, seq_idx)
-    out = _try_fast(x, weight, bias, activation, seq_idx)
-    if out is not None:
-        return out
+    if dilation == 1:
+        out = _try_fast(x, weight, bias, activation, seq_idx)
+        if out is not None:
+            return out
     _count_fallback()
-    return _causal_conv1d_reference_seq_idx(x, weight, bias, activation, seq_idx)
+    return _causal_conv1d_reference_seq_idx(x, weight, bias, activation, seq_idx, dilation = dilation)
 
 
 def _own_signature(fn):
@@ -837,13 +838,17 @@ def _own_signature(fn):
 
 def _make_hub_dispatch(torch_function):
     """Wrap the transformers torch fallback; names `seq_idx` for the hub wrapper and packing gate."""
+    # `dilation` named: the hub forwards only named parameters; the Triton kernel is undilated.
     @functools.wraps(torch_function)
-    def causal_conv1d_fn(hidden_states, weight, bias = None, activation = None, seq_idx = None, **kwargs):
+    def causal_conv1d_fn(hidden_states, weight, bias = None, activation = None, seq_idx = None, dilation = 1, **kwargs):
         if seq_idx is not None:
-            return _causal_conv1d_any(hidden_states, weight, bias, activation, seq_idx)
-        out = _try_fast(hidden_states, weight, bias, activation)
-        if out is not None:
-            return out
+            return _causal_conv1d_any(hidden_states, weight, bias, activation, seq_idx, dilation = dilation)
+        if dilation == 1:
+            out = _try_fast(hidden_states, weight, bias, activation)
+            if out is not None:
+                return out
+        else:
+            kwargs["dilation"] = dilation
         _count_fallback()
         return torch_function(hidden_states, weight, bias, activation, **kwargs)
 
@@ -851,23 +856,27 @@ def _make_hub_dispatch(torch_function):
     return _own_signature(causal_conv1d_fn)
 
 
-def _causal_conv1d_reference_seq_idx(x, weight, bias, activation, seq_idx, pad_negative = False):
+def _causal_conv1d_reference_seq_idx(x, weight, bias, activation, seq_idx, pad_negative = False, dilation = 1):
     """Torch causal conv whose taps do not cross `seq_idx` (B, T) boundaries. *pad_negative*:
     causal_conv1d's rule that seq_idx < 0 marks padding, whose output is 0."""
     import torch.nn.functional as F
     seq_idx = _check_seq_idx(x, seq_idx)
     if seq_idx is None:
-        return causal_conv1d_reference(x, weight, bias, activation)
+        if dilation == 1:
+            return causal_conv1d_reference(x, weight, bias, activation)
+        seq_idx = torch.zeros(x.shape[0], x.shape[-1], dtype = torch.int64, device = x.device)
     W, T = weight.shape[-1], x.shape[-1]
+    P = (W - 1) * dilation
     acc = torch.promote_types(weight.dtype, torch.float32)
-    xp = F.pad(x.to(acc), (W - 1, 0))
+    xp = F.pad(x.to(acc), (P, 0))
     # int64 on both sides: torch has no promotion for uint16/32/64.
-    sp = F.pad(seq_idx.to(torch.int64), (W - 1, 0), value = -1)
+    sp = F.pad(seq_idx.to(torch.int64), (P, 0), value = -1)
     w = weight.to(acc)
     out = torch.zeros_like(xp[:, :, :T])
     for j in range(W):
-        same = (sp[:, j:j + T] == sp[:, W - 1:]).unsqueeze(1)
-        out = out + xp[:, :, j:j + T] * w[:, j].view(1, -1, 1) * same
+        o = j * dilation
+        same = (sp[:, o:o + T] == sp[:, P:]).unsqueeze(1)
+        out = out + xp[:, :, o:o + T] * w[:, j].view(1, -1, 1) * same
     if bias is not None:
         out = out + bias.to(acc).view(1, -1, 1)
     out = out.to(_act_dtype(x.dtype, weight.dtype))
@@ -880,12 +889,13 @@ def _causal_conv1d_reference_seq_idx(x, weight, bias, activation, seq_idx, pad_n
 
 def _legacy_causal_conv1d_fn(x, weight, bias = None, activation = None, seq_idx = None, **kwargs):
     """`causal_conv1d_fn` stand-in for transformers < 5.15; names `seq_idx` for the packing gate."""
+    dilation = kwargs.pop("dilation", None) or 1
     unsupported = sorted(k for k, v in kwargs.items() if v is not None and v is not False)
     if unsupported:
         raise NotImplementedError(
             f"Unsloth: the torch causal_conv1d fallback does not support {unsupported}."
         )
-    return _causal_conv1d_any(x, weight, bias, activation, seq_idx)
+    return _causal_conv1d_any(x, weight, bias, activation, seq_idx, dilation = dilation)
 
 
 setattr(_legacy_causal_conv1d_fn, _MARK, True)

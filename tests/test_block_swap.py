@@ -20,6 +20,8 @@ loaded from file since import unsloth_zoo needs unsloth, and conftest stubs torc
 import importlib.util
 import os
 
+import pytest
+
 import types
 
 import torch
@@ -789,13 +791,18 @@ def test_enter_leave_follow_explicit_indices():
 
 def test_reserve_estimate_scales_with_tokens():
     from types import SimpleNamespace
+    import functools
     cfg = SimpleNamespace(hidden_size = 4096, vocab_size = 128256)
-    one = estimate_training_reserve_bytes(cfg, 2048, safety_bytes = 0, fragmentation = 0)
-    four = estimate_training_reserve_bytes(cfg, 2048, batch_size = 4, safety_bytes = 0, fragmentation = 0)
-    # Activations scale with tokens; logits are capped at 2048 rows.
-    assert four - one == 3 * 2048 * 4096 * 48
-    assert estimate_training_reserve_bytes(cfg, 2048, extra_bytes = 7, safety_bytes = 0, fragmentation = 0) == one + 7
-    assert estimate_training_reserve_bytes(cfg, 2048, safety_bytes = 0) == one + one // 16
+    est = functools.partial(estimate_training_reserve_bytes, flash_attention = False)
+    one = est(cfg, 2048, safety_bytes = 0, fragmentation = 0)
+    four = est(cfg, 2048, batch_size = 4, safety_bytes = 0, fragmentation = 0)
+    eight = est(cfg, 2048, batch_size = 8, safety_bytes = 0, fragmentation = 0)
+    # Logits (capped at 2048 rows) and activations never peak together; past the logits activations scale with tokens.
+    assert one == 2048 * 128256 * 4
+    assert four == 4 * 2048 * 4096 * 48
+    assert eight - four == 4 * 2048 * 4096 * 48
+    assert est(cfg, 2048, extra_bytes = 7, safety_bytes = 0, fragmentation = 0) == one + 7
+    assert est(cfg, 2048, safety_bytes = 0) == one + one // 16
 
 
 def test_pool_bytes_shares_one_pool_across_layouts_unless_disabled(monkeypatch):
@@ -1288,6 +1295,8 @@ def test_block_swap_refuses_host_loaded_layers_without_room_to_pack(monkeypatch)
     need = sum(p.numel() * p.element_size() for b in blocks[2:] for p in b.parameters())
     monkeypatch.setattr(_mod, "_host_reserve", lambda total: 0)
     monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(need // 2))
+    # The disk tier would take the overflow instead (tests/test_block_swap_disk.py).
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK", "0")
     with pytest.raises(ValueError, match = "offload_layers asked for 6 layers"):
         BlockSwap(blocks, 6, device = "cuda")
 
@@ -1303,6 +1312,85 @@ def test_block_swap_credits_host_loaded_layers_when_the_arena_registers_in_place
     monkeypatch.setattr(_mod, "_host_reserve", lambda total: 0)
     monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(need // 2))
     BlockSwap(blocks, 6, device = "cuda").remove()
+
+
+def _pretend_windows(monkeypatch):
+    import os, types
+    fake_os = types.ModuleType("os")
+    fake_os.__dict__.update(os.__dict__)
+    fake_os.name = "nt"
+    monkeypatch.setattr(_mod, "os", fake_os)
+    monkeypatch.setattr(_mod, "_arena_commits_up_front", lambda: True, raising = False)
+
+
+def test_block_swap_packs_host_loaded_layers_per_block_when_the_arena_commits_up_front(monkeypatch):
+    import sys, os, copy
+    if not torch.cuda.is_available() or os.name == "nt" or not _mod._can_register():
+        __import__("pytest").skip("needs CUDA")
+    # Free RAM is half the host-loaded layers: one arena would refuse, per-block packing must not.
+    torch.manual_seed(0)
+    blocks = nn.ModuleList([_XBlock(256) for _ in range(8)])
+    ref = copy.deepcopy(blocks).cuda()
+    blocks[:2].cuda(); blocks[2:].cpu()
+    need = sum(p.numel() * p.element_size() for b in blocks[2:] for p in b.parameters())
+    _pretend_windows(monkeypatch)
+    monkeypatch.setattr(_mod, "_host_reserve", lambda total: 0)
+    monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(need // 2))
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK", "0")
+    x = torch.randn(4, 256, device = "cuda")
+    enc = torch.randn(4, 256, device = "cuda")
+    with torch.no_grad():
+        want = x
+        for b in ref:
+            want = b(want, enc)
+    owner = nn.Module()
+    owner.layers = blocks
+    sw = BlockSwap(blocks, 6, prefetch_depth = 1, device = "cuda", model = owner)
+    try:
+        assert sw._per_block_pack
+        assert owner._unsloth_block_swap_per_block is True
+        with torch.no_grad():
+            got = x
+            for b in blocks:
+                got = b(got, enc)
+        torch.cuda.synchronize()
+        assert torch.equal(got, want)
+    finally:
+        sw.remove()
+    assert "_unsloth_block_swap_per_block" not in owner.__dict__
+
+
+def test_block_swap_keeps_one_arena_when_it_fits_even_if_it_commits_up_front(monkeypatch):
+    import sys, os
+    if not torch.cuda.is_available() or os.name == "nt" or not _mod._can_register():
+        __import__("pytest").skip("needs CUDA")
+    blocks = nn.ModuleList([_XBlock(256) for _ in range(8)])
+    blocks[:2].cuda(); blocks[2:].cpu()
+    need = sum(p.numel() * p.element_size() for b in blocks[2:] for p in b.parameters())
+    _pretend_windows(monkeypatch)
+    monkeypatch.setattr(_mod, "_host_reserve", lambda total: 0)
+    monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(4 * need))
+    owner = nn.Module()
+    owner.layers = blocks
+    sw = BlockSwap(blocks, 6, device = "cuda", model = owner)
+    assert not getattr(sw, "_per_block_pack", False)
+    assert "_unsloth_block_swap_per_block" not in owner.__dict__
+    sw.remove()
+
+
+def test_block_swap_still_refuses_when_even_per_block_packing_does_not_fit(monkeypatch):
+    import sys, os, pytest
+    if not torch.cuda.is_available() or os.name == "nt" or not _mod._can_register():
+        __import__("pytest").skip("needs CUDA")
+    blocks = nn.ModuleList([_XBlock(256) for _ in range(8)])
+    blocks[:2].cuda(); blocks[2:].cpu()
+    one = sum(p.numel() * p.element_size() for p in blocks[2].parameters())
+    _pretend_windows(monkeypatch)
+    monkeypatch.setattr(_mod, "_host_reserve", lambda total: 0)
+    monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(one // 4))
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK", "0")
+    with pytest.raises(ValueError, match = "offload_layers asked for 6 layers"):
+        BlockSwap(blocks, 6, device = "cuda")
 
 
 def test_host_fit_splits_free_ram_between_local_ranks(monkeypatch):
@@ -1386,13 +1474,14 @@ def test_host_fit_counts_the_most_layers_that_fit(monkeypatch):
 def test_host_fit_uses_the_cgroup_capped_host_memory(monkeypatch):
     import pytest
     # memory_budget.host_memory_bytes caps psutil by an enforcing cgroup: a container on a big host reports its
-    # own 16 GiB limit and 8 GiB headroom. Reserve max(4 GiB, 15% of 16 GiB) = 4 GiB leaves 4 GiB for layers.
+    # own 16 GiB limit and 8 GiB headroom. Reserve max(4 GiB, 15% of 16 GiB) = 4 GiB plus the 2.5 GiB training
+    # headroom of a host under 24 GiB leaves 1.5 GiB for layers.
     monkeypatch.setattr(_mod, "_host_memory", lambda: (16 * _GiB, 8 * _GiB))
     monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
-    with pytest.raises(ValueError, match = "At most 8 layers"):
+    with pytest.raises(ValueError, match = "At most 3 layers"):
         _mod._check_host_fit([_GiB // 2] * 20)
-    assert _mod._pin_budget() == 4 * _GiB
-    _mod._check_host_fit([_GiB // 2] * 8)
+    assert _mod._pin_budget() == 3 * _GiB // 2
+    _mod._check_host_fit([_GiB // 2] * 3)
 
 
 def test_host_fit_is_skipped_without_psutil(monkeypatch):
@@ -1805,11 +1894,13 @@ def test_auto_depth_peak_with_a_layer_list_passed_directly():
     model = _HeadModel(256, 4, 1 << 12).cuda()
     layers = nn.ModuleList(list(model.model.layers))  # not from find_decoder_layers
     without = BlockSwap(layers, [0], prefetch_depth = "auto", device = "cuda")
-    assert len(without.handles) == 3
+    assert not model._forward_hooks
+    n = len(without.handles)
     without.remove()
     sw = BlockSwap(layers, [0], prefetch_depth = "auto", device = "cuda", model = model)
-    assert len(sw.handles) == 4
+    assert len(model._forward_hooks) == 1 and len(sw.handles) == n + 1
     sw.remove()
+    assert not model._forward_hooks
 
 
 def test_host_load_embedding_check_counts_the_other_tables_to_come(monkeypatch):
@@ -2015,7 +2106,8 @@ def test_pool_bytes_accepts_auto_like_the_constructor(monkeypatch):
 def test_host_reserve_is_at_most_a_quarter_of_a_small_host():
     assert _mod._host_reserve(2 * _GiB) == _GiB // 2
     assert _mod._host_reserve(32 * _GiB) == int(32 * _GiB * 0.15)
-    assert _mod._host_reserve(16 * _GiB) == 4 * _GiB
+    # Under 24 GiB: plus 2.5 GiB of training headroom.
+    assert _mod._host_reserve(16 * _GiB) == 4 * _GiB + 5 * _GiB // 2
 
 
 def test_host_load_skips_host_kept_tables_and_tables_inside_selected_layers():
@@ -2943,3 +3035,76 @@ def test_swapped_layer_on_another_card_gets_its_buffers_there():
     if torch.cuda.device_count() < 2:
         __import__("pytest").skip("needs 2 GPUs")
     _permuted_swap_forward("cuda:0", "cuda:1")
+
+
+# Qwen3-8B 4-bit, LoRA r16 (43,646,976 fp32 params under adamw_8bit: grad 4 + moments 2 bytes), 2048-token rows,
+# Unsloth checkpointing. Measured step peak (reserved, above the loaded model, third step) and the free memory the
+# trainer saw after the load. T4 = sm75 (no flash attention), L4 = sm89.
+_QWEN3_8B = dict(hidden_size = 4096, vocab_size = 151936, num_attention_heads = 32, head_dim = 128)
+_LORA_EXTRA = 43_646_976 * (4 + 2)
+
+
+def _qwen3_reserve_gib(batch, flash):
+    from types import SimpleNamespace
+    return estimate_training_reserve_bytes(SimpleNamespace(**_QWEN3_8B), 2048, batch_size = batch,
+                                           extra_bytes = _LORA_EXTRA, flash_attention = flash) / 2**30
+
+
+@pytest.mark.parametrize("batch, flash, measured_gib, usable_gib", [
+    (8, False, 3.33, 7.315),    # T4, offload off
+    (16, False, 6.36, 7.315),   # T4, offload off fits at 92.6% of the card: "auto" must swap nothing
+    (16, True, 8.30, 14.686),   # L4, offload off
+    (24, True, 12.77, 14.686),  # L4, offload off fits at 90%
+])
+def test_reserve_covers_measured_steps_and_fitting_runs_swap_nothing(batch, flash, measured_gib, usable_gib):
+    reserve = _qwen3_reserve_gib(batch, flash)
+    assert measured_gib <= reserve <= measured_gib * 1.25
+    # usable >= reserve is what makes offload_layers = "auto" keep every layer on the card.
+    assert reserve <= usable_gib
+
+
+def test_reserve_flags_l4_batch_32_that_does_not_fit():
+    # L4 batch 32: offload off ran out of memory; with 13 layers + the embedding swapped the third step still peaked
+    # past the card. The old estimate (14.92 GiB) sat under the 14.69 GiB free, so too little was swapped.
+    reserve = _qwen3_reserve_gib(32, True)
+    assert reserve > 14.686 + 2.0
+
+
+def test_reserve_reads_a_per_layer_head_dim():
+    # transformers >= 5.15 raises on a Gemma-4 text config's global head_dim (sliding 256, full 512); older ones
+    # return the sliding 256. Either way the flash workspace term must use the full-attention 512.
+    transformers = pytest.importorskip("transformers")
+    if not hasattr(transformers, "Gemma4TextConfig"):
+        pytest.skip("this transformers has no Gemma4TextConfig")
+    text = transformers.Gemma4TextConfig(hidden_size = 1536, num_attention_heads = 8, num_key_value_heads = 1,
+                                         head_dim = 256, global_head_dim = 512, num_hidden_layers = 4,
+                                         vocab_size = 1024)
+    kwargs = {"logit_rows": 0, "safety_bytes": 0, "fragmentation": 0}
+    flash = estimate_training_reserve_bytes(text, 128, flash_attention = True, **kwargs)
+    no_flash = estimate_training_reserve_bytes(text, 128, flash_attention = False, **kwargs)
+    assert flash - no_flash == 128 * 8 * 512 * _mod._FLASH_BACKWARD_BYTES_PER_QUERY_CHANNEL
+
+
+
+def test_host_reserve_keeps_training_headroom_only_on_small_hosts():
+    """A 12.7 GiB host (standard Colab) keeps 2.5 GiB more than max(min(4 GiB, total / 4), 15%) for what training
+    adds after the load; tiny containers and hosts of 24 GiB or more keep exactly the reserve they had."""
+    GiB = 1 << 30
+    old = lambda total: max(min(4 * GiB, total // 4), int(total * 0.15))
+    colab = int(12.67 * GiB)
+    assert _mod._host_reserve(colab) == old(colab) + int(2.5 * GiB)
+    assert _mod._host_reserve(16 * GiB) == old(16 * GiB) + int(2.5 * GiB)
+    for total in (2 * GiB, 4 * GiB, 7 * GiB, 24 * GiB, int(31.4 * GiB), 51 * GiB, 83 * GiB, 167 * GiB):
+        assert _mod._host_reserve(total) == old(total), total
+
+
+def test_host_fit_refusal_on_a_small_host_names_the_training_headroom_and_auto(monkeypatch):
+    import pytest
+    # 16 GiB host, 8 GiB available: 4 GiB reserve plus 2.5 GiB training headroom leave 1.5 GiB (3 layers).
+    monkeypatch.setattr(_mod, "_host_memory", lambda: (16 * _GiB, 8 * _GiB))
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
+    with pytest.raises(ValueError) as e:
+        _mod._check_host_fit([_GiB // 2] * 20)
+    text = str(e.value)
+    assert "At most 3 layers" in text and "for what training adds after the load" in text
+    assert 'offload_layers = "auto"' in text

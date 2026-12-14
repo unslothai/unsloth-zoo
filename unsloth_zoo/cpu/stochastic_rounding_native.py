@@ -606,6 +606,15 @@ def _build_windows(path):
         raise RuntimeError(f"build failed: {error}")
 
 
+def _cxx_standards():
+    """torch 2.12+ headers need C++20 (as its cpp_extension uses), so a C++17 attempt only costs failed compiles."""
+    try:
+        major, minor = (int(x) for x in torch.__version__.split(".")[:2])
+    except ValueError:
+        return ("-std=c++20", "-std=c++17")
+    return ("-std=c++20", "-std=c++17") if (major, minor) >= (2, 12) else ("-std=c++17", "-std=c++20")
+
+
 def _build(path):
     if os.name == "nt":
         return _build_windows(path)
@@ -627,7 +636,7 @@ def _build(path):
             fh.write(_SOURCE)
         out = os.path.join(tmp, "sr.so")
         error = None
-        for std in ("-std=c++17", "-std=c++20"):
+        for std in _cxx_standards():
             for arch in (_arch_flags(), []):
                 cmd = [compiler, std, *arch, *flags, src, "-o", out, *links]
                 try:
@@ -781,6 +790,15 @@ def native_adamw4bit_step(weight, grad, state, table, beta1, beta2, eps, wd_fact
     if not weight.is_contiguous() or weight.numel() % 128 or "m_codes" not in state:
         return False
     if (columns != 0) != ("v_col" in state):
+        return False
+    # The op walks the state at unit stride: a strided view would be misread and its neighbours overwritten.
+    names = ("m_codes", "m_scale", "v_codes", "v_scale") + (("v_col",) if columns else ())
+    if not all(
+        isinstance(state.get(name), torch.Tensor)
+        and state[name].device.type == "cpu"
+        and state[name].is_contiguous()
+        for name in names
+    ):
         return False
     op = _load()
     op = getattr(torch.ops.unsloth_cpu_sr, "adamw4bit_step", None) if op is not None else None

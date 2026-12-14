@@ -14,6 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+import contextlib
 import os
 import warnings
 from pathlib import Path
@@ -26,15 +27,43 @@ from unsloth_zoo import sparse_attention as sa
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.fixture
-def deterministic():
+@contextlib.contextmanager
+def _deterministic_mode():
+    # torch.use_deterministic_algorithms also sets torch._inductor.config.deterministic: restore it on its own, or an
+    # Inductor-only setting (TORCHINDUCTOR_DETERMINISTIC=1) is lost for the rest of the worker.
+    import torch._inductor.config as inductor_config
+
     previous = (torch.are_deterministic_algorithms_enabled(), torch.is_deterministic_algorithms_warn_only_enabled())
+    inductor = getattr(inductor_config, "deterministic", None)
 
     def enable(warn_only = False):
         torch.use_deterministic_algorithms(True, warn_only = warn_only)
 
-    yield enable
-    torch.use_deterministic_algorithms(previous[0], warn_only = previous[1])
+    try:
+        yield enable
+    finally:
+        torch.use_deterministic_algorithms(previous[0], warn_only = previous[1])
+        if inductor is not None:
+            inductor_config.deterministic = inductor
+
+
+@pytest.fixture
+def deterministic():
+    with _deterministic_mode() as enable:
+        yield enable
+
+
+def test_deterministic_fixture_restores_an_inductor_only_setting(monkeypatch):
+    import torch._inductor.config as inductor_config
+
+    if not hasattr(inductor_config, "deterministic"):
+        pytest.skip(reason = "this torch has no torch._inductor.config.deterministic")
+    monkeypatch.setattr(inductor_config, "deterministic", True)
+    before = torch.are_deterministic_algorithms_enabled()
+    with _deterministic_mode() as enable:
+        enable()
+    assert inductor_config.deterministic is True
+    assert torch.are_deterministic_algorithms_enabled() == before
 
 
 def test_imports_this_tree():

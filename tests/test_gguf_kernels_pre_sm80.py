@@ -194,6 +194,42 @@ def test_sm80_plus_routing_unchanged(spoof, cap):
         assert got == {"mm": 1, "gemv": 0, "rows": 0, "deq": 0}, (cap, got)
 
 
+@pytest.mark.parametrize("cap", [(7, 5), (8, 9)], ids = str)
+def test_grouped_decode_gemv_routing(spoof, monkeypatch, cap):
+    calls = spoof(cap)
+    grouped = {"n": 0}
+
+    def gemv(x2, packed, ggml_type, out, *a, **k):
+        grouped["n"] += 1
+        return out.zero_()
+
+    monkeypatch.setattr(gguf_ops, "_gemv_grouped_launch", gemv)
+    monkeypatch.delenv("UNSLOTH_GGUF_GROUPED_GEMV", raising = False)
+    pre_sm80 = cap < (8, 0)
+    # decode: 3 rows over 6 experts; default on below sm80 only
+    x, packed, shape, counts = _grouped_case(counts = (1, 0, 1, 0, 0, 1))
+    got = _route(calls, lambda: gguf_grouped_mm(x, packed, T.Q4_K, shape, counts))
+    assert grouped["n"] == int(pre_sm80) and got["deq"] == 0 and got["mm"] == int(not pre_sm80), (cap, got)
+    # backward and more than one row per two experts keep the old routes
+    grouped["n"] = 0
+    gy = torch.randn(x.shape[0], shape[1], dtype = torch.float16)
+    _route(calls, lambda: gguf_grouped_mm(gy, packed, T.Q4_K, shape, counts, transpose_b = False))
+    x4, packed4, shape4, counts4 = _grouped_case(counts = (2, 0, 1, 0, 0, 1))
+    _route(calls, lambda: gguf_grouped_mm(x4, packed4, T.Q4_K, shape4, counts4))
+    assert grouped["n"] == 0
+    monkeypatch.setenv("UNSLOTH_GGUF_GROUPED_GEMV", "1")
+    _route(calls, lambda: gguf_grouped_mm(x, packed, T.Q4_K, shape, counts))
+    assert grouped["n"] == 1
+    monkeypatch.setenv("UNSLOTH_GGUF_GROUPED_GEMV", "0")
+    got = _route(calls, lambda: gguf_grouped_mm(x, packed, T.Q4_K, shape, counts))
+    assert grouped["n"] == 1 and got["deq" if pre_sm80 else "mm"] == 1
+    # UNSLOTH_GGUF_PRE_SM80_FUSED=1 restores the tile kernel below sm80
+    monkeypatch.delenv("UNSLOTH_GGUF_GROUPED_GEMV")
+    monkeypatch.setenv("UNSLOTH_GGUF_PRE_SM80_FUSED", "1")
+    got = _route(calls, lambda: gguf_grouped_mm(x, packed, T.Q4_K, shape, counts))
+    assert grouped["n"] == 1 and got["mm"] == 1
+
+
 def _whole_stack(x, packed, shape, counts, transpose_b):
     E, N, K = shape
     w = dequantize_reference(packed, T.Q4_K, shape, x.dtype)

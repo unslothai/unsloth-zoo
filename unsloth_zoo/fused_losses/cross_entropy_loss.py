@@ -910,10 +910,24 @@ def _warn_module_head(reason):
     )
 
 
+def quantized_head_weight(lm_head):
+    if not isinstance(lm_head, torch.nn.Module):
+        return False
+    # torchao is imported by whoever quantized the head; never import it here.
+    base_cls = getattr(sys.modules.get("torchao.utils"), "TorchAOBaseTensor", None)
+    if base_cls is None:
+        return False
+    for module in lm_head.modules():
+        if isinstance(module._parameters.get("weight", None), base_cls):
+            return True
+    return False
+
+
 def lm_head_needs_module_forward(lm_head):
-    """True when only lm_head.forward() gives the right logits: a live PEFT adapter anywhere in the head."""
     # A packed head has no dense weight for the fused paths to read.
     if packed_lm_head(lm_head) is not None:
+        return True
+    if quantized_head_weight(lm_head):
         return True
     # Only a module can carry a PEFT tuner; a plain Linear, or a head object without submodules, has none.
     if lm_head is None or type(lm_head) is torch.nn.Linear or not isinstance(lm_head, torch.nn.Module):
@@ -1011,6 +1025,9 @@ def _module_head_chunkable(lm_head, base, hidden_states, n_targets, scaling):
         return False
     # Only PEFT LoRA is row-wise/deterministic; LoHa/LoKr draw per forward; FSDP1 hides params.
     if not type(lm_head).__module__.startswith("peft.tuners.lora"):
+        return False
+    # A quantized head's activation scale can read every row; a row subset would change it.
+    if quantized_head_weight(lm_head):
         return False
     if getattr(lm_head, "_is_fsdp_managed_module", False) or next(lm_head.parameters(), None) is None:
         return False
@@ -1186,6 +1203,29 @@ def _module_head_chunked_ce(lm_head, vocab_size, hidden_states, targets, n_items
 _LOGIT_TRANSFORM_KEYS = ("label_smoothing", "logit_scale_multiply", "logit_scale_divide", "logit_softcapping")
 
 
+def _packed_head_chunkable(lm_head, hidden_states, n_targets, scaling, kwargs):
+    if not _CHUNKED_MODULE_HEAD or torch.compiler.is_compiling():
+        return False
+    if packed_lm_head(lm_head) is None or hidden_states.shape[:-1].numel() != n_targets:
+        return False
+    if ("forward" in vars(lm_head) or lm_head._forward_hooks or lm_head._forward_pre_hooks
+            or lm_head._backward_hooks or lm_head._backward_pre_hooks):
+        return False
+    if getattr(lm_head, "_hf_hook", None) is not None or getattr(lm_head, "_is_fsdp_managed_module", False):
+        return False
+    if any(p.requires_grad or hasattr(p, "ds_id") or type(p).__name__ == "DTensor" for p in lm_head.parameters()):
+        return False
+    if _fp16_without_scaler(lm_head, hidden_states, scaling):
+        return False
+    # Chunks differentiate hidden rows only: a trainable or per-row bias needs the all-rows forward.
+    bias = kwargs.get("logits_bias", None)
+    if bias is not None:
+        V = int(lm_head.out_features)
+        if not torch.is_tensor(bias) or bias.requires_grad or tuple(bias.shape) not in ((V,), (1, V)):
+            return False
+    return not any(torch.is_tensor(v) for k, v in kwargs.items() if k != "logits_bias")
+
+
 def _module_head_ce_loss(lm_head, hidden_states, labels, mask, n_items, shift_labels, kwargs, scaling = None):
     """unsloth_fused_ce_loss on lm_head(hidden_states): the chunked path's targets (shift, mask on shifted or
     pre-aligned labels) and compute_fused_ce_loss's reduction (_logits_ce_loss), on the head's own logits."""
@@ -1211,9 +1251,10 @@ def _module_head_ce_loss(lm_head, hidden_states, labels, mask, n_items, shift_la
     targets = _chunked_logprob._ce_targets(labels.to(torch.long), mask, shift_labels, ignore_index,
                                            hidden_states.device)
     rows = hidden_states.shape[:-1]
-    if _module_head_chunkable(lm_head, base, hidden_states, targets.numel(), scaling):
+    if (_module_head_chunkable(lm_head, base, hidden_states, targets.numel(), scaling)
+            or _packed_head_chunkable(lm_head, hidden_states, targets.numel(), scaling, kwargs)):
         return _module_head_chunked_ce(lm_head, base.out_features, hidden_states, targets, n_items, scaling, kwargs)
-    if (type(base) is torch.nn.Linear and targets.numel() == rows.numel()
+    if (type(base) is torch.nn.Linear and targets.numel() == rows.numel() and not quantized_head_weight(lm_head)
             and all(_lora_variants_rowwise(m, _ROW_INDEPENDENT_LORA_VARIANTS) for m in lm_head.modules())):
         # Row-wise head over a plain Linear: zero ignored inputs so a half precision overflow in
         # lora_A cannot reach backward as 0*inf; same shape keeps per-row adapter_names/dropout.

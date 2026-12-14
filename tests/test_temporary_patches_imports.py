@@ -65,6 +65,7 @@ TEMPORARY_PATCHES_SUBMODULES = [
     "unsloth_zoo.temporary_patches.gpt_oss_fused_glue",
     "unsloth_zoo.temporary_patches.gpt_oss_grouped_qlora",
     "unsloth_zoo.temporary_patches.granitemoehybrid",
+    "unsloth_zoo.temporary_patches.grouped_mm_fallback_backward",
     "unsloth_zoo.temporary_patches.hub_kernel_export_check",
     "unsloth_zoo.temporary_patches.inductor_stride_guard",
     "unsloth_zoo.temporary_patches.inductor_nonowning_inplace",
@@ -118,6 +119,7 @@ TEMPORARY_PATCHES_SUBMODULES = [
     "unsloth_zoo.temporary_patches.step3p7_moe",
     "unsloth_zoo.temporary_patches.t5",
     "unsloth_zoo.temporary_patches.utils",
+    "unsloth_zoo.temporary_patches.vl_video_rope_index",
     "unsloth_zoo.temporary_patches.glm5_next_sparse_flex",
 ]
 

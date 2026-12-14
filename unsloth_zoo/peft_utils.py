@@ -39,6 +39,10 @@ MOE_ROUTER_MODULES = frozenset((
     "router",
 ))
 
+SHARED_EXPERT_GATE_MODULES = frozenset((
+    "shared_expert_gate",
+))
+
 
 # Qwen4Exp (Qwen3.8-Flash-Next): the QSA indexer picks key blocks with an integer top-k, so the LM loss sends its
 # index_qk_proj no gradient (ms-swift also leaves it out of all-linear). Its PLE key_proj / value_proj and the
@@ -136,6 +140,7 @@ SKIP_QUANTIZATION_MODULES = [
     "mlp.gate",                 # MoE Router
     "block_sparse_moe.gate",    # MoE Router
     "moe.gate",                 # MoE Router (Step-3.7 reads its weight directly)
+    "shared_expert_gate",
     'mamba',
     "audio_tower",              # Gemma3N audio encoder conformer
     "vision_tower",             # Gemma3 vision encoder (SigLIP)
@@ -459,7 +464,18 @@ def get_peft_regex(
             f"Unsloth: leaving {len(indexer_linears)} DeepSeek-V4.1 sparse indexer projection(s) out of the LoRA "
             f"targets, e.g. {indexer_linears[0]}: its top-k selection gets no gradient from the LM loss."
         )
-    excluded = placeholders + router_gates + indexers + indexer_linears
+    # Linear(H, 1) gate: a rank-r adapter would dwarf it, so only explicit target_modules trains it.
+    shared_expert_gates = [] if target_modules is not None else [
+        name for name in linear_modules
+        if name.rsplit(".", 1)[-1] in SHARED_EXPERT_GATE_MODULES
+        and re.fullmatch(regex_matcher, name, flags = re.DOTALL)
+    ]
+    if shared_expert_gates:
+        logger.info(
+            f"Unsloth: leaving {len(shared_expert_gates)} MoE shared expert gate(s) out of the LoRA targets, "
+            f"e.g. {shared_expert_gates[0]}. Add \"shared_expert_gate\" to target_modules to train them."
+        )
+    excluded = placeholders + router_gates + shared_expert_gates + indexers + indexer_linears
     if excluded:
         regex_matcher = (
             r"(?!(?:" + "|".join(re.escape(x) for x in excluded) + r")$)(?:" + regex_matcher + r")"

@@ -273,7 +273,7 @@ def test_load_lora_builds_path_requests_and_releases_live_snapshots(monkeypatch,
     assert pinned.lora_int_id == 1000
     assert vllm_utils.load_lora(model, saved).lora_int_id == second.lora_int_id + 2
     converted = []
-    monkeypatch.setattr(vllm_utils, "convert_mlx_dir_to_peft", lambda src, dst: converted.append(src) or os.makedirs(dst))
+    monkeypatch.setattr(vllm_utils, "convert_mlx_dir_to_peft", lambda src, dst, **kw: converted.append(src) or os.makedirs(dst))
     mlx_dir = tmp_path / "mlx"
     mlx_dir.mkdir()
     (mlx_dir / "adapters.safetensors").write_text("")

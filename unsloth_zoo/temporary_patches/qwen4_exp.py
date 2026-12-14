@@ -20,7 +20,9 @@ the per-query loop; ~102 GB PLE table streamed unless UNSLOTH_FROZEN_TABLE=gpu""
 
 __all__ = ["patch_qwen4_exp", "patch_qwen4_exp_frozen_table"]
 
+import inspect
 import os
+import sys
 import weakref
 
 import torch
@@ -573,7 +575,7 @@ def _is_transformers_indexer_forward(function):
         pass
     code = getattr(function, "__code__", None)
     filename = str(getattr(code, "co_filename", "")).replace("\\", "/")
-    return "/transformers/models/qwen4_exp/" in filename or "/transformers/models/qwen4_moe/" in filename
+    return any(f"/transformers/models/{family}/" in filename for family in ("qwen4_exp", "qwen4_moe", "qwen4"))
 
 
 def _reference_returns_float_mask(function):
@@ -721,8 +723,8 @@ def patch_qwen4_exp_frozen_table(modeling=None, prefix="Qwen4Exp"):
 
 
 def patch_qwen4_exp():
-    # qwen4_moe (Qwen4-35B-A3B) is a copy of qwen4_exp under Qwen4Moe* names, not a subclass.
-    for load, prefix in ((_qwen4_exp_modeling, "Qwen4Exp"), (_qwen4_moe_modeling, "Qwen4Moe")):
+    # qwen4_moe and dense qwen4 copy qwen4_exp's top-k QSA attention under their own names, not as subclasses.
+    for load, prefix in ((_qwen4_exp_modeling, "Qwen4Exp"), (_qwen4_moe_modeling, "Qwen4Moe"), (_qwen4_modeling, "Qwen4")):
         try:
             modeling = load()
         except Exception:
@@ -737,6 +739,11 @@ def _qwen4_exp_modeling():
 
 def _qwen4_moe_modeling():
     import transformers.models.qwen4_moe.modeling_qwen4_moe as modeling
+    return modeling
+
+
+def _qwen4_modeling():
+    import transformers.models.qwen4.modeling_qwen4 as modeling
     return modeling
 
 
@@ -1017,8 +1024,10 @@ def _qsa_topk_rows(batch, seq, heads, groups):
     return max(64, _TOPK_SCORE_BYTES // per_row)
 
 
+@torch.compiler.disable
+@torch.no_grad()
 def _qsa_topk_select_rows(q, k, attention_mask, budget, group_size, head_dim, rows, select_topk_indices):
-    """Stock `select_compression_indices` over query row blocks; packed sequence starts need the full-length cummax."""
+    """Full-length cummax for packed sequence starts; Dynamo-disabled: row-block tracing recompiles per new length."""
     import math
     attention_mask = torch.atleast_2d(attention_mask)
     seq = q.shape[1]
@@ -1031,12 +1040,13 @@ def _qsa_topk_select_rows(q, k, attention_mask, budget, group_size, head_dim, ro
     candidates = torch.arange(k.shape[1], device=q.device)
     offsets = torch.arange(group_size, device=q.device)
     group_budget = budget // group_size
-    key_t = k.transpose(-1, -2).float().unsqueeze(1)
+    # einsum, not matmul with k as [B, 1, D, G]: for B > 1 that broadcast copies the keys once per query row.
+    key = k.float()
     scale = math.sqrt(head_dim)
     out = []
     for start in range(0, seq, rows):
         stop = min(seq, start + rows)
-        scores = torch.matmul(q[:, start:stop].float(), key_t)
+        scores = torch.einsum("bqhd,bkd->bqhk", q[:, start:stop].float(), key)
         scores = scores.relu().sum(dim=-2) / scale
         invalid = (candidates < first_group[:, start:stop]) | (candidates >= complete_groups[:, start:stop])
         scores = scores.masked_fill(invalid, float("-inf"))
@@ -1055,11 +1065,56 @@ def _qsa_topk_select_rows(q, k, attention_mask, budget, group_size, head_dim, ro
     return torch.cat(out, dim=1)
 
 
+_TOPK_COMPILED_INDEXER = {}
+QWEN4_QSA_INDEXER_COMPILE_STATS = {"compiled": 0, "eager": 0}
+
+
+def _topk_compiled_indexer(module, reference):
+    """Stock indexer forward compiled with the options of the family's Unsloth compiled module, if one exists.
+
+    The compiler emits the patched forward uncompiled, so calls handed back to the stock forward ran eagerly.
+    UNSLOTH_QWEN4_QSA_COMPILED_INDEXER=0 or UNSLOTH_COMPILE_DISABLE disables."""
+    # An outer compile already traces the stock forward.
+    if torch.compiler.is_compiling():
+        return reference
+    # Named from the reference, not the instance: block compile can leave the stock class in place.
+    family = str(getattr(reference, "__module__", "")).split(".")
+    owner = f"unsloth_compiled_module_{family[-2]}" if len(family) >= 2 else ""
+    compiled_module = sys.modules.get(owner)
+    options = getattr(compiled_module, "torch_compile_options", None)
+    off = ("0", "false", "off", "no")
+    if (
+        not isinstance(options, dict)
+        or os.environ.get("UNSLOTH_QWEN4_QSA_COMPILED_INDEXER", "1").strip().lower() in off
+        or os.environ.get("UNSLOTH_COMPILE_DISABLE", "0") in ("1", "partial")
+    ):
+        QWEN4_QSA_INDEXER_COMPILE_STATS["eager"] += 1
+        return reference
+    key = (reference, compiled_module)
+    compiled = _TOPK_COMPILED_INDEXER.get(key)
+    if compiled is None:
+        # unsloth_compile_transformers(disable=True) still builds the module but rebinds no forward from it.
+        modeling = sys.modules.get(reference.__module__)
+        cache_file = getattr(compiled_module, "__file__", None)
+        installed = modeling is not None and cache_file is not None and any(
+            getattr(getattr(inspect.unwrap(vars(value)["forward"]), "__code__", None), "co_filename", None) == cache_file
+            for value in list(vars(modeling).values())
+            if isinstance(value, type) and callable(vars(value).get("forward"))
+        )
+        compiled = reference
+        if installed:
+            from .utils import torch_compile_with_fallback
+            compiled = torch_compile_with_fallback(fullgraph = False, dynamic = True, options = options)(reference)
+        _TOPK_COMPILED_INDEXER[key] = compiled
+    QWEN4_QSA_INDEXER_COMPILE_STATS["eager" if compiled is reference else "compiled"] += 1
+    return compiled
+
+
 def qwen4_topk_indexer_forward(self, hidden_states, position_embeddings, attention_mask, cache=None, **kwargs):
     # Compiler copies this source into its cache: use only `torch`, `self`, the arguments, the lazy imports.
     import sys
     from unsloth_zoo.temporary_patches.qwen4_exp import (
-        _topk_reference, _qsa_topk_rows, _qsa_topk_select_rows, QWEN4_QSA_TOPK_STATS,
+        _topk_reference, _qsa_topk_rows, _qsa_topk_select_rows, QWEN4_QSA_TOPK_STATS, _topk_compiled_indexer,
     )
     reference = _topk_reference(self, "indexer")
     batch_size, seq_length, _ = hidden_states.shape
@@ -1067,29 +1122,32 @@ def qwen4_topk_indexer_forward(self, hidden_states, position_embeddings, attenti
     rows = 0 if cache is not None else _qsa_topk_rows(batch_size, seq_length, self.index_n_heads, groups_total)
     modeling = sys.modules.get(reference.__module__)
     if rows == 0 or modeling is None or not hasattr(modeling, "prepare_compression_groups"):
+        reference = _topk_compiled_indexer(self, reference)
         return reference(self, hidden_states, position_embeddings, attention_mask, cache=cache, **kwargs)
     if not torch.compiler.is_compiling():
         QWEN4_QSA_TOPK_STATS["chunked"] += 1
-    rope = modeling.apply_rotary_pos_emb
-    hidden_shape = (batch_size, seq_length, -1, self.index_head_dim)
-    group_size = self.compress_ratio
-    cos, sin = position_embeddings
-    qk = self.index_qk_proj(hidden_states)
-    q, k = torch.split(
-        qk, [self.index_n_heads * self.index_head_dim, self.index_kv_heads * self.index_head_dim], dim=-1
-    )
-    q = self.q_layernorm(q.reshape(*hidden_shape))
-    q = rope(q, cos=cos, sin=sin, unsqueeze_dim=2)
-    k = k.reshape(*hidden_shape).squeeze(2)
-    rope_dim = cos.shape[-1]
-    states = torch.cat((k, cos.expand(batch_size, -1, -1), sin.expand(batch_size, -1, -1)), dim=-1)
-    groups, _tail = modeling.prepare_compression_groups(states, attention_mask, group_size=group_size, tail=None)
-    keys, cos_groups, sin_groups = groups.split([self.index_head_dim, rope_dim, rope_dim], dim=-1)
-    k = self.k_layernorm(keys.float().mean(dim=2).to(k.dtype))
-    k = rope(k.unsqueeze(2), cos=cos_groups[:, :, 0], sin=sin_groups[:, :, 0], unsqueeze_dim=2).squeeze(2)
-    return _qsa_topk_select_rows(
-        q, k, attention_mask, self.token_budget, group_size, self.index_head_dim, rows, modeling.select_topk_indices
-    )
+    # Integer indices only: the indexer gets no gradient, so build no autograd graph or saved tensors.
+    with torch.no_grad():
+        rope = modeling.apply_rotary_pos_emb
+        hidden_shape = (batch_size, seq_length, -1, self.index_head_dim)
+        group_size = self.compress_ratio
+        cos, sin = position_embeddings
+        qk = self.index_qk_proj(hidden_states)
+        q, k = torch.split(
+            qk, [self.index_n_heads * self.index_head_dim, self.index_kv_heads * self.index_head_dim], dim=-1
+        )
+        q = self.q_layernorm(q.reshape(*hidden_shape))
+        q = rope(q, cos=cos, sin=sin, unsqueeze_dim=2)
+        k = k.reshape(*hidden_shape).squeeze(2)
+        rope_dim = cos.shape[-1]
+        states = torch.cat((k, cos.expand(batch_size, -1, -1), sin.expand(batch_size, -1, -1)), dim=-1)
+        groups, _tail = modeling.prepare_compression_groups(states, attention_mask, group_size=group_size, tail=None)
+        keys, cos_groups, sin_groups = groups.split([self.index_head_dim, rope_dim, rope_dim], dim=-1)
+        k = self.k_layernorm(keys.float().mean(dim=2).to(k.dtype))
+        k = rope(k.unsqueeze(2), cos=cos_groups[:, :, 0], sin=sin_groups[:, :, 0], unsqueeze_dim=2).squeeze(2)
+        return _qsa_topk_select_rows(
+            q, k, attention_mask, self.token_budget, group_size, self.index_head_dim, rows, modeling.select_topk_indices
+        )
 
 
 @torch.compiler.disable
@@ -1099,8 +1157,142 @@ def _qsa_topk_sparse_attend(query, key, value, topk_indices, scaling, backend=No
     return sparse_gqa_attn(query, key, value, topk_indices, scaling, backend=backend)
 
 
-def _qsa_topk_sparse_ok(module, hidden_states, input_shape, kwargs):
-    """"auto" where sparse_gqa_attn has a kernel, else None (stock): the torch fallback is slower than dense SDPA."""
+def _free_device_bytes(device):
+    """Bytes this process can still allocate on `device` (free on the card plus cached blocks, capped by
+    torch.cuda.set_per_process_memory_fraction), or None."""
+    try:
+        free, total = torch.cuda.mem_get_info(device)
+        allocated = int(torch.cuda.memory_allocated(device))
+        usable = int(free) + int(torch.cuda.memory_reserved(device)) - allocated
+    except Exception:
+        return None
+    try:
+        fraction = torch.cuda.get_per_process_memory_fraction(device)
+    except Exception:  # torch < 2.6 has no getter
+        fraction = 1.0
+    if fraction < 1.0:
+        usable = min(usable, int(total * fraction) - allocated)
+    return max(0, usable)
+
+
+_QSA_DENSE_DECISIONS = "_unsloth_qsa_dense_exceeds"
+
+
+def _in_backward():
+    task_id = getattr(torch._C, "_current_graph_task_id", None)
+    return task_id is not None and task_id() != -1
+
+
+def _in_strict_recompute():
+    """Non-reentrant checkpoint recompute: torch checks its saved tensors against the forward's."""
+    try:
+        hooks = torch._C._autograd._top_saved_tensors_default_hooks(False)
+    except Exception:
+        return True
+    return hooks is not None and "_recomputation_hook" in getattr(hooks[0], "__qualname__", "")
+
+
+_STRICT_RECOMPUTE_DETECTED = False
+
+
+def _detect_strict_recompute():
+    """Run at patch time: whether _in_strict_recompute recognises this torch's non-reentrant recompute.
+    Never from a forward: its own checkpoint would save into an enclosing checkpoint's hooks. Undetected = always
+    replay."""
+    global _STRICT_RECOMPUTE_DETECTED
+    # torch's own: Unsloth's reentrant shims ignore use_reentrant=False, reading as undetected on later passes.
+    from unsloth_zoo.gradient_checkpointing import _torch_checkpoint
+    checkpoint = _torch_checkpoint()
+    seen = []
+
+    def probe(x):
+        if _in_backward():
+            seen.append(_in_strict_recompute())
+        return (x * 2).sin()
+
+    try:
+        if torch._C._autograd._top_saved_tensors_default_hooks(False) is not None:
+            return _STRICT_RECOMPUTE_DETECTED
+        with torch.inference_mode(False), torch.enable_grad():
+            x = torch.ones(1, requires_grad=True, device="cpu")
+            checkpoint(probe, x, use_reentrant=False).sum().backward()
+        _STRICT_RECOMPUTE_DETECTED = seen == [True]
+    except Exception:
+        _STRICT_RECOMPUTE_DETECTED = False
+    return _STRICT_RECOMPUTE_DETECTED
+
+
+def _checkpoint_frame_decision(module, device, need):
+    """Inside torch's non-reentrant checkpoint: the forward stores its answers on that checkpoint's own frame, in
+    call order per module, and the recompute replays them. Layers share one rotary tensor, so an anchor key alone
+    lets a later layer's forward overwrite an earlier layer's answer before its backward. None outside one."""
+    try:
+        from unsloth_zoo.gradient_checkpointing import _torch_checkpoint_frame
+        found = _torch_checkpoint_frame()
+        if found is None:
+            return None
+        frame, gid = found
+        entries = frame.__dict__.setdefault("_unsloth_qsa_dense", {}).setdefault(id(module), [])
+    except Exception:
+        return None
+    if gid is None:
+        free = _free_device_bytes(device)
+        exceeds = free is not None and need > free
+        entries.append(exceeds)
+        return exceeds
+    cursor = frame.__dict__.get("_unsloth_qsa_cursor")
+    if cursor is None or cursor[0] is not gid:
+        cursor = frame._unsloth_qsa_cursor = (gid, {})
+    i = cursor[1].get(id(module), 0)
+    cursor[1][id(module)] = i + 1
+    return entries[i] if i < len(entries) else None
+
+
+@torch.compiler.disable
+def _dense_exceeds_free_bytes(module, device, batch, seq, need, anchor=None):
+    """Asks the card in forward. A non-reentrant checkpoint recompute reuses that forward's answer: switching
+    dense <-> sparse there saves different tensors and breaks the backward. A reentrant recompute (torch's
+    use_reentrant=True, Unsloth's checkpointers) rebuilds the graph, so a dense answer may still fall back to
+    sparse. `anchor` (the rotary cos, kept alive by the checkpoint until backward) tells apart same-shape
+    forwards awaiting one backward.
+    Disabled for Dynamo: traced inside the try block it skips the whole attention frame."""
+    replayed = _checkpoint_frame_decision(module, device, need)
+    if replayed is not None:
+        return replayed
+    try:
+        decisions = module.__dict__.setdefault(_QSA_DENSE_DECISIONS, {})
+    except AttributeError:
+        decisions = {}
+    key = (str(device), batch, seq, anchor.data_ptr() if isinstance(anchor, torch.Tensor) else None)
+    if _in_backward():
+        if key in decisions and (decisions[key] or not _STRICT_RECOMPUTE_DETECTED or _in_strict_recompute()):
+            return decisions[key]
+        free = _free_device_bytes(device)
+        return free is not None and need > free
+    free = _free_device_bytes(device)
+    exceeds = free is not None and need > free
+    decisions.pop(key, None)
+    while len(decisions) >= 64:
+        decisions.pop(next(iter(decisions)))
+    decisions[key] = exceeds
+    return exceeds
+
+
+def _dense_scores_exceed_card(hidden_states, batch, heads, seq, module=None, anchor=None):
+    """Dense QSA attention without a fused kernel for this head dim (T4 / sm75: SDPA's math path) holds
+    [batch, heads, seq, seq] fp32 scores (16 GiB at 16K tokens on Qwen4-35B-A3B). Measured T4 peak, torch 2.14:
+    3x the scores (masked scores, _safe_softmax output and mask), 3.5x under grad. True when that cannot fit the
+    card: the chunked torch sparse path is then the only one that runs (slower, O(seq * budget) memory)."""
+    if not hidden_states.is_cuda:
+        return False
+    scores = batch * heads * seq * seq * 4
+    need = scores * 7 // 2 if torch.is_grad_enabled() else scores * 3
+    return _dense_exceeds_free_bytes(module, hidden_states.device, batch, seq, need, anchor)
+
+
+def _qsa_topk_sparse_ok(module, hidden_states, input_shape, kwargs, position_embeddings=None):
+    """"auto" where sparse_gqa_attn has a kernel. Without one: stock dense SDPA (faster than the torch fallback),
+    unless its scores cannot fit the card, then "torch"."""
     if (not _qsa_topk_sparse_enabled() or kwargs.get("output_attentions")
             or getattr(module.config, "output_attentions", False)):
         return None
@@ -1114,23 +1306,258 @@ def _qsa_topk_sparse_ok(module, hidden_states, input_shape, kwargs):
     config = module.config
     query = point.expand(batch, config.num_attention_heads, seq, module.head_dim)
     key = point.expand(batch, config.num_key_value_heads, seq, module.head_dim)
-    return "auto" if sparse_gqa_fast_path(query, key, key) else None
+    if sparse_gqa_fast_path(query, key, key):
+        return "auto"
+    anchor = position_embeddings[0] if isinstance(position_embeddings, (tuple, list)) else None
+    if _dense_scores_exceed_card(hidden_states, batch, config.num_attention_heads, seq, module, anchor):
+        return "torch"
+    return None
+
+
+# Exact only while each document fits the indexer budget (top-k then keeps every visible group).
+QWEN4_QSA_DOC_FLEX_STATS = {"flex": 0, "masks": 0, "over_budget": 0, "fallback": 0}
+_DOC_FLEX_BLOCK = 128
+_DOC_FLEX_ATTR = "_unsloth_qsa_doc_flex"
+_DOC_FLEX_FAILED = {}
+
+
+def _qsa_doc_flex_mode():
+    value = os.environ.get("UNSLOTH_QWEN4_QSA_DOC_FLEX", "1").strip().lower()
+    return "0" if value in ("0", "false", "off", "no") else ("force" if value == "force" else "1")
+
+
+def _qsa_doc_flex_device_ok(query_like, mode):
+    if mode == "force":
+        return True
+    from unsloth_zoo.sparse_attention import _flex_eligible
+    key = (query_like.device.type, query_like.device.index, query_like.dtype, query_like.shape[-1])
+    return key not in _DOC_FLEX_FAILED and _flex_eligible(query_like)
+
+
+def _qsa_document_ids(counts, seq, ratio, budget):
+    if not isinstance(counts, torch.Tensor) or counts.dim() not in (1, 2) or counts.is_floating_point():
+        return None
+    counts = torch.atleast_2d(counts)
+    if counts.shape[-1] < seq + 1:
+        return None
+    counts = counts[:, -(seq + 1):].long()
+    increments = counts.diff(dim = 1)
+    valid = increments > 0
+    query_counts = counts[:, 1:].masked_fill(~valid, 0)
+    jumps = increments > 1
+    sequence_starts = torch.where(jumps, query_counts - 1, 0).cummax(dim = 1)[0]
+    visible_groups = query_counts // ratio - sequence_starts // ratio
+    unaligned = (sequence_starts % ratio != 0) & valid
+    over = (visible_groups.masked_fill(~valid, 0).amax() > budget // ratio) | unaligned.any() | (increments < 0).any()
+    if bool(over):
+        return None
+    documents = jumps.int().cumsum(dim = 1, dtype = torch.int32)
+    return torch.where(valid, documents, -1)
+
+
+def _qsa_document_block_mask(documents):
+    from torch.nn.attention.flex_attention import BlockMask
+    from unsloth_zoo.sparse_attention import _pack
+
+    block = _DOC_FLEX_BLOCK
+    b, s = documents.shape
+    n = -(-s // block)
+    ids = torch.nn.functional.pad(documents, (0, n * block - s), value = -1)
+    tiles = ids.view(b, n, block)
+    valid = tiles >= 0
+    big = torch.iinfo(torch.int32).max
+    low = torch.where(valid, tiles, big).amin(dim = -1)
+    high = torch.where(valid, tiles, -1).amax(dim = -1)
+    some = valid.any(dim = -1)
+    whole = valid.all(dim = -1) & (low == high)
+    q_low, q_high, k_low, k_high = low[:, :, None], high[:, :, None], low[:, None, :], high[:, None, :]
+    rows = torch.arange(n, device = documents.device)
+    lower = rows[None, :, None] >= rows[None, None, :]
+    any_visible = lower & some[:, :, None] & some[:, None, :] & (q_low <= k_high) & (k_low <= q_high)
+    full = (rows[None, :, None] > rows[None, None, :]) & whole[:, :, None] & whole[:, None, :] & (q_low == k_low)
+    partial_count, partial_index = _pack(any_visible & ~full, n)
+    full_count, full_index = _pack(full & any_visible, n)
+
+    # Fast mask needs hole-free documents (checked below) and non-decreasing ids (running max = previous document).
+    positions = torch.arange(n * block, device = documents.device).expand(b, -1)
+    previous = torch.cat([ids.new_full((b, 1), -2), ids.cummax(dim = 1)[0][:, :-1]], dim = 1)
+    starts = torch.where((ids != previous) & (ids >= 0), positions, 0).cummax(dim = 1)[0]
+    seen = (ids >= 0).int().cumsum(dim = 1)
+    before = torch.where(starts > 0, seen.gather(1, (starts - 1).clamp_min(0)), 0)
+    if bool(((seen - before == positions - starts + 1) | (ids < 0)).all()):
+        starts = torch.where(ids >= 0, starts, positions + 1)
+
+        def mask_mod(b_idx, h_idx, q_idx, kv_idx):
+            return (kv_idx >= starts[b_idx, q_idx]) & (q_idx >= kv_idx)
+    else:
+        def mask_mod(b_idx, h_idx, q_idx, kv_idx):
+            doc = ids[b_idx, kv_idx]
+            return (ids[b_idx, q_idx] == doc) & (q_idx >= kv_idx) & (doc >= 0)
+
+    return BlockMask.from_kv_blocks(
+        partial_count, partial_index, full_count, full_index,
+        BLOCK_SIZE = block, mask_mod = mask_mod, seq_lengths = (s, s),
+    )
+
+
+def _mark_block_mask_dynamic(block_mask):
+    # Block counts and the mask_mod's per-token tables change with the batch length: unmarked, the compiled flex
+    # recompiled again the first time the number of 128-token blocks changed.
+    for name in ("kv_num_blocks", "full_kv_num_blocks", "q_num_blocks", "full_q_num_blocks"):
+        tensor = getattr(block_mask, name, None)
+        if isinstance(tensor, torch.Tensor) and tensor.dim() >= 1:
+            torch._dynamo.maybe_mark_dynamic(tensor, tensor.dim() - 1)
+    for name in ("kv_indices", "full_kv_indices", "q_indices", "full_q_indices"):
+        tensor = getattr(block_mask, name, None)
+        if isinstance(tensor, torch.Tensor) and tensor.dim() >= 2:
+            torch._dynamo.maybe_mark_dynamic(tensor, tensor.dim() - 2)
+            torch._dynamo.maybe_mark_dynamic(tensor, tensor.dim() - 1)
+    for cell in getattr(getattr(block_mask, "mask_mod", None), "__closure__", None) or ():
+        try:
+            tensor = cell.cell_contents
+        except ValueError:
+            continue
+        if isinstance(tensor, torch.Tensor) and tensor.dim() == 2:
+            torch._dynamo.maybe_mark_dynamic(tensor, 1)
+    return block_mask
+
+
+def _qsa_doc_flex_entry(counts, seq, ratio, budget):
+    key = (seq, ratio, budget, counts.device, None if counts.is_inference() else counts._version)
+    cached = getattr(counts, _DOC_FLEX_ATTR, None)
+    if cached is not None and key[-1] is not None and cached[0] == key:
+        return cached[1]
+    documents = _qsa_document_ids(counts, seq, ratio, budget)
+    entry = None
+    if documents is None:
+        QWEN4_QSA_DOC_FLEX_STATS["over_budget"] += 1
+    else:
+        entry = (documents, _mark_block_mask_dynamic(_qsa_document_block_mask(documents)))
+        QWEN4_QSA_DOC_FLEX_STATS["masks"] += 1
+    if key[-1] is not None:
+        try:
+            setattr(counts, _DOC_FLEX_ATTR, (key, entry))
+        except Exception:
+            pass
+    return entry
+
+
+@torch.compiler.disable
+def _qsa_doc_flex_ok(module, hidden_states, attention_mask, kwargs):
+    mode = _qsa_doc_flex_mode()
+    if mode == "0" or kwargs.get("output_attentions") or getattr(module.config, "output_attentions", False):
+        return False
+    if kwargs.get("unsloth_qsa_dense_causal") is True:
+        return False   # plain causal rows: SDPA's fused is_causal kernels are faster
+    if getattr(module.config, "_attn_implementation", "sdpa") not in ("sdpa", "eager"):
+        return False
+    indexer = getattr(module, "indexer", None)
+    if not isinstance(indexer, torch.nn.Module) or (module.training and module.attention_dropout):
+        return False
+    ratio, budget = getattr(indexer, "compress_ratio", None), getattr(indexer, "token_budget", None)
+    if type(ratio) is not int or type(budget) is not int or ratio <= 0 or not isinstance(attention_mask, torch.Tensor):
+        return False
+    batch, seq = hidden_states.shape[:2]
+    if attention_mask.dim() == 2 and attention_mask.shape[0] != batch or attention_mask.dim() == 1 and batch != 1:
+        return False
+    query_like = hidden_states.new_empty((1, 1, 1, module.head_dim))
+    if not _qsa_doc_flex_device_ok(query_like, mode):
+        return False
+    return _qsa_doc_flex_entry(attention_mask, seq, ratio, budget) is not None
+
+
+def _doc_flex_function(query, mode):
+    if query.device.type == "cpu" and mode == "force":
+        from torch.nn.attention.flex_attention import flex_attention
+        return flex_attention, None
+    from unsloth_zoo.sparse_attention import _compiled_flex, _flex_kernel_options
+    return _compiled_flex(), _flex_kernel_options(query)
+
+
+def _doc_dense_attention(query, key, value, documents, scaling):
+    s = query.shape[2]
+    positions = torch.arange(s, device = query.device)
+    visible = (documents[:, :, None] == documents[:, None, :]) & (documents[:, None, :] >= 0)
+    visible = (visible & (positions[:, None] >= positions[None, :]))[:, None]
+    groups = query.shape[1] // key.shape[1]
+    key, value = key.repeat_interleave(groups, dim = 1), value.repeat_interleave(groups, dim = 1)
+    out = torch.nn.functional.scaled_dot_product_attention(query, key, value, attn_mask = visible, scale = scaling)
+    return out.masked_fill(~visible.any(dim = -1, keepdim = True), 0)
+
+
+@torch.compiler.disable
+def _qsa_doc_flex_attend(module, query, key, value, attention_mask, scaling, carry = ()):
+    # `carry`: the caller's tensors live across this graph break. Its resume restarts from them, and an output of
+    # a graph without AOTAutograd's dynamic-dim propagation (older torch) would compile its token length static.
+    for tensor in carry:
+        torch._dynamo.maybe_mark_dynamic(tensor, 1)
+    seq = query.shape[2]
+    documents, block_mask = _qsa_doc_flex_entry(
+        attention_mask, seq, module.indexer.compress_ratio, module.indexer.token_budget)
+    mode = _qsa_doc_flex_mode()
+    if query.device.type == "cpu" and torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value)):
+        # CPU flex has no backward: CPU training falls back to dense SDPA.
+        return _doc_dense_attention(query, key, value, documents, scaling).transpose(1, 2)
+    flex, options = _doc_flex_function(query, mode)
+    extra = {} if options is None else {"kernel_options": options}
+    try:
+        out = flex(query, key, value, block_mask = block_mask, scale = float(scaling),
+                   enable_gqa = key.shape[1] != query.shape[1], **extra)
+        QWEN4_QSA_DOC_FLEX_STATS["flex"] += 1
+    except Exception as error:
+        if mode == "force" or isinstance(error, torch.OutOfMemoryError) or (
+                query.is_cuda and torch.cuda.is_current_stream_capturing()):
+            raise
+        _DOC_FLEX_FAILED[(query.device.type, query.device.index, query.dtype, query.shape[-1])] = repr(error)[:500]
+        QWEN4_QSA_DOC_FLEX_STATS["fallback"] += 1
+        logger.warning(f"Unsloth: Qwen4 document flex attention failed, using SDPA: {error}")
+        out = _doc_dense_attention(query, key, value, documents, scaling)
+    out = out.transpose(1, 2)
+    # Eager output: the caller's graph-break resume would otherwise compile its token length static.
+    torch._dynamo.maybe_mark_dynamic(out, 1)
+    return out
 
 
 def qwen4_topk_attention_forward(self, hidden_states, position_embeddings, attention_mask=None, cache=None, **kwargs):
     # Compiler copies this source into its cache: use only `torch`, `self`, the arguments, the lazy imports.
     from unsloth_zoo.temporary_patches.qwen4_exp import (
         _topk_reference, _qsa_topk_sparse_ok, _qsa_topk_sparse_attend, QWEN4_QSA_TOPK_STATS,
+        _qsa_doc_flex_ok, _qsa_doc_flex_attend,
     )
     import sys
     reference = _topk_reference(self, "attention")
     if cache is None:
         cache = kwargs.pop("past_key_values", None)
+    # Dense-causal rows skip this check: calling it graph-breaks once per layer.
+    use_doc_flex = (cache is None and kwargs.get("unsloth_qsa_dense_causal") is not True
+                    and _qsa_doc_flex_ok(self, hidden_states, attention_mask, kwargs))
+    # Read sizes after the break: ints carried into a graph-break resume compile static, so the second
+    # batch length recompiled every layer's resume.
     input_shape = hidden_states.shape[:-1]
+    if use_doc_flex:
+        hidden_shape = (*input_shape, -1, self.head_dim)
+        query_states, gate = torch.chunk(self.q_proj(hidden_states).view(*input_shape, -1, self.head_dim * 2), 2, dim=-1)
+        gate = gate.reshape(*input_shape, -1)
+        query_states = self.q_norm(query_states.view(hidden_shape)).transpose(1, 2)
+        key_states = self.k_norm(self.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
+        value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        cos, sin = position_embeddings
+        rope = sys.modules[reference.__module__].apply_rotary_pos_emb
+        query_states, key_states = rope(query_states, key_states, cos, sin)
+        if query_states.dtype != value_states.dtype:
+            query_states = query_states.to(value_states.dtype)
+            key_states = key_states.to(value_states.dtype)
+        # Only `self`, `gate` and a dtype cross the attend's graph break (carried tensors get their token dim marked).
+        out_dtype = value_states.dtype
+        attn_output = _qsa_doc_flex_attend(self, query_states, key_states, value_states, attention_mask, self.scaling,
+                                           (gate,))
+        attn_output = attn_output.reshape(*gate.shape[:-1], -1).contiguous()
+        attn_output = (attn_output * torch.sigmoid(gate)).to(out_dtype)
+        return self.o_proj(attn_output), None
     if (
         cache is not None
         or input_shape[-1] <= self.indexer.token_budget + self.indexer.compress_ratio
-        or (backend := _qsa_topk_sparse_ok(self, hidden_states, input_shape, kwargs)) is None
+        or (backend := _qsa_topk_sparse_ok(self, hidden_states, input_shape, kwargs, position_embeddings)) is None
     ):
         if not torch.compiler.is_compiling():
             QWEN4_QSA_TOPK_STATS["reference"] += 1
@@ -1167,14 +1594,20 @@ def _topk_forward_matches(function, markers):
         source = inspect.getsource(inspect.unwrap(function))
     except (OSError, TypeError, ValueError):
         return False
-    return all(m in source for m in markers)
+    # A tuple marker matches when any one of its spellings is present.
+    return all(any(x in source for x in m) if isinstance(m, tuple) else m in source for m in markers)
 
 
 _TOPK_INDEXER_MARKERS = (
-    "prepare_compression_groups(states, attention_mask, group_size=group_size, tail=tail)",
-    "scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))",
+    # 5.27 appends `, **kwargs` to both calls; the helpers do not read it.
+    "prepare_compression_groups(states, attention_mask, group_size=group_size, tail=tail",
+    # transformers after 5.27.1 writes the same product as an einsum.
+    (
+        "scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))",
+        'scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())',
+    ),
     "scores = scores.relu().sum(dim=-2) / math.sqrt(self.index_head_dim)",
-    "return select_compression_indices(scores, attention_mask, self.token_budget, group_size=group_size)",
+    "return select_compression_indices(scores, attention_mask, self.token_budget, group_size=group_size",
 )
 _TOPK_ATTENTION_MARKERS = (
     "self.indexer(", "torch.chunk(", "self.head_dim * 2", "self.q_norm(", "self.k_norm(",
@@ -1190,6 +1623,7 @@ def _patch_qwen4_topk_qsa(modeling, prefix):
     if not _topk_forward_matches(select, ("counts.diff(dim=1)", "cummax(dim=1)", "select_topk_indices(scores, group_budget)",
                                           "torch.searchsorted(attention_mask, indices.flatten(1), right=True, out_int32=True)")):
         return
+    _detect_strict_recompute()
     for suffix, name, wanted, markers in (
         ("indexer", f"{prefix}TextQSAIndexer", qwen4_topk_indexer_forward, _TOPK_INDEXER_MARKERS),
         ("attention", f"{prefix}TextAttention", qwen4_topk_attention_forward, _TOPK_ATTENTION_MARKERS),

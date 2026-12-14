@@ -23,7 +23,6 @@ The model below stands in for an expert parallel MoE: one collective per forward
 
 import json
 import os
-import socket
 import subprocess
 import sys
 import textwrap
@@ -128,9 +127,9 @@ _WORKER = textwrap.dedent(
 
 
 def _free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    from _rendezvous_port import free_port
+
+    return free_port()
 
 
 def test_expert_parallel_ranks_agree_on_the_forward_count(tmp_path):
