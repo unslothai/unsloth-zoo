@@ -20,7 +20,9 @@ vLLM stores a per-channel FP8 weight transposed, [in_features, out_features], wi
 An o_proj whose out_features (hidden_size) exceed its in_features (heads * head_dim), as in Gemma 3 1B / 4B / 27B,
 must come back as [out_features, in_features] with its full bias.
 """
-import sys, os, types
+import os
+import sys
+import types
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import pytest
@@ -136,3 +138,32 @@ def test_fp8_per_row_square_and_narrow_projections_unchanged(monkeypatch):
     # heads * head_dim = 32 = hidden_size (square o_proj) and 64 > hidden_size (o_proj [32, 64]).
     _check(monkeypatch, head_dim = 8)
     _check(monkeypatch, head_dim = 16)
+
+
+def _convert(monkeypatch, strategy):
+    from unsloth_zoo import vllm_utils
+    monkeypatch.setattr(vllm_utils, "get_target_device", lambda *a, **k: torch.device("cpu"))
+    hf, config = _tiny(monkeypatch, head_dim = 4)
+    llm, _ = _vllm_llama_fp8(hf)
+    _, quant_state_dict = vllm_utils._get_vllm_state_dict(llm, return_state_dict = True, config = config)
+    config.quantization_config = {
+        "quant_method": "compressed-tensors",
+        "config_groups": {"group_0": {"weights": {"strategy": strategy, "num_bits": 8, "type": "float"}}},
+    }
+    return vllm_utils.convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float32)
+
+
+def test_compressed_tensors_per_channel_fp8_builds_row_layers(monkeypatch):
+    # A per-channel checkpoint's [N, 1] scale is per row, not a 128 x 128 block grid.
+    pytest.importorskip("transformers.integrations.fbgemm_fp8")
+    model = _convert(monkeypatch, "channel")
+    for name in ("self_attn.q_proj", "self_attn.o_proj", "mlp.down_proj"):
+        layer = model.get_submodule(f"model.layers.0.{name}")
+        assert type(layer).__name__ == "FbgemmFp8Linear", (name, type(layer).__name__)
+        assert tuple(layer.weight_scale.shape) == (layer.weight.shape[0], 1), name
+
+
+def test_compressed_tensors_other_strategy_keeps_block_layers(monkeypatch):
+    pytest.importorskip("transformers.integrations.finegrained_fp8")
+    model = _convert(monkeypatch, "tensor")
+    assert type(model.get_submodule("model.layers.0.self_attn.o_proj")).__name__ == "FP8Linear"
