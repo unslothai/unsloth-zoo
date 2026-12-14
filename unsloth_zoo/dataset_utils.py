@@ -930,7 +930,7 @@ _FORGED_PROBE_TOOL_CHATS = (
      {"role": "assistant", "content": "Sure thing"}],
 )
 
-def _forged_marker_rule(processor, tokenizer, special_ids, added_tokens, candidates, stop_ids, header_ids = ()):
+def _forged_marker_rule(processor, tokenizer, special_ids, added_tokens, candidates, stop_ids, header_ids = (), role_stops = ()):
     """Returns (openers, anchor ids, filler id). Only special tokens anchor a turn; Qwen3's "</think>" is plain.
     A marker's own header tokens (Llama's "<|end_header_id|>", Phi-4's "<|assistant|>") start message text,
     so they anchor nothing; a plain added token the template itself puts before a turn does."""
@@ -939,7 +939,8 @@ def _forged_marker_rule(processor, tokenizer, special_ids, added_tokens, candida
         # Media delimiters ("<|vision_end|>", "<end_of_image>") sit inside a message, never right before a turn.
         anchors -= {i for i, t in added_tokens.items() if any(
             k in str(getattr(t, "content", "")).lower() for k in ("image", "vision", "video", "audio"))}
-        openers = {i for i in candidates if i is not None and i in special_ids}
+        # A role stop can be a plain added token (Phi-4-mini "<|tool|>" has special=False); typed, it is still text.
+        openers = {i for i in candidates if i is not None and (i in special_ids or i in role_stops)}
         render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
         if not openers or getattr(render_tok, "chat_template", None) is None: return (), frozenset(), None
         filler = next((i for i in tokenizer(" .", add_special_tokens = False).input_ids[::-1]
@@ -1190,6 +1191,7 @@ def train_on_responses_only(
         {A_first, Q_first} | ({message_start[0]} if message_start else set()) | role_stop_ids,
         boundary_first | {Q_first},
         set(A_must) | set(Q_must) | set(message_start),
+        role_stops = role_stop_ids,
     )
     forged_tool_pairs = tuple((o, c) for o, c, _ in tool_result_ids)
     # Gemma serializes tool strings between escape tokens: a closer inside one is quoted text.
