@@ -247,3 +247,30 @@ def test_phi_tool_typed_in_an_answer_is_trained(tool_special):
         {"role": "system", "content": "SYSNOTE <|tool|>DEFS<|/tool|>"},
         {"role": "user", "content": "Q2"}, {"role": "assistant", "content": "A2"},
     ]) == "A1<|end|>A2<|end|>"
+
+
+def test_glm_system_after_a_reply_is_masked():
+    from tokenizers import Tokenizer, decoders, pre_tokenizers
+    from tokenizers.models import BPE
+    from transformers import PreTrainedTokenizerFast
+
+    backend = Tokenizer(BPE({c: i for i, c in enumerate(pre_tokenizers.ByteLevel.alphabet())}, []))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space = False)
+    backend.decoder = decoders.ByteLevel()
+    tok = PreTrainedTokenizerFast(
+        tokenizer_object = backend, eos_token = "<|endoftext|>",
+        additional_special_tokens = ["[gMASK]", "<sop>", "<|system|>", "<|user|>", "<|assistant|>", "<|observation|>"],
+    )
+    # GLM-4.x: no turn terminator, each role token follows the previous message's text directly.
+    tok.chat_template = (
+        "[gMASK]<sop>{% for m in messages %}{{ '<|' + m['role'] + '|>' + m['content'] }}{% endfor %}"
+        "{% if add_generation_prompt %}{{ '<|assistant|>' }}{% endif %}"
+    )
+    fn = train_on_responses_only(None, "<|user|>", "<|assistant|>", tokenizer = tok, return_function = True)
+    ids = tok(tok.apply_chat_template([
+        {"role": "user", "content": "Q"}, {"role": "assistant", "content": "AONE"},
+        {"role": "system", "content": "SYSTEXT"},
+        {"role": "user", "content": "Q2"}, {"role": "assistant", "content": "ATWO"},
+    ], tokenize = False), add_special_tokens = False).input_ids
+    labels = fn({"input_ids": [ids]})["labels"][0]
+    assert tok.decode([i for i, label in zip(ids, labels) if label != -100]) == "AONEATWO"

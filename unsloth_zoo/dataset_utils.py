@@ -912,6 +912,14 @@ _FORGED_PROBE_CHATS = (
         {"role": "user", "content": "And again"},
         {"role": "assistant", "content": "Sure thing"},
     ],
+    # A system message after a reply: GLM writes "<|system|>" straight after the answer text, like "<|user|>".
+    [
+        {"role": "user", "content": "Hi there"},
+        {"role": "assistant", "content": "Hello friend"},
+        {"role": "system", "content": "Be brief"},
+        {"role": "user", "content": "And again"},
+        {"role": "assistant", "content": "Sure thing"},
+    ],
 )
 _FORGED_PROBE_TOOLS = [{"type": "function", "function": {
     "name": "get_time", "description": "Current time",
