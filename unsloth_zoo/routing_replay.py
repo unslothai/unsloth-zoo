@@ -788,7 +788,8 @@ def _core_index(store, pad):
 
 
 def _lookup_core_routes(core, pad):
-    """Newest rollout first: a capture of `core` with or without edge pad ids; interior pad ids (eos) must match."""
+    """Newest rollout first: a capture of `core` with or without edge pad ids; interior pad ids (eos) must match.
+    Returns (rows, weights, blocked): blocked when the newest such capture is missing (no fallback may replace it)."""
     for rollout in reversed(_STATE.generations.values()):
         found = found_weights = None
         missing = False
@@ -805,10 +806,10 @@ def _lookup_core_routes(core, pad):
                 else:
                     found = _agreed(found, rows)
         if found is not None:
-            return found.clamp_min(-1), found_weights
+            return found.clamp_min(-1), found_weights, False
         if missing:
-            return None, None
-    return None, None
+            return None, None, True
+    return None, None, False
 
 
 def _prefix_routes(key, exact, edge_pads_only):
@@ -1099,8 +1100,9 @@ def _build_replay(input_ids, position_ids, attention_mask = None, use_r2 = False
             if real and (real[0], real[-1] + 1) != (0, len(tokens)):
                 trimmed = tuple(tokens[real[0] : real[-1] + 1])
                 trimmed_cols = cols[real[0] : real[-1] + 1]
-                routed, weights = _r3_routes(_lookup_core_routes(trimmed, pad))
-                if routed is None:
+                routed, weights, blocked = _lookup_core_routes(trimmed, pad)
+                routed, weights = _r3_routes((routed, weights))
+                if routed is None and not blocked:
                     tried.append((trimmed, True, False, trimmed_cols))
                 if routed is None and use_r2:
                     routed = _r2_lookup(trimmed, exact = True)
