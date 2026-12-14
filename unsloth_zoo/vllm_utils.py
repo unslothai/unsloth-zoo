@@ -3472,6 +3472,7 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
 
         ## FP8 weights (BlockQuantized only for now)
         if qweight.dtype == torch.float8_e4m3fn:
+            qweight.requires_grad_(False)
             if hasattr(proj, 'weight_scale'):
                 weight_scale = proj.weight_scale
             elif hasattr(proj, 'weight_scale_inv'):
@@ -3481,6 +3482,7 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
 
             offsets = [0] + proj.logical_widths # [q, k, v] sizes
             offsets = np.cumsum(offsets)
+            dim_offsets = offsets
             scale_suffix = '.weight_scale'
             if weight_scale.ndim == 2:
                 # A block scale over in_features <= block is [n, 1] like per-row, so check vLLM's block flag first.
@@ -3521,10 +3523,8 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
 
             state_dict[prefix + scale_suffix] = weight_scale
             quant_state_dict[prefix + scale_suffix] = weight_scale
-
         # Handle quantized weights
-        quant_states = getattr(qweight, "bnb_quant_state", None)
-        if quant_states is not None:
+        elif (quant_states := getattr(qweight, "bnb_quant_state", None)) is not None:
             offsets = qweight.bnb_shard_offsets
             if slice_weights:
                 weight = qweight[offsets[kk] : offsets[kk + 1]]
@@ -4362,6 +4362,7 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
     quantization_config = getattr(config, "quantization_config", {})
     quant_method = get_quant_type(config)
     kwargs = dict()
+    ct_channel_fp8 = False
     compute_dtype = dtype  # Do not use config file's dtype!
     _swap_in_fp8_experts(new_model, quant_state_dict, config)
 
@@ -4393,6 +4394,11 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
                 weights = group_0.get('weight', None) if group_0 else None
                 block_size = weights.get('block_size', block_size) if weights else block_size
                 kwargs['block_size'] = block_size
+                ct_channel_fp8 = any(
+                    isinstance(group, dict) and isinstance(group.get('weights'), dict)
+                    and group['weights'].get('strategy') == 'channel'
+                    for group in (config_groups or {}).values()
+                )
                 try:
                     from transformers.integrations.finegrained_fp8 import FP8Linear # This has patched forward pass for LoRA and training support. Patched in unsloth/kernels/fp8.py
                 except:
@@ -4507,6 +4513,10 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
                     kwargs.setdefault("block_size", [128, 128])
                     # Keep the [N, 1] shape: Unsloth's row kernels (weight_dequant, fp8_linear) key on it.
                     online_row_fp8 = fp8_weight_scale.ndim == 2 and fp8_weight_scale.shape[1] == 1
+                elif ct_channel_fp8 and fp8_weight_scale.ndim == 2 and fp8_weight_scale.shape[1] == 1:
+                    from transformers.integrations.fbgemm_fp8 import FbgemmFp8Linear
+                    kwargs.setdefault("input_scale_ub", None)
+                    online_row_fp8 = True
                 else:
                     online_row_fp8 = False
                 if fp8_weight_scale.ndim == 1 or online_row_fp8:
