@@ -1916,7 +1916,8 @@ def patch_vllm_enable_sleep_mode():
         unmap_and_release = getattr(_cumem, "unmap_and_release", None) or MemAllocator._unmap_and_release
         create_and_map = getattr(_cumem, "create_and_map", None) or MemAllocator._create_and_map
     try:
-        # vLLM >= 0.34 also pools "runtime" / "cudagraph" state; only these tags may stay asleep after a tagged wake.
+        # vLLM >= 0.32 also pools "runtime" / "workspace" / "cudagraph" state; only these tags may stay asleep
+        # after a tagged wake.
         from vllm.device_allocator import DEFERRABLE_TAGS
     except ImportError:
         DEFERRABLE_TAGS = ("weights", "kv_cache")
