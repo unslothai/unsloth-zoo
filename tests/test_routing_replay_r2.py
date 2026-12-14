@@ -358,7 +358,6 @@ def test_attended_eos_row_is_not_replayed_to_the_row_without_it(r2, masked):
 
 @pytest.mark.parametrize("masked", [True, False])
 def test_row_with_attended_eos_is_not_replayed_from_the_row_without_it(r2, masked):
-    # The lookup side of the test above: a recorded [7, 9] is not [7, EOS, 9] with its eos dropped.
     model = _model()
     _install(model)
     _rollout(model)

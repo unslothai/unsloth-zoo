@@ -771,8 +771,7 @@ def _lookup_routes(key, exact = False, edge_pads_only = False):
 
 
 def _lookup_core_routes(core, pad):
-    """Rows of `core` (a row without its edge pad ids) from the newest rollout capturing it with or without
-    edge pad ids; (None, None) when unrecorded. Interior pad ids must match: they are attended eos."""
+    """Newest rollout first: a capture of `core` with or without edge pad ids; interior pad ids (eos) must match."""
     stripped = _make_key(core, pad)
     for rollout in reversed(_STATE.generations.values()):
         found = found_weights = None

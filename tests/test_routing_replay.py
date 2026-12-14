@@ -849,7 +849,6 @@ def test_packed_segment_with_a_real_pad_id_replays_it(replay):
 
 
 def test_packed_segment_with_an_interior_pad_id_misses_the_history_without_it(replay):
-    # pad == eos: [3, 4, EOS, 5, 6, 7] is another history than the recorded [3, 4, 5, 6, 7].
     rr._STATE.pad_token_id = PAD
     routed = np.arange(5 * NUM_LAYERS * TOP_K).reshape(5, NUM_LAYERS, TOP_K) % NUM_EXPERTS
     rr.record_routed_experts([_request([3, 4], [5, 6, 7], routed)])
@@ -867,7 +866,6 @@ def test_unmasked_edge_padding_around_an_interior_pad_id_still_replays(replay, l
     out = rr._build_replay(row, None)
     assert out is not None
     assert torch.equal(out[left : left + 5].long(), torch.as_tensor(routed[:-1]).long())
-    # Edge pads and the last sampled token stay natural.
     assert (out[: left] == -1).all() and (out[left + 5 :] == -1).all()
 
 
@@ -890,7 +888,6 @@ def test_unmasked_edge_padding_prefers_the_current_rollout_capture(replay):
     current = np.arange(4 * NUM_LAYERS * TOP_K).reshape(4, NUM_LAYERS, TOP_K) % NUM_EXPERTS
     rr.record_routed_experts([_request([3, PAD], [4, PAD], current)])
     out = rr._build_replay(torch.tensor([[PAD, 3, PAD, 4, PAD]]), None)
-    # [3, EOS, 4] of the current [3, EOS, 4, EOS] capture, not the older [3, EOS, 4].
     assert torch.equal(out[1:4].long(), torch.as_tensor(current[:3]).long())
     assert (out[0] == -1).all() and (out[4] == -1).all()
 
