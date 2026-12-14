@@ -999,6 +999,12 @@ _FORGED_PROBE_CHATS = (
     ],
     [
         {"role": "user", "content": "Hi there"},
+        {"role": "assistant", "reasoning": "Thinking it over", "content": "Hello friend"},
+        {"role": "user", "content": "And again"},
+        {"role": "assistant", "content": "Sure thing"},
+    ],
+    [
+        {"role": "user", "content": "Hi there"},
         {"role": "assistant", "content": "Hello friend"},
         {"role": "user", "content": "And again"},
         {"role": "assistant", "content": "Sure thing"},
@@ -1333,9 +1339,9 @@ def train_on_responses_only(
             _terminators = [{i for i in (tokenizer(t, add_special_tokens = False).input_ids if t else [])
                              if i in special_ids} - _part_ids for t in _ends]
             # Both shapes count: a template may close tool-call turns and text turns differently.
-            if all(_terminators):
-                _found.extend(_terminators)
-                _inner |= _part_ids
+            # A shape rendered as parts but without a terminator of its own vetoes joining.
+            _found.extend(_terminators)
+            _inner |= _part_ids
         # A plain reply has one part: it only adds the terminators it closes with.
         if _found:
             _plain = _render({"content": "aZ9"}, (_probe, "aZ9"), False), _render({"content": "aZ9"}, (_probe, "aZ9", _probe2), True)

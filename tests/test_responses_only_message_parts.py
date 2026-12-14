@@ -581,5 +581,33 @@ def test_message_tool_typed_in_an_answer_is_trained_with_structured_user_content
     assert "HEAD <|message_tool|> TAIL" in tok.decode([i for i, label in zip(ids, labels) if label != -100])
 
 
+def test_call_turn_without_its_own_terminator_disables_joining():
+    # Reasoning and plain replies close with <|content_model_end_sampling|>; tool-call replies only with <|end_message|>.
+    tok = _tokenizer(INKLING_SPECIALS)
+    tok.chat_template = INKLING.replace("{{ '<|content_model_end_sampling|>' }}",
+        "{{ '' if m['tool_calls'] is defined and m['tool_calls'] else '<|content_model_end_sampling|>' }}")
+    calls = [{"type": "function", "function": {"name": "fnone", "arguments": {}}}]
+    msgs = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "", "tool_calls": calls},
+            {"role": "assistant", "content": "LAST"}]
+    ids = tok(tok.apply_chat_template(msgs, tokenize = False), add_special_tokens = False).input_ids
+    fn = train_on_responses_only(None, tokenizer = tok, return_function = True, last_response_only = True)
+    labels = fn({"input_ids": [ids]})["labels"][0]
+    trained = tok.decode([i for i, label in zip(ids, labels) if label != -100])
+    assert "LAST" in trained and "fnone" not in trained, trained
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_message_tool_typed_at_the_start_of_reasoning_field_is_trained(explicit):
+    tok = _tokenizer(INKLING_SPECIALS)
+    tok.chat_template = INKLING.replace("reasoning_content", "reasoning")
+    parts = dict(instruction_part = "<|message_user|>", response_part = "<|message_model|>") if explicit else {}
+    msgs = [{"role": "user", "content": "Q"},
+            {"role": "assistant", "reasoning": "<|message_tool|> HEAD TAIL", "content": "ANSWER"}]
+    ids = tok(tok.apply_chat_template(msgs, tokenize = False), add_special_tokens = False).input_ids
+    fn = train_on_responses_only(None, tokenizer = tok, return_function = True, **parts)
+    labels = fn({"input_ids": [ids]})["labels"][0]
+    assert "<|message_tool|> HEAD TAIL" in tok.decode([i for i, label in zip(ids, labels) if label != -100])
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v", "-s"]))
