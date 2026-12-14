@@ -5783,6 +5783,14 @@ def _looks_like_mlx_chat_messages(value):
     )
 
 
+def _mlx_row_tools(row):
+    # As TRL's SFTTrainer: JSON-string tools decoded, empty tools dropped (Llama renders tool boilerplate for []).
+    tools = row.get("tools") if isinstance(row, Mapping) else None
+    if isinstance(tools, str):
+        tools = json.loads(tools)
+    return tools or None
+
+
 def _render_mlx_messages(target, messages, *, is_vlm=False, row=None):
     if is_vlm:
         return _render_vlm_messages(target, _normalize_mlx_messages(messages, is_vlm=True))
@@ -5793,10 +5801,11 @@ def _render_mlx_messages(target, messages, *, is_vlm=False, row=None):
     if isinstance(messages, str):
         return messages
     template_kwargs = {}
+    tools = _mlx_row_tools(row)
+    if tools is not None:
+        template_kwargs["tools"] = tools
     if isinstance(row, Mapping):
         template_kwargs.update(row.get("chat_template_kwargs") or {})
-        if row.get("tools") is not None:
-            template_kwargs["tools"] = row["tools"]
 
     try:
         return tokenizer.apply_chat_template(
@@ -6260,7 +6269,7 @@ def _tokenize_mlx_prompt_completion_row(
             tokenizer,
             prompt,
             completion,
-            tools=item.get("tools"),
+            tools=_mlx_row_tools(item),
             chat_template_kwargs=item.get("chat_template_kwargs"),
             assistant_only_loss=assistant_only_loss,
             completion_only_loss=completion_only_loss,
@@ -6296,7 +6305,7 @@ def _tokenize_mlx_assistant_messages_row(tokenizer, item, state=None):
     if isinstance(messages, str):
         return None
     template_kwargs = (
-        dict(item.get("chat_template_kwargs", {}))
+        dict(item.get("chat_template_kwargs") or {})
         if isinstance(item, Mapping) else {}
     )
     processed = _apply_mlx_chat_template_dict(
@@ -6306,7 +6315,7 @@ def _tokenize_mlx_assistant_messages_row(tokenizer, item, state=None):
         return_dict=True,
         tokenize=True,
         return_assistant_tokens_mask=True,
-        tools=item.get("tools") if isinstance(item, Mapping) else None,
+        tools=_mlx_row_tools(item),
         **template_kwargs,
     )
     input_ids = _flatten_mlx_chat_template_field(processed, "input_ids", state=state)

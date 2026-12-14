@@ -1651,7 +1651,10 @@ class _TextChatTemplateTokenizer:
         tools=None,
         extra_token=0,
     ):
-        ids = [9] + ([30] if tools else []) + ([extra_token] if extra_token else [])
+        # Like Llama 3.2: an empty tools list still renders the tool block; a JSON string is rejected.
+        if tools is not None and not all(isinstance(tool, dict) for tool in tools):
+            raise ValueError("Tools should either be a JSON schema, or a callable function")
+        ids = [9] + ([30] if tools is not None else []) + ([extra_token] if extra_token else [])
         for message in messages:
             ids.append(10 if message["role"] == "user" else 20)
             ids.extend(int(part) for part in message["content"].split())
@@ -1693,6 +1696,23 @@ def test_text_messages_row_renders_with_its_tools_and_chat_template_kwargs(field
     tokens = _trained_text_tokens(row, dataset_text_field=dataset_text_field)
 
     assert tokens == [9, 30, 5, 10, 1, 2, 20, 3, 4]
+
+
+@pytest.mark.parametrize(("tools", "expected"), [
+    ('[{"type": "function"}]', [9, 30, 10, 1, 2, 20, 3, 4]),
+    ([], [9, 10, 1, 2, 20, 3, 4]),
+    ("[]", [9, 10, 1, 2, 20, 3, 4]),
+])
+def test_text_messages_row_tools_follow_trl(tools, expected):
+    row = {
+        "messages": [
+            {"role": "user", "content": "1 2"},
+            {"role": "assistant", "content": "3 4"},
+        ],
+        "tools": tools,
+    }
+
+    assert _trained_text_tokens(row) == expected
 
 
 def test_text_conversational_prompt_completion_renders_one_conversation():
