@@ -898,9 +898,14 @@ def _donate_optimizer_state(optimizer):
         if gate is not None:
             updated = mx.where(gate, updated, parameter).astype(updated.dtype)
         for key, value in state.items():
-            if isinstance(value, mx.array) and value is not before.get(key):
-                if gate is not None and isinstance(before.get(key), mx.array):
-                    value = mx.where(gate, value, before[key]).astype(value.dtype)
+            old = before.get(key)
+            # 8-bit optimizers keep state["m"] as a packed (weights, scales, biases) list.
+            if gate is not None and isinstance(value, (list, tuple)) and isinstance(old, (list, tuple)) \
+                    and len(value) == len(old):
+                state[key] = type(value)(mx.where(gate, n, o).astype(n.dtype) for n, o in zip(value, old))
+            elif isinstance(value, mx.array) and value is not old:
+                if gate is not None and isinstance(old, mx.array):
+                    value = mx.where(gate, value, old).astype(value.dtype)
                 state[key] = value.reshape((1, *value.shape)).reshape(value.shape)
         return updated
 

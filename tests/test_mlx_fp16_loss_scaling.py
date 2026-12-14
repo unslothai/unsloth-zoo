@@ -123,6 +123,25 @@ def test_overflow_step_is_skipped(cpu, gate, init_scale, tmp_path, compile_, cli
     assert trainer._fp16_loss_scaler.state_dict() == {"scale": 2.0 ** 23, "good_steps": 0, "skipped": 1}
 
 
+def test_skipped_update_keeps_packed_8bit_moment(cpu):
+    from unsloth_zoo.mlx.optimizers_quantized import QuantizedMomentAdamW
+    opt = trainer_mod._donate_optimizer_state(QuantizedMomentAdamW(learning_rate=1e-2))
+    params = {"w": mx.random.normal((64, 128))}
+    opt.init(params)
+    opt._unsloth_update_gate = mx.array(True)
+    params = opt.apply_gradients({"w": mx.random.normal((64, 128))}, params)
+    mx.eval(params, opt.state)
+    m_before = [mx.array(a) for a in opt.state["w"]["m"]]
+    v_before, w_before = mx.array(opt.state["w"]["v"]), mx.array(params["w"])
+    assert isinstance(opt.state["w"]["m"], (list, tuple))
+    opt._unsloth_update_gate = mx.array(False)
+    params = opt.apply_gradients({"w": mx.full((64, 128), float("inf"))}, params)
+    mx.eval(params, opt.state)
+    assert all(mx.array_equal(a, b).item() for a, b in zip(opt.state["w"]["m"], m_before))
+    assert mx.array_equal(opt.state["w"]["v"], v_before).item()
+    assert mx.array_equal(params["w"], w_before).item()
+
+
 @pytest.mark.parametrize("clip", sorted(_CLIPS))
 @pytest.mark.parametrize("compile_", [False, True])
 def test_clean_steps_update(cpu, gate, init_scale, tmp_path, compile_, clip):
