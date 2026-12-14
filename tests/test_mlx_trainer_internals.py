@@ -2299,7 +2299,6 @@ def test_text_eval_batches_score_the_remainder_rows(column):
         )
         return sorted(sorted(batch[1][:, 1].tolist()) for batch in batches)
 
-    # Training keeps mlx-lm's full batches; eval ("empty" padding) scores the longest rows too.
     assert row_lengths(2) == [[2, 3], [4, 5]]
     assert row_lengths(2, distributed_pad_mode="empty") == [[2, 3], [4, 5], [6]]
     assert row_lengths(4, rows=dataset[:3], distributed_pad_mode="empty") == [[2, 3, 4]]
