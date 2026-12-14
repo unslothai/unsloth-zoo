@@ -37,6 +37,7 @@ import warnings
 import weakref
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from numbers import Integral, Real
 from typing import Any, Callable, Iterator, Literal, Sequence
@@ -560,7 +561,8 @@ def vlm_batch_adds_special_tokens(model, processor) -> bool:
     <bos> itself, so this is False; when True, a caller whose prompt opens with BOS strips it."""
     model_type = getattr(getattr(model, "config", None), "model_type", None)
     if model_type in ("gemma3", "gemma3n", "gemma4", "gemma4_unified"):
-        return getattr(processor, "chat_template", None) is None
+        tokenizer = getattr(processor, "tokenizer", None)
+        return (getattr(processor, "chat_template", None) or getattr(tokenizer, "chat_template", None)) is None
     return True
 
 
@@ -1334,6 +1336,20 @@ def _restore_metal_limits(snapshot: dict[str, int] | None):
         raise first_error
 
 
+def _already_evaluating(model, modules, states) -> bool:
+    """Whether `model.eval()` would change nothing: every walked module reports `training` off, and neither the model's
+    walk and switches nor any module's mode setter is overridden."""
+    import mlx.nn as nn
+
+    bound = lambda owner, name: getattr(owner, name, None)
+    stock = lambda method, owner, function: getattr(method, "__self__", None) is owner and getattr(method, "__func__", None) is function
+    return (len(states) == len({id(module) for _, module in modules}) > 0
+            and all(stock(bound(model, name), model, getattr(nn.Module, name))
+                    for name in ("eval", "train", "named_modules", "apply_to_modules"))
+            and not any(training or not stock(bound(module, "_set_training_mode"), module, nn.Module._set_training_mode)
+                        for module, training in states))
+
+
 def _require_evaluable(model):
     """The model's eval(), or a refusal: what switches a model out of training."""
     switch = getattr(model, "eval", None)
@@ -1363,7 +1379,9 @@ def generation_mode(model, int8_prefill = None, call = None, ane_prefill = None,
         # One walk serves the flags and every scope: eval and the scopes leave the module graph alone.
         modules = tuple(_fusion_modules(model, None))
         training_states = _snapshot_training_flags([module for _, module in modules] or [model])
-        _require_evaluable(model)()
+        switch = _require_evaluable(model)
+        if not _already_evaluating(model, modules, training_states):
+            switch()
         _GENERATION_MODE_DEPTH += 1
         entered = True
         with inference_scopes(model, call, int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify,
@@ -2818,6 +2836,44 @@ def _queued_tokens_left(sequence) -> int:
     return len(sequence[1]) if embeds is None else int(embeds.shape[1])
 
 
+def _checked_int8_prefill(model, *args, cache, **kwargs):
+    import mlx.core as mx
+    from mlx.utils import tree_map
+    from mlx_vlm.models.cache import ArraysCache, BatchKVCache, KVCache
+    from .inference import _INT8_PREFILL_CHECKS, _int8_checks_pass
+
+    if type(cache) is not list or any(type(entry) not in (ArraysCache, BatchKVCache, KVCache)
+                                      or getattr(entry, "is_speculating", False) for entry in cache):
+        return model(*args, cache=cache, **kwargs)
+    original = tuple(cache)
+    # KV writes append past the cursor. Only recurrent caches replace the committed state.
+    state = [tree_map(lambda value: mx.array(value) if isinstance(value, mx.array) else value,
+                      vars(entry) if type(entry) is ArraysCache else
+                      {key: value for key, value in vars(entry).items() if key not in ("keys", "values")})
+             for entry in original]
+    checks = []
+    accepted = False
+    token = _INT8_PREFILL_CHECKS.set(checks)
+    try:
+        output = model(*args, cache=cache, **kwargs)
+        accepted = not checks or _int8_checks_pass(checks)
+        if accepted:
+            return output
+    finally:
+        _INT8_PREFILL_CHECKS.reset(token)
+        if not accepted:
+            cache[:] = original
+            for entry, fields in zip(original, state):
+                entry.__dict__.update(fields)
+
+    del output, checks
+    token = _INT8_PREFILL_CHECKS.set(False)
+    try:
+        return model(*args, cache=cache, **kwargs)
+    finally:
+        _INT8_PREFILL_CHECKS.reset(token)
+
+
 def _row_prefill_batch_class(base):
     """Subclass of base that prefills a row carrying _ROW_PREFILL_KEY into its own cache; mlx-vlm
     builds every cold prompt batch through its PromptProcessingBatch override seam, so this class
@@ -2846,6 +2902,8 @@ def _row_prefill_batch_class(base):
             self._unsloth_prefilled = self._unsloth_reported = 0
 
         def prompt_step(self):
+            from .inference import _INT8_PREFILL_CHECKS
+
             row = self._unsloth_row
             given = step = getattr(self, "prefill_step_size", None)
             if row is not None and step:
@@ -2858,14 +2916,17 @@ def _row_prefill_batch_class(base):
                 # Split only a chunk ending on no checkpoint: dense policies stay whole.
                 if end not in row.lengths:
                     step = min([length - done for length in row.lengths if done < length < end], default=step)
-            if step == given:
+            guarded = _INT8_PREFILL_CHECKS.get() is True
+            if guarded:
+                model = self.model
+                self.model = functools.partial(_checked_int8_prefill, model)
+            self.prefill_step_size = step
+            try:
                 processed = super().prompt_step()
-            else:
-                self.prefill_step_size = step
-                try:
-                    processed = super().prompt_step()
-                finally:
-                    self.prefill_step_size = given
+            finally:
+                self.prefill_step_size = given
+                if guarded:
+                    self.model = model
             self._unsloth_prefilled += processed
             if processed and row is not None:
                 if row.quantize is not None:
@@ -3103,7 +3164,7 @@ def _cache_layout(entries) -> tuple | None:
     for entry in entries:
         nested = getattr(entry, "caches", None)
         layout.append((
-            type(entry),
+            getattr(type(entry), "_unsloth_deferred_qsa_native", type(entry)),
             getattr(entry, "max_size", None),
             getattr(entry, "keep", None),
             # Batch extends keep the receiving row's codec, so rows must share it.
@@ -3684,7 +3745,8 @@ class _VLMBatchAdapter:
         ]
         row_processors = self._row_logits_processors([requests[index] for index in indices])
         progress = [_PromptProgress.of(requests[index]) for index in indices]
-        if any(progress):
+        from .inference import _INT8_PREFILL_CHECKS
+        if any(progress) or _INT8_PREFILL_CHECKS.get() is True:
             try:
                 _install_row_prefill_batch(self.batch_module)
             except BatchRowRefused:
@@ -3806,7 +3868,7 @@ class _VLMBatchAdapter:
             # Told a step late, as a BatchStream row is, so no step's tokens wait on the chunk it queued.
             _report_row_prefill(progress, prefilling)
             prompting = getattr(generator, "_prompt_batch", None) if progress else None
-            _, events = generator.next()
+            _, events = _next_vlm_batch(generator)
             prefilling = (prompting, getattr(generator, "_prompt_batch", None)) if progress else ()
             prompting = None
             if not events:
@@ -3891,6 +3953,118 @@ def generate_batch(
 
 # mlx-vlm flushes cache states every 50 steps and each flush idles the GPU for about a step; mlx-lm uses 256.
 _VLM_CACHE_EVAL_INTERVAL = 256
+_PACKED_DECODE_BYTES = ContextVar("packed_decode_bytes", default = None)
+
+
+_TERMINAL_STEP_FINGERPRINT = "d5ab35a07f7873e5"
+_TERMINAL_FILTER_FINGERPRINT = "5329f247b92dfaa5"
+_TERMINAL_NEXT_FINGERPRINT = "a94c038ecde181d9"
+
+
+@functools.cache
+def _terminal_vlm_batch_supported(batch_cls) -> bool:
+    if getattr(batch_cls, "__name__", "") != "GenerationBatch":
+        return False
+    from .inference import _ast_fingerprint
+
+    methods = (
+        (getattr(batch_cls, "_step", None), _TERMINAL_STEP_FINGERPRINT),
+        (getattr(batch_cls, "filter", None), _TERMINAL_FILTER_FINGERPRINT),
+        (getattr(batch_cls, "next", None), _TERMINAL_NEXT_FINGERPRINT),
+    )
+    try:
+        return all(
+            fn is not None and not hasattr(fn, "__wrapped__") and _ast_fingerprint(fn) == fp
+            for fn, fp in methods
+        )
+    except (OSError, TypeError, SyntaxError, AttributeError):
+        return False
+
+
+def _is_terminal_vlm_batch(generator, batch) -> bool:
+    if (batch is None or not _terminal_vlm_batch_supported(type(batch))
+            or getattr(batch, "is_speculative", False) or getattr(generator, "apc", None) is not None
+            or getattr(batch, "_unsloth_retiring", None)):
+        return False
+    uids = getattr(batch, "uids", ())
+    num_tokens, max_tokens = getattr(batch, "_num_tokens", None), getattr(batch, "max_tokens", None)
+    if (not uids or getattr(batch, "_next_tokens", None) is None
+            or num_tokens is None or max_tokens is None or len(num_tokens) != len(uids) or len(max_tokens) != len(uids)
+            or any(getattr(batch, "thinking_budget_criteria", None) or ())
+            or "_step" in batch.__dict__ or "filter" in batch.__dict__):
+        return False
+    return all(isinstance(m, int) and m > 0 and n + 1 >= m for n, m in zip(num_tokens, max_tokens))
+
+
+def _next_vlm_batch(generator):
+    batch = getattr(generator, "_generation_batch", None)
+    resident = (1 <= len(getattr(batch, "uids", ())) <= 4 and not getattr(batch, "is_speculative", False)
+                and getattr(generator, "_prompt_batch", None) is None
+                and not getattr(generator, "_unprocessed_sequences", ()))
+    token = _PACKED_DECODE_BYTES.set(0 if resident else None)
+    terminal = _is_terminal_vlm_batch(generator, batch)
+    if terminal:
+        import mlx.core as mx
+
+        def _terminal_step():
+            batch._current_tokens = batch._next_tokens
+            batch._current_lps = batch._next_lps
+            inputs = batch._current_tokens
+            prev_top_idx, prev_top_lp = batch._next_top_idx, batch._next_top_lp
+            batch._next_tokens = batch._next_lps = batch._next_top_idx = batch._next_top_lp = None
+            if batch._current_lps is not None:
+                to_eval = [inputs, batch._current_lps]
+                if prev_top_idx is not None:
+                    to_eval.extend([prev_top_idx, prev_top_lp])
+                mx.eval(*to_eval)
+                return (inputs.tolist(), batch._current_lps.tolist(),
+                        prev_top_idx.tolist() if prev_top_idx is not None else None,
+                        prev_top_lp.tolist() if prev_top_lp is not None else None)
+            mx.eval(inputs)
+            return inputs.tolist(), None, None, None
+
+        def _terminal_filter(keep):
+            if not keep:
+                # Skip upstream filter's _eval_pending_state() when emptying so deferred cache projections stay un-flushed.
+                batch.uids, batch.max_tokens, batch._num_tokens = [], [], []
+                batch.prompt_cache.clear()
+                batch._current_tokens = batch._current_lps = batch._next_tokens = batch._next_lps = None
+                batch._next_top_idx = batch._next_top_lp = batch._rope_deltas = None
+                batch.token_context, batch.logits_processors, batch.thinking_budget_criteria = [], [], []
+                return
+            return type(batch).filter(batch, keep)
+
+        batch._step = _terminal_step
+        batch.filter = _terminal_filter
+    try:
+        return generator.next()
+    finally:
+        if terminal:
+            batch.__dict__.pop("_step", None)
+            batch.__dict__.pop("filter", None)
+        _PACKED_DECODE_BYTES.reset(token)
+
+
+_MLX_CACHE_CLEAR_MIN_BYTES = 512 * 1024 * 1024
+_MLX_CACHE_CLEAR_FRACTION = 0.25
+_MLX_MEMORY_PRESSURE_FRACTION = 0.9
+
+
+def _should_clear_mlx_cache() -> bool:
+    import mlx.core as mx
+
+    try:
+        limit = mx.device_info().get("max_recommended_working_set_size", 0)
+        if not limit:
+            return True
+        cache_mem = mx.get_cache_memory()
+        if cache_mem < _MLX_CACHE_CLEAR_MIN_BYTES:
+            return False
+        active_mem = mx.get_active_memory()
+        return (cache_mem > limit * _MLX_CACHE_CLEAR_FRACTION
+                or active_mem + cache_mem > limit * _MLX_MEMORY_PRESSURE_FRACTION)
+    except Exception:
+        return True
 
 
 class _VLMCacheMaterializer:
@@ -3907,36 +4081,48 @@ class _VLMCacheMaterializer:
 
     def next(self):
         if not self.interval:
-            return self.generator.next()
+            return _next_vlm_batch(self.generator)
         import mlx.core as mx
         from mlx.utils import tree_flatten
 
         self.drain()
         before = self.generator._steps_counter
-        result = self.generator.next()
+        result = _next_vlm_batch(self.generator)
         with mx.stream(self.stream):
             step = self.generator._steps_counter
             if step != before and step % self.interval == 0:
                 batch = self.generator._generation_batch
-                states = batch.cache_states()
+                prompt_cache = getattr(batch, "prompt_cache", None)
+                if prompt_cache:
+                    states = [
+                        entry._unsloth_materializer_state() if hasattr(type(entry), "_unsloth_materializer_state") else entry.state
+                        for entry in prompt_cache if hasattr(type(entry), "state") or "state" in getattr(entry, "__dict__", ())
+                    ]
+                else:
+                    states = batch.cache_states()
                 # Cache lists and array handles can be updated in place on the next step.
                 self.pending = [copy.copy(value) for _, value in tree_flatten(states) if isinstance(value, mx.array)]
                 if self.pending:
                     mx.async_eval(*self.pending)
         return result
 
-    def drain(self):
-        if self.pending:
-            import mlx.core as mx
-            with mx.stream(self.stream):
+    def drain(self, *, clear_cache: bool = False):
+        if not self.pending and not clear_cache:
+            return
+        import mlx.core as mx
+        from .inference import _on_stream
+        ctx = _on_stream(self.stream) if self.stream is not None else ExitStack()
+        with ctx:
+            if self.pending:
                 # Complete the previous flush before releasing cached buffers.
                 mx.eval(*self.pending)
                 self.pending = []
+            if clear_cache or _should_clear_mlx_cache():
                 mx.clear_cache()
 
     def close(self):
         try:
-            self.drain()
+            self.drain(clear_cache = True)
         finally:
             self.pending = []
             if self.interval:
@@ -4005,7 +4191,8 @@ class _VLMBatchSession:
         if prefill is not None:
             row_kwargs[0] = {**row_kwargs[0], _ROW_PREFILL_KEY: prefill}
         progress = request.prompt_progress
-        if progress is not None:
+        from .inference import _INT8_PREFILL_CHECKS
+        if progress is not None or _INT8_PREFILL_CHECKS.get() is True:
             try:
                 _install_row_prefill_batch(adapter.batch_module)
             except BatchRowRefused:
@@ -4423,6 +4610,8 @@ class _SpeculativeBatchSession:
         self._pending: dict[int, _PendingResult] = {}
         # Rows whose prefill drew tokens the next step reports.
         self._drawn: dict[int, tuple[list[int], list[float], bool]] = {}
+        # A lone row waits for the next step, which may prime its first tree unless another row joins first.
+        self._held = None
         self._next_row = 0
         self.usable = True
         self._stack = ExitStack()
@@ -4465,13 +4654,19 @@ class _SpeculativeBatchSession:
         retire = getattr(request.prompt_cache_state, "retire", None)
         if not finished:
             layout = _cache_layout(admitted.cache)
-            if self.engine.rows and layout != self._layout:
+            if (self.engine.rows or self._held is not None) and layout != self._layout:
                 if callable(retire):
                     retire(lambda: list(admitted.cache))
                 raise BatchRowRefused("This request's prompt cache does not match the layout of the batch's other rows.")
             self._layout = layout
             try:
-                self.engine.add(admitted)
+                if self._held is not None:
+                    self.engine.add(self._held)
+                    self._held = None
+                if self.engine.rows:
+                    self.engine.add(admitted)
+                else:
+                    self._held = admitted
             except BaseException:
                 self.usable = False
                 raise
@@ -4554,7 +4749,12 @@ class _SpeculativeBatchSession:
         if state is None:
             return None
         self._drawn.pop(row, None)
-        if row in self.engine.rows:
+        if self._held is not None and self._held.uid == row:
+            held, self._held = self._held, None
+            retire = self.engine.retiring.pop(row, None)
+            if retire is not None:
+                retire(lambda: list(held.cache))
+        elif row in self.engine.rows:
             try:
                 self.engine.remove(row)
             except BaseException:
@@ -4563,7 +4763,13 @@ class _SpeculativeBatchSession:
         return state
 
     def step(self, waiting = None) -> Iterator[GenerationEvent]:
+        from .speculative import _initial_tree_rows
+
         try:
+            if self._held is not None:
+                held, self._held, engine = self._held, None, self.engine
+                rows = 0 if engine.round_refusal is not None else _initial_tree_rows(engine.lm, engine.controller, engine.drafter, held)
+                engine.add(held, initial_tree_rows = rows)
             drawn, self._drawn = self._drawn, {}
             for row, (tokens, logprobs, finished) in drawn.items():
                 yield from self._consume(row, tokens, logprobs, finished)
@@ -4573,11 +4779,15 @@ class _SpeculativeBatchSession:
                     state.draft_tokens, state.accepted_draft_tokens = out.draft_n, out.draft_n_accepted
                 yield from self._consume(out.uid, out.tokens, out.logprobs, out.finished)
         except BaseException:
+            if self.engine is not None:
+                self.engine._materialize_deferred()
             self.usable = False
             raise
 
     def close(self):
-        self.engine = None
+        if self.engine is not None:
+            self.engine._materialize_deferred()
+        self.engine = self._held = None
         self._pending.clear()
         self._drawn.clear()
         self._stack.close()

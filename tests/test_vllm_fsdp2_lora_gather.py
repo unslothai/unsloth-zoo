@@ -19,7 +19,6 @@
 import json
 import os
 import pathlib
-import socket
 import subprocess
 import sys
 import textwrap
@@ -109,9 +108,9 @@ dist.destroy_process_group()
 
 
 def _free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    from _rendezvous_port import free_port
+
+    return free_port()
 
 
 @pytest.mark.parametrize("layout", ["sharded", pytest.param("mixed", marks = pytest.mark.skipif(

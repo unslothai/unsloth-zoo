@@ -44,9 +44,30 @@ def _weight(E, M, N, device):
 
 
 @pytest.mark.parametrize("M,N", [(2048, 2048), (4096, 4096), (1088, 1088)])
-def test_per_tensor_expert_scale_declines_instead_of_failing_to_compile(M, N):
+def test_per_tensor_expert_scale_declines_instead_of_failing_to_compile(M, N, monkeypatch):
     """p == q == 1: BLOCK_SIZE = M, illegal above 1024; 1088 pins the boundary; no GPU needed."""
-    limit = F._triton_max_tensor_numel()
+    import sys
+    import types
+
+    def _no_kernel(*a, **k):
+        raise AssertionError("an oversized tile reached the Triton kernel")
+
+    fp8 = types.ModuleType("unsloth.kernels.fp8")
+    fp8.weight_dequant_block = _no_kernel
+    fp8._fp8_kernel_unsupported = lambda *a, **k: False
+    kernels = types.ModuleType("unsloth.kernels")
+    kernels.fp8 = fp8
+    root = types.ModuleType("unsloth")
+    root.kernels = kernels
+    monkeypatch.setitem(sys.modules, "unsloth", root)
+    monkeypatch.setitem(sys.modules, "unsloth.kernels", kernels)
+    monkeypatch.setitem(sys.modules, "unsloth.kernels.fp8", fp8)
+    # Admit CPU past the device guard: the tile limit is what must decline.
+    monkeypatch.setattr(F, "_TRITON_DEQUANT_DEVICES", (*F._TRITON_DEQUANT_DEVICES, "cpu"))
+    limit_calls = []
+    real_limit = F._triton_max_tensor_numel
+    monkeypatch.setattr(F, "_triton_max_tensor_numel", lambda: limit_calls.append(1) or real_limit())
+    limit = real_limit()
     assert M * N > limit
     w = _weight(2, M, N, "cpu")
     s = torch.ones(2, 1, 1)
@@ -54,6 +75,8 @@ def test_per_tensor_expert_scale_declines_instead_of_failing_to_compile(M, N):
         f"a {M}x{N} tile exceeds Triton's {limit} element limit but the Triton "
         f"path still claimed it"
     )
+    if M & (M - 1) == 0:  # 1088 is declined earlier, by the power-of-two rule
+        assert limit_calls, "declined before the tile limit was checked"
 
 
 @requires_cuda

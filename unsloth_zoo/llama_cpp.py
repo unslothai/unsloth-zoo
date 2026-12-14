@@ -55,6 +55,8 @@ import tempfile
 import logging
 import shlex
 import shutil
+import site
+import sysconfig
 import stat as stat_module
 import tarfile
 import zipfile
@@ -154,8 +156,10 @@ LLAMA_CPP_TARGETS = [
     "llama-server",
 ]
 
+_RUNNING_PIP = f'"{sys.executable}" -m pip'
+
 PIP_OPTIONS = [
-    f'"{sys.executable}" -m pip',  # Always prefer the running interpreter's pip
+    _RUNNING_PIP,  # Always prefer the running interpreter's pip
     "uv pip", # Astral's uv
     "pip",
     "pip3",
@@ -818,9 +822,59 @@ def check_pip():
         # For non-uv candidates, require pip-like output to avoid selecting arbitrary commands.
         if not pip.startswith("uv pip") and "pip" not in output.lower():
             continue
+        # A bare `pip` / `python3 -m pip` on PATH can belong to another interpreter (the system
+        # Python from inside a uv venv, which has no pip): installing there never reaches us.
+        if pip != _RUNNING_PIP and not pip.startswith("uv pip") and not _pip_is_for_running_python(output):
+            continue
         return pip
     pass
+    # uv-created venvs ship without pip and uv need not be on PATH: bootstrap this interpreter's pip.
+    ensurepip = subprocess.run(
+        [sys.executable, "-m", "ensurepip", "--upgrade"],
+        stdout = subprocess.PIPE,
+        stderr = subprocess.STDOUT,
+        text = True,
+        encoding = "utf-8",
+        errors = "replace",
+    )
+    if ensurepip.returncode == 0:
+        probe = subprocess.run(
+            [sys.executable, "-m", "pip", "--version"],
+            stdout = subprocess.PIPE,
+            stderr = subprocess.STDOUT,
+            text = True,
+            encoding = "utf-8",
+            errors = "replace",
+        )
+        if probe.returncode == 0:
+            return _RUNNING_PIP
     raise RuntimeError(f"[FAIL] Unsloth: Tried all of `{', '.join(PIP_OPTIONS)}` but failed.")
+pass
+
+
+def _pip_is_for_running_python(version_output):
+    # `pip --version` prints "pip X from <site-packages>/pip (python X.Y)"; an unknown format is kept.
+    match = re.search(r" from (.+?) \(python ", version_output or "")
+    if match is None:
+        return True
+    location = os.path.normcase(os.path.realpath(match.group(1)))
+    roots = list(getattr(site, "getsitepackages", lambda: [])())
+    if site.ENABLE_USER_SITE:
+        roots.append(site.getusersitepackages())
+    roots.extend(sysconfig.get_paths()[key] for key in ("purelib", "platlib"))
+    for root in roots:
+        root = os.path.normcase(os.path.realpath(root))
+        if location == root or location.startswith(root.rstrip(os.sep) + os.sep):
+            return True
+    return False
+pass
+
+
+def _pip_install_command(pip, packages):
+    # `uv pip install` targets $VIRTUAL_ENV (and fails without one), not necessarily this interpreter.
+    if pip.startswith("uv pip"):
+        return f'{pip} install --python "{sys.executable}" {packages}'
+    return f"{pip} install {packages}"
 pass
 
 
@@ -941,6 +995,60 @@ def _is_cmake_only_llama_cpp(llama_cpp_folder):
         return False
     lowered = content.lower()
     return "build system changed" in lowered or ("cmake" in lowered and "deprecated" in lowered)
+
+
+# llama.cpp downloads llama-server's prebuilt web UI from an HF bucket at build time (LLAMA_USE_PREBUILT_UI, default ON).
+# With it and LLAMA_BUILD_UI (npm, default OFF) both OFF, scripts/ui-assets.cmake builds without an embedded UI.
+# Trees predating these options only warn about an unused -D variable, so passing them is harmless.
+LLAMA_CPP_NO_UI_CMAKE_FLAGS = ("-DLLAMA_USE_PREBUILT_UI=OFF", "-DLLAMA_BUILD_UI=OFF")
+# Trees from the first HF bucket download (ggml-org/llama.cpp#22937) until the UI rename (#23064) spell them WEBUI.
+LLAMA_CPP_NO_WEBUI_CMAKE_FLAGS = ("-DLLAMA_USE_PREBUILT_WEBUI=OFF", "-DLLAMA_BUILD_WEBUI=OFF")
+LLAMA_CPP_NO_UI_ENV = "UNSLOTH_LLAMA_CPP_NO_UI"
+# Errors raised by the UI asset step itself (CMake script error, Make / Ninja / MSBuild target failure), not the
+# "UI: download ... failed" status, which also prints on builds that fall back to no UI and fail elsewhere.
+_LLAMA_CPP_UI_FAILURE_RE = re.compile(
+    r"CMake Error at [^\n]*ui-assets\.cmake"
+    r"|llama-ui-assets[^\n]*(?:error|failed)"
+    r"|(?:FAILED|error)[^\n]*llama-ui-assets"
+    r"|CMake Error at [^\n]*webui-download\.cmake"
+    r"|WebUI asset not found",
+    re.IGNORECASE,
+)
+
+
+def _llama_cpp_no_ui_env():
+    return os.environ.get(LLAMA_CPP_NO_UI_ENV, "").strip().lower()
+
+
+def _llama_cpp_no_ui_requested():
+    """UI off unless UNSLOTH_LLAMA_CPP_NO_UI is 0 / false / no / off: nothing in Unsloth serves llama-server's own page,
+    and its configure-time download is a network step the build can fail on. Opting in keeps the one-retry fallback."""
+    return _llama_cpp_no_ui_env() not in ("0", "false", "no", "off")
+
+
+def _llama_cpp_no_ui_reason():
+    if _llama_cpp_no_ui_env() in ("1", "true", "yes", "on"):
+        return f"{LLAMA_CPP_NO_UI_ENV}=1 is set"
+    return f"Unsloth does not use llama-server's web UI (set {LLAMA_CPP_NO_UI_ENV}=0 to keep it)"
+
+
+def _llama_cpp_no_ui_flags(llama_cpp_folder):
+    """The flags that turn the UI off in this tree: the WEBUI spelling only where the top CMakeLists.txt still declares it."""
+    try:
+        with open(os.path.join(llama_cpp_folder, "CMakeLists.txt"), "r", encoding = "utf-8", errors = "ignore") as f:
+            if "option(LLAMA_USE_PREBUILT_WEBUI" in f.read():
+                return list(LLAMA_CPP_NO_WEBUI_CMAKE_FLAGS)
+    except OSError:
+        pass
+    return list(LLAMA_CPP_NO_UI_CMAKE_FLAGS)
+
+
+def _is_llama_cpp_ui_failure(output):
+    return bool(_LLAMA_CPP_UI_FAILURE_RE.search(output or ""))
+
+
+def _llama_cpp_no_ui_notice(reason, flags = LLAMA_CPP_NO_UI_CMAKE_FLAGS):
+    print(f"Unsloth: {reason}, so llama-server is built without its web UI ({' '.join(flags)}).")
 
 
 def check_llama_cpp(llama_cpp_folder = LLAMA_CPP_DEFAULT_DIR):
@@ -1328,6 +1436,97 @@ def _select_cpu_assets(tag, assets, manifest):
         for a in artifacts
         if a.get("install_kind") == kind and a.get("asset_name") in assets
     ]
+
+
+def _cuda_bundle_major(asset_name):
+    """CUDA runtime major a Linux fork CUDA bundle links against ("12" / "13"), from
+    its app-*-linux-*-cudaNN-* name; None for every other asset."""
+    match = re.search(r"-linux-(?:x64|arm64)-cuda(\d+)-", asset_name or "")
+    return match.group(1) if match else None
+
+
+def _cuda_runtime_candidate_dirs():
+    """Directories that may hold the CUDA runtime + cuBLAS a fork CUDA bundle needs
+    but does not ship: PyTorch's NVIDIA wheels first (the runtime torch itself loads),
+    then CUDA toolkit installs."""
+    import glob
+    dirs = []
+    for root in sys.path:
+        if root and os.path.isdir(os.path.join(root, "nvidia")):
+            dirs.extend(sorted(glob.glob(os.path.join(root, "nvidia", "*", "lib"))))
+    for env_name in ("CUDA_HOME", "CUDA_PATH"):
+        home = os.environ.get(env_name)
+        if home:
+            dirs.extend([os.path.join(home, "lib64"), os.path.join(home, "lib")])
+    dirs.extend(["/usr/local/cuda/lib64"])
+    dirs.extend(sorted(glob.glob("/usr/local/cuda/targets/*/lib")))
+    dirs.extend(sorted(glob.glob("/usr/local/cuda-*/lib64"), reverse = True))
+    return list(dict.fromkeys(dirs))
+
+
+def _list_cuda_devices(install_folder):
+    """CUDA devices the installed llama.cpp itself sees (`--list-devices`), so a bundle
+    whose CUDA backend cannot load on this host (missing runtime, old driver) reads as
+    zero devices. Any failure to run the probe is also zero."""
+    for name in ("llama-cli", "llama-server", "llama-completion"):
+        binary = os.path.join(install_folder, name)
+        if not os.path.isfile(binary):
+            continue
+        try:
+            result = subprocess.run(
+                [binary, "--list-devices"], capture_output = True, text = True,
+                encoding = "utf-8", errors = "replace", timeout = 120,
+            )
+        except Exception:
+            return 0
+        return len(re.findall(r"^\s*CUDA\d+\s*:", result.stdout + "\n" + result.stderr, re.MULTILINE))
+    return 0
+
+
+def _link_cuda_runtime(install_folder, major):
+    """Symlink libcudart / libcublas / libcublasLt .so.<major> next to the bundle's
+    libggml-cuda.so (RUNPATH $ORIGIN) when the dynamic loader cannot already find
+    them, so llama-cli / llama-server started from a shell load the CUDA backend
+    without LD_LIBRARY_PATH. Returns the link paths created."""
+    created = []
+    for lib in (f"libcudart.so.{major}", f"libcublas.so.{major}", f"libcublasLt.so.{major}"):
+        link = os.path.join(install_folder, lib)
+        if os.path.lexists(link):
+            continue
+        for directory in _cuda_runtime_candidate_dirs():
+            source = os.path.join(directory, lib)
+            if os.path.isfile(source):
+                try:
+                    os.symlink(os.path.realpath(source), link)
+                    created.append(link)
+                except OSError as e:
+                    logger.warning("Unsloth: Could not link %s into llama.cpp (%s).", lib, e)
+                break
+    return created
+
+
+def _enable_cuda_bundle(install_folder, asset_name, require_device = False):
+    """After staging a Linux fork CUDA bundle: confirm its CUDA backend sees a GPU,
+    linking the CUDA runtime in from PyTorch's wheels / the toolkit when that is what
+    is missing. require_device raises when no CUDA device shows up, so the caller
+    moves on to the next bundle (the CPU one) instead of keeping a CUDA build that
+    would silently run on the CPU."""
+    major = _cuda_bundle_major(asset_name)
+    if major is None or platform.system() != "Linux":
+        return
+    if _list_cuda_devices(install_folder) > 0:
+        return
+    created = _link_cuda_runtime(install_folder, major)
+    if created and _list_cuda_devices(install_folder) > 0:
+        return
+    for link in created:
+        try: os.unlink(link)
+        except OSError: pass
+    message = (f"Unsloth: The llama.cpp CUDA bundle {asset_name} sees no CUDA device here "
+               f"(CUDA {major} runtime / driver not usable).")
+    if require_device:
+        raise RuntimeError(message)
+    logger.warning(message)
 
 
 def _open_new_sibling(directory, mode):
@@ -2147,11 +2346,12 @@ def _write_prebuilt_marker(install_folder, tag, asset_name, repo = LLAMA_CPP_FOR
         logger.warning("Unsloth: Could not write prebuilt marker (%s).", e)
 
 
-def _stage_prebuilt_install(llama_cpp_folder, tag, asset_name, asset_url, expected_sha256 = None, repo = LLAMA_CPP_FORK_REPO, source_assets = None, checksums = None):
+def _stage_prebuilt_install(llama_cpp_folder, tag, asset_name, asset_url, expected_sha256 = None, repo = LLAMA_CPP_FORK_REPO, source_assets = None, checksums = None, require_cuda_device = False):
     """Download one prebuilt asset, verify, hydrate, validate in staging,
     then activate into llama_cpp_folder. Raises on any failure. source_assets is
     the release's asset map, used so the converter sources hydrate from the fork's
-    own source tarball for "mix" tags (see _hydrate_converter_sources)."""
+    own source tarball for "mix" tags (see _hydrate_converter_sources).
+    require_cuda_device: a Linux CUDA bundle must see a CUDA device (_enable_cuda_bundle)."""
     parent_dir = os.path.dirname(llama_cpp_folder) or "."
     os.makedirs(parent_dir, exist_ok = True)
     # Stage next to the target so activation is an atomic same-filesystem move, and validate before touching the real folder.
@@ -2174,12 +2374,14 @@ def _stage_prebuilt_install(llama_cpp_folder, tag, asset_name, asset_url, expect
         )
         _write_prebuilt_marker(staged_install, tag, asset_name, repo = repo)
         check_llama_cpp(llama_cpp_folder = staged_install)
+        _enable_cuda_bundle(staged_install, asset_name, require_device = require_cuda_device)
 
         if not os.path.exists(llama_cpp_folder):
             shutil.move(staged_install, llama_cpp_folder)
         else:
             # Folder exists with broken or missing binaries: merge into it rather than deleting a tree the user may own.
-            shutil.copytree(staged_install, llama_cpp_folder, dirs_exist_ok = True)
+            # symlinks=True keeps _link_cuda_runtime's links as links (copy2 placed no other symlinks).
+            shutil.copytree(staged_install, llama_cpp_folder, dirs_exist_ok = True, symlinks = True)
         return check_llama_cpp(llama_cpp_folder = llama_cpp_folder)
     finally:
         shutil.rmtree(staging, ignore_errors = True)
@@ -2189,7 +2391,9 @@ def _install_llama_cpp_prebuilt(llama_cpp_folder, gpu_support = False, print_out
     """Install prebuilt llama.cpp binaries plus same-tag converter sources into
     llama_cpp_folder, only ever from unslothai/llama.cpp fork releases. Tries, in
     order: the fork GPU bundle (CUDA/ROCm/Metal) when a GPU target is present, then
-    the fork CPU bundle (its app-*-cpu archive also ships llama-quantize). Returns
+    the fork CPU bundle (its app-*-cpu archive also ships llama-quantize). A CPU
+    request (gpu_support=False) on a Linux CUDA host tries the CUDA bundle first and
+    keeps it only when its CUDA backend sees a GPU, so llama-cli -ngl offloads. Returns
     (quantizer, converter) on the first asset that installs, else None so the
     caller compiles from source as before."""
     try:
@@ -2198,30 +2402,40 @@ def _install_llama_cpp_prebuilt(llama_cpp_folder, gpu_support = False, print_out
         # staging verifies the right sha256 and hydrates the converter from the
         # matching source. (repo, asset_name) dedups the macOS bundle, which both
         # fork selectors return.
-        attempts = []          # [(repo, tag, checksums, source_assets, name, url), ...]
+        attempts = []          # [(repo, tag, checksums, source_assets, name, url, needs_cuda), ...]
         seen = set()           # {(repo, asset_name)}
 
-        def _extend(repo, tag, checksums, source_assets, selected):
+        def _extend(repo, tag, checksums, source_assets, selected, needs_cuda = False):
             for asset_name, asset_url in selected:
                 key = (repo, asset_name)
                 if key in seen:
                     continue
                 seen.add(key)
-                attempts.append((repo, tag, checksums, source_assets, asset_name, asset_url))
+                attempts.append((repo, tag, checksums, source_assets, asset_name, asset_url, needs_cuda))
 
         fork_repo = LLAMA_CPP_FORK_REPO
         resolved = _resolve_llama_cpp_release(LLAMA_CPP_PUBLISHED_RELEASES_API)
         if resolved is not None:
+            _PREBUILT_RESOLVED_RELEASE[os.environ.get("UNSLOTH_LLAMA_TAG", "").strip()] = resolved
             fork_tag, fork_assets = resolved
             manifest = _fetch_release_json_asset(fork_assets, LLAMA_CPP_PREBUILT_MANIFEST_ASSET)
             fork_checksums = _fetch_release_json_asset(fork_assets, LLAMA_CPP_PREBUILT_SHA256_ASSET) or {}
             fork_checksums = fork_checksums.get("artifacts", {})
             # 1: GPU bundle, only with a usable GPU target (or macOS Metal).
             # Probe the GPU target once and reuse it inside _select_gpu_assets.
-            gpu_target = _detect_gpu_target() if (gpu_support and not is_darwin) else None
+            is_linux = platform.system() == "Linux"
+            gpu_target = _detect_gpu_target() if (not is_darwin and (gpu_support or is_linux)) else None
             if gpu_support and (is_darwin or gpu_target is not None):
                 _extend(fork_repo, fork_tag, fork_checksums, fork_assets,
                         _select_gpu_assets(fork_tag, fork_assets, manifest, target = gpu_target))
+            elif is_linux and gpu_target is not None and gpu_target[0] == "cuda":
+                # 1b: a CPU-oriented install (GGUF export) on a Linux CUDA host. The CUDA
+                # bundle ships the same llama-quantize plus llama-cli / llama-server that
+                # then offload with -ngl; the CPU bundle only computes on the CPU. Kept only
+                # if its CUDA backend sees a GPU here, else the CPU bundle below is next.
+                _extend(fork_repo, fork_tag, fork_checksums, fork_assets,
+                        _select_gpu_assets(fork_tag, fork_assets, manifest, target = gpu_target),
+                        needs_cuda = True)
             # 2: CPU bundle -- the final prebuilt fallback for CPU-oriented
             # installs. Skipped for an explicit GPU request so a failed GPU
             # prebuilt compiles a GPU-enabled build (the pre-prebuilt behavior)
@@ -2241,7 +2455,7 @@ def _install_llama_cpp_prebuilt(llama_cpp_folder, gpu_support = False, print_out
                            "falling back to source build.")
             return None
 
-        for repo, tag, checksums, source_assets, asset_name, asset_url in attempts:
+        for repo, tag, checksums, source_assets, asset_name, asset_url, needs_cuda in attempts:
             print(f"Unsloth: Installing prebuilt llama.cpp {tag} ({asset_name}) - skipping compilation.")
             try:
                 result = _stage_prebuilt_install(
@@ -2250,12 +2464,13 @@ def _install_llama_cpp_prebuilt(llama_cpp_folder, gpu_support = False, print_out
                     repo = repo,
                     source_assets = source_assets,
                     checksums = checksums,
+                    **({"require_cuda_device": True} if needs_cuda else {}),
                 )
             except Exception as e:
                 logger.warning("Unsloth: Prebuilt %s failed (%s) - trying next option.", asset_name, e)
                 continue
             try:
-                try_execute(f"{check_pip()} install gguf protobuf sentencepiece mistral_common", print_output = print_output)
+                try_execute(_pip_install_command(check_pip(), "gguf protobuf sentencepiece mistral_common"), print_output = print_output)
             except Exception as e:
                 logger.warning("Unsloth: Converter dependency install failed (%s); conversion self-heals if needed.", e)
             return result
@@ -2263,6 +2478,69 @@ def _install_llama_cpp_prebuilt(llama_cpp_folder, gpu_support = False, print_out
     except Exception as e:
         logger.warning("Unsloth: Prebuilt llama.cpp install failed (%s) - falling back to source build.", e)
         return None
+
+
+# The source build's last resort when no release source can be placed: the fork's default branch.
+LLAMA_CPP_FORK_GIT_URL = f"https://github.com/{LLAMA_CPP_FORK_REPO}"
+# UNSLOTH_LLAMA_TAG pin -> (tag, assets) of the release the prebuilt install resolved, so a source build that
+# follows a failed prebuilt compiles that same release.
+_PREBUILT_RESOLVED_RELEASE = {}
+
+
+def _source_build_release():
+    """(tag, assets) of the unslothai/llama.cpp release a source build compiles: the one the prebuilt install
+    resolved in this process, else resolved the same way now (UNSLOTH_LLAMA_TAG, else the latest). None when no
+    release resolves."""
+    pin = os.environ.get("UNSLOTH_LLAMA_TAG", "").strip()
+    if pin in _PREBUILT_RESOLVED_RELEASE:
+        return _PREBUILT_RESOLVED_RELEASE[pin]
+    return _resolve_llama_cpp_release(LLAMA_CPP_PUBLISHED_RELEASES_API)
+
+
+def _install_fork_release_source(llama_cpp_folder):
+    """Place the unslothai/llama.cpp release's source tree at llama_cpp_folder for a source build. Returns the tag,
+    or None with nothing written.
+
+    The tree comes from the release's llama.cpp-source-<tag>.tar.gz, verified against the sha256 the release
+    publishes: the upstream base plus the merged pins that its prebuilt binaries and converter were built from. The
+    fork's git tags mark its scripts branch, not that merged tree, so a `git clone --branch <tag>` would compile
+    something else."""
+    if os.path.exists(llama_cpp_folder):
+        try:
+            if os.listdir(llama_cpp_folder): return None
+            os.rmdir(llama_cpp_folder)
+        except OSError:
+            return None
+    release = _source_build_release()
+    if release is None:
+        return None
+    tag, assets = release
+    try:
+        assets, checksums = _fork_release_source_assets(tag, assets)
+        expected_sha256 = _published_source_sha256(checksums, tag)
+        if not expected_sha256:
+            raise RuntimeError(f"the release publishes no sha256 for {_fork_source_asset_name(tag)}")
+        parent_dir = os.path.dirname(llama_cpp_folder) or "."
+        os.makedirs(parent_dir, exist_ok = True)
+        with tempfile.TemporaryDirectory(prefix = ".llama_cpp_source_", dir = parent_dir) as staging:
+            archive_path = os.path.join(staging, "source.tar.gz")
+            _download_archive(_converter_source_url(tag, assets), archive_path)
+            actual = _sha256_file(archive_path)
+            if actual != expected_sha256.strip().lower():
+                raise RuntimeError(f"sha256 mismatch for {_fork_source_asset_name(tag)}: "
+                                   f"expected {expected_sha256}, got {actual}")
+            extract_dir = os.path.join(staging, "extracted")
+            os.makedirs(extract_dir)
+            _extract_archive(archive_path, extract_dir)
+            root = _single_extracted_root(extract_dir)
+            if not all(os.path.isdir(os.path.join(root, d)) for d in ("src", "ggml", "common")):
+                raise RuntimeError(f"{_fork_source_asset_name(tag)} is not a llama.cpp source tree")
+            shutil.move(root, llama_cpp_folder)
+    except Exception as e:
+        logger.warning(f"Unsloth: Could not use the {LLAMA_CPP_FORK_REPO} {tag} source archive ({e}); "
+                       f"cloning {LLAMA_CPP_FORK_GIT_URL} instead.")
+        return None
+    return tag
 
 
 def _maybe_install_llama_cpp_prebuilt(llama_cpp_folder, gpu_support = False, print_output = False):
@@ -2287,7 +2565,7 @@ def _ensure_converter_python_deps(print_output = False):
         except (ImportError, ValueError):
             return True
     if _auto_install_enabled() and any(map(_missing, _CONVERTER_PYTHON_IMPORTS)):
-        try_execute(f"{check_pip()} install gguf protobuf sentencepiece mistral_common", print_output = print_output)
+        try_execute(_pip_install_command(check_pip(), "gguf protobuf sentencepiece mistral_common"), print_output = print_output)
 pass
 
 
@@ -2420,19 +2698,25 @@ def install_llama_cpp(
         parent_dir = os.path.dirname(llama_cpp_folder)
         if parent_dir:
             os.makedirs(parent_dir, exist_ok=True)
-        print("Unsloth: Cloning llama.cpp repository...")
-        # H2: Quote path to handle spaces in directory names
-        quoted_folder = shlex.quote(llama_cpp_folder) if not IS_WINDOWS else f'"{llama_cpp_folder}"'
-        try_execute_with_auto_install(
-            f"git clone https://github.com/ggml-org/llama.cpp {quoted_folder}",
-            **kwargs
-        )
+        # Always unslothai/llama.cpp: the source of the release a prebuilt install would use, else the fork's
+        # default branch.
+        source_tag = _install_fork_release_source(llama_cpp_folder)
+        if source_tag is not None:
+            print(f"Unsloth: Using the {LLAMA_CPP_FORK_REPO} {source_tag} source.")
+        else:
+            print(f"Unsloth: Cloning {LLAMA_CPP_FORK_REPO}...")
+            # H2: Quote path to handle spaces in directory names
+            quoted_folder = shlex.quote(llama_cpp_folder) if not IS_WINDOWS else f'"{llama_cpp_folder}"'
+            try_execute_with_auto_install(
+                f"git clone {LLAMA_CPP_FORK_GIT_URL} {quoted_folder}",
+                **kwargs
+            )
     pass
 
     pip = check_pip()
 
     # Install Python packages (only if not already satisfied)
-    try_execute(f"{pip} install gguf protobuf sentencepiece mistral_common", **kwargs)
+    try_execute(_pip_install_command(pip, "gguf protobuf sentencepiece mistral_common"), **kwargs)
     if just_clone_repo: return llama_cpp_folder
 
     if needs_build:
@@ -2454,10 +2738,6 @@ def install_llama_cpp(
         # Aligned with setup.ps1 Phase 4 build logic
         try:
             build_dir = os.path.join(llama_cpp_folder, "build")
-
-            # Clean up any partial build
-            if os.path.exists(build_dir):
-                shutil.rmtree(build_dir)
 
             # Detect Visual Studio generator
             cmake_generator, vs_install_path = _find_visual_studio()
@@ -2488,31 +2768,47 @@ def install_llama_cpp(
                     "-DLLAMA_OPENSSL=ON",  # Defined in common/CMakeLists.txt
                 ])
 
-            if print_output:
-                print(f"Unsloth: cmake configure with {cmake_generator}")
-                print(f"Unsloth: cmake args: {' '.join(cmake_args)}")
-
-            result = subprocess.run(cmake_args, capture_output=True, text=True, encoding="utf-8", errors="replace")
-            if result.returncode != 0:
-                raise RuntimeError(
-                    f"cmake configure failed (exit {result.returncode}):\n"
-                    f"{result.stdout}\n{result.stderr}"
-                )
-
             # cmake build
             build_cmd = [
                 "cmake", "--build", build_dir, "--config", "Release",
                 f"-j{cpu_count}", "--target",
             ] + list(llama_cpp_targets)
 
-            if print_output: print("Unsloth: Building llama.cpp (this may take several minutes)...")
+            no_ui_flags = _llama_cpp_no_ui_flags(llama_cpp_folder)
+            no_ui = _llama_cpp_no_ui_requested()
+            if no_ui: _llama_cpp_no_ui_notice(_llama_cpp_no_ui_reason(), no_ui_flags)
+            while True:
+                configure_args = cmake_args + (no_ui_flags if no_ui else [])
+                try:
+                    # Clean up any partial build
+                    if os.path.exists(build_dir):
+                        shutil.rmtree(build_dir)
 
-            result = subprocess.run(build_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-            if result.returncode != 0:
-                raise RuntimeError(
-                    f"cmake build failed (exit {result.returncode}):\n"
-                    f"{result.stdout}\n{result.stderr}"
-                )
+                    if print_output:
+                        print(f"Unsloth: cmake configure with {cmake_generator}")
+                        print(f"Unsloth: cmake args: {' '.join(configure_args)}")
+
+                    result = subprocess.run(configure_args, capture_output=True, text=True, encoding="utf-8", errors="replace")
+                    if result.returncode != 0:
+                        raise RuntimeError(
+                            f"cmake configure failed (exit {result.returncode}):\n"
+                            f"{result.stdout}\n{result.stderr}"
+                        )
+
+                    if print_output: print("Unsloth: Building llama.cpp (this may take several minutes)...")
+
+                    result = subprocess.run(build_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+                    if result.returncode != 0:
+                        raise RuntimeError(
+                            f"cmake build failed (exit {result.returncode}):\n"
+                            f"{result.stdout}\n{result.stderr}"
+                        )
+                    break
+                except RuntimeError as e:
+                    if no_ui or not _is_llama_cpp_ui_failure(str(e)): raise
+                    build_errors.append(f"Windows cmake build with web UI failed: {str(e)}")
+                    no_ui = True
+                    _llama_cpp_no_ui_notice("llama.cpp web UI asset download failed; retrying the build once without it", no_ui_flags)
 
             # On Windows, binaries stay in build/bin/Release/ — no copy needed
             build_success = True
@@ -2575,23 +2871,36 @@ def install_llama_cpp(
                         f" -DOPENSSL_CRYPTO_LIBRARY={crypto_path}"
                     )
 
-                # LLAMA_CURL is deprecated upstream (ggml-org/llama.cpp#18791),
-                # so we pass ignore_deprecation=True to handle any deprecation warnings.
-                try_execute(
-                    cmake_configure,
-                    cwd = llama_cpp_folder,
-                    ignore_deprecation = True,
-                    **kwargs
-                )
-                try_execute(
-                    f"cmake --build build --config Release "\
-                    f"-j{cpu_count} --clean-first --target "\
-                    f"{' '.join(llama_cpp_targets)}",
-                    cwd = llama_cpp_folder,
-                    # Compiler `... is deprecated` warnings are not failures (unsloth#5832).
-                    ignore_deprecation = True,
-                    **kwargs
-                )
+                no_ui_flags = _llama_cpp_no_ui_flags(llama_cpp_folder)
+                no_ui = _llama_cpp_no_ui_requested()
+                if no_ui: _llama_cpp_no_ui_notice(_llama_cpp_no_ui_reason(), no_ui_flags)
+                while True:
+                    try:
+                        if no_ui:
+                            try_execute(f"rm -rf build", cwd = llama_cpp_folder, **kwargs)
+                        # LLAMA_CURL is deprecated upstream (ggml-org/llama.cpp#18791),
+                        # so we pass ignore_deprecation=True to handle any deprecation warnings.
+                        try_execute(
+                            cmake_configure + ("".join(" " + flag for flag in no_ui_flags) if no_ui else ""),
+                            cwd = llama_cpp_folder,
+                            ignore_deprecation = True,
+                            **kwargs
+                        )
+                        try_execute(
+                            f"cmake --build build --config Release "\
+                            f"-j{cpu_count} --clean-first --target "\
+                            f"{' '.join(llama_cpp_targets)}",
+                            cwd = llama_cpp_folder,
+                            # Compiler `... is deprecated` warnings are not failures (unsloth#5832).
+                            ignore_deprecation = True,
+                            **kwargs
+                        )
+                        break
+                    except RuntimeError as e:
+                        if no_ui or not _is_llama_cpp_ui_failure(str(e)): raise
+                        build_errors.append(f"CMake build with web UI failed: {str(e)}")
+                        no_ui = True
+                        _llama_cpp_no_ui_notice("llama.cpp web UI asset download failed; retrying the build once without it", no_ui_flags)
                 # Move compiled objects to main folder.
                 # Remove only the target binaries first to avoid
                 # "same file" errors when symlinks point into build/bin/.
@@ -4146,9 +4455,10 @@ def _converter_is_trusted_local(script_path):
     export points it at the llama.cpp it has just installed, which is routing and
     not a judgement about the converter, so internal_scripts_dir_pin marks that
     case and it gets no exemption either. When no prebuilt is available install_llama_cpp falls
-    back to an unpinned `git clone` of upstream master, and
+    back to a source build of unslothai/llama.cpp (a release's source archive, or
+    an unpinned `git clone` of the fork's default branch), and
     _resolve_bundle_convert_script accepts that checkout on the strength of a
-    conversion/ package alone. A converter fetched automatically from upstream is
+    conversion/ package alone. A converter fetched automatically like that is
     not a converter the user pinned, so it gets no exemption.
 
     UNSLOTH_PREBUILT_INFO.json is NOT accepted, though it used to be. The marker
@@ -6695,11 +7005,12 @@ def quantize_gguf(
         return shlex.quote(s)
 
     # Q2_K_L is an Unsloth preset (q2_k base + selective upcasts), not a native
-    # llama.cpp ftype. Recipe: token_embd->Q4_K, output->Q6_K, every
-    # ffn_down/ffn_down_exps->Q3_K. llama-quantize matches --tensor-type via
-    # regex_search first-match-wins, so chain the more-specific MoE pattern
-    # first; the leading `\.` anchors on the GGUF path separator so the
-    # override doesn't leak into other tensors containing "ffn_down".
+    # llama.cpp ftype. Recipe: token_embd->Q6_K, output->Q6_K, every
+    # ffn_down/ffn_down_exps->Q3_K. token_embd must not go below Q6_K: on a
+    # tied-embedding GGUF (no output.weight) --token-embedding-type also sets
+    # the shared LM head, so Q4_K would leave Q2_K_L worse than plain q2_k.
+    # --tensor-type is regex_search first-match-wins: MoE pattern first, and
+    # the leading `\.` keeps it off other tensors containing "ffn_down".
     _display_quant_type = quant_type
     _extra_flags = ""
     _is_q2_k_l_preset = str(quant_type).strip().lower() == "q2_k_l"
@@ -6708,7 +7019,7 @@ def quantize_gguf(
             '--tensor-type "\\.ffn_down_exps=Q3_K" '
             '--tensor-type "\\.ffn_down=Q3_K" '
             '--output-tensor-type Q6_K '
-            '--token-embedding-type Q4_K '
+            '--token-embedding-type Q6_K '
         )
         quant_type = "q2_k"
 
@@ -6734,7 +7045,7 @@ def quantize_gguf(
             print(
                 "Unsloth: Expanding Q2_K_L preset "
                 "(q2_k base, .ffn_down_exps=Q3_K + .ffn_down=Q3_K, "
-                "output=Q6_K, token_embd=Q4_K)."
+                "output=Q6_K, token_embd=Q6_K)."
             )
 
     try:
@@ -7890,14 +8201,21 @@ def check_linux_type():
 pass
 
 
+def _llama_cpp_chat_source_url():
+    """common/chat.cpp on unslothai/llama.cpp, at the installed prebuilt's release tag, else the fork's default
+    branch."""
+    repo, tag = _read_prebuilt_marker(LLAMA_CPP_DEFAULT_DIR)
+    ref = tag if repo == LLAMA_CPP_FORK_REPO and tag else "refs/heads/master"
+    return f"https://raw.githubusercontent.com/{LLAMA_CPP_FORK_REPO}/{ref}/common/chat.cpp"
+
+
 @lru_cache(1)
 def _check_llama_cpp_appended_system_message():
     # See https://github.com/ggml-org/llama.cpp/issues/18323
     # See https://docs.unsloth.ai/basics/inference-and-deployment/llama-server-and-openai-endpoint#llama-server-quirks
-    llama_cpp_chat_file = "https://raw.githubusercontent.com/ggml-org/llama.cpp/refs/heads/master/common/chat.cpp"
     llama_cpp_appended = '''Respond in JSON format, either with `tool_call` (a request to call tools) or with `response` reply to the user's request'''
     try:
-        check = requests.get(llama_cpp_chat_file, timeout = 5)
+        check = requests.get(_llama_cpp_chat_source_url(), timeout = 5)
         check.raise_for_status()
         if llama_cpp_appended in check.content.decode("utf-8"):
             logger.info("llama.cpp appends an extra system message for tools. You should consider this.")

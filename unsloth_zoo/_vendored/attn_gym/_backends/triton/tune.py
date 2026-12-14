@@ -40,6 +40,17 @@ def _autotune_enabled() -> bool:
     return os.environ.get("UNSLOTH_ATTN_GYM_AUTOTUNE", "1") != "0"
 
 
+def _deterministic() -> bool:
+    # Modified by Unsloth: tile sizes change the accumulation order, so a timing-picked config can differ
+    # between processes; deterministic algorithms pin the first config that launches instead.
+    try:
+        import torch
+
+        return torch.are_deterministic_algorithms_enabled()
+    except Exception:
+        return False
+
+
 def _capturing() -> bool:
     try:
         import torch
@@ -89,7 +100,7 @@ class TritonTuner:
         return list(configs) or list(self._configs)
 
     def _run(self, grid: Grid, args: dict[str, Any]) -> None:
-        key = self._key(args)
+        key = (_deterministic(), *self._key(args))
         winner = self._winners.get(key)
         if winner is not None:
             self._launch(winner, grid, args)
@@ -112,7 +123,7 @@ class TritonTuner:
 
     def _select(self, grid: Grid, args: dict[str, Any], restore) -> tuple[triton.Config, bool]:
         candidates = self._candidates(args)
-        timed = _autotune_enabled() and len(candidates) > 1 and not _capturing()
+        timed = _autotune_enabled() and len(candidates) > 1 and not _capturing() and not _deterministic()
         best, best_ms, last_error = None, float("inf"), None
         for config in candidates:
             try:

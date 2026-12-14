@@ -146,7 +146,12 @@ def patch_deepseek_v41_gradient_checkpointing():
         return
     layer_cls = getattr(modeling, "DeepseekV41DecoderLayer", None)
     pretrained_cls = getattr(modeling, "DeepseekV41PreTrainedModel", None)
-    if layer_cls is None or pretrained_cls is None or getattr(layer_cls.__call__, "_unsloth_patched", False):
+    if layer_cls is None or pretrained_cls is None:
+        return
+    if getattr(layer_cls.__call__, "_unsloth_patched", False):
+        # A compiled cache keeps the decoder layer but replaces the indexer class after this first ran: wrap the new
+        # one too (its post_compile run), else every recompute scores the indexer again.
+        _replay_indexer_selection(getattr(modeling, "DeepseekV41Indexer", None))
         return
     try:
         from transformers.modeling_layers import GradientCheckpointingLayer
@@ -160,13 +165,16 @@ def patch_deepseek_v41_gradient_checkpointing():
         return
     base_call = GradientCheckpointingLayer.__call__
 
-    def __call__(self, *args, **kwargs):
+    def stateful_call(*args, **kwargs):
         shared = kwargs.get("shared")
         # The native module passes a DeepseekV41GroupState (not a dict, so FSDP2 cannot rebuild it); replay copies it alike.
-        stateful = isinstance(shared, dict) or all(
+        return shared is not None and (isinstance(shared, dict) or all(
             callable(getattr(shared, name, None)) for name in ("copy", "clear", "update", "items")
-        )
-        if not (self.gradient_checkpointing and self.training) or shared is None or not stateful:
+        ))
+
+    def __call__(self, *args, **kwargs):
+        shared = kwargs.get("shared")
+        if not (self.gradient_checkpointing and self.training) or not stateful_call(*args, **kwargs):
             with _compressor_lora(self):
                 return base_call(self, *args, **kwargs)
         _warm_triton_moe_configs(self, args[0] if args else kwargs.get("hidden_states"))
@@ -217,6 +225,8 @@ def patch_deepseek_v41_gradient_checkpointing():
     _pooled_reads_weight(getattr(modeling, "DeepseekV41Compressor", None))
     _ORIGINAL_COMPRESSOR.append(getattr(modeling, "DeepseekV41Compressor", None))
     __call__._unsloth_patched = True
+    # Read by block_swap_layer_major: such calls always checkpoint non-reentrantly.
+    __call__._unsloth_non_reentrant_call = lambda args, kwargs: stateful_call(*args, **kwargs)
     layer_cls.__call__ = __call__
     pretrained_cls.supports_gradient_checkpointing = True
     # transformers#49249 copied the old flag onto each subclass at creation; only the new name still inherits.

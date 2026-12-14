@@ -85,7 +85,11 @@ def gdn_gate_chunk_cumsum_scalar_kernel(
     else:
         bos, eos = i_b * T, i_b * T + T
 
-    o_t = i_t * BT + tl.arange(0, BT)
+    # Reverse cumsum via reversed indices + forward tl.cumsum (upstream fla 6d9a924): no sum - cumsum cancellation.
+    if REVERSE:
+        o_t = i_t * BT + (BT - 1 - tl.arange(0, BT))
+    else:
+        o_t = i_t * BT + tl.arange(0, BT)
     m_t = o_t < T
     p_g = g + bos * H + i_h + o_t * H
     p_o = o + bos * H + i_h + o_t * H
@@ -95,11 +99,10 @@ def gdn_gate_chunk_cumsum_scalar_kernel(
         b_g = b_g + tl.load(dt_bias + i_h).to(tl.float32)
     b_A = tl.load(A_log + i_h).to(tl.float32)
     b_gate = -exp(b_A) * softplus(b_g)
+    if REVERSE:  # reversed loads put the masked tail first; softplus(0) != 0
+        b_gate = tl.where(m_t, b_gate, 0.0)
 
     b_o = tl.cumsum(b_gate, axis=0)
-    if REVERSE:
-        b_z = tl.sum(b_gate, axis=0)
-        b_o = -b_o + b_z[None] + b_gate
     if HAS_SCALE:
         b_o *= scale
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_t)
@@ -217,9 +220,10 @@ def gdn_gate_bwd(
         BT=BT,
     )
 
+    # Unsloth: reduce the bias gradient from the fp32 dg, before the downcast to g.dtype.
+    dbias = dg.view(-1, H).sum(0).to(dt_bias) if dt_bias is not None else None
     dg = dg.view_as(g).type_as(g)
     dA = dA.sum(0).view_as(A_log).type_as(A_log)
-    dbias = dg.view(-1, H).sum(0).to(dt_bias) if dt_bias is not None else None
 
     return dg, dA, dbias
 

@@ -46,6 +46,11 @@ import types
 
 # fp32 bounds assume IEEE fp32 matmuls; mlx reads this once, and its own test suite disables TF32 the same way.
 os.environ["MLX_ENABLE_TF32"] = "0"
+# A test worker runs thousands of unrelated workloads in one process. glibc heap reuse (fit_cpu_allocator, set by
+# install_cpu_training_defaults and on `import unsloth` on CPU) never trims or mmaps, so every size a test ever
+# freed stays resident and the worker grows far past any one test's peak: 11.9 GB against 3.5 GB over this suite,
+# which runs a 16 GB CI runner out of memory. tests/test_cpu_heap_reuse.py checks the allocator in subprocesses.
+os.environ.setdefault("UNSLOTH_CPU_HEAP_REUSE", "0")
 
 
 def _has_real_accelerator() -> bool:
@@ -184,6 +189,8 @@ def _patch_torch_cuda_for_import() -> None:
             total_memory = 80 * 1024 ** 3
             multi_processor_count = 108
             name = "stub"
+            # Inductor's cache key reads gcnArchName whenever torch.version.cuda is None (CPU wheels included).
+            gcnArchName = "stub"
         torch.cuda.get_device_properties = lambda *a, **k: _StubDeviceProps()  # type: ignore[assignment]
     except Exception:
         pass
@@ -276,6 +283,23 @@ def _restore_hidden_states_flag():
             _os.environ.pop(name, None)
         else:
             _os.environ[name] = value
+
+
+# TrainingArguments(bf16=True) exports ACCELERATE_MIXED_PRECISION process-wide; reset it per test or later fp32 trainers get autocast.
+_SESSION_ACCELERATE_ENV = {k: v for k, v in _os.environ.items() if k.startswith("ACCELERATE_")}
+
+
+def _reset_accelerate_env():
+    for key in [k for k in _os.environ if k.startswith("ACCELERATE_")]:
+        del _os.environ[key]
+    _os.environ.update(_SESSION_ACCELERATE_ENV)
+
+
+@_pytest.fixture(autouse = True)
+def _isolate_accelerate_env():
+    _reset_accelerate_env()
+    yield
+    _reset_accelerate_env()
 
 
 @_pytest.fixture(autouse = True)
@@ -387,6 +411,14 @@ def _enable_compile(monkeypatch):
         for flag, enabled in _COMPILE_SWITCH_FLAGS.items():
             if isinstance(getattr(module, flag, None), bool):
                 monkeypatch.setattr(module, flag, enabled)
+    # common picks its compile wrappers once at import: under the switch they are frozen as noop.
+    import functools
+    common = sys.modules["unsloth_zoo.temporary_patches.common"]
+    if common._torch_compile is common.noop:
+        options = common.torch_compile_options
+        monkeypatch.setattr(common, "torch_compile", functools.partial(common._compile_or_fall_back, options = options))
+        monkeypatch.setattr(common, "_raw_torch_compile", functools.partial(common.torch.compile, options = options))
+        monkeypatch.setattr(common, "_torch_compile", functools.partial(common._compile_or_fall_back))
 
 
 # A sys.modules swap left unrestored breaks later imports (bitsandbytes.functional stub, -n 4); only

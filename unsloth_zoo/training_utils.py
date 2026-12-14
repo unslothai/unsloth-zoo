@@ -537,6 +537,13 @@ def prepare_model_for_training(
     assert(type(train_lm_head) is bool)
     assert(type(float32_mixed_precision) is bool)
 
+    # ROCm gfx1151 Linux LoRA: training GEMMs on hipBLASLt; UNSLOTH_ROCM_PREFER_ROCBLAS=1 keeps rocBLAS (rocm_blas.py).
+    try:
+        from .rocm_blas import apply_training_blas_backend
+        apply_training_blas_backend(torch, model = model, full_finetuning = full_finetuning)
+    except Exception:
+        pass
+
     dtype = _get_dtype(dtype_from_config(model.config))
     mixed_precision_dtype = torch.float32
     if dtype == torch.float16:
@@ -769,6 +776,12 @@ def prepare_model_for_training(
         pass
     pass
 
+    # Last, so the cache key sees final dtypes and the backward watcher a trainable parameter.
+    try:
+        from .rocm_tunableop import install_tunableop
+        install_tunableop(torch, model)
+    except Exception:
+        pass
     return model
 pass
 

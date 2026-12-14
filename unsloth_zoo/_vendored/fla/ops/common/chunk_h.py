@@ -10,7 +10,7 @@ import triton
 import triton.language as tl
 
 from fla.ops.utils import prepare_chunk_offsets
-from fla.ops.utils.op import exp2
+from fla.ops.utils.op import exp2, unflatten_program_id
 from fla.utils import LONG_INDEXING_THRESHOLD, autotune_cache_kwargs, check_shared_mem
 
 BKV_LIST = [32, 64] if check_shared_mem() else [16, 32]
@@ -29,7 +29,7 @@ BKV_LIST = [32, 64] if check_shared_mem() else [16, 32]
         for num_warps in [1, 2, 4, 8]
         for num_stages in [2, 3, 4]
     ],
-    key=['BT', 'USE_G', 'USE_GK', 'USE_GV', 'STATE_V_FIRST'],
+    key=['BT', 'USE_G', 'USE_GK', 'USE_GV', 'STATE_V_FIRST', 'K', 'V'],
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -63,7 +63,8 @@ def chunk_fwd_kernel_h(
     STATE_V_FIRST: tl.constexpr,  # state layout is [V, K]
     LONG_INDEXING: tl.constexpr = False,  # int64 offsets
 ):
-    i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    # Unsloth: 1-D grid; CUDA caps grid y / z at 65535, which packed varlen N * H can exceed.
+    i_k, i_v, i_nh = unflatten_program_id(tl.cdiv(K, BK), tl.cdiv(V, BV))
     i_n, i_h = i_nh // H, i_nh % H
     if IS_VARLEN:
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int32), tl.load(cu_seqlens + i_n + 1).to(tl.int32)
@@ -130,7 +131,9 @@ def chunk_fwd_kernel_h(
         if USE_G_GAMMA:
             b_g_last = b_gamma * min(BT, T - i_t_int64 * BT)
             b_h *= exp2(b_g_last)
-            b_v = (b_v * exp2(b_g_last - b_g)[:, None]).to(b_v.dtype)
+            # Unsloth: past the end of a partial chunk b_g_last - b_g > 0 and exp2 can
+            # overflow; 0 * inf would then poison h with NaN. Mask those rows out.
+            b_v = (b_v * tl.where(m_t, exp2(b_g_last - b_g), 0)[:, None]).to(b_v.dtype)
 
         # vector decay, h = Diag(gk) @ h
         if USE_GK:
@@ -176,7 +179,7 @@ def chunk_fwd_kernel_h(
         for num_warps in [1, 2, 4, 8]
         for num_stages in [2, 3, 4]
     ],
-    key=['BT', 'USE_G', 'USE_GK', 'USE_GV', 'STATE_V_FIRST'],
+    key=['HQ', 'H', 'K', 'V', 'BT', 'USE_G', 'USE_GK', 'USE_GV', 'IS_VARLEN', 'STATE_V_FIRST'],
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -213,7 +216,7 @@ def chunk_bwd_kernel_dh(
     STATE_V_FIRST: tl.constexpr,  # state layout is [V, K]
     LONG_INDEXING: tl.constexpr = False,  # int64 offsets
 ):
-    i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    i_k, i_v, i_nh = unflatten_program_id(tl.cdiv(K, BK), tl.cdiv(V, BV))
     i_n, i_hq = i_nh // HQ, i_nh % HQ
     i_h = i_hq // NG
     if IS_VARLEN:
@@ -325,6 +328,7 @@ def chunk_fwd_h(
     chunk_size: int = 64,
     split_size: int | None = None,
     states_in_fp32: bool = False,
+    chunk_indices: torch.LongTensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, H, K, V = *k.shape, v.shape[-1]
     BT = chunk_size
@@ -335,13 +339,15 @@ def chunk_fwd_h(
         N, NS, split_offsets = B, triton.cdiv(T, BS), None
     else:
         split_offsets = prepare_chunk_offsets(cu_seqlens, BS)
-        N, NS = len(cu_seqlens) - 1, split_offsets[-1].item()
+        N = len(cu_seqlens) - 1
+        # Unsloth: chunk_indices has one row per chunk, so its length gives NS without a device sync.
+        NS = len(chunk_indices) if BS == BT and chunk_indices is not None else split_offsets[-1].item()
 
     # `state_v_first` stores the states in V-first `[V, K]` layout instead of `[K, V]`
     state_shape = (V, K) if state_v_first else (K, V)
     h = k.new_empty(B, NS, H, *state_shape, dtype=k.dtype if not states_in_fp32 else torch.float)
     ht = k.new_empty(N, H, *state_shape, dtype=torch.float) if output_final_state else None
-    def grid(meta): return (triton.cdiv(K, meta['BK']), triton.cdiv(V, meta['BV']), N * H)
+    def grid(meta): return (triton.cdiv(K, meta['BK']) * triton.cdiv(V, meta['BV']) * N * H,)
     chunk_fwd_kernel_h[grid](
         k=k,
         v=v,
@@ -387,6 +393,7 @@ def chunk_bwd_dh(
     chunk_size: int = 64,
     split_size: int | None = None,
     states_in_fp32: bool = False,
+    chunk_indices: torch.LongTensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, H, K, V = *k.shape, v.shape[-1]
     HQ = q.shape[2]
@@ -399,7 +406,8 @@ def chunk_bwd_dh(
         N, NS, split_offsets = B, triton.cdiv(T, BS), None
     else:
         split_offsets = prepare_chunk_offsets(cu_seqlens, BS)
-        N, NS = len(cu_seqlens) - 1, split_offsets[-1].item()
+        N = len(cu_seqlens) - 1
+        NS = len(chunk_indices) if BS == BT and chunk_indices is not None else split_offsets[-1].item()
     NG = HQ // H
 
     # `state_v_first` stores the states in V-first `[V, K]` layout instead of `[K, V]`
@@ -407,7 +415,7 @@ def chunk_bwd_dh(
     dh = k.new_empty(B, NS, HQ, *state_shape, dtype=k.dtype if not states_in_fp32 else torch.float)
     dh0 = torch.empty_like(h0, dtype=torch.float) if h0 is not None else None
 
-    def grid(meta): return (triton.cdiv(K, meta['BK']), triton.cdiv(V, meta['BV']), N * H)
+    def grid(meta): return (triton.cdiv(K, meta['BK']) * triton.cdiv(V, meta['BV']) * N * H,)
     chunk_bwd_kernel_dh[grid](
         q=q,
         g=g,

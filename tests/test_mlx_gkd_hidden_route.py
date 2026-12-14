@@ -1,0 +1,185 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+import types
+
+import pytest
+
+mx = pytest.importorskip("mlx.core", reason="needs real MLX")
+nn = pytest.importorskip("mlx.nn", reason="needs real MLX")
+qwen2 = pytest.importorskip("mlx_lm.models.qwen2", reason="needs mlx-lm")
+
+from mlx_simulation import mlx_is_simulated  # noqa: E402
+
+if mlx_is_simulated():
+    pytest.skip(reason = "needs real MLX, the torch shim is installed", allow_module_level = True)
+
+from mlx.utils import tree_flatten  # noqa: E402
+
+from unsloth_zoo.mlx import distill  # noqa: E402
+
+
+def _model(vocab, tied, seed, hidden = 64):
+    mx.random.seed(seed)
+    model = qwen2.Model(qwen2.ModelArgs(
+        model_type = "qwen2", hidden_size = hidden, num_hidden_layers = 2, intermediate_size = hidden * 2,
+        num_attention_heads = 4, num_key_value_heads = 2, rms_norm_eps = 1e-6, vocab_size = vocab,
+        tie_word_embeddings = tied,
+    ))
+    mx.eval(model.parameters())
+    return model
+
+
+def _loss_fn(monkeypatch, route, student, teacher, beta, chunk, temperature, seq):
+    monkeypatch.setenv(distill.HIDDEN_HEAD_ENV, "1" if route else "0")
+    args = types.SimpleNamespace(
+        gkd_beta = beta, gkd_temperature = temperature, gkd_chunk_size = chunk,
+        max_seq_length = seq, gkd_skip_memory_preflight = True,
+    )
+    fn = distill.build_gkd_loss_fn(
+        teacher, args, vocab_size = 1, batch_size = 1, resident_bytes = 0, system_bytes = 1 << 50,
+        student_model = student,
+    )
+    assert fn._unsloth_gkd_hidden_route is route
+    return fn
+
+
+def _step(fn, student, batch, lengths):
+    value_and_grad = nn.value_and_grad(student, lambda m, b, n: fn(m, b, n)[0])
+    mx.eval(student.parameters())
+    mx.synchronize()
+    mx.clear_cache()
+    mx.reset_peak_memory()
+    loss, grads = value_and_grad(student, batch, lengths)
+    ntoks = fn(student, batch, lengths)[1]
+    mx.eval(loss, grads, ntoks)
+    return loss.item(), ntoks.item(), dict(tree_flatten(grads)), mx.get_peak_memory()
+
+
+@pytest.mark.parametrize("tied", [True, False])
+@pytest.mark.parametrize("frozen_head", [False, True])
+@pytest.mark.parametrize("beta", [0.0, 0.5, 1.0])
+@pytest.mark.parametrize("chunk, temperature", [(8, 1.0), (0, 1.0), (16, 2.0)])
+def test_hidden_route_matches_logits_route(monkeypatch, tied, frozen_head, beta, chunk, temperature):
+    student, teacher = _model(256, tied, 0), _model(256, tied, 1)
+    teacher.freeze()
+    if frozen_head:
+        # A tied head is the embedding, so freezing the embedding freezes both.
+        student.model.embed_tokens.freeze()
+        if not tied:
+            student.lm_head.freeze()
+    mx.random.seed(3)
+    batch = mx.random.randint(0, 256, (3, 40))
+    lengths = mx.array([[5, 40], [12, 27], [1, 9]])
+    base = _step(_loss_fn(monkeypatch, False, student, teacher, beta, chunk, temperature, 40), student, batch, lengths)
+    head = _step(_loss_fn(monkeypatch, True, student, teacher, beta, chunk, temperature, 40), student, batch, lengths)
+    assert head[1] == base[1]
+    assert head[0] == pytest.approx(base[0], rel = 1e-5, abs = 1e-7)
+    assert set(head[2]) == set(base[2])
+    assert (not frozen_head) == any("embed_tokens" in k or "lm_head" in k for k in head[2])
+    for name, grad in base[2].items():
+        scale = float(mx.abs(grad).max().item()) + 1e-12
+        assert float(mx.abs(head[2][name] - grad).max().item()) / scale < 1e-4, name
+
+
+def test_hidden_route_lowers_the_peak(monkeypatch):
+    student, teacher = _model(32000, True, 0), _model(32000, True, 1)
+    teacher.freeze()
+    mx.random.seed(3)
+    batch = mx.random.randint(0, 32000, (2, 513))
+    lengths = mx.array([[128, 512], [128, 512]])
+    # Without memory pressure MLX keeps finished chunks' buffers until their command buffers retire (Metal measured
+    # 0.95x here); under a limit eval waits for them, so the peak is the live set a memory-bound Mac sees.
+    previous = mx.set_memory_limit(64 << 20)
+    try:
+        base = _step(_loss_fn(monkeypatch, False, student, teacher, 0.5, 128, 1.0, 513), student, batch, lengths)
+        head = _step(_loss_fn(monkeypatch, True, student, teacher, 0.5, 128, 1.0, 513), student, batch, lengths)
+    finally:
+        mx.set_memory_limit(previous)
+    assert head[0] == pytest.approx(base[0], rel = 1e-5)
+    assert head[3] < 0.8 * base[3], (head[3], base[3])
+
+
+class _Toy(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.emb = nn.Embedding(64, 16)
+        self.head = nn.Linear(16, 64)
+
+    def __call__(self, ids):
+        return self.head(self.emb(ids))
+
+
+def test_unknown_layout_keeps_the_logits_route(monkeypatch):
+    toy, teacher = _Toy(), _model(64, True, 1, hidden = 16)
+    fn = _loss_fn(monkeypatch, False, toy, teacher, 0.5, 8, 1.0, 16)
+    batch = mx.random.randint(0, 64, (2, 16))
+    loss, ntoks = fn(toy, batch, mx.array([[1, 16], [3, 10]]))
+    assert mx.isfinite(loss).item() and ntoks.item() == 15 + 7
+    monkeypatch.setenv(distill.HIDDEN_HEAD_ENV, "1")
+    assert distill._gkd_head_spec(toy) is None
+
+
+def test_without_student_model_keeps_the_logits_route(monkeypatch):
+    monkeypatch.setenv(distill.HIDDEN_HEAD_ENV, "1")
+    teacher = _model(64, True, 1, hidden = 16)
+    args = types.SimpleNamespace(gkd_beta = 0.5, gkd_temperature = 1.0, gkd_chunk_size = 8, max_seq_length = 16,
+                                 gkd_skip_memory_preflight = True)
+    fn = distill.build_gkd_loss_fn(teacher, args, vocab_size = 1, batch_size = 1, resident_bytes = 0,
+                                   system_bytes = 1 << 50)
+    assert fn._unsloth_gkd_hidden_route is False
+
+
+def _variant(kind, seed):
+    if kind == "softcap":
+        from mlx_lm.models import gemma2 as m
+        args = dict(model_type = "gemma2", head_dim = 16, final_logit_softcapping = 3.0, attn_logit_softcapping = 50.0,
+                    query_pre_attn_scalar = 16, rms_norm_eps = 1e-6)
+    elif kind == "logit_scale":
+        from mlx_lm.models import cohere as m
+        args = dict(model_type = "cohere", layer_norm_eps = 1e-5, logit_scale = 0.0625)
+    else:
+        m, args = qwen2, dict(model_type = "qwen2", rms_norm_eps = 1e-6, tie_word_embeddings = kind == "quantized_tied")
+    mx.random.seed(seed)
+    model = m.Model(m.ModelArgs(
+        hidden_size = 64, num_hidden_layers = 2, intermediate_size = 128, num_attention_heads = 4,
+        num_key_value_heads = 2, vocab_size = 256, **args,
+    ))
+    mx.eval(model.parameters())
+    if kind.startswith("quantized"):
+        nn.quantize(model, group_size = 32, bits = 4 + 4 * seed)
+    return model
+
+
+@pytest.mark.parametrize("kind", ["softcap", "logit_scale", "quantized_untied", "quantized_tied"])
+def test_hidden_route_head_transforms(monkeypatch, kind):
+    student, teacher = _variant(kind, 0), _variant(kind, 1)
+    teacher.freeze()
+    if kind.startswith("quantized"):
+        from mlx_lm.tuner.utils import linear_to_lora_layers
+
+        student.freeze()
+        linear_to_lora_layers(student, 2, {"rank": 4, "scale": 2.0, "dropout": 0.0, "keys": ["self_attn.q_proj"]})
+    mx.random.seed(3)
+    batch = mx.random.randint(0, 256, (3, 40))
+    lengths = mx.array([[5, 40], [12, 27], [1, 9]])
+    base = _step(_loss_fn(monkeypatch, False, student, teacher, 0.5, 8, 2.0, 40), student, batch, lengths)
+    head = _step(_loss_fn(monkeypatch, True, student, teacher, 0.5, 8, 2.0, 40), student, batch, lengths)
+    assert head[0] == pytest.approx(base[0], rel = 1e-5, abs = 1e-7)
+    assert set(head[2]) == set(base[2])
+    for name, grad in base[2].items():
+        scale = float(mx.abs(grad).max().item()) + 1e-12
+        assert float(mx.abs(head[2][name] - grad).max().item()) / scale < 1e-4, name

@@ -187,7 +187,7 @@ def test_per_expert_experts_keep_the_models_own_forward():
     try:
         from transformers.quantizers.base import SequentialLlama4TextExperts
     except Exception as e:
-        pytest.skip(f"no SequentialLlama4TextExperts in this transformers: {e}")
+        pytest.skip(reason = f"transformers predates SequentialLlama4TextExperts (quantizers.base): {e}")
     patch_llama4_moe()
     assert Llama4TextMoe.forward is Llama4TextMoe_forward
     moe = make_moe(1, torch.float32)
@@ -228,3 +228,81 @@ def test_lora_wrapped_experts_take_the_routed_path(top_k):
     assert torch.equal(logits, ref_logits)
     tol = _fp32_tolerance(1e-5)
     assert torch.allclose(out, ref_out, atol = tol, rtol = tol), (out - ref_out).abs().max()
+
+
+def _per_expert_moe(top_k, dtype):
+    try:
+        from transformers.quantizers.base import SequentialLlama4TextExperts
+    except Exception as e:
+        pytest.skip(reason = f"transformers predates SequentialLlama4TextExperts (quantizers.base): {e}")
+    patch_llama4_moe()
+    moe = make_moe(top_k, dtype)
+    config = Llama4TextConfig(
+        hidden_size = HIDDEN, intermediate_size = 128, intermediate_size_mlp = 256,
+        num_local_experts = 4, num_experts_per_tok = top_k, num_hidden_layers = 1,
+        num_attention_heads = 2, num_key_value_heads = 1, head_dim = 32, vocab_size = 256,
+    )
+    torch.manual_seed(1)
+    moe.experts = SequentialLlama4TextExperts(config).to(DEVICE, dtype)
+    with torch.no_grad():
+        for p in moe.experts.parameters():
+            p.normal_(0, 0.05)
+    return moe
+
+
+def _run(moe, x):
+    rows = []
+    hooks = [e.register_forward_hook(lambda m, i, o: rows.append(i[0].shape[0])) for e in moe.experts]
+    moe.zero_grad(set_to_none = True)
+    xg = x.clone().requires_grad_(True)
+    out, logits = moe(xg)
+    (out.float().square().sum() + logits.float().sum()).backward()
+    for h in hooks:
+        h.remove()
+    grads = {n: p.grad.clone() for n, p in moe.named_parameters()}
+    return out.detach(), logits.detach(), xg.grad, grads, rows
+
+
+@pytest.mark.parametrize("top_k", [1, 2])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_per_expert_experts_run_only_routed_rows(top_k, dtype, monkeypatch):
+    import unsloth_zoo.temporary_patches.llama4_moe as llama4_moe
+
+    moe = _per_expert_moe(top_k, dtype)
+    x = torch.randn(3, 5, HIDDEN, device = DEVICE, dtype = dtype)
+    out, logits, dx, grads, rows = _run(moe, x)
+    n_tokens = x.shape[0] * x.shape[1]
+    assert len(rows) == len(moe.experts) and sum(rows) == n_tokens * top_k
+    monkeypatch.setattr(llama4_moe, "_LLAMA4_DENSE_PER_EXPERT", True)
+    d_out, d_logits, d_dx, d_grads, d_rows = _run(moe, x)
+    assert sum(d_rows) == n_tokens * len(moe.experts)
+    assert torch.equal(logits, d_logits)
+    atol = 1e-5 if dtype == torch.float32 else 2e-2
+    assert torch.allclose(out.float(), d_out.float(), atol = atol, rtol = 0), (out.float() - d_out.float()).abs().max()
+    atol = 1e-4 if dtype == torch.float32 else 5e-2
+    assert torch.allclose(dx.float(), d_dx.float(), atol = atol, rtol = 1e-3)
+    for name, grad in grads.items():
+        assert torch.allclose(grad.float(), d_grads[name].float(), atol = atol, rtol = 1e-2), name
+
+
+def test_per_expert_lora_bias_keeps_the_dense_path():
+    peft = pytest.importorskip("peft")
+    import unsloth_zoo.temporary_patches.llama4_moe as llama4_moe
+
+    moe = _per_expert_moe(1, torch.float32)
+    targets = [f"experts.{i}.down_proj" for i in range(len(moe.experts))]
+    model = peft.get_peft_model(
+        torch.nn.ModuleDict({"m": moe}), peft.LoraConfig(r = 4, target_modules = targets, lora_bias = True),
+    )
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if "lora_B" in name and name.endswith("bias"):
+                p.fill_(0.5)
+    assert not llama4_moe._llama4_experts_map_zero_to_zero(moe.experts)
+    x = torch.randn(2, 5, HIDDEN, device = DEVICE)
+    rows = []
+    hooks = [e.register_forward_hook(lambda m, i, o: rows.append(i[0].shape[0])) for e in moe.experts]
+    moe(x)
+    for h in hooks:
+        h.remove()
+    assert rows == [x.shape[0] * x.shape[1]] * len(moe.experts)

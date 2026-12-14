@@ -55,6 +55,7 @@ import contextlib
 import os
 
 import torch
+from unsloth_zoo.rocm_build import is_rocm_torch
 
 try:
     import triton
@@ -85,6 +86,7 @@ if triton is not None:
         E_POW2: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,  # num experts pow2 / tile M / N / K
         ENDS: tl.constexpr, GROUP_M: tl.constexpr = 0, EVEN_K: tl.constexpr = False,  # cumulative ends / L2 row-tile group / K % BLOCK_K == 0
         HAS_A2: tl.constexpr = False, ACC_IN: tl.constexpr = False, BLOCK_K2: tl.constexpr = 16,  # LoRA K segment / C += / K2 tile
+        SCALE_ACC: tl.constexpr = False,  # fp16 LoRA with |scale| > 1: scale the fp32 acc, not A2, so A2 cannot overflow
     ):
         # ENDS: COUNTS holds cumulative row ends. GROUP_M > 0: 1D grid, GROUP_M row tiles at a time (L2 reuse).
         # HAS_A2: a second K segment, C = A @ B + a2_scale * (A2 @ B2[e]) in one fp32 accumulator (K2 <= BLOCK_K2): a
@@ -167,8 +169,12 @@ if triton is not None:
                          mask = mask_m[:, None] & mask_k2[None, :], other = 0.0)
             b2 = tl.load(B2 + (e - E_LO).to(tl.int64) * stride_b2e + offs_k2[:, None] * stride_b2k
                          + offs_n[None, :] * stride_b2n, mask = mask_k2[:, None] & mask_n[None, :], other = 0.0)
-            a2 = (a2.to(tl.float32) * a2_scale).to(b2.dtype)
-            acc = tl.dot(a2, b2, acc)
+            if SCALE_ACC:
+                # fp16, |scale| > 1: scaling a2 can overflow fp16; scale the fp32 acc instead (exact for power-of-two scales).
+                acc = tl.dot(a2, b2, acc * (1.0 / a2_scale)) * a2_scale
+            else:
+                a2 = (a2.to(tl.float32) * a2_scale).to(b2.dtype)
+                acc = tl.dot(a2, b2, acc)
         if HAS_BIAS:
             bias = tl.load(BIAS + e.to(tl.int64) * stride_bias_e + offs_n, mask = mask_n, other = 0.0)
             acc += bias.to(tl.float32)[None, :]
@@ -412,7 +418,7 @@ _SMEM = {}
 def _generic_family(device):
     """sm86 / sm87 use sm89's table (similar shared memory), sm12x sm120's, sm90+ sm80's; ROCm (64 KB LDS) sm120's."""
     cap = _capability(device)
-    if cap[0] == 12 or torch.version.hip is not None or "rocm" in torch.__version__:
+    if cap[0] == 12 or is_rocm_torch(torch):
         return "sm120"
     if cap[0] >= 9 or cap == (8, 0):
         return "sm80"
@@ -551,7 +557,8 @@ def grouped_gemm(a, b, counts, out_dtype, *, b_trans, e_lo = 0, e_hi = None, num
             grid = (grid[0] * grid[1],)
     if lora is not None:
         a2, b2, a2_scale = lora
-        extra.update(HAS_A2 = True, BLOCK_K2 = max(16, _pow2(a2.shape[1])))
+        extra.update(HAS_A2 = True, BLOCK_K2 = max(16, _pow2(a2.shape[1])),
+                     SCALE_ACC = b2.dtype == torch.float16 and abs(float(a2_scale)) > 1.0)
     else:
         a2, b2, a2_scale = a, b, 1.0
     if acc_in:
@@ -745,7 +752,7 @@ def fp16_grouped_available(device) -> bool:
         or _DISABLED_REASON is not None
         or os.environ.get("UNSLOTH_GPTOSS_GROUPED_FP16", "1") == "0"
         or getattr(device, "type", None) != "cuda"
-        or torch.version.hip is not None
+        or is_rocm_torch(torch)
         or os.environ.get("TRITON_INTERPRET", "0") == "1"
     ):
         return False
@@ -772,7 +779,7 @@ def unavailable_reason():
         return f"float16 grouped GEMM disabled: {_DISABLED_REASON}"
     if os.environ.get("UNSLOTH_GPTOSS_GROUPED_FP16", "1") == "0":
         return "UNSLOTH_GPTOSS_GROUPED_FP16=0"
-    if torch.version.hip is not None:
+    if is_rocm_torch(torch):
         return "float16 grouped GEMM is CUDA-only"
     return "float16 grouped GEMM unavailable on this device"
 
@@ -847,7 +854,7 @@ _GENERIC_SELF_CHECKED = {}
 
 
 def _self_check_generic(device):
-    """Forward, dX and dW vs fp64 (bf16, fp16, transposed weight, empty expert, tails); raises on mismatch."""
+    """Forward, dX, dW, LoRA fold and accumulate vs fp64 (bf16, fp16, transposed weight, empty expert, tails)."""
     g = torch.Generator(device = "cpu").manual_seed(0)
     E, N, K = 4, 40, 24
     counts = torch.tensor([5, 0, 19, 3], dtype = torch.int32, device = device)
@@ -861,12 +868,26 @@ def _self_check_generic(device):
     ref_y = torch.einsum("mk,mnk->mn", x.double(), w64)
     ref_dx = torch.einsum("mn,mnk->mk", dy.double(), w64)
     ref_dw = torch.stack([x.double()[e_of == e].T @ dy.double()[e_of == e] for e in range(E)])
+    # moe_lora_fold's second K segment: scale * t @ lora_w[e] in the same accumulator.
+    rank, scale = 8, 0.5
+    t = torch.randn(M, rank, generator = g).to(device)
+    lora_w = (torch.randn(E, rank, N, generator = g) * 0.1).to(device)
+    ref_lora = scale * torch.einsum("mr,mrn->mn", t.double(), lora_w.double()[e_of])
     for dtype, tol in ((torch.bfloat16, 2e-2), (torch.float16, 4e-3)):
         w = w_nk.to(dtype)
         y = generic_grouped_mm(x.to(dtype), w.transpose(-2, -1), offsets).double()
         dx = generic_grouped_mm(dy.to(dtype), w, offsets).double()
         dw = generic_grouped_wgrad(x.to(dtype), dy.to(dtype), offsets, E).double()
-        for name, got, ref in (("forward", y, ref_y), ("dX", dx, ref_dx), ("dW", dw, ref_dw)):
+        fold = generic_grouped_mm_lora(
+            x.to(dtype), w.transpose(-2, -1), offsets, t.to(dtype), lora_w.to(dtype), scale
+        ).double()
+        base = y.to(dtype)
+        acc = torch.empty_like(base)
+        generic_lora_accumulate_(acc, t.to(dtype), lora_w.to(dtype), offsets, scale, base = base)
+        for name, got, ref in (
+            ("forward", y, ref_y), ("dX", dx, ref_dx), ("dW", dw, ref_dw),
+            ("LoRA fold", fold, ref_y + ref_lora), ("LoRA accumulate", acc.double(), ref_y + ref_lora),
+        ):
             if got.shape != ref.shape or not torch.isfinite(got).all() or \
                     (got - ref).abs().max().item() > tol * max(ref.abs().max().item(), 1.0):
                 raise RuntimeError(
@@ -875,6 +896,19 @@ def _self_check_generic(device):
                 )
     if dw[1].abs().max().item() != 0:
         raise RuntimeError("generic grouped GEMM self-check: dW of an empty expert is not zero")
+
+
+def _old_triton_blackwell(device):
+    if is_rocm_torch(torch):
+        return False
+    try:
+        major, minor = (int(v) for v in triton.__version__.split(".")[:2])
+    except Exception:
+        return False
+    if (major, minor) >= (3, 3):
+        return False
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    return torch.cuda.get_device_capability(index)[0] >= 10
 
 
 def triton_grouped_available(device) -> bool:
@@ -889,9 +923,20 @@ def triton_grouped_available(device) -> bool:
     ):
         return False
     key = device.index
+    if key is None:
+        # Bare "cuda" (trace-time callers) with no GPU: current_device() raises, so decline.
+        try:
+            key = torch.cuda.current_device()
+        except (RuntimeError, AssertionError):
+            return False
+        device = torch.device("cuda", key)
     ok = _GENERIC_SELF_CHECKED.get(key)
+    if ok is None and _old_triton_blackwell(device):
+        # Triton < 3.3 aborts the process (an assert, not an exception) lowering tl.dot on sm_100 / sm_120, so the
+        # self-check below cannot catch it: decline this device without compiling anything.
+        ok = _GENERIC_SELF_CHECKED[key] = False
     if ok is None:
-        saved = dict(CALLS), dict(GENERIC_CALLS)
+        saved = dict(CALLS), dict(GENERIC_CALLS), dict(LORA_CALLS)
         try:
             with torch.cuda.device(device):
                 _self_check_generic(device)
@@ -910,5 +955,6 @@ def triton_grouped_available(device) -> bool:
             # The self-check's own launches are not engagement.
             CALLS.update(saved[0])
             GENERIC_CALLS.update(saved[1])
+            LORA_CALLS.update(saved[2])
         _GENERIC_SELF_CHECKED[key] = ok
     return ok
