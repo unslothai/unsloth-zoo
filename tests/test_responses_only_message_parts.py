@@ -258,5 +258,27 @@ def test_shortened_marker_never_opens_a_tool_result():
     assert masked("Q1 alpha") and masked("Q2 bravo") and masked("TOOLRESULT")
 
 
+# Reasoning and answer under separate ChatML headers, but every message ends the same way: no turn terminator.
+CHATML_PARTS = (
+    "{%- for m in messages %}"
+    "{%- if m['role'] == 'assistant' and m['reasoning_content'] is defined and m['reasoning_content'] %}"
+    "{{ '<|im_start|>assistant\\n' + m['reasoning_content'] + '<|im_end|>\\n' }}{%- endif %}"
+    "{{ '<|im_start|>' + m['role'] + '\\n' + m['content'] + '<|im_end|>\\n' }}"
+    "{%- endfor %}"
+    "{%- if add_generation_prompt %}{{ '<|im_start|>assistant\\n' }}{%- endif %}"
+)
+
+
+def test_parts_without_a_turn_terminator_are_not_joined():
+    tok = _tokenizer(("<|im_start|>", "<|im_end|>"))
+    tok.chat_template = CHATML_PARTS
+    msgs = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "AONE"}, {"role": "assistant", "content": "ATWO"}]
+    ids = tok(tok.apply_chat_template(msgs, tokenize = False), add_special_tokens = False).input_ids
+    fn = train_on_responses_only(None, tokenizer = tok, return_function = True, last_response_only = True)
+    labels = fn({"input_ids": [ids]})["labels"][0]
+    trained = tok.decode([i for i, label in zip(ids, labels) if label != -100])
+    assert "ATWO" in trained and "AONE" not in trained, trained
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v", "-s"]))

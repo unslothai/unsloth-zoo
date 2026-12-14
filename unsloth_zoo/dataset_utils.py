@@ -1228,8 +1228,10 @@ def train_on_responses_only(
     # "<|start|>assistant to=functions.x ... <|call|>" is the model's output too.
     harmony_call = None
     # Per-part templates (Inkling, Muse Glimmer) write one turn as several messages, each opened by the response
-    # marker: the model emits every opener after the first, so consecutive parts form one trained span.
-    part_spans = False
+    # marker: the model emits every opener after the first, so consecutive parts form one trained span. Parts are
+    # joined only when the rendered template ends a turn with special tokens no inner part ends with (Inkling
+    # <|content_model_end_sampling|>, Muse Glimmer <|eot|>); a part after one of them starts a new turn.
+    part_spans, turn_end_ids = False, {eos_token_id}
     if _auto_parts:
         try:
             _render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
@@ -1237,12 +1239,18 @@ def train_on_responses_only(
             _text = _render_tok.apply_chat_template(
                 [{"role": "user", "content": _probe},
                  {"role": "assistant", "reasoning_content": "rZ9", "content": "aZ9"}], tokenize = False)
-            part_spans = _text[_text.find(_probe):].count(response_part) >= 2
+            _text = _text[_text.find(_probe):]
+            if _text.count(response_part) >= 2 and "rZ9" in _text and "aZ9" in _text:
+                _part_end = _text[_text.find("rZ9") + 3:]
+                _part_end = _part_end[:_part_end.find(response_part)]
+                _turn_end = _text[_text.rfind("aZ9") + 3:]
+                _ids = [set(tokenizer(t, add_special_tokens = False).input_ids) if t else set() for t in (_turn_end, _part_end)]
+                _terminators = {i for i in _ids[0] if i in special_ids} - _ids[1]
+                if _terminators:
+                    part_spans = True
+                    turn_end_ids |= _terminators
         except Exception:
-            part_spans = False
-    # A part after a turn terminator starts a new turn: Inkling ends every turn with <|content_model_end_sampling|>
-    # (its eos only in Inkling 2), Muse Glimmer with <|eot|>.
-    turn_end_ids = {eos_token_id} | {token_ids[t] for t in ("<|content_model_end_sampling|>", "<|eot|>") if t in token_ids}
+            part_spans, turn_end_ids = False, {eos_token_id}
 
     def _last_solid(row, end):
         # Index of the last non-whitespace token before end: a template may put "\n" after a turn terminator.
