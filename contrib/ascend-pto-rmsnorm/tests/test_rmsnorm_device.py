@@ -35,6 +35,19 @@ def test_qwen3_rmsnorm(backend, rows):
         torch.testing.assert_close(y, reference(x, weight), rtol=0.008, atol=1e-5)
 
 
+def test_qwen3_mixed_magnitudes(backend):
+    torch, rms_norm = backend
+    with torch.inference_mode():
+        # A single outlier places a normalized value near a BF16 midpoint.
+        values = ((torch.arange(2048) % 256 + 1) / 128).view(1, 1, -1)
+        values[..., 0] = 840
+        x = values.bfloat16().npu()
+        weight = torch.ones(2048, dtype=x.dtype, device=x.device)
+        result = rms_norm(x, weight, 1e-6)
+        assert result is not None
+        torch.testing.assert_close(result, reference(x, weight), rtol=0, atol=0)
+
+
 def test_unsupported_inputs(backend):
     torch, rms_norm = backend
     x = torch.zeros((1, 4, 2048), dtype=torch.bfloat16, device="npu")

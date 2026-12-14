@@ -40,11 +40,12 @@ std::optional<at::Tensor> rms_norm(const at::Tensor& x, const at::Tensor& weight
     if (handle == nullptr) return std::nullopt;
     auto out = at::empty_like(x);
     if (!supported(out)) return std::nullopt;
+    // Register cross-stream use on the caller. The queue callback must not
+    // wait for the caching allocator while the caller waits for queue space.
+    x.record_stream(stream.unwrap());
+    weight.record_stream(stream.unwrap());
+    // Retain the tensors until submission on the consumer stream.
     at_npu::native::OpCommand::RunOpApi("UnslothPTORMSNorm", [=]() {
-        // The queued closure owns the tensors until submission. Record input use on the
-        // consumer stream so the allocator cannot recycle cross-stream inputs too early.
-        c10_npu::NPUCachingAllocator::recordStream(x.storage().data_ptr(), stream);
-        c10_npu::NPUCachingAllocator::recordStream(weight.storage().data_ptr(), stream);
         return launch_rmsnorm(handle, x.data_ptr(), weight.data_ptr(), out.data_ptr(),
                               static_cast<uint32_t>(x.numel() / 2048), static_cast<float>(eps));
     });

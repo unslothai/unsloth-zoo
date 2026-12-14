@@ -8,6 +8,19 @@ using namespace pto;
 constexpr uint32_t width = 2048;
 
 #if defined(__CCE_AICORE__) && !defined(__DAV_CUBE__)
+template <unsigned int N>
+AICORE inline void fold_square(unsigned int offset) {
+    if constexpr (N > 64) {
+        using Half = Tile<TileType::Vec, float, 1, N / 2, BLayout::RowMajor, 1, N / 2>;
+        Half left, right;
+        TASSIGN(left, offset);
+        TASSIGN(right, offset + (N / 2) * sizeof(float));
+        TADD(left, left, right);
+        pipe_barrier(PIPE_V);
+        fold_square<N / 2>(offset);
+    }
+}
+
 AICORE inline void norm_row(__gm__ bfloat16_t* x, __gm__ bfloat16_t* weight,
                             __gm__ bfloat16_t* out, float epsilon) {
     using BF = Tile<TileType::Vec, bfloat16_t, 1, width, BLayout::RowMajor, 1, width>;
@@ -20,7 +33,7 @@ AICORE inline void norm_row(__gm__ bfloat16_t* x, __gm__ bfloat16_t* weight,
     constexpr unsigned fp = width * sizeof(float);
     constexpr unsigned scalars = 3 * bf + 5 * fp;
     BF bx, bw, result;
-    FP fx, fw, square, scratch, normalized;
+    FP fx, fw, square, normalized;
     Row sum, inverse, one;
     Col sum_column, inverse_column;
     TASSIGN(bx, 0);
@@ -29,7 +42,6 @@ AICORE inline void norm_row(__gm__ bfloat16_t* x, __gm__ bfloat16_t* weight,
     TASSIGN(fx, 3 * bf);
     TASSIGN(fw, 3 * bf + fp);
     TASSIGN(square, 3 * bf + 2 * fp);
-    TASSIGN(scratch, 3 * bf + 3 * fp);
     TASSIGN(normalized, 3 * bf + 4 * fp);
     TASSIGN(sum, scalars);
     TASSIGN(sum_column, scalars);
@@ -47,9 +59,17 @@ AICORE inline void norm_row(__gm__ bfloat16_t* x, __gm__ bfloat16_t* weight,
     pipe_barrier(PIPE_V);
     TMUL(square, fx, fx);
     pipe_barrier(PIPE_V);
-    TROWSUM(sum_column, square, scratch);
+    // Match the reduction order of eager BF16 RMSNorm for width 2048.
+    // Different FP32 association can move a result across a BF16 midpoint.
+    TMULS(square, square, 1.0f / width);
     pipe_barrier(PIPE_V);
-    TMULS(sum, sum, 1.0f / width);
+    constexpr unsigned square_offset = 3 * bf + 2 * fp;
+    fold_square<width>(square_offset);
+    using Lanes = Tile<TileType::Vec, float, 1, 64, BLayout::RowMajor, 1, 64>;
+    Lanes lanes, tmp;
+    TASSIGN(lanes, square_offset);
+    TASSIGN(tmp, square_offset + fp);
+    TROWSUM(sum_column, lanes, tmp);
     pipe_barrier(PIPE_V);
     TADDS(sum, sum, epsilon);
     pipe_barrier(PIPE_V);
