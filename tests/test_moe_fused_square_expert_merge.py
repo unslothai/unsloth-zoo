@@ -33,13 +33,11 @@ from unsloth_zoo import saving_utils as S  # noqa: E402
 
 NUM_EXPERTS = 4
 HIDDEN = 8
-INTERMEDIATE = 8  # square down_proj: the case the shapes cannot decide
+INTERMEDIATE = 8  # square down_proj
 RANK = 3
 
 
 class _Experts(nn.Module):
-    """transformers 5 layout: gate_up_proj (E, 2I, H), down_proj (E, H, I), both used as F.linear weights."""
-
     num_experts = NUM_EXPERTS
 
     def __init__(self, is_transposed = False):
@@ -63,8 +61,6 @@ class _Mlp(nn.Module):
 
 
 class _ToyMoE(nn.Module):
-    """Nested like real models (...mlp.experts.down_proj), which is the key the export looks the LoRA up by."""
-
     def __init__(self, is_transposed = False):
         super().__init__()
         self.mlp = _Mlp(is_transposed)

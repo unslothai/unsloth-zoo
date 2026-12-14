@@ -764,10 +764,8 @@ pass
 
 
 def _paramwrapper_delta_transposed(module):
-    # PEFT 0.19+ swaps in / out features of a 3D stack that is not `is_transposed` and records it in
-    # `_did_swap_in_out_features`, so its delta[e] is B_e @ A_e. PEFT 0.18 never swaps (no such attribute):
-    # its delta[e] is (B_e @ A_e).T. Shapes cannot tell the two apart when the stack is square (e.g. down_proj
-    # with hidden == moe_intermediate), so the fused merge reads this instead of guessing from the weight.
+    # PEFT 0.19+ swaps a non-`is_transposed` stack (delta[e] = B_e @ A_e); PEFT 0.18 never does ((B_e @ A_e).T).
+    # Shapes cannot tell the two apart on a square stack.
     return not bool(getattr(module, "_did_swap_in_out_features", False))
 pass
 
@@ -2635,7 +2633,6 @@ def _merge_moe_fused_gate_up_expert(gate_up_W, lora_stats, output_dtype, is_tran
         elif trn and not std:
             use_transpose = True
         elif getattr(lora_stats, "delta_transposed", None) is not None:
-            # Square stack: the PEFT wrapper that trained the LoRA knows its orientation; the weight's does not.
             use_transpose = lora_stats.delta_transposed
         elif is_transposed is not None:
             use_transpose = is_transposed
@@ -2723,7 +2720,6 @@ def _merge_moe_fused_down_proj_expert(down_W, lora_stats, output_dtype, is_trans
         elif trn and not std:
             use_transpose = True
         elif getattr(lora_stats, "delta_transposed", None) is not None:
-            # Square stack: the PEFT wrapper that trained the LoRA knows its orientation; the weight's does not.
             use_transpose = lora_stats.delta_transposed
         elif is_transposed is not None:
             use_transpose = is_transposed
