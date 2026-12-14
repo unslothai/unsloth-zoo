@@ -57,7 +57,6 @@ GLM = (
     "{%- if add_generation_prompt %}{{ '<|assistant|>' }}{%- endif %}"
 )
 
-# Qwen3.8 shape: every turn opens a think block filled only from `reasoning_content`; the content is never parsed.
 FIELD = (
     "{%- for m in messages %}"
     "{%- if m['role'] == 'user' %}{{ '<|im_start|>user\n' + m['content'] + '<|im_end|>\n' }}"
@@ -76,7 +75,6 @@ ALWAYS = (
     "{%- if add_generation_prompt %}{{ '<|im_start|>assistant\n<think></think>' }}{%- endif %}"
 )
 
-# Qwen4 shape: reasoning only from reasoning_content; inline tags in content land after its own empty block.
 QWEN4 = (
     "{{- '<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n' }}"
     "{%- for m in messages %}"
