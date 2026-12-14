@@ -81,3 +81,47 @@ def test_fp8_kv_branch_precedes_flash_attn_pin():
     fp8 = src.index("_fp8_kv_flashinfer_free_backend(")
     pin = src.index('engine_args["attention_backend"] = "FLASH_ATTN"')
     assert fp8 < pin
+
+
+def _pin_block():
+    """The `if _UNSLOTH_FLASHINFER_UNUSABLE:` backend pin block of load_vllm, compiled on its own."""
+    import ast
+    import textwrap
+    tree = ast.parse(textwrap.dedent(inspect.getsource(vllm_utils.load_vllm)))
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.If) and isinstance(node.test, ast.Name)
+                and node.test.id == "_UNSLOTH_FLASHINFER_UNUSABLE" and isinstance(node.body[0], ast.If)
+                and "_config_uses_mla" in ast.unparse(node.body[0].test)):
+            return compile(ast.Module(body = [node.body[0]], type_ignores = []), "<pin>", "exec")
+    raise AssertionError("backend pin block not found in load_vllm")
+
+
+@pytest.mark.parametrize("capability, fa_takes_fp8, expected", [
+    ((8, 0), False, "FLASH_ATTN"),
+    ((8, 6), False, "FLASH_ATTN"),
+    ((8, 9), False, "TRITON_ATTN"),
+    ((9, 0), True, "FLASH_ATTN"),
+])
+def test_fp8_kv_cache_always_gets_a_pin(monkeypatch, capability, fa_takes_fp8, expected):
+    # No pin below sm_89 let a spawned worker pick FlashInfer and kept the import block after return_args.
+    _fake_cuda(monkeypatch, capability)
+    _fake_fa_backend(monkeypatch, fa_takes_fp8)
+    engine_args = {"kv_cache_dtype": "fp8"}
+    namespace = dict(vars(vllm_utils), engine_args = engine_args, config = None,
+                     _config_uses_mla = lambda config: False)
+    exec(_pin_block(), namespace)
+    assert engine_args["attention_backend"] == expected
+
+
+def test_fp8_kv_backend_reads_the_engine_card(monkeypatch):
+    # Outside torchrun the engine runs on ordinal 0, whatever card is current.
+    monkeypatch.setattr(vllm_utils, "_torchrun_launch_info", lambda *a, **k: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.version, "hip", None, raising = False)
+
+    def capability(device = None):
+        return (8, 9) if device is not None and torch.device(device).index == 0 else (8, 0)
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", capability)
+    _fake_fa_backend(monkeypatch, False)
+    assert vllm_utils._fp8_kv_flashinfer_free_backend("fp8") == "TRITON_ATTN"

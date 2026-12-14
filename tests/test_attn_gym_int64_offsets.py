@@ -22,6 +22,9 @@ Qwen4 QSA selects 2051 tokens per query, padded to topk 4096 for the gather kern
 import pytest
 import torch
 
+# First: with UNSLOTH_ZOO_DISABLE_GPU_INIT=1 and no unsloth to import it earlier, this swaps in the Triton stub.
+import unsloth_zoo  # noqa: F401
+
 triton = pytest.importorskip("triton")
 # Version, not hasattr: unsloth_zoo's Triton stub (MLX / no-GPU hosts, reports 3.0.0) answers any attribute.
 if tuple(int(x) for x in triton.__version__.split(".")[:2]) < (3, 5):

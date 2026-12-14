@@ -113,3 +113,66 @@ def test_passing_probe_inside_compile_is_kept(env, monkeypatch):
     assert mg._AVAILABLE == {"cuda:0": True}
     assert mg._grouped_mm_available_eager(device, "cuda:0") is True and env["calls"] == ["cuda:0"]
     torch._dynamo.reset()
+
+
+@pytest.fixture
+def gemm_env(env, monkeypatch):
+    monkeypatch.setattr(mg, "_AVAILABLE_DTYPE", {})
+    monkeypatch.setattr(mg, "_TRACE_AVAILABLE", {})
+    monkeypatch.setattr(mg, "_GROUPED_DEFERRED", set(), raising = False)
+    monkeypatch.delenv("UNSLOTH_MXFP4_FUSED_GEMM", raising = False)
+
+    def probe_dense(device, dtype):
+        env["calls"].append(f"dense {device}")
+        torch.ones(4).mul(2).sum()
+        return True
+
+    monkeypatch.setattr(mg, "_probe_dense", probe_dense)
+    return env
+
+
+@pytest.mark.parametrize("tiles", [True, False])
+def test_gemm_available_under_capture_latches_nothing(gemm_env, tiles):
+    check = mg.mxfp4_gemm_available if tiles else mg.mxfp4_grouped_gemv_available
+    device = torch.device("cuda", 0)
+    gemm_env["capturing"] = True
+    assert check(device) is False
+    assert gemm_env["calls"] == [] and mg._AVAILABLE_DTYPE == {} and mg._AVAILABLE == {}
+    gemm_env["capturing"] = False
+    assert check(device) is True
+    assert gemm_env["calls"] == ["cuda:0", "dense cuda:0"]
+
+
+def test_gemm_available_after_grouped_oom_latches_nothing(gemm_env):
+    oom = [True]
+
+    def verdict(device):
+        if oom[0]:
+            oom[0] = False
+            raise torch.cuda.OutOfMemoryError("probe OOM")
+        return True
+
+    gemm_env["verdict"] = verdict
+    device = torch.device("cuda", 0)
+    assert mg.mxfp4_gemm_available(device) is False
+    assert mg._AVAILABLE_DTYPE == {} and mg._AVAILABLE == {}
+    assert mg.mxfp4_gemm_available(device) is True
+
+
+@pytest.mark.parametrize("tracing_mode", ["real", "fake"])
+@pytest.mark.parametrize("which", ["grouped", "gemm"])
+def test_make_fx_any_mode_records_no_probe(gemm_env, tracing_mode, which):
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    device = torch.device("cuda", 0)
+    check = (lambda: mg.mxfp4_grouped_mm_available(device)) if which == "grouped" else \
+        (lambda: mg.mxfp4_gemm_available(device))
+
+    def f(x):
+        return x * 2 if check() else x * 3
+
+    graph = make_fx(f, tracing_mode = tracing_mode)(torch.randn(3))
+    assert gemm_env["calls"] == [] and mg._AVAILABLE == {} and mg._AVAILABLE_DTYPE == {}
+    targets = [str(n.target) for n in graph.graph.nodes if n.op == "call_function"]
+    assert not [t for t in targets if "ones" in t]
+    assert check() is True and gemm_env["calls"][0] == "cuda:0"

@@ -106,10 +106,24 @@ def cpu_bf16_supported():
         return _bf16_autocast_is_fast()
     machine = platform.machine().lower()
     if machine in ("x86_64", "amd64", "i686", "x86"):
-        return bool(flags & {"amx_bf16", "avx512_bf16"})
-    if machine in ("aarch64", "arm64"):
-        return "bf16" in flags
-    return False
+        native = bool(flags & {"amx_bf16", "avx512_bf16"})
+    elif machine in ("aarch64", "arm64"):
+        native = "bf16" in flags
+    else:
+        return False
+    if native and _onednn_isa_capped():
+        return _bf16_autocast_is_fast()
+    return native
+
+
+_ONEDNN_ISA_CAP_VARS = ("ONEDNN_MAX_CPU_ISA", "DNNL_MAX_CPU_ISA")
+
+
+def _onednn_isa_capped():
+    return any(
+        os.environ.get(name, "").strip().upper() not in ("", "ALL", "DEFAULT")
+        for name in _ONEDNN_ISA_CAP_VARS
+    )
 
 
 # Child interpreter: bf16 matmul on unsupported instructions (exit 132) would kill the user.
@@ -251,8 +265,7 @@ def _probe_cache_store(path, key, fast, illegal_instruction):
 def _bf16_autocast_is_fast():
     """Probes bf16 autocast matmul vs fp32: native bf16 (AVX512-BF16, AMX, Arm BF16 via oneDNN or ACL) runs 2-3x faster,
     the reference fallback 30-200x slower; a 1.5x threshold separates them. Only reached where /proc/cpuinfo is
-    unreadable (Windows, macOS). The probe runs in a short child process (once: cpu_bf16_supported is cached), so a
-    crash, a timeout or any failure means bf16 is not fast and training stays fp32. Settled answers are kept on disk
+    unreadable, or under a oneDNN ISA cap. Any probe failure means not fast (fp32); settled answers are kept on disk
     across processes (UNSLOTH_CPU_PROBE_CACHE=0 disables, UNSLOTH_CPU_PROBE_CACHE_DIR moves it)."""
     try:
         path = _probe_cache_path()
@@ -327,7 +340,8 @@ def cpu_fp16_supported():
         return False
     if override in ("1", "true", "yes", "on"):
         return True
-    return "amx_fp16" in cpu_flags()
+    # No fp16 probe: under a oneDNN ISA cap AMX-FP16 may be excluded and fp16 emulated, so stay fp32.
+    return "amx_fp16" in cpu_flags() and not _onednn_isa_capped()
 
 
 def cpu_autocast_dtype():

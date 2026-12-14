@@ -184,6 +184,36 @@ def test_split_absolute_and_hub_cache_gguf_files_are_indexed(tmp_path, monkeypat
     assert _disk.checkpoint_index(_Named(str(folder), "other.gguf")) is None
 
 
+@_tier
+def test_the_loaded_gguf_source_is_indexed_when_the_hub_lookup_misses(tmp_path, monkeypatch):
+    layers = _layers(4)
+    tensors = list(_tensors(layers).items())
+    folder = tmp_path / "custom_cache" / "snap"
+    folder.mkdir(parents = True)
+    names = [f"m-Q4_K_M-{i:05d}-of-00002.gguf" for i in (1, 2)]
+    _write_gguf(str(folder / names[0]), dict(tensors[:6]))
+    _write_gguf(str(folder / names[1]), dict(tensors[6:]))
+    hub = types.SimpleNamespace(try_to_load_from_cache = lambda repo, fname, revision = None: None)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    model = _Named("org/m-GGUF", names[0])
+    assert _disk.checkpoint_index(model) is None
+    model._unsloth_gguf_source = str(folder / names[0])
+    index = _disk.checkpoint_index(model)
+    assert index is not None and [os.path.basename(f.path) for f in index.files] == names
+    params = _params(layers[3])
+    layout, size = _layout(params)
+    region = _disk.inplace_region(index, params, layout, size)
+    assert region.ckpt_bytes == sum(p.data.nbytes for p in params) and region.written == 0
+    _check_region(region, params, layout)
+    dense = _Named("org/m-GGUF", names[0])
+    dense._unsloth_gguf_source = str(folder / names[0])
+    dense._unsloth_gguf_load_args["gguf_packed"] = False
+    assert _disk.checkpoint_index(dense) is None
+    gone = _Named(str(folder), names[0])
+    gone._unsloth_gguf_source = str(tmp_path / "gone.gguf")
+    assert len(_disk.checkpoint_index(gone).files) == 2
+
+
 def test_split_gguf_shards_are_found_whatever_the_suffix_case(tmp_path):
     names = [f"M-Q4_K_M-{i:05d}-of-00002.GGUF" for i in (1, 2)]
     for name in names:
@@ -354,6 +384,11 @@ def test_staged_region_is_freed_without_a_gc_pass(tmp_path):
     gc.disable()
     try:
         assert _fetch(tier, region, size)[1] is not None
+        # A resolved future's worker still holds its work item (and the region's bound read) until the next
+        # loop turn, so join the readers first: only a reference cycle may keep the region alive past here.
+        tier.pool.shutdown(wait = True)
+        for pool, _ in tier.pools.values():
+            pool.shutdown(wait = True)
         ref = weakref.ref(region)
         del region
         assert ref() is None
@@ -427,3 +462,134 @@ def test_buffered_in_place_reads_keep_the_page_cache_only_with_room(tmp_path, mo
     f.read_aligned(lo, span)
     assert torch.equal(span[off - lo:off - lo + n], out)
     assert (dropped == []) == room and (room or len(dropped) == 2)
+
+
+@_tier
+def test_split_checkpoint_keeps_the_page_cache_only_when_every_shard_fits(tmp_path, monkeypatch):
+    # Cached shards still count as available memory, so each shard alone fitting says nothing about the whole.
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_INPLACE", "buffered")
+    asked = []
+    monkeypatch.setattr(_disk, "_page_cache_room", lambda n: asked.append(n) or False)
+    paths = []
+    for k in range(3):
+        paths.append(str(tmp_path / f"m-{k}.gguf"))
+        _write_gguf(paths[-1], _tensors(_layers(1)))
+    index = _disk.CheckpointIndex(paths)
+    total = sum(f.size for f in index.files)
+    assert len(index.files) == 3
+    for f in index.files:
+        f._drop(0, 4096)
+    assert asked == [total] * 3
+
+
+@_tier
+def test_concurrent_direct_refusals_fall_back_without_closing_under_other_readers(tmp_path, monkeypatch):
+    # O_DIRECT accepted at open, refused per read, on several reader threads of one shard: each falls back to the
+    # buffered read; none closes the handle another is reading (EBADF) or closes it twice (os.close(None)).
+    import threading
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_INPLACE", "buffered")
+    data = torch.randint(0, 255, (16 * _disk.ALIGN,), dtype = torch.uint8, generator = torch.Generator().manual_seed(7))
+    path = tmp_path / "shard.bin"
+    path.write_bytes(data.numpy().tobytes())
+    f = _disk._CkptFile(str(path))
+    dfd = f.dfd = os.dup(f.fd)
+    real = _disk._pread
+    gate = threading.Barrier(2)
+
+    def refuse(fd, mv, offset):
+        if fd == dfd:
+            gate.wait(timeout = 10)         # both threads are inside a direct read before either falls back
+            raise OSError(22, "direct read refused")
+        return real(fd, mv, offset)
+
+    monkeypatch.setattr(_disk, "_pread", refuse)
+    errors, outs = [], {}
+
+    def worker(off, aligned):
+        try:
+            if aligned:
+                _, dst = _disk._aligned_empty(_disk.ALIGN, pin = False)
+                f.read_aligned(off, dst)
+            else:
+                dst = torch.empty(_disk.ALIGN, dtype = torch.uint8)
+                f.read_into(off, dst, drop = True)
+            outs[off] = dst.clone()
+        except BaseException as e:
+            errors.append(e)
+
+    for aligned in (True, False):
+        f.dfd, f.dead = dfd, None
+        gate.reset()
+        errors.clear()
+        outs.clear()
+        threads = [threading.Thread(target = worker, args = (k * _disk.ALIGN, aligned)) for k in (0, 1)]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        assert errors == []
+        for off, out in outs.items():
+            assert torch.equal(out, data[off:off + _disk.ALIGN])
+        assert f.dfd is None and f.dead == dfd
+        os.fstat(dfd)                       # still open until close()
+    f.close()
+    with pytest.raises(OSError):
+        os.fstat(dfd)
+
+
+def _experts(n_experts = 4, rows = 32, cols = 512, seed = 0):
+    return {name: _q4k(n_experts * rows, cols, seed + k).view(n_experts, rows, -1)
+            for k, name in enumerate(("gate", "up", "down"))}
+
+
+def _expert_tensors(experts):
+    E, rows, _ = experts["gate"].shape
+    return {f"blk.0.ffn_{name}_exps.weight": (Q4_K, (E, rows, 512), experts[name])
+            for name in ("gate", "up", "down")}
+
+
+@_tier
+def test_expert_stacks_fused_by_rows_are_read_in_place(tmp_path):
+    experts = _experts()
+    _write_gguf(str(tmp_path / "m.gguf"), _expert_tensors(experts))
+    index = _disk.checkpoint_index(_Named(str(tmp_path), "m.gguf"))
+    fused = torch.cat([experts["gate"], experts["up"]], dim = 1).contiguous()
+    params = [nn.Parameter(fused, requires_grad = False), nn.Parameter(experts["down"].clone(), requires_grad = False)]
+    assert index.match(fused.reshape(-1)) is None
+    pieces = index.match_rows(fused.reshape(-1), fused.shape[-1])
+    assert pieces is not None and len(pieces) == 2 * fused.shape[0]
+    assert sum(n for _, _, n, _ in pieces) == fused.numel()
+    layout, size = _layout(params)
+    region = _disk.inplace_region(index, params, layout, size)
+    assert isinstance(region, _disk.CheckpointRegion)
+    assert region.ckpt_bytes == sum(p.data.nbytes for p in params) and region.written == 0
+    assert _disk.live_spill() is None
+    _check_region(region, params, layout)
+    # A staged fetch reads the gate and up stacks as two spans, not one read per expert.
+    plan = region.stage_plan(0, size)
+    assert plan is not None and len(plan[0]) <= 3
+    stage = torch.zeros(plan[2], dtype = torch.uint8)
+    for read, off, length, at in plan[0]:
+        (read or region.read)(off, stage[at:at + length])
+    whole = torch.full((size,), 7, dtype = torch.uint8)
+    for s, r, m in plan[1]:
+        whole[r:r + m] = stage[s:s + m]
+    for p, off in zip(params, layout):
+        assert torch.equal(whole[off:off + p.data.nbytes], p.data.reshape(-1))
+
+
+@_tier
+def test_rows_the_file_does_not_hold_fall_back_to_the_spill(tmp_path):
+    experts = _experts()
+    _write_gguf(str(tmp_path / "m.gguf"), _expert_tensors(experts))
+    index = _disk.checkpoint_index(_Named(str(tmp_path), "m.gguf"))
+    fused = torch.cat([experts["gate"], experts["up"]], dim = 1).contiguous()
+    permuted = torch.cat([experts["up"], experts["gate"].flip(1)], dim = 1).contiguous()
+    changed = fused.clone()
+    changed[2, 40, 7] ^= 1
+    for bad in (permuted, changed):
+        assert index.match_rows(bad.reshape(-1), bad.shape[-1]) is None
+        params = [nn.Parameter(experts["down"].clone(), requires_grad = False), nn.Parameter(bad, requires_grad = False)]
+        layout, size = _layout(params)
+        region = _disk.inplace_region(index, params, layout, size)
+        assert region.ckpt_bytes == params[0].data.nbytes
+        assert region.written == _disk._round_up(params[1].data.nbytes)
+        _check_region(region, params, layout)

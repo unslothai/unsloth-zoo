@@ -60,9 +60,10 @@ FAILED_SHAPES = {}        # (inner, outer, s_i, s_j) -> reason: a build or launc
 _OP_NS = "unsloth_zoo"
 
 
-# UNSLOTH_MOE_NF4_FUSED unset: "auto" up to this many rows per expert, per capability major, only where a whole
-# training step measured faster (A100 lost at 64 rows; L4 unmeasured), else off.
+# UNSLOTH_MOE_NF4_FUSED unset: "auto" up to this many rows per expert, per capability (exact, then major), only where
+# a whole training step measured faster (A100 (8, 0) lost at 64 rows), else off.
 DEFAULT_AUTO_MAX_ROWS_BY_MAJOR = {12: 64}
+DEFAULT_AUTO_MAX_ROWS_BY_CAPABILITY = {(8, 9): 64}
 
 
 _DEFAULT_AUTO_ROWS = {}
@@ -76,7 +77,8 @@ def _default_auto_rows_for(index) -> int:
         rows = 0
         if not is_rocm_torch(torch):
             try:
-                rows = DEFAULT_AUTO_MAX_ROWS_BY_MAJOR.get(torch.cuda.get_device_capability(index)[0], 0)
+                cap = tuple(torch.cuda.get_device_capability(index))
+                rows = DEFAULT_AUTO_MAX_ROWS_BY_CAPABILITY.get(cap, DEFAULT_AUTO_MAX_ROWS_BY_MAJOR.get(cap[0], 0))
             except Exception:
                 rows = 0
         _DEFAULT_AUTO_ROWS[index] = rows
@@ -92,7 +94,7 @@ def _default_auto_rows(device) -> int:
 
 def nf4_fused_mode(device = None) -> str:
     """'0' off, '1' sm80+ CUDA, 'auto' sm80+ CUDA at or below AUTO_MAX_ROWS rows per expert, 'force' any CUDA device.
-    Unset: 'auto' on the devices in DEFAULT_AUTO_MAX_ROWS_BY_MAJOR (device given), else '0'."""
+    Unset: 'auto' on the devices in DEFAULT_AUTO_MAX_ROWS_BY_CAPABILITY / _BY_MAJOR (device given), else '0'."""
     raw = os.environ.get("UNSLOTH_MOE_NF4_FUSED")
     if raw is None:
         # An explicitly enabled dequant-path policy owns that path (expert cache stacks are admitted from it).

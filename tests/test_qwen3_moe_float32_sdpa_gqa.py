@@ -70,10 +70,9 @@ def attn(monkeypatch):
     monkeypatch.setenv("UNSLOTH_FORCE_FLOAT32", "1")
     monkeypatch.setattr(patch_utils, "UNSLOTH_COMPILE_DISABLE", True)
     monkeypatch.setattr(modeling.Qwen3MoeAttention, "forward", modeling.Qwen3MoeAttention.forward)
-    # The patch binds SDPA when it is installed, so the counter goes in first.
+    # The patch reads SDPA per call: keep the counter installed for the forward (monkeypatch restores it).
     monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention", counting_sdpa)
     patches.patch_Qwen3MoeAttention_float32()
-    monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention", _ORIGINAL_SDPA)
 
     config = modeling.Qwen3MoeConfig(
         vocab_size = 128, hidden_size = HIDDEN, intermediate_size = 256, moe_intermediate_size = 64,

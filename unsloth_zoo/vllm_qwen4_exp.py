@@ -220,9 +220,26 @@ def _qwen4_compat_tokenizer(model_name):
 pass
 
 
+def check_qwen4_moe_speculative(config, speculative_config, supported = None):
+    """MTP needs vLLM's Qwen4ExpMTP draft, but vLLM rewrites the draft config for MTP before the target's
+    hf_overrides callable runs, so through the Qwen4Exp alias the draft would be a second full model."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    if not isinstance(speculative_config, dict): return
+    method = str(speculative_config.get("method", None) or "")
+    if method != "mtp" and not method.endswith("_mtp"): return
+    if not _qwen4_moe_needs_alias(config, supported): return
+    raise NotImplementedError(
+        "Unsloth: MTP speculative decoding for Qwen4 MoE needs a vLLM that registers Qwen4 MoE itself. This vLLM "
+        "serves it through Qwen4Exp, which would load the MTP draft as a second full model. Use another "
+        "speculative method (for example suffix or ngram), or leave speculative_config unset."
+    )
+pass
+
+
 def qwen4_moe_vllm_engine_args(config, model_name, engine_args, supported = None):
     # All Unsloth Zoo code licensed under LGPLv3
     if not is_qwen4_moe_config(config): return {}
+    check_qwen4_moe_speculative(config, engine_args.get("speculative_config", None), supported)
     extra = {}
     if engine_args.get("tokenizer") in (None, model_name):
         compat = _qwen4_compat_tokenizer(model_name)

@@ -42,11 +42,29 @@ _marked._unsloth_eager_mask_builder = True
 
 @pytest.fixture(scope = "module")
 def patched():
+    """Patch with the compiled builder: CI sets UNSLOTH_COMPILE_DISABLE=1, under which patch_transformers_masks keeps the
+    eager builder and nothing graph-breaks. Compile is switched on the way the compile_enabled fixture does it, and the
+    patched modules are restored afterwards, so later tests in the worker see the CI patch state."""
+    import transformers.generation.utils as generation_utils
+    from conftest import _enable_compile
     from unsloth_zoo.temporary_patches.misc import patch_transformers_masks
-    patch_transformers_masks()
-    masking_utils.AttentionMaskInterface.register(MARKED, _marked)
-    masking_utils.AttentionMaskInterface.register(PLAIN, _plain)
-    return masking_utils
+
+    saved = {module: dict(vars(module)) for module in (masking_utils, generation_utils)}
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        _enable_compile(monkeypatch)
+        try:
+            masking_utils.__dict__.pop("__unsloth_mask_patch__", None)
+            patch_transformers_masks()
+            masking_utils.AttentionMaskInterface.register(MARKED, _marked)
+            masking_utils.AttentionMaskInterface.register(PLAIN, _plain)
+            yield masking_utils
+        finally:
+            for module, before in saved.items():
+                for name in set(vars(module)) - set(before):
+                    delattr(module, name)
+                for name, value in before.items():
+                    if vars(module).get(name, object()) is not value:
+                        setattr(module, name, value)
 
 
 def _build(builder, implementation, padded):

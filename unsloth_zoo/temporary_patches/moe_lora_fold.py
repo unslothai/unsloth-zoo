@@ -113,6 +113,8 @@ def lora_fold_decline_reason(inputs, first, second, source):
     # The fold replaces the base GEMM, so it engages only where that GEMM already takes the generic kernel.
     if not mu._triton_grouped_mm_rows_ok(inputs.device, inputs.shape[0], E, K, second.shape[2]):
         return "policy"
+    if not compiling and mu._raw_triton_launch_traced():
+        return "traced"
     if mu._triton_grouped_mm_needs_k_major(inputs.device.index):
         # Fold fwd and dX read both layouts (gfx1151: 2-7x slower on N-major); the separated path picks per GEMM.
         return "layout"
@@ -129,11 +131,24 @@ def lora_fold_decline_reason(inputs, first, second, source):
 
 def _fold_mm_impl(inputs, weight, offsets, lora_in, lora_w, scale):
     mg = _mg()
-    if mg.triton_grouped_available(inputs.device):
-        return mg.generic_grouped_mm_lora(inputs, weight, offsets, lora_in, lora_w, scale)
     mu = _mu()
-    mg.GENERIC_CALLS["fallback"] += 1
-    return (mu._grouped_mm_eager(inputs, weight, offsets) + mu._grouped_mm_eager(lora_in, lora_w, offsets) * scale).contiguous()
+    if mu._triton_grouped_mm_rows_ok_at_run(inputs, *weight.shape) or mu._cuda_capturing(inputs.device):
+        if mg.triton_grouped_available(inputs.device):
+            return mg.generic_grouped_mm_lora(inputs, weight, offsets, lora_in, lora_w, scale)
+        mg.GENERIC_CALLS["fallback"] += 1
+    # Separated, as the unfolded compiled path runs it; autocast off keeps the inputs' dtype.
+    with torch.autocast(device_type = inputs.device.type, enabled = False):
+        base = mu._grouped_mm_eager_all_rows(inputs, weight, offsets)
+        E, r, N = lora_w.shape
+        if mu._triton_grouped_mm_class_on(inputs.device.index, r, N, E):
+            delta = mu._grouped_mm_triton_op_impl(lora_in, lora_w, offsets)
+        else:
+            delta = mu._grouped_mm_eager_all_rows(lora_in, lora_w, offsets)
+        # In place on the fresh base, one pass: base + scale * delta rounds once.
+        out = base.add_(delta, alpha = scale)
+        # The rank kernel and torch._grouped_mm leave rows past offsets[-1] unwritten: zero them (no host read).
+        out.masked_fill_((offsets.new_ones(out.shape[0]).cumsum(0) > offsets[-1]).unsqueeze(-1), 0)
+    return out.contiguous()
 
 
 _PLAIN = (torch.Tensor, torch.nn.Parameter)
@@ -232,23 +247,37 @@ class _GroupedLoraFold(torch.autograd.Function):
         need_x, need_a, need_b = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
         s = ctx.scaling
         g = grad.contiguous()
-        if torch.is_grad_enabled():
+        if torch.is_grad_enabled() or (not torch.compiler.is_compiling() and _mu()._raw_triton_launch_traced()):
             return _differentiable_backward(ctx, g, x, t, first, second, weight, offsets, s)
         gx = ga = gb = None
         with torch.no_grad():
+            pre, post = _scale_sites(s)
             u = None
             if need_x or need_a:
-                u = _rank_mm(g, second.transpose(-2, -1), offsets)
+                u = _rank_mm(g, _scaled(second, pre).transpose(-2, -1), offsets)
             if need_x:
                 weight_t = _weight_t(ctx.weight_provider, weight)
-                gx = _fold_mm(g, weight_t, offsets, u, first.transpose(-2, -1), s)
+                gx = _fold_mm(g, weight_t, offsets, u, first.transpose(-2, -1), post)
                 if not torch.compiler.is_compiling():
                     LORA_FOLD_STATS["backward"] += 1
             if need_a:
-                ga = _wgrad(x, u, offsets).mul_(s)
+                ga = _wgrad(x, u, offsets)
+                if post != 1.0:
+                    ga.mul_(post)
             if need_b:
-                gb = _wgrad(t, g, offsets).mul_(s)
+                gb = _wgrad(_scaled(t, pre), g, offsets)
+                if post != 1.0:
+                    gb.mul_(post)
         return gx, ga, gb, None, None, None, None, None
+
+
+def _scale_sites(s):
+    """(pre, post): s on the rank operands for |s| <= 1 (unscaled dY @ B^T could overflow), else on the results."""
+    return (s, 1.0) if abs(s) <= 1.0 else (1.0, s)
+
+
+def _scaled(tensor, s):
+    return tensor if s == 1.0 else tensor * s
 
 
 def _differentiable_backward(ctx, g, x, t, first, second, weight, offsets, s):
@@ -256,21 +285,35 @@ def _differentiable_backward(ctx, g, x, t, first, second, weight, offsets, s):
     mu = _mu()
     need_x, need_a, need_b = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
     gx = ga = gb = None
-    u = mu._grouped_mm_eager(g, second.transpose(-2, -1), offsets) if (need_x or need_a) else None
+    pre, post = _scale_sites(s)
+    u = mu._rows_to(mu._grouped_mm_eager(g, _scaled(second, pre).transpose(-2, -1), offsets), g.shape[0]) \
+        if (need_x or need_a) else None
     if need_x:
-        gx = mu._grouped_mm_eager(g, _weight_t(ctx.weight_provider, weight), offsets) \
-            + mu._grouped_mm_eager(u, first.transpose(-2, -1), offsets) * s
+        gx = mu._rows_to(mu._grouped_mm_eager(g, _weight_t(ctx.weight_provider, weight), offsets)
+                         + _scaled(mu._grouped_mm_eager(u, first.transpose(-2, -1), offsets), post), g.shape[0])
     if need_a:
-        ga = mu._grouped_mm_fp16_wgrad_eager(x, u, offsets) * s
+        ga = _scaled(mu._grouped_mm_fp16_wgrad_eager(x, u, offsets), post)
     if need_b:
-        gb = mu._grouped_mm_fp16_wgrad_eager(t, g, offsets) * s
+        gb = _scaled(mu._grouped_mm_fp16_wgrad_eager(_scaled(t, pre), g, offsets), post)
     return gx, ga, gb, None, None, None, None, None
+
+
+_SCALE_MIN, _SCALE_MAX = 2.0 ** -24, 2.0 ** 24
+
+
+def _scale_folds(scaling, dtype):
+    if isinstance(scaling, bool) or not isinstance(scaling, (int, float)):
+        return False   # a tensor scaling would need a host read
+    if not _SCALE_MIN <= abs(scaling) <= _SCALE_MAX:   # also NaN
+        return False
+    # fp16, |s| < 1: s * B and s * T would underflow in fp16.
+    return not (dtype == torch.float16 and abs(scaling) < 1.0)
 
 
 def _prepare_lora(inputs, lora):
     first, second, scaling = lora
-    if isinstance(scaling, bool) or not isinstance(scaling, (int, float)):
-        return None   # a tensor scaling would need a host read
+    if not _scale_folds(scaling, inputs.dtype):
+        return None
     first = first.to(inputs.dtype).contiguous()
     second = second.to(inputs.dtype).contiguous()
     first, second = _mu()._pad_lora_rank_for_grouped_mm(first, second, inputs)

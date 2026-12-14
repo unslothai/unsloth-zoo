@@ -96,6 +96,27 @@ def test_engine_args_keep_dict_overrides_inside_the_callable(tmp_path):
         q4.qwen4_moe_vllm_engine_args(_cfg(), repo, {"hf_overrides": lambda c: c}, OLD_VLLM)
 
 
+def test_mtp_speculation_is_refused_on_the_qwen4_exp_alias(tmp_path):
+    # vLLM rewrites an MTP draft's config (Qwen4ExpMTP) before the target's hf_overrides callable, which then sees
+    # qwen4_moe and rebuilds the full Qwen4Exp model: the draft would be a second full model.
+    repo = _repo(tmp_path)
+    for method in ("mtp", "qwen4_exp_mtp"):
+        with pytest.raises(NotImplementedError, match = "MTP"):
+            q4.check_qwen4_moe_speculative(_cfg(), {"method": method, "num_speculative_tokens": 1}, OLD_VLLM)
+        with pytest.raises(NotImplementedError, match = "MTP"):
+            q4.qwen4_moe_vllm_engine_args(_cfg(), repo, {"speculative_config": {"method": method}}, OLD_VLLM)
+        q4.check_qwen4_moe_speculative(_cfg(), {"method": method}, NEW_VLLM)
+        other = _cfg("qwen4_exp", "qwen4_exp_text", ("Qwen4ExpForConditionalGeneration",))
+        q4.check_qwen4_moe_speculative(other, {"method": method}, OLD_VLLM)
+    for spec in ({"method": "suffix"}, {"method": "ngram", "num_speculative_tokens": 3}, None):
+        q4.check_qwen4_moe_speculative(_cfg(), spec, OLD_VLLM)
+    assert "hf_overrides" in q4.qwen4_moe_vllm_engine_args(_cfg(), repo, {"speculative_config": {"method": "suffix"}}, OLD_VLLM)
+    # load_vllm refuses before its LoRA depth probe, which builds the same draft.
+    source = open(os.path.join(os.path.dirname(q4.__file__), "vllm_utils.py"), encoding = "utf-8").read()
+    check = source.index("check_qwen4_moe_speculative(config, user_speculative_config)")
+    assert check < source.index("user_speculative_config = _resolve_speculative_depth(")
+
+
 def _tiny_qwen4_moe_dict():
     return {
         "model_type": "qwen4_moe",

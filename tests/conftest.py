@@ -411,6 +411,14 @@ def _enable_compile(monkeypatch):
         for flag, enabled in _COMPILE_SWITCH_FLAGS.items():
             if isinstance(getattr(module, flag, None), bool):
                 monkeypatch.setattr(module, flag, enabled)
+    # common picks its compile wrappers once at import: under the switch they are frozen as noop.
+    import functools
+    common = sys.modules["unsloth_zoo.temporary_patches.common"]
+    if common._torch_compile is common.noop:
+        options = common.torch_compile_options
+        monkeypatch.setattr(common, "torch_compile", functools.partial(common._compile_or_fall_back, options = options))
+        monkeypatch.setattr(common, "_raw_torch_compile", functools.partial(common.torch.compile, options = options))
+        monkeypatch.setattr(common, "_torch_compile", functools.partial(common._compile_or_fall_back))
 
 
 # A sys.modules swap left unrestored breaks later imports (bitsandbytes.functional stub, -n 4); only
