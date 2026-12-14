@@ -688,6 +688,29 @@ def test_unchunked_upstream_when_scores_fit_free_memory(monkeypatch):
     assert calls == ([1, 1] if _compressed() else [1])  # no flex on 5.26+, so nothing needs our layout
 
 
+def test_compressed_layout_chunks_even_when_scores_fit_free_memory(monkeypatch):
+    import types
+
+    g = _patched()
+    config = _text_config()
+    idx = _indexer(config)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device = None: (80 << 30, 80 << 30))
+    small = types.SimpleNamespace(shape = (1, 4096, 8), device = torch.device("cuda", 0))
+    token = types.SimpleNamespace(shape = (1, 1, 8), device = torch.device("cuda", 0))
+    assert g._unchunked_fits(idx, small, None)
+    assert not g._unchunked_fits(idx, small, None, free_memory = False)
+    assert g._unchunked_fits(idx, token, None, free_memory = False)
+    if not _compressed():
+        return
+    seen = []
+    original = g._unchunked_fits
+    monkeypatch.setattr(g, "_unchunked_fits", lambda *a, **k: seen.append(k.get("free_memory")) or original(*a, **k))
+    seq = 300
+    hidden, q_resid = _inputs(config, 2, seq)
+    idx(hidden_states = hidden, q_resid = q_resid, attention_mask = _imask(_mask(2, seq, "left")))
+    assert seen == [False]
+
+
 @pytest.mark.parametrize("lengths", [(70, 150, 80), (30, 20), (16, 1, 47)])
 @pytest.mark.parametrize("tail", [True, False])
 def test_compressed_indexer_packed_sequences_match_upstream(monkeypatch, lengths, tail):
