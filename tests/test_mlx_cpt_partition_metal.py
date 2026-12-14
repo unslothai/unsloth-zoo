@@ -403,7 +403,32 @@ def test_float16_full_modules_train_in_float32():
     weights = lambda: (m.model.embed_tokens.weight, m.lm_head.weight)
     assert {w.dtype for w in weights()} == {mx.float32}
     ids = mx.array([[1, 2, 3, 4]])  # most embedding rows get a zero gradient
+    assert m.model.embed_tokens(ids).dtype == mx.float16  # decoder stays float16, as on CUDA
     grads = nn.value_and_grad(m, lambda m: nn.losses.cross_entropy(m(ids), ids, reduction="mean"))(m)[1]
     optim.AdamW(learning_rate=1e-3).update(m, grads)
     mx.eval(m.parameters())
     assert not any(mx.isnan(w).any().item() for w in weights())
+    d = tempfile.mkdtemp()
+    from unsloth_zoo.mlx.utils import save_merged_model
+    save_merged_model(m, type("Tok", (), {"save_pretrained": lambda self, d: None})(), d)
+    saved = mx.load(os.path.join(d, "model.safetensors"))
+    assert saved["model.embed_tokens.weight"].dtype == mx.float16
+    assert saved["lm_head.weight"].dtype == mx.float16
+    assert {w.dtype for w in weights()} == {mx.float32}
+
+
+@pytest.mark.parametrize("saved", [mx.float32, mx.float16])
+def test_reloaded_float16_cpt_embedding_trains_in_float32_and_outputs_float16(saved):
+    # float16 = an adapter saved before float32 masters, which would nan on the next step.
+    from unsloth_zoo.mlx.loader import _unfreeze_saved_mlx_non_adapter_parameters
+
+    d = tempfile.mkdtemp()
+    weights = os.path.join(d, "adapters.safetensors")
+    r = _tiny()
+    r.apply(lambda p: p.astype(mx.float16))
+    mx.save_safetensors(weights, {"model.embed_tokens.weight": r.model.embed_tokens.weight.astype(saved)})
+    r.freeze()
+    r.load_weights(weights, strict=False)
+    _unfreeze_saved_mlx_non_adapter_parameters(r, weights)
+    assert r.model.embed_tokens.weight.dtype == mx.float32
+    assert r.model.embed_tokens(mx.array([[1, 2]])).dtype == mx.float16
