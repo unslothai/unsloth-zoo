@@ -1292,10 +1292,10 @@ def train_on_responses_only(
                 turn_end_ids |= _terminators
                 break
 
-    def _ends_turn(row, end):
-        # A turn terminator may sit inside the trailing run of special / whitespace tokens ("\n", a shared closer).
+    def _ends_turn(row, start, end):
+        # A turn terminator may sit inside the span's trailing run of special / whitespace tokens ("\n", a shared closer).
         k = end - 1
-        while k > 0 and (_forged_is_blank(int(row[k])) or int(row[k]) in special_ids):
+        while k >= start and (_forged_is_blank(int(row[k])) or int(row[k]) in special_ids):
             if int(row[k]) in turn_end_ids: return True
             k -= 1
         return False
@@ -1659,7 +1659,7 @@ def train_on_responses_only(
                     prev_start, prev_end = joined[-1]
                     if prev_end < start <= prev_end + len_A_must + len(A_right_forward) and \
                         list(input_ids[prev_end : prev_end + len_A_must]) == A_must and \
-                        not _ends_turn(input_ids, prev_end):
+                        not _ends_turn(input_ids, prev_start, prev_end):
                         joined[-1] = (prev_start, end)
                     else:
                         joined.append((start, end))

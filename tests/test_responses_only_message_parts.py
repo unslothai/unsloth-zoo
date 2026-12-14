@@ -379,5 +379,19 @@ def test_turn_terminator_before_a_shared_closer_ends_the_turn():
     assert "ATWO" in trained and "AONE" not in trained, trained
 
 
+def test_an_earlier_turns_terminator_does_not_split_the_last_turn():
+    tok = _tokenizer(INKLING_SPECIALS)
+    tok.chat_template = INKLING_EMPTY_TEXT
+    calls = [{"type": "function", "function": {"name": name, "arguments": {}}} for name in ("fnone", "fntwo")]
+    msgs = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "AONE"},
+            {"role": "assistant", "content": "", "tool_calls": calls}]
+    ids = tok(tok.apply_chat_template(msgs, tokenize = False), add_special_tokens = False).input_ids
+    fn = train_on_responses_only(None, tokenizer = tok, return_function = True, last_response_only = True)
+    labels = fn({"input_ids": [ids]})["labels"][0]
+    trained = tok.decode([i for i, label in zip(ids, labels) if label != -100])
+    assert trained == "<|content_text|><|end_message|><|message_model|><|content_invoke_tool_json|>fnone<|end_message|>" \
+                      "<|message_model|><|content_invoke_tool_json|>fntwo<|end_message|><|content_model_end_sampling|>", trained
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v", "-s"]))
