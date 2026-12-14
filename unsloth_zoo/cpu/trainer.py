@@ -924,7 +924,6 @@ def _patch_max_seq_length_alias(config_cls):
 
 
 def _patch_note_unset_max_length(config_cls):
-    """Record TRL's default when no length is passed (it looks like a chosen 1024); a later assignment still counts as chosen."""
     original = config_cls.__init__
     if getattr(original, "_unsloth_cpu_notes_length", False):
         return
