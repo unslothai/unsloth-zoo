@@ -61,6 +61,7 @@ from unsloth_zoo.mlx.attention import (
     _probe_cases,
     dequantized_sdpa,
     dequantizing_is_smaller,
+    fast_prefill_attention,
     fast_prefill_supported,
     forced_padding_row_bytes,
     fused_kernel_exists,
@@ -1096,17 +1097,22 @@ def test_qsa_fast_prefill_matches_fp32_attention():
     probe_fast_prefill()
 
 
-@pytest.mark.parametrize("change", [None, "qwen4", "batch", "heads", "kv_heads", "width", "dtype", "topk", "block", "rows"])
+@pytest.mark.parametrize("change", [None, "qwen4", "batch", "heads", "kv_heads", "width", "dtype", "topk", "block",
+                                    "uneven", "wide_group", "bad_width", "bad_block", "fp32", "rows"])
 def test_qsa_fast_prefill_covers_only_the_measured_layout(change):
     B, H, KV, D, L, topk, block, dtype = 1, 24, 2, 256, 64, 512, 4, mx.bfloat16
     B, H, KV, D, L, topk, block, dtype = {"qwen4": (B, 16, KV, D, L, topk, block, dtype),
         "batch": (2, H, KV, D, L, topk, block, dtype), "heads": (B, 12, KV, D, L, topk, block, dtype),
         "kv_heads": (B, H, 4, D, L, topk, block, dtype), "width": (B, H, KV, 128, L, topk, block, dtype),
         "dtype": (B, H, KV, D, L, topk, block, mx.float16), "topk": (B, H, KV, D, L, 256, block, dtype),
-        "block": (B, H, KV, D, L, topk, 8, dtype), "rows": (B, H, KV, D, 63, topk, block, dtype),
+        "block": (B, H, KV, D, L, topk, 8, dtype), "uneven": (B, 24, 5, D, L, topk, block, dtype),
+        "wide_group": (B, 34, 2, D, L, topk, block, dtype), "bad_width": (B, H, KV, 96, L, topk, block, dtype),
+        "bad_block": (B, H, KV, D, L, topk, 64, dtype), "fp32": (B, H, KV, D, L, topk, block, mx.float32),
+        "rows": (B, H, KV, D, 63, topk, block, dtype),
     }.get(change, (B, H, KV, D, L, topk, block, dtype))
     queries, keys = mx.zeros((B, H, L, D), dtype), mx.zeros((B, KV, 4096, D), dtype)
-    assert fast_prefill_supported(queries, keys, mx.zeros((B, L, topk), mx.int32), block) == (change in (None, "qwen4"))
+    covered = change not in ("dtype", "uneven", "wide_group", "bad_width", "bad_block", "fp32", "rows")
+    assert fast_prefill_supported(queries, keys, mx.zeros((B, L, topk), mx.int32), block) == covered
 
 
 def test_qsa_prefill_reference_matches_mlx_vlm():
@@ -1119,6 +1125,63 @@ def test_qsa_prefill_reference_matches_mlx_vlm():
 
 def test_qsa_simd_prefill_matches_fp32_attention():
     probe_simd_prefill()
+
+
+def test_qsa_prefill_paired_odd_and_empty_rows():
+    L, N = 65, 4101
+    q = mx.random.normal((1, 16, L, 256), key = mx.random.key(11)).astype(mx.bfloat16)
+    k = mx.random.normal((1, 2, N, 256), key = mx.random.key(12)).astype(mx.bfloat16)
+    v = mx.random.normal((1, 2, N, 256), key = mx.random.key(13)).astype(mx.bfloat16)
+    ends = mx.arange(N - L + 1, N + 1, dtype = mx.int32)[None]
+    complete = ends // 4
+    scores = mx.random.uniform(shape = (1, L, N // 4), key = mx.random.key(14))
+    picks = mx.argpartition(scores, kth = -512, axis = -1)[..., -512:].astype(mx.int32)
+    picks = mx.where(picks < complete[..., None], picks, -1)
+    row = mx.arange(L)[None, :, None]
+    picks = mx.where((row == 0) | (row == 3), -1, picks)
+    ends = mx.where((mx.arange(L)[None, :] == 0) | (mx.arange(L)[None, :] == 3), 0, ends)
+    ref = _fp32_prefill(q, k, v, picks, ends, 256 ** -0.5)
+    got_simd = simd_prefill_attention(q, k, v, picks, ends, 256 ** -0.5)
+    _assert_rounding_close(got_simd, ref, (16, L, "simd"))
+    if nax.nax_available():
+        got_fast = fast_prefill_attention(q, k, v, picks, ends, 256 ** -0.5)
+        _assert_rounding_close(got_fast, ref, (16, L, "fast"))
+
+
+@pytest.mark.parametrize("B, H, KV, D, bs, topk, dtype", [
+    (2, 4, 4, 64, 1, 32, mx.bfloat16),
+    (2, 16, 4, 128, 2, 48, mx.float16),
+    (1, 24, 2, 192, 4, 64, mx.bfloat16),
+    (1, 16, 4, 128, 8, 32, mx.bfloat16),
+    (1, 8, 2, 128, 8, 32, mx.float16),
+    (1, 32, 2, 128, 16, 24, mx.bfloat16),
+    (2, 8, 2, 64, 32, 16, mx.bfloat16),
+    (1, 8, 2, 128, 64, 8, mx.float16),
+])
+def test_qsa_prefill_generalized_shapes_match_fp32(B, H, KV, D, bs, topk, dtype):
+    L = 65
+    N = max(L + 16, bs * (topk + 20) + (bs // 2 or 1))
+    q = mx.random.normal((B, H, L, D), key = mx.random.key(B + H + D)).astype(dtype)
+    k = mx.random.normal((B, KV, N, D), key = mx.random.key(B + KV + bs)).astype(dtype)
+    v = mx.random.normal((B, KV, N, D), key = mx.random.key(B + topk + D)).astype(dtype)
+    ends = mx.broadcast_to(mx.arange(N - L + 1, N + 1, dtype = mx.int32)[None], (B, L))
+    complete = ends // bs
+    scores = mx.random.uniform(shape = (B, L, N // bs), key = mx.random.key(7))
+    picks = mx.argpartition(scores, kth = -topk, axis = -1)[..., -topk:].astype(mx.int32)
+    picks = mx.where(picks < complete[..., None], picks, -1)
+    ref = _fp32_prefill(q, k, v, picks, ends, D ** -0.5, block_size = bs)
+    assert simd_prefill_supported(q, k, picks, bs, v)
+    _assert_rounding_close(simd_prefill_attention(q, k, v, picks, ends, D ** -0.5, block_size = bs), ref, (B, H, D, bs, "simd"))
+    nax_ok = dtype == mx.bfloat16 and bs in (4, 8, 16, 32)
+    assert fast_prefill_supported(q, k, picks, bs, v) == nax_ok
+    if nax_ok and nax.nax_available():
+        from mlx_vlm.models.qwen4_exp.qsa_kernel import qsa_sparse_attention
+        got_fast = fast_prefill_attention(q, k, v, picks, ends, D ** -0.5, block_size = bs)
+        got_stock = qsa_sparse_attention(q, k, v, picks, ends, scale = D ** -0.5, block_size = bs)
+        _assert_rounding_close(got_fast, ref, (B, H, D, bs, "fast"))
+        err_fast, err_stock = mx.abs(got_fast.astype(mx.float32) - ref), mx.abs(got_stock.astype(mx.float32) - ref)
+        assert mx.sqrt(mx.mean(err_fast * err_fast)).item() <= 1.05 * mx.sqrt(mx.mean(err_stock * err_stock)).item() + 1e-6
+        assert err_fast.max().item() <= 2.0 * err_stock.max().item() + 1e-5
 
 
 @pytest.mark.parametrize("heads, topk", [(4, 512), (32, 512), (24, 256)])
@@ -1134,18 +1197,19 @@ def test_qsa_simd_prefill_matches_other_query_groups(heads, topk):
     assert mx.abs(got - native).max().item() <= 0.02 * mx.abs(native).max().item()
 
 
-@pytest.mark.parametrize("change", [None, "group", "topk", "batch", "uneven", "wide_group", "width", "dtype", "block",
-                                    "rows"])
+@pytest.mark.parametrize("change", [None, "group", "topk", "batch", "width", "dtype", "block",
+                                    "uneven", "wide_group", "bad_width", "bad_block", "fp32", "rows"])
 def test_qsa_simd_prefill_covers_query_groups_up_to_16(change):
     B, H, KV, D, L, topk, block, dtype = {
         "group": (1, 8, 1, 256, 64, 512, 4, mx.bfloat16), "topk": (1, 24, 2, 256, 64, 256, 4, mx.bfloat16),
-        "batch": (2, 24, 2, 256, 64, 512, 4, mx.bfloat16), "uneven": (1, 24, 5, 256, 64, 512, 4, mx.bfloat16),
-        "wide_group": (1, 34, 2, 256, 64, 512, 4, mx.bfloat16), "width": (1, 24, 2, 128, 64, 512, 4, mx.bfloat16),
+        "batch": (2, 24, 2, 256, 64, 512, 4, mx.bfloat16), "width": (1, 24, 2, 128, 64, 512, 4, mx.bfloat16),
         "dtype": (1, 24, 2, 256, 64, 512, 4, mx.float16), "block": (1, 24, 2, 256, 64, 512, 8, mx.bfloat16),
-        "rows": (1, 24, 2, 256, 63, 512, 4, mx.bfloat16),
+        "uneven": (1, 24, 5, 256, 64, 512, 4, mx.bfloat16), "wide_group": (1, 34, 2, 256, 64, 512, 4, mx.bfloat16),
+        "bad_width": (1, 24, 2, 48, 64, 512, 4, mx.bfloat16), "bad_block": (1, 24, 2, 256, 64, 512, 6, mx.bfloat16),
+        "fp32": (1, 24, 2, 256, 64, 512, 4, mx.float32), "rows": (1, 24, 2, 256, 63, 512, 4, mx.bfloat16),
     }.get(change, (1, 24, 2, 256, 64, 512, 4, mx.bfloat16))
     queries, keys = mx.zeros((B, H, L, D), dtype), mx.zeros((B, KV, 4096, D), dtype)
-    covered = change in (None, "group", "topk")
+    covered = change not in ("uneven", "wide_group", "bad_width", "bad_block", "fp32", "rows")
     assert simd_prefill_supported(queries, keys, mx.zeros((B, L, topk), mx.int32), block) == covered
 
 

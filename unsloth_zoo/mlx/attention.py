@@ -27,6 +27,7 @@ import re
 from typing import NamedTuple
 
 import mlx.core as mx
+from .nax import _source_probe_key
 
 
 def _result_dtype(queries, q_keys, q_values):
@@ -672,197 +673,227 @@ _PREFILL_HEADER = """
 
 #define UNROLL _Pragma("clang loop unroll(full)")
 
-// MLX's 16x16 tensor-unit fragment and its 16x32x16 matmul
-// (mlx/backend/metal/kernels/steel/attn/nax.h, Copyright © 2025 Apple Inc., MIT).
-template <typename C, typename A, typename B, bool TB>
-inline void nax_mma(thread vec<C, 8>& c0, thread vec<C, 8>& c1, const thread vec<A, 8>& a,
-                    const thread vec<B, 8>& b0, const thread vec<B, 8>& b1) {
-  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-      16, 32, 16, false, TB, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
-  auto ca = op.template get_left_input_cooperative_tensor<A, B, C>();
-  auto cb = op.template get_right_input_cooperative_tensor<A, B, C>();
-  auto cc = op.template get_destination_cooperative_tensor<decltype(ca), decltype(cb), C>();
-  UNROLL for (short i = 0; i < 8; i++) {
-    ca[i] = a[i];
-    cb[i] = b0[i];
-    cb[8 + i] = b1[i];
-    cc[i] = c0[i];
-    cc[8 + i] = c1[i];
-  }
-  op.run(ca, cb, cc);
-  UNROLL for (short i = 0; i < 8; i++) {
-    c0[i] = cc[i];
-    c1[i] = cc[8 + i];
-  }
-}
-
 """ + _ROW_REDUCE[1:]
 
-# MLX NAX flash attention (steel_attention_nax.h) over gathered keys, one threadgroup per (query row, KV head); 32 keys
-# at a time from sorted picks (-1 first) then the partial tail; 16-byte gathers permute D, so Q must gather K's dims and
-# V the dims of the output store.
+# Persistent 16x32x32 tensor-unit QSA prefill attention with packed half2 PV, one query per threadgroup,
+# one-step-ahead block prefetch, and unsorted-selection support (no host/device sort).
 _PREFILL_SOURCE = """
-    constexpr int D = 256;
+    constexpr int DH = D / 2;
+    constexpr int TDH = DH / 16;
+    constexpr int NO = DH / 32;
+    constexpr int BS = 1 << BS_LOG2;
+    constexpr int SB = 32 / BS;
+    const ushort dh = simdgroup_index_in_threadgroup;
     const ushort lane = thread_index_in_simdgroup;
-    const int sg = simdgroup_index_in_threadgroup;
-    const int tq = threadgroup_position_in_grid.x;
-    const int kvh = threadgroup_position_in_grid.y;
-    const int kL = params[0];
-    const int L = params[1];
-    const float scale2 = scale[0] * 1.44269504089f;
-    threadgroup float partial[2 * 2 * 32 * 16];
-
     const short qid = lane >> 2;
     const short fm = (qid & 4) | ((lane >> 1) & 3);
     const short fn = ((qid & 2) | (lane & 1)) * 4;
+    const short fcol = 2 * fn;
 
-    const int qe = query_ends[tq];
-    const int complete = qe >> 2;
-    const int nsel = min(TOPK, complete);
-    const int ntail = qe - (complete << 2);
+    const int tq = int(threadgroup_position_in_grid.x);
+    const int kvh = int(threadgroup_position_in_grid.y);
+    const int bi = int(threadgroup_position_in_grid.z);
+    const int kL = params[0];
+    const int L = params[1];
+    const int KV = params[2];
+    const float scale2 = scale[0] * 1.44269504089f;
+
+    const int qe = query_ends[size_t(bi) * L + tq];
+    const int complete = qe >> BS_LOG2;
+    const int ntail = qe - (complete << BS_LOG2);
+    const int nsel = complete > 0 ? TOPK : 0;
     const int U = nsel + (ntail > 0 ? 1 : 0);
-    const device int* blk = sel + size_t(tq) * TOPK + (TOPK - nsel);
-    // mlx-vlm sends no pick outside [0, complete); skipping them keeps any input from addressing past the keys.
-    auto unit_block = [&](int u) -> int {
-      if (u < nsel) {
-        const int b = blk[u];
-        return uint(b) < uint(complete) ? b : -1;
-      }
-      return u < U ? complete : -1;
-    };
+    const int nsteps = (U + SB - 1) / SB;
 
-    bool row_ok[2];
-    const device bfloat* qrow[2];
-    UNROLL for (short i = 0; i < 2; i++) {
-      row_ok[i] = fm + 8 * i < GQA;
-      qrow[i] = (const device bfloat*)q + (size_t(kvh * GQA + (row_ok[i] ? fm + 8 * i : 0)) * L + tq) * D + fn;
+    const bool r0_ok = fm < GQA;
+    const bool r1_ok = fm + 8 < GQA;
+    const int h0 = (bi * KV + kvh) * GQA + (r0_ok ? fm : 0);
+    const int h1 = (bi * KV + kvh) * GQA + (r1_ok ? fm + 8 : 0);
+    const device T* qp0 = (const device T*)q + (size_t(h0) * L + tq) * D + dh * DH + fcol;
+    const device T* qp1 = (const device T*)q + (size_t(h1) * L + tq) * D + dh * DH + fcol;
+    const device T* kb = (const device T*)k + size_t(bi * KV + kvh) * kL * D + dh * DH + fcol;
+    const device T* vb = (const device T*)v + size_t(bi * KV + kvh) * kL * D + dh * DH + fcol;
+    const device int* blk = sel + (size_t(bi) * L + tq) * TOPK;
+
+    threadgroup float xchg[2][256];
+
+    constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 32, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<qk_desc, metal::execution_simdgroup> qk_op;
+    constexpr auto pv_desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 32, false, false, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<pv_desc, metal::execution_simdgroup> pv_op;
+    auto qa_ct = qk_op.template get_left_input_cooperative_tensor<T, T, float>();
+    auto kb_ct = qk_op.template get_right_input_cooperative_tensor<T, T, float>();
+    using qa_t = metal::remove_addrspace_t<decltype(qa_ct)>;
+    using kb_t = metal::remove_addrspace_t<decltype(kb_ct)>;
+    auto pa_ct = pv_op.template get_left_input_cooperative_tensor<half, T, float>();
+    auto vb_ct = pv_op.template get_right_input_cooperative_tensor<half, T, float>();
+    using pa_t = metal::remove_addrspace_t<decltype(pa_ct)>;
+    using vb_t = metal::remove_addrspace_t<decltype(vb_ct)>;
+    auto of0 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
+    auto of1 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
+    auto of2 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
+    auto of3 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
+    UNROLL for (short i = 0; i < 16; ++i) {
+      of0[i] = 0.0f;
+      if (NO > 1) of1[i] = 0.0f;
+      if (NO > 2) of2[i] = 0.0f;
+      if (NO > 3) of3[i] = 0.0f;
     }
-    const device bfloat* kh = (const device bfloat*)k + size_t(kvh) * kL * D + fn;
-    const device bfloat* vh = (const device bfloat*)v + size_t(kvh) * kL * D + sg * 128 + fn;
+    float max_s[2] = {-INFINITY, -INFINITY};
+    float sum_s[2] = {0.0f, 0.0f};
 
-    vec<float, 8> o[8];
-    UNROLL for (short d = 0; d < 8; d++) o[d] = 0.0f;
-    float m[2] = {-INFINITY, -INFINITY};
-    float l[2] = {0.0f, 0.0f};
-
-    for (int u0 = 0; u0 < U; u0 += 8) {
-      // Key rows this lane loads (fragment f, element row i) and visible tokens of its score columns.
-      uint krow[2][2];
-      int nvis[2];
-      UNROLL for (short f = 0; f < 2; f++) {
-        UNROLL for (short i = 0; i < 2; i++) {
-          const short slot = 16 * f + fm + 8 * i;
-          const int b = unit_block(u0 + (slot >> 2));
-          krow[f][i] = b < 0 ? 0u : uint(min(4 * b + (slot & 3), kL - 1));
+    int nrow_b[4];
+    int ncol_n[2];
+    auto fetch = [&](int u0) {
+      UNROLL for (short r = 0; r < 4; ++r) {
+        const int u = u0 + ((16 * (r >> 1) + fm + 8 * (r & 1)) >> BS_LOG2);
+        if (u < nsel) {
+          const int b = blk[u];
+          nrow_b[r] = uint(b) < uint(complete) ? b : 0;
+        } else {
+          nrow_b[r] = u < U ? complete : 0;
         }
-        const int u = u0 + ((16 * f + fn) >> 2);
-        const int b = unit_block(u);
-        nvis[f] = b < 0 ? 0 : (u < nsel ? 4 : ntail);
+      }
+      UNROLL for (short f = 0; f < 2; ++f) {
+        const int u = u0 + ((16 * f + fn) >> BS_LOG2);
+        if (u < nsel) {
+          const int b = blk[u];
+          ncol_n[f] = uint(b) < uint(complete) ? BS : 0;
+        } else {
+          ncol_n[f] = u < U ? ntail : 0;
+        }
+      }
+    };
+    if (nsteps > 0) fetch(0);
+
+    for (int step = 0; step < nsteps; ++step) {
+      uint krow[4];
+      UNROLL for (short r = 0; r < 4; ++r) {
+        const int k_in_blk = (16 * (r >> 1) + fm + 8 * (r & 1)) & (BS - 1);
+        krow[r] = uint(min(nrow_b[r] * BS + k_in_blk, kL - 1));
+      }
+      int nvis[2];
+      UNROLL for (short f = 0; f < 2; ++f) {
+        nvis[f] = ncol_n[f];
+      }
+      if (step + 1 < nsteps) fetch((step + 1) * SB);
+      if (!simd_any(nvis[0] > 0 || nvis[1] > 0)) continue;
+
+      auto s_ct = qk_op.template get_destination_cooperative_tensor<qa_t, kb_t, float>();
+      UNROLL for (short i = 0; i < 16; ++i) s_ct[i] = 0.0f;
+      UNROLL for (short jj = 0; jj < NO; ++jj) {
+        const vec<T, 8> qa = r0_ok ? *(const device vec<T, 8>*)(qp0 + 32 * jj) : vec<T, 8>(0);
+        const vec<T, 8> qb = r1_ok ? *(const device vec<T, 8>*)(qp1 + 32 * jj) : vec<T, 8>(0);
+        const vec<T, 8> a0 = *(const device vec<T, 8>*)(kb + size_t(krow[0]) * D + 32 * jj);
+        const vec<T, 8> a1 = *(const device vec<T, 8>*)(kb + size_t(krow[1]) * D + 32 * jj);
+        const vec<T, 8> a2 = *(const device vec<T, 8>*)(kb + size_t(krow[2]) * D + 32 * jj);
+        const vec<T, 8> a3 = *(const device vec<T, 8>*)(kb + size_t(krow[3]) * D + 32 * jj);
+        UNROLL for (short j = 0; j < 4; ++j) {
+          qa_ct[j] = qa[j]; qa_ct[4 + j] = qb[j]; qa_ct[8 + j] = qa[4 + j]; qa_ct[12 + j] = qb[4 + j];
+          kb_ct[j] = a0[j]; kb_ct[4 + j] = a1[j]; kb_ct[8 + j] = a2[j]; kb_ct[12 + j] = a3[j];
+          kb_ct[16 + j] = a0[4 + j]; kb_ct[20 + j] = a1[4 + j]; kb_ct[24 + j] = a2[4 + j]; kb_ct[28 + j] = a3[4 + j];
+        }
+        qk_op.run(qa_ct, kb_ct, s_ct);
       }
 
       vec<float, 8> s[2];
-      s[0] = 0.0f;
-      s[1] = 0.0f;
-      UNROLL for (short d = sg * 8; d < sg * 8 + 8; d += 2) {
-        vec<bfloat, 8> qa[2], k0[2], k1[2];
-        UNROLL for (short i = 0; i < 2; i++) {
-          const vec<bfloat, 8> qv = row_ok[i] ? *(const device vec<bfloat, 8>*)(qrow[i] + 16 * d + fn) : vec<bfloat, 8>(0);
-          const vec<bfloat, 8> a = *(const device vec<bfloat, 8>*)(kh + krow[0][i] * D + 16 * d + fn);
-          const vec<bfloat, 8> c = *(const device vec<bfloat, 8>*)(kh + krow[1][i] * D + 16 * d + fn);
-          UNROLL for (short h = 0; h < 2; h++) {
-            UNROLL for (short j = 0; j < 4; j++) {
-              qa[h][4 * i + j] = qv[4 * h + j];
-              k0[h][4 * i + j] = a[4 * h + j];
-              k1[h][4 * i + j] = c[4 * h + j];
-            }
-          }
-        }
-        nax_mma<float, bfloat, bfloat, true>(s[0], s[1], qa[0], k0[0], k1[0]);
-        nax_mma<float, bfloat, bfloat, true>(s[0], s[1], qa[1], k0[1], k1[1]);
-      }
-      threadgroup float* buf = partial + ((u0 >> 3) & 1) * 1024 + lane * 16;
-      UNROLL for (short e = 0; e < 8; e++) {
-        buf[sg * 512 + e] = s[0][e];
-        buf[sg * 512 + 8 + e] = s[1][e];
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      UNROLL for (short e = 0; e < 8; e++) {
-        s[0][e] += buf[(1 - sg) * 512 + e];
-        s[1][e] += buf[(1 - sg) * 512 + 8 + e];
+      UNROLL for (short i = 0; i < 8; ++i) { s[0][i] = s_ct[i]; s[1][i] = s_ct[8 + i]; }
+      UNROLL for (short f = 0; f < 2; ++f) {
+        threadgroup float* mine = xchg[dh] + lane * 8;
+        const threadgroup float* peer = xchg[1 - dh] + lane * 8;
+        UNROLL for (short i = 0; i < 8; ++i) mine[i] = s[f][i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        UNROLL for (short i = 0; i < 8; ++i) s[f][i] += peer[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
       }
 
-      UNROLL for (short i = 0; i < 2; i++) {
+      float factor[2];
+      UNROLL for (short i = 0; i < 2; ++i) {
         float smax = -INFINITY;
-        UNROLL for (short f = 0; f < 2; f++) {
-          UNROLL for (short j = 0; j < 4; j++) {
-            const float x = j < nvis[f] ? s[f][4 * i + j] * scale2 : -INFINITY;
+        UNROLL for (short f = 0; f < 2; ++f) {
+          const int col_in_blk = (16 * f + fn) & (BS - 1);
+          UNROLL for (short j = 0; j < 4; ++j) {
+            const float x = (col_in_blk + j) < nvis[f] ? s[f][4 * i + j] * scale2 : -INFINITY;
             s[f][4 * i + j] = x;
             smax = metal::max(smax, x);
           }
         }
-        const float mnew = metal::max(m[i], row_max(smax));
+        const float mnew = metal::max(max_s[i], row_max(smax));
         const float mref = mnew == -INFINITY ? 0.0f : mnew;
-        const float factor = fast::exp2(m[i] - mref);
-        m[i] = mnew;
+        factor[i] = (max_s[i] == -INFINITY || max_s[i] == mref) ? 1.0f : fast::exp2(max_s[i] - mref);
+        max_s[i] = mnew;
         float psum = 0.0f;
-        UNROLL for (short f = 0; f < 2; f++) {
-          UNROLL for (short j = 0; j < 4; j++) {
+        UNROLL for (short f = 0; f < 2; ++f) {
+          UNROLL for (short j = 0; j < 4; ++j) {
             const float p = fast::exp2(s[f][4 * i + j] - mref);
             s[f][4 * i + j] = p;
             psum += p;
           }
         }
-        l[i] = l[i] * factor + row_sum(psum);
-        UNROLL for (short d = 0; d < 8; d++) {
-          UNROLL for (short j = 0; j < 4; j++) o[d][4 * i + j] *= factor;
+        sum_s[i] = sum_s[i] * factor[i] + row_sum(psum);
+      }
+
+      if (simd_any(factor[0] != 1.0f || factor[1] != 1.0f)) {
+        UNROLL for (short h = 0; h < 2; ++h) {
+          UNROLL for (short j = 0; j < 4; ++j) {
+            of0[8 * h + j] *= factor[0]; of0[8 * h + 4 + j] *= factor[1];
+            if (NO > 1) { of1[8 * h + j] *= factor[0]; of1[8 * h + 4 + j] *= factor[1]; }
+            if (NO > 2) { of2[8 * h + j] *= factor[0]; of2[8 * h + 4 + j] *= factor[1]; }
+            if (NO > 3) { of3[8 * h + j] *= factor[0]; of3[8 * h + 4 + j] *= factor[1]; }
+          }
         }
       }
 
-      // The tensor units read float operands at 10 mantissa bits; a half part plus its remainder keeps ~22 bits of P.
-      vec<float, 8> hi[2], lo[2];
-      UNROLL for (short f = 0; f < 2; f++) {
-        UNROLL for (short e = 0; e < 8; e++) {
-          hi[f][e] = float(half(s[f][e]));
-          lo[f][e] = s[f][e] - hi[f][e];
+      UNROLL for (short f = 0; f < 2; ++f) {
+        UNROLL for (short i = 0; i < 8; ++i) {
+          const half hi = half(s[f][i]);
+          pa_ct[i] = hi;
+          pa_ct[8 + i] = half(s[f][i] - float(hi));
         }
-      }
-      UNROLL for (short d = 0; d < 8; d += 2) {
-        UNROLL for (short f = 0; f < 2; f++) {
-          vec<bfloat, 8> v0, v1;
-          UNROLL for (short i = 0; i < 2; i++) {
-            const vec<bfloat, 8> a = *(const device vec<bfloat, 8>*)(vh + krow[f][i] * D + 16 * d + fn);
-            UNROLL for (short j = 0; j < 4; j++) {
-              v0[4 * i + j] = a[j];
-              v1[4 * i + j] = a[4 + j];
-            }
+        UNROLL for (short id = 0; id < TDH; id += 2) {
+          const vec<T, 8> ra = *(const device vec<T, 8>*)(vb + size_t(krow[2 * f]) * D + 16 * id);
+          const vec<T, 8> rb = *(const device vec<T, 8>*)(vb + size_t(krow[2 * f + 1]) * D + 16 * id);
+          UNROLL for (short j = 0; j < 4; ++j) {
+            vb_ct[j] = ra[j]; vb_ct[4 + j] = rb[j]; vb_ct[8 + j] = ra[4 + j]; vb_ct[12 + j] = rb[4 + j];
+            vb_ct[16 + j] = ra[j]; vb_ct[20 + j] = rb[j]; vb_ct[24 + j] = ra[4 + j]; vb_ct[28 + j] = rb[4 + j];
           }
-          nax_mma<float, float, bfloat, false>(o[d], o[d + 1], hi[f], v0, v1);
-          nax_mma<float, float, bfloat, false>(o[d], o[d + 1], lo[f], v0, v1);
+          if (id == 0) pv_op.run(pa_ct, vb_ct, of0);
+          else if (id == 2 && NO > 1) pv_op.run(pa_ct, vb_ct, of1);
+          else if (id == 4 && NO > 2) pv_op.run(pa_ct, vb_ct, of2);
+          else if (NO > 3) pv_op.run(pa_ct, vb_ct, of3);
         }
       }
     }
 
-    UNROLL for (short i = 0; i < 2; i++) {
-      if (!row_ok[i]) continue;
-      const float rr = l[i] == 0.0f ? 0.0f : 1.0f / l[i];
-      device bfloat* orow = (device bfloat*)out + (size_t(kvh * GQA + fm + 8 * i) * L + tq) * D + sg * 128 + fn;
-      UNROLL for (short d = 0; d < 8; d += 2) {
-        vec<bfloat, 8> w;
-        UNROLL for (short j = 0; j < 4; j++) {
-          w[j] = bfloat(o[d][4 * i + j] * rr);
-          w[4 + j] = bfloat(o[d + 1][4 * i + j] * rr);
+    UNROLL for (short i = 0; i < 2; ++i) {
+      if ((i == 0 && !r0_ok) || (i == 1 && !r1_ok)) continue;
+      const float rr = sum_s[i] == 0.0f ? 0.0f : 1.0f / sum_s[i];
+      const int oh = i == 0 ? h0 : h1;
+      device T* orow = (device T*)out + (size_t(oh) * L + tq) * D + dh * DH + fcol;
+      UNROLL for (short jj = 0; jj < NO; ++jj) {
+        vec<T, 8> w;
+        UNROLL for (short j = 0; j < 4; ++j) {
+          float e0, e1;
+          if (jj == 0) { e0 = of0[4 * i + j]; e1 = of0[8 + 4 * i + j]; }
+          else if (jj == 1) { e0 = of1[4 * i + j]; e1 = of1[8 + 4 * i + j]; }
+          else if (jj == 2) { e0 = of2[4 * i + j]; e1 = of2[8 + 4 * i + j]; }
+          else { e0 = of3[4 * i + j]; e1 = of3[8 + 4 * i + j]; }
+          w[j] = T(e0 * rr);
+          w[4 + j] = T(e1 * rr);
         }
-        *(device vec<bfloat, 8>*)(orow + 16 * d + fn) = w;
+        *(device vec<T, 8>*)(orow + 32 * jj) = w;
       }
     }"""
 
 # A stored probe result stands for its key, so the query-head counts probed (each compiles its own GQA) are part of it.
 _PROBED_HEADS = (24, 16)
 _PROBED_GROUPS = repr(_PROBED_HEADS)
-PREFILL_PROBE_KEY = "qsa_prefill:" + hashlib.sha256(
-    (_PREFILL_HEADER + _PREFILL_SOURCE + _PROBED_GROUPS).encode()).hexdigest()[:12]
+PREFILL_PROBE_KEY = _source_probe_key("qsa_prefill", __file__)
 PREFILL_MIN_ROWS = 64  # fewer rows run faster on the native kernel at long contexts
+_PREFILL_BLOCK_SIZES = (4, 8, 16, 32)
+_SIMD_PREFILL_BLOCK_SIZES = (1, 2, 4, 8, 16, 32, 64)
 
 
 @functools.cache
@@ -873,81 +904,125 @@ def _prefill_kernel():
     )
 
 
-def fast_prefill_supported(queries, keys, block_indices, block_size):
-    """Whether `fast_prefill_attention` covers this indexed prefill call: the measured Qwen3.8 and Qwen4-Exp layouts."""
+def fast_prefill_supported(queries, keys, block_indices, block_size, values = None):
+    """Whether `fast_prefill_attention` covers this indexed prefill call."""
     B, H, L, D = queries.shape
-    return (B == 1 and H in (16, 24) and keys.shape[1] == 2 and D == 256 and block_size == 4
-            and block_indices.shape[-1] == 512 and L >= PREFILL_MIN_ROWS and queries.dtype == mx.bfloat16)
+    KV = keys.shape[1]
+    return (B >= 1 and KV >= 1 and H % KV == 0 and 1 <= H // KV <= 16
+            and 64 <= D <= 256 and D % 64 == 0 and block_size in _PREFILL_BLOCK_SIZES
+            and block_indices.shape[-1] >= 1 and L >= PREFILL_MIN_ROWS
+            and queries.dtype == mx.bfloat16 and keys.dtype == mx.bfloat16
+            and (values is None or values.dtype == mx.bfloat16))
 
 
-def fast_prefill_attention(queries, keys, values, block_indices, query_ends, scale):
-    """mlx-vlm's indexed QSA prefill attention on the tensor units, for `fast_prefill_supported` calls."""
-    _, H, L, D = queries.shape
+def fast_prefill_attention(queries, keys, values, block_indices, query_ends, scale, block_size = 4):
+    """Indexed QSA prefill attention on the tensor units, for `fast_prefill_supported` calls."""
+    B, H, L, D = queries.shape
+    KV = keys.shape[1]
+    gqa = H // KV
     return _prefill_kernel()(
-        inputs = [queries, keys, values, mx.sort(block_indices.astype(mx.int32), axis = -1),
-                  query_ends.astype(mx.int32), mx.array([keys.shape[2], L], dtype = mx.int32),
+        inputs = [queries, keys, values, block_indices.astype(mx.int32),
+                  query_ends.astype(mx.int32), mx.array([keys.shape[2], L, KV], dtype = mx.int32),
                   mx.array([scale], dtype = mx.float32)],
-        template = [("GQA", H // keys.shape[1]), ("TOPK", block_indices.shape[-1])],
-        grid = (64 * L, keys.shape[1], 1), threadgroup = (64, 1, 1),
-        output_shapes = [(1, H, L, D)], output_dtypes = [queries.dtype],
+        template = [("T", queries.dtype), ("D", D), ("GQA", gqa), ("TOPK", block_indices.shape[-1]),
+                    ("BS_LOG2", block_size.bit_length() - 1)],
+        grid = (64 * L, KV, B), threadgroup = (64, 1, 1),
+        output_shapes = [(B, H, L, D)], output_dtypes = [queries.dtype],
     )[0]
 
 
 # The same prefill on simdgroup matrices, for GPUs without tensor units: MLX's steel flash attention
 # (steel/attn/kernels/steel_attention.h and mma.h, Copyright © 2024-25 Apple Inc., MIT) over gathered keys.
-# A threadgroup is one (query row, KV head); its two simdgroups own 8 of the 16 padded query-head rows each.
-# Keys come 64 at a time in the tensor-unit kernel's order, and each 32-wide slice of D is gathered with
-# its query slice into threadgroup memory, so a tile costs 5 KB and several threadgroups share a core.
+# When PAIR (GQA <= 8), simdgroup 0 owns query 2t and simdgroup 1 owns query 2t + 1 over their merged blocks.
 _SIMD_PREFILL_SOURCE = """
-    constexpr int D = 256;
     constexpr int BK = 64;
+    constexpr int BS = 1 << BS_LOG2;
+    constexpr int SB = BK / BS;
     constexpr int DC = 32;
     const ushort tid = thread_index_in_threadgroup;
     const ushort lane = thread_index_in_simdgroup;
     const short sg = simdgroup_index_in_threadgroup;
-    const int tq = threadgroup_position_in_grid.x;
-    const int kvh = threadgroup_position_in_grid.y;
+    const int tq0 = PAIR ? 2 * int(threadgroup_position_in_grid.x) : int(threadgroup_position_in_grid.x);
+    const int kvh = int(threadgroup_position_in_grid.y);
+    const int bi = int(threadgroup_position_in_grid.z);
     const int kL = params[0];
     const int L = params[1];
+    const int KV = params[2];
+    const int tq1 = PAIR ? tq0 + 1 : tq0;
+    const bool has1 = PAIR && tq1 < L;
     const float scale2 = scale[0] * 1.44269504089f;
-    threadgroup bfloat qs[16 * DC];
-    threadgroup bfloat ts[BK * DC];
+    threadgroup T qs[16 * DC];
+    threadgroup T ts[BK * DC];
     threadgroup int rows[BK];
+    threadgroup uchar vis[2][BK];
+    threadgroup int ublk[SB];
+    threadgroup uchar uvis0[SB];
+    threadgroup uchar uvis1[SB];
+    threadgroup int ucount;
 
-    // MLX's 8x8 fragment layout (steel/attn/mma.h): this lane holds row fm, columns fn and fn + 1.
     const short qid = lane >> 2;
     const short fm = (qid & 4) + ((lane >> 1) & 3);
     const short fn = (qid & 2) * 2 + (lane & 1) * 2;
     const short qrow = sg * 8 + fm;
 
-    const int qe = query_ends[tq];
-    const int complete = qe >> 2;
-    const int nsel = min(TOPK, complete);
-    const int ntail = qe - (complete << 2);
-    const int NK = 4 * (nsel + (ntail > 0 ? 1 : 0));
-    const device int* blk = sel + size_t(tq) * TOPK + (TOPK - nsel);
-    const device bfloat* qh = (const device bfloat*)q + size_t(kvh * GQA) * L * D + size_t(tq) * D;
-    const device bfloat* kh = (const device bfloat*)k + size_t(kvh) * kL * D;
-    const device bfloat* vh = (const device bfloat*)v + size_t(kvh) * kL * D;
+    int qe0 = 0, c0 = 0, nt0 = 0, i0 = TOPK + 1, last0 = -1, b0 = 0x7fffffff, v0 = 0;
+    int qe1 = 0, c1 = 0, nt1 = 0, i1 = TOPK + 1, last1 = -1, b1 = 0x7fffffff, v1 = 0;
+    const device int* blk0 = sel + (size_t(bi) * L + tq0) * TOPK;
+    const device int* blk1 = sel + (size_t(bi) * L + (has1 ? tq1 : tq0)) * TOPK;
+    auto pull = [&](const device int* blk, int c, int nt, thread int& idx, thread int& last, thread int& ob, thread int& ov) {
+      while (idx < TOPK) {
+        const int b = blk[idx++];
+        if (uint(b) < uint(c) && b != last) { last = b; ob = b; ov = BS; return; }
+      }
+      if (idx == TOPK && nt > 0) { idx = TOPK + 1; ob = c; ov = nt; return; }
+      ob = 0x7fffffff; ov = 0;
+    };
+    if (tid == 0) {
+      qe0 = query_ends[size_t(bi) * L + tq0]; c0 = qe0 >> BS_LOG2; nt0 = qe0 - (c0 << BS_LOG2); i0 = max(0, TOPK - c0);
+      pull(blk0, c0, nt0, i0, last0, b0, v0);
+      if (has1) {
+        qe1 = query_ends[size_t(bi) * L + tq1]; c1 = qe1 >> BS_LOG2; nt1 = qe1 - (c1 << BS_LOG2); i1 = max(0, TOPK - c1);
+        pull(blk1, c1, nt1, i1, last1, b1, v1);
+      }
+    }
+
+    const int kv_global = bi * KV + kvh;
+    const device T* qh0 = (const device T*)q + size_t(kv_global * GQA) * L * D + size_t(tq0) * D;
+    const device T* qh1 = (const device T*)q + size_t(kv_global * GQA) * L * D + size_t(has1 ? tq1 : tq0) * D;
+    const device T* kh = (const device T*)k + size_t(kv_global) * kL * D;
+    const device T* vh = (const device T*)v + size_t(kv_global) * kL * D;
 
     simdgroup_matrix<float, 8, 8> o[D / 8];
     UNROLL for (short d = 0; d < D / 8; d++) o[d] = simdgroup_matrix<float, 8, 8>(0);
     float m = -INFINITY;
     float l = 0.0f;
 
-    for (int t0 = 0; t0 < NK; t0 += BK) {
+    for (;;) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      for (int s = tid; s < BK; s += 64) {
-        const int slot = t0 + s, u = slot >> 2, j = slot & 3;
-        int r = -1;
-        if (u < nsel) {
-          const int b = blk[u];
-          // mlx-vlm sends no pick outside [0, complete); skipping them keeps any input from addressing past the keys.
-          if (uint(b) < uint(complete)) r = 4 * b + j;
-        } else if (slot < NK && j < ntail) {
-          r = 4 * complete + j;
+      if (tid == 0) {
+        int cnt = 0;
+        for (int u = 0; u < SB; ++u) {
+          if (!PAIR) {
+            if (v0 == 0) { ublk[u] = -1; uvis0[u] = 0; uvis1[u] = 0; }
+            else { ublk[u] = b0; uvis0[u] = uchar(v0); uvis1[u] = uchar(v0); cnt++; pull(blk0, c0, nt0, i0, last0, b0, v0); }
+          } else {
+            if (v0 == 0 && v1 == 0) { ublk[u] = -1; uvis0[u] = 0; uvis1[u] = 0; }
+            else if (b0 < b1) { ublk[u] = b0; uvis0[u] = uchar(v0); uvis1[u] = 0; cnt++; pull(blk0, c0, nt0, i0, last0, b0, v0); }
+            else if (b1 < b0) { ublk[u] = b1; uvis0[u] = 0; uvis1[u] = uchar(v1); cnt++; pull(blk1, c1, nt1, i1, last1, b1, v1); }
+            else { ublk[u] = b0; uvis0[u] = uchar(v0); uvis1[u] = uchar(v1); cnt++; pull(blk0, c0, nt0, i0, last0, b0, v0); pull(blk1, c1, nt1, i1, last1, b1, v1); }
+          }
         }
-        rows[s] = r < kL ? r : -1;
+        ucount = cnt;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (ucount == 0) break;
+      {
+        const int u = tid >> BS_LOG2, j = tid & (BS - 1);
+        const int b = ublk[u];
+        const int r = b >= 0 ? (b << BS_LOG2) + j : -1;
+        rows[tid] = (r >= 0 && r < kL) ? r : -1;
+        vis[0][tid] = (r >= 0 && r < kL && j < int(uvis0[u])) ? 1 : 0;
+        vis[1][tid] = (r >= 0 && r < kL && j < int(uvis1[u])) ? 1 : 0;
       }
 
       simdgroup_matrix<float, 8, 8> sc[BK / 8];
@@ -956,13 +1031,20 @@ _SIMD_PREFILL_SOURCE = """
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int i = tid; i < BK * DC / 8; i += 64) {
           const int r = i / (DC / 8), cc = (i % (DC / 8)) * 8;
-          *(threadgroup vec<bfloat, 8>*)(ts + r * DC + cc) =
-              *(const device vec<bfloat, 8>*)(kh + size_t(max(rows[r], 0)) * D + c + cc);
+          *(threadgroup vec<T, 8>*)(ts + r * DC + cc) =
+              *(const device vec<T, 8>*)(kh + size_t(max(rows[r], 0)) * D + c + cc);
         }
         for (int i = tid; i < 16 * DC / 8; i += 64) {
           const int r = i / (DC / 8), cc = (i % (DC / 8)) * 8;
-          *(threadgroup vec<bfloat, 8>*)(qs + r * DC + cc) =
-              r < GQA ? *(const device vec<bfloat, 8>*)(qh + size_t(r) * L * D + c + cc) : vec<bfloat, 8>(0);
+          vec<T, 8> qv(0);
+          if (!PAIR) {
+            if (r < GQA) qv = *(const device vec<T, 8>*)(qh0 + size_t(r) * L * D + c + cc);
+          } else if (r < 8) {
+            if (r < GQA) qv = *(const device vec<T, 8>*)(qh0 + size_t(r) * L * D + c + cc);
+          } else if (has1 && (r - 8) < GQA) {
+            qv = *(const device vec<T, 8>*)(qh1 + size_t(r - 8) * L * D + c + cc);
+          }
+          *(threadgroup vec<T, 8>*)(qs + r * DC + cc) = qv;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         UNROLL for (short kk = 0; kk < DC; kk += 8) {
@@ -970,7 +1052,7 @@ _SIMD_PREFILL_SOURCE = """
           a.thread_elements()[0] = float(qs[qrow * DC + kk + fn]);
           a.thread_elements()[1] = float(qs[qrow * DC + kk + fn + 1]);
           UNROLL for (short j = 0; j < BK / 8; j++) {
-            simdgroup_matrix<float, 8, 8> b;  // b[r][n] = K[key 8j + n][dim kk + r]
+            simdgroup_matrix<float, 8, 8> b;
             b.thread_elements()[0] = float(ts[(8 * j + fn) * DC + kk + fm]);
             b.thread_elements()[1] = float(ts[(8 * j + fn + 1) * DC + kk + fm]);
             simdgroup_multiply_accumulate(sc[j], a, b, sc[j]);
@@ -978,17 +1060,18 @@ _SIMD_PREFILL_SOURCE = """
         }
       }
 
+      const short vsel = PAIR ? sg : 0;
       float smax = -INFINITY;
       UNROLL for (short j = 0; j < BK / 8; j++) {
         UNROLL for (short e = 0; e < 2; e++) {
-          const float x = rows[8 * j + fn + e] >= 0 ? sc[j].thread_elements()[e] * scale2 : -INFINITY;
+          const float x = vis[vsel][8 * j + fn + e] ? sc[j].thread_elements()[e] * scale2 : -INFINITY;
           sc[j].thread_elements()[e] = x;
           smax = metal::max(smax, x);
         }
       }
       const float mnew = metal::max(m, row_max(smax));
       const float mref = mnew == -INFINITY ? 0.0f : mnew;
-      const float factor = fast::exp2(m - mref);
+      const float factor = (m == -INFINITY || m == mref) ? 1.0f : fast::exp2(m - mref);
       m = mnew;
       float psum = 0.0f;
       UNROLL for (short j = 0; j < BK / 8; j++) {
@@ -999,23 +1082,24 @@ _SIMD_PREFILL_SOURCE = """
         }
       }
       l = l * factor + row_sum(psum);
-      UNROLL for (short d = 0; d < D / 8; d++) {
-        o[d].thread_elements()[0] *= factor;
-        o[d].thread_elements()[1] *= factor;
+      if (simd_any(factor != 1.0f)) {
+        UNROLL for (short d = 0; d < D / 8; d++) {
+          o[d].thread_elements()[0] *= factor;
+          o[d].thread_elements()[1] *= factor;
+        }
       }
 
-      // Unrolled, so the o[] fragments this chunk updates are known at compile time and stay in registers.
       UNROLL for (short c = 0; c < D; c += DC) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int i = tid; i < BK * DC / 8; i += 64) {
           const int r = i / (DC / 8), cc = (i % (DC / 8)) * 8;
-          *(threadgroup vec<bfloat, 8>*)(ts + r * DC + cc) =
-              *(const device vec<bfloat, 8>*)(vh + size_t(max(rows[r], 0)) * D + c + cc);
+          *(threadgroup vec<T, 8>*)(ts + r * DC + cc) =
+              *(const device vec<T, 8>*)(vh + size_t(max(rows[r], 0)) * D + c + cc);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         UNROLL for (short dd = 0; dd < DC; dd += 8) {
           UNROLL for (short j = 0; j < BK / 8; j++) {
-            simdgroup_matrix<float, 8, 8> b;  // b[r][n] = V[key 8j + r][dim dd + n]
+            simdgroup_matrix<float, 8, 8> b;
             b.thread_elements()[0] = float(ts[(8 * j + fm) * DC + dd + fn]);
             b.thread_elements()[1] = float(ts[(8 * j + fm) * DC + dd + fn + 1]);
             simdgroup_multiply_accumulate(o[(c + dd) / 8], sc[j], b, o[(c + dd) / 8]);
@@ -1024,20 +1108,22 @@ _SIMD_PREFILL_SOURCE = """
       }
     }
 
-    if (qrow < GQA) {
+    const bool out_ok = PAIR ? (fm < GQA && (sg == 0 || has1)) : (qrow < GQA);
+    if (out_ok) {
       const float rr = l == 0.0f ? 0.0f : 1.0f / l;
-      device bfloat* orow = (device bfloat*)out + (size_t(kvh * GQA + qrow) * L + tq) * D + fn;
+      const int oh = PAIR ? (kv_global * GQA + fm) : (kv_global * GQA + qrow);
+      const int ot = (PAIR && sg == 1) ? tq1 : tq0;
+      device T* orow = (device T*)out + (size_t(oh) * L + ot) * D + fn;
       UNROLL for (short d = 0; d < D / 8; d++) {
-        vec<bfloat, 2> w;
-        w[0] = bfloat(o[d].thread_elements()[0] * rr);
-        w[1] = bfloat(o[d].thread_elements()[1] * rr);
-        *(device vec<bfloat, 2>*)(orow + 8 * d) = w;
+        vec<T, 2> w;
+        w[0] = T(o[d].thread_elements()[0] * rr);
+        w[1] = T(o[d].thread_elements()[1] * rr);
+        *(device vec<T, 2>*)(orow + 8 * d) = w;
       }
     }"""
 
 _SIMD_PREFILL_HEADER = '\n#define UNROLL _Pragma("clang loop unroll(full)")\n' + _ROW_REDUCE
-SIMD_PREFILL_PROBE_KEY = "qsa_simd_prefill:" + hashlib.sha256(
-    (_SIMD_PREFILL_HEADER + _SIMD_PREFILL_SOURCE + _PROBED_GROUPS).encode()).hexdigest()[:12]
+SIMD_PREFILL_PROBE_KEY = _source_probe_key("qsa_simd_prefill", __file__)
 
 
 @functools.cache
@@ -1048,24 +1134,31 @@ def _simd_prefill_kernel():
     )
 
 
-def simd_prefill_supported(queries, keys, block_indices, block_size):
+def simd_prefill_supported(queries, keys, block_indices, block_size, values = None):
     """Whether `simd_prefill_attention` covers this indexed prefill call."""
     B, H, L, D = queries.shape
     KV = keys.shape[1]
-    return (B == 1 and D == 256 and block_size == 4 and H % KV == 0 and H // KV <= 16 and L >= PREFILL_MIN_ROWS
-            and queries.dtype == keys.dtype == mx.bfloat16)
+    return (B >= 1 and KV >= 1 and 32 <= D <= 256 and D % 32 == 0 and block_size in _SIMD_PREFILL_BLOCK_SIZES
+            and H % KV == 0 and 1 <= H // KV <= 16 and block_indices.shape[-1] >= 1 and L >= PREFILL_MIN_ROWS
+            and queries.dtype in (mx.bfloat16, mx.float16) and keys.dtype == queries.dtype
+            and (values is None or values.dtype == queries.dtype))
 
 
-def simd_prefill_attention(queries, keys, values, block_indices, query_ends, scale):
-    """mlx-vlm's indexed QSA prefill attention on simdgroup matrices, for `simd_prefill_supported` calls."""
-    _, H, L, D = queries.shape
+def simd_prefill_attention(queries, keys, values, block_indices, query_ends, scale, block_size = 4):
+    """Indexed QSA prefill attention on simdgroup matrices, for `simd_prefill_supported` calls."""
+    B, H, L, D = queries.shape
+    KV = keys.shape[1]
+    gqa = H // KV
+    pair = gqa <= 8
+    groups = (L + 1) // 2 if pair else L
     return _simd_prefill_kernel()(
         inputs = [queries, keys, values, mx.sort(block_indices.astype(mx.int32), axis = -1),
-                  query_ends.astype(mx.int32), mx.array([keys.shape[2], L], dtype = mx.int32),
+                  query_ends.astype(mx.int32), mx.array([keys.shape[2], L, KV], dtype = mx.int32),
                   mx.array([scale], dtype = mx.float32)],
-        template = [("GQA", H // keys.shape[1]), ("TOPK", block_indices.shape[-1])],
-        grid = (64 * L, keys.shape[1], 1), threadgroup = (64, 1, 1),
-        output_shapes = [(1, H, L, D)], output_dtypes = [queries.dtype],
+        template = [("T", queries.dtype), ("D", D), ("GQA", gqa), ("TOPK", block_indices.shape[-1]),
+                    ("PAIR", pair), ("BS_LOG2", block_size.bit_length() - 1)],
+        grid = (64 * groups, KV, B), threadgroup = (64, 1, 1),
+        output_shapes = [(B, H, L, D)], output_dtypes = [queries.dtype],
     )[0]
 
 
@@ -1313,22 +1406,26 @@ def probe_simd_prefill():
     _probe_prefill(simd_prefill_attention)
 
 
-def _fp32_prefill(queries, keys, values, picks, ends, scale):
+def _fp32_prefill(queries, keys, values, picks, ends, scale, block_size = 4):
     """fp32 attention over each row's visible keys (picked complete blocks plus partial tail), on the CPU since some
     GPUs run fp32 matmuls at reduced precision; no mlx-vlm import, which costs seconds."""
     with mx.stream(mx.cpu):
-        _, H, L, _ = queries.shape
-        kL, nb = keys.shape[2], (keys.shape[2] + 3) // 4
-        complete, end, token = ends[0, :, None] // 4, ends[0, :, None], mx.arange(kL)
-        picks = mx.where((picks[0] >= 0) & (picks[0] < complete), picks[0], nb)  # unused picks: a column no key reads
-        blocks = mx.put_along_axis(mx.zeros((L, nb + 1), mx.bool_), picks, mx.array(True), axis = -1)
-        visible = mx.take(blocks, token // 4, axis = 1) | ((token // 4 == complete) & (token < end))
-        k, v = (mx.repeat(x[0].astype(mx.float32), H // keys.shape[1], axis = 0) for x in (keys, values))
-        s = mx.where(visible, queries[0].astype(mx.float32) @ k.transpose(0, 2, 1) * scale, -mx.inf)
-        m = mx.max(s, axis = -1, keepdims = True)
-        w = mx.where(visible, mx.exp(s - mx.where(m == -mx.inf, 0, m)), 0)
-        total = w.sum(-1, keepdims = True)
-        return ((w @ v) / mx.where(total == 0, 1, total)).astype(queries.dtype)[None]
+        B, H, L, _ = queries.shape
+        kL, nb = keys.shape[2], (keys.shape[2] + block_size - 1) // block_size
+        token = mx.arange(kL)
+        outs = []
+        for b in range(B):
+            complete, end = ends[b, :, None] // block_size, ends[b, :, None]
+            p = mx.where((picks[b] >= 0) & (picks[b] < complete), picks[b], nb)
+            blocks = mx.put_along_axis(mx.zeros((L, nb + 1), mx.bool_), p, mx.array(True), axis = -1)
+            visible = mx.take(blocks, token // block_size, axis = 1) | ((token // block_size == complete) & (token < end))
+            k, v = (mx.repeat(x[b].astype(mx.float32), H // keys.shape[1], axis = 0) for x in (keys, values))
+            s = mx.where(visible, queries[b].astype(mx.float32) @ k.transpose(0, 2, 1) * scale, -mx.inf)
+            m = mx.max(s, axis = -1, keepdims = True)
+            w = mx.where(visible, mx.exp(s - mx.where(m == -mx.inf, 0, m)), 0)
+            total = w.sum(-1, keepdims = True)
+            outs.append(((w @ v) / mx.where(total == 0, 1, total)).astype(queries.dtype))
+        return mx.stack(outs, axis = 0)
 
 
 def _probe_cases():

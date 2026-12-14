@@ -18256,8 +18256,8 @@ def _qsa_prefill_route(native, bindings, plan_of, indexed, routes):
                 and plan_of(queries, keys, values, block_indices, query_ends, block_size = block_size, causal = causal,
                             allow_sparse_decode = allow_sparse_decode) is indexed):
             for supported, attend in routes:
-                if supported(queries, keys, block_indices, block_size):
-                    return attend(queries, keys, values, block_indices, query_ends, scale)
+                if supported(queries, keys, block_indices, block_size, values):
+                    return attend(queries, keys, values, block_indices, query_ends, scale, block_size)
         return native(queries, keys, values, block_indices, query_ends, cache = cache, scale = scale,
                       block_size = block_size, causal = causal, mask = mask, mask_factory = mask_factory,
                       allow_sparse_decode = allow_sparse_decode)

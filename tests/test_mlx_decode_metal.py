@@ -1287,8 +1287,8 @@ def _qsa_prefill_scope(monkeypatch, calls):
     monkeypatch.delenv("UNSLOTH_MLX_FAST_QSA", raising = False)
     monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
     monkeypatch.setattr(mlx_attention, "fast_prefill_supported", lambda queries, *args: queries.shape[2] >= 20)
-    monkeypatch.setattr(mlx_attention, "fast_prefill_attention", lambda q, k, v, blocks, ends, scale: calls.append(
-        q.shape[2]) or qsa_kernel.qsa_sparse_attention(q, k, v, blocks, ends, scale = scale, block_size = 4))
+    monkeypatch.setattr(mlx_attention, "fast_prefill_attention", lambda q, k, v, blocks, ends, scale, block_size = 4: calls.append(
+        q.shape[2]) or qsa_kernel.qsa_sparse_attention(q, k, v, blocks, ends, scale = scale, block_size = block_size))
 
 
 def test_qsa_prefill_route_takes_indexed_prefill_and_restores(monkeypatch):
@@ -1317,8 +1317,8 @@ def test_qsa_prefill_route_takes_the_simdgroup_kernel_without_tensor_units(monke
     monkeypatch.setattr(nax, "_store_probe", lambda *args: None)
     monkeypatch.setattr(nax, "_run_probe", lambda module, function: "")
     monkeypatch.setattr(mlx_attention, "simd_prefill_supported", lambda queries, *args: queries.shape[2] >= 20)
-    monkeypatch.setattr(mlx_attention, "simd_prefill_attention", lambda q, k, v, blocks, ends, scale: calls.append(
-        q.shape[2]) or qsa_kernel.qsa_sparse_attention(q, k, v, blocks, ends, scale = scale, block_size = 4))
+    monkeypatch.setattr(mlx_attention, "simd_prefill_attention", lambda q, k, v, blocks, ends, scale, block_size = 4: calls.append(
+        q.shape[2]) or qsa_kernel.qsa_sparse_attention(q, k, v, blocks, ends, scale = scale, block_size = block_size))
     expected = _qsa_run(attention)
     with decode.inference_scopes(attention):
         for actual, out in zip(_qsa_run(attention), expected):
@@ -1332,8 +1332,8 @@ def test_qsa_prefill_route_takes_the_simdgroup_kernel_for_a_layout_the_tensor_un
     _qsa_prefill_scope(monkeypatch, fast)
     monkeypatch.setattr(mlx_attention, "fast_prefill_supported", lambda queries, *args: queries.shape[2] >= 35)
     monkeypatch.setattr(mlx_attention, "simd_prefill_supported", lambda queries, *args: queries.shape[2] >= 25)
-    monkeypatch.setattr(mlx_attention, "simd_prefill_attention", lambda q, k, v, blocks, ends, scale: simd.append(
-        q.shape[2]) or qsa_kernel.qsa_sparse_attention(q, k, v, blocks, ends, scale = scale, block_size = 4))
+    monkeypatch.setattr(mlx_attention, "simd_prefill_attention", lambda q, k, v, blocks, ends, scale, block_size = 4: simd.append(
+        q.shape[2]) or qsa_kernel.qsa_sparse_attention(q, k, v, blocks, ends, scale = scale, block_size = block_size))
     expected = _qsa_run(attention)
     with decode.inference_scopes(attention):
         for actual, out in zip(_qsa_run(attention), expected):

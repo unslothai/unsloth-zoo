@@ -37,6 +37,14 @@ import mlx.core as mx
 logger = logging.getLogger(__name__)
 
 
+def _source_probe_key(prefix, *files):
+    h = hashlib.sha256()
+    for path in files:
+        with open(path, "rb") as f:
+            h.update(f.read())
+    return f"{prefix}:{h.hexdigest()[:12]}"
+
+
 _SCOPED_MOE_TRACE = ContextVar("scoped_moe_trace", default = False)
 
 
