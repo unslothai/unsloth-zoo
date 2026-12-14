@@ -1155,7 +1155,9 @@ def _make_cpu_sft_trainer(base):
             _install_compile_gate(self)
 
         def _prepare_dataset(self, dataset, processing_class, args, packing, formatting_func, dataset_name):
-            dataset = _tokenize_text_rows(dataset, processing_class, args, formatting_func)
+            from unsloth_zoo.dataset_utils import rank_zero_first
+            with rank_zero_first(dataset):
+                dataset = _tokenize_text_rows(dataset, processing_class, args, formatting_func)
             return super()._prepare_dataset(dataset, processing_class, args, packing, formatting_func, dataset_name)
 
     # Pickled by reference: by value (TRL's tokenize map, dataset_num_proc > 1) fails on torch config modules.
