@@ -395,52 +395,43 @@ def get_chat_template_parts(tokenizer):
         except Exception:
             pass
 
-    # Reasoning templates inject thinking-block scaffolding into the generation prompt
-    # that a real assistant turn ("<think>...</think>answer") does not carry right after
-    # the header, so a marker holding it would miss the turn. Two shapes:
-    #   paired empty tag - "<|im_start|>assistant\n<think></think>" (Qwen3-Thinking)
-    #   lone close tag   - "<|assistant|></think>"                  (GLM-4.x)
-    # Re-probe with a reasoning-filled turn and drop the scaffold only when confirmed gone
-    # (templates that always emit it keep it). Dropping only shortens the marker to the
-    # assistant header, so it can never unmask user content. Reasoning goes inline or in a
-    # message field: Qwen4 reads only reasoning_content and renders inline tags after its own
-    # empty block, so an inline-only probe kept the scaffold and every reasoning turn trained nothing.
+    # Reasoning templates put thinking scaffolding in the generation prompt that a real reasoning
+    # turn lacks: "<think></think>" (Qwen3-Thinking) or a lone "</think>" (GLM-4.x). Re-probe with
+    # reasoning inline and in the message fields (Qwen4 / Qwen3.8 read only reasoning_content) and
+    # shorten to the header only once the scaffold is confirmed gone; templates always emitting it keep it.
     mt = re.search(r"<([^\s/>]+)>\s*</\1>\s*$", response_part) or \
          re.search(r"</([^\s/>]+)>\s*$", response_part)
     if mt and mt.start() > 0:
         tag = mt.group(1)
         scaffold = response_part[mt.start():]
         header = response_part[:mt.start()]
+        opener = f"<{tag}>"
         for i, reasoned in enumerate((
             {"content": awrap(f"<{tag}>rZ9</{tag}>{A}")},
             {"content": awrap(A), "reasoning_content": "rZ9"},
             {"content": awrap(A), "reasoning": "rZ9"},
         )):
             try:
-                filled = render([{"role": "user", "content": uwrap(U)},
-                                 {"role": "assistant", **reasoned}], False)
+                filled = render([{"role": "user", "content": uwrap(U)}, {"role": "assistant", **reasoned}], False)
             except Exception:
                 continue
             pos = filled.rfind(header)
             after = filled[pos + len(header):] if pos != -1 else ""
             # A field the template ignores renders no reasoning and proves nothing.
-            if pos != -1 and (i == 0 or "rZ9" in after) and not after.startswith(scaffold):
-                response_part = header
-                # Keep a prefilled open tag (Qwen4 "<think>") out of the loss when every assistant
-                # turn starts with it, plain or reasoning; templates stripping it from history
-                # (Qwen3-Thinking) fail this and keep the bare header.
-                opener = f"<{tag}>"
-                if scaffold.startswith(opener) and i > 0:
-                    try:
-                        reasoned_full = render([{"role": "user", "content": uwrap(U)},
-                                                {"role": "assistant", **reasoned}] * 3, False)
-                        if all(text.count(header) == 3 and all(
-                            text.startswith(opener, s + len(header)) for s in starts(text, header))
-                            for text in (full, reasoned_full)):
-                            response_part = header + opener
-                    except Exception:
-                        pass
-                break
+            if pos == -1 or (i and "rZ9" not in after) or after.startswith(scaffold):
+                continue
+            response_part = header
+            # Qwen prefills the opener and keeps it out of the loss: keep it in the marker when every
+            # assistant turn, plain or reasoning, opens with it (Qwen3-Thinking strips it from history).
+            if i and scaffold.startswith(opener):
+                try:
+                    many = render([{"role": "user", "content": uwrap(U)}, {"role": "assistant", **reasoned}] * 3, False)
+                    if all(t.count(header) == 3 and all(t.startswith(opener, s + len(header)) for s in starts(t, header))
+                           for t in (full, many)):
+                        response_part = header + opener
+                except Exception:
+                    pass
+            break
 
     # Last assistant header may differ (ERNIE-4.5-Thinking <think></think>): use the shared prefix.
     _a_starts = starts(full, A)
