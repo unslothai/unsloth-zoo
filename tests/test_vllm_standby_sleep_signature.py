@@ -47,7 +47,7 @@ class _NewAllocationData:  # vLLM >= 0.34
     is_asleep: bool = False
 
 
-def _install_fake_cumem(vllm_utils, monkeypatch, data_cls):
+def _install_fake_cumem(vllm_utils, monkeypatch, data_cls, vllm_035 = False):
     calls = []
     for key in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
         monkeypatch.delenv(key, raising = False)
@@ -64,8 +64,12 @@ def _install_fake_cumem(vllm_utils, monkeypatch, data_cls):
     cumem = types.ModuleType("vllm.device_allocator.cumem")
     cumem.CuMemAllocator = type("CuMemAllocator", (), {"default_tag": "default"})
     cumem.AllocationData = data_cls
-    cumem.unmap_and_release = lambda h: calls.append(("unmap", h[2]))
-    cumem.create_and_map = lambda h: calls.append(("map", h[2]))
+    if vllm_035:
+        cumem.CuMemAllocator._unmap_and_release = staticmethod(lambda h: calls.append(("unmap", h[2])))
+        cumem.CuMemAllocator._create_and_map = staticmethod(lambda h: calls.append(("map", h[2])))
+    else:
+        cumem.unmap_and_release = lambda h: calls.append(("unmap", h[2]))
+        cumem.create_and_map = lambda h: calls.append(("map", h[2]))
     cumem.libcudart = types.SimpleNamespace(
         cudaMemcpy = lambda dst, src, n: calls.append(("cudaMemcpy", n)),
     )
@@ -133,3 +137,24 @@ def test_is_asleep_tracked_and_no_double_release(vllm_utils, monkeypatch):
     del calls[:]
     alloc.wake_up()
     assert calls == []
+
+
+def test_staged_tagged_wake_maps_runtime_and_cudagraph(vllm_utils, monkeypatch):
+    calls, alloc = _install_fake_cumem(vllm_utils, monkeypatch, _NewAllocationData)
+    alloc.sleep(("weights", "runtime", "cudagraph"), set())
+    del calls[:]
+    alloc.wake_up(tags = ["weights"])
+    assert calls == [("map", 300), ("cudaMemcpy", 16), ("map", 400), ("cudaMemcpy", 8)]
+    alloc.wake_up(tags = ["kv_cache"])
+    assert calls[4:] == [("map", 200)]
+    assert [d.is_asleep for d in alloc.pointer_to_data.values()] == [False] * 4
+
+
+@pytest.mark.parametrize("data_cls", [_OldAllocationData, _NewAllocationData])
+def test_vllm_035_allocator_static_methods(vllm_utils, monkeypatch, data_cls):
+    calls, alloc = _install_fake_cumem(vllm_utils, monkeypatch, data_cls, vllm_035 = True)
+    alloc.sleep(("weights", "runtime", "cudagraph"), set())
+    assert calls == _expected_sleep_calls()
+    del calls[:]
+    alloc.wake_up()
+    assert calls == [("map", 200), ("map", 300), ("cudaMemcpy", 16), ("map", 400), ("cudaMemcpy", 8)]
