@@ -44,6 +44,8 @@ from .utils import (
     HybridCache,
     Unpack,
     _get_unique_storage_name,
+    cache_kwarg_name,
+    output_cache,
 )
 from textwrap import dedent
 import re
@@ -202,6 +204,14 @@ pass
 TEMPORARY_PATCHES.append(patch_merge_quantization_configs)
 
 
+def _cache_as_past_key_values(kwargs):
+    if "cache" in kwargs:
+        cache = kwargs.pop("cache")
+        if cache is not None or kwargs.get("past_key_values") is None:
+            kwargs["past_key_values"] = cache
+    return kwargs
+
+
 def patch_CsmDepthDecoderForCausalLM_forward():
     try:
         import transformers.models.csm.modeling_csm
@@ -211,6 +221,7 @@ def patch_CsmDepthDecoderForCausalLM_forward():
         return raise_error("CsmDepthDecoderForCausalLM.forward", e)
 
     target_cls = transformers.models.csm.modeling_csm.CsmDepthDecoderForCausalLM
+    _model_cache_kwarg = cache_kwarg_name(transformers.models.csm.modeling_csm.CsmDepthDecoderModel.forward)
 
     def forward(
         self,
@@ -266,7 +277,7 @@ def patch_CsmDepthDecoderForCausalLM_forward():
             backbone_last_hidden_state = backbone_last_hidden_state,
             attention_mask = attention_mask,
             position_ids = position_ids,
-            past_key_values = past_key_values,
+            **{_model_cache_kwarg: past_key_values},
             inputs_embeds = inputs_embeds,
             use_cache = use_cache,
             # Moved outputs to kwargs since transformers 4.54.0 deletes them
@@ -302,7 +313,7 @@ def patch_CsmDepthDecoderForCausalLM_forward():
         return process_return(CausalLMOutputWithPast, {
             "loss" : loss,
             "logits" : logits,
-            "past_key_values" : outputs.past_key_values,
+            "past_key_values" : output_cache(outputs),
             "hidden_states" : outputs.hidden_states,
             "attentions" : outputs.attentions,
         })
@@ -315,7 +326,7 @@ def patch_CsmDepthDecoderForCausalLM_forward():
     _original_forward_signature = inspect.signature(target_cls.forward)
     _full_forward = forward
     def forward(self, *args, **kwargs):
-        return _full_forward(self, *args, **kwargs)
+        return _full_forward(self, *args, **_cache_as_past_key_values(kwargs))
     forward.__signature__ = _original_forward_signature
     patch_function(target_cls, "forward", forward, match_level="relaxed")
 pass
@@ -336,6 +347,15 @@ def patch_CsmDepthDecoderModel_forward():
         return  # transformers 4.x: positions come from generate's cache_position
     if getattr(target_cls.forward, "_unsloth_device_positions", False):
         return
+    _layer_cache_kwarg = cache_kwarg_name(modeling_csm.CsmDecoderLayer.forward)
+    import transformers.masking_utils as _masking_utils
+    _mask_cache_kwarg = cache_kwarg_name(getattr(
+        _masking_utils, "_unsloth_original_create_causal_mask", _masking_utils.create_causal_mask,
+    ))
+    _output_cache_field = (
+        "cache" if "cache" in getattr(modeling_csm.BaseModelOutputWithPast, "__dataclass_fields__", {})
+        else "past_key_values"
+    )
 
     def forward(
         self,
@@ -350,6 +370,9 @@ def patch_CsmDepthDecoderModel_forward():
     ):
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds.")
+        cache = kwargs.pop("cache", None)
+        if past_key_values is None:
+            past_key_values = cache
         if use_cache and past_key_values is None:
             past_key_values = modeling_csm.DynamicCache(config = self.config)
         past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
@@ -370,8 +393,8 @@ def patch_CsmDepthDecoderModel_forward():
             config = self.config,
             inputs_embeds = inputs_embeds,
             attention_mask = attention_mask,
-            past_key_values = past_key_values,
             position_ids = position_ids,
+            **{_mask_cache_kwarg: past_key_values},
         )
         hidden_states = inputs_embeds
         position_ids = position_ids.unsqueeze(0)
@@ -381,7 +404,7 @@ def patch_CsmDepthDecoderModel_forward():
                 hidden_states,
                 attention_mask = causal_mask,
                 position_ids = position_ids,
-                past_key_values = past_key_values,
+                **{_layer_cache_kwarg: past_key_values},
                 use_cache = use_cache,
                 position_embeddings = position_embeddings,
                 **kwargs,
@@ -389,7 +412,7 @@ def patch_CsmDepthDecoderModel_forward():
         hidden_states = self.norm(hidden_states)
         return modeling_csm.BaseModelOutputWithPast(
             last_hidden_state = hidden_states,
-            past_key_values = past_key_values if use_cache else None,
+            **{_output_cache_field: past_key_values if use_cache else None},
         )
     pass
 
@@ -410,6 +433,7 @@ def patch_CsmForConditionalGeneration_forward():
         return raise_error("CsmForConditionalGeneration.forward", e)
 
     target_cls = transformers.models.csm.modeling_csm.CsmForConditionalGeneration
+    _backbone_cache_kwarg = cache_kwarg_name(transformers.models.csm.modeling_csm.CsmBackboneModel.forward)
 
     def forward(
         self,
@@ -443,7 +467,7 @@ def patch_CsmForConditionalGeneration_forward():
             input_ids = input_ids,
             attention_mask = attention_mask,
             position_ids = position_ids,
-            past_key_values = past_key_values,
+            **{_backbone_cache_kwarg: past_key_values},
             inputs_embeds = inputs_embeds,
             use_cache = use_cache,
             # Moved outputs to kwargs since transformers 4.54.0 deletes them
@@ -520,13 +544,11 @@ def patch_CsmForConditionalGeneration_forward():
             "backbone_loss" : backbone_loss,
             "depth_decoder_loss" : depth_decoder_loss,
             "logits" : backbone_logits,
-            "past_key_values" : backbone_outputs.past_key_values,
+            "past_key_values" : output_cache(backbone_outputs),
             "hidden_states" : backbone_outputs.hidden_states,
             "attentions" : backbone_outputs.attentions,
             "depth_decoder_logits" : depth_decoder_outputs.logits if depth_decoder_outputs is not None else None,
-            "depth_decoder_past_key_values" : depth_decoder_outputs.past_key_values
-            if depth_decoder_outputs is not None
-            else None,
+            "depth_decoder_past_key_values" : output_cache(depth_decoder_outputs),
             "depth_decoder_hidden_states" : depth_decoder_outputs.hidden_states
             if depth_decoder_outputs is not None
             else None,
@@ -539,7 +561,7 @@ def patch_CsmForConditionalGeneration_forward():
     _original_forward_signature = inspect.signature(target_cls.forward)
     _full_forward = forward
     def forward(self, *args, **kwargs):
-        return _full_forward(self, *args, **kwargs)
+        return _full_forward(self, *args, **_cache_as_past_key_values(kwargs))
     forward.__signature__ = _original_forward_signature
     patch_function(target_cls, "forward", forward, match_level="relaxed")
 pass
@@ -692,7 +714,7 @@ _SKIP_RIGHT_PADDING_MASK_ENV = "UNSLOTH_SKIP_RIGHT_PADDING_MASK"
 # Any other non-None argument (or/and_mask_function, encoder_hidden_states, ...) keeps the mask.
 _PLAIN_CAUSAL_MASK_ARGUMENTS = frozenset((
     "config", "inputs_embeds", "input_embeds", "attention_mask", "cache_position",
-    "past_key_values", "position_ids", "layer_idx", "allow_is_causal_skip",
+    "past_key_values", "cache", "position_ids", "layer_idx", "allow_is_causal_skip",
 ))
 
 
@@ -804,8 +826,7 @@ _EFFICIENT_SDPA_ACCEPTS_CACHE = {}
 
 
 def _efficient_sdpa_accepts_mha(device, dtype, num_heads, head_dim, dropout, requires_grad):
-    # Equal head counts need no enable_gqa, so mem-efficient SDPA also runs a maskless causal call; transformers < 5
-    # still passes enable_gqa = True, so both forms must be accepted.
+    # Accept both: transformers < 5 passes enable_gqa = True; equal head counts omit it.
     key = (str(device), dtype, num_heads, head_dim, dropout, requires_grad)
     accepts = _EFFICIENT_SDPA_ACCEPTS_CACHE.get(key, None)
     if accepts is not None:
@@ -825,8 +846,7 @@ def _efficient_sdpa_accepts_mha(device, dtype, num_heads, head_dim, dropout, req
 
 
 def _flash_sdpa_takes_causal(config, embeds):
-    """Without a mask transformers asks SDPA for enable_gqa, which only the flash kernel takes; other kernels fall to
-    math with [bsz, heads, q, q] scores (fp32 Qwen3-0.6B, 8192 x 2: 2.8 -> 33 GB)."""
+    """No mask: SDPA gets enable_gqa, only flash takes it; others fall to math (q x q scores)."""
     if embeds.dtype not in (torch.float16, torch.bfloat16) or not embeds.is_cuda:
         return False
     if torch.version.hip is not None or not torch.backends.cuda.flash_sdp_enabled():
@@ -893,9 +913,8 @@ def _module_spans_devices(module):
 
 
 def _calling_model_spans_devices(max_depth = 8):
-    """True when the module whose forward builds this mask spans several devices: a device_map split can put later
-    layers on a GPU or shape flash cannot take, where maskless SDPA falls to math; cached per module, False if no
-    caller is found."""
+    """True when the calling module spans several devices: later layers may land where flash cannot
+    run, so maskless SDPA falls to math; cached per module, False if no caller."""
     frame = sys._getframe(1)
     for _ in range(max_depth):
         frame = frame.f_back
@@ -918,6 +937,26 @@ def _calling_model_spans_devices(max_depth = 8):
     return spans
 
 
+def _mask_built_for_plain_model(max_depth = 8):
+    """A plain transformers model (unmarked) builds this mask: give it transformers' own mask."""
+    from unsloth_zoo.model_marker import is_unsloth_model, model_marker_required
+    if not model_marker_required() or _is_tracing_masks():
+        return False
+    try:
+        from transformers import PreTrainedModel
+    except Exception:
+        return False
+    frame = sys._getframe(1)
+    for _ in range(max_depth):
+        frame = frame.f_back
+        if frame is None:
+            return False
+        module = frame.f_locals.get("self", None)
+        if isinstance(module, nn.Module):
+            return isinstance(module, PreTrainedModel) and not is_unsloth_model(module)
+    return False
+
+
 def _maskless_causal_arguments(signature, args, kwargs):
     """Arguments for an eager create_causal_mask call that may return None, else None.
 
@@ -930,6 +969,11 @@ def _maskless_causal_arguments(signature, args, kwargs):
         return None
     if os.environ.get(_SKIP_CAUSAL_MASK_ENV, "1") == "0":
         return None
+    parameters = signature.parameters
+    if "past_key_values" in kwargs and "cache" in parameters:
+        # 5.24 factories: `cache` required, past_key_values a keyword-only deprecated alias.
+        kwargs = dict(kwargs)
+        kwargs.setdefault("cache", kwargs.pop("past_key_values"))
     try:
         bound = signature.bind(*args, **kwargs)
     except TypeError:
@@ -958,7 +1002,7 @@ def _maskless_causal_arguments(signature, args, kwargs):
         return None
     if getattr(config, "is_causal", True) is not True:
         return None
-    if arguments.get("past_key_values", None) is not None:
+    if arguments.get("past_key_values", None) is not None or arguments.get("cache", None) is not None:
         return None
     embeds = arguments.get("inputs_embeds", arguments.get("input_embeds", None))
     if not isinstance(embeds, torch.Tensor) or embeds.ndim != 3:
@@ -1007,6 +1051,118 @@ def _maskless_causal_arguments(signature, args, kwargs):
     if right_padded:
         CAUSAL_MASK_SKIP_STATS["right_padded"] += 1
     return arguments
+
+
+_PACKED_FLEX_MASK_ENV = "UNSLOTH_FLEX_PACKED_MASK"
+PACKED_FLEX_MASK_STATS = {"built": 0}
+
+
+@functools.lru_cache(maxsize = None)
+def _from_kv_blocks_takes_seq_lengths():
+    try:
+        from torch.nn.attention.flex_attention import BlockMask
+        return "seq_lengths" in inspect.signature(BlockMask.from_kv_blocks).parameters
+    except Exception:
+        return False
+
+
+def _is_proxy_tracing():
+    try:
+        from torch.fx.experimental.proxy_tensor import get_proxy_mode
+        return get_proxy_mode() is not None
+    except Exception:
+        return False
+
+
+def _starts_at_zero(cache_position):
+    # int() syncs: decline under CUDA graph capture, and under tracers like make_fx that raise.
+    try:
+        if cache_position.is_cuda and torch.cuda.is_current_stream_capturing():
+            return False
+        return int(cache_position[0]) == 0
+    except Exception:
+        return False
+
+
+def _packed_flex_causal_mask(signature, args, kwargs, masking_utils):
+    if signature is None or _is_tracing_masks() or _is_proxy_tracing():
+        return None
+    if os.environ.get(_PACKED_FLEX_MASK_ENV, "1") == "0":
+        return None
+    parameters = signature.parameters
+    if "past_key_values" in kwargs and "cache" in parameters:
+        kwargs = dict(kwargs)
+        kwargs.setdefault("cache", kwargs.pop("past_key_values"))
+    try:
+        bound = signature.bind(*args, **kwargs)
+    except TypeError:
+        return None
+    arguments = dict(bound.arguments)
+    for name, parameter in parameters.items():
+        if name in arguments and parameter.kind is inspect.Parameter.VAR_KEYWORD:
+            arguments.update(arguments.pop(name))
+        elif name in arguments and parameter.kind is inspect.Parameter.VAR_POSITIONAL:
+            if arguments.pop(name):
+                return None
+    for name, value in arguments.items():
+        if value is not None and name not in _PLAIN_CAUSAL_MASK_ARGUMENTS:
+            return None
+    config = arguments.get("config", None)
+    if getattr(config, "_attn_implementation", None) != "flex_attention" or getattr(config, "is_causal", True) is not True:
+        return None
+    if arguments.get("attention_mask", None) is not None:
+        return None
+    if arguments.get("past_key_values", None) is not None or arguments.get("cache", None) is not None:
+        return None
+    embeds = arguments.get("inputs_embeds", arguments.get("input_embeds", None))
+    position_ids = arguments.get("position_ids", None)
+    if not isinstance(embeds, torch.Tensor) or embeds.ndim != 3 or not isinstance(position_ids, torch.Tensor):
+        return None
+    batch_size, q_length = embeds.shape[0], embeds.shape[1]
+    if (
+        position_ids.ndim != 2 or position_ids.dtype not in (torch.int32, torch.int64) or position_ids.shape[-1] != q_length
+        or position_ids.shape[0] not in (1, batch_size) or q_length < 1 or batch_size < 1
+    ):
+        return None
+    cache_position = arguments.get("cache_position", None)
+    if cache_position is not None and (
+        not isinstance(cache_position, torch.Tensor) or cache_position.ndim != 1
+        or cache_position.numel() != q_length or not _starts_at_zero(cache_position)
+    ):   # flex reads cache_position[0] as a query offset even without a cache
+        return None
+    try:
+        if masking_utils.ALL_MASK_ATTENTION_FUNCTIONS["flex_attention"] is not masking_utils.flex_attention_mask:
+            return None
+    except Exception:
+        return None
+    if not _from_kv_blocks_takes_seq_lengths():
+        return None
+    from unsloth_zoo.flex_attention.packed_mask import packed_causal_block_mask
+    position_ids = position_ids.to(embeds.device).expand(batch_size, -1)
+    mask = packed_causal_block_mask(position_ids)
+    PACKED_FLEX_MASK_STATS["built"] += 1
+    return mask
+
+
+def _align_position_ids_to_embeds(args, kwargs, embeds_index, position_index):
+    # transformers moves attention_mask, not position_ids, to inputs_embeds.device; a device_map split with the
+    # embedding on another card then fails building the packed mask from position_ids.
+    input_embeds = kwargs.get("inputs_embeds", kwargs.get("input_embeds", None))
+    if input_embeds is None and embeds_index is not None and len(args) > embeds_index:
+        input_embeds = args[embeds_index]
+    in_args = "position_ids" not in kwargs and position_index is not None and len(args) > position_index
+    position_ids = args[position_index] if in_args else kwargs.get("position_ids", None)
+    if not (
+        isinstance(position_ids, torch.Tensor)
+        and isinstance(input_embeds, torch.Tensor)
+        and position_ids.device != input_embeds.device
+    ):
+        return args
+    position_ids = position_ids.to(input_embeds.device)
+    if in_args:
+        return args[:position_index] + (position_ids,) + args[position_index + 1:]
+    kwargs["position_ids"] = position_ids
+    return args
 
 
 def _warm_mask_device_cache(cache, mask, device):
@@ -1107,7 +1263,19 @@ def patch_transformers_masks():
         compiled_create_causal_mask = compile_mask_builder(original_create_causal_mask)
         compiled_create_sliding_window_causal_mask = compile_mask_builder(original_create_sliding_window_causal_mask)
 
-    def wrap(f, original, prepared_mask_shortcut = True, maskless_causal = False):
+    def _eager_mask_interface(args, kwargs):
+        # Marked interfaces (Inkling 2 BlockMask) run eagerly; compiling around them only graph-breaks.
+        config = kwargs.get("config", args[0] if args else None)
+        implementation = getattr(config, "_attn_implementation", None)
+        if not isinstance(implementation, str):
+            return False
+        try:
+            mask_interface = masking_utils.ALL_MASK_ATTENTION_FUNCTIONS[implementation]
+        except Exception:
+            return False
+        return getattr(mask_interface, "_unsloth_eager_mask_builder", False) is True
+
+    def wrap(f, original, prepared_mask_shortcut = True, maskless_causal = False, packed_flex = False):
         # `input_embeds` <= 5.1 vs `inputs_embeds` 5.2+ (transformers#43916); `cache_position` gone in 5.9 (#45884): read the signature, not the version.
         try:
             signature = inspect.signature(original)
@@ -1125,6 +1293,12 @@ def patch_transformers_masks():
         drop = () if takes_var_kwargs or not parameters else tuple(
             name for name in ("cache_position",) if name not in accepted
         )
+        positional = [
+            name for name, p in parameters.items()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        embeds_index = positional.index(embeds_name) if embeds_name in positional else None
+        position_index = positional.index("position_ids") if "position_ids" in positional else None
 
         def return_attention_mask(*args, **kwargs):
             if embeds_name is not None:
@@ -1133,6 +1307,8 @@ def patch_transformers_masks():
                         kwargs[embeds_name] = kwargs.pop(other)
             for name in drop:
                 kwargs.pop(name, None)
+            if _mask_built_for_plain_model():
+                return original(*args, **kwargs)
             input_embeds = kwargs.get("inputs_embeds", kwargs.get("input_embeds", None))
             if (
                 prepared_mask_shortcut
@@ -1144,6 +1320,7 @@ def patch_transformers_masks():
                     isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 4
                 ):
                     return attention_mask
+            args = _align_position_ids_to_embeds(args, kwargs, embeds_index, position_index)
             if maskless_causal and signature is not None:
                 arguments = _maskless_causal_arguments(signature, args, kwargs)
                 if arguments is not None:
@@ -1156,6 +1333,12 @@ def patch_transformers_masks():
                     if mask is None:
                         CAUSAL_MASK_SKIP_STATS["skipped"] += 1
                     return mask
+            if packed_flex:
+                mask = _packed_flex_causal_mask(signature, args, kwargs, masking_utils)
+                if mask is not None:
+                    return mask
+            if not torch.compiler.is_compiling() and _eager_mask_interface(args, kwargs):
+                return original(*args, **kwargs)
             return f(*args, **kwargs)
         # Remote code (Nemotron-Labs-Diffusion's prefill) filters its arguments by inspect.signature(create_causal_mask).
         if signature is not None:
@@ -1166,7 +1349,7 @@ def patch_transformers_masks():
     masking_utils._unsloth_original_create_causal_mask = original_create_causal_mask
     masking_utils._unsloth_original_create_sliding_window_causal_mask = original_create_sliding_window_causal_mask
     masking_utils.create_causal_mask = wrap(
-        compiled_create_causal_mask, original_create_causal_mask, maskless_causal = True,
+        compiled_create_causal_mask, original_create_causal_mask, maskless_causal = True, packed_flex = True,
     )
     masking_utils.create_sliding_window_causal_mask = wrap(
         compiled_create_sliding_window_causal_mask, original_create_sliding_window_causal_mask
@@ -1259,6 +1442,27 @@ def patch_transformers_masks():
             return inner_mask
         masking_utils.packed_sequence_mask_function = packed_sequence_mask_wrapper
 
+    # 5.2x indexes position_ids inside Flex's mask_mod: a BlockMask moved to the next card needs a copy there.
+    if hasattr(masking_utils, "remap_positions_for_packed_sequence"):
+        masking_utils._unsloth_original_remap_positions_for_packed_sequence = getattr(
+            masking_utils,
+            "_unsloth_original_remap_positions_for_packed_sequence",
+            masking_utils.remap_positions_for_packed_sequence,
+        )
+        def remap_positions_wrapper(mask_function, position_ids):
+            _cache = {position_ids.device: position_ids}
+            def inner_mask(batch_idx, head_idx, q_idx, kv_idx):
+                device = getattr(q_idx, "device", position_ids.device)
+                pi = _cache.get(device)
+                if pi is None:
+                    pi = position_ids.to(device, non_blocking=True)
+                    if not torch.compiler.is_compiling():
+                        _cache[device] = pi
+                return mask_function(batch_idx, head_idx, pi[batch_idx, q_idx], pi[batch_idx, kv_idx])
+            inner_mask._unsloth_mask_to_device = functools.partial(_warm_mask_device_cache, _cache, position_ids)
+            return inner_mask
+        masking_utils.remap_positions_for_packed_sequence = remap_positions_wrapper
+
     _patch_block_mask_to()
 
     masking_utils.__unsloth_mask_patch__ = True
@@ -1292,6 +1496,9 @@ def patch_flex_mask_keeps_padding_mask_mod():
     if not {"attention_mask", "mask_function", "kv_length", "q_length"} <= signature.parameters.keys():
         return
 
+    from unsloth_zoo import rocm_flex_static
+    rocm_static = rocm_flex_static.rocm_flex_static_enabled()
+
     @functools.wraps(original)
     def flex_attention_mask(*args, **kwargs):
         try:
@@ -1310,7 +1517,9 @@ def patch_flex_mask_keeps_padding_mask_mod():
             padding = masking_utils.prepare_padding_mask(
                 mask, arguments["kv_length"], arguments.get("kv_offset", 0)
             )
-            torch._dynamo.maybe_mark_dynamic(padding, 1)
+            # ROCm: a symbolic padding width would reach the static flex graph (see the patch below).
+            if not (rocm_static and rocm_flex_static._affected_device(padding.device)):
+                torch._dynamo.maybe_mark_dynamic(padding, 1)
             arguments["mask_function"] = masking_utils.and_masks(
                 arguments["mask_function"], masking_utils.padding_mask_function(padding)
             )
@@ -1327,6 +1536,77 @@ def patch_flex_mask_keeps_padding_mask_mod():
             pass
 pass
 TEMPORARY_PATCHES.append(patch_flex_mask_keeps_padding_mask_mod)
+
+
+def patch_flex_attention_static_shapes_on_rocm():
+    # ROCm: transformers compiles flex_attention once with automatic dynamic shapes, so the first call at a new
+    # sequence length recompiles it with a symbolic length. On gfx1151 (torch 2.11, ROCm 7.13 / 7.14) that kernel
+    # returns inf / NaN gradients (tiny Gemma-3 trained at 24 tokens after a 32 token step), while a static compile
+    # per length and eager flex are both correct. Calls whose backward will run on a ROCm GPU get a static compile;
+    # inside an enclosing graph their Q / K / V sequence lengths are specialized (the batch stays symbolic). No-grad
+    # calls (decode) keep transformers' compile. The module globals that compile_friendly_flex_attention resolves per
+    # call are patched (the class's __call__ and flex_attention), so a helper imported before this patch (Doge) is
+    # covered, and the helper itself, with its compiler boundary and any saved-attention wrapper, stays in place.
+    from unsloth_zoo.rocm_flex_static import (
+        rocm_flex_static_enabled, needs_static_flex, specialize_flex_shapes, compile_static_flex,
+        _without_dynamic_marks, _note_static_call, _check_comptime,
+    )
+    if not rocm_flex_static_enabled():
+        return
+    try:
+        import transformers.integrations.flex_attention as flex_module
+    except Exception:
+        return
+    raw_flex = getattr(flex_module, "flex_attention", None)
+    wrapped = getattr(flex_module, "WrappedFlexAttention", None)
+    helper = getattr(flex_module, "compile_friendly_flex_attention", None)
+    if raw_flex is None or wrapped is None or helper is None:
+        return
+    if getattr(raw_flex, "_unsloth_rocm_static", False):
+        return
+    try:
+        parameters = list(inspect.signature(helper).parameters)
+        stock_call = wrapped.__call__
+    except Exception:
+        return
+    if parameters[:4] != ["query", "key", "value", "training"]:
+        return
+
+    def rocm_static_flex_attention(query, key, value, **kwargs):
+        # Its own code object: static graphs do not use up the recompile budget of transformers' compile.
+        return raw_flex(query, key, value, **kwargs)
+    static = {}
+
+    @functools.wraps(stock_call)
+    def __call__(self):
+        stock = stock_call(self)
+        training = bool(getattr(self, "training", False))
+
+        def flex_attention_call(query, key, value, **kwargs):
+            if needs_static_flex(query, key, value):
+                function = static.get(training)
+                if function is None:
+                    function = static[training] = compile_static_flex(rocm_static_flex_attention, training)
+                query, key, value = map(_without_dynamic_marks, (query, key, value))
+                _note_static_call()
+                return function(query, key, value, **kwargs)
+            return stock(query, key, value, **kwargs)
+        return flex_attention_call
+
+    @functools.wraps(raw_flex)
+    def flex_attention(query, key, value, *args, **kwargs):
+        # compile_friendly_flex_attention calls this directly inside a graph.
+        if torch.compiler.is_compiling() and needs_static_flex(query, key, value):
+            specialize_flex_shapes(query, key, value)
+        return raw_flex(query, key, value, *args, **kwargs)
+
+    _check_comptime()
+    flex_attention._unsloth_rocm_static = True
+    __call__._unsloth_rocm_static = True
+    wrapped.__call__ = __call__
+    flex_module.flex_attention = flex_attention
+pass
+TEMPORARY_PATCHES.append(patch_flex_attention_static_shapes_on_rocm)
 
 
 def patch_sdpa_bool_causal_mask():
@@ -1529,6 +1809,7 @@ def patch_CsmForConditionalGeneration_merge():
             # =======================================
             # TODO: @eustlb, this should be batched !!!
             # but requires making sure batched inference of the codec model works as intended
+            frame_size = getattr(getattr(self.codec_model, "config", None), "frame_size", None)
             with torch.no_grad():
                 audio_tokens_list = []
                 for batch_input_values, batch_input_values_cutoffs in zip(input_values, input_values_cutoffs):
@@ -1537,6 +1818,9 @@ def patch_CsmForConditionalGeneration_merge():
                         start_idx = batch_input_values_cutoffs[i]
                         end_idx = batch_input_values_cutoffs[i + 1]
                         audio_batch = batch_input_values[..., start_idx:end_idx]
+                        # Whole frames like kyutai's encoder (CSM's labels); HF Mimi pads per conv and moves the last frame (#19438).
+                        if frame_size:
+                            audio_batch = torch.nn.functional.pad(audio_batch, (0, -audio_batch.shape[-1] % frame_size))
                         codec_outputs = self.codec_model.encode(audio_batch.unsqueeze(0))
                         codebook_ids = codec_outputs.audio_codes.transpose(1, -1)
                         audio_tokens_list.append(codebook_ids[0])
@@ -2721,7 +3005,6 @@ pass
 TEMPORARY_PATCHES.append(fix_mamba_ssm_float32)
 
 
-# Mllama Patches
 
 def patch_MllamaVisionEncoderLayer():
     try:
@@ -2835,7 +3118,7 @@ def patch_GradientCheckpointingLayer_keyword_inputs():
             message += " `use_cache=False`,"
             changed = True
         if not getattr(self, "_can_checkpoint_with_cache", False):
-            for name in ("past_key_values", "layer_past"):
+            for name in ("past_key_values", "cache", "layer_past"):
                 if kwargs.get(name) is not None:
                     kwargs[name] = None
                     message += f" `{name}=None`,"
@@ -3392,9 +3675,7 @@ _SFT_SHIELDED_INPUT_TYPES = {}
 
 
 def _sft_shielded_inputs(inputs, contents):
-    """Copy of contents without the liger-only forward kwargs, built as the caller's own mapping type (a BatchEncoding
-    stays one) and cached per type; compute_loss injects on the mapping the caller passed in, the only interception
-    point."""
+    """Liger-only kwargs dropped in the same mapping type, as compute_loss injects only there."""
     if not isinstance(inputs, Mapping):
         return contents
     cls = type(inputs)
@@ -3859,6 +4140,15 @@ def _list_main_input_numel(value):
     return None
 
 
+def _trainer_flops_delegate():
+    # 4.x Trainer delegates to ModuleUtilsMixin.floating_point_ops; 5.0+ has neither (checked 5.0.0-5.25.0).
+    try:
+        from transformers.modeling_utils import ModuleUtilsMixin
+    except Exception:
+        return True
+    return callable(getattr(ModuleUtilsMixin, "floating_point_ops", None))
+
+
 def _stock_flops_owner(trainer, model, delegates):
     # Whose num_parameters the stock 6 * tokens * num_parameters uses; None if 4.x's model.floating_point_ops is overridden.
     if not delegates:
@@ -3869,10 +4159,11 @@ def _stock_flops_owner(trainer, model, delegates):
         return None
     flops = getattr(model, "floating_point_ops", None)
     owner = getattr(flops, "__self__", None)
-    if getattr(flops, "__func__", None) is not ModuleUtilsMixin.floating_point_ops or owner is None:
+    stock = getattr(ModuleUtilsMixin, "floating_point_ops", None)
+    if stock is None or getattr(flops, "__func__", None) is not stock or owner is None:
         return None
     tokens = getattr(owner, "estimate_tokens", None)
-    if getattr(tokens, "__func__", None) is not ModuleUtilsMixin.estimate_tokens:
+    if getattr(tokens, "__func__", None) is not getattr(ModuleUtilsMixin, "estimate_tokens", None):
         return None
     return owner
 
@@ -3904,10 +4195,7 @@ def patch_trainer_flops_list_main_input():
     original = Trainer.__dict__.get("floating_point_ops")
     if original is None or getattr(original, "_unsloth_list_main_input", False):
         return
-    try:
-        delegates = "model.floating_point_ops" in inspect.getsource(original)
-    except Exception:
-        delegates = True
+    delegates = _trainer_flops_delegate()
 
     @functools.wraps(original)
     def floating_point_ops(self, inputs):

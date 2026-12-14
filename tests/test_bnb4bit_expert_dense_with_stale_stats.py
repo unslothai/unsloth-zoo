@@ -14,13 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A dense fused expert stored beside stale bnb quantization stats loads dense.
-
-On transformers v5 the prequantized expert deserializer received a bf16
-gate_up_proj plus leftover .absmax / .quant_map keys and called
-Params4bit.from_prequantized on it, so the MoE forward read bf16 bytes as nf4.
-transformers 4.x ignores the stray keys and keeps the expert exact.
-"""
+"""Dense experts beside stale bnb stats load dense; v5 misreads bf16 as nf4; 4.x ignores them."""
 import os
 import shutil
 
@@ -40,8 +34,7 @@ LAYER = "model.layers.0.mlp.experts.gate_up_proj"
 def _require_v5_moe_quantization():
     common = pytest.importorskip("unsloth_zoo.temporary_patches.common")
     if not common.is_transformers_v5_moe_quantization_available():
-        # Capability check, not a version pin: transformers 4.x has no WeightConverter
-        # pipeline, so the expert deserializer under test is never registered there.
+        # Feature check, not a version pin: transformers 4.x has no WeightConverter pipeline.
         pytest.skip(reason = "transformers lacks the v5 WeightConverter MoE loading API this deserializer plugs into")
 
 
@@ -49,8 +42,7 @@ def _deserializer(monkeypatch, recorded):
     _require_v5_moe_quantization()
     M = pytest.importorskip("unsloth_zoo.temporary_patches.moe_utils_bnb4bit")
     import transformers.quantizers.quantizers_utils as qutils
-    # Import before patching: this module binds get_module_from_name at import time, and
-    # a first import under the fake below would keep it for every later real load.
+    # Import before patch: get_module_from_name binds at import, so a fake import would stick.
     import transformers.integrations.bitsandbytes  # noqa: F401
 
     class _FakeParams4bit:
@@ -84,8 +76,7 @@ def test_a_dense_expert_beside_stale_stats_stays_dense(monkeypatch):
 
 
 def test_a_dense_expert_beside_stale_stats_gets_the_lone_weight_dtype(monkeypatch):
-    # transformers 5.21+ hands the model dtype to the op for unquantized weights; the
-    # dense expert must come back in that dtype exactly as a stats-free one does.
+    # Dense expert keeps the model dtype on transformers 5.21+, as a stats-free one does.
     M = pytest.importorskip("unsloth_zoo.temporary_patches.moe_utils_bnb4bit")
     recorded = []
     op = _deserializer(monkeypatch, recorded)
@@ -109,8 +100,7 @@ def test_a_packed_expert_still_deserializes(monkeypatch):
 
 @pytest.mark.parametrize("storage", [torch.bfloat16, torch.float16, torch.float32])
 def test_a_packed_expert_in_float_quant_storage_still_deserializes(monkeypatch, storage):
-    # bnb_4bit_quant_storage may be a float dtype: the payload is floating point
-    # but flattened to [n, 1], so it is packed, not dense.
+    # A float bnb_4bit_quant_storage still gives a packed [n, 1] payload, not a dense one.
     recorded = []
     op = _deserializer(monkeypatch, recorded)
     packed = torch.zeros(512, 1, dtype = storage)
@@ -169,8 +159,7 @@ def test_tiny_gpt_oss_with_stale_expert_stats_loads_exact_experts(tmp_path):
 
     tensors = load_file(os.path.join(saved, "model.safetensors"))
     stale = [n for n in tensors if ".experts.gate_up_proj." in n or ".experts.down_proj." in n]
-    # Without expert stats in the 4-bit save there is nothing to leave stale, so the
-    # checkpoint this test needs cannot be built: fail rather than pass vacuously.
+    # Fail, not pass vacuously, if the 4-bit save has no expert stats to leave stale.
     assert stale, "the 4-bit save kept dense experts, so no stale expert stats can be built"
     dense = str(tmp_path / "dense_with_stale_stats")
     os.makedirs(dense)

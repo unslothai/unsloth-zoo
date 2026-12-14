@@ -33,6 +33,7 @@ import os
 from typing import Tuple
 
 import torch
+from unsloth_zoo.rocm_build import is_rocm_torch
 
 try:
     import triton
@@ -236,9 +237,11 @@ def _disable(exc):
     )
 
 
-def _is_capturing():
+def _is_capturing(device):
+    # Capture state is per device: query the operand's card, not the current one.
     try:
-        return torch.cuda.is_current_stream_capturing()
+        with torch.cuda.device(device):
+            return torch.cuda.is_current_stream_capturing()
     except Exception:
         return False
 
@@ -250,7 +253,7 @@ def triton_routing_available(device) -> bool:
         or _KILLED
         or _DISABLED_REASON is not None
         or getattr(device, "type", None) != "cuda"
-        or (torch.version.hip is not None and not _FORCED)
+        or (is_rocm_torch(torch) and not _FORCED)
         or os.environ.get("TRITON_INTERPRET", "0") == "1"
     )
 
@@ -282,7 +285,7 @@ def _routing_impl(top_k_index, num_experts):
         try:
             if key in _VERIFIED:
                 result = _launch(top_k_index, num_experts)
-            elif _is_capturing():
+            elif _is_capturing(top_k_index.device):
                 result = None   # cannot verify inside a capture: record the torch path this time
             else:
                 result, ref = _verified_launch(top_k_index, num_experts, key)
@@ -342,7 +345,7 @@ def moe_routing_sort(top_k_index, num_experts):
         _OP is not None
         and not _KILLED
         and top_k_index.is_cuda
-        and (torch.version.hip is None or _FORCED)
+        and (not is_rocm_torch(torch) or _FORCED)
         and not top_k_index.is_floating_point()
     ):
         if torch.compiler.is_compiling():

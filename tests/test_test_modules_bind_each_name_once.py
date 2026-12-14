@@ -14,13 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""No test module binds the same top-level name twice.
-
-The later binding silently replaces the earlier one for every test in the file. Two PRs merged the same day
-each added a `_SHRUNK_VLM_STACKS` table to test_mlx_training_e2e_metal.py with different tuple shapes, and the
-Metal-only tests that read the first one failed on the nightly Mac run, the only place they execute. This check
-runs everywhere and reads the source, so it needs no Metal.
-"""
+"""Test modules bind each top-level name once; a duplicate _SHRUNK_VLM_STACKS silently shadows."""
 
 import ast
 import collections

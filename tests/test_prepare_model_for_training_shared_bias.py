@@ -14,13 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU regression: every owner of a tied bias must cast the same float32 master.
-
-named_parameters() deduplicates tied Parameters, so only the first owner of a tied
-float16 bias used to get the forward cast; the second (BERT `cls.predictions.bias` is
-`decoder.bias`, RoBERTa `lm_head.bias` is `decoder.bias`) then ran a Float bias against a
-Half weight. Generic master behaviour (generate, compile, pickling, offload) is covered in
-test_prepare_model_for_training_bias.py; this file only pins the tied-owner case."""
+"""Each owner of a tied float16 bias needs the master cast; named_parameters() dedups tied owners."""
 import pytest
 import torch
 
@@ -63,7 +57,6 @@ def test_float16_shared_bias_owners(kind):
     # Before the fix this forward raised: decoder.bias is Float, decoder.weight Half.
     logits = model(input_ids=input_ids).logits
     torch.testing.assert_close(logits, expected, rtol=0, atol=0)
-    # Still one tied float32 Parameter under the same state_dict keys.
     assert master is head._parameters["bias"] is head.decoder._parameters["bias"]
     assert master.dtype == torch.float32
     assert sum(p is master for p in model.parameters()) == 1

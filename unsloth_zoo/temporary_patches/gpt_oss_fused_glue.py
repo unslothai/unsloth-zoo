@@ -29,6 +29,7 @@ import os
 import warnings
 
 import torch
+from unsloth_zoo.rocm_build import is_rocm_torch
 
 try:
     import triton
@@ -49,7 +50,7 @@ def fused_glue_enabled(t) -> bool:
         and not _STATE["failed"]
         and os.environ.get("UNSLOTH_GPTOSS_FUSED_GLUE", "1") != "0"
         and t.is_cuda
-        and torch.version.hip is None
+        and not is_rocm_torch(torch)
         and type(t) is torch.Tensor
     )
 
@@ -321,11 +322,15 @@ def _self_check(device, acc_dtype, alpha, limit) -> bool:
     if hit is not None:
         return hit
     # Temporary contexts decline without caching: the next eager call probes again.
-    if torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing():
+    if torch.compiler.is_compiling():
         return False
+    # Capture state is per device: query the operand's card.
+    with torch.cuda.device(device):
+        if torch.cuda.is_current_stream_capturing():
+            return False
     try:
-        # Identity hooks keep the probe out of an enclosing checkpoint frame (innermost wins).
-        hooks = torch.autograd.graph.saved_tensors_hooks(_identity, _identity)
+        # Own hooks keep the probe out of an enclosing checkpoint frame (innermost wins).
+        hooks = torch.autograd.graph.saved_tensors_hooks(_detached, _identity)
         hooks.__enter__()
     except Exception:
         return False  # hooks disabled here (e.g. a functorch transform)
@@ -376,6 +381,11 @@ def _self_check(device, acc_dtype, alpha, limit) -> bool:
 
 def _identity(t):
     return t
+
+
+def _detached(t):
+    # A probe failing before its backward leaves the graph unfreed: an op saving its own output would hold itself.
+    return t.detach()
 
 
 def _passthrough(err):

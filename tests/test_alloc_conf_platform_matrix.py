@@ -1,19 +1,18 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Import-time allocator env setup in unsloth_zoo/__init__.py: torch <=2.9 uses legacy per-backend vars, 2.10+ the
-unified PYTORCH_ALLOC_CONF; WSL/Windows get roundup_power2_divisions (unslothai/unsloth issue 7203); each case runs
-in a fresh subprocess with faked torch and backend."""
+"""Allocator env: legacy per-backend vars for torch <=2.9, unified PYTORCH_ALLOC_CONF for 2.10+;
+WSL/Windows get roundup_power2_divisions (unslothai/unsloth issue 7203)."""
 
 from __future__ import annotations
 
 import json
 import os
-import subprocess
 import sys
 import textwrap
 
 import pytest
+from _zoo_forkserver import run_python
 
 # The child fakes a Linux CUDA box: os.name == "nt" always takes the Windows branch and macOS has no CUDA device.
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux CUDA allocator matrix")
@@ -22,8 +21,7 @@ ROUNDUP = "roundup_power2_divisions:[32:256,64:128,256:64,>:32]"
 _ALLOC_KEYS = ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF")
 _WIPE = _ALLOC_KEYS + (
     "WSL_DISTRO_NAME", "WSL_INTEROP", "UNSLOTH_VLLM_STANDBY", "UNSLOTH_DISABLE_ALLOC_FALLBACK",
-    # Inheriting UNSLOTH_ZOO_DISABLE_GPU_INIT skips the allocator block in the child, so every case reports that nothing
-    # was written; hf_xet_fallback sets it on the parent around a spawn.
+    # Inherited, it skips the child's allocator block; hf_xet_fallback sets it on the parent.
     "UNSLOTH_ZOO_DISABLE_GPU_INIT",
 )
 
@@ -83,7 +81,7 @@ _CHILD = textwrap.dedent(
 
 
 def _conf(*, torch_version, wsl=False, wsl_interop=False, windows=False,
-          standby=False, opt_out=False, device=None, preset=None, kernel_release=None):
+          standby=False, opt_out=False, device="cuda", preset=None, kernel_release=None):
     """Import unsloth_zoo in a fresh child process with the faked env and return its allocator env vars as a dict (values may be None)."""
     env = {k: v for k, v in os.environ.items() if k not in _WIPE and k != "_FAKE_TORCH_VERSION"}
     env["_FAKE_TORCH_VERSION"] = torch_version
@@ -100,17 +98,15 @@ def _conf(*, torch_version, wsl=False, wsl_interop=False, windows=False,
         env["UNSLOTH_VLLM_STANDBY"] = "1"
     if opt_out:
         env["UNSLOTH_DISABLE_ALLOC_FALLBACK"] = "1"
-    if device:
-        env["_FAKE_DEVICE"] = device
+    # Always fake the backend: on real ROCm an unfaked child detects hip, so CUDA cases fail.
+    env["_FAKE_DEVICE"] = device
     for key, val in (preset or {}).items():
         env[key] = val
     # windows (os.name == 'nt') cannot be faked on Linux (pathlib raises), so the source drift guard test covers it instead.
     assert not windows
 
-    proc = subprocess.run(
-        [sys.executable, "-c", _CHILD],
-        env=env, cwd=_REPO_ROOT, capture_output=True, text=True, timeout=300,
-    )
+    # Server preloads torch, so zoo re-imports per child and reads only its import-time env.
+    proc = run_python(_CHILD, env=env, cwd=_REPO_ROOT, timeout=300)
     lines = [l for l in (proc.stdout + proc.stderr).splitlines() if l.startswith("RESULT:")]
     if not lines:
         raise AssertionError(
@@ -172,14 +168,12 @@ class TestWindowsWslFallback:
         assert conf["PYTORCH_ALLOC_CONF"] == "expandable_segments:True", conf
 
     def test_linux_2_10_no_fallback(self):
-        # Regression guard: native Linux keeps expandable, never gets roundup.
         conf = _conf(torch_version="2.10.0")
         assert conf["PYTORCH_ALLOC_CONF"] == "expandable_segments:True", conf
         assert "roundup" not in (conf["PYTORCH_ALLOC_CONF"] or ""), conf
 
     def test_windows_shares_wsl_branch_source_guard(self):
-        # Native Windows shares the IS_WSL_OR_WINDOWS branch with WSL, so WSL cases cover it; spoofing os.name cannot
-        # run on Linux (pathlib flips), so this source guard checks wiring for drift.
+        # Windows shares the WSL branch; os.name can't be faked on Linux, so a source check.
         src = os.path.join(_REPO_ROOT, "unsloth_zoo", "__init__.py")
         text = open(src).read()
         assert 'os.name == "nt"' in text
@@ -200,8 +194,7 @@ class TestUserPrecedence:
         assert conf["PYTORCH_CUDA_ALLOC_CONF"] == "backend:cudaMallocAsync", conf
 
     def test_promotion_gap_closed_2_10(self):
-        # A legacy var pairing expandable with another option must lose expandable (futile on WSL), keep the other
-        # option, and not re-promote expandable on >=2.10.
+        # Legacy expandable is futile on WSL: drop it, keep the rest; not re-added on >=2.10.
         conf = _conf(torch_version="2.10.0", wsl=True,
                      preset={"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True,max_split_size_mb:128"})
         assert conf["PYTORCH_ALLOC_CONF"] == "max_split_size_mb:128", conf
@@ -256,3 +249,27 @@ class TestBackendIsolation:
         # Control: the same fake-device harness on cuda must fire, proving the hip/xpu isolation above is real and not a harness artefact.
         conf = _conf(torch_version="2.10.0", wsl=True, device="cuda")
         assert conf["PYTORCH_ALLOC_CONF"] == ROUNDUP, conf
+
+
+class TestWslPromotionWithFallbackOptOut:
+    # The opt-out skips the roundup block's strip, so promotion itself must drop expandable_segments.
+    @pytest.mark.parametrize("legacy,expected", [
+        ("expandable_segments:True,max_split_size_mb:128", "max_split_size_mb:128"),
+        ("expandable_segments:True", None),
+    ])
+    def test_opt_out_promotion_strips_expandable(self, legacy, expected):
+        conf = _conf(torch_version="2.10.0", wsl=True, opt_out=True,
+                     preset={"PYTORCH_CUDA_ALLOC_CONF": legacy})
+        assert conf["PYTORCH_ALLOC_CONF"] == expected, conf
+        assert all("expandable_segments" not in (v or "") for v in conf.values()), conf
+
+    def test_opt_out_docker_wsl_kernel_promotion(self):
+        conf = _conf(torch_version="2.10.0", opt_out=True,
+                     kernel_release="6.6.87.2-microsoft-standard-WSL2",
+                     preset={"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True,max_split_size_mb:64"})
+        assert conf["PYTORCH_ALLOC_CONF"] == "max_split_size_mb:64", conf
+
+    def test_linux_opt_out_promotion_keeps_expandable(self):
+        conf = _conf(torch_version="2.10.0", opt_out=True,
+                     preset={"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True,max_split_size_mb:128"})
+        assert conf["PYTORCH_ALLOC_CONF"] == "expandable_segments:True,max_split_size_mb:128", conf

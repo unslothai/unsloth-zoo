@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Regression: a mixed Qwen3 prompt batch keeps one visual row per input row; runs in a subprocess because the
-tests/mlx_simulation shim sibling modules install over mlx.core and mlx_vlm persists for the session."""
+"""Mixed Qwen3 batches keep one visual row per input row; shims leak, so run in a subprocess."""
 
 import subprocess
 import sys
@@ -45,11 +44,7 @@ _SCRIPT = textwrap.dedent(
     if "mlx_simulation" in str(getattr(mx, "__file__", "")):
         print("SKIP simulation stub leaked into the subprocess")
         raise SystemExit(0)
-    merge = getattr(ar, "_merge_prefill_prompt_kwargs", None)
-    if merge is None:
-        print("SKIP mlx-vlm without _merge_prefill_prompt_kwargs")
-        raise SystemExit(0)
-    merge = mc._qwen3_prompt_merge_adapter(merge)
+    merge = mc._qwen3_prompt_merge_adapter(ar._merge_prefill_prompt_kwargs)
 
     def visual_row(length, positions, base):
         flags = [False] * length
@@ -142,8 +137,7 @@ def test_qwen3_mixed_prompt_batch_survives_a_three_row_unequal_batch():
 
 
 def test_import_regressions_fail_instead_of_reporting_a_skip(tmp_path):
-    """Only an absent optional dependency may skip the isolated run; a blanket except Exception around the imports would
-    turn an import-time break into a passing skip."""
+    """Only a missing optional dep may skip; a broad except would mask import breaks as skips."""
     import os
 
     shim = tmp_path / "shim"

@@ -33,13 +33,10 @@ _SUB = textwrap.dedent(
     if not hasattr(hub_kernels, "use_kernel_func_from_hub_with_fallback"):
         print("SKIP_NO_KERNEL_HUB"); raise SystemExit(0)
     def resolved(wrapper):
-        for cell in wrapper.__closure__ or ():
-            try:
-                value = cell.cell_contents
-            except ValueError:
-                continue
-            if callable(value):
-                return value
+        forward = getattr(type(wrapper), "forward", None)  # kernels Func module
+        if forward is not None:
+            wrapper = dict(zip(forward.__code__.co_freevars, forward.__closure__))["func"].cell_contents
+        return dict(zip(wrapper.__code__.co_freevars, wrapper.__closure__))["implementation"].cell_contents
     assert "unsloth_zoo" not in sys.modules
     before = resolved(m.torch_chunk_gated_delta_rule)
     assert getattr(before, "__module__", "").startswith("transformers."), before

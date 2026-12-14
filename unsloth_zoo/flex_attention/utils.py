@@ -36,9 +36,13 @@ __all__ = [
     "generate_sliding_window_mask",
     "generate_sliding_window_mask_with_padding",
     "generate_decoding_sliding_window_mask_with_padding",
+
+    "generate_causal_mask_with_valid_tokens",
+    "generate_sliding_window_mask_with_valid_tokens",
 ]
 
 import os
+import weakref
 import torch
 import functools
 from unsloth_zoo.temporary_patches.common import torch_compile, _torch_compile
@@ -84,8 +88,14 @@ try:
         _flex_attention = functools.partial(_flex_attention, kernel_options = kernel_options)
     pass
     flex_attention = _torch_compile(_flex_attention)
-    # Prefill/training: AUTO sends queries under 128 rows to flex_decoding, which has no valid config once q_len * GQA
-    # group > 128; Dynamo then runs flex eagerly and checkpoint recompute raises CheckpointError.
+    if flex_attention is not _flex_attention:
+        from unsloth_zoo.rocm_flex_static import rocm_static_flex
+
+        def _rocm_static_flex_entry(query, key, value, *args, **kwargs):
+            return _flex_attention(query, key, value, *args, **kwargs)
+        # ROCm: calls whose backward will run get a static compile (symbolic lengths gave NaN grads on gfx1151).
+        flex_attention = rocm_static_flex(flex_attention, _rocm_static_flex_entry)
+    # AUTO sends <128-row queries to flex_decoding, invalid if q_len*GQA>128 (CheckpointError).
     PREFILL_KERNEL_OPTIONS = {**(kernel_options or {}), "FORCE_USE_FLEX_ATTENTION": True}
 
     # torch >= 2.9: return_lse's deprecation warning is a graph break on 2.10; use AuxRequest.
@@ -117,8 +127,7 @@ try:
     _ONE_BLOCK_MISCOMPILE = tuple(int(x) for x in torch.__version__.split("+")[0].split(".")[:2]) < (2, 13)
 
     def _compile_block_mask(bsz, head, M, N):
-        # torch 2.10's dynamic create_block_mask miscompiles one-block lengths: block counts come out 2 instead of 1 and
-        # read past the buffer (illegal memory access).
+        # torch 2.10 dynamic create_block_mask miscompiles 1-block lengths (reads past buffer).
         blk = FLEX_ATTENTION_BLOCK_SIZE
         if not _ONE_BLOCK_MISCOMPILE or (M > blk and N > blk):
             return True
@@ -145,36 +154,156 @@ try:
         """Create block mask for Flex Attention. Assume bsz=any(None), head=any(None)"""
         return _build_block_mask(mask_mod, bsz, head, M, N, device)
 
-    # Block masks for stateless mask_mods (causal / sliding window) only depend on the
-    # mask_mod and shapes, so every layer, pass and checkpoint replay can share one.
-    # Never pass mask_mods closing over per batch tensors (padding, document ids).
+    # Shared across layers, keyed by mask_mod and shapes; never close over per-batch tensors.
     _BLOCK_MASK_CACHE = {}
     _BLOCK_MASK_CACHE_SIZE = 32
 
-    def clear_block_mask_cache():
-        _BLOCK_MASK_CACHE.clear()
+    # Block masks a CUDA graph captured, by cache key: a replay reads their buffers, so the cache's shape eviction must
+    # not free them, and a later miss on the same key reuses the pinned mask instead of building (and pinning) a copy.
+    _CAPTURED_BLOCK_MASKS = {}
+    # Built inside a capture: written only on replay, so never handed to another caller. Its buffers come from the
+    # graph's private pool, which lives as long as the graph. Shared by key within one capture where torch can name the
+    # capturing graph and release with its capture cycle; otherwise each call builds its own (a graph temporary).
+    # reset() lets a graph be captured again, and a mask from the earlier cycle is written only by that cycle's replay.
+    # Also per capturing stream: a stream forked before another built the mask has no captured dependency on its write.
+    _CAPTURE_BUILT_BLOCK_MASKS = weakref.WeakKeyDictionary()
+    _capturing_graph = getattr(getattr(torch.cuda, "CUDAGraph", None), "get_currently_capturing_graph", None)
 
-    def reused_compiled_create_block_mask(mask_mod, bsz, head, M, N, device = "cuda"):
-        """compiled_create_block_mask cached for stateless mask_mods. UNSLOTH_FLEX_MASK_REUSE=0 disables"""
+    def _capture_built_masks(dev):
+        if _capturing_graph is None:
+            return None
+        try:
+            with torch.cuda.device(dev):
+                graph = _capturing_graph()
+            stream = torch.cuda.current_stream(dev)
+            built = _CAPTURE_BUILT_BLOCK_MASKS.get(graph)
+            if built is None:
+                graph_ref = weakref.ref(graph)
+
+                def release():   # must not hold the graph itself
+                    g = graph_ref()
+                    if g is not None:
+                        _CAPTURE_BUILT_BLOCK_MASKS.pop(g, None)
+
+                graph.register_destroy_callback(release)
+                built = _CAPTURE_BUILT_BLOCK_MASKS[graph] = {}
+            return built.setdefault(stream, {})
+        except Exception:   # no graph object or per-cycle release hook (torch < 2.14), or not weak referenceable
+            return None
+
+    # Live graphs per pinned key; None: captured by a graph torch cannot name, so pinned until clear_block_mask_cache.
+    _CAPTURED_BLOCK_MASK_USERS = {}
+    _CAPTURE_PINNED_KEYS = weakref.WeakKeyDictionary()
+
+    def _unpin_captured(keys):
+        for key in keys:
+            users = _CAPTURED_BLOCK_MASK_USERS.get(key)
+            if users is None:
+                continue
+            if users > 1:
+                _CAPTURED_BLOCK_MASK_USERS[key] = users - 1
+            else:
+                _CAPTURED_BLOCK_MASK_USERS.pop(key, None)
+                _CAPTURED_BLOCK_MASKS.pop(key, None)
+
+    def _pin_captured(key, block_mask, dev):
+        block_mask = _CAPTURED_BLOCK_MASKS.setdefault(key, block_mask)
+        keys = None
+        if _capturing_graph is not None:
+            try:
+                with torch.cuda.device(dev):
+                    graph = _capturing_graph()
+                keys = _CAPTURE_PINNED_KEYS.get(graph)
+                if keys is None:
+                    graph_ref = weakref.ref(graph)
+                    keys = set()
+
+                    def release(keys = keys):   # must not hold the graph itself
+                        g = graph_ref()
+                        if g is not None and _CAPTURE_PINNED_KEYS.get(g) is keys:
+                            del _CAPTURE_PINNED_KEYS[g]
+                        _unpin_captured(keys)
+                        keys.clear()
+
+                    # Dropping the pin can free buffers a replay still in flight reads: sync its streams first.
+                    graph.register_destroy_callback(release, synchronize_before_release = True)
+                    _CAPTURE_PINNED_KEYS[graph] = keys
+            except Exception:   # no graph object or per-cycle release hook (torch < 2.14), or not weak referenceable
+                keys = None
+        if keys is None:
+            _CAPTURED_BLOCK_MASK_USERS[key] = None
+        elif key not in keys:
+            keys.add(key)
+            users = _CAPTURED_BLOCK_MASK_USERS.get(key, 0)
+            if users is not None:
+                _CAPTURED_BLOCK_MASK_USERS[key] = users + 1
+        return block_mask
+
+    def clear_block_mask_cache(release_captured = False):
+        """Frees the cached block masks. release_captured = True also frees those a CUDA graph captured: only once
+        every such graph is gone."""
+        _BLOCK_MASK_CACHE.clear()
+        if release_captured:
+            _CAPTURED_BLOCK_MASKS.clear()
+            _CAPTURED_BLOCK_MASK_USERS.clear()
+            _CAPTURE_PINNED_KEYS.clear()
+            _CAPTURE_BUILT_BLOCK_MASKS.clear()
+
+    # Fixed at import, like the memory reads above: a single GPU host skips the per-call current-device read.
+    _MULTI_GPU = torch.cuda.device_count() > 1
+
+    def _capturing_on_other_device(dev):
+        # is_current_stream_capturing asks about the current device's stream; dev's own stream is the one that matters.
+        if dev.index == torch.cuda.current_device():
+            return False
+        with torch.cuda.device(dev):
+            return torch.cuda.is_current_stream_capturing()
+
+    def _reused_block_mask(mask_mod, bsz, head, M, N, device):
         if os.environ.get("UNSLOTH_FLEX_MASK_REUSE", "1") == "0":
             _BLOCK_MASK_CACHE.clear()   # turning reuse off also frees the retained masks
             return compiled_create_block_mask(mask_mod, bsz, head, M, N, device = device)
         dev = torch.device(device)
         if dev.type == "cuda" and dev.index is None:   # "cuda" means the current device
             dev = torch.device("cuda", torch.cuda.current_device())
+        capturing = dev.type == "cuda" and (
+            torch.cuda.is_current_stream_capturing() or (_MULTI_GPU and _capturing_on_other_device(dev))
+        )
         # Inference tensors cannot be saved for backward, so keep inference mode masks apart
         key = (mask_mod, bsz, head, M, N, dev, torch.is_inference_mode_enabled())
         block_mask = _BLOCK_MASK_CACHE.get(key)
         if block_mask is None:
-            # Masks grow ~quadratically with length, so only the current shape's masks are kept (one per mask_mod and
-            # inference mode, shared by one forward's layers); other shapes are freed first.
+            block_mask = _CAPTURED_BLOCK_MASKS.get(key)
+            if block_mask is None and capturing:
+                built = _capture_built_masks(dev)
+                block_mask = None if built is None else built.get(key)
+                if block_mask is None:
+                    block_mask = compiled_create_block_mask(mask_mod, bsz, head, M, N, device = dev)
+                    if built is not None:
+                        built[key] = block_mask
+                return block_mask
+            # Masks grow ~quadratically; only current-shape masks are kept, others are freed.
             for k in [k for k in _BLOCK_MASK_CACHE if k[1:] != key[1:]]:
                 del _BLOCK_MASK_CACHE[k]
             if len(_BLOCK_MASK_CACHE) >= _BLOCK_MASK_CACHE_SIZE:
                 _BLOCK_MASK_CACHE.pop(next(iter(_BLOCK_MASK_CACHE)))
-            block_mask = compiled_create_block_mask(mask_mod, bsz, head, M, N, device = dev)
+            if block_mask is None:
+                block_mask = compiled_create_block_mask(mask_mod, bsz, head, M, N, device = dev)
             _BLOCK_MASK_CACHE[key] = block_mask
+        if capturing:
+            block_mask = _pin_captured(key, block_mask, dev)
         return block_mask
+
+    # An enclosing torch.compile already breaks the graph here (is_inference_mode_enabled is not traceable): run the
+    # lookup eagerly instead, so a compiled caller under CUDA graph capture pins its mask as an eager caller does.
+    _reused_block_mask_eager = torch.compiler.disable(_reused_block_mask)
+
+    def reused_compiled_create_block_mask(mask_mod, bsz, head, M, N, device = "cuda"):
+        """compiled_create_block_mask cached for stateless mask_mods. UNSLOTH_FLEX_MASK_REUSE=0 disables"""
+        # Reuse off too: the builder cannot be traced (create_block_mask's _compile warning breaks fullgraph).
+        if torch.compiler.is_compiling():
+            return _reused_block_mask_eager(mask_mod, bsz, head, M, N, device)
+        return _reused_block_mask(mask_mod, bsz, head, M, N, device)
 
     def causal_mask(batch_idx, head_idx, q_idx, kv_idx):
         """Causal mask for Flex Attention"""
@@ -272,6 +401,33 @@ try:
         sliding_window.__name__ = sliding_window.__doc__ = f"sliding_window_with_left_padding_{window_size}"
         return sliding_window
 
+    def _pad_valid_to_blocks(valid):
+        # torch 2.5 evaluates mask_mod at block-rounded q / kv positions: pad with False so those reads stay in bounds.
+        # Always a new tensor, also at whole-block lengths: no length branch for torch.compile to guard on, and a mask
+        # made under inference_mode becomes a normal tensor that FlexAttention can save for backward.
+        return torch.nn.functional.pad(valid, (0, -valid.shape[1] % FLEX_ATTENTION_BLOCK_SIZE))
+
+    def generate_causal_mask_with_valid_tokens(valid):
+        """Causal mask from a (bsz, seq) bool mask: left or right padding, gaps and empty rows. Padded queries attend
+        to nothing, so their output is 0, as on the packed flash path."""
+        assert type(valid) is torch.Tensor and valid.dim() == 2 and valid.dtype == torch.bool
+        valid = _pad_valid_to_blocks(valid)
+        def causal_mask(batch_idx, head_idx, q_idx, kv_idx):
+            return valid[batch_idx, q_idx] & valid[batch_idx, kv_idx] & (q_idx >= kv_idx)
+        causal_mask.__name__ = causal_mask.__doc__ = "causal_mask_with_valid_tokens"
+        return causal_mask
+
+    def generate_sliding_window_mask_with_valid_tokens(window_size: int, valid):
+        """generate_causal_mask_with_valid_tokens plus q_idx - kv_idx < window_size on positions."""
+        assert type(valid) is torch.Tensor and valid.dim() == 2 and valid.dtype == torch.bool
+        valid = _pad_valid_to_blocks(valid)
+        def sliding_window(batch_idx, head_idx, q_idx, kv_idx):
+            keep = valid[batch_idx, q_idx] & valid[batch_idx, kv_idx]
+            return keep & (q_idx >= kv_idx) & (q_idx - kv_idx < window_size)
+        # No window in the name: formatting a symbolic window_size is a Dynamo error on torch 2.11 to 2.13.
+        sliding_window.__name__ = sliding_window.__doc__ = "sliding_window_with_valid_tokens"
+        return sliding_window
+
     def generate_decoding_sliding_window_mask_with_padding(window_size: int, padding_start_idx = None):
         """SWA decoding ignores padding_start_idx: with KV size equal to the window, a start like 3406 would mask every
         key; padded tokens are always 0, so the generic SWA is returned."""
@@ -325,13 +481,11 @@ try:
                 https://pytorch.org/blog/flexattention-for-inference/
                 https://github.com/meta-pytorch/gpt-fast/blob/6ecad9b5b6b987d17ac4303965545873d0192086/generate.py#L91
                 """
-                # Get next multiple of FLEX_ATTENTION_KV_INCREMENT
                 div, mod = divmod(qlen_KV, FLEX_ATTENTION_KV_INCREMENT)
                 n = FLEX_ATTENTION_KV_INCREMENT*div + (FLEX_ATTENTION_KV_INCREMENT if mod != 0 else 0)
                 self.offset = qlen_KV - 2 # Minus two since we need the block mask to use the saved offset_tensor
                 # Minus 2, not -1, since offset is pre-incremented (see self.offset += 1), not post-incremented.
                 if self.offset <= -2:
-                    # Minimum is -1
                     self.offset = -1
                     # During decoding we do self.offset += 1, so self.offset = 0
                 self.sliding_window = None
@@ -376,7 +530,6 @@ try:
                 n = sliding_window
                 self.offset = min(sliding_window, qlen_KV) - 2 # Minus 2 since block mask is indexing
                 if self.offset <= -2:
-                    # Minimum is -1
                     self.offset = -1
                     # During decoding we do self.offset += 1, so self.offset = 0
                 self.sliding_window = sliding_window - 1 # Minus 1 since token 128 means index 127
@@ -395,8 +548,7 @@ try:
                 self.offset += 1
                 self.offset_tensor.add_(1)
             elif (self.sliding_window is not None):
-                # Quick return: the sliding window block mask is always the same; reached only once offset >=
-                # sliding_window (max sliding window already reached).
+                # Block mask is fixed once offset >= sliding_window (max window reached).
                 return self.block_mask_slice
             if self.offset >= self.max_length:
                 # Must be >= since offset=127 with max_length=128 means size 128, because indexing is zero based.
@@ -425,6 +577,8 @@ except:
     clear_block_mask_cache = None
     FLEX_LSE_KWARGS = {"return_lse": True}
     flex_output_and_lse = None
+    generate_causal_mask_with_valid_tokens = None
+    generate_sliding_window_mask_with_valid_tokens = None
 pass
 
 
@@ -471,8 +625,7 @@ def _raises_removed_error(source):
 
 
 def _torch_template_uses_block_ptr(*candidates):
-    # First candidate group present in the installed torch decides; read the files, no import. True / False once every
-    # file of that group was read, None when the answer is unknown (no group found, a member missing or unreadable).
+    # Reads the first installed candidate group's files, no import; None when unknown.
     import importlib.util
     try:
         spec = importlib.util.find_spec("torch")
@@ -505,8 +658,7 @@ def _flex_decode_template_uses_block_ptr():
 
 
 def _flex_main_template_uses_block_ptr():
-    # The main flex kernel, forward and backward: block pointers up to torch 2.8 (non-TMA path), tensor descriptors from
-    # 2.9. Every file of the 2.9+ group must be read before it counts as free of block pointers.
+    # Block pointers to torch 2.8 (non-TMA), tensor descriptors from 2.9; read all 2.9+ files.
     return _torch_template_uses_block_ptr(
         (
             "_inductor/kernel/flex/templates/flex_attention.py.jinja",
@@ -519,7 +671,6 @@ def _flex_main_template_uses_block_ptr():
 
 
 def _kernel_options_position():
-    # flex_attention(query, key, value, score_mod, block_mask, scale, enable_gqa, return_lse, kernel_options, *, ...)
     try:
         import inspect
         from torch.nn.attention.flex_attention import flex_attention as _torch_flex_attention
@@ -558,6 +709,9 @@ def _main_kernel_for_short_queries(flex_attention_fn, forced_options):
             args = args[:position] + args[position + 1:]
         kwargs["kernel_options"] = _main_kernel_options(kwargs.get("kernel_options"), forced_options)
         return flex_attention_fn(*args, **kwargs)
+    # Only the ROCm static marker, so rocm_static_flex still sees this call site as wrapped and does not wrap it twice.
+    if getattr(flex_attention_fn, "_unsloth_rocm_static", False):
+        flex_attention._unsloth_rocm_static = True
     return flex_attention
 
 
@@ -566,9 +720,8 @@ def _flex_decoding_unavailable(block_ptr_removed, decode_uses_block_ptr, main_us
     return bool(block_ptr_removed) and decode_uses_block_ptr is True and main_uses_block_ptr is False
 
 
-# Decided at import (no file reads inside traced code). A failed flex_decoding compile makes Dynamo skip flex_attention
-# for the whole process, so every later prefill builds the full score matrix; short queries take the main kernel instead
-# when it is known to be free of block pointers (torch 2.9+).
+# Decided at import, not in traced code; if flex_decoding fails to compile, Dynamo skips
+# flex_attention process-wide; short queries use the main kernel if block-pointer-free (torch 2.9+).
 _TRITON_BLOCK_PTR_REMOVED = bool(HAS_FLEX_ATTENTION) and _triton_block_ptr_removed()
 _DECODE_USES_BLOCK_PTR = _flex_decode_template_uses_block_ptr() if _TRITON_BLOCK_PTR_REMOVED else None
 _MAIN_USES_BLOCK_PTR = _flex_main_template_uses_block_ptr() if _TRITON_BLOCK_PTR_REMOVED else None

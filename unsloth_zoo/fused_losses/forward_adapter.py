@@ -27,15 +27,19 @@ from __future__ import annotations
 __all__ = [
     "EMPTY_LOGITS",
     "lm_head_fake_quantize",
+    "lm_head_needs_module_forward",
+    "lm_head_weight_meta",
     "unsloth_fused_lm_head_loss",
 ]
 
 import inspect
+import sys
 
 import torch
 
 from . import cross_entropy_loss as _ce
-from .cross_entropy_loss import unsloth_fsdp_unshard, unsloth_fused_ce_loss
+from .cross_entropy_loss import lm_head_needs_module_forward, unsloth_fsdp_unshard, unsloth_fused_ce_loss
+from .packed_head import lm_head_weight_meta
 
 
 EMPTY_LOGITS = torch.empty(0)
@@ -44,7 +48,7 @@ EMPTY_LOGITS = torch.empty(0)
 _KERNEL_KWARGS = frozenset(_ce._FUSED_LINEAR_CE_KWARGS) | frozenset(("n_chunks",)) | frozenset(
     inspect.signature(_ce.unsloth_fused_ce_loss).parameters
 ) - frozenset(("trainer", "hidden_states", "lm_head_weight", "lm_head_bias", "labels", "n_items", "shift_labels",
-               "kwargs"))
+               "lm_head_module", "kwargs"))
 
 
 def lm_head_on_old_cuda_arch(weight):
@@ -53,10 +57,14 @@ def lm_head_on_old_cuda_arch(weight):
 
 
 def lm_head_fake_quantize(lm_head, hidden_states):
-    """(hidden_states, weight) after the TorchAO QAT QDQ that lm_head.forward() applies and fused CE skips."""
-    weight = lm_head.weight
+    """(hidden_states, weight) after the TorchAO QAT QDQ that lm_head.forward() applies and fused CE skips.
+    A head the loss scores through its own forward (lm_head_needs_module_forward) gets raw activations and None."""
     if type(lm_head) is torch.nn.Linear:
-        return hidden_states, weight
+        return hidden_states, lm_head.weight
+    if lm_head_needs_module_forward(lm_head):
+        # Module heads fake-quantize; .weight would build a merged [V, H] weight for nothing.
+        return hidden_states, None
+    weight = lm_head.weight
     activation_fake_quantizer = getattr(lm_head, "activation_fake_quantizer", None)
     if activation_fake_quantizer is not None:
         hidden_states = activation_fake_quantizer(hidden_states)
@@ -64,6 +72,29 @@ def lm_head_fake_quantize(lm_head, hidden_states):
     if weight_fake_quantizer is not None:
         weight = weight_fake_quantizer(weight)
     return hidden_states, weight
+
+
+def _vocab_parallel_loss(lm_head, hidden_states, target, n_items, do_shift, kwargs):
+    """Vocab-parallel lm_head uses its own CE: the fused kernel would read a DTensor shard as the whole head."""
+    if not getattr(lm_head, "_unsloth_vocab_parallel", False):
+        return None
+    tp_native = sys.modules.get("unsloth.models.tp_native")
+    active = getattr(tp_native, "vocab_parallel_active", None)
+    if active is None or not active(lm_head):
+        return None
+    if kwargs.get("logits_bias", None) is not None:
+        raise NotImplementedError("Unsloth: a vocab-parallel lm_head cannot add logits_bias; leave it replicated.")
+    loss = tp_native.vocab_parallel_cross_entropy(
+        lm_head,
+        hidden_states,
+        target,
+        n_items = n_items,
+        logit_softcapping = kwargs.get("logit_softcapping", None) or 0,
+        logit_scale_multiply = kwargs.get("logit_scale_multiply", None) or 0,
+        logit_scale_divide = kwargs.get("logit_scale_divide", None) or 0,
+        shift = do_shift,
+    )
+    return loss.clone() if isinstance(loss, torch.Tensor) else loss
 
 
 def unsloth_fused_lm_head_loss(
@@ -110,6 +141,10 @@ def unsloth_fused_lm_head_loss(
         target = labels
         do_shift = True
 
+    vocab_parallel = _vocab_parallel_loss(lm_head, hidden_states, target, n_items, do_shift, kwargs)
+    if vocab_parallel is not None:
+        return vocab_parallel
+
     # fp16: grads are computed in the forward and underflow without the loss scale (#3529).
     accelerator_scaler = kwargs.pop("accelerator_scaler", None)
     if kwargs.get("scaling", None) is None and accelerator_scaler is not None:
@@ -120,7 +155,7 @@ def unsloth_fused_lm_head_loss(
     unsloth_fsdp_unshard(lm_head)
     # A head on a pre-Turing card skips Inductor. Asked after unshard: FSDP2 CPUOffloadPolicy keeps
     # the shard on CPU until then.
-    if kwargs.get("torch_compile", True) and lm_head_on_old_cuda_arch(lm_head.weight):
+    if kwargs.get("torch_compile", True) and lm_head_on_old_cuda_arch(lm_head_weight_meta(lm_head)):
         kwargs["torch_compile"] = False
     hidden_states, weight = lm_head_fake_quantize(lm_head, hidden_states)
     loss = unsloth_fused_ce_loss(
@@ -131,6 +166,7 @@ def unsloth_fused_lm_head_loss(
         labels         = target,
         n_items        = n_items,
         shift_labels   = do_shift,
+        lm_head_module = lm_head,
         **kwargs,
     )
     # The autograd.Function output is a view; MoE forwards then do an in-place

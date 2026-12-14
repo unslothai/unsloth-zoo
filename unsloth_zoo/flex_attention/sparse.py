@@ -14,12 +14,13 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Shared switches and engagement counters for the sparse-attention fast paths
-(DeepSeek-V3.2 / GLM-MoE-DSA / MiniMax-M3 / DeepSeek-V4 / GLM-5.3-Flash)."""
+"""Shared switches and engagement counters for the sparse-attention fast paths."""
 
 import os
 
 import torch
+
+from unsloth_zoo import rocm_flex_static as _rocm_flex_static
 
 __all__ = [
     "SPARSE_ATTN_STATS",
@@ -39,6 +40,8 @@ SPARSE_ATTN_STATS = {}
 _BIAS_SEEN = {}
 # Failure keys whose flex backward probe passed; _PROBING is nonzero while one runs.
 _BACKWARD_OK = set()
+# Decided at import (no environment reads inside traced code).
+_ROCM_STATIC_FLEX = _rocm_flex_static.rocm_flex_static_enabled()
 _PROBING = [0]
 
 
@@ -74,13 +77,8 @@ def reset_sparse_attn_stats():
 
 
 def additive_bias_present(mask, visible, kind = None):
-    """Whether an additive float mask holds finite nonzero entries (not just 0 / masked), which flex adds
-    through a score_mod (5-15% slower). Eager this is a host sync. Under CUDA graph capture a sync invalidates
-    the capture, and flipping the answer would need a kernel compiled during capture, so the eager warm-up's
-    answer for the same caller kind and shape is reused (each kind has its own compiled kernels): a bias in
-    any warm-up call of that kind and shape keeps the bias; with none,
-    no bias is asserted on device at every replay (a finite bias raises instead of being dropped); a shape
-    never run eagerly keeps the bias."""
+    """Eager is a host sync: under graph capture reuse the warm-up answer per kind and shape (any
+    bias keeps it; with none, a device assert raises on finite bias); unseen shapes keep it."""
     key = (kind, mask.device, mask.dtype, tuple(mask.shape))
     if mask.is_cuda and torch.cuda.is_current_stream_capturing():
         if _BIAS_SEEN.get(key) is False:
@@ -99,13 +97,23 @@ def _same(tensor):
     return tensor
 
 
+def _detached(tensor):
+    # A failed probe backward leaves its graph unfreed: an op saving its own output would hold itself.
+    return tensor.detach()
+
+
 def probe_flex_backward(key, fn, args):
     """Run fwd + bwd of `fn(*args)` once per `key` on detached aliases so a failing flex backward raises
     inside the caller's try / except (latching the dense path) instead of in loss.backward().
     Aliases share storage / strides, so the real call reuses the compiled kernels."""
-    if torch.compiler.is_compiling() or not torch.is_grad_enabled() or key in _BACKWARD_OK:
+    if torch.compiler.is_compiling() or not torch.is_grad_enabled():
         return
     tensors = [a for a in args if isinstance(a, torch.Tensor)]
+    # ROCm compiles a static flex kernel per length (unsloth_zoo.rocm_flex_static): probe each length's backward.
+    if _ROCM_STATIC_FLEX and tensors and _rocm_flex_static._affected_device(tensors[0].device):
+        key = (key, tuple(t.shape[-2] for t in tensors[:3]))
+    if key in _BACKWARD_OK:
+        return
     if not any(t.requires_grad for t in tensors):
         return
     if any(t.is_cuda for t in tensors) and torch.cuda.is_current_stream_capturing():
@@ -116,8 +124,8 @@ def probe_flex_backward(key, fn, args):
     inputs = [t for t in aliases.values() if t.requires_grad]
     _PROBING[0] += 1
     try:
-        # Shield the probe's saved tensors from an active checkpoint's pack hook.
-        with torch.autograd.graph.saved_tensors_hooks(_same, _same):
+        # Shield the probe's saved tensors from an active checkpoint's pack hook (detached, see _detached).
+        with torch.autograd.graph.saved_tensors_hooks(_detached, _same):
             out = fn(*probe)
             torch.autograd.grad(out, inputs, torch.zeros_like(out), allow_unused = True)
     finally:

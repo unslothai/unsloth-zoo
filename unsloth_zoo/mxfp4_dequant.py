@@ -16,9 +16,11 @@
 
 """MXFP4 (e2m1 nibbles + e8m0 block scales) to bf16 / fp16, matching transformers' convert_moe_packed_tensors; Triton kernel with a torch fallback."""
 
+import copy
 import os
 
 import torch
+from unsloth_zoo.rocm_build import is_rocm_torch
 
 __all__ = [
     "mxfp4_dequantize",
@@ -46,7 +48,7 @@ _TORCH_CHUNK_BYTES = 256 << 20
 
 # bf16 x bf16 lowers to v_dot2_bf16_bf16 (flushes subnormals, -0 to +0) and fp32-then-fp16 to v_fma_mixlo_f16 (-0 to
 # +0); on ROCm Triton (gfx11, Triton 3.6) the kernel multiplies in fp32 and rounds to 16 bits with integer ops.
-_IS_HIP = torch.version.hip is not None
+_IS_HIP = is_rocm_torch(torch)
 
 # torch < 2.12's ldexp forms 2^e in the input dtype: inf from 2^16 in fp16, and from 2^128 (e8m0 255) in fp32 (0 -> NaN).
 _LDEXP_EXACT = tuple(int(x) for x in torch.__version__.split("+")[0].split(".")[:2]) >= (2, 12)
@@ -465,7 +467,8 @@ class Mxfp4ExpertParam(torch.nn.Parameter):
     def to(self, *args, **kwargs):
         # Only a device move applies to the packed bytes; a dtype cast would destroy them.
         device, _, non_blocking, _ = torch._C._nn._parse_to(*args, **kwargs)
-        if device is None or torch.device(device) == self.device:
+        if device is None or torch.device(device) == self.device or self.data.dim() < 3:
+            # dim < 3: evicted by offload_layers (an empty placeholder the swapper refills); a rebuild would refuse it.
             return self
         kwargs = self._init_kwargs()
         kwargs["mxfp4_scales"] = self.mxfp4_scales.to(device, non_blocking = non_blocking)
@@ -481,20 +484,30 @@ class Mxfp4ExpertParam(torch.nn.Parameter):
         if src.mxfp4_transposed != self.mxfp4_transposed or src.mxfp4_scales.shape != self.mxfp4_scales.shape:
             raise RuntimeError("Unsloth: MXFP4 expert stacks with different layouts cannot be copied")
         torch.Tensor.copy_(self, src, non_blocking = non_blocking)
-        self.mxfp4_scales = src.mxfp4_scales.to(self.device, non_blocking = non_blocking, copy = True)
+        # In place when possible: a detached snapshot shares these scales and must see the new ones.
+        if self.mxfp4_scales.dtype == src.mxfp4_scales.dtype and self.mxfp4_scales.device == self.device:
+            self.mxfp4_scales.copy_(src.mxfp4_scales, non_blocking = non_blocking)
+        else:
+            self.mxfp4_scales = src.mxfp4_scales.to(self.device, non_blocking = non_blocking, copy = True)
         self.mxfp4_dtype = src.mxfp4_dtype
         return self
 
     def detach(self):
         # nn.Module._apply re-wraps meta moves as a Parameter, which needs detach() to keep the subtype.
+        if self.data.dim() < 3:
+            return _rebuild_evicted_mxfp4(torch.Tensor.detach(self), self.__dict__)
         return Mxfp4ExpertParam(torch.Tensor.detach(self), **self._init_kwargs())
 
     def __deepcopy__(self, memo):
+        if self.data.dim() < 3:
+            return _rebuild_evicted_mxfp4(self.data.clone(), copy.deepcopy(self.__dict__, memo))
         kwargs = self._init_kwargs()
         kwargs["mxfp4_scales"] = self.mxfp4_scales.clone()
         return Mxfp4ExpertParam(self.data.clone(), **kwargs)
 
     def __reduce_ex__(self, protocol):
+        if self.data.dim() < 3:
+            return (_rebuild_evicted_mxfp4, (self.data, dict(self.__dict__)))
         return (_rebuild_mxfp4_expert_param, (self.data, self._init_kwargs()))
 
     def __repr__(self):
@@ -503,6 +516,12 @@ class Mxfp4ExpertParam(torch.nn.Parameter):
 
 def _rebuild_mxfp4_expert_param(data, kwargs):
     return Mxfp4ExpertParam(data, **kwargs)
+
+
+def _rebuild_evicted_mxfp4(data, state):
+    shell = torch.Tensor._make_subclass(Mxfp4ExpertParam, data, False)
+    shell.__dict__.update(state)
+    return shell
 
 
 def is_mxfp4_expert_param(param) -> bool:

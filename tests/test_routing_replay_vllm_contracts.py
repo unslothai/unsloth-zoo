@@ -50,9 +50,10 @@ def _routes(n, seed):
 
 
 @pytest.mark.parametrize("version, expected", [
-    ("0.20.2", None), ("0.21.0", False), ("0.21.1rc0", False), ("0.22.0", None), ("0.32.0", None),
+    ("0.20.2", None), ("0.21.0", False), ("0.21.1rc0", False), ("0.22.0", None), ("0.30.0", None),
+    ("0.31.0", False), ("0.34.0", False),
 ])
-def test_vllm_021_turns_async_scheduling_off(replay, monkeypatch, version, expected):
+def test_vllm_021_and_031_plus_turn_async_scheduling_off(replay, monkeypatch, version, expected):
     import importlib.metadata
     monkeypatch.setattr(rr, "_engine_arg_names", lambda: {"enable_return_routed_experts", "async_scheduling"})
     monkeypatch.setattr(importlib.metadata, "version", lambda name: version)
@@ -264,11 +265,11 @@ def test_recompute_records_layer_inputs_when_checkpointing_is_enabled_after_inst
         seen.append(_owner(function))
         return function(*args, **kwargs)
 
-    rr._STATE.layer_inputs.clear()
+    rr._STATE.layer_input = None
     x = torch.ones(1, 3, 32)
     rr._RecordingCheckpoint(checkpoint, 0)(functools.partial(torch.nn.Identity.forward, layer), x)
     assert seen == [layer]
-    assert rr._STATE.layer_inputs[0].tolist() == [x.data_ptr()]
+    assert rr._STATE.layer_input.tolist() == [x.data_ptr()]
 
 
 def test_replayssm_yields_to_routing_replay_on_vllm_031():
@@ -399,6 +400,10 @@ def runner_env(monkeypatch):
     monkeypatch.setattr(vu, "_UNSLOTH_SET_V1_RUNNER", False)
     versions = {"vllm": "0.32.0"}
     monkeypatch.setattr(importlib.metadata, "version", lambda name: versions[name])
+    # The MRV2 speculation table reads the installed vLLM, not importlib.metadata: follow the mock.
+    monkeypatch.setattr(
+        vu, "_vllm_release", lambda: tuple(int(x) for x in versions["vllm"].split(".")[:2])
+    )
     # Hermetic: an installed vLLM would override the mocked version.
     monkeypatch.setitem(sys.modules, "vllm.config.vllm", None)
     monkeypatch.setattr(vu, "_vllm_disable_envs_cache", lambda: None)

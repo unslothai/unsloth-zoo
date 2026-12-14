@@ -58,6 +58,7 @@ class _FakeVideoProcessor:
             "attention_mask": np.ones((rows, 8), dtype = np.int32),
             "pixel_values_videos": np.zeros((4, 8), dtype = np.float32) if videos else None,
             "video_grid_thw": np.array([[1, 2, 2]]) if videos else None,
+            **({"second_per_grid_ts": [2.0]} if videos else {}),
         }
 
     def __call__(self, text = None, padding = None, return_tensors = None, add_special_tokens = None, videos = None, fps = None, **kwargs):
@@ -165,12 +166,14 @@ def test_no_media_row_stays_empty():
 
 def test_processor_receives_nested_videos_and_rate_metadata():
     processor = _FakeVideoProcessor()
-    _processor_vlm_inputs(
+    inputs = _processor_vlm_inputs(
         processor, ["t1", "t2"], [[], []], 32,
         all_videos = [["clip-a"], []],
         all_video_kwargs = [{"fps": [1.0]}, {}],
     )
     assert processor.seen["videos"] == ["clip-a"]
+    # The clip timing reaches the position builder under a private key, never the model call.
+    assert "second_per_grid_ts" not in inputs and inputs["_unsloth_second_per_grid_ts"] == (2.0,)
     # transformers 5.x reads per-clip rates from video_metadata; 4.x takes fps=.
     rate = processor.seen.get("video_metadata") or processor.seen.get("fps")
     assert rate is not None
@@ -271,6 +274,28 @@ def test_collate_vlm_batch_reaches_the_processor_with_videos(monkeypatch):
     assert batch.inputs["pixel_values_videos"] is not None
     assert batch.inputs["video_grid_thw"] is not None
     assert batch.inputs["input_ids"].shape[0] == 2
+
+
+@pytest.mark.parametrize(
+    "patch, factor",
+    [(16, 32), (14, 28), ((16, 16), 32), ([16, 32], 64), ({"height": 14, "width": 14}, 28), (None, None)],
+)
+def test_collate_resizes_frames_with_the_cuda_factor(monkeypatch, patch, factor):
+    import types
+
+    import unsloth_zoo.vision_utils as vu
+    from unsloth_zoo.mlx.utils import _collate_vlm_batch
+
+    factors = []
+    monkeypatch.setattr(
+        vu, "fetch_video",
+        lambda info, **k: (factors.append(k.get("image_factor")), (np.zeros((2, 4, 4, 3), np.uint8), 1.0))[1],
+    )
+    processor = _FakeVideoProcessor()
+    processor.video_processor = types.SimpleNamespace(patch_size = patch)
+    _collate_vlm_batch([_collate_row("clips/a.mp4")], processor, 64, None)
+    # CUDA's collator resizes with the vision patch size * 2; without one, fetch_video's default applies.
+    assert factors == [factor]
 
 
 def test_collate_vlm_batch_mixed_video_and_text_rows(monkeypatch):
@@ -401,13 +426,30 @@ def test_video_accepted_for_qwen_vl_stamp():
     assert processor.seen["videos"] == ["clip-a"]
 
 
-def test_mixed_image_and_video_batch_is_refused():
+@pytest.mark.parametrize("model_type", [None, "lfm3_vl", "qwen2_5_vl"])
+def test_mixed_image_and_video_batch_is_refused_for_single_stream_embedders(model_type, monkeypatch):
+    import unsloth_zoo.mlx.compile as mc
+
+    # An uninstalled Qwen replacement (patch_mode="unpatched") leaves upstream's one-stream embedder.
+    monkeypatch.setattr(mc, "_MIXED_MEDIA_ARCHES", set())
     processor = _FakeVideoProcessor()
+    processor._unsloth_model_type = model_type
     with pytest.raises(ValueError, match = "cannot mix images and videos"):
         _processor_vlm_inputs(
             processor, ["t1", "t2"], [["img"], []], 32,
             all_videos = [[], ["clip-a"]],
         )
+
+
+@pytest.mark.parametrize("model_type", ["qwen2_5_vl", "qwen3_5", "gemma4"])
+def test_mixed_image_and_video_batch_reaches_two_stream_embedders(model_type, monkeypatch):
+    import unsloth_zoo.mlx.compile as mc
+
+    monkeypatch.setattr(mc, "_MIXED_MEDIA_ARCHES", {"qwen2_5_vl", "qwen3_5"})
+    processor = _FakeVideoProcessor()
+    processor._unsloth_model_type = model_type
+    _processor_vlm_inputs(processor, ["t1", "t2"], [["img"], []], 32, all_videos = [[], ["clip-a"]])
+    assert processor.seen["videos"] == ["clip-a"] and processor.seen["images"] is not None
 
 
 def test_pc_video_decode_failure_is_raised_not_trained_as_text(monkeypatch):
@@ -455,23 +497,34 @@ def test_video_positions_match_mlx_vlm_rope_index(model_type, module):
         pytest.skip("this mlx-vlm predates the per-frame video grid split that HF's Qwen3-VL get_rope_index does")
     start, end, video, image = 90, 91, 92, 93
     frame = [start] + [video] * 4 + [end]
+    batch, timing = {}, ()
     if model_type == "qwen2_5_vl":
-        ids = [1, 2] + [start] + [video] * 8 + [end] + [5, 6]
+        # Two clips sampled at different rates: each spaces its frames by its own seconds per grid. At 1.2 fps the
+        # fourth grid lands on 10 in float32 but 9 in float64.
+        ids = [1, 2] + [start] + [video] * 8 + [end] + [5] + [start] + [video] * 16 + [end] + [6]
+        grid = np.array([[2, 4, 4], [4, 4, 4]], dtype = np.int32)
+        timing = (1.0, float(np.float32(2 / 1.2)))
+        batch["_unsloth_second_per_grid_ts"] = timing
     else:
         ids = [1, 2, 7, 8] + frame + [7, 9] + frame + [5, 6]
+        grid = np.array([[2, 4, 4]], dtype = np.int32)
     ids = np.array([ids], dtype = np.int32)
     mask = np.ones_like(ids)
-    grid = np.array([[2, 4, 4]], dtype = np.int32)
     config = {"model_type": model_type, "image_token_id": image, "video_token_id": video,
-              "vision_start_token_id": start, "vision_config": {"spatial_merge_size": 2}}
-    ours = _vlm_positions_for_compile(
-        {"input_ids": ids, "attention_mask": mask, "video_grid_thw": grid}, config,
-    )["position_ids"]
+              "vision_start_token_id": start, "vision_config": {"spatial_merge_size": 2, "tokens_per_second": 2}}
+    collated = _vlm_positions_for_compile(
+        {"input_ids": ids, "attention_mask": mask, "video_grid_thw": grid, **batch}, config,
+    )
+    assert "_unsloth_second_per_grid_ts" not in collated
+    ours = collated["position_ids"]
     owner = types.SimpleNamespace(config = types.SimpleNamespace(
-        vision_config = types.SimpleNamespace(spatial_merge_size = 2),
+        vision_config = types.SimpleNamespace(spatial_merge_size = 2, tokens_per_second = 2),
         image_token_id = image, video_token_id = video, vision_start_token_id = start,
     ))
-    ref, _ = language.LanguageModel.get_rope_index(owner, mx.array(ids), None, mx.array(grid), mx.array(mask))
+    args = [owner, mx.array(ids), None, mx.array(grid), mx.array(mask)]
+    if "second_per_grid_ts" in inspect.signature(language.LanguageModel.get_rope_index).parameters:
+        args.append(mx.array(timing) if timing else None)
+    ref, _ = language.LanguageModel.get_rope_index(*args)
     np.testing.assert_array_equal(np.asarray(ours), np.asarray(ref))
 
 

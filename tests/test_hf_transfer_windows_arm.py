@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Regression tests for the import-time hf_transfer default: unsloth_zoo/__init__.py enables HF_HUB_ENABLE_HF_TRANSFER,
-which fails every download on Windows ARM; the detector, assignment and enablement block are AST-extracted and
-executed against a fake platform and fake ctypes."""
+"""Tests the import default of HF_HUB_ENABLE_HF_TRANSFER; Windows ARM fails every download."""
 
 from __future__ import annotations
 
@@ -69,8 +67,9 @@ def _fake_ctypes(*, native_machine = None, call_fails = False, api_absent = Fals
 
 def _resolve(
     *, platform_name, machine, environ, offline = False, ctypes_module = None, hf_transfer_installed = True,
+    hub_version = "0.34.0",
 ):
-    """Execute the three statements against a fake platform and return the env."""
+    """Execute the enablement logic against a fake platform and return the env."""
     detect, assign, enable = _statements()
     env = dict(environ)
     namespace = {
@@ -80,11 +79,15 @@ def _resolve(
         "_offline_env": offline,
         "_hf_transfer_installed": hf_transfer_installed,
     }
-    body = [detect, assign, enable]
+    supports_transfer = next(
+        node for node in _TREE.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_hub_supports_hf_transfer"
+    )
+    body = [detect, assign, supports_transfer, enable]
     code = compile(ast.Module(body = body, type_ignores = []), _INIT, "exec")
     # The detector does import ctypes at call time, so swapping sys.modules is what lets a Linux box drive the Windows branch.
     patched = {"ctypes": ctypes_module} if ctypes_module is not None else {}
-    with mock.patch.dict(sys.modules, patched):
+    with mock.patch.dict(sys.modules, patched), mock.patch("importlib.metadata.version", return_value = hub_version):
         if ctypes_module is None:
             sys.modules.pop("ctypes", None)
         exec(code, namespace)
@@ -212,6 +215,11 @@ class TestPrecedence:
         )
         assert env["HF_HUB_ENABLE_HF_TRANSFER"] == "0"
 
+    @pytest.mark.parametrize("hub_version", ["1.0.0rc7", "1.0.0", "2.4.0"])
+    def test_modern_hub_leaves_hf_transfer_unset(self, hub_version):
+        env = _resolve(platform_name = "linux", machine = "x86_64", environ = {}, hub_version = hub_version)
+        assert "HF_HUB_ENABLE_HF_TRANSFER" not in env
+
     def test_offline_still_wins(self):
         env = _resolve(
             platform_name = "linux", machine = "x86_64", environ = {}, offline = True
@@ -243,9 +251,8 @@ class TestWiring:
 
 
 class TestHfTransferNotInstalled:
-    """huggingface_hub < 1.0 refuses every download when the flag is on without hf_transfer installed (broke
-    tests/test_gemma3_processor_token_type_ids.py on transformers 4.57.6); leaving the flag off keeps the plain
-    download path working."""
+    """huggingface_hub < 1.0 refuses every download when HF_HUB_ENABLE_HF_TRANSFER is on without
+    hf_transfer (broke a test on transformers 4.57.6); leave the flag off."""
 
     def test_missing_hf_transfer_leaves_the_flag_off(self):
         env = _resolve(platform_name = "linux", machine = "x86_64", environ = {}, hf_transfer_installed = False)

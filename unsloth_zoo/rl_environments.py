@@ -35,7 +35,7 @@ import types
 import __future__
 import builtins as _py_builtins
 import unicodedata
-import os, gc, time, statistics
+import os, gc, time, statistics, math, warnings
 import collections
 import io
 import pickle
@@ -273,24 +273,19 @@ def check_signal_escape_patterns(code: str):
             func = node.func
             func_name = None
 
-            # Get the function name for pattern matching
             if isinstance(func, ast.Attribute):
-                # signal.signal(...), signal.setitimer(...), etc.
                 if isinstance(func.value, ast.Name):
                     if func.value.id in self.signal_aliases:
                         func_name = f"signal.{func.attr}"
                 elif isinstance(func.value, ast.Attribute):
-                    # Handle chained attributes
                     pass
             elif isinstance(func, ast.Name):
                 # Direct call like setitimer(...) after from signal import setitimer
                 if func.id in ("signal", "setitimer", "alarm", "pthread_sigmask"):
                     func_name = func.id
 
-            # Check for signal tampering patterns
             if func_name:
                 if func_name in ("signal.signal", "signal"):
-                    # Check if setting SIGALRM handler
                     if len(node.args) >= 1:
                         arg0 = node.args[0]
                         if _ast_name_matches(arg0, ("SIGALRM", "signal.SIGALRM")):
@@ -301,7 +296,6 @@ def check_signal_escape_patterns(code: str):
                             })
 
                 elif func_name in ("signal.setitimer", "setitimer"):
-                    # Check if disabling ITIMER_REAL
                     if len(node.args) >= 1:
                         arg0 = node.args[0]
                         if _ast_name_matches(arg0, ("ITIMER_REAL", "signal.ITIMER_REAL")):
@@ -333,7 +327,6 @@ def check_signal_escape_patterns(code: str):
                 self.generic_visit(node)
                 return
 
-            # Check for bare except or catching TimeoutError/BaseException inside a loop
             if node.type is None:
                 exception_catching.append({
                     "type": "bare_except_in_loop",
@@ -348,7 +341,6 @@ def check_signal_escape_patterns(code: str):
                         "description": f"Catches {node.type.id} in loop - may suppress timeout and continue",
                     })
             elif isinstance(node.type, ast.Tuple):
-                # except (TimeoutError, ValueError):
                 for elt in node.type.elts:
                     if isinstance(elt, ast.Name):
                         if elt.id in ("TimeoutError", "BaseException", "Exception"):
@@ -488,9 +480,8 @@ def validate_single_function_source(
 pass
 
 
-# Modules generated code may import; excludes filesystem, network and process modules (os, subprocess, socket, ctypes);
-# string (Formatter.get_field reaches real builtins, str.format is checked in _reject_dunder_access); dataclasses
-# (sys.modules lookup fails for synthetic globals).
+# Excludes os/subprocess/socket/ctypes; string's Formatter.get_field reaches builtins; str.format
+# checked in _reject_dunder_access; dataclasses sys.modules lookup fails for synthetic globals.
 _SAFE_IMPORT_MODULES = frozenset({
     "abc", "array", "bisect", "cmath", "collections", "collections.abc", "copy",
     "decimal", "enum", "fractions", "functools", "heapq", "itertools", "math",
@@ -524,9 +515,7 @@ _SELF_MATCHING_TYPES = frozenset({
     "set", "str", "tuple",
 })
 
-# Interpreter object-graph walks invisible to the private-attribute and import rules: gi_frame.f_back.f_back.f_builtins
-# reaches the real builtins of the trusted caller; indexing __import__ out restores everything; frames, generators,
-# coroutines and tracebacks all expose them.
+# Interpreter walks reach real builtins unseen by checks; indexing __import__ restores them.
 _DENIED_ATTR_NAMES = frozenset({
     "ag_await", "ag_code", "ag_frame",
     "cr_await", "cr_code", "cr_frame", "cr_origin",
@@ -534,14 +523,14 @@ _DENIED_ATTR_NAMES = frozenset({
     "f_locals", "f_trace",
     "gi_code", "gi_frame", "gi_running", "gi_yieldfrom",
     "tb_frame", "tb_lasti", "tb_lineno", "tb_next",
+    # ABCMeta.register adds a virtual subclass to a host ABC (collections.abc.Sequence, numbers.Number) for the whole process.
+    "register",
 })
 # 3.14 ForwardRef.evaluate runs its string with the real builtins; denied only where it exists.
 if sys.version_info >= (3, 14):
     _DENIED_ATTR_NAMES = _DENIED_ATTR_NAMES | {"evaluate"}
 
-# Dunders generated helper classes may define; a def name is invisible to the Name and Attribute walk, so without this
-# list generated code could define __setattr__ or __getattr__ and hook copy helpers' attribute machinery; __init__ and
-# comparison/arithmetic dunders stay.
+# Def names escape the Name/Attribute walk; __setattr__/__getattr__ would hook copy helpers.
 _ALLOWED_DUNDER_DEFS = frozenset({
     "__abs__", "__add__", "__bool__", "__call__", "__contains__", "__enter__",
     "__eq__", "__exit__", "__float__", "__floordiv__", "__ge__", "__getitem__",
@@ -584,6 +573,11 @@ class _SafeModule:
                     f"Access to module '{dotted}' is not allowed in generated code."
                 )
             return _SafeModule(value, dotted)
+        # Registries are host state (`copy.dispatch_table[cls] = f` rewires every copy.copy): read-only view.
+        if type(value) is dict:
+            return types.MappingProxyType(value)
+        if type(value) in (list, set, bytearray):
+            return {list: tuple, set: frozenset, bytearray: bytes}[type(value)](value)
         return value
 
     def __repr__(self):
@@ -626,8 +620,7 @@ def _allowlist_builtins():
         "iter", "len", "list", "map", "max", "min", "next", "oct", "ord", "pow",
         "print", "range", "repr", "reversed", "round", "set", "slice", "sorted",
         "str", "sum", "tuple", "type", "zip",
-        # Class machinery for generated helper classes; hasattr only answers yes or no, and object/super expose nothing
-        # new, since going further needs a dunder the AST check rejects.
+        # hasattr is yes/no only; object/super expose nothing new without a rejected dunder.
         "bytearray", "classmethod", "hasattr", "object", "property",
         "staticmethod", "super",
         # Generated code routinely uses try/except.
@@ -638,14 +631,86 @@ def _allowlist_builtins():
         "ZeroDivisionError",
     )
     exposed = {name: getattr(_py_builtins, name) for name in names}
-    # Comparison and arithmetic dunders return NotImplemented for operands they do not handle, so the singleton must be
-    # reachable; it is a value, not a capability.
+    # Comparison/arithmetic dunders return NotImplemented: a reachable value, not a capability.
     exposed["NotImplemented"] = _py_builtins.NotImplemented
     # Required for `class` statements.
     exposed["__build_class__"] = _py_builtins.__build_class__
     exposed["__name__"] = "__user_code__"
     exposed["__import__"] = _safe_import
+    exposed[_ATTR_TARGET_GUARD] = _attr_target_guard
     return exposed
+pass
+
+
+# Allowlisted modules expose real classes; type(x) reaches any host class, so `Counter.most_common =
+# f` would rewrite the host class for later evaluations and reward code; _guard_attribute_targets
+# refuses stores on classes generated code did not define (instances stay assignable).
+_ATTR_TARGET_GUARD = "__unsloth_attr_target__"
+
+
+def _is_host_class(cls):
+    # Host classes: published under their qualname; generated classes stay assignable.
+    if getattr(cls, "__module__", None) == "__user_code__":
+        return False
+    target = sys.modules.get(getattr(cls, "__module__", None) or "")
+    try:
+        for part in cls.__qualname__.split("."):
+            target = getattr(target, part)
+    except AttributeError:
+        return False
+    return target is cls
+pass
+
+
+def _attr_target_guard(obj):
+    if isinstance(obj, type) and _is_host_class(obj):
+        raise AttributeError(
+            f"Assigning attributes on '{getattr(obj, '__qualname__', obj)}' is not allowed in generated code."
+        )
+    return obj
+pass
+
+
+class _GuardAttributeTargets(ast.NodeTransformer):
+    # `X.a = v` becomes `guard(X).a = v`; X is evaluated once, in order, in every target form.
+    def visit_Attribute(self, node):
+        self.generic_visit(node)
+        if isinstance(node.ctx, (ast.Store, ast.Del)):
+            node.value = ast.copy_location(
+                ast.Call(
+                    func = ast.Name(id = _ATTR_TARGET_GUARD, ctx = ast.Load()),
+                    args = [node.value],
+                    keywords = [],
+                ),
+                node.value,
+            )
+        return node
+pass
+
+
+def _bound_identifiers(tree):
+    # Every identifier a strategy can bind besides plain Names (which _reject_dunder_access already checks).
+    for node in ast.walk(tree):
+        if isinstance(node, ast.arg):
+            yield node.arg
+        elif isinstance(node, ast.alias):
+            yield node.asname or node.name.split(".")[0]
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            yield from node.names
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler)):
+            yield getattr(node, "name", None)
+        else:
+            for field in ("name", "rest"):  # MatchAs / MatchStar / MatchMapping (3.10+)
+                if type(node).__name__.startswith("Match"):
+                    yield getattr(node, field, None)
+pass
+
+
+def _guard_attribute_targets(tree):
+    # The guard is found by name lookup, so the strategy must not be able to bind that name anywhere.
+    if _ATTR_TARGET_GUARD in set(_bound_identifiers(tree)):
+        raise RuntimeError(f"Name '{_ATTR_TARGET_GUARD}' is not allowed in generated code.")
+    return ast.fix_missing_locations(_GuardAttributeTargets().visit(tree))
 pass
 
 
@@ -826,8 +891,7 @@ def _reject_dunder_access(tree):
             raise RuntimeError(
                 f"Name '{node.id}' is not allowed in generated code."
             )
-        # case object(__class__=x) is a getattr with no Attribute node; kwd_attrs is the only identifier field that
-        # reads an attribute, and the Name rule refuses it.
+        # kwd_attrs reads an attribute with no Attribute node; the Name rule refuses it.
         if _MATCH_CLASS_NODES and isinstance(node, _MATCH_CLASS_NODES):
             if node.patterns and bindings is None:
                 bindings = _bound_names(tree)
@@ -875,6 +939,7 @@ def load_single_function(
         exposed_builtins = _allowlist_builtins()
         # Only meaningful alongside the restricted builtins above.
         _reject_dunder_access(tree)
+        tree = _guard_attribute_targets(tree)
     else:
         raise ValueError("builtins_policy must be 'full' or 'allowlist'")
 
@@ -908,8 +973,9 @@ def create_locked_down_function(function, *, builtins_policy: str = "allowlist")
     _SAFE_IMPORT_MODULES, or walk dunder attributes. Pass "full" for the old
     permissive behaviour.
 
-    Defence in depth, not a real sandbox. It does not bound CPU, memory or
-    recursion. Run genuinely untrusted code in a container.
+    Defence in depth, not a real sandbox. It does not bound CPU or recursion, and
+    memory only when run in a child with memory_limit_mb / UNSLOTH_RL_REWARD_MAX_MEMORY_MB
+    set (see execute_with_time_limit). Run genuinely untrusted code in a container.
     """
     f = load_single_function(function, builtins_policy = builtins_policy)
     # An empty dict is not enough: CPython injects the real builtins module into any globals without a __builtins__ key, undoing the policy.
@@ -1014,7 +1080,6 @@ def time_limit(seconds: float, *, strict: bool = True, leeway: float = 0.05):
             raise _TimeLimitExceeded()
         fired = True
         fired_at = time.monotonic()
-        # include the intended arming deadline for debugging
         raise TimeoutError(f"Timed out after {deadline:g}s")
 
     setattr(_handler, "__time_limit_handler__", True)
@@ -1042,7 +1107,6 @@ def time_limit(seconds: float, *, strict: bool = True, leeway: float = 0.05):
             finally:
                 _retry_eintr(signal.signal, signal.SIGALRM, old_handler)
 
-            # Restore prior timer with corrected remaining time.
             if prev_remaining != 0.0 or prev_interval != 0.0:
                 elapsed = max(time.monotonic() - start, 0.0)
                 remaining = max(prev_remaining - elapsed, 0.0)
@@ -1068,38 +1132,112 @@ import traceback
 class RemoteTracebackError(RuntimeError):
     pass
 
-def _run_in_subprocess(func, seconds, args, kwargs, *, start_method="spawn", kill_grace=1.0):
+_MEMORY_LIMIT_ENV = "UNSLOTH_RL_REWARD_MAX_MEMORY_MB"
+_memory_limit_warned = False
+
+def _resolve_memory_limit(memory_limit_mb = None):
+    """Bytes a reward child may allocate, from the argument or UNSLOTH_RL_REWARD_MAX_MEMORY_MB; None = unbounded."""
+    if memory_limit_mb is None:
+        value = os.environ.get(_MEMORY_LIMIT_ENV, "").strip()
+        if not value:
+            return None
+        try:
+            memory_limit_mb = float(value)
+        except ValueError:
+            raise ValueError(f"Unsloth: {_MEMORY_LIMIT_ENV} must be a number of MiB, got {value!r}")
+    if not math.isfinite(memory_limit_mb):
+        raise ValueError(f"Unsloth: the reward memory limit must be a finite number of MiB, got {memory_limit_mb!r}")
+    if memory_limit_mb <= 0:
+        return None
+    if not sys.platform.startswith("linux"):
+        global _memory_limit_warned
+        if not _memory_limit_warned:
+            _memory_limit_warned = True
+            warnings.warn("Unsloth: the RL reward memory limit is Linux only and is ignored on " + sys.platform, stacklevel = 3)
+    return int(memory_limit_mb * 1024 * 1024)
+pass
+
+def _data_segment_bytes():
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmData:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+pass
+
+def _apply_memory_limit(limit_bytes):
+    """
+    Caps new private memory in this (child) process at limit_bytes on top of what it already maps.
+
+    RLIMIT_DATA, not RLIMIT_AS: a child forked from a CUDA trainer inherits a huge virtual address space,
+    so an address space cap fails at once. Since Linux 4.7 RLIMIT_DATA also counts anonymous mmaps, which
+    is where large Python and numpy allocations go, and a refused allocation raises MemoryError.
+    The budget is relative because a forked child already holds the trainer's heap. Linux only.
+    """
+    if not limit_bytes or not sys.platform.startswith("linux"):
+        return False
+    try:
+        import resource
+        cap = _data_segment_bytes() + limit_bytes
+        _, hard = resource.getrlimit(resource.RLIMIT_DATA)
+        if hard != resource.RLIM_INFINITY:
+            cap = min(cap, hard)
+        # The hard limit too, so the reward cannot raise it back.
+        resource.setrlimit(resource.RLIMIT_DATA, (cap, cap))
+        return True
+    except (ImportError, OSError, ValueError):
+        return False
+pass
+
+# Module level, not nested: spawn and forkserver pickle the process target.
+def _subprocess_child(entry_conn, f, a, kw, memory_limit = None):
+    try:
+        _apply_memory_limit(memory_limit)
+        res = f(*a, **(kw or {}))
+        entry_conn.send(("ok", res))
+    except BaseException as e:
+        entry_conn.send(("err", (e.__class__.__name__, str(e), traceback.format_exc())))
+    finally:
+        try:
+            entry_conn.close()
+        except Exception:
+            pass
+pass
+
+def _run_in_subprocess(func, seconds, args, kwargs, *, start_method="spawn", kill_grace=1.0, memory_limit=None):
     ctx = mp.get_context(start_method)
     parent_conn, child_conn = ctx.Pipe(duplex=False)
 
-    def _child(entry_conn, f, a, kw):
-        try:
-            res = f(*a, **(kw or {}))
-            entry_conn.send(("ok", res))
-        except BaseException as e:
-            entry_conn.send(("err", (e.__class__.__name__, str(e), traceback.format_exc())))
-        finally:
-            try:
-                entry_conn.close()
-            except Exception:
-                pass
-
-    proc = ctx.Process(target=_child, args=(child_conn, func, args, kwargs))
+    generated = any(_is_generated_code(v) for v in (*args, *(kwargs or {}).values()))
+    proc = ctx.Process(target=_subprocess_child, args=(child_conn, func, args, kwargs, memory_limit))
     proc.daemon = False
     proc.start()
     child_conn.close()
 
     try:
         if parent_conn.poll(seconds):
-            kind, payload = parent_conn.recv()
-            proc.join()
+            try:
+                data = parent_conn.recv_bytes()
+            except EOFError:
+                # The child died without replying (killed, or out of memory while replying).
+                proc.join(kill_grace)
+                raise RemoteTracebackError(f"Child process exited with code {proc.exitcode} before replying")
+            # Alive after replying means stuck past the deadline (e.g. an exit finalizer): kill it.
+            proc.join(kill_grace)
+            if proc.is_alive():
+                proc.kill()
+                proc.join()
+            # Generated replies use the restricted unpickler: a generated __reduce__ would run here past the deadline.
+            kind, payload = (_result_loads if generated else pickle.loads)(data)
             if kind == "ok":
                 return payload
             else:
                 name, msg, tb = payload
                 raise RemoteTracebackError(f"{name}: {msg}\nRemote traceback:\n{tb}")
         else:
-            # Timeout: terminate, then kill if stubborn
             proc.terminate()
             proc.join(kill_grace)
             if proc.is_alive():
@@ -1150,12 +1288,20 @@ pass
 
 # A fresh interpreter, not a fork: forking a process that holds a model is slow and pins its pages.
 _CATCH_ALL_HELPER = """
-import importlib.util, sys
+import sys
+# `-c` puts the working directory first on sys.path (Python < 3.11 has no -P); the helper needs only the stdlib, numpy
+# and this file, so drop it before any import: a pickle.py in a shared cwd such as /tmp must not run here.
+if not getattr(sys.flags, "safe_path", False) and sys.path and sys.path[0] in ("", "."):
+    del sys.path[0]
+import importlib.util
 from multiprocessing.connection import Connection
 spec = importlib.util.spec_from_file_location("_unsloth_rl_sandbox", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
-module._catch_all_helper_main(Connection(int(sys.argv[2]), writable = False), Connection(int(sys.argv[3]), readable = False))
+module._catch_all_helper_main(
+    Connection(int(sys.argv[2]), writable = False), Connection(int(sys.argv[3]), readable = False),
+    memory_limit = int(sys.argv[4]) if len(sys.argv) > 4 else 0,
+)
 """
 
 _catch_all_ids = itertools.count()
@@ -1169,8 +1315,11 @@ def _runs_in_helper(value):
     )
 pass
 
-# (process, request conn, reply conn, owner pid); replaced only after a timeout kills it.
+# (process, request conn, reply conn, owner pid, memory limit); replaced only after a timeout kills it.
 _catch_all_helper = None
+_KEEP_LIMIT = object()
+# Last limit a caller asked for, so a restart after the helper dies keeps it.
+_catch_all_limit = _KEEP_LIMIT
 
 # The helper can write any bytes to the reply pipe: rebuild only plain data (pickle's "Restricting Globals").
 _INERT_GLOBALS = _NARROW_EXCEPTIONS | {"complex", "set", "frozenset", "bytearray", "range", "slice"}
@@ -1197,7 +1346,8 @@ def _send_inert(conn, reply):
     conn.send_bytes(data)
 pass
 
-def _catch_all_helper_main(requests_conn, replies_conn):
+def _catch_all_helper_main(requests_conn, replies_conn, memory_limit = 0):
+    _apply_memory_limit(memory_limit)  # after the imports, so they do not count against the budget
     _send_inert(replies_conn, None)  # ready: imports done, so the first call is not charged for them
     compiled = collections.OrderedDict()
     while True:
@@ -1224,17 +1374,24 @@ def _stop_catch_all_helper():
     helper, _catch_all_helper = _catch_all_helper, None
     if helper is None or helper[3] != os.getpid():
         return
-    process, requests_conn, replies_conn, _ = helper
+    process, requests_conn, replies_conn = helper[:3]
     process.kill()
     process.wait()
     requests_conn.close()
     replies_conn.close()
 pass
 
-def _ensure_catch_all_helper():
-    global _catch_all_helper
+def _ensure_catch_all_helper(memory_limit = _KEEP_LIMIT):
+    global _catch_all_helper, _catch_all_limit
     helper = _catch_all_helper
-    if helper is not None and helper[3] == os.getpid() and helper[0].poll() is None:
+    if memory_limit is _KEEP_LIMIT:
+        # A restart keeps the last requested limit; a first start reads the environment.
+        memory_limit = _catch_all_limit if _catch_all_limit is not _KEEP_LIMIT else _resolve_memory_limit()
+    _catch_all_limit = memory_limit
+    if (
+        helper is not None and helper[3] == os.getpid() and helper[0].poll() is None
+        and helper[4] == memory_limit
+    ):
         return True
     _stop_catch_all_helper()
     from multiprocessing.connection import Connection
@@ -1242,7 +1399,10 @@ def _ensure_catch_all_helper():
     reply_r, reply_w = os.pipe()
     try:
         process = subprocess.Popen(
-            [sys.executable, "-c", _CATCH_ALL_HELPER, os.path.abspath(__file__), str(request_r), str(reply_w)],
+            [
+                sys.executable, "-c", _CATCH_ALL_HELPER, os.path.abspath(__file__), str(request_r), str(reply_w),
+                str(memory_limit or 0),
+            ],
             pass_fds = (request_r, reply_w), stdin = subprocess.DEVNULL,
         )
     except (OSError, ValueError):  # ValueError: pass_fds on Windows
@@ -1251,7 +1411,10 @@ def _ensure_catch_all_helper():
         return False
     os.close(request_r)
     os.close(reply_w)
-    _catch_all_helper = (process, Connection(request_w, readable = False), Connection(reply_r, writable = False), os.getpid())
+    _catch_all_helper = (
+        process, Connection(request_w, readable = False), Connection(reply_r, writable = False), os.getpid(),
+        memory_limit,
+    )
     try:
         if _catch_all_helper[2].poll(60):
             _inert_loads(_catch_all_helper[2].recv_bytes())
@@ -1269,7 +1432,7 @@ def _call_in_catch_all_helper(fn, deadline, seconds, args, kwargs):
     try:
         if not _ensure_catch_all_helper():
             raise RuntimeError("Unsloth: could not restart the strategy helper process")
-        _, requests_conn, replies_conn, _ = _catch_all_helper
+        requests_conn, replies_conn = _catch_all_helper[1:3]
         requests_conn.send((fn._unsloth_catch_all, args, kwargs))
         if not replies_conn.poll(max(deadline - time.monotonic(), 0.0)):
             raise TimeoutError(f"Timed out after {seconds:g}s")
@@ -1281,6 +1444,33 @@ def _call_in_catch_all_helper(fn, deadline, seconds, args, kwargs):
     if not ok:
         raise value
     return value
+pass
+
+def _is_generated_code(value):
+    return isinstance(value, types.FunctionType) and value.__code__.co_filename == "<user_code>"
+pass
+
+_RESULT_GLOBALS = frozenset(
+    [("builtins", name) for name in _INERT_GLOBALS | {"bool", "bytes", "dict", "float", "int", "list", "str", "tuple"}]
+    + [(module, name) for module in ("numpy.core.multiarray", "numpy._core.multiarray") for name in ("_reconstruct", "scalar")]
+    # Protocol 5 (Python 3.14 default) rebuilds contiguous arrays with _frombuffer.
+    + [(module, "_frombuffer") for module in ("numpy.core.numeric", "numpy._core.numeric")]
+    + [("numpy", "ndarray"), ("numpy", "dtype")]
+    + [("collections", name) for name in ("Counter", "OrderedDict", "defaultdict", "deque")]
+)
+
+class _ResultUnpickler(pickle.Unpickler):
+    def find_class(self, module, name):
+        if (module, name) in _RESULT_GLOBALS:
+            return super().find_class(module, name)
+        raise pickle.UnpicklingError(
+            f"Unsloth: a function given generated code may only return plain data, numpy arrays and "
+            f"builtin exceptions from the process backend, not {module}.{name}"
+        )
+pass
+
+def _result_loads(data):
+    return _ResultUnpickler(io.BytesIO(data)).load()
 pass
 
 def _stop_generated_code_at_deadline(value, deadline, seconds):
@@ -1310,6 +1500,7 @@ def execute_with_time_limit(
     backend: str = "signal",
     start_method: str = "fork",
     kill_grace: float = 1.0,
+    memory_limit_mb: float = None,
 ) -> Callable[[Callable[..., T]], Callable[..., T]]:
     """
     Decorator that enforces a time limit.
@@ -1328,6 +1519,14 @@ def execute_with_time_limit(
       - "fork": copies parent process memory (fast, works in notebooks/Colab).
       - "spawn": starts fresh Python interpreter (slower, safer for CUDA).
       - "forkserver": reuses a server process for forking (balance of both).
+
+    memory_limit_mb (default: the UNSLOTH_RL_REWARD_MAX_MEMORY_MB env var, else unbounded):
+      Linux only. Caps how much new memory the function may allocate when it runs in a
+      child process (the process backend, and the strategy helper used for generated code
+      that can catch every exception). Going over raises MemoryError in the child, which
+      comes back as RemoteTracebackError (process backend) or MemoryError (helper), and the
+      trainer process is untouched. Code run in-process by the signal backend is not capped:
+      a limit there would apply to the trainer itself.
     """
     if seconds <= 0:
         raise ValueError("seconds must be > 0")
@@ -1337,7 +1536,6 @@ def execute_with_time_limit(
         )
 
     def decorator(func: Callable[..., T]) -> Callable[..., T]:
-        # Determine effective backend based on function safety
         effective_backend = backend
         if backend in ("signal", "auto"):
             try:
@@ -1355,7 +1553,8 @@ def execute_with_time_limit(
         def wrapper(*args, **kwargs) -> T:
             if effective_backend == "signal":
                 if any(_runs_in_helper(v) for v in (*args, *kwargs.values())):
-                    _ensure_catch_all_helper()  # started before the clock, not on the strategy's time
+                    # Started before the clock, not on the strategy's time.
+                    _ensure_catch_all_helper(_resolve_memory_limit(memory_limit_mb))
                 deadline = time.monotonic() + seconds
                 args = tuple(_stop_generated_code_at_deadline(a, deadline, seconds) for a in args)
                 kwargs = {k: _stop_generated_code_at_deadline(v, deadline, seconds) for k, v in kwargs.items()}
@@ -1363,7 +1562,8 @@ def execute_with_time_limit(
                     return func(*args, **kwargs)
             elif effective_backend == "process":
                 return _run_in_subprocess(func, seconds, args, kwargs,
-                                          start_method=start_method, kill_grace=kill_grace)
+                                          start_method=start_method, kill_grace=kill_grace,
+                                          memory_limit=_resolve_memory_limit(memory_limit_mb))
             else:
                 raise ValueError("backend must be 'signal', 'process', or 'auto'")
         return wrapper
@@ -1472,16 +1672,13 @@ def _get_openenv_pythonpath(working_directory: str) -> str:
         # Old structure: everything in src
         return src_path
     else:
-        # Fallback: try both paths
         return f"{working_directory}{os.pathsep}{src_path}"
 
 
-# Maps endpoint (host, port) to the Popen we spawned there; /health only shows something listens, not that it is ours;
-# two children can hold one port on different addresses.
+# Endpoint -> our Popen; /health can't prove a child is ours (same port, other address).
 _OPENENV_CHILDREN = {}
 
-# Held on every registry access: poll() calls waitpid, releasing the GIL, so iteration can be resized and get-poll-pop
-# is check-then-mutate (python/cpython#87664); WNOHANG does not block, so holding it across poll() is cheap.
+# Held on every access: poll() releases the GIL, so get-poll-pop races (python/cpython#87664).
 _OPENENV_CHILDREN_LOCK = threading.Lock()
 
 # Endpoints claimed but not yet spawned onto; the lock makes each operation atomic, not check-then-spawn-then-register;
@@ -1726,7 +1923,6 @@ def launch_openenv(
     healthy and yours: a second uvicorn is spawned and the passed client dropped.
     /health cannot distinguish it from a process that took the port.
     """
-    # Check if OpenEnv is working first
     assert type(environment) is dict
     assert type(port) is int and port >= 0 and port <= (65535-1)
     assert type(working_directory) is str
@@ -1740,8 +1936,7 @@ def launch_openenv(
         environment = dict(environment)  # Don't mutate original
         environment["PYTHONPATH"] = correct_pythonpath
 
-    # Client shares the server's address family, never localhost: asyncio create_server sets IPV6_V6ONLY, so a :: server
-    # answers on ::1 and not 127.0.0.1 even on dual stack hosts.
+    # Client shares server family, not localhost; a :: server (IPV6_V6ONLY) ignores 127.0.0.1.
     client_host = {"0.0.0.0" : "127.0.0.1", "::" : "::1"}.get(host, host)
     localhost = _openenv_url(client_host, port)
     _reap_exited_openenv_children()
@@ -1761,14 +1956,12 @@ def launch_openenv(
                     except: pass
                     process = None
                 else:
-                    # It should work, so simply return the old one!
                     return process
             except:
                 process = None
         return process
     openenv_process = check_openenv_works(openenv_process)
 
-    # Otherwise, find the next port which can be used
     trials = 0
     while openenv_process is None:
         # Port ID must be less than uint16_MAX

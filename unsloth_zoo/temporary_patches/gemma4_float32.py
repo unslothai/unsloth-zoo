@@ -54,7 +54,9 @@ from .common import (
     publish_to_modeling_module,
 )
 from .utils import (
+    checkpointed_forward_body,
     compile_with_eager_fallback,
+    keep_layer_checkpointing,
     other_family_load,
     patch_forced_float32,
     raise_error,
@@ -82,8 +84,7 @@ def _unsloth_gemma4_ple_cast_input(module, x):
     dtype = getattr(weight, "dtype", None)
     if dtype is None or not getattr(dtype, "is_floating_point", False):
         return x
-    # Skip sub-2-byte floats such as float8 (casting the fp32 carrier to fp8 destroys it; fp8 matmuls scale internally);
-    # getattr keeps older torch dtypes without itemsize a no-op.
+    # Skip sub-2-byte floats (fp8 casts destroy the fp32 carrier); missing itemsize is a no-op.
     if getattr(dtype, "itemsize", 2) < 2:
         return x
     return x if x.dtype == dtype else x.to(dtype)
@@ -296,6 +297,17 @@ def _gemma4_skip_or_undo(class_suffix):
 # Per-thread projection dtype without autocast (float32 on full finetuning), set and restored around the text model and
 # each text / vision layer; the RMSNorms inside read it, norms outside (embedders, audio) keep the fp16 output.
 _GEMMA4_BOUNDARY = threading.local()
+_GEMMA4_RESIDUAL_OUT = "_unsloth_gemma4_residual_out"
+_GEMMA4_RESIDUAL_NORMS = ("post_attention_layernorm", "post_feedforward_layernorm", "post_per_layer_input_norm")
+
+
+def _gemma4_mark_residual_norms(layer):
+    if os.environ.get("UNSLOTH_GEMMA4_FP32_POST_NORM", "1") == "0": return
+    for name in _GEMMA4_RESIDUAL_NORMS:
+        norm = getattr(layer, name, None)
+        if isinstance(norm, torch.nn.Module):
+            norm.__dict__[_GEMMA4_RESIDUAL_OUT] = True
+pass
 
 
 def patch_Gemma4TextScaledWordEmbedding():
@@ -374,14 +386,20 @@ def patch_Gemma4RMSNorm():
         # with_scale. `self` is read in eager, so it never reaches the kernel's guards.
         hidden_states_2d, shape = flatten_for_elementwise_norm(hidden_states)
         # Full finetuning keeps float32, else the final norm hands fp16 to a float32 lm_head ("Half != float").
-        to_float32 = getattr(_GEMMA4_BOUNDARY, "dtype", None) == torch.float32 and \
-            not torch.is_autocast_enabled(hidden_states.device.type)
+        # Residual post-norms return float32: their output gradient is the residual gradient, which overflows fp16.
+        boundary = getattr(_GEMMA4_BOUNDARY, "dtype", None)
+        to_float32 = (boundary == torch.float32 or self.__dict__.get(_GEMMA4_RESIDUAL_OUT, False)) \
+            and not torch.is_autocast_enabled(hidden_states.device.type)
+        # transformers >= 5.25 stores it as `variance_epsilon`; earlier releases as `eps`.
+        eps = self.__dict__.get("variance_epsilon", None)
+        if eps is None:
+            eps = self.eps
         if self.with_scale:
             kernel = _gemma4_rms_norm_scaled_float32 if to_float32 else _gemma4_rms_norm_scaled
-            normed = kernel(hidden_states_2d, unwrap_norm_weight(self.weight), self.eps)
+            normed = kernel(hidden_states_2d, unwrap_norm_weight(self.weight), eps)
         else:
             kernel = _gemma4_rms_norm_unscaled_float32 if to_float32 else _gemma4_rms_norm_unscaled
-            normed = kernel(hidden_states_2d, self.eps)
+            normed = kernel(hidden_states_2d, eps)
         return normed.reshape(shape)
     pass
     # No `fullgraph`: the kernels are the compiled units; compiling this wrapper too
@@ -397,6 +415,7 @@ def patch_Gemma4RMSNorm():
             _gemma4_rms_norm_scaled_float32 = _gemma4_rms_norm_scaled_float32,
             _gemma4_rms_norm_unscaled_float32 = _gemma4_rms_norm_unscaled_float32,
             _GEMMA4_BOUNDARY = _GEMMA4_BOUNDARY,
+            _GEMMA4_RESIDUAL_OUT = _GEMMA4_RESIDUAL_OUT,
         )
         patch_forced_float32(getattr(module, prefix + "RMSNorm"), "forward", forward, match_level = "relaxed")
 pass
@@ -430,17 +449,40 @@ pass
 TEMPORARY_PATCHES.append(patch_Gemma4ClippableLinear)
 
 
+def _gemma4_native_bf16(device = None):
+    """bfloat16 in hardware (sm80+, ROCm) on `device` (default: current). torch.cuda.is_bf16_supported() also counts
+    T4's emulation. None when the capability query fails: unknown, so callers must not read it as "no bfloat16"."""
+    try:
+        if not torch.cuda.is_available():
+            return False
+        if torch.version.hip:
+            return True
+        return torch.cuda.get_device_capability(device)[0] >= 8
+    except Exception:
+        return None
+
+
 def _patch_gemma4_text_attention(module, prefix):
     apply_rotary_pos_emb = module.apply_rotary_pos_emb
     ALL_ATTENTION_FUNCTIONS = module.ALL_ATTENTION_FUNCTIONS
-    scaled_dot_product_attention = torch.nn.functional.scaled_dot_product_attention
-    scaled_dot_product_attention = torch.compiler.disable(scaled_dot_product_attention, recursive = True)
     from .gemma4_banded_attention import _packed_document_sdpa
     from .sdpa_gqa import make_gqa_sdpa
-    gqa_sdpa = make_gqa_sdpa(scaled_dot_product_attention)
+    gqa_sdpa = make_gqa_sdpa()
     # Eager: the mask check syncs to host.
     packed_document_sdpa = torch.compiler.disable(_packed_document_sdpa, recursive = True)
     packed_documents = os.environ.get("UNSLOTH_GEMMA4_PACKED_DOCUMENTS", "1") != "0"
+    # float16 SDPA operands (kernels accumulate in float32): T4 578 -> 744 tok/s. Off: UNSLOTH_GEMMA4_FP16_SDPA=0.
+    # Non-bf16 GPUs only: bf16 cards keep float32 to stay off cuDNN (B200 cuDNN 9.24: NaN dq at hd256 + mask).
+    # Per card, read from the operands' device at call time: a mixed host (sm80+ current card, Gemma 4 on a T4) must not
+    # take the current card's answer. Decided once here, so the forward only indexes a tuple.
+    fp16_sdpa_env = os.environ.get("UNSLOTH_GEMMA4_FP16_SDPA", "1") != "0"
+    try:
+        n_cards = torch.cuda.device_count() if fp16_sdpa_env and torch.cuda.is_available() else 0
+    except Exception:
+        n_cards = 0
+    # A card whose capability query failed keeps float32 (`is False`, not `not`): float16 on sm80+ lands on cuDNN.
+    fp16_sdpa_cards = tuple(_gemma4_native_bf16(index) is False for index in range(n_cards))
+    fp16_sdpa = any(fp16_sdpa_cards)
 
     def forward(
         self,
@@ -537,9 +579,8 @@ def _patch_gemma4_text_attention(module, prefix):
             )
             attn_output = torch.matmul(attn_weights, v_r).transpose(1, 2)
         elif attention_interface is not None:
-            # Registered backend (flex/flash) owns mask semantics: pass the mask as upstream prepared it (2-D padding
-            # for FA, BlockMask for flex); flash kernels need fp16 inputs and accumulate in fp32 so stability holds;
-            # flex handles fp32.
+            # Registered backend owns mask semantics: pass the upstream mask (2-D padding for FA,
+            # BlockMask for flex); flash needs fp16 (fp32 accumulate), flex handles fp32.
             q, k, v = query_states, key_states, value_states
             if attn_impl != "flex_attention":
                 q, k, v = q.to(torch.float16), k.to(torch.float16), v.to(torch.float16)
@@ -556,8 +597,20 @@ def _patch_gemma4_text_attention(module, prefix):
             )  # returns (b, q, h, d), already transposed
         else:
             attn_mask = attention_mask
+            sdpa_dtype = torch.float16 if (
+                fp16_sdpa and query_states.is_cuda and query_states.dtype == torch.float32
+                and fp16_sdpa_cards[query_states.device.index]
+                and not (self.training and self.attention_dropout)
+            ) else torch.float32
             if isinstance(attn_mask, torch.Tensor) and attn_mask.dtype != torch.bool:
                 attn_mask = attn_mask.to(torch.float32)
+                if sdpa_dtype is torch.float16:
+                    # No clamp: masked entries must become -inf, else fully masked rows attend instead of returning 0.
+                    attn_mask = attn_mask.to(torch.float16)
+            if sdpa_dtype is torch.float16:
+                query_states = query_states.to(torch.float16)
+                key_states = key_states.to(torch.float16)
+                value_states = value_states.to(torch.float16)
             is_causal = attn_mask is None and query_states.shape[2] > 1 and getattr(self, "is_causal", True)
             attn_output = None
             if (
@@ -600,8 +653,7 @@ def _patch_gemma4_text_attention(module, prefix):
         attn_output = self.o_proj(attn_output)
         return attn_output, attn_weights
     pass
-    # force=True: gemma4.py's shared-KV carrier already wraps forward as (self, *args, **kwargs), so a signature check
-    # would reject this; the carrier's q/k fp32 vs v fp16 SDPA mismatch is handled inline above.
+    # force=True since gemma4's carrier wrapper (*args, **kwargs) fails a signature check.
     patch_forced_float32(getattr(module, prefix + "TextAttention"), "forward", forward, force = True, match_level = "relaxed")
 pass
 
@@ -643,17 +695,24 @@ def patch_Gemma4TextDecoderLayerBoundary():
             for suffix, _ in scopes:
                 cls = getattr(modeling, prefix + suffix, None)
                 if cls is not None and getattr(cls.forward, "_unsloth_gemma4_boundary", False):
-                    cls.forward = cls.forward.__wrapped__
+                    cls.forward = getattr(cls.forward, "_unsloth_gemma4_stock", None) or cls.forward.__wrapped__
         return
     for suffix, boundary_of in scopes:
         for module, prefix in _gemma4_text_variants():
             cls = getattr(module, prefix + suffix, None)
             if cls is None: continue
-            original = cls.forward
-            if getattr(original, "_unsloth_gemma4_boundary", False):
+            stock = cls.forward
+            if getattr(stock, "_unsloth_gemma4_boundary", False):
                 continue
+            # Wrap the body under transformers >= 5.23's checkpoint wrapper, then wrap the class again: wrapping the
+            # wrapper turned checkpointing off (E2B LoRA kept every activation, 27 GB instead of 10 GB).
+            original = checkpointed_forward_body(stock)
 
-            def forward(self, *args, _unsloth_original = original, _unsloth_boundary_of = boundary_of, **kwargs):
+            def forward(self, *args, _unsloth_original = original, _unsloth_boundary_of = boundary_of,
+                        _unsloth_text_layer = suffix == "TextDecoderLayer", **kwargs):
+                if _unsloth_text_layer and "_unsloth_gemma4_marked" not in self.__dict__:
+                    _gemma4_mark_residual_norms(self)
+                    self.__dict__["_unsloth_gemma4_marked"] = True
                 previous = getattr(_GEMMA4_BOUNDARY, "dtype", None)
                 autocast = torch.is_autocast_enabled("cuda") or torch.is_autocast_enabled("cpu")
                 _GEMMA4_BOUNDARY.dtype = None if autocast else _unsloth_boundary_of(self)
@@ -663,8 +722,10 @@ def patch_Gemma4TextDecoderLayerBoundary():
                     _GEMMA4_BOUNDARY.dtype = previous
             pass
             forward._unsloth_gemma4_boundary = True
+            forward._unsloth_gemma4_stock = stock
             forward.__wrapped__ = original
             cls.forward = forward
+            keep_layer_checkpointing(cls, "forward", stock)
 pass
 TEMPORARY_PATCHES.append(patch_Gemma4TextDecoderLayerBoundary)
 

@@ -14,11 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""DeepSeek-V4.1's engram tables streamed from the checkpoint (the frozen table store) instead of loaded into
-host RAM: a tiny model, bf16 and fp8 + e8m0 tables, loaded in disk mode matches the reference load bit for bit and
-never reads a table tensor. Run against every implementation on the path (tests/_dsv41_impl.py): the community
-transformers port (reference: its own DeepseekV41EngramEmbedding, UNSLOTH_FROZEN_TABLE=gpu) and Unsloth's native
-module (parameter-free tables in every mode; reference: the gpu-mode table materialized on the device)."""
+"""Disk mode never reads table tensors, is bit-exact; port ref uses UNSLOTH_FROZEN_TABLE=gpu."""
 
 import json
 import os
@@ -208,8 +204,7 @@ def test_disk_engram_matches_the_ports_table(tiny_dsv41, monkeypatch, kind):
     with torch.no_grad():
         for k in tables:
             assert torch.equal(tables[k](ids), ref.model.engram_tables[k](ids)), k
-    # Training: logits, loss and every gradient bitwise equal. The model gathers each table once per forward, outside
-    # the decoder layers, so a layer recompute never reads it again.
+    # Bitwise-equal training; tables gather outside the layers, so recompute never reads them.
     x = torch.randint(0, 8, (2, 24))
     reset_frozen_table_stats()
     for m in (ref, model):
@@ -229,10 +224,7 @@ def test_disk_engram_matches_the_ports_table(tiny_dsv41, monkeypatch, kind):
     if NATIVE:
         assert not [k for k in model.state_dict() if "engram_tables" in k]
         return
-    # The export. A bf16 table: zero-copy views under the port's names. An fp8 table on a dequantized load (no GPU
-    # here, so transformers dequantizes): the model holds decoded rows and drops its quantization config, so fp8
-    # rows + scales would reload as raw rows. Outside a full save nothing is exported (an adapter save must not
-    # decode the table); inside one, the decoded rows equal the port's dequantized table.
+    # Full saves only; bf16 zero-copy; fp8 decoded, as raw fp8 plus scales would reload raw.
     sd = model.state_dict()
     if kind == "bf16":
         assert {k for k in sd if "engram_tables" in k} == {f"{t}.weight" for t in TABLES}
@@ -248,7 +240,6 @@ def test_disk_engram_matches_the_ports_table(tiny_dsv41, monkeypatch, kind):
         assert fts._prepare_full_table_save(model, (), {"state_dict": supplied})
         for t in TABLES:
             assert torch.equal(supplied[t + ".weight"], ref.state_dict()[t + ".weight"]), t
-        # An adapter-only save (transformers' PEFT integration) never decodes the tables.
         calls = []
         monkeypatch.setattr(UnslothFrozenTableEmbedding, "_decode_all", lambda self, *a, **k: calls.append(1))
         monkeypatch.setattr(model, "_hf_peft_config_loaded", True, raising=False)

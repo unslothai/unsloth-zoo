@@ -218,7 +218,7 @@ def test_one_expert_lora_b_moves_output(monkeypatch):
 
 
 @needs_grouped_mm
-@pytest.mark.parametrize("case", ["dropout", "dora", "lora_bias", "two_active", "disabled", "fp16_input",
+@pytest.mark.parametrize("case", ["dropout", "dora", "lora_bias", "two_active", "partly_disabled", "fp16_input",
                                   "fp32_compute", "forced_fp32_rule"])
 def test_unsupported_lora_keeps_loop(case, monkeypatch):
     kwargs = {}
@@ -234,9 +234,8 @@ def test_unsupported_lora_keeps_loop(case, monkeypatch):
         peft.inject_adapter_in_model(cfg, ex, adapter_name = "other")
         for m in list(ex.gate_up_projs) + list(ex.down_projs):
             m.set_adapter(["default", "other"])
-    elif case == "disabled":
-        for m in list(ex.gate_up_projs) + list(ex.down_projs):
-            m.enable_adapters(False)
+    elif case == "partly_disabled":
+        ex.down_projs[E // 2].enable_adapters(False)
     elif case == "fp32_compute":
         for m in list(ex.gate_up_projs) + list(ex.down_projs):
             m.base_layer.compute_dtype = torch.float32
@@ -249,6 +248,86 @@ def test_unsupported_lora_keeps_loop(case, monkeypatch):
     idx, w = _routing(T)
     _, _, calls = _run(ex, x, idx, w.to(dtype), True, monkeypatch)
     assert calls["forward"] == 0, case
+
+
+@needs_grouped_mm
+def test_disabled_adapters_run_grouped_on_the_base(monkeypatch):
+    ex = _lora_wrap(_Experts(True)).train()
+    with torch.no_grad():
+        for m in list(ex.gate_up_projs) + list(ex.down_projs):
+            m.lora_B["default"].weight.normal_(0, 0.5)
+    T = 64
+    x = torch.randn(1, T, H, device = "cuda", dtype = DT)
+    idx, w = _routing(T)
+    with_lora, _, _ = _run(ex, x, idx, w, False, monkeypatch)
+    for m in list(ex.gate_up_projs) + list(ex.down_projs):
+        m.enable_adapters(False)
+    ref_out, _, ref_calls = _run(ex, x, idx, w, False, monkeypatch)
+    out, _, calls = _run(ex, x, idx, w, True, monkeypatch)
+    assert ref_calls["forward"] == 0
+    assert calls["forward"] == 1 and calls["forward_lora"] == 0
+    assert _rel(out, ref_out) < 2e-2
+    assert _rel(with_lora, ref_out) > 5e-2
+
+
+@needs_grouped_mm
+@pytest.mark.parametrize("dropout", [0.0, 0.1])
+def test_reference_matches_policy_at_zero_lora_b(dropout, monkeypatch):
+    ex = _lora_wrap(_Experts(True), lora_dropout = dropout).train()
+    with torch.no_grad():
+        for m in list(ex.gate_up_projs) + list(ex.down_projs):
+            m.lora_B["default"].weight.zero_()
+    T = 64
+    x = torch.randn(1, T, H, device = "cuda", dtype = DT)
+    idx, w = _routing(T)
+    policy, _, calls = _run(ex, x, idx, w, True, monkeypatch)
+    for m in list(ex.gate_up_projs) + list(ex.down_projs):
+        m.enable_adapters(False)
+    before = dict(gq.CALLS)
+    with torch.no_grad():
+        reference = ex(x, idx, w).float()
+    ref_grouped = gq.CALLS["forward"] - before["forward"]
+    assert calls["forward"] == ref_grouped == (1 if dropout == 0.0 else 0)
+    assert torch.equal(policy, reference)
+
+
+@needs_grouped_mm
+def test_reference_oom_on_the_stack_retries_on_the_loop(monkeypatch):
+    ex = _lora_wrap(_Experts(True)).train()
+    for m in list(ex.gate_up_projs) + list(ex.down_projs):
+        m.enable_adapters(False)
+    T = 64
+    x = torch.randn(1, T, H, device = "cuda", dtype = DT)
+    idx, w = _routing(T)
+    monkeypatch.setenv("UNSLOTH_GPTOSS_GROUPED", "0")
+    with torch.no_grad():
+        want = ex(x, idx, w).float()
+
+    def _oom(self):
+        raise torch.cuda.OutOfMemoryError("injected")
+    monkeypatch.setattr(gq._StackProvider, "transposed", _oom)
+    monkeypatch.setenv("UNSLOTH_GPTOSS_GROUPED", "1")
+    with torch.no_grad():
+        got = ex(x, idx, w).float()
+    assert torch.equal(got, want)
+    with pytest.raises(torch.cuda.OutOfMemoryError):
+        ex(x.clone().requires_grad_(True), idx, w)
+
+
+@needs_stacked
+def test_stacked_dequant_declines_under_a_dispatch_mode():
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class _Seen(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+            return func(*args, **(kwargs or {}))
+
+    ex = _Experts(True)
+    state = gq._tables(ex, DT)
+    assert state is not None
+    assert gq.nf4_dequant_expert_stack(state["gate_up"], DT) is not None
+    with _Seen():
+        assert gq.nf4_dequant_expert_stack(state["gate_up"], DT) is None
 
 
 @needs_grouped_mm
@@ -303,7 +382,10 @@ def test_ready_cache_follows_adapter_changes(monkeypatch):
     assert ex._grouped_bnb4bit_ready() is True and ex._unsloth_grouped_lora["gate_up"][0] == "other"
     for m in projs:
         m.enable_adapters(False)
-    assert ex._grouped_bnb4bit_ready() is False
+    assert ex._grouped_bnb4bit_ready() is True and ex._unsloth_grouped_lora is None
+    for m in projs:
+        m.enable_adapters(True)
+    assert ex._grouped_bnb4bit_ready() is True and ex._unsloth_grouped_lora["gate_up"][0] == "other"
 
 
 @needs_grouped_mm

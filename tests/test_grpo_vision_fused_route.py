@@ -14,10 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Vision GRPO through grpo_accumulated_loss: the fused forward-gradient route (fused_linear_grpo_loss) against the
-log-prob route on a Qwen2-VL shaped batch (flattened patch rows, image_grid_thw, num_images with 0 / 1 / 2 images
-per row), and both against an unchunked pass and a per-row float64 reference: per-token ratios, loss and every
-gradient, the vision projector's included."""
+"""Qwen2-VL-shaped GRPO: fused_linear_grpo_loss must match the log-prob route and float64 reference."""
 import os
 import types
 
@@ -45,8 +42,7 @@ PIXELS = torch.randn(int(GRID.prod(-1).sum()), P, generator = torch.Generator().
 
 
 class _VLM(torch.nn.Module):
-    """Images enter at their IMG slots through a trainable projector; a causal running mean carries them into the
-    completion, so every completion log-prob depends on its own row's images and on no other row's."""
+    """Images enter at IMG slots via a projector; a causal running mean keeps rows independent."""
 
     def __init__(self, dtype = torch.float32):
         super().__init__()

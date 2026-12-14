@@ -29,7 +29,6 @@ __all__ = [
     "VLM_PLACEHOLDER_TOKENS",
 ]
 
-# Image / vision placeholder tokens, keyed by the models that use them.
 IMAGE_TOKENS = [
     "<|image|>",          # Llama 3.2 Vision, Phi 3.5, Gemma 4
     "<|vision_start|>",   # Qwen
@@ -64,9 +63,16 @@ IMAGE_TOKENS = [
     "<|media_content|>",  # Kimi K2.5 / K2.7
     "<|media_pad|>",      # Kimi K2.5 / K2.7 (one per image, expanded by the model)
     "<|media_end|>",      # Kimi K2.5 / K2.7 (end media)
+    "<im_start>",
+    "<im_end>",
+    "<im_patch>",
+    "<im_col>",
+    "<low_res_im_start>",
+    "<im_low>",
+    "<frame_start>",
+    "<frame_end>",
 ]
 
-# Audio placeholder tokens.
 AUDIO_TOKENS = [
     "<|audio|>",          # Gemma 4
     "<|audio>",           # Gemma 4 (begin audio)

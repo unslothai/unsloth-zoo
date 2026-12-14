@@ -16,6 +16,18 @@
 
 """Qwen4Exp QSA fast path equals the reference whenever kv_length < budget + ratio."""
 import pytest
+
+def _qsa_selects_topk():
+    try:
+        import transformers.models.qwen4_exp.modeling_qwen4_exp as modeling
+    except Exception:
+        return False
+    return hasattr(modeling, "select_compression_indices")
+
+
+# These paths re-implement the selection-mask QSA of transformers 5.22 - 5.25; on the top-k one (5.26+) Unsloth leaves
+# the indexer and attention stock (test_qwen4_exp_transformers_5_26.py).
+pytestmark = pytest.mark.skipif(_qsa_selects_topk(), reason = "transformers' QSA selects top-k blocks; left stock")
 import torch
 
 modeling = pytest.importorskip("transformers.models.qwen4_exp.modeling_qwen4_exp")
@@ -230,9 +242,8 @@ def test_static_cache_left_pad_kill_switch_keeps_guard(monkeypatch):
 
 @pytest.mark.parametrize("floaty", [False, True])
 def test_static_cache_left_pad_rows_given_every_slot(floaty):
-    """Batched generate with a static cache: the mask spans max_cache_len, and Unsloth's sdpa_mask fix gives a left-pad
-    query row (which attends to nothing) every slot, unfilled ones included. The reference indexes the position table
-    by kv slot, so it read past it; real rows must select exactly what a mask cut to the filled slots selects."""
+    """Unsloth's sdpa_mask fix gives left-pad rows every slot, unfilled ones included; the reference
+    reads past its position table, so real rows must match a filled-slot mask."""
     from unsloth_zoo.temporary_patches.qwen4_exp import _make_fast_indexer_forward
     idx = make_indexer()
     reference = transformers_forward()

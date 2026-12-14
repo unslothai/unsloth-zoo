@@ -24,6 +24,7 @@ values per ``r``. Rows of ``x`` are sorted by expert (``counts[e]`` rows each, l
 (no expert schedule), e.g. a packed MXFP4 Linear."""
 
 import torch
+from unsloth_zoo.rocm_build import is_rocm_torch
 from .triton_specialize import jit_any_alignment as _jit_any_alignment
 
 __all__ = [
@@ -389,6 +390,106 @@ if _HAS_TRITON:
         tl.store(out_ptr + rows[:, None].to(tl.int64) * (G * 32) + cols[None, :], vals, mask = m)
 
 
+if _HAS_TRITON:
+    # NVFP4 / MXFP8 expert stacks (packed_experts.py): the same fp32 decode as their dequantize kernels, done per GEMM
+    # tile, so a frozen stack feeds the grouped GEMM without a dense bf16 copy. No fp8 instructions (sm_80 decodes).
+    from .packed_experts import _e2m1_value, _e4m3_value, _e8m0_value
+
+    @triton.jit
+    def _decode_packed_tile(
+        codes_ptr, scales_ptr, glob_ptr, e64, rows, col0, NR, KC, ROWS_PER_PART, PARTS,
+        ROWS: tl.constexpr, COLS: tl.constexpr, FMT: tl.constexpr, MULTIPLY: tl.constexpr,  # tile rows / decoded cols (% 32) / 0 NVFP4, 1 MXFP8 / global multiplies
+    ):
+        """fp32 values of packed rows ``rows``, decoded columns ``col0 .. col0 + COLS``; out of range reads 0."""
+        mask_r = rows < NR
+        prow = e64 * NR + rows.to(tl.int64)
+        if FMT == 0:
+            half = KC // 2
+            groups = KC // 16
+            cb = col0 // 2 + tl.arange(0, COLS // 2)
+            cg = col0 // 16 + tl.arange(0, COLS // 16)
+            byte = tl.load(
+                codes_ptr + prow[:, None] * half + cb[None, :], mask = mask_r[:, None] & (cb[None, :] < half), other = 0,
+            ).to(tl.int32)
+            scale = tl.load(
+                scales_ptr + prow[:, None] * groups + cg[None, :], mask = mask_r[:, None] & (cg[None, :] < groups),
+                other = 0,
+            ).to(tl.int32)
+            scale = _e4m3_value(scale)
+            glob = tl.load(glob_ptr + e64 * PARTS + rows // ROWS_PER_PART, mask = mask_r, other = 1.0).to(tl.float32)
+            if MULTIPLY:
+                group = scale * glob[:, None]
+            else:
+                group = tl.math.div_rn(scale, glob[:, None])
+            values = tl.reshape(tl.join(_e2m1_value(byte & 15), _e2m1_value(byte >> 4)), (ROWS, COLS // 16, 16))
+            values = tl.reshape(values * group[:, :, None], (ROWS, COLS))
+        else:
+            groups = KC // 32
+            ck = col0 + tl.arange(0, COLS)
+            cg = col0 // 32 + tl.arange(0, COLS // 32)
+            byte = tl.load(
+                codes_ptr + prow[:, None] * KC + ck[None, :], mask = mask_r[:, None] & (ck[None, :] < KC), other = 0,
+            ).to(tl.int32)
+            s = tl.load(
+                scales_ptr + prow[:, None] * groups + cg[None, :], mask = mask_r[:, None] & (cg[None, :] < groups),
+                other = 127,
+            ).to(tl.int32)
+            values = tl.reshape(_e4m3_value(byte), (ROWS, COLS // 32, 32)) * _e8m0_value(s)[:, :, None]
+            values = tl.reshape(values, (ROWS, COLS))
+        return values
+
+    # M: rows per call; == 1 kept, no % 16 binary.
+    @_jit_any_alignment("M")
+    def _packed_grouped_mm_kernel(
+        x_ptr, codes_ptr, scales_ptr, glob_ptr, out_ptr, counts_ptr,
+        E, NR, KC, K, N, M, ROWS_PER_PART, PARTS,
+        stride_xm, stride_om,
+        TRANS_B: tl.constexpr, E_POW2: tl.constexpr,  # x @ W[e]^T (W packed (E, NR, KC)) / num experts pow2
+        BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,  # tile M rows / N cols / K reduction
+        FMT: tl.constexpr, MULTIPLY: tl.constexpr,  # 0 NVFP4, 1 MXFP8 / NVFP4 global multiplies (else divides)
+    ):
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        e_offs = tl.arange(0, E_POW2)
+        counts = tl.load(counts_ptr + e_offs, mask = e_offs < E, other = 0)
+        tiles = (counts + BLOCK_M - 1) // BLOCK_M
+        tile_end = tl.cumsum(tiles, 0)
+        e = tl.sum((tile_end <= pid_m).to(tl.int32), 0)
+        if e >= E:
+            return
+        row_end = tl.sum(tl.where(e_offs == e, tl.cumsum(counts, 0), 0), 0)
+        row_start = row_end - tl.sum(tl.where(e_offs == e, counts, 0), 0)
+        tile_start = tl.sum(tl.where(e_offs == e, tile_end - tiles, 0), 0)
+        offs_m = row_start + (pid_m - tile_start) * BLOCK_M + tl.arange(0, BLOCK_M)
+        mask_m = offs_m < row_end
+        e64 = e.to(tl.int64)
+        x_rows = x_ptr + offs_m.to(tl.int64)[:, None] * stride_xm
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype = tl.float32)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        if TRANS_B:
+            # out[m, n] = sum_k x[m, k] * W[e, n, k]: packed rows are n, decoded columns k.
+            for k0 in range(0, K, BLOCK_K):
+                offs_k = k0 + tl.arange(0, BLOCK_K)
+                a = tl.load(x_rows + offs_k[None, :], mask = mask_m[:, None] & (offs_k[None, :] < K), other = 0.0)
+                w = _decode_packed_tile(
+                    codes_ptr, scales_ptr, glob_ptr, e64, offs_n, k0, NR, KC, ROWS_PER_PART, PARTS,
+                    BLOCK_N, BLOCK_K, FMT, MULTIPLY,
+                )
+                acc = tl.dot(a, tl.trans(w.to(a.dtype)), acc)
+        else:
+            # out[m, n] = sum_k x[m, k] * W[e, k, n]: packed rows are k, decoded columns n.
+            for k0 in range(0, K, BLOCK_K):
+                offs_k = k0 + tl.arange(0, BLOCK_K)
+                a = tl.load(x_rows + offs_k[None, :], mask = mask_m[:, None] & (offs_k[None, :] < K), other = 0.0)
+                w = _decode_packed_tile(
+                    codes_ptr, scales_ptr, glob_ptr, e64, offs_k, pid_n * BLOCK_N, NR, KC, ROWS_PER_PART, PARTS,
+                    BLOCK_K, BLOCK_N, FMT, MULTIPLY,
+                )
+                acc = tl.dot(a, w.to(a.dtype), acc)
+        out = out_ptr + offs_m.to(tl.int64)[:, None] * stride_om + offs_n[None, :]
+        tl.store(out, acc.to(out_ptr.dtype.element_ty), mask = mask_m[:, None] & (offs_n[None, :] < N))
+
+
 def _decode_for_test(blocks, scales):
     *prefix, G, _ = blocks.shape
     rows = blocks.numel() // (G * 16)
@@ -460,7 +561,7 @@ def _big_tiles(device):
     ok = _BIG_TILES.get(device.index)
     if ok is None:
         index = device.index if device.index is not None else torch.cuda.current_device()
-        ok = _BIG_TILES[device.index] = torch.version.hip is None and torch.cuda.get_device_capability(index)[0] == 10
+        ok = _BIG_TILES[device.index] = not is_rocm_torch(torch) and torch.cuda.get_device_capability(index)[0] == 10
     return ok
 
 
@@ -477,7 +578,7 @@ def _asm_ok(device, eager = False):
         import os
         index = key if key is not None else torch.cuda.current_device()
         ok = (
-            torch.version.hip is None
+            not is_rocm_torch(torch)
             and torch.cuda.get_device_capability(index) >= (8, 0)
             and os.environ.get("UNSLOTH_MXFP4_ASM", "1") != "0"
         )
@@ -495,7 +596,7 @@ def _cvt_ok(index, eager = False):
     so auto only enables sm_120. None = cannot probe here (inside a trace or a CUDA graph capture)."""
     import os
     mode = os.environ.get("UNSLOTH_MXFP4_CVT", "auto").strip().lower()
-    if torch.version.hip is not None:
+    if is_rocm_torch(torch):
         return False  # inline PTX; ROCm reports gfx11 as capability 11.x
     major = torch.cuda.get_device_capability(index)[0]
     if mode == "0" or major < 10 or (mode != "1" and major != 12):
@@ -528,8 +629,10 @@ def _cvt_ok(index, eager = False):
             _decode_probe_kernel[(1024,)](blocks, scales, got, CVT = True, enable_fp_fusion = True)
             _decode_probe_kernel[(1024,)](blocks, scales, want, CVT = False, enable_fp_fusion = True)
         return bool(torch.equal(got.view(torch.int16), want.view(torch.int16)))
-    except Exception:
-        return False
+    except Exception as error:
+        from .utils import _is_out_of_memory
+        # Out of memory says nothing about the convert: None, decided on a later eager launch.
+        return None if _is_out_of_memory(error) else False
 
 
 def _gemv_rows(M, E, transpose_b):
@@ -665,7 +768,7 @@ _never_a_root_frame(_resolve_decode_mode)
 def mxfp4_grouped_mm_compiled(x, blocks, scales, counts, transpose_b):
     """``mxfp4_grouped_mm_op`` for compiled regions. The GEMV / tile choice is made here, where dynamo guards on the
     row count; inside the op the trace-time shape would freeze it for every later size."""
-    if x.is_cuda and torch.version.hip is None:
+    if x.is_cuda and not is_rocm_torch(torch):
         _resolve_decode_mode(x.device.index)
     if mxfp4_grouped_gemv_op is not None and _gemv_rows(x.shape[0], blocks.shape[0], transpose_b):
         return mxfp4_grouped_gemv_op(x, blocks, scales, counts)
@@ -706,26 +809,97 @@ def _triton_too_old():
     return (major, minor) < (3, 1)
 
 
+def _triton_lowers_dot(capability, triton_version) -> bool:
+    """Triton 3.3+ on NVIDIA: 3.2 aborts the process compiling these kernels (LLVM assert), past any try / except."""
+    try:
+        major, minor = (int(v) for v in str(triton_version).split(".")[:2])
+    except ValueError:
+        return False
+    return (major, minor) >= (3, 3)
+
+
 def mxfp4_grouped_mm_available(device = None) -> bool:
     """Whether the fused kernel compiles on ``device`` and matches dequantize + matmul on a probe."""
     if not _HAS_TRITON or not torch.cuda.is_available() or _triton_too_old():
         return False
-    device = torch.device(device) if device is not None else torch.device("cuda", torch.cuda.current_device())
+    device = torch.device(device) if device is not None else torch.device("cuda")
     if device.type != "cuda":
         return False
+    if device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    if not is_rocm_torch(torch) and not _triton_lowers_dot(
+        torch.cuda.get_device_capability(device), triton.__version__,
+    ):
+        return False
     key = str(device)
+    from unsloth_zoo.mxfp4_dequant import _tracing
+    if _tracing():
+        # Traced, the _AVAILABLE read and the probe break the graph: probe outside the trace, bake in the verdict.
+        return _grouped_mm_available_outside_trace(key)
+    return _grouped_mm_available_eager(device, key)
+
+
+def _probe_context_ok(device):
+    """False inside a graph capture (the probe syncs) or a dispatch mode (make_fx's proxy mode would record the probe's ops)."""
+    if getattr(torch._C, "_len_torch_dispatch_stack", lambda: 0)():
+        return False
+    try:
+        with torch.cuda.device(device):
+            return not torch.cuda.is_current_stream_capturing()
+    except Exception:
+        return True
+
+
+# Devices whose last eager grouped probe was deferred (capture, dispatch mode, OOM): callers must not latch False.
+_GROUPED_DEFERRED = set()
+
+
+def _grouped_mm_available_eager(device, key):
     if key in _AVAILABLE:
         return _AVAILABLE[key]
+    if not _probe_context_ok(device):
+        _GROUPED_DEFERRED.add(key)
+        return False
     ok = False
     try:
         with torch.autocast(device.type, enabled = False), torch.no_grad():
             ok = _probe(device)
+    except torch.cuda.OutOfMemoryError:
+        _GROUPED_DEFERRED.add(key)
+        return False  # transient: dequantize this call, probe again on the next one
     except Exception as exception:
         import warnings
         warnings.warn(f"Unsloth: fused MXFP4 grouped GEMM unavailable ({exception}); dequantizing instead.")
         ok = False
+    _GROUPED_DEFERRED.discard(key)
     _AVAILABLE[key] = ok
     return ok
+
+
+def _grouped_mm_available_in_trace(key):
+    """The verdict a traced graph bakes in; only a passing probe is kept, the next eager call repeats a failed one
+    and warns."""
+    if key in _AVAILABLE:
+        return _AVAILABLE[key]
+    if not _probe_context_ok(torch.device(key)):
+        return False
+    device = torch.device(key)
+    try:
+        with torch.autocast(device.type, enabled = False), torch.no_grad():
+            ok = _probe(device)
+    except Exception:
+        return False
+    if ok:
+        _AVAILABLE[key] = True
+    return ok
+
+
+def _make_grouped_mm_available_outside_trace():
+    from unsloth_zoo.mxfp4_dequant import _outside_trace
+    return _outside_trace(_grouped_mm_available_in_trace)
+
+
+_grouped_mm_available_outside_trace = _make_grouped_mm_available_outside_trace()
 
 
 def _probe(device):
@@ -744,9 +918,20 @@ def _probe(device):
         gy = torch.randn(24, R, dtype = torch.bfloat16, device = device, generator = gen)
         got_t = mxfp4_grouped_mm(gy, blocks, scales, counts, transpose_b = False).float()
         want_t = torch.bmm(gy.float().unsqueeze(1), dense.float()[rows]).squeeze(1)
+        # Decode rows (2 * M <= E) take the GEMV kernel, which returns wrong rows on Triton 3.3.
+        E2 = 8
+        blocks2 = torch.randint(0, 256, (E2, R, G, 16), dtype = torch.uint8, device = device, generator = gen)
+        scales2 = torch.randint(118, 136, (E2, R, G), dtype = torch.uint8, device = device, generator = gen)
+        counts2 = torch.tensor([0, 2, 0, 1, 0, 0, 1, 0], dtype = torch.int32, device = device)
+        x2 = torch.randn(4, G * 32, dtype = torch.bfloat16, device = device, generator = gen)
+        dense2 = mxfp4_dequantize_torch(blocks2, scales2, dtype = torch.bfloat16)
+        got_v = mxfp4_grouped_mm(x2, blocks2, scales2, counts2, transpose_b = True).float()
+        rows2 = torch.repeat_interleave(torch.arange(E2, device = device), counts2.long())
+        want_v = torch.bmm(x2.float().unsqueeze(1), dense2.float()[rows2].transpose(1, 2)).squeeze(1)
         return bool(
             torch.allclose(got, want, rtol = 2e-2, atol = 2e-2 * want.abs().max().item())
             and torch.allclose(got_t, want_t, rtol = 2e-2, atol = 2e-2 * want_t.abs().max().item())
+            and torch.allclose(got_v, want_v, rtol = 2e-2, atol = 2e-2 * want_v.abs().max().item())
         )
 
 
@@ -826,12 +1011,14 @@ def _available_in_trace(name, dtype, tiles, mode):
     key = (name, dtype) + (("tiles",) if tiles and mode != "1" else ())
     try:
         device = torch.device(name) if name is not None else torch.device("cuda", torch.cuda.current_device())
+        if not _probe_context_ok(device):
+            return False
         ok = mxfp4_grouped_mm_available(device)
         if ok:
             with torch.autocast(device.type, enabled = False), torch.no_grad():
                 ok = _probe_dense(device, dtype)
         if ok and len(key) == 3:
-            ok = torch.version.hip is not None or torch.cuda.get_device_capability(device) >= (8, 0)
+            ok = is_rocm_torch(torch) or torch.cuda.get_device_capability(device) >= (8, 0)
     except Exception:
         ok = False  # the eager call repeats the check and warns
     _TRACE_AVAILABLE[key] = ok
@@ -865,7 +1052,10 @@ def _available(device, dtype, tiles):
     if mode in ("0", "dequant"):
         return False
     # Keyed by the resolved GPU, so an unindexed device cannot reuse another GPU's answer.
-    name = None if device is None else str(device)
+    # An int index is a CUDA ordinal ("cuda:N"); torch.device(int) asks the accelerator API, which raises on CPU torch.
+    if isinstance(device, int):
+        device = torch.device("cuda", device)
+    name = None if device is None else str(torch.device(device))
     if name in (None, "cuda") and torch.cuda.is_available():
         device = torch.device("cuda", torch.cuda.current_device())
         name = str(device)
@@ -883,21 +1073,212 @@ def _available(device, dtype, tiles):
     if _TRACE_AVAILABLE.get(key) is True:
         _AVAILABLE_DTYPE[key] = True
         return True
+    if name is not None and not _probe_context_ok(torch.device(name)):
+        return False
     if len(key) == 3:
         ok = _available(device, dtype, False) and (
-            torch.version.hip is not None or torch.cuda.get_device_capability(device) >= (8, 0)
+            is_rocm_torch(torch) or torch.cuda.get_device_capability(device) >= (8, 0)
         )
-        _AVAILABLE_DTYPE[key] = ok
+        if key[:2] in _AVAILABLE_DTYPE:
+            _AVAILABLE_DTYPE[key] = ok
         return ok
     ok = mxfp4_grouped_mm_available(device)
+    if not ok and name in _GROUPED_DEFERRED:
+        return False
     if ok:
         device = torch.device(device) if device is not None else torch.device("cuda", torch.cuda.current_device())
         try:
             with torch.autocast(device.type, enabled = False), torch.no_grad():
                 ok = _probe_dense(device, dtype)
+        except torch.cuda.OutOfMemoryError:
+            return False  # transient: dequantize this call, probe again on the next one
         except Exception as exception:
             import warnings
             warnings.warn(f"Unsloth: fused MXFP4 GEMM unavailable for {dtype} ({exception}); dequantizing instead.")
             ok = False
     _AVAILABLE_DTYPE[key] = ok
     return ok
+
+
+# NVFP4 / MXFP8 packed expert stacks ------------------------------------------------------------------------------
+
+_PACKED_FORMATS = {"nvfp4": 0, "mxfp8": 1}
+
+
+def _pick_packed_config(M, E, transpose_b):
+    """(BLOCK_M, BLOCK_N, BLOCK_K, warps, stages) by routed rows per expert; the decoded tile side is a multiple of 32."""
+    per_expert = M / max(E, 1)
+    if transpose_b:
+        if per_expert <= 16:
+            return (16, 64, 128, 4, 3)
+        if per_expert <= 64:
+            return (32, 128, 64, 4, 3)
+        if per_expert <= 192:
+            return (64, 128, 64, 4, 3)
+        return (128, 128, 64, 8, 3)
+    if per_expert <= 16:
+        return (16, 64, 64, 4, 3)
+    if per_expert <= 64:
+        return (32, 128, 64, 4, 3)
+    return (64, 128, 64, 4, 3)
+
+
+def packed_grouped_mm(x, codes, scales, glob, counts, fmt, transpose_b = True, multiply = False, out = None, config = None):
+    """Grouped ``x @ W[e]^T`` (``transpose_b``) or ``x @ W[e]`` over a frozen NVFP4 / MXFP8 stack, decoded per tile.
+
+    ``codes`` uint8 ``(E, N, K / 2)`` (NVFP4, low nibble = even column) or ``(E, N, K)`` (MXFP8 e4m3 bytes); ``scales``
+    uint8 e4m3 ``(E, N, K / 16)`` or e8m0 ``(E, N, K / 32)``; ``glob`` fp32 ``(E, P)`` NVFP4 global scales (divide, or
+    ``multiply``), None for MXFP8. Rows of ``x`` sorted by expert, ``counts`` (E,) on device. The weight tile is the
+    value the dequantize kernels write, so this equals dequantize + grouped GEMM up to the GEMM's summation order."""
+    f = _PACKED_FORMATS[fmt]
+    E, NR, packed_cols = codes.shape
+    KC = packed_cols * 2 if f == 0 else packed_cols
+    M, K = x.shape
+    if K != (KC if transpose_b else NR):
+        raise ValueError(f"Unsloth: x has {K} columns, the packed stack multiplies {KC if transpose_b else NR}")
+    N = NR if transpose_b else KC
+    if x.stride(-1) != 1:
+        x = x.contiguous()
+    if out is None:
+        out = torch.empty((M, N), dtype = x.dtype, device = x.device)
+    if M == 0:
+        return out
+    if f == 0:
+        g = glob.to(torch.float32).reshape(E, -1).contiguous()
+        parts = g.shape[1]
+    else:
+        g, parts = x, 1
+    BM, BN, BK, warps, stages = config or _pick_packed_config(M, E, transpose_b)
+    grid = (-(-M // BM) + min(E, M), -(-N // BN))
+    with torch.cuda.device(x.device):
+        _packed_grouped_mm_kernel[grid](
+            x, codes.contiguous(), scales.contiguous(), g, out, counts.to(device = x.device, dtype = torch.int32).contiguous(),
+            E, NR, KC, K, N, M, NR // parts, parts,
+            x.stride(0), out.stride(0),
+            TRANS_B = bool(transpose_b), E_POW2 = 1 << (E - 1).bit_length(),
+            BLOCK_M = BM, BLOCK_N = BN, BLOCK_K = BK, FMT = f, MULTIPLY = bool(multiply),
+            num_warps = warps, num_stages = stages,
+            enable_fp_fusion = True,
+        )
+    return out
+
+
+_PACKED_AVAILABLE = {}
+
+
+def packed_grouped_mm_mode():
+    """UNSLOTH_PACKED_EXPERTS_FUSED: auto (default, fused below the row cutoff), 1 (always), 0 (dequantize)."""
+    import os
+    mode = os.environ.get("UNSLOTH_PACKED_EXPERTS_FUSED", "auto").strip().lower()
+    return mode if mode in ("0", "1") else "auto"
+
+
+_PACKED_MAX_ROWS = {}
+
+
+def _packed_default_max_rows(capability):
+    """Default auto cutoff (rows per expert) from LoRA training steps, Qwen3-30B-A3B expert shapes, NVFP4 experts,
+    fused vs dequantize + grouped GEMM, whole step (fwd, checkpoint replay, dX):
+    RTX PRO 6000 (sm_120) +14-18% at 32 rows, +1-9% at 64, +4-9% at 128 -> 192 on sm_12x;
+    L4 (sm_89) +26-32% at 32 rows, -0.3 to +7% at 64, -5 to +3% at 128 -> 64 on sm_86 / sm_89;
+    A100 (sm_80) the layer alone gains only below 32 rows -> 32 elsewhere."""
+    capability = tuple(capability)
+    if capability[0] == 12:
+        return 192
+    if capability in ((8, 6), (8, 7), (8, 9)):
+        return 64
+    return 32
+
+
+def packed_grouped_mm_max_rows(device = None):
+    """Routed rows per expert below which the fused kernel runs under auto (UNSLOTH_PACKED_EXPERTS_FUSED_MAX_ROWS);
+    the per-architecture default is _packed_default_max_rows."""
+    import os
+    value = os.environ.get("UNSLOTH_PACKED_EXPERTS_FUSED_MAX_ROWS")
+    if value is not None:
+        try:
+            return max(int(value), 0)
+        except ValueError:
+            pass
+    index = None
+    if device is not None:
+        index = torch.device(device).index
+    if index is None:
+        index = torch.cuda.current_device()
+    rows = _PACKED_MAX_ROWS.get(index)
+    if rows is None:
+        rows = _PACKED_MAX_ROWS[index] = _packed_default_max_rows(torch.cuda.get_device_capability(index))
+    return rows
+
+
+def _packed_arch_supported(capability, triton_version):
+    """sm_80+ and Triton 3.3+: on 3.2 the kernels fault (unrecoverable context) or abort the process, so no probe."""
+    if tuple(capability) < (8, 0):
+        return False
+    try:
+        major, minor = (int(v) for v in str(triton_version).split(".")[:2])
+    except ValueError:
+        return False
+    return (major, minor) >= (3, 3)
+
+
+def packed_grouped_mm_available(device, fmt, dtype = torch.bfloat16) -> bool:
+    """CUDA sm_80+ (not ROCm), bf16 / fp16 inputs, and a per (device, format, dtype) self-check against dequantize."""
+    if fmt not in _PACKED_FORMATS or dtype not in (torch.bfloat16, torch.float16):
+        return False
+    if not _HAS_TRITON or _triton_too_old() or is_rocm_torch(torch) or not torch.cuda.is_available():
+        return False
+    device = torch.device(device)
+    if device.type != "cuda":
+        return False
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    key = (index, fmt, dtype)
+    ok = _PACKED_AVAILABLE.get(key)
+    if ok is not None:
+        return ok
+    if not _packed_arch_supported(torch.cuda.get_device_capability(index), triton.__version__):
+        _PACKED_AVAILABLE[key] = False
+        return False
+    try:
+        # The probe syncs: decide on the next uncaptured call. The query sees only the current device, and a
+        # split-device model can capture on the operand's GPU.
+        if torch.cuda.is_current_stream_capturing():
+            return False
+        with torch.cuda.device(index):
+            if torch.cuda.is_current_stream_capturing():
+                return False
+    except Exception:
+        return False
+    try:
+        with torch.autocast("cuda", enabled = False), torch.no_grad():
+            ok = _probe_packed(torch.device("cuda", index), fmt, dtype)
+    except torch.cuda.OutOfMemoryError:
+        return False  # transient: dequantize this call, probe again on the next one
+    except Exception as exception:
+        import warnings
+        warnings.warn(f"Unsloth: fused {fmt.upper()} grouped GEMM unavailable ({exception}); dequantizing instead.")
+        ok = False
+    _PACKED_AVAILABLE[key] = ok
+    return ok
+
+
+def _probe_packed(device, fmt, dtype):
+    from unsloth_zoo import packed_experts as pe
+    gen = torch.Generator(device = device).manual_seed(0)
+    E, N, K = 3, 96, 160
+    w = torch.randn((E, N, K), device = device, generator = gen)
+    param = pe.quantize_experts_nvfp4(w, dtype) if fmt == "nvfp4" else pe.quantize_experts_mxfp8(w, dtype)
+    scales, glob = param._companions()
+    dense = param.dequantize(torch.float32, transpose = False)  # (E, N, K)
+    counts = torch.tensor([5, 0, 19], dtype = torch.int32, device = device)
+    rows = torch.repeat_interleave(torch.arange(E, device = device), counts.long())
+    for transpose_b in (True, False):
+        x = torch.randn((24, K if transpose_b else N), device = device, generator = gen).to(dtype)
+        got = packed_grouped_mm(x, param.data, scales, glob, counts, fmt, transpose_b,
+                                param.packed_global_mode == "multiply").float()
+        weight = dense.to(dtype).float()[rows]
+        weight = weight.transpose(1, 2) if transpose_b else weight
+        want = torch.bmm(x.float().unsqueeze(1), weight).squeeze(1)
+        if not torch.allclose(got, want, rtol = 1e-2, atol = 1e-2 * want.abs().max().item()):
+            return False
+    return True

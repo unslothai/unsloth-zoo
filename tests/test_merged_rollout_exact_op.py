@@ -21,6 +21,7 @@ the counting, aot_eager and inductor backends and restore bit for bit; the host 
 in place and allocates nothing once a repeated fold / unfold loop is warm. Without CUDA the kernel runs under
 TRITON_INTERPRET=1 in a subprocess (test_cpu_interpreter_ops)."""
 
+import gc
 import os
 import subprocess
 import sys
@@ -61,6 +62,8 @@ def _restored(ws, before):
 
 
 def _fresh_arenas(device):
+    # Leased until gc.collect() frees the traceback cycle, or clear() keeps the old chunk.
+    gc.collect()
     for arena in ex._ARENAS.values():
         arena.clear()
     return "pageable" if device == "cpu" else "pinned"
@@ -112,7 +115,6 @@ def run_compiled(device):
             folded = (W.float() + (B.double() @ A.double() * 0.5).float()).to(W.dtype)
             y, status = fn(W, A, B)
             assert torch.equal(_bits(W), _bits(W0)), (backend, n, k)
-            # The traced region saw the folded weight.
             assert abs(float(y) - float(folded.float().sum())) <= 1e-2 * max(1.0, abs(float(y))), (backend, n, k)
             assert int(status[0]) > 0
         if backend == "count":
@@ -194,7 +196,7 @@ def test_failed_coalesce_leaves_a_consistent_arena():
 def run_hip_escapes_per_target(device):
     # ROCm restores each target's escapes on its own (one launch cannot address other allocations there).
     ws, As, Bs, before = _lists(device, 3, seed = 95, scale = 1)
-    with mock.patch.object(torch.version, "hip", "7.0"), mock.patch.object(ex, "_apply_escapes", wraps = ex._apply_escapes) as per:
+    with mock.patch.object(torch.version, "hip", "7.0"), mock.patch.object(ex, "_escape_slice", wraps = ex._escape_slice) as per:
         ex.fold_weights_(ws, As, Bs, [0.5] * 3, [841, 842, 843])
         ex.unfold_weights_(ws, As, Bs, [0.5] * 3, [841, 842, 843])
     _restored(ws, before)
@@ -366,8 +368,7 @@ def run_unknown_keys(device):
 
 
 def run_empty_tiles(device):
-    # Rows 96.. have B = 0 (a fresh LoRA): those tiles hold no code words and take the fast path; the others keep a
-    # stream, including small-adapter rows 32..95 where a few elements still cross an exponent boundary.
+    # Rows 96.. (B = 0) take the fast path; rows 32..95 keep a stream for exponent crossings.
     def variants():
         caches = getattr(ex._exact_merge_kernel, "device_caches", None) or {}
         return {key: set(kernels[0]) for key, kernels in caches.items()}
@@ -433,11 +434,12 @@ def run_unfold_failure_keeps_keys(device):
 
 
 def run_partial_unfold_is_not_retried(device):
-    # An unfold that raises after its inverse kernels ran (escape restore OOM) must drop its keys: a retry would
-    # subtract the adapter a second time.
+    # A failed unfold after inverse kernels ran drops its keys; a retry would subtract twice.
     ws, As, Bs, before = _lists(device, 2, seed = 80)
     ex.fold_weights_(ws, As, Bs, [0.5, 0.5], [821, 822])
-    with mock.patch.object(ex, "_restore_escapes", side_effect = torch.OutOfMemoryError("out of memory")):
+    # CUDA writes one escape table; ROCm writes per-target slices: fail whichever writer runs.
+    oom = torch.OutOfMemoryError("out of memory")
+    with mock.patch.object(ex, "_write_escape_table", side_effect = oom), mock.patch.object(ex, "_write_escape_slice", side_effect = oom):
         with pytest.raises(torch.OutOfMemoryError):
             ex.unfold_weights_(ws, As, Bs, [0.5, 0.5], [821, 822])
     after = [_bits(w).clone() for w in ws]

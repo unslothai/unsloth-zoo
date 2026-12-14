@@ -13,14 +13,7 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Qwen3-MoE and Gemma 4 forced float32 patches must not outlive the load that installed them.
-
-Same bug class as Gemma 3 (test_gemma3_forced_float32_undo.py): the loader sets UNSLOTH_FORCE_FLOAT32
-per load and reruns every temporary patch, but these patches only returned early on "0". An fp16 load
-followed by a bf16 load kept the forced forwards, and the bf16 model raised "expected m1 and m2 to have
-the same dtype, but got: c10::Half != c10::BFloat16". Each scenario runs in its own process because the
-patches are process global.
-"""
+"""Qwen3-MoE and Gemma 4 float32 patches must not outlive the load that set UNSLOTH_FORCE_FLOAT32."""
 
 import json
 import os
@@ -61,6 +54,9 @@ import transformers
 from unsloth_zoo.temporary_patches.common import TEMPORARY_PATCHES
 
 fam, loads, dtype = json.loads(sys.argv[1]), json.loads(sys.argv[2]), getattr(torch, sys.argv[3])
+# Results are compared bit for bit across processes, and a multi-threaded fp16 step on CPU is not
+# reproducible across processes (about 1 in 64 drifts by an ulp at 3 threads), so pin one thread.
+torch.set_num_threads(1)
 patch_module = importlib.import_module(fam["patches"])
 modeling = importlib.import_module(fam["modeling"])
 patches = [p for p in TEMPORARY_PATCHES if getattr(p, "__module__", "") == patch_module.__name__]
@@ -108,7 +104,7 @@ print("RESULT " + json.dumps(result))
 def _run(family, loads, dtype):
     env = dict(
         os.environ, CUDA_VISIBLE_DEVICES = "", UNSLOTH_IS_PRESENT = "1",
-        UNSLOTH_ZOO_DISABLE_GPU_INIT = "1", TORCHDYNAMO_DISABLE = "1",
+        UNSLOTH_ZOO_DISABLE_GPU_INIT = "1", TORCHDYNAMO_DISABLE = "1", OMP_NUM_THREADS = "1",
     )
     env["PYTHONPATH"] = os.pathsep.join(p for p in (str(ROOT), os.environ.get("PYTHONPATH")) if p)
     for key in ("UNSLOTH_FORCE_FLOAT32", "UNSLOTH_MODEL_NAME"):

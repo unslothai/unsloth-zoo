@@ -14,11 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Dense (unquantized) experts in a prequantized bnb-4bit checkpoint must load in the requested model dtype.
-
-The expert twins carry `hf_quantizer` so transformers >= 5.21 keeps fp32 quant metadata in its checkpoint dtype
-(`HfQuantizer.get_new_dtype` returns None), but that also skips the loader cast for an unquantized expert layer
-(dynamic-quant skip layers, mixed checkpoints). Runs the real `convert_and_load_state_dict_in_model` on CPU."""
+"""Dense experts in a prequantized bnb-4bit checkpoint must load in model dtype; hf_quantizer
+(transformers >= 5.21, keeps fp32 quant metadata) also skips that cast for unquantized experts."""
 
 from __future__ import annotations
 
@@ -140,9 +137,8 @@ def test_quantized_fused_expert_keeps_fp32_quant_metadata():
 
     from unsloth_zoo.temporary_patches.moe_utils_bnb4bit import patch_bnb4bit_quantizer_param_needs_quantization
 
-    # As a real load leaves it: process_model_before_weight_loading swaps the fused expert for an unquantized
-    # Params4bit placeholder, which the patched param_needs_quantization claims. transformers >= 5.23 asks it
-    # before accepting a packed tensor whose shape differs from the model's.
+    # Real loads: transformers >= 5.23 asks param_needs_quantization before accepting a packed
+    # tensor.
     patch_bnb4bit_quantizer_param_needs_quantization()
     bnb_config = BitsAndBytesConfig(load_in_4bit = True)
 

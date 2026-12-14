@@ -287,13 +287,20 @@ def _unsloth_experts_dispatch(
         interface = _experts_interface()
         fallback = interface["grouped_mm"] if interface is not None and "grouped_mm" in interface else None
         if fallback is not None:
-            # Without torch._grouped_mm support transformers' grouped_mm fails: take the eager forward.
-            if not _moe_utils_module()._check_torch_grouped_mm_supported():
+            # No torch._grouped_mm, or packed MXFP4 stacks: eager forward, which dequantizes.
+            if not _moe_utils_module()._check_torch_grouped_mm_supported() or any(
+                self._parameters.get(name) is not None
+                and self._parameters[name].dtype not in _DENSE_STACK_DTYPES
+                for name in _EXPERT_STACK_NAMES
+            ):
                 fallback = None
         if fallback is None:
             return type(self).forward.__wrapped__(self, hidden_states, top_k_index, top_k_weights)
         return fallback(self, hidden_states, top_k_index, top_k_weights)
-    return _moe_utils_module().get_forward_moe_backend()(self, hidden_states, top_k_index, top_k_weights)
+    # get_forward_moe_backend() re-reads the cached moe_utils.py on every call.
+    moe_utils = _moe_utils_module()
+    backend = getattr(moe_utils, "_CACHED_FORWARD_MOE_BACKEND", None) or moe_utils.get_forward_moe_backend()
+    return backend(self, hidden_states, top_k_index, top_k_weights)
 
 
 def _implementation_values(model):
@@ -389,8 +396,7 @@ def warm_moe_probes_on_expert_devices(model) -> None:
         return
     try:
         devices = _expert_devices(model)
-        # One accelerator on the host is the home card; count every backend, since one CUDA card plus one XPU card are
-        # each a single device of their type, yet the XPU is foreign to a CUDA home.
+        # Count every backend: CUDA and XPU each look single, yet XPU is foreign to CUDA home.
         if not devices or _accelerator_count() <= 1:
             return
         moe_utils = _moe_utils_module()
@@ -459,6 +465,15 @@ def _patch_transformers_grouped_mm():
     def _grouped_mm(input, weight, offs, *args, **kwargs):
         if not args and not kwargs and input.dtype == weight.dtype and wanted(input, weight):
             return op(input, weight, offs)
+        count = getattr(moe_utils, "_count_grouped_mm_sync", None)
+        if count is not None and weight.dim() == 3:
+            can_use = getattr(transformers_moe, "_can_use_grouped_mm", None)
+            if can_use is not None and not can_use(input, weight, offs):
+                # transformers' own per-expert loop (offs.tolist()): always a sync.
+                count("opaque_loop")
+            else:
+                # transformers casts the input to the weight dtype first, so classify the call at weight.dtype.
+                count("torch_fallback", weight, weight, offs.shape[0])
         return original(input, weight, offs, *args, **kwargs)
 
     _grouped_mm._unsloth_patched = True

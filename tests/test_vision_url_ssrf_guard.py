@@ -722,8 +722,7 @@ def test_an_inline_data_playlist_never_reaches_the_decoder(monkeypatch, no_netwo
         "data:application/vnd.apple.mpegurl;base64;ignored=value",
         "data:video/mp4;BASE64;charset=utf-8",
         "data:video/mp4;charset=utf-8;base64;x=y",
-        # FFmpeg compares with av_strncasecmp over the parameter's own length, so a prefix
-        # of "base64", even an empty parameter, also selects base64.
+        # FFmpeg compares by parameter length, so any base64 prefix, even empty, selects it.
         "data:video/mp4;bas;x=y",
         "data:video/mp4;;x=y",
     ],
@@ -736,6 +735,20 @@ def test_base64_anywhere_in_the_data_uri_parameters_is_decoded(monkeypatch, no_n
     _decoder_must_not_run(monkeypatch)
     with pytest.raises(ValueError, match = "playlist"):
         vision_utils.fetch_video({"video": header + "," + base64.b64encode(body).decode() + ".m3u8"})
+
+
+@pytest.mark.parametrize("suffix", [".m3u8", "m3u8", "==.m3u8", " .ts"])
+def test_data_uri_head_stops_at_padding_on_every_python(suffix):
+    import base64
+
+    body = b"#EXTM3U\n#EXTINF:2.0,\nfile://attacker/share/seg0.ts\n\n"
+    head = vision_utils._data_uri_head("data:video/mp4;base64," + base64.b64encode(body).decode() + suffix)
+    assert head.startswith(b"#EXTM3U")
+
+
+@pytest.mark.parametrize("payload", ["", "Q", "=", "Q===", "QQ=QQ", "-_-_", "%3D%3D", "A" * 300])
+def test_data_uri_head_never_raises_on_malformed_base64(payload):
+    assert isinstance(vision_utils._data_uri_head("data:video/mp4;base64," + payload), bytes)
 
 
 @pytest.mark.parametrize(

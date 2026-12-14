@@ -14,14 +14,11 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""fast_inference under torchrun: decisions that change which collectives a rank enters must match on all ranks, since
-external_launcher puts every rank's engine in the job's process group; else ranks sit in different collectives until
-the group timeout; CPU only, gloo."""
+"""Decisions that alter a rank's collectives must match on every rank, since engines share one group."""
 
 import json
 import os
 import pathlib
-import socket
 import subprocess
 import sys
 import textwrap
@@ -35,9 +32,9 @@ _ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
 def _free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    from _rendezvous_port import free_port
+
+    return free_port()
 
 
 def _torchrun(tmp_path, code, nproc = 2, timeout = 120):
@@ -167,7 +164,7 @@ def test_load_vllm_agrees_before_any_retry_and_after_success():
 def test_all_failed_attempt_takes_the_same_next_step_on_every_rank(tmp_path, errors, trials, attempts):
     """load_vllm's real retry loop with an engine that fails once after vLLM's memory MIN."""
     r = _torchrun(tmp_path, f"""
-        import ast, contextlib, json, os, sys, time
+        import ast, contextlib, inspect, json, os, sys, time
         import torch.distributed as dist
         import unsloth_zoo.vllm_utils as vu
         rank = int(os.environ["RANK"])
@@ -177,6 +174,10 @@ def test_all_failed_attempt_takes_the_same_next_step_on_every_rank(tmp_path, err
         loop = next(n for n in ast.walk(load) if isinstance(n, ast.While)
                     and any(isinstance(k, ast.Name) and k.id == "reduces_before" for k in ast.walk(n)))
         ns = dict(vu.__dict__)
+        # load_vllm's parameters at their defaults, so a loop that starts reading one (#3595's
+        # tensor_parallel_size) keeps running here; the explicit locals below still override.
+        ns.update({{k: p.default for k, p in inspect.signature(vu.load_vllm).parameters.items()
+                   if p.default is not inspect.Parameter.empty}})
         calls = []
         def engine(**kwargs):
             calls.append(1)
@@ -191,7 +192,7 @@ def test_all_failed_attempt_takes_the_same_next_step_on_every_rank(tmp_path, err
                   _snapshot_dynamo_engine_registries = lambda: None, _release_failed_vllm_engine = lambda _: None,
                   unsloth_vllm_standby = False, approx_max_num_seqs = 8, max_num_batched_tokens = 128,
                   max_seq_length = 128, enable_lora = False, total_gb = 80.0, gpu_memory_utilization = 0.8,
-                  replayssm_set_runner = False)
+                  replayssm_set_runner = False, config = None)
         start = time.time()
         try:
             exec(compile(ast.Module(body = [loop], type_ignores = []), vu.__file__, "exec"), ns)

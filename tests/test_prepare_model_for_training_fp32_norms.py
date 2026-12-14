@@ -1,6 +1,6 @@
-"""Tests full-FT norm fp32 upcast (dangling else left bf16); norms claimed via _pre_set_compute_dtype are never
-overwritten; UNSLOTH_DISABLE_FLOAT32_UPCAST=1 reverts."""
+"""Full-FT norm fp32 upcast; pre-set norms untouched; UNSLOTH_DISABLE_FLOAT32_UPCAST=1 reverts."""
 import os
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -60,7 +60,6 @@ class _Tiny(nn.Module):
     def __init__(self, dtype=torch.bfloat16, with_bias=False):
         super().__init__()
         self.model = _Inner(with_bias=with_bias)
-        # Tied lm_head: same Parameter object as embed_tokens.weight.
         self.lm_head = nn.Linear(8, 16, bias=False)
         self.lm_head.weight = self.model.embed_tokens.weight
         self.to(dtype)
@@ -108,6 +107,40 @@ def _run(full_finetuning, with_bias=False, env=None,
     return m, _params(m)
 
 
+def test_bf16_full_finetuning_preserves_declared_fp32_weights(monkeypatch):
+    from unsloth_zoo.training_utils import prepare_model_for_training
+
+    monkeypatch.setenv("UNSLOTH_MIXED_PRECISION", "bfloat16")
+    model = nn.Module()
+    model.config = SimpleNamespace(torch_dtype=torch.bfloat16)
+    model.proj = nn.Linear(4, 4)
+    model.gate = nn.Linear(4, 4)
+    model.gate.weight = model.proj.weight  # enumerated under the unlisted name first
+    model.gate.weight.requires_grad_(False)
+    model.router = nn.Sequential(nn.Linear(4, 4))
+    model.other_router = nn.Linear(4, 4)
+    model.lm_head = nn.Linear(4, 4).bfloat16()
+    model._keep_in_fp32_modules_strict = ["gate.weight"]
+    model._keep_in_fp32_modules = ["router", "lm_head"]
+    with torch.no_grad():
+        model.gate.weight.fill_(1.001)  # rounding to bf16 loses the checkpoint value
+    saved = model.gate.weight.detach().clone()
+
+    prepare_model_for_training(
+        model, full_finetuning=True, float32_mixed_precision=False,
+        use_gradient_checkpointing=False, use_reentrant=False,
+    )
+
+    assert model.gate.weight.dtype == torch.float32
+    assert torch.equal(model.gate.weight, saved)
+    assert model.gate.weight is model.proj.weight
+    assert model.gate.weight.requires_grad
+    assert model.router[0].weight.dtype == model.router[0].bias.dtype == torch.float32
+    assert model.gate.bias.dtype == torch.bfloat16
+    assert model.other_router.weight.dtype == torch.bfloat16
+    assert model.lm_head.weight.dtype == torch.bfloat16
+
+
 def test_full_ft_norm_weights_become_fp32():
     m, p = _run(full_finetuning=True)
     for n in (
@@ -140,7 +173,6 @@ def test_full_ft_defers_to_pre_set_compute_dtype_on_norm():
     m, p = _run(full_finetuning=True,
                 tag_pre_set_compute_dtype=("model.layers.0.input_layernorm",))
     assert p["model.layers.0.input_layernorm.weight"].dtype == torch.bfloat16
-    # Untagged norms still upcast.
     assert p["model.norm.weight"].dtype == torch.float32
     assert p["model.layers.0.self_attn.q_norm.weight"].dtype == torch.float32
 
@@ -675,8 +707,7 @@ def test_instance_forward_wrapper_rebinds_on_deepcopy():
 
 
 def test_instance_forward_wrapper_is_picklable():
-    """Instance-forward wrapper must stay picklable: no instance-bound function in __dict__ (torch.load cannot resolve
-    it by import path); forward must be a class attribute rebuilt by __reduce__."""
+    """Picklable: torch.load can't resolve an instance-bound forward; __reduce__ rebuilds it."""
     import io
     from unsloth_zoo.training_utils import _wrap_forward_in_bf16_autocast
     from _pickle_base import PickleBaseNet

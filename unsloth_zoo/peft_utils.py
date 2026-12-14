@@ -34,17 +34,28 @@ import re
 from .log import logger
 from .empty_model import _get_module_attribute
 
-# Leaf names of MoE routers, kept out of automatic LoRA targets; not gate, since D-FINE's gateway.gate is a plain
-# projection (_moe_router_gate_names decides by position).
+# MoE router leaf names, kept out of auto LoRA targets; `gate` decided by position, not name.
 MOE_ROUTER_MODULES = frozenset((
     "router",
+))
+
+SHARED_EXPERT_GATE_MODULES = frozenset((
+    "shared_expert_gate",
 ))
 
 
 # Qwen4Exp (Qwen3.8-Flash-Next): the QSA indexer picks key blocks with an integer top-k, so the LM loss sends its
 # index_qk_proj no gradient (ms-swift also leaves it out of all-linear). Its PLE key_proj / value_proj and the
 # model-level hyper_connection_mixer carry no attention / mlp tag on a text-only load, so they get named branches.
-QWEN4_EXP_MODEL_TYPES = frozenset(("qwen4_exp", "qwen4_exp_text"))
+# Qwen4-35B-A3B (qwen4_moe) is the same architecture under its own model_type.
+QWEN4_EXP_MODEL_TYPES = frozenset(("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"))
+
+# LFM2 ShortConv blocks sit under `conv` (no attention / MLP tag), so their Linears need a named branch.
+LFM2_MODEL_TYPES = frozenset(("lfm2", "lfm2_moe"))
+LFM2_SHORTCONV_LEAVES = ("in_proj", "out_proj")
+
+# Expert leaf names the caller maps onto fused expert parameters (target_parameters) rather than Linear modules.
+_EXPERT_LEAF_NAMES = frozenset(("gate_proj", "up_proj", "down_proj", "gate_up_proj", "w1", "w2", "w3"))
 
 
 def _config_model_types(model):
@@ -79,8 +90,7 @@ def _moe_router_gate_names(model):
     return names
 
 
-# PEFT's _check_lora_target_modules_mamba set, plus nemotron_h_puzzle (Nemotron 3.5 Bolt): its fused Mamba kernel reads
-# out_proj.weight directly, bypassing a LoRA adapter.
+# nemotron_h_puzzle joins PEFT's Mamba types; its fused kernel bypasses LoRA on out_proj.
 MAMBA_MODEL_TYPES = frozenset(("falcon_h1", "mamba", "mamba2", "falcon_mamba", "nemotron_h", "nemotron_h_puzzle"))
 MAMBA_ONLY_LEAVES = frozenset(("out_proj", "conv1d"))
 # Mamba, Mamba2, Nemotron-H name the mixer `mixer`; Falcon-H1, Bamba, Zamba2 `mamba`.
@@ -120,7 +130,6 @@ def _mamba_subtree_exclusion(leaves):
     )
 
 
-# Skip some modules sensitive to quantization
 SKIP_QUANTIZATION_MODULES = [
     "lm_head",
     "multi_modal_projector",    # Llama 3.2 Vision, Pixtral, Llava
@@ -131,6 +140,7 @@ SKIP_QUANTIZATION_MODULES = [
     "mlp.gate",                 # MoE Router
     "block_sparse_moe.gate",    # MoE Router
     "moe.gate",                 # MoE Router (Step-3.7 reads its weight directly)
+    "shared_expert_gate",
     'mamba',
     "audio_tower",              # Gemma3N audio encoder conformer
     "vision_tower",             # Gemma3 vision encoder (SigLIP)
@@ -264,12 +274,10 @@ def get_peft_regex(
     regex_components  = "|".join(regex_components)
 
     match_linear_modules = r"(?:" + "|".join(re.escape(x) for x in only_linear_modules) + r")"
-    # No trailing .*? after the linear group: PEFT re.fullmatch would let attn.proj_drop (a Dropout) match; ending at
-    # the group keeps real Linears and drops same-prefix non-Linears; the dot before it anchors leaf names (bare proj
-    # matched Nemotron-H's Identity fc1_latent_proj, which PEFT rejects).
+    # No trailing .*?: fullmatch would let attn.proj_drop (Dropout) match; the dot anchors leaf
+    # names.
     if regex_model_parts == "":
-        # With no vision/language model part selected (e.g. audio-only finetuning), the standard matcher would match
-        # every attention/mlp leaf, so the base is made inert and only the dedicated audio branches below apply.
+        # Audio-only: base matcher would hit every attn/mlp leaf, so only audio branches apply.
         regex_matcher = r"(?!x)x"  # never matches
     else:
         regex_matcher = \
@@ -288,22 +296,9 @@ def get_peft_regex(
         pass
     pass
 
-    # Gemma 4 / Gemma 3N keep the visual/audio path in flat embedder Linears
-    # (embed_vision.embedding_projection, embed_audio.embedding_projection,
-    # vision_embedder.patch_dense, vision_tower.patch_embedder.input_proj) and a
-    # conformer audio_tower whose ffw_layer_* / lconv1d.linear_* / attention.post
-    # leaves carry no attn/mlp component token, so the standard matcher above can
-    # never select them. Add dedicated name-anchored branches, gated on the
-    # vision/audio flags, scoped to the attention/mlp flags, and -- when an explicit
-    # target_modules list is given -- intersected with it. Each branch is appended
-    # only if it re.fullmatch-es a Linear in THIS model (matching PEFT's own matcher).
-    # Some of these leaf names are NOT Gemma-exclusive: empty_model.py also lists
-    # embed_vision.embedding_projection / vision_tower.patch_embedder.input_proj as
-    # Mistral3 components, so a name-only match could change a non-Gemma target set.
-    # Gate the whole block on the Gemma 4 / Gemma 3N model families (via model_type /
-    # architectures) so every other architecture's regex stays byte-identical.
-    # Leading ".*?"; no trailing ".*?" (a real Linear leaf terminates the match);
-    # "(?:\.linear)?" also covers Gemma4ClippableLinear ".linear" children.
+    # Gemma 3N/4 audio/vision Linears lack attn/mlp tags: add name-anchored branches, appended only
+    # if fullmatch hits a Linear, gated on Gemma model_type so other archs stay byte-identical;
+    # scoped to attn/mlp and any explicit target_modules; Mistral3 shares some leaf names.
     def _scoped(leaves):
         if target_modules is not None:
             return [x for x in leaves if x in only_linear_modules]
@@ -320,9 +315,7 @@ def get_peft_regex(
     )
 
     def _linear_aware_branches(cores):
-        # Branch only on the real nn.Linear per core (bare module or .linear child of a Gemma4ClippableLinear wrapper);
-        # a blanket optional .linear would also match the wrapper and double-process the inner Linear; checking each
-        # core against linear_modules keeps Gemma 3N and Gemma 4 correct.
+        # Only real nn.Linear cores: optional .linear would double-process the inner Linear.
         out = []
         for core in cores:
             if any(re.fullmatch(r".*?" + core + r"\.linear", name, flags = re.DOTALL) for name in linear_modules):
@@ -377,8 +370,11 @@ def get_peft_regex(
         qwen4_cores += [r"\bhyper_connection_mixer\." + re.escape(x)
                         for x in _scoped(["input_mix_weight_down", "input_mix_weight_up"])]
         candidate_branches += _linear_aware_branches(qwen4_cores)
-    # DeepSeek-V4.1 (community port): the engram's wkv (layers.N.engram.wkv) has no attention / mlp ancestor; it is the
-    # memory branch's input projection, so it follows the language + mlp flags.
+    # ShortConv replaces attention on LFM2 conv layers, so it follows the language / attention flags.
+    if (_config_model_types(model) & LFM2_MODEL_TYPES) and finetune_language_layers and finetune_attention_modules:
+        lfm2_cores = [r"\blayers\.\d+\.conv\." + re.escape(x) for x in _scoped(list(LFM2_SHORTCONV_LEAVES))]
+        candidate_branches += _linear_aware_branches(lfm2_cores)
+    # DeepSeek-V4.1 engram wkv: no attn/mlp ancestor, so it follows the language/mlp flags.
     _dsv41_engram = [
         name + ".wkv" for name, module in model.named_modules()
         if type(module).__name__ == "DeepseekV41Engram"
@@ -394,9 +390,8 @@ def get_peft_regex(
         regex_matcher = r"(?:" + regex_matcher + r")|" + "|".join(extra_branches)
     pass
 
-    # Fallback, only for a requested vision/language part with no match (e.g. untagged VLM vision modules), drops the
-    # model-part requirement; never for audio-only, which would pull in the whole language stack; fullmatch since
-    # re.search would match CSM's depth_decoder.model.layers., which PEFT rejects.
+    # Fallback for unmatched vision/language part, dropping the part check; never audio-only (pulls
+    # in language stack); fullmatch, not re.search (hits CSM's depth_decoder; PEFT rejects).
     if regex_model_parts != "":
         check = any(re.fullmatch(regex_matcher, name, flags = re.DOTALL) for name in linear_modules)
         if not check:
@@ -454,8 +449,7 @@ def get_peft_regex(
                 f"{indexers[0]}; the integer top-k sends them no gradient, so these adapters will not train."
             )
             indexers = []
-    # DeepSeek-V4.1's CSA indexer only picks integer top-k entries: the LM loss never reaches it, so an adapter there
-    # never trains. Only an explicit target_modules list selects it.
+    # DeepSeek-V4.1 indexer: integer top-k, no LM-loss gradient; only explicit target_modules.
     indexer_prefixes = tuple(
         name + "." for name, module in model.named_modules()
         if type(module).__name__ == "DeepseekV41Indexer"
@@ -470,7 +464,18 @@ def get_peft_regex(
             f"Unsloth: leaving {len(indexer_linears)} DeepSeek-V4.1 sparse indexer projection(s) out of the LoRA "
             f"targets, e.g. {indexer_linears[0]}: its top-k selection gets no gradient from the LM loss."
         )
-    excluded = placeholders + router_gates + indexers + indexer_linears
+    # Linear(H, 1) gate: a rank-r adapter would dwarf it, so only explicit target_modules trains it.
+    shared_expert_gates = [] if target_modules is not None else [
+        name for name in linear_modules
+        if name.rsplit(".", 1)[-1] in SHARED_EXPERT_GATE_MODULES
+        and re.fullmatch(regex_matcher, name, flags = re.DOTALL)
+    ]
+    if shared_expert_gates:
+        logger.info(
+            f"Unsloth: leaving {len(shared_expert_gates)} MoE shared expert gate(s) out of the LoRA targets, "
+            f"e.g. {shared_expert_gates[0]}. Add \"shared_expert_gate\" to target_modules to train them."
+        )
+    excluded = placeholders + router_gates + shared_expert_gates + indexers + indexer_linears
     if excluded:
         regex_matcher = (
             r"(?!(?:" + "|".join(re.escape(x) for x in excluded) + r")$)(?:" + regex_matcher + r")"
@@ -489,7 +494,55 @@ def get_peft_regex(
     pass
     if mamba_nested_exclusion is not None:
         regex_matcher = mamba_nested_exclusion + r"(?:" + regex_matcher + r")"
+    if target_modules is not None:
+        _warn_dropped_target_modules(model, target_modules, regex_matcher, linear_modules)
     return regex_matcher
+pass
+
+
+def _warn_dropped_target_modules(model, target_modules, regex_matcher, linear_modules):
+    """Warn about requested leaves that select no Linear once the regex is built, instead of dropping them silently."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    def _names(leaf, names):
+        dotted = "." + leaf + "."
+        return any(dotted in ("." + name + ".") for name in names)
+
+    matched = [name for name in linear_modules if re.fullmatch(regex_matcher, name, flags = re.DOTALL)]
+    other_names = [name for name, _ in model.named_modules()]
+    has_experts = any(".experts." in ("." + name + ".") for name in other_names)
+    other_names += [name for name, _ in model.named_parameters()]
+
+    left_out, not_found = [], []
+    for leaf in dict.fromkeys(str(x) for x in target_modules):
+        if _names(leaf, matched):
+            continue
+        named = [name for name in linear_modules if _names(leaf, [name])]
+        if named and all(".experts." in ("." + name + ".") for name in named):
+            # Native per-expert Linears (Qwen3-MoE on transformers 4.x, Mixtral): the caller widens to them.
+            continue
+        if named:
+            # The attention / MLP / layer-family filters left every instance out.
+            left_out.append(leaf)
+        elif (has_experts and leaf in _EXPERT_LEAF_NAMES) or _names(leaf, other_names):
+            # Fused experts / non-Linear modules: handled or rejected by the caller.
+            continue
+        else:
+            not_found.append(leaf)
+    if not left_out and not not_found:
+        return
+    config = getattr(model, "config", None)
+    arch = str(getattr(config, "model_type", "") or type(model).__name__)
+    if left_out:
+        logger.warning(
+            f"Unsloth: target_modules {left_out} name Linear layers of this {arch} model, but none of them sit under "
+            f"a module the finetune_(vision|language|attention|mlp) filters select, so they get no LoRA adapter. "
+            f"Pass a regex string or check the finetune_* flags to train them."
+        )
+    if not_found:
+        logger.warning(
+            f"Unsloth: target_modules {not_found} match no module in this {arch} model, so they get no LoRA "
+            f"adapter. Check the names against model.named_modules()."
+        )
 pass
 
 
@@ -734,8 +787,7 @@ def requires_grad_for_gradient_checkpointing(model):
     pass
 
     def requires_grad_post_hook_eager(module, input, output):
-        # Skipped while compiling: the requires_grad flip is a needless graph break in Gemma 3N's compiled multimodal
-        # embedder (its LoRA projection follows); Dia's encoder runs eager.
+        # Skipped when compiling: requires_grad flip is a graph break in Gemma 3N's embedder.
         if torch.compiler.is_compiling(): return
         requires_grad_post_hook(module, input, output)
     pass
@@ -785,8 +837,7 @@ def requires_grad_for_gradient_checkpointing(model):
     def collect_hook_targets():
         hook_targets = OrderedDict()
         fallback_targets = OrderedDict()
-        # id(forward) -> (forward, source): every LoRA weight walks up to the same ancestors.
-        # Holding the function keeps its id from being reused within this call.
+        # Maps id(forward) to (forward, source); holding forward stops its id being reused.
         forward_sources = {}
 
         for name, param in model.named_parameters():
@@ -802,7 +853,6 @@ def requires_grad_for_gradient_checkpointing(model):
             fallback_name = None
             fallback_module = None
 
-            # Try getting previous parent module
             for j in range(len(name_components)-1, 0, -1):
                 name_curr = name_components[j]
                 name_pre  = "model." + ".".join(name_components[:j])
@@ -822,7 +872,6 @@ def requires_grad_for_gradient_checkpointing(model):
                     forward = cached[1]
                     if forward is None: continue
 
-                    # Normal self.language_model(...)
                     if f"self.{name_curr}(" in forward:
                         final_where = j + 1
                         break
@@ -883,7 +932,6 @@ def requires_grad_for_gradient_checkpointing(model):
 
         still_need_patching = True
         if hasattr(module, "get_input_embeddings"):
-            # Use forward hook after Embedding() is called
             embeddings = None
             try:
                 embeddings = module.get_input_embeddings()
@@ -931,7 +979,6 @@ def requires_grad_for_gradient_checkpointing(model):
         pass
 
         if still_need_patching:
-            # Use forward pre hook before module is called
             register_other_hooks(
                 "requires_grad_pre_hook",
                 "requires_grad_pre_hook",

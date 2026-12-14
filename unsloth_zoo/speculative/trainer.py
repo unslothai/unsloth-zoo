@@ -81,8 +81,12 @@ def _shift_window(tensor, start, length, fill):
     return out
 
 
+def _teacher_chunk_rows(w, args):
+    return max(1, min(args.mtp_chunk_size, losses.LOGITS_BUDGET_BYTES // (w.shape[0] * w.element_size())))
+
+
 def mtp_step_losses(head, parts, final_hidden, input_ids, attention_mask, data_labels, args, normalizer = None,
-                    head_hidden = None):
+                    head_hidden = None, teacher_chunks = None):
     """Weighted MTP loss and per-step (loss, n_tokens, n_correct); normalizer = supervised tokens in the accumulated
     batch, so microbatches are weighted by tokens, not means; chain p starts from (final_hidden[p-1], x[p]); step k
     predicts x[p+k+1] with teacher final_hidden[:, p+k]."""
@@ -97,6 +101,23 @@ def mtp_step_losses(head, parts, final_hidden, input_ids, attention_mask, data_l
     # The effective head: an unmerged LoRA on the target's lm_head is part of the teacher (and the draft).
     target_lm_head_weight = effective_lm_head_weight(parts["lm_head"])
     supervised = data_labels != -100
+    teacher_ids_all = None
+    if args.mtp_label_source == "teacher":
+        # One [rows, V] projection shared by all depths; same logits budget as chunked_lm_loss.
+        w = target_lm_head_weight
+        rows = _teacher_chunk_rows(w, args)
+        with torch.no_grad():
+            chunks = final_hidden.reshape(-1, final_hidden.shape[-1]).split(rows)
+            live = None
+            if teacher_chunks is not None and teacher_chunks[0] == rows and final_hidden.shape[:2] == data_labels.shape:
+                live = teacher_chunks[1]
+            # Skip only whole chunks so every used argmax sees the same GEMM shape and row order.
+            teacher_ids_all = torch.cat([
+                (chunk.to(device = w.device, dtype = w.dtype) @ w.T).argmax(-1)
+                if live is None or live[i] else torch.zeros(chunk.shape[0], dtype = torch.long, device = w.device)
+                for i, chunk in enumerate(chunks)
+            ]).view(final_hidden.shape[:2])
+            # Rows past the end are zero hidden states (all-zero logits, argmax 0); their labels are -100.
     total = final_hidden.new_zeros((), dtype = torch.float32)
     stats = []
     for k, (step, weight) in enumerate(zip(steps, weights)):
@@ -109,18 +130,10 @@ def mtp_step_losses(head, parts, final_hidden, input_ids, attention_mask, data_l
         keep = _shift_window(supervised, k + 1, length, False)
         labels = torch.where(keep, labels, torch.full_like(labels, -100))
         teacher_hidden = None
-        if args.mtp_loss_type != "ce" or args.mtp_label_source == "teacher":
+        if args.mtp_loss_type != "ce":
             teacher_hidden = _shift_window(final_hidden, k, length, 0).reshape(-1, final_hidden.shape[-1])
-        if args.mtp_label_source == "teacher":
-            # Same logits budget as chunked_lm_loss: one [rows, V] projection per chunk.
-            per_row = target_lm_head_weight.shape[0] * target_lm_head_weight.element_size()
-            rows = max(1, min(args.mtp_chunk_size, losses.LOGITS_BUDGET_BYTES // per_row))
-            with torch.no_grad():
-                w = target_lm_head_weight
-                teacher_ids = torch.cat([
-                    (chunk.to(device = w.device, dtype = w.dtype) @ w.T).argmax(-1).to(labels.device)
-                    for chunk in teacher_hidden.split(rows)
-                ]).view_as(labels)
+        if teacher_ids_all is not None:
+            teacher_ids = _shift_window(teacher_ids_all, k, length, 0).to(labels.device).view_as(labels)
             labels = torch.where(labels != -100, teacher_ids, labels)
         loss_sum, n_tokens, n_correct = chunked_lm_loss(
             hidden.reshape(-1, hidden.shape[-1]),
@@ -138,8 +151,7 @@ def mtp_step_losses(head, parts, final_hidden, input_ids, attention_mask, data_l
 
 
 def token_average_scale(trainer, num_items_in_batch):
-    """Scale Trainer.compute_loss applies to a loss when num_items_in_batch counts tokens across ranks (DDP's gradient
-    mean cancels it); compute_loss overrides must match."""
+    """Scale if ranks count tokens (DDP's mean cancels it); compute_loss overrides must match."""
     args = trainer.args
     if num_items_in_batch is None or not getattr(args, "average_tokens_across_devices", False):
         return 1
@@ -176,13 +188,26 @@ class UnslothMTPTrainer(Trainer):
         super().__init__(model = model, args = args, **kwargs)
         # compute_loss normalizes by num_items_in_batch itself, so the Trainer must not also divide by GA.
         self.model_accepts_loss_kwargs = True
+        # Set after init (unsloth's Trainer.__init__ wrapper clears it): without it GA averages microbatch means.
+        self.model._unsloth_num_items_labels = "shifted"
         self._mtp_log = []
 
     def compute_loss(self, model, inputs, return_outputs = False, num_items_in_batch = None):
         input_ids = inputs["input_ids"]
         attention_mask = inputs.get("attention_mask")
         data_labels = inputs.get("labels", input_ids)
-        if attention_mask is not None and bool((attention_mask[:, 0] == 0).any()):
+        teacher_chunks = None
+        left_pad = (attention_mask[:, 0] == 0).any() if attention_mask is not None else False
+        if (self.args.mtp_label_source == "teacher" and attention_mask is not None
+                and data_labels.shape == input_ids.shape and data_labels.device == attention_mask.device):
+            w = getattr(self.target_parts["lm_head"], "weight", None)
+            if type(w) in (torch.Tensor, torch.nn.Parameter) and data_labels.numel() > (rows := _teacher_chunk_rows(w, self.args)):
+                # At every depth, teacher position j can be used only for supervised label j+1.
+                needed = _shift_window(data_labels != -100, 1, input_ids.shape[1], False).flatten()
+                live = torch.nn.functional.pad(needed, (0, -needed.numel() % rows)).view(-1, rows).any(1)
+                left_pad, *flags = torch.cat([left_pad.view(1), live]).tolist()
+                teacher_chunks = (rows, flags)
+        if left_pad:
             raise ValueError("Unsloth: UnslothMTPTrainer needs right-padded batches (left padding misaligns MTP positions).")
         head_module = getattr(model, "module", model)
         pre_norm = getattr(head_module, "h_source", "final") == "last_layer"
@@ -197,7 +222,7 @@ class UnslothMTPTrainer(Trainer):
             normalizer = torch.as_tensor(num_items_in_batch, device = param.device, dtype = torch.float32).clamp(min = 1)
         loss, stats = mtp_step_losses(
             model, self.target_parts, final_hidden, input_ids, attention_mask, data_labels, self.args,
-            normalizer = normalizer, head_hidden = head_hidden,
+            normalizer = normalizer, head_hidden = head_hidden, teacher_chunks = teacher_chunks,
         )
         if model.training:
             self._mtp_log.append(stats)

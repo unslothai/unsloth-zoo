@@ -25,12 +25,15 @@ import torch
 
 from unsloth_zoo import rl_replacements as rr
 
-_ENVS = ("UNSLOTH_GRPO_CHUNKED_LOGPROBS", "UNSLOTH_VLLM_FP32_LM_HEAD", "UNSLOTH_GRPO_LOGPROB_RECOMPUTE")
+_ENVS = ("UNSLOTH_GRPO_CHUNKED_LOGPROBS", "UNSLOTH_VLLM_FP32_LM_HEAD", "UNSLOTH_GRPO_LOGPROB_RECOMPUTE",
+         "UNSLOTH_GRPO_KEPT_SET_RECOMPUTE")
 
 _CASES = {
     "default": ({}, {}),
     "fp32_head": ({"UNSLOTH_VLLM_FP32_LM_HEAD": "1"}, {}),
     "truncated_support": ({}, {"support_top_k": 20}),
+    # The kept-set scorer's kill switch restores the old one, which keeps every chunk's logits.
+    "kept_set_kill": ({"UNSLOTH_GRPO_KEPT_SET_RECOMPUTE": "0"}, {"support_top_k": 20}),
     "kill_switch": ({"UNSLOTH_GRPO_CHUNKED_LOGPROBS": "0"}, {}),
 }
 
@@ -38,6 +41,8 @@ _CASES = {
 def _set_env(monkeypatch, env):
     for name in _ENVS:
         monkeypatch.delenv(name, raising = False)
+    # Unset is on for CUDA hosts: pin it off so each case names the head precision it tests.
+    monkeypatch.setenv("UNSLOTH_VLLM_FP32_LM_HEAD", "0")
     for name, value in env.items():
         monkeypatch.setenv(name, value)
 
@@ -51,6 +56,24 @@ def _efficient_log_softmax(support, scorer):
           "chunked_hidden_states_selective_log_softmax": scorer}
     exec(textwrap.dedent(src[start:end]), ns)
     return ns
+
+
+@pytest.fixture(autouse = True)
+def _fp32_head_without_fused_fp32_logits(monkeypatch):
+    # Pins the hosts whose fused kernels give 16-bit logits (CPU, ROCm): there an fp32 head takes the old scorer.
+    from unsloth_zoo.fused_losses import chunked_logprob as cl
+    monkeypatch.setattr(cl, "_FUSED_FP32_LOGITS", False)
+
+
+def test_fp32_head_keeps_the_fused_scorer_where_it_is_float32_out(monkeypatch):
+    from unsloth_zoo.fused_losses import chunked_logprob as cl
+    _set_env(monkeypatch, {})
+    monkeypatch.setattr(cl, "_FUSED_FP32_LOGITS", True)
+    assert not rr.grpo_scorer_keeps_logits(fp32_lm_head = True)
+    monkeypatch.setenv("UNSLOTH_VLLM_FP32_LM_HEAD", "1")
+    assert not rr.grpo_scorer_keeps_logits()
+    # A CPU head gets 16-bit fused logits: the fp32 head takes the old scorer there.
+    assert rr.grpo_scorer_keeps_logits(lm_head = torch.zeros(4, 2))
 
 
 def test_grpo_scorer_keeps_logits_truth_table(monkeypatch):
@@ -71,13 +94,15 @@ def test_grpo_scorer_keeps_logits_truth_table(monkeypatch):
     ("default", 2000, 2, False, False),
     ("default", 100, 16, False, False),
     ("fp32_head", 2000, 2, False, True),
-    ("truncated_support", 2000, 2, False, True),
+    ("truncated_support", 2000, 2, False, False),
+    ("kept_set_kill", 2000, 2, False, True),
     ("kill_switch", 2000, 2, False, True),
     ("kill_switch", 100, 16, False, True),
     ("kill_switch", 100, 4, False, False),
     ("kill_switch", 100, 1, False, False),
     ("kill_switch", 2000, 2, True, False),
-    ("truncated_support", 2000, 2, True, True),
+    ("truncated_support", 2000, 2, True, False),
+    ("kept_set_kill", 2000, 2, True, True),
 ])
 def test_efficient_log_softmax_offloads_only_for_the_old_scorer(monkeypatch, case, length, batch, recompute, offloaded):
     env, support = _CASES[case]

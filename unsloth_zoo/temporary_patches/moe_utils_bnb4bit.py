@@ -357,8 +357,7 @@ _LOGGED_BACKENDS = set()
 
 
 def _log_moe_bnb4bit_backend_once(experts_module, message: str):
-    # Not while tracing: Dynamo guards on the set, so the first traced add makes gradient checkpoint recompute pick a
-    # different graph (CheckpointError on first backward).
+    # Not while tracing: Dynamo guards the set, so the recompute differs (CheckpointError).
     if torch.compiler.is_compiling():
         return
     key = (id(type(experts_module)), message)
@@ -492,10 +491,9 @@ def _forward_generic_experts_eagerly(resolve_backend, self, hidden_states, top_k
     """Kept out of compiled regions: traced there, the backend recomputed a different graph under
     gradient checkpointing (CheckpointError). Unsloth's per-layer block compile keeps one graph per
     layer across the recompute, so inside it (UNSLOTH_DECODE_COMPILE set) the backend is traced,
-    resolved ahead of time: the resolver's cache-file checks are not traceable."""
-    backend = None
-    if torch.compiler.is_compiling():
-        backend = _moe_utils._CACHED_FORWARD_MOE_BACKEND
+    resolved ahead of time: the resolver's cache-file checks are not traceable. Eager calls reuse it
+    too: the resolver re-reads moe_utils.py per call."""
+    backend = _moe_utils._CACHED_FORWARD_MOE_BACKEND
     if backend is None:
         backend = resolve_backend()
     return backend(self, hidden_states, top_k_index, top_k_weights)
@@ -771,8 +769,7 @@ pass
 
 
 # ============================================================================
-# PEFT LoRA support for stacked-MoE bnb 4-bit experts: exposes the logical 3-D shape to ParamWrapper; merge/unmerge runs
-# dequant, add, requant so merge_and_unload() works on packed storage.
+# PEFT LoRA for stacked-MoE bnb 4-bit experts: logical 3-D shape; merge dequant-add-requant.
 # ============================================================================
 
 class _ParamShapeProxy:
@@ -793,8 +790,7 @@ class _ParamShapeProxy:
 
     @property
     def dtype(self):
-        # Report the pre-quant compute dtype as param.dtype so PEFT's tensor.to(param.dtype) casts do not truncate bf16
-        # LoRA deltas to the uint8 packed storage dtype.
+        # param.dtype: pre-quant compute dtype, so PEFT casts never truncate bf16 LoRA deltas.
         quant_state = getattr(self._param, "quant_state", None)
         qs_dtype = getattr(quant_state, "dtype", None) if quant_state is not None else None
         if qs_dtype is not None and (qs_dtype.is_floating_point or qs_dtype.is_complex):

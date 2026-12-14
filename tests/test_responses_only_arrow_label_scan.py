@@ -22,6 +22,7 @@ import types
 import pytest
 from datasets import Dataset, Features, Sequence, Value, concatenate_datasets
 
+import unsloth_zoo.dataset_num_proc as dataset_num_proc
 import unsloth_zoo.dataset_utils as dataset_utils
 from unsloth_zoo.dataset_utils import _fully_masked_rows_from_arrow, train_on_responses_only
 
@@ -143,6 +144,8 @@ def _mask(dataset):
 
 @pytest.mark.parametrize("fmt", [None, "numpy", "torch"])
 def test_masked_split_matches_the_row_by_row_scan(monkeypatch, fmt, capsys):
+    # Worker count must not read free RAM per call, or a dip warns in only one compared log.
+    monkeypatch.setenv(dataset_num_proc.NUM_PROC_ENV_VAR, "0")
     dataset = Dataset.from_dict({"input_ids": _token_rows(4000, 5)})
     if fmt is not None: dataset = dataset.with_format(fmt)
     try:

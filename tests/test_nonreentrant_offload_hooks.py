@@ -33,7 +33,31 @@ def test_cpu_tensors_and_frozen_inputs_pass_through(gc_module):
     frozen = torch.ones(4)
     assert offloader.unpack(offloader.pack(frozen)) is frozen
     live = torch.ones(4, requires_grad = True)
-    assert offloader.unpack(offloader.pack(live)) is live
+    back = offloader.unpack(offloader.pack(live))
+    assert back.data_ptr() == live.data_ptr() and not back.requires_grad
+
+
+def test_host_tensor_saved_on_its_own_node_is_freed_without_backward(gc_module):
+    # sigmoid saves its own output: returned live, a CPU save holds its own node and a forward dropped
+    # without backward (eval under grad, an aborted step) is never freed.
+    import gc
+
+    from torch.multiprocessing.reductions import StorageWeakRef
+
+    offloader = gc_module.NonReentrantActivationOffloader(stream_mode = False)
+    x = torch.randn(16, 16, requires_grad = True)
+    with offloader.hooks():
+        y = torch.sigmoid(x * 2)
+    saved = StorageWeakRef(y.untyped_storage())
+    del y
+    gc.collect()
+    assert saved.expired(), "a dropped CPU forward outlived its last reference"
+    # Backward through the host shortcut still matches a plain forward.
+    with offloader.hooks():
+        torch.sigmoid(x * 2).sum().backward()
+    x2 = x.detach().requires_grad_()
+    torch.sigmoid(x2 * 2).sum().backward()
+    torch.testing.assert_close(x.grad, x2.grad)
 
 
 def test_stream_backend_is_opt_in(gc_module, monkeypatch):
@@ -442,6 +466,7 @@ def fake_cuda(gc_module, monkeypatch):
 
 def _pack_on_side_stream(gc_module, alloc_stream):
     offloader = gc_module.NonReentrantActivationOffloader(stream_mode = False)
+    offloader.snapshot = False  # these follow the copy source's own lifetime (the snapshot would stand in for it)
     record = gc_module._OffloadedActivation(None, 0)
     guards = []
     x = _Source(alloc_stream, guards)
@@ -459,6 +484,21 @@ def test_d2h_source_is_reused_only_after_its_copy(gc_module, fake_cuda, same_str
     # The usual case costs no delayed reuse: nothing is recorded on the side stream.
     assert fake_cuda["side"] not in uses
     assert uses == ([] if same_stream else [fake_cuda["current"]])
+
+
+@pytest.mark.parametrize("same_stream", [True, False])
+def test_a_snapshot_source_is_reused_only_after_its_clone(gc_module, fake_cuda, same_stream):
+    alloc = fake_cuda["current"] if same_stream else _Stream("producer")
+    offloader = gc_module.NonReentrantActivationOffloader(stream_mode = False)
+    assert offloader.snapshot
+    record = gc_module._OffloadedActivation(None, 0)
+    x = _Source(alloc, [fake_cuda["current"]])  # the clone reads x on the compute stream
+    x.clone = lambda: _Source(fake_cuda["current"], [])
+    freed = x.freed
+    offloader._to_host(record, x)
+    del x  # the caller drops the source right after the pack; the keepalive holds only the clone
+    assert freed == [True]
+    offloader._drain()
 
 
 @pytest.mark.parametrize("same_stream", [True, False])

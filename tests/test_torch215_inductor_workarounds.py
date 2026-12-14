@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Inductor mix-order reduction (2.10-2.14) and rand4x dropout (2.13-2.14) are off on those releases only,
-fixed in torch 2.15, and left alone when the user opts back in."""
+"""Mix-order (2.10-2.14) and rand4x dropout (2.13-2.14) are off until 2.15 unless opted in."""
 
 import os
 import subprocess
@@ -60,6 +59,19 @@ def test_mix_order_reduction_off_only_where_buggy():
     else:
         assert config.triton.mix_order_reduction is True
         assert "triton.mix_order_reduction" not in torch_compile_options
+
+
+def test_mix_order_reduction_off_on_every_thread():
+    import threading
+    import torch._inductor.config as config
+    import unsloth_zoo.temporary_patches.common  # noqa: F401
+    if not _has_mix_order() or not (2, 10) <= _minor() < (2, 15):
+        pytest.skip("mix-order reduction is left on here")
+    seen = []
+    thread = threading.Thread(target = lambda: seen.append(config.triton.mix_order_reduction))
+    thread.start()
+    thread.join()
+    assert seen == [False]
 
 
 def test_compiled_cuda_dropout_never_uses_rand4x():

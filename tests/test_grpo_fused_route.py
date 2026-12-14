@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""grpo_accumulated_loss routed through fused_linear_grpo_loss against the log-prob route (fused_linear_logprobs +
-UnslothEfficientGRPO + UnslothGRPOEntropyBonus): loss, metrics and every parameter gradient, on the padded and the
-sequence-packed forward, plus the routing decisions."""
+"""fused_linear_grpo_loss route must match the log-prob route: loss, metrics and gradients."""
 import math
 import os
 import types
@@ -70,7 +68,7 @@ class _Model(torch.nn.Module):
 def _trainer(model, beta = 0.0, scaler = None, entropy_coef = 0.0, use_vllm = False, is_correction = False,
              importance_sampling_level = "token", **extra):
     args = types.SimpleNamespace(
-        unsloth_grpo_mini_batch = 2, unsloth_logit_chunk_multiplier = 1, steps_per_generation = 2,
+        unsloth_grpo_mini_batch = extra.pop("mini_batch", 2), unsloth_logit_chunk_multiplier = 1, steps_per_generation = 2,
         use_bias_correction_kl = extra.pop("use_bias_correction_kl", False), top_entropy_quantile = 1.0,
         entropy_coef = entropy_coef, use_adaptive_entropy = False,
         vllm_importance_sampling_mode = extra.pop("vllm_importance_sampling_mode", "token_truncate"),
@@ -119,6 +117,8 @@ def _run(fused, monkeypatch, *, loss_type = "grpo", old = None, ref = None, samp
     monkeypatch.setenv("UNSLOTH_GRPO_PREFIX_GROUPER", "0" if pg_funcs is None else "1")
     model = _Model(head_grad, bias).to(DEVICE)
     model.device = DEVICE
+    # Packing and PrefixGrouper only run within one mini-batch's tokens: one split keeps them on.
+    trainer_kwargs.setdefault("mini_batch", 1 if packed or pg_funcs is not None else 2)
     trainer = _trainer(model, **trainer_kwargs)
     if completion_mask is None:
         completion_mask = (input_ids[:, -ltk:] != 0).long()
@@ -193,7 +193,7 @@ def test_entropy_bonus_folds_into_the_loss(monkeypatch, packed, loss_type):
              entropy_coef = 0.05)
 
 
-def _prefix_grouper_funcs():
+def _prefix_grouper_funcs(monkeypatch):
     """unsloth's PrefixGrouper layout builder, loaded from its own file (importing unsloth needs a GPU stack)."""
     import importlib.util
     import sys
@@ -216,6 +216,10 @@ def _prefix_grouper_funcs():
             s.loader.exec_module(m)
         mods[name] = sys.modules[full]
     pg = mods["prefix_grouper"]
+    # unsloth#18405 keeps calls saving under ~1024 prompt tokens on the packed path; this
+    # 2 x 3 fixture saves a handful, and what is under test is the grouped forward itself.
+    if hasattr(pg, "_MIN_SAVED"):
+        monkeypatch.setattr(pg, "_MIN_SAVED", 0)
     built = []
 
     def build(*args, **kwargs):
@@ -242,7 +246,7 @@ PG_LTK = 4
     ("grpo", 0.04, False), ("dapo", 0.0, True), ("cispo", 0.04, False), ("sapo", 0.02, False),
 ])
 def test_prefix_grouper_forward_matches_log_prob_route(monkeypatch, loss_type, beta, bias):
-    funcs, built = _prefix_grouper_funcs()
+    funcs, built = _prefix_grouper_funcs(monkeypatch)
     old, ref, _, adv = _side_inputs(input_ids = PG_IDS, ltk = PG_LTK)
     before = _Model.pg_forwards
     _compare(monkeypatch, loss_type = loss_type, beta = beta, old = old, ref = ref, adv = adv, bias = bias,
@@ -378,7 +382,12 @@ def test_route_switches(monkeypatch):
     assert not rr.grpo_fused_route_ok(ok)
     monkeypatch.setenv("UNSLOTH_GRPO_LOGPROB_RECOMPUTE", "0")
     monkeypatch.setenv("UNSLOTH_VLLM_FP32_LM_HEAD", "1")
+    # An fp32 head keeps the fused route only where its logits are already float32-out.
+    from unsloth_zoo.fused_losses import chunked_logprob as cl
+    monkeypatch.setattr(cl, "_FUSED_FP32_LOGITS", False)
     assert not rr.grpo_fused_route_ok(ok)
+    monkeypatch.setattr(cl, "_FUSED_FP32_LOGITS", True)
+    assert rr.grpo_fused_route_ok(ok)
     monkeypatch.setenv("UNSLOTH_VLLM_FP32_LM_HEAD", "0")
     monkeypatch.setenv("UNSLOTH_GRPO_CHUNKED_LOGPROBS", "0")
     assert not rr.grpo_fused_route_ok(ok)

@@ -141,8 +141,7 @@ def test_swap_between_generations_rebuilds(proj, what):
 @pytest.mark.parametrize("proj", ["gate_up_projs", "down_projs"])
 @pytest.mark.parametrize("what", ["module", "weight"])
 def test_registered_replacement_inside_an_epoch_rebuilds(proj, what):
-    # setattr of a Module / Parameter (how PEFT merges and unloads replace layers) starts a new epoch, even on the
-    # same cache between two one-token steps.
+    # Setattr of a Module or Parameter (PEFT merge/unload) starts a new epoch, even mid-cache.
     ex = _Experts(True).eval()
     mid = E // 2
     cache = _Cache()
@@ -158,8 +157,7 @@ def test_registered_replacement_inside_an_epoch_rebuilds(proj, what):
 
 @needs_cuda
 def test_moved_or_requantized_first_expert_inside_an_epoch_rebuilds():
-    # .data / quant_state surgery registers nothing; the sentinel watches the first expert of each list, which a
-    # move (.to / .cuda) or a requantization of all experts always changes.
+    # .data/quant_state edits go unregistered; first-expert sentinel sees moves and requants.
     ex = _Experts(True).eval()
     cache = _Cache()
     with torch.no_grad():
@@ -206,8 +204,7 @@ def test_generate_and_cache_reset_start_a_new_epoch(monkeypatch):
 @pytest.mark.parametrize("proj", ["gate_up_projs", "down_projs"])
 @pytest.mark.parametrize("what", ["module", "weight"])
 def test_registration_after_the_steps_epoch_capture_rebuilds(proj, what):
-    # The decode loop captures the epoch once per token, before its layers run: a replacement registered after
-    # that capture (a hook inside the step) must not be served from the old tables.
+    # Epoch is captured per token before layers; a replacement registered later must rebuild.
     ex = _Experts(True).eval()
     mid = E // 2
     cache = _Cache()
@@ -226,8 +223,7 @@ def test_registration_after_the_steps_epoch_capture_rebuilds(proj, what):
 @needs_cuda
 @pytest.mark.parametrize("proj", ["gate_up_projs", "down_projs"])
 def test_in_place_change_before_a_cache_reset_rebuilds(proj):
-    # quant_state surgery in place registers nothing; the next generation (here: the reused cache's reset) checks
-    # every expert again.
+    # In-place quant_state edits register nothing; the next cache reset rechecks all experts.
     cache_utils = pytest.importorskip("transformers.cache_utils")
     ex = _Experts(True).eval()
     mid = E // 2

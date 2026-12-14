@@ -46,8 +46,7 @@ def _count(kind, model_type):
 
 
 def _q_ranges(q_len, per_row):
-    """Query chunks for the indexers; under torch.compile a single chunk, since a loop over the sequence length
-    specialises one graph per length and mark_dynamic fails."""
+    """Under torch.compile: one chunk (a loop specialises per length; mark_dynamic fails)."""
     if torch.compiler.is_compiling():
         return [(0, q_len)]
     chunk = _q_chunk(per_row)
@@ -63,9 +62,8 @@ def _wants_attentions(module, kwargs):
 
 
 def in_unsloth_block():
-    """True only inside Unsloth's per-decoder-layer compile region (fullgraph=False, where graph breaks are legal);
-    _IN_BLOCK is also set under a user's fullgraph=True compile, so only _IN_COMPILED_REGION counts; a missing flag
-    keeps the model's path in every compile."""
+    """True only in the per-decoder-layer compile region (fullgraph=False); _IN_BLOCK also covers
+    user fullgraph=True, so only _IN_COMPILED_REGION counts; missing flag keeps model path."""
     block = sys.modules.get("unsloth.models._block_compile")
     flag = getattr(block, "_IN_COMPILED_REGION", None)
     return bool(flag) and bool(flag[0])
@@ -77,8 +75,7 @@ def _compiled_without_break():
 
 
 def _eager_only(name):
-    # BlockMask tables and flex calls miscompile silently inside an enclosing compiled graph (MiniMax output 95% off);
-    # patched forwards keep the model path there.
+    # Flex silently miscompiles inside an enclosing compile; patched forwards keep model path.
     if torch.compiler.is_compiling():
         raise RuntimeError(f"Unsloth: {name} runs outside torch.compile only.")
 
@@ -141,8 +138,7 @@ def _virtual_kv_heads(query, key, value):
 
 def _flex(query, key, value, block_mask, scale, score_mod = None):
     key, value = _virtual_kv_heads(query, key, value)
-    # Shared dynamic=None compile: the first length keeps a static kernel (much faster than dynamic for fixed-length
-    # packed or padded training); varying lengths settle on the dynamic kernel.
+    # dynamic=None: static for first length (much faster if fixed), varying lengths go dynamic.
     from unsloth_zoo.flex_attention.utils import flex_attention, decode_kernel_kwargs
     # Queries under 128 rows can go to flex_decoding, which cannot compile on some torch / Triton pairs.
     return flex_attention(
@@ -155,20 +151,47 @@ def _pack_ascending(selected):
     n_kv = selected.shape[-1]
     ar = torch.arange(n_kv, device = selected.device, dtype = torch.int32)
     num = selected.sum(dim = -1, dtype = torch.int32)
-    ids = torch.where(selected, ar, n_kv).argsort(dim = -1).to(torch.int32)
+    # Stable: unselected tail stays ascending, as in create_block_mask's lists.
+    ids = torch.where(selected, ar, n_kv).argsort(dim = -1, stable = True).to(torch.int32)
     return num, ids
 
 
-def tile_block_mask(any_tiles, all_tiles, mask_mod, q_len, kv_len):
+@functools.lru_cache(maxsize = None)
+def _from_kv_blocks_skips_q_blocks():
+    import inspect
     from torch.nn.attention.flex_attention import BlockMask
-    full = all_tiles
+    try:
+        return "compute_q_blocks" in inspect.signature(BlockMask.from_kv_blocks).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def tile_block_mask(any_tiles, all_tiles, mask_mod, q_len, kv_len, block_size = _TILE):
+    from torch.nn.attention.flex_attention import BlockMask
     partial = any_tiles & ~all_tiles
-    kv_num, kv_ids = _pack_ascending(partial)
-    full_num, full_ids = _pack_ascending(full)
-    return BlockMask.from_kv_blocks(
-        kv_num, kv_ids, full_num, full_ids,
-        BLOCK_SIZE = _TILE, mask_mod = mask_mod, seq_lengths = (q_len, kv_len),
+    grid = (-(-q_len // block_size), -(-kv_len // block_size))
+    if (
+        torch.compiler.is_compiling() or not _from_kv_blocks_skips_q_blocks()
+        or partial.shape != all_tiles.shape or tuple(partial.shape[-2:]) != grid
+    ):
+        kv_num, kv_ids = _pack_ascending(partial)
+        full_num, full_ids = _pack_ascending(all_tiles)
+        return BlockMask.from_kv_blocks(
+            kv_num, kv_ids, full_num, full_ids,
+            BLOCK_SIZE = block_size, mask_mod = mask_mod, seq_lengths = (q_len, kv_len),
+        )
+    # Avoids from_kv_blocks' own q transpose (a dense scatter per list), which dominated short builds.
+    both = torch.stack((partial, all_tiles))
+    kv_num, kv_ids = _pack_ascending(both)
+    # .contiguous() as in _transpose_ordered: else flex compiles a non-bit-identical dK/dV kernel.
+    q_num, q_ids = _pack_ascending(both.transpose(-2, -1).contiguous())
+    mask = BlockMask.from_kv_blocks(
+        kv_num[0], kv_ids[0], kv_num[1], kv_ids[1],
+        BLOCK_SIZE = block_size, mask_mod = mask_mod, seq_lengths = (q_len, kv_len), compute_q_blocks = False,
     )
+    mask.q_num_blocks, mask.q_indices = q_num[0], q_ids[0]
+    mask.full_q_num_blocks, mask.full_q_indices = q_num[1], q_ids[1]
+    return mask
 
 
 def _pad_to(x, dim, size, value):
@@ -180,8 +203,7 @@ def _pad_to(x, dim, size, value):
 
 
 def _broadcast_mask(mask, batch, q_len, kv_len):
-    """Callers' masks may broadcast over batch, queries or keys ([1|B, 1, 1|S, 1|T]) as upstream allows; padding or
-    chunking a singleton dimension would not broadcast it."""
+    """Masks broadcast over batch/query/key like upstream; never pad or chunk singleton dims."""
     shape = (batch, *mask.shape[1:-2], q_len, kv_len)
     return mask if tuple(mask.shape) == shape else mask.expand(shape)
 
@@ -348,34 +370,44 @@ def dsa_select_topk(indexer, hidden_states, q_resid, position_embeddings, attent
     k = torch.cat([k_rot, k_pass], dim = -1).squeeze(2)
     if past_key_values is not None:
         k = past_key_values.update_indexer(k, indexer.layer_idx)
-    k_t = k.transpose(-1, -2).float().unsqueeze(1)  # [B, 1, D, T]
+    # einsum, not matmul with k as [B, 1, D, T]: for B > 1 that broadcast copies the keys once per query row.
+    k_f = k.float()  # [B, T, D]
     w_dtype = indexer.weights_proj.weight.dtype
     # Cast only when needed: on macOS unsloth wraps Tensor.to, which fullgraph compile cannot trace.
     x = hidden_states if hidden_states.dtype == w_dtype else hidden_states.to(w_dtype)
     weights = indexer.weights_proj(x).float() * (indexer.n_heads ** -0.5)
     topk = min(indexer.index_topk, k.shape[1])
     attention_mask = _broadcast_mask(attention_mask, batch_size, seq_len, k.shape[1])
-    out = []
-    for start, end in _q_ranges(seq_len, batch_size * indexer.n_heads * k.shape[1]):
-        scores = torch.matmul(q[:, start:end].float(), k_t) * indexer.softmax_scale
-        scores = F.relu(scores)
+    ranges = _q_ranges(seq_len, batch_size * indexer.n_heads * k.shape[1])
+    out = None
+    if len(ranges) > 1:
+        out = torch.empty((batch_size, seq_len, topk), device = q.device, dtype = torch.int32)
+    for start, end in ranges:
+        scores = torch.einsum("bshd,btd->bsht", q[:, start:end].float(), k_f)
+        if isinstance(indexer.softmax_scale, (float, int)):
+            scores.mul_(indexer.softmax_scale)
+        else:
+            scores = scores * indexer.softmax_scale
+        scores.relu_()
         index_scores = torch.matmul(weights[:, start:end].unsqueeze(-2), scores).squeeze(-2)
         del scores
         mask = attention_mask[:, start:end]
         if mask.dtype == torch.bool:
-            index_scores = index_scores.masked_fill(~mask, float("-inf"))
+            index_scores.masked_fill_(~mask, float("-inf"))
         else:
             index_scores = index_scores + mask
-        out.append(index_scores.topk(topk, dim = -1).indices.to(torch.int32))
-    if len(out) > 1:
-        _count("indexer_chunked", model_type)
-    return torch.cat(out, dim = 1) if len(out) > 1 else out[0]
+        indices = index_scores.topk(topk, dim = -1).indices
+        if out is None:
+            return indices.to(torch.int32)
+        out[:, start:end].copy_(indices)
+        del indices, index_scores
+    _count("indexer_chunked", model_type)
+    return out
 
 
 def dsa_flex_attention(query, key, value, topk_indices, attention_mask, scaling, model_type = "dsa"):
-    """Flex attention over top-k AND base mask, returns [B, S, H, D_v]; the BlockMask is cached on topk_indices so GLM's
-    shared layers reuse it; float mask entries at or below half the dtype minimum (and -inf) are masked, other
-    nonzero values are added to the score."""
+    """Flex attention over top-k AND base mask ([B, S, H, D_v]); BlockMask cached on topk_indices
+    for GLM's shared layers; float mask: <= half dtype min or -inf masked, else added."""
     _eager_only("dsa_flex_attention")
     cached = getattr(topk_indices, "_unsloth_dsa_flex", None)
     if cached is not None and cached[0] is attention_mask and cached[1] == key.shape[2]:
