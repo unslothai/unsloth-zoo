@@ -3371,7 +3371,8 @@ def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_
         if d < 0:
             break
         e = _match_len(p, d, q, j)
-        if e > anchor:
+        # A shift can line up past this run only if pc_ids' next id also follows the run that far into the prompt.
+        if e > anchor and j + e < len(q) and _find_run(p, q[j + e : j + e + 1], d + e + 1, d + 2 * e - anchor + 1) >= 0:
             # An anchor of repeated ids also matches further into the same run when it straddles the span's end: of
             # the shifts that line up past this run (one Z pass over just the run), skip to the one lining up most.
             head = q[j : j + e + 1]
@@ -3388,8 +3389,20 @@ def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_
     if deleted and i == len(p):
         # A merged or rewritten id just before a turn header can match the end of a later turn, so a skip reaches the
         # prompt's end too early: move to a later end in pc_ids only if it agrees with more of the prompt's tail.
-        z = _z_function(p[::-1] + [object()] + q[::-1])
-        j = max(range(j, len(q) + 1), key = lambda t: z[len(p) + len(q) - t + 1])
+        # Only a later end repeating the prompt's last `anchor` ids can agree more, so most rows stop at the C scan.
+        ends, r = [], _find_run(q, p[-anchor:], max(j - anchor + 1, 0), len(q) - anchor + 1)
+        while r >= 0:
+            ends.append(r + anchor)
+            r = _find_run(q, p[-anchor:], r + 1, len(q) - anchor + 1)
+        if ends:
+            p_rev, q_rev = p[::-1], q[::-1]
+            if len(ends) <= 16:
+                agree = lambda t: _match_len(p_rev, 0, q_rev, len(q) - t)
+            else:
+                z = _z_function(p_rev + [object()] + q_rev)
+                agree = lambda t: z[len(p) + len(q) - t + 1]
+            best = max(ends, key = agree)
+            if agree(best) > agree(j): j = best
     # Short tail = merged token or prompt-only closers (Gemma 4 "<turn|>\n"); long = rewrite (Mistral v0.3 system):
     # start after the pc_ids match agreeing with most of the prompt's tail, not an earlier turn or an echo.
     tails = []
