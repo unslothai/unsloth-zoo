@@ -1159,8 +1159,10 @@ def train_on_responses_only(
     if message_start: boundary_first.add(message_start[0])
     if sample_start:  boundary_first.add(sample_start[0])
     token_ids = {getattr(t, "content", None): i for i, t in added_tokens.items()}
-    # Tool-result openers (GLM-4.x <|observation|>, Inkling <|message_tool|>) end the assistant span like <|user|>.
-    role_stop_ids = {token_ids[t] for t in ("<|observation|>", "<|message_tool|>") if t in token_ids} - boundary_first
+    # Role tokens that open another message end the assistant span: GLM-4.x <|observation|>, Inkling <|message_tool|>
+    # and <|message_user|> (Inkling has no eos, and a user image part misses the "<|content_text|>" marker).
+    role_stop_ids = {token_ids[t] for t in ("<|observation|>", "<|message_tool|>", "<|message_user|>")
+                     if t in token_ids} - boundary_first
     boundary_first |= role_stop_ids
     inner_stop_ids = tuple(boundary_first | {Q_first})
 

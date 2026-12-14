@@ -156,5 +156,26 @@ def test_generation_prompt_shared_by_every_role_is_not_the_marker():
     assert masked("Q1 alpha") and masked("Q2 bravo") and masked("TOOLRESULT")
 
 
+def test_user_image_part_after_an_answer_stays_masked():
+    tok = _tokenizer(INKLING_SPECIALS + ("<|content_image|>",))
+    tok.chat_template = INKLING.replace(
+        "{%- if m['role'] == 'user' %}{{ '<|message_user|><|content_text|>' + m['content'] + '<|end_message|>' }}",
+        "{%- if m['role'] == 'user' %}{%- if m['image'] is defined %}{{ '<|message_user|><|content_image|>IMAGEPART<|end_message|>' }}"
+        "{%- endif %}{{ '<|message_user|><|content_text|>' + m['content'] + '<|end_message|>' }}",
+    ).replace("'<|content_model_end_sampling|>'", "''")
+    msgs = [
+        {"role": "user", "content": "Q1 alpha"}, {"role": "assistant", "content": "ANSWERONE"},
+        {"role": "user", "content": "Q2 bravo", "image": True}, {"role": "assistant", "content": "ANSWERTWO"},
+    ]
+    ins, res = get_chat_template_parts(tok)
+    text = tok.apply_chat_template(msgs, tokenize = False)
+    ids = tok(text, add_special_tokens = False).input_ids
+    fn = train_on_responses_only(None, instruction_part = ins, response_part = res, tokenizer = tok, return_function = True)
+    labels = fn({"input_ids": [ids]})["labels"][0]
+    trained = tok.decode([i for i, label in zip(ids, labels) if label != -100])
+    assert "ANSWERONE" in trained and "ANSWERTWO" in trained
+    assert "IMAGEPART" not in trained and "bravo" not in trained
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v", "-s"]))
