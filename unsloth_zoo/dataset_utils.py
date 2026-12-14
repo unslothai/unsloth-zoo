@@ -2817,34 +2817,61 @@ pass
 _PROMPT_COMPLETION_ANCHOR = 4
 
 
+def _match_len(a, i, b, j, step = 64):
+    # len of the common run a[i:], b[j:]; chunked slice compares instead of a per-id Python loop.
+    n, k = min(len(a) - i, len(b) - j), 0
+    while k + step <= n and a[i + k : i + k + step] == b[j + k : j + k + step]: k += step
+    while k < n and a[i + k] == b[j + k]: k += 1
+    return k
+pass
+
+
+def _find_run(seq, run, start, stop):
+    # First s in [start, stop) with seq[s : s + len(run)] == run, else -1.
+    if not run or start >= stop:
+        return -1
+    first, width = run[0], len(run)
+    while True:
+        try:
+            start = seq.index(first, start, stop)
+        except ValueError:
+            return -1
+        if seq[start : start + width] == run:
+            return start
+        start += 1
+pass
+
+
 def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_ANCHOR, realign = True):
     # "Answer: " + "two" tokenizes "Answer:", " two": start where they diverge (huggingface/trl#7463).
     # GPT-OSS drops tool-calling turns' analysis once a final answer follows: skip each deleted prompt span.
     # realign=False (plain strings, no template): keep the first divergence, as TRL does.
-    p, q = list(prompt_ids), list(pc_ids)
+    p = prompt_ids if type(prompt_ids) is list else list(prompt_ids)
+    q = pc_ids if type(pc_ids) is list else list(pc_ids)
     n = min(len(p), len(q))
     if q[:n] == p[:n]: return n
-    shared = 0
-    while shared < n and p[shared] == q[shared]: shared += 1
-    i = j = shared
+    i = j = _match_len(p, 0, q, 0)
     deleted = False
     while realign and i < len(p) and j < len(q):
-        d = next((k for k in range(1, len(p) - i - anchor + 1) if p[i + k : i + k + anchor] == q[j : j + anchor]), None)
-        if d is None:
+        d = _find_run(p, q[j : j + anchor], i + 1, len(p) - anchor + 1) if len(q) - j >= anchor else -1
+        if d < 0:
             break
-        i, deleted = i + d, True
-        while i < len(p) and j < len(q) and p[i] == q[j]:
-            i, j = i + 1, j + 1
+        k = _match_len(p, d, q, j)
+        i, j, deleted = d + k, j + k, True
     kind = "deleted" if deleted else "diverge"
     # Short tail = merged token or prompt-only closers (Gemma 4 "<turn|>\n"); long = rewrite (Mistral v0.3 system):
     # start after the pc_ids match agreeing with most of the prompt's tail, not an earlier turn or an echo.
-    tails = [r for r in range(j, len(q) - anchor + 1) if q[r : r + anchor] == p[-anchor:]] if realign and len(p) - i >= anchor else []
+    tails = []
+    if realign and len(p) - i >= anchor:
+        r = _find_run(q, p[-anchor:], j, len(q) - anchor + 1)
+        while r >= 0:
+            tails.append(r)
+            r = _find_run(q, p[-anchor:], r + 1, len(q) - anchor + 1)
     tails = [r for r in tails if r + anchor <= j + len(p) - i] or tails
     if tails:
-        def tail_match(r):
-            k = anchor
-            while k < min(len(p), r + anchor) and p[-k - 1] == q[r + anchor - k - 1]: k += 1
-            return k
+        p_rev, q_rev = p[::-1], q[::-1]
+        # Ids of the prompt's tail that pc_ids repeats just before tails[r] + anchor.
+        tail_match = lambda r: _match_len(p_rev, anchor, q_rev, len(q) - r)
         kind, j = "unaligned", max(tails, key = tail_match) + anchor
     if kind not in _PROMPT_COMPLETION_BOUNDARY_WARNED:
         _PROMPT_COMPLETION_BOUNDARY_WARNED.add(kind)

@@ -303,3 +303,11 @@ def test_plain_string_rows_keep_the_first_divergence(tokenizer, monkeypatch, tmp
     _trained_texts(Dataset.from_list(conv), tokenizer)
     conv_calls = log.read_text()[len(plain):]
     assert plain and set(plain) == {"0"} and conv_calls and set(conv_calls) == {"1"}, (plain, conv_calls)
+
+
+def test_boundary_on_long_rows_crosses_the_chunked_compare():
+    head, kept, tail = list(range(100, 400)), list(range(1000, 1300)), list(range(2000, 2200))
+    # 300 shared ids, a deleted 70-id span, 300 + 200 ids that line up again, then the answer.
+    assert _prompt_completion_boundary(head + list(range(500, 570)) + kept + tail, head + kept + tail + [7, 8]) == 800
+    # Rewritten (not deleted) span: the long prompt tail is found again and the answer starts after it.
+    assert _prompt_completion_boundary(head + [1, 2, 3, 4, 5] + kept, head + [6, 6] + kept + [7]) == 602
