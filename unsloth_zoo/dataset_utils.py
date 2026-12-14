@@ -990,6 +990,13 @@ pass
 
 
 _FORGED_PROBE_CHATS = (
+    # Reasoning shows the scaffold a template puts after the opener of a thinking part.
+    [
+        {"role": "user", "content": "Hi there"},
+        {"role": "assistant", "reasoning_content": "Thinking it over", "content": "Hello friend"},
+        {"role": "user", "content": "And again"},
+        {"role": "assistant", "content": "Sure thing"},
+    ],
     [
         {"role": "user", "content": "Hi there"},
         {"role": "assistant", "content": "Hello friend"},
@@ -1302,7 +1309,7 @@ def train_on_responses_only(
                     if all(x in _out for x in _sentinels): return _out[_out.find(_probe):]
             return ""
         _ins = instruction_part.strip()
-        _found, _inner = set(), set()
+        _found, _inner = [], set()
         # Two shapes split a turn into parts: reasoning then answer, and parallel tool calls. The turn end is read
         # off both a final and a historical assistant message, since a template may close them differently.
         for _reply, _first, _last in (({"reasoning_content": "rZ9", "content": "aZ9"}, "rZ9", "aZ9"),
@@ -1321,7 +1328,7 @@ def train_on_responses_only(
                              if i in special_ids} - _part_ids for t in _ends]
             # Both shapes count: a template may close tool-call turns and text turns differently.
             if all(_terminators):
-                _found |= _terminators[0] | _terminators[1]
+                _found.extend(_terminators)
                 _inner |= _part_ids
         # A plain reply has one part: it only adds the terminators it closes with.
         if _found:
@@ -1330,11 +1337,12 @@ def train_on_responses_only(
                 _hist = _plain[1][_plain[1].rfind("aZ9") + 3 : _plain[1].find(_probe2)]
                 if _ins and _ins in _hist: _hist = _hist[:_hist.rfind(_ins)]
                 for _end in (_plain[0][_plain[0].rfind("aZ9") + 3:], _hist):
-                    _found |= {i for i in tokenizer(_end, add_special_tokens = False).input_ids if i in special_ids} if _end else set()
-        _found -= _inner
-        if _found:
+                    _found.append({i for i in tokenizer(_end, add_special_tokens = False).input_ids if i in special_ids} if _end else set())
+        # Join only if every probed turn end keeps a terminator no inner part ends with.
+        _found = [t - _inner for t in _found]
+        if _found and all(_found):
             part_spans = True
-            turn_end_ids |= _found
+            turn_end_ids |= set().union(*_found)
 
     def _ends_turn(row, start, end):
         # A turn terminator may sit inside the span's trailing run of special / whitespace tokens ("\n", a shared closer).
