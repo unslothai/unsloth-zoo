@@ -114,3 +114,34 @@ def test_cached_tokenizer_tool_conversation(repo, call_text):
     trained = tokenizer.decode([t for t, label in zip(input_ids, labels) if label != -100])
     assert call_text in trained and "FINALANS_5521" in trained, trained
     assert "TOOLOUT" not in trained and "USERQ" not in trained, trained
+
+
+def test_phi_tool_typed_in_an_answer_is_trained():
+    from tokenizers import Tokenizer, decoders, pre_tokenizers
+    from tokenizers.models import BPE
+    from transformers import PreTrainedTokenizerFast
+
+    backend = Tokenizer(BPE({c: i for i, c in enumerate(pre_tokenizers.ByteLevel.alphabet())}, []))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space = False)
+    backend.decoder = decoders.ByteLevel()
+    tok = PreTrainedTokenizerFast(
+        tokenizer_object = backend, eos_token = "<|endoftext|>",
+        additional_special_tokens = ["<|user|>", "<|assistant|>", "<|tool|>", "<|end|>"],
+    )
+    tok.chat_template = (
+        "{% for m in messages %}{{ '<|' + m['role'] + '|>' + m['content'] + '<|end|>' }}{% endfor %}"
+        "{% if add_generation_prompt %}{{ '<|assistant|>' }}{% endif %}"
+    )
+    fn = train_on_responses_only(None, "<|user|>", "<|assistant|>", tokenizer = tok, return_function = True)
+
+    def trained(messages):
+        ids = tok(tok.apply_chat_template(messages, tokenize = False), add_special_tokens = False).input_ids
+        labels = fn({"input_ids": [ids]})["labels"][0]
+        return tok.decode([i for i, label in zip(ids, labels) if label != -100])
+
+    assert trained([{"role": "user", "content": "Q"}, {"role": "assistant", "content": "See <|tool|> here. TAIL"}]) == \
+        "See <|tool|> here. TAIL<|end|>"
+    assert trained([
+        {"role": "user", "content": "Q"}, {"role": "assistant", "content": "CALL"},
+        {"role": "tool", "content": "RESULT"}, {"role": "assistant", "content": "ANSWER"},
+    ]) == "CALL<|end|>ANSWER<|end|>"

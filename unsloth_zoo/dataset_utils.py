@@ -1160,7 +1160,7 @@ def train_on_responses_only(
     # only at row start or after a special token (blanks ok), never after text or inside a closed tool result.
     forged_openers, forged_anchor_ids, forged_filler = _forged_marker_rule(
         processor, tokenizer, special_ids, added_tokens,
-        {A_first, Q_first} | ({message_start[0]} if message_start else set()),
+        {A_first, Q_first} | ({message_start[0]} if message_start else set()) | role_stop_ids,
         boundary_first | {Q_first},
         set(A_must) | set(Q_must) | set(message_start),
     )
