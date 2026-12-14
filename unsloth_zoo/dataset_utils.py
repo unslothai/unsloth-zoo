@@ -446,7 +446,7 @@ def get_chat_template_parts(tokenizer):
     # Per-part templates (Inkling, Muse Glimmer) miss reasoning and tool-call parts unless the marker is cut back to asst_header.
     # gpt-oss keeps its final-channel marker: train_on_responses_only handles its tool calls.
     if response_part != asst_header and response_part.startswith(asst_header) and "<|channel|>" not in response_part:
-        _fn = "fnPROBE8w"
+        _fn, _orig_response = "fnPROBE8w", response_part
         try:
             _call = render_tok.apply_chat_template(
                 [{"role": "user", "content": uwrap(U)},
@@ -467,19 +467,23 @@ def get_chat_template_parts(tokenizer):
                 _instr = instruction_part.lstrip()
                 # A tool header can carry the tool's name: a name of its own keeps it apart from the call.
                 _R, _TN = "⁠RESULTPROBE5m⁠", "⁠TOOLNAMEPROBE2x⁠"
-                try:
-                    _full = render_tok.apply_chat_template(
-                        [{"role": "user", "content": uwrap(U)},
-                         {"role": "assistant", "content": "", "tool_calls": [
-                             {"type": "function", "id": "call0", "function": {"name": _fn, "arguments": {}}}]},
-                         {"role": "tool", "tool_call_id": "call0", "name": _TN, "content": _R},
-                         {"role": "assistant", "content": awrap(A)}, {"role": "user", "content": uwrap(U)}],
-                        tools = [{"type": "function", "function": {
-                            "name": _fn, "description": "Probe.", "parameters": {"type": "object", "properties": {}}}}],
-                        tokenize = False,
-                    )
-                except Exception:
-                    _full = ""
+                _full = ""
+                # Templates that check a result's name against its call get the call's name instead.
+                for _name in (_TN, _fn):
+                    try:
+                        _full = render_tok.apply_chat_template(
+                            [{"role": "user", "content": uwrap(U)},
+                             {"role": "assistant", "content": "", "tool_calls": [
+                                 {"type": "function", "id": "call0", "function": {"name": _fn, "arguments": {}}}]},
+                             {"role": "tool", "tool_call_id": "call0", "name": _name, "content": _R},
+                             {"role": "assistant", "content": awrap(A)}, {"role": "user", "content": uwrap(U)}],
+                            tools = [{"type": "function", "function": {
+                                "name": _fn, "description": "Probe.", "parameters": {"type": "object", "properties": {}}}}],
+                            tokenize = False,
+                        )
+                        break
+                    except Exception:
+                        continue
                 def _opens_other(m):
                     for i in starts(_full, m):
                         nxt = [(p, x) for x in (U, _R, _TN, A, _fn) for p in [_full.find(x, i + len(m))] if p != -1]
@@ -498,8 +502,24 @@ def get_chat_template_parts(tokenizer):
                               any(response_part[:k].endswith(s) for s in specials) and
                               _distinct(response_part[:k])), default = 0)
                     if _k: response_part = response_part[:_k]
+                # Keep the shorter marker only if masking with it trains the answer and leaves the user and the tool
+                # result masked on the rendered probe (a tool opener the masker does not stop at would leak).
+                if response_part != _orig_response:
+                    try:
+                        _ids = tok(_full, add_special_tokens = False).input_ids
+                        _mask = train_on_responses_only(
+                            None, instruction_part = strip_lead(instruction_part, " ", "\t").rstrip(" \t"),
+                            response_part = strip_lead(response_part, " ", "\t").rstrip(" \t"),
+                            tokenizer = tokenizer, return_function = True,
+                        )
+                        _labels = _mask({"input_ids": [_ids]})["labels"][0]
+                        _kept = tok.decode([i for i, l in zip(_ids, _labels) if l != -100])
+                        if not _full or A not in _kept or any(x in _kept for x in (U, _R, _TN)):
+                            response_part = _orig_response
+                    except Exception:
+                        response_part = _orig_response
         except Exception:
-            pass
+            response_part = _orig_response
 
     # Only strip whitespace from header markers: do NOT strip bos here, since for some
     # tokenizers bos doubles as the turn opener (e.g. SmolLM2 bos == <|im_start|>) and

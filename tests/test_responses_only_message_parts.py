@@ -282,5 +282,28 @@ def test_parts_without_a_turn_terminator_are_not_joined():
     assert "ATWO" in trained and "AONE" not in trained, trained
 
 
+def test_name_checking_template_keeps_tool_results_masked():
+    tok = _tokenizer(TOOL_SHARED_SPECIALS)
+    tok.chat_template = TOOL_SHARED.replace(
+        "{%- elif m['role'] == 'tool' %}{{ '<|start|>tool<|message|>'",
+        "{%- elif m['role'] == 'tool' %}{%- if m['name'] != 'lookupfn' and m['name'] != 'fnPROBE8w' %}"
+        "{{ raise_exception('unknown tool') }}{%- endif %}{{ '<|start|>tool ' + m['name'] + '<|message|>'",
+    )
+    ins, res = get_chat_template_parts(tok)
+    trained, masked = _trained(tok, ins, res)
+    assert trained("ANSWERONE") and trained("ANSWERTWO")
+    assert masked("Q1 alpha") and masked("Q2 bravo") and masked("TOOLRESULT")
+
+
+def test_tool_opener_the_masker_does_not_know_keeps_the_full_marker():
+    specials = tuple(t.replace("<|message_tool|>", "<|tool_result|>") for t in INKLING_SPECIALS)
+    tok = _tokenizer(specials)
+    tok.chat_template = INKLING.replace("<|message_tool|>", "<|tool_result|>").replace("'<|content_model_end_sampling|>'", "''")
+    ins, res = get_chat_template_parts(tok)
+    trained, masked = _trained(tok, ins, res)
+    assert trained("ANSWERONE") and trained("ANSWERTWO")
+    assert masked("Q1 alpha") and masked("Q2 bravo") and masked("TOOLRESULT")
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v", "-s"]))
