@@ -417,8 +417,12 @@ def _fp32_model_fits(model_name, token, revision, trust_remote_code, resize_voca
 
 
 def _merged_16bit_dtype(model):
+    """Prefer the checkpoint's own 16-bit dtype: float16 would turn bfloat16 values past 65504 into inf."""
     if getattr(model, "_unsloth_cpu_requested_dtype", None) == torch.bfloat16:
         return torch.bfloat16
+    checkpoint = getattr(model, "_unsloth_cpu_checkpoint_dtype", None)
+    if checkpoint in (torch.bfloat16, torch.float16):
+        return checkpoint
     return torch.bfloat16 if cpu_bf16_supported() else torch.float16
 
 
@@ -454,6 +458,23 @@ def _checkpoint_dtype(model_name, **kwargs):
     except Exception:
         return None
     return _config_dtype(config)
+
+
+def _stored_checkpoint_dtype(model_name, **kwargs):
+    """_checkpoint_dtype from the raw config.json: AutoConfig with trust_remote_code would run the config's code
+    again, without the caller's code_revision pin."""
+    try:
+        from transformers import PretrainedConfig
+        config, _ = PretrainedConfig.get_config_dict(model_name, **kwargs)
+    except Exception:
+        return None
+    for cfg in (config, config.get("text_config") or {}):
+        value = cfg.get("dtype") or cfg.get("torch_dtype")
+        if isinstance(value, str):
+            value = getattr(torch, value.replace("torch.", ""), None)
+        if isinstance(value, torch.dtype):
+            return value
+    return None
 
 
 def _config_dtype(config):
@@ -1470,6 +1491,8 @@ class FastCPUModel:
                 use_4bit, skipped_4bit = False, "bnb_load_failed"
                 model = _causal_lm_from_pretrained(model_name, load_kwargs, kwargs)
         _drop_reverse_fp8_conversions(model)
+        model._unsloth_cpu_checkpoint_dtype = _stored_checkpoint_dtype(model_name, token = token, revision = revision,
+                                                                       **probe_kwargs)
         # The load may import a modeling module for the first time (Unsloth's native DeepSeek-V4.1 is imported
         # lazily): its device-independent patches (checkpoint replay, config aliases) apply only once it exists.
         from . import runtime as _runtime
