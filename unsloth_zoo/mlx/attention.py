@@ -1807,7 +1807,7 @@ def invariant_attention(queries, keys, values, scale, depth = None, path = None,
         output_shapes = [(B * kv_heads * rows * splits * D,), (B * kv_heads * rows * splits * 2,)],
         output_dtypes = [mx.float32, mx.float32])
     tails, tail_stats = tail(
-        inputs = [queries, keys, values, scale, depth, path if tree else _INVARIANT_NO_PATH],
+        inputs = [queries, keys, values, scale, depth, mx.contiguous(path) if tree else _INVARIANT_NO_PATH],   # read flat
         template = [("T", queries.dtype), ("D", D), ("G", G), ("TREE", tree)],
         grid = (32 * H, L, B), threadgroup = (32, 1, 1),
         output_shapes = [(B * H * L * D,), (B * H * L * 2,)], output_dtypes = [mx.float32, mx.float32])

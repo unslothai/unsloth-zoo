@@ -3187,6 +3187,17 @@ def _qwen4_trees_settled(model, prompt, width):
     assert inference.tree_verify_matches(engine, width)
 
 
+def _dense_tree_route(monkeypatch):
+    # Fast Verify's dense trees attend on the row-invariant kernel on tensor units, elsewhere on the read-once kernel.
+    # Its probe's answer is pinned before `_tree_mode` turns the kernel's availability off, as an earlier test may have.
+    from unsloth_zoo.mlx import inference
+    inference._invariant_trees_ready.cache_clear()
+    ready = inference._verify_nax_available() and inference._invariant_trees_ready()
+    inference._invariant_trees_ready.cache_clear()   # nor does a later test inherit this answer
+    monkeypatch.setattr(inference, "_invariant_trees_ready", lambda: ready)
+    return "invariant_attention" if ready else "tree_attention"
+
+
 def _qwen4_held_alike(run, chain, atol):
     # Pooled index blocks may be a prefix of the chain's: the indexer pools the rest when it next reads them.
     from mlx.utils import tree_flatten
@@ -3211,8 +3222,9 @@ def test_qwen4_tree_rows_verify_and_commit_as_their_paths_chains(qwen4, monkeypa
     monkeypatch.setattr(inference, "_qsa_tree_attention", sparse)
     split = Mock(wraps = inference.attention.split_attention)
     monkeypatch.setattr(inference.attention, "split_attention", split)
-    dense = Mock(wraps = inference.attention.tree_attention)
-    monkeypatch.setattr(inference.attention, "tree_attention", dense)
+    route = _dense_tree_route(monkeypatch)
+    dense = Mock(wraps = getattr(inference.attention, route))
+    monkeypatch.setattr(inference.attention, route, dense)
     cache = make_prompt_cache(lm)
     lm(mx.array([stream[:prompt]]), cache = cache)
     monkeypatch.setattr(lm, "_rope_deltas", mx.array([[delta]]))   # as an image prompt's row sets it each round
@@ -3251,14 +3263,17 @@ def test_qwen4_tree_rows_verify_and_commit_as_their_paths_chains(qwen4, monkeypa
             siblings, transaction = _qwen4_verified(lm, _clone(cache), [t if i in kept else t + 1 for i, t in enumerate(tokens)], block)
             transaction.abort()
             assert _bits(siblings[mx.array(kept)], logits[mx.array(kept)]), width
-            # Off the path-sum and read-once attention kernels, a chain-shaped tree verifies as the chain (past the sparse
+            # Off the path-sum and tree attention kernels, a chain-shaped tree verifies as the chain (past the sparse
             # start, to the split attention's rounding); their probes check those kernels against FP32.
             chained = _tree_block([-1, *range(width - 1)])[0]
             with monkeypatch.context() as patch:
                 patch.setattr(inference, "_tree_pathsum_ready", lambda: False)
                 patch.setattr(inference, "_tree_attention_admitted", lambda *args: False)
+                patch.setattr(inference, "_invariant_trees_ready", lambda: False)
+                served = dense.call_count
                 scanned, transaction = _qwen4_verified(lm, _clone(cache), tokens, chained)
                 transaction.abort()
+                assert dense.call_count == served, width
             alike = _bits if prompt < 2048 else lambda x, y: mx.allclose(x, y, atol = 0.01).item()
             assert alike(scanned, _qwen4_verified(lm, _clone(cache), tokens)[0]), width
             for row, path in enumerate(paths):
@@ -3355,6 +3370,7 @@ def test_a_sized_qwen4_tree_narrowed_inside_its_verify_verifies_as_the_narrower_
     (model, ids), lm = qwen4, qwen4[0].language_model
     cache = make_prompt_cache(lm)
     lm(mx.array([(ids[0] * 64)[:prompt]]), cache = cache)
+    _dense_tree_route(monkeypatch)
     with _tree_mode(model, monkeypatch, held = held):
         for width in (3, 5, 8):   # as load settles each width a sized tree narrows to
             _qwen4_trees_settled(model, ids[1], width)
