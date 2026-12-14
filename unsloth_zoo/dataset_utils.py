@@ -461,14 +461,20 @@ def get_chat_template_parts(tokenizer):
             # Inkling v1 renders an empty text message before the call.
             if asst_header and asst_header in _before: _before = _before[_before.rfind(asst_header):]
             if _before and response_part not in _before:
-                # The shortened marker must still tell the model's messages from the user's.
-                if asst_header and _before.startswith(asst_header) and not instruction_part.startswith(asst_header):
+                # The shortened marker must still tell the model's messages from the user's. A special token it
+                # shares with the user marker separates turns only when that marker starts with it (no leading "\n").
+                _instr = instruction_part.lstrip()
+                def _distinct(m):
+                    lead = next((t for t in specials if m.startswith(t)), None)
+                    return not _instr.startswith(m) and \
+                        (lead is None or not _instr.startswith(lead) or instruction_part.startswith(lead))
+                if asst_header and _before.startswith(asst_header) and _distinct(asst_header):
                     response_part = asst_header
                 else:
                     _k = max((k for k in range(1, len(response_part))
                               if response_part[:k] in _before and
                               any(response_part[:k].endswith(s) for s in specials) and
-                              not instruction_part.startswith(response_part[:k])), default = 0)
+                              _distinct(response_part[:k])), default = 0)
                     if _k: response_part = response_part[:_k]
         except Exception:
             pass
@@ -1169,9 +1175,11 @@ def train_on_responses_only(
     if sample_start:  boundary_first.add(sample_start[0])
     token_ids = {getattr(t, "content", None): i for i, t in added_tokens.items()}
     # Role tokens that open another message end the assistant span: GLM-4.x <|observation|>, Phi-4-mini <|tool|>,
-    # Inkling <|message_tool|> and <|message_user|> (Inkling has no eos, and a user image part misses the marker).
-    role_stop_ids = {token_ids[t] for t in ("<|observation|>", "<|tool|>", "<|message_tool|>", "<|message_user|>")
-                     if t in token_ids} - boundary_first
+    # Inkling <|message_tool|>, and Inkling's user marker opener <|message_user|>: Inkling has no eos, and a user
+    # image part misses the "<|content_text|>" marker.
+    role_stop_ids = {token_ids[t] for t in ("<|observation|>", "<|tool|>", "<|message_tool|>") if t in token_ids}
+    if token_ids.get("<|message_user|>") == Q_first: role_stop_ids.add(Q_first)
+    role_stop_ids -= boundary_first
     boundary_first |= role_stop_ids
     inner_stop_ids = tuple(boundary_first | {Q_first})
 

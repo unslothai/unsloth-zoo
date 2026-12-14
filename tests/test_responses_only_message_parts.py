@@ -146,6 +146,11 @@ SHARED_OPENER = (
 )
 
 
+# An assistant-only newline after each answer makes the user marker start with "\n".
+SHARED_OPENER_NEWLINE = SHARED_OPENER.replace("+ m['content'] + '<|end_message|>' }}{%- endif %}{%- endif %}",
+                                              "+ m['content'] + '<|end_message|>\\n' }}{%- endif %}{%- endif %}")
+
+
 def test_generation_prompt_shared_by_every_role_is_not_the_marker():
     tok = _tokenizer(SHARED_OPENER_SPECIALS)
     tok.chat_template = SHARED_OPENER
@@ -175,6 +180,17 @@ def test_user_image_part_after_an_answer_stays_masked():
     trained = tok.decode([i for i, label in zip(ids, labels) if label != -100])
     assert "ANSWERONE" in trained and "ANSWERTWO" in trained
     assert "IMAGEPART" not in trained and "bravo" not in trained
+
+
+def test_shared_opener_after_a_newline_keeps_the_full_marker():
+    # The user marker opens with "\n", so the shared opener cannot end an answer: shortening would leak user turns.
+    tok = _tokenizer(SHARED_OPENER_SPECIALS)
+    tok.chat_template = SHARED_OPENER_NEWLINE
+    ins, res = get_chat_template_parts(tok)
+    assert res == "<|message_start|><|message_model|><|content_text|>", res
+    trained, masked = _trained(tok, ins, res)
+    assert trained("ANSWERONE") and trained("ANSWERTWO")
+    assert masked("Q1 alpha") and masked("Q2 bravo") and masked("TOOLRESULT")
 
 
 if __name__ == "__main__":
