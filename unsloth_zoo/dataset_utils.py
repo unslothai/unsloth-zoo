@@ -1299,6 +1299,7 @@ def train_on_responses_only(
                     if all(x in _out for x in _sentinels): return _out[_out.find(_probe):]
             return ""
         _ins = instruction_part.strip()
+        _found, _inner = set(), set()
         # Two shapes split a turn into parts: reasoning then answer, and parallel tool calls. The turn end is read
         # off both a final and a historical assistant message, since a template may close them differently.
         for _reply, _first, _last in (({"reasoning_content": "rZ9", "content": "aZ9"}, "rZ9", "aZ9"),
@@ -1314,10 +1315,14 @@ def train_on_responses_only(
             _part_ids = set(tokenizer(_part_end, add_special_tokens = False).input_ids) if _part_end else set()
             _terminators = [{i for i in (tokenizer(t, add_special_tokens = False).input_ids if t else [])
                              if i in special_ids} - _part_ids for t in _ends]
+            # Both shapes count: a template may close tool-call turns and text turns differently.
             if all(_terminators):
-                part_spans = True
-                turn_end_ids |= _terminators[0] | _terminators[1]
-                break
+                _found |= _terminators[0] | _terminators[1]
+                _inner |= _part_ids
+        _found -= _inner
+        if _found:
+            part_spans = True
+            turn_end_ids |= _found
 
     def _ends_turn(row, start, end):
         # A turn terminator may sit inside the span's trailing run of special / whitespace tokens ("\n", a shared closer).
