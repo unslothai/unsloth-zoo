@@ -202,11 +202,12 @@ def test_shared_opener_after_a_newline_on_every_message_keeps_user_turns_masked(
     assert masked("Q1 alpha") and masked("Q2 bravo") and masked("TOOLRESULT")
 
 
+@pytest.mark.parametrize("reasoning_field", ["reasoning_content", "reasoning"])
 @pytest.mark.parametrize("last_response_only", [False, True])
-def test_parts_of_one_turn_are_one_span(last_response_only):
+def test_parts_of_one_turn_are_one_span(last_response_only, reasoning_field):
     # The model writes every "<|message_model|>" after the generation prompt's: they stay trained.
     tok = _tokenizer(INKLING_SPECIALS)
-    tok.chat_template = INKLING_EMPTY_TEXT
+    tok.chat_template = INKLING_EMPTY_TEXT.replace("reasoning_content", reasoning_field)
     ins, res = get_chat_template_parts(tok)
     calls = [{"type": "function", "function": {"name": name, "arguments": {}}} for name in ("fnone", "fntwo")]
     msgs = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "", "tool_calls": calls}]
@@ -303,6 +304,18 @@ def test_tool_opener_the_masker_does_not_know_keeps_the_full_marker():
     trained, masked = _trained(tok, ins, res)
     assert trained("ANSWERONE") and trained("ANSWERTWO")
     assert masked("Q1 alpha") and masked("Q2 bravo") and masked("TOOLRESULT")
+
+
+def test_marker_validation_does_not_recurse():
+    # A result-closer token sends the explicit-marker masker back into auto-detection.
+    tok = _tokenizer(INKLING_SPECIALS + ("[/TOOL_RESULTS]",))
+    tok.chat_template = INKLING
+    renders = []
+    render = tok.apply_chat_template
+    tok.apply_chat_template = lambda *a, **k: renders.append(1) or render(*a, **k)
+    ins, res = get_chat_template_parts(tok)
+    assert res == "<|message_model|>", res
+    assert len(renders) < 60, len(renders)
 
 
 if __name__ == "__main__":

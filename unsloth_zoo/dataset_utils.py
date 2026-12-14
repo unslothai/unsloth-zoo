@@ -210,10 +210,14 @@ def _stable_marker_edges(component, original, tokenizer):
 pass
 
 
+_validating_parts = False
+
+
 def get_chat_template_parts(tokenizer):
     """Auto-detect (instruction_part, response_part) from the tokenizer's chat
     template, so train_on_responses_only needs no manual markers."""
     # All Unsloth Zoo code licensed under LGPLv3
+    global _validating_parts
     import re
     from collections import Counter
 
@@ -445,7 +449,9 @@ def get_chat_template_parts(tokenizer):
 
     # Per-part templates (Inkling, Muse Glimmer) miss reasoning and tool-call parts unless the marker is cut back to asst_header.
     # gpt-oss keeps its final-channel marker: train_on_responses_only handles its tool calls.
-    if response_part != asst_header and response_part.startswith(asst_header) and "<|channel|>" not in response_part:
+    # The validation below masks with the shorter marker, which can auto-detect again: never nest it.
+    if response_part != asst_header and response_part.startswith(asst_header) and "<|channel|>" not in response_part \
+        and not _validating_parts:
         _fn, _orig_response = "fnPROBE8w", response_part
         try:
             _call = render_tok.apply_chat_template(
@@ -506,6 +512,7 @@ def get_chat_template_parts(tokenizer):
                 # result masked on the rendered probe (a tool opener the masker does not stop at would leak).
                 if response_part != _orig_response:
                     try:
+                        _validating_parts = True
                         _ids = tok(_full, add_special_tokens = False).input_ids
                         _mask = train_on_responses_only(
                             None, instruction_part = strip_lead(instruction_part, " ", "\t").rstrip(" \t"),
@@ -518,6 +525,8 @@ def get_chat_template_parts(tokenizer):
                             response_part = _orig_response
                     except Exception:
                         response_part = _orig_response
+                    finally:
+                        _validating_parts = False
         except Exception:
             response_part = _orig_response
 
@@ -1254,24 +1263,28 @@ def train_on_responses_only(
     # <|content_model_end_sampling|>, Muse Glimmer <|eot|>); a part after one of them starts a new turn.
     part_spans, turn_end_ids = False, {eos_token_id}
     if _auto_parts:
-        try:
-            _render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
-            _probe = "⁠PARTPROBE⁠"
-            _text = _render_tok.apply_chat_template(
-                [{"role": "user", "content": _probe},
-                 {"role": "assistant", "reasoning_content": "rZ9", "content": "aZ9"}], tokenize = False)
+        _render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
+        _probe = "⁠PARTPROBE⁠"
+        _calls = [{"type": "function", "function": {"name": f, "arguments": {}}} for f in ("fnPartA", "fnPartB")]
+        # Two shapes split a turn into parts: reasoning then answer, and parallel tool calls.
+        for _reply, _first, _last in (({"reasoning_content": "rZ9", "content": "aZ9"}, "rZ9", "aZ9"),
+                                      ({"content": "", "tool_calls": _calls}, "fnPartA", "fnPartB")):
+            try:
+                _text = _render_tok.apply_chat_template(
+                    [{"role": "user", "content": _probe}, {"role": "assistant", **_reply}], tokenize = False)
+            except Exception:
+                continue
             _text = _text[_text.find(_probe):]
-            if _text.count(response_part) >= 2 and "rZ9" in _text and "aZ9" in _text:
-                _part_end = _text[_text.find("rZ9") + 3:]
-                _part_end = _part_end[:_part_end.find(response_part)]
-                _turn_end = _text[_text.rfind("aZ9") + 3:]
-                _ids = [set(tokenizer(t, add_special_tokens = False).input_ids) if t else set() for t in (_turn_end, _part_end)]
-                _terminators = {i for i in _ids[0] if i in special_ids} - _ids[1]
-                if _terminators:
-                    part_spans = True
-                    turn_end_ids |= _terminators
-        except Exception:
-            part_spans, turn_end_ids = False, {eos_token_id}
+            if _text.count(response_part) < 2 or _first not in _text or _last not in _text: continue
+            _part_end = _text[_text.find(_first) + len(_first):]
+            _part_end = _part_end[:_part_end.find(response_part)]
+            _turn_end = _text[_text.rfind(_last) + len(_last):]
+            _ids = [set(tokenizer(t, add_special_tokens = False).input_ids) if t else set() for t in (_turn_end, _part_end)]
+            _terminators = {i for i in _ids[0] if i in special_ids} - _ids[1]
+            if _terminators:
+                part_spans = True
+                turn_end_ids |= _terminators
+                break
 
     def _last_solid(row, end):
         # Index of the last non-whitespace token before end: a template may put "\n" after a turn terminator.
