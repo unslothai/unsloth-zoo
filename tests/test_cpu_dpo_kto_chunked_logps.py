@@ -222,6 +222,29 @@ def test_chunked_kto_matches_trl_full_logits(tmp_path, monkeypatch, lora):
     _compare(trainer, model, method, 1e-5, 1e-4, chunk_rows = 37, monkeypatch = monkeypatch)
 
 
+@pytest.mark.parametrize("lora", [True, False], ids = ["lora", "full"])
+def test_kto_kl_pass_scores_only_labelled_rows(tmp_path, monkeypatch, lora):
+    """The no-grad KL pass reads only KL_logps: only labelled KL rows go through the head, and it matches TRL."""
+    from unsloth_zoo.cpu import ops
+    trainer, model, method = _trainer(tmp_path, "KTO", lora = lora)
+    assert trainer.calculate_KL
+    chunked = getattr(trainer, method)
+    assert getattr(chunked, "_unsloth_cpu", False)
+    stock = getattr(type(trainer), method).__get__(trainer)
+    batch = next(iter(trainer.get_train_dataloader()))
+    rows = []
+    route = ops.cpu_chunked_log_probs
+    monkeypatch.setattr(ops, "cpu_chunked_log_probs", lambda h, *a, **k: rows.append(h.shape[0]) or route(h, *a, **k))
+    with torch.no_grad():
+        out_c = chunked(model, batch)
+    monkeypatch.setattr(ops, "cpu_chunked_log_probs", route)
+    kl_rows = int((batch["KL_completion_labels"][:, 1:] != -100).sum())
+    assert len(rows) == 2 and rows[0] == kl_rows < batch["KL_completion_input_ids"].numel(), (rows, kl_rows)
+    with torch.no_grad():
+        out_s = stock(model, batch)
+    _close(out_c[4], out_s[4], 1e-5, "KL_logps")
+
+
 @pytest.mark.parametrize("kind", ["DPO", "KTO"])
 def test_chunked_bf16_close_to_trl(tmp_path, kind):
     from unsloth_zoo.cpu.runtime import cpu_bf16_supported
