@@ -557,7 +557,11 @@ _DSA_COMPRESSED_KEY_NEEDLES = (
     "k_rot, k_pass = torch.split(k, [self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1)",
     "q = torch.cat([q_rot, q_pass], dim=-1)",
     "k = torch.cat([k_rot, k_pass], dim=-1).squeeze(2)",
-    "scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))",
+    # transformers after 5.27.1 writes the same product as an einsum.
+    (
+        "scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))",
+        'scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())',
+    ),
     "scores = F.relu(scores * self.softmax_scale)",
     "weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()",
     "weights = weights * self.n_heads**-0.5",
