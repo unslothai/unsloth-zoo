@@ -1163,6 +1163,34 @@ def test_auto_min_seq_off_on_unmeasured_rocm_arch(monkeypatch, arch):
     assert SA._auto_frame_min_seq(torch.device("cuda", 0)) is None
 
 
+@pytest.mark.parametrize(
+    "capability, hip, arch",
+    [((9, 0), None, ""), ((10, 0), None, ""), ((8, 6), None, ""), ((11, 0), "7.13.0", "gfx942:sramecc+")],
+)
+def test_explicit_min_seq_opts_in_unmeasured_gpus(monkeypatch, capability, hip, arch):
+    # H100 / B200 / sm86 / unmeasured ROCm: off by default, the budgeted automatic mode once the length is set.
+    _fake_gpu(monkeypatch, capability, hip, arch = arch)
+    assert SA.save_attention_auto_min_seq() is None
+    assert SA._AUTO_ACTIVE[0] is False
+    for bad in ("", "  ", "16k"):
+        monkeypatch.setenv("UNSLOTH_GC_SAVE_ATTENTION_MIN_SEQ", bad)
+        assert SA.save_attention_auto_min_seq() is None
+        assert SA._AUTO_ACTIVE[0] is False
+    monkeypatch.setenv("UNSLOTH_GC_SAVE_ATTENTION_MIN_SEQ", "4096")
+    assert SA.save_attention_auto_min_seq() == 4096
+    assert SA._AUTO_ACTIVE[0] is True
+    monkeypatch.setattr(SA, "_rocm_sdpa_is_kept", lambda device = None: True)
+    assert SA._auto_frame_min_seq(torch.device("cuda", 0)) == 4096
+    if hip is not None:
+        # ROCm still keeps nothing where its SDPA call selects no kept kernel.
+        monkeypatch.setattr(SA, "_rocm_sdpa_is_kept", lambda device = None: False)
+        assert SA._auto_frame_min_seq(torch.device("cuda", 0)) is None
+    # Explicit =1 / offload / =0 keep their own modes.
+    for setting in ("0", "1", "offload"):
+        monkeypatch.setenv("UNSLOTH_GC_SAVE_ATTENTION", setting)
+        assert SA.save_attention_auto_min_seq() is None
+
+
 def test_auto_min_seq_is_decided_per_device(monkeypatch):
     # Mixed host: A100 (8K), L4 (16K), unmeasured; each checkpoint uses its own device's length.
     caps = {0: (8, 0), 1: (8, 9), 2: (9, 0)}
@@ -1178,6 +1206,8 @@ def test_auto_min_seq_is_decided_per_device(monkeypatch):
     assert SA.save_attention_auto_min_seq("cuda") == 16384
     monkeypatch.setenv("UNSLOTH_GC_SAVE_ATTENTION_MIN_SEQ", "256")
     assert SA._auto_frame_min_seq(torch.device("cuda", 1)) == 256
+    # The unmeasured card opts in through the same length.
+    assert SA._auto_frame_min_seq(torch.device("cuda", 2)) == 256
 
 
 def test_auto_declines_calls_shorter_than_the_frame_device_length(monkeypatch, auto):
@@ -1213,6 +1243,28 @@ def test_cuda_auto_mode_with_the_real_allocator(monkeypatch, auto):
     assert budget.live == 0 and budget.base_peak >= peak
     # The user's peak statistics are read, never reset.
     assert torch.cuda.max_memory_allocated() >= peak
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA (the real device read and allocator)")
+def test_cuda_unmeasured_gpu_opts_in_with_min_seq(monkeypatch, auto):
+    # This card as unmeasured: off without the length, the budgeted mode with it.
+    monkeypatch.setattr(SA, "_AUTO_MIN_SEQ", {})
+    monkeypatch.setattr(SA, "_AUTO_MIN_SEQ_ROCM", {})
+    monkeypatch.setattr(SA, "_rocm_sdpa_is_kept", lambda device = None: True)
+    params, x = _make()
+    params = [[p.detach().to("cuda", torch.bfloat16).requires_grad_() for p in w] for w in params]
+    x = x.to("cuda", torch.bfloat16)
+    full = _main(monkeypatch, params, x, 3)
+    _run(params, x, ckpt = True, steps = 3)
+    assert SA.save_attention_auto_min_seq() is None and sum(SA.SAVED_ATTENTION_STATS.values()) == 0
+    monkeypatch.setenv("UNSLOTH_GC_SAVE_ATTENTION_MIN_SEQ", "1")
+    assert SA.save_attention_auto_min_seq() == 1
+    saved = _run(params, x, ckpt = True, steps = 3)
+    torch.testing.assert_close(saved[0], full[0])
+    for a, b in zip(saved[1], full[1]):
+        torch.testing.assert_close(a, b)
+    stats = SA.SAVED_ATTENTION_STATS
+    assert stats["stored"] == 6 and stats["reused"] == 6, dict(stats)
 
 
 def test_auto_measures_each_device_separately(monkeypatch, auto):

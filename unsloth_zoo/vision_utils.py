@@ -1203,11 +1203,10 @@ def _data_uri_head(source: str) -> bytes:
     if params and params[-1] == "":
         params.pop()  # a trailing ';' ends the loop before an empty parameter
     if any("base64".startswith(p.lower()) for p in params):
-        chunk = re.sub(r"\s", "", payload[:256])
-        try:
-            return base64.b64decode(chunk[: len(chunk) // 4 * 4], validate = False)
-        except ValueError:
-            return b""  # malformed: the decoder rejects it on its own
+        # Trim ourselves: newer CPython (3.13.17, 3.15) non-strict b64decode raises on data after padding.
+        chunk = re.sub(r"[^A-Za-z0-9+/=]", "", payload[:256]).split("=", 1)[0]
+        chunk = chunk[: len(chunk) - (len(chunk) % 4 == 1)]
+        return base64.b64decode(chunk + "=" * (-len(chunk) % 4), validate = False)
     return unquote_to_bytes(payload[:256])
 
 
@@ -2013,6 +2012,19 @@ class _ImageSide:
 pass
 
 
+def _renders_segment_ids(processor):
+    """Qwen4VLProcessor: only its tokenize = True ids keep special-token strings in content as plain bytes."""
+    import inspect
+
+    tokenizer = getattr(processor, "tokenizer", None)
+    if not callable(getattr(tokenizer, "tokenize_segment", None)):
+        return False
+    try:
+        return "input_ids" in inspect.signature(type(processor).__call__).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 class UnslothVisionDataCollator:
     # All Unsloth Zoo code licensed under LGPLv3
     __slots__ = (
@@ -2225,6 +2237,8 @@ class UnslothVisionDataCollator:
         videos = []
         audios = []
         video_kwargs = {'fps': []}
+        # Segment renderers (Qwen4) keep special-token strings in content as plain bytes only when they tokenize.
+        segment_ids = [] if _renders_segment_ids(self.processor) else None
         for example in examples:
             messages = self._select_messages_or_raw(example)
 
@@ -2243,6 +2257,8 @@ class UnslothVisionDataCollator:
                 add_generation_prompt = False,
             )
             texts.append(message)
+            if segment_ids is not None:
+                segment_ids.append(self._segment_ids(messages, example))
             # Dataset with 2 columns messages / images
             image, video, video_kwarg = self._extract_images_videos_for_example(example, messages)
             image = self._resize_images_inplace(image)
@@ -2266,6 +2282,9 @@ class UnslothVisionDataCollator:
             return_tensors="pt",
             add_special_tokens=False,
         )
+        if segment_ids is not None:
+            proc_kwargs["input_ids"] = segment_ids
+            del proc_kwargs["text"]
         if not audios:
             proc_kwargs["truncation"] = self.truncation
             proc_kwargs["max_length"] = self.max_seq_length
@@ -2464,6 +2483,18 @@ class UnslothVisionDataCollator:
                     elif len(content) > 0 and isinstance(content[0], dict) and "text" in content[0]:
                         message["content"] = content[0]["text"]
         return messages
+
+    def _segment_ids(self, messages, example, add_generation_prompt = False):
+        ids = self._apply_chat_template(
+            messages, example = example, tokenize = True, add_generation_prompt = add_generation_prompt,
+        )
+        if hasattr(ids, "keys") and "input_ids" in ids:
+            ids = ids["input_ids"]
+        if torch.is_tensor(ids):
+            ids = ids.tolist()
+        if ids and isinstance(ids[0], (list, tuple)):
+            ids = ids[0]
+        return list(ids)
 
     def _render_chat(self, prompt_messages, completion_messages=None, add_generation_prompt=False, continue_final_message=False, example=None):
         return self._apply_chat_template(
@@ -2847,6 +2878,7 @@ class UnslothVisionDataCollator:
     def _collate_prompt_completion(self, examples):
         prompt_texts, completion_texts, images, videos, audios = [], [], [], [], []
         video_kwargs = {'fps': []}
+        prompt_ids, completion_ids = ([], []) if _renders_segment_ids(self.processor) else (None, None)
 
         for ex in examples:
             p, c = ex["prompt"], ex["completion"]
@@ -2875,6 +2907,17 @@ class UnslothVisionDataCollator:
                 c_txt = pc_txt[len(p_txt):]
             else:
                 c_txt = str(c)
+
+            if prompt_ids is not None and is_p_msgs and is_c_msgs:
+                p_ids = self._segment_ids(p, ex, add_generation_prompt = True)
+                pc_ids = self._segment_ids(p + c, ex)
+                n = len(p_ids) if pc_ids[:len(p_ids)] == p_ids else \
+                    sum(1 for _ in takewhile(lambda x: x[0] == x[1], zip(p_ids, pc_ids)))
+                prompt_ids.append(pc_ids[:n])
+                completion_ids.append(pc_ids[n:])
+            else:
+                # A string prompt or completion has no segments; the whole batch takes the text path.
+                prompt_ids = completion_ids = None
 
             imgs, vids, vids_kwarg = self._extract_images_for_pc(ex, p if is_p_msgs else None, c if is_c_msgs else None)
             imgs = self._resize_images_inplace(imgs)
@@ -2921,9 +2964,13 @@ class UnslothVisionDataCollator:
             if self._full_length_audio:
                 _text_only_padding(prompt_kwargs)
 
-        proc_prompts = self._call_processor(dict(prompt_kwargs, text = prompt_texts), pc_has_images)
-        # Encode completions (RIGHT pad) text-only
-        proc_completions = self.processor(text=completion_texts, **completion_kwargs)
+        if prompt_ids is not None:
+            proc_prompts = self._call_processor(dict(prompt_kwargs, input_ids = prompt_ids), pc_has_images)
+            proc_completions = self.processor(input_ids = completion_ids, **completion_kwargs)
+        else:
+            proc_prompts = self._call_processor(dict(prompt_kwargs, text = prompt_texts), pc_has_images)
+            # Encode completions (RIGHT pad) text-only
+            proc_completions = self.processor(text=completion_texts, **completion_kwargs)
 
         p_ids, c_ids = proc_prompts["input_ids"], proc_completions["input_ids"]
         p_m, c_m = proc_prompts["attention_mask"], proc_completions["attention_mask"]

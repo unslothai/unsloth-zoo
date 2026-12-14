@@ -15,7 +15,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """GRPO grad path: a pad id that is one of the EOS ids (Qwen-style pad <|endoftext|>, stop <|im_end|>) must not
-turn PrefixGrouper off unless some completion really ends on the pad id."""
+turn PrefixGrouper off, except for a completion ending on the pad id under a builder without real_mask."""
 import inspect
 import types
 
@@ -66,7 +66,7 @@ def _trl_completion_mask(completion_ids, eos_ids):
     return (torch.arange(is_eos.size(1)).expand(is_eos.size(0), -1) <= eos_idx.unsqueeze(1)).int()
 
 
-def _run(monkeypatch, completions, ref_logps = False):
+def _run(monkeypatch, completions, ref_logps = False, real_mask_builder = False):
     """grpo_accumulated_loss on 2 prompts x 2 generations; returns (PrefixGrouper layout calls, loss mask)."""
     P = ENDOFTEXT
     prompts = [[P, 1, 2], [P, 1, 2], [3, 4, 5], [3, 4, 5]]
@@ -77,8 +77,11 @@ def _run(monkeypatch, completions, ref_logps = False):
     calls = []
 
     def _build_layout(*args, **kwargs):
-        calls.append(args)
+        calls.append((args, kwargs))
         return None   # no layout: the full-row path still runs, so only the gate is under test
+
+    if real_mask_builder:
+        _build_layout._unsloth_real_mask = True
 
     monkeypatch.setattr(
         _rl.grpo_accumulated_loss, "_pg_funcs",
@@ -115,6 +118,7 @@ def _run(monkeypatch, completions, ref_logps = False):
         torch.zeros(input_ids.shape[0]), None, ref,
         loss_type = "dapo", num_items_in_batch = int(completion_mask.sum()),
     )
+    _run.calls = calls
     return len(calls), seen["mask"].bool(), completion_mask.bool()
 
 
@@ -135,3 +139,24 @@ def test_completion_ending_on_the_pad_id_keeps_prefix_grouper_off(monkeypatch):
     calls, mask, trl = _run(monkeypatch, completions)
     assert calls == 0
     assert mask.sum(dim = 1).tolist() == trl.sum(dim = 1).tolist() == [2, 3, 2, 4]
+
+
+def test_completion_ending_on_the_pad_id_gives_the_layout_the_real_token_mask(monkeypatch):
+    P = ENDOFTEXT
+    completions = [[6, IM_END, P, P], [7, 8, P, P], [9, IM_END, P, P], [6, 7, 8, IM_END]]
+    calls, mask, trl = _run(monkeypatch, completions, real_mask_builder = True)
+    assert calls == 1
+    (ids, keep, pad, G, lp), kwargs = _run.calls[0]
+    real = kwargs["real_mask"]
+    assert real.dtype == torch.bool and real.shape == ids.shape
+    assert real.sum(dim = 1).tolist() == [4, 5, 5, 7]
+    assert int(ids[1, int(real[1].sum()) - 1]) == P
+    assert mask.sum(dim = 1).tolist() == trl.sum(dim = 1).tolist() == [2, 3, 2, 4]
+
+
+def test_old_builder_never_receives_real_mask(monkeypatch):
+    # No pad-id EOS kept, so a real_mask-capable builder still gets no real_mask keyword.
+    P = ENDOFTEXT
+    completions = [[6, IM_END, P, P], [7, 8, IM_END, P], [9, IM_END, P, P], [6, 7, 8, IM_END]]
+    calls, _, _ = _run(monkeypatch, completions, real_mask_builder = True)
+    assert calls == 1 and "real_mask" not in _run.calls[0][1]

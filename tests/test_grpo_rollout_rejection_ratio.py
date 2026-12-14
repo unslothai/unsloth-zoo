@@ -64,6 +64,7 @@ def _oracle(ref, new, old, sampling, mask, adv, beta, keep, level, bias_kl, bypa
     lr = torch.where(k > 0, new - old, torch.zeros_like(new))
     if bypass:
         lr = lr.clamp(-20, 20)
+    token_ratio = lr.exp()
     if level == "sequence":
         lr = ((lr * k).sum(-1) / k.sum(-1).clamp(min = 1)).unsqueeze(-1)
     coef = lr.exp()
@@ -73,7 +74,8 @@ def _oracle(ref, new, old, sampling, mask, adv, beta, keep, level, bias_kl, bypa
         d = torch.where(m > 0, ref.double() - new, torch.zeros_like(new)).clamp(-20, 20)
         kl = d.exp() - d - 1
         if bias_kl:
-            kl = kl * coef
+            # TRL #8664: the per-token ratio at any importance_sampling_level.
+            kl = kl * token_ratio
         per_token = per_token + beta * kl.clamp(-10, 10)
     per_token = torch.where(k > 0, per_token, torch.zeros_like(per_token))
     if loss_type == "dapo":

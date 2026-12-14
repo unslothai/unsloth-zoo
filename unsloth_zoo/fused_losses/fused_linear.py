@@ -32,8 +32,10 @@ __all__ = [
 import functools
 import math
 import os
+import sys
 import threading
 import warnings
+import weakref
 import torch
 from typing import Optional
 
@@ -261,22 +263,25 @@ def _mm_fp32(a, b, out = None):
     return r
 
 
-def _addmm_fp32(acc, a, b):
+def _addmm_fp32(acc, a, b, alpha = 1.0):
     if acc.dtype == torch.float32 and a.is_cuda and a.dtype in _HALF:
         if not _IS_HIP and _fp32_out_ok(a.device, a.dtype):
-            torch.addmm(acc, a, b, out_dtype = torch.float32, out = acc)
+            if alpha == 1.0:
+                torch.addmm(acc, a, b, out_dtype = torch.float32, out = acc)
+            else:
+                torch.addmm(acc, a, b, out_dtype = torch.float32, out = acc, alpha = alpha)
         elif a.dtype == torch.bfloat16:
-            acc.add_(a @ b)
+            acc.add_(a @ b, alpha = alpha)
         elif _IS_HIP:
-            acc.add_(_half_mm_bounded(a, b))
+            acc.add_(_half_mm_bounded(a, b), alpha = alpha)
         else:
             # fp16 partials can pass 65504 before cancelling in acc.
-            acc.addmm_(a.float(), b.float())
+            acc.addmm_(a.float(), b.float(), alpha = alpha)
         return
     if acc.dtype == a.dtype:
-        acc.addmm_(a, b)
+        acc.addmm_(a, b, alpha = alpha)
     else:
-        acc.add_(a.to(acc.dtype) @ b.to(acc.dtype))
+        acc.add_(a.to(acc.dtype) @ b.to(acc.dtype), alpha = alpha)
 
 
 if _HAS_TRITON:
@@ -422,11 +427,15 @@ if _HAS_TRITON:
                 best_i = tl.where(take, bi, best_i)
                 best = tl.where(take, br, best)
             m_new = tl.maximum(m, bm)
-            r = tl.exp(m - m_new)
-            e = tl.exp(z - m_new)
+            # Only -inf logits so far leave m_new = -inf, and exp(-inf + inf) is NaN.
+            m_e = tl.where(m_new > -float("inf"), m_new, 0.0)
+            r = tl.exp(m - m_e)
+            e = tl.exp(z - m_e)
             if WANT_ENT:
                 shift = tl.where(s + sb > 0, (m - m_new) * (s + sb), 0.0)
-                a = r * (a + shift) + tl.sum(tl.where(ok, e * (z - m_new), 0.0), axis = 0)
+                # p = 0 times a clamped log p is 0, not 0 * -inf (a tl.where on z moves the split kernel's last bit).
+                lz = tl.maximum(z - m_e, -3.4028234663852886e38)
+                a = r * (a + shift) + tl.sum(tl.where(ok, e * lz, 0.0), axis = 0)
             if WANT_LSSP:
                 q = q * r * r + tl.sum(e * e, axis = 0)
             # s skips the target's block (sb holds it); its other classes are added back after the sweep.
@@ -511,11 +520,15 @@ if _HAS_TRITON:
                 best_i = tl.where(take, bi, best_i)
                 best = tl.where(take, br, best)
             m_new = tl.maximum(m, bm)
-            r = tl.exp(m - m_new)
-            e = tl.exp(z - m_new)
+            # Only -inf logits so far leave m_new = -inf, and exp(-inf + inf) is NaN.
+            m_e = tl.where(m_new > -float("inf"), m_new, 0.0)
+            r = tl.exp(m - m_e)
+            e = tl.exp(z - m_e)
             if WANT_ENT:
                 shift = tl.where(s + sb > 0, (m - m_new) * (s + sb), 0.0)
-                a = r * (a + shift) + tl.sum(tl.where(ok, e * (z - m_new), 0.0), axis = 0)
+                # p = 0 times a clamped log p is 0, not 0 * -inf (a tl.where on z moves the split kernel's last bit).
+                lz = tl.maximum(z - m_e, -3.4028234663852886e38)
+                a = r * (a + shift) + tl.sum(tl.where(ok, e * lz, 0.0), axis = 0)
             if WANT_LSSP:
                 q = q * r * r + tl.sum(e * e, axis = 0)
             es = tl.sum(e, axis = 0)
@@ -525,7 +538,9 @@ if _HAS_TRITON:
             sb = sb * r + tl.where(inb, es, 0.0)
             m = m_new
         if here:
-            s += _fl_block_others(x_row, bias_ptr, c0 + ((tgt - c0) // BLOCK) * BLOCK, c1, tgt, m, inv_t, scale, cap,
+            # A -inf target in an all -inf split: m = -inf, its other logits add 0.
+            m_o = tl.where(m > -float("inf"), m, 0.0)
+            s += _fl_block_others(x_row, bias_ptr, c0 + ((tgt - c0) // BLOCK) * BLOCK, c1, tgt, m_o, inv_t, scale, cap,
                                   cols, HAS_BIAS, HAS_SCALE, HAS_CAP)
         # part[k, split, row]: m, s (without the target), a, q, tot, best, best_i (float: < 2^24 columns), target logit
         p = part_ptr + (split0 + split) * n_rows + row
@@ -582,8 +597,10 @@ if _HAS_TRITON:
         if WANT_ENT:
             # The (ms - m) * ss shift uses each split's full sum: add the target back to its own split.
             aa = tl.load(p + 2 * stride_k, mask = okk, other = 0.0)
-            st = tl.where(valid & (k == tgt_c // split_cols), tl.exp(zt - ms), 0.0)
-            a = tl.sum(w * (aa + tl.where(okk, (ms - m) * (ss + st), 0.0)), axis = 0)
+            st = tl.where(valid & (k == tgt_c // split_cols) & (ms > -float("inf")), tl.exp(zt - ms), 0.0)
+            # An all -inf split (ms = -inf, w = ss = 0) shifts by 0, not -inf * 0.
+            dm = tl.where(ms > -float("inf"), ms - m, 0.0)
+            a = tl.sum(w * (aa + tl.where(okk, dm * (ss + st), 0.0)), axis = 0)
         s = _fl_row_stats(row, valid, zt, m, s, a, exact_ptr, logp_ptr, lse_ptr, ent_ptr, lpt_ptr, inv_t, scale, cap,
                           HAS_SCALE, HAS_CAP, HAS_EXACT, WANT_ENT)
         if WANT_SUM:
@@ -626,6 +643,8 @@ if _HAS_TRITON:
             ge = tl.where(valid, tl.load(ge_ptr + row).to(tl.float32), 0.0)
             ent = tl.load(ent_ptr + row)
             ct -= ge * pt * (lpt + ent)
+            # -inf target: no entropy term. Its own product: selecting ct folds into ct - select(c, 0, y), moving FMAs.
+            ct = tl.where(lpt == -float("inf"), g * (smooth_keep + smooth_each), ct)
         for start in range(0, n_cols, BLOCK):
             offs = start + cols
             ok = offs < n_cols
@@ -654,6 +673,8 @@ if _HAS_TRITON:
             dz = g * (smooth_each - p)
             if HAS_ENT_GRAD:
                 dz -= ge * p * (z - lse + ent)
+                # -inf logit (p = 0): no entropy grad. Its own product: selecting the pre-update dz moves FMAs.
+                dz = tl.where(z == -float("inf"), g * smooth_each, dz)
             dz = tl.where(offs + col0 == tgt, ct, dz)
             dz = dz * inv_t * d
             tl.store(dz_row + offs, dz.to(dz_ptr.dtype.element_ty), mask = ok)
@@ -776,8 +797,9 @@ if _HAS_TRITON:
         t = tl.where(ok, t, -float("inf"))
         ms, js = tl.max(s, 0, return_indices = True, return_indices_tie_break_left = True)
         mt = tl.max(t, 0)
-        es = tl.exp(s - ms)
-        et = tl.exp(t - mt)
+        # A block of only -inf logits (masked vocabulary rows): exponent reference 0, so its sums are 0, not NaN.
+        es = tl.exp(s - tl.where(ms > -float("inf"), ms, 0.0))
+        et = tl.exp(t - tl.where(mt > -float("inf"), mt, 0.0))
         off = tl.arange(0, BLOCK) != js
         ls, lt, s_off, t_off = tl.reduce((es, et, tl.where(off, es, 0.0), tl.where(off, et, 0.0)), 0, _fl_add4)
         o = stat_ptr + (row.to(tl.int64) * NB + blk) * 7
@@ -898,8 +920,9 @@ if _HAS_TRITON:
         q_o = r_t / sum_t
         lse_s = top_s + tl.log(sum_s)
         lse_t = top_t + tl.log(sum_t)
-        sj = x - lse_s
-        tj = y - lse_t
+        # A -inf logit's log-prob is the lowest finite fp32 (its p / q is still 0): 0 * finite, not 0 * -inf.
+        sj = tl.maximum(x - lse_s, -3.4028234663852886e38)
+        tj = tl.maximum(y - lse_t, -3.4028234663852886e38)
         ls_j = tl.where(p_o < 0.5, _fl_log1p_neg(tl.minimum(p_o, 0.5)), sj)
         lt_j = tl.where(q_o < 0.5, _fl_log1p_neg(tl.minimum(q_o, 0.5)), tj)
         a = aux_ptr + row.to(tl.int64) * 8
@@ -937,8 +960,8 @@ if _HAS_TRITON:
         s, t, ds = _fl_jsd_load(s_ptr, t_ptr, row, cols, ok, stride, s_scale, s_cap, t_scale, t_cap, inv_t,
                                 S_SCALE, S_CAP, T_SCALE, T_CAP)
         a = aux_ptr + row.to(tl.int64) * 8
-        ls = s - tl.load(a)
-        lt = t - tl.load(a + 1)
+        ls = tl.maximum(s - tl.load(a), -3.4028234663852886e38)
+        lt = tl.maximum(t - tl.load(a + 1), -3.4028234663852886e38)
         off = ok & (cols != tl.load(a + 2).to(tl.int32))
         p = tl.exp(ls)
         q = tl.exp(lt)
@@ -953,6 +976,9 @@ if _HAS_TRITON:
         else:
             # lt - m = -log((1 - (1 - b)) + (1 - b) exp(ls - lt)): the mirrored log-mix, not (lt - ls) - (m - ls).
             mix, tmix = _fl_log_mix_fast(lt - ls, beta, onemb, MIRROR)
+            # A masked student logit (p = 0) has m = log(beta) + lt exactly: lt - m = -log(beta), which the unmirrored
+            # delta - mix loses at delta ~ 3.4e38.
+            tmix = tl.where(ls > -3.4028234663852886e38, tmix, -tl.log(beta))
             tl.store(o, tl.sum(tl.where(off, q * tmix, 0.0), 0))
             tl.store(o + 1, tl.sum(tl.where(off, p * (-mix - tl.load(a + 3)), 0.0), 0))
 
@@ -969,8 +995,8 @@ if _HAS_TRITON:
         s, t, ds = _fl_jsd_load(s_ptr, t_ptr, row, cols, ok, stride, s_scale, s_cap, t_scale, t_cap, inv_t,
                                 S_SCALE, S_CAP, T_SCALE, T_CAP)
         a = aux_ptr + row.to(tl.int64) * 8
-        ls = s - tl.load(a)
-        lt = t - tl.load(a + 1)
+        ls = tl.maximum(s - tl.load(a), -3.4028234663852886e38)
+        lt = tl.maximum(t - tl.load(a + 1), -3.4028234663852886e38)
         p = tl.exp(ls)
         if MODE == 1:
             d = ls - lt
@@ -1096,6 +1122,8 @@ def _torch_forward(x, bias, tgt, inv_t, scale, cap, exact, want, top1_dtype = No
     if want_ent or want_lssp:
         logp_all = (z - lse.unsqueeze(-1)).scatter(-1, tc, (lpt + torch.where(valid, zero, zt - lse)).unsqueeze(-1))
     if want_ent:
+        # -inf logit: p = 0 times a clamped log p is 0, not NaN (lssp unchanged).
+        logp_all.clamp_(min = torch.finfo(logp_all.dtype).min)
         out["ent"] = (-(logp_all.exp() * logp_all).sum(-1)).float()
     if want_sum:
         out["sum"] = xt.sum(-1).float()
@@ -1128,7 +1156,8 @@ def _torch_dz(x, bias, tgt, lse, lpt, inv_t, scale, cap, coef_row, smooth_keep, 
     dzt = coef * (torch.expm1(lp) + (1.0 - smooth_keep - smooth_each))
     if ge is not None:
         gev = torch.where(valid, ge.to(sd), torch.zeros_like(ge, dtype = sd))
-        dz = dz - gev.unsqueeze(-1) * p * (z - lse.to(sd).unsqueeze(-1) + ent.to(sd).unsqueeze(-1))
+        lpz = (z - lse.to(sd).unsqueeze(-1)).clamp(min = torch.finfo(sd).min)
+        dz = dz - gev.unsqueeze(-1) * p * (lpz + ent.to(sd).unsqueeze(-1))
         dzt = dzt - gev * torch.exp(lp) * (lp + ent.to(sd))
     inside = valid & (tgt >= col0) & (tgt < col0 + z.shape[-1])
     lc = (tgt - col0).clamp(0, z.shape[-1] - 1).unsqueeze(-1)
@@ -1213,11 +1242,11 @@ def _dz_w_acc(acc, dz, w):
         _addmm_fp32(acc, dz[:, V8:], w[V8:])
 
 
-def _dz_t_h(acc, dz, h):
+def _dz_t_h(acc, dz, h, alpha = 1.0):
     V8 = _aligned(dz.shape[1])
-    _addmm_fp32(acc[:V8], dz[:, :V8].t(), h)
+    _addmm_fp32(acc[:V8], dz[:, :V8].t(), h, alpha)
     if V8 < dz.shape[1]:
-        _addmm_fp32(acc[V8:], dz[:, V8:].t(), h)
+        _addmm_fp32(acc[V8:], dz[:, V8:].t(), h, alpha)
 
 
 def _exact_target(h, w, bias, tgt):
@@ -1504,7 +1533,8 @@ def _guarded(fn):
     @functools.wraps(fn)
     def wrapper(hidden, *args, **kwargs):
         device = args[0].device
-        if not _use_triton(device):
+        # No retry with ext_w: a retry would add into the caller's gradient a second time.
+        if not _use_triton(device) or kwargs.get("ext_w") is not None:
             return fn(hidden, *args, **kwargs)
         err = None
         # Two tries: a transient JIT race on a shared Triton cache must not demote the run to torch.
@@ -1533,7 +1563,7 @@ def _guarded(fn):
 
 @_guarded
 def _ce_impl(hidden, weight, bias, targets, divisor, scaling, ignore_index, mul, div, cap, label_smoothing,
-             logits_bias, compute_dtype, need_h, need_w, need_b, fp32_head_grad, rows):
+             logits_bias, compute_dtype, need_h, need_w, need_b, fp32_head_grad, rows, ext_w = None, ext_alpha = 1.0):
     device = weight.device
     N, H = hidden.shape
     V = weight.shape[0]
@@ -1542,7 +1572,9 @@ def _ce_impl(hidden, weight, bias, targets, divisor, scaling, ignore_index, mul,
     f32 = dict(device = device, dtype = torch.float32)
     grad_h = torch.zeros((N, H), device = device, dtype = hidden.dtype) if need_h else hidden.new_empty(0)
     acc_w = None
-    if need_w:
+    if need_w and ext_w is not None:
+        acc_w = ext_w
+    elif need_w:
         acc_w = torch.zeros(weight.shape, device = device,
                             dtype = torch.float32 if fp32_head_grad and weight.dtype in _HALF else weight.dtype)
     acc_b = torch.zeros(V, **f32) if need_b else None
@@ -1588,6 +1620,10 @@ def _ce_impl(hidden, weight, bias, targets, divisor, scaling, ignore_index, mul,
             # half(coef) per row is a 0.4% bf16 scale error: buffer takes a power of two, fp32 the rest.
             pow2 = torch.exp2(torch.round(torch.log2(coef)))
             ratio, coef = coef / pow2, pow2
+        w_alpha = float(ext_alpha)
+        if ext_w is not None and need_w and ratio is not None:
+            # Buffer already holds other gradients: fold the fp32 remainder into the accumulate's alpha.
+            w_alpha = w_alpha * float(ratio)
         # Off CUDA _mm_fp32 upcasts both operands: copy the head once, not per chunk (same bits).
         w_dh = w.float() if need_h and not w.is_cuda and compute_dtype in _HALF and n_chunked > R else w
         with torch.autocast(device.type, enabled = False):
@@ -1616,7 +1652,7 @@ def _ce_impl(hidden, weight, bias, targets, divisor, scaling, ignore_index, mul,
                         else:
                             grad_h.index_copy_(0, idx[a:b], gh.to(grad_h.dtype))
                     if need_w:
-                        _dz_t_h(acc_w, dz, h)
+                        _dz_t_h(acc_w, dz, h, w_alpha)
                     if need_b:
                         acc_b += dz.sum(0, dtype = torch.float32)
         # float64 (MPS has none): fp32 over thousands of terms is off by an ulp or more.
@@ -1627,11 +1663,11 @@ def _ce_impl(hidden, weight, bias, targets, divisor, scaling, ignore_index, mul,
             nll = -lp_all.to(acc)
         loss = (nll.sum() / divisor.to(acc)).float()
     if n_keep > 0 and ratio is not None:
-        if need_w:
+        if need_w and ext_w is None:
             acc_w.mul_(ratio)
         if need_b:
             acc_b.mul_(ratio)
-    grad_w = acc_w.to(weight.dtype) if need_w else hidden.new_empty(0)
+    grad_w = acc_w.to(weight.dtype) if need_w and ext_w is None else hidden.new_empty(0)
     grad_b = acc_b.to(bias.dtype) if need_b else hidden.new_empty(0)
     return loss, grad_h, grad_w, grad_b
 
@@ -1797,7 +1833,8 @@ def _bwd_layout(n_keep, V, H, rows, bpl, budget, need_w, single, align):
 
 @_guarded
 def _logprobs_bwd_impl(hidden, weight, bias, targets, idx, n_keep, lse, ent, g, ge, block_top, lpt, temperature, mul,
-                       div, cap, compute_dtype, need_h, need_w, need_b, rows):
+                       div, cap, compute_dtype, need_h, need_w, need_b, rows, score = None, row_scale = None):
+    """row_scale [N] (hidden gradient only): g and score values arrive divided by it; grad_h rows are multiplied back."""
     device = weight.device
     N, H = hidden.shape
     V = weight.shape[0]
@@ -1812,11 +1849,12 @@ def _logprobs_bwd_impl(hidden, weight, bias, targets, idx, n_keep, lse, ent, g, 
     bias = bias.contiguous() if bias is not None else None
     if n_keep == 0:
         return (torch.zeros((N, H), device = device, dtype = hidden.dtype) if need_h else hidden.new_empty(0),
-                torch.zeros_like(weight) if need_w else hidden.new_empty(0),
+                torch.zeros(weight.shape, device = device, dtype = weight.dtype) if need_w else hidden.new_empty(0),
                 torch.zeros(V, device = device, dtype = bias.dtype) if need_b else hidden.new_empty(0))
     grad_h = (torch.empty if n_keep == N else torch.zeros)((N, H), device = device, dtype = hidden.dtype) \
         if need_h else hidden.new_empty(0)
-    grad_w = torch.empty_like(weight) if need_w else hidden.new_empty(0)
+    # Contiguous, as the fake kernel reports: empty_like would keep a transposed head's strides.
+    grad_w = torch.empty(weight.shape, device = device, dtype = weight.dtype) if need_w else hidden.new_empty(0)
     grad_b = torch.zeros(V, device = device, dtype = bias.dtype) if need_b else hidden.new_empty(0)
     fp32_logits, _ = _logits_mode(device, compute_dtype)
     if compute_dtype not in _HALF or not _RECOMPUTE_FP32:
@@ -1846,6 +1884,10 @@ def _logprobs_bwd_impl(hidden, weight, bias, targets, idx, n_keep, lse, ent, g, 
         ek = ent.index_select(0, idx) if has_ge else ent
         gek = ge.index_select(0, idx) if has_ge else ge
         topk = block_top.index_select(0, idx) if exact_top else block_top
+    if score is not None and n_keep != N:
+        score = tuple(x.index_select(0, idx) for x in score)
+    if row_scale is not None and n_keep != N:
+        row_scale = row_scale.index_select(0, idx)
     acc_b = torch.zeros(V, **f32) if need_b else None
 
     def tile_grad(h, a, b, first, last):
@@ -1857,11 +1899,15 @@ def _logprobs_bwd_impl(hidden, weight, bias, targets, idx, n_keep, lse, ent, g, 
             lk[a:b], ptk[a:b], ek[a:b] if has_ge else None, gk[a:b], gek[a:b] if has_ge else None, (inv_t, scale, cap), first,
             V, block_top = topk[a:b] if exact_top else None,
         )
+        if score is not None:
+            _score_overwrite(dz, score[0][a:b], score[1][a:b], score[2][a:b], first, last)
         if acc_b is not None:
             acc_b[first:last] += dz.sum(0, dtype = torch.float32)
         return dz
 
     def put_h(a, b, gh):
+        if row_scale is not None:
+            gh = gh.float() * row_scale[a:b].unsqueeze(1)
         if n_keep == N:
             grad_h[a:b].copy_(gh)
         else:
@@ -1967,6 +2013,8 @@ if _OPS is None:
         acc = torch.float64 if grad_loss.device.type in ("cuda", "cpu") else torch.float32
         s = grad_loss.to(acc) / scaling.to(acc)
         need_h, need_w, need_b = ctx.need
+        if need_w and type(s) is torch.Tensor and not torch.compiler.is_compiling():
+            _HEAD_S["last"] = s.detach()
         scale = _stored_grad_scaler(s, (grad_h, grad_w, grad_b), ctx)
         out_h = scale(grad_h) if need_h else None
         out_w = scale(grad_w) if need_w else None
@@ -2100,7 +2148,7 @@ if _OPS is None:
 _ASSERT_ASYNC_MSG = "msg" in torch.ops.aten._assert_async.overloads()
 
 
-def _ce_checked(hidden, weight, bias, targets, divisor, scaling, ignore_index, *args):
+def _ce_checked(hidden, weight, bias, targets, divisor, scaling, ignore_index, *args, **kwargs):
     # Raise like F.cross_entropy; on GPU a device-side assert, since a host read would sync every step.
     V = weight.shape[0]
     bad = (targets != ignore_index) & ((targets < 0) | (targets >= V))
@@ -2113,13 +2161,303 @@ def _ce_checked(hidden, weight, bias, targets, divisor, scaling, ignore_index, *
     elif bool(bad.any()):
         raise IndexError(f"Unsloth: cross entropy target {int(targets[bad][0])} is out of bounds for a vocabulary "
                          f"of {V} (ignore_index = {ignore_index}).")
-    return _ce_impl(hidden, weight, bias, targets, divisor, scaling, ignore_index, *args)
+    return _ce_impl(hidden, weight, bias, targets, divisor, scaling, ignore_index, *args, **kwargs)
 
 
 # Bodies are looked up at call time, so a reloaded module serves the registered ops.
 _OPS["ce_impl"] = _ce_checked
 _OPS["lp_impl"] = _logprobs_impl
 _OPS["lp_bwd_impl"] = _logprobs_bwd_impl
+
+
+# One vocabulary pass for all ids: the top-logit id gets the exact log-prob, others shift by logit gaps.
+_SCORE_OP = "fused_linear_score_logprobs_v3"
+_SCORE_BWD_OP = "fused_linear_score_logprobs_bwd_v3"
+CALLS.setdefault("score_logprobs", 0)
+
+
+def _score_ids(targets, mask, score_ids, V, device):
+    N = targets.shape[0]
+    ids = torch.cat([targets.reshape(N, 1), score_ids.reshape(N, -1)], 1).to(device = device, dtype = torch.long)
+    valid = (ids >= 0) & (ids < V)
+    if mask is not None:
+        valid &= mask.to(device = device, dtype = torch.bool).reshape(N, 1)
+    return torch.where(valid, ids, torch.zeros_like(ids)), valid
+
+
+def _score_dupes(ids, valid, gall = None):
+    """write: first occurrence of each valid id per row; scored: the id is among the score columns (not only the
+    target); g_id: each id's summed gradient (when gall is given)."""
+    N, K = ids.shape
+    earlier = torch.ones((K, K), device = ids.device, dtype = torch.bool).tril(-1)
+    g_id = torch.empty_like(gall) if gall is not None else None
+    write = torch.empty_like(valid)
+    scored = torch.empty_like(valid)
+    step = max(1, (1 << 22) // (K * K))
+    for a in range(0, N, step):
+        b = min(a + step, N)
+        v = valid[a:b]
+        same = v.unsqueeze(2) & v.unsqueeze(1) & (ids[a:b].unsqueeze(2) == ids[a:b].unsqueeze(1))
+        if gall is not None:
+            g_id[a:b] = (same.to(gall.dtype) * gall[a:b].unsqueeze(1)).sum(-1)
+        write[a:b] = v & ~(same & earlier).any(-1)
+        scored[a:b] = same[:, :, 1:].any(-1)
+    return g_id, write, scored
+
+
+def _score_tail(hidden, weight, bias, ids, inset, inv_t, scale, cap, compute_dtype, half_logits = False, rows = 0):
+    """log(1 - sum p) over the distinct score ids (inset) as -softplus(lse(ids) - lse(others)), which cancels neither
+    when the ids hold nearly all the mass nor little of it. Logits round as the vocabulary pass does (half_logits) so
+    the backward's p / T stays normalized; 0 for rows without ids."""
+    N = hidden.shape[0]
+    V = weight.shape[0]
+    out = torch.zeros(N, device = weight.device, dtype = _stat_dtype(compute_dtype))
+    w = weight.to(compute_dtype).t()
+    # 16 B/element: headroom for the in-place fp32 tile and its reduction temporaries.
+    step = max(1, min(N, (1 << 26) // max(V, 1), _budget_bytes(weight.device) // (16 * max(V, 1))))
+    if rows != 0:
+        step = max(1, min(step, abs(rows)))
+    with torch.autocast(weight.device.type, enabled = False):
+        for a in range(0, N, step):
+            b = min(a + step, N)
+            x = _mm_fp32(hidden[a:b].to(compute_dtype), w)
+            if half_logits:
+                x = x.to(compute_dtype).to(out.dtype)
+            # Safe to mutate: x is private here and no transform derivative consumes it.
+            if bias is not None:
+                x.add_(bias.to(x.dtype))
+            if scale != 1.0:
+                x.mul_(scale)
+            if cap != 0.0:
+                x.div_(cap).tanh_().mul_(cap)
+            z = x.mul_(inv_t)
+            lse_in = torch.where(inset[a:b], z.gather(1, ids[a:b]), -math.inf).logsumexp(-1)
+            hit = torch.where(inset[a:b], -math.inf, math.inf).to(z.dtype)
+            z.scatter_reduce_(1, ids[a:b], hit, "amin")
+            # logsumexp in place on the dead tile (no second fp32 tile); inf maxima zeroed as torch does.
+            maximum = z.amax(-1)
+            maximum.masked_fill_(maximum.abs() == math.inf, 0.0)
+            lse_out = z.sub_(maximum[:, None]).exp_().sum(-1).log_().add_(maximum)
+            out[a:b] = -torch.nn.functional.softplus(lse_in - lse_out)
+            del z, x
+    return out.clamp_min(math.log(torch.finfo(torch.float32).tiny))
+
+
+def _score_logits(hidden, weight, bias, ids, compute_dtype, half_logits):
+    N, K = ids.shape
+    H = hidden.shape[1]
+    out = torch.empty((N, K), device = weight.device, dtype = _stat_dtype(compute_dtype))
+    step = max(1, min(N, (1 << 24) // max(K * H, 1)))
+    with torch.autocast(weight.device.type, enabled = False):
+        for a in range(0, N, step):
+            b = min(a + step, N)
+            rows = weight.index_select(0, ids[a:b].reshape(-1)).view(b - a, K, H).to(compute_dtype)
+            dots = _bmm_fp32(rows, hidden[a:b].to(compute_dtype).unsqueeze(-1)).squeeze(-1)
+            # Round as the vocabulary pass does, so ids share its normalization.
+            out[a:b] = (dots.to(compute_dtype) if half_logits else dots).to(out.dtype)
+    if bias is not None:
+        out += bias.to(out.dtype)[ids]
+    return out
+
+
+def _score_overwrite(dz, ids, vals, write, first, last):
+    # Plain scatter: dz at an id can be inf or NaN (half dz, shifted tail, saturated softcap), which x - x and
+    # amin/amax keep. Unwritten entries repeat the row's first written (column, value): equal indices, equal values.
+    loc = ids - first
+    ok = write & (loc >= 0) & (loc < last - first)
+    loc = loc.clamp(0, last - first - 1)
+    vals = vals.to(dz.dtype)
+    j = ok.to(torch.uint8).argmax(-1, keepdim = True)
+    has = ok.any(-1, keepdim = True)
+    loc_j = torch.where(has, loc.gather(1, j), torch.zeros_like(j))
+    val_j = torch.where(has, vals.gather(1, j), dz[:, :1])
+    dz.scatter_(1, torch.where(ok, loc, loc_j), torch.where(ok, vals, val_j))
+
+
+def _score_impl(hidden, weight, bias, targets, mask, score_ids, temperature, mul, div, cap, compute_dtype,
+                need_any, need_w, rows, want_tail = False, want_entropy = False):
+    device = weight.device
+    V = weight.shape[0]
+    ids, valid = _score_ids(targets, mask, score_ids, V, device)
+    inv_t, scale, cap_ = _scalars(temperature, mul, div, cap)
+    fp32_logits, exact_mode = _logits_mode(device, compute_dtype)
+    if need_any and not _RECOMPUTE_FP32:
+        fp32_logits = False
+    half_logits = compute_dtype in _HALF and not fp32_logits and not exact_mode
+    x = _score_logits(hidden, weight, bias, ids, compute_dtype, half_logits)
+    z = _torch_transform(x, scale, cap_)[0] * inv_t
+    pick = torch.where(valid, z, torch.full_like(z, -math.inf)).argmax(-1, keepdim = True)
+    ref = torch.where(valid.any(-1), ids.gather(1, pick).squeeze(1), torch.full_like(ids[:, 0], -1))
+    logps, entropy, _, _, _, _, lse, block_top, idx, n_keep, lpt = _OPS["lp_impl"](
+        hidden, weight, bias, ref, None, temperature, mul, div, cap, compute_dtype,
+        want_entropy, False, False, False, False, rows, need_any, need_w,
+    )
+    lp = torch.where(valid, logps.to(z.dtype).unsqueeze(1) + (z - z.gather(1, pick)), torch.zeros_like(z))
+    if want_tail:
+        _, write, scored = _score_dupes(ids, valid)
+        tail = _score_tail(hidden, weight, bias, ids, write & scored, inv_t, scale, cap, compute_dtype, half_logits,
+                           rows).float()
+    else:
+        tail = torch.zeros_like(lse)
+    lp = lp.float()
+    # clone: one-row slices are contiguous views of lp, which a custom op may not return.
+    return lp[:, 0].clone(), lp[:, 1:].clone(), tail, lse, block_top, idx, n_keep, lpt, ref, x, entropy
+
+
+def _score_bwd_impl(hidden, weight, bias, targets, mask, score_ids, ref, x, idx, n_keep, lse, lpt, block_top, tail, g, gs,
+                    gt, temperature, mul, div, cap, compute_dtype, need_h, need_w, need_b, rows):
+    device = weight.device
+    N = hidden.shape[0]
+    ids, valid = _score_ids(targets, mask, score_ids, weight.shape[0], device)
+    sd = x.dtype
+    gall = torch.cat([g.reshape(N, 1), gs.reshape(N, -1)], 1).to(device = device, dtype = sd)
+    gall = torch.where(valid, gall, torch.zeros_like(gall))
+    inv_t, scale, cap_ = _scalars(temperature, mul, div, cap)
+    xt, d = _torch_transform(x, scale, cap_)
+    z = xt * inv_t
+    is_ref = valid & (ids == ref.unsqueeze(1))
+    z_ref = torch.where(is_ref, z, torch.full_like(z, -math.inf)).amax(-1, keepdim = True)
+    lp_ref = lpt.to(sd).unsqueeze(1)
+    G = gall.sum(-1, keepdim = True)
+    g_id, write, scored = _score_dupes(ids, valid, gall)
+    lp_col = torch.where(is_ref, lp_ref, lp_ref + (z - z_ref))
+    p_col = torch.where(write, torch.exp(lp_col), torch.zeros_like(lp_col))
+    # Tail log T = log(1 - sum_ids p): d/dz_v = p_v / T - p_v off the ids, -p_v on them. The off-id part rides the
+    # vocabulary pass as G += -gt (1 / T - 1) (p_v <= T keeps it <= gt); the id part is written directly, so no
+    # 1 / T sized terms cancel. Clamped tails (forward floor) get no tail gradient.
+    gt = gt.to(device = device, dtype = sd).unsqueeze(1)
+    tl = tail.to(sd).unsqueeze(1)
+    # The fp32 value of the forward clamp, whatever the default dtype / device.
+    floor = torch.tensor(math.log(torch.finfo(torch.float32).tiny), dtype = torch.float32, device = "cpu").item()
+    live = (tail.float() > floor).unsqueeze(1) & (write & scored).any(-1, keepdim = True)
+    # Below e^-69 the off-id p_v flush to 0 against T: those rows take the pass against lse + log T (p_v / T <= 1)
+    # with G scaled by T, unless p_id / T times G would overflow fp32.
+    shift = live & (tl <= -69.0)
+    G_shift = G * torch.exp(tl) + gt * torch.expm1(tl)
+    live = live & (~shift | (G_shift.abs() * torch.exp(-tl) < 1e38))
+    shift = shift & live
+    gt = torch.where(live, gt, torch.zeros_like(gt))
+    # Reference column: -g_other - G expm1(log p_ref) avoids cancellation when p ~ 1.
+    g_other = torch.where(is_ref, torch.zeros_like(gall), gall).sum(-1, keepdim = True)
+    # Written columns replace the vocabulary pass, so they carry their own tail term: -gt p on score ids, the off-id
+    # gt (p / T - p) on a target that is not one of them.
+    t_col = torch.where(scored, -p_col, torch.exp(lp_col - tl) - p_col)
+    val = torch.where(is_ref, -g_other - G * torch.expm1(lp_ref), g_id - G * torch.exp(lp_col)) + gt * t_col
+    chain = inv_t * scale
+    dz = val * (chain if d is None else d * chain)
+    dz = torch.where(write, dz, torch.zeros_like(dz))
+    G_base = G.squeeze(1).float()
+    G_shift = (G * torch.exp(tl) + gt * torch.expm1(tl)).squeeze(1).float()
+    shift = shift.squeeze(1)
+    gt = gt.squeeze(1).float()
+    G = torch.where(shift, G_shift, G_base - gt * torch.expm1(-tail.float()))
+    lse = torch.where(shift, lse + tail.to(lse.dtype), lse)
+    row_scale = None
+    if compute_dtype == torch.float16 and need_h and not need_w and not need_b:
+        # fp16 dz = g * p flushes to 0 for small g or p; rescale rows by a power of two (exact) so max is ~16384.
+        bound = torch.maximum(G_base.abs() + gt.abs(), dz.abs().amax(-1).float()) * max(abs(inv_t * scale), 1.0)
+        row_scale = torch.exp2(torch.ceil(torch.log2(bound.clamp_min(1e-30) / 16384.0)))
+        row_scale = torch.where(bound > 0, row_scale, torch.ones_like(row_scale))
+        G = G / row_scale
+        dz = dz / row_scale.to(dz.dtype).unsqueeze(1)
+    return _OPS["lp_bwd_impl"](
+        hidden, weight, bias, ref, idx, n_keep, lse, lse.new_empty(0), G, lse.new_empty(0),
+        block_top, lpt, temperature, mul, div, cap, compute_dtype, need_h, need_w, need_b, rows,
+        score = (ids, dz, write), row_scale = row_scale,
+    )
+
+
+_OPS["score_v3_impl"] = _score_impl
+_OPS["score_bwd_v3_impl"] = _score_bwd_impl
+if not _OPS.get("score_v3_registered", False):
+    from torch.library import custom_op as _custom_op
+
+    @_custom_op(f"unsloth_zoo::{_SCORE_OP}", mutates_args = ())
+    def _score_op(
+        hidden: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor], targets: torch.Tensor,
+        mask: Optional[torch.Tensor], score_ids: torch.Tensor, temperature: float, mul: float, div: float,
+        cap: float, compute_dtype: torch.dtype, need_h: bool, need_w: bool, need_b: bool, rows: int,
+        want_tail: bool, want_entropy: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+               torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        _OPS["calls"]["score_logprobs"] = _OPS["calls"].get("score_logprobs", 0) + 1
+        return _OPS["score_v3_impl"](hidden, weight, bias, targets, mask, score_ids, temperature, mul, div, cap,
+                                  compute_dtype, need_h or need_w or need_b, need_w, rows, want_tail, want_entropy)
+
+    @_score_op.register_fake
+    def _score_fake(hidden, weight, bias, targets, mask, score_ids, temperature, mul, div, cap, compute_dtype,
+                    need_h, need_w, need_b, rows, want_tail, want_entropy):
+        N = hidden.shape[0]
+        K = score_ids.shape[-1]
+        device = weight.device
+        f32 = dict(device = device, dtype = torch.float32)
+        return (
+            torch.empty(N, **f32),
+            torch.empty((N, K), **f32),
+            torch.empty(N, **f32),
+            torch.empty(N, **f32),
+            torch.empty(_block_top_shape(N, weight.shape[0], device, compute_dtype,
+                                         (need_h or need_w or need_b) and need_w and not cap), **f32),
+            torch.empty(N, device = device, dtype = torch.long),
+            torch.empty(1, device = "cpu", dtype = torch.long),
+            torch.empty(N, **f32),
+            torch.empty(N, device = device, dtype = torch.long),
+            torch.empty((N, K + 1), device = device, dtype = _stat_dtype(compute_dtype)),
+            torch.empty(N if want_entropy else 0, **f32),
+        )
+
+    def _score_setup(ctx, inputs, output):
+        logps, score, tail, lse, block_top, idx, n_keep, lpt, ref, x, entropy = output
+        ctx.mark_non_differentiable(lse, block_top, idx, n_keep, lpt, ref, x, entropy)
+        ctx.set_materialize_grads(False)
+        (hidden, weight, bias, targets, mask, score_ids, temperature, mul, div, cap, compute_dtype,
+         need_h, need_w, need_b, rows, _, _) = inputs
+        ctx.need = (need_h, need_w, need_b)
+        ctx.args = (temperature, mul, div, cap, compute_dtype, rows)
+        ctx.save_for_backward(hidden, weight, bias, targets, mask, score_ids, ref, x, idx, n_keep, lse, lpt,
+                              block_top, tail)
+
+    def _score_backward(ctx, g_logps, g_score, g_tail, *_):
+        need_h, need_w, need_b = ctx.need
+        if (g_logps is None and g_score is None and g_tail is None) or not (need_h or need_w or need_b):
+            return (None,) * 17
+        hidden, weight, bias, targets, mask, score_ids, ref, x, idx, n_keep, lse, lpt, block_top, tail = \
+            ctx.saved_tensors
+        g = g_logps.float() if g_logps is not None else torch.zeros_like(lse)
+        gs = g_score.float() if g_score is not None else torch.zeros(x.shape[0], x.shape[1] - 1, device = lse.device,
+                                                                     dtype = torch.float32)
+        gt = g_tail.float() if g_tail is not None else torch.zeros_like(lse)
+        temperature, mul, div, cap, compute_dtype, rows = ctx.args
+        gh, gw, gb = getattr(torch.ops.unsloth_zoo, _SCORE_BWD_OP)(
+            hidden, weight, bias, targets, mask, score_ids, ref, x, idx, n_keep, lse, lpt, block_top, tail, g, gs, gt,
+            temperature, mul, div, cap, compute_dtype, need_h, need_w, need_b, rows,
+        )
+        return (gh if need_h else None, gw if need_w else None, gb if need_b else None) + (None,) * 14
+
+    _score_op.register_autograd(_score_backward, setup_context = _score_setup)
+
+    @_custom_op(f"unsloth_zoo::{_SCORE_BWD_OP}", mutates_args = ())
+    def _score_bwd_op(
+        hidden: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor], targets: torch.Tensor,
+        mask: Optional[torch.Tensor], score_ids: torch.Tensor, ref: torch.Tensor, x: torch.Tensor,
+        idx: torch.Tensor, n_keep: torch.Tensor, lse: torch.Tensor, lpt: torch.Tensor, block_top: torch.Tensor,
+        tail: torch.Tensor, g: torch.Tensor, gs: torch.Tensor, gt: torch.Tensor, temperature: float, mul: float,
+        div: float, cap: float, compute_dtype: torch.dtype, need_h: bool, need_w: bool, need_b: bool, rows: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return _OPS["score_bwd_v3_impl"](hidden, weight, bias, targets, mask, score_ids, ref, x, idx, n_keep, lse, lpt,
+                                      block_top, tail, g, gs, gt, temperature, mul, div, cap, compute_dtype, need_h,
+                                      need_w, need_b, rows)
+
+    @_score_bwd_op.register_fake
+    def _score_bwd_fake(hidden, weight, bias, targets, mask, score_ids, ref, x, idx, n_keep, lse, lpt, block_top, tail,
+                        g, gs, gt, temperature, mul, div, cap, compute_dtype, need_h, need_w, need_b, rows):
+        return (
+            hidden.new_empty(hidden.shape) if need_h else hidden.new_empty(0),
+            weight.new_empty(weight.shape) if need_w else hidden.new_empty(0),
+            bias.new_empty(bias.shape) if need_b else hidden.new_empty(0),
+        )
+
+    _OPS["score_v3_registered"] = True
 
 
 def _scale_rows_impl(u, g, dtype, out = None):
@@ -2312,7 +2650,11 @@ def _jsd_chunk(ls, lt, beta, want_grad):
 
     Buffers ls / lt are consumed. Interior beta: m = log((1 - b) p + b q),
     loss = b KL(q || M) + (1 - b) KL(p || M), dz = (1 - b) (g - p sum g) with g = p (ls - m).
-    beta 0 / 1 take the student's top token j from the mass of the others (_jsd_peak); beta 0 has dz_j = q_o - p_o."""
+    beta 0 / 1 take the student's top token j from the mass of the others (_jsd_peak); beta 0 has dz_j = q_o - p_o.
+    -inf log-probs are clamped to the lowest finite value: p or q stays 0, so 0 * finite, not 0 * -inf = NaN."""
+    lowest = torch.finfo(ls.dtype).min
+    ls.clamp_min_(lowest)
+    lt.clamp_min_(lowest)
     if beta == 0.0:
         j = ls.argmax(-1, keepdim = True)
         ls_j, lt_j = ls.gather(1, j), lt.gather(1, j)
@@ -2389,8 +2731,10 @@ def _jsd_body(s, t, factor, beta: float, inv_t: float, s_scale: float, s_cap: fl
     if t_cap != 0.0:
         t = t_cap * torch.tanh(t / t_cap)
     t = t * inv_t
-    ls = s - torch.logsumexp(s, dim = -1, keepdim = True)
-    lt = t - torch.logsumexp(t, dim = -1, keepdim = True)
+    # A -inf logit: its log-prob clamped to the lowest finite value, as _jsd_chunk (0 weight times a finite term).
+    lowest = torch.finfo(s.dtype).min
+    ls = (s - torch.logsumexp(s, dim = -1, keepdim = True)).clamp_min(lowest)
+    lt = (t - torch.logsumexp(t, dim = -1, keepdim = True)).clamp_min(lowest)
     p = torch.exp(ls)
     # The student's top token j, as _jsd_chunk: its log-probs from the mass of the others, d shifted by d_j.
     j = ls.argmax(-1, keepdim = True)
@@ -2498,10 +2842,20 @@ def _jsd_compiled(device):
     return fn
 
 
+def _jsd_hidden_rows(x, indices, start, stop, all_rows):
+    # A shifted [batch, time, hidden] view has a gap between examples.
+    # Select from its two leading axes without copying the whole window.
+    if x.ndim == 3:
+        positions = indices[start:stop]
+        width = x.shape[1]
+        return x[positions // width, positions % width]
+    return x[start:stop] if all_rows else x.index_select(0, indices[start:stop])
+
+
 def _jsd_impl(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divisor, scaling, beta, temperature,
               s_scale, s_cap, t_scale, t_cap, compute_dtype, t_dtype, need_h, need_w, need_b, rows):
     device = weight.device
-    N, H = hidden.shape
+    N, H = mask.numel(), hidden.shape[-1]
     V = weight.shape[0]
     sd = _stat_dtype(compute_dtype)
     acc = torch.float64 if device.type in ("cuda", "cpu") else torch.float32
@@ -2547,8 +2901,8 @@ def _jsd_impl(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divisor, s
         with torch.autocast(device.type, enabled = False):
             for a in range(0, n_keep, R):
                 b = min(a + R, n_keep)
-                h = (hidden[a:b] if n_keep == N else hidden.index_select(0, idx[a:b])).to(compute_dtype)
-                ht = t_hidden[a:b] if n_keep == N else t_hidden.index_select(0, t_idx[a:b])
+                h = _jsd_hidden_rows(hidden, idx, a, b, n_keep == N).to(compute_dtype)
+                ht = _jsd_hidden_rows(t_hidden, t_idx, a, b, n_keep == N)
                 if fused is not None:
                     n = b - a
                     # One static shape for the compiled body: pad the tail (rows of zeros, sliced off below).
@@ -2616,7 +2970,7 @@ def _jsd_impl(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divisor, s
             acc_b.mul_(ratio)
     grad_w = acc_w.to(weight.dtype) if need_w else hidden.new_empty(0)
     grad_b = acc_b.to(bias.dtype) if need_b else hidden.new_empty(0)
-    return loss, grad_h, grad_w, grad_b
+    return loss, grad_h.view_as(hidden) if need_h else grad_h, grad_w, grad_b
 
 
 _OPS["jsd_impl"] = _jsd_impl
@@ -2669,6 +3023,181 @@ if not _OPS.get("jsd_registered", False):
     _OPS["jsd_registered"] = True
 
 
+CALLS.setdefault("jsd_candidates", 0)
+_JSD_CAND_OP = "fused_linear_jsd_candidates_v1"
+_JSD_CAND_GATHER_BYTES = max(int(_env_float("UNSLOTH_FUSED_LINEAR_JSD_GATHER_MB", 256) * 1024**2), 1)
+
+
+_BMM_FP32_OK = {}
+
+
+def _bmm_fp32(a, b):
+    """fp32-output bmm; CUDA half inputs use out_dtype=fp32 when supported, avoiding fp32 input copies."""
+    if a.is_cuda and a.dtype in _HALF and not _IS_HIP:
+        key = (a.device, a.dtype)
+        ok = _BMM_FP32_OK.get(key)
+        if ok is None:
+            try:
+                t = torch.ones((1, 8, 8), device = a.device, dtype = a.dtype)
+                ok = torch.bmm(t, t, out_dtype = torch.float32).dtype == torch.float32
+            except torch.OutOfMemoryError:
+                raise
+            except Exception:
+                ok = False
+            _BMM_FP32_OK[key] = ok
+        if ok:
+            return torch.bmm(a, b, out_dtype = torch.float32)
+        if a.dtype == torch.bfloat16:
+            return torch.bmm(a, b).float()
+    return torch.bmm(a.float(), b.float()) if a.dtype != torch.float64 else torch.bmm(a, b)
+
+
+def _cand_logprobs(w, h, rid, bias, scale, cap, inv_t, sd):
+    rows, k = rid.shape
+    ws = w.index_select(0, rid.reshape(-1)).view(rows, k, w.shape[1])
+    x = _bmm_fp32(ws, h.unsqueeze(-1)).squeeze(-1).to(sd)
+    if bias is not None:
+        x.add_(bias.to(sd)[rid])
+    if scale != 1.0:
+        x.mul_(scale)
+    u = None
+    if cap != 0.0:
+        u = x.div_(cap).tanh_()
+        x = u * cap
+    if inv_t != 1.0:
+        x.mul_(inv_t)
+    return x.sub_(torch.logsumexp(x, dim = -1, keepdim = True)), u, ws
+
+
+def _jsd_cand_impl(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divisor, scaling, beta, temperature,
+                   s_scale, s_cap, t_scale, t_cap, compute_dtype, t_dtype, need_h, need_w, need_b, rows, k):
+    device = weight.device
+    N, H = hidden.shape
+    V = weight.shape[0]
+    sd = _stat_dtype(compute_dtype)
+    acc = torch.float64 if device.type in ("cuda", "cpu") else torch.float32
+    keep = mask.to(device = device, dtype = torch.bool).reshape(-1)
+    idx = keep.nonzero().squeeze(-1)
+    n_keep = int(idx.numel())
+    grad = need_h or need_w or need_b
+    grad_h = torch.zeros((N, H), device = device, dtype = hidden.dtype) if need_h else hidden.new_empty(0)
+    acc_w = None
+    if need_w:
+        acc_w = torch.zeros(weight.shape, device = device,
+                            dtype = torch.float32 if weight.dtype in _HALF else weight.dtype)
+    acc_b = torch.zeros(V, device = device, dtype = sd) if need_b else None
+    total = torch.zeros((), device = device, dtype = acc)
+    inv_t = 1.0 / temperature
+    divisor = divisor.to(device = device, dtype = torch.float32)
+    factor = (scaling.to(device = device, dtype = torch.float32) / divisor).to(sd) * (inv_t * s_scale)
+    if n_keep > 0:
+        R = min(max(_jsd_rows(rows, n_keep, V, 2 * sd.itemsize), 1), n_keep)
+        G = max(min(_JSD_CAND_GATHER_BYTES // max(k * max(H, t_weight.shape[1]) * compute_dtype.itemsize, 1), R), 1)
+        w = weight.to(compute_dtype)
+        t_device = t_weight.device
+        wt = t_weight.to(t_dtype)
+        t_idx = idx.to(t_hidden.device)
+        with torch.autocast(device.type, enabled = False):
+            for a in range(0, n_keep, R):
+                b = min(a + R, n_keep)
+                ht = (t_hidden[a:b] if n_keep == N else t_hidden.index_select(0, t_idx[a:b])).to(
+                    device = t_device, dtype = t_dtype)
+                with torch.no_grad():
+                    t = _jsd_logits(ht, wt, t_bias, sd)
+                    if t_scale != 1.0:
+                        t.mul_(t_scale)
+                    if t_cap != 0.0:
+                        t.div_(t_cap).tanh_().mul_(t_cap)
+                    ids = t.topk(k, dim = -1, sorted = False).indices.to(device)
+                    del t
+                for c in range(a, b, G):
+                    d = min(c + G, b)
+                    rid = ids[c - a:d - a]
+                    with torch.no_grad():
+                        # Same gathered product as the student, so identical heads give exactly 0 loss and grad.
+                        # [0] only: unpacking into "_" kept the teacher weight gather alive into the next one.
+                        lt = _cand_logprobs(
+                            wt, ht[c - a:d - a], rid.to(t_device), t_bias, t_scale, t_cap, inv_t, sd,
+                        )[0].to(device)
+                    h = (hidden[c:d] if n_keep == N else hidden.index_select(0, idx[c:d])).to(compute_dtype)
+                    ls, u, ws = _cand_logprobs(w, h, rid, bias, s_scale, s_cap, inv_t, sd)
+                    row, dz = _jsd_chunk(ls, lt, beta, grad)
+                    total += row.sum(dtype = acc)
+                    if not grad:
+                        del ws, ls, lt, dz, row, u
+                        continue
+                    dz.mul_(factor)
+                    if u is not None:
+                        dz.mul_(u.square_().neg_().add_(1.0))
+                    if need_b:
+                        acc_b.index_add_(0, rid.reshape(-1), dz.reshape(-1))
+                    dzc = dz.to(compute_dtype)
+                    if need_h:
+                        gh = _bmm_fp32(dzc.unsqueeze(1), ws).squeeze(1)
+                        if n_keep == N:
+                            grad_h[c:d].copy_(gh)
+                        else:
+                            grad_h.index_copy_(0, idx[c:d], gh.to(grad_h.dtype))
+                    if need_w:
+                        acc_w.index_add_(0, rid.reshape(-1),
+                                         (dz.to(acc_w.dtype).unsqueeze(-1) * h.to(acc_w.dtype).unsqueeze(1)).reshape(-1, H))
+                    del ws, ls, lt, dz, dzc, row, u
+    loss = (total / divisor.to(acc)).float()
+    grad_w = acc_w.to(weight.dtype) if need_w else hidden.new_empty(0)
+    grad_b = acc_b.to(bias.dtype) if need_b else hidden.new_empty(0)
+    return loss, grad_h, grad_w, grad_b
+
+
+_OPS["jsd_cand_impl"] = _jsd_cand_impl
+if not _OPS.get("jsd_cand_registered", False):
+    from torch.library import custom_op as _custom_op
+
+    @_custom_op(f"unsloth_zoo::{_JSD_CAND_OP}", mutates_args = ())
+    def _jsd_cand_op(
+        hidden: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor],
+        t_hidden: torch.Tensor, t_weight: torch.Tensor, t_bias: Optional[torch.Tensor],
+        mask: torch.Tensor, divisor: torch.Tensor, scaling: torch.Tensor, beta: float, temperature: float,
+        s_scale: float, s_cap: float, t_scale: float, t_cap: float, compute_dtype: torch.dtype,
+        t_dtype: torch.dtype, need_h: bool, need_w: bool, need_b: bool, rows: int, k: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        _OPS["calls"]["jsd_candidates"] = _OPS["calls"].get("jsd_candidates", 0) + 1
+        return _OPS["jsd_cand_impl"](hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divisor, scaling, beta,
+                                     temperature, s_scale, s_cap, t_scale, t_cap, compute_dtype, t_dtype, need_h,
+                                     need_w, need_b, rows, k)
+
+    @_jsd_cand_op.register_fake
+    def _jsd_cand_fake(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divisor, scaling, beta, temperature,
+                       s_scale, s_cap, t_scale, t_cap, compute_dtype, t_dtype, need_h, need_w, need_b, rows, k):
+        return (
+            torch.empty((), device = weight.device, dtype = torch.float32),
+            hidden.new_empty(hidden.shape) if need_h else hidden.new_empty(0),
+            weight.new_empty(weight.shape) if need_w else hidden.new_empty(0),
+            bias.new_empty(bias.shape) if need_b else hidden.new_empty(0),
+        )
+
+    def _jsd_cand_setup(ctx, inputs, output):
+        loss, grad_h, grad_w, grad_b = output
+        ctx.mark_non_differentiable(grad_h, grad_w, grad_b)
+        ctx.set_materialize_grads(False)
+        ctx.need = inputs[17:20]
+        ctx.save_for_backward(grad_h, grad_w, grad_b, inputs[8])
+        ctx.owned = _owned_ptrs((grad_h, grad_w, grad_b))
+
+    def _jsd_cand_backward(ctx, grad_loss, *_):
+        if grad_loss is None:
+            return (None,) * 22
+        grad_h, grad_w, grad_b, scaling = ctx.saved_tensors
+        acc = torch.float64 if grad_loss.device.type in ("cuda", "cpu") else torch.float32
+        s = grad_loss.to(acc) / scaling.to(acc)
+        need_h, need_w, need_b = ctx.need
+        scale = _stored_grad_scaler(s, (grad_h, grad_w, grad_b), ctx)
+        return ((scale(grad_h) if need_h else None, scale(grad_w) if need_w else None,
+                 scale(grad_b) if need_b else None) + (None,) * 19)
+
+    _jsd_cand_op.register_autograd(_jsd_cand_backward, setup_context = _jsd_cand_setup)
+    _OPS["jsd_cand_registered"] = True
+
+
 def _compute_dtype(hidden, weight):
     device_type = weight.device.type
     if torch.is_autocast_enabled(device_type):
@@ -2676,6 +3205,14 @@ def _compute_dtype(hidden, weight):
     if weight.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
         return weight.dtype
     return hidden.dtype
+
+
+def _dense_head(weight):
+    """Dequantize a TorchAO head weight; activation quantization stays in the module forward."""
+    base_cls = getattr(sys.modules.get("torchao.utils"), "TorchAOBaseTensor", None)
+    if base_cls is not None and isinstance(weight, base_cls):
+        return weight.dequantize()
+    return weight
 
 
 def _requires_grad(x):
@@ -2688,6 +3225,201 @@ def _head_bias(bias, weight):
     if bias.numel() != weight.shape[0]:
         raise ValueError(f"Unsloth: lm_head bias has {bias.numel()} entries for a vocabulary of {weight.shape[0]}.")
     return bias.reshape(-1).to(weight.device)
+
+
+# Writes the head gradient into lm_head.weight.grad in the loss forward (eager only): no second [V, H] gradient lives
+# through the activation peak. The backward factor is pre-applied from the last backward and repaired if it differs.
+_HEAD_INPLACE = os.environ.get("UNSLOTH_FUSED_CE_HEAD_GRAD_INPLACE", "1") != "0"
+_HEAD_DEVICES = ("cuda",)
+_HEAD_S = {"last": None}
+CALLS.setdefault("ce_head_inplace", 0)
+CALLS.setdefault("ce_head_repair", 0)
+CALLS.setdefault("ce_head_undo", 0)
+
+
+def _head_inplace_s0(weight, need_w, fp32_head_grad, bias, logits_bias):
+    if not (_HEAD_INPLACE and need_w) or fp32_head_grad:
+        return None
+    last = _HEAD_S["last"]
+    if last is None or torch.compiler.is_compiling() or weight.device.type not in _HEAD_DEVICES:
+        return None
+    if type(weight) not in (torch.nn.Parameter, torch.Tensor) or not weight.is_leaf:
+        return None
+    # Hooks on the head (reducers, user hooks, a pending forward of this path) expect a gradient to arrive.
+    if not hasattr(weight, "register_post_accumulate_grad_hook"):
+        return None
+    if weight._backward_hooks or getattr(weight, "_post_accumulate_grad_hooks", None):
+        return None
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        return None
+    # Saved-tensor hooks (checkpoint, offload) break the recompute; old torch can't detect them, so stock.
+    if _TOP_SAVED_HOOKS is None or _TOP_SAVED_HOOKS(True) is not None:
+        return None
+    g = weight.grad
+    if g is not None and (
+        type(g) is not torch.Tensor or g.dtype != weight.dtype or g.shape != weight.shape
+        or g.device != weight.device or not g.is_contiguous() or g._base is not None or g.requires_grad
+    ):
+        return None
+    try:
+        s0 = float(last)
+    except Exception:
+        return None
+    if not math.isfinite(s0) or s0 == 0.0:
+        return None
+    return s0
+
+
+class _HeadInplaceBox:
+    __slots__ = ("applied", "weight", "grad", "s0", "args", "fresh_v", "hooks", "pre_ok")
+
+
+class _HeadInplaceToken:
+    pass
+
+
+def _head_grad_recompute(box):
+    hidden, weight, bias, targets, divisor, scaling, rest = box.args
+    with torch.no_grad():
+        return _OPS["ce_impl"](hidden, weight, bias, targets, divisor, scaling, *rest[:7], False, True, False,
+                               *rest[7:])[2]
+
+
+def _head_inplace_intact(box):
+    w, g = box.weight(), box.grad()
+    return w is not None and g is not None and w.grad is g and g._version == getattr(g, "_unsloth_head_v", -1), g
+
+
+def _head_take_back(box, gw = None):
+    intact, g = _head_inplace_intact(box)
+    if not intact:
+        return gw
+    if box.fresh_v is not None and g._version == box.fresh_v:
+        # .grad was created by this forward and not written since: restore None.
+        box.weight().grad = None
+        return gw
+    gw = _head_grad_recompute(box) if gw is None else gw
+    g.add_(gw, alpha = -box.s0)
+    g._unsloth_head_v = g._version
+    return gw
+
+
+def _head_accumulates(weight):
+    """True when this backward runs the head's AccumulateGrad; False under autograd.grad or backward(inputs=...)."""
+    will_run = getattr(torch._C, "_will_engine_execute_node", None)
+    if will_run is None or weight is None:
+        return False
+    try:
+        return bool(will_run(torch.autograd.graph.get_gradient_edge(weight).node))
+    except Exception:
+        return False
+
+
+def _head_track(box, weight):
+    """Another backward's accumulation keeps the pre-applied part: its version bump is not a zeroed .grad."""
+    def pre(grad):
+        box.pre_ok = box.applied and _head_inplace_intact(box)[0]
+
+    def post(p):
+        g = p.grad
+        if box.pre_ok and g is not None and g is box.grad():
+            g._unsloth_head_v = g._version
+        box.pre_ok = False
+
+    box.pre_ok = False
+    box.hooks = (weight.register_hook(pre), weight.register_post_accumulate_grad_hook(post))
+
+
+def _head_untrack(box):
+    hooks, box.hooks = box.hooks, ()
+    for h in hooks:
+        h.remove()
+
+
+def _head_inplace_undo(box):
+    _head_untrack(box)
+    if not box.applied:
+        box.args = None
+        return
+    box.applied = False
+    try:
+        CALLS["ce_head_undo"] += 1
+        _head_take_back(box)
+    finally:
+        box.args = None
+
+
+class _HeadInplaceCE(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, hidden, weight, bias, targets, divisor, scaling, s0, need_h, need_b, rest):
+        g = weight.grad
+        fresh = g is None
+        if fresh:
+            g = torch.zeros_like(weight, memory_format = torch.contiguous_format)
+        loss, grad_h, _, grad_b = _OPS["ce_impl"](
+            hidden, weight, bias, targets, divisor, scaling, *rest[:7], need_h, True, need_b, *rest[7:],
+            ext_w = g, ext_alpha = s0,
+        )
+        if fresh:
+            weight.grad = g
+        g._unsloth_head_v = g._version
+        CALLS["ce_head_inplace"] += 1
+        box = _HeadInplaceBox()
+        box.fresh_v = g._version if fresh else None
+        box.applied, box.weight, box.grad, box.s0 = True, weakref.ref(weight), weakref.ref(g), s0
+        box.args = (hidden.detach(), weight.detach(), None if bias is None else bias.detach(), targets, divisor,
+                    scaling, rest)
+        _head_track(box, weight)
+        ctx.box = box
+        # Fires when the graph is freed (after backward or not); hold the box, not ctx, or it never fires.
+        ctx.token = _HeadInplaceToken()
+        weakref.finalize(ctx.token, _head_inplace_undo, box)
+        ctx.need = (need_h, need_b)
+        ctx.save_for_backward(grad_h, grad_b, scaling)
+        return loss
+
+    @staticmethod
+    def backward(ctx, grad_loss):
+        box = ctx.box
+        grad_h, grad_b, scaling = ctx.saved_tensors
+        need_h, need_b = ctx.need
+        acc = torch.float64 if grad_loss.device.type in ("cuda", "cpu") else torch.float32
+        s = grad_loss.to(acc) / scaling.to(acc)
+        out_w = None
+        try:
+            keep = _KEEP_GRAPH() if _KEEP_GRAPH is not None else True
+        except RuntimeError:
+            keep = True
+        try:
+            s_val = float(s)
+            _HEAD_S["last"] = s.detach()
+            intact, g = _head_inplace_intact(box) if box.applied else (False, None)
+            if box.applied and not _head_accumulates(box.weight()):
+                CALLS["ce_head_repair"] += 1
+                gw = _head_take_back(box, _head_grad_recompute(box))
+                out_w = _stored_grad_scaler(s, (gw,))(gw)
+            elif not intact or s_val != box.s0:
+                CALLS["ce_head_repair"] += 1
+                gw = _head_grad_recompute(box)
+                if intact and box.fresh_v is not None and g._version == box.fresh_v:
+                    # .grad holds only this forward's part (maybe overflowed under the old factor): overwrite, not add.
+                    g.copy_(_stored_grad_scaler(s, (gw,))(gw))
+                    g._unsloth_head_v = g._version
+                elif intact:
+                    g.add_(gw, alpha = s_val - box.s0)
+                    g._unsloth_head_v = g._version
+                else:
+                    # Pre-applied part is gone (.grad replaced or zeroed, or retain_graph): return the grad to autograd.
+                    out_w = _stored_grad_scaler(s, (gw,))(gw)
+        finally:
+            box.applied = False
+            _head_untrack(box)
+            if not keep:
+                box.args = None
+        scale = _stored_grad_scaler(s, (grad_h, grad_b))
+        out_h = scale(grad_h) if need_h else None
+        out_b = scale(grad_b) if need_b else None
+        return out_h, out_w, out_b, None, None, None, None, None, None, None
 
 
 def fused_linear_cross_entropy(
@@ -2705,6 +3437,7 @@ def fused_linear_cross_entropy(
 
     The gradient is taken in forward (no recompute). `scaling` (fp16 GradScaler) multiplies stored gradients;
     backward divides it out. A zero or missing divisor or scaling counts as 1."""
+    weight = _dense_head(weight)
     device = weight.device
     hidden2 = hidden.reshape(-1, hidden.shape[-1]).to(device)
     targets2 = targets.reshape(-1).to(device)
@@ -2727,6 +3460,12 @@ def fused_linear_cross_entropy(
     if logits_bias is not None:
         # Bart's final_logits_bias is [1, vocab]; a split model may keep it off the head's device.
         logits_bias = logits_bias.reshape(-1).to(device)
+    s0 = _head_inplace_s0(weight, need_w, fp32_head_grad, bias, logits_bias)
+    if s0 is not None:
+        rest = (int(ignore_index), float(logit_scale_multiply or 0.0), float(logit_scale_divide or 0.0),
+                float(logit_softcapping or 0.0), float(label_smoothing or 0.0), logits_bias,
+                _compute_dtype(hidden, weight), bool(fp32_head_grad), int(rows_per_chunk or 0))
+        return _HeadInplaceCE.apply(hidden2, weight, bias, targets2, divisor, scaling, s0, need_h, need_b, rest)
     loss = getattr(torch.ops.unsloth_zoo, _CE_OP)(
         hidden2, weight, bias, targets2, divisor, scaling, int(ignore_index),
         float(logit_scale_multiply or 0.0), float(logit_scale_divide or 0.0), float(logit_softcapping or 0.0),
@@ -2750,12 +3489,22 @@ def fused_linear_logprobs(
     entropy_requires_grad = True,
     max_rows_per_chunk = None,
     is_top1_half_logits = False,
+    score_ids = None,
+    return_score_tail = False,
+    return_score_entropy = False,
 ):
     """Per-token log_softmax(transform(hidden @ weight.T + bias) / temperature)[targets], float32 [...].
 
     Rows outside `mask` (or with an out-of-range target) return 0. Extras: entropy (None: gradient recomputed only
     if one arrives), vocab mean of transformed logits, log sum p^2, argmax == target (on half-rounded logits if
-    is_top1_half_logits, as TRL <= 1.14; else fp32 as TRL 1.15)."""
+    is_top1_half_logits, as TRL <= 1.14; else fp32 as TRL 1.15).
+
+    ``score_ids`` [..., K] (-1 pads): also returns ``score_logps`` [..., K], normalized as logps (0 where invalid).
+    ``return_score_entropy``: append detached full-vocab entropy, zero where no valid target or score id remains.
+    ``return_score_tail``: also returns log(1 - sum of the distinct score ids' p) [...] (a top-K tail bucket; 0 for rows
+    without ids), summed over the other vocabulary ids (one extra GEMM) with its own gradient, so it stays accurate
+    when the ids hold nearly all the mass."""
+    weight = _dense_head(weight)
     device = weight.device
     lead = targets.shape
     hidden2 = hidden.reshape(-1, hidden.shape[-1]).to(device)
@@ -2769,6 +3518,30 @@ def fused_linear_logprobs(
     lazy = entropy_requires_grad is None
     ent_grad = bool(return_entropy) and (lazy or bool(entropy_requires_grad))
     head_grad = need_w or need_b
+    if return_score_entropy and score_ids is None:
+        raise ValueError("Unsloth: fused_linear_logprobs return_score_entropy needs score_ids.")
+    if return_score_tail and score_ids is None:
+        raise ValueError("Unsloth: fused_linear_logprobs return_score_tail needs score_ids.")
+    if score_ids is not None:
+        if return_entropy or return_mean_logits or return_log_sum_sq_probs or return_is_top1:
+            raise ValueError("Unsloth: fused_linear_logprobs score_ids does not combine with entropy, mean logits, "
+                             "log sum p^2 or is_top1.")
+        K = score_ids.shape[-1]
+        if tuple(score_ids.shape[:-1]) != tuple(lead):
+            raise ValueError(f"Unsloth: score_ids {tuple(score_ids.shape)} must be targets {tuple(lead)} + [K].")
+        result = getattr(torch.ops.unsloth_zoo, _SCORE_OP)(
+            hidden2, weight, bias, targets2, mask2, score_ids.reshape(-1, K).to(device), float(temperature),
+            float(logit_scale_multiply or 0.0), float(logit_scale_divide or 0.0), float(logit_softcapping or 0.0),
+            _compute_dtype(hidden, weight), need_h, need_w, need_b,
+            int(rows_per_chunk or 0) or -int(max_rows_per_chunk or 0), bool(return_score_tail),
+            bool(return_score_entropy),
+        )
+        logps, score, tail = result[:3]
+        out_device = hidden.device
+        out = (logps.reshape(lead).to(out_device), score.reshape(tuple(lead) + (K,)).to(out_device))
+        if return_score_tail:
+            out = out + (tail.reshape(lead).to(out_device),)
+        return out + (result[-1].reshape(lead).to(out_device),) if return_score_entropy else out
     want_u = _FORWARD_GRAD and need_h and not head_grad and (not ent_grad or lazy)
     logps, ent, mean, lssp, top1, u, lse, _, _, _, _ = getattr(torch.ops.unsloth_zoo, _LP_OP)(
         hidden2, weight, bias, targets2, mask2, float(temperature),
@@ -2806,6 +3579,7 @@ def fused_linear_jsd(
     num_items_in_batch = None,
     scaling = None,
     rows_per_chunk = None,
+    candidate_k = None,
 ):
     """TRL ``GKDTrainer.generalized_jsd_loss`` over ``transform(hidden @ weight.T + bias) / temperature`` of a student
     and a frozen teacher, one row chunk of both logits at a time; float32 scalar.
@@ -2817,7 +3591,11 @@ def fused_linear_jsd(
     divides 3D logits by batch * sequence (as here), 1.x by batch: pass ``num_items_in_batch`` to pin one. The
     transform is ``* logit_scale`` then softcapping, as each model's forward. The student gradient (hidden, and head / bias when they require grad) is
     taken in forward; teacher inputs are never differentiated and may have their own hidden size and device.
-    ``scaling`` (fp16 GradScaler) multiplies stored gradients; backward divides it out."""
+    ``scaling`` (fp16 GradScaler) multiplies stored gradients; backward divides it out.
+
+    ``candidate_k`` (opt-in; changes the objective): JSD of both distributions renormalized over each row's teacher
+    top-``candidate_k`` ids; the student scores only those K head rows. ``candidate_k`` = vocab size: full JSD."""
+    student_weight, teacher_weight = _dense_head(student_weight), _dense_head(teacher_weight)
     beta = float(beta)
     temperature = float(temperature)
     if not 0.0 <= beta <= 1.0:
@@ -2829,11 +3607,18 @@ def fused_linear_jsd(
         raise ValueError(f"Unsloth: GKD student vocabulary {student_weight.shape[0]} != teacher vocabulary "
                          f"{teacher_weight.shape[0]}.")
     device = student_weight.device
-    hidden2 = student_hidden.reshape(-1, student_hidden.shape[-1]).to(device)
-    t_hidden2 = teacher_hidden.detach().reshape(-1, teacher_hidden.shape[-1])
-    if t_hidden2.shape[0] != hidden2.shape[0]:
-        raise ValueError(f"Unsloth: GKD student has {hidden2.shape[0]} rows, teacher {t_hidden2.shape[0]}.")
-    keep = torch.ones(hidden2.shape[0], device = device, dtype = torch.bool)
+    def prepare_rows(x):
+        if candidate_k is None and x.ndim == 3 and x.shape[0] > 1 and not x.is_contiguous():
+            return x, x.shape[0] * x.shape[1]
+        flat = x.reshape(-1, x.shape[-1])
+        return flat, flat.shape[0]
+
+    hidden2, n_student = prepare_rows(student_hidden)
+    hidden2 = hidden2.to(device)
+    t_hidden2, n_teacher = prepare_rows(teacher_hidden.detach())
+    if n_teacher != n_student:
+        raise ValueError(f"Unsloth: GKD student has {n_student} rows, teacher {n_teacher}.")
+    keep = torch.ones(n_student, device = device, dtype = torch.bool)
     if mask is not None:
         keep = keep & (mask.reshape(-1).to(device) != 0)
     if labels is not None:
@@ -2856,11 +3641,17 @@ def fused_linear_jsd(
     else:
         scaling = torch.as_tensor(scaling).to(**f32).reshape(())
         scaling = torch.where(scaling == 0, torch.ones_like(scaling), scaling)
-    loss = getattr(torch.ops.unsloth_zoo, _JSD_OP)(
+    args = (
         hidden2, student_weight, student_bias, t_hidden2, teacher_weight, teacher_bias, keep, divisor, scaling,
         beta, temperature, float(student_logit_scale or 1.0), float(student_logit_softcapping or 0.0),
         float(teacher_logit_scale or 1.0), float(teacher_logit_softcapping or 0.0),
         _compute_dtype(student_hidden, student_weight), _compute_dtype(teacher_hidden, teacher_weight),
         need_h, need_w, need_b, int(rows_per_chunk or 0),
-    )[0]
-    return loss
+    )
+    if candidate_k is None:
+        return getattr(torch.ops.unsloth_zoo, _JSD_OP)(*args)[0]
+    if isinstance(candidate_k, bool) or int(candidate_k) != candidate_k \
+            or not 1 <= int(candidate_k) <= student_weight.shape[0]:
+        raise ValueError(f"Unsloth: GKD candidate_k must be an integer in [1, {student_weight.shape[0]}], "
+                         f"got {candidate_k!r}.")
+    return getattr(torch.ops.unsloth_zoo, _JSD_CAND_OP)(*args, int(candidate_k))[0]

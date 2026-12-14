@@ -221,6 +221,12 @@ def _abort_case(model, batches, items, fns = None):
     lm.layer_major_stats(reset = True)
     fns = fns or [lambda b = b: _step(model, b, items) for b in batches]
     losses, why = lm.run_layer_major(_layers(model), fns, model = model)
+    if why is not None and why.startswith(lm.COMPILED_IN_WINDOW):
+        # The process's first window built a compiled helper (Unsloth's causal mask builder): rolled back, as a
+        # trainer's first window after an uncompiled standard step would. The next window shows the abort under test.
+        assert all(p.grad is None for p in model.parameters())
+        lm.layer_major_stats(reset = True)
+        losses, why = lm.run_layer_major(_layers(model), fns, model = model)
     assert losses is None and why
     assert lm.layer_major_stats()["aborts"] == 1
     return why
@@ -1224,6 +1230,20 @@ def test_gpu_unsloth_smart_gradient_checkpointing_engages_bitwise(monkeypatch, c
     _unsloth_ckpt_case(model, gc, ckpt)
 
 
+def _sdpa_runs_a_kernel(sa, dtype):
+    from torch.utils._python_dispatch import TorchDispatchMode
+    seen = []
+
+    class Spy(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+            seen.append(sa._is_attention_forward(func))
+            return func(*args, **(kwargs or {}))
+    q = torch.randn(1, 2, 8, 64, device = "cuda", dtype = dtype, requires_grad = True)
+    with torch.enable_grad(), Spy():
+        torch.nn.functional.scaled_dot_product_attention(q, q, q, is_causal = True)
+    return any(seen)
+
+
 @_cuda
 @pytest.mark.parametrize("ckpt", ["unsloth_checkpoint", "torch"])
 def test_gpu_saved_attention_frames_are_replayed(monkeypatch, ckpt):
@@ -1236,6 +1256,8 @@ def test_gpu_saved_attention_frames_are_replayed(monkeypatch, ckpt):
             monkeypatch.setitem(ALL_ATTENTION_FUNCTIONS, name, ALL_ATTENTION_FUNCTIONS[name])
     gc = _smart_gradient_checkpointing(monkeypatch)
     sa = sys.modules["unsloth_zoo.saved_attention"]
+    if not _sdpa_runs_a_kernel(sa, torch.bfloat16):
+        pytest.skip("bf16 SDPA runs the math fallback here (no fused kernel to keep), e.g. a pre-Ampere GPU")
     model = _model(True, dtype = torch.bfloat16, device = "cuda", attn = "sdpa")
     for p in model.parameters():
         if p.requires_grad:
@@ -1975,7 +1997,7 @@ def _gpu_run(layer_major, depth, disk, steps = 2, n = 3, reentrant = True, arch 
         d._SPILL[:] = []
         per = bs._Block(layers[1], {}, torch.device("cuda", torch.cuda.current_device())).nbytes()
         # The staging ring, a block of release lag and one layer in RAM: the other four go to disk.
-        os.environ["UNSLOTH_OFFLOAD_HOST_LIMIT"] = str(2 * d._round_up(per) + per + per + 1024)
+        os.environ["UNSLOTH_OFFLOAD_HOST_LIMIT"] = str(2 * d.staging_slot_bytes(per) + per + per + 1024)
     try:
         sw = bs.BlockSwap(layers, 5, prefetch_depth = depth, placement = "spread", model = model)
     finally:
@@ -2499,3 +2521,32 @@ def test_per_call_caches_of_different_lengths_bitwise(reentrant):
     assert all(torch.equal(a, b) for a, b in zip(base, losses))
     assert all(torch.equal(a, p.grad) for a, p in zip(base_grads, layers.parameters()))
     assert all(layer.mix._cache.shape[-1] == 8 for layer in layers)
+
+
+def test_decoder_recompute_runs_under_the_checkpoint_recompute_marker(monkeypatch):
+    """Each window decoder recompute runs under the recompute marker (as a checkpoint backward does); the no-grad
+    forward stays outside it."""
+    import types
+    seen = []
+
+    @contextlib.contextmanager
+    def marker(function = None):
+        seen.append(torch.is_grad_enabled())
+        yield
+
+    monkeypatch.setitem(sys.modules, "unsloth_zoo.gradient_checkpointing",
+                        types.SimpleNamespace(_gradient_checkpoint_recompute_marker = marker))
+    model = _model(reentrant = False)
+    for layer in _layers(model):
+        layer.gradient_checkpointing = False
+    batches, items = _batches(3)
+    base_losses, base_grads = _standard(model, batches, items)
+    assert seen == []
+    lm.layer_major_stats(reset = True)
+    losses, grads = _layer_major(model, batches, items)
+    for a, b in zip(base_losses, losses):
+        assert torch.equal(a, b)
+    _assert_same(base_grads, grads)
+    # One recompute per layer per micro-batch, each under the marker with gradients on.
+    assert seen == [True] * 12, seen
+    assert lm.layer_major_stats()["recomputes"] == 12

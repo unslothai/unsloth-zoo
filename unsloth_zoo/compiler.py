@@ -780,7 +780,7 @@ from unsloth_zoo.loss_utils import (
     fused_linear_cross_entropy,
     unsloth_fused_ce_loss,
 )
-from unsloth_zoo.fused_losses.forward_adapter import lm_head_fake_quantize, lm_head_needs_module_forward, unsloth_fused_lm_head_loss
+from unsloth_zoo.fused_losses.forward_adapter import lm_head_fake_quantize, lm_head_needs_module_forward, lm_head_weight_meta, unsloth_fused_lm_head_loss
 from unsloth_zoo.fused_losses.forward_install import _can_fuse_loss, _fuses_model
 from unsloth_zoo.compiler import lm_head_on_old_cuda_arch
 from unsloth_zoo.fused_losses.cross_entropy_loss import unsloth_count_aware_cross_entropy, unsloth_loss_count_kwargs, unsloth_fsdp_unshard
@@ -2550,6 +2550,7 @@ def create_new_function(
             "try:\n"
             "    from moe_utils import (\n"
             "        forward_moe_backend,\n"
+            "        forward_moe_backend_rows,\n"
             "        select_moe_backend,\n"
             "        forward_native_grouped_mm,\n"
             "        forward_triton_grouped_gemm,\n"
@@ -3223,17 +3224,20 @@ def _unwrap_undecorated_method(func, owner_qualname):
 pass
 
 
-def _def_parameter_names(source):
-    """Parameter names of the first `def` header in source (header only, so a cut-off body still parses)."""
+def _def_parameter_names(source, variadic = False):
+    """Parameter names of the first `def` header, parsed from the header alone so a cut-off body still parses."""
     match = re.search(r"def\s+\w+\s*\([^)]*\)[^:]*:", source)
     if match is None:
-        return ()
+        return None if variadic else ()
     try:
         node = ast.parse(textwrap.dedent(match.group(0)).strip() + " pass").body[0]
     except SyntaxError:
-        return ()
+        return None if variadic else ()
     args = node.args
-    return tuple(a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs))
+    names = tuple(a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs))
+    if variadic:
+        names += tuple(a.arg for a in (args.vararg, args.kwarg) if a is not None)
+    return names
 pass
 
 
@@ -3434,15 +3438,29 @@ def create_standalone_class(
     # again, causing "got multiple values for argument 'use_cache'".
     keys = list(parameters.keys())
     values = list(parameters.values())
+    # Skip *args/**kwargs and defaulted names the stock definition lacks (5.18's PLE forward has no **kwargs; forwarding raised NameError).
+    emitted = (
+        _def_parameter_names(patched_forward_info[1], variadic = True)
+        if patched_forward_info
+        else None
+    )
     forwarding_parts = []
     for j, (key, value) in enumerate(zip(keys, values)):
         value_str = str(value)
+        if value_str.startswith("*") and emitted is not None and key not in emitted:
+            continue
         if value_str.startswith("**"):
             forwarding_parts.append("**" + key)
         elif value_str.startswith("*"):
             forwarding_parts.append("*" + key)
         elif key == "self":
             forwarding_parts.append("self")
+        elif (
+            emitted is not None
+            and cache_value.get(key, key) not in emitted
+            and value.default is not inspect.Parameter.empty
+        ):
+            continue
         else:
             forwarding_parts.append(f"{key}={cache_value.get(key, key)}")
     pass
@@ -3796,8 +3814,8 @@ if n_items is None:
 pass
 
 if labels is not None: unsloth_fsdp_unshard(self.lm_head)
-requires_grad_ = self.lm_head.weight.requires_grad
-requires_grad_ = requires_grad_ or self.lm_head.weight.dtype == torch.float32
+requires_grad_ = lm_head_weight_meta(self.lm_head).requires_grad
+requires_grad_ = requires_grad_ or lm_head_weight_meta(self.lm_head).dtype == torch.float32
 
 __UNSLOTH_TRAINING_STANCE_MARKER__
 if RETURN_HIDDEN_STATES:
@@ -3818,12 +3836,12 @@ elif labels is None:
         logits = logits / (\\4)
         logits = torch.tanh(logits)
         logits = logits * (\\4)
-elif ((\\2) == () and (\\3) == ()) and (UNSLOTH_ENABLE_CCE and HAS_CUT_CROSS_ENTROPY) and not lm_head_on_old_cuda_arch(self.lm_head.weight) and NOT_RETURN_LOGITS and _can_fuse_loss(self.loss_function) and labels is not None and not requires_grad_ and not lm_head_needs_module_forward(self.lm_head) and getattr(self.lm_head, "bias", None) is None:
+elif ((\\2) == () and (\\3) == ()) and (UNSLOTH_ENABLE_CCE and HAS_CUT_CROSS_ENTROPY) and not lm_head_on_old_cuda_arch(lm_head_weight_meta(self.lm_head)) and NOT_RETURN_LOGITS and _can_fuse_loss(self.loss_function) and labels is not None and not requires_grad_ and not lm_head_needs_module_forward(self.lm_head) and getattr(self.lm_head, "bias", None) is None:
     _hidden_states, lm_head_weight = lm_head_fake_quantize(self.lm_head, hidden_states\\1)
     loss = fused_linear_cross_entropy(
         hidden_states      = _hidden_states,
         lm_weight          = lm_head_weight,
-        labels             = labels.to(self.lm_head.weight.device),
+        labels             = labels.to(lm_head_weight_meta(self.lm_head).device),
         num_items_in_batch = n_items,
         logit_softcapping  = None if (\\4) == () else (\\4),
     )
@@ -3898,8 +3916,8 @@ if (\\9) != () and type(\\9) is dict:
     if not torch.is_tensor(explicit_shift_labels): explicit_shift_labels = None
 
 if labels is not None: unsloth_fsdp_unshard(self.lm_head)
-requires_grad_ = self.lm_head.weight.requires_grad
-requires_grad_ = requires_grad_ or self.lm_head.weight.dtype == torch.float32
+requires_grad_ = lm_head_weight_meta(self.lm_head).requires_grad
+requires_grad_ = requires_grad_ or lm_head_weight_meta(self.lm_head).dtype == torch.float32
 
 __UNSLOTH_TRAINING_STANCE_MARKER__
 if RETURN_HIDDEN_STATES:
@@ -3920,12 +3938,12 @@ elif labels is None:
         logits = logits / (\\4)
         logits = torch.tanh(logits)
         logits = logits * (\\4)
-elif ((\\2) == () and (\\3) == ()) and (UNSLOTH_ENABLE_CCE and HAS_CUT_CROSS_ENTROPY) and not lm_head_on_old_cuda_arch(self.lm_head.weight) and NOT_RETURN_LOGITS and _can_fuse_loss(self.loss_function) and labels is not None and not requires_grad_ and not lm_head_needs_module_forward(self.lm_head) and explicit_shift_labels is None and getattr(self.lm_head, "bias", None) is None:
+elif ((\\2) == () and (\\3) == ()) and (UNSLOTH_ENABLE_CCE and HAS_CUT_CROSS_ENTROPY) and not lm_head_on_old_cuda_arch(lm_head_weight_meta(self.lm_head)) and NOT_RETURN_LOGITS and _can_fuse_loss(self.loss_function) and labels is not None and not requires_grad_ and not lm_head_needs_module_forward(self.lm_head) and explicit_shift_labels is None and getattr(self.lm_head, "bias", None) is None:
     _hidden_states, lm_head_weight = lm_head_fake_quantize(self.lm_head, hidden_states\\1)
     loss = fused_linear_cross_entropy(
         hidden_states      = _hidden_states,
         lm_weight          = lm_head_weight,
-        labels             = labels.to(self.lm_head.weight.device),
+        labels             = labels.to(lm_head_weight_meta(self.lm_head).device),
         num_items_in_batch = n_items,
         logit_softcapping  = None if (\\4) == () else (\\4),
     )
@@ -3967,7 +3985,7 @@ elif _can_fuse_loss(self.loss_function) and labels is not None and not NOT_RETUR
         logits = logits / (\\4)
         logits = torch.tanh(logits)
         logits = logits * (\\4)
-    loss = self.loss_function(logits, labels.to(self.lm_head.weight.device), vocab_size=\\8, **\\9)
+    loss = self.loss_function(logits, labels.to(lm_head_weight_meta(self.lm_head).device), vocab_size=\\8, **\\9)
 else:
     logits = self.lm_head(hidden_states\\1)
     if (\\2) != ():
@@ -3978,7 +3996,7 @@ else:
         logits = logits / (\\4)
         logits = torch.tanh(logits)
         logits = logits * (\\4)
-    loss = self.loss_function(\\6, \\7.to(self.lm_head.weight.device), vocab_size=\\8, **\\9__UNSLOTH_NON_CAUSAL__)
+    loss = self.loss_function(\\6, \\7.to(lm_head_weight_meta(self.lm_head).device), vocab_size=\\8, **\\9__UNSLOTH_NON_CAUSAL__)
 """.replace("__DYNAMO__RECOMPILING__", __DYNAMO__RECOMPILING__)
 
 cross_entropy_find_3 = """
@@ -4026,8 +4044,8 @@ if n_items is None:
 pass
 
 if labels is not None: unsloth_fsdp_unshard(self.lm_head)
-requires_grad_ = self.lm_head.weight.requires_grad
-requires_grad_ = requires_grad_ or self.lm_head.weight.dtype == torch.float32
+requires_grad_ = lm_head_weight_meta(self.lm_head).requires_grad
+requires_grad_ = requires_grad_ or lm_head_weight_meta(self.lm_head).dtype == torch.float32
 
 __UNSLOTH_TRAINING_STANCE_MARKER__
 if RETURN_HIDDEN_STATES:
@@ -5246,11 +5264,34 @@ torch_is_compiling = torch.compiler.is_compiling
 # torch 2.8 / 2.9 inductor miscompiles addmm(alpha = scaling, beta = 1) traced inside a
 # compiled block (e.g. the VLM decoder MLP), forward and backward; fixed in 2.10 (unsloth#3271).
 torch_lora_no_compiled_addmm = tuple(int(v) for v in torch.__version__.split(".")[:2]) < (2, 10)
+# ROCm gfx12: the A / B weight gradients contract over tokens; pad that GEMM's K tail (rocm_gemm_ktail.py).
+# Empty (and so never taken, with no guard on x) everywhere else.
+from unsloth_zoo.rocm_gemm_ktail import (
+    KTAIL_DEVICES as torch_lora_ktail_devices,
+    KTAIL_FORCE as torch_lora_ktail_force,
+    ktail_pad as torch_lora_ktail_pad,
+    lora_ktail_forward as torch_lora_ktail_forward,
+)
 # @torch.compile(fullgraph = False, dynamic = True, options = torch_compile_options)
 def lora_forward(result, lora_A, lora_B, dropout, x, scaling):
     # Use result.dtype (bfloat16 from base layer) since x may have been cast to float32
     # by _cast_input_dtype when autocast is disabled
     target_dtype = result.dtype
+    if (torch_lora_ktail_devices or torch_lora_ktail_force) and torch_lora_ktail_pad(x):
+        no_addmm = torch_lora_no_compiled_addmm and torch_is_compiling()
+        output = torch_lora_ktail_forward(
+            result,
+            dropout(x).to(target_dtype),
+            lora_A.weight.to(target_dtype),
+            lora_B.weight.to(target_dtype),
+            scaling,
+            no_addmm,
+        )
+        bias = lora_B.bias
+        if bias is not None:
+            bias = bias.to(target_dtype)
+            output = output + scaling * bias if no_addmm else torch_add(output, bias, alpha = scaling)
+        return output
     xA = dropout(x).to(target_dtype) @ lora_A.weight.to(target_dtype).t()
     if torch_lora_no_compiled_addmm and torch_is_compiling():
         output = result + scaling * (xA @ lora_B.weight.to(target_dtype).t())
@@ -6087,6 +6128,101 @@ def compile_mamba_ssm(UNSLOTH_ENABLE_LOGGING=False):
 pass
 
 
+_MAMBA_SSM_KERNELS = frozenset((
+    "mamba_chunk_scan_combined",
+    "mamba_split_conv1d_scan_combined",
+    "selective_state_update",
+    "mamba_inner_fn",
+    "selective_scan_fn",
+))
+
+
+def _hub_wrapper_nonlocals(obj):
+    """Closure of transformers' `use_kernel_func_from_hub_with_fallback` wrapper behind a function or kernels Func."""
+    fn = obj
+    if isinstance(obj, torch.nn.Module):
+        forward = vars(type(obj)).get("forward")
+        try:
+            fn = inspect.getclosurevars(forward).nonlocals.get("func") if forward else None
+        except (TypeError, ValueError):
+            fn = None
+    for _ in range(4):
+        if not callable(fn):
+            return {}
+        try:
+            nonlocals = inspect.getclosurevars(fn).nonlocals
+        except (TypeError, ValueError):
+            return {}
+        if "implementation" in nonlocals and "func_name" in nonlocals:
+            return nonlocals
+        fn = getattr(fn, "__wrapped__", None)
+    return {}
+
+
+def _kernelized_now(func):
+    """Same test kernels' Func.forward makes: is this Func routed to a hub kernel for the active model?"""
+    try:
+        from kernels._internals.layer import layer as kernels_layer
+        active = kernels_layer._ACTIVE_KERNEL_FUNCS.get()
+    except Exception:
+        return False
+    entry = active.get(id(func)) if active else None
+    return entry is not None and entry[1] is not type(func).forward
+
+
+def _disabled_kernel_call(obj, package_kernel):
+    def run_kernel(*args, **kwargs):
+        return obj(*args, **kwargs)
+
+    # Plain disable, not _unless_decode: these kernels fail to trace in decode compile too.
+    disabled = torch.compiler.disable(run_kernel, recursive = True)
+
+    def call(*args, **kwargs):
+        if package_kernel or _kernelized_now(obj):
+            return disabled(*args, **kwargs)
+        return obj(*args, **kwargs)
+
+    call = functools.wraps(obj.forward if isinstance(obj, torch.nn.Module) else obj, updated = ())(call)
+    call._unsloth_mamba_ssm_disabled = True
+    call._unsloth_undisabled = obj
+    return call
+
+
+def disable_hub_mamba_ssm_kernels(modeling_file, UNSLOTH_ENABLE_LOGGING = False):
+    """transformers 5.x takes mamba_ssm kernels from the package root or the kernels hub, not the
+    ssd_combined attributes compile_mamba_ssm disables, so Dynamo traced them and failed on the backward.
+    Route those globals through a disabled call while a real kernel runs; the torch path stays compiled."""
+    if modeling_file is None:
+        return 0
+    wrapped = 0
+    for name, obj in list(vars(modeling_file).items()):
+        if getattr(obj, "_unsloth_mamba_ssm_disabled", False):
+            continue
+        nonlocals = _hub_wrapper_nonlocals(obj)
+        if nonlocals.get("func_name") not in _MAMBA_SSM_KERNELS:
+            continue
+        package_kernel = bool(nonlocals.get("is_new_implementation"))
+        is_module = isinstance(obj, torch.nn.Module)
+        if not package_kernel and not is_module:
+            continue  # torch reference only, nothing to keep out of the graph
+        setattr(modeling_file, name, _disabled_kernel_call(obj, package_kernel))
+        wrapped += 1
+    if wrapped and UNSLOTH_ENABLE_LOGGING:
+        print(f"Unsloth: Disabled compiling {wrapped} mamba_ssm kernel calls in {modeling_file.__name__}")
+    return wrapped
+
+
+def _try_disable_hub_mamba_ssm_kernels(module, UNSLOTH_ENABLE_LOGGING = False):
+    try:
+        disable_hub_mamba_ssm_kernels(module, UNSLOTH_ENABLE_LOGGING)
+    except Exception as e:
+        if UNSLOTH_ENABLE_LOGGING:
+            print(f"Unsloth: Could not disable compiling hub mamba_ssm kernels: {e}")
+
+
+pass
+
+
 def compile_fla_no_autotune(UNSLOTH_ENABLE_LOGGING=False):
     '''
     FLA seems to be autocompiling at every step causing severe performance downgrades.
@@ -6872,6 +7008,7 @@ def unsloth_compile_transformers(
     # Disable compiling mamba type models
     has_causal_conv1d = compile_causal_conv1d(UNSLOTH_ENABLE_LOGGING)
     has_mamba_ssm = compile_mamba_ssm(UNSLOTH_ENABLE_LOGGING)
+    _try_disable_hub_mamba_ssm_kernels(modeling_file, UNSLOTH_ENABLE_LOGGING)
     has_fla_no_autotune = compile_fla_no_autotune(UNSLOTH_ENABLE_LOGGING)
 
     # Return logits
@@ -8149,6 +8286,9 @@ def unsloth_compile_transformers(
         disable,
         combined_module,
     )
+    # Regenerated source re-applies the hub decorator: rebind before copying back into the modeling file.
+    if combined_module is not None:
+        _try_disable_hub_mamba_ssm_kernels(combined_module, UNSLOTH_ENABLE_LOGGING)
     # Quick exit
     if combined_module is None or full_disable:
         print(
