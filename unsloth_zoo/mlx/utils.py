@@ -7313,8 +7313,9 @@ def _shuffled_full_batch_schedule(
     sort_key,
     num_batches,
     seed,
+    keep_remainder=False,
 ):
-    if row_count < batch_size:
+    if row_count < (1 if keep_remainder else batch_size):
         raise ValueError(
             f"Dataset must have at least batch_size={batch_size}"
             f" examples but only has {row_count}."
@@ -7322,7 +7323,7 @@ def _shuffled_full_batch_schedule(
     indices = sorted(range(row_count), key=sort_key)
     groups = [
         tuple(indices[start : start + batch_size])
-        for start in range(0, row_count - batch_size + 1, batch_size)
+        for start in range(0, row_count if keep_remainder else row_count - batch_size + 1, batch_size)
     ]
     # Plan-local RNG through _normalize_seed: same permutation stream as the
     # historical np.random.seed(int(seed)) global path for explicit seeds,
@@ -7340,7 +7341,7 @@ def _shuffled_full_batch_schedule(
 
 
 def _create_tokenized_text_plan(tokenized, batch_size, max_seq_length,
-                                num_batches=None, seed=42, pad_id=0):
+                                num_batches=None, seed=42, pad_id=0, keep_remainder=False):
     """Plan pretokenized rows with mlx-lm's sorting and shuffle contract."""
     tokenized = [
         row for row in tokenized
@@ -7352,6 +7353,7 @@ def _create_tokenized_text_plan(tokenized, batch_size, max_seq_length,
         sort_key=lambda index: len(tokenized[index][0]),
         num_batches=num_batches,
         seed=seed,
+        keep_remainder=keep_remainder,
     )
     return FiniteTextBatchPlan(
         _finite_text_rows(tokenized),
@@ -12820,6 +12822,7 @@ def _create_default_text_plan(
     *,
     num_batches=None,
     seed=42,
+    keep_remainder=False,
 ):
     """Build the CPU equivalent of mlx-lm's finite text batch schedule."""
     schedule, cycle_length = _shuffled_full_batch_schedule(
@@ -12828,6 +12831,7 @@ def _create_default_text_plan(
         sort_key=dataset.itemlen,
         num_batches=num_batches,
         seed=seed,
+        keep_remainder=keep_remainder,
     )
     rows = _finite_text_rows(
         [dataset[index] for index in range(len(dataset))],
@@ -12858,6 +12862,8 @@ def _create_text_batch_plan(dataset, tokenizer, batch_size, max_seq_length,
     """Build a finite CPU text plan via mlx_lm iterate_batches: length-sorted, padded to the batch max rounded to a
     multiple of 32, capped at max_seq_length; tokenized by TextDataset to match mlx_lm.lora; DDP batch_size is
     per-rank, comm_group pads tail batches so ranks get equal counts."""
+    # "empty" padding means eval, which scores every row; training keeps mlx-lm's full batches.
+    keep_remainder = distributed_pad_mode == "empty"
     dataset = _ensure_reiterable_text_dataset(dataset)
     tokenized, saw_pretokenized = _prepare_pretokenized_text_dataset(
         dataset,
@@ -12873,6 +12879,7 @@ def _create_text_batch_plan(dataset, tokenizer, batch_size, max_seq_length,
             num_batches=num_batches,
             seed=seed,
             pad_id=_mlx_text_pad_id(tokenizer),
+            keep_remainder=keep_remainder,
         )
     if assistant_only_loss:
         _validate_mlx_text_assistant_only_dataset(dataset)
@@ -12903,6 +12910,7 @@ def _create_text_batch_plan(dataset, tokenizer, batch_size, max_seq_length,
                 num_batches=num_batches,
                 seed=seed,
                 pad_id=_mlx_text_pad_id(tokenizer),
+                keep_remainder=keep_remainder,
             )
         if assistant_only_loss:
             raise ValueError(
@@ -12947,6 +12955,7 @@ def _create_text_batch_plan(dataset, tokenizer, batch_size, max_seq_length,
         max_seq_length,
         num_batches=num_batches,
         seed=seed,
+        keep_remainder=keep_remainder,
     )
 
 
@@ -16100,14 +16109,15 @@ def _mark_full_state_modules(model, fs_map, adapter_weights_file,
             f"Unsloth MLX: {len(problems)} full-state entr(ies) failed to "
             f"restore on reload ({preview}). Refusing a partial adapter."
         )
+    from .loader import _has_float16_parameters, _restore_float16_full_module
     _trainable_at_save = frozenset(trainable_paths or ())
+    _float16_model = _has_float16_parameters(model)
     for p, origin in fs_map.items():
         module = by_name[p]
-        if origin == "modules_to_save":
-            module.unfreeze()
-            continue
-        target = _full_state_base_module(module)
-        if p in _trainable_at_save:
+        target = module if origin == "modules_to_save" else _full_state_base_module(module)
+        trainable = origin == "modules_to_save" or p in _trainable_at_save
+        _restore_float16_full_module(target, _float16_model, trainable)
+        if trainable:
             target.unfreeze()
         else:
             target.freeze()
@@ -19489,6 +19499,16 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
 
     # `model` is rebound below; this is what the caller still holds.
     caller_model = model
+    # Float32 masters of float16 full modules save at the checkpoint's float16.
+    full_module_params = [
+        (m, m.parameters()) for _, m in model.named_modules()
+        if getattr(m, "_unsloth_full_module_dtype", None) is not None
+    ]
+    for m, params in full_module_params:
+        m.update(mlx.utils.tree_map(
+            lambda v, d=m._unsloth_full_module_dtype: v.astype(d) if v.dtype == mx.float32 else v,
+            params,
+        ))
 
     try:
         if restore_after_save is not None:
@@ -19505,6 +19525,8 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
         if restore_after_save is not None:
             _restore_mlx_model_state(caller_model, restore_after_save)
             restore_after_save = None
+        for m, params in full_module_params:
+            m.update(params)
 
     if config:
         is_vlm = _is_vlm_model(model) or _has_vision_config(config)
