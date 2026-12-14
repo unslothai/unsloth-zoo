@@ -21,13 +21,12 @@ from __future__ import annotations
 import inspect
 import multiprocessing
 import os
-import socket
 
 
 def _port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    from _rendezvous_port import free_port
+
+    return free_port()
 
 
 def _Model(reshard):

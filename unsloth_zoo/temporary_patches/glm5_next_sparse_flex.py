@@ -149,7 +149,8 @@ def glm5_next_select(indexer, hidden_states, q_resid, attention_mask, past_key_v
 
     if score:
         q = indexer.wq_b(q_resid).view(batch_size, seq_len, -1, head_dim)
-        keys_t = pool_keys.transpose(-1, -2).float().unsqueeze(1)
+        # einsum, not matmul with the keys as [B, 1, D, P]: for B > 1 that broadcast copies the keys once per query row.
+        keys_f = pool_keys.float()  # [B, P, D]
         w_dtype = indexer.weights_proj.weight.dtype
         x = hidden_states if hidden_states.dtype == w_dtype else hidden_states.to(w_dtype)
         weights = indexer.weights_proj(x).float() * (indexer.n_heads ** -0.5)
@@ -164,7 +165,7 @@ def glm5_next_select(indexer, hidden_states, q_resid, attention_mask, past_key_v
         pool_visible = visible.gather(-1, pool_end[:, None, :].expand(batch_size, end - start, -1))
         valid_candidates = pool_visible & pool_valid[:, None]
         if score:
-            scores = torch.matmul(q[:, start:end].float(), keys_t)
+            scores = torch.einsum("bshd,bpd->bshp", q[:, start:end].float(), keys_f)
             scores = F.relu(scores * indexer.softmax_scale)
             index_scores = torch.matmul(weights[:, start:end].unsqueeze(-2), scores).squeeze(-2)
             del scores

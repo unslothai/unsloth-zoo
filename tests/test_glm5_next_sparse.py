@@ -630,3 +630,34 @@ def test_unchunked_upstream_when_scores_fit_free_memory(monkeypatch):
     monkeypatch.setenv("UNSLOTH_SPARSE_ATTN_FLEX_GLM5_NEXT", "1")
     idx(hidden_states = hidden, q_resid = q_resid, attention_mask = mask, past_key_values = None)
     assert calls == [1]
+
+
+def test_indexer_chunks_do_not_copy_pooled_keys_per_row(monkeypatch):
+    # matmul(q [B, c, H, D], keys [B, 1, D, P]) copies the keys per query row when B > 1: D/H times the scores.
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from torch.utils._pytree import tree_leaves
+
+    class Largest(TorchDispatchMode):
+        numel = 0
+
+        def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+            out = func(*args, **(kwargs or {}))
+            for t in tree_leaves(out):
+                if isinstance(t, torch.Tensor):
+                    self.numel = max(self.numel, t.numel())
+            return out
+
+    g = _patched()
+    B, seq, chunk = 2, 1024, 16
+    config = _text_config(index_n_heads = 1, index_head_dim = 64, index_kpool = 1, index_topk = 32)
+    idx = _indexer(config)
+    hidden, q_resid = _inputs(config, B, seq)
+    mask = _mask(B, seq, "none")
+    ref = g._REFERENCE["indexer"](idx, hidden, q_resid, mask, None)
+    monkeypatch.setenv("UNSLOTH_SPARSE_INDEXER_Q_CHUNK", str(chunk))
+    with Largest() as mode:
+        ours = idx(hidden_states = hidden, q_resid = q_resid, attention_mask = mask, past_key_values = None)
+    assert torch.equal(_selected(ours, seq), _selected(ref, seq))
+    # Copy would be B*c*D*P = 64x the [B, c, 1, P] score chunk; the largest legitimate tensors are the packed
+    # [B, T, keys | gate | valid] states and the [B, c, T] visibility masks.
+    assert mode.numel <= max(4 * B * chunk * seq, B * seq * (2 * 64 + 1)), (mode.numel, B * chunk * seq)

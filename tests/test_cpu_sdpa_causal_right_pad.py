@@ -228,3 +228,34 @@ def test_inference_mode_mask(mapping):
     real = valid[:, :, None, None]
     assert ops.SDPA_CAUSAL_PAD_ENGAGED[0] == 2
     assert torch.equal(fast * real, reference * real) and torch.equal(fast, fast_again)
+
+
+def test_mask_detection_checks_in_bounded_stripes(monkeypatch):
+    """Masks above the whole-mask limit: every bit is still compared in batch-aware query-row stripes, and no op allocates a (batch x) length x length
+    temporary (bytes of each new tensor)."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from unsloth_zoo.cpu import ops
+    seq = 600
+    mask, _ = _mask([600, 371], seq)
+    monkeypatch.setattr(ops, "_MASK_FULL_CHECK_ELEMENTS", 0, raising = False)  # every mask counts as large
+    monkeypatch.setattr(ops, "_MASK_CHECK_ELEMENTS", 3 * 2 * seq, raising = False)  # 3-row stripes over batch 2
+    assert ops._is_causal_right_pad_mask(mask.clone(), seq, seq)
+    for b, i, j in ((0, 2, 3), (0, 3, 2), (1, 5, 4), (1, 6, 0), (0, 598, 599), (1, 370, 369), (1, 400, 100), (1, 371, 370), (0, 0, 0)):
+        flipped = mask.clone()
+        flipped[b, 0, i, j] ^= True
+        assert not ops._is_causal_right_pad_mask(flipped, seq, seq), (b, i, j)
+    largest = [0]
+
+    class Track(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+            out = func(*args, **(kwargs or {}))
+            inputs = {t.untyped_storage().data_ptr() for t in torch.utils._pytree.tree_leaves((args, kwargs))
+                      if isinstance(t, torch.Tensor)}
+            for t in torch.utils._pytree.tree_leaves(out):
+                if isinstance(t, torch.Tensor) and t.untyped_storage().data_ptr() not in inputs:  # a new allocation
+                    largest[0] = max(largest[0], t.untyped_storage().nbytes())
+            return out
+    monkeypatch.setattr(ops, "_MASK_CHECK_ELEMENTS", 1 << 12, raising = False)
+    with Track():
+        assert ops._is_causal_right_pad_mask(mask, seq, seq)
+    assert largest[0] <= 1 << 13, largest[0]  # index vectors and one stripe; the mask itself is 703 KB

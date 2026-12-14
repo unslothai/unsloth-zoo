@@ -23,6 +23,8 @@ import os
 
 import torch
 
+from unsloth_zoo.rocm_build import is_rocm_torch
+
 __all__ = [
     "Nvfp4ExpertParam",
     "Mxfp8ExpertParam",
@@ -39,6 +41,7 @@ __all__ = [
     "mxfp4_weight_quant_method",
     "quantize_experts_mxfp4",
     "quantize_experts_mxfp8",
+    "quantize_experts_fp8_block",
     "PACKED_EXPERT_STATS",
     "PACKED_EXPERT_OWN_GROUPED_LINEAR",
     "PACKED_EXPERT_OWN_GROUPED_MM",
@@ -63,6 +66,14 @@ _E4M3_MAX = 448.0
 PACKED_EXPERT_STATS = {"calls": 0, "chunks": 0, "fused": 0}
 
 _TORCH_CHUNK_ELEMS = 1 << 24
+
+
+# FP4 expert packing tile in FP32 values (128 MiB).
+_EXPERT_TILE_ELEMS = 1 << 25
+
+
+def _expert_row_step(experts, K):
+    return max(1, _EXPERT_TILE_ELEMS // max(1, experts * K))
 
 
 def _use_triton(t):
@@ -134,6 +145,44 @@ if _HAS_TRITON:
             out_ptr + e * s_oe + r[:, None].to(tl.int64) * s_or + oc[None, :].to(tl.int64) * s_oc,
             values.to(out_ptr.dtype.element_ty),
             mask = row_ok & (oc[None, :] < 2 * HALF),
+        )
+
+    @triton.jit
+    def _nvfp4_experts_flat_kernel(
+        codes_ptr, scale_ptr, global_ptr, out_ptr, counts_ptr,
+        GROUPS, SCALE_COLS, N, ROWS_PER_PART, PARTS,
+        BLOCK_G: tl.constexpr,  # 16-value scale groups per program
+        USE_COUNTS: tl.constexpr,  # skip experts with no routed tokens
+        MULTIPLY: tl.constexpr,  # global scale multiplies (True) or divides the block scale
+    ):
+        # Row-major output only: one 16-value group = one int64 of codes + one scale byte. Same arithmetic as the tile kernel.
+        start = tl.program_id(0).to(tl.int64) * BLOCK_G
+        if USE_COUNTS:
+            # exit inside one unrouted expert; one division: two vectorise and lose the 32-bit divide fast path
+            per_expert = tl.cast(SCALE_COLS, tl.int64) * N
+            first = start // per_expert
+            if (tl.minimum(start + BLOCK_G, GROUPS) <= (first + 1) * per_expert) & (tl.load(counts_ptr + first) == 0):
+                return
+        gi = start + tl.arange(0, BLOCK_G).to(tl.int64)
+        ok = gi < GROUPS
+        row = gi // SCALE_COLS
+        e = row // N
+        if USE_COUNTS:
+            ok = ok & (tl.load(counts_ptr + e, mask = ok, other = 0) != 0)
+        word = tl.load(codes_ptr + gi, mask = ok, other = 0)
+        shift = (tl.arange(0, 16) * 4).to(tl.int64)
+        code = ((word[:, None] >> shift[None, :]) & 15).to(tl.int32)
+        scale = _e4m3_value(tl.load(scale_ptr + gi, mask = ok, other = 0).to(tl.int32))
+        glob = tl.load(global_ptr + e * PARTS + (row % N) // ROWS_PER_PART, mask = ok, other = 1.0).to(tl.float32)
+        if MULTIPLY:
+            group = scale * glob
+        else:
+            group = tl.math.div_rn(scale, glob)
+        values = _e2m1_value(code) * group[:, None]
+        tl.store(
+            out_ptr + gi[:, None] * 16 + tl.arange(0, 16)[None, :].to(tl.int64),
+            values.to(out_ptr.dtype.element_ty),
+            mask = ok[:, None],
         )
 
     @triton.jit
@@ -221,6 +270,34 @@ def nvfp4_experts_dequantize_torch(codes, scales, global_scale, dtype = torch.bf
     return buf
 
 
+_FLAT_BLOCK_G = 256
+
+
+_FLAT_ARCH_OK = {}
+
+
+def _flat_arch_ok(device):
+    """Flat decode is only timed faster on sm_120 (its integer divisions lose on B200); other GPUs and ROCm keep the tile kernel."""
+    ok = _FLAT_ARCH_OK.get(device.index)
+    if ok is None:
+        ok = _FLAT_ARCH_OK[device.index] = (
+            device.type == "cuda" and not is_rocm_torch(torch)
+            and tuple(torch.cuda.get_device_capability(device)) == (12, 0)
+        )
+    return ok
+
+
+def _flat_decode_ok(codes):
+    if torch.compiler.is_compiling():
+        return False  # data_ptr() is not traceable
+    mode = os.environ.get("UNSLOTH_NVFP4_FLAT_DEQUANT", "").strip().lower()
+    if mode in ("0", "false", "no", "off"):
+        return False
+    if mode not in ("1", "true", "yes", "on") and not _flat_arch_ok(codes.device):
+        return False
+    return codes.is_contiguous() and codes.shape[2] % 8 == 0 and codes.data_ptr() % 8 == 0
+
+
 def nvfp4_experts_dequantize(codes, scales, global_scale, dtype = torch.bfloat16, transpose = False,
                              multiply = False, token_counts = None, out = None):
     """Dense ``(E, N, K)`` (``transpose``: ``(E, K, N)``) stack of packed ``(E, N, K / 2)`` NVFP4 codes; ``token_counts``
@@ -238,13 +315,25 @@ def nvfp4_experts_dequantize(codes, scales, global_scale, dtype = torch.bfloat16
     if E == 0 or N == 0 or K == 0:
         return buf
     counts = _counts_arg(token_counts, E, codes.device)
+    sc = scales.view(torch.uint8) if scales.dtype != torch.uint8 else scales
+    codes = codes.contiguous()
+    if not transpose and _flat_decode_ok(codes):
+        groups = E * N * (K // NVFP4_GROUP)
+        with torch.cuda.device(codes.device):
+            _nvfp4_experts_flat_kernel[(triton.cdiv(groups, _FLAT_BLOCK_G),)](
+                codes.view(torch.int64), sc.contiguous(), global_scale.to(torch.float32).contiguous(), buf,
+                counts if counts is not None else codes,
+                groups, K // NVFP4_GROUP, N, N // parts, parts,
+                BLOCK_G = _FLAT_BLOCK_G, USE_COUNTS = counts is not None, MULTIPLY = bool(multiply),
+                num_warps = 8, enable_fp_fusion = True,
+            )
+        return buf
     s_oe = N * K
     s_or, s_oc = (1, N) if transpose else (K, 1)
     BLOCK_R, BLOCK_C = (32, 64) if transpose else (8, 128)
-    sc = scales.view(torch.uint8) if scales.dtype != torch.uint8 else scales
     with torch.cuda.device(codes.device):
         _nvfp4_experts_kernel[(E, triton.cdiv(N, BLOCK_R), triton.cdiv(half, BLOCK_C))](
-            codes.contiguous(), sc.contiguous(), global_scale.to(torch.float32).contiguous(), buf,
+            codes, sc.contiguous(), global_scale.to(torch.float32).contiguous(), buf,
             counts if counts is not None else codes,
             N, half, K // NVFP4_GROUP, N // parts, parts, s_oe, s_or, s_oc,
             BLOCK_R = BLOCK_R, BLOCK_C = BLOCK_C, USE_COUNTS = counts is not None, MULTIPLY = bool(multiply),
@@ -1236,17 +1325,31 @@ def quantize_experts_nvfp4(rows, dtype = torch.bfloat16, transposed = False, chu
     glob = torch.empty((E, 1), dtype = torch.float32, device = rows.device)
     for e0 in range(0, E, chunk_experts):
         e1 = min(E, e0 + chunk_experts)
-        w = rows[e0:e1].to(torch.float32)
-        amax = w.abs().amax(dim = (1, 2))
+        n = e1 - e0
+        step = _expert_row_step(n, K)
+        if N <= step:
+            w = rows[e0:e1].to(torch.float32)
+            amax = w.abs().amax(dim = (1, 2))
+        else:
+            # Max is exact in any order, so the tiled amax gives the same global scale.
+            w = None
+            amax = torch.zeros(n, dtype = torch.float32, device = rows.device)
+            for r0 in range(0, N, step):
+                amax = torch.maximum(amax, rows[e0:e1, r0:r0 + step].to(torch.float32).abs().amax(dim = (1, 2)))
         g = torch.where(amax > 0, (top * _E2M1_MAX) / amax, torch.ones_like(amax))
         # A tiny amax (below about 1e-35) overflows the global scale to inf, and zero blocks then decode 0 * inf = NaN.
         g = g.clamp(max = 2.0 ** 127)
-        blocks = w.view(e1 - e0, N, K // NVFP4_GROUP, NVFP4_GROUP)
-        bmax = blocks.abs().amax(dim = -1)
-        q, s = _nvfp4_pick_scales(blocks, bmax, g[:, None, None], method)
-        codes[e0:e1] = _pack_nibbles(q.reshape(e1 - e0, N, K))
-        scales[e0:e1] = s
         glob[e0:e1, 0] = g
+        for r0 in range(0, N, step):
+            r1 = min(N, r0 + step)
+            tile = w if w is not None else rows[e0:e1, r0:r1].to(torch.float32)
+            blocks = tile.view(n, r1 - r0, K // NVFP4_GROUP, NVFP4_GROUP)
+            bmax = blocks.abs().amax(dim = -1)
+            q, s = _nvfp4_pick_scales(blocks, bmax, g[:, None, None], method)
+            codes[e0:e1, r0:r1] = _pack_nibbles(q.reshape(n, r1 - r0, K))
+            scales[e0:e1, r0:r1] = s
+            del tile, blocks, bmax, q, s
+        del w
     return Nvfp4ExpertParam(codes, packed_scales = scales, packed_global = glob, packed_transposed = transposed,
                             packed_dtype = dtype)
 
@@ -1256,6 +1359,12 @@ def _mx_exponent(bmax, emax_elem):
     e = torch.floor(torch.log2(bmax.clamp(min = 2.0 ** -126))) - emax_elem
     e = torch.where(bmax > 0, e, torch.full_like(e, -127.0))
     return e.clamp(-127, 127)
+
+
+def _mx_scale_down(w, e):
+    # w / 2**e through powers of two >= 1 only: 2**-127 is subnormal, so dividing by it made zero blocks 0 / 0 = NaN
+    # under denormal flushing, and CUDA exp2(-127) returns 2**-126.
+    return w * torch.exp2((-e).clamp_min(0))[..., None] / torch.exp2(e.clamp_min(0))[..., None]
 
 
 MXFP4_WEIGHT_QUANT_ENV = "UNSLOTH_MXFP4_WEIGHT_QUANT"   # same name and values as unsloth's MXFP4 quantiser
@@ -1290,7 +1399,7 @@ def _mxfp4_pick_exponents(w, method):
         if idx[0].numel():
             ax, ec = w[idx].abs(), e[idx]
             e[idx] = torch.where(_block_error(ax, torch.exp2(ec + 1)) < _block_error(ax, torch.exp2(ec)), ec + 1, ec)
-    return _round_e2m1(w / torch.exp2(e)[..., None]), e
+    return _round_e2m1(_mx_scale_down(w, e)), e
 
 
 def quantize_experts_mxfp4(rows, dtype = torch.bfloat16, transposed = False, chunk_experts = 8, method = None):
@@ -1306,10 +1415,14 @@ def quantize_experts_mxfp4(rows, dtype = torch.bfloat16, transposed = False, chu
     scales = torch.empty((E, N, G), dtype = torch.uint8, device = rows.device)
     for e0 in range(0, E, chunk_experts):
         e1 = min(E, e0 + chunk_experts)
-        w = rows[e0:e1].to(torch.float32).view(e1 - e0, N, G, MX_GROUP)
-        q, e = _mxfp4_pick_exponents(w, method)
-        blocks[e0:e1] = _pack_nibbles(q)
-        scales[e0:e1] = (e + 127).to(torch.uint8)
+        step = _expert_row_step(e1 - e0, K)
+        for r0 in range(0, N, step):
+            r1 = min(N, r0 + step)
+            w = rows[e0:e1, r0:r1].to(torch.float32).view(e1 - e0, r1 - r0, G, MX_GROUP)
+            q, e = _mxfp4_pick_exponents(w, method)
+            blocks[e0:e1, r0:r1] = _pack_nibbles(q)
+            scales[e0:e1, r0:r1] = (e + 127).to(torch.uint8)
+            del w, q, e
     return Mxfp4ExpertParam(blocks, mxfp4_scales = scales, mxfp4_transposed = transposed, mxfp4_dtype = dtype)
 
 
@@ -1325,20 +1438,44 @@ def quantize_experts_mxfp8(rows, dtype = torch.bfloat16, transposed = False, chu
         e1 = min(E, e0 + chunk_experts)
         w = rows[e0:e1].to(torch.float32).view(e1 - e0, N, G, MXFP8_GROUP)
         e = _mx_exponent(w.abs().amax(dim = -1), 8)
-        y = (w / torch.exp2(e)[..., None]).clamp(-_E4M3_MAX, _E4M3_MAX)
+        y = _mx_scale_down(w, e).clamp(-_E4M3_MAX, _E4M3_MAX)
         codes[e0:e1] = y.to(torch.float8_e4m3fn).view(torch.uint8).reshape(e1 - e0, N, K)
         scales[e0:e1] = (e + 127).to(torch.uint8)
     return Mxfp8ExpertParam(codes, packed_scales = scales, packed_transposed = transposed, packed_dtype = dtype)
 
 
 
+FP8_BLOCK = (128, 128)
+
+
+def quantize_experts_fp8_block(rows, dtype = torch.bfloat16, transposed = False, block = FP8_BLOCK, chunk_experts = 8):
+    E, N, K = rows.shape
+    bn, bk = int(block[0]), int(block[1])
+    P, Q = -(-N // bn), -(-K // bk)
+    codes = torch.empty((E, N, K), dtype = torch.uint8, device = rows.device)
+    scales = torch.empty((E, P, Q), dtype = torch.float32, device = rows.device)
+    for e0 in range(0, E, chunk_experts):
+        e1 = min(E, e0 + chunk_experts)
+        w = rows[e0:e1].to(torch.float32)
+        if P * bn != N or Q * bk != K:  # ragged edge tiles: zero padding never raises a tile's amax
+            w = torch.nn.functional.pad(w, (0, Q * bk - K, 0, P * bn - N))
+        tiles = w.view(e1 - e0, P, bn, Q, bk)
+        amax = tiles.abs().amax(dim = (2, 4))
+        scale = torch.where(amax > 0, amax / _E4M3_MAX, torch.ones_like(amax))
+        q = (tiles / scale[:, :, None, :, None]).clamp(-_E4M3_MAX, _E4M3_MAX).to(torch.float8_e4m3fn)
+        codes[e0:e1] = q.view(torch.uint8).view(e1 - e0, P * bn, Q * bk)[:, :N, :K]
+        scales[e0:e1] = scale
+    return Fp8BlockExpertParam(
+        codes, packed_scales = scales, packed_block = (bn, bk), packed_transposed = transposed, packed_dtype = dtype,
+    )
+
+
 EXPERTS_QUANTIZE_ENV = "UNSLOTH_MOE_EXPERTS_QUANTIZE"
-EXPERTS_QUANTIZE_FORMATS = ("nvfp4", "mxfp4", "nf4")
+EXPERTS_QUANTIZE_FORMATS = ("nvfp4", "mxfp4", "nf4", "fp8_block")
 _STACK_NAMES = (("gate_up_proj", "gate_up"), ("down_proj", "down"))
 
 
 def experts_quantize_format():
-    """UNSLOTH_MOE_EXPERTS_QUANTIZE = nvfp4 | mxfp4 | nf4 (off when unset / 0): RTN of 16-bit routed-expert stacks."""
     value = os.environ.get(EXPERTS_QUANTIZE_ENV, "").strip().lower()
     if value in ("", "0", "off", "false", "none", "no"):
         return None
@@ -1436,7 +1573,7 @@ def quantize_moe_expert_stacks(model, fmt, dtype = None, summary = None):
         if fmt == "nf4" and not _nf4_device_ok(plan[0][1]):
             keep_dense("not on a CUDA device (bitsandbytes quantizes there)", experts)
             continue   # bitsandbytes quantizes on the GPU
-        if fmt != "nf4":
+        if fmt in ("nvfp4", "mxfp4"):
             mult = 16 if fmt == "nvfp4" else 32
             if any((p.shape[-2] if t else p.shape[-1]) % mult for _, p, t in plan):
                 keep_dense(f"contraction dim not a multiple of {mult}", experts)
@@ -1450,7 +1587,9 @@ def quantize_moe_expert_stacks(model, fmt, dtype = None, summary = None):
                     new[name] = _quantize_nf4_stack(param.data, compute, experts)
                     continue
                 rows = param.data.transpose(-2, -1) if transposed else param.data
-                quantize = quantize_experts_nvfp4 if fmt == "nvfp4" else quantize_experts_mxfp4
+                quantize = {
+                    "nvfp4": quantize_experts_nvfp4, "mxfp4": quantize_experts_mxfp4, "fp8_block": quantize_experts_fp8_block,
+                }[fmt]
                 new[name] = quantize(rows, compute, transposed = transposed)
         for name, value in new.items():
             experts._parameters[name] = value

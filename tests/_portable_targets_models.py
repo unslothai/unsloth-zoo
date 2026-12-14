@@ -66,4 +66,6 @@ def plain_peft_reload(adapter_dir, state_path, x_path):
 
 
 if __name__ == "__main__":
+    from _stale_torchao import HIDE_STALE_TORCHAO
+    exec(HIDE_STALE_TORCHAO)
     plain_peft_reload(*sys.argv[1:4])

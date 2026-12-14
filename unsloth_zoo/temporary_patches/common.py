@@ -123,8 +123,60 @@ def combo_kernels_supported():
 pass
 
 
+_COMBO_DYNAMIC_REDUCTION = "Dynamic shape on reduction dimension is not supported"
+def _has_dynamic_reduction(nodes):
+    """True if a member reduces over a symbolic size (or its sizes can't be read)."""
+    for node in nodes:
+        try:
+            if not node.is_reduction(): continue
+            if getattr(node.group[1][-1], "free_symbols", None): return True
+        except Exception:
+            return True
+    return False
+pass
+
+
+def _wrap_speedup_by_combo_kernel(original):
+    """Skip a combo-kernel group instead of failing the compile: under determinism (the benchmark is banned), and on
+    torch 2.10 - 2.13 when a member is a persistent reduction over a dynamic size (combo codegen raises). With the
+    benchmark off (ROCm) that raise would hit final codegen instead, so such groups are refused up front."""
+    import torch._inductor.config as inductor_config
+    from torch._inductor.virtualized import V
+    dynamic_reduction_raises = (2, 10) <= _torch_major_minor() < (2, 14)
+
+    @functools.wraps(original)
+    def speedup_by_combo_kernel(self, *args, **kwargs):
+        benchmark = getattr(inductor_config, "benchmark_combo_kernel", False)
+        if getattr(inductor_config, "deterministic", False) and benchmark:
+            return False
+        if dynamic_reduction_raises and not benchmark:
+            nodes = args[0] if args else kwargs.get("nodes", ())
+            if _has_dynamic_reduction(nodes):
+                return False
+        try:
+            graph = V.graph
+            saved = (graph.removed_buffers, graph.inplaced_to_remove)
+        except Exception:
+            graph = None
+        try:
+            return original(self, *args, **kwargs)
+        except RuntimeError as error:
+            if _COMBO_DYNAMIC_REDUCTION not in str(error):
+                raise
+            # < 2.14 benchmark_combo_kernel swaps in copies of these and restores them only on success.
+            if graph is not None:
+                graph.removed_buffers, graph.inplaced_to_remove = saved
+            if UNSLOTH_ENABLE_LOGGING:
+                logger.info(f"Unsloth: Inductor combo kernel skipped (dynamic persistent reduction): {error}")
+            return False
+    speedup_by_combo_kernel._unsloth_deterministic_skip = True
+    speedup_by_combo_kernel._unsloth_dynamic_reduction_skip = True
+    return speedup_by_combo_kernel
+pass
+
+
 def patch_combo_kernel_benchmark_for_deterministic():
-    """Deterministic mode bans the combo-kernel benchmark our options request, so skip grouping. Checked per group: determinism is often enabled after import."""
+    """Checked per group: determinism is often enabled after import."""
     try:
         from torch._inductor.scheduler import Scheduler
     except Exception:
@@ -132,17 +184,9 @@ def patch_combo_kernel_benchmark_for_deterministic():
     original = getattr(Scheduler, "speedup_by_combo_kernel", None)
     if original is None:
         return False
-    if getattr(original, "_unsloth_deterministic_skip", False):
+    if getattr(original, "_unsloth_dynamic_reduction_skip", False):
         return True
-    import torch._inductor.config as inductor_config
-
-    @functools.wraps(original)
-    def speedup_by_combo_kernel(self, *args, **kwargs):
-        if getattr(inductor_config, "deterministic", False) and getattr(inductor_config, "benchmark_combo_kernel", False):
-            return False
-        return original(self, *args, **kwargs)
-    speedup_by_combo_kernel._unsloth_deterministic_skip = True
-    Scheduler.speedup_by_combo_kernel = speedup_by_combo_kernel
+    Scheduler.speedup_by_combo_kernel = _wrap_speedup_by_combo_kernel(original)
     return True
 pass
 
@@ -363,7 +407,8 @@ def get_torch_compile_options(
         # No cuda.* knobs: CUTLASS only (never selected), and deprecated cutlass.* aliases that warn on 2.16.
         # cuda.use_fast_math is left off: it causes incompatible gradient sizes on 2.6 and TypeError: bad operand type for unary -: 'SymbolicCallArg'.
         "combo_kernels"                       : combo_kernels,
-        "benchmark_combo_kernel"              : True,
+        # ROCm: benchmarking each combo group slows the cold compile with no steady-step gain; groups are then always combined.
+        "benchmark_combo_kernel"              : getattr(torch.version, "hip", None) is None,
         "combo_kernel_foreach_dynamic_shapes" : True,
     }
     # Options outrank the global config, so carry the 2.10-2.14 correctness workaround here too.

@@ -162,7 +162,9 @@ def test_chunked_ce_casts_an_fp32_head_once_under_autocast(amp):
     class HeadCasts(TorchDispatchMode):
         count = 0
         def __torch_dispatch__(self, func, types, args = (), kwargs = None):
-            if func is torch.ops.aten._to_copy.default and tuple(args[0].shape) in ((97, 16), (16, 97)):
+            # Low-precision casts only: CPUs without native bf16 upcast head blocks to fp32 for the hidden gradient.
+            if func is torch.ops.aten._to_copy.default and tuple(args[0].shape) in ((97, 16), (16, 97)) \
+                    and (kwargs or {}).get("dtype") in (torch.bfloat16, torch.float16):
                 HeadCasts.count += 1
             return func(*args, **(kwargs or {}))
 
@@ -333,6 +335,35 @@ def test_cpu_training_arguments_turn_off_packing_and_gpu_optimizers(dtype_policy
     trainer.normalize_cpu_training_arguments(args)
     assert args.use_cpu and not args.fp16 and args.optim == "adamw_torch_fused" and not args.dataloader_pin_memory
     assert (args.packing, args.eval_packing, args.padding_free) == (packing_supported,) * 3
+
+
+@pytest.mark.parametrize("set_after_config", [False, True])
+def test_activation_offloading_request_still_trains_on_cpu(monkeypatch, tmp_path, set_after_config):
+    from datasets import Dataset
+    from transformers import AutoModelForCausalLM, AutoTokenizer, Trainer
+    from trl import SFTConfig, SFTTrainer
+    from unsloth_zoo.cpu.trainer import _patch_cpu_fp16_accelerator, _patch_post_init
+    from _tiny_qwen3 import tiny_snapshot
+    if torch.cuda.is_available():
+        pytest.skip(reason = "the offloader only fails without an accelerator")
+    path = tiny_snapshot()
+    model = AutoModelForCausalLM.from_pretrained(path, dtype = torch.float32)
+    tokenizer = AutoTokenizer.from_pretrained(path)
+    monkeypatch.setattr(SFTConfig, "__post_init__", SFTConfig.__post_init__)
+    monkeypatch.setattr(Trainer, "create_accelerator_and_postprocess", Trainer.create_accelerator_and_postprocess)
+    _patch_post_init(SFTConfig)
+    _patch_cpu_fp16_accelerator(Trainer)
+    args = SFTConfig(output_dir = str(tmp_path), activation_offloading = not set_after_config,
+                     per_device_train_batch_size = 2, max_steps = 1, report_to = "none", save_strategy = "no",
+                     optim = "sgd", learning_rate = 0.1)
+    assert args.activation_offloading is False and args.use_cpu
+    if set_after_config:
+        args.activation_offloading = True
+    dataset = Dataset.from_dict({"text": [f"hello world number {i}" for i in range(4)]})
+    trainer = SFTTrainer(model = model, args = args, train_dataset = dataset, processing_class = tokenizer)
+    assert trainer.args.activation_offloading is False
+    trainer.train()
+    assert trainer.state.global_step == 1
 
 
 @pytest.mark.parametrize("torch_version, expected", [("2.13.0+cpu", "adamw_torch_fused"), ("2.3.1", "adamw_torch")])
