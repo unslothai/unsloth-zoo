@@ -108,7 +108,11 @@ def check(family):
     logits(2 * budget)
     assert stat("indexer_chunked") > before_chunk, gates.SPARSE_ATTN_STATS
     assert stat("skip_full") == before_skip
-    compressed = family != "minimax_m3_vl" and hasattr(modeling, "select_indexer_tokens")
+    # transformers 5.26+ DSA (count masks): only the indexer is patched, no flex attention.
+    if family == "minimax_m3_vl":
+        compressed = not hasattr(indexer_cls, "build_block_mask")  # MiniMax M3 5.26+: likewise indexer only
+    else:
+        compressed = hasattr(modeling, "select_indexer_tokens")
     if cuda and not compressed:
         # UNSLOTH_SPARSE_ATTN_SKIP_FULL=0 keeps flex.
         os.environ["UNSLOTH_SPARSE_ATTN_SKIP_FULL"] = "0"
