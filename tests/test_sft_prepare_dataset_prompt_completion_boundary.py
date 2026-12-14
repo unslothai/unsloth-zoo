@@ -265,7 +265,6 @@ def test_gpt_oss_tool_history_stays_masked(gpt_oss_tokenizer, monkeypatch, name,
     tok, example = gpt_oss_tokenizer, GPT_OSS_ROWS[name]
     ids, trained = _gpt_oss_trained(tok, example, monkeypatch, streaming, columns)
     _assert_only_the_final_answer_is_trained(tok, ids, trained)
-    # Every token up to the end of the last tool response, each tool call included, is masked.
     last_result = example["prompt"][-1]["content"]
     tool_end = next(k for k in range(len(ids) + 1) if f'"{last_result}"<|end|>' in tok.decode(ids[:k]))
     history = tok.decode(ids[:tool_end])
@@ -290,8 +289,7 @@ def test_gpt_oss_tool_history_stays_masked_with_keep_end(gpt_oss_tokenizer, monk
 
 
 def test_plain_string_rows_keep_the_first_divergence(tokenizer, monkeypatch, tmp_path):
-    # No chat template, nothing to realign: a re-tokenized prompt tail found again in the answer must not move
-    # the boundary past genuine completion ids.
+    # No template to realign: a prompt tail re-found inside the answer must not mask answer ids.
     assert _prompt_completion_boundary([1, 2, 3, 4, 5, 6], [1, 2, 9, 3, 4, 5, 6, 10], realign = False) == 2
     assert _prompt_completion_boundary([1, 2, 3, 4, 5, 6], [1, 2, 9, 3, 4, 5, 6, 10]) == 7
     log = tmp_path / "realign.txt"  # map() may run in worker processes
