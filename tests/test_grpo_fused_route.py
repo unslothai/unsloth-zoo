@@ -193,6 +193,25 @@ def test_entropy_bonus_folds_into_the_loss(monkeypatch, packed, loss_type):
              entropy_coef = 0.05)
 
 
+
+@pytest.mark.parametrize("packed", [False, True], ids = ["padded", "packed"])
+def test_entropy_bonus_keeps_entropy_metric(monkeypatch, packed):
+    # Frozen head + entropy bonus is the default fused route: the entropies its op already computes feed TRL's
+    # `entropy` metric, matching the log-prob route's value.
+    made = []
+    make = _trainer
+    monkeypatch.setitem(globals(), "_trainer", lambda *a, **k: made.append(make(*a, **k)) or made[-1])
+    kw = dict(packed = packed, beta = 0.04, old = OLD, ref = REF, adv = ADV, entropy_coef = 0.05, without_entropy = False)
+    _, _, n_fused = _run(True, monkeypatch, **kw)
+    _, _, n_base = _run(False, monkeypatch, **kw)
+    assert n_fused == 1 and n_base == 0
+    got, want = (getattr(t, "_unsloth_grpo_entropy_mean", None) for t in made[-2:])
+    assert want is not None
+    assert got is not None, "the fused route scored entropies but left no entropy metric"
+    assert not got.requires_grad
+    torch.testing.assert_close(got.double().cpu(), want.double().cpu(), rtol = 1e-5, atol = 1e-6)
+
+
 def _prefix_grouper_funcs(monkeypatch):
     """unsloth's PrefixGrouper layout builder, loaded from its own file (importing unsloth needs a GPU stack)."""
     import importlib.util
