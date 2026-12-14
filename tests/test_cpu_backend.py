@@ -995,12 +995,15 @@ def test_save_pretrained_merged_push_uploads_only_this_export(monkeypatch, tmp_p
         (folder / "adapter_model.safetensors").write_text("new")
         (folder / "adapter_config.json").write_text("{}")
     model = SimpleNamespace(save_pretrained = save)
-    tokenizer = SimpleNamespace(save_pretrained = lambda path, **kw: (folder / "tokenizer.json").write_text("{}"))
+    (folder / "tokenizer.model").write_text("vocab")  # left untouched by a slow tokenizer reloaded from here
+    tokenizer = SimpleNamespace(save_pretrained = lambda path, **kw: (
+        (folder / "tokenizer.json").write_text("{}"), (str(folder / "tokenizer.json"), str(folder / "tokenizer.model")))[1])
     loader.save_pretrained_merged(model, str(folder), tokenizer, save_method = "lora", push_to_hub = True)
     (kw,) = uploads
     sent = sorted(f for f in os.listdir(folder) if any(fnmatch.fnmatch(f, p) for p in kw["allow_patterns"]))
-    assert sent == ["adapter_config.json", "adapter_model.safetensors", "tokenizer.json"]
+    assert sent == ["adapter_config.json", "adapter_model.safetensors", "tokenizer.json", "tokenizer.model"]
     assert "model.safetensors" not in kw["delete_patterns"] and "adapter_model.bin" in kw["delete_patterns"]
+    assert "adapter_config.json" in loader._REMOTE_STALE_WEIGHTS[False]
 
 
 @pytest.mark.parametrize("revision, create_pr, branched", [("dev", False, True), ("refs/pr/3", False, False), ("dev", True, False)])

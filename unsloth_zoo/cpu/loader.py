@@ -3033,11 +3033,16 @@ def save_pretrained_merged(self, save_directory, tokenizer = None, save_method =
         self.save_pretrained(save_directory, **{k: v for k, v in kwargs.items() if k in ("safe_serialization", "max_shard_size")})
     else:
         _save_merged(self, save_directory, save_method, **kwargs)
-    if tokenizer is not None:
-        tokenizer.save_pretrained(save_directory)
+    tokenizer_files = tokenizer.save_pretrained(save_directory) if tokenizer is not None else None
     if push_to_hub:
         after = _folder_state(save_directory)
-        written = sorted(name for name, stat in after.items() if before.get(name) != stat)
+        written = {name for name, stat in after.items() if before.get(name) != stat}
+        # A tokenizer reloaded from this folder can leave its vocab file untouched: take what the save reports too.
+        for path in tokenizer_files if isinstance(tokenizer_files, (tuple, list)) else ():
+            name = os.path.relpath(os.path.abspath(path), os.path.abspath(save_directory)).replace(os.sep, "/")
+            if name in after:
+                written.add(name)
+        written = sorted(written)
         _upload_saved_directory(save_directory, token, kwargs, written, save_method == "lora")
     return save_directory
 
@@ -3056,8 +3061,10 @@ def _folder_state(folder):
 # obsolete single file / index that transformers would load instead).
 _REMOTE_STALE_WEIGHTS = {
     True: ["adapter_model.safetensors", "adapter_model.bin"],
+    # A merged export replacing an adapter repo: a left adapter_config.json would make loaders take the old adapter.
     False: ["model.safetensors", "model-*-of-*.safetensors", "model.safetensors.index.json",
-            "pytorch_model.bin", "pytorch_model-*-of-*.bin", "pytorch_model.bin.index.json"],
+            "pytorch_model.bin", "pytorch_model-*-of-*.bin", "pytorch_model.bin.index.json",
+            "adapter_config.json", "adapter_model.safetensors", "adapter_model.bin"],
 }
 
 
