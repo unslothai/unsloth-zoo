@@ -878,20 +878,43 @@ def _stub_gguf_export(monkeypatch, tmp_path):
     monkeypatch.setattr(loader, "_save_merged", lambda *a, **k: calls.append("merge"))
     monkeypatch.setattr(llama_cpp, "install_llama_cpp", lambda **k: ("quantize", "convert"))
     monkeypatch.setattr(llama_cpp, "convert_to_gguf", lambda *a, **k: ([str(tmp_path / "m.BF16.gguf")], None))
-    monkeypatch.setattr(
-        llama_cpp, "quantize_gguf",
-        lambda src, dst, method, **k: calls.append(("quantize", method, k.get("imatrix"))),
-    )
-    return loader, SimpleNamespace(_unsloth_trust_remote_code = True), calls
+
+    def quantize(src, dst, method, imatrix = None, **k):
+        # The imatrix is a temporary copy, gone after the export: read it while llama-quantize would.
+        calls.append(("quantize", method, imatrix and (os.path.basename(imatrix), open(imatrix, "rb").read())))
+    monkeypatch.setattr(llama_cpp, "quantize_gguf", quantize)
+    model = SimpleNamespace(_unsloth_trust_remote_code = True, config = SimpleNamespace(_name_or_path = "org/Qwen3-0.6B-bnb-4bit"))
+    return loader, model, calls
 
 
 @pytest.mark.parametrize("method", ["q4_k_m", "iq2_xxs"])
 def test_gguf_imatrix_file_reaches_llama_quantize(monkeypatch, tmp_path, method):
     loader, model, calls = _stub_gguf_export(monkeypatch, tmp_path)
-    imatrix = tmp_path / "imatrix.dat"
+    imatrix = tmp_path / "imatrix.gguf_file"
     imatrix.write_bytes(b"x")
     loader.save_pretrained_gguf(model, str(tmp_path / "out"), quantization_method = method, imatrix_file = str(imatrix))
-    assert ("quantize", method, str(imatrix)) in calls
+    assert ("quantize", method, ("imatrix.gguf", b"x")) in calls
+    assert imatrix.read_bytes() == b"x"
+
+
+def test_gguf_imatrix_true_fetches_the_upstream_imatrix(monkeypatch, tmp_path):
+    import huggingface_hub
+    loader, model, calls = _stub_gguf_export(monkeypatch, tmp_path)
+    upstream = tmp_path / "hub" / "imatrix_unsloth.dat"
+    upstream.parent.mkdir()
+    upstream.write_bytes(b"up")
+    searched = []
+
+    class Api:
+        def __init__(self, token = None): pass
+        def list_repo_files(self, repo):
+            searched.append(repo)
+            return ["imatrix_unsloth.dat"] if repo == "unsloth/Qwen3-0.6B-GGUF" else []
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda **k: str(upstream))
+    loader.save_pretrained_gguf(model, str(tmp_path / "out"), quantization_method = "iq2_xxs", imatrix_file = True)
+    assert searched == ["unsloth/Qwen3-0.6B-bnb-4bit-GGUF", "unsloth/Qwen3-0.6B-GGUF"]
+    assert ("quantize", "iq2_xxs", ("imatrix_unsloth.dat", b"up")) in calls
 
 
 def test_gguf_imatrix_file_is_checked_before_the_merge(monkeypatch, tmp_path):
@@ -899,8 +922,8 @@ def test_gguf_imatrix_file_is_checked_before_the_merge(monkeypatch, tmp_path):
     with pytest.raises(FileNotFoundError, match = "imatrix"):
         loader.save_pretrained_gguf(model, str(tmp_path / "out"), quantization_method = "q4_k_m",
                                     imatrix_file = str(tmp_path / "missing.dat"))
-    with pytest.raises(NotImplementedError, match = "imatrix_file=True"):
-        loader.save_pretrained_gguf(model, str(tmp_path / "out"), quantization_method = "q4_k_m", imatrix_file = True)
+    with pytest.raises(TypeError, match = "imatrix_file"):
+        loader.save_pretrained_gguf(model, str(tmp_path / "out"), quantization_method = "q4_k_m", imatrix_file = 3)
     assert calls == []
 
 

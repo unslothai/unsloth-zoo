@@ -6838,6 +6838,31 @@ def quant_requires_imatrix(quant_type):
     return str(quant_type).strip().lower() in IMATRIX_REQUIRED_QUANTS
 
 
+# A repackaging suffix names no other model and the imatrix is published against the base, so peel them repeatedly.
+_REPACKAGED_MODEL_SUFFIX = re.compile(
+    r"-(?:\d+-?bit|int\d+|bf16|fp16|f16|fp8|mxfp4|float16|float32|mlx|awq|gptq|hqq|bnb|unsloth)$", re.IGNORECASE,
+)
+
+
+def imatrix_repo_candidates(model_names):
+    """unsloth/<base>-GGUF repo ids that may ship an upstream imatrix; local directories are skipped."""
+    repos = []
+    for raw in model_names:
+        name = str(raw or "").strip()
+        if not name or os.path.isdir(name):
+            continue
+        stems = [name.split("/")[-1]]
+        while not name.endswith("-GGUF"):
+            stripped = _REPACKAGED_MODEL_SUFFIX.sub("", stems[-1])
+            if stripped == stems[-1] or not stripped:
+                break
+            stems.append(stripped)
+        for repo in ([name] if name.endswith("-GGUF") else [f"unsloth/{s}-GGUF" for s in stems]):
+            if repo not in repos:
+                repos.append(repo)
+    return repos
+
+
 def _materialize_imatrix(path, dest_dir):
     """Copy into dest_dir (never mutate the HF cache), renaming *.gguf_file -> *.gguf."""
     os.makedirs(dest_dir, exist_ok = True)
