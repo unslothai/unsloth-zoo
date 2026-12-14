@@ -119,6 +119,7 @@ TEMPORARY_PATCHES_SUBMODULES = [
     "unsloth_zoo.temporary_patches.t5",
     "unsloth_zoo.temporary_patches.utils",
     "unsloth_zoo.temporary_patches.vl_video_rope_index",
+    "unsloth_zoo.temporary_patches.ascend_pto_rope",
     "unsloth_zoo.temporary_patches.glm5_next_sparse_flex",
 ]
 
