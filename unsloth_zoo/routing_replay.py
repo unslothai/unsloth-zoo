@@ -729,12 +729,13 @@ def _pad_before_last_real(full, pad):
     return bool(real) and any(t == pad for t in full[: real[-1]])
 
 
-def _lookup_routes(key, exact = False, edge_pads_only = False):
+def _lookup_routes(key, exact = False, edge_pads_only = False, barrier = None):
     """(expert id rows, fp32 weight rows or None) for `key`; (None, None) when unrecorded.
-    edge_pads_only: the pad-stripped match may only have dropped trailing pad ids of the capture."""
+    edge_pads_only: the pad-stripped match may only have dropped trailing pad ids of the capture.
+    barrier: a longer exact key whose missing capture also stops older rollouts."""
     for rollout in reversed(_STATE.generations.values()):
         found = found_weights = None
-        missing = False
+        missing = barrier is not None and any(barrier in getattr(store, "missing", ()) for store, _, _ in rollout)
         for store, unpadded, pad in reversed(rollout):
             weights = None
             if exact or pad is None:
@@ -1058,7 +1059,7 @@ def _build_replay(input_ids, position_ids, attention_mask = None, use_r2 = False
             if real and (real[0], real[-1] + 1) != (0, len(tokens)):
                 trimmed = tuple(tokens[real[0] : real[-1] + 1])
                 trimmed_cols = cols[real[0] : real[-1] + 1]
-                routed, weights = _r3_routes(_lookup_routes(trimmed, exact = True))
+                routed, weights = _r3_routes(_lookup_routes(trimmed, exact = True, barrier = tuple(tokens)))
                 if routed is None:
                     tried.append((trimmed, True, False, trimmed_cols))
                 if routed is None and use_r2:

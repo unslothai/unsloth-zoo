@@ -871,6 +871,17 @@ def test_unmasked_edge_padding_around_an_interior_pad_id_still_replays(replay, l
     assert (out[: left] == -1).all() and (out[left + 5 :] == -1).all()
 
 
+def test_a_missing_padded_capture_blocks_an_older_rollout_of_the_trimmed_row(replay):
+    rr._STATE.pad_token_id = PAD
+    routed = np.arange(3 * NUM_LAYERS * TOP_K).reshape(3, NUM_LAYERS, TOP_K) % NUM_EXPERTS
+    rr.record_routed_experts([_request([3, PAD], [4], routed)])
+    rr._STATE.forwarded_since_record = True
+    missing = SimpleNamespace(prompt_token_ids = [3, PAD], outputs = [SimpleNamespace(token_ids = [4, PAD], routed_experts = None)])
+    rr.record_routed_experts([missing])
+    # The current policy's [3, EOS, 4, EOS] is unavailable: the older [3, EOS, 4] must not stand in for it.
+    assert rr._build_replay(torch.tensor([[3, PAD, 4, PAD]]), None) is None
+
+
 @pytest.mark.parametrize("reentrant", [True, False])
 def test_replay_ids_stay_int16_until_a_layer_reads_them(replay, reentrant):
     sequences = [([5, 6, 7], [30, 31, 32, 33])]
