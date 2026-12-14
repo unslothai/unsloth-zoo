@@ -379,9 +379,13 @@ def test_empty_checkpoint_prefix_is_kept():
 
 def test_recasting_a_built_head_keeps_fp32_rope_and_router_bias():
     from unsloth_zoo.speculative.mtp import cast_mtp_head
+    from unsloth_zoo.speculative.nextn import _keep_in_fp32_names
     head = _randomise(build_mtp_head(_glm_config(), dtype = torch.float32))
-    names = [n for n, _ in head.named_buffers() if "inv_freq" in n or "e_score_correction_bias" in n]
-    assert any("e_score_correction_bias" in n for n in names) and any("inv_freq" in n for n in names)
+    assert any("e_score_correction_bias" in n for n, _ in head.named_buffers())
+    # transformers < 5 does not mark the router bias fp32 for glm4_moe; the cast must then match build_mtp_head.
+    bias_fp32 = "e_score_correction_bias" in _keep_in_fp32_names(head.family)
+    names = [n for n, _ in head.named_buffers() if "inv_freq" in n or (bias_fp32 and "e_score_correction_bias" in n)]
+    assert any("inv_freq" in n for n in names)
     with torch.no_grad():
         for name, buffer in head.named_buffers():
             if "e_score_correction_bias" in name:
