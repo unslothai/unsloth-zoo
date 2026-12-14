@@ -117,6 +117,17 @@ def test_deepseek_chunk_without_wrapper_markers_follows_the_template(monkeypatch
     assert _trained(DEEPSEEK, text, user, assistant, eos = eos) == expected
 
 
+@pytest.mark.parametrize("last_response_only", [False, True])
+def test_explicit_response_marker_keeps_reasoning_after_a_tool_result_masked(last_response_only):
+    user, assistant, eos = DEEPSEEK[:3]
+    text = (f"{user}Q{assistant}</think>CALL{eos}<｜tool▁output▁begin｜>R<｜tool▁output▁end｜>"
+        f"<think>why</think>ANSWER{eos}{user}Q2")
+    expected = f"ANSWER{eos}" if last_response_only else f"CALL{eos}ANSWER{eos}"
+    assert _trained(
+        DEEPSEEK + ("</think>",), text, user, "</think>", eos = eos, last_response_only = last_response_only,
+    ) == expected
+
+
 TOOLS = [{"type": "function", "function": {
     "name": "multiply", "description": "Multiply.",
     "parameters": {"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}},

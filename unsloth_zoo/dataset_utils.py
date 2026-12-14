@@ -1285,6 +1285,8 @@ def train_on_responses_only(
                 for c in [i for i, t in enumerate(input_ids) if t == resume_id]:
                     j = c + 1
                     while j < n and input_ids[j] not in resume_stop_ids: j += 1
+                    # A response marker inside the answer owns it (response_part="</think>" masks the reasoning).
+                    if j < n and input_ids[j] == A_first and input_ids[j : j + len_A_must] == A_must: continue
                     if j < n and input_ids[j] == eos_token_id: j += 1
                     if j > c + 1: spans.append((c + 1, j))
                 spans.sort()
