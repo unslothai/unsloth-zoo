@@ -93,8 +93,10 @@ def test_sparse_patches_install_and_decode_with_the_cache(family):
     _patch_all()
     module_name, attn_name, indexer_name = ATTENTION[family]
     modeling = importlib.import_module(f"transformers.models.{module_name}.modeling_{module_name}")
-    # transformers 5.26+ MiniMax M3 (count mask): only the indexer is patched, the attention stays upstream.
-    compressed = family == "minimax_m3_vl" and not hasattr(getattr(modeling, indexer_name), "build_block_mask")
+    # transformers 5.26+ DSA and MiniMax M3 (count masks): only the indexer is patched, the attention stays upstream.
+    compressed = (family in ("deepseek_v32", "glm_moe_dsa") and hasattr(modeling, "select_indexer_tokens")) or (
+        family == "minimax_m3_vl" and not hasattr(getattr(modeling, indexer_name), "build_block_mask")
+    )
     for name in (indexer_name,) if compressed else (attn_name, indexer_name):
         assert getattr(getattr(modeling, name).forward, "_unsloth_sparse_flex", False), f"{name} left unpatched"
 
@@ -112,7 +114,8 @@ def test_sparse_patches_install_and_decode_with_the_cache(family):
         # Shared-indexer layers: upstream cached decode differs from uncached, so compare cached vs cached.
         attn, indexer = getattr(modeling, attn_name), getattr(modeling, indexer_name)
         saved = attn.forward, indexer.forward
-        attn.forward, indexer.forward = attn._unsloth_upstream_forward, indexer._unsloth_original_forward
+        attn.forward = getattr(attn, "_unsloth_upstream_forward", attn.forward)
+        indexer.forward = indexer._unsloth_original_forward
         try:
             expected = _cached_decode(model, ids, prefill = 6)
         finally:

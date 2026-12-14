@@ -75,6 +75,18 @@ def _env(monkeypatch):
     getattr(sparse_gates, "_BACKWARD_OK", set()).clear()
 
 
+def _dsa_compressed(family = "deepseek_v32"):
+    """transformers 5.26+ DSA layout (cumulative valid-token count masks, compacted indexer keys): only the indexer is
+    patched there, the attention stays upstream (no flex)."""
+    m = importlib.import_module(f"transformers.models.{family}.modeling_{family}")
+    return hasattr(m, "select_indexer_tokens")
+
+
+def _needs_dsa_flex(family):
+    if family in ("deepseek_v32", "glm_moe_dsa") and _dsa_compressed(family):
+        pytest.skip("transformers 5.26+ DSA layout: only the indexer is patched, no flex attention")
+
+
 def _patched():
     from unsloth_zoo.temporary_patches import sparse_attention_flex as s
     s.patch_minimax_m3_sparse_flex()
@@ -155,18 +167,31 @@ def test_pack_ascending_orders_active_ids():
 
 
 @needs_models
-def test_patches_install_and_are_idempotent():
+@pytest.mark.parametrize("family", ["deepseek_v32", "glm_moe_dsa", "minimax_m3_vl"])
+def test_patches_install_and_are_idempotent(family):
     s = _patched()
     s.patch_minimax_m3_sparse_flex()
     s.patch_dsa_sparse_flex()
-    from transformers.models.deepseek_v32 import modeling_deepseek_v32 as a
-    from transformers.models.glm_moe_dsa import modeling_glm_moe_dsa as b
-    from transformers.models.minimax_m3_vl import modeling_minimax_m3_vl as c
-    for cls in (a.DeepseekV32Attention, a.DeepseekV32Indexer, b.GlmMoeDsaAttention, b.GlmMoeDsaIndexer,
-                c.MiniMaxM3VLAttention, c.MiniMaxM3VLIndexer):
-        assert getattr(cls.forward, "_unsloth_sparse_flex", False), cls.__name__
-    assert callable(a.unsloth_deepseek_v32_sparse_attention_forward)
-    assert callable(c.unsloth_minimax_m3_sparse_attention_forward)
+    m = importlib.import_module(f"transformers.models.{family}.modeling_{family}")
+    attn, indexer = {
+        "deepseek_v32": ("DeepseekV32Attention", "DeepseekV32Indexer"),
+        "glm_moe_dsa": ("GlmMoeDsaAttention", "GlmMoeDsaIndexer"),
+        "minimax_m3_vl": ("MiniMaxM3VLAttention", "MiniMaxM3VLIndexer"),
+    }[family]
+    attn, indexer = getattr(m, attn), getattr(m, indexer)
+    assert getattr(indexer.forward, "_unsloth_sparse_flex", False), indexer.__name__
+    if _minimax_compressed() if family == "minimax_m3_vl" else _dsa_compressed(family):
+        # 5.26+: the indexer is patched (chunked scoring above the budget), the attention stays upstream.
+        assert not getattr(attn.forward, "_unsloth_sparse_flex", False), attn.__name__
+        name = "unsloth_minimax_m3_compressed_indexer_forward" if family == "minimax_m3_vl" else "unsloth_dsa_compressed_indexer_forward"
+        assert callable(getattr(m, name))
+        assert s._skip._is_transformers_function(indexer._unsloth_original_forward, family)
+        return
+    assert getattr(attn.forward, "_unsloth_sparse_flex", False), attn.__name__
+    name = {"deepseek_v32": "unsloth_deepseek_v32_sparse_attention_forward",
+            "glm_moe_dsa": "unsloth_glm_moe_dsa_sparse_attention_forward",
+            "minimax_m3_vl": "unsloth_minimax_m3_sparse_attention_forward"}[family]
+    assert callable(getattr(m, name))
 
 
 @needs_models
@@ -196,6 +221,8 @@ def test_minimax_chunked_indexer_selects_like_upstream(monkeypatch, seq):
 @needs_models
 @pytest.mark.parametrize("family", ["deepseek_v32", "glm_moe_dsa"])
 def test_dsa_chunked_indexer_selects_like_upstream(monkeypatch, family):
+    if _dsa_compressed(family):
+        pytest.skip("pre-5.26 dense mask layout; 5.26+ is test_dsa_compressed_chunked_indexer_matches_upstream")
     _patched()
     torch.manual_seed(0)
     seq = 300
@@ -213,6 +240,97 @@ def test_dsa_chunked_indexer_selects_like_upstream(monkeypatch, family):
     keep_ref = torch.zeros(2, seq, seq, dtype = torch.bool).scatter(-1, ref.long(), True) & mask
     keep_got = torch.zeros(2, seq, seq, dtype = torch.bool).scatter(-1, got.long(), True) & mask
     assert torch.equal(keep_ref, keep_got)
+
+
+def _compression_mask(config, h, attention_mask = None, cu_seq_lens_q = None):
+    from transformers.masking_utils import create_compression_mask
+    if cu_seq_lens_q is None:
+        return create_compression_mask(config, h, attention_mask)
+    return create_compression_mask(config, h, None, group_size = 1, cu_seq_lens_q = cu_seq_lens_q)
+
+
+@needs_models
+@pytest.mark.parametrize("family", ["deepseek_v32", "glm_moe_dsa"])
+@pytest.mark.parametrize("layout", ["left_pad", "right_pad", "packed"])
+def test_dsa_compressed_chunked_indexer_matches_upstream(monkeypatch, family, layout):
+    """transformers 5.26+ indexer (count masks, compacted keys): the query-chunked path engages above the budget and
+    selects the same physical KV indices as the stock indexer, also for packed sequences."""
+    if not _dsa_compressed(family):
+        pytest.skip("transformers before 5.26: pre-compression DSA layout")
+    import inspect
+    from transformers.masking_utils import create_compression_mask
+    if layout == "packed" and "cu_seq_lens_q" not in inspect.signature(create_compression_mask).parameters:
+        pytest.skip("create_compression_mask without packed (cu_seq_lens_q) support")
+    _patched()
+    torch.manual_seed(0)
+    seq = 300
+    config = _dsa_config(family)
+    m, indexer = _indexer_module(family, config)
+    (cos, sin), _ = _rope(config, family, seq)
+    batch = 1 if layout == "packed" else 2
+    h = torch.randn(batch, seq, config.hidden_size)
+    q_resid = torch.randn(batch, seq, config.q_lora_rank)
+    if layout == "packed":
+        mask = _compression_mask(config, h, cu_seq_lens_q = torch.tensor([0, 150, 190, 300], dtype = torch.int32))
+    else:
+        am = torch.ones(batch, seq, dtype = torch.long)
+        am[1, :40] = 0 if layout == "left_pad" else 1
+        am[1, seq - 40:] = 1 if layout == "left_pad" else 0
+        mask = _compression_mask(config, h, am)
+    ref = indexer._unsloth_original_forward(h, q_resid, (cos, sin), mask)
+    monkeypatch.setenv("UNSLOTH_SPARSE_INDEXER_Q_CHUNK", "64")
+    before = _stat("indexer_chunked", family)
+    got = indexer(h, q_resid, (cos, sin), mask)
+    assert _stat("indexer_chunked", family) == before + 1, sparse_gates.SPARSE_ATTN_STATS
+    assert got.dtype == ref.dtype == torch.int32 and got.shape == ref.shape == (batch, seq, config.index_topk)
+    assert torch.equal(got.sort(dim = -1).values, ref.sort(dim = -1).values)
+    # One chunk (the default for this size) gives the same indices.
+    monkeypatch.delenv("UNSLOTH_SPARSE_INDEXER_Q_CHUNK")
+    assert torch.equal(indexer(h, q_resid, (cos, sin), mask).sort(dim = -1).values, got.sort(dim = -1).values)
+
+
+@needs_models
+@pytest.mark.parametrize("family", ["deepseek_v32", "glm_moe_dsa"])
+def test_dsa_compressed_cached_decode_matches_upstream(monkeypatch, family):
+    """transformers 5.26+: left-padded prefill above the budget (chunked indexer, compacted key cache) and cached
+    decode give the stock model's logits on every valid position (fp32, eager)."""
+    if not _dsa_compressed(family):
+        pytest.skip("transformers before 5.26: pre-compression DSA layout")
+    _patched()
+    m = importlib.import_module(f"transformers.models.{family}.modeling_{family}")
+    indexer_cls = getattr(m, {"deepseek_v32": "DeepseekV32Indexer", "glm_moe_dsa": "GlmMoeDsaIndexer"}[family])
+    model_cls = getattr(m, {"deepseek_v32": "DeepseekV32ForCausalLM", "glm_moe_dsa": "GlmMoeDsaForCausalLM"}[family])
+    config = _dsa_config(family)
+    config._attn_implementation = "eager"
+    torch.manual_seed(0)
+    model = model_cls(config).float().eval()
+    prefill, steps = 150, 3
+    ids = torch.randint(0, config.vocab_size, (2, prefill + steps), generator = torch.Generator().manual_seed(1))
+    am = torch.ones(2, prefill + steps, dtype = torch.long)
+    am[1, :30] = 0
+
+    def run():
+        with torch.no_grad():
+            out = model(input_ids = ids[:, :prefill], attention_mask = am[:, :prefill], use_cache = True)
+            cache, logits = out.past_key_values, [out.logits[am[:, :prefill].bool()]]
+            for t in range(prefill, prefill + steps):
+                out = model(input_ids = ids[:, t : t + 1], attention_mask = am[:, : t + 1], past_key_values = cache, use_cache = True)
+                cache = out.past_key_values
+                logits.append(out.logits[:, -1])
+        return torch.cat(logits)
+
+    monkeypatch.setenv("UNSLOTH_SPARSE_INDEXER_Q_CHUNK", "32")
+    before = _stat("indexer_chunked", family)
+    got = run()
+    assert _stat("indexer_chunked", family) > before, sparse_gates.SPARSE_ATTN_STATS
+    patched = indexer_cls.forward
+    indexer_cls.forward = indexer_cls._unsloth_original_forward
+    try:
+        ref = run()
+    finally:
+        indexer_cls.forward = patched
+    assert torch.isfinite(ref).all()
+    torch.testing.assert_close(got, ref, rtol = 1e-5, atol = 1e-5)
 
 
 @needs_models
@@ -365,6 +483,7 @@ def _step(model, ids, labels):
 @pytest.mark.parametrize("family", ["minimax_m3_vl", "deepseek_v32", "glm_moe_dsa"])
 def test_tiny_model_flex_on_vs_off(monkeypatch, family):
     """bf16 flex and bf16 dense, each against an fp32 dense run: flex must be no further off."""
+    _needs_dsa_flex(family)
     _patched()
     monkeypatch.setenv("UNSLOTH_SPARSE_ATTN_DSA_MIN_KEYS", "65")
     _needs_minimax_flex(family)
@@ -395,6 +514,8 @@ def test_tiny_model_flex_on_vs_off(monkeypatch, family):
 
 @needs_models
 def test_dsa_cache_layout_matches_installed_source():
+    if _dsa_compressed():
+        pytest.skip("transformers 5.26+ DSA layout: the attention stays upstream")
     s = _patched()
     import inspect
     from transformers.models.deepseek_v32 import modeling_deepseek_v32 as a
@@ -422,6 +543,7 @@ def test_dsa_flex_engages_above_the_budget(monkeypatch):
 def test_tiny_model_cached_decode_after_flex_prefill(monkeypatch, family):
     """Prefill above the budget (flex) then cached decode gives the same logits as flex off; MiniMax uses one layer
     because a second indexer reselects blocks from bf16 hidden states, and near-tie scores flip between backends."""
+    _needs_dsa_flex(family)
     _patched()
     monkeypatch.setenv("UNSLOTH_SPARSE_ATTN_DSA_MIN_KEYS", "65")
     _needs_minimax_flex(family)
@@ -551,6 +673,7 @@ def test_packed_sequences(monkeypatch, family):
     """Padding-free packing (position_ids reset per document, no attention_mask): DSA keeps documents apart, so packed
     flex must match each document alone; MiniMax's indexer anchors blocks to absolute slots and mixes documents
     upstream, so flex must match upstream's packed result."""
+    _needs_dsa_flex(family)
     _patched()
     monkeypatch.setenv("UNSLOTH_SPARSE_ATTN_DSA_MIN_KEYS", "65")
     _needs_minimax_flex(family)
@@ -590,8 +713,12 @@ def test_indexer_forward_without_class_attributes(monkeypatch, family):
         if family == "minimax_m3_vl":
             out = indexer(x, (cos, sin), torch.arange(S + 1)[None])[0] if _minimax_compressed() else indexer(x, (cos, sin), None, pos)
         else:
-            mask = torch.zeros(1, S, S).masked_fill(~torch.ones(S, S, dtype = torch.bool).tril(), float("-inf"))
-            out = indexer(x, torch.randn(1, S, config.q_lora_rank), (cos, sin), mask, pos)
+            if _dsa_compressed(family):
+                mask = torch.arange(S + 1)[None]  # 5.26+: cumulative valid-token counts, no padding
+                out = indexer(x, torch.randn(1, S, config.q_lora_rank), (cos, sin), mask)
+            else:
+                mask = torch.zeros(1, S, S).masked_fill(~torch.ones(S, S, dtype = torch.bool).tril(), float("-inf"))
+                out = indexer(x, torch.randn(1, S, config.q_lora_rank), (cos, sin), mask, pos)
     assert out.shape[1] == (S if family != "minimax_m3_vl" else config.index_n_heads)
 
 
@@ -601,6 +728,7 @@ def test_indexer_forward_without_class_attributes(monkeypatch, family):
 def test_flex_runs_outside_unsloth_block_compile(monkeypatch, family):
     """Unsloth compiles each decoder layer (fullgraph=False): above budget the flex call takes one graph break and
     matches eager flex; without the region flag the model path is kept, even in user fullgraph=True."""
+    _needs_dsa_flex(family)
     import sys
     import types
     import torch._dynamo
@@ -695,6 +823,7 @@ def test_flex_runs_outside_unsloth_block_compile(monkeypatch, family):
 def test_attention_inside_torch_compile_matches_eager(monkeypatch, family):
     """Attention under an enclosing fullgraph torch.compile, dynamic in the sequence length: BlockMask build plus flex
     call miscompiled (MiniMax 95% off, silently); compiled flex must match compiled upstream, eager stays close."""
+    _needs_dsa_flex(family)
     import torch._dynamo
     _patched()
     torch.manual_seed(0)
@@ -840,8 +969,8 @@ def test_broadcast_masks_match_their_expansion(monkeypatch, shape):
         ref = sb.minimax_m3_flex_attention(q, k, v, blocks, full, pos, D ** -0.5, 128)
         assert _rel(got, ref) < 1e-3, _rel(got, ref)
 
-    if shape != "query":
-        return
+    if shape != "query" or _dsa_compressed():
+        return  # 5.26+ indexers take count masks, covered by test_dsa_compressed_chunked_indexer_matches_upstream
     _patched()
     config = _dsa_config("deepseek_v32")
     m, indexer = _indexer_module("deepseek_v32", config)
