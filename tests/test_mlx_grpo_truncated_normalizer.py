@@ -48,7 +48,6 @@ def test_grpo_dapo_normalizer_skips_masked_truncated_tokens(monkeypatch):
         def __call__(self, ids):
             return ids.astype(mx.float32)[..., None] * mx.arange(24).astype(mx.float32) * 0.01
 
-    # Odd rows hit max_tokens and are truncated.
     def fake_generate_batch(model, tokenizer, requests, *, defaults=None):
         return [types.SimpleNamespace(token_ids=[5] * (r.max_tokens if row % 2 else 1 + row % 3),
                                       finish_reason="length" if row % 2 else "stop")
@@ -66,7 +65,7 @@ def test_grpo_dapo_normalizer_skips_masked_truncated_tokens(monkeypatch):
               trainer_state=types.SimpleNamespace(num_input_tokens_seen=0))
     micro = [plan.materialize(index) for index in range(2)]
     kept_tokens = sum(float(((m[1][:, 1] - m[1][:, 0]) * m[4]).sum()) for m in micro)
-    assert kept_tokens == 2 + 4 + 3 + 2  # the stopped rows, EOS included; the truncated rows train nothing
+    assert kept_tokens == 2 + 4 + 3 + 2  # stopped rows, EOS included; truncated rows train nothing
     assert micro[0][2].tolist() == [2.0, kept_tokens]
     loss_fn = make_grpo_loss_fn(GRPOObjective(loss_type="dapo", beta=0.0))
     window = sum(float(loss_fn(Model(), *m)[0]) for m in micro) / 2  # the trainer averages its micro-steps
