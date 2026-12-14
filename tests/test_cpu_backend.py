@@ -1026,6 +1026,32 @@ def test_save_pretrained_merged_push_creates_a_new_branch(monkeypatch, tmp_path,
     assert calls == ([("branch", revision)] if branched else []) + [("upload", revision)]
 
 
+def test_save_pretrained_merged_push_uses_the_created_repo_and_named_adapter_folders(monkeypatch, tmp_path):
+    import huggingface_hub
+    from types import SimpleNamespace
+    from unsloth_zoo.cpu import loader
+    monkeypatch.chdir(tmp_path)
+    calls = []
+    monkeypatch.setattr(loader, "_refuse_public_repo_for_private_push", lambda *a: None)
+
+    class Api:
+        def __init__(self, token = None): pass
+        def create_repo(self, repo_id, **kw): return SimpleNamespace(repo_id = "user/" + repo_id)
+        def create_branch(self, repo_id, **kw): calls.append(("branch", repo_id))
+        def upload_folder(self, **kw): calls.append(("upload", kw["folder_path"], kw["repo_id"], kw["delete_patterns"]))
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+
+    def save(path, **kw):
+        for sub in ("", "extra1/"):
+            os.makedirs(os.path.join(path, sub), exist_ok = True)
+            open(os.path.join(path, sub, "adapter_config.json"), "w").write("{}")
+    loader.save_pretrained_merged(SimpleNamespace(save_pretrained = save), "my-model", None, save_method = "lora",
+                                  push_to_hub = True, revision = "dev")
+    assert calls[0] == ("branch", "user/my-model")
+    assert calls[1][:3] == ("upload", "my-model", "user/my-model")
+    assert "extra1/adapter_model.safetensors" in calls[1][3] and "adapter_model.safetensors" in calls[1][3]
+
+
 def test_gguf_imatrix_quants_fail_before_the_merge(monkeypatch, tmp_path):
     from unsloth_zoo.cpu import loader
     merged = []

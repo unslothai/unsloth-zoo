@@ -3068,25 +3068,30 @@ _REMOTE_STALE_WEIGHTS = {
 }
 
 
-def _upload_saved_directory(repo_id, token, kwargs, written, is_lora):
+def _upload_saved_directory(save_directory, token, kwargs, written, is_lora):
     # Upload only the files this save wrote (a reused folder can hold an earlier full model or training files), and
     # without merging a second copy, which could run out of RAM after the streamed save succeeded.
     import glob
+    import posixpath
     from huggingface_hub import HfApi
     private = kwargs.get("private")
-    _refuse_public_repo_for_private_push(repo_id, token, private)
+    _refuse_public_repo_for_private_push(save_directory, token, private)
     api = HfApi(token = token)
-    api.create_repo(repo_id = repo_id, private = private, exist_ok = True)
+    url = api.create_repo(repo_id = save_directory, private = private, exist_ok = True)
+    repo_id = getattr(url, "repo_id", None) or save_directory  # "my-model" -> "user/my-model"
     hub = {k: kwargs[k] for k in ("revision", "create_pr", "commit_message", "commit_description") if k in kwargs}
     hub.setdefault("commit_message", "Upload model trained with Unsloth")
     revision = hub.get("revision")
     # As transformers' push_to_hub: a new branch is created first; huggingface_hub >= 1.20 refuses create_pr + revision.
     if revision is not None and not hub.get("create_pr") and not str(revision).startswith("refs/pr/"):
         api.create_branch(repo_id = repo_id, repo_type = "model", branch = revision, exist_ok = True)
+    stale = list(_REMOTE_STALE_WEIGHTS[is_lora])
+    if is_lora:  # named PEFT adapters live in <name>/ subfolders
+        for folder in {posixpath.dirname(n) for n in written if posixpath.basename(n) == "adapter_config.json"} - {""}:
+            stale += [glob.escape(folder) + "/" + pattern for pattern in _REMOTE_STALE_WEIGHTS[True]]
     api.upload_folder(
-        folder_path = repo_id, repo_id = repo_id, repo_type = "model",
-        allow_patterns = [glob.escape(name) for name in written],
-        delete_patterns = _REMOTE_STALE_WEIGHTS[is_lora], **hub,
+        folder_path = save_directory, repo_id = repo_id, repo_type = "model",
+        allow_patterns = [glob.escape(name) for name in written], delete_patterns = stale, **hub,
     )
 
 
