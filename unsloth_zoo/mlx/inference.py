@@ -9990,13 +9990,15 @@ def _queued_prefix_state(entry):
 
         return _committed_eval_state(entry)
     # The layer reads its keys and values, so a view held past their in-place update makes MLX copy the whole buffer; only indexer arrays may go unread.
-    queued.append(tuple(state for name in _UNREAD_STATE if isinstance(state := getattr(entry, name, None), mx.array)))
+    unread = [state for name in _UNREAD_STATE if isinstance(state := getattr(entry, name, None), mx.array)]
+    queued.append(tuple(qsa_history_parts(entry, unread)))
     return []
 
 
 def _verify_with_lazy_replay(model, inputs, cache, sampler, greedy_rows = ()):
     verify, queued = model.speculative_verify_logits, None
-    if any("_unsloth_pending" in vars(entry) for entry in cache):
+    # The lazy replay verifier also keeps the up-front state submission off a sparse tree's published index history.
+    if any("_unsloth_pending" in vars(entry) or "_unsloth_index_history" in vars(entry) for entry in cache):
         body = getattr(model, "_speculative_verify", None)
         bound = getattr(verify, "__self__", None) is model and getattr(body, "__self__", None) is model
         plan = (_lazy_replay_verifier(getattr(verify, "__func__", None), getattr(body, "__func__", None))
@@ -13802,8 +13804,11 @@ def _build_exact_verify_class(base, name, *cache_key):
             else:
                 output = base._qsa_attention(self, attention, x, cache, position_ids, mask)
             # The commit appends its path's index keys again, at their decode steps' positions (a sparse select's, anchor at 0).
-            positions = cache.index_position_ids[..., start:]
-            cache._unsloth_tree_index = cache.index_keys[:, start:], positions if sparse else positions[..., :1] + tree.depth
+            if sparse:   # the select's own rows: a slice of the published history would evaluate all of it
+                cache._unsloth_tree_index = vars(cache)["_unsloth_index_history"].open
+            else:
+                positions = cache.index_position_ids[..., start:]
+                cache._unsloth_tree_index = cache.index_keys[:, start:], positions[..., :1] + tree.depth
             _VERIFY_STATE.tree_layers.add((id(cache), "index"))
             return output
         cache_base = getattr(type(cache), "_unsloth_deferred_qsa_native", type(cache))
@@ -16652,6 +16657,9 @@ def tree_commit(transaction, caches, path):
     indexed = [vars(entry).pop("_unsloth_tree_index", None) for entry in caches]
     if path == list(range(len(path))):
         transaction.commit([len(path)])
+        for entry, index in zip(caches, indexed):
+            if index is not None and "_unsloth_index_history" in vars(entry):
+                _qsa_history(entry)   # settles the rows a commit without a trim kept
         return
     rows, tapes = mx.array(path, mx.int32), transaction.__dict__.pop("_unsloth_tapes", ())
     windows = [(entry, slot, record[1], record[2]) for entry in caches if getattr(entry, "_speculation", None)
@@ -16688,7 +16696,7 @@ def tree_commit(transaction, caches, path):
             entry.values[..., prefix : prefix + length, :] = mx.take(block[1], rows, axis = 2)
             entry.offset = prefix + length
         if index is not None:
-            entry.update_indexer(mx.take(index[0], rows, axis = 1), mx.take(index[1], rows, axis = -1))
+            qsa_history_append(entry, mx.take(index[0], rows, axis = 1), mx.take(index[1], rows, axis = -1))
 
 
 def _tree_rows_exact(language_model):
@@ -17149,33 +17157,155 @@ def _qsa_index_prep(indexer, qk, keys, ids, positions, gather, extra):
     return query, path
 
 
+# A sparse tree's QSA index history as parts: an earlier history `base`, the rows committed since (`tail`), and an
+# unsettled verify's rows (`open`). The cache publishes their lazy concatenation, which tree rounds never evaluate.
+_QSA_HISTORY_FOLD = 1024   # tail rows that fold into the base
+
+
+def _qsa_concat_positions(parts):
+    language = sys.modules[_QSA_LANGUAGE]
+    out = parts[0]
+    for part in parts[1:]:
+        out = language._append_indexer_positions(out, part)
+    return out
+
+
+def _qsa_history_publish(cache, history):
+    parts = [part for part in (history.base, history.tail, history.open) if part is not None]
+    keys = parts[0][0] if len(parts) == 1 else mx.concatenate([part[0] for part in parts], axis = 1)
+    positions = _qsa_concat_positions([part[1] for part in parts])
+    cache.index_keys, cache.index_position_ids = keys, positions
+    history.published = (keys, positions)
+
+
+def _qsa_history_settle(cache, history, kept):
+    # Even no kept rows join the tail: as `update_indexer` then a trim, they promote the history's positions to theirs.
+    rows, history.open = (history.open[0][:, :kept], history.open[1][..., :kept]), None
+    history.tail = rows if history.tail is None else (
+        mx.concatenate([history.tail[0], rows[0]], axis = 1), _qsa_concat_positions([history.tail[1], rows[1]]))
+    if history.tail[0].shape[1] >= _QSA_HISTORY_FOLD:
+        history.base = (mx.concatenate([history.base[0], history.tail[0]], axis = 1),
+                        _qsa_concat_positions([history.base[1], history.tail[1]]))
+        history.tail = None
+    _qsa_history_publish(cache, history)
+
+
+def _qsa_history_length(history):
+    return sum(part[0].shape[1] for part in (history.base, history.tail) if part is not None)
+
+
+def _qsa_history(cache, owed = 0):
+    """`cache`'s parts while its index arrays are the ones they published, settling an open verify kept whole; else new
+    parts from the arrays as they are."""
+    history, keys, positions = vars(cache).get("_unsloth_index_history"), cache.index_keys, cache.index_position_ids
+    if history is not None and history.published[0] is keys and history.published[1] is positions:
+        if history.open is not None:
+            _qsa_history_settle(cache, history, history.open[0].shape[1])
+        if _qsa_history_length(history) + owed == cache.offset:
+            return history
+    history = SimpleNamespace(base = (keys, positions), tail = None, open = None, published = (keys, positions))
+    vars(cache)["_unsloth_index_history"] = history
+    return history
+
+
+def _qsa_history_trimmed(cache, before):
+    """Settles an open verify by the length a trim left, or drops the parts if the trim cut into them."""
+    history = vars(cache).get("_unsloth_index_history")
+    if history is None:
+        return
+    committed, offset = _qsa_history_length(history), cache.offset
+    rows = 0 if history.open is None else history.open[0].shape[1]
+    if history.published[0] is not before[0] or history.published[1] is not before[1] or not committed <= offset <= committed + rows:
+        vars(cache).pop("_unsloth_index_history")
+    elif history.open is not None:
+        _qsa_history_settle(cache, history, offset - committed)
+    else:
+        _qsa_history_publish(cache, history)
+
+
+def qsa_history_append(cache, keys, positions):
+    """Appends committed index rows to `cache` as `update_indexer` does, without a whole-history copy where its parts hold."""
+    if "_unsloth_index_history" not in vars(cache) or (history := _qsa_history(cache, keys.shape[1])).base[0] is None:
+        return cache.update_indexer(keys, positions)
+    history.open = (keys, positions)
+    _qsa_history_settle(cache, history, keys.shape[1])
+    return history.published
+
+
+def qsa_history_parts(cache, arrays):
+    """`arrays` (a cache state) with `cache`'s published index arrays replaced by the parts they concatenate."""
+    history = vars(cache).get("_unsloth_index_history")
+    if history is None or history.published[0] is not getattr(cache, "index_keys", None):
+        return arrays
+    published = {id(array) for array in history.published}
+    parts = [array for part in (history.base, history.tail, history.open) if part is not None for array in part]
+    return [array for array in arrays if id(array) not in published] + parts
+
+
+def _qsa_history_rows(history, start):
+    keys, positions = [], []
+    for part in (history.base, history.tail):
+        if part is None:
+            continue
+        n = part[0].shape[1]
+        if start < n or not keys:   # the base's empty slice where only tail rows are left
+            keys.append(part[0][:, min(start, n):])
+            positions.append(part[1][..., min(start, n):])
+        start = max(0, start - n)
+    return (keys[0] if len(keys) == 1 else mx.concatenate(keys, axis = 1)), _qsa_concat_positions(positions)
+
+
+# Spare room in a cache's float32 copy of its pooled blocks, which a sparse tree's select extends rather than recasts.
+_QSA_BLOCKS32_SPARE = 2048
+
+
+def _qsa_blocks32(cache, prior, fresh, blocks, first):
+    held, count = vars(cache).get("_unsloth_blocks32"), blocks.shape[2]
+    if held is None or held.source is not prior or held.count != first or held.buffer.shape[2] < count:
+        held = SimpleNamespace(buffer = mx.zeros((1, 1, count + _QSA_BLOCKS32_SPARE, blocks.shape[3]), mx.float32))
+        held.buffer[:, :, :count] = blocks.astype(mx.float32)
+        vars(cache)["_unsloth_blocks32"] = held
+    elif fresh is not None:   # MLX writes in place once the last select's scores no longer hold the buffer
+        held.buffer[:, :, first:count] = fresh.astype(mx.float32)
+    held.source, held.count = blocks, count
+    return held.buffer[:, :, :count]
+
+
 def _qsa_tree_select(indexer, qk, cache, positions, tree, kernel = None):
     """Each tree row's QSA picks over the committed prefix's pooled blocks, which the cache keeps as the pinned select
     keeps them, and the blocks its own path completes from committed and path keys, which it never keeps."""
     ratio, heads, width, past, rows = indexer.compress_ratio, indexer.n_heads, indexer.head_dim, cache.offset, qk.shape[1]
     projected, qk = qk, qk.reshape(1, rows, heads + indexer.kv_heads, width)
-    keys, ids = cache.update_indexer(qk[:, :, heads:].squeeze(2), positions)
+    new = qk[:, :, heads:].squeeze(2)
     shared, blocks, kept = past // ratio, cache.index_block_keys, cache.index_block_ratio
     first = (blocks.shape[2] if isinstance(blocks, mx.array) and blocks.ndim == 4 and blocks.shape[:2] == (1, 1)
              and blocks.shape[-1] == width and blocks.shape[2] <= shared and kept == ratio else 0)
+    history, start = _qsa_history(cache), first * ratio
+    keys, ids = _qsa_history_rows(history, start)
+    keys, ids = mx.concatenate([keys, new], axis = 1), _qsa_concat_positions([ids, positions])
+    history.open = (new, positions)   # the verify's rows, until a commit or trim settles how many the cache keeps
+    _qsa_history_publish(cache, history)
+    prior, fresh = blocks, None
     if shared > first:   # complete prefix blocks no select pooled yet, as after a commit completed one
-        fresh = _qsa_pool(indexer, keys[:, first * ratio : shared * ratio].reshape(1, shared - first, ratio, width),
-                          ids[..., mx.arange(first, shared) * ratio], keys.dtype)
+        fresh = _qsa_pool(indexer, keys[:, : (shared - first) * ratio].reshape(1, shared - first, ratio, width),
+                          ids[..., mx.arange(0, shared - first) * ratio], keys.dtype)
         blocks = mx.concatenate([blocks, fresh], axis = 2) if first else fresh
     cache.index_block_keys, cache.index_block_ratio = blocks, ratio
+    blocks32 = _qsa_blocks32(cache, prior, fresh, blocks, first)
     fused = _qsa_tree_fused()
     meta = _qsa_tree_meta(tree, past, rows, ratio)
     extra = 0 if meta.gather is None else meta.gather.shape[1] // ratio
-    prepared = _qsa_index_prep(indexer, projected, keys, ids, positions, meta.gather, extra) if fused else None
+    gather = meta.gather if meta.gather is None or not start else meta.gather - start
+    prepared = _qsa_index_prep(indexer, projected, keys, ids, positions, gather, extra) if fused else None
     if prepared is None:
         query = indexer._apply_rope(indexer.q_layernorm(qk[:, :, :heads]).transpose(0, 2, 1, 3), positions).astype(mx.float32)
         if extra:
-            starts = mx.take(ids, meta.gather[:, ::ratio], axis = -1)
-            path = _qsa_pool(indexer, mx.take(keys[0], meta.gather.reshape(-1), axis = 0).reshape(rows, extra, ratio, width),
+            starts = mx.take(ids, gather[:, ::ratio], axis = -1)
+            path = _qsa_pool(indexer, mx.take(keys[0], gather.reshape(-1), axis = 0).reshape(rows, extra, ratio, width),
                              starts[0] if ids.ndim == 2 else starts[:, 0], keys.dtype).astype(mx.float32)
     else:
         query, path = prepared
-    scores, own = query @ blocks.astype(mx.float32).transpose(0, 1, 3, 2), None
+    scores, own = query @ blocks32.transpose(0, 1, 3, 2), None
     if extra:
         own = query.transpose(2, 1, 0, 3) @ path.transpose(0, 1, 3, 2)
     complete, topk = meta.complete, indexer.block_topk
@@ -18160,13 +18290,15 @@ def _note_pooled_prefix(indexer, cache, batch, blocks, ratio):
 def _qsa_trim_route(native, bindings):
     def trim(self, n):
         blocks, ratio, noted = self.index_block_keys, self.index_block_ratio, self.__dict__.pop("_unsloth_pooled_prefix", None)
+        before = (self.index_keys, self.index_position_ids)
         trimmed = native(self, n)
+        _qsa_history_trimmed(self, before)
         if blocks is not None and ratio and self.index_keys is not None and _bindings_intact(bindings):
             # A block below the kept complete-block count pools only keys the trim left in place.
             kept = getattr(self, "index_offset", self.index_keys.shape[1]) // ratio
             if noted is not None and noted[0] is blocks and kept <= noted[1].shape[2]:
                 blocks = noted[1]
-            self.index_block_keys, self.index_block_ratio = blocks if blocks.shape[2] == kept else blocks[:, :, :kept], ratio
+            self.index_block_keys, self.index_block_ratio = blocks if blocks.shape[2] <= kept else blocks[:, :, :kept], ratio
         return trimmed
 
     return trim

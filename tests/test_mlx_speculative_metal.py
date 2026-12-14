@@ -3359,6 +3359,78 @@ def test_qwen4_tree_rows_verify_and_commit_as_their_paths_chains(qwen4, monkeypa
             _qwen4_verified(lm, _clone(cache), tokens, block)
 
 
+@pytest.mark.parametrize("delta", [0, 5])
+def test_qwen4_sparse_tree_rounds_commit_index_rows_without_copying_the_history(qwen4, monkeypatch, delta):
+    from mlx.utils import tree_flatten
+    from mlx_vlm.models.cache import make_prompt_cache
+    from unsloth_zoo.mlx import inference, speculative as S
+    # Past twice the indexer's top-k blocks, so a select's scores decide which blocks a row attends.
+    (model, ids), lm, stream, prompt = qwen4, qwen4[0].language_model, qwen4[1][0] * 160, 4403
+    monkeypatch.setattr(lm, "_position_ids", None, raising = False)
+    cache = make_prompt_cache(lm)
+    lm(mx.array([stream[:prompt]]), cache = cache)
+    monkeypatch.setattr(lm, "_rope_deltas", mx.array([[delta]]))
+    if delta:
+        monkeypatch.setattr(lm, "_position_ids", mx.zeros((3, 1, 1), mx.int32))
+    language, kept, folded = importlib.import_module(inference._QSA_LANGUAGE), None, False
+    monkeypatch.setattr(inference, "_QSA_HISTORY_FOLD", 6 if delta else 1024)   # the second folds its tail into the base
+    with _tree_mode(model, monkeypatch, held = False):
+        engine = S.SpeculativeEngine(model, _rounds_only())
+        engine.add(S.EngineRow(cache = _clone(cache), pending = stream[prompt], prompt = stream[:prompt], rope_delta = delta))
+        assert inference.tree_verify_matches(engine, 6)
+        run = _clone(cache)
+        qsa = [entry for entry in run if getattr(entry, "index_keys", None) is not None]
+        (tree, _), (chain, _), at, tokens = _tree_block(QWEN4_TREES[6]), _tree_block([-1, *range(5)]), prompt, ids[1][:6]
+        submitted, submit = [], mx.async_eval
+        monkeypatch.setattr(mx, "async_eval", lambda *args: submitted.extend(tree_flatten(args)) or submit(*args))
+        # An abort, a block-completing anchor, a fork, decode steps, a partial prefix, a whole chain-shaped block.
+        for block, path in ((tree, []), (tree, [0]), (tree, [0, 4, 5]), (None, [*range(5)]), (tree, [0, 1, 2]), (chain, [*range(6)])):
+            if block is None:   # each pools the blocks it completes itself
+                for token in stream[at : at + len(path)]:
+                    lm(mx.array([[token]]), cache = run)
+                at, kept = at + len(path), None
+                continue
+            if kept is None:   # the history as the prefill or decode steps left it
+                expected = [(entry.index_keys, entry.index_position_ids) for entry in qsa]
+            fresh = _clone(run)
+            for entry in fresh:
+                if getattr(entry, "index_keys", None) is not None:
+                    entry.index_block_keys = None
+            # The index arrays the last round published, past the prefill's or decode steps' own.
+            appended = [Mock(wraps = entry.update_indexer) for entry in qsa]
+            published = [array for entry in qsa if kept for array in (entry.index_keys, entry.index_position_ids)]
+            submitted.clear()
+            with monkeypatch.context() as patch:
+                for entry, append in zip(qsa, appended):
+                    patch.setattr(entry, "update_indexer", append)
+                logits, transaction = _qwen4_verified(lm, run, tokens, block)
+                rows = inference.tree_index_rows(run)
+                # Each select reads the rows past its pooled blocks and the blocks' float32 copy it keeps, as one pooling all.
+                assert _bits(logits, _qwen4_verified(lm, fresh, tokens, block)[0]), path
+                transaction.abort() if not path else inference.tree_commit(transaction, run, path)
+            assert not any(append.called for append in appended), path
+            assert not {id(array) for array in published} & {id(array) for _, array in submitted}, path
+            taken = mx.array(path, mx.int32)
+            expected = [(mx.concatenate([keys, mx.take(rows[2 * i], taken, axis = 1)], axis = 1),
+                         language._append_indexer_positions(positions, mx.take(rows[2 * i + 1], taken, axis = -1)))
+                        for i, (keys, positions) in enumerate(expected)]
+            at += len(path)
+            histories = [vars(entry)["_unsloth_index_history"] for entry in qsa]
+            folded |= any(history.tail is None for history in histories)
+            held = [(None if delta else history.base[0], vars(entry)["_unsloth_blocks32"]) for entry, history in zip(qsa, histories)]
+            # Later rounds keep the history's first array and extend the float32 copy, and submit neither's concatenation.
+            assert kept is None or all(x is y for pair in zip(held, kept) for x, y in zip(*pair)), path
+            kept = held
+            for entry, (keys, positions) in zip(qsa, expected):
+                history = vars(entry)["_unsloth_index_history"]   # past a fold, the base alone is published
+                assert history.open is None and (history.tail is None or all(
+                    array is not entry.index_keys for array in S._committed_eval_state(entry))), path
+                assert entry.offset == at and _bits(entry.index_keys, keys) and _bits(entry.index_position_ids, positions), path
+                blocks = entry.index_block_keys
+                assert _bits(vars(entry)["_unsloth_blocks32"].buffer[:, :, : blocks.shape[2]], blocks.astype(mx.float32)), path
+    assert folded == bool(delta)
+
+
 def test_a_qwen4_draft_tree_preps_its_queries_and_keys_in_one_kernel(qwen4, monkeypatch):
     from mlx_vlm.models.cache import make_prompt_cache
     from unsloth_zoo.mlx import inference, speculative as S

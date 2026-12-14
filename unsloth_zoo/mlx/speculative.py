@@ -1787,7 +1787,11 @@ def _committed_eval_state(cache, deferred = None):
     if entry is not None:
         skip = entry[1]
         return [value for i, value in enumerate(cache.cache) if i != skip]
+    from .inference import qsa_history_parts
+
     state, pending = cache.state, getattr(cache, "_unsloth_pending", None)
+    if "_unsloth_index_history" in vars(cache):
+        state = qsa_history_parts(cache, list(state))
     if pending is None:
         return state
     deferred = pending[0]
