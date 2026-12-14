@@ -928,6 +928,40 @@ def test_unsupported_active_accelerator_keeps_its_error(monkeypatch, accelerator
         assert dt.get_device_type.__wrapped__() == expected
 
 
+def test_gguf_push_to_hub_is_refused_before_the_merge(monkeypatch, tmp_path):
+    from unsloth_zoo.cpu import loader
+    merged = []
+    monkeypatch.setattr(loader, "_save_merged", lambda *a, **k: merged.append(1))
+    with pytest.raises(NotImplementedError, match = "push_to_hub"):
+        loader.save_pretrained_gguf(None, str(tmp_path / "user" / "m"), push_to_hub = True, token = "tok")
+    assert merged == [] and not (tmp_path / "user").exists()
+
+
+def test_merged_push_to_hub_uploads_instead_of_saving_locally(monkeypatch, tmp_path):
+    from unsloth_zoo.cpu import loader
+    pushed = []
+    monkeypatch.setattr(loader, "push_to_hub_merged", lambda *a, **k: pushed.append((a, k)) or a[1])
+    monkeypatch.setattr(loader, "_save_merged", lambda *a, **k: pytest.fail("saved locally"))
+    repo = str(tmp_path / "user" / "m")
+    assert loader.save_pretrained_merged("model", repo, "tok", push_to_hub = True, token = "t", private = True) == repo
+    assert pushed == [(("model", repo, "tok", "merged_16bit"), {"token": "t", "private": True})]
+    assert not (tmp_path / "user").exists()
+
+
+@pytest.mark.parametrize("dtype, expected", [(None, "merged_16bit"), (torch.float32, "merged_float32"), ("float32", "merged_float32")])
+def test_merged_push_to_hub_honours_dtype(monkeypatch, tmp_path, dtype, expected):
+    from types import SimpleNamespace
+    from unsloth_zoo.cpu import loader
+    calls = []
+    monkeypatch.setattr(loader, "_refuse_public_repo_for_private_push", lambda *a: None)
+    pushed = SimpleNamespace(push_to_hub = lambda repo, **kw: calls.append(("push", repo, kw["token"])))
+    monkeypatch.setattr(loader, "_merged_copy", lambda model, method: (calls.append(("merge", method)), (pushed, False))[1])
+    monkeypatch.setattr(loader, "_save_merged", lambda *a, **k: pytest.fail("saved locally"))
+    repo = str(tmp_path / "user" / "m")
+    loader.save_pretrained_merged("model", repo, None, push_to_hub = True, token = "t", dtype = dtype, maximum_memory_usage = 0.5)
+    assert calls == [("merge", expected), ("push", repo, "t")]
+
+
 def test_create_pr_puts_the_tokenizer_in_the_model_pr():
     from types import SimpleNamespace
     from unsloth_zoo.cpu.loader import push_to_hub_merged
@@ -937,119 +971,6 @@ def test_create_pr_puts_the_tokenizer_in_the_model_pr():
     push_to_hub_merged(model, "user/repo", tokenizer, save_method = "lora", create_pr = True)
     assert calls[0][1]["create_pr"] is True
     assert calls[1][1]["create_pr"] is False and calls[1][1]["revision"] == "refs/pr/7"
-
-
-@pytest.mark.parametrize("save_method", ["lora", "merged_16bit"])
-@pytest.mark.parametrize("push_to_hub", [False, True])
-def test_save_pretrained_merged_uploads_the_saved_directory(monkeypatch, tmp_path, push_to_hub, save_method):
-    import huggingface_hub
-    from types import SimpleNamespace
-    from unsloth_zoo.cpu import loader
-    calls = []
-    monkeypatch.setattr(loader, "_save_merged", lambda model, path, method, **kw: calls.append(("save", method)))
-    monkeypatch.setattr(loader, "_merged_copy", lambda *a: pytest.fail("push must not merge a second copy"))
-    monkeypatch.setattr(loader, "_refuse_public_repo_for_private_push", lambda repo, token, private: calls.append(("guard", private)))
-
-    class Api:
-        def __init__(self, token = None): calls.append(("api", token))
-        def create_repo(self, repo_id, private, exist_ok): calls.append(("create", repo_id, private))
-        def upload_folder(self, folder_path, repo_id, repo_type, **kw): calls.append(("upload", folder_path, repo_id, kw))
-    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
-    model = SimpleNamespace(save_pretrained = lambda path, **kw: calls.append(("save", "lora")))
-    tokenizer = SimpleNamespace(save_pretrained = lambda path, **kw: calls.append(("tokenizer",)))
-    repo = str(tmp_path / "m")
-    loader.save_pretrained_merged(
-        model, repo, tokenizer, save_method = save_method, push_to_hub = push_to_hub, token = "tok",
-        dtype = torch.float32, private = True, create_pr = True, commit_message = "msg",
-    )
-    expected = [("save", "merged_float32" if save_method == "merged_16bit" else "lora"), ("tokenizer",)]
-    if push_to_hub:
-        expected += [("guard", True), ("api", "tok"), ("create", repo, True),
-                     ("upload", repo, repo, {"create_pr": True, "commit_message": "msg"})]
-    for call in calls:
-        if call[0] == "upload":
-            call[3].pop("allow_patterns"), call[3].pop("delete_patterns")
-    assert calls == expected
-
-
-def test_save_pretrained_merged_push_uploads_only_this_export(monkeypatch, tmp_path):
-    import fnmatch
-    import huggingface_hub
-    from types import SimpleNamespace
-    from unsloth_zoo.cpu import loader
-    folder = tmp_path / "m"
-    folder.mkdir()
-    for old in ("model.safetensors", "train_data.jsonl", "adapter_model.safetensors"):
-        (folder / old).write_text("old")
-    uploads = []
-    monkeypatch.setattr(loader, "_refuse_public_repo_for_private_push", lambda *a: None)
-
-    class Api:
-        def __init__(self, token = None): pass
-        def create_repo(self, **kw): pass
-        def upload_folder(self, **kw): uploads.append(kw)
-    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
-
-    def save(path, **kw):
-        os.remove(os.path.join(path, "adapter_model.safetensors"))
-        (folder / "adapter_model.safetensors").write_text("new")
-        (folder / "adapter_config.json").write_text("{}")
-    model = SimpleNamespace(save_pretrained = save)
-    (folder / "tokenizer.model").write_text("vocab")  # left untouched by a slow tokenizer reloaded from here
-    tokenizer = SimpleNamespace(save_pretrained = lambda path, **kw: (
-        (folder / "tokenizer.json").write_text("{}"), (str(folder / "tokenizer.json"), str(folder / "tokenizer.model")))[1])
-    loader.save_pretrained_merged(model, str(folder), tokenizer, save_method = "lora", push_to_hub = True)
-    (kw,) = uploads
-    sent = sorted(f for f in os.listdir(folder) if any(fnmatch.fnmatch(f, p) for p in kw["allow_patterns"]))
-    assert sent == ["adapter_config.json", "adapter_model.safetensors", "tokenizer.json", "tokenizer.model"]
-    assert "model.safetensors" not in kw["delete_patterns"] and "adapter_model.bin" in kw["delete_patterns"]
-    assert "adapter_config.json" in loader._REMOTE_STALE_WEIGHTS[False]
-
-
-@pytest.mark.parametrize("revision, create_pr, branched", [("dev", False, True), ("refs/pr/3", False, False), ("dev", True, False)])
-def test_save_pretrained_merged_push_creates_a_new_branch(monkeypatch, tmp_path, revision, create_pr, branched):
-    import huggingface_hub
-    from types import SimpleNamespace
-    from unsloth_zoo.cpu import loader
-    calls = []
-    monkeypatch.setattr(loader, "_refuse_public_repo_for_private_push", lambda *a: None)
-
-    class Api:
-        def __init__(self, token = None): pass
-        def create_repo(self, **kw): pass
-        def create_branch(self, repo_id, repo_type, branch, exist_ok): calls.append(("branch", branch))
-        def upload_folder(self, **kw): calls.append(("upload", kw["revision"]))
-    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
-    model = SimpleNamespace(save_pretrained = lambda path, **kw: None)
-    loader.save_pretrained_merged(model, str(tmp_path / "m"), None, save_method = "lora", push_to_hub = True,
-                                  revision = revision, create_pr = create_pr)
-    assert calls == ([("branch", revision)] if branched else []) + [("upload", revision)]
-
-
-def test_save_pretrained_merged_push_uses_the_created_repo_and_named_adapter_folders(monkeypatch, tmp_path):
-    import huggingface_hub
-    from types import SimpleNamespace
-    from unsloth_zoo.cpu import loader
-    monkeypatch.chdir(tmp_path)
-    calls = []
-    monkeypatch.setattr(loader, "_refuse_public_repo_for_private_push", lambda *a: None)
-
-    class Api:
-        def __init__(self, token = None): pass
-        def create_repo(self, repo_id, **kw): return SimpleNamespace(repo_id = "user/" + repo_id)
-        def create_branch(self, repo_id, **kw): calls.append(("branch", repo_id))
-        def upload_folder(self, **kw): calls.append(("upload", kw["folder_path"], kw["repo_id"], kw["delete_patterns"]))
-    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
-
-    def save(path, **kw):
-        for sub in ("", "extra1/"):
-            os.makedirs(os.path.join(path, sub), exist_ok = True)
-            open(os.path.join(path, sub, "adapter_config.json"), "w").write("{}")
-    loader.save_pretrained_merged(SimpleNamespace(save_pretrained = save), "my-model", None, save_method = "lora",
-                                  push_to_hub = True, revision = "dev")
-    assert calls[0] == ("branch", "user/my-model")
-    assert calls[1][:3] == ("upload", "my-model", "user/my-model")
-    assert "extra1/adapter_model.safetensors" in calls[1][3] and "adapter_model.safetensors" in calls[1][3]
 
 
 def test_gguf_imatrix_quants_fail_before_the_merge(monkeypatch, tmp_path):

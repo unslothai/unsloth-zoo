@@ -3021,78 +3021,22 @@ def _merged_save_method(save_method, kwargs):
     return "merged_float32" if save_method == "merged_16bit" and _requests_float32(dtype) else save_method
 
 
-def save_pretrained_merged(self, save_directory, tokenizer = None, save_method = "merged_16bit", push_to_hub = False, token = None, **kwargs):
-    """CPU save_pretrained_merged: "lora" (adapters) or "merged_16bit" (float32 with dtype = torch.float32).
-    push_to_hub also uploads to the repo save_directory, as on GPU."""
+def save_pretrained_merged(self, save_directory, tokenizer = None, save_method = "merged_16bit", **kwargs):
+    """CPU save_pretrained_merged: "lora" (adapters) or "merged_16bit" (float32 with dtype = torch.float32)."""
     _check_save_method(save_method)
+    if kwargs.pop("push_to_hub", False):
+        # As on GPU, save_directory is then the Hub repo id; push_to_hub_merged reads dtype itself.
+        return push_to_hub_merged(self, save_directory, tokenizer, save_method, **kwargs)
     save_method = _merged_save_method(save_method, kwargs)
     for key in ("maximum_memory_usage", "temporary_location", "max_shard_size_gb"):
         kwargs.pop(key, None)
-    before = _folder_state(save_directory) if push_to_hub else None
     if save_method == "lora":
         self.save_pretrained(save_directory, **{k: v for k, v in kwargs.items() if k in ("safe_serialization", "max_shard_size")})
     else:
         _save_merged(self, save_directory, save_method, **kwargs)
-    tokenizer_files = tokenizer.save_pretrained(save_directory) if tokenizer is not None else None
-    if push_to_hub:
-        after = _folder_state(save_directory)
-        written = {name for name, stat in after.items() if before.get(name) != stat}
-        # A tokenizer reloaded from this folder can leave its vocab file untouched: take what the save reports too.
-        for path in tokenizer_files if isinstance(tokenizer_files, (tuple, list)) else ():
-            name = os.path.relpath(os.path.abspath(path), os.path.abspath(save_directory)).replace(os.sep, "/")
-            if name in after:
-                written.add(name)
-        written = sorted(written)
-        _upload_saved_directory(save_directory, token, kwargs, written, save_method == "lora")
+    if tokenizer is not None:
+        tokenizer.save_pretrained(save_directory)
     return save_directory
-
-
-def _folder_state(folder):
-    state = {}
-    for root, _, files in os.walk(folder):
-        for name in files:
-            path = os.path.join(root, name)
-            st = os.stat(path)
-            state[os.path.relpath(path, folder).replace(os.sep, "/")] = (st.st_mtime_ns, st.st_size, st.st_ino)
-    return state
-
-
-# Remote weights of the same export kind that this upload does not rewrite (a different shard count leaves an
-# obsolete single file / index that transformers would load instead).
-_REMOTE_STALE_WEIGHTS = {
-    True: ["adapter_model.safetensors", "adapter_model.bin"],
-    # A merged export replacing an adapter repo: a left adapter_config.json would make loaders take the old adapter.
-    False: ["model.safetensors", "model-*-of-*.safetensors", "model.safetensors.index.json",
-            "pytorch_model.bin", "pytorch_model-*-of-*.bin", "pytorch_model.bin.index.json",
-            "adapter_config.json", "adapter_model.safetensors", "adapter_model.bin"],
-}
-
-
-def _upload_saved_directory(save_directory, token, kwargs, written, is_lora):
-    # Upload only the files this save wrote (a reused folder can hold an earlier full model or training files), and
-    # without merging a second copy, which could run out of RAM after the streamed save succeeded.
-    import glob
-    import posixpath
-    from huggingface_hub import HfApi
-    private = kwargs.get("private")
-    _refuse_public_repo_for_private_push(save_directory, token, private)
-    api = HfApi(token = token)
-    url = api.create_repo(repo_id = save_directory, private = private, exist_ok = True)
-    repo_id = getattr(url, "repo_id", None) or save_directory  # "my-model" -> "user/my-model"
-    hub = {k: kwargs[k] for k in ("revision", "create_pr", "commit_message", "commit_description") if k in kwargs}
-    hub.setdefault("commit_message", "Upload model trained with Unsloth")
-    revision = hub.get("revision")
-    # As transformers' push_to_hub: a new branch is created first; huggingface_hub >= 1.20 refuses create_pr + revision.
-    if revision is not None and not hub.get("create_pr") and not str(revision).startswith("refs/pr/"):
-        api.create_branch(repo_id = repo_id, repo_type = "model", branch = revision, exist_ok = True)
-    stale = list(_REMOTE_STALE_WEIGHTS[is_lora])
-    if is_lora:  # named PEFT adapters live in <name>/ subfolders
-        for folder in {posixpath.dirname(n) for n in written if posixpath.basename(n) == "adapter_config.json"} - {""}:
-            stale += [glob.escape(folder) + "/" + pattern for pattern in _REMOTE_STALE_WEIGHTS[True]]
-    api.upload_folder(
-        folder_path = save_directory, repo_id = repo_id, repo_type = "model",
-        allow_patterns = [glob.escape(name) for name in written], delete_patterns = stale, **hub,
-    )
 
 
 def _refuse_public_repo_for_private_push(repo_id, token, private):
@@ -3139,6 +3083,11 @@ from unsloth_zoo.llama_cpp import converter_remote_code_guard as _converter_remo
 
 def save_pretrained_gguf(self, save_directory, tokenizer = None, quantization_method = "q8_0", **kwargs):
     """Merge to 16-bit, then llama.cpp's converter (+ llama-quantize for k-quants). Returns the GGUF paths."""
+    if kwargs.get("push_to_hub"):
+        raise NotImplementedError(
+            "Unsloth (CPU): save_pretrained_gguf(push_to_hub = True) is not supported on CPU and would only write local files. "
+            "Export locally, then upload the GGUF files with huggingface_hub."
+        )
     from unsloth_zoo.llama_cpp import install_llama_cpp, convert_to_gguf, quantize_gguf
 
     methods = [quantization_method] if isinstance(quantization_method, str) else list(quantization_method)
