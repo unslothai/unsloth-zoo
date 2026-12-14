@@ -924,29 +924,34 @@ def _patch_max_seq_length_alias(config_cls):
 
 
 def _patch_note_unset_max_length(config_cls):
+    """TRL's default looks like a chosen 1024: mark configs built without a length until max_length is assigned."""
     original = config_cls.__init__
     if getattr(original, "_unsloth_cpu_notes_length", False):
         return
+    original_setattr = config_cls.__setattr__
 
     @functools.wraps(original)
     def __init__(self, *args, **kwargs):
         unset = "max_length" not in kwargs and kwargs.get("max_seq_length") is None
         original(self, *args, **kwargs)
         if unset:
-            self._unsloth_cpu_default_length = self.max_length
+            vars(self)["_unsloth_cpu_length_unset"] = True
+
+    def __setattr__(self, name, value):
+        if name == "max_length":
+            vars(self).pop("_unsloth_cpu_length_unset", None)
+        original_setattr(self, name, value)
 
     __init__._unsloth_cpu_notes_length = True
     config_cls.__init__ = __init__
+    config_cls.__setattr__ = __setattr__
 
 
 def _default_max_length_to_model(model, training_args):
     """As on GPU: a max_length the caller did not set is the load's max_seq_length, not TRL's 1024."""
     length = getattr(model, "max_seq_length", None)
-    if not isinstance(length, int) or length <= 0 or "_unsloth_cpu_default_length" not in vars(training_args):
-        return
-    if training_args.max_length == training_args._unsloth_cpu_default_length:
-        training_args.max_length = length
-        training_args._unsloth_cpu_default_length = length
+    if isinstance(length, int) and length > 0 and vars(training_args).get("_unsloth_cpu_length_unset", False):
+        vars(training_args)["max_length"] = length
 
 
 def _sft_loss_takes_num_items(trainer):

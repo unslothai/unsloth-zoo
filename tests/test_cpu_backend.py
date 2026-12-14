@@ -1790,9 +1790,11 @@ for kwargs, length in (({}, 32), ({"max_length": 8}, 8), ({"max_seq_length": 16}
                        args = SFTConfig(output_dir = out_dir, report_to = [], **kwargs))
     widths = {len(ids) for ids in built.train_dataset["input_ids"]}
     assert built.args.max_length == length and widths == {length}, (kwargs, built.args.max_length, widths)
-chosen_later = SFTConfig(output_dir = out_dir, report_to = [])
-chosen_later.max_length = 8
-assert SFTTrainer(model = model, tokenizer = tokenizer, train_dataset = long_rows, args = chosen_later).args.max_length == 8
+for chosen in (8, 1024):
+    chosen_later = SFTConfig(output_dir = out_dir, report_to = [])
+    chosen_later.max_length = chosen
+    built = SFTTrainer(model = model, tokenizer = tokenizer, train_dataset = long_rows, args = chosen_later)
+    assert built.args.max_length == chosen, (chosen, built.args.max_length)
 print("CPU_SFT_OK", losses)
 '''
 
