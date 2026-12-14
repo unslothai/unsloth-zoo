@@ -193,5 +193,31 @@ def test_shared_opener_after_a_newline_keeps_the_full_marker():
     assert masked("Q1 alpha") and masked("Q2 bravo") and masked("TOOLRESULT")
 
 
+def test_shared_opener_after_a_newline_on_every_message_keeps_user_turns_masked():
+    tok = _tokenizer(SHARED_OPENER_SPECIALS)
+    tok.chat_template = SHARED_OPENER.replace("'<|message_start|>", "'\\n<|message_start|>")
+    ins, res = get_chat_template_parts(tok)
+    trained, masked = _trained(tok, ins, res)
+    assert trained("ANSWERONE") and trained("ANSWERTWO")
+    assert masked("Q1 alpha") and masked("Q2 bravo") and masked("TOOLRESULT")
+
+
+@pytest.mark.parametrize("last_response_only", [False, True])
+def test_parts_of_one_turn_are_one_span(last_response_only):
+    # The model writes every "<|message_model|>" after the generation prompt's: they stay trained.
+    tok = _tokenizer(INKLING_SPECIALS)
+    tok.chat_template = INKLING_EMPTY_TEXT
+    ins, res = get_chat_template_parts(tok)
+    calls = [{"type": "function", "function": {"name": name, "arguments": {}}} for name in ("fnone", "fntwo")]
+    msgs = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "", "tool_calls": calls}]
+    ids = tok(tok.apply_chat_template(msgs, tokenize = False), add_special_tokens = False).input_ids
+    fn = train_on_responses_only(None, instruction_part = None, response_part = None, tokenizer = tok,
+                                 return_function = True, last_response_only = last_response_only)
+    labels = fn({"input_ids": [ids]})["labels"][0]
+    trained = tok.decode([i for i, label in zip(ids, labels) if label != -100])
+    assert trained == "<|content_text|><|end_message|><|message_model|><|content_invoke_tool_json|>fnone<|end_message|>" \
+                      "<|message_model|><|content_invoke_tool_json|>fntwo<|end_message|><|content_model_end_sampling|>", trained
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v", "-s"]))

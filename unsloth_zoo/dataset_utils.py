@@ -465,6 +465,7 @@ def get_chat_template_parts(tokenizer):
                 # shares with the user marker separates turns only when that marker starts with it (no leading "\n").
                 _instr = instruction_part.lstrip()
                 def _distinct(m):
+                    m = m.lstrip()
                     lead = next((t for t in specials if m.startswith(t)), None)
                     return not _instr.startswith(m) and \
                         (lead is None or not _instr.startswith(lead) or instruction_part.startswith(lead))
@@ -1189,6 +1190,19 @@ def train_on_responses_only(
     # Harmony (gpt-oss): the auto-detected marker is the final channel, but a tool call
     # "<|start|>assistant to=functions.x ... <|call|>" is the model's output too.
     harmony_call = None
+    # Per-part templates (Inkling, Muse Glimmer) write one turn as several messages, each opened by the response
+    # marker: the model emits every opener after the first, so consecutive parts form one trained span.
+    part_spans = False
+    if _auto_parts:
+        try:
+            _render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
+            _probe = "⁠PARTPROBE⁠"
+            _text = _render_tok.apply_chat_template(
+                [{"role": "user", "content": _probe},
+                 {"role": "assistant", "reasoning_content": "rZ9", "content": "aZ9"}], tokenize = False)
+            part_spans = _text[_text.find(_probe):].count(response_part) >= 2
+        except Exception:
+            part_spans = False
     if _auto_parts and "<|call|>" in token_ids and "<|start|>" in token_ids:
         _assistant = tokenizer("<|start|>assistant", add_special_tokens = False).input_ids
         if _assistant and _assistant[0] == token_ids["<|start|>"] and A_must[:len(_assistant)] == _assistant:
@@ -1537,6 +1551,18 @@ def train_on_responses_only(
                     if s >= 0 and k < c and list(input_ids[s : k]) == assistant_ids:
                         spans.append((k, c + 1))
                 spans.sort()
+
+            if part_spans and len(spans) > 1:
+                joined = [spans[0]]
+                for start, end in spans[1:]:
+                    prev_start, prev_end = joined[-1]
+                    if prev_end < start <= prev_end + len_A_must + len(A_right_forward) and \
+                        list(input_ids[prev_end : prev_end + len_A_must]) == A_must and \
+                        input_ids[prev_end - 1] != eos_token_id:
+                        joined[-1] = (prev_start, end)
+                    else:
+                        joined.append((start, end))
+                spans = joined
 
             # Apply labels (last assistant turn only when last_response_only).
             # spans[-1:] is [] when no assistant turn was found, so such samples
