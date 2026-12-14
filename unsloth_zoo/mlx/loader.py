@@ -11075,6 +11075,19 @@ class FastMLXModel:
                 "all model parameters directly."
             )
             return model
+        # These PEFT options choose which weights train, or how. Dropping one trains a different adapter.
+        from .peft_interop import _PEFT_REJECTED_KEYS
+        unsupported = [
+            name for name in ("layers_to_transform", "layers_pattern", "rank_pattern", "alpha_pattern",
+                              "exclude_modules", *_PEFT_REJECTED_KEYS)
+            if kwargs.get(name) is not False and kwargs.get(name) not in (None, [], {})
+        ]
+        if unsupported:
+            hint = (" To train only the last N layers, use finetune_last_n_layers."
+                    if {"layers_to_transform", "layers_pattern"} & set(unsupported) else "")
+            raise NotImplementedError(
+                f"Unsloth: {', '.join(unsupported)} not supported for MLX LoRA yet.{hint}"
+            )
         try:
             importlib.import_module("mlx_lm.tuner.lora")
         except ImportError:

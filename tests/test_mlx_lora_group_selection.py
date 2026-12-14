@@ -222,6 +222,33 @@ def test_a_group_flag_selecting_nothing_raises_and_changes_nothing(
     assert _adapters(model, "vision_tower") == []
 
 
+@pytest.mark.parametrize("name,value", [
+    ("layers_to_transform", [1]), ("layers_to_transform", 0), ("layers_pattern", "layers"),
+    ("exclude_modules", ["q_proj"]), ("rank_pattern", {"q_proj": 2}), ("alpha_pattern", {"q_proj": 8}),
+    ("trainable_token_indices", [1, 2]), ("lora_bias", True),
+])
+def test_a_peft_option_mlx_cannot_apply_raises_and_changes_nothing(name, value):
+    model = _text_model()
+    with pytest.raises(NotImplementedError, match=name):
+        _peft(model, **{name: value})
+    assert _adapters(model) == []
+
+
+def test_layer_selection_hint_only_for_layer_options():
+    with pytest.raises(NotImplementedError, match="finetune_last_n_layers"):
+        _peft(_text_model(), layers_to_transform=[1])
+    with pytest.raises(NotImplementedError) as err:
+        _peft(_text_model(), lora_bias=True)
+    assert "finetune_last_n_layers" not in str(err.value)
+
+
+def test_unset_peft_options_are_accepted():
+    model = _text_model()
+    _peft(model, layers_to_transform=None, layers_pattern=None, exclude_modules=None, rank_pattern={},
+          alpha_pattern={}, trainable_token_indices=None, lora_bias=False, use_qalora=False)
+    assert len(_adapters(model)) == 8
+
+
 def _text_only_vlm():
     model = _vlm(tower=_tower(merger=_GLM_MERGER))
     model._unsloth_text_only_vlm = True
