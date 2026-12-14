@@ -229,6 +229,58 @@ def test_layout_and_compute_dtype_trace_without_a_graph_break():
     assert mu._mxfp4_expert_layout(experts.gate_up_proj, "gate_up", 64, None, experts) == eager
 
 
+@pytest.mark.skipif(not mu._TRACE_MXFP4_LAYOUT, reason = "torch < 2.7 keeps the module cache under compile")
+def test_layout_trace_does_not_recompile_on_the_second_call():
+    from torch._dynamo.testing import CompileCounter
+
+    gate_up, down = _stacks("nvfp4", "cpu", 4, 64, 32, torch.bfloat16)
+    experts = _QwenExperts(gate_up, down, 4, 64, 32)
+    eager = mu._mxfp4_expert_layout(experts.gate_up_proj, "gate_up", 64, None, experts)
+    experts.__dict__.pop("_unsloth_mxfp4_layout", None)
+
+    def step(x):
+        layout = mu._mxfp4_expert_layout(experts.gate_up_proj, "gate_up", 64, None, experts)
+        return x * (2 if layout[1] else 3)
+
+    torch._dynamo.reset()
+    counter = CompileCounter()
+    compiled = torch.compile(step, backend = counter)
+    x = torch.ones(2, 64)
+    for _ in range(3):
+        torch.testing.assert_close(compiled(x), x * (2 if eager[1] else 3))
+    assert counter.frame_count == 1, counter.frame_count
+    torch._dynamo.reset()
+    assert mu._mxfp4_expert_layout(experts.gate_up_proj, "gate_up", 64, None, experts) == eager
+
+
+@pytest.mark.skipif(not mu._TRACE_MXFP4_LAYOUT, reason = "torch < 2.7 keeps the module cache under compile")
+def test_warm_layout_skips_an_untraceable_registered_preprocessor_under_fullgraph():
+    from torch._dynamo.testing import CompileCounter
+
+    registry = mu._weight_preprocessor_registry()
+    registry["_test_disabled_layout"] = torch.compiler.disable(lambda w, proj, hidden: w.transpose(-2, -1))
+    try:
+        gate_up, down = _stacks("nvfp4", "cpu", 4, 64, 32, torch.bfloat16)
+        experts = _QwenExperts(gate_up, down, 4, 64, 32)
+        eager = mu._mxfp4_expert_layout(experts.gate_up_proj, "gate_up", 64, "_test_disabled_layout", experts)
+        assert eager is not None
+
+        def step(x):
+            layout = mu._mxfp4_expert_layout(experts.gate_up_proj, "gate_up", 64, "_test_disabled_layout", experts)
+            return x * (2 if layout[1] else 3)
+
+        torch._dynamo.reset()
+        counter = CompileCounter()
+        compiled = torch.compile(step, backend = counter, fullgraph = True)
+        x = torch.ones(2, 64)
+        for _ in range(2):
+            torch.testing.assert_close(compiled(x), x * (2 if eager[1] else 3))
+        assert counter.frame_count == 1, counter.frame_count
+    finally:
+        registry.pop("_test_disabled_layout", None)
+        torch._dynamo.reset()
+
+
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
 def test_merge_and_unmerge(grouped_mm_device, fmt):
     packed_model, dense_model = _pair(fmt, grouped_mm_device)

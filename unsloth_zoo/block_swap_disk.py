@@ -59,6 +59,7 @@ __all__ = [
     "placeholder_like",
     "disk_ref",
     "read_bytes",
+    "read_into",
     "consume_cuda_error",
     "inplace_reason",
     "CheckpointIndex",
@@ -1247,6 +1248,55 @@ def read_bytes(store, offset, nbytes):
     return buf[offset - lo:offset - lo + nbytes], owner
 
 
+def read_into(store, offset, nbytes, dst):
+    """Copy `nbytes` at file `offset` into uint8 `dst` via a few small staging buffers, not one for the whole region."""
+    if nbytes <= 0:
+        return
+    depth = _qd()
+    piece = max(ALIGN, _round_up(_chunk() // 4))
+    pieces, pos = [], 0
+    while pos < nbytes:
+        # Pieces after the first start on ALIGN, so each aligned window fits in one piece.
+        size = min(nbytes - pos, piece - (offset + pos) % ALIGN)
+        pieces.append((pos, size))
+        pos += size
+    room = max(_round_up((offset + p) % ALIGN + n) for p, n in pieces)
+    depth = min(depth, len(pieces))
+    with torch.inference_mode(False):
+        bufs = [_aligned_empty(room, pin = False) for _ in range(depth + (len(pieces) > depth))]
+
+    def fetch(i):
+        p, n = pieces[i]
+        lo = offset + p - (offset + p) % ALIGN
+        hi = _round_up(offset + p + n)
+        buf = bufs[i % len(bufs)][1]
+        store.read(lo, buf[:hi - lo])
+        return buf[offset + p - lo:offset + p - lo + n]
+
+    if len(pieces) == 1:
+        dst[:nbytes].copy_(fetch(0))
+        return
+    pool = ThreadPoolExecutor(max_workers = depth, thread_name_prefix = "unsloth_disk_promote")
+    futs = deque()
+    try:
+        for i in range(depth):
+            futs.append(pool.submit(fetch, i))
+        for i, (p, n) in enumerate(pieces):
+            view = futs.popleft().result()
+            # Piece i + depth reuses the buffer of piece i - 1, whose (blocking) copy has returned.
+            if i + depth < len(pieces):
+                futs.append(pool.submit(fetch, i + depth))
+            dst[p:p + n].copy_(view)
+    finally:
+        # A failed read or copy: let the pending reads finish before their buffers go.
+        for f in futs:
+            try:
+                f.result()
+            except Exception:
+                pass
+        pool.shutdown(wait = True)
+
+
 # In-place reads from the checkpoint --------------------------------------------------------------------------------
 
 _FP_BYTES = 16                 # prefix of each checkpoint tensor used to find candidates
@@ -1788,6 +1838,12 @@ def _gguf_files(model, name, revision):
     record = getattr(model, "_unsloth_gguf_load_args", None)
     if not isinstance(record, dict) or not record.get("gguf_packed"):
         return []
+    # The file the load read: found even when a custom cache_dir or another repo name hides it from the lookups below.
+    source = getattr(model, "_unsloth_gguf_source", None)
+    if isinstance(source, str) and os.path.isabs(source) and os.path.isfile(source):
+        files = _gguf_shards(source)
+        if files:
+            return files
     gguf_file = record.get("gguf_file")
     if not isinstance(gguf_file, str) or not gguf_file.lower().endswith(".gguf"):
         return []

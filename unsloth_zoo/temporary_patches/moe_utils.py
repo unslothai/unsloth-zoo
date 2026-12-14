@@ -1682,6 +1682,18 @@ def _gather_expert_bias(bias, expert_ids):
     return bias.index_select(0, expert_ids)
 
 
+def _add_expert_bias(output, bias, expert_ids):
+    """output + bias[expert_ids], summed into the gathered rows (no extra buffer); bitwise equal to output + rows."""
+    # A trainable bias keeps its dtype so _ExpertBiasGather.backward reduces in it.
+    if not torch.compiler.is_compiling() and not bias.requires_grad and expert_ids.numel() > bias.shape[0]:
+        bias = bias.to(output.dtype)
+    rows = _gather_expert_bias(bias, expert_ids).to(device = output.device, dtype = output.dtype)
+    if torch.compiler.is_compiling() or rows.shape != output.shape:
+        return output + rows
+    # Safe in place: both gathers return fresh index_select storage.
+    return rows.add_(output)
+
+
 def _base_grouped_mm(inputs, offsets, weight_provider, recompute, plan = None):
     """With recompute, rebuild W in backward (only the planned experts, chunk by chunk, when a plan is given); otherwise use the eager grouped_mm."""
     if recompute:
@@ -2285,28 +2297,38 @@ def _mxfp4_expert_layout(source, proj_type, hidden_dim, model_type, experts_modu
     if not is_packed_expert_param(param) or param.requires_grad:
         return None
     transposed = packed_param_transposed(param)
+    key = (proj_type, hidden_dim, model_type, transposed, tuple(param._original_shape), type(param).__name__)
     # getattr / setattr, not __dict__.setdefault: dynamo cannot trace a module __dict__ method (a graph break per layer).
     cache = getattr(experts_module, "_unsloth_mxfp4_layout", None)
+    if _TRACE_MXFP4_LAYOUT and torch.compiler.is_compiling():
+        # Read only: in-graph cache creation makes the first compile guard on its absence, so each block recompiles on
+        # call 2. A warm entry still skips preprocess_weight, which may hold an untraceable registered preprocessor.
+        if cache is not None and key in cache:
+            transpose_b = cache[key]
+        else:
+            transpose_b = _mxfp4_layout_transpose(param, proj_type, hidden_dim, model_type, transposed, experts_module)
+        return None if transpose_b is None else (param, transpose_b)
     if cache is None:
         cache = {}
         experts_module._unsloth_mxfp4_layout = cache
-    key = (proj_type, hidden_dim, model_type, transposed, tuple(param._original_shape), type(param).__name__)
     if key not in cache:
-        # preprocess_weight on a meta stand-in: identity or a transpose view, anything else is unsupported.
-        meta = torch.empty(tuple(param._original_shape), device = "meta")
-        try:
-            weight = preprocess_weight(meta, proj_type, hidden_dim, model_type, experts_module = experts_module)
-        except Exception:
-            weight = None
-        flipped = meta.transpose(-2, -1)
-        if weight is meta or (weight is not None and weight.shape == meta.shape and weight.stride() == meta.stride()):
-            cache[key] = transposed
-        elif weight is not None and weight.shape == flipped.shape and weight.stride() == flipped.stride():
-            cache[key] = not transposed
-        else:
-            cache[key] = None
+        cache[key] = _mxfp4_layout_transpose(param, proj_type, hidden_dim, model_type, transposed, experts_module)
     transpose_b = cache[key]
     return None if transpose_b is None else (param, transpose_b)
+
+
+def _mxfp4_layout_transpose(param, proj_type, hidden_dim, model_type, transposed, experts_module):
+    meta = torch.empty(tuple(param._original_shape), device = "meta")
+    try:
+        weight = preprocess_weight(meta, proj_type, hidden_dim, model_type, experts_module = experts_module)
+    except Exception:
+        weight = None
+    flipped = meta.transpose(-2, -1)
+    if weight is meta or (weight is not None and weight.shape == meta.shape and weight.stride() == meta.stride()):
+        return transposed
+    if weight is not None and weight.shape == flipped.shape and weight.stride() == flipped.stride():
+        return not transposed
+    return None
 
 
 def _mxfp4_default_max_rows(capability):
@@ -2533,6 +2555,8 @@ def _torch_version_tuple():
 _TORCH_IS_CUDA_BUILD = not is_rocm_torch(torch)
 _TORCH_GROUPED_MM_SM90_ONLY = _TORCH_IS_CUDA_BUILD and _torch_version_tuple() == (2, 8)
 _TORCH_GROUPED_MM_FALLS_BACK = _TORCH_IS_CUDA_BUILD and _torch_version_tuple() >= (2, 9)
+# torch 2.6 Dynamo raises InternalTorchDynamoError tracing the packed layout derivation: it keeps the cache path.
+_TRACE_MXFP4_LAYOUT = _torch_version_tuple() >= (2, 7)
 
 
 def _grouped_mm_falls_back_internally(device_type, kind):
@@ -6912,8 +6936,7 @@ def forward_native_grouped_mm(
             # repeat_interleave without output_size= forces a D2H sync; sorted_indices is already in expert order, so
             # gathering by expert id matches it and is sync-free.
             sorted_expert_ids = flat_top_k[sorted_indices]
-            bias_expanded = _gather_expert_bias(self.gate_up_proj_bias, sorted_expert_ids)
-            mm1_out = mm1_out + bias_expanded.to(mm1_out.dtype)
+            mm1_out = _add_expert_bias(mm1_out, self.gate_up_proj_bias, sorted_expert_ids)
 
         _interleaved = _gate_up_is_interleaved(self)
         if _interleaved:
@@ -7089,8 +7112,7 @@ def forward_native_grouped_mm(
         if hasattr(self, "down_proj_bias") and self.down_proj_bias is not None:
             # Capture-safe gather; see gate_up_proj_bias above.
             sorted_expert_ids = flat_top_k[sorted_indices]
-            bias_expanded = _gather_expert_bias(self.down_proj_bias, sorted_expert_ids).to(mm2_out.device)
-            mm2_out = mm2_out + bias_expanded.to(mm2_out.dtype)
+            mm2_out = _add_expert_bias(mm2_out, self.down_proj_bias, sorted_expert_ids)
 
     elif hasattr(self, "w2"):
         w2_base = _get_base_weight(self.w2)

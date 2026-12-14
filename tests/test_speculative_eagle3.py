@@ -625,3 +625,136 @@ def test_data_parallel_loss_is_the_gathered_token_mean(tmp_path):
     args._n_gpu = 2
     dp = trainer.compute_loss(torch.nn.DataParallel(drafter), dict(batch), num_items_in_batch = torch.tensor([30, 30]))
     assert dp.dim() == 0 and torch.allclose(dp, single)
+
+
+def _reference_ttt_masks(valid, T, steps, dtype):
+    idx = torch.arange(T)
+    allowed = (idx[None, :, None] >= idx[None, None, :]) & valid[:, :, None] & valid[:, None, :]
+    diag = (idx[:, None] == idx[None, :]).unsqueeze(0).expand(valid.shape[0], -1, -1)
+    allowed = allowed | diag
+    out = []
+    for k in range(steps):
+        if k:
+            allowed = torch.cat([allowed, diag], dim = -1)
+        out.append(torch.zeros(allowed.shape, dtype = dtype).masked_fill(~allowed, torch.finfo(dtype).min)[:, None])
+    return out
+
+
+def _record_draft_masks(drafter, monkeypatch):
+    seen = []
+    layer = drafter.layers[0]
+    original = layer.forward
+
+    def spy(embeds, hidden, attention_mask, position_embeddings, past_key_values):
+        seen.append(attention_mask)
+        return original(embeds, hidden, attention_mask, position_embeddings, past_key_values)
+
+    monkeypatch.setattr(layer, "forward", spy)
+    return seen
+
+
+@pytest.mark.parametrize("T,steps", [(15, 3), (16, 1), (21, 5)])
+def test_ttt_masks_equal_the_reference_and_share_one_buffer(monkeypatch, T, steps):
+    target = _target()
+    drafter = _drafter(target)
+    gen = torch.Generator().manual_seed(T)
+    ids = torch.randint(0, VOCAB, (3, T + 1), generator = gen)
+    lengths = [T + 1, T - 4, 1]
+    mask = torch.zeros(3, T + 1, dtype = torch.long)
+    for b, n in enumerate(lengths):
+        mask[b, :n] = 1
+    aux, _ = _aux(target, drafter, ids, mask)
+    seen = _record_draft_masks(drafter, monkeypatch)
+    with torch.no_grad():
+        drafter.forward_train(aux, ids, mask, steps)
+    ref = _reference_ttt_masks(mask[:, 1:].bool(), T, steps, torch.float32)
+    assert len(seen) == steps
+    for got, want in zip(seen, ref):
+        assert got.dtype == want.dtype and torch.equal(got, want)
+        assert got.untyped_storage().data_ptr() == seen[0].untyped_storage().data_ptr()
+        assert got.stride(-2) % 8 == 0
+    seen.clear()
+    with torch.no_grad():
+        drafter.forward_train(aux, ids, None, steps)
+    ref = _reference_ttt_masks(torch.ones(3, T, dtype = torch.bool), T, steps, torch.float32)
+    for got, want in zip(seen, ref):
+        assert got.shape[0] == 1 and torch.equal(got.expand_as(want), want)
+
+
+def test_sdpa_ttt_mask_is_built_in_the_autocast_dtype(monkeypatch):
+    target = _target()
+    drafter = _drafter(target)
+    assert drafter.config._attn_implementation == "sdpa"
+    ids = torch.randint(0, VOCAB, (2, 13))
+    aux, _ = _aux(target, drafter, ids)
+    seen = _record_draft_masks(drafter, monkeypatch)
+    with torch.no_grad(), torch.autocast("cpu", dtype = torch.bfloat16):
+        drafter.forward_train(aux, ids, None, 3)
+    ref = _reference_ttt_masks(torch.ones(2, 12, dtype = torch.bool), 12, 3, torch.float32)
+    for got, want in zip(seen, ref):
+        assert got.dtype == torch.bfloat16 and torch.equal(got.expand_as(want), want.to(torch.bfloat16))
+
+
+def test_trainer_without_padding_matches_the_padded_mask_path(tmp_path):
+    target = _target()
+    drafter = _drafter(target)
+    ids = torch.randint(0, VOCAB, (2, 17))
+    labels = ids.clone()
+    labels[:, :5] = -100
+    aux, cap = _aux(target, drafter, ids)
+    loss_mask = labels[:, 1:] != -100
+    kwargs = dict(final_hidden = cap["final"][:, 1:], lm_head_weight = target.lm_head.weight, loss_mask = loss_mask)
+    full = drafter(aux, ids, torch.ones_like(ids), 3, loss_kwargs = kwargs)[0]
+    none = drafter(aux, ids, None, 3, loss_kwargs = kwargs)[0]
+    assert torch.equal(full, none)
+
+
+def test_compute_loss_drops_the_draft_mask_only_without_padding(tmp_path, monkeypatch):
+    import unsloth_zoo.speculative.eagle3 as eagle3
+    target = _target()
+    drafter = _drafter(target)
+    args = Eagle3TrainingArguments(output_dir = str(tmp_path), report_to = "none", use_cpu = True, save_strategy = "no")
+    ids = torch.randint(0, VOCAB, (2, 16))
+    trainer = UnslothEagle3Trainer(model = drafter, target_model = target, args = args,
+                                   train_dataset = Dataset.from_list([{"input_ids": ids[0].tolist()}]))
+    seen = {"draft": [], "target": []}
+    run_target, draft_forward = eagle3.run_frozen_target, type(drafter).forward
+
+    def spy_target(model, input_ids, attention_mask = None, **kw):
+        seen["target"].append(attention_mask)
+        return run_target(model, input_ids, attention_mask = attention_mask, **kw)
+
+    def spy_draft(self, aux, input_ids, attention_mask = None, *a, **kw):
+        seen["draft"].append(attention_mask)
+        return draft_forward(self, aux, input_ids, attention_mask, *a, **kw)
+
+    monkeypatch.setattr(eagle3, "run_frozen_target", spy_target)
+    monkeypatch.setattr(type(drafter), "forward", spy_draft)
+    ones = torch.ones_like(ids)
+    padded = ones.clone()
+    padded[1, 11:] = 0
+    labels = ids.masked_fill(padded == 0, -100)
+    for model, n in ((drafter, torch.tensor(30)), (torch.nn.DataParallel(drafter), torch.tensor([30, 30]))):
+        args._n_gpu = 1 if model is drafter else 2
+        for mask in (ones, padded):
+            seen["draft"].clear()
+            seen["target"].clear()
+            trainer.compute_loss(model, {"input_ids": ids, "labels": labels, "attention_mask": mask}, num_items_in_batch = n)
+            assert seen["target"][0] is mask
+            if mask is ones:
+                assert seen["draft"] == [None]
+            else:
+                assert torch.equal(seen["draft"][0], padded)
+    with pytest.raises(ValueError, match = "right-padded"):
+        trainer.compute_loss(drafter, {"input_ids": ids, "labels": ids, "attention_mask": padded.flip(-1)})
+
+
+@pytest.mark.parametrize("mask_dtype", [torch.float32, torch.bfloat16])
+def test_ttt_bias_traces_without_a_graph_break(mask_dtype):
+    from unsloth_zoo.speculative.eagle3 import _ttt_bias
+    torch._dynamo.reset()
+    valid = torch.ones(2, 15, dtype = torch.bool)
+    valid[1, 10:] = False
+    with torch._dynamo.config.patch(capture_scalar_outputs = False):
+        explained = torch._dynamo.explain(_ttt_bias)(valid, 15, 3, torch.float32, mask_dtype, "cpu")
+    assert explained.graph_break_count == 0, explained.break_reasons

@@ -602,3 +602,48 @@ def test_triton_runs_on_the_operand_device_not_the_current_one(teacher_device):
     assert torch.cuda.current_device() == 0
     torch.testing.assert_close(loss.detach(), ref.detach())
     torch.testing.assert_close(hx.grad, hr.grad)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("labels_kind", ["sparse", "dense", "empty"])
+def test_shifted_multi_example_states_are_not_copied(monkeypatch, dtype, labels_kind):
+    # GKD passes logits[:, :-1] views of both models' hidden states: [B, T - 1, H] with a gap between examples.
+    # Reshaping them to rows would copy both full windows before any row is selected.
+    B, T, H, Ht, V = 3, 9, 16, 24, 40
+    g = torch.Generator().manual_seed(4)
+    full_s = (torch.randn(B, T, H, generator = g) * 0.6).to(dtype)
+    full_t = (torch.randn(B, T, Ht, generator = g) * 0.6).to(dtype)
+    ws = (torch.randn(V, H, generator = g) * 0.4).to(dtype)
+    wt = (torch.randn(V, Ht, generator = g) * 0.4).to(dtype)
+    labels = torch.randint(0, V, (B, T - 1), generator = g)
+    if labels_kind == "sparse":
+        labels[0, :4] = -100
+        labels[2, 1::2] = -100
+    elif labels_kind == "empty":
+        labels[:] = -100
+    seen = []
+    impl = fl._OPS["jsd_impl"]
+
+    def spy(hidden, weight, bias, t_hidden, *rest):
+        seen.append((hidden.untyped_storage().data_ptr(), t_hidden.untyped_storage().data_ptr()))
+        return impl(hidden, weight, bias, t_hidden, *rest)
+
+    def run(shifted):
+        src = full_s.detach().clone().requires_grad_(True)
+        w = ws.detach().clone().requires_grad_(True)
+        h, t = (src[:, :-1], full_t[:, :-1]) if shifted else (src[:, :-1].contiguous(), full_t[:, :-1].contiguous())
+        loss = fl.fused_linear_jsd(h, w, t, wt, labels = labels, beta = 0.4)
+        loss.backward()
+        return src, loss.detach(), src.grad, w.grad
+
+    monkeypatch.setitem(fl._OPS, "jsd_impl", spy)
+    src, *got = run(True)
+    assert seen[-1] == (src.untyped_storage().data_ptr(), full_t.untyped_storage().data_ptr())
+    _, *want = run(False)
+    for a, b in zip(got, want):
+        assert torch.equal(a, b)
+    if labels_kind == "empty":
+        assert got[0] == 0 and not got[1].any()
+        return
+    ref = _oracle(full_s[:, :-1], ws, None, full_t[:, :-1], wt, None, labels, 0.4, 1.0)[0]
+    torch.testing.assert_close(got[0].double(), ref, rtol = 2e-2 if dtype == torch.bfloat16 else 2e-5, atol = 1e-5)

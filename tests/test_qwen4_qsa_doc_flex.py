@@ -249,3 +249,39 @@ def test_gpu_packed_flex_matches_stock_forward_and_backward(patched, monkeypatch
     torch.testing.assert_close(results[mode][0], results["0"][0], atol = atol, rtol = 1e-3 if atol < 1e-3 else 5e-2)
     cos = torch.nn.functional.cosine_similarity(results[mode][1], results["0"][1], dim = 0)
     assert cos > (0.99999 if dtype == torch.float32 else 0.995), cos
+
+
+def test_compiled_doc_flex_attention_keeps_one_graph_across_lengths(patched, monkeypatch):
+    # The attention compiled inside a decoder block graph-breaks at the doc-flex check and the attend call. Its
+    # resumes restart from eager values: ints (input_shape) and the eager attend output carried no dynamic mark,
+    # so each resume compiled the first batch length static and recompiled on the second.
+    from torch._dynamo.testing import CompileCounter
+
+    monkeypatch.setenv("UNSLOTH_QWEN4_QSA_DOC_FLEX", "force")
+    model = _model(layers = 1)
+    attention = model.model.layers[0].self_attn
+    counter = CompileCounter()
+    torch._dynamo.reset()
+    compiled = torch.compile(attention, backend = counter, dynamic = None)
+    frames = []
+    for lengths in ([20, 7, 13], [25, 9, 30], [11, 33, 6, 17]):
+        docs = _docs(lengths)
+        ids = torch.cat(docs)[None]
+        cu = torch.tensor([0] + lengths).cumsum(0).int()
+        pos = torch.cat([torch.arange(n) for n in lengths]).view(1, 1, -1).expand(3, 1, -1)
+        hidden = model.model.embed_tokens(ids).detach()
+        counts = modeling.create_compression_mask(
+            config = model.config, inputs_embeds = hidden, attention_mask = None, cu_seq_lens_q = cu)
+        rope = model.model.rotary_emb(hidden, pos)
+        # As the block compiler marks a layer's inputs (sequence dims and the counts mask).
+        torch._dynamo.maybe_mark_dynamic(hidden, 1)
+        torch._dynamo.maybe_mark_dynamic(counts, counts.dim() - 1)
+        for t in rope:
+            torch._dynamo.maybe_mark_dynamic(t, t.dim() - 2)
+        stats = dict(zoo.QWEN4_QSA_DOC_FLEX_STATS)
+        with torch.no_grad():
+            compiled(hidden, rope, attention_mask = counts)
+        assert zoo.QWEN4_QSA_DOC_FLEX_STATS["flex"] - stats["flex"] == 1
+        frames.append(counter.frame_count)
+    torch._dynamo.reset()
+    assert frames[1] == frames[0] and frames[2] == frames[0], frames

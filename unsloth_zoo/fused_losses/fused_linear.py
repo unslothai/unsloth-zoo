@@ -2171,8 +2171,8 @@ _OPS["lp_bwd_impl"] = _logprobs_bwd_impl
 
 
 # One vocabulary pass for all ids: the top-logit id gets the exact log-prob, others shift by logit gaps.
-_SCORE_OP = "fused_linear_score_logprobs_v2"
-_SCORE_BWD_OP = "fused_linear_score_logprobs_bwd_v2"
+_SCORE_OP = "fused_linear_score_logprobs_v3"
+_SCORE_BWD_OP = "fused_linear_score_logprobs_bwd_v3"
 CALLS.setdefault("score_logprobs", 0)
 
 
@@ -2213,7 +2213,7 @@ def _score_tail(hidden, weight, bias, ids, inset, inv_t, scale, cap, compute_dty
     V = weight.shape[0]
     out = torch.zeros(N, device = weight.device, dtype = _stat_dtype(compute_dtype))
     w = weight.to(compute_dtype).t()
-    # ~4 live [step, V] fp32 temporaries (logits, transform, exp).
+    # 16 B/element: headroom for the in-place fp32 tile and its reduction temporaries.
     step = max(1, min(N, (1 << 26) // max(V, 1), _budget_bytes(weight.device) // (16 * max(V, 1))))
     if rows != 0:
         step = max(1, min(step, abs(rows)))
@@ -2223,13 +2223,23 @@ def _score_tail(hidden, weight, bias, ids, inset, inv_t, scale, cap, compute_dty
             x = _mm_fp32(hidden[a:b].to(compute_dtype), w)
             if half_logits:
                 x = x.to(compute_dtype).to(out.dtype)
+            # Safe to mutate: x is private here and no transform derivative consumes it.
             if bias is not None:
-                x = x + bias.to(x.dtype)
-            z = _torch_transform(x, scale, cap)[0] * inv_t
+                x.add_(bias.to(x.dtype))
+            if scale != 1.0:
+                x.mul_(scale)
+            if cap != 0.0:
+                x.div_(cap).tanh_().mul_(cap)
+            z = x.mul_(inv_t)
             lse_in = torch.where(inset[a:b], z.gather(1, ids[a:b]), -math.inf).logsumexp(-1)
             hit = torch.where(inset[a:b], -math.inf, math.inf).to(z.dtype)
             z.scatter_reduce_(1, ids[a:b], hit, "amin")
-            out[a:b] = -torch.nn.functional.softplus(lse_in - torch.logsumexp(z, -1))
+            # logsumexp in place on the dead tile (no second fp32 tile); inf maxima zeroed as torch does.
+            maximum = z.amax(-1)
+            maximum.masked_fill_(maximum.abs() == math.inf, 0.0)
+            lse_out = z.sub_(maximum[:, None]).exp_().sum(-1).log_().add_(maximum)
+            out[a:b] = -torch.nn.functional.softplus(lse_in - lse_out)
+            del z, x
     return out.clamp_min(math.log(torch.finfo(torch.float32).tiny))
 
 
@@ -2265,7 +2275,7 @@ def _score_overwrite(dz, ids, vals, write, first, last):
 
 
 def _score_impl(hidden, weight, bias, targets, mask, score_ids, temperature, mul, div, cap, compute_dtype,
-                need_any, need_w, rows, want_tail = False):
+                need_any, need_w, rows, want_tail = False, want_entropy = False):
     device = weight.device
     V = weight.shape[0]
     ids, valid = _score_ids(targets, mask, score_ids, V, device)
@@ -2278,9 +2288,9 @@ def _score_impl(hidden, weight, bias, targets, mask, score_ids, temperature, mul
     z = _torch_transform(x, scale, cap_)[0] * inv_t
     pick = torch.where(valid, z, torch.full_like(z, -math.inf)).argmax(-1, keepdim = True)
     ref = torch.where(valid.any(-1), ids.gather(1, pick).squeeze(1), torch.full_like(ids[:, 0], -1))
-    logps, _, _, _, _, _, lse, block_top, idx, n_keep, lpt = _OPS["lp_impl"](
+    logps, entropy, _, _, _, _, lse, block_top, idx, n_keep, lpt = _OPS["lp_impl"](
         hidden, weight, bias, ref, None, temperature, mul, div, cap, compute_dtype,
-        False, False, False, False, False, rows, need_any, need_w,
+        want_entropy, False, False, False, False, rows, need_any, need_w,
     )
     lp = torch.where(valid, logps.to(z.dtype).unsqueeze(1) + (z - z.gather(1, pick)), torch.zeros_like(z))
     if want_tail:
@@ -2291,7 +2301,7 @@ def _score_impl(hidden, weight, bias, targets, mask, score_ids, temperature, mul
         tail = torch.zeros_like(lse)
     lp = lp.float()
     # clone: one-row slices are contiguous views of lp, which a custom op may not return.
-    return lp[:, 0].clone(), lp[:, 1:].clone(), tail, lse, block_top, idx, n_keep, lpt, ref, x
+    return lp[:, 0].clone(), lp[:, 1:].clone(), tail, lse, block_top, idx, n_keep, lpt, ref, x, entropy
 
 
 def _score_bwd_impl(hidden, weight, bias, targets, mask, score_ids, ref, x, idx, n_keep, lse, lpt, block_top, tail, g, gs,
@@ -2357,9 +2367,9 @@ def _score_bwd_impl(hidden, weight, bias, targets, mask, score_ids, ref, x, idx,
     )
 
 
-_OPS["score_impl"] = _score_impl
-_OPS["score_bwd_impl"] = _score_bwd_impl
-if not _OPS.get("score_v2_registered", False):
+_OPS["score_v3_impl"] = _score_impl
+_OPS["score_bwd_v3_impl"] = _score_bwd_impl
+if not _OPS.get("score_v3_registered", False):
     from torch.library import custom_op as _custom_op
 
     @_custom_op(f"unsloth_zoo::{_SCORE_OP}", mutates_args = ())
@@ -2367,16 +2377,16 @@ if not _OPS.get("score_v2_registered", False):
         hidden: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor], targets: torch.Tensor,
         mask: Optional[torch.Tensor], score_ids: torch.Tensor, temperature: float, mul: float, div: float,
         cap: float, compute_dtype: torch.dtype, need_h: bool, need_w: bool, need_b: bool, rows: int,
-        want_tail: bool,
+        want_tail: bool, want_entropy: bool,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
-               torch.Tensor, torch.Tensor, torch.Tensor]:
+               torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         _OPS["calls"]["score_logprobs"] = _OPS["calls"].get("score_logprobs", 0) + 1
-        return _OPS["score_impl"](hidden, weight, bias, targets, mask, score_ids, temperature, mul, div, cap,
-                                  compute_dtype, need_h or need_w or need_b, need_w, rows, want_tail)
+        return _OPS["score_v3_impl"](hidden, weight, bias, targets, mask, score_ids, temperature, mul, div, cap,
+                                  compute_dtype, need_h or need_w or need_b, need_w, rows, want_tail, want_entropy)
 
     @_score_op.register_fake
     def _score_fake(hidden, weight, bias, targets, mask, score_ids, temperature, mul, div, cap, compute_dtype,
-                    need_h, need_w, need_b, rows, want_tail):
+                    need_h, need_w, need_b, rows, want_tail, want_entropy):
         N = hidden.shape[0]
         K = score_ids.shape[-1]
         device = weight.device
@@ -2393,14 +2403,15 @@ if not _OPS.get("score_v2_registered", False):
             torch.empty(N, **f32),
             torch.empty(N, device = device, dtype = torch.long),
             torch.empty((N, K + 1), device = device, dtype = _stat_dtype(compute_dtype)),
+            torch.empty(N if want_entropy else 0, **f32),
         )
 
     def _score_setup(ctx, inputs, output):
-        logps, score, tail, lse, block_top, idx, n_keep, lpt, ref, x = output
-        ctx.mark_non_differentiable(lse, block_top, idx, n_keep, lpt, ref, x)
+        logps, score, tail, lse, block_top, idx, n_keep, lpt, ref, x, entropy = output
+        ctx.mark_non_differentiable(lse, block_top, idx, n_keep, lpt, ref, x, entropy)
         ctx.set_materialize_grads(False)
         (hidden, weight, bias, targets, mask, score_ids, temperature, mul, div, cap, compute_dtype,
-         need_h, need_w, need_b, rows, _) = inputs
+         need_h, need_w, need_b, rows, _, _) = inputs
         ctx.need = (need_h, need_w, need_b)
         ctx.args = (temperature, mul, div, cap, compute_dtype, rows)
         ctx.save_for_backward(hidden, weight, bias, targets, mask, score_ids, ref, x, idx, n_keep, lse, lpt,
@@ -2409,7 +2420,7 @@ if not _OPS.get("score_v2_registered", False):
     def _score_backward(ctx, g_logps, g_score, g_tail, *_):
         need_h, need_w, need_b = ctx.need
         if (g_logps is None and g_score is None and g_tail is None) or not (need_h or need_w or need_b):
-            return (None,) * 16
+            return (None,) * 17
         hidden, weight, bias, targets, mask, score_ids, ref, x, idx, n_keep, lse, lpt, block_top, tail = \
             ctx.saved_tensors
         g = g_logps.float() if g_logps is not None else torch.zeros_like(lse)
@@ -2421,7 +2432,7 @@ if not _OPS.get("score_v2_registered", False):
             hidden, weight, bias, targets, mask, score_ids, ref, x, idx, n_keep, lse, lpt, block_top, tail, g, gs, gt,
             temperature, mul, div, cap, compute_dtype, need_h, need_w, need_b, rows,
         )
-        return (gh if need_h else None, gw if need_w else None, gb if need_b else None) + (None,) * 13
+        return (gh if need_h else None, gw if need_w else None, gb if need_b else None) + (None,) * 14
 
     _score_op.register_autograd(_score_backward, setup_context = _score_setup)
 
@@ -2433,7 +2444,7 @@ if not _OPS.get("score_v2_registered", False):
         tail: torch.Tensor, g: torch.Tensor, gs: torch.Tensor, gt: torch.Tensor, temperature: float, mul: float,
         div: float, cap: float, compute_dtype: torch.dtype, need_h: bool, need_w: bool, need_b: bool, rows: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        return _OPS["score_bwd_impl"](hidden, weight, bias, targets, mask, score_ids, ref, x, idx, n_keep, lse, lpt,
+        return _OPS["score_bwd_v3_impl"](hidden, weight, bias, targets, mask, score_ids, ref, x, idx, n_keep, lse, lpt,
                                       block_top, tail, g, gs, gt, temperature, mul, div, cap, compute_dtype, need_h,
                                       need_w, need_b, rows)
 
@@ -2446,7 +2457,7 @@ if not _OPS.get("score_v2_registered", False):
             bias.new_empty(bias.shape) if need_b else hidden.new_empty(0),
         )
 
-    _OPS["score_v2_registered"] = True
+    _OPS["score_v3_registered"] = True
 
 
 def _scale_rows_impl(u, g, dtype, out = None):
@@ -2831,10 +2842,20 @@ def _jsd_compiled(device):
     return fn
 
 
+def _jsd_hidden_rows(x, indices, start, stop, all_rows):
+    # A shifted [batch, time, hidden] view has a gap between examples.
+    # Select from its two leading axes without copying the whole window.
+    if x.ndim == 3:
+        positions = indices[start:stop]
+        width = x.shape[1]
+        return x[positions // width, positions % width]
+    return x[start:stop] if all_rows else x.index_select(0, indices[start:stop])
+
+
 def _jsd_impl(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divisor, scaling, beta, temperature,
               s_scale, s_cap, t_scale, t_cap, compute_dtype, t_dtype, need_h, need_w, need_b, rows):
     device = weight.device
-    N, H = hidden.shape
+    N, H = mask.numel(), hidden.shape[-1]
     V = weight.shape[0]
     sd = _stat_dtype(compute_dtype)
     acc = torch.float64 if device.type in ("cuda", "cpu") else torch.float32
@@ -2880,8 +2901,8 @@ def _jsd_impl(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divisor, s
         with torch.autocast(device.type, enabled = False):
             for a in range(0, n_keep, R):
                 b = min(a + R, n_keep)
-                h = (hidden[a:b] if n_keep == N else hidden.index_select(0, idx[a:b])).to(compute_dtype)
-                ht = t_hidden[a:b] if n_keep == N else t_hidden.index_select(0, t_idx[a:b])
+                h = _jsd_hidden_rows(hidden, idx, a, b, n_keep == N).to(compute_dtype)
+                ht = _jsd_hidden_rows(t_hidden, t_idx, a, b, n_keep == N)
                 if fused is not None:
                     n = b - a
                     # One static shape for the compiled body: pad the tail (rows of zeros, sliced off below).
@@ -2949,7 +2970,7 @@ def _jsd_impl(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divisor, s
             acc_b.mul_(ratio)
     grad_w = acc_w.to(weight.dtype) if need_w else hidden.new_empty(0)
     grad_b = acc_b.to(bias.dtype) if need_b else hidden.new_empty(0)
-    return loss, grad_h, grad_w, grad_b
+    return loss, grad_h.view_as(hidden) if need_h else grad_h, grad_w, grad_b
 
 
 _OPS["jsd_impl"] = _jsd_impl
@@ -3094,14 +3115,16 @@ def _jsd_cand_impl(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divis
                     rid = ids[c - a:d - a]
                     with torch.no_grad():
                         # Same gathered product as the student, so identical heads give exactly 0 loss and grad.
-                        lt, _, _ = _cand_logprobs(wt, ht[c - a:d - a], rid.to(t_device), t_bias, t_scale, t_cap,
-                                                  inv_t, sd)
-                        lt = lt.to(device)
+                        # [0] only: unpacking into "_" kept the teacher weight gather alive into the next one.
+                        lt = _cand_logprobs(
+                            wt, ht[c - a:d - a], rid.to(t_device), t_bias, t_scale, t_cap, inv_t, sd,
+                        )[0].to(device)
                     h = (hidden[c:d] if n_keep == N else hidden.index_select(0, idx[c:d])).to(compute_dtype)
                     ls, u, ws = _cand_logprobs(w, h, rid, bias, s_scale, s_cap, inv_t, sd)
                     row, dz = _jsd_chunk(ls, lt, beta, grad)
                     total += row.sum(dtype = acc)
                     if not grad:
+                        del ws, ls, lt, dz, row, u
                         continue
                     dz.mul_(factor)
                     if u is not None:
@@ -3118,7 +3141,7 @@ def _jsd_cand_impl(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divis
                     if need_w:
                         acc_w.index_add_(0, rid.reshape(-1),
                                          (dz.to(acc_w.dtype).unsqueeze(-1) * h.to(acc_w.dtype).unsqueeze(1)).reshape(-1, H))
-                    del ws, ls, lt, dz, dzc, row
+                    del ws, ls, lt, dz, dzc, row, u
     loss = (total / divisor.to(acc)).float()
     grad_w = acc_w.to(weight.dtype) if need_w else hidden.new_empty(0)
     grad_b = acc_b.to(bias.dtype) if need_b else hidden.new_empty(0)
@@ -3468,6 +3491,7 @@ def fused_linear_logprobs(
     is_top1_half_logits = False,
     score_ids = None,
     return_score_tail = False,
+    return_score_entropy = False,
 ):
     """Per-token log_softmax(transform(hidden @ weight.T + bias) / temperature)[targets], float32 [...].
 
@@ -3476,6 +3500,7 @@ def fused_linear_logprobs(
     is_top1_half_logits, as TRL <= 1.14; else fp32 as TRL 1.15).
 
     ``score_ids`` [..., K] (-1 pads): also returns ``score_logps`` [..., K], normalized as logps (0 where invalid).
+    ``return_score_entropy``: append detached full-vocab entropy, zero where no valid target or score id remains.
     ``return_score_tail``: also returns log(1 - sum of the distinct score ids' p) [...] (a top-K tail bucket; 0 for rows
     without ids), summed over the other vocabulary ids (one extra GEMM) with its own gradient, so it stays accurate
     when the ids hold nearly all the mass."""
@@ -3493,6 +3518,8 @@ def fused_linear_logprobs(
     lazy = entropy_requires_grad is None
     ent_grad = bool(return_entropy) and (lazy or bool(entropy_requires_grad))
     head_grad = need_w or need_b
+    if return_score_entropy and score_ids is None:
+        raise ValueError("Unsloth: fused_linear_logprobs return_score_entropy needs score_ids.")
     if return_score_tail and score_ids is None:
         raise ValueError("Unsloth: fused_linear_logprobs return_score_tail needs score_ids.")
     if score_ids is not None:
@@ -3502,15 +3529,19 @@ def fused_linear_logprobs(
         K = score_ids.shape[-1]
         if tuple(score_ids.shape[:-1]) != tuple(lead):
             raise ValueError(f"Unsloth: score_ids {tuple(score_ids.shape)} must be targets {tuple(lead)} + [K].")
-        logps, score, tail = getattr(torch.ops.unsloth_zoo, _SCORE_OP)(
+        result = getattr(torch.ops.unsloth_zoo, _SCORE_OP)(
             hidden2, weight, bias, targets2, mask2, score_ids.reshape(-1, K).to(device), float(temperature),
             float(logit_scale_multiply or 0.0), float(logit_scale_divide or 0.0), float(logit_softcapping or 0.0),
             _compute_dtype(hidden, weight), need_h, need_w, need_b,
             int(rows_per_chunk or 0) or -int(max_rows_per_chunk or 0), bool(return_score_tail),
-        )[:3]
+            bool(return_score_entropy),
+        )
+        logps, score, tail = result[:3]
         out_device = hidden.device
         out = (logps.reshape(lead).to(out_device), score.reshape(tuple(lead) + (K,)).to(out_device))
-        return out + (tail.reshape(lead).to(out_device),) if return_score_tail else out
+        if return_score_tail:
+            out = out + (tail.reshape(lead).to(out_device),)
+        return out + (result[-1].reshape(lead).to(out_device),) if return_score_entropy else out
     want_u = _FORWARD_GRAD and need_h and not head_grad and (not ent_grad or lazy)
     logps, ent, mean, lssp, top1, u, lse, _, _, _, _ = getattr(torch.ops.unsloth_zoo, _LP_OP)(
         hidden2, weight, bias, targets2, mask2, float(temperature),
@@ -3576,11 +3607,18 @@ def fused_linear_jsd(
         raise ValueError(f"Unsloth: GKD student vocabulary {student_weight.shape[0]} != teacher vocabulary "
                          f"{teacher_weight.shape[0]}.")
     device = student_weight.device
-    hidden2 = student_hidden.reshape(-1, student_hidden.shape[-1]).to(device)
-    t_hidden2 = teacher_hidden.detach().reshape(-1, teacher_hidden.shape[-1])
-    if t_hidden2.shape[0] != hidden2.shape[0]:
-        raise ValueError(f"Unsloth: GKD student has {hidden2.shape[0]} rows, teacher {t_hidden2.shape[0]}.")
-    keep = torch.ones(hidden2.shape[0], device = device, dtype = torch.bool)
+    def prepare_rows(x):
+        if candidate_k is None and x.ndim == 3 and x.shape[0] > 1 and not x.is_contiguous():
+            return x, x.shape[0] * x.shape[1]
+        flat = x.reshape(-1, x.shape[-1])
+        return flat, flat.shape[0]
+
+    hidden2, n_student = prepare_rows(student_hidden)
+    hidden2 = hidden2.to(device)
+    t_hidden2, n_teacher = prepare_rows(teacher_hidden.detach())
+    if n_teacher != n_student:
+        raise ValueError(f"Unsloth: GKD student has {n_student} rows, teacher {n_teacher}.")
+    keep = torch.ones(n_student, device = device, dtype = torch.bool)
     if mask is not None:
         keep = keep & (mask.reshape(-1).to(device) != 0)
     if labels is not None:

@@ -1116,7 +1116,8 @@ def _r2_store_forward():
     for layer_index, routed in capture.items():
         if layer_index < width and routed.shape == (rows * T, k):
             full[:, layer_index] = routed.to("cpu", torch.int16)
-    full = full.numpy().copy()  # numpy: forwards under inference_mode make inference tensors
+    # numpy: inference_mode makes inference tensors. No copy needed: fancy indexing below copies per row.
+    full = full.numpy()
     pad = _STATE.pad_token_id
     ids_list = ids.tolist()
     mask_list = None
@@ -1133,11 +1134,22 @@ def _r2_store_forward():
         tokens = [ids_list[row][c] for c in cols]
         exact = tuple(tokens)
         # The first forward of a row after the rollout is pi_old's: later ones never overwrite it.
-        _STATE.r2_exact.setdefault(exact, full[[c + row * T for c in cols]])
+        exact_rows = _STATE.r2_exact.get(exact, None)
+        new_exact = exact_rows is None
+        if new_exact:
+            exact_rows = _STATE.r2_exact[exact] = full[[c + row * T for c in cols]]
         # An interior pad id is an attended eos: its stripped key ([7, eos, 9] -> [7, 9]) names another sequence.
         if pad is None or not _interior_pad(tokens, pad):
-            kept = [c for c, t in zip(cols, tokens) if pad is None or t != pad]
-            _STATE.r2_unpadded.setdefault(_make_key(tokens, pad), full[[c + row * T for c in kept]])
+            key = _make_key(tokens, pad)
+            if key not in _STATE.r2_unpadded:
+                if new_exact:
+                    # Only edge pads remain here: share a slice of the exact rows (lookups only read).
+                    real = [i for i, t in enumerate(tokens) if pad is None or t != pad]
+                    rows_kept = exact_rows[real[0] : real[-1] + 1] if real else exact_rows[:0]
+                else:
+                    kept = [c for c, t in zip(cols, tokens) if pad is None or t != pad]
+                    rows_kept = full[[c + row * T for c in kept]]
+                _STATE.r2_unpadded[key] = rows_kept
         stored += 1
     for table in (_STATE.r2_exact, _STATE.r2_unpadded):
         while len(table) > _MAX_R2_ROWS:
@@ -1322,6 +1334,8 @@ def _pick_recorded(layer_index, ids2, signature, layer_input):
         # No replay: recompute as it ran; non-reentrant checkpoint rejects extra saved tensors.
         return _NATURAL
     fp = _fingerprint(ids2)
+    if len(candidates) == 1:
+        return _pick_only(candidates[0], fp)
     match = (torch.stack([c[0] for c in candidates]) == fp).flatten(1).all(-1)
     if torch.is_tensor(layer_input):
         # Most-shared-address forward wins; mask, as compiled addresses are known at run time.
@@ -1357,6 +1371,21 @@ def _pick_recorded(layer_index, ids2, signature, layer_input):
         else torch.full(forced.shape, float("nan"), dtype = torch.float32, device = forced.device)
         for c in candidates
     ]).index_select(0, pick.to(forced.device))[0]
+    return forced, valid, weights
+
+
+def _pick_only(record, fp):
+    # Sole candidate: address mask, signature tie-break and agreement are no-ops, so only its natural routing decides.
+    match = (record[0] == fp).all()
+    forced = record[1].clone()
+    valid = record[2] & match
+    if len(record) <= 5 or record[5] is None:
+        return forced, valid
+    weights = record[5]
+    if weights.shape == forced.shape:
+        weights = weights.to(forced.device, torch.float32, copy = True)
+    else:
+        weights = torch.full(forced.shape, float("nan"), dtype = torch.float32, device = forced.device)
     return forced, valid, weights
 
 

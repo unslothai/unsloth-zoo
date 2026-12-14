@@ -184,6 +184,36 @@ def test_split_absolute_and_hub_cache_gguf_files_are_indexed(tmp_path, monkeypat
     assert _disk.checkpoint_index(_Named(str(folder), "other.gguf")) is None
 
 
+@_tier
+def test_the_loaded_gguf_source_is_indexed_when_the_hub_lookup_misses(tmp_path, monkeypatch):
+    layers = _layers(4)
+    tensors = list(_tensors(layers).items())
+    folder = tmp_path / "custom_cache" / "snap"
+    folder.mkdir(parents = True)
+    names = [f"m-Q4_K_M-{i:05d}-of-00002.gguf" for i in (1, 2)]
+    _write_gguf(str(folder / names[0]), dict(tensors[:6]))
+    _write_gguf(str(folder / names[1]), dict(tensors[6:]))
+    hub = types.SimpleNamespace(try_to_load_from_cache = lambda repo, fname, revision = None: None)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    model = _Named("org/m-GGUF", names[0])
+    assert _disk.checkpoint_index(model) is None
+    model._unsloth_gguf_source = str(folder / names[0])
+    index = _disk.checkpoint_index(model)
+    assert index is not None and [os.path.basename(f.path) for f in index.files] == names
+    params = _params(layers[3])
+    layout, size = _layout(params)
+    region = _disk.inplace_region(index, params, layout, size)
+    assert region.ckpt_bytes == sum(p.data.nbytes for p in params) and region.written == 0
+    _check_region(region, params, layout)
+    dense = _Named("org/m-GGUF", names[0])
+    dense._unsloth_gguf_source = str(folder / names[0])
+    dense._unsloth_gguf_load_args["gguf_packed"] = False
+    assert _disk.checkpoint_index(dense) is None
+    gone = _Named(str(folder), names[0])
+    gone._unsloth_gguf_source = str(tmp_path / "gone.gguf")
+    assert len(_disk.checkpoint_index(gone).files) == 2
+
+
 def test_split_gguf_shards_are_found_whatever_the_suffix_case(tmp_path):
     names = [f"M-Q4_K_M-{i:05d}-of-00002.GGUF" for i in (1, 2)]
     for name in names:

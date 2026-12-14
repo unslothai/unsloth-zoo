@@ -367,6 +367,60 @@ def test_tp_rng_sync_and_divergence_check(tmp_path):
         assert "generated different tokens" in out["diverged"]
 
 
+
+_AGREE_WORKER = """
+    import json, os, sys, types
+    import torch
+    import torch.distributed as dist
+    import unsloth_zoo.vllm_utils as vu
+    dist.init_process_group("gloo")
+    rank = dist.get_rank()
+    group = types.SimpleNamespace(world_size = 2, cpu_group = None)
+    C = lambda tokens, finish = "length", stop = None, index = 0: types.SimpleNamespace(
+        token_ids = tokens, finish_reason = finish, stop_reason = stop, index = index)
+    R = lambda *completions: types.SimpleNamespace(outputs = list(completions))
+    same = [R(C([1, 2])), R(C([3]))]
+    cases = {
+        "equal": (same, same),
+        "none": ([], []),
+        "tokens": (same, [R(C([1, 2])), R(C([4]))]),
+        "grouping": ([R(C([1])), R(C([2], index = 0))], [R(C([1]), C([2], index = 0))]),
+        "empty_request": ([], [R()]),
+        "finish_reason": ([R(C([1], "stop"))], [R(C([1], "length"))]),
+        "stop_reason": ([R(C([1], "stop", 7))], [R(C([1], "stop", None))]),
+    }
+    calls = []
+    for name in ("all_gather", "all_gather_object"):
+        original = getattr(dist, name)
+        def counting(*a, _name = name, _original = original, **k):
+            calls.append(_name); return _original(*a, **k)
+        setattr(dist, name, counting)
+    report = {}
+    for name, (a, b) in cases.items():
+        calls.clear()
+        try:
+            vu._check_tp_outputs_agree(group, a if rank == 0 else b)
+            report[name] = [True, list(calls)]
+        except RuntimeError as e:
+            assert "generated different tokens" in str(e)
+            report[name] = [False, list(calls)]
+    json.dump(report, open(os.path.join(sys.argv[1], "r%d.json" % rank), "w"))
+    dist.destroy_process_group()
+"""
+
+
+def test_tp_outputs_agree_frames_requests_and_stop_reasons(tmp_path):
+    """Regrouped completions, an empty request and changed stop reasons count as divergence; one fixed size gather."""
+    r = _torchrun(tmp_path, _AGREE_WORKER)
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+    expect = {"equal": True, "none": True, "tokens": False, "grouping": False, "empty_request": False,
+              "finish_reason": False, "stop_reason": False}
+    for i in range(2):
+        report = json.load(open(tmp_path / f"r{i}.json"))
+        assert {k: v[0] for k, v in report.items()} == expect
+        assert all(v[1] == ["all_gather"] for v in report.values()), report
+
+
 def test_tp_group_generate_concatenates_per_prompt_lora_requests(monkeypatch):
     class Group:
         world_size, rank_in_group, cpu_group = 2, 1, None
@@ -459,6 +513,62 @@ def test_tp_equal_inputs_ignore_tensor_bearing_lora_requests(tmp_path):
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
     for i in range(2):
         assert json.load(open(tmp_path / f"r{i}.json")) == {"same": True, "differ": False}
+
+
+_DIGEST_WORKER = """
+    import json, os, pickle, sys, types
+    import torch.distributed as dist
+    import unsloth_zoo.vllm_utils as vu
+    dist.init_process_group("gloo")
+    rank, world = dist.get_rank(), dist.get_world_size()
+    group = types.SimpleNamespace(world_size = world, cpu_group = None)
+    received = []
+    original = dist.all_gather_object
+    def counting(out, obj, group = None):
+        original(out, obj, group = group)
+        received.append(sum(len(pickle.dumps(x)) for i, x in enumerate(out) if i != rank))
+    dist.all_gather_object = counting
+    # TRL's vllm_tensor_parallel_size > 1 hands every rank the same gathered token prompts.
+    shared = [{"prompt_token_ids": list(range(1000, 1000 + 4096))} for _ in range(16)]
+    own = [{"prompt_token_ids": [rank] * 4096}]
+    steps = []
+    for prompts in (shared, shared, shared, own, shared, shared):
+        received.clear()
+        gathered, same = vu._tp_group_equal_inputs(group, (prompts, None, 1, None))
+        rows = None if gathered is None else [p["prompt_token_ids"][0] for x in gathered for p in x[0]]
+        steps.append({"same": same, "bytes": sum(received), "calls": len(received), "rows": rows if not same else None})
+    json.dump(steps, open(os.path.join(sys.argv[1], "r%d.json" % rank), "w"))
+    dist.destroy_process_group()
+"""
+
+
+@pytest.mark.parametrize("nproc", [2, 4])
+def test_tp_equal_inputs_exchange_a_digest_once_ranks_matched(tmp_path, nproc):
+    """Equal inputs: after the first full gather, ranks exchange a digest, not every rank's prompt list."""
+    r = _torchrun(tmp_path, _DIGEST_WORKER, nproc = nproc)
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+    full = None
+    for i in range(nproc):
+        steps = json.load(open(tmp_path / f"r{i}.json"))
+        assert [s["same"] for s in steps] == [True, True, True, False, True, True]
+        full = steps[0]["bytes"]
+        assert full > 100_000 * (nproc - 1) and steps[0]["calls"] == 1
+        # Digest only: no full prompt list crosses ranks.
+        for k in (1, 2, 5):
+            assert steps[k]["calls"] == 1 and steps[k]["bytes"] < 200 * nproc, steps[k]
+        # Unequal inputs after a match: digest, then the full gather, concatenated in rank order.
+        assert steps[3]["calls"] == 2 and steps[3]["rows"] == list(range(nproc))
+        # Back on equal inputs, the first call is a full gather again.
+        assert steps[4]["calls"] == 1 and steps[4]["bytes"] >= full
+
+
+def test_tp_equal_inputs_digest_opt_out(tmp_path):
+    r = _torchrun(tmp_path, _DIGEST_WORKER, UNSLOTH_VLLM_TP_INPUT_DIGEST = "0")
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+    for i in range(2):
+        steps = json.load(open(tmp_path / f"r{i}.json"))
+        assert [s["same"] for s in steps] == [True, True, True, False, True, True]
+        assert all(s["calls"] == 1 and s["bytes"] > 4096 for s in steps)
 
 
 _SCHEDULER_WORKER = """

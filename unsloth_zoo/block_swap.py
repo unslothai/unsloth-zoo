@@ -1193,6 +1193,8 @@ class _Block:
         buf, owner = mod.read_bytes(self.disk_store, self.disk["base"], c.nbytes if c is not None else self.nbytes())
         if c is not None:
             buf = _codec().decode_region_cpu(c, buf)
+            # The decoder allocated independent CPU storage, so the encoded read can be released before the copies.
+            owner = None
         out = []
         for shape, dt, _, off in self.sig:
             n = torch.Size(shape).numel() * torch.empty(0, dtype = dt).element_size()
@@ -1254,12 +1256,9 @@ class _Block:
         d = next(iter(self.sizes))
         c = self.codec.get(d)
         n = self.stored_bytes()
-        with _no_inference_mode():
-            buf, owner = mod.read_bytes(self.disk_store, self.disk["base"], n)
-        # In the caller's mode, like pack(): the arena is an inference tensor when installed under inference_mode.
+        # Copies run in the caller's mode: the arena is an inference tensor when installed under inference_mode.
         with torch.no_grad():
-            region[:n].copy_(buf[:n])
-        del buf, owner
+            mod.read_into(self.disk_store, self.disk["base"], n, region)
         self.host_buf = {d: region[:n]}
         self.host = [None if c is not None else
                      region[off:off + torch.Size(shape).numel() * torch.empty(0, dtype = dt).element_size()]

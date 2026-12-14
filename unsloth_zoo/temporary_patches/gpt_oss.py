@@ -46,6 +46,7 @@ from importlib.metadata import version as importlib_version
 from unsloth_zoo.decode_graph_state import in_graph_generate as _in_graph_generate
 from unsloth_zoo.utils import Version, _class_source
 from unsloth_zoo.mxfp4_dequant import is_mxfp4_expert_param
+from unsloth_zoo.packed_experts import is_new_packed_expert_param
 try:
     from .moe_router_triton import fused_route_or_none as _fused_route_or_none
 except Exception:
@@ -2537,6 +2538,11 @@ def _has_packed_bnb4bit_experts(experts):
     return False
 
 
+def _byte_packed_not_mxfp4(param):
+    """A byte-backed packed expert stack (block FP8, NVFP4, MXFP8); MXFP4 has its own decode below."""
+    return param.dtype == torch.uint8 and is_new_packed_expert_param(param) and not is_mxfp4_expert_param(param)
+
+
 def moe_forward_inference_bf16(self, hidden_states):
     """Wrapper that extracts weights from ParameterModule before calling the compiled kernel."""
     out = _mxfp4_ogs_decode(self, hidden_states)
@@ -2566,6 +2572,11 @@ def moe_forward_inference_bf16(self, hidden_states):
         down_proj = down_proj.get_param()
     elif hasattr(down_proj, "weight"):
         down_proj = down_proj.weight
+
+    if _byte_packed_not_mxfp4(gate_up_proj) or _byte_packed_not_mxfp4(down_proj):
+        # Block FP8 / NVFP4 / MXFP8 stacks hold uint8 codes the bmm kernel cannot read; the module forward dequantizes.
+        out = self(hidden_states)
+        return out[0] if isinstance(out, tuple) else out
 
     if (
         is_mxfp4_expert_param(gate_up_proj) and is_mxfp4_expert_param(down_proj)

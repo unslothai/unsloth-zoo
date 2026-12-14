@@ -168,9 +168,12 @@ def _gather_bucket(dist, bucket, out):
         chunk = padded[dim]
         # Copies into a preallocated result, not torch.cat: autocast would retype cat's inputs.
         full = torch.empty(t.shape, dtype = t.dtype, device = device)
-        for r in range(world):
-            size = max(0, min(chunk, n - r * chunk))
-            if size:
-                piece = recv[r, offset:offset + nbytes].view(t.dtype).view(padded).narrow(dim, 0, size)
-                full.narrow(dim, r * chunk, size).copy_(piece)
+        # Receive rows are strided by the bucket width (alignment holes included), so view, never reshape.
+        whole, tail = divmod(n, chunk)
+        tiles = recv[:, offset:offset + nbytes].view(t.dtype).view(world, *padded)
+        if whole:
+            dst = full.narrow(dim, 0, whole * chunk).unflatten(dim, (whole, chunk))
+            dst.copy_(tiles[:whole].movedim(0, dim))
+        if tail:
+            full.narrow(dim, whole * chunk, tail).copy_(tiles[whole].narrow(dim, 0, tail))
         out[i] = full

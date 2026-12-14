@@ -166,6 +166,28 @@ def test_frozen_head_and_no_grad():
     torch.testing.assert_close(s2, s.detach())
 
 
+@pytest.mark.parametrize("tail", [False, True])
+def test_detached_score_entropy(tail):
+    h, w, b, t, ids, mask, _, _ = _case(91, 7, torch.float32, bias = True)
+    h.requires_grad_()
+    w.requires_grad_()
+    t[2] = -1  # No valid score id or target in this row.
+    kw = dict(score_ids = ids, return_score_tail = tail, bias = b, mask = mask, temperature = 0.8)
+    before = fl.CALLS["score_logprobs"]
+    joined = fl.fused_linear_logprobs(h, w, t, return_score_entropy = True, **kw)
+    assert fl.CALLS["score_logprobs"] == before + 1
+    assert not joined[-1].requires_grad
+    lp = ((h.detach().double() @ w.detach().double().t() + b.double()) / 0.8).log_softmax(-1)
+    active = mask & (((t >= 0) & (t < V)) | ((ids >= 0) & (ids < V)).any(-1))
+    ref = torch.where(active, -(lp.exp() * lp).sum(-1), 0.0)
+    torch.testing.assert_close(joined[-1].double(), ref, rtol = 2e-5, atol = 2e-5)
+    old = fl.fused_linear_logprobs(h, w, t, **kw)
+    torch.testing.assert_close(joined[:-1], old)
+    def grads(values):
+        return torch.autograd.grad(sum(x.sum() for x in values), (h, w))
+    torch.testing.assert_close(grads(joined[:-1]), grads(old))
+
+
 def test_rejects_extras_and_bad_shape():
     h, w, b, t, ids, mask, gw, gt = _case(6, 4, torch.float32)
     with pytest.raises(ValueError):
@@ -429,3 +451,55 @@ def test_score_tail_honours_rows_per_chunk(monkeypatch):
     ids = torch.randint(0, 64, (40, 3), generator = g).to(DEV)
     fl.fused_linear_logprobs(h, w, ids[:, 0], score_ids = ids, return_score_tail = True, rows_per_chunk = 4)
     assert rows_seen and max(rows_seen) <= 4, rows_seen
+
+
+def _score_tail_reference(hidden, weight, bias, ids, inset, inv_t, scale, cap, compute_dtype, half_logits):
+    x = fl._mm_fp32(hidden.to(compute_dtype), weight.to(compute_dtype).t())
+    if half_logits:
+        x = x.to(compute_dtype).to(fl._stat_dtype(compute_dtype))
+    if bias is not None:
+        x = x + bias.to(x.dtype)
+    z = fl._torch_transform(x, scale, cap)[0] * inv_t
+    lse_in = torch.where(inset, z.gather(1, ids), -math.inf).logsumexp(-1)
+    z = z.scatter_reduce(1, ids, torch.where(inset, -math.inf, math.inf).to(z.dtype), "amin")
+    out = -torch.nn.functional.softplus(lse_in - torch.logsumexp(z, -1))
+    return out.clamp_min(math.log(torch.finfo(torch.float32).tiny))
+
+
+@pytest.mark.parametrize("dtype, half_logits", [(torch.float32, False), (torch.float64, False),
+                                                (torch.bfloat16, True), (torch.float16, True)])
+@pytest.mark.parametrize("bias, scale, cap, T", [(False, 1.0, 0.0, 1.0), (True, 0.5, 30.0, 0.7),
+                                                  (True, 1.0, 0.5, 1.0)])
+@pytest.mark.parametrize("rows", [0, 3])
+def test_score_tail_in_place_transform_matches_out_of_place(dtype, half_logits, bias, scale, cap, T, rows):
+    g = torch.Generator().manual_seed(3)
+    h = (torch.randn(9, H, generator = g) * 2).to(dtype)
+    w = torch.randn(V, H, generator = g).to(dtype)
+    b = torch.randn(V, generator = g).to(dtype) if bias else None
+    ids = torch.randint(0, V, (9, 5), generator = g)
+    inset = torch.rand(9, 5, generator = g) > 0.3
+    got = fl._score_tail(h, w, b, ids, inset, 1.0 / T, scale, cap, dtype, half_logits, rows)
+    step = rows or h.shape[0]
+    ref = torch.cat([_score_tail_reference(h[a:a + step], w, b, ids[a:a + step], inset[a:a + step], 1.0 / T, scale,
+                                           cap, dtype, half_logits) for a in range(0, h.shape[0], step)])
+    assert torch.equal(got, ref)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_score_tail_reduces_in_place_with_full_and_empty_supports(dtype):
+    # The tail reduction reuses the masked projection tile: a row whose ids cover the whole vocabulary must still
+    # reduce to -inf (then the clamp), a row without ids to 0, and large logits must not overflow the exp.
+    g = torch.Generator().manual_seed(5)
+    h = (torch.randn(4, H, generator = g) * 40).to(dtype)
+    w = torch.randn(V, H, generator = g).to(dtype)
+    ids = torch.randint(0, V, (4, V), generator = g)
+    ids[0] = torch.arange(V)
+    inset = torch.ones(4, V, dtype = torch.bool)
+    inset[1] = False
+    inset[2, V // 2:] = False
+    inset[3, 1:] = False
+    got = fl._score_tail(h, w, None, ids, inset, 1.0, 1.0, 0.0, dtype, False, 0)
+    ref = _score_tail_reference(h, w, None, ids, inset, 1.0, 1.0, 0.0, dtype, False)
+    assert torch.equal(got, ref)
+    assert got[0] == math.log(torch.finfo(torch.float32).tiny)
+    assert got[1] == 0
