@@ -511,6 +511,7 @@ jobs:
               tests/test_vllm_flashinfer_survives_spawn.py \
               tests/test_vllm_weights_memory_usage.py \
               tests/test_sft_prepare_dataset_double_bos.py \
+              tests/test_sft_prepare_dataset_prompt_completion_boundary.py \
               tests/test_moe_preprocess_weight_transpose.py \
               tests/test_relative_imports_resolve.py \
               tests/test_grpo_mask_truncated_rows.py \
