@@ -142,6 +142,14 @@ def test_deepseek_v3_results_after_an_unclosed_call_are_masked(monkeypatch, last
     assert _trained(DEEPSEEK, text, user, assistant, eos = eos, last_response_only = last_response_only) == expected
 
 
+def test_deepseek_r1_row_keeps_its_wrapper_under_a_v3_1_template(monkeypatch):
+    monkeypatch.setattr(_Tokenizer, "chat_template", "<｜tool▁output▁end｜>", raising = False)
+    user, assistant, eos = DEEPSEEK[:3]
+    text = (f"{user}Q{assistant}CALL{eos}<｜tool▁outputs▁begin｜><｜tool▁output▁begin｜>R1<｜tool▁output▁end｜>\n"
+        f"<｜tool▁output▁begin｜>R2<｜tool▁output▁end｜><｜tool▁outputs▁end｜>ANSWER{eos}")
+    assert _trained(DEEPSEEK, text, user, assistant, eos = eos) == f"CALL{eos}ANSWER{eos}"
+
+
 TOOLS = [{"type": "function", "function": {
     "name": "multiply", "description": "Multiply.",
     "parameters": {"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}},

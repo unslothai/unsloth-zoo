@@ -1150,14 +1150,11 @@ def train_on_responses_only(
         ("[/TOOL_RESULTS]", "<｜tool▁outputs▁end｜>", "<｜tool▁output▁end｜>") if t in token_ids]
     resume_stop_ids = frozenset(inner_stop_ids) | {token_ids.get(t) for t in
         ("[TOOL_RESULTS]", "<｜tool▁outputs▁begin｜>", "<｜tool▁output▁begin｜>", "<｜tool▁outputs▁end｜>")}
+    # R1 wraps all results once: a row holding its opener resumes only after the outer closer. R1 and V3.1 share
+    # a vocab, so a packed chunk with neither wrapper marker follows the tokenizer's template.
     r1_outputs = (token_ids.get("<｜tool▁outputs▁begin｜>"), token_ids.get("<｜tool▁outputs▁end｜>"))
-    # R1 and V3.1 share a vocab, so the template decides: a packed chunk may hold neither wrapper marker.
     _template = getattr(processor, "chat_template", None) or getattr(tokenizer, "chat_template", None)
-    if r1_outputs[1] is not None and _template:
-        _template = str(_template)
-        if "<｜tool▁outputs▁end｜>" in _template: resume_ids = [r1_outputs[1]]
-        else: resume_ids = [i for i in resume_ids if i != r1_outputs[1]]
-        r1_outputs = (None, None)
+    r1_template = r1_outputs[1] is not None and "<｜tool▁outputs▁end｜>" in str(_template or "")
     # Harmony (gpt-oss): the auto-detected marker is the final channel, but a tool call
     # "<|start|>assistant to=functions.x ... <|call|>" is the model's output too.
     harmony_call = None
@@ -1493,7 +1490,7 @@ def train_on_responses_only(
                 j += 1
             pass
 
-            if r1_outputs[0] is not None and r1_outputs[0] in input_ids: resume_id = r1_outputs[1]
+            if r1_template or (r1_outputs[0] is not None and r1_outputs[0] in input_ids): resume_id = r1_outputs[1]
             else: resume_id = next((i for i in resume_ids if i in input_ids), None)
             if resume_id is not None:
                 for c in [i for i, t in enumerate(input_ids) if t == resume_id]:
