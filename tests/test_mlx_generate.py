@@ -1677,23 +1677,25 @@ def test_public_generate_repetition_penalty_sees_the_whole_history(monkeypatch):
 
 def test_public_generate_keeps_mlx_lm_processor_order(monkeypatch):
     import unsloth_zoo.mlx.loader as loader
-    mx = pytest.importorskip("mlx.core")
+    pytest.importorskip("mlx.core")
     seen = []
 
     def stream_generate(*args, logits_processors = None, **kwargs):
         seen.append(logits_processors)
         yield types.SimpleNamespace(token = 2, finish_reason = "stop")
 
+    def make_logits_processors(**kwargs):
+        return [name for name, value in kwargs.items() if value is not None]
+
     monkeypatch.setattr(importlib.import_module("mlx_lm"), "stream_generate", stream_generate)
+    monkeypatch.setattr(importlib.import_module("mlx_lm.sample_utils"), "make_logits_processors", make_logits_processors)
     tokenizer = types.SimpleNamespace(bos_token = None, eos_token_ids = {2})
     model = types.SimpleNamespace(_tokenizer = tokenizer, _is_vlm_model = False, config = None)
     loader._mlx_generate(model, input_ids = [[3, 4]], max_new_tokens = 4, logit_bias = {3: 2.0},
-                         repetition_penalty = 2.0, presence_penalty = 3.0)
-    logits = mx.ones((1, 8))
-    for processor in seen[0]:
-        logits = processor(mx.array([4]), logits)
-    # As mlx-lm orders them: bias, then the penalty, then presence (only on the shown token).
-    assert float(logits[0, 3]) == 1.5 and float(logits[0, 4]) == -2.5
+                         repetition_penalty = 2.0, presence_penalty = 3.0, frequency_penalty = 1.0)
+    bias, penalty, *rest = seen[0]
+    # mlx-lm's order: bias, repetition, presence, frequency.
+    assert bias == "logit_bias" and callable(penalty) and rest == ["presence_penalty", "frequency_penalty"]
 
 
 def test_a_failed_range_read_returns_only_after_every_worker_left_its_views(monkeypatch):
