@@ -1059,20 +1059,19 @@ def _count_items_for_sft_loss(trainer):
     return True
 
 
-def _tokenize_text_row(example, tokenizer, field, eos, ends):
+def _tokenize_text_row(example, tokenizer, field, eos, ends, auto_eos):
     text = example[field]
     bos = tokenizer.bos_token
     add_special_tokens = not (bos and text.startswith(bos))
-    if eos and not text.rstrip().endswith(ends):
+    # A tokenizer appending EOS itself only does so with add_special_tokens on.
+    if eos and not (auto_eos and add_special_tokens) and not text.rstrip().endswith(ends):
         text = text + eos
     return {"input_ids": tokenizer(text, add_special_tokens = add_special_tokens)["input_ids"]}
 
 
 def _tokenize_text_rows(dataset, processing_class, args, formatting_func):
-    """Plain-text rows tokenized as the GPU route's sft_prepare_dataset does: text that already starts with BOS (a
-    chat template's output) gets no second one, and text already ending in a special token (a ChatML row ends in
-    `<|im_end|>` and a newline) gets no EOS. Stock TRL adds both. TRL still builds labels, truncates and packs;
-    every other dataset shape is left to it."""
+    """Text rows tokenized as the GPU route's sft_prepare_dataset: no second BOS on text starting with one, no EOS
+    after a trailing special token (ChatML ends `<|im_end|>\n`). TRL still builds labels, truncates and packs."""
     from datasets import Dataset
     from transformers import PreTrainedTokenizerBase
     field = getattr(args, "dataset_text_field", None) or "text"
@@ -1090,11 +1089,12 @@ def _tokenize_text_rows(dataset, processing_class, args, formatting_func):
     eos = processing_class.eos_token
     ends = tuple(t for t in processing_class.all_special_tokens if isinstance(t, str) and t)
     ends += tuple(str(t) for t in processing_class.added_tokens_decoder.values() if getattr(t, "special", False))
+    auto_eos = False
     if eos:
         ends += (eos,)
-        if processing_class("a")["input_ids"][-1:] == [processing_class.eos_token_id]:
-            eos = None  # the tokenizer appends EOS itself
-    map_kwargs = {"fn_kwargs": {"tokenizer": processing_class, "field": field, "eos": eos, "ends": ends}}
+        auto_eos = processing_class("a")["input_ids"][-1:] == [processing_class.eos_token_id]
+    fn_kwargs = {"tokenizer": processing_class, "field": field, "eos": eos, "ends": ends, "auto_eos": auto_eos}
+    map_kwargs = {"fn_kwargs": fn_kwargs}
     if isinstance(dataset, Dataset):
         map_kwargs["num_proc"] = args.dataset_num_proc
     return dataset.map(_tokenize_text_row, **map_kwargs)

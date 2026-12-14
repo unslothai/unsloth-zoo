@@ -1903,10 +1903,10 @@ def test_cpu_lora_sft_end_to_end(tmp_path, serial_spawn):
     assert done.returncode == 0 and "CPU_SFT_OK" in done.stdout, (done.stdout[-3000:], done.stderr[-5000:])
 
 
-
-def test_cpu_sft_text_rows_keep_one_bos_and_one_eos(tmp_path):
-    """Chat-templated text already carries BOS and its own end token: the CPU SFTTrainer adds neither again (as the
-    GPU route's sft_prepare_dataset), while plain text still gets BOS and EOS. Stock TRL doubles both."""
+@pytest.mark.parametrize("single", ["<s> $A", "<s> $A </s>"])
+def test_cpu_sft_text_rows_keep_one_bos_and_one_eos(tmp_path, single):
+    """Chat-templated text keeps its own BOS and end token, plain text gets both once; stock TRL doubles them. A
+    tokenizer appending EOS itself (`<s> $A </s>`) skips it on BOS-led rows, which are tokenized without specials."""
     from datasets import Dataset
     from tokenizers import Tokenizer, models, pre_tokenizers, processors
     from transformers import PreTrainedTokenizerFast
@@ -1917,7 +1917,8 @@ def test_cpu_sft_text_rows_keep_one_bos_and_one_eos(tmp_path):
     vocab = {"<pad>": 0, "<unk>": 1, **{w: i + 2 for i, w in enumerate(words)}}
     backend = Tokenizer(models.WordLevel(vocab, unk_token = "<unk>"))
     backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
-    backend.post_processor = processors.TemplateProcessing(single = "<s> $A", special_tokens = [("<s>", vocab["<s>"])])
+    specials = [("<s>", vocab["<s>"]), ("</s>", vocab["</s>"])]
+    backend.post_processor = processors.TemplateProcessing(single = single, special_tokens = specials)
     tokenizer = PreTrainedTokenizerFast(tokenizer_object = backend, pad_token = "<pad>", unk_token = "<unk>",
                                         bos_token = "<s>", eos_token = "</s>", additional_special_tokens = ["<|im_end|>"])
     base = sft_trainer.SFTTrainer
@@ -1933,6 +1934,7 @@ def test_cpu_sft_text_rows_keep_one_bos_and_one_eos(tmp_path):
         ["<s>", "hi", "there", "</s>"],
         ["<s>", "hi", "<|im_end|>"],
     ], ids
+
 
 @pytest.mark.parametrize("requested, seen", [(1, None), (0, None), (None, None), (4, 4), (True, True), (-1, -1)])
 def test_serial_dataset_num_proc_maps_in_process(requested, seen):
