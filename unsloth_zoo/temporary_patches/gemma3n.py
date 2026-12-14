@@ -309,8 +309,8 @@ def _gemma3n_attention_forward_shared_kv(self, *args, **kwargs):
         if entry is not None and grad_enabled and stored is not None and stored[0].requires_grad:
             grad_key, grad_value = entry[1].grad, entry[2].grad
             if grad_key is not None or grad_value is not None:
-                grad_key = torch.zeros_like(stored[0]) if grad_key is None else grad_key.to(stored[0].dtype)
-                grad_value = torch.zeros_like(stored[1]) if grad_value is None else grad_value.to(stored[1].dtype)
+                grad_key = torch.zeros_like(stored[0]) if grad_key is None else grad_key.to(stored[0].device, stored[0].dtype)
+                grad_value = torch.zeros_like(stored[1]) if grad_value is None else grad_value.to(stored[1].device, stored[1].dtype)
                 attn_output = _Gemma3nInjectSharedKVGrad.apply(output[0], stored[0], stored[1], grad_key, grad_value)
                 output = (attn_output, *output[1:])
     return output
