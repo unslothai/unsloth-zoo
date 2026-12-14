@@ -1343,27 +1343,28 @@ def train_on_responses_only(
             return ""
         _ins = instruction_part.strip()
         _found, _inner = [], set()
-        # Two shapes split a turn into parts: reasoning then answer, and parallel tool calls. The turn end is read
-        # off both a final and a historical assistant message, since a template may close them differently.
-        for _reply, _first, _last in (({"reasoning_content": "rZ9", "content": "aZ9"}, "rZ9", "aZ9"),
-                                      ({"reasoning": "rZ9", "content": "aZ9"}, "rZ9", "aZ9"),
-                                      ({"content": "", "tool_calls": _calls}, "fnPartA", "fnPartB")):
-            _text = _render(_reply, (_probe, _first, _last), False)
-            _hist = _render(_reply, (_probe, _first, _last, _probe2), True)
+        # Shapes that split a turn into parts: reasoning then answer, parallel tool calls, text then calls. The turn
+        # end is read off a final and a historical assistant message, since a template may close them differently.
+        for _reply, _marks in (({"reasoning_content": "rZ9", "content": "aZ9"}, ("rZ9", "aZ9")),
+                               ({"reasoning": "rZ9", "content": "aZ9"}, ("rZ9", "aZ9")),
+                               ({"content": "", "tool_calls": _calls}, ("fnPartA", "fnPartB")),
+                               ({"content": "aZ9", "tool_calls": _calls}, ("aZ9", "fnPartA", "fnPartB"))):
+            _text = _render(_reply, (_probe,) + _marks, False)
+            _hist = _render(_reply, (_probe,) + _marks + (_probe2,), True)
             if _text.count(response_part) < 2 or not _hist: continue
-            # An inner part ends right before the last opener: after the previous part's content (or opener).
-            _part_end = _text[:_text.rfind(response_part)]
-            _part_end = _part_end[max(_part_end.rfind(x) + len(x) for x in (_probe, _first, _last, response_part, "rZ9")
-                                      if x in _part_end):]
+            _last = max(_marks, key = _text.rfind)
+            # Every inner part ends right before a later opener, after the previous part's content (or opener).
+            _part_ids, _at = set(), _text.find(response_part)
+            while (_at := _text.find(response_part, _at + 1)) != -1:
+                _seg = _text[:_at]
+                _seg = _seg[max(_seg.rfind(x) + len(x) for x in (_probe, response_part) + _marks if x in _seg):]
+                _part_ids |= set(tokenizer(_seg, add_special_tokens = False).input_ids) if _seg else set()
             _hist = _hist[_hist.rfind(_last) + len(_last) : _hist.find(_probe2)]
             if _ins and _ins in _hist: _hist = _hist[:_hist.rfind(_ins)]
             _ends = [_text[_text.rfind(_last) + len(_last):], _hist]
-            _part_ids = set(tokenizer(_part_end, add_special_tokens = False).input_ids) if _part_end else set()
-            _terminators = [{i for i in (tokenizer(t, add_special_tokens = False).input_ids if t else [])
-                             if i in special_ids} - _part_ids for t in _ends]
-            # Both shapes count: a template may close tool-call turns and text turns differently.
             # A shape rendered as parts but without a terminator of its own vetoes joining.
-            _found.extend(_terminators)
+            _found.extend({i for i in (tokenizer(t, add_special_tokens = False).input_ids if t else [])
+                           if i in special_ids} for t in _ends)
             _inner |= _part_ids
         # A plain reply has one part: it only adds the terminators it closes with.
         if _found:
@@ -1375,7 +1376,8 @@ def train_on_responses_only(
                     _found.append({i for i in tokenizer(_end, add_special_tokens = False).input_ids if i in special_ids} if _end else set())
         # Join only if every probed turn end keeps a terminator no inner part ends with.
         _found = [t - _inner for t in _found]
-        if _found and all(_found):
+        # An eos that also closes inner parts would end the turn at every part.
+        if _found and all(_found) and eos_token_id not in _inner:
             part_spans = True
             turn_end_ids |= set().union(*_found)
 

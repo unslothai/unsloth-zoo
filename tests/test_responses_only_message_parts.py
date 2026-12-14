@@ -749,5 +749,31 @@ def test_vision_collator_keeps_resolved_parts_when_its_processor_cannot_probe():
     assert "ANSWER" in tok.decode([i for i, label in zip(ids, labels) if label != -100])
 
 
+def _lead_and_calls_trained(tok):
+    calls = [{"type": "function", "function": {"name": name, "arguments": {}}} for name in ("fnone", "fntwo")]
+    msgs = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "LEAD", "tool_calls": calls}]
+    ids = tok(tok.apply_chat_template(msgs, tokenize = False), add_special_tokens = False).input_ids
+    fn = train_on_responses_only(None, tokenizer = tok, return_function = True, last_response_only = True)
+    labels = fn({"input_ids": [ids]})["labels"][0]
+    return tok.decode([i for i, label in zip(ids, labels) if label != -100])
+
+
+def test_eos_that_closes_every_part_keeps_the_lead_text():
+    tok = _tokenizer(INKLING_SPECIALS)
+    tok.eos_token = "<|end_message|>"
+    tok.chat_template = INKLING_EMPTY_TEXT
+    # eos ends every part, so the parts cannot be joined: the full marker keeps the lead text, as before.
+    assert "LEAD" in _lead_and_calls_trained(tok)
+
+
+def test_text_part_closer_is_not_a_turn_terminator():
+    tok = _tokenizer(INKLING_SPECIALS + ("<|end_text|>",))
+    tok.chat_template = INKLING_EMPTY_TEXT.replace(
+        "'<|message_model|><|content_text|>' + m['content'] + '<|end_message|>'",
+        "'<|message_model|><|content_text|>' + m['content'] + '<|end_text|>'")
+    trained = _lead_and_calls_trained(tok)
+    assert "LEAD" in trained and "fnone" in trained and "fntwo" in trained, trained
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v", "-s"]))
