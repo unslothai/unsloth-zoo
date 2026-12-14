@@ -485,5 +485,36 @@ def test_a_tool_call_turn_terminator_ends_the_turn():
     assert "ATWO" in trained and "fnone" not in trained, trained
 
 
+def test_shortened_marker_never_opens_a_system_message():
+    # User and tool have their own openers; system shares "<|start|>" with the model's messages.
+    tok = _tokenizer(TOOL_SHARED_SPECIALS + ("<|message_tool|>",))
+    tok.chat_template = TOOL_SHARED.replace("'<|start|>tool<|message|>'", "'<|message_tool|>'").replace(
+        "{%- if m['role'] == 'user' %}",
+        "{%- if m['role'] == 'system' %}{{ '<|start|>system<|message|>' + m['content'] + '<|eot|>' }}"
+        "{%- elif m['role'] == 'user' %}",
+    )
+    ins, res = get_chat_template_parts(tok)
+    msgs = [{"role": "system", "content": "SYSPROMPT"}, {"role": "user", "content": "Q"}, {"role": "assistant", "content": "AONE"}]
+    ids = tok(tok.apply_chat_template(msgs, tokenize = False), add_special_tokens = False).input_ids
+    fn = train_on_responses_only(None, instruction_part = ins, response_part = res, tokenizer = tok, return_function = True)
+    labels = fn({"input_ids": [ids]})["labels"][0]
+    trained = tok.decode([i for i, label in zip(ids, labels) if label != -100])
+    assert "AONE" in trained and "SYSPROMPT" not in trained, trained
+
+
+def test_a_plain_reply_terminator_ends_the_turn():
+    # Plain replies close with <|end_plain|>, reasoning and tool-call replies with <|content_model_end_sampling|>.
+    tok = _tokenizer(INKLING_SPECIALS + ("<|end_plain|>",))
+    tok.chat_template = INKLING.replace("{{ '<|content_model_end_sampling|>' }}",
+        "{{ '<|content_model_end_sampling|>' if (m['tool_calls'] is defined and m['tool_calls']) or "
+        "(m['reasoning_content'] is defined and m['reasoning_content']) else '<|end_plain|>' }}")
+    msgs = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "AONE"}, {"role": "assistant", "content": "ATWO"}]
+    ids = tok(tok.apply_chat_template(msgs, tokenize = False), add_special_tokens = False).input_ids
+    fn = train_on_responses_only(None, tokenizer = tok, return_function = True, last_response_only = True)
+    labels = fn({"input_ids": [ids]})["labels"][0]
+    trained = tok.decode([i for i, label in zip(ids, labels) if label != -100])
+    assert "ATWO" in trained and "AONE" not in trained, trained
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v", "-s"]))

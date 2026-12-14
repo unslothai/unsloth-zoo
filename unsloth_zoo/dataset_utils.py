@@ -473,12 +473,14 @@ def get_chat_template_parts(tokenizer):
                 # It must also never open a user or tool message: checked on a rendered call, result, answer, user.
                 _instr = instruction_part.lstrip()
                 # A tool header can carry the tool's name: a name of its own keeps it apart from the call.
-                _R, _TN = "⁠RESULTPROBE5m⁠", "⁠TOOLNAMEPROBE2x⁠"
+                _R, _TN, _S = "⁠RESULTPROBE5m⁠", "⁠TOOLNAMEPROBE2x⁠", "⁠SYSTEMPROBE7q⁠"
                 _full = ""
-                # Templates that check a result's name against its call get the call's name instead.
-                for _name in (_TN, _fn):
+                # Templates that check a result's name against its call get the call's name instead; a system
+                # message goes first unless the template refuses one.
+                for _sys, _name in ((True, _TN), (True, _fn), (False, _TN), (False, _fn)):
                     try:
                         _full = render_tok.apply_chat_template(
+                            ([{"role": "system", "content": uwrap(_S)}] if _sys else []) +
                             [{"role": "user", "content": uwrap(U)},
                              {"role": "assistant", "content": "", "tool_calls": [
                                  {"type": "function", "id": "call0", "function": {"name": _fn, "arguments": {}}}]},
@@ -488,13 +490,14 @@ def get_chat_template_parts(tokenizer):
                                 "name": _fn, "description": "Probe.", "parameters": {"type": "object", "properties": {}}}}],
                             tokenize = False,
                         )
-                        break
+                        # A template rendering system like the model's own messages cannot tell them apart anyway.
+                        if not _sys or (_S in _full and not _full[:_full.find(_S)].endswith(_orig_response)): break
                     except Exception:
                         continue
                 def _opens_other(m):
                     for i in starts(_full, m):
-                        nxt = [(p, x) for x in (U, _R, _TN, A, _fn) for p in [_full.find(x, i + len(m))] if p != -1]
-                        if nxt and min(nxt)[1] in (U, _R, _TN): return True
+                        nxt = [(p, x) for x in (U, _R, _TN, _S, A, _fn) for p in [_full.find(x, i + len(m))] if p != -1]
+                        if nxt and min(nxt)[1] in (U, _R, _TN, _S): return True
                     return False
                 def _distinct(m):
                     m = m.lstrip()
@@ -522,7 +525,7 @@ def get_chat_template_parts(tokenizer):
                         )
                         _labels = _mask({"input_ids": [_ids]})["labels"][0]
                         _kept = tok.decode([i for i, l in zip(_ids, _labels) if l != -100])
-                        if not _full or A not in _kept or any(x in _kept for x in (U, _R, _TN)):
+                        if not _full or A not in _kept or any(x in _kept for x in (U, _R, _TN, _S)):
                             response_part = _orig_response
                     except Exception:
                         response_part = _orig_response
@@ -1319,6 +1322,14 @@ def train_on_responses_only(
             if all(_terminators):
                 _found |= _terminators[0] | _terminators[1]
                 _inner |= _part_ids
+        # A plain reply has one part: it only adds the terminators it closes with.
+        if _found:
+            _plain = _render({"content": "aZ9"}, (_probe, "aZ9"), False), _render({"content": "aZ9"}, (_probe, "aZ9", _probe2), True)
+            if all(_plain):
+                _hist = _plain[1][_plain[1].rfind("aZ9") + 3 : _plain[1].find(_probe2)]
+                if _ins and _ins in _hist: _hist = _hist[:_hist.rfind(_ins)]
+                for _end in (_plain[0][_plain[0].rfind("aZ9") + 3:], _hist):
+                    _found |= {i for i in tokenizer(_end, add_special_tokens = False).input_ids if i in special_ids} if _end else set()
         _found -= _inner
         if _found:
             part_spans = True
