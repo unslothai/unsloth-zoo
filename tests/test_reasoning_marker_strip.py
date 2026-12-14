@@ -84,6 +84,27 @@ QWEN4 = (
     "{%- if add_generation_prompt %}{{ '<|im_start|>assistant\n<think>' }}{%- endif %}"
 )
 
+# Qwen4 turns, but the generation prompt leaves "<think>" for the model to write: it must stay trained.
+QWEN4_NO_PREFILL = QWEN4.replace("assistant\n<think>' }}{%- endif %}", "assistant\n' }}{%- endif %}")
+assert QWEN4_NO_PREFILL != QWEN4
+
+# Qwen4 turns, but reasoning parsed from inline tags: the inline probe is the one that drops the scaffold.
+INLINE_PREFILL = (
+    "{%- for m in messages %}"
+    "{%- if m['role'] == 'user' %}{{ '<|im_start|>user\n' + m['content'] + '<|im_end|>\n' }}"
+    "{%- else %}{%- set c = m['content'] %}{%- set rc = '' %}"
+    "{%- if '</think>' in c %}{%- set rc = c.split('</think>')[0].split('<think>')[-1] %}{%- set c = c.split('</think>')[-1] %}{%- endif %}"
+    "{{ '<|im_start|>assistant\n<think>' + rc + '</think>' + c + '<|im_end|>\n' }}"
+    "{%- endif %}{%- endfor %}"
+    "{%- if add_generation_prompt %}{{ '<|im_start|>assistant\n<think>' }}{%- endif %}"
+)
+
+FIELD_MSGS = [
+    {"role": "user", "content": "Q1 alpha"}, {"role": "assistant", "content": "ANSWERONE"},
+    {"role": "user", "content": "Q2 bravo"},
+    {"role": "assistant", "reasoning_content": "REASONTWO", "content": "ANSWERTWO"},
+]
+
 REASON_MSGS = [
     {"role": "user", "content": "Q1 alpha"},
     {"role": "assistant", "content": "<think>reason one</think>ANSWERONE"},
@@ -170,6 +191,47 @@ def test_reasoning_content_field_scaffold_stripped_to_header():
     tr = _trained(tok, ins, res, msgs, train_on_responses_only)
     assert tr("REASONTWO") and tr("ANSWERTWO") and tr("ANSWERONE")
     assert not tr("Q1 alpha") and not tr("Q2 bravo") and not tr("Reasoning effort")
+
+
+def _think_trained(tok, ins, res, msgs, tor):
+    text = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False)
+    enc = tok(text, add_special_tokens=False, return_offsets_mapping=True)
+    fn = tor(None, instruction_part=ins, response_part=res, tokenizer=tok, return_function=True)
+    labels = fn({"input_ids": [enc["input_ids"]]})["labels"][0]
+    return [int(l) != -100 for (a, b), l in zip(enc["offset_mapping"], labels) if text[a:b] == "<think>"]
+
+
+def test_opener_not_prefilled_stays_trained():
+    tok, get_chat_template_parts, train_on_responses_only = _setup()
+    tok.chat_template = QWEN4_NO_PREFILL
+    ins, res = get_chat_template_parts(tok)
+    assert res.strip().endswith("assistant"), res
+    tr = _trained(tok, ins, res, FIELD_MSGS, train_on_responses_only)
+    assert tr("REASONTWO") and tr("ANSWERTWO") and tr("ANSWERONE")
+    assert not tr("Q1 alpha") and not tr("Q2 bravo")
+    assert _think_trained(tok, ins, res, FIELD_MSGS, train_on_responses_only) == [True, True]
+
+
+def test_prefilled_newline_opener_masked():
+    tok, get_chat_template_parts, train_on_responses_only = _setup()
+    tok.chat_template = FIELD
+    ins, res = get_chat_template_parts(tok)
+    assert res.endswith("assistant\n<think>\n"), res
+    tr = _trained(tok, ins, res, FIELD_MSGS, train_on_responses_only)
+    assert tr("REASONTWO") and tr("ANSWERTWO") and tr("ANSWERONE")
+    assert not tr("Q1 alpha") and not tr("Q2 bravo")
+    assert _think_trained(tok, ins, res, FIELD_MSGS, train_on_responses_only) == [False, False]
+
+
+def test_prefilled_opener_masked_inline_reasoning():
+    tok, get_chat_template_parts, train_on_responses_only = _setup()
+    tok.chat_template = INLINE_PREFILL
+    ins, res = get_chat_template_parts(tok)
+    assert res.endswith("assistant\n<think>"), res
+    tr = _trained(tok, ins, res, REASON_MSGS, train_on_responses_only)
+    assert tr("REASONTWO") and tr("ANSWERTWO") and tr("ANSWERONE")
+    assert not tr("Q1 alpha") and not tr("Q2 bravo")
+    assert _think_trained(tok, ins, res, REASON_MSGS, train_on_responses_only) == [False, False]
 
 
 if __name__ == "__main__":

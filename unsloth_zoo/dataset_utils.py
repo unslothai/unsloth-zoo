@@ -417,13 +417,23 @@ def get_chat_template_parts(tokenizer):
             if pos == -1 or (i and "rZ9" not in after) or after.startswith(scaffold):
                 continue
             response_part = header
-            # Keep the prefilled opener in the marker only if every assistant turn opens with it (Qwen3-Thinking drops it from history).
-            if i and scaffold.startswith(opener):
+            # Keep the opener out of the loss only when the generation prompt prefills it (Qwen4 "<think>", Qwen3.8
+            # "<think>\n") and every turn opens with it, text and tokens (Qwen3-Thinking drops it from history).
+            _hp = _gen_on.rfind(header)
+            prefill = _gen_on[_hp + len(header):] if _hp != -1 else ""
+            if scaffold.startswith(opener) and prefill.startswith(opener):
                 try:
                     many = render([{"role": "user", "content": uwrap(U)}, {"role": "assistant", **reasoned}] * 3, False)
-                    if all(t.count(header) == 3 and all(t.startswith(opener, s + len(header)) for s in starts(t, header))
-                           for t in (full, many)):
-                        response_part = header + opener
+                    rows = [tok(t, add_special_tokens = False).input_ids for t in (full, many)]
+                    for cand in dict.fromkeys((prefill, prefill.rstrip(), opener)):
+                        if not cand.startswith(opener) or not all(t.count(header) == 3 and all(
+                                t.startswith(cand, s + len(header)) for s in starts(t, header)) for t in (full, many)):
+                            continue
+                        core = _find_common_token_ids(header + cand, tok, True)[0]
+                        if core and all(sum(r[k : k + len(core)] == core for k in range(len(r) - len(core) + 1)) == 3
+                                        for r in rows):
+                            response_part = header + cand
+                            break
                 except Exception:
                     pass
             break
