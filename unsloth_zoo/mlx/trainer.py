@@ -532,6 +532,7 @@ def _mlx_declared_iterable_length(dataset):
 
 from .utils import (
     _config_get,
+    is_mlx_norm_parameter_path,
     _validate_output_token_mask,
     _model_carries_audio_modules,
     _vlm_batch_carries_audio,
@@ -880,6 +881,15 @@ def _normalize_mlx_optimizer_name(name):
     return opt_name
 
 
+def _packed_like(optimizer, new, old, shape):
+    """``old`` repacked to ``new``'s layout: a resumed checkpoint may hold the moment unpacked or per-row packed."""
+    if isinstance(old, mx.array):
+        return optimizer._pack(old.reshape(shape))
+    if len(old) != len(new) or any(n.shape != o.shape for n, o in zip(new, old)):
+        return optimizer._pack(optimizer._unpack(old, shape))
+    return old
+
+
 def _donate_optimizer_state(optimizer):
     """Zero-copy reshape of each new state array splits mx.compile's multi-output update kernel, whose inputs MLX never donates, so p, m, v update in place."""
     apply_single = getattr(type(optimizer), "apply_single", None)
@@ -900,8 +910,8 @@ def _donate_optimizer_state(optimizer):
         for key, value in state.items():
             old = before.get(key)
             # 8-bit optimizers keep state["m"] as a packed (weights, scales, biases) list.
-            if gate is not None and isinstance(value, (list, tuple)) and isinstance(old, (list, tuple)) \
-                    and len(value) == len(old):
+            if gate is not None and isinstance(value, (list, tuple)) and old is not None:
+                old = _packed_like(owner(), value, old, parameter.shape)
                 state[key] = type(value)(mx.where(gate, n, o).astype(n.dtype) for n, o in zip(value, old))
             elif isinstance(value, mx.array) and value is not old:
                 if gate is not None and isinstance(old, mx.array):
@@ -1179,11 +1189,15 @@ class _Float16LossScaler:
 
 
 def _model_computes_in_float16(model):
+    # Norms are excluded: training casts them to fp32 first, which would outvote MXFP4/MXFP8 models' fp16 weights.
     trainable = {name for name, _ in tree_flatten(model.trainable_parameters())}
     leaves = [(name, v) for name, v in tree_flatten(model.parameters())
-              if isinstance(v, mx.array) and mx.issubdtype(v.dtype, mx.floating)]
+              if isinstance(v, mx.array) and mx.issubdtype(v.dtype, mx.floating)
+              and not is_mlx_norm_parameter_path(name)]
     frozen = [v for name, v in leaves if name not in trainable] or [v for _, v in leaves]
-    counts = collections.Counter(v.dtype for v in frozen)
+    counts = collections.Counter()
+    for v in frozen:
+        counts[v.dtype] += v.size
     return bool(counts) and counts.most_common(1)[0][0] == mx.float16
 
 

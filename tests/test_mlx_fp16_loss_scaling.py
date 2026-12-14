@@ -142,6 +142,39 @@ def test_skipped_update_keeps_packed_8bit_moment(cpu):
     assert mx.array_equal(params["w"], w_before).item()
 
 
+@pytest.mark.parametrize("gate_on", [True, False])
+def test_gate_reads_a_resumed_per_row_packed_moment(cpu, gate_on):
+    from unsloth_zoo.mlx.optimizers_quantized import QuantizedMomentAdamW
+    opt = trainer_mod._donate_optimizer_state(QuantizedMomentAdamW(learning_rate=1e-2))
+    params = {"w": mx.random.normal((64, 128))}
+    opt.init(params)
+    m = mx.random.normal((64, 128)) * 1e-3
+    opt.state["w"]["m"] = list(mx.quantize(m, group_size=opt.group_size, bits=opt.bits))
+    opt.state["w"]["v"] = mx.full((64, 128), 1e-6)
+    legacy = opt._unpack(opt.state["w"]["m"], (64, 128))
+    opt._unsloth_update_gate = mx.array(gate_on)
+    params = opt.apply_gradients({"w": mx.random.normal((64, 128))}, params)
+    mx.eval(params, opt.state)
+    kept = mx.allclose(opt._unpack(opt.state["w"]["m"], (64, 128)), legacy, atol=5e-5).item()  # one requantization step
+    assert kept is (not gate_on)
+
+
+class _MixedPrecisionLM(nn.Module):
+    """float16 embedding, packed uint8 linears and many fp32 norms, like an MXFP4 model after training's norm cast."""
+
+    def __init__(self):
+        super().__init__()
+        self.embed = mx.zeros((256, 64), dtype=mx.float16)
+        self.layers = [{"input_layernorm": {"weight": mx.ones((64,))}, "post_attention_layernorm": {"weight": mx.ones((64,))},
+                        "proj": {"weight": mx.zeros((64, 32), dtype=mx.uint8)}} for _ in range(8)]
+        self.lora = nn.Linear(64, 8)
+        self.freeze(keys=["embed", "layers"])
+
+
+def test_float16_detection_ignores_fp32_norms():
+    assert trainer_mod._model_computes_in_float16(_MixedPrecisionLM())
+
+
 @pytest.mark.parametrize("clip", sorted(_CLIPS))
 @pytest.mark.parametrize("compile_", [False, True])
 def test_clean_steps_update(cpu, gate, init_scale, tmp_path, compile_, clip):
