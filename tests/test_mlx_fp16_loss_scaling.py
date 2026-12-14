@@ -121,6 +121,7 @@ def test_overflow_step_is_skipped(cpu, gate, init_scale, tmp_path, compile_, cli
     trainer.train()
     after = _params(trainer)
     assert all(mx.array_equal(before[k], after[k]).item() for k in before)
+    assert trainer.callback_handler.optimizer.state["step"].item() == 0
     assert trainer._fp16_loss_scaler.state_dict() == {"scale": 2.0 ** 23, "good_steps": 0, "skipped": 1}
 
 
@@ -182,7 +183,7 @@ class _MixedPrecisionLM(nn.Module):
 
     def __init__(self):
         super().__init__()
-        self.embed = mx.zeros((256, 64), dtype=mx.float16)
+        self.embed = mx.zeros((8, 64), dtype=mx.float16)
         self.layers = [{"input_layernorm": {"weight": mx.ones((64,))}, "post_attention_layernorm": {"weight": mx.ones((64,))},
                         "proj": {"weight": mx.zeros((64, 32), dtype=mx.uint8)}} for _ in range(8)]
         self.lora = nn.Linear(64, 8)
