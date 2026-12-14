@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU backend: a gradient accumulation step gives the gradient of one big batch (sum of token losses over every
-label in the window / label count), as on the GPU route. transformers 5.2 to 5.5.3 also has accelerate divide by
-gradient_accumulation_steps. Fresh interpreter: install_cpu_training_defaults patches transformers' Trainer."""
+"""CPU backend: one GA step must give the big-batch gradient (transformers 5.2 to 5.5.3 divided by GA twice)."""
 
 import json
 import os
