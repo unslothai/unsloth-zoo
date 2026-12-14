@@ -7376,8 +7376,7 @@ def _build_reversed_key_index(safetensor_keys):
 pass
 
 def _is_key_prefix(prefix, k):
-    """A prefix ends a path component ("pre_classifier" is not "classifier" under "pre_"), except that
-    "model.*" keys also rename onto "language_model.*"."""
+    """Prefix must end a path component ("pre_" + "classifier" is not a match); "model.*" may land on "*language_model.*"."""
     return prefix.endswith(".") or k.startswith("model.")
 pass
 

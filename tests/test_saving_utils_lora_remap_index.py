@@ -170,6 +170,5 @@ def test_vote_signature_buckets_match_unfiltered_scan(monkeypatch):
 def test_prefix_inference_stops_at_module_boundaries():
     head = object()
     weights = collections.defaultdict(object, {"classifier": head})
-    # A shard holding only pre_classifier must not take the classifier head.
     assert su._infer_prefix_and_remap(weights, ["pre_classifier.weight", "pre_classifier.bias"]) is None
     assert su._infer_prefix_and_remap(weights, ["distilbert.classifier.weight"]) == {"distilbert.classifier": head}
