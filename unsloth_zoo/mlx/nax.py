@@ -522,9 +522,187 @@ _INT8_QMM_SOURCE = """
 #endif
 """
 
-INT8_QMM_PROBE_KEY = "int8_qmm_v2:" + hashlib.sha256(
+_W8A8_ACT_SOURCE = """
+    constexpr int G = K / 64;
+    const uint simd = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint row = threadgroup_position_in_grid.x;
+    const uint M = x_shape[0];
+    const device T* xr = x + ulong(row) * K;
+    device int8_t* qr = qa + ulong(row) * K;
+    bool in_range = true;
+    for (uint g = simd; g < G; g += 8) {
+        float v0 = float(xr[g * 64 + lane]);
+        float v1 = float(xr[g * 64 + lane + 32]);
+        uint amax_bits = max(as_type<uint>(v0) & 0x7fffffffu, as_type<uint>(v1) & 0x7fffffffu);
+        bool finite = isfinite(v0) && isfinite(v1);
+        amax_bits = simd_max(amax_bits);
+        const float amax = as_type<float>(amax_bits);
+        finite = !simd_any(!finite);
+        const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        const int q0 = int(clamp(rint(v0 * inv), -127.0f, 127.0f));
+        const int q1 = int(clamp(rint(v1 * inv), -127.0f, 127.0f));
+        qr[g * 64 + lane] = int8_t(q0);
+        qr[g * 64 + lane + 32] = int8_t(q1);
+        const float scale = finite ? amax / 127.0f : NAN;
+        in_range &= finite && amax <= LIMIT &&
+            (amax_bits == 0 || (isfinite(scale) && scale > 0.0f && isfinite(inv) && inv > 0.0f));
+        const int sum = simd_sum(q0 + q1);
+        if (lane == 0) {
+            sa[ulong(g) * M + row] = scale;
+            ra[ulong(g) * M + row] = short(sum);
+        }
+    }
+    if (lane == 0) valid[ulong(row) * 8 + simd] = in_range;
+"""
+
+# Transposed W8A8 NAX GEMM (A = 16x16 centered int8 weights, B = 32x16 int8 activations) with in-loop
+# GS64 affine correction `s_g * (sw * (acc + 128 * ra) + bw * ra)` and zero bias matmul passes.
+_W8A8_QMM_SOURCE = """
+    static_assert(sizeof(T) == 2, "16-bit activations, scales and biases only");
+    constexpr int G = K / 64;
+    constexpr int WORDS = 16;
+    constexpr int BM = 32 * WM;
+    constexpr int BN = 32 * WN;
+    constexpr uint32_t CENTER = 0x80808080u;
+    const int M = qa_shape[0];
+    const int N = w_shape[0];
+    const uint simd = simdgroup_index_in_threadgroup;
+    const ushort lane = thread_index_in_simdgroup;
+    const int sg_m = int(simd) % WM;
+    const int sg_n = int(simd) / WM;
+    const int tok_base = int(threadgroup_position_in_grid.y) * BM + sg_m * 32;
+    const int n_base = int(threadgroup_position_in_grid.x) * BN + sg_n * 32;
+
+    const short qid = lane >> 2;
+    const short fm = (qid & 4) | ((lane >> 1) & 3);
+    const short fn = ((qid & 2) | (lane & 1)) * 4;
+    const int cx = fn >> 2;
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 16, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc_set = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 16, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    mpp::tensor_ops::matmul2d<desc_set, metal::execution_simdgroup> op_set;
+    auto ct_a = op.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto ct_b = op.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto acc0 = op.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
+    auto acc1 = op.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
+
+    float cf[2][16];
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 2; ++i)
+        _Pragma("clang loop unroll(full)")
+        for (int e = 0; e < 16; ++e) cf[i][e] = 0.0f;
+
+    const int n_lane = n_base + fm;
+    const int w_row = G * WORDS;
+    const device uint* wbase = w + ulong(n_lane) * w_row;
+    const device T* srow = scales + ulong(n_lane) * G;
+    const device T* brow = biases + ulong(n_lane) * G;
+    const bool vec_ok = (M & 3) == 0;
+
+    int arow[4];
+    _Pragma("clang loop unroll(full)")
+    for (int q = 0; q < 4; ++q) arow[q] = min(tok_base + fm + (q & 1) * 8 + (q >> 1) * 16, M - 1);
+
+    for (int g = 0; g < G; ++g) {
+        uint4 wg[4];
+        _Pragma("clang loop unroll(full)")
+        for (int q = 0; q < 4; ++q) {
+            const device uint* wr = wbase + ulong((q & 1) * 8 + (q >> 1) * 16) * w_row + g * WORDS;
+            wg[q] = ((const device uint4*)wr)[cx];
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int t = 0; t < 4; ++t) {
+            _Pragma("clang loop unroll(full)")
+            for (int q = 0; q < 4; ++q) {
+                const int base = (q >> 1) * 8 + (q & 1) * 4;
+                const char4 quad = as_type<char4>(*(const device uint*)(
+                    qa + ulong(arow[q]) * K + g * 64 + cx * 16 + t * 4));
+                ct_b[base] = quad.x; ct_b[base + 1] = quad.y; ct_b[base + 2] = quad.z; ct_b[base + 3] = quad.w;
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < 2; ++i) {
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < 2; ++r) {
+                    const char4 quad = as_type<char4>(wg[i * 2 + r][t] ^ CENTER);
+                    ct_a[r * 4] = quad.x; ct_a[r * 4 + 1] = quad.y; ct_a[r * 4 + 2] = quad.z; ct_a[r * 4 + 3] = quad.w;
+                }
+                if (t == 0) { if (i == 0) op_set.run(ct_a, ct_b, acc0); else op_set.run(ct_a, ct_b, acc1); }
+                else if (i == 0) op.run(ct_a, ct_b, acc0);
+                else op.run(ct_a, ct_b, acc1);
+            }
+        }
+        const device short* rrow = ra + ulong(g) * M;
+        const device float* arow_s = sa + ulong(g) * M;
+        float r_g[2][4], r_c[2][4], s_g[2][4];
+        _Pragma("clang loop unroll(full)")
+        for (int h = 0; h < 2; ++h) {
+            const int t0 = tok_base + h * 16 + fn;
+            if (vec_ok) {
+                const short4 rv = *(const device short4*)(rrow + min(t0, M - 4));
+                const float4 sv = *(const device float4*)(arow_s + min(t0, M - 4));
+                _Pragma("clang loop unroll(full)")
+                for (int c = 0; c < 4; ++c) { r_g[h][c] = float(rv[c]); r_c[h][c] = 128.0f * r_g[h][c]; s_g[h][c] = sv[c]; }
+            } else {
+                _Pragma("clang loop unroll(full)")
+                for (int c = 0; c < 4; ++c) {
+                    const int idx = min(t0 + c, M - 1);
+                    r_g[h][c] = float(rrow[idx]);
+                    r_c[h][c] = 128.0f * r_g[h][c];
+                    s_g[h][c] = arow_s[idx];
+                }
+            }
+        }
+        float swv[2][2], bwv[2][2];
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < 2; ++i)
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < 2; ++r) {
+                const ulong off = ulong(r * 8 + i * 16) * G + g;
+                swv[i][r] = float(srow[off]);
+                bwv[i][r] = float(brow[off]);
+            }
+        _Pragma("clang loop unroll(full)")
+        for (int e = 0; e < 16; ++e) {
+            const int h = e >> 3, r = (e & 7) >> 2, c = e & 3;
+            cf[0][e] = metal::fma(s_g[h][c],
+                metal::fma(swv[0][r], float(acc0[e]) + r_c[h][c], bwv[0][r] * r_g[h][c]), cf[0][e]);
+            cf[1][e] = metal::fma(s_g[h][c],
+                metal::fma(swv[1][r], float(acc1[e]) + r_c[h][c], bwv[1][r] * r_g[h][c]), cf[1][e]);
+        }
+    }
+#ifdef UNSLOTH_CHECK_INT8_OUTPUT
+    bool finite = true;
+#endif
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 2; ++i) {
+        _Pragma("clang loop unroll(full)")
+        for (int e = 0; e < 16; ++e) {
+            const int h = e >> 3, r = (e & 7) >> 2, c = e & 3;
+            const int m = tok_base + h * 16 + fn + c;
+            if (m < M) {
+                const T value = T(cf[i][e]);
+                y[ulong(m) * N + n_base + i * 16 + fm + r * 8] = value;
+#ifdef UNSLOTH_CHECK_INT8_OUTPUT
+                finite &= (as_type<ushort>(value) & EXPONENT) != EXPONENT;
+#endif
+            }
+        }
+    }
+#ifdef UNSLOTH_CHECK_INT8_OUTPUT
+    finite = simd_all(finite);
+    if (lane == 0)
+        valid[ulong(threadgroup_position_in_grid.y) * (N / 32) * WM
+              + threadgroup_position_in_grid.x * (WM * WN) + simd] = finite;
+#endif
+"""
+
+INT8_QMM_PROBE_KEY = "int8_qmm_v3:" + hashlib.sha256(
     (repr(_INT8_QMM_BITS) + _INT8_QMM_HEADER + _INT8_ACTIVATION_QUANTIZE_SOURCE
-     + _INT8_QMM_SOURCE).encode()).hexdigest()[:12]
+     + _INT8_QMM_SOURCE + _W8A8_ACT_SOURCE + _W8A8_QMM_SOURCE).encode()).hexdigest()[:12]
 # The dense kernel reading `lane_pack`'s layout: 32 rows of a group's codes, then their scales and biases.
 # A threadgroup's columns start a 32-row block, which `PT` T values per group advance.
 _INT8_QMM_PACKED = (
@@ -574,18 +752,72 @@ def _int8_quantize_activations(x, group_size, bits, bounded = False):
         output_dtypes = [mx.int8, mx.float32, mx.bfloat16, mx.bfloat16, mx.bool_])
 
 
+_W8A8_QMM_PACKED = (
+    ("constexpr int G = K / 64;",
+     "constexpr int G = K / 64;\n    constexpr ulong CT = 32 * 64 / sizeof(T), PT = CT + 64, PW = PT * sizeof(T) / 4;"),
+    ("const device uint* wbase = w + ulong(n_lane) * w_row;\n"
+     "    const device T* srow = scales + ulong(n_lane) * G;\n"
+     "    const device T* brow = biases + ulong(n_lane) * G;",
+     "const device uint* wbase = w + (WG - G) * PW + ulong(n_base / 32) * WG * PW;"),
+    ("const device uint* wr = wbase + ulong((q & 1) * 8 + (q >> 1) * 16) * w_row + g * WORDS;",
+     "const device uint* wr = wbase + ulong(g) * PW + ulong(fm + (q & 1) * 8 + (q >> 1) * 16) * WORDS;"),
+    ("const ulong off = ulong(r * 8 + i * 16) * G + g;\n"
+     "                swv[i][r] = float(srow[off]);\n"
+     "                bwv[i][r] = float(brow[off]);",
+     "const device T* spg = (const device T*)(wbase + ulong(g) * PW) + CT;\n"
+     "                swv[i][r] = float(spg[fm + r * 8 + i * 16]);\n"
+     "                bwv[i][r] = float(spg[32 + fm + r * 8 + i * 16]);"),
+)
+assert all(old in _W8A8_QMM_SOURCE for old, _ in _W8A8_QMM_PACKED)
+
+
+@functools.cache
+def _w8a8_qmm_kernels(packed = False, check_finite = False):
+    source = functools.reduce(lambda text, pair: text.replace(*pair), _W8A8_QMM_PACKED if packed else (), _W8A8_QMM_SOURCE)
+    return (mx.fast.metal_kernel(name = "unsloth_nax_w8a8_act",
+                                 input_names = ["x", "LIMIT"], output_names = ["qa", "sa", "ra", "valid"],
+                                 source = _W8A8_ACT_SOURCE),
+            mx.fast.metal_kernel(name = "unsloth_nax_w8a8_qmm" + "_packed" * packed + "_checked" * check_finite,
+                                 input_names = ["qa", "sa", "ra", "w", *(() if packed else ("scales", "biases"))],
+                                 output_names = ["y", *(("valid",) if check_finite else ())],
+                                 header = "#define UNSLOTH_CHECK_INT8_OUTPUT\n" * check_finite + _INT8_QMM_HEADER,
+                                 source = source))
+
+
 def _int8_qmm(x, w, scales, biases, group_size, bits, simdgroups, starts = None, tiles = None, row_tiles = None,
              token_rows = None, *, check_finite = False, bounded = False):
     M, K = x.shape if token_rows is None else (token_rows.shape[0], x.shape[1])
     N = w.shape[-2]
     rows_per_simdgroup, columns = simdgroups
-    qa, sa, uh, ul, valid = _int8_quantize_activations(x, group_size, bits, bounded)
     gather = starts is not None
+    packed = scales is None
+    if not gather and bits == 8 and group_size == 64:
+        row_tiles = -(-M // (32 * rows_per_simdgroup))
+        limit = mx.array(_INT8_BF16_OPERAND_LIMIT if bounded else float("inf"), mx.float32)
+        act_k, qmm_k = _w8a8_qmm_kernels(packed, check_finite)
+        qa, sa, ra, valid = act_k(
+            inputs = [x, limit], template = [("T", x.dtype), ("K", K)],
+            grid = (M * 256, 1, 1), threadgroup = (256, 1, 1),
+            output_shapes = [(M, K), (K // 64, M), (K // 64, M), (M, 8)],
+            output_dtypes = [mx.int8, mx.float32, mx.int16, mx.bool_])
+        outputs, dtypes = [(M, N)], [x.dtype]
+        extra = [("WG", w.size * w.itemsize // (N * (group_size * bits // 8 + 4)))] if packed else []
+        if check_finite:
+            outputs.append((row_tiles, N // 32 * rows_per_simdgroup))
+            dtypes.append(mx.bool_)
+            extra.append(("EXPONENT", 0x7C00 if x.dtype == mx.float16 else 0x7F80))
+        result = qmm_k(
+            inputs = [qa, sa, ra, w, *(() if packed else (scales, biases))],
+            template = [("T", x.dtype), ("K", K), ("WM", rows_per_simdgroup), ("WN", columns), *extra],
+            grid = (N // (32 * columns) * 32 * rows_per_simdgroup * columns, row_tiles, 1),
+            threadgroup = (32 * rows_per_simdgroup * columns, 1, 1),
+            output_shapes = outputs, output_dtypes = dtypes)
+        return result[0], (valid, *result[1:])
+    qa, sa, uh, ul, valid = _int8_quantize_activations(x, group_size, bits, bounded)
     if not gather:
         starts = tiles = mx.zeros((1,), mx.int32)
         row_tiles = -(-M // (32 * rows_per_simdgroup))
     mapped = token_rows is not None
-    packed = scales is None
     layout = [("WG", w.size * w.itemsize // (N * (group_size * bits // 8 + 4)))] if packed else []
     outputs, dtypes = [(M, N)], [x.dtype]
     if check_finite:

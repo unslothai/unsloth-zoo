@@ -3472,6 +3472,24 @@ def test_nax_int8_prefill_partial_is_exact(bits, group_size):
     assert rows.tolist() == [i == 70 for i in range(131)]
 
 
+@nax_only
+def test_nax_w8a8_checked_output_catches_overflow():
+    from unsloth_zoo.mlx import nax
+
+    w, s, b = mx.quantize(mx.ones((128, 256), mx.float16) * 100.0, group_size = 64, bits = 8)
+    ok_x = mx.ones((128, 256), mx.float16)
+    y_ok, (in_ok, out_ok) = nax._int8_qmm(ok_x, w, s, b, 64, 8, (2, 2), check_finite = True)
+    assert bool(mx.all(in_ok).item()) and bool(mx.all(out_ok).item())
+    ref = mx.quantized_matmul(ok_x, w, s, b, transpose = True, group_size = 64, bits = 8)
+    assert mx.abs(y_ok.astype(mx.float32) - ref.astype(mx.float32)).max().item() <= 1.0
+    ov_x = mx.where(mx.arange(128)[:, None] == 70, mx.array(10.0, mx.float16), ok_x)
+    _, (in_ov, out_ov) = nax._int8_qmm(ov_x, w, s, b, 64, 8, (2, 2), check_finite = True)
+    assert bool(mx.all(in_ov).item()) and not bool(mx.all(out_ov).item())
+    bad_x = mx.where(mx.arange(128)[:, None] == 70, mx.array(float("inf"), mx.float16), ok_x)
+    _, (in_bad, _) = nax._int8_qmm(bad_x, w, s, b, 64, 8, (2, 2), check_finite = True)
+    assert not bool(mx.all(in_bad).item())
+
+
 def _int8_prefill_dense_from_64_rows(monkeypatch):
     from unsloth_zoo.mlx import nax
     for name, value in (("_INT8_PREFILL_MIN_ROWS", 64), ("_INT8_PREFILL_MIN_N", 0), ("_INT8_PREFILL_MIN_K", 0)):
