@@ -8535,6 +8535,7 @@ def load_vllm(
             )
             if gemma4_bnb_quantization_config is not None:
                 engine_args["hf_overrides"] = {
+                    **engine_args.get("hf_overrides", {}),
                     "quantization_config": gemma4_bnb_quantization_config,
                 }
 
@@ -8589,7 +8590,7 @@ def load_vllm(
                     "quantization_config_dict_json": json.dumps(config_to_dict(torchao_config)),
                 }
                 engine_args["quantization"] = "torchao"
-                engine_args["hf_overrides"] = hf_overrides
+                engine_args["hf_overrides"] = {**engine_args.get("hf_overrides", {}), **hf_overrides}
 
         # NVFP4 compressed-tensors: roll out W4A16 like the trainer (UNSLOTH_VLLM_NVFP4_A16=0 keeps W4A4), and keep
         # the compressed-tensors weights at load so the training model shares them instead of loading them again.
