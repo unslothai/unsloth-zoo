@@ -1361,12 +1361,15 @@ def train_on_responses_only(
                 if _ins and _ins in _hist: _hist = _hist[:_hist.rfind(_ins)]
                 _single.extend((_text[_text.rfind(_last) + len(_last):], _hist))
                 continue
-            # Every inner part ends right before a later opener, after the previous part's content (or opener).
-            _part_ids, _at = set(), _text.find(response_part)
-            while (_at := _text.find(response_part, _at + 1)) != -1:
-                _seg = _text[:_at]
-                _seg = _seg[max(_seg.rfind(x) + len(x) for x in (_probe, response_part) + _marks if x in _seg):]
-                _part_ids |= set(tokenizer(_seg, add_special_tokens = False).input_ids) if _seg else set()
+            # Every inner part ends right before a later opener, after the previous part's content (or opener), in
+            # the final and the historical rendering alike.
+            _part_ids = set()
+            for _t in (_text, _hist[:_hist.find(_probe2)]):
+                _at = _t.find(response_part)
+                while (_at := _t.find(response_part, _at + 1)) != -1:
+                    _seg = _t[:_at]
+                    _seg = _seg[max(_seg.rfind(x) + len(x) for x in (_probe, response_part) + _marks if x in _seg):]
+                    _part_ids |= set(tokenizer(_seg, add_special_tokens = False).input_ids) if _seg else set()
             _hist = _hist[_hist.rfind(_last) + len(_last) : _hist.find(_probe2)]
             if _ins and _ins in _hist: _hist = _hist[:_hist.rfind(_ins)]
             _ends = [_text[_text.rfind(_last) + len(_last):], _hist]
@@ -1389,6 +1392,60 @@ def train_on_responses_only(
         if _found and all(_found) and eos_token_id not in _inner:
             part_spans = True
             turn_end_ids |= set().union(*_found)
+
+    # The probes above are heuristics: check the joined masker end to end on rendered conversations. Joining must
+    # keep a whole last turn (text, calls, reasoning) and never pull in an earlier assistant turn.
+    if getattr(_validating_parts, "nojoin", False): part_spans = False
+    if part_spans and not getattr(_validating_parts, "joincheck", False):
+        _validating_parts.joincheck = True
+        try:
+            _call = lambda names: [{"type": "function", "id": f"call{i}", "function": {"name": n, "arguments": {}}}
+                                   for i, n in enumerate(names)]
+            _schemas = [{"type": "function", "function": {"name": n, "description": "Probe.",
+                         "parameters": {"type": "object", "properties": {}}}} for n in ("fnJoinA", "fnJoinB")]
+            _u = {"role": "user", "content": "⁠JOINQ⁠"}
+            _checks = [  # (messages, must keep, must mask)
+                ([_u, {"role": "assistant", "content": "", "tool_calls": _call(["fnJoinA"])},
+                  {"role": "assistant", "content": "LASTq"}], ("LASTq",), ("fnJoinA",)),
+                ([_u, {"role": "assistant", "content": "", "tool_calls": _call(["fnJoinA", "fnJoinB"])},
+                  {"role": "assistant", "content": "LASTq"}], ("LASTq",), ("fnJoinA", "fnJoinB")),
+                ([_u, {"role": "assistant", "content": "ONEq"}, {"role": "assistant", "content": "TWOq"}], ("TWOq",), ("ONEq",)),
+                ([_u, {"role": "assistant", "content": "LEADq", "tool_calls": _call(["fnJoinA", "fnJoinB"])}],
+                 ("LEADq", "fnJoinA", "fnJoinB"), ()),
+                ([_u, {"role": "assistant", "content": "LEADq", "tool_calls": _call(["fnJoinA", "fnJoinB"])}, _u],
+                 ("LEADq", "fnJoinA", "fnJoinB"), ()),
+                ([_u, {"role": "assistant", "reasoning_content": "RSNq", "content": "ANSq"}], ("RSNq", "ANSq"), ()),
+                ([_u, {"role": "assistant", "reasoning": "RSNq", "content": "ANSq"}, _u], ("RSNq", "ANSq"), ()),
+            ]
+            _preset = hasattr(tokenizer, "_unsloth_input_part")
+            _masker = lambda: train_on_responses_only(
+                None, tokenizer = processor, return_function = True, last_response_only = True,
+                **({} if _preset else dict(instruction_part = instruction_part, response_part = response_part)))
+            _mask = _masker()
+            _validating_parts.nojoin = True
+            try: _mask_plain = _masker()
+            finally: _validating_parts.nojoin = False
+            _render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
+            for _msgs, _keep, _drop in _checks:
+                _out = None
+                for _kw in ({}, {"tools": _schemas}):
+                    try:
+                        _out = _render_tok.apply_chat_template(_msgs, tokenize = False, **_kw)
+                        break
+                    except Exception:
+                        continue
+                if not isinstance(_out, str) or not all(x in _out for x in _keep + _drop): continue
+                _ids = tokenizer(_out, add_special_tokens = False).input_ids
+                _kept, _plain = (tokenizer.decode([i for i, l in zip(_ids, m({"input_ids": [_ids]})["labels"][0]) if l != -100])
+                                 for m in (_mask, _mask_plain))
+                # Compared with separate spans: the whole last turn kept, no earlier turn added.
+                if not all(x in _kept for x in _keep) or any(x in _kept and x not in _plain for x in _drop):
+                    part_spans = False
+                    break
+        except Exception:
+            part_spans = False
+        finally:
+            _validating_parts.joincheck = False
 
     # Unjoinable parts under the shortened marker would leave last_response_only with the turn's last part only.
     _full_marker = _SHORTENED_MARKERS.get((str(_template), response_part.strip()))

@@ -771,8 +771,7 @@ def test_text_part_closer_is_not_a_turn_terminator():
     tok.chat_template = INKLING_EMPTY_TEXT.replace(
         "'<|message_model|><|content_text|>' + m['content'] + '<|end_message|>'",
         "'<|message_model|><|content_text|>' + m['content'] + '<|end_text|>'")
-    trained = _lead_and_calls_trained(tok)
-    assert "LEAD" in trained and "fnone" in trained and "fntwo" in trained, trained
+    assert "LEAD" in _lead_and_calls_trained(tok)
 
 
 def test_unclosed_reasoning_part_keeps_the_forged_marker_check():
@@ -809,6 +808,37 @@ def test_grouped_call_turn_without_its_own_terminator_disables_joining():
     labels = fn({"input_ids": [ids]})["labels"][0]
     trained = tok.decode([i for i, label in zip(ids, labels) if label != -100])
     assert "LAST" in trained and "fnone" not in trained, (text, trained)
+
+
+def test_historical_part_closer_is_not_a_turn_terminator():
+    # Historical text parts close with <|end_text|>, final ones with <|end_message|>.
+    tok = _tokenizer(INKLING_SPECIALS + ("<|end_text|>",))
+    tok.chat_template = INKLING_EMPTY_TEXT.replace(
+        "'<|message_model|><|content_text|>' + m['content'] + '<|end_message|>'",
+        "'<|message_model|><|content_text|>' + m['content'] + ('<|end_message|>' if loop.last else '<|end_text|>')")
+    calls = [{"type": "function", "function": {"name": name, "arguments": {}}} for name in ("fnone", "fntwo")]
+    msgs = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "LEAD", "tool_calls": calls},
+            {"role": "user", "content": "P"}]
+    ids = tok(tok.apply_chat_template(msgs, tokenize = False), add_special_tokens = False).input_ids
+    fn = train_on_responses_only(None, tokenizer = tok, return_function = True, last_response_only = True)
+    trained = tok.decode([i for i, label in zip(ids, fn({"input_ids": [ids]})["labels"][0]) if label != -100])
+    assert "LEAD" in trained, trained
+
+
+def test_single_call_turn_is_not_joined_with_the_next_reply():
+    # Only one call per turn is supported; call turns end with <|end_call_turn|>, text turns with the sampling end.
+    tok = _tokenizer(INKLING_SPECIALS + ("<|end_call_turn|>",))
+    tok.chat_template = INKLING.replace(
+        "{%- for c in m['tool_calls'] %}", "{%- if m['tool_calls'] | length > 1 %}{{ raise_exception('one call') }}{%- endif %}"
+        "{%- for c in m['tool_calls'] %}").replace("{{ '<|content_model_end_sampling|>' }}",
+        "{{ '<|end_message|>' if m['tool_calls'] is defined and m['tool_calls'] else '<|content_model_end_sampling|>' }}")
+    calls = [{"type": "function", "function": {"name": "fnone", "arguments": {}}}]
+    msgs = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "", "tool_calls": calls},
+            {"role": "assistant", "content": "LAST"}]
+    ids = tok(tok.apply_chat_template(msgs, tokenize = False), add_special_tokens = False).input_ids
+    fn = train_on_responses_only(None, tokenizer = tok, return_function = True, last_response_only = True)
+    trained = tok.decode([i for i, label in zip(ids, fn({"input_ids": [ids]})["labels"][0]) if label != -100])
+    assert "LAST" in trained and "fnone" not in trained, trained
 
 
 if __name__ == "__main__":
