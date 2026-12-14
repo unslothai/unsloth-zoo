@@ -1694,7 +1694,6 @@ def test_public_generate_keeps_mlx_lm_processor_order(monkeypatch):
     loader._mlx_generate(model, input_ids = [[3, 4]], max_new_tokens = 4, logit_bias = {3: 2.0},
                          repetition_penalty = 2.0, presence_penalty = 3.0, frequency_penalty = 1.0)
     bias, penalty, *rest = seen[0]
-    # mlx-lm's order: bias, repetition, presence, frequency.
     assert bias == "logit_bias" and callable(penalty) and rest == ["presence_penalty", "frequency_penalty"]
 
 
