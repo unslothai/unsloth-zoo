@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""MLX prompt / completion truncation keeps each row's start on a left padding tokenizer, like CUDA."""
-
 import numpy as np
 import pytest
 import torch
