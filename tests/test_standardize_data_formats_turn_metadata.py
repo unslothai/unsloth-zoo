@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""ShareGPT turns that carry a numeric or null field next to the role and the text, such as the per-turn "weight" in
-Open-Orca/SlimOrca and teknium/OpenHermes-2.5, are still standardized; a non-text content column still raises."""
+"""Null / numeric per-turn fields (SlimOrca, OpenHermes-2.5 "weight") are ignored; non-text content still raises."""
 
 import pytest
 from datasets import Dataset
