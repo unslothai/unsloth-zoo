@@ -39,11 +39,23 @@ MOE_ROUTER_MODULES = frozenset((
     "router",
 ))
 
+SHARED_EXPERT_GATE_MODULES = frozenset((
+    "shared_expert_gate",
+))
+
 
 # Qwen4Exp (Qwen3.8-Flash-Next): the QSA indexer picks key blocks with an integer top-k, so the LM loss sends its
 # index_qk_proj no gradient (ms-swift also leaves it out of all-linear). Its PLE key_proj / value_proj and the
 # model-level hyper_connection_mixer carry no attention / mlp tag on a text-only load, so they get named branches.
-QWEN4_EXP_MODEL_TYPES = frozenset(("qwen4_exp", "qwen4_exp_text"))
+# Qwen4-35B-A3B (qwen4_moe) is the same architecture under its own model_type.
+QWEN4_EXP_MODEL_TYPES = frozenset(("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"))
+
+# LFM2 ShortConv blocks sit under `conv` (no attention / MLP tag), so their Linears need a named branch.
+LFM2_MODEL_TYPES = frozenset(("lfm2", "lfm2_moe"))
+LFM2_SHORTCONV_LEAVES = ("in_proj", "out_proj")
+
+# Expert leaf names the caller maps onto fused expert parameters (target_parameters) rather than Linear modules.
+_EXPERT_LEAF_NAMES = frozenset(("gate_proj", "up_proj", "down_proj", "gate_up_proj", "w1", "w2", "w3"))
 
 
 def _config_model_types(model):
@@ -128,6 +140,7 @@ SKIP_QUANTIZATION_MODULES = [
     "mlp.gate",                 # MoE Router
     "block_sparse_moe.gate",    # MoE Router
     "moe.gate",                 # MoE Router (Step-3.7 reads its weight directly)
+    "shared_expert_gate",
     'mamba',
     "audio_tower",              # Gemma3N audio encoder conformer
     "vision_tower",             # Gemma3 vision encoder (SigLIP)
@@ -357,6 +370,10 @@ def get_peft_regex(
         qwen4_cores += [r"\bhyper_connection_mixer\." + re.escape(x)
                         for x in _scoped(["input_mix_weight_down", "input_mix_weight_up"])]
         candidate_branches += _linear_aware_branches(qwen4_cores)
+    # ShortConv replaces attention on LFM2 conv layers, so it follows the language / attention flags.
+    if (_config_model_types(model) & LFM2_MODEL_TYPES) and finetune_language_layers and finetune_attention_modules:
+        lfm2_cores = [r"\blayers\.\d+\.conv\." + re.escape(x) for x in _scoped(list(LFM2_SHORTCONV_LEAVES))]
+        candidate_branches += _linear_aware_branches(lfm2_cores)
     # DeepSeek-V4.1 engram wkv: no attn/mlp ancestor, so it follows the language/mlp flags.
     _dsv41_engram = [
         name + ".wkv" for name, module in model.named_modules()
@@ -447,7 +464,18 @@ def get_peft_regex(
             f"Unsloth: leaving {len(indexer_linears)} DeepSeek-V4.1 sparse indexer projection(s) out of the LoRA "
             f"targets, e.g. {indexer_linears[0]}: its top-k selection gets no gradient from the LM loss."
         )
-    excluded = placeholders + router_gates + indexers + indexer_linears
+    # Linear(H, 1) gate: a rank-r adapter would dwarf it, so only explicit target_modules trains it.
+    shared_expert_gates = [] if target_modules is not None else [
+        name for name in linear_modules
+        if name.rsplit(".", 1)[-1] in SHARED_EXPERT_GATE_MODULES
+        and re.fullmatch(regex_matcher, name, flags = re.DOTALL)
+    ]
+    if shared_expert_gates:
+        logger.info(
+            f"Unsloth: leaving {len(shared_expert_gates)} MoE shared expert gate(s) out of the LoRA targets, "
+            f"e.g. {shared_expert_gates[0]}. Add \"shared_expert_gate\" to target_modules to train them."
+        )
+    excluded = placeholders + router_gates + shared_expert_gates + indexers + indexer_linears
     if excluded:
         regex_matcher = (
             r"(?!(?:" + "|".join(re.escape(x) for x in excluded) + r")$)(?:" + regex_matcher + r")"
@@ -466,7 +494,55 @@ def get_peft_regex(
     pass
     if mamba_nested_exclusion is not None:
         regex_matcher = mamba_nested_exclusion + r"(?:" + regex_matcher + r")"
+    if target_modules is not None:
+        _warn_dropped_target_modules(model, target_modules, regex_matcher, linear_modules)
     return regex_matcher
+pass
+
+
+def _warn_dropped_target_modules(model, target_modules, regex_matcher, linear_modules):
+    """Warn about requested leaves that select no Linear once the regex is built, instead of dropping them silently."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    def _names(leaf, names):
+        dotted = "." + leaf + "."
+        return any(dotted in ("." + name + ".") for name in names)
+
+    matched = [name for name in linear_modules if re.fullmatch(regex_matcher, name, flags = re.DOTALL)]
+    other_names = [name for name, _ in model.named_modules()]
+    has_experts = any(".experts." in ("." + name + ".") for name in other_names)
+    other_names += [name for name, _ in model.named_parameters()]
+
+    left_out, not_found = [], []
+    for leaf in dict.fromkeys(str(x) for x in target_modules):
+        if _names(leaf, matched):
+            continue
+        named = [name for name in linear_modules if _names(leaf, [name])]
+        if named and all(".experts." in ("." + name + ".") for name in named):
+            # Native per-expert Linears (Qwen3-MoE on transformers 4.x, Mixtral): the caller widens to them.
+            continue
+        if named:
+            # The attention / MLP / layer-family filters left every instance out.
+            left_out.append(leaf)
+        elif (has_experts and leaf in _EXPERT_LEAF_NAMES) or _names(leaf, other_names):
+            # Fused experts / non-Linear modules: handled or rejected by the caller.
+            continue
+        else:
+            not_found.append(leaf)
+    if not left_out and not not_found:
+        return
+    config = getattr(model, "config", None)
+    arch = str(getattr(config, "model_type", "") or type(model).__name__)
+    if left_out:
+        logger.warning(
+            f"Unsloth: target_modules {left_out} name Linear layers of this {arch} model, but none of them sit under "
+            f"a module the finetune_(vision|language|attention|mlp) filters select, so they get no LoRA adapter. "
+            f"Pass a regex string or check the finetune_* flags to train them."
+        )
+    if not_found:
+        logger.warning(
+            f"Unsloth: target_modules {not_found} match no module in this {arch} model, so they get no LoRA "
+            f"adapter. Check the names against model.named_modules()."
+        )
 pass
 
 

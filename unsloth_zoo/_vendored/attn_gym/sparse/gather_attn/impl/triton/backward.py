@@ -3,7 +3,6 @@
 
 # Modified by Unsloth: postponed annotations so the PEP 604 unions import on Python 3.9.
 from __future__ import annotations
-import warnings
 
 import torch
 import triton
@@ -12,10 +11,17 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 
 # Modified by Unsloth: package-absolute import of the vendored attn_gym.
 from unsloth_zoo._vendored.attn_gym._backends.triton.tune import TritonTuner
-from unsloth_zoo._vendored.attn_gym._backends.triton.utils import can_use_tma, ptr_offset, requires_int64_offsets
+from unsloth_zoo._vendored.attn_gym._backends.triton.utils import (
+    can_use_tma,
+    ptr_offset,
+    query_map_offset_dtype,
+    requires_int64_offsets,
+)
 
 from .forward import ROPE_REQUIREMENTS
 from .primitives import (
+    cat_rows,
+    cat_vectors,
     TileConfig,
     can_use_shared_kv_schedule,
     causal_window_mask,
@@ -411,7 +417,9 @@ def _gather_attn_bwd_dlocal_kv_tma(
     S = tl.cast(S, tl.int64 if USE_INT64_OFFSETS else tl.int32)
     LSE_STRIDES = offset_strides(LSE_STRIDES, USE_INT64_OFFSETS)
 
-    key_block = tl.program_id(0)
+    # Modified by Unsloth: tile starts (block id x BLOCK_N) are formed at the offset width,
+    # and narrowed to int32 only for tensor-map coordinates.
+    key_block = tl.program_id(0).to(S.dtype)
     batch_head = tl.program_id(1)
     head = batch_head % H
     batch = batch_head // H
@@ -419,7 +427,7 @@ def _gather_attn_bwd_dlocal_kv_tma(
     offsets_n = key_block * BLOCK_N + tl.arange(0, BLOCK_N)
     key_mask = offsets_n < S
     local_values = tl.reshape(
-        local_desc.load([batch, head, key_block * BLOCK_N, 0]),
+        local_desc.load([batch, head, (key_block * BLOCK_N).to(tl.int32), 0]),
         (BLOCK_N, BLOCK_D),
     )
 
@@ -433,19 +441,20 @@ def _gather_attn_bwd_dlocal_kv_tma(
     offsets_m_base = tl.arange(0, BLOCK_M)
 
     for query_tile in tl.range(0, NUM_QUERY_TILES):
-        query_start = first_query + query_tile * BLOCK_M
+        query_start = first_query + query_tile.to(S.dtype) * BLOCK_M
         offsets_m = query_start + offsets_m_base
         query_mask = offsets_m < S
+        desc_start = query_start.to(tl.int32)
         query = tl.reshape(
-            query_desc.load([batch, head, query_start, 0]),
+            query_desc.load([batch, head, desc_start, 0]),
             (BLOCK_M, BLOCK_D),
         )
         output = tl.reshape(
-            output_desc.load([batch, head, query_start, 0]),
+            output_desc.load([batch, head, desc_start, 0]),
             (BLOCK_M, BLOCK_D),
         )
         grad_output = tl.reshape(
-            grad_output_desc.load([batch, head, query_start, 0]),
+            grad_output_desc.load([batch, head, desc_start, 0]),
             (BLOCK_M, BLOCK_D),
         )
         lse = tl.load(
@@ -478,7 +487,7 @@ def _gather_attn_bwd_dlocal_kv_tma(
         )
 
     grad_local_desc.store(
-        [batch, head, key_block * BLOCK_N, 0],
+        [batch, head, (key_block * BLOCK_N).to(tl.int32), 0],
         tl.reshape(grad_values, (1, 1, BLOCK_N, BLOCK_D)),
     )
 
@@ -508,6 +517,15 @@ def _gather_attn_bwd_dsparse_kv(
     USE_INT64_OFFSETS: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    # Modified by Unsloth: optional key-only RoPE operands, so paired inputs get this
+    # output-owned (deterministic) sparse gradient too.
+    query_rope_ptr=None,
+    sparse_rope_ptr=None,
+    grad_sparse_rope_ptr=None,
+    QUERY_ROPE_STRIDES=None,
+    SPARSE_ROPE_STRIDES=None,
+    GRAD_SPARSE_ROPE_STRIDES=None,
+    ROPE_DIM: tl.constexpr = 0,
 ):
     """Compute sparse-KV gradients from an inverted index of selecting queries."""
     S = tl.cast(S, tl.int64 if USE_INT64_OFFSETS else tl.int32)
@@ -543,6 +561,20 @@ def _gather_attn_bwd_dsparse_kv(
         0.0,
     )
     grad_value = tl.zeros((16, BLOCK_D), tl.float32)
+    if ROPE_DIM:
+        QUERY_ROPE_STRIDES = offset_strides(QUERY_ROPE_STRIDES, USE_INT64_OFFSETS)
+        SPARSE_ROPE_STRIDES = offset_strides(SPARSE_ROPE_STRIDES, USE_INT64_OFFSETS)
+        GRAD_SPARSE_ROPE_STRIDES = offset_strides(GRAD_SPARSE_ROPE_STRIDES, USE_INT64_OFFSETS)
+        offsets_rope = tl.arange(0, ROPE_DIM)
+        sparse_rope = tl.load(
+            sparse_rope_ptr
+            + batch * SPARSE_ROPE_STRIDES[0]
+            + head * SPARSE_ROPE_STRIDES[1]
+            + sparse_index * SPARSE_ROPE_STRIDES[2]
+            + offsets_rope * SPARSE_ROPE_STRIDES[3]
+        )
+        dot_rope = tl.where(dot_rows[None, :] == 0, sparse_rope[:, None], 0.0)
+        grad_rope = tl.zeros((16, ROPE_DIM), tl.float32)
     entry_start = tl.load(
         block_offsets_ptr
         + batch * BLOCK_OFFSETS_STRIDES[0]
@@ -584,14 +616,25 @@ def _gather_attn_bwd_dsparse_kv(
             other=0.0,
         )
         score_tile = tl.dot(query, dot_value, input_precision="tf32x3")
+        if ROPE_DIM:
+            query_rope = load_bhsd(
+                query_rope_ptr,
+                QUERY_ROPE_STRIDES,
+                batch,
+                head,
+                query_positions,
+                offsets_rope,
+                query_mask[:, None],
+            )
+            score_tile = tl.dot(query_rope, dot_rope, acc=score_tile, input_precision="tf32x3")
         scores = tl.sum(score_tile * (dot_rows[None, :] == 0), axis=1) * SCALE
         grad_probability_tile = tl.dot(grad_output, dot_value, input_precision="tf32x3")
         grad_probabilities = tl.sum(grad_probability_tile * (dot_rows[None, :] == 0), axis=1)
         delta = tl.sum(grad_output.to(tl.float32) * output.to(tl.float32), axis=1)
         probabilities = tl.where(query_mask, tl.exp(scores - lse), 0.0)
         grad_scores = probabilities * (grad_probabilities - delta)
-        combined_weights = tl.cat(probabilities, grad_scores * SCALE, dim=0)
-        combined_values = tl.cat(grad_output, query, dim=0)
+        combined_weights = cat_vectors(probabilities, grad_scores * SCALE)
+        combined_values = cat_rows(grad_output, query)
         combined_weight_tile = tl.where(
             dot_rows[:, None] == 0,
             combined_weights[None, :],
@@ -603,6 +646,14 @@ def _gather_attn_bwd_dsparse_kv(
             acc=grad_value,
             input_precision="tf32x3",
         )
+        if ROPE_DIM:
+            score_weight_tile = tl.where(dot_rows[:, None] == 0, grad_scores[None, :], 0.0)
+            grad_rope = tl.dot(
+                score_weight_tile.to(query_rope.dtype),
+                query_rope,
+                acc=grad_rope,
+                input_precision="tf32x3",
+            )
 
     tl.store(
         grad_sparse_kv_ptr
@@ -613,6 +664,15 @@ def _gather_attn_bwd_dsparse_kv(
         tl.sum(grad_value * (dot_rows[:, None] == 0), axis=0),
         mask=dimension_mask,
     )
+    if ROPE_DIM:
+        tl.store(
+            grad_sparse_rope_ptr
+            + batch * GRAD_SPARSE_ROPE_STRIDES[0]
+            + head * GRAD_SPARSE_ROPE_STRIDES[1]
+            + sparse_index * GRAD_SPARSE_ROPE_STRIDES[2]
+            + offsets_rope * GRAD_SPARSE_ROPE_STRIDES[3],
+            tl.sum(grad_rope * (dot_rows[:, None] == 0), axis=0) * SCALE,
+        )
 
 
 _BWD_DLOCAL_KV_TMA = TritonTuner(
@@ -625,6 +685,18 @@ _BWD_DLOCAL_KV_TMA = TritonTuner(
     # The fixed tile changes the winner, so it is part of the key.
     key=tuning_key("query_desc", "H", "D", "WINDOW", "HAS_CU_SEQLENS", "BLOCK_M", "BLOCK_N"),
 )
+# Modified by Unsloth: byte budget for one chunk of per-head sparse-KV partial gradients.
+_PARTIALS_BUDGET = 1 << 30
+
+
+# Modified by Unsloth: heads per partials chunk. H is a constexpr and a tuning key of
+# _BWD_DSPARSE_KV, so a chunk taken straight from the budget would compile new kernels for
+# almost every sequence length. A power of two (rounded down, so still within the budget)
+# keeps H to O(log2 heads) values: the chunk and the last chunk's remainder.
+def _head_chunk(heads, row_bytes):
+    chunk = max(1, min(heads, _PARTIALS_BUDGET // max(row_bytes, 1)))
+    return heads if chunk == heads else 1 << (chunk.bit_length() - 1)
+
 _BWD_DSPARSE_KV = TritonTuner(
     _gather_attn_bwd_dsparse_kv,
     [
@@ -633,7 +705,8 @@ _BWD_DSPARSE_KV = TritonTuner(
         for num_warps in (4, 8)
         for num_stages in (1, 3)
     ],
-    key=tuning_key("query_ptr", "H", "D", "TOPK"),
+    # Modified by Unsloth: RoPE width changes the kernel, so it is part of the key.
+    key=tuning_key("query_ptr", "H", "D", "TOPK", "ROPE_DIM"),
     prune=prune_wide_backward_configs,
 )
 
@@ -656,13 +729,16 @@ def _index_query_map_keys(
 ):
     """Form packed global sort keys without changing attention's document-local indices."""
     strides = offset_strides((stride_b, stride_s, stride_k), USE_INT64_OFFSETS)
-    query_position = tl.program_id(0)
-    tile = tl.program_id(1)
-    batch = tl.program_id(2)
+    # Modified by Unsloth: query positions and selection tiles share grid X (grid Y stops at
+    # 65535, which ceil(TOPK / BLOCK_K) can pass).
+    num_tiles: tl.constexpr = (TOPK + BLOCK_K - 1) // BLOCK_K
+    program = tl.program_id(0)
+    batch = tl.program_id(1)
     if USE_INT64_OFFSETS:
-        query_position = query_position.to(tl.int64)
-        tile = tile.to(tl.int64)
+        program = program.to(tl.int64)
         batch = batch.to(tl.int64)
+    query_position = program // num_tiles
+    tile = program % num_tiles
     row = batch * S + query_position
     slots = tile * BLOCK_K + tl.arange(0, BLOCK_K)
     _, _, candidate_start, candidate_end = load_document_bounds(
@@ -678,6 +754,52 @@ def _index_query_map_keys(
     tl.store(sort_keys_ptr + row * TOPK + slots, tl.where(valid, indices, -1), slots < TOPK)
 
 
+# Modified by Unsloth: CUDA torch.sort rejects dimensions over INT_MAX; chunk bounds temporaries.
+_SORT_MAX_ELEMENTS = 2**31 - 1
+_REVERSE_MAP_CHUNK = 2**27
+
+
+# Modified by Unsloth: reverse map for rows longer than one torch.sort call accepts.
+def _build_index_query_map_chunked(
+    sort_keys: torch.Tensor,
+    sparse_seq_len: int,
+    topk: int,
+    offset_dtype: torch.dtype,
+    chunk: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Two-pass stable counting placement: same CSR offsets and per-block query lists as a
+    stable sort. Buckets: 0 unused (negative), key + 1 in pool, sparse_seq_len + 1 out of pool."""
+    batch, total = sort_keys.shape
+    device = sort_keys.device
+    bucket_ids = torch.arange(sparse_seq_len + 3, device=device, dtype=sort_keys.dtype)
+
+    def sorted_chunk(row, start):
+        keys = row[start : start + chunk].clamp(-1, sparse_seq_len) + 1
+        sorted_keys, order = torch.sort(keys, stable=True)
+        starts = torch.searchsorted(sorted_keys, bucket_ids)
+        return sorted_keys, order, starts
+
+    selected_queries = torch.empty((batch, total), device=device, dtype=torch.int32)
+    block_offsets = torch.empty((batch, sparse_seq_len + 1), device=device, dtype=offset_dtype)
+    for b in range(batch):
+        row = sort_keys[b]
+        selected_row = selected_queries[b]
+        counts = torch.zeros(sparse_seq_len + 2, device=device, dtype=torch.int64)
+        for start in range(0, total, chunk):
+            starts = sorted_chunk(row, start)[2]
+            counts += starts[1:] - starts[:-1]
+        cursor = torch.cumsum(counts, 0) - counts
+        block_offsets[b].copy_(cursor[1:])
+        for start in range(0, total, chunk):
+            sorted_keys, order, starts = sorted_chunk(row, start)
+            ranks = torch.arange(order.numel(), device=device) - starts[sorted_keys]
+            selected_row[cursor[sorted_keys] + ranks] = torch.div(
+                order + start, topk, rounding_mode="floor"
+            ).to(torch.int32)
+            cursor += starts[1:] - starts[:-1]
+    return selected_queries, block_offsets
+
+
 def _build_index_query_map(
     kv_indices: torch.Tensor,
     sparse_seq_len: int,
@@ -686,17 +808,20 @@ def _build_index_query_map(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Invert raw query-major selections into global block-major query lists (CSR format)."""
     batch, seq_len, topk = kv_indices.shape
+    # Modified by Unsloth: the CSR offsets reach seq_len * topk, so they widen to int64 at
+    # 2**31 entries (Qwen4 QSA pads topk 2051 to 4096: about 524k tokens) instead of wrapping.
+    offset_dtype = query_map_offset_dtype(seq_len, topk)
     if seq_len == 0 or topk == 0:
         selected_queries = torch.empty(batch, 0, device=kv_indices.device, dtype=torch.int32)
         block_offsets = torch.zeros(
-            batch, sparse_seq_len + 1, device=kv_indices.device, dtype=torch.int32
+            batch, sparse_seq_len + 1, device=kv_indices.device, dtype=offset_dtype
         )
         return selected_queries, block_offsets
 
     if cu_seqlens is not None:
         # This workspace belongs only to the reverse map, not the attention inputs or tape.
         sort_keys = kv_indices.new_empty((batch, seq_len * topk))
-        _index_query_map_keys[(seq_len, triton.cdiv(topk, 256), batch)](
+        _index_query_map_keys[(seq_len * triton.cdiv(topk, 256), batch)](
             kv_indices,
             sort_keys,
             cu_seqlens,
@@ -713,6 +838,11 @@ def _build_index_query_map(
         )
     else:
         sort_keys = kv_indices.flatten(1)
+    # Modified by Unsloth: rows past INT_MAX (where offsets widen) cannot go through torch.sort.
+    if sort_keys.shape[-1] > _SORT_MAX_ELEMENTS:
+        return _build_index_query_map_chunked(
+            sort_keys, sparse_seq_len, topk, offset_dtype, _REVERSE_MAP_CHUNK
+        )
     sorted_indices, sorted_entries = torch.sort(sort_keys, dim=-1)
     selected_queries = torch.div(sorted_entries, topk, rounding_mode="floor").to(torch.int32)
     block_ids = torch.arange(
@@ -720,7 +850,7 @@ def _build_index_query_map(
     )
     block_ids = block_ids.unsqueeze(0).expand(batch, -1).contiguous()
     # Searching [0, sparse_seq_len] excludes negative and out-of-pool entries in either mode.
-    block_offsets = torch.searchsorted(sorted_indices, block_ids).to(torch.int32)
+    block_offsets = torch.searchsorted(sorted_indices, block_ids).to(offset_dtype)
     return selected_queries.contiguous(), block_offsets.contiguous()
 
 
@@ -772,8 +902,9 @@ def _launch_backward(
     """Launch backward kernels for gather attention.
 
     Returns ``(dq, dsparse, dlocal, dq_rope, dsparse_rope, dlocal_rope, dsink)``; a gradient
-    is None exactly when its input is. Key-only RoPE runs only on the shared-KV schedule,
-    whose sparse gradients are atomic, so the reverse query map may be None.
+    is None exactly when its input is. Key-only RoPE runs only on the shared-KV schedule.
+    Its reverse query map may be None and is built here when deterministic sparse gradients
+    need it.
     """
     if query_rope is not None and query_rope.shape[-1] == 0:
         # Zero-width RoPE adds nothing to the scores; its gradients are empty.
@@ -859,16 +990,11 @@ def _launch_backward(
     use_shared_schedule = share_kv and can_use_shared_kv_schedule(
         query, sparse_kv, kernel_local_kv, window, query_rope, sparse_rope, kernel_local_rope
     )
-    if rope_dim:
-        if not use_shared_schedule:
-            raise ValueError(ROPE_REQUIREMENTS)
-        if torch.are_deterministic_algorithms_enabled():
-            message = "Triton gather_attn has no deterministic backward for key-only RoPE."
-            if not torch.is_deterministic_algorithms_warn_only_enabled():
-                raise RuntimeError(message)
-            warnings.warn(message, stacklevel=2)
+    if rope_dim and not use_shared_schedule:
+        raise ValueError(ROPE_REQUIREMENTS)
     if use_shared_schedule:
-        block_h = 16 if head_dim == 512 else min(32, triton.next_power_of_2(heads))
+        # Modified by Unsloth: at least 16 head rows (tl.dot's minimum M); rows past H are masked.
+        block_h = 16 if head_dim == 512 else max(16, min(32, triton.next_power_of_2(heads)))
         block_k = 16 if head_dim == 512 else max(16, min(64, triton.next_power_of_2(topk)))
         grad_sink_partials = torch.empty(
             batch, heads, seq_len, device=query.device, dtype=torch.float32
@@ -1048,8 +1174,13 @@ def _launch_backward(
         grad_sparse_kv = sparse_kv.new_zeros((batch, kv_heads, sparse_seq_len, head_dim))
         if sparse_rope is not None:
             grad_sparse_rope = sparse_rope.new_zeros((batch, kv_heads, sparse_seq_len, rope_dim))
-    # Key-only RoPE has only the atomic schedule; warn-only determinism keeps it.
-    elif use_shared_schedule and (rope_dim or not torch.are_deterministic_algorithms_enabled()):
+    # Modified by Unsloth: key-only RoPE also takes the deterministic branch below, and so do
+    # selections whose atomic grid Z (head tiles x selection tiles, tiles >= 16) passes CUDA's 65535.
+    elif (
+        use_shared_schedule
+        and not torch.are_deterministic_algorithms_enabled()
+        and triton.cdiv(heads, 16) * triton.cdiv(topk, 16) <= 65535
+    ):
         grad_sparse_kv_fp32 = torch.zeros(
             batch, 1, sparse_seq_len, head_dim, device=sparse_kv.device, dtype=torch.float32
         )
@@ -1102,10 +1233,16 @@ def _launch_backward(
         if rope_dim:
             grad_sparse_rope = grad_sparse_rope_fp32.to(sparse_rope.dtype)
     else:
+        if selected_queries is None or block_offsets is None:
+            # Modified by Unsloth: forwards that chose the atomic schedule do not save the reverse map.
+            selected_queries, block_offsets = _build_index_query_map(
+                kv_indices, sparse_seq_len, cu_seqlens, cu_seqlens_k
+            )
         assert selected_queries is not None and block_offsets is not None
         # The shared CSR schedule flattens heads x query rows into a large D-wide tile.
-        # Use the per-head output-owned kernel for deterministic D=512 gradients instead.
-        if use_shared_schedule and head_dim != 512:
+        # Use the per-head output-owned kernel for deterministic D=512 gradients instead;
+        # it also owns the RoPE gradients.
+        if use_shared_schedule and head_dim != 512 and not rope_dim:
             grad_sparse_kv_partials = torch.zeros(
                 sparse_kv.shape,
                 device=sparse_kv.device,
@@ -1118,43 +1255,114 @@ def _launch_backward(
                 triton.cdiv(heads, meta["BLOCK_H"]),
             )
         else:
-            grad_sparse_kv_partials = torch.empty(
-                sparse_kv.shape,
-                device=sparse_kv.device,
-                dtype=sparse_kv.dtype,
-            )
             sparse_kernel = _BWD_DSPARSE_KV
-            sparse_grid = (sparse_seq_len, batch * heads)
+            sparse_grid = None
 
-        sparse_kernel[sparse_grid](
-            query,
-            sparse_kv,
-            selected_queries,
-            block_offsets,
-            output,
-            grad_output,
-            lse,
-            grad_sparse_kv_partials,
-            QUERY_STRIDES=query.stride(),
-            SPARSE_KV_STRIDES=sparse_kv.stride(),
-            SELECTED_QUERIES_STRIDES=selected_queries.stride(),
-            BLOCK_OFFSETS_STRIDES=block_offsets.stride(),
-            LSE_STRIDES=lse.stride(),
-            GRAD_SPARSE_KV_STRIDES=grad_sparse_kv_partials.stride(),
-            H=heads,
-            S=seq_len,
-            D=head_dim,
-            SPARSE_SEQ_LEN=sparse_seq_len,
-            TOPK=topk,
-            SCALE=scale,
-            USE_INT64_OFFSETS=use_int64_offsets or requires_int64_offsets(grad_sparse_kv_partials),
-            BLOCK_D=block_d,
-        )
-        grad_sparse_kv = (
-            grad_sparse_kv_partials.sum(dim=1, keepdim=True)
-            if share_kv
-            else grad_sparse_kv_partials
-        )
+        def launch_sparse(h0, h1, grad_partials, grad_rope_partials):
+            # Heads h0:h1 (all of them for the shared CSR kernel); output and grad_output share
+            # the query strides, and the KV operands are broadcast across heads.
+            args = {}
+            if grad_rope_partials is not None:
+                args = dict(
+                    query_rope_ptr=query_rope[:, h0:h1],
+                    sparse_rope_ptr=sparse_rope[:, h0:h1],
+                    grad_sparse_rope_ptr=grad_rope_partials,
+                    QUERY_ROPE_STRIDES=query_rope.stride(),
+                    SPARSE_ROPE_STRIDES=sparse_rope.stride(),
+                    GRAD_SPARSE_ROPE_STRIDES=grad_rope_partials.stride(),
+                    ROPE_DIM=rope_dim,
+                )
+            elif sparse_kernel is _BWD_DSPARSE_KV:
+                args = {"ROPE_DIM": 0}
+            grid = sparse_grid if sparse_grid is not None else (sparse_seq_len, batch * (h1 - h0))
+            sparse_kernel[grid](
+                query[:, h0:h1],
+                sparse_kv[:, h0:h1],
+                selected_queries,
+                block_offsets,
+                output[:, h0:h1],
+                grad_output[:, h0:h1],
+                lse[:, h0:h1],
+                grad_partials,
+                QUERY_STRIDES=query.stride(),
+                SPARSE_KV_STRIDES=sparse_kv.stride(),
+                SELECTED_QUERIES_STRIDES=selected_queries.stride(),
+                BLOCK_OFFSETS_STRIDES=block_offsets.stride(),
+                LSE_STRIDES=lse.stride(),
+                GRAD_SPARSE_KV_STRIDES=grad_partials.stride(),
+                H=h1 - h0,
+                S=seq_len,
+                D=head_dim,
+                SPARSE_SEQ_LEN=sparse_seq_len,
+                TOPK=topk,
+                SCALE=scale,
+                USE_INT64_OFFSETS=use_int64_offsets
+                or requires_int64_offsets(
+                    grad_partials, grad_rope_partials, selected_queries, block_offsets
+                ),
+                BLOCK_D=block_d,
+                **args,
+            )
+
+        if sparse_grid is not None:
+            launch_sparse(0, heads, grad_sparse_kv_partials, None)
+            grad_sparse_kv = (
+                grad_sparse_kv_partials.sum(dim=1, keepdim=True)
+                if share_kv
+                else grad_sparse_kv_partials
+            )
+        else:
+            # Modified by Unsloth: per-head partials (FP32 with RoPE, summed before rounding). Under
+            # shared KV they run in head chunks of at most _PARTIALS_BUDGET bytes (a power of two
+            # heads, see _head_chunk), reduced in FP32, so long contexts at many heads do not
+            # allocate heads x sparse rows x width at once.
+            partial_dtype = torch.float32 if rope_dim else sparse_kv.dtype
+            row_bytes = batch * sparse_seq_len * (
+                head_dim * torch.empty((), dtype=partial_dtype).element_size() + rope_dim * 4
+            )
+            chunk = heads if not share_kv else _head_chunk(heads, row_bytes)
+
+            def partials(h0, h1):
+                kv = torch.empty(
+                    (batch, h1 - h0, sparse_seq_len, head_dim),
+                    device=sparse_kv.device,
+                    dtype=partial_dtype,
+                )
+                rope = None
+                if rope_dim:
+                    rope = torch.empty(
+                        (batch, h1 - h0, sparse_seq_len, rope_dim),
+                        device=sparse_rope.device,
+                        dtype=torch.float32,
+                    )
+                launch_sparse(h0, h1, kv, rope)
+                return kv, rope
+
+            if chunk == heads:
+                kv, rope = partials(0, heads)
+                grad_sparse_kv = kv.sum(dim=1, keepdim=True) if share_kv else kv
+                if rope_dim:
+                    grad_sparse_rope = rope.sum(dim=1, keepdim=True).to(sparse_rope.dtype)
+            else:
+                grad_sparse_kv = torch.zeros(
+                    (batch, 1, sparse_seq_len, head_dim), device=sparse_kv.device, dtype=torch.float32
+                )
+                grad_rope_fp32 = (
+                    torch.zeros(
+                        (batch, 1, sparse_seq_len, rope_dim), device=sparse_kv.device, dtype=torch.float32
+                    )
+                    if rope_dim
+                    else None
+                )
+                for h0 in range(0, heads, chunk):
+                    kv, rope = partials(h0, min(heads, h0 + chunk))
+                    grad_sparse_kv += kv.sum(dim=1, keepdim=True, dtype=torch.float32)
+                    if rope_dim:
+                        grad_rope_fp32 += rope.sum(dim=1, keepdim=True)
+                    del kv, rope
+                if rope_dim:
+                    grad_sparse_rope = grad_rope_fp32.to(sparse_rope.dtype)
+        grad_sparse_kv = grad_sparse_kv.to(sparse_kv.dtype)
 
     if share_kv and window:
         grad_local_kv = grad_local_kv.sum(dim=1, keepdim=True)

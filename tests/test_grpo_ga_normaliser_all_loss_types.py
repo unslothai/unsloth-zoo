@@ -80,15 +80,15 @@ def _new_logps(w, rows):
     return torch.log_softmax(X[rows] @ w.T, -1).gather(-1, IDS[rows].unsqueeze(-1)).squeeze(-1)
 
 
-def _loss(w, rows, loss_type, extra, accumulation, steps_per_generation, beta = 0.04):
+def _loss(w, rows, loss_type, extra, accumulation, steps_per_generation, beta = 0.04, mask = MASK):
     new = _new_logps(w, rows)
     extra = dict(extra)
     if "sample_weight" in extra:
         extra["sample_weight"] = extra["sample_weight"][rows]
     loss, *_ = grpo_compute_loss(
-        new.detach() + REF[rows], new, new.detach() + OLD[rows], None, IDS[rows], MASK[rows], beta, ADV[rows],
+        new.detach() + REF[rows], new, new.detach() + OLD[rows], None, IDS[rows], mask[rows], beta, ADV[rows],
         loss_type = loss_type, max_completion_length = L_MAX,
-        num_items_in_batch = MASK.sum(),  # TRL: gathered over the whole generation batch
+        num_items_in_batch = mask.sum(),  # TRL: gathered over the whole generation batch
         num_processes = 1, current_gradient_accumulation_steps = accumulation,
         steps_per_generation = steps_per_generation, **extra,
     )
@@ -162,7 +162,12 @@ def _trl_supported():
     return [t for t in ("grpo", "bnpo", "dr_grpo", "dapo", "cispo", "sapo", "luspo") if f'"{t}"' in src]
 
 
-def _trl_loss(w, rows, loss_type, accumulation, steps_per_generation, beta = 0.04):
+# TRL before 1.10 scaled luspo's (B, T) per-token loss by each row's length without masking it, so padded
+# tokens counted; Unsloth follows the fixed formula. The two agree exactly when no row is padded.
+_TRL_UNMASKED_LUSPO = "loss = (per_token_loss * mask.sum(1, keepdim=True)).mean()"
+
+
+def _trl_loss(w, rows, loss_type, accumulation, steps_per_generation, beta = 0.04, mask = MASK):
     src = inspect.getsource(_GRPOTrainer._compute_loss)
     three = "aux_loss = self._get_per_token_logps_and_entropies" in src
     new = _new_logps(w, rows)
@@ -190,9 +195,9 @@ def _trl_loss(w, rows, loss_type, accumulation, steps_per_generation, beta = 0.0
     )
     inputs = dict(
         prompt_ids = torch.zeros(len(rows), 1, dtype = torch.long), prompt_mask = torch.ones(len(rows), 1),
-        completion_ids = IDS[rows], completion_mask = MASK[rows], advantages = ADV[rows],
+        completion_ids = IDS[rows], completion_mask = mask[rows], advantages = ADV[rows],
         old_per_token_logps = new.detach() + OLD[rows], ref_per_token_logps = new.detach() + REF[rows],
-        num_items_in_batch = MASK.sum(),
+        num_items_in_batch = mask.sum(),
     )
     return _GRPOTrainer._compute_loss(me, None, inputs)
 
@@ -202,10 +207,23 @@ def test_matches_installed_trl_per_micro_batch(loss_type):
     if loss_type not in _trl_supported():
         pytest.skip(f"installed TRL has no loss_type={loss_type}")
     eps_high = 5.0 if loss_type == "cispo" else 0.2
+    mask = MASK
+    if loss_type == "luspo" and _TRL_UNMASKED_LUSPO in inspect.getsource(_GRPOTrainer._compute_loss):
+        mask = torch.ones_like(MASK)  # only padding separates the two formulas; pinned below
     for rows, accumulation in [(list(range(N)), 1)] + [(_micro(m), MICRO) for m in range(MICRO)]:
         w_ours, w_trl = torch.nn.Parameter(W0.clone()), torch.nn.Parameter(W0.clone())
-        ours = _loss(w_ours, rows, loss_type, {"epsilon_high": eps_high}, accumulation, accumulation)
-        trl = _trl_loss(w_trl, rows, loss_type, accumulation, accumulation)
+        ours = _loss(w_ours, rows, loss_type, {"epsilon_high": eps_high}, accumulation, accumulation, mask = mask)
+        trl = _trl_loss(w_trl, rows, loss_type, accumulation, accumulation, mask = mask)
         ours.backward(); trl.backward()
         torch.testing.assert_close(ours, trl, rtol = 1e-12, atol = 1e-15)
         torch.testing.assert_close(w_ours.grad, w_trl.grad, rtol = 1e-12, atol = 1e-15)
+
+
+def test_old_trl_luspo_differs_only_on_padded_rows():
+    """On a TRL with the unmasked luspo formula, the padded batch must still disagree, else the fallback hides a real change."""
+    if _GRPOTrainer is None or _TRL_UNMASKED_LUSPO not in inspect.getsource(_GRPOTrainer._compute_loss):
+        pytest.skip("installed TRL masks luspo's per-token loss; the parity test runs on the padded batch")
+    w_ours, w_trl = torch.nn.Parameter(W0.clone()), torch.nn.Parameter(W0.clone())
+    ours = _loss(w_ours, list(range(N)), "luspo", {"epsilon_high": 0.2}, 1, 1)
+    trl = _trl_loss(w_trl, list(range(N)), "luspo", 1, 1)
+    assert (ours - trl).abs() > 1e-3

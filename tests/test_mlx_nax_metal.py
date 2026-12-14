@@ -117,14 +117,15 @@ def test_kernel_probe_runs_once_per_build_and_survives_a_bad_cache(monkeypatch, 
     assert nax.kernel_probe_passed("good", "unsloth_probe_target", "good") is False
     assert not log.exists()
     assert nax.kernel_probe_passed("good", "unsloth_probe_target", "good", lambda: True) is True   # a route without NAX
+    nax._PROBES.clear()
     monkeypatch.setattr(nax, "nax_available", lambda: True)
     assert nax.kernel_probe_passed("good", "unsloth_probe_target", "good") is True
     assert nax.kernel_probe_passed("bad", "unsloth_probe_target", "bad") is False
     monkeypatch.setattr(nax, "_PROBES", {})   # a new process reads the disk cache
     assert nax.kernel_probe_passed("good", "unsloth_probe_target", "good") is True
     assert nax.kernel_probe_passed("bad", "unsloth_probe_target", "bad") is False
-    assert log.read_text() == "ran\n"
-    assert sorted(key.rsplit("|", 1)[1] for key in __import__("json").loads(cache.read_text())) == ["bad", "good"]
+    assert log.read_text() == "ran\n" * 2
+    assert sorted(key.rsplit("|", 1)[1] for key in __import__("json").loads(cache.read_text())) == ["bad", "good", "good"]
     monkeypatch.setattr(nax, "_run_probe", lambda *args: None)   # a timeout is retried by the next process
     assert nax.kernel_probe_passed("slow", "unsloth_probe_target", "good") is False
     assert "|slow" not in cache.read_text()

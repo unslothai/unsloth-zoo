@@ -501,7 +501,14 @@ def cpu_backend_allowed():
             not sys.platform.startswith("linux") and shutil.which("nvidia-smi") is not None
         )
     ):
-        return False
+        if not _windows_on_arm():
+            return False
+        # No CUDA PyTorch exists for Windows on Arm: no reinstall can drive this GPU.
+        warnings.warn(
+            "Unsloth: found an NVIDIA GPU, but PyTorch has no CUDA build for Windows on Arm, so training runs on "
+            "the CPU. Set UNSLOTH_DISABLE_CPU_FALLBACK=1 to raise instead.",
+            stacklevel = 2,
+        )
     # Ascend NPU driver without torch_npu: keep the install error too.
     if not _hidden_by("ASCEND_RT_VISIBLE_DEVICES") and (
         os.path.exists("/dev/davinci0") or shutil.which("npu-smi") is not None
@@ -516,6 +523,15 @@ def cpu_backend_allowed():
             stacklevel = 2,
         )
     return True
+
+
+def _windows_on_arm():
+    """An ARM64 Python on Windows. The build tag, not platform.machine(): that names the physical CPU (WMI, Python
+    3.12+), so an emulated x64 Python, which keeps the CUDA wheels, would read ARM64."""
+    if sys.platform != "win32":
+        return False
+    import sysconfig
+    return sysconfig.get_platform().strip().lower() == "win-arm64"
 
 
 def _intel_gpu_present():

@@ -43,7 +43,6 @@ and writes consecutive symbols.
 import os
 import sys
 import threading
-from contextlib import contextmanager
 import torch
 
 __all__ = [
@@ -126,21 +125,6 @@ def _planes(raw_u8):
     return sm, exp
 
 
-@contextmanager
-def _integer_counts_ok():
-    """bincount has no 'deterministic' CUDA kernel, but integer counts are exact whatever the order:
-    lift torch.use_deterministic_algorithms(True) for the histogram only."""
-    strict = torch.are_deterministic_algorithms_enabled()
-    warn = torch.is_deterministic_algorithms_warn_only_enabled() if strict else False
-    if strict:
-        torch.use_deterministic_algorithms(False)
-    try:
-        yield
-    finally:
-        if strict:
-            torch.use_deterministic_algorithms(True, warn_only = warn)
-
-
 def _encode_chunk(raw_u8):
     """One chunk: (sm + packed codes bytes, tables [groups, 16], escape local positions, escape exponents)."""
     sm, exp = _planes(raw_u8)
@@ -148,8 +132,7 @@ def _encode_chunk(raw_u8):
     groups = -(-k // GROUP)
     gidx = torch.arange(k, device = raw_u8.device, dtype = torch.int32) >> 16
     key = (gidx * 256 + exp.to(torch.int32)).long()
-    with _integer_counts_ok():
-        counts = torch.bincount(key, minlength = groups * 256).view(groups, 256)
+    counts = torch.bincount(key, minlength = groups * 256).view(groups, 256)
     top = counts.topk(_ESC, dim = 1).indices
     tables = torch.zeros(groups, 16, dtype = torch.uint8, device = raw_u8.device)
     tables[:, :_ESC] = top.to(torch.uint8)
@@ -197,9 +180,15 @@ def encode_region(raw_u8, chunk = CHUNK, max_ratio = MAX_RATIO, device = None, o
             return None
         return _encode_huff(raw_u8, "bytes", chunk, max_ratio, dev, out)
     if huff_enabled() and not fixed_width:
-        plan = _plan_bf16(raw_u8, chunk, max_ratio, dev, max_escape_fraction)
-        if plan is not None:
-            return _encode_huff(raw_u8, "bf16", chunk, max_ratio, dev, out, plan = plan)
+        written = []
+        try:
+            plan = _plan_bf16(raw_u8, chunk, max_ratio, dev, max_escape_fraction)
+            if plan is not None:
+                return _encode_huff(raw_u8, "bf16", chunk, max_ratio, dev, out, plan = plan, written = written)
+        except torch.cuda.OutOfMemoryError:
+            # Retry fixed-width on OOM, unless an in-place encode already overwrote raw_u8 and its input is gone.
+            if written and out.untyped_storage().data_ptr() == raw_u8.untyped_storage().data_ptr():
+                raise
     return _encode_v1(raw_u8, chunk, max_ratio, dev, out, max_escape_fraction)
 
 
@@ -387,9 +376,8 @@ def _plan_bf16(raw_u8, chunk, max_ratio, dev, max_escape_fraction):
             src = src.to(dev)
         _, exp = _planes(src)
         gidx = torch.arange(k, device = dev, dtype = torch.int32) >> 16
-        with _integer_counts_ok():
-            counts = torch.bincount((gidx * 256 + exp.to(torch.int32)).long(),
-                                    minlength = (-(-k // GROUP)) * 256).view(-1, 256)
+        counts = torch.bincount((gidx * 256 + exp.to(torch.int32)).long(),
+                                minlength = (-(-k // GROUP)) * 256).view(-1, 256)
         esc_n += k - int(counts.topk(_ESC, dim = 1).values.sum())
         hist = counts.sum(0).tolist()
         lengths = _huff_lengths(hist)
@@ -412,8 +400,7 @@ def _encode_huff_chunk(src, mode, lengths = None):
     n = sym.numel()
     dev = src.device
     if lengths is None:
-        with _integer_counts_ok():
-            hist = torch.bincount(sym, minlength = 256).tolist()
+        hist = torch.bincount(sym, minlength = 256).tolist()
         lengths = _huff_lengths(hist)
     codes, lut = _huff_tables(lengths)
     nl = _huff_lanes(n)
@@ -433,10 +420,9 @@ def _encode_huff_chunk(src, mode, lengths = None):
     shift = pos & 31
     del pos
     stream = torch.zeros(total_words, dtype = torch.int64, device = dev)
-    # Codes never overlap, so adding them is OR-ing them (exact in any order).
-    with _integer_counts_ok():
-        stream.index_add_(0, word, (code << shift) & 0xFFFFFFFF)
-        stream.index_add_(0, word + 1, code >> (32 - shift))
+    # Codes never overlap, so adds are exact ORs. Leave the global deterministic flag alone (another thread may train).
+    stream.index_add_(0, word, (code << shift) & 0xFFFFFFFF)
+    stream.index_add_(0, word + 1, code >> (32 - shift))
     del word, shift, code, ln
     stream32 = ((stream + 2**31) % 2**32 - 2**31).to(torch.int32)
     del stream
@@ -453,7 +439,7 @@ def _encode_huff_chunk(src, mode, lengths = None):
     return body, _HChunk(0, n, 0, body.numel(), nl, offs_off, plane_off, stream_off, total_words)
 
 
-def _encode_huff(raw_u8, mode, chunk, max_ratio, dev, out, plan = None):
+def _encode_huff(raw_u8, mode, chunk, max_ratio, dev, out, plan = None, written = None):
     n_raw = raw_u8.numel()
     words = n_raw // 2
     stage = min(chunk, words) * 3 // 2
@@ -472,6 +458,8 @@ def _encode_huff(raw_u8, mode, chunk, max_ratio, dev, out, plan = None):
             return None
         ch.raw_off, ch.host_off = a, host
         if out is not None:
+            if written is not None and not written:
+                written.append(True)
             out[host:host + ch.nbytes].copy_(body)
         else:
             parts.append((host, body.cpu()))

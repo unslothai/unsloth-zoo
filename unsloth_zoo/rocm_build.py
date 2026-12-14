@@ -14,7 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-__all__ = ["is_rocm_torch"]
+__all__ = ["is_rocm_torch", "rocm_version"]
 
 
 def is_rocm_torch(torch_mod = None):
@@ -35,3 +35,22 @@ def is_rocm_torch(torch_mod = None):
     if type(version) is not str:
         version = str(version or "")
     return "rocm" in version.lower()
+
+
+def rocm_version(torch_mod = None):
+    """HIP / ROCm version string of a ROCm torch build (torch.version.hip, else the +rocm tag), or None."""
+    if torch_mod is None:
+        try:
+            import torch as torch_mod
+        except Exception:
+            return None
+    hip = getattr(getattr(torch_mod, "version", None), "hip", None)
+    if hip:
+        return str(hip)
+    version = getattr(torch_mod, "__version__", None)
+    if type(version) is not str:
+        version = getattr(getattr(torch_mod, "version", None), "__version__", None)
+    if type(version) is not str:
+        version = str(version or "")
+    _, _, tag = version.lower().partition("+rocm")
+    return tag or None

@@ -23,8 +23,8 @@ as ``bf16(fp32(code) * scale)``, the value the whole-stack dequant writes, so th
 no bf16 stack is ever allocated. Forward is ``x @ W[e]^T``, backward the input gradient ``g @ W[e]`` only (LoRA /
 QLoRA: the base experts are frozen).
 
-UNSLOTH_MOE_FP8_FUSED: ``auto`` (default: CUDA sm89+, not ROCm), ``0`` the dequant path. A build or launch failure
-falls back to dequant + grouped GEMM for that shape, and a per-device self-check runs before the first use."""
+UNSLOTH_MOE_FP8_FUSED=0 forces the dequant path (default: CUDA sm80+, not ROCm); UNSLOTH_MOE_FP8_FUSED_SM80=0 raises the floor to sm89.
+"""
 
 __all__ = [
     "FP8_FUSED_STATS",
@@ -72,6 +72,7 @@ if triton is not None:
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,  # tile M / N / K (BSK % BLOCK_K == 0)
         GROUP_M: tl.constexpr, EVEN_K: tl.constexpr,  # L2 row-tile group (0: 2D grid) / K % BLOCK_K == 0
         HAS_A2: tl.constexpr, BLOCK_K2: tl.constexpr,  # LoRA segment: C += a2_scale * A2 @ B2[e] / its K tile (K2 <= BLOCK_K2)
+        SW_FP8: tl.constexpr = False,  # integer e4m3 decode: sm80 / sm86 have no fp8 convert
     ):
         # C[m, n] = sum_k A[m, k] * bf16(fp32(W[e, k, n]) * S[e, k // BSK, n // BSN]) for the rows m of expert e. W and
         # S are logical (E, K, N) views of the stored stacks (any strides), so forward and dX are the same kernel.
@@ -123,8 +124,17 @@ if triton is not None:
                 q = tl.load(w_base + offs_k[:, None] * stride_wk + offs_n[None, :] * stride_wn,
                             mask = mask_k[:, None] & mask_n[None, :], other = 0.0)
             s = tl.load(s_base + (k0 // BSK) * stride_sk, mask = mask_n, other = 0.0)
+            if SW_FP8:
+                qi = q.to(tl.int32)
+                ex = (qi >> 3) & 15
+                mt = qi & 7
+                bits = ((ex + 120) << 23) | (mt << 20)
+                mag = tl.where(ex == 0, mt.to(tl.float32) * 0.001953125, bits.to(tl.float32, bitcast = True))
+                qf = tl.where((qi & 128) != 0, -mag, mag)
+            else:
+                qf = q.to(tl.float32)
             # One fp32 product rounded once to the activation dtype: the whole-stack dequant's value.
-            b = (q.to(tl.float32) * s[None, :]).to(A.dtype.element_ty)
+            b = (qf * s[None, :]).to(A.dtype.element_ty)
             acc = tl.dot(a, b, acc)
         if HAS_A2:
             offs_k2 = tl.arange(0, BLOCK_K2)
@@ -137,6 +147,11 @@ if triton is not None:
             acc = tl.dot(a2, b2, acc)
         c = C + offs_m64[:, None] * stride_cm + offs_n[None, :]
         tl.store(c, acc.to(C.dtype.element_ty), mask = mask_m[:, None] & mask_n[None, :])
+
+
+def _min_capability():
+    flag = os.environ.get("UNSLOTH_MOE_FP8_FUSED_SM80", "1").strip().lower()
+    return (8, 9) if flag in ("0", "false", "off", "no") else (8, 0)
 
 
 def fp8_fused_mode() -> str:
@@ -160,6 +175,7 @@ _CONFIGS = {
     # (dequant + grouped_mm GEMMs alone: 1.86 / 2.40 / 2.50 / 3.90, plus 1.35 ms per whole-stack dequant).
     "sm120": ((32, (32, 128, 128, 4, 3, 0)), (None, (64, 128, 64, 4, 3, 8))),
     "sm90": ((32, (32, 128, 128, 4, 4, 0)), (None, (128, 128, 64, 8, 4, 8))),
+    "sm80": ((None, (64, 128, 128, 4, 3, 8)),),
 }
 _CAPABILITY = {}
 
@@ -178,7 +194,7 @@ def _family(device):
         return "sm120"
     if major >= 9:
         return "sm90"
-    return "sm89"
+    return "sm89" if _capability(device) >= (8, 9) else "sm80"
 
 
 def _config(M, E, N, K, BSK, device):
@@ -218,6 +234,9 @@ def _launch(x, w, s, counts, out, transpose_b, block, launcher, lora_in = None, 
     grid = (n_m * n_n,) if group_m else (n_m, n_n)
     has_a2 = lora_in is not None
     K2 = lora_in.shape[1] if has_a2 else 0
+    sw_fp8 = _capability(x.device) < (8, 9)
+    if sw_fp8:
+        w = w.view(torch.uint8)
     launcher(_fp8_block_grouped_kernel)[grid](
         x, w, s, out, counts, lora_in if has_a2 else x, lora_w if has_a2 else x,
         E, N, K, K2, float(scale),
@@ -227,7 +246,7 @@ def _launch(x, w, s, counts, out, transpose_b, block, launcher, lora_in = None, 
         lora_in.stride(0) if has_a2 else 0, *(lora_w.stride() if has_a2 else (0, 0, 0)),
         E_POW2 = max(16, _pow2(E)), BSK = BSK, BSN = BSN,
         BLOCK_M = BM, BLOCK_N = BN, BLOCK_K = BK, GROUP_M = group_m, EVEN_K = K % BK == 0,
-        HAS_A2 = has_a2, BLOCK_K2 = max(16, _pow2(K2)),
+        HAS_A2 = has_a2, BLOCK_K2 = max(16, _pow2(K2)), SW_FP8 = sw_fp8,
         num_warps = warps, num_stages = stages, enable_fp_fusion = True,
     )
     return out
@@ -272,6 +291,17 @@ def _passthrough_errors():
     return flow + (torch.cuda.OutOfMemoryError,)
 
 
+def _failure_key(x, w, s, transpose_b, block, lora_in):
+    """Key on tile config and BLOCK_K2: a failing bucket or rank must not latch dequant for the whole stack."""
+    N, K, _, _ = _logical(w, s, transpose_b)
+    BSK = block[1] if transpose_b else block[0]
+    K2 = lora_in.shape[1] if lora_in is not None else 0
+    return (
+        tuple(w.shape), tuple(s.shape), tuple(block), bool(transpose_b), x.dtype, str(x.device), lora_in is not None,
+        _config(x.shape[0], w.shape[0], N, K, BSK, x.device), max(16, _pow2(K2)),
+    )
+
+
 def _grouped_eager(x, w, s, counts, transpose_b, block, lora_in = None, lora_w = None, scale = 1.0):
     x = x.contiguous()
     if lora_in is not None:
@@ -279,7 +309,7 @@ def _grouped_eager(x, w, s, counts, transpose_b, block, lora_in = None, lora_w =
     out = x.new_empty((x.shape[0], _out_cols(w, transpose_b)))
     if x.shape[0] == 0:
         return out
-    key = (tuple(w.shape), tuple(s.shape), tuple(block), bool(transpose_b), x.dtype, str(x.device), lora_in is not None)
+    key = _failure_key(x, w, s, transpose_b, block, lora_in)
     if key in FAILED_SHAPES:
         FP8_FUSED_STATS["fallback"] += 1
         return _fallback(x, w, s, counts, transpose_b, block, lora_in, lora_w, scale)
@@ -391,7 +421,8 @@ def fp8_block_grouped_linear(inputs, param, counts, transpose_b, keep_slot = Non
         s = param.packed_scales = s.to(w.device)
     counts = counts.to(device = inputs.device, dtype = torch.int32)
     block = tuple(param.packed_block)
-    if keep_slot is not None and not torch.compiler.is_compiling():
+    # Not under torch's non-reentrant checkpoint (grad_forward): its recompute must save what its forward saved.
+    if keep_slot is not None and not torch.compiler.is_compiling() and not getattr(keep_slot.frame, "grad_forward", False):
         if keep_slot.replaying and torch.is_grad_enabled():
             base = keep_slot.take(proj, inputs.shape[0], inputs.dtype, inputs.device)
             if base is not None:
@@ -408,15 +439,22 @@ def fp8_block_grouped_linear(inputs, param, counts, transpose_b, keep_slot = Non
 
 class _Fp8LoraFold(torch.autograd.Function):
     """Y = X @ W^T + s (X @ A) @ B over the frozen block-FP8 stack in one kernel (moe_lora_fold's algebra):
-    dX = dY @ W + s (dY @ B^T) @ A^T in one kernel, dA = s X^T U, dB = s T^T dY."""
+    dX = dY @ W + s (dY @ B^T) @ A^T, dA = s X^T U, dB = s T^T dY; a kept base is copied, not written (the replay reads it)."""
 
     @staticmethod
-    def forward(ctx, inputs, first, second, w, s, counts, offsets, transpose_b, block, scaling):
+    def forward(ctx, inputs, first, second, w, s, counts, offsets, transpose_b, block, scaling, base_box = None):
         from unsloth_zoo.temporary_patches.moe_lora_fold import _rank_mm
         x = inputs.contiguous()
         t = _rank_mm(x, first, offsets)
         with torch.no_grad():
-            out = _grouped_eager(x, w, s, counts, transpose_b, block, t, second, scaling)
+            if base_box is not None:
+                from unsloth_zoo.temporary_patches.moe_grouped_fp16 import generic_lora_accumulate_
+                base = base_box.pop()
+                keep = base_box.pop() if base_box else False
+                dst = torch.empty_like(base) if keep else base
+                out = generic_lora_accumulate_(dst, t, second, offsets, scaling, base = base if keep else None)
+            else:
+                out = _grouped_eager(x, w, s, counts, transpose_b, block, t, second, scaling)
         need_x, need_a, need_b = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
         ctx.save_for_backward(
             x if need_a else None, t if need_b else None, first if (need_x or need_a) else None,
@@ -444,7 +482,7 @@ class _Fp8LoraFold(torch.autograd.Function):
                 ga = mu._grouped_mm_fp16_wgrad_eager(x, u, offsets) * sc
             if need_b:
                 gb = mu._grouped_mm_fp16_wgrad_eager(t, g, offsets) * sc
-            return gx, ga, gb, None, None, None, None, None, None, None
+            return gx, ga, gb, None, None, None, None, None, None, None, None
         gx = ga = gb = None
         with torch.no_grad():
             u = _rank_mm(g, second.transpose(-2, -1), offsets) if (need_x or need_a) else None
@@ -454,7 +492,7 @@ class _Fp8LoraFold(torch.autograd.Function):
                 ga = _wgrad(x, u, offsets).mul_(sc)
             if need_b:
                 gb = _wgrad(t, g, offsets).mul_(sc)
-        return gx, ga, gb, None, None, None, None, None, None, None
+        return gx, ga, gb, None, None, None, None, None, None, None, None
 
 
 def _fold_lora(inputs, lora):
@@ -490,10 +528,38 @@ def fp8_block_base_and_lora(inputs, param, counts, offsets, transpose_b, lora, k
     if s.device != w.device:
         s = param.packed_scales = s.to(w.device)
     counts = counts.to(device = inputs.device, dtype = torch.int32)
+    block = tuple(param.packed_block)
+    base_box = _keep_then_fold(inputs, w, s, counts, bool(transpose_b), block, keep_slot, proj)
     out = _Fp8LoraFold.apply(
-        inputs, first, second, w, s, counts, offsets, bool(transpose_b), tuple(param.packed_block), scaling,
+        inputs, first, second, w, s, counts, offsets, bool(transpose_b), block, scaling, base_box,
     )
     return out, None
+
+
+def fp8_keep_fold_enabled() -> bool:
+    return os.environ.get("UNSLOTH_MOE_FP8_KEEP_FOLD", "1").strip().lower() not in ("0", "false", "off", "no")
+
+
+def _keep_then_fold(inputs, w, s, counts, transpose_b, block, keep_slot, proj):
+    if (
+        keep_slot is None or torch.compiler.is_compiling() or getattr(keep_slot.frame, "grad_forward", False)
+        or not fp8_keep_fold_enabled()
+    ):
+        return None
+    grad = torch.is_grad_enabled()
+    if keep_slot.replaying != grad:
+        return None
+    if keep_slot.replaying:
+        base = keep_slot.take(proj, inputs.shape[0], inputs.dtype, inputs.device)
+        if base is None:
+            with torch.no_grad():
+                base = _grouped_eager(inputs, w, s, counts, transpose_b, block)
+        else:
+            FP8_FUSED_STATS["kept"] += 1
+        return [False, base]
+    base = _grouped_eager(inputs, w, s, counts, transpose_b, block)
+    keep_slot.store(proj, base)
+    return [True, base]
 
 
 _AVAILABLE = {}
@@ -531,7 +597,6 @@ def _probe(device):
 
 
 def fp8_fused_enabled(device) -> bool:
-    """CUDA sm89+ (native e4m3 converts), not ROCm, Triton >= 3.1, self-checked once per device."""
     if fp8_fused_mode() == "0" or triton is None or _FP8_DTYPE is None:
         return False
     if getattr(device, "type", None) != "cuda" or is_rocm_torch(torch):
@@ -542,7 +607,7 @@ def fp8_fused_enabled(device) -> bool:
         return ok
     ok = False
     try:
-        if _capability(device) < (8, 9) or _triton_too_old(_capability(device)):
+        if _capability(device) < _min_capability() or _triton_too_old(_capability(device)):
             ok = False
         elif torch.cuda.is_current_stream_capturing():
             return False  # the self-check syncs: decide on the next uncaptured call
@@ -610,7 +675,7 @@ def _stack_view(module, name, cache):
 
 def fp8_experts_as_packed(module, hidden_states):
     """(gate_up, down) Fp8BlockExpertParam views of frozen block-FP8 experts for the fused grouped GEMM, else None
-    (UNSLOTH_MOE_FP8_FUSED=0, ROCm, below sm89, fp16 / fp32 compute, trainable or non-block FP8 experts)."""
+    (UNSLOTH_MOE_FP8_FUSED=0, ROCm, below sm80, non-bf16 compute, trainable or non-block experts)."""
     if fp8_fused_mode() == "0" or torch.compiler.is_compiling():
         return None
     from unsloth_zoo.temporary_patches.moe_utils import moe_compute_dtype

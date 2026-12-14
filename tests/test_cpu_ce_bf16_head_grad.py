@@ -71,11 +71,11 @@ def _stock_autograd(hidden, weight, labels):
     return w.grad
 
 
-def _forward_head_grad_dtype(hidden, weight, labels, chunk_rows):
+def _forward_head_grad_dtype(hidden, weight, labels, chunk_rows, amp = True):
     flat = hidden.reshape(-1, hidden.shape[-1])
     shift = torch.nn.functional.pad(labels, (0, 1), value = -100)[..., 1:].reshape(-1)
     _, _, grad_weight = ops._chunked_ce_forward_impl(
-        flat, weight, shift, chunk_rows, -100, True, True, False, True, torch.bfloat16)
+        flat, weight, shift, chunk_rows, -100, True, True, False, amp, torch.bfloat16)
     return grad_weight.dtype
 
 
@@ -114,11 +114,10 @@ def test_kill_switch_more_rows_and_fp32_weights_keep_the_fp32_gemm(monkeypatch):
     _, _, dw32 = _grads(hidden, weight, labels, 64)
     assert torch.equal(dw, dw32)  # more rows than the hidden size: bitwise the fp32 path
     monkeypatch.delenv("UNSLOTH_CPU_HEAD_GRAD_FP32")
-    # fp32 master weights under bf16 autocast: the fp32 path, so the fp32 gradient keeps its precision.
     hidden, weight, labels = _inputs(64)
-    assert _forward_head_grad_dtype(hidden, weight.float(), labels, 128) == torch.float32
-    _, _, dw = _grads(hidden, weight.float(), labels, 128)
-    assert dw.dtype == torch.float32
+    _, _, dw = _grads(hidden.float(), weight.float(), labels, 128, autocast = False)
+    _, _, dw_kill = _grads(hidden.float(), weight.float(), labels, 128, autocast = False)
+    assert dw.dtype == torch.float32 and torch.equal(dw, dw_kill)
 
 
 def test_all_labels_ignored_gives_a_zero_bf16_head_grad():
@@ -158,3 +157,45 @@ def test_cpus_without_native_bf16_and_windows_keep_the_fp32_gemm(monkeypatch):
     monkeypatch.undo()
     monkeypatch.setattr(ops.sys, "platform", "win32")
     assert not ops._native_bf16_gemm()
+
+
+@pytest.mark.parametrize("rows, hd, chunk_rows, hidden_dtype", [
+    (64, 64, 128, torch.float32), (300, 512, 64, torch.float32), (300, 512, 64, torch.bfloat16),
+])
+def test_float32_masters_under_bf16_autocast_take_the_bf16_gemm(rows, hd, chunk_rows, hidden_dtype, monkeypatch):
+    hidden, weight, labels = _inputs(rows, hd = hd)
+    hidden, weight = hidden.to(hidden_dtype), weight.float()
+    assert _forward_head_grad_dtype(hidden, weight, labels, chunk_rows) == torch.bfloat16
+    if hidden_dtype == torch.float32:
+        assert _forward_head_grad_dtype(hidden, weight, labels, chunk_rows, amp = False) == torch.float32
+    _, _, ref_dw = _oracle(hidden, weight, labels)
+    loss, dh, dw = _grads(hidden, weight, labels, chunk_rows)
+    monkeypatch.setenv("UNSLOTH_CPU_HEAD_GRAD_BF16_AUTOCAST", "0")
+    assert _forward_head_grad_dtype(hidden, weight, labels, chunk_rows) == torch.float32
+    loss32, dh32, dw32 = _grads(hidden, weight, labels, chunk_rows)
+    assert dw.dtype == dw32.dtype == torch.float32
+    assert torch.equal(loss, loss32) and torch.equal(dh, dh32)
+    err, stock = _rel(dw, ref_dw), _rel(_stock_autograd(hidden, weight, labels), ref_dw)
+    assert err <= 1.02 * stock + 1e-5, (err, stock)
+    assert _rel(dw32, ref_dw) <= err
+
+
+def test_float32_masters_more_rows_or_no_native_bf16_keep_the_fp32_gemm(monkeypatch):
+    hidden, weight, labels = _inputs(300, hd = 64)
+    assert _forward_head_grad_dtype(hidden.float(), weight.float(), labels, 64) == torch.float32
+    hidden, weight, labels = _inputs(64)
+    monkeypatch.setattr(ops, "_native_bf16_gemm", lambda: False)
+    assert _forward_head_grad_dtype(hidden.float(), weight.float(), labels, 128) == torch.float32
+
+
+def test_float32_masters_scale_the_head_grad_in_float32():
+    hidden, weight, labels = _inputs(64)
+    grads = []
+    for factor in (1.0, 1 / 3):
+        h, w = hidden.clone().requires_grad_(), weight.float().requires_grad_()
+        with torch.autocast("cpu", dtype = torch.bfloat16):
+            loss = ops.chunked_linear_cross_entropy(h, w, labels, chunk_rows = 128)
+        (loss * factor).backward()
+        grads.append(w.grad)
+    assert grads[1].dtype == torch.float32
+    assert torch.equal(grads[1], grads[0] * torch.tensor(1 / 3))

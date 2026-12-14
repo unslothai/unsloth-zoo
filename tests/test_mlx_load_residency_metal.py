@@ -416,6 +416,31 @@ def test_lazy_weights_env_leaves_the_load_lazy(tmp_path, monkeypatch):
     assert mx.get_active_memory() - before < _SMALLEST_LAYER
 
 
+def test_a_full_fine_tune_never_trains_integer_leaves():
+    from mlx.utils import tree_flatten
+    table = nn.Embedding(4, 2)
+    table.offsets, table.mask = mx.array([0, 3], mx.int64), mx.array([True, False])
+    model = nn.Sequential(nn.Linear(2, 2), table)
+    _finish_load(model, None)
+    assert sorted(k for k, _ in tree_flatten(model.trainable_parameters())) == ["layers.0.bias", "layers.0.weight", "layers.1.weight"]
+
+
+def test_load_reads_weights_in_bounded_evals(tmp_path, monkeypatch):
+    from unsloth_zoo.mlx import loader
+
+    model = _lazy_model(tmp_path)
+    # Over the middle layer but under it plus the smallest: no chunk may hold both.
+    budget = sorted(side * side * 4 for side in _SIDES)[1] + _SMALLEST_LAYER // 2
+    monkeypatch.setattr(loader, "_EVAL_CHUNK_BYTES", budget)
+    chunks, real_eval = [], mx.eval
+    monkeypatch.setattr(mx, "eval", lambda *args: chunks.append([v.nbytes for _, v in tree_flatten(list(args))]) or real_eval(*args))
+    before = mx.get_active_memory()
+    _finish_load(model, None)
+    assert all(chunk and (len(chunk) == 1 or sum(chunk) <= budget) for chunk in chunks), chunks
+    assert sum(map(sum, chunks)) == _BYTES
+    assert mx.get_active_memory() - before >= _BYTES
+
+
 def test_unwalkable_weights_report_but_do_not_fail_the_load(tmp_path, capsys):
     model = _lazy_model(tmp_path)
 
@@ -755,7 +780,7 @@ def test_offloaded_experts_take_the_nax_expert_routes(tmp_path, monkeypatch, int
 
     if not nax.nax_available():
         # Stock gather_qmm stands in for both NAX kernels, so the scope logic also runs before M5.
-        def stand_in(x, w, scales, biases, indices, bits, token_rows = None):
+        def stand_in(x, w, scales, biases, indices, bits, token_rows = None, **kwargs):
             rows = x if token_rows is None else x[token_rows]
             return mx.gather_qmm(rows[:, None], w, scales, biases, rhs_indices = indices, transpose = True,
                                  group_size = x.shape[-1] // scales.shape[-1], bits = bits,
@@ -780,9 +805,9 @@ def test_offloaded_experts_take_the_nax_expert_routes(tmp_path, monkeypatch, int
     tables = []
     name = "int8_gather_qmm" if int8 else "sorted_gather_qmm"
     kernel = getattr(nax, name)
-    monkeypatch.setattr(nax, name, lambda *a: tables.append(a[1].shape[0]) or kernel(*a))
+    monkeypatch.setattr(nax, name, lambda *a, **kw: tables.append(a[1].shape[0]) or kernel(*a, **kw))
     monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
-    monkeypatch.setattr(nax, "_SORTED_GATHER_ROWS_BY_GPU", {nax._gpu_generation(): {4: (4, 1000)}})
+    monkeypatch.setattr(nax, "_SORTED_GATHER_ROWS", {4: (4, 1000)})
     monkeypatch.setattr(nax, "_INT8_PREFILL_EXPERT_ROWS", {4: (4, 4)})
     for verified in ("_NAX_SORTED_GATHER_VERIFIED", "_NAX_INT8_QMM_VERIFIED"):
         monkeypatch.setattr(inference, verified, {})
@@ -1517,6 +1542,9 @@ def test_offload_inventory(tmp_path):
     table = mx.zeros((32, 8), mx.bfloat16)
     mx.save_safetensors(str(tmp_path / "extra.safetensors"), {
         "language_model.model.embed_tokens_per_layer.weight": table,
+        "model.layers.1.ple_embedding.ngram_embedding.0.weight": table,
+        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": table[:16],
+        **{f"model.language_model.layers.2.ple.ple_embedding.ngram_embedding.{k}": table[:16] for k in ("shard_0.weight", "weight_scale")},
         "language_model.layers.1.engram.embed.weight": table,  # mlx-vlm maps it, never resident
         # the drafter head is never offloaded
         **{f"mtp.layers.0.switch_mlp.{p}.{f}": table for p in ("gate_proj", "up_proj", "down_proj") for f in ("weight", "scales")},
@@ -1525,7 +1553,7 @@ def test_offload_inventory(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps(config))
     inventory = offload_inventory(str(tmp_path))
     assert inventory == {
-        "total_bytes": experts + 7 * table.nbytes, "ple_bytes": table.nbytes, "expert_bytes": experts,
+        "total_bytes": experts + 8 * table.nbytes + 3 * table[:16].nbytes, "ple_bytes": 2 * table.nbytes + table[:16].nbytes, "expert_bytes": experts,
         "expert_floor_bytes": experts * 8 // 64, "experts_per_layer": 64, "expert_layer_bytes": experts,
         "ple": None, "experts": None,
     }
@@ -1533,7 +1561,7 @@ def test_offload_inventory(tmp_path):
     # Loaded at four bytes an element, floating-point tensors (bf16 here) double; packed weights do not.
     widened = sum(v.size * 4 if mx.issubdtype(v.dtype, mx.floating) else v.nbytes for _, v in tree_flatten(lazy.parameters()))
     inventory = offload_inventory(str(tmp_path), 4)
-    assert (inventory["ple_bytes"], inventory["expert_bytes"]) == (2 * table.nbytes, widened) and widened > experts
+    assert (inventory["ple_bytes"], inventory["expert_bytes"]) == (5 * table.nbytes, widened) and widened > experts
 
     (tmp_path / "config.json").write_text("{}")
     assert offload_inventory(str(tmp_path))["experts"] == "its routing top-k is unknown"

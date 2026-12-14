@@ -55,6 +55,8 @@ import tempfile
 import logging
 import shlex
 import shutil
+import site
+import sysconfig
 import stat as stat_module
 import tarfile
 import zipfile
@@ -154,8 +156,10 @@ LLAMA_CPP_TARGETS = [
     "llama-server",
 ]
 
+_RUNNING_PIP = f'"{sys.executable}" -m pip'
+
 PIP_OPTIONS = [
-    f'"{sys.executable}" -m pip',  # Always prefer the running interpreter's pip
+    _RUNNING_PIP,  # Always prefer the running interpreter's pip
     "uv pip", # Astral's uv
     "pip",
     "pip3",
@@ -818,9 +822,59 @@ def check_pip():
         # For non-uv candidates, require pip-like output to avoid selecting arbitrary commands.
         if not pip.startswith("uv pip") and "pip" not in output.lower():
             continue
+        # A bare `pip` / `python3 -m pip` on PATH can belong to another interpreter (the system
+        # Python from inside a uv venv, which has no pip): installing there never reaches us.
+        if pip != _RUNNING_PIP and not pip.startswith("uv pip") and not _pip_is_for_running_python(output):
+            continue
         return pip
     pass
+    # uv-created venvs ship without pip and uv need not be on PATH: bootstrap this interpreter's pip.
+    ensurepip = subprocess.run(
+        [sys.executable, "-m", "ensurepip", "--upgrade"],
+        stdout = subprocess.PIPE,
+        stderr = subprocess.STDOUT,
+        text = True,
+        encoding = "utf-8",
+        errors = "replace",
+    )
+    if ensurepip.returncode == 0:
+        probe = subprocess.run(
+            [sys.executable, "-m", "pip", "--version"],
+            stdout = subprocess.PIPE,
+            stderr = subprocess.STDOUT,
+            text = True,
+            encoding = "utf-8",
+            errors = "replace",
+        )
+        if probe.returncode == 0:
+            return _RUNNING_PIP
     raise RuntimeError(f"[FAIL] Unsloth: Tried all of `{', '.join(PIP_OPTIONS)}` but failed.")
+pass
+
+
+def _pip_is_for_running_python(version_output):
+    # `pip --version` prints "pip X from <site-packages>/pip (python X.Y)"; an unknown format is kept.
+    match = re.search(r" from (.+?) \(python ", version_output or "")
+    if match is None:
+        return True
+    location = os.path.normcase(os.path.realpath(match.group(1)))
+    roots = list(getattr(site, "getsitepackages", lambda: [])())
+    if site.ENABLE_USER_SITE:
+        roots.append(site.getusersitepackages())
+    roots.extend(sysconfig.get_paths()[key] for key in ("purelib", "platlib"))
+    for root in roots:
+        root = os.path.normcase(os.path.realpath(root))
+        if location == root or location.startswith(root.rstrip(os.sep) + os.sep):
+            return True
+    return False
+pass
+
+
+def _pip_install_command(pip, packages):
+    # `uv pip install` targets $VIRTUAL_ENV (and fails without one), not necessarily this interpreter.
+    if pip.startswith("uv pip"):
+        return f'{pip} install --python "{sys.executable}" {packages}'
+    return f"{pip} install {packages}"
 pass
 
 
@@ -962,8 +1016,20 @@ _LLAMA_CPP_UI_FAILURE_RE = re.compile(
 )
 
 
+def _llama_cpp_no_ui_env():
+    return os.environ.get(LLAMA_CPP_NO_UI_ENV, "").strip().lower()
+
+
 def _llama_cpp_no_ui_requested():
-    return os.environ.get(LLAMA_CPP_NO_UI_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+    """UI off unless UNSLOTH_LLAMA_CPP_NO_UI is 0 / false / no / off: nothing in Unsloth serves llama-server's own page,
+    and its configure-time download is a network step the build can fail on. Opting in keeps the one-retry fallback."""
+    return _llama_cpp_no_ui_env() not in ("0", "false", "no", "off")
+
+
+def _llama_cpp_no_ui_reason():
+    if _llama_cpp_no_ui_env() in ("1", "true", "yes", "on"):
+        return f"{LLAMA_CPP_NO_UI_ENV}=1 is set"
+    return f"Unsloth does not use llama-server's web UI (set {LLAMA_CPP_NO_UI_ENV}=0 to keep it)"
 
 
 def _llama_cpp_no_ui_flags(llama_cpp_folder):
@@ -2404,7 +2470,7 @@ def _install_llama_cpp_prebuilt(llama_cpp_folder, gpu_support = False, print_out
                 logger.warning("Unsloth: Prebuilt %s failed (%s) - trying next option.", asset_name, e)
                 continue
             try:
-                try_execute(f"{check_pip()} install gguf protobuf sentencepiece mistral_common", print_output = print_output)
+                try_execute(_pip_install_command(check_pip(), "gguf protobuf sentencepiece mistral_common"), print_output = print_output)
             except Exception as e:
                 logger.warning("Unsloth: Converter dependency install failed (%s); conversion self-heals if needed.", e)
             return result
@@ -2499,7 +2565,7 @@ def _ensure_converter_python_deps(print_output = False):
         except (ImportError, ValueError):
             return True
     if _auto_install_enabled() and any(map(_missing, _CONVERTER_PYTHON_IMPORTS)):
-        try_execute(f"{check_pip()} install gguf protobuf sentencepiece mistral_common", print_output = print_output)
+        try_execute(_pip_install_command(check_pip(), "gguf protobuf sentencepiece mistral_common"), print_output = print_output)
 pass
 
 
@@ -2650,7 +2716,7 @@ def install_llama_cpp(
     pip = check_pip()
 
     # Install Python packages (only if not already satisfied)
-    try_execute(f"{pip} install gguf protobuf sentencepiece mistral_common", **kwargs)
+    try_execute(_pip_install_command(pip, "gguf protobuf sentencepiece mistral_common"), **kwargs)
     if just_clone_repo: return llama_cpp_folder
 
     if needs_build:
@@ -2710,7 +2776,7 @@ def install_llama_cpp(
 
             no_ui_flags = _llama_cpp_no_ui_flags(llama_cpp_folder)
             no_ui = _llama_cpp_no_ui_requested()
-            if no_ui: _llama_cpp_no_ui_notice(f"{LLAMA_CPP_NO_UI_ENV}=1 is set", no_ui_flags)
+            if no_ui: _llama_cpp_no_ui_notice(_llama_cpp_no_ui_reason(), no_ui_flags)
             while True:
                 configure_args = cmake_args + (no_ui_flags if no_ui else [])
                 try:
@@ -2807,7 +2873,7 @@ def install_llama_cpp(
 
                 no_ui_flags = _llama_cpp_no_ui_flags(llama_cpp_folder)
                 no_ui = _llama_cpp_no_ui_requested()
-                if no_ui: _llama_cpp_no_ui_notice(f"{LLAMA_CPP_NO_UI_ENV}=1 is set", no_ui_flags)
+                if no_ui: _llama_cpp_no_ui_notice(_llama_cpp_no_ui_reason(), no_ui_flags)
                 while True:
                     try:
                         if no_ui:
@@ -6939,11 +7005,12 @@ def quantize_gguf(
         return shlex.quote(s)
 
     # Q2_K_L is an Unsloth preset (q2_k base + selective upcasts), not a native
-    # llama.cpp ftype. Recipe: token_embd->Q4_K, output->Q6_K, every
-    # ffn_down/ffn_down_exps->Q3_K. llama-quantize matches --tensor-type via
-    # regex_search first-match-wins, so chain the more-specific MoE pattern
-    # first; the leading `\.` anchors on the GGUF path separator so the
-    # override doesn't leak into other tensors containing "ffn_down".
+    # llama.cpp ftype. Recipe: token_embd->Q6_K, output->Q6_K, every
+    # ffn_down/ffn_down_exps->Q3_K. token_embd must not go below Q6_K: on a
+    # tied-embedding GGUF (no output.weight) --token-embedding-type also sets
+    # the shared LM head, so Q4_K would leave Q2_K_L worse than plain q2_k.
+    # --tensor-type is regex_search first-match-wins: MoE pattern first, and
+    # the leading `\.` keeps it off other tensors containing "ffn_down".
     _display_quant_type = quant_type
     _extra_flags = ""
     _is_q2_k_l_preset = str(quant_type).strip().lower() == "q2_k_l"
@@ -6952,7 +7019,7 @@ def quantize_gguf(
             '--tensor-type "\\.ffn_down_exps=Q3_K" '
             '--tensor-type "\\.ffn_down=Q3_K" '
             '--output-tensor-type Q6_K '
-            '--token-embedding-type Q4_K '
+            '--token-embedding-type Q6_K '
         )
         quant_type = "q2_k"
 
@@ -6978,7 +7045,7 @@ def quantize_gguf(
             print(
                 "Unsloth: Expanding Q2_K_L preset "
                 "(q2_k base, .ffn_down_exps=Q3_K + .ffn_down=Q3_K, "
-                "output=Q6_K, token_embd=Q4_K)."
+                "output=Q6_K, token_embd=Q6_K)."
             )
 
     try:

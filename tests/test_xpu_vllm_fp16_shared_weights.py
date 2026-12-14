@@ -32,8 +32,11 @@ def vu():
         ("xpu", torch.float16, torch.bfloat16, torch.bfloat16),   # loader fell back to fp16, vLLM's XPU runs bf16
         ("xpu", torch.float16, torch.float32, torch.float16),     # only fp16 / bf16 embeddings are followed
         ("xpu", torch.bfloat16, None, torch.bfloat16),            # nothing to read: keep the request
-        ("cuda", torch.bfloat16, torch.float16, torch.bfloat16),  # only the XPU fallback is followed
-        ("cuda", torch.float16, torch.bfloat16, torch.float16),
+        ("cuda", torch.bfloat16, torch.float16, torch.float16),   # no bf16 on the GPU (T4): vLLM ran fp16
+        ("cuda", torch.bfloat16, torch.bfloat16, torch.bfloat16),
+        ("cuda", torch.float16, torch.bfloat16, torch.float16),   # off XPU only the fp16 fallback is followed
+        ("cuda", torch.bfloat16, torch.float32, torch.bfloat16),
+        ("cuda", torch.float32, torch.float16, torch.float32),    # a float32 request is never narrowed
     ],
 )
 def test_shared_weight_dtype_follows_the_vllm_embedding(vu, monkeypatch, device_type, requested, embed, expected):

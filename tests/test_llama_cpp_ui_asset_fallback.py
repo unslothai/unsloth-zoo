@@ -14,8 +14,9 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A failed llama-server web UI asset download (offline, firewall, HF outage) must not fail the llama.cpp source build:
-retry once with -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF, or pass them up front with UNSLOTH_LLAMA_CPP_NO_UI=1."""
+"""llama.cpp source builds configure llama-server without its web UI (-DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF)
+unless UNSLOTH_LLAMA_CPP_NO_UI=0 opts in. An opted-in build whose UI asset download fails (offline, firewall, HF outage)
+retries once without it instead of failing. Most tests below opt in to exercise that retry."""
 
 import importlib.util
 import sys
@@ -87,7 +88,7 @@ def _prepare(monkeypatch, tmp_path, windows, gpu_support = False):
     monkeypatch.setattr(llama_cpp, "_find_lib_path", lambda name: None)
     monkeypatch.setattr(llama_cpp, "_find_visual_studio", lambda: ("Visual Studio 17 2022", None))
     monkeypatch.setattr(llama_cpp, "_find_openssl_root", lambda: None)
-    monkeypatch.delenv("UNSLOTH_LLAMA_CPP_NO_UI", raising = False)
+    monkeypatch.setenv("UNSLOTH_LLAMA_CPP_NO_UI", "0")
     return folder
 
 
@@ -180,10 +181,36 @@ def test_env_var_disables_ui_up_front(monkeypatch, tmp_path, capsys, windows):
     assert "UNSLOTH_LLAMA_CPP_NO_UI=1 is set" in capsys.readouterr().out
 
 
-def test_env_var_off_keeps_default(monkeypatch, tmp_path):
+def test_opting_in_keeps_the_ui(monkeypatch, tmp_path):
     error, configures, _ = _run(monkeypatch, tmp_path, False, [])
     assert error is None
     assert len(configures) == 1 and not any(flag in configures[0] for flag in NO_UI)
+
+
+@pytest.mark.parametrize("windows", [False, True])
+def test_default_build_has_no_ui(monkeypatch, tmp_path, capsys, windows):
+    folder = _prepare(monkeypatch, tmp_path, windows)
+    monkeypatch.delenv("UNSLOTH_LLAMA_CPP_NO_UI", raising = False)
+    commands = []
+    monkeypatch.setattr(llama_cpp, "try_execute", lambda command, *a, **k: commands.append(command) or "")
+    monkeypatch.setattr(
+        llama_cpp.subprocess, "run",
+        lambda argv, **k: commands.append(argv) or types.SimpleNamespace(returncode = 0, stdout = "", stderr = ""),
+    )
+    llama_cpp.install_llama_cpp(llama_cpp_folder = str(folder), gpu_support = False)
+    configures = [c for c in commands if _is_configure(c)]
+    assert len(configures) == 1 and _has_no_ui(configures[0])
+    out = capsys.readouterr().out
+    assert "UNSLOTH_LLAMA_CPP_NO_UI=0 to keep it" in out and "=1 is set" not in out
+
+
+@pytest.mark.parametrize("value, no_ui", [
+    ("", True), ("1", True), ("yes", True), ("junk", True),
+    ("0", False), ("false", False), (" OFF ", False), ("no", False),
+])
+def test_no_ui_env_values(monkeypatch, value, no_ui):
+    monkeypatch.setenv("UNSLOTH_LLAMA_CPP_NO_UI", value)
+    assert llama_cpp._llama_cpp_no_ui_requested() is no_ui
 
 
 @pytest.mark.parametrize("text, expected", [
@@ -200,9 +227,11 @@ def test_ui_failure_detection(text, expected):
     assert llama_cpp._is_llama_cpp_ui_failure(text) is expected
 
 
-@pytest.mark.parametrize("failures, ok, n_configures", [([UI_FAILURE_MAKE], True, 2), ([COMPILE_FAILURE], False, 1)])
-def test_macos_mlx_build_retries_without_ui(monkeypatch, tmp_path, failures, ok, n_configures):
-    """The Apple Silicon (MLX) llama.cpp build in mlx/utils.py gets the same single retry."""
+@pytest.mark.parametrize("env, failures, ok, n_configures", [
+    ("0", [UI_FAILURE_MAKE], True, 2), ("0", [COMPILE_FAILURE], False, 1), (None, [], True, 1),
+])
+def test_macos_mlx_build_retries_without_ui(monkeypatch, tmp_path, env, failures, ok, n_configures):
+    """The Apple Silicon (MLX) llama.cpp build in mlx/utils.py has no UI by default, and an opted-in one gets the same retry."""
     pytest.importorskip("torch")
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from mlx_simulation import simulate_mlx_on_torch
@@ -213,7 +242,10 @@ def test_macos_mlx_build_retries_without_ui(monkeypatch, tmp_path, failures, ok,
     folder = tmp_path / "llama.cpp"
     folder.mkdir()
     (folder / "CMakeLists.txt").write_text("")
-    monkeypatch.delenv("UNSLOTH_LLAMA_CPP_NO_UI", raising = False)
+    if env is None:
+        monkeypatch.delenv("UNSLOTH_LLAMA_CPP_NO_UI", raising = False)
+    else:
+        monkeypatch.setenv("UNSLOTH_LLAMA_CPP_NO_UI", env)
     commands, failures = [], list(failures)
 
     def fake_run(cmd, check = False, **k):
@@ -230,6 +262,9 @@ def test_macos_mlx_build_retries_without_ui(monkeypatch, tmp_path, failures, ok,
             mutils._install_llama_cpp_macos(str(folder))
     configures = [c for c in commands if c[0] == "cmake" and "--build" not in c]
     assert len(configures) == n_configures
+    if env is None:
+        assert _has_no_ui(configures[0]) and "-DGGML_METAL=ON" in configures[0]
+        return
     assert not any(flag in configures[0] for flag in NO_UI)
     if ok:
         assert _has_no_ui(configures[1]) and "-DGGML_METAL=ON" in configures[1]

@@ -57,6 +57,48 @@ modifications =
       transformers' custom_object_save opens relative-import targets as files.
     - __init__.py, sparse/__init__.py and sparse/gather_attn/__init__.py are
       narrowed to the vendored closure.
+    - 64-bit addressing at long context: _backends/triton/utils.py
+      requires_int64_offsets widens at an extent of 2**31 (was above 2**31) and
+      adds query_map_offset_dtype; triton/backward.py _build_index_query_map and
+      the impl/ops.py fake store the reverse-map CSR offsets (which reach
+      seq_len * topk) as int64 once they pass int32 instead of wrapping.
+    - Reverse map at 2**31 selections: query_map_offset_dtype widens 1024
+      entries before 2**31 so the int32 BLOCK_M tile walk cannot wrap, and
+      _build_index_query_map sorts a row longer than INT_MAX (CUDA torch.sort's
+      limit up to torch 2.15) in chunks with a stable counting placement.
+    - Fewer than 16 heads on the shared-KV schedule: primitives.py
+      can_use_shared_kv_schedule accepts 1-128 heads for bare and paired inputs and
+      treats a singleton KV head as shared whatever its stride; the forward and
+      dQ head tiles (forward.py, backward.py) are at least 16 rows, masked past H.
+    - Deterministic paired backward: triton/backward.py _gather_attn_bwd_dsparse_kv
+      takes optional RoPE operands (ROPE_DIM, part of its tuning key), and
+      _launch_backward runs it (building the reverse map when the forward did not
+      save one) instead of raising under torch.use_deterministic_algorithms.
+    - Grid limits: impl/__init__.py gather_attn runs batches whose batch * heads
+      exceeds 65535 (CUDA grid Y / Z) in slabs and rejects more than 65535 heads.
+    - triton/backward.py _gather_attn_bwd_dlocal_kv_tma forms its tile starts at
+      the offset width (int64 when selected) and narrows only tensor-map
+      coordinates to int32.
+    - _backends/triton/tune.py: under torch.use_deterministic_algorithms the tuner
+      pins the first config that launches (keyed apart from timed winners), so
+      tile sizes and accumulation order do not vary between processes.
+    - primitives.py cat_vectors / cat_rows replace tl.cat(..., dim=0) in the dK/dV
+      kernels (backward.py, shared_backward.py) with order-preserving join,
+      permute and reshape: tl.cat's dim keyword needs Triton >= 3.7.
+    - triton/backward.py: shared-KV selections whose atomic sparse-KV grid Z would
+      pass 65535 take the output-owned kernels instead.
+    - triton/backward.py: shared-KV per-head sparse-KV partials run in head chunks
+      of at most 1 GiB, reduced in FP32, when all heads would not fit that budget.
+      The chunk is a power of two heads (_head_chunk), so H (a constexpr) takes
+      few values instead of compiling new kernels per sequence length.
+    - primitives.py can_use_shared_kv_schedule takes fewer than 16 heads only on
+      capability 10.x / 11.x (SM12x shared memory fits no width-512 forward config).
+    - triton/backward.py _index_query_map_keys puts query positions and selection
+      tiles together on grid X, so packed selections past 65535 tiles launch.
+    - impl/__init__.py: shared-KV calls split batches only past 65535 batch elements
+      when every launch puts only the batch on grid Y (forward-only calls, and bare
+      inputs without a window at latent width != 512). Zero-width RoPE counts as absent
+      and forward-only stride-zero KV keeps one launch, as in the forward launcher.
 
 file_count = 18 python modules + this MANIFEST + LICENSE
 
