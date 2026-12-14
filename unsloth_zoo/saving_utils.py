@@ -953,6 +953,7 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
                     lora_weights[key].module = types.SimpleNamespace(
                         modules_to_save = {adapter : child}, active_adapters = [adapter],
                         weight = child.weight, bias = getattr(child, "bias", None),
+                        parameters = child.parameters,
                     )
                     _composite_weight_keys[f"{name}.modules_to_save.{adapter}.{child_name}.weight"] = key
 

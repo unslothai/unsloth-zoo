@@ -522,3 +522,18 @@ def test_a_composite_head_the_base_holds_exports_the_trained_labels(tmp_path, fa
     trained = getattr(peft_model.base_model.model, head).modules_to_save["default"].state_dict()
     for key, tensor in trained.items():
         assert torch.equal(getattr(reloaded, head).state_dict()[key], tensor), key
+
+
+def test_a_composite_head_part_can_be_held_resident_for_block_swap():
+    """The dequantizing exporter enters `swapped_weights_resident(x.module)`, which walks `module.parameters()`."""
+    from transformers import RobertaForSequenceClassification
+    from peft import LoraConfig, get_peft_model
+    from unsloth_zoo.block_swap import swapped_weights_resident
+    from unsloth_zoo.saving_utils import create_lora_statistics
+
+    model = RobertaForSequenceClassification(_composite_head_config("Roberta"))
+    peft_model = get_peft_model(model, LoraConfig(r=4, target_modules=["query"], task_type="SEQ_CLS"))
+    lora_weights, _ = create_lora_statistics(peft_model)
+    for key in ("classifier.dense", "classifier.out_proj"):
+        with swapped_weights_resident(lora_weights[key].module):
+            pass
