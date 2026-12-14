@@ -1,5 +1,4 @@
-"""With mask_truncated_completions the MLX GRPO dapo normalizer counts only the tokens the loss keeps, as TRL does
-(num_items_in_batch = loss_mask.sum() after the truncated rows are zeroed)."""
+"""mask_truncated_completions: the dapo normalizer counts only kept tokens, as TRL >= 1.9 (trl#6439)."""
 import types
 
 import numpy as np
@@ -33,7 +32,7 @@ def test_grpo_dapo_normalizer_skips_masked_truncated_tokens(monkeypatch):
         def __call__(self, ids):
             return ids.astype(mx.float32)[..., None] * mx.arange(24).astype(mx.float32) * 0.01
 
-    # Even rows stop after 1 to 3 tokens; odd rows run to max_tokens=5 and are truncated.
+    # Odd rows hit max_tokens and are truncated.
     def fake_generate_batch(model, tokenizer, requests, *, defaults=None):
         return [types.SimpleNamespace(token_ids=[5] * (r.max_tokens if row % 2 else 1 + row % 3),
                                       finish_reason="length" if row % 2 else "stop")
@@ -53,7 +52,6 @@ def test_grpo_dapo_normalizer_skips_masked_truncated_tokens(monkeypatch):
     kept_tokens = sum(float(((m[1][:, 1] - m[1][:, 0]) * m[4]).sum()) for m in micro)
     assert kept_tokens == 2 + 4 + 3 + 2  # the stopped rows, EOS included; the truncated rows train nothing
     assert micro[0][2].tolist() == [2.0, kept_tokens]
-    # On-policy dapo: per-token loss -A, so the window loss is -sum(A * kept length) / kept tokens.
     loss_fn = make_grpo_loss_fn(GRPOObjective(loss_type="dapo", beta=0.0))
     window = sum(float(loss_fn(Model(), *m)[0]) for m in micro) / 2  # the trainer averages its micro-steps
     expected = -sum(float((np.array(m[3]) * np.array(m[1][:, 1] - m[1][:, 0]) * np.array(m[4])).sum())
