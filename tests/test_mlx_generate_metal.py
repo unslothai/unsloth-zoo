@@ -2015,8 +2015,8 @@ def test_an_inference_only_model_holds_stock_modules_between_fast_verify_generat
         for _ in range(2):
             with inference.inference_scopes(model, ("speculative",)):
                 assert isinstance(model.lm_head, inference._TargetHeadFP32)
-            assert model.lm_head is head and keys() == stock   # what a save between generations reads
-        assert vars(model)[inference._RESIDENT_SCOPES].stack is not None   # the other scopes stay kept
+            assert model.lm_head is head and keys() == stock
+        assert vars(model)[inference._RESIDENT_SCOPES].stack is not None
     finally:
         inference.release_inference_only(model)
 

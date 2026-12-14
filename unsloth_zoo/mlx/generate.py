@@ -1313,8 +1313,7 @@ def _snapshot_metal_limits() -> dict[str, int]:
     try:
         for name in ("memory", "cache", "wired"):
             setter = getattr(mx, f"set_{name}_limit")
-            # Probed with the value read last time, which is a no-op while it holds: probing a held wired limit with 0
-            # would unwire the model and wire it again.
+            # Probe with the last value read, a no-op while it holds: a 0 probe of a held wired limit unwires the model.
             probe = _METAL_LIMIT_PROBES.get(name, 0)
             previous = setter(probe)
             snapshot[name] = _METAL_LIMIT_PROBES[name] = int(previous)
@@ -1385,9 +1384,7 @@ def generation_mode(model, int8_prefill = None, call = None, ane_prefill = None,
         from .utils import gradient_checkpointing_bypassed
         switch = _require_evaluable(model)
         modules = None
-        # An inference-only model in eval mode stays there, and its scopes walk the modules only when they enter.
         if getattr(model, "__dict__", {}).get(_RESIDENT_SCOPES) is None or getattr(model, "training", True):
-            # One walk serves the flags and every scope: eval and the scopes leave the module graph alone.
             modules = tuple(_fusion_modules(model, None))
             training_states = _snapshot_training_flags([module for _, module in modules] or [model])
             if not _already_evaluating(model, modules, training_states):

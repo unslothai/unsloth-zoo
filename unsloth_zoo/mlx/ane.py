@@ -1219,7 +1219,6 @@ def _prepare(model, tile, share):
 
 
 def release_ane_prefill(model):
-    """Detach and unload every Neural Engine split in `model`; the next generation with the split on prepares again."""
     from .inference import invalidate_inference_scopes
 
     invalidate_inference_scopes(model)

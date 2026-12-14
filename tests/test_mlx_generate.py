@@ -408,11 +408,11 @@ def test_metal_limit_snapshots_leave_a_held_wired_limit_alone(monkeypatch):
         monkeypatch.setattr(mx, f"set_{name}_limit", setter(name))
     assert generate_module._snapshot_metal_limits() == {"memory": 7, "cache": 5, "wired": 3}
     sets.clear()
-    limits["cache"] = 6   # changed by someone else in between: still read, then put back
+    limits["cache"] = 6
     assert generate_module._snapshot_metal_limits() == {"memory": 7, "cache": 6, "wired": 3}
     assert sets == [("memory", 7), ("cache", 5), ("cache", 6), ("wired", 3)] and limits["cache"] == 6
     sets.clear()
-    generate_module._snapshot_metal_limits()   # the changed value is the next probe
+    generate_module._snapshot_metal_limits()
     assert sets == [("memory", 7), ("cache", 6), ("wired", 3)]
 
 
@@ -2733,17 +2733,17 @@ def _inference_only(monkeypatch, entered):
 def test_an_inference_only_model_keeps_its_scopes_until_a_generation_needs_others(monkeypatch):
     entered = []
     inference, compose, model = _inference_only(monkeypatch, entered)
-    with compose(model, ("vision", "speculative")):   # the same scopes serve it
+    with compose(model, ("vision", "speculative")):
         with compose(model, "speculative"):
             pass
     assert entered == [("every", ()), ("drafted", ()), ("int8", (True,))]
     with compose(model, "batch"):
-        with compose(model, "speculative"):   # nested under other scopes: entered and left as usual
+        with compose(model, "speculative"):
             pass
     names = ["exit int8", "exit drafted", "exit every", "every", "int8",
              "every", "drafted", "int8", "exit int8", "exit drafted", "exit every"]
     assert [name for name, _ in entered[3:]] == names
-    inference.serve_inference_only(model, int8_prefill = True)   # marking again exits the scopes the first mark kept
+    inference.serve_inference_only(model, int8_prefill = True)
     assert [name for name, _ in entered[14:]] == ["exit int8", "exit every"]
     with compose(model, "batch"):
         pass
@@ -2776,7 +2776,7 @@ def test_an_inference_only_model_reuses_a_handled_refusal_only_for_callers_handl
         with compose(model, on_error = handle):
             pass
     assert entered == [("first", ())] and refused == ["refuses"]
-    with compose(model, on_error = lambda name, error: refused.append("other " + name)):   # another handler is asked
+    with compose(model, on_error = lambda name, error: refused.append("other " + name)):
         pass
     assert refused[1:] == ["other refuses"] and entered[1:] == [("exit first", ()), ("first", ())]
     with pytest.raises(RuntimeError, match = "refuses"), compose(model):
@@ -2796,7 +2796,7 @@ def test_an_inference_only_model_enters_afresh_after_each_change(monkeypatch, ch
         from unsloth_zoo.mlx import ane
 
         ane.release_ane_prefill(model)
-    elif change == "repack epoch":   # bumped by converting, casting or restoring any repacked projection
+    elif change == "repack epoch":
         monkeypatch.setattr(repack, "_live_epoch", [repack._live_epoch[0] + 1])
     elif change == "repack_target":
         monkeypatch.setattr(repack, "_target_repackable", lambda model: True)
@@ -2804,13 +2804,13 @@ def test_an_inference_only_model_enters_afresh_after_each_change(monkeypatch, ch
         monkeypatch.setattr(inference, "_lane_coverage", lambda model, modules: (None, None, [], []))
         repack.repack_target(model)
     elif change == "pin_fast_verify":
-        inference.pin_fast_verify(model, True)   # the kept scopes were entered with it off
+        inference.pin_fast_verify(model, True)
     elif change == "failed generation":
         with pytest.raises(KeyError), compose(model, "speculative"):
             raise KeyError
     else:
         monkeypatch.setenv("UNSLOTH_MLX_TEST_SCOPE", "1")
-    assert len(entered) == (3 if change in ("switch", "repack epoch") else 6)   # read by the next generation
+    assert len(entered) == (3 if change in ("switch", "repack epoch") else 6)
     with compose(model, ("batch", "speculative")):
         pass
     assert [name for name, _ in entered[3:]] == ["exit int8", "exit drafted", "exit every", "every", "drafted", "int8"]
@@ -2818,8 +2818,8 @@ def test_an_inference_only_model_enters_afresh_after_each_change(monkeypatch, ch
 
 def test_an_inference_only_model_decides_fast_verify_per_generation(monkeypatch):
     entered = []
-    inference, compose, model = _inference_only(monkeypatch, entered)   # decided off
-    assert inference._FAST_VERIFY_SCOPE not in vars(model)   # the kept scopes do not hold the last decision
+    inference, compose, model = _inference_only(monkeypatch, entered)
+    assert inference._FAST_VERIFY_SCOPE not in vars(model)
     with compose(model, ("batch", "speculative"), fast_verify = True):
         assert inference._fast_verify_held(model)
     assert [name for name, _ in entered[3:]] == ["exit int8", "exit drafted", "exit every", "every", "drafted", "int8"]
@@ -2839,7 +2839,7 @@ def test_an_inference_only_model_sets_its_scopes_context_in_each_generation_on_a
         try:
             yield model
         finally:
-            checks.reset(token)   # raises if left from another context
+            checks.reset(token)
             seen.append("exit")
 
     monkeypatch.setattr(inference, "INFERENCE_SCOPES", [inference.InferenceScope(enter)])
@@ -2862,9 +2862,9 @@ def test_an_inference_only_model_sets_its_scopes_context_in_each_generation_on_a
     inference.serve_inference_only(model)
     generation = inference.inference_scopes(model, "batch")
     contextvars.copy_context().run(generation.__enter__)
-    with pytest.raises(ValueError):   # a generation left from a context it was not entered in
+    with pytest.raises(ValueError):
         contextvars.copy_context().run(generation.__exit__, None, None, None)
-    inference.release_inference_only(model)   # still exits the kept scopes
+    inference.release_inference_only(model)
     assert seen[-1] == "exit" and len(seen) == 6
 
 
@@ -2880,7 +2880,6 @@ def test_warm_inference_warms_an_inference_only_model_as_one_that_is_not(monkeyp
 
     monkeypatch.setattr(inference, "_warm_inference", unserved)
     inference.warm_inference(model)
-    # The kept scopes are left first; the warm-up's own generation enters and leaves its scopes.
     assert [name for name, _ in entered[3:]] == ["exit int8", "exit drafted", "exit every", "every", "int8",
                                                  "exit int8", "exit every"]
     assert model.__dict__[inference._RESIDENT_SCOPES] is resident
@@ -2898,7 +2897,7 @@ def test_an_inference_only_model_is_sized_for_the_wired_limit_once_per_change(mo
     from unsloth_zoo.mlx import inference
 
     model = nn.Linear(4, 4)
-    assert inference._sized_wired_limit(common.wired_limit, model, None) is None   # not inference-only
+    assert inference._sized_wired_limit(common.wired_limit, model, None) is None
     inference.serve_inference_only(model)
     sized = []
     monkeypatch.setattr(mlx.utils, "tree_reduce", lambda *args: sized.append(1) or 64)
@@ -2919,7 +2918,7 @@ def test_generation_mode_leaves_an_inference_only_model_in_eval_mode_unwalked(mo
     model.named_modules = lambda: walks.append(1) or [("", model)]
     model.eval = lambda: modes.append("eval") or setattr(model, "training", False)
     model.train = lambda mode = True: modes.append(("train", mode)) or setattr(model, "training", mode)
-    model.training = True   # a model taken out of eval mode is switched back and restored, as any model
+    model.training = True
     with generate_module.generation_mode(model, call = ("batch", "speculative")):
         assert model.training is False
     assert model.training is True
@@ -2927,14 +2926,14 @@ def test_generation_mode_leaves_an_inference_only_model_in_eval_mode_unwalked(mo
     with generate_module.generation_mode(model, call = ("batch", "speculative")):
         pass
     assert len(walks) == 1 and len(entered) == 3 and modes.count("eval") == 1
-    inference.invalidate_inference_scopes(model)   # a module installed since may be training: evaluated once
-    assert vars(model)[inference._RESIDENT_SCOPES].modules is None   # nor are the modules it replaced held
+    inference.invalidate_inference_scopes(model)
+    assert vars(model)[inference._RESIDENT_SCOPES].modules is None
     for _ in range(2):
         with generate_module.generation_mode(model, call = ("batch", "speculative")):
             pass
     assert modes.count("eval") == 2
     inference.invalidate_inference_scopes(model)
-    with compose(model, ("batch", "speculative")):   # as a single-request generate enters them
+    with compose(model, ("batch", "speculative")):
         pass
     assert modes.count("eval") == 3
 
@@ -2943,9 +2942,9 @@ def test_an_inference_only_model_leaves_its_idle_scopes_before_a_generation_insi
     entered = []
     inference, compose, model = _inference_only(monkeypatch, entered)
     other = types.SimpleNamespace(training = False, named_modules = lambda: [])
-    with compose(other, ()), compose(model, "batch"):   # other scopes, nested: the idle ones must not stay under them
+    with compose(other, ()), compose(model, "batch"):
         pass
-    with compose(model, ("batch", "speculative")):   # kept again from the top
+    with compose(model, ("batch", "speculative")):
         pass
     assert [name for name, _ in entered[3:]] == [
         "every", "int8", "exit int8", "exit drafted", "exit every", "every", "int8", "exit int8", "exit every",
@@ -2958,8 +2957,9 @@ def test_kept_scopes_hold_what_they_set_when_first_entered_inside_another_scope(
 
     checks, caller, seen = contextvars.ContextVar("checks", default = None), contextvars.ContextVar("caller", default = None), []
 
+    # As Int8's checks do, sets its guard only where no outer generation did.
     @contextlib.contextmanager
-    def guard(model, *args, _modules):   # sets its guard only where no outer generation did, as Int8's checks do
+    def guard(model, *args, _modules):
         token = checks.set(True) if checks.get() is None else None
         try:
             yield model
@@ -2970,7 +2970,7 @@ def test_kept_scopes_hold_what_they_set_when_first_entered_inside_another_scope(
     monkeypatch.setattr(inference, "INFERENCE_SCOPES", [inference.InferenceScope(guard)])
     marked, other = (types.SimpleNamespace(training = False, eval = lambda: None, named_modules = lambda: []) for _ in range(2))
     inference.serve_inference_only(marked)
-    token = caller.set("outer")   # the caller's own, which later generations must not inherit
+    token = caller.set("outer")
     with guard(other, _modules = ()) if outer == "a guard held directly" else inference.inference_scopes(other):
         with inference.inference_scopes(marked):
             seen.append((checks.get(), caller.get()))
@@ -2979,7 +2979,7 @@ def test_kept_scopes_hold_what_they_set_when_first_entered_inside_another_scope(
         with inference.inference_scopes(marked):
             seen.append((checks.get(), caller.get()))
     assert seen == [(True, "outer"), (True, None), (True, None)]
-    inference.release_inference_only(marked)   # left in their own context, not by the collector
+    inference.release_inference_only(marked)
 
 
 def test_warm_inference_warms_an_inference_only_model_with_its_prefill_defaults(monkeypatch):
@@ -3005,11 +3005,11 @@ def test_an_inference_only_model_bounds_tap_requests_by_each_generation(monkeypa
     model = types.SimpleNamespace(training = False, eval = lambda: None, named_modules = lambda: [])
     inference.serve_inference_only(model)
     inference._VERIFY_STATE.tap_request = None
-    for _ in range(2):   # the first generation enters the kept scopes, the second reuses them
+    for _ in range(2):
         with inference.inference_scopes(model, "batch"):
-            left = inference._VERIFY_STATE.tap_request = request()   # a prefill that raised before its finish
+            left = inference._VERIFY_STATE.tap_request = request()
         assert left.released and inference._VERIFY_STATE.tap_request is None
-    live = inference._VERIFY_STATE.tap_request = request()   # another model's, live while this one idles
+    live = inference._VERIFY_STATE.tap_request = request()
     inference.invalidate_inference_scopes(model)
     assert not live.released and inference._VERIFY_STATE.tap_request is live
     inference._VERIFY_STATE.tap_request = None
