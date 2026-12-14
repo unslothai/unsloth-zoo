@@ -3024,6 +3024,9 @@ def _merged_save_method(save_method, kwargs):
 def save_pretrained_merged(self, save_directory, tokenizer = None, save_method = "merged_16bit", **kwargs):
     """CPU save_pretrained_merged: "lora" (adapters) or "merged_16bit" (float32 with dtype = torch.float32)."""
     _check_save_method(save_method)
+    if kwargs.pop("push_to_hub", False):
+        # As on GPU, save_directory is then the Hub repo id; push_to_hub_merged reads dtype itself.
+        return push_to_hub_merged(self, save_directory, tokenizer, save_method, **kwargs)
     save_method = _merged_save_method(save_method, kwargs)
     for key in ("maximum_memory_usage", "temporary_location", "max_shard_size_gb"):
         kwargs.pop(key, None)
@@ -3080,6 +3083,11 @@ from unsloth_zoo.llama_cpp import converter_remote_code_guard as _converter_remo
 
 def save_pretrained_gguf(self, save_directory, tokenizer = None, quantization_method = "q8_0", **kwargs):
     """Merge to 16-bit, then llama.cpp's converter (+ llama-quantize for k-quants). Returns the GGUF paths."""
+    if kwargs.get("push_to_hub"):
+        raise NotImplementedError(
+            "Unsloth (CPU): save_pretrained_gguf(push_to_hub = True) is not supported on CPU and would only write local files. "
+            "Export locally, then upload the GGUF files with huggingface_hub."
+        )
     from unsloth_zoo.llama_cpp import install_llama_cpp, convert_to_gguf, quantize_gguf
 
     methods = [quantization_method] if isinstance(quantization_method, str) else list(quantization_method)

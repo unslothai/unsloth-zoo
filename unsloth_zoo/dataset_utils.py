@@ -395,29 +395,38 @@ def get_chat_template_parts(tokenizer):
         except Exception:
             pass
 
-    # Reasoning templates inject thinking-block scaffolding into the generation prompt
-    # that a real assistant turn ("<think>...</think>answer") does not carry right after
-    # the header, so a marker holding it would miss the turn. Two shapes:
-    #   paired empty tag - "<|im_start|>assistant\n<think></think>" (Qwen3-Thinking)
-    #   lone close tag   - "<|assistant|></think>"                  (GLM-4.x)
-    # Re-probe with a reasoning-filled turn and drop the scaffold only when confirmed gone
-    # (templates that always emit it keep it). Dropping only shortens the marker to the
-    # assistant header, so it can never unmask user content.
+    # Probe reasoning inline and as message fields (Qwen4/Qwen3.8 read only reasoning_content); shorten only if a reasoning turn lacks the scaffold.
     mt = re.search(r"<([^\s/>]+)>\s*</\1>\s*$", response_part) or \
          re.search(r"</([^\s/>]+)>\s*$", response_part)
     if mt and mt.start() > 0:
         tag = mt.group(1)
         scaffold = response_part[mt.start():]
         header = response_part[:mt.start()]
-        try:
-            filled = render([{"role": "user", "content": uwrap(U)},
-                             {"role": "assistant", "content": awrap(f"<{tag}>rZ9</{tag}>{A}")}], False)
+        opener = f"<{tag}>"
+        for i, reasoned in enumerate((
+            {"content": awrap(f"<{tag}>rZ9</{tag}>{A}")},
+            {"content": awrap(A), "reasoning_content": "rZ9"},
+            {"content": awrap(A), "reasoning": "rZ9"},
+        )):
+            try:
+                filled = render([{"role": "user", "content": uwrap(U)}, {"role": "assistant", **reasoned}], False)
+            except Exception:
+                continue
             pos = filled.rfind(header)
             after = filled[pos + len(header):] if pos != -1 else ""
-            if pos != -1 and not after.startswith(scaffold):
-                response_part = header
-        except Exception:
-            pass
+            if pos == -1 or (i and "rZ9" not in after) or after.startswith(scaffold):
+                continue
+            response_part = header
+            # Keep the prefilled opener in the marker only if every assistant turn opens with it (Qwen3-Thinking drops it from history).
+            if i and scaffold.startswith(opener):
+                try:
+                    many = render([{"role": "user", "content": uwrap(U)}, {"role": "assistant", **reasoned}] * 3, False)
+                    if all(t.count(header) == 3 and all(t.startswith(opener, s + len(header)) for s in starts(t, header))
+                           for t in (full, many)):
+                        response_part = header + opener
+                except Exception:
+                    pass
+            break
 
     # Last assistant header may differ (ERNIE-4.5-Thinking <think></think>): use the shared prefix.
     _a_starts = starts(full, A)
@@ -1159,9 +1168,9 @@ def train_on_responses_only(
     if message_start: boundary_first.add(message_start[0])
     if sample_start:  boundary_first.add(sample_start[0])
     token_ids = {getattr(t, "content", None): i for i, t in added_tokens.items()}
-    # Role tokens that open another message end the assistant span: GLM-4.x <|observation|>, Inkling <|message_tool|>
-    # and <|message_user|> (Inkling has no eos, and a user image part misses the "<|content_text|>" marker).
-    role_stop_ids = {token_ids[t] for t in ("<|observation|>", "<|message_tool|>", "<|message_user|>")
+    # Role tokens that open another message end the assistant span: GLM-4.x <|observation|>, Phi-4-mini <|tool|>,
+    # Inkling <|message_tool|> and <|message_user|> (Inkling has no eos, and a user image part misses the marker).
+    role_stop_ids = {token_ids[t] for t in ("<|observation|>", "<|tool|>", "<|message_tool|>", "<|message_user|>")
                      if t in token_ids} - boundary_first
     boundary_first |= role_stop_ids
     inner_stop_ids = tuple(boundary_first | {Q_first})

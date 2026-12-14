@@ -4290,7 +4290,11 @@ def _build_glm_ocr_position_ids(
                 if vision_start_index + 1 < len(masked_tokens)
                 else None
             )
-            image_nums = int(vision_token == image_token_id)
+            image_nums = sum(
+                masked_tokens[idx + 1] == image_token_id
+                for idx, token in enumerate(masked_tokens[:-1])
+                if token == image_start_token_id
+            )
             video_nums = int(vision_token == video_token_id)
         except ValueError:
             image_nums = 0
@@ -5800,7 +5804,15 @@ def _looks_like_mlx_chat_messages(value):
     )
 
 
-def _render_mlx_messages(target, messages, *, is_vlm=False):
+def _mlx_row_tools(row):
+    # As TRL's SFTTrainer: JSON-string tools decoded, empty tools dropped (Llama renders tool boilerplate for []).
+    tools = row.get("tools") if isinstance(row, Mapping) else None
+    if isinstance(tools, str):
+        tools = json.loads(tools)
+    return tools or None
+
+
+def _render_mlx_messages(target, messages, *, is_vlm=False, row=None):
     if is_vlm:
         return _render_vlm_messages(target, _normalize_mlx_messages(messages, is_vlm=True))
 
@@ -5809,13 +5821,16 @@ def _render_mlx_messages(target, messages, *, is_vlm=False):
     messages = _normalize_mlx_messages(messages, is_vlm=False)
     if isinstance(messages, str):
         return messages
+    template_kwargs = {"add_generation_prompt": False}
+    tools = _mlx_row_tools(row)
+    if tools is not None:
+        template_kwargs["tools"] = tools
+    if isinstance(row, Mapping):
+        template_kwargs.update(row.get("chat_template_kwargs") or {})
+    template_kwargs["tokenize"] = False
 
     try:
-        return tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=False,
-        )
+        return tokenizer.apply_chat_template(messages, **template_kwargs)
     except Exception as exc:
         raise RuntimeError(
             "Unsloth MLX text: failed to render chat messages with this "
@@ -5848,7 +5863,7 @@ def render_mlx_chat_example(
         if isinstance(value, str):
             return value
         if _looks_like_mlx_chat_messages(value):
-            return _render_mlx_messages(target, value, is_vlm=is_vlm)
+            return _render_mlx_messages(target, value, is_vlm=is_vlm, row=item)
 
     for key in ("text", "content", "instruction"):
         value = item.get(key)
@@ -5857,9 +5872,16 @@ def render_mlx_chat_example(
 
     messages = _select_mlx_messages_or_raw(item)
     if messages is not item:
-        return _render_mlx_messages(target, messages, is_vlm=is_vlm)
+        return _render_mlx_messages(target, messages, is_vlm=is_vlm, row=item)
 
     if "prompt" in item and "completion" in item:
+        if (
+            not is_vlm
+            and _looks_like_mlx_chat_value(item["prompt"])
+            and _looks_like_mlx_chat_value(item["completion"])
+        ):
+            messages = _normalize_mlx_messages(item["prompt"]) + _normalize_mlx_messages(item["completion"])
+            return _render_mlx_messages(target, messages, row=item)
         prompt = render_mlx_chat_example(
             target, item.get("prompt"), dataset_text_field=dataset_text_field,
             is_vlm=is_vlm, allow_raw_text=allow_raw_text,
@@ -6264,7 +6286,7 @@ def _tokenize_mlx_prompt_completion_row(
             tokenizer,
             prompt,
             completion,
-            tools=item.get("tools"),
+            tools=_mlx_row_tools(item),
             chat_template_kwargs=item.get("chat_template_kwargs"),
             assistant_only_loss=assistant_only_loss,
             completion_only_loss=completion_only_loss,
@@ -6300,7 +6322,7 @@ def _tokenize_mlx_assistant_messages_row(tokenizer, item, state=None):
     if isinstance(messages, str):
         return None
     template_kwargs = (
-        dict(item.get("chat_template_kwargs", {}))
+        dict(item.get("chat_template_kwargs") or {})
         if isinstance(item, Mapping) else {}
     )
     processed = _apply_mlx_chat_template_dict(
@@ -6310,7 +6332,7 @@ def _tokenize_mlx_assistant_messages_row(tokenizer, item, state=None):
         return_dict=True,
         tokenize=True,
         return_assistant_tokens_mask=True,
-        tools=item.get("tools") if isinstance(item, Mapping) else None,
+        tools=_mlx_row_tools(item),
         **template_kwargs,
     )
     input_ids = _flatten_mlx_chat_template_field(processed, "input_ids", state=state)
@@ -9910,11 +9932,20 @@ def _truncate_vlm_arrays_by_side(input_ids, attention_mask, side, max_seq_length
     """Truncate VLM PC arrays from the same side as CUDA."""
     if max_seq_length is None or max_seq_length <= 0 or input_ids.shape[1] <= max_seq_length:
         return input_ids, attention_mask, extras
-    sl = slice(-max_seq_length, None) if side == "left" else slice(0, max_seq_length)
+    if side == "left":
+        # Keep each row's start like CUDA's _left_truncation_index; [-max_seq_length:] cut the prompt.
+        starts = input_ids.shape[1] - np.maximum(np.count_nonzero(attention_mask, axis=1), max_seq_length)
+        idx = starts[:, None] + np.arange(max_seq_length)
+
+    def take(value):
+        if side == "left":
+            return np.take_along_axis(value, idx, axis=1)
+        return value[:, :max_seq_length]
+
     return (
-        input_ids[:, sl],
-        attention_mask[:, sl],
-        {key: value[:, sl] for key, value in extras.items()},
+        take(input_ids),
+        take(attention_mask),
+        {key: take(value) for key, value in extras.items()},
     )
 
 

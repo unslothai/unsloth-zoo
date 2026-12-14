@@ -8326,9 +8326,16 @@ def _mlx_generate(self, *args, **kwargs):
     )
     logits_processors = kwargs.pop("logits_processors", None)
     if logits_processors is None:
-        logits_processors = make_logits_processors(
-            logit_bias=kwargs.pop("logit_bias", None),
-            repetition_penalty=kwargs.pop("repetition_penalty", None),
+        logits_processors = make_logits_processors(logit_bias=kwargs.pop("logit_bias", None))
+        repetition_penalty = kwargs.pop("repetition_penalty", None)
+        if repetition_penalty not in (None, 0, 1.0):
+            # As transformers: the whole prompt and reply, not mlx-lm's last 20 tokens.
+            from .grpo import hf_logits_warper
+            logits_processors.append(hf_logits_warper(
+                types.SimpleNamespace(repetition_penalty=float(repetition_penalty), temperature=1.0, top_k=0, top_p=1.0, min_p=0.0),
+                prompt_ids,
+            ))
+        logits_processors += make_logits_processors(
             presence_penalty=kwargs.pop("presence_penalty", None),
             frequency_penalty=kwargs.pop("frequency_penalty", None),
         )
@@ -11075,6 +11082,19 @@ class FastMLXModel:
                 "all model parameters directly."
             )
             return model
+        # These PEFT options choose which weights train, or how. Dropping one trains a different adapter.
+        from .peft_interop import _PEFT_REJECTED_KEYS
+        unsupported = [
+            name for name in ("layers_to_transform", "layers_pattern", "rank_pattern", "alpha_pattern",
+                              "exclude_modules", *_PEFT_REJECTED_KEYS)
+            if kwargs.get(name) is not False and kwargs.get(name) not in (None, [], {})
+        ]
+        if unsupported:
+            hint = (" To train only the last N layers, use finetune_last_n_layers."
+                    if {"layers_to_transform", "layers_pattern"} & set(unsupported) else "")
+            raise NotImplementedError(
+                f"Unsloth: {', '.join(unsupported)} not supported for MLX LoRA yet.{hint}"
+            )
         try:
             importlib.import_module("mlx_lm.tuner.lora")
         except ImportError:

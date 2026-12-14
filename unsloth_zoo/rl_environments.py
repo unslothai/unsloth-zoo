@@ -1211,7 +1211,7 @@ def _run_in_subprocess(func, seconds, args, kwargs, *, start_method="spawn", kil
     ctx = mp.get_context(start_method)
     parent_conn, child_conn = ctx.Pipe(duplex=False)
 
-    generated = any(_is_generated_code(v) for v in (*args, *(kwargs or {}).values()))
+    generated = any(_is_generated_code(v) for v in (func, *args, *(kwargs or {}).values()))
     proc = ctx.Process(target=_subprocess_child, args=(child_conn, func, args, kwargs, memory_limit))
     proc.daemon = False
     proc.start()
