@@ -338,7 +338,8 @@ def test_parts_are_joined_when_the_user_needs_structured_content():
     assert "fnone" in trained and "fntwo" in trained, trained
 
 
-def test_parts_are_joined_on_the_vision_collator():
+@pytest.mark.parametrize("preset", [False, True])
+def test_parts_on_the_vision_collator(preset):
     from datasets import Dataset
 
     class Processor:
@@ -359,13 +360,19 @@ def test_parts_are_joined_on_the_vision_collator():
     trainer.train_dataset, trainer.eval_dataset = Dataset.from_dict({"messages": [[{"role": "user", "content": "Q"}]]}), None
     trainer.processing_class = processor
     trainer.args = type("Args", (), {"packing": False})()
+    if preset:
+        # Parts preset on the trainer's tokenizer, not on the collator's: the preset marker is kept.
+        trainer.processing_class = Processor(_tokenizer(INKLING_SPECIALS))
+        trainer.processing_class.tokenizer.chat_template = INKLING_EMPTY_TEXT
+        trainer.processing_class.tokenizer._unsloth_input_part = "<|message_user|>"
+        trainer.processing_class.tokenizer._unsloth_output_part = "<|message_model|><|content_invoke_tool_json|>"
     train_on_responses_only(trainer, last_response_only = True)
     calls = [{"type": "function", "function": {"name": name, "arguments": {}}} for name in ("fnone", "fntwo")]
     msgs = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "", "tool_calls": calls}]
     ids = tok(tok.apply_chat_template(msgs, tokenize = False), add_special_tokens = False).input_ids
     labels = trainer.data_collator.train_on_responses_only({"input_ids": [ids]})["labels"][0]
     trained = tok.decode([i for i, label in zip(ids, labels) if label != -100])
-    assert "fnone" in trained and "fntwo" in trained, trained
+    assert ("fnone" not in trained if preset else "fnone" in trained) and "fntwo" in trained, trained
 
 
 def test_turn_terminator_before_a_shared_closer_ends_the_turn():

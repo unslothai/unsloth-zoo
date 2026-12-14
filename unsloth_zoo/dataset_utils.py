@@ -2865,9 +2865,9 @@ def train_on_responses_only(
             # them, since passing them again hits the "already set" guard.
             coll_proc = getattr(data_collator, "processor", tokenizer)
             coll_tok = coll_proc.tokenizer if hasattr(coll_proc, "tokenizer") else coll_proc
-            # The parts as given: auto-detected ones are detected again, keeping per-part span joining.
-            parts = {} if hasattr(coll_tok, "_unsloth_input_part") else \
-                dict(instruction_part = _given_instruction_part, response_part = _given_response_part)
+            # Auto-detected parts are detected again (keeping per-part span joining); given or preset ones are passed on.
+            parts = {} if hasattr(coll_tok, "_unsloth_input_part") or _auto_parts else \
+                dict(instruction_part = instruction_part, response_part = response_part)
             data_collator.train_on_responses_only = train_on_responses_only(
                 None,
                 force_match        = force_match,
