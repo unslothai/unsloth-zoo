@@ -900,7 +900,7 @@ def _donate_optimizer_state(optimizer):
 
     def _apply_single(gradient, parameter, state):
         before = dict(state)
-        # Loss-scale gate: keep the old param/state on False; zero the grad so inf/nan never reach the optimizer math.
+        # Zero skipped grads so inf/nan never reach the optimizer math.
         gate = getattr(owner(), "_unsloth_update_gate", None)
         if gate is not None:
             gradient = mx.where(gate, gradient, mx.zeros_like(gradient))
@@ -909,7 +909,6 @@ def _donate_optimizer_state(optimizer):
             updated = mx.where(gate, updated, parameter).astype(updated.dtype)
         for key, value in state.items():
             old = before.get(key)
-            # 8-bit optimizers keep state["m"] as a packed (weights, scales, biases) list.
             if gate is not None and isinstance(value, (list, tuple)) and old is not None:
                 old = _packed_like(owner(), value, old, parameter.shape)
                 state[key] = type(value)(mx.where(gate, n, o).astype(n.dtype) for n, o in zip(value, old))
@@ -1216,7 +1215,6 @@ def _select_tree_inplace(keep_new, current, old, optimizer=None):
         if isinstance(old, dict) and k not in old:
             continue
         o = old[k]
-        # An 8-bit packed moment beside its parameter-shaped "v": a resumed one may be in an older layout.
         if (isinstance(v, (list, tuple)) and hasattr(optimizer, "_pack") and isinstance(current, dict)
                 and isinstance(current.get("v"), mx.array)):
             o = _packed_like(optimizer, v, o, current["v"].shape)
@@ -1650,7 +1648,7 @@ class MLXTrainingConfig:
     loss_type: str = "nll"
     # TRL SFTConfig.padding_free: SFT runs per-token modules on the real tokens only; appended LAST.
     padding_free: bool = False
-    # None: on when the model computes in float16. Appended LAST (positional binding).
+    # Appended LAST (positional binding).
     fp16_loss_scaling: bool | None = None
 
     def __init__(self, *args, **kwargs):
@@ -8090,7 +8088,6 @@ class MLXTrainer:
                                     "best_metric": self._best_metric,
                                     "best_step": self._best_step,
                                     "es_patience_counter": self._es_patience_counter,
-                                    # Resume continues the float16 loss scale, as HF does for GradScaler.
                                     **(
                                         {"loss_scale": _loss_scaler.state_dict()}
                                         if _loss_scaler is not None else {}

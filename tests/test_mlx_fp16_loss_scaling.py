@@ -155,7 +155,7 @@ def test_gate_reads_a_resumed_per_row_packed_moment(cpu, gate_on):
     opt._unsloth_update_gate = mx.array(gate_on)
     params = opt.apply_gradients({"w": mx.random.normal((64, 128))}, params)
     mx.eval(params, opt.state)
-    kept = mx.allclose(opt._unpack(opt.state["w"]["m"], (64, 128)), legacy, atol=5e-5).item()  # one requantization step
+    kept = mx.allclose(opt._unpack(opt.state["w"]["m"], (64, 128)), legacy, atol=5e-5).item()
     assert kept is (not gate_on)
 
 
@@ -177,8 +177,6 @@ def test_snapshot_restore_reads_a_resumed_per_row_packed_moment(cpu, gate_on):
 
 
 class _MixedPrecisionLM(nn.Module):
-    """float16 embedding, packed uint8 linears and many fp32 norms, like an MXFP4 model after training's norm cast."""
-
     def __init__(self):
         super().__init__()
         self.embed = mx.zeros((256, 64), dtype=mx.float16)
