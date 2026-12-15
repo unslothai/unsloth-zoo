@@ -644,6 +644,14 @@ def test_plain_moe_qwen4_refuses_cached_contract_drift(target, name, monkeypatch
         assert not fusion._PlainMoE(block, experts, initial.shared_bindings).shared.check()
 
 
+def test_plain_moe_shared_plan_identity():
+    shared, a, b = fusion._PlainMoEShared(), {}, {}
+    prefix, last = (a, "x", a), (b, "y", b)
+    first = shared.add((prefix, last), ())
+    assert shared.version == 1 and shared.add((prefix, last), ()) is first and shared.version == 1
+    assert all(shared.add(row, ()) is row for row in ((prefix,), (prefix, (a, "y", b)), (prefix, (b, "x", b)), (prefix, (b, "y", a))))
+
+
 def test_plain_moe_qwen4_layers_in_one_scope_share_the_binding_walk():
     model, x = nn.Module(), mx.ones((1, 1, 512), mx.bfloat16)
     model.layers = [_plain_qwen4(256), _plain_qwen4(256)]

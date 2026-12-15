@@ -7088,16 +7088,31 @@ class _PlainMoEShared:
     def __init__(self):
         self.entries, self.hierarchies = {}, {}
         self.bindings, self.version = (), 0
+        self.first_bindings = ()
+
+    def _matches_first(self, bindings):
+        return len(bindings) == len(self.first_bindings) and all(
+            space is other and name == key and value is target
+            for (space, name, value), (other, key, target) in zip(bindings, self.first_bindings)
+        )
 
     def add(self, bindings, classes):
         size = len(self.entries), len(self.hierarchies)
-        for space, name, value in bindings:
-            self.entries.setdefault((id(space), name), (space, name, value))
+        # Keep identical plans on one tuple so later scopes can recheck it once per forward.
+        if bindings is not self.first_bindings:
+            if self._matches_first(bindings):
+                bindings = self.first_bindings
+            else:
+                for space, name, value in bindings:
+                    self.entries.setdefault((id(space), name), (space, name, value))
+                if not self.first_bindings:
+                    self.first_bindings = tuple(bindings)
         for cls, hierarchy in classes:
             self.hierarchies.setdefault(cls, hierarchy)
         if size != (len(self.entries), len(self.hierarchies)):
             self.bindings = tuple(self.entries.values())
             self.version += 1
+        return bindings
 
     def check(self):
         return (_bindings_intact(self.bindings)
@@ -7468,7 +7483,7 @@ class _PlainMoE:
 
     def share(self, shared):
         self.shared = shared
-        shared.add(self.shared_bindings, (*self.classes, self.router_class))
+        self.shared_bindings = shared.add(self.shared_bindings, (*self.classes, self.router_class))
 
     def current(self, block):
         mlp, common = getattr(block, "switch_mlp", None), getattr(block, "shared_expert", None)
@@ -7486,7 +7501,7 @@ class _PlainMoE:
         return (self.current(block) and tuple(map(id, map(type, self.objects))) == self.class_ids
                 and all(cls.__mro__ == mro for cls, mro in (*self.classes, self.router_class))
                 and all(_stock_call(p, self.shape[1]) in stock for p in (*self.projections[3:], self.router))
-                and _bindings_intact(self.bindings) and _bindings_intact(self.shared_bindings)
+                and _bindings_intact(self.bindings) and _verify_bindings_intact(self.shared_bindings)
                 and all(all(map(disjoint, spaces)) or _bindings_intact(bindings) for disjoint, spaces, bindings in self.absent))
 
     def run(self, x, union = False):
