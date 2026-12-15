@@ -1864,15 +1864,88 @@ def test_qwen4_hc_prefill_quantized_matches_mlx_vlm_bitwise(dtype, bits, group_s
         for n in (96, 97, 40)
     ]
     expected = [hc(x) for x in chunks]
-    calls = []
-    orig = decode._qwen4_hc_norm_inject
+    calls, fused = [], []
+    orig, up_mix = decode._qwen4_hc_norm_inject, decode._qwen4_hc_up_mix
     monkeypatch.setattr(decode, "_qwen4_hc_norm_inject", lambda *a, **kw: calls.append(1) or orig(*a, **kw))
+    monkeypatch.setattr(decode, "_qwen4_hc_up_mix", lambda *a: fused.append(a[1].shape[1]) or up_mix(*a))
     monkeypatch.setattr(decode, "_QWEN4_PREFILL_VERDICTS", {})
     with decode.fused_qwen4_prefill(hc):
         for x, reference in zip(chunks, expected):
             _assert_same(hc(x), reference)
     assert len(calls) == (3 if combine else 0)
     assert all(decode._QWEN4_PREFILL_VERDICTS.values()) and decode._QWEN4_PREFILL_VERDICTS
+    # One kernel for up projection and mix only past MLX's 128-tile split-K grid: two 64-row tiles of a width over
+    # 4096; 40 rows (one tile) and narrower widths keep the two ops.
+    wide = streams == 4 and streams * hidden_size > 4096 and _hc_up_mix_runs()
+    assert fused == ([96, 97] if wide else [])
+    assert len(decode._QWEN4_PREFILL_VERDICTS) == (2 if fused else 1)   # the fused kernel is verified on its own
+
+
+def _hc_up_mix_runs():
+    return nax.nax_available()
+
+
+def _hc_projections(bits = 8, group_size = 64, group = 2048, lowrank = 256, dtype = mx.bfloat16):
+    up = nn.QuantizedLinear(lowrank, 4 * group, bias = False, group_size = group_size, bits = bits)
+    down = nn.QuantizedLinear(4 * group, lowrank, bias = False, group_size = 64, bits = 8)
+    up.set_dtype(dtype)
+    down.set_dtype(dtype)
+    return up, down
+
+
+def test_qwen4_hc_up_mix_admits_only_calls_mlx_runs_unsplit_and_stock(monkeypatch):
+    up, down = _hc_projections()
+    rows = lambda n, batch = 1: mx.zeros((batch, n // batch, 4 * 2048), mx.bfloat16)
+    ok = lambda x, dtype = mx.bfloat16, streams = 4, group = 2048, down = down: decode._qwen4_hc_up_mix_ok(up, down, x, streams, group, dtype)
+    spec = (256, 8, 64) if _hc_up_mix_runs() else None
+    # 64 rows of an 8192-wide projection fit MLX's 128-tile split-K grid; 65 do not.
+    assert [ok(rows(64)), ok(rows(65)), ok(rows(2048))] == [None, spec, spec]
+    assert ok(rows(2048), streams = 2, group = 4096) is None
+    assert ok(rows(2048), mx.float16, down = _hc_projections(dtype = mx.float16)[1]) is None
+    assert ok(rows(65, batch = 65)) is None and ok(rows(130, batch = 65)) is None   # only one sequence is fused
+    if spec is None:
+        return
+    monkeypatch.setattr(up, "_unsloth_nax_int8_prefill_rows", 1, raising = False)   # an A8 route takes these rows
+    assert decode.prefill_route(up, 2048) == "int8" and ok(rows(2048)) is None
+    monkeypatch.delattr(up, "_unsloth_nax_int8_prefill_rows")
+    monkeypatch.setenv("UNSLOTH_MLX_NAX", "0")
+    assert ok(rows(2048)) is None
+    monkeypatch.delenv("UNSLOTH_MLX_NAX")
+    assert ok(rows(2048)) == spec
+    up.weight = up.weight.view(mx.int32)
+    assert ok(rows(2048)) is None
+    up.weight = up.weight.view(mx.uint32)
+    up.biases = up.biases[:, :-1]
+    assert ok(rows(2048)) is None
+
+
+@_needs_qwen4
+@pytest.mark.parametrize("bits, group_size", [(2, 32), (3, 64), (5, 128), (6, 64), (4, 32)])
+def test_qwen4_hc_up_mix_kernel_matches_projection_then_mix_bitwise(bits, group_size):
+    up, down = _hc_projections(bits, group_size, group = 1280)
+    normed = mx.random.normal((1, 97, 4 * 1280), key = mx.random.key(bits + 1)).astype(mx.bfloat16)
+    if not _hc_up_mix_runs():
+        pytest.skip("needs the NAX matmul")
+    assert decode._qwen4_hc_up_mix_ok(up, down, normed, 4, 1280, mx.bfloat16) == (256, bits, group_size)
+    x = mx.random.normal((1, 97, 256), key = mx.random.key(bits)).astype(mx.bfloat16)
+    fused, split = (decode._qwen4_hc_mix_up(up, x, normed, 4, 1280, None, fuse) for fuse in (True, False))
+    _equal(fused, split)
+
+
+@_needs_qwen4
+def test_qwen4_hc_up_mix_verdict_follows_the_up_projection_format(monkeypatch):
+    monkeypatch.setattr(decode, "_QWEN4_PREFILL_VERDICTS", {})
+    for bits, group_size in ((8, 64), (4, 32)):   # only the up projection's format changes
+        hc = _qwen4_hc(True, streams = 4, lowrank = 256)
+        nn.quantize(hc, group_size = group_size, bits = bits, class_predicate = lambda path, m: path == "input_mix_weight_up")
+        nn.quantize(hc, group_size = 64, bits = 8, class_predicate = lambda path, m: isinstance(m, nn.Linear))
+        hc.eval()
+        x = mx.random.normal((1, 96, 4 * 1280), key = mx.random.key(bits)).astype(mx.bfloat16)
+        expected = hc(x)
+        with decode.fused_qwen4_prefill(hc):
+            _assert_same(hc(x), expected)
+    fused = {key[-1]: verdict for key, verdict in decode._QWEN4_PREFILL_VERDICTS.items() if key[-1] is not None}
+    assert fused == ({(256, 8, 64): True, (256, 4, 32): True} if _hc_up_mix_runs() else {})
 
 
 @_needs_qwen4

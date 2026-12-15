@@ -2073,6 +2073,221 @@ def _qwen4_hc_mix(up, normed, streams, group):
         output_shapes = [(*up.shape[:-1], group)], output_dtypes = [up.dtype])[0]
 
 
+# The up projection and the mix in one pass over 64 rows x 16 coordinates of every stream, bit for bit with MLX's
+# unsplit NAX quantized matmul (same 16 x 32 x 16 steps in K order, FP32 accumulators) followed by the mix kernel.
+_QWEN4_HC_UP_MIX_SOURCE = """
+    static_assert(sizeof(T) == 2 && STREAMS * 16 == 64, "16-bit floats, a 64-column tile of four 16-column streams");
+    constexpr int KW = K * BITS / 32;
+    constexpr int KG = K / GS;
+    constexpr int LD = 72;
+    const int M = x_shape[0];
+    const int simd = int(simdgroup_index_in_threadgroup);
+    const int lane = int(thread_index_in_simdgroup);
+    const int row0 = int(threadgroup_position_in_grid.y) * 64;
+    const int g0 = int(threadgroup_position_in_grid.x) * 16;
+
+    // Each thread dequantizes 32 codes of one weight row per K step; tile row n is coordinate g0 + n % 16 of stream n / 16.
+    threadgroup T tgw[2 * 64 * LD];
+    const int wn = (simd * 32 + lane) >> 1;
+    const int wk = (lane & 1) * 32;
+    const ulong wrow = ulong(wn >> 4) * G + g0 + (wn & 15);
+    const device uint* wp = w + wrow * KW + wk * BITS / 32;
+    const device T* sp = scales + wrow * KG;
+    const device T* bp = biases + wrow * KG;
+    uint codes[BITS];
+    float wscale = 0.0f, wbias = 0.0f;
+    auto fetch = [&](int k) {
+        const device uint* p = wp + k * BITS / 32;
+        if (BITS % 4 == 0) {
+            const device packed_uint4* p4 = (const device packed_uint4*)p;
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < BITS / 4; ++i) {
+                const uint4 v = p4[i];
+                codes[i * 4 + 0] = v.x; codes[i * 4 + 1] = v.y;
+                codes[i * 4 + 2] = v.z; codes[i * 4 + 3] = v.w;
+            }
+        } else {
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < BITS; ++i) codes[i] = p[i];
+        }
+        const int g = (k + wk) / GS;
+        wscale = float(sp[g]);
+        wbias = float(bp[g]);
+    };
+    auto put = [&](int buffer) {
+        threadgroup T* dst = tgw + buffer * (64 * LD) + wn * LD + wk;
+        constexpr uint MASK = (1u << BITS) - 1u;
+        _Pragma("clang loop unroll(full)")
+        for (int v = 0; v < 4; ++v) {
+            vec<T, 8> vals;
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < 8; ++j) {
+                const int bit = (v * 8 + j) * BITS, widx = bit >> 5, sh = bit & 31;
+                uint q = (codes[widx] >> sh) & MASK;
+                if ((32 % BITS) != 0) {
+                    if (sh + BITS > 32) q |= (codes[widx + 1] << (32 - sh)) & MASK;
+                }
+                vals[j] = static_cast<T>(wscale * float(q) + wbias);
+            }
+            *(threadgroup vec<T, 8>*)(dst + v * 8) = vals;
+        }
+    };
+
+    // Each simdgroup multiplies 16 rows; rows past the tile read its last row and are never stored.
+    const int tile_rows = min(64, M - row0);
+    const int sm = 16 * simd;
+    const int rows = min(16, tile_rows - sm);
+    const short2 sc = mlx::steel::BaseNAXFrag::get_coord();
+    using frag_t = typename mlx::steel::BaseNAXFrag::template dtype_frag_t<T>;
+    const device T* xr[2];
+    vec<T, 4> nv[2][STREAMS];
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 2; ++i) {
+        const int r = row0 + min(sm + int(sc.y) + i * 8, tile_rows - 1);
+        xr[i] = x + ulong(r) * K + sc.x;
+        const device T* nrow = normed + ulong(r) * (STREAMS * G) + g0 + sc.x;
+        _Pragma("clang loop unroll(full)")
+        for (int h = 0; h < STREAMS; ++h) nv[i][h] = *(const device vec<T, 4>*)(nrow + h * G);
+    }
+    mlx::steel::NAXTile<float, 1, 4> acc;
+    acc.clear();
+    vec<T, 4> a_cur[4][2];
+    vec<T, 4> a_next[4][2];
+
+    fetch(0);
+    put(0);
+    if (rows > 0) {
+        _Pragma("clang loop unroll(full)")
+        for (int s = 0; s < 4; ++s) {
+            a_cur[s][0] = *(const device vec<T, 4>*)(xr[0] + s * 16);
+            a_cur[s][1] = *(const device vec<T, 4>*)(xr[1] + s * 16);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int k = 0, it = 0; k < K; k += 64, ++it) {
+        const bool more = k + 64 < K;
+        if (more) fetch(k + 64);
+        if (rows > 0) {
+            const int kn = more ? k + 64 : k;
+            _Pragma("clang loop unroll(full)")
+            for (int s = 0; s < 4; ++s) {
+                a_next[s][0] = *(const device vec<T, 4>*)(xr[0] + kn + s * 16);
+                a_next[s][1] = *(const device vec<T, 4>*)(xr[1] + kn + s * 16);
+            }
+            const threadgroup T* ws = tgw + (it & 1) * (64 * LD) + sc.y * LD + sc.x;
+            _Pragma("clang loop unroll(full)")
+            for (int s = 0; s < 4; ++s) {
+                frag_t a;
+                _Pragma("clang loop unroll(full)")
+                for (int c = 0; c < 4; ++c) {
+                    a[c] = a_cur[s][0][c];
+                    a[4 + c] = a_cur[s][1][c];
+                }
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 4; j += 2) {
+                    const threadgroup T* p0 = ws + (j * 16) * LD + s * 16;
+                    const threadgroup T* p1 = p0 + 16 * LD;
+                    frag_t b0, b1;
+                    _Pragma("clang loop unroll(full)")
+                    for (int h = 0; h < 2; ++h) {
+                        const vec<T, 4> u0 = *(const threadgroup vec<T, 4>*)(p0 + h * 8 * LD);
+                        const vec<T, 4> u1 = *(const threadgroup vec<T, 4>*)(p1 + h * 8 * LD);
+                        _Pragma("clang loop unroll(full)")
+                        for (int c = 0; c < 4; ++c) {
+                            b0[h * 4 + c] = u0[c];
+                            b1[h * 4 + c] = u1[c];
+                        }
+                    }
+                    mlx::steel::BaseNAXFrag::mma(acc.frag_at(0, j), acc.frag_at(0, j + 1), a,
+                                                 metal::bool_constant<false>{}, b0, b1, metal::bool_constant<true>{});
+                }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int s = 0; s < 4; ++s) {
+                a_cur[s][0] = a_next[s][0];
+                a_cur[s][1] = a_next[s][1];
+            }
+        }
+        if (more) put((it + 1) & 1);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (rows <= 0) return;
+    {
+        #pragma clang fp contract(off) reassociate(off)
+        // As the mix kernel: each stream's projection rounded to T, its gate times the normed stream with -0 as +0,
+        // summed from stream 0 in order, then times 1/n, every step in T.
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < 2; ++i) {
+            const int r = sm + int(sc.y) + i * 8;
+            if (r >= tile_rows) continue;
+            vec<T, 4> total = vec<T, 4>(T(0));
+            _Pragma("clang loop unroll(full)")
+            for (int h = 0; h < STREAMS; ++h) {
+                _Pragma("clang loop unroll(full)")
+                for (int c = 0; c < 4; ++c) {
+                    const T u = static_cast<T>(acc.frag_at(0, h)[i * 4 + c]);
+                    const T gate = Sigmoid()(u);
+                    const T product = gate * nv[i][h][c];
+                    const T partial = (as_type<ushort>(product) == 0x8000u) ? T(0) : product;
+                    total[c] = h == 0 ? partial : T(partial + total[c]);
+                }
+            }
+            vec<T, 4> res;
+            _Pragma("clang loop unroll(full)")
+            for (int c = 0; c < 4; ++c) res[c] = total[c] * inv_n;
+            *(device vec<T, 4>*)(out + ulong(row0 + r) * G + g0 + sc.x) = res;
+        }
+    }
+"""
+
+
+@functools.cache
+def _qwen4_hc_up_mix_kernel():
+    header = nax._mlx_kernel_header("steel/gemm/nax.h")
+    unary = header and nax._mlx_kernel_header("unary_ops.h")
+    return unary and mx.fast.metal_kernel(
+        name = "unsloth_qwen4_hc_up_mix", input_names = ["x", "w", "scales", "biases", "normed", "inv_n"],
+        output_names = ["out"], header = header + unary, source = _QWEN4_HC_UP_MIX_SOURCE)
+
+
+def _qwen4_hc_up_mix_ok(up, down, x, streams, group, dtype):
+    """The (K, bits, group size) the fused up projection and mix specializes on, or None for the two-op path."""
+    width, rows = streams * group, _qwen4_rows(x)
+    if not (streams == 4 and group % 16 == 0 and x.ndim == 3 and x.shape[1] == rows
+            and _qwen4_hc_quant_ok(up, dtype) and _qwen4_hc_quant_ok(down, dtype) and down.weight.ndim == 2):
+        return None
+    K, gs = down.weight.shape[0], up.group_size
+    if (up.weight.dtype != mx.uint32 or up.weight.shape != (width, K * up.bits // 32) or up.scales.shape != (width, K // gs)
+            or up.biases.shape != up.scales.shape or K % max(64, gs)):
+        return None
+    # MLX runs a projection this wide on its unsplit NAX matmul once rows pass its vector limit and its split-K grids
+    # (at most 128 64-row tiles); the fused kernel repeats that matmul, so the call must take MLX's own route.
+    if (rows < 64 or (width // 64) * -(-rows // 64) <= 128 or prefill_route(up, rows) != "stock"
+            or not nax.nax_available() or _qwen4_hc_up_mix_kernel() is None):
+        return None
+    return K, up.bits, gs
+
+
+def _qwen4_hc_up_mix(up, x, normed, streams, group):
+    rows, K = _qwen4_rows(x), x.shape[-1]
+    return _qwen4_hc_up_mix_kernel()(
+        inputs = [x.reshape(rows, K), up.weight, up.scales, up.biases, normed.reshape(rows, streams * group),
+                  _qwen4_scalar(1.0 / streams, x.dtype)],
+        template = [("T", x.dtype), ("G", group), ("STREAMS", streams), ("GS", up.group_size), ("BITS", up.bits),
+                    ("K", K)],
+        grid = ((group // 16) * 128, -(-rows // 64), 1), threadgroup = (128, 1, 1),
+        output_shapes = [(*x.shape[:-1], group)], output_dtypes = [x.dtype])[0]
+
+
+def _qwen4_hc_mix_up(up, x, normed, streams, group, mix_streams, fuse):
+    if fuse:
+        return _qwen4_hc_up_mix(up, x, normed, streams, group)
+    up_out = up(x)
+    # The mix kernel is indexed by the 16-bit gate and does not broadcast.
+    return (_qwen4_hc_mix(up_out, normed, streams, group)
+            if up_out.dtype == normed.dtype and up_out.shape == normed.shape else mix_streams(up_out, normed))
+
+
 _QWEN4_HC_QDOT_HEADER = r"""
 template <int BITS>
 inline constexpr int q4_qmv_pf() { return (BITS == 3 || BITS == 5) ? 8 : (BITS == 6 ? 4 : 32 / BITS); }
@@ -2439,6 +2654,7 @@ def _qwen4_hc_read(module, x, native, pending = None):
             x = _qwen4_hc_write(x, branch, gate)
             pending = None
     has_write = pending is not None
+    fuse_up = _qwen4_hc_up_mix_ok(up, down, x, streams, group, dtype)
     native_call = (lambda: native(module, x + (pending[0][..., None, :] * pending[1][..., None]).reshape(*x.shape))
                    if has_write else native(module, x))
 
@@ -2447,29 +2663,22 @@ def _qwen4_hc_read(module, x, native, pending = None):
             outs = _qwen4_hc_norm_inject(x, norm.weight, group, streams, norm.eps, inject, pending)
             y_res, normed, inj_weights = outs if has_write else (x, *outs)
             activate, mix_streams, _ = language._qwen4_hyper_pointwise(streams, group)
-            up_out = up(activate(down(normed)))
-            mixed = (_qwen4_hc_mix(up_out, normed, streams, group)
-                     if up_out.dtype == normed.dtype and up_out.shape == normed.shape
-                     else mix_streams(up_out, normed))
+            mixed = _qwen4_hc_mix_up(up, activate(down(normed)), normed, streams, group, mix_streams, fuse_up is not None)
             return mixed, y_res, inj_weights
 
-        key = ("hyper-connection norm inject", streams, group, dtype, inject.bits, inject.group_size, has_write)
+        key = ("hyper-connection norm inject", streams, group, dtype, inject.bits, inject.group_size, has_write, fuse_up)
         return _qwen4_verified(key, fused, native_call, "hyper-connection norm inject")
 
     def fused():
         normed = _qwen4_hc_norm(x, norm.weight, group, norm.eps)
         activate, mix_streams, injection_gate = language._qwen4_hyper_pointwise(streams, group)
-        up_out = up(activate(down(normed)))
-        # The table is indexed by the 16-bit gate and the kernel does not broadcast.
-        mixed = (_qwen4_hc_mix(up_out, normed, streams, group)
-                 if up_out.dtype == normed.dtype and up_out.shape == normed.shape
-                 else mix_streams(up_out, normed))
+        mixed = _qwen4_hc_mix_up(up, activate(down(normed)), normed, streams, group, mix_streams, fuse_up is not None)
         if not combine:
             return mixed
         injection = language._row_invariant_quantized_projection(inject, normed)
         return mixed, x, injection_gate(injection)
 
-    key = ("hyper-connection read", streams, group, dtype, norm.weight.dtype, combine)
+    key = ("hyper-connection read", streams, group, dtype, norm.weight.dtype, combine, fuse_up)
     return _qwen4_verified(key, fused, lambda: native(module, x), "hyper-connection read")
 
 
