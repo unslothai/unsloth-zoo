@@ -3501,6 +3501,7 @@ def _int8_launches(monkeypatch):
 
 
 def _int8_batch_run(monkeypatch, launches, model, tokenizer, length, max_tokens, int8, **defaults):
+    """Token ids of 32 rows generated together, and the int8 launches they took."""
     from unsloth_zoo.mlx.generate import GenerationDefaults, GenerationRequest, generate_batch
     monkeypatch.setenv("UNSLOTH_MLX_INT8_PREFILL", "1" if int8 else "0")
     launches.clear()
@@ -3542,7 +3543,7 @@ def _int8_batch_checks(monkeypatch, model, tokenizer, short, short_step = None, 
     tokens, launched = shorts(True)
     assert launched == 0 and tokens == shorts(False)[0]
     run = functools.partial(run, **defaults)
-    run(40, 2, True)
+    run(40, 2, True)   # warm-up: the first int8 call of each shape also checks the kernel
     assert run(40, 2, True)[1] == run(40, 6, True)[1] > 0
 
 
