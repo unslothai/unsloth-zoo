@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""CPU DPO / KTO / GRPO / RLOO implicit reference: TRL reloads the checkpoint's config, so RoPE scaling set at load
-time (rope_scaling or Unsloth's automatic scaling) must be carried over from the policy, else the reference scores
-with the checkpoint's rotary frequencies even with identical weights."""
+"""DPO/KTO/GRPO/RLOO implicit reference must keep the policy's load-time RoPE: TRL reloads the checkpoint config."""
 
 import types
 
@@ -27,7 +25,6 @@ _ROPES = {
     ),
     "llama_dynamic": ("llama", {"rope_type": "dynamic", "factor": 4.0}),
     "qwen3_linear": ("qwen3", {"rope_type": "linear", "factor": 4.0}),
-    # Transformers 5 keeps Gemma 3's frequencies per layer type (sliding_attention_inv_freq / full_attention_inv_freq).
     "gemma3_yarn": ("gemma3", {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 64}),
     "gemma3_vlm_yarn": ("gemma3_vlm", {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 64}),
 }
@@ -116,7 +113,6 @@ def _assert_same_rope(reference, policy):
 
 
 def create_model_from_path(case):
-    # TRL's reload of config._name_or_path: the checkpoint's own RoPE, different weights.
     return _model(1, case, scaled = False)
 
 
@@ -161,7 +157,6 @@ def test_cpu_reference_rope_untouched_when_it_matches_or_is_explicit():
     policy._unsloth_cpu_load_mode = "16bit"
     ref = cls(policy, args = args).ref_model
     assert ref.model.rotary_emb is not policy.model.rotary_emb
-    # A reference the caller passed is theirs, RoPE included.
     scaled = _model(0)
     scaled._unsloth_cpu_load_mode = "16bit"
     explicit = _model(2, scaled = False)

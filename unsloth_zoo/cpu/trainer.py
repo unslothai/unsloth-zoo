@@ -1590,17 +1590,14 @@ def _rope_cache_key(model):
 
 
 def _sync_reference_rope(model, ref):
-    """TRL reloads the checkpoint's config for an implicit reference, so RoPE scaling set at load time (rope_scaling,
-    or Unsloth's automatic scaling for a longer max_seq_length) is lost: the rotary frequencies are non-persistent
-    buffers that a state dict copy never moves. Give the reference the policy's rotary modules (they hold no weights)
-    and RoPE config fields. Does nothing when both already agree."""
+    """Share the policy's rotary modules and RoPE config with the reference: TRL's reload drops load-time scaling."""
     while hasattr(model, "_orig_mod"):
         model = model._orig_mod
     while hasattr(ref, "_orig_mod"):
         ref = ref._orig_mod
 
     def frequencies(module):
-        # inv_freq, or Gemma 3's per layer type sliding_attention_inv_freq / full_attention_inv_freq.
+        # Substring match: Gemma 3 names its buffers per layer type (sliding_attention_inv_freq).
         return {k: v for k, v in getattr(module, "_buffers", {}).items() if "inv_freq" in k and v is not None}
 
     pairs, differs = [], False
