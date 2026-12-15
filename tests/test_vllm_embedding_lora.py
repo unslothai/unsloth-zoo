@@ -96,3 +96,22 @@ def test_an_in_place_embedding_lora_update_is_seen():
     with torch.no_grad():
         model.base_model.model.model.embed_tokens.lora_embedding_B["default"].add_(1.0)
     assert vu._live_lora_versions(model) != before
+
+
+@pytest.mark.parametrize("disabled", [set(), {"embed_tokens", "lm_head"}], ids = ["served", "vllm_skips_embeddings"])
+def test_servable_check_refuses_embedding_lora_vllm_skips(monkeypatch, disabled):
+    """vLLM >= 0.35 leaves embed_tokens unwrapped unless enable_lora_embedding_modules is set, and only warns."""
+    model = _peft_model("default")
+    keys = [f"{EMBED}.lora_embedding_A", f"{EMBED}.lora_embedding_B", f"{Q}.lora_A.weight", f"{Q}.lora_B.weight"]
+    manager = types.SimpleNamespace(modules = {}, disabled_embedding_modules = disabled)
+    monkeypatch.setattr(vu, "_get_vllm_lora_manager", lambda m, runner = None: manager)
+    monkeypatch.setattr(vu, "_unmatched_lora_keys", lambda m, k: [])
+    monkeypatch.delenv("UNSLOTH_DISABLE_LORA_NAME_CHECK", raising = False)
+    if not disabled:
+        vu._check_lora_is_servable(model, keys, "the training model", None)
+        return
+    with pytest.raises(NotImplementedError, match = "enable_lora_embedding_modules"):
+        vu._check_lora_is_servable(model, keys, "the training model", None)
+    vu._check_lora_is_servable(model, keys[2:], "the training model", None)
+    monkeypatch.setenv("UNSLOTH_DISABLE_LORA_NAME_CHECK", "1")
+    vu._check_lora_is_servable(model, keys, "the training model", None)

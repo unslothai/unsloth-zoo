@@ -9648,6 +9648,7 @@ def _vllm_lora_target_names(vllm_model, manager = None, lora_config = None):
         embedding_modules = getattr(module, "embedding_modules", None)
         if isinstance(embedding_modules, dict):
             embedding_names.update(embedding_modules.keys())
+    embedding_names -= _vllm_disabled_embedding_modules(manager)
 
     # Prefer manager's dict (names activate_adapter looks up): unwrapped modules are absent.
     raw_names = list(getattr(manager, "modules", {}) or {})
@@ -9669,6 +9670,14 @@ def _vllm_lora_target_names(vllm_model, manager = None, lora_config = None):
             names.add(f"{parent}.{sub}" if parent else sub)
     if len(names) == 0: return None
     return names, embedding_names
+pass
+
+
+def _vllm_disabled_embedding_modules(manager):
+    """Embedding / lm_head names vLLM >= 0.35 leaves unwrapped unless enable_lora_embedding_modules is set."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    disabled = getattr(manager, "disabled_embedding_modules", None)
+    return set(disabled) if isinstance(disabled, (set, frozenset, list, tuple)) else set()
 pass
 
 
@@ -9990,6 +9999,17 @@ def _check_lora_is_servable(model, keys, source, peft_config):
             "Upgrade vLLM, load the model in 16-bit so the merged-weight rollout folds the adapter into the "
             "shared weights (UNSLOTH_VLLM_MERGED_ROLLOUT unset or 1; not with MoE expert LoRA), or use "
             "fast_inference=False.\nSet UNSLOTH_DISABLE_LORA_NAME_CHECK=1 to load anyway."
+        )
+    disabled = _vllm_disabled_embedding_modules(_get_vllm_lora_manager(model, None))
+    embedding_keys = [k for k in keys if _LORA_KEY_RE.split(k)[0].rsplit(".", 1)[-1] in disabled]
+    if embedding_keys:
+        raise NotImplementedError(
+            f"Unsloth: fast_inference=True cannot serve this LoRA on the embeddings ({len(embedding_keys)} adapter "
+            f"tensors in {source}, e.g. '{sorted(embedding_keys)[0]}'). This vLLM skips LoRA on embedding modules "
+            "unless the engine was started with enable_lora_embedding_modules=True, so rollouts would sample the "
+            "base embeddings while training updates the adapter.\n"
+            "Train the embeddings through modules_to_save (list embed_tokens in target_modules), drop them from "
+            "the adapter, or use fast_inference=False.\nSet UNSLOTH_DISABLE_LORA_NAME_CHECK=1 to load anyway."
         )
     unmatched = _unmatched_lora_keys(model, keys)
     if not unmatched: return
