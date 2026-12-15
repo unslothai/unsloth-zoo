@@ -5952,10 +5952,17 @@ def _projection(t, mode, group_size, bits, dtype, k):
 
 
 def _launch(name, affine, dtype, quant, out_rows, per, projections, experts, shape, grid, threadgroup, k, n, top_k, routes):
+    rows = routes // top_k
+    wide = (8 < rows <= 32 and routes > _MOE_UNSORTED_ROUTES
+            and quant == (64, 4 if name == "gate_up" else 5, 1))
     fixed_dimensions = (
         affine and dtype == mx.bfloat16 and quant[2] == 1
-        and 5 <= routes // top_k <= 8 and not _prefer_grouped_experts(routes // top_k, quant[1])
+        and (5 <= rows <= 8 or wide) and not _prefer_grouped_experts(rows, quant[1])
     )
+    if wide and fixed_dimensions:
+        # Reuse each activation load across twice the outputs. Both projections admit multiples of eight.
+        out_rows *= 2
+        grid = (grid[0] // 2, *grid[1:])
     call = _kernel(name, affine, fixed_dimensions)
     if call is None:
         return None

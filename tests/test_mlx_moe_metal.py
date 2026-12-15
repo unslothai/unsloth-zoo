@@ -1671,7 +1671,7 @@ def test_a_forwards_contract_checks_live_only_while_it_runs(monkeypatch):
     assert len(seen) == 3 and all(checks == {} and checks is not outer for checks in seen) and state.verify_checks is outer
 
 
-@pytest.mark.parametrize("bits", [2, 4])
+@pytest.mark.parametrize("bits", [2, 4, 5])
 def test_short_moe_fixed_dimensions_match_scalar_readers(monkeypatch, bits):
     block = _expert_block(vlm_qwen, (bits, "affine", 64), mx.bfloat16, (1536, 1024), 48)
     mlp = block.switch_mlp
@@ -1679,11 +1679,18 @@ def test_short_moe_fixed_dimensions_match_scalar_readers(monkeypatch, bits):
     for factory in ("_gate_up_plan", "_down_plan"):
         monkeypatch.setattr(fusion, factory, getattr(fusion, factory).__wrapped__)
     kernel, fixed = fusion._kernel, []
-    monkeypatch.setattr(fusion, "_kernel", lambda name, affine, dims = False: fixed.append(dims) or kernel(name, affine, dims))
+
+    def trace(name, affine, dims = False):
+        def run(**kwargs):
+            fixed.append((dims, dict(kwargs["template"])["out"]))
+            return kernel(name, affine, dims)(**kwargs)
+        return run
+
+    monkeypatch.setattr(fusion, "_kernel", trace)
     quant = (64, bits, "affine")
-    for rows in range(4, 10):
+    for rows, top_k in [*((n, 6) for n in range(4, 10)), (9, 8), (16, 4), (16, 8), (32, 8), (33, 8)]:
         x = mx.random.normal((rows, 1, 1536)).astype(mx.bfloat16)
-        inds = mx.random.randint(0, 48, (rows, 1, 6)).astype(mx.uint32)
+        inds = mx.random.randint(0, 48, (rows, 1, top_k)).astype(mx.uint32)
         scores, shared = (mx.random.uniform(shape = shape).astype(x.dtype) for shape in (inds.shape, (rows, 1, 1)))
         results = []
         for specialize in (False, True):
@@ -1694,11 +1701,14 @@ def test_short_moe_fixed_dimensions_match_scalar_readers(monkeypatch, bits):
             y = fusion._routed_gate_up(x, inds, gate, up, *quant)
             z = fusion._routed_down(y, inds, scores, shared, x, down, *quant)
             results.append((y, z))
-            assert fixed == [specialize and 5 <= rows <= 8] * 2
+            short, wide = specialize and 5 <= rows <= 8, specialize and 9 <= rows <= 32 and rows * top_k > 64
+            assert fixed == [(short or wide and bits == 4, 4 if wide and bits == 4 else 2),
+                             (short or wide and bits == 5, 8 if wide and bits == 5 else 4)]
         for old, new in zip(*results):
             _equal(old, new)
     monkeypatch.setattr(fusion, "_MOE_ROUTED_VERDICTS", {})   # below top-8 the first use also checks the fixed-dimension kernels
-    assert fixed.clear() or fusion._moe_routed_experts(block)._verified(mx.bfloat16, 6) and True in fixed
+    fixed.clear()
+    assert fusion._moe_routed_experts(block)._verified(mx.bfloat16, 6) and (True, 2) in fixed
 
 
 @pytest.mark.parametrize("native", [vlm_qwen, lm_qwen])
