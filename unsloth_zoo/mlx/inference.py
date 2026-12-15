@@ -2624,13 +2624,11 @@ def _qwen4_pending_inject(x):
 
 def _qwen4_submit(*arrays):
     queued = getattr(_VERIFY_STATE, "prefix_states", None)
-    # A layer's submit also takes what its cache holds that the layer may not read, queued by the verify in layer order.
     state = (queued.popleft(),) if queued else ()
     if (len(arrays) == 1 and getattr(offload.STAGED_FILLS, "plain_step", True)
             and getattr(offload.STAGED_FILLS, "submit_after", 0)):
         pending = _qwen4_pending_inject(arrays[0])
         if pending is not None:
-            # The next read folds the tail; submit every producer without materializing the add.
             return _submit(*pending, *state)
     return _submit(*arrays, *state)
 
@@ -9796,21 +9794,18 @@ _UNREAD_STATE = ("index_keys", "index_position_ids", "index_block_keys")
 
 
 def _queued_prefix_state(entry):
-    """Replaces the verify's up-front submission of `entry`'s committed state, whose encoding delays the first layer
-    while the GPU has nothing queued: the layer's own submit evaluates what it reads, plus what this queues."""
+    """Hands `entry`'s committed-state submit to its layer inside a lazy verify, where an up-front submit would delay the first layer while the GPU has nothing queued."""
     queued = getattr(_VERIFY_STATE, "prefix_states", None)
     if queued is None:
         from .speculative import _committed_eval_state
 
         return _committed_eval_state(entry)
-    # The layer evaluates everything it reads, its keys and values among them: a view of those held past its in-place
-    # update would make MLX copy the whole buffer. Only a sparse indexer's arrays may go unread.
+    # The layer reads its keys and values, so a view held past their in-place update makes MLX copy the whole buffer; only indexer arrays may go unread.
     queued.append(tuple(state for name in _UNREAD_STATE if isinstance(state := getattr(entry, name, None), mx.array)))
     return []
 
 
 def _verify_with_lazy_replay(model, inputs, cache, sampler, greedy_rows = ()):
-    """``greedy_rows``: per batch row, whether its draw from these logits is a plain argmax (`_TargetHeadFP32.verify_rows`)."""
     verify, queued = model.speculative_verify_logits, None
     if any("_unsloth_pending" in vars(entry) for entry in cache):
         body = getattr(model, "_speculative_verify", None)
@@ -15191,8 +15186,6 @@ class _TargetHeadFP32(nn.Module):
                 or self._layout != (p.group_size, p.bits, p.mode) or not p.__dict__.get("_unsloth_lane_qmm"))
 
     def verify_rows(self, x):
-        """A verify block's fp32 logits when every batch row draws greedily: each row's 8-bit scores at the 512 ids its
-        `_verify_head_scan` scores highest, -inf elsewhere; None for the full head."""
         p, greedy = self.base_head, getattr(_VERIFY_STATE, "greedy_rows", ())
         if (os.environ.get("UNSLOTH_MLX_VERIFY_HEAD_SHORTLIST", "1") == "0" or not getattr(_VERIFY_STATE, "lane", False)
                 or self._declined(p, x) or p.bits != 8 or x.ndim != 3 or len(greedy) != x.shape[0] or not all(greedy)
@@ -15257,8 +15250,7 @@ class _TargetHeadFP32(nn.Module):
 
 
 def _verify_head_scan(head, N, K):
-    """A 4-bit copy of an 8-bit head's first half of input columns (a quarter of its read) that picks greedy verify rows'
-    candidates; built once per weight array in row chunks, so the head is never held dequantized whole."""
+    """4-bit copy of an 8-bit head's first half of input columns, picking greedy verify candidates; built once per weight array in row chunks, so the head is never held dequantized whole."""
     source, held = tuple(head[name] for name in ("weight", "scales", "biases")), head.__dict__.get("_unsloth_verify_head_scan")
     if held is not None and all(a is b for a, b in zip(held[0], source)):
         return held[1]

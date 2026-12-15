@@ -1749,10 +1749,8 @@ def test_qwen4_prefix_keeps_other_states_and_leaves_replay_lazy(qwen4, monkeypat
     engine._exact, engine._invariant, engine._mrope, engine.lm, engine._cache, engine._rows = False, True, False, lm, cache, []
     with pytest.raises(RuntimeError, match = "prefix roots"):
         engine._verify(mx.array([[2, 3, 4]]))
-    # The lazy-replay verifier submits no committed state up front: each layer's submit takes what it may leave unread.
     seen, expected = [array for _, array in tree_flatten(submitted.call_args_list[0].args)], arrays if field else []
     assert len(seen) == len(expected) and all(a is b for a, b in zip(seen, expected))
-    # Nor afterwards: these caches hold no indexer arrays, so the pending replay and every other state stays lazy.
     assert field or not [array for call in submitted.call_args_list[1:] for _, array in tree_flatten(call.args)]
 
 
@@ -2525,7 +2523,6 @@ def test_a_qwen4_verify_block_taped_and_fused_commits_what_stock_commits(qwen4, 
                 else:
                     tx.abort()
             if keep == 2:
-                # The folding verify submits each cache's committed state with that cache's layer, not all up front.
                 taken, submit = [], inference._HELD_MX.async_eval
 
                 def counted(*arrays):
@@ -4188,7 +4185,7 @@ def test_only_the_last_prefill_chunk_overlaps_the_first_token_step(request, monk
         monkeypatch.setattr(dispatch, "generate_step", ar.generate_step)
         unchunked = run(False, step = None)
         monkeypatch.setattr(dispatch, "generate_step", generate._overlapped_prefill(ar.generate_step))
-        assert run(True, step = None)[::2] == unchunked[::2]  # an unchunked prompt gains no release
+        assert run(True, step = None)[::2] == unchunked[::2]
         assert generate._overlapped_prefill(functools.wraps(ar.generate_step)(lambda *args, **kwargs: None)) is None
 
 
@@ -4487,14 +4484,14 @@ def test_a_speculative_batch_row_that_reads_no_logprobs_verifies_as_a_greedy_row
     model, ids = qwen4
     replay, seen = inference._verify_with_lazy_replay, []
 
-    def spy(lm, inputs, cache, sampler, greedy_rows = ()):   # the target head's shortlist is gated on these flags
+    def spy(lm, inputs, cache, sampler, greedy_rows = ()):
         seen.append(tuple(greedy_rows))
         return replay(lm, inputs, cache, sampler, greedy_rows)
 
     monkeypatch.setattr(inference, "_verify_with_lazy_replay", spy)
     normalize, skipped = speculative._Row.normalize, []
 
-    def normalized(row, logits):   # the fixture's random weights make a near-tie that rounding flips a matter of luck
+    def normalized(row, logits):
         out = normalize(row, logits)
         skipped.append(out is logits)
         return out
@@ -4510,10 +4507,9 @@ def test_a_speculative_batch_row_that_reads_no_logprobs_verifies_as_a_greedy_row
             alone[prompt, logprobs] = next(event.result for _ in range(24) for event in stream.iter_step() if event.index == row and event.result is not None)
         assert seen and set(seen) == {(not logprobs,)}
         assert len(alone[prompt, logprobs].token_ids) == 12 and len(alone[prompt, logprobs].logprobs) == (12 if logprobs else 0)
-    # Off the shortlist (this head is 4-bit), opting out changes what is reported, not which tokens are drawn.
     assert alone[0, False].token_ids == alone[0, True].token_ids and skipped and not any(skipped)
     skipped.clear()
-    for order in ((0, 1), (1, 0)):   # prompt 0 opts out, prompt 1 keeps its logprobs; plain steps, then rounds
+    for order in ((0, 1), (1, 0)):
         seen.clear()
         with generate.BatchStream(model, processor, speculative = SpeculativeDraft(_script(("plain", 2), ("copy", 4)))) as stream:
             rows = {i: stream.add(generate.GenerationRequest(prompt_token_ids = ids[i], max_tokens = 12, logprobs = i == 1)) for i in order}
@@ -4524,7 +4520,6 @@ def test_a_speculative_batch_row_that_reads_no_logprobs_verifies_as_a_greedy_row
                     break
         flags = tuple(i == 0 for i in order)
         assert flags in seen and all(seen_flags == flags for seen_flags in seen if len(seen_flags) == 2)
-        # The batch-invariant forward decodes each row as it decodes alone.
         for i, row in rows.items():
             assert (results[row].token_ids, results[row].logprobs) == (alone[i, i == 1].token_ids, alone[i, i == 1].logprobs)
     assert skipped and not any(skipped)

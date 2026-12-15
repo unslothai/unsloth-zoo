@@ -2005,7 +2005,7 @@ def test_greedy_fast_verify_blocks_score_the_8_bit_target_head_at_each_rows_shor
     def lane_head(bits):
         head = nn.QuantizedLinear(512, 1536, bias = False, group_size = 64, bits = bits)
         head.eval().set_dtype(mx.bfloat16)
-        head._unsloth_lane_qmm, head._unsloth_lane_verify_scopes = True, 1   # as Fast Verify's lane scope leaves it
+        head._unsloth_lane_qmm, head._unsloth_lane_verify_scopes = True, 1
         head.__class__ = inference._lane_module_class(nn.QuantizedLinear)
         return head
 
@@ -2016,7 +2016,7 @@ def test_greedy_fast_verify_blocks_score_the_8_bit_target_head_at_each_rows_shor
     x = mx.random.normal((1, 6, 512), key = mx.random.key(3)).astype(mx.bfloat16)
     scan = mx.quantize(mx.dequantize(head.weight, head.scales, head.biases, 64, 8)[:, :256], 64, 4)
 
-    def expected(rows):   # each row's 512 best ids under the 4-bit half-width copy, scored by the 8-bit head in fp32
+    def expected(rows):
         ids = matmul.radix_shortlist(matmul.lane_qmm(rows[:, :256], *scan, 64, 4))
         values = matmul._lane_indexed(rows.astype(mx.float32), head.weight, head.scales, head.biases, ids, 64, 8)
         return mx.put_along_axis(mx.full((rows.shape[0], 1536), -mx.inf, mx.float32), ids.astype(mx.int32), values, axis = -1)
@@ -2024,10 +2024,9 @@ def test_greedy_fast_verify_blocks_score_the_8_bit_target_head_at_each_rows_shor
     state = types.SimpleNamespace(lane = True, serving = True)
     monkeypatch.setattr(inference, "_VERIFY_STATE", state)
 
-    def verify(inputs, cache, sampler):   # the engine's verify block, as `_verify_with_lazy_replay` runs it
+    def verify(inputs, cache, sampler):
         return None, {}, types.SimpleNamespace(), [verifier._linear(fp32, x[:, rows]) for rows in (slice(0, 3), slice(3, 6), slice(0, 6))]
 
-    # Plain steps and prefill (no engine verify) keep the head's own path: the stock head at low-row widths.
     assert verifier._linear(fp32, x[:, :3]).dtype == mx.bfloat16 and "_unsloth_verify_head_scan" not in vars(head)
     blocks = inference._verify_with_lazy_replay(types.SimpleNamespace(speculative_verify_logits = verify), mx.zeros((1, 3)), [], None, [True])[3]
     assert state.greedy_rows == ()
@@ -2037,7 +2036,7 @@ def test_greedy_fast_verify_blocks_score_the_8_bit_target_head_at_each_rows_shor
     assert _same_bits(list(held[1]), list(scan))
     state.greedy_rows = (True,)
     verifier._linear(fp32, x)
-    assert vars(head)["_unsloth_verify_head_scan"] is held   # built once per set of head arrays
+    assert vars(head)["_unsloth_verify_head_scan"] is held
     pair = mx.concatenate([x[:, 3:], x[:, :3]])
     state.greedy_rows = (True, True)
     assert _same_bits([fp32.verify_rows(pair).reshape(6, -1)], [expected(pair.reshape(6, -1))])
@@ -2047,13 +2046,13 @@ def test_greedy_fast_verify_blocks_score_the_8_bit_target_head_at_each_rows_shor
         assert fp32.verify_rows(rows) is None
     state.greedy_rows = (True,)
     assert fp32.verify_rows(mx.zeros((1, matmul.LANE_QMM_MAX_ROWS + 1, 512), mx.bfloat16)) is None
-    head.biases = head.biases + 1   # same codes, new affine terms: the scan follows
+    head.biases = head.biases + 1
     fp32.verify_rows(x)
     rebuilt = mx.quantize(mx.dequantize(head.weight, head.scales, head.biases, 64, 8)[:, :256], 64, 4)
     assert _same_bits(list(vars(head)["_unsloth_verify_head_scan"][1]), list(rebuilt))
     with inference.native_lane_projections():
         assert fp32.verify_rows(x) is None
-    state.lane = False   # an Exact verify block
+    state.lane = False
     assert fp32.verify_rows(x) is None
     state.lane = True
     assert inference._TargetHeadFP32(lane_head(4), ()).verify_rows(x) is None
@@ -3205,8 +3204,7 @@ def test_a_batch_row_releases_the_buffer_cache_after_its_first_token(monkeypatch
         return list(result.token_ids), marks[:first].count("clear"), marks[first:end].count("clear"), vars(generator)
 
     stock, deferred = run(False), run(True)
-    # The same tokens; the release after admission moves past the first token. A reply ending at that token releases
-    # as its row retires, which BatchStream.step runs before returning the event, so it keeps stock's place.
+    # A reply ending at its first token releases as its row retires, so that release does not move.
     moved = int(max_tokens > 1)
     assert deferred[0] == stock[0] and (deferred[1] + moved, deferred[2] - moved) == stock[1:3]
     assert not {"_advance_prompt_batch", "_unsloth_release_owed", "_unsloth_release_due"} & set(deferred[3])

@@ -1491,7 +1491,6 @@ class EngineRow:
     drafts: bool = True
     # The prefill's position ids on the model (text: 2D, image / video: 3D); a lone row's step puts them back.
     rope_positions: Any = None
-    # False: the row's tokens report no logprobs, even from an engine that keeps them.
     logprobs: bool = True
 
 
@@ -1548,7 +1547,6 @@ class _Row:
 
     @property
     def greedy(self) -> bool:
-        """Its draws read verify logits only through their argmax, and it drafts: a row kept off the draft takes the target's own tokens."""
         return self.speculates and not self.processors and self.sample.temperature == 0 and self.scores is None
 
     def logprobs(self, logits: mx.array, unseen: mx.array | None = None, ahead: int = 0) -> mx.array:
@@ -1580,7 +1578,7 @@ class _Row:
         return mx.concatenate(shown)
 
     def normalize(self, logits: mx.array) -> mx.array:
-        # A greedy draw is the argmax; an engine that keeps logprobs still normalizes, whose rounding can break a near-tie.
+        # Greedy draws skip normalizing, whose rounding can break a near-tie, unless the engine keeps logprobs.
         return logits if self.sample.temperature == 0 and not self.normalizes else logits - mx.logsumexp(logits, axis = -1, keepdims = True)
 
     def draw(self, logprobs: mx.array, position: int) -> tuple[mx.array, mx.array | None]:
@@ -2280,8 +2278,7 @@ class SpeculativeEngine:
         if row.finished:
             self._materialize_deferred()
         if self._invariant and not self._exact and not row.finished:
-            # The next verify submits each cache's state with its own layer, so its first layer is not held behind them;
-            # anything else that runs first submits them in `_materialize_deferred`.
+            # The next verify submits each cache's state with its own layer, so its first layer isn't held behind them; anything else submits them first in `_materialize_deferred`.
             self._owed_state = [_committed_eval_state(entry, deferred) for entry in self._cache]
             if self.draft_cache:
                 mx.async_eval([_committed_eval_state(entry, deferred) for entry in self.draft_cache])

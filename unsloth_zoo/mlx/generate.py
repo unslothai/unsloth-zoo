@@ -297,10 +297,7 @@ class GenerationRequest:
     ``drafts=False`` keeps a row of a speculative batch off the draft: its tokens are the
     target's own, as a reply decoded without speculation draws them. Other batches ignore it.
 
-    ``logprobs=False`` says the caller never reads this row's per-token logprobs: a speculative
-    ``BatchStream`` then reports none for it (an empty list), and under Fast Verify a greedy row's
-    verify blocks may score the 8-bit target head through its approximate shortlist. Other paths
-    ignore it.
+    ``logprobs=False``: the caller never reads this row's per-token logprobs; a speculative ``BatchStream`` then reports none, and under Fast Verify a greedy row's 8-bit target head may be shortlisted.
 
     ``prompt_progress(processed, total, cached)`` is called per prefill chunk, counting columns past
     the ``cached`` prefix; chunks run on join (speculative or image text rows) report from ``add``.
@@ -2514,13 +2511,10 @@ _CHUNK_SETTLE = "mx.eval([c.state for c in prompt_cache])"
 
 @functools.cache
 def _overlapped_prefill(generate_step):
-    """``generate_step`` whose last prefill chunk is submitted rather than awaited, so the first-token step is built
-    while that chunk runs, and whose buffer cache is released once that step is submitted; earlier chunks still wait
-    and release. None if the source differs. Exact: only when work is submitted changes."""
+    """``generate_step`` that submits, rather than awaits, its last prefill chunk and releases the buffer cache after the first-token step is submitted; None if the source differs. Only submission timing changes."""
     from .inference import _function_from_ast
 
     body = getattr(generate_step, "__wrapped__", None)
-    # Only mlx-vlm's own layout: its source under one on_generation_stream, which is rebuilt around the rewrite.
     if not isinstance(body, types.FunctionType) or body.__closure__:
         return None
     try:
@@ -2548,7 +2542,6 @@ def _overlapped_prefill(generate_step):
 
 
 def install_overlapped_prefill() -> None:
-    """Route mlx-vlm's ``stream_generate`` through ``_overlapped_prefill``; a ``generate_step`` someone else installed stays."""
     try:
         ar, dispatch = importlib.import_module("mlx_vlm.generate.ar"), importlib.import_module("mlx_vlm.generate.dispatch")
     except ImportError:
@@ -4135,8 +4128,6 @@ def _should_clear_mlx_cache() -> bool:
 
 @functools.cache
 def _owed_release_admission(advance):
-    """mlx-vlm's ``BatchGenerator._advance_prompt_batch`` with the buffer-cache release after a prompt's first token
-    left owed (``_unsloth_release_owed``), or None if the source differs."""
     from .inference import _function_from_ast
 
     if not isinstance(advance, types.FunctionType) or advance.__closure__:
@@ -4167,8 +4158,7 @@ class _VLMCacheMaterializer:
             generator._advance_prompt_batch = types.MethodType(advance, generator)
 
     def next(self):
-        # A prompt's first token is returned by the step after its admission, so its release waits one more step:
-        # by then that token is out and the release runs while the following decode step is in flight.
+        # A prompt's first token comes from the step after its admission, so its release waits one more step.
         generator = self.generator
         if generator.__dict__.pop("_unsloth_release_due", False):
             self.drain(clear_cache = True)
@@ -4179,7 +4169,6 @@ class _VLMCacheMaterializer:
         return result
 
     def release_owed(self):
-        """Run a release still owed, for a stream left with no row to step."""
         state = getattr(self.generator, "__dict__", {})
         if any([state.pop(name, False) for name in ("_unsloth_release_owed", "_unsloth_release_due")]):
             self.drain(clear_cache = True)
@@ -4233,7 +4222,6 @@ class _VLMCacheMaterializer:
             if self.interval:
                 self.generator._cache_eval_interval = self.restore
             if self.generator is not None:
-                # The bound admission refers back to its generator; the releases it owed ran in the drain above.
                 for name in ("_advance_prompt_batch", "_unsloth_release_owed", "_unsloth_release_due"):
                     self.generator.__dict__.pop(name, None)
             self.generator = None
@@ -4669,7 +4657,6 @@ class _VLMBatchSession:
         self.sampler.release(uid)
         if not self._pending:
             self._row_signature = None
-            # A stream held open while idle must not keep the buffers its last admission left to release.
             self._cache_materializer.release_owed()
 
     def _consume(self, event) -> Iterator[GenerationEvent]:
@@ -4721,7 +4708,6 @@ class _SpeculativeBatchSession:
         self._pending: dict[int, _PendingResult] = {}
         # Rows whose prefill drew tokens the next step reports.
         self._drawn: dict[int, tuple[list[int], list[float] | None, bool]] = {}
-        # A lone row waits for the next step, which may prime its first tree unless another row joins first.
         self._held = None
         self._next_row = 0
         self.usable = True
