@@ -225,10 +225,12 @@ def _step_zero_checks(kind, trainer):
 
     trainer.train()
     log = _first_log(trainer)
+    # TRL before 0.26 logs the loss rounded to 4 decimals.
     if kind == "DPO":
-        assert abs(log["loss"] - math.log(2)) < 1e-5, log
+        assert abs(log["loss"] - math.log(2)) < 1e-4, log
+        assert abs(log.get("rewards/margins", 0.0)) < 1e-6, log
     elif kind == "KTO":
-        assert abs(log["loss"] - 0.5) < 1e-5, log
+        assert abs(log["loss"] - 0.5) < 1e-4, log
         assert abs(log.get("kl", 0.0)) < 1e-5, log
     else:
         assert abs(log["kl"]) < 1e-6, log
