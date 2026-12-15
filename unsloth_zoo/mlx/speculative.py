@@ -2560,7 +2560,7 @@ class _PromptContexts:
                 begin, first, features = best
                 hidden = mx.concatenate([features[None, begin - first : resumed - first].astype(hidden.dtype), hidden], axis = 1)
         kept = min(window, int(hidden.shape[1]))
-        if kept * hidden.shape[-1] * hidden.dtype.size + self._TOKEN_ID_BYTES * len(prompt) <= self.max_bytes:
+        if kept * hidden.shape[-1] * hidden.itemsize + self._TOKEN_ID_BYTES * len(prompt) <= self.max_bytes:
             # A copy, evaluated now: a view or a pending graph would keep the whole prefill's features alive.
             tail = mx.contiguous(hidden[0, -kept:])
             mx.async_eval(tail)
