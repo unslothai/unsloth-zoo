@@ -58,9 +58,33 @@ def _cpu_8bit_adamw_works():
 
 
 @functools.cache
+def _cpu_torchao_8bit_adamw_works():
+    """transformers' adamw_torch_8bit is torchao's AdamW8bit, which steps CPU tensors with 8-bit states."""
+    try:
+        import importlib.metadata
+        from packaging.version import Version
+        if Version(importlib.metadata.version("torchao")) >= Version("0.11.0"):
+            from torchao.optim import AdamW8bit
+        else:
+            from torchao.prototype.low_bit_optim import AdamW8bit
+        weight = torch.nn.Parameter(torch.zeros(4096))
+        weight.grad = torch.ones(4096)
+        optimizer = AdamW8bit([weight], lr = 1e-3)
+        optimizer.step()
+        state = optimizer.state[weight].get("exp_avg", None)
+        return bool(state is not None and type(state).__name__ == "OptimState8bit" and torch.isfinite(weight).all()
+                    and weight.lt(0).all())
+    except Exception as exc:  # noqa: BLE001
+        print(f"Unsloth (CPU): UNSLOTH_CPU_8BIT_OPTIMIZER=1 with adamw_torch_8bit needs torchao >= 0.4 "
+              f"({type(exc).__name__}: {str(exc).strip().splitlines()[-1] if str(exc).strip() else ''}).")
+        return False
+
+
+@functools.cache
 def _note_cpu_8bit_adamw(optim):
+    backend = "torchao" if optim == "adamw_torch_8bit" else "bitsandbytes"
     print(f"Unsloth (CPU): keeping optim = {optim!r} (UNSLOTH_CPU_8BIT_OPTIMIZER=1): AdamW states take about "
-          "2 bytes per parameter instead of 8, but each bitsandbytes CPU step is several times slower.")
+          f"2 bytes per parameter instead of 8, but each {backend} CPU step is slower.")
 
 
 @functools.cache
@@ -103,7 +127,10 @@ def normalize_cpu_training_arguments(args):
         # bf16 autocast without AMX / AVX512-BF16 / Arm BF16 is emulated and several times slower.
         args.bf16 = False
     optim = str(_name(getattr(args, "optim", "")) or "").lower()
-    if optim in _CPU_8BIT_ADAMW and os.environ.get("UNSLOTH_CPU_8BIT_OPTIMIZER", "0") == "1" and _cpu_8bit_adamw_works():
+    cpu_8bit = os.environ.get("UNSLOTH_CPU_8BIT_OPTIMIZER", "0") == "1"
+    if cpu_8bit and optim in _CPU_8BIT_ADAMW and _cpu_8bit_adamw_works():
+        _note_cpu_8bit_adamw(optim)
+    elif cpu_8bit and optim == "adamw_torch_8bit" and _cpu_torchao_8bit_adamw_works():
         _note_cpu_8bit_adamw(optim)
     elif optim in _GPU_ONLY_OPTIMIZERS or any(tag in optim for tag in ("8bit", "paged", "bnb", "npu", "xla")):
         print(f"Unsloth (CPU): optim = {optim!r} needs a GPU, using {_cpu_adamw()!r}.")
