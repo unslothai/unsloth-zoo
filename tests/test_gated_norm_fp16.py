@@ -27,7 +27,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 T = 96
-# Norm input grad overflows float16 here; in_proj grads stay ~300x below that, as in real runs at 2**16.
+# Overflows the norm input grad in float16; in_proj grads stay ~300x below that.
 LARGE_SCALE = 2.0 ** 19
 
 

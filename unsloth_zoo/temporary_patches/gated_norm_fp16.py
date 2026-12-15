@@ -15,8 +15,6 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
-"""float16 gated RMSNorm backward: scale down an input grad that would overflow, then scale the in_proj grads back up."""
-
 __all__ = [
     "patch_gated_norm_fp16",
 ]
@@ -35,7 +33,7 @@ from .utils import logger
 _PACKAGES = ("qwen3_5", "qwen3_5_moe", "qwen4_exp", "qwen4_moe", "qwen4")
 _MARK = "_unsloth_gated_norm_fp16"
 _BOX = "_unsloth_gated_norm_box"
-# Rescale only if the fp32 input grad exceeds 2**15 (float16 max 65504); bring it to <= 2**13 for delta-rule headroom.
+# Trigger above 2**15 (float16 max 65504); rescale to 2**13 for delta-rule headroom.
 _TRIGGER = 32768.0
 _TARGET = 8192.0
 _UNSCALED_INPUTS = ("in_proj_qkv", "in_proj_a", "in_proj_b")
@@ -45,7 +43,6 @@ _RECOMPUTE_OK = {}
 
 
 def _enabled():
-    # Opt-in: about 2% slower per float16 step on a T4 than unpatched; off by default.
     return os.environ.get("UNSLOTH_GATED_NORM_FP16", "0") == "1"
 
 
@@ -91,7 +88,7 @@ def _norm_reference(norm, x_float32, gate, weight, input_dtype):
 
 
 def _gated_norm_backward(x, gate, weight, grad_out, eps: float, sigmoid_gate: bool, need_gate: bool, need_weight: bool):
-    """Closed-form RMSNormGated backward. Returns (dx, dgate, dweight, 2**k); dx is already divided by 2**k."""
+    """Closed-form RMSNormGated backward; dx is already divided by the returned 2**k."""
     x32 = x.to(torch.float32)
     rstd = torch.rsqrt(x32.pow(2).mean(-1, keepdim = True) + eps)
     normed = x32 * rstd
@@ -103,7 +100,7 @@ def _gated_norm_backward(x, gate, weight, grad_out, eps: float, sigmoid_gate: bo
     d_product = (dy * act).to(product.dtype)
     d_normed = (d_product * weight).to(torch.float32)
     dx = rstd * (d_normed - normed * (d_normed * normed).mean(-1, keepdim = True))
-    # Device-side exponent (no host sync); capped at 2**15 so the factor stays representable in float16.
+    # Device-side (no host sync); capped at 2**15 so the factor fits in float16.
     amax = dx.abs().amax()
     k = torch.ceil(torch.log2(amax / _TARGET)).clamp(0, 15)
     k = torch.where(torch.isfinite(amax) & (amax > _TRIGGER), k, torch.zeros_like(k))
@@ -175,7 +172,7 @@ def _recompute_matches(norm, x, gate, original_forward):
             with torch.no_grad():
                 ref = original_forward(norm, x, gate)
                 new = _norm_reference(norm, x.to(torch.float32), gate, norm.weight, x.dtype)
-            # Tolerance absorbs rounding from a compiled original forward, not a different activation or weight use.
+            # Tolerance absorbs compiled-forward rounding, not a different activation or weight.
             err = (ref.float() - new.float()).norm() / ref.float().norm().clamp(min = 1e-12)
             ok = bool(
                 _activation_name(norm) is not None
@@ -254,7 +251,7 @@ def _layer_eligible(layer, hidden_states):
     norm = getattr(layer, "norm", None)
     if norm is None or not getattr(type(norm).forward, _MARK, False):
         return False
-    # A trainable conv1d / A_log / dt_bias would get the scaled gradient: keep the original path then.
+    # Trainable conv1d/A_log/dt_bias would get the scaled grad; keep the original path.
     conv1d = getattr(layer, "conv1d", None)
     if conv1d is not None and any(p.requires_grad for p in conv1d.parameters()):
         return False
@@ -306,7 +303,7 @@ def _patch_module(modeling):
 
 def _modeling_names():
     names = [f"transformers.models.{package}.modeling_{package}" for package in _PACKAGES]
-    # Also patch unsloth's compiled copies of these files, which define their own classes.
+    # Unsloth's compiled copies define their own classes, so patch them too.
     names += sorted(
         name for name in list(sys.modules)
         if name.startswith("unsloth_compiled_module") and any(package in name for package in _PACKAGES)
