@@ -4114,6 +4114,19 @@ def test_qmv_rows_gives_each_row_its_one_row_stock_bits(bits, group_size, dtype)
 
 
 @metal_only
+def test_folded_lane_reduction_is_in_the_generated_kernel_and_probe_key(monkeypatch):
+    from unsloth_zoo.mlx import matmul
+    monkeypatch.setattr(mx.fast, "metal_kernel", lambda **kw: lambda **_: kw["source"])
+    args = 8, (64,), 1024, 64, 8, mx.bfloat16, mx.bfloat16, 16, "bias"
+    for fold in (False, True):
+        source = matmul._lane_tensor_launch.__wrapped__(*args, fold = fold)()
+        assert (matmul._LANE_PACKED_SHORT_REDUCE in source) == fold
+        assert f"partials[(NSG > 1 ? NSG - 1 : 1) * {8 if fold else 16} * 32];" in source
+    monkeypatch.setattr(matmul, "_LANE_PACKED_SHORT_REDUCE", "")
+    assert matmul._lane_qmm_probe_key() != matmul.LANE_QMM_PROBE_KEY
+
+
+@metal_only
 def test_lane_qmm_probe_key_tracks_generated_source(monkeypatch):
     from unsloth_zoo.mlx import matmul
     monkeypatch.setattr(matmul._lane_tensor_launch, "__wrapped__", matmul._lane_parts)

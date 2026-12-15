@@ -1839,7 +1839,7 @@ def _lane_tensor_kernel(geometry, Ns, K, group_size, bits, dtype, output_dtype, 
     elif variant is not None:
         head = head.replace("const int M = x_shape[XT];", f"constexpr int M = {variant};")
         name += f"_rows{variant}"
-        if reader == "packed":
+        if reader == "packed" or fold:
             loop = loop.replace("* 16 * 32];", "* 8 * 32];")
             reduce = _LANE_PACKED_SHORT_REDUCE
     sums = ("sums", "sums_hi", "sums_lo") if reader == "bias" else ("sums",)
@@ -2157,7 +2157,7 @@ def _lane_qmm_probe_key():
         _LANE_SIMD_ONE, _LANE_SIMD_PROLOGUE, _LANE_GENERIC_LOOP, _LANE_PAIRED_LOOP, _LANE_PAIRED_HALF_LOOP,
         _LANE_TABLE_LOOP, _LANE_GENERIC_TABLE_LOOP, _LANE_G32_CODE_PAIRS, _LANE_G32_PAIR,
         _LANE_GROUP_HEADER, _LANE_TWO_GROUP_HEADER, _LANE_SIMD_EPILOGUE, nax._QMM_HEADER,
-        _LANE_TENSOR_ONE, _LANE_PARTS, _LANE_TENSOR_HEAD, _LANE_TENSOR_REDUCE, _LANE_TENSOR_TAIL,
+        _LANE_TENSOR_ONE, _LANE_PARTS, _LANE_TENSOR_HEAD, _LANE_TENSOR_REDUCE, _LANE_PACKED_SHORT_REDUCE, _LANE_TENSOR_TAIL,
         *(loop for reader, loop in _LANE_TENSOR_LOOPS.items() if reader != "packed"),
         (LANE_QMM_MAX_ROWS, _LANE_BITS, _LANE_GROUP_SIZES, _LANE_SIMDGROUPS, _LANE_SIMD_ROWS, _LANE_TILED_DEPTH, _LANE_TENSOR_ROWS,
          _LANE_TENSOR_BITS, _LANE_TENSOR_COLUMNS, _LANE_TENSOR_WIDE,
