@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""DPO/KTO/GRPO/RLOO implicit reference must keep the policy's load-time RoPE: TRL reloads the checkpoint config."""
-
 import types
 
 import pytest
@@ -35,7 +33,6 @@ def _with_rope(cfg, rope):
     if isinstance(params, dict) and "full_attention" in params:
         cfg.rope_parameters = {**params, "full_attention": {**params["full_attention"], **rope}}
     elif params is not None:
-        # Transformers 5 keeps the base inside rope_parameters.
         cfg.rope_parameters = {**params, **rope}
     else:
         cfg.rope_scaling = dict(rope)
@@ -106,7 +103,6 @@ def _assert_same_rope(reference, policy):
     assert ours.keys() == theirs.keys() and ours
     assert all(torch.equal(ours[k], theirs[k]) for k in ours)
     assert _fields(reference) == _fields(policy)
-    # Longer than max_position_embeddings, so dynamic scaling engages too.
     ids = torch.randint(5, 64, (1, 96), generator = torch.Generator().manual_seed(0))
     with torch.no_grad():
         assert torch.equal(reference(input_ids = ids).logits, policy(input_ids = ids).logits)
@@ -143,7 +139,6 @@ def test_cpu_implicit_reference_keeps_load_time_rope(case, precompute):
     ref = cls(policy, args = types.SimpleNamespace(precompute_ref_log_probs = precompute)).ref_model.eval()
     assert ref is not policy
     if precompute:
-        # No weight copy here (TRL scores the dataset once); the RoPE still has to match.
         assert _fields(ref) == _fields(policy)
         assert all(torch.equal(a, b) for a, b in zip(_frequencies(ref).values(), _frequencies(policy).values()))
     else:
