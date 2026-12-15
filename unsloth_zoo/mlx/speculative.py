@@ -3200,6 +3200,7 @@ class HeadRow:
 
     def __init__(self, head: nn.Module):
         self.head = head
+        self.cache_only = False
         self.tokens: list[int] = []
         self.hidden: list[mx.array] = []
         self.drafted: mx.array | None = None
@@ -3275,6 +3276,7 @@ class HeadDrafter:
 
     # Greedy heads may take their tokens from the target table's shortlist (`_ShortlistHead`) instead of a full pass.
     shortlist_head = False
+    cache_only_priming = False
 
     def __init__(self, model: nn.Module, target: nn.Module, max_lag: int = 128, prompt_tail: int | None = None):
         self.model = model
@@ -3304,6 +3306,7 @@ class HeadDrafter:
             # A tail longer than max_lag primes in max_lag pieces, as MTPDrafter does; EAGLE-3's whole prompt stays one replay.
             piece = self.max_lag if self.prompt_tail > self.max_lag else max(count, 1)
             for begin in range(0, count, piece):
+                row.cache_only = self.cache_only_priming and begin + piece < count
                 self.push(row, tokens[begin : begin + piece], hidden[begin : begin + piece])
                 self.catch_up([], [row])
         return row, []
@@ -3324,7 +3327,11 @@ class HeadDrafter:
             row.head.accept_verified_tokens(hidden, mx.array([tokens[:-1]], mx.int32), len(tokens) - 1, tokens[-1:], None, greedy = True)
             # Left lazy, the head's state would keep every replayed hidden alive.
             head = row.head
-            mx.async_eval(head.draft_eval_state() if hasattr(head, "draft_eval_state") else [head._seed_token, head._seed_hidden, *(entry.state for entry in head._cache)])
+            if row.cache_only:
+                # The next prompt piece supplies its own target hidden states and overwrites the seed.
+                mx.async_eval([entry.state for entry in head._cache])
+            else:
+                mx.async_eval(head.draft_eval_state() if hasattr(head, "draft_eval_state") else [head._seed_token, head._seed_hidden, *(entry.state for entry in head._cache)])
             replayed += len(tokens)
             row.tokens, row.hidden = [], []
         return replayed
@@ -3386,6 +3393,7 @@ def _head_replay_matches(row, replay):
 
 class _Qwen4HeadDrafter(HeadDrafter):
     shortlist_head = True
+    cache_only_priming = True
 
     def prepare_replay(self, row, hidden, tokens, count):
         """Queue a private native replay; resolve with host acceptance, or None to discard it."""

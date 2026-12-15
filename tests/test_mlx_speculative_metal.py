@@ -4367,6 +4367,38 @@ def test_a_qwen4_head_primes_a_long_tail_in_max_lag_pieces_and_holds_only_verifi
     assert len(compared) > 4 and all(compared) and any(prefetched)
 
 
+def test_qwen4_submits_only_cache_until_the_last_prompt_piece(qwen4, monkeypatch):
+    from mlx_vlm.speculative.drafters import qwen4_exp_mtp
+    from unsloth_zoo.mlx.speculative import HeadDrafter, _head_drafter
+    model, ids = qwen4
+    head = qwen4_exp_mtp.Model(qwen4_exp_mtp.ModelConfig(text_config = model.language_model.args))
+    head.set_dtype(mx.bfloat16)
+    drafter = _head_drafter(head, model, max_lag = 4)
+    hidden = mx.random.normal((1, 12, head.args.hidden_size * head.args.hc_count)).astype(mx.bfloat16)
+    submitted, submit = [], mx.async_eval
+    def record(state):
+        if isinstance(state, list):
+            submitted.append(state)
+        submit(state)
+    monkeypatch.setattr(mx, "async_eval", record)
+    for count in (12, 10, 4):
+        submitted.clear()
+        row, _ = drafter.start(ids[0][:15], hidden[:, :count], ids[0][15])
+        assert all(len(state) == len(row.head._cache) for state in submitted[:-1])
+        assert [state[0][0].shape[2] for state in submitted[:-1]] == list(range(4, count, 4))
+        assert len(submitted[-1]) == 2 + len(row.head._cache)
+        assert submitted[-1][2][0].shape[2] == count
+        assert submitted[-1][0] is row.head._seed_token and submitted[-1][1] is row.head._seed_hidden
+        assert row.head._next_position == 15
+    submitted.clear()
+    row, _ = drafter.start([], None, 0)
+    drafter.push(row, ids[0][:4], hidden[0, :4])
+    assert submitted[0][0] is row.head._seed_token
+    submitted.clear()
+    HeadDrafter(head, model, max_lag = 4, prompt_tail = 12).start(ids[0][:12], hidden, ids[0][12])
+    assert len(submitted) == 3 and all(isinstance(state[0], mx.array) for state in submitted)
+
+
 def test_a_qwen4_head_drafts_from_the_target_tables_shortlist(qwen4, monkeypatch):
     from mlx.utils import tree_map
     from mlx_vlm.speculative.drafters.qwen4_exp_mtp.config import Qwen4ExpMTPConfig
