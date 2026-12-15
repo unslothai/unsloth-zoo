@@ -3715,9 +3715,18 @@ def _vlm_hidden_states(model, batch_dict, cache=None):
     if shared_kv is not None:
         backbone_kwargs["cache"] = shared_kv
     layout = _PADDING_FREE_LAYOUT.get()
+    # From mlx-vlm 0.8.5 Gemma 3's model call passes its text stack the mask as padding_mask, keeping left padding out
+    # of attention, and whether pixels came with the batch, without which it treats image-token ids as image blocks.
+    mirrors_model_call = (merged_embeds is not None and "token_type_ids" not in backbone_kwargs
+                          and _keeps_forwarded_mask(model))
+    backbone_params = inspect.signature(getattr(_get_text_backbone(model), "__call__", None) or (lambda: None)).parameters
+    if mirrors_model_call and layout is None and fwd_attn_mask is not None and "padding_mask" in backbone_params:
+        backbone_kwargs["padding_mask"] = fwd_attn_mask
     if layout is not None:
         inputs, merged_embeds, backbone_kwargs = _padding_free_vlm_inputs(
             inputs, merged_embeds, backbone_kwargs, layout)
+    if mirrors_model_call and "has_image_tokens" in backbone_params:
+        backbone_kwargs["has_image_tokens"] = pixel_values is not None
 
     return _forward_text_hidden_states(
         model,
@@ -17136,9 +17145,11 @@ def _mlx_constant_1d_value(value):
 def _mlx_sanitize_probe(model, weights):
     """Run model.sanitize on a shallow copy, since phi4mm caches split LoRA weights on the instance and gemma3_text pops
     lm_head for tied checkpoints; an uncopyable model is left unmeasured."""
+    from .loader import _qwen4_layout_for_norm_offsets
+
     probe = copy.copy(model)
     probe._unsloth_measuring_norm_offsets = True
-    return probe.sanitize(weights)
+    return probe.sanitize(_qwen4_layout_for_norm_offsets(probe, weights))
 
 
 def _mlx_sanitizer_norm_offsets(model):

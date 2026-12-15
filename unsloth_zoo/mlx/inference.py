@@ -9912,11 +9912,12 @@ _EXACT_VERIFY_CONTRACT = {
     "mlx_vlm.speculative.ops.linear": {
         "_target_verify_quantized_linear": "539dce1a6026f87e",
         "_target_verify_optimized_affine_linear": "44955d8d8dd32a15",
-        "_target_verify_quantized_linears": "447c68b85e4e7dda",
+        # 0.8.5 admits 2-, 3- and 6-bit affine heads.
+        "_target_verify_quantized_linears": ("447c68b85e4e7dda", "bd5aa703a6d29ac1"),
     },
     "mlx_vlm.models.quantized_verifier": {
-        "_can_optimized_affine_linear": "22c2675d5a30e1f4",
-        "supports_optimized_affine_head": "b0611c0de3000a20",
+        "_can_optimized_affine_linear": ("22c2675d5a30e1f4", "b0232df5922fc786"),
+        "supports_optimized_affine_head": ("b0611c0de3000a20", "669da600b846b95d"),
     },
 }
 # qwen4_exp runs its decode steps as well as its verify blocks on one batch-invariant forward, entered at
@@ -16847,13 +16848,15 @@ _QSA_DECODE_CONTRACT = {
         "_QSA_SPARSE_ATTENTION_SOURCE": None,
     },
 }
-_QSA_DECODE_SOURCE = "15388c560af7468e7c3c9641bdb454ec4991167b94496fec24a7d0685e3292aa"
+# 0.8.5 strides each SIMD group over the whole incomplete tail block.
+_QSA_DECODE_SOURCES = frozenset({"15388c560af7468e7c3c9641bdb454ec4991167b94496fec24a7d0685e3292aa",
+                                 "7360927f2990f9fd5606cc52dbd485a1dca108be1bcd24b08df6059b39c83e1f"})
 
 
 @functools.cache
 def _qsa_decode_kernel(source):
     if (mx.__version__ != "0.32.5" or not mx.metal.is_available()
-            or hashlib.sha256(source.encode()).hexdigest() != _QSA_DECODE_SOURCE):
+            or hashlib.sha256(source.encode()).hexdigest() not in _QSA_DECODE_SOURCES):
         return None
     # Keep native arithmetic and geometry; only K/V integer addresses change. Feature views read their strides too.
     for name, pointer in (("keys", "kptr"), ("values", "vptr")):

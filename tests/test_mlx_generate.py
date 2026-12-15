@@ -2113,6 +2113,10 @@ def test_a_gemma_batch_adds_no_bos_when_either_chat_template_writes_it():
     assert not vlm_batch_adds_special_tokens(model, processor)
     model.config.model_type = "llama"
     assert vlm_batch_adds_special_tokens(model, processor)
+    # The batch path follows mlx-vlm's single-prompt rule for every family it lists (laguna, nanbeige from 0.8.5).
+    rule = getattr(importlib.import_module("mlx_vlm.utils"), "should_add_special_tokens", None)
+    for model.config.model_type in ("laguna", "nanbeige") if rule else ():
+        assert vlm_batch_adds_special_tokens(model, processor) == rule(model.config.model_type, processor)
 
 
 def test_a_vision_stream_runs_the_prefill_with_the_fewest_tokens_left():

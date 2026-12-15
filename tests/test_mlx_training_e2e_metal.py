@@ -49,6 +49,54 @@ MODEL = "mlx-community/SmolLM-135M-Instruct-4bit"
 
 
 @metal_only
+def test_gemma3_image_features_leave_the_decoder_scale_at_their_own_value():
+    from mlx_vlm.models.gemma3 import gemma3, language
+    from unsloth_zoo.mlx.loader import _fix_gemma3_multimodal_image_feature_scale
+
+    if not hasattr(language, "embedding_scale"):
+        pytest.skip("mlx-vlm < 0.8.5 has no bfloat16-rounded decoder scale")
+    assert _fix_gemma3_multimodal_image_feature_scale()
+    width = 10   # sqrt(10) is not a bfloat16 value
+    embeds, _ = gemma3.Model.prepare_inputs_for_multimodal(
+        9, 0, 99, mx.ones((1, 2, width)), mx.ones((1, 3, width)), mx.array([[1, 99, 99]]), mx.ones((1, 3)))
+    assert mx.array_equal(embeds[0, 1:] * language.embedding_scale(width, mx.float32), mx.ones((2, width)))
+
+
+@metal_only
+def test_gemma3_left_padding_reaches_the_cce_stack_as_it_reaches_the_model_call():
+    from mlx_vlm.models.gemma3 import config, gemma3
+
+    text = dict(model_type="gemma3_text", hidden_size=64, num_hidden_layers=2, intermediate_size=128,
+                num_attention_heads=2, num_key_value_heads=1, head_dim=32, vocab_size=300, sliding_window=8,
+                rope_scaling=None, mm_tokens_per_image=4, sliding_window_pattern=2)
+    vision = dict(model_type="siglip_vision_model", hidden_size=32, num_hidden_layers=1, intermediate_size=64,
+                  num_attention_heads=2, patch_size=14, image_size=56)
+    cfg = config.ModelConfig.from_dict(dict(model_type="gemma3", text_config=text, vision_config=vision,
+                                            image_token_index=299, pad_token_id=0))
+    cfg.text_config, cfg.vision_config = config.TextConfig.from_dict(text), config.VisionConfig.from_dict(vision)
+    mx.random.seed(0)
+    model = gemma3.Model(cfg)
+    mx.eval(model.parameters())
+    ids, mask = mx.array([[0, 0, 0, 5, 6, 7, 8, 9], [1, 2, 3, 4, 5, 6, 7, 8]]), mx.array([[0] * 3 + [1] * 5, [1] * 8])
+
+    def both(batch):
+        logits = mlx_utils._vlm_forward_logits(model, batch)
+        return getattr(logits, "logits", logits), mlx_utils._vlm_hidden_states(model, batch)
+
+    padded = both(dict(input_ids=ids, attention_mask=mask))
+    alone = both(dict(input_ids=ids[:1, 3:], attention_mask=mask[:1, 3:]))
+    # Masked, the padded row matches the row alone up to float noise; attending to the pads moves it by ~5.
+    matches = [mx.abs(padded[path][0, 3:] - alone[path][0]).max().item() < 1e-3 for path in range(2)]
+    import mlx_vlm
+    from packaging.version import Version
+    assert matches == [Version(mlx_vlm.__version__) >= Version("0.8.5")] * 2   # before 0.8.5 neither path masks it
+    # Without pixels the model call keeps literal image-token ids causal; the first must not see the one after it.
+    first = [mlx_utils._vlm_hidden_states(model, dict(input_ids=mx.array([[5, 299, after, 7]]), attention_mask=mx.ones((1, 4))))[0, 1]
+             for after in (299, 6)]
+    assert mx.abs(first[0] - first[1]).max().item() < 1e-5
+
+
+@metal_only
 @pytest.mark.parametrize("family", ["qwen2_vl", "glm4v"])
 def test_cacheless_text_positions_match_language_wrapper(family):
     import importlib

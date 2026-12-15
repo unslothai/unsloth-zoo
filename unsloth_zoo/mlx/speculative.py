@@ -2096,8 +2096,12 @@ class SpeculativeEngine:
         """``ahead`` counts tokens already sampled for each row but not yet taken."""
         from .inference import forward_tokens
         self._materialize_deferred()
+        kwargs = self._kwargs()
+        if self._taps is not None and any(row.draft is not None for row in self._rows):
+            # The taps are the captures; mlx-vlm >= 0.8.5 leaves its batch-invariant one-row decode when asked for them.
+            kwargs.pop("capture_layer_ids", None)
         with self._tapped() as tapped, forward_tokens(inputs.shape[1]):
-            out = tapped(self.lm(inputs, cache = self._cache, **self._kwargs()))
+            out = tapped(self.lm(inputs, cache = self._cache, **kwargs))
         drawn = [row.draw(row.logprobs(out.logits[i : i + 1, -1], inputs[i], ahead), row.emitted + ahead) for i, row in enumerate(self._rows)]
         scores = mx.concatenate([mx.zeros(token.shape) if score is None else score for token, score in drawn]) if self.logprobs else None
         return mx.concatenate([token for token, _ in drawn]), scores, self._hidden(out)

@@ -1272,13 +1272,19 @@ def test_qsa_prefill_route_steps_aside(reason, monkeypatch):
 
 
 @pytest.mark.skipif(qwen4 is None, reason = "mlx-vlm without qwen4_exp")
-@pytest.mark.parametrize("dtype, stride, rows", [(mx.bfloat16, 1, 1), (mx.bfloat16, 2, 3), (mx.float16, -2, 4), (mx.bfloat16, -1, 8)])
-def test_qsa_decode_reads_strided_cache_rows_and_features_bitwise(dtype, stride, rows, monkeypatch):
+@pytest.mark.parametrize("dtype, stride, rows, block_size",
+                         [(mx.bfloat16, 1, 1, 4), (mx.bfloat16, 2, 3, 4), (mx.float16, -2, 4, 4), (mx.bfloat16, -1, 8, 4),
+                          (mx.bfloat16, 2, 2, 64)])   # a tail longer than the kernel's 32 SIMD groups
+def test_qsa_decode_reads_strided_cache_rows_and_features_bitwise(dtype, stride, rows, block_size, monkeypatch):
     from mlx_vlm.models.qwen4_exp import qsa_kernel
     queries = mx.random.normal((2, 4, rows, 64)).astype(dtype)
-    keys, values = [mx.random.normal((2, 2, 103, 64 * abs(stride))).astype(dtype)[:, :, ::stride, ::stride] for _ in range(2)]
+    n = 103 * (abs(stride) if block_size == 64 else 1)
+    keys, values = [mx.random.normal((2, 2, n, 64 * abs(stride))).astype(dtype)[:, :, ::stride, ::stride] for _ in range(2)]
     blocks, ends = mx.array([[[0, 2, 5]], [[1, 3, 7]]], mx.int32) + mx.arange(rows)[None, :, None], mx.array([[39], [45]], mx.int32) + mx.arange(rows)[None]
-    args, kwargs = (queries, keys, values, blocks, ends), dict(scale = 0.125, block_size = 4, allow_sparse_decode = True)
+    if block_size == 64:
+        blocks, ends = mx.zeros((2, rows, 1), mx.int32), mx.array([[97], [100]], mx.int32) + mx.arange(rows)[None]
+        assert keys.shape[2] - 1 >= int(ends.max()) and int(ends.min()) - 64 > 32
+    args, kwargs = (queries, keys, values, blocks, ends), dict(scale = 0.125, block_size = block_size, allow_sparse_decode = True)
     native, calls, kernel = qsa_kernel.qsa_sparse_attention, [], decode._qsa_decode_kernel(qsa_kernel._QSA_SPARSE_ATTENTION_SOURCE)
     monkeypatch.setattr(decode, "_qsa_decode_kernel", lambda source: lambda **kw: calls.append(kw) or kernel(**kw))
     monkeypatch.setattr(decode, "_QWEN4_PREFILL_VERDICTS", {})
