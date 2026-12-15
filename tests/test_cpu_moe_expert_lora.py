@@ -183,7 +183,6 @@ def test_finetune_last_n_layers_scopes_attention_and_expert_stacks():
     (r".*\.self_attn\.(q_proj|v_proj)", [1], []),
 ])
 def test_layer_filtered_string_targets_reach_the_expert_stacks(arch, targets, layers, stacks):
-    # FastModel resolves the stacks a string selects before its layer filter; the CPU route used to drop them.
     model = _peft(_model(arch), target_modules = targets, layers_to_transform = layers, layers_pattern = "layers")
     assert sorted(_expert_wrappers(model)) == stacks
     assert all(model.get_parameter(n.replace(".lora_A.", ".lora_B.")).requires_grad

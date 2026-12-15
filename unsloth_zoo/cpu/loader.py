@@ -1657,7 +1657,6 @@ class FastCPUModel:
         lora_dtype = _cpu_lora_dtype(kwargs.pop("lora_dtype", None))
         # PEFT 0.18 - 0.20 read the layer index as group(1), so a group in the pattern crashes them.
         layers_pattern = _non_capturing_layers_pattern(layers_pattern)
-        # Unsloth's own option (not a LoraConfig field): as on GPU, the last N layers unless layers_to_transform is set.
         finetune_last_n_layers = kwargs.pop("finetune_last_n_layers", None)
         if finetune_last_n_layers is not None and layers_to_transform is None:
             total_layers = _total_transformer_layers(model)
@@ -1795,7 +1794,7 @@ class FastCPUModel:
         if isinstance(layers_to_transform, int) and not isinstance(layers_to_transform, bool):
             layers_to_transform = [layers_to_transform]  # PEFT can read a scalar 0 as an absent filter.
         if isinstance(target_modules, str) and layers_to_transform is not None:
-            # A string that selects only expert stacks (resolved into target_parameters above) names no module.
+            # A string that selects only expert stacks (already in target_parameters) names no module.
             target_modules = _cpu_layer_targets(model, target_modules, layers_to_transform, layers_pattern,
                                                 allow_empty = bool(kwargs.get("target_parameters")))
             layers_to_transform = layers_pattern = None
@@ -1991,7 +1990,6 @@ def _non_capturing_layers_pattern(layers_pattern):
 
 
 def _total_transformer_layers(model):
-    """The decoder block count FastModel reads for finetune_last_n_layers (config, then its text_config)."""
     config = getattr(model, "config", None)
     for source in (config, getattr(config, "text_config", None)):
         for key in ("num_hidden_layers", "n_layer", "n_layers", "num_layers"):
@@ -2078,9 +2076,8 @@ def _moe_expert_target_parameters(model, requested, layers = None, pattern = Non
                 stacked.setdefault(param_name, []).append((module_name, param_name))
     if regex:
         if layers is None:
-            return None  # PEFT may still reach them (its own MoE conversion); _warn_frozen_expert_stacks checks after
-        # A layer filter turns the string into module names before PEFT sees it, so its conversion never runs:
-        # resolve the stacks the string selects here, as FastModel does ("all-linear" selects every stack).
+            return None
+        # A layer filter hides the string from PEFT's MoE conversion, so resolve its stacks here, as FastModel does.
         leaves = sorted(_MOE_MLP_LEAVES.intersection(stacked))
     if "gate_up_proj" in leaves and "gate_up_proj" not in stacked:
         leaves.remove("gate_up_proj")

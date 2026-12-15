@@ -84,7 +84,6 @@ def test_layers_outside_the_model_are_an_error():
 
 @pytest.mark.parametrize("n, layers", [(1, [2]), (2, [1, 2]), (0, [2]), (9, [0, 1, 2])])
 def test_finetune_last_n_layers_selects_the_last_layers_as_on_gpu(n, layers):
-    # FastModel turns finetune_last_n_layers into layers_to_transform (clamped to 1..depth); LoraConfig has no such field.
     from unsloth_zoo.cpu.loader import FastCPUModel
     peft_model = FastCPUModel.get_peft_model(_qwen3(), r = 4, target_modules = sorted(ATTENTION | MLP),
                                              finetune_last_n_layers = n, use_gradient_checkpointing = False)
