@@ -1591,13 +1591,17 @@ class FastCPUModel:
             embeddings = model.get_input_embeddings()
             if embeddings is not None:
                 # Size from the adapter, as on GPU, not the tokenizer: a base table smaller than its tokenizer is kept.
-                tables = tuple(name.rsplit(".", 1)[-1] + ".weight" for name, module in model.named_modules()
-                               if name and module in (embeddings, model.get_output_embeddings()))
+                output = model.get_output_embeddings()
+                paths = [name for name, module in model.named_modules() if name and module in (embeddings, output)]
+                tables = tuple(name.rsplit(".", 1)[-1] + ".weight" for name in paths)
+                saved = {}
                 rows = _adapter_vocab_rows(adapter_name, token = token, revision = adapter_revision,
-                                           table_suffixes = tables, **adapter_kwargs)
+                                           table_suffixes = tables, saved_tables = saved, **adapter_kwargs)
                 if rows is None:
                     rows = len(tokenizer)
-                if rows > embeddings.num_embeddings:
+                if rows > embeddings.num_embeddings or (
+                    resize_model_vocab is None and _saved_trimmed_vocab(model, paths, saved, rows, len(tokenizer))
+                ):
                     model.resize_token_embeddings(rows)
             _install_wrapped_linear_lora(model)
             model = PeftModel.from_pretrained(
@@ -2275,9 +2279,28 @@ _ADAPTER_VOCAB_SUFFIXES = (
 )
 
 
+def _saved_trimmed_vocab(model, paths, saved, rows, tokenizer_rows):
+    """The adapter saved every vocabulary table in full at `rows` < the base's (resize_model_vocab shrank padding
+    rows when training, e.g. to the tokenizer length): the base must be trimmed to match before PEFT loads it."""
+    embeddings = model.get_input_embeddings()
+    if not paths or not (0 < rows < embeddings.num_embeddings) or tokenizer_rows != rows:
+        return False
+    output = model.get_output_embeddings()
+    tied = output is not None and getattr(output, "weight", None) is embeddings.weight
+    for path in paths:
+        module = model.get_submodule(path)
+        size = next((n for name, n in saved.items() if name == path or name.endswith("." + path)), None)
+        if size is None and tied and module is output:
+            continue  # a tied head saved through the input table
+        if size != rows:
+            return False
+    return True
+
+
 def _adapter_vocab_rows(adapter_name, token = None, revision = None, subfolder = None, table_suffixes = (),
-                        **hub_kwargs):
-    """Vocab rows the adapter's embedding/lm_head tensors need, from the safetensors header; None if unreadable."""
+                        saved_tables = None, **hub_kwargs):
+    """Vocab rows the adapter's embedding/lm_head tensors need, from the safetensors header; None if unreadable.
+    `saved_tables` (a dict) receives {module path: rows} for each vocabulary table saved in full."""
     try:
         from safetensors import safe_open
         local = os.path.join(adapter_name, subfolder or "")
@@ -2300,6 +2323,8 @@ def _adapter_vocab_rows(adapter_name, token = None, revision = None, subfolder =
                 tables = _ADAPTER_VOCAB_SUFFIXES + tuple(table_suffixes)
                 if name.endswith(tables):
                     rows = max(rows, shape[0])
+                    if saved_tables is not None and ".lora_B." not in key:
+                        saved_tables[name.replace(".modules_to_save.", ".").rsplit(".", 1)[0]] = shape[0]
                 elif ".lora_embedding_A" in name:
                     # Only a vocabulary table's LoRA: GPT-2's wpe (positions) would read as the vocabulary size.
                     if (name.split(".lora_embedding_A", 1)[0] + ".weight").endswith(tables):
