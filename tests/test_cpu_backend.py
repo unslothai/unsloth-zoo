@@ -401,6 +401,47 @@ def test_cpu_training_keeps_bnb_8bit_adamw_when_asked(monkeypatch, optim):
     assert trainer.normalize_cpu_training_arguments(make(optim)).optim == trainer._cpu_adamw()
 
 
+def test_cpu_training_keeps_torchao_8bit_adamw_when_asked(monkeypatch):
+    from types import SimpleNamespace
+    from unsloth_zoo.cpu import trainer
+
+    def make(name):
+        return SimpleNamespace(use_cpu = True, fp16 = False, bf16 = False, optim = name)
+
+    monkeypatch.setattr(trainer, "_cpu_torchao_8bit_adamw_works", lambda: True, raising = False)
+    monkeypatch.setattr(trainer, "_cpu_8bit_adamw_works", lambda: False)
+    monkeypatch.delenv("UNSLOTH_CPU_8BIT_OPTIMIZER", raising = False)
+    assert trainer.normalize_cpu_training_arguments(make("adamw_torch_8bit")).optim == trainer._cpu_adamw()
+    monkeypatch.setenv("UNSLOTH_CPU_8BIT_OPTIMIZER", "1")
+    assert trainer.normalize_cpu_training_arguments(make("adamw_torch_8bit")).optim == "adamw_torch_8bit"
+    # The torchao probe does not unlock the bitsandbytes or paged names.
+    for name in ("adamw_8bit", "adamw_bnb_8bit", "paged_adamw_8bit"):
+        assert trainer.normalize_cpu_training_arguments(make(name)).optim == trainer._cpu_adamw()
+    monkeypatch.setattr(trainer, "_cpu_torchao_8bit_adamw_works", lambda: False)
+    assert trainer.normalize_cpu_training_arguments(make("adamw_torch_8bit")).optim == trainer._cpu_adamw()
+
+
+def test_cpu_torchao_8bit_adamw_probe(monkeypatch):
+    import sys
+    from unsloth_zoo.cpu import trainer
+    trainer._cpu_torchao_8bit_adamw_works.cache_clear()
+    try:
+        try:
+            import torchao.optim  # noqa: F401
+            expected = True
+        except Exception:
+            expected = False
+        if expected:
+            assert trainer._cpu_torchao_8bit_adamw_works() is True
+        trainer._cpu_torchao_8bit_adamw_works.cache_clear()
+        monkeypatch.setitem(sys.modules, "torchao", None)
+        monkeypatch.setitem(sys.modules, "torchao.optim", None)
+        monkeypatch.setitem(sys.modules, "torchao.prototype.low_bit_optim", None)
+        assert trainer._cpu_torchao_8bit_adamw_works() is False
+    finally:
+        trainer._cpu_torchao_8bit_adamw_works.cache_clear()
+
+
 def test_cpu_8bit_adamw_probe(monkeypatch):
     import sys
     from packaging.version import Version
