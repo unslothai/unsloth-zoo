@@ -1730,6 +1730,14 @@ def _patch_cpu_preference_trainers(trainer_cls):
 
                 @functools.wraps(precompute)
                 def precompute_ld(dataset, *args, **kwargs):
+                    # TRL 0.29 - 1.9 DPO scores a reloaded implicit reference here, inside its __init__.
+                    policy = vars(self).get("_unsloth_implicit_ref_policy")
+                    ref = getattr(self, "ref_model", None)
+                    if (
+                        policy is not None and ref is not None and self.model is policy
+                        and not self.is_deepspeed_enabled and not self.is_fsdp_enabled
+                    ):
+                        _sync_reference_rope(policy, ref)
                     fingerprint = getattr(dataset, "_fingerprint", None)
                     if isinstance(fingerprint, str):
                         extra = []
@@ -2225,14 +2233,17 @@ def _patch_cpu_preference_reference(cls):
             and isinstance(adapters, dict) and "default" in adapters and "ref" not in adapters
         ):
             self._unsloth_new_ref_adapter = model
-        try:
-            init(self, *args, **kwargs)
-        finally:
-            vars(self).pop("_unsloth_new_ref_adapter", None)
         # GRPO / RLOO take reward_funcs second and have no ref_model parameter.
         explicit = kwargs.get("ref_model")
         if len(args) > 1 and code.co_varnames[2:3] == ("ref_model",):
             explicit = args[1]
+        if explicit is None:
+            self._unsloth_implicit_ref_policy = model
+        try:
+            init(self, *args, **kwargs)
+        finally:
+            vars(self).pop("_unsloth_new_ref_adapter", None)
+            vars(self).pop("_unsloth_implicit_ref_policy", None)
         ref = getattr(self, "ref_model", None)
         if (
             explicit is not None
