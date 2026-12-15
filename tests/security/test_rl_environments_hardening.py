@@ -1022,7 +1022,6 @@ def test_an_unreaped_process_is_not_alive():
     assert not rl_env._openenv_pid_is_alive(zombie.pid)
 
 
-# --- a launch that gives up on its child stops it --------------------------------
 
 class _KillableChild:
     def __init__(self): self.killed = False
@@ -1032,7 +1031,6 @@ class _KillableChild:
 
 
 def test_unhealthy_child_is_stopped_before_retrying(monkeypatch, tmp_path):
-    """A failed health check retries on a new port; the old server must not keep listening."""
     children, bound = [], set()
     def popen(argv, **kwargs):
         bound.add(int(argv[argv.index("--port") + 1]))
@@ -1053,7 +1051,6 @@ def test_unhealthy_child_is_stopped_before_retrying(monkeypatch, tmp_path):
 
 
 def test_startup_timeout_stops_the_child(monkeypatch, tmp_path):
-    """Raising after 60 seconds must not leave the never-ready server running."""
     child = _KillableChild()
     _fake_launcher(monkeypatch, ports = [31603])
     monkeypatch.setattr(rl_env.subprocess, "Popen", lambda argv, **kwargs: child)
