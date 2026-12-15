@@ -1654,6 +1654,44 @@ def test_a_lone_text_row_gets_its_own_prefill_positions_back():
     assert lm._position_ids is image_positions and lm._rope_deltas.tolist() == [[-2]]
 
 
+def test_a_prompt_cache_hit_hands_the_drafter_its_windows_rows_from_an_earlier_prompt():
+    """A hit prefills only the uncached suffix; the window's rows before it come from an earlier prompt sharing the prefix."""
+    import mlx.core as mx
+    from unsloth_zoo.mlx.speculative import ContextDrafter, EngineRow, SpeculativeDraft
+
+    drafter = object.__new__(ContextDrafter)
+    drafter.context_rows = 4
+    draft = SpeculativeDraft(DraftController(max_depth = 2), drafter)
+    lm = SimpleNamespace(_rope_deltas = None, _position_ids = None)
+    # Each feature row holds its position (plus a per-prompt mark), naming where the rows handed over came from.
+    started = lambda prompt, start, mark = 0: draft._started(lm, EngineRow(None, 0, prompt), SimpleNamespace(
+        hidden_states = [mx.array([[[p + mark] for p in range(start, len(prompt))]], mx.float32)])).hidden[0, :, 0].tolist()
+    a = list(range(100, 110))
+    assert started(a, 0) == list(range(10))
+    assert started(a, 9) == [6, 7, 8, 9]                       # a resend cached to its last token
+    assert started(a + [110], 10) == [7, 8, 9, 10]
+    assert started(a, 9) == [6, 7, 8, 9]                       # after a longer prompt, the fullest tail serves it
+    b = a + [110, 111, 112]
+    assert started(b, 10) == [9, 10, 11, 12]                   # a follow-up turn
+    assert started(b + [113], 13) == [10, 11, 12, 13]          # a later turn, from the tail the follow-up kept
+    assert started(a[:8] + [999], 8) == [6, 7, 8]              # a prompt diverging inside the tail gets what it shares
+    assert started(a[:3] + [999] * 7, 9) == [9]
+    started(b, 0, mark = 0.5)
+    assert started(b + [113], 13) == [10.5, 11.5, 12.5, 13]    # a prompt prefilled again replaces its tail
+    draft.context_scope = "another image"
+    assert started(a, 9) == [9]
+    draft.context_scope, draft.context_bytes = None, 0         # a lowered cap drops what no longer fits
+    assert started(a, 9) == [9]
+    draft.context_bytes = 4 * 4 + 8 * 10                       # one tail of 4 float32 rows and its 10 token ids
+    started(list(range(200, 210)), 0)
+    started(list(range(300, 312)), 0)                          # 12 token ids: too big, so it evicts nothing
+    assert started(list(range(200, 210)), 9) == [6, 7, 8, 9]
+    started(list(range(400, 404)), 0)                          # fits beside nothing: the oldest tail makes room
+    assert started(list(range(400, 404)), 3) == [0, 1, 2, 3] and started(list(range(200, 210)), 9) == [9]
+    drafter.context_rows = 1                                   # a hit's own suffix serves a one-row window
+    assert draft.context_window == 0
+
+
 def test_a_cached_prefix_row_keeps_its_primed_positions(monkeypatch):
     """admit records a resumed row's explicit position ids, so a lone row never decodes on a departed row's layout."""
     import sys

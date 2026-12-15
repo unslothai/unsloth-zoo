@@ -2536,16 +2536,77 @@ def _shown_from(processor: Callable, start: int) -> Callable:
     return shown
 
 
+_PROMPT_CONTEXT_BYTES = 256 * 1024**2
+_UNSLID_CONTEXT_ROWS = 4096  # kept per prompt for a context drafter whose attention does not slide
+
+
+class _PromptContexts:
+    """Recent prompts' drafter features over the window: a prompt-cache hit prefills only the uncached suffix."""
+
+    _TOKEN_ID_BYTES = 8
+
+    def __init__(self, max_bytes: int):
+        self.max_bytes = max_bytes
+        self._entries = []  # (scope, prompt, first position, features), oldest first
+
+    def complete(self, scope, prompt: Sequence[int], hidden: mx.array, window: int) -> mx.array:
+        resumed, needed = len(prompt) - int(hidden.shape[1]), max(len(prompt) - window, 0)
+        if resumed < 0 or not window:
+            return hidden
+        if needed < resumed:
+            prefix, best = tuple(prompt[:resumed]), None
+            for key, tokens, first, features in reversed(self._entries):
+                begin = max(needed, first)
+                if key == scope and begin < resumed <= len(tokens) and tokens[:resumed] == prefix and (best is None or begin < best[0]):
+                    best = begin, first, features
+            if best is not None:
+                begin, first, features = best
+                hidden = mx.concatenate([features[None, begin - first : resumed - first].astype(hidden.dtype), hidden], axis = 1)
+        kept = min(window, int(hidden.shape[1]))
+        if kept * hidden.shape[-1] * hidden.dtype.size + self._TOKEN_ID_BYTES * len(prompt) <= self.max_bytes:
+            # A copy, evaluated now: a view or a pending graph would keep the whole prefill's features alive.
+            tail = mx.contiguous(hidden[0, -kept:])
+            mx.async_eval(tail)
+            prompt = tuple(prompt)
+            self._entries = [entry for entry in self._entries if entry[:2] != (scope, prompt)]
+            self._entries.append((scope, prompt, len(prompt) - kept, tail))
+            self.trim()
+        return hidden
+
+    def trim(self) -> None:
+        while self._entries and sum(entry[3].nbytes + self._TOKEN_ID_BYTES * len(entry[1]) for entry in self._entries) > self.max_bytes:
+            self._entries.pop(0)
+
+
 class SpeculativeDraft:
     """Call prepare before each generation and pass prompt, sampling and processors to generate_step
-    (mlx-vlm does not); admit prefills one row for a shared engine."""
+    (mlx-vlm does not); admit prefills one row for a shared engine. Prompt features are reused only between
+    prompts of one ``context_scope``, which a caller whose prompts can hold different media under the same
+    token ids sets per request; ``context_bytes`` caps what is kept."""
 
-    def __init__(self, controller: DraftController, drafter = None):
+    def __init__(self, controller: DraftController, drafter = None, context_bytes: int = _PROMPT_CONTEXT_BYTES):
         self.controller = controller
         self.drafter = drafter
         self._request = None
         self._admitted = None
         self.draft_n = self.draft_n_accepted = 0
+        self.context_scope = None
+        self._contexts = _PromptContexts(context_bytes)
+
+    @property
+    def context_bytes(self) -> int:
+        return self._contexts.max_bytes
+
+    @context_bytes.setter
+    def context_bytes(self, value: int) -> None:
+        self._contexts.max_bytes = value
+        self._contexts.trim()
+
+    @property
+    def context_window(self) -> int:
+        """How many of the prompt's last positions the drafter reads features of; 0 when a hit's own suffix serves it."""
+        window = (self.drafter.context_rows or _UNSLID_CONTEXT_ROWS) if isinstance(self.drafter, ContextDrafter) else self.prompt_tail
+        return window if window > 1 else 0
 
     @property
     def draft_kind(self) -> str:
@@ -2629,6 +2690,8 @@ class SpeculativeDraft:
         lm = getattr(model, "language_model", model)
         deltas = getattr(lm, "_rope_deltas", None)
         hidden = _features(self.drafter, last_outputs) if self.drafter is not None and last_outputs.hidden_states else None
+        if hidden is not None:
+            hidden = self._contexts.complete(self.context_scope, row.prompt, hidden, self.context_window)
         if hidden is not None and self.prompt_tail:
             hidden = hidden[:, -self.prompt_tail :]
         return replace(
@@ -3517,6 +3580,10 @@ class ContextDrafter:
         if hidden is None:
             return None, []
         row = ContextRow(self.model.make_cache())
+        if self.context_rows is not None and len(prompt) > hidden.shape[1] >= self.context_rows:
+            # A hit's window sits where a whole prompt's trim leaves it; a shorter context fills its caches from position 0.
+            for entry in row.cache:
+                entry.offset += len(prompt) - int(hidden.shape[1])
         row.tree_rows = tree_rows
         if (head_scan := getattr(self._draft, "head_scan", None)) is not None:
             row.scan = head_scan(prompt)
