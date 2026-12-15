@@ -1025,7 +1025,6 @@ def test_an_unreaped_process_is_not_alive():
 # --- a launch that gives up on its child stops it --------------------------------
 
 class _KillableChild:
-    """A live uvicorn that records being stopped."""
     def __init__(self): self.killed = False
     def poll(self): return 1 if self.killed else None
     def kill(self): self.killed = True

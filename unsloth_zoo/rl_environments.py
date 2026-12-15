@@ -1801,11 +1801,7 @@ pass
 
 
 def _discard_openenv_child(client_host, port, child):
-    """ Stop and reap a child this launch gave up on, and free its endpoint.
-
-    Retrying or raising otherwise leaves the uvicorn serving on a port nobody
-    tracks. Safe to repeat: an exited child is only polled.
-    """
+    """ Free the endpoint and stop a child this launch gave up on, else it keeps serving untracked. """
     _release_openenv_endpoint(client_host, port, child)
     try:
         if child.poll() is None:
