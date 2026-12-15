@@ -2058,9 +2058,17 @@ def test_greedy_fast_verify_blocks_score_the_8_bit_target_head_at_each_rows_shor
     state.greedy_rows = (True,)
     assert fp32.verify_rows(mx.zeros((1, matmul.LANE_QMM_MAX_ROWS + 1, 512), mx.bfloat16)) is None
     head.biases = head.biases + 1
+    assert "_unsloth_verify_head_scan" not in vars(head)
     fp32.verify_rows(x)
     rebuilt = mx.quantize(mx.dequantize(head.weight, head.scales, head.biases, 64, 8)[:, :256], 64, 4)
     assert _same_bits(list(vars(head)["_unsloth_verify_head_scan"][1]), list(rebuilt))
+    head.scales[1:] = head.scales[1:] * 0.5
+    scan = mx.quantize(mx.dequantize(head.weight, head.scales, head.biases, 64, 8)[:, :256], 64, 4)
+    assert _same_bits([fp32.verify_rows(x)[0]], [expected(x[0])])
+    original = head.scales, head.biases
+    aliases = tuple(a.view(mx.float16) for a in original)
+    for head.scales, head.biases in (aliases, original):
+        assert inference._verify_head_scan(head, 1536, 512)[1].dtype == head.scales.dtype
     with inference.native_lane_projections():
         assert fp32.verify_rows(x) is None
     state.lane = False

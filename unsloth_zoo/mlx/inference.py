@@ -15461,26 +15461,44 @@ class _TargetHeadFP32(nn.Module):
         return y.reshape(*x.shape[:-1], w.shape[0]), True
 
 
+def _verify_head_storage(source):
+    # Reading a contiguous buffer avoids submitting a BF16 view to the GPU mid-verify.
+    views = tuple(map(memoryview, source))
+    if not all(view.c_contiguous for view in views):
+        return _moe_view_storages(source)
+    return tuple((np.frombuffer(view, np.uint8).ctypes.data, view.shape, view.strides) for view in views)
+
+
 def _verify_head_scan(head, N, K):
     """4-bit copy of an 8-bit head's first half of input columns, picking greedy verify candidates; built once per weight array in row chunks, so the head is never held dequantized whole."""
-    source, held = tuple(head[name] for name in ("weight", "scales", "biases")), head.__dict__.get("_unsloth_verify_head_scan")
-    if held is not None and all(a is b for a, b in zip(held[0], source)):
+    columns = K // 2
+    if columns % head.group_size or not matmul.lane_qmm_supported(N, columns, head.group_size, 4, "affine"):
+        return None
+    source = head.weight, head.scales, head.biases
+    key = "_unsloth_verify_head_scan"
+    storage = tuple((a.dtype, view) for a, view in zip(source, _verify_head_storage(source)))
+    held = head.__dict__.get(key)
+    if held is not None and held[0] == storage:
         return held[1]
-    weight = source[0]
-    scan, columns = None, K // 2
-    if columns % head.group_size == 0 and matmul.lane_qmm_supported(N, columns, head.group_size, 4, "affine"):
-        parts = []
-        for start in range(0, N, 1 << 14):
-            rows = slice(start, start + (1 << 14))
-            codes = mx.dequantize(weight[rows], source[1][rows], source[2][rows], head.group_size, head.bits)
-            parts.append(mx.quantize(codes[:, :columns], head.group_size, 4))
-            mx.eval(parts[-1])
-        scan = tuple(mx.concatenate(part) for part in zip(*parts))
-        del parts
-        mx.eval(scan)
-        _FIRST_USE_WORK[0] += 1
-    head.__dict__["_unsloth_verify_head_scan"] = (source, scan)
-    return scan
+    parts = []
+    for start in range(0, N, 1 << 14):
+        rows = slice(start, start + (1 << 14))
+        codes = mx.dequantize(source[0][rows], source[1][rows], source[2][rows], head.group_size, head.bits)
+        parts.append(mx.quantize(codes[:, :columns], head.group_size, 4))
+        mx.eval(parts[-1])
+    packed = tuple(mx.concatenate(part) for part in zip(*parts))
+    del parts
+    mx.eval(packed)
+    _FIRST_USE_WORK[0] += 1
+
+    def discard(dead, owner = ref(head)):
+        module = owner()
+        if module is not None and (cache := module.__dict__.get(key)) and any(dead is link for link in cache[-1]):
+            module.__dict__.pop(key, None)
+
+    # Pin the storage against address reuse, but release the copy when a source array dies.
+    head.__dict__[key] = storage, packed, tuple(map(copy.copy, source)), tuple(ref(a, discard) for a in source)
+    return packed
 
 
 def _fp32_target_head(head, bindings):
