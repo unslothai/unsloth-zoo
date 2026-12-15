@@ -151,7 +151,11 @@ def read_staged():
     held, STAGED_FILLS.fills, STAGED_FILLS.held = getattr(STAGED_FILLS, "held", None), None, None
     start, spin = time.perf_counter(), None
     try:
-        spin = None if getattr(STAGED_FILLS, "plain_step", True) else _awake()
+        plain = getattr(STAGED_FILLS, "plain_step", True)
+        early = None
+        if held and not plain and len(fills) == 1:
+            early = getattr(fills[0], "early", None)
+        spin = None if plain or early is not None else _awake()
         for fill in fills:
             fill()
     except BaseException:
@@ -164,6 +168,8 @@ def read_staged():
             spin[3] = time.perf_counter() - start
     # Start PLE while the host encodes the held layers that consume it.
     if held:
+        if early is not None:
+            mx.async_eval(early)
         ready = []
         for fill in fills:
             output = getattr(fill, "ready", None)
@@ -613,7 +619,10 @@ class DiskEmbedding(nn.Module):
             slot[3] = False
 
         fill.abandon = lambda: slot.__setitem__(3, False)
-        return self._shaped(values, x), fill
+        lookup = self._shaped(values, x)
+        if self.quantization is not None:
+            fill.lookup = lookup
+        return lookup, fill
 
     def _read(self, shard, local, views, decode = False):
         """Read row ``local[i]`` of table ``shard[i]`` into ``views[f][i]``; with a row cache, misses are advised or pooled, else rows read before run on this thread."""

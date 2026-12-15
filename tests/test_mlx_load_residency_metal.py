@@ -576,6 +576,7 @@ def test_staged_rows_match_stock_once_filled(tmp_path, kind, monkeypatch):
         for ids in steps:
             outs.append(table(ids + 0))
             assert len(fills) == 1
+            assert getattr(fills[0], "lookup", None) is (None if kind == "dense" else outs[-1])
             fills.pop()()  # the next lookup reuses these rows: the first result must not read the second's
             # Another thread stages its own rows, never reading this thread's graph or buffers.
             other = []

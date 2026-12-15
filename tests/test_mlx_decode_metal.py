@@ -47,6 +47,12 @@ def test_staged_prefix_fills_before_releasing_every_root(monkeypatch, after, pen
     for i in range(3):
         decode._submit(i, i + 10)
         assert events == (["fill", *((j, j + 10) for j in range(i + 1))] if pending and after and i + 1 >= after else [] if pending else [(j, j + 10) for j in range(i + 1)])
+    events, fill = [], lambda: events.append("fill")
+    fill.early, fill.ready = "lookup", "ple"
+    monkeypatch.setattr(decode.offload, "_awake", lambda: events.append("spin"))
+    monkeypatch.setattr(decode.offload, "STAGED_FILLS", SimpleNamespace(fills = [fill], held = [(1, 2)], plain_step = not pending))
+    decode.offload.read_staged()
+    assert events == ["fill", *([("lookup",)] if pending else []), ("ple",), (1, 2)]
 
 
 def _model(kernel = 4):
