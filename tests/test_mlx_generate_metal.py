@@ -4776,8 +4776,8 @@ def test_cache_only_prompt_step_prunes_the_int8_tail_and_keeps_rollback(monkeypa
         return checked(result, **kwargs)
 
     monkeypatch.setattr(inference, "_checked_int8_result", check)
-    forward = generate._checked_int8_prefill
-    monkeypatch.setattr(generate, "_checked_int8_prefill", lambda *a, **kw: events.append("forward") or forward(*a, **kw))
+    forward = generate._int8_prefill
+    monkeypatch.setattr(generate, "_int8_prefill", lambda *a: events.append("forward") or forward(*a))
     split = lambda: [i for i, e in enumerate(events) if not isinstance(e, str)]
     # int8 launches of each checked forward after its final layer attended
     tail = lambda: [events[i + 1:j].count("a8") for i, j in zip(
@@ -4808,6 +4808,41 @@ def test_cache_only_prompt_step_prunes_the_int8_tail_and_keeps_rollback(monkeypa
             events.clear()
             assert all(mx.array_equal(a, b).item() for a, b in zip(_prefill_rows(lm, 1), native)), fail[0]
             assert events.count("a8") == last and len(split()) == 4   # the int8 pass, then the native retry
+
+
+@nax_only
+def test_prompt_steps_read_int8_checks_a_chunk_late_and_redo_both_chunks_on_a_failure(monkeypatch):
+    from mlx.utils import tree_flatten; from mlx_vlm.generate.ar import PromptProcessingBatch
+    lm, events, fail, ids = _tiny_qwen4(), [], [0], [(7 * i) % 500 + 3 for i in range(193)]
+    passes, forward = inference._int8_checks_pass, generate._int8_prefill
+    monkeypatch.setattr(inference, "_int8_checks_pass", lambda checks: events.append("read") or (events.count("read") != fail[0] and passes(checks)))
+    monkeypatch.setattr(generate, "_int8_prefill", lambda *a: events.append("forward") or forward(*a))
+    def prefill():
+        events.clear()
+        batch = generate._row_prefill_batch_class(PromptProcessingBatch)(lm, uids = [0], input_ids = [ids], max_tokens = [1], prompt_kwargs = {},
+                                                                         inputs_embeds = lm.model.embed_tokens(mx.array(ids)[None]), warm_cache = lm.make_cache())
+        for batch.prefill_step_size in (64, 32, 64, 32):   # the generator sets each chunk's size
+            batch.prompt_step()
+        return [v for c in batch.prompt_cache for _, v in tree_flatten(c.state)] if not batch.needs_processing() else None
+    same = lambda a, b: len(a) == len(b) and all(mx.array_equal(x, y).item() for x, y in zip(a, b))
+    monkeypatch.setattr(inference, "_QSA_VERDICTS", {}); monkeypatch.setattr(inference, "_QSA_FUSED_VERDICTS", {})
+    with generate.generation_mode(lm, int8_prefill = True, call = ("batch",)):
+        prefill()   # first use verifies every int8 route
+        multi = dict(inference._QSA_VERDICTS); single = {(*key[:3], True): True for key in multi}   # as the prompt's decode records
+        def gate(kept, fused, expected):   # a chunk is read late only once every QSA verdict a later chunk could record is in
+            inference._QSA_VERDICTS.clear(); inference._QSA_VERDICTS.update(kept); fused or inference._QSA_FUSED_VERDICTS.clear()
+            assert prefill() and events == expected
+        for kept, fused in ((single, True), ({**multi, **single}, False)):   # the first chunk, read at once, records the missing one
+            gate(kept, fused, ["forward", "read", "forward", "forward", "read", "forward", "read", "read"])
+        gate(multi, True, ["forward", "read"] * 4); inference._QSA_VERDICTS.update(single)   # these chunks never record the single-row one
+        with monkeypatch.context() as now:   # each chunk's checks read before the next is built, as without the hold
+            now.setattr(generate, "_unread_int8_prefill", lambda model, cache_only, _, *a, **kw: generate._checked_int8_prefill(model, cache_only, *a, **kw))
+            read_now = {fail[0]: prefill() for fail[0] in range(5)}
+        fail[0] = 0
+        late = (prefill(), list(events))
+        assert late[1] == ["forward"] * 2 + ["read", "forward"] * 2 + ["read"] * 2 and same(late[0], read_now[0]) and not same(read_now[0], read_now[2])
+        for fail[0] in range(1, 5):   # a failed check in each chunk (the last read as the prompt ends) gives the same cache
+            assert same(prefill(), read_now[fail[0]]), fail[0]
 
 
 def _packed_pair(n = 64, dtype = mx.bfloat16, bias = False, k = 512, bits = 4, group_size = 64):

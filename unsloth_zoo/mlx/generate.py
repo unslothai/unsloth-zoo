@@ -3009,6 +3009,22 @@ def _checked_int8_cache_state(cache):
 def _checked_int8_prefill(model, cache_only, /, *args, cache, **kwargs):
     """`cache_only`: the caller keeps nothing of this forward but its cache, so work past the last cache update need not
     pass the checks. Positional so that no model kwarg can collide with it."""
+    return _int8_prefill(model, cache_only, None, args, cache, kwargs)
+
+
+def _unread_int8_prefill(model, cache_only, unread, /, *args, cache, **kwargs):
+    """`_checked_int8_prefill` leaving its checks queued and unread, with its rollback, in ``unread``."""
+    return _int8_prefill(model, cache_only, unread, args, cache, kwargs)
+
+
+def _roll_back_int8(cache, original, state) -> None:
+    cache[:] = original
+    for target, fields in state:
+        target.__dict__.update(fields)
+
+
+def _int8_prefill(model, cache_only, unread, args, cache, kwargs):
+    import mlx.core as mx
     from .inference import _INT8_PREFILL_CHECKS, _int8_checks_pass, cache_only_tail, cache_only_tail_entry
     from .nax import _W8A8_ACT_CACHE
 
@@ -3025,16 +3041,18 @@ def _checked_int8_prefill(model, cache_only, /, *args, cache, **kwargs):
     try:
         with cache_only_tail(entry):
             output = model(*args, cache=cache, **kwargs)
-        accepted = not checks or _int8_checks_pass(checks)
+        if unread is not None and checks:
+            mx.async_eval(checks)
+            unread.append((checks, original, state))
+            accepted = True
+        accepted = accepted or not checks or _int8_checks_pass(checks)
         if accepted:
             return output
     finally:
         _W8A8_ACT_CACHE.reset(cache_token)
         _INT8_PREFILL_CHECKS.reset(token)
         if not accepted:
-            cache[:] = original
-            for target, fields in state:
-                target.__dict__.update(fields)
+            _roll_back_int8(cache, original, state)
 
     del output, checks
     token = _INT8_PREFILL_CHECKS.set(False)
@@ -3092,6 +3110,19 @@ def _host_ids_forward(model, rows, start, inputs, /, *args, **kwargs):
     return model(inputs, *args, **kwargs)
 
 
+def _discard_int8_hold(batch, held = None) -> None:
+    held = held or (vars(batch).pop("_unsloth_int8_held", None) if batch is not None else None)
+    if held is not None:
+        _roll_back_int8(batch.prompt_cache, *held[1:3])
+        vars(batch).update(held[3])
+        batch._unsloth_discards = getattr(batch, "_unsloth_discards", 0) + 1
+
+
+# What mlx-vlm's pinned prompt step and the row batch change per chunk, with the chunk size the generator gave it.
+_PROMPT_STEP_FIELDS = frozenset({"_processed_prompt_columns", "_inputs_embeds", "_input_ids", "_prompt_kwargs",
+                                 "_unsloth_host_ids", "_unsloth_prefilled", "_unsloth_done", "prefill_step_size"})
+
+
 def _row_prefill_batch_class(base):
     """Subclass of base that prefills a row carrying _ROW_PREFILL_KEY into its own cache; mlx-vlm
     builds every cold prompt batch through its PromptProcessingBatch override seam, so this class
@@ -3122,6 +3153,7 @@ def _row_prefill_batch_class(base):
         def prompt_step(self):
             from .inference import _INT8_PREFILL_CHECKS
 
+            held = vars(self).pop("_unsloth_int8_held", None)
             row = self._unsloth_row
             given = step = getattr(self, "prefill_step_size", None)
             if row is not None and step:
@@ -3138,21 +3170,45 @@ def _row_prefill_batch_class(base):
             if host is None or host[0] is not ids:
                 host = (ids, ids.tolist(), 0) if _host_ids_step(self, base) else None
             guarded = _INT8_PREFILL_CHECKS.get() is True
+            cache_only = guarded and _cache_only_step(self, base)
+            # Prefix-cache bookkeeping and a row's quantized cache are not rolled back; a chunk read late must not be
+            # the first to check the long-prompt kernels (QSA block selection), whose verdicts no rollback undoes.
+            unread = [] if (cache_only and getattr(self, "_apc_coordinator", None) is None
+                            and getattr(self, "_apc_manager", None) is None
+                            and (row is None or row.quantize is None)
+                            and _qsa_prefill_verified()) else None
+            before = None if unread is None else {
+                name: dict(value) if name == "_prompt_kwargs" else value
+                for name, value in vars(self).items() if name in _PROMPT_STEP_FIELDS}
             if guarded or host is not None:
                 model = self.model
                 if guarded:
-                    self.model = functools.partial(_checked_int8_prefill, model, _cache_only_step(self, base))
+                    self.model = (functools.partial(_checked_int8_prefill, model, cache_only) if unread is None
+                                  else functools.partial(_unread_int8_prefill, model, cache_only, unread))
                 if host is not None:
                     self.model = functools.partial(_host_ids_forward, self.model, *host[1:])
             self.prefill_step_size = step
             try:
                 processed = super().prompt_step()
+            except BaseException:
+                _discard_int8_hold(self, held or (unread and (*unread[0], before)))
+                raise
             finally:
                 self.prefill_step_size = given
                 if guarded or host is not None:
                     self.model = model
+            if held is not None and not self._unsloth_checked(held):
+                # Both chunks are discarded: the last one runs again as without int8, then this one as before.
+                self._unsloth_native()
+                self.prefill_step_size = given
+                return self.prompt_step()
             self._unsloth_host_ids = host and (self._input_ids, host[1], host[2] + processed)
             self._unsloth_prefilled += processed
+            if unread:   # a checkpoint or the turn to decode reads the cache
+                if (row is None or self._unsloth_done + processed not in row.lengths) and self.needs_processing():
+                    self._unsloth_int8_held = (*unread[0], before)
+                elif not self._unsloth_checked((*unread[0], before)):
+                    return self._unsloth_native()
             if processed and row is not None:
                 if row.quantize is not None:
                     row.quantize(self.prompt_cache)
@@ -3161,7 +3217,30 @@ def _row_prefill_batch_class(base):
                     row.checkpoint(self._unsloth_done, self.prompt_cache)
             return processed
 
+        def _unsloth_checked(self, held) -> bool:
+            """Whether ``held``'s checks pass; if not, or unreadable, the cache and fields are as before its chunk."""
+            from .inference import _int8_checks_pass
+
+            passed = False
+            try:
+                passed = _int8_checks_pass(held[0])
+            finally:
+                if not passed:
+                    _discard_int8_hold(self, held)
+            return passed
+
+        def _unsloth_native(self):
+            from .inference import _INT8_PREFILL_CHECKS
+
+            token = _INT8_PREFILL_CHECKS.set(False)
+            try:
+                return self.prompt_step()
+            finally:
+                _INT8_PREFILL_CHECKS.reset(token)
+
         def generate(self, *args, **kwargs):
+            if (held := vars(self).pop("_unsloth_int8_held", None)) is not None and not self._unsloth_checked(held):
+                self._unsloth_native()
             batch = super().generate(*args, **kwargs)
             row = self._unsloth_row
             if row is not None:
@@ -3360,6 +3439,15 @@ def _install_row_prefill_batch(batch_module) -> None:
         public.PromptProcessingBatch = _row_prefill_batch_class(base)
 
 
+def _qsa_prefill_verified() -> bool:
+    from .inference import _QSA_FAST_INDEX, _QSA_FUSED_VERDICTS, _QSA_VERDICTS
+    # Every QSA geometry seen has its multi-row, single-row and (when on) fused-route verdicts.
+    seen = {key[:3] for key in _QSA_VERDICTS}
+    return bool(seen) and all((*shape, single) in _QSA_VERDICTS for shape in seen for single in (False, True)) and (
+        not _QSA_FAST_INDEX[0] or all(not _QSA_VERDICTS[(*shape, False)] or any(fused[:3] == shape for fused in _QSA_FUSED_VERDICTS)
+                                      for shape in seen))
+
+
 def _queued_row_prefill(progress: dict, generator, batches) -> tuple:
     """``(batch, columns, uids, marker)`` per batch (mlx-vlm empties its uids as it turns to decode); told once the next
     chunk is queued, the marker waits only for these batches' caches."""
@@ -3376,23 +3464,26 @@ def _queued_row_prefill(progress: dict, generator, batches) -> tuple:
     with _on_stream(stream) if (stream := getattr(generator, "stream", None)) is not None else ExitStack():
         marker = mx.zeros((1,))
         mx.async_eval([entry.state for batch in batches.values() for entry in batch.prompt_cache], marker)
-    return tuple((batch, batch._unsloth_prefilled, list(batch.uids), marker) for batch in batches.values())
+    return tuple((batch, batch._unsloth_prefilled, list(batch.uids), marker, getattr(batch, "_unsloth_discards", 0))
+                 for batch in batches.values())
 
 
 def _report_row_prefill(progress: dict, queued) -> None:
     """Tell each watched row of ``queued`` (from `_queued_row_prefill`) the chunks run since it was last told."""
     if not progress:
         return
-    for batch, done, uids, marker in queued:
+    for batch, done, uids, marker, discards in queued:
         columns = getattr(batch, "_unsloth_columns", None)
-        if columns is None or done == batch._unsloth_reported:
+        # Past the count: a chunk discarded when its int8 checks could not be read.
+        if columns is None or done == batch._unsloth_reported or done > batch._unsloth_prefilled:
             continue
         uids = [uid for uid in uids if uid in progress]
         if not uids:
             continue
         batch._unsloth_reported = done
         import mlx.core as mx
-        mx.eval(marker)
+        # A chunk discarded since the marker was queued runs again after it.
+        mx.eval(marker if discards == getattr(batch, "_unsloth_discards", 0) else [e.state for e in batch.prompt_cache])
         for uid in uids:
             if not progress[uid](done, columns, batch._unsloth_cached):
                 del progress[uid]
@@ -4695,6 +4786,7 @@ class _VLMBatchSession:
                 yield from self._consume(event)
         except BaseException:
             self.usable = False
+            self._discard_int8_holds()
             raise
 
     def _report_prefill(self, *queued) -> None:
@@ -4730,7 +4822,12 @@ class _VLMBatchSession:
             parked.remove(best)
         generator._prompt_batch = best
 
+    def _discard_int8_holds(self) -> None:
+        for batch in (*self._parked, getattr(self.generator, "_prompt_batch", None)):
+            _discard_int8_hold(batch)
+
     def close(self):
+        self._discard_int8_holds()
         self._parked.clear()
         closer = getattr(self.generator, "close", None)
         try:
@@ -4821,7 +4918,10 @@ class _VLMBatchSession:
         return generator
 
     def _withdraw(self, uid: int) -> bool:
-
+        # A leaving row's unchecked int8 chunk must not stay in a cache its caller may own.
+        for batch in (*self._parked, self.generator._prompt_batch):
+            if batch is not None and uid in batch.uids:
+                _discard_int8_hold(batch)
         for batch in self._parked:
             if uid in batch.uids:
                 self._parked.remove(batch)

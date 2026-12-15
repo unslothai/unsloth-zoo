@@ -707,6 +707,9 @@ def test_a_text_row_hears_each_prompt_chunk_past_what_it_did_not_hear_prefilled(
     rows = {uid: _PromptProgress(tell(uid)) for uid in (5, 7)}
     _report_row_prefill(rows, _queued_row_prefill(rows, None, [batch, batch]))
     _report_row_prefill(rows, _queued_row_prefill(rows, None, [batch]))
+    batch._unsloth_prefilled = 6
+    queued, batch._unsloth_prefilled = _queued_row_prefill(rows, None, [batch]), 4   # rolled back before its report
+    _report_row_prefill(rows, queued)
     assert heard[5] == heard[7] == [(4, 9, 2)] and 3 not in heard
     assert _queued_row_prefill(rows, None, [types.SimpleNamespace(uids=[5], prompt_cache=[])]) == ()   # a stock batch
     failing = _PromptProgress(lambda *_: 1 / 0)
@@ -2329,10 +2332,13 @@ def test_a_vision_row_hears_each_prefill_chunk_once_it_has_run(monkeypatch):
     assert session._progress == {} and session._prefilling == ()
     cancelled = session.add(GenerationRequest(prompt="ef", prompt_progress=lambda *progress: order.append(progress)))
     assert list(session.step()) == [] and session._prefilling
-    with monkeypatch.context() as failing, pytest.raises(ZeroDivisionError):   # a failing step still tells the last chunk
-        failing.setattr(session._cache_materializer, "next", lambda: 1 / 0) or list(session.step())
-    assert order[-1] == (4, 9, 0)
-    assert session.cancel(cancelled) and session._prefilling == ()
+    # A failing step still tells the last chunk; an unread int8 chunk is rolled back as its row fails or leaves.
+    monkeypatch.setattr(generate, "_roll_back_int8", lambda *held: order.append(held[2]))
+    held = lambda: setattr(session.generator._prompt_batch, "_unsloth_int8_held", ("checks", [], "state", {}))
+    with monkeypatch.context() as failing, pytest.raises(ZeroDivisionError):
+        held() or failing.setattr(session._cache_materializer, "next", lambda: 1 / 0) or list(session.step())
+    assert order[-2:] == [(4, 9, 0), "state"] and held() is None
+    assert session.cancel(cancelled) and session._prefilling == () and order.pop() == order.pop() == "state"
     session.add(GenerationRequest(prompt="gh"))
     assert list(session.step()) == [] and session._prefilling == ()
 
