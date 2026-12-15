@@ -2000,6 +2000,15 @@ _PARAM_WRAPPER_BLOCKERS = ("use_dora", "lora_bias", "fan_in_fan_out", "velora_co
                            "alora_invocation_tokens", "arrow_config", "monteclora_config", "use_bdlora")
 
 
+def _is_bnb_expert_stack(param):
+    # Bnb4bitQuantize stores packed bytes. ParamWrapper uses the logical shape recorded at conversion.
+    shape = getattr(param, "_original_shape", None)
+    if shape is None or len(shape) != 3 or getattr(param, "quant_state", None) is None:
+        return False
+    from peft.utils.integrations import get_bnb_param_type
+    return get_bnb_param_type(param) == "4bit"
+
+
 def _moe_expert_target_parameters(model, requested, layers = None, pattern = None, exclude_modules = None):
     """target_parameters for stacked expert weights named by requested MLP leaves; target_modules cannot reach them."""
     regex = requested if isinstance(requested, str) and requested not in _MOE_MLP_LEAVES else None
@@ -2018,8 +2027,10 @@ def _moe_expert_target_parameters(model, requested, layers = None, pattern = Non
         if isinstance(module, torch.nn.Linear) or module_name.rsplit(".", 1)[-1] != "experts":
             continue
         for param_name, param in module.named_parameters(recurse = False):
-            # Packed / low-bit stacks (GGUF blocks, fp8) cannot take a ParamWrapper delta.
-            if param.dim() >= 3 and param.is_floating_point() and not _is_low_bit_float(param.dtype):
+            # Other packed / low-bit stacks (GGUF blocks, fp8) cannot take a ParamWrapper delta.
+            if _is_bnb_expert_stack(param) or (
+                param.dim() >= 3 and param.is_floating_point() and not _is_low_bit_float(param.dtype)
+            ):
                 stacked.setdefault(param_name, []).append((module_name, param_name))
     if regex:
         return None  # PEFT may still reach them (its own MoE conversion); _warn_frozen_expert_stacks checks after
@@ -2062,7 +2073,7 @@ def _warn_frozen_expert_stacks(peft_model, requested):
             wrapped.add((id(module.get_base_layer()), module.parameter_name))
         elif ".experts" in f".{name}" and not isinstance(module, torch.nn.Linear):
             for n, p in module.named_parameters(recurse = False):
-                if p.dim() >= 3:
+                if p.dim() >= 3 or _is_bnb_expert_stack(p):
                     stacked[(id(module), n)] = n
     frozen = sorted({n for key, n in stacked.items() if key not in wrapped})
     if frozen:

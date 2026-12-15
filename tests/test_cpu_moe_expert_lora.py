@@ -131,6 +131,28 @@ def test_expert_lora_gradients_match_per_expert_loop_oracle(arch):
             assert ((mine.double() - theirs).norm() / theirs.norm()).item() < 1e-4, name
 
 
+def test_packed_expert_targets_use_the_logical_shape():
+    bnb = pytest.importorskip("bitsandbytes", minversion = "0.48.0")
+    from unsloth_zoo.cpu.loader import _moe_expert_target_parameters as targets
+
+    model = _model("mixtral")
+    for layer in model.model.layers:
+        experts = layer.mlp.experts
+        for leaf in ("gate_up_proj", "down_proj"):
+            weight = getattr(experts, leaf)
+            packed = bnb.nn.Params4bit(weight.detach(), requires_grad = False, quant_type = "nf4").to("cpu")
+            assert packed.ndim == 2 and packed.quant_state is not None
+            packed._original_shape = weight.shape  # Set by the MoE Bnb4bitQuantize conversion.
+            setattr(experts, leaf, packed)
+
+    assert targets(model, ALL) == ["mlp.experts.gate_up_proj", "mlp.experts.down_proj"]
+    assert targets(model, ["down_proj"], layers = [1]) == ["model.layers.1.mlp.experts.down_proj"]
+    assert targets(model, ["q_proj", "v_proj"]) is None
+    for layer in model.model.layers:
+        del layer.mlp.experts.down_proj._original_shape
+    assert targets(model, ALL) == ["mlp.experts.gate_up_proj"]
+
+
 def test_down_proj_only_targets_only_the_down_stack():
     model = _peft(_model("mixtral"), target_modules = ["q_proj", "down_proj"])
     assert sorted(_expert_wrappers(model)) == [f"model.layers.{i}.mlp.experts.down_proj" for i in (0, 1)]
