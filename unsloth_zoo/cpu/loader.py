@@ -1250,7 +1250,6 @@ class FastCPUModel:
         attn_implementation = None,
         # model_types -> module names kept 16-bit, the list the GPU loaders add to SKIP_QUANTIZATION_MODULES.
         architecture_skip_modules = None,
-        # (config, rope_scaling, max_seq_length) -> dict of overrides; empty for none.
         rope_scaling_resolver = None,
         **kwargs,
     ):
@@ -2279,7 +2278,7 @@ def _portable_wrapped_linear_targets(peft_model):
 
 def _apply_rope_overrides(resolver, model_name, max_seq_length, kwargs, token, revision, trust_remote_code,
                           probe_kwargs):
-    """Overrides go into kwargs, or onto a copy of a passed config (transformers 5 would not let kwargs override it)."""
+    """Overrides go into kwargs, or onto a config copy (transformers 5 would not let kwargs override a passed config)."""
     from transformers import AutoConfig, PretrainedConfig
     config = kwargs.get("config")
     if not isinstance(config, PretrainedConfig):
@@ -2295,8 +2294,7 @@ def _apply_rope_overrides(resolver, model_name, max_seq_length, kwargs, token, r
     with warnings.catch_warnings():
         # transformers 5's rope_scaling alias FutureWarning: the caller did not write it.
         warnings.simplefilter("ignore", FutureWarning)
-        # A key the config class does not declare (rope_scaling on transformers 4's Mistral / Gemma 2) would reach
-        # the model constructor as a kwarg, so those go onto the config too.
+        # Undeclared keys (rope_scaling on transformers 4's Mistral / Gemma 2) would reach the model constructor as kwargs.
         if not isinstance(kwargs.get("config"), PretrainedConfig) and all(hasattr(config, k) for k in overrides):
             kwargs.update(overrides)
             return
@@ -2304,8 +2302,7 @@ def _apply_rope_overrides(resolver, model_name, max_seq_length, kwargs, token, r
         caller_config = isinstance(kwargs.get("config"), PretrainedConfig)
         config = copy.deepcopy(config)
         if not caller_config:
-            # With config= set, transformers hands the rest of kwargs to the model constructor: the caller's config
-            # fields (use_cache = False) go onto this config, as transformers would have put them.
+            # Config fields in kwargs move onto this config; with config= set, transformers would pass them to the model.
             loading = {"dtype", "torch_dtype", "quantization_config", "attn_implementation", "_attn_implementation"}
             fields = config.to_dict()
             for key in [k for k in kwargs if k in fields and k not in loading]:

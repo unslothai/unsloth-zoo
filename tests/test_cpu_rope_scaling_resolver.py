@@ -133,9 +133,7 @@ print("ROPE", model.model.rotary_emb.rope_type, model.config.max_position_embedd
 
 
 def test_overrides_for_keys_the_config_class_lacks_go_on_the_config(tmp_path):
-    # transformers 4's MistralConfig declares no rope_scaling, so as a kwarg it reached MistralForCausalLM.__init__;
-    # once a config is passed, the caller's config fields (use_cache) must go onto it too.
-    # A fresh process: importing unsloth's GPU backend (as conftest does) adds rope_scaling to every config class.
+    # MistralConfig lacks rope_scaling on transformers 4; conftest's GPU-backend import adds it, so use a fresh process.
     import os
     import subprocess
     import sys
