@@ -16,7 +16,6 @@
 
 import inspect
 
-import pytest
 import torch
 
 
@@ -107,3 +106,41 @@ def test_no_resolver_or_no_overrides_keeps_the_checkpoint_rope(monkeypatch, tmp_
     plain = _load(monkeypatch, path, None, max_seq_length = 512)
     empty = _load(monkeypatch, path, lambda c, r, m: {}, max_seq_length = 512)
     assert _rope(plain.config)[1:] == _rope(empty.config)[1:] == (None, 50000.0, 128)
+
+
+
+_UNDECLARED_KEY_LOAD = """
+import sys, torch, transformers
+from transformers import MistralConfig, MistralForCausalLM
+from unsloth_zoo.cpu.loader import FastCPUModel
+torch.manual_seed(0)
+MistralForCausalLM(MistralConfig(vocab_size = 64, hidden_size = 32, intermediate_size = 64, num_hidden_layers = 1,
+                                 num_attention_heads = 4, num_key_value_heads = 4, max_position_embeddings = 128,
+                                 rope_theta = 50000.0, sliding_window = None)).save_pretrained(sys.argv[1])
+class Tok:
+    pad_token, pad_token_id, eos_token, padding_side = "<pad>", 0, "</s>", "right"
+    def __len__(self):
+        return 64
+    def save_pretrained(self, *a, **k):
+        pass
+transformers.AutoTokenizer.from_pretrained = lambda *a, **k: Tok()
+scaled = {"rope_type": "linear", "type": "linear", "factor": 4.0, "rope_theta": 50000.0}
+model, _ = FastCPUModel.from_pretrained(sys.argv[1], dtype = torch.float32, load_in_4bit = False, max_seq_length = 512,
+                                        rope_scaling_resolver = lambda c, r, m: {"rope_scaling": scaled,
+                                                                                 "max_position_embeddings": m})
+print("ROPE", model.model.rotary_emb.rope_type, model.config.max_position_embeddings)
+"""
+
+
+def test_overrides_for_keys_the_config_class_lacks_go_on_the_config(tmp_path):
+    # transformers 4's MistralConfig declares no rope_scaling, so as a kwarg it reached MistralForCausalLM.__init__.
+    # A fresh process: importing unsloth's GPU backend (as conftest does) adds rope_scaling to every config class.
+    import os
+    import subprocess
+    import sys
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = dict(os.environ, UNSLOTH_ALLOW_CPU = "1", UNSLOTH_IS_PRESENT = "1", CUDA_VISIBLE_DEVICES = "", PYTHONPATH = root)
+    result = subprocess.run([sys.executable, "-W", "ignore", "-c", _UNDECLARED_KEY_LOAD, str(tmp_path)], env = env,
+                            capture_output = True, text = True, timeout = 600)
+    assert result.returncode == 0, result.stderr[-3000:]
+    assert "ROPE linear 512" in result.stdout

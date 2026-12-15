@@ -2292,14 +2292,16 @@ def _apply_rope_overrides(resolver, model_name, max_seq_length, kwargs, token, r
     overrides = resolver(config, kwargs.get("rope_scaling"), max_seq_length)
     if not overrides:
         return
-    if not isinstance(kwargs.get("config"), PretrainedConfig):
-        kwargs.update(overrides)
-        return
-    import copy
-    config = copy.deepcopy(kwargs["config"])
     with warnings.catch_warnings():
         # transformers 5's rope_scaling alias FutureWarning: the caller did not write it.
         warnings.simplefilter("ignore", FutureWarning)
+        # A key the config class does not declare (rope_scaling on transformers 4's Mistral / Gemma 2) would reach
+        # the model constructor as a kwarg, so those go onto the config too.
+        if not isinstance(kwargs.get("config"), PretrainedConfig) and all(hasattr(config, k) for k in overrides):
+            kwargs.update(overrides)
+            return
+        import copy
+        config = copy.deepcopy(config)
         for key, value in overrides.items():
             setattr(config, key, value)
     kwargs.pop("rope_scaling", None)
