@@ -5123,7 +5123,23 @@ def _moe_router_kernel(shared = False, wide = False):
                 nan_row = simd_any(nan_row);
                 float sel_val[K];
                 uint sel_idx[K];
-                for (int k = 0; k < K; ++k) {
+                if constexpr (RANKED) {
+                    // Nonnegative bf16 probabilities leave 16 low bits for the tie-break. Zero marks a missing expert.
+                    uint ranked[R];
+                    for (int r = 0; r < R; ++r) {
+                        const uint e = 128 * (r / 4) + 4 * lane + (r % 4);
+                        ranked[r] = e < E ? as_type<uint>(v[r]) | (e + 1) : 0u;
+                    }
+                    #pragma clang loop unroll(disable)
+                    for (int k = K - 1; k >= 0; --k) {
+                        uint best = 0;
+                        for (int r = 0; r < R; ++r) best = max(best, ranked[r]);
+                        const uint win = simd_max(best);
+                        sel_idx[k] = (win & 0xffffu) - 1;
+                        sel_val[k] = as_type<float>(win & 0xffff0000u);
+                        for (int r = 0; r < R; ++r) if (ranked[r] == win) ranked[r] = 0;
+                    }
+                } else for (int k = 0; k < K; ++k) {
                     float best = -INFINITY;
                     int bi = -1;
                     for (int r = 0; r < R; ++r) {
@@ -5185,7 +5201,7 @@ def _run_moe_router(logits, scale, top_k, mode, normalize, out_dtype, shared_log
     outputs = _moe_router_kernel(shared, mode == _QWEN_ROUTING and experts > 256)(
         inputs = [logits.reshape(rows, experts), scale] + ([shared_logit.reshape(rows)] if shared else []),
         template = [("T", logits.dtype), ("OUT_T", out_dtype), ("E", experts), ("K", top_k),
-                    ("MODE", mode), ("NORM", int(normalize))],
+                    ("MODE", mode), ("NORM", int(normalize)), ("RANKED", mode == _QWEN_ROUTING and logits.dtype == mx.bfloat16)],
         grid = ((rows + 7) // 8 * 256, 1, 1), threadgroup = (256, 1, 1),
         output_shapes = [(rows, top_k), (rows, top_k)] + ([(rows,)] if shared else []),
         output_dtypes = [mx.uint32, out_dtype] + ([logits.dtype] if shared else []),

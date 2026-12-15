@@ -1135,6 +1135,8 @@ def test_kernel_reproduces_native_routing(dtype, experts, top_k, mode, normalize
     for rows in (0, 1, 8, 4096):
         mx.random.seed(rows + experts + top_k)
         logits, scale = _inputs(dtype, experts, rows, mode)
+        if rows == 8 and mode == QWEN:
+            logits[2, 0] = 2048   # all remaining slots tie at zero probability
         fused = fusion._fused_moe_router(logits, scale, top_k, mode, normalize)
         if rows == 0 or (mode == GEMMA and top_k > 8):
             assert fused is None
