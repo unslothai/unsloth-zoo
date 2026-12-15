@@ -1499,7 +1499,7 @@ def test_tree_calibration_refits_each_depth_from_the_children_of_accepted_rows()
     for _ in range(2 * calibration.REFIT_EVERY):
         calibration.observe([0, 1, 1], [-1, 0, 0], [0.0, 0.0, 0.0], [0])
     alpha, beta = calibration.alpha[0], calibration.beta[0]
-    assert 1 / (1 + math.exp(-(alpha + beta * 13.8))) < 0.1 and -8 <= alpha < 0 and 0.1 <= beta < 1
+    assert 1 / (1 + math.exp(-(alpha + beta * 13.8))) < 0.1 and -8 <= alpha < 0 and 0.4 <= beta < 1
     # Records all one way move a depth off the prior only as far as they outweigh it.
     calibration = TreeCalibration(1)
     for _ in range(4 * calibration.REFIT_EVERY):
@@ -1511,7 +1511,7 @@ def test_tree_calibration_refits_each_depth_from_the_children_of_accepted_rows()
         calibration.observe([0, 1], [-1, 0], [0.0, logq], [0, 1] if round_ % 4 == 0 else [0])
         if (round_ + 1) % calibration.REFIT_EVERY == 0:
             promised = 1 / (1 + math.exp(-(calibration.alpha[0] + 4.0 * calibration.beta[0])))
-            assert promised < 0.5 and (round_ < calibration.REFIT_EVERY or abs(promised - 0.25) < 0.03), (round_, promised)
+            assert promised < 0.5 and calibration.beta[0] >= 0.4 and (round_ < calibration.REFIT_EVERY or abs(promised - 0.25) < 0.04), (round_, promised)
 
 
 def test_a_sized_budget_hands_the_controller_poor_drafts():
