@@ -9437,23 +9437,24 @@ _MOE_COMBINE_SOURCE = """
     for (uint lane = 0; lane < 8; ++lane) {
         acc = T(float(acc) + float(lanes[lane]));
     }
-    out[token * D + d] = acc;
+    T contribution = T(float(scale[token]) * float(shared[token * D + d]));
+    out[token * D + d] = T(float(acc) + float(contribution));
 """
 
 
 @functools.cache
 def _moe_combine_kernel():
-    return mx.fast.metal_kernel(name = "unsloth_moe_combine", input_names = ["y", "rows", "scores"],
+    return mx.fast.metal_kernel(name = "unsloth_moe_combine", input_names = ["y", "rows", "scores", "shared", "scale"],
                                 output_names = ["out"], source = _MOE_COMBINE_SOURCE)
 
 
-def _run_moe_combine(y, inv_order, scores):
+def _run_moe_combine(y, inv_order, scores, shared, scale):
     top_k, width = scores.shape[-1], y.shape[-1]
     tokens = scores.size // top_k
     return _moe_combine_kernel()(
-        inputs = [y, inv_order.astype(mx.uint32), scores],
+        inputs = [y, inv_order.astype(mx.uint32), scores, shared, scale],
         template = [("T", y.dtype), ("K", top_k), ("D", width)],
-        grid = (width, tokens, 1), threadgroup = (min(width, 64), 1, 1),
+        grid = (width, tokens, 1), threadgroup = (min(width, 256), 1, 1),
         output_shapes = [(*scores.shape[:-1], width)], output_dtypes = [y.dtype],
     )[0]
 
@@ -9469,7 +9470,11 @@ def _moe_combine_verified(dtype, top_k, width):
                             axis = -1).astype(dtype)
         inv_order = mx.random.permutation(routes, key = mx.random.key(tokens + 2)).astype(mx.uint32)
         native = (y[inv_order].reshape(1, tokens, top_k, width) * scores[..., None]).sum(axis = -2)
-        fused = _run_moe_combine(y, inv_order, scores)
+        shared = mx.random.normal(native.shape, key = mx.random.key(tokens + 3)).astype(dtype)
+        shared[..., 0] = -0.0
+        scale = mx.random.uniform(shape = (1, tokens, 1), key = mx.random.key(tokens + 4)).astype(dtype)
+        native = native + scale * shared
+        fused = _run_moe_combine(y, inv_order, scores, shared, scale)
         if not _settled(native.dtype == fused.dtype
                         and bool(mx.array_equal(native.view(mx.uint16), fused.view(mx.uint16)))):
             logger.warning("the fused MoE combine does not reproduce this MLX build's native rounding "
@@ -9478,10 +9483,12 @@ def _moe_combine_verified(dtype, top_k, width):
     return True
 
 
-def _fused_moe_combine(switch_mlp, x, inds, scores):
-    """The routed experts' weighted sum read from their sorted rows, or None for the native chain."""
+def _fused_moe_combine(switch_mlp, x, inds, scores, shared, scale):
     if (not callable(getattr(type(switch_mlp), "sorted_experts", None))
-            or scores.dtype not in _MOE_COMBINE_DTYPES or scores.shape != inds.shape):
+            or scores.dtype not in _MOE_COMBINE_DTYPES or scores.shape != inds.shape
+            or not isinstance(scale, mx.array) or not isinstance(shared, mx.array)
+            or scale.dtype != scores.dtype or shared.dtype != scores.dtype
+            or scale.shape != (*scores.shape[:-1], 1)):
         return None
     routed = switch_mlp.sorted_experts(x, inds)
     if routed is None:
@@ -9489,9 +9496,10 @@ def _fused_moe_combine(switch_mlp, x, inds, scores):
     y, inv_order = routed
     # The kernel indexes in 32 bits; MLX's own ops switch to 64-bit indexing past that.
     if (y.size > _MOE_COMBINE_MAX_ELEMENTS or y.dtype != scores.dtype
+            or shared.shape != (*scores.shape[:-1], y.shape[-1])
             or not _moe_combine_verified(y.dtype, scores.shape[-1], y.shape[-1])):
         return None
-    return _run_moe_combine(y, inv_order, scores)
+    return _run_moe_combine(y, inv_order, scores, shared, scale)
 
 
 def _qwen3_5_moe_call(native, scaled_shared, top_k_norm):
@@ -9538,9 +9546,10 @@ def _qwen3_5_moe_call(native, scaled_shared, top_k_norm):
             out = experts(self, x, inds, scores, shared_scale, shared_y)
             if out is not None:
                 return out
-        y = _fused_moe_combine(self.switch_mlp, x, inds, scores)
-        if y is None:
-            y = (self.switch_mlp(x, inds) * scores[..., None]).sum(axis = -2)
+        y = _fused_moe_combine(self.switch_mlp, x, inds, scores, shared_y, shared_scale)
+        if y is not None:
+            return y
+        y = (self.switch_mlp(x, inds) * scores[..., None]).sum(axis = -2)
         return y + shared_scale * shared_y
 
     return fused_call

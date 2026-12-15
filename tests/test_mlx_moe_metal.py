@@ -1254,9 +1254,26 @@ def test_combine_kernel_reproduces_the_native_weighted_sum(dtype, top_k, width):
         scores = mx.softmax(mx.random.normal((1, tokens, top_k)) * 2, axis = -1).astype(dtype)
         y[..., 0] = -0.0
         inv_order = mx.random.permutation(tokens * top_k)
-        _identical(fusion._run_moe_combine(y, inv_order, scores), _native_combine(y, inv_order, scores))
+        routed = _native_combine(y, inv_order, scores)
+        shared = mx.random.normal(routed.shape).astype(dtype)
+        scale = mx.random.uniform(shape = (1, tokens, 1)).astype(dtype)
+        _identical(fusion._run_moe_combine(y, inv_order, scores, mx.zeros_like(shared), scale), routed)
+        _identical(fusion._run_moe_combine(y, inv_order, scores, shared, scale), routed + scale * shared)
     assert not fusion._moe_combine_verified(dtype, 1, width)  # one route is not summed, so its zero keeps its sign
     fusion._moe_combine_verified.cache_clear()
+
+
+def test_sorted_combine_leaves_broadcast_and_promoted_shared_terms_to_mlx():
+    x = mx.ones((1, 70, 64), mx.bfloat16)
+    inds = mx.zeros((1, 70, 8), mx.uint32)
+    scores = mx.ones(inds.shape, x.dtype)
+    scale = x[..., :1]
+    class Switch:
+        def sorted_experts(self, x, inds):
+            return mx.ones((inds.size, 1, 64), x.dtype), mx.arange(inds.size)
+    for shared, gate in ((x, scale[:, :1]), (x[:, :1], scale), (x, scale.astype(mx.float32)),
+                         (x.astype(mx.float32), scale), (x[..., :1], scale), (x, 1.0)):
+        assert fusion._fused_moe_combine(Switch(), x, inds, scores, shared, gate) is None
 
 
 @pytest.mark.parametrize("native", [vlm_qwen, lm_qwen])
