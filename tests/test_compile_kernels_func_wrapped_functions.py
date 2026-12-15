@@ -110,6 +110,6 @@ def test_qwen3_rope_is_compiled_with_kernels_installed(tmp_path):
     assert line, result.stdout[-4000:] + result.stderr[-4000:]
     payload = json.loads(line[-1][3:])
     if "skip" in payload:
-        pytest.skip(payload["skip"])
+        pytest.skip(reason = f"kernels Func path not reachable on this install: {payload['skip']}")
     assert "Unsloth: Compiled function apply_rotary_pos_emb." in payload["lines"], payload
     assert not any("Cannot" in l for l in payload["lines"]), payload
