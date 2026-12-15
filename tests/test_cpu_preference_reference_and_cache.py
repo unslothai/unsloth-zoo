@@ -403,5 +403,5 @@ def test_precomputed_implicit_reference_keeps_load_time_rope(tmp_path):
         return torch.tensor([data["ref_chosen_logps"], data["ref_rejected_logps"]])
 
     # Two separately loaded models: a runner's CPU kernels may round them apart in the last bits (CI saw equal
-    # four-decimal scores fail torch.equal). A RoPE mismatch moves these scores by whole units, far above atol.
+    # four-decimal scores fail torch.equal). A dropped RoPE sync moves these scores by ~0.25, far above atol.
     torch.testing.assert_close(scores("implicit", False), scores("explicit", True), rtol = 0, atol = 1e-4)
