@@ -5449,6 +5449,24 @@ struct Terms<U, values_per_thread, 4> {
 
 template <typename U, int values_per_thread>
 struct Terms<U, values_per_thread, 5> {
+#ifdef UNSLOTH_DIRECT_DOWN
+  // A fast lane owns ten aligned bytes. Reassemble whole codes to multiply unshifted activations.
+  U t[values_per_thread];
+  void load(const device uint8_t* w) {
+    const device ushort* words = (const device ushort*)w;
+    UNROLL for (int j = 0; j < values_per_thread; ++j) {
+      int word = j * 5 / 16, shift = j * 5 % 16;
+      uint v = words[word];
+      if (shift > 11) v |= uint(words[word + 1]) << 16;
+      t[j] = float(as_type<half>(ushort((v >> shift) & 31)));
+    }
+  }
+  U dot(const thread U* x) {
+    U accum = 0;
+    UNROLL for (int j = 0; j < values_per_thread; ++j) accum += t[j] * x[j];
+    return accum * 16777216.0f;
+  }
+#else
   AffineTerm t[values_per_thread / 8 * 12];
   void load(const device uint8_t* w) {
     UNROLL for (int i = 0; i < values_per_thread / 8; i++) {
@@ -5484,6 +5502,7 @@ struct Terms<U, values_per_thread, 5> {
     }
     return accum;
   }
+#endif
 };
 
 template <typename U, int values_per_thread>
@@ -6148,6 +6167,7 @@ _MOE_FOLD_VERDICTS = {}
 
 _GROUPED_TILE = 2
 _MOE_GROUPED_CHOICES = {}
+_DIRECT_DOWN = object()
 
 _GROUPED_MAP = r"""
   // One thread per expert: its routes, in route order, split into tiles of TILE; tiles laid out by expert.
@@ -6191,8 +6211,7 @@ METAL_FUNC float grouped_x(const device T* x, size_t at, thread float* xt, const
 #endif
 }
 
-// Each route's dot is the routed kernels' own: lanes accumulate the same K blocks, then simd_sum. A tile's routes
-// share one expert, so each weight block is loaded once for all of them, all of a block's rows before any dot.
+// A tile's routes share one expert, so each weight block is loaded once for all of them.
 template <typename T, int GS, int BITS, int OUT, int FAST, int ROWS, int P, typename X>
 METAL_FUNC void grouped_dot(thread typename Dots<T, GS, BITS, OUT, FAST>::Proj* proj, const device X* x,
                             thread uint* rr, uint count, int K, int top_k, uint lane,
@@ -6213,6 +6232,15 @@ METAL_FUNC void grouped_dot(thread typename Dots<T, GS, BITS, OUT, FAST>::Proj* 
       UNROLL for (int r = 0; r < ROWS; ++r) if (r < count) {
         thread float xt[V];
         float sum;
+#ifdef UNSLOTH_DIRECT_DOWN
+        static_assert(BITS == 5 && V == 16, "two five-byte packs per lane");
+        const device T* row = x + size_t(rr[r]) * K + k + lane * V;
+        sum = 0;
+        UNROLL for (int j = 0; j < V; ++j) {
+          xt[j] = float(row[j]);
+          sum += xt[j];
+        }
+#else
 #ifdef UNSLOTH_GROUPED_HALF_CODES
         if constexpr (8 % BITS != 0) {
           const int chunk = k / V + lane;
@@ -6230,6 +6258,7 @@ METAL_FUNC void grouped_dot(thread typename Dots<T, GS, BITS, OUT, FAST>::Proj* 
         } else
 #endif
           sum = grouped_x<T, V, BITS>(x, size_t(rr[r] / top_k) * K + k + lane * V, xt, sums);
+#endif
         UNROLL for (int i = 0; i < P * OUT; ++i) result[r][i] += scale[i] * terms[i].dot(xt) + sum * bias[i];
       }
     }
@@ -6357,12 +6386,13 @@ def _grouped_header(half_codes, summed = False):
 
 
 @functools.cache
-def _grouped_down_kernel(half_codes):
+def _grouped_down_kernel(half_codes, direct = False):
     try:
+        header = ("#define UNSLOTH_DIRECT_DOWN 1\n" if direct else "") + _grouped_header(half_codes)
         return mx.fast.metal_kernel(
-            name = "unsloth_moe_grouped_down_fused",
+            name = "unsloth_moe_grouped_down_fused" + "_direct" * direct,
             input_names = ["wg", "sg", "bg", "x", "experts", "routes", "counts", "scores", "shared", "s"],
-            output_names = ["y"], header = _grouped_header(half_codes), source = _grouped_projection_source(False, fused = True),
+            output_names = ["y"], header = header, source = _grouped_projection_source(False, fused = True),
             ensure_row_contiguous = False,
         )
     except (AttributeError, OSError, RuntimeError, TypeError):
@@ -6443,10 +6473,10 @@ def _grouped_kernels(half_codes = False):
 
 
 def _grouped_routed(x, inds, scores, shared, s, tensors, group_size, bits, down_quant = None, half_codes = False,
-                    combine_down = False, wide_gate_up = False):
+                    combine_down = False, wide_gate_up = False, direct = False):
     """`_routed_down(_routed_gate_up(...))` of affine experts with each expert's routes grouped into tiles, or None.
 
-    Each route keeps the routed kernels' dot product and the combine preserves slot order.
+    Direct five-bit down changes the dot product's rounding. The combine preserves slot order.
     """
     kernels = _grouped_kernels(half_codes)
     quants = ((group_size, bits), down_quant or (group_size, bits))
@@ -6507,14 +6537,17 @@ def _grouped_routed(x, inds, scores, shared, s, tensors, group_size, bits, down_
 
     activations = project(x.reshape(-1, width), tensors[:2], True)
     rows = routes // top_k
-    fused = (_grouped_down_kernel(half_codes) if combine_down and 4 < rows <= _GROUPED_DOWN_SIMDS
+    fused = (_grouped_down_kernel(half_codes, direct) if combine_down and 4 < rows <= _GROUPED_DOWN_SIMDS
              and s.shape == x.shape else None)
+    if direct and fused is None:
+        return None
     if fused is not None:
         threads = 32 * _GROUPED_DOWN_SIMDS
         gs, db = quants[1]
         fast = _one_row_kernel("affine", gs, db, x.dtype, hidden_width, width, *tensors[2])
         return fused(
-            inputs = [*tensors[2], operand(activations, db, fast), owners, routed, counts, *map(mx.contiguous, (scores, shared, s))],
+            inputs = [*tensors[2], activations if direct else operand(activations, db, fast), owners, routed, counts,
+                      *map(mx.contiguous, (scores, shared, s))],
             template = [("T", x.dtype), ("GS", gs), ("BITS", db), ("OUT", _DOWN_ROWS),
                         ("FAST", fast), ("TILE", tile), ("P", 1), ("TOP", 1), ("K", hidden_width), ("N", width),
                         ("SIMDS", _GROUPED_DOWN_SIMDS), ("ROWS", rows), ("ROUTES", routes), ("TOP_K", top_k)],
@@ -6571,12 +6604,13 @@ def _projection_quants(projections):
     return tuple((p.group_size, p.bits, p.mode) for p in projections)
 
 
-def _grouped_routed_matches(routed, grouped):
+def _grouped_routed_matches(routed, grouped, direct = False):
     _staged_ready()
     try:
         native, candidate = routed(), grouped()
         return native is not None and candidate is not None and _settled(
-            native.dtype == candidate.dtype and bool(mx.array_equal(native, candidate, equal_nan = True)))
+            native.dtype == candidate.dtype and (attention.rounding_close(candidate, native) if direct
+                                                else bool(mx.array_equal(native, candidate, equal_nan = True))))
     except (AttributeError, OSError, RuntimeError, TypeError) as error:
         _unless_failed_buffer(error)
         return False
@@ -7892,7 +7926,7 @@ class _RoutedExperts:
             self.layout = (key, all(_expert_rows_packed(t) for group in tensors for t in group))
         return tensors if self.layout[1] else None
 
-    def __call__(self, block, x, inds, scores, shared, s):
+    def __call__(self, block, x, inds, scores, shared, s, *, allow_rounding = False):
         tensors = self._tensors(block, x)
         if tensors is None:
             return None
@@ -7903,7 +7937,8 @@ class _RoutedExperts:
                 self.verdicts[x.dtype] = verdict
         if not verdict:
             return None
-        return self._run(tensors, x, inds, scores, shared, s, select = "_unsloth_speculative_call" in block.__dict__)
+        return self._run(tensors, x, inds, scores, shared, s, select = "_unsloth_speculative_call" in block.__dict__,
+                         allow_rounding = allow_rounding)
 
     def _fold_candidate(self, block, rows, dtype, top_k, quant, tensors):
         if (rows > _FOLD_ROWS or quant[1:] != (4, "affine")
@@ -7972,7 +8007,7 @@ class _RoutedExperts:
                 return False
         return True
 
-    def _run(self, tensors, x, inds, scores, shared, s, select = False):
+    def _run(self, tensors, x, inds, scores, shared, s, select = False, allow_rounding = False):
         gate, up, down = self.mlp.gate_proj, self.mlp.up_proj, self.mlp.down_proj
 
         def routed():
@@ -7990,6 +8025,7 @@ class _RoutedExperts:
             key = _grouped_choice_key(self.base, map(_key, (x, inds, scores, shared, s)), tensors_key,
                                       gate_quant, down_quant, options)
             grouped = lambda: _grouped_routed(x, inds, scores, shared, s, tensors, *gate_quant, down_quant, *options)
+            direct = lambda: _grouped_routed(x, inds, scores, shared, s, tensors, *gate_quant, down_quant, *options, True)
             verdict = _MOE_GROUPED_CHOICES.get(key)
             if verdict is None:
                 try:
@@ -7997,9 +8033,17 @@ class _RoutedExperts:
                 except ValueError:
                     return routed()
                 if verdict is not None:
+                    # Settle both readers before a scoped graph can trace this shape.
+                    if (verdict and options[1] and (gate.bits, down.bits) == (4, 5) and x.dtype == mx.bfloat16
+                            and _one_row_kernel("affine", *down_quant, x.dtype, tensors[0][0].shape[1], x.shape[-1], *tensors[2]) == 1):
+                        try:
+                            if _first_use(_grouped_routed_matches, grouped, direct, True):
+                                verdict = _DIRECT_DOWN
+                        except ValueError:
+                            pass
                     _MOE_GROUPED_CHOICES[key] = verdict
             if verdict:
-                return grouped()
+                return direct() if allow_rounding and verdict is _DIRECT_DOWN else grouped()
         return routed()
 
     def _verified(self, dtype, top_k):
@@ -12925,7 +12969,7 @@ class _ScopedMoEFFN:
         if not route:
             return None
         return (
-            shape, dtype, static, options,
+            shape, dtype, static, options, options is not None and _MOE_GROUPED_CHOICES[gkey] is _DIRECT_DOWN,
             dispatch[2] if self.tensor_norm else None, dispatch[3], bool(nax_gpu),
             tuple(proj_meta),
         )
@@ -13698,7 +13742,9 @@ def _build_exact_verify_class(base, name, *cache_key):
             if out is not None:
                 return out.reshape(*x.shape[:2], -1)
             shared = self._feed_forward(feed_forward.shared_expert, x)
-            out = experts(feed_forward, *(a.reshape(rows) for a in (x, indices, scores, scale, shared)))
+            # Keep the verifier's initial bitwise check separate from the direct down kernel's rounding check.
+            admitted = options is not None and options[1] and _packing_cache(_VERIFY_VERDICTS).get(key) is True
+            out = experts(feed_forward, *(a.reshape(rows) for a in (x, indices, scores, scale, shared)), allow_rounding = admitted)
             return None if out is None else out.reshape(*x.shape[:2], -1)
 
         options = _grouped_selection(x.shape[0] * x.shape[1], _projection_quants(projections),

@@ -1873,6 +1873,35 @@ def test_wide_grouped_gate_up_serves_fast_verify_blocks_with_each_routes_bits(bi
     assert launches == ([(True, True, True), (True, False, True)] if down else [(False, True, False)]) * 3
 
 
+@pytest.mark.parametrize("reject", [None, "rounding", "missing"])
+def test_fast_verify_down_reads_whole_five_bit_codes_after_admission(monkeypatch, reject):
+    layer = _moe_layer(32, down = (5, 64), decoder = True, seed = 7)
+    verifier, _ = _scoped_verifier(monkeypatch, "direct_down", nax = True, qmv_rows = True)
+    monkeypatch.setattr(fusion, "_verify_nax_available", lambda: True)
+    for name in ("_VERIFY_VERDICTS", "_MOE_GROUPED_CHOICES", "_SCOPED_MOE_FFN_GRAPHS"):
+        monkeypatch.setattr(fusion, name, {})
+    close = fusion.attention.rounding_close
+    if reject == "rounding":
+        monkeypatch.setattr(fusion.attention, "rounding_close", lambda *a: False)
+    kernel, calls = fusion._grouped_down_kernel, []
+    def observed(half_codes, direct = False):
+        calls.append((fusion._SCOPED_MOE_TRACE.get(), direct))
+        return None if direct and reject == "missing" else kernel(half_codes, direct)
+    monkeypatch.setattr(fusion, "_grouped_down_kernel", observed)
+    hidden, residual = [mx.random.normal((1, 8, 1536)).astype(mx.bfloat16) for _ in range(2)]
+    with fusion.fused_residual_norm_handoff(layer), _routed_speculative(layer.mlp), fused_moe_gate_up(layer.mlp):
+        plan = fusion._scoped_moe_ffn(verifier, layer, hidden)
+        expected = plan(hidden, residual)
+        mx.eval(expected)
+        assert (False, True) in calls and calls[-1] == (False, False)
+        actual = plan(hidden, residual)
+        mx.eval(actual)
+        assert calls[-1] == (True, not reject)
+        if reject:
+            _equal(actual, expected)
+        assert close(actual, expected)
+
+
 def test_verify_blocks_run_their_routed_experts_on_the_decode_kernels_bitwise(monkeypatch):
     from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward as native
     block = _expert_block(vlm_qwen, (8, "affine", 64), mx.bfloat16)
