@@ -1719,11 +1719,11 @@ class FastCPUModel:
                 blockers.append(f"init_lora_weights = {init_lora_weights!r}")
             if replicated:
                 blockers.append("layer_replication with layers_to_transform")
-            if blockers and isinstance(target_modules, str) and \
+            if blockers and isinstance(target_modules, str) and target_modules.lower() == "all-linear" and \
                     _moe_expert_target_parameters(model, sorted(_MOE_MLP_LEAVES)):
-                # PEFT resolves "all-linear" / a regex to bare leaf names that its v5 MoE conversion maps
-                # onto the frozen stacks; pass the real modules it reaches by full name instead.
-                target_modules = _concrete_module_targets(model, target_modules)
+                # PEFT resolves "all-linear" to bare leaf names that its v5 MoE conversion maps onto the
+                # frozen stacks; pass the Linears as parent-qualified suffixes (replicated layers match too).
+                target_modules = _all_linear_suffixes(model)
                 expert_parameters = expert_parameters or _moe_expert_target_parameters(
                     model, sorted(_MOE_MLP_LEAVES), None if replicated else layer_filter, layers_pattern,
                     kwargs.get("exclude_modules"))
@@ -2013,14 +2013,11 @@ _PARAM_WRAPPER_BLOCKERS = ("use_dora", "lora_bias", "fan_in_fan_out", "velora_co
                            "alora_invocation_tokens", "arrow_config", "monteclora_config", "use_bdlora")
 
 
-def _concrete_module_targets(model, target):
-    """Full module names a string target_modules reaches, as PEFT matches it (all-linear skips the output head)."""
+def _all_linear_suffixes(model):
+    """"all-linear" as parent-qualified suffixes of every nn.Linear except the output head, as PEFT selects them."""
     output = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
-    if target.lower() == "all-linear":
-        return [name for name, module in model.named_modules()
-                if isinstance(module, torch.nn.Linear) and module is not output]
-    return [name for name, module in model.named_modules()
-            if name and name.rsplit(".", 1)[-1] != "experts" and re.fullmatch(target, name)]
+    return sorted({".".join(name.split(".")[-2:]) for name, module in model.named_modules()
+                   if isinstance(module, torch.nn.Linear) and module is not output})
 
 
 def _is_bnb_expert_stack(param):

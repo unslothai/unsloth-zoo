@@ -339,3 +339,10 @@ def test_string_targets_keep_blocked_expert_stacks_frozen(arch, target, capsys):
 def test_blocked_mlp_only_targets_raise_a_clear_error():
     with pytest.raises(ValueError, match = "names nothing else to train"):
         _peft(_model("qwen3_moe"), target_modules = ["gate_proj", "up_proj", "down_proj"], lora_dropout = 0.05)
+
+
+def test_all_linear_with_blocked_stacks_reaches_replicated_layers():
+    model = _peft(_model("mixtral"), target_modules = "all-linear", lora_dropout = 0.05,
+                  layer_replication = [(0, 2), (1, 2)])
+    assert not _expert_wrappers(model)
+    assert {n.split(".")[2] for n in _lora_linears(model) if n.endswith("q_proj")} == {"0", "1", "2"}
