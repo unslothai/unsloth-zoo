@@ -1590,7 +1590,7 @@ def _rope_cache_key(model):
 
 
 def _sync_reference_rope(model, ref):
-    """Give the reference the policy's rotary modules and RoPE config: TRL's reload drops load-time scaling."""
+    """Share the policy's rotary modules and RoPE config with the reference: TRL's reload drops load-time scaling."""
     while hasattr(model, "_orig_mod"):
         model = model._orig_mod
     while hasattr(ref, "_orig_mod"):

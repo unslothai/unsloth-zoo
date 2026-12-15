@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
+"""DPO/KTO/GRPO/RLOO implicit reference must keep the policy's load-time RoPE: TRL reloads the checkpoint config."""
+
 import types
 
 import pytest
