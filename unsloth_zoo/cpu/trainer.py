@@ -942,6 +942,9 @@ def _patch_cpu_fp16_accelerator(trainer_cls):
         _cpu_activation_offloading_off(self.args)
         result = original(self, *args, **kwargs)
         accelerator = getattr(self, "accelerator", None)
+        # transformers 5.2 to 5.5.3 builds accelerate with num_steps = GA: backward divides by GA twice (GPU route clamps too).
+        if accelerator is not None and getattr(accelerator, "gradient_accumulation_steps", 1) > 1:
+            accelerator.gradient_accumulation_steps = 1
         if (
             accelerator is not None
             and getattr(self.args, "fp16", False)
@@ -1365,7 +1368,7 @@ def _kto_chunked_forward(trainer, original):
         if trainer.calculate_KL:
             with torch.no_grad():
                 kl = scores(target, model, batch["KL_completion_input_ids"], batch["KL_completion_attention_mask"],
-                            batch["KL_completion_labels"])
+                            batch["KL_completion_labels"], logps_only = True)
             if kl is None:
                 return original(model, batch)
             KL_logps = kl[0]
@@ -1863,6 +1866,37 @@ def _patch_max_seq_length_alias(config_cls):
     config_cls.__init__ = __init__
 
 
+def _patch_note_unset_max_length(config_cls):
+    """TRL's default looks like a chosen 1024: mark configs built without a length until max_length is assigned."""
+    original = config_cls.__init__
+    if getattr(original, "_unsloth_cpu_notes_length", False):
+        return
+    original_setattr = config_cls.__setattr__
+
+    @functools.wraps(original)
+    def __init__(self, *args, **kwargs):
+        unset = "max_length" not in kwargs and kwargs.get("max_seq_length") is None
+        original(self, *args, **kwargs)
+        if unset:
+            vars(self)["_unsloth_cpu_length_unset"] = True
+
+    def __setattr__(self, name, value):
+        if name == "max_length":
+            vars(self).pop("_unsloth_cpu_length_unset", None)
+        original_setattr(self, name, value)
+
+    __init__._unsloth_cpu_notes_length = True
+    config_cls.__init__ = __init__
+    config_cls.__setattr__ = __setattr__
+
+
+def _default_max_length_to_model(model, training_args):
+    """As on GPU: a max_length the caller did not set is the load's max_seq_length, not TRL's 1024."""
+    length = getattr(model, "max_seq_length", None)
+    if isinstance(length, int) and length > 0 and vars(training_args).get("_unsloth_cpu_length_unset", False):
+        vars(training_args)["max_length"] = length
+
+
 def _sft_loss_takes_num_items(trainer):
     """The CPU SFT loss (chunked CE or TRL's fused LM head) divides by num_items_in_batch itself, whatever the
     model's accepts_loss_kwargs says."""
@@ -1886,6 +1920,52 @@ def _count_items_for_sft_loss(trainer):
         return False
     trainer.model_accepts_loss_kwargs = True
     return True
+
+
+def _tokenize_text_row(example, tokenizer, field, eos, ends, auto_eos):
+    text = example[field]
+    bos = tokenizer.bos_token
+    add_special_tokens = not (bos and text.startswith(bos))
+    # A tokenizer appending EOS itself only does so with add_special_tokens on.
+    if eos and not (auto_eos and add_special_tokens) and not text.rstrip().endswith(ends):
+        text = text + eos
+    return {"input_ids": tokenizer(text, add_special_tokens = add_special_tokens)["input_ids"]}
+
+
+def _tokenize_text_rows(dataset, processing_class, args, formatting_func):
+    """Text rows tokenized as the GPU route's sft_prepare_dataset: no second BOS on text starting with one, no EOS
+    after a trailing special token (ChatML ends `<|im_end|>\n`). TRL still builds labels, truncates and packs."""
+    from datasets import Dataset
+    from transformers import PreTrainedTokenizerBase
+    from trl.data_utils import is_conversational
+    field = getattr(args, "dataset_text_field", None) or "text"
+    columns = getattr(dataset, "column_names", None)
+    first = next(iter(dataset), {}) if isinstance(columns, list) else {}
+    # TRL tokenizes prompt / completion and conversational columns ahead of `text` (completion / assistant masks).
+    if (
+        formatting_func is not None
+        or "prompt" in first
+        or is_conversational(first)
+        or (getattr(args, "dataset_kwargs", None) or {}).get("skip_prepare_dataset")
+        or not isinstance(processing_class, PreTrainedTokenizerBase)
+        or not isinstance(columns, list)
+        or field not in columns
+        or "input_ids" in columns
+        or not isinstance(first.get(field), str)
+    ):
+        return dataset
+    eos = processing_class.eos_token
+    ends = tuple(t for t in processing_class.all_special_tokens if isinstance(t, str) and t)
+    ends += tuple(str(t) for t in processing_class.added_tokens_decoder.values() if getattr(t, "special", False))
+    auto_eos = False
+    if eos:
+        ends += (eos,)
+        auto_eos = processing_class("a")["input_ids"][-1:] == [processing_class.eos_token_id]
+    fn_kwargs = {"tokenizer": processing_class, "field": field, "eos": eos, "ends": ends, "auto_eos": auto_eos}
+    map_kwargs = {"fn_kwargs": fn_kwargs}
+    if isinstance(dataset, Dataset):
+        map_kwargs["num_proc"] = args.dataset_num_proc
+    return dataset.map(_tokenize_text_row, **map_kwargs)
 
 
 def _make_cpu_sft_trainer(base):
@@ -1950,6 +2030,8 @@ def _make_cpu_sft_trainer(base):
             # (under spawn its child re-imports an unguarded __main__): stock TRL must see None while it maps.
             training_args = kwargs.get("args", args[1] if len(args) > 1 else None)
             if training_args is not None:
+                if "max_seq_length" not in legacy:
+                    _default_max_length_to_model(kwargs.get("model", args[0] if args else None), training_args)
                 _check_cpu_packing(kwargs.get("model", args[0] if args else None), training_args)
                 _auto_cpu_gradient_checkpointing(kwargs.get("model", args[0] if args else None), training_args,
                                                  kwargs.get("compute_loss_func") is not None)
@@ -1964,6 +2046,12 @@ def _make_cpu_sft_trainer(base):
                     training_args.dataset_num_proc = num_proc
             _count_items_for_sft_loss(self)
             _install_compile_gate(self)
+
+        def _prepare_dataset(self, dataset, processing_class, args, packing, formatting_func, dataset_name):
+            from unsloth_zoo.dataset_utils import rank_zero_first
+            with rank_zero_first(dataset):
+                dataset = _tokenize_text_rows(dataset, processing_class, args, formatting_func)
+            return super()._prepare_dataset(dataset, processing_class, args, packing, formatting_func, dataset_name)
 
     # Pickled by reference: by value (TRL's tokenize map, dataset_num_proc > 1) fails on torch config modules.
     SFTTrainer.__module__ = __name__
@@ -1988,14 +2076,18 @@ def _patch_cpu_preference_reference(cls):
     if getattr(init, "_unsloth_cpu_reference", False):
         return
     code = getattr(inspect.unwrap(init), "__code__", None)
-    if code is None or "create_model_from_path" not in code.co_names:
+    # GRPO / RLOO before TRL 0.26 / 0.27 reload through architecture.from_pretrained.
+    if code is None or not {"create_model_from_path", "from_pretrained"} & set(code.co_names):
         return
 
     @functools.wraps(init)
     def wrapped(self, *args, **kwargs):
         init(self, *args, **kwargs)
         model = args[0] if args else kwargs.get("model")
-        explicit = args[1] if len(args) > 1 else kwargs.get("ref_model")
+        # GRPO / RLOO take reward_funcs second and have no ref_model parameter.
+        explicit = kwargs.get("ref_model")
+        if len(args) > 1 and code.co_varnames[2:3] == ("ref_model",):
+            explicit = args[1]
         ref = getattr(self, "ref_model", None)
         if (
             explicit is not None
@@ -2073,10 +2165,11 @@ def install_cpu_training_defaults():
             _patch_post_init(cls)
     if getattr(trl, "SFTConfig", None) is not None:
         _patch_max_seq_length_alias(trl.SFTConfig)
+        _patch_note_unset_max_length(trl.SFTConfig)
     _patch_sft_compute_loss(sft_trainer.SFTTrainer)
     from .ops import patch_trl_fused_lm_head
     patch_trl_fused_lm_head()
-    for name in ("DPOTrainer", "KTOTrainer"):
+    for name in ("DPOTrainer", "KTOTrainer", "GRPOTrainer", "RLOOTrainer"):
         try:
             cls = getattr(trl, name, None)
         except Exception:  # Optional trainer dependencies may be absent.

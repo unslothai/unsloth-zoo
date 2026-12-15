@@ -356,6 +356,20 @@ def test_attended_eos_row_is_not_replayed_to_the_row_without_it(r2, masked):
     assert rr.routing_replay_stats().get("r2_replayed_tokens", 0) == with_eos.numel()
 
 
+@pytest.mark.parametrize("masked", [True, False])
+def test_row_with_attended_eos_is_not_replayed_from_the_row_without_it(r2, masked):
+    model = _model()
+    _install(model)
+    _rollout(model)
+    without = torch.tensor([[7, 9]])
+    with torch.no_grad():
+        model(input_ids = without, attention_mask = torch.ones_like(without) if masked else None)
+    assert rr.routing_replay_stats()["r2_recorded"] == 1
+    with_eos = torch.tensor([[7, PAD, 9]])
+    model(input_ids = with_eos, attention_mask = torch.ones_like(with_eos) if masked else None)
+    assert rr.routing_replay_stats().get("r2_replayed_tokens", 0) == 0
+
+
 @pytest.mark.parametrize("inference", [False, True])
 def test_r2_unpadded_rows_share_the_exact_rows(r2, inference):
     import numpy as np

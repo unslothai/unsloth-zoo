@@ -4567,6 +4567,7 @@ def grpo_fused_policy_loss(
     old_logps, ref_logps, sampling_per_token_logps, completion_input_ids, completion_mask, advantages,
     beta, scaler, loss_kwargs, upstream_scale = None, entropy_weights = None,
     temperature = 1.0, logit_scale_multiply = 0.0, logit_scale_divide = 0.0, logit_softcapping = 0.0,
+    return_entropies = False,
 ):
     """grpo_compute_loss + UnslothGRPOEntropyBonus through fused_linear_grpo_loss, from deferred lm_head inputs.
 
@@ -4601,7 +4602,7 @@ def grpo_fused_policy_loss(
         importance_sampling_ratio = gather(importance_sampling_ratio)
     token_weights = gather(grpo_fused_token_weights(mask, loss_kwargs))
     scaling = scaler.get_scale() if scaler is not None else 1.0
-    loss, logps, _ = fused_linear_grpo_loss(
+    loss, logps, entropies = fused_linear_grpo_loss(
         hidden.unsqueeze(0), lm_head, targets.unsqueeze(0),
         mask = gather(mask, torch.bool), advantages = gather(adv),
         old_logps = gather(old_logps) if old_logps is not None else None,
@@ -4616,7 +4617,6 @@ def grpo_fused_policy_loss(
         temperature = temperature, logit_scale_multiply = logit_scale_multiply,
         logit_scale_divide = logit_scale_divide, logit_softcapping = logit_softcapping,
         scaling = scaling, token_weights = token_weights, rows_per_chunk = -_grpo_max_rows_per_chunk(),
-        # No bonus: decline the entropy (its metric is not read from this route), so the kernels skip it.
         entropy_weights = gather(entropy_weights) if entropy_weights is not None else None,
         return_entropy = entropy_weights is not None,
     )
@@ -4624,6 +4624,11 @@ def grpo_fused_policy_loss(
     new_logprobs = torch.zeros(B * W + 1, device = device, dtype = torch.float32).index_put(
         (slots,), logps[0],
     )[:-1].view(B, W).to(completion_mask.device)  # metrics on the inputs' device (lm_head may sit elsewhere)
+    new_entropies = None
+    if return_entropies and entropy_weights is not None and entropies is not None:
+        new_entropies = torch.zeros(B * W + 1, device = device, dtype = torch.float32).index_put(
+            (slots,), entropies[0].detach().to(torch.float32),
+        )[:-1].view(B, W).to(completion_mask.device)
     with torch.no_grad():
         _, completion_length, mean_kl, delta, flat_is_ratio, coef_1, _ = grpo_compute_loss(
             ref_logps, new_logprobs, old_logps, sampling_per_token_logps, completion_input_ids, completion_mask,
@@ -4632,6 +4637,8 @@ def grpo_fused_policy_loss(
     if sampling_per_token_logps is None:
         delta = flat_is_ratio = None
     GRPO_FUSED_ROUTE_STATS["fused"] += 1
+    if return_entropies:
+        return loss, completion_length, mean_kl, delta, flat_is_ratio, coef_1, new_logprobs, new_entropies
     return loss, completion_length, mean_kl, delta, flat_is_ratio, coef_1, new_logprobs
 pass
 RL_REPLACEMENTS["grpo_fused_policy_loss"] = grpo_fused_policy_loss
@@ -6632,11 +6639,12 @@ def grpo_accumulated_loss(
                 )
             try:
                 with autocaster:
-                    loss, completion_length, mean_kl, delta, flat_is_ratio, coef_1, new_logprobs = _grpo_fused_policy_loss(
+                    loss, completion_length, mean_kl, delta, flat_is_ratio, coef_1, new_logprobs, new_entropies = _grpo_fused_policy_loss(
                         _fused_items, lm_head, lm_head_bias, total_rows, _fused_W,
                         old_logps, ref_logps, sampling_per_token_logps, completion_input_ids, completion_mask,
                         advantages, trainer.beta, trainer.accelerator.scaler, kwargs, upstream_scale, _fused_ent_w,
                         temperature, logit_scale_multiply, logit_scale_divide, logit_softcapping,
+                        return_entropies = True,
                     )
                 _fused_done = True
             except torch.cuda.OutOfMemoryError:

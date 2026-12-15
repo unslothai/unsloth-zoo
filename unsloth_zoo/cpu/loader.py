@@ -24,7 +24,9 @@ import itertools
 import json
 import os
 import re
+import shutil
 import sys
+import tempfile
 import types
 import warnings
 import weakref
@@ -417,8 +419,12 @@ def _fp32_model_fits(model_name, token, revision, trust_remote_code, resize_voca
 
 
 def _merged_16bit_dtype(model):
+    """Prefer the checkpoint's own 16-bit dtype: float16 would turn bfloat16 values past 65504 into inf."""
     if getattr(model, "_unsloth_cpu_requested_dtype", None) == torch.bfloat16:
         return torch.bfloat16
+    checkpoint = getattr(model, "_unsloth_cpu_checkpoint_dtype", None)
+    if checkpoint in (torch.bfloat16, torch.float16):
+        return checkpoint
     return torch.bfloat16 if cpu_bf16_supported() else torch.float16
 
 
@@ -454,6 +460,23 @@ def _checkpoint_dtype(model_name, **kwargs):
     except Exception:
         return None
     return _config_dtype(config)
+
+
+def _stored_checkpoint_dtype(model_name, **kwargs):
+    """_checkpoint_dtype from the raw config.json: AutoConfig with trust_remote_code would run the config's code
+    again, without the caller's code_revision pin."""
+    try:
+        from transformers import PretrainedConfig
+        config, _ = PretrainedConfig.get_config_dict(model_name, **kwargs)
+    except Exception:
+        return None
+    for cfg in (config, config.get("text_config") or {}):
+        value = cfg.get("dtype") or cfg.get("torch_dtype")
+        if isinstance(value, str):
+            value = getattr(torch, value.replace("torch.", ""), None)
+        if isinstance(value, torch.dtype):
+            return value
+    return None
 
 
 def _config_dtype(config):
@@ -1470,6 +1493,8 @@ class FastCPUModel:
                 use_4bit, skipped_4bit = False, "bnb_load_failed"
                 model = _causal_lm_from_pretrained(model_name, load_kwargs, kwargs)
         _drop_reverse_fp8_conversions(model)
+        model._unsloth_cpu_checkpoint_dtype = _stored_checkpoint_dtype(model_name, token = token, revision = revision,
+                                                                       **probe_kwargs)
         # The load may import a modeling module for the first time (Unsloth's native DeepSeek-V4.1 is imported
         # lazily): its device-independent patches (checkpoint replay, config aliases) apply only once it exists.
         from . import runtime as _runtime
@@ -3024,6 +3049,9 @@ def _merged_save_method(save_method, kwargs):
 def save_pretrained_merged(self, save_directory, tokenizer = None, save_method = "merged_16bit", **kwargs):
     """CPU save_pretrained_merged: "lora" (adapters) or "merged_16bit" (float32 with dtype = torch.float32)."""
     _check_save_method(save_method)
+    if kwargs.pop("push_to_hub", False):
+        # As on GPU, save_directory is then the Hub repo id; push_to_hub_merged reads dtype itself.
+        return push_to_hub_merged(self, save_directory, tokenizer, save_method, **kwargs)
     save_method = _merged_save_method(save_method, kwargs)
     for key in ("maximum_memory_usage", "temporary_location", "max_shard_size_gb"):
         kwargs.pop(key, None)
@@ -3078,22 +3106,42 @@ from unsloth_zoo.llama_cpp import loaded_remote_code as _loaded_remote_code  # n
 from unsloth_zoo.llama_cpp import converter_remote_code_guard as _converter_remote_code  # noqa: E402
 
 
-def save_pretrained_gguf(self, save_directory, tokenizer = None, quantization_method = "q8_0", **kwargs):
+def save_pretrained_gguf(self, save_directory, tokenizer = None, quantization_method = "q8_0", imatrix_file = None, **kwargs):
     """Merge to 16-bit, then llama.cpp's converter (+ llama-quantize for k-quants). Returns the GGUF paths."""
-    from unsloth_zoo.llama_cpp import install_llama_cpp, convert_to_gguf, quantize_gguf
+    if kwargs.get("push_to_hub"):
+        raise NotImplementedError(
+            "Unsloth (CPU): save_pretrained_gguf(push_to_hub = True) is not supported on CPU and would only write local files. "
+            "Export locally, then upload the GGUF files with huggingface_hub."
+        )
 
     methods = [quantization_method] if isinstance(quantization_method, str) else list(quantization_method)
     # Unsloth's GGUF aliases, as on the GPU save path.
     aliases = {"not_quantized": "bf16", "fast_quantized": "q8_0", "quantized": "q4_k_m", "none": "q8_0"}
     methods = list(dict.fromkeys(aliases.get(str(m).lower(), str(m).lower()) for m in methods))
-    from unsloth_zoo.llama_cpp import quant_requires_imatrix
+    from unsloth_zoo.llama_cpp import quant_requires_imatrix, resolve_imatrix_file, imatrix_repo_candidates
     needs_imatrix = [m for m in methods if quant_requires_imatrix(m)]
-    if needs_imatrix:
-        # Fail before the merge and conversion, not after them.
+    # Everything below fails before the merge and conversion, not after them.
+    if needs_imatrix and not imatrix_file:
         raise NotImplementedError(
-            f"Unsloth (CPU): {needs_imatrix} need an importance matrix, which the CPU GGUF export does not build. "
-            "Use q4_k_m / q5_k_m / q8_0 / bf16, or quantize the bf16 GGUF with llama-quantize --imatrix."
+            f"Unsloth (CPU): {needs_imatrix} need an importance matrix. Pass imatrix_file=True to fetch the upstream "
+            "Unsloth imatrix, imatrix_file='/path/to/imatrix' to use your own, or use q4_k_m / q5_k_m / q8_0 / bf16."
         )
+    if imatrix_file and all(m in ("bf16", "f16", "f32", "q8_0") for m in methods):
+        _print(f"imatrix_file is ignored: {', '.join(methods)} is written without a llama-quantize pass.")
+        imatrix_file = None
+    names = [getattr(c, "base_model_name_or_path", None) for c in (getattr(self, "peft_config", None) or {}).values()]
+    names.append(getattr(getattr(self, "config", None), "_name_or_path", None))
+    imatrix_dir = tempfile.mkdtemp(prefix = "unsloth_imatrix_") if imatrix_file else None
+    try:
+        imatrix = resolve_imatrix_file(imatrix_file, imatrix_dir, imatrix_repo_candidates(names), kwargs.get("token"))
+        return _save_gguf(self, save_directory, tokenizer, methods, imatrix)
+    finally:
+        if imatrix_dir is not None:
+            shutil.rmtree(imatrix_dir, ignore_errors = True)
+
+
+def _save_gguf(self, save_directory, tokenizer, methods, imatrix):
+    from unsloth_zoo.llama_cpp import install_llama_cpp, convert_to_gguf, quantize_gguf
     os.makedirs(save_directory, exist_ok = True)
     merged_directory = os.path.join(save_directory, "merged_16bit")
     # Merged weights stay fp32 so converter casts once; fp16 (no native bf16) clips bf16 range.
@@ -3129,7 +3177,8 @@ def save_pretrained_gguf(self, save_directory, tokenizer = None, quantization_me
         target = first_file.replace(f".{first.upper()}.gguf", f".{method.upper()}.gguf")
         if target == first_file:
             target = os.path.join(save_directory, f"{base_name}.{method.upper()}.gguf")
-        quantize_gguf(first_file, target, method, quantizer_location = quantizer, print_output = False)
+        quantize_gguf(first_file, target, method, quantizer_location = quantizer, print_output = False,
+                      **({} if imatrix is None else {"imatrix": imatrix}))
         results.append(target)
     if first not in methods:
         # The bf16 GGUF only fed llama-quantize; drop it (all shards) like the GPU export does.

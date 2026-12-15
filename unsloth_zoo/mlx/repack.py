@@ -5155,6 +5155,7 @@ def repack_target(model):
         if state.get("_unsloth_repack_done") or not _target_repackable(model):
             return
         state["_unsloth_repack_done"] = True
+        inference.invalidate_inference_scopes(model)
         inference._release_kept_moe_plans(model)   # their references would fail every projection's ownership check
         _, verifier, languages, covered = inference._lane_coverage(model, None)
         bindings = inference._resolved_bindings(inference._NAX_QMM_CONTRACT)

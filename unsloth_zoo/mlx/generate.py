@@ -1305,6 +1305,9 @@ def _restore_training_flags(states: Sequence[tuple[Any, bool]]):
         raise first_error
 
 
+_METAL_LIMIT_PROBES: dict[str, int] = {}
+
+
 def _snapshot_metal_limits() -> dict[str, int]:
     """Read process-global Metal limits through their return-previous setters."""
 
@@ -1316,9 +1319,12 @@ def _snapshot_metal_limits() -> dict[str, int]:
     try:
         for name in ("memory", "cache", "wired"):
             setter = getattr(mx, f"set_{name}_limit")
-            previous = setter(0)
-            snapshot[name] = int(previous)
-            setter(previous)
+            # Probe with the last value read, a no-op while it holds: a 0 probe of a held wired limit unwires the model.
+            probe = _METAL_LIMIT_PROBES.get(name, 0)
+            previous = setter(probe)
+            snapshot[name] = _METAL_LIMIT_PROBES[name] = int(previous)
+            if previous != probe:
+                setter(previous)
     except BaseException:
         _restore_metal_limits(snapshot)
         raise
@@ -1380,14 +1386,15 @@ def generation_mode(model, int8_prefill = None, call = None, ane_prefill = None,
     try:
         if _GENERATION_MODE_DEPTH == 0:
             _GENERATION_LIMIT_SNAPSHOT = _snapshot_metal_limits()
-        from .inference import _fusion_modules, inference_scopes
+        from .inference import _RESIDENT_SCOPES, _fusion_modules, inference_scopes
         from .utils import gradient_checkpointing_bypassed
-        # One walk serves the flags and every scope: eval and the scopes leave the module graph alone.
-        modules = tuple(_fusion_modules(model, None))
-        training_states = _snapshot_training_flags([module for _, module in modules] or [model])
         switch = _require_evaluable(model)
-        if not _already_evaluating(model, modules, training_states):
-            switch()
+        modules = None
+        if getattr(model, "__dict__", {}).get(_RESIDENT_SCOPES) is None or getattr(model, "training", True):
+            modules = tuple(_fusion_modules(model, None))
+            training_states = _snapshot_training_flags([module for _, module in modules] or [model])
+            if not _already_evaluating(model, modules, training_states):
+                switch()
         _GENERATION_MODE_DEPTH += 1
         entered = True
         with inference_scopes(model, call, int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify,
@@ -3477,6 +3484,11 @@ class _VLMBatchAdapter:
         # Set unconditionally: chunked-prefill embeds before the generator exists, so the limit
         # cannot wait.
         stream = getattr(module, "generation_stream", None)
+        from .inference import _sized_wired_limit
+
+        sized = _sized_wired_limit(module.wired_limit, self.model, [stream] if stream else None)
+        if sized is not None:
+            return sized
         try:
             return module.wired_limit(self.model, [stream] if stream else None)
         except TypeError:

@@ -1,4 +1,4 @@
-"""Tests scripts/lint_workflow_triggers.py against GHSA-g7cv-rxg3-hmpx (TanStack)-class vectors: pull_request_target
+"""Tests scripts/lint_workflow_triggers.py against TanStack-class vectors: pull_request_target
 (fork PRs run in base context) and shared PR/publish cache keys."""
 
 from __future__ import annotations
@@ -49,7 +49,7 @@ def test_lint_rejects_pull_request_target(tmp_path):
     proc = _run(wf)
     assert proc.returncode == 1
     assert "BANNED trigger 'pull_request_target'" in proc.stderr
-    assert "GHSA-g7cv-rxg3-hmpx" in proc.stderr
+    assert "fork PRs run in base-repo context" in proc.stderr
 
 
 def test_lint_rejects_unjustified_workflow_run(tmp_path):

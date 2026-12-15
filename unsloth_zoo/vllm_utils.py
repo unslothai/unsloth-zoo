@@ -1910,10 +1910,15 @@ def patch_vllm_enable_sleep_mode():
             ) from e
     else:
         # Every other device (incl. Ascend NPU) keeps the CUDA route it always took.
-        from vllm.device_allocator.cumem import (
-            CuMemAllocator as MemAllocator, AllocationData, unmap_and_release,
-            create_and_map, libcudart,
-        )
+        import vllm.device_allocator.cumem as _cumem
+        from vllm.device_allocator.cumem import CuMemAllocator as MemAllocator, AllocationData, libcudart
+        # vLLM >= 0.35 moved the module level helpers onto CuMemAllocator as static methods.
+        unmap_and_release = getattr(_cumem, "unmap_and_release", None) or MemAllocator._unmap_and_release
+        create_and_map = getattr(_cumem, "create_and_map", None) or MemAllocator._create_and_map
+    try:
+        from vllm.device_allocator import DEFERRABLE_TAGS
+    except ImportError:
+        DEFERRABLE_TAGS = ("weights", "kv_cache")
     try:
         from vllm.utils import is_pin_memory_available
     except:
@@ -2019,7 +2024,8 @@ def patch_vllm_enable_sleep_mode():
             if hasattr(data, "is_asleep") and not data.is_asleep:
                 # vLLM >= 0.34: still mapped, mapping it again would fail.
                 continue
-            if tags is None or data.tag in tags:
+            # Non-deferrable tags must be restored here: vLLM's untagged wake_up is a no-op after TRL's staged wakes.
+            if tags is None or data.tag in tags or data.tag not in DEFERRABLE_TAGS:
                 handle = data.handle
                 if DEVICE_TYPE == "xpu": create_and_map(handle)
                 else: _cumem_create_and_map(handle, create_and_map)
@@ -3466,6 +3472,7 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
 
         ## FP8 weights (BlockQuantized only for now)
         if qweight.dtype == torch.float8_e4m3fn:
+            qweight.requires_grad_(False)
             if hasattr(proj, 'weight_scale'):
                 weight_scale = proj.weight_scale
             elif hasattr(proj, 'weight_scale_inv'):
@@ -3475,6 +3482,7 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
 
             offsets = [0] + proj.logical_widths # [q, k, v] sizes
             offsets = np.cumsum(offsets)
+            dim_offsets = offsets
             scale_suffix = '.weight_scale'
             if weight_scale.ndim == 2:
                 # A block scale over in_features <= block is [n, 1] like per-row, so check vLLM's block flag first.
@@ -3515,10 +3523,8 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
 
             state_dict[prefix + scale_suffix] = weight_scale
             quant_state_dict[prefix + scale_suffix] = weight_scale
-
         # Handle quantized weights
-        quant_states = getattr(qweight, "bnb_quant_state", None)
-        if quant_states is not None:
+        elif (quant_states := getattr(qweight, "bnb_quant_state", None)) is not None:
             offsets = qweight.bnb_shard_offsets
             if slice_weights:
                 weight = qweight[offsets[kk] : offsets[kk + 1]]
@@ -4356,6 +4362,7 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
     quantization_config = getattr(config, "quantization_config", {})
     quant_method = get_quant_type(config)
     kwargs = dict()
+    ct_channel_fp8 = False
     compute_dtype = dtype  # Do not use config file's dtype!
     _swap_in_fp8_experts(new_model, quant_state_dict, config)
 
@@ -4387,6 +4394,11 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
                 weights = group_0.get('weight', None) if group_0 else None
                 block_size = weights.get('block_size', block_size) if weights else block_size
                 kwargs['block_size'] = block_size
+                ct_channel_fp8 = any(
+                    isinstance(group, dict) and isinstance(group.get('weights'), dict)
+                    and group['weights'].get('strategy') == 'channel'
+                    for group in (config_groups or {}).values()
+                )
                 try:
                     from transformers.integrations.finegrained_fp8 import FP8Linear # This has patched forward pass for LoRA and training support. Patched in unsloth/kernels/fp8.py
                 except:
@@ -4501,6 +4513,10 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
                     kwargs.setdefault("block_size", [128, 128])
                     # Keep the [N, 1] shape: Unsloth's row kernels (weight_dequant, fp8_linear) key on it.
                     online_row_fp8 = fp8_weight_scale.ndim == 2 and fp8_weight_scale.shape[1] == 1
+                elif ct_channel_fp8 and fp8_weight_scale.ndim == 2 and fp8_weight_scale.shape[1] == 1:
+                    from transformers.integrations.fbgemm_fp8 import FbgemmFp8Linear
+                    kwargs.setdefault("input_scale_ub", None)
+                    online_row_fp8 = True
                 else:
                     online_row_fp8 = False
                 if fp8_weight_scale.ndim == 1 or online_row_fp8:
@@ -8529,6 +8545,7 @@ def load_vllm(
             )
             if gemma4_bnb_quantization_config is not None:
                 engine_args["hf_overrides"] = {
+                    **engine_args.get("hf_overrides", {}),
                     "quantization_config": gemma4_bnb_quantization_config,
                 }
 
@@ -8583,7 +8600,7 @@ def load_vllm(
                     "quantization_config_dict_json": json.dumps(config_to_dict(torchao_config)),
                 }
                 engine_args["quantization"] = "torchao"
-                engine_args["hf_overrides"] = hf_overrides
+                engine_args["hf_overrides"] = {**engine_args.get("hf_overrides", {}), **hf_overrides}
 
         # NVFP4 compressed-tensors: roll out W4A16 like the trainer (UNSLOTH_VLLM_NVFP4_A16=0 keeps W4A4), and keep
         # the compressed-tensors weights at load so the training model shares them instead of loading them again.
@@ -9425,7 +9442,7 @@ def _is_moe_per_expert_lora_key(key):
 
 
 def _require_safe_adapter_bin_load(bin_path):
-    # torch < 2.6 runs code from a crafted pickle even with weights_only=True (CVE-2025-32434).
+    # torch < 2.6 runs code from a crafted pickle even with weights_only=True.
     # All Unsloth Zoo code licensed under LGPLv3
     from packaging.version import Version
     if Version(str(torch.__version__)).release < (2, 6):
