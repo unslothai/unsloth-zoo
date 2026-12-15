@@ -1061,11 +1061,15 @@ def _probe_cases():
         yield q, k, v, mx.take_along_axis(picks, shuffle, axis = -1), ends
 
 
-def _assert_rounding_close(got, want, case):
+def rounding_close(got, want):
+    """Whether `got` differs from `want` (same dtype) only by rounding: fp32 summation order (the tensor units also round
+    P's last bits), so nearly every output matches."""
     error = mx.abs(got.astype(mx.float32) - want.astype(mx.float32)).max().item()
-    assert error <= 0.02 * mx.abs(want.astype(mx.float32)).max().item(), (case, error)
-    # Only rounding differs (fp32 summation order; the tensor units also round P's last bits), so nearly every bf16 output matches.
-    assert mx.mean(got == want).item() >= 0.99, case
+    return error <= 0.02 * mx.abs(want.astype(mx.float32)).max().item() and mx.mean(got == want).item() >= 0.99
+
+
+def _assert_rounding_close(got, want, case):
+    assert rounding_close(got, want), (case, mx.abs(got.astype(mx.float32) - want.astype(mx.float32)).max().item())
 
 
 def _probe_prefill(attend):

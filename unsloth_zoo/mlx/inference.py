@@ -6793,6 +6793,124 @@ def _plain_moe_kernels(rows = False):
         return None
 
 
+# Fast Verify's routed down on SIMD-group matrices (GPUs without tensor units): each expert of the block runs once over
+# every route that picks it, with its rows padded to 8, so its weights are read and dequantized once per block.
+_UNION_DOWN_HEADER = r"""
+#include <metal_simdgroup_matrix>
+// 16 consecutive affine codes of an output row from `p`: lo(t) is code t, hi(t) code 8 + t.
+template <int BITS>
+struct Codes16 {
+  ulong lo_bits, hi_bits;
+  void load(const device uint8_t* p) {
+    const device ushort* s = (const device ushort*)p;   // 2 * BITS bytes, two-byte aligned
+    ulong q[2] = {0, 0};
+    UNROLL for (int i = 0; i < BITS; ++i) q[i / 4] |= ulong(s[i]) << (16 * (i % 4));
+    if (BITS == 8) {
+      lo_bits = q[0]; hi_bits = q[1];
+    } else {
+      lo_bits = q[0] & ((1ul << (8 * BITS)) - 1);
+      hi_bits = (q[0] >> (8 * BITS)) | (BITS > 4 ? q[1] << (64 - 8 * BITS) : 0ul);
+    }
+  }
+  uint lo(uint t) const { return uint(lo_bits >> (BITS * t)) & ((1u << BITS) - 1); }
+  uint hi(uint t) const { return uint(hi_bits >> (BITS * t)) & ((1u << BITS) - 1); }
+};
+
+// C^T = W X^T over K for outputs [n0, n0 + 8) and the tile's rows ra (B column fn) and rb (fn + 1), zero when absent:
+// lane (fm, fn) dequantizes output fm's codes from 64g + 8fn into its A elements, two per step t (codes t and 8 + t),
+// and holds rows' activations at 64g + 8fm + t. Every row of every tile takes this arithmetic.
+template <typename T, int BITS, int GS, int K>
+METAL_FUNC simdgroup_float8x8 union_down_tile(const device uint8_t* w, const device T* s, const device T* b, const device T* x,
+                                              uint ra, uint rb, bool va, bool vb, uint n, uint fm, uint fn) {
+  constexpr uint ROW = K * BITS / 8;
+  typedef vec<T, 4> v4;
+  simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  for (uint g = 0; g < K / 64; ++g) {
+    Codes16<BITS> c;
+    const uint k = 64 * g + 8 * fn;
+    c.load(w + n * ROW + k * BITS / 8);
+    const float scale = float(s[n * (K / GS) + k / GS]), bias = float(b[n * (K / GS) + k / GS]);
+    const uint j = 64 * g + 8 * fm;
+    const v4 a0 = va ? *(const device v4*)(x + ra * K + j) : v4(0), a1 = va ? *(const device v4*)(x + ra * K + j + 4) : v4(0);
+    const v4 b0 = vb ? *(const device v4*)(x + rb * K + j) : v4(0), b1 = vb ? *(const device v4*)(x + rb * K + j + 4) : v4(0);
+    UNROLL for (uint t = 0; t < 8; ++t) {
+      simdgroup_float8x8 rows, weights;
+      rows.thread_elements()[0] = float(t < 4 ? a0[t] : a1[t - 4]);
+      rows.thread_elements()[1] = float(t < 4 ? b0[t] : b1[t - 4]);
+      weights.thread_elements()[0] = fma(float(c.lo(t)), scale, bias);
+      weights.thread_elements()[1] = fma(float(c.hi(t)), scale, bias);
+      simdgroup_multiply_accumulate(acc, weights, rows, acc);
+    }
+  }
+  return acc;
+}
+"""
+
+_UNION_DOWN_SOURCE = r"""
+const uint lane = thread_index_in_simdgroup;
+const uint fm = (lane >> 2 & 4) | (lane >> 1 & 3);
+const uint fn = ((lane >> 2 & 2) | (lane & 1)) * 2;
+const uint n0 = (threadgroup_position_in_grid.x * SG + simdgroup_index_in_threadgroup) * 8;
+const uint tile = threadgroup_position_in_grid.y;
+if (tile == 0) {   // the shared expert: every row
+  const simdgroup_float8x8 acc = union_down_tile<T, CDBITS, CDGS, I>(
+      (const device uint8_t*)cw, cs, cb, h, fn * (TOP + 1) + TOP, (fn + 1) * (TOP + 1) + TOP, fn < ROWS, fn + 1 < ROWS, n0 + fm, fm, fn);
+  UNROLL for (uint j = 0; j < 2; ++j) if (fn + j < ROWS) p[(ROWS * TOP + fn + j) * H + n0 + fm] = T(acc.thread_elements()[j]);
+  return;
+}
+const uint t = tile - 1, count = counts[t];
+if (count == 0) return;
+const uint e = experts[t];
+const uint qa = fn < count ? routes[t * ROWS + fn] : 0, qb = fn + 1 < count ? routes[t * ROWS + fn + 1] : 0;
+const simdgroup_float8x8 acc = union_down_tile<T, DBITS, DGS, I>(
+    (const device uint8_t*)(w + e * w_strides[0]), s + e * s_strides[0], b + e * b_strides[0], h,
+    (qa / TOP) * (TOP + 1) + qa % TOP, (qb / TOP) * (TOP + 1) + qb % TOP, fn < count, fn + 1 < count, n0 + fm, fm, fn);
+UNROLL for (uint j = 0; j < 2; ++j) {
+  if (fn + j < count) {
+    const uint q = j ? qb : qa;
+    p[q * H + n0 + fm] = T(acc.thread_elements()[j]) * scores[q];
+  }
+}
+"""
+
+# The plan's down epilogue over the routes' scored products: slot order, then the gated shared expert.
+_UNION_COMBINE_SOURCE = r"""
+const uint i = thread_position_in_grid.x;
+if (i >= ROWS * H) return;
+const uint r = i / H, n = i % H;
+y[i] = shared_add(slot_sum<T>(p + r * TOP * H + n, H, TOP), shared_scale[r], p[(ROWS * TOP + r) * H + n]);
+"""
+
+# Simdgroups per union down threadgroup, each taking 8 outputs.
+_UNION_DOWN_SIMDGROUPS = 4
+# Fast Verify blocks from this many rows take the union down; on M3 Max narrower ones gain nothing by it.
+_UNION_DOWN_MIN_ROWS = 6
+_UNION_MOE_VERDICTS = {}
+
+
+@functools.cache
+def _union_down_kernels():
+    """The grouped map (each expert's routes as one tile), the union down and its combine, or None."""
+    if not _simd_matrix_gpu() or _plain_moe_kernels(True) is None:
+        return None
+    try:
+        tiles = mx.fast.metal_kernel(name = "unsloth_moe_grouped_map", input_names = ["inds"],
+                                     output_names = ["experts", "routes", "counts"], source = _GROUPED_MAP)
+        header = '#define UNROLL _Pragma("clang loop unroll(full)")\n' + _SLOTS + _UNION_DOWN_HEADER
+        options = {"math_mode": "safe"}
+        pragma = "#pragma clang fp contract(off) reassociate(off)\n"
+        down = mx.fast.metal_kernel(
+            name = "unsloth_verify_moe_union_down", ensure_row_contiguous = False,
+            input_names = ["h", "experts", "routes", "counts", "scores", "w", "s", "b", "cw", "cs", "cb"],
+            output_names = ["p"], header = header, compile_options = options, source = pragma + _UNION_DOWN_SOURCE)
+        combine = mx.fast.metal_kernel(
+            name = "unsloth_verify_moe_union_combine", input_names = ["p", "shared_scale"], output_names = ["y"],
+            header = header, compile_options = options, source = pragma + _UNION_COMBINE_SOURCE)
+        return tiles, down, combine
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
 # (gate/up rows per simdgroup, gate/up simdgroups, down rows per simdgroup); tiling never changes a row's arithmetic.
 _PLAIN_MOE_DECODE_TILES = (2, 2, 1)
 _PLAIN_MOE_VERIFY_TILES = (4, 4, 8)
@@ -7213,6 +7331,8 @@ class _PlainMoE:
         mx.eval(routed)
         self.first_weights = (*routed[0], *routed[1], *self.weights[3], *self.weights[4], *self.weights[6])
         self.last_weights = (*routed[2], *self.weights[5])
+        self.union_down = (all(p.group_size in (32, 64, 128) for p in (r_down, c_down)) and not self.width % 64
+                           and not self.hidden % (8 * _UNION_DOWN_SIMDGROUPS) and _union_down_kernels() is not None)
         self.configure_rows(rows)
 
     def for_rows(self, rows):
@@ -7257,6 +7377,21 @@ class _PlainMoE:
                                 output_shapes = [(1, rows, self.top_k)] * 2, output_dtypes = [mx.uint32, self.dtype])
         self.last.update(template = [*self.geometry[1], ("DR", down_rows)], grid = (32 * (self.hidden // down_rows), slots, rows),
                          output_shapes = [self.shape])
+        self.union, self.union_verdict = None, None
+        if self.union_down and _UNION_DOWN_MIN_ROWS <= rows <= 8:   # a tile holds 8 routes, one per B column
+            routes, top, simdgroups = rows * self.top_k, self.top_k, _UNION_DOWN_SIMDGROUPS
+            r_down, c_down = self.projections[2], self.projections[5]
+            common = [("T", self.dtype), ("H", self.hidden), ("I", self.width), ("TOP", top), ("ROWS", rows)]
+            self.union = (
+                dict(template = [("R", routes), ("E", self.block.num_experts), ("TILE", rows)], grid = (self.block.num_experts, 1, 1),
+                     threadgroup = (self.block.num_experts, 1, 1), output_shapes = [(routes,), (routes * rows,), (routes,)],
+                     output_dtypes = [mx.uint32] * 3),
+                dict(template = [*common, ("SG", simdgroups), ("DBITS", r_down.bits), ("DGS", r_down.group_size),
+                                 ("CDBITS", c_down.bits), ("CDGS", c_down.group_size)],
+                     grid = (32 * self.hidden // (8 * simdgroups), simdgroups * (1 + routes), 1), threadgroup = (32, simdgroups, 1),
+                     output_shapes = [(routes + rows, self.hidden)], output_dtypes = [self.dtype]),
+                dict(template = common, grid = (rows * self.hidden, 1, 1), threadgroup = (256, 1, 1),
+                     output_shapes = [self.shape], output_dtypes = [self.dtype]))
 
     def share(self, shared):
         self.shared = shared
@@ -7281,7 +7416,7 @@ class _PlainMoE:
                 and _bindings_intact(self.bindings) and _bindings_intact(self.shared_bindings)
                 and all(all(map(disjoint, spaces)) or _bindings_intact(bindings) for disjoint, spaces, bindings in self.absent))
 
-    def run(self, x):
+    def run(self, x, union = False):
         x = mx.contiguous(x)
         if self.router_kernel is not None:
             # Fresh weight batches avoid qmv_wide and stale views after parameter writes.
@@ -7299,7 +7434,31 @@ class _PlainMoE:
         else:
             inds, scores = self.route(inputs = [logits], **self.routing)
             h, scale = self.gate_up(inputs = [x, inds, *self.first_weights], **self.first)
+            if union:
+                tiles, down, combine = _union_down_kernels()
+                experts, routes, counts = tiles(inputs = [inds.reshape(-1)], **self.union[0])
+                products = down(inputs = [h, experts, routes, counts, scores, *self.last_weights], **self.union[1])[0]
+                return combine(inputs = [products, scale], **self.union[2])[0]
         return self.down(inputs = [h, inds, scores, scale, *self.last_weights], **self.last)[0]
+
+    def _union_call(self, x, native):
+        # Fast Verify only, admitted apart from the plan's bitwise verdict (which Exact relies on).
+        if self.union_verdict is None:
+            key = (self.key, mx.default_device().type)
+            self.union_verdict = os.environ.get("UNSLOTH_MLX_UNION_MOE", "1") != "0" and _UNION_MOE_VERDICTS.get(key)
+            if self.union_verdict is None:
+                _staged_ready()
+        try:
+            if self.union_verdict is None:
+                self.union_verdict = _UNION_MOE_VERDICTS[key] = _union_admitted(self, x, native)
+                if not self.union_verdict:
+                    logger.warning("the union MoE down failed its check against native; the plan stays in use")
+            return self.run(x, union = True) if self.union_verdict else None
+        except (RuntimeError, ValueError, TypeError) as error:
+            _unless_failed_buffer(error)
+            self.union_verdict = False
+            logger.warning("the union MoE down cannot run; the plan stays in use: %s", error)
+            return None
 
     def __call__(self, block, x, native):
         if (x.shape != self.shape or x.dtype != self.dtype or self.verdict is False
@@ -7309,6 +7468,10 @@ class _PlainMoE:
         for disjoint, spaces, bindings in self.absent:
             if not all(map(disjoint, spaces)) and not _bindings_intact(bindings):
                 return None
+        if self.union is not None and getattr(_VERIFY_STATE, "lane", False):
+            output = self._union_call(x, native)
+            if output is not None:
+                return output
         key = None
         if self.verdict is None:
             key = (self.key, mx.default_device().type)   # Device itself hashes by identity
@@ -7332,6 +7495,17 @@ class _PlainMoE:
             logger.warning("the MoE plan cannot run; the native graph stays in use: %s", error)
             return native()
         return candidate
+
+
+def _union_admitted(plan, x, native):
+    """Whether the union down reproduces native to rounding and keeps each row's bits its own: every row's are the same
+    in each place of a block of its copies, where all its experts' tiles are full."""
+    from .attention import rounding_close
+    same = lambda a, b: bool(mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)))
+    candidate, reference = plan.run(x, union = True), native()
+    return _settled(candidate.dtype == reference.dtype and rounding_close(candidate, reference) and all(
+        same(plan.run(mx.broadcast_to(x[:, r : r + 1], x.shape), union = True), mx.broadcast_to(candidate[:, r : r + 1], x.shape))
+        for r in range(x.shape[1])))
 
 
 def _plain_moe_routes(experts, top_k):
@@ -7529,7 +7703,7 @@ class _RoutedExperts:
         if plan.stale:
             if not plan.intact(block):
                 return None
-            plan.verdict = None   # verdicts are per device, which may differ in this scope
+            plan.verdict = plan.union_verdict = None   # verdicts are per device, which may differ in this scope
             plan.share(self.shared or _PlainMoEShared())
             plan.stale = False
         return plan
