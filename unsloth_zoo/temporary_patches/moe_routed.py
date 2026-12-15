@@ -1403,8 +1403,7 @@ def _decline(experts, reason):
 
 
 def _gate_constant(experts, name, default):
-    """GPT-OSS clamp constant as a float. Experts with their own gate store None for "no clipping" (Ling /
-    BailingHybrid's per-layer swiglu limit of 0); those take the own-gate path, which never reads it."""
+    """GPT-OSS clamp constant; None ("no clipping") only occurs on own-gate experts, which never read it."""
     value = getattr(experts, name, None)
     return float(default if value is None else value)
 

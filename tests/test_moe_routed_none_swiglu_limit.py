@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Experts that own their gate may store `limit = None` (transformers' BailingHybridExperts: a per-layer swiglu
-limit of 0 disables clipping). The stacked NF4 plan must not call float(None) on it: the 4-bit forward and the
-LoRA step of every such model died with "float() argument must be ... not 'NoneType'"."""
+"""BailingHybridExperts stores `limit = None` when a layer's swiglu limit is 0; the stacked NF4 plan raised on it."""
 
 from types import SimpleNamespace
 
@@ -27,8 +25,6 @@ routed = pytest.importorskip("unsloth_zoo.temporary_patches.moe_routed")
 
 
 class _OwnGateExperts:
-    """BailingHybridExperts' shape of attributes: own _apply_gate, limit None when clipping is off."""
-
     _unsloth_own_apply_gate = True
 
     def __init__(self, limit):
