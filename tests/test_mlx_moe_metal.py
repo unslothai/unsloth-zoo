@@ -782,6 +782,13 @@ def test_fusion_preserves_outputs_parameters_and_native_class(native, dtype, dim
     assert clears == []  # the scope never clears the allocator other models share
 
 
+def test_inverse_route_permutation_matches_the_argsort_it_replaces():
+    for size, seed in ((64, 0), (2048 * 8, 1), (1000, 2)):
+        order = mx.argsort(mx.random.randint(0, 256, (size,), key = mx.random.key(seed)))
+        inverse = fusion._inverse_permutation(order)
+        assert inverse.dtype == order.dtype and mx.array_equal(inverse, mx.argsort(order)).item()
+
+
 def test_each_contract_resolution_gets_its_own_bindings():
     # one list shared between resolutions would vouch for helpers a cached fused class never captured
     first, second = fusion._moe_switch_specs(), fusion._moe_switch_specs()

@@ -680,7 +680,7 @@ def _fused_moe_gate_up_class(original_class, projection_type, scatter_unsort, de
                 inv_order = token_rows = None
                 if do_sort:   # `_gather_sort` inlined: projections read the token rows through `token_rows`
                     order = mx.argsort(indices.flatten())
-                    inv_order = mx.argsort(order)
+                    inv_order = _inverse_permutation(order)
                     x, idx, token_rows = x.flatten(0, -3), indices.flatten()[order], order // indices.shape[-1]
                 x = self.down_proj(packed.project_activated(x, idx, do_sort, token_rows, self.activation), idx,
                                    sorted_indices = do_sort)
@@ -700,7 +700,7 @@ def _fused_moe_gate_up_class(original_class, projection_type, scatter_unsort, de
             order = mx.argsort(indices.flatten())
             x, idx, token_rows = mx.expand_dims(x, (-2, -3)).flatten(0, -3), indices.flatten()[order], order // indices.shape[-1]
             activated = packed.project_activated(x, idx, True, token_rows, self.activation)
-            inv_order = mx.argsort(order)
+            inv_order = _inverse_permutation(order)
             return self.down_proj(activated, idx, sorted_indices = True), inv_order
 
         _MOE_GATE_UP_CLASSES[key] = type(
@@ -711,6 +711,11 @@ def _fused_moe_gate_up_class(original_class, projection_type, scatter_unsort, de
         _MOE_GENERATED_BINDINGS[_MOE_GATE_UP_CLASSES[key]] = tuple(bindings)
     fused = _MOE_GATE_UP_CLASSES[key]
     return fused if _moe_generated_bindings(fused) is not None else None
+
+
+def _inverse_permutation(order):
+    # A scatter of the positions, not a second sort.
+    return mx.put_along_axis(mx.zeros_like(order), order, mx.arange(order.size, dtype = order.dtype), axis = 0)
 
 
 @contextmanager
