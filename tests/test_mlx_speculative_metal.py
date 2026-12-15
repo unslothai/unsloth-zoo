@@ -3574,6 +3574,35 @@ def test_a_qwen4_trees_offloaded_ple_ids_hash_in_one_launch_bit_for_bit(tmp_path
                 transaction.abort()
                 assert _bits(logits, stock)
             assert hashed == [(5, 1)] * 2 and len(served) == 2 and all(rows is not None for rows in served)
+            monkeypatch.setattr(inference._VERIFY_STATE, "serving", True, raising = False)
+            (wide, _), inputs = _tree_block(QWEN4_TREES[8]), mx.array([ids[1][:8]])
+            ple, run = lm.model.layers[1].ple, _clone(cache)
+            tree = lambda: inference._TreePLE(ple, wide.first(5))
+            assert inference._submit_tree_ple(lm.model, inputs, run[:1], wide) is None
+            assert inference._submit_tree_ple(lm.model, inputs, run, wide) is None
+            inference._TreePLE(ple, wide)._ngram(ngram, inputs, _clone(cache)[1])
+            assert inference._submit_tree_ple(lm.model, inputs, make_prompt_cache(lm), wide) is None
+            with monkeypatch.context() as patch:
+                patch.setattr(ngram.ngram_embedding._tables[-1], "resident", 1)
+                assert inference._submit_tree_ple(lm.model, inputs, run, wide) is None
+            expected = tree()._ngram(ngram, inputs[:, :5], reference := _clone(cache)[1])
+            ahead = inference._submit_tree_ple(lm.model, inputs, run, wide)
+            assert ahead is not None
+            monkeypatch.setattr(inference._VERIFY_STATE, "tree_ple", ahead, raising = False)
+            monkeypatch.setattr(offload.STAGED_FILLS, "fills", [], raising = False)
+            submitted, stage = [], offload._staged_ids
+            monkeypatch.setattr(offload, "_staged_ids", lambda x: submitted.append(x) or stage(x))
+            narrowed, count = tree(), len(hashed)
+            actual = narrowed._ngram(ngram, inputs[:, :5], run[1])
+            offload.STAGED_FILLS.fills.pop()()
+            assert not submitted and len(hashed) == count and _bits(actual, expected)
+            assert _bits(run[1][3], reference[3])
+            assert _bits(narrowed._paths, tree()._window(narrowed._paths.shape[1]))
+            monkeypatch.delitem(inference._PLE_HASH_VERDICTS, inference._ple_hash_key(ngram, (5, 1), mx.int64))
+            run[1][3] = ahead.context
+            tree()._ngram(ngram, inputs[:, :5], run[1])
+            offload.STAGED_FILLS.fills.pop()()
+            assert len(hashed) == count + 1
         assert "_unsloth_ple_hash" in vars(ngram)
     assert not any("_unsloth_ple_hash" in vars(m) or "_unsloth_ple_hash_scopes" in vars(m) for m in lm.modules())
 

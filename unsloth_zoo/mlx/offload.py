@@ -598,14 +598,17 @@ class DiskEmbedding(nn.Module):
             values = mx.zeros(values.shape, dtype = values.dtype) + values
         return values.reshape(*x.shape, self.dims)
 
-    def _staged(self, x):
+    def _can_stage(self, count):
+        widths = [f.row_bytes for f in self._tables[0].fields]
+        return (count <= _STAGED_ROWS and not any(table.resident for table in self._tables)
+                and not any(f.apart is not None for table in self._tables for f in table.fields)
+                and all([f.row_bytes for f in table.fields] == widths for table in self._tables))
+
+    def _staged(self, x, *, submitted = None):
         """(lookup, fill): fill runs first; None when x is too big or a table is resident."""
-        tables, offsets = self._tables, self._offsets
-        fields = tables[0].fields
-        if (x.size > _STAGED_ROWS or any(table.resident for table in tables)
-                or any(f.apart is not None for table in tables for f in table.fields)
-                or any([f.row_bytes for f in table.fields] != [f.row_bytes for f in fields] for table in tables)):
+        if not self._can_stage(x.size):
             return None
+        fields, offsets = self._tables[0].fields, self._offsets
         # A thread's own slots: their last reader is a graph on that thread's stream.
         slots = _STAGING.__dict__.setdefault("slots", {})
         key = (id(self), x.size, tuple(field.row_bytes for field in fields))
@@ -624,7 +627,9 @@ class DiskEmbedding(nn.Module):
             # Dequantizing writes its own buffer; a bare table's lookup would alias the rows the next fill overwrites.
             rows = slot[0] if self.quantization is not None else [array + 0 for array in slot[0]]
             slot[2] = values = self._dequantized([field.staged(array) for field, array in zip(fields, rows)])
-            staged_ids, decode = _staged_ids(x), bool(getattr(STAGED_FILLS, "decode", False))
+            # A sized tree has already submitted all offered ids. Slice on the host to avoid waiting behind layer zero.
+            staged_ids = _staged_ids(x) if submitted is None else np.asarray(submitted).reshape(-1)[:x.size]
+            decode = bool(getattr(STAGED_FILLS, "decode", False))
         except BaseException:
             slot[3] = False
             raise
