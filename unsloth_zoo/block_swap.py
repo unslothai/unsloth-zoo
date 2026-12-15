@@ -736,11 +736,26 @@ def _checkpoints_in_forward(module):
     """True when this call checkpoints in forward; if not, the module hooks must do the swap."""
     if not (getattr(module, "gradient_checkpointing", False) and module.training):
         return False
-    fwd = module.__dict__.get("forward")
-    fwd = getattr(fwd, "__func__", fwd) if fwd is not None else type(module).forward
-    if getattr(getattr(fwd, "__code__", None), "co_name", None) != "forward_with_checkpointing":
+    fwd = _checkpoint_wrapper_of(module)
+    if fwd is None:
         return False
     return torch.is_grad_enabled() or not _wrapper_needs_grad(fwd)
+
+
+def _checkpoint_wrapper_of(module):
+    """transformers' forward_with_checkpointing behind `module`'s forward, or None. An instance forward may wrap it:
+    accelerate's dispatch hooks (a multi-GPU device_map) set a partial over the bound method, with __wrapped__."""
+    fwd = module.__dict__.get("forward")
+    fwd = fwd if fwd is not None else type(module).forward
+    for _ in range(8):
+        fwd = getattr(fwd, "__func__", fwd)
+        if getattr(getattr(fwd, "__code__", None), "co_name", None) == "forward_with_checkpointing":
+            return fwd
+        inner = getattr(fwd, "__wrapped__", None)
+        if inner is None or inner is fwd:
+            return None
+        fwd = inner
+    return None
 
 
 def _graph_task_id():
