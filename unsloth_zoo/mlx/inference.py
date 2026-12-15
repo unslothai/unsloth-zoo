@@ -18394,7 +18394,7 @@ _QSA_INDEX_PREP_SOURCE = """
     const uint lane = thread_index_in_simdgroup;
     const int s = threadgroup_position_in_grid.x;
     const int r = threadgroup_position_in_grid.y;
-    const int N = keys_shape[1];
+    const int N = EMPTY ? 0 : keys_shape[1];
     const bool is_q = s < H;
     const int e = s - H;
     constexpr int BLOCKS = W / 128;
@@ -18411,7 +18411,10 @@ _QSA_INDEX_PREP_SOURCE = """
                 float sum = 0.0f;
                 for (int y = 0; y < MEAN_Y; ++y) {
                     float part = 0.0f;
-                    for (int j = y; j < RATIO; j += MEAN_Y) part = float(keys[gather[block + j] * W + d]) + part;
+                    for (int j = y; j < RATIO; j += MEAN_Y) {
+                        const int t = gather[block + j];
+                        part = float(t < N ? keys[t * W + d] : qk[((t - N) * (H + 1) + H) * W + d]) + part;
+                    }
                     sum = y == 0 ? part : part + sum;
                 }
                 v = float(T(sum * (1.0f / float(RATIO))));
@@ -18438,7 +18441,8 @@ _QSA_INDEX_PREP_SOURCE = """
     const int token = is_q ? 0 : gather[(r * EXTRA + e) * RATIO];
     for (int slot = int(lane); slot < HALF; slot += 32) {
         const int axis = POS3 ? int(selector[slot]) : 0;
-        const float p = is_q ? float(qpos[axis * ROWS + r]) : float(kpos[axis * N + token]);
+        const float p = is_q || token >= N ? float(qpos[axis * ROWS + (is_q ? r : token - N)])
+                                           : float(kpos[axis * N + token]);
         const float theta = p * float(inv_freq[slot]);
         const float c = metal::cos(theta);
         const float sn = metal::sin(theta);
@@ -18468,7 +18472,7 @@ def _qsa_index_prep_kernel():
         return None
 
 
-def _qsa_index_prep(indexer, qk, keys, ids, positions, gather, extra):
+def _qsa_index_prep(indexer, qk, keys, ids, positions, gather, extra, prefix = None):
     ratio, heads, width, rows = indexer.compress_ratio, indexer.n_heads, indexer.head_dim, qk.shape[1]
     rotary, q_norm, k_norm = indexer.rotary_emb, indexer.q_layernorm, indexer.k_layernorm
     language = _loaded_module(_QSA_LANGUAGE)
@@ -18487,16 +18491,18 @@ def _qsa_index_prep(indexer, qk, keys, ids, positions, gather, extra):
             or not (0 < rotary.dim <= width and rotary.dim % 2 == 0) or rotary.inv_freq.shape != (rotary.dim // 2,)
             or positions.shape != ((3, 1, rows) if pos3 else (1, rows)) or ids.ndim != positions.ndim):
         return None
-    key = (heads, width, ratio, extra > 0, rotary.dim, qk.dtype, q_norm.weight.dtype, q_norm.eps, pos3, ids.dtype,
+    past_keys, past_ids = prefix if prefix is not None else (keys, ids)
+    empty = not past_keys.shape[1]
+    key = (heads, width, ratio, extra > 0, prefix is not None, empty, rotary.dim, qk.dtype, q_norm.weight.dtype, q_norm.eps, pos3, ids.dtype,
            positions.dtype, gather is None or gather.dtype)
     verdict = _QSA_INDEX_PREP_VERDICTS.get(key)
     if verdict is False:
         return None
     query, path = _qsa_index_prep_kernel()(
-        inputs = [qk.reshape(rows, (heads + 1) * width), keys, _QSA_NO_GATHER if gather is None else gather,
-                  q_norm.weight, k_norm.weight, _prep_qk_eps(q_norm.eps), positions, ids, rotary.inv_freq,
+        inputs = [qk.reshape(rows, (heads + 1) * width), qk if empty else past_keys, _QSA_NO_GATHER if gather is None else gather,
+                  q_norm.weight, k_norm.weight, _prep_qk_eps(q_norm.eps), positions, positions if empty else past_ids, rotary.inv_freq,
                   rotary.position_selector],
-        template = [("T", qk.dtype), ("WT", q_norm.weight.dtype), ("H", heads), ("W", width), ("RATIO", ratio),
+        template = [("T", qk.dtype), ("WT", q_norm.weight.dtype), ("H", heads), ("W", width), ("RATIO", ratio), ("EMPTY", empty),
                     ("MEAN_Y", min(8, ratio)), ("EXTRA", extra), ("ROWS", rows), ("ROT", rotary.dim), ("POS3", pos3)],
         grid = (32 * (heads + extra), rows, 1), threadgroup = (32, 1, 1),
         output_shapes = [(1, heads, rows, width), (rows, 1, max(extra, 1), width)], output_dtypes = [mx.float32] * 2)
@@ -18639,7 +18645,10 @@ def _qsa_tree_select(indexer, qk, cache, positions, tree, kernel = None):
              and blocks.shape[-1] == width and blocks.shape[2] <= shared and kept == ratio else 0)
     history, start = _qsa_history(cache), first * ratio
     keys, ids = _qsa_history_rows(history, start)
-    keys, ids = mx.concatenate([keys, new], axis = 1), _qsa_concat_positions([ids, positions])
+    prefix = (keys, ids) if keys.dtype == new.dtype and ids.dtype == positions.dtype and ids.shape[:-1] == positions.shape[:-1] else None
+    joined = mx.concatenate([keys, new], axis = 1), _qsa_concat_positions([ids, positions])
+    if prefix is None:
+        keys, ids = joined
     history.open = (new, positions)
     _qsa_history_publish(cache, history)
     prior, fresh = blocks, None
@@ -18653,10 +18662,11 @@ def _qsa_tree_select(indexer, qk, cache, positions, tree, kernel = None):
     meta = _qsa_tree_meta(tree, past, rows, ratio)
     extra = 0 if meta.gather is None else meta.gather.shape[1] // ratio
     gather = meta.gather if meta.gather is None or not start else meta.gather - start
-    prepared = _qsa_index_prep(indexer, projected, keys, ids, positions, gather, extra) if fused else None
+    prepared = _qsa_index_prep(indexer, projected, *joined, positions, gather, extra, prefix) if fused else None
     if prepared is None:
         query = indexer._apply_rope(indexer.q_layernorm(qk[:, :, :heads]).transpose(0, 2, 1, 3), positions).astype(mx.float32)
         if extra:
+            keys, ids = joined
             starts = mx.take(ids, gather[:, ::ratio], axis = -1)
             path = _qsa_pool(indexer, mx.take(keys[0], gather.reshape(-1), axis = 0).reshape(rows, extra, ratio, width),
                              starts[0] if ids.ndim == 2 else starts[:, 0], keys.dtype).astype(mx.float32)

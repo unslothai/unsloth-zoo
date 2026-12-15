@@ -3700,6 +3700,28 @@ def test_a_qwen4_tree_reaching_the_indexers_sparse_start_verifies_as_a_chain(qwe
                 _qwen4_verified(lm, cache, [first, *ids[1][:7]], _tree_block(QWEN4_TREES[8])[0])
 
 
+def test_qsa_path_blocks_read_prefix_and_projected_keys(qwen4, monkeypatch):
+    from unsloth_zoo.mlx import inference
+    indexer = next(layer.self_attn.indexer for layer in qwen4[0].language_model.model.layers if not layer.is_linear)
+    monkeypatch.setattr(inference, "_QSA_INDEX_PREP_VERDICTS", {})
+    kernel, launches = inference._qsa_index_prep_kernel(), []
+    monkeypatch.setattr(inference, "_qsa_index_prep_kernel", lambda: lambda **kw: launches.append(kw) or kernel(**kw))
+    rows, width = indexer.compress_ratio, indexer.head_dim
+    qk = mx.random.normal((1, rows, (indexer.n_heads + 1) * width), key = mx.random.key(7)).astype(mx.bfloat16)
+    positions = mx.arange(3 * rows).reshape(3, 1, rows) + 11
+    for n in (0, rows - 1):
+        keys = mx.random.normal((1, n, width), key = mx.random.key(n)).astype(qk.dtype)
+        ids = positions[..., :n] - 5
+        joined = mx.concatenate([keys, qk[..., -width:]], axis = 1), mx.concatenate([ids, positions], axis = -1)
+        gather = (mx.arange(rows)[:, None] + mx.arange(rows)) % (n + rows)
+        args = indexer, qk, *joined, positions, gather, 1
+        want = inference._qsa_index_prep(*args)
+        got = inference._qsa_index_prep(*args, (keys, ids))
+        assert got is not None and want is not None and all(_bits(a, b) for a, b in zip(got, want))
+        assert launches[-1]["inputs"][1] is (keys if n else qk)
+        assert launches[-1]["inputs"][7] is (ids if n else positions)
+
+
 @pytest.mark.parametrize("picks", [False, True])
 def test_a_qwen4_sparse_tree_preps_its_indexer_rows_in_one_kernel(qwen4, monkeypatch, picks):
     from unsloth_zoo.mlx import attention, inference
@@ -3730,8 +3752,19 @@ def test_a_qwen4_sparse_tree_preps_its_indexer_rows_in_one_kernel(qwen4, monkeyp
             transaction.abort()
             assert _bits(logits, stock)
         assert len(launches) == 2 * layers and all(dict(kw["template"])["EXTRA"] == 2 for kw in launches)
+        suffix = past % indexer.compress_ratio
+        assert all(kw["inputs"][1].shape[1] == kw["inputs"][7].shape[-1] == suffix + len(tokens) for kw in launches)
         assert owns == [True] * 2 * layers * picks and inference._QSA_INDEX_PREP_VERDICTS and all(
             inference._QSA_INDEX_PREP_VERDICTS.values())
+        with monkeypatch.context() as patch:
+            history_rows = inference._qsa_history_rows
+            def promoted(*args):
+                keys, positions = history_rows(*args)
+                return keys, positions.astype(mx.int64)
+            patch.setattr(inference, "_qsa_history_rows", promoted)
+            launches.clear()
+            assert _bits(_qwen4_verified(lm, _clone(cache), tokens, block)[0], stock)
+            assert len(launches) == layers and all(kw["inputs"][1].shape[1] == kw["inputs"][7].shape[-1] == suffix for kw in launches)
         run = _clone(cache)
         inference.tree_commit(_qwen4_verified(lm, run, tokens, block)[1], run, [0])
         with monkeypatch.context() as patch:
