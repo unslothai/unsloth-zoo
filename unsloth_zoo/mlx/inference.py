@@ -15403,8 +15403,13 @@ class _TargetHeadFP32(nn.Module):
             return None
         flat = x.reshape(-1, shape[1])
         ids = matmul.radix_shortlist(matmul.lane_qmm(flat[:, : scan[1].shape[1] * p.group_size], *scan, p.group_size, 4))
-        values = matmul._lane_indexed(flat.astype(mx.float32), p["weight"], p["scales"], p["biases"], ids, p.group_size, p.bits)
-        logits = mx.put_along_axis(mx.full((flat.shape[0], shape[0]), -mx.inf, mx.float32), ids.astype(mx.int32), values, axis = -1)
+        w, scales, biases = p["weight"], p["scales"], p["biases"]
+        if _lane_low(p, flat.shape[0]):
+            values = mx.quantized_matmul(flat[:, None, :], w[ids], scales[ids], biases[ids],
+                                         group_size = p.group_size, bits = p.bits)[:, 0]
+        else:
+            values = matmul._lane_indexed(flat.astype(mx.float32), w, scales, biases, ids, p.group_size, p.bits)
+        logits = mx.put_along_axis(mx.full((flat.shape[0], shape[0]), -mx.inf, values.dtype), ids.astype(mx.int32), values, axis = -1)
         return logits.reshape(*x.shape[:-1], shape[0])
 
     def __call__(self, x):
