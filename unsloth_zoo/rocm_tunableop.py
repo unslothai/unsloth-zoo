@@ -159,8 +159,7 @@ def _finalize(tun, path, tokens):
 
 
 def _watch_backward(model, seen):
-    """False with hooks that flip seen["backward"] on the first gradient of any trainable parameter (removing every
-    hook at once); True when there is none to watch, so the second training forward finalizes."""
+    """Starting value of seen["backward"]: False while hooks await a gradient, True when nothing can be watched."""
     try:
         params = [p for p in model.parameters() if getattr(p, "requires_grad", False)]
     except Exception:

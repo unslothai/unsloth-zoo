@@ -246,8 +246,6 @@ def test_finalizes_only_after_a_backward(tmp_path, monkeypatch):
 
 
 def test_finalizes_when_the_first_trainable_parameter_gets_no_gradient(tmp_path, monkeypatch):
-    # A VLM lists its vision tower first: on a text-only batch its LoRA weights get no gradient, yet the step ran a
-    # backward. Watching only the first trainable parameter left TunableOp tuning for the whole run.
     torch = pytest.importorskip("torch")
 
     class VisionFirst(torch.nn.Module):
