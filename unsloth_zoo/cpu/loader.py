@@ -1719,6 +1719,14 @@ class FastCPUModel:
                 blockers.append(f"init_lora_weights = {init_lora_weights!r}")
             if replicated:
                 blockers.append("layer_replication with layers_to_transform")
+            if blockers and isinstance(target_modules, str) and \
+                    _moe_expert_target_parameters(model, sorted(_MOE_MLP_LEAVES)):
+                # PEFT resolves "all-linear" / a regex to bare leaf names that its v5 MoE conversion maps
+                # onto the frozen stacks; pass the real modules it reaches by full name instead.
+                target_modules = _concrete_module_targets(model, target_modules)
+                expert_parameters = expert_parameters or _moe_expert_target_parameters(
+                    model, sorted(_MOE_MLP_LEAVES), None if replicated else layer_filter, layers_pattern,
+                    kwargs.get("exclude_modules"))
             if isinstance(target_modules, list) and expert_parameters and blockers:
                 # The stacks stay frozen, but PEFT's transformers v5 MoE conversion would map the bare MLP
                 # leaves back onto them (a ParamWrapper that rejects lora_dropout / DoRA). Keep only the
@@ -1728,6 +1736,11 @@ class FastCPUModel:
                     live = {".".join(name.split(".")[-2:]) for name, _ in model.named_modules()
                             if name.rsplit(".", 1)[-1] in leaves}
                     target_modules = [t for t in target_modules if t not in leaves] + sorted(live)
+                if not target_modules:
+                    raise ValueError(
+                        f"Unsloth: {', '.join(blockers)} cannot apply to the stacked MoE expert weights "
+                        f"{expert_parameters}, and target_modules names nothing else to train. Drop "
+                        f"{'it' if len(blockers) == 1 else 'them'} to train the experts, or add attention modules.")
             if expert_parameters and blockers:
                 _print(f"{', '.join(blockers)} cannot apply to the stacked MoE expert weights "
                        f"{expert_parameters} (PEFT target_parameters), so they will NOT be trained. Drop "
@@ -1998,6 +2011,16 @@ def _cpu_layer_targets(model, targets, layers, pattern):
 _MOE_MLP_LEAVES = frozenset(("gate_proj", "up_proj", "down_proj", "gate_up_proj"))
 _PARAM_WRAPPER_BLOCKERS = ("use_dora", "lora_bias", "fan_in_fan_out", "velora_config", "kasa_config",
                            "alora_invocation_tokens", "arrow_config", "monteclora_config", "use_bdlora")
+
+
+def _concrete_module_targets(model, target):
+    """Full module names a string target_modules reaches, as PEFT matches it (all-linear skips the output head)."""
+    output = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
+    if target.lower() == "all-linear":
+        return [name for name, module in model.named_modules()
+                if isinstance(module, torch.nn.Linear) and module is not output]
+    return [name for name, module in model.named_modules()
+            if name and name.rsplit(".", 1)[-1] != "experts" and re.fullmatch(target, name)]
 
 
 def _is_bnb_expert_stack(param):

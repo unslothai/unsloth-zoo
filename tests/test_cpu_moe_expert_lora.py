@@ -322,3 +322,20 @@ def test_blocked_expert_stacks_stay_frozen_instead_of_raising(arch, kwargs, caps
     if arch == "qwen3_next":
         assert sum(".shared_expert." in n for n in reference) == 2 * 3
 
+
+
+@pytest.mark.parametrize("arch", ["qwen3_moe", "qwen3_next"])
+@pytest.mark.parametrize("target", ["all-linear", r".*\.(q_proj|v_proj|down_proj)"], ids = ["all_linear", "regex"])
+def test_string_targets_keep_blocked_expert_stacks_frozen(arch, target, capsys):
+    model = _peft(_model(arch), target_modules = target, lora_dropout = 0.05)
+    assert not _expert_wrappers(model)
+    assert "will NOT be trained" in capsys.readouterr().out
+    names = _lora_linears(model)
+    assert any(n.endswith("q_proj") for n in names)
+    assert all(".experts" not in n for n in names)
+    assert any(".shared_expert." in n for n in names) == (arch == "qwen3_next")
+
+
+def test_blocked_mlp_only_targets_raise_a_clear_error():
+    with pytest.raises(ValueError, match = "names nothing else to train"):
+        _peft(_model("qwen3_moe"), target_modules = ["gate_proj", "up_proj", "down_proj"], lora_dropout = 0.05)
