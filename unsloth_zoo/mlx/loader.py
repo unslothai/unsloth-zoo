@@ -11140,6 +11140,8 @@ class FastMLXModel:
                 "all model parameters directly."
             )
             return model
+        if isinstance(r, bool) or not isinstance(r, int) or r < 1:
+            raise ValueError(f"Unsloth: r must be a positive integer, got {r!r}.")
         # These PEFT options choose which weights train, or how. Dropping one trains a different adapter.
         from .peft_interop import _PEFT_REJECTED_KEYS
         unsupported = [
