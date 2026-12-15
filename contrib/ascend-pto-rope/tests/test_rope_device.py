@@ -111,3 +111,15 @@ def test_consumer_stream_owns_inputs(backend):
                     torch.full(shape, 91.0, dtype=torch.bfloat16, device="npu")
             caller.wait_stream(consumer)
             assert all(torch.equal(a, b) for a, b in zip(expected, result))
+
+
+@pytest.mark.parametrize("index", range(4))
+def test_forward_ad_falls_back(backend, index):
+    torch, op = backend
+    ad = torch.autograd.forward_ad
+    with torch.no_grad(), ad.dual_level():
+        args = list(inputs(torch, 4, 16, 8, 128))
+        args[index] = ad.make_dual(args[index], torch.ones_like(args[index]))
+        assert ad.unpack_dual(args[index]).tangent is not None
+        assert torch.ops.unsloth_pto_rope.forward(*args) == []
+        assert op(*args) is None

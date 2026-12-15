@@ -1,5 +1,6 @@
 #include <ATen/ATen.h>
 #include <c10/core/DeviceGuard.h>
+#include <torch/csrc/autograd/functions/utils.h>
 #include <torch/library.h>
 #include <torch_npu/csrc/core/npu/NPUFormat.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
@@ -36,6 +37,11 @@ std::vector<Tensor> apply_rope(const Tensor& q, const Tensor& k, const Tensor& c
         (cos.size(0) != batch && cos.size(0) != 1) || cos.size(1) != 1 || cos.size(2) != dim)
         return {};
 
+    // no_grad allows forward AD. Delegate dual inputs to the original operation.
+    if (!c10::InferenceMode::is_enabled() &&
+        (torch::autograd::isFwGradDefined(q) || torch::autograd::isFwGradDefined(k) ||
+         torch::autograd::isFwGradDefined(cos) || torch::autograd::isFwGradDefined(sin)))
+        return {};
     c10::DeviceGuard guard(q.device());
     const char* soc = aclrtGetSocName();
     if (!soc || std::strcmp(soc, "Ascend910_9362") != 0 ||
