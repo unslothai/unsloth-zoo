@@ -743,8 +743,7 @@ def _checkpoints_in_forward(module):
 
 
 def _checkpoint_wrapper_of(module):
-    """transformers' forward_with_checkpointing behind `module`'s forward, or None. An instance forward may wrap it:
-    accelerate's dispatch hooks (a multi-GPU device_map) set a partial over the bound method, with __wrapped__."""
+    """transformers' forward_with_checkpointing behind `module`'s forward; accelerate's dispatch hook may wrap it."""
     fwd = module.__dict__.get("forward")
     fwd = fwd if fwd is not None else type(module).forward
     for _ in range(8):

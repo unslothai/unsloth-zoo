@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A decoder layer dispatched over several GPUs carries accelerate's hook: its instance forward is a partial over
-transformers' forward_with_checkpointing. BlockSwap must still see the per-layer checkpoint, or it swaps outside it,
-keeps every swapped layer for backward and grows its slot pool until the card runs out (Qwen4-35B-A3B on two T4s)."""
+"""Accelerate's dispatch hook hides transformers' per-layer checkpoint; BlockSwap must still find it or it OOMs."""
 
 import pytest
 import torch
@@ -58,7 +56,7 @@ def test_accelerate_dispatched_layer_checkpoints_in_forward():
     assert "forward" in layer.__dict__
     assert bs._checkpoints_in_forward(layer)
     with torch.no_grad():
-        # Grad off: 5.24+ runs the layer as is (module hooks swap), 5.23 still checkpoints; hooked matches plain.
+        # Grad off: 5.24+ reports no checkpoint, 5.23 still does, so compare against plain instead of asserting True.
         assert bs._checkpoints_in_forward(layer) == bs._checkpoints_in_forward(plain)
 
 
