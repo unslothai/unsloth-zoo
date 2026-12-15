@@ -33,7 +33,7 @@ def _build(tmp_path):
 
     H.set_offline_cpu_env()
     if not H.family_available("llama"):
-        pytest.skip("llama unavailable")
+        pytest.skip(reason = "the installed transformers has no llama config, so no tiny llama can be built")
     base = str(tmp_path / "base")
     spec = H.make_spec("llama")
     spec.config.attention_bias = True
