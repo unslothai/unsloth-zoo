@@ -373,3 +373,33 @@ def test_lora_reload_after_trimming_vocab_padding(tmp_path, tie):
     assert reloaded.get_input_embeddings().num_embeddings == rows
     with torch.no_grad():
         torch.testing.assert_close(reloaded(input_ids = ids).logits, trained, rtol = 0, atol = 1e-6)
+
+
+def test_precomputed_implicit_reference_keeps_load_time_rope(tmp_path):
+    """TRL 0.29 - 1.1 DPO reloads the implicit reference and scores it inside __init__ under
+    precompute_ref_log_probs: the scores must use the policy's load-time RoPE scaling."""
+    import copy
+
+    import transformers
+    import trl
+    from datasets import Dataset
+
+    rope = {"rope_type": "linear", "factor": 4.0}
+    if int(transformers.__version__.split(".")[0]) >= 5:
+        rope["rope_theta"] = 10000.0
+    path = _fixture(tmp_path / "tiny")
+    rows = _rows("DPO")
+
+    def scores(folder, explicit):
+        model, tokenizer = _load(path, rope_scaling = dict(rope))
+        trainer = trl.DPOTrainer(
+            model = model, ref_model = copy.deepcopy(model) if explicit else None, processing_class = tokenizer,
+            train_dataset = Dataset.from_list(rows),
+            args = _config("DPO", tmp_path / folder, precompute_ref_log_probs = True, max_length = None),
+        )
+        data = trainer.train_dataset
+        if "ref_chosen_logps" not in data.column_names:
+            pytest.skip("this TRL scores the reference lazily, after the RoPE sync")
+        return torch.tensor([data["ref_chosen_logps"], data["ref_rejected_logps"]])
+
+    assert torch.equal(scores("implicit", False), scores("explicit", True))

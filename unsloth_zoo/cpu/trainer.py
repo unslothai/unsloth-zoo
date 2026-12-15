@@ -1589,6 +1589,63 @@ def _rope_cache_key(model):
     return key if any(name != "max_position_embeddings" and value != "None" for name, value in key) else None
 
 
+def _sync_reference_rope(model, ref):
+    """Share the policy's rotary modules and RoPE config with the reference: TRL's reload drops load-time scaling."""
+    while hasattr(model, "_orig_mod"):
+        model = model._orig_mod
+    while hasattr(ref, "_orig_mod"):
+        ref = ref._orig_mod
+
+    def frequencies(module):
+        # Substring match: Gemma 3 names its buffers per layer type (sliding_attention_inv_freq).
+        return {k: v for k, v in getattr(module, "_buffers", {}).items() if "inv_freq" in k and v is not None}
+
+    pairs, differs = [], False
+    for name, module in model.named_modules(remove_duplicate = False):
+        source = frequencies(module)
+        if not source or not name or next(module.parameters(), None) is not None:
+            continue
+        try:
+            target = ref.get_submodule(name)
+        except AttributeError:
+            continue
+        current = frequencies(target)
+        if not current or target is module:
+            continue
+        pairs.append(name)
+        differs = differs or type(module) is not type(target) or source.keys() != current.keys() or any(
+            v.shape != current[k].shape or not torch.equal(v.detach().cpu(), current[k].detach().cpu())
+            for k, v in source.items()
+        )
+    configs = [(getattr(model, "config", None), getattr(ref, "config", None))]
+    if all(hasattr(c, "get_text_config") for c in configs[0]):
+        text = (configs[0][0].get_text_config(), configs[0][1].get_text_config())
+        if text[0] is not configs[0][0]:
+            configs.append(text)
+    fields = (
+        "rope_parameters", "rope_scaling", "rope_theta", "max_position_embeddings", "original_max_position_embeddings",
+    )
+    changes = [
+        (dst, field, getattr(src, field))
+        for src, dst in configs
+        if src is not None and dst is not None
+        for field in fields
+        if hasattr(src, field) and repr(getattr(src, field)) != repr(getattr(dst, field, None))
+    ]
+    if not pairs or not (differs or changes):
+        return False
+    import copy
+    for name in pairs:
+        parent, _, child = name.rpartition(".")
+        setattr(ref.get_submodule(parent) if parent else ref, child, model.get_submodule(name))
+    for dst, field, value in changes:
+        try:
+            setattr(dst, field, copy.deepcopy(value))
+        except Exception:
+            pass
+    return True
+
+
 def _complete_reference_adapter(model):
     """TRL copies the "default" adapter into "ref" by matching ".default." in parameter names, which misses PEFT's
     ParameterDict entries whose names end in ".default": embedding LoRA (lora_embedding_A / B) and trainable token
@@ -1673,6 +1730,14 @@ def _patch_cpu_preference_trainers(trainer_cls):
 
                 @functools.wraps(precompute)
                 def precompute_ld(dataset, *args, **kwargs):
+                    # TRL 0.29 - 1.9 DPO scores a reloaded implicit reference here, inside its __init__.
+                    policy = vars(self).get("_unsloth_implicit_ref_policy")
+                    ref = getattr(self, "ref_model", None)
+                    if (
+                        policy is not None and ref is not None and self.model is policy
+                        and not self.is_deepspeed_enabled and not self.is_fsdp_enabled
+                    ):
+                        _sync_reference_rope(policy, ref)
                     fingerprint = getattr(dataset, "_fingerprint", None)
                     if isinstance(fingerprint, str):
                         extra = []
@@ -2212,27 +2277,34 @@ def _patch_cpu_preference_reference(cls):
             and isinstance(adapters, dict) and "default" in adapters and "ref" not in adapters
         ):
             self._unsloth_new_ref_adapter = model
-        try:
-            init(self, *args, **kwargs)
-        finally:
-            vars(self).pop("_unsloth_new_ref_adapter", None)
         # GRPO / RLOO take reward_funcs second and have no ref_model parameter.
         explicit = kwargs.get("ref_model")
         if len(args) > 1 and code.co_varnames[2:3] == ("ref_model",):
             explicit = args[1]
+        if explicit is None:
+            self._unsloth_implicit_ref_policy = model
+        try:
+            init(self, *args, **kwargs)
+        finally:
+            vars(self).pop("_unsloth_new_ref_adapter", None)
+            vars(self).pop("_unsloth_implicit_ref_policy", None)
         ref = getattr(self, "ref_model", None)
         if (
             explicit is not None
             or ref is None
             or self.model is not model
-            or getattr(model, "_unsloth_cpu_load_mode", None) != "16bit"
             or self.is_deepspeed_enabled
             or self.is_fsdp_enabled
-            or getattr(self.args, "precompute_ref_log_probs", False)
         ):
             return
         while hasattr(ref, "_orig_mod"):
             ref = ref._orig_mod
+        _sync_reference_rope(model, ref)
+        if (
+            getattr(model, "_unsloth_cpu_load_mode", None) != "16bit"
+            or getattr(self.args, "precompute_ref_log_probs", False)
+        ):
+            return
         policy, target = model.state_dict(), ref.state_dict()
         if policy.keys() != target.keys():
             return
