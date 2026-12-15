@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""float16 gated delta net layer (Qwen3.5 / Qwen4 linear attention): a GradScaler-sized loss scale must not turn
-the gated RMSNorm input gradient into inf / NaN when some core_attn_out rows have near-zero variance. Without an
-overflow the patched layer has the original forward and the same gradients; bfloat16 never engages."""
-
 import pytest
 import torch
 
@@ -31,8 +27,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 T = 96
-# Loss scale: the norm input gradient (amplified by rsqrt of the near-zero rows) leaves float16, the in_proj
-# gradients behind the delta rule stay about 300x below that, as in real Qwen3.5 / Qwen4 runs at 2**16.
+# Norm input grad overflows float16 here; in_proj grads stay ~300x below that, as in real runs at 2**16.
 LARGE_SCALE = 2.0 ** 19
 
 
@@ -58,7 +53,6 @@ def _layer(dtype, quiet_head = None, seed = 0):
             layer.in_proj_qkv.weight[start : start + layer.head_v_dim] *= 1e-4
     layer = layer.to(dtype)
     for name, p in layer.named_parameters():
-        # LoRA-like: projections train, conv1d / A_log / dt_bias / norm stay frozen.
         p.requires_grad_(name.startswith("in_proj") or name.startswith("out_proj"))
     return layer
 
@@ -102,7 +96,6 @@ def test_float16_same_when_nothing_overflows(monkeypatch):
     assert engaged == 1
     assert torch.equal(out_h, out_b)
     assert g_h.keys() == g_b.keys()
-    # Closed-form backward vs autograd's: same math, float16 rounding apart.
     for name in g_h:
         a, b = g_h[name].float(), g_b[name].float()
         assert float((a - b).norm() / b.norm()) < 2e-3, name
@@ -112,10 +105,9 @@ def test_float16_overflow_is_rescaled_not_inf(monkeypatch):
     (out_h, g_h), (out_b, g_b), engaged = _both(torch.float16, LARGE_SCALE, monkeypatch, quiet_head = 1)
     assert engaged == 1
     assert torch.equal(out_h, out_b)
-    # The unpatched layer overflows at the norm boundary and poisons the projections behind the delta rule.
+    # Baseline must overflow here, or the test checks nothing.
     assert not all(bool(torch.isfinite(g).all()) for g in g_b.values())
     assert all(bool(torch.isfinite(g).all()) for g in g_h.values())
-    # Same gradients as a float32 copy of the layer, to float16 accuracy.
     ref = _layer(torch.float16, quiet_head = 1).float()
     _, g_r = _run(ref, _inputs(torch.float16).float(), LARGE_SCALE)
     for name in g_h:
@@ -154,11 +146,11 @@ def test_recompute_check_tolerates_rounding_and_rejects_other_math(monkeypatch):
     gate = torch.randn(32, 64).to(torch.float16)
     original = modeling.Qwen3_5RMSNormGated.forward.__wrapped__
 
-    def rounded(self, h, g):  # what a fused / compiled forward may return: one fp16 ulp off here and there
+    def rounded(self, h, g):
         out = original(self, h, g)
         return (out.float() * (1 + 2 ** -11)).to(out.dtype)
 
-    def sigmoid_gate(self, h, g):  # different math (wrong activation)
+    def sigmoid_gate(self, h, g):
         return original(self, h, torch.logit(torch.sigmoid(g.float()).sigmoid()).to(g.dtype))
 
     monkeypatch.setattr(gnorm, "_RECOMPUTE_OK", {})
