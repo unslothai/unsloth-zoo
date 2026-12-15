@@ -1990,6 +1990,7 @@ def _non_capturing_layers_pattern(layers_pattern):
 
 
 def _total_transformer_layers(model):
+    """The decoder block count FastModel reads for finetune_last_n_layers (config, then its text_config)."""
     config = getattr(model, "config", None)
     for source in (config, getattr(config, "text_config", None)):
         for key in ("num_hidden_layers", "n_layer", "n_layers", "num_layers"):
