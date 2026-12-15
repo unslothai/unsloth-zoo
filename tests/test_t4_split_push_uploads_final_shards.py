@@ -31,7 +31,7 @@ TARGET = "fakeuser/merged"
 
 
 def _tiny_llama_dir(path):
-    from transformers import AutoTokenizer, LlamaConfig, LlamaForCausalLM
+    from transformers import LlamaConfig, LlamaForCausalLM
     torch.manual_seed(0)
     config = LlamaConfig(
         vocab_size = 128, hidden_size = 64, intermediate_size = 128, num_hidden_layers = 4,
