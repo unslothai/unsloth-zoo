@@ -2071,7 +2071,6 @@ def test_cpu_sft_text_rows_keep_one_bos_and_one_eos(tmp_path, single):
 
 
 def _cpu_sft_rows(tmp_path, dataset, **config):
-    """input_ids / labels of the CPU SFTTrainer's first two rows (BOS-adding WordLevel tokenizer, no auto EOS)."""
     from tokenizers import Tokenizer, models, pre_tokenizers, processors
     from transformers import PreTrainedTokenizerFast
     from trl import SFTConfig
@@ -2104,8 +2103,6 @@ def _cpu_sft_rows(tmp_path, dataset, **config):
 ])
 @pytest.mark.parametrize("stream", ["generator", "mapped", "in_memory"])
 def test_cpu_sft_text_stream_without_columns_keeps_one_bos_and_one_eos(tmp_path, text, expected, stream):
-    """IterableDataset.from_generator / .map leave column_names None: the first row names the columns, as on the GPU
-    route, so a stream keeps one BOS and one end token like the same rows in memory (stock TRL doubles them)."""
     from datasets import Dataset, IterableDataset
 
     def rows():
@@ -2127,8 +2124,6 @@ def test_cpu_sft_text_stream_without_columns_keeps_one_bos_and_one_eos(tmp_path,
 
 @pytest.mark.parametrize("case", ["clean", "mapped", "null", "field_prompt", "stream", "ended"])
 def test_cpu_sft_prompt_completion_keeps_completion_eos_beside_text_column(tmp_path, case):
-    """Dataset.map keeps the source `text` column: TRL's add_eos then gives EOS to that column (or the prompt) and
-    not the completion it tokenizes, or fails on a None. CPU matches the GPU route: prompt + completion + EOS."""
     from datasets import Dataset, IterableDataset
     rows = [{"prompt": "hi ", "completion": "there"}] * 4
     config = {}

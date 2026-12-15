@@ -2057,9 +2057,7 @@ def _append_completion_eos(example, eos):
 
 
 def _completion_eos_beside_text(dataset, processing_class, args, formatting_func):
-    """String prompt / completion rows that keep a text column (Dataset.map keeps its source): TRL's add_eos gives
-    the stop token to `dataset_text_field` (TRL < 0.23: `text`), not the completion it tokenizes, and fails on a None
-    text. The GPU route's sft_prepare_dataset tokenizes prompt + completion + EOS. Returns (dataset, args) for TRL."""
+    """Prompt/completion rows with a text column: drop it (as the GPU route does); TRL's add_eos would put EOS on it."""
     from transformers import PreTrainedTokenizerBase
     field = getattr(args, "dataset_text_field", None) or "text"
     columns = getattr(dataset, "column_names", None)
@@ -2076,16 +2074,14 @@ def _completion_eos_beside_text(dataset, processing_class, args, formatting_func
         or not isinstance(first.get("prompt"), str)
         or not isinstance(first.get("completion"), str)
         or not drop and field != "prompt"
-        # A tokenizer appending EOS itself already ends prompt + completion with it.
         or processing_class("a")["input_ids"][-1:] == [processing_class.eos_token_id]
     ):
         return dataset, args
     from copy import copy
     from datasets import Dataset
     map_kwargs = {"num_proc": args.dataset_num_proc} if isinstance(dataset, Dataset) else {}
-    # TRL ignores the text column for these rows (the GPU route drops it); TRL's add_eos would fail on a None.
     dataset = dataset.map(_append_completion_eos, fn_kwargs = {"eos": eos}, remove_columns = drop or None, **map_kwargs)
-    # dataset_text_field = "prompt": TRL >= 0.23 reads add_eos's field from args (a copy, not the caller's).
+    # TRL >= 0.23 reads add_eos's field from args; set it to completion on a copy, not the caller's.
     args = copy(args)
     args.dataset_text_field = "completion"
     return dataset, args
