@@ -683,6 +683,63 @@ _SELECT_KEYS_SOURCE = _SELECT_SOURCE.replace(
 )
 assert "order_keys" in _SELECT_KEYS_SOURCE and "row_scores" not in _SELECT_KEYS_SOURCE and "scratch" not in _SELECT_KEYS_SOURCE
 
+# On long index rows use 12/10/10 bits. Keep the first digit's candidates during the second scan
+# so the last digit usually needs no device reads. Ranking still uses the original block order.
+_SELECT_LONG_KEYS_SOURCE = _SELECT_KEYS_SOURCE[:_SELECT_KEYS_SOURCE.index("    threadgroup atomic_uint hist")] + """
+    const device uint* keys = order_keys + size_t(row) * nb;
+    threadgroup uint sg_ties[G][NSG], sg_hits[G][NSG];
+    threadgroup atomic_uint hist[4096], size;
+    threadgroup uint candidates[TG], totals[NSG], decided[3];
+    uint prefix = 0, remaining = TOPK, skip = 0;
+    if (tid == 0) atomic_store_explicit(&size, 0u, memory_order_relaxed);
+    for (uint pass = 0; pass < 3; ++pass) {
+        const uint digits = pass == 0 ? 4 : 1;
+        const uint shift = 20 - 10 * pass;
+        const uint mask = digits * TG - 1;
+        for (uint i = tid; i <= mask; i += TG) atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint count = pass == 2 ? atomic_load_explicit(&size, memory_order_relaxed) : c;
+        const bool compact = pass == 2 && count <= TG;
+        for (uint i = tid; i < (compact ? count : c); i += TG) {
+            const uint key = compact ? candidates[i] : keys[i];
+            if (pass == 0 || (key >> (shift + 10)) == prefix) {
+                atomic_fetch_add_explicit(&hist[(key >> shift) & mask], 1u, memory_order_relaxed);
+                if (pass == 1) {
+                    const uint slot = atomic_fetch_add_explicit(&size, 1u, memory_order_relaxed);
+                    if (slot < TG) candidates[slot] = key;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint high = mask - tid * digits;
+        uint counts[4], owned = 0;
+        for (uint j = 0; j < digits; ++j) {
+            counts[j] = atomic_load_explicit(&hist[high - j], memory_order_relaxed);
+            owned += counts[j];
+        }
+        const uint total = simd_sum(owned);
+        if (lane == 0) totals[sg] = total;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint above = simd_shuffle(simd_prefix_exclusive_sum(totals[lane]), sg) + simd_prefix_exclusive_sum(owned);
+        if (above < remaining && remaining <= above + owned) {
+            for (uint j = 0; j < digits; ++j) {
+                if (above + counts[j] >= remaining) {
+                    decided[0] = (prefix << 10) | (high - j);
+                    decided[1] = remaining - above;
+                    decided[2] = counts[j] - decided[1];
+                    break;
+                }
+                above += counts[j];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix = decided[0];
+        remaining = decided[1];
+        skip = decided[2];
+    }
+    const uint threshold = prefix;
+""" + _SELECT_KEYS_SOURCE[_SELECT_KEYS_SOURCE.index("    uint tie_carry"):]
+
 _INDEX_KEYS_NAX_HEADER = """
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_simdgroup>
@@ -816,12 +873,13 @@ _INDEX_KEYS_MAX_ELEMS = 1 << 25
 
 
 @functools.cache
-def _select_keys_kernel():
+def _select_keys_kernel(wide = False):
     if not mx.metal.is_available():
         return None
     return mx.fast.metal_kernel(
         name = "unsloth_qsa_select_keys", input_names = ["order_keys", "complete", "dims"],
-        output_names = ["out"], header = _SELECT_HEADER, source = _SELECT_KEYS_SOURCE,
+        output_names = ["out"], header = _SELECT_HEADER,
+        source = _SELECT_LONG_KEYS_SOURCE if wide else _SELECT_KEYS_SOURCE,
     )
 
 
@@ -885,7 +943,7 @@ def score_and_select_blocks(query, pooled_keys, complete, topk, head_dim):
     if topk < 1:
         raise ValueError(f"Unsloth: QSA block selection needs topk >= 1, got {topk}")
     threads = _select_threads()
-    select = _select_keys_kernel()
+    select = _select_keys_kernel(threads == 1024 and P >= 6144)
     step = max(64, _INDEX_KEYS_MAX_ELEMS // max(B * P, 1))
     chunks = []
     for start in range(0, L, step):
