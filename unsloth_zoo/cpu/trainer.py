@@ -2025,8 +2025,7 @@ def _tokenize_text_rows(dataset, processing_class, args, formatting_func):
     # TRL tokenizes prompt / completion and conversational columns ahead of `text` (completion / assistant masks).
     if (
         formatting_func is not None
-        # Only a prompt / completion pair goes to TRL's pair path (as on the GPU route); a mapped text row can keep
-        # its source prompt, and dataset_text_field can be "prompt".
+        # Only a pair goes to TRL (prompt + completion/messages, or non-str prompt); text rows may keep a prompt column.
         or ("prompt" in first and ("completion" in first or "messages" in first or not isinstance(first["prompt"], str)))
         or is_conversational(first)
         or (getattr(args, "dataset_kwargs", None) or {}).get("skip_prepare_dataset")
@@ -2090,9 +2089,6 @@ def _completion_eos_beside_text(dataset, processing_class, args, formatting_func
 
 
 class _SingleBosPromptTokenizer:
-    """A prompt rendered by apply_chat_template(tokenize = False) already starts with BOS: encode it without special
-    tokens, as the GPU route's sft_prepare_dataset does. TRL keeps the prompt boundary, masking and truncation."""
-
     def __init__(self, tokenizer):
         self._tokenizer = tokenizer
 
@@ -2112,7 +2108,7 @@ def _prompt_tokenizer(dataset, tokenizer, formatting_func):
         return tokenizer
     if columns is not None and ("input_ids" in columns or not {"prompt", "completion"} <= set(columns)):
         return tokenizer
-    # Keep other postprocessors (e.g. automatic EOS) intact. No change to the trainer's live tokenizer.
+    # Wrap, don't mutate the live tokenizer: its post-processors (e.g. automatic EOS) stay intact.
     bos = tokenizer.bos_token_id
     if bos is not None and bos != tokenizer.eos_token_id and tokenizer(tokenizer.bos_token)["input_ids"] == [bos, bos]:
         return _SingleBosPromptTokenizer(tokenizer)

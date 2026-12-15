@@ -2153,7 +2153,6 @@ def test_cpu_sft_prompt_completion_keeps_completion_eos_beside_text_column(tmp_p
 
 
 def _gpu_route_rows(tmp_path, dataset, **config):
-    """The same rows through the GPU route's sft_prepare_dataset, for parity with the CPU trainer."""
     from types import SimpleNamespace
     from trl import SFTConfig
     from unsloth_zoo.dataset_utils import sft_prepare_dataset
@@ -2170,7 +2169,6 @@ def _gpu_route_rows(tmp_path, dataset, **config):
 
 @pytest.mark.parametrize("case", ["mapped", "field_prompt", "stream"])
 def test_cpu_sft_text_rows_may_keep_a_prompt_column(tmp_path, case):
-    """Only a prompt / completion pair is a pair: text rows keeping a prompt column trained as text, not KeyError."""
     from datasets import Dataset, IterableDataset
     config = {}
     if case == "mapped":
@@ -2187,7 +2185,6 @@ def test_cpu_sft_text_rows_may_keep_a_prompt_column(tmp_path, case):
 
 @pytest.mark.parametrize("case, max_length", [("short", 16), ("at_limit", 5), ("stream", 16), ("plain", 16)])
 def test_cpu_sft_rendered_prompt_keeps_one_bos(tmp_path, case, max_length):
-    """A prompt from apply_chat_template(tokenize = False) starts with BOS: no second one, and EOS stays in reach."""
     from datasets import Dataset, IterableDataset
     prompt = "hi" if case == "plain" else "<s> hi"
     if case == "at_limit":
