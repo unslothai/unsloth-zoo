@@ -194,6 +194,12 @@ def test_float16_detection_ignores_fp32_norms():
     assert trainer_mod._model_computes_in_float16(_MixedPrecisionLM())
 
 
+def test_scale_backs_off_below_one():
+    scaler = trainer_mod._Float16LossScaler(init_scale=1.0)
+    scaler.advance(mx.array(False))
+    assert scaler.state_dict()["scale"] == 0.5
+
+
 @pytest.mark.parametrize("clip", sorted(_CLIPS))
 @pytest.mark.parametrize("compile_", [False, True])
 def test_clean_steps_update(cpu, gate, init_scale, tmp_path, compile_, clip):

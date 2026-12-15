@@ -1154,7 +1154,7 @@ def _resolve_mlx_grad_clipping(args):
 class _Float16LossScaler:
     """Dynamic float16 loss scale, as torch.amp.GradScaler; the state is mx arrays so a compiled step carries it."""
 
-    def __init__(self, init_scale=2.0 ** 16, growth_interval=2000, min_scale=1.0, max_scale=2.0 ** 24):
+    def __init__(self, init_scale=2.0 ** 16, growth_interval=2000, min_scale=2.0 ** -24, max_scale=2.0 ** 24):
         self.growth_interval = int(growth_interval)
         self.min_scale, self.max_scale = float(min_scale), float(max_scale)
         self.state = {
