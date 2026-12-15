@@ -297,6 +297,8 @@ class GenerationRequest:
     ``drafts=False`` keeps a row of a speculative batch off the draft: its tokens are the
     target's own, as a reply decoded without speculation draws them. Other batches ignore it.
 
+    ``logprobs=False``: the caller never reads this row's per-token logprobs; a speculative ``BatchStream`` then reports none, and under Fast Verify a greedy row's 8-bit target head may be shortlisted.
+
     ``prompt_progress(processed, total, cached)`` is called per prefill chunk, counting columns past
     the ``cached`` prefix; chunks run on join (speculative or image text rows) report from ``add``.
     Unchunked vision prefills, and vision batches whose ``PromptProcessingBatch`` another library
@@ -316,6 +318,7 @@ class GenerationRequest:
     videos: Sequence[str | os.PathLike] | None = None
     fps: float | None = None
     prompt_progress: Callable[[int, int, int], None] | None = None
+    logprobs: bool = True
 
     def __post_init__(self):
         state = self.prompt_cache_state
@@ -2503,6 +2506,50 @@ def vlm_prefill_progress(callback: Callable[[int, int], None]):
                 pass
 
 
+_CHUNK_SETTLE = "mx.eval([c.state for c in prompt_cache])"
+
+
+@functools.cache
+def _overlapped_prefill(generate_step):
+    """``generate_step`` that submits, rather than awaits, its last prefill chunk and releases the buffer cache after the first-token step is submitted; None if the source differs. Only submission timing changes."""
+    from .inference import _function_from_ast
+
+    body = getattr(generate_step, "__wrapped__", None)
+    if not isinstance(body, types.FunctionType) or body.__closure__:
+        return None
+    try:
+        tree = ast.parse(textwrap.dedent(inspect.getsource(body))).body[0]
+    except (OSError, TypeError, SyntaxError):
+        return None
+    loops = [node for node in ast.walk(tree) if isinstance(node, ast.While) and ast.unparse(node.test) == "inputs_embeds.shape[1] > 1"]
+    stream = body.__globals__.get("on_generation_stream")
+    if len(loops) != 1 or stream is None or [ast.unparse(node) for node in tree.decorator_list] != ["on_generation_stream"]:
+        return None
+    statements = [ast.unparse(node) for node in loops[0].body]
+    if (statements.count(_CHUNK_SETTLE) != 1 or statements.count("mx.clear_cache()") != 1
+            or "inputs_embeds = inputs_embeds[:, n_to_process:]" not in statements[statements.index(_CHUNK_SETTLE):statements.index("mx.clear_cache()")]):
+        return None
+    submits = [index for index, node in enumerate(tree.body) if ast.unparse(node) == "mx.async_eval(y, logprobs)"]
+    if len(submits) != 1 or not any(loops[0] in ast.walk(node) for node in tree.body[:submits[0]]):
+        return None
+    settle, release = statements.index(_CHUNK_SETTLE), statements.index("mx.clear_cache()")
+    loops[0].body[settle] = ast.parse(f"(mx.eval if inputs_embeds.shape[1] > n_to_process + 1 else mx.async_eval)({_CHUNK_SETTLE[8:-1]})").body[0]
+    loops[0].body[release] = ast.parse("if inputs_embeds.shape[1] > 1:\n    mx.clear_cache()\nelse:\n    _unsloth_release = True").body[0]
+    # Released before this submit, the last chunk's in-flight buffers would return to the cache after the release.
+    tree.body.insert(submits[0] + 1, ast.parse("if _unsloth_release:\n    mx.clear_cache()").body[0])
+    tree.body.insert(int(ast.get_docstring(tree) is not None), ast.parse("_unsloth_release = False").body[0])
+    return functools.wraps(generate_step)(stream(_function_from_ast(body, tree)))
+
+
+def install_overlapped_prefill() -> None:
+    try:
+        ar, dispatch = importlib.import_module("mlx_vlm.generate.ar"), importlib.import_module("mlx_vlm.generate.dispatch")
+    except ImportError:
+        return
+    if getattr(dispatch, "generate_step", None) is ar.generate_step and (overlapped := _overlapped_prefill(ar.generate_step)):
+        dispatch.generate_step = overlapped
+
+
 def _probe_vlm_api(batch_module):
     """Verify the event-level mlx-vlm control surface used by this adapter."""
 
@@ -4079,6 +4126,22 @@ def _should_clear_mlx_cache() -> bool:
         return True
 
 
+@functools.cache
+def _owed_release_admission(advance):
+    from .inference import _function_from_ast
+
+    if not isinstance(advance, types.FunctionType) or advance.__closure__:
+        return None
+    try:
+        tree = ast.parse(textwrap.dedent(inspect.getsource(advance))).body[0]
+    except (OSError, TypeError, SyntaxError):
+        return None
+    if tree.decorator_list or [ast.unparse(node) for node in tree.body[-2:]] != ["mx.clear_cache()", "return prompt_responses"]:
+        return None
+    tree.body[-2] = ast.parse("self._unsloth_release_owed = True").body[0]
+    return _function_from_ast(advance, tree)
+
+
 class _VLMCacheMaterializer:
 
     def __init__(self, generator):
@@ -4090,8 +4153,27 @@ class _VLMCacheMaterializer:
             generator._cache_eval_interval = 0
             if "MLX_VLM_BATCH_CACHE_EVAL_INTERVAL" not in os.environ:
                 self.interval = max(self.interval, _VLM_CACHE_EVAL_INTERVAL)
+        advance = _owed_release_admission(getattr(type(generator), "_advance_prompt_batch", None))
+        if advance is not None:
+            generator._advance_prompt_batch = types.MethodType(advance, generator)
 
     def next(self):
+        # A prompt's first token comes from the step after its admission, so its release waits one more step.
+        generator = self.generator
+        if generator.__dict__.pop("_unsloth_release_due", False):
+            self.drain(clear_cache = True)
+        owed = generator.__dict__.pop("_unsloth_release_owed", False)
+        result = self._next()
+        if owed:
+            generator._unsloth_release_due = True
+        return result
+
+    def release_owed(self):
+        state = getattr(self.generator, "__dict__", {})
+        if any([state.pop(name, False) for name in ("_unsloth_release_owed", "_unsloth_release_due")]):
+            self.drain(clear_cache = True)
+
+    def _next(self):
         if not self.interval:
             return _next_vlm_batch(self.generator)
         import mlx.core as mx
@@ -4139,6 +4221,9 @@ class _VLMCacheMaterializer:
             self.pending = []
             if self.interval:
                 self.generator._cache_eval_interval = self.restore
+            if self.generator is not None:
+                for name in ("_advance_prompt_batch", "_unsloth_release_owed", "_unsloth_release_due"):
+                    self.generator.__dict__.pop(name, None)
             self.generator = None
             self.interval = 0
 
@@ -4572,6 +4657,7 @@ class _VLMBatchSession:
         self.sampler.release(uid)
         if not self._pending:
             self._row_signature = None
+            self._cache_materializer.release_owed()
 
     def _consume(self, event) -> Iterator[GenerationEvent]:
         tokenizer = self.tokenizer
@@ -4621,8 +4707,7 @@ class _SpeculativeBatchSession:
         self.engine = SpeculativeEngine(adapter.model, speculative.controller, speculative.drafter, logprobs = True)
         self._pending: dict[int, _PendingResult] = {}
         # Rows whose prefill drew tokens the next step reports.
-        self._drawn: dict[int, tuple[list[int], list[float], bool]] = {}
-        # A lone row waits for the next step, which may prime its first tree unless another row joins first.
+        self._drawn: dict[int, tuple[list[int], list[float] | None, bool]] = {}
         self._held = None
         self._next_row = 0
         self.usable = True
@@ -4647,7 +4732,7 @@ class _SpeculativeBatchSession:
         pending = EngineRow(
             cache = None, pending = 0, prompt = input_ids[0].tolist(), sampling = request.sampling or adapter.defaults.sampling,
             max_tokens = int(request.max_tokens or adapter.defaults.max_tokens), stop_tokens = self.stop_tokens,
-            processors = _row_processors(request), uid = row, drafts = request.drafts,
+            processors = _row_processors(request), uid = row, drafts = request.drafts, logprobs = request.logprobs,
         )
         prefix = self._resume(request.prompt_cache_state, pending.prompt, input_ids, mask, extra)
         state = _PendingResult(
@@ -4688,7 +4773,7 @@ class _SpeculativeBatchSession:
             retire(lambda: list(admitted.cache))
         self._next_row += 1
         self._pending[row] = state
-        self._drawn[row] = ([admitted.pending], [logprob], finished)
+        self._drawn[row] = ([admitted.pending], [logprob] if request.logprobs else None, finished)
         return row
 
     def _resume(self, state, prompt: list[int], input_ids, mask, extra: dict) -> int:
@@ -4804,11 +4889,11 @@ class _SpeculativeBatchSession:
         self._drawn.clear()
         self._stack.close()
 
-    def _consume(self, row: int, tokens: list[int], logprobs: list[float], finished: bool) -> Iterator[GenerationEvent]:
+    def _consume(self, row: int, tokens: list[int], logprobs: list[float] | None, finished: bool) -> Iterator[GenerationEvent]:
         state = self._pending.get(row)
         if state is None:
             return
-        for i, (token, logprob) in enumerate(zip(tokens, logprobs)):
+        for i, (token, logprob) in enumerate(zip(tokens, logprobs or [None] * len(tokens))):
             if finished and i == len(tokens) - 1:
                 # The last token of a finished row ends it as mlx-vlm's batch reports it: a stop token is not text.
                 if token not in self.stop_tokens:

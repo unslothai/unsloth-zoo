@@ -38,6 +38,7 @@ import re
 import struct
 import sys
 import textwrap
+from collections import deque
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -2622,13 +2623,14 @@ def _qwen4_pending_inject(x):
 
 
 def _qwen4_submit(*arrays):
+    queued = getattr(_VERIFY_STATE, "prefix_states", None)
+    state = (queued.popleft(),) if queued else ()
     if (len(arrays) == 1 and getattr(offload.STAGED_FILLS, "plain_step", True)
             and getattr(offload.STAGED_FILLS, "submit_after", 0)):
         pending = _qwen4_pending_inject(arrays[0])
         if pending is not None:
-            # The next read folds the tail; submit every producer without materializing the add.
-            return _submit(*pending)
-    return _submit(*arrays)
+            return _submit(*pending, *state)
+    return _submit(*arrays, *state)
 
 
 _HELD_MX.async_eval = _qwen4_submit
@@ -9760,8 +9762,7 @@ def _lazy_replay_verifier(verify, body):
     submission.args[0].elt = ast.Call(func = ast.Name(id = "_unsloth_prefix_state", ctx = ast.Load()),
                                     args = [ast.Name(id = "entry", ctx = ast.Load())], keywords = [])
     function = _function_from_ast(body, tree)
-    from .speculative import _committed_eval_state
-    namespace = {**body.__globals__, "_unsloth_prefix_state": _committed_eval_state}
+    namespace = {**body.__globals__, "_unsloth_prefix_state": _queued_prefix_state}
     bindings += [(body.__globals__, name, body.__globals__[name])
                  for name in body.__code__.co_names if name in body.__globals__]
     routed = FunctionType(function.__code__, namespace, function.__name__, body.__defaults__, body.__closure__)
@@ -9789,8 +9790,23 @@ def _promote_qwen4_tapes(transaction):
     transaction._unsloth_tapes = tapes
 
 
-def _verify_with_lazy_replay(model, inputs, cache, sampler):
-    verify = model.speculative_verify_logits
+_UNREAD_STATE = ("index_keys", "index_position_ids", "index_block_keys")
+
+
+def _queued_prefix_state(entry):
+    """Hands `entry`'s committed-state submit to its layer inside a lazy verify, where an up-front submit would delay the first layer while the GPU has nothing queued."""
+    queued = getattr(_VERIFY_STATE, "prefix_states", None)
+    if queued is None:
+        from .speculative import _committed_eval_state
+
+        return _committed_eval_state(entry)
+    # The layer reads its keys and values, so a view held past their in-place update makes MLX copy the whole buffer; only indexer arrays may go unread.
+    queued.append(tuple(state for name in _UNREAD_STATE if isinstance(state := getattr(entry, name, None), mx.array)))
+    return []
+
+
+def _verify_with_lazy_replay(model, inputs, cache, sampler, greedy_rows = ()):
+    verify, queued = model.speculative_verify_logits, None
     if any("_unsloth_pending" in vars(entry) for entry in cache):
         body = getattr(model, "_speculative_verify", None)
         bound = getattr(verify, "__self__", None) is model and getattr(body, "__self__", None) is model
@@ -9798,8 +9814,15 @@ def _verify_with_lazy_replay(model, inputs, cache, sampler):
                 if bound else None)
         if (plan is not None and not model.training and getattr(model, "_unsloth_verify_scopes", 0)
                 and _bindings_intact(plan[1])):
-            verify = functools.partial(plan[0], model)
-    result = verify(inputs, cache, sampler)
+            verify, queued = functools.partial(plan[0], model), deque()
+    outer, outer_greedy = getattr(_VERIFY_STATE, "prefix_states", None), getattr(_VERIFY_STATE, "greedy_rows", ())
+    _VERIFY_STATE.prefix_states, _VERIFY_STATE.greedy_rows = queued, tuple(greedy_rows)
+    try:
+        result = verify(inputs, cache, sampler)
+    finally:
+        _VERIFY_STATE.prefix_states, _VERIFY_STATE.greedy_rows = outer, outer_greedy
+        if queued:
+            mx.async_eval(list(queued))
     # Inside an engine round (it set `deferred`), a lone chain moves its tapes onto the transaction; a tree always does.
     if getattr(_VERIFY_STATE, "tree", None) is not None:
         _promote_qwen4_tapes(result[2])
@@ -14664,6 +14687,8 @@ def _lane_verify_class(base):
             _VERIFY_STATE.lane, _VERIFY_STATE.lane_low = outer, outer_low
 
     def linear(self, p, x):
+        if isinstance(p, _TargetHeadFP32) and (y := p.verify_rows(x)) is not None:
+            return y
         y = _verify_lane(p, x, self._unsloth_lane_bindings)
         if y is None and isinstance(p, _TargetHeadFP32) and _lane_low(p.base_head, x.size // x.shape[-1]):
             p = p.base_head
@@ -15151,16 +15176,33 @@ class _TargetHeadFP32(nn.Module):
         self._layout = (head.group_size, head.bits, head.mode)
         self._scopes = 0
 
-    def __call__(self, x):
-        p = self.base_head
+    def _declined(self, p, x):
         restored = type(p) is nn.QuantizedLinear and type(p).__call__ is self._stock_call
-        if (os.environ.get(_LANE_QMM_ROUTE.switch, "1") == "0"
+        return (os.environ.get(_LANE_QMM_ROUTE.switch, "1") == "0"
                 or p.training or getattr(_LANE_STATE, "native", False) or "bias" in p
                 or not restored and (type(p) is not self._head_type or type(p).__call__ is not self._head_call)
                 or not _bindings_intact(self._bindings) or not isinstance(x, mx.array) or x.ndim < 2
                 or not x.shape[-1] or not x.size or x.dtype not in (mx.bfloat16, mx.float16)
-                or self._layout != (p.group_size, p.bits, p.mode) or not p.__dict__.get("_unsloth_lane_qmm")
-                or _lane_low(p, x.size // x.shape[-1])):
+                or self._layout != (p.group_size, p.bits, p.mode) or not p.__dict__.get("_unsloth_lane_qmm"))
+
+    def verify_rows(self, x):
+        p, greedy = self.base_head, getattr(_VERIFY_STATE, "greedy_rows", ())
+        if (os.environ.get("UNSLOTH_MLX_VERIFY_HEAD_SHORTLIST", "1") == "0" or not getattr(_VERIFY_STATE, "lane", False)
+                or self._declined(p, x) or p.bits != 8 or x.ndim != 3 or len(greedy) != x.shape[0] or not all(greedy)
+                or x.size // x.shape[-1] > matmul.LANE_QMM_MAX_ROWS):
+            return None
+        shape = _stock_sparse_head_shape(p)
+        if shape is None or shape[2] != x.dtype or (scan := _verify_head_scan(p, *shape[:2])) is None:
+            return None
+        flat = x.reshape(-1, shape[1])
+        ids = matmul.radix_shortlist(matmul.lane_qmm(flat[:, : scan[1].shape[1] * p.group_size], *scan, p.group_size, 4))
+        values = matmul._lane_indexed(flat.astype(mx.float32), p["weight"], p["scales"], p["biases"], ids, p.group_size, p.bits)
+        logits = mx.put_along_axis(mx.full((flat.shape[0], shape[0]), -mx.inf, mx.float32), ids.astype(mx.int32), values, axis = -1)
+        return logits.reshape(*x.shape[:-1], shape[0])
+
+    def __call__(self, x):
+        p = self.base_head
+        if self._declined(p, x) or _lane_low(p, x.size // x.shape[-1]):
             return p(x)
         most = matmul.LANE_QMM_MAX_ROWS
         if x.size // x.shape[-1] <= most:
@@ -15205,6 +15247,28 @@ class _TargetHeadFP32(nn.Module):
             return p(x), False
         y = matmul.lane_qmm(x.reshape(-1, x.shape[-1]), w, scales, biases, p.group_size, p.bits, output_dtype = mx.float32)
         return y.reshape(*x.shape[:-1], w.shape[0]), True
+
+
+def _verify_head_scan(head, N, K):
+    """4-bit copy of an 8-bit head's first half of input columns, picking greedy verify candidates; built once per weight array in row chunks, so the head is never held dequantized whole."""
+    source, held = tuple(head[name] for name in ("weight", "scales", "biases")), head.__dict__.get("_unsloth_verify_head_scan")
+    if held is not None and all(a is b for a, b in zip(held[0], source)):
+        return held[1]
+    weight = source[0]
+    scan, columns = None, K // 2
+    if columns % head.group_size == 0 and matmul.lane_qmm_supported(N, columns, head.group_size, 4, "affine"):
+        parts = []
+        for start in range(0, N, 1 << 14):
+            rows = slice(start, start + (1 << 14))
+            codes = mx.dequantize(weight[rows], source[1][rows], source[2][rows], head.group_size, head.bits)
+            parts.append(mx.quantize(codes[:, :columns], head.group_size, 4))
+            mx.eval(parts[-1])
+        scan = tuple(mx.concatenate(part) for part in zip(*parts))
+        del parts
+        mx.eval(scan)
+        _FIRST_USE_WORK[0] += 1
+    head.__dict__["_unsloth_verify_head_scan"] = (source, scan)
+    return scan
 
 
 def _fp32_target_head(head, bindings):

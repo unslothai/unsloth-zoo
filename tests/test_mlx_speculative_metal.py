@@ -1744,13 +1744,14 @@ def test_qwen4_prefix_keeps_other_states_and_leaves_replay_lazy(qwen4, monkeypat
     value = (lambda *args, **kw: native(*args, **kw)) if callable(native) else (lambda _: False) if field == "_bindings_intact" else field == "_training"
     if field and field != "_unsloth_verify_scopes":
         monkeypatch.setattr(inference if field == "_bindings_intact" else lm, field, value)
-    monkeypatch.setattr(mx, "async_eval", submitted := Mock(side_effect = RuntimeError("prefix roots")))
+    monkeypatch.setattr(mx, "async_eval", submitted := Mock(side_effect = [RuntimeError("prefix roots"), None]))
     engine = object.__new__(speculative.SpeculativeEngine)
-    engine._exact, engine._invariant, engine._mrope, engine.lm, engine._cache = False, True, False, lm, cache
+    engine._exact, engine._invariant, engine._mrope, engine.lm, engine._cache, engine._rows = False, True, False, lm, cache, []
     with pytest.raises(RuntimeError, match = "prefix roots"):
         engine._verify(mx.array([[2, 3, 4]]))
-    seen, expected = [array for _, array in tree_flatten(submitted.call_args.args)], arrays if field else [arrays[0], arrays[3], arrays[4]]
+    seen, expected = [array for _, array in tree_flatten(submitted.call_args_list[0].args)], arrays if field else []
     assert len(seen) == len(expected) and all(a is b for a, b in zip(seen, expected))
+    assert field or not [array for call in submitted.call_args_list[1:] for _, array in tree_flatten(call.args)]
 
 
 @pytest.mark.parametrize("width", [3, 5, 16])
@@ -2522,8 +2523,18 @@ def test_a_qwen4_verify_block_taped_and_fused_commits_what_stock_commits(qwen4, 
                 else:
                     tx.abort()
             if keep == 2:
+                taken, submit = [], inference._HELD_MX.async_eval
+
+                def counted(*arrays):
+                    queued = inference._VERIFY_STATE.prefix_states
+                    before = len(queued)
+                    submit(*arrays)
+                    taken.append(before - len(queued))
+                monkeypatch.setattr(inference._HELD_MX, "async_eval", counted)
                 with inference._defer_gdn_replay(deferred):
                     _, _, next_tx, folded = inference._verify_with_lazy_replay(lm, next_block, copied, lambda x: x)
+                    monkeypatch.setattr(inference._HELD_MX, "async_eval", submit)
+                    assert taken == [1] * len(lm.layers) and inference._VERIFY_STATE.prefix_states is None
                     assert len(folds) == linear
                     assert _bits(folded, next_logits)
                     next_tx.abort()
@@ -4119,6 +4130,65 @@ def test_a_copies_only_draft_prefills_in_chunks_on_a_target_naming_no_chunking_p
     assert gate(copies) and not gate(SpeculativeDraft(_script(("draft", 3)), object()))
 
 
+@pytest.mark.parametrize("path", ["copies", "mtp", "plain"])
+def test_only_the_last_prefill_chunk_overlaps_the_first_token_step(request, monkeypatch, path):
+    import functools
+    import importlib
+    from mlx.utils import tree_flatten
+    from mlx_vlm.models.cache import make_prompt_cache
+    from unsloth_zoo.mlx import generate, speculative
+    from unsloth_zoo.mlx.speculative import EngineRow, SpeculativeDraft, install_speculative_seam
+    ar, dispatch = importlib.import_module("mlx_vlm.generate.ar"), importlib.import_module("mlx_vlm.generate.dispatch")
+    model, ids = request.getfixturevalue("qwen_mtp" if path == "mtp" else "qwen")[:2]
+    [monkeypatch.setattr(ar, name, getattr(ar, name)) for name in ("run_speculative_rounds", "SpeculativePrefill", "_chunked_prefill_enabled")]
+    monkeypatch.setattr(dispatch, "generate_step", ar.generate_step)
+    install_speculative_seam()
+    calls = []
+
+    class Recorded:
+        def __getattr__(self, name):
+            value = getattr(mx, name)
+            return (lambda *args: calls.append(name) or value(*args)) if name in ("eval", "async_eval", "clear_cache") else value
+
+    monkeypatch.setattr(ar, "mx", Recorded())
+
+    def run(overlapped, step = 16):
+        calls.clear()
+        cache, marks, copies, hidden = make_prompt_cache(model.language_model), [], [], None
+        # A checkpoint one token short of the last splits off a one-token last chunk; one at the last reads its lazy state.
+        keep = lambda n, entries: marks.append(n) or copies.extend(mx.array(a) for _, a in tree_flatten([e.state for e in entries]))
+        options = dict(prefill_step_size = step, prompt_cache = cache, prompt_cache_checkpoint = keep,
+                       prompt_cache_checkpoint_lengths = [len(ids[0]) - 2, len(ids[0]) - 1])
+        with monkeypatch.context() as patched:
+            if path == "plain":
+                overlapped and generate.install_overlapped_prefill()
+                tokens = [int(token) for token, _ in dispatch.generate_step(mx.array([ids[0]]), model, None, None, max_tokens = 8, temperature = 0.0, **options)]
+            else:
+                overlapped or patched.setattr(speculative, "_overlapped_prefill", lambda _: None)
+                draft = SpeculativeDraft(_script(("draft", 3)), _drafter(model)) if path == "mtp" else SpeculativeDraft(_script(("copy", 4)))
+                row, logprob = draft.admit(model, EngineRow(None, 0, ids[0]), mx.array([ids[0]]), **options)
+                tokens, hidden = [row.pending, logprob], row.hidden
+        return tokens + marks, [a for _, a in tree_flatten(([entry.state for entry in cache], hidden, copies)) if isinstance(a, mx.array)], list(calls)
+
+    chunks = -(-(len(ids[0]) - 2) // 16) + 1
+    stock, overlapped = run(False), run(True)
+    # Earlier chunks still wait and release; the last is submitted, and released once the first-token step is.
+    assert chunks > 2 and stock[2][:2 * chunks] == ["eval", "clear_cache"] * chunks
+    assert overlapped[2][:2 * chunks + 1] == ["eval", "clear_cache"] * (chunks - 1) + ["async_eval"] * 2 + ["clear_cache"]
+    assert overlapped[0] == stock[0] and stock[0][-2:] == [len(ids[0]) - 2, len(ids[0]) - 1]
+    assert all(mx.array_equal(a, b).item() for a, b in zip(stock[1], overlapped[1], strict = True))
+    if path == "plain":
+        seam = lambda *args, **kwargs: None
+        monkeypatch.setattr(dispatch, "generate_step", seam)
+        generate.install_overlapped_prefill()
+        assert dispatch.generate_step is seam and generate._overlapped_prefill(seam) is None
+        monkeypatch.setattr(dispatch, "generate_step", ar.generate_step)
+        unchunked = run(False, step = None)
+        monkeypatch.setattr(dispatch, "generate_step", generate._overlapped_prefill(ar.generate_step))
+        assert run(True, step = None)[::2] == unchunked[::2]
+        assert generate._overlapped_prefill(functools.wraps(ar.generate_step)(lambda *args, **kwargs: None)) is None
+
+
 @pytest.mark.parametrize("companion", [None, "z-lab/Qwen3.5-4B-DFlash"])
 def test_a_lazy_drafter_weighs_its_checkpoint_and_holds_a_started_row_without_allocating(request, companion):
     from mlx_vlm.utils import load
@@ -4405,6 +4475,54 @@ def test_speculative_batch_stream_leaves_no_row_behind_when_admission_fails(qwen
         pytest.raises(RuntimeError, stream.withdraw, row)
         assert len(list(events)) >= 8 and len(stream.withdraw(row).token_ids) >= 9
         assert stream.add(replace(request, max_tokens = 12)) is not None and next(events := stream.iter_step()) and (state := stream._session.engine._rows[0]) and (before := state.emitted) and stream.close() is None and (list(events), state.emitted) == ([], before)
+
+
+def test_a_speculative_batch_row_that_reads_no_logprobs_verifies_as_a_greedy_row(qwen, qwen4, monkeypatch):
+    from types import SimpleNamespace
+    from unsloth_zoo.mlx import generate, inference, speculative
+    from unsloth_zoo.mlx.speculative import SpeculativeDraft
+    model, ids = qwen4
+    replay, seen = inference._verify_with_lazy_replay, []
+
+    def spy(lm, inputs, cache, sampler, greedy_rows = ()):
+        seen.append(tuple(greedy_rows))
+        return replay(lm, inputs, cache, sampler, greedy_rows)
+
+    monkeypatch.setattr(inference, "_verify_with_lazy_replay", spy)
+    normalize, skipped = speculative._Row.normalize, []
+
+    def normalized(row, logits):
+        out = normalize(row, logits)
+        skipped.append(out is logits)
+        return out
+
+    monkeypatch.setattr(speculative._Row, "normalize", normalized)
+    monkeypatch.setattr(model, "_is_vlm_model", True, raising = False)
+    processor = SimpleNamespace(tokenizer = qwen[0]._processor.tokenizer)
+    alone = {}
+    for prompt, logprobs in ((0, True), (0, False), (1, True)):
+        seen.clear()
+        with generate.BatchStream(model, processor, speculative = SpeculativeDraft(_rounds_only())) as stream:
+            row = stream.add(generate.GenerationRequest(prompt_token_ids = ids[prompt], max_tokens = 12, **({} if logprobs else {"logprobs": False})))
+            alone[prompt, logprobs] = next(event.result for _ in range(24) for event in stream.iter_step() if event.index == row and event.result is not None)
+        assert seen and set(seen) == {(not logprobs,)}
+        assert len(alone[prompt, logprobs].token_ids) == 12 and len(alone[prompt, logprobs].logprobs) == (12 if logprobs else 0)
+    assert alone[0, False].token_ids == alone[0, True].token_ids and skipped and not any(skipped)
+    skipped.clear()
+    for order in ((0, 1), (1, 0)):
+        seen.clear()
+        with generate.BatchStream(model, processor, speculative = SpeculativeDraft(_script(("plain", 2), ("copy", 4)))) as stream:
+            rows = {i: stream.add(generate.GenerationRequest(prompt_token_ids = ids[i], max_tokens = 12, logprobs = i == 1)) for i in order}
+            results = {}
+            for _ in range(48):
+                results.update((event.index, event.result) for event in stream.iter_step() if event.result is not None)
+                if len(results) == 2:
+                    break
+        flags = tuple(i == 0 for i in order)
+        assert flags in seen and all(seen_flags == flags for seen_flags in seen if len(seen_flags) == 2)
+        for i, row in rows.items():
+            assert (results[row].token_ids, results[row].logprobs) == (alone[i, i == 1].token_ids, alone[i, i == 1].logprobs)
+    assert skipped and not any(skipped)
 
 
 def test_speculative_batch_rows_prefill_on_the_batch_step(qwen, monkeypatch):

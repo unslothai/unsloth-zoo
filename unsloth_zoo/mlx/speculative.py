@@ -45,7 +45,7 @@ import mlx.nn as nn
 import numpy as np
 from mlx.utils import tree_flatten
 
-from .generate import BatchRowRefused, SamplingParams
+from .generate import BatchRowRefused, SamplingParams, _overlapped_prefill
 
 __all__ = [
     "AssistantDrafter",
@@ -1491,6 +1491,7 @@ class EngineRow:
     drafts: bool = True
     # The prefill's position ids on the model (text: 2D, image / video: 3D); a lone row's step puts them back.
     rope_positions: Any = None
+    logprobs: bool = True
 
 
 @dataclass(frozen = True)
@@ -1514,7 +1515,7 @@ def _history_only(processors) -> bool:
 
 
 class _Row:
-    def __init__(self, row: EngineRow, controller: DraftController, scored: bool = False):
+    def __init__(self, row: EngineRow, controller: DraftController, scored: bool = False, normalizes: bool | None = None):
         self.uid = row.uid
         self.pending = int(row.pending)
         self.tokens = [int(token) for token in row.prompt] + [self.pending]
@@ -1537,10 +1538,16 @@ class _Row:
         self.draft_n_accepted = 0
         self.draft = None
         self.scores: list[float] | None = [] if scored else None
+        # An engine that keeps logprobs draws every row from normalized logits, so a row's opt-out never moves its argmax.
+        self.normalizes = scored if normalizes is None else normalizes
 
     @property
     def remaining(self) -> int | None:
         return None if self.max_tokens is None else max(0, self.max_tokens - self.emitted)
+
+    @property
+    def greedy(self) -> bool:
+        return self.speculates and not self.processors and self.sample.temperature == 0 and self.scores is None
 
     def logprobs(self, logits: mx.array, unseen: mx.array | None = None, ahead: int = 0) -> mx.array:
         """``logits [n, vocab]`` for the next n positions, through this row's processors: position j
@@ -1571,8 +1578,8 @@ class _Row:
         return mx.concatenate(shown)
 
     def normalize(self, logits: mx.array) -> mx.array:
-        # A greedy draw is the argmax, which normalizing leaves unchanged.
-        return logits if self.sample.temperature == 0 and self.scores is None else logits - mx.logsumexp(logits, axis = -1, keepdims = True)
+        # Greedy draws skip normalizing, whose rounding can break a near-tie, unless the engine keeps logprobs.
+        return logits if self.sample.temperature == 0 and not self.normalizes else logits - mx.logsumexp(logits, axis = -1, keepdims = True)
 
     def draw(self, logprobs: mx.array, position: int) -> tuple[mx.array, mx.array | None]:
         """Tokens for ``logprobs`` from ``position`` on, with their logprobs when the row keeps them."""
@@ -1835,6 +1842,9 @@ class SpeculativeEngine:
         self._cache = value
 
     def _materialize_deferred(self) -> None:
+        owed = self.__dict__.pop("_owed_state", None)
+        if owed:
+            mx.async_eval(owed)
         deferred = self.__dict__.get("_deferred")
         if deferred:
             from .inference import _materialize_all_deferred
@@ -1849,7 +1859,7 @@ class SpeculativeEngine:
         if any(existing.uid == row.uid for existing in self._rows):
             raise ValueError(f"row {row.uid!r} is already in the engine")
         self._materialize_deferred()
-        state = _Row(row, self.controller, self.logprobs)
+        state = _Row(row, self.controller, self.logprobs and row.logprobs, self.logprobs)
         if self.drafter is not None:
             if not state.speculates or (getattr(self.drafter, "reads_target_kv", False) and _packed_kv(row.cache)):
                 draft_cache = self.drafter.new_cache()
@@ -2093,7 +2103,7 @@ class SpeculativeEngine:
         with self._tapped() as tapped:
             out = tapped(self.lm(inputs, cache = self._cache, **self._kwargs()))
         drawn = [row.draw(row.logprobs(out.logits[i : i + 1, -1], inputs[i], ahead), row.emitted + ahead) for i, row in enumerate(self._rows)]
-        scores = mx.concatenate([score for _, score in drawn]) if self.logprobs else None
+        scores = mx.concatenate([mx.zeros(token.shape) if score is None else score for token, score in drawn]) if self.logprobs else None
         return mx.concatenate([token for token, _ in drawn]), scores, self._hidden(out)
 
     def _verify(self, inputs: mx.array):
@@ -2121,7 +2131,10 @@ class SpeculativeEngine:
                 else:
                     self.lm._rope_deltas = self._row_deltas()
             with self._tapped() as tapped:
-                hidden, _, transaction, logits = _verify_with_lazy_replay(self.lm, inputs, self._cache, lambda logits: logits)
+                # The verify submits the committed state the last round left owed.
+                self.__dict__.pop("_owed_state", None)
+                hidden, _, transaction, logits = _verify_with_lazy_replay(self.lm, inputs, self._cache, lambda logits: logits,
+                                                                          [row.greedy for row in self._rows])
                 try:
                     out = tapped(SimpleNamespace(hidden_states = [hidden]))
                 except BaseException:
@@ -2264,7 +2277,12 @@ class SpeculativeEngine:
             raise
         if row.finished:
             self._materialize_deferred()
-        if row.finished or not self._exact or self.draft_cache:
+        if self._invariant and not self._exact and not row.finished:
+            # The next verify submits each cache's state with its own layer, so its first layer isn't held behind them; anything else submits them first in `_materialize_deferred`.
+            self._owed_state = [_committed_eval_state(entry, deferred) for entry in self._cache]
+            if self.draft_cache:
+                mx.async_eval([_committed_eval_state(entry, deferred) for entry in self.draft_cache])
+        elif row.finished or not self._exact or self.draft_cache:
             mx.async_eval([_committed_eval_state(entry, deferred) for entry in [*self._cache, *(self.draft_cache or [])]])
         seconds, first_use = time.perf_counter() - start, first_use_work() != work
         if isinstance(budget, SizedTreeBudget):
@@ -2557,8 +2575,9 @@ class SpeculativeDraft:
 
         ar = importlib.import_module("mlx_vlm.generate.ar")
         self._request = row
+        generate_step = _overlapped_prefill(ar.generate_step) or ar.generate_step
         with layer_tap_requests():
-            for _ in ar.generate_step(input_ids, model, pixel_values, mask, draft_model = self, draft_kind = self.draft_kind, **kwargs):
+            for _ in generate_step(input_ids, model, pixel_values, mask, draft_model = self, draft_kind = self.draft_kind, **kwargs):
                 pass
         admitted, self._admitted = self._admitted, None
         # Cached-prefix rows pass primed positions as kwargs, which the model never stores.

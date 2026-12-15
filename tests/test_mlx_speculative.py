@@ -861,6 +861,21 @@ def test_committed_cache_submission_defers_only_a_pending_fold_replay():
     assert _committed_eval_state(Cache(first, replay)) is first
 
 
+def test_state_owed_to_the_next_verify_is_submitted_by_anything_else_first(monkeypatch):
+    from unsloth_zoo.mlx import speculative
+    from unsloth_zoo.mlx.speculative import SpeculativeEngine
+
+    submitted = []
+    monkeypatch.setattr(speculative.mx, "async_eval", lambda *arrays: submitted.append(arrays))
+    engine = _bare_engine(SpeculativeEngine)
+    owed = [object()]
+    engine._owed_state = owed
+    engine._materialize_deferred()
+    assert submitted == [(owed,)] and "_owed_state" not in vars(engine)
+    engine._materialize_deferred()
+    assert len(submitted) == 1
+
+
 def test_only_the_verify_forward_is_built_as_a_verify_block():
     import importlib
     from unsloth_zoo.mlx.speculative import SpeculativeEngine
@@ -881,6 +896,25 @@ def test_only_the_verify_forward_is_built_as_a_verify_block():
         with mx.config.scoped_update(MLX_MAX_MB_PER_BUFFER = 512):
             engine._verify(None)
     assert seen == ([(True, max(before, 256)), (True, 512)] if raised else [(True, None)]) and not marked() and budget() == before
+
+
+def test_an_invariant_verify_block_tells_the_head_which_rows_draw_greedily(monkeypatch):
+    import importlib
+    from types import SimpleNamespace
+
+    from unsloth_zoo.mlx.speculative import SpeculativeEngine, _Row
+
+    inference = importlib.import_module("unsloth_zoo.mlx.inference")
+    row = lambda processors = (), temperature = 0.0, scores = None, speculates = True: SimpleNamespace(
+        processors = list(processors), sample = SimpleNamespace(temperature = temperature), scores = scores, speculates = speculates)
+    rows = (row(), row(processors = [object()]), row(temperature = 0.7), row(scores = []), row(speculates = False))
+    assert [_Row.greedy.fget(r) for r in rows] == [True, False, False, False, False]
+    seen, transaction = [], SimpleNamespace(commit = lambda *args: None)
+    monkeypatch.setattr(inference, "_verify_with_lazy_replay",
+                        lambda lm, inputs, cache, sampler, greedy_rows = (): seen.append(list(greedy_rows)) or ("hidden", None, transaction, "logits"))
+    engine = _bare_engine(SpeculativeEngine, _invariant = True, _exact = False, _mrope = False, _cache = [], _hidden = lambda out: None,
+                          _rows = [SimpleNamespace(greedy = True), SimpleNamespace(greedy = False)])
+    assert engine._verify_block("inputs")[0] == "logits" and seen == [[True, False]]
 
 
 @pytest.mark.parametrize("family, marked", [("inkling2", True), ("qwen3_5", False)])
