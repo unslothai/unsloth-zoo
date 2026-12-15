@@ -34,7 +34,7 @@ def _plain(weight):
 
 
 def _fp8_per_tensor(weight, bias, output_sizes):
-    """Mirrors vLLM's process_fp8_weight_tensor_strategy: transposed [K, N] weight, one scalar scale."""
+    """Mirrors vLLM's process_fp8_weight_tensor_strategy."""
     scale = (weight.abs().amax() / 448.0).float()
     q = (weight / scale).to(torch.float8_e4m3fn)
     module = torch.nn.Module()
@@ -45,7 +45,7 @@ def _fp8_per_tensor(weight, bias, output_sizes):
 
 
 def _fp8_per_row(weight, bias, output_sizes):
-    """Mirrors fbgemm_fp8's process_weights_after_loading: transposed [K, N] weight, per-row [N, 1] scale."""
+    """Mirrors fbgemm_fp8's process_weights_after_loading."""
     scale = weight.abs().amax(dim = 1, keepdim = True).clamp(min = 1e-6) / 448.0
     q = (weight / scale).to(torch.float8_e4m3fn)
     module = torch.nn.Module()
@@ -59,7 +59,7 @@ class CompressedTensorsLinearMethod:
 
 
 def _fp8_block(weight, bias, output_sizes, block = (64, 128)):
-    """Mirrors compressed-tensors block FP8: untransposed [N, K] weight, block-grid scale."""
+    """Mirrors compressed-tensors block FP8: untransposed [N, K] weight."""
     n, k = weight.shape
     b0, b1 = block
     pad = torch.zeros(-(-n // b0) * b0, -(-k // b1) * b1)

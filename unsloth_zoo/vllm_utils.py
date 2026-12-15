@@ -3485,7 +3485,6 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
             dim_offsets = offsets
             scale_suffix = '.weight_scale'
             if weight_scale.ndim < 2 and weight_scale.numel() == 1:
-                # Repeat the per-tensor scale per row so it takes the per-row path below.
                 weight_scale = weight_scale.reshape(1, 1).expand(qweight.shape[1], 1).contiguous()
             if weight_scale.ndim == 2:
                 # A block scale over in_features <= block is [n, 1] like per-row, so check vLLM's block flag first.
