@@ -1409,8 +1409,9 @@ def grpo_prompt_real_mask(
     tokens are counted as padding and moved out of place: prompt turn ends, each completion's EOS, and
     the turn ends inside a multi-turn / tool completion. TRL's prompt_mask and completion_mask know
     which tokens are real, so pad-id tokens they mark as real are kept here, in both sections. Returns
-    None, and so changes nothing, unless some token has the pad id and attention mask 1, and (when
-    eos_token_ids is given) the pad id is an EOS id. Unsloth's old / ref scorer uses the same mask
+    None unless some token has the pad id and attention mask 1. For a distinct non-EOS pad id,
+    only a sampled token before another non-pad completion token is unambiguously inside the
+    response, even with an all-ones mask. Unsloth's old / ref scorer uses the same mask
     (it imports this as grpo_real_token_mask), so both lay rows out alike.
     host_read = False skips the "some token has the pad id and attention mask 1" read and returns the
     mask anyway: with no such token it is input_ids != pad_token_id, which packs, counts prompt padding
@@ -1418,12 +1419,27 @@ def grpo_prompt_real_mask(
     """
     if (
         pad_token_id is None
-        or (eos_token_ids is not None and pad_token_id not in eos_token_ids)
         or not torch.is_tensor(attention_mask)
         or attention_mask.shape != input_ids.shape
         or logits_to_keep >= input_ids.shape[1]
     ):
         return None
+    if eos_token_ids is not None and pad_token_id not in eos_token_ids:
+        # Right padding cannot precede another completion token. A sampled pad id can, and
+        # moving it to the end would also score every later token with the wrong prefix.
+        if logits_to_keep < 2:
+            return None
+        ids = input_ids[:, -logits_to_keep:]
+        keep = attention_mask[:, -logits_to_keep:].to(device = ids.device, dtype = torch.bool)
+        pad = ids == pad_token_id
+        pos = torch.arange(logits_to_keep, device = ids.device)
+        last = torch.where(pad, -1, pos).amax(dim = 1, keepdim = True)
+        inside = pad & keep & (pos < last)
+        if host_read and not bool(inside.any()):
+            return None
+        real = input_ids != pad_token_id
+        real[:, -logits_to_keep:] |= inside
+        return real
     real = input_ids != pad_token_id
     pad_kept = (~real) & attention_mask.to(device = input_ids.device, dtype = torch.bool)
     if host_read and not bool(pad_kept.any()):
@@ -5259,11 +5275,18 @@ def grpo_accumulated_loss(
             left_pad_tokens_per_prompt = calculate_pad_tokens_in_prompt(input_ids, logits_to_keep, trainer.processing_class.pad_token_id)
 
             # pad == eos and that id inside the prompt as a real token (a chat turn end): take prompt
-            # padding from TRL's attention mask instead (None otherwise, no change).
+            # padding from TRL's attention mask instead (None otherwise, no change). A distinct pad id
+            # the policy sampled inside a completion stays a real token too. That check adds no host
+            # read: it shares the max_left_pad read below, and with old / ref logps (no read there) the
+            # mask is kept as is, which equals the id rule when no such token exists.
             from unsloth_zoo.rl_replacements import grpo_prompt_real_mask, grpo_trainer_eos_token_ids
+            _pad_id = trainer.processing_class.pad_token_id
+            _eos_ids = grpo_trainer_eos_token_ids(trainer)
+            _distinct_pad = _pad_id not in _eos_ids
+            _defer_pad_check = _distinct_pad and old_logps is None and ref_logps is None
             prompt_real_mask = grpo_prompt_real_mask(
-                input_ids, attention_mask, logits_to_keep, trainer.processing_class.pad_token_id,
-                eos_token_ids = grpo_trainer_eos_token_ids(trainer),
+                input_ids, attention_mask, logits_to_keep, _pad_id,
+                eos_token_ids = _eos_ids, host_read = not _distinct_pad,
             )
             # Old / ref logps must use the same layout. Unsloth's scorer packs by pad id unless it sets
             # _unsloth_grpo_logps_prompt_from_mask; without that keep today's layout so columns line up.
@@ -5274,7 +5297,7 @@ def grpo_accumulated_loss(
                 and (ref_logps is None or _logps_prompt_from_mask)
             ):
                 prompt_real_mask = None
-            if prompt_real_mask is not None:
+            if prompt_real_mask is not None and not _defer_pad_check:
                 left_pad_tokens_per_prompt = (~prompt_real_mask[:, :-logits_to_keep]).sum(dim = 1)
 
             # pad == eos: the rows whose real EOS shares the pad id (None otherwise, no change).
@@ -5300,6 +5323,13 @@ def grpo_accumulated_loss(
                 max_left_pad = old_logps.shape[1] - logits_to_keep
             elif ref_logps is not None:
                 max_left_pad = ref_logps.shape[1] - logits_to_keep
+            elif _defer_pad_check and prompt_real_mask is not None:
+                kept = prompt_real_mask[:, -logits_to_keep:] & (input_ids[:, -logits_to_keep:] == _pad_id)
+                max_left_pad, _has_kept_pad = torch.stack(
+                    [torch.max(left_pad_tokens_per_prompt), kept.any().to(left_pad_tokens_per_prompt.dtype)]
+                ).tolist()
+                if not _has_kept_pad:
+                    prompt_real_mask = None
             elif pad_eos_rows is not None:
                 # One host read for both.
                 max_left_pad, _eos_any = torch.stack(
