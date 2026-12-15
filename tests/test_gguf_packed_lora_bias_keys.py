@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A packed GGUF linear (Unsloth's gguf_packed loading) keeps its frozen weight as uint8 `weight_packed` blocks.
-A LoRA on one with a bias (Qwen2 / Qwen2.5 q, k, v) made the merged export fail its key check, as the bias was
-dropped. The merge reads the dense base checkpoint, so it must come out as merge_and_unload's."""
-
 import copy
 
 import torch
@@ -35,7 +31,7 @@ def _packed_peft(base_dir):
     )
     torch.manual_seed(0)
     model = LlamaForCausalLM(cfg).float()
-    model.save_pretrained(base_dir, safe_serialization = True)  # the dense base the merge reads
+    model.save_pretrained(base_dir, safe_serialization = True)
     model.config._name_or_path = base_dir
     peft_model = get_peft_model(
         model, LoraConfig(r = 4, lora_alpha = 8, lora_dropout = 0.0, target_modules = ["q_proj", "v_proj", "o_proj"])
@@ -46,7 +42,6 @@ def _packed_peft(base_dir):
             if ".lora_" in n:
                 p.copy_(torch.randn(p.shape, generator = g) * 0.1)
     reference = copy.deepcopy(peft_model).merge_and_unload().state_dict()
-    # Swap each wrapped weight, and the untargeted lm_head's, for uint8 blocks, as a packed GGUF linear holds it.
     lm_head = peft_model.get_output_embeddings()
     for module in [getattr(m, "base_layer", None) for m in peft_model.modules()] + [lm_head]:
         if isinstance(module, torch.nn.Linear) and "weight" in module._parameters:
@@ -68,7 +63,6 @@ def test_packed_lora_merge_keeps_biases(tmp_path):
 
 
 def test_packed_lora_statistics_without_the_dense_base(tmp_path):
-    # merge_into_original = False (the push-to-Hub preflight): the untargeted packed lm_head keeps its key.
     from unsloth_zoo.saving_utils import create_lora_statistics
 
     peft_model, reference = _packed_peft(str(tmp_path / "base"))

@@ -651,8 +651,7 @@ pass
 
 
 def _is_packed_gguf_linear(module) -> bool:
-    """Unsloth's packed GGUF linear / output head: the frozen weight is uint8 blocks in `weight_packed`, and reading
-    `.weight` decodes the whole matrix, so callers check this before touching it."""
+    """True for a packed GGUF linear or head. Reading `.weight` decodes the whole matrix, so check this before touching it."""
     if module is None:
         return False
     params = getattr(module, "_parameters", None)
@@ -815,7 +814,7 @@ def assert_same_keys(model, new_state_dict):
         )
 
     def _normalize(key: str) -> str:
-        # A packed GGUF linear keeps its frozen weight as `weight_packed`; the export writes it as `weight`.
+        # The export writes a packed GGUF linear's `weight_packed` as `weight`.
         if key.endswith(".weight_packed"):
             key = key[:-len("_packed")]
         if not (key.endswith(".weight") or key.endswith(".bias")):
@@ -963,7 +962,7 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
                 remove_keys.add(name)
                 # No saved copy for the active adapter and a quantized original: keep the downloaded tensor.
                 original = getattr(module, "original_module", None)
-                # `_parameters`, not `.weight`: a packed GGUF head would decode whole just for this identity check.
+                # `_parameters`, not `.weight`, which would decode a packed GGUF head whole.
                 _orig_params = getattr(original, "_parameters", None)
                 _orig_w = _orig_params.get("weight") if isinstance(_orig_params, dict) else getattr(original, "weight", None)
                 if original is not None and saved_weight is _orig_w \
@@ -1101,7 +1100,6 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
                     state_dict[name + ".bias"] = bias
                 continue
             elif name.endswith(".weight_packed") and name[:-len("_packed")] in keep_keys:
-                # An untargeted packed GGUF linear (merge_into_original = False): saved as its `.weight`.
                 lora_name = name[:-len(".weight_packed")]
                 name = lora_name + ".weight"
                 if lora_name in lora_weights:

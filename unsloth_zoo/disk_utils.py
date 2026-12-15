@@ -107,8 +107,7 @@ def _shape_numel(shape):
 
 
 def logical_numel(param, name = ""):
-    """Not numel(): bnb packs 2 4-bit params/uint8; MXFP4 _blocks count 2x, _scales count 0; a packed GGUF expert
-    stack (uint8 blocks) records its logical shape in `_original_shape`."""
+    """Logical element count, not numel(): packed storage (bnb 4-bit, MXFP4, GGUF) makes numel() wrong."""
     try:
         shape = getattr(param, "_original_shape", None)
         if shape is not None:
@@ -136,8 +135,6 @@ def logical_numel(param, name = ""):
 
 
 def _packed_gguf_numel(model):
-    """id(weight_packed) -> out_features * in_features for packed GGUF linears and output heads, whose uint8 blocks
-    hold far fewer elements than the 16-bit weight a save writes."""
     found = {}
     try:
         for module in model.modules():

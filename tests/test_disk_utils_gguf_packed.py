@@ -14,19 +14,15 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A packed GGUF model keeps its frozen linears as uint8 blocks: a 16-bit save writes out * in elements each."""
-
 import torch
 from torch import nn
 
 from unsloth_zoo.disk_utils import logical_numel, model_16bit_bytes, model_logical_numel
 
-_OUT, _IN, _ROW_BYTES = 64, 256, 144  # one Q4_K block (256 values) per row is 144 bytes
+_OUT, _IN, _ROW_BYTES = 64, 256, 144
 
 
 class _PackedLinear(nn.Module):
-    """Stands in for a packed GGUF linear: `weight_packed` holds the blocks, the shape lives on the module."""
-
     def __init__(self):
         super().__init__()
         self.in_features, self.out_features = _IN, _OUT
