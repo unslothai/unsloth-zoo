@@ -33,7 +33,7 @@ def _mode(path):
 def _helpers(ns):
     try:
         from unsloth_zoo import private_staging
-        assert Path(private_staging.__file__).resolve().parent == ROOT  # this arm's own tree
+        assert Path(private_staging.__file__).resolve().parent == ROOT
         ns.update({name: getattr(private_staging, name) for name in private_staging.__all__})
     except (ImportError, AttributeError):
         pass
@@ -335,8 +335,8 @@ def test_failed_tree_reexport_keeps_restricted_folder(tmp_path, umask022):
     (source / "encoder" / "unreadable.bin").write_bytes(b"x")
     os.chmod(source / "encoder", 0o755)
     private_staging.copytree_keep_mode(source / "encoder", out / "encoder")
-    os.chmod(out / "encoder", 0o700)  # the user restricts the export folder
-    os.chmod(source / "encoder" / "unreadable.bin", 0)  # re-export fails part way
+    os.chmod(out / "encoder", 0o700)
+    os.chmod(source / "encoder" / "unreadable.bin", 0)
     if os.access(source / "encoder" / "unreadable.bin", os.R_OK):
         pytest.skip(reason = "root reads a mode 0 file, so the copy cannot be made to fail")
     with pytest.raises(shutil.Error):

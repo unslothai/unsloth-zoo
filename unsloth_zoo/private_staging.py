@@ -136,7 +136,7 @@ def copytree_keep_mode(src, dst):
     try:
         return shutil.copytree(src, dst, dirs_exist_ok = True, copy_function = copy_keep_mode)
     finally:
-        # Also on a failed copy: copytree's copystat has already widened the folders to the source's mode.
+        # Also on failure: copytree has already copystat-widened the folders.
         for path, mode in existing.items():
             try:
                 if not os.path.islink(path):
