@@ -37,6 +37,7 @@ from .qwen3_next_moe import *
 from .qwen2_moe import *
 from .qwen3_5_moe import *
 from .qwen4_exp import *
+from .gated_norm_fp16 import *
 from .glm4_moe import *
 from .deepseek_v3_moe import *
 from .deepseek_v4 import *
