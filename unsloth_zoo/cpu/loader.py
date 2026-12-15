@@ -2113,6 +2113,7 @@ def _apply_family_scope(model, target_modules, attention, mlp, exclude_modules =
     from peft.tuners.tuners_utils import check_target_module_exists
     modules = dict(model.named_modules())
     enabled = {"attention": attention, "mlp": mlp, "either": attention or mlp}
+    requested = list(target_modules)
     bare = [t for t in target_modules if "." not in t]
     dotted = [t for t in target_modules if "." in t]
     kept, dropped = list(dotted), []
@@ -2140,7 +2141,7 @@ def _apply_family_scope(model, target_modules, attention, mlp, exclude_modules =
     if not kept:
         family = "attention" if not attention else "mlp"
         raise RuntimeError(
-            f"Unsloth: target_modules = {target_modules} only selects {family} modules, which "
+            f"Unsloth: target_modules = {requested} only selects {family} modules, which "
             f"finetune_{family}_modules = False switches off. Add the other family's projections to target_modules."
         )
     if not dropped:

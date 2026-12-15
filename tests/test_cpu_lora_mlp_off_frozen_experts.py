@@ -116,3 +116,16 @@ def test_qwen3_next_mlp_off_default_targets_keep_experts_frozen():
     model = _peft(_model("qwen3_next"), finetune_mlp_modules = False)
     assert _expert_wrappers(model) == []
     assert not [n for n, p in model.named_parameters() if p.requires_grad and ".experts" in n]
+
+
+def test_mlp_off_error_names_the_requested_targets():
+    with pytest.raises(RuntimeError, match = r"target_modules = \['gate_proj', 'up_proj', 'down_proj'\]"):
+        _peft(_model("qwen3_moe"), target_modules = ["gate_proj", "up_proj", "down_proj"], finetune_mlp_modules = False)
+
+
+@pytest.mark.parametrize("kwargs", [dict(layers_to_transform = [1]), dict(exclude_modules = ["k_proj"])])
+def test_mlp_off_with_layer_filter_or_exclude(kwargs):
+    model = _peft(_model("qwen3_moe"), target_modules = ["q_proj", "k_proj", "gate_proj", "down_proj"],
+                  finetune_mlp_modules = False, **kwargs)
+    assert _expert_wrappers(model) == []
+    assert _lora_linears(model) and all(".self_attn." in name for name in _lora_linears(model))
