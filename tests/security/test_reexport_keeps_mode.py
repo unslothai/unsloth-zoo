@@ -324,3 +324,21 @@ def test_seeded_head_keeps_restricted_mode(tmp_path, umask022):
     ns["_seed_unbacked_trained_tensors"](str(tmp_path), ["model.safetensors"], {}, "LlamaForCausalLM")
     assert seen == [0o600, 0o600], "head rewrite wrote restricted weights at the umask default"
     assert _mode(shard) == 0o600, "adding a trained head published a restricted shard at 0644"
+
+
+def test_failed_tree_reexport_keeps_restricted_folder(tmp_path, umask022):
+    from unsloth_zoo import private_staging
+    assert Path(private_staging.__file__).resolve().parent == ROOT  # this arm's own tree
+    source, out = tmp_path / "source", tmp_path / "out"
+    (source / "encoder").mkdir(parents = True)
+    (source / "encoder" / "model.safetensors").write_bytes(b"w")
+    (source / "encoder" / "unreadable.bin").write_bytes(b"x")
+    os.chmod(source / "encoder", 0o755)
+    private_staging.copytree_keep_mode(source / "encoder", out / "encoder")
+    os.chmod(out / "encoder", 0o700)  # the user restricts the export folder
+    os.chmod(source / "encoder" / "unreadable.bin", 0)  # re-export fails part way
+    if os.access(source / "encoder" / "unreadable.bin", os.R_OK):
+        pytest.skip("running as root")
+    with pytest.raises(shutil.Error):
+        private_staging.copytree_keep_mode(source / "encoder", out / "encoder")
+    assert _mode(out / "encoder") == 0o700
