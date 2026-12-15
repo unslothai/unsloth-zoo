@@ -1578,6 +1578,70 @@ def _preserve_cpu_rollout_checkpointing(trainer):
     trainer._generate_and_score_completions = generate_and_score_completions
 
 
+def _rope_cache_key(model):
+    """The config fields that set the rotary frequencies, or None for a model without RoPE."""
+    while hasattr(model, "_orig_mod"):
+        model = model._orig_mod
+    config = getattr(model, "config", None)
+    config = getattr(config, "text_config", None) or config
+    fields = ("rope_parameters", "rope_scaling", "rope_theta", "max_position_embeddings")
+    key = tuple((name, repr(getattr(config, name, None))) for name in fields)
+    return key if any(name != "max_position_embeddings" and value != "None" for name, value in key) else None
+
+
+def _complete_reference_adapter(model):
+    """TRL copies the "default" adapter into "ref" by matching ".default." in parameter names, which misses PEFT's
+    ParameterDict entries whose names end in ".default": embedding LoRA (lora_embedding_A / B) and trainable token
+    rows (trainable_tokens_delta). Copy those too, so the reference is the policy TRL starts from."""
+    if model is None or "ref" not in (getattr(model, "peft_config", None) or {}):
+        return
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if not name.endswith(".default"):
+                continue
+            try:
+                ref = model.get_parameter(name[:-len("default")] + "ref")
+            except AttributeError:
+                continue
+            if ref is not param and ref.shape == param.shape:
+                ref.copy_(param)
+
+
+def _resize_reference_vocab(model, ref, policy, target):
+    """TRL reloads the original checkpoint for the reference; after resize_model_vocab its vocabulary tables have
+    the old row count. Resize only those tables (and an output bias) to the policy's, else return False."""
+    pairs = []
+    for getter in ("get_input_embeddings", "get_output_embeddings"):
+        left = getattr(model, getter, lambda: None)()
+        right = getattr(ref, getter, lambda: None)()
+        if left is None and right is None:
+            continue
+        if type(left) is not type(right) or getattr(left, "weight", None) is None:
+            return False
+        pairs.append((left.weight, right.weight))
+        if getattr(left, "bias", None) is not None and getattr(right, "bias", None) is not None:
+            pairs.append((left.bias, right.bias))
+    if not pairs:
+        return False
+    allowed = {(a.data_ptr(), b.data_ptr()) for a, b in pairs}
+    rows = {a.shape[0] for a, _ in pairs}
+    for key, src in policy.items():
+        dst = target[key]
+        if src.shape == dst.shape:
+            continue
+        if (
+            (src.data_ptr(), dst.data_ptr()) not in allowed
+            or src.ndim != dst.ndim or src.shape[1:] != dst.shape[1:]
+        ):
+            return False
+    if len(rows) != 1 or not callable(getattr(ref, "resize_token_embeddings", None)):
+        return False
+    # Every row is overwritten by the policy's next: keep the new-row init off the training RNG.
+    with torch.random.fork_rng(devices = []):
+        ref.resize_token_embeddings(rows.pop(), mean_resizing = False)
+    return True
+
+
 def _patch_cpu_preference_trainers(trainer_cls):
     """Trainer.__init__ builds the accelerator once per trainer: the hook that sees every TRL trainer instance without
     importing trl.experimental (which warns on import)."""
@@ -1589,14 +1653,16 @@ def _patch_cpu_preference_trainers(trainer_cls):
     def create_accelerator_and_postprocess(self, *args, **kwargs):
         # Also covers activation_offloading set on the config after it was built (read later in the trainer's init).
         _cpu_activation_offloading_off(self.args)
+        # TRL added its "ref" adapter before this, and hashes / scores it after.
+        _complete_reference_adapter(vars(self).pop("_unsloth_new_ref_adapter", None))
         result = original(self, *args, **kwargs)
         _densify_packed_heads(self)
         _preserve_cpu_rollout_checkpointing(self)
-        # Stock TRL's score cache key omits ld_alpha, which LD-DPO scores depend on.
+        # Stock TRL's score cache key hashes the reference weights only: LD-DPO's ld_alpha and the RoPE
+        # settings (inv_freq is a non-persistent buffer) change the scores too.
         if (
-            type(self).__module__ == "trl.trainer.dpo_trainer"
+            type(self).__module__ in ("trl.trainer.dpo_trainer", "trl.trainer.kto_trainer")
             and getattr(self.args, "precompute_ref_log_probs", False)
-            and getattr(self.args, "ld_alpha", None) is not None
         ):
             precompute = getattr(self, "_precompute_ref_logps", None)
             if callable(precompute) and not getattr(precompute, "_unsloth_ld_alpha_key", False):
@@ -1607,10 +1673,18 @@ def _patch_cpu_preference_trainers(trainer_cls):
                 def precompute_ld(dataset, *args, **kwargs):
                     fingerprint = getattr(dataset, "_fingerprint", None)
                     if isinstance(fingerprint, str):
-                        dataset = copy(dataset)
-                        dataset._fingerprint = Hasher.hash(
-                            (fingerprint, "unsloth_ld_alpha", float(self.args.ld_alpha))
-                        )
+                        extra = []
+                        if getattr(self.args, "ld_alpha", None) is not None:
+                            extra.append(("unsloth_ld_alpha", float(self.args.ld_alpha)))
+                        ref = getattr(self, "ref_model", None)
+                        rope = _rope_cache_key(self.model if ref is None else ref)
+                        if rope is not None:
+                            extra.append(("unsloth_rope", rope))
+                        if extra:
+                            dataset = copy(dataset)
+                            for item in extra:
+                                fingerprint = Hasher.hash((fingerprint, *item))
+                            dataset._fingerprint = fingerprint
                     return precompute(dataset, *args, **kwargs)
 
                 precompute_ld._unsloth_ld_alpha_key = True
@@ -2077,13 +2151,25 @@ def _patch_cpu_preference_reference(cls):
         return
     code = getattr(inspect.unwrap(init), "__code__", None)
     # GRPO / RLOO before TRL 0.26 / 0.27 reload through architecture.from_pretrained.
-    if code is None or not {"create_model_from_path", "from_pretrained"} & set(code.co_names):
+    if code is None or not {"create_model_from_path", "from_pretrained", "add_adapter"} & set(code.co_names):
         return
 
     @functools.wraps(init)
     def wrapped(self, *args, **kwargs):
-        init(self, *args, **kwargs)
         model = args[0] if args else kwargs.get("model")
+        # A PEFT policy without a "ref" adapter: TRL adds one as a copy of "default" (create_accelerator_and_postprocess
+        # finishes that copy). An existing "ref" adapter is the caller's and is left alone.
+        adapters = getattr(model, "peft_config", None)
+        if (
+            "add_adapter" in code.co_names
+            and hasattr(model, "_unsloth_cpu_load_mode")
+            and isinstance(adapters, dict) and "default" in adapters and "ref" not in adapters
+        ):
+            self._unsloth_new_ref_adapter = model
+        try:
+            init(self, *args, **kwargs)
+        finally:
+            vars(self).pop("_unsloth_new_ref_adapter", None)
         # GRPO / RLOO take reward_funcs second and have no ref_model parameter.
         explicit = kwargs.get("ref_model")
         if len(args) > 1 and code.co_varnames[2:3] == ("ref_model",):
@@ -2104,6 +2190,14 @@ def _patch_cpu_preference_reference(cls):
         policy, target = model.state_dict(), ref.state_dict()
         if policy.keys() != target.keys():
             return
+        if any(
+            isinstance(src, torch.Tensor) and isinstance(target[key], torch.Tensor) and src.shape != target[key].shape
+            for key, src in policy.items()
+        ):
+            # resize_model_vocab: only the vocabulary tables may differ, else keep TRL's reference.
+            if not _resize_reference_vocab(model, ref, policy, target):
+                return
+            target = ref.state_dict()
         # A tied reference cannot take two different policy rows.
         policy_first, ref_first = {}, {}
         for key, src in policy.items():
