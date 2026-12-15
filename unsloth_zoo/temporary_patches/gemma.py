@@ -591,9 +591,8 @@ TEMPORARY_PATCHES.append(patch_Gemma3TextScaledWordEmbedding)
 
 
 def patch_Gemma3TextConfig_bidirectional_window():
-    # Bidirectional Gemma3 (EmbeddingGemma) configs set sliding_window = sliding_window // 2 + 1 on init.
-    # transformers 5 serializes the value it converted from; older ones save the converted one, so every
-    # save / reload halves the window again (512 -> 257 -> 129). Serialize the original, as transformers 5 does.
+    # Bidirectional init sets sliding_window = w // 2 + 1; saving that converted value halves the window on
+    # every reload (512 -> 257 -> 129), so serialize the original, as transformers 5 does.
     try:
         from transformers.models.gemma3.configuration_gemma3 import Gemma3TextConfig
     except Exception as e:

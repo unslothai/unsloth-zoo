@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A bidirectional Gemma3 (EmbeddingGemma) config keeps its sliding window across save / reload."""
-
 import pytest
 
 pytest.importorskip("transformers")
@@ -45,7 +43,7 @@ def test_bidirectional_window_survives_save_and_reload(tmp_path, window):
     config = Gemma3TextConfig(
         use_bidirectional_attention = True, sliding_window = window, num_hidden_layers = 2
     )
-    # The init conversion is version specific (4.57: w // 2 + 1, 5.27: w // 2); only stability is pinned.
+    # Init conversion is version-specific (4.57: w // 2 + 1, 5.27: w // 2); pin only stability.
     loaded = config.sliding_window
     assert loaded < window
     for _ in range(3):
