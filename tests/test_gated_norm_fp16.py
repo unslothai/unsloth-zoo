@@ -237,3 +237,20 @@ def test_unsupported_fla_norm_keeps_original_path():
     before = gnorm._STATS["engaged"]
     _run(layer, _inputs(torch.float16), 1.0)
     assert gnorm._STATS["engaged"] == before
+
+
+def test_fla_norm_backward_keeps_float32_intermediates():
+    # dy * silu(g) is ~1e5 here: rounding it to float16 like transformers' autograd would give inf.
+    norm = _FlaLikeRMSNormGated(2, 1e-6).to(device = DEVICE, dtype = torch.float16)
+    norm.__dict__[gnorm._BOX] = gnorm._Box()
+    forward = gnorm._instance_norm_forward(norm)
+    x = torch.tensor([[100.0, 200.0]], device = DEVICE, dtype = torch.float16, requires_grad = True)
+    g = torch.full((1, 2), 10.0, device = DEVICE, dtype = torch.float16)
+    before = gnorm._STATS["engaged"]
+    forward(norm, x, g).backward(torch.full((1, 2), 1e4, device = DEVICE, dtype = torch.float16))
+    assert gnorm._STATS["engaged"] == before + 1
+    ref_norm = _FlaLikeRMSNormGated(2, 1e-6).to(DEVICE)
+    x32 = x.detach().float().requires_grad_(True)
+    _fla_like_forward(ref_norm, x32, g.float()).backward(torch.full((1, 2), 1e4, device = DEVICE))
+    assert torch.isfinite(x.grad).all()
+    torch.testing.assert_close(x.grad.float(), x32.grad, rtol = 1e-2, atol = 1e-2)
