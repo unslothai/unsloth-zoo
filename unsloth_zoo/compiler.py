@@ -6159,6 +6159,36 @@ def _hub_wrapper_nonlocals(obj):
     return {}
 
 
+# State space / short convolution entry points (mamba_scan_forward, causal_conv1d_forward, ...) stay as transformers
+# ships them: compiling them changed Falcon Mamba and Nemotron-H logits against the same run without the unwrap.
+_KERNELS_FUNC_KEEP = re.compile(r"scan|conv1d")
+
+
+def _kernels_func_original(obj, modeling_file, name):
+    """The plain function behind a `kernels` Func module, else obj.
+
+    With `kernels` installed (a transformers dependency from 5.25), `@use_kernel_forward_from_hub` turns a modeling
+    file's function (apply_rotary_pos_emb in ~120 models) into an nn.Module instance whose source cannot be read, so
+    it was no longer compiled and its callers ran a different RoPE than without `kernels`. Only a plain function
+    defined in this modeling file under the same name is unwrapped (use_kernel_func_from_hub_with_fallback wrappers
+    keep their own handling); the compiled copy replaces the module, as it replaced the plain function before."""
+    if not isinstance(obj, torch.nn.Module) or _KERNELS_FUNC_KEEP.search(name):
+        return obj
+    forward = vars(type(obj)).get("forward")
+    try:
+        func = inspect.getclosurevars(forward).nonlocals.get("func") if forward else None
+    except (TypeError, ValueError):
+        return obj
+    if (
+        inspect.isfunction(func)
+        and not hasattr(func, "__wrapped__")
+        and func.__name__ == name
+        and func.__module__ == getattr(modeling_file, "__name__", None)
+    ):
+        return func
+    return obj
+
+
 def _kernelized_now(func):
     """Same test kernels' Func.forward makes: is this Func routed to a hub kernel for the active model?"""
     try:
@@ -8023,7 +8053,7 @@ def unsloth_compile_transformers(
         mask_functions = get_mask_functions()
         # Fix up function signatures
         for module in called_functions:
-            function = eval(f"{model_location}.{module}")
+            function = _kernels_func_original(eval(f"{model_location}.{module}"), modeling_file, module)
 
             # This does not always succeed, so need to check:
             if type(function) is ScriptFunction:
@@ -8116,7 +8146,7 @@ def unsloth_compile_transformers(
         for module in called_functions:
             if module in all_standalone_classes:
                 continue
-            function = eval(f"{model_location}.{module}")
+            function = _kernels_func_original(eval(f"{model_location}.{module}"), modeling_file, module)
 
             # This does not always succeed, so need to check:
             if type(function) is ScriptFunction:
