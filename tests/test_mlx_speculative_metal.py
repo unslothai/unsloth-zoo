@@ -6022,6 +6022,29 @@ def test_deferred_gdn_replay_skips_eager_graph_and_preserves_abort_and_zero_comm
         assert fast_res == [False] and replay_calls == [[2]]
 
 
+def test_normalized_tree_argmax_keeps_rounded_ties_and_masked_rows(monkeypatch):
+    from unsloth_zoo.mlx import inference, speculative
+    for dtype, step in ((mx.float32, 2**-23), (mx.bfloat16, 2**-7)):
+        x = mx.zeros((7, 65539), dtype)
+        x[0, 13], x[0, 1024] = 1, 1 + step
+        x[1, 65538], x[2, 65537], x[4], x[5, 333] = 4, mx.inf, -mx.inf, mx.nan
+        x[3, 2047], x[3, 31] = 3, 3
+        x[6, 2049], x[6, 1025] = 8, 5
+        assert mx.argmax(x[0]).item() == 1024
+        target = mx.argmax(x - mx.logsumexp(x, axis = -1, keepdims = True), axis = -1)
+        assert target.tolist() == [13, 65538, 65537, 31, 0, 0, 2049]
+        assert _bits(inference._normalized_tree_argmax(x), target)
+        assert inference._normalized_tree_argmax(x[:, :65536]) is not None
+    assert all(inference._normalized_tree_argmax(y) is None for y in (x[:, :1024], x.astype(mx.float16)))
+    engine = object.__new__(speculative.SpeculativeEngine)
+    for invariant, nax, fast, greedy, normalizes in itertools.product((False, True), repeat = 5):
+        engine._invariant, engine.lm = invariant, SimpleNamespace()
+        monkeypatch.setattr(inference, "_verify_nax_gpu", lambda n = nax: n)
+        monkeypatch.setattr(inference, "_fast_verify_held", lambda _, f = fast: f)
+        row = SimpleNamespace(greedy = greedy, normalizes = normalizes)
+        assert (engine._greedy_tree_target(row, x) is not None) == (invariant and nax and fast and greedy and normalizes)
+
+
 def test_fused_gdn_reads_split_windows():
     from mlx_vlm.models.cache import ArraysCache
     from unsloth_zoo.mlx import inference

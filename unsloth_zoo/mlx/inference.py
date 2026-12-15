@@ -15779,6 +15779,49 @@ def _lattice_tree(pred, projected, succ, anchor, candidates, unary, rows, taken 
     return DraftTree(tokens, parents, TreeBlock(depths, path, fork, back), rank, score, logq)
 
 
+@functools.cache
+def _tree_argmax_kernel():
+    return mx.fast.metal_kernel(
+        name = "unsloth_tree_argmax", input_names = ["x", "norm"], output_names = ["best", "ids"],
+        compile_options = {"math_mode": "safe"},
+        source = """
+            const uint lane = thread_index_in_simdgroup, tile = threadgroup_position_in_grid.x;
+            const uint r = threadgroup_position_in_grid.y, n = x_shape[1], start = tile * 1024;
+            float v = -INFINITY;
+            uint pos = start;
+            for (uint j = 0; j < 32; ++j) {
+                uint i = start + j * 32 + lane;
+                float value = i < n ? float(T(x[size_t(r) * n + i] - norm[r])) : -INFINITY;
+                if (isnan(value)) value = INFINITY;
+                if (value > v) {
+                    v = value;
+                    pos = i;
+                }
+            }
+            float m = simd_max(v);
+            uint id = simd_min(v == m ? pos : 0xffffffffu);
+            if (lane == 0) {
+                uint o = r * ((n + 1023) / 1024) + tile;
+                best[o] = m;
+                ids[o] = id;
+            }
+        """)
+
+
+def _normalized_tree_argmax(logits):
+    rows, vocab = logits.shape
+    if vocab < 65536 or logits.dtype not in (mx.float32, mx.bfloat16) or mx.default_device() != mx.gpu:
+        return None
+    tiles = (vocab + 1023) // 1024
+    # Normalizing can round distinct logits to a tie. Match the draw's subtraction before comparing.
+    norm = mx.logsumexp(logits, axis = -1)
+    values, ids = _tree_argmax_kernel()(
+        inputs = [logits, norm], template = [("T", logits.dtype)],
+        grid = (32 * tiles, rows, 1), threadgroup = (32, 1, 1),
+        output_shapes = [(rows, tiles)] * 2, output_dtypes = [mx.float32, mx.uint32])
+    return mx.take_along_axis(ids, mx.argmax(values, axis = -1, keepdims = True), axis = -1)[:, 0]
+
+
 def draft_tree_accept(tree, target):
     """(path, accepted): the rows the target's own tokens walk from the anchor, zero padded, and [count, last row]."""
     return tuple(_draft_tree_kernels()[1](
