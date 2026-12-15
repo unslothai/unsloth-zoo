@@ -9442,7 +9442,7 @@ def _is_moe_per_expert_lora_key(key):
 
 
 def _require_safe_adapter_bin_load(bin_path):
-    # torch < 2.6 runs code from a crafted pickle even with weights_only=True (CVE-2025-32434).
+    # torch < 2.6 runs code from a crafted pickle even with weights_only=True.
     # All Unsloth Zoo code licensed under LGPLv3
     from packaging.version import Version
     if Version(str(torch.__version__)).release < (2, 6):

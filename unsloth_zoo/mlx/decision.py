@@ -1340,7 +1340,7 @@ def _flatten(value, indent = 0):
 
 
 def _require_safe_torch_load(torch, path):
-    # torch < 2.6 runs code from a crafted file even with weights_only=True (CVE-2025-32434).
+    # torch < 2.6 runs code from a crafted file even with weights_only=True.
     from packaging.version import Version
 
     if Version(str(torch.__version__)).release < (2, 6):
