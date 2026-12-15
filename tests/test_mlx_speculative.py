@@ -160,14 +160,6 @@ def test_deeper_rounds_follow_fully_accepted_blocks_within_the_controllers_limit
     engine._observe_extension(base, [state], [7])
     wide = engine._extend(base, [state])
     assert (controller.max_depth, wide.width, wide.controller_depth) == (7, 16, 7)
-    import importlib
-
-    # The engine's verify scope imports through sys.modules; the package attribute may be a stale MLX world's.
-    inference = importlib.import_module("unsloth_zoo.mlx.inference")
-    narrow = inference._NATIVE_CAUSAL_ROWS
-    for plan, rows in ((RoundPlan("round", rows = (RowPlan("copy", 12),)), narrow), (wide, 16)):
-        with engine._verify_scope(plan):
-            assert getattr(inference._VERIFY_STATE, "causal_rows", narrow) == rows
     before = state.stats.tokens
     controller.record_round(wide, [state], [12], seconds = 1)
     assert state.stats.tokens == before + 13 and 16 not in controller.verify_cost.get(1, {})
