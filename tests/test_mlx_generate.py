@@ -3318,3 +3318,16 @@ def test_batched_draws_match_per_row_samplers_on_either_reduction_route(monkeypa
     for _ in range(20):
         keys, drawn = engine._draw_rows(keys, logprobs, 0.9)
         assert drawn.tolist() == [alone[row](logprobs[row:row + 1]).item() for row in range(3)]
+
+
+def test_overlapped_prefill_leaves_an_mlx_vlm_without_ar_generate_step_alone(monkeypatch):
+    # A generate.ar without generate_step (the Linux mlx simulation's stub) must leave dispatch alone, not raise on load.
+    from unsloth_zoo.mlx import generate as zoo_generate
+
+    own_step = object()
+    dispatch = types.ModuleType("mlx_vlm.generate.dispatch")
+    dispatch.generate_step = own_step
+    monkeypatch.setitem(sys.modules, "mlx_vlm.generate.ar", types.ModuleType("mlx_vlm.generate.ar"))
+    monkeypatch.setitem(sys.modules, "mlx_vlm.generate.dispatch", dispatch)
+    zoo_generate.install_overlapped_prefill()
+    assert dispatch.generate_step is own_step
