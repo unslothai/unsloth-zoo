@@ -18684,6 +18684,13 @@ def qsa_history_parts(cache, arrays):
 
 
 def _qsa_history_rows(history, start):
+    if history.tail is not None:
+        base_keys, base_ids = history.base
+        tail_keys, tail_ids = history.tail
+        offset = start - base_keys.shape[1]
+        if (0 <= offset < tail_keys.shape[1] and tail_keys.dtype == base_keys.dtype
+                and tail_ids.dtype == base_ids.dtype and tail_ids.shape[:-1] == base_ids.shape[:-1]):
+            return tail_keys[:, offset:], mx.contiguous(tail_ids[..., offset:])
     keys, positions = [], []
     for part in (history.base, history.tail):
         if part is None:
