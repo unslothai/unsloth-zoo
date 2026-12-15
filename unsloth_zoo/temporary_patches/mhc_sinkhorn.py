@@ -102,10 +102,21 @@ MHC_PROJECTION_SOURCE_VIEW = (
     "        pre_w, post_w, comb_w = flattened.split([hc, hc, hc * hc], dim=-1)\n"
 )
 
+# transformers 5.27 layout: the view layout with its comments reworded.
+MHC_PROJECTION_SOURCE_VIEW_527 = (
+    "        flattened = hidden_streams.view(batch_size, seq_len, -1).float()\n"
+    "        flattened = self.input_norm(flattened)\n"
+    "        flattened = F.linear(flattened, self.fn.float())\n"
+    "\n"
+    "        # Split the projected weights, biases and scales into pre, post and comb.\n"
+    "        pre_w, post_w, comb_w = flattened.split([hc, hc, hc * hc], dim=-1)\n"
+)
+
 # (old, new) pairs tried in order; the first that occurs exactly once is applied.
 MHC_PROJECTION_REWRITES = (
     (MHC_PROJECTION_SOURCE, MHC_PROJECTION_REPLACEMENT),
     (MHC_PROJECTION_SOURCE_VIEW, MHC_PROJECTION_REPLACEMENT),
+    (MHC_PROJECTION_SOURCE_VIEW_527, MHC_PROJECTION_REPLACEMENT),
 )
 
 

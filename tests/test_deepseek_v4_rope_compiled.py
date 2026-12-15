@@ -47,7 +47,9 @@ for mt in ("deepseek_v4", "llama"):
     generated = open(path, encoding = "utf-8").read()
     where = generated.find("def apply_rotary_pos_emb(")
     out[mt] = generated[:where].rsplit("\n@", 1)[-1].strip() if where != -1 else None
-    out[mt + "_split"] = "x.split([x.shape[-1] - rope_dim, rope_dim]" in generated[where:where + 2000]
+    # The rewrite's split, or transformers 5.27's own split of the same slice.
+    out[mt + "_split"] = any(split in generated[where:where + 2000] for split in (
+        "x.split([x.shape[-1] - rope_dim, rope_dim]", "x.split([x.shape[-1] - rotary_dim, rotary_dim]"))
     out[mt + "_path"] = path
 
 if torch.cuda.is_available() and os.environ.get("UNSLOTH_ZOO_DISABLE_GPU_INIT") != "1":
