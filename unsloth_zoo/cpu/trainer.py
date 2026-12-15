@@ -2016,7 +2016,7 @@ def _tokenize_text_rows(dataset, processing_class, args, formatting_func):
     from trl.data_utils import is_conversational
     field = getattr(args, "dataset_text_field", None) or "text"
     columns = getattr(dataset, "column_names", None)
-    # IterableDataset.map often clears the schema. Infer the keys from the same row we inspect, as TRL does.
+    # IterableDataset.map often clears column_names; take the keys from the same row we inspect, as TRL does.
     if columns is None and isinstance(dataset, IterableDataset):
         first = next(iter(dataset), {})
         columns = list(first)
