@@ -2761,7 +2761,10 @@ def _merged_copy(model, save_method):
     has_tables = any(_scaled_fp8_table(m) is not None for m in model.modules())
     if not hasattr(model, "merge_and_unload"):
         # Full finetuning: nothing to merge, but merged_16bit still means 16-bit weights on disk.
-        widen = save_method == "merged_float32" and getattr(model, "dtype", None) != torch.float32
+        widen = save_method == "merged_float32" and any(
+            t.is_floating_point() and t.dtype != torch.float32
+            for t in itertools.chain(model.parameters(), model.buffers())
+        )
         if (save_method == "merged_16bit" and getattr(model, "dtype", None) == torch.float32) or has_tables or widen:
             import copy
             model = copy.deepcopy(model)
