@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-import importlib.util
 import subprocess
 import sys
 import textwrap
@@ -18,6 +17,11 @@ _SCRIPT = textwrap.dedent(
     try:
         import mlx.core as mx
     except ImportError:
+        try:
+            import torch
+        except ImportError:
+            print("SKIP")
+            raise SystemExit(0)
         sys.path.insert(0, sys.argv[1])
         from mlx_simulation import simulate_mlx_on_torch
         simulate_mlx_on_torch()
@@ -40,8 +44,6 @@ _SCRIPT = textwrap.dedent(
 
 
 def test_prompt_context_cache_budget_counts_element_bytes():
-    if importlib.util.find_spec("mlx") is None and importlib.util.find_spec("torch") is None:
-        pytest.skip("needs real MLX or torch for the simulation")
     result = subprocess.run(
         [sys.executable, "-c", _SCRIPT, str(_TESTS)],
         capture_output = True,
@@ -49,4 +51,6 @@ def test_prompt_context_cache_budget_counts_element_bytes():
         timeout = 600,
         cwd = _TESTS.parent,
     )
+    if result.returncode == 0 and result.stdout.strip().endswith("SKIP"):
+        pytest.skip("needs real MLX or torch for the simulation")
     assert result.returncode == 0 and result.stdout.strip().endswith("OK"), result.stdout[-2000:] + result.stderr[-4000:]
