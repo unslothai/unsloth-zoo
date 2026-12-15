@@ -238,10 +238,10 @@ def test_single_row():
 def test_empty_rows_or_no_score_ids(lead, K):
     # No rows (an all-empty completion batch) or no extra ids: the -1 reshapes were ambiguous on 0 elements.
     torch.manual_seed(0)
-    w = (torch.randn(50, 16) * 0.3).requires_grad_()
-    h = torch.randn(*lead, 16, requires_grad = True)
-    t = torch.randint(0, 50, lead)
-    m, s = fl.fused_linear_logprobs(h, w, t, score_ids = torch.randint(0, 50, (*lead, K)))
+    w = (torch.randn(50, 16, device = DEV) * 0.3).requires_grad_()
+    h = torch.randn(*lead, 16, device = DEV, requires_grad = True)
+    t = torch.randint(0, 50, lead, device = DEV)
+    m, s = fl.fused_linear_logprobs(h, w, t, score_ids = torch.randint(0, 50, (*lead, K), device = DEV))
     assert m.shape == lead and s.shape == (*lead, K)
     (m.sum() + s.sum()).backward()
     if h.numel() == 0:
