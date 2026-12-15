@@ -3485,8 +3485,7 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
             dim_offsets = offsets
             scale_suffix = '.weight_scale'
             if weight_scale.ndim < 2 and weight_scale.numel() == 1:
-                # Per-tensor FP8 keeps one scale for the whole fused [K, N] weight: give every row that scale
-                # so it takes the per-row path below (transpose, then slice rows).
+                # Repeat the per-tensor scale per row so it takes the per-row path below.
                 weight_scale = weight_scale.reshape(1, 1).expand(qweight.shape[1], 1).contiguous()
             if weight_scale.ndim == 2:
                 # A block scale over in_features <= block is [n, 1] like per-row, so check vLLM's block flag first.
@@ -4380,7 +4379,7 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
             elif quant_method == 'fp8':
                 kwargs['activation_scheme'] = quantization_config.get('activation_scheme', 'dynamic')
                 kwargs['block_size'] = quantization_config.get('weight_block_size')
-                # No block size: per-tensor FP8, rebuilt with the row kernels (one scale per row).
+                # No block size: per-tensor FP8, rebuilt with the row kernels.
                 row_fp8_config = not kwargs['block_size']
                 try:
                     from transformers.integrations.finegrained_fp8 import FP8Linear # This has patched forward pass for LoRA and training support. Patched in unsloth/kernels/fp8.py

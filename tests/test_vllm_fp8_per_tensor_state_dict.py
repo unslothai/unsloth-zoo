@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""fast_inference over per-tensor FP8 (quant_method fp8 without weight_block_size, compressed-tensors
-strategy tensor), fbgemm_fp8, and compressed-tensors block FP8 with a non 128 x 128 block_structure."""
+"""FP8 conversion tests; block uses 64x128, so a hardcoded 128x128 block size would fail."""
 import os
 import sys
 import types
@@ -35,7 +34,7 @@ def _plain(weight):
 
 
 def _fp8_per_tensor(weight, bias, output_sizes):
-    """vLLM after process_fp8_weight_tensor_strategy: weight [K, N] (a transposed view), one 0-D max scale."""
+    """Mirrors vLLM's process_fp8_weight_tensor_strategy: transposed [K, N] weight, one scalar scale."""
     scale = (weight.abs().amax() / 448.0).float()
     q = (weight / scale).to(torch.float8_e4m3fn)
     module = torch.nn.Module()
@@ -46,7 +45,7 @@ def _fp8_per_tensor(weight, bias, output_sizes):
 
 
 def _fp8_per_row(weight, bias, output_sizes):
-    """fbgemm_fp8 after process_weights_after_loading: weight [K, N] (a transposed view), scale [N, 1]."""
+    """Mirrors fbgemm_fp8's process_weights_after_loading: transposed [K, N] weight, per-row [N, 1] scale."""
     scale = weight.abs().amax(dim = 1, keepdim = True).clamp(min = 1e-6) / 448.0
     q = (weight / scale).to(torch.float8_e4m3fn)
     module = torch.nn.Module()
@@ -60,7 +59,7 @@ class CompressedTensorsLinearMethod:
 
 
 def _fp8_block(weight, bias, output_sizes, block = (64, 128)):
-    """compressed-tensors block FP8: weight [N, K], scale grid [ceil(N / b0), ceil(K / b1)] untransposed."""
+    """Mirrors compressed-tensors block FP8: untransposed [N, K] weight, block-grid scale."""
     n, k = weight.shape
     b0, b1 = block
     pad = torch.zeros(-(-n // b0) * b0, -(-k // b1) * b1)
@@ -94,7 +93,6 @@ def _tiny(monkeypatch, hidden = 32, heads = 4, kv_heads = 2, head_dim = 8, inter
 
 
 def _vllm_llama_fp8(hf, make):
-    """A vLLM-shaped Llama whose fused qkv / gate_up and o / down projections are built by `make`."""
     sd = hf.state_dict()
     config = hf.config
     root, model = torch.nn.Module(), torch.nn.Module()
@@ -150,7 +148,6 @@ def _convert(monkeypatch, make, quantization_config, **tiny):
 
 
 def _check_row_layers(hf, state_dict, model, rtol):
-    """Every projection is a row FP8 layer whose dequantized weight and output match the fp32 reference."""
     x = torch.randn(3, hf.config.hidden_size, generator = torch.Generator().manual_seed(1))
     for kk in range(hf.config.num_hidden_layers):
         for name in _PROJ:
