@@ -2242,6 +2242,16 @@ def _clip_packed_lengths(example, limit, keep_end):
     return {"seq_lengths": kept[::-1] if keep_end else kept}
 
 
+@functools.lru_cache(maxsize = 1)
+def _trl_collator_truncates():
+    # TRL 1.0 - 1.7 keep rows whole and cut them in the collator, which reads seq_lengths only when padding-free.
+    try:
+        from trl.trainer.sft_trainer import DataCollatorForLanguageModeling
+    except Exception:
+        return False
+    return "max_length" in getattr(DataCollatorForLanguageModeling, "__dataclass_fields__", {})
+
+
 def _clip_packed_rows(dataset, args, packing):
     """TRL cuts input_ids / labels of a pre-packed row (trl pack_dataset) to max_length but keeps its document
     lengths, so the collator builds position_ids for the uncut row (IndexError, or shifted labels when padded). The
@@ -2254,6 +2264,7 @@ def _clip_packed_rows(dataset, args, packing):
         or "seq_lengths" not in columns
         or "input_ids" not in columns
         or str((getattr(dataset, "format", None) or {}).get("type", "")).lower() == "custom"
+        or _trl_collator_truncates()
     ):
         return dataset
     keep_end = getattr(args, "truncation_mode", "keep_start") == "keep_end"

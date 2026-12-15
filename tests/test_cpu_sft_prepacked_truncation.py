@@ -57,7 +57,7 @@ def test_prepacked_rows_cut_their_document_lengths(tmp_path, mode, pad_to_multip
     from trl.trainer import sft_trainer
     from unsloth_zoo.cpu.trainer import _make_cpu_sft_trainer
     if mode not in _modes():
-        pytest.skip("this TRL has no truncation_mode")
+        pytest.skip("TRL < 1.0 has no truncation_mode and always keeps the start")
     docs = [[2] + [4 + (i * 7 + j) % 60 for j in range(n - 2)] + [3] for i, n in enumerate((47, 33, 27, 19))]
     packed = pack_dataset(Dataset.from_dict({"input_ids": docs}), seq_length = 128, strategy = "bfd")
     assert list(packed[0]["seq_lengths"]) == [47, 33, 27, 19]
@@ -71,6 +71,13 @@ def test_prepacked_rows_cut_their_document_lengths(tmp_path, mode, pad_to_multip
                          pad_to_multiple_of = pad_to_multiple_of, dataset_num_proc = None, **kwargs),
     )
     row = trainer.train_dataset[0]
+    from unsloth_zoo.cpu.trainer import _trl_collator_truncates
+    if _trl_collator_truncates():
+        # TRL 1.0 - 1.7 keep the row whole and cut it in the collator: the lengths must stay with the uncut row.
+        assert len(row["input_ids"]) == sum(row["seq_lengths"]) == 126
+        width = -(-cap // pad_to_multiple_of) * pad_to_multiple_of if pad_to_multiple_of else cap
+        assert trainer.data_collator([row])["input_ids"].shape[1] == width
+        return
     # Reference: the owner of every kept token, counted per document.
     cut = slice(-cap, None) if mode == "keep_end" else slice(None, cap)
     owners = [k for k, doc in enumerate(docs) for _ in doc][cut]
