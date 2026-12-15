@@ -205,12 +205,14 @@ def _gemma3_norm_offloaded(norm, x):
     """An offload hook owns norm.weight: diffusers leaf group offloading and accelerate cpu_offload / device_map
     wrap the instance forward and move the weight onto x's device only inside norm's own call."""
     weight = getattr(norm, "weight", None)
-    return (
-        "forward" in vars(norm)
-        or bool(norm._forward_pre_hooks)
-        or not isinstance(weight, torch.Tensor)
-        or weight.device != x.device
-    )
+    if not isinstance(weight, torch.Tensor) or weight.device != x.device: return True
+    if norm._forward_pre_hooks: return True
+    if "forward" not in vars(norm): return False
+    # Multi-GPU device_map: accelerate's AlignDevicesHook without offload only moves inputs / outputs, the
+    # weight stays resident, so the compiled prepare() remains valid.
+    hook = getattr(norm, "_hf_hook", None)
+    hooks = getattr(hook, "hooks", None) or (hook,)
+    return not all(type(h).__name__ == "AlignDevicesHook" and getattr(h, "offload", True) is False for h in hooks)
 
 
 def _gemma3_use_norm_modules(attn, query_states, key_states):

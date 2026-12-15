@@ -87,7 +87,18 @@ assert calls[0] == expect(1), calls[0]
 torch.testing.assert_close(hooked, resident, **TOL)
 del norm.forward
 
-from accelerate import cpu_offload
+# Multi-GPU device_map: AlignDevicesHook without offload keeps the weight resident, so the compiled path stays.
+from accelerate import cpu_offload, dispatch_model
+from accelerate.hooks import remove_hook_from_submodules
+names = dict(model.named_modules())
+dispatch_model(model, device_map = {k: "cpu" for k in names if k.count(".") == 2 or k in ("model.embed_tokens", "model.norm", "lm_head")}, force_hooks = True)
+assert type(model.model.layers[0].self_attn.q_norm._hf_hook).__name__ == "AlignDevicesHook"
+with torch.no_grad():
+    dispatched = model(ids).logits.float()
+assert calls[0] == expect(1), calls[0]
+torch.testing.assert_close(dispatched, resident, **TOL)
+remove_hook_from_submodules(model)
+
 cpu_offload(model, execution_device = torch.device("cpu"))
 assert model.model.layers[0].self_attn.q_norm.weight.device.type == "meta"
 calls[0] = 0
