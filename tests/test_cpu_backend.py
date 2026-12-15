@@ -2070,6 +2070,84 @@ def test_cpu_sft_text_rows_keep_one_bos_and_one_eos(tmp_path, single):
     ], ids
 
 
+def _cpu_sft_rows(tmp_path, dataset, **config):
+    from tokenizers import Tokenizer, models, pre_tokenizers, processors
+    from transformers import PreTrainedTokenizerFast
+    from trl import SFTConfig
+    from trl.trainer import sft_trainer
+    from unsloth_zoo.cpu.trainer import _make_cpu_sft_trainer
+    words = ["hi", "there", "<s>", "</s>", "<|im_end|>", "extra"]
+    vocab = {"<pad>": 0, "<unk>": 1, **{w: i + 2 for i, w in enumerate(words)}}
+    backend = Tokenizer(models.WordLevel(vocab, unk_token = "<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    backend.post_processor = processors.TemplateProcessing(single = "<s> $A", special_tokens = [("<s>", vocab["<s>"])])
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object = backend, pad_token = "<pad>", unk_token = "<unk>",
+                                        bos_token = "<s>", eos_token = "</s>", additional_special_tokens = ["<|im_end|>"])
+    base = sft_trainer.SFTTrainer
+    base = base.__mro__[1] if getattr(base, "_unsloth_cpu", False) else base
+    args = SFTConfig(output_dir = str(tmp_path), max_length = 16, report_to = [], use_cpu = True,
+                     per_device_train_batch_size = 2, max_steps = 1, **config)
+    trainer = _make_cpu_sft_trainer(base)(
+        model = _tiny_llama(), processing_class = tokenizer, train_dataset = dataset, args = args,
+    )
+    batch = next(iter(trainer.get_train_dataloader()))
+    keep = batch["attention_mask"][0].bool()
+    ids = tokenizer.convert_ids_to_tokens(batch["input_ids"][0][keep].tolist())
+    labels = [i if i == -100 else tokenizer.convert_ids_to_tokens(i) for i in batch["labels"][0][keep].tolist()]
+    return ids, labels, args
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("<s> hi <|im_end|>\n", ["<s>", "hi", "<|im_end|>"]),
+    ("hi there", ["<s>", "hi", "there", "</s>"]),
+])
+@pytest.mark.parametrize("stream", ["generator", "mapped", "in_memory"])
+def test_cpu_sft_text_stream_without_columns_keeps_one_bos_and_one_eos(tmp_path, text, expected, stream):
+    from datasets import Dataset, IterableDataset
+
+    def rows():
+        yield from [{"raw": text}] * 4
+    field = "text"
+    if stream == "generator":
+        dataset = IterableDataset.from_generator(rows)
+        dataset = dataset.map(lambda row: {"text": row["raw"]}, remove_columns = ["raw"])
+    elif stream == "mapped":
+        dataset = IterableDataset.from_generator(rows).map(lambda row: {"body": row["raw"]})
+        field = "body"
+    else:
+        dataset = Dataset.from_list([{"text": text}] * 4)
+    if stream != "in_memory":
+        assert dataset.column_names is None
+    ids, labels, _ = _cpu_sft_rows(tmp_path, dataset, dataset_text_field = field)
+    assert ids == labels == expected, (ids, labels)
+
+
+@pytest.mark.parametrize("case", ["clean", "mapped", "null", "field_prompt", "stream", "ended"])
+def test_cpu_sft_prompt_completion_keeps_completion_eos_beside_text_column(tmp_path, case):
+    from datasets import Dataset, IterableDataset
+    rows = [{"prompt": "hi ", "completion": "there"}] * 4
+    config = {}
+    if case == "mapped":
+        dataset = Dataset.from_dict({"text": ["hi there"] * 4}).map(
+            lambda row: {"prompt": row["text"][:3], "completion": row["text"][3:]})
+    elif case == "null":
+        dataset = Dataset.from_list([{**row, "text": None} for row in rows])
+    elif case == "field_prompt":
+        dataset, config = Dataset.from_list(rows), {"dataset_text_field": "prompt"}
+    elif case == "stream":
+        def generate():
+            yield from [{**row, "text": "extra extra"} for row in rows]
+        dataset = IterableDataset.from_generator(generate)
+    elif case == "ended":
+        dataset = Dataset.from_list([{"prompt": "hi ", "completion": "there</s>", "text": "extra"}] * 4)
+    else:
+        dataset = Dataset.from_list(rows)
+    ids, labels, args = _cpu_sft_rows(tmp_path, dataset, **config)
+    assert ids == ["<s>", "hi", "there", "</s>"], ids
+    assert labels == [-100, -100, "there", "</s>"], labels
+    assert args.dataset_text_field == config.get("dataset_text_field", "text")
+
+
 @pytest.mark.parametrize("extra", [
     {"prompt": ["hi"], "completion": ["there"]},
     {"messages": [[{"role": "user", "content": "hi"}, {"role": "assistant", "content": "there"}]]},

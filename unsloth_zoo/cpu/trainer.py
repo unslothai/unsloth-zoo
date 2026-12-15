@@ -2011,12 +2011,17 @@ def _tokenize_text_row(example, tokenizer, field, eos, ends, auto_eos):
 def _tokenize_text_rows(dataset, processing_class, args, formatting_func):
     """Text rows tokenized as the GPU route's sft_prepare_dataset: no second BOS on text starting with one, no EOS
     after a trailing special token (ChatML ends `<|im_end|>\n`). TRL still builds labels, truncates and packs."""
-    from datasets import Dataset
+    from datasets import Dataset, IterableDataset
     from transformers import PreTrainedTokenizerBase
     from trl.data_utils import is_conversational
     field = getattr(args, "dataset_text_field", None) or "text"
     columns = getattr(dataset, "column_names", None)
-    first = next(iter(dataset), {}) if isinstance(columns, list) else {}
+    # IterableDataset.map often clears column_names; take the keys from the same row we inspect, as TRL does.
+    if columns is None and isinstance(dataset, IterableDataset):
+        first = next(iter(dataset), {})
+        columns = list(first)
+    else:
+        first = next(iter(dataset), {}) if isinstance(columns, list) else {}
     # TRL tokenizes prompt / completion and conversational columns ahead of `text` (completion / assistant masks).
     if (
         formatting_func is not None
@@ -2042,6 +2047,44 @@ def _tokenize_text_rows(dataset, processing_class, args, formatting_func):
     if isinstance(dataset, Dataset):
         map_kwargs["num_proc"] = args.dataset_num_proc
     return dataset.map(_tokenize_text_row, **map_kwargs)
+
+
+def _append_completion_eos(example, eos):
+    completion = example["completion"]
+    if isinstance(completion, str) and not completion.endswith(eos):
+        example["completion"] = completion + eos
+    return example
+
+
+def _completion_eos_beside_text(dataset, processing_class, args, formatting_func):
+    """Prompt/completion rows with a text column: drop it (as the GPU route does); TRL's add_eos would put EOS on it."""
+    from transformers import PreTrainedTokenizerBase
+    field = getattr(args, "dataset_text_field", None) or "text"
+    columns = getattr(dataset, "column_names", None)
+    if formatting_func is not None or not isinstance(processing_class, PreTrainedTokenizerBase):
+        return dataset, args
+    if isinstance(columns, list) and not ({"prompt", "completion"} <= set(columns) and {field, "text"} & set(columns)):
+        return dataset, args
+    first = next(iter(dataset), {})
+    eos = processing_class.eos_token
+    drop = sorted(({field, "text"} - {"prompt", "completion"}) & set(first))
+    if (
+        not eos
+        or "input_ids" in first
+        or not isinstance(first.get("prompt"), str)
+        or not isinstance(first.get("completion"), str)
+        or not drop and field != "prompt"
+        or processing_class("a")["input_ids"][-1:] == [processing_class.eos_token_id]
+    ):
+        return dataset, args
+    from copy import copy
+    from datasets import Dataset
+    map_kwargs = {"num_proc": args.dataset_num_proc} if isinstance(dataset, Dataset) else {}
+    dataset = dataset.map(_append_completion_eos, fn_kwargs = {"eos": eos}, remove_columns = drop or None, **map_kwargs)
+    # TRL >= 0.23 reads add_eos's field from args; set it to completion on a copy, not the caller's.
+    args = copy(args)
+    args.dataset_text_field = "completion"
+    return dataset, args
 
 
 def _make_cpu_sft_trainer(base):
@@ -2127,6 +2170,7 @@ def _make_cpu_sft_trainer(base):
             from unsloth_zoo.dataset_utils import rank_zero_first
             with rank_zero_first(dataset):
                 dataset = _tokenize_text_rows(dataset, processing_class, args, formatting_func)
+                dataset, args = _completion_eos_beside_text(dataset, processing_class, args, formatting_func)
             return super()._prepare_dataset(dataset, processing_class, args, packing, formatting_func, dataset_name)
 
     # Pickled by reference: by value (TRL's tokenize map, dataset_num_proc > 1) fails on torch config modules.
