@@ -4600,11 +4600,11 @@ def test_repacked_int8_prefill_retries_with_original_cache(dtype, tiny, bounded,
     with inference.nax_quantized_linear(model, int8_prefill=True):
         traced = mx.compile(lambda value: head(value))
         for _ in range(2):
-            y = generate._checked_int8_prefill(lambda *, cache: traced(x), cache=[])
+            y = generate._checked_int8_prefill(lambda *, cache: traced(x), False, cache=[])
             assert mx.array_equal(y, expected).item()
         runs = []
         with patch.object(inference, "_int8_checks_pass", wraps=inference._int8_checks_pass) as check:
-            mx.eval(generate._checked_int8_prefill(lambda *, cache: runs.append(1) or head(mx.ones_like(x)), cache=[]))
+            mx.eval(generate._checked_int8_prefill(lambda *, cache: runs.append(1) or head(mx.ones_like(x)), False, cache=[]))
         assert runs == [1] and check.call_count == 1
 
 
@@ -4619,7 +4619,171 @@ def test_checked_int8_prefill_defers_and_rolls_back_qsa_caches(request):
         assert d or all((getattr(c, "_idx", c.offset), None if c.index_block_keys is None else (c.index_block_keys.shape[2], c.index_block_keys[0, 0, 0, 0].item()), (c.index_keys.shape[1], c.index_keys[0, 0, 0].item()), c.index_position_ids[0, 0].item(), kv0(c, 0)) == (1, None if isinstance(c, QSAQuantizedKVCache) else (1, 1.0), (1, 1.0), 1, [1.0, 1.0]) for c in cache)
         return inference._checked_int8_result((mx.array([2], dt), (mx.array([False]),))) if ([put(c, 5 - 3 * d, 2, mx.full((1, 1, 2, 8), 2, dt) if d else None) for c in cache] and d) else mx.array([5], dt)
     [put(c, 1, 1, None if isinstance(c, QSAQuantizedKVCache) else mx.ones((1, 1, 1, 8), dt)) for c in caches]; request.addfinalizer(lambda tok = inference._INT8_PREFILL_CHECKS.set(True): inference._INT8_PREFILL_CHECKS.reset(tok))
-    assert generate._checked_int8_prefill(step, cache = caches).item() == 5.0 and seen == [True, False] and generate._checked_int8_prefill(lambda *, cache: inference._INT8_PREFILL_CHECKS.get(), cache = [object()]) is True and all(getattr(c, "_idx", c.offset) == 3 and c.index_keys.shape[1] == 3 and (c.index_keys[0, 0, 0].item(), c.index_keys[0, 1, 0].item(), c.index_position_ids[0, 0].item(), c.index_position_ids[0, 1].item()) == (1.0, 5.0, 1, 5) and kv0(c, 0) == [1.0, 1.0] and kv0(c, 1) == [5.0, 5.0] for c in caches)
+    assert generate._checked_int8_prefill(step, False, cache = caches).item() == 5.0 and seen == [True, False] and generate._checked_int8_prefill(lambda *, cache: inference._INT8_PREFILL_CHECKS.get(), False, cache = [object()]) is True and all(getattr(c, "_idx", c.offset) == 3 and c.index_keys.shape[1] == 3 and (c.index_keys[0, 0, 0].item(), c.index_keys[0, 1, 0].item(), c.index_position_ids[0, 0].item(), c.index_position_ids[0, 1].item()) == (1.0, 5.0, 1, 5) and kv0(c, 0) == [1.0, 1.0] and kv0(c, 1) == [5.0, 5.0] for c in caches)
+
+
+def _tiny_qwen4():
+    """A 4-bit Qwen4-Exp text model whose projections are wide enough for int8 prefill; QSA layers 1 and 3."""
+    language = pytest.importorskip("mlx_vlm.models.qwen4_exp.language")
+    from mlx_vlm.models.qwen4_exp.config import TextConfig
+    config = TextConfig(
+        model_type = "qwen4_exp_text", hidden_size = 1024, num_hidden_layers = 4, num_attention_heads = 8,
+        num_key_value_heads = 8, head_dim = 128, linear_num_value_heads = 8, linear_num_key_heads = 4,
+        linear_key_head_dim = 128, linear_value_head_dim = 128, linear_conv_kernel_dim = 4, num_experts = 8,
+        num_experts_per_tok = 2, shared_expert_intermediate_size = 1024, moe_intermediate_size = 1024,
+        rms_norm_eps = 1e-6, vocab_size = 512, max_position_embeddings = 4096, hc_count = 2, hc_lowrank = 64,
+        indexer_head_dim = 128, indexer_budget = 32, ngram_vocab_size_base = 100,
+        layer_types = ["linear_attention", "full_attention", "linear_attention", "full_attention"])
+    mx.random.seed(0)
+    lm = language.LanguageModel(config)
+    lm.config = types.SimpleNamespace(vision_config = types.SimpleNamespace(spatial_merge_size = 2), image_token_id = -1,
+                                      video_token_id = -2, vision_start_token_id = -3)
+    nn.quantize(lm, group_size = 64, bits = 4, class_predicate = lambda _, m: isinstance(m, nn.Linear) and m.weight.shape[-1] % 64 == 0)
+    lm.set_dtype(mx.bfloat16)
+    mx.eval(lm.parameters())
+    return lm.eval()
+
+
+def _prefill_rows(lm, chunks, cache = None, model = None):
+    """One row prefilled by prompt steps of 64 tokens; its cache states."""
+    from mlx_vlm.generate.ar import PromptProcessingBatch
+    from mlx.utils import tree_flatten
+    ids = [(7 * i) % 500 + 3 for i in range(64 * chunks + 1)]
+    batch = generate._row_prefill_batch_class(PromptProcessingBatch)(
+        model or lm, uids = [0], input_ids = [ids], max_tokens = [1], inputs_embeds = lm.model.embed_tokens(mx.array(ids)[None]),
+        prompt_kwargs = {}, warm_cache = lm.make_cache() if cache is None else cache, prefill_step_size = 64)
+    while batch.prompt_step():
+        mx.eval([c.state for c in batch.prompt_cache])
+    return [v for c in batch.prompt_cache for _, v in tree_flatten(c.state)]
+
+
+@metal_only
+def test_cache_only_prompt_step_declines_int8_after_the_final_cache_update(monkeypatch, request):
+    from mlx_vlm.generate.ar import PromptProcessingBatch
+    lm, seen = _tiny_qwen4(), []
+
+    class Spy(nn.Module):
+        def __init__(self, inner, at):
+            super().__init__()
+            self.inner, self.at = inner, at
+
+        def __call__(self, x):
+            state = inference._INT8_PREFILL_CHECKS.get()
+            seen.append((self.at, "list" if isinstance(state, list) else state))
+            return self.inner(x)
+
+    for i in (1, 3):
+        lm.model.layers[i].self_attn.o_proj = Spy(lm.model.layers[i].self_attn.o_proj, f"o{i}")
+    lm.model.layers[3].self_attn.v_proj = Spy(lm.model.layers[3].self_attn.v_proj, "v3")
+    lm.model.layers[3].mlp = Spy(lm.model.layers[3].mlp, "mlp3")
+    request.addfinalizer(lambda tok = inference._INT8_PREFILL_CHECKS.set(True): inference._INT8_PREFILL_CHECKS.reset(tok))
+    with inference.fast_qsa_prefill(lm):
+        _prefill_rows(lm, 2)
+        assert seen == [("o1", "list"), ("v3", "list"), ("o3", False), ("mlp3", False)] * 2
+        assert inference._INT8_PREFILL_CHECKS.get() is True
+        seen.clear()
+        monkeypatch.setattr(generate, "_cache_only_step", lambda *_: False)
+        _prefill_rows(lm, 1)
+        assert seen == [("o1", "list"), ("v3", "list"), ("o3", "list"), ("mlp3", "list")]
+    cache = lm.make_cache()
+    assert inference.cache_only_tail_entry(lm, cache) is cache[-1] and inference.cache_only_tail_entry(lm, cache[1:]) is None
+    assert inference.cache_only_tail_entry(lm, [*cache[:3], cache[1]]) is None   # an earlier layer would attend on it
+    final, layer = lm.model.layers[3], type(lm.model.layers[3])
+    dense = type("Dense", (layer,), {})   # a sibling family's layer keeps the pinned body
+    for kind in (inference._qwen4_layer_prefill_class(layer), dense, inference._qwen4_layer_prefill_class(dense)):
+        final.__class__ = kind
+        assert inference.cache_only_tail_entry(lm, cache) is cache[-1]
+    final.__class__ = layer
+    wide = lambda kind: type("Wide", (kind,), {"__call__": lambda self, *a, **kw: None})
+    # a body writing the cache past the pinned dispatch, directly or under the layer-prefill class
+    for owner, kind in ((final, wide(layer)), (final, wide(inference._qwen4_layer_prefill_class(layer))),
+                        (final.self_attn, None), (lm.model, None), (lm, None)):
+        monkeypatch.setattr(owner, "__class__", kind or wide(type(owner)))
+        assert inference.cache_only_tail_entry(lm, cache) is None
+        monkeypatch.undo()
+    monkeypatch.setattr(final, "is_linear", True)
+    assert inference.cache_only_tail_entry(lm, cache) is None
+    monkeypatch.undo()
+    checks = []
+    token = inference._INT8_PREFILL_CHECKS.set(checks)
+    with inference.cache_only_tail(cache[-1]):
+        inference._cache_only_attended(cache[1])
+        with inference.cache_only_tail(None):   # an undeclared forward nested in a declared one
+            inference._cache_only_attended(cache[-1])
+        nested = lambda *, cache, entry = cache[-1]: inference._cache_only_attended(entry)
+        generate._checked_int8_prefill(nested, False, cache = [object()])   # one with caches it cannot check
+        assert inference._INT8_PREFILL_CHECKS.get() is checks
+        inference._cache_only_attended(cache[-1])
+        assert inference._INT8_PREFILL_CHECKS.get() is False
+    assert inference._INT8_PREFILL_CHECKS.get() is checks and inference._CACHE_ONLY_TAIL.get() is None
+    inference._INT8_PREFILL_CHECKS.reset(token)
+    from mlx_vlm.speculative.utils import SpeculativePrefill
+    one = types.SimpleNamespace(uids = [0], _right_pad_per_row = None, _speculative_prefill = SpeculativePrefill(None, None))
+    drafted = SpeculativePrefill(None, None)
+    drafted.kwargs = {"return_hidden": True}
+    assert generate._cache_only_step(one, PromptProcessingBatch)
+    assert not generate._cache_only_step(one, type("Other", (PromptProcessingBatch,), {}))
+    for change in ({"uids": [0, 1]}, {"_right_pad_per_row": [0]},
+                   {"_speculative_prefill": drafted},
+                   {"_speculative_prefill": type("Kept", (SpeculativePrefill,), {})(None, None)}):
+        assert not generate._cache_only_step(types.SimpleNamespace(**{**vars(one), **change}), PromptProcessingBatch)
+    ar = sys.modules["mlx_vlm.generate.ar"]
+    from unsloth_zoo.mlx.speculative import _prompt_tail_prefill
+    seam = _prompt_tail_prefill(SpeculativePrefill)
+    for kind, declares in ((seam, True), (type("Kept", (seam,), {}), False)):
+        monkeypatch.setattr(ar, "SpeculativePrefill", kind)
+        prefilled = types.SimpleNamespace(**{**vars(one), "_speculative_prefill": kind(None, None)})
+        assert generate._cache_only_step(prefilled, PromptProcessingBatch) is declares
+    monkeypatch.undo()
+    monkeypatch.setattr(inference._VERIFY_STATE, "tap_request", types.SimpleNamespace(released = False, outer = None), raising = False)
+    assert not generate._cache_only_step(one, PromptProcessingBatch)
+
+
+@nax_only
+def test_cache_only_prompt_step_prunes_the_int8_tail_and_keeps_rollback(monkeypatch):
+    lm, events, fail = _tiny_qwen4(), [], [None]
+    launch, attended, checked = nax._int8_qmm, inference._cache_only_attended, inference._checked_int8_result
+    monkeypatch.setattr(nax, "_int8_qmm", lambda *a, **kw: events.append("a8") or launch(*a, **kw))
+    monkeypatch.setattr(inference, "_cache_only_attended", lambda cache: events.append(cache) or attended(cache))
+
+    def check(result, **kwargs):
+        if result is not None and events.count("a8") == fail[0]:
+            result = (result[0], (mx.array([False]),))
+        return checked(result, **kwargs)
+
+    monkeypatch.setattr(inference, "_checked_int8_result", check)
+    forward = generate._checked_int8_prefill
+    monkeypatch.setattr(generate, "_checked_int8_prefill", lambda *a, **kw: events.append("forward") or forward(*a, **kw))
+    split = lambda: [i for i, e in enumerate(events) if not isinstance(e, str)]
+    # int8 launches of each checked forward after its final layer attended
+    tail = lambda: [events[i + 1:j].count("a8") for i, j in zip(
+        [max(k for k in split() if k < j) for j in [*starts()[1:], len(events)]], [*starts()[1:], len(events)])]
+    starts = lambda: [i for i, e in enumerate(events) if e == "forward"]
+    with generate.generation_mode(lm, int8_prefill = True, call = ("batch",)):
+        assert inference._INT8_PREFILL_CHECKS.get() is True
+        _prefill_rows(lm, 2)   # first use verifies every int8 route
+        events.clear()
+        pruned = _prefill_rows(lm, 2, model = generate._ForwardWidth(lm))   # as the batch generators wrap it
+        assert tail() == [0, 0] and events.count("a8") > 0
+        a8 = events.count("a8")
+        events.clear()
+        with monkeypatch.context() as patched:
+            patched.setattr(generate, "_cache_only_step", lambda *_: False)
+            kept = _prefill_rows(lm, 2)
+        assert min(tail()) > 0 and events.count("a8") > a8
+        assert all(mx.array_equal(a, b).item() for a, b in zip(pruned, kept)) and len(pruned) == len(kept)
+        events.clear()
+        int8 = _prefill_rows(lm, 1)
+        last = events.count("a8")   # the last int8 launch checked before the final layer attends: its V projection
+        assert tail() == [0] and events[:split()[-1]].count("a8") == last and events[split()[0]:].count("a8") > 0
+        token = inference._INT8_PREFILL_CHECKS.set(False)
+        native = _prefill_rows(lm, 1)
+        inference._INT8_PREFILL_CHECKS.reset(token)
+        assert not all(mx.array_equal(a, b).item() for a, b in zip(int8, native))
+        for fail[0] in (1, last):   # a failed check in the first layer, then in the final layer's retained K/V path
+            events.clear()
+            assert all(mx.array_equal(a, b).item() for a, b in zip(_prefill_rows(lm, 1), native)), fail[0]
+            assert events.count("a8") == last and len(split()) == 4   # the int8 pass, then the native retry
 
 
 def _packed_pair(n = 64, dtype = mx.bfloat16, bias = False, k = 512, bits = 4, group_size = 64):

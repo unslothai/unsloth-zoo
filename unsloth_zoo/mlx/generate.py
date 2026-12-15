@@ -3006,20 +3006,25 @@ def _checked_int8_cache_state(cache):
     return state
 
 
-def _checked_int8_prefill(model, *args, cache, **kwargs):
-    from .inference import _INT8_PREFILL_CHECKS, _int8_checks_pass
+def _checked_int8_prefill(model, cache_only, /, *args, cache, **kwargs):
+    """`cache_only`: the caller keeps nothing of this forward but its cache, so work past the last cache update need not
+    pass the checks. Positional so that no model kwarg can collide with it."""
+    from .inference import _INT8_PREFILL_CHECKS, _int8_checks_pass, cache_only_tail, cache_only_tail_entry
     from .nax import _W8A8_ACT_CACHE
 
     state = _checked_int8_cache_state(cache)
     if state is None:
-        return model(*args, cache=cache, **kwargs)
+        with cache_only_tail(None):
+            return model(*args, cache=cache, **kwargs)
+    entry = cache_only_tail_entry(model._target if type(model) is _ForwardWidth else model, cache) if cache_only else None
     original = tuple(cache)
     checks = []
     accepted = False
     token = _INT8_PREFILL_CHECKS.set(checks)
     cache_token = _W8A8_ACT_CACHE.set([None])
     try:
-        output = model(*args, cache=cache, **kwargs)
+        with cache_only_tail(entry):
+            output = model(*args, cache=cache, **kwargs)
         accepted = not checks or _int8_checks_pass(checks)
         if accepted:
             return output
@@ -3034,9 +3039,36 @@ def _checked_int8_prefill(model, *args, cache, **kwargs):
     del output, checks
     token = _INT8_PREFILL_CHECKS.set(False)
     try:
-        return model(*args, cache=cache, **kwargs)
+        with cache_only_tail(None):
+            return model(*args, cache=cache, **kwargs)
     finally:
         _INT8_PREFILL_CHECKS.reset(token)
+
+
+_CACHE_ONLY_STEP_CONTRACT = {"mlx_vlm.generate.ar": {"PromptProcessingBatch.prompt_step": "09adc871ae3fc44f"},
+                             "mlx_vlm.speculative.utils": {"SpeculativePrefill.append": "100db78da92c9911"}}
+
+
+def _cache_only_step(batch, base) -> bool:
+    """Whether this prompt step keeps nothing of its forward but the cache: mlx-vlm's step keeps an output only for a
+    drafter's prefill capture or a right-padded row's logits, and with one row neither is asked for, nor any layer tap."""
+    from .inference import _live_tap_request, _loaded_module, _resolved_bindings
+
+    batch_module, utils = _loaded_module("mlx_vlm.generate.ar"), _loaded_module("mlx_vlm.speculative.utils")
+    prefill = getattr(batch, "_speculative_prefill", None)
+    kind = type(prefill)
+    return (
+        base is getattr(batch_module, "PromptProcessingBatch", None)
+        and utils is not None
+        and _resolved_bindings(_CACHE_ONLY_STEP_CONTRACT, report=False) is not None
+        and len(batch.uids) == 1
+        and getattr(batch, "_right_pad_per_row", ()) is None
+        # The speculative seam's subclass keeps more only for an MTP tail (kwargs) or layer taps, both refused here.
+        and (kind is utils.SpeculativePrefill
+             or kind is batch_module.SpeculativePrefill and vars(kind).get("unsloth_upstream") is utils.SpeculativePrefill)
+        and prefill.kwargs == {}
+        and _live_tap_request() is None
+    )
 
 
 def _row_prefill_batch_class(base):
@@ -3084,7 +3116,7 @@ def _row_prefill_batch_class(base):
             guarded = _INT8_PREFILL_CHECKS.get() is True
             if guarded:
                 model = self.model
-                self.model = functools.partial(_checked_int8_prefill, model)
+                self.model = functools.partial(_checked_int8_prefill, model, _cache_only_step(self, base))
             self.prefill_step_size = step
             try:
                 processed = super().prompt_step()

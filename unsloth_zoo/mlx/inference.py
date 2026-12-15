@@ -9795,6 +9795,61 @@ _NAX_QMM_VERIFIED = {}
 _NAX_INT8_QMM_VERIFIED = {}
 _NAX_SORTED_GATHER_VERIFIED = {}
 _INT8_PREFILL_CHECKS = ContextVar("int8_prefill_checks", default = None)
+_CACHE_ONLY_TAIL = ContextVar("cache_only_tail", default = None)
+_CACHE_ONLY_CONTRACT = {
+    "mlx_vlm.models.qwen4_exp.language": {
+        "LanguageModel.__call__": "4d6b4f4dabbc76c7", "Qwen4ExpModel.__call__": "bb8b36bfca046961",
+        "Qwen4ExpDecoderLayer.__call__": "d723f8e559fc7d10", "Qwen4ExpAttention.__call__": "e77575e6c6882401"},
+    "mlx_vlm.models.qwen3_5.language": {"LanguageModel.__call__": "5e7ac0efd62be85a"}}
+
+
+class _CacheOnlyTail:
+    __slots__ = ("entry", "declined")
+
+    def __init__(self, entry):
+        self.entry, self.declined = entry, None
+
+
+def cache_only_tail_entry(model, cache):
+    """The cache entry of `model`'s final layer when that layer is a Qwen4-Exp QSA layer, whose K/V update is then the
+    forward's last cache write; else None."""
+    language = _loaded_module("mlx_vlm.models.qwen4_exp.language")
+    call = lambda module: getattr(type(module), "__call__", None)
+    inner = getattr(model, "model", None)
+    if (language is None or call(model) is not language.LanguageModel.__call__
+            or call(inner) is not language.Qwen4ExpModel.__call__ or type(cache) is not list
+            or not inner.layers or len(cache) != len(inner.layers) or any(entry is cache[-1] for entry in cache[:-1])
+            or _resolved_bindings(_CACHE_ONLY_CONTRACT, report = False) is None):
+        return None
+    # A layer calling its attention more than once (expert offload steps a wide call) writes the cache after it.
+    final = inner.layers[-1]
+    native = getattr(type(final), "_unsloth_qwen4_prefill_native", type(final))
+    if (native.__call__ is not language.Qwen4ExpDecoderLayer.__call__ or final.is_linear
+            or type(final) not in (native, _qwen4_layer_prefill_class(native))
+            or call(getattr(final, "self_attn", None)) is not language.Qwen4ExpAttention.__call__):
+        return None
+    return cache[-1]
+
+
+@contextmanager
+def cache_only_tail(entry):
+    """For a checked int8 prefill forward whose output reaches nothing but its cache: once the QSA layer owning `entry`
+    has attended, A8 is declined for the rest of the forward, so nothing checks (and so evaluates) the suffix nothing
+    keeps, and MLX prunes it. A None `entry` declares nothing, also for a forward nested in a declared one."""
+    tail = None if entry is None else _CacheOnlyTail(entry)
+    token = _CACHE_ONLY_TAIL.set(tail)
+    try:
+        yield
+    finally:
+        if tail is not None and tail.declined is not None:
+            _INT8_PREFILL_CHECKS.reset(tail.declined)
+        _CACHE_ONLY_TAIL.reset(token)
+
+
+def _cache_only_attended(cache):
+    tail = _CACHE_ONLY_TAIL.get()
+    if tail is not None and tail.entry is cache and tail.declined is None:
+        tail.declined = _INT8_PREFILL_CHECKS.set(False)
 
 
 _ONE_TOKEN_FORWARD = ContextVar("one_token_forward", default = False)
@@ -19167,6 +19222,15 @@ _QSA_PREFILL_CONTRACT = {
 def _qsa_prefill_route(native, bindings, plan_of, indexed, routes):
     def dispatch_qsa_attention(queries, keys, values, block_indices, query_ends, *, cache, scale, block_size,
                                causal, mask, mask_factory, allow_sparse_decode = False):
+        # Reached after this layer's indexer and K/V cache updates.
+        output = attend(queries, keys, values, block_indices, query_ends, cache = cache, scale = scale,
+                        block_size = block_size, causal = causal, mask = mask, mask_factory = mask_factory,
+                        allow_sparse_decode = allow_sparse_decode)
+        _cache_only_attended(cache)
+        return output
+
+    def attend(queries, keys, values, block_indices, query_ends, *, cache, scale, block_size,
+               causal, mask, mask_factory, allow_sparse_decode):
         from .utils import mlx_training_patches_active  # training takes native, the training wrapper once installed
         if (not mlx_training_patches_active() and _bindings_intact(bindings)
                 and plan_of(queries, keys, values, block_indices, query_ends, block_size = block_size, causal = causal,
