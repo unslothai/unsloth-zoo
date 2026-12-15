@@ -10425,7 +10425,8 @@ def _nax_int8_prefill_gather(owner, x, w, scales, biases, indices, sorted_indice
             and (token_rows is None or token_rows.dtype in (mx.uint32, mx.int32))):
         a16_low, a16_high = nax.sorted_gather_row_range(E, bits)
         if a16_low <= T <= a16_high:
-            a16_ok = _NAX_SORTED_GATHER_VERIFIED.get((E, N, K, group_size, bits, x.dtype, token_rows is not None, False))
+            a16_key = _nax_sorted_gather_key(E, N, K, group_size, bits, x.dtype, token_rows, False, T)
+            a16_ok = _NAX_SORTED_GATHER_VERIFIED.get(a16_key)
             if a16_ok is True:
                 return None
             if a16_ok is None and not swiglu:
@@ -10456,6 +10457,10 @@ def _nax_gather(owner, x, w, scales, biases, indices, sorted_indices, group_size
                               token_rows, swiglu = swiglu, activation = activation)
 
 
+def _nax_sorted_gather_key(E, N, K, group_size, bits, dtype, token_rows, swiglu, T):
+    return (E, N, K, group_size, bits, dtype, token_rows is not None, swiglu, nax._sorted_gather_tile_rows(K, T, E))
+
+
 def _nax_sorted_gather(owner, x, w, scales, biases, indices, sorted_indices, group_size, bits, mode, bindings,
                        token_rows = None, *, swiglu = False, activation = None):
     """The sorted gather kernel's result, or None for the native call."""
@@ -10469,7 +10474,7 @@ def _nax_sorted_gather(owner, x, w, scales, biases, indices, sorted_indices, gro
     low, high = nax.sorted_gather_row_range(E, bits)
     if not low <= T <= high or (token_rows is not None and token_rows.dtype not in (mx.uint32, mx.int32)):
         return None
-    key = (E, N, K, group_size, bits, x.dtype, token_rows is not None, swiglu)
+    key = _nax_sorted_gather_key(E, N, K, group_size, bits, x.dtype, token_rows, swiglu, T)
     verified = _NAX_SORTED_GATHER_VERIFIED.get(key)
     if verified is False:
         return None

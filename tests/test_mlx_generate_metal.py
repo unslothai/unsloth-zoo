@@ -3606,7 +3606,7 @@ def test_nax_qxa8_gather_swiglu_and_routing(monkeypatch):
         # When A16 cannot run (cached rejection, past row cap, or cold first-use failure), fall through to A8 immediately.
         real_a16 = nax.sorted_gather_qmm
         for patch_fn in (
-            lambda mp: mp.setattr(inference, "_NAX_SORTED_GATHER_VERIFIED", {(8, 256, 128, 64, 5, mx.bfloat16, False, False): False}),
+            lambda mp: mp.setattr(inference, "_NAX_SORTED_GATHER_VERIFIED", {inference._nax_sorted_gather_key(8, 256, 128, 64, 5, mx.bfloat16, None, False, 200): False}),
             lambda mp: mp.setattr(nax, "_SORTED_GATHER_ROWS", {4: (4, 128), 5: (4, 10)}),
             lambda mp: (mp.setattr(inference, "_NAX_SORTED_GATHER_VERIFIED", {}), mp.setattr(nax, "sorted_gather_qmm", lambda *a: real_a16(*a) * 2)),
         ):
@@ -4081,7 +4081,7 @@ def test_is_plain_swiglu_admits_stock_switch_layers(monkeypatch):
 @nax_only
 @pytest.mark.parametrize("bits, group_size, N, K", [
     (2, 32, 96, 256), (3, 64, 128, 256), (4, 128, 128, 256),
-    (4, 64, 65, 256), (5, 64, 100, 256), (6, 32, 96, 192), (8, 128, 192, 256),
+    (4, 64, 65, 256), (5, 64, 100, 256), (6, 32, 96, 192), (8, 128, 192, 256), (4, 64, 128, 2048), (8, 32, 100, 2048),
 ])
 def test_nax_sorted_gather_5bit_and_swiglu_epilogue_bitwise(bits, group_size, N, K):
     from unsloth_zoo.mlx import nax
@@ -4092,7 +4092,7 @@ def test_nax_sorted_gather_5bit_and_swiglu_epilogue_bitwise(bits, group_size, N,
         with pytest.raises(ValueError):
             nax.sorted_gather_qmm(mx.zeros((8, bad_k), mx.bfloat16), bw, bs, bb, mx.zeros((8,), mx.uint32), 4)
     for dtype in (mx.bfloat16, mx.float16):
-        counts = [70, 0, 5, 33, 64, 17, 11]
+        counts = [70, 0, 5, 33, 64, 17, 11, 400]   # enough rows for the 96-row tile at K = 2048, ending on a partial one
         indices = mx.array([e for e, c in enumerate(counts) for _ in range(c)], mx.uint32)
         M = indices.shape[0]
         tokens = mx.random.randint(0, M, (M,), key = mx.random.key(7)).astype(mx.uint32)
@@ -4166,7 +4166,6 @@ def test_nax_sorted_gather_first_use_check_rejects_a_wrong_kernel(monkeypatch):
 
     model = _QuantizedMoE()
     kernel = nax.sorted_gather_qmm
-    monkeypatch.setattr(nax, "sorted_gather_qmm", lambda *a: kernel(*a) * (1 + 2.0 ** -7))
     monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
     monkeypatch.setattr(inference, "_NAX_SORTED_GATHER_VERIFIED", {})
     x = mx.random.normal((1, 100, 256), key = mx.random.key(0)).astype(mx.bfloat16)
@@ -4174,7 +4173,11 @@ def test_nax_sorted_gather_first_use_check_rejects_a_wrong_kernel(monkeypatch):
     native = model.moe(x, indices)
     with inference.nax_quantized_linear(model):
         assert mx.array_equal(model.moe(x, indices), native).item()
-    assert list(inference._NAX_SORTED_GATHER_VERIFIED.values()) == [False] * 2
+        # A verdict for the 64-row tile does not vouch for the 96-row one.
+        monkeypatch.setattr(nax, "_sorted_gather_tile_rows", lambda *args: nax._SORTED_GATHER_TALL_TILE)
+        monkeypatch.setattr(nax, "sorted_gather_qmm", lambda *a: kernel(*a) * (1 + 2.0 ** -7))
+        assert mx.array_equal(model.moe(x, indices), native).item()
+    assert sorted(inference._NAX_SORTED_GATHER_VERIFIED.values()) == [False] * 2 + [True] * 2
 
 
 @metal_only
@@ -4191,6 +4194,9 @@ def test_nax_sorted_gather_stays_off_unmeasured_widths(monkeypatch):
     for b in (2, 3, 4, 5, 6, 8):
         assert nax.sorted_gather_row_range(256, b) == (1024, 32768)
     assert nax.sorted_gather_row_range(512, 8) == (2048, 32768)
+    tall, short = nax._SORTED_GATHER_TALL_TILE, nax._SORTED_GATHER_TILE
+    assert nax._sorted_gather_tile_rows(2048, 64 * 8, 8) == tall and nax._sorted_gather_tile_rows(4096, 10 ** 4, 8) == tall
+    assert nax._sorted_gather_tile_rows(2048, 64 * 8 - 1, 8) == short and nax._sorted_gather_tile_rows(1024, 10 ** 4, 8) == short
     for shape in ((1024, 2048, 64, 8, "affine"), (2048, 512, 64, 5, "affine"),
                   (1056, 2048, 64, 8, "affine"), (1024, 2048, 64, 6, "affine")):
         assert nax.sorted_gather_qmm_supported(*shape)

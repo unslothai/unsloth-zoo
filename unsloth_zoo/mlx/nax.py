@@ -1558,6 +1558,7 @@ def probe_int8_qmm():
 _SORTED_GATHER_BITS = (2, 3, 4, 5, 6, 8)
 _SORTED_GATHER_GROUP_SIZES = (32, 64, 128)
 _SORTED_GATHER_TILE = 64
+_SORTED_GATHER_TALL_TILE = 96
 _SORTED_GATHER_TILES_PER_X = 32
 # What `mx.fast.metal_kernel` already prepends to a kernel.
 _MLX_KERNEL_PREAMBLE = ("utils.h", "bf16.h", "bf16_math.h", "complex.h", "defines.h", "logging.h")
@@ -1581,10 +1582,11 @@ _SORTED_GATHER_SOURCE = """
         const int mid = (lo + hi) / 2;
         if (tiles[mid] <= tile) lo = mid; else hi = mid;
     }
-    const int row_lo = starts[lo] + (tile - tiles[lo]) * 64;
-    const int rows = min(64, starts[lo + 1] - row_lo);
+    const int row_lo = starts[lo] + (tile - tiles[lo]) * TR;
+    const int rows = min(TR, starts[lo + 1] - row_lo);
     const int col = int(threadgroup_position_in_grid.y % NB) * (SWIGLU ? 32 : 64);
     const int tm = int(simd / 2) * 32;   // the simdgroup's 32 x 32 block of the tile
+    const bool loads = TR == 64 || simd < 4;   // four simdgroups stage the 64-column weight tile
     const int tn = int(simd % 2) * 32;
 
     // Each thread dequantizes 32 codes of one weight row per K step.
@@ -1652,12 +1654,14 @@ _SORTED_GATHER_SOURCE = """
     acc[0].clear();
     acc[1].clear();
 
-    fetch(0);
-    put(0, 0);
+    if (loads) {
+        fetch(0);
+        put(0, 0);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int step = 0; step < STEPS; ++step) {
         const bool more = step + 1 < STEPS;
-        if (more) fetch(step + 1);
+        if (more && loads) fetch(step + 1);
         const threadgroup T* wt = tgw + (step & 1) * (64 * LD) + tn * LD;
         for (int kk = 0; kk < 64; kk += 32) {
             mlx::steel::NAXTile<T, 2, 2> wtile;
@@ -1677,7 +1681,7 @@ _SORTED_GATHER_SOURCE = """
                                             metal::bool_constant<true>{});
             }
         }
-        if (more) put(step + 1, (step + 1) & 1);
+        if (more && loads) put(step + 1, (step + 1) & 1);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (SWIGLU) {
@@ -1784,19 +1788,26 @@ def sorted_gather_qmm(x, w, scales, biases, indices, bits, token_rows = None, sw
     return routed(x, w, scales, biases, indices, token_rows)
 
 
+def _sorted_gather_tile_rows(K, rows, experts):
+    # A 96-row tile (six simdgroups, four staging the weights) amortizes each dequantized weight tile over more rows;
+    # it pays once K is deep and experts average a full 64-row tile, and loses on short or sparse routing.
+    return _SORTED_GATHER_TALL_TILE if K >= 2048 and rows >= _SORTED_GATHER_TILE * experts else _SORTED_GATHER_TILE
+
+
 def _sorted_gather_qmm(x, w, scales, biases, group_size, bits, indices, token_rows = None, *, swiglu = False):
     N, K = w.shape[1], x.shape[1]
     if not sorted_gather_qmm_supported(N, K, group_size, bits, "affine") or (swiglu and N % 2):
         raise ValueError(f"unsupported sorted_gather_qmm shape: N={N}, K={K}, gs={group_size}, bits={bits}")
-    starts, tiles, row_tiles = _expert_tiles(indices, w.shape[0], _SORTED_GATHER_TILE)
+    rows = _sorted_gather_tile_rows(K, indices.shape[0], w.shape[0])
+    starts, tiles, row_tiles = _expert_tiles(indices, w.shape[0], rows)
     mapped = token_rows is not None
     per_x = _SORTED_GATHER_TILES_PER_X
     nb = -(-N // 64)
     return _sorted_gather_kernel()(
         inputs = [x, w, scales, biases, starts, tiles, token_rows if mapped else starts],
         template = [("T", x.dtype), ("K", K), ("GS", group_size), ("BITS", bits), ("GX", per_x),
-                    ("MAP", mapped), ("SWIGLU", swiglu)],
-        grid = (per_x * 32, -(-row_tiles // per_x) * nb * 2, 2), threadgroup = (32, 2, 2),
+                    ("MAP", mapped), ("SWIGLU", swiglu), ("TR", rows)],
+        grid = (per_x * 32, -(-row_tiles // per_x) * nb * 2, rows // 32), threadgroup = (32, 2, rows // 32),
         output_shapes = [(indices.shape[0], N // 2 if swiglu else N)], output_dtypes = [x.dtype])[0]
 
 
@@ -1818,12 +1829,15 @@ def probe_sorted_gather_qmm():
     assert _sorted_gather_kernel(), "the installed MLX ships no kernel headers"
     for dtype in (mx.bfloat16, mx.float16):
         for bits in _SORTED_GATHER_BITS:
-            for (N, K), group_size in itertools.product(((128, 256), (96, 384)), _SORTED_GATHER_GROUP_SIZES):
+            for (N, K), group_size in itertools.product(((128, 256), (96, 384), (128, 2048)), _SORTED_GATHER_GROUP_SIZES):
                 w = mx.random.normal((40, N, K), key = mx.random.key(group_size)) * 0.05
                 w, scales, biases = mx.quantize(w.astype(dtype), group_size = group_size, bits = bits)
                 counts = [70, 0, 5, 33, 64, 17, 140, 11] + [9] * 32
+                if K >= 2048:   # rows enough for the 96-row tile
+                    counts = [5 * count for count in counts]
                 indices = mx.array([e for e, count in enumerate(counts) for _ in range(count)], mx.uint32)
                 M = indices.shape[0]
+                assert (_sorted_gather_tile_rows(K, M, len(counts)) == _SORTED_GATHER_TALL_TILE) == (K >= 2048)
                 x = mx.random.normal((M, K), key = mx.random.key(M)).astype(dtype)
                 tokens = mx.random.randint(0, M, (M,), key = mx.random.key(3)).astype(mx.uint32)
                 for rows, token_rows in ((x, None), (x[tokens], tokens)):
