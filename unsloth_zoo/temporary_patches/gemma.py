@@ -590,6 +590,30 @@ pass
 TEMPORARY_PATCHES.append(patch_Gemma3TextScaledWordEmbedding)
 
 
+def patch_Gemma3TextConfig_bidirectional_window():
+    # Bidirectional init sets sliding_window = w // 2 + 1; saving that converted value halves the window on
+    # every reload (512 -> 257 -> 129), so serialize the original, as transformers 5 does.
+    try:
+        from transformers.models.gemma3.configuration_gemma3 import Gemma3TextConfig
+    except Exception as e:
+        return raise_error("Gemma3TextConfig", e)
+    if "to_dict" in Gemma3TextConfig.__dict__:
+        return
+    if "use_bidirectional_attention" not in inspect.signature(Gemma3TextConfig.__init__).parameters:
+        return
+
+    def to_dict(self):
+        output = super(Gemma3TextConfig, self).to_dict()
+        window = output.get("sliding_window")
+        if getattr(self, "use_bidirectional_attention", False) and isinstance(window, int):
+            output["sliding_window"] = (window - 1) * 2
+        return output
+    to_dict._unsloth_patched = True
+    Gemma3TextConfig.to_dict = to_dict
+pass
+TEMPORARY_PATCHES.append(patch_Gemma3TextConfig_bidirectional_window)
+
+
 # Module-level so `torch.finfo` stays out of the graph.
 _GEMMA3_FP16_MAX = float(torch.finfo(torch.float16).max)
 _GEMMA3_FP16_MIN = float(torch.finfo(torch.float16).min)
