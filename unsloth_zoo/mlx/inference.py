@@ -11812,12 +11812,19 @@ def _fast_commit_taped_single(transaction, tapes, keep):
     retained = getattr(_VERIFY_STATE, "retained", None)
     if retained is None and keep > 0:
         retained = mx.array([keep], mx.uint32)
-    rows = [keep]
+    rows, orders = [keep], {}
     for entry, spec, total, windows, (_, _, final), (_, index, replay, mask, folds, has_final) in plans:
         initial_state = spec["initial_state"]
         lp, lpa, vl, vla = spec["initial_metadata"]
         for slot, (_, source, width) in windows:
             if keep < total or vl is not None:
+                if isinstance(source, _GDNConvWindow) and 0 < keep < width:
+                    if width not in orders:
+                        orders[width] = mx.array(list(range(keep, keep + width)), mx.int32)
+                    window = source.gather(orders[width])
+                    if window is not None:
+                        entry.cache[slot] = window
+                        continue
                 entry.cache[slot] = mx.contiguous(source[:, keep : keep + width])
         if keep == 0:
             entry.cache[1] = initial_state[1]
@@ -12242,12 +12249,33 @@ _VERIFY_GDN_VERDICTS = {}
 _VERIFY_GDN_FOLDS = {}
 
 
+@functools.cache
+def _gdn_window_kernel():
+    return mx.fast.metal_kernel(
+        name = "unsloth_gdn_window", input_names = ["prefix", "current", "order"], output_names = ["out"],
+        source = """
+            const int r = thread_position_in_grid.y, x = thread_position_in_grid.x * 4;
+            const int row = order[r], taps = prefix_shape[1], channels = prefix_shape[2];
+            const device T* src = row < taps ? prefix + row * channels : current + (row - taps) * channels;
+            for (int i = 0; i < 4; ++i) out[r * channels + x + i] = src[x + i];
+        """)
+
+
 class _GDNConvWindow:
     # ArraysCache retains a slice of the concatenated inputs when a token prefix commits.
     def __init__(self, prefix, current):
         self.prefix, self.current = prefix, current
         self.shape = (prefix.shape[0], prefix.shape[1] + current.shape[1], prefix.shape[2])
         self.dtype = current.dtype
+
+    def gather(self, order):
+        batch, width, channels = self.prefix.shape
+        if batch != 1 or channels % 4 or mx.default_device() != mx.gpu or not mx.metal.is_available():
+            return None
+        return _gdn_window_kernel()(
+            inputs = [self.prefix, self.current, order], template = [("T", self.dtype)],
+            grid = (channels // 4, width, 1), threadgroup = (min(128, channels // 4), 1, 1),
+            output_shapes = [self.prefix.shape], output_dtypes = [self.dtype])[0]
 
     def __getitem__(self, indices):
         batch, steps = indices
@@ -17947,6 +17975,10 @@ def tree_commit(transaction, caches, path):
             taps[width] = (mx.array(order, mx.int32), [i for i in order if i < width], mx.array([i - width for i in order if i >= width], mx.int32))
         whole, early, late = taps[width]
         if isinstance(source, _GDNConvWindow):   # a path shorter than the window keeps the prefix's last rows
+            window = source.gather(whole)
+            if window is not None:
+                cache[slot] = window
+                continue
             tail = mx.take(source.current, late, axis = 1)
             cache[slot] = mx.concatenate([source.prefix[:, early[0]:], tail], axis = 1) if early else tail
         else:
