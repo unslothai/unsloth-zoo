@@ -6946,8 +6946,8 @@ def merge_and_overwrite_lora(
     # Step 7: Final upload of all shards if not using low disk space mode and pushing
     if not low_disk_space_usage and push_to_hub:
 
-        # Explicitly upload all safetensors files if not already handled
-        for filename in safetensors_list:
+        # final_safetensors_list, not safetensors_list: a T4 re-split removed the original shards.
+        for filename in final_safetensors_list:
             upload_items(filename)
         upload_items()
 
@@ -9985,18 +9985,19 @@ def renumber_safetensor_files(file_list, save_directory):
     # Create mapping of old -> new names
     rename_pairs = list(zip(file_list, clean_names))
 
-    # Rename files (handle potential conflicts with temp names)
+    # Two passes (temp names, then final): one pass overwrites a shard named as another's target before it moves.
+    staged = []
     for old_name, new_name in rename_pairs:
         old_path = os.path.join(save_directory, old_name)
-        new_path = os.path.join(save_directory, new_name)
-
         if os.path.exists(old_path) and old_name != new_name:
-            # Use temp name to avoid conflicts
             temp_path = os.path.join(save_directory, f"renaming_{new_name}")
             os.rename(old_path, temp_path)
-            os.rename(temp_path, new_path)
-            if UNSLOTH_ENABLE_LOGGING:
-                logger.info(f"Renamed {old_name} -> {new_name}")
+            staged.append((old_name, new_name, temp_path))
+
+    for old_name, new_name, temp_path in staged:
+        os.rename(temp_path, os.path.join(save_directory, new_name))
+        if UNSLOTH_ENABLE_LOGGING:
+            logger.info(f"Renamed {old_name} -> {new_name}")
 
     return clean_names
 pass
