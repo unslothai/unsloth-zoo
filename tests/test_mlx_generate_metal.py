@@ -4091,7 +4091,9 @@ def test_qmv_rows_gives_each_row_its_one_row_stock_bits(bits, group_size, dtype)
     from unsloth_zoo.mlx import matmul
 
     K = 3 * (512 if bits in (2, 3, 4, 5) else 256)  # three of qmv_fast's K steps
-    # 520 and 544 outputs launch two and eight simdgroups per threadgroup (staged: two and four).
+    groups = lambda m, n = 544, staged = False: matmul._qmv_rows_launch((m,), n, dtype, group_size, bits, staged)["threadgroup"][1]
+    assert [groups(m) for m in range(2, 6)] == ([8, 2, 2, 8] if bits == 8 and group_size == 64 and dtype == mx.bfloat16 and matmul.nax._nax_gpu() else [8] * 4)
+    assert (groups(4, 520), groups(4, 528), groups(4, staged = True)) == (2, 4, 4)
     for N in (520, 544):
         w, scales, biases = _quantized(N, K, group_size, dtype, bits, seed = group_size)
         for M in range(1, matmul.QMV_ROWS_STAGED_MAX + 1):

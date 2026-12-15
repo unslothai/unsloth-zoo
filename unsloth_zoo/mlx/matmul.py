@@ -593,7 +593,14 @@ def qmv_rows(x, w, scales, biases, group_size, bits, inputs = None, staged = Fal
 def _qmv_rows_launch(leading, N, dtype, group_size, bits, staged):
     M = math.prod(leading)
     groups = -(-M // QMV_ROWS_MAX)
-    simdgroups = (4 if N % 16 == 0 else 2) if staged else (8 if N % 32 == 0 else 4 if N % 16 == 0 else 2)
+    if N % 16:
+        simdgroups = 2
+    elif staged or N % 32:
+        simdgroups = 4
+    elif M in (3, 4) and bits == 8 and group_size == 64 and dtype == mx.bfloat16 and nax._nax_gpu():
+        simdgroups = 2
+    else:
+        simdgroups = 8
     return dict(template = [("T", dtype), ("M", M), ("ROWS", -(-M // groups)), ("GROUPS", groups), ("GS", group_size),
                             ("BITS", bits)],
                 grid = (32, N // 4 * groups, 1), threadgroup = (32, simdgroups, 1),
