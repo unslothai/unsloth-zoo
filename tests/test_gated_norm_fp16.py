@@ -14,6 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+from types import MethodType
+
 import pytest
 import torch
 
@@ -27,6 +29,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 T = 96
+# On a GPU host the gated delta net binds fla's Triton kernels, which cannot read CPU tensors.
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 # Overflows the norm input grad in float16; in_proj grads stay ~300x below that.
 LARGE_SCALE = 2.0 ** 19
 
@@ -51,7 +55,7 @@ def _layer(dtype, quiet_head = None, seed = 0):
             # Value channels of one head nearly zero: its core_attn_out rows have near-zero variance.
             start = 2 * layer.key_dim + quiet_head * layer.head_v_dim
             layer.in_proj_qkv.weight[start : start + layer.head_v_dim] *= 1e-4
-    layer = layer.to(dtype)
+    layer = layer.to(device = DEVICE, dtype = dtype)
     for name, p in layer.named_parameters():
         p.requires_grad_(name.startswith("in_proj") or name.startswith("out_proj"))
     return layer
@@ -77,16 +81,16 @@ def _patched(monkeypatch):
 
 def _inputs(dtype):
     torch.manual_seed(1)
-    return torch.randn(1, T, 64).to(dtype)
+    return torch.randn(1, T, 64).to(device = DEVICE, dtype = dtype)
 
 
-def _both(dtype, scale, monkeypatch, quiet_head = None):
+def _both(dtype, scale, monkeypatch, quiet_head = None, prepare = lambda layer: layer):
     x = _inputs(dtype)
     before = gnorm._STATS["engaged"]
-    head = _run(_layer(dtype, quiet_head), x, scale)
+    head = _run(prepare(_layer(dtype, quiet_head)), x, scale)
     engaged = gnorm._STATS["engaged"] - before
     monkeypatch.setenv("UNSLOTH_GATED_NORM_FP16", "0")
-    base = _run(_layer(dtype, quiet_head), x, scale)
+    base = _run(prepare(_layer(dtype, quiet_head)), x, scale)
     monkeypatch.setenv("UNSLOTH_GATED_NORM_FP16", "1")
     return head, base, engaged
 
@@ -98,7 +102,8 @@ def test_float16_same_when_nothing_overflows(monkeypatch):
     assert g_h.keys() == g_b.keys()
     for name in g_h:
         a, b = g_h[name].float(), g_b[name].float()
-        assert float((a - b).norm() / b.norm()) < 2e-3, name
+        # 5e-3: on CUDA the closed-form backward is compiled (T4 measured 2.03e-3 on in_proj_a).
+        assert float((a - b).norm() / b.norm()) < 5e-3, name
 
 
 def test_float16_overflow_is_rescaled_not_inf(monkeypatch):
@@ -162,6 +167,80 @@ def test_recompute_check_tolerates_rounding_and_rejects_other_math(monkeypatch):
 def test_off_by_default(monkeypatch):
     monkeypatch.delenv("UNSLOTH_GATED_NORM_FP16")
     layer = _layer(torch.float16)
+    before = gnorm._STATS["engaged"]
+    _run(layer, _inputs(torch.float16), 1.0)
+    assert gnorm._STATS["engaged"] == before
+
+
+def _fla_like_forward(self, x, g, residual = None, prenorm = False, residual_in_fp32 = False):
+    # fla's FusedRMSNormGated math: all in float32, one cast at the end (no input-dtype round trip).
+    x32 = x.float()
+    y = x32 * torch.rsqrt(x32.pow(2).mean(-1, keepdim = True) + self.eps) * self.weight.float()
+    return (y * torch.nn.functional.silu(g.float())).to(x.dtype)
+
+
+class _FlaLikeRMSNormGated(torch.nn.Module):
+    """Stands in for fla's FusedRMSNormGated (eps, activation "swish", no bias) without Triton."""
+
+    def __init__(self, hidden_size, eps):
+        super().__init__()
+        self.eps = eps
+        self.activation = "swish"
+        self.weight = torch.nn.Parameter(torch.ones(hidden_size))
+        self.register_parameter("bias", None)
+
+    forward = _fla_like_forward
+
+
+def _kernelized(layer):
+    # What kernelize does with a Hub kernel layer: an instance-level forward on the existing module.
+    # On a GPU host with transformers 5.5 to 5.14 the norm is already fla's class (eps, no variance_epsilon).
+    layer.norm.eps = gnorm._norm_eps(layer.norm)
+    layer.norm.forward = MethodType(_fla_like_forward, layer.norm)
+    return layer
+
+
+def _replaced(layer):
+    # What transformers 5.5 to 5.14 build when fla is importable: a different norm class.
+    old = layer.norm
+    new = _FlaLikeRMSNormGated(old.weight.shape[0], gnorm._norm_eps(old))
+    layer.norm = new.to(device = old.weight.device, dtype = old.weight.dtype)
+    return layer
+
+
+@pytest.mark.parametrize("prepare", [_kernelized, _replaced], ids = ["kernelized", "replaced"])
+def test_float16_overflow_rescaled_for_fla_norm(monkeypatch, prepare):
+    (out_h, g_h), (out_b, g_b), engaged = _both(
+        torch.float16, LARGE_SCALE, monkeypatch, quiet_head = 1, prepare = prepare,
+    )
+    assert engaged == 1
+    assert torch.equal(out_h, out_b)
+    assert not all(bool(torch.isfinite(g).all()) for g in g_b.values())
+    assert all(bool(torch.isfinite(g).all()) for g in g_h.values())
+    ref = prepare(_layer(torch.float16, quiet_head = 1)).float()
+    _, g_r = _run(ref, _inputs(torch.float16).float(), LARGE_SCALE)
+    for name in g_h:
+        a, b = g_h[name].float(), g_r[name]
+        err = float((a - b).norm() / b.norm())
+        assert err < 5e-2, (name, err)
+
+
+def test_fla_norm_forward_restored_after_call():
+    layer = _kernelized(_layer(torch.float16))
+    bound = layer.norm.__dict__["forward"]
+    before = gnorm._STATS["engaged"]
+    _run(layer, _inputs(torch.float16), 1.0)
+    assert gnorm._STATS["engaged"] == before + 1
+    assert layer.norm.__dict__["forward"] is bound
+    layer = _replaced(_layer(torch.float16))
+    _run(layer, _inputs(torch.float16), 1.0)
+    assert gnorm._STATS["engaged"] == before + 2
+    assert "forward" not in layer.norm.__dict__
+
+
+def test_unsupported_fla_norm_keeps_original_path():
+    layer = _replaced(_layer(torch.float16))
+    layer.norm.bias = torch.nn.Parameter(torch.zeros_like(layer.norm.weight))
     before = gnorm._STATS["engaged"]
     _run(layer, _inputs(torch.float16), 1.0)
     assert gnorm._STATS["engaged"] == before

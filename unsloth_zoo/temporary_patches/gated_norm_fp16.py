@@ -22,6 +22,7 @@ __all__ = [
 import os
 import sys
 import weakref
+from types import MethodType
 import importlib
 import torch
 from .common import (
@@ -74,6 +75,12 @@ def _activation_name(norm):
     return _SUPPORTED_ACTIVATIONS.get(str(getattr(norm, "activation", "silu")).lower())
 
 
+def _norm_eps(norm):
+    # transformers' RMSNormGated: variance_epsilon; the fla FusedRMSNormGated that may replace it: eps.
+    eps = getattr(norm, "variance_epsilon", None)
+    return getattr(norm, "eps", None) if eps is None else eps
+
+
 def _activation(norm):
     from transformers.activations import ACT2FN
     return ACT2FN[getattr(norm, "activation", "silu")]
@@ -81,7 +88,7 @@ def _activation(norm):
 
 def _norm_reference(norm, x_float32, gate, weight, input_dtype):
     variance = x_float32.pow(2).mean(-1, keepdim = True)
-    hidden_states = x_float32 * torch.rsqrt(variance + norm.variance_epsilon)
+    hidden_states = x_float32 * torch.rsqrt(variance + _norm_eps(norm))
     hidden_states = weight * hidden_states.to(input_dtype)
     hidden_states = hidden_states * _activation(norm)(gate.to(torch.float32))
     return hidden_states.to(input_dtype)
@@ -137,7 +144,7 @@ class _GatedNormFloat16(torch.autograd.Function):
         with torch.no_grad():
             out = original_forward(norm, x, gate)
         ctx.save_for_backward(x, gate, weight)
-        ctx.eps = float(norm.variance_epsilon)
+        ctx.eps = float(_norm_eps(norm))
         ctx.sigmoid_gate = _activation_name(norm) == "sigmoid"
         ctx.box = box
         return out
@@ -165,7 +172,8 @@ class _GatedNormFloat16(torch.autograd.Function):
 
 
 def _recompute_matches(norm, x, gate, original_forward):
-    key = type(norm)
+    # The class alone is not enough: kernelize binds a Hub kernel forward per instance.
+    key = (type(norm), getattr(original_forward, "__func__", original_forward))
     ok = _RECOMPUTE_OK.get(key)
     if ok is None:
         try:
@@ -183,7 +191,7 @@ def _recompute_matches(norm, x, gate, original_forward):
         _RECOMPUTE_OK[key] = ok
         if not ok:
             logger.warning(
-                f"Unsloth: {key.__name__} differs from the float16 gated norm recompute; "
+                f"Unsloth: {key[0].__name__} differs from the float16 gated norm recompute; "
                 "its float16 backward stays unpatched."
             )
     return ok
@@ -245,11 +253,55 @@ def _install_unscale_hooks(layer):
     return True
 
 
+_ROUTED_FORWARDS = {}
+
+
+def _instance_norm_forward(norm):
+    """Patched forward to bind on a norm the class patch does not reach, or None.
+
+    transformers 5.5 to 5.14 build fla's FusedRMSNormGated (the bundled copy on CUDA + Triton) for Qwen3.5,
+    and transformers >= 5.24 kernelizes every load, binding the Hub fla FusedRMSNormGated forward on each
+    RMSNormGated instance. Both run the same gated RMSNorm, so the float16 backward applies once the math matches.
+    """
+    instance_forward = norm.__dict__.get("forward")
+    if instance_forward is None:
+        if getattr(type(norm).forward, _MARK, False):
+            return None
+        original = type(norm).forward
+    elif isinstance(instance_forward, MethodType) and instance_forward.__self__ is norm:
+        original = instance_forward.__func__
+        if getattr(original, _MARK, False):
+            return None
+    else:
+        return None
+    weight = getattr(norm, "weight", None)
+    if (
+        not isinstance(weight, torch.Tensor) or weight.dim() != 1
+        or getattr(norm, "bias", None) is not None
+        or not isinstance(_norm_eps(norm), (int, float))
+        or _activation_name(norm) is None
+        or not getattr(norm, "norm_before_gate", True)
+        or getattr(norm, "group_size", None) not in (None, weight.shape[0])
+    ):
+        return None
+    routed = _ROUTED_FORWARDS.get(original)
+    if routed is None:
+        routed = _ROUTED_FORWARDS[original] = _make_norm_forward(original)
+    return routed
+
+
+def _norm_supported(norm):
+    if norm is None:
+        return False
+    if "forward" not in norm.__dict__ and getattr(type(norm).forward, _MARK, False):
+        return True
+    return _instance_norm_forward(norm) is not None
+
+
 def _layer_eligible(layer, hidden_states):
     if not _float16_run(hidden_states) or not torch.is_grad_enabled():
         return False
-    norm = getattr(layer, "norm", None)
-    if norm is None or not getattr(type(norm).forward, _MARK, False):
+    if not _norm_supported(getattr(layer, "norm", None)):
         return False
     # Trainable conv1d/A_log/dt_bias would get the scaled grad; keep the original path.
     conv1d = getattr(layer, "conv1d", None)
@@ -268,8 +320,14 @@ def _make_layer_forward(original_forward):
             return original_forward(self, hidden_states, *args, **kwargs)
         box = _Box()
         norm = self.norm
+        routed = _instance_norm_forward(norm)
+        missing = object()
+        previous = norm.__dict__.get("forward", missing)
         self.__dict__[_BOX] = box
         norm.__dict__[_BOX] = box
+        if routed is not None:
+            # Only for this call; the kernelized (or replacement) forward is restored below.
+            norm.__dict__["forward"] = MethodType(routed, norm)
         try:
             out = original_forward(self, hidden_states, *args, **kwargs)
             box.complete = box.fired == len(_UNSCALED_INPUTS)
@@ -277,6 +335,11 @@ def _make_layer_forward(original_forward):
         finally:
             self.__dict__.pop(_BOX, None)
             norm.__dict__.pop(_BOX, None)
+            if routed is not None:
+                if previous is missing:
+                    norm.__dict__.pop("forward", None)
+                else:
+                    norm.__dict__["forward"] = previous
 
     forward.__wrapped__ = original_forward
     setattr(forward, _MARK, True)
