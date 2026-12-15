@@ -6946,7 +6946,6 @@ def merge_and_overwrite_lora(
     # Step 7: Final upload of all shards if not using low disk space mode and pushing
     if not low_disk_space_usage and push_to_hub:
 
-        # Explicitly upload all safetensors files if not already handled.
         # final_safetensors_list, not safetensors_list: a T4 re-split removed the original shards.
         for filename in final_safetensors_list:
             upload_items(filename)
@@ -9986,9 +9985,7 @@ def renumber_safetensor_files(file_list, save_directory):
     # Create mapping of old -> new names
     rename_pairs = list(zip(file_list, clean_names))
 
-    # Two passes: move every file to a temp name first, then to its final name. A single pass
-    # overwrites a shard whose current name is another file's target before it is moved itself
-    # (an unsorted directory listing of unsplit shards is such a permutation).
+    # Two passes (temp names, then final): one pass overwrites a shard named as another's target before it moves.
     staged = []
     for old_name, new_name in rename_pairs:
         old_path = os.path.join(save_directory, old_name)
