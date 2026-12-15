@@ -480,6 +480,40 @@ def test_wrapped_generate_returns_the_requested_logprobs(asked):
                 assert len(lp) >= k
 
 
+@pytest.mark.parametrize("asked", [0, None])
+def test_wrapped_generate_cuts_rows_sharing_one_sampling_params(asked):
+    # A per-row list may repeat one SamplingParams (post-tool turns clone only the rows they cap): every row
+    # must still come back as asked, else TRL reads the top-1 token's logprob as the sampled one.
+    sc.reset_score_centering()
+    gen = torch.Generator().manual_seed(5)
+    V, k = 50, 4
+    completion = [7, 21, 33, 2, 40]
+    outs, truth = zip(*[
+        _fake_output([1, 2, 3], completion, V, k, gen),
+        _fake_output([4, 5], completion[:3], V, k, gen),
+        _fake_output([6], completion[:2], V, k, gen),
+    ])
+
+    class _LLM:
+        def generate(self, prompts, sampling_params = None):
+            assert [p.logprobs for p in sampling_params] == [k, k, k]
+            return list(outs)
+
+    llm = sc.wrap_vllm_generate_topk(_LLM(), k)
+    shared, capped = types.SimpleNamespace(logprobs = asked), types.SimpleNamespace(logprobs = asked)
+    got = llm.generate(["a", "b", "c"], sampling_params = [shared, shared, capped])
+    assert shared.logprobs == asked and capped.logprobs == asked
+    if asked is None:
+        assert all(c.logprobs is None for o in got for c in o.outputs)
+        return
+    sampled = [[float(pos[0][tok].logprob) for pos, tok in zip(t, o.outputs[0].token_ids)]
+               for t, o in zip(truth, got)]
+    assert _trl1_sampled_logprobs(got) == sampled
+    for o in got:
+        for lp, tok in zip(o.outputs[0].logprobs, o.outputs[0].token_ids):
+            assert list(lp) == [tok]
+
+
 def test_raise_logprobs_and_env():
     p = types.SimpleNamespace(logprobs = 0)
     sc._raise_logprobs(p, 32)
