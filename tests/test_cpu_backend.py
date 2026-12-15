@@ -2070,23 +2070,27 @@ def test_cpu_sft_text_rows_keep_one_bos_and_one_eos(tmp_path, single):
     ], ids
 
 
-def _cpu_sft_rows(tmp_path, dataset, **config):
+def _cpu_sft_tokenizer():
     from tokenizers import Tokenizer, models, pre_tokenizers, processors
     from transformers import PreTrainedTokenizerFast
-    from trl import SFTConfig
-    from trl.trainer import sft_trainer
-    from unsloth_zoo.cpu.trainer import _make_cpu_sft_trainer
     words = ["hi", "there", "<s>", "</s>", "<|im_end|>", "extra"]
     vocab = {"<pad>": 0, "<unk>": 1, **{w: i + 2 for i, w in enumerate(words)}}
     backend = Tokenizer(models.WordLevel(vocab, unk_token = "<unk>"))
     backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
     backend.post_processor = processors.TemplateProcessing(single = "<s> $A", special_tokens = [("<s>", vocab["<s>"])])
-    tokenizer = PreTrainedTokenizerFast(tokenizer_object = backend, pad_token = "<pad>", unk_token = "<unk>",
-                                        bos_token = "<s>", eos_token = "</s>", additional_special_tokens = ["<|im_end|>"])
+    return PreTrainedTokenizerFast(tokenizer_object = backend, pad_token = "<pad>", unk_token = "<unk>",
+                                   bos_token = "<s>", eos_token = "</s>", additional_special_tokens = ["<|im_end|>"])
+
+
+def _cpu_sft_rows(tmp_path, dataset, **config):
+    from trl import SFTConfig
+    from trl.trainer import sft_trainer
+    from unsloth_zoo.cpu.trainer import _make_cpu_sft_trainer
+    tokenizer = _cpu_sft_tokenizer()
     base = sft_trainer.SFTTrainer
     base = base.__mro__[1] if getattr(base, "_unsloth_cpu", False) else base
-    args = SFTConfig(output_dir = str(tmp_path), max_length = 16, report_to = [], use_cpu = True,
-                     per_device_train_batch_size = 2, max_steps = 1, **config)
+    args = SFTConfig(output_dir = str(tmp_path), report_to = [], use_cpu = True, per_device_train_batch_size = 2,
+                     max_steps = 1, **{"max_length": 16, **config})
     trainer = _make_cpu_sft_trainer(base)(
         model = _tiny_llama(), processing_class = tokenizer, train_dataset = dataset, args = args,
     )
@@ -2146,6 +2150,53 @@ def test_cpu_sft_prompt_completion_keeps_completion_eos_beside_text_column(tmp_p
     assert ids == ["<s>", "hi", "there", "</s>"], ids
     assert labels == [-100, -100, "there", "</s>"], labels
     assert args.dataset_text_field == config.get("dataset_text_field", "text")
+
+
+def _gpu_route_rows(tmp_path, dataset, **config):
+    from types import SimpleNamespace
+    from trl import SFTConfig
+    from unsloth_zoo.dataset_utils import sft_prepare_dataset
+    tokenizer = _cpu_sft_tokenizer()
+    args = SFTConfig(output_dir = str(tmp_path), report_to = [], use_cpu = True, **{"max_length": 16, **config})
+    row = next(iter(sft_prepare_dataset(SimpleNamespace(model = None, data_collator = None), dataset, tokenizer,
+                                        args, False, None, "train")))
+    labels = row.get("labels", row["input_ids"])
+    if "completion_mask" in row:
+        labels = [i if m else -100 for i, m in zip(row["input_ids"], row["completion_mask"])]
+    return (tokenizer.convert_ids_to_tokens(row["input_ids"]),
+            [i if i == -100 else tokenizer.convert_ids_to_tokens(i) for i in labels])
+
+
+@pytest.mark.parametrize("case", ["mapped", "field_prompt", "stream"])
+def test_cpu_sft_text_rows_may_keep_a_prompt_column(tmp_path, case):
+    from datasets import Dataset, IterableDataset
+    config = {}
+    if case == "mapped":
+        make = lambda: Dataset.from_list([{"prompt": "hi", "answer": "there"}] * 4).map(
+            lambda row: {"text": row["prompt"] + " " + row["answer"]})
+    elif case == "field_prompt":
+        make, config = lambda: Dataset.from_list([{"prompt": "hi there"}] * 4), {"dataset_text_field": "prompt"}
+    else:
+        make = lambda: IterableDataset.from_generator(lambda: iter([{"prompt": "hi", "text": "hi there"}] * 4))
+    ids, labels, _ = _cpu_sft_rows(tmp_path, make(), **config)
+    assert ids == labels == ["<s>", "hi", "there", "</s>"], (ids, labels)
+    assert (ids, labels) == _gpu_route_rows(tmp_path, make(), **config)
+
+
+@pytest.mark.parametrize("case, max_length", [("short", 16), ("at_limit", 5), ("stream", 16), ("plain", 16)])
+def test_cpu_sft_rendered_prompt_keeps_one_bos(tmp_path, case, max_length):
+    from datasets import Dataset, IterableDataset
+    prompt = "hi" if case == "plain" else "<s> hi"
+    if case == "at_limit":
+        prompt += " hi"
+    rows = [{"prompt": prompt, "completion": " there"}] * 4
+    make = (lambda: IterableDataset.from_generator(lambda: iter(rows))) if case == "stream" \
+        else (lambda: Dataset.from_list(rows))
+    ids, labels, _ = _cpu_sft_rows(tmp_path, make(), max_length = max_length)
+    n_prompt = 3 if case == "at_limit" else 2
+    assert ids == ["<s>"] + ["hi"] * (n_prompt - 1) + ["there", "</s>"], ids
+    assert labels == [-100] * n_prompt + ["there", "</s>"], labels
+    assert (ids, labels) == _gpu_route_rows(tmp_path, make(), max_length = max_length)
 
 
 @pytest.mark.parametrize("extra", [
