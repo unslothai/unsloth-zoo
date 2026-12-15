@@ -2101,9 +2101,7 @@ def _tokenize_text_row(example, tokenizer, field, eos, ends, auto_eos):
 
 
 def _drop_prompt_without_completion(dataset, processing_class, args, formatting_func):
-    """A rollout mapped to full `messages` or a `text` field may keep its original `prompt`. The GPU route's
-    sft_prepare_dataset trains such rows from messages / text; TRL would read prompt as half of a pair (KeyError
-    'completion'), so the unpaired prompt column is dropped, on a mapped view, before TRL sees it."""
+    """Drop an unpaired `prompt` beside messages/text: TRL would read it as half a pair (KeyError 'completion')."""
     from transformers import PreTrainedTokenizerBase
     field = getattr(args, "dataset_text_field", None) or "text"
     if (

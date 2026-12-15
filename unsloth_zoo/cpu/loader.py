@@ -3154,9 +3154,7 @@ def _save_merged(model, save_directory, save_method, **kwargs):
     before = _weight_file_stats(save_directory)
     merged.save_pretrained(save_directory, **{k: v for k, v in kwargs.items() if k in ("safe_serialization", "max_shard_size")})
     del merged
-    # save_pretrained prunes old numbered shards only, so a changed layout keeps an earlier export's
-    # model.safetensors (loaded before a new index) or index (naming deleted shards). Drop them as the streamed
-    # path and the GPU merged export do.
+    # save_pretrained only prunes numbered shards: drop the stale model.safetensors / index a changed layout leaves.
     written = [name for name, stat in _weight_file_stats(save_directory).items() if before.get(name) != stat]
     if written and kwargs.get("safe_serialization", True):
         _remove_stale_weights(save_directory, written)

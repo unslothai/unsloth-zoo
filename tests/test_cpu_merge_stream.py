@@ -368,8 +368,6 @@ def test_streamed_merge_falls_back_for_packed_gguf_blocks(packed):
 
 @pytest.mark.parametrize("first, second", [(None, "1MB"), ("1MB", None)])
 def test_copying_merge_drops_the_previous_layout(tmp_path, first, second):
-    """modules_to_save takes the copying path; a changed shard layout must not leave the earlier export's
-    model.safetensors (loaded before the new index) or index (naming removed shards)."""
     from peft import LoraConfig, get_peft_model
     from unsloth_zoo.cpu import loader
     model = get_peft_model(_tiny_model(), LoraConfig(r = 4, target_modules = ["q_proj"], modules_to_save = ["lm_head"]))

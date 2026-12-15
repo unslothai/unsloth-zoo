@@ -2226,7 +2226,6 @@ def test_cpu_sft_text_rows_may_keep_a_prompt_column(tmp_path, case):
 
 @pytest.mark.parametrize("case", ["messages", "string_prompt", "text", "stream"])
 def test_cpu_sft_rollouts_may_keep_their_chat_prompt(tmp_path, monkeypatch, case):
-    """prompts.map(generate) keeps `prompt` beside the full `messages` / rendered `text`: no pair, as on GPU."""
     import sys
     from datasets import Dataset, IterableDataset
     plain = _cpu_sft_tokenizer
