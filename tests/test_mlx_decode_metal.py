@@ -1272,7 +1272,7 @@ def test_qsa_prefill_route_steps_aside(reason, monkeypatch):
 
 
 @pytest.mark.skipif(qwen4 is None, reason = "mlx-vlm without qwen4_exp")
-@pytest.mark.parametrize("dtype, stride, rows", [(mx.bfloat16, 1, 1), (mx.bfloat16, 2, 3), (mx.float16, -2, 4)])
+@pytest.mark.parametrize("dtype, stride, rows", [(mx.bfloat16, 1, 1), (mx.bfloat16, 2, 3), (mx.float16, -2, 4), (mx.bfloat16, -1, 8)])
 def test_qsa_decode_reads_strided_cache_rows_and_features_bitwise(dtype, stride, rows, monkeypatch):
     from mlx_vlm.models.qwen4_exp import qsa_kernel
     queries = mx.random.normal((2, 4, rows, 64)).astype(dtype)
@@ -1289,6 +1289,19 @@ def test_qsa_decode_reads_strided_cache_rows_and_features_bitwise(dtype, stride,
         _equal(qsa_kernel.qsa_sparse_attention(*short, **kwargs), native(*short, **kwargs))
     assert qsa_kernel.qsa_sparse_attention is native and len(calls) == 2
     assert list(decode._QWEN4_PREFILL_VERDICTS.values()) == [True]
+
+
+@pytest.mark.skipif(qwen4 is None, reason = "mlx-vlm without qwen4_exp")
+def test_qsa_decode_stride_route_leaves_blocks_past_eight_rows_native(monkeypatch):
+    from mlx_vlm.models.qwen4_exp import qsa_kernel
+    queries, keys, values = (mx.random.normal((1, 4, n, 64)).astype(mx.bfloat16) for n in (9, 103, 103))
+    blocks, ends = mx.array([[[0, 2, 5]]], mx.int32) + mx.arange(9)[None, :, None], mx.array([[39]], mx.int32) + mx.arange(9)[None]
+    calls = []
+    monkeypatch.setattr(decode, "_qsa_decode_kernel", lambda source: lambda **kw: calls.append(kw))
+    with decode.fused_qsa_attention(_qsa_layer()):
+        qsa_kernel.qsa_sparse_attention(queries, keys[:, :2], values[:, :2], blocks, ends, scale = 0.125, block_size = 4,
+                                        allow_sparse_decode = True)
+    assert calls == []
 
 
 @pytest.mark.skipif(qwen4 is None, reason = "mlx-vlm without qwen4_exp")

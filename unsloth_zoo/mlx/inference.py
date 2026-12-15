@@ -13623,7 +13623,9 @@ def _build_exact_verify_class(base, name, *cache_key):
             output = output.transpose(0, 2, 1, 3).reshape(*x.shape[:2], -1)
             return self._linear(attention.o_proj, output * mx.sigmoid(gate))
 
-        key = ("qsa_block", x.shape[:2], x.dtype)
+        projections = (indexer.index_qk_proj, attention.q_proj, attention.k_proj, attention.v_proj, attention.o_proj)
+        lanes = _lanes_project(projections, length)
+        key = ("qsa_block", x.shape[:2], x.dtype, lanes)
         verdict = _VERIFY_VERDICTS.get(key)
         if verdict:
             return block(cache)
@@ -13635,7 +13637,10 @@ def _build_exact_verify_class(base, name, *cache_key):
         for name, value in list(vars(cache).items()):
             if isinstance(value, (list, dict)):
                 setattr(twin, name, copy.copy(value))
-        candidate, reference = block(twin), native(cache)
+        # The twin projects as the pairs do; Fast Verify's lanes then serve the block as every block this wide.
+        with native_lane_projections() if lanes and not _lanes_project(projections, 2) else nullcontext():
+            candidate = block(twin)
+        reference = native(cache)
         _staged_ready()
         try:
             verdict = _settled(candidate.dtype == reference.dtype and candidate.shape == reference.shape
@@ -14395,6 +14400,10 @@ def _lane_exact_width(rows):
 
 def _lane_low(module, rows):
     return _lane_exact_width(rows) and bool(module.__dict__.get("_unsloth_lane_verify_scopes"))
+
+
+def _lanes_project(modules, rows):
+    return any(module.__dict__.get("_unsloth_lane_qmm") and not _lane_low(module, rows) for module in modules)
 
 
 def _lane_chunked(x):
@@ -16693,7 +16702,7 @@ def _qsa_decode_route(native, bindings, kernel):
         kwargs = dict(scale = scale, block_size = block_size, allow_sparse_decode = allow_sparse_decode, _plan = _plan)
         reference = lambda: native(*args, **kwargs)
         if (mlx_training_patches_active() or not _bindings_intact(bindings) or not isinstance(queries, mx.array)
-                or queries.ndim != 4 or not 1 <= queries.shape[2] <= 4):
+                or queries.ndim != 4 or not 1 <= queries.shape[2] <= 8):
             return reference()
         key = ("indexed decode strides", queries.dtype, queries.shape, keys.shape[:2], keys.shape[3], block_size, block_indices.shape)
         return _qwen4_verified(key, lambda: fused(*args, **kwargs), reference, "indexed decode strides")
