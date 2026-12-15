@@ -984,7 +984,7 @@ def test_an_invariant_verify_block_tells_the_head_which_rows_draw_greedily(monke
         processors = list(processors), sample = SimpleNamespace(temperature = temperature), scores = scores, speculates = speculates)
     rows = (row(), row(processors = [object()]), row(temperature = 0.7), row(scores = []), row(speculates = False))
     assert [_Row.greedy.fget(r) for r in rows] == [True, False, False, False, False]
-    seen, transaction = [], SimpleNamespace(commit = lambda *args: None)
+    seen, transaction = [], SimpleNamespace(caches = (), commit = lambda *args: None)
     monkeypatch.setattr(inference, "_verify_with_lazy_replay",
                         lambda lm, inputs, cache, sampler, greedy_rows = (): seen.append(list(greedy_rows)) or ("hidden", None, transaction, "logits"))
     engine = _bare_engine(SpeculativeEngine, _invariant = True, _exact = False, _mrope = False, _cache = [], _hidden = lambda out: None,

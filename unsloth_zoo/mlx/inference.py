@@ -12559,7 +12559,6 @@ class _SubmittedTreePLE(NamedTuple):
 class _TreePLE:
     def __init__(self, module, tree):
         self._module, self._tree, self._paths = module, tree, None
-        self.ple_embedding = functools.partial(self._ngram, module.ple_embedding)
         for name in ("norm_key", "norm_query", "norm_conv"):
             if _qwen4_group_norm_fits(norm := getattr(module, name, None)):
                 setattr(self, name, functools.partial(_qwen4_group_norm, norm))
@@ -12573,6 +12572,9 @@ class _TreePLE:
         if self._paths is None:
             self._paths = _path_window(self._tree, widest)
         return self._paths if width == widest else self._paths[:, widest - width :] - (widest - width)
+
+    def ple_embedding(self, input_ids, cache):
+        return self._ngram(self._module.ple_embedding, input_ids, cache)
 
     def _ngram(self, ngram, input_ids, cache):
         ids, context = input_ids.astype(mx.int64), cache[3]

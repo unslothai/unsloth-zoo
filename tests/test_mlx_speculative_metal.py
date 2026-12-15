@@ -3593,6 +3593,7 @@ def test_a_qwen4_trees_offloaded_ple_ids_hash_in_one_launch_bit_for_bit(tmp_path
             submitted, stage = [], offload._staged_ids
             monkeypatch.setattr(offload, "_staged_ids", lambda x: submitted.append(x) or stage(x))
             narrowed, count = tree(), len(hashed)
+            assert "ple_embedding" not in vars(narrowed)
             actual = narrowed._ngram(ngram, inputs[:, :5], run[1])
             offload.STAGED_FILLS.fills.pop()()
             assert not submitted and len(hashed) == count and _bits(actual, expected)
@@ -3909,6 +3910,7 @@ def test_a_qwen4_dflash_drafter_reads_its_layer_taps_off_the_decode_and_verify_f
         engine._rows[0].draft = object()  # a drafting row, so verify returns the drafter's features
         with patch.object(forward, "_hyper_connection", Mock(wraps = forward._hyper_connection)) as hc:
             verified, hidden, transaction = engine._verify(mx.array([block]))
+        assert "commit" not in vars(transaction)
         reads = [id(call.args[0]) for call in hc.call_args_list]
         layers = lm.model.layers
         assert reads.count(id(lm.model.hyper_connection_mixer)) == (len(taps) if read == "mixer" else 1)

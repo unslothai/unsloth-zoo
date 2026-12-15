@@ -1701,10 +1701,13 @@ def _rows_trimmed(transaction):
     qsa = getattr(sys.modules.get("mlx_vlm.models.qwen4_exp.language"), "BatchQSAKVCache", None)
     if qsa is None or hasattr(qsa, "keys"):
         return transaction
+    batched = [cache for cache in transaction.caches if isinstance(cache, qsa)]
+    if not batched:
+        return transaction
     commit = transaction.commit
 
     def commit_rows(lengths):
-        shown = [cache for cache in transaction.caches if isinstance(cache, qsa) and "keys" not in vars(cache)]
+        shown = [cache for cache in batched if "keys" not in vars(cache)]
         for cache in shown:
             cache.keys = cache.kv_cache.keys
         try:
