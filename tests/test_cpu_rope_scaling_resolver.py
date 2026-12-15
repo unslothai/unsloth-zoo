@@ -126,14 +126,15 @@ class Tok:
 transformers.AutoTokenizer.from_pretrained = lambda *a, **k: Tok()
 scaled = {"rope_type": "linear", "type": "linear", "factor": 4.0, "rope_theta": 50000.0}
 model, _ = FastCPUModel.from_pretrained(sys.argv[1], dtype = torch.float32, load_in_4bit = False, max_seq_length = 512,
-                                        rope_scaling_resolver = lambda c, r, m: {"rope_scaling": scaled,
+                                        use_cache = False, rope_scaling_resolver = lambda c, r, m: {"rope_scaling": scaled,
                                                                                  "max_position_embeddings": m})
-print("ROPE", model.model.rotary_emb.rope_type, model.config.max_position_embeddings)
+print("ROPE", model.model.rotary_emb.rope_type, model.config.max_position_embeddings, model.config.use_cache)
 """
 
 
 def test_overrides_for_keys_the_config_class_lacks_go_on_the_config(tmp_path):
-    # transformers 4's MistralConfig declares no rope_scaling, so as a kwarg it reached MistralForCausalLM.__init__.
+    # transformers 4's MistralConfig declares no rope_scaling, so as a kwarg it reached MistralForCausalLM.__init__;
+    # once a config is passed, the caller's config fields (use_cache) must go onto it too.
     # A fresh process: importing unsloth's GPU backend (as conftest does) adds rope_scaling to every config class.
     import os
     import subprocess
@@ -143,4 +144,4 @@ def test_overrides_for_keys_the_config_class_lacks_go_on_the_config(tmp_path):
     result = subprocess.run([sys.executable, "-W", "ignore", "-c", _UNDECLARED_KEY_LOAD, str(tmp_path)], env = env,
                             capture_output = True, text = True, timeout = 600)
     assert result.returncode == 0, result.stderr[-3000:]
-    assert "ROPE linear 512" in result.stdout
+    assert "ROPE linear 512 False" in result.stdout

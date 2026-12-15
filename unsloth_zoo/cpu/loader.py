@@ -2301,7 +2301,15 @@ def _apply_rope_overrides(resolver, model_name, max_seq_length, kwargs, token, r
             kwargs.update(overrides)
             return
         import copy
+        caller_config = isinstance(kwargs.get("config"), PretrainedConfig)
         config = copy.deepcopy(config)
+        if not caller_config:
+            # With config= set, transformers hands the rest of kwargs to the model constructor: the caller's config
+            # fields (use_cache = False) go onto this config, as transformers would have put them.
+            loading = {"dtype", "torch_dtype", "quantization_config", "attn_implementation", "_attn_implementation"}
+            fields = config.to_dict()
+            for key in [k for k in kwargs if k in fields and k not in loading]:
+                setattr(config, key, kwargs.pop(key))
         for key, value in overrides.items():
             setattr(config, key, value)
     kwargs.pop("rope_scaling", None)
