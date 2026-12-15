@@ -4083,6 +4083,18 @@ def test_generation_mode_discovers_fusion_modules_once_per_entry(monkeypatch):
         root.layers[1] = ResidualNormBlock(128)
 
 
+@metal_only
+def test_qmv_rows_prefetch_with_word_offset(monkeypatch):
+    from unsloth_zoo.mlx import matmul
+    monkeypatch.setattr(matmul.nax, "_nax_gpu", lambda: True)
+    monkeypatch.setattr(matmul, "_qmv_rows_launch", matmul._qmv_rows_launch.__wrapped__)
+    x = mx.random.normal((4, 768), key = mx.random.key(4)).astype(mx.bfloat16)
+    w, s, b = _quantized(4096, 768, 64, x.dtype, 8)
+    enabled = lambda n, inline: dict(matmul._qmv_rows_launch((4,), n, x.dtype, 64, 8, False, inline)["template"])["PREFETCH"]
+    assert enabled(4096, True) and enabled(8192, True) and not enabled(4096, False) and not enabled(248320, True)
+    assert matmul.qmv_rows_matches(x, mx.pad(w.flatten(), (1, 0))[1:].reshape(w.shape), s, b, 64, 8, kinds = ("inline",))
+
+
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 @pytest.mark.parametrize("group_size", [32, 64, 128])
 @pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
