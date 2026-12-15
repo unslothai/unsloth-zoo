@@ -310,11 +310,15 @@ def test_implicit_reference_after_vocab_resize(tmp_path, kind):
     _step_zero_checks(kind, trainer)
 
 
-def test_precomputed_reference_cache_keys_on_rope(tmp_path):
+@pytest.mark.parametrize("subclass", [False, True], ids = ["stock", "subclass"])
+def test_precomputed_reference_cache_keys_on_rope(tmp_path, subclass):
     """The cached reference scores were keyed on the weights only: the same weights with other RoPE settings
-    (a GGUF's rope_freqs, rope_scaling at load) reused the first run's scores."""
+    (a GGUF's rope_freqs, rope_scaling at load) reused the first run's scores. A subclass defined elsewhere (as
+    trl.experimental.kto's KTOTrainer is) keeps the key."""
     import trl
     from datasets import Dataset
+
+    trainer_cls = type("UserDPOTrainer", (trl.DPOTrainer,), {}) if subclass else trl.DPOTrainer
 
     precompute = getattr(trl.DPOTrainer, "_precompute_ref_logps", None)
     if precompute is None or "_precompute_model_hash" not in precompute.__code__.co_names:
@@ -331,7 +335,7 @@ def test_precomputed_reference_cache_keys_on_rope(tmp_path):
         tokenizers.append(tokenizer)
         tokenizer = tokenizers[0]
         dataset = Dataset.load_from_disk(str(tmp_path / folder))
-        trainer = trl.DPOTrainer(
+        trainer = trainer_cls(
             model = model, ref_model = None, train_dataset = dataset, processing_class = tokenizer,
             args = _config("DPO", tmp_path, precompute_ref_log_probs = True, max_length = None),
         )

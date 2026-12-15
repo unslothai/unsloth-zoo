@@ -1660,8 +1660,10 @@ def _patch_cpu_preference_trainers(trainer_cls):
         _preserve_cpu_rollout_checkpointing(self)
         # Stock TRL's score cache key hashes the reference weights only: LD-DPO's ld_alpha and the RoPE
         # settings (inv_freq is a non-persistent buffer) change the scores too.
+        # Keyed on where the scorer is defined: subclasses (trl.experimental.kto's shim, user trainers) inherit it.
+        scorer = getattr(getattr(type(self), "_precompute_ref_logps", None), "__module__", "") or ""
         if (
-            type(self).__module__ in ("trl.trainer.dpo_trainer", "trl.trainer.kto_trainer")
+            scorer.startswith("trl.") and scorer.endswith(("dpo_trainer", "kto_trainer"))
             and getattr(self.args, "precompute_ref_log_probs", False)
         ):
             precompute = getattr(self, "_precompute_ref_logps", None)
