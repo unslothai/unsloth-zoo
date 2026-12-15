@@ -2748,6 +2748,35 @@ def _engine_rounds(upstream: Callable) -> Callable:
     return run_speculative_rounds
 
 
+def _sliding_prompt_chunks(chunks, final, window, positions):
+    if not final or final[0].ndim != 3:
+        return chunks
+    remaining = window - final[0].shape[1]
+    if remaining <= 0:
+        return chunks
+    lengths = []
+    for group in (*chunks, final):
+        if len(group) != len(final) or group[0].ndim != 3:
+            return chunks
+        rows = group[0].shape[1]
+        if any(
+            x.ndim != 3 or x.shape[:2] != (1, rows)
+            or x.dtype != last.dtype or x.shape[2] != last.shape[2]
+            for x, last in zip(group, final)
+        ):
+            return chunks
+        lengths.append(rows)
+    # Expanded prompts can't recover skipped rotary positions from the token count.
+    total = sum(lengths)
+    if not window < total <= positions:
+        return chunks
+    i = len(chunks) - 1
+    while remaining > lengths[i]:
+        remaining -= lengths[i]
+        i -= 1
+    return [[x[:, -remaining:] for x in chunks[i]], *chunks[i + 1:]]
+
+
 def _prompt_tail_prefill(upstream: type) -> type:
     # Chunked prefill keeps hidden states only for dflash/eagle3; MTP keeps a prompt tail.
     class SpeculativePrefill(upstream):
@@ -2759,6 +2788,11 @@ def _prompt_tail_prefill(upstream: type) -> type:
             if self.tail:
                 self.kwargs = {"return_hidden": True}
             context = getattr(drafter, "drafter", None) if isinstance(drafter, SpeculativeDraft) else None
+            self.sliding = None
+            if (isinstance(context, ContextDrafter) and context.context_rows and isinstance(drafter._request, EngineRow)
+                    and context.context_rows >= context.max_lag):
+                # Keeping a whole window preserves both the cache offset and the initial prefetch trigger.
+                self.sliding = context.context_rows, len(drafter._request.prompt)
             if isinstance(context, ContextDrafter) and context.target_language() is not None:
                 from .inference import request_layer_taps
 
@@ -2782,6 +2816,8 @@ def _prompt_tail_prefill(upstream: type) -> type:
 
             self._recorded(output)
             release_layer_taps(self)
+            if self.sliding and self.chunks:
+                self.chunks = _sliding_prompt_chunks(self.chunks, output.hidden_states, *self.sliding)
             if not self.tail or not self.chunks:
                 return super().finish(output)
             output.hidden_states = [*output.hidden_states[:-1], mx.concatenate([*self.chunks, output.hidden_states[-1]], axis = 1)]

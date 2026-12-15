@@ -5175,6 +5175,21 @@ def test_a_context_block_projects_only_the_rows_its_sliding_layers_keep(qwen, mo
         assert a.offset == b.offset == 40 and all(mx.allclose(x, y, rtol = 2e-2, atol = 2e-2).item() for x, y in zip(a.state, b.state))
 
 
+def test_sliding_draft_prompt_capture():
+    from mlx_vlm.speculative.utils import SpeculativePrefill
+    from unsloth_zoo.mlx import speculative as S
+    context = S.ContextDrafter.__new__(S.ContextDrafter)
+    context.model, context.target_language = SimpleNamespace(config = SimpleNamespace(target_layer_ids = [0, 1])), lambda: None
+    draft, x = S.SpeculativeDraft(None, context), mx.arange(40).reshape(1, 20, 2)
+    for context.context_rows, context.max_lag, length, kept in ((8, 8, 20, 8), (8, 9, 20, 20), (8, 8, 19, 20), (None, 8, 20, 20), (8, 4, 32, 8)):
+        draft._request = S.EngineRow([], 0, range(length))
+        prefill = S._prompt_tail_prefill(SpeculativePrefill)("dflash", draft)
+        for part in (x[:, :7], x[:, 7:14], x[:, 14:19]):
+            prefill.append(SimpleNamespace(hidden_states = [part, -part]))
+        out = prefill.finish(SimpleNamespace(hidden_states = [x[:, -1:], -x[:, -1:]]))
+        assert mx.array_equal(mx.stack(out.hidden_states), mx.stack([x, -x])[:, :, -kept:]).item()
+
+
 def test_a_context_started_from_its_windows_last_rows_drafts_as_from_the_whole_prompt(qwen):
     """A prompt-cache hit hands over only the window's rows; they must sit at the positions the whole prompt gives them."""
     from unsloth_zoo.mlx import speculative
