@@ -1286,6 +1286,16 @@ def get_mask_functions():
 pass
 
 
+def _dispatches_attention_at_runtime(forward_source):
+    """True when an attention module's source reaches attention only through ``ALL_ATTENTION_FUNCTIONS``
+    (no direct ``scaled_dot_product_attention`` call), so the kernel follows the module's own config
+    ``_attn_implementation`` at runtime whatever the rest of the modeling file declares."""
+    return (
+        "ALL_ATTENTION_FUNCTIONS" in forward_source
+        and "scaled_dot_product_attention" not in forward_source
+    )
+
+
 def _all_attention_functions_has_sdpa():
     """Return True if ``transformers.modeling_utils.ALL_ATTENTION_FUNCTIONS``
     (or its post-4.50 attention-interface equivalent) registers an "sdpa"
@@ -7161,9 +7171,12 @@ def unsloth_compile_transformers(
     # Also check if it's an attention module
     gradient_checkpointed_modules = []
     scaled_dot_product_attention_modules = []
+    # Attention modules found SDPA-capable by the file-level marker; only these vote on supports_sdpa below.
+    sdpa_capable_attention_modules = []
     full_attention_modules = []
     router_logit_cast_modules = []
     rnn_modules = []
+    file_refuses_sdpa = "_supports_sdpa = False" in full_source
 
     for module in torch_modules:
         source = eval(f"modeling_file.{module}")
@@ -7179,8 +7192,17 @@ def unsloth_compile_transformers(
         elif (
             "scaled_dot_product_attention" in source
             or "ALL_ATTENTION_FUNCTIONS" in source
-        ) and ("_supports_sdpa = False" not in full_source):
+        ) and not file_refuses_sdpa:
             # Must add _supports_sdpa check since now all modules use ALL_ATTENTION_FUNCTIONS
+            scaled_dot_product_attention_modules.append(module)
+            sdpa_capable_attention_modules.append(module)
+        elif _dispatches_attention_at_runtime(source) and not any(
+            module.endswith(x) for x in DISABLE_COMPILE_MODULES
+        ):
+            # One `_supports_sdpa = False` anywhere in the file (Gemma 4's audio tower from transformers 5.20,
+            # Gemma 2 from 5.22 since SDPA drops its softcap) used to drop every attention module in it to stock
+            # code. A module that only calls ALL_ATTENTION_FUNCTIONS runs whatever its (sub-)config selected, so
+            # it keeps the fast path; it does not vote for SDPA support.
             scaled_dot_product_attention_modules.append(module)
         elif (
             "nn.functional.softmax" in source
@@ -7237,7 +7259,7 @@ def unsloth_compile_transformers(
         ):
             if supports_sdpa[0] != False:
                 supports_sdpa[0] = True
-        elif len(scaled_dot_product_attention_modules) != 0:
+        elif len(sdpa_capable_attention_modules) != 0:
             if supports_sdpa[0] != False:
                 supports_sdpa[0] = True
         elif _all_attention_functions_has_sdpa():
