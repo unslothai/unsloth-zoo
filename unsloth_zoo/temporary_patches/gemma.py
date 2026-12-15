@@ -202,21 +202,18 @@ def _gemma3_prepare_compile(prepare):
 
 
 def _gemma3_norm_offloaded(norm, x):
-    """An offload hook owns norm.weight: diffusers leaf group offloading and accelerate cpu_offload / device_map
-    wrap the instance forward and move the weight onto x's device only inside norm's own call."""
     weight = getattr(norm, "weight", None)
     if not isinstance(weight, torch.Tensor) or weight.device != x.device: return True
     if norm._forward_pre_hooks: return True
     if "forward" not in vars(norm): return False
-    # Multi-GPU device_map: accelerate's AlignDevicesHook without offload only moves inputs / outputs, the
-    # weight stays resident, so the compiled prepare() remains valid.
+    # AlignDevicesHook without offload only moves inputs/outputs; weights stay resident, so compiled prepare() is valid.
     hook = getattr(norm, "_hf_hook", None)
     hooks = getattr(hook, "hooks", None) or (hook,)
     return not all(type(h).__name__ == "AlignDevicesHook" and getattr(h, "offload", True) is False for h in hooks)
 
 
 def _gemma3_use_norm_modules(attn, query_states, key_states):
-    # Under an outer compile keep the traced path as before; the checks above would only add guards.
+    # Under an outer compile keep the traced path: these checks would only add guards.
     if torch.compiler.is_compiling(): return False
     return _gemma3_norm_offloaded(attn.q_norm, query_states) or _gemma3_norm_offloaded(attn.k_norm, key_states)
 
