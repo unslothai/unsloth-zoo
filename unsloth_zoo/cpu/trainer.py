@@ -2025,7 +2025,6 @@ def _tokenize_text_rows(dataset, processing_class, args, formatting_func):
     # TRL tokenizes prompt / completion and conversational columns ahead of `text` (completion / assistant masks).
     if (
         formatting_func is not None
-        # Only a pair goes to TRL (prompt + completion/messages, or non-str prompt); text rows may keep a prompt column.
         or ("prompt" in first and ("completion" in first or "messages" in first or not isinstance(first["prompt"], str)))
         or is_conversational(first)
         or (getattr(args, "dataset_kwargs", None) or {}).get("skip_prepare_dataset")
