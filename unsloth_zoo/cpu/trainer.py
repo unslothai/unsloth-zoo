@@ -2011,12 +2011,17 @@ def _tokenize_text_row(example, tokenizer, field, eos, ends, auto_eos):
 def _tokenize_text_rows(dataset, processing_class, args, formatting_func):
     """Text rows tokenized as the GPU route's sft_prepare_dataset: no second BOS on text starting with one, no EOS
     after a trailing special token (ChatML ends `<|im_end|>\n`). TRL still builds labels, truncates and packs."""
-    from datasets import Dataset
+    from datasets import Dataset, IterableDataset
     from transformers import PreTrainedTokenizerBase
     from trl.data_utils import is_conversational
     field = getattr(args, "dataset_text_field", None) or "text"
     columns = getattr(dataset, "column_names", None)
-    first = next(iter(dataset), {}) if isinstance(columns, list) else {}
+    # IterableDataset.map often clears the schema. Infer the keys from the same row we inspect, as TRL does.
+    if columns is None and isinstance(dataset, IterableDataset):
+        first = next(iter(dataset), {})
+        columns = list(first)
+    else:
+        first = next(iter(dataset), {}) if isinstance(columns, list) else {}
     # TRL tokenizes prompt / completion and conversational columns ahead of `text` (completion / assistant masks).
     if (
         formatting_func is not None
