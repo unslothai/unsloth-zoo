@@ -31,7 +31,7 @@ hooks = pytest.importorskip("accelerate.hooks")
 def _layer():
     code = getattr(modeling_layers.GradientCheckpointingLayer.__init_subclass__, "__code__", None)
     if code is None or "forward_with_checkpointing" not in str(code.co_consts):
-        pytest.skip("transformers < 5.23 checkpoints in __call__")
+        pytest.skip(reason = "transformers < 5.23 checkpoints in __call__, so no forward wrapper to find")
 
     class Layer(modeling_layers.GradientCheckpointingLayer):
         def __init__(self):
@@ -53,13 +53,13 @@ def test_plain_layer_checkpoints_in_forward():
 
 
 def test_accelerate_dispatched_layer_checkpoints_in_forward():
-    layer = _layer()
+    plain, layer = _layer(), _layer()
     hooks.add_hook_to_module(layer, hooks.ModelHook())
     assert "forward" in layer.__dict__
     assert bs._checkpoints_in_forward(layer)
     with torch.no_grad():
-        # Grad off: transformers >= 5.24 runs the layer as is, so the module hooks swap.
-        assert not bs._checkpoints_in_forward(layer)
+        # Grad off: 5.24+ runs the layer as is (module hooks swap), 5.23 still checkpoints; hooked matches plain.
+        assert bs._checkpoints_in_forward(layer) == bs._checkpoints_in_forward(plain)
 
 
 def test_unrelated_forward_is_not_a_checkpoint():
