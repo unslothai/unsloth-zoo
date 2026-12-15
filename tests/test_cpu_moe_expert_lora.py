@@ -174,6 +174,22 @@ def test_finetune_last_n_layers_scopes_attention_and_expert_stacks():
                                                           "model.layers.1.self_attn.v_proj"}
 
 
+@pytest.mark.parametrize("arch", ["mixtral", "qwen3_moe"])
+@pytest.mark.parametrize("targets, layers, stacks", [
+    ("all-linear", [1], ["model.layers.1.mlp.experts.down_proj", "model.layers.1.mlp.experts.gate_up_proj"]),
+    (r".*\.(q_proj|v_proj|down_proj)", 0, ["model.layers.0.mlp.experts.down_proj"]),
+    (r".*\.mlp\.experts\.down_proj", [1], ["model.layers.1.mlp.experts.down_proj"]),
+    (r".*\.mlp\.experts\.(gate_proj|up_proj)", [0], ["model.layers.0.mlp.experts.gate_up_proj"]),
+    (r".*\.self_attn\.(q_proj|v_proj)", [1], []),
+])
+def test_layer_filtered_string_targets_reach_the_expert_stacks(arch, targets, layers, stacks):
+    # FastModel resolves the stacks a string selects before its layer filter; the CPU route used to drop them.
+    model = _peft(_model(arch), target_modules = targets, layers_to_transform = layers, layers_pattern = "layers")
+    assert sorted(_expert_wrappers(model)) == stacks
+    assert all(model.get_parameter(n.replace(".lora_A.", ".lora_B.")).requires_grad
+               for n, _ in model.named_parameters() if ".lora_A." in n)
+
+
 def test_attention_only_and_mlp_off_leave_experts_alone():
     assert not _expert_wrappers(_peft(_model("mixtral"), target_modules = ["q_proj", "v_proj"]))
     assert not _expert_wrappers(_peft(_model("mixtral"), finetune_mlp_modules = False))

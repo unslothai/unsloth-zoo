@@ -1795,7 +1795,9 @@ class FastCPUModel:
         if isinstance(layers_to_transform, int) and not isinstance(layers_to_transform, bool):
             layers_to_transform = [layers_to_transform]  # PEFT can read a scalar 0 as an absent filter.
         if isinstance(target_modules, str) and layers_to_transform is not None:
-            target_modules = _cpu_layer_targets(model, target_modules, layers_to_transform, layers_pattern)
+            # A string that selects only expert stacks (resolved into target_parameters above) names no module.
+            target_modules = _cpu_layer_targets(model, target_modules, layers_to_transform, layers_pattern,
+                                                allow_empty = bool(kwargs.get("target_parameters")))
             layers_to_transform = layers_pattern = None
         config = LoraConfig(
             r = r,
@@ -1999,7 +2001,7 @@ def _total_transformer_layers(model):
     return None
 
 
-def _cpu_layer_targets(model, targets, layers, pattern):
+def _cpu_layer_targets(model, targets, layers, pattern, allow_empty = False):
     if targets.lower() == "all-linear":
         from peft import LoraConfig
         from peft.tuners.tuners_utils import _maybe_include_all_linear_layers
@@ -2025,7 +2027,7 @@ def _cpu_layer_targets(model, targets, layers, pattern):
                     if int(match.group("idx")) in layers:
                         selected.append(name)
                     break
-    if not selected:
+    if not selected and not allow_empty:
         raise ValueError("Unsloth: no LoRA targets match the requested layers_to_transform.")
     return selected
 
@@ -2075,7 +2077,11 @@ def _moe_expert_target_parameters(model, requested, layers = None, pattern = Non
             ):
                 stacked.setdefault(param_name, []).append((module_name, param_name))
     if regex:
-        return None  # PEFT may still reach them (its own MoE conversion); _warn_frozen_expert_stacks checks after
+        if layers is None:
+            return None  # PEFT may still reach them (its own MoE conversion); _warn_frozen_expert_stacks checks after
+        # A layer filter turns the string into module names before PEFT sees it, so its conversion never runs:
+        # resolve the stacks the string selects here, as FastModel does ("all-linear" selects every stack).
+        leaves = sorted(_MOE_MLP_LEAVES.intersection(stacked))
     if "gate_up_proj" in leaves and "gate_up_proj" not in stacked:
         leaves.remove("gate_up_proj")
         leaves[:0] = [leaf for leaf in ("gate_proj", "up_proj")
@@ -2088,6 +2094,11 @@ def _moe_expert_target_parameters(model, requested, layers = None, pattern = Non
     kept, skipped = [], False
     for leaf in leaves:
         for module_name, param_name in stacked.get(leaf, ()):
+            if regex and regex.lower() != "all-linear":
+                aliases = [param_name] + (["gate_proj", "up_proj"] if param_name == "gate_up_proj" else [])
+                if not any(re.fullmatch(regex, f"{module_name}.{alias}") for alias in aliases):
+                    skipped = True
+                    continue
             if exclude_modules and (_lora_targets(exclude_modules, module_name) or
                                     _lora_targets(exclude_modules, f"{module_name}.{param_name}")):
                 skipped = True
