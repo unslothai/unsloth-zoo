@@ -3534,6 +3534,50 @@ def test_a_qwen4_draft_trees_ple_norms_take_one_kernel_each_bit_for_bit(monkeypa
     assert [v for k, v in inference._QWEN4_PREFILL_VERDICTS.items() if k[0] == "group norm"] == [True]
 
 
+@pytest.mark.parametrize("platform", ["darwin", "linux"])  # without the row cache no prefill read-ahead wraps the n-gram class
+def test_a_qwen4_trees_offloaded_ple_ids_hash_in_one_launch_bit_for_bit(tmp_path, monkeypatch, platform):
+    from mlx.utils import tree_flatten
+    from mlx_vlm.models.cache import make_prompt_cache
+    from unsloth_zoo.mlx import inference, offload
+    model, ids = _qwen4_model()
+    lm = model.language_model
+    sites = list(offload.ple_sites(model))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), {f"{path}.{name}": value for path, module in sites
+                                                              for name, value in tree_flatten(module.parameters())})
+    with monkeypatch.context() as patch:
+        patch.setattr(offload.sys, "platform", platform)
+        assert offload.offload_ple(model, str(tmp_path), 1.0)["tables"] == len(sites) == 1
+    cache = make_prompt_cache(lm)
+    lm(mx.array([ids[0][:30]]), cache = cache)
+    hashed, rows = [], inference._ple_hash_rows
+    monkeypatch.setattr(inference, "_PLE_HASH_VERDICTS", {})
+    monkeypatch.setattr(inference, "_ple_hash_rows", lambda module, ids, prefix: hashed.append(ids.shape) or rows(module, ids, prefix))
+    (block, _), tokens = _tree_block(QWEN4_TREES[5]), ids[1][:5]
+    with monkeypatch.context() as patch:
+        patch.setattr(inference, "_ple_hash_shape", lambda ngram: False)
+        with _tree_mode(model, monkeypatch, held = False):
+            _qwen4_trees_settled(model, ids[1], 5)
+            stock, transaction = _qwen4_verified(lm, _clone(cache), tokens, block)
+            transaction.abort()
+    assert not hashed
+    native = __import__("mlx_vlm.models.qwen4_exp.language", fromlist = ["_"]).Qwen4ExpNGramEmbedding
+    monkeypatch.delitem(inference.sys.modules, inference._PLE_LANGUAGE, raising = False)
+    served, tree_hashed = [], inference._tree_ple_hashed
+    monkeypatch.setattr(inference, "_tree_ple_hashed", lambda *a: served.append(tree_hashed(*a)) or served[-1])
+    # Outer scopes: on darwin read-ahead has already wrapped the n-gram module when the tree's scopes enter.
+    with inference.disk_ple_read_ahead(model), inference.resident_ple_lookup(model):
+        with _tree_mode(model, monkeypatch, held = False):
+            ngram = next(m for m in lm.modules() if isinstance(m, native))
+            assert (type(ngram) is inference._ple_ahead_class(native)) == (platform == "darwin")
+            for _ in range(2):   # the first use checks the hash against mlx-vlm's, the second serves it
+                logits, transaction = _qwen4_verified(lm, _clone(cache), tokens, block)
+                transaction.abort()
+                assert _bits(logits, stock)
+            assert hashed == [(5, 1)] * 2 and len(served) == 2 and all(rows is not None for rows in served)
+        assert "_unsloth_ple_hash" in vars(ngram)
+    assert not any("_unsloth_ple_hash" in vars(m) or "_unsloth_ple_hash_scopes" in vars(m) for m in lm.modules())
+
+
 @pytest.mark.parametrize("held, prompt", [(True, 30), (False, 30), (False, 2054)])
 def test_a_sized_qwen4_tree_narrowed_inside_its_verify_verifies_as_the_narrower_tree(qwen4, monkeypatch, held, prompt):
     from mlx_vlm.models.cache import make_prompt_cache

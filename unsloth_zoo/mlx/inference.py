@@ -19563,8 +19563,16 @@ def _ple_hash_class(base):
     return type(f"_GpuHash{base.__name__}", (base,), {"__call__": __call__})
 
 
+def _ple_hash_shape(ngram):
+    return ("_shift_right_ignore_eos" not in vars(ngram) and ngram.context_len > 0
+            and ngram.ngram_size == ngram.context_len + 1 and ngram.heads_per_ngram > 0)
+
+
 def _tree_ple_hashed(ngram, paths):
-    result = _checked_ple_hash(type(ngram).__base__, ngram, paths[:, -1:], paths[:, :-1]) if _ple_hash_ready(ngram) else None
+    if not _ple_hash_ready(ngram):
+        return None
+    native = _loaded_module(_PLE_LANGUAGE).Qwen4ExpNGramEmbedding
+    result = _checked_ple_hash(native, ngram, paths[:, -1:], paths[:, :-1])
     if result is None:
         return None
     return ngram.ngram_embedding(result[1].reshape(1, paths.shape[0], -1)).reshape(1, paths.shape[0], -1)
@@ -19574,7 +19582,7 @@ def _tree_ple_hashed(ngram, paths):
 def resident_ple_lookup(model, *, _modules = None):
     """Look Qwen4-Exp's resident sharded n-gram rows up on the GPU, without the stock lookup's host read of the ids.
     The same bytes are dequantized, so rows match the stock lookup bit for bit."""
-    changed = []
+    changed, hashed = [], []
     try:
         with _PLE_LOOKUP_LOCK:
             language = _loaded_module(_PLE_LANGUAGE)
@@ -19582,6 +19590,17 @@ def resident_ple_lookup(model, *, _modules = None):
             bindings, hashes = None, ()
             for _, ngram in _fusion_modules(model, _modules) if base is not None and mx.metal.is_available() else ():
                 table = getattr(ngram, "ngram_embedding", None) if isinstance(ngram, ngram_type) else None
+                if (isinstance(table, offload.DiskEmbedding) and type(ngram) in (ngram_type, _ple_ahead_class(ngram_type))
+                        and _ple_hash_shape(ngram)):
+                    # Offloaded rows are read by id on the host: a tree's ids hash in one launch, not the stock chain.
+                    if "_unsloth_ple_hash_scopes" not in vars(ngram):
+                        if "_unsloth_ple_hash" in vars(ngram) or not (bound := _resolved_bindings(_PLE_HASH_CONTRACT)):
+                            continue
+                        vars(ngram)["_unsloth_ple_hash"] = table, bound
+                        ngram._unsloth_ple_hash_scopes = 0
+                    ngram._unsloth_ple_hash_scopes += 1
+                    hashed.append(ngram)
+                    continue
                 if not isinstance(table, base):
                     continue
                 if table.__dict__.get("_unsloth_ple_lookups"):
@@ -19607,9 +19626,7 @@ def resident_ple_lookup(model, *, _modules = None):
                 table.__class__ = _ple_lookup_class(base)
                 table._unsloth_ple_lookups = 1
                 changed.append(table)
-                if (hashes and type(ngram) is ngram_type and "_shift_right_ignore_eos" not in vars(ngram)
-                        and ngram.context_len > 0 and ngram.ngram_size == ngram.context_len + 1
-                        and ngram.heads_per_ngram > 0):
+                if hashes and type(ngram) is ngram_type and _ple_hash_shape(ngram):
                     cls = _ple_hash_class(ngram_type)
                     vars(table)["_unsloth_ple_hash_owner"] = ngram, cls
                     vars(ngram)["_unsloth_ple_hash"] = table, hashes
@@ -19617,6 +19634,11 @@ def resident_ple_lookup(model, *, _modules = None):
         yield model
     finally:
         with _PLE_LOOKUP_LOCK:
+            for ngram in reversed(hashed):
+                ngram._unsloth_ple_hash_scopes -= 1
+                if not ngram._unsloth_ple_hash_scopes:
+                    del ngram._unsloth_ple_hash_scopes
+                    vars(ngram).pop("_unsloth_ple_hash", None)
             for table in reversed(changed):
                 table._unsloth_ple_lookups -= 1
                 if not table._unsloth_ple_lookups:
