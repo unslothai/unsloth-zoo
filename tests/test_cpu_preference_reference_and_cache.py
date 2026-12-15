@@ -402,4 +402,6 @@ def test_precomputed_implicit_reference_keeps_load_time_rope(tmp_path):
             pytest.skip("this TRL scores the reference lazily, after the RoPE sync")
         return torch.tensor([data["ref_chosen_logps"], data["ref_rejected_logps"]])
 
-    assert torch.equal(scores("implicit", False), scores("explicit", True))
+    # Two separately loaded models: a runner's CPU kernels may round them apart in the last bits (CI saw equal
+    # four-decimal scores fail torch.equal). A dropped RoPE sync moves these scores by ~0.25, far above atol.
+    torch.testing.assert_close(scores("implicit", False), scores("explicit", True), rtol = 0, atol = 1e-4)
