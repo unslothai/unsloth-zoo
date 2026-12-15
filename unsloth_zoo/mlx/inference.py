@@ -13211,8 +13211,9 @@ def _build_exact_verify_class(base, name, *cache_key):
                                       or (getattr(inputs, "ndim", 0) == 2 and inputs.shape[1] == 1 and not windowed))
         _VERIFY_STATE.tapes = ([] if _VERIFY_STATE.serving and taped is not None and windowed
                                and _verify_bindings_intact(tape_bindings) else None)
-        outer_fills, outer_held, outer_after, outer_step = (getattr(offload.STAGED_FILLS, name, True if name == "plain_step" else None)
-                                                          for name in ("fills", "held", "submit_after", "plain_step"))
+        outer_fills, outer_held, outer_after, outer_step, outer_decode = (
+            getattr(offload.STAGED_FILLS, name, True if name == "plain_step" else None)
+            for name in ("fills", "held", "submit_after", "plain_step", "decode"))
         staged_rows = _staged_forward_rows(inputs)
         submit_after = _staged_submit_window()
         if _VERIFY_STATE.plain_decode:
@@ -13239,6 +13240,8 @@ def _build_exact_verify_class(base, name, *cache_key):
         # Fill before releasing the prefix; later layers can then build while it runs.
         offload.STAGED_FILLS.submit_after = submit_after if staged else 0
         offload.STAGED_FILLS.plain_step = _VERIFY_STATE.plain_decode and staged_rows == 1
+        # A decode step or a speculative block's fills may read more rows advised (offload._MAPPED_READS); prefill's do not.
+        offload.STAGED_FILLS.decode = staged and (offload.STAGED_FILLS.plain_step or windowed)
         work = _FIRST_USE_WORK[0]
         tree, outer_layers = getattr(_VERIFY_STATE, "tree", None), getattr(_VERIFY_STATE, "tree_layers", None)
         if tree is not None:
@@ -13264,7 +13267,7 @@ def _build_exact_verify_class(base, name, *cache_key):
                 _VERIFY_STATE.tree_layers = outer_layers
             offload.STAGED_FILLS.fills, offload.STAGED_FILLS.held = outer_fills, outer_held
             offload.STAGED_FILLS.submit_after = outer_after
-            offload.STAGED_FILLS.plain_step = outer_step
+            offload.STAGED_FILLS.plain_step, offload.STAGED_FILLS.decode = outer_step, outer_decode
             _VERIFY_STATE.verify_checks = outer_checks
             _VERIFY_STATE.serving, _VERIFY_STATE.tapes, _VERIFY_STATE.plain_decode = outer, outer_tapes, outer_plain
             _VERIFY_STATE.plain_moe = outer_moe

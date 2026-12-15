@@ -3038,7 +3038,7 @@ def test_qwen4_decode_steps_read_disk_ple_rows_after_the_forward_bit_for_bit(qwe
     glus = list(offload.expert_sites(model)) if experts else []
     mx.save_safetensors(str(tmp_path / "model.safetensors"), {f"{path}.{name}": value for path, module in sites + glus
                                                               for name, value in tree_flatten(module.parameters())})
-    staged, early, pending, stage = [], [], set(), offload.DiskEmbedding._staged
+    staged, early, pending, stage, decodes = [], [], set(), offload.DiskEmbedding._staged, []
 
     def tracked_stage(self, x):
         out = stage(self, x)
@@ -3046,6 +3046,7 @@ def test_qwen4_decode_steps_read_disk_ple_rows_after_the_forward_bit_for_bit(qwe
             return None
         held, (rows, fill) = offload.STAGED_FILLS.held, out
         staged.append(x)
+        decodes.append(offload.STAGED_FILLS.decode)
         pending.add(id(fill))
 
         def read():
@@ -3083,6 +3084,7 @@ def test_qwen4_decode_steps_read_disk_ple_rows_after_the_forward_bit_for_bit(qwe
             logits = [lm(mx.array([[token]]), cache = run).logits for token in ids[0][24:30]]
             return _state(SimpleNamespace(logits = logits, hidden_states = None), run)
         native = decoded()
+        offload.STAGED_FILLS.decode = outer = object()
         with inference.exact_batch_invariant_decode(model), (inference.speculative_call(model) if verify else contextlib.nullcontext()):
             monkeypatch.setattr(inference, "_STAGED_ROWS_OFF", [True])
             assert _same(native, decoded())
@@ -3100,13 +3102,14 @@ def test_qwen4_decode_steps_read_disk_ple_rows_after_the_forward_bit_for_bit(qwe
             assert any(x.shape[1] == verify for x in staged) == (0 < verify and bool(after))
             assert _same(tree_flatten(ids_submitted), tree_flatten([x.astype(mx.int64).reshape(-1) for x in staged]))
             assert _same(tree_flatten(roots), tree_flatten(unstaged))
-        assert not inference._STAGED_ROWS_OFF
+            assert decodes and all(d is True for d in decodes)  # decode steps and speculative blocks may read more rows advised
+        assert offload.STAGED_FILLS.decode is outer and not inference._STAGED_ROWS_OFF
         # A check settling while rows wait unread may have evaluated them unfilled: staging turns off for good.
         offload.STAGED_FILLS.fills = [lambda: None]
         inference._settled(True)
         assert inference._STAGED_ROWS_OFF
     finally:
-        offload.STAGED_FILLS.fills = None
+        offload.STAGED_FILLS.fills = offload.STAGED_FILLS.decode = None
         for path, module in sites + glus:
             offload._replace_module(model, path, module)
 

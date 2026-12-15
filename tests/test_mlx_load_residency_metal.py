@@ -15,6 +15,7 @@ import threading
 import time
 import warnings
 import weakref
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -28,6 +29,7 @@ pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason = "Requires 
 
 import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_map
+from unsloth_zoo.mlx import inference as zoo_inference
 from unsloth_zoo.mlx import offload as zoo_offload
 from unsloth_zoo.mlx.loader import (
     FastMLXModel, _MLXQuantizationSpec, _apply_mlx_quantization, _apply_offload, _auto_offload,
@@ -797,6 +799,74 @@ def test_offloaded_rows_are_read_uncached_once_then_from_the_row_cache(tmp_path,
     os.replace(tmp_path / "next.bin", path)  # replaced after the close: a reopened store maps the new file
     assert bytes(store.map(str(path))[:40]) == data[::-1][:40]
     store.close()
+
+
+def test_decode_fills_are_advised_past_the_small_limit_where_the_load_timed_it_faster(tmp_path, monkeypatch):
+    _skip_without_uncached_reads(tmp_path)
+    monkeypatch.setattr(zoo_offload.sys, "platform", "darwin")
+    monkeypatch.delenv("UNSLOTH_MLX_STAGED_PLE_ROWS", raising = False)
+    name, module = _table("sharded_quantized")  # its codes span 3 pages
+    for key, value in (("_CALIBRATION_WARM", 0), ("_CALIBRATION_REPEATS", 1), ("_ADVISED_READS", 2), ("_MAPPED_READS", 6)):
+        monkeypatch.setattr(zoo_offload, key, value)
+    read, advise, in_core = zoo_offload.read_ranges, zoo_offload._advise, zoo_offload._in_core
+    monkeypatch.setattr(np.random, "default_rng", lambda seed = None, rng = np.random.default_rng: rng(0))
+    # Only the slow paths move this clock; a batch's first advise after the idle sleep costs what a pool read does.
+    clock, batch = [0.0], []
+    monkeypatch.setattr(zoo_offload, "time", SimpleNamespace(perf_counter = lambda: clock[0], sleep = lambda gap: batch.append(1)))
+    slow_pool = lambda jobs: (clock.append(clock.pop() + 1), read(jobs))[1]
+    slow_first = lambda *args: (batch and (batch.clear(), clock.append(clock.pop() + 1)), advise(*args))[1]
+    failing = lambda jobs: (_ for _ in ()).throw(OSError(5, "Input/output error"))
+    chosen = []
+    for pool, advising, cold, rows, fraction in ((slow_pool, advise, True, (1,), 1.0), (read, slow_first, True, (1,), 1.0),
+                                                 (slow_pool, slow_first, True, (1,), 1.0), (slow_pool, advise, False, (1,), 1.0),
+                                                 (slow_pool, lambda *args: False, True, (1,), 1.0),
+                                                 (slow_pool, advise, True, (2,), 1.0), (failing, advise, True, (1,), 1.0),
+                                                 (slow_pool, advise, True, (1,), 0.5)):
+        monkeypatch.setattr(zoo_offload, "read_ranges", pool)
+        monkeypatch.setattr(zoo_offload, "_advise", advising)
+        monkeypatch.setattr(zoo_offload, "_in_core", lambda mapped, row, row_bytes: not cold)
+        monkeypatch.setattr(zoo_offload, "_CALIBRATION_ROWS", rows)
+        offload_ple(model := _lazy_copy(lambda: _holder(name, module), str(tmp_path)), str(tmp_path), fraction)
+        chosen.append(_site(model, name)._advised_decode)
+    # Faster; slower; level; no cold rows; madvise failing; too few cold pages; a read error; rows held in memory.
+    assert chosen == [True, False, False, False, False, False, False, False]
+    # No probe where no forward stages lookups: staging off (by the user or a failed first-use check), or no contract.
+    calibrated, prefers, contract = [], zoo_offload._prefers_advised, zoo_inference._STAGED_ROWS_CONTRACT
+    monkeypatch.setattr(zoo_offload, "_prefers_advised", lambda tables: calibrated.append(1) or prefers(tables))
+    for env, off, staged in (("0", [], contract), ("1", [True], contract), ("1", [], {})):
+        monkeypatch.setenv("UNSLOTH_MLX_STAGED_PLE_ROWS", env)
+        monkeypatch.setattr(zoo_inference, "_STAGED_ROWS_OFF", off)
+        monkeypatch.setattr(zoo_inference, "_STAGED_ROWS_CONTRACT", staged)
+        offload_ple(_lazy_copy(lambda: _holder(name, module), str(tmp_path)), str(tmp_path), 1.0)
+    assert not calibrated
+    monkeypatch.setattr(zoo_inference, "_STAGED_ROWS_CONTRACT", contract)
+    monkeypatch.setattr(zoo_inference, "_STAGED_ROWS_OFF", [])
+    monkeypatch.setattr(zoo_offload, "_prefers_advised", prefers)
+    monkeypatch.delenv("UNSLOTH_MLX_STAGED_PLE_ROWS")
+    offload_ple(model := _lazy_copy(lambda: _holder(name, module), str(tmp_path)), str(tmp_path), 1.0)
+    table, reads, advised = _site(model, name), [], []
+    monkeypatch.setattr(zoo_offload, "_in_core", in_core)
+    monkeypatch.setattr(zoo_offload, "read_ranges", lambda jobs, alongside = (): (reads.append(len(jobs)), read(jobs, alongside)))
+    monkeypatch.setattr(zoo_offload, "_advise", lambda *args: advised.append(args[1]) or advise(*args))
+    rows = iter(range(11, 1000, 7))
+    for preferred, decode, staging, misses, pool in ((True, True, True, 5, False), (True, True, True, 6, False),
+                                                     (True, True, True, 7, True), (True, False, True, 5, True),
+                                                     (False, True, True, 5, True), (True, True, True, 2, False),
+                                                     (True, True, False, 5, True)):
+        object.__setattr__(table, "_advised_decode", preferred)
+        ids = mx.array([[next(rows) for _ in range(misses)]])
+        zoo_offload.STAGED_FILLS.fills = fills = [] if staging else None
+        zoo_offload.STAGED_FILLS.decode = decode
+        try:
+            looked_up = table(ids)
+            zoo_offload.STAGED_FILLS.decode = None  # the fill keeps what its staging saw
+            if staging:
+                fills.pop()()
+        finally:
+            zoo_offload.STAGED_FILLS.fills = zoo_offload.STAGED_FILLS.decode = None
+        np.testing.assert_array_equal(_bits(looked_up), _bits(module(ids)))
+        assert (sum(reads) > 0, len(advised) > 0) == (pool, not pool), (preferred, decode, staging, misses)
+        reads.clear(), advised.clear()
 
 
 def test_prefetched_rows_are_looked_up_from_the_row_cache(tmp_path, monkeypatch):
