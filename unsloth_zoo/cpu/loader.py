@@ -2108,11 +2108,12 @@ def _scoped_regex(pattern):
 def _apply_family_scope(model, target_modules, attention, mlp, exclude_modules = None, target_parameters = None):
     """(exclude_modules, target_parameters) without the switched-off family. Bare leaf targets stay leaves (so
     layers_to_transform and layer_replication still apply) and lose that family through exclude_modules; dotted
-    paths are kept as given."""
+    paths are kept as given. Prunes inactive bare targets in place when the MLP is off."""
     from peft import LoraConfig
     from peft.tuners.tuners_utils import check_target_module_exists
     modules = dict(model.named_modules())
     enabled = {"attention": attention, "mlp": mlp, "either": attention or mlp}
+    requested = list(target_modules)
     bare = [t for t in target_modules if "." not in t]
     dotted = [t for t in target_modules if "." in t]
     kept, dropped = list(dotted), []
@@ -2124,6 +2125,12 @@ def _apply_family_scope(model, target_modules, attention, mlp, exclude_modules =
                 continue
             if check_target_module_exists(probe, name):
                 (kept if enabled[_module_family(modules, name)] else dropped).append(name)
+        if not mlp:
+            # PEFT can convert bare MLP names (even absent or excluded modules) into stacked expert
+            # target_parameters. Prune the loader's private list before conversion. Keep dotted pins
+            # and any leaf used by an enabled module, including leaves shared across families.
+            active = {name.rsplit(".", 1)[-1] for name in kept[len(dotted):]}
+            target_modules[:] = [t for t in target_modules if "." in t or t in active]
     if target_parameters:
         selected = [p for p, _ in model.named_parameters()
                     if any(p == t or p.endswith("." + t) for t in target_parameters)]
@@ -2134,7 +2141,7 @@ def _apply_family_scope(model, target_modules, attention, mlp, exclude_modules =
     if not kept:
         family = "attention" if not attention else "mlp"
         raise RuntimeError(
-            f"Unsloth: target_modules = {target_modules} only selects {family} modules, which "
+            f"Unsloth: target_modules = {requested} only selects {family} modules, which "
             f"finetune_{family}_modules = False switches off. Add the other family's projections to target_modules."
         )
     if not dropped:
