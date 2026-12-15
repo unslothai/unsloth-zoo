@@ -3562,8 +3562,7 @@ class ContextDrafter:
             return None, []
         row = ContextRow(self.model.make_cache())
         if self.context_rows is not None and len(prompt) > hidden.shape[1] >= self.context_rows:
-            # A prompt-cache hit's window sits where the whole prompt's trim leaves it; a shorter context cannot, as the
-            # layers' caches fill from position 0 until the window is full.
+            # A hit's window sits where a whole prompt's trim leaves it; a shorter context fills its caches from position 0.
             for entry in row.cache:
                 entry.offset += len(prompt) - int(hidden.shape[1])
         row.tree_rows = tree_rows
