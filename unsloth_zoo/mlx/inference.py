@@ -9029,7 +9029,9 @@ def nax_quantized_linear(model, int8_prefill = None, *, _modules = None):
 
     `int8_prefill=True`, or `UNSLOTH_MLX_INT8_PREFILL=1` when it is None, also runs affine 2- to
     8-bit linears and routed experts with int8 activations: faster, but lossy enough to raise the
-    loss of precision-sensitive checkpoints. Unsloth's batch loops keep one-token forwards off it. The outermost scope
+    loss of precision-sensitive checkpoints. Linears route from 17 rows, so wider speculative verification
+    also runs int8; unsloth's batch generation loops keep their one-token-per-sequence forwards, decoding steps
+    among them, off it. The outermost scope
     decides; `int8_prefill_available(model)` says whether it takes effect here.
 
     Sorted routed-expert projections run on a NAX gather kernel that reproduces `mx.gather_qmm`
