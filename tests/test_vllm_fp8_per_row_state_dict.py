@@ -159,5 +159,5 @@ def test_compressed_tensors_per_channel_fp8_builds_row_layers(monkeypatch):
 
 def test_compressed_tensors_other_strategy_keeps_block_layers(monkeypatch):
     pytest.importorskip("transformers.integrations.finegrained_fp8")
-    model = _convert(monkeypatch, "tensor")
+    model = _convert(monkeypatch, "block")
     assert type(model.get_submodule("model.layers.0.self_attn.o_proj")).__name__ == "FP8Linear"
