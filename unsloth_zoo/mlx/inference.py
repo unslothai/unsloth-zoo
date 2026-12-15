@@ -20012,6 +20012,8 @@ def resident_ple_lookup(model, *, _modules = None):
 _PLE_AHEAD_TOKENS = 256
 _PLE_AHEAD_PROMPTS = "_unsloth_ple_ahead_prompts"
 _PLE_AHEAD_ROWS = "_unsloth_ple_ahead_rows"
+_PLE_HOST_WINDOW = "_unsloth_ple_host_window"
+_PLE_WINDOW_VERDICTS = {}
 
 
 def _ple_host_ids(ngram, tokens, prefix):
@@ -20043,6 +20045,7 @@ def note_prefill_prompt(model, token_ids):
     prompts = getattr(model, "__dict__", {}).get(_PLE_AHEAD_PROMPTS)
     if prompts is not None:
         prompts.append(np.asarray(token_ids, dtype = np.int64).reshape(-1))
+    return prompts is not None
 
 
 def _ple_read_ahead(ngram, prompts, ids):
@@ -20087,7 +20090,13 @@ def _ple_host_hashed(base, module, tokens, input_ids, cache):
             or not _bindings_intact(hashes) or "_shift_right_ignore_eos" in vars(module) or ctx < 1
             or module.ngram_size != ctx + 1 or module.heads_per_ngram < 1 or verdict is None and _SCOPED_MOE_TRACE.get()):
         return None
-    ids = _ple_host_ids(module, tokens[None], np.asarray(prefix))
+    # Reading back the window stored last waits for its chunk; it is on the host, once each cache type's is checked.
+    stored = vars(module).pop(_PLE_HOST_WINDOW, None)
+    stored = stored if stored is not None and stored[0] is prefix else None
+    window = stored[1] if stored is not None and _PLE_WINDOW_VERDICTS.get(stored[2]) else np.asarray(prefix)
+    if stored is not None and stored[2] not in _PLE_WINDOW_VERDICTS:
+        _PLE_WINDOW_VERDICTS[stored[2]] = bool(np.array_equal(window, stored[1]))
+    ids = _ple_host_ids(module, tokens[None], window)
     history = mx.concatenate([prefix, input_ids.astype(mx.int64)], axis = -1)
     if verdict is None:
         probe = _PLEHashProbe(module, prefix)
@@ -20100,6 +20109,8 @@ def _ple_host_hashed(base, module, tokens, input_ids, cache):
             return None
     if cache is not None:
         cache.update_window(3, history, ctx)
+        vars(module)[_PLE_HOST_WINDOW] = (cache[3], np.concatenate([window, tokens[None]], axis = -1)[:, -ctx:],
+                                          type(cache).update_window)
     ahead, embeddings = vars(module).pop(_PLE_AHEAD_ROWS, None), None
     # One still reading is left to warm the row cache: it may be for other ids, and the lookup reads only misses.
     if ahead is not None and ahead.done() and (held := ahead.result()) is not None:
@@ -20162,6 +20173,7 @@ def disk_ple_read_ahead(model, *, _modules = None):
                     vars(ngram).pop(_PLE_AHEAD_PROMPTS, None)
                     vars(ngram).pop("_unsloth_ple_ahead_hash", None)
                     vars(ngram).pop(_PLE_AHEAD_ROWS, None)
+                    vars(ngram).pop(_PLE_HOST_WINDOW, None)
                     if type(ngram) is _ple_ahead_class(type(ngram).__base__):
                         ngram.__class__ = type(ngram).__base__
             if changed and not any("_unsloth_ple_ahead_scopes" in vars(n) for n in changed):

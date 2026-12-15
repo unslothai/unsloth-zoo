@@ -4664,6 +4664,24 @@ def _prefill_rows(lm, chunks, cache = None, model = None):
 
 
 @metal_only
+def test_prompt_steps_feed_each_chunk_its_ids_from_the_host():
+    from mlx.utils import tree_flatten; from mlx_vlm.generate.ar import PromptProcessingBatch as Base
+    lm, seen, ids = _tiny_qwen4(), [], [(7 * i) % 500 + 3 for i in range(129)]
+    batch = lambda kind: kind(lambda x, **kw: seen.append(x.tolist()[0]) or lm(x, **kw), uids = [0], input_ids = [ids], max_tokens = [1], prompt_kwargs = {},
+                              prefill_step_size = 64, inputs_embeds = lm.model.embed_tokens(mx.array(ids)[None]), warm_cache = lm.make_cache())
+    stock, ours, poisoned, replaced = batch(Base), *(batch(generate._row_prefill_batch_class(Base)) for _ in range(3))
+    while stock.prompt_step() + ours.prompt_step(): pass
+    states = [[v for c in b.prompt_cache for _, v in tree_flatten(c.state)] for b in (stock, ours)]
+    assert seen == [ids[:64]] * 2 + [ids[64:128]] * 2 and all(mx.array_equal(x, y).item() for x, y in zip(*states, strict = True))
+    assert ours._unsloth_host_ids[0] is ours._input_ids and ours._unsloth_host_ids[1:] == ([ids], 128)
+    # The host copy feeds a step only while the batch still holds the ids it mirrors.
+    [(b.prompt_step(), setattr(b, "_unsloth_host_ids", (b._input_ids, [[1] * 129], 64))) for b in (poisoned, replaced)]
+    seen.clear(), setattr(replaced, "_input_ids", mx.array(replaced._input_ids.tolist())), poisoned.prompt_step(), replaced.prompt_step()
+    assert seen == [[1] * 64, ids[64:128]]
+    assert generate._host_ids_forward(lambda x, **kw: (x.tolist(), kw), [[5, 6]], 1, mx.array([[0]]), rows = 1, start = 2) == ([[6]], {"rows": 1, "start": 2})
+
+
+@metal_only
 def test_cache_only_prompt_step_declines_int8_after_the_final_cache_update(monkeypatch, request):
     from mlx_vlm.generate.ar import PromptProcessingBatch
     lm, seen = _tiny_qwen4(), []

@@ -3047,6 +3047,7 @@ def _checked_int8_prefill(model, cache_only, /, *args, cache, **kwargs):
 
 _CACHE_ONLY_STEP_CONTRACT = {"mlx_vlm.generate.ar": {"PromptProcessingBatch.prompt_step": "09adc871ae3fc44f"},
                              "mlx_vlm.speculative.utils": {"SpeculativePrefill.append": "100db78da92c9911"}}
+_HOST_IDS_STEP_CONTRACT = {"mlx_vlm.generate.ar": _CACHE_ONLY_STEP_CONTRACT["mlx_vlm.generate.ar"]}
 
 
 def _cache_only_step(batch, base) -> bool:
@@ -3069,6 +3070,26 @@ def _cache_only_step(batch, base) -> bool:
         and prefill.kwargs == {}
         and _live_tap_request() is None
     )
+
+
+def _host_ids_step(batch, base) -> bool:
+    """Whether mlx-vlm's prompt step feeds its model the leading columns of ``batch._input_ids``."""
+    import mlx.core as mx
+    from .inference import _loaded_module, _resolved_bindings
+
+    ids = getattr(batch, "_input_ids", None)
+    return (base is getattr(_loaded_module("mlx_vlm.generate.ar"), "PromptProcessingBatch", None)
+            and isinstance(ids, mx.array) and ids.ndim == 2
+            and _resolved_bindings(_HOST_IDS_STEP_CONTRACT, report = False) is not None)
+
+
+def _host_ids_forward(model, rows, start, inputs, /, *args, **kwargs):
+    """``model`` fed ids built from ``rows``: the n-gram lookup's read of the slice it was given waits for the GPU."""
+    import mlx.core as mx
+
+    if isinstance(inputs, mx.array) and inputs.ndim == 2 and inputs.shape[0] == len(rows):
+        inputs = mx.array([row[start:start + inputs.shape[1]] for row in rows], dtype = inputs.dtype)
+    return model(inputs, *args, **kwargs)
 
 
 def _row_prefill_batch_class(base):
@@ -3113,17 +3134,24 @@ def _row_prefill_batch_class(base):
                 # Split only a chunk ending on no checkpoint: dense policies stay whole.
                 if end not in row.lengths:
                     step = min([length - done for length in row.lengths if done < length < end], default=step)
+            ids, host = getattr(self, "_input_ids", None), self.__dict__.get("_unsloth_host_ids")
+            if host is None or host[0] is not ids:
+                host = (ids, ids.tolist(), 0) if _host_ids_step(self, base) else None
             guarded = _INT8_PREFILL_CHECKS.get() is True
-            if guarded:
+            if guarded or host is not None:
                 model = self.model
-                self.model = functools.partial(_checked_int8_prefill, model, _cache_only_step(self, base))
+                if guarded:
+                    self.model = functools.partial(_checked_int8_prefill, model, _cache_only_step(self, base))
+                if host is not None:
+                    self.model = functools.partial(_host_ids_forward, self.model, *host[1:])
             self.prefill_step_size = step
             try:
                 processed = super().prompt_step()
             finally:
                 self.prefill_step_size = given
-                if guarded:
+                if guarded or host is not None:
                     self.model = model
+            self._unsloth_host_ids = host and (self._input_ids, host[1], host[2] + processed)
             self._unsloth_prefilled += processed
             if processed and row is not None:
                 if row.quantize is not None:
@@ -4439,7 +4467,7 @@ class _VLMBatchSession:
         row_processors = adapter._row_logits_processors([request])
         token_ids = input_ids.tolist()
         from .inference import note_prefill_prompt
-        note_prefill_prompt(adapter.model, token_ids[0])
+        ahead = note_prefill_prompt(adapter.model, token_ids[0])
         prefill, row_ids, row_kwargs = self._resume(request, token_ids[0], prompt_kwargs)
         layout = None if prefill is None else _decode_layout(prefill.cache, prefill.quantize)
         if self._pending and layout != self._cache_layout:
@@ -4452,7 +4480,8 @@ class _VLMBatchSession:
             row_kwargs[0] = {**row_kwargs[0], _ROW_PREFILL_KEY: prefill}
         progress = request.prompt_progress
         from .inference import _INT8_PREFILL_CHECKS
-        if progress is not None or _INT8_PREFILL_CHECKS.get() is True:
+        # A prompt read ahead is fed its chunks' ids from the host.
+        if progress is not None or _INT8_PREFILL_CHECKS.get() is True or ahead:
             try:
                 _install_row_prefill_batch(adapter.batch_module)
             except BatchRowRefused:

@@ -3040,6 +3040,7 @@ def test_disk_ple_read_ahead_reads_the_next_chunks_rows(qwen4, monkeypatch):
     expected = [ngram(mx.array([prompt[a:b]]), chained if b in (20, 40) else ArraysCache(4)) for a, b in calls] + [ngram(floats := mx.array([prompt[:20]], mx.bfloat16), ArraysCache(4))]
     monkeypatch.setattr(mx, "bitwise_xor", lambda *args, xor = mx.bitwise_xor, **kw: xors.append(1) or xor(*args, **kw))
     monkeypatch.setattr(inference, "_PLE_HASH_VERDICTS", {})
+    monkeypatch.setattr(inference, "_PLE_WINDOW_VERDICTS", {})
     with inference.disk_ple_read_ahead(model):
         inference.note_prefill_prompt(model, prompt)
         for (start, end), want in zip(calls, expected):
@@ -3053,6 +3054,7 @@ def test_disk_ple_read_ahead_reads_the_next_chunks_rows(qwen4, monkeypatch):
     assert type(ngram) is Qwen4ExpNGramEmbedding and inference._PLE_AHEAD_PROMPTS not in vars(model)
     # Bulk calls take host-hashed ids after one check against the model's hash; decode-sized and float ids hash as stock.
     assert len(xors) == 4 * (ngram.ngram_size - 1) * ngram.ngram_size // 2 and list(inference._PLE_HASH_VERDICTS.values()) == [True]
+    assert inference._PLE_WINDOW_VERDICTS == {ArraysCache.update_window: True}  # the chained call's window, kept on the host
     assert [call.args[0].tolist() for call in prefetch.call_args_list] == [stock_rows(20, 40), stock_rows(40, 50), stock_rows(49, 50), stock_rows(20, 40)]
     assert [call.args[0].tolist() for call in prepared.call_args_list] == [stock_rows(20, 40), stock_rows(40, 50)]
     monkeypatch.setattr(inference, "_ple_host_ids", lambda *args, host_ids = inference._ple_host_ids: host_ids(*args) + 1)
