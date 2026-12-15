@@ -8190,7 +8190,8 @@ _ONE_TOKEN_FORWARD = ContextVar("one_token_forward", default = False)
 
 @contextmanager
 def forward_tokens(tokens):
-    """At one token per sequence, int8 prefill is declined: batched decode steps reach the row minimums too."""
+    """Scope of a forward running `tokens` tokens per sequence. At one, int8 prefill is declined: the row minimums
+    count rows after the batch is flattened, which a batched decode step also reaches."""
     token = _ONE_TOKEN_FORWARD.set(tokens == 1)
     try:
         yield

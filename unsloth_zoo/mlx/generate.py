@@ -1125,6 +1125,9 @@ def _width_scoped(model, *args, **kwargs):
 
 
 class _ForwardWidth(_Delegate):
+    """The model as a batch generator calls it, each forward scoped by its tokens per sequence: int8 prefill's row
+    minimums count the batch's rows flattened, which a decode step's one token per row also reaches."""
+
     def __call__(self, *args, **kwargs):
         return _width_scoped(self._target, *args, **kwargs)
 
