@@ -1250,8 +1250,7 @@ class FastCPUModel:
         attn_implementation = None,
         # model_types -> module names kept 16-bit, the list the GPU loaders add to SKIP_QUANTIZATION_MODULES.
         architecture_skip_modules = None,
-        # (config, rope_scaling, max_seq_length) -> from_pretrained overrides: Unsloth's RoPE handling of the GPU
-        # loaders (a caller's rope_scaling normalized, automatic scaling past the checkpoint's window).
+        # (config, rope_scaling, max_seq_length) -> dict of overrides; empty for none.
         rope_scaling_resolver = None,
         **kwargs,
     ):
@@ -2280,8 +2279,7 @@ def _portable_wrapped_linear_targets(peft_model):
 
 def _apply_rope_overrides(resolver, model_name, max_seq_length, kwargs, token, revision, trust_remote_code,
                           probe_kwargs):
-    """Puts the resolver's RoPE overrides for the checkpoint that loads into kwargs (or onto a copy of the caller's
-    config, which transformers 5 would not let kwargs override). An unreadable config keeps the load unchanged."""
+    """Overrides go into kwargs, or onto a copy of a passed config (transformers 5 would not let kwargs override it)."""
     from transformers import AutoConfig, PretrainedConfig
     config = kwargs.get("config")
     if not isinstance(config, PretrainedConfig):

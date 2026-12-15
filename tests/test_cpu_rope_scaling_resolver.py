@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""FastCPUModel.from_pretrained hands the checkpoint's config, the caller's rope_scaling and max_seq_length to
-rope_scaling_resolver (Unsloth's GPU RoPE handling, passed in by unsloth) and loads with its overrides."""
-
 import inspect
 
 import pytest
