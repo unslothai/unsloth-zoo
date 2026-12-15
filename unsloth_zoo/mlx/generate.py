@@ -2546,7 +2546,7 @@ def install_overlapped_prefill() -> None:
         ar, dispatch = importlib.import_module("mlx_vlm.generate.ar"), importlib.import_module("mlx_vlm.generate.dispatch")
     except ImportError:
         return
-    # An mlx-vlm whose generate.ar has no generate_step (older layouts keep it in mlx_vlm.generate) keeps its own.
+    # Every released mlx-vlm with generate.ar defines generate_step there; a stub or partial module may not.
     step = getattr(ar, "generate_step", None)
     if step is not None and getattr(dispatch, "generate_step", None) is step and (overlapped := _overlapped_prefill(step)):
         dispatch.generate_step = overlapped

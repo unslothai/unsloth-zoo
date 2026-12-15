@@ -3287,8 +3287,7 @@ def test_batched_draws_match_per_row_samplers_on_either_reduction_route(monkeypa
 
 
 def test_overlapped_prefill_leaves_an_mlx_vlm_without_ar_generate_step_alone(monkeypatch):
-    # Older mlx-vlm layouts keep generate_step in mlx_vlm.generate, not generate.ar; installing the overlapped
-    # prefill there must keep the library's own step instead of raising during the load.
+    # A generate.ar without generate_step (the Linux mlx simulation's stub) must leave dispatch alone, not raise on load.
     from unsloth_zoo.mlx import generate as zoo_generate
 
     own_step = object()
