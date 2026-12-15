@@ -173,6 +173,93 @@ def test_prompt_real_mask_is_none_without_a_real_pad_id_prompt_token():
     assert rl.grpo_prompt_real_mask(ids, torch.ones_like(ids), KEEP, DISTINCT_PAD, eos_token_ids = {EOS}) is None
 
 
+@pytest.mark.parametrize("packing", [True, False])
+def test_non_eos_pad_inside_completion_is_scored(packing, monkeypatch):
+    monkeypatch.setenv("UNSLOTH_GRPO_SEQ_PACKING", "1" if packing else "0")
+    ids, att, cmask = _batch(DISTINCT_PAD)
+    ids[0, -3] = DISTINCT_PAD
+    ids[1, -3:-1] = DISTINCT_PAD
+    model = _CausalModel()
+    seen = _loss_inputs(_trainer(DISTINCT_PAD, model), ids, att, cmask)
+    intended = _intended(ids, att, DISTINCT_PAD, cmask)
+    assert model.seen[0] == intended
+    assert _at_mask(seen["ids"], seen["mask"]) == _at_mask(ids[:, -KEEP:], cmask)
+    ref = _reference_logps(model, intended)
+    for r, row in enumerate(_at_mask(seen["new"], seen["mask"])):
+        torch.testing.assert_close(torch.tensor(row), torch.tensor(ref[r][-len(row):]))
+    for host_read in (True, False):
+        real = rl.grpo_prompt_real_mask(
+            ids, att, KEEP, DISTINCT_PAD, eos_token_ids = {EOS}, host_read = host_read,
+        )
+        assert torch.equal(real, att.bool())
+        # Even an uninformative mask must not turn right padding into loss tokens.
+        real = rl.grpo_prompt_real_mask(
+            ids, torch.ones_like(att), KEEP, DISTINCT_PAD, eos_token_ids = {EOS}, host_read = host_read,
+        )
+        assert torch.equal(real, att.bool())
+
+
+def _interior_pad_batch():
+    ids, att, cmask = _batch(DISTINCT_PAD)
+    ids[0, -3] = DISTINCT_PAD
+    ids[1, -3:-1] = DISTINCT_PAD
+    return ids, att, cmask
+
+
+@pytest.mark.parametrize("packing", [True, False])
+def test_non_eos_pad_inside_completion_is_scored_with_old_and_ref_logps(packing, monkeypatch):
+    monkeypatch.setenv("UNSLOTH_GRPO_SEQ_PACKING", "1" if packing else "0")
+    ids, att, cmask = _interior_pad_batch()
+    width = KEEP + int(rl.calculate_pad_tokens_in_prompt(ids, KEEP, DISTINCT_PAD).max())
+    old = torch.zeros(ids.shape[0], width)
+    trainer = _trainer(DISTINCT_PAD, _CausalModel(), beta = 0.04)
+    # Unsloth's old / ref scorer sets this once it lays rows out by the same real-token mask.
+    trainer._unsloth_grpo_logps_prompt_from_mask = True
+    seen = _loss_inputs(trainer, ids, att, cmask, old = old, ref = old.clone())
+    intended = _intended(ids, att, DISTINCT_PAD, cmask)
+    assert trainer.model.seen[0] == intended
+    assert _at_mask(seen["ids"], seen["mask"]) == _at_mask(ids[:, -KEEP:], cmask)
+
+
+class _HostReads:
+    """Counts tensor -> host reads (item / tolist / bool) while active."""
+    def __init__(self, monkeypatch):
+        self.n = 0
+        for name in ("item", "tolist", "__bool__"):
+            real = getattr(torch.Tensor, name)
+            def counted(t, *a, _real = real, **k):
+                self.n += 1
+                return _real(t, *a, **k)
+            monkeypatch.setattr(torch.Tensor, name, counted)
+
+
+@pytest.mark.parametrize("with_old_ref", [False, True])
+def test_non_eos_pad_check_adds_no_host_read(with_old_ref, monkeypatch):
+    # Distinct pad id: the interior pad check must ride the existing max_left_pad read (or need
+    # none with old / ref logps), so the loss makes exactly as many host reads as before.
+    monkeypatch.setenv("UNSLOTH_GRPO_SEQ_PACKING", "1")
+    ids, att, cmask = _batch(DISTINCT_PAD)
+    kw = {}
+    if with_old_ref:
+        width = KEEP + int(rl.calculate_pad_tokens_in_prompt(ids, KEEP, DISTINCT_PAD).max())
+        kw = dict(old = torch.zeros(ids.shape[0], width), ref = torch.zeros(ids.shape[0], width))
+
+    def run(disable):
+        trainer = _trainer(DISTINCT_PAD, _CausalModel(), beta = 0.04 if with_old_ref else 0.0)
+        trainer._unsloth_grpo_logps_prompt_from_mask = True
+        with monkeypatch.context() as m:
+            if disable:
+                m.setattr(rl, "grpo_prompt_real_mask", lambda *a, **k: None, raising = False)
+            reads = _HostReads(m)
+            seen = _loss_inputs(trainer, ids, att, cmask, **kw)
+            return reads.n, seen
+
+    head_reads, head = run(False)
+    base_reads, base = run(True)
+    assert head_reads == base_reads
+    assert torch.equal(head["new"], base["new"]) and torch.equal(head["mask"], base["mask"])
+
+
 def _pad_is_not_eos_batches():
     gen = torch.Generator().manual_seed(0)
     for _ in range(10):
