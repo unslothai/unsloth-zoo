@@ -321,8 +321,13 @@ def test_precomputed_reference_cache_keys_on_rope(tmp_path):
     Dataset.from_list(rows).save_to_disk(str(tmp_path / "shared"))
     Dataset.from_list(rows).save_to_disk(str(tmp_path / "fresh"))
 
+    tokenizers = []
+
     def scores(folder, theta):
         model, tokenizer = _load(_fixture(tmp_path / f"tiny_{theta}", rope_theta = theta))
+        # One tokenizer object: a reloaded one hashes its path into the tokenized dataset's fingerprint.
+        tokenizers.append(tokenizer)
+        tokenizer = tokenizers[0]
         dataset = Dataset.load_from_disk(str(tmp_path / folder))
         trainer = trl.DPOTrainer(
             model = model, ref_model = None, train_dataset = dataset, processing_class = tokenizer,
