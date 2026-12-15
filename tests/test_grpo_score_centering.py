@@ -482,8 +482,6 @@ def test_wrapped_generate_returns_the_requested_logprobs(asked):
 
 @pytest.mark.parametrize("asked", [0, None])
 def test_wrapped_generate_cuts_rows_sharing_one_sampling_params(asked):
-    # A per-row list may repeat one SamplingParams (post-tool turns clone only the rows they cap): every row
-    # must still come back as asked, else TRL reads the top-1 token's logprob as the sampled one.
     sc.reset_score_centering()
     gen = torch.Generator().manual_seed(5)
     V, k = 50, 4

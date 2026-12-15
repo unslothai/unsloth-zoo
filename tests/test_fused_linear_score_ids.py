@@ -236,7 +236,6 @@ def test_single_row():
 
 @pytest.mark.parametrize("lead, K", [((0,), 4), ((2, 0), 2), ((3,), 0), ((0,), 0)])
 def test_empty_rows_or_no_score_ids(lead, K):
-    # No rows (an all-empty completion batch) or no extra ids: the -1 reshapes were ambiguous on 0 elements.
     torch.manual_seed(0)
     w = (torch.randn(50, 16, device = DEV) * 0.3).requires_grad_()
     h = torch.randn(*lead, 16, device = DEV, requires_grad = True)

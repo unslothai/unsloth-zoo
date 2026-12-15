@@ -500,8 +500,7 @@ def record_rollout_topk(request_outputs, k, contexts = None):
 def _raise_logprobs(params, k):
     """Raise logprobs to k; returns each params' prior value (False = no logprobs field)."""
     items = params if isinstance(params, (list, tuple)) else [params]
-    # Read every value before raising any: a list may repeat one SamplingParams object (per-row params where only
-    # some rows were cloned), and a later row read after the raise would report k and never be cut back.
+    # Read all values before raising: a SamplingParams shared across rows would read back k and never be lowered.
     asked = [False if p is None or not hasattr(p, "logprobs") else getattr(p, "logprobs", None) for p in items]
     for p, current in zip(items, asked):
         if current is not False and (current is None or current < k):
