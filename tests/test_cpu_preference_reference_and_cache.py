@@ -376,6 +376,8 @@ def test_lora_reload_after_trimming_vocab_padding(tmp_path, tie):
 
 
 def test_precomputed_implicit_reference_keeps_load_time_rope(tmp_path):
+    """TRL 0.29 - 1.1 DPO reloads the implicit reference and scores it inside __init__ under
+    precompute_ref_log_probs: the scores must use the policy's load-time RoPE scaling."""
     import copy
 
     import transformers
