@@ -2528,6 +2528,31 @@ def test_fast_qwen4_hc_rows_fold_and_final_mix(spec, combine, fold, rows, monkey
 
 
 @_needs_qwen4
+@pytest.mark.parametrize("staged", [False, True])
+def test_fast_qwen4_hc_attention_tail(monkeypatch, staged):
+    if not decode.nax.nax_available():
+        pytest.skip("requires Metal tensor units")
+    # The verify entry must open a staging window here, or the fold below is unreachable.
+    assert decode._staged_submit_window() or decode.mx.__version__ != "0.32.5"
+    module = _stream_read(hidden_size = 2048, lowrank = 256, quant = (8, 64))
+    module.input_mix_weight_down._unsloth_lane_verify_scopes = 1
+    modules, events = [("attn_hyper_connection", module)], []
+    forward = qwen4._QWEN4_BATCH_INVARIANT_FORWARD
+    monkeypatch.setattr(decode, "_fast_verify_held", lambda model: True)
+    monkeypatch.setattr(decode, "_VERIFY_STATE", SimpleNamespace(lane = True, serving = True))
+    monkeypatch.setattr(decode.offload, "STAGED_FILLS", SimpleNamespace(plain_step = False, submit_after = int(staged)))
+    monkeypatch.setattr(decode, "_submit", lambda *args: events.append(args))
+    x, branch, weights = [mx.random.normal((1, 4, n)).astype(mx.bfloat16) for n in (8192, 2048, 4)]
+    with decode.fused_qwen4_decode(module, _modules = modules), decode.fast_qwen4_hc(module, _modules = modules):
+        read = module._unsloth_qwen4_fast_hc_plan
+        monkeypatch.setitem(vars(module), "_unsloth_qwen4_fast_hc_plan", lambda v, f: events.append(f) or read(v, f))
+        injected = forward._inject(branch, x, weights)
+        decode._HELD_MX.async_eval(injected)
+        _assert_same(forward._hyper_connection(module, injected), read(injected, None))
+        assert events == ([(branch, x, weights), (branch, weights, x)] if staged else [(injected,), None])
+
+
+@_needs_qwen4
 @_needs_fast_hc
 @pytest.mark.parametrize("batch,rows,streams", [(1, 1, 4), (1, 3, 4), (1, 3, 2), (4, 1, 2)])
 def test_fast_qwen4_hc_scope_owns_only_lane_calls(monkeypatch, batch, rows, streams):
