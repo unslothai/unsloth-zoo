@@ -2025,7 +2025,9 @@ def _tokenize_text_rows(dataset, processing_class, args, formatting_func):
     # TRL tokenizes prompt / completion and conversational columns ahead of `text` (completion / assistant masks).
     if (
         formatting_func is not None
-        or "prompt" in first
+        # Only a prompt / completion pair goes to TRL's pair path (as on the GPU route); a mapped text row can keep
+        # its source prompt, and dataset_text_field can be "prompt".
+        or ("prompt" in first and ("completion" in first or "messages" in first or not isinstance(first["prompt"], str)))
         or is_conversational(first)
         or (getattr(args, "dataset_kwargs", None) or {}).get("skip_prepare_dataset")
         or not isinstance(processing_class, PreTrainedTokenizerBase)
@@ -2085,6 +2087,36 @@ def _completion_eos_beside_text(dataset, processing_class, args, formatting_func
     args = copy(args)
     args.dataset_text_field = "completion"
     return dataset, args
+
+
+class _SingleBosPromptTokenizer:
+    """A prompt rendered by apply_chat_template(tokenize = False) already starts with BOS: encode it without special
+    tokens, as the GPU route's sft_prepare_dataset does. TRL keeps the prompt boundary, masking and truncation."""
+
+    def __init__(self, tokenizer):
+        self._tokenizer = tokenizer
+
+    def __getattr__(self, name):
+        return getattr(object.__getattribute__(self, "_tokenizer"), name)
+
+    def __call__(self, text = None, **kwargs):
+        if isinstance(text, str) and text.startswith(self._tokenizer.bos_token):
+            kwargs["add_special_tokens"] = False
+        return self._tokenizer(text = text, **kwargs)
+
+
+def _prompt_tokenizer(dataset, tokenizer, formatting_func):
+    from transformers import PreTrainedTokenizerBase
+    columns = getattr(dataset, "column_names", None)
+    if formatting_func is not None or not isinstance(tokenizer, PreTrainedTokenizerBase) or not tokenizer.bos_token:
+        return tokenizer
+    if columns is not None and ("input_ids" in columns or not {"prompt", "completion"} <= set(columns)):
+        return tokenizer
+    # Keep other postprocessors (e.g. automatic EOS) intact. No change to the trainer's live tokenizer.
+    bos = tokenizer.bos_token_id
+    if bos is not None and bos != tokenizer.eos_token_id and tokenizer(tokenizer.bos_token)["input_ids"] == [bos, bos]:
+        return _SingleBosPromptTokenizer(tokenizer)
+    return tokenizer
 
 
 def _make_cpu_sft_trainer(base):
@@ -2171,6 +2203,7 @@ def _make_cpu_sft_trainer(base):
             with rank_zero_first(dataset):
                 dataset = _tokenize_text_rows(dataset, processing_class, args, formatting_func)
                 dataset, args = _completion_eos_beside_text(dataset, processing_class, args, formatting_func)
+            processing_class = _prompt_tokenizer(dataset, processing_class, formatting_func)
             return super()._prepare_dataset(dataset, processing_class, args, packing, formatting_func, dataset_name)
 
     # Pickled by reference: by value (TRL's tokenize map, dataset_num_proc > 1) fails on torch config modules.
