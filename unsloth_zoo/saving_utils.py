@@ -579,10 +579,10 @@ def _merge_lora(W, lora_stats, name, use_dequant_base = False):
     lora_B = lora_stats.lora_B.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking())
     lora_A = lora_stats.lora_A.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking())
     module = getattr(lora_stats, "module", None)
-    live = getattr(module, "weight", None)
-    if live is not None and live.device.type != "meta" and tuple(live.shape) == (lora_B.shape[0], W.shape[1]) \
-            and (live.shape[0] != W.shape[0] or getattr(lora_stats, "is_vocab", False)):
-        W = _with_live_vocab_rows(W, live)
+    if (lora_B.shape[0] != W.shape[0] or getattr(lora_stats, "is_vocab", False)) and not _is_packed_gguf_linear(module):
+        live = getattr(module, "weight", None)
+        if live is not None and live.device.type != "meta" and tuple(live.shape) == (lora_B.shape[0], W.shape[1]):
+            W = _with_live_vocab_rows(W, live)
     # Handle vocab resize: LoRA may have more rows than base safetensors weight
     if lora_B.shape[0] != W.shape[0]:
         new_size = lora_B.shape[0]
@@ -650,6 +650,16 @@ def _has_active_adapter(module):
 pass
 
 
+def _is_packed_gguf_linear(module) -> bool:
+    """True for a packed GGUF linear or head; reading its `.weight` decodes the whole matrix."""
+    if module is None:
+        return False
+    params = getattr(module, "_parameters", None)
+    if isinstance(params, dict) and params.get("weight_packed") is not None:
+        return True
+    return bool(getattr(module, "_unsloth_packed_lm_head", False))
+
+
 def _get_modules_to_save_weight(module, attr = "weight"):
     modules_to_save = getattr(module, "modules_to_save", None)
     if modules_to_save is None:
@@ -678,6 +688,8 @@ def _get_modules_to_save_weight(module, attr = "weight"):
 def check_if_quantized(module: torch.nn.Module) -> bool:
     # All Unsloth Zoo code licensed under LGPLv3
     # Adapted from https://github.com/huggingface/peft/blob/main/src/peft/utils/integrations.py
+    if _is_packed_gguf_linear(module):
+        return True
     if not hasattr(module, "weight"): return False
 
     if hasattr(module, "W_q"):  # For handling HQQ quantized weight
@@ -802,6 +814,9 @@ def assert_same_keys(model, new_state_dict):
         )
 
     def _normalize(key: str) -> str:
+        # The export writes a packed GGUF linear's `weight_packed` as `weight`.
+        if key.endswith(".weight_packed"):
+            key = key[:-len("_packed")]
         if not (key.endswith(".weight") or key.endswith(".bias")):
             return ""
         # strip helper wrappers
@@ -870,6 +885,7 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
     _untargeted_keys = set()
     _keep_downloaded_keys = set()
     _composite_weight_keys = {}
+    _packed_gguf_modules = {}
 
     inner_model = find_lora_base_model(model)
     for name, module in inner_model.named_modules():
@@ -946,7 +962,10 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
                 remove_keys.add(name)
                 # No saved copy for the active adapter and a quantized original: keep the downloaded tensor.
                 original = getattr(module, "original_module", None)
-                if original is not None and saved_weight is getattr(original, "weight", None) \
+                # `_parameters`, not `.weight`, which would decode a packed GGUF head whole.
+                _orig_params = getattr(original, "_parameters", None)
+                _orig_w = _orig_params.get("weight") if isinstance(_orig_params, dict) else getattr(original, "weight", None)
+                if original is not None and saved_weight is _orig_w \
                     and check_if_quantized(original):
                     _keep_downloaded_keys.add(name)
             else:
@@ -977,6 +996,8 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
         elif ".lora_" in name: continue
 
         else:
+            if _is_packed_gguf_linear(module):
+                _packed_gguf_modules[name + ".weight_packed"] = module
             new_keys = expand_module_keys(name, module, set())
             for key in new_keys:
                 if not key.endswith((".weight", ".bias")):
@@ -1050,6 +1071,10 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
             if name.endswith(".base_layer.weight"):
                 name = name[:-len(".base_layer.weight")]
 
+            elif name.endswith(".base_layer.weight_packed"):
+                # A LoRA-wrapped packed GGUF linear: without this its bias is dropped and the key check fails.
+                name = name[:-len(".base_layer.weight_packed")]
+
             elif name in _composite_weight_keys:
                 name = _composite_weight_keys[name]
 
@@ -1074,6 +1099,11 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
                 if bias is not None:
                     state_dict[name + ".bias"] = bias
                 continue
+            elif name.endswith(".weight_packed") and name[:-len("_packed")] in keep_keys:
+                lora_name = name[:-len(".weight_packed")]
+                name = lora_name + ".weight"
+                if lora_name in lora_weights:
+                    param = lora_weights[lora_name]
             elif name in keep_keys:
                 # Quantized modules with no LoRA adapters
                 lora_name = name[:-len(".weight")]
@@ -1082,6 +1112,12 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
                 else:
                     # Bias term
                     pass
+            elif name in _packed_gguf_modules:
+                # Untargeted packed GGUF linear/head: size logically via LoraStats without decoding.
+                state_dict[name[:-len(".weight_packed")] + ".weight"] = LoraStats(
+                    _packed_gguf_modules[name], None, None, 0
+                )
+                continue
             elif name in remove_keys: continue
 
             state_dict[name] = param
@@ -1170,8 +1206,9 @@ def _untargeted_vocab_modules(base_model, lora_weights, tie_word_embeddings):
         if is_saved: continue
         # A wrapper left here holds only an inactive adapter.
         while hasattr(module, "base_layer"): module = module.base_layer
+        if check_if_quantized(module): continue
         weight = getattr(module, "weight", None)
-        if weight is None or weight.device.type == "meta" or check_if_quantized(module): continue
+        if weight is None or weight.device.type == "meta": continue
         bias = getattr(module, "bias", None)
         bias = bias if isinstance(bias, torch.Tensor) else None
         weight = None if is_merged or skip_weights else weight
@@ -3718,6 +3755,8 @@ def get_torch_storage_size_new(x, element_size):
         mod = x.module
         # modules_to_save: use the saved weight shape directly
         saved_w = _get_modules_to_save_weight(mod)
+        if saved_w is None and _is_packed_gguf_linear(mod):
+            return int(mod.in_features) * int(mod.out_features) * element_size
         if saved_w is None and hasattr(mod, "weight"):
             saved_w = mod.weight
         if saved_w is not None and hasattr(saved_w, "shape"):
