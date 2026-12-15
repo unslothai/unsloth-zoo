@@ -201,6 +201,58 @@ def _gemma3_prepare_compile(prepare):
     return _compile_or_fall_back(prepare, fullgraph = True, dynamic = True, options = options)
 
 
+def _gemma3_norm_offloaded(norm, x):
+    """An offload hook owns norm.weight: diffusers leaf group offloading and accelerate cpu_offload / device_map
+    wrap the instance forward and move the weight onto x's device only inside norm's own call."""
+    weight = getattr(norm, "weight", None)
+    return (
+        "forward" in vars(norm)
+        or bool(norm._forward_pre_hooks)
+        or not isinstance(weight, torch.Tensor)
+        or weight.device != x.device
+    )
+
+
+def _gemma3_use_norm_modules(attn, query_states, key_states):
+    # Under an outer compile keep the traced path as before; the checks above would only add guards.
+    if torch.compiler.is_compiling(): return False
+    return _gemma3_norm_offloaded(attn.q_norm, query_states) or _gemma3_norm_offloaded(attn.k_norm, key_states)
+
+
+def _gemma3_prepare_through_norms(
+    attn, apply_rotary_pos_emb, query_states, key_states, value_states,
+    query_hidden_shape, kv_hidden_shape, position_embeddings, attention_mask, forced_float32,
+):
+    """Eager prepare() that calls q_norm / k_norm so their offload hooks onload the weights; same math as prepare()."""
+    if not (isinstance(position_embeddings, tuple) and len(position_embeddings) == 2):
+        raise ValueError("Position embeddings not provided as (cos, sin) tuple to Gemma3Attention")
+    query_states = query_states.view(query_hidden_shape)
+    key_states   = key_states.view(kv_hidden_shape)
+    value_states = value_states.view(kv_hidden_shape)
+    if forced_float32:
+        query_states, key_states, value_states = (t.to(torch.float32) for t in (query_states, key_states, value_states))
+    query_states, key_states, value_states = (t.transpose(1, 2) for t in (query_states, key_states, value_states))
+    query_states = attn.q_norm(query_states)
+    key_states   = attn.k_norm(key_states)
+    cos, sin = position_embeddings
+    if forced_float32:
+        fp16_max = torch.finfo(torch.float16).max
+        query_states = torch.clamp(query_states.to(torch.float32), min = -fp16_max, max = fp16_max).to(torch.float16).to(torch.float32)
+        key_states   = torch.clamp(key_states.to(torch.float32),   min = -fp16_max, max = fp16_max).to(torch.float16).to(torch.float32)
+        cos, sin = cos.to(torch.float32), sin.to(torch.float32)
+    query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos = cos, sin = sin)
+    if isinstance(attention_mask, torch.Tensor) and attention_mask.dtype != torch.bool:
+        attention_mask = attention_mask.to(torch.float32 if forced_float32 else query_states.dtype)
+    return (
+        query_states.contiguous(),
+        key_states.contiguous(),
+        value_states.contiguous(),
+        cos,
+        sin,
+        attention_mask,
+    )
+
+
 def _make_gemma3_attn_forwards(forward_function, has_cache_position):
     """Build the past_key_value / past_key_values forward variants."""
     functions = []
@@ -886,7 +938,10 @@ def patch_Gemma3Attention():
             cos_fp32,
             sin_fp32,
             attn_mask_for_sdpa,
-        ) = prepare(
+        ) = _gemma3_prepare_through_norms(
+            self, apply_rotary_pos_emb, query_states_fp16, key_states_fp16, value_states_fp16,
+            query_hidden_shape, kv_hidden_shape, position_embeddings, attention_mask, forced_float32 = True,
+        ) if _gemma3_use_norm_modules(self, query_states_fp16, key_states_fp16) else prepare(
             hidden_states,
             query_states_fp16,
             key_states_fp16,
@@ -1138,7 +1193,10 @@ def patch_Gemma3Attention_generic():
             cos_fp32,
             sin_fp32,
             attn_mask_for_sdpa,
-        ) = prepare(
+        ) = _gemma3_prepare_through_norms(
+            self, apply_rotary_pos_emb, query_states_fp16, key_states_fp16, value_states_fp16,
+            query_hidden_shape, kv_hidden_shape, position_embeddings, attention_mask, forced_float32 = False,
+        ) if _gemma3_use_norm_modules(self, query_states_fp16, key_states_fp16) else prepare(
             hidden_states,
             query_states_fp16,
             key_states_fp16,
