@@ -3700,6 +3700,29 @@ def test_a_qwen4_tree_reaching_the_indexers_sparse_start_verifies_as_a_chain(qwe
                 _qwen4_verified(lm, cache, [first, *ids[1][:7]], _tree_block(QWEN4_TREES[8])[0])
 
 
+@pytest.mark.parametrize("axes,count", [(1, 2), (3, 2), (1, 8), (1, 9)])
+def test_qsa_pools_complete_prefix_blocks_only_after_a_bitwise_check(qwen4, monkeypatch, axes, count):
+    from unsloth_zoo.mlx import inference
+    idx = next(layer.self_attn.indexer for layer in qwen4[0].language_model.model.layers if not layer.is_linear)
+    kernel, launches = inference._qsa_index_prep_kernel(), []
+    length = count * idx.compress_ratio + 1
+    keys = mx.random.normal((1, length, idx.head_dim), key = mx.random.key(12)).astype(mx.bfloat16)
+    ids = mx.arange(axes * length).reshape(axes, 1, length) + 7
+    args = idx, keys, ids if axes == 3 else ids[0], count
+    want = inference._qsa_prefix_blocks(*args, False)
+    for corrupt in (False, True):
+        def launch(**kw):
+            launches.append(kw)
+            query, path = kernel(**kw)
+            return query, path[::-1] if corrupt else path
+        monkeypatch.setattr(inference, "_qsa_index_prep_kernel", lambda: launch)
+        monkeypatch.setattr(inference, "_QSA_INDEX_PREP_VERDICTS", {})
+        launches.clear()
+        for _ in range(2):
+            assert _bits(inference._qsa_prefix_blocks(*args, True), want)
+        assert len(launches) == (0 if count > 8 else 1 if corrupt else 2)
+
+
 def test_qsa_path_blocks_read_prefix_and_projected_keys(qwen4, monkeypatch):
     from unsloth_zoo.mlx import inference
     indexer = next(layer.self_attn.indexer for layer in qwen4[0].language_model.model.layers if not layer.is_linear)
@@ -3770,8 +3793,9 @@ def test_a_qwen4_sparse_tree_preps_its_indexer_rows_in_one_kernel(qwen4, monkeyp
         with monkeypatch.context() as patch:
             patch.setenv("UNSLOTH_MLX_QSA_TREE_FUSED", "0")
             want = _qwen4_verified(lm, _clone(run), tokens, block)[0]
-        blocks.clear()
+        blocks.clear(), launches.clear()
         assert _bits(_qwen4_verified(lm, run, tokens, block)[0], want) and blocks == [(past + 1) // indexer.compress_ratio] * picks
+        assert sum(dict(kw["template"])["H"] == 0 for kw in launches) == layers
         qk, keys, ids = mx.zeros((1, 3, 5 * 128), mx.bfloat16), mx.zeros((1, 8, 128), mx.bfloat16), mx.arange(8)[None]
         assert inference._qsa_index_prep(indexer, qk, keys, ids, ids[:, :3], None, 0) is not None
         with monkeypatch.context() as patch:

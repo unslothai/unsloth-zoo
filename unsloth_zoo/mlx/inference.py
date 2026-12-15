@@ -18636,6 +18636,42 @@ def _qsa_blocks32(cache, prior, fresh, blocks, first):
     return held.buffer[:, :, :count]
 
 
+def _qsa_prefix_blocks(indexer, keys, ids, count, fused):
+    ratio, width = indexer.compress_ratio, indexer.head_dim
+    def reference():
+        return _qsa_pool(indexer, keys[:, : count * ratio].reshape(1, count, ratio, width),
+                         ids[..., mx.arange(count) * ratio], keys.dtype)
+    if not fused or count > 8:
+        return reference()
+    rotary, norm = indexer.rotary_emb, indexer.k_layernorm
+    key = ("prefix", count, width, ratio, keys.dtype, ids.ndim, ids.dtype, norm.weight.dtype, norm.eps, rotary.dim)
+    verdict = _QSA_INDEX_PREP_VERDICTS.get(key)
+    if verdict is False:
+        return reference()
+    # With no query heads, one path per row pools consecutive committed keys.
+    _, path = _qsa_index_prep_kernel()(
+        inputs = [keys, keys, mx.arange(count * ratio, dtype = mx.int32), norm.weight, norm.weight, _prep_qk_eps(norm.eps),
+                  ids, ids, rotary.inv_freq, rotary.position_selector],
+        template = [("T", keys.dtype), ("WT", norm.weight.dtype), ("H", 0), ("W", width), ("RATIO", ratio), ("EMPTY", False),
+                    ("MEAN_Y", min(8, ratio)), ("EXTRA", 1), ("ROWS", count), ("ROT", rotary.dim), ("POS3", ids.ndim == 3)],
+        grid = (32, count, 1), threadgroup = (32, 1, 1),
+        output_shapes = [(1,), (count, 1, 1, width)], output_dtypes = [mx.float32] * 2)
+    pooled = path.reshape(1, 1, count, width).astype(keys.dtype)
+    if verdict is None:
+        want = reference()
+        _staged_ready()
+        try:
+            verdict = _settled(want.shape == pooled.shape and want.dtype == pooled.dtype
+                               and mx.array_equal(want.view(mx.uint16), pooled.view(mx.uint16)).item())
+        except (RuntimeError, ValueError) as error:
+            _unless_failed_buffer(error)
+            return want
+        _QSA_INDEX_PREP_VERDICTS[key] = verdict
+        if not verdict:
+            return want
+    return pooled
+
+
 def _qsa_tree_select(indexer, qk, cache, positions, tree, kernel = None):
     ratio, heads, width, past, rows = indexer.compress_ratio, indexer.n_heads, indexer.head_dim, cache.offset, qk.shape[1]
     projected, qk = qk, qk.reshape(1, rows, heads + indexer.kv_heads, width)
@@ -18651,18 +18687,17 @@ def _qsa_tree_select(indexer, qk, cache, positions, tree, kernel = None):
         keys, ids = joined
     history.open = (new, positions)
     _qsa_history_publish(cache, history)
-    prior, fresh = blocks, None
-    if shared > first:
-        fresh = _qsa_pool(indexer, keys[:, : (shared - first) * ratio].reshape(1, shared - first, ratio, width),
-                          ids[..., mx.arange(0, shared - first) * ratio], keys.dtype)
-        blocks = mx.concatenate([blocks, fresh], axis = 2) if first else fresh
-    cache.index_block_keys, cache.index_block_ratio = blocks, ratio
-    blocks32 = _qsa_blocks32(cache, prior, fresh, blocks, first)
     fused = _qsa_tree_fused()
     meta = _qsa_tree_meta(tree, past, rows, ratio)
     extra = 0 if meta.gather is None else meta.gather.shape[1] // ratio
     gather = meta.gather if meta.gather is None or not start else meta.gather - start
     prepared = _qsa_index_prep(indexer, projected, *joined, positions, gather, extra, prefix) if fused else None
+    prior, fresh = blocks, None
+    if shared > first:   # complete prefix blocks no select pooled yet, as after a commit completed one
+        fresh = _qsa_prefix_blocks(indexer, keys, ids, shared - first, prepared is not None and prefix is not None)
+        blocks = mx.concatenate([blocks, fresh], axis = 2) if first else fresh
+    cache.index_block_keys, cache.index_block_ratio = blocks, ratio
+    blocks32 = _qsa_blocks32(cache, prior, fresh, blocks, first)
     if prepared is None:
         query = indexer._apply_rope(indexer.q_layernorm(qk[:, :, :heads]).transpose(0, 2, 1, 3), positions).astype(mx.float32)
         if extra:
