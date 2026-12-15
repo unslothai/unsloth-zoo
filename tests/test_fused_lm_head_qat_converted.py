@@ -118,3 +118,82 @@ def test_per_tensor_activation_scale_keeps_ignored_rows(peft_lora):
         loss = unsloth_fused_ce_loss(None, hidden, None, None, labels, torch_compile = False, lm_head_module = head)
         ref = _stock_loss(head, hidden, labels)
     torch.testing.assert_close(loss, ref, rtol = 1e-5, atol = 1e-5)
+
+
+def test_float8_linear_head_uses_module_forward_and_matches_stock():
+    from torchao.float8 import Float8LinearConfig
+    from torchao.float8.float8_linear import Float8Linear
+    from unsloth_zoo.fused_losses.forward_adapter import unsloth_fused_lm_head_loss
+
+    torch.manual_seed(0)
+    lin = torch.nn.Linear(H, V, bias = False, dtype = torch.bfloat16)
+    head = Float8Linear.from_float(lin, Float8LinearConfig(emulate = True))
+    assert lm_head_needs_module_forward(head)
+    _, w = lm_head_fake_quantize(head, torch.randn(2, 8, H, dtype = torch.bfloat16))
+    assert w is None
+
+    hidden_ref = torch.randn(2, 8, H, dtype = torch.bfloat16, requires_grad = True)
+    hidden_fused = hidden_ref.detach().clone().requires_grad_(True)
+    labels = torch.randint(0, V, (2, 8))
+
+    head_ref = Float8Linear.from_float(
+        torch.nn.Linear(H, V, bias = False, dtype = torch.bfloat16), Float8LinearConfig(emulate = True)
+    )
+    head_ref.weight.data.copy_(head.weight.data)
+
+    loss_ref = _stock_loss(head_ref, hidden_ref, labels)
+    loss_ref.backward()
+
+    loss_fused = unsloth_fused_lm_head_loss(hidden_fused, head, labels, torch_compile = False)
+    loss_fused.backward()
+
+    # Raw unquantized loss differs from FP8 emulated loss, proving FP8 forward/backward ran.
+    with torch.no_grad():
+        raw_logits = F.linear(hidden_ref.detach(), head.weight.detach())[:, :-1].reshape(-1, V).float()
+        loss_raw = F.cross_entropy(raw_logits, labels[:, 1:].reshape(-1))
+    assert abs(float(loss_ref.detach()) - float(loss_raw)) > 1e-4
+    torch.testing.assert_close(loss_fused, loss_ref, rtol = 1e-5, atol = 1e-5)
+    torch.testing.assert_close(hidden_fused.grad, hidden_ref.grad, rtol = 1e-4, atol = 1e-4)
+    torch.testing.assert_close(head.weight.grad, head_ref.weight.grad, rtol = 1e-4, atol = 1e-4)
+
+
+@pytest.mark.parametrize("scheme", ["nvfp4", "mxfp8"])
+def test_forward_fake_quant_qat_head_needs_module_forward(scheme):
+    from torchao.prototype.mx_formats import (
+        MXDynamicActivationMXWeightConfig,
+        NVFP4DynamicActivationNVFP4WeightConfig,
+    )
+
+    cfg = (
+        NVFP4DynamicActivationNVFP4WeightConfig(use_triton_kernel = False)
+        if scheme == "nvfp4"
+        else MXDynamicActivationMXWeightConfig(
+            activation_dtype = torch.float8_e4m3fn, weight_dtype = torch.float8_e4m3fn
+        )
+    )
+    model = Toy().to(torch.bfloat16)
+    quantize_(model, qat.QATConfig(cfg, step = "prepare"))
+    assert lm_head_needs_module_forward(model.lm_head)
+    _, w = lm_head_fake_quantize(model.lm_head, torch.randn(2, 4, H, dtype = torch.bfloat16))
+    assert w is None
+
+    # The real NVFP4 / MX matmul needs FP4 / MX tensor cores; stand in for it with a forward that differs from
+    # hidden @ weight.T, so a loss that skips the head's forward cannot match the stock one.
+    from unsloth_zoo.fused_losses.forward_adapter import unsloth_fused_lm_head_loss
+
+    head = model.lm_head
+    head.forward = lambda x: F.linear(x, head.weight.detach().float().round_(decimals = 1).to(x.dtype) * 0.5)
+    hidden = torch.randn(2, 8, H, dtype = torch.bfloat16)
+    labels = torch.randint(0, V, (2, 8))
+    with torch.no_grad():
+        loss = unsloth_fused_lm_head_loss(hidden, head, labels, torch_compile = False)
+        ref = _stock_loss(head, hidden, labels)
+        raw = F.cross_entropy(
+            F.linear(hidden, head.weight)[:, :-1].reshape(-1, V).float(), labels[:, 1:].reshape(-1)
+        )
+    assert abs(float(ref) - float(raw)) > 1e-3
+    torch.testing.assert_close(loss, ref, rtol = 1e-4, atol = 1e-4)
+
+    peft = pytest.importorskip("peft")
+    wrapped = peft.utils.other.ModulesToSaveWrapper(model.lm_head, "default")
+    assert lm_head_needs_module_forward(wrapped)
