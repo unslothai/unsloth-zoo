@@ -2229,6 +2229,37 @@ def _prompt_tokenizer(dataset, tokenizer, formatting_func):
     return tokenizer
 
 
+def _clip_packed_lengths(example, limit, keep_end):
+    lengths = example["seq_lengths"]
+    if not lengths or len(example["input_ids"]) <= limit or sum(lengths) != len(example["input_ids"]):
+        return {"seq_lengths": lengths}
+    kept, left = [], limit
+    for n in (reversed(lengths) if keep_end else lengths):
+        if left <= 0:
+            break
+        kept.append(min(n, left))
+        left -= kept[-1]
+    return {"seq_lengths": kept[::-1] if keep_end else kept}
+
+
+def _clip_packed_rows(dataset, args, packing):
+    """TRL cuts input_ids / labels of a pre-packed row (trl pack_dataset) to max_length but keeps its document
+    lengths, so the collator builds position_ids for the uncut row (IndexError, or shifted labels when padded). The
+    GPU route leaves such rows uncut; here the lengths are cut with the tokens, keeping max_length."""
+    columns = getattr(dataset, "column_names", None) or ()
+    limit = getattr(args, "max_length", None)
+    if (
+        packing
+        or not limit
+        or "seq_lengths" not in columns
+        or "input_ids" not in columns
+        or str((getattr(dataset, "format", None) or {}).get("type", "")).lower() == "custom"
+    ):
+        return dataset
+    keep_end = getattr(args, "truncation_mode", "keep_start") == "keep_end"
+    return dataset.map(_clip_packed_lengths, fn_kwargs = {"limit": limit, "keep_end": keep_end})
+
+
 def _make_cpu_sft_trainer(base):
     if getattr(base, "_unsloth_cpu", False):
         return base
@@ -2314,6 +2345,7 @@ def _make_cpu_sft_trainer(base):
                 dataset = _drop_prompt_without_completion(dataset, processing_class, args, formatting_func)
                 dataset = _tokenize_text_rows(dataset, processing_class, args, formatting_func)
                 dataset, args = _completion_eos_beside_text(dataset, processing_class, args, formatting_func)
+                dataset = _clip_packed_rows(dataset, args, packing)
             processing_class = _prompt_tokenizer(dataset, processing_class, formatting_func)
             return super()._prepare_dataset(dataset, processing_class, args, packing, formatting_func, dataset_name)
 
