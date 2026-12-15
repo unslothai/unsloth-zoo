@@ -7376,7 +7376,7 @@ class _PlainMoE:
         self.last.update(template = [*self.geometry[1], ("DR", down_rows)], grid = (32 * (self.hidden // down_rows), slots, rows),
                          output_shapes = [self.shape])
         self.union, self.union_verdict = None, None
-        if self.union_down and rows >= _UNION_DOWN_MIN_ROWS:
+        if self.union_down and _UNION_DOWN_MIN_ROWS <= rows <= 8:   # a tile holds 8 routes, one per B column
             routes, top, simdgroups = rows * self.top_k, self.top_k, _UNION_DOWN_SIMDGROUPS
             r_down, c_down = self.projections[2], self.projections[5]
             common = [("T", self.dtype), ("H", self.hidden), ("I", self.width), ("TOP", top), ("ROWS", rows)]
