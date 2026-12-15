@@ -2323,7 +2323,7 @@ class SpeculativeEngine:
             plan = replace(plan, tree = logits.shape[1])
         try:
             with mx.stream(self._stream):
-                tree_logits = logits[0]
+                tree_logits = logits.squeeze(0)
                 target = self._greedy_tree_target(row, tree_logits)
                 if target is None:
                     if row.processors:
@@ -2339,7 +2339,8 @@ class SpeculativeEngine:
                 path, walked = draft_tree_accept(tree, target)
             mx.async_eval(target, path, walked, *([] if scores is None else [scores]))
             with mx.stream(self._stream):
-                self.drafter.predraft(draft, mx.take(hidden[0], path, axis = 0), walked[0], target[walked[1]])
+                tree_hidden = hidden.squeeze(0)
+                self.drafter.predraft(draft, mx.take(tree_hidden, path, axis = 0), walked[0], target[walked[1]])
             if not (self._exact or _verify_nax_gpu()):
                 mx.async_eval(tree_index_rows(self._cache))
             mx.eval(target, path, walked, tree.rank, tree.tokens, *([] if scores is None else [scores]))
@@ -2359,7 +2360,7 @@ class SpeculativeEngine:
                 with mx.stream(self._stream):
                     push_hidden = (None if getattr(draft, "predrafted", None) is not None
                                    and type(self.drafter).push is ContextDrafter.push
-                                   else mx.take(hidden[0], mx.array(rows[: len(taken)], mx.int32), axis = 0))
+                                   else mx.take(tree_hidden, mx.array(rows[: len(taken)], mx.int32), axis = 0))
                     self.drafter.push(draft, taken, push_hidden)
             with mx.stream(self._stream), _defer_gdn_replay(deferred):
                 self.drafter.prefetch([None if row.finished else draft])
