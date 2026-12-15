@@ -14,12 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Gemma3 attention patch under offload hooks: q_norm / k_norm weights live off device until their own call.
-
-diffusers leaf-level group offloading and accelerate cpu_offload move a module's weight onto the execution device
-only inside that module's forward. The compiled prepare() used to read q_norm.weight directly, so it saw the
-offloaded copy (cpu or meta) and Dynamo failed with "Tensor on device cpu is not on the expected device cuda:0".
-"""
+"""Compiled prepare() must not read q_norm/k_norm weights that offload hooks keep off device."""
 
 import os
 import subprocess
