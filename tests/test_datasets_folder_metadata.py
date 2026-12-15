@@ -14,7 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CVE-2026-66007: folder dataset metadata `file_name` must stay inside the dataset dir."""
+"""Folder dataset metadata `file_name` must stay inside the dataset dir."""
 
 import json
 import os

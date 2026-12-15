@@ -5217,7 +5217,7 @@ def _reinstall_converter_deps(python_exe, print_output = False):
 
 
 def _require_safe_bin_checkpoint_load(input_folder):
-    # torch < 2.6 runs code from a crafted pickle even with weights_only=True (CVE-2025-32434). Both the MTP inspection
+    # torch < 2.6 runs code from a crafted pickle even with weights_only=True. Both the MTP inspection
     # below and llama.cpp's converter (same interpreter) torch.load a `.bin`-only checkpoint, so refuse it here, once.
     # Safetensors folders (every Unsloth save) and torch >= 2.6 are unaffected.
     input_folder = Path(input_folder)
