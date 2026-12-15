@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""With `kernels` installed (a transformers dependency from 5.25), `@use_kernel_forward_from_hub` turns a modeling
-file's function such as apply_rotary_pos_emb into an nn.Module `Func`. The compiler could not read its source, so
-RoPE stopped being compiled and Unsloth's logits moved against the same model without `kernels`."""
-
 import functools
 import json
 import os
@@ -49,8 +45,6 @@ def test_kernels_func_original_unwraps_plain_function():
     here = SimpleNamespace(__name__ = __name__)
     wrapped = _func_module(apply_rotary_pos_emb)
     assert _kernels_func_original(wrapped, here, "apply_rotary_pos_emb") is apply_rotary_pos_emb
-    # Another name, another module, a plain function or a functools.wraps wrapper (the
-    # use_kernel_func_from_hub_with_fallback shape) are returned unchanged.
     assert _kernels_func_original(wrapped, here, "rotate_half") is wrapped
     assert _kernels_func_original(wrapped, SimpleNamespace(__name__ = "other"), "apply_rotary_pos_emb") is wrapped
     assert _kernels_func_original(apply_rotary_pos_emb, here, "apply_rotary_pos_emb") is apply_rotary_pos_emb
@@ -62,7 +56,6 @@ def test_kernels_func_original_unwraps_plain_function():
     hub = _func_module(fallback)
     assert _kernels_func_original(hub, here, "apply_rotary_pos_emb") is hub
 
-    # State space / short convolution entry points are left as transformers ships them.
     def mamba_scan_forward(x):
         return x
 
