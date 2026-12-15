@@ -236,7 +236,8 @@ def test_repack_target_releases_plans_adopted_into_an_open_scope(monkeypatch):
         _equal(experts.plain(block, x, lambda: reference), reference)   # rebuilt as a fresh scope would
 
 
-def test_plain_moe_qwen4_checks_batched_rows_apart_from_a_settled_verify_width():
+def test_plain_moe_qwen4_checks_batched_rows_apart_from_a_settled_verify_width(monkeypatch):
+    monkeypatch.setattr(fusion, "_verify_nax_gpu", lambda: True)
     block, x = _plain_qwen4(256), mx.random.normal((3, 1, 512)).astype(mx.bfloat16)
     reference = mx.concatenate([block(x[i:i + 1]) for i in range(3)])
     mx.eval(reference)
@@ -244,10 +245,13 @@ def test_plain_moe_qwen4_checks_batched_rows_apart_from_a_settled_verify_width()
         experts = block._unsloth_moe_routed
         _equal(experts.verify(block, x.reshape(1, 3, 512), lambda: reference.reshape(1, 3, 512)), reference.reshape(1, 3, 512))
         assert experts.verify_plans[3].verdict is True
+        assert experts.verify_plans[3].first["threadgroup"] == (32, 1, 1)
+        assert experts._width_plan(block, 4, batched = True).first["threadgroup"] == (32, 4, 1)
     with fusion.inference_scopes(block):
         experts, off = block._unsloth_moe_routed, reference + 1   # a native graph that disagrees at the batched shape
         _equal(experts.batch(block, x, lambda: off), off)
         assert experts.batch_plans[3].verdict is False and experts.batch(block, x, lambda: off) is None
+        assert experts.batch_plans[3].first["threadgroup"] == (32, 4, 1)
     with fusion.inference_scopes(block):
         experts = block._unsloth_moe_routed
         _equal(experts.batch(block, x[:2], lambda: reference[:2]), reference[:2])

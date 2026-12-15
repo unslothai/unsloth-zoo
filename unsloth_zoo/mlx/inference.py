@@ -7302,7 +7302,7 @@ _PLAIN_MOE_VERDICTS = {}
 
 
 class _PlainMoE:
-    def __init__(self, block, experts, bindings, rows = 1):
+    def __init__(self, block, experts, bindings, rows = 1, *, batched = False):
         self.block, self.mlp = block, experts.mlp
         common = block.shared_expert
         self.projections = (self.mlp.gate_proj, self.mlp.up_proj, self.mlp.down_proj,
@@ -7377,6 +7377,7 @@ class _PlainMoE:
         last_template = [*common_template, ("DBITS", r_down.bits), ("DGS", r_down.group_size), ("DFAST", is_fast(r_down, self.width)),
                          ("CDBITS", c_down.bits), ("CDGS", c_down.group_size), ("CDFAST", is_fast(c_down, self.width))]
         self.tiles = (_PLAIN_MOE_DECODE_TILES, _PLAIN_MOE_VERIFY_TILES)
+        self.single_simd = r_gate.bits == 4 and _verify_nax_gpu()
         router_weight, experts_count = self.weights_router[0], block.num_experts
         tiles = _PLAIN_MOE_ROUTER_TILES
         self.router_tiles = (tiles if tiles is not None and not self.router_quantized and router_weight.dtype == self.dtype
@@ -7389,24 +7390,24 @@ class _PlainMoE:
                          output_shapes = [(1, 1, self.hidden)], output_dtypes = [self.dtype])
         router_quant = (self.router.bits, self.router.group_size, self.router.mode) if self.router_quantized else None
         self.geometry = (tuple(self.first["template"]), tuple(self.last["template"]), self.tiles, self.router_tiles, self.class_ids,
-                         *((t.dtype, t.shape) for t in self.weights_router), router_quant)
+                         *((t.dtype, t.shape) for t in self.weights_router), router_quant, self.single_simd)
         routed = tuple(tuple(t[:self.top_k] for t in group) for group in self.weights[:3])
         mx.eval(routed)
         self.first_weights = (*routed[0], *routed[1], *self.weights[3], *self.weights[4], *self.weights[6])
         self.last_weights = (*routed[2], *self.weights[5])
         self.union_down = (all(p.group_size in (32, 64, 128) for p in (r_down, c_down)) and not self.width % 64
                            and not self.hidden % (8 * _UNION_DOWN_SIMDGROUPS) and _union_down_kernels() is not None)
-        self.configure_rows(rows)
+        self.configure_rows(rows, batched)
 
-    def for_rows(self, rows):
+    def for_rows(self, rows, *, batched = False):
         # Constants and bindings are shared; launch dictionaries and real-input verdicts belong to each width.
         plan = copy.copy(self)
         plan.first, plan.last = dict(self.first), dict(self.last)
         plan.verdict, plan.stale = None, False
-        plan.configure_rows(rows)
+        plan.configure_rows(rows, batched)
         return plan
 
-    def configure_rows(self, rows):
+    def configure_rows(self, rows, batched):
         self.shape = (1, rows, self.hidden)
         self.key = (self.geometry, rows)
         self.gate_up, self.down, self.route = _plain_moe_kernels(rows > 1)
@@ -7426,6 +7427,8 @@ class _PlainMoE:
                             if self.router_quantized else None)
         slots = self.top_k + 1
         rows_per_simdgroup, simdgroups, down_rows = self.tiles[rows > 1]
+        if self.single_simd and not batched and 3 <= rows <= 4:
+            simdgroups = 1
         base = self.geometry[0]
         self.first.update(template = [*base, ("GR", rows_per_simdgroup), ("GSG", simdgroups)],
                           grid = (32 * (self.width // (rows_per_simdgroup * simdgroups)), simdgroups * slots, rows),
@@ -7579,7 +7582,7 @@ def _plain_moe_routes(experts, top_k):
             and experts % 128 == 0 and 0 < top_k < min(32, experts) and experts <= 1024)
 
 
-def _plain_moe_plan(block, experts, rows = 1):
+def _plain_moe_plan(block, experts, rows = 1, *, batched = False):
     if (os.environ.get("UNSLOTH_MLX_PLAIN_MOE", "1") == "0" or _plain_moe_kernels() is None
             or getattr(type(block), "_unsloth_router_native", type(block)).__module__ != "mlx_vlm.models.qwen4_exp.language"
             or not _plain_moe_routes(block.num_experts, block.top_k)
@@ -7677,7 +7680,7 @@ def _plain_moe_plan(block, experts, rows = 1):
                 or (rows > 1 and (not _rows_packed(router.weight)
                                   or esv is None or getattr(esv, "exact_speculative_verify_weight", None) is None))):
             return None
-    return _PlainMoE(block, experts, bindings, rows)
+    return _PlainMoE(block, experts, bindings, rows, batched = batched)
 
 
 @contextmanager
@@ -7835,7 +7838,8 @@ class _RoutedExperts:
                 if existing is not None and any(_stock_call(p, rows) not in stock
                                                 for p in (*existing.projections[3:], existing.router)):
                     existing = None
-                plan = existing.for_rows(rows) if existing is not None else _plain_moe_plan(block, self, rows)
+                plan = (existing.for_rows(rows, batched = batched) if existing is not None else
+                        _plain_moe_plan(block, self, rows, batched = batched))
                 if plan is not None and batched:
                     plan.key += ("batch",)
                 plans[rows] = plan
