@@ -1,5 +1,6 @@
 #include <ATen/ATen.h>
 #include <c10/core/DeviceGuard.h>
+#include <torch/csrc/autograd/functions/utils.h>
 #include <torch/library.h>
 #include <torch_npu/csrc/core/npu/NPUCachingAllocator.h>
 #include <torch_npu/csrc/core/npu/NPUFormat.h>
@@ -27,6 +28,10 @@ std::optional<at::Tensor> rms_norm(const at::Tensor& x, const at::Tensor& weight
         x.dim() == 0 || x.size(-1) != 2048 || weight.sizes() != at::IntArrayRef({2048}) ||
         x.numel() == 0 || x.numel() / 2048 > 98304 || weight.requires_grad() ||
         at::GradMode::is_enabled() || !(static_cast<float>(eps) > 0 && eps <= 0.001))
+        return std::nullopt;
+    // no_grad allows forward AD. Delegate dual inputs to the original operation.
+    if (!c10::InferenceMode::is_enabled() &&
+        (torch::autograd::isFwGradDefined(x) || torch::autograd::isFwGradDefined(weight)))
         return std::nullopt;
     c10::DeviceGuard guard(x.device());
     const char* soc = aclrtGetSocName();

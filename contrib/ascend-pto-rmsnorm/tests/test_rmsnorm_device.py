@@ -81,3 +81,16 @@ def test_cross_stream_input_lifetime(backend):
             torch.zeros(2048, dtype=torch.bfloat16, device="npu")
         producer.wait_stream(consumer)
         torch.testing.assert_close(y, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("index", range(2))
+def test_forward_ad_falls_back(backend, index):
+    torch, op = backend
+    ad = torch.autograd.forward_ad
+    with torch.no_grad(), ad.dual_level():
+        x = torch.ones((1, 4, 2048), device="npu", dtype=torch.bfloat16)
+        args = [x, torch.ones_like(x[0, 0])]
+        args[index] = ad.make_dual(args[index], torch.ones_like(args[index]))
+        assert ad.unpack_dual(args[index]).tangent is not None
+        assert torch.ops.unsloth_pto_rmsnorm.forward(*args, 1e-6) is None
+        assert op(*args, 1e-6) is None
