@@ -2100,6 +2100,29 @@ def _tokenize_text_row(example, tokenizer, field, eos, ends, auto_eos):
     return {"input_ids": tokenizer(text, add_special_tokens = add_special_tokens)["input_ids"]}
 
 
+def _drop_prompt_without_completion(dataset, processing_class, args, formatting_func):
+    """Drop an unpaired `prompt` beside messages/text: TRL would read it as half a pair (KeyError 'completion')."""
+    from transformers import PreTrainedTokenizerBase
+    field = getattr(args, "dataset_text_field", None) or "text"
+    if (
+        formatting_func is not None
+        or not isinstance(processing_class, PreTrainedTokenizerBase)
+        or (getattr(args, "dataset_kwargs", None) or {}).get("skip_prepare_dataset")
+        or field == "prompt"
+    ):
+        return dataset
+    first = next(iter(dataset), {})
+    if "prompt" not in first or "completion" in first or "input_ids" in first:
+        return dataset
+    messages = first.get("messages")
+    if not (
+        isinstance(messages, list) and messages and isinstance(messages[0], dict) and "role" in messages[0]
+        or "messages" not in first and isinstance(first.get(field), str)
+    ):
+        return dataset
+    return dataset.remove_columns("prompt")
+
+
 def _tokenize_text_rows(dataset, processing_class, args, formatting_func):
     """Text rows tokenized as the GPU route's sft_prepare_dataset: no second BOS on text starting with one, no EOS
     after a trailing special token (ChatML ends `<|im_end|>\n`). TRL still builds labels, truncates and packs."""
@@ -2288,6 +2311,7 @@ def _make_cpu_sft_trainer(base):
         def _prepare_dataset(self, dataset, processing_class, args, packing, formatting_func, dataset_name):
             from unsloth_zoo.dataset_utils import rank_zero_first
             with rank_zero_first(dataset):
+                dataset = _drop_prompt_without_completion(dataset, processing_class, args, formatting_func)
                 dataset = _tokenize_text_rows(dataset, processing_class, args, formatting_func)
                 dataset, args = _completion_eos_beside_text(dataset, processing_class, args, formatting_func)
             processing_class = _prompt_tokenizer(dataset, processing_class, formatting_func)
