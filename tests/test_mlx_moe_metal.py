@@ -1855,14 +1855,16 @@ def test_grouped_codes_preserve_finite_exponents(gate_exp, down_exp, x_exp, spik
 def test_wide_grouped_gate_up_serves_fast_verify_blocks_with_each_routes_bits(bits, down, monkeypatch):
     monkeypatch.setattr(fusion, "_verify_nax_available", lambda: True)
     options = fusion._grouped_verify_options
-    assert [options(rows, bits, (down or (bits,))[0], True)[2] for rows in (6, 7, 8, 16, 17)] == [False, True, True, True, False]
+    assert [options(rows, bits, (down or (bits,))[0], True)[2] for rows in (5, 6, 7, 8, 16, 17)] == [
+        False, down is not None, True, True, True, False]
+    assert not options(6, 4, 4, True)[2] and not options(6, 8, 5, True)[2] and not options(6, 4, 5, False)[2]
     assert not options(8, bits, bits, False)[2] and not options(8, 3, 5, True)[2]
     assert options(16, 3, 5, True)[0] and not options(17, 3, 5, True)[0]   # half codes through 16 rows
     mlp = _expert_block(vlm_qwen, (bits, "affine", 64), mx.bfloat16, down = down).switch_mlp
     tensors = tuple(map(fusion._projection_tensors, (mlp.gate_proj, mlp.up_proj, mlp.down_proj)))
     gate_up, launches = fusion._grouped_gate_up, []
     monkeypatch.setattr(fusion, "_grouped_gate_up", lambda *opts: lambda **kw: launches.append(opts) or gate_up(*opts)(**kw))
-    for rows in (5, 8, 12):   # twelve experts for eight routes a row: tiles of one and two routes
+    for rows in (5, 6, 8, 12):   # twelve experts for eight routes a row: tiles of one and two routes
         x = mx.random.normal((rows, 1, 512)).astype(mx.bfloat16)
         inds = mx.argsort(mx.random.uniform(shape = (rows, 1, 12)), axis = -1)[..., :8].astype(mx.uint32)
         scores = mx.softmax(mx.random.normal(inds.shape), axis = -1).astype(mx.bfloat16)
@@ -1870,17 +1872,23 @@ def test_wide_grouped_gate_up_serves_fast_verify_blocks_with_each_routes_bits(bi
         expected = fusion._grouped_routed(*args[:-2])
         _identical(fusion._grouped_routed(*args, True), expected)
         _identical(fusion._grouped_routed(*args, False), expected)
-    assert launches == ([(True, True, True), (True, False, True)] if down else [(False, True, False)]) * 3
+    assert launches == ([(True, True, True), (True, False, True)] if down else [(False, True, False)]) * 4
 
 
-@pytest.mark.parametrize("reject", [None, "rounding", "missing"])
-def test_fast_verify_down_reads_whole_five_bit_codes_after_admission(monkeypatch, reject):
+@pytest.mark.parametrize("reject", [None, "rounding", "missing", "prepared"])
+@pytest.mark.parametrize("rows", [6, 8])
+def test_fast_verify_down_reads_whole_five_bit_codes_after_admission(monkeypatch, reject, rows):
     layer = _moe_layer(32, down = (5, 64), decoder = True, seed = 7)
     verifier, _ = _scoped_verifier(monkeypatch, "direct_down", nax = True, qmv_rows = True)
     monkeypatch.setattr(fusion, "_verify_nax_available", lambda: True)
     for name in ("_VERIFY_VERDICTS", "_MOE_GROUPED_CHOICES", "_SCOPED_MOE_FFN_GRAPHS"):
         monkeypatch.setattr(fusion, name, {})
     close = fusion.attention.rounding_close
+    if reject == "prepared":
+        probe = Mock(return_value = False)
+        monkeypatch.setattr(fusion, "_grouped_routed_matches", probe)
+        routed = Mock(wraps = fusion._routed_down)
+        monkeypatch.setattr(fusion, "_routed_down", routed)
     if reject == "rounding":
         monkeypatch.setattr(fusion.attention, "rounding_close", lambda *a: False)
     kernel, calls = fusion._grouped_down_kernel, []
@@ -1888,15 +1896,24 @@ def test_fast_verify_down_reads_whole_five_bit_codes_after_admission(monkeypatch
         calls.append((fusion._SCOPED_MOE_TRACE.get(), direct))
         return None if direct and reject == "missing" else kernel(half_codes, direct)
     monkeypatch.setattr(fusion, "_grouped_down_kernel", observed)
-    hidden, residual = [mx.random.normal((1, 8, 1536)).astype(mx.bfloat16) for _ in range(2)]
+    gate = Mock(wraps = fusion._grouped_gate_up)
+    monkeypatch.setattr(fusion, "_grouped_gate_up", gate)
+    hidden, residual = [mx.random.normal((1, rows, 1536)).astype(mx.bfloat16) for _ in range(2)]
     with fusion.fused_residual_norm_handoff(layer), _routed_speculative(layer.mlp), fused_moe_gate_up(layer.mlp):
         plan = fusion._scoped_moe_ffn(verifier, layer, hidden)
         expected = plan(hidden, residual)
         mx.eval(expected)
+        if reject == "prepared":
+            routed.reset_mock()
+            _equal(plan(hidden, residual), expected)
+            probe.assert_called_once()
+            assert routed.called and not calls and not fusion._SCOPED_MOE_FFN_GRAPHS
+            return
         assert (False, True) in calls and calls[-1] == (False, False)
         actual = plan(hidden, residual)
         mx.eval(actual)
         assert calls[-1] == (True, not reject)
+        assert gate.called and all(call.args[1] for call in gate.call_args_list)
         if reject:
             _equal(actual, expected)
         assert close(actual, expected)

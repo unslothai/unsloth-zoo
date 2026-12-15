@@ -6561,8 +6561,6 @@ def _grouped_routed(x, inds, scores, shared, s, tensors, group_size, bits, down_
 
 _GROUPED_ROW_BITS_WITH_NAX = 20
 _GROUPED_THREE_BIT_ROWS_WITH_NAX = 3
-# Fast Verify blocks from this many rows read gate/up through grouped_dot_wide; narrower blocks lose by it.
-_GROUPED_WIDE_GATE_UP_MIN_ROWS = 7
 _WIDE_GATE_UP_ROWS = 4
 # Measured to here: wider Fast Verify blocks keep the half codes and the wide gate/up past the fused down's eight rows.
 _GROUPED_VERIFY_MAX_ROWS = 16
@@ -6573,7 +6571,8 @@ def _grouped_verify_options(rows, bits, down_bits, fast_verify):
         return False, False, False
     half_codes = 8 % bits != 0 or 8 % down_bits != 0
     combine = down_bits in (4, 5, 6)
-    return half_codes, rows <= _GROUPED_DOWN_SIMDS and combine, rows >= _GROUPED_WIDE_GATE_UP_MIN_ROWS and 8 % bits == 0
+    wide_gate_rows = 6 if (bits, down_bits) == (4, 5) else 7
+    return half_codes, rows <= _GROUPED_DOWN_SIMDS and combine, rows >= wide_gate_rows and 8 % bits == 0
 
 
 def _grouped_choice_key(base, operands, tensors, gate_quant, down_quant, options):
