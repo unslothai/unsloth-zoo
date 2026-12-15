@@ -1657,6 +1657,13 @@ class FastCPUModel:
         lora_dtype = _cpu_lora_dtype(kwargs.pop("lora_dtype", None))
         # PEFT 0.18 - 0.20 read the layer index as group(1), so a group in the pattern crashes them.
         layers_pattern = _non_capturing_layers_pattern(layers_pattern)
+        # Unsloth's own option (not a LoraConfig field): as on GPU, the last N layers unless layers_to_transform is set.
+        finetune_last_n_layers = kwargs.pop("finetune_last_n_layers", None)
+        if finetune_last_n_layers is not None and layers_to_transform is None:
+            total_layers = _total_transformer_layers(model)
+            if total_layers:
+                n = max(1, min(int(finetune_last_n_layers), total_layers))
+                layers_to_transform = list(range(total_layers - n, total_layers))
         if isinstance(model, PeftModel):
             # Reloaded LoRA checkpoint: a second get_peft_model would reset the saved adapter weights.
             _print("this model already has LoRA adapters, keeping them.")
@@ -1979,6 +1986,17 @@ def _non_capturing_layers_pattern(layers_pattern):
     if any(r is None for r in rewritten):
         return layers_pattern
     return rewritten[0] if isinstance(layers_pattern, str) else type(layers_pattern)(rewritten)
+
+
+def _total_transformer_layers(model):
+    """The decoder block count FastModel reads for finetune_last_n_layers (config, then its text_config)."""
+    config = getattr(model, "config", None)
+    for source in (config, getattr(config, "text_config", None)):
+        for key in ("num_hidden_layers", "n_layer", "n_layers", "num_layers"):
+            value = getattr(source, key, None)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                return value
+    return None
 
 
 def _cpu_layer_targets(model, targets, layers, pattern):

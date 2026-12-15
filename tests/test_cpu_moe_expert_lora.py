@@ -164,6 +164,16 @@ def test_layers_to_transform_scopes_the_expert_stacks():
                                                "model.layers.1.mlp.experts.gate_up_proj"]
 
 
+def test_finetune_last_n_layers_scopes_attention_and_expert_stacks():
+    model = _peft(_model("mixtral"), target_modules = ["q_proj", "v_proj", "gate_proj", "up_proj", "down_proj"],
+                  finetune_last_n_layers = 1)
+    assert sorted(_expert_wrappers(model)) == ["model.layers.1.mlp.experts.down_proj",
+                                               "model.layers.1.mlp.experts.gate_up_proj"]
+    assert {n.split(".lora_A")[0].replace("base_model.model.", "") for n, _ in model.named_parameters()
+            if ".lora_A" in n and "experts" not in n} == {"model.layers.1.self_attn.q_proj",
+                                                          "model.layers.1.self_attn.v_proj"}
+
+
 def test_attention_only_and_mlp_off_leave_experts_alone():
     assert not _expert_wrappers(_peft(_model("mixtral"), target_modules = ["q_proj", "v_proj"]))
     assert not _expert_wrappers(_peft(_model("mixtral"), finetune_mlp_modules = False))
