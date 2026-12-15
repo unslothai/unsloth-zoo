@@ -194,6 +194,18 @@ def test_float16_detection_ignores_fp32_norms():
     assert trainer_mod._model_computes_in_float16(_MixedPrecisionLM())
 
 
+@pytest.mark.parametrize("master, on", [("embedding", True), ("linear_head", False), (None, False)])
+def test_float16_detection_honors_full_module_output_cast(master, on):
+    from unsloth_zoo.mlx.loader import _cast_embedding_output
+    model = _MixedPrecisionLM()
+    model.embed = nn.Embedding(8, 64)
+    if master is not None:
+        # A plain Linear head gets the dtype mark but no output cast, so the decoder keeps the base dtype.
+        _cast_embedding_output(model.embed if master == "embedding" else model.lora, mx.float16)
+    model.freeze(keys=["layers"])
+    assert trainer_mod._model_computes_in_float16(model) is on
+
+
 def test_scale_backs_off_below_one():
     scaler = trainer_mod._Float16LossScaler(init_scale=1.0)
     scaler.advance(mx.array(False))

@@ -1188,6 +1188,11 @@ class _Float16LossScaler:
 
 
 def _model_computes_in_float16(model):
+    # A trained float32 embedding master of a float16 model still feeds the decoder float16 through its output cast.
+    for _, m in model.named_modules():
+        d = getattr(m, "_unsloth_full_module_dtype", None)
+        if d is not None and d == mx.float16 and getattr(type(m).__call__, "_unsloth_output_cast", False):
+            return True
     # Norms are excluded: training casts them to fp32 first, which would outvote MXFP4/MXFP8 models' fp16 weights.
     trainable = {name for name, _ in tree_flatten(model.trainable_parameters())}
     leaves = [(name, v) for name, v in tree_flatten(model.parameters())
