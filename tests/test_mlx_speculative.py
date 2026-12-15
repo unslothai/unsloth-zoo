@@ -63,6 +63,12 @@ def test_ngram_prefers_longer_then_newer_match():
     assert proposer.propose([2, 3, 4], 3) == []
     assert proposer.propose([7, 1, 2, 3, 4], 0) == []
     assert NgramProposer([1, 2, 3, 4], min_ngram = 4).propose([1, 2, 3, 4], 5) == []
+    assert NgramProposer([]).propose([1, 2, 3, 4], 1) == []
+    collisions = [9, -1, 50, 7, -1, 60, 8, -2, 70]
+    assert hash((-1,)) == hash((-2,))
+    for bound, token in ((1, 60), (0, 50), (-1, 60)):
+        proposer = NgramProposer(collisions, min_ngram = 1, max_candidates = bound)
+        assert proposer.propose([9, -1], 1) == [token]
 
 
 class _Machine:

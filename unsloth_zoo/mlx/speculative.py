@@ -89,21 +89,35 @@ class NgramProposer:
         self.min_ngram = int(min_ngram)
         self.max_extension = int(max_extension)
         self.max_candidates = int(max_candidates)
-        self._index: dict[tuple[int, ...], list[int]] = {}
+        # Link offsets instead of retaining a tuple and list per n-gram for cyclic GC to scan.
+        self._index: dict[int, int] = {}
+        self._previous = [0] * len(self.prompt)
         n = self.min_ngram
         for end in range(n, len(self.prompt)):
-            self._index.setdefault(tuple(self.prompt[end - n : end]), []).append(end)
+            key = hash(tuple(self.prompt[end - n : end]))
+            self._previous[end] = self._index.get(key, 0)
+            self._index[key] = end
 
     def propose(self, history: Sequence[int], limit: int) -> list[int]:
         """Up to ``limit`` tokens following the best prompt match of ``history``'s tail."""
         n = self.min_ngram
         if limit <= 0 or len(history) < n:
             return []
-        candidates = self._index.get(tuple(int(token) for token in history[-n:]))
+        tail = [int(token) for token in history[-n:]]
+        end = self._index.get(hash(tuple(tail)), 0)
+        candidates = []
+        while end:
+            if self.prompt[end - n : end] == tail:
+                candidates.append(end)
+                if len(candidates) == self.max_candidates:
+                    break
+            end = self._previous[end]
         if not candidates:
             return []
+        if self.max_candidates < 0:
+            del candidates[self.max_candidates :]
         best, best_extension = None, -1
-        for end in reversed(candidates[-self.max_candidates :]):
+        for end in candidates:
             extension = 0
             while (
                 extension < self.max_extension
