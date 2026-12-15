@@ -772,6 +772,34 @@ class LoraStats:
     fan_in_fan_out : bool = False   # checkpoint stores the weight (in, out): Conv1D, incl. bnb-quantized Conv1D
     experts_module : object = None  # ParamWrapper: the experts module holding the stack (below every wrapper)
     delta_transposed : object = None  # ParamWrapper: True if PEFT's per-expert delta is (B_e @ A_e).T, None if unknown
+    bias_already_merged : bool = False  # active adapter's lora_B_bias was already merged into base_layer.bias
+    merged_other_lora_biases : tuple = ()  # (alpha, lora_B_bias) for other merged adapters with lora_bias=True
+pass
+
+
+def _capture_merged_lora_biases(module, stats):
+    merged = getattr(module, "merged_adapters", None) or ()
+    if not merged:
+        return
+    active = _get_active_adapter(module)
+    lora_B = getattr(module, "lora_B", None)
+    scaling = getattr(module, "scaling", None)
+    lora_bias_flags = getattr(module, "lora_bias", None)
+    other = []
+    for adapter in merged:
+        if lora_B is None or adapter not in lora_B:
+            continue
+        b_bias = getattr(lora_B[adapter], "bias", None)
+        if b_bias is None:
+            continue
+        if isinstance(lora_bias_flags, dict) and not lora_bias_flags.get(adapter, False):
+            continue
+        if adapter == active:
+            stats.bias_already_merged = True
+        elif isinstance(scaling, dict) and adapter in scaling:
+            other.append((scaling[adapter], b_bias))
+    if other:
+        stats.merged_other_lora_biases = tuple(other)
 pass
 
 
@@ -923,6 +951,7 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
             lora_weights[name].alpha = _get_lora_scaling(module)
             lora_weights[name].parameter_name = getattr(module, "parameter_name", None)
             lora_weights[name].fan_in_fan_out = bool(getattr(module, "fan_in_fan_out", False))
+            _capture_merged_lora_biases(module, lora_weights[name])
             if lora_weights[name].parameter_name is not None:
                 # A wrapper over another wrapper gets no `.module` of its own: keep the experts module for the merge.
                 lora_weights[name].experts_module = _innermost_base_layer(module)
@@ -939,6 +968,7 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
             (hasattr(module, "active_adapters") or hasattr(module, "active_adapter")):
             lora_weights[name].alpha = _get_lora_scaling(module)
             lora_weights[name].parameter_name = getattr(module, "parameter_name", None)
+            _capture_merged_lora_biases(module, lora_weights[name])
             if lora_weights[name].parameter_name is not None:
                 lora_weights[name].experts_module = _innermost_base_layer(module)
                 lora_weights[name].delta_transposed = _paramwrapper_delta_transposed(module)
@@ -1089,13 +1119,19 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
                 stats = lora_weights[name]
                 state_dict[name + ".weight"]   = stats
                 bias = getattr(stats.module, "bias", None)
+                if bias is not None and stats.merged_other_lora_biases:
+                    bias_f32 = bias.float()
+                    for other_alpha, other_bias in stats.merged_other_lora_biases:
+                        bias_f32 = bias_f32 - other_alpha * other_bias.float()
+                    bias = bias_f32.to(bias.dtype)
                 if stats.lora_B_bias is not None and stats.lora_A is not None:
                     if bias is None:
                         raise RuntimeError(
                             f"Unsloth: cannot merge `{name}` trained with lora_bias=True because its "
                             "base layer has no bias. PEFT's own merge refuses this too."
                         )
-                    bias = (bias.float() + stats.alpha * stats.lora_B_bias.float()).to(bias.dtype)
+                    if not stats.bias_already_merged:
+                        bias = (bias.float() + stats.alpha * stats.lora_B_bias.float()).to(bias.dtype)
                 if bias is not None:
                     state_dict[name + ".bias"] = bias
                 continue
@@ -6873,6 +6909,7 @@ def merge_and_overwrite_lora(
         if getattr(stats.module, "modules_to_save", None) is not None
         or ("lora_only" in bias_modes and stats.lora_A is not None)
         or (stats.lora_B_bias is not None and stats.lora_A is not None)
+        or bool(stats.merged_other_lora_biases)
     }
     biases = defaultdict(lambda: None, {
         key[:-len(".bias")] : value for key, value in state_dict.items()
