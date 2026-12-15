@@ -234,6 +234,21 @@ def test_single_row():
     torch.testing.assert_close(s.double(), lp.gather(1, ids[:1]), rtol = 1e-5, atol = 1e-5)
 
 
+@pytest.mark.parametrize("lead, K", [((0,), 4), ((2, 0), 2), ((3,), 0), ((0,), 0)])
+def test_empty_rows_or_no_score_ids(lead, K):
+    torch.manual_seed(0)
+    w = (torch.randn(50, 16, device = DEV) * 0.3).requires_grad_()
+    h = torch.randn(*lead, 16, device = DEV, requires_grad = True)
+    t = torch.randint(0, 50, lead, device = DEV)
+    m, s = fl.fused_linear_logprobs(h, w, t, score_ids = torch.randint(0, 50, (*lead, K), device = DEV))
+    assert m.shape == lead and s.shape == (*lead, K)
+    (m.sum() + s.sum()).backward()
+    if h.numel() == 0:
+        assert torch.count_nonzero(w.grad) == 0
+    else:
+        torch.testing.assert_close(m, fl.fused_linear_logprobs(h.detach(), w.detach(), t), rtol = 0, atol = 0)
+
+
 def test_frozen_fp16_head_keeps_small_hidden_grad():
     w = torch.tensor([[18.0], [0.0]], dtype = torch.float16, device = DEV)
     zero = torch.zeros(2, dtype = torch.long, device = DEV)
