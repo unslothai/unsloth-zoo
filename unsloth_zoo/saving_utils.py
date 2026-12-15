@@ -651,7 +651,7 @@ pass
 
 
 def _is_packed_gguf_linear(module) -> bool:
-    """True for a packed GGUF linear or head. Reading `.weight` decodes the whole matrix, so check this before touching it."""
+    """True for a packed GGUF linear or head; reading its `.weight` decodes the whole matrix."""
     if module is None:
         return False
     params = getattr(module, "_parameters", None)

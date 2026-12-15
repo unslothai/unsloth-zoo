@@ -107,7 +107,7 @@ def _shape_numel(shape):
 
 
 def logical_numel(param, name = ""):
-    """Logical element count, not numel(): packed storage (bnb 4-bit, MXFP4, GGUF) makes numel() wrong."""
+    """Logical element count; numel() is wrong for packed storage."""
     try:
         shape = getattr(param, "_original_shape", None)
         if shape is not None:
