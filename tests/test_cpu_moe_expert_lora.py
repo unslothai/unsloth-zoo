@@ -35,6 +35,18 @@ def _config(arch):
         return transformers.GptOssConfig(**common, intermediate_size = 16, num_local_experts = 4,
                                          num_experts_per_tok = 2, sliding_window = 16,
                                          layer_types = ["sliding_attention", "full_attention"])
+    if arch == "qwen3_moe":
+        return transformers.Qwen3MoeConfig(**common, intermediate_size = 64, moe_intermediate_size = 16,
+                                           num_experts = 4, num_experts_per_tok = 2)
+    if arch == "qwen3_next":
+        if not hasattr(transformers, "Qwen3NextConfig"):
+            pytest.skip(reason = "this transformers has no Qwen3-Next model")
+        return transformers.Qwen3NextConfig(**common, intermediate_size = 64, moe_intermediate_size = 16,
+                                            shared_expert_intermediate_size = 16, num_experts = 4,
+                                            num_experts_per_tok = 2, linear_conv_kernel_dim = 4,
+                                            linear_key_head_dim = 8, linear_value_head_dim = 8,
+                                            linear_num_key_heads = 2, linear_num_value_heads = 4,
+                                            layer_types = ["linear_attention", "full_attention"])
     return transformers.LlamaConfig(**common, intermediate_size = 64)
 
 
@@ -117,6 +129,28 @@ def test_expert_lora_gradients_match_per_expert_loop_oracle(arch):
                                (module.lora_B["default"].weight.grad, factors[name][1].grad)):
             assert theirs.norm() > 0
             assert ((mine.double() - theirs).norm() / theirs.norm()).item() < 1e-4, name
+
+
+def test_packed_expert_targets_use_the_logical_shape():
+    bnb = pytest.importorskip("bitsandbytes", minversion = "0.48.0")
+    from unsloth_zoo.cpu.loader import _moe_expert_target_parameters as targets
+
+    model = _model("mixtral")
+    for layer in model.model.layers:
+        experts = layer.mlp.experts
+        for leaf in ("gate_up_proj", "down_proj"):
+            weight = getattr(experts, leaf)
+            packed = bnb.nn.Params4bit(weight.detach(), requires_grad = False, quant_type = "nf4").to("cpu")
+            assert packed.ndim == 2 and packed.quant_state is not None
+            packed._original_shape = weight.shape  # Set by the MoE Bnb4bitQuantize conversion.
+            setattr(experts, leaf, packed)
+
+    assert targets(model, ALL) == ["mlp.experts.gate_up_proj", "mlp.experts.down_proj"]
+    assert targets(model, ["down_proj"], layers = [1]) == ["model.layers.1.mlp.experts.down_proj"]
+    assert targets(model, ["q_proj", "v_proj"]) is None
+    for layer in model.model.layers:
+        del layer.mlp.experts.down_proj._original_shape
+    assert targets(model, ALL) == ["mlp.experts.gate_up_proj"]
 
 
 def test_down_proj_only_targets_only_the_down_stack():
@@ -261,3 +295,54 @@ def test_expert_adapter_save_reload_logits(tmp_path):
     assert len(_expert_wrappers(reloaded)) == 4
     with torch.no_grad():
         torch.testing.assert_close(reloaded(input_ids = ids).logits, expected, rtol = 0, atol = 1e-6)
+
+
+def _lora_linears(model):
+    return sorted(n.replace("base_model.model.", "", 1) for n, m in model.named_modules()
+                  if hasattr(m, "base_layer") and len(getattr(m, "lora_A", {})) and ".experts" not in n)
+
+
+# Qwen3-MoE / Qwen3-Next: PEFT's v5 MoE conversion maps the bare gate_proj / up_proj / down_proj names onto the
+# fused expert stacks. When lora_dropout / DoRA keep the stacks frozen, those names must not bring them back
+# as a ParamWrapper that raises; attention and shared-expert projections keep their LoRA.
+@pytest.mark.parametrize("arch", ["qwen3_moe", "qwen3_next"])
+@pytest.mark.parametrize("kwargs", [dict(lora_dropout = 0.05), dict(use_dora = True)],
+                         ids = ["lora_dropout", "use_dora"])
+def test_blocked_expert_stacks_stay_frozen_instead_of_raising(arch, kwargs, capsys):
+    reference = _lora_linears(_peft(_model(arch)))
+    model = _peft(_model(arch), **kwargs)
+    assert not _expert_wrappers(model)
+    assert "will NOT be trained" in capsys.readouterr().out
+    assert _lora_linears(model) == reference
+    if "lora_dropout" in kwargs:
+        assert {m.lora_dropout["default"].p for m in model.modules() if hasattr(m, "lora_dropout")
+                and "default" in m.lora_dropout} == {0.05}
+    else:
+        assert any(getattr(m, "use_dora", {}).get("default") for m in model.modules())
+    if arch == "qwen3_next":
+        assert sum(".shared_expert." in n for n in reference) == 2 * 3
+
+
+
+@pytest.mark.parametrize("arch", ["qwen3_moe", "qwen3_next"])
+@pytest.mark.parametrize("target", ["all-linear", r".*\.(q_proj|v_proj|down_proj)"], ids = ["all_linear", "regex"])
+def test_string_targets_keep_blocked_expert_stacks_frozen(arch, target, capsys):
+    model = _peft(_model(arch), target_modules = target, lora_dropout = 0.05)
+    assert not _expert_wrappers(model)
+    assert "will NOT be trained" in capsys.readouterr().out
+    names = _lora_linears(model)
+    assert any(n.endswith("q_proj") for n in names)
+    assert all(".experts" not in n for n in names)
+    assert any(".shared_expert." in n for n in names) == (arch == "qwen3_next")
+
+
+def test_blocked_mlp_only_targets_raise_a_clear_error():
+    with pytest.raises(ValueError, match = "names nothing else to train"):
+        _peft(_model("qwen3_moe"), target_modules = ["gate_proj", "up_proj", "down_proj"], lora_dropout = 0.05)
+
+
+def test_all_linear_with_blocked_stacks_reaches_replicated_layers():
+    model = _peft(_model("mixtral"), target_modules = "all-linear", lora_dropout = 0.05,
+                  layer_replication = [(0, 2), (1, 2)])
+    assert not _expert_wrappers(model)
+    assert {n.split(".")[2] for n in _lora_linears(model) if n.endswith("q_proj")} == {"0", "1", "2"}

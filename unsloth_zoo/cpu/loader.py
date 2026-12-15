@@ -1719,6 +1719,28 @@ class FastCPUModel:
                 blockers.append(f"init_lora_weights = {init_lora_weights!r}")
             if replicated:
                 blockers.append("layer_replication with layers_to_transform")
+            if blockers and isinstance(target_modules, str) and target_modules.lower() == "all-linear" and \
+                    _moe_expert_target_parameters(model, sorted(_MOE_MLP_LEAVES)):
+                # PEFT resolves "all-linear" to bare leaf names that its v5 MoE conversion maps onto the
+                # frozen stacks; pass the Linears as parent-qualified suffixes (replicated layers match too).
+                target_modules = _all_linear_suffixes(model)
+                expert_parameters = expert_parameters or _moe_expert_target_parameters(
+                    model, sorted(_MOE_MLP_LEAVES), None if replicated else layer_filter, layers_pattern,
+                    kwargs.get("exclude_modules"))
+            if isinstance(target_modules, list) and expert_parameters and blockers:
+                # The stacks stay frozen, but PEFT's transformers v5 MoE conversion would map the bare MLP
+                # leaves back onto them (a ParamWrapper that rejects lora_dropout / DoRA). Keep only the
+                # real dense / shared projections, as parent-qualified suffixes so layer filters still work.
+                leaves = _MOE_MLP_LEAVES.intersection(target_modules)
+                if leaves:
+                    live = {".".join(name.split(".")[-2:]) for name, _ in model.named_modules()
+                            if name.rsplit(".", 1)[-1] in leaves}
+                    target_modules = [t for t in target_modules if t not in leaves] + sorted(live)
+                if not target_modules:
+                    raise ValueError(
+                        f"Unsloth: {', '.join(blockers)} cannot apply to the stacked MoE expert weights "
+                        f"{expert_parameters}, and target_modules names nothing else to train. Drop "
+                        f"{'it' if len(blockers) == 1 else 'them'} to train the experts, or add attention modules.")
             if expert_parameters and blockers:
                 _print(f"{', '.join(blockers)} cannot apply to the stacked MoE expert weights "
                        f"{expert_parameters} (PEFT target_parameters), so they will NOT be trained. Drop "
@@ -1991,6 +2013,22 @@ _PARAM_WRAPPER_BLOCKERS = ("use_dora", "lora_bias", "fan_in_fan_out", "velora_co
                            "alora_invocation_tokens", "arrow_config", "monteclora_config", "use_bdlora")
 
 
+def _all_linear_suffixes(model):
+    """"all-linear" as parent-qualified suffixes of every nn.Linear except the output head, as PEFT selects them."""
+    output = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
+    return sorted({".".join(name.split(".")[-2:]) for name, module in model.named_modules()
+                   if isinstance(module, torch.nn.Linear) and module is not output})
+
+
+def _is_bnb_expert_stack(param):
+    # Bnb4bitQuantize stores packed bytes. ParamWrapper uses the logical shape recorded at conversion.
+    shape = getattr(param, "_original_shape", None)
+    if shape is None or len(shape) != 3 or getattr(param, "quant_state", None) is None:
+        return False
+    from peft.utils.integrations import get_bnb_param_type
+    return get_bnb_param_type(param) == "4bit"
+
+
 def _moe_expert_target_parameters(model, requested, layers = None, pattern = None, exclude_modules = None):
     """target_parameters for stacked expert weights named by requested MLP leaves; target_modules cannot reach them."""
     regex = requested if isinstance(requested, str) and requested not in _MOE_MLP_LEAVES else None
@@ -2009,8 +2047,10 @@ def _moe_expert_target_parameters(model, requested, layers = None, pattern = Non
         if isinstance(module, torch.nn.Linear) or module_name.rsplit(".", 1)[-1] != "experts":
             continue
         for param_name, param in module.named_parameters(recurse = False):
-            # Packed / low-bit stacks (GGUF blocks, fp8) cannot take a ParamWrapper delta.
-            if param.dim() >= 3 and param.is_floating_point() and not _is_low_bit_float(param.dtype):
+            # Other packed / low-bit stacks (GGUF blocks, fp8) cannot take a ParamWrapper delta.
+            if _is_bnb_expert_stack(param) or (
+                param.dim() >= 3 and param.is_floating_point() and not _is_low_bit_float(param.dtype)
+            ):
                 stacked.setdefault(param_name, []).append((module_name, param_name))
     if regex:
         return None  # PEFT may still reach them (its own MoE conversion); _warn_frozen_expert_stacks checks after
@@ -2053,7 +2093,7 @@ def _warn_frozen_expert_stacks(peft_model, requested):
             wrapped.add((id(module.get_base_layer()), module.parameter_name))
         elif ".experts" in f".{name}" and not isinstance(module, torch.nn.Linear):
             for n, p in module.named_parameters(recurse = False):
-                if p.dim() >= 3:
+                if p.dim() >= 3 or _is_bnb_expert_stack(p):
                     stacked[(id(module), n)] = n
     frozen = sorted({n for key, n in stacked.items() if key not in wrapped})
     if frozen:
