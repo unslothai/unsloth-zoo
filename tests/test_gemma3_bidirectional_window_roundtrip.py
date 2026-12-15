@@ -14,6 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+"""A bidirectional Gemma3 (EmbeddingGemma) config keeps its sliding window across save / reload."""
+
 import pytest
 
 pytest.importorskip("transformers")
