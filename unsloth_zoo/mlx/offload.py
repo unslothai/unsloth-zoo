@@ -693,6 +693,29 @@ class DiskEmbedding(nn.Module):
         if on_disk.any():
             self._read_uncached(shard[on_disk], local[on_disk], self._tables[0].buffers(int(on_disk.sum())))
 
+    def prepare(self, ids):
+        """`prefetch` ``ids``; with every table on disk, also return their rows for `prepared`."""
+        ids = np.array(ids, dtype = np.int64).reshape(-1)
+        if (self._cache is None or not ids.size or ids.min() < 0 or ids.max() >= self._offsets[-1]
+                or any(table.resident for table in self._tables)):
+            self.prefetch(ids)
+            return None
+        unique, inverse = np.unique(ids, return_inverse = True)
+        shard = np.searchsorted(self._offsets, unique, side = "right") - 1
+        buffers = self._tables[0].buffers(unique.size)
+        self._read(shard, unique - self._offsets[shard], buffers)
+        return ids, unique, inverse, buffers
+
+    def prepared(self, held, ids):
+        """The lookup of ``ids`` (int64, on the host) from `prepare`'s ``held``, as `__call__` returns it; None for other ids."""
+        if held is None or held[0].size != ids.size or not np.array_equal(held[0], ids.reshape(-1)):
+            return None
+        _, unique, inverse, buffers = held
+        values = self._dequantized([field.to_mx(buffer) for field, buffer in zip(self._tables[0].fields, buffers)])
+        if unique.size != ids.size or not np.array_equal(unique, held[0]):
+            values = values[mx.array(inverse.reshape(-1).astype(np.int32))]
+        return self._shaped(values, ids)
+
     def _lookup(self, unique):
         tables, offsets = self._tables, self._offsets
         shard = np.searchsorted(offsets, unique, side = "right") - 1

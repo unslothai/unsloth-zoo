@@ -20011,6 +20011,7 @@ def resident_ple_lookup(model, *, _modules = None):
 
 _PLE_AHEAD_TOKENS = 256
 _PLE_AHEAD_PROMPTS = "_unsloth_ple_ahead_prompts"
+_PLE_AHEAD_ROWS = "_unsloth_ple_ahead_rows"
 
 
 def _ple_host_ids(ngram, tokens, prefix):
@@ -20061,13 +20062,13 @@ def _ple_read_ahead(ngram, prompts, ids):
         if ahead.size:
             ctx = ngram.context_len
             prefix = np.concatenate([np.full(max(0, ctx - end), ngram.eos_token_id, np.int64), prompt[max(0, end - ctx):end]])
-            _ple_ahead_pool().submit(_ple_prefetch, ngram, ahead[None], prefix[None])
+            vars(ngram)[_PLE_AHEAD_ROWS] = _ple_ahead_pool().submit(_ple_prefetch, ngram, ahead[None], prefix[None])
         return
 
 
 def _ple_prefetch(ngram, tokens, prefix):
     try:
-        ngram.ngram_embedding.prefetch(_ple_host_ids(ngram, tokens, prefix))
+        return ngram.ngram_embedding.prepare(_ple_host_ids(ngram, tokens, prefix))
     except Exception as error:
         logger.debug("reading disk PLE rows ahead failed: %s", error)
 
@@ -20099,7 +20100,12 @@ def _ple_host_hashed(base, module, tokens, input_ids, cache):
             return None
     if cache is not None:
         cache.update_window(3, history, ctx)
-    embeddings = module.ngram_embedding(mx.array(ids))
+    ahead, embeddings = vars(module).pop(_PLE_AHEAD_ROWS, None), None
+    # One still reading is left to warm the row cache: it may be for other ids, and the lookup reads only misses.
+    if ahead is not None and ahead.done() and (held := ahead.result()) is not None:
+        embeddings = module.ngram_embedding.prepared(held, ids)
+    if embeddings is None:
+        embeddings = module.ngram_embedding(mx.array(ids))
     return embeddings.reshape(*embeddings.shape[:-2], -1)
 
 
@@ -20155,6 +20161,7 @@ def disk_ple_read_ahead(model, *, _modules = None):
                     del ngram._unsloth_ple_ahead_scopes
                     vars(ngram).pop(_PLE_AHEAD_PROMPTS, None)
                     vars(ngram).pop("_unsloth_ple_ahead_hash", None)
+                    vars(ngram).pop(_PLE_AHEAD_ROWS, None)
                     if type(ngram) is _ple_ahead_class(type(ngram).__base__):
                         ngram.__class__ = type(ngram).__base__
             if changed and not any("_unsloth_ple_ahead_scopes" in vars(n) for n in changed):
