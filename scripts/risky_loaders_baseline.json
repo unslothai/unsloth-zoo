@@ -447,6 +447,14 @@
       "reason": "Loads the fla package vendored inside unsloth_zoo."
     },
     {
+      "file": "unsloth_zoo/temporary_patches/gated_norm_fp16.py",
+      "rule": "dynamic-import",
+      "sink": "import_module",
+      "digest": "fea2047581ef8e72",
+      "count": 1,
+      "reason": "Imports transformers.models.<pkg>.modeling_<pkg> for the fixed _PACKAGES tuple, plus already-loaded unsloth_compiled_module copies from sys.modules."
+    },
+    {
       "file": "unsloth_zoo/temporary_patches/gdn_causal_conv1d.py",
       "rule": "dynamic-import",
       "sink": "import_module",
