@@ -29,7 +29,6 @@ pytestmark = pytest.mark.skipif(
 )
 
 T = 96
-# On a GPU host the gated delta net binds fla's Triton kernels, which cannot read CPU tensors.
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 # Overflows the norm input grad in float16; in_proj grads stay ~300x below that.
 LARGE_SCALE = 2.0 ** 19
@@ -173,15 +172,12 @@ def test_off_by_default(monkeypatch):
 
 
 def _fla_like_forward(self, x, g, residual = None, prenorm = False, residual_in_fp32 = False):
-    # fla's FusedRMSNormGated math: all in float32, one cast at the end (no input-dtype round trip).
     x32 = x.float()
     y = x32 * torch.rsqrt(x32.pow(2).mean(-1, keepdim = True) + self.eps) * self.weight.float()
     return (y * torch.nn.functional.silu(g.float())).to(x.dtype)
 
 
 class _FlaLikeRMSNormGated(torch.nn.Module):
-    """Stands in for fla's FusedRMSNormGated (eps, activation "swish", no bias) without Triton."""
-
     def __init__(self, hidden_size, eps):
         super().__init__()
         self.eps = eps
@@ -193,15 +189,12 @@ class _FlaLikeRMSNormGated(torch.nn.Module):
 
 
 def _kernelized(layer):
-    # What kernelize does with a Hub kernel layer: an instance-level forward on the existing module.
-    # On a GPU host with transformers 5.5 to 5.14 the norm is already fla's class (eps, no variance_epsilon).
     layer.norm.eps = gnorm._norm_eps(layer.norm)
     layer.norm.forward = MethodType(_fla_like_forward, layer.norm)
     return layer
 
 
 def _replaced(layer):
-    # What transformers 5.5 to 5.14 build when fla is importable: a different norm class.
     old = layer.norm
     new = _FlaLikeRMSNormGated(old.weight.shape[0], gnorm._norm_eps(old))
     layer.norm = new.to(device = old.weight.device, dtype = old.weight.dtype)

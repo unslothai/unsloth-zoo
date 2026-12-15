@@ -257,12 +257,7 @@ _ROUTED_FORWARDS = {}
 
 
 def _instance_norm_forward(norm):
-    """Patched forward to bind on a norm the class patch does not reach, or None.
-
-    transformers 5.5 to 5.14 build fla's FusedRMSNormGated (the bundled copy on CUDA + Triton) for Qwen3.5,
-    and transformers >= 5.24 kernelizes every load, binding the Hub fla FusedRMSNormGated forward on each
-    RMSNormGated instance. Both run the same gated RMSNorm, so the float16 backward applies once the math matches.
-    """
+    """Patched forward to bind on a norm the class patch does not reach, or None."""
     instance_forward = norm.__dict__.get("forward")
     if instance_forward is None:
         if getattr(type(norm).forward, _MARK, False):
@@ -326,7 +321,6 @@ def _make_layer_forward(original_forward):
         self.__dict__[_BOX] = box
         norm.__dict__[_BOX] = box
         if routed is not None:
-            # Only for this call; the kernelized (or replacement) forward is restored below.
             norm.__dict__["forward"] = MethodType(routed, norm)
         try:
             out = original_forward(self, hidden_states, *args, **kwargs)
