@@ -4,8 +4,6 @@
 
 """Refuse dangerous GitHub Actions trigger patterns at PR time.
 
-Flags three patterns from the TanStack Actions compromise:
-
 1.  `pull_request_target` -- runs a fork's workflow YAML against the BASE
     repo's secrets/permissions, letting the fork inject code into the base
     context. No safe use for public projects; use `pull_request` instead.

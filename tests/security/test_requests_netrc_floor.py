@@ -14,7 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Every dependency list must floor requests at 2.32.4 (.netrc credential leak)."""
 import pytest
 
 try:
