@@ -1287,9 +1287,7 @@ pass
 
 
 def _dispatches_attention_at_runtime(forward_source):
-    """True when an attention module's source reaches attention only through ``ALL_ATTENTION_FUNCTIONS``
-    (no direct ``scaled_dot_product_attention`` call), so the kernel follows the module's own config
-    ``_attn_implementation`` at runtime whatever the rest of the modeling file declares."""
+    """True when attention goes only through ``ALL_ATTENTION_FUNCTIONS``, with no direct SDPA call."""
     return (
         "ALL_ATTENTION_FUNCTIONS" in forward_source
         and "scaled_dot_product_attention" not in forward_source
@@ -7171,7 +7169,6 @@ def unsloth_compile_transformers(
     # Also check if it's an attention module
     gradient_checkpointed_modules = []
     scaled_dot_product_attention_modules = []
-    # Attention modules found SDPA-capable by the file-level marker; only these vote on supports_sdpa below.
     sdpa_capable_attention_modules = []
     full_attention_modules = []
     router_logit_cast_modules = []
@@ -7199,10 +7196,8 @@ def unsloth_compile_transformers(
         elif _dispatches_attention_at_runtime(source) and not any(
             module.endswith(x) for x in DISABLE_COMPILE_MODULES
         ):
-            # One `_supports_sdpa = False` anywhere in the file (Gemma 4's audio tower from transformers 5.20,
-            # Gemma 2 from 5.22 since SDPA drops its softcap) used to drop every attention module in it to stock
-            # code. A module that only calls ALL_ATTENTION_FUNCTIONS runs whatever its (sub-)config selected, so
-            # it keeps the fast path; it does not vote for SDPA support.
+            # ALL_ATTENTION_FUNCTIONS follows each module's (sub-)config, so a file-level
+            # `_supports_sdpa = False` must not drop them. They do not vote on supports_sdpa.
             scaled_dot_product_attention_modules.append(module)
         elif (
             "nn.functional.softmax" in source

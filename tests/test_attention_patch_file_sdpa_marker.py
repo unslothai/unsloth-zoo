@@ -14,14 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""One `_supports_sdpa = False` in a modeling file must not drop every attention module in it to stock code.
-
-transformers 5.20 added Gemma 4's audio tower (`_supports_sdpa = False`) to modeling_gemma4.py and 5.22 set
-Gemma 2 to `_supports_sdpa = False` (SDPA drops its softcap). The compiler checked the marker over the whole
-file, so Gemma4TextAttention and Gemma2Attention lost Unsloth's attention patch. Modules that only dispatch
-through ALL_ATTENTION_FUNCTIONS run whatever their config selected, so they keep the patch, and the patched
-forward must give the stock module's logits (eager, softcap kept)."""
-
 import json
 import os
 import subprocess
@@ -108,7 +100,6 @@ def test_dispatches_attention_at_runtime():
     assert _dispatches_attention_at_runtime(
         "attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(self.config._attn_implementation, eager)"
     )
-    # A direct SDPA call still needs the file to allow SDPA.
     assert not _dispatches_attention_at_runtime(
         "ALL_ATTENTION_FUNCTIONS\nout = torch.nn.functional.scaled_dot_product_attention(q, k, v)"
     )
