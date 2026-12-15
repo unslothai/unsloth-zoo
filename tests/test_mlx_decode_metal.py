@@ -2010,6 +2010,21 @@ def test_qwen4_gdn_prefill_kernels_match_mlx_vlm_bitwise(dtype, activation, monk
     assert decode._QWEN4_PREFILL_VERDICTS[("gdn prework", 2, 4, 128, 128, 4, False, False, dtype)] is True
     assert decode._QWEN4_PREFILL_VERDICTS[("gdn norm gate", 4, 128, dtype, activation == "sigmoid")] is True
     assert type(gdn) is qwen4.Qwen4ExpGatedDeltaNet and type(gdn.norm) is qwen4.Qwen4ExpRMSNormGated
+    spec, donor = decode._GDN_PREFILL_SPECS[0][0], qwen4.Qwen4ExpGatedDeltaNet(cfg)
+    nn.quantize(gdn, 64, 8, class_predicate = lambda path, _: path in ("in_proj_a", "in_proj_b"))
+    xq = (mx.random.normal((1, 256, 512)) * 0.5).astype(dtype)
+    exact = [(xq.astype(mx.float32) @ mx.dequantize(p.weight, p.scales.astype(mx.float32), p.biases.astype(mx.float32),
+                                                     64, 8).T).astype(dtype) for p in (gdn.in_proj_b, gdn.in_proj_a)]
+    off = lambda got: sum(int(mx.sum(g != e).item()) for g, e in zip(got, exact))
+    assert off(decode._gdn_prefill_gates(gdn, xq, spec)) <= off(gdn._project_gates(xq)) + exact[0].size // 50
+    del gdn.__dict__["_unsloth_gate_split"]
+    with decode.fused_qwen4_prefill(gdn):
+        y = gdn(xq, cache = ArraysCache(2))
+        held = gdn.__dict__["_unsloth_gate_split"]
+        gdn.__dict__["_unsloth_gate_split"] = held[:3] + (mx.zeros_like(held[3]), mx.zeros_like(held[4])) + held[5:]
+        assert not mx.array_equal(gdn(xq, cache = ArraysCache(2)), y).item()
+    monkeypatch.setattr(gdn, "_project_gates", donor._project_gates, raising = False)
+    _assert_same(decode._gdn_prefill_gates(gdn, x0, spec), donor._project_gates(x0))
 
     # Generalized head dims, conv_kernel_size, and non-Qwen4 GDN/RMSNormGated families match bitwise.
     if dtype == mx.bfloat16:

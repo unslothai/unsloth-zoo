@@ -1869,7 +1869,9 @@ class _GdnPrefillSpec(NamedTuple):
 _GDN_PREFILL_SPECS = (
     (_GdnPrefillSpec("mlx_vlm.models.qwen4_exp.language", "Qwen4ExpGatedDeltaNet", "mlx_vlm.models.qwen3_5.language",
                      False, False, True, False, True),
-     {"mlx_vlm.models.qwen4_exp.language": {"Qwen4ExpGatedDeltaNet": None, "Qwen4ExpGatedDeltaNet._normalize_qk": "d228724d7745492b"},
+     {"mlx_vlm.models.qwen4_exp.language": {"Qwen4ExpGatedDeltaNet": None, "Qwen4ExpGatedDeltaNet._normalize_qk": "d228724d7745492b",
+                                             "Qwen4ExpGatedDeltaNet._project_gates": "a0071695cd2db47d",
+                                             "_row_invariant_quantized_projection": "75dc4975ef847716"},
       "mlx_vlm.models.qwen3_5.language": {"Qwen3_5GatedDeltaNet.__call__": "f8deff65c803d4da"},
       "mlx.nn": {"silu": "78867fdb7e42731c", "Conv1d.__call__": "e6c4e02415104dd1"}}),
     (_GdnPrefillSpec("mlx_vlm.models.qwen3_5.language", "Qwen3_5GatedDeltaNet", "mlx_vlm.models.qwen3_5.language",
@@ -2757,6 +2759,49 @@ def _gdn_arrays_cache_ok(cache):
             and getattr(cache, "lengths", None) is None and getattr(cache, "left_padding", None) is None)
 
 
+def _split_gate_weights(module, dtype):
+    projections = (module.in_proj_b, module.in_proj_a)
+    epoch, sources = repack._live_epoch[0], []
+    for p in projections:
+        if (not isinstance(p, nn.QuantizedLinear) or "bias" in p or getattr(p, "mode", "affine") != "affine"
+                or getattr(p, "biases", None) is None):
+            return None
+        source = _read_unrepacked(lambda: _stock_source(p), lambda: repack.capture_source(p))
+        # Stock's gates take the promoted dtype of the activations and the affine parameters.
+        if source[4] is not None or source[0][0].ndim != 2 or any(a.dtype != dtype for a in source[0][1:]):
+            return None
+        sources.append(source)
+    arrays = tuple(a for s in sources for a in s[0])
+    held = module.__dict__.get("_unsloth_gate_split")
+    # In-place writers keep array identity but bump the repack epoch.
+    if held is None or held[1:3] != (dtype, epoch) or any(a is not b for a, b in zip(held[0], arrays)):
+        full = mx.concatenate([mx.dequantize(src[0][0], src[0][1].astype(mx.float32), src[0][2].astype(mx.float32),
+                                             group_size = src[1], bits = src[2], mode = "affine") for src in sources])
+        high = full.astype(dtype)
+        held = (arrays, dtype, epoch, high.T, (full - high.astype(mx.float32)).astype(dtype).T, projections[0].weight.shape[0])
+        with repack.publication_lock:
+            if all(repack.same_source(p, s[0]) for p, s in zip(projections, sources)):
+                module.__dict__["_unsloth_gate_split"] = held
+    return held
+
+
+def _gdn_prefill_gates(module, inputs, spec):
+    project = getattr(module, "_project_gates", None)
+    if project is None:
+        return module.in_proj_b(inputs), module.in_proj_a(inputs)
+    if (spec.module == "mlx_vlm.models.qwen4_exp.language" and type(project) is MethodType and project.__self__ is module
+            and inputs.dtype in (mx.bfloat16, mx.float16)):
+        language = _loaded_module(spec.module)
+        stock = getattr(language, spec.cls_name)._project_gates
+        if (project.__func__ is stock and stock.__globals__.get("_row_invariant_quantized_projection")
+                is language._row_invariant_quantized_projection
+                and (split := _split_gate_weights(module, inputs.dtype)) is not None):
+            # Like stock's per-row float32 reductions this rounds once (only the tiny low product rounds alone).
+            gates = mx.addmm(inputs @ split[4], inputs, split[3])
+            return gates[..., :split[5]], gates[..., split[5]:]
+    return project(inputs)
+
+
 def _gdn_prefill_call(module, inputs, mask, cache, native, spec):
     bindings = _GDN_PREFILL_BINDINGS.get(spec.module + "." + spec.cls_name)
     ck = module.conv_kernel_size
@@ -2785,7 +2830,7 @@ def _gdn_prefill_call(module, inputs, mask, cache, native, spec):
         if mixed_qkv.dtype != inputs.dtype:
             return native(module, inputs, mask = mask, cache = cache)
         z = module.in_proj_z(inputs).reshape(B, S, -1, module.head_v_dim)
-        b, a = module._project_gates(inputs) if hasattr(module, "_project_gates") else (module.in_proj_b(inputs), module.in_proj_a(inputs))
+        b, a = _gdn_prefill_gates(module, inputs, spec)
     if mixed_qkv.dtype != inputs.dtype:
         return native(module, inputs, mask = mask, cache = cache)
     hk, hv, dk, dv = module.num_k_heads, module.num_v_heads, module.head_k_dim, module.head_v_dim
@@ -2907,8 +2952,9 @@ def fused_qwen4_prefill(model, *, _modules = None):
     """Run hyper-connection reads and GDN prework/gated norm prefill calls as fused kernels.
 
     Calls of 32 or more token rows take kernels bit-identical to upstream, each layout and dtype compared on
-    its first use; decode, verify, training and any drifted body keep the native calls. Eligibility is
-    settled when the scope opens. `UNSLOTH_MLX_QWEN4_PREFILL=0` turns the route off.
+    its first use, but project Qwen4-Exp's GDN gates from split weights (a high-half matmul whose epilogue adds the
+    low-half product), as accurate as upstream's per-row reductions (prompt rows need not match one-token decoding);
+    decode, verify, training and any drifted body keep the native calls. Eligibility is settled when the scope opens. `UNSLOTH_MLX_QWEN4_PREFILL=0` turns the route off.
     """
     changed = []
     try:
