@@ -2125,6 +2125,34 @@ def test_cpu_sft_text_stream_without_columns_keeps_one_bos_and_one_eos(tmp_path,
     assert ids == labels == expected, (ids, labels)
 
 
+@pytest.mark.parametrize("case", ["clean", "mapped", "null", "field_prompt", "stream", "ended"])
+def test_cpu_sft_prompt_completion_keeps_completion_eos_beside_text_column(tmp_path, case):
+    """Dataset.map keeps the source `text` column: TRL's add_eos then gives EOS to that column (or the prompt) and
+    not the completion it tokenizes, or fails on a None. CPU matches the GPU route: prompt + completion + EOS."""
+    from datasets import Dataset, IterableDataset
+    rows = [{"prompt": "hi ", "completion": "there"}] * 4
+    config = {}
+    if case == "mapped":
+        dataset = Dataset.from_dict({"text": ["hi there"] * 4}).map(
+            lambda row: {"prompt": row["text"][:3], "completion": row["text"][3:]})
+    elif case == "null":
+        dataset = Dataset.from_list([{**row, "text": None} for row in rows])
+    elif case == "field_prompt":
+        dataset, config = Dataset.from_list(rows), {"dataset_text_field": "prompt"}
+    elif case == "stream":
+        def generate():
+            yield from [{**row, "text": "extra extra"} for row in rows]
+        dataset = IterableDataset.from_generator(generate)
+    elif case == "ended":
+        dataset = Dataset.from_list([{"prompt": "hi ", "completion": "there</s>", "text": "extra"}] * 4)
+    else:
+        dataset = Dataset.from_list(rows)
+    ids, labels, args = _cpu_sft_rows(tmp_path, dataset, **config)
+    assert ids == ["<s>", "hi", "there", "</s>"], ids
+    assert labels == [-100, -100, "there", "</s>"], labels
+    assert args.dataset_text_field == config.get("dataset_text_field", "text")
+
+
 @pytest.mark.parametrize("extra", [
     {"prompt": ["hi"], "completion": ["there"]},
     {"messages": [[{"role": "user", "content": "hi"}, {"role": "assistant", "content": "there"}]]},

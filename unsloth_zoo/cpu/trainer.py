@@ -2049,6 +2049,48 @@ def _tokenize_text_rows(dataset, processing_class, args, formatting_func):
     return dataset.map(_tokenize_text_row, **map_kwargs)
 
 
+def _append_completion_eos(example, eos):
+    completion = example["completion"]
+    if isinstance(completion, str) and not completion.endswith(eos):
+        example["completion"] = completion + eos
+    return example
+
+
+def _completion_eos_beside_text(dataset, processing_class, args, formatting_func):
+    """String prompt / completion rows that keep a text column (Dataset.map keeps its source): TRL's add_eos gives
+    the stop token to `dataset_text_field` (TRL < 0.23: `text`), not the completion it tokenizes, and fails on a None
+    text. The GPU route's sft_prepare_dataset tokenizes prompt + completion + EOS. Returns (dataset, args) for TRL."""
+    from transformers import PreTrainedTokenizerBase
+    field = getattr(args, "dataset_text_field", None) or "text"
+    columns = getattr(dataset, "column_names", None)
+    if formatting_func is not None or not isinstance(processing_class, PreTrainedTokenizerBase):
+        return dataset, args
+    if isinstance(columns, list) and not ({"prompt", "completion"} <= set(columns) and {field, "text"} & set(columns)):
+        return dataset, args
+    first = next(iter(dataset), {})
+    eos = processing_class.eos_token
+    drop = sorted(({field, "text"} - {"prompt", "completion"}) & set(first))
+    if (
+        not eos
+        or "input_ids" in first
+        or not isinstance(first.get("prompt"), str)
+        or not isinstance(first.get("completion"), str)
+        or not drop and field != "prompt"
+        # A tokenizer appending EOS itself already ends prompt + completion with it.
+        or processing_class("a")["input_ids"][-1:] == [processing_class.eos_token_id]
+    ):
+        return dataset, args
+    from copy import copy
+    from datasets import Dataset
+    map_kwargs = {"num_proc": args.dataset_num_proc} if isinstance(dataset, Dataset) else {}
+    # TRL ignores the text column for these rows (the GPU route drops it); TRL's add_eos would fail on a None.
+    dataset = dataset.map(_append_completion_eos, fn_kwargs = {"eos": eos}, remove_columns = drop or None, **map_kwargs)
+    # dataset_text_field = "prompt": TRL >= 0.23 reads add_eos's field from args (a copy, not the caller's).
+    args = copy(args)
+    args.dataset_text_field = "completion"
+    return dataset, args
+
+
 def _make_cpu_sft_trainer(base):
     if getattr(base, "_unsloth_cpu", False):
         return base
@@ -2132,6 +2174,7 @@ def _make_cpu_sft_trainer(base):
             from unsloth_zoo.dataset_utils import rank_zero_first
             with rank_zero_first(dataset):
                 dataset = _tokenize_text_rows(dataset, processing_class, args, formatting_func)
+                dataset, args = _completion_eos_beside_text(dataset, processing_class, args, formatting_func)
             return super()._prepare_dataset(dataset, processing_class, args, packing, formatting_func, dataset_name)
 
     # Pickled by reference: by value (TRL's tokenize map, dataset_num_proc > 1) fails on torch config modules.
