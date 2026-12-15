@@ -1,0 +1,263 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+import copy
+
+import pytest
+import torch
+
+ALL = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+
+def _config(arch):
+    import transformers
+    common = dict(vocab_size = 128, hidden_size = 32, num_attention_heads = 4, num_key_value_heads = 2, head_dim = 8,
+                  num_hidden_layers = 2, max_position_embeddings = 64, tie_word_embeddings = False)
+    if arch == "mixtral":
+        return transformers.MixtralConfig(**common, intermediate_size = 16, num_local_experts = 4,
+                                          num_experts_per_tok = 2)
+    if arch == "gpt_oss":
+        if not hasattr(transformers, "GptOssConfig"):
+            pytest.skip(reason = "this transformers has no GPT-OSS model")
+        return transformers.GptOssConfig(**common, intermediate_size = 16, num_local_experts = 4,
+                                         num_experts_per_tok = 2, sliding_window = 16,
+                                         layer_types = ["sliding_attention", "full_attention"])
+    return transformers.LlamaConfig(**common, intermediate_size = 64)
+
+
+def _model(arch):
+    from transformers import AutoModelForCausalLM
+    torch.manual_seed(0)
+    model = AutoModelForCausalLM.from_config(_config(arch), dtype = torch.float32)
+    if arch != "llama" and not any(p.dim() == 3 for n, p in model.named_parameters() if "experts" in n):
+        pytest.skip(reason = "transformers keeps per-expert Linears here, which PEFT reaches by module name")
+    return model
+
+
+def _expert_wrappers(model):
+    from peft.tuners.lora.layer import ParamWrapper
+    out = {}
+    for name, module in model.named_modules():
+        if isinstance(module, ParamWrapper):
+            base = name.replace("base_model.model.", "", 1).replace(".base_layer", "")
+            out[f"{base}.{module.parameter_name}"] = module
+    return out
+
+
+def _peft(model, **kwargs):
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    kwargs.setdefault("target_modules", ALL)
+    return FastCPUModel.get_peft_model(model, r = 4, lora_alpha = 8, use_gradient_checkpointing = False, **kwargs)
+
+
+@pytest.mark.parametrize("arch", ["mixtral", "gpt_oss"])
+def test_expert_stacks_get_lora(arch):
+    model = _peft(_model(arch))
+    wrapped = sorted(_expert_wrappers(model))
+    assert wrapped == [f"model.layers.{i}.mlp.experts.{leaf}" for i in (0, 1) for leaf in ("down_proj", "gate_up_proj")]
+
+
+@pytest.mark.parametrize("arch", ["mixtral", "gpt_oss"])
+def test_expert_lora_gradients_match_per_expert_loop_oracle(arch):
+    from torch.func import functional_call
+    base = _model(arch)
+    oracle = copy.deepcopy(base).double()
+    if hasattr(oracle, "set_experts_implementation"):
+        oracle.set_experts_implementation("eager")
+    else:
+        oracle.config._experts_implementation = "eager"
+    model = _peft(base)
+    generator = torch.Generator().manual_seed(1)
+    wrappers = _expert_wrappers(model)
+    assert len(wrappers) == 4
+    if not all(hasattr(m, "_did_swap_in_out_features") for m in wrappers.values()):
+        pytest.skip(reason = "PEFT before 0.19 has no ParamWrapper layout flag to build the reference delta from")
+    for module in wrappers.values():
+        weight = module.lora_B["default"].weight
+        with torch.no_grad():
+            weight.copy_(torch.randn(weight.shape, generator = generator) * 0.05)
+    ids = torch.randint(0, 128, (2, 12), generator = generator)
+    model.train()
+    loss = model(input_ids = ids, labels = ids).loss
+    loss.backward()
+
+    reference = dict(oracle.named_parameters())
+    factors, params = {}, {}
+    for name, module in wrappers.items():
+        a = module.lora_A["default"].weight.detach().double().requires_grad_(True)
+        b = module.lora_B["default"].weight.detach().double().requires_grad_(True)
+        factors[name] = (a, b)
+        experts = module.num_experts
+        equation = "o r e, e r i -> e o i" if module._did_swap_in_out_features else "o r e, e r i -> e i o"
+        delta = torch.einsum(equation, b.reshape(b.shape[0], -1, experts), a.reshape(experts, -1, a.shape[-1]))
+        params[name] = reference[name].detach() + module.scaling["default"] * delta
+    for name, module in model.named_modules():
+        if name.endswith(("q_proj", "k_proj", "v_proj", "o_proj")) and hasattr(module, "lora_A"):
+            key = name.replace("base_model.model.", "", 1) + ".weight"
+            update = module.lora_B["default"].weight @ module.lora_A["default"].weight
+            params[key] = reference[key].detach() + module.scaling["default"] * update.detach().double()
+    expected = functional_call(oracle, params, args = (), kwargs = dict(input_ids = ids, labels = ids), strict = False)
+    expected.loss.backward()
+    assert abs(loss.item() - expected.loss.item()) < 1e-5
+    for name, module in wrappers.items():
+        for mine, theirs in ((module.lora_A["default"].weight.grad, factors[name][0].grad),
+                               (module.lora_B["default"].weight.grad, factors[name][1].grad)):
+            assert theirs.norm() > 0
+            assert ((mine.double() - theirs).norm() / theirs.norm()).item() < 1e-4, name
+
+
+def test_down_proj_only_targets_only_the_down_stack():
+    model = _peft(_model("mixtral"), target_modules = ["q_proj", "down_proj"])
+    assert sorted(_expert_wrappers(model)) == [f"model.layers.{i}.mlp.experts.down_proj" for i in (0, 1)]
+
+
+def test_layers_to_transform_scopes_the_expert_stacks():
+    model = _peft(_model("mixtral"), layers_to_transform = [1])
+    assert sorted(_expert_wrappers(model)) == ["model.layers.1.mlp.experts.down_proj",
+                                               "model.layers.1.mlp.experts.gate_up_proj"]
+
+
+def test_attention_only_and_mlp_off_leave_experts_alone():
+    assert not _expert_wrappers(_peft(_model("mixtral"), target_modules = ["q_proj", "v_proj"]))
+    assert not _expert_wrappers(_peft(_model("mixtral"), finetune_mlp_modules = False))
+
+
+def test_explicit_target_parameters_are_kept():
+    model = _peft(_model("mixtral"), target_parameters = ["model.layers.0.mlp.experts.down_proj"])
+    assert sorted(_expert_wrappers(model)) == ["model.layers.0.mlp.experts.down_proj"]
+
+
+def test_lora_dropout_says_experts_are_not_trained(capsys):
+    model = _peft(_model("mixtral"), lora_dropout = 0.1)
+    assert not _expert_wrappers(model)
+    assert "will NOT be trained" in capsys.readouterr().out
+
+
+def test_dora_keeps_experts_frozen_instead_of_raising(capsys):
+    model = _peft(_model("mixtral"), use_dora = True)
+    assert not _expert_wrappers(model)
+    assert "will NOT be trained" in capsys.readouterr().out
+    assert any(getattr(m, "use_dora", {}).get("default") for m in model.modules())
+
+
+def test_exclude_modules_drops_that_expert_stack():
+    model = _peft(_model("mixtral"), exclude_modules = ["model.layers.0.mlp.experts"])
+    assert sorted(_expert_wrappers(model)) == ["model.layers.1.mlp.experts.down_proj",
+                                               "model.layers.1.mlp.experts.gate_up_proj"]
+
+
+@pytest.mark.parametrize("init", ["pissa", "olora", "orthogonal"])
+def test_svd_style_inits_keep_experts_frozen_instead_of_raising(init, capsys):
+    model = _peft(_model("mixtral"), init_lora_weights = init)
+    assert not _expert_wrappers(model)
+    assert "will NOT be trained" in capsys.readouterr().out
+
+
+def test_mlp_only_trains_the_expert_stacks():
+    model = _peft(_model("mixtral"), finetune_attention_modules = False)
+    assert len(_expert_wrappers(model)) == 4
+    assert not any(n.endswith(("q_proj", "k_proj", "v_proj", "o_proj")) and hasattr(m, "lora_A")
+                   for n, m in model.named_modules())
+
+
+def test_layers_pattern_with_a_group_and_empty_layer_list():
+    model = _peft(_model("mixtral"), layers_to_transform = [1], layers_pattern = "(layers)")
+    assert sorted(_expert_wrappers(model)) == ["model.layers.1.mlp.experts.down_proj",
+                                               "model.layers.1.mlp.experts.gate_up_proj"]
+    assert len(_expert_wrappers(_peft(_model("mixtral"), layers_to_transform = []))) == 4
+
+
+def test_layers_pattern_groups_become_non_capturing_for_peft():
+    # PEFT 0.18 - 0.20 read the layer index as group(1), so a capturing group in layers_pattern crashed them.
+    from unsloth_zoo.cpu.loader import _non_capturing_layers_pattern as rewrite
+    assert rewrite("(layers)") == "(?:layers)"
+    assert rewrite(["(layers|h)", "blocks"]) == ["(?:layers|h)", "blocks"]
+    assert rewrite(r"a\(b\)[(]") == r"a\(b\)[(]"     # escaped and bracketed parens are literals
+    assert rewrite("[]()]x") == "[]()]x" and rewrite("[^]()]x") == "[^]()]x"
+    assert rewrite(r"(a)\1") == r"(a)\1"               # a backreference keeps its group
+    assert rewrite("(?P<n>a)") == "(?P<n>a)" and rewrite(None) is None
+
+
+def test_layer_replication_with_a_layer_filter_says_experts_are_not_trained(capsys):
+    model = _peft(_model("mixtral"), layer_replication = [(0, 2), (1, 2)], layers_to_transform = [2])
+    assert not _expert_wrappers(model)
+    assert "will NOT be trained" in capsys.readouterr().out
+
+
+def test_regex_targets_say_experts_are_not_trained(capsys):
+    model = _peft(_model("mixtral"), target_modules = r".*\.(q_proj|v_proj|down_proj)")
+    assert not _expert_wrappers(model)
+    assert "will NOT be trained" in capsys.readouterr().out
+
+
+def test_all_linear_with_one_explicit_stack_says_the_other_is_frozen(capsys):
+    model = _peft(_model("gpt_oss"), target_modules = "all-linear", target_parameters = ["mlp.experts.down_proj"])
+    assert sorted(_expert_wrappers(model)) == [f"model.layers.{i}.mlp.experts.down_proj" for i in (0, 1)]
+    out = capsys.readouterr().out
+    assert "does not reach the stacked MoE expert weights ['gate_up_proj']" in out
+
+
+def test_gemma4_moe_adapter_reloads(tmp_path):
+    from peft import PeftModel
+    from transformers import AutoConfig
+    import transformers
+    if not hasattr(transformers, "Gemma4ForConditionalGeneration"):
+        pytest.skip(reason = "this transformers has no Gemma 4")
+    try:
+        config = AutoConfig.from_pretrained("trl-internal-testing/tiny-Gemma4ForConditionalGeneration")
+    except Exception as error:
+        pytest.skip(reason = f"tiny Gemma 4 config unavailable offline: {error}")
+    text = config.text_config
+    text.enable_moe_block, text.num_experts, text.top_k_experts, text.moe_intermediate_size = True, 4, 2, 16
+
+    def build():
+        torch.manual_seed(0)
+        return transformers.Gemma4ForConditionalGeneration(config).float()
+    model = _peft(build(), finetune_vision_layers = True)
+    wrappers = _expert_wrappers(model)
+    assert len(wrappers) == 2 * text.num_hidden_layers
+    for module in wrappers.values():
+        torch.nn.init.normal_(module.lora_B["default"].weight, std = 0.05)
+    model.eval()
+    ids = torch.randint(0, 100, (1, 8), generator = torch.Generator().manual_seed(3))
+    with torch.no_grad():
+        expected = model(input_ids = ids).logits
+    model.save_pretrained(tmp_path)
+    reloaded = PeftModel.from_pretrained(build(), tmp_path).eval()
+    with torch.no_grad():
+        torch.testing.assert_close(reloaded(input_ids = ids).logits, expected, rtol = 0, atol = 1e-5)
+
+
+def test_dense_model_is_unchanged():
+    model = _peft(_model("llama"))
+    assert not _expert_wrappers(model)
+    assert not model.peft_config["default"].target_parameters
+
+
+def test_expert_adapter_save_reload_logits(tmp_path):
+    from peft import PeftModel
+    model = _peft(_model("mixtral"))
+    for module in _expert_wrappers(model).values():
+        torch.nn.init.normal_(module.lora_B["default"].weight, std = 0.05)
+    model.eval()
+    ids = torch.randint(0, 128, (2, 12), generator = torch.Generator().manual_seed(2))
+    with torch.no_grad():
+        expected = model(input_ids = ids).logits
+    model.save_pretrained(tmp_path)
+    reloaded = PeftModel.from_pretrained(_model("mixtral"), tmp_path).eval()
+    assert len(_expert_wrappers(reloaded)) == 4
+    with torch.no_grad():
+        torch.testing.assert_close(reloaded(input_ids = ids).logits, expected, rtol = 0, atol = 1e-6)

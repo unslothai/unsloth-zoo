@@ -1040,12 +1040,13 @@ def _qsa_topk_select_rows(q, k, attention_mask, budget, group_size, head_dim, ro
     candidates = torch.arange(k.shape[1], device=q.device)
     offsets = torch.arange(group_size, device=q.device)
     group_budget = budget // group_size
-    key_t = k.transpose(-1, -2).float().unsqueeze(1)
+    # einsum, not matmul with k as [B, 1, D, G]: for B > 1 that broadcast copies the keys once per query row.
+    key = k.float()
     scale = math.sqrt(head_dim)
     out = []
     for start in range(0, seq, rows):
         stop = min(seq, start + rows)
-        scores = torch.matmul(q[:, start:stop].float(), key_t)
+        scores = torch.einsum("bqhd,bkd->bqhk", q[:, start:stop].float(), key)
         scores = scores.relu().sum(dim=-2) / scale
         invalid = (candidates < first_group[:, start:stop]) | (candidates >= complete_groups[:, start:stop])
         scores = scores.masked_fill(invalid, float("-inf"))
@@ -1399,6 +1400,28 @@ def _qsa_document_block_mask(documents):
     )
 
 
+def _mark_block_mask_dynamic(block_mask):
+    # Block counts and the mask_mod's per-token tables change with the batch length: unmarked, the compiled flex
+    # recompiled again the first time the number of 128-token blocks changed.
+    for name in ("kv_num_blocks", "full_kv_num_blocks", "q_num_blocks", "full_q_num_blocks"):
+        tensor = getattr(block_mask, name, None)
+        if isinstance(tensor, torch.Tensor) and tensor.dim() >= 1:
+            torch._dynamo.maybe_mark_dynamic(tensor, tensor.dim() - 1)
+    for name in ("kv_indices", "full_kv_indices", "q_indices", "full_q_indices"):
+        tensor = getattr(block_mask, name, None)
+        if isinstance(tensor, torch.Tensor) and tensor.dim() >= 2:
+            torch._dynamo.maybe_mark_dynamic(tensor, tensor.dim() - 2)
+            torch._dynamo.maybe_mark_dynamic(tensor, tensor.dim() - 1)
+    for cell in getattr(getattr(block_mask, "mask_mod", None), "__closure__", None) or ():
+        try:
+            tensor = cell.cell_contents
+        except ValueError:
+            continue
+        if isinstance(tensor, torch.Tensor) and tensor.dim() == 2:
+            torch._dynamo.maybe_mark_dynamic(tensor, 1)
+    return block_mask
+
+
 def _qsa_doc_flex_entry(counts, seq, ratio, budget):
     key = (seq, ratio, budget, counts.device, None if counts.is_inference() else counts._version)
     cached = getattr(counts, _DOC_FLEX_ATTR, None)
@@ -1409,7 +1432,7 @@ def _qsa_doc_flex_entry(counts, seq, ratio, budget):
     if documents is None:
         QWEN4_QSA_DOC_FLEX_STATS["over_budget"] += 1
     else:
-        entry = (documents, _qsa_document_block_mask(documents))
+        entry = (documents, _mark_block_mask_dynamic(_qsa_document_block_mask(documents)))
         QWEN4_QSA_DOC_FLEX_STATS["masks"] += 1
     if key[-1] is not None:
         try:
@@ -1463,7 +1486,11 @@ def _doc_dense_attention(query, key, value, documents, scaling):
 
 
 @torch.compiler.disable
-def _qsa_doc_flex_attend(module, query, key, value, attention_mask, scaling):
+def _qsa_doc_flex_attend(module, query, key, value, attention_mask, scaling, carry = ()):
+    # `carry`: the caller's tensors live across this graph break. Its resume restarts from them, and an output of
+    # a graph without AOTAutograd's dynamic-dim propagation (older torch) would compile its token length static.
+    for tensor in carry:
+        torch._dynamo.maybe_mark_dynamic(tensor, 1)
     seq = query.shape[2]
     documents, block_mask = _qsa_doc_flex_entry(
         attention_mask, seq, module.indexer.compress_ratio, module.indexer.token_budget)
@@ -1485,7 +1512,10 @@ def _qsa_doc_flex_attend(module, query, key, value, attention_mask, scaling):
         QWEN4_QSA_DOC_FLEX_STATS["fallback"] += 1
         logger.warning(f"Unsloth: Qwen4 document flex attention failed, using SDPA: {error}")
         out = _doc_dense_attention(query, key, value, documents, scaling)
-    return out.transpose(1, 2)
+    out = out.transpose(1, 2)
+    # Eager output: the caller's graph-break resume would otherwise compile its token length static.
+    torch._dynamo.maybe_mark_dynamic(out, 1)
+    return out
 
 
 def qwen4_topk_attention_forward(self, hidden_states, position_embeddings, attention_mask=None, cache=None, **kwargs):
@@ -1498,10 +1528,13 @@ def qwen4_topk_attention_forward(self, hidden_states, position_embeddings, atten
     reference = _topk_reference(self, "attention")
     if cache is None:
         cache = kwargs.pop("past_key_values", None)
-    input_shape = hidden_states.shape[:-1]
     # Dense-causal rows skip this check: calling it graph-breaks once per layer.
-    if (cache is None and kwargs.get("unsloth_qsa_dense_causal") is not True
-            and _qsa_doc_flex_ok(self, hidden_states, attention_mask, kwargs)):
+    use_doc_flex = (cache is None and kwargs.get("unsloth_qsa_dense_causal") is not True
+                    and _qsa_doc_flex_ok(self, hidden_states, attention_mask, kwargs))
+    # Read sizes after the break: ints carried into a graph-break resume compile static, so the second
+    # batch length recompiled every layer's resume.
+    input_shape = hidden_states.shape[:-1]
+    if use_doc_flex:
         hidden_shape = (*input_shape, -1, self.head_dim)
         query_states, gate = torch.chunk(self.q_proj(hidden_states).view(*input_shape, -1, self.head_dim * 2), 2, dim=-1)
         gate = gate.reshape(*input_shape, -1)
@@ -1514,9 +1547,12 @@ def qwen4_topk_attention_forward(self, hidden_states, position_embeddings, atten
         if query_states.dtype != value_states.dtype:
             query_states = query_states.to(value_states.dtype)
             key_states = key_states.to(value_states.dtype)
-        attn_output = _qsa_doc_flex_attend(self, query_states, key_states, value_states, attention_mask, self.scaling)
-        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
-        attn_output = (attn_output * torch.sigmoid(gate)).to(value_states.dtype)
+        # Only `self`, `gate` and a dtype cross the attend's graph break (carried tensors get their token dim marked).
+        out_dtype = value_states.dtype
+        attn_output = _qsa_doc_flex_attend(self, query_states, key_states, value_states, attention_mask, self.scaling,
+                                           (gate,))
+        attn_output = attn_output.reshape(*gate.shape[:-1], -1).contiguous()
+        attn_output = (attn_output * torch.sigmoid(gate)).to(out_dtype)
         return self.o_proj(attn_output), None
     if (
         cache is not None
@@ -1558,13 +1594,18 @@ def _topk_forward_matches(function, markers):
         source = inspect.getsource(inspect.unwrap(function))
     except (OSError, TypeError, ValueError):
         return False
-    return all(m in source for m in markers)
+    # A tuple marker matches when any one of its spellings is present.
+    return all(any(x in source for x in m) if isinstance(m, tuple) else m in source for m in markers)
 
 
 _TOPK_INDEXER_MARKERS = (
     # 5.27 appends `, **kwargs` to both calls; the helpers do not read it.
     "prepare_compression_groups(states, attention_mask, group_size=group_size, tail=tail",
-    "scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))",
+    # transformers after 5.27.1 writes the same product as an einsum.
+    (
+        "scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))",
+        'scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())',
+    ),
     "scores = scores.relu().sum(dim=-2) / math.sqrt(self.index_head_dim)",
     "return select_compression_indices(scores, attention_mask, self.token_budget, group_size=group_size",
 )

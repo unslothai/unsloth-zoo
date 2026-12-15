@@ -1203,6 +1203,29 @@ def _module_head_chunked_ce(lm_head, vocab_size, hidden_states, targets, n_items
 _LOGIT_TRANSFORM_KEYS = ("label_smoothing", "logit_scale_multiply", "logit_scale_divide", "logit_softcapping")
 
 
+def _packed_head_chunkable(lm_head, hidden_states, n_targets, scaling, kwargs):
+    if not _CHUNKED_MODULE_HEAD or torch.compiler.is_compiling():
+        return False
+    if packed_lm_head(lm_head) is None or hidden_states.shape[:-1].numel() != n_targets:
+        return False
+    if ("forward" in vars(lm_head) or lm_head._forward_hooks or lm_head._forward_pre_hooks
+            or lm_head._backward_hooks or lm_head._backward_pre_hooks):
+        return False
+    if getattr(lm_head, "_hf_hook", None) is not None or getattr(lm_head, "_is_fsdp_managed_module", False):
+        return False
+    if any(p.requires_grad or hasattr(p, "ds_id") or type(p).__name__ == "DTensor" for p in lm_head.parameters()):
+        return False
+    if _fp16_without_scaler(lm_head, hidden_states, scaling):
+        return False
+    # Chunks differentiate hidden rows only: a trainable or per-row bias needs the all-rows forward.
+    bias = kwargs.get("logits_bias", None)
+    if bias is not None:
+        V = int(lm_head.out_features)
+        if not torch.is_tensor(bias) or bias.requires_grad or tuple(bias.shape) not in ((V,), (1, V)):
+            return False
+    return not any(torch.is_tensor(v) for k, v in kwargs.items() if k != "logits_bias")
+
+
 def _module_head_ce_loss(lm_head, hidden_states, labels, mask, n_items, shift_labels, kwargs, scaling = None):
     """unsloth_fused_ce_loss on lm_head(hidden_states): the chunked path's targets (shift, mask on shifted or
     pre-aligned labels) and compute_fused_ce_loss's reduction (_logits_ce_loss), on the head's own logits."""
@@ -1228,7 +1251,8 @@ def _module_head_ce_loss(lm_head, hidden_states, labels, mask, n_items, shift_la
     targets = _chunked_logprob._ce_targets(labels.to(torch.long), mask, shift_labels, ignore_index,
                                            hidden_states.device)
     rows = hidden_states.shape[:-1]
-    if _module_head_chunkable(lm_head, base, hidden_states, targets.numel(), scaling):
+    if (_module_head_chunkable(lm_head, base, hidden_states, targets.numel(), scaling)
+            or _packed_head_chunkable(lm_head, hidden_states, targets.numel(), scaling, kwargs)):
         return _module_head_chunked_ce(lm_head, base.out_features, hidden_states, targets, n_items, scaling, kwargs)
     if (type(base) is torch.nn.Linear and targets.numel() == rows.numel() and not quantized_head_weight(lm_head)
             and all(_lora_variants_rowwise(m, _ROW_INDEPENDENT_LORA_VARIANTS) for m in lm_head.modules())):

@@ -229,6 +229,47 @@ def _additive(allowed, dtype):
     return mask.masked_fill(~allowed, torch.finfo(dtype).min)
 
 
+def _cast_min(dtype, mask_dtype):
+    return torch.tensor(torch.finfo(dtype).min, dtype = dtype, device = "cpu").to(mask_dtype).item()
+
+
+# Built eagerly at import: a traced `.item()` is a graph break without capture_scalar_outputs.
+_FLOATS = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+_BLOCKED = {(a, b): _cast_min(a, b) for a in _FLOATS for b in _FLOATS}
+
+
+def _ttt_bias(valid, T, steps, dtype, mask_dtype, device):
+    """Padded rows keep their diagonal so no row is fully masked; row stride is a multiple of 8 for SDPA's kernel."""
+    width = steps * T
+    # Match autocast's cast of finfo(dtype).min (may be -inf), not finfo(mask_dtype).min.
+    blocked = _BLOCKED.get((dtype, mask_dtype))
+    if blocked is None:
+        blocked = _cast_min(dtype, mask_dtype)
+    rows = 1 if valid is None else valid.shape[0]
+    bias = torch.full((rows, 1, T, (width + 7) // 8 * 8), blocked, dtype = mask_dtype, device = device)
+    first = bias[..., :T]
+    first.triu_(diagonal = 1)
+    if valid is not None:
+        pad = ~valid
+        first.masked_fill_(pad[:, None, :, None], blocked)
+        first.masked_fill_(pad[:, None, None, :], blocked)
+    bias[..., :width].unflatten(-1, (steps, T)).diagonal(dim1 = -3, dim2 = -1).zero_()
+    return bias
+
+
+def _sdpa_mask_dtype(config, dtype, device):
+    """SDPA casts a float mask to the autocast dtype, so build it there (eager adds it in the parameter dtype)."""
+    if getattr(config, "_attn_implementation", "sdpa") != "sdpa" or not dtype.is_floating_point:
+        return dtype
+    device_type = torch.device(device).type
+    try:
+        if not torch.is_autocast_enabled(device_type):
+            return dtype
+        return torch.get_autocast_dtype(device_type)
+    except (TypeError, AttributeError, RuntimeError):
+        return dtype
+
+
 class Eagle3Drafter(nn.Module):
     """One-layer EAGLE-3 drafter; target embedding is shared and frozen, never saved; lm_head starts as target
     draft-vocab rows, frozen (speculators DraftVocabMixin)."""
@@ -260,6 +301,17 @@ class Eagle3Drafter(nn.Module):
         self.rotary_emb = LlamaRotaryEmbedding(layer_config)
         object.__setattr__(self, "_embed_weight", None)
         self.apply(self._init_weights)
+
+    def _apply(self, fn, *args, **kwargs):
+        # .to(dtype) would round the rope frequencies (vLLM and llama.cpp build them fp32); bf16 rounding cannot be undone by .float().
+        frequencies = {name: buffer.float() for name, buffer in self.rotary_emb.named_buffers(recurse = False)
+                       if "inv_freq" in name and buffer.is_floating_point()}
+        module = super()._apply(fn, *args, **kwargs)
+        for name, buffer in frequencies.items():
+            current = getattr(self.rotary_emb, name)
+            if current.dtype != torch.float32 and current.device.type != "meta":
+                setattr(self.rotary_emb, name, buffer.to(current.device))
+        return module
 
     def _init_weights(self, module):
         std = self.config.initializer_range
@@ -317,22 +369,17 @@ class Eagle3Drafter(nn.Module):
         T = S - 1
         device = input_ids.device
         dtype = self.fc.weight.dtype
-        valid = torch.ones(B, T, dtype = torch.bool, device = device) if attention_mask is None \
-            else attention_mask[:, 1:].bool().to(device)
+        valid = None if attention_mask is None else attention_mask[:, 1:].bool().to(device)
         hidden = self.fuse(aux_hidden[:, :-1])
         ids = input_ids[:, 1:]
         positions = torch.arange(1, S, device = device).unsqueeze(0).expand(B, -1)
-        idx = torch.arange(T, device = device)
-        causal = (idx[None, :, None] >= idx[None, None, :]) & valid[:, :, None] & valid[:, None, :]
-        diag = (idx[:, None] == idx[None, :]).unsqueeze(0).expand(B, -1, -1)
-        allowed = causal | diag
+        bias = _ttt_bias(valid, T, max(int(ttt_steps), 1), dtype, _sdpa_mask_dtype(self.config, dtype, device), device)
         cache = DynamicCache()
         out = []
         for k in range(ttt_steps):
             if k > 0:
-                ids = torch.cat([input_ids[:, 1 + k:], input_ids.new_zeros(B, k)], dim = 1)
-                allowed = torch.cat([allowed, diag], dim = -1)
-            mask = _additive(allowed.unsqueeze(1), dtype)
+                ids = torch.cat([input_ids[:, 1 + k:], input_ids.new_zeros(B, min(k, T))], dim = 1)
+            mask = bias[..., :(k + 1) * T]
             hidden = self._run(self.embed(ids), hidden, mask, positions + k, cache)
             out.append(hidden if return_hidden else self.logits(hidden))
         return out
@@ -526,7 +573,7 @@ def eagle3_loss(step_logits, teacher_logits, loss_mask, decay = 1.0):
     stats = {"loss": [], "acc": [], "count": []}
     for k, logits in enumerate(step_logits):
         T = logits.shape[1]
-        s_logits = logits[:, :T - k] if k else logits
+        s_logits = logits[:, :max(T - k, 0)] if k else logits
         s_teacher = teacher_logits[:, k:]
         s_mask = loss_mask[:, k:].to(torch.float32)
         logp = F.log_softmax(s_logits.float(), dim = -1)
@@ -581,7 +628,7 @@ def eagle3_chunked_loss(drafter, step_hidden, final_hidden, lm_head_weight, loss
     stats = {"loss": [], "acc": [], "count": []}
     for k, hidden in enumerate(step_hidden):
         T = hidden.shape[1]
-        h = hidden[:, :T - k] if k else hidden
+        h = hidden[:, :max(T - k, 0)] if k else hidden
         th = final_hidden[:, k:]
         mask = loss_mask[:, k:].bool()
         rows, trows = h[mask], th[mask]
@@ -672,8 +719,13 @@ class UnslothEagle3Trainer(Trainer):
         input_ids = inputs["input_ids"]
         attention_mask = inputs.get("attention_mask")
         labels = inputs.get("labels", input_ids)
-        if attention_mask is not None and bool((attention_mask[:, 0] == 0).any()):
-            raise ValueError("Unsloth: UnslothEagle3Trainer needs right-padded batches.")
+        draft_mask = attention_mask
+        if attention_mask is not None:
+            left_pad, padded = torch.stack(((attention_mask[:, 0] == 0).any(), (attention_mask == 0).any())).tolist()
+            if left_pad:
+                raise ValueError("Unsloth: UnslothEagle3Trainer needs right-padded batches.")
+            if not padded:
+                draft_mask = None
         drafter = self.accelerator.unwrap_model(model)
         ids = _aux_capture_ids(drafter.aux_layer_ids, self._num_layers)
         captured = run_frozen_target(self.target_model, input_ids, attention_mask = attention_mask, layer_ids = ids)
@@ -693,10 +745,10 @@ class UnslothEagle3Trainer(Trainer):
                            teacher_logit_softcap = self._teacher_logit_softcap)
         if isinstance(model, nn.DataParallel):
             # DataParallel scatters forward kwargs along dim 0 and cannot gather Python stats: score after the gather.
-            step_hidden = model(aux, input_ids, attention_mask, self.args.eagle3_ttt_steps, return_hidden = True)
+            step_hidden = model(aux, input_ids, draft_mask, self.args.eagle3_ttt_steps, return_hidden = True)
             loss, stats = eagle3_chunked_loss(drafter, step_hidden, **loss_kwargs)
         else:
-            loss, stats = model(aux, input_ids, attention_mask, self.args.eagle3_ttt_steps, loss_kwargs = loss_kwargs)
+            loss, stats = model(aux, input_ids, draft_mask, self.args.eagle3_ttt_steps, loss_kwargs = loss_kwargs)
             # Not under DataParallel: its loss is already over the gathered batch, with no per-replica mean to undo.
             loss = loss * token_average_scale(self, num_items_in_batch)
         if model.training:

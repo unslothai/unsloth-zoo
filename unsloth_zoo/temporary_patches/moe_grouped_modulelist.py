@@ -384,6 +384,10 @@ def _bnb_build_gate_up_stack(experts, spec, dtype, projs = None):
     """[E, hidden, 2*inter]: per expert cat(gate^T, up^T), as a transposed view."""
     if projs is None:
         projs = _expert_projs(experts, spec)
+    if not torch.compiler.is_compiling() and not (HAS_BNB and isinstance(_base_lin(projs.gate[0]).weight, Params4bit)):
+        # gate_up alternates g0, u0, g1, u1: its [2E, inter, hidden] stack viewed as [E, 2*inter, hidden] is cat(gate, up).
+        stack = torch.stack([_expert_weight(p, dtype) for p in projs.gate_up])
+        return stack.view(len(experts), 2 * stack.shape[1], stack.shape[2]).transpose(1, 2)
     rows = []
     for g, u in zip(projs.gate, projs.up):
         rows.append(torch.cat((_expert_weight(g, dtype), _expert_weight(u, dtype)), dim=0))

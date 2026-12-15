@@ -522,8 +522,16 @@ def saved_attention_scope(frame, replay):
             _auto_release(frame, True)
         if frame.offload:
             if replay:
-                _reload_frame(frame)
-                _prefetch_before(frame)
+                try:
+                    _reload_frame(frame)
+                except RuntimeError as exception:
+                    # Kept outputs are optional: on OOM, drop them (and any partial reload) and recompute attention.
+                    if not _is_oom(exception):
+                        raise
+                    frame.entries.clear()
+                    SAVED_ATTENTION_STATS["reload_oom"] += 1
+                else:
+                    _prefetch_before(frame)
             else:
                 _register_offloaded(frame)
     _TLS.frame = frame
@@ -936,18 +944,19 @@ def _plan_host(t, require_pinned):
 def _copy_to_host(t, plan):
     device = t.device
     nbytes = _bytes(t)
-    stream = _side_stream(device)
-    stream.wait_stream(torch.cuda.current_stream(device))
-    if plan is _PRIVATE:
-        host = torch.empty_like(t, device = "cpu", pin_memory = True)
-        block, epoch, pinned = None, _HOST_POOL_EPOCH[0], True
-    else:
-        block, ready, epoch = plan
-        pinned = _block_pinned(block)
-        host = block[:nbytes].view(t.dtype).as_strided(t.shape, t.stride())
-        if ready is not None:
-            stream.wait_event(ready)  # the block's last reload, if it ran on another stream
+    block, epoch = (None, _HOST_POOL_EPOCH[0]) if plan is _PRIVATE else (plan[0], plan[2])
     try:
+        stream = _side_stream(device)
+        stream.wait_stream(torch.cuda.current_stream(device))
+        if plan is _PRIVATE:
+            host = torch.empty_like(t, device = "cpu", pin_memory = True)
+            pinned = True
+        else:
+            ready = plan[1]
+            pinned = _block_pinned(block)
+            host = block[:nbytes].view(t.dtype).as_strided(t.shape, t.stride())
+            if ready is not None:
+                stream.wait_event(ready)  # the block's last reload, if on another stream
         with torch.cuda.stream(stream):
             host.copy_(t, non_blocking = pinned)
             event = torch.cuda.Event()
@@ -1018,14 +1027,16 @@ def _offload_entry(entry, require_pinned = False):
     for _, _, out in entry:
         _leaves(out, tensors)
     plans = []
-    for t in tensors:
-        plan = _plan_host(t, require_pinned)
-        if plan is None:
-            for held, taken in zip(tensors, plans):
-                if taken is not _PRIVATE:
-                    _give_block(held.device.index, taken[0], taken[1], taken[2])
-            return 0
-        plans.append(plan)
+    try:
+        for t in tensors:
+            plan = _plan_host(t, require_pinned)
+            if plan is None:
+                _give_plans(tensors, plans)
+                return 0
+            plans.append(plan)
+    except BaseException:
+        _give_plans(tensors, plans)
+        raise
     if not plans:
         return 0
     plans = iter(plans)
@@ -1033,8 +1044,20 @@ def _offload_entry(entry, require_pinned = False):
     def move(t):
         return _copy_to_host(t, next(plans)) if _offloadable(t) else t
 
-    entry[:] = [(func, sig, _map_outputs(move, out)) for func, sig, out in entry]
+    try:
+        entry[:] = [(func, sig, _map_outputs(move, out)) for func, sig, out in entry]
+    except BaseException:
+        # Started copies return their own blocks on failure; give back only the unstarted ones.
+        rest = list(plans)
+        _give_plans(tensors[len(tensors) - len(rest):], rest)
+        raise
     return sum(_bytes(t) for t in tensors)
+
+
+def _give_plans(tensors, plans):
+    for t, plan in zip(tensors, plans):
+        if plan is not _PRIVATE:
+            _give_block(t.device.index, plan[0], plan[1], plan[2])
 
 
 def _register_offloaded(frame):

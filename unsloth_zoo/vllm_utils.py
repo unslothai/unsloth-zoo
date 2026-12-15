@@ -757,18 +757,33 @@ pass
 
 
 def _tp_group_equal_inputs(group, payload):
-    """Gather every rank's payload; compare only the first 3 fields, since equal tensors pickle unequally."""
+    """Gather every rank's payload; compare only the first 3 fields, since equal tensors pickle unequally.
+    After a call found the ranks equal, the next one exchanges only a digest first (full gather on mismatch);
+    the mode is set from gathered results only, so every rank takes the same branch."""
     # All Unsloth Zoo code licensed under LGPLv3
     import pickle
     import torch.distributed as dist
+    # UNSLOTH_VLLM_TP_INPUT_DIGEST = 0 must be set on every rank.
+    if getattr(group, "_unsloth_tp_digest_first", False) and \
+            os.environ.get("UNSLOTH_VLLM_TP_INPUT_DIGEST", "1") != "0":
+        import hashlib
+        digests = [None] * group.world_size
+        digest = hashlib.sha256(pickle.dumps(payload[:3])).digest()
+        dist.all_gather_object(digests, digest, group = group.cpu_group)
+        if all(x == digests[0] for x in digests[1:]):
+            TP_GROUP_GENERATE_CALLS["digest_same"] += 1
+            return None, True
     gathered = [None] * group.world_size
     dist.all_gather_object(gathered, payload, group = group.cpu_group)
     first = pickle.dumps(gathered[0][:3])
-    return gathered, all(pickle.dumps(x[:3]) == first for x in gathered[1:])
+    same = all(pickle.dumps(x[:3]) == first for x in gathered[1:])
+    try: group._unsloth_tp_digest_first = same
+    except Exception: pass
+    return gathered, same
 pass
 
 
-TP_GROUP_GENERATE_CALLS = {"concatenated": 0, "same": 0, "rng_synced": 0, "diverged": 0}
+TP_GROUP_GENERATE_CALLS = {"concatenated": 0, "same": 0, "digest_same": 0, "rng_synced": 0, "diverged": 0}
 
 def _sync_tp_sampling_rng(group):
     """Every tp rank samples from the group's first rank's RNG states, else the ranks pick different tokens."""
@@ -794,15 +809,26 @@ pass
 def _check_tp_outputs_agree(group, outputs):
     # All Unsloth Zoo code licensed under LGPLv3
     if os.environ.get("UNSLOTH_VLLM_TP_CHECK", "1") == "0": return
+    import array
     import hashlib
     import torch.distributed as dist
-    digest = hashlib.sha1()
+    # Framed per request and per completion, else a regrouping or an empty request hashes the same.
+    digest = hashlib.sha256()
     for output in outputs:
-        for completion in getattr(output, "outputs", ()):
-            digest.update(repr(list(getattr(completion, "token_ids", ()))).encode())
-    gathered = [None] * group.world_size
-    dist.all_gather_object(gathered, digest.hexdigest(), group = group.cpu_group)
-    if len(set(gathered)) != 1:
+        completions = list(getattr(output, "outputs", ()))
+        digest.update(len(completions).to_bytes(8, "little"))
+        for completion in completions:
+            tokens = getattr(completion, "token_ids", ())
+            try: tokens = array.array("q", tokens).tobytes()
+            except (TypeError, OverflowError): tokens = repr(list(tokens)).encode()
+            digest.update(len(tokens).to_bytes(8, "little"))
+            digest.update(tokens)
+            digest.update(repr((getattr(completion, "index", None), getattr(completion, "finish_reason", None),
+                                getattr(completion, "stop_reason", None))).encode())
+    mine = torch.frombuffer(bytearray(digest.digest()), dtype = torch.uint8)
+    gathered = [torch.empty_like(mine) for _ in range(group.world_size)]
+    dist.all_gather(gathered, mine, group = group.cpu_group)
+    if any(not torch.equal(x, mine) for x in gathered):
         TP_GROUP_GENERATE_CALLS["diverged"] += 1
         raise RuntimeError(
             "Unsloth: the ranks of a tensor parallel vLLM engine generated different tokens for the same requests; "
@@ -1884,10 +1910,15 @@ def patch_vllm_enable_sleep_mode():
             ) from e
     else:
         # Every other device (incl. Ascend NPU) keeps the CUDA route it always took.
-        from vllm.device_allocator.cumem import (
-            CuMemAllocator as MemAllocator, AllocationData, unmap_and_release,
-            create_and_map, libcudart,
-        )
+        import vllm.device_allocator.cumem as _cumem
+        from vllm.device_allocator.cumem import CuMemAllocator as MemAllocator, AllocationData, libcudart
+        # vLLM >= 0.35 moved the module level helpers onto CuMemAllocator as static methods.
+        unmap_and_release = getattr(_cumem, "unmap_and_release", None) or MemAllocator._unmap_and_release
+        create_and_map = getattr(_cumem, "create_and_map", None) or MemAllocator._create_and_map
+    try:
+        from vllm.device_allocator import DEFERRABLE_TAGS
+    except ImportError:
+        DEFERRABLE_TAGS = ("weights", "kv_cache")
     try:
         from vllm.utils import is_pin_memory_available
     except:
@@ -1993,7 +2024,8 @@ def patch_vllm_enable_sleep_mode():
             if hasattr(data, "is_asleep") and not data.is_asleep:
                 # vLLM >= 0.34: still mapped, mapping it again would fail.
                 continue
-            if tags is None or data.tag in tags:
+            # Non-deferrable tags must be restored here: vLLM's untagged wake_up is a no-op after TRL's staged wakes.
+            if tags is None or data.tag in tags or data.tag not in DEFERRABLE_TAGS:
                 handle = data.handle
                 if DEVICE_TYPE == "xpu": create_and_map(handle)
                 else: _cumem_create_and_map(handle, create_and_map)
@@ -2607,7 +2639,7 @@ def patch_vllm_graph_capture():
             gc.collect = original_gc_collect
     pass
 
-    def wrap(load, tag, gc_cleanup = True):
+    def wrap(load, tag, gc_cleanup = True, absent_ok = None):
         try:
             cls, log = load()
             original = cls.capture_model
@@ -2639,6 +2671,10 @@ def patch_vllm_graph_capture():
             pass
             capture_model._unsloth_graph_capture = True
             cls.capture_model = capture_model
+        except ModuleNotFoundError as e:
+            # vLLM 0.34 removed the V1 runner module; Model Runner V2 is patched instead.
+            if absent_ok is None or e.name != absent_ok:
+                print(f"Unsloth: Could not patch vLLM {tag.upper()} graph capture: {e}")
         except Exception as e:
             print(f"Unsloth: Could not patch vLLM {tag.upper()} graph capture: {e}")
     pass
@@ -2660,11 +2696,11 @@ def patch_vllm_graph_capture():
         from vllm.worker.model_runner import GPUModelRunnerBase, logger
         return GPUModelRunnerBase, logger
 
-    wrap(load_v1, "v1")
     try:
         has_v2 = importlib.util.find_spec("vllm.v1.worker.gpu.model_runner") is not None
     except (ImportError, ValueError):
         has_v2 = False
+    wrap(load_v1, "v1", absent_ok = "vllm.v1.worker.gpu_model_runner" if has_v2 else None)
     if has_v2:
         wrap(load_v2, "v2", gc_cleanup = False)
     # vLLM v0 is deprecated in vLLM v0.11.0.
@@ -3137,6 +3173,7 @@ def patch_vllm(debug = True):
     patch_vllm_processed_logprobs_fast_path()
     global LORA_REQUEST_ID
     LORA_REQUEST_ID = 1
+    _RESERVED_LORA_IDS.clear()
 pass
 
 
@@ -3435,6 +3472,7 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
 
         ## FP8 weights (BlockQuantized only for now)
         if qweight.dtype == torch.float8_e4m3fn:
+            qweight.requires_grad_(False)
             if hasattr(proj, 'weight_scale'):
                 weight_scale = proj.weight_scale
             elif hasattr(proj, 'weight_scale_inv'):
@@ -3444,6 +3482,7 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
 
             offsets = [0] + proj.logical_widths # [q, k, v] sizes
             offsets = np.cumsum(offsets)
+            dim_offsets = offsets
             scale_suffix = '.weight_scale'
             if weight_scale.ndim == 2:
                 # A block scale over in_features <= block is [n, 1] like per-row, so check vLLM's block flag first.
@@ -3484,10 +3523,8 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
 
             state_dict[prefix + scale_suffix] = weight_scale
             quant_state_dict[prefix + scale_suffix] = weight_scale
-
         # Handle quantized weights
-        quant_states = getattr(qweight, "bnb_quant_state", None)
-        if quant_states is not None:
+        elif (quant_states := getattr(qweight, "bnb_quant_state", None)) is not None:
             offsets = qweight.bnb_shard_offsets
             if slice_weights:
                 weight = qweight[offsets[kk] : offsets[kk + 1]]
@@ -4325,6 +4362,7 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
     quantization_config = getattr(config, "quantization_config", {})
     quant_method = get_quant_type(config)
     kwargs = dict()
+    ct_channel_fp8 = False
     compute_dtype = dtype  # Do not use config file's dtype!
     _swap_in_fp8_experts(new_model, quant_state_dict, config)
 
@@ -4356,6 +4394,11 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
                 weights = group_0.get('weight', None) if group_0 else None
                 block_size = weights.get('block_size', block_size) if weights else block_size
                 kwargs['block_size'] = block_size
+                ct_channel_fp8 = any(
+                    isinstance(group, dict) and isinstance(group.get('weights'), dict)
+                    and group['weights'].get('strategy') == 'channel'
+                    for group in (config_groups or {}).values()
+                )
                 try:
                     from transformers.integrations.finegrained_fp8 import FP8Linear # This has patched forward pass for LoRA and training support. Patched in unsloth/kernels/fp8.py
                 except:
@@ -4470,6 +4513,10 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
                     kwargs.setdefault("block_size", [128, 128])
                     # Keep the [N, 1] shape: Unsloth's row kernels (weight_dequant, fp8_linear) key on it.
                     online_row_fp8 = fp8_weight_scale.ndim == 2 and fp8_weight_scale.shape[1] == 1
+                elif ct_channel_fp8 and fp8_weight_scale.ndim == 2 and fp8_weight_scale.shape[1] == 1:
+                    from transformers.integrations.fbgemm_fp8 import FbgemmFp8Linear
+                    kwargs.setdefault("input_scale_ub", None)
+                    online_row_fp8 = True
                 else:
                     online_row_fp8 = False
                 if fp8_weight_scale.ndim == 1 or online_row_fp8:
@@ -6711,6 +6758,57 @@ def _speculative_draft_gb(speculative_config, target_model_name, target_revision
     return _select_draft_weight_files(files, load_format, index)
 
 
+def _speculative_draft_config(speculative_config):
+    draft = speculative_config.get("model", None)
+    if not draft or not isinstance(draft, str): return None
+    try:
+        if os.path.isdir(draft):
+            path = os.path.join(draft, "config.json")
+        elif _HUB_REPO_ID.match(draft):
+            from huggingface_hub import hf_hub_download
+            path = hf_hub_download(draft, "config.json", revision = speculative_config.get("revision", None))
+        else:
+            return None
+        with open(path, "r", encoding = "utf-8") as f:
+            config = json.load(f)
+    except Exception:
+        return None
+    return config if isinstance(config, dict) else None
+
+
+_DRAFT_MOE_KEYS = ("num_experts", "num_local_experts", "n_routed_experts", "moe_num_experts")
+
+
+def _speculative_draft_rank_gb(speculative_config, draft_gb, tensor_parallel_size):
+    # vLLM gives a dense draft the target's TP unless draft_tensor_parallel_size says otherwise.
+    tp = max(int(tensor_parallel_size or 1), 1)
+    if tp <= 1 or not draft_gb or draft_gb <= 0: return draft_gb
+    if speculative_config.get("method", None) != "draft_model": return draft_gb
+    if speculative_config.get("draft_tensor_parallel_size", None) not in (None, tp): return draft_gb
+    if speculative_config.get("quantization", None) is not None: return draft_gb
+    config = _speculative_draft_config(speculative_config)
+    if config is None or config.get("model_type", None) == "mlp_speculator": return draft_gb
+    if config.get("quantization_config", None) or config.get("compression_config", None): return draft_gb
+    if any(config.get(k, None) for k in _DRAFT_MOE_KEYS): return draft_gb
+    try:
+        hidden = int(config["hidden_size"])
+        layers = int(config["num_hidden_layers"])
+        heads  = int(config["num_attention_heads"])
+        kv     = int(config.get("num_key_value_heads", None) or heads)
+        head_dim = int(config.get("head_dim", None) or hidden // heads)
+    except Exception:
+        return draft_gb
+    if min(hidden, layers, heads, kv, head_dim) <= 0 or heads % tp: return draft_gb
+    dtype = str(config.get("torch_dtype", None) or config.get("dtype", None) or "")
+    element = 4 if "float32" in dtype else 2
+    # Replicated on every rank: up to 4 norms per layer, q / k norms and the final norm.
+    replicated = (layers * (4 * hidden + 2 * head_dim) + hidden) * (1 - 1 / tp)
+    # KV heads fewer than tp: each rank keeps one whole KV head instead of kv / tp of them.
+    if kv < tp: replicated += layers * 2 * hidden * head_dim * (1 - kv / tp)
+    rank_gb = draft_gb / tp * 1.03 + replicated * element / (1024 ** 3)  # 3% for padding, biases and layout slack
+    return min(rank_gb, draft_gb)
+
+
 def _routing_replay_will_drop_speculation(config, speculative_config, enable_prefix_caching = True):
     # Before the memory estimate: True when _routing_replay_model_runner will drop this speculation (routing replay on
     # an MoE model needs Model Runner V2 on vLLM 0.31+), so the draft is never charged. Mirrors its replay_off exits.
@@ -7887,6 +7985,8 @@ def load_vllm(
                 "KV cache estimate; lower gpu_memory_utilization if vLLM runs out of memory."
             )
             draft_gb = 0.0
+    draft_rank_gb = _speculative_draft_rank_gb(user_speculative_config, draft_gb, tensor_parallel_size) \
+        if draft_gb > 0 else draft_gb
 
     # The EP engine is data_parallel_size = world size at tp = 1 (see _vllm_expert_parallel_engine_args), and vLLM
     # splits the routed experts over ep = tp * dp ranks, so each rank holds 1 / world size of them.
@@ -7912,7 +8012,7 @@ def load_vllm(
             config, load_in_4bit = use_bitsandbytes, load_in_8bit = is_fp8,
             expert_parallel_size = expert_parallel_size,
         ),
-        extra_weight_bytes = int(draft_gb * (1024 ** 3)),
+        extra_weight_bytes = int(draft_rank_gb * (1024 ** 3)),
         # Sliding layers hold the prefill budget past their window: max(8192, max_seq_length) for vision models.
         max_num_batched_tokens = max(
             8192,
@@ -7940,7 +8040,8 @@ def load_vllm(
 
     if draft_gb > 0:
         print(
-            f"Unsloth: speculative draft weights take {draft_gb:.2f} GB, leaving about "
+            f"Unsloth: speculative draft weights take {draft_gb:.2f} GB"
+            f"{f' ({draft_rank_gb:.2f} GB per rank)' if draft_rank_gb != draft_gb else ''}, leaving about "
             f"{memory_left_for_kv_cache_gb:.2f} GB for vLLM's KV cache."
         )
 
@@ -8444,6 +8545,7 @@ def load_vllm(
             )
             if gemma4_bnb_quantization_config is not None:
                 engine_args["hf_overrides"] = {
+                    **engine_args.get("hf_overrides", {}),
                     "quantization_config": gemma4_bnb_quantization_config,
                 }
 
@@ -8498,7 +8600,7 @@ def load_vllm(
                     "quantization_config_dict_json": json.dumps(config_to_dict(torchao_config)),
                 }
                 engine_args["quantization"] = "torchao"
-                engine_args["hf_overrides"] = hf_overrides
+                engine_args["hf_overrides"] = {**engine_args.get("hf_overrides", {}), **hf_overrides}
 
         # NVFP4 compressed-tensors: roll out W4A16 like the trainer (UNSLOTH_VLLM_NVFP4_A16=0 keeps W4A4), and keep
         # the compressed-tensors weights at load so the training model shares them instead of loading them again.
@@ -9340,7 +9442,7 @@ def _is_moe_per_expert_lora_key(key):
 
 
 def _require_safe_adapter_bin_load(bin_path):
-    # torch < 2.6 runs code from a crafted pickle even with weights_only=True (CVE-2025-32434).
+    # torch < 2.6 runs code from a crafted pickle even with weights_only=True.
     # All Unsloth Zoo code licensed under LGPLv3
     from packaging.version import Version
     if Version(str(torch.__version__)).release < (2, 6):
@@ -10980,6 +11082,28 @@ def _merged_rollout_require_attention_folded(keys):
 pass
 
 
+# lora_int_ids a caller passed explicitly at or above the automatic counter. vLLM's LoRA cache is keyed on the
+# id, so an automatic request reusing one would be served the explicit request's (cached) weights.
+_RESERVED_LORA_IDS = set()
+
+def _reserve_lora_id(lora_request_id):
+    # All Unsloth Zoo code licensed under LGPLv3
+    if LORA_REQUEST_ID is not None and isinstance(lora_request_id, int) and lora_request_id >= LORA_REQUEST_ID:
+        _RESERVED_LORA_IDS.add(lora_request_id)
+pass
+
+def _next_auto_lora_id():
+    """The automatic counter, moved past any explicitly reserved id."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    global LORA_REQUEST_ID
+    if LORA_REQUEST_ID is None: LORA_REQUEST_ID = 1
+    while LORA_REQUEST_ID in _RESERVED_LORA_IDS:
+        _RESERVED_LORA_IDS.discard(LORA_REQUEST_ID)
+        LORA_REQUEST_ID += 1
+    return LORA_REQUEST_ID
+pass
+
+
 def _merged_rollout_lora_fallback(request, reason):
     # All Unsloth Zoo code licensed under LGPLv3
     global LORA_REQUEST_ID
@@ -10990,10 +11114,9 @@ def _merged_rollout_lora_fallback(request, reason):
     _merged_rollout_log_once(
         f"Unsloth: merged-weight rollout used vLLM LoRA (punica) for a call because {reason}."
     )
-    if LORA_REQUEST_ID is None: LORA_REQUEST_ID = 1
     with torch.inference_mode():
         return _build_lora_request(
-            model, _merged_rollout_config_directory(request), True, LORA_REQUEST_ID, reuse_gathered = True,
+            model, _merged_rollout_config_directory(request), True, _next_auto_lora_id(), reuse_gathered = True,
         )
 pass
 
@@ -11021,9 +11144,8 @@ def _merged_rollout_rest_request(request, scope = None):
     model = state.model_ref()
     if model is None:
         raise RuntimeError("Unsloth: the model behind this merged-rollout LoRA request was freed.")
-    if LORA_REQUEST_ID is None: LORA_REQUEST_ID = 1
     with torch.inference_mode():
-        rest = _build_lora_request(model, _merged_rollout_config_directory(request), True, LORA_REQUEST_ID,
+        rest = _build_lora_request(model, _merged_rollout_config_directory(request), True, _next_auto_lora_id(),
                                    exclude = state.folded, reuse_gathered = True)
     if scope is not None: scope.requests[key] = rest
     return rest
@@ -11386,7 +11508,9 @@ def load_lora(model, save_directory, load_tensors = False, lora_request_id = Non
     if LORA_REQUEST_ID is None: LORA_REQUEST_ID = 1
 
     if lora_request_id is None:
-        lora_request_id = LORA_REQUEST_ID
+        lora_request_id = _next_auto_lora_id()
+    else:
+        _reserve_lora_id(lora_request_id)
 
     if not load_tensors:
         request = _saved_adapter_merged_request(model, save_directory, lora_request_id)
