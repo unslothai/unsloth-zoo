@@ -2224,6 +2224,32 @@ def test_cpu_sft_text_rows_may_keep_a_prompt_column(tmp_path, case):
     assert (ids, labels) == _gpu_route_rows(tmp_path, make(), **config)
 
 
+@pytest.mark.parametrize("case", ["messages", "string_prompt", "text", "stream"])
+def test_cpu_sft_rollouts_may_keep_their_chat_prompt(tmp_path, monkeypatch, case):
+    """prompts.map(generate) keeps `prompt` beside the full `messages` / rendered `text`: no pair, as on GPU."""
+    import sys
+    from datasets import Dataset, IterableDataset
+    plain = _cpu_sft_tokenizer
+
+    def chat_tokenizer():
+        tokenizer = plain()
+        tokenizer.chat_template = "{{ bos_token }}{% for m in messages %}{{ ' ' + m['content'] }}{% endfor %}"
+        return tokenizer
+    monkeypatch.setattr(sys.modules[__name__], "_cpu_sft_tokenizer", chat_tokenizer)
+    prompt = [{"role": "user", "content": "hi"}]
+    messages = prompt + [{"role": "assistant", "content": "there"}]
+    row = {"prompt": prompt, "messages": messages}
+    if case == "string_prompt":
+        row = {"prompt": "hi", "messages": messages}
+    elif case == "text":
+        row = {"prompt": prompt, "text": "hi there"}
+    make = (lambda: IterableDataset.from_generator(lambda: iter([row] * 4))) if case == "stream" \
+        else (lambda: Dataset.from_list([row] * 4))
+    ids, labels, _ = _cpu_sft_rows(tmp_path, make())
+    assert ids[:3] == ["<s>", "hi", "there"], ids
+    assert (ids, labels) == _gpu_route_rows(tmp_path, make())
+
+
 @pytest.mark.parametrize("case, max_length", [("short", 16), ("at_limit", 5), ("stream", 16), ("plain", 16)])
 def test_cpu_sft_rendered_prompt_keeps_one_bos(tmp_path, case, max_length):
     from datasets import Dataset, IterableDataset
