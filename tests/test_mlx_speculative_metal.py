@@ -1365,7 +1365,7 @@ def test_int8_prefill_keeps_engine_admission_and_one_token_steps_stock(monkeypat
     monkeypatch.setattr(nax, "_int8_qmm", lambda *a, **kw: launches.append(a[0].shape[0]) or kernel(*a, **kw))
     monkeypatch.setattr(inference, "_NAX_INT8_QMM_VERIFIED", {})
     sampling = SamplingParams()
-    prompts = [[(7 * row + i) % 200 + 20 for i in range(6 + row % 5)] for row in range(40)]   # 40 rows pass the dense and expert minimums
+    prompts = [[(7 * row + i) % 200 + 20 for i in range(6 + row % 5)] for row in range(40)]
 
     def run(int8, verify = 0):
         rows = [_prefill(lm.eval(), prompt, sampling) for prompt in prompts]
@@ -1375,7 +1375,7 @@ def test_int8_prefill_keeps_engine_admission_and_one_token_steps_stock(monkeypat
             for uid, ((cache, first, _), prompt) in enumerate(zip(rows, prompts)):
                 engine.add(S.EngineRow(cache = cache, pending = first, prompt = prompt, max_tokens = 6, uid = uid, sampling = sampling))
                 replies[uid] = [first]
-            if verify:   # a round's verify block, cut to one token by a trim, on the route a model without exact verify takes
+            if verify:
                 engine._exact = False
                 del launches[:]
                 mx.eval(engine._verify(mx.array([[row.pending] * verify for row in engine._rows]))[0])

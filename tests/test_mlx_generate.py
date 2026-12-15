@@ -170,7 +170,7 @@ def test_a_batch_generators_model_scopes_each_forward_by_its_tokens_per_row():
 
     class Language:
         make_cache = lambda self: "cache"
-        language_model = property(lambda self: self)   # as Phi-3 Vision's
+        language_model = property(lambda self: self)
         __call__, fused_greedy_decode, speculative_argmax_from_hidden = vetoed("logits"), vetoed("tokens"), vetoed("argmax")
 
     model = generate._ForwardWidth(Language())
@@ -192,7 +192,7 @@ def test_a_batch_generators_model_scopes_each_forward_by_its_tokens_per_row():
     adapter.defaults = GenerationDefaults(stop_token_ids = [2], logits_warp = lambda logits: vetoed(logits)())
     seen.clear()
     generate._TextBatchSession(adapter).generator.model(rows(1))
-    assert seen == [True, False]   # the warp, a user callback, runs outside the forward's veto
+    assert seen == [True, False]
 
 
 def test_falsey_defaults_are_not_silently_replaced(monkeypatch):

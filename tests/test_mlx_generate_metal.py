@@ -3501,7 +3501,6 @@ def _int8_launches(monkeypatch):
 
 
 def _int8_batch_run(monkeypatch, launches, model, tokenizer, length, max_tokens, int8, **defaults):
-    """Token ids of 32 rows generated together, and the int8 launches they took."""
     from unsloth_zoo.mlx.generate import GenerationDefaults, GenerationRequest, generate_batch
     monkeypatch.setenv("UNSLOTH_MLX_INT8_PREFILL", "1" if int8 else "0")
     launches.clear()
@@ -3526,7 +3525,7 @@ def _int8_text_model(kind):
     nn.quantize(model, group_size = 64, bits = 4)
     model.set_dtype(mx.bfloat16)
     mx.eval(model.parameters())
-    mx.random.seed(time.time_ns())   # later tests draw from a clock-seeded PRNG again, as MLX starts
+    mx.random.seed(time.time_ns())
     return model.eval(), load(MODEL)[1]
 
 
@@ -3539,13 +3538,11 @@ def _one_token_chunk_step(rows = 32):
 def _int8_batch_checks(monkeypatch, model, tokenizer, short, short_step = None, **defaults):
     launches = _int8_launches(monkeypatch)
     run = functools.partial(_int8_batch_run, monkeypatch, launches, model, tokenizer)
-    # Every forward of `short`-token prompts runs one token per row: stock bitwise.
     shorts = functools.partial(run, short, 6, **(defaults if short_step is None else {**defaults, "prefill_step_size": short_step}))
     tokens, launched = shorts(True)
     assert launched == 0 and tokens == shorts(False)[0]
     run = functools.partial(run, **defaults)
-    run(40, 2, True)   # warm-up: the first int8 call of each shape also checks the kernel
-    # Prefill keeps int8; the 32-row decode steps, past every row minimum, add none.
+    run(40, 2, True)
     assert run(40, 2, True)[1] == run(40, 6, True)[1] > 0
 
 
@@ -3572,7 +3569,7 @@ def test_int8_prefill_skips_one_token_forwards_after_another_stream_closes(vlm, 
     if vlm:
         model, tokenizer = load(QWEN_VLM_4BIT_MODEL)
         model._is_vlm_model = True
-        public, current = generate._row_prefill_seam()   # as in a process no row has taken the prompt-batch override yet
+        public, current = generate._row_prefill_seam()
         monkeypatch.setattr(public, "PromptProcessingBatch", getattr(current, "_unsloth_row_prefill_base", current))
         step = dict(prefill_step_size = _one_token_chunk_step())
     else:
@@ -3589,7 +3586,7 @@ def test_int8_prefill_skips_one_token_forwards_after_another_stream_closes(vlm, 
             done += sum(event.result is not None for event in stream.step())
 
     first, second = BatchStream(model, tokenizer, defaults = defaults), BatchStream(model, tokenizer, defaults = defaults)
-    first.close()   # out of order: the int8 checks state the second stream entered with is reset
+    first.close()
     with second:
         serve(second, 32)
     assert not launches
@@ -3602,9 +3599,9 @@ def test_int8_prefill_keeps_vlm_prompts_and_skips_one_token_forwards(chunked, mo
     from unsloth_zoo.mlx import generate
     model, processor = load(QWEN_VLM_4BIT_MODEL)
     model._is_vlm_model = True
-    if chunked:   # one-token chunks of all 32 rows, then the final token; 40-token prompts take chunks of many tokens
+    if chunked:
         _int8_batch_checks(monkeypatch, model, processor, 2, _one_token_chunk_step(), prefill_step_size = 512)
-    else:   # the final prompt forward runs the whole prompt, one token at the shortest
+    else:
         monkeypatch.setattr(generate._resolve_vlm_batch_module(), "_chunked_prefill_enabled", lambda *a, **k: False)
         _int8_batch_checks(monkeypatch, model, processor, 1)
 

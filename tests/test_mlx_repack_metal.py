@@ -687,7 +687,7 @@ def test_repacked_int8_prefill_declines_one_token_forwards(monkeypatch):
     with inference.nax_quantized_linear(model, int8_prefill=True):
         assert inference.prefill_route(head, 32) == "int8"
         with inference.forward_tokens(1):
-            with inference.forward_tokens(32):   # the same rows as one sequence's prefill
+            with inference.forward_tokens(32):
                 mx.eval(head(x))
                 assert launches
             launches.clear()

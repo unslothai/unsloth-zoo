@@ -1125,15 +1125,12 @@ def _width_scoped(model, *args, **kwargs):
 
 
 class _ForwardWidth(_Delegate):
-    """The model as a batch generator calls it, each forward scoped by its tokens per sequence: int8 prefill's row
-    minimums count the batch's rows flattened, which a decode step's one token per row also reaches."""
-
     def __call__(self, *args, **kwargs):
         return _width_scoped(self._target, *args, **kwargs)
 
     def __getattr__(self, name):
         value = super().__getattr__(name)
-        if value is self._target:   # e.g. a `language_model` property returning the model itself
+        if value is self._target:
             return self
         # mlx-vlm's fused greedy decode, and the speculative head of releases before it, run forwards of their own.
         if name in ("fused_greedy_decode", "speculative_argmax_from_hidden") and callable(value):

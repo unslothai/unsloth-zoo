@@ -349,7 +349,7 @@ def test_calibration_runs_on_the_most_common_quantization_and_keys_on_every_proj
     monkeypatch.setattr(ane._Split, "close", lambda self: (closed.append(self), close(self)))
     cost = ane._split_bytes(model.layers[0], CHANNELS // 2)   # the dearest layer: every layer fits within it
     monkeypatch.setattr(ane, "_memory_budget", lambda: budget_layers * cost)
-    with inference.forward_tokens(1):   # entered from a one-token forward, still timed as a prefill
+    with inference.forward_tokens(1):
         assert ane.prepare_ane_prefill(model, tile = TILE).layers == budget_layers
     assert len(calibrated) == 1
     # the layers' banks replace the calibration split, admitted or not
@@ -648,7 +648,7 @@ def test_repacked_ane_gpu_remainder_exact_suffix(group, bits):
             tile = repack._tile_view(matmul.lane_pack(*stock, group, bits=bits), dtype, dtype, group, bits)
             remainder = ane._PackedRemainder(repack.WeightSource((tile,), group, bits, "affine", dtype, dtype), None, start)
             assert mx.array_equal(remainder(x, tile, int8=True).view(mx.uint16), expected.view(mx.uint16)).item()
-            with inference.forward_tokens(1):   # rows of one-token sequences stay native
+            with inference.forward_tokens(1):
                 assert mx.array_equal(remainder(x, tile, int8=True).view(mx.uint16), remainder(x, tile).view(mx.uint16)).item()
 
 
