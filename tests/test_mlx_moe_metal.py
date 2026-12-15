@@ -1836,15 +1836,17 @@ def test_wide_grouped_gate_up_serves_fast_verify_blocks_with_each_routes_bits(bi
     assert options(16, 3, 5, True)[0] and not options(17, 3, 5, True)[0]   # half codes through 16 rows
     mlp = _expert_block(vlm_qwen, (bits, "affine", 64), mx.bfloat16, down = down).switch_mlp
     tensors = tuple(map(fusion._projection_tensors, (mlp.gate_proj, mlp.up_proj, mlp.down_proj)))
-    wide, launches = fusion._grouped_gate_up_wide, []
-    monkeypatch.setattr(fusion, "_grouped_gate_up_wide", lambda h: lambda **kw: launches.append(h) or wide(h)(**kw))
+    gate_up, launches = fusion._grouped_gate_up, []
+    monkeypatch.setattr(fusion, "_grouped_gate_up", lambda *opts: lambda **kw: launches.append(opts) or gate_up(*opts)(**kw))
     for rows in (5, 8, 12):   # twelve experts for eight routes a row: tiles of one and two routes
         x = mx.random.normal((rows, 1, 512)).astype(mx.bfloat16)
         inds = mx.argsort(mx.random.uniform(shape = (rows, 1, 12)), axis = -1)[..., :8].astype(mx.uint32)
         scores = mx.softmax(mx.random.normal(inds.shape), axis = -1).astype(mx.bfloat16)
         args = (x, inds, scores, mx.sigmoid(x[..., :1]), x * 0.5, tensors, 64, bits, down and down[::-1], bool(down), bool(down))
-        _identical(fusion._grouped_routed(*args, True), fusion._grouped_routed(*args, False))
-    assert launches == [bool(down)] * 3
+        expected = fusion._grouped_routed(*args[:-2])
+        _identical(fusion._grouped_routed(*args, True), expected)
+        _identical(fusion._grouped_routed(*args, False), expected)
+    assert launches == ([(True, True, True), (True, False, True)] if down else [(False, True, False)]) * 3
 
 
 def test_verify_blocks_run_their_routed_experts_on_the_decode_kernels_bitwise(monkeypatch):

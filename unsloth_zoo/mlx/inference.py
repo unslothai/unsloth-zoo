@@ -6157,12 +6157,23 @@ _GROUPED_MAP = r"""
 """
 
 _GROUPED_DOT = r"""
+template <typename T, int V, int BITS>
+METAL_FUNC float grouped_x(const device T* x, size_t at, thread float* xt, const device float* sums) {
+#ifdef UNSLOTH_GROUPED_SUMS
+  const uint base = uint(at);
+  UNROLL for (int j = 0; j < V; ++j) xt[j] = float(x[base + j]);
+  return sums[base / V];
+#else
+  return load_terms_x<T, float, V, BITS>(x + at, xt);
+#endif
+}
+
 // Each route's dot is the routed kernels' own: lanes accumulate the same K blocks, then simd_sum. A tile's routes
 // share one expert, so each weight block is loaded once for all of them, all of a block's rows before any dot.
 template <typename T, int GS, int BITS, int OUT, int FAST, int ROWS, int P, typename X>
 METAL_FUNC void grouped_dot(thread typename Dots<T, GS, BITS, OUT, FAST>::Proj* proj, const device X* x,
                             thread uint* rr, uint count, int K, int top_k, uint lane,
-                            thread float (&result)[ROWS][P * OUT]) {
+                            thread float (&result)[ROWS][P * OUT], const device float* sums) {
   typedef Dots<T, GS, BITS, OUT, FAST> D;
   constexpr int V = D::values_per_thread;
   Terms<float, V, BITS> terms[P * OUT];
@@ -6195,7 +6206,7 @@ METAL_FUNC void grouped_dot(thread typename Dots<T, GS, BITS, OUT, FAST>::Proj* 
           }
         } else
 #endif
-          sum = load_terms_x<T, float, V, BITS>(x + size_t(rr[r] / top_k) * K + k + lane * V, xt);
+          sum = grouped_x<T, V, BITS>(x, size_t(rr[r] / top_k) * K + k + lane * V, xt, sums);
         UNROLL for (int i = 0; i < P * OUT; ++i) result[r][i] += scale[i] * terms[i].dot(xt) + sum * bias[i];
       }
     }
@@ -6214,7 +6225,7 @@ METAL_FUNC void grouped_dot(thread typename Dots<T, GS, BITS, OUT, FAST>::Proj* 
 template <typename T, int GS, int BITS, int OUT, int FAST, int ROWS, int P, typename X>
 METAL_FUNC void grouped_dot_wide(thread typename Dots<T, GS, BITS, OUT, FAST>::Proj* proj, const device X* x,
                                  thread uint* rr, uint count, int K, int top_k, uint lane,
-                                 thread float (&result)[ROWS][P * OUT]) {
+                                 thread float (&result)[ROWS][P * OUT], const device float* sums) {
   static_assert(8 % BITS == 0, "whole-byte codes");
   typedef Dots<T, GS, BITS, OUT, FAST> D;
   constexpr int V = D::values_per_thread;
@@ -6223,7 +6234,7 @@ METAL_FUNC void grouped_dot_wide(thread typename Dots<T, GS, BITS, OUT, FAST>::P
       thread float xt[ROWS][V];
       float sum[ROWS];
       UNROLL for (int r = 0; r < ROWS; ++r) if (r < count)
-        sum[r] = load_terms_x<T, float, V, BITS>(x + size_t(rr[r] / top_k) * K + k + lane * V, xt[r]);
+        sum[r] = grouped_x<T, V, BITS>(x, size_t(rr[r] / top_k) * K + k + lane * V, xt[r], sums);
       UNROLL for (int p = 0; p < P; ++p) {
         UNROLL for (int o = 0; o < OUT; ++o) {
           Terms<float, V, BITS> terms;
@@ -6279,7 +6290,8 @@ _GROUPED_DOWN_FUSED = r"""
 """
 
 
-def _grouped_projection_source(gate, fused = False):
+def _grouped_projection_source(gate, fused = False, summed = False):
+    sums = "sums" if summed else "nullptr"
     proj = lambda p, w, s, b: (
         f"p[{p}] = D::proj((const device uint8_t*){w} + e * {w}_strides[0] * sizeof(*{w}), "
         f"(const device uint8_t*){s} + e * {s}_strides[0] * sizeof(*{s}), "
@@ -6293,7 +6305,7 @@ def _grouped_projection_source(gate, fused = False):
         + proj(0, "wg", "sg", "bg") + (proj(1, "wu", "su", "bu") if gate else "")
         + "thread float result[TILE][P * OUT] = {};\n"
         "static_assert(TILE == 2, \"a tile that is not a singleton is full\");\n"
-        "if (count == 1) grouped_dot<T, GS, BITS, OUT, FAST, TILE, P>(p, x, rr, 1, K, TOP, lane, result); else grouped_dot<T, GS, BITS, OUT, FAST, TILE, P>(p, x, rr, TILE, K, TOP, lane, result);\n"
+        f"if (count == 1) grouped_dot<T, GS, BITS, OUT, FAST, TILE, P>(p, x, rr, 1, K, TOP, lane, result, {sums}); else grouped_dot<T, GS, BITS, OUT, FAST, TILE, P>(p, x, rr, TILE, K, TOP, lane, result, {sums});\n"
     )
     if fused:
         return _GROUPED_DOWN_FUSED.replace("PROJECT", project)
@@ -6312,10 +6324,12 @@ def _grouped_projection_source(gate, fused = False):
 
 
 @functools.cache
-def _grouped_header(half_codes):
+def _grouped_header(half_codes, summed = False):
     flags = "#define UNSLOTH_AFFINE 1\n"
     if half_codes:
         flags += "#define UNSLOTH_GROUPED_HALF_CODES 1\n"
+    if summed:
+        flags += "#define UNSLOTH_GROUPED_SUMS 1\n"
     return _mlx_headers(True) + flags + _QDOT + _SLOTS + _ROUTED + _GROUPED_DOT
 
 
@@ -6333,17 +6347,33 @@ def _grouped_down_kernel(half_codes):
 
 
 @functools.cache
-def _grouped_gate_up_wide(half_codes):
+def _grouped_gate_up(half_codes, wide, summed):
     try:
+        source = _grouped_projection_source(True, summed = summed)
+        inputs = ["wg", "sg", "bg", "wu", "su", "bu", "x", "experts", "routes", "counts"]
+        if summed:
+            inputs.append("sums")
+        if wide:
+            source = source.replace("grouped_dot<", "grouped_dot_wide<")
         return mx.fast.metal_kernel(
-            name = "unsloth_moe_grouped_gate_up_wide",
-            input_names = ["wg", "sg", "bg", "wu", "su", "bu", "x", "experts", "routes", "counts"],
-            output_names = ["y"], header = _grouped_header(half_codes),
-            source = _grouped_projection_source(True).replace("grouped_dot<", "grouped_dot_wide<"),
+            name = "unsloth_moe_grouped_gate_up" + ("_wide" if wide else "") + ("_summed" if summed else ""),
+            input_names = inputs, output_names = ["y"], header = _grouped_header(half_codes, summed), source = source,
             ensure_row_contiguous = False,
         )
     except (AttributeError, OSError, RuntimeError, TypeError):
         return None
+
+
+@functools.cache
+def _grouped_sums():
+    return mx.fast.metal_kernel(
+        name = "unsloth_grouped_sums", input_names = ["x"], output_names = ["sums"],
+        header = _mlx_headers(True) + "#define UNSLOTH_AFFINE 1\n" + _QDOT,
+        source = """
+        const uint i = thread_position_in_grid.x;
+        float xt[V];
+        sums[i] = load_terms_x<T, float, V, 4>(x + i * V, xt);
+        """)
 
 
 @functools.cache
@@ -6428,10 +6458,25 @@ def _grouped_routed(x, inds, scores, shared, s, tensors, group_size, bits, down_
         k, n = a.shape[-1], weights[0][0].shape[1]
         group_size, bits = quants[not gate]
         fast = _one_row_kernel("affine", group_size, bits, a.dtype, k, n, *weights[0])
-        wide = gate and wide_gate_up and _grouped_gate_up_wide(half_codes)
-        per_simd = _WIDE_GATE_UP_ROWS if wide else _GATE_UP_ROWS if gate else _DOWN_ROWS
-        return (wide or (gate_up if gate else down))(
-            inputs = [*(t for p in weights for t in p), operand(a, bits, fast), owners, routed, counts],
+        data = operand(a, bits, fast)
+        inputs = [*(t for p in weights for t in p), data, owners, routed, counts]
+        kernel, per_simd = (gate_up, _GATE_UP_ROWS) if gate else (down, _DOWN_ROWS)
+        summed = half_codes and bits == 4 and fast == 1 and a.size < 2**32
+        if gate and (wide_gate_up or summed):
+            specialized = _grouped_gate_up(half_codes, wide_gate_up, summed)
+            if specialized is not None:
+                kernel = specialized
+                if wide_gate_up:
+                    per_simd = _WIDE_GATE_UP_ROWS
+                if summed:
+                    v = _values_per_thread("affine", bits, fast)
+                    chunks = a.size // v
+                    inputs.extend(_grouped_sums()(
+                        inputs = [data], template = [("T", a.dtype), ("V", v)],
+                        grid = (chunks, 1, 1), threadgroup = (min(128, chunks), 1, 1),
+                        output_shapes = [(chunks,)], output_dtypes = [mx.float32]))
+        return kernel(
+            inputs = inputs,
             template = [("T", a.dtype), ("GS", group_size), ("BITS", bits), ("OUT", per_simd), ("FAST", fast), ("TILE", tile),
                         ("P", 2 if gate else 1), ("TOP", top_k if gate else 1), ("K", k), ("N", n)],
             grid = (32 * n // per_simd, routes, 1), threadgroup = (32, 1, 1),
