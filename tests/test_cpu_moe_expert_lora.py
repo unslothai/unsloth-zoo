@@ -35,6 +35,18 @@ def _config(arch):
         return transformers.GptOssConfig(**common, intermediate_size = 16, num_local_experts = 4,
                                          num_experts_per_tok = 2, sliding_window = 16,
                                          layer_types = ["sliding_attention", "full_attention"])
+    if arch == "qwen3_moe":
+        return transformers.Qwen3MoeConfig(**common, intermediate_size = 64, moe_intermediate_size = 16,
+                                           num_experts = 4, num_experts_per_tok = 2)
+    if arch == "qwen3_next":
+        if not hasattr(transformers, "Qwen3NextConfig"):
+            pytest.skip(reason = "this transformers has no Qwen3-Next model")
+        return transformers.Qwen3NextConfig(**common, intermediate_size = 64, moe_intermediate_size = 16,
+                                            shared_expert_intermediate_size = 16, num_experts = 4,
+                                            num_experts_per_tok = 2, linear_conv_kernel_dim = 4,
+                                            linear_key_head_dim = 8, linear_value_head_dim = 8,
+                                            linear_num_key_heads = 2, linear_num_value_heads = 4,
+                                            layer_types = ["linear_attention", "full_attention"])
     return transformers.LlamaConfig(**common, intermediate_size = 64)
 
 
@@ -261,3 +273,30 @@ def test_expert_adapter_save_reload_logits(tmp_path):
     assert len(_expert_wrappers(reloaded)) == 4
     with torch.no_grad():
         torch.testing.assert_close(reloaded(input_ids = ids).logits, expected, rtol = 0, atol = 1e-6)
+
+
+def _lora_linears(model):
+    return sorted(n.replace("base_model.model.", "", 1) for n, m in model.named_modules()
+                  if hasattr(m, "base_layer") and len(getattr(m, "lora_A", {})) and ".experts" not in n)
+
+
+# Qwen3-MoE / Qwen3-Next: PEFT's v5 MoE conversion maps the bare gate_proj / up_proj / down_proj names onto the
+# fused expert stacks. When lora_dropout / DoRA keep the stacks frozen, those names must not bring them back
+# as a ParamWrapper that raises; attention and shared-expert projections keep their LoRA.
+@pytest.mark.parametrize("arch", ["qwen3_moe", "qwen3_next"])
+@pytest.mark.parametrize("kwargs", [dict(lora_dropout = 0.05), dict(use_dora = True)],
+                         ids = ["lora_dropout", "use_dora"])
+def test_blocked_expert_stacks_stay_frozen_instead_of_raising(arch, kwargs, capsys):
+    reference = _lora_linears(_peft(_model(arch)))
+    model = _peft(_model(arch), **kwargs)
+    assert not _expert_wrappers(model)
+    assert "will NOT be trained" in capsys.readouterr().out
+    assert _lora_linears(model) == reference
+    if "lora_dropout" in kwargs:
+        assert {m.lora_dropout["default"].p for m in model.modules() if hasattr(m, "lora_dropout")
+                and "default" in m.lora_dropout} == {0.05}
+    else:
+        assert any(getattr(m, "use_dora", {}).get("default") for m in model.modules())
+    if arch == "qwen3_next":
+        assert sum(".shared_expert." in n for n in reference) == 2 * 3
+

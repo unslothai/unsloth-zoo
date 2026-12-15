@@ -1719,6 +1719,15 @@ class FastCPUModel:
                 blockers.append(f"init_lora_weights = {init_lora_weights!r}")
             if replicated:
                 blockers.append("layer_replication with layers_to_transform")
+            if isinstance(target_modules, list) and expert_parameters and blockers:
+                # The stacks stay frozen, but PEFT's transformers v5 MoE conversion would map the bare MLP
+                # leaves back onto them (a ParamWrapper that rejects lora_dropout / DoRA). Keep only the
+                # real dense / shared projections, as parent-qualified suffixes so layer filters still work.
+                leaves = _MOE_MLP_LEAVES.intersection(target_modules)
+                if leaves:
+                    live = {".".join(name.split(".")[-2:]) for name, _ in model.named_modules()
+                            if name.rsplit(".", 1)[-1] in leaves}
+                    target_modules = [t for t in target_modules if t not in leaves] + sorted(live)
             if expert_parameters and blockers:
                 _print(f"{', '.join(blockers)} cannot apply to the stacked MoE expert weights "
                        f"{expert_parameters} (PEFT target_parameters), so they will NOT be trained. Drop "
