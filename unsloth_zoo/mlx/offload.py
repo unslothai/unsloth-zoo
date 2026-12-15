@@ -398,6 +398,8 @@ def _in_core(mapped, row, row_bytes):
 _madvise = None
 _ADVISED_READS = 32
 _MAPPED_READS = 128
+_F_RDADVISE = getattr(fcntl, "F_RDADVISE", 44)  # Darwin sys/fcntl.h
+_RADVISORY = struct.Struct("qi4x")
 _CALIBRATION_ROWS, _CALIBRATION_WARM, _CALIBRATION_REPEATS, _CALIBRATION_GAP, _CALIBRATION_MARGIN = (64, 112), 16, 3, 0.01, 0.85
 
 
@@ -415,6 +417,22 @@ def _advise(base, row, row_bytes):
     start = base + row * row_bytes
     first = start - start % mmap.PAGESIZE
     return _madvise(first, start + row_bytes - first, mmap.MADV_WILLNEED) == 0
+
+
+def _advise_rows(tables, found, here):
+    # Larger calibrated decode batches can start code reads on the file before faulting the mapping.
+    if here and len(found) > _ADVISED_READS:
+        try:
+            for _, index, row in found:
+                table = tables[index]
+                field = table.fields[0]
+                span = _RADVISORY.pack(field.offset + row * field.row_bytes, field.row_bytes)
+                fcntl.fcntl(table.cached_fd, _F_RDADVISE, span)
+            return True
+        except OSError:
+            pass
+    return all(_advise(field.base, row, field.row_bytes)
+               for _, index, row in found for field in tables[index].fields[:1 if here else None])
 
 
 def _prefers_advised(tables):
@@ -491,6 +509,7 @@ class _RowTable:
 
     def uncache(self):
         """Read the first field (a quantized table's codes) uncached; scales and biases stay in the page cache."""
+        self.cached_fd = self.fields[0].fd
         self.fields[0].fd = self.store.fd(self._first_path, uncached = True)
 
     def buffers(self, count):
@@ -665,9 +684,8 @@ class DiskEmbedding(nn.Module):
         here = (len(first) > 1 and warming is not None and not warming.is_alive()
                 and _in_core(first[1].map, int(rows[0]), first[1].row_bytes))
         found = list(zip(miss.tolist(), shards.tolist(), rows.tolist()))
-        if 0 < len(found) <= (_MAPPED_READS if decode and self._advised_decode else _ADVISED_READS) and all(
-                _advise(field.base, row, field.row_bytes)
-                for _, index, row in found for field in self._tables[index].fields[:1 if here else None]):
+        limit = _MAPPED_READS if decode and self._advised_decode else _ADVISED_READS
+        if 0 < len(found) <= limit and _advise_rows(self._tables, found, here):
             for position, index, row in found:
                 for field, view in zip(self._tables[index].fields, views):
                     view[position] = field.map[row]

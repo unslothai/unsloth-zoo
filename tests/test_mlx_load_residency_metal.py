@@ -858,7 +858,8 @@ def test_decode_fills_are_advised_past_the_small_limit_where_the_load_timed_it_f
     monkeypatch.setattr(zoo_offload, "_in_core", in_core)
     monkeypatch.setattr(zoo_offload, "read_ranges", lambda jobs, alongside = (): (reads.append(len(jobs)), read(jobs, alongside)))
     monkeypatch.setattr(zoo_offload, "_advise", lambda *args: advised.append(args[1]) or advise(*args))
-    rows = iter(range(11, 1000, 7))
+    monkeypatch.setattr(zoo_offload.fcntl, "fcntl", lambda *args: advised.append(args))
+    rows = iter(range(11, 1000, 29))
     for preferred, decode, staging, misses, pool in ((True, True, True, 5, False), (True, True, True, 6, False),
                                                      (True, True, True, 7, True), (True, False, True, 5, True),
                                                      (False, True, True, 5, True), (True, True, True, 2, False),
@@ -875,6 +876,11 @@ def test_decode_fills_are_advised_past_the_small_limit_where_the_load_timed_it_f
         finally:
             zoo_offload.STAGED_FILLS.fills = zoo_offload.STAGED_FILLS.decode = None
         np.testing.assert_array_equal(_bits(looked_up), _bits(module(ids)))
+        table._planes.join()
+        expected = [(t.store.fd(t._first_path), 44, zoo_offload.struct.pack("qi4x", f.offset + (i - start) * f.row_bytes, f.row_bytes))
+                    for i in ids.tolist()[0] for t, start in zip(table._tables, table._offsets)
+                    if start <= i < start + t.rows for f in t.fields[:1]]
+        assert advised == expected if misses == 6 else not any(isinstance(a, tuple) for a in advised)
         assert (sum(reads) > 0, len(advised) > 0) == (pool, not pool), (preferred, decode, staging, misses)
         reads.clear(), advised.clear()
 
