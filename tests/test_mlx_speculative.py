@@ -601,6 +601,23 @@ def test_drafter_confidences_are_calibrated_against_acceptance():
     assert fresh.expected([0.9, -0.1]) == pytest.approx(2.53)
 
 
+def test_parallel_trim_prices_plain_before_sampling_a_new_batch():
+    c = DraftController(max_depth = 7)
+    c.trims, c.draft_block_depth = True, 7
+    rows = [RowState(c.new_reply(), remaining = 128) for _ in range(8)]
+    assert c.plan(rows[:1]).trim
+    assert c.plan(rows[:2]).kind == "plain"
+    c.record_plain(rows[:2], 8, 0.16, step_seconds = 0.02)
+    assert c.plan(rows).kind == "plain"
+    c.record_plain(rows, 1, 0.03)
+    assert c.plan(rows).kind == "plain"
+    c.record_plain(rows, 8, 0.24, step_seconds = 0.03)
+    assert c.plan(rows[:5]).trim
+    assert c.plan(rows[:4]).kind == "plain"
+    c.fixed_depth = True
+    assert c.plan(rows[:4]).kind == "round"
+
+
 @pytest.mark.parametrize("drafting", [(True,) * 3, (True,) * 4, (True, True, True, False)])
 def test_a_batch_falls_back_to_plain_when_its_trimmed_cycles_cost_more_than_their_verifies(drafting):
     def planned(cycle_seconds):

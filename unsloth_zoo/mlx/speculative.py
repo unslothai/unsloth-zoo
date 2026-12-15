@@ -722,7 +722,9 @@ class DraftController:
             return RoundPlan("round", rows = exact) if any(row.length for row in exact) else RoundPlan("plain", 1)
         cycle = self.cycle_cost.get(_bucket(len(rows)))
         trimmed_ready = self.trims and cycle is not None and cycle.ready
-        if self.trims and not trimmed_ready and all(state.can_draft for state in rows) and room > 1:
+        # Price plain first while new arrivals can still interrupt a batch's sampling window.
+        sample_plain = len(rows) > 1 and bucket not in self.plain_cost
+        if self.trims and not sample_plain and not trimmed_ready and all(state.can_draft for state in rows) and room > 1:
             return RoundPlan("round", rows = tuple(RowPlan("draft", self._cap(state, self.max_depth)) for state in rows),
                              split = True, trim = True)
         if self._warmup and not self.trims:
