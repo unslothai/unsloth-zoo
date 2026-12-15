@@ -9191,12 +9191,15 @@ def _lora_adapter_name(model):
 pass
 
 
+_LORA_KEY_RE = re.compile(r"\.lora_(?:embedding_)?[AB](?:\.|$)")
+
+
 def _strip_lora_adapter_name(state_dict, name):
-    """vLLM reads lora_A.weight, PEFT names it lora_A.<adapter>.weight; other adapters' tensors stay out.
-    Same anchored rule for "default": a blind replace kept e.g. DPO's "ref" adapter and renamed module names
-    such as "default_mlp"."""
+    """vLLM reads lora_A.weight / lora_embedding_A, PEFT names it lora_A.<adapter>.weight / lora_embedding_A.<adapter>;
+    other adapters' tensors stay out. Same anchored rule for "default": a blind replace kept e.g. DPO's "ref"
+    adapter and renamed module names such as "default_mlp"."""
     # All Unsloth Zoo code licensed under LGPLv3
-    segment = re.compile(r"\.lora_([AB])\." + re.escape(name) + r"(?=\.|$)")
+    segment = re.compile(r"\.lora_((?:embedding_)?[AB])\." + re.escape(name) + r"(?=\.|$)")
     return {segment.sub(r".lora_\1", k):v for k, v in state_dict.items() if segment.search(k)}
 pass
 
@@ -9481,7 +9484,7 @@ def _saved_adapter_lora_keys(save_directory):
             return []
     else:
         return []
-    return [k for k in keys if ".lora_A." in k or ".lora_B." in k]
+    return [k for k in keys if _LORA_KEY_RE.search(k)]
 
 
 def _saved_adapter_lora_tensors(save_directory):
@@ -10427,12 +10430,12 @@ def _lora_is_sharded(model):
         return False
     # Any adapter decides; one left out of FSDP2 ignored_params stays plain; slots cached once.
     if not isinstance(model, torch.nn.Module):
-        return any(isinstance(p, DTensor) for n, p in model.named_parameters() if ".lora_A." in n or ".lora_B." in n)
+        return any(isinstance(p, DTensor) for n, p in model.named_parameters() if _LORA_KEY_RE.search(n))
     slots = model.__dict__.get("_unsloth_lora_slots")
     if slots is None:
         slots = []
         for n, _ in model.named_parameters():
-            if ".lora_A." in n or ".lora_B." in n:
+            if _LORA_KEY_RE.search(n):
                 owner, _, key = n.rpartition(".")
                 slots.append((model.get_submodule(owner), key))
         if slots:  # no adapters yet: look again next call
@@ -10451,7 +10454,7 @@ def _lora_modules_state_dict(model):
     out = OrderedDict()
     roots = []
     for name, module in model.named_modules(remove_duplicate = False):
-        if not (".lora_A." in name + "." or ".lora_B." in name + "."):
+        if not _LORA_KEY_RE.search(name):
             continue
         if any(name.startswith(r + ".") for r in roots[-1:]):
             continue
@@ -10596,7 +10599,7 @@ def _lora_state_dict(model, reuse_gathered = False):
     reuse_gathered: return load_lora's cached gather, no collective (used inside one rank's generate)."""
     # All Unsloth Zoo code licensed under LGPLv3
     def lora_items(state_dict):
-        return {k: v for k, v in state_dict.items() if ".lora_A." in k or ".lora_B." in k}
+        return {k: v for k, v in state_dict.items() if _LORA_KEY_RE.search(k)}
     if not _lora_is_sharded(model):
         return lora_items(_lora_modules_state_dict(model))
     _merged_rollout_log_once(
@@ -11399,11 +11402,11 @@ def _live_lora_versions(model):
     # All Unsloth Zoo code licensed under LGPLv3
     params = tuple(
         (name, id(param), param.data_ptr(), param._version) for name, param in model.named_parameters()
-        if ".lora_A." in name or ".lora_B." in name
+        if _LORA_KEY_RE.search(name)
     )
     scalings = tuple(
         (name, tuple(module.scaling.items())) for name, module in model.named_modules()
-        if hasattr(module, "lora_A") and isinstance(getattr(module, "scaling", None), dict)
+        if (hasattr(module, "lora_A") or hasattr(module, "lora_embedding_A")) and isinstance(getattr(module, "scaling", None), dict)
     )
     return params, scalings
 pass
@@ -11575,7 +11578,7 @@ def _build_lora_request(model, save_directory, load_tensors, lora_request_id, ex
         state_dict = _strip_lora_adapter_name(_lora_tensors_for_vllm(model, reuse_gathered), _lora_adapter_name(model))
         if exclude:
             # Folded into the base weights already: sending them too would apply the delta twice.
-            state_dict = {k: v for k, v in state_dict.items() if re.split(r"\.lora_[AB]\.", k)[0] not in exclude}
+            state_dict = {k: v for k, v in state_dict.items() if _LORA_KEY_RE.split(k)[0] not in exclude}
             if len(state_dict) == 0: return None
         if getattr(getattr(model, "vllm_engine", None), "_unsloth_lora_without_attention", False):
             _merged_rollout_require_attention_folded(state_dict)
