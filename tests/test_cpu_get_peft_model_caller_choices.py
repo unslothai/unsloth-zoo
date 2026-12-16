@@ -36,10 +36,24 @@ def _lora_a(caller_seed, **kwargs):
 
 
 @pytest.mark.parametrize("kwargs", [{}, {"random_state": None}])
-def test_omitted_seed_uses_the_caller_rng(kwargs):
-    first, again, other = _lora_a(17, **kwargs), _lora_a(17, **kwargs), _lora_a(73, **kwargs)
-    assert torch.equal(first, again)
-    assert not torch.equal(first, other)
+def test_omitted_seed_counts_up_from_3407_and_keeps_the_caller_rng(kwargs):
+    from unsloth_zoo.lora_init_seed import LORA_INIT_BASE_SEED, reset_default_lora_seed_counter
+    reset_default_lora_seed_counter()
+    first, second = _lora_a(17, **kwargs), _lora_a(73, **kwargs)
+    reset_default_lora_seed_counter()
+    assert torch.equal(_lora_a(73, **kwargs), first)
+    assert torch.equal(first, _lora_a(17, random_state = LORA_INIT_BASE_SEED))
+    assert torch.equal(second, _lora_a(17, random_state = LORA_INIT_BASE_SEED + 1))
+    assert not torch.equal(first, second)
+
+    torch.manual_seed(5)
+    expected = torch.rand(8)
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    model = _tiny_llama()
+    torch.manual_seed(5)
+    FastCPUModel.get_peft_model(model, r = 4, target_modules = ["q_proj"], use_gradient_checkpointing = False,
+                                **kwargs)
+    assert torch.equal(torch.rand(8), expected)
 
 
 @pytest.mark.parametrize("seed", [0, 3407])
