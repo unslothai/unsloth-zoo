@@ -3980,7 +3980,7 @@ def _verify_work(rows: int, tile: int, sparse: bool, tensor_units: bool, exact_r
 
 
 def _warm_tree_transitions(engine: SpeculativeEngine, widths: tuple[int, ...], sized: bool) -> None:
-    from .inference import TreeBlock, _VERIFY_GDN_MAX_ROWS, _defer_gdn_replay, tree_commit, tree_verify
+    from .inference import TreeBlock, _VERIFY_GDN_MAX_ROWS, _defer_gdn_replay, tree_commit, tree_verify, tree_verify_fits
 
     widest = max(widths)
     last_chain = min(engine.controller.max_width, _VERIFY_GDN_MAX_ROWS)
@@ -4020,6 +4020,10 @@ def _warm_tree_transitions(engine: SpeculativeEngine, widths: tuple[int, ...], s
     try:
         for sources, destinations in ((trees, trees + chains), (chains, trees)):
             for before, after in product(sources, destinations):
+                # Each pair retains up to two tokens: stop before a tree would straddle an indexer's sparse start, which
+                # refuses it and so drops trees for the load; pairs left unwarmed compile on first use.
+                if not tree_verify_fits(engine.lm, engine._cache, widest + 2):
+                    return
                 verify(*before, retain = True)
                 verify(*after, retain = False)
     finally:
