@@ -14,6 +14,9 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+"""A dataset packed ahead of SFTTrainer (trl pack_dataset) and cut to a smaller max_length on CPU: the document
+lengths must be cut with the tokens, or the collator builds position_ids for the uncut row."""
+
 import dataclasses
 
 import pytest

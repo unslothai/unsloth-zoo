@@ -2254,7 +2254,9 @@ def _trl_collator_truncates():
 
 
 def _clip_packed_rows(dataset, args, packing):
-    """Cut seq_lengths to max_length with the tokens, or the collator builds position_ids for the uncut row."""
+    """TRL cuts input_ids / labels of a pre-packed row (trl pack_dataset) to max_length but keeps its document
+    lengths, so the collator builds position_ids for the uncut row (IndexError, or shifted labels when padded). The
+    GPU route leaves such rows uncut; here the lengths are cut with the tokens, keeping max_length."""
     columns = getattr(dataset, "column_names", None) or ()
     limit = getattr(args, "max_length", None)
     if (
