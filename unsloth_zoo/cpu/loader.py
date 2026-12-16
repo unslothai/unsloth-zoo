@@ -3442,8 +3442,9 @@ def save_pretrained_merged(self, save_directory, tokenizer = None, save_method =
     if save_method == "lora":
         self.save_pretrained(save_directory, **{k: v for k, v in kwargs.items() if k in ("safe_serialization", "max_shard_size")})
     else:
-        _move_aside_lora_adapter(save_directory)
         _save_merged(self, save_directory, save_method, **kwargs)
+        # After the merged files are written (they never touch adapter_*): a failed save keeps the adapter in place.
+        _move_aside_lora_adapter(save_directory)
     if tokenizer is not None:
         tokenizer.save_pretrained(save_directory)
     return save_directory

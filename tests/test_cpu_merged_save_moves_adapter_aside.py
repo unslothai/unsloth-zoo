@@ -49,3 +49,17 @@ def test_merged_save_moves_an_earlier_adapter_aside(tmp_path, monkeypatch, strea
     loader.save_pretrained_merged(model, str(reused), save_method = "lora")
     assert (reused / "adapter_config.json").is_file()
     assert not (reused / "lora_adapter_before_merge_3").exists()
+
+
+def test_failed_merged_save_keeps_the_adapter_in_place(tmp_path, monkeypatch):
+    from unsloth_zoo.cpu import loader
+    model = _model(torch.float32)
+    model.save_pretrained(tmp_path)
+
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
+    monkeypatch.setattr(loader, "_save_merged", fail)
+    with pytest.raises(OSError, match = "disk full"):
+        loader.save_pretrained_merged(model, str(tmp_path), save_method = "merged_16bit", dtype = torch.float32)
+    assert (tmp_path / "adapter_config.json").is_file()
+    assert not (tmp_path / "lora_adapter_before_merge").exists()
