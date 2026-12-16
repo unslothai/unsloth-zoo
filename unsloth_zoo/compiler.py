@@ -304,8 +304,7 @@ MODEL_FUNCTION_SOURCE_REWRITES = {
 }
 
 
-# {model_type: {function: source}}: transformers already ships the split form (5.27 deepseek_v4), so the function
-# leaves DISABLE_COMPILE_MODEL_FUNCTIONS and compiles unchanged.
+# {model_type: {function: source}}: upstream already ships the safe form (5.27 deepseek_v4); compiles unchanged.
 MODEL_FUNCTION_SAFE_SOURCES = {
     "deepseek_v4": {
         "apply_rotary_pos_emb": "x_pass, x_rot = x.split([x.shape[-1] - rotary_dim, rotary_dim], dim=-1)",
