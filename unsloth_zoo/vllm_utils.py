@@ -1682,6 +1682,116 @@ def patch_vllm_transformers_backend_class_isolation():
 pass
 
 
+def _is_unsloth_core_object(obj):
+    """Whether `obj` (a function, descriptor or class) was defined by Unsloth core (`unsloth.models...`)."""
+    obj = getattr(obj, "__func__", obj)
+    try:
+        obj = inspect.unwrap(obj)
+    except Exception:
+        pass
+    module = getattr(obj, "__module__", None)
+    return isinstance(module, str) and (module == "unsloth" or module.startswith("unsloth."))
+pass
+
+
+def _unsloth_patched_hf_names(module):
+    """Names in a transformers modeling module whose class attributes or globals Unsloth core replaced."""
+    patched = []
+    for name, value in list(vars(module).items()):
+        if isinstance(value, type) and value.__module__ == module.__name__:
+            patched.extend(f"{name}.{attr}" for attr, item in list(vars(value).items()) if _is_unsloth_core_object(item))
+        elif (isinstance(value, type) or callable(value)) and _is_unsloth_core_object(value):
+            patched.append(name)
+    return patched
+pass
+
+
+_PRISTINE_HF_MODELING_MODULES = {}
+
+
+def _pristine_hf_modeling_module(module):
+    """A private, unpatched copy of a transformers modeling module, run from its own file (not put in sys.modules)."""
+    name = module.__name__
+    pristine = _PRISTINE_HF_MODELING_MODULES.get(name)
+    if pristine is None:
+        spec = getattr(module, "__spec__", None)
+        if spec is None or spec.loader is None or not name.startswith("transformers.models."):
+            return None
+        pristine = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pristine)
+        _PRISTINE_HF_MODELING_MODULES[name] = pristine
+    return pristine
+pass
+
+
+@contextlib.contextmanager
+def _vllm_stock_hf_model_class(config):
+    """Point `AutoModel` at an unpatched copy of `config`'s model class while vLLM's Transformers backend builds it.
+
+    vLLM >= 0.35 serves Llama, Qwen2 and others through its Transformers backend, which finds attention by reading
+    `type(module).forward` for an `ALL_ATTENTION_FUNCTIONS` call and runs the HF forwards. Unsloth's fast
+    forwards (FastLlamaModel and friends) replace those on the shared classes, so vLLM refuses the model. The
+    engine gets its own stock classes instead; the training model keeps Unsloth's.
+    """
+    registered = None
+    try:
+        from transformers import AutoModel
+        mapping = AutoModel._model_mapping
+        extra = getattr(mapping, "_extra_content", None)
+        key = type(config)
+        if isinstance(extra, dict) and key not in extra:
+            model_cls = mapping[key]
+            module = sys.modules.get(getattr(model_cls, "__module__", ""))
+            patched = _unsloth_patched_hf_names(module) if module is not None else []
+            if patched:
+                pristine = _pristine_hf_modeling_module(module)
+                stock_cls = getattr(pristine, model_cls.__name__, None) if pristine is not None else None
+                if isinstance(stock_cls, type):
+                    extra[key] = stock_cls
+                    registered = (extra, key)
+                    logger.info(
+                        f"Unsloth: vLLM builds {model_cls.__name__} from unpatched transformers classes "
+                        f"(Unsloth patched {', '.join(patched[:6])}{' ...' if len(patched) > 6 else ''})."
+                    )
+    except Exception as e:
+        logger.info(f"Unsloth: could not give vLLM unpatched transformers classes: {e}")
+    try:
+        yield
+    finally:
+        if registered is not None:
+            registered[0].pop(registered[1], None)
+pass
+
+
+def patch_vllm_transformers_backend_stock_classes():
+    """Build vLLM Transformers-backend models from unpatched HF classes (see `_vllm_stock_hf_model_class`)."""
+    try:
+        from vllm.model_executor.models.transformers import base as _base
+    except Exception:
+        return False
+    Base = getattr(_base, "Base", None)
+    if Base is None:
+        return False
+    if getattr(Base.__init__, "__unsloth_stock_hf_classes__", False):
+        return True
+    original_init = Base.__init__
+
+    @functools.wraps(original_init)
+    def __init__(self, *args, **kwargs):
+        vllm_config = kwargs.get("vllm_config", args[0] if args else None)
+        config = getattr(getattr(vllm_config, "model_config", None), "hf_config", None)
+        trust_remote_code = getattr(getattr(vllm_config, "model_config", None), "trust_remote_code", False)
+        if config is None or trust_remote_code:
+            return original_init(self, *args, **kwargs)
+        with _vllm_stock_hf_model_class(config):
+            return original_init(self, *args, **kwargs)
+
+    __init__.__unsloth_stock_hf_classes__ = True
+    Base.__init__ = __init__
+    return True
+pass
+
+
 def _stacked_moe_lora_class(model_type):
     """vLLM class to mark as 3D MoE LoRA, or None. Only transformers >= 5 stacks the experts into 3D tensors."""
     if model_type == "qwen3_moe":
@@ -3150,6 +3260,7 @@ def patch_vllm(debug = True):
     patch_vllm_untiled_moe_experts()
     patch_vllm_transformers_attention_interface()
     patch_vllm_transformers_backend_class_isolation()
+    patch_vllm_transformers_backend_stock_classes()
     # Match load_vllm's standby check (UNSLOTH_VLLM_STANDBY != "0") so any truthy value installs the sleep and cache-reset patches, not just "1".
     if os.getenv("UNSLOTH_VLLM_STANDBY", "0") != "0":
         if Version("0.10.0") <= Version(vllm_version) < Version("0.11.0"):

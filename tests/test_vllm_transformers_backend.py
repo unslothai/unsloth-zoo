@@ -244,3 +244,89 @@ def test_disable_unless_decode_inlines_for_vllm_served_modules(attn_implementati
         # Training keeps the disable, so fullgraph refuses it.
         with pytest.raises(Exception):
             compiled(torch.ones(3))
+
+
+def _unsloth_fast_forward(self, *args, **kwargs):
+    raise AssertionError("Unsloth's fast forward must not run inside vLLM")
+
+
+_unsloth_fast_forward.__module__ = "unsloth.models.llama"
+
+
+class _UnslothRotaryEmbedding(torch.nn.Module):
+    def __init__(self, *args, **kwargs):
+        super().__init__()
+
+
+_UnslothRotaryEmbedding.__module__ = "unsloth.models.llama"
+
+
+def _tiny_llama_config():
+    from transformers import LlamaConfig
+    return LlamaConfig(
+        vocab_size = 64, hidden_size = 32, intermediate_size = 64, num_hidden_layers = 2,
+        num_attention_heads = 4, num_key_value_heads = 2,
+    )
+
+
+def _has_interface_call(forward):
+    """vLLM >= 0.35's attention fuser test (fusers/attention.py `interface_call`): one ALL_ATTENTION_FUNCTIONS call."""
+    import ast, inspect, textwrap
+    tree = ast.parse(textwrap.dedent(inspect.getsource(inspect.unwrap(forward))))
+    return "ALL_ATTENTION_FUNCTIONS" in {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+
+
+def test_vllm_gets_stock_classes_for_unsloth_patched_llama(monkeypatch):
+    vllm_utils = _vllm_utils()
+    modeling_llama = pytest.importorskip("transformers.models.llama.modeling_llama")
+    from transformers import AutoModel
+    config = _tiny_llama_config()
+    # What FastLlamaModel.pre_patch does to the shared classes
+    for cls in (modeling_llama.LlamaAttention, modeling_llama.LlamaDecoderLayer, modeling_llama.LlamaModel):
+        monkeypatch.setattr(cls, "forward", _unsloth_fast_forward)
+    monkeypatch.setattr(modeling_llama, "LlamaRotaryEmbedding", _UnslothRotaryEmbedding)
+    assert not _has_interface_call(type(AutoModel.from_config(config).layers[0].self_attn).forward)
+
+    with vllm_utils._vllm_stock_hf_model_class(config):
+        model = AutoModel.from_config(config)
+    attention = model.layers[0].self_attn
+    assert _has_interface_call(type(attention).forward)
+    for module in (attention, model.layers[0], model):
+        assert type(module).forward is not _unsloth_fast_forward
+        assert type(module).__module__ == modeling_llama.__name__
+    assert type(model.rotary_emb) is not _UnslothRotaryEmbedding
+    try:
+        from vllm.model_executor.models.transformers.fusers import attention as vllm_attention
+    except Exception:
+        vllm_attention = None
+    if vllm_attention is not None and hasattr(vllm_attention, "interface_call"):
+        assert vllm_attention.interface_call(type(attention).forward) is not None
+        assert vllm_attention.interface_call(_unsloth_fast_forward) is None
+
+    # Training keeps Unsloth's classes, and the AutoModel mapping is restored
+    trained = AutoModel.from_config(config)
+    assert type(trained) is modeling_llama.LlamaModel
+    assert type(trained.layers[0].self_attn).forward is _unsloth_fast_forward
+    assert config.__class__ not in AutoModel._model_mapping._extra_content
+
+
+def test_vllm_stock_classes_leave_unpatched_models_alone():
+    vllm_utils = _vllm_utils()
+    modeling_llama = pytest.importorskip("transformers.models.llama.modeling_llama")
+    from transformers import AutoModel
+    config = _tiny_llama_config()
+    assert vllm_utils._unsloth_patched_hf_names(modeling_llama) == []
+    with vllm_utils._vllm_stock_hf_model_class(config):
+        assert config.__class__ not in AutoModel._model_mapping._extra_content
+        model = AutoModel.from_config(config)
+    assert type(model) is modeling_llama.LlamaModel
+
+
+def test_backend_stock_classes_patch_wraps_base():
+    vllm_utils = _vllm_utils()
+    base = pytest.importorskip("vllm.model_executor.models.transformers.base")
+    assert vllm_utils.patch_vllm_transformers_backend_stock_classes()
+    assert getattr(base.Base.__init__, "__unsloth_stock_hf_classes__", False)
+    wrapped = base.Base.__init__
+    assert vllm_utils.patch_vllm_transformers_backend_stock_classes()
+    assert base.Base.__init__ is wrapped
