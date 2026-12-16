@@ -15,7 +15,6 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import torch
-import torch.nn as nn
 import inspect
 from typing import Optional, Tuple
 from .common import TEMPORARY_PATCHES
