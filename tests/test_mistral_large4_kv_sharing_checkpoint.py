@@ -25,7 +25,6 @@ from transformers.models.mistral_large4.configuration_mistral_large4 import Mist
 from unsloth_zoo.gradient_checkpointing import Unsloth_Gradient_Checkpointer
 from unsloth_zoo.temporary_patches import mistral_large4 as zoo_ml4
 
-# kv_source_layers: one writer with two readers, and three writers sharing the "rope" key (2 rope, 1 nope).
 CONFIGS = {
     "one_writer": dict(kv_source_layers = [0, 1, 2, 2, 2, 5], no_rope_layers = [1] * 6),
     "writers_share_a_key": dict(kv_source_layers = [0, 0, 2, 2, 4, 4], no_rope_layers = [1, 1, 1, 1, 0, 0]),
@@ -45,8 +44,7 @@ def _model(layout):
     # fp64 grouped_mm is CPU-unsupported on torch < 2.11.
     config._experts_implementation = "eager"
     model = modeling.MistralLarge4TextModel(config).double()
-    # 5.27+ makes the YaRN alpha a parameter; trainable, it gives the rotary cos / sin (shared by every layer) a
-    # graph that reentrant checkpointing backpropagates through once per layer. Frozen here, as in LoRA.
+    # Frozen: a trainable YaRN alpha (5.27+) makes reentrant checkpointing backprop the shared rotary cos/sin per layer.
     for name, param in model.named_parameters():
         if name.endswith("rotary_emb.alpha"):
             param.requires_grad_(False)
@@ -72,7 +70,6 @@ def _kept(model, which):
         return ()
     if which == "readers":
         return tuple(i for i, a in enumerate(attn) if a.is_kv_shared_layer)
-    # Every layer but the writers: what unsloth's "max" keep plan leaves checkpointed.
     return tuple(i for i, a in enumerate(attn) if not a.store_full_length_kv)
 
 

@@ -20,22 +20,13 @@ from .common import TEMPORARY_PATCHES
 
 __all__ = ["patch_MistralLarge4TextAttention_kv_sharing"]
 
-# Mistral Large 4 (transformers 5.22+) KV sharing: a writer layer (store_full_length_kv) stores its latent KV in
-# shared_kv_states["rope" / "nope"] and later reader layers (is_kv_shared_layer) attend to it. Under reentrant
-# gradient checkpointing (HF use_reentrant = True, Unsloth's checkpointers) two things break:
-# 1. A checkpointed writer runs under no_grad, so readers see KV with no graph and their gradient to the writer
-#    is dropped (kept readers, and checkpointed readers' recomputes alike).
-# 2. Several writers share one key, and backward recomputes layers in reverse, so a checkpointed reader's
-#    recompute reads the KV of whichever writer last ran, not its own source layer.
-# Readers read their source layer's KV by layer index; when it carries no graph they read leaves whose gradient
-# the writer's grad-enabled recompute (which backward runs after every reader's) adds to its recomputed KV, as
-# the Gemma 3n patch does.
+# Writers (store_full_length_kv) store KV that readers (is_kv_shared_layer) reuse. Under reentrant checkpointing:
+# a checkpointed writer's KV has no graph (readers lose its gradient); shared keys get clobbered on reverse recompute.
 _MISTRAL_LARGE4_ATTENTION_FORWARD = {}
 _MISTRAL_LARGE4_KV_STATE = "_unsloth_kv_by_layer"
 
 
 class _MistralLarge4InjectSharedKVGrad(torch.autograd.Function):
-    # Identity on the attention output whose backward also sends the readers' KV gradient to the writer's KV.
     @staticmethod
     def forward(ctx, attn_output, k_pass, k_rot, grad_pass, grad_rot):
         ctx.save_for_backward(grad_pass, grad_rot)
@@ -49,7 +40,7 @@ pass
 
 
 def _mistral_large4_kv_state(shared):
-    # Kept on the instance (UserDict), so iterating the mapping only ever sees transformers' own keys.
+    # Instance attribute, not a key: iterating the UserDict must only show transformers' keys.
     state = vars(shared).get(_MISTRAL_LARGE4_KV_STATE)
     if state is None:
         state = vars(shared)[_MISTRAL_LARGE4_KV_STATE] = {"kv": {}, "leaves": {}}
@@ -110,7 +101,6 @@ def patch_MistralLarge4TextAttention_kv_sharing():
     current = attention.forward
     if getattr(current, "_unsloth_mistral_large4_kv_sharing", False):
         return
-    # Only the layout this patch mirrors: KV stored and read by "rope" / "nope" in shared_kv_states.
     if 'shared_kv_states["rope" if self.use_rope else "nope"]' not in source:
         return
     # First original only: a later pass must not wrap the compiler's rebuilt forward.
