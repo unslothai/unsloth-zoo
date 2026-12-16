@@ -85,6 +85,28 @@ def _owned(fn, x, *args):
 pass
 
 
+try:
+    from torch.utils.checkpoint import CheckpointPolicy as _CheckpointPolicy
+    from torch.utils.checkpoint import create_selective_checkpoint_contexts as _selective_contexts
+except ImportError:   # torch < 2.5
+    _CheckpointPolicy = _selective_contexts = None
+
+
+def _keep_moe_routing(ctx, op, *args, **kwargs):
+    # The MoE checkpoint routing op's output is the forward's routing: save it, as a recompute in the compiled backward
+    # would run the op past its checkpoint replay and take the backward graph's own top-k.
+    route = getattr(getattr(torch.ops, "unsloth_zoo", None), "moe_checkpoint_route", None)
+    if route is not None and op is route.default:
+        return _CheckpointPolicy.MUST_SAVE
+    return _CheckpointPolicy.PREFER_RECOMPUTE
+
+
+def _traced_checkpoint_kwargs():
+    if _selective_contexts is None:
+        return {}
+    return {"context_fn": functools.partial(_selective_contexts, _keep_moe_routing)}
+
+
 def _checkpoint(fn, args, preserve_rng_state, span = None):
     # Inductor min-cut fails on checkpointed one-row tiles (torch 2.14+); skip checkpoint.
     if _is_compiling() and args[0].numel() <= args[0].shape[-1]:
@@ -94,6 +116,7 @@ def _checkpoint(fn, args, preserve_rng_state, span = None):
         # Dynamo matches checkpoint by identity, which a shim may have replaced: call its higher order op directly.
         return _tag_activation_checkpoint(
             body, *args, use_reentrant = False, preserve_rng_state = preserve_rng_state,
+            **_traced_checkpoint_kwargs(),
         )
     flag = _block_inline_flag()
     return _torch_checkpoint_fn()(
