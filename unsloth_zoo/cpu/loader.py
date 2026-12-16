@@ -1819,6 +1819,8 @@ class FastCPUModel:
             target_modules = _cpu_layer_targets(model, target_modules, layers_to_transform, layers_pattern,
                                                 allow_empty = bool(kwargs.get("target_parameters")))
             layers_to_transform = layers_pattern = None
+        # FastModel.get_peft_model(task_type = ...) is the caller's, as on GPU; omitted or None picks it from the model.
+        task = kwargs.pop("task_type", None) or ("SEQ_CLS" if _is_sequence_classifier(model) else "CAUSAL_LM")
         config = LoraConfig(
             r = r,
             lora_alpha = lora_alpha,
@@ -1832,7 +1834,7 @@ class FastCPUModel:
             init_lora_weights = init_lora_weights,
             **({"loftq_config": loftq_config} if loftq_config is not None else {}),
             # SEQ_CLS makes PEFT train and save the classifier head (RewardTrainer's score), as on GPU.
-            task_type = "SEQ_CLS" if _is_sequence_classifier(model) else "CAUSAL_LM",
+            task_type = task,
             **kwargs,
         )
         FastCPUModel._prepare(model, use_gradient_checkpointing)
