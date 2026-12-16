@@ -58,7 +58,7 @@ from .compile import (
     trace_compile_application,
 )
 from .attention import install_fused_attention, install_quantized_attention
-from ..lora_init_seed import seed_default_lora_init
+from unsloth_zoo.lora_init_seed import seed_default_lora_init
 from .inference import inference_scopes
 
 _vlm_model_types_cache = None

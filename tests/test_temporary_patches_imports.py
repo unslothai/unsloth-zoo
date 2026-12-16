@@ -81,6 +81,7 @@ TEMPORARY_PATCHES_SUBMODULES = [
     "unsloth_zoo.temporary_patches.fp8_uncontained_weights",
     "unsloth_zoo.temporary_patches.mhc_sinkhorn",
     "unsloth_zoo.temporary_patches.misc",
+    "unsloth_zoo.temporary_patches.mistral_large4",
     "unsloth_zoo.temporary_patches.muse_glimmer_banded_attention",
     "unsloth_zoo.temporary_patches.mixtral_moe",
     "unsloth_zoo.temporary_patches.moe_experts_interface",
