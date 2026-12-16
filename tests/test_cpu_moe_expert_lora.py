@@ -35,6 +35,9 @@ def _config(arch):
         return transformers.GptOssConfig(**common, intermediate_size = 16, num_local_experts = 4,
                                          num_experts_per_tok = 2, sliding_window = 16,
                                          layer_types = ["sliding_attention", "full_attention"])
+    if arch == "granitemoe":
+        return transformers.GraniteMoeConfig(**common, intermediate_size = 16, num_local_experts = 4,
+                                             num_experts_per_tok = 2)
     if arch == "qwen3_moe":
         return transformers.Qwen3MoeConfig(**common, intermediate_size = 64, moe_intermediate_size = 16,
                                            num_experts = 4, num_experts_per_tok = 2)
@@ -267,6 +270,17 @@ def test_all_linear_with_one_explicit_stack_says_the_other_is_frozen(capsys):
     assert sorted(_expert_wrappers(model)) == [f"model.layers.{i}.mlp.experts.down_proj" for i in (0, 1)]
     out = capsys.readouterr().out
     assert "does not reach the stacked MoE expert weights ['gate_up_proj']" in out
+
+
+@pytest.mark.parametrize("arch, parent", [("gpt_oss", "mlp"), ("granitemoe", "block_sparse_moe")])
+def test_all_linear_reaches_expert_stacks_outside_peft_conversion_map(arch, parent):
+    # Stock PEFT turns "all-linear" into Linear leaves; these stacks are 3-D Parameters it maps for no family here.
+    # The GPU route resolves them through target_parameters, so the CPU route trains them as well.
+    model = _peft(_model(arch), target_modules = "all-linear")
+    assert sorted(_expert_wrappers(model)) == [
+        f"model.layers.{i}.{parent}.experts.{leaf}" for i in (0, 1) for leaf in ("down_proj", "gate_up_proj")]
+    excluded = _peft(_model(arch), target_modules = "all-linear", exclude_modules = ["gate_up_proj"])
+    assert sorted(_expert_wrappers(excluded)) == [f"model.layers.{i}.{parent}.experts.down_proj" for i in (0, 1)]
 
 
 def test_gemma4_moe_adapter_reloads(tmp_path):
