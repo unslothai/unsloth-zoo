@@ -2366,9 +2366,10 @@ def _apply_rope_overrides(resolver, model_name, max_seq_length, kwargs, token, r
         reuse_gguf = (bool(gguf) and kwargs.get("config") is None
                       and type(config) in AutoModelForCausalLM._model_mapping)
     # A composite (VLM) config keeps its RoPE on the text config, which the GPU route also scales: resolve against it.
+    # The GPU vision route applies only the caller's rope_scaling, so no automatic scaling from max_seq_length here.
     text = config.get_text_config() if hasattr(config, "get_text_config") else config
     composite = text is not config
-    overrides = resolver(text, kwargs.get("rope_scaling"), max_seq_length)
+    overrides = resolver(text, kwargs.get("rope_scaling"), None if composite else max_seq_length)
     if not overrides and not reuse_gguf:
         return
     overrides = overrides or {}
@@ -2426,13 +2427,21 @@ def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
     try:
         return AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, **kwargs)
     except ValueError as error:
-        if kwargs.get("config") is not None or "Unrecognized configuration class" not in str(error):
+        from transformers import PretrainedConfig
+        passed = kwargs.get("config")
+        if "Unrecognized configuration class" not in str(error) or \
+                (passed is not None and not isinstance(passed, PretrainedConfig)):
             raise
-        config_kwargs = {k: v for k, v in kwargs.items() if k in ("cache_dir", "local_files_only", "subfolder")}
-        config = AutoConfig.from_pretrained(
-            model_name, token = load_kwargs.get("token"), revision = load_kwargs.get("revision"),
-            trust_remote_code = load_kwargs.get("trust_remote_code", False), **config_kwargs,
-        )
+        if passed is not None:
+            # A composite config carrying the RoPE override on its text config: load that text config.
+            config = passed
+            kwargs = {k: v for k, v in kwargs.items() if k != "config"}
+        else:
+            config_kwargs = {k: v for k, v in kwargs.items() if k in ("cache_dir", "local_files_only", "subfolder")}
+            config = AutoConfig.from_pretrained(
+                model_name, token = load_kwargs.get("token"), revision = load_kwargs.get("revision"),
+                trust_remote_code = load_kwargs.get("trust_remote_code", False), **config_kwargs,
+            )
         text = config.get_text_config() if hasattr(config, "get_text_config") else None
         if text is None or text is config or type(text) not in AutoModelForCausalLM._model_mapping:
             raise
