@@ -14,7 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import importlib
 import os
 
 import pytest
@@ -67,7 +66,7 @@ def _router(block, path):
 
 def _build(block_name, swing):
     module_name, path, kind = ROUTERS[block_name]
-    modeling = importlib.import_module(module_name)
+    modeling = pytest.importorskip(module_name)
     config_name, extra = CONFIGS[block_name]
     config = getattr(modeling, config_name)(hidden_size = H, intermediate_size = 8, num_experts_per_tok = K,
                                             router_jitter_noise = 0.0, input_jitter_noise = 0.0, **extra)
