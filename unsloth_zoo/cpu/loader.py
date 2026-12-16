@@ -2671,7 +2671,7 @@ _ADAPTER_VOCAB_SUFFIXES = (
 
 def _fix_cpu_pad_token(model, tokenizer):
     # pad == EOS masks real stop labels; reuse an existing row only (a quantized / packed base cannot resize).
-    from ..pad_token import fix_pad_token
+    from unsloth_zoo.pad_token import fix_pad_token
     fix_pad_token(tokenizer, model = model, allow_add = False)
 
 
