@@ -3833,6 +3833,8 @@ def test_nax_sorted_gather_reproduces_stock_bitwise():
     nax.probe_sorted_gather_qmm()
 
 
+# Builds mlx_vlm's own SwiGLU and checks its source bindings: the torch simulation has neither.
+@real_mlx_only
 def test_is_plain_swiglu_admits_stock_switch_layers(monkeypatch):
     from mlx_vlm.models import switch_layers
     from unsloth_zoo.mlx import inference as inf
