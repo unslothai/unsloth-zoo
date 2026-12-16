@@ -172,6 +172,7 @@ pass
 from unsloth_zoo.fused_losses import forward_adapter as _forward_adapter
 _forward_adapter.lm_head_on_old_cuda_arch = lm_head_on_old_cuda_arch
 del _forward_adapter
+from unsloth_zoo.fused_losses.forward_adapter import lm_head_input  # the generated logits lines call it
 
 OLD_TRITON_VERSION = triton is None or Version(triton.__version__) < Version("3.0.0")
 
@@ -798,7 +799,7 @@ from unsloth_zoo.loss_utils import (
     fused_linear_cross_entropy,
     unsloth_fused_ce_loss,
 )
-from unsloth_zoo.fused_losses.forward_adapter import lm_head_fake_quantize, lm_head_needs_module_forward, lm_head_weight_meta, unsloth_fused_lm_head_loss
+from unsloth_zoo.fused_losses.forward_adapter import lm_head_fake_quantize, lm_head_input, lm_head_needs_module_forward, lm_head_weight_meta, unsloth_fused_lm_head_loss
 from unsloth_zoo.fused_losses.forward_install import _can_fuse_loss, _fuses_model
 from unsloth_zoo.compiler import lm_head_on_old_cuda_arch
 from unsloth_zoo.fused_losses.cross_entropy_loss import unsloth_count_aware_cross_entropy, unsloth_loss_count_kwargs, unsloth_fsdp_unshard
@@ -3848,7 +3849,7 @@ if RETURN_HIDDEN_STATES:
     logits = hidden_states\\1
 elif labels is None:
     __DYNAMO__RECOMPILING__
-    logits = self.lm_head(hidden_states\\1)
+    logits = self.lm_head(lm_head_input(hidden_states\\1, self.lm_head))
     # Inference returns these logits to the caller, so they must carry the same
     # scale and softcap transforms the training branches below apply. Leaving
     # them off does not change greedy decoding, since tanh is monotonic, but it
@@ -3950,7 +3951,7 @@ if RETURN_HIDDEN_STATES:
     logits = hidden_states\\1
 elif labels is None:
     __DYNAMO__RECOMPILING__
-    logits = self.lm_head(hidden_states\\1)
+    logits = self.lm_head(lm_head_input(hidden_states\\1, self.lm_head))
     # Inference returns these logits to the caller, so they must carry the same
     # scale and softcap transforms the training branches below apply. Leaving
     # them off does not change greedy decoding, since tanh is monotonic, but it
@@ -4013,7 +4014,7 @@ elif _can_fuse_loss(self.loss_function) and labels is not None and not NOT_RETUR
         logits = logits * (\\4)
     loss = self.loss_function(logits, labels.to(lm_head_weight_meta(self.lm_head).device), vocab_size=\\8, **\\9)
 else:
-    logits = self.lm_head(hidden_states\\1)
+    logits = self.lm_head(lm_head_input(hidden_states\\1, self.lm_head))
     if (\\2) != ():
         logits = logits * (\\2)
     if (\\3) != ():
@@ -4078,7 +4079,7 @@ if RETURN_HIDDEN_STATES:
     logits = hidden_states\\1
 elif labels is None:
     __DYNAMO__RECOMPILING__
-    logits = self.lm_head(hidden_states\\1)
+    logits = self.lm_head(lm_head_input(hidden_states\\1, self.lm_head))
     # Inference returns these logits to the caller, so they must carry the same
     # scale and softcap transforms the training branches below apply. Leaving
     # them off does not change greedy decoding, since tanh is monotonic, but it
@@ -4499,7 +4500,7 @@ def _apply_fused_lm_head(forward, module=None):
                 )
         if "slice_indices" in forward:
             replacement = (
-                "logits = self.lm_head(hidden_states[:, slice_indices, :]) if os.environ.get('UNSLOTH_RETURN_LOGITS', '0') == '1' else EMPTY_LOGITS\n"
+                "logits = self.lm_head(lm_head_input(hidden_states[:, slice_indices, :], self.lm_head)) if os.environ.get('UNSLOTH_RETURN_LOGITS', '0') == '1' else EMPTY_LOGITS\n"
                 + (len(spaces) - 4) * " "
                 + "loss = None\n"
                 + replacement
@@ -4507,7 +4508,7 @@ def _apply_fused_lm_head(forward, module=None):
             )
         else:
             replacement = (
-                "logits = self.lm_head(hidden_states) if os.environ.get('UNSLOTH_RETURN_LOGITS', '0') == '1' else EMPTY_LOGITS\n"
+                "logits = self.lm_head(lm_head_input(hidden_states, self.lm_head)) if os.environ.get('UNSLOTH_RETURN_LOGITS', '0') == '1' else EMPTY_LOGITS\n"
                 + (len(spaces) - 4) * " "
                 + "loss = None\n"
                 + replacement
@@ -4525,11 +4526,11 @@ def _apply_fused_lm_head(forward, module=None):
         # Return logits back
         if "logits = outputs.logits" in cross_entropy_find:
             forward = forward.replace(
-                "logits = self.lm_head(hidden_states[:, slice_indices, :]) if os.environ.get('UNSLOTH_RETURN_LOGITS', '0') == '1' else EMPTY_LOGITS",
+                "logits = self.lm_head(lm_head_input(hidden_states[:, slice_indices, :], self.lm_head)) if os.environ.get('UNSLOTH_RETURN_LOGITS', '0') == '1' else EMPTY_LOGITS",
                 "logits = outputs.logits",
             )
             forward = forward.replace(
-                "logits = self.lm_head(hidden_states) if os.environ.get('UNSLOTH_RETURN_LOGITS', '0') == '1' else EMPTY_LOGITS",
+                "logits = self.lm_head(lm_head_input(hidden_states, self.lm_head)) if os.environ.get('UNSLOTH_RETURN_LOGITS', '0') == '1' else EMPTY_LOGITS",
                 "logits = outputs.logits",
             )
         # Fix vocab_size = (vocab_size=
