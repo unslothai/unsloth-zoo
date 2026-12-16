@@ -58,6 +58,7 @@ from .compile import (
     trace_compile_application,
 )
 from .attention import install_fused_attention, install_quantized_attention
+from ..lora_init_seed import seed_default_lora_init
 from .inference import inference_scopes
 
 _vlm_model_types_cache = None
@@ -11108,6 +11109,7 @@ class FastMLXModel:
             return _finish_load(model, tokenizer)
 
     @staticmethod
+    @seed_default_lora_init(backend="mlx")
     def get_peft_model(
         model,
         r=16,
@@ -11118,7 +11120,7 @@ class FastMLXModel:
         use_rslora=False,
         init_lora_weights=True,
         use_gradient_checkpointing="mlx",
-        random_state=3407,
+        random_state=None,
         max_seq_length=2048,
         train_vision=False,
         train_projector=False,

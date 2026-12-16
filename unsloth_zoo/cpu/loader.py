@@ -34,6 +34,7 @@ import weakref
 import torch
 from unsloth_zoo.utils import is_activation_checkpointing as _is_activation_checkpointing
 from unsloth_zoo.utils import _is_out_of_memory
+from unsloth_zoo.lora_init_seed import seed_default_lora_init
 
 from unsloth_zoo.private_staging import keep_mode, precreate_private_temp
 from .runtime import available_ram, cpu_bf16_supported, cpu_bnb_4bit_supported, patch_bnb_cpu_dequant_4bit
@@ -1733,6 +1734,7 @@ class FastCPUModel:
             compile_cpu_layers(model, explicit = True)
 
     @staticmethod
+    @seed_default_lora_init
     def get_peft_model(
         model,
         r = 16,
@@ -1901,7 +1903,6 @@ class FastCPUModel:
         for key in ("finetune_vision_layers", "finetune_language_layers", "finetune_attention_modules",
                     "finetune_mlp_modules", "temporary_location", "qat_scheme"):
             kwargs.pop(key, None)
-        # Match FastLanguageModel and FastModel: an omitted seed uses the caller's RNG stream.
         if random_state is not None:
             torch.manual_seed(random_state)
         import inspect
