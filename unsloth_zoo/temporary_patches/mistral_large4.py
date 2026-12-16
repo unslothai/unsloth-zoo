@@ -14,11 +14,16 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+import functools
+
 import torch
 
 from .common import TEMPORARY_PATCHES
 
-__all__ = ["patch_MistralLarge4TextAttention_kv_sharing"]
+__all__ = [
+    "patch_MistralLarge4TextAttention_kv_sharing",
+    "patch_MistralLarge4TextDecoderLayer_trainable_rope",
+]
 
 # Writers (store_full_length_kv) store KV that readers (is_kv_shared_layer) reuse. Under reentrant checkpointing:
 # a checkpointed writer's KV has no graph (readers lose its gradient); shared keys get clobbered on reverse recompute.
@@ -114,3 +119,88 @@ def patch_MistralLarge4TextAttention_kv_sharing():
     attention.forward = forward
 pass
 TEMPORARY_PATCHES.append(patch_MistralLarge4TextAttention_kv_sharing)
+
+
+# Trainable rotary alpha (transformers 5.27+): pass shared (cos, sin) positionally; as a keyword, reentrant fails on the second layer.
+_CHECKPOINT_FUNC = "_gradient_checkpointing_func"
+
+
+class _MistralLarge4RopeCall:
+    __slots__ = ("function", "count")
+
+    def __init__(self, function, count):
+        self.function = function
+        self.count = count
+
+    def __call__(self, *args):
+        split = len(args) - self.count
+        return self.function(*args[:split], position_embeddings = tuple(args[split:]))
+
+    # Routing replay and block swap read these keywords; position_embeddings is positional, so it is omitted.
+    @property
+    def keywords(self):
+        return {k: v for k, v in self.function.keywords.items() if k != "position_embeddings"}
+
+    @property
+    def _unsloth_checkpoint_module(self):
+        from unsloth_zoo.gradient_checkpointing import _replayed_module
+        return _replayed_module(self.function)
+pass
+
+
+class _MistralLarge4RopeCheckpoint(functools.partial):
+    # A partial so readers unwrapping checkpoint partials (block swap, use_reentrant probes) still see through.
+    _unsloth_mistral_large4_rope = True
+
+    def __call__(self, function, *args, **kwargs):
+        rope = function.keywords.get("position_embeddings") if isinstance(function, functools.partial) else None
+        if isinstance(rope, (tuple, list)) and any(torch.is_tensor(x) and x.requires_grad for x in rope):
+            return super().__call__(_MistralLarge4RopeCall(function, len(rope)), *args, *rope, **kwargs)
+        return super().__call__(function, *args, **kwargs)
+pass
+
+
+# The instance dict keeps the raw function (routing replay, block swap, CPU trainer); attribute reads get it wrapped.
+def _get_mistral_large4_checkpoint_func(self):
+    state = vars(self)
+    if _CHECKPOINT_FUNC not in state:
+        raise AttributeError(_CHECKPOINT_FUNC)
+    checkpoint = state[_CHECKPOINT_FUNC]
+    if not callable(checkpoint):
+        return checkpoint
+    wrapped = _MistralLarge4RopeCheckpoint(checkpoint)
+    wrapped.__wrapped__ = checkpoint
+    return wrapped
+pass
+
+
+def _set_mistral_large4_checkpoint_func(self, checkpoint):
+    if getattr(checkpoint, "_unsloth_mistral_large4_rope", False):
+        checkpoint = checkpoint.__wrapped__
+    vars(self)[_CHECKPOINT_FUNC] = checkpoint
+pass
+
+
+def _del_mistral_large4_checkpoint_func(self):
+    if _CHECKPOINT_FUNC not in vars(self):
+        raise AttributeError(_CHECKPOINT_FUNC)
+    del vars(self)[_CHECKPOINT_FUNC]
+pass
+
+
+def patch_MistralLarge4TextDecoderLayer_trainable_rope():
+    try:
+        import transformers.models.mistral_large4.modeling_mistral_large4 as modeling
+        layer = modeling.MistralLarge4TextDecoderLayer
+    except Exception:
+        return
+    current = layer.__dict__.get(_CHECKPOINT_FUNC)
+    if isinstance(current, property) and current.fget is _get_mistral_large4_checkpoint_func:
+        return
+    layer._gradient_checkpointing_func = property(
+        _get_mistral_large4_checkpoint_func,
+        _set_mistral_large4_checkpoint_func,
+        _del_mistral_large4_checkpoint_func,
+    )
+pass
+TEMPORARY_PATCHES.append(patch_MistralLarge4TextDecoderLayer_trainable_rope)
