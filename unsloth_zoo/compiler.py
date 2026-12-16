@@ -4317,7 +4317,7 @@ def _apply_fused_lm_head(forward, module=None):
             )
             .replace(
                 "$LOGITSCALINGDIVISION$",
-                r"(?:[\n\s]{0,}logits = logits \/ (self\.[^ \n]{1,})[^\n]{0,})?###",
+                r"(?:[\n\s]{0,}logits = logits \/ ((?:getattr\()?self\.[^ \n]{1,})[^\n]{0,})?###",
             )
             .replace(
                 "$LOGITSOFTCAPPING$",
@@ -5944,6 +5944,16 @@ def fixup_fused_lm_head(source):
             f"{m.group(2)}logits = torch.tanh(logits)\n"
             f"{m.group(2)}logits = logits * {softcap}"
         ),
+        source,
+        flags = re.MULTILINE,
+    )
+    # LlavaNext (transformers 5.26): Granite-Vision divides by logits_scaling, other text configs have none. `or()` is
+    # the "no scaling" sentinel every fused branch checks; 1.0 divides exactly.
+    source = re.sub(
+        r"^([ \t]+)(?:#[^\n]*\n[ \t]*)*logits_scaling = getattr\(self\.config\.text_config, \"logits_scaling\", None\)\n"
+        r"[ \t]+if logits_scaling is not None and logits_scaling != 1\.0:\n"
+        r"[ \t]+logits = logits / logits_scaling$",
+        lambda m: f'{m.group(1)}logits = logits / getattr(self.config.text_config,"logits_scaling",None)or()',
         source,
         flags = re.MULTILINE,
     )
