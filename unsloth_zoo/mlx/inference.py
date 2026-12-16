@@ -19706,7 +19706,7 @@ def disk_ple_read_ahead(model, *, _modules = None):
     changed = []
     try:
         with _PLE_LOOKUP_LOCK:
-            language = sys.modules.get(_PLE_LANGUAGE)
+            language = _loaded_module(_PLE_LANGUAGE)
             ngram_type = getattr(language, "Qwen4ExpNGramEmbedding", None)
             if ngram_type is not None and _resolved_bindings(_PLE_HASH_CONTRACT) is not None:
                 for _, ngram in _fusion_modules(model, _modules):
