@@ -544,7 +544,7 @@ def test_a_trimmed_round_verifies_the_width_its_drafts_pay_for(monkeypatch):
     from unsloth_zoo.mlx.speculative import ContextDrafter, ContextRow, mx
     c = DraftController(max_depth = 7, max_copy = 12, min_window = 4, probe_every = 2, probe_backoff = 8)
     c.trims, c.cycle_cost[1], s = True, _CycleCosts(), [RowState(c.new_reply(), remaining = 200)]
-    [c.cycle_cost[1].observe(w, 0.02 + 0.002 * w) for w in range(2, 9) for _ in range(2)]   # cycles priced like the verifies below
+    [c.cycle_cost[1].observe(w, 0.02 + 0.002 * w) for w in range(2, 9) for _ in range(2)]
     assert c.plan(s).kind == "plain" and [c.record_plain(s, 4, 0.058, 0.0145) for _ in range(2)]
     c.verify_cost.update({1: {w: _Ema(0.02 + 0.002 * w, 5) for w in range(2, 9)}, 2: {11: _Ema(0.04, 5)}})
     c.draft_cost[7], c.steps, c._next_probe, c._credit, c._measured_at[(1, "plain")] = _Ema(0.005, 5), 100.0, 0.0, 1.0, 100.0
@@ -608,9 +608,7 @@ def test_drafter_confidences_are_calibrated_against_acceptance():
 
 @pytest.mark.parametrize("drafting", [(True,) * 3, (True,) * 4, (True, True, True, False)])
 def test_a_batch_falls_back_to_plain_when_its_trimmed_cycles_cost_more_than_their_verifies(drafting):
-    # Each row drafts its next block after the verify: the verify alone looks cheap, the completed cycle does not.
-    # The cycles were timed on three rows; a batch of another size in their bucket prices its rounds from them, not from a new warm-up,
-    # and a round with a row that cannot draft, or a row choosing between copying and drafting, still pays that block.
+    # Cycles timed on three rows price any batch size in their bucket; a round with a row that cannot draft still pays that block.
     def planned(cycle_seconds):
         c = DraftController(max_depth = 7)
         c.trims, c.draft_block_depth = True, 7
@@ -626,7 +624,6 @@ def test_a_batch_falls_back_to_plain_when_its_trimmed_cycles_cost_more_than_thei
         copying = [RowState(c.new_reply(), copy_available = 7, remaining = 500) for _ in drafting]
         rows = [RowState(c.new_reply(), can_draft = d, remaining = 500) for d in drafting]
         mixed = RoundPlan("round", rows = tuple(RowPlan("draft", 7) if d else RowPlan() for d in drafting))
-        # Each drafting row pays its share of the bucket's cycle beyond the verify.
         share = sum(drafting) / len(drafting) * (cycle_seconds(8) - 0.052)
         assert c.round_seconds(mixed, rows) == pytest.approx(0.052 + share, abs = 1e-3)
         return c.plan(rows).kind, c._round_at(8, copying).rows[0].source
@@ -642,10 +639,10 @@ def test_completed_cycle_costs_keep_width_coverage_and_clip_stalls():
     curve.observe(8, 24.0)
     assert curve.ready and curve.seconds(5) == 18.0
     curve.observe(8, 1e6)
-    assert curve.seconds(8) == pytest.approx(24.0)   # one stalled cycle, clipped to twice the price, moves no median
+    assert curve.seconds(8) == pytest.approx(24.0)
     curve.observe(8, 30.0)
     curve.observe(8, 30.0)
-    assert curve.seconds(8) == pytest.approx(30.0)   # slower cycles that persist do
+    assert curve.seconds(8) == pytest.approx(30.0)
     before = dict(curve.points)
     for bad in (0, -1, float("nan"), float("inf")):
         curve.observe(8, bad)
@@ -659,7 +656,7 @@ def test_completed_cycle_costs_keep_width_coverage_and_clip_stalls():
     curve = _CycleCosts()
     for seconds in (24.0, 24.0, 1e6, 1e6):
         curve.observe(8, seconds)
-    assert curve.points[8] == (36.0, 4)   # stalls enough to move a median count at twice the price
+    assert curve.points[8] == (36.0, 4)
     curve.points = {2: (23.0, 2), 4: (21.0, 6), 8: (28.0, 8)}
     assert [curve.seconds(w) for w in (2, 4, 6, 8)] == [21.5, 21.5, 24.75, 28.0]
 
@@ -750,7 +747,7 @@ def test_plain_must_beat_drafting_at_the_rates_the_loads_samples_allow():
         assert choose(states := [RowState(controller.new_reply())]) == first
         controller.draft_acceptance[:] = [_Ema(0.4, 40) for _ in range(2)]  # samples the load gathers while this reply runs
         assert choose(states) == "plain"
-        if optimistic:   # the doubt fades over plain steps; a probe's round leaves it faded, a chosen round restores it
+        if optimistic:
             controller.draft_acceptance[:] = [_Ema(0.4, 4) for _ in range(2)]
             controller.record_plain(states, 4 * controller.doubt_half_life, 1.0)
             for reference, kind in ((1.0, "plain"), (None, "round")):
@@ -764,16 +761,16 @@ def test_a_rounds_unpriced_wall_time_scales_its_score_and_probe_charges():
     controller = DraftController(max_depth = 2, can_copy = False)
     controller.plain_cost[1], controller.verify_cost[1], controller.draft_cost = _Ema(1.0), {2: _Ema(1.4, 2), 3: _Ema(1.45, 2)}, {d: _Ema(0.2 * d) for d in (1, 2)}
     plan, rival = (controller._round_at(w, states := [RowState(controller.new_reply())]) for w in (2, 3))
-    for record, wall in ((replace(plan, split = True), 3.0), (plan, 1.5), (plan, 0.5), (plan, 1.5)):   # a split round is no sample
+    for record, wall in ((replace(plan, split = True), 3.0), (plan, 1.5), (plan, 0.5), (plan, 1.5)):
         controller.record_round(record, states, [1], seconds = 1.6, draft_seconds = 0.2)
         controller.observe_interval(wall * controller.round_seconds(plan, states))
-    scale, reference = controller.round_overhead[1].value, controller.score(plan, states)   # a wall below its price counts as it
+    scale, reference = controller.round_overhead[1].value, controller.score(plan, states)
     assert scale == pytest.approx(1.25) and reference * controller.round_seconds(plan, states) * scale == pytest.approx(states[0].stats.expected(plan.rows[0]))
     assert controller._regret(plan, rival, states) == pytest.approx(controller.round_seconds(plan, states) * scale * (1 - controller.score(plan, states, planning = False) / controller.score(rival, states)))
     controller._credit, controller._reference = 0.0, reference
-    controller.record_round(plan, states, [0], seconds = 1.6)   # a probe pays for the wall time its rate is scored at
+    controller.record_round(plan, states, [0], seconds = 1.6)
     assert controller._credit == pytest.approx(controller.explore_fraction * 1.6 * scale - 1.6 * scale * (1 - 1 / (1.6 * scale * reference)))
-    controller.record_plain(states, 64 * controller.stale_after, 1.0)   # its excess decays while plain runs
+    controller.record_plain(states, 64 * controller.stale_after, 1.0)
     assert controller.round_overhead[1].value == pytest.approx(1.0)
 
 
@@ -788,14 +785,14 @@ def test_a_lone_stalled_round_does_not_buy_plain_decoding():
             controller.observe_interval(ratio * controller.round_seconds(plan, states))
         return controller.round_overhead[1].value
 
-    assert walls(1.0, 1.0, 1.0, 8.0, 1.0, 1.0) == pytest.approx(1.0)   # a stall, even first among a reply's rounds
+    assert walls(1.0, 1.0, 1.0, 8.0, 1.0, 1.0) == pytest.approx(1.0)
     controller.round_overhead.clear(), controller._overhead_ratios.clear()
     assert walls(8.0, 1.0) == pytest.approx(1.0)
-    assert walls(*[1.2] * 24) == pytest.approx(1.2, abs = 0.01)   # a lasting slowdown is taken whole
+    assert walls(*[1.2] * 24) == pytest.approx(1.2, abs = 0.01)
     controller.record_plain(states, 64, 64.0, 1.0)
-    assert controller.round_overhead[1].value == pytest.approx(1.1, abs = 0.01)   # its excess halves over 64 plain steps
+    assert controller.round_overhead[1].value == pytest.approx(1.1, abs = 0.01)
     controller.record_plain(states, 512, 512.0, 1.0)
-    assert walls(1.0, 1.0) == pytest.approx(1.0, abs = 0.01)   # and healthy rounds after plain are not judged by the slow ones before
+    assert walls(1.0, 1.0) == pytest.approx(1.0, abs = 0.01)
 
 
 def test_a_fresh_loads_first_reply_drafts_on_its_own_accepted_rounds():
@@ -1504,7 +1501,6 @@ def test_a_sized_tree_budget_verifies_the_rows_its_lattice_pays_for():
     ({3: 0.0184, 4: 0.01855, 5: 0.0190, 6: 0.0200, 7: 0.0210, 8: 0.0220}, 4),
 ])
 def test_a_width_its_prior_prices_too_high_is_served_once_timed_cheaper(frontier, served, served_most):
-    # Priors that price narrow widths dearer than five rows, as a GPU without tensor units was once assumed to.
     budget = SizedTreeBudget({3: 1.25, 4: 1.31, 5: 1.12, 6: 1.18, 7: 1.24, 8: 1.3}, frontier = frontier, settle_each_reply = frontier)
     nodes = [(0.6, 1), (0.25, 2), (0.05, 2), (0.04, 3), (0.03, 3), (0.02, 4), (0.01, 4)]
     chosen = Counter()
@@ -1522,15 +1518,15 @@ def test_a_width_its_prior_prices_too_high_is_served_once_timed_cheaper(frontier
 
 def test_a_frontier_budget_prices_a_width_by_its_first_timing():
     budget = SizedTreeBudget({5: 1.12, 6: 1.18}, frontier = True)
-    for rows, seconds in ((5, 0.019), (6, 0.0185)):   # the second lands before any periodic refresh would
+    for rows, seconds in ((5, 0.019), (6, 0.0185)):
         budget.observe(rows, [0], seconds)
     assert budget._prices == {5: pytest.approx(0.019), 6: pytest.approx(0.0185)}
-    for _ in range(200):   # however long since, a timing is not traded back for the prior
+    for _ in range(200):
         budget.size([(0.5, 1)] * 5)
         budget.observe(5, [0], 0.019)
     assert budget._prices[6] == pytest.approx(0.0185)
     budget.observe(6, [0], 0.017)
-    assert budget._prices[6] == pytest.approx(0.017)   # and a later timing reprices it at once
+    assert budget._prices[6] == pytest.approx(0.017)
 
 
 @pytest.mark.parametrize("frontier", [False, True])
@@ -1663,32 +1659,30 @@ def test_a_sized_budget_yields_while_its_trees_emit_slower_than_plain_steps():
         return not engine._tree_plan(plan, [RowState(stats)]).tree
 
     def rounds(stats, accepted, seconds, count = 8, first_use = False):
-        for _ in range(count):   # as _tree_round: sized, observed, then recorded
+        for _ in range(count):
             budget.reply_round(stats)
             budget.observe(3, list(range(accepted)), seconds, first_use)
             stats.tokens += accepted + 1
 
-    poor = reply(0.45)   # the trained block's chain emits under two tokens
-    # A load whose first replies are hard has no tree rate, nor plain steps timed, yet still samples a tree.
+    poor = reply(0.45)
     assert [yields(poor) for _ in range(4)] == [True] * 3 + [False]
     controller.plain_cost[1] = _Ema(0.01, 2)
     rounds(poor, 1, 0.016, first_use = True)
-    assert not budget._recent[0].count   # untimed widths are priced in prior units, not seconds
-    assert [yields(poor) for _ in range(4)] == [True] * 3 + [False]   # nor do untimed samples stretch the wait
+    assert not budget._recent[0].count
+    assert [yields(poor) for _ in range(4)] == [True] * 3 + [False]
     rounds(poor, 1, 0.016, count = 1)
     assert [yields(poor) for _ in range(7)] == [True] * 6 + [False]
     rounds(poor, 0, 0.016, count = 1, first_use = True)
-    assert [yields(poor) for _ in range(7)] == [True] * 6 + [False]   # even once a tree is timed
+    assert [yields(poor) for _ in range(7)] == [True] * 6 + [False]
     rounds(poor, 2, 0.016, count = 14)
-    assert budget._rate() is None and not yields(poor)   # fewer than sixteen timed trees: the recent ones decide
+    assert budget._rate() is None and not yields(poor)
     rounds(poor, 2, 0.016, count = 1)
-    assert not yields(poor)   # 3 tokens in 1.6 plain steps
+    assert not yields(poor)
     rounds(poor, 0, 0.3, count = 2)
-    assert not yields(poor) and not yields(reply(0.45))   # stalls move no price
+    assert not yields(poor) and not yields(reply(0.45))
     controller.plain_cost[1] = _Ema(0.005, 2)
-    assert yields(poor)   # against plain steps twice as fast, the same trees lose
+    assert yields(poor)
     controller.plain_cost[1] = _Ema(0.01, 2)
-    # A reply's first tree, drafted before its first token, is held to the same rule.
     from unsloth_zoo.mlx.speculative import ContextDrafter, _initial_tree_rows
     drafter = object.__new__(ContextDrafter)
     drafter.tree_budget, drafter.trained_depth = budget, 7
@@ -1702,35 +1696,34 @@ def test_a_sized_budget_yields_while_its_trees_emit_slower_than_plain_steps():
     for offset, rows in ((2039, 8), (2040, 0)):   # a tree fits while every row attends its whole prefix
         assert _initial_tree_rows(sparse, controller, drafter, SimpleNamespace(**{**vars(first), "cache": [SimpleNamespace(offset = offset)]})) == rows
     controller.plain_cost[1] = _Ema(0.01)
-    assert yields(poor) and _initial_tree_rows(engine.lm, controller, drafter, first) == 0   # one plain sample may have paid one-off work
+    assert yields(poor) and _initial_tree_rows(engine.lm, controller, drafter, first) == 0
     controller.plain_cost[1] = _Ema(0.01, 2)
     rounds(reply(0.45), 0, 0.016, count = 40)
-    assert yields(poor)   # the load's trees now emit under one token a plain step
+    assert yields(poor)
     rounds(reply(0.45), 0, 0.016, count = 64)
-    # Yet after three yields trees run until one is sampled (a reply's first tree and its first round ask alike),
     assert [yields(poor) for _ in range(5)] == [True, True, True, False, False]
     budget.observe(3, [], 0.016)
-    assert [yields(poor) for _ in range(7)] == [True] * 6 + [False]   # and a sample that stays poor doubles the wait.
-    budget.observe(8, [0, 1, 2, 3, 4], 0.016, first_use = True)   # one serving this reply well, timed or not,
-    assert budget._rate() * 0.01 < 1 and not yields(poor)   # resumes trees before the load's rate does.
+    assert [yields(poor) for _ in range(7)] == [True] * 6 + [False]
+    budget.observe(8, [0, 1, 2, 3, 4], 0.016, first_use = True)
+    assert budget._rate() * 0.01 < 1 and not yields(poor)
     rounds(reply(0.45), 0, 0.016, count = 8)
     assert [yields(poor) for _ in range(3)] == [True] * 3
     controller.plain_cost[1] = _Ema(1.0, 2)
-    assert not yields(poor)   # trees that beat plain steps clear the wait,
+    assert not yields(poor)
     controller.plain_cost[1] = _Ema(0.01, 2)
     budget.observe(3, [], 0.016)
-    assert [yields(poor) for _ in range(4)] == [True, True, True, False]   # so the next poor stretch waits three again.
+    assert [yields(poor) for _ in range(4)] == [True, True, True, False]
     for _ in range(5):
         budget.observe(3, [], 0.016)
         assert not all([yields(poor) for _ in range(49)])
-    assert budget._probe_after == 48   # at most
+    assert budget._probe_after == 48
     budget.observe(3, [], 0.016)
     engine._rows[0].sample.temperature, asked = 0.7, budget.yields
-    assert yields(poor) and budget.yields == asked   # a row that runs no tree asks no yield, so spends no sample
+    assert yields(poor) and budget.yields == asked
     engine._rows[0].sample.temperature = 0
     for position in range(7):
         poor.draft[position].value = 0.6
-    assert not yields(poor)   # a chain over two tokens keeps trees, whatever their rate
+    assert not yields(poor)
 
 
 def test_plain_steps_count_toward_a_yielded_sized_budgets_next_tree_sample(monkeypatch):
@@ -1738,12 +1731,12 @@ def test_plain_steps_count_toward_a_yielded_sized_budgets_next_tree_sample(monke
     budget, asked, ran = SizedTreeBudget({3: 1.0, 8: 1.3}), [], [None]
     stats = DraftController(max_depth = 7).new_reply()
     for position in range(7):
-        stats.draft[position].value, stats.draft_seen[position] = 0.45, True   # a chain under two tokens
+        stats.draft[position].value, stats.draft_seen[position] = 0.45, True
     monkeypatch.setattr(DraftController, "plan", lambda self, states, prepared = None: RoundPlan("plain", 256))
 
     def plain(length, states, waiting):
         asked.append(length)
-        for _ in range(min(length, ran[0] or length)):   # the controller or `waiting` may end a window early
+        for _ in range(min(length, ran[0] or length)):
             yield [[1]]
 
     def step(tree, consumed = None):
@@ -1756,16 +1749,15 @@ def test_plain_steps_count_toward_a_yielded_sized_budgets_next_tree_sample(monke
                               _materialize_deferred = lambda: None)
         return len(list(itertools.islice(engine.step(), consumed)))
 
-    budget.observe(8, [], 0.02)   # a timed tree, so later samples inform the yield
-    assert step(True) == 3 and asked == [3]   # one yield of three: the window ends where a tree is due
+    budget.observe(8, [], 0.02)
+    assert step(True) == 3 and asked == [3]
     assert budget._yielded == 3 and not budget.yields_to_controller(RowState(stats), 7, 0.01)
-    budget.observe(3, [], 0.016)   # a sample that stays poor doubles the wait, still counted in plain steps
+    budget.observe(3, [], 0.016)
     ran[0] = 2
-    assert step(True) == 2 and asked[-1] == 6 and budget._yielded == 2   # a window ended early credits what it ran
+    assert step(True) == 2 and asked[-1] == 6 and budget._yielded == 2
     ran[0] = None
-    # A window no yield planned (a batch, or rounds the drafter cannot serve) is neither cut nor counted.
     assert step(False) == 256 and asked[-1] == 256 and budget._yielded == 2
-    assert step(True, consumed = 3) == 3 and asked[-1] == 4 and budget._yielded == 5   # a consumer stopping at EOS keeps what decoded
+    assert step(True, consumed = 3) == 3 and asked[-1] == 4 and budget._yielded == 5
 
 
 def test_a_controller_capped_below_the_drafters_trained_depth_keeps_its_chain():
@@ -1924,7 +1916,7 @@ def test_overhead_sampling_boundaries():
     states = [RowState(controller.new_reply())]
     plan = controller._round_at(2, states)
     expected = lambda: sum(state.stats.expected(row) for row, state in zip(plan.rows, states))
-    for record in (plan, replace(plan, split = True)):   # a width measured once, then a split round measuring it
+    for record in (plan, replace(plan, split = True)):
         controller.record_round(record, states, [1], seconds = 1.6, draft_seconds = 0.2)
         controller.observe_interval(3 * controller.round_seconds(plan, states))
     assert not controller._overhead_ratios and controller.verify_cost[1][plan.width].count == 2
@@ -1938,16 +1930,16 @@ def test_overhead_sampling_boundaries():
     for wall in (1.5, 1.5, 0.5):
         controller.record_round(plan, states, [1], seconds = 1.6)
         controller.observe_interval(wall * controller.round_seconds(plan, states))
-        if controller.round_overhead.get(1) is None or controller.round_overhead[1].count == 1:   # nor one price sample
+        if controller.round_overhead.get(1) is None or controller.round_overhead[1].count == 1:
             assert controller.score(plan, states) * controller.round_seconds(plan, states) == pytest.approx(expected())
-    assert controller.round_overhead[1].value == pytest.approx(1.5)   # medians of the last three ratios
-    controller.record_round(plan, states, [1], seconds = 1.6)
-    controller.observe_interval(10 * controller.round_seconds(plan, states))   # one outlier of three keeps the median
     assert controller.round_overhead[1].value == pytest.approx(1.5)
     controller.record_round(plan, states, [1], seconds = 1.6)
-    controller.observe_interval(10 * controller.round_seconds(plan, states))   # two of three: an outlier counts as twice the price
+    controller.observe_interval(10 * controller.round_seconds(plan, states))
+    assert controller.round_overhead[1].value == pytest.approx(1.5)
+    controller.record_round(plan, states, [1], seconds = 1.6)
+    controller.observe_interval(10 * controller.round_seconds(plan, states))
     assert controller.round_overhead[1].value == pytest.approx(1.5 + 0.25 * (2.0 - 1.5))
-    for seconds in (1.6, 10 * controller.round_seconds(plan, states)):   # the second stalls: it pays its capped price
+    for seconds in (1.6, 10 * controller.round_seconds(plan, states)):
         reference, scale = controller.score(plan, states), controller.round_overhead[1].value
         charged = min(seconds * scale, controller._STALL_RATIO * controller.round_seconds(plan, states) * scale)
         controller._credit, controller._reference = 0.0, reference
@@ -1974,7 +1966,6 @@ def test_a_trimmed_round_samples_its_overhead_once_its_cycles_are_timed():
 
 
 def test_a_close_plain_rival_is_probed_only_once_its_price_is_stale():
-    # Rounds win by under the probe margin; plain samples no acceptance, so only a stale price warrants its windows.
     controller = DraftController(max_depth = 2, can_copy = False, optimism = 0.0)
     controller._warmup, controller.plain_cost[1], controller.verify_cost[1], controller.draft_cost = [], _Ema(1.0), {2: _Ema(1.6)}, {1: _Ema(0.1)}
     controller.draft_acceptance[:] = [_Ema(0.9, 400), _Ema(0.9, 400)]
