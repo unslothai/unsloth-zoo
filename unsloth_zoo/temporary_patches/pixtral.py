@@ -32,7 +32,8 @@ def patch_PixtralAttention():
         return raise_error("PixtralAttention", e)
 
     target_cls = transformers.models.pixtral.modeling_pixtral.PixtralAttention
-    _original_init = target_cls.__init__
+    # Re-running the patch must wrap the stock __init__, not our previous wrapper.
+    _original_init = getattr(target_cls.__init__, "_unsloth_original_init", target_cls.__init__)
 
     def __init__(self, config):
         # Run the stock (possibly kernels-decorated) __init__: transformers 5.27 always applies
@@ -43,6 +44,7 @@ def patch_PixtralAttention():
         self.scaling = self.scale
         self.is_causal = False
     pass
+    __init__._unsloth_original_init = _original_init
 
     def forward(
         self,
