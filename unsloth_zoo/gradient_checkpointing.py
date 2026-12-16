@@ -1272,8 +1272,7 @@ def moe_checkpoint_routing(module, top_k_index, top_k_weights):
 
 
 def moe_checkpoint_router_logits(module, logits):
-    """Router logits for an unpatched top-k. In a checkpoint replay they are the first pass's values,
-    with the gradient passed straight through."""
+    """In a checkpoint replay, the first pass's router logits, with the gradient passed straight through."""
     if not isinstance(logits, torch.Tensor) or not logits.is_floating_point() or logits.dim() < 2 \
             or not getattr(module, "training", False):
         return logits
@@ -3675,7 +3674,6 @@ def _routing_checkpoint_function(base):
 
 
 def patch_checkpoint_function_routing():
-    """Adds MoE routing frames to torch's CheckpointFunction; idempotent, and skips UnslothCheckpointFunction."""
     checkpoint_module = torch.utils.checkpoint
     current = getattr(checkpoint_module, "CheckpointFunction", None)
     if current is None or getattr(current, "_unsloth_routing", False) \

@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""R3 rollout replay under torch's reentrant checkpoint: a recompute routing differently keeps the forced experts."""
-
 import os
 import sys
 
@@ -33,7 +31,7 @@ if not hasattr(modeling, "Qwen3MoeExperts"):
 import unsloth_zoo.gradient_checkpointing as gcm
 from unsloth_zoo.temporary_patches.qwen3_moe import patch_qwen3_moe
 import test_routing_replay as base
-from test_routing_replay import replay  # noqa: F401  (fixture)
+from test_routing_replay import replay  # noqa: F401
 from test_moe_gc_torch_reentrant_checkpoint import _torch_checkpoint_function
 
 SEQUENCES = [([5, 6, 7], [30, 31, 32, 33])]

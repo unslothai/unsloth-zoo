@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""transformers 4.x MoE blocks route in their own forward: a router hook replays first-pass routing in checkpoints."""
-
 import importlib
 
 from .common import TEMPORARY_PATCHES, UNSLOTH_ENABLE_LOGGING

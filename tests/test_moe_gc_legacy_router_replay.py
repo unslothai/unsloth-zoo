@@ -126,7 +126,7 @@ def test_replay_takes_the_first_pass_experts(block_name, checkpointer):
     reference = _run(_build(block_name, swing = False), _x(), None)
     MOE_GC_ROUTING_STATS.clear()
     grads = _run(_build(block_name, swing = True), _x(), checkpointer)
-    # One entry per routing call; patch_qwen3_moe's own forward replay adds a second when an earlier test applied it.
+    # >= 1: patch_qwen3_moe's own forward replay adds a second entry if an earlier test applied it.
     assert MOE_GC_ROUTING_STATS["stored"] >= 1, MOE_GC_ROUTING_STATS
     assert MOE_GC_ROUTING_STATS["reused"] == MOE_GC_ROUTING_STATS["stored"], MOE_GC_ROUTING_STATS
     assert MOE_GC_ROUTING_STATS["mismatch"] == 0

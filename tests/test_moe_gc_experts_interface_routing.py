@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Dense (no expert LoRA) and own-gate experts skip forward_moe_backend: their replay must keep first-pass routing."""
-
 import os
 
 import pytest

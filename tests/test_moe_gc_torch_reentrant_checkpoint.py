@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Torch's reentrant checkpoint, run by use_gradient_checkpointing = True or by "unsloth" under 512 tokens."""
-
 import os
 import sys
 
@@ -74,7 +72,7 @@ def test_reentrant_recompute_takes_the_first_pass_experts():
 def test_unpatching_unsloth_checkpoint_installs_the_routing_frames():
     gcm.unpatch_unsloth_smart_gradient_checkpointing()
     assert getattr(torch_checkpoint.CheckpointFunction, "_unsloth_routing", False)
-    gcm.patch_checkpoint_function_routing()   # idempotent
+    gcm.patch_checkpoint_function_routing()
     assert torch_checkpoint.CheckpointFunction.__mro__[1] is _torch_checkpoint_function()
 
 

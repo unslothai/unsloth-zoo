@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Unrolled tiles are checkpoint HOPs; the compiled backward's recompute must reuse the first pass's routing."""
-
 import os
 import sys
 
