@@ -305,6 +305,14 @@ MODEL_FUNCTION_SOURCE_REWRITES = {
 }
 
 
+# {model_type: {function: source}}: upstream already ships the safe form (5.27 deepseek_v4); compiles unchanged.
+MODEL_FUNCTION_SAFE_SOURCES = {
+    "deepseek_v4": {
+        "apply_rotary_pos_emb": "x_pass, x_rot = x.split([x.shape[-1] - rotary_dim, rotary_dim], dim=-1)",
+    },
+}
+
+
 # {model_type: {class: (old, new, mode)}}: a class whose forward has old exactly once leaves DISABLE_COMPILE_MODULES;
 # mode() None keeps it listed, stock compiles as-is, else old -> new.
 MODULE_FORWARD_SOURCE_REWRITES = {
@@ -441,6 +449,15 @@ def model_function_source_rewrites(modeling_file, model_type):
             continue
         if source.count(old) == 1:
             applicable[name] = (old, new)
+    for name, safe in MODEL_FUNCTION_SAFE_SOURCES.get(model_type, {}).items():
+        if name in applicable:
+            continue
+        try:
+            source = inspect.getsource(getattr(modeling_file, name))
+        except Exception:
+            continue
+        if source.count(safe) == 1:
+            applicable[name] = (safe, safe)
     return applicable
 
 
