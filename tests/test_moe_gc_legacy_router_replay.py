@@ -14,7 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import importlib
 import os
 
 import pytest
@@ -44,9 +43,13 @@ CONFIGS = {
     "MixtralSparseMoeBlock": ("MixtralConfig", dict(num_local_experts = E)),
     "Qwen2MoeSparseMoeBlock": ("Qwen2MoeConfig", dict(num_experts = E, moe_intermediate_size = 8,
                                                       shared_expert_intermediate_size = 8)),
+    "Qwen3NextSparseMoeBlock": ("Qwen3NextConfig", dict(num_experts = E, moe_intermediate_size = 8,
+                                                        shared_expert_intermediate_size = 8)),
     "OlmoeSparseMoeBlock": ("OlmoeConfig", dict(num_experts = E)),
     "PhimoeSparseMoeBlock": ("PhimoeConfig", dict(num_local_experts = E)),
     "GraniteMoeMoE": ("GraniteMoeConfig", dict(num_local_experts = E)),
+    "GraniteMoeHybridMoE": ("GraniteMoeHybridConfig", dict(num_local_experts = E, mamba_n_heads = 8)),
+    "GraniteMoeSharedMoE": ("GraniteMoeSharedConfig", dict(num_local_experts = E, shared_intermediate_size = 8)),
     "DeepseekV3MoE": ("DeepseekV3Config", dict(n_routed_experts = E, moe_intermediate_size = 8, n_group = 1,
                                                topk_group = 1, n_shared_experts = 1)),
     "Glm4MoeMoE": ("Glm4MoeConfig", dict(n_routed_experts = E, moe_intermediate_size = 8, n_group = 1,
@@ -63,7 +66,7 @@ def _router(block, path):
 
 def _build(block_name, swing):
     module_name, path, kind = ROUTERS[block_name]
-    modeling = importlib.import_module(module_name)
+    modeling = pytest.importorskip(module_name)
     config_name, extra = CONFIGS[block_name]
     config = getattr(modeling, config_name)(hidden_size = H, intermediate_size = 8, num_experts_per_tok = K,
                                             router_jitter_noise = 0.0, input_jitter_noise = 0.0, **extra)

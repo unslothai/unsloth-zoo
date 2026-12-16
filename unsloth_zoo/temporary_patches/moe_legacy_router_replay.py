@@ -27,9 +27,14 @@ LEGACY_MOE_ROUTERS = (
     ("transformers.models.qwen3_moe.modeling_qwen3_moe", "Qwen3MoeSparseMoeBlock", "gate", "logits"),
     ("transformers.models.mixtral.modeling_mixtral", "MixtralSparseMoeBlock", "gate", "logits"),
     ("transformers.models.qwen2_moe.modeling_qwen2_moe", "Qwen2MoeSparseMoeBlock", "gate", "logits"),
+    # Qwen3-Next: patch_qwen3_next_moe needs 5.x's Qwen3NextExperts, so 4.x keeps the stock forward.
+    ("transformers.models.qwen3_next.modeling_qwen3_next", "Qwen3NextSparseMoeBlock", "gate", "logits"),
     ("transformers.models.olmoe.modeling_olmoe", "OlmoeSparseMoeBlock", "gate", "logits"),
     ("transformers.models.phimoe.modeling_phimoe", "PhimoeSparseMoeBlock", "gate", "logits"),
     ("transformers.models.granitemoe.modeling_granitemoe", "GraniteMoeMoE", "router.layer", "logits"),
+    # Granite 4.0-H (tiny / small) and GraniteMoeShared copy GraniteMoe's TopKGating; 5.x routes them through forward_moe_backend.
+    ("transformers.models.granitemoehybrid.modeling_granitemoehybrid", "GraniteMoeHybridMoE", "router.layer", "logits"),
+    ("transformers.models.granitemoeshared.modeling_granitemoeshared", "GraniteMoeSharedMoE", "router.layer", "logits"),
     ("transformers.models.deepseek_v3.modeling_deepseek_v3", "DeepseekV3MoE", "gate", "topk"),
     ("transformers.models.glm4_moe.modeling_glm4_moe", "Glm4MoeMoE", "gate", "topk"),
     ("transformers.models.gpt_oss.modeling_gpt_oss", "GptOssMLP", "router", "scores_indices"),
