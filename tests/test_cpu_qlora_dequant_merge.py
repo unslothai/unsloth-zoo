@@ -43,13 +43,13 @@ def _base(folder, arch):
                             eos_token = "<eos>").save_pretrained(folder)
 
 
-def _qlora(folder, quant_type):
+def _qlora(folder, quant_type, storage = torch.uint8):
     from transformers import BitsAndBytesConfig
     from unsloth_zoo.cpu.loader import FastCPUModel
 
     quantization_config = BitsAndBytesConfig(
         load_in_4bit = True, bnb_4bit_quant_type = quant_type, bnb_4bit_use_double_quant = quant_type == "nf4",
-        bnb_4bit_compute_dtype = torch.float32,
+        bnb_4bit_compute_dtype = torch.float32, bnb_4bit_quant_storage = storage,
     )
     model, tokenizer = FastCPUModel.from_pretrained(
         str(folder), max_seq_length = 64, load_in_4bit = True, dtype = torch.float32, local_files_only = True,
@@ -66,6 +66,31 @@ def _qlora(folder, quant_type):
     return model, tokenizer
 
 
+# bitsandbytes 4-bit code tables, written out so the reference does not reuse bitsandbytes' own decoder.
+_NF4 = [-1.0, -0.6961928009986877, -0.5250730514526367, -0.39491748809814453, -0.28444138169288635,
+        -0.18477343022823334, -0.09105003625154495, 0.0, 0.07958029955625534, 0.16093020141124725,
+        0.24611230194568634, 0.33791524171829224, 0.44070982933044434, 0.5626170039176941,
+        0.7229568362236023, 1.0]
+_FP4 = [x / 12 for x in (0, 0.0625, 8.0, 12.0, 4.0, 6.0, 2.0, 3.0, -0.0, -0.0625, -8.0, -12.0, -4.0, -6.0, -2.0, -3.0)]
+
+
+def _scale_blocks(values, scales, blocksize):
+    return values * scales.float()[torch.arange(values.numel()) // blocksize]
+
+
+def _decode_4bit(packed, state):
+    """Two codes per byte, even index in the high nibble, whatever dtype holds the bytes; trailing padding dropped."""
+    raw = packed.reshape(-1).view(torch.uint8)
+    rows, cols = state.shape
+    codes = torch.stack([raw >> 4, raw & 0xF], 1).reshape(-1)[: rows * cols].long()
+    table = torch.tensor(_NF4 if state.quant_type == "nf4" else _FP4, dtype = torch.float32)
+    absmax = state.absmax.float()
+    if state.nested:
+        absmax = _scale_blocks(state.state2.code.float()[state.absmax.reshape(-1).long()], state.state2.absmax,
+                               state.state2.blocksize) + state.offset
+    return _scale_blocks(table[codes], absmax, state.blocksize).reshape(rows, cols).to(state.dtype)
+
+
 def _reference(model):
     hf = model.get_base_model()
     modules = dict(hf.named_modules())
@@ -77,7 +102,7 @@ def _reference(model):
         state = getattr(p, "quant_state", None)
         if state is not None:
             decoded += 1
-            value = bnb.functional.dequantize_4bit(p.data, quant_state = state).float()
+            value = _decode_4bit(p.data, state).float()
         else:
             value = p.detach().float().clone()
         layer = modules[key.rsplit(".", 1)[0]]
@@ -99,12 +124,17 @@ def _read(folder):
     return tensors
 
 
-@pytest.mark.parametrize("arch, quant_type", [("Llama", "nf4"), ("Qwen2", "fp4")])
-def test_dequant_opt_in_exports_dense_merged_weights(tmp_path, monkeypatch, arch, quant_type):
+@pytest.mark.parametrize("arch, quant_type, storage", [
+    ("Llama", "nf4", torch.uint8), ("Qwen2", "fp4", torch.uint8),
+    ("Llama", "nf4", torch.bfloat16), ("Qwen2", "fp4", torch.float16), ("Llama", "nf4", torch.float32),
+])
+def test_dequant_opt_in_exports_dense_merged_weights(tmp_path, monkeypatch, arch, quant_type, storage):
     from transformers import AutoModelForCausalLM
 
     _base(tmp_path / "base", arch)
-    model, tokenizer = _qlora(tmp_path / "base", quant_type)
+    model, tokenizer = _qlora(tmp_path / "base", quant_type, storage)
+    packed = [p for p in model.parameters() if isinstance(p, bnb.nn.Params4bit)]
+    assert packed and all(p.dtype == storage for p in packed)
     ref = _reference(model)
     live = {k: v.clone() for k, v in model.state_dict().items()}
 
@@ -136,4 +166,8 @@ def test_dequant_opt_in_exports_dense_merged_weights(tmp_path, monkeypatch, arch
         assert not any(info.get(k) for k in ("missing_keys", "unexpected_keys", "mismatched_keys")), info
         assert not hasattr(dense.config, "quantization_config")
     after = model.state_dict()
-    assert set(after) == set(live) and all(torch.equal(after[k], v) for k, v in live.items())
+    # Packed bytes can encode NaNs in the floating storage dtype.
+    assert set(after) == set(live)
+    for key, value in live.items():
+        assert after[key].dtype == value.dtype and after[key].shape == value.shape
+        assert torch.equal(after[key].reshape(-1).view(torch.uint8), value.reshape(-1).view(torch.uint8)), key

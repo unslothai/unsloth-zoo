@@ -3152,7 +3152,16 @@ def _stream_merge_source(model):
             if type(layer) is Linear4bit:
                 w = layer.weight
                 state = getattr(w, "quant_state", None)
-                if (w.device.type != "cpu" or w.dtype != torch.uint8 or state is None
+                if w.dtype != torch.uint8:
+                    # FSDP-QLoRA stores the packed bytes in whole floating-point elements.
+                    per_element = 2 * w.element_size()
+                    count = (layer.in_features * layer.out_features + per_element - 1) // per_element
+                    if (w.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+                            or not isinstance(w, Params4bit) or not getattr(w, "bnb_quantized", False)
+                            or getattr(w, "quant_storage", None) != w.dtype
+                            or not w.is_contiguous() or w.numel() != count):
+                        return None
+                if (w.device.type != "cpu" or state is None
                         or state.quant_type not in ("nf4", "fp4") or getattr(state, "packing_format_for_cpu", False)
                         or tuple(state.shape) != (layer.out_features, layer.in_features)):
                     return None
@@ -3206,7 +3215,12 @@ def _save_keeps_live_layout(hf, entries):
 def _merged_bnb_weight(weight, adapter):
     """PEFT's in-place 4-bit merge would round the delta back to 4 bits."""
     from bitsandbytes.functional import dequantize_4bit
-    dense = dequantize_4bit(weight.data, quant_state = weight.quant_state).float()
+    packed = weight.data
+    if packed.dtype != torch.uint8:
+        # Reinterpret the storage. Casting it numerically would change the nibbles.
+        rows, cols = weight.quant_state.shape
+        packed = packed.view(torch.uint8).reshape(-1, 1)[: (rows * cols + 1) // 2]  # drop storage padding
+    dense = dequantize_4bit(packed, quant_state = weight.quant_state).float()
     if adapter is not None:
         for name in adapter.active_adapters:
             if name in adapter.lora_A:
