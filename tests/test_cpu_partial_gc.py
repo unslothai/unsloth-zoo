@@ -191,7 +191,6 @@ def test_selective_checkpointing_keeps_trainer_checkpointing_on(clean_env):
 @pytest.mark.parametrize("every", [None, 2])
 @pytest.mark.parametrize("supported", [True, False])
 def test_explicit_checkpoint_interval_is_left_to_the_trainer(clean_env, attr, every, supported):
-    # Without native or Core support, keep the RAM heuristic.
     from unsloth_zoo.cpu import trainer
     model = _model(layers = 4)
     args = _GcArgs()
