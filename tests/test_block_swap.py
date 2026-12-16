@@ -569,6 +569,11 @@ def test_chunked_fallback_when_registration_is_unavailable():
     finally:
         BlockSwap._pack_registered = orig
     need = sw.host_bytes()
+    if not _mod._PINNED_MEMORY_AVAILABLE or os.environ.get("UNSLOTH_DISABLE_PINNED_MEMORY", "0") == "1":
+        # Pageable regions are exact, one per block.
+        assert [c.numel() for c in sw._chunks] == [b.nbytes() for b in sw.blocks] and sum(c.numel() for c in sw._chunks) == need
+        sw.remove()
+        return
     assert len(sw._chunks) == 1 and sw._chunks[0].numel() < 2 * need
     lo = sw._chunks[0].data_ptr()
     hi = lo + sw._chunks[0].numel()
@@ -1294,7 +1299,8 @@ def test_block_swap_refuses_host_loaded_layers_without_room_to_pack(monkeypatch)
     blocks[:2].cuda(); blocks[2:].cpu()
     need = sum(p.numel() * p.element_size() for b in blocks[2:] for p in b.parameters())
     monkeypatch.setattr(_mod, "_host_reserve", lambda total: 0)
-    monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(need // 2))
+    # Pageable regions are exact: packing needs about two layers of headroom, so half of one cannot fit.
+    monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(need // 12))
     # The disk tier would take the overflow instead (tests/test_block_swap_disk.py).
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK", "0")
     with pytest.raises(ValueError, match = "offload_layers asked for 6 layers"):
@@ -1644,7 +1650,9 @@ def test_chunked_fallback_size_matches_what_pack_allocates(monkeypatch):
 
 def test_host_fit_charges_the_chunked_fallback_rounding(monkeypatch):
     import sys, pytest
-    # One 17 GiB layer packs into a 32 GiB chunk when it cannot be registered in place.
+    # One 17 GiB layer packs into a 32 GiB pinned chunk when it cannot be registered in place.
+    monkeypatch.delenv("UNSLOTH_DISABLE_PINNED_MEMORY", raising = False)
+    monkeypatch.setattr(_mod, "_PINNED_MEMORY_AVAILABLE", True)
     monkeypatch.setattr(_mod, "_host_reserve", lambda total: 0)
     monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(21 * _GiB))
     size = 17 * _GiB
@@ -2400,8 +2408,10 @@ def test_an_oversized_release_raises_the_published_reservation():
     assert published == [11 * _GiB]
 
 
-def test_committed_chunk_padding_is_not_reserved_again():
+def test_committed_chunk_padding_is_not_reserved_again(monkeypatch):
     # Committed chunks include padding, so the pending bytes are 64 GiB, not 128 - 48 GiB.
+    monkeypatch.delenv("UNSLOTH_DISABLE_PINNED_MEMORY", raising = False)
+    monkeypatch.setattr(_mod, "_PINNED_MEMORY_AVAILABLE", True)
     commits = _mod._chunked_commits([{"cuda": 3 * _GiB}] * 32)
     assert commits[-1] == 128 * _GiB and commits[15] == 64 * _GiB
     walk = _mod._HostWalk(commits, [0] * 32, 3 * _GiB)
