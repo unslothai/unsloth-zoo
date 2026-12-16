@@ -132,3 +132,16 @@ def test_lm_head_input_reads_the_resident_base_weight_of_a_wrapper():
     assert lm_head_input(hidden, head).dtype == torch.float32
     same = Wrapper(torch.nn.Linear(4, 4, bias = False).half())
     assert lm_head_input(hidden, same) is hidden
+
+
+def test_lm_head_input_follows_the_active_saved_copy_of_a_modules_to_save_head():
+    peft_other = pytest.importorskip("peft.utils.other")
+    from unsloth_zoo.fused_losses.forward_adapter import lm_head_input
+
+    head = peft_other.ModulesToSaveWrapper(torch.nn.Linear(4, 4, bias = False).half(), "default")
+    head.modules_to_save["default"].float()  # upcast saved copy, frozen original stays float16
+    hidden = torch.randn(2, 4)
+    assert lm_head_input(hidden, head) is hidden
+    assert head(lm_head_input(hidden, head)).dtype == torch.float32
+    head._disable_adapters = True  # the original module runs
+    assert lm_head_input(hidden, head).dtype == torch.float16

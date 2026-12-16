@@ -62,9 +62,12 @@ def lm_head_input(hidden_states, lm_head):
     float16 RMSNorm while a full finetune keeps lm_head in float32, so a plain forward outside autocast raised
     `expected mat1 and mat2 to have the same dtype`. Under autocast F.linear recasts both operands itself, so the
     input passes as is there (a cast first would add a copy and could round twice); other heads pass as is."""
-    # Resident base weight, as _module_head_ce_loss reads it: a TrainableTokensWrapper's .weight builds the merged
-    # [V, H] weight and a packed head decodes on .weight (it casts in its own forward).
-    base = getattr(lm_head, "original_module", None)
+    # The module that runs: a ModulesToSaveWrapper's active saved copy (upcast apart from original_module), else the
+    # resident base weight, since a TrainableTokensWrapper's .weight builds the merged [V, H] weight and a packed head
+    # decodes on .weight (it casts in its own forward).
+    base = _active_saved_module(lm_head)
+    if base is None:
+        base = getattr(lm_head, "original_module", None)
     base = lm_head if base is None else base
     while getattr(base, "base_layer", None) is not None:
         base = base.base_layer
@@ -80,6 +83,17 @@ def lm_head_input(hidden_states, lm_head):
     ):
         return hidden_states
     return hidden_states.to(weight.dtype)
+
+
+def _active_saved_module(lm_head):
+    saved = getattr(lm_head, "modules_to_save", None)
+    if not isinstance(saved, torch.nn.ModuleDict) or getattr(lm_head, "disable_adapters", False):
+        return None
+    active = getattr(lm_head, "active_adapters", None) or ()
+    for name in [active] if isinstance(active, str) else active:
+        if name in saved:
+            return saved[name]
+    return None
 
 
 def _autocast_enabled(device_type):
