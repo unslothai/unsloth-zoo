@@ -35,6 +35,59 @@ transformers_version = Version(importlib_version("transformers"))
 _LOAD_OFFLOADS = [False]
 
 
+def _native_mxfp4_kernels_unsupported() -> bool:
+    """True on NVIDIA GPUs below sm_80: there the hub matmul_ogs kernels fail to compile (T4: PTXASError 'cvt with
+    .e4m3x2/.e5m2x2' requires .target sm_89 or higher); A100 (sm_80) runs them."""
+    try:
+        if torch.version.hip is not None or not torch.cuda.is_available():
+            return False
+        return tuple(torch.cuda.get_device_capability()) < (8, 0)
+    except Exception:
+        return False
+
+
+def _native_mxfp4_experts_lack_backward() -> bool:
+    """transformers' own Mxfp4GptOssExperts (hub matmul_ogs) has no backward; Unsloth's replacement (installed when
+    triton_kernels is importable) has one."""
+    try:
+        import transformers.integrations.mxfp4 as mxfp4_integration
+        experts = getattr(mxfp4_integration, "Mxfp4GptOssExperts", None)
+    except Exception:
+        return False
+    return experts is not None and not str(getattr(experts, "__module__", "")).startswith("unsloth_zoo")
+
+
+def _training_without_packed_experts() -> bool:
+    # Packed LoRA already loads with dequantize = True; these flows would train through the native experts.
+    return (
+        os.environ.get("UNSLOTH_ENABLE_FULL_FINETUNING", "0") == "1"
+        or os.environ.get("UNSLOTH_MXFP4_KEEP_PACKED", "") == "0"
+    )
+
+
+def _dequantize_unusable_native_mxfp4(quantizer):
+    # transformers only falls back to 16 bit below sm_75 or without a compatible `kernels`, so a newer
+    # transformers accepting the latest `kernels` would take the native path; dequantize like the fallback where
+    # it cannot compile (below sm_80) or cannot train (no backward).
+    config = getattr(quantizer, "quantization_config", None)
+    if config is None or getattr(config, "dequantize", True) or not getattr(quantizer, "pre_quantized", False):
+        return
+    try:
+        if torch.version.hip is not None or not torch.cuda.is_available():
+            return
+    except Exception:
+        return
+    if _native_mxfp4_kernels_unsupported():
+        reason = "native MXFP4 kernels need sm_80 or newer"
+    elif _training_without_packed_experts() and _native_mxfp4_experts_lack_backward():
+        reason = "native MXFP4 experts have no backward for training"
+    else:
+        return
+    config.dequantize = True
+    if UNSLOTH_ENABLE_LOGGING:
+        logger.info(f"Unsloth: {reason}, so MXFP4 weights will be dequantized.")
+
+
 def patch_mxfp4_offload_guard():
     try:
         import transformers.modeling_utils as modeling_utils
@@ -65,6 +118,7 @@ def patch_mxfp4_offload_guard():
     @functools.wraps(validate)
     def validate_environment(self, *args, **kwargs):
         _LOAD_OFFLOADS[0] = False
+        _dequantize_unusable_native_mxfp4(self)
         return validate(self, *args, **kwargs)
 
     validate_environment._unsloth_mxfp4_patched = True
