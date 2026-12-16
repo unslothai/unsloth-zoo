@@ -2379,6 +2379,34 @@ def __getattr__(name):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+def patch_cpu_preference_references():
+    """Keep the implicit DPO / KTO / GRPO / RLOO reference the in-memory policy, as the GPU route does. Idempotent."""
+    import inspect
+
+    try:
+        import trl
+    except Exception:
+        return
+    for name in ("DPOTrainer", "KTOTrainer", "GRPOTrainer", "RLOOTrainer"):
+        try:
+            cls = getattr(trl, name, None)
+        except Exception:  # Optional trainer dependencies may be absent.
+            continue
+        if not isinstance(cls, type):
+            continue
+        # TRL 0.26 - 1.7: trl.KTOTrainer subclasses trl.experimental.kto's, whose __init__ builds the reference.
+        for klass in cls.__mro__:
+            if not klass.__module__.startswith("trl.") or "__init__" not in vars(klass):
+                continue
+            init = vars(klass)["__init__"]
+            code = getattr(inspect.unwrap(init), "__code__", None)
+            if getattr(init, "_unsloth_cpu_reference", False) or (
+                code is not None and {"create_model_from_path", "from_pretrained", "add_adapter"} & set(code.co_names)
+            ):
+                _patch_cpu_preference_reference(klass)
+                break
+
+
 def _patch_cpu_preference_reference(cls):
     """TRL reloads model.config._name_or_path for a dense implicit reference, losing earlier SFT steps."""
     import inspect
@@ -2507,13 +2535,7 @@ def install_cpu_training_defaults():
     _patch_sft_compute_loss(sft_trainer.SFTTrainer)
     from .ops import patch_trl_fused_lm_head
     patch_trl_fused_lm_head()
-    for name in ("DPOTrainer", "KTOTrainer", "GRPOTrainer", "RLOOTrainer"):
-        try:
-            cls = getattr(trl, name, None)
-        except Exception:  # Optional trainer dependencies may be absent.
-            continue
-        if isinstance(cls, type):
-            _patch_cpu_preference_reference(cls)
+    patch_cpu_preference_references()
     trainer = _make_cpu_sft_trainer(sft_trainer.SFTTrainer)
     globals()["_CPUSFTTrainer"] = trainer
     for module in (sft_trainer, trl, sys.modules.get("trl.trainer")):
