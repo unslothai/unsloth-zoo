@@ -797,7 +797,9 @@ def _checkpoint_interval_supported():
     from transformers import PreTrainedModel
     for name in ("activation_checkpointing_enable", "gradient_checkpointing_enable"):
         try:
-            if "every_n_layers" in inspect.signature(getattr(PreTrainedModel, name)).parameters:
+            enable = getattr(PreTrainedModel, name)
+            # Core also handles the kwargs dict on older Transformers. wraps keeps the old signature.
+            if getattr(enable, "_unsloth_gc_kwargs", False) or "every_n_layers" in inspect.signature(enable).parameters:
                 return True
         except (AttributeError, TypeError, ValueError):
             pass
@@ -878,8 +880,7 @@ def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
             for candidate in _chunked_ce_candidates(model):
                 candidate._unsloth_cpu_ce_chunk_rows = _ce_chunk_rows(vocab or 0, 16)
             estimate = small
-    # Keep the RAM-based CE chunk limit above, but let Trainer apply an explicit layer interval. transformers 4.x
-    # ignores every_n_layers and would checkpoint every layer, so the heuristic still decides there.
+    # Keep the RAM-based CE chunk limit above, but let Trainer apply a supported explicit layer interval.
     if _checkpoint_interval_supported():
         for attr in ("gradient_checkpointing_kwargs", "activation_checkpointing_kwargs"):
             if (getattr(training_args, attr, None) or {}).get("every_n_layers") is not None:
