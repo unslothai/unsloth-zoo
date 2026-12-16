@@ -1524,14 +1524,18 @@ class FastCPUModel:
             # Without gguf_file transformers 5 builds an empty tokenizer (vocab 1) and 4.57 raises.
             _print(f"{model_name} has no tokenizer files, so the tokenizer is read from {kwargs['gguf_file']}.")
             tokenizer_kwargs["gguf_file"] = kwargs["gguf_file"]
+        # subfolder names a folder of the model's weights, not of a separate tokenizer_name (read from its root, as
+        # the GPU loaders do); the base model fallback below keeps it.
+        own_kwargs = tokenizer_kwargs if tokenizer_name == model_name else \
+            {k: v for k, v in tokenizer_kwargs.items() if k != "subfolder"}
         try:
             if adapter_name is not None and tokenizer_name == adapter_name:
-                tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, **{**tokenizer_kwargs, **adapter_kwargs, "revision": adapter_revision})
+                tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, **{**own_kwargs, **adapter_kwargs, "revision": adapter_revision})
             elif adapter_name is not None and tokenizer_name != model_name:
                 # A separate tokenizer repo: the caller's revision, not the one the adapter recorded for its base.
-                tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, **{**tokenizer_kwargs, "revision": adapter_revision})
+                tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, **{**own_kwargs, "revision": adapter_revision})
             else:
-                tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, **tokenizer_kwargs)
+                tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, **own_kwargs)
         except (OSError, ValueError):
             if adapter_name is None or tokenizer_name != adapter_name:
                 raise
