@@ -2394,6 +2394,7 @@ def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
         return model
 
 
+# Order matters: transformers 4.x takes the first match, so lm_head precedes the language_model prefixes.
 _TEXT_KEY_MAPPING = {
     r"^language_model\.lm_head\.": "lm_head.",
     r"^model\.language_model\.": "model.",
