@@ -1024,6 +1024,18 @@ def _unwrap_verify():
     return verifier, ops
 
 
+def test_the_verify_repack_accepts_the_installed_verifier_as_loads_leave_it():
+    import mlx_vlm
+    from packaging.version import Version
+    verifier = pytest.importorskip("mlx_vlm.models.quantized_verifier")
+    if Version(mlx_vlm.__version__) < Version("0.8.4"):
+        pytest.skip("older verifiers fall back")
+    if not loader._exact_verify_sums_promoted:
+        assert repack._verify_source_digest(verifier) in repack._NATIVE_DIGESTS
+    loader._ensure_exact_verify_sums_promoted()
+    assert repack._verify_source_digest(verifier) in repack._NATIVE_DIGESTS
+
+
 @nax_only
 def test_target_repack_walk_uses_lane_coverage_for_both_layouts(monkeypatch):
     root = nn.Module().eval()

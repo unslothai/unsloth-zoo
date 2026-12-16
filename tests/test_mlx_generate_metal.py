@@ -3368,7 +3368,7 @@ def test_terminal_vlm_batch_skips_discarded_forward_and_preserves_multistep_rows
     gen.apc = object()  # BatchGenerator keeps its prefix cache manager as `apc`
     assert not _is_terminal_vlm_batch(gen, b)
     gen.apc = None
-    pinned = Version("0.7.12") <= Version(mlx_vlm.__version__) <= Version("0.8.4")
+    pinned = Version("0.7.12") <= Version(mlx_vlm.__version__) <= Version("0.8.5")
     _, r2 = _next_vlm_batch(gen)
     assert lm.call_count == (1 if pinned else 2) and len(r2) == 1 and r2[0].finish_reason == "length" and len(b) == 0
     assert "_step" not in b.__dict__ and "filter" not in b.__dict__
@@ -5578,3 +5578,40 @@ def test_repacked_inference_boundary(boundary):
         assert set(packed.trainable_parameters()) == set(stock.trainable_parameters())
     assert type(packed) is nn.QuantizedLinear and list(packed) == list(stock)
     assert _same_bits([*packed.values(), packed(x)], [*stock.values(), stock(x)])
+
+
+@metal_only
+def test_uniform_kv_quantization_leaves_nested_caches_whole_and_decodes_deepseek_v32():
+    import importlib
+
+    deepseek_v32 = pytest.importorskip("mlx_vlm.models.deepseek_v32")
+    from mlx_vlm.models import cache
+    from mlx_vlm.turboquant import TurboQuantKVCache
+    from unsloth_zoo.mlx.generate import _install_nested_kv_quant_guard
+
+    _install_nested_kv_quant_guard()
+    public = importlib.import_module("mlx_vlm.generate")  # the package re-exports a `generate` function
+    text = dict(model_type="deepseek_v32", vocab_size=128, hidden_size=64, index_head_dim=64, index_n_heads=2,
+                index_topk=4, intermediate_size=128, moe_intermediate_size=32, num_hidden_layers=2,
+                num_attention_heads=2, num_key_value_heads=2, n_shared_experts=1, n_routed_experts=4,
+                num_experts_per_tok=2, kv_lora_rank=64, q_lora_rank=32, qk_rope_head_dim=64, v_head_dim=32,
+                qk_nope_head_dim=32)
+    model = deepseek_v32.Model(deepseek_v32.ModelConfig.from_dict({**text, "text_config": text, "vision_config": {}}))
+    steps = public.generate_step(mx.random.randint(0, 128, (1, 40)), model, None, None, max_tokens=3,
+                                 kv_bits=4, quantized_kv_start=8)
+    assert len([token for token, _ in steps]) == 3
+
+    def filled():
+        entry = cache.KVCache()
+        entry.update_and_fetch(mx.zeros((1, 2, 16, 64)), mx.zeros((1, 2, 16, 64)))
+        return entry
+
+    nested = cache.CacheList(filled(), filled())
+    prompt_cache = [filled(), nested]
+    public.maybe_quantize_kv_cache(prompt_cache, quantized_kv_start=8, kv_group_size=64, kv_bits=4)
+    assert isinstance(prompt_cache[0], cache.QuantizedKVCache)
+    assert prompt_cache[1] is nested and all(type(sub) is cache.KVCache for sub in nested.caches)
+    turbo = cache.CacheList(filled(), filled())
+    public.maybe_quantize_kv_cache([turbo], quantized_kv_start=8, kv_group_size=64, kv_bits=3.5,
+                                   kv_quant_scheme="turboquant")
+    assert len(turbo.caches) == 2 and all(isinstance(sub, TurboQuantKVCache) for sub in turbo.caches)

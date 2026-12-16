@@ -2664,7 +2664,9 @@ def _verify_source_digest(v):
 
 # Native header and the loader's promoted-partial-sums header.
 _NATIVE_DIGESTS = {"bde809f33b0c80205b7198ed21f6bd31027814c8d4ccbb88e39dda3157a33963",
-                   "5bcca55312f78645f476aba5b892e7be6af7f4dcc5b4cf768cb382ea546fbbc7"}
+                   "5bcca55312f78645f476aba5b892e7be6af7f4dcc5b4cf768cb382ea546fbbc7",
+                   "8e382080c7399c284353d3255e4a2d152781016a92ef792184f55864b5a6e58e",
+                   "bef8e12805f3508eb828cd364a5d4625c9b20aa9a1abab361464957b6e2dfeb8"}
 
 @functools.cache
 def _repacked_dequantize_slice_kernel():
