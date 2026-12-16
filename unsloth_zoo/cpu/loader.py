@@ -1279,6 +1279,8 @@ class FastCPUModel:
         return_logits = kwargs.pop("return_logits", False)
         # A separate tokenizer repo, as FastLanguageModel accepts on GPU; never a model kwarg.
         tokenizer_name = kwargs.pop("tokenizer_name", None) or model_name
+        # From the caller's names: the pre-quantized redirect below rewrites model_name, not the tokenizer's home.
+        separate_tokenizer = tokenizer_name != model_name
         if load_in_8bit:
             _print("8-bit loading is not supported on CPU, loading 16-bit weights instead.")
         if token is None:
@@ -1524,10 +1526,9 @@ class FastCPUModel:
             # Without gguf_file transformers 5 builds an empty tokenizer (vocab 1) and 4.57 raises.
             _print(f"{model_name} has no tokenizer files, so the tokenizer is read from {kwargs['gguf_file']}.")
             tokenizer_kwargs["gguf_file"] = kwargs["gguf_file"]
-        # subfolder names a folder of the model's weights, not of a separate tokenizer_name (read from its root, as
-        # the GPU loaders do); the base model fallback below keeps it.
-        own_kwargs = tokenizer_kwargs if tokenizer_name == model_name else \
-            {k: v for k, v in tokenizer_kwargs.items() if k != "subfolder"}
+        # subfolder names a folder of the model's weights; a separate tokenizer_name is read from its root, as on GPU.
+        own_kwargs = {k: v for k, v in tokenizer_kwargs.items() if k != "subfolder"} if separate_tokenizer \
+            else tokenizer_kwargs
         try:
             if adapter_name is not None and tokenizer_name == adapter_name:
                 tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, **{**own_kwargs, **adapter_kwargs, "revision": adapter_revision})

@@ -64,3 +64,15 @@ def test_same_repo_tokenizer_keeps_the_subfolder(tmp_path):
                                                 load_in_4bit = False, max_seq_length = 64)
     ids = tokenizer("a b c")["input_ids"]
     assert ids[:3] == [5, 4, 3], ids
+
+
+def test_prequantized_redirect_keeps_the_subfolder(tmp_path):
+    # No tokenizer_name: load_in_4bit = False redirects m-bnb-4bit to m, the tokenizer still comes from m-bnb-4bit/ck.
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    _save_tiny(tmp_path / "m" / "ck")
+    _save_tiny(tmp_path / "m-bnb-4bit" / "ck")
+    _save_tokenizer(tmp_path / "m-bnb-4bit" / "ck", words = "c b a d e f")
+    _, tokenizer = FastCPUModel.from_pretrained(str(tmp_path / "m-bnb-4bit"), subfolder = "ck",
+                                                load_in_4bit = False, max_seq_length = 64)
+    ids = tokenizer("a b c")["input_ids"]
+    assert ids[:3] == [5, 4, 3], ids
