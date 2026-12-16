@@ -1624,7 +1624,6 @@ def test_pin_budget_is_split_across_the_ranks_on_this_host(monkeypatch):
 
 def test_chunked_fallback_size_matches_what_pack_allocates(monkeypatch):
     # The host-fit check charges the chunked fallback's capacity: it must be the bytes _pack really takes.
-    # Pageable chunks (pinning disabled) are exact: no pinned cache to reuse, so padding would only cost host-fit.
     monkeypatch.setenv("UNSLOTH_DISABLE_PINNED_MEMORY", "1")
     monkeypatch.setattr(torch.cuda, "Event", lambda *a, **k: object())
     monkeypatch.setattr(_mod, "_CHUNK_BYTES", 1 << 16)
@@ -1637,7 +1636,6 @@ def test_chunked_fallback_size_matches_what_pack_allocates(monkeypatch):
     sw._pack()
     assert sum(c.numel() for c in sw._chunks) == expected == sum(b.nbytes() for b in sw.blocks)
     assert sw.pinned_bytes == 0
-    # Pinning on: power-of-two chunks (reused by the pinned cache); pinning refused earlier: exact again.
     monkeypatch.delenv("UNSLOTH_DISABLE_PINNED_MEMORY")
     assert _mod._chunked_bytes([b.sizes for b in sw.blocks]) > expected
     monkeypatch.setattr(_mod, "_PINNED_MEMORY_AVAILABLE", False)

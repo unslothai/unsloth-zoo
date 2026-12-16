@@ -588,9 +588,7 @@ def _can_register():
 
 
 def _host_region_capacity(need, left, chunk):
-    """Bytes _pack allocates for the next host region. Pageable chunks (pinning disabled or unavailable) take
-    exactly `need`: there is no pinned cache to reuse, and power-of-two padding would only be charged to the
-    host-fit check (a needless disk spill or refusal; Windows commits it too)."""
+    """Bytes _pack allocates for the next host region: exact when pageable, since only the pinned cache reuses power-of-two sizes."""
     if not _PINNED_MEMORY_AVAILABLE or os.environ.get("UNSLOTH_DISABLE_PINNED_MEMORY", "0") == "1":
         return need
     return chunk if left >= chunk else _pow2_ceil(left)
@@ -1870,7 +1868,6 @@ class BlockSwap:
             on_disk = [b.disk is not None or k in self._to_spill or k in self._vram for k, b in enumerate(self.blocks)]
             sizes = [0 if d else b.nbytes() for b, d in zip(self.blocks, on_disk)]
             if not _can_register():
-                # The chunked fallback commits what _pack allocates: power-of-two chunks while pinning, exact pageable regions otherwise.
                 commits = _chunked_commits([{} if d else b.sizes for b, d in zip(self.blocks, on_disk)])
             elif _arena_commits_up_front() and not self._per_block_pack:
                 # Windows commits the whole registered arena up front.
