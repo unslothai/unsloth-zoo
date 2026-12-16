@@ -83,10 +83,9 @@ def _config(kind, tmp_path, **extra):
     return config_cls(**{k: v for k, v in values.items() if k in fields})
 
 
-def _reloads_reference(trainer_cls):
-    # TRL 0.26 - 1.7: trl.KTOTrainer is a deprecation subclass; the trl.experimental.kto parent loads the reference.
+def _reloads_reference(trainer_cls, name = "create_model_from_path"):
     return any(
-        "create_model_from_path" in inspect.unwrap(vars(c)["__init__"]).__code__.co_names
+        name in inspect.unwrap(vars(c)["__init__"]).__code__.co_names
         for c in trainer_cls.__mro__ if c.__module__.startswith("trl.") and "__init__" in vars(c)
     )
 
@@ -266,7 +265,7 @@ def test_reference_adapter_keeps_sft_embedding_rows(tmp_path, kind, adapter):
     from unsloth_zoo.cpu import loader
 
     trainer_cls = getattr(trl, f"{kind}Trainer")
-    if "add_adapter" not in inspect.unwrap(trainer_cls.__init__).__code__.co_names:
+    if not _reloads_reference(trainer_cls, "add_adapter"):
         pytest.skip(f"this TRL's {kind}Trainer uses the base model (adapters off) as its reference")
     path = _fixture(tmp_path / "tiny")
     model, tokenizer = _load(path, full_finetuning = False)
@@ -311,7 +310,7 @@ def test_implicit_reference_after_vocab_resize(tmp_path, kind):
     from datasets import Dataset
 
     trainer_cls = getattr(trl, f"{kind}Trainer")
-    if "create_model_from_path" not in inspect.unwrap(trainer_cls.__init__).__code__.co_names:
+    if not _reloads_reference(trainer_cls):
         pytest.skip(f"this TRL's {kind}Trainer copies the policy for its reference")
     path = _fixture(tmp_path / "tiny")
     model, tokenizer = _load(path, resize_model_vocab = V + 2)

@@ -2391,8 +2391,7 @@ def patch_cpu_preference_references():
             continue
         if not isinstance(cls, type):
             continue
-        # TRL 0.26 - 1.7: trl.KTOTrainer is a deprecation subclass of trl.experimental.kto's KTOTrainer, whose own
-        # __init__ builds the reference. Patching that class covers both imports.
+        # TRL 0.26 - 1.7: trl.KTOTrainer subclasses trl.experimental.kto's, whose __init__ builds the reference.
         for klass in cls.__mro__:
             if not klass.__module__.startswith("trl.") or "__init__" not in vars(klass):
                 continue
