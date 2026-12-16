@@ -42,6 +42,8 @@ def _model(layout):
         **CONFIGS[layout],
     )
     config._attn_implementation = "eager"
+    # fp64 grouped_mm is CPU-unsupported on torch < 2.11.
+    config._experts_implementation = "eager"
     model = modeling.MistralLarge4TextModel(config).double()
     # 5.27+ makes the YaRN alpha a parameter; trainable, it gives the rotary cos / sin (shared by every layer) a
     # graph that reentrant checkpointing backpropagates through once per layer. Frozen here, as in LoRA.
