@@ -15,7 +15,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """MLX startup skips GPU-only temporary_patches, so it installs the folder-dataset metadata guard
-itself (CVE-2026-66007: a metadata file_name of ../x or an absolute path lets imagefolder read
+itself (a metadata file_name of ../x or an absolute path lets imagefolder read
 any local file); a fresh interpreter loads the runtime module, so GPU init cannot mask it."""
 
 import ast

@@ -219,6 +219,7 @@ class NextNHead(nn.Module):
             "config_key": self.family.count_keys[0],
             "num_layers": len(self.heads),
             "append_extra": owned,
+            "keep_fp32_names": _keep_in_fp32_names(self.family),
         }
 
     @property
@@ -485,32 +486,36 @@ def build_nextn_head(config, state_dict = None, dtype = None, device = None, str
             if name in reference and name not in state_dict and buffer.is_floating_point():
                 buffer.zero_()
     if dtype is not None:
-        keep = {}
-        if head.rotary_emb is not None:
-            keep = {n: b.detach().clone().float() for n, b in head.rotary_emb.named_buffers(recurse = False) if "inv_freq" in n}
-        frozen = {(i, attr): getattr(h, attr) for i, h in enumerate(head.heads)
-                  for attr in ("embed_weight", "lm_head_weight") if getattr(h, attr) is not None}
-        # transformers keeps e.g. MoE routing correction biases in fp32 (_keep_in_fp32_modules*); rounding them to bf16 reorders the top-k experts.
-        fp32_names = _keep_in_fp32_names(head.family)
-        keep_fp32 = {
-            name: tensor.detach().clone().float()
-            for name, tensor in list(head.named_parameters()) + list(head.named_buffers())
-            if tensor is not None and tensor.is_floating_point() and any(k in name for k in fp32_names)
-        }
-        head = head.to(dtype)
-        for name, value in keep_fp32.items():
-            module_name, _, attr = name.rpartition(".")
-            module = head.get_submodule(module_name)
-            current = getattr(module, attr)
-            if isinstance(current, nn.Parameter):
-                current.data = value.to(current.device)
-            else:
-                setattr(module, attr, value.to(current.device))
-        for name, buffer in keep.items():
-            setattr(head.rotary_emb, name, buffer)
-        # Frozen embedding / lm_head copies keep their checkpoint dtype (they can be large).
-        for (i, attr), tensor in frozen.items():
-            setattr(head.heads[i], attr, tensor.to(device = getattr(head.heads[i], attr).device))
+        head = cast_nextn_head(head, dtype)
+    return head
+
+
+def cast_nextn_head(head, dtype):
+    keep = {}
+    if head.rotary_emb is not None:
+        keep = {n: b.detach().clone().float() for n, b in head.rotary_emb.named_buffers(recurse = False) if "inv_freq" in n}
+    frozen = {(i, attr): getattr(h, attr) for i, h in enumerate(head.heads)
+              for attr in ("embed_weight", "lm_head_weight") if getattr(h, attr) is not None}
+    # transformers keeps MoE routing correction biases in fp32 (_keep_in_fp32_modules*); bf16 rounding reorders top-k experts.
+    fp32_names = _keep_in_fp32_names(head.family)
+    keep_fp32 = {
+        name: tensor.detach().clone().float()
+        for name, tensor in list(head.named_parameters()) + list(head.named_buffers())
+        if tensor is not None and tensor.is_floating_point() and any(k in name for k in fp32_names)
+    }
+    head = head.to(dtype)
+    for name, value in keep_fp32.items():
+        module_name, _, attr = name.rpartition(".")
+        module = head.get_submodule(module_name)
+        current = getattr(module, attr)
+        if isinstance(current, nn.Parameter):
+            current.data = value.to(current.device)
+        else:
+            setattr(module, attr, value.to(current.device))
+    for name, buffer in keep.items():
+        setattr(head.rotary_emb, name, buffer)
+    for (i, attr), tensor in frozen.items():
+        setattr(head.heads[i], attr, tensor.to(device = getattr(head.heads[i], attr).device))
     return head
 
 

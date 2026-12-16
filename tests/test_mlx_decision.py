@@ -172,22 +172,80 @@ def test_a_model_that_reads_images_gets_them_decoded_and_out_of_the_state(monkey
 def marker_checkpoint(tmp_path, monkeypatch):
     words = [f"w{i}" for i in range(80)] + 'choice score noul question : level 0 1 k yes no , the statement holds does not hold true false " { }'.split()
     vocab = {word: i for i, word in enumerate(["[UNK]", "[CLS]", "[SEP]", "[MASK]"] + words)}
-    tokenizer = tokenizers.Tokenizer(tokenizers.models.WordLevel(vocab, unk_token = "[UNK]"))
-    tokenizer.pre_tokenizer = tokenizers.pre_tokenizers.Whitespace()
-    tokenizer.add_special_tokens(["[CLS]", "[SEP]", "[MASK]"])
-    # Like the real tokenizers, encoding with special tokens would wrap every piece.
-    tokenizer.post_processor = tokenizers.processors.TemplateProcessing(single = "[CLS] $A [SEP]", special_tokens = [("[CLS]", 1), ("[SEP]", 2)])
+    # Written as tokenizer.json, which tokenizers 0.x and 1.x both read; their builder APIs differ.
+    special_ids = {"[CLS]": 1, "[SEP]": 2, "[MASK]": 3}
+    spec = {
+        "version": "1.0",
+        "truncation": None,
+        "padding": None,
+        "added_tokens": [
+            {"id": i, "content": token, "single_word": False, "lstrip": False, "rstrip": False, "normalized": False, "special": True}
+            for token, i in special_ids.items()
+        ],
+        "normalizer": None,
+        "pre_tokenizer": {"type": "Whitespace"},
+        # Like the real tokenizers, encoding with special tokens would wrap every piece.
+        "post_processor": {
+            "type": "TemplateProcessing",
+            "single": [{"SpecialToken": {"id": "[CLS]", "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}}, {"SpecialToken": {"id": "[SEP]", "type_id": 0}}],
+            "pair": [{"Sequence": {"id": "A", "type_id": 0}}, {"Sequence": {"id": "B", "type_id": 1}}],
+            "special_tokens": {token: {"id": token, "ids": [special_ids[token]], "tokens": [token]} for token in ("[CLS]", "[SEP]")},
+        },
+        "decoder": None,
+        "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "[UNK]"},
+    }
+    reference = tokenizers.Tokenizer.from_str(json.dumps(spec))
+    reference = reference.compile() if not hasattr(reference, "encode") else reference
+    # The saved file truncates and pads, so the model only encodes whole prompts if it clears both.
+    spec["truncation"] = {"direction": "Right", "max_length": 4, "strategy": "LongestFirst", "stride": 0}
+    spec["padding"] = {"strategy": {"Fixed": 512}, "direction": "Right", "pad_to_multiple_of": None, "pad_id": 0, "pad_type_id": 0, "pad_token": "[UNK]"}
     for name in ("tokenizer", "encoder"):
         (tmp_path / name).mkdir()
     (tmp_path / "encoder" / "config.json").write_text("{}")
-    tokenizer.save(str(tmp_path / "tokenizer" / "tokenizer.json"))
+    (tmp_path / "tokenizer" / "tokenizer.json").write_text(json.dumps(spec))
     special = {"cls_token": "[CLS]", "sep_token": {"content": "[SEP]"}, "mask_token": "[MASK]"}
     (tmp_path / "tokenizer" / "tokenizer_config.json").write_text(json.dumps(special))
     batches = []
     network = types.SimpleNamespace(logits = lambda batch: batches.append(batch) or np.arange(batch["marker_pos"].size, dtype = float)[None])
     loader = lambda folder, compute_dtype: batches.append(compute_dtype) or network
     monkeypatch.setattr(decision, "_load_network", loader)
-    return tmp_path, lambda text: tokenizer.encode(text, add_special_tokens = False).ids, batches
+    return tmp_path, lambda text: reference.encode(text, add_special_tokens = False).ids, batches
+
+
+class _CompileOnlyTokenizer:
+    """tokenizers 1.x shape: settings on the Tokenizer, encode / token_to_id only after compile()."""
+
+    def __init__(self, backend):
+        self._backend = backend
+        self.truncation = backend.truncation
+        self.padding = backend.padding
+
+    _real = tokenizers.Tokenizer
+
+    @classmethod
+    def from_file(cls, path):
+        return cls(cls._real.from_file(path))
+
+    def compile(self):
+        if self.truncation is None:
+            self._backend.no_truncation()
+        if self.padding is None:
+            self._backend.no_padding()
+        return self._backend
+
+
+@pytest.mark.skipif(not hasattr(tokenizers.Tokenizer, "no_truncation"), reason = "tokenizers 1.x installed: every marker test already runs on it")
+def test_marker_model_loads_a_compile_only_tokenizer(marker_checkpoint, monkeypatch):
+    folder, ids, batches = marker_checkpoint
+    (folder / "rl_agent_config.json").write_text(json.dumps({"head_max_len": 40}))
+    question = {"q": {"type": "noul", "instructions": "w4", "criteria": {"true": "w5 w6"}}}
+    load_decision_model(folder).answer("w1", question)
+    expected = batches[-1]["input_ids"].tolist()
+    monkeypatch.setattr(tokenizers, "Tokenizer", _CompileOnlyTokenizer)
+    model = load_decision_model(folder)
+    assert (model.cls_id, model.sep_id, model.mask_id) == (1, 2, 3)
+    model.answer("w1", question)
+    assert batches[-1]["input_ids"].tolist() == expected
 
 
 def test_marker_prompt_layout_calibration_and_head_budget(marker_checkpoint):

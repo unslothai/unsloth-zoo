@@ -4490,6 +4490,36 @@ def test_glm4v_pipeline_positions_equal_its_upstream_rope_index(arch):
         np.asarray(built["position_ids"])[:, real], np.asarray(upstream)[:, real])
 
 
+def test_glm_ocr_pipeline_positions_cover_every_image_in_a_row():
+    """Every image in a row gets its own grid, not just the first."""
+    from unsloth_zoo.mlx.utils import _vlm_positions_for_compile
+
+    start, end, image = 59256, 59257, 59280
+    config = {"model_type": "glm_ocr", "image_start_token_id": start, "image_token_id": image,
+              "video_token_id": 59281, "vision_config": {"spatial_merge_size": 2}}
+    grids = ((1, 4, 4), (1, 4, 6), (1, 2, 4))
+    rows = [[1, 2, start] + [image] * 4 + [end, 3, start] + [image] * 6 + [end, 4, 5],
+            [6, start] + [image] * 2 + [end, 7, 8, 9]]
+    width = max(map(len, rows))
+    ids = np.array([row + [0] * (width - len(row)) for row in rows], np.int32)
+    mask = np.array([[1] * len(row) + [0] * (width - len(row)) for row in rows], np.int32)
+
+    built = np.asarray(_vlm_positions_for_compile(
+        {"input_ids": ids, "attention_mask": mask, "image_grid_thw": grids}, config)["position_ids"])
+
+    # transformers' GlmOcrModel.get_rope_index on this batch.
+    expected = [
+        [[0, 1, 2, 3, 3, 3, 3, 5, 6, 7, 8, 8, 8, 8, 8, 8, 11, 12, 13],
+         [0, 1, 2, 3, 3, 4, 4, 5, 6, 7, 8, 8, 8, 9, 9, 9, 11, 12, 13],
+         [0, 1, 2, 3, 4, 3, 4, 5, 6, 7, 8, 9, 10, 8, 9, 10, 11, 12, 13]],
+        [[0, 1, 2, 2, 4, 5, 6, 7],
+         [0, 1, 2, 2, 4, 5, 6, 7],
+         [0, 1, 2, 3, 4, 5, 6, 7]],
+    ]
+    for row, positions in enumerate(expected):
+        np.testing.assert_array_equal(built[:, row, :len(rows[row])], positions)
+
+
 # --- audio alignment from stated spans, for families whose run carries no id ---
 
 
@@ -6133,6 +6163,32 @@ def test_qwen3_omni_normalizes_media_turns_after_the_first():
     # The assistant turn is left alone and the caller's list is not mutated.
     assert [part.get("type") for part in template[1]["content"]] == ["text"]
     assert [part.get("type") for part in messages[2]["content"]] == ["text", "audio"]
+
+
+def test_dots_ocr_system_and_assistant_parts_render_as_mlx_vlm_formats_them():
+    from mlx_vlm import prompt_utils
+    from unsloth_zoo.mlx.loader import _prepare_vlm_template_messages
+
+    if not hasattr(prompt_utils, "_dots_ocr_role_text"):
+        pytest.skip("mlx-vlm < 0.8.5 passes these parts through")
+    messages = [
+        {"role": "system", "content": [{"type": "text", "text": "Be brief. "}]},
+        {"role": "user", "content": [{"type": "image", "image": "i.png"}, {"type": "text", "text": "read"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": " done"}]},
+        {"role": "user", "content": "again"},
+    ]
+    _, template, structured = _prepare_vlm_template_messages(
+        prompt_utils, "dots_ocr", messages, num_images = 1, num_audios = 0, kwargs = {},
+    )
+    assert structured
+    assert (template[0]["content"], template[2]["content"]) == ("Be brief. ", " done")
+    assert template[1]["content"] == messages[1]["content"]
+    counted = [messages[0], {"role": "user", "content": "read"}, {"role": "assistant", "content": [{"type": "text", "text": "  done\n"}]}]
+    _, template, anchored = _prepare_vlm_template_messages(
+        prompt_utils, "dots_ocr", counted, num_images = 1, num_audios = 0, kwargs = {},
+    )
+    assert anchored
+    assert (template[0]["content"], template[2]["content"]) == ("Be brief. ", "  done\n")
 
 
 def test_qwen3_omni_deficit_still_lands_only_on_the_anchor():

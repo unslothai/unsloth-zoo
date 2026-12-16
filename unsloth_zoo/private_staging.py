@@ -133,11 +133,13 @@ def copytree_keep_mode(src, dst):
                     existing[os.path.abspath(path)] = stat.S_IMODE(os.lstat(path).st_mode)
                 except OSError:
                     pass
-    result = shutil.copytree(src, dst, dirs_exist_ok = True, copy_function = copy_keep_mode)
-    for path, mode in existing.items():
-        try:
-            if not os.path.islink(path):
-                os.chmod(path, mode)
-        except OSError:
-            pass
-    return result
+    try:
+        return shutil.copytree(src, dst, dirs_exist_ok = True, copy_function = copy_keep_mode)
+    finally:
+        # Also on failure: copytree has already copystat-widened the folders.
+        for path, mode in existing.items():
+            try:
+                if not os.path.islink(path):
+                    os.chmod(path, mode)
+            except OSError:
+                pass

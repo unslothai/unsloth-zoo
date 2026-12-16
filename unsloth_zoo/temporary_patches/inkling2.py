@@ -222,12 +222,18 @@ def _has_hooks(module):
     return any(len(getattr(torch.nn.modules.module, name, None) or ()) for name in names)
 
 
+def _norm_eps(norm):
+    # transformers 5.24 stores `eps`; 5.25+ renamed it to `variance_epsilon`.
+    eps = getattr(norm, "variance_epsilon", None)
+    return getattr(norm, "eps", None) if eps is None else eps
+
+
 def _residual_op_eps(module, args):
     # Only two tensors, unweighted RMSNorm, eager/sdpa; transformers 5.23 has no module config.
     if _RESIDUAL_OP is None or args is None:
         return None
     query, norm = getattr(module, "query", None), getattr(module, "norm", None)
-    eps = getattr(norm, "eps", None)
+    eps = _norm_eps(norm)
     if not isinstance(query, torch.Tensor) or not type(norm).__name__.endswith("UnweightedRMSNorm"):
         return None
     if not isinstance(eps, float) or len(list(norm.parameters())) != 0 or _has_hooks(norm):

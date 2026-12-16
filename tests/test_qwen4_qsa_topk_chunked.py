@@ -345,3 +345,71 @@ def test_reentrant_recompute_may_fall_back_to_sparse(patched, monkeypatch, reent
     # Non-reentrant must replay dense; reentrant rebuilds the graph and takes the sparse path.
     assert zoo.QWEN4_QSA_TOPK_STATS.get("sparse_calls", 0) - before == (1 if reentrant else 0)
     torch.testing.assert_close(got, want, rtol = 1e-4, atol = 1e-6)
+
+
+class _LargestOutput(torch.utils._python_dispatch.TorchDispatchMode):
+    """Records the largest float tensor any aten op allocates (a device-free peak proxy)."""
+
+    def __init__(self):
+        super().__init__()
+        self.numel = 0
+
+    def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+        out = func(*args, **(kwargs or {}))
+        for t in torch.utils._pytree.tree_leaves(out):
+            if isinstance(t, torch.Tensor) and t.is_floating_point():
+                self.numel = max(self.numel, t.numel())
+        return out
+
+
+@pytest.mark.parametrize("batch", [1, 2, 3])
+def test_chunked_indexer_batches_select_like_stock(patched, monkeypatch, batch):
+    config = _config()
+    indexer, hidden, pe, mask = _indexer_inputs(config, seq = 203, batch = batch)
+    stock = zoo._topk_reference(indexer, "indexer")
+    with torch.no_grad():
+        want = stock(indexer, hidden, pe, mask)
+        monkeypatch.setattr(zoo, "_TOPK_SCORE_BYTES", 1)
+        got = indexer(hidden, pe, mask)
+    torch.testing.assert_close(got.sort(-1).values, want.sort(-1).values, rtol = 0, atol = 0)
+
+
+@pytest.mark.parametrize("batch", [1, 2, 3])
+def test_row_block_scores_do_not_copy_keys_per_row(batch):
+    # matmul(q [B, r, H, D], k [B, 1, D, G]) copies the keys per query row (on CPU even for B = 1): B*r*D*G, D/H times the scores.
+    seq, heads, head_dim, group_size, rows = 512, 2, 64, 4, 64
+    groups = seq // group_size
+    torch.manual_seed(0)
+    q = torch.randn(batch, seq, heads, head_dim, dtype = torch.bfloat16)
+    k = torch.randn(batch, groups, head_dim, dtype = torch.bfloat16)
+    counts = torch.arange(1, seq + 2).expand(batch, -1).contiguous()
+    with _LargestOutput() as mode:
+        zoo._qsa_topk_select_rows(q, k, counts, 64, group_size, head_dim, rows, modeling.select_topk_indices)
+    assert mode.numel <= batch * rows * heads * groups, (mode.numel, batch * rows * heads * groups)
+
+
+def test_einsum_indexer_source_still_installs(patched, monkeypatch, tmp_path):
+    # Later transformers write the indexer product as an einsum; the chunked indexer must still install there.
+    import importlib.util
+    import inspect
+    import sys
+
+    matmul = "scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))"
+    einsum = 'scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())'
+    source = inspect.getsource(modeling)
+    if matmul not in source:
+        assert einsum in source
+        return
+    # Same family directory: the install accepts only forwards defined under transformers/models/qwen4*/.
+    folder = tmp_path / "transformers" / "models" / "qwen4_exp"
+    folder.mkdir(parents = True)
+    path = folder / "modeling_qwen4_exp_einsum.py"
+    path.write_text(source.replace(matmul, einsum))
+    spec = importlib.util.spec_from_file_location("transformers.models.qwen4_exp._unsloth_einsum_copy", path)
+    copy = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, copy)
+    spec.loader.exec_module(copy)
+    monkeypatch.setattr(zoo, "_TOPK_REFERENCE", dict(zoo._TOPK_REFERENCE))
+    zoo._patch_qwen4_topk_qsa(copy, "Qwen4Exp")
+    assert copy.Qwen4ExpTextQSAIndexer.forward is zoo.qwen4_topk_indexer_forward
+    assert copy.Qwen4ExpTextAttention.forward is zoo.qwen4_topk_attention_forward
