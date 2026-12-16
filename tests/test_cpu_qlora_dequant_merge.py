@@ -24,7 +24,7 @@ import torch
 bnb = pytest.importorskip("bitsandbytes")
 
 
-def _base(folder, arch):
+def _base(folder, arch, tied = False):
     import tokenizers
     import transformers
     from transformers import PreTrainedTokenizerFast
@@ -33,7 +33,7 @@ def _base(folder, arch):
     config = getattr(transformers, arch + "Config")(
         vocab_size = 256, hidden_size = 128, intermediate_size = 256, num_hidden_layers = 1,
         num_attention_heads = 4, num_key_value_heads = 2, max_position_embeddings = 128,
-        tie_word_embeddings = False, bos_token_id = 2, eos_token_id = 2, pad_token_id = 1,
+        tie_word_embeddings = tied, bos_token_id = 2, eos_token_id = 2, pad_token_id = 1,
     )
     getattr(transformers, arch + "ForCausalLM")(config).save_pretrained(folder)
     vocab = {"<unk>": 0, "<pad>": 1, "<eos>": 2, **{f"t{i}": i for i in range(3, 256)}}
@@ -43,7 +43,7 @@ def _base(folder, arch):
                             eos_token = "<eos>").save_pretrained(folder)
 
 
-def _qlora(folder, quant_type, storage = torch.uint8):
+def _qlora(folder, quant_type, storage = torch.uint8, add_tokens = False):
     from transformers import BitsAndBytesConfig
     from unsloth_zoo.cpu.loader import FastCPUModel
 
@@ -57,6 +57,9 @@ def _qlora(folder, quant_type, storage = torch.uint8):
     )
     if getattr(model, "_unsloth_cpu_4bit_skipped", None) is not None:
         pytest.skip(reason = f"the CPU loader fell back from 4-bit: {model._unsloth_cpu_4bit_skipped}")
+    if add_tokens:
+        from unsloth_zoo.tokenizer_utils import add_new_tokens
+        add_new_tokens(model, tokenizer, new_tokens = ["<new_a>", "<new_b>"])
     model = FastCPUModel.get_peft_model(model, r = 8, lora_alpha = 16, target_modules = ["q_proj", "v_proj"],
                                         lora_dropout = 0, random_state = 3)
     with torch.no_grad():
@@ -171,3 +174,32 @@ def test_dequant_opt_in_exports_dense_merged_weights(tmp_path, monkeypatch, arch
     for key, value in live.items():
         assert after[key].dtype == value.dtype and after[key].shape == value.shape
         assert torch.equal(after[key].reshape(-1).view(torch.uint8), value.reshape(-1).view(torch.uint8)), key
+
+
+@pytest.mark.parametrize("tied", [False, True])
+def test_dequant_export_keeps_active_vocabulary_tables(tmp_path, monkeypatch, tied):
+    from transformers import AutoModelForCausalLM
+
+    _base(tmp_path / "base", "Llama", tied = tied)
+    model, tokenizer = _qlora(tmp_path / "base", "nf4", add_tokens = True)
+    inputs, outputs = model.get_input_embeddings(), model.get_output_embeddings()
+    assert (inputs.weight is outputs.weight) == tied
+    with torch.no_grad():
+        inputs.weight[256].add_(1)
+        outputs.weight[257].sub_(2)
+    expected = [module.weight.detach().clone() for module in (inputs, outputs)]
+    assert all(not torch.equal(module.original_module.weight, w)
+               for module, w in zip((inputs, outputs), expected))
+
+    monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
+    out = tmp_path / "merged"
+    model.save_pretrained_merged(str(out), tokenizer, save_method = "merged_16bit",
+                                 max_shard_size = "64KB", dtype = torch.float32)
+    dense, info = AutoModelForCausalLM.from_pretrained(str(out), output_loading_info = True, local_files_only = True)
+    assert not any(info.get(k) for k in ("missing_keys", "unexpected_keys", "mismatched_keys")), info
+    assert (dense.get_input_embeddings().weight is dense.get_output_embeddings().weight) == tied
+    for module, w in zip((dense.get_input_embeddings(), dense.get_output_embeddings()), expected):
+        assert torch.equal(module.weight, w)
+    index = json.loads((out / "model.safetensors.index.json").read_text())
+    assert index["metadata"]["total_parameters"] == sum(p.numel() for p in dense.parameters())
+    assert not any("modules_to_save" in k or "original_module" in k for k in index["weight_map"])
