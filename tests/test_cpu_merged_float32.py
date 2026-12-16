@@ -132,3 +132,32 @@ def test_full_finetune_bf16_widens_to_float32(tmp_path):
     assert all(v.dtype == torch.float32 for v in floats.values())
     assert all(torch.equal(v, reference[k]) for k, v in floats.items())
     assert next(model.parameters()).dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize("path", ["stream", "copy", "push"])
+def test_mixed_dtype_full_model_widens_every_tensor(tmp_path, monkeypatch, path):
+    # Bf16StoredLinear projections stay bf16 while model.dtype (first parameter) reads float32.
+    from unsloth_zoo.cpu import loader
+    from unsloth_zoo.cpu.ops import store_frozen_linears_in_bf16
+    monkeypatch.setenv("UNSLOTH_CPU_STREAM_MERGE", "1" if path == "stream" else "0")
+    model = _model(torch.bfloat16, lora = False)
+    stored = store_frozen_linears_in_bf16(model)
+    live = {n: p.dtype for n, p in model.named_parameters()}
+    assert stored > 0 and model.dtype == torch.float32 and torch.bfloat16 in live.values(), (stored, model.dtype)
+    reference = _reference(model)
+    if path == "push":
+        merged, _ = loader._merged_copy(model, "merged_float32")
+        floats = {k: v for k, v in merged.state_dict().items() if v.is_floating_point()}
+        assert merged is not model, "the float32 export must be a copy, not the live mixed-dtype model"
+    else:
+        loader.save_pretrained_merged(model, str(tmp_path / path), save_method = "merged_16bit",
+                                      dtype = torch.float32, safe_serialization = True)
+        tensors, config = _read(tmp_path / path)
+        floats = {k: v for k, v in tensors.items() if v.is_floating_point()}
+        assert config.get("dtype", config.get("torch_dtype")) == "float32"
+    narrow = sorted(k for k, v in floats.items() if v.dtype != torch.float32)
+    assert floats, path
+    assert not narrow, f"{path}: {len(narrow)} of {len(floats)} tensors not float32, e.g. {narrow[:3]}"
+    worst = max((v.float() - reference[k]).abs().max().item() for k, v in floats.items())
+    assert worst == 0, f"{path}: max abs diff {worst}"
+    assert {n: p.dtype for n, p in model.named_parameters()} == live, "the live model's dtypes changed"

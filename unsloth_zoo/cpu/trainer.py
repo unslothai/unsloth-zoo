@@ -2100,6 +2100,29 @@ def _tokenize_text_row(example, tokenizer, field, eos, ends, auto_eos):
     return {"input_ids": tokenizer(text, add_special_tokens = add_special_tokens)["input_ids"]}
 
 
+def _drop_prompt_without_completion(dataset, processing_class, args, formatting_func):
+    """Drop an unpaired `prompt` beside messages/text: TRL would read it as half a pair (KeyError 'completion')."""
+    from transformers import PreTrainedTokenizerBase
+    field = getattr(args, "dataset_text_field", None) or "text"
+    if (
+        formatting_func is not None
+        or not isinstance(processing_class, PreTrainedTokenizerBase)
+        or (getattr(args, "dataset_kwargs", None) or {}).get("skip_prepare_dataset")
+        or field == "prompt"
+    ):
+        return dataset
+    first = next(iter(dataset), {})
+    if "prompt" not in first or "completion" in first or "input_ids" in first:
+        return dataset
+    messages = first.get("messages")
+    if not (
+        isinstance(messages, list) and messages and isinstance(messages[0], dict) and "role" in messages[0]
+        or "messages" not in first and isinstance(first.get(field), str)
+    ):
+        return dataset
+    return dataset.remove_columns("prompt")
+
+
 def _tokenize_text_rows(dataset, processing_class, args, formatting_func):
     """Text rows tokenized as the GPU route's sft_prepare_dataset: no second BOS on text starting with one, no EOS
     after a trailing special token (ChatML ends `<|im_end|>\n`). TRL still builds labels, truncates and packs."""
@@ -2206,6 +2229,49 @@ def _prompt_tokenizer(dataset, tokenizer, formatting_func):
     return tokenizer
 
 
+def _clip_packed_lengths(example, limit, keep_end):
+    lengths = example["seq_lengths"]
+    lengths = lengths.tolist() if hasattr(lengths, "tolist") else lengths
+    if not lengths or len(example["input_ids"]) <= limit or sum(lengths) != len(example["input_ids"]):
+        return {"seq_lengths": lengths}
+    kept, left = [], limit
+    for n in (reversed(lengths) if keep_end else lengths):
+        if left <= 0:
+            break
+        kept.append(min(n, left))
+        left -= kept[-1]
+    return {"seq_lengths": kept[::-1] if keep_end else kept}
+
+
+@functools.lru_cache(maxsize = 1)
+def _trl_collator_truncates():
+    # TRL 1.0 - 1.7 keep rows whole and truncate them in the collator.
+    try:
+        from trl.trainer.sft_trainer import DataCollatorForLanguageModeling
+    except Exception:
+        return False
+    return "max_length" in getattr(DataCollatorForLanguageModeling, "__dataclass_fields__", {})
+
+
+def _clip_packed_rows(dataset, args, packing):
+    """TRL cuts input_ids / labels of a pre-packed row (trl pack_dataset) to max_length but keeps its document
+    lengths, so the collator builds position_ids for the uncut row (IndexError, or shifted labels when padded). The
+    GPU route leaves such rows uncut; here the lengths are cut with the tokens, keeping max_length."""
+    columns = getattr(dataset, "column_names", None) or ()
+    limit = getattr(args, "max_length", None)
+    if (
+        packing
+        or not limit
+        or "seq_lengths" not in columns
+        or "input_ids" not in columns
+        or str((getattr(dataset, "format", None) or {}).get("type", "")).lower() == "custom"
+        or _trl_collator_truncates()
+    ):
+        return dataset
+    keep_end = getattr(args, "truncation_mode", "keep_start") == "keep_end"
+    return dataset.map(_clip_packed_lengths, fn_kwargs = {"limit": limit, "keep_end": keep_end})
+
+
 def _make_cpu_sft_trainer(base):
     if getattr(base, "_unsloth_cpu", False):
         return base
@@ -2288,8 +2354,10 @@ def _make_cpu_sft_trainer(base):
         def _prepare_dataset(self, dataset, processing_class, args, packing, formatting_func, dataset_name):
             from unsloth_zoo.dataset_utils import rank_zero_first
             with rank_zero_first(dataset):
+                dataset = _drop_prompt_without_completion(dataset, processing_class, args, formatting_func)
                 dataset = _tokenize_text_rows(dataset, processing_class, args, formatting_func)
                 dataset, args = _completion_eos_beside_text(dataset, processing_class, args, formatting_func)
+                dataset = _clip_packed_rows(dataset, args, packing)
             processing_class = _prompt_tokenizer(dataset, processing_class, formatting_func)
             return super()._prepare_dataset(dataset, processing_class, args, packing, formatting_func, dataset_name)
 

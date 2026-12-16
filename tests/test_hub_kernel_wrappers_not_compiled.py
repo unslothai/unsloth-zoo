@@ -50,12 +50,15 @@ modeling = importlib.import_module(f"transformers.models.{MT}.modeling_{MT}")
 hub = [n for n in ("causal_conv1d_update", "causal_conv1d_fn", "mamba2_split_conv1d_scan_combined",
                    "mamba2_selective_state_update", "mamba2_chunk_scan",
                    "torch_chunk_gated_delta_rule", "torch_recurrent_gated_delta_rule") if hasattr(modeling, n)]
+# transformers 5.25+ with `kernels` installed: the wrapper is a Func module the compiler leaves as shipped.
+func_modules = [n for n in hub if isinstance(getattr(modeling, n), torch.nn.Module)]
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
     unsloth_compile_transformers(model_type = MT, fast_lora_forwards = False, fullgraph = True,
                                  import_from_cache = False, disable = False, supports_sdpa = [None])
 generated = open(os.path.join("unsloth_compiled_cache", f"unsloth_compiled_module_{MT}.py"), encoding = "utf-8").read()
-print("@@@" + json.dumps({"generated": generated, "hub": hub, "log": buf.getvalue()[-6000:]}))
+print("@@@" + json.dumps({"generated": generated, "hub": hub, "func_modules": func_modules,
+                          "log": buf.getvalue()[-6000:]}))
 '''
 
 
@@ -108,6 +111,8 @@ def test_nemotron_h_hub_kernel_functions_are_not_compiled(tmp_path):
     checked = 0
     for name in hub:
         if f"\ndef {name}(" not in generated:
+            # A kernels Func module is not re-emitted at all, so it cannot be compiled either.
+            checked += name in payload.get("func_modules", ())
             continue
         decs = _decorators_of(generated, name)
         assert any("use_kernel_func_from_hub_with_fallback" in d for d in decs), (name, decs)

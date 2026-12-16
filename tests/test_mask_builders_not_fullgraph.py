@@ -206,6 +206,9 @@ def test_ordinary_lifted_functions_still_compile(name):
     if function is None:
         pytest.skip(f"transformers has no gemma3.{name}")
 
+    if isinstance(function, torch.nn.Module):
+        # transformers 5.25+ with `kernels`: a hub `Func` module around the plain function.
+        function = inspect.getclosurevars(type(function).forward).nonlocals.get("func", function)
     assert calls_mask_creation_function(inspect.getsource(function)) == []
 
 

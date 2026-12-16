@@ -250,6 +250,7 @@ DISABLE_COMPILE_FUNCTIONS = [
     "get_vision_pixel_shuffle_index",   # muse_glimmer
     "get_vision_frame_index",           # kimi_k25
     "get_vision_temporal_merge_index",  # kimi_k25
+    "get_vision_frame_lengths",         # llava_onevision1_5
 ]
 
 
@@ -300,6 +301,14 @@ MODEL_FUNCTION_SOURCE_REWRITES = {
             "nope, rope = x[..., :-rope_dim], x[..., -rope_dim:]",
             "nope, rope = x.split([x.shape[-1] - rope_dim, rope_dim], dim = -1)",
         ),
+    },
+}
+
+
+# {model_type: {function: source}}: upstream already ships the safe form (5.27 deepseek_v4); compiles unchanged.
+MODEL_FUNCTION_SAFE_SOURCES = {
+    "deepseek_v4": {
+        "apply_rotary_pos_emb": "x_pass, x_rot = x.split([x.shape[-1] - rotary_dim, rotary_dim], dim=-1)",
     },
 }
 
@@ -440,6 +449,15 @@ def model_function_source_rewrites(modeling_file, model_type):
             continue
         if source.count(old) == 1:
             applicable[name] = (old, new)
+    for name, safe in MODEL_FUNCTION_SAFE_SOURCES.get(model_type, {}).items():
+        if name in applicable:
+            continue
+        try:
+            source = inspect.getsource(getattr(modeling_file, name))
+        except Exception:
+            continue
+        if source.count(safe) == 1:
+            applicable[name] = (safe, safe)
     return applicable
 
 
@@ -1284,6 +1302,14 @@ def get_mask_functions():
 
 
 pass
+
+
+def _dispatches_attention_at_runtime(forward_source):
+    """True when attention goes only through ``ALL_ATTENTION_FUNCTIONS``, with no direct SDPA call."""
+    return (
+        "ALL_ATTENTION_FUNCTIONS" in forward_source
+        and "scaled_dot_product_attention" not in forward_source
+    )
 
 
 def _all_attention_functions_has_sdpa():
@@ -6159,6 +6185,29 @@ def _hub_wrapper_nonlocals(obj):
     return {}
 
 
+# Keep scan/conv1d entry points as transformers ships them: unwrapping them changed Falcon Mamba and Nemotron-H logits.
+_KERNELS_FUNC_KEEP = re.compile(r"scan|conv1d")
+
+
+def _kernels_func_original(obj, modeling_file, name):
+    """Unwrap a `kernels` Func module to its plain function (the compiler cannot read the Func's source), else obj."""
+    if not isinstance(obj, torch.nn.Module) or _KERNELS_FUNC_KEEP.search(name):
+        return obj
+    forward = vars(type(obj)).get("forward")
+    try:
+        func = inspect.getclosurevars(forward).nonlocals.get("func") if forward else None
+    except (TypeError, ValueError):
+        return obj
+    if (
+        inspect.isfunction(func)
+        and not hasattr(func, "__wrapped__")
+        and func.__name__ == name
+        and func.__module__ == getattr(modeling_file, "__name__", None)
+    ):
+        return func
+    return obj
+
+
 def _kernelized_now(func):
     """Same test kernels' Func.forward makes: is this Func routed to a hub kernel for the active model?"""
     try:
@@ -7161,9 +7210,11 @@ def unsloth_compile_transformers(
     # Also check if it's an attention module
     gradient_checkpointed_modules = []
     scaled_dot_product_attention_modules = []
+    sdpa_capable_attention_modules = []
     full_attention_modules = []
     router_logit_cast_modules = []
     rnn_modules = []
+    file_refuses_sdpa = "_supports_sdpa = False" in full_source
 
     for module in torch_modules:
         source = eval(f"modeling_file.{module}")
@@ -7179,8 +7230,15 @@ def unsloth_compile_transformers(
         elif (
             "scaled_dot_product_attention" in source
             or "ALL_ATTENTION_FUNCTIONS" in source
-        ) and ("_supports_sdpa = False" not in full_source):
+        ) and not file_refuses_sdpa:
             # Must add _supports_sdpa check since now all modules use ALL_ATTENTION_FUNCTIONS
+            scaled_dot_product_attention_modules.append(module)
+            sdpa_capable_attention_modules.append(module)
+        elif _dispatches_attention_at_runtime(source) and not any(
+            module.endswith(x) for x in DISABLE_COMPILE_MODULES
+        ):
+            # ALL_ATTENTION_FUNCTIONS follows each module's (sub-)config, so a file-level
+            # `_supports_sdpa = False` must not drop them. They do not vote on supports_sdpa.
             scaled_dot_product_attention_modules.append(module)
         elif (
             "nn.functional.softmax" in source
@@ -7237,7 +7295,7 @@ def unsloth_compile_transformers(
         ):
             if supports_sdpa[0] != False:
                 supports_sdpa[0] = True
-        elif len(scaled_dot_product_attention_modules) != 0:
+        elif len(sdpa_capable_attention_modules) != 0:
             if supports_sdpa[0] != False:
                 supports_sdpa[0] = True
         elif _all_attention_functions_has_sdpa():
@@ -8023,7 +8081,7 @@ def unsloth_compile_transformers(
         mask_functions = get_mask_functions()
         # Fix up function signatures
         for module in called_functions:
-            function = eval(f"{model_location}.{module}")
+            function = _kernels_func_original(eval(f"{model_location}.{module}"), modeling_file, module)
 
             # This does not always succeed, so need to check:
             if type(function) is ScriptFunction:
@@ -8116,7 +8174,7 @@ def unsloth_compile_transformers(
         for module in called_functions:
             if module in all_standalone_classes:
                 continue
-            function = eval(f"{model_location}.{module}")
+            function = _kernels_func_original(eval(f"{model_location}.{module}"), modeling_file, module)
 
             # This does not always succeed, so need to check:
             if type(function) is ScriptFunction:
@@ -8136,7 +8194,7 @@ def unsloth_compile_transformers(
                 source = source.replace(*function_source_rewrites[module])
 
             # Bool masks are only right for SDPA consumers; eager-only models (LED's Longformer) add them.
-            if sdpa_bool_masks and len(scaled_dot_product_attention_modules) != 0:
+            if sdpa_bool_masks and len(sdpa_capable_attention_modules) != 0:
                 source = convert_attention_masks_to_bool(module, source)
 
             # Fix dict-based attention masks for gpt_oss (transformers 5.x).
