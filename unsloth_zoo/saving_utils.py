@@ -5137,6 +5137,45 @@ def _remove_previous_export_weights(save_directory, filenames):
 pass
 
 
+_REMOTE_ADAPTER_FILES = ("adapter_config.json", "adapter_model.safetensors", "adapter_model.bin")
+
+
+def _remove_previous_remote_weights(hf_api, repo_id, filenames):
+    """Hub side of _remove_previous_export_weights: uploads only add files. An earlier adapter goes too, since
+    transformers would load its base model plus the adapter instead of the merged weights."""
+    keep = set(filenames)
+    if len(keep) > 1 or is_hf_sharded_safetensors(list(keep)) or any(_has_directory_component(f) for f in keep):
+        keep.add("model.safetensors.index.json")
+    try:
+        remote = hf_api.list_repo_files(repo_id = repo_id, repo_type = "model")
+    except Exception as error:
+        print(f"Unsloth: Warning: could not list {repo_id} to remove an earlier upload's weights: {error}")
+        return []
+    stale = sorted(
+        name for name in remote
+        if name not in keep
+        and (name in _EXPORT_WEIGHT_FILES or name in _REMOTE_ADAPTER_FILES or _EXPORT_WEIGHT_SHARD.fullmatch(name))
+    )
+    if not stale:
+        return []
+    from huggingface_hub import CommitOperationDelete
+    try:
+        hf_api.create_commit(
+            repo_id = repo_id, repo_type = "model",
+            operations = [CommitOperationDelete(path_in_repo = name) for name in stale],
+            commit_message = "Remove weights of an earlier upload (Trained with Unsloth)",
+        )
+    except Exception as error:
+        print(
+            f"Unsloth: Warning: {repo_id} still holds {', '.join(stale)} from an earlier upload, which "
+            f"transformers may load instead of the new weights; delete them on the Hub. ({error})"
+        )
+        return []
+    print(f"Unsloth: Removed {len(stale)} file(s) an earlier upload left in {repo_id}: {', '.join(stale)}")
+    return stale
+pass
+
+
 def _resolve_hub_commit(repo_id, token):
     # Resolve one commit for every file an export fetches so a mid-export push cannot mix shards from two commits; offline or unreachable gives None (unpinned).
     try:
@@ -6355,6 +6394,11 @@ def merge_and_overwrite_lora(
         # Upload the saved 4-bit model files
         if push_to_hub:
             upload_items() # Upload the entire directory content
+            if hf_api is not None:
+                _remove_previous_remote_weights(hf_api, repo_id, [
+                    f for f in os.listdir(save_directory)
+                    if f in _EXPORT_WEIGHT_FILES or _EXPORT_WEIGHT_SHARD.fullmatch(f)
+                ])
 
         # Clean up temp file if created
         if cleanup_temp_file and temp_file is not None:
@@ -7075,6 +7119,8 @@ def merge_and_overwrite_lora(
         is_local_path and os.path.isdir(model_name) and os.path.samefile(model_name, save_directory)
     ):
         _remove_previous_export_weights(save_directory, final_safetensors_list)
+    elif push_to_hub and hf_api is not None:
+        _remove_previous_remote_weights(hf_api, repo_id, final_safetensors_list)
 
     # --- Cleanup
     if temp_file is not None:

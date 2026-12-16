@@ -479,12 +479,13 @@ def test_hf_hub_hfapi_and_modelcard_top_level():
 
 
 def test_hf_hub_hfapi_method_surface():
-    """saving_utils.py and mlx_utils.py call HfApi methods create_repo, upload_file, upload_folder, create_commit and file_exists."""
+    """saving_utils.py and mlx_utils.py call HfApi methods create_repo, upload_file, upload_folder, create_commit, list_repo_files and file_exists."""
     _require_module("huggingface_hub")
     HfApi = _resolve("huggingface_hub.HfApi")
     expected = [
         "create_repo", "upload_file", "upload_folder",
         "create_commit", "file_exists", "snapshot_download",
+        "list_repo_files",
     ]
     missing = [m for m in expected if not hasattr(HfApi, m)]
     if missing:

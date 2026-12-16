@@ -93,6 +93,9 @@ def hub_events(monkeypatch, tmp_path):
     monkeypatch.setattr(HfApi, "upload_file", upload_file)
     monkeypatch.setattr(HfApi, "create_repo", lambda self, *a, **k: f"https://huggingface.co/{TARGET}")
     monkeypatch.setattr(HfApi, "repo_info", lambda self, *a, **k: _Info())
+    # An empty remote: the stale-weight cleanup lists the repo and has nothing to delete.
+    monkeypatch.setattr(HfApi, "list_repo_files", lambda self, *a, **k: [])
+    monkeypatch.setattr(HfApi, "create_commit", lambda self, *a, **k: pytest.fail("nothing to delete"))
     monkeypatch.setattr(ModelCard, "push_to_hub", lambda self, *a, **k: None)
     monkeypatch.chdir(tmp_path)
     return events_snapshots
