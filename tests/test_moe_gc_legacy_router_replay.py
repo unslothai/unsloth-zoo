@@ -43,6 +43,8 @@ from unsloth_zoo.temporary_patches.moe_legacy_router_replay import (
 
 T, H, E, K = 24, 16, 8, 2
 CONFIGS = {
+    "Qwen3MoeSparseMoeBlock": ("Qwen3MoeConfig", dict(num_experts = E, moe_intermediate_size = 8)),
+    "GptOssMLP": ("GptOssConfig", dict(num_local_experts = E)),
     "MixtralSparseMoeBlock": ("MixtralConfig", dict(num_local_experts = E)),
     "Qwen2MoeSparseMoeBlock": ("Qwen2MoeConfig", dict(num_experts = E, moe_intermediate_size = 8,
                                                       shared_expert_intermediate_size = 8)),
@@ -87,6 +89,9 @@ def _build(block_name, swing):
                 return output
             if kind == "logits":
                 return output + bump.to(output.dtype)
+            if kind == "scores_indices":
+                scores, index = output
+                return scores.roll(1, dims = -1), (index + 1) % E
             index, weights = output   # a different expert set in grad mode
             return (index + 1) % E, weights
         # A pre-replay position: prepend so the replay hook sees the swung output.
@@ -126,7 +131,10 @@ def test_replay_takes_the_first_pass_experts(block_name, checkpointer):
     reference = _run(_build(block_name, swing = False), _x(), None)
     MOE_GC_ROUTING_STATS.clear()
     grads = _run(_build(block_name, swing = True), _x(), checkpointer)
-    assert MOE_GC_ROUTING_STATS["stored"] == 1 and MOE_GC_ROUTING_STATS["reused"] == 1, MOE_GC_ROUTING_STATS
+    # One entry per routing call: a block whose own forward also replays (patch_qwen3_moe, when another test in
+    # this process applied it) stores a second one.
+    assert MOE_GC_ROUTING_STATS["stored"] >= 1, MOE_GC_ROUTING_STATS
+    assert MOE_GC_ROUTING_STATS["reused"] == MOE_GC_ROUTING_STATS["stored"], MOE_GC_ROUTING_STATS
     assert MOE_GC_ROUTING_STATS["mismatch"] == 0
     assert set(grads) == set(reference), sorted(set(grads) ^ set(reference))   # the same experts get gradients
     for name, ref in reference.items():
@@ -143,7 +151,7 @@ def test_kill_switch_shows_the_swing_moves_the_expert_grads(block_name, monkeypa
     )
 
 
-@pytest.mark.parametrize("block_name", ["MixtralSparseMoeBlock", "DeepseekV3MoE"])
+@pytest.mark.parametrize("block_name", ["MixtralSparseMoeBlock", "DeepseekV3MoE", "GptOssMLP"])
 def test_no_checkpoint_returns_the_router_output_itself(block_name):
     block = _build(block_name, swing = False)
     module_name, path, kind = ROUTERS[block_name]

@@ -29,8 +29,12 @@ from .utils import logger
 __all__ = ["patch_moe_legacy_router_replay", "install_moe_legacy_router_replay", "LEGACY_MOE_ROUTERS"]
 
 # (modeling module, block class, router attribute path, router output kind)
-# "logits": the router returns [T, E] logits; "topk": it returns (top-k ids, top-k weights).
+# "logits": the router returns [T, E] logits; "topk": it returns (top-k ids, top-k weights);
+# "scores_indices": it returns ([T, E] routing scores, top-k ids).
+# Qwen3-MoE is listed although patch_qwen3_moe replays inside its own forward: the grouped ModuleList forward
+# (moe_grouped_modulelist) replaces that forward on supported GPUs and routes from self.gate directly.
 LEGACY_MOE_ROUTERS = (
+    ("transformers.models.qwen3_moe.modeling_qwen3_moe", "Qwen3MoeSparseMoeBlock", "gate", "logits"),
     ("transformers.models.mixtral.modeling_mixtral", "MixtralSparseMoeBlock", "gate", "logits"),
     ("transformers.models.qwen2_moe.modeling_qwen2_moe", "Qwen2MoeSparseMoeBlock", "gate", "logits"),
     ("transformers.models.olmoe.modeling_olmoe", "OlmoeSparseMoeBlock", "gate", "logits"),
@@ -38,6 +42,8 @@ LEGACY_MOE_ROUTERS = (
     ("transformers.models.granitemoe.modeling_granitemoe", "GraniteMoeMoE", "router.layer", "logits"),
     ("transformers.models.deepseek_v3.modeling_deepseek_v3", "DeepseekV3MoE", "gate", "topk"),
     ("transformers.models.glm4_moe.modeling_glm4_moe", "Glm4MoeMoE", "gate", "topk"),
+    # gpt-oss on transformers 4.x keeps the stock experts forward for 16-bit LoRA (patch_gpt_oss_moe_for_lora is 5.x only).
+    ("transformers.models.gpt_oss.modeling_gpt_oss", "GptOssMLP", "router", "scores_indices"),
 )
 
 
@@ -53,6 +59,17 @@ def _replay_topk_hook(module, args, output):
     return moe_checkpoint_routing(module, *output)
 
 
+def _replay_scores_indices_hook(module, args, output):
+    from unsloth_zoo.gradient_checkpointing import moe_checkpoint_routing
+    if not isinstance(output, tuple) or len(output) != 2:
+        return output
+    indices, scores = moe_checkpoint_routing(module, output[1], output[0])
+    return scores, indices
+
+
+_HOOKS = {"logits": _replay_logits_hook, "topk": _replay_topk_hook, "scores_indices": _replay_scores_indices_hook}
+
+
 def install_moe_legacy_router_replay(block, router_path, kind):
     """Registers the replay hook on ``block``'s router (idempotent). Returns the router or None."""
     router = block
@@ -62,7 +79,7 @@ def install_moe_legacy_router_replay(block, router_path, kind):
             return None
     if getattr(router, "_unsloth_router_replay", False):
         return router
-    router.register_forward_hook(_replay_logits_hook if kind == "logits" else _replay_topk_hook)
+    router.register_forward_hook(_HOOKS[kind])
     router._unsloth_router_replay = True
     return router
 
