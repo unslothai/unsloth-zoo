@@ -1602,7 +1602,8 @@ class FastCPUModel:
             model_max_length = max_seq_length, padding_side = "right",
             **{k: kwargs[k] for k in ("cache_dir", "local_files_only", "subfolder") if k in kwargs},
         )
-        if kwargs.get("gguf_file") and adapter_name is None and tokenizer_name == model_name \
+        # An adapter can explicitly request its base tokenizer, including one stored only in the GGUF.
+        if kwargs.get("gguf_file") and tokenizer_name == model_name \
                 and not _has_tokenizer_files(model_name, revision, token, **probe_kwargs):
             # Without gguf_file transformers 5 builds an empty tokenizer (vocab 1) and 4.57 raises.
             _print(f"{model_name} has no tokenizer files, so the tokenizer is read from {kwargs['gguf_file']}.")
