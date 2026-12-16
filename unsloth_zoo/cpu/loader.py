@@ -3097,7 +3097,9 @@ def _merged_copy(model, save_method):
     ):
         raise NotImplementedError(
             "Unsloth (CPU): merging LoRA into a 4-bit model is not supported on CPU yet. "
-            "Load with load_in_4bit = False to save merged 16-bit weights, or save_method = 'lora'."
+            "Load with load_in_4bit = False to save merged 16-bit weights, or save_method = 'lora'. "
+            "For plain LoRA on bitsandbytes 4-bit layers, UNSLOTH_QLORA_MERGE_BASE=dequant merges into the "
+            "dequantized 4-bit weights instead."
         )
     import copy
     merged = copy.deepcopy(model)
@@ -3119,9 +3121,8 @@ def _merged_copy(model, save_method):
 
 def _stream_merge_source(model):
     """The transformers model whose live weights a streamed merge reads, or None when the merge needs the full copy.
-    Allowlist: plain LoRA on Linear layers (no DoRA, lora_bias, already merged adapters), no other PEFT tuner
-    (IA3, trainable token adapters, modules_to_save, ...), no 4-bit, no remote code (save_pretrained also copies its
-    modeling files)."""
+    Allowlist: plain LoRA on Linear layers (no DoRA, lora_bias, already merged adapters), no other PEFT tuner,
+    plain CPU bitsandbytes 4-bit or dense, no remote code (save_pretrained also copies its modeling files)."""
     try:
         from peft import PeftModel
         from peft.tuners.lora import LoraLayer
@@ -3138,13 +3139,32 @@ def _stream_merge_source(model):
     hf = model.get_base_model() if isinstance(model, PeftModel) else model
     if not hasattr(hf, "save_pretrained") or getattr(hf, "_auto_class", None) is not None:
         return None
-    if getattr(getattr(hf, "config", None), "quantization_config", None) is not None:
-        return None
+    quant = getattr(getattr(hf, "config", None), "quantization_config", None)
+    packed = set()
+    if quant is not None:
+        if (not isinstance(model, PeftModel) or _bnb_4bit_config(quant) is None
+                or not getattr(hf, "is_loaded_in_4bit", False) or hasattr(hf.config, "text_config")):
+            return None
+        from bitsandbytes.nn import Linear4bit, Params4bit
+        from peft.tuners.lora.bnb import Linear4bit as Lora4bit
+        for layer in hf.modules():
+            if type(layer) is Linear4bit:
+                w = layer.weight
+                state = getattr(w, "quant_state", None)
+                if (w.device.type != "cpu" or w.dtype != torch.uint8 or state is None
+                        or state.quant_type not in ("nf4", "fp4") or getattr(state, "packing_format_for_cpu", False)
+                        or tuple(state.shape) != (layer.out_features, layer.in_features)):
+                    return None
+                packed.add(id(w))
+        if not packed or any(id(p) not in packed for p in hf.parameters() if isinstance(p, Params4bit)):
+            return None
     if getattr(hf, "_checkpoint_conversion_mapping", None):
         return None  # transformers 4.x VLMs: save_pretrained renames keys back to the checkpoint layout
     for module in hf.modules():
         name = type(module).__name__
-        if name in ("ModulesToSaveWrapper", "TrainableTokensWrapper", "Linear4bit", "Linear8bitLt") or \
+        if name == "Linear4bit" and (not packed or type(module) not in (Linear4bit, Lora4bit)):
+            return None
+        if name in ("ModulesToSaveWrapper", "TrainableTokensWrapper", "Linear8bitLt") or \
             "AuxiliaryTrainingWrapper" in (cls.__name__ for cls in type(module).__mro__):
             return None
         if isinstance(module, BaseTunerLayer) and not isinstance(module, LoraLayer):
@@ -3153,7 +3173,11 @@ def _stream_merge_source(model):
                 getattr(module, "weight_packed", None) is not None:
             return None  # packed GGUF: state_dict holds raw blocks; merge dequantizes
         if isinstance(module, LoraLayer):
-            if type(module) is not LoraLinear or getattr(module, "merged_adapters", None):
+            if type(module) is not LoraLinear and not (packed and type(module) is Lora4bit):
+                return None
+            if packed and (getattr(module, "lora_variant", None) or module.disable_adapters):
+                return None
+            if getattr(module, "merged_adapters", None):
                 return None
             if any(getattr(module, "lora_bias", {}).get(name, False) for name in module.active_adapters):
                 return None
@@ -3176,6 +3200,19 @@ def _save_keeps_live_layout(hf, entries):
     except Exception:
         return False
     return set(reverted) == set(meta) and all(tuple(reverted[k].shape) == tuple(meta[k].shape) for k in meta)
+
+
+def _merged_bnb_weight(weight, adapter):
+    """PEFT's in-place 4-bit merge would round the delta back to 4 bits."""
+    from bitsandbytes.functional import dequantize_4bit
+    dense = dequantize_4bit(weight.data, quant_state = weight.quant_state).float()
+    if adapter is not None:
+        for name in adapter.active_adapters:
+            if name in adapter.lora_A:
+                a = adapter.lora_A[name].weight.float()
+                b = adapter.lora_B[name].weight.float()
+                dense.add_((b @ a) * adapter.scaling[name])
+    return dense
 
 
 def _merged_weight(module, to_float, float_adapters = False):
@@ -3385,6 +3422,12 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
     """Writes the merged checkpoint shard by shard from the live model (peak RSS about the model plus one shard,
     instead of a full deepcopy). Same tensors, names, dtypes and config as merge_and_unload().save_pretrained().
     Returns False when the model needs the copying path."""
+    # Merge the live 4-bit base only on request: it differs from the 16-bit originals, which the CPU path never reloads.
+    if getattr(getattr(model, "config", None), "quantization_config", None) is not None:
+        if (save_method not in ("merged_16bit", "merged_float32")
+                or os.environ.get("UNSLOTH_QLORA_MERGE_BASE", "auto").strip().lower()
+                not in ("dequant", "dequantized", "4bit")):
+            return False
     hf = _stream_merge_source(model)
     if hf is None:
         return False
@@ -3407,6 +3450,12 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
         if len(shared.get(weight.untyped_storage().data_ptr(), ())) > 1:
             return False  # a LoRA on a tied weight: merge_and_unload edits the shared tensor, keep its semantics
 
+    packed = {}
+    if getattr(hf.config, "quantization_config", None) is not None:
+        from bitsandbytes.nn import Linear4bit
+        packed = {name: m.weight for name, m in hf.named_modules() if type(m) is Linear4bit}
+        if any(len(shared[w.untyped_storage().data_ptr()]) > 1 for w in packed.values()):
+            return False
     tables = {name: table for name, module in hf.named_modules()
               if (table := _scaled_fp8_table(module)) is not None}
     entries, seen = [], set()
@@ -3414,6 +3463,15 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
         if ".lora_" in key:
             continue
         owner_key = key.rsplit(".", 1)[0]
+        if packed and ".weight." in key and key.split(".weight.", 1)[0] in packed:
+            continue
+        if key.endswith(".weight") and owner_key in packed:
+            weight = packed[owner_key]
+            shape = tuple(weight.quant_state.shape)
+            out = key.replace(".base_layer.", ".")
+            make = functools.partial(_merged_bnb_weight, weight, lora.get(out.rsplit(".", 1)[0]))
+            entries.append((out, make, target or model_dtype, shape[0] * shape[1], shape))
+            continue
         if owner_key in tables:
             if key.endswith(".weight_scale"):
                 continue
@@ -3465,6 +3523,7 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
                 _write_safetensors(temporary, shard, rank)
         if len(shards) > 1:
             total_parameters = sum(p.numel() for n, p in hf.named_parameters() if ".lora_" not in n)
+            total_parameters += sum(torch.Size(w.quant_state.shape).numel() - w.numel() for w in packed.values())
             index = {"metadata": {"total_parameters": total_parameters, **split_metadata},
                      "weight_map": {entry[0]: name for name, shard in shards for entry in shard}}
             temporary = os.path.join(save_directory, ".model.safetensors.index.json.unsloth-tmp")
@@ -3481,6 +3540,9 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
                 os.remove(temporary)
     _remove_stale_weights(save_directory, names)
     config = copy.deepcopy(hf.config)
+    if packed:
+        del config.quantization_config
+        vars(config).pop("_pre_quantization_dtype", None)
     # save_pretrained records the first floating parameter's dtype under the field this transformers reads.
     setattr(config, _DTYPE_KWARG, str(target or model_dtype).split(".")[1])
     config.architectures = [type(hf).__name__]
@@ -3553,7 +3615,7 @@ def _move_aside_lora_adapter(save_directory):
 
 
 def save_pretrained_merged(self, save_directory, tokenizer = None, save_method = "merged_16bit", **kwargs):
-    """CPU save_pretrained_merged: "lora" (adapters) or "merged_16bit" (float32 with dtype = torch.float32)."""
+    """UNSLOTH_QLORA_MERGE_BASE=dequant merges into the dequantized 4-bit weights; may differ from the 16-bit original."""
     _check_save_method(save_method)
     if kwargs.pop("push_to_hub", False):
         # As on GPU, save_directory is then the Hub repo id; push_to_hub_merged reads dtype itself.
