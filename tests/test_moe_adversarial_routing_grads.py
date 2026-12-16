@@ -14,13 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The MoE backward goes through exactly the experts the forward selected, on every expert kernel path.
-
-Each backend's output and gradients (dX, routing weights, expert weights or expert LoRA) are checked against an fp64
-per-token loop over the forward's own top-k, on adversarial routings: exact router-logit ties, every token on one
-expert, mostly empty experts, k > 1 with equal scores, unsorted / int32 / strided top-k, a single token, k == E.
-Experts no token selected must get an exactly zero gradient, and every selected one a nonzero gradient."""
-
 import zlib
 
 import pytest
@@ -34,7 +27,6 @@ CUDA = torch.cuda.is_available()
 
 
 def _cuda_dtype():
-    # bf16 on sm80+, fp16 on cards without native bf16 (T4).
     try:
         native = torch.cuda.is_bf16_supported(including_emulation = False)
     except TypeError:
@@ -66,8 +58,6 @@ def _clean_env(monkeypatch):
 
 
 class Qwen3Experts(nn.Module):
-    """Qwen3-MoE layout: gate_up_proj [E, 2I, H], down_proj [E, H, I], SiLU, gate first."""
-
     def __init__(self, device, dtype, trainable, seed = 0):
         super().__init__()
         g = torch.Generator().manual_seed(seed)
@@ -80,8 +70,6 @@ class Qwen3Experts(nn.Module):
 
 
 class GptOssExperts(nn.Module):
-    """gpt-oss layout: gate_up_proj [E, H, 2I] interleaved + bias, down_proj [E, I, H] + bias, clamped GLU."""
-
     def __init__(self, device, dtype, trainable, seed = 0):
         super().__init__()
         g = torch.Generator().manual_seed(seed)
@@ -97,7 +85,7 @@ class GptOssExperts(nn.Module):
 
 
 def _expert_fp64(gptoss, p, e, h, lora):
-    """One expert on fp64 rows h (p: fp64 stacks by name): HF eager semantics of each layout, plus the expert LoRA."""
+    """One expert on fp64 rows h: HF eager semantics per layout, plus the expert LoRA."""
     mm1 = h @ (p["gate_up_proj"][e] if gptoss else p["gate_up_proj"][e].t())
     if lora is not None:
         mm1 = mm1 + SCALE * (h @ lora[0][e]) @ lora[1][e]
@@ -117,7 +105,7 @@ def _expert_fp64(gptoss, p, e, h, lora):
 
 
 def _oracle(mod, x0, idx, w0, lora0, gy):
-    """fp64 per-token loop over exactly the forward's selected experts; grads of x, w, the expert stacks / LoRA."""
+    """fp64 per-token reference over exactly the forward's selected experts."""
     gptoss = isinstance(mod, GptOssExperts)
     x = x0.detach().cpu().double().requires_grad_(True)
     w = w0.detach().cpu().double().requires_grad_(True)
@@ -144,9 +132,6 @@ def _stacks(mod):
     return [(n, getattr(mod, n)) for n in names]
 
 
-# ---------------------------------------------------------------------------------------------------- routings
-
-
 def _renorm_topk(logits, k):
     w, idx = torch.topk(torch.softmax(logits.double(), -1), k, -1)
     return idx, (w / w.sum(-1, keepdim = True)).float()
@@ -154,7 +139,6 @@ def _renorm_topk(logits, k):
 
 def _routing(name, T, g):
     if name == "tied_logits":
-        # Exact ties everywhere: integer logits in {0, 1}, many rows identical.
         logits = torch.randint(0, 2, (T, E), generator = g).float()
         logits[: T // 2] = 0.0
         return _renorm_topk(logits, 2)
@@ -177,7 +161,6 @@ def _routing(name, T, g):
     if name == "int32_ids":
         logits = torch.randn(T, E, generator = g)
         idx, w = _renorm_topk(logits, 2)
-        # int32 top-k ids (some routers and replays hand int32 ids to the experts).
         return idx.to(torch.int32), w
     if name == "single_token":
         return torch.tensor([[5, 0]]), torch.tensor([[0.5, 0.5]])
@@ -192,16 +175,12 @@ ROUTINGS = [
 ]
 
 
-# ---------------------------------------------------------------------------------------------------- backends
-
-
 def _grouped_on_cpu(monkeypatch):
     # No torch._grouped_mm verdict on CPU: run forward_native_grouped_mm over its per-group fallback (_ManualGroupedMM).
     monkeypatch.setattr(MU, "_GROUPED_MM_RUNTIME_LATCHED", [True])
 
 
 BACKENDS = {
-    # name: (forward, env, cpu_ok, cuda_ok, extra setup)
     "loop": (lambda: MU.forward_native_moe_loop, {}, True, True, None),
     "grouped": (lambda: MU.forward_native_grouped_mm, {"UNSLOTH_MOE_GROUPED_TRITON": "0"}, True, True, "cpu_latch"),
     "grouped_recompute": (lambda: MU.forward_native_grouped_mm,
@@ -230,7 +209,7 @@ def _params(device):
                 if layout == "gptoss" and backend == "unsloth_triton":
                     continue   # interleaved gate_up never takes the Triton grouped GEMM
                 if mode == "full" and backend in ("grouped_triton_fold",):
-                    continue   # the fold only exists with an expert LoRA
+                    continue
                 for routing in ROUTINGS:
                     out.append(pytest.param(backend, layout, mode, routing, id = f"{backend}-{layout}-{mode}-{routing}"))
     return out
@@ -258,7 +237,7 @@ ENGAGED = {}
 
 
 def _engaged(monkeypatch, backend, fwd):
-    """Counts calls into the kernel a backend is named for, so a path that silently declines is not reported as run."""
+    """Counts calls into the named kernel, so a path that silently declines is not reported as run."""
     ENGAGED.clear()
 
     def count(module, name, key):
@@ -355,7 +334,6 @@ def _check(device, monkeypatch, backend, layout, mode, routing, dtype, tol):
         err = _rel(a, b)
         assert err < tol, f"{backend}/{layout}/{mode}/{routing}: d{name} rel err {err:.3e} >= {tol}"
         per_expert = a.reshape(E, -1).abs().amax(-1)
-        # The backward touches only the experts the forward used: others exactly zero, every selected one nonzero.
         assert torch.all(per_expert[~selected] == 0), f"d{name}: unselected experts got {per_expert[~selected]}"
         assert torch.all(per_expert[selected] > 0), f"d{name}: selected experts got {per_expert[selected]}"
 
@@ -379,7 +357,6 @@ def test_cuda_backward_matches_forward_routing(monkeypatch, backend, layout, mod
 @pytest.mark.parametrize("pattern", ["all_one", "two_hot", "ties_random", "empty_tail"])
 @pytest.mark.parametrize("rows", [7, 4096, 70000])
 def test_cuda_routing_sort_matches_stable_argsort(pattern, rows):
-    """The Triton routing sort equals the stable torch argsort on adversarial routings, single and multi block."""
     from unsloth_zoo.temporary_patches import moe_routing_triton as RT
     g = torch.Generator().manual_seed(rows)
     k, n_exp = 4, 64
@@ -400,16 +377,11 @@ def test_cuda_routing_sort_matches_stable_argsort(pattern, rows):
         assert torch.equal(a, b)
 
 
-# ---------------------------------------------------------------------------------------------------- looped visits
-
-
 # Residual step per visit: keeps three gated visits inside the fp16 range.
 LOOP_STEP = 0.25
 
 
 def _looped_case(device, monkeypatch, backend, checkpointed, dtype, tol):
-    """One experts module visited three times in a row (Inkling 2 style loop), each visit with its own adversarial
-    routing: every visit's backward must use that visit's routing, not another visit's."""
     fwd = _setup(device, monkeypatch, backend)
     g = torch.Generator().manual_seed(11)
     T = 29
@@ -422,7 +394,6 @@ def _looped_case(device, monkeypatch, backend, checkpointed, dtype, tol):
     x0 = torch.randn(T, H, generator = g)
     gy = torch.randn(T, H, generator = g)
 
-    # fp64 oracle over the same three routings.
     p = {n: getattr(mod, n).detach().cpu().double() for n in ("gate_up_proj", "down_proj")}
     lo = [t.double().requires_grad_(True) for t in lora0]
     x = x0.to(dtype).double().requires_grad_(True)
