@@ -25,7 +25,8 @@ import torch
 
 peft = pytest.importorskip("peft")
 if "ensure_weight_tying" not in inspect.signature(peft.LoraConfig).parameters:
-    pytest.skip("PEFT without ensure_weight_tying", allow_module_level = True)
+    pytest.skip(reason = "this PEFT has no LoraConfig.ensure_weight_tying, so the CPU route leaves both tables as given",
+                allow_module_level = True)
 
 
 def _model(tied):
