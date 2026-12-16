@@ -3412,6 +3412,7 @@ def _fix_gemma3_multimodal_image_feature_scale(model=None):
     try:
         import mlx.core as mx
         gemma3_module = importlib.import_module("mlx_vlm.models.gemma3.gemma3")
+        embedding_scale = getattr(importlib.import_module("mlx_vlm.models.gemma3.language"), "embedding_scale", None)
     except Exception:
         return False
 
@@ -3438,7 +3439,8 @@ def _fix_gemma3_multimodal_image_feature_scale(model=None):
         batch_size, sequence_length = input_ids.shape
         # Gemma3's language model scales all inputs_embeds by sqrt(text hidden size); compensate image features with the
         # actual embedding width, not the top-level config hidden_size.
-        scaled_image_features = image_features / (embed_dim**0.5)
+        scaled_image_features = image_features / (
+            embed_dim**0.5 if embedding_scale is None else embedding_scale(embed_dim, image_features.dtype))
         final_embedding = mx.zeros((batch_size, sequence_length, embed_dim))
 
         pad_token_id = pad_token_id if pad_token_id is not None else 0
@@ -3905,13 +3907,14 @@ def _alias_mlx_vlm_mtp_drafter(model_type, base) -> None:
 
 
 _QWEN4_MOE_MODEL_TYPES = ("qwen4_moe", "qwen4_moe_text")
+_QWEN4_EXP_MODEL_TYPES = ("qwen4_exp", "qwen4_exp_text")
 # mlx-lm's qwen4_exp stores these norms folded as `1 + w`; mlx-vlm keeps `w` and adds 1 in float32.
 _QWEN4_LM_FOLDED_NORMS = ("q_layernorm.weight", "k_layernorm.weight", "q_norm.weight", "k_norm.weight",
                           "hc_norm.weight", "norm_key.weight", "norm_query.weight", "norm_conv.weight")
 _QWEN4_NGRAM_CONSTANTS = ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets")
 _QWEN4_LM_NGRAM_HEAD = re.compile(r"\.ngram_embedding\.(\d+)\.")
 # Outside the language model, so layout checks skip them; mlx-vlm 0.8.3 drops a grafted MTP head, whose drafter reads the checkpoint.
-_QWEN4_VISION_PREFIXES = ("vision_tower.", "model.visual.")
+_QWEN4_VISION_PREFIXES = ("vision_tower.", "model.visual.", "model.vision_tower.")
 _QWEN4_MTP_PREFIXES = ("mtp.", "model.mtp.", "language_model.mtp.")
 
 
@@ -3921,7 +3924,7 @@ def _is_qwen4_mlx_lm_layout(weights) -> bool:
             and not any(k.startswith(("language_model.", "model.language_model.")) or ".block_inject_weight." in k for k in trunk))
 
 
-def _from_qwen4_mlx_lm_layout(model, weights):
+def _from_qwen4_mlx_lm_layout(model, weights, unfold_norms=True):
     import mlx.core as mx
 
     out, derived = {}, []
@@ -3929,9 +3932,10 @@ def _from_qwen4_mlx_lm_layout(model, weights):
         if key.startswith(_QWEN4_MTP_PREFIXES):
             continue
         if key.startswith(_QWEN4_VISION_PREFIXES):
-            out[key] = value
+            if hasattr(model, "vision_tower"):
+                out[key.removeprefix("model.") if key.startswith("model.vision_tower.") else key] = value
             continue
-        if key.endswith(_QWEN4_LM_FOLDED_NORMS):
+        if unfold_norms and key.endswith(_QWEN4_LM_FOLDED_NORMS):
             value = value.astype(mx.float32) - 1
             derived.append(value)
         out["language_model." + _QWEN4_LM_NGRAM_HEAD.sub(r".ngram_embedding.shards.\1.", key)] = value
@@ -3953,6 +3957,17 @@ def _from_qwen4_mlx_lm_layout(model, weights):
     # Lazy, these share one command buffer reading the whole checkpoint, which can outlast the Metal watchdog.
     mx.eval(derived)
     return out
+
+
+def _qwen4_layout_for_norm_offsets(model, weights):
+    """mlx-vlm >= 0.8.5 unfolds mlx-lm's folded Qwen4 norms in sanitize, which the GGUF export's norm-offset probe would read as an offset; convert without that unfold."""
+    family = str(getattr(getattr(model, "config", None), "model_type", "") or "").lower()
+    if (family in _QWEN4_MOE_MODEL_TYPES + _QWEN4_EXP_MODEL_TYPES
+            and getattr(model, "language_model", None) is not None and _is_qwen4_mlx_lm_layout(weights)):
+        # The probe shares the model's modules and sanitize rebinds n-gram shards to the tables it is given, so the n-gram keys are dropped here.
+        converted = _from_qwen4_mlx_lm_layout(model, weights, unfold_norms=False)
+        return {k: v for k, v in converted.items() if ".ngram_embedding." not in k}
+    return weights
 
 
 def _bind_qwen4_per_head_ngram_tables(model, weights, required) -> bool:
@@ -7272,13 +7287,14 @@ def _anchor_conversation_media_to_first_user_turn(
     target_idx = _first_media_user_message_index(messages)
     if target_idx < 0:
         return messages
+    role_text = getattr(prompt_utils_module, "_dots_ocr_role_text", None)
 
     anchored = []
     for i, message in enumerate(messages):
         role = str(message.get("role", "user"))
-        content = prompt_utils_module.extract_text_from_content(
-            message.get("content", "")
-        )
+        content = message.get("content", "")
+        if role_text is None or role_text(model_type, role, content) is None:
+            content = prompt_utils_module.extract_text_from_content(content)
         is_target = i == target_idx and role.lower() not in _NON_USER_ROLES
         message_kwargs = dict(kwargs)
         skip_image_token = bool(message_kwargs.pop("skip_image_token", False)) or not is_target
@@ -7493,6 +7509,13 @@ def _prepare_vlm_template_messages(
             kwargs=kwargs,
         )
 
+    role_text = getattr(prompt_utils_module, "_dots_ocr_role_text", None)
+    if role_text is not None:
+        template_messages = [
+            message if (text := role_text(model_type, str(message.get("role", "user")), message.get("content"))) is None
+            else {**message, "content": text}
+            for message in template_messages
+        ]
     return normalized_messages, template_messages, (
         has_structured_multimodal or needs_media_anchor
     )
@@ -8109,7 +8132,10 @@ def _mlx_token_to_int(token):
 def _mlx_generate_vlm(self, *args, **kwargs):
     """HF-style VLM generate() shim backed by mlx-vlm stream_generate."""
     from mlx_vlm import stream_generate
+    from .generate import _install_nested_kv_quant_guard
     from .utils import _to_mx_vlm_batch
+
+    _install_nested_kv_quant_guard()
 
     # A text-only multimodal load publishes an inner tokenizer that cannot drive mlx-vlm preprocessing; checked by
     # presence, so a falsy processor is not replaced by it.
