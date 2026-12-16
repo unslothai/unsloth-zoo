@@ -2648,7 +2648,7 @@ def _restore_gguf_added_rows(model, tokenizer, rows):
     history = (getattr(tokenizer, "init_kwargs", None) or {}).get("unsloth_gguf_added_rows")
     if not isinstance(history, list) or not history or not rows:
         return
-    from ..tokenizer_utils import _initialize_added_rows, _round_up_vocab
+    from unsloth_zoo.tokenizer_utils import _initialize_added_rows, _round_up_vocab
     size = model.get_input_embeddings().num_embeddings
     previous = None
     for entry in history:
