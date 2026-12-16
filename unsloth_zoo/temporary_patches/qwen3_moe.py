@@ -174,7 +174,8 @@ def _patch_causal_lm_forward_for_hidden_states(
         if past_key_values is None:
             past_key_values = _cache
         RETURN_HIDDEN_STATES = os.environ.get("UNSLOTH_RETURN_HIDDEN_STATES", "0") == "1"
-
+        # Forward an unset output_router_logits as absent: from transformers 5.27 an explicit None reaches output
+        # capture and overrides config.output_router_logits, dropping router logits and the aux loss.
         if not RETURN_HIDDEN_STATES:
             return _original_causal_lm_forward(
                 self,
@@ -185,7 +186,7 @@ def _patch_causal_lm_forward_for_hidden_states(
                 inputs_embeds=inputs_embeds,
                 labels=labels,
                 use_cache=use_cache,
-                output_router_logits=output_router_logits,
+                **({} if output_router_logits is None else {"output_router_logits": output_router_logits}),
                 cache_position=cache_position,
                 logits_to_keep=logits_to_keep,
                 **kwargs,
@@ -198,7 +199,7 @@ def _patch_causal_lm_forward_for_hidden_states(
             **{_cache_kwarg: past_key_values},
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
-            output_router_logits=output_router_logits,
+            **({} if output_router_logits is None else {"output_router_logits": output_router_logits}),
             cache_position=cache_position,
             **kwargs,
         )
