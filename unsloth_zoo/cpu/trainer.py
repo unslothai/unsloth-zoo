@@ -668,9 +668,13 @@ def _install_compile_gate(trainer):
 
 def _layer_widths(text, hidden, heads, layers):
     """(kv width, MLP width) per decoder layer, as transformers builds them: per-layer configs (transformers >= 5.15
-    Gemma-4), else Gemma-4's global_head_dim / num_global_key_value_heads on full-attention layers; Gemma-4 KV-shared
-    layers with use_double_wide_mlp have a twice as wide MLP."""
+    Gemma-4) or intermediate_size lists (Gemma-3n), else Gemma-4's global_head_dim / num_global_key_value_heads on
+    full-attention layers; Gemma-4 KV-shared layers with use_double_wide_mlp have a twice as wide MLP."""
     intermediate = _config_get(text, "intermediate_size") or 4 * hidden
+    # Gemma-3n stores one intermediate_size per layer as a list.
+    per_layer_mlp = list(intermediate) if isinstance(intermediate, (list, tuple)) else None
+    if per_layer_mlp is not None:
+        intermediate = max((int(x) for x in per_layer_mlp if x), default = 4 * hidden)
     head_dim = _config_get(text, "head_dim") or hidden // heads
     kv_heads = _config_get(text, "num_key_value_heads") or heads
     try:
@@ -696,7 +700,9 @@ def _layer_widths(text, hidden, heads, layers):
             full = i < len(layer_types) and layer_types[i] == "full_attention"
             dim = (global_head_dim if full and global_head_dim else None) or head_dim
             kv = (global_kv_heads if full and global_kv_heads else None) or kv_heads
-        mlp = intermediate * (2 if shared and i >= layers - shared else 1)
+        width = per_layer_mlp[i] if per_layer_mlp is not None and i < len(per_layer_mlp) and per_layer_mlp[i] \
+            else intermediate
+        mlp = int(width) * (2 if shared and i >= layers - shared else 1)
         widths.append((int(kv) * int(dim), int(mlp)))
     return widths
 
