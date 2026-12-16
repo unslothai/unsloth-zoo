@@ -1429,6 +1429,29 @@ class FastCPUModel:
         if kwargs.get("num_labels") is not None:
             # num_labels loads a sequence classifier (as on GPU); its new score head stays dense and trainable.
             extra_skip += ["score", "classifier"]
+            if use_4bit and quant_method == "bitsandbytes":
+                # Transformers prefers the checkpoint's BNB config. A causal base has no packed
+                # classifier tensor or quantization state for the newly initialized score head.
+                import copy
+                from transformers import AutoConfig
+                config = kwargs.get("config")
+                if config is None or isinstance(config, (str, os.PathLike)):
+                    config = AutoConfig.from_pretrained(
+                        config or model_name, token = token, revision = revision,
+                        trust_remote_code = trust_remote_code, **probe_kwargs,
+                    )
+                quant = getattr(config, "quantization_config", None)
+                skips = quant.get("llm_int8_skip_modules") if isinstance(quant, dict) else getattr(
+                    quant, "llm_int8_skip_modules", None)
+                if skips is not None and not {"score", "classifier"}.issubset(skips):
+                    config = copy.deepcopy(config)
+                    quant = config.quantization_config
+                    merged = list(dict.fromkeys([*skips, "score", "classifier"]))
+                    if isinstance(quant, dict):
+                        quant["llm_int8_skip_modules"] = merged
+                    else:
+                        quant.llm_int8_skip_modules = merged
+                    kwargs["config"] = config
         if use_4bit and caller_bnb_4bit is not None and not _PREQUANTIZED_SUFFIX.search(model_name):
             quantization_config = _with_extra_skip_modules(caller_bnb_4bit, extra_skip)
         elif use_4bit and not _PREQUANTIZED_SUFFIX.search(model_name):
