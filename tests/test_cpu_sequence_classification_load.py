@@ -70,3 +70,18 @@ def test_without_num_labels_stays_causal_lm():
     model = FastCPUModel.get_peft_model(model, r = 4, lora_alpha = 8, target_modules = ["q_proj", "v_proj"])
     task_type = str(model.peft_config["default"].task_type)
     assert task_type.endswith("CAUSAL_LM"), f"causal LoRA task_type {task_type}"
+
+
+def test_label_kwargs_beside_an_explicit_config():
+    from transformers import AutoConfig
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    config = AutoConfig.from_pretrained(tiny_snapshot())
+    labels = {0: "neg", 1: "neu", 2: "pos"}
+    model, _ = FastCPUModel.from_pretrained(
+        tiny_snapshot(), load_in_4bit = False, dtype = torch.float32, config = config, num_labels = 3,
+        id2label = labels, label2id = {v: k for k, v in labels.items()},
+    )
+    assert type(model).__name__.endswith("ForSequenceClassification"), f"loaded {type(model).__name__}"
+    assert model.config.num_labels == 3 and model.config.id2label[2] == "pos", model.config.id2label
+    assert model.score.out_features == 3
+    assert config.num_labels != 3, "the caller's config was modified"

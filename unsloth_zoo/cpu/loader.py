@@ -2355,11 +2355,14 @@ def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
     if kwargs.get("num_labels") is not None:
         from transformers import AutoModelForSequenceClassification
         if kwargs.get("config") is not None:
-            # transformers would hand num_labels to the model constructor beside an explicit config.
+            # transformers would hand these to the model constructor beside an explicit config (the RoPE override sets
+            # one), so they go on a copy of it; num_labels first, since its setter rebuilds id2label.
             import copy
             kwargs = dict(kwargs)
             kwargs["config"] = copy.deepcopy(kwargs["config"])
-            kwargs["config"].num_labels = kwargs.pop("num_labels")
+            for key in ("num_labels", "id2label", "label2id", "problem_type"):
+                if key in kwargs:
+                    setattr(kwargs["config"], key, kwargs.pop(key))
         return AutoModelForSequenceClassification.from_pretrained(model_name, **load_kwargs, **kwargs)
     try:
         return AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, **kwargs)
