@@ -600,7 +600,6 @@ def test_drafter_confidences_are_calibrated_against_acceptance():
 
 @pytest.mark.parametrize("drafting", [(True,) * 3, (True,) * 4, (True, True, True, False)])
 def test_a_batch_falls_back_to_plain_when_its_trimmed_cycles_cost_more_than_their_verifies(drafting):
-    # Cycles timed on three rows price any batch size in their bucket; a round with a row that cannot draft still pays that block.
     def planned(cycle_seconds):
         c = DraftController(max_depth = 7)
         c.trims, c.draft_block_depth = True, 7

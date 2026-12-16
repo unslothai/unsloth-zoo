@@ -11398,7 +11398,7 @@ def tree_verify_fits(language_model, cache, rows) -> bool:
                if getattr(attention := getattr(layer, "self_attn", None), "indexer", None) is not None)
 
 
-_TREE_ATTENTION_VERDICTS = {}   # (dtype, heads, KV heads, head dim) -> whether trees attend on `attention.tree_attention`
+_TREE_ATTENTION_VERDICTS = {}
 
 
 def _tree_attention_admitted(queries, keys, values, path):
@@ -11432,11 +11432,10 @@ def _tree_attention(queries, keys, values, scale, tree, invariant, read_once = F
     if invariant:
         return _verify_invariant_attention(queries.shape[2])(queries, keys, values, scale, tree.depth, tree.path)
     if read_once and getattr(_VERIFY_STATE, "lane", False):
-        # On tensor units the row-invariant kernel, whose tiles hold rows and query heads together, is the faster one.
         if (_verify_nax_available() and attention.tree_attention_supported(queries, keys, values, tree.path)
                 and attention.invariant_attention_supported(queries, keys, values) and _invariant_trees_ready()):
             return attention.invariant_attention(queries, keys, values, scale, tree.depth, tree.path)
-        # Rows on the read-once kernel are their own paths' bits, not their one-row decodes'; only Fast Verify accepts that.
+        # Read-once rows are their own paths' bits, not one-row decodes'; only Fast Verify accepts that.
         if _tree_attention_admitted(queries, keys, values, tree.path):
             return attention.tree_attention(queries, keys, values, scale, tree.depth, tree.path)
     length, gqa, mask = queries.shape[2], queries.shape[1] // keys.shape[1], _tree_mask(tree, keys.shape[2])
@@ -13782,7 +13781,6 @@ def _build_exact_verify_class(base, name, *cache_key):
         if padded:
             mask = None
         if tree is not None:
-            # Fast Verify's tree kernels serve the dense regime of Qwen Sparse Attention targets, where they were measured.
             output = (_tree_attention(queries, keys, values, attention.scale, tree, invariant,
                                       getattr(attention, "indexer", None) is not None) if selection is None
                       else _qsa_tree_attention(queries, keys, values, attention.scale, selection))

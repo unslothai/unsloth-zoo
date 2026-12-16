@@ -3295,11 +3295,11 @@ def _qwen4_trees_settled(model, prompt, width):
 
 
 def _dense_tree_route(monkeypatch):
-    # Its probe's answer is pinned before `_tree_mode` turns the kernel's availability off, as an earlier test may have.
+    # Probe now, before `_tree_mode` turns the kernel's availability off; clear the cache after so no later test inherits it.
     from unsloth_zoo.mlx import inference
     inference._invariant_trees_ready.cache_clear()
     ready = inference._verify_nax_available() and inference._invariant_trees_ready()
-    inference._invariant_trees_ready.cache_clear()   # nor does a later test inherit this answer
+    inference._invariant_trees_ready.cache_clear()
     monkeypatch.setattr(inference, "_invariant_trees_ready", lambda: ready)
     return "invariant_attention" if ready else "tree_attention"
 
@@ -3368,7 +3368,6 @@ def test_qwen4_tree_rows_verify_and_commit_as_their_paths_chains(qwen4, monkeypa
             siblings, transaction = _qwen4_verified(lm, _clone(cache), [t if i in kept else t + 1 for i, t in enumerate(tokens)], block)
             transaction.abort()
             assert _bits(siblings[mx.array(kept)], logits[mx.array(kept)]), width
-            # Past the sparse start, a chain-shaped tree verifies as its chain only to rounding.
             chained = _tree_block([-1, *range(width - 1)])[0]
             with monkeypatch.context() as patch:
                 patch.setattr(inference, "_tree_pathsum_ready", lambda: False)
@@ -3564,7 +3563,6 @@ def test_a_qwen4_tree_reaching_the_indexers_sparse_start_verifies_as_a_chain(qwe
         with pytest.raises(RuntimeError, match = "dense regime"):
             _qwen4_verified(lm, cache, [first, *ids[1][:7]], _tree_block(QWEN4_TREES[8])[0])
         assert _qwen4_held_alike(cache, kept, 0)
-        # Past the start every row is: Fast Verify trees attend along their paths, row-invariant rows keep chains.
         cache = _prefill(lm, (ids[0] * 64)[: start - 1], SamplingParams())[0]
         held = inference._invariant_attention_held
         monkeypatch.setattr(inference, "_invariant_attention_held", lambda module: exact or held(module))
