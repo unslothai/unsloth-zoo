@@ -1421,7 +1421,7 @@ class SizedTreeBudget:
             if not self._probe_due:
                 return best
             probe_round = self._probe_due
-            frontier =[rows for rows in self._prices if rows <= offered]
+            frontier = [rows for rows in self._prices if rows <= offered]
         elif not due:
             return best
         stale = min(
