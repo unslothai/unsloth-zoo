@@ -46,7 +46,7 @@ def _base(tmp_path, tie):
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_standalone_trainable_tokens_merge_writes_the_trained_rows(tmp_path, targets, active, tie, device):
     if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("no CUDA device")
+        pytest.skip(reason = "cuda parametrization needs a CUDA device; the cpu cases cover the same merge path")
     peft = pytest.importorskip("peft")
     from transformers import AutoModelForCausalLM
     set_offline_cpu_env()
