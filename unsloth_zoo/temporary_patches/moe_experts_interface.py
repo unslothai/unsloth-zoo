@@ -226,6 +226,16 @@ def interface_route_reads_stash(module) -> bool:
     return _dense_standard_experts(module)
 
 
+def _checkpoint_routing(module, top_k_index, top_k_weights):
+    """The first pass's routing in a gradient checkpoint replay, for experts paths that skip forward_moe_backend."""
+    # Imported at call time, as forward_moe_backend does: the compiled cache copies these functions.
+    try:
+        from unsloth_zoo.gradient_checkpointing import moe_checkpoint_routing
+    except ImportError:
+        return top_k_index, top_k_weights
+    return moe_checkpoint_routing(module, top_k_index, top_k_weights)
+
+
 def _forward_dense_with_expert_lora(self, hidden_states, top_k_index, top_k_weights):
     # Traced, unlike _unsloth_experts_dispatch: dense stacks have nothing dequantized for AOT autograd to save.
     if not self.__dict__.get("_unsloth_own_apply_gate", False) and _has_custom_gate(self):
@@ -256,6 +266,8 @@ def unsloth_experts_forward(
         and _dense_experts_without_expert_lora(self)
         and (_TRANSFORMERS_GROUPED_MM_HAS_FALLBACK or _grouped_mm_supported())
     ):
+        # transformers' kernels route as given: the checkpoint replay must use the experts the forward picked.
+        top_k_index, top_k_weights = _checkpoint_routing(self, top_k_index, top_k_weights)
         if _DECODING_DEPTH and _TRANSFORMERS_BATCHED_MM is not None and not torch.is_grad_enabled():
             return _TRANSFORMERS_BATCHED_MM(self, hidden_states, top_k_index, top_k_weights)
         return _TRANSFORMERS_GROUPED_MM(self, hidden_states, top_k_index, top_k_weights)
@@ -284,6 +296,7 @@ def _unsloth_experts_dispatch(
     if _dense_standard_with_expert_lora(self):
         return _forward_dense_with_expert_lora(self, hidden_states, top_k_index, top_k_weights)
     if getattr(self, "has_gate", True) is False or _has_custom_gate(self):
+        top_k_index, top_k_weights = _checkpoint_routing(self, top_k_index, top_k_weights)
         interface = _experts_interface()
         fallback = interface["grouped_mm"] if interface is not None and "grouped_mm" in interface else None
         if fallback is not None:
