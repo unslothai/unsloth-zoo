@@ -887,7 +887,6 @@ class DraftController:
         return best, False
 
     def _worth(self, plan: RoundPlan, rows: Sequence[RowState]) -> float:
-        # A round must clearly win: its price is estimated from parts, a plain step's is timed whole.
         return self.score(plan, rows) * (self.plain_margin if plan.kind == "plain" else 1.0)
 
     def _shorten(self, plan: RoundPlan) -> RoundPlan:
@@ -959,7 +958,6 @@ class DraftController:
         if math.isfinite(seconds) and seconds > 0 and priced > 0:
             ratios = self._overhead_ratios.setdefault(bucket, deque(maxlen = 3))
             ratios.append(min(max(seconds / priced, 1.0), 2.0))
-            # A lone stalled round is not the scale; two slow rounds of three are.
             if len(ratios) > 1:
                 self.round_overhead.setdefault(bucket, _Ema()).update(median(ratios) if len(ratios) == 3 else min(ratios), self.cost_alpha)
 
@@ -1337,7 +1335,6 @@ class SizedTreeBudget:
                                           or emitted.count and emitted.value / spent.value * plain_seconds >= 1.0):
             self._probe_after, self._yielded = self.YIELD_PROBES[0], 0
             return False
-        # The rate freezes while trees yield, so trees are sampled after _probe_after yields; a timed sample not beating plain doubles that wait.
         if self._yielded >= self._probe_after:
             return False
         self._yielded += 1
@@ -1345,7 +1342,6 @@ class SizedTreeBudget:
         return True
 
     def plain_window(self, length: int) -> int:
-        """Cut a yield-planned plain window where the next tree sample is due: its steps count as yields, so plain windows cannot stretch the wait."""
         return max(1, min(length, self._probe_after - self._yielded + 1))
 
     def plain_step(self) -> None:
@@ -2333,7 +2329,6 @@ class SpeculativeEngine:
             with mx.stream(self._stream):
                 self.drafter.predraft(draft, mx.take(hidden[0], path, axis = 0), walked[0], target[walked[1]])
             if not (self._exact or _verify_nax_gpu()):
-                # No verify output reads the index-key rows: they run in the acceptance wait (slower on NAX GPUs).
                 mx.async_eval(tree_index_rows(self._cache))
             mx.eval(target, path, walked, tree.rank, tree.tokens, *([] if scores is None else [scores]))
             # Read off the evaluated arrays: indexing one first would be a new op the host then waits on the GPU for.
@@ -4019,8 +4014,7 @@ def _warm_tree_transitions(engine: SpeculativeEngine, widths: tuple[int, ...], s
     try:
         for sources, destinations in ((trees, trees + chains), (chains, trees)):
             for before, after in product(sources, destinations):
-                # Each pair retains up to two tokens: stop before a tree would straddle an indexer's sparse start, which
-                # refuses it and so drops trees for the load; pairs left unwarmed compile on first use.
+                # Each pair retains up to two tokens: stop before a tree would straddle an indexer's sparse start, which tree_verify_fits refuses; unwarmed pairs compile on first use.
                 if not tree_verify_fits(engine.lm, engine._cache, widest + 2):
                     return
                 verify(*before, retain = True)

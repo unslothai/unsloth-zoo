@@ -592,8 +592,6 @@ _SELECT_SOURCE = """
 """
 
 
-# A draft tree's selection: blocks past the prefix's `nb` take their scores from `own`, [L, H, 1, extra] (one row's
-# blocks its path completes), instead of a concatenated copy of both.
 _SELECT_OWN_SOURCE = _SELECT_SOURCE.replace(
     "const uint nb = uint(dims[0]);", "const uint nb = uint(dims[0]) + uint(dims[2]);").replace(
     "key = qsa_order_key(qsa_block_score(row_scores + e, head_stride, H, div));",
@@ -632,8 +630,7 @@ def _divisor(head_dim):
 
 def select_blocks(scores, complete, topk, head_dim, own = None):
     """mlx-vlm QSA block selection on float32 [B, H, L, blocks] scores, one launch; returns [B, L, topk] int32:
-    argpartition's picks among each row's first complete blocks, -1 per missing pick first, then ascending. With `own`,
-    a one-row-batch tree's [L, H, 1, extra] scores of the blocks each row's path completes follow the prefix's."""
+    argpartition's picks among each row's first complete blocks, -1 per missing pick first, then ascending; with `own`, a tree's [L, H, 1, extra] scores follow the prefix's."""
     B, H, L, nb = scores.shape
     if topk < 1:
         raise ValueError(f"Unsloth: QSA block selection needs topk >= 1, got {topk}")
@@ -1284,8 +1281,7 @@ def split_attention_supported(queries, keys, values, block_size):
 
 def split_attention(queries, keys, values, block_indices, query_ends, scale, rows = None, past = None, ascending = False):
     """mlx-vlm's indexed QSA attention (inexact: fp32 sums in another order), for `split_attention_supported` calls. With
-    `rows` and `past` (a draft tree's path table and prefix), a key position p >= past reads past + rows[row, p - past].
-    `ascending` picks skip the sort that makes a row's sums independent of its picks' order."""
+    `rows` and `past` (a draft tree's path table and prefix), a key position p >= past reads past + rows[row, p - past]; `ascending` picks skip the sort that makes a row's sums independent of its picks' order."""
     _, H, L, D = queries.shape
     topk, kv = block_indices.shape[-1], keys.shape[1]
     splits = -(-(topk + 1) // SPLIT_BLOCKS)

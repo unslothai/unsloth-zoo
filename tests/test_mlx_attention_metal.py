@@ -1078,9 +1078,9 @@ def test_qsa_block_selection_of_a_trees_rows_reads_their_own_path_blocks(kind):
     if kind == "ties":
         scores, own = mx.round(scores * 2) / 2, mx.round(own * 2) / 2
     own = own + 100 * (mx.arange(L) % 2 == 0)[:, None, None, None] * (mx.arange(4) == 2)[None, :, None, None] * (
-        mx.arange(extra) == 0)   # one head's pick of the even rows' first path block
+        mx.arange(extra) == 0)
     whole = mx.concatenate([scores, own.transpose(2, 1, 0, 3)], axis = -1)
-    complete = nb - 1 + mx.arange(L, dtype = mx.int32)[None] % 5   # rows completing none to all of their path blocks
+    complete = nb - 1 + mx.arange(L, dtype = mx.int32)[None] % 5
     assert mx.array_equal(select_blocks(scores, complete, 512, 128, own), _stock_selection(whole, complete, 512)).item()
     with pytest.raises(ValueError, match = "do not fit"):
         select_blocks(scores, complete, 512, 128, own[:-1])
@@ -1171,7 +1171,7 @@ def test_qsa_split_attention_rows_read_their_paths_past_the_prefix():
     ends = mx.array([[past + len(path) for path in paths]], mx.int32)
     shared = mx.argsort(mx.random.uniform(shape = (past // 4,), key = mx.random.key(4)))[:510]
     picks = mx.stack([mx.sort(mx.concatenate([shared, mx.arange(past // 4, past // 4 + 2)]))] * 4)[None].astype(mx.int32)
-    table = mx.array([path + [0] * (3 - len(path)) for path in paths], mx.int32)   # as wide as the deepest path
+    table = mx.array([path + [0] * (3 - len(path)) for path in paths], mx.int32)
     out = split_attention(q, k, v, picks, ends, scale, table, mx.array([past], mx.int32))
     for row, path in enumerate(paths):
         chain = [mx.concatenate([x[:, :, :past], mx.take(x, past + mx.array(path), axis = 2)], axis = 2) for x in (k, v)]

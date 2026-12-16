@@ -9995,7 +9995,6 @@ def _queued_prefix_state(entry):
 
 def _verify_with_lazy_replay(model, inputs, cache, sampler, greedy_rows = ()):
     verify, queued = model.speculative_verify_logits, None
-    # The lazy replay verifier also keeps the up-front state submission off a sparse tree's published index history.
     if any("_unsloth_pending" in vars(entry) or "_unsloth_index_history" in vars(entry) for entry in cache):
         body = getattr(model, "_speculative_verify", None)
         bound = getattr(verify, "__self__", None) is model and getattr(body, "__self__", None) is model
@@ -13723,7 +13722,7 @@ def _build_exact_verify_class(base, name, *cache_key):
                 if (rows := hidden.shape[1]) < wide:
                     input_ids = input_ids[:, :rows]
                     args = tuple(a[..., :rows] if isinstance(a, mx.array) and a.shape[-1] == wide else a for a in args)
-                    if (taps := getattr(_VERIFY_STATE, "layer_taps", None)) is not None:   # taken before the block narrowed
+                    if (taps := getattr(_VERIFY_STATE, "layer_taps", None)) is not None:
                         taps.hidden[:] = [h if h is None or h.shape[1] != wide else h[:, :rows] for h in taps.hidden]
             return (inner_layer or base._layer)(self, layer, hidden, input_ids, *args)
 
@@ -13841,7 +13840,6 @@ def _build_exact_verify_class(base, name, *cache_key):
                     _VERIFY_STATE.tree_selection = None
             else:
                 output = base._qsa_attention(self, attention, x, cache, position_ids, mask)
-            # The commit appends its path's index keys again, at their decode steps' positions (a sparse select's, anchor at 0).
             if sparse:   # the select's own rows: a slice of the published history would evaluate all of it
                 cache._unsloth_tree_index = vars(cache)["_unsloth_index_history"].open
             else:
@@ -17140,8 +17138,6 @@ def _qsa_index_prep_kernel():
 
 
 def _qsa_index_prep(indexer, qk, keys, ids, positions, gather, extra):
-    """`_qsa_tree_select`'s fp32 query heads and path blocks from one launch, where their first use matched its ops
-    bit for bit; None where it does not serve."""
     ratio, heads, width, rows = indexer.compress_ratio, indexer.n_heads, indexer.head_dim, qk.shape[1]
     rotary, q_norm, k_norm = indexer.rotary_emb, indexer.q_layernorm, indexer.k_layernorm
     language = sys.modules.get(_QSA_LANGUAGE)
@@ -17197,9 +17193,7 @@ def _qsa_index_prep(indexer, qk, keys, ids, positions, gather, extra):
     return query, path
 
 
-# A sparse tree's QSA index history as parts: an earlier history `base`, the rows committed since (`tail`), and an
-# unsettled verify's rows (`open`). The cache publishes their lazy concatenation, which tree rounds never evaluate.
-_QSA_HISTORY_FOLD = 1024   # tail rows that fold into the base
+_QSA_HISTORY_FOLD = 1024
 
 
 def _qsa_concat_positions(parts):
@@ -17235,8 +17229,6 @@ def _qsa_history_length(history):
 
 
 def _qsa_history(cache, owed = 0):
-    """`cache`'s parts while its index arrays are the ones they published, settling an open verify kept whole; else new
-    parts from the arrays as they are."""
     history, keys, positions = vars(cache).get("_unsloth_index_history"), cache.index_keys, cache.index_position_ids
     if history is not None and history.published[0] is keys and history.published[1] is positions:
         if history.open is not None:
@@ -17249,7 +17241,6 @@ def _qsa_history(cache, owed = 0):
 
 
 def _qsa_history_trimmed(cache, before):
-    """Settles an open verify by the length a trim left, or drops the parts if the trim cut into them."""
     history = vars(cache).get("_unsloth_index_history")
     if history is None:
         return
@@ -17264,7 +17255,6 @@ def _qsa_history_trimmed(cache, before):
 
 
 def qsa_history_append(cache, keys, positions):
-    """Appends committed index rows to `cache` as `update_indexer` does, without a whole-history copy where its parts hold."""
     if "_unsloth_index_history" not in vars(cache) or (history := _qsa_history(cache, keys.shape[1])).base[0] is None:
         return cache.update_indexer(keys, positions)
     history.open = (keys, positions)
@@ -17273,7 +17263,6 @@ def qsa_history_append(cache, keys, positions):
 
 
 def qsa_history_parts(cache, arrays):
-    """`arrays` (a cache state) with `cache`'s published index arrays replaced by the parts they concatenate."""
     history = vars(cache).get("_unsloth_index_history")
     if history is None or history.published[0] is not getattr(cache, "index_keys", None):
         return arrays
@@ -17288,14 +17277,13 @@ def _qsa_history_rows(history, start):
         if part is None:
             continue
         n = part[0].shape[1]
-        if start < n or not keys:   # the base's empty slice where only tail rows are left
+        if start < n or not keys:
             keys.append(part[0][:, min(start, n):])
             positions.append(part[1][..., min(start, n):])
         start = max(0, start - n)
     return (keys[0] if len(keys) == 1 else mx.concatenate(keys, axis = 1)), _qsa_concat_positions(positions)
 
 
-# Spare room in a cache's float32 copy of its pooled blocks, which a sparse tree's select extends rather than recasts.
 _QSA_BLOCKS32_SPARE = 2048
 
 
@@ -17312,8 +17300,6 @@ def _qsa_blocks32(cache, prior, fresh, blocks, first):
 
 
 def _qsa_tree_select(indexer, qk, cache, positions, tree, kernel = None):
-    """Each tree row's QSA picks over the committed prefix's pooled blocks, which the cache keeps as the pinned select
-    keeps them, and the blocks its own path completes from committed and path keys, which it never keeps."""
     ratio, heads, width, past, rows = indexer.compress_ratio, indexer.n_heads, indexer.head_dim, cache.offset, qk.shape[1]
     projected, qk = qk, qk.reshape(1, rows, heads + indexer.kv_heads, width)
     new = qk[:, :, heads:].squeeze(2)
@@ -17323,10 +17309,10 @@ def _qsa_tree_select(indexer, qk, cache, positions, tree, kernel = None):
     history, start = _qsa_history(cache), first * ratio
     keys, ids = _qsa_history_rows(history, start)
     keys, ids = mx.concatenate([keys, new], axis = 1), _qsa_concat_positions([ids, positions])
-    history.open = (new, positions)   # the verify's rows, until a commit or trim settles how many the cache keeps
+    history.open = (new, positions)
     _qsa_history_publish(cache, history)
     prior, fresh = blocks, None
-    if shared > first:   # complete prefix blocks no select pooled yet, as after a commit completed one
+    if shared > first:
         fresh = _qsa_pool(indexer, keys[:, : (shared - first) * ratio].reshape(1, shared - first, ratio, width),
                           ids[..., mx.arange(0, shared - first) * ratio], keys.dtype)
         blocks = mx.concatenate([blocks, fresh], axis = 2) if first else fresh
@@ -17353,7 +17339,7 @@ def _qsa_tree_select(indexer, qk, cache, positions, tree, kernel = None):
     if extra and not (fused and kernel):
         scores, own = mx.concatenate([scores, own.transpose(2, 1, 0, 3)], axis = -1), None
     if kernel:
-        picks = attention.select_blocks(scores, complete, topk, width, own)   # ascending
+        picks = attention.select_blocks(scores, complete, topk, width, own)
     else:
         scores = mx.sum(mx.maximum(scores, 0), axis = 1) / math.sqrt(width)
         scores = mx.where(mx.arange(scores.shape[-1])[None, None] < complete[..., None], scores, -mx.inf)
@@ -17363,32 +17349,28 @@ def _qsa_tree_select(indexer, qk, cache, positions, tree, kernel = None):
 
 
 def _qsa_tree_meta(tree, past, rows, ratio):
-    """A tree's path metadata at `past`, built once for the QSA layers of one verify."""
     held = getattr(_VERIFY_STATE, "qsa_tree_meta", None)
     if held is not None and held[0] is tree and held[1] == (past, rows, ratio):
         return held[2]
     shared = past // ratio
-    extra = (past + rows) // ratio - shared   # blocks a path of up to `rows` tokens completes; `complete` masks each row's
+    extra = (past + rows) // ratio - shared
     gather = None
     if extra:
-        # Each such block's tokens: committed below `past`, past it the row's own path row at that depth.
         tokens = shared * ratio + mx.arange(extra * ratio)
         depth = mx.minimum(mx.maximum(tokens - past, 0)[None], tree.depth[:, None])
         gather = mx.where(tokens[None] < past, tokens[None], past + mx.take_along_axis(tree.path, depth, axis = 1))
     ends = (past + tree.depth + 1)[None]
-    # One specialization per width: a narrowed tree keeps its offered tree's path columns, none past its own depth.
     table = tree.path[:, :rows].astype(mx.int32)
     if table.shape[1] < rows:
         table = mx.pad(table, [(0, 0), (0, rows - table.shape[1])])
     meta = SimpleNamespace(gather = gather, ends = ends, complete = ends // ratio, table = mx.contiguous(table),
                            past = mx.array([past], mx.int32))
-    _VERIFY_STATE.qsa_tree_meta = (tree, (past, rows, ratio), meta)   # holding `tree` keeps its identity unique
+    _VERIFY_STATE.qsa_tree_meta = (tree, (past, rows, ratio), meta)
     return meta
 
 
 def _qsa_tree_attention(queries, keys, values, scale, selection):
-    """Each tree row's indexed QSA attention, as its path's chain row attends with the same picks: bit for bit on mlx-vlm's
-    kernel, or to rounding on the split kernel where admitted."""
+    """Each tree row's QSA attention, as its path's chain row attends with the same picks: bit for bit on mlx-vlm's kernel, or to rounding on the split kernel where admitted."""
     kernels, ratio = sys.modules[_QSA_KERNELS], selection.block_size
     batch, heads, rows, dim = queries.shape
     topk = selection.selected_blocks.shape[-1]
