@@ -6873,7 +6873,6 @@ def _unpatch_modeling_file(modeling_file, model_location = None):
             pass
 
 
-@_compile_versions_scope
 def _unsloth_num_gpus_used(model):
     """Accelerators holding the model's parameters, for the training banner. Host RAM (16-bit masters an int8 /
     fp8 LoRA base offloads) and meta tensors are not GPUs; a CPU-only run still reports 1."""
@@ -6885,6 +6884,7 @@ def _unsloth_num_gpus_used(model):
     return max(len(devices), 1)
 
 
+@_compile_versions_scope
 def unsloth_compile_transformers(
     model_type: str = "llama",
     sdpa_dynamic_mask: bool = True,

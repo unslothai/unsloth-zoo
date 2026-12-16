@@ -96,3 +96,18 @@ def test_patched_training_loop_uses_the_helper(tmp_path):
     assert payload["name"] == "_fast_inner_training_loop"
     assert payload["uses_helper"], payload
     assert payload["helper_result"] == 1, payload
+
+
+def test_compile_entry_point_keeps_versions_scope():
+    """The helper sits right above unsloth_compile_transformers; the versions-scope decorator must stay on the
+    entry point, else every generated module re-reads package metadata per file."""
+    import ast
+
+    tree = ast.parse(open(COMPILER, encoding = "utf-8").read())
+    decorators = {
+        node.name: [getattr(d, "id", None) for d in node.decorator_list]
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+    }
+    assert "_compile_versions_scope" in decorators["unsloth_compile_transformers"]
+    assert decorators["_unsloth_num_gpus_used"] == []
