@@ -108,3 +108,27 @@ def test_lm_head_input_never_reads_a_packed_heads_weight():
 
     hidden = torch.randn(2, 4, dtype = torch.float16)
     assert lm_head_input(hidden, Packed()) is hidden
+
+
+def test_lm_head_input_reads_the_resident_base_weight_of_a_wrapper():
+    from unsloth_zoo.fused_losses.forward_adapter import lm_head_input
+
+    class Wrapper(torch.nn.Module):
+        def __init__(self, base):
+            super().__init__()
+            self.original_module = base
+
+        @property
+        def weight(self):
+            raise AssertionError("the wrapper's merged weight was built")
+
+    class Lora(torch.nn.Module):
+        def __init__(self, base):
+            super().__init__()
+            self.base_layer = base
+
+    hidden = torch.randn(2, 4, dtype = torch.float16)
+    head = Wrapper(Lora(torch.nn.Linear(4, 4, bias = False)))
+    assert lm_head_input(hidden, head).dtype == torch.float32
+    same = Wrapper(torch.nn.Linear(4, 4, bias = False).half())
+    assert lm_head_input(hidden, same) is hidden

@@ -62,11 +62,17 @@ def lm_head_input(hidden_states, lm_head):
     float16 RMSNorm while a full finetune keeps lm_head in float32, so a plain forward outside autocast raised
     `expected mat1 and mat2 to have the same dtype`. Under autocast F.linear recasts both operands itself, so the
     input passes as is there (a cast first would add a copy and could round twice); other heads pass as is."""
-    # A packed head decodes on .weight and casts in its own forward.
-    weight = None if packed_lm_head(lm_head) is not None else getattr(lm_head, "weight", None)
+    # Resident base weight, as _module_head_ce_loss reads it: a TrainableTokensWrapper's .weight builds the merged
+    # [V, H] weight and a packed head decodes on .weight (it casts in its own forward).
+    base = getattr(lm_head, "original_module", None)
+    base = lm_head if base is None else base
+    while getattr(base, "base_layer", None) is not None:
+        base = base.base_layer
+    weight = None if packed_lm_head(base) is not None else getattr(base, "weight", None)
     if (
         weight is None
         or not isinstance(hidden_states, torch.Tensor)
+        or type(weight) not in (torch.Tensor, torch.nn.Parameter)
         or hidden_states.dtype == weight.dtype
         or weight.dtype not in (torch.float16, torch.bfloat16, torch.float32)
         or not hidden_states.is_floating_point()
