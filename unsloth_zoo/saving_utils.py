@@ -977,7 +977,12 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
             if not _has_active_adapter(module): _untargeted_keys.add(name)
 
         elif name.endswith(".base_layer"):
-            lora_weights[name[:-len(".base_layer")]].module = module
+            # A TrainableTokensLayer (standalone TrainableTokensConfig, or trainable_token_indices) writes its base
+            # table with the active adapter's trained rows; its base_layer alone is the untrained table.
+            tokens = _active_trainable_tokens_weight(inner_model.get_submodule(name[:-len(".base_layer")]))
+            lora_weights[name[:-len(".base_layer")]].module = module if tokens is None else types.SimpleNamespace(
+                weight = tokens, bias = getattr(module, "bias", None),
+            )
             # bnb loads Conv1D as (out, in) Linear4bit/8bitLt and PEFT then drops fan_in_fan_out; the checkpoint stays (in, out).
             if _is_conv1d_layout(module): lora_weights[name[:-len(".base_layer")]].fan_in_fan_out = True
             module_count += 1
@@ -1225,6 +1230,19 @@ def _get_bias_overrides(biases, safetensor_keys, model_class_name):
             bias = converted.get(module_key[:-len(".linear")])
         if bias is not None: overrides[key] = bias
     return overrides
+pass
+
+def _active_trainable_tokens_weight(module):
+    # PEFT's TrainableTokensLayer: base table with the active adapters' rows, or None (none active, or merged in).
+    deltas = getattr(module, "trainable_tokens_delta", None)
+    if deltas is None or not callable(getattr(module, "get_merged_weights", None)): return None
+    if getattr(module, "disable_adapters", False) or getattr(module, "merged", False): return None
+    active = getattr(module, "active_adapters", None)
+    active = [active] if isinstance(active, str) else list(active or ())
+    active = [name for name in active if name in deltas]
+    if not active: return None
+    with torch.no_grad():
+        return module.get_merged_weights(active).detach()
 pass
 
 def _untargeted_vocab_modules(base_model, lora_weights, tie_word_embeddings):
