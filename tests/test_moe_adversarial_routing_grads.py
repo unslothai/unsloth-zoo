@@ -223,6 +223,21 @@ def _setup(device, monkeypatch, backend):
     MU._TRITON_GROUPED_MM_POLICY.clear()
     if extra == "cpu_latch" and device == "cpu":
         _grouped_on_cpu(monkeypatch)
+    if backend == "grouped_recompute":
+        # _base_is_recomputable also needs torch._grouped_mm (absent on CPU and T4); waive only that check, and
+        # count the recompute backward so a silent fallback to the pinned path fails.
+        plain_recomputable, plain_backward = MU._base_is_recomputable, MU._GroupedMMRecompute.backward
+
+        def recomputable(source):
+            with monkeypatch.context() as m:
+                m.setattr(MU, "_check_torch_grouped_mm_supported", lambda *a, **k: True)
+                return plain_recomputable(source)
+
+        def backward(ctx, grad_output):
+            ENGAGED["recompute"] = ENGAGED.get("recompute", 0) + 1
+            return plain_backward(ctx, grad_output)
+        monkeypatch.setattr(MU, "_base_is_recomputable", recomputable)
+        monkeypatch.setattr(MU._GroupedMMRecompute, "backward", staticmethod(backward))
     if extra == "det_gather":
         # gather_routed_rows takes _RoutedRowGather only under torch.compile; force it eagerly so its backward runs.
         plain = MU.gather_routed_rows
@@ -265,7 +280,9 @@ def _engaged(monkeypatch, backend, fwd):
     return fwd
 
 
-def _require_engaged(backend):
+def _require_engaged(backend, mode = "lora"):
+    if backend == "grouped_recompute" and mode == "lora":
+        assert ENGAGED.get("recompute"), "the frozen-base recompute backward never ran"
     if backend == "grouped_det_gather":
         assert ENGAGED.get("det_gather"), "the fixed-order routed row gather never ran"
     if backend.startswith("grouped_triton") or backend == "unsloth_triton":
@@ -334,7 +351,7 @@ def _check(device, monkeypatch, backend, layout, mode, routing, dtype, tol):
                    None if lora0 is None else [p.to(device) for p in lora0], gy, dtype)
     finally:
         H, I = dims
-    _require_engaged(backend)
+    _require_engaged(backend, mode)
     names = ["out", "dX", "d_routing_weights"]
     for name, a, b in zip(names, got[:3], ref[:3]):
         assert a is not None, name
