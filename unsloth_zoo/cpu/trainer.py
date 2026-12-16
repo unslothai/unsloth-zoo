@@ -2231,7 +2231,7 @@ def _prompt_tokenizer(dataset, tokenizer, formatting_func):
 
 def _clip_packed_lengths(example, limit, keep_end):
     lengths = example["seq_lengths"]
-    lengths = lengths.tolist() if hasattr(lengths, "tolist") else lengths  # torch / numpy formatted datasets
+    lengths = lengths.tolist() if hasattr(lengths, "tolist") else lengths
     if not lengths or len(example["input_ids"]) <= limit or sum(lengths) != len(example["input_ids"]):
         return {"seq_lengths": lengths}
     kept, left = [], limit
@@ -2245,7 +2245,7 @@ def _clip_packed_lengths(example, limit, keep_end):
 
 @functools.lru_cache(maxsize = 1)
 def _trl_collator_truncates():
-    # TRL 1.0 - 1.7 keep rows whole and cut them in the collator, which reads seq_lengths only when padding-free.
+    # TRL 1.0 - 1.7 keep rows whole and truncate them in the collator.
     try:
         from trl.trainer.sft_trainer import DataCollatorForLanguageModeling
     except Exception:
@@ -2254,9 +2254,7 @@ def _trl_collator_truncates():
 
 
 def _clip_packed_rows(dataset, args, packing):
-    """TRL cuts input_ids / labels of a pre-packed row (trl pack_dataset) to max_length but keeps its document
-    lengths, so the collator builds position_ids for the uncut row (IndexError, or shifted labels when padded). The
-    GPU route leaves such rows uncut; here the lengths are cut with the tokens, keeping max_length."""
+    """Cut seq_lengths to max_length with the tokens, or the collator builds position_ids for the uncut row."""
     columns = getattr(dataset, "column_names", None) or ()
     limit = getattr(args, "max_length", None)
     if (

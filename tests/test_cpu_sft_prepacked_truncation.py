@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A dataset packed ahead of SFTTrainer (trl pack_dataset) and cut to a smaller max_length on CPU: the document
-lengths must be cut with the tokens, or the collator builds position_ids for the uncut row."""
-
 import dataclasses
 
 import pytest
@@ -73,12 +70,10 @@ def test_prepacked_rows_cut_their_document_lengths(tmp_path, mode, pad_to_multip
     row = trainer.train_dataset[0]
     from unsloth_zoo.cpu.trainer import _trl_collator_truncates
     if _trl_collator_truncates():
-        # TRL 1.0 - 1.7 keep the row whole and cut it in the collator: the lengths must stay with the uncut row.
         assert len(row["input_ids"]) == sum(row["seq_lengths"]) == 126
         width = -(-cap // pad_to_multiple_of) * pad_to_multiple_of if pad_to_multiple_of else cap
         assert trainer.data_collator([row])["input_ids"].shape[1] == width
         return
-    # Reference: the owner of every kept token, counted per document.
     cut = slice(-cap, None) if mode == "keep_end" else slice(None, cap)
     owners = [k for k, doc in enumerate(docs) for _ in doc][cut]
     expected = [owners.count(k) for k in sorted(set(owners))]
