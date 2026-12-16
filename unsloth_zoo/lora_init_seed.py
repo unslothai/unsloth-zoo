@@ -14,7 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Default LoRA init seed for get_peft_model(random_state = None); importing it needs neither torch nor mlx."""
+"""Default LoRA init seed for get_peft_model(random_state = None); importing it must not require torch or mlx."""
 
 import contextlib
 import functools
@@ -35,7 +35,6 @@ _lock = threading.Lock()
 _calls = [0]
 _local = threading.local()
 
-# Accelerator modules whose generators torch.manual_seed / transformers.set_seed seed besides torch's CPU one.
 _TORCH_DEVICE_MODULES = ("cuda", "xpu", "npu", "mlu", "musa", "hpu", "mps")
 
 
@@ -47,7 +46,6 @@ def next_default_lora_seed():
 
 
 def reset_default_lora_seed_counter():
-    """Tests only: restart the omitted-seed counter, as in a fresh process."""
     with _lock:
         _calls[0] = 0
 
@@ -98,7 +96,7 @@ def _preserve_torch_rng():
                 continue
             if hasattr(module, "get_rng_state_all"):
                 device_states.append((module.set_rng_state_all, module.get_rng_state_all()))
-            else:  # torch.mps has a single generator
+            else:
                 device_states.append((module.set_rng_state, module.get_rng_state()))
         except Exception:
             continue
@@ -148,13 +146,13 @@ def seed_default_lora_init(fn = None, *, backend = "torch"):
     @functools.wraps(fn)
     def get_peft_model(*args, **kwargs):
         depth = getattr(_local, "depth", 0)
-        if depth:  # an outer get_peft_model already chose and scoped the seed
+        if depth:
             return fn(*args, **kwargs)
         if has_parameter:
             try:
                 bound = signature.bind_partial(*args, **kwargs)
             except TypeError:
-                return fn(*args, **kwargs)  # let the body raise its own error
+                return fn(*args, **kwargs)
             random_state = bound.arguments.get("random_state", default)
         else:
             bound = None

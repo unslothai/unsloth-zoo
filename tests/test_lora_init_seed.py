@@ -172,13 +172,11 @@ def test_mlx_backend_restores_a_writable_key_and_tolerates_a_read_only_one(monke
     assert seen == [LORA_INIT_BASE_SEED]
     assert random.getstate() == before
     assert key[0] == ("caller-key" if writable else f"seeded-{LORA_INIT_BASE_SEED}")
-    # A signature default (3407 here) counts as given, so no counter seed is drawn.
     get_peft_model(None)
     assert seen == [LORA_INIT_BASE_SEED, 3407]
 
 
 def test_single_generator_device_module_is_restored(monkeypatch):
-    # torch.manual_seed also reseeds MPS, which has get_rng_state / set_rng_state but no *_all variants.
     restored = []
     import torch.mps
 
@@ -193,7 +191,6 @@ def test_single_generator_device_module_is_restored(monkeypatch):
 
 
 def test_an_uninitialized_cuda_stays_uninitialized_and_keeps_its_queued_seed(monkeypatch):
-    # CPU route on a GPU host: snapshotting CUDA RNG would initialize CUDA; the body's seed must not stay queued.
     import torch.cuda
 
     tracker = type(torch.cuda._lazy_seed_tracker)()
