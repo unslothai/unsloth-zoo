@@ -473,7 +473,6 @@ class DraftController:
         self._priced_round: tuple[int, float] | None = None
 
     _PRIOR_ACCEPTANCE = 0.7
-    # Plain-step priors: round sync, verified row, drafter forward per draft, cheaper catch-up.
     _ROUND_OVERHEAD = 1.2
     _VERIFY_SLOPE = 0.03
     _DRAFT_SLOPE = 0.25
@@ -622,8 +621,7 @@ class DraftController:
         return length if state.remaining is None else max(0, min(length, state.remaining - 1))
 
     def _round_at(self, width: int, rows: Sequence[RowState], floor: int = 0) -> RoundPlan:
-        # Drafting rows add tokens and their own forward to one shared verify. Scored at the
-        # nominal width, so the first row to draft does not carry the whole widening alone.
+        # Scored at the nominal width, so the first row to draft does not carry the whole widening alone.
         base, options = [], []
         prefetch = self._prefetch_seconds(rows, width)
         for i, state in enumerate(rows):
@@ -1052,9 +1050,7 @@ class DraftController:
         confidences: Sequence[Sequence[float] | None] | None = None,
         cycle_seconds: float | None = None,
     ) -> None:
-        """Accounting: accepted[i] counts row i's drafts; split rounds time parts apart; fused
-        rounds measure the drafting they hid; first_use rounds update no cost, width unmeasured;
-        trim rounds calibrate verified drafts."""
+        """accepted[i] counts row i's accepted drafts; first_use rounds update no cost."""
         self._plan_epoch += 1
         bucket = _bucket(len(rows))
         alpha = self.acceptance_alpha
@@ -1490,9 +1486,6 @@ class SizedTreeBudget:
         self._spent.update(self._cost(rows), self.RATE_ALPHA)
 
 
-# Speculative decoding engine over an mlx-vlm model: verify rounds and plain windows for B rows.
-
-
 _U64 = (1 << 64) - 1
 
 
@@ -1825,7 +1818,7 @@ def _buffer_budget(**floors):
         return nullcontext()
     try:
         raised = {name: max(_mlx_buffer_setting(name), floor) for name, floor in floors.items()}
-    except (RuntimeError, ValueError):   # Metal built in but no reachable GPU
+    except (RuntimeError, ValueError):
         return nullcontext()
     return mx.config.scoped_update(**raised)
 
