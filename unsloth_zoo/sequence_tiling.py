@@ -88,13 +88,12 @@ pass
 try:
     from torch.utils.checkpoint import CheckpointPolicy as _CheckpointPolicy
     from torch.utils.checkpoint import create_selective_checkpoint_contexts as _selective_contexts
-except ImportError:   # torch < 2.5
+except ImportError:
     _CheckpointPolicy = _selective_contexts = None
 
 
 def _keep_moe_routing(ctx, op, *args, **kwargs):
-    # The MoE checkpoint routing op's output is the forward's routing: save it, as a recompute in the compiled backward
-    # would run the op past its checkpoint replay and take the backward graph's own top-k.
+    # Save the routing op's output: a recompute in the compiled backward would take the graph's own top-k instead.
     route = getattr(getattr(torch.ops, "unsloth_zoo", None), "moe_checkpoint_route", None)
     if route is not None and op is route.default:
         return _CheckpointPolicy.MUST_SAVE

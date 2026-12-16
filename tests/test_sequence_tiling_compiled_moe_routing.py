@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Sequence tiling traced by a user fullgraph compile ("unroll"): each tile is a checkpoint higher order op, which the
-compiled backward recomputes. That recompute must not run the MoE routing again past the checkpoint replay: the
-gradient has to go through the experts the first (no-grad) pass picked."""
+"""Unrolled tiles are checkpoint HOPs; the compiled backward's recompute must reuse the first pass's routing."""
 
 import os
 import sys

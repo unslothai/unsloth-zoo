@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""use_gradient_checkpointing = True, and "unsloth" below 512 tokens, run torch's reentrant checkpoint instead of
-Unsloth's. Its recompute must still differentiate the experts the first (no-grad) pass picked."""
+"""Torch's reentrant checkpoint, run by use_gradient_checkpointing = True or by "unsloth" under 512 tokens."""
 
 import os
 import sys
@@ -41,7 +40,7 @@ def _torch_checkpoint_function():
 
 @pytest.fixture(autouse = True)
 def _torch_reentrant(monkeypatch):
-    # Torch's own reentrant Function, as after unpatch_unsloth_smart_gradient_checkpointing on main.
+    # Torch's own CheckpointFunction, not one an earlier test wrapped with routing frames.
     monkeypatch.setattr(torch_checkpoint, "CheckpointFunction", _torch_checkpoint_function())
     monkeypatch.delenv("UNSLOTH_MOE_GC_SAME_ROUTING", raising = False)
     MOE_GC_ROUTING_STATS.clear()
@@ -73,7 +72,6 @@ def test_reentrant_recompute_takes_the_first_pass_experts():
 
 
 def test_unpatching_unsloth_checkpoint_installs_the_routing_frames():
-    # The path use_gradient_checkpointing = True and "unsloth" below 512 tokens take.
     gcm.unpatch_unsloth_smart_gradient_checkpointing()
     assert getattr(torch_checkpoint.CheckpointFunction, "_unsloth_routing", False)
     gcm.patch_checkpoint_function_routing()   # idempotent
@@ -81,7 +79,6 @@ def test_unpatching_unsloth_checkpoint_installs_the_routing_frames():
 
 
 def test_torch_reentrant_alone_differentiates_the_recompute_experts():
-    # Without the frames (main) the grad-mode swing reaches the expert grads: the check above can fail.
     x = _x()
     _, ref_experts, _ = _reference(0, x)
     grads = _run(ToyMoE(0), x)

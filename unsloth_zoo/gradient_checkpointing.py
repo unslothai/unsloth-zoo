@@ -1272,16 +1272,13 @@ def moe_checkpoint_routing(module, top_k_index, top_k_weights):
 
 
 def moe_checkpoint_router_logits(module, logits):
-    """Router logits for an MoE layer whose top-k runs in code Unsloth does not patch (transformers 4.x blocks).
-
-    In a gradient checkpoint replay these carry the first pass's values, so the unpatched top-k picks the experts
-    and weights the loss used, with the replay's gradient passed straight through (the same function of the same
-    input, so it is exact). Everywhere else they are ``logits`` itself. Training mode only."""
+    """Router logits for an unpatched top-k. In a checkpoint replay they are the first pass's values,
+    with the gradient passed straight through."""
     if not isinstance(logits, torch.Tensor) or not logits.is_floating_point() or logits.dim() < 2 \
             or not getattr(module, "training", False):
         return logits
     grad_mode = torch.is_grad_enabled()
-    empty = logits.new_empty(logits.shape[:-1] + (0,))   # the entry's weights slot: unused here
+    empty = logits.new_empty(logits.shape[:-1] + (0,))
     if not torch.compiler.is_compiling():
         _, found = _checkpoint_route_found(logits, empty, grad_mode)
         if found is None:
@@ -3659,8 +3656,6 @@ pass
 
 
 def _routing_checkpoint_function(base):
-    """``base`` (torch's reentrant CheckpointFunction) with the MoE routing frame Unsloth's own checkpoint keeps: the
-    first (no-grad) pass stores each MoE layer's routing, the recompute in backward reuses it."""
     class UnslothRoutingCheckpointFunction(base):
         _unsloth_routing = True
 
@@ -3680,9 +3675,7 @@ def _routing_checkpoint_function(base):
 
 
 def patch_checkpoint_function_routing():
-    """torch's reentrant checkpoint (use_gradient_checkpointing = True, or "unsloth" below 512 tokens, which drops
-    the offloading checkpoint) keeps MoE routing frames too, so its recompute differentiates the experts the
-    forward picked. Idempotent; leaves UnslothCheckpointFunction (which has its own frames) in place."""
+    """Adds MoE routing frames to torch's CheckpointFunction; idempotent, and skips UnslothCheckpointFunction."""
     checkpoint_module = torch.utils.checkpoint
     current = getattr(checkpoint_module, "CheckpointFunction", None)
     if current is None or getattr(current, "_unsloth_routing", False) \

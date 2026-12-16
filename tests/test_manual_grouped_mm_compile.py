@@ -84,8 +84,7 @@ def test_autocast_dtype_matches_eager(x_dtype, w_dtype):
 @needs_op
 @pytest.mark.parametrize("backend", ["eager", "aot_eager"])
 def test_compiled_training_keeps_the_routing_guard_under_checkpoint_replay(backend, monkeypatch):
-    # The guard lives in the manual loop: pin that path, else a CUDA host whose torch._grouped_mm works sends these
-    # CPU tensors to the native op (no guard) and the test reads the host, not the guard.
+    # Pin the manual loop (it holds the guard); a working torch._grouped_mm would bypass it.
     monkeypatch.setattr(M, "_check_torch_grouped_mm_supported", lambda *args, **kwargs: False)
     monkeypatch.setattr(M, "_triton_grouped_mm_wanted", lambda *args, **kwargs: False)
     seen = {"n": 0}

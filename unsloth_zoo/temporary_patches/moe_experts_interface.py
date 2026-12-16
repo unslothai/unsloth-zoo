@@ -227,7 +227,6 @@ def interface_route_reads_stash(module) -> bool:
 
 
 def _checkpoint_routing(module, top_k_index, top_k_weights):
-    """The first pass's routing in a gradient checkpoint replay, for experts paths that skip forward_moe_backend."""
     # Imported at call time, as forward_moe_backend does: the compiled cache copies these functions.
     try:
         from unsloth_zoo.gradient_checkpointing import moe_checkpoint_routing

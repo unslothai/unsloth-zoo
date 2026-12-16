@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The 'unsloth' experts implementation hands dense experts without expert LoRA (full finetuning, attention-only
-LoRA) and experts with their own gate to transformers' kernels; the checkpoint replay must still differentiate the
-experts the first pass picked, as forward_moe_backend does."""
+"""Dense (no expert LoRA) and own-gate experts skip forward_moe_backend: their replay must keep first-pass routing."""
 
 import os
 
@@ -44,8 +42,6 @@ T, H, I, E, K = 24, 8, 8, 6, 2   # torch._grouped_mm wants 16-byte strides
 
 
 class CustomGateExperts(modeling.OlmoeExperts):
-    """Its own _apply_gate: the dispatcher sends it to transformers' grouped_mm or the eager forward."""
-
     def _apply_gate(self, gate_up_out):
         gate, up = gate_up_out.chunk(2, dim = -1)
         return torch.nn.functional.silu(gate) * up * 0.5
@@ -61,7 +57,6 @@ class Layer(torch.nn.Module):
             for p in self.experts.parameters():
                 p.copy_(torch.randn(p.shape, generator = g) * 0.3)
         self.router = torch.nn.Parameter(torch.randn(H, E, generator = g))
-        # Added to the logits only in grad mode: many tokens pick other experts in the replay.
         self.register_buffer("swing", torch.randn(E, generator = g) * 3.0)
         self.flip_in_grad_mode = flip_in_grad_mode
 
@@ -100,7 +95,6 @@ def test_replay_takes_the_first_pass_experts(experts_cls, checkpointer, monkeypa
         calls["n"] += 1
         return backend(*args, **kwargs)
 
-    # These experts must take the paths that skip forward_moe_backend (which has its own replay).
     monkeypatch.setattr(mei._moe_utils_module(), "_CACHED_FORWARD_MOE_BACKEND", no_backend)
     torch.manual_seed(0)
     x = torch.randn(T, H)
@@ -115,7 +109,6 @@ def test_replay_takes_the_first_pass_experts(experts_cls, checkpointer, monkeypa
 
 
 def test_kill_switch_shows_the_swing_moves_the_expert_grads(monkeypatch):
-    # The check above can fail: without the replay the swing reaches the expert grads.
     monkeypatch.setenv("UNSLOTH_MOE_GC_SAME_ROUTING", "0")
     torch.manual_seed(0)
     x = torch.randn(T, H)

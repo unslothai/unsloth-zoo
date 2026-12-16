@@ -14,10 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Rollout routing replay (R3) under torch's reentrant checkpoint (use_gradient_checkpointing = True, or "unsloth"
-below 512 tokens). The rollout replay finds a recompute's forward by its natural routing; a recompute that routes
-naturally differently from the first pass would fall back to natural experts. The checkpoint routing frame keeps the
-first pass's (forced) experts, so the gradients equal the unchecked run's."""
+"""R3 rollout replay under torch's reentrant checkpoint: a recompute routing differently keeps the forced experts."""
 
 import os
 import sys
@@ -55,7 +52,6 @@ def _run(checkpointing, swing):
             delta = torch.randn(m.config.hidden_size, generator = torch.Generator().manual_seed(7)) * 3.0
 
             def pre(mod, args, delta = delta):
-                # Grad mode only: the recompute's router sees a moved input, so its natural routing differs.
                 if torch.is_grad_enabled():
                     return (args[0] + delta.to(args[0].dtype),) + tuple(args[1:])
             layer.mlp.gate.register_forward_pre_hook(pre, prepend = True)
@@ -65,8 +61,7 @@ def _run(checkpointing, swing):
     ids = SEQUENCES[0][0] + SEQUENCES[0][1]
     logits = m(input_ids = torch.tensor([ids])).logits
     logits.float().pow(2).mean().backward()
-    # The last layer's experts: earlier layers also get the router input gradient, which the replay takes only for
-    # tokens whose recompute picked the same expert set (moe_checkpoint_routing's blend rule), so they differ by design.
+    # Last layer only: earlier layers differ by design (router-input gradient only where the same experts were picked).
     return logits.detach(), {
         n: p.grad.clone() for n, p in m.model.layers[-1].mlp.experts.named_parameters() if p.grad is not None
     }
@@ -86,7 +81,6 @@ def test_divergent_recompute_keeps_the_rollout_experts(replay, monkeypatch):
 
 
 def test_without_the_frames_the_divergent_recompute_loses_the_rollout_experts(replay, monkeypatch):
-    # Main's torch reentrant checkpoint: the check above can fail.
     patch_qwen3_moe()
     monkeypatch.setattr(torch_checkpoint, "CheckpointFunction", _torch_checkpoint_function())
     _, ref_experts = _run(checkpointing = False, swing = False)

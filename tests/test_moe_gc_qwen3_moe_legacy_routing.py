@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""transformers < 5 Qwen3-MoE: Unsloth's sparse block forward (ModuleList experts) must replay the first pass's
-routing inside a gradient checkpoint, as forward_moe_backend does on transformers 5."""
-
 import os
 
 import pytest
@@ -40,8 +37,6 @@ T, H, E, K = 24, 16, 6, 2
 
 
 class SwingGate(torch.nn.Linear):
-    """Router whose logits move only in grad mode: the replay picks other experts for many tokens."""
-
     def forward(self, x):
         out = super().forward(x)
         if self.swing is not None and torch.is_grad_enabled():
@@ -52,7 +47,7 @@ class SwingGate(torch.nn.Linear):
 def _block(swing):
     patch_qwen3_moe()
     code = modeling.Qwen3MoeSparseMoeBlock.forward.__code__
-    assert "router_forward" in code.co_names + code.co_freevars   # Unsloth's forward, not transformers'
+    assert "router_forward" in code.co_names + code.co_freevars
     torch.manual_seed(0)
     config = modeling.Qwen3MoeConfig(hidden_size = H, moe_intermediate_size = 8, num_experts = E,
                                      num_experts_per_tok = K, norm_topk_prob = True)
@@ -88,7 +83,7 @@ def test_replay_takes_the_first_pass_experts(checkpointer):
     grads = _run(_block(swing = True), x, checkpointer)
     assert MOE_GC_ROUTING_STATS["stored"] == 1 and MOE_GC_ROUTING_STATS["reused"] == 1, MOE_GC_ROUTING_STATS
     assert MOE_GC_ROUTING_STATS["mismatch"] == 0
-    assert set(grads) == set(reference), (sorted(grads), sorted(reference))   # the same experts get gradients
+    assert set(grads) == set(reference), (sorted(grads), sorted(reference))
     for name, ref in reference.items():
         torch.testing.assert_close(grads[name], ref, msg = lambda m, name = name: f"{name}: {m}")
 

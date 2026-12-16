@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""transformers 4.x MoE blocks route inside their own forward: a gradient checkpoint replay must still differentiate
-the experts the first (no-grad) pass picked. The router is made to route differently only in grad mode, so without
-the replay the expert gradients move."""
-
 import importlib
 import os
 
@@ -80,7 +76,6 @@ def _build(block_name, swing):
     router = _router(block, path)
     assert getattr(router, "_unsloth_router_replay", False), "the patched __init__ installs the replay hook"
     if swing:
-        # Registered after the replay hook: the swing reaches the replay's router output, as compile rounding would.
         weight = router.weight
         bump = torch.randn(weight.shape[0], generator = torch.Generator().manual_seed(1)) * 4.0
 
@@ -92,9 +87,9 @@ def _build(block_name, swing):
             if kind == "scores_indices":
                 scores, index = output
                 return scores.roll(1, dims = -1), (index + 1) % E
-            index, weights = output   # a different expert set in grad mode
+            index, weights = output
             return (index + 1) % E, weights
-        # A pre-replay position: prepend so the replay hook sees the swung output.
+        # Prepended: the replay hook must see the swung output.
         router.register_forward_hook(swing_logits, prepend = True)
     block.train()
     return block
@@ -131,12 +126,11 @@ def test_replay_takes_the_first_pass_experts(block_name, checkpointer):
     reference = _run(_build(block_name, swing = False), _x(), None)
     MOE_GC_ROUTING_STATS.clear()
     grads = _run(_build(block_name, swing = True), _x(), checkpointer)
-    # One entry per routing call: a block whose own forward also replays (patch_qwen3_moe, when another test in
-    # this process applied it) stores a second one.
+    # One entry per routing call; patch_qwen3_moe's own forward replay adds a second when an earlier test applied it.
     assert MOE_GC_ROUTING_STATS["stored"] >= 1, MOE_GC_ROUTING_STATS
     assert MOE_GC_ROUTING_STATS["reused"] == MOE_GC_ROUTING_STATS["stored"], MOE_GC_ROUTING_STATS
     assert MOE_GC_ROUTING_STATS["mismatch"] == 0
-    assert set(grads) == set(reference), sorted(set(grads) ^ set(reference))   # the same experts get gradients
+    assert set(grads) == set(reference), sorted(set(grads) ^ set(reference))
     for name, ref in reference.items():
         torch.testing.assert_close(grads[name], ref, msg = lambda m, name = name: f"{name}: {m}")
 
