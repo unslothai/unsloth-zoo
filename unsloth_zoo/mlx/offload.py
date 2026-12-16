@@ -71,7 +71,7 @@ _TRANSPORT = {np.dtype(np.uint16): mx.uint16, np.dtype(np.float16): mx.float16, 
 # A forward that lists its fills here gets a lookup of at most this many rows staged instead of read at once, and
 # lists in `held` the submissions it defers until they are read.
 STAGED_FILLS = threading.local()
-_STAGED_ROWS = 1024  # a 64-token verify block of Qwen4's 16 n-gram heads
+_STAGED_ROWS = 1024
 _STAGING = threading.local()
 
 
@@ -151,7 +151,6 @@ def read_staged():
     held, STAGED_FILLS.fills, STAGED_FILLS.held = getattr(STAGED_FILLS, "held", None), None, None
     start, spin = time.perf_counter(), None
     try:
-        # A plain step's read already runs beside the step before it.
         spin = None if getattr(STAGED_FILLS, "plain_step", True) else _awake()
         for fill in fills:
             fill()
@@ -205,7 +204,7 @@ def _read_all(fd, view, offset):
         block = getattr(_blocks, "buffer", None)
         if block is None or len(block) < size:
             block = _blocks.buffer = mmap.mmap(-1, size)
-        _pread_into(fd, memoryview(block)[:size], start, need)  # a block past the file's end reads short
+        _pread_into(fd, memoryview(block)[:size], start, need)
         view[:] = block[offset - start:need]
         return
     _pread_into(fd, view, offset, len(view))
@@ -221,8 +220,7 @@ def _pread_into(fd, view, offset, need):
 
 
 def read_ranges(jobs, alongside = ()):
-    """Fill each (fd, offset, writable memoryview) job; positional reads release the GIL, so a batch spread over the pool runs at the storage's queue depth.
-    Meanwhile the calling thread runs ``alongside``: jobs the page cache likely holds, or a callable."""
+    """Fill each (fd, offset, view) job on the pool past _SERIAL_READS; this thread runs ``alongside`` (jobs or a callable) meanwhile or after."""
 
     def run(part):
         for fd, offset, view in part:
@@ -259,7 +257,14 @@ class CheckpointTensors:
                 if name != "__metadata__":
                     self.specs[name] = (path, spec["dtype"], tuple(spec["shape"]), 8 + size + spec["data_offsets"][0])
         self._fds = {}
-        self._lock = threading.Lock()
+        self._maps = {}
+        self._lock = threading.RLock()
+
+    def map(self, path):
+        with self._lock:
+            if path not in self._maps:
+                self._maps[path] = np.frombuffer(mmap.mmap(self.fd(path), 0, access = mmap.ACCESS_READ), dtype = np.uint8)
+            return self._maps[path]
 
     def fd(self, path, uncached = False):
         with self._lock:
@@ -269,7 +274,7 @@ class CheckpointTensors:
                     try:
                         fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
                         fcntl.fcntl(fd, fcntl.F_RDAHEAD, 0)
-                    except (AttributeError, OSError) as error:  # not macOS, or a file system without them
+                    except (AttributeError, OSError) as error:
                         os.close(fd)
                         raise OSError(f"cannot read {path} uncached") from error
                     _UNCACHED.add(fd)
@@ -278,7 +283,7 @@ class CheckpointTensors:
 
     def close(self):
         with self._lock:
-            fds, self._fds = list(self._fds.values()), {}
+            fds, self._fds, self._maps = list(self._fds.values()), {}, {}
         _UNCACHED.difference_update(fds)
         for fd in fds:
             os.close(fd)
@@ -324,7 +329,7 @@ def _knob(name, value):
 class _Field:
     """One checkpoint tensor read by its leading index (a table row or an expert), or one tensor per expert for experts the checkpoint stores apart."""
 
-    __slots__ = ("name", "fd", "offset", "row_bytes", "transport", "dtype", "shape", "cast", "map", "apart")
+    __slots__ = ("name", "fd", "offset", "row_bytes", "transport", "dtype", "shape", "cast", "map", "file", "apart")
 
     def __init__(self, store, name, tensor, cast, mapped = False):
         tensors = tensor if isinstance(tensor, list) else [tensor]
@@ -333,10 +338,11 @@ class _Field:
         self.name, self.fd, self.offset, self.cast = name, store.fd(path), offset, cast
         self.shape = tuple(shape[1:]) if tensor is tensors[0] else tuple(shape)
         self.row_bytes = int(np.prod(self.shape)) * np.dtype(self.transport).itemsize
-        self.map = None
+        self.map = self.file = None
         if mapped:
-            # A plain view: np.memmap's subclass hooks make each fancy-indexed gather cost a third more.
-            self.map = np.memmap(path, dtype = np.uint8, mode = "r", offset = offset, shape = (shape[0], self.row_bytes)).view(np.ndarray)
+            # A plain view of the file's one mapping: np.memmap's subclass hooks make each fancy-indexed gather cost a third more.
+            self.file = store.map(path)
+            self.map = self.file[offset:offset + shape[0] * self.row_bytes].reshape(shape[0], self.row_bytes)
         self.apart = None
         if tensor is not tensors[0]:
             self.apart = [(store.fd(store.specs[t][0]), store.specs[t][3]) for t in tensors]
@@ -364,7 +370,6 @@ _mincore = None
 
 
 def _in_core(mapped, row, row_bytes):
-    """Whether ``row`` of ``mapped`` is in the page cache (``True`` without ``mincore``)."""
     global _mincore
     if _mincore is None:
         try:
@@ -384,12 +389,12 @@ def _in_core(mapped, row, row_bytes):
 
 
 _madvise = None
-# Up to this many missed rows are advised here, waking no pool workers after an idle step; more read faster on the pool.
 _ADVISED_READS = 32
+_MAPPED_READS = 128
+_CALIBRATION_ROWS, _CALIBRATION_WARM, _CALIBRATION_REPEATS, _CALIBRATION_GAP, _CALIBRATION_MARGIN = (64, 112), 16, 3, 0.01, 0.85
 
 
 def _advise(mapped, row, row_bytes):
-    """Start the kernel reading ``row`` of ``mapped``; ``False`` without ``madvise`` or when it fails."""
     global _madvise
     if _madvise is None:
         try:
@@ -405,9 +410,56 @@ def _advise(mapped, row, row_bytes):
     return _madvise(first, start + row_bytes - first, mmap.MADV_WILLNEED) == 0
 
 
+def _prefers_advised(tables):
+    """Whether cold rows read clearly faster advised than on the pool, each batch after a decode step's idle gap; False when too few are cold or madvise fails."""
+    # Unseeded: a fixed sample would find the pages an earlier load advised still cached, and too few cold.
+    rng, disk = np.random.default_rng(), [table for table in tables if table.rows > table.resident]
+    need, picks, pages = 2 * (_CALIBRATION_REPEATS * sum(_CALIBRATION_ROWS) + _CALIBRATION_WARM), [], set()
+    for _ in range(4 * need if disk else 0):
+        table = disk[int(rng.integers(len(disk)))]
+        field, row = table.fields[0], int(rng.integers(table.resident, table.rows))
+        page = (field.map.ctypes.data + row * field.row_bytes) // mmap.PAGESIZE
+        if page not in pages and not _in_core(field.map, row, field.row_bytes):
+            pages.add(page)
+            picks.append((field, row))
+            if len(picks) == need:
+                break
+    if len(picks) < need:
+        return False
+    picks, times = iter(picks), {}
+    buffer = np.empty((max(_CALIBRATION_ROWS), tables[0].fields[0].row_bytes), dtype = np.uint8)
+
+    def read(advised, count):
+        rows = [next(picks) for _ in range(count)]
+        if not advised:
+            read_ranges([(field.fd, field.offset + row * field.row_bytes, memoryview(buffer[position]))
+                         for position, (field, row) in enumerate(rows)])
+            return True
+        if not all(_advise(field.map, row, field.row_bytes) for field, row in rows):
+            return False
+        for position, (field, row) in enumerate(rows):
+            buffer[position] = field.map[row]
+        return True
+
+    try:
+        if not (read(True, _CALIBRATION_WARM) and read(False, _CALIBRATION_WARM)):
+            return False
+        for repeat in range(_CALIBRATION_REPEATS):
+            for count in _CALIBRATION_ROWS:
+                for advised in (repeat % 2 == 0, repeat % 2 == 1):
+                    time.sleep(_CALIBRATION_GAP)
+                    start = time.perf_counter()
+                    if not read(advised, count):
+                        return False
+                    times.setdefault((advised, count), []).append(time.perf_counter() - start)
+    except OSError:  # a row that fails to read fails its lookup later, not the load
+        return False
+    return all(np.median(times[True, count]) <= _CALIBRATION_MARGIN * np.median(times[False, count])
+               for count in _CALIBRATION_ROWS)
+
+
 class _RowTable:
-    """A [rows, ...] tensor and its quantization siblings, read by row: the first `resident` rows are held in memory, the
-    rest read with pread, and `seen` marks the rows read before."""
+    """A [rows, ...] tensor and its quantization siblings, read by row: the first `resident` rows are held in memory, the rest with pread."""
 
     def __init__(self, store, names, resident, casts):
         self.store = store  # owns the file descriptors
@@ -449,17 +501,28 @@ def _by_shard(shard):
             yield int(shard[start]), np.arange(start, end)
 
 
-_ROW_CACHE_BYTES = 144 << 20  # rows' pages are committed as rows arrive; their ids take 8 bytes a slot up front
+_ROW_CACHE_BYTES = 144 << 20
 
 
 class _RowCache:
-    """Rows read uncached, each with all its fields, in the slot its id hashes to."""
-
     def __init__(self, row_bytes):
         self.bits = min(21, max(1, (_ROW_CACHE_BYTES // row_bytes).bit_length() - 1))
         self.rows = np.zeros((1 << self.bits, row_bytes), dtype = np.uint8)
         self.ids = np.full(1 << self.bits, -1, dtype = np.int64)
         self.lock = threading.Lock()
+
+
+def _plane_files(tables):
+    planes = []
+    for position in range(1, len(tables[0].fields)):
+        files = {}
+        for index, table in enumerate(tables):
+            field = table.fields[position]
+            if id(field.file) not in files:
+                files[id(field.file)] = (field.file, np.full(len(tables), -1, dtype = np.int64))
+            files[id(field.file)][1][index] = field.offset
+        planes.append(list(files.values()))
+    return planes
 
 
 class DiskEmbedding(nn.Module):
@@ -472,7 +535,6 @@ class DiskEmbedding(nn.Module):
         object.__setattr__(self, "_tables", tuple(tables))
         object.__setattr__(self, "_offsets", offsets)
         object.__setattr__(self, "quantization", quantization)
-        # Rows narrower than a block, as Qwen4's n-gram rows: a cold page-cache read fills a whole page for each.
         cache, widths = None, {tuple(field.row_bytes for field in table.fields) for table in tables}
         if sys.platform == "darwin" and len(widths) == 1 and sum(next(iter(widths))) <= _BLOCK:
             fds = [table.fields[0].fd for table in tables]
@@ -484,7 +546,9 @@ class DiskEmbedding(nn.Module):
                 for table, fd in zip(tables, fds):
                     table.fields[0].fd = fd
         object.__setattr__(self, "_cache", cache)
+        object.__setattr__(self, "_advised_decode", False)
         object.__setattr__(self, "_planes", None)
+        object.__setattr__(self, "_plane_files", None if cache is None else _plane_files(tables))
         self.dims = dims
         self.normalize_zero = normalize_zero
 
@@ -534,7 +598,7 @@ class DiskEmbedding(nn.Module):
             # Dequantizing writes its own buffer; a bare table's lookup would alias the rows the next fill overwrites.
             rows = slot[0] if self.quantization is not None else [array + 0 for array in slot[0]]
             slot[2] = values = self._dequantized([field.staged(array) for field, array in zip(fields, rows)])
-            staged_ids = _staged_ids(x)
+            staged_ids, decode = _staged_ids(x), bool(getattr(STAGED_FILLS, "decode", False))
         except BaseException:
             slot[3] = False
             raise
@@ -544,18 +608,16 @@ class DiskEmbedding(nn.Module):
             if ids.size and (ids.min() < 0 or ids.max() >= offsets[-1]):
                 raise IndexError("embedding index is outside the table")
             shard = np.searchsorted(offsets, ids, side = "right") - 1
-            self._read(shard, ids - offsets[shard], slot[1])
+            self._read(shard, ids - offsets[shard], slot[1], decode)
             slot[3] = False
 
         fill.abandon = lambda: slot.__setitem__(3, False)
         return self._shaped(values, x), fill
 
-    def _read(self, shard, local, views):
-        """Read row ``local[i]`` of table ``shard[i]`` into ``views[f][i]`` for each field ``f``. With a row cache, few misses
-        are advised here, more read uncached on the pool. Otherwise rows read before, which the page cache likely holds, are read on this
-        thread while the pool reads the new ones; when a sampled one has left the page cache, all go to the pool."""
+    def _read(self, shard, local, views, decode = False):
+        """Read row ``local[i]`` of table ``shard[i]`` into ``views[f][i]``; with a row cache, misses are advised or pooled, else rows read before run on this thread."""
         if self._cache is not None:
-            return self._read_uncached(shard, local, views)
+            return self._read_uncached(shard, local, views, decode)
         new, seen, fresh, sample = [], [], [], None
         for position, (index, row) in enumerate(zip(shard.tolist(), local.tolist())):
             table = self._tables[index]
@@ -572,7 +634,7 @@ class DiskEmbedding(nn.Module):
         for table, row in fresh:
             table.seen[row >> 3] |= 1 << (row & 7)
 
-    def _read_uncached(self, shard, local, views):
+    def _read_uncached(self, shard, local, views, decode = False):
         cache, ids = self._cache, self._offsets[shard] + local
         slots = ((ids.astype(np.uint64) * np.uint64(0x9E3779B97F4A7C15)) >> np.uint64(64 - cache.bits)).astype(np.int64)
         ends = np.cumsum([field.row_bytes for field in self._tables[0].fields]).tolist()
@@ -593,7 +655,7 @@ class DiskEmbedding(nn.Module):
         here = (len(first) > 1 and warming is not None and not warming.is_alive()
                 and _in_core(first[1].map, int(rows[0]), first[1].row_bytes))
         found = list(zip(miss.tolist(), shards.tolist(), rows.tolist()))
-        if 0 < len(found) <= _ADVISED_READS and all(
+        if 0 < len(found) <= (_MAPPED_READS if decode and self._advised_decode else _ADVISED_READS) and all(
                 _advise(field.map, row, field.row_bytes)
                 for _, index, row in found for field in self._tables[index].fields[:1 if here else None]):
             for position, index, row in found:
@@ -607,10 +669,12 @@ class DiskEmbedding(nn.Module):
                 jobs.append((field.fd, field.offset + row * field.row_bytes, memoryview(view[position])))
 
         def gather():
-            for index in np.unique(shards).tolist():
-                chosen = shards == index
-                for field, view in zip(self._tables[index].fields[1:], views[1:]):
-                    view[miss[chosen]] = field.map[rows[chosen]]
+            for view, files in zip(views[1:], self._plane_files):
+                span = np.arange(view.shape[1])
+                for flat, offsets in files:
+                    starts = offsets[shards]
+                    at = np.flatnonzero(starts >= 0)
+                    view[miss[at]] = flat[(starts[at] + rows[at] * view.shape[1])[:, None] + span]
 
         read_ranges(jobs, gather if here else ())
         if miss.size:
@@ -619,7 +683,6 @@ class DiskEmbedding(nn.Module):
                 cache.ids[slots[miss]] = ids[miss]
 
     def prefetch(self, ids):
-        """Read the rows of ``ids`` the row cache lacks into it, as a lookup would; nothing without a row cache."""
         if self._cache is None:
             return
         ids = np.unique(np.asarray(ids, dtype = np.int64).reshape(-1))
@@ -681,6 +744,13 @@ _PLE_SITES = (
     ("embed_tokens_per_layer", ("Embedding", "QuantizedEmbedding")),
     ("ngram_embedding", ("ShardedEmbedding",)),
 )
+
+
+def _stages_lookups(module):
+    from . import inference
+
+    return (os.environ.get("UNSLOTH_MLX_STAGED_PLE_ROWS") != "0" and not inference._STAGED_ROWS_OFF
+            and type(module).__module__ in inference._STAGED_ROWS_CONTRACT)
 
 
 def ple_sites(model):
@@ -782,8 +852,7 @@ _PLANE_CHUNK = 8 << 20
 
 
 def _warm_planes(tables):
-    """Read the on-disk rows' scales and biases once on a background thread, so the page cache holds them: they are a
-    ninth of a 4-bit table, and a new row then costs one storage read instead of three."""
+    """Warm the page cache with the on-disk rows' scales and biases on a background thread: a new row then costs one storage read, not three."""
     spans = [(field.fd, field.offset + table.resident * field.row_bytes, field.offset + table.rows * field.row_bytes)
              for table in tables for field in table.fields if field.name != "weight"]
 
@@ -797,7 +866,7 @@ def _warm_planes(tables):
                         break
                     offset += got
         except OSError:
-            pass  # rows are read on demand either way
+            pass
 
     thread = threading.Thread(target = run, args = ({table.store for table in tables},), name = "unsloth-ple-planes", daemon = True)
     if spans:
@@ -826,6 +895,8 @@ def offload_ple(model, model_dir, fraction, *, cast_dtype = None):
         replacement = DiskEmbedding(tables, quantization, dims, normalize_zero = sharded)
         if replacement._cache is None:  # with a row cache, the first read warms them: the weight load would evict them
             object.__setattr__(replacement, "_planes", _warm_planes(tables))
+        elif _stages_lookups(module) and not any(table.resident for table in tables):
+            object.__setattr__(replacement, "_advised_decode", _prefers_advised(tables))
         _replace_module(model, path, replacement)
         on_disk, resident = replacement.offload_bytes()
         report["tables"] += 1

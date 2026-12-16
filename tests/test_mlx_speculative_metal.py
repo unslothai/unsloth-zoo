@@ -2351,7 +2351,7 @@ def test_only_a_speculative_qwen4_batch_verifies_narrow_projections_row_by_row(q
     for cache, prompt in zip(caches, ids):
         mx.eval(lm(mx.array([prompt[:8]]), cache = cache).logits)
     merged = lambda: [type(a).merge([a, b]) for a, b in zip(*caches)]
-    for call in ((), ("speculative",)):   # a decode step runs batched in either call
+    for call in ((), ("speculative",)):
         with inference.inference_scopes(model, call):
             mx.eval(lm(mx.array([[prompt[8]] for prompt in ids[:2]]), cache = merged()).logits)
         assert not rows
@@ -3019,22 +3019,21 @@ def test_disk_ple_read_ahead_reads_the_next_chunks_rows(qwen4, monkeypatch):
     model, ids = qwen4
     ngram = next(m for _, m in model.named_modules() if type(m) is Qwen4ExpNGramEmbedding)
     table, ctx, eos = ngram.ngram_embedding, ngram.context_len, ngram.eos_token_id
-    prompt = ids[0][:50]  # repeats every 29 tokens
-    prompt[9] = prompt[38] = eos  # resets inside chunks' histories
-    prompt[47] += 1  # the chunk at 29 then shares only its first 16 tokens with the one at 0
-    monkeypatch.setattr(offload, "DiskEmbedding", type(table))  # the read-ahead serves tables with a row cache
+    prompt = ids[0][:50]
+    prompt[9] = prompt[38] = eos
+    prompt[47] += 1
+    monkeypatch.setattr(offload, "DiskEmbedding", type(table))
     monkeypatch.setattr(table, "_cache", object(), raising = False)
     monkeypatch.setattr(table, "prefetch", prefetch := Mock(), raising = False)
     monkeypatch.setattr(inference, "_PLE_AHEAD_TOKENS", 4)
 
-    def stock_rows(start, end):  # the rows the model hashes for prompt[start:end]
+    def stock_rows(start, end):
         probe = inference._PLEHashProbe(ngram, mx.array([([eos] * ctx + prompt)[start:start + ctx]], mx.int64))
         Qwen4ExpNGramEmbedding.__call__(probe, mx.array([prompt[start:end]]), probe)
         return probe.indices.tolist()
 
     with inference.disk_ple_read_ahead(model):
         inference.note_prefill_prompt(model, prompt)
-        # In order, from inside the prompt (a cached prefix), then a decode-sized call that reads nothing ahead.
         for start, end in ((0, 20), (20, 40), (29, 49), (0, 3)):
             ngram(mx.array([prompt[start:end]]), ArraysCache(4))
             inference._ple_ahead_pool().submit(lambda: None).result()
@@ -3110,7 +3109,7 @@ def test_qwen4_decode_steps_read_disk_ple_rows_after_the_forward_bit_for_bit(qwe
     glus = list(offload.expert_sites(model)) if experts else []
     mx.save_safetensors(str(tmp_path / "model.safetensors"), {f"{path}.{name}": value for path, module in sites + glus
                                                               for name, value in tree_flatten(module.parameters())})
-    staged, early, pending, stage = [], [], set(), offload.DiskEmbedding._staged
+    staged, early, pending, stage, decodes = [], [], set(), offload.DiskEmbedding._staged, []
 
     def tracked_stage(self, x):
         out = stage(self, x)
@@ -3118,6 +3117,7 @@ def test_qwen4_decode_steps_read_disk_ple_rows_after_the_forward_bit_for_bit(qwe
             return None
         held, (rows, fill) = offload.STAGED_FILLS.held, out
         staged.append(x)
+        decodes.append(offload.STAGED_FILLS.decode)
         pending.add(id(fill))
 
         def read():
@@ -3128,7 +3128,7 @@ def test_qwen4_decode_steps_read_disk_ple_rows_after_the_forward_bit_for_bit(qwe
         read.abandon = fill.abandon
         return rows, read
     monkeypatch.setattr(offload.DiskEmbedding, "_staged", tracked_stage)
-    submits, submit, spins = [], mx.async_eval, []  # the awake spin reads no rows and starts before them
+    submits, submit, spins = [], mx.async_eval, []
 
     def is_ids(arrays):
         return len(arrays) == 1 and isinstance(arrays[0], mx.array) and arrays[0].dtype == mx.int64 and arrays[0].ndim == 1
@@ -3155,6 +3155,7 @@ def test_qwen4_decode_steps_read_disk_ple_rows_after_the_forward_bit_for_bit(qwe
             logits = [lm(mx.array([[token]]), cache = run).logits for token in ids[0][24:30]]
             return _state(SimpleNamespace(logits = logits, hidden_states = None), run)
         native = decoded()
+        offload.STAGED_FILLS.decode = outer = object()
         with inference.exact_batch_invariant_decode(model), (inference.speculative_call(model) if verify else contextlib.nullcontext()):
             monkeypatch.setattr(inference, "_STAGED_ROWS_OFF", [True])
             assert _same(native, decoded())
@@ -3168,17 +3169,18 @@ def test_qwen4_decode_steps_read_disk_ple_rows_after_the_forward_bit_for_bit(qwe
             roots = [arrays for arrays in submits if not (is_ids(arrays) or any(arrays is s for s in spins) or any(len(arrays) == 1 and arrays[0] is r for r in early))]
             ids_submitted = [arrays[0] for arrays in submits if is_ids(arrays)]
             # One ID submission per staged lookup; every layer root follows its row read, in native order.
-            assert len(staged) >= 4 and not pending   # a speculative call's decode steps stage as plain ones do
+            assert len(staged) >= 4 and not pending
             assert any(x.shape[1] == verify for x in staged) == (0 < verify and bool(after))
             assert _same(tree_flatten(ids_submitted), tree_flatten([x.astype(mx.int64).reshape(-1) for x in staged]))
             assert _same(tree_flatten(roots), tree_flatten(unstaged))
-        assert not inference._STAGED_ROWS_OFF
+            assert decodes and all(d is True for d in decodes)
+        assert offload.STAGED_FILLS.decode is outer and not inference._STAGED_ROWS_OFF
         # A check settling while rows wait unread may have evaluated them unfilled: staging turns off for good.
         offload.STAGED_FILLS.fills = [lambda: None]
         inference._settled(True)
         assert inference._STAGED_ROWS_OFF
     finally:
-        offload.STAGED_FILLS.fills = None
+        offload.STAGED_FILLS.fills = offload.STAGED_FILLS.decode = None
         for path, module in sites + glus:
             offload._replace_module(model, path, module)
 
@@ -3201,9 +3203,9 @@ def test_a_speculative_calls_decode_steps_run_as_plain_decode_steps(qwen4, monke
         out = lm(step, cache = cache()).logits
         assert seen == [True] and mx.array_equal(out.view(mx.uint16), native.view(mx.uint16)).item()
         seen.clear()
-        mx.eval(lm._batch_invariant_decode(block, cache = cache()).logits)   # several tokens outside any speculative window
+        mx.eval(lm._batch_invariant_decode(block, cache = cache()).logits)
         assert seen == [False]
-        for verified in (block, step):   # a one-token verify block holds a speculative window as a wider one does
+        for verified in (block, step):
             seen.clear()
             lm.speculative_verify_logits(verified, cache(), lambda logits: logits)[2].abort()
             assert seen and not any(seen), verified.shape
