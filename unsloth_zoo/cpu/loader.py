@@ -2194,8 +2194,8 @@ def _needs_native_expert_regex(model, regex, stacked):
     if not mapping:
         return True
     matches = re.compile(regex).fullmatch
-    # Explicit target_parameters disable PEFT conversion for the whole request.
-    # Keep PEFT's router and pre-fusion remaps (including fused rank and alpha).
+    # PEFT's conversion still runs on the regex beside any target_parameters, so leave the router and pre-fusion
+    # names it remaps (with fused rank and alpha) to it instead of adding a second adapter on the same stack.
     for old, new in mapping.items():
         if old == new:
             continue
