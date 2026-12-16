@@ -360,23 +360,26 @@ def test_classification_labels_are_never_run_through_the_causal_counter(
                       (lambda *a, **k: None) if custom_loss else None),
         iter([batch]), 1,
     )
-    assert count is None, (
+    # A custom loss gets every row label (unshifted), never the causal count.
+    expected = batch_size if custom_loss else None
+    assert (count if count is None else int(count)) == expected, (
         f"batch_size={batch_size} attention_mask={with_attention_mask} "
-        f"custom_loss={custom_loss}: the causal token counter ran on "
-        f"one-label-per-row targets and returned {count}"
+        f"custom_loss={custom_loss}: expected {expected}, got {count}"
     )
 
 
+@pytest.mark.parametrize("stock_counter", [True, False])
 @pytest.mark.parametrize("accepts", [True, False])
-def test_custom_classifier_loss_gets_trainers_unshifted_count(accepts):
+def test_custom_classifier_loss_gets_trainers_unshifted_count(accepts, stock_counter):
     import torch
     from transformers import Trainer
 
     counter = getattr(Trainer, "_get_num_items_in_batch", None)
-    if counter is None:
-        pytest.skip("no _get_num_items_in_batch on this transformers")
+    if stock_counter and counter is None:
+        pytest.skip("Trainer._get_num_items_in_batch first ships in transformers 4.57; stock_counter=False covers older")
     trainer = _fake_trainer(_tiny_sequence_classifier(), accepts, lambda *a, **k: None, shifts = False)
-    trainer._get_num_items_in_batch = counter.__get__(trainer)
+    if stock_counter:
+        trainer._get_num_items_in_batch = counter.__get__(trainer)
     batches = [_classification_batch(3), _classification_batch(2)]
     batches[0]["labels"][1] = -100
     sampled, count = _loss_utils()._unsloth_get_batch_samples(
@@ -388,8 +391,9 @@ def test_custom_classifier_loss_gets_trainers_unshifted_count(accepts):
     assert _loss_utils()._unsloth_get_batch_samples(trainer, iter(batches), 2, torch.device("cpu"))[1] is None
 
 
+@pytest.mark.parametrize("stock_counter", [True, False])
 @pytest.mark.parametrize("strict", [True, False])
-def test_custom_classifier_loss_gradient_matches_fp64_full_batch(tmp_path, strict):
+def test_custom_classifier_loss_gradient_matches_fp64_full_batch(tmp_path, strict, stock_counter):
     """A real Trainer step (batch 2, GA 2) with the Unsloth counter and a sum / num_items_in_batch
     classification loss must give the fp64 mean-over-the-window gradient: without the count the strict
     loss raises and the numel fallback scales the gradient by GA."""
@@ -398,8 +402,8 @@ def test_custom_classifier_loss_gradient_matches_fp64_full_batch(tmp_path, stric
     import torch
     from transformers import LlamaConfig, LlamaForSequenceClassification, Trainer, TrainingArguments
 
-    if getattr(Trainer, "_get_num_items_in_batch", None) is None:
-        pytest.skip("no _get_num_items_in_batch on this transformers")
+    if stock_counter and getattr(Trainer, "_get_num_items_in_batch", None) is None:
+        pytest.skip("Trainer._get_num_items_in_batch first ships in transformers 4.57; stock_counter=False covers older")
     mod = _loss_utils()
     mod.ALLOWED_NUM_ITEMS_IN_BATCH.clear()
     torch.manual_seed(0)
@@ -433,7 +437,9 @@ def test_custom_classifier_loss_gradient_matches_fp64_full_batch(tmp_path, stric
         report_to = [], save_strategy = "no", logging_strategy = "no", dataloader_num_workers = 0,
         remove_unused_columns = False,
     )
-    trainer = Trainer(
+    # Older transformers have no counter: None takes the inline fallback.
+    TrainerClass = Trainer if stock_counter else type("OldTrainer", (Trainer,), {"_get_num_items_in_batch": None})
+    trainer = TrainerClass(
         model = model, args = args, train_dataset = rows, compute_loss_func = criterion,
         callbacks = [Grab()],
     )
@@ -450,7 +456,7 @@ def test_custom_classifier_loss_gradient_matches_fp64_full_batch(tmp_path, stric
 
 @pytest.mark.parametrize("batch_size", [1, 2, 4])
 def test_a_classifier_the_detector_never_matches_is_not_widened_into(batch_size):
-    """An unpatched backbone matches nothing and has_kwargs stays False, so the widened gate (1217) must still not count it, unlike the fixture above."""
+    """An unpatched backbone matches nothing; its custom loss still gets the unshifted row count, never the causal one."""
     torch = pytest.importorskip("torch")
     import torch.nn as nn
     mod = _loss_utils()
@@ -463,7 +469,7 @@ def test_a_classifier_the_detector_never_matches_is_not_widened_into(batch_size)
         _fake_trainer(DebertaV2ForSequenceClassification(), False, lambda *a, **k: None),
         iter([_classification_batch(batch_size)]), 1,
     )
-    assert count is None, f"batch_size={batch_size}: counted {count} on row labels"
+    assert count is not None and int(count) == batch_size, f"batch_size={batch_size}: counted {count} on row labels"
 
 
 @pytest.mark.parametrize("labels", [

@@ -604,6 +604,18 @@ def _unsloth_get_batch_samples(self, epoch_iterator, num_batches, device = None,
         counter = getattr(self, "_get_num_items_in_batch", None)
         if callable(counter):
             return batch_samples, counter(batch_samples, device)
+        # transformers < 4.57 counts inside the get_batch_samples this replaces: same rule.
+        try:
+            count = sum(batch["labels"].ne(-100).sum() for batch in batch_samples) if batch_samples else None
+        except (KeyError, TypeError, AttributeError):
+            count = None
+        if torch.is_tensor(count):
+            if device is not None: count = count.to(device)
+            if getattr(self.args, "average_tokens_across_devices", False):
+                count = self.accelerator.gather(count).sum()
+            if getattr(self.args, "n_gpu", 1) > 1 and count.dim() == 0:
+                count = count.unsqueeze(0)
+        return batch_samples, count
 
     # Get num_items_in_batch. Two questions, as in stock transformers:
     #   has a consumer: `model_accepts_loss_kwargs or compute_loss_func is not None`,
