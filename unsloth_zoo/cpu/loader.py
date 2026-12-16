@@ -3407,9 +3407,7 @@ _LORA_ADAPTER_FILES = ("adapter_config.json", "adapter_model.safetensors", "adap
 
 
 def _move_aside_lora_adapter(save_directory):
-    """As the GPU merged save: an earlier save_pretrained adapter in the destination would be applied again on top of
-    the merged weights when transformers / PEFT reload the folder. Moved to lora_adapter_before_merge[_N], never
-    deleted (it may be the only copy). Rank 0 only; returns the new folder or None."""
+    """Move an earlier LoRA adapter aside, never delete it (may be the only copy): a reload would apply it again."""
     if os.environ.get("RANK", "0").strip() not in ("", "0"):
         return None
     directory = os.fspath(save_directory)

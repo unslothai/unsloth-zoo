@@ -15,9 +15,6 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
-"""CPU save_pretrained_merged into the folder of an earlier save_pretrained: the adapter files left beside the merged
-weights made transformers apply the LoRA again on reload. They are moved to lora_adapter_before_merge, as on GPU."""
-
 import os
 
 import pytest
@@ -47,7 +44,6 @@ def test_merged_save_moves_an_earlier_adapter_aside(tmp_path, monkeypatch, strea
     assert not (reused / "adapter_config.json").exists()
     assert (reused / "lora_adapter_before_merge" / "adapter_model.safetensors").read_bytes() == adapter
     assert (reused / "notes.txt").read_text() == "mine"
-    # A second earlier adapter goes to its own folder, never over the first; a LoRA save is never moved.
     model.save_pretrained(reused)
     loader.save_pretrained_merged(model, str(reused), save_method = "merged_16bit", dtype = torch.float32)
     assert (reused / "lora_adapter_before_merge_2" / "adapter_config.json").is_file()
