@@ -1746,18 +1746,15 @@ def _resize_reference_vocab(model, ref, policy, target):
 
 
 def _honour_cpu_gradient_checkpointing_off(trainer):
-    """use_gradient_checkpointing = False at load / get_peft_model on the CPU route: TRL's DPO / KTO / GRPO / RLOO /
-    ORPO / CPO configs turn gradient checkpointing on by default, the trainer re-enables it on the model at train(),
-    and TRL's PEFT preparation may already have enabled it. SFT honours the choice in _auto_cpu_gradient_checkpointing;
-    do the same for every other TRL trainer."""
+    """use_gradient_checkpointing = False on the CPU route, for TRL trainers other than SFT: their configs default
+    gradient_checkpointing to True and train() re-enables it on the model."""
     training_args = getattr(trainer, "args", None)
     model = getattr(trainer, "model", None)
     if training_args is None or not isinstance(model, torch.nn.Module) or not _args_checkpointing(training_args):
         return
     if not any(klass.__module__.startswith("trl.") for klass in type(trainer).__mro__):
         return
-    # The outermost recorded choice wins, as in _auto_cpu_gradient_checkpointing: for_training / get_peft_model on an
-    # already wrapped model record the newer choice on the wrapper and leave the load-time one underneath.
+    # Outermost wins, as getattr in _auto_cpu_gradient_checkpointing: for_training on a PeftModel records it there.
     choice = next((vars(candidate)["_unsloth_cpu_gradient_checkpointing"] for candidate in _chunked_ce_candidates(model)
                    if "_unsloth_cpu_gradient_checkpointing" in vars(candidate)), None)
     if choice is not False:
