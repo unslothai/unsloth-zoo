@@ -56,6 +56,22 @@ def lm_head_on_old_cuda_arch(weight):
     return False
 
 
+def lm_head_input(hidden_states, lm_head):
+    """The logits head input in the head's floating dtype. Gemma 3 on float16 GPUs ends its decoder in a
+    float16 RMSNorm while a full finetune keeps lm_head in float32, so a plain forward outside autocast raised
+    `expected mat1 and mat2 to have the same dtype`. Under autocast F.linear recasts anyway; other heads pass as is."""
+    weight = getattr(lm_head, "weight", None)
+    if (
+        weight is None
+        or not isinstance(hidden_states, torch.Tensor)
+        or hidden_states.dtype == weight.dtype
+        or weight.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or not hidden_states.is_floating_point()
+    ):
+        return hidden_states
+    return hidden_states.to(weight.dtype)
+
+
 def lm_head_fake_quantize(lm_head, hidden_states):
     """(hidden_states, weight) after the TorchAO QAT QDQ that lm_head.forward() applies and fused CE skips.
     A head the loss scores through its own forward (lm_head_needs_module_forward) gets raw activations and None."""
