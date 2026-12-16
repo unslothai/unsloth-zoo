@@ -64,6 +64,12 @@ def _gguf_dequantize_config():
     return GgufConfig(dequantize = True)
 
 
+def _torchao_int_data(weight):
+    """Stored codes of a TorchAO weight: Int8Tensor.qdata (torchao >= 0.15), else AffineQuantizedTensor's int_data."""
+    data = getattr(weight, "qdata", None)
+    return data if data is not None else getattr(getattr(weight, "tensor_impl", None), "int_data", None)
+
+
 def _cpu_load_mode(model):
     """"4bit" (bitsandbytes), an attached quantizer's method while its weights stay packed (fp8, gguf), else "16bit"."""
     if getattr(model, "is_loaded_in_4bit", False):
@@ -73,7 +79,7 @@ def _cpu_load_mode(model):
         return "16bit"
     # TorchAO wrappers report the compute dtype: a recipe that skipped every layer stays "16bit".
     if getattr(method, "value", method) == "torchao" and any(
-        getattr(getattr(p, "qdata", None), "dtype", None) == torch.int8 for p in model.parameters()
+        getattr(_torchao_int_data(p), "dtype", None) == torch.int8 for p in model.parameters()
     ):
         return "torchao"
     # A dequantizing quantizer can stay attached (transformers 4.57) over dense weights.

@@ -37,12 +37,11 @@ def _recipe():
 
 
 def _int8_layers(model):
+    from unsloth_zoo.cpu.loader import _torchao_int_data
+
     seen = set()  # a LoRA wrapper's .weight is its base layer's: count each INT8 tensor once
     for module in model.modules():
-        weight = getattr(module, "weight", None)
-        data = getattr(weight, "qdata", None)
-        if data is None:
-            data = getattr(getattr(weight, "tensor_impl", None), "int_data", None)
+        data = _torchao_int_data(getattr(module, "weight", None))
         if getattr(data, "dtype", None) == torch.int8:
             seen.add(id(data))
     return len(seen)
@@ -60,6 +59,7 @@ def test_explicit_torchao_int8_recipe_is_honoured(load_in_4bit, monkeypatch):
     linears = sum(isinstance(m, torch.nn.Linear) and "lm_head" not in n for n, m in model.named_modules())
     int8 = _int8_layers(model)
     assert int8 > 0, f"0 of {linears} projections are INT8 ({model._unsloth_cpu_load_mode})"
+    assert model._unsloth_cpu_load_mode == "torchao"
     model = FastCPUModel.get_peft_model(model, r = 4, lora_alpha = 8, target_modules = ["q_proj", "v_proj"])
     ids = torch.randint(1, 100, (2, 8))
     loss = model(input_ids = ids, labels = ids).loss
