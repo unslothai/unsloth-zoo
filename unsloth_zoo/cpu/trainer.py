@@ -668,7 +668,8 @@ def _install_compile_gate(trainer):
 
 def _layer_widths(text, hidden, heads, layers):
     """(kv width, MLP width) per decoder layer, as transformers builds them: per-layer configs (transformers >= 5.15
-    Gemma-4) or intermediate_size lists (Gemma-3n); Gemma-4 KV-shared layers get a 2x MLP with use_double_wide_mlp."""
+    Gemma-4) or intermediate_size lists (Gemma-3n), else Gemma-4's global_head_dim / num_global_key_value_heads on
+    full-attention layers; Gemma-4 KV-shared layers with use_double_wide_mlp have a twice as wide MLP."""
     intermediate = _config_get(text, "intermediate_size") or 4 * hidden
     per_layer_mlp = list(intermediate) if isinstance(intermediate, (list, tuple)) else None
     if per_layer_mlp is not None:
