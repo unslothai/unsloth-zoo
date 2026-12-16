@@ -2334,3 +2334,29 @@ def test_cpu_patches_rerun_after_the_model_load_and_before_lora(monkeypatch, tmp
     events.clear()
     captured = _capture_cpu_lora_config(nn.Sequential(nn.Linear(4, 4)), target_modules = ["0"])
     assert events == ["patches"] and captured["target_modules"] == ["0"]
+
+
+@pytest.mark.parametrize("max_length", [5, 16])
+def test_cpu_sft_bos_and_eos_tokenizer_matches_gpu_route(tmp_path, max_length, monkeypatch):
+    """A tokenizer whose post-processor adds BOS and EOS ("<s> $A </s>", add_eos_token = True): the CPU route used to
+    miss the doubled BOS on the rendered prompt, so it kept two BOS and, at the length limit, masked every completion
+    label, while the GPU route keeps one BOS and supervises the answer."""
+    import sys
+    from datasets import Dataset
+    from tokenizers import processors
+    module = sys.modules[__name__]
+    plain = module._cpu_sft_tokenizer
+
+    def bos_and_eos():
+        tokenizer = plain()
+        vocab = tokenizer.get_vocab()
+        tokenizer.backend_tokenizer.post_processor = processors.TemplateProcessing(
+            single = "<s> $A </s>", special_tokens = [("<s>", vocab["<s>"]), ("</s>", vocab["</s>"])])
+        return tokenizer
+
+    monkeypatch.setattr(module, "_cpu_sft_tokenizer", bos_and_eos)
+    rows = lambda: Dataset.from_list([{"prompt": "<s> hi hi", "completion": " there"}] * 4)
+    cpu = _cpu_sft_rows(tmp_path / "cpu", rows(), max_length = max_length)[:2]
+    gpu = _gpu_route_rows(tmp_path / "gpu", rows(), max_length = max_length)
+    assert tuple(cpu) == tuple(gpu), f"max_length = {max_length}: CPU ids / labels {cpu}, GPU route {gpu}"
+    assert any(label != -100 for label in cpu[1]), f"max_length = {max_length}: every label masked {cpu[1]}"

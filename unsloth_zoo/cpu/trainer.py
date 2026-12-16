@@ -2224,7 +2224,10 @@ def _prompt_tokenizer(dataset, tokenizer, formatting_func):
         return tokenizer
     # Wrap, don't mutate the live tokenizer: its post-processors (e.g. automatic EOS) stay intact.
     bos = tokenizer.bos_token_id
-    if bos is not None and bos != tokenizer.eos_token_id and tokenizer(tokenizer.bos_token)["input_ids"] == [bos, bos]:
+    probe = tokenizer(tokenizer.bos_token)["input_ids"]
+    if probe and probe[-1] == tokenizer.eos_token_id:
+        probe = probe[:-1]  # an automatic EOS suffix ("<s> $A </s>") does not change the doubled-BOS prefix
+    if bos is not None and bos != tokenizer.eos_token_id and probe == [bos, bos]:
         return _SingleBosPromptTokenizer(tokenizer)
     return tokenizer
 
