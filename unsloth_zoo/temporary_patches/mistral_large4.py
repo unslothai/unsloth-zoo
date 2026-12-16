@@ -121,16 +121,11 @@ pass
 TEMPORARY_PATCHES.append(patch_MistralLarge4TextAttention_kv_sharing)
 
 
-# transformers 5.27+ makes the rotary alpha an nn.Parameter. Every layer receives the same (cos, sin) through the
-# position_embeddings keyword, which reentrant checkpointing does not detach: each layer's recompute then backprops
-# into the shared rotary graph itself and the second layer fails ("backward through the graph a second time").
-# Passing cos / sin as positional checkpoint inputs makes the checkpoint return their gradients instead, so the
-# outer backward walks the rotary graph once with every layer's contribution, as without checkpointing.
+# Trainable rotary alpha (transformers 5.27+): pass shared (cos, sin) positionally; as a keyword, reentrant fails on the second layer.
 _CHECKPOINT_FUNC = "_gradient_checkpointing_func"
 
 
 class _MistralLarge4RopeCall:
-    # The layer's partial with position_embeddings taken from the trailing positional inputs.
     __slots__ = ("function", "count")
 
     def __init__(self, function, count):
@@ -141,7 +136,7 @@ class _MistralLarge4RopeCall:
         split = len(args) - self.count
         return self.function(*args[:split], position_embeddings = tuple(args[split:]))
 
-    # Read by routing replay and block swap, which look for the layer's keywords on the checkpointed function.
+    # Routing replay and block swap read these keywords; position_embeddings is positional, so it is omitted.
     @property
     def keywords(self):
         return {k: v for k, v in self.function.keywords.items() if k != "position_embeddings"}
@@ -154,7 +149,7 @@ pass
 
 
 class _MistralLarge4RopeCheckpoint(functools.partial):
-    # A partial, so readers that unwrap the checkpoint function (block swap, use_reentrant probes) still see through.
+    # A partial so readers unwrapping checkpoint partials (block swap, use_reentrant probes) still see through.
     _unsloth_mistral_large4_rope = True
 
     def __call__(self, function, *args, **kwargs):
@@ -165,8 +160,7 @@ class _MistralLarge4RopeCheckpoint(functools.partial):
 pass
 
 
-# The instance dict keeps the assigned function as is (routing replay, block swap and the CPU trainer read it there);
-# attribute reads, as GradientCheckpointingLayer's forward does, get it wrapped.
+# The instance dict keeps the raw function (routing replay, block swap, CPU trainer); attribute reads get it wrapped.
 def _get_mistral_large4_checkpoint_func(self):
     state = vars(self)
     if _CHECKPOINT_FUNC not in state:
@@ -203,7 +197,6 @@ def patch_MistralLarge4TextDecoderLayer_trainable_rope():
     current = layer.__dict__.get(_CHECKPOINT_FUNC)
     if isinstance(current, property) and current.fget is _get_mistral_large4_checkpoint_func:
         return
-    # A property catches every read (transformers' forward, Unsloth, user code) whoever assigned the function.
     layer._gradient_checkpointing_func = property(
         _get_mistral_large4_checkpoint_func,
         _set_mistral_large4_checkpoint_func,

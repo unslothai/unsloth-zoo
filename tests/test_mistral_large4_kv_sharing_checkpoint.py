@@ -147,7 +147,6 @@ def _trainable_alpha_model(layout):
     return model
 
 
-# Full fine-tuning trains the rotary alpha (an nn.Parameter on transformers 5.27+), which every layer reads.
 @pytest.mark.parametrize("layout", list(CONFIGS))
 @pytest.mark.parametrize("checkpointer", ["reentrant", "unsloth", "non_reentrant"])
 @pytest.mark.parametrize("which", ["none", "readers"])
@@ -175,7 +174,6 @@ def test_rope_patch_wraps_a_checkpoint_set_before_it_and_is_idempotent(rope_pris
     zoo_ml4.patch_MistralLarge4TextDecoderLayer_trainable_rope()
     assert modeling.MistralLarge4TextDecoderLayer.__dict__["_gradient_checkpointing_func"] is descriptor
     assert all(layer._gradient_checkpointing_func._unsloth_mistral_large4_rope for layer in model.layers)
-    # The instance keeps the assigned function: routing replay, block swap and the CPU trainer read it there.
     assert not any(hasattr(vars(layer)["_gradient_checkpointing_func"], "_unsloth_mistral_large4_rope") for layer in model.layers)
     model.train()
     ids = torch.randint(0, 256, (2, 24), generator = torch.Generator().manual_seed(1))
@@ -190,10 +188,8 @@ def test_rope_patch_keeps_the_assigned_function_and_pickles(rope_patched):
     layer = model.layers[0]
     assigned = vars(layer)["_gradient_checkpointing_func"]
     assert isinstance(assigned, functools.partial) and assigned.keywords == {"use_reentrant": True}
-    # Read back and assigned again (a wrapper restoring what it found) stores the original, not a wrapper.
     layer._gradient_checkpointing_func = layer._gradient_checkpointing_func
     assert vars(layer)["_gradient_checkpointing_func"] is assigned
-    # Readers that unwrap partials still reach torch's checkpoint and its use_reentrant.
     read = layer._gradient_checkpointing_func
     assert isinstance(read, functools.partial) and read.func is assigned.func and read.keywords == assigned.keywords
     copied = pickle.loads(pickle.dumps(layer))
@@ -206,7 +202,6 @@ def test_rope_patch_keeps_the_assigned_function_and_pickles(rope_patched):
 
 
 def test_rope_patch_under_a_wrapper_that_records_the_layer_call(patched, rope_patched):
-    # As routing replay does: wrap the function found in the instance dict, recording what the layer is called with.
     model = _trainable_alpha_model("one_writer")
     reference = _grads(model)
     model = copy.deepcopy(model).train()
