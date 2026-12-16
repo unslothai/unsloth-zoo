@@ -3403,6 +3403,34 @@ def _merged_save_method(save_method, kwargs):
     return "merged_float32" if save_method == "merged_16bit" and _requests_float32(dtype) else save_method
 
 
+_LORA_ADAPTER_FILES = ("adapter_config.json", "adapter_model.safetensors", "adapter_model.bin")
+
+
+def _move_aside_lora_adapter(save_directory):
+    """As the GPU merged save: an earlier save_pretrained adapter in the destination would be applied again on top of
+    the merged weights when transformers / PEFT reload the folder. Moved to lora_adapter_before_merge[_N], never
+    deleted (it may be the only copy). Rank 0 only; returns the new folder or None."""
+    if os.environ.get("RANK", "0").strip() not in ("", "0"):
+        return None
+    directory = os.fspath(save_directory)
+    if not os.path.isfile(os.path.join(directory, "adapter_config.json")):
+        return None
+    target, suffix = os.path.join(directory, "lora_adapter_before_merge"), 1
+    while os.path.lexists(target):
+        suffix += 1
+        target = os.path.join(directory, f"lora_adapter_before_merge_{suffix}")
+    os.makedirs(target)
+    moved = []
+    for name in _LORA_ADAPTER_FILES:
+        source = os.path.join(directory, name)
+        if os.path.isfile(source):
+            os.replace(source, os.path.join(target, name))
+            moved.append(name)
+    _print(f"{directory} held a LoRA adapter ({', '.join(moved)}), which a reload would apply on top of the merged "
+           f"weights. Moved it to {target}.")
+    return target
+
+
 def save_pretrained_merged(self, save_directory, tokenizer = None, save_method = "merged_16bit", **kwargs):
     """CPU save_pretrained_merged: "lora" (adapters) or "merged_16bit" (float32 with dtype = torch.float32)."""
     _check_save_method(save_method)
@@ -3415,6 +3443,7 @@ def save_pretrained_merged(self, save_directory, tokenizer = None, save_method =
     if save_method == "lora":
         self.save_pretrained(save_directory, **{k: v for k, v in kwargs.items() if k in ("safe_serialization", "max_shard_size")})
     else:
+        _move_aside_lora_adapter(save_directory)
         _save_merged(self, save_directory, save_method, **kwargs)
     if tokenizer is not None:
         tokenizer.save_pretrained(save_directory)
