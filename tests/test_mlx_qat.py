@@ -16,6 +16,7 @@
 
 """MLX QAT: the trained forward is exactly what merged_4bit ships; refusals mutate nothing; runs on real mlx (CPU or Metal) with no downloads."""
 
+import hashlib
 import importlib
 import sys
 from functools import partial
@@ -163,8 +164,9 @@ def test_peft_format_adapter_save_matches_plain_lora(tmp_path):
     files = {}
     for scheme in ("auto", None):
         out = tmp_path / str(scheme)
-        save_lora_adapters(_peft(_tiny_llama(), qat_scheme=scheme), out, adapter_format="peft")
-        files[scheme] = {p.name: p.read_bytes() for p in out.iterdir()}
+        save_lora_adapters(_peft(_tiny_llama(), qat_scheme=scheme, random_state=3407), out, adapter_format="peft")
+        # Digests, not bytes: pytest's diff of two large byte dicts runs for many minutes.
+        files[scheme] = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in out.iterdir()}
     assert files["auto"] == files[None]
 
 
