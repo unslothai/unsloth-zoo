@@ -122,8 +122,10 @@ def test_small_logit_model_that_attends_across_examples_is_refused(monkeypatch):
     from transformers import OPTConfig, OPTForCausalLM
     import transformers.models.opt.modeling_opt as opt
     # transformers 5.27 passes position_ids to OPT's mask, which then keeps packed examples apart: drop them again.
-    stock_mask = opt.create_causal_mask
-    monkeypatch.setattr(opt, "create_causal_mask", lambda *a, **k: stock_mask(*a, **{**k, "position_ids": None}))
+    # 4.x OPT builds its mask in _update_causal_mask, which never reads position_ids.
+    stock_mask = getattr(opt, "create_causal_mask", None)
+    if stock_mask is not None:
+        monkeypatch.setattr(opt, "create_causal_mask", lambda *a, **k: stock_mask(*a, **{**k, "position_ids": None}))
     torch.manual_seed(0)
     config = OPTConfig(vocab_size = 128, hidden_size = 32, num_hidden_layers = 2, ffn_dim = 64,
                        num_attention_heads = 4, word_embed_proj_dim = 32, max_position_embeddings = 64,
