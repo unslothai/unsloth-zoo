@@ -559,7 +559,6 @@ def test_pipelined_gated_delta_kernel_matches_generic_and_routes_long_prefill(dt
         mx.eval(*got_l, *ref_long)
         _close(got_l[0], ref_long[0], tol_y); _close(got_l[1], ref_long[1], 1e-4, 1e-5)
 
-    # Qwen4 T=70 prefill pipelines and hands off to 1-token decode; non-Qwen4 families stay off the pipeline even when scoped.
     x_pre = (mx.random.normal((1, 70, 512), key = mx.random.key(61)) * 0.3).astype(dtype)
     x_dec = (mx.random.normal((1, 1, 512), key = mx.random.key(62)) * 0.3).astype(dtype)
     others = [(_make(c), cc) for c, cc in ((vlm_q35.Qwen3_5GatedDeltaNet, ArraysCache), (lm_q35.GatedDeltaNet, LmArraysCache),
@@ -1342,7 +1341,7 @@ def test_qsa_prefill_route_takes_the_simdgroup_kernel_for_a_layout_the_tensor_un
     monkeypatch.setattr(nax, "kernel_probe_passed", lambda key, *args: key != mlx_attention.SIMD_PREFILL_PROBE_KEY)
     with decode.inference_scopes(attention):
         _qsa_run(attention)
-    assert fast == [41, 41] and simd == [30]  # a failed simdgroup probe leaves its layouts native
+    assert fast == [41, 41] and simd == [30]
 
 
 def test_qsa_prefill_route_keeps_working_after_training(monkeypatch):
@@ -2011,7 +2010,6 @@ def test_qwen4_gdn_prefill_kernels_match_mlx_vlm_bitwise(dtype, activation, monk
     assert decode._QWEN4_PREFILL_VERDICTS[("gdn norm gate", 4, 128, dtype, activation == "sigmoid")] is True
     assert type(gdn) is qwen4.Qwen4ExpGatedDeltaNet and type(gdn.norm) is qwen4.Qwen4ExpRMSNormGated
 
-    # Generalized head dims, conv_kernel_size, and non-Qwen4 GDN/RMSNormGated families match bitwise.
     if dtype == mx.bfloat16:
         from mlx_vlm.models.qwen3_5 import language as q35_vlm
         from mlx_vlm.models.qwen3_next import language as q3n_vlm
@@ -2050,7 +2048,6 @@ def test_qwen4_gdn_prefill_kernels_match_mlx_vlm_bitwise(dtype, activation, monk
             _assert_same((yf_got, yf_got2, cf_got[0], cf_got[1]), (yf_ref, yf_ref2, cf_ref[0], cf_ref[1]))
             assert type(mod) is cls
 
-    # Independent out-of-order scope exit (decode closes while prefill still holds gdn) restores cleanly.
     dec_cm, pre_cm = decode.fused_decode_conv_silu(gdn), decode.fused_qwen4_prefill(gdn)
     dec_cm.__enter__()
     pre_cm.__enter__()
@@ -2059,7 +2056,6 @@ def test_qwen4_gdn_prefill_kernels_match_mlx_vlm_bitwise(dtype, activation, monk
     pre_cm.__exit__(None, None, None)
     assert type(gdn) is qwen4.Qwen4ExpGatedDeltaNet and type(gdn.norm) is qwen4.Qwen4ExpRMSNormGated
 
-    # Mixed-precision in_proj_qkv returning fp32 must bypass the bf16/fp16 prework kernel and keep fp32 conv_state.
     if dtype == mx.bfloat16:
         orig_proj = gdn.in_proj_qkv
         gdn.in_proj_qkv = lambda inp: orig_proj(inp).astype(mx.float32)

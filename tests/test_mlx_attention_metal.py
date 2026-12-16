@@ -1116,7 +1116,6 @@ def test_qsa_score_and_select_blocks_nax(monkeypatch):
     assert mx.array_equal(score_and_select_blocks(q12, k12, c12, 1, 64), stock12).item()
     with pytest.raises(ValueError, match = "heads"):
         score_and_select_blocks(mx.zeros((1, 32, 64, 64), mx.bfloat16), mx.zeros((1, 1, 16, 64), mx.bfloat16), c12, 4, 64)
-    # Multi-batch, fp16, L-chunking past _INDEX_KEYS_MAX_ELEMS, and generalized (H, D) shapes with per-row overlap.
     q2 = mx.random.normal((2, 4, 130, 128), key = mx.random.key(41)).astype(mx.float16)
     k2 = mx.random.normal((2, 1, 600, 128), key = mx.random.key(42)).astype(mx.float16)
     comp = mx.stack([mx.linspace(520, 599, 130).astype(mx.int32), mx.linspace(599, 525, 130).astype(mx.int32)])
@@ -1235,7 +1234,6 @@ def test_qsa_nax_sparse_prefill_settles_multirow_verdict(monkeypatch):
     with decode.fused_qsa_attention(attn), decode.fast_qsa_prefill(attn):
         assert eq(_resumed(attn, x_pre, x_suf).selected_blocks, ref_sel.selected_blocks) and decode._QSA_VERDICTS[(4, 128, 64, False)] is False
 
-    # Mixed-dtype state and mx.compile fallback keep verified select_blocks without settling fused.
     _, attn_f32 = _qsa_attn(dtype = mx.float32)
     c_mix, c_mix_ref = qwen4.QSAKVCache(), qwen4.QSAKVCache()
     attn_f32(x_pre.astype(mx.float32), mask = "causal", cache = c_mix); attn_f32(x_pre.astype(mx.float32), mask = "causal", cache = c_mix_ref)
@@ -1253,7 +1251,6 @@ def test_qsa_nax_sparse_prefill_settles_multirow_verdict(monkeypatch):
     with decode.fused_qsa_attention(attn), decode.fast_qsa_prefill(attn):
         assert eq(mx.compile(_compiled)(qk_suf), ref_sel.selected_blocks) and decode._QSA_FUSED_VERDICTS == {} and sel_calls == [1]
 
-    # Key isolation across dtype/heads/topk, and short-then-long generalized (H=12, D=96) settling fused verdict.
     monkeypatch.setattr(qsa_attn, "select_blocks", orig_sel); monkeypatch.setattr(qsa_attn, "score_and_select_blocks", bad_fused)
     for vh, vbud, vdt in ((4, 256, mx.float16), (2, 256, mx.bfloat16), (4, 128, mx.bfloat16)):
         _, va = _qsa_attn(h = vh, budget = vbud, dtype = vdt); vref = _resumed(va, x_pre.astype(vdt), x_suf.astype(vdt))
@@ -1394,8 +1391,7 @@ def test_qsa_simd_prefill_covers_query_groups_up_to_16(change):
 
 @pytest.mark.parametrize("heads, dim, dtype", [(16, 256, mx.bfloat16), (4, 128, mx.float16)])
 def test_qsa_split_attention_matches_fp32_attention(heads, dim, dtype):
-    # Shuffled and -1 picks, partial tails, rows with no visible key; keys and queries off their buffers' alignment, values
-    # on an odd row stride or strided along their rows; flat and peaked scores.
+    # Keys and queries off their buffers' alignment; values on odd or transposed row strides.
     for q, k, v, picks, ends in _probe_cases():
         q, k, v = (x[:, :, :, :dim].astype(dtype) for x in (q[:, :heads], k, v))
         k = mx.pad(k, [(0, 0), (0, 0), (0, 3), (1, 31)])[:, :, : k.shape[2], 1 : dim + 1]
@@ -1408,14 +1404,13 @@ def test_qsa_split_attention_matches_fp32_attention(heads, dim, dtype):
 
 
 def test_qsa_split_attention_rows_read_their_paths_past_the_prefix():
-    # Rows 1-3 fork from row 0: 0 -> 1 -> 2 and 0 -> 3. Each row equals itself in its path laid out as a chain.
     past, paths, scale = 4097, [[0], [0, 1], [0, 1, 2], [0, 3]], 256 ** -0.5
     q = mx.random.normal((1, 16, 4, 256), key = mx.random.key(1)).astype(mx.bfloat16)
     k, v = (mx.random.normal((1, 2, past + 4, 256), key = mx.random.key(i)).astype(mx.bfloat16) for i in (2, 3))
     ends = mx.array([[past + len(path) for path in paths]], mx.int32)
     shared = mx.argsort(mx.random.uniform(shape = (past // 4,), key = mx.random.key(4)))[:510]
     picks = mx.stack([mx.sort(mx.concatenate([shared, mx.arange(past // 4, past // 4 + 2)]))] * 4)[None].astype(mx.int32)
-    table = mx.array([path + [0] * (3 - len(path)) for path in paths], mx.int32)   # as wide as the deepest path
+    table = mx.array([path + [0] * (3 - len(path)) for path in paths], mx.int32)
     out = split_attention(q, k, v, picks, ends, scale, table, mx.array([past], mx.int32))
     for row, path in enumerate(paths):
         chain = [mx.concatenate([x[:, :, :past], mx.take(x, past + mx.array(path), axis = 2)], axis = 2) for x in (k, v)]
