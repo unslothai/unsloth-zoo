@@ -49,6 +49,8 @@ CONFIGS = {
     "OlmoeSparseMoeBlock": ("OlmoeConfig", dict(num_experts = E)),
     "PhimoeSparseMoeBlock": ("PhimoeConfig", dict(num_local_experts = E)),
     "GraniteMoeMoE": ("GraniteMoeConfig", dict(num_local_experts = E)),
+    "GraniteMoeHybridMoE": ("GraniteMoeHybridConfig", dict(num_local_experts = E, mamba_n_heads = 8)),
+    "GraniteMoeSharedMoE": ("GraniteMoeSharedConfig", dict(num_local_experts = E, shared_intermediate_size = 8)),
     "DeepseekV3MoE": ("DeepseekV3Config", dict(n_routed_experts = E, moe_intermediate_size = 8, n_group = 1,
                                                topk_group = 1, n_shared_experts = 1)),
     "Glm4MoeMoE": ("Glm4MoeConfig", dict(n_routed_experts = E, moe_intermediate_size = 8, n_group = 1,
