@@ -6873,6 +6873,17 @@ def _unpatch_modeling_file(modeling_file, model_location = None):
             pass
 
 
+def _unsloth_num_gpus_used(model):
+    """Accelerators holding the model's parameters, for the training banner. Host RAM (16-bit masters an int8 /
+    fp8 LoRA base offloads) and meta tensors are not GPUs; a CPU-only run still reports 1."""
+    devices = set()
+    for p in model.parameters():
+        device = getattr(p, "device", None)
+        if device is not None and device.type not in ("cpu", "meta"):
+            devices.add(device)
+    return max(len(devices), 1)
+
+
 @_compile_versions_scope
 def unsloth_compile_transformers(
     model_type: str = "llama",
@@ -8031,7 +8042,7 @@ def unsloth_compile_transformers(
     front_spaces = re.match(r"([\s\t]{1,})", inner_training_loop).group(0)
 
     debug_info = """debug_info = \\
-        f"==((====))==  Unsloth - 2x faster free finetuning | Num GPUs used = {len(set(p.device for p in model.parameters()))}\\n"\\
+        f"==((====))==  Unsloth - 2x faster free finetuning | Num GPUs used = {_unsloth_num_gpus_used(model)}\\n"\\
         f"   {chr(92)}{chr(92)}   /|    Num examples = {num_examples:,} | Num Epochs = {num_train_epochs:,} | Total steps = {max_steps:,}\\n"\\
         f"O^O/ {chr(92)}_/ {chr(92)}    Batch size per device = {self._train_batch_size:,} | Gradient accumulation steps = {args.gradient_accumulation_steps}\\n"\\
         f"{chr(92)}        /    Data Parallel GPUs = {args.world_size} | Total batch size ({self._train_batch_size} x {args.gradient_accumulation_steps} x {args.world_size}) = {total_train_batch_size:,}\\n"\\
