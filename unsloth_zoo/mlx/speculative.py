@@ -839,7 +839,6 @@ class DraftController:
                 self._reference = max(self.score(plan, rows) for plan in candidates)
                 return self._shorten(probe), True
             self._probe_left = 0
-        # Plain samples no acceptance: it must beat the best round at the rates its positions' samples allow, a doubt plain steps fade.
         rounds = [plan for plan in candidates if plan.kind == "round"]
         optimism = self.optimism * 0.5 ** (self._unspeculated / self.doubt_half_life)
         doubt = 1.0
@@ -959,7 +958,6 @@ class DraftController:
         if math.isfinite(seconds) and seconds > 0 and priced > 0:
             ratios = self._overhead_ratios.setdefault(bucket, deque(maxlen = 3))
             ratios.append(min(max(seconds / priced, 1.0), 2.0))
-            # A lone stalled round is not the scale rounds run at; two slow rounds of three are.
             if len(ratios) > 1:
                 self.round_overhead.setdefault(bucket, _Ema()).update(median(ratios) if len(ratios) == 3 else min(ratios), self.cost_alpha)
 
@@ -1142,7 +1140,6 @@ class DraftController:
         if depths and self._warmup and self._warmup[0] >= max(depths):
             self._warmup.pop(0)
         self._measured_at[self._identity(plan, bucket)] = self.steps
-        # Only a round priced from measured parts samples the overhead: a trimmed one by its completed cycles, else a fused one.
         if verify.count >= 2 and (self._cycle_ready(rows) if plan.trim else not plan.split):
             self._priced_round = (bucket, self.round_seconds(plan, rows))
 
@@ -1302,7 +1299,7 @@ class SizedTreeBudget:
     PRICE_SAMPLES, PRICE_CHANGE = 32, 0.05
     RATE_ALPHA, RATE_ROUNDS = 1 / 64, 16   # until this many rounds set the rate, a round sizes by its own best ratio
     PROBE_EVERY, PROBE_SETTLED_EVERY, PROBE_SAMPLES = 8, 64, 4
-    RECENT_ALPHA, YIELD_PROBES = 1 / 4, (3, 48)   # yields before trees are sampled again: first, and at most after doubling
+    RECENT_ALPHA, YIELD_PROBES = 1 / 4, (3, 48)
     # A round costs about two plain steps.
     MIN_ROUND_TOKENS = 2.0
     pinned = 0
@@ -1331,7 +1328,6 @@ class SizedTreeBudget:
         return max(self.prior_work)
 
     def yields_to_controller(self, state: RowState, trained: int, plain_seconds: float | None = None) -> bool:
-        """Yield when the trained chain emits under two tokens, unless the load's trees (or its latest few) beat timed plain steps in tokens a second."""
         if state.stats.expected(RowPlan("draft", trained)) >= self.MIN_ROUND_TOKENS:
             return False
         rate, (emitted, spent) = self._rate(), self._recent
@@ -1339,7 +1335,6 @@ class SizedTreeBudget:
                                           or emitted.count and emitted.value / spent.value * plain_seconds >= 1.0):
             self._probe_after, self._yielded = self.YIELD_PROBES[0], 0
             return False
-        # Yields freeze the load's rate, so after a few, trees run until one is sampled; a timed sample that stays under plain doubles the wait.
         if self._yielded >= self._probe_after:
             return False
         self._yielded += 1
@@ -1347,7 +1342,6 @@ class SizedTreeBudget:
         return True
 
     def plain_window(self, length: int) -> int:
-        """A plain window planned on a yield, cut where the next tree sample is due, so plain steps cannot stretch the wait."""
         return max(1, min(length, self._probe_after - self._yielded + 1))
 
     def plain_step(self) -> None:
@@ -1761,7 +1755,11 @@ def _committed_eval_state(cache, deferred = None):
     if entry is not None:
         skip = entry[1]
         return [value for i, value in enumerate(cache.cache) if i != skip]
+    from .inference import qsa_history_parts
+
     state, pending = cache.state, getattr(cache, "_unsloth_pending", None)
+    if "_unsloth_index_history" in vars(cache):
+        state = qsa_history_parts(cache, list(state))
     if pending is None:
         return state
     deferred = pending[0]
@@ -2091,7 +2089,7 @@ class SpeculativeEngine:
         budget = getattr(self.drafter, "tree_budget", None)
         yields = getattr(budget, "yields_to_controller", None)
         # Tree rounds account the drafter's trained depth, so a controller capped below it keeps its chain.
-        # The yield is asked last: a sized budget counts it toward its next tree sample, which a row that cannot run a tree would spend.
+        # Asked last, so a yield counts toward the next tree sample only for rows that could run a tree.
         if (budget is None or self.controller.fixed_depth or self.controller.max_depth < getattr(self.drafter, "trained_depth", 0)
                 or not self.lm.__dict__.get("_unsloth_tree_verify") or plan.kind != "round" or len(plan.rows) != 1
                 or plan.rows[0].source != "draft" or (plan.split and not plan.trim) or self.controller._reference is not None
@@ -2289,7 +2287,7 @@ class SpeculativeEngine:
 
     def _tree_round(self, plan: RoundPlan, states: list[RowState]) -> list[list[int]]:
         """A round verifying a best-first tree as one block: the emitted tokens are the target's along the branch it agrees with."""
-        from .inference import _defer_gdn_replay, draft_tree_accept, first_use_work, tree_commit, tree_verify
+        from .inference import _defer_gdn_replay, _verify_nax_gpu, draft_tree_accept, first_use_work, tree_commit, tree_index_rows, tree_verify
 
         row, draft = self._rows[0], self._rows[0].draft
         deferred = self.__dict__.get("_deferred")
@@ -2330,6 +2328,8 @@ class SpeculativeEngine:
             mx.async_eval(target, path, walked, *([] if scores is None else [scores]))
             with mx.stream(self._stream):
                 self.drafter.predraft(draft, mx.take(hidden[0], path, axis = 0), walked[0], target[walked[1]])
+            if not (self._exact or _verify_nax_gpu()):
+                mx.async_eval(tree_index_rows(self._cache))
             mx.eval(target, path, walked, tree.rank, tree.tokens, *([] if scores is None else [scores]))
             # Read off the evaluated arrays: indexing one first would be a new op the host then waits on the GPU for.
             tokens, (count, last) = tree.tokens.tolist(), walked.tolist()
@@ -3974,7 +3974,7 @@ def _verify_work(rows: int, tile: int, sparse: bool, tensor_units: bool, exact_r
 
 
 def _warm_tree_transitions(engine: SpeculativeEngine, widths: tuple[int, ...], sized: bool) -> None:
-    from .inference import TreeBlock, _VERIFY_GDN_MAX_ROWS, _defer_gdn_replay, tree_commit, tree_verify
+    from .inference import TreeBlock, _VERIFY_GDN_MAX_ROWS, _defer_gdn_replay, tree_commit, tree_verify, tree_verify_fits
 
     widest = max(widths)
     last_chain = min(engine.controller.max_width, _VERIFY_GDN_MAX_ROWS)
@@ -4014,6 +4014,9 @@ def _warm_tree_transitions(engine: SpeculativeEngine, widths: tuple[int, ...], s
     try:
         for sources, destinations in ((trees, trees + chains), (chains, trees)):
             for before, after in product(sources, destinations):
+                # Each pair retains up to two tokens: stop before a tree would straddle an indexer's sparse start, which tree_verify_fits refuses; unwarmed pairs compile on first use.
+                if not tree_verify_fits(engine.lm, engine._cache, widest + 2):
+                    return
                 verify(*before, retain = True)
                 verify(*after, retain = False)
     finally:

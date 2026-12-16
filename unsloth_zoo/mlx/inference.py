@@ -9988,13 +9988,14 @@ def _queued_prefix_state(entry):
 
         return _committed_eval_state(entry)
     # The layer reads its keys and values, so a view held past their in-place update makes MLX copy the whole buffer; only indexer arrays may go unread.
-    queued.append(tuple(state for name in _UNREAD_STATE if isinstance(state := getattr(entry, name, None), mx.array)))
+    unread = [state for name in _UNREAD_STATE if isinstance(state := getattr(entry, name, None), mx.array)]
+    queued.append(tuple(qsa_history_parts(entry, unread)))
     return []
 
 
 def _verify_with_lazy_replay(model, inputs, cache, sampler, greedy_rows = ()):
     verify, queued = model.speculative_verify_logits, None
-    if any("_unsloth_pending" in vars(entry) for entry in cache):
+    if any("_unsloth_pending" in vars(entry) or "_unsloth_index_history" in vars(entry) for entry in cache):
         body = getattr(model, "_speculative_verify", None)
         bound = getattr(verify, "__self__", None) is model and getattr(body, "__self__", None) is model
         plan = (_lazy_replay_verifier(getattr(verify, "__func__", None), getattr(body, "__func__", None))
@@ -13714,13 +13715,15 @@ def _build_exact_verify_class(base, name, *cache_key):
         inner_layer = methods.get("_layer")
 
         def narrowed_layer(self, layer, hidden, input_ids, *args):
-            # Each layer gets the whole block's ids, so past a sized tree's first layers (run while its size waits for the lattice) it takes only the rows it pays for.
+            # `_model` submits each layer as it is built and hands each the whole block's ids and positions: past a sized
+            # tree's first layers, which run while its size waits for the lattice, each layer takes the rows it pays for.
             if getattr(_VERIFY_STATE, "tree_head", None) is not None:
                 wide, hidden = input_ids.shape[1], _tree_head_rows(hidden, args[1])
                 if (rows := hidden.shape[1]) < wide:
                     input_ids = input_ids[:, :rows]
                     args = tuple(a[..., :rows] if isinstance(a, mx.array) and a.shape[-1] == wide else a for a in args)
-                    if (taps := getattr(_VERIFY_STATE, "layer_taps", None)) is not None:                        taps.hidden[:] = [h if h is None or h.shape[1] != wide else h[:, :rows] for h in taps.hidden]
+                    if (taps := getattr(_VERIFY_STATE, "layer_taps", None)) is not None:
+                        taps.hidden[:] = [h if h is None or h.shape[1] != wide else h[:, :rows] for h in taps.hidden]
             return (inner_layer or base._layer)(self, layer, hidden, input_ids, *args)
 
         methods["_layer"] = narrowed_layer
@@ -13785,7 +13788,10 @@ def _build_exact_verify_class(base, name, *cache_key):
                                       getattr(attention, "indexer", None) is not None) if selection is None
                       else _qsa_tree_attention(queries, keys, values, attention.scale, selection))
             _VERIFY_STATE.tree_layers.add(id(cache))
-            return self._linear(attention.o_proj, output.transpose(0, 2, 1, 3).reshape(batch, length, -1) * mx.sigmoid(gate))
+            if prepared is None:
+                return self._linear(attention.o_proj, output.transpose(0, 2, 1, 3).reshape(batch, length, -1) * mx.sigmoid(gate))
+            gate = q_proj_output.reshape(batch, length, attention.num_attention_heads, 2, -1)[:, :, :, 1]
+            return self._linear(attention.o_proj, _gated_rows(output, gate).reshape(batch, length, -1))
         output = _invariant_attention(queries, keys, values, attention.scale, cache, "causal" if causal else mask,
                                       attend = _verify_invariant_attention(length)) if invariant else None
         if output is None and (length > 1 or padded):
@@ -13823,8 +13829,9 @@ def _build_exact_verify_class(base, name, *cache_key):
                 raise RuntimeError("a draft tree's QSA block needs the indexer's dense regime or admitted sparse trees")
             start = 0 if cache.index_keys is None else cache.index_keys.shape[1]
             if sparse:
-                first = mx.full((1, 1), cache.offset, mx.int32) if position_ids is None else position_ids[..., :1]
-                selection = _qsa_tree_select(indexer, self._linear(indexer.index_qk_proj, x), cache, first + tree.depth, tree)
+                at = (mx.full((1, 1), cache.offset, mx.int32) + tree.depth if position_ids is None
+                      else _tree_position_ids(tree.depth, cache.offset, position_ids))
+                selection = _qsa_tree_select(indexer, self._linear(indexer.index_qk_proj, x), cache, at, tree)
                 selection.split = _QSA_TREE_SPLIT.get((_qsa_tree_geometry(attention, cache.keys.dtype), length), False)
                 _VERIFY_STATE.tree_selection = selection
                 try:
@@ -13833,9 +13840,11 @@ def _build_exact_verify_class(base, name, *cache_key):
                     _VERIFY_STATE.tree_selection = None
             else:
                 output = base._qsa_attention(self, attention, x, cache, position_ids, mask)
-            # The commit appends its path's index keys again, at the positions its decode steps give them.
-            positions = cache.index_position_ids[..., start:]
-            cache._unsloth_tree_index = cache.index_keys[:, start:], positions[..., :1] + tree.depth
+            if sparse:   # the select's own rows: a slice of the published history would evaluate all of it
+                cache._unsloth_tree_index = vars(cache)["_unsloth_index_history"].open
+            else:
+                positions = cache.index_position_ids[..., start:]
+                cache._unsloth_tree_index = cache.index_keys[:, start:], positions[..., :1] + tree.depth
             _VERIFY_STATE.tree_layers.add((id(cache), "index"))
             return output
         cache_base = getattr(type(cache), "_unsloth_deferred_qsa_native", type(cache))
@@ -16634,6 +16643,11 @@ def _tree_position_ids(depth, offset, positions):
     return ids
 
 
+@mx.compile
+def _gated_rows(output, gate):
+    return output.transpose(0, 2, 1, 3) * mx.sigmoid(gate)
+
+
 @contextmanager
 def tree_verify(block, size = None):
     """While open, the forward built verifies its block as `block`'s tree: each row is its path's one-token decode, or
@@ -16669,12 +16683,19 @@ def _tree_head_rows(hidden, cache):
     return hidden if hidden.shape[1] == rows else hidden[:, :rows]
 
 
+def tree_index_rows(caches) -> list:
+    return [x for entry in caches for x in (vars(entry).get("_unsloth_tree_index") or ())]
+
+
 def tree_commit(transaction, caches, path):
     """Commit block rows `path` (from the anchor) of a tree verify: a prefix as any block's, else their keys and values at the block's front, and each gated delta layer left the path's replay, which the next tree block folds in, reading the rows where they are."""
     blocks = [vars(entry).pop("_unsloth_tree_rows", None) for entry in caches]
     indexed = [vars(entry).pop("_unsloth_tree_index", None) for entry in caches]
     if path == list(range(len(path))):
         transaction.commit([len(path)])
+        for entry, index in zip(caches, indexed):
+            if index is not None and "_unsloth_index_history" in vars(entry):
+                _qsa_history(entry)   # settles the rows a commit without a trim kept
         return
     rows, tapes = mx.array(path, mx.int32), transaction.__dict__.pop("_unsloth_tapes", ())
     windows = [(entry, slot, record[1], record[2]) for entry in caches if getattr(entry, "_speculation", None)
@@ -16711,7 +16732,7 @@ def tree_commit(transaction, caches, path):
             entry.values[..., prefix : prefix + length, :] = mx.take(block[1], rows, axis = 2)
             entry.offset = prefix + length
         if index is not None:
-            entry.update_indexer(mx.take(index[0], rows, axis = 1), mx.take(index[1], rows, axis = -1))
+            qsa_history_append(entry, mx.take(index[0], rows, axis = 1), mx.take(index[1], rows, axis = -1))
 
 
 def _tree_rows_exact(language_model):
@@ -17035,62 +17056,329 @@ def _qsa_pool(indexer, raw, positions, dtype):
     return indexer._apply_rope(mx.expand_dims(pooled, axis = 1), positions)
 
 
+# `_qsa_tree_select`'s query heads and path blocks, a simdgroup per (row, head or block). Bitwise only where the sums take
+# MLX's order: a norm's as one simdgroup's row reduce (width <= 512; a power of two, so contracting `* (1/W) + eps` into
+# an fma cannot round), a mean's as the small column reduce (MEAN_Y = min(8, ratio) strided partials folded in order).
+_QSA_INDEX_PREP_SOURCE = """
+    const uint lane = thread_index_in_simdgroup;
+    const int s = threadgroup_position_in_grid.x;
+    const int r = threadgroup_position_in_grid.y;
+    const int N = keys_shape[1];
+    const bool is_q = s < H;
+    const int e = s - H;
+    constexpr int BLOCKS = W / 128;
+    float vals[BLOCKS * 4];
+    float total = 0.0f;
+    for (int bi = 0; bi < BLOCKS; ++bi) {
+        for (int i = 0; i < 4; ++i) {
+            const int d = bi * 128 + int(lane) * 4 + i;
+            float v;
+            if (is_q) {
+                v = float(qk[(r * (H + 1) + s) * W + d]);
+            } else {
+                const int block = (r * EXTRA + e) * RATIO;
+                float sum = 0.0f;
+                for (int y = 0; y < MEAN_Y; ++y) {
+                    float part = 0.0f;
+                    for (int j = y; j < RATIO; j += MEAN_Y) part = float(keys[gather[block + j] * W + d]) + part;
+                    sum = y == 0 ? part : part + sum;
+                }
+                v = float(T(sum * (1.0f / float(RATIO))));
+            }
+            vals[bi * 4 + i] = v;
+            total = (v * v) + total;
+        }
+    }
+    total = simd_sum(total);
+    const float inv = metal::precise::rsqrt(total * (1.0f / float(W)) + eps[0]);
+    const device WT* w = is_q ? q_w : k_w;
+    constexpr int HALF = ROT / 2;
+    threadgroup T rot_buf[ROT];
+    device float* out = is_q ? query + (s * ROWS + r) * W : path + (r * EXTRA + e) * W;
+    for (int bi = 0; bi < BLOCKS; ++bi) {
+        for (int i = 0; i < 4; ++i) {
+            const int d = bi * 128 + int(lane) * 4 + i;
+            const T n = T((vals[bi * 4 + i] * inv) * (1.0f + float(w[d])));
+            if (d < ROT) rot_buf[d] = n;
+            else out[d] = float(n);
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    const int token = is_q ? 0 : gather[(r * EXTRA + e) * RATIO];
+    for (int slot = int(lane); slot < HALF; slot += 32) {
+        const int axis = POS3 ? int(selector[slot]) : 0;
+        const float p = is_q ? float(qpos[axis * ROWS + r]) : float(kpos[axis * N + token]);
+        const float theta = p * float(inv_freq[slot]);
+        const float c = metal::cos(theta);
+        const float sn = metal::sin(theta);
+        const float x0 = float(rot_buf[slot]);
+        const float x1 = float(rot_buf[slot + HALF]);
+        out[slot] = float(T(x0 * c - x1 * sn));
+        out[slot + HALF] = float(T(x1 * c + x0 * sn));
+    }
+"""
+_QSA_INDEX_PREP_VERDICTS = {}
+_QSA_NO_GATHER = mx.zeros((1, 1), mx.int32)
+
+
+def _qsa_tree_fused():
+    return os.environ.get("UNSLOTH_MLX_QSA_TREE_FUSED", "1") != "0"
+
+
+@functools.cache
+def _qsa_index_prep_kernel():
+    try:
+        return mx.metal.is_available() and mx.fast.metal_kernel(
+            name = "unsloth_qsa_index_prep",
+            input_names = ["qk", "keys", "gather", "q_w", "k_w", "eps", "qpos", "kpos", "inv_freq", "selector"],
+            output_names = ["query", "path"], compile_options = {"math_mode": "safe"},
+            source = _QSA_INDEX_PREP_SOURCE) or None
+    except (AttributeError, TypeError):
+        return None
+
+
+def _qsa_index_prep(indexer, qk, keys, ids, positions, gather, extra):
+    ratio, heads, width, rows = indexer.compress_ratio, indexer.n_heads, indexer.head_dim, qk.shape[1]
+    rotary, q_norm, k_norm = indexer.rotary_emb, indexer.q_layernorm, indexer.k_layernorm
+    language = sys.modules.get(_QSA_LANGUAGE)
+    pos3 = positions.ndim == 3
+    if (_qsa_index_prep_kernel() is None or mx.default_device() != mx.gpu or language is None or indexer.kv_heads != 1
+            or width not in (128, 256, 512) or not 1 < ratio < 32 or qk.dtype not in (mx.bfloat16, mx.float16)
+            or keys.dtype != qk.dtype or keys.ndim != 3 or keys.shape[0] != 1 or qk.shape[0] != 1
+            or any(type(norm) is not language.Qwen4ExpRMSNorm or "__call__" in vars(norm) or norm.group_size is not None
+                   or norm.weight.shape != (width,) for norm in (q_norm, k_norm)) or q_norm.eps != k_norm.eps
+            or q_norm.weight.dtype != k_norm.weight.dtype or "_apply_rope" in vars(indexer)
+            or type(indexer)._apply_rope is not language.Qwen4ExpQSAIndexer._apply_rope
+            or type(rotary).apply_rotary is not getattr(sys.modules.get("mlx_vlm.models.rope_utils"), "MRoPERotaryEmbedding", None).apply_rotary
+            or not _class_methods(type(rotary)).isdisjoint(vars(rotary))
+            or not getattr(rotary, "fused_apply", False) or getattr(rotary, "pairing", None) != "half_split"
+            or getattr(rotary, "attention_scaling", 1.0) != 1.0 or rotary.position_selector is None
+            or not (0 < rotary.dim <= width and rotary.dim % 2 == 0) or rotary.inv_freq.shape != (rotary.dim // 2,)
+            or positions.shape != ((3, 1, rows) if pos3 else (1, rows)) or ids.ndim != positions.ndim):
+        return None
+    key = (heads, width, ratio, extra > 0, rotary.dim, qk.dtype, q_norm.weight.dtype, q_norm.eps, pos3, ids.dtype,
+           positions.dtype, gather is None or gather.dtype)
+    verdict = _QSA_INDEX_PREP_VERDICTS.get(key)
+    if verdict is False:
+        return None
+    query, path = _qsa_index_prep_kernel()(
+        inputs = [qk.reshape(rows, (heads + 1) * width), keys, _QSA_NO_GATHER if gather is None else gather,
+                  q_norm.weight, k_norm.weight, _prep_qk_eps(q_norm.eps), positions, ids, rotary.inv_freq,
+                  rotary.position_selector],
+        template = [("T", qk.dtype), ("WT", q_norm.weight.dtype), ("H", heads), ("W", width), ("RATIO", ratio),
+                    ("MEAN_Y", min(8, ratio)), ("EXTRA", extra), ("ROWS", rows), ("ROT", rotary.dim), ("POS3", pos3)],
+        grid = (32 * (heads + extra), rows, 1), threadgroup = (32, 1, 1),
+        output_shapes = [(1, heads, rows, width), (rows, 1, max(extra, 1), width)], output_dtypes = [mx.float32] * 2)
+    path = path if extra else None
+    if verdict is None:
+        q_ref = indexer._apply_rope(q_norm(qk.reshape(1, rows, heads + 1, width)[:, :, :heads]).transpose(0, 2, 1, 3),
+                                    positions).astype(mx.float32)
+        refs = [(q_ref, query)]
+        if extra:
+            starts = mx.take(ids, gather[:, ::ratio], axis = -1)
+            p_ref = _qsa_pool(indexer, mx.take(keys[0], gather.reshape(-1), axis = 0).reshape(rows, extra, ratio, width),
+                              starts[0] if ids.ndim == 2 else starts[:, 0], keys.dtype).astype(mx.float32)
+            refs.append((p_ref, path))
+        _staged_ready()
+        try:
+            verdict = _settled(all(a.shape == b.shape and mx.array_equal(a.view(mx.uint32), b.view(mx.uint32)).item()
+                                   for a, b in refs))
+        except (RuntimeError, ValueError) as error:
+            _unless_failed_buffer(error)
+            return None
+        _QSA_INDEX_PREP_VERDICTS[key] = verdict
+        if not verdict:
+            logger.warning("the fused QSA indexer prep differs from its ops for %s; its ops stay in use", key)
+            return None
+    return query, path
+
+
+_QSA_HISTORY_FOLD = 1024
+
+
+def _qsa_concat_positions(parts):
+    language = sys.modules[_QSA_LANGUAGE]
+    out = parts[0]
+    for part in parts[1:]:
+        out = language._append_indexer_positions(out, part)
+    return out
+
+
+def _qsa_history_publish(cache, history):
+    parts = [part for part in (history.base, history.tail, history.open) if part is not None]
+    keys = parts[0][0] if len(parts) == 1 else mx.concatenate([part[0] for part in parts], axis = 1)
+    positions = _qsa_concat_positions([part[1] for part in parts])
+    cache.index_keys, cache.index_position_ids = keys, positions
+    history.published = (keys, positions)
+
+
+def _qsa_history_settle(cache, history, kept):
+    # Even no kept rows join the tail: as `update_indexer` then a trim, they promote the history's positions to theirs.
+    rows, history.open = (history.open[0][:, :kept], history.open[1][..., :kept]), None
+    history.tail = rows if history.tail is None else (
+        mx.concatenate([history.tail[0], rows[0]], axis = 1), _qsa_concat_positions([history.tail[1], rows[1]]))
+    if history.tail[0].shape[1] >= _QSA_HISTORY_FOLD:
+        history.base = (mx.concatenate([history.base[0], history.tail[0]], axis = 1),
+                        _qsa_concat_positions([history.base[1], history.tail[1]]))
+        history.tail = None
+    _qsa_history_publish(cache, history)
+
+
+def _qsa_history_length(history):
+    return sum(part[0].shape[1] for part in (history.base, history.tail) if part is not None)
+
+
+def _qsa_history(cache, owed = 0):
+    history, keys, positions = vars(cache).get("_unsloth_index_history"), cache.index_keys, cache.index_position_ids
+    if history is not None and history.published[0] is keys and history.published[1] is positions:
+        if history.open is not None:
+            _qsa_history_settle(cache, history, history.open[0].shape[1])
+        if _qsa_history_length(history) + owed == cache.offset:
+            return history
+    history = SimpleNamespace(base = (keys, positions), tail = None, open = None, published = (keys, positions))
+    vars(cache)["_unsloth_index_history"] = history
+    return history
+
+
+def _qsa_history_trimmed(cache, before):
+    history = vars(cache).get("_unsloth_index_history")
+    if history is None:
+        return
+    committed, offset = _qsa_history_length(history), cache.offset
+    rows = 0 if history.open is None else history.open[0].shape[1]
+    if history.published[0] is not before[0] or history.published[1] is not before[1] or not committed <= offset <= committed + rows:
+        vars(cache).pop("_unsloth_index_history")
+    elif history.open is not None:
+        _qsa_history_settle(cache, history, offset - committed)
+    else:
+        _qsa_history_publish(cache, history)
+
+
+def qsa_history_append(cache, keys, positions):
+    if "_unsloth_index_history" not in vars(cache) or (history := _qsa_history(cache, keys.shape[1])).base[0] is None:
+        return cache.update_indexer(keys, positions)
+    history.open = (keys, positions)
+    _qsa_history_settle(cache, history, keys.shape[1])
+    return history.published
+
+
+def qsa_history_parts(cache, arrays):
+    history = vars(cache).get("_unsloth_index_history")
+    if history is None or history.published[0] is not getattr(cache, "index_keys", None):
+        return arrays
+    published = {id(array) for array in history.published}
+    parts = [array for part in (history.base, history.tail, history.open) if part is not None for array in part]
+    return [array for array in arrays if id(array) not in published] + parts
+
+
+def _qsa_history_rows(history, start):
+    keys, positions = [], []
+    for part in (history.base, history.tail):
+        if part is None:
+            continue
+        n = part[0].shape[1]
+        if start < n or not keys:
+            keys.append(part[0][:, min(start, n):])
+            positions.append(part[1][..., min(start, n):])
+        start = max(0, start - n)
+    return (keys[0] if len(keys) == 1 else mx.concatenate(keys, axis = 1)), _qsa_concat_positions(positions)
+
+
+_QSA_BLOCKS32_SPARE = 2048
+
+
+def _qsa_blocks32(cache, prior, fresh, blocks, first):
+    held, count = vars(cache).get("_unsloth_blocks32"), blocks.shape[2]
+    if held is None or held.source is not prior or held.count != first or held.buffer.shape[2] < count:
+        held = SimpleNamespace(buffer = mx.zeros((1, 1, count + _QSA_BLOCKS32_SPARE, blocks.shape[3]), mx.float32))
+        held.buffer[:, :, :count] = blocks.astype(mx.float32)
+        vars(cache)["_unsloth_blocks32"] = held
+    elif fresh is not None:   # MLX writes in place once the last select's scores no longer hold the buffer
+        held.buffer[:, :, first:count] = fresh.astype(mx.float32)
+    held.source, held.count = blocks, count
+    return held.buffer[:, :, :count]
+
+
 def _qsa_tree_select(indexer, qk, cache, positions, tree, kernel = None):
-    """Each tree row's QSA picks over the committed prefix's pooled blocks, which the cache keeps as the pinned select
-    keeps them, and the blocks its own path completes from committed and path keys, which it never keeps."""
     ratio, heads, width, past, rows = indexer.compress_ratio, indexer.n_heads, indexer.head_dim, cache.offset, qk.shape[1]
-    qk = qk.reshape(1, rows, heads + indexer.kv_heads, width)
-    query = indexer.q_layernorm(qk[:, :, :heads]).transpose(0, 2, 1, 3)
-    keys, ids = cache.update_indexer(qk[:, :, heads:].squeeze(2), positions)
-    query = indexer._apply_rope(query, positions).astype(mx.float32)
+    projected, qk = qk, qk.reshape(1, rows, heads + indexer.kv_heads, width)
+    new = qk[:, :, heads:].squeeze(2)
     shared, blocks, kept = past // ratio, cache.index_block_keys, cache.index_block_ratio
     first = (blocks.shape[2] if isinstance(blocks, mx.array) and blocks.ndim == 4 and blocks.shape[:2] == (1, 1)
              and blocks.shape[-1] == width and blocks.shape[2] <= shared and kept == ratio else 0)
-    if shared > first:   # complete prefix blocks no select pooled yet, as after a commit completed one
-        fresh = _qsa_pool(indexer, keys[:, first * ratio : shared * ratio].reshape(1, shared - first, ratio, width),
-                          ids[..., mx.arange(first, shared) * ratio], keys.dtype)
+    history, start = _qsa_history(cache), first * ratio
+    keys, ids = _qsa_history_rows(history, start)
+    keys, ids = mx.concatenate([keys, new], axis = 1), _qsa_concat_positions([ids, positions])
+    history.open = (new, positions)
+    _qsa_history_publish(cache, history)
+    prior, fresh = blocks, None
+    if shared > first:
+        fresh = _qsa_pool(indexer, keys[:, : (shared - first) * ratio].reshape(1, shared - first, ratio, width),
+                          ids[..., mx.arange(0, shared - first) * ratio], keys.dtype)
         blocks = mx.concatenate([blocks, fresh], axis = 2) if first else fresh
     cache.index_block_keys, cache.index_block_ratio = blocks, ratio
-    scores = query @ blocks.astype(mx.float32).transpose(0, 1, 3, 2)
-    extra = (past + rows) // ratio - shared   # blocks a path of up to `rows` tokens completes; `complete` masks each row's
+    blocks32 = _qsa_blocks32(cache, prior, fresh, blocks, first)
+    fused = _qsa_tree_fused()
+    meta = _qsa_tree_meta(tree, past, rows, ratio)
+    extra = 0 if meta.gather is None else meta.gather.shape[1] // ratio
+    gather = meta.gather if meta.gather is None or not start else meta.gather - start
+    prepared = _qsa_index_prep(indexer, projected, keys, ids, positions, gather, extra) if fused else None
+    if prepared is None:
+        query = indexer._apply_rope(indexer.q_layernorm(qk[:, :, :heads]).transpose(0, 2, 1, 3), positions).astype(mx.float32)
+        if extra:
+            starts = mx.take(ids, gather[:, ::ratio], axis = -1)
+            path = _qsa_pool(indexer, mx.take(keys[0], gather.reshape(-1), axis = 0).reshape(rows, extra, ratio, width),
+                             starts[0] if ids.ndim == 2 else starts[:, 0], keys.dtype).astype(mx.float32)
+    else:
+        query, path = prepared
+    scores, own = query @ blocks32.transpose(0, 1, 3, 2), None
     if extra:
-        # Each such block's tokens: committed below `past`, past it the row's own path row at that depth.
-        tokens = shared * ratio + mx.arange(extra * ratio)
-        depth = mx.minimum(mx.maximum(tokens - past, 0)[None], tree.depth[:, None])
-        gather = mx.where(tokens[None] < past, tokens[None], past + mx.take_along_axis(tree.path, depth, axis = 1))
-        starts = mx.take(ids, gather[:, ::ratio], axis = -1)
-        path = _qsa_pool(indexer, mx.take(keys[0], gather.reshape(-1), axis = 0).reshape(rows, extra, ratio, width),
-                         starts[0] if ids.ndim == 2 else starts[:, 0], keys.dtype)
-        own = query.transpose(2, 1, 0, 3) @ path.astype(mx.float32).transpose(0, 1, 3, 2)
-        scores = mx.concatenate([scores, own.transpose(2, 1, 0, 3)], axis = -1)
-    ends = (past + tree.depth + 1)[None]
-    complete, topk = ends // ratio, indexer.block_topk
-    if _qsa_tree_kernel_picks(indexer) if kernel is None else kernel:
-        picks = attention.select_blocks(scores, complete, topk, width)
+        own = query.transpose(2, 1, 0, 3) @ path.transpose(0, 1, 3, 2)
+    complete, topk = meta.complete, indexer.block_topk
+    kernel = _qsa_tree_kernel_picks(indexer) if kernel is None else kernel
+    if extra and not (fused and kernel):
+        scores, own = mx.concatenate([scores, own.transpose(2, 1, 0, 3)], axis = -1), None
+    if kernel:
+        picks = attention.select_blocks(scores, complete, topk, width, own)
     else:
         scores = mx.sum(mx.maximum(scores, 0), axis = 1) / math.sqrt(width)
         scores = mx.where(mx.arange(scores.shape[-1])[None, None] < complete[..., None], scores, -mx.inf)
         picks = mx.argpartition(scores, kth = -topk, axis = -1)[..., -topk:].astype(mx.int32)
-        picks = mx.where(picks < complete[..., None], picks, -1)
-    # One specialization per width: a narrowed tree keeps its offered tree's path columns, none past its own depth.
+        picks = mx.sort(mx.where(picks < complete[..., None], picks, -1), axis = -1)
+    return SimpleNamespace(selected_blocks = picks, query_ends = meta.ends, rows = meta.table, past = meta.past, block_size = ratio)
+
+
+def _qsa_tree_meta(tree, past, rows, ratio):
+    held = getattr(_VERIFY_STATE, "qsa_tree_meta", None)
+    if held is not None and held[0] is tree and held[1] == (past, rows, ratio):
+        return held[2]
+    shared = past // ratio
+    extra = (past + rows) // ratio - shared
+    gather = None
+    if extra:
+        tokens = shared * ratio + mx.arange(extra * ratio)
+        depth = mx.minimum(mx.maximum(tokens - past, 0)[None], tree.depth[:, None])
+        gather = mx.where(tokens[None] < past, tokens[None], past + mx.take_along_axis(tree.path, depth, axis = 1))
+    ends = (past + tree.depth + 1)[None]
     table = tree.path[:, :rows].astype(mx.int32)
     if table.shape[1] < rows:
         table = mx.pad(table, [(0, 0), (0, rows - table.shape[1])])
-    return SimpleNamespace(selected_blocks = picks, query_ends = ends, rows = mx.contiguous(table),
-                           past = mx.array([past], mx.int32), block_size = ratio)
+    meta = SimpleNamespace(gather = gather, ends = ends, complete = ends // ratio, table = mx.contiguous(table),
+                           past = mx.array([past], mx.int32))
+    _VERIFY_STATE.qsa_tree_meta = (tree, (past, rows, ratio), meta)
+    return meta
 
 
 def _qsa_tree_attention(queries, keys, values, scale, selection):
-    """Each tree row's indexed QSA attention, as its path's chain row attends with the same picks: bit for bit on mlx-vlm's
-    kernel, or to rounding on the split kernel where admitted."""
+    """Each tree row's QSA attention, as its path's chain row attends with the same picks: bit for bit on mlx-vlm's kernel, or to rounding on the split kernel where admitted."""
     kernels, ratio = sys.modules[_QSA_KERNELS], selection.block_size
     batch, heads, rows, dim = queries.shape
     topk = selection.selected_blocks.shape[-1]
     if getattr(selection, "split", False):
         return attention.split_attention(queries, keys, values, selection.selected_blocks, selection.query_ends, scale,
-                                         selection.rows, selection.past)
+                                         selection.rows, selection.past, ascending = True)
     return _qsa_tree_kernel(kernels._QSA_SPARSE_ATTENTION_SOURCE)(
-        inputs = [mx.contiguous(queries), keys, values, mx.contiguous(mx.sort(selection.selected_blocks, axis = -1)),
+        inputs = [mx.contiguous(queries), keys, values, mx.contiguous(selection.selected_blocks),
                   mx.contiguous(selection.query_ends.astype(mx.int32)),
                   *kernels._qsa_sparse_attention_scalars(float(scale), int(keys.shape[2])), selection.rows, selection.past],
         template = [("T", queries.dtype), ("D_SIZE", dim), ("Q_LEN", rows), ("NUM_Q_HEADS", heads),
@@ -17131,7 +17419,7 @@ def _qsa_tree_checked(attention, dtype, rows, routes):
         for route in routes:
             try:
                 picked = _qsa_tree_select(indexer, qk, scratch(), past + tree.depth[None], tree, route).selected_blocks
-                passed[route] = passed[route] and all(mx.array_equal(mx.sort(chain.selected_blocks[0, -1]), mx.sort(picked[0, row])).item()
+                passed[route] = passed[route] and all(mx.array_equal(mx.sort(chain.selected_blocks[0, -1]), picked[0, row]).item()
                                                       for row, chain in enumerate(chains))
             except (RuntimeError, ValueError) as error:
                 _unless_failed_buffer(error)
@@ -18142,13 +18430,15 @@ def _note_pooled_prefix(indexer, cache, batch, blocks, ratio):
 def _qsa_trim_route(native, bindings):
     def trim(self, n):
         blocks, ratio, noted = self.index_block_keys, self.index_block_ratio, self.__dict__.pop("_unsloth_pooled_prefix", None)
+        before = (self.index_keys, self.index_position_ids)
         trimmed = native(self, n)
+        _qsa_history_trimmed(self, before)
         if blocks is not None and ratio and self.index_keys is not None and _bindings_intact(bindings):
             # A block below the kept complete-block count pools only keys the trim left in place.
             kept = getattr(self, "index_offset", self.index_keys.shape[1]) // ratio
             if noted is not None and noted[0] is blocks and kept <= noted[1].shape[2]:
                 blocks = noted[1]
-            self.index_block_keys, self.index_block_ratio = blocks if blocks.shape[2] == kept else blocks[:, :, :kept], ratio
+            self.index_block_keys, self.index_block_ratio = blocks if blocks.shape[2] <= kept else blocks[:, :, :kept], ratio
         return trimmed
 
     return trim

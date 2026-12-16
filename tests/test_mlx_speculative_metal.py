@@ -3409,6 +3409,73 @@ def test_qwen4_tree_rows_verify_and_commit_as_their_paths_chains(qwen4, monkeypa
             _qwen4_verified(lm, _clone(cache), tokens, block)
 
 
+@pytest.mark.parametrize("delta", [0, 5])
+def test_qwen4_sparse_tree_rounds_commit_index_rows_without_copying_the_history(qwen4, monkeypatch, delta):
+    from mlx.utils import tree_flatten
+    from mlx_vlm.models.cache import make_prompt_cache
+    from unsloth_zoo.mlx import inference, speculative as S
+    (model, ids), lm, stream, prompt = qwen4, qwen4[0].language_model, qwen4[1][0] * 160, 4403
+    monkeypatch.setattr(lm, "_position_ids", None, raising = False)
+    cache = make_prompt_cache(lm)
+    lm(mx.array([stream[:prompt]]), cache = cache)
+    monkeypatch.setattr(lm, "_rope_deltas", mx.array([[delta]]))
+    if delta:
+        monkeypatch.setattr(lm, "_position_ids", mx.zeros((3, 1, 1), mx.int32))
+    language, kept, folded = importlib.import_module(inference._QSA_LANGUAGE), None, False
+    monkeypatch.setattr(inference, "_QSA_HISTORY_FOLD", 6 if delta else 1024)
+    with _tree_mode(model, monkeypatch, held = False):
+        engine = S.SpeculativeEngine(model, _rounds_only())
+        engine.add(S.EngineRow(cache = _clone(cache), pending = stream[prompt], prompt = stream[:prompt], rope_delta = delta))
+        assert inference.tree_verify_matches(engine, 6)
+        run = _clone(cache)
+        qsa = [entry for entry in run if getattr(entry, "index_keys", None) is not None]
+        (tree, _), (chain, _), at, tokens = _tree_block(QWEN4_TREES[6]), _tree_block([-1, *range(5)]), prompt, ids[1][:6]
+        submitted, submit = [], mx.async_eval
+        monkeypatch.setattr(mx, "async_eval", lambda *args: submitted.extend(tree_flatten(args)) or submit(*args))
+        for block, path in ((tree, []), (tree, [0]), (tree, [0, 4, 5]), (None, [*range(5)]), (tree, [0, 1, 2]), (chain, [*range(6)])):
+            if block is None:
+                for token in stream[at : at + len(path)]:
+                    lm(mx.array([[token]]), cache = run)
+                at, kept = at + len(path), None
+                continue
+            if kept is None:
+                expected = [(entry.index_keys, entry.index_position_ids) for entry in qsa]
+            fresh = _clone(run)
+            for entry in fresh:
+                if getattr(entry, "index_keys", None) is not None:
+                    entry.index_block_keys = None
+            appended = [Mock(wraps = entry.update_indexer) for entry in qsa]
+            published = [array for entry in qsa if kept for array in (entry.index_keys, entry.index_position_ids)]
+            submitted.clear()
+            with monkeypatch.context() as patch:
+                for entry, append in zip(qsa, appended):
+                    patch.setattr(entry, "update_indexer", append)
+                logits, transaction = _qwen4_verified(lm, run, tokens, block)
+                rows = inference.tree_index_rows(run)
+                assert _bits(logits, _qwen4_verified(lm, fresh, tokens, block)[0]), path
+                transaction.abort() if not path else inference.tree_commit(transaction, run, path)
+            assert not any(append.called for append in appended), path
+            assert not {id(array) for array in published} & {id(array) for _, array in submitted}, path
+            taken = mx.array(path, mx.int32)
+            expected = [(mx.concatenate([keys, mx.take(rows[2 * i], taken, axis = 1)], axis = 1),
+                         language._append_indexer_positions(positions, mx.take(rows[2 * i + 1], taken, axis = -1)))
+                        for i, (keys, positions) in enumerate(expected)]
+            at += len(path)
+            histories = [vars(entry)["_unsloth_index_history"] for entry in qsa]
+            folded |= any(history.tail is None for history in histories)
+            held = [(None if delta else history.base[0], vars(entry)["_unsloth_blocks32"]) for entry, history in zip(qsa, histories)]
+            assert kept is None or all(x is y for pair in zip(held, kept) for x, y in zip(*pair)), path
+            kept = held
+            for entry, (keys, positions) in zip(qsa, expected):
+                history = vars(entry)["_unsloth_index_history"]
+                assert history.open is None and (history.tail is None or all(
+                    array is not entry.index_keys for array in S._committed_eval_state(entry))), path
+                assert entry.offset == at and _bits(entry.index_keys, keys) and _bits(entry.index_position_ids, positions), path
+                blocks = entry.index_block_keys
+                assert _bits(vars(entry)["_unsloth_blocks32"].buffer[:, :, : blocks.shape[2]], blocks.astype(mx.float32)), path
+    assert folded == bool(delta)
+
+
 def test_a_qwen4_draft_tree_preps_its_queries_and_keys_in_one_kernel(qwen4, monkeypatch):
     from mlx_vlm.models.cache import make_prompt_cache
     from unsloth_zoo.mlx import inference, speculative as S
@@ -3527,11 +3594,14 @@ def test_qwen4_tree_rounds_keep_the_reply_and_each_committed_paths_history(qwen4
         sequence, commit, held = ids[0] + expected, inference.tree_commit, []
 
         def checked(transaction, cache, path):
+            held.append(len(found := inference.tree_index_rows(cache)) == 2 * len(qsa) and (submitted.keys() >= set(map(id, found))) != inference._verify_nax_gpu())
             commit(transaction, cache, path)
             fed = cache[qsa[0]].offset   # the n-gram history and every indexed key are the fed tokens'
             held.append(cache[ple][3].tolist() == [sequence[fed - 2 : fed]] and all(
                 cache[i].index_keys.shape[1] == fed and cache[i].index_position_ids.tolist() == [list(range(fed))] for i in qsa))
         monkeypatch.setattr(inference, "tree_commit", checked)
+        submitted, submit = {}, mx.async_eval
+        monkeypatch.setattr(mx, "async_eval", lambda *a: submitted.update((id(x), x) for x in (a[0] if len(a) == 1 and isinstance(a[0], list) else a)) or submit(*a))
         tokens, _ = _scored_reply(model, ids, engine, 64)
     assert tokens == expected and held and all(held) and sparse.called == (prompt > 2000)
     assert sum(path != list(range(len(path))) for path in commits) >= 4
@@ -3584,14 +3654,14 @@ def test_a_qwen4_tree_reaching_the_indexers_sparse_start_verifies_as_a_chain(qwe
         assert inference._QSA_TREE_SPLIT and all(inference._QSA_TREE_SPLIT.values())
         split = attention.split_attention
 
-        def nudged(*args):
-            out = split(*args)
+        def nudged(*args, **kwargs):
+            out = split(*args, **kwargs)
             if len(args) < 8:
                 return out
             bits = out.view(mx.uint16).reshape(-1)
             return mx.concatenate([bits[:1] + 1, bits[1:]]).reshape(out.shape).view(out.dtype)
 
-        def failing(*args):
+        def failing(*args, **kwargs):
             raise RuntimeError("Unable to build metal library from source")
         with monkeypatch.context() as patch:
             native = inference._qsa_tree_attention
@@ -3604,7 +3674,7 @@ def test_a_qwen4_tree_reaching_the_indexers_sparse_start_verifies_as_a_chain(qwe
             patch.setattr(attention, "split_attention", failing)
             inference._qsa_tree_admit(lm, cache, 8)
             assert all(inference._QSA_TREE_VERDICTS.values()) and all(inference._QSA_TREE_SPLIT.values())
-        for broken in (lambda *args: split(*args) * 1.1, nudged, failing):
+        for broken in (lambda *args, **kwargs: split(*args, **kwargs) * 1.1, nudged, failing):
             with monkeypatch.context() as patch:
                 patch.setattr(attention, "split_attention", spy := Mock(side_effect = broken))
                 patch.setattr(inference, "_QSA_TREE_VERDICTS", {})
@@ -3626,6 +3696,67 @@ def test_a_qwen4_tree_reaching_the_indexers_sparse_start_verifies_as_a_chain(qwe
         if exact:
             with pytest.raises(RuntimeError, match = "dense regime"):
                 _qwen4_verified(lm, cache, [first, *ids[1][:7]], _tree_block(QWEN4_TREES[8])[0])
+
+
+@pytest.mark.parametrize("picks", [False, True])
+def test_a_qwen4_sparse_tree_preps_its_indexer_rows_in_one_kernel(qwen4, monkeypatch, picks):
+    from unsloth_zoo.mlx import attention, inference
+    from unsloth_zoo.mlx.generate import SamplingParams
+    (model, ids), lm = qwen4, qwen4[0].language_model
+    indexer = next(layer.self_attn.indexer for layer in lm.model.layers if not layer.is_linear)
+    past = (indexer.block_topk + 1) * indexer.compress_ratio - 1
+    cache = _prefill(lm, (ids[0] * 64)[:past], SamplingParams())[0]
+    kernel, select, launches, owns, blocks = inference._qsa_index_prep_kernel(), attention.select_blocks, [], [], []
+    monkeypatch.setattr(inference, "_QSA_INDEX_PREP_VERDICTS", {})
+    monkeypatch.setattr(inference, "_qsa_index_prep_kernel", lambda: lambda **kw: launches.append(kw) or kernel(**kw))
+    monkeypatch.setattr(attention, "select_blocks", lambda *args: owns.append(args[4] is not None) or blocks.append(
+        args[0].shape[-1]) or select(*args))
+    monkeypatch.setattr(inference, "_qsa_tree_kernel_picks", lambda indexer: picks)
+    (block, _), tokens, layers = _tree_block(QWEN4_TREES[8]), ids[1][:8], sum(not layer.is_linear for layer in lm.layers)
+    with _tree_mode(model, monkeypatch, held = False):
+        _qwen4_trees_settled(model, ids[1], 8)
+        assert inference.tree_verify_fits(lm, cache, 8)
+        with monkeypatch.context() as patch:
+            patch.setenv("UNSLOTH_MLX_QSA_TREE_FUSED", "0")
+            launches.clear(), owns.clear()
+            stock, transaction = _qwen4_verified(lm, _clone(cache), tokens, block)
+            transaction.abort()
+            assert not launches and owns == [False] * layers * picks
+        owns.clear()
+        for _ in range(2):
+            logits, transaction = _qwen4_verified(lm, _clone(cache), tokens, block)
+            transaction.abort()
+            assert _bits(logits, stock)
+        assert len(launches) == 2 * layers and all(dict(kw["template"])["EXTRA"] == 2 for kw in launches)
+        assert owns == [True] * 2 * layers * picks and inference._QSA_INDEX_PREP_VERDICTS and all(
+            inference._QSA_INDEX_PREP_VERDICTS.values())
+        run = _clone(cache)
+        inference.tree_commit(_qwen4_verified(lm, run, tokens, block)[1], run, [0])
+        with monkeypatch.context() as patch:
+            patch.setenv("UNSLOTH_MLX_QSA_TREE_FUSED", "0")
+            want = _qwen4_verified(lm, _clone(run), tokens, block)[0]
+        blocks.clear()
+        assert _bits(_qwen4_verified(lm, run, tokens, block)[0], want) and blocks == [(past + 1) // indexer.compress_ratio] * picks
+        qk, keys, ids = mx.zeros((1, 3, 5 * 128), mx.bfloat16), mx.zeros((1, 8, 128), mx.bfloat16), mx.arange(8)[None]
+        assert inference._qsa_index_prep(indexer, qk, keys, ids, ids[:, :3], None, 0) is not None
+        with monkeypatch.context() as patch:
+            patch.setattr(indexer, "compress_ratio", 1)   # MLX's mean over one key keeps -0
+            assert inference._qsa_index_prep(indexer, qk, keys, ids, ids[:, :3], mx.zeros((3, 1), mx.int32), 1) is None
+
+        def nudged(**kw):
+            query, path = kernel(**kw)
+            bits = path.view(mx.uint32).reshape(-1)
+            return query, mx.concatenate([bits[:-1], bits[-1:] ^ 1]).reshape(path.shape).view(mx.float32)
+        def negated(**kw):
+            query, path = kernel(**kw)
+            return -query, path
+        for broken in (nudged, negated):
+            monkeypatch.setattr(inference, "_QSA_INDEX_PREP_VERDICTS", {})
+            monkeypatch.setattr(inference, "_qsa_index_prep_kernel", lambda: broken)
+            for _ in range(2):
+                logits, transaction = _qwen4_verified(lm, _clone(cache), tokens, block)
+                transaction.abort()
+                assert _bits(logits, stock) and list(inference._QSA_INDEX_PREP_VERDICTS.values()) == [False]
 
 
 @pytest.mark.parametrize("scoped", [False, True])
