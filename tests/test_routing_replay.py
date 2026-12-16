@@ -848,6 +848,84 @@ def test_packed_segment_with_a_real_pad_id_replays_it(replay):
     assert rr.routing_replay_stats()["unmatched_tokens"] == 0
 
 
+def test_packed_segment_with_an_interior_pad_id_misses_the_history_without_it(replay):
+    rr._STATE.pad_token_id = PAD
+    routed = np.arange(5 * NUM_LAYERS * TOP_K).reshape(5, NUM_LAYERS, TOP_K) % NUM_EXPERTS
+    rr.record_routed_experts([_request([3, 4], [5, 6, 7], routed)])
+    packed = torch.tensor([[3, 4, PAD, 5, 6, 7]])
+    assert rr._build_replay(packed, torch.arange(6).unsqueeze(0)) is None
+    assert rr.routing_replay_stats()["unmatched_tokens"] == 6
+
+
+@pytest.mark.parametrize("left, right", [(2, 0), (0, 2), (1, 1)])
+def test_unmasked_edge_padding_around_an_interior_pad_id_still_replays(replay, left, right):
+    rr._STATE.pad_token_id = PAD
+    routed = np.arange(6 * NUM_LAYERS * TOP_K).reshape(6, NUM_LAYERS, TOP_K) % NUM_EXPERTS
+    rr.record_routed_experts([_request([3, 4, PAD], [5, 6, 7], routed)])
+    row = torch.tensor([[PAD] * left + [3, 4, PAD, 5, 6, 7] + [PAD] * right])
+    out = rr._build_replay(row, None)
+    assert out is not None
+    assert torch.equal(out[left : left + 5].long(), torch.as_tensor(routed[:-1]).long())
+    assert (out[: left] == -1).all() and (out[left + 5 :] == -1).all()
+
+
+def test_a_missing_padded_capture_blocks_an_older_rollout_of_the_trimmed_row(replay):
+    rr._STATE.pad_token_id = PAD
+    routed = np.arange(3 * NUM_LAYERS * TOP_K).reshape(3, NUM_LAYERS, TOP_K) % NUM_EXPERTS
+    rr.record_routed_experts([_request([3, PAD], [4], routed)])
+    rr._STATE.forwarded_since_record = True
+    missing = SimpleNamespace(prompt_token_ids = [3, PAD], outputs = [SimpleNamespace(token_ids = [4, PAD], routed_experts = None)])
+    rr.record_routed_experts([missing])
+    # The current policy's [3, EOS, 4, EOS] is unavailable: the older [3, EOS, 4] must not stand in for it.
+    assert rr._build_replay(torch.tensor([[3, PAD, 4, PAD]]), None) is None
+
+
+def test_unmasked_edge_padding_prefers_the_current_rollout_capture(replay):
+    rr._STATE.pad_token_id = PAD
+    old = np.zeros((3, NUM_LAYERS, TOP_K), dtype = np.int64)
+    rr.record_routed_experts([_request([3, PAD], [4], old)])
+    rr._STATE.forwarded_since_record = True
+    current = np.arange(4 * NUM_LAYERS * TOP_K).reshape(4, NUM_LAYERS, TOP_K) % NUM_EXPERTS
+    rr.record_routed_experts([_request([3, PAD], [4, PAD], current)])
+    out = rr._build_replay(torch.tensor([[PAD, 3, PAD, 4, PAD]]), None)
+    assert torch.equal(out[1:4].long(), torch.as_tensor(current[:3]).long())
+    assert (out[0] == -1).all() and (out[4] == -1).all()
+
+
+@pytest.mark.parametrize("current_routed", [False, True])
+def test_edge_trimmed_lookup_sees_every_capture_sharing_a_stripped_key(replay, current_routed):
+    rr._STATE.pad_token_id = PAD
+    rr.record_routed_experts([_request([3, PAD], [4], np.zeros((3, NUM_LAYERS, TOP_K), dtype = np.int64))])
+    rr._STATE.forwarded_since_record = True
+    current = np.arange(4 * NUM_LAYERS * TOP_K).reshape(4, NUM_LAYERS, TOP_K) % NUM_EXPERTS + 1
+    first = SimpleNamespace(prompt_token_ids = [3, 4], outputs = [SimpleNamespace(token_ids = [PAD], routed_experts = None)])
+    second = _request([3, PAD], [4, PAD], current) if current_routed else SimpleNamespace(
+        prompt_token_ids = [3, PAD], outputs = [SimpleNamespace(token_ids = [4, PAD], routed_experts = None)])
+    rr.record_routed_experts([first, second])
+    out = rr._build_replay(torch.tensor([[PAD, 3, PAD, 4, PAD]]), None)
+    if current_routed:
+        assert torch.equal(out[1:4].long(), torch.as_tensor(current[:3]).long())
+    else:
+        assert out is None
+
+
+def test_a_missing_edge_padded_capture_blocks_the_prefix_fallback(replay):
+    rr._STATE.pad_token_id = PAD
+    rr.record_routed_experts([_request([3, PAD], [4, PAD], np.zeros((4, NUM_LAYERS, TOP_K), dtype = np.int64))])
+    rr._STATE.forwarded_since_record = True
+    missing = SimpleNamespace(prompt_token_ids = [PAD, 3], outputs = [SimpleNamespace(token_ids = [PAD, 4], routed_experts = None)])
+    rr.record_routed_experts([missing])
+    assert rr._build_replay(torch.tensor([[PAD, PAD, 3, PAD, 4]]), None) is None
+
+
+def test_edge_trimmed_lookup_never_replays_a_capture_with_a_leading_eos(replay):
+    rr._STATE.pad_token_id = PAD
+    routed = np.arange(4 * NUM_LAYERS * TOP_K).reshape(4, NUM_LAYERS, TOP_K) % NUM_EXPERTS
+    rr.record_routed_experts([_request([PAD, 3], [PAD, 4], routed)])
+    # [EOS, 3, EOS, 4] has another causal prefix than the row's [3, EOS, 4].
+    assert rr._build_replay(torch.tensor([[3, PAD, 4, PAD]]), None) is None
+
+
 @pytest.mark.parametrize("reentrant", [True, False])
 def test_replay_ids_stay_int16_until_a_layer_reads_them(replay, reentrant):
     sequences = [([5, 6, 7], [30, 31, 32, 33])]

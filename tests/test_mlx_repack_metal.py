@@ -678,6 +678,23 @@ def test_repack_setup_repacks_with_int8_prefill(monkeypatch, via, bits, corrupt)
                 assert repack._same_bits(head(x), expected)
 
 
+def test_repacked_int8_prefill_declines_one_token_forwards(monkeypatch):
+    model, head, _ = _setup_compact_head(monkeypatch, fast_verify=True, env=None, bits=3, k=1024)
+    monkeypatch.setattr(inference, "_NAX_INT8_QMM_VERIFIED", {})
+    x = mx.random.normal((32, 1, 1024), key=mx.random.key(3)).astype(mx.bfloat16)
+    launches, kernel = [], nax._int8_qmm
+    monkeypatch.setattr(nax, "_int8_qmm", lambda *a, **kw: launches.append(a[0].shape[0]) or kernel(*a, **kw))
+    with inference.nax_quantized_linear(model, int8_prefill=True):
+        assert inference.prefill_route(head, 32) == "int8"
+        with inference.forward_tokens(1):
+            with inference.forward_tokens(32):
+                mx.eval(head(x))
+                assert launches
+            launches.clear()
+            mx.eval(head(x))
+            assert not launches
+
+
 @pytest.mark.parametrize("enabled,env,expected,via", [
     (True, "0", True, "pin"), (None, "1", True, "pin"), (False, "1", False, "pin"), (None, "0", False, "pin"),
     (None, None, False, "pin"), (True, "0", True, "warm"), (None, "1", True, "warm"), (False, "1", False, "warm"),
@@ -929,6 +946,25 @@ def test_native_checkpoints_restore_stock_layouts(monkeypatch, tmp_path):
     assert type(fresh_head) is nn.QuantizedLinear
     for name, data in zip(repack.STOCK_FIELDS, original, strict=True):
         assert np.array_equal(np.array(fresh_head[name].view(mx.uint8)), data)
+
+
+@pytest.mark.parametrize("bits", [3, 4])
+@pytest.mark.parametrize("change", ["save_weights", "set_dtype", "restore_model"])
+def test_restoring_a_repacked_projection_makes_an_inference_only_model_enter_afresh(monkeypatch, tmp_path, bits, change):
+    model, head, _ = _setup_compact_head(monkeypatch, fast_verify=True, env="0", bits=bits)
+    assert type(head) is not nn.QuantizedLinear
+    inference.serve_inference_only(model)
+    resident = vars(model)[inference._RESIDENT_SCOPES]
+    version = resident.version()
+    if change == "save_weights":
+        model.save_weights(str(tmp_path / "model.safetensors"))
+    elif change == "set_dtype":
+        model.set_dtype(mx.float16)
+    else:
+        monkeypatch.setattr(repack, "has_tiles", lambda: True)
+        repack.restore_model(model)
+    assert resident.version() != version
+    inference.release_inference_only(model)
 
 
 def test_frozen_repacked_record_input_vjp(monkeypatch):

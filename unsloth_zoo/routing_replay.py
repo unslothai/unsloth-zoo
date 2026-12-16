@@ -770,6 +770,49 @@ def _lookup_routes(key, exact = False, edge_pads_only = False):
     return None, None
 
 
+def _core_index(store, pad):
+    """Captures (recorded or missing) of `store` by their key without edge pad ids, built once per store."""
+    missing = getattr(store, "missing", ())
+    stamp = (len(store), len(missing), pad)
+    cached = getattr(store, "core_index", None)
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    index = {}
+    for full in (*store.keys(), *missing):
+        real = [i for i, t in enumerate(full) if t != pad]
+        if real:
+            index.setdefault(full[real[0] : real[-1] + 1], []).append((full, real[0], real[-1] + 1))
+    if isinstance(store, _Store):
+        store.core_index = (stamp, index)
+    return index
+
+
+def _lookup_core_routes(core, pad):
+    """Newest rollout first: a capture of `core` with or without trailing pad ids; interior pad ids (eos) must match.
+    A capture's leading pad id is an attended eos (another causal prefix), so it only blocks like a missing one.
+    Returns (rows, weights, blocked): blocked when the newest such capture is unusable (no fallback may replace it)."""
+    for rollout in reversed(_STATE.generations.values()):
+        found = found_weights = None
+        missing = False
+        for store, _, _ in reversed(rollout):
+            for full, lo, hi in _core_index(store, pad).get(core, ()):
+                if lo or full not in store:
+                    missing = True
+                    continue
+                rows = store[full][lo:hi]
+                weights = getattr(store, "weights", {}).get(full, None)
+                weights = None if weights is None else weights[lo:hi]
+                if found is None:
+                    found, found_weights = rows, weights
+                else:
+                    found = _agreed(found, rows)
+        if found is not None:
+            return found.clamp_min(-1), found_weights, False
+        if missing:
+            return None, None, True
+    return None, None, False
+
+
 def _prefix_routes(key, exact, edge_pads_only):
     """Routes for a row vLLM generated only part of (TRL trimmed it) or more than (it ends on an unforwarded tool
     observation). Routes are causal, so the longest captures sharing the row's start replay the shared rows and
@@ -1052,6 +1095,21 @@ def _build_replay(input_ids, position_ids, attention_mask = None, use_r2 = False
             if routed is None and use_r2:
                 routed = _r2_lookup(tuple(tokens), exact = True)
                 from_r2 = routed is not None
+            # An interior pad id is an attended eos: only edge pads (unmasked padding) may be dropped.
+            skip_stripped = routed is None and _interior_pad(tokens, pad)
+            real = [i for i, t in enumerate(tokens) if t != pad] if skip_stripped else ()
+            if real and (real[0], real[-1] + 1) != (0, len(tokens)):
+                trimmed = tuple(tokens[real[0] : real[-1] + 1])
+                trimmed_cols = cols[real[0] : real[-1] + 1]
+                routed, weights, blocked = _lookup_core_routes(trimmed, pad)
+                routed, weights = _r3_routes((routed, weights))
+                if routed is None and not blocked:
+                    tried.append((trimmed, True, False, trimmed_cols))
+                if routed is None and use_r2:
+                    routed = _r2_lookup(trimmed, exact = True)
+                    from_r2 = routed is not None
+                if routed is not None:
+                    cols = trimmed_cols
         if routed is None and not skip_stripped:
             cols = [start + i for i, t in enumerate(tokens) if pad is None or t != pad]
             if not cols:

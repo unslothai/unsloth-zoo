@@ -376,3 +376,14 @@ def test_load_reads_with_pread_where_wanted(setup, monkeypatch, pread):
     assert set(sd) == set(setup.sd)
     for name, tensor in sd.items():
         assert torch.equal(tensor.view(torch.uint8), setup.sd[name].contiguous().view(torch.uint8)), name
+
+
+def test_recasting_a_built_head_keeps_fp32_rope_frequencies():
+    from unsloth_zoo.speculative.mtp import cast_mtp_head
+    head = build_mtp_head(_config(), dtype = torch.float32)
+    expected = {n: b.clone() for n, b in head.rotary_emb.named_buffers() if "inv_freq" in n}
+    cast = cast_mtp_head(head, torch.bfloat16)
+    assert next(cast.parameters()).dtype == torch.bfloat16
+    for name, value in expected.items():
+        current = getattr(cast.rotary_emb, name)
+        assert current.dtype == torch.float32 and torch.equal(current, value), name

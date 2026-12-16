@@ -74,3 +74,25 @@ def test_eval_generate_keeps_trainable_stored_weights_bf16(switch):
         loader.FastCPUModel.for_training(lora)
     step()  # bf16 weight vs fp32 would hit AdamW's Float / BFloat16 mismatch
     assert {w.dtype for w in saved} == {torch.bfloat16}
+
+
+def test_disable_adapter_generate_keeps_trainable_bf16():
+    """disable_adapter() clears the modules_to_save copies' requires_grad; they must still stay bf16 for AdamW."""
+    lora = _model()
+    saved = _stored(lora, True)
+    optimizer = torch.optim.AdamW([p for p in lora.parameters() if p.requires_grad], lr = 1e-3, foreach = False)
+
+    def step():
+        optimizer.zero_grad()
+        lora(input_ids = _IDS, labels = _IDS).loss.backward()
+        optimizer.step()
+
+    lora.train()
+    step()
+    lora.eval()
+    with lora.disable_adapter():
+        lora.generate(input_ids = _IDS[:, :3], max_new_tokens = 4, do_sample = False, pad_token_id = 0)
+    lora.train()
+    dtypes = sorted({str(w.dtype) for w in saved})
+    assert dtypes == ["torch.bfloat16"], f"{len(saved)} trained modules_to_save weights are {dtypes} after the eval"
+    step()

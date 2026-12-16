@@ -2178,7 +2178,7 @@ CALLS.setdefault("score_logprobs", 0)
 
 def _score_ids(targets, mask, score_ids, V, device):
     N = targets.shape[0]
-    ids = torch.cat([targets.reshape(N, 1), score_ids.reshape(N, -1)], 1).to(device = device, dtype = torch.long)
+    ids = torch.cat([targets.reshape(N, 1), score_ids.reshape(N, score_ids.shape[-1])], 1).to(device = device, dtype = torch.long)
     valid = (ids >= 0) & (ids < V)
     if mask is not None:
         valid &= mask.to(device = device, dtype = torch.bool).reshape(N, 1)
@@ -2310,7 +2310,7 @@ def _score_bwd_impl(hidden, weight, bias, targets, mask, score_ids, ref, x, idx,
     N = hidden.shape[0]
     ids, valid = _score_ids(targets, mask, score_ids, weight.shape[0], device)
     sd = x.dtype
-    gall = torch.cat([g.reshape(N, 1), gs.reshape(N, -1)], 1).to(device = device, dtype = sd)
+    gall = torch.cat([g.reshape(N, 1), gs.reshape(N, gs.shape[-1])], 1).to(device = device, dtype = sd)
     gall = torch.where(valid, gall, torch.zeros_like(gall))
     inv_t, scale, cap_ = _scalars(temperature, mul, div, cap)
     xt, d = _torch_transform(x, scale, cap_)
@@ -3530,7 +3530,7 @@ def fused_linear_logprobs(
         if tuple(score_ids.shape[:-1]) != tuple(lead):
             raise ValueError(f"Unsloth: score_ids {tuple(score_ids.shape)} must be targets {tuple(lead)} + [K].")
         result = getattr(torch.ops.unsloth_zoo, _SCORE_OP)(
-            hidden2, weight, bias, targets2, mask2, score_ids.reshape(-1, K).to(device), float(temperature),
+            hidden2, weight, bias, targets2, mask2, score_ids.reshape(targets2.shape[0], K).to(device), float(temperature),
             float(logit_scale_multiply or 0.0), float(logit_scale_divide or 0.0), float(logit_softcapping or 0.0),
             _compute_dtype(hidden, weight), need_h, need_w, need_b,
             int(rows_per_chunk or 0) or -int(max_rows_per_chunk or 0), bool(return_score_tail),

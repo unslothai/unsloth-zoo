@@ -621,6 +621,8 @@ def _as_array_mask(q, k, mask):
 # mlx 0.32.5 fused SDPA VJP keeps its P and dS tiles in input dtype; fp32 wins only at 2047+ queries and D64/128.
 _FP32_CAUSAL_HEAD_DIMS = frozenset((64, 128))
 _FP32_CAUSAL_MIN_QUERIES = 2047
+# Set by MLXTrainer under float16 loss scaling: scaled grads no longer underflow, so the fp32 route only costs time.
+_MLX_LOSS_SCALED_TRAINING = contextvars.ContextVar("unsloth_mlx_loss_scaled_training", default=False)
 
 
 def _fp32_runs_stock_kernels():
@@ -680,6 +682,7 @@ def _wrap_training_sdpa(original):
         # Disjoint by head dim, so each call takes at most one: D64/D128 fp32 route, D > 256 query chunks, else stock.
         if (all(value is None for value in kwargs.values()) and isinstance(mask, str) and mask == "causal"
                 and T >= _FP32_CAUSAL_MIN_QUERIES and mlx_training_patches_active()
+                and not _MLX_LOSS_SCALED_TRAINING.get()
                 and _fp32_attention_routes(q, k, v, mask, _FP32_CAUSAL_HEAD_DIMS) and _fp32_runs_stock_kernels()):
             return _fp32_attention(original, q, k, v, scale, mask)
         if (all(value is None for value in kwargs.values()) and mlx_training_patches_active()
@@ -4290,7 +4293,11 @@ def _build_glm_ocr_position_ids(
                 if vision_start_index + 1 < len(masked_tokens)
                 else None
             )
-            image_nums = int(vision_token == image_token_id)
+            image_nums = sum(
+                masked_tokens[idx + 1] == image_token_id
+                for idx, token in enumerate(masked_tokens[:-1])
+                if token == image_start_token_id
+            )
             video_nums = int(vision_token == video_token_id)
         except ValueError:
             image_nums = 0
@@ -5800,7 +5807,15 @@ def _looks_like_mlx_chat_messages(value):
     )
 
 
-def _render_mlx_messages(target, messages, *, is_vlm=False):
+def _mlx_row_tools(row):
+    # As TRL's SFTTrainer: JSON-string tools decoded, empty tools dropped (Llama renders tool boilerplate for []).
+    tools = row.get("tools") if isinstance(row, Mapping) else None
+    if isinstance(tools, str):
+        tools = json.loads(tools)
+    return tools or None
+
+
+def _render_mlx_messages(target, messages, *, is_vlm=False, row=None):
     if is_vlm:
         return _render_vlm_messages(target, _normalize_mlx_messages(messages, is_vlm=True))
 
@@ -5809,13 +5824,16 @@ def _render_mlx_messages(target, messages, *, is_vlm=False):
     messages = _normalize_mlx_messages(messages, is_vlm=False)
     if isinstance(messages, str):
         return messages
+    template_kwargs = {"add_generation_prompt": False}
+    tools = _mlx_row_tools(row)
+    if tools is not None:
+        template_kwargs["tools"] = tools
+    if isinstance(row, Mapping):
+        template_kwargs.update(row.get("chat_template_kwargs") or {})
+    template_kwargs["tokenize"] = False
 
     try:
-        return tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=False,
-        )
+        return tokenizer.apply_chat_template(messages, **template_kwargs)
     except Exception as exc:
         raise RuntimeError(
             "Unsloth MLX text: failed to render chat messages with this "
@@ -5848,7 +5866,7 @@ def render_mlx_chat_example(
         if isinstance(value, str):
             return value
         if _looks_like_mlx_chat_messages(value):
-            return _render_mlx_messages(target, value, is_vlm=is_vlm)
+            return _render_mlx_messages(target, value, is_vlm=is_vlm, row=item)
 
     for key in ("text", "content", "instruction"):
         value = item.get(key)
@@ -5857,9 +5875,16 @@ def render_mlx_chat_example(
 
     messages = _select_mlx_messages_or_raw(item)
     if messages is not item:
-        return _render_mlx_messages(target, messages, is_vlm=is_vlm)
+        return _render_mlx_messages(target, messages, is_vlm=is_vlm, row=item)
 
     if "prompt" in item and "completion" in item:
+        if (
+            not is_vlm
+            and _looks_like_mlx_chat_value(item["prompt"])
+            and _looks_like_mlx_chat_value(item["completion"])
+        ):
+            messages = _normalize_mlx_messages(item["prompt"]) + _normalize_mlx_messages(item["completion"])
+            return _render_mlx_messages(target, messages, row=item)
         prompt = render_mlx_chat_example(
             target, item.get("prompt"), dataset_text_field=dataset_text_field,
             is_vlm=is_vlm, allow_raw_text=allow_raw_text,
@@ -6264,7 +6289,7 @@ def _tokenize_mlx_prompt_completion_row(
             tokenizer,
             prompt,
             completion,
-            tools=item.get("tools"),
+            tools=_mlx_row_tools(item),
             chat_template_kwargs=item.get("chat_template_kwargs"),
             assistant_only_loss=assistant_only_loss,
             completion_only_loss=completion_only_loss,
@@ -6300,7 +6325,7 @@ def _tokenize_mlx_assistant_messages_row(tokenizer, item, state=None):
     if isinstance(messages, str):
         return None
     template_kwargs = (
-        dict(item.get("chat_template_kwargs", {}))
+        dict(item.get("chat_template_kwargs") or {})
         if isinstance(item, Mapping) else {}
     )
     processed = _apply_mlx_chat_template_dict(
@@ -6310,7 +6335,7 @@ def _tokenize_mlx_assistant_messages_row(tokenizer, item, state=None):
         return_dict=True,
         tokenize=True,
         return_assistant_tokens_mask=True,
-        tools=item.get("tools") if isinstance(item, Mapping) else None,
+        tools=_mlx_row_tools(item),
         **template_kwargs,
     )
     input_ids = _flatten_mlx_chat_template_field(processed, "input_ids", state=state)
@@ -7291,8 +7316,9 @@ def _shuffled_full_batch_schedule(
     sort_key,
     num_batches,
     seed,
+    keep_remainder=False,
 ):
-    if row_count < batch_size:
+    if row_count < (1 if keep_remainder else batch_size):
         raise ValueError(
             f"Dataset must have at least batch_size={batch_size}"
             f" examples but only has {row_count}."
@@ -7300,7 +7326,7 @@ def _shuffled_full_batch_schedule(
     indices = sorted(range(row_count), key=sort_key)
     groups = [
         tuple(indices[start : start + batch_size])
-        for start in range(0, row_count - batch_size + 1, batch_size)
+        for start in range(0, row_count if keep_remainder else row_count - batch_size + 1, batch_size)
     ]
     # Plan-local RNG through _normalize_seed: same permutation stream as the
     # historical np.random.seed(int(seed)) global path for explicit seeds,
@@ -7318,7 +7344,7 @@ def _shuffled_full_batch_schedule(
 
 
 def _create_tokenized_text_plan(tokenized, batch_size, max_seq_length,
-                                num_batches=None, seed=42, pad_id=0):
+                                num_batches=None, seed=42, pad_id=0, keep_remainder=False):
     """Plan pretokenized rows with mlx-lm's sorting and shuffle contract."""
     tokenized = [
         row for row in tokenized
@@ -7330,6 +7356,7 @@ def _create_tokenized_text_plan(tokenized, batch_size, max_seq_length,
         sort_key=lambda index: len(tokenized[index][0]),
         num_batches=num_batches,
         seed=seed,
+        keep_remainder=keep_remainder,
     )
     return FiniteTextBatchPlan(
         _finite_text_rows(tokenized),
@@ -9910,11 +9937,20 @@ def _truncate_vlm_arrays_by_side(input_ids, attention_mask, side, max_seq_length
     """Truncate VLM PC arrays from the same side as CUDA."""
     if max_seq_length is None or max_seq_length <= 0 or input_ids.shape[1] <= max_seq_length:
         return input_ids, attention_mask, extras
-    sl = slice(-max_seq_length, None) if side == "left" else slice(0, max_seq_length)
+    if side == "left":
+        # Keep each row's start like CUDA's _left_truncation_index; [-max_seq_length:] cut the prompt.
+        starts = input_ids.shape[1] - np.maximum(np.count_nonzero(attention_mask, axis=1), max_seq_length)
+        idx = starts[:, None] + np.arange(max_seq_length)
+
+    def take(value):
+        if side == "left":
+            return np.take_along_axis(value, idx, axis=1)
+        return value[:, :max_seq_length]
+
     return (
-        input_ids[:, sl],
-        attention_mask[:, sl],
-        {key: value[:, sl] for key, value in extras.items()},
+        take(input_ids),
+        take(attention_mask),
+        {key: take(value) for key, value in extras.items()},
     )
 
 
@@ -12789,6 +12825,7 @@ def _create_default_text_plan(
     *,
     num_batches=None,
     seed=42,
+    keep_remainder=False,
 ):
     """Build the CPU equivalent of mlx-lm's finite text batch schedule."""
     schedule, cycle_length = _shuffled_full_batch_schedule(
@@ -12797,6 +12834,7 @@ def _create_default_text_plan(
         sort_key=dataset.itemlen,
         num_batches=num_batches,
         seed=seed,
+        keep_remainder=keep_remainder,
     )
     rows = _finite_text_rows(
         [dataset[index] for index in range(len(dataset))],
@@ -12827,6 +12865,8 @@ def _create_text_batch_plan(dataset, tokenizer, batch_size, max_seq_length,
     """Build a finite CPU text plan via mlx_lm iterate_batches: length-sorted, padded to the batch max rounded to a
     multiple of 32, capped at max_seq_length; tokenized by TextDataset to match mlx_lm.lora; DDP batch_size is
     per-rank, comm_group pads tail batches so ranks get equal counts."""
+    # "empty" padding means eval, which scores every row; training keeps mlx-lm's full batches.
+    keep_remainder = distributed_pad_mode == "empty"
     dataset = _ensure_reiterable_text_dataset(dataset)
     tokenized, saw_pretokenized = _prepare_pretokenized_text_dataset(
         dataset,
@@ -12842,6 +12882,7 @@ def _create_text_batch_plan(dataset, tokenizer, batch_size, max_seq_length,
             num_batches=num_batches,
             seed=seed,
             pad_id=_mlx_text_pad_id(tokenizer),
+            keep_remainder=keep_remainder,
         )
     if assistant_only_loss:
         _validate_mlx_text_assistant_only_dataset(dataset)
@@ -12872,6 +12913,7 @@ def _create_text_batch_plan(dataset, tokenizer, batch_size, max_seq_length,
                 num_batches=num_batches,
                 seed=seed,
                 pad_id=_mlx_text_pad_id(tokenizer),
+                keep_remainder=keep_remainder,
             )
         if assistant_only_loss:
             raise ValueError(
@@ -12916,6 +12958,7 @@ def _create_text_batch_plan(dataset, tokenizer, batch_size, max_seq_length,
         max_seq_length,
         num_batches=num_batches,
         seed=seed,
+        keep_remainder=keep_remainder,
     )
 
 
@@ -16069,14 +16112,15 @@ def _mark_full_state_modules(model, fs_map, adapter_weights_file,
             f"Unsloth MLX: {len(problems)} full-state entr(ies) failed to "
             f"restore on reload ({preview}). Refusing a partial adapter."
         )
+    from .loader import _has_float16_parameters, _restore_float16_full_module
     _trainable_at_save = frozenset(trainable_paths or ())
+    _float16_model = _has_float16_parameters(model)
     for p, origin in fs_map.items():
         module = by_name[p]
-        if origin == "modules_to_save":
-            module.unfreeze()
-            continue
-        target = _full_state_base_module(module)
-        if p in _trainable_at_save:
+        target = module if origin == "modules_to_save" else _full_state_base_module(module)
+        trainable = origin == "modules_to_save" or p in _trainable_at_save
+        _restore_float16_full_module(target, _float16_model, trainable)
+        if trainable:
             target.unfreeze()
         else:
             target.freeze()
@@ -19458,6 +19502,16 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
 
     # `model` is rebound below; this is what the caller still holds.
     caller_model = model
+    # Float32 masters of float16 full modules save at the checkpoint's float16.
+    full_module_params = [
+        (m, m.parameters()) for _, m in model.named_modules()
+        if getattr(m, "_unsloth_full_module_dtype", None) is not None
+    ]
+    for m, params in full_module_params:
+        m.update(mlx.utils.tree_map(
+            lambda v, d=m._unsloth_full_module_dtype: v.astype(d) if v.dtype == mx.float32 else v,
+            params,
+        ))
 
     try:
         if restore_after_save is not None:
@@ -19474,6 +19528,8 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
         if restore_after_save is not None:
             _restore_mlx_model_state(caller_model, restore_after_save)
             restore_after_save = None
+        for m, params in full_module_params:
+            m.update(params)
 
     if config:
         is_vlm = _is_vlm_model(model) or _has_vision_config(config)

@@ -1020,3 +1020,42 @@ def test_an_unreaped_process_is_not_alive():
     finally:
         zombie.wait(timeout = 10)
     assert not rl_env._openenv_pid_is_alive(zombie.pid)
+
+
+
+class _KillableChild:
+    def __init__(self): self.killed = False
+    def poll(self): return 1 if self.killed else None
+    def kill(self): self.killed = True
+    def wait(self, timeout = None): return 1
+
+
+def test_unhealthy_child_is_stopped_before_retrying(monkeypatch, tmp_path):
+    children, bound = [], set()
+    def popen(argv, **kwargs):
+        bound.add(int(argv[argv.index("--port") + 1]))
+        children.append(_KillableChild())
+        return children[-1]
+    _fake_launcher(monkeypatch, ports = [31601, 31602], bound = bound)
+    monkeypatch.setattr(rl_env.subprocess, "Popen", popen)
+    health = iter([b"starting", b"healthy"])
+    monkeypatch.setattr(rl_env, "requests", types.SimpleNamespace(
+        get = lambda url, **kwargs: types.SimpleNamespace(content = next(health)),
+    ))
+    class _ClosableClient(_DummyClient):
+        def close(self): pass
+    port, client = rl_env.launch_openenv(working_directory = str(tmp_path), openenv_class = _ClosableClient)
+    assert len(children) == 2
+    assert children[0].killed and not children[1].killed
+    assert ("127.0.0.1", 31601) not in rl_env._OPENENV_CHILDREN
+
+
+def test_startup_timeout_stops_the_child(monkeypatch, tmp_path):
+    child = _KillableChild()
+    _fake_launcher(monkeypatch, ports = [31603])
+    monkeypatch.setattr(rl_env.subprocess, "Popen", lambda argv, **kwargs: child)
+    monkeypatch.setattr(rl_env, "is_port_open", lambda host, port: False)
+    with pytest.raises(TimeoutError, match = "60 seconds"):
+        rl_env.launch_openenv(working_directory = str(tmp_path), openenv_class = _DummyClient)
+    assert child.killed
+    assert rl_env._OPENENV_CHILDREN == {} and rl_env._OPENENV_RESERVED == set()

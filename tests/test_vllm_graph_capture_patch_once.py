@@ -111,11 +111,19 @@ def test_repeated_sleep_mode_patch_wraps_generate_once(monkeypatch):
     AsyncLLMEngine = type("AsyncLLMEngine", (_Engine,), {"vllm_config": engine_config})
     MemAllocator = type("CuMemAllocator", (), {})
     def stub(*args, **kwargs): return None
-    monkeypatch.setitem(sys.modules, "vllm.device_allocator", types.ModuleType("vllm.device_allocator"))
-    monkeypatch.setitem(sys.modules, "vllm.device_allocator.cumem", types.SimpleNamespace(
+    # A full package chain: `import vllm.device_allocator.cumem as m` imports `vllm` itself first, so stubbing
+    # only the leaf modules fails with "No module named 'vllm'" wherever vLLM is not installed.
+    vllm_pkg = types.ModuleType("vllm")
+    allocator_pkg = types.ModuleType("vllm.device_allocator")
+    cumem = types.ModuleType("vllm.device_allocator.cumem")
+    cumem.__dict__.update(
         CuMemAllocator = MemAllocator, AllocationData = object,
         unmap_and_release = stub, create_and_map = stub, libcudart = None,
-    ))
+    )
+    vllm_pkg.device_allocator, allocator_pkg.cumem = allocator_pkg, cumem
+    monkeypatch.setitem(sys.modules, "vllm", vllm_pkg)
+    monkeypatch.setitem(sys.modules, "vllm.device_allocator", allocator_pkg)
+    monkeypatch.setitem(sys.modules, "vllm.device_allocator.cumem", cumem)
     monkeypatch.setitem(sys.modules, "vllm.utils", types.SimpleNamespace(is_pin_memory_available = stub))
     monkeypatch.setattr(vllm_utils, "DEVICE_TYPE", "cuda")
     monkeypatch.setattr(

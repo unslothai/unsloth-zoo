@@ -1409,8 +1409,9 @@ def grpo_prompt_real_mask(
     tokens are counted as padding and moved out of place: prompt turn ends, each completion's EOS, and
     the turn ends inside a multi-turn / tool completion. TRL's prompt_mask and completion_mask know
     which tokens are real, so pad-id tokens they mark as real are kept here, in both sections. Returns
-    None, and so changes nothing, unless some token has the pad id and attention mask 1, and (when
-    eos_token_ids is given) the pad id is an EOS id. Unsloth's old / ref scorer uses the same mask
+    None unless some token has the pad id and attention mask 1. For a distinct non-EOS pad id,
+    only a sampled token before another non-pad completion token is unambiguously inside the
+    response, even with an all-ones mask. Unsloth's old / ref scorer uses the same mask
     (it imports this as grpo_real_token_mask), so both lay rows out alike.
     host_read = False skips the "some token has the pad id and attention mask 1" read and returns the
     mask anyway: with no such token it is input_ids != pad_token_id, which packs, counts prompt padding
@@ -1418,12 +1419,27 @@ def grpo_prompt_real_mask(
     """
     if (
         pad_token_id is None
-        or (eos_token_ids is not None and pad_token_id not in eos_token_ids)
         or not torch.is_tensor(attention_mask)
         or attention_mask.shape != input_ids.shape
         or logits_to_keep >= input_ids.shape[1]
     ):
         return None
+    if eos_token_ids is not None and pad_token_id not in eos_token_ids:
+        # Right padding cannot precede another completion token. A sampled pad id can, and
+        # moving it to the end would also score every later token with the wrong prefix.
+        if logits_to_keep < 2:
+            return None
+        ids = input_ids[:, -logits_to_keep:]
+        keep = attention_mask[:, -logits_to_keep:].to(device = ids.device, dtype = torch.bool)
+        pad = ids == pad_token_id
+        pos = torch.arange(logits_to_keep, device = ids.device)
+        last = torch.where(pad, -1, pos).amax(dim = 1, keepdim = True)
+        inside = pad & keep & (pos < last)
+        if host_read and not bool(inside.any()):
+            return None
+        real = input_ids != pad_token_id
+        real[:, -logits_to_keep:] |= inside
+        return real
     real = input_ids != pad_token_id
     pad_kept = (~real) & attention_mask.to(device = input_ids.device, dtype = torch.bool)
     if host_read and not bool(pad_kept.any()):
@@ -4567,6 +4583,7 @@ def grpo_fused_policy_loss(
     old_logps, ref_logps, sampling_per_token_logps, completion_input_ids, completion_mask, advantages,
     beta, scaler, loss_kwargs, upstream_scale = None, entropy_weights = None,
     temperature = 1.0, logit_scale_multiply = 0.0, logit_scale_divide = 0.0, logit_softcapping = 0.0,
+    return_entropies = False,
 ):
     """grpo_compute_loss + UnslothGRPOEntropyBonus through fused_linear_grpo_loss, from deferred lm_head inputs.
 
@@ -4601,7 +4618,7 @@ def grpo_fused_policy_loss(
         importance_sampling_ratio = gather(importance_sampling_ratio)
     token_weights = gather(grpo_fused_token_weights(mask, loss_kwargs))
     scaling = scaler.get_scale() if scaler is not None else 1.0
-    loss, logps, _ = fused_linear_grpo_loss(
+    loss, logps, entropies = fused_linear_grpo_loss(
         hidden.unsqueeze(0), lm_head, targets.unsqueeze(0),
         mask = gather(mask, torch.bool), advantages = gather(adv),
         old_logps = gather(old_logps) if old_logps is not None else None,
@@ -4616,7 +4633,6 @@ def grpo_fused_policy_loss(
         temperature = temperature, logit_scale_multiply = logit_scale_multiply,
         logit_scale_divide = logit_scale_divide, logit_softcapping = logit_softcapping,
         scaling = scaling, token_weights = token_weights, rows_per_chunk = -_grpo_max_rows_per_chunk(),
-        # No bonus: decline the entropy (its metric is not read from this route), so the kernels skip it.
         entropy_weights = gather(entropy_weights) if entropy_weights is not None else None,
         return_entropy = entropy_weights is not None,
     )
@@ -4624,6 +4640,11 @@ def grpo_fused_policy_loss(
     new_logprobs = torch.zeros(B * W + 1, device = device, dtype = torch.float32).index_put(
         (slots,), logps[0],
     )[:-1].view(B, W).to(completion_mask.device)  # metrics on the inputs' device (lm_head may sit elsewhere)
+    new_entropies = None
+    if return_entropies and entropy_weights is not None and entropies is not None:
+        new_entropies = torch.zeros(B * W + 1, device = device, dtype = torch.float32).index_put(
+            (slots,), entropies[0].detach().to(torch.float32),
+        )[:-1].view(B, W).to(completion_mask.device)
     with torch.no_grad():
         _, completion_length, mean_kl, delta, flat_is_ratio, coef_1, _ = grpo_compute_loss(
             ref_logps, new_logprobs, old_logps, sampling_per_token_logps, completion_input_ids, completion_mask,
@@ -4632,6 +4653,8 @@ def grpo_fused_policy_loss(
     if sampling_per_token_logps is None:
         delta = flat_is_ratio = None
     GRPO_FUSED_ROUTE_STATS["fused"] += 1
+    if return_entropies:
+        return loss, completion_length, mean_kl, delta, flat_is_ratio, coef_1, new_logprobs, new_entropies
     return loss, completion_length, mean_kl, delta, flat_is_ratio, coef_1, new_logprobs
 pass
 RL_REPLACEMENTS["grpo_fused_policy_loss"] = grpo_fused_policy_loss
@@ -5048,7 +5071,13 @@ def grpo_accumulated_loss(
             _rs_fixed_keep = getattr(old_logps, "_unsloth_rollout_rs_keep", None)
             if _rs_fixed_keep is None:
                 raise ValueError("Unsloth: UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE=retained cannot find this micro-batch among the buffered generation batch.")
-    _rollout_metrics_on = os.environ.get("UNSLOTH_GRPO_ROLLOUT_METRICS", "0") == "1"
+    # Unset logs rollout mismatch metrics when the vLLM IS correction or rollout logprobs as pi_old runs;
+    # =1 also forwards zero-advantage rows; =0 logs none.
+    _rollout_metrics_env = os.environ.get("UNSLOTH_GRPO_ROLLOUT_METRICS", "").strip().lower()
+    _rollout_metrics_all_rows = _rollout_metrics_env in ("1", "true", "yes", "on")
+    _rollout_metrics_on = _rollout_metrics_all_rows or (
+        _rollout_metrics_env == "" and isinstance(getattr(trainer, "_metrics", None), dict)
+    )
 
     if not hasattr(trainer, '_autocast_dtype'):
         # "no" is float32 training (a T4 / V100 without bfloat16): autocasting it to bfloat16 raises there.
@@ -5252,11 +5281,18 @@ def grpo_accumulated_loss(
             left_pad_tokens_per_prompt = calculate_pad_tokens_in_prompt(input_ids, logits_to_keep, trainer.processing_class.pad_token_id)
 
             # pad == eos and that id inside the prompt as a real token (a chat turn end): take prompt
-            # padding from TRL's attention mask instead (None otherwise, no change).
+            # padding from TRL's attention mask instead (None otherwise, no change). A distinct pad id
+            # the policy sampled inside a completion stays a real token too. That check adds no host
+            # read: it shares the max_left_pad read below, and with old / ref logps (no read there) the
+            # mask is kept as is, which equals the id rule when no such token exists.
             from unsloth_zoo.rl_replacements import grpo_prompt_real_mask, grpo_trainer_eos_token_ids
+            _pad_id = trainer.processing_class.pad_token_id
+            _eos_ids = grpo_trainer_eos_token_ids(trainer)
+            _distinct_pad = _pad_id not in _eos_ids
+            _defer_pad_check = _distinct_pad and old_logps is None and ref_logps is None
             prompt_real_mask = grpo_prompt_real_mask(
-                input_ids, attention_mask, logits_to_keep, trainer.processing_class.pad_token_id,
-                eos_token_ids = grpo_trainer_eos_token_ids(trainer),
+                input_ids, attention_mask, logits_to_keep, _pad_id,
+                eos_token_ids = _eos_ids, host_read = not _distinct_pad,
             )
             # Old / ref logps must use the same layout. Unsloth's scorer packs by pad id unless it sets
             # _unsloth_grpo_logps_prompt_from_mask; without that keep today's layout so columns line up.
@@ -5267,7 +5303,7 @@ def grpo_accumulated_loss(
                 and (ref_logps is None or _logps_prompt_from_mask)
             ):
                 prompt_real_mask = None
-            if prompt_real_mask is not None:
+            if prompt_real_mask is not None and not _defer_pad_check:
                 left_pad_tokens_per_prompt = (~prompt_real_mask[:, :-logits_to_keep]).sum(dim = 1)
 
             # pad == eos: the rows whose real EOS shares the pad id (None otherwise, no change).
@@ -5293,6 +5329,13 @@ def grpo_accumulated_loss(
                 max_left_pad = old_logps.shape[1] - logits_to_keep
             elif ref_logps is not None:
                 max_left_pad = ref_logps.shape[1] - logits_to_keep
+            elif _defer_pad_check and prompt_real_mask is not None:
+                kept = prompt_real_mask[:, -logits_to_keep:] & (input_ids[:, -logits_to_keep:] == _pad_id)
+                max_left_pad, _has_kept_pad = torch.stack(
+                    [torch.max(left_pad_tokens_per_prompt), kept.any().to(left_pad_tokens_per_prompt.dtype)]
+                ).tolist()
+                if not _has_kept_pad:
+                    prompt_real_mask = None
             elif pad_eos_rows is not None:
                 # One host read for both.
                 max_left_pad, _eos_any = torch.stack(
@@ -5374,7 +5417,7 @@ def grpo_accumulated_loss(
             and kwargs.get("loss_type", "grpo") in ("grpo", "bnpo", "dr_grpo", "dapo", "cispo", "sapo", "vespo")
             and not _need_entropy
             and not _rollout_logps_as_old
-            and not _rollout_metrics_on
+            and not _rollout_metrics_all_rows
             # Retained bnpo counts the skipped rows' kept tokens, which needs their forward.
             and not (_rs_retained and kwargs.get("loss_type", "grpo") == "bnpo")
             and not _collective_forwards
@@ -6632,11 +6675,12 @@ def grpo_accumulated_loss(
                 )
             try:
                 with autocaster:
-                    loss, completion_length, mean_kl, delta, flat_is_ratio, coef_1, new_logprobs = _grpo_fused_policy_loss(
+                    loss, completion_length, mean_kl, delta, flat_is_ratio, coef_1, new_logprobs, new_entropies = _grpo_fused_policy_loss(
                         _fused_items, lm_head, lm_head_bias, total_rows, _fused_W,
                         old_logps, ref_logps, sampling_per_token_logps, completion_input_ids, completion_mask,
                         advantages, trainer.beta, trainer.accelerator.scaler, kwargs, upstream_scale, _fused_ent_w,
                         temperature, logit_scale_multiply, logit_scale_divide, logit_softcapping,
+                        return_entropies = True,
                     )
                 _fused_done = True
             except torch.cuda.OutOfMemoryError:
@@ -6742,7 +6786,11 @@ def grpo_accumulated_loss(
             else:
                 _bucket_stats = torch.zeros(10, dtype = torch.float64)
             _rollout_stats = torch.cat([_rollout_stats, _bucket_stats.to(_rollout_stats.device)])
-            _rollout_stats = trainer.accelerator.gather(_rollout_stats.reshape(1, -1)).reshape(-1, _rollout_stats.numel())
+            _rollout_gather = getattr(getattr(trainer, "accelerator", None), "gather", None)
+            if _rollout_gather is not None:
+                _rollout_stats = _rollout_gather(_rollout_stats.reshape(1, -1)).reshape(-1, _rollout_stats.numel())
+            else:
+                _rollout_stats = _rollout_stats.reshape(1, -1)
             _rollout_stats = _grpo_rollout_stats_reduce(_rollout_stats)
             _metrics = trainer._metrics
             _bucket = "train" if _training else "eval"

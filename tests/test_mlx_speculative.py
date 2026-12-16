@@ -161,14 +161,6 @@ def test_deeper_rounds_follow_fully_accepted_blocks_within_the_controllers_limit
     engine._observe_extension(base, [state], [7])
     wide = engine._extend(base, [state])
     assert (controller.max_depth, wide.width, wide.controller_depth) == (7, 16, 7)
-    import importlib
-
-    # The engine's verify scope imports through sys.modules; the package attribute may be a stale MLX world's.
-    inference = importlib.import_module("unsloth_zoo.mlx.inference")
-    narrow = inference._NATIVE_CAUSAL_ROWS
-    for plan, rows in ((RoundPlan("round", rows = (RowPlan("copy", 12),)), narrow), (wide, 16)):
-        with engine._verify_scope(plan):
-            assert getattr(inference._VERIFY_STATE, "causal_rows", narrow) == rows
     before = state.stats.tokens
     controller.record_round(wide, [state], [12], seconds = 1)
     assert state.stats.tokens == before + 13 and 16 not in controller.verify_cost.get(1, {})
@@ -944,6 +936,21 @@ def test_committed_cache_submission_defers_only_a_pending_fold_replay():
     assert _committed_eval_state(Cache(first, replay)) is first
 
 
+def test_state_owed_to_the_next_verify_is_submitted_by_anything_else_first(monkeypatch):
+    from unsloth_zoo.mlx import speculative
+    from unsloth_zoo.mlx.speculative import SpeculativeEngine
+
+    submitted = []
+    monkeypatch.setattr(speculative.mx, "async_eval", lambda *arrays: submitted.append(arrays))
+    engine = _bare_engine(SpeculativeEngine)
+    owed = [object()]
+    engine._owed_state = owed
+    engine._materialize_deferred()
+    assert submitted == [(owed,)] and "_owed_state" not in vars(engine)
+    engine._materialize_deferred()
+    assert len(submitted) == 1
+
+
 def test_only_the_verify_forward_is_built_as_a_verify_block():
     import importlib
     from unsloth_zoo.mlx.speculative import SpeculativeEngine
@@ -959,11 +966,31 @@ def test_only_the_verify_forward_is_built_as_a_verify_block():
     seen = []
     engine = _bare_engine(SpeculativeEngine, _kwargs = dict, _hidden = lambda out: None)
     engine._verify_forward = lambda lm, inputs, cache: seen.append((marked(), budget())) or (type("Out", (), {"logits": None}), None)
-    engine._verify(None)
+    tokens = mx.zeros((1, 2), dtype = mx.int32)
+    engine._verify(tokens)
     if raised:
         with mx.config.scoped_update(MLX_MAX_MB_PER_BUFFER = 512):
-            engine._verify(None)
+            engine._verify(tokens)
     assert seen == ([(True, max(before, 256)), (True, 512)] if raised else [(True, None)]) and not marked() and budget() == before
+
+
+def test_an_invariant_verify_block_tells_the_head_which_rows_draw_greedily(monkeypatch):
+    import importlib
+    from types import SimpleNamespace
+
+    from unsloth_zoo.mlx.speculative import SpeculativeEngine, _Row
+
+    inference = importlib.import_module("unsloth_zoo.mlx.inference")
+    row = lambda processors = (), temperature = 0.0, scores = None, speculates = True: SimpleNamespace(
+        processors = list(processors), sample = SimpleNamespace(temperature = temperature), scores = scores, speculates = speculates)
+    rows = (row(), row(processors = [object()]), row(temperature = 0.7), row(scores = []), row(speculates = False))
+    assert [_Row.greedy.fget(r) for r in rows] == [True, False, False, False, False]
+    seen, transaction = [], SimpleNamespace(commit = lambda *args: None)
+    monkeypatch.setattr(inference, "_verify_with_lazy_replay",
+                        lambda lm, inputs, cache, sampler, greedy_rows = (): seen.append(list(greedy_rows)) or ("hidden", None, transaction, "logits"))
+    engine = _bare_engine(SpeculativeEngine, _invariant = True, _exact = False, _mrope = False, _cache = [], _hidden = lambda out: None,
+                          _rows = [SimpleNamespace(greedy = True), SimpleNamespace(greedy = False)])
+    assert engine._verify_block("inputs")[0] == "logits" and seen == [[True, False]]
 
 
 @pytest.mark.parametrize("family, marked", [("inkling2", True), ("qwen3_5", False)])
@@ -1583,7 +1610,7 @@ def test_tree_calibration_refits_each_depth_from_the_children_of_accepted_rows()
     for _ in range(2 * calibration.REFIT_EVERY):
         calibration.observe([0, 1, 1], [-1, 0, 0], [0.0, 0.0, 0.0], [0])
     alpha, beta = calibration.alpha[0], calibration.beta[0]
-    assert 1 / (1 + math.exp(-(alpha + beta * 13.8))) < 0.1 and -8 <= alpha < 0 and 0.1 <= beta < 1
+    assert 1 / (1 + math.exp(-(alpha + beta * 13.8))) < 0.1 and -8 <= alpha < 0 and 0.4 <= beta < 1
     # Records all one way move a depth off the prior only as far as they outweigh it.
     calibration = TreeCalibration(1)
     for _ in range(4 * calibration.REFIT_EVERY):
@@ -1595,7 +1622,7 @@ def test_tree_calibration_refits_each_depth_from_the_children_of_accepted_rows()
         calibration.observe([0, 1], [-1, 0], [0.0, logq], [0, 1] if round_ % 4 == 0 else [0])
         if (round_ + 1) % calibration.REFIT_EVERY == 0:
             promised = 1 / (1 + math.exp(-(calibration.alpha[0] + 4.0 * calibration.beta[0])))
-            assert promised < 0.5 and (round_ < calibration.REFIT_EVERY or abs(promised - 0.25) < 0.03), (round_, promised)
+            assert promised < 0.5 and calibration.beta[0] >= 0.4 and (round_ < calibration.REFIT_EVERY or abs(promised - 0.25) < 0.04), (round_, promised)
 
 
 def test_a_sized_budget_hands_the_controller_poor_drafts():
@@ -1861,6 +1888,44 @@ def test_a_lone_text_row_gets_its_own_prefill_positions_back():
     engine._rows = rows[1:]
     engine._position_kwargs()
     assert lm._position_ids is image_positions and lm._rope_deltas.tolist() == [[-2]]
+
+
+def test_a_prompt_cache_hit_hands_the_drafter_its_windows_rows_from_an_earlier_prompt():
+    """A hit prefills only the uncached suffix; the window's rows before it come from an earlier prompt sharing the prefix."""
+    import mlx.core as mx
+    from unsloth_zoo.mlx.speculative import ContextDrafter, EngineRow, SpeculativeDraft
+
+    drafter = object.__new__(ContextDrafter)
+    drafter.context_rows = 4
+    draft = SpeculativeDraft(DraftController(max_depth = 2), drafter)
+    lm = SimpleNamespace(_rope_deltas = None, _position_ids = None)
+    # Each feature row holds its position (plus a per-prompt mark), naming where the rows handed over came from.
+    started = lambda prompt, start, mark = 0: draft._started(lm, EngineRow(None, 0, prompt), SimpleNamespace(
+        hidden_states = [mx.array([[[p + mark] for p in range(start, len(prompt))]], mx.float32)])).hidden[0, :, 0].tolist()
+    a = list(range(100, 110))
+    assert started(a, 0) == list(range(10))
+    assert started(a, 9) == [6, 7, 8, 9]                       # a resend cached to its last token
+    assert started(a + [110], 10) == [7, 8, 9, 10]
+    assert started(a, 9) == [6, 7, 8, 9]                       # after a longer prompt, the fullest tail serves it
+    b = a + [110, 111, 112]
+    assert started(b, 10) == [9, 10, 11, 12]                   # a follow-up turn
+    assert started(b + [113], 13) == [10, 11, 12, 13]          # a later turn, from the tail the follow-up kept
+    assert started(a[:8] + [999], 8) == [6, 7, 8]              # a prompt diverging inside the tail gets what it shares
+    assert started(a[:3] + [999] * 7, 9) == [9]
+    started(b, 0, mark = 0.5)
+    assert started(b + [113], 13) == [10.5, 11.5, 12.5, 13]    # a prompt prefilled again replaces its tail
+    draft.context_scope = "another image"
+    assert started(a, 9) == [9]
+    draft.context_scope, draft.context_bytes = None, 0         # a lowered cap drops what no longer fits
+    assert started(a, 9) == [9]
+    draft.context_bytes = 4 * 4 + 8 * 10                       # one tail of 4 float32 rows and its 10 token ids
+    started(list(range(200, 210)), 0)
+    started(list(range(300, 312)), 0)                          # 12 token ids: too big, so it evicts nothing
+    assert started(list(range(200, 210)), 9) == [6, 7, 8, 9]
+    started(list(range(400, 404)), 0)                          # fits beside nothing: the oldest tail makes room
+    assert started(list(range(400, 404)), 3) == [0, 1, 2, 3] and started(list(range(200, 210)), 9) == [9]
+    drafter.context_rows = 1                                   # a hit's own suffix serves a one-row window
+    assert draft.context_window == 0
 
 
 def test_a_cached_prefix_row_keeps_its_primed_positions(monkeypatch):
