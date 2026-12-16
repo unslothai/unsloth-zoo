@@ -2008,7 +2008,8 @@ def grpo_compute_loss(
         loss = loss / current_gradient_accumulation_steps
     elif loss_type == "luspo":
         # loss_i is (B, T) unless sequence level with beta 0, so mask elementwise (TRL >= 1.10).
-        loss = (loss_i * mask).sum(-1).mean()
+        loss = (loss_i * mask).sum(-1)
+        loss = loss.mean() if full_batch_rows is None else loss.sum() / full_batch_rows
         normalizer = current_gradient_accumulation_steps
         loss = loss / normalizer
     else:
@@ -5419,7 +5420,7 @@ def grpo_accumulated_loss(
             and float(getattr(trainer, "beta", 0.0) or 0.0) == 0.0
             # The sampler KL, like the reference KL, gives zero-advantage rows a gradient.
             and _sampler_kl_coef == 0.0
-            and kwargs.get("loss_type", "grpo") in ("grpo", "bnpo", "dr_grpo", "dapo", "cispo", "sapo", "vespo")
+            and kwargs.get("loss_type", "grpo") in ("grpo", "bnpo", "dr_grpo", "dapo", "cispo", "sapo", "vespo", "luspo")
             and not _need_entropy
             and not _rollout_logps_as_old
             and not _rollout_metrics_all_rows
