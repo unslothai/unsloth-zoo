@@ -191,7 +191,8 @@ BACKENDS = {
                          {"UNSLOTH_MOE_GROUPED_TRITON": "0", "UNSLOTH_MOE_GATEGRAD": "1"}, True, True, "cpu_latch"),
     "grouped_det_gather": (lambda: MU.forward_native_grouped_mm, {"UNSLOTH_MOE_GROUPED_TRITON": "0"}, True, True,
                            "det_gather"),
-    "grouped_triton": (lambda: MU.forward_native_grouped_mm, {"UNSLOTH_MOE_GROUPED_TRITON": "1"}, False, True,
+    "grouped_triton": (lambda: MU.forward_native_grouped_mm,
+                       {"UNSLOTH_MOE_GROUPED_TRITON": "1", "UNSLOTH_MOE_LORA_FOLD": "0"}, False, True,
                        "triton"),
     "grouped_triton_fold": (lambda: MU.forward_native_grouped_mm,
                             {"UNSLOTH_MOE_GROUPED_TRITON": "1", "UNSLOTH_MOE_LORA_FOLD": "1"}, False, True, "triton"),
@@ -270,6 +271,10 @@ def _require_engaged(backend):
     if backend.startswith("grouped_triton") or backend == "unsloth_triton":
         if not ENGAGED.get("triton"):
             pytest.skip(f"{backend}: the Triton kernel declined on this card (not run)")
+    if backend == "grouped_triton":
+        # The fold defaults on, so this case pins it off to keep the separated LoRA backward covered.
+        from unsloth_zoo.temporary_patches import moe_lora_fold as LF
+        assert not (LF.LORA_FOLD_STATS.get("fold") or LF.LORA_FOLD_STATS.get("accumulate")), LF.LORA_FOLD_STATS
     if backend == "grouped_triton_fold":
         from unsloth_zoo.temporary_patches import moe_lora_fold as LF
         if not (LF.LORA_FOLD_STATS.get("fold") or LF.LORA_FOLD_STATS.get("accumulate")):
