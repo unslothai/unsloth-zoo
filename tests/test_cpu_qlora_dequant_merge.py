@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU QLoRA merged export with UNSLOTH_QLORA_MERGE_BASE=dequant: the GPU path merges LoRA into the dequantized
-4-bit base on that request; the CPU path refused every 4-bit merge. Unset / original still refuse on CPU (it does not
-reload the original 16-bit weights)."""
-
 import glob
 import json
 import os
@@ -66,12 +62,11 @@ def _qlora(folder, quant_type):
     with torch.no_grad():
         for name, p in model.named_parameters():
             if "lora_B" in name:
-                p.normal_(0, 0.02)  # a trained, nonzero delta
+                p.normal_(0, 0.02)  # nonzero B; a zero LoRA delta would make the merge check vacuous
     return model, tokenizer
 
 
 def _reference(model):
-    """Dense tensors: each 4-bit weight decoded by bitsandbytes plus its scaled B @ A, in float32."""
     hf = model.get_base_model()
     modules = dict(hf.named_modules())
     ref, decoded, adapted = {}, 0, 0
@@ -137,10 +132,8 @@ def test_dequant_opt_in_exports_dense_merged_weights(tmp_path, monkeypatch, arch
         for key, value in ref.items():
             assert tensors[key].shape == value.shape, key
             assert torch.equal(tensors[key], value.to(dtype)), key
-        # Stock transformers loads it as a dense model with no missing or unexpected keys.
         dense, info = AutoModelForCausalLM.from_pretrained(str(out), dtype = torch.float32, output_loading_info = True)
         assert not any(info.get(k) for k in ("missing_keys", "unexpected_keys", "mismatched_keys")), info
         assert not hasattr(dense.config, "quantization_config")
-    # The live QLoRA model is untouched.
     after = model.state_dict()
     assert set(after) == set(live) and all(torch.equal(after[k], v) for k, v in live.items())

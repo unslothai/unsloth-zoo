@@ -3121,9 +3121,8 @@ def _merged_copy(model, save_method):
 
 def _stream_merge_source(model):
     """The transformers model whose live weights a streamed merge reads, or None when the merge needs the full copy.
-    Allowlist: plain LoRA on Linear layers (no DoRA, lora_bias, already merged adapters), no other PEFT tuner
-    (IA3, trainable token adapters, modules_to_save, ...), plain CPU bitsandbytes 4-bit or dense, no remote code
-    (save_pretrained also copies its modeling files)."""
+    Allowlist: plain LoRA on Linear layers (no DoRA, lora_bias, already merged adapters), no other PEFT tuner,
+    plain CPU bitsandbytes 4-bit or dense, no remote code (save_pretrained also copies its modeling files)."""
     try:
         from peft import PeftModel
         from peft.tuners.lora import LoraLayer
@@ -3204,7 +3203,7 @@ def _save_keeps_live_layout(hf, entries):
 
 
 def _merged_bnb_weight(weight, adapter):
-    """Decode a single frozen projection. PEFT's in-place 4-bit merge would round the delta back to 4 bits."""
+    """PEFT's in-place 4-bit merge would round the delta back to 4 bits."""
     from bitsandbytes.functional import dequantize_4bit
     dense = dequantize_4bit(weight.data, quant_state = weight.quant_state).float()
     if adapter is not None:
@@ -3423,8 +3422,7 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
     """Writes the merged checkpoint shard by shard from the live model (peak RSS about the model plus one shard,
     instead of a full deepcopy). Same tensors, names, dtypes and config as merge_and_unload().save_pretrained().
     Returns False when the model needs the copying path."""
-    # Only merge the live 4-bit base when explicitly requested (the GPU path's UNSLOTH_QLORA_MERGE_BASE values): it
-    # differs from the original 16-bit weights, which the CPU path does not reload.
+    # Merge the live 4-bit base only on request: it differs from the 16-bit originals, which the CPU path never reloads.
     if getattr(getattr(model, "config", None), "quantization_config", None) is not None:
         if (save_method not in ("merged_16bit", "merged_float32")
                 or os.environ.get("UNSLOTH_QLORA_MERGE_BASE", "auto").strip().lower()
@@ -3466,7 +3464,7 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
             continue
         owner_key = key.rsplit(".", 1)[0]
         if packed and ".weight." in key and key.split(".weight.", 1)[0] in packed:
-            continue  # bitsandbytes scale, codebook and serialized quantization state
+            continue
         if key.endswith(".weight") and owner_key in packed:
             weight = packed[owner_key]
             shape = tuple(weight.quant_state.shape)
@@ -3617,10 +3615,7 @@ def _move_aside_lora_adapter(save_directory):
 
 
 def save_pretrained_merged(self, save_directory, tokenizer = None, save_method = "merged_16bit", **kwargs):
-    """CPU save_pretrained_merged: "lora" (adapters) or "merged_16bit" (float32 with dtype = torch.float32).
-    Set UNSLOTH_QLORA_MERGE_BASE=dequant to stream a plain bitsandbytes CPU QLoRA into dense safetensors
-    using the dequantized training weights. The original 16-bit checkpoint may give different results.
-    """
+    """UNSLOTH_QLORA_MERGE_BASE=dequant merges into the dequantized 4-bit weights; may differ from the 16-bit original."""
     _check_save_method(save_method)
     if kwargs.pop("push_to_hub", False):
         # As on GPU, save_directory is then the Hub repo id; push_to_hub_merged reads dtype itself.
