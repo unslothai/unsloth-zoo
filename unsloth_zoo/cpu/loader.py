@@ -2541,14 +2541,13 @@ _ADAPTER_VOCAB_SUFFIXES = (
 
 
 def _restore_gguf_added_rows(model, tokenizer, rows):
-    """Replay add_new_tokens before PEFT overlays its selected deltas. A highest trained ID is only a lower bound."""
+    """Must run before PEFT overlays its deltas; the highest trained ID only lower-bounds the vocab size."""
     history = (getattr(tokenizer, "init_kwargs", None) or {}).get("unsloth_gguf_added_rows")
     if not isinstance(history, list) or not history or not rows:
         return
     from ..tokenizer_utils import _initialize_added_rows, _round_up_vocab
     size = model.get_input_embeddings().num_embeddings
     previous = None
-    # Validate the complete recipe against this GGUF and tokenizer before resizing.
     for entry in history:
         if not isinstance(entry, list) or len(entry) != 6:
             return

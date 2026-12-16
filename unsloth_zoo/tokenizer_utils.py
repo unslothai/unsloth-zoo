@@ -224,7 +224,6 @@ def add_new_tokens(
     new_tokens = list(dict.fromkeys(new_tokens))
 
 
-    # Tokenize before add_tokens: afterwards each token maps to its own fresh row.
     pieces = None
     if method == "interpolation":
         pieces = [tokenizer(token, add_special_tokens = False).input_ids for token in new_tokens]
@@ -234,7 +233,6 @@ def add_new_tokens(
 
 def _initialize_added_rows(model, old_length, new_vocab_length, pad_to_multiple_of, new_token_pieces, interpolation,
                            tokenizer = None, new_tokens = None):
-    """Initialize both tables, also when replaying additions before a sparse GGUF adapter is attached."""
     mean_embedding, mean_lm_head = mean_of_trained_tokens(model)
     mean_embedding = mean_embedding.to(torch.float32)
     mean_lm_head   = mean_lm_head  .to(torch.float32)
@@ -365,9 +363,7 @@ def _initialize_added_rows(model, old_length, new_vocab_length, pad_to_multiple_
     # Must re-tie lm_head and embed_tokens if they are tied, otherwise saving with save_model raises an error
     if is_tied: model.tie_weights()
 
-    # A GGUF-only base has no config.json for PEFT's resized-embedding detection. A
-    # trainable_token_indices adapter saves only selected rows. Keep the initializer
-    # for the other rows without copying either vocabulary matrix into the adapter.
+    # Sparse adapters save only selected rows: replay this recipe on load instead of copying full matrices.
     history = getattr(model, "_unsloth_gguf_added_rows", None)
     if history is not None and new_vocab_length > old_length:
         history.append([old_rows, old_length, new_vocab_length, pad_to_multiple_of, new_token_pieces, float(interpolation)])
