@@ -1666,6 +1666,12 @@ def test_a_sized_budget_hands_the_controller_poor_drafts():
 
 
 def test_a_sized_budget_yields_while_its_trees_emit_slower_than_plain_steps():
+    # One import for every name: the conftest swaps the mlx module world between files, so a name bound at
+    # collection can belong to an older unsloth_zoo.mlx.speculative than the engine code compares against.
+    from unsloth_zoo.mlx.speculative import (
+        ContextDrafter, DraftController, RoundPlan, RowPlan, RowState, SizedTreeBudget, SpeculativeEngine, _Ema,
+        _initial_tree_rows,
+    )
     controller = DraftController(max_depth = 7)
     budget = SizedTreeBudget({3: 1.0, 8: 1.3})
     engine = object.__new__(SpeculativeEngine)
@@ -1709,7 +1715,6 @@ def test_a_sized_budget_yields_while_its_trees_emit_slower_than_plain_steps():
     controller.plain_cost[1] = _Ema(0.005, 2)
     assert yields(poor)
     controller.plain_cost[1] = _Ema(0.01, 2)
-    from unsloth_zoo.mlx.speculative import ContextDrafter, _initial_tree_rows
     drafter = object.__new__(ContextDrafter)
     drafter.tree_budget, drafter.trained_depth = budget, 7
     first = SimpleNamespace(drafts = True, sampling = SimpleNamespace(temperature = 0), processors = [], cache = [],
@@ -1753,7 +1758,8 @@ def test_a_sized_budget_yields_while_its_trees_emit_slower_than_plain_steps():
 
 
 def test_plain_steps_count_toward_a_yielded_sized_budgets_next_tree_sample(monkeypatch):
-    from unsloth_zoo.mlx.speculative import SpeculativeEngine
+    # One import for every name (see test_a_sized_budget_yields_while_its_trees_emit_slower_than_plain_steps).
+    from unsloth_zoo.mlx.speculative import DraftController, RoundPlan, RowState, SizedTreeBudget, SpeculativeEngine
     budget, asked, ran = SizedTreeBudget({3: 1.0, 8: 1.3}), [], [None]
     stats = DraftController(max_depth = 7).new_reply()
     for position in range(7):
