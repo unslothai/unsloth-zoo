@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""An explicit quantization_config = TorchAoConfig(Int8WeightOnlyConfig()) on CPU: the GPU FastModel route hands it to
-transformers. The CPU loader dropped it, so the model trained dense (load_in_4bit = False) or NF4 (load_in_4bit = True)
-with not one INT8 projection."""
+"""The CPU loader dropped TorchAoConfig(Int8WeightOnlyConfig()), training dense or NF4 with 0 INT8 projections."""
 
 import os
 import sys
@@ -34,8 +32,8 @@ def _recipe():
     try:
         from torchao.quantization import Int8WeightOnlyConfig
         return TorchAoConfig(quant_type = Int8WeightOnlyConfig())
-    except Exception as error:  # torchao / transformers pair without config-object recipes
-        pytest.skip(f"TorchAoConfig(Int8WeightOnlyConfig()) unavailable: {error}")
+    except Exception as error:
+        pytest.skip(reason = f"this torchao / transformers pair has no config-object recipes: {error}")
 
 
 def _int8_layers(model):

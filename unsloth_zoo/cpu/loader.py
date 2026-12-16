@@ -71,8 +71,7 @@ def _cpu_load_mode(model):
     method = getattr(getattr(getattr(model, "hf_quantizer", None), "quantization_config", None), "quant_method", None)
     if method is None:
         return "16bit"
-    # TorchAO wrappers expose the compute dtype. Check their stored codes so a
-    # recipe that skipped every layer still reports a dense model.
+    # TorchAO wrappers report the compute dtype: a recipe that skipped every layer stays "16bit".
     if getattr(method, "value", method) == "torchao" and any(
         getattr(getattr(p, "qdata", None), "dtype", None) == torch.int8 for p in model.parameters()
     ):
@@ -1271,8 +1270,7 @@ class FastCPUModel:
         # As on GPU, a caller's bitsandbytes config overrides load_in_4bit / load_in_8bit: its 4-bit one (FP4, own
         # double quant / skip list) is the load, never the default NF4; 8-bit loads 16-bit on CPU.
         caller_quantization = kwargs.get("quantization_config")
-        # An explicit TorchAO int8 recipe wins over the default NF4 request.
-        # Keep it out of the dense frozen-bf16 storage conversion as well.
+        # An explicit TorchAO int8 recipe wins over the default NF4 request and the frozen-bf16 conversion.
         ao_int8 = (
             type(caller_quantization).__name__ == "TorchAoConfig"
             and type(getattr(caller_quantization, "quant_type", None)).__name__ == "Int8WeightOnlyConfig"
