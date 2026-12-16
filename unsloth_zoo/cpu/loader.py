@@ -1903,7 +1903,7 @@ class FastCPUModel:
         for key in ("finetune_vision_layers", "finetune_language_layers", "finetune_attention_modules",
                     "finetune_mlp_modules", "temporary_location", "qat_scheme"):
             kwargs.pop(key, None)
-        # An omitted seed arrives here as 3407 + call count from seed_default_lora_init, inside an RNG-restoring scope.
+        # Omitted seeds arrive as 3407 + call count, inside seed_default_lora_init's RNG-restoring scope.
         if random_state is not None:
             torch.manual_seed(random_state)
         import inspect

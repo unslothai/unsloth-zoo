@@ -78,11 +78,9 @@ def test_explicit_seed_is_passed_through_and_left_set():
     seen = []
     get_peft_model = _make(seen)
     out = get_peft_model(None, 16, 5)
-    # The body's seed stays set for the caller, as before.
     following = torch.randn(4)
     torch.manual_seed(5)
     assert torch.equal(out, torch.randn(4)) and torch.equal(following, torch.randn(4))
-    # The counter is untouched by an explicit seed.
     get_peft_model(None)
     assert seen == [5, LORA_INIT_BASE_SEED]
 
@@ -101,7 +99,6 @@ def test_nested_calls_reuse_the_outer_scope():
     outer = _make(outer_seen, inner = lambda model: inner(model))
     outer(None)
     outer(None, random_state = 7)
-    # The inner call neither draws a new seed nor bumps the counter.
     assert outer_seen == [LORA_INIT_BASE_SEED, 7]
     assert inner_seen == [None, None]
     outer(None)
@@ -175,6 +172,6 @@ def test_mlx_backend_restores_a_writable_key_and_tolerates_a_read_only_one(monke
     assert seen == [LORA_INIT_BASE_SEED]
     assert random.getstate() == before
     assert key[0] == ("caller-key" if writable else f"seeded-{LORA_INIT_BASE_SEED}")
-    # The MLX default stays 3407 when the caller passes nothing to a signature that defaults to it.
+    # A signature default (3407 here) counts as given, so no counter seed is drawn.
     get_peft_model(None)
     assert seen == [LORA_INIT_BASE_SEED, 3407]

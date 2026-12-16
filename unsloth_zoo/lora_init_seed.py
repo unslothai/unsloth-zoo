@@ -14,16 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Default LoRA init seed for get_peft_model(random_state = None).
-
-An omitted random_state seeds the adapter init from LORA_INIT_BASE_SEED plus a per-process call counter, inside a
-scope that saves and restores every global RNG the seeding touches. So:
-- the first call draws the same adapter as random_state = 3407, in every fresh process and on every rank;
-- a later call (LoRA, merge, LoRA again) draws a new basis instead of re-drawing the first one;
-- the caller's torch / numpy / random streams continue exactly as if get_peft_model never ran.
-An explicit random_state keeps its old behaviour: the global seed is set and stays set.
-Importing this module needs neither torch nor mlx.
-"""
+"""Default LoRA init seed for get_peft_model(random_state = None); importing it needs neither torch nor mlx."""
 
 import contextlib
 import functools
@@ -56,7 +47,7 @@ def next_default_lora_seed():
 
 
 def reset_default_lora_seed_counter():
-    """Tests only: the next omitted random_state behaves like the first one of a fresh process."""
+    """Tests only: restart the omitted-seed counter, as in a fresh process."""
     with _lock:
         _calls[0] = 0
 
@@ -105,9 +96,7 @@ def _preserve_torch_rng():
 def _preserve_mlx_rng():
     import mlx.core as mx
 
-    # Older MLX exposes the global key as a list we can write back. Newer MLX (0.32.5 checked) exposes a read-only
-    # view with no Python setter, so the global key is left where the seeded init leaves it: still deterministic,
-    # as the explicit 3407 default always was there.
+    # Newer MLX (0.32.5 checked) has a read-only key: it stays seeded, deterministic as the explicit 3407 default was.
     state = mx.random.state
     saved = list(state) if isinstance(state, list) else None
     restore_host = _save_host_rng()
@@ -130,11 +119,6 @@ def _random_state_default(signature):
 
 
 def seed_default_lora_init(fn = None, *, backend = "torch"):
-    """Decorate a get_peft_model whose body seeds the init from its random_state argument.
-
-    When random_state is None (and no outer get_peft_model already holds the scope), the body runs with
-    random_state = next_default_lora_seed() inside a scope that restores the global RNGs afterwards.
-    """
     if fn is None:
         return functools.partial(seed_default_lora_init, backend = backend)
     preserve = _PRESERVERS[backend]
