@@ -782,6 +782,19 @@ def _chunked_ce_candidates(model):
     return [m for m in (model, base, getattr(base, "model", None)) if isinstance(m, torch.nn.Module)]
 
 
+@functools.lru_cache(maxsize = 1)
+def _checkpoint_interval_supported():
+    import inspect
+    from transformers import PreTrainedModel
+    for name in ("activation_checkpointing_enable", "gradient_checkpointing_enable"):
+        try:
+            if "every_n_layers" in inspect.signature(getattr(PreTrainedModel, name)).parameters:
+                return True
+        except (AttributeError, TypeError, ValueError):
+            pass
+    return False
+
+
 def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
     """use_gradient_checkpointing = "unsloth" on CPU means offloading to host RAM, which is where activations already
     live, so it is plain recomputation (one more forward per step). When the activations of a full micro-batch fit in
@@ -856,10 +869,12 @@ def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
             for candidate in _chunked_ce_candidates(model):
                 candidate._unsloth_cpu_ce_chunk_rows = _ce_chunk_rows(vocab or 0, 16)
             estimate = small
-    # Keep the RAM-based CE chunk limit above, but let Trainer validate and apply an explicit layer interval.
-    for attr in ("gradient_checkpointing_kwargs", "activation_checkpointing_kwargs"):
-        if (getattr(training_args, attr, None) or {}).get("every_n_layers") is not None:
-            return None
+    # Keep the RAM-based CE chunk limit above, but let Trainer apply an explicit layer interval. transformers 4.x
+    # ignores every_n_layers and would checkpoint every layer, so the heuristic still decides there.
+    if _checkpoint_interval_supported():
+        for attr in ("gradient_checkpointing_kwargs", "activation_checkpointing_kwargs"):
+            if (getattr(training_args, attr, None) or {}).get("every_n_layers") is not None:
+                return None
     needed = estimate[0]
     if needed * ranks > (available - states * ranks) // 2:
         return _partial_cpu_gradient_checkpointing(model, training_args, estimate, (available - states * ranks) // 2 // ranks)

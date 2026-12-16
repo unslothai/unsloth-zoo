@@ -189,19 +189,28 @@ def test_selective_checkpointing_keeps_trainer_checkpointing_on(clean_env):
 
 @pytest.mark.parametrize("attr", ["gradient_checkpointing_kwargs", "activation_checkpointing_kwargs"])
 @pytest.mark.parametrize("every", [None, 2])
-def test_explicit_checkpoint_interval_is_left_to_the_trainer(clean_env, attr, every):
-    # Stock Trainer checkpoints every n-th layer for gradient_checkpointing_kwargs = {"every_n_layers": n}; the RAM
-    # heuristic only decides for the default "unsloth" choice, so an explicit interval is not switched off.
+@pytest.mark.parametrize("supported", [True, False])
+def test_explicit_checkpoint_interval_is_left_to_the_trainer(clean_env, attr, every, supported):
+    # transformers 5.x checkpoints every n-th layer for {"every_n_layers": n}; 4.x ignores it, so the heuristic decides.
     from unsloth_zoo.cpu import trainer
     model = _model(layers = 4)
     args = _GcArgs()
     setattr(args, attr, {"use_reentrant": False, **({} if every is None else {"every_n_layers": every})})
     clean_env.setattr(trainer, "available_ram", lambda: 1 << 50)
+    clean_env.setattr(trainer, "_checkpoint_interval_supported", lambda: supported)
     result = trainer._auto_cpu_gradient_checkpointing(model, args)
-    if every is None:
+    if every is None or not supported:
         assert result is True and args.gradient_checkpointing is False
     else:
         assert result is None
         assert args.gradient_checkpointing is True
         assert model.is_gradient_checkpointing
         assert not hasattr(model, "_unsloth_cpu_partial_checkpointing")
+
+
+def test_checkpoint_interval_probe_matches_transformers():
+    import inspect
+    from transformers import PreTrainedModel
+    from unsloth_zoo.cpu import trainer
+    enable = getattr(PreTrainedModel, "activation_checkpointing_enable", PreTrainedModel.gradient_checkpointing_enable)
+    assert trainer._checkpoint_interval_supported() is ("every_n_layers" in inspect.signature(enable).parameters)
