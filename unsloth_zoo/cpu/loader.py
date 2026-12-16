@@ -2187,15 +2187,13 @@ def _peft_maps_expert_targets(model):
 
 
 def _needs_native_expert_regex(model, regex, stacked):
-    # Keep ordinary projection regexes and all-linear on their existing paths.
     if not stacked or not re.search(r"(?<!\w)experts(?!\w)", regex):
         return False
     mapping = _peft_expert_target_mapping(model)
     if not mapping:
         return True
     matches = re.compile(regex).fullmatch
-    # PEFT's conversion still runs on the regex beside any target_parameters, so leave the router and pre-fusion
-    # names it remaps (with fused rank and alpha) to it instead of adding a second adapter on the same stack.
+    # PEFT still remaps the router and pre-fusion names this regex matches; a native adapter would double them.
     for old, new in mapping.items():
         if old == new:
             continue
@@ -2205,8 +2203,7 @@ def _needs_native_expert_regex(model, regex, stacked):
             path.rsplit(".", 1)[-1] == old and matches(path) for path, _ in model.named_modules()
         ):
             return False
-    # Resolve all requested native stacks together. PEFT's string resolution only knows module leaves, so a
-    # stack whose name it keeps (Qwen3-MoE down_proj) or never maps (fused gate_up_proj) is resolved here.
+    # PEFT only maps module leaves, so stacks it keeps (Qwen3-MoE down_proj) or never maps (gate_up_proj) fall here.
     return any(mapping.get(leaf, leaf) == leaf and matches(f"{path}.{leaf}")
                for leaf, entries in stacked.items() for path, _ in entries)
 
