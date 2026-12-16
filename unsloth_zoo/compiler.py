@@ -250,6 +250,7 @@ DISABLE_COMPILE_FUNCTIONS = [
     "get_vision_pixel_shuffle_index",   # muse_glimmer
     "get_vision_frame_index",           # kimi_k25
     "get_vision_temporal_merge_index",  # kimi_k25
+    "get_vision_frame_lengths",         # llava_onevision1_5
 ]
 
 
