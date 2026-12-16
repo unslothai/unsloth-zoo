@@ -2365,7 +2365,10 @@ def _apply_rope_overrides(resolver, model_name, max_seq_length, kwargs, token, r
         from transformers import AutoModelForCausalLM
         reuse_gguf = (bool(gguf) and kwargs.get("config") is None
                       and type(config) in AutoModelForCausalLM._model_mapping)
-    overrides = resolver(config, kwargs.get("rope_scaling"), max_seq_length)
+    # A composite (VLM) config keeps its RoPE on the text config, which the GPU route also scales: resolve against it.
+    text = config.get_text_config() if hasattr(config, "get_text_config") else config
+    composite = text is not config
+    overrides = resolver(text, kwargs.get("rope_scaling"), max_seq_length)
     if not overrides and not reuse_gguf:
         return
     overrides = overrides or {}
@@ -2373,7 +2376,7 @@ def _apply_rope_overrides(resolver, model_name, max_seq_length, kwargs, token, r
         # transformers 5's rope_scaling alias FutureWarning: the caller did not write it.
         warnings.simplefilter("ignore", FutureWarning)
         # Undeclared keys (rope_scaling on transformers 4's Mistral / Gemma 2) would reach the model constructor as kwargs.
-        if (not reuse_gguf and not isinstance(kwargs.get("config"), PretrainedConfig)
+        if (not reuse_gguf and not composite and not isinstance(kwargs.get("config"), PretrainedConfig)
                 and all(hasattr(config, k) for k in overrides)):
             kwargs.update(overrides)
             return
@@ -2393,8 +2396,9 @@ def _apply_rope_overrides(resolver, model_name, max_seq_length, kwargs, token, r
                     # Its setter replaces rope_parameters whole: keep the checkpoint's rope_theta.
                     value = {**value, "rope_theta": rope["rope_theta"]}
                 setattr(config, key, value)
+        target = config.get_text_config() if composite else config
         for key, value in overrides.items():
-            setattr(config, key, value)
+            setattr(target, key, value)
     kwargs.pop("rope_scaling", None)
     kwargs["config"] = config
 
