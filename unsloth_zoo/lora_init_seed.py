@@ -35,8 +35,8 @@ _lock = threading.Lock()
 _calls = [0]
 _local = threading.local()
 
-# Accelerator modules whose generators transformers.set_seed seeds besides torch's CPU one.
-_TORCH_DEVICE_MODULES = ("cuda", "xpu", "npu", "mlu", "musa", "hpu")
+# Accelerator modules whose generators torch.manual_seed / transformers.set_seed seed besides torch's CPU one.
+_TORCH_DEVICE_MODULES = ("cuda", "xpu", "npu", "mlu", "musa", "hpu", "mps")
 
 
 def next_default_lora_seed():
@@ -80,7 +80,10 @@ def _preserve_torch_rng():
         try:
             if module is None or not module.is_available():
                 continue
-            device_states.append((module, module.get_rng_state_all()))
+            if hasattr(module, "get_rng_state_all"):
+                device_states.append((module.set_rng_state_all, module.get_rng_state_all()))
+            else:  # torch.mps has a single generator
+                device_states.append((module.set_rng_state, module.get_rng_state()))
         except Exception:
             continue
     try:
@@ -88,8 +91,8 @@ def _preserve_torch_rng():
     finally:
         restore_host()
         torch.set_rng_state(cpu_state)
-        for module, states in device_states:
-            module.set_rng_state_all(states)
+        for set_state, states in device_states:
+            set_state(states)
 
 
 @contextlib.contextmanager

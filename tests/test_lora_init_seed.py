@@ -175,3 +175,18 @@ def test_mlx_backend_restores_a_writable_key_and_tolerates_a_read_only_one(monke
     # A signature default (3407 here) counts as given, so no counter seed is drawn.
     get_peft_model(None)
     assert seen == [LORA_INIT_BASE_SEED, 3407]
+
+
+def test_single_generator_device_module_is_restored(monkeypatch):
+    # torch.manual_seed also reseeds MPS, which has get_rng_state / set_rng_state but no *_all variants.
+    restored = []
+    import torch.mps
+
+    monkeypatch.setattr(torch.mps, "is_available", lambda: True, raising = False)
+    monkeypatch.setattr(torch.mps, "get_rng_state", lambda *a, **k: "caller-mps-state")
+    monkeypatch.setattr(torch.mps, "set_rng_state", lambda state, *a, **k: restored.append(state))
+    seen = []
+    get_peft_model = _make(seen)
+    get_peft_model(None)
+    assert seen == [LORA_INIT_BASE_SEED]
+    assert restored == ["caller-mps-state"]
