@@ -3407,8 +3407,8 @@ _LORA_ADAPTER_FILES = ("adapter_config.json", "adapter_model.safetensors", "adap
 
 
 def _move_aside_lora_adapter(save_directory):
-    """Move an earlier LoRA adapter aside, never delete it (may be the only copy): with adapter_config.json present,
-    transformers reloads the folder as base model + adapter and ignores the merged weights."""
+    """Move a LoRA adapter aside, never delete it (may be the only copy): with adapter_config.json present,
+    transformers loads the base model plus adapter and ignores the merged weights."""
     if os.environ.get("RANK", "0").strip() not in ("", "0"):
         return None
     directory = os.fspath(save_directory)
@@ -3443,7 +3443,7 @@ def save_pretrained_merged(self, save_directory, tokenizer = None, save_method =
         self.save_pretrained(save_directory, **{k: v for k, v in kwargs.items() if k in ("safe_serialization", "max_shard_size")})
     else:
         _save_merged(self, save_directory, save_method, **kwargs)
-        # After the merged files are written (they never touch adapter_*): a failed save keeps the adapter in place.
+        # Runs after the merged write, so a failed save keeps the adapter in place.
         _move_aside_lora_adapter(save_directory)
     if tokenizer is not None:
         tokenizer.save_pretrained(save_directory)
