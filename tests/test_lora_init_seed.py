@@ -115,3 +115,50 @@ def test_an_error_in_the_body_still_restores_the_rng():
         get_peft_model(None)
     assert torch.equal(before, torch.get_rng_state())
     assert getattr(lora_init_seed._local, "depth", 0) == 0
+
+
+class _ReadOnlyState:
+    def __init__(self, key):
+        self._key = key
+
+    def __len__(self):
+        return 1
+
+    def __getitem__(self, i):
+        return self._key[0]
+
+    def __iter__(self):
+        return iter(self._key)
+
+
+@pytest.mark.parametrize("writable", [True, False])
+def test_mlx_backend_restores_a_writable_key_and_tolerates_a_read_only_one(monkeypatch, writable):
+    import sys
+    import types
+
+    key = ["caller-key"]
+    fake_random = types.SimpleNamespace(state = key if writable else _ReadOnlyState(key))
+    fake_random.seed = lambda s: key.__setitem__(0, f"seeded-{s}")
+    core = types.ModuleType("mlx.core")
+    core.random = fake_random
+    mlx = types.ModuleType("mlx")
+    mlx.core = core
+    monkeypatch.setitem(sys.modules, "mlx", mlx)
+    monkeypatch.setitem(sys.modules, "mlx.core", core)
+    seen = []
+
+    @seed_default_lora_init(backend = "mlx")
+    def get_peft_model(model, random_state = 3407):
+        seen.append(random_state)
+        core.random.seed(random_state)
+        random.random()
+
+    random.seed(1)
+    before = random.getstate()
+    get_peft_model(None, random_state = None)
+    assert seen == [LORA_INIT_BASE_SEED]
+    assert random.getstate() == before
+    assert key[0] == ("caller-key" if writable else f"seeded-{LORA_INIT_BASE_SEED}")
+    # The MLX default stays 3407 when the caller passes nothing to a signature that defaults to it.
+    get_peft_model(None)
+    assert seen == [LORA_INIT_BASE_SEED, 3407]

@@ -61,16 +61,27 @@ def reset_default_lora_seed_counter():
         _calls[0] = 0
 
 
-@contextlib.contextmanager
-def _preserve_torch_rng():
-    import torch
-
+def _save_host_rng():
     py_state = random.getstate()
     try:
         import numpy as np
         np_state = np.random.get_state()
     except Exception:
         np, np_state = None, None
+
+    def restore():
+        random.setstate(py_state)
+        if np is not None:
+            np.random.set_state(np_state)
+
+    return restore
+
+
+@contextlib.contextmanager
+def _preserve_torch_rng():
+    import torch
+
+    restore_host = _save_host_rng()
     cpu_state = torch.get_rng_state()
     device_states = []
     for name in _TORCH_DEVICE_MODULES:
@@ -84,9 +95,7 @@ def _preserve_torch_rng():
     try:
         yield
     finally:
-        random.setstate(py_state)
-        if np is not None:
-            np.random.set_state(np_state)
+        restore_host()
         torch.set_rng_state(cpu_state)
         for module, states in device_states:
             module.set_rng_state_all(states)
@@ -96,13 +105,18 @@ def _preserve_torch_rng():
 def _preserve_mlx_rng():
     import mlx.core as mx
 
+    # Older MLX exposes the global key as a list we can write back. Newer MLX (0.32.5 checked) exposes a read-only
+    # view with no Python setter, so the global key is left where the seeded init leaves it: still deterministic,
+    # as the explicit 3407 default always was there.
     state = mx.random.state
-    saved = list(state)
+    saved = list(state) if isinstance(state, list) else None
+    restore_host = _save_host_rng()
     try:
         yield
     finally:
-        for i, value in enumerate(saved):
-            state[i] = value
+        restore_host()
+        if saved is not None:
+            state[:] = saved
 
 
 _PRESERVERS = {"torch": _preserve_torch_rng, "mlx": _preserve_mlx_rng}
