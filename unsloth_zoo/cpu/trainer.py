@@ -1756,10 +1756,11 @@ def _honour_cpu_gradient_checkpointing_off(trainer):
         return
     if not any(klass.__module__.startswith("trl.") for klass in type(trainer).__mro__):
         return
-    if not any(
-        vars(candidate).get("_unsloth_cpu_gradient_checkpointing", None) is False
-        for candidate in _chunked_ce_candidates(model)
-    ):
+    # The outermost recorded choice wins, as in _auto_cpu_gradient_checkpointing: for_training / get_peft_model on an
+    # already wrapped model record the newer choice on the wrapper and leave the load-time one underneath.
+    choice = next((vars(candidate)["_unsloth_cpu_gradient_checkpointing"] for candidate in _chunked_ce_candidates(model)
+                   if "_unsloth_cpu_gradient_checkpointing" in vars(candidate)), None)
+    if choice is not False:
         return
     _args_checkpointing_off(training_args)
     if _is_activation_checkpointing(model) and hasattr(model, "gradient_checkpointing_disable"):

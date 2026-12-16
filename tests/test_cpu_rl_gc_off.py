@@ -50,3 +50,27 @@ def test_dpo_honours_gradient_checkpointing_choice(tmp_path, choice, expected):
                          bf16 = False, fp16 = False, gradient_checkpointing = True)
     trl.DPOTrainer(model = model, ref_model = None, args = args, train_dataset = rows, processing_class = tok)
     assert bool(args.gradient_checkpointing) is expected, (choice, args.gradient_checkpointing)
+
+
+@pytest.mark.parametrize("outer, inner, expected", [(True, False, True), (False, True, False), (None, False, False)])
+def test_newest_choice_on_wrapper_wins(tmp_path, outer, inner, expected):
+    peft = pytest.importorskip("peft")
+    from datasets import Dataset
+
+    from unsloth_zoo.cpu.trainer import install_cpu_training_defaults
+
+    install_cpu_training_defaults()
+    model, tok = _tiny(tmp_path)
+    # Load-time choice on the inner model; for_training on the PeftModel records a newer one on the wrapper.
+    model._unsloth_cpu_gradient_checkpointing = inner
+    model = peft.get_peft_model(model, peft.LoraConfig(r = 4, target_modules = ["q_proj", "v_proj"]))
+    if outer is not None:
+        model._unsloth_cpu_gradient_checkpointing = outer
+    rows = Dataset.from_list(
+        [{"prompt": f"w{5 + i} w6", "chosen": f" w{20 + i} </s>", "rejected": f" w{40 + i} </s>"} for i in range(4)]
+    )
+    args = trl.DPOConfig(output_dir = str(tmp_path / "out"), use_cpu = True, per_device_train_batch_size = 2,
+                         max_steps = 1, max_length = 32, report_to = "none", save_strategy = "no",
+                         bf16 = False, fp16 = False, gradient_checkpointing = True)
+    trl.DPOTrainer(model = model, ref_model = None, args = args, train_dataset = rows, processing_class = tok)
+    assert bool(args.gradient_checkpointing) is expected, (outer, inner, args.gradient_checkpointing)
