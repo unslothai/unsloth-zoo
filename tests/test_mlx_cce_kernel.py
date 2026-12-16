@@ -407,8 +407,7 @@ def test_is_lm_head_trainable_follows_descriptor_path():
 
 
 def test_backboneless_text_model_selects_baseline_fallback(capsys):
-    # nanochat stack under .transformer with no separable .model: biased head would trip the eligibility gate, so
-    # topology is pinned at construction, not first use
+    # nanochat (.transformer, no .model): biased head fails eligibility; pin topology at init.
     from unsloth_zoo.mlx import utils as U
 
     nn = U.nn
@@ -437,7 +436,7 @@ def test_stack_named_backbone_beside_the_head_yields_hidden_states():
             self.embeddings = nn.Embedding(96, 32)
 
         def __call__(self, inputs=None, cache=None, inputs_embeds=None):
-            return ("hidden", inputs, inputs_embeds)
+            return ["hidden", inputs, inputs_embeds]
 
     class _LM(nn.Module):
         def __init__(self, backbone, head=True):
@@ -447,9 +446,9 @@ def test_stack_named_backbone_beside_the_head_yields_hidden_states():
                 self.lm_head = nn.Linear(32, 96, bias=False)
 
     lm = _LM(_Stack())
-    assert U._forward_text_hidden_states(lm, "ids") == ("hidden", "ids", None)
+    assert U._forward_text_hidden_states(lm, "ids") == ["hidden", "ids", None]
     merged = U._forward_text_hidden_states(lm, "ids", inputs_embeds="merged", mask="unused")
-    assert merged == ("hidden", "ids", "merged")
+    assert merged == ["hidden", "ids", "merged"]
     assert U.make_cce_loss_fn(lm)._unsloth_cce_backend != "baseline-fallback"
     from unsloth_zoo.mlx.preference import _make_preference_cce_scorer
     assert _make_preference_cce_scorer(lm) is not None
@@ -466,6 +465,33 @@ def test_stack_named_backbone_beside_the_head_yields_hidden_states():
     # A tied stack has no lm_head to split from; a bare container runs nothing.
     for other in (_LM(_Stack(), head=False), _LM(nn.Module())):
         assert U._get_text_backbone(other) is None
+
+
+def test_a_backbone_requiring_every_argument_and_returning_captures_yields_hidden_states():
+    from unsloth_zoo.mlx import utils as U
+
+    nn = U.nn
+
+    class _Stack(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens, self.layers = nn.Embedding(96, 32), []
+
+        def __call__(self, inputs, cache, capture_layers, input_embeddings, position_ids=None):
+            return (inputs, cache, capture_layers, input_embeddings, position_ids), None
+
+    class _LM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model, self.lm_head = _Stack(), nn.Linear(32, 96, bias=False)
+
+    lm = _LM()
+    assert U._forward_text_hidden_states(lm, "ids") == ("ids", None, None, None, None)
+    assert U._forward_text_hidden_states(lm, "ids", inputs_embeds="merged") == ("ids", None, None, "merged", None)
+    lm._position_ids, lm.args = None, {"rope_parameters": {"mrope_section": [2, 1, 1]}}
+    ids = U.mx.zeros((1, 3), dtype=U.mx.int32)
+    _, cache, capture, _, positions = U._forward_text_hidden_states(lm, ids, capture_layers=[1])
+    assert (cache, capture, positions.shape) == (None, [1], (3, 1, 3))
 
 
 @pytest.mark.parametrize("case", ["no_embeddings", "no_backbone", "invalid_scale",
@@ -560,15 +586,12 @@ def test_describe_output_head_evidence_ladder():
         # Helium-style dead lm_head + True flag -> tied via embedding
         (_lm(nn, args_flag=True, head=nn.Linear(32, 96, bias=False)),
          "tied", "model.embed_tokens", None),
-        # flag False blocks source evidence; alt head -> candidate
         (_lm(nn, tied_flag=False, alt="output", call_src="as_linear"),
          "unknown", None, "model.output"),
         # Conflicting flags fail closed; the head surfaces as an exclusion candidate (identity, not proof of tying)
         (_lm(nn, tied_flag=True, args_flag=False, head=nn.Linear(32, 96, bias=False)),
          "unknown", None, "lm_head"),
-        # No flag: unconditional as_linear source evidence -> tied
         (_lm(nn, call_src="as_linear"), "tied", "model.embed_tokens", None),
-        # GPT-NeoX embed_in/embed_out shapes -> alt-name candidate
         (_lm(nn, emb_name="embed_in", alt="embed_out"), "unknown", None, "model.embed_out"),
     ]
     for i, (model, status, path, cand) in enumerate(rows):

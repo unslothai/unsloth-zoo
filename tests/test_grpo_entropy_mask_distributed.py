@@ -14,12 +14,10 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""top_entropy_quantile under TRL 0.22 get_high_entropy_mask: a rank with no valid tokens returns before the gather
-other ranks enter; 2 gloo ranks must both finish and match the TRL >= 0.24 result."""
+"""Empty rank returns before the TRL 0.22 gather; 2 gloo ranks finish and match TRL >= 0.24."""
 
 import datetime
 import os
-import socket
 import types
 
 import pytest
@@ -103,9 +101,9 @@ def _worker(rank, port, method_name, empty_rank0, out):
 
 
 def _run(method_name, empty_rank0 = True):
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    from _rendezvous_port import free_port
+
+    port = free_port()
     out = mp.Manager().dict()
     ctx = mp.spawn(_worker, args = (port, method_name, empty_rank0, out), nprocs = 2, join = False)
     if not ctx.join(timeout = 120):

@@ -14,9 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Stacked expert LoRA (stack_expert_lora via auto_enable_grouped_moe) on gpt-oss NF4 experts, when the bf16 or fp16
-grouped path applies, must match UNSLOTH_MOE_STACKED_LORA=0 bitwise; saved adapters keep PEFT per-expert keys and
-load without Unsloth."""
+"""Stacked LoRA (stack_expert_lora via auto_enable_grouped_moe) matches UNSLOTH_MOE_STACKED_LORA=0
+bitwise on bf16/fp16; saved adapters keep PEFT per-expert keys, loadable without Unsloth."""
 import contextlib
 import json
 import os
@@ -35,6 +34,7 @@ from unsloth_zoo.temporary_patches import gpt_oss_grouped_qlora as gq  # noqa: E
 from unsloth_zoo.temporary_patches import gpt_oss_routed as gr  # noqa: E402
 from unsloth_zoo.temporary_patches import moe_grouped_modulelist as ML  # noqa: E402
 from unsloth_zoo.temporary_patches import moe_utils  # noqa: E402
+from _stale_torchao import with_prelude  # noqa: E402
 
 bnb = G.bnb
 STACK = ML._STACK_NAME
@@ -376,7 +376,7 @@ def test_save_pretrained_keys_values_and_plain_peft_reload(tmp_path):
     torch.manual_seed(0)
     torch.save({"E": G.E, "H": G.H, "I": G.I, "weights": weights, "x": torch.randn(5, G.H)}, tmp_path / "base.pt")
     script = tmp_path / "plain.py"
-    script.write_text(PLAIN_SCRIPT)
+    script.write_text(with_prelude(PLAIN_SCRIPT))
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     p = subprocess.run([sys.executable, str(script), str(tmp_path / "base.pt"), str(tmp_path / "res.json"), str(ds), str(du)],
                        env = env, cwd = str(tmp_path), capture_output = True, text = True)
@@ -493,8 +493,7 @@ def test_routed_decode_compile_fullgraph_and_cuda_graph_replay():
         ref1 = gr.routed_experts_forward(eu, x, idx, w)
         ref2 = gr.routed_experts_forward(eu, x, idx2, w2)
         assert torch.equal(gr.routed_experts_forward(es, x, idx, w), ref1)
-        # Inductor compiles no bfloat16 graph below sm80 (SkipFrame: "does not support bfloat16 compilation
-        # natively"), so a T4 has no fullgraph to check here; the CUDA graph replay below still runs.
+        # Inductor skips bfloat16 below sm80, so T4 has no fullgraph; CUDA graph still runs.
         if torch.cuda.get_device_capability(x.device) >= (8, 0):
             torch._dynamo.reset()
             from torch._dynamo.utils import counters

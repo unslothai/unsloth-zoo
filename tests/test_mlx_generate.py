@@ -1,5 +1,7 @@
 import concurrent.futures
 import contextlib
+import contextvars
+import gc
 import importlib
 import importlib.util
 import inspect
@@ -8,6 +10,7 @@ import sys
 import threading
 import types
 import warnings
+import weakref
 from dataclasses import make_dataclass
 import pytest
 
@@ -157,6 +160,40 @@ def test_text_api_probe_accepts_supported_shape_and_names_gap_on_mismatch():
     with pytest.raises(RuntimeError, match=r"make_sampler missing min_p"):
         _probe_sampler_api(type("Sample", (), {"make_sampler": lambda temp: None}))
     assert _eos_stop_tokens(types.SimpleNamespace(eos_token_ids={2, None})) == [[2]]
+
+
+def test_a_batch_generators_model_scopes_each_forward_by_its_tokens_per_row():
+    from unsloth_zoo.mlx import generate, inference
+
+    seen = []
+    vetoed = lambda result: lambda *args, **kwargs: seen.append(inference._ONE_TOKEN_FORWARD.get()) or result
+
+    class Language:
+        make_cache = lambda self: "cache"
+        language_model = property(lambda self: self)
+        __call__, fused_greedy_decode, speculative_argmax_from_hidden = vetoed("logits"), vetoed("tokens"), vetoed("argmax")
+
+    model = generate._ForwardWidth(Language())
+    rows = lambda width: types.SimpleNamespace(shape = (32, width))
+    assert model(rows(1), cache = None) == "logits"
+    model(rows(7), cache = None)
+    model(rows(0), inputs_embeds = rows(1))   # image features spliced in: more positions than ids
+    assert model.fused_greedy_decode(rows(1), cache = None) == "tokens"
+    assert model.speculative_argmax_from_hidden(rows(1)) == "argmax"
+    assert seen == [True, False, True, True, True] and model.make_cache() == "cache"
+    assert getattr(model, "language_model", model) is model
+
+    class Generator:
+        def __init__(self, model, **kwargs):
+            self.model = model
+
+    adapter = object.__new__(_TextBatchAdapter)
+    adapter.model, adapter.batch_generator_type = Language(), Generator
+    adapter.defaults = GenerationDefaults(stop_token_ids = [2], logits_warp = lambda logits: vetoed(logits)())
+    seen.clear()
+    generate._TextBatchSession(adapter).generator.model(rows(1))
+    assert seen == [True, False]
+
 
 def test_falsey_defaults_are_not_silently_replaced(monkeypatch):
     with pytest.raises(TypeError, match="defaults"):
@@ -386,6 +423,33 @@ def test_token_ids_only_rows_skip_text_and_host_reads_and_keep_logprobs_on_devic
     with pytest.raises(ValueError, match="token_ids_only"): GenerationDefaults(token_ids_only=True, stop_strings=("x",))  # noqa: E701
 
 
+def test_metal_limit_snapshots_leave_a_held_wired_limit_alone(monkeypatch):
+    import mlx.core as mx
+    from unsloth_zoo.mlx import generate as generate_module
+
+    limits, sets = {"memory": 7, "cache": 5, "wired": 3}, []
+
+    def setter(name):
+        def set_limit(value):
+            sets.append((name, value))
+            previous, limits[name] = limits[name], value
+            return previous
+        return set_limit
+
+    monkeypatch.setattr(mx.metal, "is_available", lambda: True)
+    monkeypatch.setattr(generate_module, "_METAL_LIMIT_PROBES", {})
+    for name in limits:
+        monkeypatch.setattr(mx, f"set_{name}_limit", setter(name))
+    assert generate_module._snapshot_metal_limits() == {"memory": 7, "cache": 5, "wired": 3}
+    sets.clear()
+    limits["cache"] = 6
+    assert generate_module._snapshot_metal_limits() == {"memory": 7, "cache": 6, "wired": 3}
+    assert sets == [("memory", 7), ("cache", 5), ("cache", 6), ("wired", 3)] and limits["cache"] == 6
+    sets.clear()
+    generate_module._snapshot_metal_limits()
+    assert sets == [("memory", 7), ("cache", 6), ("wired", 3)]
+
+
 def test_generation_mode_releases_lock_when_limit_restore_raises(monkeypatch):
     model = types.SimpleNamespace(training=True)
     model.named_modules = lambda: [("", model)]
@@ -585,6 +649,143 @@ def test_vision_text_engine_is_the_language_model_only_for_verified_types_with_p
         language = types.SimpleNamespace(named_modules=lambda rope=rope: [("rope", type(rope, (), {})())])
         config = {"model_type": model_type} if rope == "RoPE" else types.SimpleNamespace(model_type=model_type)
         assert (engine.text_engine_model(types.SimpleNamespace(_is_vlm_model=True, language_model=language, config=config)) is not None) == routed
+
+
+def test_a_text_row_hears_each_prompt_chunk_past_what_it_did_not_hear_prefilled(monkeypatch):
+    from unsloth_zoo.mlx.generate import _PromptProgress
+    with pytest.raises(TypeError, match="must be callable"):
+        GenerationRequest(prompt="a", prompt_progress=object())
+
+    class Generator(_OpenBatchGenerator):  # mlx-lm: chunks of 2 over all but the last token, then the split
+        def insert(self, prompts, max_tokens=None, samplers=None, logits_processors=None, caches=None, all_tokens=None):
+            uids = super().insert(prompts, max_tokens, samplers, logits_processors)
+            self.prompts = {**getattr(self, "prompts", {}), **{uid: [0, len(ids)] for uid, ids in zip(uids, prompts)}}
+            return uids
+
+        def next(self):
+            prompting = []
+            for uid, seen in self.prompts.items():
+                if seen[0] < seen[1]:
+                    seen[0] = min(seen[0] + 2, seen[1] - 1) if seen[0] < seen[1] - 1 else seen[1]
+                    prompting.append(types.SimpleNamespace(uid=uid, progress=tuple(seen)))
+            return (prompting, []) if prompting else ([], self.next_generated())
+
+    heard = {}
+    tell = lambda name: lambda *counts: heard.setdefault(name, []).append(counts)
+    stream = _open_stream(monkeypatch, generator_type=Generator, max_tokens=2)
+    with contextlib.closing(stream):
+        session = stream._session
+        stream.add(GenerationRequest(prompt_token_ids=[9] * 6))
+        assert session._next_generated() and session.generator.steps == 1
+        stream.add(GenerationRequest(prompt_token_ids=[9] * 6, prompt_progress=tell("cold")))
+        session.add(GenerationRequest(prompt_token_ids=[9], prompt_progress=tell("cached")), ([9], [1, 2, 3], None))
+        prefilled = _PromptProgress(tell("prefilled"))
+        prefilled(2, 4, 0)
+        session.add(GenerationRequest(prompt_token_ids=[9], prompt_progress=print), ([9], [1, 2, 3], None), prefilled)
+        refused = []
+
+        def reenter(*_):
+            for change in (lambda: stream.add(GenerationRequest(prompt_token_ids=[9])), stream.close):
+                with pytest.raises(RuntimeError) as caught:
+                    change()
+                refused.append(str(caught.value))
+            1 / 0
+        stream.add(GenerationRequest(prompt_token_ids=[9] * 3, prompt_progress=reenter))
+        with pytest.warns(UserWarning, match="ZeroDivisionError"):
+            assert [event.index for event in stream.step()] == [0, 1, 2, 3, 4]
+        assert not session._progress and refused == ["A prompt_progress callback cannot change the BatchStream reporting to it."] * 2
+        while stream.rows_in_flight:
+            stream.step()
+    assert heard == {
+        "cold": [(2, 6, 0), (4, 6, 0), (5, 6, 0), (6, 6, 0)],
+        "cached": [(1, 1, 3)],
+        "prefilled": [(2, 4, 0), (4, 4, 0)],
+    }
+    from unsloth_zoo.mlx.generate import _report_row_prefill
+    batch = types.SimpleNamespace(uids=[3, 5, 7], prompt_cache=[], _unsloth_prefilled=4, _unsloth_columns=9,
+                                  _unsloth_reported=0, _unsloth_cached=2)
+    rows = {uid: _PromptProgress(tell(uid)) for uid in (5, 7)}
+    _report_row_prefill(rows, [batch, batch])
+    _report_row_prefill(rows, [batch])
+    assert heard[5] == heard[7] == [(4, 9, 2)] and 3 not in heard
+    failing = _PromptProgress(lambda *_: 1 / 0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert failing(1, 2, 0) is False and failing.callback is None
+    # A row's callback holds its stream weakly, so dropping the stream releases it (and its lock) at once.
+    dropped = _open_stream(monkeypatch, max_tokens=2)
+    dropped.add(GenerationRequest(prompt_token_ids=[9], prompt_progress=print))
+    ref = weakref.ref(dropped)
+    gc.disable()
+    try:
+        del dropped
+        assert ref() is None
+    finally:
+        gc.enable()
+        if ref() is not None:
+            ref().close()
+
+
+def test_a_prefill_bar_tells_the_open_callback_each_chunk(monkeypatch):
+    from unsloth_zoo.mlx import generate
+
+    class Bar:  # the tqdm surface generate_step uses
+        def __init__(self, *args, **kwargs): self.n = 0
+        def __enter__(self): return self
+        def __exit__(self, *exc): return False
+        def update(self, n): self.n += n
+
+    module = types.SimpleNamespace(generate_step=object(), tqdm=Bar)
+    monkeypatch.setattr(generate, "_resolve_module_attr", lambda names, attribute: module)
+
+    def prefill(desc="Prefill"):
+        with module.tqdm(total=10, desc=desc, unit="tok") as bar:
+            bar.update(4)
+            bar.update(5)
+        return bar.n
+
+    heard = []
+    with generate.vlm_prefill_progress(lambda *progress: heard.append(progress)):
+        assert prefill() == 9 and prefill("Decode") == 9
+        installed = module.tqdm
+    assert prefill() == 9 and heard == [(4, 10), (9, 10)]
+    with generate.vlm_prefill_progress(print):
+        assert module.tqdm is installed
+
+    def held(sink=heard):  # a reply generator closed from another context than the one that opened it
+        with generate.vlm_prefill_progress(lambda *progress: sink.append(progress)):
+            yield
+    opened, reply = contextvars.copy_context(), held()
+    opened.run(next, reply)
+    contextvars.copy_context().run(reply.close)
+    assert opened.run(prefill) == 9 and heard == [(4, 10), (9, 10)]
+    outer = []
+    with generate.vlm_prefill_progress(lambda *progress: outer.append(progress)):
+        reply = held()
+        next(reply)
+        with module.tqdm(total=10, desc="Prefill") as bar:
+            bar.update(1)
+            contextvars.copy_context().run(reply.close)
+            bar.update(1)
+        assert prefill() == 9 and outer == [(4, 10), (9, 10)] and heard[2:] == [(1, 10)]
+    inner = []
+    first, second = held(), held(inner)  # closed out of order in one context
+    next(first), next(second), first.close()
+    assert prefill() == 9 and inner == [(4, 10), (9, 10)] and len(heard) == 3
+    second.close()
+    for _ in range(3):
+        reply = held()
+        opened.run(next, reply)
+        contextvars.copy_context().run(reply.close)
+    assert opened.run(generate._PREFILL_PROGRESS.get)[1] is None
+    replies = [held() for _ in range(4)]  # each opened before the one before it closes
+    for previous, reply in zip([None, *replies], replies):
+        opened.run(next, reply)
+        if previous is not None:
+            contextvars.copy_context().run(previous.close)
+    assert opened.run(generate._PREFILL_PROGRESS.get)[1][1] is None
+    with pytest.raises(TypeError, match="callback must be callable"):
+        generate.vlm_prefill_progress(None).__enter__()
 
 
 def test_vlm_adapter_reports_admission_stall_without_counting_polls():
@@ -983,8 +1184,12 @@ def _audio_adapter(events, tokenizer=None, stops=()):
     adapter.stream_calls = []
     adapter.audio_warn_stacklevel = 3
     def stream(*args, **kwargs):
+        from unsloth_zoo.mlx.generate import _open_prefill_scope
         adapter.stream_calls.append((args, kwargs))
-        return iter(events)
+        scope = _open_prefill_scope()  # as mlx-vlm's Prefill bar reports, before the first event
+        if scope is not None:
+            scope[0](3, 5)
+        yield from events
     adapter.stream_module = types.SimpleNamespace(stream_generate=stream)
     return adapter
 
@@ -1016,10 +1221,16 @@ class _CriteriaTokenizer(_CharTokenizer):
     # Nothing generated at all: newer releases emit one event with no token.
     (((None, "length"),), None, ([], "length")),
 ])
-def test_audio_fallback_keeps_the_batched_result_contract(specs, tokenizer, expected):
+def test_audio_fallback_keeps_the_batched_result_contract(monkeypatch, specs, tokenizer, expected):
+    from unsloth_zoo.mlx import generate
+    monkeypatch.setattr(generate, "_install_prefill_bar", lambda: None)
+    heard = []
+    watched = _audio_row(_audio_adapter(_audio_events(*specs), tokenizer), GenerationRequest(
+        prompt="p", audio="a.wav", prompt_progress=lambda *counts: heard.append(counts)))
     result, streamed = _audio_row(
         _audio_adapter(_audio_events(*specs), tokenizer),
         GenerationRequest(prompt="p", audio="a.wav"))
+    assert watched == (result, streamed) and heard == [(3, 5, 0)]
     assert (result.token_ids, result.finish_reason) == expected
     assert streamed == result.text
     # Logprobs must belong to the tokens they sit beside, not to their successors.
@@ -1471,6 +1682,18 @@ def test_prefill_consumers_forward_the_loaded_model(monkeypatch, consumer):
     with pytest.raises(Reached): globals()[consumer]() if consumer else session.add(GenerationRequest(prompt="p"))
 
 
+@pytest.mark.parametrize("requests", [1, 2, "cancelled"])
+def test_speculative_batch_primes_a_lone_row_before_its_first_token(monkeypatch, requests):
+    from unsloth_zoo.mlx import generate, speculative
+    joined, retired, engine = [], [], types.SimpleNamespace(rows=[], retiring={}, round_refusal=None, lm=None, controller=None, drafter=None, _materialize_deferred=lambda: None, step=lambda waiting: iter(()), add=lambda row, initial_tree_rows=0: (engine.rows.append(row.uid), joined.append(initial_tree_rows)))
+    adapter = _vlm_adapter(); adapter._prompt_inputs = lambda rows: {"input_ids": __import__("numpy").array([[1, 2]])}; monkeypatch.setattr(speculative, "_initial_tree_rows", lambda *_: 8)
+    session = object.__new__(generate._SpeculativeBatchSession); session.__dict__.update(adapter=adapter, engine=engine, speculative=types.SimpleNamespace(admit=lambda m, row, *a, **k: (__import__("dataclasses").replace(row, pending=3, cache=[row.uid]), 0.0)), tokenizer=adapter.processor.tokenizer, stop_tokens=frozenset(), _next_row=0, _held=None, _layout=None, _pending={}, _drawn={}, usable=True, _resume=lambda *a: 0, _embedded=lambda n: contextlib.nullcontext([n]))
+    if requests == "cancelled": assert session.cancel(session.add(GenerationRequest(prompt="p", prompt_cache_state=types.SimpleNamespace(open=print, checkpoint=print, retire=lambda entries: retired.append(entries()))))) and retired == [[0]] and not engine.rows
+    [session.add(GenerationRequest(prompt="p")) for _ in range(2 if requests == 2 else 1)]
+    events, before = session.step(), list(joined)
+    assert next(events) and session.usable and (before, joined) == (([0, 0], [0, 0]) if requests == 2 else ([], [8]))
+
+
 @pytest.mark.parametrize("vlm", [False, True])
 def test_public_generate_caps_prefill_to_the_auto_offload_plan(monkeypatch, vlm):
     import unsloth_zoo.mlx.loader as loader
@@ -1489,6 +1712,50 @@ def test_public_generate_caps_prefill_to_the_auto_offload_plan(monkeypatch, vlm)
         call(model, input_ids = [[1, 3]], max_new_tokens = 1, prefill_step_size = 8192)
     call(model, input_ids = [[1, 3]], max_new_tokens = 1, prefill_step_size = 512)
     assert seen == [2048, 512]
+
+
+def test_public_generate_repetition_penalty_sees_the_whole_history(monkeypatch):
+    import unsloth_zoo.mlx.loader as loader
+    mx = pytest.importorskip("mlx.core")
+    seen = []
+
+    def stream_generate(*args, logits_processors = None, **kwargs):
+        seen.append(logits_processors)
+        yield types.SimpleNamespace(token = 2, finish_reason = "stop")
+
+    monkeypatch.setattr(importlib.import_module("mlx_lm"), "stream_generate", stream_generate)
+    tokenizer = types.SimpleNamespace(bos_token = None, eos_token_ids = {2})
+    model = types.SimpleNamespace(_tokenizer = tokenizer, _is_vlm_model = False, config = None)
+    prompt, generated = list(range(30)), list(range(40, 65))
+    loader._mlx_generate(model, input_ids = [prompt], max_new_tokens = 40, repetition_penalty = 2.0)
+    (processor,) = seen[0]
+    # mlx-lm 0.31 shows a processor the last prompt token onward, 0.32 the whole prompt.
+    for history in (prompt[-1:] + generated, prompt + generated):
+        out = processor(mx.array(history), mx.ones((1, 80)))
+        assert {i for i in range(80) if float(out[0, i]) != 1.0} == set(prompt + generated)
+        assert float(out[0, 0]) == 0.5 and float(out[0, 79]) == 1.0
+
+
+def test_public_generate_keeps_mlx_lm_processor_order(monkeypatch):
+    import unsloth_zoo.mlx.loader as loader
+    pytest.importorskip("mlx.core")
+    seen = []
+
+    def stream_generate(*args, logits_processors = None, **kwargs):
+        seen.append(logits_processors)
+        yield types.SimpleNamespace(token = 2, finish_reason = "stop")
+
+    def make_logits_processors(**kwargs):
+        return [name for name, value in kwargs.items() if value is not None]
+
+    monkeypatch.setattr(importlib.import_module("mlx_lm"), "stream_generate", stream_generate)
+    monkeypatch.setattr(importlib.import_module("mlx_lm.sample_utils"), "make_logits_processors", make_logits_processors)
+    tokenizer = types.SimpleNamespace(bos_token = None, eos_token_ids = {2})
+    model = types.SimpleNamespace(_tokenizer = tokenizer, _is_vlm_model = False, config = None)
+    loader._mlx_generate(model, input_ids = [[3, 4]], max_new_tokens = 4, logit_bias = {3: 2.0},
+                         repetition_penalty = 2.0, presence_penalty = 3.0, frequency_penalty = 1.0)
+    bias, penalty, *rest = seen[0]
+    assert bias == "logit_bias" and callable(penalty) and rest == ["presence_penalty", "frequency_penalty"]
 
 
 def test_a_failed_range_read_returns_only_after_every_worker_left_its_views(monkeypatch):
@@ -1553,6 +1820,14 @@ def test_the_fused_decode_step_declines_a_qwen3_5_layer_missing_a_pinned_method(
     assert inference._decode_step_contract(Layer) is None
 
 
+def test_plain_decode_fusions_follow_the_tensor_units_not_a_chip(monkeypatch):
+    inference = pytest.importorskip("unsloth_zoo.mlx.inference")
+    for generation, nax_gpu, expected in ((13, False, True), (15, False, True), (17, True, False), (None, False, False)):
+        monkeypatch.setattr(inference.nax, "_gpu_generation", lambda: generation)
+        monkeypatch.setattr(inference.nax, "_nax_gpu", lambda: nax_gpu)
+        assert inference._simd_matrix_gpu() is expected
+
+
 def test_a_qwen4_moe_block_without_norm_topk_prob_reaches_the_plan(monkeypatch):
     from mlx_simulation import mlx_is_simulated
 
@@ -1573,11 +1848,27 @@ def test_a_qwen4_moe_block_without_norm_topk_prob_reaches_the_plan(monkeypatch):
     assert inference._plain_moe_plan(block, None) is None and reached == [Block]
 
 
+@pytest.mark.parametrize("change", [None, "body", "item", "item_none", "item_set", "bases"])
+def test_moe_dispatch_walk_replays_only_what_a_full_walk_binds(change):
+    inference = pytest.importorskip("unsloth_zoo.mlx.inference")
+    Base = type("Module", (dict,), {"size": 1, "__getattr__": lambda self, k: self[k] if self.get(k) is not None else object.__getattribute__(self, k)})
+    Layer = type("Layer", (type("Mid", (type("Inner", (Base,), {}),), {}),), {"__call__": lambda self: self.extra + self.size})
+    layers, walks = [Layer(extra = None if change == "item_set" else 1.5), Layer(extra = None if change == "item_none" else 2.5)], {}
+    walk = lambda layer, **kw: [(id(s), n, id(v)) for s, n, v in inference._moe_dispatch_bindings((layer,), **kw)]
+    walk(layers[0], walks = walks)
+    vars(layers[1]).update({"__call__": lambda self: self.keys()} if change == "body" else {})
+    layers[1].update({"size": 2} if change == "item" else {})
+    Layer.__bases__ = (Base,) if change == "bases" else Layer.__bases__
+    traces, shared = dict(walks), walk(layers[1], walks = walks)
+    assert shared == walk(layers[1]) and len(walks) == 1 + (change == "bases")
+    assert (walks.keys() == traces.keys() and all(walks[k] is v for k, v in traces.items())) is (change is None)
+
+
 def test_an_unplanned_verify_block_leaves_the_routed_path_to_its_caller():
     inference = pytest.importorskip("unsloth_zoo.mlx.inference")
     mx = pytest.importorskip("mlx.core")
     experts, called = object.__new__(inference._RoutedExperts), []
-    experts.verify_plans = {3: None}
+    experts.verify_plans, experts.batch_plans, experts.plan_classes, experts.plan_sets = {3: None}, {}, (type(None),) * 5, {}
     block = types.SimpleNamespace(training = False)
     assert experts.verify(block, mx.zeros((1, 3, 8)), lambda: called.append(1)) is None and called == []
 
@@ -1809,6 +2100,21 @@ def test_the_row_invariant_attention_contract_takes_each_release_extract(tmp_pat
     assert inference._ast_fingerprint(module.BatchKVCache.extract) in accepted
 
 
+def test_a_gemma_batch_adds_no_bos_when_either_chat_template_writes_it():
+    from unsloth_zoo.mlx.generate import vlm_batch_adds_special_tokens
+
+    model = types.SimpleNamespace(config = types.SimpleNamespace(model_type = "gemma3"))
+    tokenizer = types.SimpleNamespace(chat_template = None)
+    processor = types.SimpleNamespace(chat_template = None, tokenizer = tokenizer)
+    assert vlm_batch_adds_special_tokens(model, processor)
+    tokenizer.chat_template = "{{ bos_token }}{{ messages[0].content }}"
+    assert not vlm_batch_adds_special_tokens(model, processor)
+    processor.chat_template, tokenizer.chat_template = tokenizer.chat_template, None
+    assert not vlm_batch_adds_special_tokens(model, processor)
+    model.config.model_type = "llama"
+    assert vlm_batch_adds_special_tokens(model, processor)
+
+
 def test_a_vision_stream_runs_the_prefill_with_the_fewest_tokens_left():
     from unsloth_zoo.mlx.generate import _schedules_prefill
 
@@ -1960,6 +2266,76 @@ def test_a_batch_s_last_leaving_row_is_handed_views_of_its_own_buffers(monkeypat
         _row_cache([batch], 0)
 
 
+def test_a_vision_row_hears_each_prefill_chunk_once_it_has_run(monkeypatch):
+    import mlx.core as mx
+    from unsloth_zoo.mlx import generate
+
+    class Prompt:  # mlx-vlm's PromptProcessingBatch: one async chunk per prompt_step
+        def __init__(self, uids, columns):
+            self.uids, self.prompt_cache = uids, [types.SimpleNamespace(state=f"cache {uids}")]
+            self._inputs_embeds = types.SimpleNamespace(shape=(1, columns, 4))
+        def prompt_step(self):
+            left = self._inputs_embeds.shape[1]
+            n = min(4, left - 1)
+            self._inputs_embeds = types.SimpleNamespace(shape=(1, left - n, 4))
+            return n
+
+    public = types.SimpleNamespace(PromptProcessingBatch=Prompt)
+    monkeypatch.setitem(sys.modules, "mlx_vlm.generate", public)
+    order = []
+    monkeypatch.setattr(mx, "eval", lambda states: order.append(("eval", states[0])))
+
+    class Generator(_OpenVLMGenerator):
+        @property
+        def has_work(self):
+            return True
+        def next(self):  # decodes the rows past their prompt, then runs one chunk of the next
+            events = [types.SimpleNamespace(uid=uid, token=1, finish_reason=None if left else "length",
+                                            token_logprob=-0.1) for uid, left in self.left.items()]
+            self.left = {uid: left - 1 for uid, left in self.left.items() if left}
+            batch = self._prompt_batch
+            if batch is None and len(self.built) < len(self.inserted):
+                uid = len(self.built)
+                batch = self._prompt_batch = public.PromptProcessingBatch(uids=[uid], columns=(6, 14, 9)[uid])
+                self.built.append(batch)
+            if batch is not None and batch._inputs_embeds.shape[1] > 1:
+                batch.prompt_step()
+            elif batch is not None:
+                self._prompt_batch, self.left[batch.uids[0]] = None, 2
+            return [], events
+
+    session = _vlm_session(Generator, prefill_batch_size=1)
+    session.generator.built, session.generator.left, session.generator.completion_batch_size = [], {}, 4
+    session.generator._generation_batch = type("Decoding", (), {"uids": [], "__len__": lambda self: len(self.uids)})()
+    session.adapter.batch_module = public
+
+    def loud(*progress):
+        order.append(("loud", progress))
+        if progress[0] == 8:
+            raise OSError("the reply's client went away")
+    quiet = session.add(GenerationRequest(prompt="ab"))
+    loud = session.add(GenerationRequest(prompt="cd", prompt_progress=loud))
+    finished = []
+    with pytest.warns(UserWarning, match="its row reports no more progress"):
+        while session.rows_in_flight:
+            for event in list(session.step()):
+                order.append(("token", event.index))
+                finished += [event.index] if event.result else []
+    assert finished == [quiet, loud]
+    # Each chunk is waited for, then told once, after the step's tokens; a failing reporter stops alone.
+    assert order == [
+        ("token", quiet), ("eval", "cache [1]"), ("loud", (4, 14, 0)),
+        ("token", quiet), ("eval", "cache [1]"), ("loud", (8, 14, 0)),
+        ("token", quiet), *[("token", loud)] * 3,
+    ]
+    assert session._progress == {} and session._prefilling == ()
+    cancelled = session.add(GenerationRequest(prompt="ef", prompt_progress=print))
+    assert list(session.step()) == [] and session._prefilling
+    assert session.cancel(cancelled) and session._prefilling == ()
+    session.add(GenerationRequest(prompt="gh"))
+    assert list(session.step()) == [] and session._prefilling == ()
+
+
 def test_a_vision_request_preparing_unlike_the_batch_s_others_cannot_join():
     """A key only some rows carry cannot be merged into a batch-wide keyword."""
     session = _vlm_session()
@@ -1987,6 +2363,109 @@ def test_a_vision_row_s_events_report_each_sampled_id_once(last, reason, kept):
         types.SimpleNamespace(uid = 0, token = token, finish_reason = finish, token_logprob = -0.5))]
     assert [event.token_ids for event in events] == [(1,), (3,), (last,)]
     assert events[-1].result.token_ids == kept
+
+
+def _splicing_embeddings(spliced):
+    """An embedding that, as FastVLM does, fills ``spliced`` more columns than its ids."""
+    def embed(input_ids, *a, **k):
+        rows = input_ids.tolist()
+        embeds = types.SimpleNamespace(shape = (len(rows), len(rows[0]) + spliced, 4))
+        return types.SimpleNamespace(inputs_embeds = embeds, to_dict = lambda: {"inputs_embeds": embeds})
+    return embed
+
+
+@pytest.mark.parametrize("spliced", [0, 255])
+def test_a_vision_row_charges_the_columns_its_media_was_spliced_into(spliced):
+    session = _vlm_session()
+    session.adapter.model.get_input_embeddings = _splicing_embeddings(spliced)
+    session.add(GenerationRequest(prompt = "abc"))
+    events = list(session._consume(
+        types.SimpleNamespace(uid = 0, token = 2, finish_reason = "stop", token_logprob = -0.5)))
+    assert events[-1].result.prompt_token_count == 3 + spliced
+
+
+@pytest.mark.parametrize("spliced", [0, 255])
+def test_a_prefill_chunk_charges_the_columns_its_media_was_spliced_into(spliced):
+    import numpy as np
+    from unsloth_zoo.mlx.generate import _VLMBatchAdapter
+
+    adapter = _VLMBatchAdapter.__new__(_VLMBatchAdapter)
+    adapter.defaults, adapter.per_row_prompt_kwargs = GenerationDefaults(), True
+    adapter.processor = types.SimpleNamespace(tokenizer = _CriteriaTokenizer())
+    adapter.constructor_params = {"prefill_batch_size", "completion_batch_size", "sampler"}
+    inputs = {"input_ids": np.array([[1, 2, 3]]),
+              "attention_mask": types.SimpleNamespace(sum = lambda axis: np.array([3]))}
+    adapter.prepare_inputs = lambda *a, **k: dict(inputs)
+    adapter.make_sampler = lambda **k: object()
+    adapter._add_special_tokens = lambda: True
+    adapter._drive = lambda *a, **k: iter(
+        [GenerationEvent(index = row, result = (k["prompt_token_counts"] or [k["prompt_token_count"]] * len(a[2]))[row])
+         for row in a[2]])
+    adapter._split_prompt_kwargs = lambda kw, n: [{}] * n
+    adapter._wired_limit = contextlib.nullcontext
+    adapter._chunked_prefill_kwargs = lambda **kw: {}
+    adapter.model = types.SimpleNamespace(
+        config = types.SimpleNamespace(image_token_index = 9), language_model = object(),
+        get_input_embeddings = _splicing_embeddings(spliced))
+    adapter.generator_type = lambda *a, **k: _vlm_stub(events = [[(0, 1, "stop")]])(*a[:2])
+    assert [event.result for event in adapter._run_chunk([GenerationRequest(prompt = "p")], [0])] == [3 + spliced]
+    del inputs["attention_mask"]
+    assert [event.result for event in adapter._run_chunk([GenerationRequest(prompt = "p")], [0])] == [3 + spliced]
+    # One shared prefill serves every reply to the same prompt, and each is charged its columns.
+    adapter.defaults, shared = GenerationDefaults(share_prompt_prefill = True), {}
+    replies = [GenerationRequest(prompt_token_ids = (1, 2, 3), vision_inputs = shared)] * 2
+    events = adapter._run_chunk(replies, [0, 1])
+    assert [event.result for event in events] == [3 + spliced] * 2
+    adapter.defaults = GenerationDefaults()
+    # Padded rows may be stripped and re-padded unevenly, so they keep their id counts.
+    inputs["attention_mask"] = types.SimpleNamespace(sum = lambda axis: np.array([2]))
+    assert [event.result for event in adapter._run_chunk([GenerationRequest(prompt = "p")], [0])] == [2]
+    inputs.update(input_ids = np.array([[1, 2, 3], [0, 4, 5]]),
+                  attention_mask = types.SimpleNamespace(sum = lambda axis: np.array([3, 2])))
+    events = adapter._run_chunk([GenerationRequest(prompt = "p")] * 2, [0, 1])
+    assert [event.result for event in events] == [3, 2]
+    inputs.update(input_ids = np.array([[0, 4, 5], [1, 2, 3]]),
+                  attention_mask = types.SimpleNamespace(sum = lambda axis: np.array([2, 3])))
+    events = adapter._run_chunk([GenerationRequest(prompt = "p")] * 2, [0, 1])
+    assert [event.result for event in events] == [2, 3]
+    # Unpadded rows holding as many placeholders each fill the embedded width; rows that differ keep their ids.
+    def pair(ids):
+        inputs.update(input_ids = np.array(ids), attention_mask = types.SimpleNamespace(sum = lambda axis: np.array([3, 3])))
+        return [event.result for event in adapter._run_chunk([GenerationRequest(prompt = "p")] * 2, [0, 1])]
+
+    assert pair([[1, 9, 3], [4, 9, 5]]) == [3 + spliced] * 2
+    del inputs["attention_mask"]
+    assert [event.result for event in adapter._run_chunk([GenerationRequest(prompt = "p")] * 2, [0, 1])] == [3 + spliced] * 2
+    assert pair([[1, 9, 3], [4, 5, 6]]) == pair([[1, 2, 3], [4, 9, 6]]) == [3, 3]
+    # Prepared vision inputs group by layout, not values, so their rows may splice unevenly too.
+    prepared = [GenerationRequest(prompt_token_ids = ids, vision_inputs = {}) for ids in ((1, 9, 3), (4, 9, 5))]
+    assert [event.result for event in adapter._run_chunk(prepared, [0, 1])] == [3, 3]
+    adapter.model.config.image_token_index = None
+    assert pair([[1, 9, 3], [4, 9, 5]]) == [3, 3]
+    inputs.update(input_ids = np.array([[1, 9, 3]]), attention_mask = types.SimpleNamespace(sum = lambda axis: np.array([3])))
+    assert [event.result for event in adapter._run_chunk([GenerationRequest(prompt = "p")], [0])] == [3 + spliced]
+
+
+@pytest.mark.parametrize("spliced, prefix", [(0, 0), (255, 0), (0, 2)])
+def test_a_speculative_row_charges_the_columns_its_media_was_spliced_into(spliced, prefix):
+    import numpy as np
+    from unsloth_zoo.mlx import generate
+
+    adapter = _vlm_adapter()
+    adapter.model.get_input_embeddings = _splicing_embeddings(spliced)
+    adapter._prompt_inputs = lambda rows: {"input_ids": np.array([[1, 2, 3]])}
+
+    def admit(model, pending, input_ids, *a, **k):
+        model.get_input_embeddings(input_ids)
+        return types.SimpleNamespace(pending = 7, max_tokens = 1, cache = []), -0.1
+
+    session = object.__new__(generate._SpeculativeBatchSession)
+    session.__dict__.update(
+        adapter = adapter, speculative = types.SimpleNamespace(admit = admit),
+        tokenizer = adapter.processor.tokenizer, stop_tokens = frozenset(), _next_row = 0,
+        _pending = {}, _drawn = {}, _resume = lambda *a: prefix)
+    assert session.add(GenerationRequest(prompt = "abc")) == 0
+    assert session._pending[0].prompt_token_count == 3 + spliced
 
 
 def test_a_vision_row_given_token_ids_prefills_exactly_those_ids():
@@ -2156,7 +2635,8 @@ def test_a_prefill_batch_charges_each_row_its_own_prompt_and_not_the_padded_widt
 def test_the_fusion_scopes_tolerate_whatever_named_modules_yields():
     # Non-Module stand-ins: the decode scope must skip them, since reading their dict raises TypeError.
     from unsloth_zoo.mlx.inference import (exact_batch_invariant_decode, exact_dilated_depthwise_conv,
-                                           exact_ple_row_reads, exact_qsa_trim, exact_speculative_verify,
+                                           exact_padded_row_decode, exact_ple_row_reads, exact_qsa_trim,
+                                           exact_speculative_verify,
                                            fused_decode_conv_silu, fused_moe_gate_up, fused_moe_routed_experts,
                                            fused_moe_router, fused_packed_gated_delta, fused_qwen4_decode,
                                            fused_qwen4_prefill, fused_residual_norm, fused_residual_norm_handoff,
@@ -2171,7 +2651,8 @@ def test_the_fusion_scopes_tolerate_whatever_named_modules_yields():
                 fused_moe_router(model), fused_moe_routed_experts(model), fused_residual_norm_handoff(model), \
                 exact_speculative_verify(model), exact_batch_invariant_decode(model), fused_packed_gated_delta(model), \
                 fused_verify_attention(model), exact_ple_row_reads(model), exact_qsa_trim(model), \
-                exact_dilated_depthwise_conv(model), fused_qwen4_prefill(model), fused_qwen4_decode(model):
+                exact_dilated_depthwise_conv(model), fused_qwen4_prefill(model), fused_qwen4_decode(model), \
+                exact_padded_row_decode(model):
             pass
 
 
@@ -2315,15 +2796,315 @@ def test_inference_scopes_pass_int8_prefill_only_where_registered_and_report_or_
     assert entered == [("first", (None,)), ("exit first", ())]
 
 
+def _inference_only(monkeypatch, entered):
+    from unsloth_zoo.mlx import inference
+
+    compose = _recording_scopes(monkeypatch, entered, ("every", {}), ("drafted", {"serves": frozenset({"speculative"})}),
+                                ("int8", {"int8_prefill": True}))
+    model = types.SimpleNamespace(training = False, eval = lambda: None, named_modules = lambda: [])
+    inference.serve_inference_only(model, int8_prefill = True)
+    with compose(model, ("batch", "speculative")):
+        pass
+    return inference, compose, model
+
+
+def test_an_inference_only_model_keeps_its_scopes_until_a_generation_needs_others(monkeypatch):
+    entered = []
+    inference, compose, model = _inference_only(monkeypatch, entered)
+    with compose(model, ("vision", "speculative")):
+        with compose(model, "speculative"):
+            pass
+    assert entered == [("every", ()), ("drafted", ()), ("int8", (True,))]
+    with compose(model, "batch"):
+        with compose(model, "speculative"):
+            pass
+    names = ["exit int8", "exit drafted", "exit every", "every", "int8",
+             "every", "drafted", "int8", "exit int8", "exit drafted", "exit every"]
+    assert [name for name, _ in entered[3:]] == names
+    inference.serve_inference_only(model, int8_prefill = True)
+    assert [name for name, _ in entered[14:]] == ["exit int8", "exit every"]
+    with compose(model, "batch"):
+        pass
+    assert [name for name, _ in entered[16:]] == ["every", "int8"]
+
+
+
+def test_an_inference_only_model_enters_scopes_swapping_modules_around_each_generation(monkeypatch):
+    from unsloth_zoo.mlx import inference
+
+    entered = []
+    compose = _recording_scopes(monkeypatch, entered, ("swaps", {"per_generation": True}), ("kept", {}))
+    model = types.SimpleNamespace(training = False, eval = lambda: None, named_modules = lambda: [])
+    inference.serve_inference_only(model)
+    for _ in range(2):
+        with compose(model):
+            pass
+    assert entered == [("kept", ()), ("swaps", ()), ("exit swaps", ()), ("swaps", ()), ("exit swaps", ())]
+
+
+def test_an_inference_only_model_reuses_a_handled_refusal_only_for_callers_handling_it(monkeypatch):
+    from unsloth_zoo.mlx import inference
+
+    entered, refused = [], []
+    compose = _recording_scopes(monkeypatch, entered, ("first", {}), ("refuses", {"scope": {"fails": True}}))
+    model = types.SimpleNamespace(training = False, eval = lambda: None, named_modules = lambda: [])
+    inference.serve_inference_only(model)
+    handle = lambda name, error: refused.append(name)
+    for _ in range(2):
+        with compose(model, on_error = handle):
+            pass
+    assert entered == [("first", ())] and refused == ["refuses"]
+    with compose(model, on_error = lambda name, error: refused.append("other " + name)):
+        pass
+    assert refused[1:] == ["other refuses"] and entered[1:] == [("exit first", ()), ("first", ())]
+    with pytest.raises(RuntimeError, match = "refuses"), compose(model):
+        pass  # pragma: no cover
+    assert entered[3:] == [("exit first", ()), ("first", ()), ("exit first", ())]
+
+@pytest.mark.parametrize("change", ["invalidate", "repack_target", "release_ane_prefill", "pin_fast_verify",
+                                    "failed generation", "switch", "repack epoch"])
+def test_an_inference_only_model_enters_afresh_after_each_change(monkeypatch, change):
+    from unsloth_zoo.mlx import repack
+
+    entered = []
+    inference, compose, model = _inference_only(monkeypatch, entered)
+    if change == "invalidate":
+        inference.invalidate_inference_scopes(model)
+    elif change == "release_ane_prefill":
+        from unsloth_zoo.mlx import ane
+
+        ane.release_ane_prefill(model)
+    elif change == "repack epoch":
+        monkeypatch.setattr(repack, "_live_epoch", [repack._live_epoch[0] + 1])
+    elif change == "repack_target":
+        monkeypatch.setattr(repack, "_target_repackable", lambda model: True)
+        monkeypatch.setattr(inference, "_release_kept_moe_plans", lambda model: None)
+        monkeypatch.setattr(inference, "_lane_coverage", lambda model, modules: (None, None, [], []))
+        repack.repack_target(model)
+    elif change == "pin_fast_verify":
+        inference.pin_fast_verify(model, True)
+    elif change == "failed generation":
+        with pytest.raises(KeyError), compose(model, "speculative"):
+            raise KeyError
+    else:
+        monkeypatch.setenv("UNSLOTH_MLX_TEST_SCOPE", "1")
+    assert len(entered) == (3 if change in ("switch", "repack epoch") else 6)
+    with compose(model, ("batch", "speculative")):
+        pass
+    assert [name for name, _ in entered[3:]] == ["exit int8", "exit drafted", "exit every", "every", "drafted", "int8"]
+
+
+def test_an_inference_only_model_decides_fast_verify_per_generation(monkeypatch):
+    entered = []
+    inference, compose, model = _inference_only(monkeypatch, entered)
+    assert inference._FAST_VERIFY_SCOPE not in vars(model)
+    with compose(model, ("batch", "speculative"), fast_verify = True):
+        assert inference._fast_verify_held(model)
+    assert [name for name, _ in entered[3:]] == ["exit int8", "exit drafted", "exit every", "every", "drafted", "int8"]
+
+
+def test_an_inference_only_model_sets_its_scopes_context_in_each_generation_on_any_thread(monkeypatch):
+    import contextvars
+    import threading
+
+    from unsloth_zoo.mlx import inference
+
+    checks, seen = contextvars.ContextVar("checks", default = None), []
+
+    @contextlib.contextmanager
+    def enter(model, *args, _modules):
+        token = checks.set(True)
+        try:
+            yield model
+        finally:
+            checks.reset(token)
+            seen.append("exit")
+
+    monkeypatch.setattr(inference, "INFERENCE_SCOPES", [inference.InferenceScope(enter)])
+    model = types.SimpleNamespace(training = False, eval = lambda: None, named_modules = lambda: [])
+    inference.serve_inference_only(model)
+
+    def generate():
+        with inference.inference_scopes(model, "batch"):
+            seen.append(checks.get())
+        seen.append(checks.get())
+
+    generate()
+    worker = threading.Thread(target = generate)
+    worker.start()
+    worker.join()
+    worker = threading.Thread(target = inference.release_inference_only, args = (model,))
+    worker.start()
+    worker.join()
+    assert seen == [True, None, True, None, "exit"] and model.__dict__.get(inference._RESIDENT_SCOPES) is None
+    inference.serve_inference_only(model)
+    generation = inference.inference_scopes(model, "batch")
+    contextvars.copy_context().run(generation.__enter__)
+    with pytest.raises(ValueError):
+        contextvars.copy_context().run(generation.__exit__, None, None, None)
+    inference.release_inference_only(model)
+    assert seen[-1] == "exit" and len(seen) == 6
+
+
+def test_warm_inference_warms_an_inference_only_model_as_one_that_is_not(monkeypatch):
+    entered = []
+    inference, compose, model = _inference_only(monkeypatch, entered)
+    resident = model.__dict__[inference._RESIDENT_SCOPES]
+
+    def unserved(*args, **kwargs):
+        assert inference._RESIDENT_SCOPES not in model.__dict__
+        with compose(model, "batch"):
+            pass
+
+    monkeypatch.setattr(inference, "_warm_inference", unserved)
+    inference.warm_inference(model)
+    assert [name for name, _ in entered[3:]] == ["exit int8", "exit drafted", "exit every", "every", "int8",
+                                                 "exit int8", "exit every"]
+    assert model.__dict__[inference._RESIDENT_SCOPES] is resident
+
+
+def test_an_inference_only_model_is_sized_for_the_wired_limit_once_per_change(monkeypatch):
+    from mlx_simulation import mlx_is_simulated
+
+    if mlx_is_simulated():
+        pytest.skip("needs real mlx.nn.Module and mlx-vlm")
+    import mlx.nn as nn
+    import mlx.utils
+
+    common = pytest.importorskip("mlx_vlm.generate.common")
+    from unsloth_zoo.mlx import inference
+
+    model = nn.Linear(4, 4)
+    assert inference._sized_wired_limit(common.wired_limit, model, None) is None
+    inference.serve_inference_only(model)
+    sized = []
+    monkeypatch.setattr(mlx.utils, "tree_reduce", lambda *args: sized.append(1) or 64)
+    for change in (None, None, inference.invalidate_inference_scopes):
+        if change is not None:
+            change(model)
+        with inference._sized_wired_limit(common.wired_limit, model, None):
+            pass
+    assert len(sized) == 2
+
+
+def test_generation_mode_leaves_an_inference_only_model_in_eval_mode_unwalked(monkeypatch):
+    from unsloth_zoo.mlx import generate as generate_module
+
+    entered = []
+    inference, compose, model = _inference_only(monkeypatch, entered)
+    walks, modes = [], []
+    model.named_modules = lambda: walks.append(1) or [("", model)]
+    model.eval = lambda: modes.append("eval") or setattr(model, "training", False)
+    model.train = lambda mode = True: modes.append(("train", mode)) or setattr(model, "training", mode)
+    model.training = True
+    with generate_module.generation_mode(model, call = ("batch", "speculative")):
+        assert model.training is False
+    assert model.training is True
+    model.training = False
+    with generate_module.generation_mode(model, call = ("batch", "speculative")):
+        pass
+    assert len(walks) == 1 and len(entered) == 3 and modes.count("eval") == 1
+    inference.invalidate_inference_scopes(model)
+    assert vars(model)[inference._RESIDENT_SCOPES].modules is None
+    for _ in range(2):
+        with generate_module.generation_mode(model, call = ("batch", "speculative")):
+            pass
+    assert modes.count("eval") == 2
+    inference.invalidate_inference_scopes(model)
+    with compose(model, ("batch", "speculative")):
+        pass
+    assert modes.count("eval") == 3
+
+
+def test_an_inference_only_model_leaves_its_idle_scopes_before_a_generation_inside_another(monkeypatch):
+    entered = []
+    inference, compose, model = _inference_only(monkeypatch, entered)
+    other = types.SimpleNamespace(training = False, named_modules = lambda: [])
+    with compose(other, ()), compose(model, "batch"):
+        pass
+    with compose(model, ("batch", "speculative")):
+        pass
+    assert [name for name, _ in entered[3:]] == [
+        "every", "int8", "exit int8", "exit drafted", "exit every", "every", "int8", "exit int8", "exit every",
+        "exit int8", "exit every", "every", "drafted", "int8"]
+
+
+@pytest.mark.parametrize("outer", ["another model's generation", "a guard held directly"])
+def test_kept_scopes_hold_what_they_set_when_first_entered_inside_another_scope(monkeypatch, outer):
+    from unsloth_zoo.mlx import inference
+
+    checks, caller, seen = contextvars.ContextVar("checks", default = None), contextvars.ContextVar("caller", default = None), []
+
+    # As Int8's checks do, sets its guard only where no outer generation did.
+    @contextlib.contextmanager
+    def guard(model, *args, _modules):
+        token = checks.set(True) if checks.get() is None else None
+        try:
+            yield model
+        finally:
+            if token is not None:
+                checks.reset(token)
+
+    monkeypatch.setattr(inference, "INFERENCE_SCOPES", [inference.InferenceScope(guard)])
+    marked, other = (types.SimpleNamespace(training = False, eval = lambda: None, named_modules = lambda: []) for _ in range(2))
+    inference.serve_inference_only(marked)
+    token = caller.set("outer")
+    with guard(other, _modules = ()) if outer == "a guard held directly" else inference.inference_scopes(other):
+        with inference.inference_scopes(marked):
+            seen.append((checks.get(), caller.get()))
+    caller.reset(token)
+    for _ in range(2):
+        with inference.inference_scopes(marked):
+            seen.append((checks.get(), caller.get()))
+    assert seen == [(True, "outer"), (True, None), (True, None)]
+    inference.release_inference_only(marked)
+
+
+def test_warm_inference_warms_an_inference_only_model_with_its_prefill_defaults(monkeypatch):
+    from unsloth_zoo.mlx import inference
+
+    warmed = []
+    monkeypatch.setattr(inference, "_warm_inference", lambda model, int8, ane, *rest: warmed.append((int8, ane)))
+    model = types.SimpleNamespace(training = False, eval = lambda: None, named_modules = lambda: [])
+    inference.serve_inference_only(model, int8_prefill = True, ane_prefill = False)
+    inference.warm_inference(model)
+    inference.warm_inference(model, ane_prefill = True)
+    assert warmed == [(True, False), (True, True)]
+
+
+def test_an_inference_only_model_bounds_tap_requests_by_each_generation(monkeypatch):
+    from unsloth_zoo.mlx import inference
+
+    def request(outer = None):
+        return types.SimpleNamespace(outer = outer, released = False, recording = {}, recorded = [])
+
+    monkeypatch.setattr(inference, "INFERENCE_SCOPES", [inference.InferenceScope(
+        lambda model, *args, _modules: inference._exact_forwards(model, (), _modules))])
+    model = types.SimpleNamespace(training = False, eval = lambda: None, named_modules = lambda: [])
+    inference.serve_inference_only(model)
+    inference._VERIFY_STATE.tap_request = None
+    for _ in range(2):
+        with inference.inference_scopes(model, "batch"):
+            left = inference._VERIFY_STATE.tap_request = request()
+        assert left.released and inference._VERIFY_STATE.tap_request is None
+    live = inference._VERIFY_STATE.tap_request = request()
+    inference.invalidate_inference_scopes(model)
+    assert not live.released and inference._VERIFY_STATE.tap_request is live
+    inference._VERIFY_STATE.tap_request = None
+
+
 @pytest.mark.parametrize("int8_prefill,ane_prefill", [(None, None), (True, False)])
-def test_warm_inference_generates_greedily_under_the_prefill_decisions(int8_prefill, ane_prefill):
+def test_warm_inference_generates_greedily_under_the_prefill_decisions(monkeypatch, int8_prefill, ane_prefill):
+    import gc
     from unsloth_zoo.mlx.inference import warm_inference
 
-    calls = []
-    warm_inference(types.SimpleNamespace(generate = lambda prompt, **kwargs: calls.append((prompt.tolist(), kwargs))),
+    calls, events = [], []
+    monkeypatch.setattr(gc, "collect", lambda *args, **kwargs: events.append("gc") or 0)
+    warm_inference(types.SimpleNamespace(generate = lambda prompt, **kwargs: (calls.append((prompt.tolist(), kwargs)), events.append("gen"))),
                    int8_prefill = int8_prefill, ane_prefill = ane_prefill)
     assert calls == [([list(range(1, 65))], {"max_tokens": 2, "do_sample": False, "int8_prefill": int8_prefill,
                                               "ane_prefill": ane_prefill, "fast_verify": None})]
+    assert events == ["gen", "gc"]
 
 
 def test_cache_layout_tells_quantized_packings_apart():
@@ -2436,16 +3217,17 @@ def test_target_head_runs_more_rows_than_one_lane_launch_in_fp32_launches(monkey
     w, scales, biases = head["weight"], head["scales"], head["biases"]
     signature = (mx.bfloat16, w.dtype, w.shape, scales.dtype, scales.shape, biases.dtype, biases.shape, 64, 4, head.mode)
     # A dict attribute on an mlx Module lands in its state, not __dict__, where the head reads admissions.
-    head.__dict__["_unsloth_lane_qmm_ready"] = {(1, rows, 64): (None, signature) for rows in (32, 8)}
+    key = lambda rows: inference._lane_ready_shape((1, rows, 64))
+    head.__dict__["_unsloth_lane_qmm_ready"] = {key(rows): (None, signature) for rows in (32, 8)}
     fp32 = inference._TargetHeadFP32(head, ())
     x = mx.ones((2, 20, 64), dtype = mx.bfloat16)
     y = fp32(x)
     assert launches == [32, 8] and y.dtype == mx.float32 and y.shape == (2, 20, 16)
     # A launch shape not yet admitted keeps the whole call on the stock head, never mixed precisions.
-    del head.__dict__["_unsloth_lane_qmm_ready"][(1, 8, 64)]
+    del head.__dict__["_unsloth_lane_qmm_ready"][key(8)]
     launches.clear()
     assert fp32(x).dtype == mx.bfloat16 and launches == [32]
-    head.__dict__["_unsloth_lane_qmm_ready"][(1, 4, 64)], head._unsloth_lane_verify_scopes = (None, signature), 1
+    head.__dict__["_unsloth_lane_qmm_ready"][key(4)], head._unsloth_lane_verify_scopes = (None, signature), 1
     for low in (3, 4):
         monkeypatch.setattr(inference, "_LANE_LOW_ROWS", low)
         launches.clear()
@@ -2479,13 +3261,13 @@ def test_shared_prefixes_live_only_while_their_rows_can_decode(monkeypatch, layo
 
         rows_in_flight = property(lambda self: len(self.rows))
 
-        def prefill_prompt(self, ids):
+        def prefill_prompt(self, ids, progress=None):
             prefix = Prefix(ids)
             alive.add(prefix)
             peak[0] = max(peak[0], len(alive))
             return prefix
 
-        def add(self, request, prefix=None):
+        def add(self, request, prefix=None, progress=None):
             added.append((tuple(request.prompt_token_ids), prefix and prefix.ids))
             self.rows.append(prefix)
 
@@ -2536,3 +3318,16 @@ def test_batched_draws_match_per_row_samplers_on_either_reduction_route(monkeypa
     for _ in range(20):
         keys, drawn = engine._draw_rows(keys, logprobs, 0.9)
         assert drawn.tolist() == [alone[row](logprobs[row:row + 1]).item() for row in range(3)]
+
+
+def test_overlapped_prefill_leaves_an_mlx_vlm_without_ar_generate_step_alone(monkeypatch):
+    # A generate.ar without generate_step (the Linux mlx simulation's stub) must leave dispatch alone, not raise on load.
+    from unsloth_zoo.mlx import generate as zoo_generate
+
+    own_step = object()
+    dispatch = types.ModuleType("mlx_vlm.generate.dispatch")
+    dispatch.generate_step = own_step
+    monkeypatch.setitem(sys.modules, "mlx_vlm.generate.ar", types.ModuleType("mlx_vlm.generate.ar"))
+    monkeypatch.setitem(sys.modules, "mlx_vlm.generate.dispatch", dispatch)
+    zoo_generate.install_overlapped_prefill()
+    assert dispatch.generate_step is own_step

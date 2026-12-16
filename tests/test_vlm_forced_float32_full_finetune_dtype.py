@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""fp16 full finetuning on T4/V100 (no bfloat16): forced fp16 RMSNorms broke fp32-weight matmuls, linears and SDPA in
-Gemma3/Gemma4-VL with Half vs float; CPU test; fp16 LoRA weights must stay bit-for-bit unchanged."""
+"""fp16 full finetune: forced fp16 norms broke fp32 matmuls; fp16 LoRA weights must stay bit-for-bit."""
 
 from __future__ import annotations
 
@@ -107,6 +106,8 @@ def test_gemma3_projector_float32_full_finetune(forced):
     gemma_patches.patch_Gemma3RMSNorm()
     _apply(gemma_patches, "patch_Gemma3MultiModalProjector")
     projector, vision_outputs = _gemma3_projector(torch.float32)
+    # Every Gemma 3 load pins its norms to float32 (UNSLOTH_HIGH_PRECISION_LAYERNORM); only those take the forced norm.
+    projector.mm_soft_emb_norm._pre_set_compute_dtype = torch.float32
     # The forced norm really does hand the matmul fp16: the crash precondition.
     assert projector.mm_soft_emb_norm(torch.randn(1, 4, 16)).dtype == torch.float16
 

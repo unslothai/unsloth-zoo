@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU-only offloaded checkpoint shim tests, so they also run on macOS and Windows; the GPU counterpart with real
-pinned-buffer offload is test_offloaded_checkpoint_rng.py."""
+"""CPU-only so they run on macOS and Windows; the GPU twin is test_offloaded_checkpoint_rng.py."""
 import functools
 import inspect
 
@@ -244,8 +243,7 @@ def test_use_reentrant_false_is_accepted_and_ignored(gc_module):
 
 @pytest.mark.parametrize("initial", [None, []], ids = ["unpatched-to-None", "import-time-empty-list"])
 def test_buffers_are_reinitialised_when_absent(gc_module, monkeypatch, initial):
-    """unpatch nulls the buffers, so None - not [] - is the normal starting state; at import CPU_BUFFERS
-    is [] and GPU_BUFFERS None. GPU_BUFFERS is the sentinel (both reset it to None)."""
+    """Buffers reinit when absent: None (not []) is the normal starting state after unpatch."""
     monkeypatch.setattr(gc_module, "CPU_BUFFERS", initial, raising = False)
     monkeypatch.setattr(gc_module, "GPU_BUFFERS", None, raising = False)
     called = []
@@ -291,12 +289,27 @@ def test_offloaded_shim_now_agrees_with_unsloth_checkpoint(gc_module):
             torch.testing.assert_close(got, want)
 
 
-def test_plain_shim_still_ignores_the_flag_as_documented(gc_module):
-    """Unsloth_Gradient_Checkpointer has no such slot, so it redraws the mask; deliberate per _TORCH_CHECKPOINT_KEYWORDS_LITERAL and now the only shim like that."""
+def test_plain_shim_preserves_rng_state_like_torch(gc_module):
     reference = _rng_run(pristine())
-    actual    = _rng_run(gc_module.unsloth_gradient_checkpoint)
-    assert not torch.allclose(actual[1], reference[1]), \
-        "unsloth_gradient_checkpoint now preserves RNG - update the deliberate-drop comment"
+    for got, want in zip(_rng_run(gc_module.unsloth_gradient_checkpoint), reference):
+        torch.testing.assert_close(got, want)
+    torch.manual_seed(5)
+    h = torch.randn(4, 16, requires_grad = True)
+    out = gc_module.unsloth_gradient_checkpoint(
+        lambda a: torch.nn.functional.dropout(a, p = 0.3, training = True), h, use_reentrant = True,
+    )
+    after_forward = torch.get_rng_state()
+    out.sum().backward()
+    assert torch.equal(torch.get_rng_state(), after_forward)
+
+
+def test_plain_shim_preserve_rng_state_false_redraws(gc_module):
+    torch.manual_seed(808)
+    h = torch.randn(4, 16, requires_grad = True)
+    block = lambda a: torch.nn.functional.dropout(a * 1.5, p = 0.3, training = True)
+    out = gc_module.unsloth_gradient_checkpoint(block, h, use_reentrant = True, preserve_rng_state = False)
+    out.sum().backward()
+    assert not torch.equal((out != 0), (h.grad != 0))
 
 
 def test_tuple_output_with_a_non_tensor_member(gc_module):
@@ -347,9 +360,7 @@ def test_public_signature_is_unchanged(gc_module):
 
 @pytest.fixture
 def restore_checkpoint_patches(monkeypatch):
-    """Patch rebinds transformers.modeling_utils.checkpoint and sets UNSLOTH_PATCHED; restoring only torch's checkpoint
-    left transformers on the offloaded shim for the whole worker, which made test_gemma4_unified_forced_float32's
-    backward die allocating pinned host memory on CPU runners."""
+    """Restores transformers' checkpoint too; a leftover shim broke test_gemma4_unified_forced_float32."""
     import transformers.modeling_utils
 
     monkeypatch.setattr(torch.utils.checkpoint, "checkpoint", torch.utils.checkpoint.checkpoint)

@@ -86,7 +86,7 @@ def _run_packed_block(hidden_states = False, need_entropy = False):
             rr.chunked_hidden_states_selective_log_softmax,
         "chunked_selective_log_softmax": rr.chunked_selective_log_softmax,
         "_refresh_lm_head": lambda: None, "_fp32_bind": lambda entropy = False: None, "lm_head_bias": None,
-        "_fused_route": False, "_fused_pack": None, "_pg_layout": None,
+        "_fused_route": False, "_fused_pack": None, "_pg_layout": None, "_sc_ids": None,
         "create_completion_attention_mask": rr.create_completion_attention_mask,
         "device_synchronize": lambda *a, **k: None,
         # Logging on (UNSLOTH_ENABLE_LOGGING): the block swallows its own exceptions, so its log line is the only record of why the packed path was rejected.
@@ -107,6 +107,7 @@ def _run_packed_block(hidden_states = False, need_entropy = False):
         "pixel_values": None, "token_type_ids": None, "mm_token_type_ids": None,
         "_pg_skip_pack": False,
         "pad_eos_rows": None,   # pad != eos here
+        "prompt_real_mask": None,   # no pad-id prompt tokens here
         "logit_scale_multiply": 0.0, "logit_scale_divide": 0.0,
         "logit_softcapping": 0.0, "temperature": 1.0,
         "_need_entropy": need_entropy,

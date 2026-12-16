@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""VESPO gamma weights: TRL parity without rollout_rs, and a rollout_rs rejected token leaves the
-sequence weight (verl response_mask *= keep) instead of moving the kept tokens' gradients."""
+"""VESPO gamma: TRL parity w/o rollout_rs; rejected token leaves seq weight, not kept grads."""
 import math
 
 import pytest
@@ -61,11 +60,14 @@ def _trl_is_ratio(old, sampling, mask, mode, clip):
 
 
 def _trl_vespo(new, old, mask, adv, is_ratio, beta = 0.0, ref = None, normalizer = None):
-    """TRL GRPOTrainer._compute_loss, loss_type="vespo", in float64."""
+    """TRL >= 1.18 GRPOTrainer._compute_loss, loss_type="vespo", in float64: vespo_mask = mask * (ratio > 0)."""
     m = mask.double()
     a = adv.double().unsqueeze(1)
-    phi = gamma(advantages = a, log_ratio_per_token = new - old, mask = m, importance_sampling_ratio = is_ratio, **VESPO)
-    per_token = -phi * a * new
+    vm = m if is_ratio is None else m * (is_ratio > 0)
+    # A dropped token's IS factor is neutral, so TRL < 1.18 get_gamma_weights (unmasked log ratio sum) agrees.
+    isr = None if is_ratio is None else torch.where(is_ratio > 0, is_ratio, 1.0)
+    phi = gamma(advantages = a, log_ratio_per_token = new - old, mask = vm, importance_sampling_ratio = isr, **VESPO)
+    per_token = -phi * a * new * vm
     if beta != 0.0:
         d = ref - new
         per_token = per_token + beta * (torch.exp(d) - d - 1)
@@ -105,7 +107,7 @@ def _grad(fn, new):
 @pytest.mark.parametrize("level", ["token", "sequence"])
 @pytest.mark.parametrize("beta", [0.0, 0.04])
 def test_vespo_without_rollout_rs_matches_trl(seed, mode, clip, level, beta):
-    # TRL's own token_mask keeps every completion token in the gamma sum (IS factor 0 -> log 1e-8).
+    # token_mask drops a rejected token from the gamma sum and the policy term, not its whole row.
     ref, new, old, sampling, mask, adv = _data(seed)
     is_ratio = _trl_is_ratio(old, sampling, mask, mode, clip)
     if mode == "token_mask":

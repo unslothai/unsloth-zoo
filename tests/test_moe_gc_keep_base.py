@@ -40,6 +40,7 @@ def _clean(monkeypatch):
     for name in _ENV:
         monkeypatch.delenv(name, raising = False)
     monkeypatch.setenv("UNSLOTH_MOE_SELECTIVE_DEQUANT", "0")
+    monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "0")   # unset is fused auto on sm120 (no fold / kept base there)
     MU._TRITON_GROUPED_MM_POLICY.clear()
     KB.KEEP_BASE_STATS.clear()
     KB._ORDER.clear()
@@ -245,8 +246,7 @@ def test_with_lora_fold(monkeypatch, nf4):
 
 @needs_gpu
 def test_nf4_auto_above_cap_takes_kept_path(monkeypatch):
-    """UNSLOTH_MOE_NF4_FUSED=auto in eager: above the row cap the regular dequant path runs (so the kept base and the
-    LoRA fold apply), at or below it the fused NF4 GEMM does."""
+    """UNSLOTH_MOE_NF4_FUSED=auto in eager: above row cap dequant (kept path); else fused GEMM"""
     pytest.importorskip("bitsandbytes")
     from unsloth_zoo.temporary_patches import moe_nf4_grouped as NF
     if not NF._device_ok(torch.device("cuda"), "auto"):
@@ -281,9 +281,7 @@ class _Headroom(nn.Module):
 @needs_gpu
 @pytest.mark.parametrize("fold", ["0", "1"])
 def test_auto_dequant_chunk_decision_is_per_checkpoint_call(monkeypatch, fold):
-    """Two QLoRA layers on one card, the first with headroom (whole stack: kept base, LoRA fold), the second short
-    (chunked). Each layer's replay takes its own first pass's decision, so it runs the same plan and its output is
-    bitwise the first pass's; a device-wide verdict would chunk the first layer's replay after the second's."""
+    """Each replay reuses its own first-pass chunk decision (bitwise), not a device-wide one"""
     pytest.importorskip("bitsandbytes")
     for name in ("UNSLOTH_MOE_SELECTIVE_DEQUANT", "UNSLOTH_MOE_DEQUANT_CHUNK_EXPERTS", "UNSLOTH_MOE_DEQUANT_MAX_MB"):
         monkeypatch.delenv(name, raising = False)

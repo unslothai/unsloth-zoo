@@ -140,8 +140,7 @@ def _quantize_like(engine_model, model):
 
 
 def _counterpart(engine_model, model):
-    """The part of ``model`` laid out like ``engine_model``: itself, or its language model when the engine serves a
-    multimodal checkpoint with a text-only mlx-lm model that names its weights without ``language_model.``."""
+    """Model, or its language_model when mlx-lm names weights without ``language_model.``."""
     paths = {path for path, _ in engine_model.named_modules()}
     for part in (model, getattr(model, "language_model", None)):
         if part is not None and paths <= {path for path, _ in part.named_modules()}:
@@ -169,8 +168,7 @@ def _share_weights(engine_model, model):
 
 @contextlib.contextmanager
 def _in_process_engine_loads(model):
-    """While an in-process engine starts, its mlx-lm / mlx-vlm model (and Gemma 4's vision sidecar) takes the training
-    model's weights instead of a second copy, and skips Unsloth's class-level gradient checkpointing."""
+    """While an engine loads: reuse training weights, skip class-level gradient checkpointing."""
     try:
         import vllm_metal.v1.model_lifecycle as lifecycle
     except ImportError:
@@ -377,13 +375,13 @@ def save_lora(model, save_directory):
     return target
 
 
-def _peft_dir(path):
+def _peft_dir(path, model_type=None):
     if not os.path.isdir(path):
         raise FileNotFoundError(f"Unsloth MLX: no LoRA adapter directory at {path!r}; save one with model.save_lora first.")
     if detect_adapter_format(path) == "peft":
         return path
     converted = os.path.join(_scratch_dir(), "peft")
-    convert_mlx_dir_to_peft(path, converted)
+    convert_mlx_dir_to_peft(path, converted, model_type=model_type)
     return converted
 
 
@@ -408,7 +406,9 @@ def load_lora(model, save_directory=None, load_tensors=False, lora_request_id=No
     else:
         if save_directory is None:
             raise ValueError("Unsloth MLX: load_lora needs save_directory unless load_tensors=True.")
-        path = _peft_dir(os.path.abspath(os.fspath(save_directory)))
+        config = getattr(model, "config", None)
+        model_type = config.get("model_type") if isinstance(config, dict) else getattr(config, "model_type", None)
+        path = _peft_dir(os.path.abspath(os.fspath(save_directory)), model_type or getattr(model, "model_type", None))
     # Every call advances the counter, explicit ids included, as on CUDA.
     request_id = next(_LORA_IDS)
     if lora_request_id is not None:

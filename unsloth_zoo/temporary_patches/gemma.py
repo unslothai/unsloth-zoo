@@ -52,9 +52,8 @@ _UNSLOTH_FLEX_ATTENTION_DISABLED = os.environ.get("UNSLOTH_ENABLE_FLEX_ATTENTION
 
 
 def _storage_only_float_dtypes():
-    """Float8 dtypes are storage formats, not compute dtypes: is_floating_point is True, but transformers' FP8Linear /
-    FbgemmFp8Linear take bfloat16 or float16 and do their own scaled quantization; looked up by name so a torch that
-    predates one (or adds one) neither raises nor stops excluding it."""
+    """Float8 dtypes are storage formats, not compute (is_floating_point is True); looked up by name
+    so a torch missing or adding one neither raises nor stops excluding it."""
     names = ("float8_e4m3fn", "float8_e4m3fnuz", "float8_e5m2", "float8_e5m2fnuz",
              "float8_e8m0fnu")
     return frozenset(
@@ -67,9 +66,8 @@ _STORAGE_ONLY_FLOAT_DTYPES = _storage_only_float_dtypes()
 
 
 def _linear_boundary_dtype(module, *attr_names):
-    """Dtype the projections expect, read from the first float weight that does the multiply (a hard-coded float16
-    breaks full-finetune fp32 weights); quant_state weights never answer, since their dtype is only the
-    bnb_4bit_quant_storage; None means leave the activation alone, not float16."""
+    """Projection dtype from the first float weight (hard-coded fp16 breaks fp32); quant_state
+    weights skipped (dtype is only bnb_4bit_quant_storage); None means no cast, not fp16."""
     for name in attr_names:
         module_or_param = getattr(module, name, None)
         if module_or_param is None: continue
@@ -93,8 +91,7 @@ pass
 
 
 def _to_forced_output_dtype(x, dtype):
-    """Downcasts a forced float32 reduction before its output projection; None means float16, not identity: on 4bit
-    QLoRA nothing answers and Linear4bit echoes the input dtype. Kept separate from _to_boundary_dtype."""
+    """Forced fp32 output downcast; None means float16 since 4bit QLoRA echoes the input dtype."""
     if dtype is None: dtype = torch.float16
     if x.dtype == dtype: return x
     return x.to(dtype)
@@ -102,8 +99,7 @@ pass
 
 
 def _publish_boundary_helpers(modeling_module):
-    """Publish the boundary helpers into transformers' modeling_gemma3: compiled forwards are rebuilt from source and
-    import free names from there, else NameError on first run."""
+    """Publish helpers to modeling_gemma3: compiled forwards import free names, else NameError."""
     publish_to_modeling_module(
         modeling_module,
         _linear_boundary_dtype  = _linear_boundary_dtype,
@@ -123,8 +119,7 @@ def _other_family_load():
 pass
 
 
-# Forced float32 patches with no generic counterpart: stash the original once (a re-stash
-# would record our own forward) so a later flag "0" load can undo them.
+# Stash the original once (a re-stash records our forward) so a later flag "0" load can undo it.
 def _patch_forced_float32(target_obj, attr_name, new_func, **kwargs):
     stashed = _get_unique_storage_name(target_obj, attr_name) in vars(target_obj)
     return patch_function(target_obj, attr_name, new_func, store_original = not stashed, **kwargs)
@@ -190,6 +185,73 @@ def _gemma3_rms_norm(x, weight, eps, out_dtype):
     return output_fp32.to(out_dtype)
 
 
+def _gemma3_prepare_compile(prepare):
+    """Compile prepare() with emulate_precision_casts (when supported) so no-grad calls round like grad calls."""
+    from packaging.version import Version
+    from .common import UNSLOTH_COMPILE_DISABLE, _compile_or_fall_back, torch_compile_options
+    try:
+        import torch._inductor.config as inductor_config
+        # torch 2.6 has emulate_precision_casts but its value range analysis rejects it; require 2.7.
+        exact = hasattr(inductor_config, "emulate_precision_casts") and Version(Version(torch.__version__).base_version) >= Version("2.7.0")
+    except Exception:
+        exact = False
+    if UNSLOTH_COMPILE_DISABLE or not exact or os.environ.get("UNSLOTH_GEMMA3_PREPARE_EXACT_CASTS", "1") == "0":
+        return torch_compile(prepare, fullgraph = True, dynamic = True)
+    options = {**torch_compile_options, "emulate_precision_casts": True}
+    return _compile_or_fall_back(prepare, fullgraph = True, dynamic = True, options = options)
+
+
+def _gemma3_norm_offloaded(norm, x):
+    weight = getattr(norm, "weight", None)
+    if not isinstance(weight, torch.Tensor) or weight.device != x.device: return True
+    if norm._forward_pre_hooks: return True
+    if "forward" not in vars(norm): return False
+    # AlignDevicesHook without offload only moves inputs/outputs; weights stay resident, so compiled prepare() is valid.
+    hook = getattr(norm, "_hf_hook", None)
+    hooks = getattr(hook, "hooks", None) or (hook,)
+    return not all(type(h).__name__ == "AlignDevicesHook" and getattr(h, "offload", True) is False for h in hooks)
+
+
+def _gemma3_use_norm_modules(attn, query_states, key_states):
+    # Under an outer compile keep the traced path: these checks would only add guards.
+    if torch.compiler.is_compiling(): return False
+    return _gemma3_norm_offloaded(attn.q_norm, query_states) or _gemma3_norm_offloaded(attn.k_norm, key_states)
+
+
+def _gemma3_prepare_through_norms(
+    attn, apply_rotary_pos_emb, query_states, key_states, value_states,
+    query_hidden_shape, kv_hidden_shape, position_embeddings, attention_mask, forced_float32,
+):
+    """Eager prepare() that calls q_norm / k_norm so their offload hooks onload the weights; same math as prepare()."""
+    if not (isinstance(position_embeddings, tuple) and len(position_embeddings) == 2):
+        raise ValueError("Position embeddings not provided as (cos, sin) tuple to Gemma3Attention")
+    query_states = query_states.view(query_hidden_shape)
+    key_states   = key_states.view(kv_hidden_shape)
+    value_states = value_states.view(kv_hidden_shape)
+    if forced_float32:
+        query_states, key_states, value_states = (t.to(torch.float32) for t in (query_states, key_states, value_states))
+    query_states, key_states, value_states = (t.transpose(1, 2) for t in (query_states, key_states, value_states))
+    query_states = attn.q_norm(query_states)
+    key_states   = attn.k_norm(key_states)
+    cos, sin = position_embeddings
+    if forced_float32:
+        fp16_max = torch.finfo(torch.float16).max
+        query_states = torch.clamp(query_states.to(torch.float32), min = -fp16_max, max = fp16_max).to(torch.float16).to(torch.float32)
+        key_states   = torch.clamp(key_states.to(torch.float32),   min = -fp16_max, max = fp16_max).to(torch.float16).to(torch.float32)
+        cos, sin = cos.to(torch.float32), sin.to(torch.float32)
+    query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos = cos, sin = sin)
+    if isinstance(attention_mask, torch.Tensor) and attention_mask.dtype != torch.bool:
+        attention_mask = attention_mask.to(torch.float32 if forced_float32 else query_states.dtype)
+    return (
+        query_states.contiguous(),
+        key_states.contiguous(),
+        value_states.contiguous(),
+        cos,
+        sin,
+        attention_mask,
+    )
+
+
 def _make_gemma3_attn_forwards(forward_function, has_cache_position):
     """Build the past_key_value / past_key_values forward variants."""
     functions = []
@@ -222,15 +284,13 @@ def _fix_double_bos_and_pad(
     return_mm_token_type_ids, padding, padding_side, return_tensors,
     max_length = None, pad_to_multiple_of = None, model_max_length = None,
 ):
-    # Gemma3 doubles BOS (chat template plus tokenizer): strip the duplicate per row and in every per-token field, then
-    # re-pad so ragged rows stack; honours do_not_pad, max_length, model max, pad_to_multiple_of and return_tensors=None
-    # lists.
+    # Gemma3 doubles BOS (chat template + tokenizer): strip per row and per-token fields, re-pad;
+    # honours do_not_pad, max_length, model max, pad_to_multiple_of, return_tensors=None lists.
     n_rows = len(text_inputs["input_ids"])
     input_lens = [len(x) for x in text_inputs["input_ids"]]
     double_bos = [bos_token_id, bos_token_id]
     strip = [x[:2] == double_bos for x in text_inputs["input_ids"]]
-    # Only fields whose rows match input_ids row lengths are token aligned, keeping other outputs out of the per-row
-    # strip/pad; overflowing_tokens is excluded by name since a tail can match a row length.
+    # Only input_ids-length fields are per-token; overflowing_tokens is excluded by name.
     non_aligned = {"overflowing_tokens", "overflow_to_sample_mapping", "num_truncated_tokens", "length"}
     per_token_keys = [
         k for k, v in text_inputs.items()
@@ -271,14 +331,8 @@ pass
 
 
 def _resolve_Gemma3ProcessorKwargs():
-    """Gemma3ProcessorKwargs without touching transformers' deprecated alias.
-
-    transformers 5.23 turned `Gemma3ProcessorKwargs` into a module `__getattr__`
-    alias of `ProcessingKwargs` that emits a FutureWarning on every access, and
-    5.29 removes it. Use the real class when the module still defines it
-    (4.57.6 .. 5.22, it carries the Gemma 3 `_defaults`), else `ProcessingKwargs`,
-    which is exactly what the alias resolves to.
-    """
+    """Use real Gemma3ProcessorKwargs (has Gemma 3 _defaults) for 4.57.6-5.22; else
+    ProcessingKwargs, avoiding the 5.23+ alias that warns on every access; 5.29 removes it."""
     import transformers.models.gemma3.processing_gemma3 as processing_gemma3
     kwargs_class = vars(processing_gemma3).get("Gemma3ProcessorKwargs", None)
     if kwargs_class is not None:
@@ -577,11 +631,38 @@ def patch_Gemma3TextScaledWordEmbedding():
             weight = self.weight,
             padding_idx = self.padding_idx,
         )
+        # Forced float32 loads never keep bf16 weights; a bf16 one is a model loaded outside Unsloth in this process.
+        if self.weight.dtype == torch.bfloat16:
+            return input_embeds * self.embed_scale.to(self.weight.dtype)
         return input_embeds.to(torch.float32) * self.embed_scale
     pass
     _patch_forced_float32(transformers.models.gemma3.modeling_gemma3.Gemma3TextScaledWordEmbedding, "forward", forward, fullgraph = True)
 pass
 TEMPORARY_PATCHES.append(patch_Gemma3TextScaledWordEmbedding)
+
+
+def patch_Gemma3TextConfig_bidirectional_window():
+    # Bidirectional init sets sliding_window = w // 2 + 1; saving that converted value halves the window on
+    # every reload (512 -> 257 -> 129), so serialize the original, as transformers 5 does.
+    try:
+        from transformers.models.gemma3.configuration_gemma3 import Gemma3TextConfig
+    except Exception as e:
+        return raise_error("Gemma3TextConfig", e)
+    if "to_dict" in Gemma3TextConfig.__dict__:
+        return
+    if "use_bidirectional_attention" not in inspect.signature(Gemma3TextConfig.__init__).parameters:
+        return
+
+    def to_dict(self):
+        output = super(Gemma3TextConfig, self).to_dict()
+        window = output.get("sliding_window")
+        if getattr(self, "use_bidirectional_attention", False) and isinstance(window, int):
+            output["sliding_window"] = (window - 1) * 2
+        return output
+    to_dict._unsloth_patched = True
+    Gemma3TextConfig.to_dict = to_dict
+pass
+TEMPORARY_PATCHES.append(patch_Gemma3TextConfig_bidirectional_window)
 
 
 # Module-level so `torch.finfo` stays out of the graph.
@@ -630,11 +711,20 @@ def patch_Gemma3RMSNorm():
         flatten_for_elementwise_norm = flatten_for_elementwise_norm,
         unwrap_norm_weight           = unwrap_norm_weight,
         _gemma3_rms_norm_float32     = _gemma3_rms_norm_float32,
+        _gemma3_rms_norm_generic     = _gemma3_rms_norm_generic,
     )
 
     def forward(self, x): # x can be fp32 (from embeddings) or fp16 (from MLP/Attn)
         x_2d, shape = flatten_for_elementwise_norm(x)
-        out = _gemma3_rms_norm_float32(x_2d, unwrap_norm_weight(self.weight), self.eps)
+        weight = unwrap_norm_weight(self.weight)
+        # A forced float32 load leaves norm weights fp16, or fp32 pinned by `_pre_set_compute_dtype`
+        # (UNSLOTH_HIGH_PRECISION_LAYERNORM, set for every Gemma 3 load). Any other norm belongs to a model
+        # loaded without Unsloth later in this process; the class patch is global, so it keeps the input
+        # dtype as transformers does (else fp16 meets its bf16 / fp32 lm_head).
+        if weight.dtype == torch.float16 or getattr(self, "_pre_set_compute_dtype", None) is torch.float32:
+            out = _gemma3_rms_norm_float32(x_2d, weight, self.eps)
+        else:
+            out = _gemma3_rms_norm_generic(x_2d, weight, self.eps)
         return out.reshape(shape)
     pass
     # No `fullgraph`: the kernel is the compiled unit; compiling this wrapper too
@@ -731,11 +821,9 @@ def patch_Gemma3Attention():
         return raise_error("Gemma3Attention.forward", e)
 
     _publish_boundary_helpers(transformers.models.gemma3.modeling_gemma3)
-    scaled_dot_product_attention = torch.nn.functional.scaled_dot_product_attention
-    scaled_dot_product_attention = torch.compiler.disable(scaled_dot_product_attention, recursive = True)
     torch_jit_is_tracing = torch.jit.is_tracing
     from .sdpa_gqa import make_gqa_sdpa
-    gqa_sdpa = make_gqa_sdpa(scaled_dot_product_attention)
+    gqa_sdpa = make_gqa_sdpa()
 
     def prepare(
         hidden_states,
@@ -787,7 +875,7 @@ def patch_Gemma3Attention():
             attn_mask_for_sdpa,
         )
     pass
-    prepare = torch_compile(prepare, fullgraph = True, dynamic = True)
+    prepare = _gemma3_prepare_compile(prepare)
 
     def forward_function(
         self,
@@ -849,7 +937,10 @@ def patch_Gemma3Attention():
             cos_fp32,
             sin_fp32,
             attn_mask_for_sdpa,
-        ) = prepare(
+        ) = _gemma3_prepare_through_norms(
+            self, apply_rotary_pos_emb, query_states_fp16, key_states_fp16, value_states_fp16,
+            query_hidden_shape, kv_hidden_shape, position_embeddings, attention_mask, forced_float32 = True,
+        ) if _gemma3_use_norm_modules(self, query_states_fp16, key_states_fp16) else prepare(
             hidden_states,
             query_states_fp16,
             key_states_fp16,
@@ -986,11 +1077,9 @@ def patch_Gemma3Attention_generic():
         return raise_error("Gemma3Attention.forward", e)
 
     _publish_boundary_helpers(transformers.models.gemma3.modeling_gemma3)
-    scaled_dot_product_attention = torch.nn.functional.scaled_dot_product_attention
-    scaled_dot_product_attention = torch.compiler.disable(scaled_dot_product_attention, recursive = True)
     torch_jit_is_tracing = torch.jit.is_tracing
     from .sdpa_gqa import make_gqa_sdpa
-    gqa_sdpa = make_gqa_sdpa(scaled_dot_product_attention)
+    gqa_sdpa = make_gqa_sdpa()
 
     def prepare(
         hidden_states,
@@ -1041,7 +1130,7 @@ def patch_Gemma3Attention_generic():
         )
     pass
     # We must patch RMSNorm as well since q_norm, k_norm can't be traced correctly!
-    prepare = torch_compile(prepare, fullgraph = True, dynamic = True)
+    prepare = _gemma3_prepare_compile(prepare)
 
     def forward_function(
         self,
@@ -1103,7 +1192,10 @@ def patch_Gemma3Attention_generic():
             cos_fp32,
             sin_fp32,
             attn_mask_for_sdpa,
-        ) = prepare(
+        ) = _gemma3_prepare_through_norms(
+            self, apply_rotary_pos_emb, query_states_fp16, key_states_fp16, value_states_fp16,
+            query_hidden_shape, kv_hidden_shape, position_embeddings, attention_mask, forced_float32 = False,
+        ) if _gemma3_use_norm_modules(self, query_states_fp16, key_states_fp16) else prepare(
             hidden_states,
             query_states_fp16,
             key_states_fp16,

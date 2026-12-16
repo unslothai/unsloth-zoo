@@ -41,8 +41,10 @@ def test_cpu_packing_supported_and_opt_out(monkeypatch):
     from unsloth_zoo.cpu import trainer
     trainer.cpu_packing_supported.cache_clear()
     from transformers import masking_utils
+    from packaging.version import Version
+    torch_2_6 = Version(torch.__version__.split("+")[0]) >= Version("2.6.0")
     expected = hasattr(masking_utils, "find_packed_sequence_indices") and \
-        getattr(masking_utils, "_is_torch_greater_or_equal_than_2_6", False)
+        getattr(masking_utils, "_is_torch_greater_or_equal_than_2_6", torch_2_6)
     assert trainer.cpu_packing_supported() == expected
     monkeypatch.setenv("UNSLOTH_CPU_PACKING", "0")
     trainer.cpu_packing_supported.cache_clear()
@@ -57,6 +59,26 @@ def test_cpu_packing_supported_and_opt_out(monkeypatch):
         assert (args.packing, args.padding_free, args.eval_packing) == (False, False, False)
     finally:
         monkeypatch.delenv("UNSLOTH_CPU_PACKING")
+        trainer.cpu_packing_supported.cache_clear()
+
+
+def test_packing_supported_without_the_torch_flag(monkeypatch):
+    """Missing flag (transformers 5.x dropped it) falls back to torch >= 2.6 rather than disabling packing."""
+    from unsloth_zoo.cpu import trainer
+    from transformers import masking_utils
+    from packaging.version import Version
+    if not hasattr(masking_utils, "find_packed_sequence_indices"):
+        pytest.skip("transformers without packed sequence masks")
+    torch_2_6 = Version(torch.__version__.split("+")[0]) >= Version("2.6.0")
+    try:
+        monkeypatch.delattr(masking_utils, "_is_torch_greater_or_equal_than_2_6", raising = False)
+        trainer.cpu_packing_supported.cache_clear()
+        assert trainer.cpu_packing_supported() is torch_2_6
+        monkeypatch.setattr(masking_utils, "_is_torch_greater_or_equal_than_2_6", False, raising = False)
+        trainer.cpu_packing_supported.cache_clear()
+        assert trainer.cpu_packing_supported() is False
+    finally:
+        monkeypatch.undo()
         trainer.cpu_packing_supported.cache_clear()
 
 
@@ -95,8 +117,7 @@ def test_packed_probe_flips_with_mask_support(monkeypatch):
 
 
 def test_small_logit_model_that_attends_across_examples_is_refused():
-    """OPT's decoder builds its mask without position_ids, so packed examples see each other. With a tiny init its
-    logits are small: the probe must still refuse it (no absolute pass from a scale floor)."""
+    """OPT's mask ignores position_ids; the probe must refuse it even with small logits."""
     from unsloth_zoo.cpu import trainer
     from transformers import OPTConfig, OPTForCausalLM
     torch.manual_seed(0)
@@ -108,8 +129,7 @@ def test_small_logit_model_that_attends_across_examples_is_refused():
 
 
 def test_padding_free_token_loss_matches_padded():
-    """Same examples, padded vs padding-free: the summed token loss and its gradient agree (the mean's divisor is
-    TRL's count, which in padded mode also counts each row's unshifted first label)."""
+    """Summed loss and grads agree padded vs padding-free; padded divisor counts first labels."""
     from unsloth_zoo.cpu import trainer
     if not trainer.cpu_packing_supported():
         pytest.skip("transformers / torch too old for packed SDPA masks")
@@ -154,12 +174,19 @@ def test_eval_packing_needs_a_padding_free_collator(monkeypatch, padding_free, p
 
 
 def test_eval_packing_collator_really_has_no_resets():
-    """The reason for the rule above: TRL's collator without padding_free emits an attention mask, no position_ids."""
+    """The reason for the rule above: before TRL 1.19 the collator without padding_free gives packed rows an attention
+    mask and no position_ids, so their examples attend across each other. TRL 1.19 resets position_ids for packed
+    rows (seq_lengths) itself; the rule is then only conservative, never unsafe."""
+    import trl
+    from packaging.version import Version
     from trl.trainer.sft_trainer import DataCollatorForLanguageModeling
     batch = DataCollatorForLanguageModeling(pad_token_id = 0, padding_free = False)(
         [{"input_ids": [5, 6, 7, 8, 9], "seq_lengths": [3, 2]}]
     )
-    assert "position_ids" not in batch and "attention_mask" in batch
+    if Version(trl.__version__).release < (1, 19):
+        assert "position_ids" not in batch and "attention_mask" in batch
+    else:
+        assert batch["position_ids"].tolist() == [[0, 1, 2, 0, 1]] and "attention_mask" not in batch
 
 
 @pytest.mark.parametrize("model", ["facebook/opt-125m", Path("/some/checkpoint")])

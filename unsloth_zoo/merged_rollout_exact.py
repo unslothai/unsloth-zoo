@@ -47,6 +47,7 @@ import threading
 from typing import List
 
 import torch
+from unsloth_zoo.rocm_build import is_rocm_torch
 
 try:
     import triton
@@ -78,6 +79,9 @@ def exact_merge_available(device, dtype = torch.bfloat16):
         try:
             _SELF_CHECK[key] = _self_check(torch.device("cuda", key[0]), dtype)
         except Exception as error:
+            from .utils import _is_out_of_memory
+            if _is_out_of_memory(error):
+                return False  # no verdict: the unfused path for now, checked again on the next call
             _SELF_CHECK[key] = repr(error)
     return _SELF_CHECK[key] is True
 pass
@@ -861,7 +865,7 @@ def exact_unfold(targets, stream = None):
                 after = check[1]
                 for dtype in (torch.int32, s.idx_dtype, torch.int16, torch.int64): _dummy(s.device, dtype)
                 group = members[id(s)]
-                if len(group) == len(s.tiles) and len(group) > 1 and torch.version.hip is None:
+                if len(group) == len(s.tiles) and len(group) > 1 and not is_rocm_torch(torch):
                     esc = _escape_table(s, group, idx, val, after)
                 else:
                     esc = _escape_slices(s, group, idx, val, after)

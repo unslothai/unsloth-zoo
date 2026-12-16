@@ -75,7 +75,6 @@ def test_token_logps_match_full_logits(multiply, divide, softcap, bias, chunk_si
     want = torch.autograd.grad((expected * upstream).sum(), params)
     for g, w in zip(got, want):
         torch.testing.assert_close(g, w, rtol = 0, atol = 1e-11)
-    # Off-mask positions get exactly zero gradient.
     assert got[0][~mask].abs().max() == 0
 
 
@@ -132,6 +131,7 @@ def test_out_of_memory_does_not_disable_float32_gemm(monkeypatch):
     monkeypatch.setattr(module, "_MM_OUT_DTYPE_OK", {})
     # ROCm torch skips the float32-output GEMM on purpose; the OOM path under test is the CUDA one.
     monkeypatch.setattr(module.torch.version, "hip", None)
+    monkeypatch.setattr(module.torch, "__version__", str(module.torch.__version__).split("+")[0] + ("+rocm7.13.0" if None else "+cu130"))
 
     def oom(*args, **kwargs):
         raise torch.cuda.OutOfMemoryError("CUDA out of memory")
@@ -196,8 +196,7 @@ def test_trainable_head_grad_over_vocab_slices(monkeypatch, dtype):
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_trainable_head_grad_has_no_head_sized_float32_temporaries(monkeypatch, dtype):
-    # A trainable half-precision head runs vocab sliced backward: float32 accumulators are one slice, so no head-sized
-    # tensor in another dtype; per chunk head-sized GEMM / cast copies would add GiBs of peak memory.
+    # Trainable half head: sliced backward avoids head-sized fp32 copies (GiBs of peak memory).
     from torch.utils._python_dispatch import TorchDispatchMode
     import unsloth_zoo.fused_losses.preference_loss as module
 

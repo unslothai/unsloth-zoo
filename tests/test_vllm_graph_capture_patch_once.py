@@ -73,7 +73,6 @@ def test_repeated_patch_wraps_capture_once(monkeypatch, version):
         collects.clear()
         result = runner().capture_model()
         assert result in ("captured", "captured_v0")
-        # gc.collect is suppressed while the original capture runs, and restored after.
         assert captures and captures[0] is not gc.collect
         assert gc.collect.__name__ == "collect"
         # Main ran this once per patch_vllm() call: 4 here.
@@ -112,11 +111,19 @@ def test_repeated_sleep_mode_patch_wraps_generate_once(monkeypatch):
     AsyncLLMEngine = type("AsyncLLMEngine", (_Engine,), {"vllm_config": engine_config})
     MemAllocator = type("CuMemAllocator", (), {})
     def stub(*args, **kwargs): return None
-    monkeypatch.setitem(sys.modules, "vllm.device_allocator", types.ModuleType("vllm.device_allocator"))
-    monkeypatch.setitem(sys.modules, "vllm.device_allocator.cumem", types.SimpleNamespace(
+    # A full package chain: `import vllm.device_allocator.cumem as m` imports `vllm` itself first, so stubbing
+    # only the leaf modules fails with "No module named 'vllm'" wherever vLLM is not installed.
+    vllm_pkg = types.ModuleType("vllm")
+    allocator_pkg = types.ModuleType("vllm.device_allocator")
+    cumem = types.ModuleType("vllm.device_allocator.cumem")
+    cumem.__dict__.update(
         CuMemAllocator = MemAllocator, AllocationData = object,
         unmap_and_release = stub, create_and_map = stub, libcudart = None,
-    ))
+    )
+    vllm_pkg.device_allocator, allocator_pkg.cumem = allocator_pkg, cumem
+    monkeypatch.setitem(sys.modules, "vllm", vllm_pkg)
+    monkeypatch.setitem(sys.modules, "vllm.device_allocator", allocator_pkg)
+    monkeypatch.setitem(sys.modules, "vllm.device_allocator.cumem", cumem)
     monkeypatch.setitem(sys.modules, "vllm.utils", types.SimpleNamespace(is_pin_memory_available = stub))
     monkeypatch.setattr(vllm_utils, "DEVICE_TYPE", "cuda")
     monkeypatch.setattr(
@@ -132,3 +139,49 @@ def test_repeated_sleep_mode_patch_wraps_generate_once(monkeypatch):
         wakes.clear()
         assert cls().generate() == "generated"
         assert len(wakes) == 1
+
+
+def _fake_vllm_v2_only(monkeypatch, with_v2 = True):
+    import importlib.machinery
+
+    class GPUModelRunner:
+        def capture_model(self, *args, **kwargs):
+            return "captured_v2"
+
+    def module(name, **attrs):
+        m = types.ModuleType(name)
+        m.__spec__ = importlib.machinery.ModuleSpec(name, None)
+        m.__dict__.update(attrs)
+        return m
+
+    modules = {
+        "vllm": types.SimpleNamespace(__version__ = "0.35.0"),
+        "vllm.v1": module("vllm.v1"),
+        "vllm.v1.worker": module("vllm.v1.worker"),
+        "vllm.v1.worker.gpu_model_runner": None,
+    }
+    if with_v2:
+        modules["vllm.v1.worker.gpu"] = module("vllm.v1.worker.gpu")
+        modules["vllm.v1.worker.gpu.model_runner"] = module(
+            "vllm.v1.worker.gpu.model_runner", GPUModelRunner = GPUModelRunner,
+            logger = types.SimpleNamespace(info = lambda *args, **kwargs: None),
+        )
+    else:
+        modules["vllm.v1.worker.gpu"] = modules["vllm.v1.worker.gpu.model_runner"] = None
+    for name, value in modules.items():
+        monkeypatch.setitem(sys.modules, name, value)
+    return GPUModelRunner
+
+
+def test_runner_v2_only_is_patched_without_v1_warning(monkeypatch, capsys):
+    v2 = _fake_vllm_v2_only(monkeypatch)
+    vllm_utils.patch_vllm_graph_capture()
+    assert getattr(v2.capture_model, "_unsloth_graph_capture", False)
+    assert v2().capture_model() == "captured_v2"
+    assert "Could not patch" not in capsys.readouterr().out
+
+
+def test_missing_v1_without_v2_still_warns(monkeypatch, capsys):
+    _fake_vllm_v2_only(monkeypatch, with_v2 = False)
+    vllm_utils.patch_vllm_graph_capture()
+    assert "Could not patch vLLM V1 graph capture" in capsys.readouterr().out

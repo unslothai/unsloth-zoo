@@ -293,9 +293,10 @@ def test_load_mlx_lm_distributed_pipeline_filters_quant_shards(monkeypatch, tmp_
             self.model = _PipelineInner()
 
         def parameters(self):
+            weight = types.SimpleNamespace(nbytes=4)
             if self.model.pipeline_calls:
-                return {"model.layers.1.weight": object()}
-            return {"model.layers.0.weight": object(), "model.layers.1.weight": object()}
+                return {"model.layers.1.weight": weight}
+            return {"model.layers.0.weight": weight, "model.layers.1.weight": weight}
 
     def _download(_repo, *args, **kwargs):
         events.append(("download", tuple(kwargs.get("allow_patterns") or ())))

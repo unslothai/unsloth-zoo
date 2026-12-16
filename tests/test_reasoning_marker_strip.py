@@ -3,14 +3,12 @@ when generation-only, never unmasking user content; skips (not fails) if no offl
 unavailable, so pytest never reaches the network or breaks collection."""
 import pytest
 
-# unsloth_zoo/__init__.py raises ImportError without the separate `unsloth` package, so it is imported lazily in
-# _setup(), not at module scope, to allow the skip.
+# unsloth_zoo/__init__.py needs `unsloth`, so import lazily in _setup() to allow the skip.
 
 
 def _tokenizer():
     from transformers import AutoTokenizer
-    # local_files_only keeps this hermetic: an uncached tokenizer raises at once instead of downloading or timing out,
-    # so the loop falls through to the next or a skip.
+    # local_files_only: uncached tokenizer raises at once instead of downloading or timing out.
     for repo in ("hf-internal-testing/llama-tokenizer", "Qwen/Qwen2.5-0.5B-Instruct"):
         try:
             tok = AutoTokenizer.from_pretrained(repo, local_files_only=True)
@@ -34,8 +32,7 @@ def _setup():
     return tok, get_chat_template_parts, train_on_responses_only
 
 
-# History turns carry an empty <think></think> while the final turn keeps real reasoning; the generation prompt also
-# emits the empty tag (Qwen3-Thinking / Nemotron Nano shape).
+# History: empty <think></think>; final turn keeps reasoning; generation prompt emits it too.
 PAIRED = (
     "{%- for m in messages %}"
     "{%- if m['role'] == 'user' %}{{ '<|im_start|>user\n' + m['content'] + '<|im_end|>\n' }}"
@@ -60,6 +57,15 @@ GLM = (
     "{%- if add_generation_prompt %}{{ '<|assistant|>' }}{%- endif %}"
 )
 
+FIELD = (
+    "{%- for m in messages %}"
+    "{%- if m['role'] == 'user' %}{{ '<|im_start|>user\n' + m['content'] + '<|im_end|>\n' }}"
+    "{%- else %}{{ '<|im_start|>assistant\n<think>\n' + (m['reasoning_content'] or '') + '\n</think>\n\n' }}"
+    "{{ m['content'] + '<|im_end|>\n' }}"
+    "{%- endif %}{%- endfor %}"
+    "{%- if add_generation_prompt %}{{ '<|im_start|>assistant\n<think>\n' }}{%- endif %}"
+)
+
 # A template that always emits the empty tag, even on the trained turn: the strip is verified rather than assumed, so the tag must be kept.
 ALWAYS = (
     "{%- for m in messages %}"
@@ -67,6 +73,15 @@ ALWAYS = (
     "{%- else %}{{ '<|im_start|>assistant\n<think></think>' + m['content'].split('</think>')[-1] + '<|im_end|>\n' }}"
     "{%- endif %}{%- endfor %}"
     "{%- if add_generation_prompt %}{{ '<|im_start|>assistant\n<think></think>' }}{%- endif %}"
+)
+
+QWEN4 = (
+    "{{- '<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n' }}"
+    "{%- for m in messages %}"
+    "{%- if m['role'] == 'user' %}{{ '<|im_start|>user\n' + m['content'] + '<|im_end|>\n' }}"
+    "{%- else %}{{ '<|im_start|>assistant\n<think>' + (m.get('reasoning_content') or '') + '</think>' + m['content'] + '<|im_end|>\n' }}"
+    "{%- endif %}{%- endfor %}"
+    "{%- if add_generation_prompt %}{{ '<|im_start|>assistant\n<think>' }}{%- endif %}"
 )
 
 REASON_MSGS = [
@@ -116,6 +131,21 @@ def test_lone_close_think_stripped_to_header():
     assert not tr("Q1 alpha") and not tr("Q2 bravo")
 
 
+def test_empty_think_stripped_when_reasoning_comes_from_its_own_field():
+    tok, get_chat_template_parts, train_on_responses_only = _setup()
+    tok.chat_template = FIELD
+    ins, res = get_chat_template_parts(tok)
+    assert res.strip().endswith("assistant\n<think>"), res
+    msgs = [
+        {"role": "user", "content": "Q1 alpha"}, {"role": "assistant", "content": "ANSWERONE"},
+        {"role": "user", "content": "Q2 bravo"},
+        {"role": "assistant", "reasoning_content": "REASONTWO", "content": "ANSWERTWO"},
+    ]
+    tr = _trained(tok, ins, res, msgs, train_on_responses_only)
+    assert tr("REASONTWO") and tr("ANSWERTWO") and tr("ANSWERONE")
+    assert not tr("Q1 alpha") and not tr("Q2 bravo")
+
+
 def test_always_empty_think_is_kept():
     tok, get_chat_template_parts, train_on_responses_only = _setup()
     tok.chat_template = ALWAYS
@@ -124,6 +154,22 @@ def test_always_empty_think_is_kept():
     tr = _trained(tok, ins, res, PLAIN_MSGS, train_on_responses_only)
     assert tr("ANSWERONE") and tr("ANSWERTWO")
     assert not tr("Q1 alpha") and not tr("Q2 bravo")
+
+
+def test_reasoning_content_field_scaffold_stripped_to_header():
+    tok, get_chat_template_parts, train_on_responses_only = _setup()
+    tok.chat_template = QWEN4
+    ins, res = get_chat_template_parts(tok)
+    # Prefilled "<think>" stays in the marker (untrained); the empty "</think>" does not.
+    assert res.strip().endswith("assistant\n<think>"), res
+    msgs = [
+        {"role": "user", "content": "Q1 alpha"}, {"role": "assistant", "content": "ANSWERONE"},
+        {"role": "user", "content": "Q2 bravo"},
+        {"role": "assistant", "reasoning_content": "REASONTWO", "content": "ANSWERTWO"},
+    ]
+    tr = _trained(tok, ins, res, msgs, train_on_responses_only)
+    assert tr("REASONTWO") and tr("ANSWERTWO") and tr("ANSWERONE")
+    assert not tr("Q1 alpha") and not tr("Q2 bravo") and not tr("Reasoning effort")
 
 
 if __name__ == "__main__":

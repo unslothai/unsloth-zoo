@@ -180,7 +180,7 @@ class CausalConv1dFunctionCP(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dy: torch.Tensor):
         # Import here to avoid circular dependency
-        from fla.modules.conv.triton.ops import causal_conv1d_bwd
+        from fla.modules.conv.triton.ops import _need_filter_grad, causal_conv1d_bwd
 
         x, weight, bias, initial_state = ctx.saved_tensors
         group = ctx.group
@@ -200,6 +200,7 @@ class CausalConv1dFunctionCP(torch.autograd.Function):
             cu_seqlens_cpu=ctx.cu_seqlens_cpu,
             chunk_indices=ctx.chunk_indices,
             BT=ctx.chunk_size,
+            need_dw=_need_filter_grad(ctx),
         )
 
         # Correct dx gradients for CP

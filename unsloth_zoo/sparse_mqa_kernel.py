@@ -45,6 +45,7 @@ import sys
 from typing import Tuple
 
 import torch
+from unsloth_zoo.rocm_build import is_rocm_torch
 import triton
 import triton.language as tl
 
@@ -422,7 +423,7 @@ def sparse_mqa_supported(q, kv):
     of two in [16, 512]."""
     if q.dim() != 4 or kv.dim() != 3 or kv.shape[0] != q.shape[0] or kv.shape[-1] != q.shape[-1]:
         return False
-    if not (q.is_cuda and kv.is_cuda and q.device == kv.device and torch.version.hip is None):
+    if not (q.is_cuda and kv.is_cuda and q.device == kv.device and not is_rocm_torch(torch)):
         return False
     if q.dtype not in (torch.float16, torch.bfloat16) or kv.dtype != q.dtype:
         return False
@@ -460,7 +461,7 @@ def _index_fwd(q, kv, idx, sink, scale, has_sink):
             out.stride(0), out.stride(1), out.stride(2),
             lse.stride(0), lse.stride(1),
             scale,
-        ), q.device, d, False, BLOCK_H = _BLOCK_H, HAS_SINK = has_sink, _dtype = q.dtype)
+        ), q.device, d, False, BLOCK_H = _BLOCK_H, HAS_SINK = has_sink, _dtype = q.dtype, enable_fp_fusion = True)
     SPARSE_MQA_STATS["fwd"] += 1
     return out, lse
 
@@ -477,7 +478,20 @@ def _bwd_op(q: torch.Tensor, kv: torch.Tensor, idx: torch.Tensor, grad_out: torc
     return _index_bwd(q, kv, idx, grad_out, lse, delta, scale)
 
 
+_NONDETERMINISTIC_BWD = ("Unsloth sparse MQA attention: the index kernel's backward accumulates the key / value "
+                         "gradient with atomic adds, so it has no deterministic implementation.")
+
+
+def _check_deterministic():
+    if torch.are_deterministic_algorithms_enabled():
+        if not torch.is_deterministic_algorithms_warn_only_enabled():
+            raise RuntimeError(_NONDETERMINISTIC_BWD)
+        import warnings
+        warnings.warn(_NONDETERMINISTIC_BWD, stacklevel = 3)
+
+
 def _index_bwd(q, kv, idx, grad_out, lse, delta, scale):
+    _check_deterministic()
     b, s, h, d = q.shape
     group = b // idx.shape[0] if idx.shape[0] else 1
     q = q.contiguous()   # dq is written with q's row offsets
@@ -498,7 +512,7 @@ def _index_bwd(q, kv, idx, grad_out, lse, delta, scale):
                 lse.stride(0), lse.stride(1),
                 dkv.stride(0), dkv.stride(1),
                 scale,
-            ), q.device, d, True, BLOCK_H = _BLOCK_H, _dtype = q.dtype)
+            ), q.device, d, True, BLOCK_H = _BLOCK_H, _dtype = q.dtype, enable_fp_fusion = True)
     SPARSE_MQA_STATS["bwd"] += 1
     return dq, dkv.to(kv.dtype).contiguous()
 
@@ -600,7 +614,7 @@ def _wfwd_op(q: torch.Tensor, wkv: torch.Tensor, ckv: torch.Tensor, idx: torch.T
         q.stride(0), q.stride(1), q.stride(2), wkv.stride(0), wkv.stride(1),
         lse.stride(0), lse.stride(1),
         scale,
-    ), q.device, d, q.dtype, HAS_PRIOR = has_prior, HAS_SINK = has_sink)
+    ), q.device, d, q.dtype, HAS_PRIOR = has_prior, HAS_SINK = has_sink, enable_fp_fusion = True)
     SPARSE_MQA_STATS["window_fwd"] += 1
     return out, lse
 
@@ -630,9 +644,10 @@ def _wbwd_op(q: torch.Tensor, wkv: torch.Tensor, ckv: torch.Tensor, idx: torch.T
     args = (s, h, int(window), q.stride(0), q.stride(1), q.stride(2), wkv.stride(0), wkv.stride(1),
             lse.stride(0), lse.stride(1), scale)
     _launch_window(_window_bwd_dq, "dq", lambda bt, bn: (triton.cdiv(s, bt), triton.cdiv(h, _BLOCK_H), b),
-                   (q, wkv, grad_out, lse, delta, dq_c, dq) + args, q.device, d, q.dtype, HAS_DQ_IN = has_prior)
+                   (q, wkv, grad_out, lse, delta, dq_c, dq) + args, q.device, d, q.dtype, HAS_DQ_IN = has_prior,
+                   enable_fp_fusion = True)
     _launch_window(_window_bwd_dkv, "dkv", lambda bt, bn: (triton.cdiv(s, bn), b),
-                   (q, wkv, grad_out, lse, delta, dwkv) + args, q.device, d, q.dtype)
+                   (q, wkv, grad_out, lse, delta, dwkv) + args, q.device, d, q.dtype, enable_fp_fusion = True)
     SPARSE_MQA_STATS["window_bwd"] += 1
     return dq, dwkv, dckv.contiguous()
 

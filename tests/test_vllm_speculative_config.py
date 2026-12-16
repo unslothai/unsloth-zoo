@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""load_vllm(speculative_config = ...) / UNSLOTH_VLLM_SPECULATIVE_CONFIG: any vLLM speculative method, resolved before
-the memory estimate (a draft model's weights come out of the KV cache budget), then through the same LoRA lookahead
-fitting, memory retry and padded-vocab guard as suffix decoding. load_vllm needs a GPU, so wiring is checked on the AST."""
+"""UNSLOTH_VLLM_SPECULATIVE_CONFIG resolved before memory estimate; AST-checked, no GPU."""
 
 import ast
 import json
@@ -36,13 +34,14 @@ _FUNCS = (
     "_check_vllm_suffix_decoding", "_vllm_speculative_config", "_redact_speculative_config",
     "_speculative_config_has_secret", "_patch_vllm_log_non_default_args", "_mrv2_unsupported_speculative_methods",
     "_speculative_method", "_same_checkpoint", "_select_draft_weight_files", "_speculative_draft_load_format", "_speculative_draft_gb",
+    "_speculative_draft_config", "_speculative_draft_rank_gb",
     "_routing_replay_will_drop_speculation", "_resolve_speculative_depth", "_speculation_lookahead",
     "_fit_max_num_seqs_to_speculation", "_fit_max_num_batched_tokens_to_speculation", "_shrink_for_memory_retry",
 )
 _CONSTS = (
     "_SPECULATIVE_CONFIG_ENV", "_SUPPORTED_SPECULATIVE_METHODS", "_LOSSLESS_REJECTION_SAMPLE_METHODS",
     "_SECRET_KEY_PATTERN", "_MRV2_UNSUPPORTED_BY_RELEASE", "_MRV2_UNSUPPORTED_BEFORE_0_31",
-    "_SPECULATIVE_DRAFT_METHODS", "_NOT_FOR_INFERENCE_WEIGHTS", "_HUB_REPO_ID",
+    "_SPECULATIVE_DRAFT_METHODS", "_NOT_FOR_INFERENCE_WEIGHTS", "_HUB_REPO_ID", "_DRAFT_MOE_KEYS",
 )
 _METHODS = typing.Literal[
     "ngram", "medusa", "draft_model", "suffix", "custom_class",
@@ -99,9 +98,7 @@ def test_draft_sizing_edge_paths(ns, tmp_path):
         def model_info(self, repo, **k):
             called.append(repo); raise OSError("no")
     fn = ns(hf_api = Api)["_speculative_draft_gb"]
-    # A missing local path is never sent to the Hub as a repo id.
     assert fn({"method": "draft_model", "model": "./does/not/exist"}, "t") is None and called == []
-    # A dangling symlink does not discard the real weights.
     (tmp_path / "model.safetensors").write_bytes(b"\0" * (1 << 20))
     (tmp_path / "broken.safetensors").symlink_to(tmp_path / "gone.safetensors")
     assert fn({"method": "draft_model", "model": str(tmp_path)}, "t") == pytest.approx(1 / 1024)
@@ -287,7 +284,6 @@ class _FakeEngineArgs:
 
 @pytest.fixture
 def fake_parallel(ns):
-    # ns() installs the fake vllm modules; give its vllm.config a ParallelConfig.
     def make(**kw):
         out = ns(**kw)
         sys.modules["vllm.config"].ParallelConfig = lambda **k: types.SimpleNamespace(**k)
@@ -404,23 +400,25 @@ def test_load_vllm_wiring():
     async_refusal = src.find("cannot mask this model's padded vocabulary", max(replay, 0))
     budget = src.find("draft_gb = _speculative_draft_gb(user_speculative_config, model_name)", max(async_refusal, 0))
     sizing = src.find("approximate_vllm_memory_usage(", max(budget, 0))
-    counted = src.find("extra_weight_bytes=int(draft_gb * 1024 ** 3)", max(sizing, 0))
-    tiers = src.find("if memory_left_for_kv_cache_gb <= 2:", max(counted, 0))
+    rank = src.find("draft_rank_gb = _speculative_draft_rank_gb(user_speculative_config, draft_gb, tensor_parallel_size)", max(budget, 0))
+    assert budget < rank < sizing
+    counted = src.find("extra_weight_bytes=int(draft_rank_gb * 1024 ** 3)", max(sizing, 0))
+    tiers = src.find("_vllm_scheduler_table(memory_left_for_kv_cache_gb)", max(counted, 0))
     bnb = src.find("LoadConfig(load_format='auto')", max(tiers, 0))
     assign = src.find("engine_args['speculative_config'] = user_speculative_config", max(bnb, 0))
     depth = src.find("_resolve_speculative_depth(engine_args, AsyncEngineArgs if use_async else EngineArgs)", max(assign, 0))
     fit = src.find("_fit_max_num_seqs_to_speculation(", max(depth, 0))
     banner = src.find("_redact_speculative_config(user_speculative_config)", max(fit, 0))
-    arg_filter = src.find("good_keys = inspect.signature(AsyncEngineArgs", max(banner, 0))
-    assert -1 < resolve < replay < async_refusal < budget < sizing < counted < tiers < bnb < assign < depth < fit < banner < arg_filter
+    min_p_note = src.find("print('Unsloth: speculative decoding does not support min_p or logit_bias", max(banner, 0))
+    assert src.rfind("if training:", banner, min_p_note) > banner
+    arg_filter = src.find("good_keys = inspect.signature(AsyncEngineArgs", max(min_p_note, 0))
+    assert -1 < resolve < replay < async_refusal < budget < sizing < counted < tiers < bnb < assign < depth < fit < banner < min_p_note < arg_filter
     assert "speculative=engine_args.get('speculative_config', None) is not None" in src
     assert "engine_args.get('speculative_config') if enable_lora else None" in src
-    # The banner never prints the raw config (14).
     assert "speculative_config = {user_speculative_config}" not in src
 
 
 def test_replay_arbitration_reads_the_release_table_and_drops_adaptive_verification():
-    # (5) / (17) on the real function source.
     src = ast.unparse(next(n for n in _tree().body if isinstance(n, ast.FunctionDef) and n.name == "_routing_replay_model_runner"))
     assert "_mrv2_unsupported_speculative_methods()" in src and "_MRV2_UNSUPPORTED_SPECULATIVE_METHODS" not in src
     assert "'enable_adaptive_verification': False" in src
@@ -443,8 +441,7 @@ def test_real_vllm_methods_if_installed():
 
 
 def test_draft_weights_shrink_the_capacity_estimate(monkeypatch):
-    # The draft is counted inside the estimate, so max_num_batched_tokens (which the context-length fit reads) and the
-    # KV budget both shrink with it, instead of only the KV budget being lowered afterwards.
+    # Counting the draft up front shrinks max_num_batched_tokens and KV budget, not KV alone.
     import types
     import unsloth_zoo.vllm_utils as vu
     monkeypatch.setattr(vu, "get_mem_info", lambda: (80 * 1024**3, 80 * 1024**3))
@@ -457,3 +454,61 @@ def test_draft_weights_shrink_the_capacity_estimate(monkeypatch):
     with_draft = vu.approximate_vllm_memory_usage(config, extra_weight_bytes = 3 * 1024**3, **kwargs)
     assert abs((base[3] - with_draft[3]) - 3.0) < 1e-6, (base, with_draft)
     assert with_draft[0] <= base[0] and with_draft[1] <= base[1]
+
+
+def _write_draft(path, **over):
+    config = dict(model_type = "llama", hidden_size = 2048, num_hidden_layers = 16, num_attention_heads = 32,
+                  num_key_value_heads = 8, head_dim = 64, vocab_size = 128256, torch_dtype = "bfloat16")
+    config.update(over)
+    path.mkdir(parents = True, exist_ok = True)
+    (path / "config.json").write_text(json.dumps(config))
+    return str(path)
+
+
+def test_draft_is_charged_per_rank_at_default_draft_tp(ns, tmp_path):
+    fn = ns()["_speculative_draft_rank_gb"]
+    draft = _write_draft(tmp_path / "d")
+    spec = {"method": "draft_model", "model": draft, "num_speculative_tokens": 4}
+    rank = fn(spec, 3.0, 4)
+    assert 0.75 < rank < 0.8, rank
+    assert fn({**spec, "draft_tensor_parallel_size": 4}, 3.0, 4) == rank
+    few_kv = fn({"method": "draft_model", "model": _write_draft(tmp_path / "kv", num_key_value_heads = 2)}, 3.0, 4)
+    extra = 16 * 2 * 2048 * 64 * (1 - 2 / 4) * 2 / 1024 ** 3
+    assert few_kv == pytest.approx(rank + extra)
+
+
+def test_draft_keeps_the_full_charge_when_not_sharded(ns, tmp_path):
+    fn = ns()["_speculative_draft_rank_gb"]
+    draft = _write_draft(tmp_path / "d")
+    spec = {"method": "draft_model", "model": draft}
+    assert fn({**spec, "draft_tensor_parallel_size": 1}, 3.0, 4) == 3.0
+    assert fn(spec, 3.0, 1) == 3.0 and fn(spec, 3.0, None) == 3.0
+    assert fn({**spec, "quantization": "fp8"}, 3.0, 4) == 3.0
+    assert fn({"method": "eagle3", "model": draft}, 3.0, 4) == 3.0
+    assert fn({"method": "ngram"}, 0.0, 4) == 0.0
+
+
+def test_draft_of_unknown_layout_keeps_the_full_charge(ns, tmp_path):
+    class Api: pass
+    fn = ns(hf_api = Api)["_speculative_draft_rank_gb"]
+    sys.modules["huggingface_hub"].hf_hub_download = lambda *a, **k: (_ for _ in ()).throw(OSError("offline"))
+    assert fn({"method": "draft_model", "model": str(tmp_path / "none")}, 3.0, 4) == 3.0
+    assert fn({"method": "draft_model", "model": "org/offline"}, 3.0, 4) == 3.0
+    (tmp_path / "empty").mkdir()
+    assert fn({"method": "draft_model", "model": str(tmp_path / "empty")}, 3.0, 4) == 3.0
+    for name, over in (("nested", {"hidden_size": None}), ("moe", {"num_local_experts": 8}),
+                       ("quant", {"quantization_config": {"quant_method": "fp8"}}), ("odd", {"num_attention_heads": 6})):
+        draft = _write_draft(tmp_path / name, **over)
+        assert fn({"method": "draft_model", "model": draft}, 3.0, 4) == 3.0, name
+
+
+def test_hub_draft_config_is_read_per_rank(ns, tmp_path):
+    class Api: pass
+    fn = ns(hf_api = Api)["_speculative_draft_rank_gb"]
+    draft = _write_draft(tmp_path / "hub")
+    seen = []
+    def download(repo, name, revision = None):
+        seen.append((repo, name, revision)); return os.path.join(draft, name)
+    sys.modules["huggingface_hub"].hf_hub_download = download
+    assert fn({"method": "draft_model", "model": "org/draft", "revision": "r1"}, 3.0, 4) < 0.8
+    assert seen == [("org/draft", "config.json", "r1")]

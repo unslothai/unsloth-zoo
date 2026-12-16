@@ -14,9 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A live PEFT adapter on lm_head is scored through the head's own forward. That forward now runs per chunk of
-labelled rows with each chunk's gradients taken in forward, so the full logits never exist: loss and every
-gradient must match the all-rows path (UNSLOTH_CHUNKED_MODULE_HEAD=0) (CPU, float64)."""
+"""Chunked lm_head forward for live PEFT adapters: full logits never exist, and loss and grads must
+match the all-rows path (UNSLOTH_CHUNKED_MODULE_HEAD=0), on CPU float64."""
 
 import copy
 
@@ -143,16 +142,102 @@ def test_head_never_sees_all_rows_nor_ignored_rows(monkeypatch):
     assert len(seen) == -(-labelled // 4)
 
 
-@pytest.mark.parametrize("dropout", [0.0, 0.3])
-def test_live_dropout_keeps_the_all_rows_forward(dropout, monkeypatch):
-    head = _head(dropout = dropout)
+def _recorded_dropout(monkeypatch):
+    """Record each chunked call's all-rows dropout masks and labelled row indices."""
+    seen = []
+    real_chunks = ce._module_head_chunks
+
+    class Recording(ce._ChunkDropout):
+        def __init__(self, *args):
+            super().__init__(*args)
+            seen[-1]["masks"] = self.masks
+
+    def chunks(hidden, lm_head, keep, *args):
+        seen.append({"keep": keep, "n": hidden.shape[0]})
+        return real_chunks(hidden, lm_head, keep, *args)
+
+    monkeypatch.setattr(ce, "_ChunkDropout", Recording)
+    monkeypatch.setattr(ce, "_module_head_chunks", chunks)
+    return seen
+
+
+def _all_rows_with_masks(head, hidden, labels, call, monkeypatch, **kw):
+    """The all-rows path with each lora_dropout replaced by the chunked call's recorded mask."""
+    dropouts = [m for m in head.modules() if isinstance(m, torch.nn.Dropout) and m.p > 0]
+    assert len(dropouts) == len(call["masks"]) == 1
+    full = torch.zeros(call["n"], H, dtype = torch.bool)
+    full[call["keep"]] = call["masks"][0]
+    p = dropouts[0].p
+    dropouts[0].forward = lambda x: torch.where(full.reshape(x.shape), x * (1.0 / (1.0 - p)), x.new_zeros(()))
+    try:
+        return _run(head, hidden, labels, False, monkeypatch = monkeypatch, **kw)
+    finally:
+        dropouts[0].__dict__.pop("forward", None)
+
+
+@pytest.mark.parametrize("rows", [1, 4, 64])
+@pytest.mark.parametrize("hidden_grad", [True, False])
+def test_live_dropout_is_chunked_with_one_all_rows_mask(rows, hidden_grad, monkeypatch):
+    head = _head(dropout = 0.3, train_base = True)
+    hidden = torch.randn(B, T, H, dtype = torch.float64).requires_grad_(hidden_grad)
+    seen = _recorded_dropout(monkeypatch)
+    before = ce._MODULE_HEAD_DROPOUT_CHUNKED_CALLS
+    got, got_g, n = _run(head, hidden, _labels(), True, rows, monkeypatch = monkeypatch)
+    assert n == 1 and len(seen) == 1
+    assert ce._MODULE_HEAD_DROPOUT_CHUNKED_CALLS - before == 1
+    mask = seen[0]["masks"][0]
+    assert mask.shape == (int((_labels()[..., 1:] != -100).sum()), H)
+    assert 0 < (~mask).sum() < mask.numel()  # some dropped, some kept
+    assert not head.lora_dropout["default"].__dict__.get("forward")  # own forward restored
+    want, want_g, n0 = _all_rows_with_masks(head, hidden, _labels(), seen[0], monkeypatch)
+    assert n0 == 0
+    assert len(got_g) == 4 + hidden_grad and all(g.abs().sum() > 0 for g in got_g)
+    _close(got, want, got_g, want_g)
+
+
+def test_live_dropout_mask_does_not_depend_on_the_chunk_size(monkeypatch):
+    head = _head(dropout = 0.3)
+    hidden = torch.randn(B, T, H, dtype = torch.float64, requires_grad = True)
+    results = []
+    for rows in (1, 3, 64):
+        torch.manual_seed(5)
+        results.append(_run(head, hidden, _labels(), True, rows, monkeypatch = monkeypatch))
+    for got, got_g, n in results[1:]:
+        assert n == 1
+        _close(got, results[0][0], got_g, results[0][1])
+
+
+def test_live_dropout_drop_rate(monkeypatch):
+    mask = ce._ChunkDropout(_head(dropout = 0.3), 4000, H, torch.device("cpu")).masks[0]
+    assert abs((~mask).float().mean().item() - 0.3) < 0.01
+
+
+@pytest.mark.parametrize("p", [0.3, 1.0])
+def test_dropout_kill_switch_and_p1_keep_the_all_rows_forward(p, monkeypatch):
+    head = _head(dropout = p)
+    hidden = torch.randn(B, T, H, dtype = torch.float64, requires_grad = True)
+    if p < 1:
+        monkeypatch.setattr(ce, "_CHUNKED_DROPOUT_HEAD", False)
+    *_, n = _run(head, hidden, _labels(), True, 4, monkeypatch = monkeypatch)
+    assert n == 0
+
+
+def test_non_lora_dropout_keeps_the_all_rows_forward(monkeypatch):
+    # A dropout that is not a LoRA input dropout (here wrapped around the head's base layer) is drawn per call.
+    head = _head()
+    head.extra_dropout = torch.nn.Dropout(0.2)
     hidden = torch.randn(B, T, H, dtype = torch.float64, requires_grad = True)
     *_, n = _run(head, hidden, _labels(), True, 4, monkeypatch = monkeypatch)
-    assert n == (1 if dropout == 0.0 else 0)
-    head.eval()  # eval dropout draws nothing: chunked again
+    assert n == 0
+
+
+def test_eval_dropout_is_chunked_without_masks(monkeypatch):
+    head = _head(dropout = 0.3).eval()  # eval dropout draws nothing
+    hidden = torch.randn(B, T, H, dtype = torch.float64, requires_grad = True)
+    before = ce._MODULE_HEAD_DROPOUT_CHUNKED_CALLS
     want, want_g, _ = _run(head, hidden, _labels(), False, monkeypatch = monkeypatch)
     got, got_g, n = _run(head, hidden, _labels(), True, 4, monkeypatch = monkeypatch)
-    assert n == 1
+    assert n == 1 and ce._MODULE_HEAD_DROPOUT_CHUNKED_CALLS == before
     _close(got, want, got_g, want_g)
 
 
@@ -222,8 +307,7 @@ def _fp16_case(monkeypatch, chunked, scaling = None):
 
 
 def test_fp16_without_a_grad_scaler_keeps_the_all_rows_forward(monkeypatch):
-    # Flip: chunked, the upstream factor reached the float16 per-chunk gradients only after they were rounded
-    # (bias error 0.15 against 0.007 all rows); without a loss scale the head now keeps the all-rows forward.
+    # No loss scale: fp16 keeps all-rows, since chunked grads round before the upstream factor.
     want, _ = _fp16_case(monkeypatch, chunked = False)
     got, engaged = _fp16_case(monkeypatch, chunked = True)
     torch.testing.assert_close(got, want, rtol = 1e-3, atol = 0)
@@ -269,3 +353,45 @@ def test_non_lora_adapters_and_flat_parameters_keep_the_all_rows_forward(monkeyp
     del head._is_fsdp_managed_module
     *_, n = _run(head, hidden, _labels(), True, 4, monkeypatch = monkeypatch)
     assert n == 1
+
+
+def _variant_head(dropout = 0.0, **variant):
+    torch.manual_seed(0)
+    cfg = peft.LoraConfig(r = 4, lora_alpha = 8, target_modules = ["lm_head"], lora_dropout = dropout,
+                          init_lora_weights = False, **variant)
+    return peft.get_peft_model(_Toy().to(torch.float64), cfg).train().base_model.model.lm_head
+
+
+def test_dora_head_stays_chunked_and_matches(monkeypatch):
+    head = _variant_head(use_dora = True)
+    hidden = torch.randn(B, T, H, dtype = torch.float64, requires_grad = True)
+    want, want_g, _ = _run(head, hidden, _labels(), False, monkeypatch = monkeypatch)
+    got, got_g, n = _run(head, hidden, _labels(), True, 4, monkeypatch = monkeypatch)
+    assert n == 1
+    _close(got, want, got_g, want_g)
+
+
+@pytest.mark.skipif(not hasattr(peft, "VeloraConfig"), reason = "VeLoRA needs PEFT >= 0.20")
+@pytest.mark.parametrize("dropout", [0.0, 0.25])
+def test_velora_head_keeps_the_all_rows_forward(dropout, monkeypatch):
+    # Flip: VeLoRA's batch_average projection is the mean of the rows of one call, so per-chunk calls changed
+    # the lora_A gradient (over 100% relative) while the loss stayed the same.
+    head = _variant_head(dropout, velora_config = peft.VeloraConfig(num_groups = 4, init_type = "batch_average"))
+    hidden = torch.randn(B, T, H, dtype = torch.float64, requires_grad = True)
+    torch.manual_seed(3)
+    want, want_g, _ = _run(head, hidden, _labels(), False, monkeypatch = monkeypatch)
+    torch.manual_seed(3)
+    got, got_g, n = _run(head, hidden, _labels(), True, 4, monkeypatch = monkeypatch)
+    _close(got, want, got_g, want_g)
+    assert n == 0
+
+
+@pytest.mark.skipif(not hasattr(peft, "MontecloraConfig"), reason = "MonteCLoRA needs PEFT >= 0.20")
+def test_monteclora_head_samples_once_per_loss(monkeypatch):
+    # Flip: MonteCLoRA draws a lora_A perturbation per forward; per-chunk calls drew one per chunk.
+    head = _variant_head(0.25, monteclora_config = peft.MontecloraConfig(num_samples = 2))
+    calls = []
+    head.register_forward_hook(lambda m, args, out: calls.append(args[0].shape))
+    hidden = torch.randn(B, T, H, dtype = torch.float64, requires_grad = True)
+    *_, n = _run(head, hidden, _labels(), True, 4, monkeypatch = monkeypatch)
+    assert n == 0 and calls == [(B, T, H)], calls

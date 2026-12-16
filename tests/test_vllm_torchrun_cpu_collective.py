@@ -14,13 +14,11 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""fast_inference = True under torchrun: init_process_group(backend = None) on CUDA registers only nccl, so
-_all_reduce_int on a CPU int raised No backend type associated with device type cpu."""
+"""On CUDA, init_process_group(backend = None) registers only nccl; CPU _all_reduce_int fails."""
 
 import json
 import os
 import pathlib
-import socket
 import subprocess
 import sys
 import textwrap
@@ -54,9 +52,9 @@ dist.destroy_process_group()
 
 
 def _free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    from _rendezvous_port import free_port
+
+    return free_port()
 
 
 def _torchrun(tmp_path, backend, nproc = 2, timeout = 180):

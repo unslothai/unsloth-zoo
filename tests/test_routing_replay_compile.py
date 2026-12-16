@@ -56,7 +56,8 @@ def test_replayed_router_does_not_recompile_every_call(replay):
     x = torch.tensor([[1.0, 2.0, 3.0, 4.0]])
     router(x)  # eager call picks and caches the weight formula
     torch._dynamo.reset()
-    compiled = torch.compile(router, backend = "eager")
+    # fullgraph: newer torch falls back to eager on a missing op instead of raising.
+    compiled = torch.compile(router, backend = "eager", fullgraph = True)
     frames = []
     for _ in range(4):
         before = torch._dynamo.utils.counters["stats"]["unique_graphs"]
@@ -83,7 +84,6 @@ def test_underflowed_forced_probabilities_keep_natural_routing(replay):
     assert ids[0].tolist() == [0, 1]
     natural = x[0].detach().softmax(-1)[[0, 1]]
     torch.testing.assert_close(weights[0], natural / natural.sum())
-    # Row 1 still replays.
     assert ids[1].tolist() == [1, 2]
     forced = x[1].detach().softmax(-1)[[1, 2]]
     torch.testing.assert_close(weights[1], forced / forced.sum())

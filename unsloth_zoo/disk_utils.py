@@ -57,8 +57,7 @@ DISK_SLACK_BYTES = 2 * 1024**3
 
 
 def is_kaggle_environment():
-    """True only in a running Kaggle kernel: needs both KAGGLE_KERNEL_RUN_TYPE and /kaggle/working; not any KAGGLE_*
-    var, since Kaggle CLI credentials match it; not /kaggle alone, which Colab VMs have."""
+    """KAGGLE_KERNEL_RUN_TYPE and /kaggle/working; not KAGGLE_* (CLI) or bare /kaggle (Colab)."""
     override = os.environ.get("UNSLOTH_IS_KAGGLE", None)
     if override is not None:
         return str(override).strip().lower() in _TRUE
@@ -79,8 +78,7 @@ def is_colab_environment():
 
 
 def free_bytes(path):
-    """Free bytes on the filesystem holding `path`, or None if unmeasurable; None not 0, since 0 reads as a full disk
-    and blocks every caller; walks up to the nearest existing ancestor."""
+    """Bytes free on path's filesystem (nearest existing ancestor), or None (0 blocks callers)."""
     try:
         probe = os.path.abspath(os.path.expanduser(str(path)))
     except Exception:
@@ -101,9 +99,21 @@ def _is_uint8(param):
     return str(getattr(param, "dtype", "")) == "torch.uint8"
 
 
+def _shape_numel(shape):
+    n = 1
+    for dim in shape:
+        n *= int(dim)
+    return n
+
+
 def logical_numel(param, name = ""):
-    """Logical parameter count, not numel() on quantized weights: bitsandbytes packs two 4-bit params per uint8 (real
-    shape in quant_state); MXFP4 _blocks count 2x and _scales count 0."""
+    """Logical element count; numel() is wrong for packed storage."""
+    try:
+        shape = getattr(param, "_original_shape", None)
+        if shape is not None:
+            return _shape_numel(shape)
+    except Exception:
+        pass
     if name and _is_uint8(param):
         if name.endswith("_scales"):
             return 0
@@ -115,10 +125,7 @@ def logical_numel(param, name = ""):
     try:
         shape = getattr(getattr(param, "quant_state", None), "shape", None)
         if shape is not None:
-            n = 1
-            for dim in shape:
-                n *= int(dim)
-            return n
+            return _shape_numel(shape)
     except Exception:
         pass
     try:
@@ -127,10 +134,24 @@ def logical_numel(param, name = ""):
         return 0
 
 
+def _packed_gguf_numel(model):
+    found = {}
+    try:
+        for module in model.modules():
+            params = getattr(module, "_parameters", None)
+            packed = params.get("weight_packed") if isinstance(params, dict) else None
+            if packed is not None and _is_uint8(packed) and hasattr(module, "in_features"):
+                found[id(packed)] = int(module.out_features) * int(module.in_features)
+    except Exception:
+        return {}
+    return found
+
+
 def model_logical_numel(model):
     """Total logical parameter count, or 0 if unmeasurable; iterates named_parameters() since MXFP4 packing is only identifiable by name."""
+    packed = _packed_gguf_numel(model)
     try:
-        return sum(logical_numel(p, n) for n, p in model.named_parameters())
+        return sum(packed.get(id(p)) or logical_numel(p, n) for n, p in model.named_parameters())
     except Exception:
         pass
     try:
@@ -144,8 +165,7 @@ def model_16bit_bytes(model):
     return model_logical_numel(model) * 2
 
 
-# Effective GGUF bits per weight, incl. embedding and output tensors kept at higher precision; llama.cpp's nominal bpw
-# rounded up where mixed types make it model dependent, since under-estimating costs the whole export.
+# Effective bpw incl. embedding/output; mixed types round up: underestimating costs the export.
 GGUF_BITS_PER_WEIGHT = {
     "f32": 32.0,
     "f16": 16.0,
@@ -180,7 +200,6 @@ GGUF_BITS_PER_WEIGHT = {
     "iq1_s": 1.56,
 }
 
-# The friendly aliases unsloth accepts, mapped onto what actually gets written.
 GGUF_QUANT_ALIASES = {
     "not_quantized": "f16",
     "fast_quantized": "q8_0",

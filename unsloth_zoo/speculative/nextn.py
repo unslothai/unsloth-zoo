@@ -50,7 +50,7 @@ class _ChainKV:
     def add_positions(self, positions):
         self.positions = positions if self.positions is None else torch.cat([self.positions, positions], dim = 1)
 
-    def update(self, key_states, value_states, layer_idx, cache_kwargs = None):
+    def update(self, key_states, value_states, layer_idx, cache_kwargs = None, **kwargs):
         if layer_idx in self.keys:
             self.keys[layer_idx] = torch.cat([self.keys[layer_idx], key_states], dim = -2)
             self.values[layer_idx] = torch.cat([self.values[layer_idx], value_states], dim = -2)
@@ -138,6 +138,14 @@ def _call_kwargs(layer):
     return set(params)
 
 
+def _cache_kwarg(layer):
+    try:
+        params = inspect.signature(layer.forward).parameters
+    except (TypeError, ValueError):
+        return "past_key_values"
+    return "cache" if "cache" in params and "past_key_values" not in params else "past_key_values"
+
+
 class NextNHead(nn.Module):
     """Native MTP head(s) of a DeepSeek-V3 style family; state_dict() uses canonical names, mtp_state_dict() the
     checkpoint's; embedding and lm_head are the target's or frozen copies."""
@@ -172,6 +180,7 @@ class NextNHead(nn.Module):
                 block._unsloth_layer_type = kind
                 block._unsloth_window = int(window) if kind == "sliding_attention" and window else None
         self._block_kwargs = _call_kwargs(self.heads[0].block[0])
+        self._cache_kwarg = _cache_kwarg(self.heads[0].block[0])
         self._embedding_first = True
 
     @property
@@ -210,6 +219,7 @@ class NextNHead(nn.Module):
             "config_key": self.family.count_keys[0],
             "num_layers": len(self.heads),
             "append_extra": owned,
+            "keep_fp32_names": _keep_in_fp32_names(self.family),
         }
 
     @property
@@ -223,7 +233,7 @@ class NextNHead(nn.Module):
         kwargs = {
             "attention_mask": mask,
             "position_ids": positions,
-            "past_key_values": cache,
+            getattr(self, "_cache_kwarg", "past_key_values"): cache,
             "use_cache": True,
             "position_embeddings": position_embeddings,
         }
@@ -476,32 +486,36 @@ def build_nextn_head(config, state_dict = None, dtype = None, device = None, str
             if name in reference and name not in state_dict and buffer.is_floating_point():
                 buffer.zero_()
     if dtype is not None:
-        keep = {}
-        if head.rotary_emb is not None:
-            keep = {n: b.detach().clone().float() for n, b in head.rotary_emb.named_buffers(recurse = False) if "inv_freq" in n}
-        frozen = {(i, attr): getattr(h, attr) for i, h in enumerate(head.heads)
-                  for attr in ("embed_weight", "lm_head_weight") if getattr(h, attr) is not None}
-        # transformers keeps e.g. MoE routing correction biases in fp32 (_keep_in_fp32_modules*); rounding them to bf16 reorders the top-k experts.
-        fp32_names = _keep_in_fp32_names(head.family)
-        keep_fp32 = {
-            name: tensor.detach().clone().float()
-            for name, tensor in list(head.named_parameters()) + list(head.named_buffers())
-            if tensor is not None and tensor.is_floating_point() and any(k in name for k in fp32_names)
-        }
-        head = head.to(dtype)
-        for name, value in keep_fp32.items():
-            module_name, _, attr = name.rpartition(".")
-            module = head.get_submodule(module_name)
-            current = getattr(module, attr)
-            if isinstance(current, nn.Parameter):
-                current.data = value.to(current.device)
-            else:
-                setattr(module, attr, value.to(current.device))
-        for name, buffer in keep.items():
-            setattr(head.rotary_emb, name, buffer)
-        # Frozen embedding / lm_head copies keep their checkpoint dtype (they can be large).
-        for (i, attr), tensor in frozen.items():
-            setattr(head.heads[i], attr, tensor.to(device = getattr(head.heads[i], attr).device))
+        head = cast_nextn_head(head, dtype)
+    return head
+
+
+def cast_nextn_head(head, dtype):
+    keep = {}
+    if head.rotary_emb is not None:
+        keep = {n: b.detach().clone().float() for n, b in head.rotary_emb.named_buffers(recurse = False) if "inv_freq" in n}
+    frozen = {(i, attr): getattr(h, attr) for i, h in enumerate(head.heads)
+              for attr in ("embed_weight", "lm_head_weight") if getattr(h, attr) is not None}
+    # transformers keeps MoE routing correction biases in fp32 (_keep_in_fp32_modules*); bf16 rounding reorders top-k experts.
+    fp32_names = _keep_in_fp32_names(head.family)
+    keep_fp32 = {
+        name: tensor.detach().clone().float()
+        for name, tensor in list(head.named_parameters()) + list(head.named_buffers())
+        if tensor is not None and tensor.is_floating_point() and any(k in name for k in fp32_names)
+    }
+    head = head.to(dtype)
+    for name, value in keep_fp32.items():
+        module_name, _, attr = name.rpartition(".")
+        module = head.get_submodule(module_name)
+        current = getattr(module, attr)
+        if isinstance(current, nn.Parameter):
+            current.data = value.to(current.device)
+        else:
+            setattr(module, attr, value.to(current.device))
+    for name, buffer in keep.items():
+        setattr(head.rotary_emb, name, buffer)
+    for (i, attr), tensor in frozen.items():
+        setattr(head.heads[i], attr, tensor.to(device = getattr(head.heads[i], attr).device))
     return head
 
 
@@ -529,6 +543,7 @@ def _init_unset(head, std):
 def load_nextn_state_dict(source, config, revision = None):
     """Read only MTP tensors of a NextN family checkpoint; returns (state_dict with canonical names, per-expert layout as in checkpoint, info)."""
     from safetensors import safe_open
+    from unsloth_zoo.safetensors_pread import pread_backend_kwargs
     from .mtp import _weight_map
 
     family = mtp_family_for_config(config)
@@ -559,7 +574,8 @@ def load_nextn_state_dict(source, config, revision = None):
             from huggingface_hub import hf_hub_download
             shard_path = hf_hub_download(str(source), shard, revision = revision)
         files.append(shard_path)
-        with safe_open(shard_path, framework = "pt", device = "cpu") as f:
+        # the head is built on the GPU and loads this dict once: pread where mmap -> GPU is slow
+        with safe_open(shard_path, framework = "pt", device = "cpu", **pread_backend_kwargs()) as f:
             for name in shard_names:
                 prefix, canon = family.from_ckpt(name, n)
                 prefixes.add(prefix)

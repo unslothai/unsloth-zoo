@@ -51,8 +51,7 @@ def test_target_gb_xpu_uses_free_memory_not_constant():
 
 
 def test_target_gb_xpu_unsupported_uses_bounded_default_not_host():
-    # Some Intel GPUs (Arc B580, Lunar Lake) raise on mem_get_info: must not crash or size from host RAM (activations
-    # live on the XPU, so a big-RAM/small-VRAM box would still OOM); use a bounded GPU-safe default.
+    # Intel GPUs that raise on mem_get_info get a bounded default; host RAM would OOM the XPU.
     fake_cuda = mock.MagicMock()
     fake_cuda.is_available.return_value = False
     fake_xpu = mock.MagicMock()
@@ -89,7 +88,43 @@ def test_target_gb_cpu_uses_host_memory():
     fake_cuda = mock.MagicMock()
     fake_cuda.is_available.return_value = False
     fake_vm = mock.MagicMock(available=10 * 1024 ** 3)
+    # Pin off the runner's cgroup limit, which would cap the fake reading.
     with mock.patch.object(tiled_mlp, "DEVICE_TYPE", "cpu"), \
          mock.patch.object(torch, "cuda", fake_cuda), \
+         mock.patch.object(tiled_mlp, "_cgroup_memory_bounds", return_value=(None, None)), \
+         mock.patch.object(tiled_mlp, "_windows_commit_headroom", return_value=None), \
          mock.patch("psutil.virtual_memory", return_value=fake_vm):
         assert tiled_mlp._default_target_gb() == 5.0  # half of 10 GB host RAM
+
+
+def _capped_cuda(free_bytes, total_bytes, allocated_bytes, fraction):
+    fake = _fake_cuda(free_bytes)
+    fake.mem_get_info.return_value = (free_bytes, total_bytes)
+    fake.memory_allocated.return_value = allocated_bytes
+    fake.get_per_process_memory_fraction.return_value = fraction
+    return fake
+
+
+def test_target_gb_cuda_respects_per_process_fraction():
+    gib = 1024 ** 3
+    fake = _capped_cuda(int(11.7 * gib), 22 * gib, int(10.3 * gib), 12 / 22)
+    with mock.patch.object(tiled_mlp, "DEVICE_TYPE", "cuda"), mock.patch.object(torch, "cuda", fake):
+        assert tiled_mlp._default_target_gb() == pytest.approx(0.85, abs = 1e-6)
+        assert tiled_mlp.cuda_usable_bytes() == pytest.approx(1.7 * gib, abs = 1)
+
+
+@pytest.mark.parametrize("fraction", [1.0, None])
+def test_target_gb_cuda_uncapped_reads_free_memory(fraction):
+    gib = 1024 ** 3
+    fake = _capped_cuda(8 * gib, 22 * gib, 10 * gib, fraction)
+    if fraction is None:
+        del fake.get_per_process_memory_fraction  # torch without the getter
+    with mock.patch.object(tiled_mlp, "DEVICE_TYPE", "cuda"), mock.patch.object(torch, "cuda", fake):
+        assert tiled_mlp._default_target_gb() == 4.0
+
+
+def test_target_gb_cuda_cap_never_raises_the_budget():
+    gib = 1024 ** 3
+    fake = _capped_cuda(2 * gib, 22 * gib, 1 * gib, 0.9)
+    with mock.patch.object(tiled_mlp, "DEVICE_TYPE", "cuda"), mock.patch.object(torch, "cuda", fake):
+        assert tiled_mlp._default_target_gb() == 1.0

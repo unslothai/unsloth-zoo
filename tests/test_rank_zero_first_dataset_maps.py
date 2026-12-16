@@ -14,13 +14,10 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Under DDP, dataset preparation on a file-backed split runs on rank 0 first and the other ranks
-load its Arrow cache; an in-memory split (no cache file) keeps every rank running at once.
-Two CPU ranks over gloo."""
+"""Under DDP, a file-backed split's map runs on rank 0 first and other ranks load its Arrow cache."""
 
 import json
 import os
-import socket
 
 import pytest
 
@@ -31,9 +28,9 @@ import torch.multiprocessing as mp
 
 
 def _free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    from _rendezvous_port import free_port
+
+    return free_port()
 
 
 def _double(batch):

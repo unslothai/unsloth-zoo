@@ -19,6 +19,7 @@ from fla.utils import (
     IS_NVIDIA,
     IS_NVIDIA_BLACKWELL,
     IS_NVIDIA_HOPPER,
+    IS_TF32_SUPPORTED,
     TRITON_ABOVE_3_4_0,
     TRITON_ABOVE_3_7_1,
     TRITON_ABOVE_3_8_0,
@@ -42,6 +43,9 @@ def _any_visible_blackwell():
 
 BLACKWELL_8_WARP_RACE = (IS_NVIDIA_BLACKWELL or _any_visible_blackwell()) and not TRITON_ABOVE_3_8_0
 CHUNK_BWD_DV_LOCAL_NUM_WARPS = [2, 4] if BLACKWELL_8_WARP_RACE else NUM_WARPS
+
+# Unsloth: from fla 6486267, for the gated dq / dk dots in chunk_bwd_kernel_dqkwg.
+DOT_PRECISION = tl.constexpr('tf32x3' if IS_TF32_SUPPORTED else 'ieee')
 
 
 # Unsloth: per-device Hopper probe for the fla #640 tile workaround below.
@@ -211,6 +215,15 @@ def chunk_fwd_kernel_o(
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_t[:, None] & (o_v < V)[None, :])
 
 
+# Unsloth: with a 4-byte operand and V > BV, multi-stage configs overflow shared memory; keep single-stage there.
+def _prune_bwd_dqkwg_configs(configs, named_args, **kwargs):
+    args = {**named_args, **kwargs}
+    wide = any(args[n] is not None and args[n].element_size() == 4 for n in ('q', 'k', 'v', 'do', 'h', 'dh'))
+    if wide and args['V'] > args['BV']:
+        return configs
+    return [config for config in configs if config.num_stages != 1]
+
+
 @triton.heuristics({
     'USE_G': lambda args: args['g'] is not None,
     'USE_G_GAMMA': lambda args: args['g_gamma'] is not None,
@@ -222,8 +235,9 @@ def chunk_fwd_kernel_o(
         triton.Config({}, num_warps=num_warps, num_stages=num_stages)
         for num_warps in NUM_WARPS
         for num_stages in [2, 3, 4]
-    ],
+    ] + [triton.Config({}, num_warps=num_warps, num_stages=1) for num_warps in NUM_WARPS[1:]],
     key=['H', 'HV', 'K', 'V', 'BT', 'BK', 'BV', 'USE_G', 'USE_G_GAMMA', 'USE_DW', 'STATE_V_FIRST'],
+    prune_configs_by={'early_config_prune': _prune_bwd_dqkwg_configs},
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['B', 'T'])
@@ -326,7 +340,10 @@ def chunk_bwd_kernel_dqkwg(
         b_h = tl.load(p_h, mask=m_h, other=0.0)
         b_dh = tl.load(p_dh, mask=m_h, other=0.0)
         if USE_G:
-            b_dg_last += (tl.sum(b_h * b_dh))
+            # Unsloth: reduce h * dh in fp32. h / dh are stored in k.dtype, and a 16-bit
+            # product + tree sum over the [BV, BK] tile loses the gate gradient (and
+            # overflows to inf in fp16 for large states).
+            b_dg_last += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32))
         # [BT, BV] @ [BV, BT] -> [BT, BT]
         b_ds += tl.dot(b_do, tl.trans(b_v))
         # [BT, BV] @ [BV, BK] -> [BT, BK]
@@ -365,9 +382,9 @@ def chunk_bwd_kernel_dqkwg(
 
         b_ds = tl.where(m_A, b_ds * exp2(b_g[:, None] - b_g[None, :]), 0) * scale
         b_ds = b_ds.to(b_k.dtype)
-        # [BT, BK]
-        b_dq += tl.dot(b_ds, b_k)
-        b_dk += tl.dot(tl.trans(b_ds), b_q)
+        # Unsloth: tf32 rounding breaks the diagonal QK cancellation in dg under strong fp32 decay.
+        b_dq += tl.dot(b_ds, b_k, input_precision=DOT_PRECISION)
+        b_dk += tl.dot(tl.trans(b_ds), b_q, input_precision=DOT_PRECISION)
 
         b_dg = tl.sum(b_dq * b_q, axis=1) - tl.sum(b_dk * b_k, axis=1)
 

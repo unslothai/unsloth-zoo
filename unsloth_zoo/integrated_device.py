@@ -120,8 +120,7 @@ def _cuda_context_exists():
 
 
 def _any_device_integrated():
-    # Any integrated device makes double buffering pure overhead, and mixed boxes are rare; torch is imported inside so
-    # this module imports before torch is available.
+    # Any integrated device makes double buffering pure overhead; torch is imported lazily.
     try:
         import torch
         return any(
@@ -132,9 +131,7 @@ def _any_device_integrated():
         return False
 
 
-# AMD APU graphics: the GPU has no memory of its own, only a carve-out of system RAM (Raven / Picasso, Renoir / Cezanne,
-# Van Gogh, Rembrandt, Raphael, Mendocino, Phoenix / Hawk Point, Strix Point, Strix Halo, Krackan). Read from
-# gcnArchName, which every ROCm reports correctly, unlike hipDeviceProp_t::integrated before ROCm 6.2.
+# APUs share RAM; use gcnArchName: hipDeviceProp_t::integrated is unreliable before ROCm 6.2
 _HIP_APU_ARCHS = frozenset((
     "gfx902", "gfx909", "gfx90c", "gfx1033", "gfx1035", "gfx1036", "gfx1037",
     "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx1153",
@@ -187,9 +184,8 @@ def device_is_integrated_part(index):
     return any(marker in name for marker in _NVIDIA_UNIFIED_NAME_MARKERS)
 
 
-# An integrated AMD part's BIOS carve-out (UMA frame buffer, 512 MiB to 96 GiB on Strix Halo) is
-# hidden from the OS; allocations use host RAM (GTT) only beyond it, a separate budget host offload
-# relieves; shared only if the carve-out is at most CARVEOUT_MAX_SHARE of what torch can allocate.
+# AMD APU BIOS carve-out is hidden from the OS; past it, allocations use GTT host RAM; shared only
+# if carve-out is at most CARVEOUT_MAX_SHARE of allocatable memory.
 CARVEOUT_MAX_SHARE = 0.25
 
 
@@ -217,13 +213,10 @@ def _amdgpu_sysfs_vram_total(props, root = "/sys/class/drm"):
     return found[0][1] if len(found) == 1 else None
 
 
-def _windows_hidden_memory():
-    """Installed RAM minus what Windows can use, i.e. the carve-out (plus firmware reservations), or None."""
+def _windows_memory_status():
+    """kernel32 GlobalMemoryStatusEx (MEMORYSTATUSEX), or None off Windows or on failure."""
     try:
         import ctypes
-        installed_kib = ctypes.c_ulonglong(0)
-        if not ctypes.windll.kernel32.GetPhysicallyInstalledSystemMemory(ctypes.byref(installed_kib)):
-            return None
 
         class _MemoryStatusEx(ctypes.Structure):
             _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
@@ -233,7 +226,20 @@ def _windows_hidden_memory():
                         ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
         status = _MemoryStatusEx()
         status.dwLength = ctypes.sizeof(_MemoryStatusEx)
-        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        return status if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)) else None
+    except Exception:
+        return None
+
+
+def _windows_hidden_memory():
+    """Installed RAM minus what Windows can use, i.e. the carve-out (plus firmware reservations), or None."""
+    try:
+        import ctypes
+        installed_kib = ctypes.c_ulonglong(0)
+        if not ctypes.windll.kernel32.GetPhysicallyInstalledSystemMemory(ctypes.byref(installed_kib)):
+            return None
+        status = _windows_memory_status()
+        if status is None:
             return None
         return max(int(installed_kib.value) * 1024 - int(status.ullTotalPhys), 0)
     except Exception:
