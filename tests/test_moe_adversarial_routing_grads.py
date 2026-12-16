@@ -21,7 +21,7 @@ per-token loop over the forward's own top-k, on adversarial routings: exact rout
 expert, mostly empty experts, k > 1 with equal scores, unsorted / int32 / strided top-k, a single token, k == E.
 Experts no token selected must get an exactly zero gradient, and every selected one a nonzero gradient."""
 
-import contextlib
+import zlib
 
 import pytest
 import torch
@@ -40,6 +40,8 @@ def _cuda_dtype():
     except TypeError:
         native = torch.cuda.is_bf16_supported()
     return torch.bfloat16 if native else torch.float16
+
+
 E, H, I, R, SCALE = 6, 32, 24, 4, 2.0
 ALPHA, LIMIT = 1.702, 7.0
 _ENV = (
@@ -270,7 +272,7 @@ def _engaged(monkeypatch, backend, fwd):
     if backend.startswith("grouped_triton"):
         count(MU, "_triton_grouped_mm", "triton")
     if backend == "unsloth_triton":
-        from unsloth.kernels.moe.grouped_gemm import interface
+        interface = pytest.importorskip("unsloth.kernels.moe.grouped_gemm.interface", reason = "needs unsloth installed")
         count(interface, "grouped_gemm", "triton")
     return fwd
 
@@ -309,7 +311,8 @@ def _rel(a, ref):
 
 def _check(device, monkeypatch, backend, layout, mode, routing, dtype, tol):
     fwd = _setup(device, monkeypatch, backend)
-    g = torch.Generator().manual_seed(hash((layout, mode, routing)) % 1000)
+    # crc32, not hash(): str hashing is salted per process, so hash() would change the data every run.
+    g = torch.Generator().manual_seed(zlib.crc32(f"{layout}/{mode}/{routing}".encode()) % 1000)
     global H, I
     dims = (H, I)
     if BACKENDS[backend][4] == "big_dims":
