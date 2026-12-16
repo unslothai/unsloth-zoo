@@ -223,7 +223,15 @@ def _setup(device, monkeypatch, backend):
     if extra == "cpu_latch" and device == "cpu":
         _grouped_on_cpu(monkeypatch)
     if extra == "det_gather":
-        monkeypatch.setattr(MU, "_DETERMINISTIC_GATHER_MIN_TOP_K", 1)
+        # gather_routed_rows takes _RoutedRowGather only under torch.compile; force it eagerly so its backward runs.
+        plain = MU.gather_routed_rows
+
+        def gather(hidden_states, sorted_indices, top_k):
+            if hidden_states.requires_grad and sorted_indices.numel() == hidden_states.shape[0] * top_k:
+                ENGAGED["det_gather"] = ENGAGED.get("det_gather", 0) + 1
+                return MU._RoutedRowGather.apply(hidden_states, sorted_indices, top_k)
+            return plain(hidden_states, sorted_indices, top_k)
+        monkeypatch.setattr(MU, "gather_routed_rows", gather)
         if device == "cpu":
             _grouped_on_cpu(monkeypatch)
     if extra == "triton":
@@ -257,6 +265,8 @@ def _engaged(monkeypatch, backend, fwd):
 
 
 def _require_engaged(backend):
+    if backend == "grouped_det_gather":
+        assert ENGAGED.get("det_gather"), "the fixed-order routed row gather never ran"
     if backend.startswith("grouped_triton") or backend == "unsloth_triton":
         if not ENGAGED.get("triton"):
             pytest.skip(f"{backend}: the Triton kernel declined on this card (not run)")
