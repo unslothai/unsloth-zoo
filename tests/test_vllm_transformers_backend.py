@@ -270,7 +270,7 @@ def _tiny_llama_config():
 
 
 def _has_interface_call(forward):
-    """vLLM >= 0.35's attention fuser test (fusers/attention.py `interface_call`): one ALL_ATTENTION_FUNCTIONS call."""
+    """Whether `forward` references ALL_ATTENTION_FUNCTIONS, the check vLLM >= 0.35's fuser makes (fusers/attention.py `interface_call`)."""
     import ast, inspect, textwrap
     tree = ast.parse(textwrap.dedent(inspect.getsource(inspect.unwrap(forward))))
     return "ALL_ATTENTION_FUNCTIONS" in {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
@@ -281,7 +281,6 @@ def test_vllm_gets_stock_classes_for_unsloth_patched_llama(monkeypatch):
     modeling_llama = pytest.importorskip("transformers.models.llama.modeling_llama")
     from transformers import AutoModel
     config = _tiny_llama_config()
-    # What FastLlamaModel.pre_patch does to the shared classes
     for cls in (modeling_llama.LlamaAttention, modeling_llama.LlamaDecoderLayer, modeling_llama.LlamaModel):
         monkeypatch.setattr(cls, "forward", _unsloth_fast_forward)
     monkeypatch.setattr(modeling_llama, "LlamaRotaryEmbedding", _UnslothRotaryEmbedding)
@@ -303,7 +302,6 @@ def test_vllm_gets_stock_classes_for_unsloth_patched_llama(monkeypatch):
         assert vllm_attention.interface_call(type(attention).forward) is not None
         assert vllm_attention.interface_call(_unsloth_fast_forward) is None
 
-    # Training keeps Unsloth's classes, and the AutoModel mapping is restored
     trained = AutoModel.from_config(config)
     assert type(trained) is modeling_llama.LlamaModel
     assert type(trained.layers[0].self_attn).forward is _unsloth_fast_forward

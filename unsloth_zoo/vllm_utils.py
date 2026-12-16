@@ -1683,7 +1683,6 @@ pass
 
 
 def _is_unsloth_core_object(obj):
-    """Whether `obj` (a function, descriptor or class) was defined by Unsloth core (`unsloth.models...`)."""
     obj = getattr(obj, "__func__", obj)
     try:
         obj = inspect.unwrap(obj)
@@ -1695,7 +1694,6 @@ pass
 
 
 def _unsloth_patched_hf_names(module):
-    """Names in a transformers modeling module whose class attributes or globals Unsloth core replaced."""
     patched = []
     for name, value in list(vars(module).items()):
         if isinstance(value, type) and value.__module__ == module.__name__:
@@ -1710,7 +1708,7 @@ _PRISTINE_HF_MODELING_MODULES = {}
 
 
 def _pristine_hf_modeling_module(module):
-    """A private, unpatched copy of a transformers modeling module, run from its own file (not put in sys.modules)."""
+    """Unpatched transformers modeling module, executed from its own file and not registered in sys.modules."""
     name = module.__name__
     pristine = _PRISTINE_HF_MODELING_MODULES.get(name)
     if pristine is None:
@@ -1726,13 +1724,7 @@ pass
 
 @contextlib.contextmanager
 def _vllm_stock_hf_model_class(config):
-    """Point `AutoModel` at an unpatched copy of `config`'s model class while vLLM's Transformers backend builds it.
-
-    vLLM >= 0.35 serves Llama, Qwen2 and others through its Transformers backend, which finds attention by reading
-    `type(module).forward` for an `ALL_ATTENTION_FUNCTIONS` call and runs the HF forwards. Unsloth's fast
-    forwards (FastLlamaModel and friends) replace those on the shared classes, so vLLM refuses the model. The
-    engine gets its own stock classes instead; the training model keeps Unsloth's.
-    """
+    """Point AutoModel at unpatched HF classes only while vLLM builds its model: Unsloth's fast forwards make vLLM refuse it."""
     registered = None
     try:
         from transformers import AutoModel
@@ -1764,7 +1756,6 @@ pass
 
 
 def patch_vllm_transformers_backend_stock_classes():
-    """Build vLLM Transformers-backend models from unpatched HF classes (see `_vllm_stock_hf_model_class`)."""
     try:
         from vllm.model_executor.models.transformers import base as _base
     except Exception:
