@@ -3403,6 +3403,33 @@ def _merged_save_method(save_method, kwargs):
     return "merged_float32" if save_method == "merged_16bit" and _requests_float32(dtype) else save_method
 
 
+_LORA_ADAPTER_FILES = ("adapter_config.json", "adapter_model.safetensors", "adapter_model.bin")
+
+
+def _move_aside_lora_adapter(save_directory):
+    """Move a LoRA adapter aside, never delete it (may be the only copy): with adapter_config.json present,
+    transformers loads the base model plus adapter and ignores the merged weights."""
+    if os.environ.get("RANK", "0").strip() not in ("", "0"):
+        return None
+    directory = os.fspath(save_directory)
+    if not os.path.isfile(os.path.join(directory, "adapter_config.json")):
+        return None
+    target, suffix = os.path.join(directory, "lora_adapter_before_merge"), 1
+    while os.path.lexists(target):
+        suffix += 1
+        target = os.path.join(directory, f"lora_adapter_before_merge_{suffix}")
+    os.makedirs(target)
+    moved = []
+    for name in _LORA_ADAPTER_FILES:
+        source = os.path.join(directory, name)
+        if os.path.isfile(source):
+            os.replace(source, os.path.join(target, name))
+            moved.append(name)
+    _print(f"{directory} held a LoRA adapter ({', '.join(moved)}), so a reload would load the base model plus that "
+           f"adapter instead of the merged weights. Moved it to {target}.")
+    return target
+
+
 def save_pretrained_merged(self, save_directory, tokenizer = None, save_method = "merged_16bit", **kwargs):
     """CPU save_pretrained_merged: "lora" (adapters) or "merged_16bit" (float32 with dtype = torch.float32)."""
     _check_save_method(save_method)
@@ -3416,6 +3443,8 @@ def save_pretrained_merged(self, save_directory, tokenizer = None, save_method =
         self.save_pretrained(save_directory, **{k: v for k, v in kwargs.items() if k in ("safe_serialization", "max_shard_size")})
     else:
         _save_merged(self, save_directory, save_method, **kwargs)
+        # Runs after the merged write, so a failed save keeps the adapter in place.
+        _move_aside_lora_adapter(save_directory)
     if tokenizer is not None:
         tokenizer.save_pretrained(save_directory)
     return save_directory
