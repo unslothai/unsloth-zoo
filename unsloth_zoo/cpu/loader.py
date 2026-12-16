@@ -71,6 +71,12 @@ def _cpu_load_mode(model):
     method = getattr(getattr(getattr(model, "hf_quantizer", None), "quantization_config", None), "quant_method", None)
     if method is None:
         return "16bit"
+    # TorchAO wrappers expose the compute dtype. Check their stored codes so a
+    # recipe that skipped every layer still reports a dense model.
+    if getattr(method, "value", method) == "torchao" and any(
+        getattr(getattr(p, "qdata", None), "dtype", None) == torch.int8 for p in model.parameters()
+    ):
+        return "torchao"
     # A dequantizing quantizer can stay attached (transformers 4.57) over dense weights.
     packed = any(t.dtype != torch.bool and t.element_size() == 1
                  for t in itertools.chain(model.parameters(), model.buffers()))
@@ -1265,6 +1271,15 @@ class FastCPUModel:
         # As on GPU, a caller's bitsandbytes config overrides load_in_4bit / load_in_8bit: its 4-bit one (FP4, own
         # double quant / skip list) is the load, never the default NF4; 8-bit loads 16-bit on CPU.
         caller_quantization = kwargs.get("quantization_config")
+        # An explicit TorchAO int8 recipe wins over the default NF4 request.
+        # Keep it out of the dense frozen-bf16 storage conversion as well.
+        ao_int8 = (
+            type(caller_quantization).__name__ == "TorchAoConfig"
+            and type(getattr(caller_quantization, "quant_type", None)).__name__ == "Int8WeightOnlyConfig"
+            and not kwargs.get("gguf_file") and not full_finetuning
+        )
+        if ao_int8:
+            load_in_4bit = load_in_8bit = False
         caller_bnb_4bit = _bnb_4bit_config(caller_quantization)
         if caller_bnb_4bit is not None:
             load_in_4bit, load_in_8bit = True, False
@@ -1419,7 +1434,7 @@ class FastCPUModel:
                        "and can be 100x slower. Reload with full_finetuning = False for LoRA (get_peft_model), "
                        "or use a smaller model.")
 
-        quantization_config = None
+        quantization_config = caller_quantization if ao_int8 else None
         extra_skip = []
         if use_4bit and callable(architecture_skip_modules) and not _PREQUANTIZED_SUFFIX.search(model_name):
             model_types = _checkpoint_model_types(
@@ -1459,7 +1474,7 @@ class FastCPUModel:
         frozen_env = os.environ.get("UNSLOTH_CPU_FROZEN_BF16", "").strip().lower()
         frozen_wanted = _frozen_bf16_wanted(frozen_env)
         frozen_bf16 = (
-            frozen_wanted and dtype == torch.float32 and not auto_dtype
+            frozen_wanted and dtype == torch.float32 and not auto_dtype and not ao_int8
             and not use_4bit and not full_finetuning
             and _checkpoint_dtype(model_name, token = token, revision = revision,
                                   trust_remote_code = trust_remote_code, **probe_kwargs) == torch.bfloat16
