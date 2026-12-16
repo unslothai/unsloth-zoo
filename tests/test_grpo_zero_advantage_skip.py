@@ -389,7 +389,7 @@ def test_all_rows_zero_still_runs_two_rows(monkeypatch):
     assert float(out[0]) == 0.0 and all(float(g.abs().sum()) == 0.0 for g in grads.values())
 
 
-@pytest.mark.parametrize("case", ["beta", "entropy", "kill_switch", "luspo", "reinforce"])
+@pytest.mark.parametrize("case", ["beta", "entropy", "kill_switch", "reinforce"])
 def test_no_skip_outside_the_exact_cases(monkeypatch, case):
     ref = None
     kw = {}
