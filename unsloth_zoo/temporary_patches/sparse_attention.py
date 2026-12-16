@@ -110,8 +110,11 @@ def _flat(text):
 
 
 def _has_lines(function, lines):
+    """A tuple entry matches when any one of its spellings is present."""
     source = _flat(_source(function))
-    return bool(source) and all(_flat(line) in source for line in lines)
+    return bool(source) and all(
+        any(_flat(x) in source for x in line) if isinstance(line, tuple) else _flat(line) in source for line in lines
+    )
 
 
 def _ignores_kwargs(function):

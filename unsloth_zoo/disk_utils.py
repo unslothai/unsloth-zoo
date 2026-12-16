@@ -99,8 +99,21 @@ def _is_uint8(param):
     return str(getattr(param, "dtype", "")) == "torch.uint8"
 
 
+def _shape_numel(shape):
+    n = 1
+    for dim in shape:
+        n *= int(dim)
+    return n
+
+
 def logical_numel(param, name = ""):
-    """Not numel(): bnb packs 2 4-bit params/uint8; MXFP4 _blocks count 2x, _scales count 0."""
+    """Logical element count; numel() is wrong for packed storage."""
+    try:
+        shape = getattr(param, "_original_shape", None)
+        if shape is not None:
+            return _shape_numel(shape)
+    except Exception:
+        pass
     if name and _is_uint8(param):
         if name.endswith("_scales"):
             return 0
@@ -112,10 +125,7 @@ def logical_numel(param, name = ""):
     try:
         shape = getattr(getattr(param, "quant_state", None), "shape", None)
         if shape is not None:
-            n = 1
-            for dim in shape:
-                n *= int(dim)
-            return n
+            return _shape_numel(shape)
     except Exception:
         pass
     try:
@@ -124,10 +134,24 @@ def logical_numel(param, name = ""):
         return 0
 
 
+def _packed_gguf_numel(model):
+    found = {}
+    try:
+        for module in model.modules():
+            params = getattr(module, "_parameters", None)
+            packed = params.get("weight_packed") if isinstance(params, dict) else None
+            if packed is not None and _is_uint8(packed) and hasattr(module, "in_features"):
+                found[id(packed)] = int(module.out_features) * int(module.in_features)
+    except Exception:
+        return {}
+    return found
+
+
 def model_logical_numel(model):
     """Total logical parameter count, or 0 if unmeasurable; iterates named_parameters() since MXFP4 packing is only identifiable by name."""
+    packed = _packed_gguf_numel(model)
     try:
-        return sum(logical_numel(p, n) for n, p in model.named_parameters())
+        return sum(packed.get(id(p)) or logical_numel(p, n) for n, p in model.named_parameters())
     except Exception:
         pass
     try:

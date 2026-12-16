@@ -1402,6 +1402,12 @@ def _decline(experts, reason):
     return None
 
 
+def _gate_constant(experts, name, default):
+    """GPT-OSS clamp constant; None ("no clipping") only occurs on own-gate experts, which never read it."""
+    value = getattr(experts, name, None)
+    return float(default if value is None else value)
+
+
 def _build_stacked_nf4(experts, hidden_dim):
     from .moe_utils import _gate_up_is_interleaved
     if triton is None:
@@ -1445,7 +1451,7 @@ def _build_stacked_nf4(experts, hidden_dim):
     return {
         "gate_up": gu, "down": dn, "E": E, "act": act, "own_gate": own_gate,
         "interleaved": bool(_gate_up_is_interleaved(experts)),
-        "alpha": float(getattr(experts, "alpha", 1.702)), "limit": float(getattr(experts, "limit", 7.0)),
+        "alpha": _gate_constant(experts, "alpha", 1.702), "limit": _gate_constant(experts, "limit", 7.0),
     }
 
 
@@ -1786,7 +1792,7 @@ def routed_moe_forward(experts, hidden_states, top_k_index, top_k_weights):
             x, top_k_index, rw, w_gu, w_dn, *biases,
             act, interleaved,
             [gu_lora[:3]] if gu_lora is not None else (), [dn_lora[:3]] if dn_lora is not None else (),
-            float(getattr(experts, "alpha", 1.702)), float(getattr(experts, "limit", 7.0)),
+            _gate_constant(experts, "alpha", 1.702), _gate_constant(experts, "limit", 7.0),
             out_dtype = hidden_states.dtype,
         )
     return out.view(hidden_states.shape[:-1] + (out.shape[-1],))

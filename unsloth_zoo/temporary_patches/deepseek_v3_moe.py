@@ -168,7 +168,7 @@ def _patch_deepseek_v3_causal_lm_forward():
                     inputs_embeds=inputs_embeds,
                     labels=labels,
                     use_cache=use_cache,
-                    output_router_logits=output_router_logits,
+                    **({} if output_router_logits is None else {"output_router_logits": output_router_logits}),
                     cache_position=cache_position,
                     logits_to_keep=logits_to_keep,
                     **kwargs,
@@ -181,7 +181,7 @@ def _patch_deepseek_v3_causal_lm_forward():
                 **{_cache_kwarg: past_key_values},
                 inputs_embeds=inputs_embeds,
                 use_cache=use_cache,
-                output_router_logits=output_router_logits,
+                **({} if output_router_logits is None else {"output_router_logits": output_router_logits}),
                 cache_position=cache_position,
                 **kwargs,
             )

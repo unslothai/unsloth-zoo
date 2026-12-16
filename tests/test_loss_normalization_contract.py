@@ -360,16 +360,103 @@ def test_classification_labels_are_never_run_through_the_causal_counter(
                       (lambda *a, **k: None) if custom_loss else None),
         iter([batch]), 1,
     )
-    assert count is None, (
+    # A custom loss gets every row label (unshifted), never the causal count.
+    expected = batch_size if custom_loss else None
+    assert (count if count is None else int(count)) == expected, (
         f"batch_size={batch_size} attention_mask={with_attention_mask} "
-        f"custom_loss={custom_loss}: the causal token counter ran on "
-        f"one-label-per-row targets and returned {count}"
+        f"custom_loss={custom_loss}: expected {expected}, got {count}"
     )
+
+
+@pytest.mark.parametrize("stock_counter", [True, False])
+@pytest.mark.parametrize("accepts", [True, False])
+def test_custom_classifier_loss_gets_trainers_unshifted_count(accepts, stock_counter):
+    import torch
+    from transformers import Trainer
+
+    counter = getattr(Trainer, "_get_num_items_in_batch", None)
+    if stock_counter and counter is None:
+        pytest.skip("Trainer._get_num_items_in_batch first ships in transformers 4.57; stock_counter=False covers older")
+    trainer = _fake_trainer(_tiny_sequence_classifier(), accepts, lambda *a, **k: None, shifts = False)
+    if stock_counter:
+        trainer._get_num_items_in_batch = counter.__get__(trainer)
+    batches = [_classification_batch(3), _classification_batch(2)]
+    batches[0]["labels"][1] = -100
+    sampled, count = _loss_utils()._unsloth_get_batch_samples(
+        trainer, iter(batches), 2, torch.device("cpu"),
+    )
+    assert len(sampled) == 2
+    assert count is not None and int(count) == 4
+    trainer.compute_loss_func = None
+    assert _loss_utils()._unsloth_get_batch_samples(trainer, iter(batches), 2, torch.device("cpu"))[1] is None
+
+
+@pytest.mark.parametrize("stock_counter", [True, False])
+@pytest.mark.parametrize("strict", [True, False])
+def test_custom_classifier_loss_gradient_matches_fp64_full_batch(tmp_path, strict, stock_counter):
+    """A real Trainer step (batch 2, GA 2) with the Unsloth counter and a sum / num_items_in_batch
+    classification loss must give the fp64 mean-over-the-window gradient: without the count the strict
+    loss raises and the numel fallback scales the gradient by GA."""
+    import types
+
+    import torch
+    from transformers import LlamaConfig, LlamaForSequenceClassification, Trainer, TrainingArguments
+
+    if stock_counter and getattr(Trainer, "_get_num_items_in_batch", None) is None:
+        pytest.skip("Trainer._get_num_items_in_batch first ships in transformers 4.57; stock_counter=False covers older")
+    mod = _loss_utils()
+    mod.ALLOWED_NUM_ITEMS_IN_BATCH.clear()
+    torch.manual_seed(0)
+    config = LlamaConfig(
+        vocab_size = 32, hidden_size = 16, intermediate_size = 32, num_hidden_layers = 1,
+        num_attention_heads = 2, num_key_value_heads = 1, num_labels = 3, pad_token_id = 0,
+    )
+    model = LlamaForSequenceClassification(config).float()
+    reference = LlamaForSequenceClassification(config).double()
+    reference.load_state_dict(model.state_dict())
+    g = torch.Generator().manual_seed(5)
+    ids = torch.randint(1, 32, (4, 6), generator = g)
+    labels = torch.tensor([0, 2, -100, 1])
+    rows = [{"input_ids": ids[i], "labels": labels[i]} for i in range(4)]
+
+    def criterion(outputs, labels, num_items_in_batch = None):
+        total = torch.nn.functional.cross_entropy(outputs.logits.float(), labels, reduction = "sum")
+        if num_items_in_batch is None and not strict:
+            num_items_in_batch = (labels != -100).sum()
+        return total / num_items_in_batch
+
+    grads = {}
+
+    class Grab(__import__("transformers").TrainerCallback):
+        def on_pre_optimizer_step(self, args, state, control, model = None, **kwargs):
+            grads["score"] = model.score.weight.grad.detach().double().clone()
+
+    args = TrainingArguments(
+        output_dir = str(tmp_path), per_device_train_batch_size = 2, gradient_accumulation_steps = 2,
+        max_steps = 1, learning_rate = 0.0, optim = "sgd", max_grad_norm = 0.0, use_cpu = True,
+        report_to = [], save_strategy = "no", logging_strategy = "no", dataloader_num_workers = 0,
+        remove_unused_columns = False,
+    )
+    # Older transformers have no counter: None takes the inline fallback.
+    TrainerClass = Trainer if stock_counter else type("OldTrainer", (Trainer,), {"_get_num_items_in_batch": None})
+    trainer = TrainerClass(
+        model = model, args = args, train_dataset = rows, compute_loss_func = criterion,
+        callbacks = [Grab()],
+    )
+    trainer.get_batch_samples = types.MethodType(mod._unsloth_get_batch_samples, trainer)
+    trainer.train()
+
+    logits = reference(input_ids = ids).logits
+    oracle = torch.nn.functional.cross_entropy(logits, labels, reduction = "sum") / (labels != -100).sum()
+    oracle.backward()
+    error = (grads["score"] - reference.score.weight.grad).abs().max().item()
+    scale = reference.score.weight.grad.abs().max().item()
+    assert error <= 1e-5 * max(scale, 1.0), (error, scale)
 
 
 @pytest.mark.parametrize("batch_size", [1, 2, 4])
 def test_a_classifier_the_detector_never_matches_is_not_widened_into(batch_size):
-    """An unpatched backbone matches nothing and has_kwargs stays False, so the widened gate (1217) must still not count it, unlike the fixture above."""
+    """An unpatched backbone matches nothing; its custom loss still gets the unshifted row count, never the causal one."""
     torch = pytest.importorskip("torch")
     import torch.nn as nn
     mod = _loss_utils()
@@ -382,7 +469,7 @@ def test_a_classifier_the_detector_never_matches_is_not_widened_into(batch_size)
         _fake_trainer(DebertaV2ForSequenceClassification(), False, lambda *a, **k: None),
         iter([_classification_batch(batch_size)]), 1,
     )
-    assert count is None, f"batch_size={batch_size}: counted {count} on row labels"
+    assert count is not None and int(count) == batch_size, f"batch_size={batch_size}: counted {count} on row labels"
 
 
 @pytest.mark.parametrize("labels", [

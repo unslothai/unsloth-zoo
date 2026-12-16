@@ -58,9 +58,33 @@ def _cpu_8bit_adamw_works():
 
 
 @functools.cache
+def _cpu_torchao_8bit_adamw_works():
+    """transformers' adamw_torch_8bit is torchao's AdamW8bit, which steps CPU tensors with 8-bit states."""
+    try:
+        import importlib.metadata
+        from packaging.version import Version
+        if Version(importlib.metadata.version("torchao")) >= Version("0.11.0"):
+            from torchao.optim import AdamW8bit
+        else:
+            from torchao.prototype.low_bit_optim import AdamW8bit
+        weight = torch.nn.Parameter(torch.zeros(4096))
+        weight.grad = torch.ones(4096)
+        optimizer = AdamW8bit([weight], lr = 1e-3)
+        optimizer.step()
+        state = optimizer.state[weight].get("exp_avg", None)
+        return bool(state is not None and type(state).__name__ == "OptimState8bit" and torch.isfinite(weight).all()
+                    and weight.lt(0).all())
+    except Exception as exc:  # noqa: BLE001
+        print(f"Unsloth (CPU): UNSLOTH_CPU_8BIT_OPTIMIZER=1 with adamw_torch_8bit needs torchao >= 0.4 "
+              f"({type(exc).__name__}: {str(exc).strip().splitlines()[-1] if str(exc).strip() else ''}).")
+        return False
+
+
+@functools.cache
 def _note_cpu_8bit_adamw(optim):
+    backend = "torchao" if optim == "adamw_torch_8bit" else "bitsandbytes"
     print(f"Unsloth (CPU): keeping optim = {optim!r} (UNSLOTH_CPU_8BIT_OPTIMIZER=1): AdamW states take about "
-          "2 bytes per parameter instead of 8, but each bitsandbytes CPU step is several times slower.")
+          f"2 bytes per parameter instead of 8, but each {backend} CPU step is slower.")
 
 
 @functools.cache
@@ -103,7 +127,10 @@ def normalize_cpu_training_arguments(args):
         # bf16 autocast without AMX / AVX512-BF16 / Arm BF16 is emulated and several times slower.
         args.bf16 = False
     optim = str(_name(getattr(args, "optim", "")) or "").lower()
-    if optim in _CPU_8BIT_ADAMW and os.environ.get("UNSLOTH_CPU_8BIT_OPTIMIZER", "0") == "1" and _cpu_8bit_adamw_works():
+    cpu_8bit = os.environ.get("UNSLOTH_CPU_8BIT_OPTIMIZER", "0") == "1"
+    if cpu_8bit and optim in _CPU_8BIT_ADAMW and _cpu_8bit_adamw_works():
+        _note_cpu_8bit_adamw(optim)
+    elif cpu_8bit and optim == "adamw_torch_8bit" and _cpu_torchao_8bit_adamw_works():
         _note_cpu_8bit_adamw(optim)
     elif optim in _GPU_ONLY_OPTIMIZERS or any(tag in optim for tag in ("8bit", "paged", "bnb", "npu", "xla")):
         print(f"Unsloth (CPU): optim = {optim!r} needs a GPU, using {_cpu_adamw()!r}.")
@@ -942,6 +969,9 @@ def _patch_cpu_fp16_accelerator(trainer_cls):
         _cpu_activation_offloading_off(self.args)
         result = original(self, *args, **kwargs)
         accelerator = getattr(self, "accelerator", None)
+        # transformers 5.2 to 5.5.3 builds accelerate with num_steps = GA: backward divides by GA twice (GPU route clamps too).
+        if accelerator is not None and getattr(accelerator, "gradient_accumulation_steps", 1) > 1:
+            accelerator.gradient_accumulation_steps = 1
         if (
             accelerator is not None
             and getattr(self.args, "fp16", False)
@@ -1365,7 +1395,7 @@ def _kto_chunked_forward(trainer, original):
         if trainer.calculate_KL:
             with torch.no_grad():
                 kl = scores(target, model, batch["KL_completion_input_ids"], batch["KL_completion_attention_mask"],
-                            batch["KL_completion_labels"])
+                            batch["KL_completion_labels"], logps_only = True)
             if kl is None:
                 return original(model, batch)
             KL_logps = kl[0]
@@ -1575,6 +1605,127 @@ def _preserve_cpu_rollout_checkpointing(trainer):
     trainer._generate_and_score_completions = generate_and_score_completions
 
 
+def _rope_cache_key(model):
+    """The config fields that set the rotary frequencies, or None for a model without RoPE."""
+    while hasattr(model, "_orig_mod"):
+        model = model._orig_mod
+    config = getattr(model, "config", None)
+    config = getattr(config, "text_config", None) or config
+    fields = ("rope_parameters", "rope_scaling", "rope_theta", "max_position_embeddings")
+    key = tuple((name, repr(getattr(config, name, None))) for name in fields)
+    return key if any(name != "max_position_embeddings" and value != "None" for name, value in key) else None
+
+
+def _sync_reference_rope(model, ref):
+    """Share the policy's rotary modules and RoPE config with the reference: TRL's reload drops load-time scaling."""
+    while hasattr(model, "_orig_mod"):
+        model = model._orig_mod
+    while hasattr(ref, "_orig_mod"):
+        ref = ref._orig_mod
+
+    def frequencies(module):
+        # Substring match: Gemma 3 names its buffers per layer type (sliding_attention_inv_freq).
+        return {k: v for k, v in getattr(module, "_buffers", {}).items() if "inv_freq" in k and v is not None}
+
+    pairs, differs = [], False
+    for name, module in model.named_modules(remove_duplicate = False):
+        source = frequencies(module)
+        if not source or not name or next(module.parameters(), None) is not None:
+            continue
+        try:
+            target = ref.get_submodule(name)
+        except AttributeError:
+            continue
+        current = frequencies(target)
+        if not current or target is module:
+            continue
+        pairs.append(name)
+        differs = differs or type(module) is not type(target) or source.keys() != current.keys() or any(
+            v.shape != current[k].shape or not torch.equal(v.detach().cpu(), current[k].detach().cpu())
+            for k, v in source.items()
+        )
+    configs = [(getattr(model, "config", None), getattr(ref, "config", None))]
+    if all(hasattr(c, "get_text_config") for c in configs[0]):
+        text = (configs[0][0].get_text_config(), configs[0][1].get_text_config())
+        if text[0] is not configs[0][0]:
+            configs.append(text)
+    fields = (
+        "rope_parameters", "rope_scaling", "rope_theta", "max_position_embeddings", "original_max_position_embeddings",
+    )
+    changes = [
+        (dst, field, getattr(src, field))
+        for src, dst in configs
+        if src is not None and dst is not None
+        for field in fields
+        if hasattr(src, field) and repr(getattr(src, field)) != repr(getattr(dst, field, None))
+    ]
+    if not pairs or not (differs or changes):
+        return False
+    import copy
+    for name in pairs:
+        parent, _, child = name.rpartition(".")
+        setattr(ref.get_submodule(parent) if parent else ref, child, model.get_submodule(name))
+    for dst, field, value in changes:
+        try:
+            setattr(dst, field, copy.deepcopy(value))
+        except Exception:
+            pass
+    return True
+
+
+def _complete_reference_adapter(model):
+    """TRL copies the "default" adapter into "ref" by matching ".default." in parameter names, which misses PEFT's
+    ParameterDict entries whose names end in ".default": embedding LoRA (lora_embedding_A / B) and trainable token
+    rows (trainable_tokens_delta). Copy those too, so the reference is the policy TRL starts from."""
+    if model is None or "ref" not in (getattr(model, "peft_config", None) or {}):
+        return
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if not name.endswith(".default"):
+                continue
+            try:
+                ref = model.get_parameter(name[:-len("default")] + "ref")
+            except AttributeError:
+                continue
+            if ref is not param and ref.shape == param.shape:
+                ref.copy_(param)
+
+
+def _resize_reference_vocab(model, ref, policy, target):
+    """TRL reloads the original checkpoint for the reference; after resize_model_vocab its vocabulary tables have
+    the old row count. Resize only those tables (and an output bias) to the policy's, else return False."""
+    pairs = []
+    for getter in ("get_input_embeddings", "get_output_embeddings"):
+        left = getattr(model, getter, lambda: None)()
+        right = getattr(ref, getter, lambda: None)()
+        if left is None and right is None:
+            continue
+        if type(left) is not type(right) or getattr(left, "weight", None) is None:
+            return False
+        pairs.append((left.weight, right.weight))
+        if getattr(left, "bias", None) is not None and getattr(right, "bias", None) is not None:
+            pairs.append((left.bias, right.bias))
+    if not pairs:
+        return False
+    allowed = {(a.data_ptr(), b.data_ptr()) for a, b in pairs}
+    rows = {a.shape[0] for a, _ in pairs}
+    for key, src in policy.items():
+        dst = target[key]
+        if src.shape == dst.shape:
+            continue
+        if (
+            (src.data_ptr(), dst.data_ptr()) not in allowed
+            or src.ndim != dst.ndim or src.shape[1:] != dst.shape[1:]
+        ):
+            return False
+    if len(rows) != 1 or not callable(getattr(ref, "resize_token_embeddings", None)):
+        return False
+    # Every row is overwritten by the policy's next: keep the new-row init off the training RNG.
+    with torch.random.fork_rng(devices = []):
+        ref.resize_token_embeddings(rows.pop(), mean_resizing = False)
+    return True
+
+
 def _patch_cpu_preference_trainers(trainer_cls):
     """Trainer.__init__ builds the accelerator once per trainer: the hook that sees every TRL trainer instance without
     importing trl.experimental (which warns on import)."""
@@ -1586,14 +1737,18 @@ def _patch_cpu_preference_trainers(trainer_cls):
     def create_accelerator_and_postprocess(self, *args, **kwargs):
         # Also covers activation_offloading set on the config after it was built (read later in the trainer's init).
         _cpu_activation_offloading_off(self.args)
+        # TRL added its "ref" adapter before this, and hashes / scores it after.
+        _complete_reference_adapter(vars(self).pop("_unsloth_new_ref_adapter", None))
         result = original(self, *args, **kwargs)
         _densify_packed_heads(self)
         _preserve_cpu_rollout_checkpointing(self)
-        # Stock TRL's score cache key omits ld_alpha, which LD-DPO scores depend on.
+        # Stock TRL's score cache key hashes the reference weights only: LD-DPO's ld_alpha and the RoPE
+        # settings (inv_freq is a non-persistent buffer) change the scores too.
+        # Keyed on where the scorer is defined: subclasses (trl.experimental.kto's shim, user trainers) inherit it.
+        scorer = getattr(getattr(type(self), "_precompute_ref_logps", None), "__module__", "") or ""
         if (
-            type(self).__module__ == "trl.trainer.dpo_trainer"
+            scorer.startswith("trl.") and scorer.endswith(("dpo_trainer", "kto_trainer"))
             and getattr(self.args, "precompute_ref_log_probs", False)
-            and getattr(self.args, "ld_alpha", None) is not None
         ):
             precompute = getattr(self, "_precompute_ref_logps", None)
             if callable(precompute) and not getattr(precompute, "_unsloth_ld_alpha_key", False):
@@ -1602,12 +1757,28 @@ def _patch_cpu_preference_trainers(trainer_cls):
 
                 @functools.wraps(precompute)
                 def precompute_ld(dataset, *args, **kwargs):
+                    # TRL 0.29 - 1.9 DPO scores a reloaded implicit reference here, inside its __init__.
+                    policy = vars(self).get("_unsloth_implicit_ref_policy")
+                    ref = getattr(self, "ref_model", None)
+                    if (
+                        policy is not None and ref is not None and self.model is policy
+                        and not self.is_deepspeed_enabled and not self.is_fsdp_enabled
+                    ):
+                        _sync_reference_rope(policy, ref)
                     fingerprint = getattr(dataset, "_fingerprint", None)
                     if isinstance(fingerprint, str):
-                        dataset = copy(dataset)
-                        dataset._fingerprint = Hasher.hash(
-                            (fingerprint, "unsloth_ld_alpha", float(self.args.ld_alpha))
-                        )
+                        extra = []
+                        if getattr(self.args, "ld_alpha", None) is not None:
+                            extra.append(("unsloth_ld_alpha", float(self.args.ld_alpha)))
+                        ref = getattr(self, "ref_model", None)
+                        rope = _rope_cache_key(self.model if ref is None else ref)
+                        if rope is not None:
+                            extra.append(("unsloth_rope", rope))
+                        if extra:
+                            dataset = copy(dataset)
+                            for item in extra:
+                                fingerprint = Hasher.hash((fingerprint, *item))
+                            dataset._fingerprint = fingerprint
                     return precompute(dataset, *args, **kwargs)
 
                 precompute_ld._unsloth_ld_alpha_key = True
@@ -1863,6 +2034,37 @@ def _patch_max_seq_length_alias(config_cls):
     config_cls.__init__ = __init__
 
 
+def _patch_note_unset_max_length(config_cls):
+    """TRL's default looks like a chosen 1024: mark configs built without a length until max_length is assigned."""
+    original = config_cls.__init__
+    if getattr(original, "_unsloth_cpu_notes_length", False):
+        return
+    original_setattr = config_cls.__setattr__
+
+    @functools.wraps(original)
+    def __init__(self, *args, **kwargs):
+        unset = "max_length" not in kwargs and kwargs.get("max_seq_length") is None
+        original(self, *args, **kwargs)
+        if unset:
+            vars(self)["_unsloth_cpu_length_unset"] = True
+
+    def __setattr__(self, name, value):
+        if name == "max_length":
+            vars(self).pop("_unsloth_cpu_length_unset", None)
+        original_setattr(self, name, value)
+
+    __init__._unsloth_cpu_notes_length = True
+    config_cls.__init__ = __init__
+    config_cls.__setattr__ = __setattr__
+
+
+def _default_max_length_to_model(model, training_args):
+    """As on GPU: a max_length the caller did not set is the load's max_seq_length, not TRL's 1024."""
+    length = getattr(model, "max_seq_length", None)
+    if isinstance(length, int) and length > 0 and vars(training_args).get("_unsloth_cpu_length_unset", False):
+        vars(training_args)["max_length"] = length
+
+
 def _sft_loss_takes_num_items(trainer):
     """The CPU SFT loss (chunked CE or TRL's fused LM head) divides by num_items_in_batch itself, whatever the
     model's accepts_loss_kwargs says."""
@@ -1886,6 +2088,191 @@ def _count_items_for_sft_loss(trainer):
         return False
     trainer.model_accepts_loss_kwargs = True
     return True
+
+
+def _tokenize_text_row(example, tokenizer, field, eos, ends, auto_eos):
+    text = example[field]
+    bos = tokenizer.bos_token
+    add_special_tokens = not (bos and text.startswith(bos))
+    # A tokenizer appending EOS itself only does so with add_special_tokens on.
+    if eos and not (auto_eos and add_special_tokens) and not text.rstrip().endswith(ends):
+        text = text + eos
+    return {"input_ids": tokenizer(text, add_special_tokens = add_special_tokens)["input_ids"]}
+
+
+def _drop_prompt_without_completion(dataset, processing_class, args, formatting_func):
+    """Drop an unpaired `prompt` beside messages/text: TRL would read it as half a pair (KeyError 'completion')."""
+    from transformers import PreTrainedTokenizerBase
+    field = getattr(args, "dataset_text_field", None) or "text"
+    if (
+        formatting_func is not None
+        or not isinstance(processing_class, PreTrainedTokenizerBase)
+        or (getattr(args, "dataset_kwargs", None) or {}).get("skip_prepare_dataset")
+        or field == "prompt"
+    ):
+        return dataset
+    first = next(iter(dataset), {})
+    if "prompt" not in first or "completion" in first or "input_ids" in first:
+        return dataset
+    messages = first.get("messages")
+    if not (
+        isinstance(messages, list) and messages and isinstance(messages[0], dict) and "role" in messages[0]
+        or "messages" not in first and isinstance(first.get(field), str)
+    ):
+        return dataset
+    return dataset.remove_columns("prompt")
+
+
+def _tokenize_text_rows(dataset, processing_class, args, formatting_func):
+    """Text rows tokenized as the GPU route's sft_prepare_dataset: no second BOS on text starting with one, no EOS
+    after a trailing special token (ChatML ends `<|im_end|>\n`). TRL still builds labels, truncates and packs."""
+    from datasets import Dataset, IterableDataset
+    from transformers import PreTrainedTokenizerBase
+    from trl.data_utils import is_conversational
+    field = getattr(args, "dataset_text_field", None) or "text"
+    columns = getattr(dataset, "column_names", None)
+    # IterableDataset.map often clears column_names; take the keys from the same row we inspect, as TRL does.
+    if columns is None and isinstance(dataset, IterableDataset):
+        first = next(iter(dataset), {})
+        columns = list(first)
+    else:
+        first = next(iter(dataset), {}) if isinstance(columns, list) else {}
+    # TRL tokenizes prompt / completion and conversational columns ahead of `text` (completion / assistant masks).
+    if (
+        formatting_func is not None
+        or ("prompt" in first and ("completion" in first or "messages" in first or not isinstance(first["prompt"], str)))
+        or is_conversational(first)
+        or (getattr(args, "dataset_kwargs", None) or {}).get("skip_prepare_dataset")
+        or not isinstance(processing_class, PreTrainedTokenizerBase)
+        or not isinstance(columns, list)
+        or field not in columns
+        or "input_ids" in columns
+        or not isinstance(first.get(field), str)
+    ):
+        return dataset
+    eos = processing_class.eos_token
+    ends = tuple(t for t in processing_class.all_special_tokens if isinstance(t, str) and t)
+    ends += tuple(str(t) for t in processing_class.added_tokens_decoder.values() if getattr(t, "special", False))
+    auto_eos = False
+    if eos:
+        ends += (eos,)
+        auto_eos = processing_class("a")["input_ids"][-1:] == [processing_class.eos_token_id]
+    fn_kwargs = {"tokenizer": processing_class, "field": field, "eos": eos, "ends": ends, "auto_eos": auto_eos}
+    map_kwargs = {"fn_kwargs": fn_kwargs}
+    if isinstance(dataset, Dataset):
+        map_kwargs["num_proc"] = args.dataset_num_proc
+    return dataset.map(_tokenize_text_row, **map_kwargs)
+
+
+def _append_completion_eos(example, eos):
+    completion = example["completion"]
+    if isinstance(completion, str) and not completion.endswith(eos):
+        example["completion"] = completion + eos
+    return example
+
+
+def _completion_eos_beside_text(dataset, processing_class, args, formatting_func):
+    """Prompt/completion rows with a text column: drop it (as the GPU route does); TRL's add_eos would put EOS on it."""
+    from transformers import PreTrainedTokenizerBase
+    field = getattr(args, "dataset_text_field", None) or "text"
+    columns = getattr(dataset, "column_names", None)
+    if formatting_func is not None or not isinstance(processing_class, PreTrainedTokenizerBase):
+        return dataset, args
+    if isinstance(columns, list) and not ({"prompt", "completion"} <= set(columns) and {field, "text"} & set(columns)):
+        return dataset, args
+    first = next(iter(dataset), {})
+    eos = processing_class.eos_token
+    drop = sorted(({field, "text"} - {"prompt", "completion"}) & set(first))
+    if (
+        not eos
+        or "input_ids" in first
+        or not isinstance(first.get("prompt"), str)
+        or not isinstance(first.get("completion"), str)
+        or not drop and field != "prompt"
+        or processing_class("a")["input_ids"][-1:] == [processing_class.eos_token_id]
+    ):
+        return dataset, args
+    from copy import copy
+    from datasets import Dataset
+    map_kwargs = {"num_proc": args.dataset_num_proc} if isinstance(dataset, Dataset) else {}
+    dataset = dataset.map(_append_completion_eos, fn_kwargs = {"eos": eos}, remove_columns = drop or None, **map_kwargs)
+    # TRL >= 0.23 reads add_eos's field from args; set it to completion on a copy, not the caller's.
+    args = copy(args)
+    args.dataset_text_field = "completion"
+    return dataset, args
+
+
+class _SingleBosPromptTokenizer:
+    def __init__(self, tokenizer):
+        self._tokenizer = tokenizer
+
+    def __getattr__(self, name):
+        return getattr(object.__getattribute__(self, "_tokenizer"), name)
+
+    def __call__(self, text = None, **kwargs):
+        if isinstance(text, str) and text.startswith(self._tokenizer.bos_token):
+            kwargs["add_special_tokens"] = False
+        return self._tokenizer(text = text, **kwargs)
+
+
+def _prompt_tokenizer(dataset, tokenizer, formatting_func):
+    from transformers import PreTrainedTokenizerBase
+    columns = getattr(dataset, "column_names", None)
+    if formatting_func is not None or not isinstance(tokenizer, PreTrainedTokenizerBase) or not tokenizer.bos_token:
+        return tokenizer
+    if columns is not None and ("input_ids" in columns or not {"prompt", "completion"} <= set(columns)):
+        return tokenizer
+    # Wrap, don't mutate the live tokenizer: its post-processors (e.g. automatic EOS) stay intact.
+    bos = tokenizer.bos_token_id
+    probe = tokenizer(tokenizer.bos_token)["input_ids"]
+    if probe and probe[-1] == tokenizer.eos_token_id:
+        probe = probe[:-1]  # an automatic EOS suffix ("<s> $A </s>") does not change the doubled-BOS prefix
+    if bos is not None and bos != tokenizer.eos_token_id and probe == [bos, bos]:
+        return _SingleBosPromptTokenizer(tokenizer)
+    return tokenizer
+
+
+def _clip_packed_lengths(example, limit, keep_end):
+    lengths = example["seq_lengths"]
+    lengths = lengths.tolist() if hasattr(lengths, "tolist") else lengths
+    if not lengths or len(example["input_ids"]) <= limit or sum(lengths) != len(example["input_ids"]):
+        return {"seq_lengths": lengths}
+    kept, left = [], limit
+    for n in (reversed(lengths) if keep_end else lengths):
+        if left <= 0:
+            break
+        kept.append(min(n, left))
+        left -= kept[-1]
+    return {"seq_lengths": kept[::-1] if keep_end else kept}
+
+
+@functools.lru_cache(maxsize = 1)
+def _trl_collator_truncates():
+    # TRL 1.0 - 1.7 keep rows whole and truncate them in the collator.
+    try:
+        from trl.trainer.sft_trainer import DataCollatorForLanguageModeling
+    except Exception:
+        return False
+    return "max_length" in getattr(DataCollatorForLanguageModeling, "__dataclass_fields__", {})
+
+
+def _clip_packed_rows(dataset, args, packing):
+    """TRL cuts input_ids / labels of a pre-packed row (trl pack_dataset) to max_length but keeps its document
+    lengths, so the collator builds position_ids for the uncut row (IndexError, or shifted labels when padded). The
+    GPU route leaves such rows uncut; here the lengths are cut with the tokens, keeping max_length."""
+    columns = getattr(dataset, "column_names", None) or ()
+    limit = getattr(args, "max_length", None)
+    if (
+        packing
+        or not limit
+        or "seq_lengths" not in columns
+        or "input_ids" not in columns
+        or str((getattr(dataset, "format", None) or {}).get("type", "")).lower() == "custom"
+        or _trl_collator_truncates()
+    ):
+        return dataset
+    keep_end = getattr(args, "truncation_mode", "keep_start") == "keep_end"
+    return dataset.map(_clip_packed_lengths, fn_kwargs = {"limit": limit, "keep_end": keep_end})
 
 
 def _make_cpu_sft_trainer(base):
@@ -1950,6 +2337,8 @@ def _make_cpu_sft_trainer(base):
             # (under spawn its child re-imports an unguarded __main__): stock TRL must see None while it maps.
             training_args = kwargs.get("args", args[1] if len(args) > 1 else None)
             if training_args is not None:
+                if "max_seq_length" not in legacy:
+                    _default_max_length_to_model(kwargs.get("model", args[0] if args else None), training_args)
                 _check_cpu_packing(kwargs.get("model", args[0] if args else None), training_args)
                 _auto_cpu_gradient_checkpointing(kwargs.get("model", args[0] if args else None), training_args,
                                                  kwargs.get("compute_loss_func") is not None)
@@ -1964,6 +2353,16 @@ def _make_cpu_sft_trainer(base):
                     training_args.dataset_num_proc = num_proc
             _count_items_for_sft_loss(self)
             _install_compile_gate(self)
+
+        def _prepare_dataset(self, dataset, processing_class, args, packing, formatting_func, dataset_name):
+            from unsloth_zoo.dataset_utils import rank_zero_first
+            with rank_zero_first(dataset):
+                dataset = _drop_prompt_without_completion(dataset, processing_class, args, formatting_func)
+                dataset = _tokenize_text_rows(dataset, processing_class, args, formatting_func)
+                dataset, args = _completion_eos_beside_text(dataset, processing_class, args, formatting_func)
+                dataset = _clip_packed_rows(dataset, args, packing)
+            processing_class = _prompt_tokenizer(dataset, processing_class, formatting_func)
+            return super()._prepare_dataset(dataset, processing_class, args, packing, formatting_func, dataset_name)
 
     # Pickled by reference: by value (TRL's tokenize map, dataset_num_proc > 1) fails on torch config modules.
     SFTTrainer.__module__ = __name__
@@ -1980,6 +2379,34 @@ def __getattr__(name):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+def patch_cpu_preference_references():
+    """Keep the implicit DPO / KTO / GRPO / RLOO reference the in-memory policy, as the GPU route does. Idempotent."""
+    import inspect
+
+    try:
+        import trl
+    except Exception:
+        return
+    for name in ("DPOTrainer", "KTOTrainer", "GRPOTrainer", "RLOOTrainer"):
+        try:
+            cls = getattr(trl, name, None)
+        except Exception:  # Optional trainer dependencies may be absent.
+            continue
+        if not isinstance(cls, type):
+            continue
+        # TRL 0.26 - 1.7: trl.KTOTrainer subclasses trl.experimental.kto's, whose __init__ builds the reference.
+        for klass in cls.__mro__:
+            if not klass.__module__.startswith("trl.") or "__init__" not in vars(klass):
+                continue
+            init = vars(klass)["__init__"]
+            code = getattr(inspect.unwrap(init), "__code__", None)
+            if getattr(init, "_unsloth_cpu_reference", False) or (
+                code is not None and {"create_model_from_path", "from_pretrained", "add_adapter"} & set(code.co_names)
+            ):
+                _patch_cpu_preference_reference(klass)
+                break
+
+
 def _patch_cpu_preference_reference(cls):
     """TRL reloads model.config._name_or_path for a dense implicit reference, losing earlier SFT steps."""
     import inspect
@@ -1988,30 +2415,61 @@ def _patch_cpu_preference_reference(cls):
     if getattr(init, "_unsloth_cpu_reference", False):
         return
     code = getattr(inspect.unwrap(init), "__code__", None)
-    if code is None or "create_model_from_path" not in code.co_names:
+    # GRPO / RLOO before TRL 0.26 / 0.27 reload through architecture.from_pretrained.
+    if code is None or not {"create_model_from_path", "from_pretrained", "add_adapter"} & set(code.co_names):
         return
 
     @functools.wraps(init)
     def wrapped(self, *args, **kwargs):
-        init(self, *args, **kwargs)
         model = args[0] if args else kwargs.get("model")
-        explicit = args[1] if len(args) > 1 else kwargs.get("ref_model")
+        # A PEFT policy without a "ref" adapter: TRL adds one as a copy of "default" (create_accelerator_and_postprocess
+        # finishes that copy). An existing "ref" adapter is the caller's and is left alone.
+        adapters = getattr(model, "peft_config", None)
+        if (
+            "add_adapter" in code.co_names
+            and hasattr(model, "_unsloth_cpu_load_mode")
+            and isinstance(adapters, dict) and "default" in adapters and "ref" not in adapters
+        ):
+            self._unsloth_new_ref_adapter = model
+        # GRPO / RLOO take reward_funcs second and have no ref_model parameter.
+        explicit = kwargs.get("ref_model")
+        if len(args) > 1 and code.co_varnames[2:3] == ("ref_model",):
+            explicit = args[1]
+        if explicit is None:
+            self._unsloth_implicit_ref_policy = model
+        try:
+            init(self, *args, **kwargs)
+        finally:
+            vars(self).pop("_unsloth_new_ref_adapter", None)
+            vars(self).pop("_unsloth_implicit_ref_policy", None)
         ref = getattr(self, "ref_model", None)
         if (
             explicit is not None
             or ref is None
             or self.model is not model
-            or getattr(model, "_unsloth_cpu_load_mode", None) != "16bit"
             or self.is_deepspeed_enabled
             or self.is_fsdp_enabled
-            or getattr(self.args, "precompute_ref_log_probs", False)
         ):
             return
         while hasattr(ref, "_orig_mod"):
             ref = ref._orig_mod
+        _sync_reference_rope(model, ref)
+        if (
+            getattr(model, "_unsloth_cpu_load_mode", None) != "16bit"
+            or getattr(self.args, "precompute_ref_log_probs", False)
+        ):
+            return
         policy, target = model.state_dict(), ref.state_dict()
         if policy.keys() != target.keys():
             return
+        if any(
+            isinstance(src, torch.Tensor) and isinstance(target[key], torch.Tensor) and src.shape != target[key].shape
+            for key, src in policy.items()
+        ):
+            # resize_model_vocab: only the vocabulary tables may differ, else keep TRL's reference.
+            if not _resize_reference_vocab(model, ref, policy, target):
+                return
+            target = ref.state_dict()
         # A tied reference cannot take two different policy rows.
         policy_first, ref_first = {}, {}
         for key, src in policy.items():
@@ -2073,16 +2531,11 @@ def install_cpu_training_defaults():
             _patch_post_init(cls)
     if getattr(trl, "SFTConfig", None) is not None:
         _patch_max_seq_length_alias(trl.SFTConfig)
+        _patch_note_unset_max_length(trl.SFTConfig)
     _patch_sft_compute_loss(sft_trainer.SFTTrainer)
     from .ops import patch_trl_fused_lm_head
     patch_trl_fused_lm_head()
-    for name in ("DPOTrainer", "KTOTrainer"):
-        try:
-            cls = getattr(trl, name, None)
-        except Exception:  # Optional trainer dependencies may be absent.
-            continue
-        if isinstance(cls, type):
-            _patch_cpu_preference_reference(cls)
+    patch_cpu_preference_references()
     trainer = _make_cpu_sft_trainer(sft_trainer.SFTTrainer)
     globals()["_CPUSFTTrainer"] = trainer
     for module in (sft_trainer, trl, sys.modules.get("trl.trainer")):

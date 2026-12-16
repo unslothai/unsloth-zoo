@@ -375,3 +375,49 @@ def test_empty_checkpoint_prefix_is_kept():
     assert head._ckpt_prefix == ""
     assert all(not k.startswith("model.") for k in head.mtp_state_dict())
     assert build_mtp_head(config)._ckpt_prefix == head.family.default_prefix()
+
+
+def test_recasting_a_built_head_keeps_fp32_rope_and_router_bias():
+    from unsloth_zoo.speculative.mtp import cast_mtp_head
+    from unsloth_zoo.speculative.nextn import _keep_in_fp32_names
+    head = _randomise(build_mtp_head(_glm_config(), dtype = torch.float32))
+    assert any("e_score_correction_bias" in n for n, _ in head.named_buffers())
+    # transformers < 5 does not mark the router bias fp32 for glm4_moe; the cast must then match build_mtp_head.
+    bias_fp32 = "e_score_correction_bias" in _keep_in_fp32_names(head.family)
+    names = [n for n, _ in head.named_buffers() if "inv_freq" in n or (bias_fp32 and "e_score_correction_bias" in n)]
+    assert any("inv_freq" in n for n in names)
+    with torch.no_grad():
+        for name, buffer in head.named_buffers():
+            if "e_score_correction_bias" in name:
+                buffer.copy_(0.7 + 1e-3 * torch.arange(buffer.numel(), dtype = torch.float32))
+    expected = {n: b.clone() for n, b in head.named_buffers() if n in names}
+    built = build_mtp_head(_glm_config(), dtype = torch.bfloat16)
+    cast = cast_mtp_head(head, torch.bfloat16)
+    assert {n: t.dtype for n, t in cast.state_dict().items()} == {n: t.dtype for n, t in built.state_dict().items()}
+    buffers = dict(cast.named_buffers())
+    for name, value in expected.items():
+        assert buffers[name].dtype == torch.float32 and torch.equal(buffers[name], value), name
+
+
+def test_stitch_append_keeps_fp32_router_bias(tmp_path):
+    """A save drops the MTP layer, so the head is appended in the checkpoint's dtype; the router bias the family
+    keeps in fp32 must stay fp32 on disk, or bf16 rounding reorders the top-k experts."""
+    from unsloth_zoo.speculative.mtp import cast_mtp_head
+    from unsloth_zoo.speculative.nextn import _keep_in_fp32_names
+    config = _glm_config()
+    head = cast_mtp_head(_randomise(build_nextn_head(config)), torch.bfloat16)
+    if "e_score_correction_bias" not in _keep_in_fp32_names(head.family):
+        pytest.skip("this transformers keeps the glm4_moe router bias in the model dtype")
+    bias = torch.tensor([1.000, 1.001, 1.002, 1.003])
+    for name, buffer in head.named_buffers():
+        if "e_score_correction_bias" in name:
+            buffer.copy_(bias)
+    bare = _write_target_checkpoint(tmp_path / "bare", config)
+    save_file({k: v.to(torch.bfloat16) for k, v in load_file(str(bare / "model.safetensors")).items()},
+              str(bare / "model.safetensors"))
+    report = write_mtp_tensors(str(bare), head.mtp_state_dict(), **head.stitch_kwargs())
+    assert report["mode"] == "appended"
+    on_disk = load_file(str(bare / "model-mtp.safetensors"))
+    saved = on_disk["model.layers.2.mlp.gate.e_score_correction_bias"]
+    assert saved.dtype == torch.float32 and torch.equal(saved, bias)
+    assert on_disk["model.layers.2.eh_proj.weight"].dtype == torch.bfloat16

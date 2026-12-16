@@ -58,6 +58,11 @@ case, misc = sys.argv[1], sys.argv[2]
 if case != "conv_ok":
     sys.modules["causal_conv1d"] = None
 import torch
+import transformers.integrations.hub_kernels as _hk_devices
+# transformers 5.26+ runs these packages only on CUDA inputs; the CPU stubs stand in for the CUDA kernels.
+for _pkg in ("mamba_ssm", "causal_conv1d"):
+    if _pkg in getattr(_hk_devices, "_PACKAGE_SUPPORTED_DEVICES", {}):
+        _hk_devices._PACKAGE_SUPPORTED_DEVICES[_pkg] = (*_hk_devices._PACKAGE_SUPPORTED_DEVICES[_pkg], "cpu")
 
 src = open(misc, encoding = "utf-8").read()
 ns = {"torch": torch, "importlib": importlib, "functools": functools,

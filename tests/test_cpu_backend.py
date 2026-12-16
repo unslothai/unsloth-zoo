@@ -401,6 +401,47 @@ def test_cpu_training_keeps_bnb_8bit_adamw_when_asked(monkeypatch, optim):
     assert trainer.normalize_cpu_training_arguments(make(optim)).optim == trainer._cpu_adamw()
 
 
+def test_cpu_training_keeps_torchao_8bit_adamw_when_asked(monkeypatch):
+    from types import SimpleNamespace
+    from unsloth_zoo.cpu import trainer
+
+    def make(name):
+        return SimpleNamespace(use_cpu = True, fp16 = False, bf16 = False, optim = name)
+
+    monkeypatch.setattr(trainer, "_cpu_torchao_8bit_adamw_works", lambda: True, raising = False)
+    monkeypatch.setattr(trainer, "_cpu_8bit_adamw_works", lambda: False)
+    monkeypatch.delenv("UNSLOTH_CPU_8BIT_OPTIMIZER", raising = False)
+    assert trainer.normalize_cpu_training_arguments(make("adamw_torch_8bit")).optim == trainer._cpu_adamw()
+    monkeypatch.setenv("UNSLOTH_CPU_8BIT_OPTIMIZER", "1")
+    assert trainer.normalize_cpu_training_arguments(make("adamw_torch_8bit")).optim == "adamw_torch_8bit"
+    # The torchao probe does not unlock the bitsandbytes or paged names.
+    for name in ("adamw_8bit", "adamw_bnb_8bit", "paged_adamw_8bit"):
+        assert trainer.normalize_cpu_training_arguments(make(name)).optim == trainer._cpu_adamw()
+    monkeypatch.setattr(trainer, "_cpu_torchao_8bit_adamw_works", lambda: False)
+    assert trainer.normalize_cpu_training_arguments(make("adamw_torch_8bit")).optim == trainer._cpu_adamw()
+
+
+def test_cpu_torchao_8bit_adamw_probe(monkeypatch):
+    import sys
+    from unsloth_zoo.cpu import trainer
+    trainer._cpu_torchao_8bit_adamw_works.cache_clear()
+    try:
+        try:
+            import torchao.optim  # noqa: F401
+            expected = True
+        except Exception:
+            expected = False
+        if expected:
+            assert trainer._cpu_torchao_8bit_adamw_works() is True
+        trainer._cpu_torchao_8bit_adamw_works.cache_clear()
+        monkeypatch.setitem(sys.modules, "torchao", None)
+        monkeypatch.setitem(sys.modules, "torchao.optim", None)
+        monkeypatch.setitem(sys.modules, "torchao.prototype.low_bit_optim", None)
+        assert trainer._cpu_torchao_8bit_adamw_works() is False
+    finally:
+        trainer._cpu_torchao_8bit_adamw_works.cache_clear()
+
+
 def test_cpu_8bit_adamw_probe(monkeypatch):
     import sys
     from packaging.version import Version
@@ -928,6 +969,40 @@ def test_unsupported_active_accelerator_keeps_its_error(monkeypatch, accelerator
         assert dt.get_device_type.__wrapped__() == expected
 
 
+def test_gguf_push_to_hub_is_refused_before_the_merge(monkeypatch, tmp_path):
+    from unsloth_zoo.cpu import loader
+    merged = []
+    monkeypatch.setattr(loader, "_save_merged", lambda *a, **k: merged.append(1))
+    with pytest.raises(NotImplementedError, match = "push_to_hub"):
+        loader.save_pretrained_gguf(None, str(tmp_path / "user" / "m"), push_to_hub = True, token = "tok")
+    assert merged == [] and not (tmp_path / "user").exists()
+
+
+def test_merged_push_to_hub_uploads_instead_of_saving_locally(monkeypatch, tmp_path):
+    from unsloth_zoo.cpu import loader
+    pushed = []
+    monkeypatch.setattr(loader, "push_to_hub_merged", lambda *a, **k: pushed.append((a, k)) or a[1])
+    monkeypatch.setattr(loader, "_save_merged", lambda *a, **k: pytest.fail("saved locally"))
+    repo = str(tmp_path / "user" / "m")
+    assert loader.save_pretrained_merged("model", repo, "tok", push_to_hub = True, token = "t", private = True) == repo
+    assert pushed == [(("model", repo, "tok", "merged_16bit"), {"token": "t", "private": True})]
+    assert not (tmp_path / "user").exists()
+
+
+@pytest.mark.parametrize("dtype, expected", [(None, "merged_16bit"), (torch.float32, "merged_float32"), ("float32", "merged_float32")])
+def test_merged_push_to_hub_honours_dtype(monkeypatch, tmp_path, dtype, expected):
+    from types import SimpleNamespace
+    from unsloth_zoo.cpu import loader
+    calls = []
+    monkeypatch.setattr(loader, "_refuse_public_repo_for_private_push", lambda *a: None)
+    pushed = SimpleNamespace(push_to_hub = lambda repo, **kw: calls.append(("push", repo, kw["token"])))
+    monkeypatch.setattr(loader, "_merged_copy", lambda model, method: (calls.append(("merge", method)), (pushed, False))[1])
+    monkeypatch.setattr(loader, "_save_merged", lambda *a, **k: pytest.fail("saved locally"))
+    repo = str(tmp_path / "user" / "m")
+    loader.save_pretrained_merged("model", repo, None, push_to_hub = True, token = "t", dtype = dtype, maximum_memory_usage = 0.5)
+    assert calls == [("merge", expected), ("push", repo, "t")]
+
+
 def test_create_pr_puts_the_tokenizer_in_the_model_pr():
     from types import SimpleNamespace
     from unsloth_zoo.cpu.loader import push_to_hub_merged
@@ -946,6 +1021,63 @@ def test_gguf_imatrix_quants_fail_before_the_merge(monkeypatch, tmp_path):
     with pytest.raises(NotImplementedError, match = "importance matrix"):
         loader.save_pretrained_gguf(None, str(tmp_path / "m"), quantization_method = "iq2_xxs")
     assert merged == []
+
+
+def _stub_gguf_export(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from unsloth_zoo import llama_cpp
+    from unsloth_zoo.cpu import loader
+    calls = []
+    monkeypatch.setattr(loader, "_save_merged", lambda *a, **k: calls.append("merge"))
+    monkeypatch.setattr(llama_cpp, "install_llama_cpp", lambda **k: ("quantize", "convert"))
+    monkeypatch.setattr(llama_cpp, "convert_to_gguf", lambda *a, **k: ([str(tmp_path / "m.BF16.gguf")], None))
+
+    def quantize(src, dst, method, imatrix = None, **k):
+        # The imatrix is a temporary copy, gone after the export: read it while llama-quantize would.
+        calls.append(("quantize", method, imatrix and (os.path.basename(imatrix), open(imatrix, "rb").read())))
+    monkeypatch.setattr(llama_cpp, "quantize_gguf", quantize)
+    model = SimpleNamespace(_unsloth_trust_remote_code = True, config = SimpleNamespace(_name_or_path = "org/Qwen3-0.6B-bnb-4bit"))
+    return loader, model, calls
+
+
+@pytest.mark.parametrize("method", ["q4_k_m", "iq2_xxs"])
+def test_gguf_imatrix_file_reaches_llama_quantize(monkeypatch, tmp_path, method):
+    loader, model, calls = _stub_gguf_export(monkeypatch, tmp_path)
+    imatrix = tmp_path / "imatrix.gguf_file"
+    imatrix.write_bytes(b"x")
+    loader.save_pretrained_gguf(model, str(tmp_path / "out"), quantization_method = method, imatrix_file = str(imatrix))
+    assert ("quantize", method, ("imatrix.gguf", b"x")) in calls
+    assert imatrix.read_bytes() == b"x"
+
+
+def test_gguf_imatrix_true_fetches_the_upstream_imatrix(monkeypatch, tmp_path):
+    import huggingface_hub
+    loader, model, calls = _stub_gguf_export(monkeypatch, tmp_path)
+    upstream = tmp_path / "hub" / "imatrix_unsloth.dat"
+    upstream.parent.mkdir()
+    upstream.write_bytes(b"up")
+    searched = []
+
+    class Api:
+        def __init__(self, token = None): pass
+        def list_repo_files(self, repo):
+            searched.append(repo)
+            return ["imatrix_unsloth.dat"] if repo == "unsloth/Qwen3-0.6B-GGUF" else []
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda **k: str(upstream))
+    loader.save_pretrained_gguf(model, str(tmp_path / "out"), quantization_method = "iq2_xxs", imatrix_file = True)
+    assert searched[0] == "unsloth/Qwen3-0.6B-bnb-4bit-GGUF" and searched[-1] == "unsloth/Qwen3-0.6B-GGUF"
+    assert ("quantize", "iq2_xxs", ("imatrix_unsloth.dat", b"up")) in calls
+
+
+def test_gguf_imatrix_file_is_checked_before_the_merge(monkeypatch, tmp_path):
+    loader, model, calls = _stub_gguf_export(monkeypatch, tmp_path)
+    with pytest.raises(FileNotFoundError, match = "imatrix"):
+        loader.save_pretrained_gguf(model, str(tmp_path / "out"), quantization_method = "q4_k_m",
+                                    imatrix_file = str(tmp_path / "missing.dat"))
+    with pytest.raises(TypeError, match = "imatrix_file"):
+        loader.save_pretrained_gguf(model, str(tmp_path / "out"), quantization_method = "q4_k_m", imatrix_file = 3)
+    assert calls == []
 
 
 class _StubTokenizer:
@@ -1901,6 +2033,18 @@ model.save_pretrained(out_dir)
 assert resolved == [model_dir], resolved
 assert len(losses) == 3 and all(math.isfinite(x) for x in losses), losses
 assert os.path.isfile(os.path.join(out_dir, "adapter_model.safetensors"))
+# An unset max_length is the load's max_seq_length (32), as on GPU, not TRL's 1024; a set one wins.
+long_rows = Dataset.from_dict({"text": [" ".join(words * 8)] * 4})
+for kwargs, length in (({}, 32), ({"max_length": 8}, 8), ({"max_seq_length": 16}, 16)):
+    built = SFTTrainer(model = model, tokenizer = tokenizer, train_dataset = long_rows,
+                       args = SFTConfig(output_dir = out_dir, report_to = [], **kwargs))
+    widths = {len(ids) for ids in built.train_dataset["input_ids"]}
+    assert built.args.max_length == length and widths == {length}, (kwargs, built.args.max_length, widths)
+for chosen in (8, 1024):
+    chosen_later = SFTConfig(output_dir = out_dir, report_to = [])
+    chosen_later.max_length = chosen
+    built = SFTTrainer(model = model, tokenizer = tokenizer, train_dataset = long_rows, args = chosen_later)
+    assert built.args.max_length == chosen, (chosen, built.args.max_length)
 print("CPU_SFT_OK", losses)
 '''
 
@@ -1932,6 +2076,209 @@ def test_cpu_lora_sft_end_to_end(tmp_path, serial_spawn):
     done = subprocess.run([sys.executable, *script, str(model_dir), str(tmp_path / "out")],
                           capture_output = True, text = True, timeout = 600, env = env, cwd = str(tmp_path))
     assert done.returncode == 0 and "CPU_SFT_OK" in done.stdout, (done.stdout[-3000:], done.stderr[-5000:])
+
+
+@pytest.mark.parametrize("single", ["<s> $A", "<s> $A </s>"])
+def test_cpu_sft_text_rows_keep_one_bos_and_one_eos(tmp_path, single):
+    """Chat-templated text keeps its own BOS and end token, plain text gets both once; stock TRL doubles them. A
+    tokenizer appending EOS itself (`<s> $A </s>`) skips it on BOS-led rows, which are tokenized without specials."""
+    from datasets import Dataset
+    from tokenizers import Tokenizer, models, pre_tokenizers, processors
+    from transformers import PreTrainedTokenizerFast
+    from trl import SFTConfig
+    from trl.trainer import sft_trainer
+    from unsloth_zoo.cpu.trainer import _make_cpu_sft_trainer
+    words = ["hi", "there", "<s>", "</s>", "<|im_end|>"]
+    vocab = {"<pad>": 0, "<unk>": 1, **{w: i + 2 for i, w in enumerate(words)}}
+    backend = Tokenizer(models.WordLevel(vocab, unk_token = "<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    specials = [("<s>", vocab["<s>"]), ("</s>", vocab["</s>"])]
+    backend.post_processor = processors.TemplateProcessing(single = single, special_tokens = specials)
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object = backend, pad_token = "<pad>", unk_token = "<unk>",
+                                        bos_token = "<s>", eos_token = "</s>", additional_special_tokens = ["<|im_end|>"])
+    base = sft_trainer.SFTTrainer
+    base = base.__mro__[1] if getattr(base, "_unsloth_cpu", False) else base
+    rows = ["<s> hi there", "hi there", "<s> hi <|im_end|>\n"]
+    trainer = _make_cpu_sft_trainer(base)(
+        model = _tiny_llama(), processing_class = tokenizer, train_dataset = Dataset.from_dict({"text": rows}),
+        args = SFTConfig(output_dir = str(tmp_path), max_length = 16, report_to = [], use_cpu = True),
+    )
+    ids = [tokenizer.convert_ids_to_tokens(row["input_ids"]) for row in trainer.train_dataset]
+    assert ids == [
+        ["<s>", "hi", "there", "</s>"],
+        ["<s>", "hi", "there", "</s>"],
+        ["<s>", "hi", "<|im_end|>"],
+    ], ids
+
+
+def _cpu_sft_tokenizer():
+    from tokenizers import Tokenizer, models, pre_tokenizers, processors
+    from transformers import PreTrainedTokenizerFast
+    words = ["hi", "there", "<s>", "</s>", "<|im_end|>", "extra"]
+    vocab = {"<pad>": 0, "<unk>": 1, **{w: i + 2 for i, w in enumerate(words)}}
+    backend = Tokenizer(models.WordLevel(vocab, unk_token = "<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    backend.post_processor = processors.TemplateProcessing(single = "<s> $A", special_tokens = [("<s>", vocab["<s>"])])
+    return PreTrainedTokenizerFast(tokenizer_object = backend, pad_token = "<pad>", unk_token = "<unk>",
+                                   bos_token = "<s>", eos_token = "</s>", additional_special_tokens = ["<|im_end|>"])
+
+
+def _cpu_sft_rows(tmp_path, dataset, **config):
+    from trl import SFTConfig
+    from trl.trainer import sft_trainer
+    from unsloth_zoo.cpu.trainer import _make_cpu_sft_trainer
+    tokenizer = _cpu_sft_tokenizer()
+    base = sft_trainer.SFTTrainer
+    base = base.__mro__[1] if getattr(base, "_unsloth_cpu", False) else base
+    args = SFTConfig(output_dir = str(tmp_path), report_to = [], use_cpu = True, per_device_train_batch_size = 2,
+                     max_steps = 1, **{"max_length": 16, **config})
+    trainer = _make_cpu_sft_trainer(base)(
+        model = _tiny_llama(), processing_class = tokenizer, train_dataset = dataset, args = args,
+    )
+    batch = next(iter(trainer.get_train_dataloader()))
+    keep = batch["attention_mask"][0].bool()
+    ids = tokenizer.convert_ids_to_tokens(batch["input_ids"][0][keep].tolist())
+    labels = [i if i == -100 else tokenizer.convert_ids_to_tokens(i) for i in batch["labels"][0][keep].tolist()]
+    return ids, labels, args
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("<s> hi <|im_end|>\n", ["<s>", "hi", "<|im_end|>"]),
+    ("hi there", ["<s>", "hi", "there", "</s>"]),
+])
+@pytest.mark.parametrize("stream", ["generator", "mapped", "in_memory"])
+def test_cpu_sft_text_stream_without_columns_keeps_one_bos_and_one_eos(tmp_path, text, expected, stream):
+    from datasets import Dataset, IterableDataset
+
+    def rows():
+        yield from [{"raw": text}] * 4
+    field = "text"
+    if stream == "generator":
+        dataset = IterableDataset.from_generator(rows)
+        dataset = dataset.map(lambda row: {"text": row["raw"]}, remove_columns = ["raw"])
+    elif stream == "mapped":
+        dataset = IterableDataset.from_generator(rows).map(lambda row: {"body": row["raw"]})
+        field = "body"
+    else:
+        dataset = Dataset.from_list([{"text": text}] * 4)
+    if stream != "in_memory":
+        assert dataset.column_names is None
+    ids, labels, _ = _cpu_sft_rows(tmp_path, dataset, dataset_text_field = field)
+    assert ids == labels == expected, (ids, labels)
+
+
+@pytest.mark.parametrize("case", ["clean", "mapped", "null", "field_prompt", "stream", "ended"])
+def test_cpu_sft_prompt_completion_keeps_completion_eos_beside_text_column(tmp_path, case):
+    from datasets import Dataset, IterableDataset
+    rows = [{"prompt": "hi ", "completion": "there"}] * 4
+    config = {}
+    if case == "mapped":
+        dataset = Dataset.from_dict({"text": ["hi there"] * 4}).map(
+            lambda row: {"prompt": row["text"][:3], "completion": row["text"][3:]})
+    elif case == "null":
+        dataset = Dataset.from_list([{**row, "text": None} for row in rows])
+    elif case == "field_prompt":
+        dataset, config = Dataset.from_list(rows), {"dataset_text_field": "prompt"}
+    elif case == "stream":
+        def generate():
+            yield from [{**row, "text": "extra extra"} for row in rows]
+        dataset = IterableDataset.from_generator(generate)
+    elif case == "ended":
+        dataset = Dataset.from_list([{"prompt": "hi ", "completion": "there</s>", "text": "extra"}] * 4)
+    else:
+        dataset = Dataset.from_list(rows)
+    ids, labels, args = _cpu_sft_rows(tmp_path, dataset, **config)
+    assert ids == ["<s>", "hi", "there", "</s>"], ids
+    assert labels == [-100, -100, "there", "</s>"], labels
+    assert args.dataset_text_field == config.get("dataset_text_field", "text")
+
+
+def _gpu_route_rows(tmp_path, dataset, **config):
+    from types import SimpleNamespace
+    from trl import SFTConfig
+    from unsloth_zoo.dataset_utils import sft_prepare_dataset
+    tokenizer = _cpu_sft_tokenizer()
+    args = SFTConfig(output_dir = str(tmp_path), report_to = [], use_cpu = True, **{"max_length": 16, **config})
+    row = next(iter(sft_prepare_dataset(SimpleNamespace(model = None, data_collator = None), dataset, tokenizer,
+                                        args, False, None, "train")))
+    labels = row.get("labels", row["input_ids"])
+    if "completion_mask" in row:
+        labels = [i if m else -100 for i, m in zip(row["input_ids"], row["completion_mask"])]
+    return (tokenizer.convert_ids_to_tokens(row["input_ids"]),
+            [i if i == -100 else tokenizer.convert_ids_to_tokens(i) for i in labels])
+
+
+@pytest.mark.parametrize("case", ["mapped", "field_prompt", "stream"])
+def test_cpu_sft_text_rows_may_keep_a_prompt_column(tmp_path, case):
+    from datasets import Dataset, IterableDataset
+    config = {}
+    if case == "mapped":
+        make = lambda: Dataset.from_list([{"prompt": "hi", "answer": "there"}] * 4).map(
+            lambda row: {"text": row["prompt"] + " " + row["answer"]})
+    elif case == "field_prompt":
+        make, config = lambda: Dataset.from_list([{"prompt": "hi there"}] * 4), {"dataset_text_field": "prompt"}
+    else:
+        make = lambda: IterableDataset.from_generator(lambda: iter([{"prompt": "hi", "text": "hi there"}] * 4))
+    ids, labels, _ = _cpu_sft_rows(tmp_path, make(), **config)
+    assert ids == labels == ["<s>", "hi", "there", "</s>"], (ids, labels)
+    assert (ids, labels) == _gpu_route_rows(tmp_path, make(), **config)
+
+
+@pytest.mark.parametrize("case", ["messages", "string_prompt", "text", "stream"])
+def test_cpu_sft_rollouts_may_keep_their_chat_prompt(tmp_path, monkeypatch, case):
+    import sys
+    from datasets import Dataset, IterableDataset
+    plain = _cpu_sft_tokenizer
+
+    def chat_tokenizer():
+        tokenizer = plain()
+        tokenizer.chat_template = "{{ bos_token }}{% for m in messages %}{{ ' ' + m['content'] }}{% endfor %}"
+        return tokenizer
+    monkeypatch.setattr(sys.modules[__name__], "_cpu_sft_tokenizer", chat_tokenizer)
+    prompt = [{"role": "user", "content": "hi"}]
+    messages = prompt + [{"role": "assistant", "content": "there"}]
+    row = {"prompt": prompt, "messages": messages}
+    if case == "string_prompt":
+        row = {"prompt": "hi", "messages": messages}
+    elif case == "text":
+        row = {"prompt": prompt, "text": "hi there"}
+    make = (lambda: IterableDataset.from_generator(lambda: iter([row] * 4))) if case == "stream" \
+        else (lambda: Dataset.from_list([row] * 4))
+    ids, labels, _ = _cpu_sft_rows(tmp_path, make())
+    assert ids[:3] == ["<s>", "hi", "there"], ids
+    assert (ids, labels) == _gpu_route_rows(tmp_path, make())
+
+
+@pytest.mark.parametrize("case, max_length", [("short", 16), ("at_limit", 5), ("stream", 16), ("plain", 16)])
+def test_cpu_sft_rendered_prompt_keeps_one_bos(tmp_path, case, max_length):
+    from datasets import Dataset, IterableDataset
+    prompt = "hi" if case == "plain" else "<s> hi"
+    if case == "at_limit":
+        prompt += " hi"
+    rows = [{"prompt": prompt, "completion": " there"}] * 4
+    make = (lambda: IterableDataset.from_generator(lambda: iter(rows))) if case == "stream" \
+        else (lambda: Dataset.from_list(rows))
+    ids, labels, _ = _cpu_sft_rows(tmp_path, make(), max_length = max_length)
+    n_prompt = 3 if case == "at_limit" else 2
+    assert ids == ["<s>"] + ["hi"] * (n_prompt - 1) + ["there", "</s>"], ids
+    assert labels == [-100] * n_prompt + ["there", "</s>"], labels
+    assert (ids, labels) == _gpu_route_rows(tmp_path, make(), max_length = max_length)
+
+
+@pytest.mark.parametrize("extra", [
+    {"prompt": ["hi"], "completion": ["there"]},
+    {"messages": [[{"role": "user", "content": "hi"}, {"role": "assistant", "content": "there"}]]},
+])
+def test_cpu_sft_text_shortcut_defers_structured_rows_to_trl(extra):
+    """TRL tokenizes prompt / completion and conversational columns over `text` (completion and assistant masks)."""
+    from datasets import Dataset
+    from transformers import AutoTokenizer
+    from trl import SFTConfig
+    from unsloth_zoo.cpu.trainer import _tokenize_text_rows
+    tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Qwen3ForCausalLM")
+    dataset = Dataset.from_dict({"text": ["hi there"], **extra})
+    args = SFTConfig(output_dir = "unused", report_to = [], use_cpu = True)
+    assert _tokenize_text_rows(dataset, tokenizer, args, None) is dataset
 
 
 @pytest.mark.parametrize("requested, seen", [(1, None), (0, None), (None, None), (4, 4), (True, True), (-1, -1)])
@@ -1987,3 +2334,27 @@ def test_cpu_patches_rerun_after_the_model_load_and_before_lora(monkeypatch, tmp
     events.clear()
     captured = _capture_cpu_lora_config(nn.Sequential(nn.Linear(4, 4)), target_modules = ["0"])
     assert events == ["patches"] and captured["target_modules"] == ["0"]
+
+
+@pytest.mark.parametrize("max_length", [5, 16])
+def test_cpu_sft_bos_and_eos_tokenizer_matches_gpu_route(tmp_path, max_length, monkeypatch):
+    """BOS + EOS post-processor ("<s> $A </s>"): one BOS on a rendered prompt and supervised answer labels, as on GPU."""
+    import sys
+    from datasets import Dataset
+    from tokenizers import processors
+    module = sys.modules[__name__]
+    plain = module._cpu_sft_tokenizer
+
+    def bos_and_eos():
+        tokenizer = plain()
+        vocab = tokenizer.get_vocab()
+        tokenizer.backend_tokenizer.post_processor = processors.TemplateProcessing(
+            single = "<s> $A </s>", special_tokens = [("<s>", vocab["<s>"]), ("</s>", vocab["</s>"])])
+        return tokenizer
+
+    monkeypatch.setattr(module, "_cpu_sft_tokenizer", bos_and_eos)
+    rows = lambda: Dataset.from_list([{"prompt": "<s> hi hi", "completion": " there"}] * 4)
+    cpu = _cpu_sft_rows(tmp_path / "cpu", rows(), max_length = max_length)[:2]
+    gpu = _gpu_route_rows(tmp_path / "gpu", rows(), max_length = max_length)
+    assert tuple(cpu) == tuple(gpu), f"max_length = {max_length}: CPU ids / labels {cpu}, GPU route {gpu}"
+    assert any(label != -100 for label in cpu[1]), f"max_length = {max_length}: every label masked {cpu[1]}"

@@ -2056,7 +2056,10 @@ def _resolves_to_mamba_ssm(fn):
         if id(_g) in _seen or _depth > 6:
             continue
         _seen.add(id(_g))
-        _inner = [getattr(_g, "__wrapped__", None)]
+        _inner = [getattr(_g, "__wrapped__", None), getattr(_g, "__func__", None)]
+        if isinstance(_g, torch.nn.Module):
+            # transformers 5.26+ requires `kernels`, which wraps these functions in a Func module.
+            _inner.append(getattr(type(_g), "forward", None))
         for _cell in (getattr(_g, "__closure__", None) or ()):
             try:
                 _inner.append(_cell.cell_contents)
@@ -2144,7 +2147,14 @@ def _bind_mamba_ssm_to_torch_reference():
         except Exception:
             continue
         for _name, _fn in _items:
-            if not callable(_fn) or isinstance(_fn, type) or getattr(_fn, "__wrapped__", None) is None:
+            if not callable(_fn) or isinstance(_fn, type):
+                continue
+            if isinstance(_fn, torch.nn.Module):
+                # transformers 5.26+ (which requires `kernels`) binds a Func module whose forward closes over the wrapper.
+                _cells = getattr(getattr(type(_fn), "forward", None), "__closure__", None) or ()
+                _fn = next((c.cell_contents for c in _cells
+                            if callable(c.cell_contents) and getattr(c.cell_contents, "__wrapped__", None) is not None), _fn)
+            if getattr(_fn, "__wrapped__", None) is None:
                 continue
             try:
                 if not _resolves_to_mamba_ssm(_fn):

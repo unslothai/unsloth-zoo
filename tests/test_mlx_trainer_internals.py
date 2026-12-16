@@ -1637,6 +1637,113 @@ def test_text_conversational_prompt_completion_uses_generation_boundary():
     assert labels.tolist() == [[-100, -100, -100, -100, -100, -100, 3, 4]]
 
 
+class _TextChatTemplateTokenizer:
+    """Renders text; 9 is the default system turn a template opens every conversation with, 30 the tool schema."""
+
+    chat_template = "{{ messages }}"
+    eos_token_id = 99
+
+    def apply_chat_template(
+        self,
+        messages,
+        tokenize=False,
+        add_generation_prompt=False,
+        tools=None,
+        extra_token=0,
+    ):
+        # Like Llama 3.2: an empty tools list still renders the tool block; a JSON string is rejected.
+        if tools is not None and not all(isinstance(tool, dict) for tool in tools):
+            raise ValueError("Tools should either be a JSON schema, or a callable function")
+        ids = [9] + ([30] if tools is not None else []) + ([extra_token] if extra_token else [])
+        for message in messages:
+            ids.append(10 if message["role"] == "user" else 20)
+            ids.extend(int(part) for part in message["content"].split())
+        if add_generation_prompt:
+            ids.append(20)
+        return "".join(f"{token} " for token in ids)
+
+    def encode(self, text, add_special_tokens=True):
+        return [int(part) for part in text.split()]
+
+
+def _trained_text_tokens(row, **kwargs):
+    from unsloth_zoo.mlx.utils import create_batches
+
+    batch, lengths, _ = create_batches(
+        dataset=[row],
+        tokenizer=_TextChatTemplateTokenizer(),
+        batch_size=1,
+        max_seq_length=16,
+        seed=0,
+        append_eos=False,
+        **kwargs,
+    )[0]
+    start, length = lengths.tolist()[0]
+    return batch.tolist()[0][start:start + length]
+
+
+@pytest.mark.parametrize(("field", "dataset_text_field"), [("messages", "text"), ("chat", "chat")])
+def test_text_messages_row_renders_with_its_tools_and_chat_template_kwargs(field, dataset_text_field):
+    row = {
+        field: [
+            {"role": "user", "content": "1 2"},
+            {"role": "assistant", "content": "3 4"},
+        ],
+        "tools": [{"type": "function"}],
+        "chat_template_kwargs": {"extra_token": 5},
+    }
+
+    tokens = _trained_text_tokens(row, dataset_text_field=dataset_text_field)
+
+    assert tokens == [9, 30, 5, 10, 1, 2, 20, 3, 4]
+
+
+@pytest.mark.parametrize(("tools", "expected"), [
+    ('[{"type": "function"}]', [9, 30, 10, 1, 2, 20, 3, 4]),
+    ([], [9, 10, 1, 2, 20, 3, 4]),
+    ("[]", [9, 10, 1, 2, 20, 3, 4]),
+])
+def test_text_messages_row_tools_follow_trl(tools, expected):
+    row = {
+        "messages": [
+            {"role": "user", "content": "1 2"},
+            {"role": "assistant", "content": "3 4"},
+        ],
+        "tools": tools,
+    }
+
+    assert _trained_text_tokens(row) == expected
+
+
+@pytest.mark.parametrize(("template_kwargs", "expected"), [
+    ({"add_generation_prompt": False}, [9, 10, 1, 2, 20, 3, 4]),
+    ({"add_generation_prompt": True}, [9, 10, 1, 2, 20, 3, 4, 20]),
+    ({"tokenize": True}, [9, 10, 1, 2, 20, 3, 4]),
+])
+def test_text_messages_row_chat_template_kwargs_override_renderer_defaults(template_kwargs, expected):
+    row = {
+        "messages": [
+            {"role": "user", "content": "1 2"},
+            {"role": "assistant", "content": "3 4"},
+        ],
+        "chat_template_kwargs": template_kwargs,
+    }
+
+    assert _trained_text_tokens(row) == expected
+
+
+def test_text_conversational_prompt_completion_renders_one_conversation():
+    row = {
+        "prompt": [{"role": "user", "content": "1 2"}],
+        "completion": [{"role": "assistant", "content": "3 4"}],
+        "tools": [{"type": "function"}],
+    }
+
+    tokens = _trained_text_tokens(row, completion_only_loss=False)
+
+    assert tokens == [9, 30, 10, 1, 2, 20, 3, 4]
+
+
 class _AssistantMaskTokenizer:
     chat_template = "{{ messages }}"
     eos_token_id = None
@@ -2283,6 +2390,27 @@ def test_text_pretokenized_create_batches_preserves_input_ids():
     assert batch.tolist() == [[4, 5, 9], [1, 2, 3]]
     assert lengths.tolist() == [[0, 2], [0, 3]]
     assert labels is None
+
+
+@pytest.mark.parametrize("column", ["input_ids", "text"])
+def test_text_eval_batches_score_the_remainder_rows(column):
+    from unsloth_zoo.mlx.utils import create_batches
+
+    rows_ids = [list(range(1, length + 1)) for length in (2, 3, 4, 5, 6)]
+    dataset = [{column: ids if column == "input_ids" else " ".join(map(str, ids))} for ids in rows_ids]
+
+    def row_lengths(batch_size, rows=dataset, **kwargs):
+        batches = create_batches(
+            dataset=rows, tokenizer=_StreamingTextTokenizer(), batch_size=batch_size,
+            max_seq_length=64, completion_only_loss=False, **kwargs,
+        )
+        return sorted(sorted(batch[1][:, 1].tolist()) for batch in batches)
+
+    assert row_lengths(2) == [[2, 3], [4, 5]]
+    assert row_lengths(2, distributed_pad_mode="empty") == [[2, 3], [4, 5], [6]]
+    assert row_lengths(4, rows=dataset[:3], distributed_pad_mode="empty") == [[2, 3, 4]]
+    with pytest.raises(ValueError, match="at least batch_size=4"):
+        row_lengths(4, rows=dataset[:3])
 
 
 def test_text_pretokenized_rejects_mixed_raw_rows():
@@ -3375,7 +3503,7 @@ def test_mlx_loader_patches_gemma3_image_feature_scale():
 
     source = inspect.getsource(loader._fix_gemma3_multimodal_image_feature_scale)
     assert "embed_dim = image_features.shape[-1]" in source
-    assert "image_features / (embed_dim**0.5)" in source
+    assert "embed_dim**0.5 if embedding_scale is None" in source
     assert "del hidden_size" in source
 
     if patched:
@@ -8140,7 +8268,7 @@ def test_new_scheduler_fields_do_not_shift_existing_positional_slots():
     gkd = {
         "teacher_model_name_or_path", "gkd_beta", "gkd_temperature", "gkd_lmbda",
         "gkd_chunk_size", "gkd_skip_memory_preflight", "group_by_length",
-        "length_sorted_microbatches", "loss_type", "padding_free",
+        "length_sorted_microbatches", "loss_type", "padding_free", "fp16_loss_scaling",
     }
     assert set(current) - set(_MAIN_MLX_CONFIG_POSITIONAL_FIELDS) - gkd == {
         "lr_scheduler_min_lr_rate",

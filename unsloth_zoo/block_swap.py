@@ -587,6 +587,13 @@ def _can_register():
             and torch.cuda.is_available() and hasattr(torch.cuda.cudart(), "cudaHostRegister"))
 
 
+def _host_region_capacity(need, left, chunk):
+    """Bytes _pack allocates for the next host region: exact when pageable, since only the pinned cache reuses power-of-two sizes."""
+    if not _PINNED_MEMORY_AVAILABLE or os.environ.get("UNSLOTH_DISABLE_PINNED_MEMORY", "0") == "1":
+        return need
+    return chunk if left >= chunk else _pow2_ceil(left)
+
+
 def _chunked_commits(block_sizes):
     """Host bytes _pack's chunked fallback has allocated once each block (of {device: bytes} sizes) is packed,
     padding included (same walk)."""
@@ -596,7 +603,7 @@ def _chunked_commits(block_sizes):
     for sizes in block_sizes:
         for need in sizes.values():
             if cap is None or used + need > cap:
-                cap = chunk if left >= chunk else _pow2_ceil(left)
+                cap = _host_region_capacity(need, left, chunk)
                 total += cap
                 used = 0
             used += need
@@ -736,11 +743,25 @@ def _checkpoints_in_forward(module):
     """True when this call checkpoints in forward; if not, the module hooks must do the swap."""
     if not (getattr(module, "gradient_checkpointing", False) and module.training):
         return False
-    fwd = module.__dict__.get("forward")
-    fwd = getattr(fwd, "__func__", fwd) if fwd is not None else type(module).forward
-    if getattr(getattr(fwd, "__code__", None), "co_name", None) != "forward_with_checkpointing":
+    fwd = _checkpoint_wrapper_of(module)
+    if fwd is None:
         return False
     return torch.is_grad_enabled() or not _wrapper_needs_grad(fwd)
+
+
+def _checkpoint_wrapper_of(module):
+    """transformers' forward_with_checkpointing behind `module`'s forward; accelerate's dispatch hook may wrap it."""
+    fwd = module.__dict__.get("forward")
+    fwd = fwd if fwd is not None else type(module).forward
+    for _ in range(8):
+        fwd = getattr(fwd, "__func__", fwd)
+        if getattr(getattr(fwd, "__code__", None), "co_name", None) == "forward_with_checkpointing":
+            return fwd
+        inner = getattr(fwd, "__wrapped__", None)
+        if inner is None or inner is fwd:
+            return None
+        fwd = inner
+    return None
 
 
 def _graph_task_id():
@@ -1847,7 +1868,6 @@ class BlockSwap:
             on_disk = [b.disk is not None or k in self._to_spill or k in self._vram for k, b in enumerate(self.blocks)]
             sizes = [0 if d else b.nbytes() for b, d in zip(self.blocks, on_disk)]
             if not _can_register():
-                # The chunked fallback commits whole chunks, rounded up to powers of two (padding included).
                 commits = _chunked_commits([{} if d else b.sizes for b, d in zip(self.blocks, on_disk)])
             elif _arena_commits_up_front() and not self._per_block_pack:
                 # Windows commits the whole registered arena up front.
@@ -2598,7 +2618,7 @@ class BlockSwap:
             regions = {}
             for d, need in b.sizes.items():
                 if buf is None or used + need > buf.numel():
-                    buf, pinned = _host_chunk(chunk if left >= chunk else _pow2_ceil(left), budget - self.pinned_bytes)
+                    buf, pinned = _host_chunk(_host_region_capacity(need, left, chunk), budget - self.pinned_bytes)
                     self.pinned_bytes += pinned
                     self._chunks.append(buf)
                     used = 0
