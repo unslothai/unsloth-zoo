@@ -1,0 +1,117 @@
+import random
+import threading
+
+import pytest
+
+torch = pytest.importorskip("torch")
+np = pytest.importorskip("numpy")
+
+from unsloth_zoo import lora_init_seed
+from unsloth_zoo.lora_init_seed import (
+    LORA_INIT_BASE_SEED,
+    reset_default_lora_seed_counter,
+    seed_default_lora_init,
+)
+
+
+@pytest.fixture(autouse = True)
+def fresh_counter():
+    reset_default_lora_seed_counter()
+    yield
+    reset_default_lora_seed_counter()
+
+
+def _make(seen, inner = None):
+    @seed_default_lora_init
+    def get_peft_model(model, r = 16, random_state = None, **kwargs):
+        seen.append(random_state)
+        if random_state is not None:
+            torch.manual_seed(random_state)
+            np.random.seed(random_state)
+            random.seed(random_state)
+        if inner is not None:
+            inner(model)
+        return torch.randn(4)
+
+    return get_peft_model
+
+
+def _snapshot():
+    return torch.get_rng_state(), np.random.get_state()[1].copy(), random.getstate()
+
+
+def test_omitted_seed_counts_from_the_base_and_restores_every_stream():
+    seen = []
+    get_peft_model = _make(seen)
+    torch.manual_seed(1)
+    np.random.seed(1)
+    random.seed(1)
+    before = _snapshot()
+    first = get_peft_model(None)
+    after = _snapshot()
+    assert torch.equal(before[0], after[0])
+    assert np.array_equal(before[1], after[1]) and before[2] == after[2]
+    second = get_peft_model(None, 8)
+    assert seen == [LORA_INIT_BASE_SEED, LORA_INIT_BASE_SEED + 1]
+    assert not torch.equal(first, second)
+    torch.manual_seed(LORA_INIT_BASE_SEED)
+    assert torch.equal(first, torch.randn(4))
+
+
+def test_explicit_seed_is_passed_through_and_left_set():
+    seen = []
+    get_peft_model = _make(seen)
+    out = get_peft_model(None, 16, 5)
+    # The body's seed stays set for the caller, as before.
+    following = torch.randn(4)
+    torch.manual_seed(5)
+    assert torch.equal(out, torch.randn(4)) and torch.equal(following, torch.randn(4))
+    # The counter is untouched by an explicit seed.
+    get_peft_model(None)
+    assert seen == [5, LORA_INIT_BASE_SEED]
+
+
+def test_positional_none_and_keyword_none_count_alike():
+    seen = []
+    get_peft_model = _make(seen)
+    get_peft_model(None, 16, None)
+    get_peft_model(None, random_state = None)
+    assert seen == [LORA_INIT_BASE_SEED, LORA_INIT_BASE_SEED + 1]
+
+
+def test_nested_calls_reuse_the_outer_scope():
+    inner_seen, outer_seen = [], []
+    inner = _make(inner_seen)
+    outer = _make(outer_seen, inner = lambda model: inner(model))
+    outer(None)
+    outer(None, random_state = 7)
+    # The inner call neither draws a new seed nor bumps the counter.
+    assert outer_seen == [LORA_INIT_BASE_SEED, 7]
+    assert inner_seen == [None, None]
+    outer(None)
+    assert outer_seen[-1] == LORA_INIT_BASE_SEED + 1
+
+
+def test_counter_is_shared_across_threads():
+    seen = []
+    get_peft_model = _make(seen)
+    threads = [threading.Thread(target = get_peft_model, args = (None,)) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(seen) == [LORA_INIT_BASE_SEED + i for i in range(8)]
+
+
+def test_an_error_in_the_body_still_restores_the_rng():
+    @seed_default_lora_init
+    def get_peft_model(model, random_state = None):
+        torch.manual_seed(random_state)
+        raise ValueError("boom")
+
+    torch.manual_seed(1)
+    before = torch.get_rng_state()
+    with pytest.raises(ValueError, match = "boom"):
+        get_peft_model(None)
+    assert torch.equal(before, torch.get_rng_state())
+    assert getattr(lora_init_seed._local, "depth", 0) == 0
