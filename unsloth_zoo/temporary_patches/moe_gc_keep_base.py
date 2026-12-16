@@ -29,10 +29,9 @@ Memory: kept outputs live from a layer's first pass to its replay, so all of the
 backward. They are capped at UNSLOTH_MOE_GC_KEEP_BASE_MB per device (default auto: 4% of the device's total
 memory); past the cap the oldest kept outputs (earliest layers, replayed last) are dropped and recomputed
 as before. UNSLOTH_MOE_GC_KEEP_BASE=0 turns it off. Only the dequant / grouped_mm base path takes part
-(not the fused NF4 GEMM, MXFP4 or the selective dequant plan), and nothing engages while tracing.
+(not the fused NF4 GEMM, MXFP4 or the selective dequant plan).
 
-keep_base_suspended(): first passes inside it keep no unquantized base outputs; their replay is one cheap GEMM.
-GRPO's PrefixGrouper forward uses it; quantized bases still keep, since their replay repeats the dequant."""
+keep_base_suspended(): inside it, unquantized base outputs are not kept (the replay is one GEMM); quantized ones still are, as their replay would dequantize again."""
 
 __all__ = [
     "KEEP_BASE_STATS",

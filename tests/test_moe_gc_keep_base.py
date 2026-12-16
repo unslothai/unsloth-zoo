@@ -245,7 +245,6 @@ def test_suspended_marks_only_first_pass_frames(monkeypatch):
         with KB.keep_base_suspended():
             assert KB.keep_base_slot(module, (frame_in, 0, False)) is not None
         assert KB._SUSPENDED.depth == 1
-        # a replay inside the context does not decline a frame by itself
         KB.keep_base_slot(module, (frame_out, 0, True))
     assert KB._SUSPENDED.depth == 0
     KB.keep_base_slot(module, (frame_out, 0, False))
