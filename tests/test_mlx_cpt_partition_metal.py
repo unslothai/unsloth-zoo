@@ -392,3 +392,58 @@ def test_reloaded_cpt_adapter_rebuilds_the_scoped_lr_keys():
         dict(mu.tree_flatten(r.trainable_parameters())))
     assert getattr(r, "_unsloth_cpt_full_module_weight_keys", set()) == {
         "model.tok_embeddings.weight"}
+
+
+def test_float16_full_modules_train_in_float32():
+    import mlx.optimizers as optim
+
+    m = _tiny()
+    m.apply(lambda p: p.astype(mx.float16))
+    _peft(m, target_modules=["q_proj", "embed_tokens"], modules_to_save=["lm_head"])
+    weights = lambda: (m.model.embed_tokens.weight, m.lm_head.weight)
+    assert {w.dtype for w in weights()} == {mx.float32}
+    ids = mx.array([[1, 2, 3, 4]])  # most embedding rows get a zero gradient
+    assert m.model.embed_tokens(ids).dtype == mx.float16  # decoder stays float16, as on CUDA
+    grads = nn.value_and_grad(m, lambda m: nn.losses.cross_entropy(m(ids), ids, reduction="mean"))(m)[1]
+    optim.AdamW(learning_rate=1e-3).update(m, grads)
+    mx.eval(m.parameters())
+    assert not any(mx.isnan(w).any().item() for w in weights())
+    d = tempfile.mkdtemp()
+    from unsloth_zoo.mlx.utils import save_merged_model
+    save_merged_model(m, type("Tok", (), {"save_pretrained": lambda self, d: None})(), d)
+    saved = mx.load(os.path.join(d, "model.safetensors"))
+    assert saved["model.embed_tokens.weight"].dtype == mx.float16
+    assert saved["lm_head.weight"].dtype == mx.float16
+    assert {w.dtype for w in weights()} == {mx.float32}
+
+
+@pytest.mark.parametrize("saved", [mx.float32, mx.float16])
+def test_reloaded_float16_cpt_embedding_trains_in_float32_and_outputs_float16(saved):
+    # float16 = an adapter saved before float32 masters, which would nan on the next step.
+    from unsloth_zoo.mlx.loader import _unfreeze_saved_mlx_non_adapter_parameters
+
+    d = tempfile.mkdtemp()
+    weights = os.path.join(d, "adapters.safetensors")
+    r = _tiny()
+    r.apply(lambda p: p.astype(mx.float16))
+    mx.save_safetensors(weights, {"model.embed_tokens.weight": r.model.embed_tokens.weight.astype(saved)})
+    r.freeze()
+    r.load_weights(weights, strict=False)
+    _unfreeze_saved_mlx_non_adapter_parameters(r, weights)
+    assert r.model.embed_tokens.weight.dtype == mx.float32
+    assert r.model.embed_tokens(mx.array([[1, 2]])).dtype == mx.float16
+
+
+def test_float16_tied_cpt_embedding_keeps_its_exact_type_for_head_resolution():
+    # Head and embedding lookups match exact types; a subclass would turn the tied head "unknown" and drop CCE.
+    from unsloth_zoo.mlx.utils import describe_output_head
+
+    m = _tiny(tied=True)
+    m.apply(lambda p: p.astype(mx.float16))
+    before = describe_output_head(m)
+    _peft(m, target_modules=["embed_tokens"], finetune_language_layers=False)
+    assert type(m.model.embed_tokens) is nn.Embedding
+    after = describe_output_head(m)
+    assert (after.status, after.raw) == (before.status, before.raw) == ("tied", True)
+    assert m.model.embed_tokens(mx.array([[1, 2]])).dtype == mx.float16
+    assert nn.Embedding(4, 2)(mx.array([1])).dtype == mx.float32  # other embeddings are untouched

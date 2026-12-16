@@ -27,6 +27,7 @@ from unsloth_zoo.temporary_patches import gemma3n as zoo_gemma3n
 # <= 5.5 shares KV only through the cache; 5.6+ passes shared_kv_states (keyed by layer index, by layer type from 5.23).
 SHARES_THROUGH_CACHE_ONLY = "past_key_values.shared_layers[self.kv_shared_layer_index]" in inspect.getsource(modeling)
 SHARES_THROUGH_USERDICT = "shared_kv_states = UserDict()" in inspect.getsource(modeling)
+SHARES_BY_LAYER_TYPE = "shared_kv_states[self.layer_type]" in inspect.getsource(modeling)
 
 
 def _tiny_model():
@@ -138,3 +139,27 @@ def test_plain_dict_shared_kv_states_keeps_gradients(pristine, monkeypatch):
     monkeypatch.setattr(modeling, "UserDict", dict)
     zoo_gemma3n.patch_Gemma3nTextAttention_kv_sharing()
     assert _max_relative_error(_grads(None), _grads(True)) < 1e-5
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 2, reason = "needs two GPUs")
+@pytest.mark.skipif(not SHARES_BY_LAYER_TYPE, reason = "before 5.23 accelerate copies the shared mapping per device")
+def test_shared_kv_gradients_reach_a_source_layer_on_another_gpu(pristine):
+    # The source layers (0, 1) on one GPU, the layers reading their KV (2, 3) on the other. 5.23+ moves the shared
+    # mapping in place to each layer's device, so the KV gradients are made on the readers' GPU.
+    from accelerate import dispatch_model
+    zoo_gemma3n.patch_Gemma3nTextAttention_kv_sharing()
+    torch.manual_seed(3407)
+    reference = _tiny_model().train().to("cuda:0")
+    model = _tiny_model().train()
+    for m in (reference, model):
+        m.gradient_checkpointing_enable(gradient_checkpointing_kwargs = {"use_reentrant": True})
+    device_map = {name: 0 for name, _ in model.named_children() if name != "model"}
+    device_map.update({f"model.{name}": 0 for name, _ in model.model.named_children() if name != "layers"})
+    device_map.update({f"model.layers.{i}": 0 if i < 2 else 1 for i in range(len(model.model.layers))})
+    model = dispatch_model(model, device_map = device_map, main_device = "cuda:0")
+    ids = torch.randint(0, 128, (2, 12), generator = torch.Generator().manual_seed(0)).to("cuda:0")
+    grads = []
+    for m in (reference, model):
+        m(input_ids = ids, labels = ids, use_cache = False).loss.backward()
+        grads.append({name: p.grad.to("cuda:0") for name, p in m.named_parameters() if p.grad is not None})
+    assert _max_relative_error(*grads) < 1e-5

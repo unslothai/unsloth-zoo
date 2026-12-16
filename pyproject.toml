@@ -66,7 +66,7 @@ dependencies = [
     #
     # Ceiling = newest release the matrix ran on CUDA and Apple Silicon (CEILING gate in
     # consolidated-tests-ci.yml). Every `!=` is a tested, rejected release.
-    "transformers>=4.52.4,!=4.53.0,!=4.54.0,!=4.55.0,!=4.55.1,!=4.57.4,!=4.57.5,!=5.0.0,!=5.1.0,<=5.18.0",
+    "transformers>=4.52.4,!=4.53.0,!=4.54.0,!=4.55.0,!=4.55.1,!=4.57.4,!=4.57.5,!=5.0.0,!=5.1.0,<=5.27.1",
     "datasets>=3.4.1,!=4.0.*,!=4.1.0,!=4.4.*,!=4.5.0,<=5.2.0",
     "sentencepiece>=0.2.0",
     "tqdm",
@@ -83,7 +83,7 @@ dependencies = [
     "typing_extensions",
     "filelock",
     # Imported at module level by llama_cpp, rl_environments and vision_utils. It used to arrive
-    # through datasets, which dropped it in 5.x. 2.32.4 fixes the .netrc leak CVE-2024-47081.
+    # through datasets, which dropped it in 5.x. 2.32.4 stops leaking .netrc credentials.
     "requests>=2.32.4",
     # requests and huggingface_hub verify TLS against certifi; 2026.10.19 drops the compromised
     # eMudhra/emSign root, and an older bundle already installed would otherwise be kept.
@@ -117,7 +117,7 @@ mlx = [
 ]
 core = [
     "packaging>=24.1",
-    "transformers>=4.52.4,!=4.53.0,!=4.54.0,!=4.55.0,!=4.55.1,!=4.57.4,!=4.57.5,!=5.0.0,!=5.1.0,<=5.18.0",
+    "transformers>=4.52.4,!=4.53.0,!=4.54.0,!=4.55.0,!=4.55.1,!=4.57.4,!=4.57.5,!=5.0.0,!=5.1.0,<=5.27.1",
     "datasets>=3.4.1,!=4.0.*,!=4.1.0,!=4.4.*,!=4.5.0,<=5.2.0",
     "sentencepiece>=0.2.0",
     "tqdm",
@@ -138,7 +138,7 @@ core = [
     "typing_extensions",
     "filelock",
     # Imported at module level by llama_cpp, rl_environments and vision_utils. It used to arrive
-    # through datasets, which dropped it in 5.x. 2.32.4 fixes the .netrc leak CVE-2024-47081.
+    # through datasets, which dropped it in 5.x. 2.32.4 stops leaking .netrc credentials.
     "requests>=2.32.4",
     # requests and huggingface_hub verify TLS against certifi; 2026.10.19 drops the compromised
     # eMudhra/emSign root, and an older bundle already installed would otherwise be kept.

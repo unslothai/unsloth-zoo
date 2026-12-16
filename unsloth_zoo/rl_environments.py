@@ -1211,7 +1211,7 @@ def _run_in_subprocess(func, seconds, args, kwargs, *, start_method="spawn", kil
     ctx = mp.get_context(start_method)
     parent_conn, child_conn = ctx.Pipe(duplex=False)
 
-    generated = any(_is_generated_code(v) for v in (*args, *(kwargs or {}).values()))
+    generated = any(_is_generated_code(v) for v in (func, *args, *(kwargs or {}).values()))
     proc = ctx.Process(target=_subprocess_child, args=(child_conn, func, args, kwargs, memory_limit))
     proc.daemon = False
     proc.start()
@@ -1800,6 +1800,18 @@ def _release_openenv_endpoint(client_host, port, child = None):
 pass
 
 
+def _discard_openenv_child(client_host, port, child):
+    """ Free the endpoint and stop a child this launch gave up on, else it keeps serving untracked. """
+    _release_openenv_endpoint(client_host, port, child)
+    try:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout = 5)
+    except Exception:
+        pass
+pass
+
+
 # An open port plus a live child does not prove the child bound it: another process can take the port before uvicorn
 # binds, and uvicorn does not exit the instant it loses a bind; the child's own announcement is the proof.
 _UVICORN_BOUND = ("Uvicorn running on",)
@@ -2010,12 +2022,14 @@ def launch_openenv(
                 print(".", end = "")
             wait_trials += 1
             if wait_trials == 6000:
+                _discard_openenv_child(client_host, port, openenv_child)
                 raise TimeoutError("Unsloth: We tried launching a new OpenEnv Localhost for 60 seconds, but we still failed :(")
         print()
         with _OPENENV_CHILDREN_LOCK:
             entry = _OPENENV_CHILDREN.get((client_host, port), None)
             ours = entry is not None and entry[0] is openenv_child
         if not ours:
+            _discard_openenv_child(client_host, port, openenv_child)
             trials += 1
             if trials == 30:
                 raise TimeoutError("Unsloth: We tried launching a new OpenEnv process 30 times, but we still failed :(")
@@ -2023,6 +2037,7 @@ def launch_openenv(
         openenv_process = openenv_class(base_url = localhost)
         openenv_process = check_openenv_works(openenv_process)
         if openenv_process is not None: break
+        _discard_openenv_child(client_host, port, openenv_child)
         trials += 1
         if trials == 30:
             raise TimeoutError("Unsloth: We tried launching a new OpenEnv process 30 times, but we still failed :(")

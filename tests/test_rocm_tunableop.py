@@ -245,6 +245,33 @@ def test_finalizes_only_after_a_backward(tmp_path, monkeypatch):
     assert rt.TUNABLEOP_STATE["phase"] == "wildcard" and rt.TUNABLEOP_STATE["tokens"] == 4000
 
 
+def test_finalizes_when_the_first_trainable_parameter_gets_no_gradient(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+
+    class VisionFirst(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.vision = torch.nn.Linear(4, 4)
+            self.text = torch.nn.Linear(4, 4)
+
+        def forward(self, input_ids = None, pixel_values = None):
+            h = input_ids.float()
+            if pixel_values is not None:
+                h = h + self.vision(pixel_values)
+            return self.text(h).sum()
+
+    path = tmp_path / "table.csv"
+    monkeypatch.setenv("UNSLOTH_ROCM_TUNABLEOP_FILE", str(path))
+    tun = FakeTunable([(V, "tn_2048_4000_1024_ld_1024_1024_2048", "Gemm_Hipblaslt_850", "1.08")])
+    model = VisionFirst()
+    rt.install_tunableop(fake_torch(tunable = tun), model, {"UNSLOTH_ROCM_TUNABLEOP": "1", "UNSLOTH_ROCM_TUNABLEOP_FILE": str(path)})
+    model(input_ids = torch.ones(1, 4)).backward()
+    assert rt.TUNABLEOP_STATE["phase"] == "tuning"
+    model(input_ids = torch.ones(1, 4)).backward()
+    assert rt.TUNABLEOP_STATE["phase"] == "wildcard" and path.exists()
+    assert all(not p._backward_hooks for p in model.parameters())
+
+
 def test_existing_table_is_loaded(tmp_path, monkeypatch):
     path = tmp_path / "table.csv"
     path.write_text("Validator,PT_VERSION,2.15.0\n", encoding = "utf-8")
