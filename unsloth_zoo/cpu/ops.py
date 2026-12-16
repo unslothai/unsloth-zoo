@@ -1606,6 +1606,13 @@ def set_bf16_stored_dtype(model, dtype, frozen_only = False):
     """Bf16StoredLinear to dtype (lossless); frozen upcasts revert; modules_to_save kept exact. frozen_only: upcast
     frozen weights only, so a trainable one (modules_to_save) keeps its dtype and its optimizer state's."""
     moved = 0
+    # modules_to_save copies keep bf16 even while inactive (disable_adapter clears their requires_grad).
+    saved = set()
+    if frozen_only:
+        for owner in model.modules():
+            copies = getattr(owner, "modules_to_save", None)
+            if isinstance(copies, torch.nn.ModuleDict):
+                saved.update(id(m) for m in copies.modules())
     for module in model.modules():
         weight = getattr(module, "weight", None)
         if not isinstance(module, Bf16StoredLinear) or weight is None or weight.dtype == dtype:
@@ -1614,7 +1621,7 @@ def set_bf16_stored_dtype(model, dtype, frozen_only = False):
             if not getattr(module, "_unsloth_upcast", False) or weight.requires_grad:
                 continue
             module._unsloth_upcast = False
-        elif weight.dtype == torch.bfloat16 and not (frozen_only and weight.requires_grad):
+        elif weight.dtype == torch.bfloat16 and not (frozen_only and (weight.requires_grad or id(module) in saved)):
             module._unsloth_upcast = True
         else:
             continue
