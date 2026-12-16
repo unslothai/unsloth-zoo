@@ -115,8 +115,6 @@ _KEEP_BUDGET_REFRESH = 256
 
 
 def _device_free_bytes(device_index):
-    # Free plus cached-but-unused blocks (free for the next activation too), held to the process VRAM budget
-    # (set_per_process_memory_fraction, which Studio's training worker sets).
     from .memory_budget import cuda_reusable_bytes
     return cuda_reusable_bytes(device_index)
 

@@ -121,7 +121,6 @@ def test_block_swap_decode_checks_use_the_capped_helper(monkeypatch):
     import inspect
     import unsloth_zoo.block_swap as BS
 
-    # The decode-buffer fit checks read free bytes through _free_device_bytes, never the raw card query.
     assert "mem_get_info(d)[0] + torch.cuda.memory_reserved(d)" not in inspect.getsource(BS)
     _card(monkeypatch, free = 60 * GiB, total = 80 * GiB, fraction = 0.125, allocated = 9 * GiB, reserved = 10 * GiB)
     assert BS._free_device_bytes(0) == 1 * GiB

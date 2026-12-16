@@ -2282,7 +2282,7 @@ class BlockSwap:
                 reclaim = sum(p.data.nbytes for b in self.blocks for p in b.params
                               if p.data.device.type == "cuda" and torch.device(p.data.device) == d)
                 try:
-                    free = _free_device_bytes(d)  # held to set_per_process_memory_fraction
+                    free = _free_device_bytes(d)
                 except Exception:
                     free = None
                 if free is not None and free + reclaim < slots + dec_bytes:
@@ -2326,7 +2326,7 @@ class BlockSwap:
             reclaim = sum(p.data.nbytes for b in self.blocks for p in b.params
                           if p.data.device.type == "cuda" and torch.device(p.data.device) == d)
             try:
-                free = _free_device_bytes(d)  # held to set_per_process_memory_fraction
+                free = _free_device_bytes(d)
             except Exception:
                 free = None
             if free is not None and free + reclaim < slots + dec_bytes:
