@@ -9120,8 +9120,12 @@ def save_lora(model, save_directory, *args, **kwargs):
             "Call model.save_pretrained(directory) on every rank instead."
         )
     dtype = model.get_input_embeddings().weight.dtype
-    # Cast LoRA to float16 / bfloat16
-    state_dict = {k:v.to(dtype) for k, v in _lora_state_dict(model).items()}
+    # Cast to float16 / bfloat16. Keeps modules_to_save copies, DoRA magnitudes and trainable_token_indices deltas:
+    # PEFT's save_pretrained raises KeyError when a passed state_dict lacks the first two kinds.
+    state_dict = {
+        k: (v.to(dtype) if v.is_floating_point() else v)
+        for k, v in _save_lora_state_dict(model).items()
+    }
     kwargs["state_dict"] = state_dict
     rank, world_size = _distributed_rank_and_world()
     if world_size <= 1 or kwargs.get("push_to_hub", False):
@@ -9200,6 +9204,10 @@ pass
 
 
 _LORA_KEY_RE = re.compile(r"\.lora_(?:embedding_)?[AB](?:\.|$)")
+_SAVE_LORA_KEY_RE = re.compile(
+    r"\.(?:lora_(?:embedding_)?[AB]|lora_magnitude_vector|modules_to_save|trainable_tokens_delta)(?:\.|$)"
+)
+_VLLM_SUPPORTED_MODULES_TO_SAVE = frozenset(("classifier", "score"))
 
 
 def _strip_lora_adapter_name(state_dict, name):
@@ -9937,6 +9945,8 @@ def _vllm_mla_unread_lora_projections(vllm_model):
 pass
 
 
+_WARNED_TRAINABLE_TOKENS = False
+
 def _check_lora_is_servable(model, keys, source, peft_config):
     """Refuse an adapter vLLM would accept and then silently ignore.
 
@@ -10016,9 +10026,41 @@ def _check_lora_is_servable(model, keys, source, peft_config):
             f"tensors in {source}, e.g. '{sorted(embedding_keys)[0]}'). This vLLM skips LoRA on embedding modules "
             "unless the engine was started with enable_lora_embedding_modules=True, so rollouts would sample the "
             "base embeddings while training updates the adapter.\n"
-            "Train the embeddings through modules_to_save (list embed_tokens in target_modules), drop them from "
-            "the adapter, or use fast_inference=False.\nSet UNSLOTH_DISABLE_LORA_NAME_CHECK=1 to load anyway."
+            "Drop the embedding modules from target_modules, or use fast_inference=False.\n"
+            "Set UNSLOTH_DISABLE_LORA_NAME_CHECK=1 to load anyway."
         )
+    if peft_config is not None:
+        cfg_get = peft_config.get if isinstance(peft_config, dict) else (lambda k, d = None: getattr(peft_config, k, d))
+        trainable_tokens = cfg_get("trainable_token_indices", None)
+        global _WARNED_TRAINABLE_TOKENS
+        if trainable_tokens and not _WARNED_TRAINABLE_TOKENS:
+            # Warn, not refuse: such runs train today, and only the rollouts miss the trained rows.
+            _WARNED_TRAINABLE_TOKENS = True
+            logger.warning(
+                f"Unsloth: fast_inference=True does not serve trainable_token_indices ({trainable_tokens}) in {source}. "
+                "vLLM ignores PEFT's trainable_tokens_delta, so rollouts use the original embeddings for those "
+                "tokens while training updates them. save_lora still saves the trained rows.\n"
+                "Use fast_inference=False if the rollouts must see the trained token rows."
+            )
+        modules_to_save = cfg_get("modules_to_save", None) or ()
+        unsupported_mts = [m for m in modules_to_save if m not in _VLLM_SUPPORTED_MODULES_TO_SAVE]
+        if unsupported_mts:
+            raise NotImplementedError(
+                f"Unsloth: fast_inference=True cannot serve modules_to_save={unsupported_mts} in {source}. "
+                "vLLM only supports modules_to_save for classification heads ('classifier', 'score'), not full-module "
+                "copies such as embed_tokens, lm_head, or norms.\n"
+                "Drop modules_to_save or use fast_inference=False.\nSet UNSLOTH_DISABLE_LORA_NAME_CHECK=1 to load anyway."
+            )
+        if cfg_get("use_dora", False):
+            raise NotImplementedError(
+                f"Unsloth: fast_inference=True cannot serve a DoRA adapter (use_dora=True) in {source}; vLLM does not "
+                "support DoRA.\nSet use_dora=False or use fast_inference=False.\nSet UNSLOTH_DISABLE_LORA_NAME_CHECK=1 to load anyway."
+            )
+        if cfg_get("lora_bias", False):
+            raise NotImplementedError(
+                f"Unsloth: fast_inference=True cannot serve a LoRA adapter with lora_bias=True in {source}; vLLM does not "
+                "support LoRA bias.\nSet lora_bias=False or use fast_inference=False.\nSet UNSLOTH_DISABLE_LORA_NAME_CHECK=1 to load anyway."
+            )
     unmatched = _unmatched_lora_keys(model, keys)
     if not unmatched: return
     examples = "\n".join(f"  {k}  ->  {n}" for k, n in sorted(unmatched)[:5])
@@ -10474,21 +10516,42 @@ def _lora_is_sharded(model):
 pass
 
 
-def _lora_modules_state_dict(model):
-    """model.state_dict() over the lora_A / lora_B subtrees only: skips each bnb Linear4bit QuantState
+def _lora_modules_state_dict(model, key_re = _LORA_KEY_RE):
+    """model.state_dict() over the adapter subtrees only: skips each bnb Linear4bit QuantState
     pack (a GPU sync), keeps LoRA module hooks (stacked MoE LoRA emits per-expert keys there)."""
     # All Unsloth Zoo code licensed under LGPLv3
     if not isinstance(model, torch.nn.Module): return model.state_dict()
     out = OrderedDict()
     roots = []
     for name, module in model.named_modules(remove_duplicate = False):
-        if not _LORA_KEY_RE.search(name):
+        if not key_re.search(name):
             continue
         if any(name.startswith(r + ".") for r in roots[-1:]):
             continue
         roots.append(name)
         module.state_dict(destination = out, prefix = name + ".")
     return out
+pass
+
+
+def _save_lora_state_dict(model):
+    """All PEFT adapter tensors for save_lora: LoRA A/B (incl. embeddings), DoRA magnitude,
+    modules_to_save, and trainable_token_indices deltas, without packing bnb Linear4bit base layers."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    def adapter_items(state_dict):
+        return {k: v for k, v in state_dict.items() if _SAVE_LORA_KEY_RE.search(k)}
+    if not _lora_is_sharded(model):
+        return adapter_items(_lora_modules_state_dict(model, key_re = _SAVE_LORA_KEY_RE))
+    _merged_rollout_log_once(
+        "Unsloth: native FSDP2 gathers the LoRA adapters across ranks for save_lora / load_lora, "
+        "so every rank must call them (a call on rank 0 alone waits for the others)."
+    )
+    from .coalesced_gather import coalesced_full_tensors
+    with torch.inference_mode(False), torch.no_grad():
+        items = adapter_items(_lora_modules_state_dict(model, key_re = _SAVE_LORA_KEY_RE))
+        return {
+            k: v.detach() for k, v in zip(items.keys(), coalesced_full_tensors(items.values()))
+        }
 pass
 
 
