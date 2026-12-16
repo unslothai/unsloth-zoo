@@ -38,7 +38,7 @@ def nf4_checkpoint(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("UNSLOTH_CPU_LOAD_IN_4BIT", "1")  # keep NF4 even though the tiny model fits in RAM
     runtime.cpu_bnb_4bit_supported.cache_clear()
     if not runtime.cpu_bnb_4bit_supported():
-        pytest.skip("bitsandbytes NF4 does not run on this CPU")
+        pytest.skip("bitsandbytes NF4 has no CPU kernel on this machine (cpu_bnb_4bit_supported)")
     model, tokenizer = FastCPUModel.from_pretrained(tiny_snapshot(), load_in_4bit = True, dtype = torch.float32)
     assert _nf4_count(model) > 0, "the causal fixture did not load in NF4"
     path = str(tmp_path_factory.mktemp("ckpt") / "tiny-qwen3-bnb-4bit")
@@ -112,3 +112,18 @@ def test_reward_head_with_the_callers_config_left_unchanged(nf4_checkpoint):
     assert after.get("llm_int8_skip_modules") == before.get("llm_int8_skip_modules"), (
         f"caller config skip list changed: {before.get('llm_int8_skip_modules')} -> "
         f"{after.get('llm_int8_skip_modules')}")
+
+
+def test_reward_head_keeps_config_kwargs(nf4_checkpoint):
+    """Config fields passed as kwargs still reach the config the loader builds (beside config= transformers would hand
+    them to the model constructor: unexpected keyword argument 'use_cache'), and id2label survives num_labels."""
+    from unsloth_zoo.cpu.loader import FastCPUModel
+
+    expected = _nf4_count(FastCPUModel.from_pretrained(nf4_checkpoint, load_in_4bit = True)[0])
+    model, _ = FastCPUModel.from_pretrained(
+        nf4_checkpoint, load_in_4bit = True, num_labels = 1, id2label = {0: "reward"},
+        use_cache = False, attention_dropout = 0.0,
+    )
+    assert model.config.use_cache is False and model.config.id2label == {0: "reward"}, (
+        model.config.use_cache, model.config.id2label)
+    _check_reward_head(model, expected)
