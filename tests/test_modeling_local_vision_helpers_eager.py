@@ -160,7 +160,6 @@ def test_uncompilable_local_grid_helpers_are_listed(name):
     finally:
         torch._dynamo.reset()
 
-    # Helpers return tensors, plain ints (merged token counts) or list[int] (frame lengths).
     outputs = eager if isinstance(eager, tuple) else (eager,)
     assert all(
         (isinstance(o, torch.Tensor) and o.numel() > 0)

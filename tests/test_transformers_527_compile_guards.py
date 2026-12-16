@@ -51,5 +51,4 @@ def test_residual_op_reads_eps_under_both_attribute_names():
 
 
 def test_llava_onevision_1_5_frame_lengths_stay_eager():
-    # repeat_interleave(...).tolist() cannot be traced with fullgraph = True.
     assert "get_vision_frame_lengths" in DISABLE_COMPILE_FUNCTIONS
