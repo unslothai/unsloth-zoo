@@ -2342,6 +2342,8 @@ def _apply_rope_overrides(resolver, model_name, max_seq_length, kwargs, token, r
     """Overrides go into kwargs, or onto a config copy (transformers 5 would not let kwargs override a passed config)."""
     from transformers import AutoConfig, PretrainedConfig
     config = kwargs.get("config")
+    # Hand a GGUF config read here to the load below, or transformers parses the GGUF header a second time.
+    reuse_gguf = False
     if not isinstance(config, PretrainedConfig):
         try:
             gguf = {"gguf_file": kwargs["gguf_file"]} if kwargs.get("gguf_file") else {}
@@ -2349,14 +2351,20 @@ def _apply_rope_overrides(resolver, model_name, max_seq_length, kwargs, token, r
                                                 trust_remote_code = trust_remote_code, **probe_kwargs, **gguf)
         except Exception:
             return
+        # Only for a config with a causal LM class: the text-model fallback in _causal_lm_from_pretrained reads its own.
+        from transformers import AutoModelForCausalLM
+        reuse_gguf = (bool(gguf) and kwargs.get("config") is None
+                      and type(config) in AutoModelForCausalLM._model_mapping)
     overrides = resolver(config, kwargs.get("rope_scaling"), max_seq_length)
-    if not overrides:
+    if not overrides and not reuse_gguf:
         return
+    overrides = overrides or {}
     with warnings.catch_warnings():
         # transformers 5's rope_scaling alias FutureWarning: the caller did not write it.
         warnings.simplefilter("ignore", FutureWarning)
         # Undeclared keys (rope_scaling on transformers 4's Mistral / Gemma 2) would reach the model constructor as kwargs.
-        if not isinstance(kwargs.get("config"), PretrainedConfig) and all(hasattr(config, k) for k in overrides):
+        if (not reuse_gguf and not isinstance(kwargs.get("config"), PretrainedConfig)
+                and all(hasattr(config, k) for k in overrides)):
             kwargs.update(overrides)
             return
         import copy
@@ -2366,8 +2374,15 @@ def _apply_rope_overrides(resolver, model_name, max_seq_length, kwargs, token, r
             # Config fields in kwargs move onto this config; with config= set, transformers would pass them to the model.
             loading = {"dtype", "torch_dtype", "quantization_config", "attn_implementation", "_attn_implementation"}
             fields = config.to_dict()
-            for key in [k for k in kwargs if k in fields and k not in loading]:
-                setattr(config, key, kwargs.pop(key))
+            # rope_scaling is an alias of rope_parameters on transformers 5, so it is not in to_dict().
+            for key in [k for k in kwargs if (k in fields or k == "rope_scaling") and k not in loading]:
+                value = kwargs.pop(key)
+                rope = getattr(config, "rope_parameters", None)
+                if key == "rope_scaling" and isinstance(value, dict) and isinstance(rope, dict) \
+                        and "rope_theta" not in value and rope.get("rope_theta") is not None:
+                    # Its setter replaces rope_parameters whole: keep the checkpoint's rope_theta.
+                    value = {**value, "rope_theta": rope["rope_theta"]}
+                setattr(config, key, value)
         for key, value in overrides.items():
             setattr(config, key, value)
     kwargs.pop("rope_scaling", None)
