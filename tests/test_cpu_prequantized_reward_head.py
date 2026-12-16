@@ -127,3 +127,16 @@ def test_reward_head_keeps_config_kwargs(nf4_checkpoint):
     assert model.config.use_cache is False and model.config.id2label == {0: "reward"}, (
         model.config.use_cache, model.config.id2label)
     _check_reward_head(model, expected)
+
+
+@pytest.mark.skipif(int(__import__("transformers").__version__.split(".")[0]) >= 5,
+                    reason = "transformers 5 rejects a bare rope_scaling kwarg on every load (dense too), base and head alike")
+@pytest.mark.parametrize("resolver", [None, lambda config, rope_scaling, max_seq_length: {}], ids = ["none", "empty"])
+def test_reward_head_keeps_rope_scaling_kwarg(nf4_checkpoint, resolver):
+    """rope_scaling left in kwargs reaches the built config, not the model constructor."""
+    from unsloth_zoo.cpu.loader import FastCPUModel
+
+    scaling = {"rope_type": "linear", "factor": 2.0}
+    model, _ = FastCPUModel.from_pretrained(nf4_checkpoint, load_in_4bit = True, num_labels = 1,
+                                            rope_scaling = scaling, rope_scaling_resolver = resolver)
+    assert model.config.rope_scaling == scaling, model.config.rope_scaling

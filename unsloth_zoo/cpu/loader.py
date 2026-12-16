@@ -530,19 +530,21 @@ def _checkpoint_quant_method(model_name, config = None, **kwargs):
 def _prequantized_head_skips(model_name, kwargs, token, revision, trust_remote_code, probe_kwargs):
     """transformers keeps a pre-quantized checkpoint's own bitsandbytes config, so a stored skip list without the new
     score / classifier head builds it as a packed uint8 Linear4bit ("normal_kernel_cpu" not implemented for 'Byte').
-    Adds both names on a config copy in kwargs["config"]; the caller's config object is never mutated."""
+    Adds both names on a config copy in kwargs["config"]; the caller's config object is never mutated. Returns True
+    when that config was built here (no config object from the caller)."""
     import copy
     from transformers import AutoConfig
     config = kwargs.get("config")
     loaded = config is None or isinstance(config, (str, os.PathLike))
     if loaded:
+        code_revision = {"code_revision": kwargs["code_revision"]} if kwargs.get("code_revision") else {}
         config = AutoConfig.from_pretrained(config or model_name, token = token, revision = revision,
-                                            trust_remote_code = trust_remote_code, **probe_kwargs)
+                                            trust_remote_code = trust_remote_code, **probe_kwargs, **code_revision)
     quant = getattr(config, "quantization_config", None)
     skips = quant.get("llm_int8_skip_modules") if isinstance(quant, dict) else getattr(
         quant, "llm_int8_skip_modules", None)
     if skips is None or {"score", "classifier"}.issubset(skips):
-        return
+        return False
     config = copy.deepcopy(config)
     quant = config.quantization_config
     merged = list(dict.fromkeys([*skips, "score", "classifier"]))
@@ -552,13 +554,15 @@ def _prequantized_head_skips(model_name, kwargs, token, revision, trust_remote_c
         quant.llm_int8_skip_modules = merged
     if loaded:
         # Config fields in kwargs (use_cache, attention_dropout) move onto it: beside config= transformers hands them
-        # to the model constructor. Label fields stay for _causal_lm_from_pretrained (num_labels rebuilds id2label).
+        # to the model constructor. Label fields stay for _causal_lm_from_pretrained (num_labels rebuilds id2label),
+        # rope_scaling for the RoPE resolver (from_pretrained moves it here if the resolver leaves it).
         keep = {"dtype", "torch_dtype", "quantization_config", "attn_implementation", "_attn_implementation",
                 "rope_scaling", "num_labels", "id2label", "label2id", "problem_type"}
         fields = config.to_dict()
         for key in [k for k in kwargs if k in fields and k not in keep]:
             setattr(config, key, kwargs.pop(key))
     kwargs["config"] = config
+    return loaded
 
 
 def _checkpoint_model_types(model_name, config = None, **kwargs):
@@ -1455,6 +1459,7 @@ class FastCPUModel:
 
         quantization_config = None
         extra_skip = []
+        head_config_built = False
         if use_4bit and callable(architecture_skip_modules) and not _PREQUANTIZED_SUFFIX.search(model_name):
             model_types = _checkpoint_model_types(
                 model_name, config = kwargs.get("config"), token = token, revision = revision, **probe_kwargs,
@@ -1464,7 +1469,8 @@ class FastCPUModel:
             # num_labels loads a sequence classifier (as on GPU); its new score head stays dense and trainable.
             extra_skip += ["score", "classifier"]
             if use_4bit and quant_method == "bitsandbytes":
-                _prequantized_head_skips(model_name, kwargs, token, revision, trust_remote_code, probe_kwargs)
+                head_config_built = _prequantized_head_skips(model_name, kwargs, token, revision, trust_remote_code,
+                                                             probe_kwargs)
         if use_4bit and caller_bnb_4bit is not None and not _PREQUANTIZED_SUFFIX.search(model_name):
             quantization_config = _with_extra_skip_modules(caller_bnb_4bit, extra_skip)
         elif use_4bit and not _PREQUANTIZED_SUFFIX.search(model_name):
@@ -1514,6 +1520,11 @@ class FastCPUModel:
         if callable(rope_scaling_resolver):
             _apply_rope_overrides(rope_scaling_resolver, model_name, max_seq_length, kwargs, token, revision,
                                   trust_remote_code, probe_kwargs)
+        if head_config_built and "rope_scaling" in kwargs:
+            # Without the head config transformers would have put it on the config; beside config= it reaches the model.
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", FutureWarning)
+                setattr(kwargs["config"], "rope_scaling", kwargs.pop("rope_scaling"))
         load_kwargs = dict(
             **{_DTYPE_KWARG: "auto" if auto_dtype else (torch.bfloat16 if frozen_bf16 or frozen_fp32 else dtype)},
             device_map = "cpu",
