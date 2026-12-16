@@ -2342,8 +2342,7 @@ def _apply_rope_overrides(resolver, model_name, max_seq_length, kwargs, token, r
     """Overrides go into kwargs, or onto a config copy (transformers 5 would not let kwargs override a passed config)."""
     from transformers import AutoConfig, PretrainedConfig
     config = kwargs.get("config")
-    # A GGUF config read here is handed to the load below: transformers would otherwise parse the GGUF header (its
-    # whole tokenizer) a second time, about 15 s for Qwen3-0.6B Q4_K_M on CPU.
+    # Hand a GGUF config read here to the load below, or transformers parses the GGUF header a second time.
     reuse_gguf = False
     if not isinstance(config, PretrainedConfig):
         try:

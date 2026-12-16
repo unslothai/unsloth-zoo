@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The CPU route reads a GGUF's config for the RoPE decision. That config must go to the load, so the GGUF header (with
-its whole tokenizer, about 15 s for a 150k vocabulary) is parsed no more often than a load without the decision."""
-
 import pytest
 import torch
 
