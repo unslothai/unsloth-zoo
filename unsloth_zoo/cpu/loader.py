@@ -3145,7 +3145,7 @@ def _merged_copy(model, save_method):
     return merged, False
 
 
-def _stream_merge_source(model):
+def _stream_merge_source(model, table_keys = None):
     """The transformers model whose live weights a streamed merge reads, or None when the merge needs the full copy.
     Allowlist: plain LoRA on Linear layers (no DoRA, lora_bias, already merged adapters), no other PEFT tuner,
     plain CPU bitsandbytes 4-bit or dense, no remote code (save_pretrained also copies its modeling files)."""
@@ -3195,8 +3195,30 @@ def _stream_merge_source(model):
             return None
     if getattr(hf, "_checkpoint_conversion_mapping", None):
         return None  # transformers 4.x VLMs: save_pretrained renames keys back to the checkpoint layout
-    for module in hf.modules():
+    if table_keys is None:
+        table_keys = {}
+    for path, module in hf.named_modules():
         name = type(module).__name__
+        if packed and name == "ModulesToSaveWrapper":
+            # add_new_tokens trains the dense vocabulary tables alongside QLoRA. PEFT
+            # unloads the active copy, not the original or any inactive adapter.
+            from peft.utils.other import ModulesToSaveWrapper
+            if type(module) is not ModulesToSaveWrapper or module.disable_adapters:
+                return None
+            active = module.active_adapters
+            if len(active) != 1 or active[0] not in module.modules_to_save:
+                return None
+            table = module.modules_to_save[active[0]]
+            if not ((module is hf.get_input_embeddings() and type(table) is torch.nn.Embedding)
+                    or (module is hf.get_output_embeddings() and type(table) is torch.nn.Linear and table.bias is None)):
+                return None
+            if type(table.weight) is not torch.nn.Parameter or table.weight.device.type != "cpu" \
+                    or not table.weight.is_floating_point() or set(table.state_dict()) != {"weight"}:
+                return None
+            for key in module.state_dict():
+                table_keys[f"{path}.{key}"] = None
+            table_keys[f"{path}.modules_to_save.{active[0]}.weight"] = f"{path}.weight"
+            continue
         if name == "Linear4bit" and (not packed or type(module) not in (Linear4bit, Lora4bit)):
             return None
         if name in ("ModulesToSaveWrapper", "TrainableTokensWrapper", "Linear8bitLt") or \
@@ -3218,6 +3240,10 @@ def _stream_merge_source(model):
                 return None
             if any(getattr(module, "use_dora", {}).get(name, False) for name in module.active_adapters):
                 return None
+    if table_keys:
+        tied = hf.get_input_embeddings().weight is hf.get_output_embeddings().weight
+        if tied != bool(getattr(hf.config, "tie_word_embeddings", False)):
+            return None  # reloading would silently change the trained tables
     return hf
 
 
@@ -3468,7 +3494,8 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
                 or os.environ.get("UNSLOTH_QLORA_MERGE_BASE", "auto").strip().lower()
                 not in ("dequant", "dequantized", "4bit")):
             return False
-    hf = _stream_merge_source(model)
+    table_keys = {}
+    hf = _stream_merge_source(model, table_keys)
     if hf is None:
         return False
     import copy
@@ -3500,7 +3527,8 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
               if (table := _scaled_fp8_table(module)) is not None}
     entries, seen = [], set()
     for key, tensor in hf.state_dict(keep_vars = True).items():
-        if ".lora_" in key:
+        key = table_keys.get(key, key)
+        if key is None or ".lora_" in key:
             continue
         owner_key = key.rsplit(".", 1)[0]
         if packed and ".weight." in key and key.split(".weight.", 1)[0] in packed:
@@ -3562,7 +3590,8 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
                 precreate_private_temp(temporary, next((p for p in (staged[-1][1], *earlier) if os.path.isfile(p)), staged[-1][1]))
                 _write_safetensors(temporary, shard, rank)
         if len(shards) > 1:
-            total_parameters = sum(p.numel() for n, p in hf.named_parameters() if ".lora_" not in n)
+            total_parameters = sum(p.numel() for n, p in hf.named_parameters()
+                                   if ".lora_" not in n and table_keys.get(n, n) is not None)
             total_parameters += sum(torch.Size(w.quant_state.shape).numel() - w.numel() for w in packed.values())
             index = {"metadata": {"total_parameters": total_parameters, **split_metadata},
                      "weight_map": {entry[0]: name for name, shard in shards for entry in shard}}
