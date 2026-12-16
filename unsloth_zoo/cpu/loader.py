@@ -2374,8 +2374,15 @@ def _apply_rope_overrides(resolver, model_name, max_seq_length, kwargs, token, r
             # Config fields in kwargs move onto this config; with config= set, transformers would pass them to the model.
             loading = {"dtype", "torch_dtype", "quantization_config", "attn_implementation", "_attn_implementation"}
             fields = config.to_dict()
-            for key in [k for k in kwargs if k in fields and k not in loading]:
-                setattr(config, key, kwargs.pop(key))
+            # rope_scaling is an alias of rope_parameters on transformers 5, so it is not in to_dict().
+            for key in [k for k in kwargs if (k in fields or k == "rope_scaling") and k not in loading]:
+                value = kwargs.pop(key)
+                rope = getattr(config, "rope_parameters", None)
+                if key == "rope_scaling" and isinstance(value, dict) and isinstance(rope, dict) \
+                        and "rope_theta" not in value and rope.get("rope_theta") is not None:
+                    # Its setter replaces rope_parameters whole: keep the checkpoint's rope_theta.
+                    value = {**value, "rope_theta": rope["rope_theta"]}
+                setattr(config, key, value)
         for key, value in overrides.items():
             setattr(config, key, value)
     kwargs.pop("rope_scaling", None)

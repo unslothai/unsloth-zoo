@@ -61,3 +61,14 @@ def test_rope_overrides_on_a_gguf_reach_the_model_without_a_reparse(monkeypatch,
     assert widened.config.max_position_embeddings == 128
     ids = torch.randint(0, 32, (1, 8))
     assert torch.isfinite(widened(input_ids = ids, labels = ids).loss)
+
+
+@needs_gguf_config
+def test_caller_rope_scaling_survives_the_reused_gguf_config(monkeypatch, tmp_path):
+    scaled = {"rope_type": "linear", "factor": 2.0}
+    _, plain_reads = _load(monkeypatch, tmp_path, None, max_seq_length = 32)
+    model, reads = _load(monkeypatch, tmp_path, lambda c, r, m: {}, max_seq_length = 32, rope_scaling = dict(scaled))
+    assert reads == plain_reads, (reads, plain_reads)
+    assert model.model.rotary_emb.rope_type == "linear"
+    rope = getattr(model.config, "rope_parameters", None) or model.config.rope_scaling
+    assert rope["factor"] == 2.0
