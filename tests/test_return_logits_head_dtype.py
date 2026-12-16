@@ -14,7 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Gemma 3 full finetune on float16: decoder output into a float32 lm_head must give logits, not a dtype error."""
+"""Generated logits lines (UNSLOTH_RETURN_LOGITS=1, or no labels): a float16 decoder output into a float32 lm_head (Gemma 3 full finetuning on a
+float16 GPU: float16 final RMSNorm, float32 trainable head) must give logits outside autocast, not a dtype error."""
 
 import inspect
 import os

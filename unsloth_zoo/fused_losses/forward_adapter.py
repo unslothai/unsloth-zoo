@@ -58,8 +58,10 @@ def lm_head_on_old_cuda_arch(weight):
 
 
 def lm_head_input(hidden_states, lm_head):
-    """Cast hidden_states to the head's float dtype where needed (Gemma 3 fp16 decoder into an fp32 full-finetune
-    head). Not under autocast: F.linear recasts there, and a cast first adds a copy and can round twice."""
+    """The logits head input in the head's floating dtype. Gemma 3 on float16 GPUs ends its decoder in a
+    float16 RMSNorm while a full finetune keeps lm_head in float32, so a plain forward outside autocast raised
+    `expected mat1 and mat2 to have the same dtype`. Under autocast F.linear recasts both operands itself, so the
+    input passes as is there (a cast first would add a copy and could round twice); other heads pass as is."""
     # The module that runs; never .weight of a packed head (decodes) or a TrainableTokensWrapper (merges [V, H]).
     base = _active_saved_module(lm_head)
     if base is None:
