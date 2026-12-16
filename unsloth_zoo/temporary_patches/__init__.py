@@ -50,6 +50,7 @@ from .gemma4_moe import *
 from .lfm2_moe import *
 from .step3p7_moe import *
 from .mixtral_moe import *
+from .moe_legacy_router_replay import *
 from .llama4_moe import *
 from .moe_lora_factor_swap import *
 from .inkling import *

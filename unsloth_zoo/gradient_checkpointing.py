@@ -1270,6 +1270,29 @@ def moe_checkpoint_routing(module, top_k_index, top_k_weights):
     return index, _blend_checkpoint_routing(top_k_index, top_k_weights, index, weights)
 
 
+def moe_checkpoint_router_logits(module, logits):
+    """Router logits for an MoE layer whose top-k runs in code Unsloth does not patch (transformers 4.x blocks).
+
+    In a gradient checkpoint replay these carry the first pass's values, so the unpatched top-k picks the experts
+    and weights the loss used, with the replay's gradient passed straight through (the same function of the same
+    input, so it is exact). Everywhere else they are ``logits`` itself. Training mode only."""
+    if not isinstance(logits, torch.Tensor) or not logits.is_floating_point() or logits.dim() < 2 \
+            or not getattr(module, "training", False):
+        return logits
+    grad_mode = torch.is_grad_enabled()
+    empty = logits.new_empty(logits.shape[:-1] + (0,))   # the entry's weights slot: unused here
+    if not torch.compiler.is_compiling():
+        _, found = _checkpoint_route_found(logits, empty, grad_mode)
+        if found is None:
+            return logits
+        values = found[0]
+    else:
+        values = _moe_checkpoint_route_op(logits.detach(), empty, grad_mode)[0]
+    if not grad_mode:
+        return values
+    return values + (logits - logits.detach())
+
+
 def _detach_checkpoint_args(args):
     """Detach the differentiable tensors in ``args`` for a reentrant recompute.
 

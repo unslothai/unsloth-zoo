@@ -88,6 +88,7 @@ TEMPORARY_PATCHES_SUBMODULES = [
     "unsloth_zoo.temporary_patches.moe_expert_cache",
     "unsloth_zoo.temporary_patches.moe_grouped_fp16",
     "unsloth_zoo.temporary_patches.moe_grouped_modulelist",
+    "unsloth_zoo.temporary_patches.moe_legacy_router_replay",
     "unsloth_zoo.temporary_patches.moe_lora_factor_swap",
     "unsloth_zoo.temporary_patches.moe_nf4_grouped",
     "unsloth_zoo.temporary_patches.moe_ready_epoch",
