@@ -90,6 +90,8 @@ def check(monkeypatch):
     ({"r": 8, "modules_to_save": ["embed_tokens", "lm_head"]}, "modules_to_save"),
     ({"r": 8, "use_dora": True}, "DoRA"),
     ({"r": 8, "lora_bias": True}, "lora_bias"),
+    ({"r": 8, "bias": "all"}, "bias='all'"),
+    ({"r": 8, "bias": "lora_only"}, "bias='lora_only'"),
 ])
 def test_unservable_adapter_refused_before_vllm(check, monkeypatch, cfg, match):
     with pytest.raises(NotImplementedError, match = match):
@@ -110,7 +112,7 @@ def test_trainable_token_indices_warns_once_and_loads(check, monkeypatch):
 
 @pytest.mark.parametrize("cfg", [
     {"r": 8},
-    {"r": 8, "modules_to_save": None, "use_dora": False, "lora_bias": False, "trainable_token_indices": None},
+    {"r": 8, "modules_to_save": None, "use_dora": False, "lora_bias": False, "bias": "none", "trainable_token_indices": None},
     {"r": 8, "modules_to_save": ["score"]},
     {"r": 8, "modules_to_save": ["classifier"]},
     None,

@@ -10051,16 +10051,18 @@ def _check_lora_is_servable(model, keys, source, peft_config):
                 "copies such as embed_tokens, lm_head, or norms.\n"
                 "Drop modules_to_save or use fast_inference=False.\nSet UNSLOTH_DISABLE_LORA_NAME_CHECK=1 to load anyway."
             )
-        if cfg_get("use_dora", False):
-            raise NotImplementedError(
-                f"Unsloth: fast_inference=True cannot serve a DoRA adapter (use_dora=True) in {source}; vLLM does not "
-                "support DoRA.\nSet use_dora=False or use fast_inference=False.\nSet UNSLOTH_DISABLE_LORA_NAME_CHECK=1 to load anyway."
-            )
-        if cfg_get("lora_bias", False):
-            raise NotImplementedError(
-                f"Unsloth: fast_inference=True cannot serve a LoRA adapter with lora_bias=True in {source}; vLLM does not "
-                "support LoRA bias.\nSet lora_bias=False or use fast_inference=False.\nSet UNSLOTH_DISABLE_LORA_NAME_CHECK=1 to load anyway."
-            )
+        bias = cfg_get("bias", "none") or "none"
+        for rejected, setting, fix in (
+            (cfg_get("use_dora", False), "use_dora=True (DoRA)", "use_dora=False"),
+            (cfg_get("lora_bias", False), "lora_bias=True", "lora_bias=False"),
+            (bias != "none", f"bias={bias!r}", "bias='none'"),
+        ):
+            if rejected:
+                raise NotImplementedError(
+                    f"Unsloth: fast_inference=True cannot serve a LoRA adapter with {setting} in {source}; vLLM "
+                    f"rejects it.\nSet {fix} or use fast_inference=False.\n"
+                    "Set UNSLOTH_DISABLE_LORA_NAME_CHECK=1 to load anyway."
+                )
     unmatched = _unmatched_lora_keys(model, keys)
     if not unmatched: return
     examples = "\n".join(f"  {k}  ->  {n}" for k, n in sorted(unmatched)[:5])
