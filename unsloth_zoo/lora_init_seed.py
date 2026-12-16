@@ -68,6 +68,17 @@ def _save_host_rng():
     return restore
 
 
+def _restore_lazy_seeds(module, tracker):
+    saved = dict(vars(tracker))
+
+    def restore(_):
+        if not module.is_initialized():
+            vars(tracker).clear()
+            vars(tracker).update(saved)
+
+    return restore
+
+
 @contextlib.contextmanager
 def _preserve_torch_rng():
     import torch
@@ -79,6 +90,11 @@ def _preserve_torch_rng():
         module = getattr(torch, name, None)
         try:
             if module is None or not module.is_available():
+                continue
+            # Never initialize an idle backend (CPU route on a GPU host): its seeds only queue, so restore the queue.
+            tracker = getattr(module, "_lazy_seed_tracker", None)
+            if tracker is not None and not module.is_initialized():
+                device_states.append((_restore_lazy_seeds(module, tracker), None))
                 continue
             if hasattr(module, "get_rng_state_all"):
                 device_states.append((module.set_rng_state_all, module.get_rng_state_all()))

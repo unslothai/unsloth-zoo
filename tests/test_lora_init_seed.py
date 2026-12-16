@@ -190,3 +190,28 @@ def test_single_generator_device_module_is_restored(monkeypatch):
     get_peft_model(None)
     assert seen == [LORA_INIT_BASE_SEED]
     assert restored == ["caller-mps-state"]
+
+
+def test_an_uninitialized_cuda_stays_uninitialized_and_keeps_its_queued_seed(monkeypatch):
+    # CPU route on a GPU host: snapshotting CUDA RNG would initialize CUDA; the body's seed must not stay queued.
+    import torch.cuda
+
+    tracker = type(torch.cuda._lazy_seed_tracker)()
+    tracker.queue_seed_all(lambda: None, ["caller"])
+    caller_calls = list(tracker.get_calls())
+    monkeypatch.setattr(torch.cuda, "_lazy_seed_tracker", tracker)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+
+    def no_init(*args, **kwargs):
+        raise AssertionError("CUDA RNG state read on an uninitialized backend")
+
+    monkeypatch.setattr(torch.cuda, "get_rng_state_all", no_init)
+    monkeypatch.setattr(torch.cuda, "set_rng_state_all", no_init)
+
+    @seed_default_lora_init
+    def get_peft_model(model, random_state = None):
+        tracker.queue_seed_all(lambda: None, ["body"])
+
+    get_peft_model(None)
+    assert tracker.get_calls() == caller_calls
