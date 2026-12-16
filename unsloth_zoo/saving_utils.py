@@ -977,8 +977,7 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
             if not _has_active_adapter(module): _untargeted_keys.add(name)
 
         elif name.endswith(".base_layer"):
-            # A TrainableTokensLayer (standalone TrainableTokensConfig, or trainable_token_indices) writes its base
-            # table with the active adapter's trained rows; its base_layer alone is the untrained table.
+            # base_layer alone is the untrained table; a TrainableTokensLayer exports its active trained rows instead.
             tokens = _active_trainable_tokens_weight(inner_model.get_submodule(name[:-len(".base_layer")]))
             lora_weights[name[:-len(".base_layer")]].module = module if tokens is None else types.SimpleNamespace(
                 weight = tokens, bias = getattr(module, "bias", None),
@@ -1233,7 +1232,7 @@ def _get_bias_overrides(biases, safetensor_keys, model_class_name):
 pass
 
 def _active_trainable_tokens_weight(module):
-    # PEFT's TrainableTokensLayer: base table with the active adapters' rows, or None (none active, or merged in).
+    # PEFT TrainableTokensLayer: base table with active adapters' trained rows; None if none active or already merged.
     deltas = getattr(module, "trainable_tokens_delta", None)
     if deltas is None or not callable(getattr(module, "get_merged_weights", None)): return None
     if getattr(module, "disable_adapters", False) or getattr(module, "merged", False): return None

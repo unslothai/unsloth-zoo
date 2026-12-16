@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A standalone peft.TrainableTokensConfig (no LoRA) on the vocabulary layers: the merged export carries the
-trained rows, as merge_and_unload does. Its TrainableTokensLayer has a base_layer, which the vocabulary
-override used to strip down to the untrained table."""
+"""Standalone TrainableTokensConfig: the merged vocab export must keep the trained rows, not the untrained base_layer."""
 
 import os
 import sys
@@ -59,7 +57,7 @@ def test_standalone_trainable_tokens_merge_writes_the_trained_rows(tmp_path, tar
             if delta is not None and "default" in delta:
                 delta["default"].fill_(0.5)
     if not active:
-        # An inactive adapter (disabled layers) exports the untrained table, as merge_and_unload would not merge it.
+        # Disabled adapters are not merged, so the untrained table is expected.
         model.base_model.disable_adapter_layers()
     out = str(tmp_path / "merged")
     run_merge(model, base_dir, out, save_dtype = torch.float32)
