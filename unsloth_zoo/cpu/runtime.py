@@ -496,29 +496,35 @@ def cpu_bnb_4bit_supported():
         return False
     try:
         import torch
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            import bitsandbytes as bnb
-            patch_bnb_cpu_dequant_4bit()
-            dtype = torch.bfloat16 if cpu_bf16_supported() else torch.float32
-            layer = bnb.nn.Linear4bit(128, 64, bias = False, compute_dtype = dtype, quant_type = "nf4")
-            weight = layer.weight
-            if not getattr(weight, "bnb_quantized", False):
-                layer.weight = weight._quantize("cpu")
-            x = torch.randn(4, 128, dtype = dtype, requires_grad = True)
-            y = layer(x)
-            y.float().sum().backward()
-            if not (bool(torch.isfinite(y).all()) and x.grad is not None and bool(torch.isfinite(x.grad).all())):
-                return False
-        if not _bnb_cpu_dequant_4bit_correct(torch, bnb, dtype):
-            warnings.warn(
-                "Unsloth: bitsandbytes' CPU 4-bit dequant gives wrong weights for layers whose width is not "
-                "a multiple of 64 here; loading 16-bit weights instead. Upgrading bitsandbytes may fix it."
-            )
-            return False
-        return True
+        # Cached for the process: the first caller's no_grad / inference_mode and RNG must not leak in or out.
+        with torch.inference_mode(False), torch.enable_grad(), torch.random.fork_rng(devices = []):
+            return _probe_cpu_bnb_4bit(torch)
     except Exception:
         return False
+
+
+def _probe_cpu_bnb_4bit(torch):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        import bitsandbytes as bnb
+        patch_bnb_cpu_dequant_4bit()
+        dtype = torch.bfloat16 if cpu_bf16_supported() else torch.float32
+        layer = bnb.nn.Linear4bit(128, 64, bias = False, compute_dtype = dtype, quant_type = "nf4")
+        weight = layer.weight
+        if not getattr(weight, "bnb_quantized", False):
+            layer.weight = weight._quantize("cpu")
+        x = torch.randn(4, 128, dtype = dtype, requires_grad = True)
+        y = layer(x)
+        y.float().sum().backward()
+        if not (bool(torch.isfinite(y).all()) and x.grad is not None and bool(torch.isfinite(x.grad).all())):
+            return False
+    if not _bnb_cpu_dequant_4bit_correct(torch, bnb, dtype):
+        warnings.warn(
+            "Unsloth: bitsandbytes' CPU 4-bit dequant gives wrong weights for layers whose width is not "
+            "a multiple of 64 here; loading 16-bit weights instead. Upgrading bitsandbytes may fix it."
+        )
+        return False
+    return True
 
 
 def _linux_physical_cores(cpus, root = "/sys/devices/system/cpu"):

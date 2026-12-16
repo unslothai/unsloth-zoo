@@ -3503,7 +3503,7 @@ def test_mlx_loader_patches_gemma3_image_feature_scale():
 
     source = inspect.getsource(loader._fix_gemma3_multimodal_image_feature_scale)
     assert "embed_dim = image_features.shape[-1]" in source
-    assert "image_features / (embed_dim**0.5)" in source
+    assert "embed_dim**0.5 if embedding_scale is None" in source
     assert "del hidden_size" in source
 
     if patched:

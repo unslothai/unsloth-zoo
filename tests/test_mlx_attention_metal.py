@@ -84,6 +84,8 @@ from unsloth_zoo.mlx.attention import (
     simd_prefill_supported,
     split_attention,
     split_attention_supported,
+    tree_attention_matches,
+    tree_attention_supported,
 )
 
 GS = 64
@@ -1080,9 +1082,9 @@ def test_qsa_block_selection_of_a_trees_rows_reads_their_own_path_blocks(kind):
     if kind == "ties":
         scores, own = mx.round(scores * 2) / 2, mx.round(own * 2) / 2
     own = own + 100 * (mx.arange(L) % 2 == 0)[:, None, None, None] * (mx.arange(4) == 2)[None, :, None, None] * (
-        mx.arange(extra) == 0)   # one head's pick of the even rows' first path block
+        mx.arange(extra) == 0)
     whole = mx.concatenate([scores, own.transpose(2, 1, 0, 3)], axis = -1)
-    complete = nb - 1 + mx.arange(L, dtype = mx.int32)[None] % 5   # rows completing none to all of their path blocks
+    complete = nb - 1 + mx.arange(L, dtype = mx.int32)[None] % 5
     assert mx.array_equal(select_blocks(scores, complete, 512, 128, own), _stock_selection(whole, complete, 512)).item()
     with pytest.raises(ValueError, match = "do not fit"):
         select_blocks(scores, complete, 512, 128, own[:-1])
@@ -1391,7 +1393,6 @@ def test_qsa_simd_prefill_covers_query_groups_up_to_16(change):
 
 @pytest.mark.parametrize("heads, dim, dtype", [(16, 256, mx.bfloat16), (4, 128, mx.float16)])
 def test_qsa_split_attention_matches_fp32_attention(heads, dim, dtype):
-    # Keys and queries off their buffers' alignment; values on odd or transposed row strides.
     for q, k, v, picks, ends in _probe_cases():
         q, k, v = (x[:, :, :, :dim].astype(dtype) for x in (q[:, :heads], k, v))
         k = mx.pad(k, [(0, 0), (0, 0), (0, 3), (1, 31)])[:, :, : k.shape[2], 1 : dim + 1]
@@ -1427,6 +1428,19 @@ def test_qsa_split_attention_covers_query_groups_up_to_8(change):
     }.get(change, (1, 16, 2, 256, 4, mx.bfloat16))
     queries, keys = mx.zeros((B, H, 4, D), dtype), mx.zeros((B, KV, 4096, D), dtype)
     assert split_attention_supported(queries, keys, keys, block) == (change in (None, "group", "width"))
+
+@pytest.mark.parametrize("dtype, heads, kv_heads, dim", [(mx.bfloat16, 16, 2, 256), (mx.bfloat16, 8, 1, 128), (mx.bfloat16, 4, 4, 64)])
+def test_tree_attention_rows_are_their_paths_own_and_near_fp32(dtype, heads, kv_heads, dim):
+    assert tree_attention_matches(dtype, heads, kv_heads, dim)
+
+
+@pytest.mark.parametrize("change", [None, "batch", "rows", "prefix", "group", "dim"])
+def test_tree_attention_covers_one_dense_draft_tree(change):
+    B, H, KV, L, D, prefix = {"batch": (2, 16, 2, 8, 256, 1024), "rows": (1, 16, 2, 17, 256, 1024), "prefix": (1, 16, 2, 8, 256, 4097),
+                              "group": (1, 32, 2, 8, 256, 1024), "dim": (1, 16, 2, 8, 80, 1024)}.get(change, (1, 16, 2, 16, 256, 4096))
+    queries, keys = mx.zeros((B, H, L, D), mx.bfloat16), mx.zeros((B, KV, prefix + L, D), mx.bfloat16)
+    assert tree_attention_supported(queries, keys, keys, mx.zeros((L, L), mx.int32)) == (change is None)
+
 
 def test_invariant_attention_rows_are_their_one_row_calls_and_near_fp32():
     if not invariant_attention_available():

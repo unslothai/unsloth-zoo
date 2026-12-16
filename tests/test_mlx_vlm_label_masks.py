@@ -6165,6 +6165,32 @@ def test_qwen3_omni_normalizes_media_turns_after_the_first():
     assert [part.get("type") for part in messages[2]["content"]] == ["text", "audio"]
 
 
+def test_dots_ocr_system_and_assistant_parts_render_as_mlx_vlm_formats_them():
+    from mlx_vlm import prompt_utils
+    from unsloth_zoo.mlx.loader import _prepare_vlm_template_messages
+
+    if not hasattr(prompt_utils, "_dots_ocr_role_text"):
+        pytest.skip("mlx-vlm < 0.8.5 passes these parts through")
+    messages = [
+        {"role": "system", "content": [{"type": "text", "text": "Be brief. "}]},
+        {"role": "user", "content": [{"type": "image", "image": "i.png"}, {"type": "text", "text": "read"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": " done"}]},
+        {"role": "user", "content": "again"},
+    ]
+    _, template, structured = _prepare_vlm_template_messages(
+        prompt_utils, "dots_ocr", messages, num_images = 1, num_audios = 0, kwargs = {},
+    )
+    assert structured
+    assert (template[0]["content"], template[2]["content"]) == ("Be brief. ", " done")
+    assert template[1]["content"] == messages[1]["content"]
+    counted = [messages[0], {"role": "user", "content": "read"}, {"role": "assistant", "content": [{"type": "text", "text": "  done\n"}]}]
+    _, template, anchored = _prepare_vlm_template_messages(
+        prompt_utils, "dots_ocr", counted, num_images = 1, num_audios = 0, kwargs = {},
+    )
+    assert anchored
+    assert (template[0]["content"], template[2]["content"]) == ("Be brief. ", "  done\n")
+
+
 def test_qwen3_omni_deficit_still_lands_only_on_the_anchor():
     """Normalizing every turn must not scatter the conversation-wide deficit."""
     from mlx_vlm import prompt_utils

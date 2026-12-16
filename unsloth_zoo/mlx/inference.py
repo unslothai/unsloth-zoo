@@ -257,6 +257,7 @@ def _staged_ready():
 
 
 _STAGED_SUBMIT_ROOTS = 40
+_STAGED_FORWARD_ROWS = 64
 
 
 def _staged_forward_rows(inputs):
@@ -265,7 +266,7 @@ def _staged_forward_rows(inputs):
         return 0
     batch, rows = inputs.shape
 
-    if batch != 1 or not 0 < rows <= offload._STAGED_ROWS:
+    if batch != 1 or not 0 < rows <= _STAGED_FORWARD_ROWS:
         return 0
     return rows
 
@@ -275,13 +276,10 @@ def _simd_matrix_gpu():
 
 
 @functools.cache
-def _staged_submit_window(plain = False):
+def _staged_submit_window():
     if mx.__version__ != "0.32.5":
         return 0
-    if not mx.metal.is_available():
-        return 0
-    # Tensor-unit GPUs hold one-row plain steps only; their speculative forwards keep submitting per layer.
-    if not (_simd_matrix_gpu() or plain and nax._gpu_generation() is not None):
+    if not mx.metal.is_available() or nax._gpu_generation() is None:
         return 0
     return _STAGED_SUBMIT_ROOTS
 
@@ -11139,11 +11137,11 @@ _EXACT_VERIFY_CONTRACT = {
     "mlx_vlm.speculative.ops.linear": {
         "_target_verify_quantized_linear": "539dce1a6026f87e",
         "_target_verify_optimized_affine_linear": "44955d8d8dd32a15",
-        "_target_verify_quantized_linears": "447c68b85e4e7dda",
+        "_target_verify_quantized_linears": ("447c68b85e4e7dda", "bd5aa703a6d29ac1"),
     },
     "mlx_vlm.models.quantized_verifier": {
-        "_can_optimized_affine_linear": "22c2675d5a30e1f4",
-        "supports_optimized_affine_head": "b0611c0de3000a20",
+        "_can_optimized_affine_linear": ("22c2675d5a30e1f4", "b0232df5922fc786"),
+        "supports_optimized_affine_head": ("b0611c0de3000a20", "669da600b846b95d"),
     },
 }
 # qwen4_exp runs its decode steps as well as its verify blocks on one batch-invariant forward, entered at
@@ -11226,7 +11224,6 @@ def _queued_prefix_state(entry):
 
 def _verify_with_lazy_replay(model, inputs, cache, sampler, greedy_rows = ()):
     verify, queued = model.speculative_verify_logits, None
-    # The lazy replay verifier also keeps the up-front state submission off a sparse tree's published index history.
     if any("_unsloth_pending" in vars(entry) or "_unsloth_index_history" in vars(entry) for entry in cache):
         body = getattr(model, "_speculative_verify", None)
         bound = getattr(verify, "__self__", None) is model and getattr(body, "__self__", None) is model
@@ -12631,9 +12628,46 @@ def tree_verify_fits(language_model, cache, rows) -> bool:
                if getattr(attention := getattr(layer, "self_attn", None), "indexer", None) is not None)
 
 
-def _tree_attention(queries, keys, values, scale, tree, invariant):
+_TREE_ATTENTION_VERDICTS = {}
+
+
+def _tree_attention_admitted(queries, keys, values, path):
+    if not attention.tree_attention_supported(queries, keys, values, path) or attention._tree_kernels() is None:
+        return False
+    geometry = (queries.dtype, queries.shape[1], keys.shape[1], queries.shape[-1])
+    verdict = _TREE_ATTENTION_VERDICTS.get(geometry)
+    if verdict is None:
+        _staged_ready()
+        try:
+            verdict = _first_use(attention.tree_attention_matches, *geometry)
+        except (RuntimeError, ValueError) as error:   # inside a function transformation, which cannot evaluate
+            _unless_failed_buffer(error)
+            return False
+        if verdict is None:
+            return False
+        _TREE_ATTENTION_VERDICTS[geometry] = verdict = _settled(verdict)
+        if not verdict:
+            logger.warning("the read-once draft tree attention kernel failed its check against its rows' own paths and "
+                           "FP32 for %s; trees attend through MLX's attention there", geometry)
+    return verdict
+
+
+@functools.cache
+def _invariant_trees_ready():
+    return nax.kernel_probe_passed(attention.INVARIANT_PROBE_KEY, attention.__name__, "probe_invariant_attention",
+                                   attention.invariant_attention_available)
+
+
+def _tree_attention(queries, keys, values, scale, tree, invariant, read_once = False):
     if invariant:
         return _verify_invariant_attention(queries.shape[2])(queries, keys, values, scale, tree.depth, tree.path)
+    if read_once and getattr(_VERIFY_STATE, "lane", False):
+        if (_verify_nax_available() and attention.tree_attention_supported(queries, keys, values, tree.path)
+                and attention.invariant_attention_supported(queries, keys, values) and _invariant_trees_ready()):
+            return attention.invariant_attention(queries, keys, values, scale, tree.depth, tree.path)
+        # Read-once rows are their own paths' bits, not one-row decodes'; only Fast Verify accepts that.
+        if _tree_attention_admitted(queries, keys, values, tree.path):
+            return attention.tree_attention(queries, keys, values, scale, tree.depth, tree.path)
     length, gqa, mask = queries.shape[2], queries.shape[1] // keys.shape[1], _tree_mask(tree, keys.shape[2])
     prefix = keys.shape[2] - length
     # The row chunks `_native_causal_attention` takes where it chunks a chain block; elsewhere launches differ.
@@ -14673,11 +14707,11 @@ def _build_exact_verify_class(base, name, *cache_key):
                                       or (getattr(inputs, "ndim", 0) == 2 and inputs.shape[1] == 1 and not windowed))
         _VERIFY_STATE.tapes = ([] if _VERIFY_STATE.serving and taped is not None and windowed
                                and _verify_bindings_intact(tape_bindings) else None)
-        outer_fills, outer_held, outer_after, outer_step = (getattr(offload.STAGED_FILLS, name, True if name == "plain_step" else None)
-                                                          for name in ("fills", "held", "submit_after", "plain_step"))
+        outer_fills, outer_held, outer_after, outer_step, outer_decode = (
+            getattr(offload.STAGED_FILLS, name, True if name == "plain_step" else None)
+            for name in ("fills", "held", "submit_after", "plain_step", "decode"))
         staged_rows = _staged_forward_rows(inputs)
-        embeds = args[1] if len(args) > 1 else kwargs.get("inputs_embeds")
-        submit_after = _staged_submit_window(_VERIFY_STATE.plain_decode and staged_rows == 1 and embeds is None)
+        submit_after = _staged_submit_window()
         if _VERIFY_STATE.plain_decode:
             submit_after = submit_after if staged_rows == 1 else 0
         else:
@@ -14702,6 +14736,8 @@ def _build_exact_verify_class(base, name, *cache_key):
         # Fill before releasing the prefix; later layers can then build while it runs.
         offload.STAGED_FILLS.submit_after = submit_after if staged else 0
         offload.STAGED_FILLS.plain_step = _VERIFY_STATE.plain_decode and staged_rows == 1
+        # A decode step or a speculative block's fills may read more rows advised (offload._MAPPED_READS); prefill's do not.
+        offload.STAGED_FILLS.decode = staged and (offload.STAGED_FILLS.plain_step or windowed)
         work = _FIRST_USE_WORK[0]
         tree, outer_layers = getattr(_VERIFY_STATE, "tree", None), getattr(_VERIFY_STATE, "tree_layers", None)
         if tree is not None:
@@ -14727,7 +14763,7 @@ def _build_exact_verify_class(base, name, *cache_key):
                 _VERIFY_STATE.tree_layers = outer_layers
             offload.STAGED_FILLS.fills, offload.STAGED_FILLS.held = outer_fills, outer_held
             offload.STAGED_FILLS.submit_after = outer_after
-            offload.STAGED_FILLS.plain_step = outer_step
+            offload.STAGED_FILLS.plain_step, offload.STAGED_FILLS.decode = outer_step, outer_decode
             _VERIFY_STATE.verify_checks = outer_checks
             _VERIFY_STATE.serving, _VERIFY_STATE.tapes, _VERIFY_STATE.plain_decode = outer, outer_tapes, outer_plain
             _VERIFY_STATE.plain_moe = outer_moe
@@ -14916,7 +14952,7 @@ def _build_exact_verify_class(base, name, *cache_key):
                 if (rows := hidden.shape[1]) < wide:
                     input_ids = input_ids[:, :rows]
                     args = tuple(a[..., :rows] if isinstance(a, mx.array) and a.shape[-1] == wide else a for a in args)
-                    if (taps := getattr(_VERIFY_STATE, "layer_taps", None)) is not None:   # taken before the block narrowed
+                    if (taps := getattr(_VERIFY_STATE, "layer_taps", None)) is not None:
                         taps.hidden[:] = [h if h is None or h.shape[1] != wide else h[:, :rows] for h in taps.hidden]
             return (inner_layer or base._layer)(self, layer, hidden, input_ids, *args)
 
@@ -14978,7 +15014,8 @@ def _build_exact_verify_class(base, name, *cache_key):
         if padded:
             mask = None
         if tree is not None:
-            output = (_tree_attention(queries, keys, values, attention.scale, tree, invariant) if selection is None
+            output = (_tree_attention(queries, keys, values, attention.scale, tree, invariant,
+                                      getattr(attention, "indexer", None) is not None) if selection is None
                       else _qsa_tree_attention(queries, keys, values, attention.scale, selection))
             _VERIFY_STATE.tree_layers.add(id(cache))
             if prepared is None:
@@ -15033,7 +15070,6 @@ def _build_exact_verify_class(base, name, *cache_key):
                     _VERIFY_STATE.tree_selection = None
             else:
                 output = base._qsa_attention(self, attention, x, cache, position_ids, mask)
-            # The commit appends its path's index keys again, at their decode steps' positions (a sparse select's, anchor at 0).
             if sparse:   # the select's own rows: a slice of the published history would evaluate all of it
                 cache._unsloth_tree_index = vars(cache)["_unsloth_index_history"].open
             else:
@@ -18252,12 +18288,14 @@ _QSA_DECODE_CONTRACT = {
         "_QSA_SPARSE_ATTENTION_SOURCE": None,
     },
 }
-_QSA_DECODE_SOURCE = "15388c560af7468e7c3c9641bdb454ec4991167b94496fec24a7d0685e3292aa"
+# 0.8.5 strides each SIMD group over the whole incomplete tail block.
+_QSA_DECODE_SOURCES = frozenset({"15388c560af7468e7c3c9641bdb454ec4991167b94496fec24a7d0685e3292aa",
+                                 "7360927f2990f9fd5606cc52dbd485a1dca108be1bcd24b08df6059b39c83e1f"})
 
 
 def _qsa_strided_source(source):
     if (mx.__version__ != "0.32.5" or not mx.metal.is_available()
-            or hashlib.sha256(source.encode()).hexdigest() != _QSA_DECODE_SOURCE):
+            or hashlib.sha256(source.encode()).hexdigest() not in _QSA_DECODE_SOURCES):
         return None
     # Keep native arithmetic and geometry; only K/V integer addresses change. Feature views read their strides too.
     for name, pointer in (("keys", "kptr"), ("values", "vptr")):
@@ -18435,8 +18473,6 @@ def _qsa_index_prep_kernel():
 
 
 def _qsa_index_prep(indexer, qk, keys, ids, positions, gather, extra):
-    """`_qsa_tree_select`'s fp32 query heads and path blocks from one launch, where their first use matched its ops
-    bit for bit; None where it does not serve."""
     ratio, heads, width, rows = indexer.compress_ratio, indexer.n_heads, indexer.head_dim, qk.shape[1]
     rotary, q_norm, k_norm = indexer.rotary_emb, indexer.q_layernorm, indexer.k_layernorm
     language = _loaded_module(_QSA_LANGUAGE)
@@ -18492,9 +18528,7 @@ def _qsa_index_prep(indexer, qk, keys, ids, positions, gather, extra):
     return query, path
 
 
-# A sparse tree's QSA index history as parts: an earlier history `base`, the rows committed since (`tail`), and an
-# unsettled verify's rows (`open`). The cache publishes their lazy concatenation, which tree rounds never evaluate.
-_QSA_HISTORY_FOLD = 1024   # tail rows that fold into the base
+_QSA_HISTORY_FOLD = 1024
 
 
 def _qsa_concat_positions(parts):
@@ -18530,8 +18564,6 @@ def _qsa_history_length(history):
 
 
 def _qsa_history(cache, owed = 0):
-    """`cache`'s parts while its index arrays are the ones they published, settling an open verify kept whole; else new
-    parts from the arrays as they are."""
     history, keys, positions = vars(cache).get("_unsloth_index_history"), cache.index_keys, cache.index_position_ids
     if history is not None and history.published[0] is keys and history.published[1] is positions:
         if history.open is not None:
@@ -18544,7 +18576,6 @@ def _qsa_history(cache, owed = 0):
 
 
 def _qsa_history_trimmed(cache, before):
-    """Settles an open verify by the length a trim left, or drops the parts if the trim cut into them."""
     history = vars(cache).get("_unsloth_index_history")
     if history is None:
         return
@@ -18559,7 +18590,6 @@ def _qsa_history_trimmed(cache, before):
 
 
 def qsa_history_append(cache, keys, positions):
-    """Appends committed index rows to `cache` as `update_indexer` does, without a whole-history copy where its parts hold."""
     if "_unsloth_index_history" not in vars(cache) or (history := _qsa_history(cache, keys.shape[1])).base[0] is None:
         return cache.update_indexer(keys, positions)
     history.open = (keys, positions)
@@ -18568,7 +18598,6 @@ def qsa_history_append(cache, keys, positions):
 
 
 def qsa_history_parts(cache, arrays):
-    """`arrays` (a cache state) with `cache`'s published index arrays replaced by the parts they concatenate."""
     history = vars(cache).get("_unsloth_index_history")
     if history is None or history.published[0] is not getattr(cache, "index_keys", None):
         return arrays
@@ -18583,14 +18612,13 @@ def _qsa_history_rows(history, start):
         if part is None:
             continue
         n = part[0].shape[1]
-        if start < n or not keys:   # the base's empty slice where only tail rows are left
+        if start < n or not keys:
             keys.append(part[0][:, min(start, n):])
             positions.append(part[1][..., min(start, n):])
         start = max(0, start - n)
     return (keys[0] if len(keys) == 1 else mx.concatenate(keys, axis = 1)), _qsa_concat_positions(positions)
 
 
-# Spare room in a cache's float32 copy of its pooled blocks, which a sparse tree's select extends rather than recasts.
 _QSA_BLOCKS32_SPARE = 2048
 
 
@@ -18607,8 +18635,6 @@ def _qsa_blocks32(cache, prior, fresh, blocks, first):
 
 
 def _qsa_tree_select(indexer, qk, cache, positions, tree, kernel = None):
-    """Each tree row's QSA picks over the committed prefix's pooled blocks, which the cache keeps as the pinned select
-    keeps them, and the blocks its own path completes from committed and path keys, which it never keeps."""
     ratio, heads, width, past, rows = indexer.compress_ratio, indexer.n_heads, indexer.head_dim, cache.offset, qk.shape[1]
     projected, qk = qk, qk.reshape(1, rows, heads + indexer.kv_heads, width)
     new = qk[:, :, heads:].squeeze(2)
@@ -18618,10 +18644,10 @@ def _qsa_tree_select(indexer, qk, cache, positions, tree, kernel = None):
     history, start = _qsa_history(cache), first * ratio
     keys, ids = _qsa_history_rows(history, start)
     keys, ids = mx.concatenate([keys, new], axis = 1), _qsa_concat_positions([ids, positions])
-    history.open = (new, positions)   # the verify's rows, until a commit or trim settles how many the cache keeps
+    history.open = (new, positions)
     _qsa_history_publish(cache, history)
     prior, fresh = blocks, None
-    if shared > first:   # complete prefix blocks no select pooled yet, as after a commit completed one
+    if shared > first:
         fresh = _qsa_pool(indexer, keys[:, : (shared - first) * ratio].reshape(1, shared - first, ratio, width),
                           ids[..., mx.arange(0, shared - first) * ratio], keys.dtype)
         blocks = mx.concatenate([blocks, fresh], axis = 2) if first else fresh
@@ -18648,7 +18674,7 @@ def _qsa_tree_select(indexer, qk, cache, positions, tree, kernel = None):
     if extra and not (fused and kernel):
         scores, own = mx.concatenate([scores, own.transpose(2, 1, 0, 3)], axis = -1), None
     if kernel:
-        picks = attention.select_blocks(scores, complete, topk, width, own)   # ascending
+        picks = attention.select_blocks(scores, complete, topk, width, own)
     else:
         scores = mx.sum(mx.maximum(scores, 0), axis = 1) / math.sqrt(width)
         scores = mx.where(mx.arange(scores.shape[-1])[None, None] < complete[..., None], scores, -mx.inf)
@@ -18658,26 +18684,23 @@ def _qsa_tree_select(indexer, qk, cache, positions, tree, kernel = None):
 
 
 def _qsa_tree_meta(tree, past, rows, ratio):
-    """A tree's path metadata at `past`, built once for the QSA layers of one verify."""
     held = getattr(_VERIFY_STATE, "qsa_tree_meta", None)
     if held is not None and held[0] is tree and held[1] == (past, rows, ratio):
         return held[2]
     shared = past // ratio
-    extra = (past + rows) // ratio - shared   # blocks a path of up to `rows` tokens completes; `complete` masks each row's
+    extra = (past + rows) // ratio - shared
     gather = None
     if extra:
-        # Each such block's tokens: committed below `past`, past it the row's own path row at that depth.
         tokens = shared * ratio + mx.arange(extra * ratio)
         depth = mx.minimum(mx.maximum(tokens - past, 0)[None], tree.depth[:, None])
         gather = mx.where(tokens[None] < past, tokens[None], past + mx.take_along_axis(tree.path, depth, axis = 1))
     ends = (past + tree.depth + 1)[None]
-    # One specialization per width: a narrowed tree keeps its offered tree's path columns, none past its own depth.
     table = tree.path[:, :rows].astype(mx.int32)
     if table.shape[1] < rows:
         table = mx.pad(table, [(0, 0), (0, rows - table.shape[1])])
     meta = SimpleNamespace(gather = gather, ends = ends, complete = ends // ratio, table = mx.contiguous(table),
                            past = mx.array([past], mx.int32))
-    _VERIFY_STATE.qsa_tree_meta = (tree, (past, rows, ratio), meta)   # holding `tree` keeps its identity unique
+    _VERIFY_STATE.qsa_tree_meta = (tree, (past, rows, ratio), meta)
     return meta
 
 
@@ -18703,10 +18726,9 @@ def _qsa_tree_attention(queries, keys, values, scale, selection):
 
 def _qsa_tree_checked(attention, dtype, rows, routes):
     # A forked tree on synthetic keys past the sparse start, its prefix ending inside a block so path blocks mix both:
-    # each row's picks on each pick route (ascending, as the kernels read them), and its output, must be its path's chain
-    # row's, bit for bit, through mlx-vlm's own select and kernel (not the routes, whose first-use verdicts belong to live
-    # inputs). The split kernel's rows must be its own rows on their paths laid out as chains, bit for bit, and fp32
-    # attention's to rounding.
+    # each row's picks on each pick route, and its output, must be its path's chain row's, bit for bit, through mlx-vlm's
+    # own select and kernel (not the routes, whose first-use verdicts belong to live inputs). The split kernel's rows must
+    # be its own rows on their paths laid out as chains, bit for bit, and fp32 attention's to rounding.
     from .attention import _fp32_prefill, rounding_close, split_attention, split_attention_supported
     indexer, language, kernels = attention.indexer, _loaded_module(_QSA_LANGUAGE), _loaded_module(_QSA_KERNELS)
     select, attend = (_exact_route_native(f) or f for f in (type(indexer).select_from_projected, kernels.qsa_sparse_attention))
@@ -19606,6 +19628,122 @@ def resident_ple_lookup(model, *, _modules = None):
                     table.__class__ = type(table).__base__
 
 
+_PLE_AHEAD_TOKENS = 256
+_PLE_AHEAD_PROMPTS = "_unsloth_ple_ahead_prompts"
+
+
+def _ple_host_ids(ngram, tokens, prefix):
+    """`ngram`'s row ids for `tokens` after the `prefix` history, hashed on the host as the pinned `Qwen4ExpNGramEmbedding.__call__` hashes them on the GPU."""
+    ctx, per, eos = ngram.context_len, ngram.heads_per_ngram, ngram.eos_token_id
+    multipliers = np.asarray(ngram.layer_multipliers).astype(np.uint64)
+    sizes, offsets = np.asarray(ngram.ngram_heads_vocab_sizes), np.asarray(ngram.ngram_heads_offsets)
+    history = np.concatenate([prefix, tokens], axis = 1).astype(np.int64)
+    rows = tokens.shape[1]
+    hashed = history[:, ctx:].astype(np.uint64) * multipliers[0]
+    legal = np.ones(hashed.shape, dtype = bool)
+    blocks = []
+    for shift in range(1, ctx + 1):
+        previous = history[:, ctx - shift:ctx - shift + rows]
+        legal &= previous != eos
+        hashed = hashed ^ (np.where(legal, previous, eos).astype(np.uint64) * multipliers[shift])
+        heads = slice((shift - 1) * per, shift * per)
+        blocks.append(np.remainder(hashed.view(np.int64)[..., None], sizes[heads]) + offsets[heads])
+    return np.concatenate(blocks, axis = -1)
+
+
+@functools.cache
+def _ple_ahead_pool():
+    from concurrent.futures import ThreadPoolExecutor
+    return ThreadPoolExecutor(1, thread_name_prefix = "unsloth-ple-ahead")
+
+
+def note_prefill_prompt(model, token_ids):
+    prompts = getattr(model, "__dict__", {}).get(_PLE_AHEAD_PROMPTS)
+    if prompts is not None:
+        prompts.append(np.asarray(token_ids, dtype = np.int64).reshape(-1))
+
+
+def _ple_read_ahead(ngram, prompts, input_ids):
+    ids = np.asarray(input_ids[0]).astype(np.int64)
+    n = ids.size
+    for prompt in reversed(prompts):
+        # Chunks follow each other, but a prompt-cache hit prefills from inside the prompt, so find the chunk.
+        if prompt.size < n:
+            continue
+        window = min(n, 16)
+        windows = np.lib.stride_tricks.sliding_window_view(prompt[:prompt.size - n + window], window)
+        starts = np.flatnonzero((windows == ids[:window]).all(axis = 1))
+        start = next((int(s) for s in starts if np.array_equal(prompt[s:s + n], ids)), None)
+        if start is None:
+            continue
+        end = start + n
+        ahead = prompt[end:end + n]
+        if ahead.size:
+            ctx = ngram.context_len
+            prefix = np.concatenate([np.full(max(0, ctx - end), ngram.eos_token_id, np.int64), prompt[max(0, end - ctx):end]])
+            _ple_ahead_pool().submit(_ple_prefetch, ngram, ahead[None], prefix[None])
+        return
+
+
+def _ple_prefetch(ngram, tokens, prefix):
+    try:
+        ngram.ngram_embedding.prefetch(_ple_host_ids(ngram, tokens, prefix))
+    except Exception as error:
+        logger.debug("reading disk PLE rows ahead failed: %s", error)
+
+
+@functools.cache
+def _ple_ahead_class(base):
+    def __call__(self, input_ids, cache):
+        out = base.__call__(self, input_ids, cache)
+        prompts = vars(self).get(_PLE_AHEAD_PROMPTS)
+        if (prompts and not self.training and isinstance(input_ids, mx.array) and input_ids.ndim == 2
+                and input_ids.shape[0] == 1 and input_ids.shape[1] >= _PLE_AHEAD_TOKENS):
+            _ple_read_ahead(self, prompts, input_ids)
+        return out
+
+    return type(f"_ReadAhead{base.__name__}", (base,), {"__call__": __call__})
+
+
+@contextmanager
+def disk_ple_read_ahead(model, *, _modules = None):
+    """While a prefill chunk runs, read the next chunk's n-gram rows into the row cache, hashed on the host; lookups still use the model's ids, so a mismatch costs only reads."""
+    changed = []
+    try:
+        with _PLE_LOOKUP_LOCK:
+            language = sys.modules.get(_PLE_LANGUAGE)
+            ngram_type = getattr(language, "Qwen4ExpNGramEmbedding", None)
+            if ngram_type is not None and _resolved_bindings(_PLE_HASH_CONTRACT) is not None:
+                for _, ngram in _fusion_modules(model, _modules):
+                    table = getattr(ngram, "ngram_embedding", None) if isinstance(ngram, ngram_type) else None
+                    if not isinstance(table, offload.DiskEmbedding) or table._cache is None:
+                        continue
+                    if type(ngram) is ngram_type:
+                        prompts = model.__dict__.setdefault(_PLE_AHEAD_PROMPTS, deque(maxlen = 4))
+                        vars(ngram)[_PLE_AHEAD_PROMPTS] = prompts
+                        ngram.__class__ = _ple_ahead_class(ngram_type)
+                        ngram._unsloth_ple_ahead_scopes = 0
+                    elif "_unsloth_ple_ahead_scopes" in vars(ngram):
+                        # Held by a scope opened on another root: its prompts are noted here too.
+                        model.__dict__[_PLE_AHEAD_PROMPTS] = vars(ngram)[_PLE_AHEAD_PROMPTS]
+                    else:
+                        continue
+                    ngram._unsloth_ple_ahead_scopes += 1
+                    changed.append(ngram)
+        yield model
+    finally:
+        with _PLE_LOOKUP_LOCK:
+            for ngram in reversed(changed):
+                ngram._unsloth_ple_ahead_scopes -= 1
+                if not ngram._unsloth_ple_ahead_scopes:
+                    del ngram._unsloth_ple_ahead_scopes
+                    vars(ngram).pop(_PLE_AHEAD_PROMPTS, None)
+                    if type(ngram) is _ple_ahead_class(type(ngram).__base__):
+                        ngram.__class__ = type(ngram).__base__
+            if changed and not any("_unsloth_ple_ahead_scopes" in vars(n) for n in changed):
+                model.__dict__.pop(_PLE_AHEAD_PROMPTS, None)
+
+
 # mlx-vlm's QSA caches drop every pooled indexer block on trim, so the indexer call after a speculative
 # rollback re-pools the whole context on each QSA layer.
 _QSA_LANGUAGE = "mlx_vlm.models.qwen4_exp.language"
@@ -20227,6 +20365,7 @@ INFERENCE_SCOPES = [
     InferenceScope(fused_decode_attention),
     InferenceScope(exact_ple_row_reads),
     InferenceScope(resident_ple_lookup),
+    InferenceScope(disk_ple_read_ahead),
     InferenceScope(exact_qsa_trim),
     InferenceScope(exact_padded_row_decode),
     InferenceScope(exact_dilated_depthwise_conv),
