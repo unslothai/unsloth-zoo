@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""FastLanguageModel.from_pretrained(<composite VLM checkpoint>, rope_scaling = {...}) on CPU: the GPU route scales the
-text config (get_text_config()); the CPU route resolved and set the override on the top-level config, which the text
-model never reads, so the explicit scaling silently did nothing (logits identical)."""
-
 import json
 import os
 import subprocess
@@ -60,8 +56,7 @@ print("PROBE " + json.dumps({"diff": diff, "rope": str(rope)}))
 """
 
 
-# Llava has no causal LM class on transformers 4.x, so the CPU route loads its text model; an explicit rope_scaling
-# must reach it, and max_seq_length past the window adds no automatic scaling (the GPU vision route adds none).
+# Llava has no causal LM class on transformers 4.x, so the CPU route loads its text model.
 _LLAVA_PROBE = r"""
 import json, tempfile, torch
 import unsloth
