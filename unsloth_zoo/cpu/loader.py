@@ -1423,6 +1423,9 @@ class FastCPUModel:
                 model_name, config = kwargs.get("config"), token = token, revision = revision, **probe_kwargs,
             )
             extra_skip = list(dict.fromkeys(architecture_skip_modules(model_types) or ()))
+        if kwargs.get("num_labels") is not None:
+            # num_labels loads a sequence classifier (as on GPU); its new score head stays dense and trainable.
+            extra_skip += ["score", "classifier"]
         if use_4bit and caller_bnb_4bit is not None and not _PREQUANTIZED_SUFFIX.search(model_name):
             quantization_config = _with_extra_skip_modules(caller_bnb_4bit, extra_skip)
         elif use_4bit and not _PREQUANTIZED_SUFFIX.search(model_name):
@@ -1810,7 +1813,8 @@ class FastCPUModel:
             modules_to_save = modules_to_save,
             init_lora_weights = init_lora_weights,
             **({"loftq_config": loftq_config} if loftq_config is not None else {}),
-            task_type = "CAUSAL_LM",
+            # SEQ_CLS makes PEFT train and save the classifier head (RewardTrainer's score), as on GPU.
+            task_type = "SEQ_CLS" if _is_sequence_classifier(model) else "CAUSAL_LM",
             **kwargs,
         )
         FastCPUModel._prepare(model, use_gradient_checkpointing)
@@ -2340,9 +2344,26 @@ def _apply_rope_overrides(resolver, model_name, max_seq_length, kwargs, token, r
     kwargs["config"] = config
 
 
+def _is_sequence_classifier(model):
+    return type(model).__name__.endswith("ForSequenceClassification")
+
+
 def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
-    """Configs with no causal LM class (Inkling 2) load their text model, as transformers does for Qwen3.5/Qwen4."""
+    """Configs with no causal LM class (Inkling 2) load their text model, as transformers does for Qwen3.5/Qwen4.
+    An explicit num_labels loads AutoModelForSequenceClassification, as the GPU route does (reward models)."""
     from transformers import AutoConfig, AutoModelForCausalLM
+    if kwargs.get("num_labels") is not None:
+        from transformers import AutoModelForSequenceClassification
+        if kwargs.get("config") is not None:
+            # transformers would hand these to the model constructor beside an explicit config (the RoPE override sets
+            # one), so they go on a copy of it; num_labels first, since its setter rebuilds id2label.
+            import copy
+            kwargs = dict(kwargs)
+            kwargs["config"] = copy.deepcopy(kwargs["config"])
+            for key in ("num_labels", "id2label", "label2id", "problem_type"):
+                if key in kwargs:
+                    setattr(kwargs["config"], key, kwargs.pop(key))
+        return AutoModelForSequenceClassification.from_pretrained(model_name, **load_kwargs, **kwargs)
     try:
         return AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, **kwargs)
     except ValueError as error:
