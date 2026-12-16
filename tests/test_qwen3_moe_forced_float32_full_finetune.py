@@ -57,7 +57,9 @@ for fn in TEMPORARY_PATCHES:
     except Exception:
         pass
 import transformers.models.qwen3_moe.modeling_qwen3_moe as q
-assert "float32" in q.Qwen3MoeAttention.forward.__code__.co_filename, "float32 patches not applied"
+import inspect
+# transformers 5.24+ callers pass `cache=`: the patch is wrapped in a cache-kwarg adapter.
+assert "float32" in inspect.unwrap(q.Qwen3MoeAttention.forward).__code__.co_filename, "float32 patches not applied"
 loss, grads = full_ft(build(torch.float32))
 torch.save(grads, os.path.join(OUT, "patched.pt"))
 # The fp16 paths the patches exist for must still run: autocast training and no-autocast eval.

@@ -281,6 +281,12 @@ try:
 except Exception:
     pass
 qwen_only = pytest.mark.skipif(modeling is None, reason = "transformers without qwen4_exp")
+# transformers 5.26+ ships the top-k indexer (select_compression_indices), patched by qwen4_topk_attention_forward
+# and covered in test_qwen4_qsa_topk_chunked.py; these exercise the selection-mask indexer's sparse path.
+selection_mask_only = pytest.mark.skipif(
+    modeling is not None and hasattr(modeling, "select_compression_indices"),
+    reason = "transformers with the top-k QSA indexer",
+)
 
 
 def _qwen(dtype = torch.float64, seed = 0, attn = "eager"):
@@ -310,6 +316,7 @@ def _qwen_inputs(rotary, s, dtype = torch.float64, pe_dtype = torch.float64):
 
 # 13: the configured output_attentions default keeps the reference (which returns the weights).
 @qwen_only
+@selection_mask_only
 def test_config_output_attentions_keeps_the_reference(monkeypatch):
     monkeypatch.setenv("UNSLOTH_SPARSE_ATTN_BACKEND", "torch")
     zq, config, attention, rotary = _qwen()
@@ -342,6 +349,7 @@ def test_fast_path_probe_shapes(monkeypatch):
 
 
 @qwen_only
+@selection_mask_only
 def test_subclass_finds_rope(monkeypatch):
     monkeypatch.setenv("UNSLOTH_SPARSE_ATTN_BACKEND", "torch")
     zq, config, attention, rotary = _qwen()
@@ -354,6 +362,7 @@ def test_subclass_finds_rope(monkeypatch):
 
 # bf16 Q/K/V with fp32 RoPE: dtypes align after RoPE; CUDA SDPA rejects mixed, sparse needs bf16 Q/K
 @qwen_only
+@selection_mask_only
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @pytest.mark.parametrize("seq", [12, 40], ids = ["reference_fallback", "sparse"])
 def test_post_rope_dtype_alignment(monkeypatch, seq, device):
