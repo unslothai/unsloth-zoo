@@ -224,7 +224,17 @@ def add_new_tokens(
     new_tokens = list(dict.fromkeys(new_tokens))
 
 
-    # Weirdly be careful reserved tokens can pop out
+    # Tokenize before add_tokens: afterwards each token maps to its own fresh row.
+    pieces = None
+    if method == "interpolation":
+        pieces = [tokenizer(token, add_special_tokens = False).input_ids for token in new_tokens]
+    multiple = _vocab_pad_multiple(pad_to_multiple_of)
+    _initialize_added_rows(model, len(tokenizer), None, multiple, pieces, interpolation, tokenizer, new_tokens)
+
+
+def _initialize_added_rows(model, old_length, new_vocab_length, pad_to_multiple_of, new_token_pieces, interpolation,
+                           tokenizer = None, new_tokens = None):
+    """Initialize both tables, also when replaying additions before a sparse GGUF adapter is attached."""
     mean_embedding, mean_lm_head = mean_of_trained_tokens(model)
     mean_embedding = mean_embedding.to(torch.float32)
     mean_lm_head   = mean_lm_head  .to(torch.float32)
@@ -240,20 +250,13 @@ def add_new_tokens(
     is_tied = (old_input_embedding.data_ptr() == old_output_embedding.data_ptr()) \
         or (model.config.tie_word_embeddings)
 
-    # Tokenize before add_tokens: afterwards each token maps to its own fresh row.
-    if method == "interpolation":
-        new_token_pieces = [
-            tokenizer(token, add_special_tokens = False).input_ids for token in new_tokens
-        ]
-
-    old_length = len(tokenizer)
-    tokenizer.add_tokens(new_tokens)
-    new_vocab_length = len(tokenizer)
+    if tokenizer is not None:
+        tokenizer.add_tokens(new_tokens)
+        new_vocab_length = len(tokenizer)
     # Embedding may be padded past the tokenizer vocab (Gemma3: 262208 rows vs 262145 tokens); never shrink it, grow
     # only on overflow; new_vocab_length already includes the new tokens, so do not add their count again
     resize_target = max(old_input_length, old_output_length, new_vocab_length)
     # Align only when the new tokens overflow the existing rows.
-    pad_to_multiple_of = _vocab_pad_multiple(pad_to_multiple_of)
     old_rows = max(old_input_length, old_output_length)
     if pad_to_multiple_of is not None and resize_target > old_rows:
         resize_target = _round_up_vocab(resize_target, pad_to_multiple_of)
@@ -298,7 +301,7 @@ def add_new_tokens(
         )
     pass
 
-    if method == "interpolation":
+    if new_token_pieces is not None:
         print(
             "Unsloth: You are using interpolation to add new tokens.\n"\
             f"We shall set new tokens = mean(embeddings)*{1-interpolation} + mean(new_tokens)*{interpolation}"
@@ -361,6 +364,13 @@ def add_new_tokens(
 
     # Must re-tie lm_head and embed_tokens if they are tied, otherwise saving with save_model raises an error
     if is_tied: model.tie_weights()
+
+    # A GGUF-only base has no config.json for PEFT's resized-embedding detection. A
+    # trainable_token_indices adapter saves only selected rows. Keep the initializer
+    # for the other rows without copying either vocabulary matrix into the adapter.
+    history = getattr(model, "_unsloth_gguf_added_rows", None)
+    if history is not None and new_vocab_length > old_length:
+        history.append([old_rows, old_length, new_vocab_length, pad_to_multiple_of, new_token_pieces, float(interpolation)])
 
     # Clear deleted GPU items
     collect_garbage(after = torch.cuda.empty_cache)

@@ -1552,6 +1552,8 @@ class FastCPUModel:
             tokenizer.pad_token = tokenizer.eos_token
         # for_inference / for_training flip its padding side, as the GPU path does.
         model._saved_temp_tokenizer = tokenizer
+        if kwargs.get("gguf_file"):
+            model._unsloth_gguf_added_rows = []
         if getattr(model.config, "pad_token_id", None) is None:
             model.config.pad_token_id = tokenizer.pad_token_id
 
@@ -1614,6 +1616,9 @@ class FastCPUModel:
                                            table_suffixes = tables, saved_tables = saved, **adapter_kwargs)
                 if rows is None:
                     rows = len(tokenizer)
+                elif kwargs.get("gguf_file") and tokenizer_name == adapter_name and not saved and resize_model_vocab is None:
+                    _restore_gguf_added_rows(model, tokenizer, rows)
+                    embeddings = model.get_input_embeddings()
                 if rows > embeddings.num_embeddings or (
                     resize_model_vocab is None and _saved_trimmed_vocab(model, paths, saved, rows, len(tokenizer))
                 ):
@@ -1835,6 +1840,11 @@ class FastCPUModel:
             model.enable_input_require_grads()
         _install_wrapped_linear_lora(model)
         peft_model = get_peft_model(model, config)
+        additions = getattr(model, "_unsloth_gguf_added_rows", None)
+        if additions and kwargs.get("trainable_token_indices"):
+            tokenizer = getattr(model, "_saved_temp_tokenizer", None)
+            if isinstance(getattr(tokenizer, "init_kwargs", None), dict):
+                tokenizer.init_kwargs["unsloth_gguf_added_rows"] = additions
         _portable_wrapped_linear_targets(peft_model)
         if mlp:
             _warn_frozen_expert_stacks(peft_model, requested_targets)
@@ -2528,6 +2538,41 @@ _ADAPTER_VOCAB_SUFFIXES = (
     "embed_tokens.weight", "lm_head.weight", "wte.weight", "word_embeddings.weight", "embed_in.weight",
     "embed_out.weight",
 )
+
+
+def _restore_gguf_added_rows(model, tokenizer, rows):
+    """Replay add_new_tokens before PEFT overlays its selected deltas. A highest trained ID is only a lower bound."""
+    history = (getattr(tokenizer, "init_kwargs", None) or {}).get("unsloth_gguf_added_rows")
+    if not isinstance(history, list) or not history or not rows:
+        return
+    from ..tokenizer_utils import _initialize_added_rows, _round_up_vocab
+    size = model.get_input_embeddings().num_embeddings
+    previous = None
+    # Validate the complete recipe against this GGUF and tokenizer before resizing.
+    for entry in history:
+        if not isinstance(entry, list) or len(entry) != 6:
+            return
+        base, start, end, multiple, pieces, alpha = entry
+        if not all(type(i) is int for i in (base, start, end)) or base != size:
+            return
+        if not 0 < start <= size or not start < end <= len(tokenizer) or previous not in (None, start):
+            return
+        if multiple is not None and (type(multiple) is not int or not 1 < multiple <= size):
+            return
+        if type(alpha) not in (int, float) or not 0 <= alpha <= 1:
+            return
+        if pieces is not None and (
+            not isinstance(pieces, list) or len(pieces) != end - start or
+            any(not isinstance(p, list) or any(type(i) is not int or not 0 <= i < start for i in p) for p in pieces)
+        ):
+            return
+        previous = end
+        if end > size:
+            size = _round_up_vocab(end, multiple)
+    if previous != len(tokenizer) or rows > size:
+        return
+    for _, start, end, multiple, pieces, alpha in history:
+        _initialize_added_rows(model, start, end, multiple, pieces, alpha)
 
 
 def _saved_trimmed_vocab(model, paths, saved, rows, tokenizer_rows):
