@@ -31,7 +31,7 @@ CONFIGS = {
 }
 
 
-def _model(layout):
+def _model(layout, train_alpha = False):
     torch.manual_seed(0)
     config = MistralLarge4TextConfig(
         vocab_size = 256, hidden_size = 64, intermediate_size = 128, moe_intermediate_size = 32, num_hidden_layers = 6,
@@ -47,7 +47,7 @@ def _model(layout):
     # Frozen: a trainable YaRN alpha (5.27+) makes reentrant checkpointing backprop the shared rotary cos/sin per layer.
     for name, param in model.named_parameters():
         if name.endswith("rotary_emb.alpha"):
-            param.requires_grad_(False)
+            param.requires_grad_(train_alpha)
     return model
 
 
@@ -114,3 +114,67 @@ def test_the_patch_is_idempotent(patched):
     forward = modeling.MistralLarge4TextAttention.forward
     zoo_ml4.patch_MistralLarge4TextAttention_kv_sharing()
     assert modeling.MistralLarge4TextAttention.forward is forward
+
+
+@pytest.fixture
+def _rope_descriptor():
+    layer = modeling.MistralLarge4TextDecoderLayer
+    current = layer.__dict__.get("_gradient_checkpointing_func")
+    if current is not None:
+        delattr(layer, "_gradient_checkpointing_func")
+    yield
+    if "_gradient_checkpointing_func" in layer.__dict__:
+        delattr(layer, "_gradient_checkpointing_func")
+    if current is not None:
+        layer._gradient_checkpointing_func = current
+
+
+@pytest.fixture
+def rope_patched(_rope_descriptor):
+    zoo_ml4.patch_MistralLarge4TextDecoderLayer_trainable_rope()
+
+
+@pytest.fixture
+def rope_pristine(_rope_descriptor):
+    pass
+
+
+def _trainable_alpha_model(layout):
+    model = _model(layout, train_alpha = True)
+    alpha = [p for n, p in model.named_parameters() if n.endswith("rotary_emb.alpha")]
+    if not alpha:
+        pytest.skip(reason = "this transformers keeps the rotary alpha out of the parameters")
+    return model
+
+
+# Full fine-tuning trains the rotary alpha (an nn.Parameter on transformers 5.27+), which every layer reads.
+@pytest.mark.parametrize("layout", list(CONFIGS))
+@pytest.mark.parametrize("checkpointer", ["reentrant", "unsloth", "non_reentrant"])
+@pytest.mark.parametrize("which", ["none", "readers"])
+def test_trainable_rotary_alpha_grads_equal_uncheckpointed(patched, rope_patched, layout, checkpointer, which):
+    model = _trainable_alpha_model(layout)
+    reference = _grads(model)
+    assert any(n.endswith("rotary_emb.alpha") for n in reference)
+    grads = _grads(model, checkpointer, _kept(model, which))
+    assert set(grads) == set(reference)
+    for name, ref in reference.items():
+        torch.testing.assert_close(grads[name], ref, rtol = 1e-12, atol = 1e-14, msg = name)
+
+
+def test_without_the_patch_a_trainable_rotary_alpha_breaks_reentrant_checkpointing(patched, rope_pristine):
+    model = _trainable_alpha_model("one_writer")
+    with pytest.raises(RuntimeError, match = "second time"):
+        _grads(model, "reentrant")
+
+
+def test_rope_patch_wraps_a_checkpoint_set_before_it_and_is_idempotent(rope_pristine):
+    model = _trainable_alpha_model("one_writer")
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs = {"use_reentrant": True})
+    zoo_ml4.patch_MistralLarge4TextDecoderLayer_trainable_rope()
+    descriptor = modeling.MistralLarge4TextDecoderLayer.__dict__["_gradient_checkpointing_func"]
+    zoo_ml4.patch_MistralLarge4TextDecoderLayer_trainable_rope()
+    assert modeling.MistralLarge4TextDecoderLayer.__dict__["_gradient_checkpointing_func"] is descriptor
+    assert all(layer._gradient_checkpointing_func._unsloth_mistral_large4_rope for layer in model.layers)
+    model.train()
+    ids = torch.randint(0, 256, (2, 24), generator = torch.Generator().manual_seed(1))
+    model(input_ids = ids).last_hidden_state.pow(2).mean().backward()
