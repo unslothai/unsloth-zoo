@@ -6132,13 +6132,20 @@ def grpo_accumulated_loss(
         def _pg_grad_forward(defer = False, entropy = False):
             _pg_chunks = max(1, total_rows * multiplier)
             _pg_raw = False
+            try:
+                from unsloth_zoo.temporary_patches.moe_gc_keep_base import keep_base_suspended as _pg_no_keep
+            except ImportError:
+                from contextlib import nullcontext as _pg_no_keep
             with autocaster:
-                _h = unwrapped_model(
-                    input_ids = _pg_layout.flat_ids,
-                    position_ids = _pg_layout.position_ids,
-                    prefix_seg_info = _pg_layout.prefix_seg_info,
-                    use_cache = False,
-                ).logits
+                # PG's layers run eager, where checkpointing would keep each MoE layer's 16-bit expert
+                # outputs until backward (the packed path's compiled block keeps none): replay them instead.
+                with _pg_no_keep():
+                    _h = unwrapped_model(
+                        input_ids = _pg_layout.flat_ids,
+                        position_ids = _pg_layout.position_ids,
+                        prefix_seg_info = _pg_layout.prefix_seg_info,
+                        use_cache = False,
+                    ).logits
                 # PG's kernels are compiled now, so no early warm-up forward later.
                 unwrapped_model._unsloth_prefix_grouper_warmed = True
                 _refresh_lm_head()

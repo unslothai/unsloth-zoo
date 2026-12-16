@@ -29,20 +29,28 @@ Memory: kept outputs live from a layer's first pass to its replay, so all of the
 backward. They are capped at UNSLOTH_MOE_GC_KEEP_BASE_MB per device (default auto: 4% of the device's total
 memory); past the cap the oldest kept outputs (earliest layers, replayed last) are dropped and recomputed
 as before. UNSLOTH_MOE_GC_KEEP_BASE=0 turns it off. Only the dequant / grouped_mm base path takes part
-(not the fused NF4 GEMM, MXFP4 or the selective dequant plan), and nothing engages while tracing."""
+(not the fused NF4 GEMM, MXFP4 or the selective dequant plan), and nothing engages while tracing.
+
+keep_base_suspended(): checkpoints whose first pass runs inside it keep no 16-bit base outputs, and their replay
+recomputes them as with the switch off. GRPO's PrefixGrouper forward uses it: its layers run eager (the packed
+path's compiled block never keeps), and for an unquantized base a replay GEMM is cheap next to holding every
+layer's [rows, N] outputs until backward. Quantized bases (dequant per pass) still keep."""
 
 __all__ = [
     "KEEP_BASE_STATS",
     "keep_base_enabled",
     "keep_base_budget_bytes",
     "keep_base_slot",
+    "keep_base_suspended",
     "kept_base_bytes",
     "kept_base_mm",
 ]
 
 import collections
+import contextlib
 import os
 import sys
+import threading
 import weakref
 
 import torch
@@ -54,6 +62,21 @@ _AUTO_FRACTION = 0.04
 _BUDGET_CACHE = {}
 # (frame weakref, key) in store order, per device: the eviction order.
 _ORDER = collections.OrderedDict()
+# keep_base_suspended() depth of the forward's thread; checkpoint frames whose first pass ran suspended (the replay,
+# on autograd's thread, reads the frame, not the depth).
+_SUSPENDED = threading.local()
+_DECLINED = weakref.WeakSet()
+
+
+@contextlib.contextmanager
+def keep_base_suspended():
+    """First passes run inside keep no unquantized base outputs; their replays recompute them (see module doc)."""
+    depth = getattr(_SUSPENDED, "depth", 0)
+    _SUSPENDED.depth = depth + 1
+    try:
+        yield
+    finally:
+        _SUSPENDED.depth = depth
 
 
 def keep_base_enabled() -> bool:
@@ -175,7 +198,22 @@ def keep_base_slot(module, found = None):
     if found is None:
         return None
     frame, call, replaying = found
+    if not replaying and getattr(_SUSPENDED, "depth", 0) and frame not in _DECLINED:
+        _DECLINED.add(frame)
     return KeepSlot(frame, call, replaying, module)
+
+
+def _unquantized(source) -> bool:
+    """A plain 16 / 32-bit expert stack: its base GEMM needs no dequant, so a replay recompute is one GEMM."""
+    from unsloth_zoo.temporary_patches import moe_utils as mu
+    param = source
+    while hasattr(param, "base_layer"):
+        param = param.base_layer
+    if mu.HAS_BNB and mu.Params4bit is not None and isinstance(param, mu.Params4bit):
+        return False
+    if mu.is_packed_expert_param(param):
+        return False
+    return isinstance(param, torch.Tensor) and param.dtype in (torch.bfloat16, torch.float16, torch.float32)
 
 
 class GroupedMMKeptBase(torch.autograd.Function):
@@ -212,6 +250,11 @@ def kept_base_mm(inputs, offsets, weight_provider, recompute, lora, source, slot
     from unsloth_zoo.temporary_patches import moe_utils as mu
     if not mu._base_is_recomputable(source):
         return None   # a trainable base needs its dW from the GEMM itself
+    if slot.frame in _DECLINED and _unquantized(source):
+        # Same answer in the first pass and the replay: both take the normal path, as with the switch off.
+        if not slot.replaying:
+            KEEP_BASE_STATS["suspended"] += 1
+        return None
     grad = torch.is_grad_enabled()
     grad_forward = _grad_forward(slot.frame)
     if (slot.replaying or grad_forward) != grad:

@@ -185,6 +185,82 @@ def test_budget_evicts_oldest_and_stays_exact(monkeypatch):
     assert KB.KEEP_BASE_STATS["stored"] == 0
 
 
+def _suspended_step(layers, x0, checkpointer = GC.Unsloth_Gradient_Checkpointer):
+    """_step with the first pass (forward) inside keep_base_suspended() and the backward outside, as GRPO's
+    PrefixGrouper forward runs it."""
+    for p in layers.parameters():
+        p.grad = None
+    x = x0.detach().clone().requires_grad_(True)
+    h = x
+    with KB.keep_base_suspended():
+        for layer in layers:
+            h = checkpointer.apply(layer, h)
+    loss = (h.float() ** 2).mean()
+    loss.backward()
+    return loss.detach(), x.grad.clone(), [p.grad.clone() for p in layers.parameters() if p.grad is not None]
+
+
+@needs_gpu
+@pytest.mark.parametrize("fold", ["0", "1"])
+def test_suspended_keeps_no_16bit_base_and_matches_off(monkeypatch, fold):
+    """keep_base_suspended(): a 16-bit base keeps nothing and the replay recomputes it on the keep-off path, so
+    every gradient is bitwise equal to UNSLOTH_MOE_GC_KEEP_BASE=0; a later unsuspended step keeps again."""
+    monkeypatch.setenv("UNSLOTH_MOE_LORA_FOLD", fold)
+    layers = nn.ModuleList([Layer(seed = 0), Layer(seed = 1)]).train()
+    x0 = _x()
+    calls = []
+    real = MU._base_grouped_mm
+    monkeypatch.setattr(MU, "_base_grouped_mm", lambda *a, **k: calls.append(torch.is_grad_enabled()) or real(*a, **k))
+    monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", "0")
+    off = _step(layers, x0)
+    calls_off = list(calls)
+    calls.clear()
+    monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", "1")
+    sus = _suspended_step(layers, x0)
+    for a, b in zip([sus[0], sus[1], *sus[2]], [off[0], off[1], *off[2]]):
+        assert torch.equal(a, b)
+    assert len(sus[2]) == len(off[2])
+    assert calls == calls_off, (calls, calls_off)
+    assert KB.KEEP_BASE_STATS["stored"] == 0 and KB.KEEP_BASE_STATS["reused"] == 0
+    assert KB.KEEP_BASE_STATS["missing"] == 0 and KB.KEEP_BASE_STATS["mismatch"] == 0
+    assert KB.KEEP_BASE_STATS["suspended"] == 4   # 2 layers x 2 projections, first pass only
+    assert KB.kept_base_bytes() == 0
+    _step(layers, x0)
+    assert KB.KEEP_BASE_STATS["stored"] == 4 and KB.KEEP_BASE_STATS["reused"] == 4
+
+
+@needs_gpu
+def test_suspended_still_keeps_a_quantized_base(monkeypatch):
+    """A 4-bit base pays a dequant per pass, so a suspended first pass still keeps it (one dequant fewer)."""
+    pytest.importorskip("bitsandbytes")
+    monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "0")
+    layers = nn.ModuleList([Layer(nf4 = True)]).train()
+    n = []
+    real = MU._dequantize_bnb4bit_full
+    monkeypatch.setattr(MU, "_dequantize_bnb4bit_full", lambda p: n.append(1) or real(p))
+    _suspended_step(layers, _x())
+    assert len(n) == 4 and KB.KEEP_BASE_STATS["suspended"] == 0
+    assert KB.KEEP_BASE_STATS["stored"] == 2 and KB.KEEP_BASE_STATS["reused"] == 2
+
+
+def test_suspended_marks_only_first_pass_frames(monkeypatch):
+    """CPU: the suspension is read on the first pass and remembered on the frame, so the replay (autograd's thread,
+    outside the context) declines too, and frames made outside the context are not declined."""
+    frame_in, frame_out = GC.CheckpointRoutingFrame(), GC.CheckpointRoutingFrame()
+    module = nn.Linear(2, 2).train()
+    with KB.keep_base_suspended():
+        with KB.keep_base_suspended():
+            assert KB.keep_base_slot(module, (frame_in, 0, False)) is not None
+        assert KB._SUSPENDED.depth == 1
+        # a replay inside the context does not decline a frame by itself
+        KB.keep_base_slot(module, (frame_out, 0, True))
+    assert KB._SUSPENDED.depth == 0
+    KB.keep_base_slot(module, (frame_out, 0, False))
+    assert frame_in in KB._DECLINED and frame_out not in KB._DECLINED
+    assert KB._unquantized(torch.zeros(1, dtype = torch.bfloat16))
+    assert not KB._unquantized(torch.zeros(1, dtype = torch.int8))
+
+
 @needs_gpu
 def test_no_routing_frame_no_keep(monkeypatch):
     """Without the routing frame (UNSLOTH_MOE_GC_SAME_ROUTING=0) the replay may route differently: nothing kept."""
