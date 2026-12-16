@@ -563,6 +563,12 @@ def vlm_batch_adds_special_tokens(model, processor) -> bool:
     """Whether a batched prompt is tokenized with special tokens; Gemma with a chat template writes
     <bos> itself, so this is False; when True, a caller whose prompt opens with BOS strips it."""
     model_type = getattr(getattr(model, "config", None), "model_type", None)
+    try:
+        from mlx_vlm.utils import should_add_special_tokens
+    except ImportError:
+        should_add_special_tokens = None
+    if callable(should_add_special_tokens):
+        return should_add_special_tokens(model_type, processor)
     if model_type in ("gemma3", "gemma3n", "gemma4", "gemma4_unified"):
         tokenizer = getattr(processor, "tokenizer", None)
         return (getattr(processor, "chat_template", None) or getattr(tokenizer, "chat_template", None)) is None
@@ -1659,6 +1665,55 @@ def _install_arrays_cache_advance_fix():
             if replaceable:
                 _install_deferred_metadata(vlm_cache)
             _VLM_ARRAYS_CACHE_ADVANCE_RESOLVED = True
+
+
+# mlx_vlm.generate.common.maybe_quantize_kv_cache (0.8.5) has its uniform path descend into CacheList entries; deepseek_v32, hy_v4, inkling and zaya1_vl read those as plain arrays.
+_NESTED_UNIFORM_KV_QUANT_BODY = "a5977b8a5612ec6c"
+_NESTED_KV_QUANT_LOCK = threading.Lock()
+
+
+def _install_nested_kv_quant_guard():
+    if "mlx_vlm" not in sys.modules:
+        return
+    with _NESTED_KV_QUANT_LOCK:
+        try:
+            common = importlib.import_module("mlx_vlm.generate.common")
+            from .inference import _ast_fingerprint
+        except Exception:
+            return
+        stock = common.maybe_quantize_kv_cache
+        try:
+            if getattr(stock, "_unsloth_nested_guard", False) or _ast_fingerprint(stock) != _NESTED_UNIFORM_KV_QUANT_BODY:
+                return
+        except (OSError, TypeError):
+            return
+        signature = inspect.signature(stock)
+        nested = (common.cache.CacheList, list, tuple)
+
+        @functools.wraps(stock)
+        def maybe_quantize_kv_cache(prompt_cache, *args, **kwargs):
+            options = signature.bind(prompt_cache, *args, **kwargs)
+            options.apply_defaults()
+            o = options.arguments
+            policy = None if o["kv_bits"] is None else common.kv_quant_from_legacy(
+                o["kv_bits"], o["kv_quant_scheme"], o["kv_group_size"], o["kv_key_bits"],
+                o["kv_value_bits"], o["kv_key_scheme"], o["kv_value_scheme"])
+            uniform = policy is not None and policy.is_homogeneous and not common.turboquant_enabled(
+                o["kv_bits"], o["kv_quant_scheme"])
+            if not uniform:
+                return stock(prompt_cache, *args, **kwargs)
+            shield = object()
+            view = [shield if isinstance(entry, nested) else entry for entry in prompt_cache]
+            stock(view, *args, **kwargs)
+            for index, entry in enumerate(view):
+                if entry is not shield:
+                    prompt_cache[index] = entry
+
+        maybe_quantize_kv_cache._unsloth_nested_guard = True
+        for name in ("mlx_vlm.generate.common", "mlx_vlm.generate", "mlx_vlm.generate.ar"):
+            module = sys.modules.get(name)
+            if module is not None and getattr(module, "maybe_quantize_kv_cache", None) is stock:
+                module.maybe_quantize_kv_cache = maybe_quantize_kv_cache
 
 
 @dataclass(frozen=True)
@@ -5005,6 +5060,7 @@ class BatchStream:
         if not isinstance(defaults, GenerationDefaults):
             raise TypeError("defaults must be GenerationDefaults.")
         _install_arrays_cache_advance_fix()
+        _install_nested_kv_quant_guard()
         is_vlm, adapter = _stream_setup(model, tokenizer, defaults)
         if speculative is not None and not is_vlm:
             raise ValueError("Speculative batches decode models loaded through mlx-vlm.")
@@ -5293,6 +5349,7 @@ def _stream_batch(
             else "Text batched generation requires a tokenizer."
         )
     _install_arrays_cache_advance_fix()
+    _install_nested_kv_quant_guard()
     audio = ("audio",) if any(request.audio is not None for request in validated) else ()
     with generation_mode(model, call = ("batch", "vision", *audio) if is_vlm else ("batch",)):
         with _generation_cache_hygiene():

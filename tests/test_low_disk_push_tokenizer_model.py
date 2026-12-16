@@ -81,6 +81,7 @@ def _cpu_and_mocked_hub_writes(monkeypatch, tmp_path):
         HfApi, "repo_info",
         lambda self, repo_id = None, *a, **k: _Info() if repo_id == TARGET else _real_repo_info(self, repo_id, *a, **k),
     )
+    monkeypatch.setattr(HfApi, "list_repo_files", lambda self, *a, **k: [])
     monkeypatch.setattr(ModelCard, "push_to_hub", lambda self, *a, **k: None)
     monkeypatch.chdir(tmp_path)
     return events

@@ -857,7 +857,11 @@ _PREFILL_SOURCE = """
       }
     }"""
 
-PREFILL_PROBE_KEY = "qsa_prefill:" + hashlib.sha256((_PREFILL_HEADER + _PREFILL_SOURCE).encode()).hexdigest()[:12]
+# A stored probe result stands for its key, so the query-head counts probed (each compiles its own GQA) are part of it.
+_PROBED_HEADS = (24, 16)
+_PROBED_GROUPS = repr(_PROBED_HEADS)
+PREFILL_PROBE_KEY = "qsa_prefill:" + hashlib.sha256(
+    (_PREFILL_HEADER + _PREFILL_SOURCE + _PROBED_GROUPS).encode()).hexdigest()[:12]
 PREFILL_MIN_ROWS = 64  # fewer rows run faster on the native kernel at long contexts
 
 
@@ -870,9 +874,9 @@ def _prefill_kernel():
 
 
 def fast_prefill_supported(queries, keys, block_indices, block_size):
-    """Whether `fast_prefill_attention` covers this indexed prefill call: the measured Qwen3.8 layout."""
+    """Whether `fast_prefill_attention` covers this indexed prefill call: the measured Qwen3.8 and Qwen4-Exp layouts."""
     B, H, L, D = queries.shape
-    return (B == 1 and H == 24 and keys.shape[1] == 2 and D == 256 and block_size == 4
+    return (B == 1 and H in (16, 24) and keys.shape[1] == 2 and D == 256 and block_size == 4
             and block_indices.shape[-1] == 512 and L >= PREFILL_MIN_ROWS and queries.dtype == mx.bfloat16)
 
 
@@ -1033,7 +1037,7 @@ _SIMD_PREFILL_SOURCE = """
 
 _SIMD_PREFILL_HEADER = '\n#define UNROLL _Pragma("clang loop unroll(full)")\n' + _ROW_REDUCE
 SIMD_PREFILL_PROBE_KEY = "qsa_simd_prefill:" + hashlib.sha256(
-    (_SIMD_PREFILL_HEADER + _SIMD_PREFILL_SOURCE).encode()).hexdigest()[:12]
+    (_SIMD_PREFILL_HEADER + _SIMD_PREFILL_SOURCE + _PROBED_GROUPS).encode()).hexdigest()[:12]
 
 
 @functools.cache
@@ -1357,8 +1361,9 @@ def _assert_rounding_close(got, want, case):
 
 def _probe_prefill(attend):
     for q, k, v, picks, ends in _probe_cases():
-        _assert_rounding_close(attend(q, k, v, picks, ends, 256 ** -0.5),
-                               _fp32_prefill(q, k, v, picks, ends, 256 ** -0.5), q.shape[2:3] + k.shape[2:3])
+        for heads in (q[:, :h] for h in _PROBED_HEADS):
+            _assert_rounding_close(attend(heads, k, v, picks, ends, 256 ** -0.5),
+                                   _fp32_prefill(heads, k, v, picks, ends, 256 ** -0.5), heads.shape[1:3] + k.shape[2:3])
 
 
 # Causal attention whose every query row is computed the same way in whatever block it comes, so one-token decode

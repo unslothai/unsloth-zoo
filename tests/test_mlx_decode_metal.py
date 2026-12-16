@@ -1231,6 +1231,25 @@ def test_qsa_prefill_route_takes_the_simdgroup_kernel_without_tensor_units(monke
     assert calls == [20, 30, 41]
 
 
+def test_qsa_prefill_route_takes_the_simdgroup_kernel_for_a_layout_the_tensor_units_skip(monkeypatch):
+    from mlx_vlm.models.qwen4_exp import qsa_kernel
+    attention, fast, simd = _qsa_layer(), [], []
+    _qsa_prefill_scope(monkeypatch, fast)
+    monkeypatch.setattr(mlx_attention, "fast_prefill_supported", lambda queries, *args: queries.shape[2] >= 35)
+    monkeypatch.setattr(mlx_attention, "simd_prefill_supported", lambda queries, *args: queries.shape[2] >= 25)
+    monkeypatch.setattr(mlx_attention, "simd_prefill_attention", lambda q, k, v, blocks, ends, scale: simd.append(
+        q.shape[2]) or qsa_kernel.qsa_sparse_attention(q, k, v, blocks, ends, scale = scale, block_size = 4))
+    expected = _qsa_run(attention)
+    with decode.inference_scopes(attention):
+        for actual, out in zip(_qsa_run(attention), expected):
+            _equal(actual, out)
+    assert fast == [41] and simd == [30]  # the 20-row call is covered by neither and stays native
+    monkeypatch.setattr(nax, "kernel_probe_passed", lambda key, *args: key != mlx_attention.SIMD_PREFILL_PROBE_KEY)
+    with decode.inference_scopes(attention):
+        _qsa_run(attention)
+    assert fast == [41, 41] and simd == [30]  # a failed simdgroup probe leaves its layouts native
+
+
 def test_qsa_prefill_route_keeps_working_after_training(monkeypatch):
     from unsloth_zoo.mlx import utils
     attention, calls = _qsa_layer(), []
@@ -1272,13 +1291,19 @@ def test_qsa_prefill_route_steps_aside(reason, monkeypatch):
 
 
 @pytest.mark.skipif(qwen4 is None, reason = "mlx-vlm without qwen4_exp")
-@pytest.mark.parametrize("dtype, stride, rows", [(mx.bfloat16, 1, 1), (mx.bfloat16, 2, 3), (mx.float16, -2, 4), (mx.bfloat16, -1, 8)])
-def test_qsa_decode_reads_strided_cache_rows_and_features_bitwise(dtype, stride, rows, monkeypatch):
+@pytest.mark.parametrize("dtype, stride, rows, block_size",
+                         [(mx.bfloat16, 1, 1, 4), (mx.bfloat16, 2, 3, 4), (mx.float16, -2, 4, 4), (mx.bfloat16, -1, 8, 4),
+                          (mx.bfloat16, 2, 2, 64)])   # a tail longer than the kernel's 32 SIMD groups
+def test_qsa_decode_reads_strided_cache_rows_and_features_bitwise(dtype, stride, rows, block_size, monkeypatch):
     from mlx_vlm.models.qwen4_exp import qsa_kernel
     queries = mx.random.normal((2, 4, rows, 64)).astype(dtype)
-    keys, values = [mx.random.normal((2, 2, 103, 64 * abs(stride))).astype(dtype)[:, :, ::stride, ::stride] for _ in range(2)]
+    n = 103 * (abs(stride) if block_size == 64 else 1)
+    keys, values = [mx.random.normal((2, 2, n, 64 * abs(stride))).astype(dtype)[:, :, ::stride, ::stride] for _ in range(2)]
     blocks, ends = mx.array([[[0, 2, 5]], [[1, 3, 7]]], mx.int32) + mx.arange(rows)[None, :, None], mx.array([[39], [45]], mx.int32) + mx.arange(rows)[None]
-    args, kwargs = (queries, keys, values, blocks, ends), dict(scale = 0.125, block_size = 4, allow_sparse_decode = True)
+    if block_size == 64:
+        blocks, ends = mx.zeros((2, rows, 1), mx.int32), mx.array([[97], [100]], mx.int32) + mx.arange(rows)[None]
+        assert keys.shape[2] - 1 >= int(ends.max()) and int(ends.min()) - 64 > 32
+    args, kwargs = (queries, keys, values, blocks, ends), dict(scale = 0.125, block_size = block_size, allow_sparse_decode = True)
     native, calls, kernel = qsa_kernel.qsa_sparse_attention, [], decode._qsa_decode_kernel(qsa_kernel._QSA_SPARSE_ATTENTION_SOURCE)
     monkeypatch.setattr(decode, "_qsa_decode_kernel", lambda source: lambda **kw: calls.append(kw) or kernel(**kw))
     monkeypatch.setattr(decode, "_QWEN4_PREFILL_VERDICTS", {})

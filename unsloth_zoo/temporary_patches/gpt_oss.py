@@ -1141,6 +1141,10 @@ def patch_gpt_oss():
                 intermediate_cache3 = intermediate_cache3.reshape(*leading_shape, intermediate_cache3.shape[-1])
             return intermediate_cache3.to(input_dtype)
 
+        def forward_routed(self, hidden_states, routing_data, gather_idx, scatter_idx):
+            # transformers >= 5.23 Mxfp4GptOssMLP.forward calls this with triton_kernels routing objects.
+            return self.forward(hidden_states, routing_data, gather_idx, scatter_idx)
+
 
     patch_function(transformers.integrations.mxfp4, "Mxfp4GptOssExperts", Mxfp4GptOssExperts)
 
@@ -1163,6 +1167,25 @@ def patch_gpt_oss():
             return routed_out, router_logits
 
         patch_function(transformers.integrations.mxfp4, "mlp_forward", mlp_forward)
+
+        # transformers >= 5.22 folded mlp_forward into Mxfp4GptOssMLP.forward, which routes with its hub
+        # triton_kernels copy; those routing objects need not match the backend Unsloth's experts run on.
+        mxfp4_mlp_cls = getattr(transformers.integrations.mxfp4, "Mxfp4GptOssMLP", None)
+        if mxfp4_mlp_cls is not None and not hasattr(transformers.integrations.mxfp4, "mlp_forward"):
+            stock_mlp_forward = getattr(mxfp4_mlp_cls.forward, "_unsloth_stock_forward", mxfp4_mlp_cls.forward)
+
+            def mxfp4_mlp_forward(self, hidden_states):
+                if (
+                    hidden_states.device.type in ("cpu", "xpu")
+                    or getattr(self.experts, "_is_hooked", False)
+                    or not isinstance(_unwrap_peft_experts(self.experts), Mxfp4GptOssExperts)
+                ):
+                    return mxfp4_mlp_forward._unsloth_stock_forward(self, hidden_states)
+                return mxfp4_mlp_forward._unsloth_routed_forward(self, hidden_states)
+
+            mxfp4_mlp_forward._unsloth_stock_forward = stock_mlp_forward
+            mxfp4_mlp_forward._unsloth_routed_forward = mlp_forward
+            patch_function(mxfp4_mlp_cls, "forward", mxfp4_mlp_forward)
 
     if HAS_TRITON_KERNELS:
         try:

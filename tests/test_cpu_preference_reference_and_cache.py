@@ -83,13 +83,28 @@ def _config(kind, tmp_path, **extra):
     return config_cls(**{k: v for k, v in values.items() if k in fields})
 
 
-@pytest.mark.parametrize("kind", ["DPO", "KTO"])
+def _reloads_reference(trainer_cls, name = "create_model_from_path"):
+    return any(
+        name in inspect.unwrap(vars(c)["__init__"]).__code__.co_names
+        for c in trainer_cls.__mro__ if c.__module__.startswith("trl.") and "__init__" in vars(c)
+    )
+
+
+@pytest.mark.parametrize("kind", ["DPO", "KTO", "KTO-experimental"])
 def test_implicit_reference_is_the_trained_policy(tmp_path, kind):
     import trl
     from datasets import Dataset
 
-    trainer_cls = getattr(trl, f"{kind}Trainer")
-    if "create_model_from_path" not in inspect.unwrap(trainer_cls.__init__).__code__.co_names:
+    if kind == "KTO-experimental":
+        kind = "KTO"
+        try:
+            import importlib
+            trainer_cls = importlib.import_module("trl.experimental.kto").KTOTrainer
+        except (ImportError, AttributeError):
+            pytest.skip("this TRL has no trl.experimental.kto")
+    else:
+        trainer_cls = getattr(trl, f"{kind}Trainer")
+    if not _reloads_reference(trainer_cls):
         pytest.skip(f"this TRL's {kind}Trainer copies the policy for its reference")
     path = _fixture(tmp_path / "tiny")
     model, tokenizer = _load(path)
@@ -105,8 +120,12 @@ def test_implicit_reference_is_the_trained_policy(tmp_path, kind):
                           train_dataset = dataset, processing_class = tokenizer)
     reference = trainer.ref_model.state_dict()
     assert reference.keys() == policy.keys()
+    stale = [k for k, v in policy.items() if not torch.equal(reference[k], v)]
+    assert not stale, (
+        f"{len(stale)} of {len(policy)} reference tensors are not the in-memory policy ({trainer_cls.__module__}); "
+        f"first {stale[0]}: max gap to the policy {float((reference[stale[0]] - policy[stale[0]]).abs().max()):.4g}"
+    )
     for key, value in policy.items():
-        assert torch.equal(reference[key], value), key
         assert reference[key].data_ptr() != model.state_dict()[key].data_ptr(), key
 
     # An explicit reference is the caller's: the original checkpoint stays as it was.
@@ -246,7 +265,7 @@ def test_reference_adapter_keeps_sft_embedding_rows(tmp_path, kind, adapter):
     from unsloth_zoo.cpu import loader
 
     trainer_cls = getattr(trl, f"{kind}Trainer")
-    if "add_adapter" not in inspect.unwrap(trainer_cls.__init__).__code__.co_names:
+    if not _reloads_reference(trainer_cls, "add_adapter"):
         pytest.skip(f"this TRL's {kind}Trainer uses the base model (adapters off) as its reference")
     path = _fixture(tmp_path / "tiny")
     model, tokenizer = _load(path, full_finetuning = False)
@@ -291,7 +310,7 @@ def test_implicit_reference_after_vocab_resize(tmp_path, kind):
     from datasets import Dataset
 
     trainer_cls = getattr(trl, f"{kind}Trainer")
-    if "create_model_from_path" not in inspect.unwrap(trainer_cls.__init__).__code__.co_names:
+    if not _reloads_reference(trainer_cls):
         pytest.skip(f"this TRL's {kind}Trainer copies the policy for its reference")
     path = _fixture(tmp_path / "tiny")
     model, tokenizer = _load(path, resize_model_vocab = V + 2)

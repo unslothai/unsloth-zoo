@@ -64,6 +64,12 @@ def _gguf_dequantize_config():
     return GgufConfig(dequantize = True)
 
 
+def _torchao_int_data(weight):
+    """Stored codes of a TorchAO weight: Int8Tensor.qdata (torchao >= 0.15), else AffineQuantizedTensor's int_data."""
+    data = getattr(weight, "qdata", None)
+    return data if data is not None else getattr(getattr(weight, "tensor_impl", None), "int_data", None)
+
+
 def _cpu_load_mode(model):
     """"4bit" (bitsandbytes), an attached quantizer's method while its weights stay packed (fp8, gguf), else "16bit"."""
     if getattr(model, "is_loaded_in_4bit", False):
@@ -71,6 +77,11 @@ def _cpu_load_mode(model):
     method = getattr(getattr(getattr(model, "hf_quantizer", None), "quantization_config", None), "quant_method", None)
     if method is None:
         return "16bit"
+    # TorchAO wrappers report the compute dtype: a recipe that skipped every layer stays "16bit".
+    if getattr(method, "value", method) == "torchao" and any(
+        getattr(_torchao_int_data(p), "dtype", None) == torch.int8 for p in model.parameters()
+    ):
+        return "torchao"
     # A dequantizing quantizer can stay attached (transformers 4.57) over dense weights.
     packed = any(t.dtype != torch.bool and t.element_size() == 1
                  for t in itertools.chain(model.parameters(), model.buffers()))
@@ -525,6 +536,44 @@ def _checkpoint_quant_method(model_name, config = None, **kwargs):
     except Exception:
         return None
     return _quant_method_of(config_dict) if isinstance(config_dict, dict) else None
+
+
+def _prequantized_head_skips(model_name, kwargs, token, revision, trust_remote_code, probe_kwargs):
+    """transformers keeps a pre-quantized checkpoint's own bitsandbytes config, so a stored skip list without the new
+    score / classifier head builds it as a packed uint8 Linear4bit ("normal_kernel_cpu" not implemented for 'Byte').
+    Adds both names on a config copy in kwargs["config"]; the caller's config object is never mutated. Returns True
+    when that config was built here (no config object from the caller)."""
+    import copy
+    from transformers import AutoConfig
+    config = kwargs.get("config")
+    loaded = config is None or isinstance(config, (str, os.PathLike))
+    if loaded:
+        code_revision = {"code_revision": kwargs["code_revision"]} if kwargs.get("code_revision") else {}
+        config = AutoConfig.from_pretrained(config or model_name, token = token, revision = revision,
+                                            trust_remote_code = trust_remote_code, **probe_kwargs, **code_revision)
+    quant = getattr(config, "quantization_config", None)
+    skips = quant.get("llm_int8_skip_modules") if isinstance(quant, dict) else getattr(
+        quant, "llm_int8_skip_modules", None)
+    if skips is None or {"score", "classifier"}.issubset(skips):
+        return False
+    config = copy.deepcopy(config)
+    quant = config.quantization_config
+    merged = list(dict.fromkeys([*skips, "score", "classifier"]))
+    if isinstance(quant, dict):
+        quant["llm_int8_skip_modules"] = merged
+    else:
+        quant.llm_int8_skip_modules = merged
+    if loaded:
+        # Config fields in kwargs (use_cache, attention_dropout) move onto it: beside config= transformers hands them
+        # to the model constructor. Label fields stay for _causal_lm_from_pretrained (num_labels rebuilds id2label),
+        # rope_scaling for the RoPE resolver (from_pretrained moves it here if the resolver leaves it).
+        keep = {"dtype", "torch_dtype", "quantization_config", "attn_implementation", "_attn_implementation",
+                "rope_scaling", "num_labels", "id2label", "label2id", "problem_type"}
+        fields = config.to_dict()
+        for key in [k for k in kwargs if k in fields and k not in keep]:
+            setattr(config, key, kwargs.pop(key))
+    kwargs["config"] = config
+    return loaded
 
 
 def _checkpoint_model_types(model_name, config = None, **kwargs):
@@ -1229,6 +1278,20 @@ def _cast_lora_adapters(model, dtype):
     return count
 
 
+def _apply_cpu_lora_dtype(peft_model, lora_dtype):
+    """Use the same precision policy for fresh adapters and adapters PEFT upcast on load."""
+    if lora_dtype is None:
+        return
+    model_dtype = _model_dtype(peft_model.get_base_model())
+    if model_dtype != lora_dtype:
+        _print(f"lora_dtype = {lora_dtype} needs a model loaded in that dtype (it is "
+               f"{model_dtype}), keeping float32 adapters.")
+        return
+    _cast_lora_adapters(peft_model, lora_dtype)
+    # The trainer upcasts them again if its optimizer cannot round stochastically.
+    peft_model._unsloth_cpu_lora_dtype = lora_dtype
+
+
 class FastCPUModel:
     """FastLanguageModel for hosts with no accelerator: stock transformers + PEFT on CPU."""
 
@@ -1265,6 +1328,14 @@ class FastCPUModel:
         # As on GPU, a caller's bitsandbytes config overrides load_in_4bit / load_in_8bit: its 4-bit one (FP4, own
         # double quant / skip list) is the load, never the default NF4; 8-bit loads 16-bit on CPU.
         caller_quantization = kwargs.get("quantization_config")
+        # An explicit TorchAO int8 recipe wins over the default NF4 request and the frozen-bf16 conversion.
+        ao_int8 = (
+            type(caller_quantization).__name__ == "TorchAoConfig"
+            and type(getattr(caller_quantization, "quant_type", None)).__name__ == "Int8WeightOnlyConfig"
+            and not kwargs.get("gguf_file") and not full_finetuning
+        )
+        if ao_int8:
+            load_in_4bit = load_in_8bit = False
         caller_bnb_4bit = _bnb_4bit_config(caller_quantization)
         if caller_bnb_4bit is not None:
             load_in_4bit, load_in_8bit = True, False
@@ -1419,8 +1490,9 @@ class FastCPUModel:
                        "and can be 100x slower. Reload with full_finetuning = False for LoRA (get_peft_model), "
                        "or use a smaller model.")
 
-        quantization_config = None
+        quantization_config = caller_quantization if ao_int8 else None
         extra_skip = []
+        head_config_built = False
         if use_4bit and callable(architecture_skip_modules) and not _PREQUANTIZED_SUFFIX.search(model_name):
             model_types = _checkpoint_model_types(
                 model_name, config = kwargs.get("config"), token = token, revision = revision, **probe_kwargs,
@@ -1429,6 +1501,9 @@ class FastCPUModel:
         if kwargs.get("num_labels") is not None:
             # num_labels loads a sequence classifier (as on GPU); its new score head stays dense and trainable.
             extra_skip += ["score", "classifier"]
+            if use_4bit and quant_method == "bitsandbytes":
+                head_config_built = _prequantized_head_skips(model_name, kwargs, token, revision, trust_remote_code,
+                                                             probe_kwargs)
         if use_4bit and caller_bnb_4bit is not None and not _PREQUANTIZED_SUFFIX.search(model_name):
             quantization_config = _with_extra_skip_modules(caller_bnb_4bit, extra_skip)
         elif use_4bit and not _PREQUANTIZED_SUFFIX.search(model_name):
@@ -1459,7 +1534,7 @@ class FastCPUModel:
         frozen_env = os.environ.get("UNSLOTH_CPU_FROZEN_BF16", "").strip().lower()
         frozen_wanted = _frozen_bf16_wanted(frozen_env)
         frozen_bf16 = (
-            frozen_wanted and dtype == torch.float32 and not auto_dtype
+            frozen_wanted and dtype == torch.float32 and not auto_dtype and not ao_int8
             and not use_4bit and not full_finetuning
             and _checkpoint_dtype(model_name, token = token, revision = revision,
                                   trust_remote_code = trust_remote_code, **probe_kwargs) == torch.bfloat16
@@ -1478,6 +1553,11 @@ class FastCPUModel:
         if callable(rope_scaling_resolver):
             _apply_rope_overrides(rope_scaling_resolver, model_name, max_seq_length, kwargs, token, revision,
                                   trust_remote_code, probe_kwargs)
+        if head_config_built and "rope_scaling" in kwargs:
+            # Without the head config transformers would have put it on the config; beside config= it reaches the model.
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", FutureWarning)
+                setattr(kwargs["config"], "rope_scaling", kwargs.pop("rope_scaling"))
         load_kwargs = dict(
             **{_DTYPE_KWARG: "auto" if auto_dtype else (torch.bfloat16 if frozen_bf16 or frozen_fp32 else dtype)},
             device_map = "cpu",
@@ -1552,6 +1632,8 @@ class FastCPUModel:
             tokenizer.pad_token = tokenizer.eos_token
         # for_inference / for_training flip its padding side, as the GPU path does.
         model._saved_temp_tokenizer = tokenizer
+        if kwargs.get("gguf_file"):
+            model._unsloth_gguf_added_rows = []
         if getattr(model.config, "pad_token_id", None) is None:
             model.config.pad_token_id = tokenizer.pad_token_id
 
@@ -1614,6 +1696,9 @@ class FastCPUModel:
                                            table_suffixes = tables, saved_tables = saved, **adapter_kwargs)
                 if rows is None:
                     rows = len(tokenizer)
+                elif kwargs.get("gguf_file") and tokenizer_name == adapter_name and not saved and resize_model_vocab is None:
+                    _restore_gguf_added_rows(model, tokenizer, rows)
+                    embeddings = model.get_input_embeddings()
                 if rows > embeddings.num_embeddings or (
                     resize_model_vocab is None and _saved_trimmed_vocab(model, paths, saved, rows, len(tokenizer))
                 ):
@@ -1679,6 +1764,7 @@ class FastCPUModel:
                 layers_to_transform = list(range(total_layers - n, total_layers))
         if isinstance(model, PeftModel):
             # Reloaded LoRA checkpoint: a second get_peft_model would reset the saved adapter weights.
+            _apply_cpu_lora_dtype(model, lora_dtype)
             _print("this model already has LoRA adapters, keeping them.")
             return model
         # The caller's projection names, before any remap: they decide whether stacked experts are trained too.
@@ -1814,6 +1900,8 @@ class FastCPUModel:
             target_modules = _cpu_layer_targets(model, target_modules, layers_to_transform, layers_pattern,
                                                 allow_empty = bool(kwargs.get("target_parameters")))
             layers_to_transform = layers_pattern = None
+        # FastModel.get_peft_model(task_type = ...) is the caller's, as on GPU; omitted or None picks it from the model.
+        task = kwargs.pop("task_type", None) or ("SEQ_CLS" if _is_sequence_classifier(model) else "CAUSAL_LM")
         config = LoraConfig(
             r = r,
             lora_alpha = lora_alpha,
@@ -1827,7 +1915,7 @@ class FastCPUModel:
             init_lora_weights = init_lora_weights,
             **({"loftq_config": loftq_config} if loftq_config is not None else {}),
             # SEQ_CLS makes PEFT train and save the classifier head (RewardTrainer's score), as on GPU.
-            task_type = "SEQ_CLS" if _is_sequence_classifier(model) else "CAUSAL_LM",
+            task_type = task,
             **kwargs,
         )
         FastCPUModel._prepare(model, use_gradient_checkpointing)
@@ -1835,19 +1923,16 @@ class FastCPUModel:
             model.enable_input_require_grads()
         _install_wrapped_linear_lora(model)
         peft_model = get_peft_model(model, config)
+        additions = getattr(model, "_unsloth_gguf_added_rows", None)
+        if additions and kwargs.get("trainable_token_indices"):
+            tokenizer = getattr(model, "_saved_temp_tokenizer", None)
+            if isinstance(getattr(tokenizer, "init_kwargs", None), dict):
+                tokenizer.init_kwargs["unsloth_gguf_added_rows"] = additions
         _portable_wrapped_linear_targets(peft_model)
         if mlp:
             _warn_frozen_expert_stacks(peft_model, requested_targets)
         _frozen_bf16_for(peft_model, training = True)  # after PEFT froze the base weights
-        if lora_dtype is not None:
-            model_dtype = _model_dtype(model)
-            if model_dtype != lora_dtype:
-                _print(f"lora_dtype = {lora_dtype} needs a model loaded in that dtype (it is "
-                       f"{model_dtype}), keeping float32 adapters.")
-            else:
-                _cast_lora_adapters(peft_model, lora_dtype)
-                # The trainer upcasts them again if its optimizer cannot round stochastically.
-                peft_model._unsloth_cpu_lora_dtype = lora_dtype
+        _apply_cpu_lora_dtype(peft_model, lora_dtype)
         if max_seq_length is not None:
             peft_model.max_seq_length = max_seq_length
         FastCPUModel._attach(peft_model)
@@ -2342,6 +2427,8 @@ def _apply_rope_overrides(resolver, model_name, max_seq_length, kwargs, token, r
     """Overrides go into kwargs, or onto a config copy (transformers 5 would not let kwargs override a passed config)."""
     from transformers import AutoConfig, PretrainedConfig
     config = kwargs.get("config")
+    # Hand a GGUF config read here to the load below, or transformers parses the GGUF header a second time.
+    reuse_gguf = False
     if not isinstance(config, PretrainedConfig):
         try:
             gguf = {"gguf_file": kwargs["gguf_file"]} if kwargs.get("gguf_file") else {}
@@ -2349,14 +2436,24 @@ def _apply_rope_overrides(resolver, model_name, max_seq_length, kwargs, token, r
                                                 trust_remote_code = trust_remote_code, **probe_kwargs, **gguf)
         except Exception:
             return
-    overrides = resolver(config, kwargs.get("rope_scaling"), max_seq_length)
-    if not overrides:
+        # Only for a config with a causal LM class: the text-model fallback in _causal_lm_from_pretrained reads its own.
+        from transformers import AutoModelForCausalLM
+        reuse_gguf = (bool(gguf) and kwargs.get("config") is None
+                      and type(config) in AutoModelForCausalLM._model_mapping)
+    # VLM RoPE lives on the text config (the GPU route scales it too).
+    # Composites get no max_seq_length auto-scaling: the GPU vision route applies only the caller's rope_scaling.
+    text = config.get_text_config() if hasattr(config, "get_text_config") else config
+    composite = text is not config
+    overrides = resolver(text, kwargs.get("rope_scaling"), None if composite else max_seq_length)
+    if not overrides and not reuse_gguf:
         return
+    overrides = overrides or {}
     with warnings.catch_warnings():
         # transformers 5's rope_scaling alias FutureWarning: the caller did not write it.
         warnings.simplefilter("ignore", FutureWarning)
         # Undeclared keys (rope_scaling on transformers 4's Mistral / Gemma 2) would reach the model constructor as kwargs.
-        if not isinstance(kwargs.get("config"), PretrainedConfig) and all(hasattr(config, k) for k in overrides):
+        if (not reuse_gguf and not composite and not isinstance(kwargs.get("config"), PretrainedConfig)
+                and all(hasattr(config, k) for k in overrides)):
             kwargs.update(overrides)
             return
         import copy
@@ -2366,10 +2463,18 @@ def _apply_rope_overrides(resolver, model_name, max_seq_length, kwargs, token, r
             # Config fields in kwargs move onto this config; with config= set, transformers would pass them to the model.
             loading = {"dtype", "torch_dtype", "quantization_config", "attn_implementation", "_attn_implementation"}
             fields = config.to_dict()
-            for key in [k for k in kwargs if k in fields and k not in loading]:
-                setattr(config, key, kwargs.pop(key))
+            # rope_scaling is an alias of rope_parameters on transformers 5, so it is not in to_dict().
+            for key in [k for k in kwargs if (k in fields or k == "rope_scaling") and k not in loading]:
+                value = kwargs.pop(key)
+                rope = getattr(config, "rope_parameters", None)
+                if key == "rope_scaling" and isinstance(value, dict) and isinstance(rope, dict) \
+                        and "rope_theta" not in value and rope.get("rope_theta") is not None:
+                    # Its setter replaces rope_parameters whole: keep the checkpoint's rope_theta.
+                    value = {**value, "rope_theta": rope["rope_theta"]}
+                setattr(config, key, value)
+        target = config.get_text_config() if composite else config
         for key, value in overrides.items():
-            setattr(config, key, value)
+            setattr(target, key, value)
     kwargs.pop("rope_scaling", None)
     kwargs["config"] = config
 
@@ -2397,13 +2502,21 @@ def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
     try:
         return AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, **kwargs)
     except ValueError as error:
-        if kwargs.get("config") is not None or "Unrecognized configuration class" not in str(error):
+        from transformers import PretrainedConfig
+        passed = kwargs.get("config")
+        if "Unrecognized configuration class" not in str(error) or \
+                (passed is not None and not isinstance(passed, PretrainedConfig)):
             raise
-        config_kwargs = {k: v for k, v in kwargs.items() if k in ("cache_dir", "local_files_only", "subfolder")}
-        config = AutoConfig.from_pretrained(
-            model_name, token = load_kwargs.get("token"), revision = load_kwargs.get("revision"),
-            trust_remote_code = load_kwargs.get("trust_remote_code", False), **config_kwargs,
-        )
+        if passed is not None:
+            # Reuse the passed config: re-reading it from disk would drop the RoPE override.
+            config = passed
+            kwargs = {k: v for k, v in kwargs.items() if k != "config"}
+        else:
+            config_kwargs = {k: v for k, v in kwargs.items() if k in ("cache_dir", "local_files_only", "subfolder")}
+            config = AutoConfig.from_pretrained(
+                model_name, token = load_kwargs.get("token"), revision = load_kwargs.get("revision"),
+                trust_remote_code = load_kwargs.get("trust_remote_code", False), **config_kwargs,
+            )
         text = config.get_text_config() if hasattr(config, "get_text_config") else None
         if text is None or text is config or type(text) not in AutoModelForCausalLM._model_mapping:
             raise
@@ -2528,6 +2641,40 @@ _ADAPTER_VOCAB_SUFFIXES = (
     "embed_tokens.weight", "lm_head.weight", "wte.weight", "word_embeddings.weight", "embed_in.weight",
     "embed_out.weight",
 )
+
+
+def _restore_gguf_added_rows(model, tokenizer, rows):
+    """Must run before PEFT overlays its deltas; the highest trained ID only lower-bounds the vocab size."""
+    history = (getattr(tokenizer, "init_kwargs", None) or {}).get("unsloth_gguf_added_rows")
+    if not isinstance(history, list) or not history or not rows:
+        return
+    from unsloth_zoo.tokenizer_utils import _initialize_added_rows, _round_up_vocab
+    size = model.get_input_embeddings().num_embeddings
+    previous = None
+    for entry in history:
+        if not isinstance(entry, list) or len(entry) != 6:
+            return
+        base, start, end, multiple, pieces, alpha = entry
+        if not all(type(i) is int for i in (base, start, end)) or base != size:
+            return
+        if not 0 < start <= size or not start < end <= len(tokenizer) or previous not in (None, start):
+            return
+        if multiple is not None and (type(multiple) is not int or multiple <= 1):
+            return
+        if type(alpha) not in (int, float) or not 0 <= alpha <= 1:
+            return
+        if pieces is not None and (
+            not isinstance(pieces, list) or len(pieces) != end - start or
+            any(not isinstance(p, list) or any(type(i) is not int or not 0 <= i < start for i in p) for p in pieces)
+        ):
+            return
+        previous = end
+        if end > size:
+            size = _round_up_vocab(end, multiple)
+    if previous != len(tokenizer) or rows > size:
+        return
+    for _, start, end, multiple, pieces, alpha in history:
+        _initialize_added_rows(model, start, end, multiple, pieces, alpha)
 
 
 def _saved_trimmed_vocab(model, paths, saved, rows, tokenizer_rows):
@@ -3344,6 +3491,33 @@ def _merged_save_method(save_method, kwargs):
     return "merged_float32" if save_method == "merged_16bit" and _requests_float32(dtype) else save_method
 
 
+_LORA_ADAPTER_FILES = ("adapter_config.json", "adapter_model.safetensors", "adapter_model.bin")
+
+
+def _move_aside_lora_adapter(save_directory):
+    """Move a LoRA adapter aside, never delete it (may be the only copy): with adapter_config.json present,
+    transformers loads the base model plus adapter and ignores the merged weights."""
+    if os.environ.get("RANK", "0").strip() not in ("", "0"):
+        return None
+    directory = os.fspath(save_directory)
+    if not os.path.isfile(os.path.join(directory, "adapter_config.json")):
+        return None
+    target, suffix = os.path.join(directory, "lora_adapter_before_merge"), 1
+    while os.path.lexists(target):
+        suffix += 1
+        target = os.path.join(directory, f"lora_adapter_before_merge_{suffix}")
+    os.makedirs(target)
+    moved = []
+    for name in _LORA_ADAPTER_FILES:
+        source = os.path.join(directory, name)
+        if os.path.isfile(source):
+            os.replace(source, os.path.join(target, name))
+            moved.append(name)
+    _print(f"{directory} held a LoRA adapter ({', '.join(moved)}), so a reload would load the base model plus that "
+           f"adapter instead of the merged weights. Moved it to {target}.")
+    return target
+
+
 def save_pretrained_merged(self, save_directory, tokenizer = None, save_method = "merged_16bit", **kwargs):
     """CPU save_pretrained_merged: "lora" (adapters) or "merged_16bit" (float32 with dtype = torch.float32)."""
     _check_save_method(save_method)
@@ -3357,6 +3531,8 @@ def save_pretrained_merged(self, save_directory, tokenizer = None, save_method =
         self.save_pretrained(save_directory, **{k: v for k, v in kwargs.items() if k in ("safe_serialization", "max_shard_size")})
     else:
         _save_merged(self, save_directory, save_method, **kwargs)
+        # Runs after the merged write, so a failed save keeps the adapter in place.
+        _move_aside_lora_adapter(save_directory)
     if tokenizer is not None:
         tokenizer.save_pretrained(save_directory)
     return save_directory
