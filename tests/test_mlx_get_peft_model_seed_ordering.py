@@ -60,7 +60,6 @@ def test_get_peft_model_still_accepts_random_state_arg():
     from unsloth_zoo.mlx.loader import FastMLXModel
     sig = inspect.signature(FastMLXModel.get_peft_model)
     assert "random_state" in sig.parameters
-    # An omitted seed is filled in by the wrapper (3407 plus a per-process call count).
     assert sig.parameters["random_state"].default is None
     assert getattr(FastMLXModel.get_peft_model, "_unsloth_default_lora_seed", False)
 

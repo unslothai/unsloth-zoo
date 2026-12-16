@@ -40,7 +40,6 @@ def _lora_a_explicit(seed):
 
 
 def _lora_a_keep_seed(**kwargs):
-    # Same as _lora_a, but without reseeding, so the caller's torch stream is observed across the call.
     from unsloth_zoo.cpu.loader import FastCPUModel
     model = _tiny_llama_noseed()
     FastCPUModel.get_peft_model(model, r = 4, lora_alpha = 8, target_modules = ["q_proj", "v_proj"],
@@ -58,8 +57,7 @@ def _tiny_llama_noseed():
 
 @pytest.mark.parametrize("kwargs", [{}, {"random_state": None}])
 def test_omitted_seed_is_reproducible_and_leaves_the_caller_rng_alone(kwargs):
-    # An omitted seed draws from 3407 plus a per-process call count, whatever the caller seeded,
-    # so a fresh process reproduces the same adapter and the caller's RNG stream is not consumed.
+    # An omitted seed draws from 3407 plus a per-process call count, whatever the caller seeded.
     from unsloth_zoo.lora_init_seed import reset_default_lora_seed_counter
     reset_default_lora_seed_counter()
     first = _lora_a(17, **kwargs)
