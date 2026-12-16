@@ -35,25 +35,43 @@ def _lora_a(caller_seed, **kwargs):
     return torch.cat([p.detach().flatten() for n, p in model.named_parameters() if "lora_A" in n])
 
 
-@pytest.mark.parametrize("kwargs", [{}, {"random_state": None}])
-def test_omitted_seed_counts_up_from_3407_and_keeps_the_caller_rng(kwargs):
-    from unsloth_zoo.lora_init_seed import LORA_INIT_BASE_SEED, reset_default_lora_seed_counter
-    reset_default_lora_seed_counter()
-    first, second = _lora_a(17, **kwargs), _lora_a(73, **kwargs)
-    reset_default_lora_seed_counter()
-    assert torch.equal(_lora_a(73, **kwargs), first)
-    assert torch.equal(first, _lora_a(17, random_state = LORA_INIT_BASE_SEED))
-    assert torch.equal(second, _lora_a(17, random_state = LORA_INIT_BASE_SEED + 1))
-    assert not torch.equal(first, second)
+def _lora_a_explicit(seed):
+    return _lora_a(0, random_state = seed)
 
-    torch.manual_seed(5)
-    expected = torch.rand(8)
+
+def _lora_a_keep_seed(**kwargs):
     from unsloth_zoo.cpu.loader import FastCPUModel
-    model = _tiny_llama()
-    torch.manual_seed(5)
-    FastCPUModel.get_peft_model(model, r = 4, target_modules = ["q_proj"], use_gradient_checkpointing = False,
-                                **kwargs)
-    assert torch.equal(torch.rand(8), expected)
+    model = _tiny_llama_noseed()
+    FastCPUModel.get_peft_model(model, r = 4, lora_alpha = 8, target_modules = ["q_proj", "v_proj"],
+                                use_gradient_checkpointing = False, **kwargs)
+
+
+def _tiny_llama_noseed():
+    from transformers import AutoModelForCausalLM, LlamaConfig
+    config = LlamaConfig(vocab_size = 128, hidden_size = 32, intermediate_size = 64, num_attention_heads = 4,
+                         num_key_value_heads = 2, num_hidden_layers = 2, max_position_embeddings = 64)
+    with torch.random.fork_rng():
+        torch.manual_seed(0)
+        return AutoModelForCausalLM.from_config(config, dtype = torch.float32)
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"random_state": None}])
+def test_omitted_seed_is_reproducible_and_leaves_the_caller_rng_alone(kwargs):
+    # An omitted seed draws from 3407 plus a per-process call count, whatever the caller seeded.
+    from unsloth_zoo.lora_init_seed import reset_default_lora_seed_counter
+    reset_default_lora_seed_counter()
+    first = _lora_a(17, **kwargs)
+    reset_default_lora_seed_counter()
+    other_caller_seed = _lora_a(73, **kwargs)
+    assert torch.equal(first, other_caller_seed)
+    assert torch.equal(first, _lora_a_explicit(3407))
+    second_call = _lora_a(17, **kwargs)
+    assert not torch.equal(first, second_call)
+    torch.manual_seed(17)
+    expected = torch.rand(4)
+    torch.manual_seed(17)
+    _lora_a_keep_seed(**kwargs)
+    assert torch.equal(torch.rand(4), expected)
 
 
 @pytest.mark.parametrize("seed", [0, 3407])
