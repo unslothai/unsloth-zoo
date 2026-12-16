@@ -91,3 +91,20 @@ def test_lm_head_input_defers_to_autocast_and_compiles():
 
     compiled = torch.compile(lambda h: head(lm_head_input(h, head)), fullgraph = True, backend = "eager")
     torch.testing.assert_close(compiled(hidden), head(hidden.float()))
+
+
+def test_lm_head_input_never_reads_a_packed_heads_weight():
+    from unsloth_zoo.fused_losses.forward_adapter import lm_head_input
+
+    class Packed(torch.nn.Module):
+        _unsloth_packed_lm_head = True
+
+        @property
+        def weight(self):
+            raise AssertionError("the packed head's whole weight was read")
+
+        def unsloth_decode_rows(self, start, stop, dtype = None):
+            raise AssertionError
+
+    hidden = torch.randn(2, 4, dtype = torch.float16)
+    assert lm_head_input(hidden, Packed()) is hidden

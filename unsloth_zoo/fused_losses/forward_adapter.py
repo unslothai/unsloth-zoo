@@ -40,7 +40,7 @@ import torch
 
 from . import cross_entropy_loss as _ce
 from .cross_entropy_loss import lm_head_needs_module_forward, unsloth_fsdp_unshard, unsloth_fused_ce_loss
-from .packed_head import lm_head_weight_meta
+from .packed_head import lm_head_weight_meta, packed_lm_head
 
 
 EMPTY_LOGITS = torch.empty(0)
@@ -62,7 +62,8 @@ def lm_head_input(hidden_states, lm_head):
     float16 RMSNorm while a full finetune keeps lm_head in float32, so a plain forward outside autocast raised
     `expected mat1 and mat2 to have the same dtype`. Under autocast F.linear recasts both operands itself, so the
     input passes as is there (a cast first would add a copy and could round twice); other heads pass as is."""
-    weight = getattr(lm_head, "weight", None)
+    # A packed head decodes on .weight and casts in its own forward.
+    weight = None if packed_lm_head(lm_head) is not None else getattr(lm_head, "weight", None)
     if (
         weight is None
         or not isinstance(hidden_states, torch.Tensor)
