@@ -94,7 +94,7 @@ def test_prepacked_rows_cut_their_document_lengths(tmp_path, mode, pad_to_multip
     assert torch.isfinite(torch.tensor(trainer.train().training_loss))
 
 
-def test_fitting_and_unpacked_rows_are_untouched():
+def test_fitting_and_unpacked_rows_are_untouched(monkeypatch):
     from types import SimpleNamespace
     from datasets import Dataset
     from unsloth_zoo.cpu.trainer import _clip_packed_rows
@@ -104,3 +104,6 @@ def test_fitting_and_unpacked_rows_are_untouched():
     assert _clip_packed_rows(rows, args, packing = True) is rows
     plain = Dataset.from_dict({"input_ids": [list(range(10))]})
     assert _clip_packed_rows(plain, args, packing = False) is plain
+    monkeypatch.setattr("unsloth_zoo.cpu.trainer._trl_collator_truncates", lambda: False)
+    tensors = Dataset.from_dict({"input_ids": [list(range(10))], "seq_lengths": [[6, 4]]}).with_format("torch")
+    assert _clip_packed_rows(tensors, args, packing = False)[0]["seq_lengths"].tolist() == [6, 2]

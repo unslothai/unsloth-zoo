@@ -2231,6 +2231,7 @@ def _prompt_tokenizer(dataset, tokenizer, formatting_func):
 
 def _clip_packed_lengths(example, limit, keep_end):
     lengths = example["seq_lengths"]
+    lengths = lengths.tolist() if hasattr(lengths, "tolist") else lengths  # torch / numpy formatted datasets
     if not lengths or len(example["input_ids"]) <= limit or sum(lengths) != len(example["input_ids"]):
         return {"seq_lengths": lengths}
     kept, left = [], limit
