@@ -274,7 +274,6 @@ def test_all_linear_with_one_explicit_stack_says_the_other_is_frozen(capsys):
 
 @pytest.mark.parametrize("arch, parent", [("gpt_oss", "mlp"), ("granitemoe", "block_sparse_moe")])
 def test_all_linear_reaches_expert_stacks_outside_peft_conversion_map(arch, parent):
-    # Stock PEFT turns "all-linear" into Linear leaves; these stacks are 3-D Parameters it maps for no family here.
     # The GPU route resolves them through target_parameters, so the CPU route trains them as well.
     model = _peft(_model(arch), target_modules = "all-linear")
     assert sorted(_expert_wrappers(model)) == [

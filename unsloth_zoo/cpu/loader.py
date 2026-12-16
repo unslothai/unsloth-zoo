@@ -1831,9 +1831,8 @@ class FastCPUModel:
                 blockers.append(f"init_lora_weights = {init_lora_weights!r}")
             if replicated:
                 blockers.append("layer_replication with layers_to_transform")
-            # Unfiltered all-linear delegates to PEFT, which only recovers pre-fusion
-            # projections for architectures in its conversion map. Keep that route
-            # (including fused rank/alpha) and fill in otherwise invisible stacks.
+            # PEFT recovers pre-fusion projections only for architectures in its conversion map; keep its route there
+            # (fused rank/alpha included), otherwise add the expert stacks it cannot see.
             if not blockers and layer_filter is None and isinstance(target_modules, str) and \
                     target_modules.lower() == "all-linear" and not _peft_maps_expert_targets(model):
                 expert_parameters = _moe_expert_target_parameters(

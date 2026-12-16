@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU get_peft_model follows the caller as the GPU get_peft_model does: an omitted random_state keeps the caller's
-torch RNG stream (None is accepted), and use_gradient_checkpointing on an already wrapped model is applied."""
-
 import pytest
 import torch
 
@@ -64,6 +61,5 @@ def test_wrapped_model_takes_the_explicit_checkpointing_choice(tmp_path, first, 
     assert model._unsloth_cpu_gradient_checkpointing == second
     assert model.is_gradient_checkpointing == second
     assert all(torch.equal(p, before[n]) for n, p in model.named_parameters() if "lora_" in n)
-    # Omitted: the earlier choice stays.
     FastCPUModel.get_peft_model(model)
     assert model.is_gradient_checkpointing == second
