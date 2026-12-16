@@ -2342,6 +2342,9 @@ def _apply_rope_overrides(resolver, model_name, max_seq_length, kwargs, token, r
     """Overrides go into kwargs, or onto a config copy (transformers 5 would not let kwargs override a passed config)."""
     from transformers import AutoConfig, PretrainedConfig
     config = kwargs.get("config")
+    # A GGUF config read here is handed to the load below: transformers would otherwise parse the GGUF header (its
+    # whole tokenizer) a second time, about 15 s for Qwen3-0.6B Q4_K_M on CPU.
+    reuse_gguf = False
     if not isinstance(config, PretrainedConfig):
         try:
             gguf = {"gguf_file": kwargs["gguf_file"]} if kwargs.get("gguf_file") else {}
@@ -2349,14 +2352,20 @@ def _apply_rope_overrides(resolver, model_name, max_seq_length, kwargs, token, r
                                                 trust_remote_code = trust_remote_code, **probe_kwargs, **gguf)
         except Exception:
             return
+        # Only for a config with a causal LM class: the text-model fallback in _causal_lm_from_pretrained reads its own.
+        from transformers import AutoModelForCausalLM
+        reuse_gguf = (bool(gguf) and kwargs.get("config") is None
+                      and type(config) in AutoModelForCausalLM._model_mapping)
     overrides = resolver(config, kwargs.get("rope_scaling"), max_seq_length)
-    if not overrides:
+    if not overrides and not reuse_gguf:
         return
+    overrides = overrides or {}
     with warnings.catch_warnings():
         # transformers 5's rope_scaling alias FutureWarning: the caller did not write it.
         warnings.simplefilter("ignore", FutureWarning)
         # Undeclared keys (rope_scaling on transformers 4's Mistral / Gemma 2) would reach the model constructor as kwargs.
-        if not isinstance(kwargs.get("config"), PretrainedConfig) and all(hasattr(config, k) for k in overrides):
+        if (not reuse_gguf and not isinstance(kwargs.get("config"), PretrainedConfig)
+                and all(hasattr(config, k) for k in overrides)):
             kwargs.update(overrides)
             return
         import copy
