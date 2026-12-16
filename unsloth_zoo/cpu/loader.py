@@ -1573,6 +1573,8 @@ class FastCPUModel:
         if requested_dtype is not None:
             model._unsloth_cpu_requested_dtype = requested_dtype
         model._unsloth_cpu_4bit_skipped = skipped_4bit if requested_4bit and not use_4bit else None
+        # Per model, as the GPU loaders stamp it: get_peft_model must not turn this load into LoRA.
+        model._unsloth_full_finetuning = bool(full_finetuning)
         if full_finetuning:
             for param in model.parameters():
                 param.requires_grad_(True)
@@ -1657,6 +1659,10 @@ class FastCPUModel:
         # LoRA specifies QAT here. Apply the same CPU check before touching even a reloaded adapter.
         if "qat_scheme" in kwargs:
             _pop_gpu_loader_kwargs({"qat_scheme": kwargs["qat_scheme"]})
+        if getattr(model, "_unsloth_full_finetuning", False):
+            # As on GPU: a notebook's LoRA cell after a full_finetuning = True load keeps every weight training.
+            _print("Full finetuning is enabled, so get_peft_model has no effect.")
+            return model
         lora_dtype = _cpu_lora_dtype(kwargs.pop("lora_dtype", None))
         # PEFT 0.18 - 0.20 read the layer index as group(1), so a group in the pattern crashes them.
         layers_pattern = _non_capturing_layers_pattern(layers_pattern)
