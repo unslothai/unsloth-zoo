@@ -13477,8 +13477,9 @@ def _build_exact_verify_class(base, name, *cache_key):
                                       or (getattr(inputs, "ndim", 0) == 2 and inputs.shape[1] == 1 and not windowed))
         _VERIFY_STATE.tapes = ([] if _VERIFY_STATE.serving and taped is not None and windowed
                                and _verify_bindings_intact(tape_bindings) else None)
-        outer_fills, outer_held, outer_after, outer_step = (getattr(offload.STAGED_FILLS, name, True if name == "plain_step" else None)
-                                                          for name in ("fills", "held", "submit_after", "plain_step"))
+        outer_fills, outer_held, outer_after, outer_step, outer_decode = (
+            getattr(offload.STAGED_FILLS, name, True if name == "plain_step" else None)
+            for name in ("fills", "held", "submit_after", "plain_step", "decode"))
         staged_rows = _staged_forward_rows(inputs)
         submit_after = _staged_submit_window()
         if _VERIFY_STATE.plain_decode:
@@ -13505,6 +13506,8 @@ def _build_exact_verify_class(base, name, *cache_key):
         # Fill before releasing the prefix; later layers can then build while it runs.
         offload.STAGED_FILLS.submit_after = submit_after if staged else 0
         offload.STAGED_FILLS.plain_step = _VERIFY_STATE.plain_decode and staged_rows == 1
+        # A decode step or a speculative block's fills may read more rows advised (offload._MAPPED_READS); prefill's do not.
+        offload.STAGED_FILLS.decode = staged and (offload.STAGED_FILLS.plain_step or windowed)
         work = _FIRST_USE_WORK[0]
         tree, outer_layers = getattr(_VERIFY_STATE, "tree", None), getattr(_VERIFY_STATE, "tree_layers", None)
         if tree is not None:
@@ -13530,7 +13533,7 @@ def _build_exact_verify_class(base, name, *cache_key):
                 _VERIFY_STATE.tree_layers = outer_layers
             offload.STAGED_FILLS.fills, offload.STAGED_FILLS.held = outer_fills, outer_held
             offload.STAGED_FILLS.submit_after = outer_after
-            offload.STAGED_FILLS.plain_step = outer_step
+            offload.STAGED_FILLS.plain_step, offload.STAGED_FILLS.decode = outer_step, outer_decode
             _VERIFY_STATE.verify_checks = outer_checks
             _VERIFY_STATE.serving, _VERIFY_STATE.tapes, _VERIFY_STATE.plain_decode = outer, outer_tapes, outer_plain
             _VERIFY_STATE.plain_moe = outer_moe
@@ -17994,13 +17997,12 @@ def resident_ple_lookup(model, *, _modules = None):
                     table.__class__ = type(table).__base__
 
 
-_PLE_AHEAD_TOKENS = 256  # a prefill chunk; decode and verify lookups are left alone
+_PLE_AHEAD_TOKENS = 256
 _PLE_AHEAD_PROMPTS = "_unsloth_ple_ahead_prompts"
 
 
 def _ple_host_ids(ngram, tokens, prefix):
-    """`ngram`'s row ids for `tokens` ([1, n]) after the `prefix` ([1, context_len]) history, hashed on the host as the
-    pinned `Qwen4ExpNGramEmbedding.__call__` hashes them on the GPU."""
+    """`ngram`'s row ids for `tokens` after the `prefix` history, hashed on the host as the pinned `Qwen4ExpNGramEmbedding.__call__` hashes them on the GPU."""
     ctx, per, eos = ngram.context_len, ngram.heads_per_ngram, ngram.eos_token_id
     multipliers = np.asarray(ngram.layer_multipliers).astype(np.uint64)
     sizes, offsets = np.asarray(ngram.ngram_heads_vocab_sizes), np.asarray(ngram.ngram_heads_offsets)
@@ -18025,7 +18027,6 @@ def _ple_ahead_pool():
 
 
 def note_prefill_prompt(model, token_ids):
-    """Tell `disk_ple_read_ahead` the whole prompt `model` is about to prefill, so its chunks' rows can be read ahead."""
     prompts = getattr(model, "__dict__", {}).get(_PLE_AHEAD_PROMPTS)
     if prompts is not None:
         prompts.append(np.asarray(token_ids, dtype = np.int64).reshape(-1))
@@ -18056,7 +18057,7 @@ def _ple_read_ahead(ngram, prompts, input_ids):
 def _ple_prefetch(ngram, tokens, prefix):
     try:
         ngram.ngram_embedding.prefetch(_ple_host_ids(ngram, tokens, prefix))
-    except Exception as error:  # a prefetch only warms the row cache; the lookup reads what it lacks
+    except Exception as error:
         logger.debug("reading disk PLE rows ahead failed: %s", error)
 
 
@@ -18075,9 +18076,7 @@ def _ple_ahead_class(base):
 
 @contextmanager
 def disk_ple_read_ahead(model, *, _modules = None):
-    """While a prefill chunk runs, read the next chunk's Qwen4-Exp n-gram rows from disk into the row cache, for prompts
-    `note_prefill_prompt` named. The rows are hashed on the host from the prompt's tokens; lookups still use the ids the
-    model hashes, so outputs are unchanged and a mismatch costs only the reads."""
+    """While a prefill chunk runs, read the next chunk's n-gram rows into the row cache, hashed on the host; lookups still use the model's ids, so a mismatch costs only reads."""
     changed = []
     try:
         with _PLE_LOOKUP_LOCK:
