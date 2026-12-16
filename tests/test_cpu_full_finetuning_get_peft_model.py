@@ -78,3 +78,14 @@ def test_lora_load_still_gets_adapters(tmp_path):
     out = FastCPUModel.get_peft_model(model, r = 4, target_modules = ["q_proj", "v_proj"])
     names = [n for n, p in out.named_parameters() if p.requires_grad]
     assert isinstance(out, PeftModel) and names and all("lora_" in n for n in names), names
+
+
+def test_reloaded_adapter_is_not_full_finetuning(tmp_path):
+    from peft import PeftModel
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    lora = FastCPUModel.get_peft_model(_load(tmp_path / "base", False), r = 4, target_modules = ["q_proj", "v_proj"])
+    lora.save_pretrained(str(tmp_path / "adapter"))
+    _save_tokenizer(tmp_path / "adapter")
+    model, _ = FastCPUModel.from_pretrained(str(tmp_path / "adapter"), load_in_4bit = False, max_seq_length = 64,
+                                            full_finetuning = True)
+    assert isinstance(model, PeftModel) and model._unsloth_full_finetuning is False

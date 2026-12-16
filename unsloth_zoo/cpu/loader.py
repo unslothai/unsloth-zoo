@@ -1414,7 +1414,8 @@ class FastCPUModel:
             if fp32_fit is not None and fp32_fit[0] > fp32_fit[1]:
                 _print(f"float32 full finetuning needs about {fp32_fit[0] / 1024 ** 3:.1f} GB for weights, grads and "
                        f"AdamW states, but only {fp32_fit[1] / 1024 ** 3:.1f} GB of RAM is free: training will swap "
-                       "and can be 100x slower. LoRA (get_peft_model) or a smaller model fits.")
+                       "and can be 100x slower. Reload with full_finetuning = False for LoRA (get_peft_model), "
+                       "or use a smaller model.")
 
         quantization_config = None
         extra_skip = []
@@ -1573,8 +1574,8 @@ class FastCPUModel:
         if requested_dtype is not None:
             model._unsloth_cpu_requested_dtype = requested_dtype
         model._unsloth_cpu_4bit_skipped = skipped_4bit if requested_4bit and not use_4bit else None
-        # Per model, as the GPU loaders stamp it: get_peft_model must not turn this load into LoRA.
-        model._unsloth_full_finetuning = bool(full_finetuning)
+        # Per model, as on GPU: get_peft_model must not turn this load into LoRA. A reloaded adapter trains only LoRA.
+        model._unsloth_full_finetuning = bool(full_finetuning) and adapter_name is None
         if full_finetuning:
             for param in model.parameters():
                 param.requires_grad_(True)
