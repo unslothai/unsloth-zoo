@@ -15,9 +15,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
-"""A merged push to a repo that already holds an earlier upload: Hub uploads only add files, so after a T4 re-split
-push the old single `model.safetensors` stayed and transformers loaded it before the new index. Stale weight files
-and an earlier adapter are removed in one commit; files of this push and other files stay."""
+"""A merged push removes weights and an adapter an earlier upload left in the repo; other files stay."""
 
 import os
 import sys
@@ -82,3 +80,41 @@ def test_same_layout_push_deletes_only_the_earlier_adapter(hub_events, remote, t
     )
     assert sorted(deletions) == ["adapter_config.json", "adapter_model.safetensors"]
     assert "model.safetensors" in set(list_repo_files(None, TARGET))
+
+
+class _Api:
+    def __init__(self, files, list_error = None, commit_error = None):
+        self.files, self.list_error, self.commit_error, self.deleted = files, list_error, commit_error, None
+
+    def list_repo_files(self, repo_id, repo_type = None):
+        if self.list_error: raise self.list_error
+        return self.files
+
+    def create_commit(self, repo_id, operations, **kwargs):
+        if self.commit_error: raise self.commit_error
+        self.deleted = sorted(op.path_in_repo for op in operations)
+
+
+def test_unlisted_repo_only_warns(capsys):
+    from unsloth_zoo.saving_utils import _remove_previous_remote_weights
+    api = _Api([], list_error = OSError("offline"))
+    assert _remove_previous_remote_weights(api, TARGET, ["model.safetensors"]) == []
+    assert "could not list" in capsys.readouterr().out
+
+
+def test_failed_delete_warns_with_the_stale_names(capsys):
+    from unsloth_zoo.saving_utils import _remove_previous_remote_weights
+    api = _Api(["model.safetensors", "adapter_config.json", "README.md"], commit_error = OSError("403"))
+    assert _remove_previous_remote_weights(api, TARGET, ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"]) == []
+    out = capsys.readouterr().out
+    assert "adapter_config.json, model.safetensors" in out and "delete them on the Hub" in out
+
+
+def test_four_bit_single_file_push_drops_the_earlier_shards():
+    from unsloth_zoo.saving_utils import _remove_previous_remote_weights
+    api = _Api([
+        "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors", "model.safetensors.index.json",
+        "model.safetensors", "config.json",
+    ])
+    _remove_previous_remote_weights(api, TARGET, ["model.safetensors"])
+    assert api.deleted == ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors", "model.safetensors.index.json"]

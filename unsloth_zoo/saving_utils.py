@@ -5141,10 +5141,8 @@ _REMOTE_ADAPTER_FILES = ("adapter_config.json", "adapter_model.safetensors", "ad
 
 
 def _remove_previous_remote_weights(hf_api, repo_id, filenames):
-    """The Hub side of _remove_previous_export_weights: uploads only add files, so a push whose layout changed (one
-    file before, shards now, as a T4 re-split makes) left the old `model.safetensors`, which transformers loads
-    before the new index. A LoRA adapter pushed earlier is removed too: transformers would apply it on top of the
-    merged weights. One commit; the Hub history keeps the old files."""
+    """Hub side of _remove_previous_export_weights: uploads only add files. An earlier adapter goes too, since
+    transformers would load its base model plus the adapter instead of the merged weights."""
     keep = set(filenames)
     if len(keep) > 1 or is_hf_sharded_safetensors(list(keep)) or any(_has_directory_component(f) for f in keep):
         keep.add("model.safetensors.index.json")
@@ -6396,6 +6394,11 @@ def merge_and_overwrite_lora(
         # Upload the saved 4-bit model files
         if push_to_hub:
             upload_items() # Upload the entire directory content
+            if hf_api is not None:
+                _remove_previous_remote_weights(hf_api, repo_id, [
+                    f for f in os.listdir(save_directory)
+                    if f in _EXPORT_WEIGHT_FILES or _EXPORT_WEIGHT_SHARD.fullmatch(f)
+                ])
 
         # Clean up temp file if created
         if cleanup_temp_file and temp_file is not None:
