@@ -186,8 +186,6 @@ def test_budget_evicts_oldest_and_stays_exact(monkeypatch):
 
 
 def _suspended_step(layers, x0, checkpointer = GC.Unsloth_Gradient_Checkpointer):
-    """_step with the first pass (forward) inside keep_base_suspended() and the backward outside, as GRPO's
-    PrefixGrouper forward runs it."""
     for p in layers.parameters():
         p.grad = None
     x = x0.detach().clone().requires_grad_(True)
@@ -203,8 +201,6 @@ def _suspended_step(layers, x0, checkpointer = GC.Unsloth_Gradient_Checkpointer)
 @needs_gpu
 @pytest.mark.parametrize("fold", ["0", "1"])
 def test_suspended_keeps_no_16bit_base_and_matches_off(monkeypatch, fold):
-    """keep_base_suspended(): a 16-bit base keeps nothing and the replay recomputes it on the keep-off path, so
-    every gradient is bitwise equal to UNSLOTH_MOE_GC_KEEP_BASE=0; a later unsuspended step keeps again."""
     monkeypatch.setenv("UNSLOTH_MOE_LORA_FOLD", fold)
     layers = nn.ModuleList([Layer(seed = 0), Layer(seed = 1)]).train()
     x0 = _x()
@@ -223,7 +219,7 @@ def test_suspended_keeps_no_16bit_base_and_matches_off(monkeypatch, fold):
     assert calls == calls_off, (calls, calls_off)
     assert KB.KEEP_BASE_STATS["stored"] == 0 and KB.KEEP_BASE_STATS["reused"] == 0
     assert KB.KEEP_BASE_STATS["missing"] == 0 and KB.KEEP_BASE_STATS["mismatch"] == 0
-    assert KB.KEEP_BASE_STATS["suspended"] == 4   # 2 layers x 2 projections, first pass only
+    assert KB.KEEP_BASE_STATS["suspended"] == 4
     assert KB.kept_base_bytes() == 0
     _step(layers, x0)
     assert KB.KEEP_BASE_STATS["stored"] == 4 and KB.KEEP_BASE_STATS["reused"] == 4
@@ -231,7 +227,6 @@ def test_suspended_keeps_no_16bit_base_and_matches_off(monkeypatch, fold):
 
 @needs_gpu
 def test_suspended_still_keeps_a_quantized_base(monkeypatch):
-    """A 4-bit base pays a dequant per pass, so a suspended first pass still keeps it (one dequant fewer)."""
     pytest.importorskip("bitsandbytes")
     monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "0")
     layers = nn.ModuleList([Layer(nf4 = True)]).train()
@@ -244,8 +239,6 @@ def test_suspended_still_keeps_a_quantized_base(monkeypatch):
 
 
 def test_suspended_marks_only_first_pass_frames(monkeypatch):
-    """CPU: the suspension is read on the first pass and remembered on the frame, so the replay (autograd's thread,
-    outside the context) declines too, and frames made outside the context are not declined."""
     frame_in, frame_out = GC.CheckpointRoutingFrame(), GC.CheckpointRoutingFrame()
     module = nn.Linear(2, 2).train()
     with KB.keep_base_suspended():

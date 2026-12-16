@@ -31,10 +31,8 @@ memory); past the cap the oldest kept outputs (earliest layers, replayed last) a
 as before. UNSLOTH_MOE_GC_KEEP_BASE=0 turns it off. Only the dequant / grouped_mm base path takes part
 (not the fused NF4 GEMM, MXFP4 or the selective dequant plan), and nothing engages while tracing.
 
-keep_base_suspended(): checkpoints whose first pass runs inside it keep no 16-bit base outputs, and their replay
-recomputes them as with the switch off. GRPO's PrefixGrouper forward uses it: its layers run eager (the packed
-path's compiled block never keeps), and for an unquantized base a replay GEMM is cheap next to holding every
-layer's [rows, N] outputs until backward. Quantized bases (dequant per pass) still keep."""
+keep_base_suspended(): first passes inside it keep no unquantized base outputs; their replay is one cheap GEMM.
+GRPO's PrefixGrouper forward uses it; quantized bases still keep, since their replay repeats the dequant."""
 
 __all__ = [
     "KEEP_BASE_STATS",
@@ -62,15 +60,13 @@ _AUTO_FRACTION = 0.04
 _BUDGET_CACHE = {}
 # (frame weakref, key) in store order, per device: the eviction order.
 _ORDER = collections.OrderedDict()
-# keep_base_suspended() depth of the forward's thread; checkpoint frames whose first pass ran suspended (the replay,
-# on autograd's thread, reads the frame, not the depth).
+# Depth is thread-local and replays run on autograd's thread: _DECLINED holds frames whose first pass was suspended.
 _SUSPENDED = threading.local()
 _DECLINED = weakref.WeakSet()
 
 
 @contextlib.contextmanager
 def keep_base_suspended():
-    """First passes run inside keep no unquantized base outputs; their replays recompute them (see module doc)."""
     depth = getattr(_SUSPENDED, "depth", 0)
     _SUSPENDED.depth = depth + 1
     try:
@@ -204,7 +200,6 @@ def keep_base_slot(module, found = None):
 
 
 def _unquantized(source) -> bool:
-    """A plain 16 / 32-bit expert stack: its base GEMM needs no dequant, so a replay recompute is one GEMM."""
     from unsloth_zoo.temporary_patches import moe_utils as mu
     param = source
     while hasattr(param, "base_layer"):
@@ -251,7 +246,6 @@ def kept_base_mm(inputs, offsets, weight_provider, recompute, lora, source, slot
     if not mu._base_is_recomputable(source):
         return None   # a trainable base needs its dW from the GEMM itself
     if slot.frame in _DECLINED and _unquantized(source):
-        # Same answer in the first pass and the replay: both take the normal path, as with the switch off.
         if not slot.replaying:
             KEEP_BASE_STATS["suspended"] += 1
         return None

@@ -6137,8 +6137,7 @@ def grpo_accumulated_loss(
             except ImportError:
                 from contextlib import nullcontext as _pg_no_keep
             with autocaster:
-                # PG's layers run eager, where checkpointing would keep each MoE layer's 16-bit expert
-                # outputs until backward (the packed path's compiled block keeps none): replay them instead.
+                # Eager PG layers would keep each MoE layer's 16-bit expert outputs until backward: replay them instead.
                 with _pg_no_keep():
                     _h = unwrapped_model(
                         input_ids = _pg_layout.flat_ids,
