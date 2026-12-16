@@ -345,8 +345,9 @@ def test_precomputed_reference_cache_keys_on_rope(tmp_path, subclass):
     first = scores("shared", 10000.0)
     stale = scores("shared", 7.0)
     oracle = scores("fresh", 7.0)
-    assert not torch.equal(first, oracle)  # the setting changes these scores
-    assert torch.equal(stale, oracle)
+    assert (first - oracle).abs().max() > 1e-2  # the setting changes these scores, far above the atol below
+    # Two separately loaded models: a runner's CPU kernels may round them apart in the last bits.
+    torch.testing.assert_close(stale, oracle, rtol = 0, atol = 1e-4)
     assert torch.equal(scores("shared", 10000.0), first)  # a repeat still hits the cache
 
 

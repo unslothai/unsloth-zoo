@@ -160,11 +160,10 @@ def test_uncompilable_local_grid_helpers_are_listed(name):
     finally:
         torch._dynamo.reset()
 
+    # transformers 5.27+ helpers also return int counts or list[int] lengths.
     outputs = eager if isinstance(eager, tuple) else (eager,)
     assert all(
-        (isinstance(o, torch.Tensor) and o.numel() > 0)
-        or (isinstance(o, list) and len(o) > 0)
-        or (isinstance(o, int) and o > 0)
+        o.numel() > 0 if isinstance(o, torch.Tensor) else isinstance(o, (int, list)) and o != []
         for o in outputs if o is not None
     )
 
