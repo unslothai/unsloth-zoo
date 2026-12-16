@@ -1803,6 +1803,8 @@ class FastCPUModel:
             kwargs.pop(key, None)
         torch.manual_seed(random_state)
         import inspect
+        if ensure_weight_tying is not False and "ensure_weight_tying" in inspect.signature(LoraConfig).parameters:
+            modules_to_save, ensure_weight_tying = _tie_saved_embeddings(model, modules_to_save, ensure_weight_tying)
         if ensure_weight_tying is not None and "ensure_weight_tying" in inspect.signature(LoraConfig).parameters:
             kwargs["ensure_weight_tying"] = ensure_weight_tying
         if isinstance(layers_to_transform, int) and not isinstance(layers_to_transform, bool):
@@ -1915,6 +1917,23 @@ def _lora_targets(target_modules, name, exclude_modules = None):
     if isinstance(target_modules, str):
         return target_modules != "all-linear" and re.fullmatch(target_modules, name) is not None
     return any(name == t or name.endswith("." + t) for t in target_modules or ())
+
+
+def _tie_saved_embeddings(model, modules_to_save, ensure_weight_tying):
+    """Keep a tied pair from training as two diverging copies: save only a bare embed_tokens and let PEFT re-tie lm_head."""
+    if not isinstance(modules_to_save, (list, tuple)) or \
+            not {"embed_tokens", "lm_head"} <= set(map(_embedding_leaf, modules_to_save)):
+        return modules_to_save, ensure_weight_tying
+    inputs, outputs = model.get_input_embeddings(), model.get_output_embeddings()
+    if outputs is None or getattr(outputs, "weight", None) is not inputs.weight:
+        return modules_to_save, ensure_weight_tying
+    # PEFT resolves a bare name by suffix: only rewrite when it selects exactly this one table.
+    found = [m for n, m in model.named_modules() if _embedding_leaf(n) == "embed_tokens"]
+    if len(found) != 1 or found[0] is not inputs:
+        return modules_to_save, ensure_weight_tying
+    kept = ["embed_tokens" if _embedding_leaf(m) == "embed_tokens" else m
+            for m in modules_to_save if _embedding_leaf(m) != "lm_head"]
+    return list(dict.fromkeys(kept)), True
 
 
 def _train_added_token_rows(model, modules_to_save, target_modules, trainable_token_indices, ensure_weight_tying,
