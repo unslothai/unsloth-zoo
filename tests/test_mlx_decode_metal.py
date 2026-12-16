@@ -499,6 +499,100 @@ def test_packed_gated_delta_kernel_matches_the_generic_kernel_bitwise(dtype):
             _equal(actual, expected)
 
 
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16, mx.float32])
+def test_pipelined_gated_delta_kernel_matches_generic_and_routes_long_prefill(dtype, monkeypatch):
+    tol_y = 2e-2 if dtype == mx.bfloat16 else (5e-3 if dtype == mx.float16 else 1e-4)
+    def _close(a, b, tol, atol = 1e-4):
+        af, bf = a.astype(mx.float32), b.astype(mx.float32)
+        assert mx.abs(af - bf).max().item() <= tol * mx.abs(bf).max().item() + atol
+
+    for shape in (dict(B = 1, T = 64, Hk = 2, Hv = 4, Dk = 64, Dv = 24),
+                  dict(B = 1, T = 65, Hk = 2, Hv = 4, Dk = 96, Dv = 32),
+                  dict(B = 2, T = 77, Hk = 4, Hv = 8, Dk = 128, Dv = 128),
+                  dict(B = 1, T = 66, Hk = 2, Hv = 4, Dk = 256, Dv = 20)):
+        args = _recurrence(dtype, **shape)
+        got, ref = decode._pipelined_gated_delta(*args), vlm_gated_delta.gated_delta_kernel(*args)
+        mx.eval(*got, *ref)
+        _close(got[0], ref[0], tol_y); _close(got[1], ref[1], 1e-4, 1e-5)
+
+    if qwen4 is None:
+        return
+    import threading
+    from mlx_vlm.models.cache import ArraysCache
+    from mlx_vlm.models.qwen3_5 import language as vlm_q35
+    from mlx_vlm.models.qwen3_next import language as vlm_q3n
+    from mlx_lm.models import qwen3_5 as lm_q35, qwen3_next as lm_q3n
+    from mlx_lm.models.cache import ArraysCache as LmArraysCache
+
+    monkeypatch.setattr(decode, "_GATED_DELTA_VERDICTS", {})
+    pipe_calls, orig_pipe = [], decode._pipelined_gated_delta
+    monkeypatch.setattr(decode, "_pipelined_gated_delta", lambda *a: pipe_calls.append(a[1].shape[1]) or orig_pipe(*a))
+    cfg = SimpleNamespace(
+        hidden_size = 512, linear_num_key_heads = 2, linear_num_value_heads = 4,
+        linear_key_head_dim = 128, linear_value_head_dim = 128, linear_conv_kernel_dim = 4,
+        rms_norm_eps = 1e-6, output_gate_type = "sigmoid", hidden_act = "silu",
+        num_key_value_heads = 2, num_attention_heads = 4,
+    )
+    def _make(cls):
+        m = cls(cfg)
+        m.update(nn.utils.tree_map(lambda p: mx.random.normal(p.shape) * 0.1, m.parameters()))
+        m.set_dtype(dtype); m.eval()
+        return m
+
+    q4_gdn = _make(qwen4.Qwen4ExpGatedDeltaNet)
+    short_args, long_args = _recurrence(dtype, B = 1, T = 16, Hk = 2, Hv = 4, Dv = 32), _recurrence(dtype, B = 1, T = 70, Hk = 2, Hv = 4, Dv = 32)
+    ref_short, ref_long = vlm_gated_delta.gated_delta_kernel(*short_args), vlm_gated_delta.gated_delta_kernel(*long_args)
+    with decode.fused_packed_gated_delta(q4_gdn):
+        route = vlm_gated_delta.gated_delta_kernel
+        for a, b in zip(route(*long_args), ref_long):
+            _equal(a, b)
+        assert pipe_calls == []
+        tok = decode._PIPELINED_GATED_DELTA_CALLER.set(True)
+        try:
+            got_short, got_long1, got_long2 = route(*short_args), route(*long_args), route(*long_args)
+        finally:
+            decode._PIPELINED_GATED_DELTA_CALLER.reset(tok)
+    assert pipe_calls == [70, 70]
+    for a, b in zip(got_short, ref_short):
+        _equal(a, b)
+    for got_l in (got_long1, got_long2):
+        mx.eval(*got_l, *ref_long)
+        _close(got_l[0], ref_long[0], tol_y); _close(got_l[1], ref_long[1], 1e-4, 1e-5)
+
+    x_pre = (mx.random.normal((1, 70, 512), key = mx.random.key(61)) * 0.3).astype(dtype)
+    x_dec = (mx.random.normal((1, 1, 512), key = mx.random.key(62)) * 0.3).astype(dtype)
+    others = [(_make(c), cc) for c, cc in ((vlm_q35.Qwen3_5GatedDeltaNet, ArraysCache), (lm_q35.GatedDeltaNet, LmArraysCache),
+                                           (vlm_q3n.Qwen3NextGatedDeltaNet, ArraysCache), (lm_q3n.Qwen3NextGatedDeltaNet, LmArraysCache))]
+    mx.eval(x_pre, x_dec, *[m.parameters() for m, _ in others])
+    c_ref, c_got = ArraysCache(2), ArraysCache(2)
+    y_pre_ref, y_dec_ref = q4_gdn(x_pre, cache = c_ref), q4_gdn(x_dec, cache = c_ref)
+    other_refs = [m(x_pre, cache = cc(2)) for m, cc in others]
+    pipe_calls.clear()
+    with decode.fused_packed_gated_delta(q4_gdn), decode.fused_qwen4_prefill(q4_gdn):
+        y_pre_got, y_dec_got = q4_gdn(x_pre, cache = c_got), q4_gdn(x_dec, cache = c_got)
+        assert pipe_calls == [70]
+        y_q35_same = others[0][0](x_pre, cache = ArraysCache(2))
+        thread_out = []
+        tok = decode._PIPELINED_GATED_DELTA_CALLER.set(True)
+        try:
+            t = threading.Thread(target = lambda: (thread_out.append(others[0][0](x_pre, cache = ArraysCache(2))), mx.eval(thread_out[0])))
+            t.start(); t.join()
+        finally:
+            decode._PIPELINED_GATED_DELTA_CALLER.reset(tok)
+        assert pipe_calls == [70]
+    other_scoped = []
+    for m, cc in others:
+        with decode.fused_packed_gated_delta(m), decode.fused_qwen4_prefill(m):
+            other_scoped.append(m(x_pre, cache = cc(2)))
+    assert pipe_calls == [70]
+    mx.eval(y_pre_ref, y_dec_ref, y_pre_got, y_dec_got, c_ref.state, c_got.state, y_q35_same, thread_out[0], *other_refs, *other_scoped)
+    _close(y_pre_got, y_pre_ref, tol_y); _close(y_dec_got, y_dec_ref, tol_y)
+    _equal(c_got[0], c_ref[0]); _close(c_got[1], c_ref[1], 1e-4, 1e-5)
+    _equal(y_q35_same, other_refs[0]); _equal(thread_out[0], other_refs[0])
+    for got_o, ref_o in zip(other_scoped, other_refs):
+        _equal(got_o, ref_o)
+
+
 @pytest.mark.parametrize("consumer, source, layer, cache_type", _PACKED_SOURCES)
 def test_packed_scope_preserves_prefill_and_decode_and_restores(consumer, source, layer, cache_type, monkeypatch):
     model = _packable_model(layer)
@@ -1091,7 +1185,7 @@ def test_qsa_scope_preserves_attention_and_restores(monkeypatch, refusal):
             for actual, out in zip(_qsa_run(attention), expected):
                 _equal(actual, out)
             assert calls == [30, 41, 1, 1, 1, 2] and all(decode._QSA_VERDICTS.values())
-            assert partitions == [20, 30, 1]
+            assert partitions == [30, 1]
             if refusal == "training":
                 attention.indexer.train()
             else:
@@ -1192,8 +1286,8 @@ def _qsa_prefill_scope(monkeypatch, calls):
     monkeypatch.delenv("UNSLOTH_MLX_FAST_QSA", raising = False)
     monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
     monkeypatch.setattr(mlx_attention, "fast_prefill_supported", lambda queries, *args: queries.shape[2] >= 20)
-    monkeypatch.setattr(mlx_attention, "fast_prefill_attention", lambda q, k, v, blocks, ends, scale: calls.append(
-        q.shape[2]) or qsa_kernel.qsa_sparse_attention(q, k, v, blocks, ends, scale = scale, block_size = 4))
+    monkeypatch.setattr(mlx_attention, "fast_prefill_attention", lambda q, k, v, blocks, ends, scale, block_size = 4: calls.append(
+        q.shape[2]) or qsa_kernel.qsa_sparse_attention(q, k, v, blocks, ends, scale = scale, block_size = block_size))
 
 
 def test_qsa_prefill_route_takes_indexed_prefill_and_restores(monkeypatch):
@@ -1222,8 +1316,8 @@ def test_qsa_prefill_route_takes_the_simdgroup_kernel_without_tensor_units(monke
     monkeypatch.setattr(nax, "_store_probe", lambda *args: None)
     monkeypatch.setattr(nax, "_run_probe", lambda module, function: "")
     monkeypatch.setattr(mlx_attention, "simd_prefill_supported", lambda queries, *args: queries.shape[2] >= 20)
-    monkeypatch.setattr(mlx_attention, "simd_prefill_attention", lambda q, k, v, blocks, ends, scale: calls.append(
-        q.shape[2]) or qsa_kernel.qsa_sparse_attention(q, k, v, blocks, ends, scale = scale, block_size = 4))
+    monkeypatch.setattr(mlx_attention, "simd_prefill_attention", lambda q, k, v, blocks, ends, scale, block_size = 4: calls.append(
+        q.shape[2]) or qsa_kernel.qsa_sparse_attention(q, k, v, blocks, ends, scale = scale, block_size = block_size))
     expected = _qsa_run(attention)
     with decode.inference_scopes(attention):
         for actual, out in zip(_qsa_run(attention), expected):
@@ -1237,8 +1331,8 @@ def test_qsa_prefill_route_takes_the_simdgroup_kernel_for_a_layout_the_tensor_un
     _qsa_prefill_scope(monkeypatch, fast)
     monkeypatch.setattr(mlx_attention, "fast_prefill_supported", lambda queries, *args: queries.shape[2] >= 35)
     monkeypatch.setattr(mlx_attention, "simd_prefill_supported", lambda queries, *args: queries.shape[2] >= 25)
-    monkeypatch.setattr(mlx_attention, "simd_prefill_attention", lambda q, k, v, blocks, ends, scale: simd.append(
-        q.shape[2]) or qsa_kernel.qsa_sparse_attention(q, k, v, blocks, ends, scale = scale, block_size = 4))
+    monkeypatch.setattr(mlx_attention, "simd_prefill_attention", lambda q, k, v, blocks, ends, scale, block_size = 4: simd.append(
+        q.shape[2]) or qsa_kernel.qsa_sparse_attention(q, k, v, blocks, ends, scale = scale, block_size = block_size))
     expected = _qsa_run(attention)
     with decode.inference_scopes(attention):
         for actual, out in zip(_qsa_run(attention), expected):
@@ -1247,7 +1341,7 @@ def test_qsa_prefill_route_takes_the_simdgroup_kernel_for_a_layout_the_tensor_un
     monkeypatch.setattr(nax, "kernel_probe_passed", lambda key, *args: key != mlx_attention.SIMD_PREFILL_PROBE_KEY)
     with decode.inference_scopes(attention):
         _qsa_run(attention)
-    assert fast == [41, 41] and simd == [30]  # a failed simdgroup probe leaves its layouts native
+    assert fast == [41, 41] and simd == [30]
 
 
 def test_qsa_prefill_route_keeps_working_after_training(monkeypatch):
@@ -1715,8 +1809,8 @@ def test_engram_reads_read_cold_rows_pages_in_and_gather_stock_bytes(tmp_path, m
         np.testing.assert_array_equal(raw(again[name]), raw(expected[name])[:, :1])
 
 
-def _qwen4_hc(combine = True, streams = 4, lowrank = 32, dtype = mx.bfloat16):
-    config = SimpleNamespace(hidden_size = 1280, hc_count = streams, hc_lowrank = lowrank, rms_norm_eps = 1e-6)
+def _qwen4_hc(combine = True, streams = 4, lowrank = 32, dtype = mx.bfloat16, hidden_size = 1280):
+    config = SimpleNamespace(hidden_size = hidden_size, hc_count = streams, hc_lowrank = lowrank, rms_norm_eps = 1e-6)
     module = qwen4.Qwen4ExpGatedResidual(config, use_combine = combine)
     module.update(nn.utils.tree_map(lambda p: mx.random.normal(p.shape) * mx.exp(mx.random.normal(p.shape)) * 0.2,
                                     module.parameters()))
@@ -1739,7 +1833,7 @@ def test_qwen4_prefill_kernels_match_mlx_vlm_bitwise(dtype, combine, monkeypatch
     expected = [hc(x) for x in chunks]
     calls = {name: [] for name in ("_qwen4_hc_norm", "_qwen4_hc_mix")}
     for name, log in calls.items():
-        monkeypatch.setattr(decode, name, lambda *a, f = getattr(decode, name), log = log: log.append(1) or f(*a))
+        monkeypatch.setattr(decode, name, lambda *a, f = getattr(decode, name), log = log, **kw: log.append(1) or f(*a, **kw))
     monkeypatch.setattr(decode, "_QWEN4_PREFILL_VERDICTS", {})
     with pytest.raises(RuntimeError, match = "cancel"), decode.fused_qwen4_prefill(hc):
         with decode.fused_qwen4_prefill(hc):
@@ -1750,6 +1844,75 @@ def test_qwen4_prefill_kernels_match_mlx_vlm_bitwise(dtype, combine, monkeypatch
     assert [len(log) for log in calls.values()] == [3, 3]   # a first-use comparison and two served calls
     assert list(decode._QWEN4_PREFILL_VERDICTS.values()) == [True]
     assert type(hc) is qwen4.Qwen4ExpGatedResidual
+
+
+@_needs_qwen4
+@pytest.mark.parametrize("dtype, bits, group_size, combine, hidden_size, streams", [
+    (mx.bfloat16, 8, 64, True, 1280, 4), (mx.float16, 8, 64, False, 1280, 4),
+    (mx.bfloat16, 2, 32, True, 384, 4), (mx.bfloat16, 3, 64, True, 768, 4),
+    (mx.bfloat16, 4, 128, True, 1152, 4), (mx.float16, 5, 64, True, 1088, 6),
+    (mx.bfloat16, 6, 32, True, 1088, 4), (mx.bfloat16, 4, 64, True, 2176, 8),
+    (mx.float16, 5, 128, True, 1280, 8),
+])
+def test_qwen4_hc_prefill_quantized_matches_mlx_vlm_bitwise(dtype, bits, group_size, combine, hidden_size, streams, monkeypatch):
+    mx.random.seed(5)
+    hc = _qwen4_hc(combine, streams = streams, lowrank = 256, dtype = dtype, hidden_size = hidden_size)
+    nn.quantize(hc, group_size = group_size, bits = bits)
+    hc.eval()
+    chunks = [
+        (mx.random.normal((1, n, streams * hidden_size)) * mx.exp(mx.random.normal((1, n, 1)))).astype(dtype)
+        for n in (96, 97, 40)
+    ]
+    expected = [hc(x) for x in chunks]
+    calls = []
+    orig = decode._qwen4_hc_norm_inject
+    monkeypatch.setattr(decode, "_qwen4_hc_norm_inject", lambda *a, **kw: calls.append(1) or orig(*a, **kw))
+    monkeypatch.setattr(decode, "_QWEN4_PREFILL_VERDICTS", {})
+    with decode.fused_qwen4_prefill(hc):
+        for x, reference in zip(chunks, expected):
+            _assert_same(hc(x), reference)
+    assert len(calls) == (3 if combine else 0)
+    assert all(decode._QWEN4_PREFILL_VERDICTS.values()) and decode._QWEN4_PREFILL_VERDICTS
+
+
+@_needs_qwen4
+@pytest.mark.parametrize("dtype, rows", [(mx.bfloat16, 260), (mx.float16, 70)])
+def test_qwen4_hc_prefill_pending_write_matches_mlx_vlm_bitwise(dtype, rows, monkeypatch):
+    hc = _qwen4_hc(True, streams = 4, lowrank = 320, dtype = dtype)
+    nn.quantize(hc, group_size = 64, bits = 8)
+    hc.eval()
+    x = mx.random.normal((1, rows, 4 * 1280), key = mx.random.key(21)).astype(dtype)
+    branch = mx.random.normal((1, rows, 1280), key = mx.random.key(22)).astype(dtype)
+    gate = mx.random.normal((1, rows, 4), key = mx.random.key(23)).astype(dtype)
+    written_ref = x + (branch[..., None, :] * gate[..., None]).reshape(*x.shape)
+    _assert_same(decode._qwen4_hc_write(x, branch, gate), written_ref)
+    expected = hc(written_ref)
+    calls = []
+    orig = decode._qwen4_hc_norm_inject
+    monkeypatch.setattr(decode, "_qwen4_hc_norm_inject", lambda *a, **kw: calls.append(len(a) > 6 and a[6] is not None) or orig(*a, **kw))
+    monkeypatch.setattr(decode, "_QWEN4_PREFILL_VERDICTS", {})
+    with decode.fused_qwen4_prefill(hc):
+        for _ in range(2):
+            _assert_same(hc._unsloth_hc_pending(x, branch, gate), expected)
+    assert calls == [True, True] and all(decode._QWEN4_PREFILL_VERDICTS.values())
+
+
+@_needs_qwen4
+def test_qwen4_hc_prefill_admits_scope_wrapped_projections(monkeypatch):
+    hc = _qwen4_hc(True, streams = 4, lowrank = 320, dtype = mx.bfloat16)
+    nn.quantize(hc, group_size = 64, bits = 8)
+    hc.eval()
+    x = mx.random.normal((1, 40, 4 * 1280), key = mx.random.key(9)).astype(mx.bfloat16)
+    expected = hc(x)
+    calls = []
+    orig = decode._qwen4_hc_norm_inject
+    monkeypatch.setattr(decode, "_qwen4_hc_norm_inject", lambda *a: calls.append(1) or orig(*a))
+    monkeypatch.setattr(decode, "_QWEN4_PREFILL_VERDICTS", {})
+    with decode.dense_prefill_linear(hc), decode.fused_qwen4_prefill(hc):
+        for _ in range(2):
+            _assert_same(hc(x), expected)
+    assert len(calls) == 2
+    assert list(decode._QWEN4_PREFILL_VERDICTS.values()) == [True]
 
 
 @_needs_qwen4
@@ -1795,6 +1958,125 @@ def test_qwen4_prefill_scope_steps_aside(reason, monkeypatch, caplog):
     assert ("differs from the version" in caplog.text) == (reason in ("body", "wrapped", "rebound"))
     assert caplog.text.count("differs from mlx-vlm's") == (reason == "differs")
     assert type(hc) is cls
+
+
+@_needs_qwen4
+@pytest.mark.parametrize("dtype, activation", [(mx.bfloat16, "sigmoid"), (mx.float16, "silu")])
+def test_qwen4_gdn_prefill_kernels_match_mlx_vlm_bitwise(dtype, activation, monkeypatch):
+    from mlx_vlm.models.cache import ArraysCache
+
+    cfg = SimpleNamespace(
+        hidden_size = 512, linear_num_key_heads = 2, linear_num_value_heads = 4,
+        linear_key_head_dim = 128, linear_value_head_dim = 128, linear_conv_kernel_dim = 4,
+        rms_norm_eps = 1e-6, output_gate_type = activation, hidden_act = "silu",
+    )
+    gdn = qwen4.Qwen4ExpGatedDeltaNet(cfg)
+    gdn.update(nn.utils.tree_map(lambda x: mx.random.normal(x.shape) * 0.1, gdn.parameters()))
+    gdn.set_dtype(dtype)
+    gdn.eval()
+
+    x0 = (mx.random.normal((1, 40, 512)) * 0.5).astype(dtype)
+    x1 = (mx.random.normal((1, 36, 512)) * 0.5).astype(dtype)
+    x2 = (mx.random.normal((2, 35, 512)) * 0.5).astype(dtype)
+    xs = (mx.random.normal((1, 12, 512)) * 0.5).astype(dtype)
+    mask = mx.ones((1, 40), dtype = mx.bool_)
+
+    def run_seq(use_scope):
+        c1, c2 = ArraysCache(2), ArraysCache(2)
+        c_pad = ArraysCache(2, left_padding = [1])
+        with decode.inference_scopes(gdn, ("speculative",)) if use_scope else contextlib.nullcontext():
+            if use_scope:
+                assert hasattr(type(gdn), "_unsloth_qwen4_prefill_native")
+                assert hasattr(type(gdn.norm), "_unsloth_qwen4_prefill_native")
+                assert decode._gdn_block_fits(gdn, xs, None, ArraysCache(2))
+            y0 = gdn(x0, cache = c1)
+            y1 = gdn(x1, cache = c1)
+            y2 = gdn(x2, cache = c2)
+            ys = gdn(xs, cache = c1)
+            ym = gdn(x0, mask = mask)
+            ypad = gdn(x0, cache = c_pad)
+            mx.eval(y0, y1, y2, ys, ym, ypad, c1.state, c2.state, c_pad.state)
+        return y0, y1, y2, ys, ym, ypad, c1.state, c2.state, c_pad.state
+
+    expected = run_seq(False)
+    prework_k, norm_k = decode._gdn_prefill_kernels()
+    counts = [0, 0]
+    def counted(idx, fn):
+        def wrap(*a, **kw):
+            counts[idx] += 1
+            return fn(*a, **kw)
+        return wrap
+    monkeypatch.setattr(decode, "_gdn_prefill_kernels", lambda: (counted(0, prework_k), counted(1, norm_k)))
+    monkeypatch.setattr(decode, "_QWEN4_PREFILL_VERDICTS", {})
+    got = run_seq(True)
+    for a, b in zip(got, expected):
+        _assert_same(a, b)
+    assert counts == [3, 5]
+    assert decode._QWEN4_PREFILL_VERDICTS[("gdn prework", 2, 4, 128, 128, 4, False, False, dtype)] is True
+    assert decode._QWEN4_PREFILL_VERDICTS[("gdn norm gate", 4, 128, dtype, activation == "sigmoid")] is True
+    assert type(gdn) is qwen4.Qwen4ExpGatedDeltaNet and type(gdn.norm) is qwen4.Qwen4ExpRMSNormGated
+
+    if dtype == mx.bfloat16:
+        from mlx_vlm.models.qwen3_5 import language as q35_vlm
+        from mlx_vlm.models.qwen3_next import language as q3n_vlm
+        from mlx_lm.models import qwen3_5 as q35_lm, qwen3_next as q3n_lm
+        from mlx_lm.models.cache import ArraysCache as LmArraysCache
+        family_cases = [
+            (qwen4.Qwen4ExpGatedDeltaNet, ArraysCache, 2, 4, 64, 96, 2),
+            (qwen4.Qwen4ExpGatedDeltaNet, ArraysCache, 1, 1, 1152, 64, 32),
+            (q35_vlm.Qwen3_5GatedDeltaNet, ArraysCache, 2, 4, 192, 256, 32),
+            (q3n_vlm.Qwen3NextGatedDeltaNet, ArraysCache, 2, 4, 64, 256, 2),
+            (q35_lm.GatedDeltaNet, LmArraysCache, 2, 4, 64, 64, 5),
+            (q3n_lm.Qwen3NextGatedDeltaNet, LmArraysCache, 2, 4, 128, 64, 4),
+        ]
+        for cls, cache_cls, hk, hv, dk, dv, ck in family_cases:
+            fcfg = SimpleNamespace(
+                hidden_size = 256, linear_num_key_heads = hk, linear_num_value_heads = hv,
+                linear_key_head_dim = dk, linear_value_head_dim = dv, linear_conv_kernel_dim = ck,
+                rms_norm_eps = 1e-6, output_gate_type = activation, hidden_act = "silu",
+                num_key_value_heads = hk, num_attention_heads = hv,
+            )
+            mod = cls(fcfg)
+            mod.update(nn.utils.tree_map(lambda t: mx.random.normal(t.shape) * 0.1, mod.parameters()))
+            mod.set_dtype(dtype); mod.eval()
+            xf = (mx.random.normal((1, 40, 256)) * 0.4).astype(dtype)
+            cf_ref, cf_got = cache_cls(2), cache_cls(2)
+            yf_ref = mod(xf, cache = cf_ref)
+            before = list(counts)
+            with decode.fused_qwen4_prefill(mod):
+                assert hasattr(type(mod), "_unsloth_qwen4_prefill_native")
+                assert hasattr(type(mod.norm), "_unsloth_qwen4_prefill_native")
+                yf_got = mod(xf, cache = cf_got)
+                yf_got2 = mod(xf, cache = cf_got)
+            yf_ref2 = mod(xf, cache = cf_ref)
+            mx.eval(yf_ref, yf_ref2, yf_got, yf_got2, cf_ref[0], cf_ref[1], cf_got[0], cf_got[1])
+            assert counts[0] >= before[0] + 2 and counts[1] >= before[1] + 2
+            _assert_same((yf_got, yf_got2, cf_got[0], cf_got[1]), (yf_ref, yf_ref2, cf_ref[0], cf_ref[1]))
+            assert type(mod) is cls
+
+    dec_cm, pre_cm = decode.fused_decode_conv_silu(gdn), decode.fused_qwen4_prefill(gdn)
+    dec_cm.__enter__()
+    pre_cm.__enter__()
+    dec_cm.__exit__(None, None, None)
+    assert hasattr(type(gdn), "_unsloth_qwen4_prefill_native") and not hasattr(type(gdn), "_unsloth_decode_conv")
+    pre_cm.__exit__(None, None, None)
+    assert type(gdn) is qwen4.Qwen4ExpGatedDeltaNet and type(gdn.norm) is qwen4.Qwen4ExpRMSNormGated
+
+    if dtype == mx.bfloat16:
+        orig_proj = gdn.in_proj_qkv
+        gdn.in_proj_qkv = lambda inp: orig_proj(inp).astype(mx.float32)
+        try:
+            c_ref, c_got = ArraysCache(2), ArraysCache(2)
+            y_ref = gdn(x0, cache = c_ref)
+            before_pre = counts[0]
+            with decode.fused_qwen4_prefill(gdn):
+                y_got = gdn(x0, cache = c_got)
+            mx.eval(y_ref, y_got, c_ref.state, c_got.state)
+            assert counts[0] == before_pre
+            assert c_got[0].dtype == mx.float32
+            _assert_same((y_got, c_got.state), (y_ref, c_ref.state))
+        finally:
+            gdn.in_proj_qkv = orig_proj
 
 
 def _qwen4_read(combine = True, lowrank = 160, bits = 4, group_size = 32, dtype = mx.bfloat16):

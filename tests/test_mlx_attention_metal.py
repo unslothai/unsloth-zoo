@@ -61,6 +61,7 @@ from unsloth_zoo.mlx.attention import (
     _probe_cases,
     dequantized_sdpa,
     dequantizing_is_smaller,
+    fast_prefill_attention,
     fast_prefill_supported,
     forced_padding_row_bytes,
     fused_kernel_exists,
@@ -73,8 +74,11 @@ from unsloth_zoo.mlx.attention import (
     probe_draft_attention,
     probe_invariant_attention,
     probe_fast_prefill,
+    probe_index_scores,
     probe_simd_prefill,
     quantized_sdpa_over,
+    score_and_select_blocks,
+    score_and_select_supported,
     select_blocks,
     simd_prefill_attention,
     simd_prefill_supported,
@@ -1092,23 +1096,201 @@ def test_qsa_block_selection_refuses_a_zero_budget():
         select_blocks(scores, complete, 0, 128)
 
 
+def test_qsa_score_and_select_blocks_nax(monkeypatch):
+    from unsloth_zoo.mlx import attention as qsa_attn
+    q, k = mx.zeros((1, 4, 64, 128), mx.bfloat16), mx.zeros((1, 1, 600, 128), mx.bfloat16)
+    assert score_and_select_supported(q, k, 512) == nax.nax_available()
+    assert not score_and_select_supported(q[:, :, :63], k, 512) and not score_and_select_supported(q, k[:, :, :512], 512)
+    assert not score_and_select_supported(mx.zeros((1, 4, 64, 256), mx.bfloat16), mx.zeros((1, 1, 128, 256), mx.bfloat16), 64)
+    assert not qsa_attn.score_and_select_shape_supported(32, 64, 64, 8, mx.bfloat16) and qsa_attn.INDEX_SCORES_PROBE_KEY == nax._source_probe_key("qsa_index_scores", qsa_attn.__file__)
+    with pytest.raises(ValueError, match = "heads"):
+        select_blocks(mx.zeros((1, 32, 2, 16)), mx.full((1, 2), 16, mx.int32), 4, 64)
+    # 12-head 1-ULP tie: MLX col_reduce_small pairs heads 1 and 9 in lane 1 (2^24 + 2 > 2^24), unlike sequential order.
+    q12, k12 = mx.zeros((1, 12, 64, 64), mx.bfloat16), mx.zeros((1, 1, 4, 64), mx.bfloat16)
+    q12 = q12.at[:, 0, :, 0].add(4096.0).at[:, 1, :, 1].add(1.0).at[:, 9, :, 1].add(1.0)
+    k12 = k12.at[:, :, :2, 0].add(4096.0).at[:, :, 0, 1].add(1.0)
+    s12, c12 = q12.astype(mx.float32) @ k12.astype(mx.float32).transpose(0, 1, 3, 2), mx.full((1, 64), 4, mx.int32)
+    stock12 = mx.argpartition(mx.sum(mx.maximum(s12, 0.0), axis = 1) / 8.0, -1, axis = -1)[..., -1:]
+    assert mx.all(stock12 == 0).item() and mx.array_equal(select_blocks(s12, c12, 1, 64), stock12).item()
+    if not nax.nax_available():
+        pytest.skip("needs the neural accelerators")
+    probe_index_scores()
+    assert mx.array_equal(score_and_select_blocks(q12, k12, c12, 1, 64), stock12).item()
+    with pytest.raises(ValueError, match = "heads"):
+        score_and_select_blocks(mx.zeros((1, 32, 64, 64), mx.bfloat16), mx.zeros((1, 1, 16, 64), mx.bfloat16), c12, 4, 64)
+    q2 = mx.random.normal((2, 4, 130, 128), key = mx.random.key(41)).astype(mx.float16)
+    k2 = mx.random.normal((2, 1, 600, 128), key = mx.random.key(42)).astype(mx.float16)
+    comp = mx.stack([mx.linspace(520, 599, 130).astype(mx.int32), mx.linspace(599, 525, 130).astype(mx.int32)])
+    ref = select_blocks(q2.astype(mx.float32) @ k2.astype(mx.float32).transpose(0, 1, 3, 2), comp, 512, 128)
+    with monkeypatch.context() as mp:
+        mp.setattr(qsa_attn, "_INDEX_KEYS_MAX_ELEMS", 64 * 600)
+        got = score_and_select_blocks(q2, k2, comp, 512, 128)
+    assert mx.min(mx.mean((mx.sort(got, axis = -1) == mx.sort(ref, axis = -1)).astype(mx.float32), axis = -1)).item() >= 0.98
+    for B, H, D, L, P, topk, dtype in ((1, 1, 64, 65, 130, 32, mx.bfloat16), (2, 12, 192, 67, 150, 48, mx.float16), (1, 4, 240, 64, 140, 64, mx.bfloat16)):
+        qg, kg = mx.random.normal((B, H, L, D), key = mx.random.key(H + D)).astype(dtype), mx.random.normal((B, 1, P, D), key = mx.random.key(P + D)).astype(dtype)
+        assert score_and_select_supported(qg, kg, topk)
+        cg = mx.broadcast_to(mx.arange(P - L + 1, P + 1, dtype = mx.int32)[None], (B, L))
+        gg, rg = score_and_select_blocks(qg, kg, cg, topk, D), select_blocks(qg.astype(mx.float32) @ kg.astype(mx.float32).transpose(0, 1, 3, 2), cg, topk, D)
+        assert mx.min(mx.mean((mx.sort(gg, axis = -1) == mx.sort(rg, axis = -1)).astype(mx.float32), axis = -1)).item() >= 0.95
+
+
+def _qsa_attn(h = 4, d = 128, budget = 256, dtype = mx.bfloat16):
+    from mlx_vlm.models.qwen4_exp import language as qwen4
+    cfg = qwen4.TextConfig(
+        model_type = "qwen4_exp", hidden_size = 256, num_hidden_layers = 1, num_attention_heads = 4,
+        num_key_value_heads = 2, head_dim = 64, vocab_size = 64, linear_num_value_heads = 4,
+        linear_num_key_heads = 2, linear_key_head_dim = 64, linear_value_head_dim = 64, linear_conv_kernel_dim = 4,
+        num_experts = 2, num_experts_per_tok = 1, shared_expert_intermediate_size = 128, moe_intermediate_size = 128,
+        rms_norm_eps = 1e-6, max_position_embeddings = 4096, indexer_n_heads = h, indexer_kv_heads = 1,
+        indexer_head_dim = d, indexer_budget = budget, indexer_compress_ratio = 4,
+    )
+    attn = qwen4.Qwen4ExpAttention(cfg)
+    attn.set_dtype(dtype); attn.eval()
+    return qwen4, attn
+
+
+def test_qsa_trivial_prefix_skips_scoring_and_uses_causal_sdpa(monkeypatch):
+    from types import SimpleNamespace
+    from unsloth_zoo.mlx import attention as qsa_attn, inference as decode
+    qwen4, attn = _qsa_attn(budget = 512)
+    x = mx.random.normal((1, 80, 256), key = mx.random.key(51)).astype(mx.bfloat16)
+    ref_out, ref_sel = attn(x, mask = "causal", cache = qwen4.QSAKVCache()), attn.indexer.select(x, qwen4.QSAKVCache(), None)
+    sdpa_calls, orig_sdpa = [], mx.fast.scaled_dot_product_attention
+    monkeypatch.setattr(qsa_attn, "select_blocks", lambda *a, **kw: pytest.fail("select_blocks should not run"))
+    monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", lambda *a, **kw: sdpa_calls.append(kw.get("mask")) or orig_sdpa(*a, **kw))
+    monkeypatch.setattr(decode, "_QSA_VERDICTS", {})
+    with decode.fused_qsa_attention(attn), decode.fast_qsa_prefill(attn):
+        got_off = attn(x, mask = "causal", cache = qwen4.QSAKVCache())
+        assert sdpa_calls == []
+        tok = decode._INT8_PREFILL_CHECKS.set([])
+        try: got_out = attn(x, mask = "causal", cache = qwen4.QSAKVCache())
+        finally: decode._INT8_PREFILL_CHECKS.reset(tok)
+        got_sel = attn.indexer.select(x, qwen4.QSAKVCache(), None)
+    assert sdpa_calls == ["causal"] and mx.array_equal(got_sel.selected_blocks, mx.sort(ref_sel.selected_blocks, axis = -1)).item()
+    assert max(mx.abs(g.astype(mx.float32) - ref_out.astype(mx.float32)).max().item() for g in (got_off, got_out)) <= 2e-2
+    x_idx, x_tail = (mx.random.normal((1, n, 256), key = mx.random.key(k)).astype(mx.bfloat16) for n, k in ((496, 52), (16, 53)))
+    def _ahead():
+        c = qwen4.QSAKVCache(); attn.indexer.select(x_idx, c, None); c.offset = 512
+        return c
+    ref_ahead = attn.indexer.select(x_tail, _ahead(), None)
+    assert mx.sort(ref_ahead.selected_blocks[0, -1]).tolist()[:4] == [0, 1, 2, 3]
+    for preset in ({}, {(4, 128, 128, False): True}):
+        monkeypatch.setattr(decode, "_QSA_VERDICTS", dict(preset))
+        with decode.fused_qsa_attention(attn), decode.fast_qsa_prefill(attn):
+            assert mx.array_equal(mx.sort(attn.indexer.select(x_tail, _ahead(), None).selected_blocks, axis = -1), mx.sort(ref_ahead.selected_blocks, axis = -1)).item()
+    x_bp, x_bv = (mx.random.normal((2, n, 256), key = mx.random.key(k)).astype(mx.bfloat16) for n, k in ((32, 56), (4, 57)))
+    for lp in ([0, 0], [0, 4]):
+        bc_ref, bc_got = qwen4.BatchQSAKVCache(lp), qwen4.BatchQSAKVCache(lp)
+        refs = (attn(x_bp, mask = "causal", cache = bc_ref), attn(x_bv, mask = "causal", cache = bc_ref), attn.indexer.select(x_bv, bc_ref, None))
+        monkeypatch.setattr(decode, "_QSA_VERDICTS", {})
+        with decode.fused_qsa_attention(attn), decode.fast_qsa_prefill(attn):
+            gots = (attn(x_bp, mask = "causal", cache = bc_got), attn(x_bv, mask = "causal", cache = bc_got), attn.indexer.select(x_bv, bc_got, None))
+        assert mx.array_equal(mx.sort(gots[2].selected_blocks, axis = -1), mx.sort(refs[2].selected_blocks, axis = -1)).item()
+        assert max(mx.abs(g.astype(mx.float32) - r.astype(mx.float32)).max().item() for g, r in zip(gots[:2], refs[:2])) <= 2e-2
+    _, attn32 = _qsa_attn(h = 32, d = 64, budget = 64)
+    x32 = mx.random.normal((1, 80, 256), key = mx.random.key(58)).astype(mx.bfloat16)
+    monkeypatch.setattr(decode, "_QSA_VERDICTS", {}); monkeypatch.setattr(decode, "_QSA_TREE_VERDICTS", {})
+    with decode.fused_qsa_attention(attn32):
+        assert attn32.indexer.select(x32, qwen4.QSAKVCache(), None).selected_blocks.shape == (1, 80, 16) and not decode._QSA_VERDICTS
+        assert decode._qsa_tree_pick_routes(32) == (False,) and decode._qsa_tree_pick_routes(4) == (False, True) and not decode._qsa_tree_kernel_picks(attn32.indexer)
+        lm32, c32 = SimpleNamespace(model = SimpleNamespace(layers = [SimpleNamespace(self_attn = attn32)])), qwen4.QSAKVCache()
+        c32.keys, c32.offset = mx.zeros((1, 2, 128, 64), mx.bfloat16), 128
+        with monkeypatch.context() as mp:
+            mp.delitem(sys.modules, "mlx_vlm.models.qwen4_exp.language")
+            decode._qsa_tree_admit(lm32, [c32], 4)
+            assert list(decode._QSA_TREE_VERDICTS) == [(decode._qsa_tree_geometry(attn32, mx.bfloat16), 4, False)] and decode.tree_verify_fits(lm32, [c32], 4)
+
+
+def test_qsa_nax_sparse_prefill_settles_multirow_verdict(monkeypatch):
+    if not nax.nax_available():
+        pytest.skip("needs the neural accelerators")
+    from unsloth_zoo.mlx import attention as qsa_attn, inference as decode
+    qwen4, attn = _qsa_attn()
+    x_pre, x_suf = (mx.random.normal((2, n, 256), key = mx.random.key(k)).astype(mx.bfloat16) for n, k in ((240, 54), (80, 55)))
+    def _resumed(mod, xp, xs):
+        c = qwen4.QSAKVCache(); mod(xp, mask = "causal", cache = c)
+        return mod.indexer.select(xs, c, None)
+    ref_sel = _resumed(attn, x_pre, x_suf)
+    eq = lambda a, b: mx.array_equal(mx.sort(a, axis = -1), mx.sort(b, axis = -1)).item()
+    nax_calls, sel_calls, bad_calls = [], [], []
+    orig_fused, orig_sel = qsa_attn.score_and_select_blocks, qsa_attn.select_blocks
+    bad_fused = lambda q, p, c, k, d: (bad_calls.append(1), mx.where(mx.arange(q.shape[2])[None, :, None] == 20, -1, orig_fused(q, p, c, k, d)))[1]
+    def _reset(v = None, fv = None):
+        monkeypatch.setattr(decode, "_QSA_VERDICTS", {} if v is None else dict(v))
+        monkeypatch.setattr(decode, "_QSA_FUSED_VERDICTS", {} if fv is None else dict(fv))
+        nax_calls.clear(); sel_calls.clear(); bad_calls.clear()
+
+    monkeypatch.setattr(qsa_attn, "score_and_select_blocks", lambda *a, **kw: nax_calls.append(1) or orig_fused(*a, **kw))
+    monkeypatch.setattr(qsa_attn, "select_blocks", lambda *a, **kw: sel_calls.append(1) or orig_sel(*a, **kw))
+    _reset()
+    with decode.fused_qsa_attention(attn), decode.fast_qsa_prefill(attn):
+        g1, g2 = _resumed(attn, x_pre, x_suf), _resumed(attn, x_pre, x_suf)
+    assert decode._QSA_VERDICTS[(4, 128, 64, False)] is True and decode._QSA_FUSED_VERDICTS[(4, 128, 64, mx.bfloat16)] is True
+    assert nax_calls == [1, 1] and sel_calls == [1] and eq(g1.selected_blocks, ref_sel.selected_blocks) and eq(g2.selected_blocks, ref_sel.selected_blocks)
+    monkeypatch.setattr(qsa_attn, "score_and_select_blocks", bad_fused); _reset()
+    with decode.fused_qsa_attention(attn), decode.fast_qsa_prefill(attn):
+        fb1, fb2 = _resumed(attn, x_pre, x_suf), _resumed(attn, x_pre, x_suf)
+    assert bad_calls == [1] and sel_calls == [1, 1] and decode._QSA_VERDICTS[(4, 128, 64, False)] is True and decode._QSA_FUSED_VERDICTS[(4, 128, 64, mx.bfloat16)] is False
+    assert eq(fb1.selected_blocks, ref_sel.selected_blocks) and eq(fb2.selected_blocks, ref_sel.selected_blocks)
+    monkeypatch.setattr(qsa_attn, "select_blocks", lambda s, c, k, d: mx.where(mx.arange(s.shape[2])[None, :, None] == 20, -1, orig_sel(s, c, k, d))); _reset()
+    with decode.fused_qsa_attention(attn), decode.fast_qsa_prefill(attn):
+        assert eq(_resumed(attn, x_pre, x_suf).selected_blocks, ref_sel.selected_blocks) and decode._QSA_VERDICTS[(4, 128, 64, False)] is False
+
+    _, attn_f32 = _qsa_attn(dtype = mx.float32)
+    c_mix, c_mix_ref = qwen4.QSAKVCache(), qwen4.QSAKVCache()
+    attn_f32(x_pre.astype(mx.float32), mask = "causal", cache = c_mix); attn_f32(x_pre.astype(mx.float32), mask = "causal", cache = c_mix_ref)
+    ref_mix = attn.indexer.select(x_suf, c_mix_ref, None)
+    monkeypatch.setattr(qsa_attn, "select_blocks", lambda *a, **kw: sel_calls.append(1) or orig_sel(*a, **kw))
+    monkeypatch.setattr(qsa_attn, "score_and_select_blocks", orig_fused); _reset({(4, 128, 64, False): True})
+    with decode.fused_qsa_attention(attn), decode.fast_qsa_prefill(attn):
+        assert eq(attn.indexer.select(x_suf, c_mix, None).selected_blocks, ref_mix.selected_blocks) and sel_calls == [1] and decode._QSA_FUSED_VERDICTS == {}
+    c_pre = qwen4.QSAKVCache(); attn(x_pre, mask = "causal", cache = c_pre); qk_suf = attn.indexer.index_qk_proj(x_suf)
+    mx.eval(c_pre.index_keys, c_pre.index_position_ids, c_pre.index_block_keys, qk_suf); sel_calls.clear()
+    def _compiled(qk_in):
+        c = qwen4.QSAKVCache()
+        c.offset, c.index_keys, c.index_position_ids, c.index_block_keys, c.index_block_ratio = c_pre.offset, c_pre.index_keys, c_pre.index_position_ids, c_pre.index_block_keys, c_pre.index_block_ratio
+        return attn.indexer.select_from_projected(qk_in, c, None).selected_blocks
+    with decode.fused_qsa_attention(attn), decode.fast_qsa_prefill(attn):
+        assert eq(mx.compile(_compiled)(qk_suf), ref_sel.selected_blocks) and decode._QSA_FUSED_VERDICTS == {} and sel_calls == [1]
+
+    monkeypatch.setattr(qsa_attn, "select_blocks", orig_sel); monkeypatch.setattr(qsa_attn, "score_and_select_blocks", bad_fused)
+    for vh, vbud, vdt in ((4, 256, mx.float16), (2, 256, mx.bfloat16), (4, 128, mx.bfloat16)):
+        _, va = _qsa_attn(h = vh, budget = vbud, dtype = vdt); vref = _resumed(va, x_pre.astype(vdt), x_suf.astype(vdt))
+        _reset({(4, 128, 64, False): True}, {(4, 128, 64, mx.bfloat16): True})
+        with decode.fused_qsa_attention(va), decode.fast_qsa_prefill(va):
+            vgot = _resumed(va, x_pre.astype(vdt), x_suf.astype(vdt))
+        assert bad_calls == [1] and decode._QSA_FUSED_VERDICTS[(vh, 128, vbud // 4, vdt)] is False and eq(vgot.selected_blocks, vref.selected_blocks)
+    _, ga = _qsa_attn(h = 12, d = 96, budget = 256); _reset()
+    monkeypatch.setattr(qsa_attn, "score_and_select_blocks", lambda *a, **kw: nax_calls.append(1) or orig_fused(*a, **kw))
+    with decode.fused_qsa_attention(ga), decode.fast_qsa_prefill(ga):
+        _resumed(ga, x_pre, x_suf[:, :32])
+        assert decode._QSA_VERDICTS[(12, 96, 64, False)] is True and (12, 96, 64, mx.bfloat16) not in decode._QSA_FUSED_VERDICTS
+        _resumed(ga, x_pre, x_suf)
+    assert nax_calls == [1] and decode._QSA_FUSED_VERDICTS[(12, 96, 64, mx.bfloat16)] is True
+
+
 def test_qsa_fast_prefill_matches_fp32_attention():
     if not nax.nax_available():
         pytest.skip("needs the neural accelerators")
     probe_fast_prefill()
 
 
-@pytest.mark.parametrize("change", [None, "qwen4", "batch", "heads", "kv_heads", "width", "dtype", "topk", "block", "rows"])
+@pytest.mark.parametrize("change", [None, "qwen4", "batch", "heads", "kv_heads", "width", "dtype", "topk", "block",
+                                    "uneven", "wide_group", "bad_width", "bad_block", "fp32", "rows"])
 def test_qsa_fast_prefill_covers_only_the_measured_layout(change):
     B, H, KV, D, L, topk, block, dtype = 1, 24, 2, 256, 64, 512, 4, mx.bfloat16
     B, H, KV, D, L, topk, block, dtype = {"qwen4": (B, 16, KV, D, L, topk, block, dtype),
         "batch": (2, H, KV, D, L, topk, block, dtype), "heads": (B, 12, KV, D, L, topk, block, dtype),
         "kv_heads": (B, H, 4, D, L, topk, block, dtype), "width": (B, H, KV, 128, L, topk, block, dtype),
         "dtype": (B, H, KV, D, L, topk, block, mx.float16), "topk": (B, H, KV, D, L, 256, block, dtype),
-        "block": (B, H, KV, D, L, topk, 8, dtype), "rows": (B, H, KV, D, 63, topk, block, dtype),
+        "block": (B, H, KV, D, L, topk, 8, dtype), "uneven": (B, 24, 5, D, L, topk, block, dtype),
+        "wide_group": (B, 34, 2, D, L, topk, block, dtype), "bad_width": (B, H, KV, 96, L, topk, block, dtype),
+        "bad_block": (B, H, KV, D, L, topk, 64, dtype), "fp32": (B, H, KV, D, L, topk, block, mx.float32),
+        "rows": (B, H, KV, D, 63, topk, block, dtype),
     }.get(change, (B, H, KV, D, L, topk, block, dtype))
     queries, keys = mx.zeros((B, H, L, D), dtype), mx.zeros((B, KV, 4096, D), dtype)
-    assert fast_prefill_supported(queries, keys, mx.zeros((B, L, topk), mx.int32), block) == (change in (None, "qwen4"))
+    covered = change not in ("dtype", "uneven", "wide_group", "bad_width", "bad_block", "fp32", "rows")
+    assert fast_prefill_supported(queries, keys, mx.zeros((B, L, topk), mx.int32), block) == covered
 
 
 def test_qsa_prefill_reference_matches_mlx_vlm():
@@ -1121,6 +1303,63 @@ def test_qsa_prefill_reference_matches_mlx_vlm():
 
 def test_qsa_simd_prefill_matches_fp32_attention():
     probe_simd_prefill()
+
+
+def test_qsa_prefill_paired_odd_and_empty_rows():
+    L, N = 65, 4101
+    q = mx.random.normal((1, 16, L, 256), key = mx.random.key(11)).astype(mx.bfloat16)
+    k = mx.random.normal((1, 2, N, 256), key = mx.random.key(12)).astype(mx.bfloat16)
+    v = mx.random.normal((1, 2, N, 256), key = mx.random.key(13)).astype(mx.bfloat16)
+    ends = mx.arange(N - L + 1, N + 1, dtype = mx.int32)[None]
+    complete = ends // 4
+    scores = mx.random.uniform(shape = (1, L, N // 4), key = mx.random.key(14))
+    picks = mx.argpartition(scores, kth = -512, axis = -1)[..., -512:].astype(mx.int32)
+    picks = mx.where(picks < complete[..., None], picks, -1)
+    row = mx.arange(L)[None, :, None]
+    picks = mx.where((row == 0) | (row == 3), -1, picks)
+    ends = mx.where((mx.arange(L)[None, :] == 0) | (mx.arange(L)[None, :] == 3), 0, ends)
+    ref = _fp32_prefill(q, k, v, picks, ends, 256 ** -0.5)
+    got_simd = simd_prefill_attention(q, k, v, picks, ends, 256 ** -0.5)
+    _assert_rounding_close(got_simd, ref, (16, L, "simd"))
+    if nax.nax_available():
+        got_fast = fast_prefill_attention(q, k, v, picks, ends, 256 ** -0.5)
+        _assert_rounding_close(got_fast, ref, (16, L, "fast"))
+
+
+@pytest.mark.parametrize("B, H, KV, D, bs, topk, dtype", [
+    (2, 4, 4, 64, 1, 32, mx.bfloat16),
+    (2, 16, 4, 128, 2, 48, mx.float16),
+    (1, 24, 2, 192, 4, 64, mx.bfloat16),
+    (1, 16, 4, 128, 8, 32, mx.bfloat16),
+    (1, 8, 2, 128, 8, 32, mx.float16),
+    (1, 32, 2, 128, 16, 24, mx.bfloat16),
+    (2, 8, 2, 64, 32, 16, mx.bfloat16),
+    (1, 8, 2, 128, 64, 8, mx.float16),
+])
+def test_qsa_prefill_generalized_shapes_match_fp32(B, H, KV, D, bs, topk, dtype):
+    L = 65
+    N = max(L + 16, bs * (topk + 20) + (bs // 2 or 1))
+    q = mx.random.normal((B, H, L, D), key = mx.random.key(B + H + D)).astype(dtype)
+    k = mx.random.normal((B, KV, N, D), key = mx.random.key(B + KV + bs)).astype(dtype)
+    v = mx.random.normal((B, KV, N, D), key = mx.random.key(B + topk + D)).astype(dtype)
+    ends = mx.broadcast_to(mx.arange(N - L + 1, N + 1, dtype = mx.int32)[None], (B, L))
+    complete = ends // bs
+    scores = mx.random.uniform(shape = (B, L, N // bs), key = mx.random.key(7))
+    picks = mx.argpartition(scores, kth = -topk, axis = -1)[..., -topk:].astype(mx.int32)
+    picks = mx.where(picks < complete[..., None], picks, -1)
+    ref = _fp32_prefill(q, k, v, picks, ends, D ** -0.5, block_size = bs)
+    assert simd_prefill_supported(q, k, picks, bs, v)
+    _assert_rounding_close(simd_prefill_attention(q, k, v, picks, ends, D ** -0.5, block_size = bs), ref, (B, H, D, bs, "simd"))
+    nax_ok = dtype == mx.bfloat16 and bs in (4, 8, 16, 32)
+    assert fast_prefill_supported(q, k, picks, bs, v) == nax_ok
+    if nax_ok and nax.nax_available():
+        from mlx_vlm.models.qwen4_exp.qsa_kernel import qsa_sparse_attention
+        got_fast = fast_prefill_attention(q, k, v, picks, ends, D ** -0.5, block_size = bs)
+        got_stock = qsa_sparse_attention(q, k, v, picks, ends, scale = D ** -0.5, block_size = bs)
+        _assert_rounding_close(got_fast, ref, (B, H, D, bs, "fast"))
+        err_fast, err_stock = mx.abs(got_fast.astype(mx.float32) - ref), mx.abs(got_stock.astype(mx.float32) - ref)
+        assert mx.sqrt(mx.mean(err_fast * err_fast)).item() <= 1.05 * mx.sqrt(mx.mean(err_stock * err_stock)).item() + 1e-6
+        assert err_fast.max().item() <= 2.0 * err_stock.max().item() + 1e-5
 
 
 @pytest.mark.parametrize("heads, topk", [(4, 512), (32, 512), (24, 256)])
@@ -1136,18 +1375,19 @@ def test_qsa_simd_prefill_matches_other_query_groups(heads, topk):
     assert mx.abs(got - native).max().item() <= 0.02 * mx.abs(native).max().item()
 
 
-@pytest.mark.parametrize("change", [None, "group", "topk", "batch", "uneven", "wide_group", "width", "dtype", "block",
-                                    "rows"])
+@pytest.mark.parametrize("change", [None, "group", "topk", "batch", "width", "dtype", "block",
+                                    "uneven", "wide_group", "bad_width", "bad_block", "fp32", "rows"])
 def test_qsa_simd_prefill_covers_query_groups_up_to_16(change):
     B, H, KV, D, L, topk, block, dtype = {
         "group": (1, 8, 1, 256, 64, 512, 4, mx.bfloat16), "topk": (1, 24, 2, 256, 64, 256, 4, mx.bfloat16),
-        "batch": (2, 24, 2, 256, 64, 512, 4, mx.bfloat16), "uneven": (1, 24, 5, 256, 64, 512, 4, mx.bfloat16),
-        "wide_group": (1, 34, 2, 256, 64, 512, 4, mx.bfloat16), "width": (1, 24, 2, 128, 64, 512, 4, mx.bfloat16),
+        "batch": (2, 24, 2, 256, 64, 512, 4, mx.bfloat16), "width": (1, 24, 2, 128, 64, 512, 4, mx.bfloat16),
         "dtype": (1, 24, 2, 256, 64, 512, 4, mx.float16), "block": (1, 24, 2, 256, 64, 512, 8, mx.bfloat16),
-        "rows": (1, 24, 2, 256, 63, 512, 4, mx.bfloat16),
+        "uneven": (1, 24, 5, 256, 64, 512, 4, mx.bfloat16), "wide_group": (1, 34, 2, 256, 64, 512, 4, mx.bfloat16),
+        "bad_width": (1, 24, 2, 48, 64, 512, 4, mx.bfloat16), "bad_block": (1, 24, 2, 256, 64, 512, 6, mx.bfloat16),
+        "fp32": (1, 24, 2, 256, 64, 512, 4, mx.float32), "rows": (1, 24, 2, 256, 63, 512, 4, mx.bfloat16),
     }.get(change, (1, 24, 2, 256, 64, 512, 4, mx.bfloat16))
     queries, keys = mx.zeros((B, H, L, D), dtype), mx.zeros((B, KV, 4096, D), dtype)
-    covered = change in (None, "group", "topk")
+    covered = change not in ("uneven", "wide_group", "bad_width", "bad_block", "fp32", "rows")
     assert simd_prefill_supported(queries, keys, mx.zeros((B, L, topk), mx.int32), block) == covered
 
 

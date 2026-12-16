@@ -100,6 +100,16 @@ def _class_namespace(cls):
     return vars(cls)
 
 
+def _loaded_module(name):
+    module = sys.modules.get(name)
+    if module is not None:
+        return module
+    parent_name, _, child = name.rpartition(".")
+    parent = _loaded_module(parent_name) if parent_name else None
+    attr = getattr(parent, child, None) if parent is not None else None
+    return attr if isinstance(attr, ModuleType) else None
+
+
 def _resolved_bindings(contract, *, report=True):
     """Resolve a `{module: {dotted name: fingerprint}}` contract, None pinning the name not the body.
 
@@ -112,7 +122,7 @@ def _resolved_bindings(contract, *, report=True):
     """
     holds, found = True, {}
     for module_name, names in contract.items():
-        module = sys.modules.get(module_name)
+        module = _loaded_module(module_name)
         if module is None:
             continue  # never imported, so no model instance can use it
         for path, expected in names.items():
@@ -352,7 +362,7 @@ _MOE_SWITCH_GLU_CALLS = {
 def _moe_switch_specs():
     specs = {}
     for path, switch_glu_call in _MOE_SWITCH_GLU_CALLS.items():
-        native = sys.modules.get(path)
+        native = _loaded_module(path)
         if native is None or not hasattr(native, "QuantizedSwitchLinear"):
             continue
         contract = dict(_MOE_GATE_UP_FUNCTIONS, **{"SwitchGLU.__call__": switch_glu_call})
@@ -531,6 +541,39 @@ class _PackedMoEGateUp:
             result = result + mx.expand_dims(self.arrays["bias"][indices], -2)
         return mx.split(result, 2, axis = -1)
 
+    def project_activated(self, x, indices, sorted_indices, token_rows, activation):
+        if "bias" not in self.arrays and _is_plain_swiglu(activation):
+            group_size, bits, mode = self.metadata
+            call = (self.gate, x, self.arrays["weight"], self.arrays["scales"], self.arrays.get("biases"), indices,
+                    sorted_indices, group_size, bits, mode, None, token_rows)
+            result = _nax_int8_prefill_gather(*call)
+            if result is not None:
+                x_gate, x_up = mx.split(result, 2, axis = -1)
+                return activation(x_up, x_gate)
+            result = _nax_sorted_gather(*call, swiglu = True, activation = activation)
+            if result is not None:
+                return result
+        x_gate, x_up = self.project(x, indices, sorted_indices, token_rows)
+        return activation(x_up, x_gate)
+
+
+_SWIGLU_CONTRACT = {
+    path: {"SwiGLU.__call__": "b6e81906a2a7d4c9", "swiglu": "bc9e3d24f39fe8b1"}
+    for path in ("mlx_lm.models.switch_layers", "mlx_vlm.models.switch_layers")
+}
+
+
+def _is_plain_swiglu(activation):
+    cls = type(activation)
+    if getattr(activation, "limit", None) or "__call__" in vars(activation):
+        return False
+    for path, spec in _SWIGLU_CONTRACT.items():
+        mod = _loaded_module(path)
+        base = getattr(mod, "SwiGLU", None) if mod is not None else None
+        if base is not None and isinstance(activation, base) and cls.__call__ is base.__call__:
+            return _resolved_bindings({path: spec}, report = False) is not None
+    return False
+
 
 # mlx-vlm's short-sequence gate/up kernel copied a pack's strided views whole per call; this variant reads each expert
 # at the stride of the array it is given.
@@ -546,7 +589,7 @@ _STRIDED_GATE_UP = contextvars.ContextVar("unsloth_strided_gate_up", default = F
 
 @functools.cache
 def _strided_gate_up_kernel(bits, dtype, length, k_size, n_size, top_k, group_size):
-    fast_ops = sys.modules["mlx_vlm.models.fast_ops"]
+    fast_ops = _loaded_module("mlx_vlm.models.fast_ops")
     source = fast_ops._affine_source(fast_ops._AFFINE5_SWITCH_GATE_UP_SOURCE, bits)
     for old, new in _STRIDED_GATE_UP_EDITS:
         if source.count(old) != 1:
@@ -640,8 +683,8 @@ def _fused_moe_gate_up_class(original_class, projection_type, scatter_unsort, de
                 order = mx.argsort(indices.flatten())
                 inv_order = mx.argsort(order)
                 x, idx, token_rows = x.flatten(0, -3), indices.flatten()[order], order // indices.shape[-1]
-            x_gate, x_up = packed.project(x, idx, do_sort, token_rows)
-            x = self.down_proj(self.activation(x_up, x_gate), idx, sorted_indices = do_sort)
+            x = self.down_proj(packed.project_activated(x, idx, do_sort, token_rows, self.activation), idx,
+                               sorted_indices = do_sort)
             if do_sort:
                 x = scatter_unsort(x, inv_order, indices.shape)
             return x.squeeze(-2)
@@ -654,9 +697,9 @@ def _fused_moe_gate_up_class(original_class, projection_type, scatter_unsort, de
                 return None
             order = mx.argsort(indices.flatten())
             x, idx, token_rows = mx.expand_dims(x, (-2, -3)).flatten(0, -3), indices.flatten()[order], order // indices.shape[-1]
-            x_gate, x_up = packed.project(x, idx, True, token_rows)
+            activated = packed.project_activated(x, idx, True, token_rows, self.activation)
             inv_order = mx.argsort(order)
-            return self.down_proj(self.activation(x_up, x_gate), idx, sorted_indices = True), inv_order
+            return self.down_proj(activated, idx, sorted_indices = True), inv_order
 
         _MOE_GATE_UP_CLASSES[key] = type(
             f"_FusedMoEGateUp{original_class.__name__}", (original_class,),
@@ -1125,8 +1168,8 @@ _DECODE_STEP_VERDICTS = {}
 
 def _decode_step_contract(base):
     """The functions the decode step of `base` calls, when it decodes through the pinned bodies, else None."""
-    language, source = (sys.modules.get(f"mlx_vlm.models.qwen3_5.{name}") for name in ("language", "gated_delta"))
-    cache = sys.modules.get("mlx_vlm.models.cache")
+    language, source = (_loaded_module(f"mlx_vlm.models.qwen3_5.{name}") for name in ("language", "gated_delta"))
+    cache = _loaded_module("mlx_vlm.models.cache")
     if language is None or source is None or cache is None or os.environ.get("UNSLOTH_MLX_FUSED_GDN_DECODE") == "0":
         return None
     layer = language.Qwen3_5GatedDeltaNet
@@ -1165,7 +1208,8 @@ def _decode_step_route(language, bound, update, update_window, update_recurrent,
                 or getattr(type(cache), "update_window", None) is not update_window
                 or getattr(type(cache), "update_recurrent", None) is not update_recurrent
                 or any(name in getattr(cache, "__dict__", ()) for name in ("update_window", "update_recurrent"))
-                or type(self.norm).__call__ is not norm_call or not _bindings_intact(bindings)):
+                or getattr(type(self.norm), "_unsloth_qwen4_prefill_native", type(self.norm)).__call__ is not norm_call
+                or not _bindings_intact(bindings)):
             return None
         B, K, Dk, Dv = inputs.shape[0], self.conv_kernel_size, self.head_k_dim, self.head_v_dim
         conv_state, state = cache[0], cache[1]
@@ -1345,16 +1389,20 @@ def fused_decode_conv_silu(model, *, _modules = None):
             if scopes > 1:
                 module._unsloth_decode_scopes = scopes - 1
                 continue
-            if type(module) is getattr(module, "_unsloth_decode_patched", None):
-                module.__class__ = module._unsloth_decode_native
+            patched = getattr(module, "_unsloth_decode_patched", None)
+            native = getattr(module, "_unsloth_decode_native", None)
+            if type(module) is patched:
+                module.__class__ = native
+            elif getattr(type(module), "_unsloth_qwen4_prefill_native", None) is patched and native is not None:
+                module.__class__ = _gdn_prefill_class(native, getattr(type(module), "_unsloth_gdn_prefill_spec", None))
             for name in ("_unsloth_decode_scopes", "_unsloth_decode_native",
                          "_unsloth_decode_patched", "_unsloth_decode_step_weight"):
                 module.__dict__.pop(name, None)
 
 
 # The generic kernel builder is pinned because the packed kernel repeats its arithmetic.
-_GATED_DELTA_BODIES = {"gated_delta_kernel": "84cd89879cc05264", "_make_gated_delta_kernel": "d3141d83bfd26d47",
-                       "_gated_delta_kernel": None}
+_GATED_DELTA_BODIES = {"gated_delta_kernel": ("84cd89879cc05264", "69c266eb1eb1f511", "b3c0d1efbae58a80"),
+                       "_make_gated_delta_kernel": "d3141d83bfd26d47", "_gated_delta_kernel": None}
 _GATED_DELTA_CONTRACT = {"mlx_vlm.models.qwen3_5.gated_delta": _GATED_DELTA_BODIES,
                          "mlx_lm.models.gated_delta": _GATED_DELTA_BODIES}
 _GATED_DELTA_LOCK = RLock()
@@ -1461,6 +1509,203 @@ def _packed_gated_delta_kernel():
         return None
 
 
+_GATED_DELTA_PIPELINED_MIN_T = 64
+_GATED_DELTA_PIPE_TB = 12
+_GATED_DELTA_PIPE_DB = 16
+_GATED_DELTA_PIPE_THREADS = _GATED_DELTA_PIPE_DB * 8
+_GATED_DELTA_PIPE_MAX_DK = 256
+
+
+def _gdn_pipe_load_vec(arr, dst, t):
+    return (f'_Pragma("clang loop unroll(full)")\n'
+            f'for (int i = 0; i < V; ++i) {dst}[i] = float4(*(const threadgroup vec<InT, 4>*)(&{arr}[{t}][4 * (seg + 8 * i)]));\n')
+
+
+def _gdn_pipe_reduce_q(t):
+    return ("{\nfloat yq = pq_prev;\n"
+            "yq += simd_shuffle_down(yq, 4);\nyq += simd_shuffle_down(yq, 2);\nyq += simd_shuffle_down(yq, 1);\n"
+            f"if (seg == 0 && dv_ok) y_s[{t}][rg] = static_cast<InT>(yq);\n}}\n")
+
+
+def _gdn_pipe_reduce_q4(s0):
+    return ("{\nconst bool qb2 = (seg & 4) != 0, qb1 = (seg & 2) != 0;\n"
+            "float qa = qb2 ? pq4[2] : pq4[0];\nfloat qb = qb2 ? pq4[3] : pq4[1];\n"
+            "qa += simd_shuffle_xor(qb2 ? pq4[0] : pq4[2], 4);\n"
+            "qb += simd_shuffle_xor(qb2 ? pq4[1] : pq4[3], 4);\n"
+            "float qx = qb1 ? qb : qa;\n"
+            "qx += simd_shuffle_xor(qb1 ? qa : qb, 2);\nqx += simd_shuffle_xor(qx, 1);\n"
+            f"if ((seg & 1) == 0 && dv_ok) y_s[{s0} + (qb2 ? 2 : 0) + (qb1 ? 1 : 0)][rg] = static_cast<InT>(qx);\n}}\n")
+
+
+def _gdn_pipe_step(t, load_next, reduce_prev):
+    nxt = (_gdn_pipe_load_vec("k_s", "k_next", f"({t}) + 1")
+           + f"g_next = g_s[({t}) + 1]; b_next = b_s[({t}) + 1]; v_next = dv_ok ? v_s[({t}) + 1][rg] : 0.0f;\n")
+    code = '{\nfloat4 kc[V];\n_Pragma("clang loop unroll(full)")\nfor (int i = 0; i < V; ++i) kc[i] = k_next[i];\n'
+    code += "const float gc = g_next, bc = b_next, vc = v_next;\n"
+    if load_next is True:
+        code += nxt
+    elif load_next is not False:
+        code += f"if ({load_next}) {{\n{nxt}}}\n"
+    code += ('float2 a2 = 0.0f;\n_Pragma("clang loop unroll(full)")\nfor (int i = 0; i < V; ++i) {\n'
+             "    st[i] = st[i] * gc;\n    a2 = fma(st[i].xy, kc[i].xy, a2);\n"
+             "    a2 = fma(st[i].zw, kc[i].zw, a2);\n}\n")
+    if reduce_prev is None:
+        code += f"if (({t}) > 0) " + _gdn_pipe_reduce_q(f"({t}) - 1")
+    elif reduce_prev:
+        code += _gdn_pipe_reduce_q4(t - 4)
+    code += ("float p = a2.x + a2.y;\np += simd_shuffle_xor(p, 4);\np += simd_shuffle_xor(p, 2);\n"
+             "p += simd_shuffle_xor(p, 1);\nfloat4 qc[V];\n" + _gdn_pipe_load_vec("q_s", "qc", t)
+             + 'const float delta = (vc - p) * bc;\nfloat2 o2 = 0.0f;\n_Pragma("clang loop unroll(full)")\nfor (int i = 0; i < V; ++i) {\n'
+             "    st[i] = fma(kc[i], float4(delta), st[i]);\n"
+             "    o2 = fma(st[i].xy, qc[i].xy, o2);\n    o2 = fma(st[i].zw, qc[i].zw, o2);\n}\n")
+    code += "pq_prev = o2.x + o2.y;\n}\n" if reduce_prev is None else f"pq4[{t % 4}] = o2.x + o2.y;\n}}\n"
+    return code
+
+
+@functools.cache
+def _pipelined_gated_delta_kernel():
+    try:
+        if not mx.metal.is_available():
+            return None
+        tb, db, nt = _GATED_DELTA_PIPE_TB, _GATED_DELTA_PIPE_DB, _GATED_DELTA_PIPE_THREADS
+        full_block = "".join(
+            _gdn_pipe_step(t, t + 1 < tb, t > 0 and t % 4 == 0) for t in range(tb)) + _gdn_pipe_reduce_q4(tb - 4)
+        tail_block = "for (int t = 0; t < tt; ++t) " + _gdn_pipe_step("t", "t + 1 < tt", None) + _gdn_pipe_reduce_q("tt - 1")
+        first_ops = _gdn_pipe_load_vec("k_s", "k_next", "0") + "g_next = g_s[0]; b_next = b_s[0]; v_next = dv_ok ? v_s[0][rg] : 0.0f;\n"
+        source = f"""
+            constexpr int TB = {tb};
+            constexpr int DB = {db};
+            constexpr int NT = {nt};
+            constexpr int V = Dk / 32;
+            constexpr bool FULL_DV = (Dv % DB == 0);
+            const int tid = thread_position_in_threadgroup.x;
+            const int hv = threadgroup_position_in_grid.y;
+            const int b = threadgroup_position_in_grid.z;
+            const int hk = hv / (Hv / Hk);
+            const int dv0 = threadgroup_position_in_grid.x * DB;
+            const bool full_dv = FULL_DV || (dv0 + DB <= Dv);
+            const int dvn = full_dv ? DB : (Dv - dv0);
+            const int dvn4 = full_dv ? (DB / 4) : (dvn / 4);
+            const int rg = tid / 8;
+            const int seg = tid % 8;
+            const bool dv_ok = full_dv || (rg < dvn);
+
+            threadgroup InT k_s[TB][Dk];
+            threadgroup InT q_s[TB][Dk];
+            threadgroup float v_s[TB][DB];
+            threadgroup float g_s[TB];
+            threadgroup float b_s[TB];
+            threadgroup InT y_s[TB][DB];
+
+            const size_t krow = (size_t)Hk * Dk;
+            const size_t vrow = (size_t)Hv * Dv;
+            const device InT* k_base = k + ((size_t)b * T * Hk + hk) * Dk;
+            const device InT* q_base = q + ((size_t)b * T * Hk + hk) * Dk;
+            const device InT* v_base = v + ((size_t)b * T * Hv + hv) * Dv + dv0;
+            device InT* y_base = y + ((size_t)b * T * Hv + hv) * Dv + dv0;
+
+            float4 st[V];
+            if (dv_ok) {{
+                const device float4* S_in = (const device float4*)(
+                    state_in + (((size_t)b * Hv + hv) * Dv + dv0 + rg) * Dk);
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < V; ++i) st[i] = S_in[seg + 8 * i];
+            }} else {{
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < V; ++i) st[i] = float4(0.0f);
+            }}
+
+            constexpr int KQ4 = TB * Dk / 4;
+            constexpr int NKQ = (KQ4 + NT - 1) / NT;
+            constexpr int V4 = TB * DB / 4;
+            constexpr int NV = (V4 + NT - 1) / NT;
+            vec<InT, 4> pk[NKQ], pq[NKQ], pv[NV];
+            float pg = 0.0f, pb = 0.0f;
+            #define GDN_FETCH(T0N) {{ \\
+                const int ttn = min(TB, T - (T0N)); \\
+                for (int j = 0; j < NKQ; ++j) {{ \\
+                    const int p = tid + j * NT; \\
+                    if (p < ttn * (Dk / 4)) {{ \\
+                        const int r = p / (Dk / 4), c4 = p % (Dk / 4); \\
+                        const size_t off = (size_t)((T0N) + r) * krow + 4 * c4; \\
+                        pk[j] = *(const device vec<InT, 4>*)(k_base + off); \\
+                        pq[j] = *(const device vec<InT, 4>*)(q_base + off); \\
+                    }} \\
+                }} \\
+                for (int j = 0; j < NV; ++j) {{ \\
+                    const int p = tid + j * NT; \\
+                    if (p < ttn * dvn4) {{ \\
+                        const int r = full_dv ? (p / (DB / 4)) : (p / dvn4), c4 = full_dv ? (p % (DB / 4)) : (p % dvn4); \\
+                        pv[j] = *(const device vec<InT, 4>*)(v_base + (size_t)((T0N) + r) * vrow + 4 * c4); \\
+                    }} \\
+                }} \\
+                if (tid < ttn) {{ \\
+                    pg = g[((size_t)b * T + (T0N) + tid) * Hv + hv]; \\
+                    pb = static_cast<float>(beta[((size_t)b * T + (T0N) + tid) * Hv + hv]); \\
+                }} \\
+            }}
+            GDN_FETCH(0)
+
+            float4 k_next[V];
+            float g_next = 0.0f, b_next = 0.0f, v_next = 0.0f, pq_prev = 0.0f;
+            float pq4[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+            for (int t0 = 0; t0 < T; t0 += TB) {{
+                const int tt = min(TB, T - t0);
+                for (int j = 0; j < NKQ; ++j) {{
+                    const int p = tid + j * NT;
+                    if (p < tt * (Dk / 4)) {{
+                        const int r = p / (Dk / 4), c4 = p % (Dk / 4);
+                        *(threadgroup vec<InT, 4>*)(&k_s[r][4 * c4]) = pk[j];
+                        *(threadgroup vec<InT, 4>*)(&q_s[r][4 * c4]) = pq[j];
+                    }}
+                }}
+                for (int j = 0; j < NV; ++j) {{
+                    const int p = tid + j * NT;
+                    if (p < tt * dvn4) {{
+                        const int r = full_dv ? (p / (DB / 4)) : (p / dvn4), c4 = full_dv ? (p % (DB / 4)) : (p % dvn4);
+                        *(threadgroup float4*)(&v_s[r][4 * c4]) = float4(pv[j]);
+                    }}
+                }}
+                if (tid < tt) {{ g_s[tid] = pg; b_s[tid] = pb; }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (t0 + TB < T) GDN_FETCH(t0 + TB)
+                {first_ops}
+                if (tt == TB) {{ {full_block} }} else {{ {tail_block} }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (int p = tid; p < tt * dvn4; p += NT) {{
+                    const int r = full_dv ? (p / (DB / 4)) : (p / dvn4), c4 = full_dv ? (p % (DB / 4)) : (p % dvn4);
+                    *(device vec<InT, 4>*)(y_base + (size_t)(t0 + r) * vrow + 4 * c4) =
+                        *(threadgroup vec<InT, 4>*)(&y_s[r][4 * c4]);
+                }}
+            }}
+            #undef GDN_FETCH
+
+            if (dv_ok) {{
+                device float4* S_out = (device float4*)(
+                    state_out + (((size_t)b * Hv + hv) * Dv + dv0 + rg) * Dk);
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < V; ++i) S_out[seg + 8 * i] = st[i];
+            }}
+        """
+        return mx.fast.metal_kernel(
+            name = "unsloth_gated_delta_pipelined",
+            input_names = ["q", "k", "v", "g", "beta", "state_in", "T"], output_names = ["y", "state_out"],
+            source = source)
+    except (AttributeError, TypeError):
+        return None
+
+
+def _pipelined_gated_delta(q, k, v, g, beta, state):
+    B, T, Hk, Dk = k.shape
+    Hv, Dv = v.shape[2:]
+    return _pipelined_gated_delta_kernel()(
+        inputs = [q, k, v, g, beta, state, T],
+        template = [("InT", q.dtype), ("Dk", Dk), ("Dv", Dv), ("Hk", Hk), ("Hv", Hv)],
+        grid = (_GATED_DELTA_PIPE_THREADS * -(-Dv // _GATED_DELTA_PIPE_DB), Hv, B),
+        threadgroup = (_GATED_DELTA_PIPE_THREADS, 1, 1),
+        output_shapes = [(B, T, Hv, Dv), state.shape], output_dtypes = [q.dtype, state.dtype])
+
+
 def _packed_gated_delta(q, k, v, g, beta, state):
     B, T, Hk, Dk = k.shape
     Hv, Dv = v.shape[2:]
@@ -1472,10 +1717,46 @@ def _packed_gated_delta(q, k, v, g, beta, state):
     )
 
 
-def _packed_gated_delta_route(native, bindings):
+_PIPELINED_GATED_DELTA_CALLER = ContextVar("unsloth_pipelined_gated_delta_caller", default = False)
+
+
+def _packed_gated_delta_route(native, bindings, use_packed = True):
     def gated_delta_kernel(q, k, v, g, beta, state, mask = None):
-        if (mask is not None or g.ndim != 3 or k.shape[1] < 2 or k.shape[3] != 128 or v.shape[3] % 8
+        if (mask is not None or g.ndim != 3 or k.shape[1] < 2
                 or g.dtype != mx.float32 or state.dtype != mx.float32 or not _bindings_intact(bindings)):
+            return native(q, k, v, g, beta, state, mask)
+        if (_PIPELINED_GATED_DELTA_CALLER.get() and k.shape[1] >= _GATED_DELTA_PIPELINED_MIN_T
+                and 32 <= k.shape[3] <= _GATED_DELTA_PIPE_MAX_DK and k.shape[3] % 32 == 0
+                and v.shape[3] >= 4 and v.shape[3] % 4 == 0
+                and q.dtype == k.dtype == v.dtype and q.dtype in (mx.bfloat16, mx.float16, mx.float32)
+                and v.shape[2] % k.shape[2] == 0
+                and os.environ.get("UNSLOTH_MLX_PIPELINED_GATED_DELTA", "1") != "0"
+                and _pipelined_gated_delta_kernel() is not None):
+            pkey = ("pipe", k.shape[2], k.shape[3], *v.shape[2:], q.dtype, beta.dtype)
+            pverdict = _GATED_DELTA_VERDICTS.get(pkey)
+            if pverdict:
+                return _pipelined_gated_delta(q, k, v, g, beta, state)
+            if pverdict is None:
+                stock = native(q, k, v, g, beta, state, mask)
+                cand = _pipelined_gated_delta(q, k, v, g, beta, state)
+                _staged_ready()
+                try:
+                    ok = True
+                    for a, b, rtol, atol in ((cand[0], stock[0], 0.02, 1e-3), (cand[1], stock[1], 1e-4, 1e-4)):
+                        af, bf = a.astype(mx.float32), b.astype(mx.float32)
+                        ok = ok and bool(mx.all(mx.isfinite(af)).item()) and (
+                            mx.abs(af - bf).max().item() <= rtol * mx.abs(bf).max().item() + atol)
+                    pverdict = _settled(ok)
+                except (RuntimeError, ValueError) as error:
+                    _unless_failed_buffer(error)
+                    return stock
+                _GATED_DELTA_VERDICTS[pkey] = pverdict
+                if pverdict:
+                    return cand
+                logger.warning("the pipelined gated-delta kernel disagrees with the generic one for %s; "
+                               "the packed kernel stays in use", pkey)
+                return stock
+        if not use_packed or k.shape[3] != 128 or v.shape[3] % 8:
             return native(q, k, v, g, beta, state, mask)
         key = (k.shape[2], *v.shape[2:], q.dtype, k.dtype, v.dtype, beta.dtype)
         verdict = _GATED_DELTA_VERDICTS.get(key)
@@ -1505,11 +1786,11 @@ def _gated_delta_sources(modules):
     updates = set()
     for cls in {type(module) for _, module in modules}:
         for base in cls.__mro__:
-            update = getattr(sys.modules.get(base.__module__), "gated_delta_update", None)
+            update = getattr(_loaded_module(base.__module__), "gated_delta_update", None)
             if update is not None:
                 updates.add(id(update))
     return [name for name in _GATED_DELTA_CONTRACT
-            if id(getattr(sys.modules.get(name), "gated_delta_update", None)) in updates]
+            if id(getattr(_loaded_module(name), "gated_delta_update", None)) in updates]
 
 
 @contextmanager
@@ -1525,17 +1806,26 @@ def fused_packed_gated_delta(model, *, _modules = None):
             if (os.environ.get("UNSLOTH_MLX_PACKED_GATED_DELTA", "1") != "0"
                     and not getattr(model, "_unsloth_mlx_distributed_parallel_mode", None)
                     and _packed_gated_delta_kernel() is not None):
-                for name in _gated_delta_sources(_fusion_modules(model, _modules)):
-                    namespace = vars(sys.modules[name])
+                modules = _fusion_modules(model, _modules)
+                pipe_classes = tuple(
+                    cls for spec, _ in _GDN_PREFILL_SPECS if spec.pipelined
+                    if (cls := getattr(_loaded_module(spec.module), spec.cls_name, None)) is not None)
+                has_pipelined = bool(pipe_classes) and any(isinstance(m, pipe_classes) for _, m in modules)
+                for name in _gated_delta_sources(modules):
+                    namespace = vars(_loaded_module(name))
                     held = _GATED_DELTA_SCOPES.get(name)
                     if held is None:
-                        if "_gated_delta_kernel_packed" in namespace:
+                        use_packed = "_gated_delta_kernel_packed" not in namespace
+                        if not use_packed and (not has_pipelined
+                                               or os.environ.get("UNSLOTH_MLX_PIPELINED_GATED_DELTA", "1") == "0"
+                                               or _pipelined_gated_delta_kernel() is None):
                             continue
                         bindings = _resolved_bindings({name: _GATED_DELTA_BODIES})
                         if bindings is None:
                             continue
                         native = namespace["gated_delta_kernel"]
-                        route = _packed_gated_delta_route(native, [b for b in bindings if b[2] is not native])
+                        route = _packed_gated_delta_route(native, [b for b in bindings if b[2] is not native],
+                                                          use_packed = use_packed)
                         namespace["gated_delta_kernel"] = route
                         held = _GATED_DELTA_SCOPES[name] = [0, name, namespace, native, route]
                     held[0] += 1
@@ -1562,17 +1852,74 @@ _QWEN4_PREFILL_CONTRACT = {
         "_row_invariant_quantized_projection": "75dc4975ef847716",
     },
 }
+class _GdnPrefillSpec(NamedTuple):
+    module: str
+    cls_name: str
+    call_owner: str
+    rms_qk: bool
+    eps_per_dim: bool
+    vlm_cache: bool
+    qkvz_merged: bool
+    pipelined: bool
+
+
+_GDN_PREFILL_SPECS = (
+    (_GdnPrefillSpec("mlx_vlm.models.qwen4_exp.language", "Qwen4ExpGatedDeltaNet", "mlx_vlm.models.qwen3_5.language",
+                     False, False, True, False, True),
+     {"mlx_vlm.models.qwen4_exp.language": {"Qwen4ExpGatedDeltaNet": None, "Qwen4ExpGatedDeltaNet._normalize_qk": "d228724d7745492b"},
+      "mlx_vlm.models.qwen3_5.language": {"Qwen3_5GatedDeltaNet.__call__": "f8deff65c803d4da"},
+      "mlx.nn": {"silu": "78867fdb7e42731c", "Conv1d.__call__": "e6c4e02415104dd1"}}),
+    (_GdnPrefillSpec("mlx_vlm.models.qwen3_5.language", "Qwen3_5GatedDeltaNet", "mlx_vlm.models.qwen3_5.language",
+                     True, True, True, False, False),
+     {"mlx_vlm.models.qwen3_5.language": {"Qwen3_5GatedDeltaNet": None, "Qwen3_5GatedDeltaNet.__call__": "f8deff65c803d4da",
+                                          "Qwen3_5GatedDeltaNet._normalize_qk": "f23945a25dd3df5f"},
+      "mlx.nn": {"silu": "78867fdb7e42731c", "Conv1d.__call__": "e6c4e02415104dd1"}}),
+    (_GdnPrefillSpec("mlx_vlm.models.qwen3_next.language", "Qwen3NextGatedDeltaNet", "mlx_vlm.models.qwen3_next.language",
+                     True, False, False, True, False),
+     {"mlx_vlm.models.qwen3_next.language": {"Qwen3NextGatedDeltaNet": None, "Qwen3NextGatedDeltaNet.__call__": "4b7531d9eddc4f1d"},
+      "mlx.nn": {"silu": "78867fdb7e42731c", "Conv1d.__call__": "e6c4e02415104dd1"}}),
+    (_GdnPrefillSpec("mlx_lm.models.qwen3_5", "GatedDeltaNet", "mlx_lm.models.qwen3_5",
+                     True, True, False, False, False),
+     {"mlx_lm.models.qwen3_5": {"GatedDeltaNet": None, "GatedDeltaNet.__call__": "0d6f97f05c2abfdc",
+                                "normalize_qk": "b39c1a91ede917c4"},
+      "mlx.nn": {"silu": "78867fdb7e42731c", "Conv1d.__call__": "e6c4e02415104dd1"}}),
+    (_GdnPrefillSpec("mlx_lm.models.qwen3_next", "Qwen3NextGatedDeltaNet", "mlx_lm.models.qwen3_next",
+                     True, True, False, True, False),
+     {"mlx_lm.models.qwen3_next": {"Qwen3NextGatedDeltaNet": None, "Qwen3NextGatedDeltaNet.__call__": "e9d6aae0d2a27411",
+                                   "normalize_qk": "b39c1a91ede917c4"},
+      "mlx.nn": {"silu": "78867fdb7e42731c", "Conv1d.__call__": "e6c4e02415104dd1"}}),
+)
+_GDN_NORM_PREFILL_SPECS = (
+    ("mlx_vlm.models.qwen4_exp.language", "Qwen4ExpRMSNormGated",
+     {"mlx_vlm.models.qwen4_exp.language": {"Qwen4ExpRMSNormGated": None, "Qwen4ExpRMSNormGated.__call__": "46820c5ac7651e4c"}}),
+    ("mlx_vlm.models.qwen3_5.language", "Qwen3_5RMSNormGated",
+     {"mlx_vlm.models.qwen3_5.language": {"Qwen3_5RMSNormGated": None, "Qwen3_5RMSNormGated.__call__": "7c0c74be3b59d596",
+                                          "_precise_swiglu": "d5cc9afa38657b66"}}),
+    ("mlx_vlm.models.qwen3_next.language", "Qwen3NextRMSNormGated",
+     {"mlx_vlm.models.qwen3_next.language": {"Qwen3NextRMSNormGated": None, "Qwen3NextRMSNormGated.__call__": "837e854d8f45f21c",
+                                             "_precise_swiglu": "d5cc9afa38657b66"}}),
+    ("mlx_lm.models.qwen3_next", "Qwen3NextRMSNormGated",
+     {"mlx_lm.models.qwen3_next": {"Qwen3NextRMSNormGated": None, "Qwen3NextRMSNormGated.__call__": "8a4b8ac466a982df",
+                                   "precise_swiglu": "3738cb319d8169f1"}}),
+)
+_QWEN4_LAYER_PREFILL_CONTRACT = {
+    "mlx_vlm.models.qwen4_exp.language": {"Qwen4ExpDecoderLayer.__call__": "d723f8e559fc7d10"},
+}
 _QWEN4_PREFILL_CACHED = {"_qwen4_rms_norm": "4474fbab75e313c3", "_qwen4_hyper_pointwise": "5a6f9a76f981f7c0"}
 _QWEN4_PREFILL_LOCK = RLock()
 _QWEN4_PREFILL_VERDICTS = {}
 _QWEN4_PREFILL_BINDINGS = [None]
+_GDN_PREFILL_BINDINGS = {}
+_GDN_NORM_PREFILL_BINDINGS = {}
+_QWEN4_LAYER_PREFILL_BINDINGS = [None]
+_GDN_PREFILL_MAX_DIM = 4096
 # Below this many token rows MLX picks other reduction kernels; decode and verify widths stay native.
 _QWEN4_PREFILL_MIN_ROWS = 32
 _QWEN4_SAFE_MATH = {"math_mode": "safe"}
 
 
 def _qwen4_bindings(contract):
-    language = sys.modules.get("mlx_vlm.models.qwen4_exp.language")
+    language = _loaded_module("mlx_vlm.models.qwen4_exp.language")
     bindings = None if language is None else _resolved_bindings(contract)
     if bindings is None:
         return None
@@ -1610,21 +1957,30 @@ def _qwen4_kernels():
         return None
     pragma = "#pragma clang fp contract(off) reassociate(off)\n"
     try:
-        # MLX's simple row reduction: thread i sums 4i..4i+3 from +0, then simd_sum of threads and partials.
+        # MLX's simple row reduction: TG threads sum 4 elements per pass from +0, then simd_sum of threads and partials.
         norm = mx.fast.metal_kernel(
             name = "unsloth_qwen4_hc_norm", input_names = ["x", "w", "inv_n", "eps"], output_names = ["out"],
             compile_options = _QWEN4_SAFE_MATH, source = pragma + """
+            constexpr uint PASSES = (G + TG * 4u - 1u) / (TG * 4u);
             const uint row = threadgroup_position_in_grid.x;
             const uint t = thread_position_in_threadgroup.x;
             const uint lane = thread_index_in_simdgroup;
             const uint sg = simdgroup_index_in_threadgroup;
-            const uint weights = (row % STREAMS) * G + t * 4;
+            const uint w_stream = (row % STREAMS) * G;
             threadgroup float partial[32];
-            float y[4];
+            float y[PASSES * 4u];
             float total = 0.0f;
-            for (uint i = 0; i < 4; ++i) {
-                y[i] = float(x[size_t(row) * G + t * 4 + i]);
-                total = y[i] * y[i] + total;
+            for (uint p = 0; p < PASSES; ++p) {
+                const uint base = (p * TG + t) * 4u;
+                for (uint i = 0; i < 4u; ++i) {
+                    const uint k = base + i;
+                    if (k < G) {
+                        y[p * 4u + i] = float(x[size_t(row) * G + k]);
+                        total = y[p * 4u + i] * y[p * 4u + i] + total;
+                    } else {
+                        y[p * 4u + i] = 0.0f;
+                    }
+                }
             }
             total = simd_sum(total);
             if (sg == 0) partial[lane] = 0.0f;
@@ -1633,27 +1989,57 @@ def _qwen4_kernels():
             threadgroup_barrier(mem_flags::mem_threadgroup);
             total = simd_sum(partial[lane]);
             const float r = metal::precise::rsqrt(total * inv_n + eps);
-            for (uint i = 0; i < 4; ++i) {
-                const float gain = 1.0f + float(w[weights + i]);
-                out[size_t(row) * G + t * 4 + i] = T((y[i] * r) * gain);
+            for (uint p = 0; p < PASSES; ++p) {
+                const uint base = (p * TG + t) * 4u;
+                for (uint i = 0; i < 4u; ++i) {
+                    const uint k = base + i;
+                    if (k < G) {
+                        const float gain = 1.0f + float(w[w_stream + k]);
+                        out[size_t(row) * G + k] = T((y[p * 4u + i] * r) * gain);
+                    }
+                }
             }
             """)
         # Native small column reduction: each stream from +0 in stream order, times 1/n rounded to T.
-        mix = mx.fast.metal_kernel(
-            name = "unsloth_qwen4_hc_mix", input_names = ["up", "normed", "sigmoid", "inv_n"],
-            output_names = ["out"], compile_options = _QWEN4_SAFE_MATH, source = pragma + """
-            const uint i = thread_position_in_grid.x;
-            const size_t base = size_t(i / G) * STREAMS * G + i % G;
-            T total = T(0);
-            for (uint h = 0; h < STREAMS; ++h) {
-                const T gate = sigmoid[as_type<ushort>(up[base + h * G])];
-                const T product = gate * normed[base + h * G];
-                const T partial = product + T(0);
-                total = h == 0 ? partial : T(partial + total);
-            }
-            out[i] = total * inv_n;
-            """)
-        return norm, mix
+        unary = nax._mlx_kernel_header("unary_ops.h")
+        if unary:
+            mix = mx.fast.metal_kernel(
+                name = "unsloth_qwen4_hc_mix", input_names = ["up", "normed", "inv_n"],
+                output_names = ["out"], header = unary, source = pragma + """
+                const uint tid = thread_position_in_grid.x;
+                const uint g4 = tid % (G / 4);
+                const size_t base = size_t(tid / (G / 4)) * STREAMS * G + g4 * 4;
+                vec<T, 4> total = vec<T, 4>(T(0));
+                for (uint h = 0; h < STREAMS; ++h) {
+                    const vec<T, 4> uv = *(const device vec<T, 4>*)(up + base + h * G);
+                    const vec<T, 4> nv = *(const device vec<T, 4>*)(normed + base + h * G);
+                    for (uint k = 0; k < 4; ++k) {
+                        const T gate = Sigmoid()(uv[k]);
+                        const T product = gate * nv[k];
+                        const T partial = (as_type<ushort>(product) == 0x8000u) ? T(0) : product;
+                        total[k] = h == 0 ? partial : T(partial + total[k]);
+                    }
+                }
+                vec<T, 4> res;
+                for (uint k = 0; k < 4; ++k) res[k] = total[k] * inv_n;
+                *(device vec<T, 4>*)(out + size_t(tid) * 4) = res;
+                """, ensure_row_contiguous = True)
+        else:
+            mix = mx.fast.metal_kernel(
+                name = "unsloth_qwen4_hc_mix", input_names = ["up", "normed", "sigmoid", "inv_n"],
+                output_names = ["out"], compile_options = _QWEN4_SAFE_MATH, source = pragma + """
+                const uint i = thread_position_in_grid.x;
+                const size_t base = size_t(i / G) * STREAMS * G + i % G;
+                T total = T(0);
+                for (uint h = 0; h < STREAMS; ++h) {
+                    const T gate = sigmoid[as_type<ushort>(up[base + h * G])];
+                    const T product = gate * normed[base + h * G];
+                    const T partial = product + T(0);
+                    total = h == 0 ? partial : T(partial + total);
+                }
+                out[i] = total * inv_n;
+                """)
+        return norm, mix, bool(unary)
     except (AttributeError, TypeError, RuntimeError):
         return None
 
@@ -1664,19 +2050,337 @@ def _qwen4_rows(x):
 
 def _qwen4_hc_norm(x, weight, group, eps):
     streams = weight.size // group
+    tg = _gdn_row_tg(group, False)
     return _qwen4_kernels()[0](
         inputs = [x, weight, _qwen4_scalar(1.0 / group, mx.float32), _qwen4_scalar(eps, mx.float32)],
-        template = [("T", x.dtype), ("G", group), ("STREAMS", streams)],
-        grid = (x.size // 4, 1, 1), threadgroup = (group // 4, 1, 1),
+        template = [("T", x.dtype), ("G", group), ("STREAMS", streams), ("TG", tg)],
+        grid = ((x.size // group) * tg, 1, 1), threadgroup = (tg, 1, 1),
         output_shapes = [x.shape], output_dtypes = [x.dtype])[0]
 
 
 def _qwen4_hc_mix(up, normed, streams, group):
-    return _qwen4_kernels()[1](
+    _, mix, vec_sig = _qwen4_kernels()
+    if vec_sig:
+        return mix(
+            inputs = [up, normed, _qwen4_scalar(1.0 / streams, up.dtype)],
+            template = [("T", up.dtype), ("STREAMS", streams), ("G", group)],
+            grid = (up.size // (streams * 4), 1, 1), threadgroup = (256, 1, 1),
+            output_shapes = [(*up.shape[:-1], group)], output_dtypes = [up.dtype])[0]
+    return mix(
         inputs = [up, normed, _qwen4_table(mx.sigmoid, up.dtype), _qwen4_scalar(1.0 / streams, up.dtype)],
         template = [("T", up.dtype), ("STREAMS", streams), ("G", group)],
         grid = (up.size // streams, 1, 1), threadgroup = (256, 1, 1),
         output_shapes = [(*up.shape[:-1], group)], output_dtypes = [up.dtype])[0]
+
+
+_QWEN4_HC_QDOT_HEADER = r"""
+template <int BITS>
+inline constexpr int q4_qmv_pf() { return (BITS == 3 || BITS == 5) ? 8 : (BITS == 6 ? 4 : 32 / BITS); }
+
+template <int BITS>
+inline constexpr int q4_qmv_bpp() { return ((BITS & (BITS - 1)) == 0) ? 4 : (BITS == 5 ? 5 : 3); }
+
+template <typename T, int VPT, int BITS>
+inline float q4_load_vec_tg(const threadgroup T* x, thread float* xt) {
+    float sum = 0.0f;
+    if constexpr (BITS == 2) {
+        for (int i = 0; i < VPT; i += 4) {
+            sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);
+            xt[i] = x[i]; xt[i + 1] = x[i + 1] / 4.0f; xt[i + 2] = x[i + 2] / 16.0f; xt[i + 3] = x[i + 3] / 64.0f;
+        }
+    } else if constexpr (BITS == 3) {
+        for (int i = 0; i < VPT; i += 8) {
+            sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3])
+                 + float(x[i + 4]) + float(x[i + 5]) + float(x[i + 6]) + float(x[i + 7]);
+            xt[i] = x[i]; xt[i + 1] = x[i + 1] / 8.0f; xt[i + 2] = x[i + 2] / 64.0f; xt[i + 3] = x[i + 3] / 2.0f;
+            xt[i + 4] = x[i + 4] / 16.0f; xt[i + 5] = x[i + 5] / 128.0f; xt[i + 6] = x[i + 6] / 4.0f; xt[i + 7] = x[i + 7] / 32.0f;
+        }
+    } else if constexpr (BITS == 4) {
+        for (int i = 0; i < VPT; i += 4) {
+            sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);
+            xt[i] = x[i]; xt[i + 1] = x[i + 1] / 16.0f; xt[i + 2] = x[i + 2] / 256.0f; xt[i + 3] = x[i + 3] / 4096.0f;
+        }
+    } else if constexpr (BITS == 5) {
+        for (int i = 0; i < VPT; i += 8) {
+            sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3])
+                 + float(x[i + 4]) + float(x[i + 5]) + float(x[i + 6]) + float(x[i + 7]);
+            xt[i] = x[i]; xt[i + 1] = x[i + 1] / 32.0f; xt[i + 2] = x[i + 2] / 4.0f; xt[i + 3] = x[i + 3] / 128.0f;
+            xt[i + 4] = x[i + 4] / 16.0f; xt[i + 5] = x[i + 5] / 2.0f; xt[i + 6] = x[i + 6] / 64.0f; xt[i + 7] = x[i + 7] / 8.0f;
+        }
+    } else if constexpr (BITS == 6) {
+        for (int i = 0; i < VPT; i += 4) {
+            sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);
+            xt[i] = x[i]; xt[i + 1] = x[i + 1] / 64.0f; xt[i + 2] = x[i + 2] / 16.0f; xt[i + 3] = x[i + 3] / 4.0f;
+        }
+    } else {
+        for (int i = 0; i < VPT; ++i) { sum += float(x[i]); xt[i] = x[i]; }
+    }
+    return sum;
+}
+
+template <int VPT, int BITS>
+inline float q4_qdot(const device uint8_t* w, const thread float* xt, float scale, float bias, float sum) {
+    float accum = 0.0f;
+    if constexpr (BITS == 2) {
+        for (int i = 0; i < VPT / 4; ++i) {
+            accum += (xt[4 * i] * (w[i] & 0x03u) + xt[4 * i + 1] * (w[i] & 0x0cu)
+                    + xt[4 * i + 2] * (w[i] & 0x30u) + xt[4 * i + 3] * (w[i] & 0xc0u));
+        }
+    } else if constexpr (BITS == 3) {
+        for (int i = 0; i < VPT / 8; ++i) {
+            const thread float* x = xt + 8 * i;
+            const device uint8_t* p = w + 3 * i;
+            accum += (p[0] & 0x07u) * x[0]; accum += (p[0] & 0x38u) * x[1];
+            accum += (p[0] & 0xc0u) * x[2]; accum += (p[1] & 0x01u) * (x[2] * 256.0f);
+            accum += (p[1] & 0x0eu) * x[3]; accum += (p[1] & 0x70u) * x[4];
+            accum += (p[1] & 0x80u) * x[5]; accum += (p[2] & 0x03u) * (x[5] * 256.0f);
+            accum += (p[2] & 0x1cu) * x[6]; accum += (p[2] & 0xe0u) * x[7];
+        }
+    } else if constexpr (BITS == 4) {
+        const device uint16_t* ws = (const device uint16_t*)w;
+        for (int i = 0; i < VPT / 4; ++i) {
+            accum += (xt[4 * i] * (ws[i] & 0x000fu) + xt[4 * i + 1] * (ws[i] & 0x00f0u)
+                    + xt[4 * i + 2] * (ws[i] & 0x0f00u) + xt[4 * i + 3] * (ws[i] & 0xf000u));
+        }
+    } else if constexpr (BITS == 5) {
+        for (int i = 0; i < VPT / 8; ++i) {
+            const thread float* x = xt + 8 * i;
+            const device uint8_t* p = w + 5 * i;
+            accum += (p[0] & 0x1fu) * x[0]; accum += (p[0] & 0xe0u) * x[1];
+            accum += (p[1] & 0x03u) * (x[1] * 256.0f); accum += (p[1] & 0x7cu) * x[2];
+            accum += (p[1] & 0x80u) * x[3]; accum += (p[2] & 0x0fu) * (x[3] * 256.0f);
+            accum += (p[2] & 0xf0u) * x[4]; accum += (p[3] & 0x01u) * (x[4] * 256.0f);
+            accum += (p[3] & 0x3eu) * x[5]; accum += (p[3] & 0xc0u) * x[6];
+            accum += (p[4] & 0x07u) * (x[6] * 256.0f); accum += (p[4] & 0xf8u) * x[7];
+        }
+    } else if constexpr (BITS == 6) {
+        for (int i = 0; i < VPT / 4; ++i) {
+            const thread float* x = xt + 4 * i;
+            const device uint8_t* p = w + 3 * i;
+            accum += (p[0] & 0x3fu) * x[0]; accum += (p[0] & 0xc0u) * x[1];
+            accum += (p[1] & 0x0fu) * (x[1] * 256.0f); accum += (p[1] & 0xf0u) * x[2];
+            accum += (p[2] & 0x03u) * (x[2] * 256.0f); accum += (p[2] & 0xfcu) * x[3];
+        }
+    } else {
+        for (int i = 0; i < VPT; ++i) accum += xt[i] * w[i];
+    }
+    return scale * accum + sum * bias;
+}
+
+#pragma clang fp contract(off) reassociate(off)
+inline float q4_sq_accum(float total, float v) { return v * v + total; }
+inline float q4_rsqrt_exact(float total, float inv_n, float eps) { return metal::precise::rsqrt(total * inv_n + eps); }
+template <typename T>
+inline T q4_norm_elem(float y, float r, T w) { return T((y * r) * (1.0f + float(w))); }
+template <typename T>
+inline T q4_mul(T a, T b) { return a * b; }
+template <typename T>
+inline T q4_add(T a, T b) { return a + b; }
+#pragma clang fp contract(on)
+"""
+
+
+@functools.cache
+def _qwen4_hc_norm_inject_kernels():
+    if not mx.metal.is_available():
+        return None
+    # Chunked 128-element partial sums match `_qwen4_hc_norm` and MLX `qmv_impl` bit for bit.
+    base_src = """
+    constexpr uint MLX_SG = (G <= 512u) ? 1u : ((G <= 1024u) ? 4u : ((G + 127u) / 128u));
+    constexpr uint PASSES = (G + MLX_SG * 128u - 1u) / (MLX_SG * 128u);
+    constexpr uint CHUNKS = (MLX_SG + 3u) / 4u;
+    constexpr bool FULL_G = (G == PASSES * MLX_SG * 128u);
+    constexpr uint WIDTH = STREAMS * G;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    threadgroup float partial[32];
+    @TGEM_DECL@
+    for (uint s = 0; s < STREAMS; ++s) {
+        float yv[CHUNKS * PASSES][4];
+        const size_t xbase = size_t(row) * WIDTH + size_t(s) * G;
+        @LOAD_RES@
+        for (uint c = 0; c < CHUNKS; ++c) {
+            const uint chunk = sg + c * 4u;
+            if (chunk < MLX_SG) {
+                float total = 0.0f;
+                for (uint p = 0; p < PASSES; ++p) {
+                    const uint base_k = (p * MLX_SG + chunk) * 128u + lane * 4u;
+                    const uint slot = c * PASSES + p;
+                    for (uint i = 0; i < 4u; ++i) {
+                        if (FULL_G || base_k + i < G) {
+                            @LOAD_ELEM@
+                            total = q4_sq_accum(total, yv[slot][i]);
+                        } else {
+                            yv[slot][i] = 0.0f;
+                        }
+                    }
+                }
+                total = simd_sum(total);
+                if (lane == 0) partial[chunk] = total;
+            }
+        }
+        if (sg == 0 && lane >= MLX_SG) partial[lane] = 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float sum_sq = simd_sum(partial[lane]);
+        const float r = q4_rsqrt_exact(sum_sq, inv_n, eps);
+        const size_t wbase = size_t(s) * G;
+        for (uint c = 0; c < CHUNKS; ++c) {
+            const uint chunk = sg + c * 4u;
+            if (chunk < MLX_SG) {
+                for (uint p = 0; p < PASSES; ++p) {
+                    const uint base_k = (p * MLX_SG + chunk) * 128u + lane * 4u;
+                    const uint slot = c * PASSES + p;
+                    for (uint i = 0; i < 4u; ++i) {
+                        if (FULL_G || base_k + i < G) {
+                            const T o = q4_norm_elem<T>(yv[slot][i], r, w[wbase + base_k + i]);
+                            xn[xbase + base_k + i] = o;
+                            xs[base_k + i] = o;
+                        }
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg < STREAMS) {
+            float xt[VPT];
+            const int stream_off = int(s) * int(G);
+            const int lane_off = ((int(lane) - (stream_off / VPT)) & 31) * VPT;
+            const int start_k = stream_off + lane_off;
+            int w_off = (start_k / PF) * BPP;
+            int g_off = start_k / GS;
+            for (int local_k = lane_off; local_k < int(G); local_k += BLK) {
+                const float sum = q4_load_vec_tg<T, VPT, BITS_I>(xs + local_k, xt);
+                for (uint oi = 0; oi < OUT_ITERS; ++oi) {
+                    const uint out_s = sg + oi * 4u;
+                    if (out_s < STREAMS) {
+                        const device uint8_t* ws = (const device uint8_t*)iw + int(out_s) * ROW_BYTES + w_off;
+                        const int gi = int(out_s) * GROUPS + g_off;
+                        inj_res[oi] += q4_qdot<VPT, BITS_I>(ws, xt, float(isc[gi]), float(ibs[gi]), sum);
+                    }
+                }
+                w_off += (BLK / PF) * BPP;
+                g_off += BLK / GS;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint oi = 0; oi < OUT_ITERS; ++oi) {
+        const uint out_s = sg + oi * 4u;
+        const float v = simd_sum(inj_res[oi]);
+        if (lane == 0 && out_s < STREAMS) {
+            const T q = static_cast<T>(v) / T(STREAMS);
+            const T gate = sigmoid_tbl[as_type<ushort>(q)];
+            inj_out[size_t(row) * STREAMS + out_s] = T(2) * gate;
+        }
+    }
+    """
+    tgem_combine = """threadgroup T xs[G];
+    constexpr uint OUT_ITERS = (STREAMS + 3u) / 4u;
+    float inj_res[OUT_ITERS];
+    for (uint oi = 0; oi < OUT_ITERS; ++oi) inj_res[oi] = 0.0f;
+    constexpr int PF = q4_qmv_pf<BITS_I>();
+    constexpr int BPP = q4_qmv_bpp<BITS_I>();
+    constexpr int PPT = (STREAMS % 8 == 0 && (int(WIDTH) % 512 == 0) && BITS_I != 2) ? 2 : 1;
+    constexpr int VPT = PF * PPT;
+    constexpr int BLK = VPT * 32;
+    constexpr int ROW_BYTES = int(WIDTH) * BPP / PF;
+    constexpr int GROUPS = int(WIDTH) / GS;"""
+    write_res_hdr = "const T gs = gate[size_t(row) * STREAMS + s];\n        const size_t bbase = size_t(row) * G;"
+    write_res_elem = ("const T xv = q4_add(x[xbase + base_k + i], q4_mul(branch[bbase + base_k + i], gs));\n"
+                      "                            y_out[xbase + base_k + i] = xv;\n"
+                      "                            yv[slot][i] = float(xv);")
+    plain_elem = "yv[slot][i] = float(x[xbase + base_k + i]);"
+    try:
+        kernels = {}
+        for write_res in (False, True):
+            src = (base_src
+                   .replace("@TGEM_DECL@", tgem_combine)
+                   .replace("@LOAD_RES@", write_res_hdr if write_res else "")
+                   .replace("@LOAD_ELEM@", write_res_elem if write_res else plain_elem))
+            in_names = ["x"] + (["branch", "gate"] if write_res else []) + ["inv_n", "eps", "w", "iw", "isc", "ibs", "sigmoid_tbl"]
+            out_names = (["y_out"] if write_res else []) + ["xn", "inj_out"]
+            kernels[write_res] = mx.fast.metal_kernel(
+                name = f"unsloth_qwen4_hc_norm_inject_r{int(write_res)}",
+                input_names = in_names, output_names = out_names,
+                header = _QWEN4_HC_QDOT_HEADER, source = src,
+            )
+        return kernels
+    except (AttributeError, TypeError, RuntimeError):
+        return None
+
+
+@functools.cache
+def _qwen4_hc_write_kernel():
+    if not mx.metal.is_available():
+        return None
+    try:
+        return mx.fast.metal_kernel(
+            name = "unsloth_qwen4_hc_write",
+            input_names = ["x", "branch", "gate"], output_names = ["out"],
+            header = _QWEN4_HC_QDOT_HEADER,
+            source = """
+            const uint tid = thread_position_in_grid.x;
+            const uint g4 = tid % (G / 4);
+            const uint row = tid / (G / 4);
+            const size_t bbase = size_t(row) * G + g4 * 4;
+            const vec<T, 4> bv = *(const device vec<T, 4>*)(branch + bbase);
+            for (uint s = 0; s < STREAMS; ++s) {
+                const T gs = gate[size_t(row) * STREAMS + s];
+                const size_t xbase = (size_t(row) * STREAMS + s) * G + g4 * 4;
+                const vec<T, 4> xv = *(const device vec<T, 4>*)(x + xbase);
+                vec<T, 4> ov;
+                for (uint i = 0; i < 4; ++i) ov[i] = q4_add(xv[i], q4_mul(bv[i], gs));
+                *(device vec<T, 4>*)(out + xbase) = ov;
+            }
+            """,
+            ensure_row_contiguous = True,
+        )
+    except (AttributeError, TypeError, RuntimeError):
+        return None
+
+
+def _qwen4_hc_write(x, branch, gate):
+    kernel = _qwen4_hc_write_kernel()
+    if (kernel is None or x.ndim != 3 or branch.ndim != 3 or gate.ndim != 3
+            or x.dtype not in _HALF or branch.dtype != x.dtype or gate.dtype != x.dtype):
+        return x + (branch[..., None, :] * gate[..., None]).reshape(*x.shape)
+    group, streams = branch.shape[-1], gate.shape[-1]
+    if group % 4 or x.shape[:-1] != branch.shape[:-1] or gate.shape[:-1] != branch.shape[:-1] or x.shape[-1] != group * streams:
+        return x + (branch[..., None, :] * gate[..., None]).reshape(*x.shape)
+    rows = _qwen4_rows(x)
+    return kernel(
+        inputs = [x.reshape(rows, streams * group), branch.reshape(rows, group), gate.reshape(rows, streams)],
+        template = [("T", x.dtype), ("G", group), ("STREAMS", streams)],
+        grid = (rows * (group // 4), 1, 1), threadgroup = (256, 1, 1),
+        output_shapes = [x.shape], output_dtypes = [x.dtype],
+    )[0]
+
+
+def _qwen4_hc_quant_ok(linear, dtype):
+    call = type(linear).__call__
+    return (isinstance(linear, nn.QuantizedLinear)
+            and (call is nn.QuantizedLinear.__call__ or call in _ONE_ROW_STOCK_CALLS)
+            and linear.mode == "affine" and linear.group_size in (32, 64, 128) and linear.bits in (2, 3, 4, 5, 6, 8)
+            and "bias" not in linear and linear.scales.dtype == dtype and linear.biases.dtype == dtype)
+
+
+def _qwen4_hc_norm_inject(x, weight, group, streams, eps, inject, pending = None):
+    rows, width, dtype = _qwen4_rows(x), group * streams, x.dtype
+    write_res = pending is not None
+    inputs = [x.reshape(rows, width)]
+    if write_res:
+        inputs += [pending[0].reshape(rows, group), pending[1].reshape(rows, streams)]
+    inputs += [_qwen4_scalar(1.0 / group, mx.float32), _qwen4_scalar(eps, mx.float32), weight,
+               inject.weight, inject.scales, inject.biases, _qwen4_table(mx.sigmoid, dtype)]
+    shapes = ([x.shape] if write_res else []) + [x.shape, (*x.shape[:-1], streams)]
+    dtypes = [dtype] * len(shapes)
+    return _qwen4_hc_norm_inject_kernels()[write_res](
+        inputs = inputs, template = [("T", dtype), ("G", group), ("STREAMS", streams),
+                                     ("BITS_I", inject.bits), ("GS", inject.group_size)],
+        grid = (128, rows, 1), threadgroup = (128, 1, 1),
+        output_shapes = shapes, output_dtypes = dtypes,
+    )
 
 
 def _qwen4_verified(key, fused, native, what):
@@ -1705,73 +2409,587 @@ def _qwen4_verified(key, fused, native, what):
 
 def _qwen4_hc_eligible(language, module):
     norm, group, streams = module.hc_norm, module.hidden_size, module.hc_count
-    # Kernels repeat MLX's one-pass row reduction (1024 < group <= 4096) and per-lane column sum (<= 8 streams).
     return (not module.training and type(norm).__call__ is language.Qwen4ExpRMSNorm.__call__ and 1 < streams <= 8
-            and norm.group_size == group and 1024 < group <= 4096 and not group % 128
+            and norm.group_size == group and 64 < group <= 4096 and not group % 4
             and norm.weight.shape == (group * streams,))
 
 
-def _qwen4_hc_read(module, x, native):
+def _qwen4_hc_read(module, x, native, pending = None):
     group, streams = module.hidden_size, module.hc_count
-    if (x.ndim != 3 or _qwen4_rows(x) < _QWEN4_PREFILL_MIN_ROWS or x.dtype not in _HALF
+    rows = _qwen4_rows(x)
+    if (x.ndim != 3 or rows < _QWEN4_PREFILL_MIN_ROWS or x.dtype not in _HALF
             or x.shape[-1] != group * streams):
+        if pending is not None:
+            x = _qwen4_hc_write(x, pending[0], pending[1])
         return native(module, x)
-    language, norm = sys.modules["mlx_vlm.models.qwen4_exp.language"], module.hc_norm
+    language, norm = _loaded_module("mlx_vlm.models.qwen4_exp.language"), module.hc_norm
     combine = "block_inject_weight" in module
+    inject = module.block_inject_weight if combine else None
+    down, up = module.input_mix_weight_down, module.input_mix_weight_up
+    dtype = x.dtype
+    inj_ok = (norm.weight.dtype == dtype and streams <= 8 and streams * group > 128
+              and _qwen4_hc_norm_inject_kernels() is not None
+              and (not combine or (_qwen4_hc_quant_ok(inject, dtype) and inject.weight.shape[0] == streams
+                                   and group % inject.group_size == 0)))
+    if pending is not None:
+        branch, gate = pending
+        if not (inj_ok and combine and isinstance(branch, mx.array) and isinstance(gate, mx.array)
+                and branch.dtype == dtype and gate.dtype == dtype
+                and branch.shape == (*x.shape[:-1], group) and gate.shape == (*x.shape[:-1], streams)):
+            x = _qwen4_hc_write(x, branch, gate)
+            pending = None
+    has_write = pending is not None
+    native_call = (lambda: native(module, x + (pending[0][..., None, :] * pending[1][..., None]).reshape(*x.shape))
+                   if has_write else native(module, x))
+
+    if inj_ok and combine:
+        def fused():
+            outs = _qwen4_hc_norm_inject(x, norm.weight, group, streams, norm.eps, inject, pending)
+            y_res, normed, inj_weights = outs if has_write else (x, *outs)
+            activate, mix_streams, _ = language._qwen4_hyper_pointwise(streams, group)
+            up_out = up(activate(down(normed)))
+            mixed = (_qwen4_hc_mix(up_out, normed, streams, group)
+                     if up_out.dtype == normed.dtype and up_out.shape == normed.shape
+                     else mix_streams(up_out, normed))
+            return mixed, y_res, inj_weights
+
+        key = ("hyper-connection norm inject", streams, group, dtype, inject.bits, inject.group_size, has_write)
+        return _qwen4_verified(key, fused, native_call, "hyper-connection norm inject")
 
     def fused():
         normed = _qwen4_hc_norm(x, norm.weight, group, norm.eps)
         activate, mix_streams, injection_gate = language._qwen4_hyper_pointwise(streams, group)
-        up = module.input_mix_weight_up(activate(module.input_mix_weight_down(normed)))
+        up_out = up(activate(down(normed)))
         # The table is indexed by the 16-bit gate and the kernel does not broadcast.
-        mixed = (_qwen4_hc_mix(up, normed, streams, group) if up.dtype == normed.dtype and up.shape == normed.shape
-                 else mix_streams(up, normed))
+        mixed = (_qwen4_hc_mix(up_out, normed, streams, group)
+                 if up_out.dtype == normed.dtype and up_out.shape == normed.shape
+                 else mix_streams(up_out, normed))
         if not combine:
             return mixed
-        injection = language._row_invariant_quantized_projection(module.block_inject_weight, normed)
+        injection = language._row_invariant_quantized_projection(inject, normed)
         return mixed, x, injection_gate(injection)
 
-    key = ("hyper-connection read", streams, group, x.dtype, norm.weight.dtype, combine)
+    key = ("hyper-connection read", streams, group, dtype, norm.weight.dtype, combine)
     return _qwen4_verified(key, fused, lambda: native(module, x), "hyper-connection read")
+
+
+@functools.cache
+def _gdn_prefill_kernels():
+    if not mx.metal.is_available():
+        return None
+    header = nax._mlx_kernel_header("unary_ops.h")
+    binary = header and nax._mlx_kernel_header("binary_ops.h")
+    if not binary:
+        return None
+    try:
+        def _build_prework(use_tg):
+            rms_reduce = ("""
+                    acc_f = simd_sum(acc_f);
+                    threadgroup float partial[32];
+                    if (sg == 0) partial[lane] = 0.0f;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (lane == 0) partial[sg] = acc_f;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    acc_f = simd_sum(partial[lane]);""" if use_tg else """
+                    acc_f = simd_sum(acc_f);
+                    acc_f = simd_sum(lane == 0 ? acc_f : 0.0f);""")
+            l2_reduce = ("""
+                    if (DK <= 64) {
+                        threadgroup T sq_buf[64];
+                        for (uint p = 0; p < PASSES; ++p) {
+                            const uint base = (p * uint(TG) + lid) * 4u;
+                            for (uint i = 0; i < 4u; ++i) {
+                                const uint d = base + i;
+                                if (d < uint(DK)) sq_buf[d] = Square()(vals[p * 4u + i]);
+                            }
+                        }
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                        T seq_t = static_cast<T>(0);
+                        if (lane == 0) {
+                            for (uint d = 0; d < uint(DK); ++d) seq_t = Add()(sq_buf[d], seq_t);
+                        }
+                        total_t = simd_broadcast(seq_t, 0);
+                    } else {
+                        total_t = simd_sum(total_t);
+                        if (TG > 32) {
+                            threadgroup T partial_t[32];
+                            if (sg == 0) partial_t[lane] = static_cast<T>(0);
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                            if (lane == 0) partial_t[sg] = total_t;
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                            total_t = simd_sum(partial_t[lane]);
+                        }
+                    }""" if use_tg else "total_t = simd_sum(total_t);")
+            return mx.fast.metal_kernel(
+                name = "unsloth_gdn_prefill_prework" + ("_tg" if use_tg else ""),
+                input_names = ["qkv", "conv_state", "conv_w", "q_scale", "k_scale", "qk_eps", "s_len"],
+                output_names = ["q_out", "k_out", "v_out", "conv_out"],
+                header = header + binary, compile_options = _QWEN4_SAFE_MATH,
+                source = f"""
+            constexpr uint STATE = uint(CK) - 1u;
+            constexpr uint MAXD = uint(DK) > uint(DV) ? uint(DK) : uint(DV);
+            constexpr uint PASSES = (MAXD + uint(TG) * 4u - 1u) / (uint(TG) * 4u);
+            constexpr bool FULL = (PASSES == 1u && uint(DK) == uint(TG) * 4u && uint(DV) == uint(TG) * 4u);
+            const uint lid = thread_position_in_threadgroup.x;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint S_rt = uint(s_len[0]);
+            const uint batch_idx = threadgroup_position_in_grid.y / S_rt;
+            const uint row = threadgroup_position_in_grid.y % S_rt;
+            const uint logical_head = threadgroup_position_in_grid.z;
+            const bool is_q = logical_head < uint(HK);
+            const bool is_k = logical_head >= uint(HK) && logical_head < uint(2 * HK);
+            const uint head = is_q ? logical_head : (is_k ? logical_head - uint(HK) : logical_head - uint(2 * HK));
+            const uint dim = (is_q || is_k) ? uint(DK) : uint(DV);
+            const uint channel_base = is_q ? head * uint(DK)
+                                           : (is_k ? uint(HK) * uint(DK) + head * uint(DK)
+                                                   : uint(2 * HK) * uint(DK) + head * uint(DV));
+            T vals[PASSES * 4u];
+            float acc_f = 0.0f;
+            T total_t = static_cast<T>(0);
+            for (uint p = 0; p < PASSES; ++p) {{
+                const uint base = (p * uint(TG) + lid) * 4u;
+                for (uint i = 0; i < 4u; ++i) {{
+                    const uint d = base + i;
+                    if (FULL || d < dim) {{
+                        const uint ch = channel_base + d;
+                        float acc = 0.0f;
+                        for (uint tap = 0; tap < uint(CK); ++tap) {{
+                            const uint in_row = row + tap;
+                            const T xv = in_row < STATE
+                                ? conv_state[(size_t(batch_idx) * STATE + in_row) * uint(C) + ch]
+                                : qkv[(size_t(batch_idx) * S_rt + in_row - STATE) * uint(C) + ch];
+                            acc += float(xv) * float(conv_w[ch * uint(CK) + tap]);
+                        }}
+                        const T conv = static_cast<T>(acc);
+                        const T act = Multiply()(conv, static_cast<T>(Sigmoid()(conv)));
+                        vals[p * 4u + i] = act;
+                        if (is_q || is_k) {{
+                            if (RMS_QK) acc_f += float(act) * float(act);
+                            else total_t = Add()(Square()(act), total_t);
+                        }}
+                    }} else {{
+                        vals[p * 4u + i] = static_cast<T>(0);
+                    }}
+                }}
+            }}
+            if (is_q || is_k) {{
+                const size_t out_base = ((size_t(batch_idx) * S_rt + row) * uint(HK) + head) * uint(DK);
+                if (RMS_QK) {{
+                    {rms_reduce}
+                    const float inv_f = metal::precise::rsqrt(acc_f / float(DK) + qk_eps);
+                    for (uint p = 0; p < PASSES; ++p) {{
+                        const uint base = (p * uint(TG) + lid) * 4u;
+                        for (uint i = 0; i < 4u; ++i) {{
+                            const uint d = base + i;
+                            if (FULL || d < uint(DK)) {{
+                                const T normed = static_cast<T>(float(vals[p * 4u + i]) * inv_f);
+                                if (is_q) q_out[out_base + d] = Multiply()(q_scale, normed);
+                                else k_out[out_base + d] = Multiply()(k_scale, normed);
+                            }}
+                        }}
+                    }}
+                }} else {{
+                    {l2_reduce}
+                    const T inv_t = Rsqrt()(Add()(total_t, static_cast<T>(qk_eps)));
+                    for (uint p = 0; p < PASSES; ++p) {{
+                        const uint base = (p * uint(TG) + lid) * 4u;
+                        for (uint i = 0; i < 4u; ++i) {{
+                            const uint d = base + i;
+                            if (FULL || d < uint(DK)) {{
+                                const T normed = Multiply()(vals[p * 4u + i], inv_t);
+                                if (is_q) q_out[out_base + d] = Multiply()(normed, q_scale);
+                                else k_out[out_base + d] = normed;
+                            }}
+                        }}
+                    }}
+                }}
+            }} else {{
+                const size_t out_base = ((size_t(batch_idx) * S_rt + row) * uint(HV) + head) * uint(DV);
+                for (uint p = 0; p < PASSES; ++p) {{
+                    const uint base = (p * uint(TG) + lid) * 4u;
+                    for (uint i = 0; i < 4u; ++i) {{
+                        const uint d = base + i;
+                        if (FULL || d < uint(DV)) v_out[out_base + d] = vals[p * 4u + i];
+                    }}
+                }}
+            }}
+            if (row + STATE >= S_rt) {{
+                const uint state_row = row + STATE - S_rt;
+                const size_t raw_base = (size_t(batch_idx) * S_rt + row) * uint(C) + channel_base;
+                const size_t state_base = (size_t(batch_idx) * STATE + state_row) * uint(C) + channel_base;
+                for (uint p = 0; p < PASSES; ++p) {{
+                    const uint base = (p * uint(TG) + lid) * 4u;
+                    for (uint i = 0; i < 4u; ++i) {{
+                        const uint d = base + i;
+                        if (FULL || d < dim) conv_out[state_base + d] = qkv[raw_base + d];
+                    }}
+                }}
+            }}
+            """)
+
+        def _build_norm_gate(use_tg):
+            reduce_code = ("""
+            threadgroup float partial[32];
+            if (sg == 0) partial[lane] = 0.0f;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (lane == 0) partial[sg] = acc;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            acc = simd_sum(partial[lane]);""" if use_tg else "acc = simd_sum(lane == 0 ? acc : 0.0f);")
+            return mx.fast.metal_kernel(
+                name = "unsloth_gdn_prefill_norm_gate" + ("_tg" if use_tg else ""),
+                input_names = ["x", "z", "norm_w", "eps"], output_names = ["out"],
+                header = header + binary, compile_options = _QWEN4_SAFE_MATH,
+                source = f"""
+            constexpr bool FULL = (uint(DV) == uint(TG) * 4u);
+            const uint lid = thread_position_in_threadgroup.x;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint row = threadgroup_position_in_grid.y;
+            const uint hv = threadgroup_position_in_grid.z;
+            const size_t row_base = (size_t(row) * uint(HV) + hv) * uint(DV);
+            const uint base = lid * 4u;
+            float xv[4];
+            float acc = 0.0f;
+            for (uint i = 0; i < 4u; ++i) {{
+                xv[i] = (FULL || base + i < uint(DV)) ? float(x[row_base + base + i]) : 0.0f;
+                acc += xv[i] * xv[i];
+            }}
+            acc = simd_sum(acc);
+            {reduce_code}
+            const float inv = metal::precise::rsqrt(acc / float(DV) + eps);
+            for (uint i = 0; i < 4u; ++i) {{
+                const uint d = base + i;
+                if (FULL || d < uint(DV)) {{
+                    const T normed = norm_w[d] * static_cast<T>(xv[i] * inv);
+                    const float zf = float(z[row_base + d]);
+                    const float gate = SIGMOID_GATE ? Sigmoid()(zf) : Multiply()(zf, Sigmoid()(zf));
+                    out[row_base + d] = static_cast<T>(Multiply()(gate, float(normed)));
+                }}
+            }}
+            """)
+
+        pre_sg, pre_tg = _build_prework(False), _build_prework(True)
+        norm_sg, norm_tg = _build_norm_gate(False), _build_norm_gate(True)
+
+        def prework(**kw):
+            tmpl = dict(kw["template"])
+            use_tg = tmpl["TG"] > 32 or (not tmpl["RMS_QK"] and tmpl["DK"] <= 64)
+            return (pre_tg if use_tg else pre_sg)(**kw)
+
+        def norm_gate(**kw):
+            use_tg = dict(kw["template"])["TG"] > 32
+            return (norm_tg if use_tg else norm_sg)(**kw)
+
+        return prework, norm_gate
+    except (AttributeError, TypeError, RuntimeError):
+        return None
+
+
+def _gdn_row_tg(dim, rms_qk):
+    if rms_qk or dim > 1024:
+        return ((dim + 127) // 128) * 32
+    return 32 if dim <= 512 else 128
+
+
+def _gdn_norm_eligible(norm_cls, module):
+    activation = getattr(module, "activation", "silu")
+    return (not module.training and type(module).__call__ is norm_cls.__call__
+            and activation in ("sigmoid", "silu")
+            and isinstance(getattr(module, "weight", None), mx.array)
+            and module.weight.ndim == 1 and 1 <= module.weight.shape[0] <= _GDN_PREFILL_MAX_DIM)
+
+
+def _gdn_norm_call(module, x, gate, native, spec_key):
+    bindings = _GDN_NORM_PREFILL_BINDINGS.get(spec_key)
+    if (module.training or gate is None or not isinstance(x, mx.array) or not isinstance(gate, mx.array)
+            or x.ndim != 4 or gate.shape != x.shape or not 1 <= x.shape[-1] <= _GDN_PREFILL_MAX_DIM
+            or x.dtype not in _HALF or gate.dtype != x.dtype or module.weight.dtype != x.dtype
+            or x.shape[0] * x.shape[1] < _QWEN4_PREFILL_MIN_ROWS
+            or bindings is None or not _bindings_intact(bindings)):
+        return native(module, x, gate)
+    B, S, Hv, Dv = x.shape
+    sigmoid = getattr(module, "activation", "silu") == "sigmoid"
+    tg = ((Dv + 127) // 128) * 32
+
+    def fused():
+        return _gdn_prefill_kernels()[1](
+            inputs = [x, gate, module.weight, _qwen4_scalar(module.eps, mx.float32)],
+            template = [("T", x.dtype), ("HV", Hv), ("DV", Dv), ("TG", tg), ("SIGMOID_GATE", sigmoid)],
+            grid = (tg, B * S, Hv), threadgroup = (tg, 1, 1),
+            output_shapes = [x.shape], output_dtypes = [x.dtype])[0]
+
+    return _qwen4_verified(("gdn norm gate", Hv, Dv, x.dtype, sigmoid), fused,
+                           lambda: native(module, x, gate), "GDN gated norm")
+
+
+def _gdn_prefill_eligible(spec, cls, module):
+    conv = getattr(module, "conv1d", None)
+    native = getattr(module, "_unsloth_decode_native", type(module)) if hasattr(type(module), "_unsloth_decode_conv") else type(module)
+    if native.__call__ is not cls.__call__:
+        return False
+    if hasattr(cls, "_normalize_qk") and getattr(native, "_normalize_qk", None) is not cls._normalize_qk:
+        return False
+    ck = getattr(module, "conv_kernel_size", None)
+    dk, dv = getattr(module, "head_k_dim", None), getattr(module, "head_v_dim", None)
+    return (not module.training and isinstance(ck, int) and 2 <= ck <= _QWEN4_PREFILL_MIN_ROWS
+            and isinstance(dk, int) and 1 <= dk <= _GDN_PREFILL_MAX_DIM
+            and isinstance(dv, int) and 1 <= dv <= _GDN_PREFILL_MAX_DIM
+            and isinstance(conv, nn.Conv1d) and type(conv).__call__ is nn.Conv1d.__call__
+            and getattr(conv, "bias", None) is None and conv.padding == 0 and conv.stride == 1
+            and conv.dilation == 1 and conv.groups == module.conv_dim
+            and isinstance(conv.weight, mx.array) and conv.weight.shape == (module.conv_dim, ck, 1))
+
+
+def _gdn_arrays_cache_ok(cache):
+    if cache is None:
+        return True
+    vlm_cache = _loaded_module("mlx_vlm.models.cache")
+    lm_cache = _loaded_module("mlx_lm.models.cache")
+    allowed = tuple(c for c in (getattr(vlm_cache, "ArraysCache", None), getattr(lm_cache, "ArraysCache", None)) if c is not None)
+    return (type(cache) in allowed and len(getattr(cache, "cache", ())) == 2
+            and not getattr(cache, "is_speculating", False)
+            and getattr(cache, "lengths", None) is None and getattr(cache, "left_padding", None) is None)
+
+
+def _gdn_prefill_call(module, inputs, mask, cache, native, spec):
+    bindings = _GDN_PREFILL_BINDINGS.get(spec.module + "." + spec.cls_name)
+    ck = module.conv_kernel_size
+    state_len = ck - 1
+    if (module.training or mask is not None or not isinstance(inputs, mx.array) or inputs.ndim != 3
+            or inputs.shape[1] < max(_QWEN4_PREFILL_MIN_ROWS, state_len) or inputs.dtype not in _HALF
+            or module.conv1d.weight.dtype != inputs.dtype
+            or getattr(module, "sharding_group", None) is not None
+            or bindings is None or not _bindings_intact(bindings) or not _gdn_arrays_cache_ok(cache)):
+        return native(module, inputs, mask = mask, cache = cache)
+    B, S, _ = inputs.shape
+    conv_state = cache[0] if cache is not None else None
+    if conv_state is not None and (
+            not isinstance(conv_state, mx.array) or conv_state.dtype != inputs.dtype
+            or conv_state.shape[1:] != (state_len, module.conv_dim)):
+        return native(module, inputs, mask = mask, cache = cache)
+    if conv_state is None or conv_state.shape[0] != B:
+        conv_state = mx.zeros((B, state_len, module.conv_dim), dtype = inputs.dtype)
+
+    if spec.qkvz_merged:
+        q0, k0, v0, z, b, a = module.fix_query_key_value_ordering(
+            module.in_proj_qkvz(inputs), module.in_proj_ba(inputs))
+        mixed_qkv = mx.concatenate([q0.reshape(B, S, -1), k0.reshape(B, S, -1), v0.reshape(B, S, -1)], axis = -1)
+    else:
+        mixed_qkv = module.in_proj_qkv(inputs)
+        if mixed_qkv.dtype != inputs.dtype:
+            return native(module, inputs, mask = mask, cache = cache)
+        z = module.in_proj_z(inputs).reshape(B, S, -1, module.head_v_dim)
+        b, a = module._project_gates(inputs) if hasattr(module, "_project_gates") else (module.in_proj_b(inputs), module.in_proj_a(inputs))
+    if mixed_qkv.dtype != inputs.dtype:
+        return native(module, inputs, mask = mask, cache = cache)
+    hk, hv, dk, dv = module.num_k_heads, module.num_v_heads, module.head_k_dim, module.head_v_dim
+    inv_scale = dk ** -0.5
+    q_scale = inv_scale ** 2 if spec.rms_qk else inv_scale
+    k_scale = inv_scale if spec.rms_qk else 1.0
+    eps_val = (1e-6 / dk) if spec.eps_per_dim else 1e-6
+    tg = _gdn_row_tg(dk, spec.rms_qk)
+
+    def fused_prework():
+        return tuple(_gdn_prefill_kernels()[0](
+            inputs = [mixed_qkv, conv_state, module.conv1d.weight,
+                      _qwen4_scalar(q_scale, inputs.dtype), _qwen4_scalar(k_scale, inputs.dtype),
+                      _qwen4_scalar(eps_val, mx.float32), mx.array([S], mx.int32)],
+            template = [("T", inputs.dtype), ("HK", hk), ("HV", hv), ("DK", dk), ("DV", dv),
+                        ("C", module.conv_dim), ("CK", ck), ("TG", tg), ("RMS_QK", spec.rms_qk)],
+            grid = (tg, B * S, 2 * hk + hv), threadgroup = (tg, 1, 1),
+            output_shapes = [(B, S, hk, dk), (B, S, hk, dk), (B, S, hv, dv), (B, state_len, module.conv_dim)],
+            output_dtypes = [inputs.dtype] * 4))
+
+    owner_mod = _loaded_module(spec.call_owner)
+
+    def native_prework():
+        conv_input = mx.concatenate([conv_state, mixed_qkv], axis = 1)
+        conv_out = nn.silu(module.conv1d(conv_input))
+        q, k, v = [t.reshape(B, S, h, d) for t, h, d in zip(
+            mx.split(conv_out, [module.key_dim, 2 * module.key_dim], -1), (hk, hk, hv), (dk, dk, dv))]
+        if hasattr(module, "_normalize_qk"):
+            q, k = module._normalize_qk(q, k)
+        elif hasattr(owner_mod, "normalize_qk"):
+            q, k = owner_mod.normalize_qk(q, k, inv_scale = inv_scale, eps = 1e-6)
+        else:
+            q = (inv_scale ** 2) * mx.fast.rms_norm(q, None, 1e-6)
+            k = inv_scale * mx.fast.rms_norm(k, None, 1e-6)
+        return q, k, v, conv_input[:, -state_len:, :]
+
+    q, k, v, next_conv = _qwen4_verified(
+        ("gdn prework", hk, hv, dk, dv, ck, spec.rms_qk, spec.eps_per_dim, inputs.dtype),
+        fused_prework, native_prework, "GDN prework")
+    if cache is not None:
+        cache[0] = next_conv
+    if spec.vlm_cache:
+        out, _ = owner_mod.gated_delta_update(
+            q, k, v, a, b, module.A_log, module.dt_bias, mask = None, use_kernel = True, cache = cache)
+        if cache is not None and hasattr(cache, "advance"):
+            cache.advance(S)
+            owner_mod._qwen3_5_advance_lengths_info(cache, S)
+    else:
+        state = cache[1] if cache is not None else None
+        out, state = owner_mod.gated_delta_update(
+            q, k, v, a, b, module.A_log, module.dt_bias, state, None, use_kernel = True)
+        if cache is not None:
+            cache[1] = state
+            if hasattr(cache, "advance"):
+                cache.advance(S)
+    return module.out_proj(module.norm(out, z).reshape(B, S, -1))
 
 
 @functools.cache
 def _qwen4_prefill_class(base):
     def call(self, hyper_input):
         return _qwen4_hc_read(self, hyper_input, base.__call__)
-    return type(f"_Qwen4Prefill{base.__name__}", (base,), {"__call__": call, "_unsloth_qwen4_prefill_native": base})
+
+    def pending(self, hyper_input, branch, gate):
+        return _qwen4_hc_read(self, hyper_input, base.__call__, (branch, gate))
+
+    return type(f"_Qwen4Prefill{base.__name__}", (base,),
+                {"__call__": call, "_unsloth_hc_pending": pending, "_unsloth_qwen4_prefill_native": base})
+
+
+@functools.cache
+def _qwen4_layer_prefill_class(base):
+    def call(self, hidden_states, input_ids, mask, cache, position_ids):
+        if (self.training or not isinstance(hidden_states, mx.array) or hidden_states.ndim != 3
+                or _qwen4_rows(hidden_states) < _QWEN4_PREFILL_MIN_ROWS or hidden_states.dtype not in _HALF
+                or _QWEN4_LAYER_PREFILL_BINDINGS[0] is None or not _bindings_intact(_QWEN4_LAYER_PREFILL_BINDINGS[0])):
+            return base.__call__(self, hidden_states, input_ids, mask, cache, position_ids)
+        if "ple" in self:
+            hidden_states = hidden_states + self.ple(hidden_states, input_ids, cache, mask)
+        mixed, hyper_input, injection_weights = self.attn_hyper_connection(hidden_states)
+        if self.is_linear:
+            branch = self.linear_attn(mixed, mask = mask, cache = cache)
+        else:
+            branch = self.self_attn(mixed, mask = mask, cache = cache, position_ids = position_ids)
+        mlp_hc = self.mlp_hyper_connection
+        pending = getattr(type(mlp_hc), "_unsloth_hc_pending", None)
+        if callable(pending):
+            mixed, hyper_input, injection_weights = pending(mlp_hc, hyper_input, branch, injection_weights)
+        else:
+            mixed, hyper_input, injection_weights = mlp_hc(_qwen4_hc_write(hyper_input, branch, injection_weights))
+        branch = self.mlp(mixed)
+        return _qwen4_hc_write(hyper_input, branch, injection_weights)
+
+    return type(f"_Qwen4LayerPrefill{base.__name__}", (base,), {"__call__": call, "_unsloth_qwen4_prefill_native": base})
+
+
+@functools.cache
+def _gdn_prefill_class(base, spec = None):
+    def call(self, inputs, mask = None, cache = None):
+        pipe_tok = _PIPELINED_GATED_DELTA_CALLER.set(not self.training) if (spec is not None and spec.pipelined) else None
+        try:
+            return _gdn_prefill_call(self, inputs, mask, cache, base.__call__, spec)
+        finally:
+            if pipe_tok is not None:
+                _PIPELINED_GATED_DELTA_CALLER.reset(pipe_tok)
+    return type(f"_GdnPrefill{base.__name__}", (base,),
+                {"__call__": call, "_unsloth_qwen4_prefill_native": base, "_unsloth_gdn_prefill_spec": spec})
+
+
+@functools.cache
+def _gdn_norm_prefill_class(base, spec_key = None):
+    def call(self, x, gate = None):
+        return _gdn_norm_call(self, x, gate, base.__call__, spec_key)
+    return type(f"_GdnNormPrefill{base.__name__}", (base,), {"__call__": call, "_unsloth_qwen4_prefill_native": base})
 
 
 @contextmanager
 def fused_qwen4_prefill(model, *, _modules = None):
-    """Run Qwen4-Exp prefill's hyper-connection reads (norm and stream mix) as fused kernels.
+    """Run hyper-connection reads and GDN prework/gated norm prefill calls as fused kernels.
 
-    Calls of 32 or more token rows take kernels bit-identical to mlx-vlm, each layout and dtype compared on
-    its first use; decode, verify, training and any drifted mlx-vlm body keep the native calls. Eligibility is
+    Eligibility is
     settled when the scope opens. `UNSLOTH_MLX_QWEN4_PREFILL=0` turns the route off.
     """
     changed = []
     try:
         with _QWEN4_PREFILL_LOCK:
-            language = sys.modules.get("mlx_vlm.models.qwen4_exp.language")
-            if (language is not None and os.environ.get("UNSLOTH_MLX_QWEN4_PREFILL", "1") != "0"
+            if (os.environ.get("UNSLOTH_MLX_QWEN4_PREFILL", "1") != "0"
                     and not getattr(model, "_unsloth_mlx_distributed_parallel_mode", None)
-                    and mx.default_device() == mx.gpu and _qwen4_kernels() is not None):
-                if _QWEN4_PREFILL_BINDINGS[0] is None or not _bindings_intact(_QWEN4_PREFILL_BINDINGS[0]):
+                    and mx.default_device() == mx.gpu):
+                language = _loaded_module("mlx_vlm.models.qwen4_exp.language")
+                hc_ok = language is not None and _qwen4_kernels() is not None
+                if hc_ok and (_QWEN4_PREFILL_BINDINGS[0] is None or not _bindings_intact(_QWEN4_PREFILL_BINDINGS[0])):
                     _QWEN4_PREFILL_BINDINGS[0] = _qwen4_bindings(_QWEN4_PREFILL_CONTRACT)
+                layer_ok = language is not None and _qwen4_hc_write_kernel() is not None
+                if layer_ok and (_QWEN4_LAYER_PREFILL_BINDINGS[0] is None or not _bindings_intact(_QWEN4_LAYER_PREFILL_BINDINGS[0])):
+                    _QWEN4_LAYER_PREFILL_BINDINGS[0] = _resolved_bindings(_QWEN4_LAYER_PREFILL_CONTRACT)
+                hc_ready = hc_ok and _QWEN4_PREFILL_BINDINGS[0] is not None
+                layer_ready = hc_ready and layer_ok and _QWEN4_LAYER_PREFILL_BINDINGS[0] is not None
+                gdn_ok = _gdn_prefill_kernels() is not None
+                gdn_specs, norm_specs = [], []
+                if gdn_ok:
+                    for spec, contract in _GDN_PREFILL_SPECS:
+                        mod = _loaded_module(spec.module)
+                        cls = getattr(mod, spec.cls_name, None) if mod is not None else None
+                        if cls is None:
+                            continue
+                        key = spec.module + "." + spec.cls_name
+                        b = _GDN_PREFILL_BINDINGS.get(key)
+                        if b is None or not _bindings_intact(b):
+                            b = _GDN_PREFILL_BINDINGS[key] = _resolved_bindings(contract)
+                        if b is not None:
+                            gdn_specs.append((cls, spec))
+                    for mod_name, cls_name, contract in _GDN_NORM_PREFILL_SPECS:
+                        mod = _loaded_module(mod_name)
+                        cls = getattr(mod, cls_name, None) if mod is not None else None
+                        if cls is None:
+                            continue
+                        key = mod_name + "." + cls_name
+                        b = _GDN_NORM_PREFILL_BINDINGS.get(key)
+                        if b is None or not _bindings_intact(b):
+                            b = _GDN_NORM_PREFILL_BINDINGS[key] = _resolved_bindings(contract)
+                        if b is not None:
+                            norm_specs.append((cls, key))
                 seen = set()
-                for _, module in _fusion_modules(model, _modules) if _QWEN4_PREFILL_BINDINGS[0] is not None else ():
-                    if id(module) in seen or not isinstance(module, language.Qwen4ExpGatedResidual):
+                for _, module in _fusion_modules(model, _modules) if (hc_ready or gdn_specs or norm_specs) else ():
+                    if id(module) in seen:
                         continue
-                    seen.add(id(module))
-                    if module.__dict__.get("_unsloth_qwen4_prefill_scopes"):
-                        module._unsloth_qwen4_prefill_scopes += 1
-                        changed.append(module)
-                        continue
-                    if (type(module).__call__ is not language.Qwen4ExpGatedResidual.__call__
-                            or not _qwen4_hc_eligible(language, module)):
-                        continue
-                    module.__class__ = _qwen4_prefill_class(type(module))
+                    if hc_ready and isinstance(module, language.Qwen4ExpGatedResidual):
+                        seen.add(id(module))
+                        if module.__dict__.get("_unsloth_qwen4_prefill_scopes"):
+                            module._unsloth_qwen4_prefill_scopes += 1
+                            changed.append(module)
+                            continue
+                        if (type(module).__call__ is not language.Qwen4ExpGatedResidual.__call__
+                                or not _qwen4_hc_eligible(language, module)):
+                            continue
+                        module.__class__ = _qwen4_prefill_class(type(module))
+                    elif layer_ready and isinstance(module, language.Qwen4ExpDecoderLayer):
+                        seen.add(id(module))
+                        if module.__dict__.get("_unsloth_qwen4_prefill_scopes"):
+                            module._unsloth_qwen4_prefill_scopes += 1
+                            changed.append(module)
+                            continue
+                        if type(module).__call__ is not language.Qwen4ExpDecoderLayer.__call__:
+                            continue
+                        module.__class__ = _qwen4_layer_prefill_class(type(module))
+                    else:
+                        matched_gdn = next(((cls, spec) for cls, spec in gdn_specs if isinstance(module, cls)), None)
+                        if matched_gdn is not None:
+                            seen.add(id(module))
+                            if module.__dict__.get("_unsloth_qwen4_prefill_scopes"):
+                                module._unsloth_qwen4_prefill_scopes += 1
+                                changed.append(module)
+                                continue
+                            if not _gdn_prefill_eligible(matched_gdn[1], matched_gdn[0], module):
+                                continue
+                            module.__class__ = _gdn_prefill_class(type(module), matched_gdn[1])
+                        else:
+                            matched_norm = next(((cls, key) for cls, key in norm_specs if isinstance(module, cls)), None)
+                            if matched_norm is None:
+                                continue
+                            seen.add(id(module))
+                            if module.__dict__.get("_unsloth_qwen4_prefill_scopes"):
+                                module._unsloth_qwen4_prefill_scopes += 1
+                                changed.append(module)
+                                continue
+                            if not _gdn_norm_eligible(matched_norm[0], module):
+                                continue
+                            module.__class__ = _gdn_norm_prefill_class(type(module), matched_norm[1])
                     module._unsloth_qwen4_prefill_scopes = 1
                     changed.append(module)
         yield model
@@ -2694,7 +3912,7 @@ def fused_qwen4_decode(model, *, _modules = None):
     changed, forward = [], None
     try:
         with _QWEN4_DECODE_LOCK:
-            language = sys.modules.get("mlx_vlm.models.qwen4_exp.language")
+            language = _loaded_module("mlx_vlm.models.qwen4_exp.language")
             target = getattr(language, "_QWEN4_BATCH_INVARIANT_FORWARD", None)
             hooks = [(vars(target).get(name), fn) for name, fn in (("_hyper_connection", _qwen4_decode_read),
                                                                      ("_inject", _qwen4_decode_inject))
@@ -3860,7 +5078,7 @@ def fast_qwen4_hc(model, *, _modules = None):
     changed, forward = [], None
     try:
         with _QWEN4_DECODE_LOCK:
-            language = sys.modules.get("mlx_vlm.models.qwen4_exp.language")
+            language = _loaded_module("mlx_vlm.models.qwen4_exp.language")
             target = getattr(language, "_QWEN4_BATCH_INVARIANT_FORWARD", None)
             hook = vars(target).get("_hyper_connection") if target is not None else None
             if (target is not None and _fast_verify_held(model)
@@ -7048,7 +8266,7 @@ def _code_name(code):
 
 @functools.cache
 def _moe_module_codes(module):
-    path = sys.modules[module].__file__
+    path = _loaded_module(module).__file__
     pending, codes = [compile(Path(path).read_text(), path, "exec", dont_inherit = True)], {}
     while pending:
         code = pending.pop()
@@ -7100,7 +8318,7 @@ class _MoEVerifyDispatch:
                 continue
             seen.add(id(fn))
             module = fn.__globals__.get("__name__", "")
-            owner = sys.modules.get(module)
+            owner = _loaded_module(module)
             # Repack copies the pinned affine bodies with private kernel factories. Walk those globals too.
             if owner is None or (fn.__globals__ is not vars(owner) and repack._ADAPTED_VERIFY.get(fn) is not fn.__code__):
                 raise ValueError("the verifier helper has an unverified namespace")
@@ -7195,7 +8413,7 @@ def _moe_verifier_class(cls):
     _MOE_VERIFY_METHODS[cls] = tuple(id(getattr(v, "__func__", v)) for v in vars(cls).values()
                                    if isinstance(getattr(v, "__func__", v), FunctionType))
     native = _verifier_native(cls)
-    target = getattr(sys.modules.get("mlx_vlm.models.qwen4_exp.language"), "Qwen4ExpBatchInvariantForward", None)
+    target = getattr(_loaded_module("mlx_vlm.models.qwen4_exp.language"), "Qwen4ExpBatchInvariantForward", None)
     if target is not None and issubclass(native, target):
         try:
             contracts = _resolved_bindings(_QWEN4_FORWARD_CONTRACT)
@@ -7272,7 +8490,7 @@ class _PlainMoE:
         self._router_verify = None
         if not self.router_quantized:
             self.bindings += ((vars(self.router), "_training", False),)
-            esv = sys.modules.get("mlx_vlm.models.exact_speculative_verify")
+            esv = _loaded_module("mlx_vlm.models.exact_speculative_verify")
             if esv is not None:
                 self._router_verify = getattr(esv, "exact_speculative_verify_weight", None)
                 self.bindings += ((vars(esv), "_EXACT_SPECULATIVE_VERIFY_GEMV", getattr(esv, "_EXACT_SPECULATIVE_VERIFY_GEMV", None)),)
@@ -7522,7 +8740,7 @@ def _plain_moe_plan(block, experts, rows = 1):
             or not _plain_moe_routes(block.num_experts, block.top_k)
             or not getattr(block, "norm_topk_prob", True)):  # < 0.7.8 always normalizes
         return None
-    language = sys.modules["mlx_vlm.models.qwen4_exp.language"]
+    language = _loaded_module("mlx_vlm.models.qwen4_exp.language")
     native = getattr(type(block), "_unsloth_router_native", type(block))
     common = getattr(block, "shared_expert", None)
     router_cls = _moe_router_class(native)
@@ -7608,7 +8826,7 @@ def _plain_moe_plan(block, experts, rows = 1):
                 or (rows > 1 and not all(_rows_packed(t) for t in _projection_tensors(router)))):
             return None
     else:
-        esv = sys.modules.get("mlx_vlm.models.exact_speculative_verify")
+        esv = _loaded_module("mlx_vlm.models.exact_speculative_verify")
         if (len(_projection_tensors(router)) != 1 or router.weight.dtype != mx.bfloat16
                 or router.weight.shape != (block.num_experts, hidden)
                 or (rows > 1 and (not _rows_packed(router.weight)
@@ -7979,7 +9197,7 @@ def _moe_routed_experts(block):
     if "_combine" in vars(base):  # mlx-vlm's SwitchGLU returns through this static helper
         functions[f"{base.__name__}._combine"] = "fe6e29351fdc9b1e"
     routed_bindings = _resolved_bindings({base.__module__: functions, **_CONV_SILU_CONTRACT})
-    native = sys.modules[base.__module__]
+    native = _loaded_module(base.__module__)
     family = getattr(type(block), "_unsloth_router_native", type(block))
     router = _moe_router_class(family)
     plain = family.__module__ == "mlx_vlm.models.qwen4_exp.language"
@@ -8872,26 +10090,33 @@ def _nax_int8_prefill_gather(owner, x, w, scales, biases, indices, sorted_indice
 
 
 def _nax_sorted_gather(owner, x, w, scales, biases, indices, sorted_indices, group_size, bits, mode, bindings,
-                       token_rows = None):
+                       token_rows = None, *, swiglu = False, activation = None):
     """The sorted gather kernel's result, or None for the native call."""
     T = _nax_gather_rows(owner, "_unsloth_nax_sorted_gather", x, w, indices, sorted_indices, bindings, token_rows)
     if not T or not _nax_qmm_eligible(nax.sorted_gather_qmm_supported, x.shape[-1], x.dtype, w, scales, biases,
                                       group_size, bits, mode):
         return None
     (E, N, _), K = w.shape, x.shape[-1]
+    if swiglu and N % 2:
+        return None
     low, high = nax.sorted_gather_row_range(E, bits)
     if not low <= T <= high or (token_rows is not None and token_rows.dtype not in (mx.uint32, mx.int32)):
         return None
-    key = (E, N, K, group_size, bits, x.dtype, token_rows is not None)
+    key = (E, N, K, group_size, bits, x.dtype, token_rows is not None, swiglu)
     verified = _NAX_SORTED_GATHER_VERIFIED.get(key)
     if verified is False:
         return None
-    routed = nax.sorted_gather_qmm(x.reshape(-1, K), w, scales, biases, indices, bits, token_rows).reshape(T, 1, N)
+    routed = (nax.sorted_gather_qmm(x.reshape(-1, K), w, scales, biases, indices, bits, token_rows, True) if swiglu
+              else nax.sorted_gather_qmm(x.reshape(-1, K), w, scales, biases, indices, bits, token_rows))
+    routed = routed.reshape(T, 1, N // 2 if swiglu else N)
     if verified is None:
         _staged_ready()
         try:
             native = mx.gather_qmm(x if token_rows is None else x[token_rows], w, scales, biases, rhs_indices = indices,
                                    transpose = True, group_size = group_size, bits = bits, sorted_indices = True)
+            if swiglu:
+                x_gate, x_up = mx.split(native, 2, axis = -1)
+                native = activation(x_up, x_gate)
             verified = _settled(mx.array_equal(routed.view(mx.uint16), native.view(mx.uint16)).item())
         except (RuntimeError, ValueError) as error:
             _unless_failed_buffer(error)
@@ -8993,7 +10218,7 @@ def _nax_switch_class(base, call, path):
 def _nax_switch_classes():
     classes = {}
     for path in _NAX_SWITCH_CONTRACT:
-        base = getattr(sys.modules.get(path), "QuantizedSwitchLinear", None)
+        base = getattr(_loaded_module(path), "QuantizedSwitchLinear", None)
         if isinstance(base, type) and base not in classes:
             swapped = _nax_switch_class(base, base.__call__, path)
             if swapped is not None:
@@ -9787,7 +11012,7 @@ def native_window_attention(model, *, _modules = None):
     """Run unpadded text-only Gemma4 sliding prefill on the native window kernel when available."""
     changed = []
     try:
-        runtime = sys.modules.get(_WINDOW_MASK_MODULE)
+        runtime = _loaded_module(_WINDOW_MASK_MODULE)
         bindings = _resolved_bindings(_WINDOW_MASK_CONTRACT) if runtime is not None else None
         if bindings is not None and attention.native_window_available():
             attention.install_fused_attention()
@@ -9958,7 +11183,7 @@ def _lazy_replay_verifier(verify, body):
 
 
 def _promote_qwen4_tapes(transaction):
-    transaction_cls = getattr(sys.modules.get("mlx_vlm.speculative.cache_state"), "SpeculativeCacheTransaction", None)
+    transaction_cls = getattr(_loaded_module("mlx_vlm.speculative.cache_state"), "SpeculativeCacheTransaction", None)
     if type(transaction) is not transaction_cls or not transaction._active or not transaction._entries:
         return
     entries, tapes = [], []
@@ -10062,7 +11287,7 @@ _QWEN4_ATTENTION_CONTRACT = {**_EXACT_ATTENTION_CONTRACT, "mlx_vlm.models.qwen4_
 
 def _qwen4_causal_mask(attention, cache, length):
     """Whether `build_mask` gave this block the causal mask: one sequence, no row past the indexer's `block_topk`."""
-    qsa = getattr(sys.modules.get("mlx_vlm.models.qwen4_exp.language"), "QSAKVCache", None)
+    qsa = getattr(_loaded_module("mlx_vlm.models.qwen4_exp.language"), "QSAKVCache", None)
     indexer, offset = getattr(attention, "indexer", None), getattr(cache, "offset", None)
     return (qsa is not None and type(cache) is qsa and type(offset) is int and indexer is not None
             and (offset + length) // indexer.compress_ratio <= indexer.block_topk)
@@ -10157,7 +11382,7 @@ def _drop_tap_requests(request, kept = ()):
 def layer_taps_served(language_model) -> bool:
     """Whether a batch-invariant forward of `language_model` run now fills `layer_taps`."""
     for family in SPECULATIVE_FAMILIES.values():
-        language = sys.modules.get(family.language)
+        language = _loaded_module(family.language)
         if "layer_taps" in family.capabilities and type(language_model).__call__ is getattr(getattr(language, "LanguageModel", None), "__call__", None):
             target = getattr(language, family.target, None)
             bindings = getattr(type(target), "_unsloth_layer_taps", None)
@@ -10508,7 +11733,7 @@ def _materialize_all_deferred(store):
 
 def _install_deferred_replay(cache, index, replay, retained, mask, rows, path_info = None):
     store = getattr(_VERIFY_STATE, "deferred", None)
-    arrays_cls = getattr(sys.modules.get("mlx_vlm.models.cache"), "ArraysCache", None)
+    arrays_cls = getattr(_loaded_module("mlx_vlm.models.cache"), "ArraysCache", None)
     if store is not None and arrays_cls is not None and type(cache) is arrays_cls and type(replay.args[-1]) is mx.array:
         cache.cache[index] = replay.args[-1]
         store[id(cache)] = (cache, index, replay, retained, mask, rows, path_info)
@@ -10550,7 +11775,7 @@ def _fast_commit_taped_single(transaction, tapes, keep):
     if (not transaction._active or transaction._rotating or not tapes
             or keep < 0 or keep > transaction.length or len(tapes) != len(transaction._entries)):
         return False
-    arrays_cls = getattr(sys.modules.get("mlx_vlm.models.cache"), "ArraysCache", None)
+    arrays_cls = getattr(_loaded_module("mlx_vlm.models.cache"), "ArraysCache", None)
     if arrays_cls is None:
         return False
     positions = transaction._positions
@@ -11309,7 +12534,7 @@ class _PathHistory:
 
 
 def _qwen4_group_norm_fits(norm):
-    language, bindings, group = sys.modules.get("mlx_vlm.models.qwen4_exp.language"), _QWEN4_PREFILL_BINDINGS[0], getattr(norm, "group_size", None)
+    language, bindings, group = _loaded_module("mlx_vlm.models.qwen4_exp.language"), _QWEN4_PREFILL_BINDINGS[0], getattr(norm, "group_size", None)
     return (language is not None and bindings is not None and type(norm).__call__ is language.Qwen4ExpRMSNorm.__call__
             and not norm.training and group and 1024 < group <= 4096 and not group % 128 and norm.weight.ndim == 1
             and not norm.weight.size % group and _verify_bindings_intact(bindings))
@@ -11383,7 +12608,7 @@ def _qsa_tree_fits(attention, cache, rows):
         return False
     if past + rows < (indexer.block_topk + 1) * indexer.compress_ratio:
         return True
-    language = sys.modules.get(_QSA_LANGUAGE)
+    language = _loaded_module(_QSA_LANGUAGE)
     if (not _qsa_tree_sparse(indexer, past) or language is None or type(cache) is not language.QSAKVCache
             or cache.keys is None or _invariant_attention_held(attention) or _qsa_tree_routes() is None):
         return False
@@ -11469,7 +12694,7 @@ def _verify_gdn_fits(layer, inputs, mask, cache):
 
 def _decode_gdn_fits(layer, inputs, mask, cache):
     """Whether the fused block can take this unmasked one-row step of a plain cache, before its projections run."""
-    arrays = sys.modules.get("mlx_vlm.models.cache")
+    arrays = _loaded_module("mlx_vlm.models.cache")
     arrays = getattr(arrays, "ArraysCache", None)
     if (inputs.ndim != 3 or inputs.shape[1] != 1 or arrays is None or not isinstance(cache, arrays)
             or getattr(cache, "history_capacity", 0)
@@ -11514,13 +12739,14 @@ def _gdn_block_fits(layer, inputs, mask, cache):
         norms = checks.get("gdn_norms")
         if norms is None:
             norms = checks["gdn_norms"] = tuple(
-                getattr(sys.modules.get(family.language), family.gdn_norm, None)
+                getattr(_loaded_module(family.language), family.gdn_norm, None)
                 for family in SPECULATIVE_FAMILIES.values())
     else:
         norms = tuple(
-            getattr(sys.modules.get(family.language), family.gdn_norm, None)
+            getattr(_loaded_module(family.language), family.gdn_norm, None)
             for family in SPECULATIVE_FAMILIES.values())
-    if type(conv) is not nn.Conv1d or "bias" in conv or type(norm) not in norms:
+    norm_type = getattr(type(norm), "_unsloth_qwen4_prefill_native", type(norm))
+    if type(conv) is not nn.Conv1d or "bias" in conv or norm_type not in norms:
         return False
     conv_w = dict.get(conv, "weight")
     norm_w = dict.get(norm, "weight")
@@ -11963,7 +13189,7 @@ def _prep_qk_fits(attention, rms_norm_cls, x, mask, cache, position_ids, positio
             or os.environ.get("UNSLOTH_MLX_FUSED_QWEN4_ATTN", "1") == "0" or _prep_qk_kernel() is None
             or "_prepare_projected_qkv" in vars(attention)
             or getattr(type(attention), "_prepare_projected_qkv", None) is not getattr(
-                getattr(sys.modules.get("mlx_vlm.models.qwen3_5.language"), "Qwen3_5Attention", None), "_prepare_projected_qkv", None)):
+                getattr(_loaded_module("mlx_vlm.models.qwen3_5.language"), "Qwen3_5Attention", None), "_prepare_projected_qkv", None)):
         return False
     checks = getattr(_VERIFY_STATE, "verify_checks", None)
     if checks is not None:
@@ -11984,9 +13210,9 @@ def _prep_qk_fits(attention, rms_norm_cls, x, mask, cache, position_ids, positio
             or q_norm.weight.shape != (D,) or k_norm.weight.shape != (D,)
             or q_norm.weight.dtype != k_norm.weight.dtype or q_norm.weight.dtype not in _GDN_PARAM_DTYPES):
         return False
-    if (type(rotary) is not getattr(sys.modules.get("mlx_vlm.models.qwen3_5.language"), "Qwen3_5RotaryEmbedding", None)
+    if (type(rotary) is not getattr(_loaded_module("mlx_vlm.models.qwen3_5.language"), "Qwen3_5RotaryEmbedding", None)
             or not _class_methods(type(rotary)).isdisjoint(vars(rotary))
-            or type(rotary).apply_rotary is not getattr(getattr(sys.modules.get("mlx_vlm.models.rope_utils"), "MRoPERotaryEmbedding", None), "apply_rotary", None)
+            or type(rotary).apply_rotary is not getattr(getattr(_loaded_module("mlx_vlm.models.rope_utils"), "MRoPERotaryEmbedding", None), "apply_rotary", None)
             or not getattr(rotary, "fused_apply", False) or getattr(rotary, "pairing", None) != "half_split"
             or getattr(rotary, "attention_scaling", 1.0) != 1.0 or rotary.position_selector is None
             or not (0 < rotary.dim <= D and rotary.dim % 2 == 0) or rotary.inv_freq.shape != (rotary.dim // 2,)):
@@ -12493,7 +13719,7 @@ def _launched_rows(queries, keys, values, scale, blocks, *, verdict_key = None):
 
 
 def _stores_as_kv_cache(cache):
-    native = getattr(sys.modules.get("mlx_vlm.models.cache"), "KVCache", None)
+    native = getattr(_loaded_module("mlx_vlm.models.cache"), "KVCache", None)
     return native is not None and getattr(type(cache), "update_and_fetch", None) is native.update_and_fetch
 
 
@@ -13157,13 +14383,13 @@ def _exact_verify_state_key(base, name):
         contracts.extend((_CONV_SILU_CONTRACT, _NAX_QMM_CONTRACT))
     if family.capabilities.get("attention") is not None:
         contracts.append(_PREP_QK_CONTRACT)
-    verifier = sys.modules.get("mlx_vlm.models.quantized_verifier")
-    sv = sys.modules.get("mlx_vlm.models.qwen3_5.speculative_verifier")
+    verifier = _loaded_module("mlx_vlm.models.quantized_verifier")
+    sv = _loaded_module("mlx_vlm.models.qwen3_5.speculative_verifier")
     forward = getattr(sv, "Qwen3_5BatchInvariantForward", None)
-    kernels = sys.modules.get("mlx_vlm.models.qwen3_5.gated_delta")
+    kernels = _loaded_module("mlx_vlm.models.qwen3_5.gated_delta")
     gated_delta = getattr(base, "_gated_delta", None)
     model_body = getattr(base, "_model", None)
-    language = sys.modules.get(family.language)
+    language = _loaded_module(family.language)
     state = [
         os.environ.get("UNSLOTH_MLX_FUSED_GDN_VERIFY") != "0",
         os.environ.get("UNSLOTH_MLX_STAGED_PLE_ROWS") != "0",
@@ -13187,13 +14413,13 @@ def _exact_verify_state_key(base, name):
         _SameBinding(getattr(language, "Qwen4ExpRMSNorm", None)),
     ]
     if family.language == "mlx_vlm.models.qwen4_exp.language":
-        state.append(_resolve_dotted(sys.modules.get("mlx_vlm.models.cache"), "ArraysCache"))
+        state.append(_resolve_dotted(_loaded_module("mlx_vlm.models.cache"), "ArraysCache"))
     seen = set()
     for contract in contracts:
         if not contract:
             continue
         for mod_name, names in contract.items():
-            mod = sys.modules.get(mod_name)
+            mod = _loaded_module(mod_name)
             for path in names:
                 key = (mod_name, path)
                 if key in seen:
@@ -13365,7 +14591,7 @@ def _build_exact_verify_class(base, name, *cache_key):
     family = SPECULATIVE_FAMILIES[name]
     entry = family.entry
     bindings = _resolved_bindings(family.contract)
-    verifier = sys.modules.get("mlx_vlm.models.quantized_verifier")
+    verifier = _loaded_module("mlx_vlm.models.quantized_verifier")
     if bindings is None or getattr(verifier, "_can_optimized_affine_linear", None) is None:
         return None
     norm_pins, ffn_pins = family.capabilities.get("verify_norm"), family.capabilities.get("verify_ffn")
@@ -13375,11 +14601,11 @@ def _build_exact_verify_class(base, name, *cache_key):
     native_entry = getattr(base, entry)
     tape_bindings = _resolved_bindings(_VERIFY_TAPE_CONTRACT if entry == "verify" else _CACHE_TAPE_CONTRACT)
     # A family's forward may inherit the pinned Qwen3.5 body.
-    forward = getattr(sys.modules.get("mlx_vlm.models.qwen3_5.speculative_verifier"), "Qwen3_5BatchInvariantForward", None)
+    forward = getattr(_loaded_module("mlx_vlm.models.qwen3_5.speculative_verifier"), "Qwen3_5BatchInvariantForward", None)
     native_layer = getattr(forward, "_layer", None)
     scoped_moe_ffn = ffn_pins is not None and native_layer is not None
     dense_simd_bindings = _resolved_bindings({**ffn_pins, **_CONV_SILU_CONTRACT, **_NAX_QMM_CONTRACT}) if scoped_moe_ffn else None
-    gated_delta, kernels = getattr(base, "_gated_delta", None), sys.modules.get("mlx_vlm.models.qwen3_5.gated_delta")
+    gated_delta, kernels = getattr(base, "_gated_delta", None), _loaded_module("mlx_vlm.models.qwen3_5.gated_delta")
     taped = None
     if (tape_bindings is not None and gated_delta is not None and kernels is not None
             and gated_delta is getattr(forward, "_gated_delta", None)
@@ -13401,7 +14627,7 @@ def _build_exact_verify_class(base, name, *cache_key):
                        if fused_bindings is not None and entry == "__call__" and tape_bindings is not None else None)
     split_window_bindings = (_resolved_bindings(_GDN_WINDOW_CONTRACT, report = False)
                              if fused_bindings is not None and family.language == "mlx_vlm.models.qwen4_exp.language" else None)
-    arrays_cache = _resolve_dotted(sys.modules.get("mlx_vlm.models.cache"), "ArraysCache")
+    arrays_cache = _resolve_dotted(_loaded_module("mlx_vlm.models.cache"), "ArraysCache")
     # A forward reads its disk PLE rows after its prefix is built, so the build overlaps the previous step's GPU
     # work. Only after a step that ran no first-use check: a check evaluates arrays that would read the rows unfilled.
     staged_bindings = (_resolved_bindings(_STAGED_ROWS_CONTRACT)
@@ -13735,11 +14961,11 @@ def _build_exact_verify_class(base, name, *cache_key):
         methods["_gated_delta"] = taped_gated_delta
     pins = family.capabilities.get("attention")
     attention_bindings = None if pins is None else _resolved_bindings(pins)
-    module = sys.modules.get("mlx_vlm.models.qwen3_5.speculative_verifier")
+    module = _loaded_module("mlx_vlm.models.qwen3_5.speculative_verifier")
     if attention_bindings is None or module is None:
         return _moe_verifier_class(type(f"_ScopedVerify{base.__name__}", (base,), methods))
 
-    language = sys.modules.get(family.language)
+    language = _loaded_module(family.language)
     qwen4_rms_norm = getattr(language, "Qwen4ExpRMSNorm", None)
     prep_qk_bindings = _resolved_bindings(_PREP_QK_CONTRACT) if qwen4_rms_norm is not None else None
 
@@ -13957,8 +15183,8 @@ def _exact_forwards(model, forwards, modules):
             usable = not getattr(model, "_unsloth_mlx_distributed_parallel_mode", None) and mx.metal.is_available()
             for name in forwards if usable else ():
                 family = SPECULATIVE_FAMILIES[name]
-                language = sys.modules.get(family.language)
-                native = getattr(sys.modules.get(family.module), family.forward, None)
+                language = _loaded_module(family.language)
+                native = getattr(_loaded_module(family.module), family.forward, None)
                 call = getattr(getattr(language, "LanguageModel", None), "__call__", None)
                 target = getattr(language, family.target, None)
                 if call is None or native is None or _verifier_native(type(target)) is not native:
@@ -14286,7 +15512,7 @@ def _fused_dflash2_class(base):
 def fused_drafter_ops(model) -> int:
     """Run a DFlash2 drafter's grouped dynamic convolutions and greedy candidate selection in a few kernels instead of
     hundreds; returns how many modules now do. Each produces the drafts mlx-vlm's methods do, bit for bit."""
-    module = sys.modules.get(_DFLASH2)
+    module = _loaded_module(_DFLASH2)
     bindings = _resolved_bindings(_DFLASH2_CONTRACT) if module is not None else None
     if bindings is None:
         return 0
@@ -14611,9 +15837,9 @@ def _draft_layer_class(base):
         if self.training or not _verify_bindings_intact(self._unsloth_draft_layer_bindings):
             return base.__call__(self, x, x_ctx, rope, cache, projected_context)
         if not getattr(self, "use_rope", True):
-            rope = sys.modules[_DFLASH2]._no_rope
+            rope = _loaded_module(_DFLASH2)._no_rope
         def finish(conv, hidden, dynamic, residual):
-            if (not conv.training and type(conv) is _fused_dflash2_class(sys.modules[_DFLASH2].GroupedDynamicCausalConv)
+            if (not conv.training and type(conv) is _fused_dflash2_class(_loaded_module(_DFLASH2).GroupedDynamicCausalConv)
                     and _fused_dflash2_serves(conv)):
                 out = _draft_convolution(hidden, dynamic, conv.base_kernel[1], conv.group_size, residual)
                 if out is not None:
@@ -14630,7 +15856,7 @@ def _draft_layer_class(base):
 
 def fused_drafter_layers(model) -> int:
     """Fold covered DFlash2 convolution residuals into their layer's kernels; returns covered layers."""
-    module = sys.modules.get(_DFLASH2)
+    module = _loaded_module(_DFLASH2)
     bindings = _first_resolved(_DRAFT_LAYER_CONTRACTS) if module else None
     if bindings is None:
         return 0
@@ -14968,7 +16194,7 @@ def _lane_verify_class(base):
     native = _verifier_native(base)
     qwen4 = native.__module__ == "mlx_vlm.models.qwen4_exp.language"
     entry = next(family.entry for family in SPECULATIVE_FAMILIES.values()
-                 if getattr(sys.modules.get(family.module), family.forward, None) is native)
+                 if getattr(_loaded_module(family.module), family.forward, None) is native)
 
     def verify(self, language_model, *args, **kwargs):
         outer = getattr(_VERIFY_STATE, "lane", False)
@@ -15240,13 +16466,13 @@ def _lane_coverage(model, modules):
     modules = {id(module): module for _, module in _fusion_modules(model, modules)}
     calls = []
     for family in SPECULATIVE_FAMILIES.values():
-        language = sys.modules.get(family.language)
-        native = getattr(sys.modules.get(family.module), family.forward, None)
+        language = _loaded_module(family.language)
+        native = getattr(_loaded_module(family.module), family.forward, None)
         call = getattr(getattr(language, "LanguageModel", None), "__call__", None)
         target = getattr(language, family.target, None)
         if "lanes" in family.capabilities and call is not None and native is not None and _verifier_native(type(target)) is native:
             calls.append((target, native, call))
-    calls += [(None, None, getattr(getattr(sys.modules.get(name), "LanguageModel", None), "__call__", None))
+    calls += [(None, None, getattr(getattr(_loaded_module(name), "LanguageModel", None), "__call__", None))
               for name in LANE_FAMILIES.values()]
     for target, native, call in calls:
         found = [module for module in modules.values() if call is not None and getattr(type(module), "__call__", None) is call]
@@ -15325,12 +16551,12 @@ def _invariant_attention(queries, keys, values, scale, cache, mask, *, attend = 
     if _stores_as_kv_cache(cache):
         causal = isinstance(mask, str) and mask == "causal" or mask is None and queries.shape[2] == 1
         return attend(queries, keys, values, scale) if causal else None
-    batch = getattr(sys.modules.get("mlx_vlm.models.cache"), "BatchKVCache", None)
+    batch = getattr(_loaded_module("mlx_vlm.models.cache"), "BatchKVCache", None)
     if batch is None or any(getattr(type(cache), name, None) is not getattr(batch, name)
                             for name in ("update_and_fetch", "extract", "make_mask")):
         return None
     pads = getattr(cache, "_qwen3_5_decode_left_padding", None)
-    pads = pads or (sys.modules["mlx_vlm.models.qwen3_5.language"]._qwen3_5_left_padding_info(cache) or ((),))[0]
+    pads = pads or (_loaded_module("mlx_vlm.models.qwen3_5.language")._qwen3_5_left_padding_info(cache) or ((),))[0]
     if len(pads) != queries.shape[0] or not 0 <= min(pads) <= max(pads) <= keys.shape[2] - queries.shape[2]:
         return None
     if len(set(pads)) == 1:
@@ -15448,7 +16674,7 @@ def row_invariant_tree_verify(model, *, _modules = None):
             for family in SPECULATIVE_FAMILIES.values():
                 # Trees stay off where the verifier's attention their branch runs in does not resolve.
                 parts = (family.capabilities.get("tree_verify"), family.capabilities.get("attention"), family.contract)
-                call = getattr(getattr(sys.modules.get(family.language), "LanguageModel", None), "__call__", None)
+                call = getattr(getattr(_loaded_module(family.language), "LanguageModel", None), "__call__", None)
                 if call is None or None in parts or any(_resolved_bindings(p) is None for p in parts):
                     continue
                 modules = list(_fusion_modules(model, _modules))
@@ -15677,7 +16903,7 @@ def _shared_vocabulary_class(base, bindings):
 def share_drafter_vocabulary(model, target):
     language = getattr(target, "language_model", target)
     head = language.get("lm_head")
-    module = sys.modules.get(_DFLASH2)
+    module = _loaded_module(_DFLASH2)
     bindings = _resolved_bindings({**_SPARSE_DFLASH2_CONTRACT, **_NAX_QMM_CONTRACT}, report = False)
     if (module is None or type(model) is not module.DFlash2DraftModel or model.get("lm_head") is not head
             or not bindings or not nax.nax_available() or not fast_verify_requested(target)
@@ -15912,7 +17138,7 @@ class _SparseDrafter:
 
 
 def sparse_drafter(model, target, original):
-    module = sys.modules.get(_DFLASH2)
+    module = _loaded_module(_DFLASH2)
     base = vars(type(model)).get("_unsloth_vocabulary_native", type(model))
     if (not _lane_kernel_on() or module is None or base is not module.DFlash2DraftModel
             or type(model.candidate_selector) is not _fused_dflash2_class(module.CandidateSelector)):
@@ -15988,7 +17214,7 @@ class _MarkovTreeDrafter:
 
 def markov_tree_drafter(model, original):
     """`original` able to draft trees too, for a DSpark drafter with the pairwise Markov head in the target's vocabulary."""
-    module = sys.modules.get(_DSPARK)
+    module = _loaded_module(_DSPARK)
     if (module is None or not mx.metal.is_available() or type(model) is not module.DSparkDraftModel
             or type(model.markov_head) is not module.VanillaMarkov or model.d2t is not None or original != model.draft_block
             or model.config.vocab_size < _MARKOV_TREE_TOP):
@@ -16151,7 +17377,7 @@ def _predraft_class(base):
 def predraft_attention(model) -> int:
     """Let a DFlash-family drafter draft a block through `PredraftCache`s; returns how many verified rows a block may
     then read (0 when an attention or cache is not one the predraft reproduces, or upstream changed)."""
-    module = sys.modules.get(_DFLASH)
+    module = _loaded_module(_DFLASH)
     if module is None or _resolved_bindings(_PREDRAFT_CONTRACT) is None:
         return 0
     from mlx_vlm.models.cache import KVCache, RotatingKVCache
@@ -16499,7 +17725,7 @@ def fused_decode_attention(model, *, _modules = None):
                 specs = {}
                 for path, contract in _WIDE_ATTENTION_CONTRACT.items():
                     bindings = _resolved_bindings({path: contract})
-                    cache_type = getattr(sys.modules.get(path.rsplit(".", 1)[0] + ".cache"), "KVCache", None)
+                    cache_type = getattr(_loaded_module(path.rsplit(".", 1)[0] + ".cache"), "KVCache", None)
                     if bindings and cache_type is not None:
                         specs[bindings[0][2]] = cache_type
                 for _, module in _fusion_modules(model, _modules):
@@ -16863,6 +18089,25 @@ _QSA_SELECT_CONTRACT = {
 _QSA_LOCK = RLock()
 _QSA_SCOPES = {}
 _QSA_VERDICTS = {}
+_QSA_FUSED_VERDICTS = {}
+_QSA_FAST_INDEX = [0]
+_QSA_TRIVIAL = local()
+
+
+def _qsa_mark_trivial(picks, key_len):
+    _QSA_TRIVIAL.last = (picks, key_len)
+
+
+def _qsa_fused_verified(key):
+    return bool(_QSA_FUSED_VERDICTS.get(key))
+
+
+def _qsa_is_trivial(picks, key_len, cache):
+    last = getattr(_QSA_TRIVIAL, "last", None)
+    offset = getattr(cache, "offset", None) if cache is not None else None
+    return (_INT8_PREFILL_CHECKS.get() not in (None, False)
+            and last is not None and last[0] is picks and last[1] == key_len
+            and isinstance(offset, int) and offset == key_len)
 
 
 @functools.cache
@@ -16875,14 +18120,52 @@ def _qsa_direct_selection(native):
                       for target in node.targets)]
     if len(scores) != 1 or len(counts) != 3 or not isinstance(tree.body[-1], ast.Return):
         return None
-    branch = ast.parse("if zero_padding and cache is not None and self.block_topk > 0 "
-                       "and pooled_keys.shape[2] > self.block_topk: pass").body[0]
-    branch.body = [*counts, *ast.parse("selected_blocks = _unsloth_qsa_attention.select_blocks("
-                                     "scores, complete_counts, self.block_topk, self.head_dim)").body,
-                   copy.deepcopy(tree.body[-1])]
-    tree.body.insert(scores[0] + 1, branch)
+    post_branch = ast.parse("if zero_padding and cache is not None and self.block_topk > 0 "
+                            "and pooled_keys.shape[2] > self.block_topk: pass").body[0]
+    post_branch.body = [*counts, *ast.parse("selected_blocks = _unsloth_qsa_attention.select_blocks("
+                                            "scores, complete_counts, self.block_topk, self.head_dim)").body,
+                        copy.deepcopy(tree.body[-1])]
+    pre_branch = ast.parse("if zero_padding and cache is not None and self.block_topk > 0: pass").body[0]
+    trivial_if = ast.parse(
+        "if pooled_keys.shape[2] <= self.block_topk and isinstance(past_index_len, int) "
+        "and isinstance(past_len, int) and past_index_len == past_len and past_index_len + seq_len == key_len: pass"
+    ).body[0]
+    trivial_if.body = [
+        *copy.deepcopy(counts),
+        *ast.parse(
+            "_unsloth_qsa_idx = mx.arange(self.block_topk, dtype=mx.int32)[None, None] "
+            "- (self.block_topk - complete_counts[..., None])\n"
+            "selected_blocks = mx.where(_unsloth_qsa_idx >= 0, _unsloth_qsa_idx, -1)\n"
+            "if batch == 1 and seq_len > 1 and past_index_len == past_len:\n"
+            "    _unsloth_qsa_mark_trivial(selected_blocks, key_len)"
+        ).body,
+        copy.deepcopy(tree.body[-1]),
+    ]
+    fused_if = ast.parse(
+        "if _unsloth_qsa_fast_index[0] "
+        "and _unsloth_qsa_fused_verified((self.n_heads, self.head_dim, self.block_topk, qk.dtype)) "
+        "and _unsloth_qsa_attention.score_and_select_supported(query, pooled_keys, self.block_topk): pass"
+    ).body[0]
+    fused_if.body = [
+        *copy.deepcopy(counts),
+        *ast.parse(
+            "selected_blocks = _unsloth_qsa_attention.score_and_select_blocks("
+            "query, pooled_keys, complete_counts, self.block_topk, self.head_dim)"
+        ).body,
+        copy.deepcopy(tree.body[-1]),
+    ]
+    trivial_if.orelse = [fused_if]
+    pre_branch.body = [trivial_if]
+    tree.body.insert(scores[0] + 1, post_branch)
+    tree.body.insert(scores[0], pre_branch)
     function = _function_from_ast(native, tree)
-    namespace = {**native.__globals__, "_unsloth_qsa_attention": attention}
+    namespace = {
+        **native.__globals__,
+        "_unsloth_qsa_attention": attention,
+        "_unsloth_qsa_fast_index": _QSA_FAST_INDEX,
+        "_unsloth_qsa_fused_verified": _qsa_fused_verified,
+        "_unsloth_qsa_mark_trivial": _qsa_mark_trivial,
+    }
     routed = FunctionType(function.__code__, namespace, function.__name__, native.__defaults__, native.__closure__)
     routed.__kwdefaults__ = native.__kwdefaults__
     bindings = [(native.__globals__, name, native.__globals__[name])
@@ -16906,15 +18189,39 @@ def _qsa_select_route(native, bindings):
         if plan is not None:
             if self.training or not _bindings_intact(direct_bindings):
                 return native(self, qk, cache, position_ids)
-            verdict = _QSA_VERDICTS.get((self.n_heads, self.head_dim, self.block_topk, qk.shape[1] == 1))
-            if verdict is not None:
-                return plan[0](self, qk, cache, position_ids) if verdict else native(self, qk, cache, position_ids)
+            single = qk.shape[1] == 1
+            if cache is not None and self.block_topk > 0 and not single:
+                offset = getattr(cache, "offset", None)
+                if isinstance(offset, int):
+                    past_idx = getattr(cache, "index_offset", None)
+                    if past_idx is None:
+                        idx_keys = getattr(cache, "index_keys", None)
+                        past_idx = idx_keys.shape[1] if isinstance(idx_keys, mx.array) else offset
+                    if isinstance(past_idx, int) and past_idx == offset and (past_idx + qk.shape[1]) // self.compress_ratio <= self.block_topk:
+                        return plan[0](self, qk, cache, position_ids)
+            if self.n_heads > attention._SELECT_MAX_HEADS:
+                return native(self, qk, cache, position_ids)
+            verdict = _QSA_VERDICTS.get((self.n_heads, self.head_dim, self.block_topk, single))
+            if verdict is False:
+                return native(self, qk, cache, position_ids)
+            if verdict is True:
+                idx_state = getattr(cache, "index_keys", None)
+                if not isinstance(idx_state, mx.array):
+                    idx_state = getattr(cache, "index_block_keys", None)
+                dtype_ok = qk.dtype in _HALF and (not isinstance(idx_state, mx.array) or idx_state.dtype == qk.dtype)
+                fused_pending = (not single and _QSA_FAST_INDEX[0] and dtype_ok
+                                 and attention.score_and_select_shape_supported(
+                                     self.n_heads, self.head_dim, qk.shape[1], self.block_topk, qk.dtype)
+                                 and (self.n_heads, self.head_dim, self.block_topk, qk.dtype) not in _QSA_FUSED_VERDICTS)
+                if not fused_pending:
+                    return plan[0](self, qk, cache, position_ids)
         past = cache.offset if cache is not None else 0
         selection = native(self, qk, cache, position_ids)
         pooled = getattr(cache, "index_block_keys", None)
         # The native top-k is still lazy; once the picks replace it, it is never evaluated.
         # The kernel needs a positive budget: a config whose indexer budget is under one block leaves it at 0.
         if (selection is None or not selection.zero_padding or not isinstance(pooled, mx.array) or self.block_topk < 1
+                or self.n_heads > attention._SELECT_MAX_HEADS
                 or pooled.shape[2] <= self.block_topk or self.training or not _bindings_intact(bindings)):
             return selection
         batch, rows, _ = qk.shape
@@ -16922,11 +18229,12 @@ def _qsa_select_route(native, bindings):
             position_ids = self._default_position_ids(batch, past, rows)
         query = qk.reshape(batch, rows, self.n_heads + self.kv_heads, self.head_dim)[:, :, : self.n_heads]
         query = self._apply_rope(self.q_layernorm(query).transpose(0, 2, 1, 3), position_ids)
-        scores = query.astype(mx.float32) @ pooled.astype(mx.float32).transpose(0, 1, 3, 2)
-        picks = attention.select_blocks(scores, selection.complete_counts, self.block_topk, self.head_dim)
         key = (self.n_heads, self.head_dim, self.block_topk, rows == 1)
         verdict = _QSA_VERDICTS.get(key)
+        picks = None
         if verdict is None:
+            scores = query.astype(mx.float32) @ pooled.astype(mx.float32).transpose(0, 1, 3, 2)
+            picks = attention.select_blocks(scores, selection.complete_counts, self.block_topk, self.head_dim)
             _staged_ready()
             try:
                 verdict = _settled(bool(mx.array_equal(mx.sort(selection.selected_blocks, axis = -1), picks).item()))
@@ -16937,7 +18245,27 @@ def _qsa_select_route(native, bindings):
             if not verdict:
                 logger.warning("the QSA block selection kernel picked other blocks than argpartition for %d "
                                "indexer heads of width %d and top-%d; the native selection stays in use", *key[:3])
-        if verdict:
+        if verdict and _QSA_FAST_INDEX[0] and attention.score_and_select_supported(query, pooled, self.block_topk):
+            fkey = (self.n_heads, self.head_dim, self.block_topk, qk.dtype)
+            if fkey not in _QSA_FUSED_VERDICTS:
+                fused_picks = attention.score_and_select_blocks(
+                    query, pooled, selection.complete_counts, self.block_topk, self.head_dim)
+                _staged_ready()
+                try:
+                    fverdict = _settled(bool(mx.array_equal(
+                        mx.sort(selection.selected_blocks, axis = -1), mx.sort(fused_picks, axis = -1)).item()))
+                except (RuntimeError, ValueError) as error:
+                    _unless_failed_buffer(error)
+                    if picks is None:
+                        scores = query.astype(mx.float32) @ pooled.astype(mx.float32).transpose(0, 1, 3, 2)
+                        picks = attention.select_blocks(scores, selection.complete_counts, self.block_topk, self.head_dim)
+                    selection.selected_blocks = picks
+                    return selection
+                _QSA_FUSED_VERDICTS[fkey] = fverdict
+                if not fverdict:
+                    logger.warning("the fused QSA indexer kernel picked other blocks than argpartition for %d "
+                                   "indexer heads of width %d, top-%d and %s; the unfused route stays in use", *fkey)
+        if verdict and picks is not None:
             selection.selected_blocks = picks
         return selection
 
@@ -17025,7 +18353,7 @@ def _qsa_tree_bindings():
 
 def _qsa_tree_routes():
     # The tree kernel is the indexed decode kernel's, so `UNSLOTH_MLX_QSA_DECODE=0` leaves sparse trees to chains too.
-    kernels, bindings = sys.modules.get(_QSA_KERNELS), _qsa_tree_bindings()
+    kernels, bindings = _loaded_module(_QSA_KERNELS), _qsa_tree_bindings()
     if (os.environ.get("UNSLOTH_MLX_QSA_DECODE", "1") == "0" or kernels is None or bindings is None
             or not _bindings_intact(bindings)):
         return None
@@ -17040,13 +18368,16 @@ def _qsa_tree_geometry(attention, dtype):
 
 def _qsa_tree_kernel_picks(indexer):
     # The chain's route: the selection kernel only where `fused_qsa_attention` serves it and it matched argpartition.
-    return bool(getattr(type(indexer).select_from_projected, "_unsloth_exact_route_of", None) is not None
+    return bool(1 <= indexer.n_heads <= attention._SELECT_MAX_HEADS
+                and getattr(type(indexer).select_from_projected, "_unsloth_exact_route_of", None) is not None
                 and attention._select_kernel() is not None
                 and _QSA_VERDICTS.get((indexer.n_heads, indexer.head_dim, indexer.block_topk, False)))
 
 
-def _qsa_tree_pick_routes():
-    return ((False, True) if os.environ.get("UNSLOTH_MLX_QSA_SELECT", "1") != "0" and attention._select_kernel() is not None
+def _qsa_tree_pick_routes(heads = None):
+    return ((False, True) if os.environ.get("UNSLOTH_MLX_QSA_SELECT", "1") != "0"
+            and attention._select_kernel() is not None
+            and (heads is None or 1 <= heads <= attention._SELECT_MAX_HEADS)
             else (False,))
 
 
@@ -17140,7 +18471,7 @@ def _qsa_index_prep_kernel():
 def _qsa_index_prep(indexer, qk, keys, ids, positions, gather, extra):
     ratio, heads, width, rows = indexer.compress_ratio, indexer.n_heads, indexer.head_dim, qk.shape[1]
     rotary, q_norm, k_norm = indexer.rotary_emb, indexer.q_layernorm, indexer.k_layernorm
-    language = sys.modules.get(_QSA_LANGUAGE)
+    language = _loaded_module(_QSA_LANGUAGE)
     pos3 = positions.ndim == 3
     if (_qsa_index_prep_kernel() is None or mx.default_device() != mx.gpu or language is None or indexer.kv_heads != 1
             or width not in (128, 256, 512) or not 1 < ratio < 32 or qk.dtype not in (mx.bfloat16, mx.float16)
@@ -17149,7 +18480,7 @@ def _qsa_index_prep(indexer, qk, keys, ids, positions, gather, extra):
                    or norm.weight.shape != (width,) for norm in (q_norm, k_norm)) or q_norm.eps != k_norm.eps
             or q_norm.weight.dtype != k_norm.weight.dtype or "_apply_rope" in vars(indexer)
             or type(indexer)._apply_rope is not language.Qwen4ExpQSAIndexer._apply_rope
-            or type(rotary).apply_rotary is not getattr(sys.modules.get("mlx_vlm.models.rope_utils"), "MRoPERotaryEmbedding", None).apply_rotary
+            or type(rotary).apply_rotary is not getattr(_loaded_module("mlx_vlm.models.rope_utils"), "MRoPERotaryEmbedding", None).apply_rotary
             or not _class_methods(type(rotary)).isdisjoint(vars(rotary))
             or not getattr(rotary, "fused_apply", False) or getattr(rotary, "pairing", None) != "half_split"
             or getattr(rotary, "attention_scaling", 1.0) != 1.0 or rotary.position_selector is None
@@ -17197,7 +18528,7 @@ _QSA_HISTORY_FOLD = 1024
 
 
 def _qsa_concat_positions(parts):
-    language = sys.modules[_QSA_LANGUAGE]
+    language = _loaded_module(_QSA_LANGUAGE)
     out = parts[0]
     for part in parts[1:]:
         out = language._append_indexer_positions(out, part)
@@ -17370,8 +18701,8 @@ def _qsa_tree_meta(tree, past, rows, ratio):
 
 
 def _qsa_tree_attention(queries, keys, values, scale, selection):
-    """Each tree row's QSA attention, as its path's chain row attends with the same picks: bit for bit on mlx-vlm's kernel, or to rounding on the split kernel where admitted."""
-    kernels, ratio = sys.modules[_QSA_KERNELS], selection.block_size
+    """Tree rows match their path's chain row, bit-exact on mlx-vlm's kernel and to rounding on the split one."""
+    kernels, ratio = _loaded_module(_QSA_KERNELS), selection.block_size
     batch, heads, rows, dim = queries.shape
     topk = selection.selected_blocks.shape[-1]
     if getattr(selection, "split", False):
@@ -17394,7 +18725,7 @@ def _qsa_tree_checked(attention, dtype, rows, routes):
     # own select and kernel (not the routes, whose first-use verdicts belong to live inputs). The split kernel's rows must
     # be its own rows on their paths laid out as chains, bit for bit, and fp32 attention's to rounding.
     from .attention import _fp32_prefill, rounding_close, split_attention, split_attention_supported
-    indexer, language, kernels = attention.indexer, sys.modules[_QSA_LANGUAGE], sys.modules[_QSA_KERNELS]
+    indexer, language, kernels = attention.indexer, _loaded_module(_QSA_LANGUAGE), _loaded_module(_QSA_KERNELS)
     select, attend = (_exact_route_native(f) or f for f in (type(indexer).select_from_projected, kernels.qsa_sparse_attention))
     ratio, topk, width = indexer.compress_ratio, indexer.block_topk, indexer.head_dim
     split = rows // 2 + 1
@@ -17464,7 +18795,7 @@ def _qsa_tree_admit(language_model, cache, rows):
         if getattr(attention, "indexer", None) is None or getattr(entry, "keys", None) is None:
             continue
         geometry = _qsa_tree_geometry(attention, entry.keys.dtype)
-        routes = [route for route in _qsa_tree_pick_routes() if (geometry, rows, route) not in _QSA_TREE_VERDICTS]
+        routes = [route for route in _qsa_tree_pick_routes(attention.indexer.n_heads) if (geometry, rows, route) not in _QSA_TREE_VERDICTS]
         if not routes or _qsa_tree_routes() is None:
             continue
         _staged_ready()
@@ -17528,9 +18859,12 @@ def _qsa_prefill_route(native, bindings, plan_of, indexed, routes):
         if (not mlx_training_patches_active() and _bindings_intact(bindings)
                 and plan_of(queries, keys, values, block_indices, query_ends, block_size = block_size, causal = causal,
                             allow_sparse_decode = allow_sparse_decode) is indexed):
+            if (causal and mask is None and queries.shape[2] <= keys.shape[2]
+                    and _qsa_is_trivial(block_indices, keys.shape[2], cache)):
+                return mx.fast.scaled_dot_product_attention(queries, keys, values, scale = scale, mask = "causal")
             for supported, attend in routes:
-                if supported(queries, keys, block_indices, block_size):
-                    return attend(queries, keys, values, block_indices, query_ends, scale)
+                if supported(queries, keys, block_indices, block_size, values):
+                    return attend(queries, keys, values, block_indices, query_ends, scale, block_size)
         return native(queries, keys, values, block_indices, query_ends, cache = cache, scale = scale,
                       block_size = block_size, causal = causal, mask = mask, mask_factory = mask_factory,
                       allow_sparse_decode = allow_sparse_decode)
@@ -17555,7 +18889,7 @@ def _qsa_routes(model, modules, enter):
     entered = []
     try:
         with _QSA_LOCK:
-            language = sys.modules.get("mlx_vlm.models.qwen4_exp.language")
+            language = _loaded_module("mlx_vlm.models.qwen4_exp.language")
             indexer = getattr(language, "Qwen4ExpQSAIndexer", None)
             if (indexer is not None and not getattr(model, "_unsloth_mlx_distributed_parallel_mode", None)
                     and any(isinstance(module, indexer) and not module.training
@@ -17565,6 +18899,9 @@ def _qsa_routes(model, modules, enter):
     finally:
         with _QSA_LOCK:
             for key, held in entered:
+                if key == "fast_index":
+                    _QSA_FAST_INDEX[0] -= 1
+                    continue
                 held[0] -= 1
                 if not held[0]:
                     _, owner, name, native, route = held
@@ -17584,7 +18921,7 @@ def fused_qsa_attention(model, *, _modules = None):
     def enter(entered, language, indexer):
         if os.environ.get("UNSLOTH_MLX_QSA_SELECT", "1") != "0" and attention._select_kernel() is not None:
             _qsa_enter(entered, "select", _QSA_SELECT_CONTRACT, indexer, "select_from_projected", _qsa_select_route)
-        kernels = sys.modules.get("mlx_vlm.models.qwen4_exp.qsa_kernel")
+        kernels = _loaded_module("mlx_vlm.models.qwen4_exp.qsa_kernel")
         source = getattr(kernels, "_QSA_SPARSE_ATTENTION_SOURCE", "")
         if (os.environ.get("UNSLOTH_MLX_QSA_DECODE", "1") != "0" and kernels is not None
                 and (kernel := _qsa_decode_kernel(source)) is not None):
@@ -17601,7 +18938,7 @@ def fast_qsa_prefill(model, *, _modules = None):
     kernel. `dispatch_qsa_attention` is rebound process-wide while any scope is open.
     `UNSLOTH_MLX_FAST_QSA=0` turns the route off."""
     def enter(entered, language, indexer):
-        kernels = sys.modules.get("mlx_vlm.models.qwen4_exp.qsa_kernel")
+        kernels = _loaded_module("mlx_vlm.models.qwen4_exp.qsa_kernel")
         if kernels is None or os.environ.get("UNSLOTH_MLX_FAST_QSA", "1") == "0":
             return
         # The tensor-unit kernel covers measured layouts only; other layouts take the simdgroup kernel.
@@ -17617,6 +18954,9 @@ def fast_qsa_prefill(model, *, _modules = None):
                    lambda native, bindings: _qsa_prefill_route(
                        native, bindings, kernels.select_qsa_execution_plan,
                        kernels.QSAExecutionPlan.INDEXED_SPARSE_PREFILL, routes))
+        if nax.kernel_probe_passed(attention.INDEX_SCORES_PROBE_KEY, attention.__name__, "probe_index_scores"):
+            _QSA_FAST_INDEX[0] += 1
+            entered.append(("fast_index", None))
 
     return _qsa_routes(model, _modules, enter)
 
@@ -17854,7 +19194,7 @@ def exact_ple_row_reads(model, *, _modules = None):
         with _PLE_READ_LOCK:
             if hasattr(os, "preadv") and _mincore() is not None:
                 for module_name, class_name, attribute, contract, prepare in _ple_read_sites():
-                    base = getattr(sys.modules.get(module_name), class_name, None)
+                    base = getattr(_loaded_module(module_name), class_name, None)
                     if base is None:
                         continue
                     bindings = None
@@ -18231,7 +19571,7 @@ def resident_ple_lookup(model, *, _modules = None):
     changed = []
     try:
         with _PLE_LOOKUP_LOCK:
-            language = sys.modules.get(_PLE_LANGUAGE)
+            language = _loaded_module(_PLE_LANGUAGE)
             base, ngram_type = getattr(language, "ShardedEmbedding", None), getattr(language, "Qwen4ExpNGramEmbedding", None)
             bindings, hashes = None, ()
             for _, ngram in _fusion_modules(model, _modules) if base is not None and mx.metal.is_available() else ():
@@ -18454,7 +19794,7 @@ def exact_qsa_trim(model, *, _modules = None):
     entered = False
     try:
         with _QSA_TRIM_LOCK:
-            language = sys.modules.get(_QSA_LANGUAGE)
+            language = _loaded_module(_QSA_LANGUAGE)
             indexer = getattr(language, "Qwen4ExpQSAIndexer", None)
             if (os.environ.get("UNSLOTH_MLX_QSA_TRIM_KEEPS_BLOCKS", "1") != "0" and indexer is not None
                     and any(isinstance(module, indexer) for _, module in _fusion_modules(model, _modules))):
@@ -18562,7 +19902,7 @@ def exact_padded_row_decode(model, *, _modules = None):
     entered = False
     try:
         with _PADDED_ROW_LOCK:
-            language = sys.modules.get(_PADDED_ROW_LANGUAGE)
+            language = _loaded_module(_PADDED_ROW_LANGUAGE)
             layer = getattr(language, "Qwen3_5Attention", None)
             if (os.environ.get("UNSLOTH_MLX_PADDED_ROW_DECODE", "1") != "0" and layer is not None
                     and mx.metal.is_available()
@@ -18749,7 +20089,7 @@ def _conv_tail_class(base):
         contract[cache_type.__module__][cache_type.__name__ + ".advance"] = "f636f00bee827a1f"
     bindings = _resolved_bindings(contract, report = False)
     if (not bindings or namespace.get("mx") is not mx
-            or getattr(sys.modules.get(call.__module__), base.__name__, None) is not base
+            or getattr(_loaded_module(call.__module__), base.__name__, None) is not base
             or (shared and namespace["_update_conv_cache"].__globals__ is not namespace)):
         return None
     method = "__call__" if shared else "_convolve_projected"
@@ -19267,7 +20607,7 @@ def _warm_verify_moe(model, **scopes):
     if (os.environ.get("UNSLOTH_MLX_VERIFY_MOE", "1") == "0"
             or not getattr(model, "_unsloth_speculates", False)):
         return
-    language = sys.modules.get("mlx_vlm.models.qwen4_exp.language")
+    language = _loaded_module("mlx_vlm.models.qwen4_exp.language")
     target = getattr(language, "_QWEN4_BATCH_INVARIANT_FORWARD", None)
     if target is None:
         return
@@ -19359,7 +20699,7 @@ def _warm_verify_gdn(model):
     # Whether a layer class takes the L2 q/k norm.
     speculates = getattr(model, "_unsloth_speculates", False)
     # A family decoding on its verify forward launches the block only in speculative calls.
-    l2_of = {getattr(sys.modules.get(family.language), family.gdn_layer, None): family.gdn_l2
+    l2_of = {getattr(_loaded_module(family.language), family.gdn_layer, None): family.gdn_l2
              for family in SPECULATIVE_FAMILIES.values() if speculates or family.entry == "verify"}
     l2_of.pop(None, None)
     if (not l2_of or os.environ.get("UNSLOTH_MLX_FUSED_GDN_VERIFY") == "0" or not hasattr(model, "named_modules")
@@ -19388,14 +20728,14 @@ def _warm_verify_gdn(model):
     if speculates:
         for name, family in SPECULATIVE_FAMILIES.items():
             with _exact_forwards(model, (name,), None):
-                _settle_verify_gdn(model, getattr(sys.modules.get(family.language), family.target, None), shapes)
+                _settle_verify_gdn(model, getattr(_loaded_module(family.language), family.target, None), shapes)
 
 
 def _settle_verify_gdn(model, verifier, shapes):
-    caches = sys.modules.get("mlx_vlm.models.cache")
+    caches = _loaded_module("mlx_vlm.models.cache")
     served = {id(layer) for _, owner in model.named_modules() if vars(owner).get("_unsloth_verify_scopes")
               for _, layer in owner.named_modules()}
-    transactions, widths = sys.modules.get("mlx_vlm.speculative.cache_state"), range(2, _VERIFY_GDN_MAX_ROWS + 1)
+    transactions, widths = _loaded_module("mlx_vlm.speculative.cache_state"), range(2, _VERIFY_GDN_MAX_ROWS + 1)
     if caches is None or transactions is None or not hasattr(type(verifier), "_unsloth_verify_native"):
         return
     outer = getattr(_VERIFY_STATE, "serving", False), getattr(_VERIFY_STATE, "tapes", None)

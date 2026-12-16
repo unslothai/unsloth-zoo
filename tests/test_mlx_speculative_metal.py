@@ -2663,10 +2663,12 @@ def test_exact_verify_class_cache_tracks_late_imports_and_contract_patches(qwen4
     saved_gd = sys.modules.get("mlx_vlm.models.qwen3_5.gated_delta")
     with monkeypatch.context() as patch:
         patch.delitem(sys.modules, "mlx_vlm.speculative.cache_state", raising = False)
+        patch.delattr(sys.modules["mlx_vlm.speculative"], "cache_state", raising = False)
         with inference.exact_batch_invariant_decode(model):
             cls_no_cs = type(q4_lang._QWEN4_BATCH_INVARIANT_FORWARD)
             assert "mlx_vlm.speculative.cache_state" not in sys.modules
         patch.delitem(sys.modules, "mlx_vlm.models.qwen3_5.gated_delta", raising = False)
+        patch.delattr(sys.modules["mlx_vlm.models.qwen3_5"], "gated_delta", raising = False)
         with inference.exact_batch_invariant_decode(model):
             cls_missing = type(q4_lang._QWEN4_BATCH_INVARIANT_FORWARD)
             assert "_gated_delta" not in vars(cls_missing)
@@ -3596,7 +3598,7 @@ def test_qwen4_tree_rounds_keep_the_reply_and_each_committed_paths_history(qwen4
         def checked(transaction, cache, path):
             held.append(len(found := inference.tree_index_rows(cache)) == 2 * len(qsa) and (submitted.keys() >= set(map(id, found))) != inference._verify_nax_gpu())
             commit(transaction, cache, path)
-            fed = cache[qsa[0]].offset   # the n-gram history and every indexed key are the fed tokens'
+            fed = cache[qsa[0]].offset
             held.append(cache[ple][3].tolist() == [sequence[fed - 2 : fed]] and all(
                 cache[i].index_keys.shape[1] == fed and cache[i].index_position_ids.tolist() == [list(range(fed))] for i in qsa))
         monkeypatch.setattr(inference, "tree_commit", checked)
@@ -5489,6 +5491,9 @@ def test_a_dflash_block_drafted_before_its_acceptance_is_read_drafts_and_caches_
     assert inference.predraft_attention(SimpleNamespace(layers = [])) == 0
     with monkeypatch.context() as patch:
         patch.delitem(sys.modules, inference._DFLASH)
+        assert inference.predraft_attention(drafter.model) == 23
+        parent, _, name = inference._DFLASH.rpartition(".")
+        patch.delattr(sys.modules[parent], name)
         assert inference.predraft_attention(drafter.model) == 0
     with monkeypatch.context() as patch:
         patch.setattr(inference, "_resolved_bindings", lambda contract: None)
