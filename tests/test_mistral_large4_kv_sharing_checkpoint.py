@@ -175,6 +175,56 @@ def test_rope_patch_wraps_a_checkpoint_set_before_it_and_is_idempotent(rope_pris
     zoo_ml4.patch_MistralLarge4TextDecoderLayer_trainable_rope()
     assert modeling.MistralLarge4TextDecoderLayer.__dict__["_gradient_checkpointing_func"] is descriptor
     assert all(layer._gradient_checkpointing_func._unsloth_mistral_large4_rope for layer in model.layers)
+    # The instance keeps the assigned function: routing replay, block swap and the CPU trainer read it there.
+    assert not any(hasattr(vars(layer)["_gradient_checkpointing_func"], "_unsloth_mistral_large4_rope") for layer in model.layers)
     model.train()
     ids = torch.randint(0, 256, (2, 24), generator = torch.Generator().manual_seed(1))
     model(input_ids = ids).last_hidden_state.pow(2).mean().backward()
+
+
+def test_rope_patch_keeps_the_assigned_function_and_pickles(rope_patched):
+    import functools
+    import pickle
+    model = _trainable_alpha_model("one_writer")
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs = {"use_reentrant": True})
+    layer = model.layers[0]
+    assigned = vars(layer)["_gradient_checkpointing_func"]
+    assert isinstance(assigned, functools.partial) and assigned.keywords == {"use_reentrant": True}
+    # Read back and assigned again (a wrapper restoring what it found) stores the original, not a wrapper.
+    layer._gradient_checkpointing_func = layer._gradient_checkpointing_func
+    assert vars(layer)["_gradient_checkpointing_func"] is assigned
+    # Readers that unwrap partials still reach torch's checkpoint and its use_reentrant.
+    read = layer._gradient_checkpointing_func
+    assert isinstance(read, functools.partial) and read.func is assigned.func and read.keywords == assigned.keywords
+    copied = pickle.loads(pickle.dumps(layer))
+    assert vars(copied)["_gradient_checkpointing_func"].keywords == {"use_reentrant": True}
+    assert pickle.loads(pickle.dumps(read)).func is read.func
+    del layer._gradient_checkpointing_func
+    assert not hasattr(layer, "_gradient_checkpointing_func")
+    with pytest.raises(AttributeError):
+        del layer._gradient_checkpointing_func
+
+
+def test_rope_patch_under_a_wrapper_that_records_the_layer_call(patched, rope_patched):
+    # As routing replay does: wrap the function found in the instance dict, recording what the layer is called with.
+    model = _trainable_alpha_model("one_writer")
+    reference = _grads(model)
+    model = copy.deepcopy(model).train()
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs = {"use_reentrant": True})
+    seen = []
+
+    class Recording:
+        def __init__(self, checkpoint):
+            self.checkpoint = checkpoint
+
+        def __call__(self, function, *args, **kwargs):
+            seen.append(set(getattr(function, "keywords", {})))
+            return self.checkpoint(function, *args, **kwargs)
+
+    for layer in model.layers:
+        layer._gradient_checkpointing_func = Recording(vars(layer)["_gradient_checkpointing_func"])
+    ids = torch.randint(0, 256, (2, 24), generator = torch.Generator().manual_seed(1))
+    model(input_ids = ids).last_hidden_state.pow(2).mean().backward()
+    assert len(seen) == len(model.layers) and all("position_ids" in keys for keys in seen)
+    for name, ref in reference.items():
+        torch.testing.assert_close(dict(model.named_parameters())[name].grad, ref, rtol = 1e-12, atol = 1e-14, msg = name)

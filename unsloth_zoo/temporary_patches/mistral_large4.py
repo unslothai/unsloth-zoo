@@ -126,47 +126,71 @@ TEMPORARY_PATCHES.append(patch_MistralLarge4TextAttention_kv_sharing)
 # into the shared rotary graph itself and the second layer fails ("backward through the graph a second time").
 # Passing cos / sin as positional checkpoint inputs makes the checkpoint return their gradients instead, so the
 # outer backward walks the rotary graph once with every layer's contribution, as without checkpointing.
-_MISTRAL_LARGE4_CHECKPOINT_FUNC = "_unsloth_mistral_large4_checkpoint_func"
+_CHECKPOINT_FUNC = "_gradient_checkpointing_func"
 
 
-def _mistral_large4_rope_as_checkpoint_inputs(checkpoint):
-    def checkpoint_rope_inputs(function, *args, **kwargs):
-        rope = getattr(function, "keywords", None) or {}
-        rope = rope.get("position_embeddings")
-        if not isinstance(function, functools.partial) or not isinstance(rope, (tuple, list)) or not any(
-            torch.is_tensor(x) and x.requires_grad for x in rope
-        ):
-            return checkpoint(function, *args, **kwargs)
-        count = len(rope)
+class _MistralLarge4RopeCall:
+    # The layer's partial with position_embeddings taken from the trailing positional inputs.
+    __slots__ = ("function", "count")
 
-        def run(*inputs):
-            return function(*inputs[:-count], position_embeddings = tuple(inputs[-count:]))
-        return checkpoint(run, *args, *rope, **kwargs)
-    checkpoint_rope_inputs._unsloth_mistral_large4_rope = True
-    return checkpoint_rope_inputs
+    def __init__(self, function, count):
+        self.function = function
+        self.count = count
+
+    def __call__(self, *args):
+        split = len(args) - self.count
+        return self.function(*args[:split], position_embeddings = tuple(args[split:]))
+
+    # Read by routing replay and block swap, which look for the layer's keywords on the checkpointed function.
+    @property
+    def keywords(self):
+        return {k: v for k, v in self.function.keywords.items() if k != "position_embeddings"}
+
+    @property
+    def _unsloth_checkpoint_module(self):
+        from unsloth_zoo.gradient_checkpointing import _replayed_module
+        return _replayed_module(self.function)
 pass
 
 
+class _MistralLarge4RopeCheckpoint(functools.partial):
+    # A partial, so readers that unwrap the checkpoint function (block swap, use_reentrant probes) still see through.
+    _unsloth_mistral_large4_rope = True
+
+    def __call__(self, function, *args, **kwargs):
+        rope = function.keywords.get("position_embeddings") if isinstance(function, functools.partial) else None
+        if isinstance(rope, (tuple, list)) and any(torch.is_tensor(x) and x.requires_grad for x in rope):
+            return super().__call__(_MistralLarge4RopeCall(function, len(rope)), *args, *rope, **kwargs)
+        return super().__call__(function, *args, **kwargs)
+pass
+
+
+# The instance dict keeps the assigned function as is (routing replay, block swap and the CPU trainer read it there);
+# attribute reads, as GradientCheckpointingLayer's forward does, get it wrapped.
 def _get_mistral_large4_checkpoint_func(self):
     state = vars(self)
-    if _MISTRAL_LARGE4_CHECKPOINT_FUNC not in state:
-        # Set on a layer built before this patch: the property now shadows that instance entry.
-        if "_gradient_checkpointing_func" not in state:
-            raise AttributeError("_gradient_checkpointing_func")
-        _set_mistral_large4_checkpoint_func(self, state.pop("_gradient_checkpointing_func"))
-    return state[_MISTRAL_LARGE4_CHECKPOINT_FUNC]
+    if _CHECKPOINT_FUNC not in state:
+        raise AttributeError(_CHECKPOINT_FUNC)
+    checkpoint = state[_CHECKPOINT_FUNC]
+    if not callable(checkpoint):
+        return checkpoint
+    wrapped = _MistralLarge4RopeCheckpoint(checkpoint)
+    wrapped.__wrapped__ = checkpoint
+    return wrapped
 pass
 
 
 def _set_mistral_large4_checkpoint_func(self, checkpoint):
-    if callable(checkpoint) and not getattr(checkpoint, "_unsloth_mistral_large4_rope", False):
-        checkpoint = _mistral_large4_rope_as_checkpoint_inputs(checkpoint)
-    vars(self)[_MISTRAL_LARGE4_CHECKPOINT_FUNC] = checkpoint
+    if getattr(checkpoint, "_unsloth_mistral_large4_rope", False):
+        checkpoint = checkpoint.__wrapped__
+    vars(self)[_CHECKPOINT_FUNC] = checkpoint
 pass
 
 
 def _del_mistral_large4_checkpoint_func(self):
-    vars(self).pop(_MISTRAL_LARGE4_CHECKPOINT_FUNC, None)
+    if _CHECKPOINT_FUNC not in vars(self):
+        raise AttributeError(_CHECKPOINT_FUNC)
+    del vars(self)[_CHECKPOINT_FUNC]
 pass
 
 
@@ -176,10 +200,10 @@ def patch_MistralLarge4TextDecoderLayer_trainable_rope():
         layer = modeling.MistralLarge4TextDecoderLayer
     except Exception:
         return
-    current = layer.__dict__.get("_gradient_checkpointing_func")
+    current = layer.__dict__.get(_CHECKPOINT_FUNC)
     if isinstance(current, property) and current.fget is _get_mistral_large4_checkpoint_func:
         return
-    # A property catches every assignment (transformers' gradient_checkpointing_enable, Unsloth, user code).
+    # A property catches every read (transformers' forward, Unsloth, user code) whoever assigned the function.
     layer._gradient_checkpointing_func = property(
         _get_mistral_large4_checkpoint_func,
         _set_mistral_large4_checkpoint_func,
