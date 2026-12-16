@@ -78,6 +78,8 @@ from unsloth_zoo.mlx.attention import (
     select_blocks,
     simd_prefill_attention,
     simd_prefill_supported,
+    split_attention,
+    split_attention_supported,
 )
 
 GS = 64
@@ -1113,6 +1115,44 @@ def test_qsa_simd_prefill_covers_query_groups_up_to_16(change):
     covered = change in (None, "group", "topk")
     assert simd_prefill_supported(queries, keys, mx.zeros((B, L, topk), mx.int32), block) == covered
 
+
+@pytest.mark.parametrize("heads, dim, dtype", [(16, 256, mx.bfloat16), (4, 128, mx.float16)])
+def test_qsa_split_attention_matches_fp32_attention(heads, dim, dtype):
+    for q, k, v, picks, ends in _probe_cases():
+        q, k, v = (x[:, :, :, :dim].astype(dtype) for x in (q[:, :heads], k, v))
+        k = mx.pad(k, [(0, 0), (0, 0), (0, 3), (1, 31)])[:, :, : k.shape[2], 1 : dim + 1]
+        v = mx.pad(v, [(0, 0), (0, 0), (0, 3), (0, 33)])[:, :, : v.shape[2], :dim]
+        across = mx.swapaxes(mx.contiguous(mx.swapaxes(v, 2, 3)), 2, 3)
+        for sharp, values in ((1, v), (8, across)):
+            queries = mx.pad((q * sharp).reshape(-1), [(1, 0)])[1:].reshape(q.shape) if sharp > 1 else q
+            want = _fp32_prefill(queries, k, values, picks, ends, dim ** -0.5)
+            _assert_rounding_close(split_attention(queries, k, values, picks, ends, dim ** -0.5), want, (heads, sharp))
+
+
+def test_qsa_split_attention_rows_read_their_paths_past_the_prefix():
+    past, paths, scale = 4097, [[0], [0, 1], [0, 1, 2], [0, 3]], 256 ** -0.5
+    q = mx.random.normal((1, 16, 4, 256), key = mx.random.key(1)).astype(mx.bfloat16)
+    k, v = (mx.random.normal((1, 2, past + 4, 256), key = mx.random.key(i)).astype(mx.bfloat16) for i in (2, 3))
+    ends = mx.array([[past + len(path) for path in paths]], mx.int32)
+    shared = mx.argsort(mx.random.uniform(shape = (past // 4,), key = mx.random.key(4)))[:510]
+    picks = mx.stack([mx.sort(mx.concatenate([shared, mx.arange(past // 4, past // 4 + 2)]))] * 4)[None].astype(mx.int32)
+    table = mx.array([path + [0] * (3 - len(path)) for path in paths], mx.int32)
+    out = split_attention(q, k, v, picks, ends, scale, table, mx.array([past], mx.int32))
+    for row, path in enumerate(paths):
+        chain = [mx.concatenate([x[:, :, :past], mx.take(x, past + mx.array(path), axis = 2)], axis = 2) for x in (k, v)]
+        alone = split_attention(q[:, :, path], *chain, picks[:, path], ends[:, path], scale)
+        assert mx.array_equal(alone[:, :, -1], out[:, :, row]).item(), row
+
+
+@pytest.mark.parametrize("change", [None, "group", "width", "batch", "wide_group", "odd_width", "block", "fp32"])
+def test_qsa_split_attention_covers_query_groups_up_to_8(change):
+    B, H, KV, D, block, dtype = {
+        "group": (1, 8, 1, 256, 4, mx.bfloat16), "width": (1, 16, 2, 64, 4, mx.float16), "batch": (2, 16, 2, 256, 4, mx.bfloat16),
+        "wide_group": (1, 24, 2, 256, 4, mx.bfloat16), "odd_width": (1, 16, 2, 80, 4, mx.bfloat16),
+        "block": (1, 16, 2, 256, 8, mx.bfloat16), "fp32": (1, 16, 2, 256, 4, mx.float32),
+    }.get(change, (1, 16, 2, 256, 4, mx.bfloat16))
+    queries, keys = mx.zeros((B, H, 4, D), dtype), mx.zeros((B, KV, 4096, D), dtype)
+    assert split_attention_supported(queries, keys, keys, block) == (change in (None, "group", "width"))
 
 def test_invariant_attention_rows_are_their_one_row_calls_and_near_fp32():
     if not invariant_attention_available():

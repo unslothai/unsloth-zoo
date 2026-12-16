@@ -408,7 +408,6 @@ class DraftController:
         self.plain_margin = plain_margin
         self.optimism = optimism
         self.doubt_half_life = doubt_half_life
-        # Plain steps since the last round that was not a probe: the doubt plain decoding owes fades with them.
         self._unspeculated = 0
         self.probe_margin = probe_margin
         self.probe_every = probe_every
@@ -569,7 +568,6 @@ class DraftController:
         return self._draft_seconds(self.draft_depth(row.length)) + state.catch_up * self._catch_up_seconds()
 
     def _prefetch_seconds(self, rows: Sequence[RowState], width: int) -> float:
-        """Per drafting row, the next block a trimmed round drafts after its verify, which only its cycle time sees."""
         if not (self.trims and self._cycle_ready(rows)):
             return 0.0
         bucket, width = _bucket(len(rows)), min(width, self.max_depth + 1)  # cycles are timed only at drafted widths
@@ -1423,7 +1421,6 @@ class SizedTreeBudget:
             if not self._probe_due:
                 return best
             probe_round = self._probe_due
-            # Every width serving could choose is probed: a prior that makes one look dominated only orders them.
             frontier = [rows for rows in self._prices if rows <= offered]
         elif not due:
             return best
@@ -1937,7 +1934,7 @@ class SpeculativeEngine:
             self.draft_cache = _join(self.draft_cache, draft_cache, len(self._rows))
         self._cache = _join(self._cache, row.cache, len(self._rows))
         self._rows.append(state)
-        self._prepared_plan = self._round_started = None   # an admission's prefill is no round's cost
+        self._prepared_plan = self._round_started = None
 
     def remove(self, uid) -> None:
         keep = [i for i, row in enumerate(self._rows) if row.uid != uid]
