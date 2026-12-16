@@ -1628,6 +1628,10 @@ class FastCPUModel:
                 _print(f"{model_name} has no tokenizer files, so the tokenizer is read from {kwargs['gguf_file']}.")
                 base_tokenizer_kwargs = dict(tokenizer_kwargs, gguf_file = kwargs["gguf_file"])
             tokenizer = AutoTokenizer.from_pretrained(model_name, **base_tokenizer_kwargs)
+        # An EOS used as padding hides real stop labels from id-based LM collators.
+        # Reuse an existing row, as on GPU, without resizing a quantized or packed base.
+        from ..pad_token import fix_pad_token
+        fix_pad_token(tokenizer, model = model, allow_add = False)
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
         # for_inference / for_training flip its padding side, as the GPU path does.
@@ -1696,8 +1700,8 @@ class FastCPUModel:
                                            table_suffixes = tables, saved_tables = saved, **adapter_kwargs)
                 if rows is None:
                     rows = len(tokenizer)
-                elif kwargs.get("gguf_file") and tokenizer_name == adapter_name and not saved and resize_model_vocab is None:
-                    _restore_gguf_added_rows(model, tokenizer, rows)
+                elif kwargs.get("gguf_file") and tokenizer_name == adapter_name and resize_model_vocab is None:
+                    _restore_gguf_added_rows(model, tokenizer, rows, saved)
                     embeddings = model.get_input_embeddings()
                 if rows > embeddings.num_embeddings or (
                     resize_model_vocab is None and _saved_trimmed_vocab(model, paths, saved, rows, len(tokenizer))
@@ -2643,7 +2647,7 @@ _ADAPTER_VOCAB_SUFFIXES = (
 )
 
 
-def _restore_gguf_added_rows(model, tokenizer, rows):
+def _restore_gguf_added_rows(model, tokenizer, rows, saved):
     """Must run before PEFT overlays its deltas; the highest trained ID only lower-bounds the vocab size."""
     history = (getattr(tokenizer, "init_kwargs", None) or {}).get("unsloth_gguf_added_rows")
     if not isinstance(history, list) or not history or not rows:
@@ -2671,7 +2675,9 @@ def _restore_gguf_added_rows(model, tokenizer, rows):
         previous = end
         if end > size:
             size = _round_up_vocab(end, multiple)
-    if previous != len(tokenizer) or rows > size:
+    # A saved lm_head can coexist with sparse input deltas (or vice versa). Replay the missing
+    # rows before PEFT overlays both, but a full table fixes the exact size it can load into.
+    if previous != len(tokenizer) or rows > size or any(n != size for n in saved.values()):
         return
     for _, start, end, multiple, pieces, alpha in history:
         _initialize_added_rows(model, start, end, multiple, pieces, alpha)

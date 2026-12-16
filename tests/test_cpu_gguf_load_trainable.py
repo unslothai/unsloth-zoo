@@ -129,8 +129,11 @@ def test_cpu_gguf_load_is_trainable(monkeypatch, tmp_path, capsys, fixed):
 
 
 @needs_gguf_config
-@pytest.mark.parametrize("pad, rows", [(None, [32, 33]), (16, [32, 33, 34]), (64, [32, 33])])
-def test_sparse_gguf_adapter_keeps_untrained_rows(tmp_path, pad, rows):
+@pytest.mark.parametrize("pad, rows, full_head", [
+    (None, [32, 33], False), (16, [32, 33, 34], False), (64, [32, 33], False),
+    (None, [32, 33], True), (64, [32, 33], True),
+])
+def test_sparse_gguf_adapter_keeps_untrained_rows(tmp_path, pad, rows, full_head):
     gguf = pytest.importorskip("gguf")
     pytest.importorskip("peft")
     from tokenizers import Tokenizer
@@ -148,7 +151,10 @@ def test_sparse_gguf_adapter_keeps_untrained_rows(tmp_path, pad, rows):
     kwargs = dict(gguf_file = "tiny.gguf", dtype = torch.float32, use_gradient_checkpointing = False)
     model, tokenizer = FastCPUModel.from_pretrained(str(base), **kwargs)
     add_new_tokens(model, tokenizer, ["<a>", "<b>", "<c>"], pad_to_multiple_of = pad)
-    model = FastCPUModel.get_peft_model(model, r = 4, target_modules = ["q_proj"], trainable_token_indices = rows)
+    model = FastCPUModel.get_peft_model(
+        model, r = 4, target_modules = ["q_proj"], trainable_token_indices = rows,
+        modules_to_save = ["lm_head"] if full_head else None,
+    )
     adapter = tmp_path / "adapter"
     model.save_pretrained(adapter)
     tokenizer.save_pretrained(adapter)
