@@ -1279,6 +1279,8 @@ class FastCPUModel:
         return_logits = kwargs.pop("return_logits", False)
         # A separate tokenizer repo, as FastLanguageModel accepts on GPU; never a model kwarg.
         tokenizer_name = kwargs.pop("tokenizer_name", None) or model_name
+        # From the caller's names: the pre-quantized redirect below rewrites model_name, not the tokenizer's home.
+        separate_tokenizer = tokenizer_name != model_name
         if load_in_8bit:
             _print("8-bit loading is not supported on CPU, loading 16-bit weights instead.")
         if token is None:
@@ -1524,14 +1526,17 @@ class FastCPUModel:
             # Without gguf_file transformers 5 builds an empty tokenizer (vocab 1) and 4.57 raises.
             _print(f"{model_name} has no tokenizer files, so the tokenizer is read from {kwargs['gguf_file']}.")
             tokenizer_kwargs["gguf_file"] = kwargs["gguf_file"]
+        # subfolder names a folder of the model's weights; a separate tokenizer_name is read from its root, as on GPU.
+        own_kwargs = {k: v for k, v in tokenizer_kwargs.items() if k != "subfolder"} if separate_tokenizer \
+            else tokenizer_kwargs
         try:
             if adapter_name is not None and tokenizer_name == adapter_name:
-                tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, **{**tokenizer_kwargs, **adapter_kwargs, "revision": adapter_revision})
+                tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, **{**own_kwargs, **adapter_kwargs, "revision": adapter_revision})
             elif adapter_name is not None and tokenizer_name != model_name:
                 # A separate tokenizer repo: the caller's revision, not the one the adapter recorded for its base.
-                tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, **{**tokenizer_kwargs, "revision": adapter_revision})
+                tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, **{**own_kwargs, "revision": adapter_revision})
             else:
-                tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, **tokenizer_kwargs)
+                tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, **own_kwargs)
         except (OSError, ValueError):
             if adapter_name is None or tokenizer_name != adapter_name:
                 raise
