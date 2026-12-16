@@ -60,7 +60,7 @@ def _qlora(folder, quant_type):
         quantization_config = quantization_config, use_gradient_checkpointing = False,
     )
     if getattr(model, "_unsloth_cpu_4bit_skipped", None) is not None:
-        pytest.skip(f"bitsandbytes 4-bit does not run on this CPU: {model._unsloth_cpu_4bit_skipped}")
+        pytest.skip(reason = f"the CPU loader fell back from 4-bit: {model._unsloth_cpu_4bit_skipped}")
     model = FastCPUModel.get_peft_model(model, r = 8, lora_alpha = 16, target_modules = ["q_proj", "v_proj"],
                                         lora_dropout = 0, random_state = 3)
     with torch.no_grad():
