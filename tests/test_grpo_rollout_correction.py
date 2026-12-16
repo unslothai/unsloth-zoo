@@ -341,7 +341,7 @@ def _drive(monkeypatch, correction, training = True, should_evaluate = False, lo
         @staticmethod
         def apply(*args):
             zero = torch.zeros(())
-            # What the real forward returns: empty when the IS correction is off, else ratio * mask (of the rows it ran).
+            # Mirrors the real forward: empty when the IS correction is off.
             out = (args[6].double() if ratio is None else ratio) if correction else torch.tensor([])
             return zero, zero, zero, zero, out, zero
 
@@ -391,7 +391,6 @@ def test_rollout_metrics_skip_when_is_correction_is_off(monkeypatch):
 
 
 def test_rollout_metrics_default_on_with_is_correction(monkeypatch):
-    # Unset: the mismatch metrics are logged whenever the vLLM IS correction runs; =0 turns them off.
     metrics = _drive(monkeypatch, correction = True, metrics_env = None)
     assert "sampling/rollout_kl_k1/mean" in metrics["train"]
     assert "sampling/rollout_kl_k3/mean" in metrics["train"]
@@ -403,7 +402,6 @@ def test_rollout_metrics_default_on_with_is_correction(monkeypatch):
 
 
 def test_rollout_metrics_default_keeps_zero_advantage_skip(monkeypatch):
-    # The default metrics must not turn off the zero-advantage row skip (a speed path); =1 still forwards every row.
     # Another module sets UNSLOTH_GRPO_SKIP_ZERO_ADVANTAGE=0 at import: this test needs the default.
     monkeypatch.delenv("UNSLOTH_GRPO_SKIP_ZERO_ADVANTAGE", raising = False)
     ids = _DRIVER_IDS.repeat(3, 1)
