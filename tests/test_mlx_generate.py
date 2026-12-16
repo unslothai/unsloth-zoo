@@ -2115,7 +2115,7 @@ def test_a_gemma_batch_adds_no_bos_when_either_chat_template_writes_it():
     assert vlm_batch_adds_special_tokens(model, processor)
     # The batch path follows mlx-vlm's single-prompt rule for every family it lists (laguna, nanbeige from 0.8.5).
     rule = getattr(importlib.import_module("mlx_vlm.utils"), "should_add_special_tokens", None)
-    for model.config.model_type in ("laguna", "nanbeige") if rule else ():
+    for model.config.model_type in ("laguna", "nanbeige") if callable(rule) else ():
         assert vlm_batch_adds_special_tokens(model, processor) == rule(model.config.model_type, processor)
 
 

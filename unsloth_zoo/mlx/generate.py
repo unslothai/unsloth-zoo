@@ -567,7 +567,7 @@ def vlm_batch_adds_special_tokens(model, processor) -> bool:
         from mlx_vlm.utils import should_add_special_tokens
     except ImportError:
         should_add_special_tokens = None
-    if should_add_special_tokens is not None:
+    if callable(should_add_special_tokens):
         return should_add_special_tokens(model_type, processor)
     if model_type in ("gemma3", "gemma3n", "gemma4", "gemma4_unified"):
         tokenizer = getattr(processor, "tokenizer", None)
@@ -1685,7 +1685,10 @@ def _install_nested_kv_quant_guard():
         except Exception:
             return
         stock = common.maybe_quantize_kv_cache
-        if getattr(stock, "_unsloth_nested_guard", False) or _ast_fingerprint(stock) != _NESTED_UNIFORM_KV_QUANT_BODY:
+        try:
+            if getattr(stock, "_unsloth_nested_guard", False) or _ast_fingerprint(stock) != _NESTED_UNIFORM_KV_QUANT_BODY:
+                return
+        except (OSError, TypeError):   # source not inspectable: not the implementation this guards
             return
         signature = inspect.signature(stock)
         nested = (common.cache.CacheList, list, tuple)
