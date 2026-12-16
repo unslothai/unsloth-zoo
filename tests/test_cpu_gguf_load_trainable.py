@@ -129,7 +129,7 @@ def test_cpu_gguf_load_is_trainable(monkeypatch, tmp_path, capsys, fixed):
 
 
 @needs_gguf_config
-@pytest.mark.parametrize("pad, rows", [(None, [32, 33]), (16, [32, 33, 34])])
+@pytest.mark.parametrize("pad, rows", [(None, [32, 33]), (16, [32, 33, 34]), (64, [32, 33])])
 def test_sparse_gguf_adapter_keeps_untrained_rows(tmp_path, pad, rows):
     gguf = pytest.importorskip("gguf")
     pytest.importorskip("peft")

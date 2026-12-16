@@ -2556,7 +2556,7 @@ def _restore_gguf_added_rows(model, tokenizer, rows):
             return
         if not 0 < start <= size or not start < end <= len(tokenizer) or previous not in (None, start):
             return
-        if multiple is not None and (type(multiple) is not int or not 1 < multiple <= size):
+        if multiple is not None and (type(multiple) is not int or multiple <= 1):
             return
         if type(alpha) not in (int, float) or not 0 <= alpha <= 1:
             return
