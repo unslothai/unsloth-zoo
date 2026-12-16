@@ -14,6 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+"""The cached CPU NF4 probe must not depend on, or change, the first loader's grad mode and RNG."""
+
 import os
 import sys
 
