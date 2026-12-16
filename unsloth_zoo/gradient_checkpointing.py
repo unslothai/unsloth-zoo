@@ -68,6 +68,7 @@ __all__ = [
 
     "patch_unsloth_smart_gradient_checkpointing",
     "unpatch_unsloth_smart_gradient_checkpointing",
+    "patch_checkpoint_function_routing",
     "reset_unsloth_gradient_checkpointing_buffers",
     "NonReentrantActivationOffloader",
     "non_reentrant_offload_hooks",
@@ -3657,6 +3658,40 @@ def patch_unsloth_smart_gradient_checkpointing(dtype = None):
 pass
 
 
+def _routing_checkpoint_function(base):
+    """``base`` (torch's reentrant CheckpointFunction) with the MoE routing frame Unsloth's own checkpoint keeps: the
+    first (no-grad) pass stores each MoE layer's routing, the recompute in backward reuses it."""
+    class UnslothRoutingCheckpointFunction(base):
+        _unsloth_routing = True
+
+        @staticmethod
+        def forward(ctx, run_function, preserve_rng_state, *args):
+            ctx._routing_frame = _new_checkpoint_routing_frame(args)
+            with _checkpoint_routing_scope(ctx._routing_frame, False):
+                return base.forward(ctx, run_function, preserve_rng_state, *args)
+
+        @staticmethod
+        def backward(ctx, *args):
+            with _checkpoint_routing_scope(getattr(ctx, "_routing_frame", None), True):
+                return base.backward(ctx, *args)
+
+    UnslothRoutingCheckpointFunction.__qualname__ = UnslothRoutingCheckpointFunction.__name__
+    return UnslothRoutingCheckpointFunction
+
+
+def patch_checkpoint_function_routing():
+    """torch's reentrant checkpoint (use_gradient_checkpointing = True, or "unsloth" below 512 tokens, which drops
+    the offloading checkpoint) keeps MoE routing frames too, so its recompute differentiates the experts the
+    forward picked. Idempotent; leaves UnslothCheckpointFunction (which has its own frames) in place."""
+    checkpoint_module = torch.utils.checkpoint
+    current = getattr(checkpoint_module, "CheckpointFunction", None)
+    if current is None or getattr(current, "_unsloth_routing", False) \
+            or current.__name__ == "UnslothCheckpointFunction":
+        return
+    checkpoint_module.CheckpointFunction = _routing_checkpoint_function(current)
+pass
+
+
 def unpatch_unsloth_smart_gradient_checkpointing():
     # All Unsloth Zoo code licensed under LGPLv3
     release_saved_attention_host_pool()
@@ -3710,6 +3745,7 @@ def unpatch_unsloth_smart_gradient_checkpointing():
             torch.utils.checkpoint, "_old_checkpoint",
             torch.utils.checkpoint.checkpoint
         )
+    patch_checkpoint_function_routing()
 pass
 
 
