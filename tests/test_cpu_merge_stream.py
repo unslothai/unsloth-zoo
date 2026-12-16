@@ -364,3 +364,26 @@ def test_streamed_merge_falls_back_for_packed_gguf_blocks(packed):
         blocks.packed_format = "gguf"
         mlp.register_parameter("experts_packed", blocks)
     assert loader._stream_merge_source(model) is None
+
+
+@pytest.mark.parametrize("first, second", [(None, "1MB"), ("1MB", None)])
+def test_copying_merge_drops_the_previous_layout(tmp_path, first, second):
+    from peft import LoraConfig, get_peft_model
+    from unsloth_zoo.cpu import loader
+    model = get_peft_model(_tiny_model(), LoraConfig(r = 4, target_modules = ["q_proj"], modules_to_save = ["lm_head"]))
+    assert loader._stream_merge_source(model) is None
+    shard = lambda size: {"max_shard_size": size} if size else {}
+    out, ref = tmp_path / "out", tmp_path / "ref"
+    out.mkdir()
+    (out / "notes.txt").write_text("kept")
+    loader.save_pretrained_merged(model, str(out), save_method = "merged_16bit", **shard(first))
+    with torch.no_grad():
+        model.base_model.model.lm_head.modules_to_save["default"].weight.add_(1.0)
+    loader.save_pretrained_merged(model, str(out), save_method = "merged_16bit", **shard(second))
+    loader.save_pretrained_merged(model, str(ref), save_method = "merged_16bit", **shard(second))
+    weights = lambda d: sorted(f for f in os.listdir(d) if f.startswith("model"))
+    assert weights(out) == weights(ref), (weights(out), weights(ref))
+    assert (out / "notes.txt").read_text() == "kept"
+    tensors, _ = _read_checkpoint(out)
+    expected, _ = _read_checkpoint(ref)
+    assert set(tensors) == set(expected) and all(torch.equal(tensors[k], expected[k]) for k in expected)

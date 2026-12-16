@@ -14,12 +14,10 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# CVE-2026-66007 (GHSA-379c-qx7v-6h59): datasets < 5.0.1 joins a folder dataset's
-# metadata `file_name` to the dataset directory unchecked, so "../../x" or an absolute
-# path makes imagefolder/audiofolder read any local file, and save_to_disk/push_to_hub
-# then embed its bytes. Same refusal as the upstream fix (huggingface/datasets f989ef9),
-# applied to the metadata tables before any path is built. Installed on 5.0.1+ too: the
-# upstream check runs before "\" becomes "/", so "sub\..\..\x" still escapes there.
+# datasets < 5.0.1 joins a folder dataset's metadata `file_name` to its directory
+# unchecked, so "../x" or an absolute path reads any local file. Same refusal as upstream
+# (huggingface/datasets f989ef9). Also installed on 5.0.1+: upstream checks before "\"
+# becomes "/", so "sub\..\..\x" still escapes.
 
 import functools
 import os

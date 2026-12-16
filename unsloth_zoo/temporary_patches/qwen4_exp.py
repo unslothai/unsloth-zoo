@@ -1040,12 +1040,13 @@ def _qsa_topk_select_rows(q, k, attention_mask, budget, group_size, head_dim, ro
     candidates = torch.arange(k.shape[1], device=q.device)
     offsets = torch.arange(group_size, device=q.device)
     group_budget = budget // group_size
-    key_t = k.transpose(-1, -2).float().unsqueeze(1)
+    # einsum, not matmul with k as [B, 1, D, G]: for B > 1 that broadcast copies the keys once per query row.
+    key = k.float()
     scale = math.sqrt(head_dim)
     out = []
     for start in range(0, seq, rows):
         stop = min(seq, start + rows)
-        scores = torch.matmul(q[:, start:stop].float(), key_t)
+        scores = torch.einsum("bqhd,bkd->bqhk", q[:, start:stop].float(), key)
         scores = scores.relu().sum(dim=-2) / scale
         invalid = (candidates < first_group[:, start:stop]) | (candidates >= complete_groups[:, start:stop])
         scores = scores.masked_fill(invalid, float("-inf"))
@@ -1593,13 +1594,18 @@ def _topk_forward_matches(function, markers):
         source = inspect.getsource(inspect.unwrap(function))
     except (OSError, TypeError, ValueError):
         return False
-    return all(m in source for m in markers)
+    # A tuple marker matches when any one of its spellings is present.
+    return all(any(x in source for x in m) if isinstance(m, tuple) else m in source for m in markers)
 
 
 _TOPK_INDEXER_MARKERS = (
     # 5.27 appends `, **kwargs` to both calls; the helpers do not read it.
     "prepare_compression_groups(states, attention_mask, group_size=group_size, tail=tail",
-    "scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))",
+    # transformers after 5.27.1 writes the same product as an einsum.
+    (
+        "scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))",
+        'scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())',
+    ),
     "scores = scores.relu().sum(dim=-2) / math.sqrt(self.index_head_dim)",
     "return select_compression_indices(scores, attention_mask, self.token_budget, group_size=group_size",
 )

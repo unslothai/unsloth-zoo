@@ -7,12 +7,17 @@ every module collected after one installs it; these tests pin the trap and check
 from __future__ import annotations
 
 import ast
+import importlib.util
+import inspect
 import re
 from pathlib import Path
 
 import pytest
 
 _TESTS = Path(__file__).resolve().parent
+
+# The shim is built on torch, which the zoo does not install on Apple Silicon.
+_needs_the_shim = pytest.mark.skipif(importlib.util.find_spec("torch") is None, reason = "the mlx shim needs torch")
 
 
 def _find_spec_mlx_calls(tree: ast.AST) -> list[ast.Call]:
@@ -95,6 +100,7 @@ def _in_a_shimmed_process(body: str):
     return result.stdout
 
 
+@_needs_the_shim
 def test_the_shim_makes_find_spec_lie():
     """Pins the find_spec trap itself; if find_spec stops seeing the shim the guard is obsolete and should be reconsidered, not silenced."""
     _in_a_shimmed_process(
@@ -107,6 +113,7 @@ def test_the_shim_makes_find_spec_lie():
     )
 
 
+@_needs_the_shim
 def test_the_shim_does_not_implement_the_ops_the_gate_protects():
     """An order-dependent gate is a real failure: these are the symbols the five gated-delta VJP tests reached, and _Noop raises on call, not on attribute access."""
     _in_a_shimmed_process(
@@ -156,6 +163,31 @@ def _gate_assignments(tree: ast.AST) -> set:
     return names
 
 
+def _gate_lets_tests_run(value, name = None) -> bool:
+    """A gate's verdict: a plain value by truthiness; a pytest skip / skipif mark (or a list of marks, as in
+    pytestmark) by its condition, since a MarkDecorator object is always truthy whatever it decides."""
+    if name == "pytestmark" and (value is None or (isinstance(value, (list, tuple)) and not value)):
+        return True  # pytest attaches no marks, so every test runs
+    marks = value if isinstance(value, (list, tuple)) else [value]
+    if not marks or not all(hasattr(getattr(m, "mark", m), "name") and hasattr(getattr(m, "mark", m), "args")
+                            for m in marks):
+        return bool(value)
+    for m in marks:
+        mark = getattr(m, "mark", m)
+        if mark.name == "skip":
+            return False
+        if mark.name == "skipif":
+            # Same reading as pytest's evaluate_skip_marks: condition= replaces args, no condition = skip.
+            conditions = [mark.kwargs["condition"]] if "condition" in mark.kwargs else list(mark.args)
+            if not conditions:
+                return False
+            if any(isinstance(c, str) for c in conditions):
+                raise AssertionError(f"string skipif condition {conditions!r}: use a boolean so the probe can read it")
+            if any(conditions):
+                return False
+    return True
+
+
 _EVAL_PROBE = """
 import sys
 sys.path.insert(0, {tests_dir!r})
@@ -163,10 +195,26 @@ from mlx_simulation import simulate_mlx_on_torch, mlx_is_simulated
 simulate_mlx_on_torch()
 assert mlx_is_simulated(), "shim did not install; this probe would prove nothing"
 import importlib
+{helper}
 module = importlib.import_module({module!r})
 for name in {names!r}:
-    print("GATE", name, bool(getattr(module, name)))
+    print("GATE", name, _gate_lets_tests_run(getattr(module, name), name))
 """
+
+
+def test_gate_verdict_reads_skip_marks_by_their_condition():
+    assert _gate_lets_tests_run(True) and not _gate_lets_tests_run(False) and not _gate_lets_tests_run(None)
+    assert not _gate_lets_tests_run(pytest.mark.skipif(True, reason = "shim"))
+    assert _gate_lets_tests_run(pytest.mark.skipif(False, reason = "real"))
+    assert not _gate_lets_tests_run([pytest.mark.filterwarnings("default"), pytest.mark.skipif(True, reason = "shim")])
+    assert _gate_lets_tests_run([pytest.mark.filterwarnings("default"), pytest.mark.skipif(False, reason = "real")])
+    assert not _gate_lets_tests_run(pytest.mark.skip(reason = "never"))
+    assert not _gate_lets_tests_run(pytest.mark.skipif(reason = "unconditional"))
+    assert _gate_lets_tests_run([], "pytestmark") and _gate_lets_tests_run(None, "pytestmark")
+    assert not _gate_lets_tests_run([], "HAS_REAL_MLX")
+    assert _gate_lets_tests_run(pytest.mark.skipif(condition = False, reason = "real"))
+    with pytest.raises(AssertionError, match = "string skipif"):
+        _gate_lets_tests_run(pytest.mark.skipif("sys.platform == 'darwin'", reason = "str"))
 
 
 def _modules_with_gates():
@@ -178,6 +226,7 @@ def _modules_with_gates():
             yield path, sorted(names)
 
 
+@_needs_the_shim
 @pytest.mark.parametrize("path, names", list(_modules_with_gates()), ids=lambda a: getattr(a, "name", ""))
 def test_a_gate_evaluates_to_false_under_the_shim(path: Path, names: list):
     import subprocess
@@ -185,7 +234,8 @@ def test_a_gate_evaluates_to_false_under_the_shim(path: Path, names: list):
 
     result = subprocess.run(
         [_sys.executable, "-c",
-         _EVAL_PROBE.format(tests_dir=str(_TESTS), module=path.stem, names=names)],
+         _EVAL_PROBE.format(tests_dir=str(_TESTS), module=path.stem, names=names,
+                            helper=inspect.getsource(_gate_lets_tests_run))],
         capture_output=True, text=True, cwd=str(_TESTS.parent), timeout=300,
     )
     assert result.returncode == 0, (

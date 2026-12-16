@@ -38,6 +38,7 @@ import re
 import struct
 import sys
 import textwrap
+from collections import deque
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -2622,13 +2623,14 @@ def _qwen4_pending_inject(x):
 
 
 def _qwen4_submit(*arrays):
+    queued = getattr(_VERIFY_STATE, "prefix_states", None)
+    state = (queued.popleft(),) if queued else ()
     if (len(arrays) == 1 and getattr(offload.STAGED_FILLS, "plain_step", True)
             and getattr(offload.STAGED_FILLS, "submit_after", 0)):
         pending = _qwen4_pending_inject(arrays[0])
         if pending is not None:
-            # The next read folds the tail; submit every producer without materializing the add.
-            return _submit(*pending)
-    return _submit(*arrays)
+            return _submit(*pending, *state)
+    return _submit(*arrays, *state)
 
 
 _HELD_MX.async_eval = _qwen4_submit
@@ -2768,7 +2770,7 @@ def _qwen4_fast_hc_down(reuse):
 
 
 _QWEN4_FAST_HC_VERDICTS = {}
-_QWEN4_FAST_HC_MAX_ROWS = 16
+_QWEN4_FAST_HC_MAX_ROWS = 32
 _QWEN4_FAST_HC_WIDE_MIN_NAX = 6
 _QWEN4_FAST_HC_WIDE_MIN_SIMD = 10
 _QWEN4_TILED_HC_ROWS = (3, 4, 5, 6, 7, 8)
@@ -3407,7 +3409,8 @@ _QWEN4_SG_HC_COMMON = """
     const uint tid = thread_index_in_threadgroup;
     const uint fm = (lane >> 2 & 4) | (lane >> 1 & 3);
     const uint fn = ((lane >> 2 & 2) | (lane & 1)) * 2;
-    const uint rows = active_rows;
+    const uint row0 = 8 * threadgroup_position_in_grid.y;
+    const uint rows = min(8u, uint(active_rows) - row0);
     const uint tile = threadgroup_position_in_grid.x;
     typedef vec<bfloat16_t, 4> b4;
     const auto code_pair = [&](uint4 q, uint s) {
@@ -3431,7 +3434,7 @@ _QWEN4_SG_HC_NORM_DOWN_SOURCE = "#pragma clang fp contract(off) reassociate(off)
     float squares[2] = {0.0f, 0.0f};
     for (uint p = 0; p < 2; ++p) {
         const uint r = row_sub + 4 * p;
-        gate[p] = FOLD && r < rows ? weights[r * 4 + stream] : bfloat16_t(0.0f);
+        gate[p] = FOLD && r < rows ? weights[(row0 + r) * 4 + stream] : bfloat16_t(0.0f);
     }
     const auto load = [&](uint g) {
         const uint k0 = g * 64 + kq;
@@ -3440,11 +3443,11 @@ _QWEN4_SG_HC_NORM_DOWN_SOURCE = "#pragma clang fp contract(off) reassociate(off)
         for (uint p = 0; p < 2; ++p) {
             const uint r = row_sub + 4 * p;
             if (r < rows) {
-                xr[p][0] = *(const device b4*)(x + r * K + k0);
-                xr[p][1] = *(const device b4*)(x + r * K + k0 + 4);
+                xr[p][0] = *(const device b4*)(x + (row0 + r) * K + k0);
+                xr[p][1] = *(const device b4*)(x + (row0 + r) * K + k0 + 4);
                 if (FOLD) {
-                    br[p][0] = *(const device b4*)(branch + r * G + k0 % G);
-                    br[p][1] = *(const device b4*)(branch + r * G + k0 % G + 4);
+                    br[p][0] = *(const device b4*)(branch + (row0 + r) * G + k0 % G);
+                    br[p][1] = *(const device b4*)(branch + (row0 + r) * G + k0 % G + 4);
                 }
             }
         }
@@ -3521,7 +3524,7 @@ _QWEN4_SG_HC_NORM_DOWN_SOURCE = "#pragma clang fp contract(off) reassociate(off)
                 low += tile_out[(part * COLUMNS + c) * 8 + r] * inv[part / SPS][r];
             low *= 0.25f;
         }
-        activated[r * WIDTH + tile * COLUMNS + c] = bfloat16_t(low / (1.0f + fast::exp(-low)));
+        activated[(row0 + r) * WIDTH + tile * COLUMNS + c] = bfloat16_t(low / (1.0f + fast::exp(-low)));
     }
 
     threadgroup float dots[SPLITS][8 * 4];
@@ -3529,10 +3532,10 @@ _QWEN4_SG_HC_NORM_DOWN_SOURCE = "#pragma clang fp contract(off) reassociate(off)
     for (uint r = 0; r < rows; ++r) {
         float dot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         for (uint k = first + tid; k < first + SLICE; k += THREADS) {
-            const bfloat16_t h = FOLD ? bfloat16_t(x[r * K + k] + bfloat16_t(branch[r * G + k % G] * weights[r * 4 + k / G])) : x[r * K + k];
+            const bfloat16_t h = FOLD ? bfloat16_t(x[(row0 + r) * K + k] + bfloat16_t(branch[(row0 + r) * G + k % G] * weights[(row0 + r) * 4 + k / G])) : x[(row0 + r) * K + k];
             const bfloat16_t nv = bfloat16_t((float(h) * inv[k / G][r]) * (1.0f + float(w[k])));
-            normed[r * K + k] = nv;
-            if (FOLD) hidden[r * K + k] = h;
+            normed[(row0 + r) * K + k] = nv;
+            if (FOLD) hidden[(row0 + r) * K + k] = h;
             if (INJECT) {
                 const float v = float(nv);
                 for (uint j = 0; j < 4; ++j) {
@@ -3553,7 +3556,7 @@ _QWEN4_SG_HC_NORM_DOWN_SOURCE = "#pragma clang fp contract(off) reassociate(off)
         if (tid < rows * 4) {
             float total = 0.0f;
             for (uint part = 0; part < SPLITS; ++part) total += dots[part][tid];
-            inj_parts[(tid / 4 * TILES + tile) * 4 + tid % 4] = total;
+            inj_parts[((row0 + tid / 4) * TILES + tile) * 4 + tid % 4] = total;
         }
     }
 """
@@ -3563,7 +3566,7 @@ _QWEN4_SG_HC_UP_SOURCE = _QWEN4_SG_HC_COMMON + """
     threadgroup bfloat16_t staged[K * 8];
     for (uint i = tid; i < K * 8; i += 128) {
         const uint r = i / K, k = i % K, kp = k % 64;
-        staged[(((k / 64) * 8 + (kp >> 1 & 7)) * 8 + (kp >> 4) * 2 + (kp & 1)) * 8 + r] = x[r * K + k];
+        staged[(((k / 64) * 8 + (kp >> 1 & 7)) * 8 + (kp >> 4) * 2 + (kp & 1)) * 8 + r] = x[(row0 + r) * K + k];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     simdgroup_float8x8 acc[4];
@@ -3602,19 +3605,19 @@ _QWEN4_SG_HC_UP_SOURCE = _QWEN4_SG_HC_COMMON + """
         float gated[4];
         for (uint stream = 0; stream < 4; ++stream) {
             const float value = tile_out[(stream * 32 + i % 32) * 8 + row];
-            gated[stream] = float(normed[(row * 4 + stream) * WIDTH + feature]) / (1.0f + fast::exp(-value));
+            gated[stream] = float(normed[((row0 + row) * 4 + stream) * WIDTH + feature]) / (1.0f + fast::exp(-value));
         }
-        mixed[row * WIDTH + feature] = bfloat16_t(((gated[0] + gated[1]) + (gated[2] + gated[3])) * 0.25f);
+        mixed[(row0 + row) * WIDTH + feature] = bfloat16_t(((gated[0] + gated[1]) + (gated[2] + gated[3])) * 0.25f);
     }
     if (INJECT && tile == 0 && tid < rows * 4) {
         float sum = 0.0f;
-        for (uint h = 0; h < PARTS; ++h) sum += inj_parts[(tid / 4 * PARTS + h) * 4 + tid % 4];
-        inject[tid] = bfloat16_t(2.0f / (1.0f + fast::exp(-sum * 0.25f)));
+        for (uint h = 0; h < PARTS; ++h) sum += inj_parts[((row0 + tid / 4) * PARTS + h) * 4 + tid % 4];
+        inject[row0 * 4 + tid] = bfloat16_t(2.0f / (1.0f + fast::exp(-sum * 0.25f)));
     }
 """
 _QWEN4_SG_HC_SPLITS = 16
 _QWEN4_SG_HC_COLUMNS = 8
-_QWEN4_SG_HC_ROWS = (6, 7, 8)   # below six rows the padded tile saves no round time over the per-row reads
+_QWEN4_SG_HC_ROWS = tuple(range(6, 33))   # below six rows the padded tile saves no round time over the per-row reads
 
 
 def _qwen4_sg_hc_fits(width, rank):
@@ -3647,12 +3650,10 @@ def _qwen4_sg_hc_kernels():
 
 
 def _qwen4_sg_hc_project(x, folded, norm, constants, down, up, injection, kernels, unused):
-    """`_qwen4_tiled_hc_fused_project` on SIMD-group matrices: one 8-row tile, one weight read per block."""
+    """`_qwen4_tiled_hc_fused_project` on SIMD-group matrices: one 8-row tile per row block, one weight read per tile."""
     rows, k = x.size // x.shape[-1], x.shape[-1]
-    if rows > 8:
-        raise ValueError(f"the SIMD-group Qwen4 HC tile takes at most 8 rows, got {rows}")
     rank, width, columns = down.weight.shape[0], k // 4, _QWEN4_SG_HC_COLUMNS
-    tiles = rank // columns
+    tiles, blocks = rank // columns, -(-rows // 8)
     branch, weights = folded or (unused, unused)
     inject = injection is not None
     wi, si, bi = (injection.weight, injection.scales, injection.biases) if inject else (unused,) * 3
@@ -3660,16 +3661,16 @@ def _qwen4_sg_hc_project(x, folded, norm, constants, down, up, injection, kernel
         inputs = [x, branch, weights, norm, *constants, down.weight, down.scales, down.biases, wi, si, bi, rows],
         template = [("G", width), ("K", k), ("WIDTH", rank), ("COLUMNS", columns), ("SPLITS", _QWEN4_SG_HC_SPLITS),
                     ("FOLD", folded is not None), ("INJECT", inject), ("IGS", injection.group_size if inject else 64)],
-        grid = (32 * _QWEN4_SG_HC_SPLITS * tiles, 1, 1), threadgroup = (32 * _QWEN4_SG_HC_SPLITS, 1, 1),
-        output_shapes = [(8, rank), (1, rows, k), (rows, tiles, 4) if inject else (1,),
-                         (1, rows, k) if folded is not None else (1,)],
+        grid = (32 * _QWEN4_SG_HC_SPLITS * tiles, blocks, 1), threadgroup = (32 * _QWEN4_SG_HC_SPLITS, 1, 1),
+        output_shapes = [(8 * blocks, rank), x.shape, (rows, tiles, 4) if inject else (1,),
+                         x.shape if folded is not None else (1,)],
         output_dtypes = [mx.bfloat16, mx.bfloat16, mx.float32, mx.bfloat16],
     )
     mixed, gates = kernels[1](
         inputs = [low_rows, up.weight, up.scales, up.biases, rows, normed, inj_parts],
         template = [("K", rank), ("WIDTH", width), ("INJECT", inject), ("PARTS", tiles)],
-        grid = (128 * (width // 32), 1, 1), threadgroup = (128, 1, 1),
-        output_shapes = [(1, rows, width), (1, rows, 4) if inject else (1,)],
+        grid = (128 * (width // 32), blocks, 1), threadgroup = (128, 1, 1),
+        output_shapes = [(*x.shape[:-1], width), (*x.shape[:-1], 4) if inject else (1,)],
         output_dtypes = [mx.bfloat16, mx.bfloat16],
     )
     return mixed, hidden if folded is not None else None, gates if inject else None
@@ -3707,6 +3708,8 @@ def _qwen4_fast_hc_plan(module):
               and not (lr % step or up.group_size % step or (g * streams) % out or g > 256 * (lr // 32 + inject))
               and pieces * (out + 1) * 4 + lr * 2 + out * 4 <= 32768)
     wide = (_qwen4_wide_hc_kernels() if lr % 32 == 0 and 32 * lr + 6144 <= 32768 else None)
+    # The up kernel stages 8 bf16 activation rows of `lr` per row block beside 6 KB of weight and output tiles.
+    wide_rows = min(_QWEN4_FAST_HC_MAX_ROWS, 8 * ((32768 - 6144) // (16 * lr)))
     tiled = (_qwen4_tiled_hc_kernels() if wide is not None
              and (down.bits, down.group_size, up.bits, up.group_size) == (8, 64, 8, 64) else None)
     fused = tiled is not None and _qwen4_tiled_hc_fused_fits(g, lr) and (not inject or projection.bits == 8)
@@ -3737,15 +3740,14 @@ def _qwen4_fast_hc_plan(module):
     def launch(x, folded):
         rows = x.size // x.shape[-1]
         use_tiled = tiled is not None and x.shape[0] == 1 and rows in _QWEN4_TILED_HC_ROWS
-        use_wide = wide is not None and wide_min <= rows <= _QWEN4_FAST_HC_MAX_ROWS
-        if not (use_tiled or use_wide) and (not narrow or rows > 9):
-            return None
+        use_wide = wide is not None and wide_min <= rows <= wide_rows
         n, d, u = module.hc_norm, module.input_mix_weight_down, module.input_mix_weight_up
-        # The fused tile reads the norm weight and folded branch as bf16 vectors.
-        use_fused = (use_tiled and fused and n.weight.dtype == mx.bfloat16
-                     and (folded is None or folded[0].dtype == mx.bfloat16))
-        use_sg = (sg is not None and x.shape[0] == 1 and rows in _QWEN4_SG_HC_ROWS and n.weight.dtype == mx.bfloat16
-                  and (folded is None or folded[0].dtype == mx.bfloat16))
+        # The fused and SIMD-group tiles read the norm weight and folded branch as bf16 vectors.
+        bf16 = n.weight.dtype == mx.bfloat16 and (folded is None or folded[0].dtype == mx.bfloat16)
+        use_sg = sg is not None and rows in _QWEN4_SG_HC_ROWS and bf16
+        if not (use_tiled or use_wide or use_sg) and (not narrow or rows > 9):
+            return None
+        use_fused = use_tiled and fused and bf16
         verdict_key = (*key, rows, folded is not None, use_wide, use_tiled, use_fused, use_sg)
         # A fused tile that failed to build or verify keeps the three-launch tile.
         if use_fused and _QWEN4_FAST_HC_VERDICTS.get(verdict_key) is False:
@@ -3768,7 +3770,7 @@ def _qwen4_fast_hc_plan(module):
         elif use_tiled or use_wide:
             norm_inj, up_mat = wide
             padded_rows = _qwen4_tiled_hc_padded_rows(rows) if use_tiled else 0
-            bm = 2 if rows > 8 else 1
+            bm = -(-rows // 8)
             normed, inj_parts, h = norm_inj(
                 inputs = [hidden, branch, weights, n.weight, *constants,
                           *((projection.weight, projection.scales, projection.biases) if inject else (unused,) * 3)],
@@ -3822,7 +3824,7 @@ def _qwen4_fast_hc_plan(module):
         return output
 
     launch._min_rows = 1 if narrow else (min((wide_min, *_QWEN4_TILED_HC_ROWS)) if tiled is not None else wide_min)
-    launch._max_rows = _QWEN4_FAST_HC_MAX_ROWS if wide is not None else 9
+    launch._max_rows = max((wide_rows if wide is not None else 9, *(_QWEN4_SG_HC_ROWS if sg is not None else ())))
     return launch
 
 
@@ -6461,10 +6463,12 @@ _GROUPED_THREE_BIT_ROWS_WITH_NAX = 3
 # Fast Verify blocks from this many rows read gate/up through grouped_dot_wide; narrower blocks lose by it.
 _GROUPED_WIDE_GATE_UP_MIN_ROWS = 7
 _WIDE_GATE_UP_ROWS = 4
+# Measured to here: wider Fast Verify blocks keep the half codes and the wide gate/up past the fused down's eight rows.
+_GROUPED_VERIFY_MAX_ROWS = 16
 
 
 def _grouped_verify_options(rows, bits, down_bits, fast_verify):
-    if not (fast_verify and 4 < rows <= _VERIFY_FUSED_ROWS and _verify_nax_available()):
+    if not (fast_verify and 4 < rows <= _GROUPED_VERIFY_MAX_ROWS and _verify_nax_available()):
         return False, False, False
     half_codes = 8 % bits != 0 or 8 % down_bits != 0
     combine = down_bits in (4, 5, 6)
@@ -6787,6 +6791,124 @@ def _plain_moe_kernels(rows = False):
             }
             """)
         return gate_up, down, route
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
+# Fast Verify's routed down on SIMD-group matrices (GPUs without tensor units): each expert of the block runs once over
+# every route that picks it, with its rows padded to 8, so its weights are read and dequantized once per block.
+_UNION_DOWN_HEADER = r"""
+#include <metal_simdgroup_matrix>
+// 16 consecutive affine codes of an output row from `p`: lo(t) is code t, hi(t) code 8 + t.
+template <int BITS>
+struct Codes16 {
+  ulong lo_bits, hi_bits;
+  void load(const device uint8_t* p) {
+    const device ushort* s = (const device ushort*)p;   // 2 * BITS bytes, two-byte aligned
+    ulong q[2] = {0, 0};
+    UNROLL for (int i = 0; i < BITS; ++i) q[i / 4] |= ulong(s[i]) << (16 * (i % 4));
+    if (BITS == 8) {
+      lo_bits = q[0]; hi_bits = q[1];
+    } else {
+      lo_bits = q[0] & ((1ul << (8 * BITS)) - 1);
+      hi_bits = (q[0] >> (8 * BITS)) | (BITS > 4 ? q[1] << (64 - 8 * BITS) : 0ul);
+    }
+  }
+  uint lo(uint t) const { return uint(lo_bits >> (BITS * t)) & ((1u << BITS) - 1); }
+  uint hi(uint t) const { return uint(hi_bits >> (BITS * t)) & ((1u << BITS) - 1); }
+};
+
+// C^T = W X^T over K for outputs [n0, n0 + 8) and the tile's rows ra (B column fn) and rb (fn + 1), zero when absent:
+// lane (fm, fn) dequantizes output fm's codes from 64g + 8fn into its A elements, two per step t (codes t and 8 + t),
+// and holds rows' activations at 64g + 8fm + t. Every row of every tile takes this arithmetic.
+template <typename T, int BITS, int GS, int K>
+METAL_FUNC simdgroup_float8x8 union_down_tile(const device uint8_t* w, const device T* s, const device T* b, const device T* x,
+                                              uint ra, uint rb, bool va, bool vb, uint n, uint fm, uint fn) {
+  constexpr uint ROW = K * BITS / 8;
+  typedef vec<T, 4> v4;
+  simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  for (uint g = 0; g < K / 64; ++g) {
+    Codes16<BITS> c;
+    const uint k = 64 * g + 8 * fn;
+    c.load(w + n * ROW + k * BITS / 8);
+    const float scale = float(s[n * (K / GS) + k / GS]), bias = float(b[n * (K / GS) + k / GS]);
+    const uint j = 64 * g + 8 * fm;
+    const v4 a0 = va ? *(const device v4*)(x + ra * K + j) : v4(0), a1 = va ? *(const device v4*)(x + ra * K + j + 4) : v4(0);
+    const v4 b0 = vb ? *(const device v4*)(x + rb * K + j) : v4(0), b1 = vb ? *(const device v4*)(x + rb * K + j + 4) : v4(0);
+    UNROLL for (uint t = 0; t < 8; ++t) {
+      simdgroup_float8x8 rows, weights;
+      rows.thread_elements()[0] = float(t < 4 ? a0[t] : a1[t - 4]);
+      rows.thread_elements()[1] = float(t < 4 ? b0[t] : b1[t - 4]);
+      weights.thread_elements()[0] = fma(float(c.lo(t)), scale, bias);
+      weights.thread_elements()[1] = fma(float(c.hi(t)), scale, bias);
+      simdgroup_multiply_accumulate(acc, weights, rows, acc);
+    }
+  }
+  return acc;
+}
+"""
+
+_UNION_DOWN_SOURCE = r"""
+const uint lane = thread_index_in_simdgroup;
+const uint fm = (lane >> 2 & 4) | (lane >> 1 & 3);
+const uint fn = ((lane >> 2 & 2) | (lane & 1)) * 2;
+const uint n0 = (threadgroup_position_in_grid.x * SG + simdgroup_index_in_threadgroup) * 8;
+const uint tile = threadgroup_position_in_grid.y;
+if (tile == 0) {   // the shared expert: every row
+  const simdgroup_float8x8 acc = union_down_tile<T, CDBITS, CDGS, I>(
+      (const device uint8_t*)cw, cs, cb, h, fn * (TOP + 1) + TOP, (fn + 1) * (TOP + 1) + TOP, fn < ROWS, fn + 1 < ROWS, n0 + fm, fm, fn);
+  UNROLL for (uint j = 0; j < 2; ++j) if (fn + j < ROWS) p[(ROWS * TOP + fn + j) * H + n0 + fm] = T(acc.thread_elements()[j]);
+  return;
+}
+const uint t = tile - 1, count = counts[t];
+if (count == 0) return;
+const uint e = experts[t];
+const uint qa = fn < count ? routes[t * ROWS + fn] : 0, qb = fn + 1 < count ? routes[t * ROWS + fn + 1] : 0;
+const simdgroup_float8x8 acc = union_down_tile<T, DBITS, DGS, I>(
+    (const device uint8_t*)(w + e * w_strides[0]), s + e * s_strides[0], b + e * b_strides[0], h,
+    (qa / TOP) * (TOP + 1) + qa % TOP, (qb / TOP) * (TOP + 1) + qb % TOP, fn < count, fn + 1 < count, n0 + fm, fm, fn);
+UNROLL for (uint j = 0; j < 2; ++j) {
+  if (fn + j < count) {
+    const uint q = j ? qb : qa;
+    p[q * H + n0 + fm] = T(acc.thread_elements()[j]) * scores[q];
+  }
+}
+"""
+
+# The plan's down epilogue over the routes' scored products: slot order, then the gated shared expert.
+_UNION_COMBINE_SOURCE = r"""
+const uint i = thread_position_in_grid.x;
+if (i >= ROWS * H) return;
+const uint r = i / H, n = i % H;
+y[i] = shared_add(slot_sum<T>(p + r * TOP * H + n, H, TOP), shared_scale[r], p[(ROWS * TOP + r) * H + n]);
+"""
+
+# Simdgroups per union down threadgroup, each taking 8 outputs.
+_UNION_DOWN_SIMDGROUPS = 4
+# Fast Verify blocks from this many rows take the union down; on M3 Max narrower ones gain nothing by it.
+_UNION_DOWN_MIN_ROWS = 6
+_UNION_MOE_VERDICTS = {}
+
+
+@functools.cache
+def _union_down_kernels():
+    """The grouped map (each expert's routes as one tile), the union down and its combine, or None."""
+    if not _simd_matrix_gpu() or _plain_moe_kernels(True) is None:
+        return None
+    try:
+        tiles = mx.fast.metal_kernel(name = "unsloth_moe_grouped_map", input_names = ["inds"],
+                                     output_names = ["experts", "routes", "counts"], source = _GROUPED_MAP)
+        header = '#define UNROLL _Pragma("clang loop unroll(full)")\n' + _SLOTS + _UNION_DOWN_HEADER
+        options = {"math_mode": "safe"}
+        pragma = "#pragma clang fp contract(off) reassociate(off)\n"
+        down = mx.fast.metal_kernel(
+            name = "unsloth_verify_moe_union_down", ensure_row_contiguous = False,
+            input_names = ["h", "experts", "routes", "counts", "scores", "w", "s", "b", "cw", "cs", "cb"],
+            output_names = ["p"], header = header, compile_options = options, source = pragma + _UNION_DOWN_SOURCE)
+        combine = mx.fast.metal_kernel(
+            name = "unsloth_verify_moe_union_combine", input_names = ["p", "shared_scale"], output_names = ["y"],
+            header = header, compile_options = options, source = pragma + _UNION_COMBINE_SOURCE)
+        return tiles, down, combine
     except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
         return None
 
@@ -7211,6 +7333,8 @@ class _PlainMoE:
         mx.eval(routed)
         self.first_weights = (*routed[0], *routed[1], *self.weights[3], *self.weights[4], *self.weights[6])
         self.last_weights = (*routed[2], *self.weights[5])
+        self.union_down = (all(p.group_size in (32, 64, 128) for p in (r_down, c_down)) and not self.width % 64
+                           and not self.hidden % (8 * _UNION_DOWN_SIMDGROUPS) and _union_down_kernels() is not None)
         self.configure_rows(rows)
 
     def for_rows(self, rows):
@@ -7255,6 +7379,21 @@ class _PlainMoE:
                                 output_shapes = [(1, rows, self.top_k)] * 2, output_dtypes = [mx.uint32, self.dtype])
         self.last.update(template = [*self.geometry[1], ("DR", down_rows)], grid = (32 * (self.hidden // down_rows), slots, rows),
                          output_shapes = [self.shape])
+        self.union, self.union_verdict = None, None
+        if self.union_down and _UNION_DOWN_MIN_ROWS <= rows <= 8:   # a tile holds 8 routes, one per B column
+            routes, top, simdgroups = rows * self.top_k, self.top_k, _UNION_DOWN_SIMDGROUPS
+            r_down, c_down = self.projections[2], self.projections[5]
+            common = [("T", self.dtype), ("H", self.hidden), ("I", self.width), ("TOP", top), ("ROWS", rows)]
+            self.union = (
+                dict(template = [("R", routes), ("E", self.block.num_experts), ("TILE", rows)], grid = (self.block.num_experts, 1, 1),
+                     threadgroup = (self.block.num_experts, 1, 1), output_shapes = [(routes,), (routes * rows,), (routes,)],
+                     output_dtypes = [mx.uint32] * 3),
+                dict(template = [*common, ("SG", simdgroups), ("DBITS", r_down.bits), ("DGS", r_down.group_size),
+                                 ("CDBITS", c_down.bits), ("CDGS", c_down.group_size)],
+                     grid = (32 * self.hidden // (8 * simdgroups), simdgroups * (1 + routes), 1), threadgroup = (32, simdgroups, 1),
+                     output_shapes = [(routes + rows, self.hidden)], output_dtypes = [self.dtype]),
+                dict(template = common, grid = (rows * self.hidden, 1, 1), threadgroup = (256, 1, 1),
+                     output_shapes = [self.shape], output_dtypes = [self.dtype]))
 
     def share(self, shared):
         self.shared = shared
@@ -7279,7 +7418,7 @@ class _PlainMoE:
                 and _bindings_intact(self.bindings) and _bindings_intact(self.shared_bindings)
                 and all(all(map(disjoint, spaces)) or _bindings_intact(bindings) for disjoint, spaces, bindings in self.absent))
 
-    def run(self, x):
+    def run(self, x, union = False):
         x = mx.contiguous(x)
         if self.router_kernel is not None:
             # Fresh weight batches avoid qmv_wide and stale views after parameter writes.
@@ -7297,7 +7436,31 @@ class _PlainMoE:
         else:
             inds, scores = self.route(inputs = [logits], **self.routing)
             h, scale = self.gate_up(inputs = [x, inds, *self.first_weights], **self.first)
+            if union:
+                tiles, down, combine = _union_down_kernels()
+                experts, routes, counts = tiles(inputs = [inds.reshape(-1)], **self.union[0])
+                products = down(inputs = [h, experts, routes, counts, scores, *self.last_weights], **self.union[1])[0]
+                return combine(inputs = [products, scale], **self.union[2])[0]
         return self.down(inputs = [h, inds, scores, scale, *self.last_weights], **self.last)[0]
+
+    def _union_call(self, x, native):
+        # Fast Verify only, admitted apart from the plan's bitwise verdict (which Exact relies on).
+        if self.union_verdict is None:
+            key = (self.key, mx.default_device().type)
+            self.union_verdict = os.environ.get("UNSLOTH_MLX_UNION_MOE", "1") != "0" and _UNION_MOE_VERDICTS.get(key)
+            if self.union_verdict is None:
+                _staged_ready()
+        try:
+            if self.union_verdict is None:
+                self.union_verdict = _UNION_MOE_VERDICTS[key] = _union_admitted(self, x, native)
+                if not self.union_verdict:
+                    logger.warning("the union MoE down failed its check against native; the plan stays in use")
+            return self.run(x, union = True) if self.union_verdict else None
+        except (RuntimeError, ValueError, TypeError) as error:
+            _unless_failed_buffer(error)
+            self.union_verdict = False
+            logger.warning("the union MoE down cannot run; the plan stays in use: %s", error)
+            return None
 
     def __call__(self, block, x, native):
         if (x.shape != self.shape or x.dtype != self.dtype or self.verdict is False
@@ -7307,6 +7470,10 @@ class _PlainMoE:
         for disjoint, spaces, bindings in self.absent:
             if not all(map(disjoint, spaces)) and not _bindings_intact(bindings):
                 return None
+        if self.union is not None and getattr(_VERIFY_STATE, "lane", False):
+            output = self._union_call(x, native)
+            if output is not None:
+                return output
         key = None
         if self.verdict is None:
             key = (self.key, mx.default_device().type)   # Device itself hashes by identity
@@ -7330,6 +7497,17 @@ class _PlainMoE:
             logger.warning("the MoE plan cannot run; the native graph stays in use: %s", error)
             return native()
         return candidate
+
+
+def _union_admitted(plan, x, native):
+    """Whether the union down reproduces native to rounding and keeps each row's bits its own: every row's are the same
+    in each place of a block of its copies, where all its experts' tiles are full."""
+    from .attention import rounding_close
+    same = lambda a, b: bool(mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)))
+    candidate, reference = plan.run(x, union = True), native()
+    return _settled(candidate.dtype == reference.dtype and rounding_close(candidate, reference) and all(
+        same(plan.run(mx.broadcast_to(x[:, r : r + 1], x.shape), union = True), mx.broadcast_to(candidate[:, r : r + 1], x.shape))
+        for r in range(x.shape[1])))
 
 
 def _plain_moe_routes(experts, top_k):
@@ -7527,7 +7705,7 @@ class _RoutedExperts:
         if plan.stale:
             if not plan.intact(block):
                 return None
-            plan.verdict = None   # verdicts are per device, which may differ in this scope
+            plan.verdict = plan.union_verdict = None   # verdicts are per device, which may differ in this scope
             plan.share(self.shared or _PlainMoEShared())
             plan.stale = False
         return plan
@@ -8183,6 +8361,20 @@ _NAX_SORTED_GATHER_VERIFIED = {}
 _INT8_PREFILL_CHECKS = ContextVar("int8_prefill_checks", default = None)
 
 
+_ONE_TOKEN_FORWARD = ContextVar("one_token_forward", default = False)
+
+
+@contextmanager
+def forward_tokens(tokens):
+    """Scope of a forward running `tokens` tokens per sequence. At one, int8 prefill is declined: the row minimums
+    count rows after the batch is flattened, which a batched decode step also reaches."""
+    token = _ONE_TOKEN_FORWARD.set(tokens == 1)
+    try:
+        yield
+    finally:
+        _ONE_TOKEN_FORWARD.reset(token)
+
+
 class _SmallRowRoute(NamedTuple):
     """A small-row kernel, by its module and the prefix its functions share there (resolved at call time);
     its module state lives under `_unsloth_{state}_*`."""
@@ -8561,7 +8753,7 @@ def _int8_checks_pass(checks):
 def _nax_verified_int8_qmm(key, flat, w, scales, biases, group_size, bits, indices = None, token_rows = None,
                            owner = None):
     """With a packed `owner`, its tile, which conversion verified gives the stock kernel's bits, replaces the weight."""
-    if _INT8_PREFILL_CHECKS.get() is False:
+    if _INT8_PREFILL_CHECKS.get() is False or _ONE_TOKEN_FORWARD.get():
         return None
     verdicts = _packing_cache(_NAX_INT8_QMM_VERIFIED)
     verified = verdicts.get(key)
@@ -9013,8 +9205,9 @@ def nax_quantized_linear(model, int8_prefill = None, *, _modules = None):
 
     `int8_prefill=True`, or `UNSLOTH_MLX_INT8_PREFILL=1` when it is None, also runs affine 2- to
     8-bit linears and routed experts with int8 activations: faster, but lossy enough to raise the
-    loss of precision-sensitive checkpoints. Linears route from 17 rows, so batched decoding of 17
-    or more sequences and wider speculative verification also run int8. The outermost scope
+    loss of precision-sensitive checkpoints. Linears route from 17 rows, so wider speculative verification
+    also runs int8; unsloth's batch generation loops keep their one-token-per-sequence forwards, decoding steps
+    among them, off it. The outermost scope
     decides; `int8_prefill_available(model)` says whether it takes effect here.
 
     Sorted routed-expert projections run on a NAX gather kernel that reproduces `mx.gather_qmm`
@@ -9717,11 +9910,11 @@ _EXACT_VERIFY_CONTRACT = {
     "mlx_vlm.speculative.ops.linear": {
         "_target_verify_quantized_linear": "539dce1a6026f87e",
         "_target_verify_optimized_affine_linear": "44955d8d8dd32a15",
-        "_target_verify_quantized_linears": "447c68b85e4e7dda",
+        "_target_verify_quantized_linears": ("447c68b85e4e7dda", "bd5aa703a6d29ac1"),
     },
     "mlx_vlm.models.quantized_verifier": {
-        "_can_optimized_affine_linear": "22c2675d5a30e1f4",
-        "supports_optimized_affine_head": "b0611c0de3000a20",
+        "_can_optimized_affine_linear": ("22c2675d5a30e1f4", "b0232df5922fc786"),
+        "supports_optimized_affine_head": ("b0611c0de3000a20", "669da600b846b95d"),
     },
 }
 # qwen4_exp runs its decode steps as well as its verify blocks on one batch-invariant forward, entered at
@@ -9758,8 +9951,7 @@ def _lazy_replay_verifier(verify, body):
     submission.args[0].elt = ast.Call(func = ast.Name(id = "_unsloth_prefix_state", ctx = ast.Load()),
                                     args = [ast.Name(id = "entry", ctx = ast.Load())], keywords = [])
     function = _function_from_ast(body, tree)
-    from .speculative import _committed_eval_state
-    namespace = {**body.__globals__, "_unsloth_prefix_state": _committed_eval_state}
+    namespace = {**body.__globals__, "_unsloth_prefix_state": _queued_prefix_state}
     bindings += [(body.__globals__, name, body.__globals__[name])
                  for name in body.__code__.co_names if name in body.__globals__]
     routed = FunctionType(function.__code__, namespace, function.__name__, body.__defaults__, body.__closure__)
@@ -9787,8 +9979,23 @@ def _promote_qwen4_tapes(transaction):
     transaction._unsloth_tapes = tapes
 
 
-def _verify_with_lazy_replay(model, inputs, cache, sampler):
-    verify = model.speculative_verify_logits
+_UNREAD_STATE = ("index_keys", "index_position_ids", "index_block_keys")
+
+
+def _queued_prefix_state(entry):
+    """Hands `entry`'s committed-state submit to its layer inside a lazy verify, where an up-front submit would delay the first layer while the GPU has nothing queued."""
+    queued = getattr(_VERIFY_STATE, "prefix_states", None)
+    if queued is None:
+        from .speculative import _committed_eval_state
+
+        return _committed_eval_state(entry)
+    # The layer reads its keys and values, so a view held past their in-place update makes MLX copy the whole buffer; only indexer arrays may go unread.
+    queued.append(tuple(state for name in _UNREAD_STATE if isinstance(state := getattr(entry, name, None), mx.array)))
+    return []
+
+
+def _verify_with_lazy_replay(model, inputs, cache, sampler, greedy_rows = ()):
+    verify, queued = model.speculative_verify_logits, None
     if any("_unsloth_pending" in vars(entry) for entry in cache):
         body = getattr(model, "_speculative_verify", None)
         bound = getattr(verify, "__self__", None) is model and getattr(body, "__self__", None) is model
@@ -9796,8 +10003,15 @@ def _verify_with_lazy_replay(model, inputs, cache, sampler):
                 if bound else None)
         if (plan is not None and not model.training and getattr(model, "_unsloth_verify_scopes", 0)
                 and _bindings_intact(plan[1])):
-            verify = functools.partial(plan[0], model)
-    result = verify(inputs, cache, sampler)
+            verify, queued = functools.partial(plan[0], model), deque()
+    outer, outer_greedy = getattr(_VERIFY_STATE, "prefix_states", None), getattr(_VERIFY_STATE, "greedy_rows", ())
+    _VERIFY_STATE.prefix_states, _VERIFY_STATE.greedy_rows = queued, tuple(greedy_rows)
+    try:
+        result = verify(inputs, cache, sampler)
+    finally:
+        _VERIFY_STATE.prefix_states, _VERIFY_STATE.greedy_rows = outer, outer_greedy
+        if queued:
+            mx.async_eval(list(queued))
     # Inside an engine round (it set `deferred`), a lone chain moves its tapes onto the transaction; a tree always does.
     if getattr(_VERIFY_STATE, "tree", None) is not None:
         _promote_qwen4_tapes(result[2])
@@ -10767,7 +10981,7 @@ _VERIFY_GDN_PATHSUM_FOLD_SOURCE = _gdn_pathsum_source(_VERIFY_GDN_TREE_FOLD_SOUR
 _VERIFY_GDN_ROWS = 16  # simdgroups per value head: 8 and 32, or two state rows in flight each, measured no faster
 # Block rows the threadgroup holds; the row count is an input, so every verify width shares one pipeline build.
 _VERIFY_GDN_MAX_ROWS = 16
-# Causal verify rows `_native_causal_attention` takes outside an engine-deepened round, and in one pass over the KV prefix.
+# The rows of one fused SDPA chunk, where a sparse target's sized draft trees end.
 _NATIVE_CAUSAL_ROWS = 8
 _EXACT_ATTENTION_MAX_ROWS = 32
 # The verifier's own q/k normalization keeps 1e-6; the loader's replacement uses the layer's.
@@ -12273,10 +12487,9 @@ def _native_causal_attention(queries, keys, values, scale, cache, mask, per_row)
     blocks = _causal_rows_blocks(gqa, dim, prefix, length, forced) if len(chunks) > 1 else None
     rows_kernel = blocks is not None and _exact_attention_kernels() is not None
     one_pass = lambda: _exact_attention_rows(queries, keys, values, scale, blocks)
-    fits = length <= getattr(_VERIFY_STATE, "causal_rows", _NATIVE_CAUSAL_ROWS)
     if getattr(_VERIFY_STATE, "lane", False) and not getattr(_VERIFY_STATE, "lane_low", False):
         if not rows_kernel:
-            return chunked() if fits else None
+            return chunked()
         key = (queries.shape[:3], "causal attention", keys.shape[1], queries.dtype, dim, blocks)
         if key not in _VERIFY_VERDICTS and _launched_rows(queries, keys, values, scale, blocks) is None:
             return chunked()
@@ -12289,7 +12502,7 @@ def _native_causal_attention(queries, keys, values, scale, cache, mask, per_row)
     if rows_kernel and ((key := ("causal attention", blocks, *plan)) in _VERIFY_VERDICTS
                         or _launched_rows(queries, keys, values, scale, blocks) is not None):
         return _verify_admitted(key, per_row, one_pass)
-    return _verify_admitted(("causal chunks", *plan), per_row, chunked) if fits else None
+    return _verify_admitted(("causal chunks", *plan), per_row, chunked)
 
 
 def _exact_attention(queries, keys, values, scale, cache, mask, per_row):
@@ -13464,15 +13677,13 @@ def _build_exact_verify_class(base, name, *cache_key):
         inner_layer = methods.get("_layer")
 
         def narrowed_layer(self, layer, hidden, input_ids, *args):
-            # `_model` submits each layer as it is built and hands each the whole block's ids and positions: past a sized
-            # tree's first layers, which run while its size waits for the lattice, each layer takes the rows it pays for.
+            # Each layer gets the whole block's ids, so past a sized tree's first layers (run while its size waits for the lattice) it takes only the rows it pays for.
             if getattr(_VERIFY_STATE, "tree_head", None) is not None:
                 wide, hidden = input_ids.shape[1], _tree_head_rows(hidden, args[1])
                 if (rows := hidden.shape[1]) < wide:
                     input_ids = input_ids[:, :rows]
                     args = tuple(a[..., :rows] if isinstance(a, mx.array) and a.shape[-1] == wide else a for a in args)
-                    if (taps := getattr(_VERIFY_STATE, "layer_taps", None)) is not None:   # taken before the block narrowed
-                        taps.hidden[:] = [h if h is None or h.shape[1] != wide else h[:, :rows] for h in taps.hidden]
+                    if (taps := getattr(_VERIFY_STATE, "layer_taps", None)) is not None:                        taps.hidden[:] = [h if h is None or h.shape[1] != wide else h[:, :rows] for h in taps.hidden]
             return (inner_layer or base._layer)(self, layer, hidden, input_ids, *args)
 
         methods["_layer"] = narrowed_layer
@@ -13732,7 +13943,8 @@ def _exact_forwards(model, forwards, modules):
                                             plan.share(shared)
                         owners.append(module)
         # The scopes bound a generation: a prefill that raised before its finish leaves no tap request past them.
-        with layer_tap_requests():
+        # Kept scopes outlive their generations, which inference_scopes bounds instead.
+        with nullcontext() if _KEPT_ENTRY.get() else layer_tap_requests():
             yield model
     finally:
         with _VERIFY_LOCK:
@@ -14100,14 +14312,22 @@ _DRAFT_TREE_KERNEL = r"""
                 for (uint j = 0; j < TOP; ++j) denominator += exp(scores[j] - top);
                 const float log_denominator = log(denominator);
                 const uint depth = min(uint(position), uint(DEPTHS) - 1u);
+                const uint base = frontier_size;
+                float prob_sum = 0.0f;
                 for (uint j = 0; j < TOP; ++j) {
                     const float logq = scores[j] - top - log_denominator;
                     const float q = clamp(exp(logq), 1e-6f, 1.0f - 1e-6f);
                     const float z = calibration[depth] + calibration[DEPTHS + depth] * log(q / (1.0f - q));
-                    frontier[frontier_size] = totals[node] - log(1.0f + exp(-z));
+                    const float neg_logp = log(1.0f + exp(-z));
+                    prob_sum += exp(-neg_logp);
+                    frontier[frontier_size] = totals[node] - neg_logp;
                     frontier_logq[frontier_size] = logq;
                     entries[frontier_size] = node | (j << 8) | (uint(position) << 16);
                     ++frontier_size;
+                }
+                if (prob_sum > 1.0f) {
+                    const float log_norm = log(prob_sum);
+                    for (uint j = 0; j < TOP; ++j) frontier[base + j] -= log_norm;
                 }
             }
             float best = -INFINITY;
@@ -14719,6 +14939,8 @@ def _lane_verify_class(base):
             _VERIFY_STATE.lane, _VERIFY_STATE.lane_low = outer, outer_low
 
     def linear(self, p, x):
+        if isinstance(p, _TargetHeadFP32) and (y := p.verify_rows(x)) is not None:
+            return y
         y = _verify_lane(p, x, self._unsloth_lane_bindings)
         if y is None and isinstance(p, _TargetHeadFP32) and _lane_low(p.base_head, x.size // x.shape[-1]):
             p = p.base_head
@@ -14788,6 +15010,7 @@ def pin_fast_verify(model, fast_verify = None) -> bool:
         pinned = _fast_verify_decision(model, fast_verify)
         if fast_verify is not None and bool(fast_verify) != pinned:
             raise ValueError(f"an open scope decided fast_verify = {pinned}; build the drafter outside it")
+        invalidate_inference_scopes(model)
         if pinned:
             _hold_fast_verify(model, True)
             try:
@@ -15205,16 +15428,33 @@ class _TargetHeadFP32(nn.Module):
         self._layout = (head.group_size, head.bits, head.mode)
         self._scopes = 0
 
-    def __call__(self, x):
-        p = self.base_head
+    def _declined(self, p, x):
         restored = type(p) is nn.QuantizedLinear and type(p).__call__ is self._stock_call
-        if (os.environ.get(_LANE_QMM_ROUTE.switch, "1") == "0"
+        return (os.environ.get(_LANE_QMM_ROUTE.switch, "1") == "0"
                 or p.training or getattr(_LANE_STATE, "native", False) or "bias" in p
                 or not restored and (type(p) is not self._head_type or type(p).__call__ is not self._head_call)
                 or not _bindings_intact(self._bindings) or not isinstance(x, mx.array) or x.ndim < 2
                 or not x.shape[-1] or not x.size or x.dtype not in (mx.bfloat16, mx.float16)
-                or self._layout != (p.group_size, p.bits, p.mode) or not p.__dict__.get("_unsloth_lane_qmm")
-                or _lane_low(p, x.size // x.shape[-1])):
+                or self._layout != (p.group_size, p.bits, p.mode) or not p.__dict__.get("_unsloth_lane_qmm"))
+
+    def verify_rows(self, x):
+        p, greedy = self.base_head, getattr(_VERIFY_STATE, "greedy_rows", ())
+        if (os.environ.get("UNSLOTH_MLX_VERIFY_HEAD_SHORTLIST", "1") == "0" or not getattr(_VERIFY_STATE, "lane", False)
+                or self._declined(p, x) or p.bits != 8 or x.ndim != 3 or len(greedy) != x.shape[0] or not all(greedy)
+                or x.size // x.shape[-1] > matmul.LANE_QMM_MAX_ROWS):
+            return None
+        shape = _stock_sparse_head_shape(p)
+        if shape is None or shape[2] != x.dtype or (scan := _verify_head_scan(p, *shape[:2])) is None:
+            return None
+        flat = x.reshape(-1, shape[1])
+        ids = matmul.radix_shortlist(matmul.lane_qmm(flat[:, : scan[1].shape[1] * p.group_size], *scan, p.group_size, 4))
+        values = matmul._lane_indexed(flat.astype(mx.float32), p["weight"], p["scales"], p["biases"], ids, p.group_size, p.bits)
+        logits = mx.put_along_axis(mx.full((flat.shape[0], shape[0]), -mx.inf, mx.float32), ids.astype(mx.int32), values, axis = -1)
+        return logits.reshape(*x.shape[:-1], shape[0])
+
+    def __call__(self, x):
+        p = self.base_head
+        if self._declined(p, x) or _lane_low(p, x.size // x.shape[-1]):
             return p(x)
         most = matmul.LANE_QMM_MAX_ROWS
         if x.size // x.shape[-1] <= most:
@@ -15259,6 +15499,28 @@ class _TargetHeadFP32(nn.Module):
             return p(x), False
         y = matmul.lane_qmm(x.reshape(-1, x.shape[-1]), w, scales, biases, p.group_size, p.bits, output_dtype = mx.float32)
         return y.reshape(*x.shape[:-1], w.shape[0]), True
+
+
+def _verify_head_scan(head, N, K):
+    """4-bit copy of an 8-bit head's first half of input columns, picking greedy verify candidates; built once per weight array in row chunks, so the head is never held dequantized whole."""
+    source, held = tuple(head[name] for name in ("weight", "scales", "biases")), head.__dict__.get("_unsloth_verify_head_scan")
+    if held is not None and all(a is b for a, b in zip(held[0], source)):
+        return held[1]
+    weight = source[0]
+    scan, columns = None, K // 2
+    if columns % head.group_size == 0 and matmul.lane_qmm_supported(N, columns, head.group_size, 4, "affine"):
+        parts = []
+        for start in range(0, N, 1 << 14):
+            rows = slice(start, start + (1 << 14))
+            codes = mx.dequantize(weight[rows], source[1][rows], source[2][rows], head.group_size, head.bits)
+            parts.append(mx.quantize(codes[:, :columns], head.group_size, 4))
+            mx.eval(parts[-1])
+        scan = tuple(mx.concatenate(part) for part in zip(*parts))
+        del parts
+        mx.eval(scan)
+        _FIRST_USE_WORK[0] += 1
+    head.__dict__["_unsloth_verify_head_scan"] = (source, scan)
+    return scan
 
 
 def _fp32_target_head(head, bindings):
@@ -15762,6 +16024,11 @@ def _draft_attention_on():
                                    attention.invariant_attention_available)
 
 
+def _draft_causal_attention_on():
+    return nax.kernel_probe_passed(attention.DRAFT_CAUSAL_PROBE_KEY, attention.__name__, "probe_draft_causal_attention",
+                                   attention.invariant_attention_available)
+
+
 @functools.cache
 def _predraft_class(base):
     def __call__(self, x, x_ctx, rope, cache, projected_context = None):
@@ -15800,7 +16067,13 @@ def _predraft_class(base):
         keys = mx.concatenate([prop_keys, ctx_keys], axis = 2)
         values = mx.concatenate([prop_values, ctx_values], axis = 2)
         mask = mx.concatenate([mx.ones((L,), mx.bool_), cache.valid])
-        if self.is_causal:
+        if (self.is_causal and held and _draft_causal_attention_on()
+                and attention.draft_attention_supported(queries, old_keys, old_values, keys, values)):
+            o = attention.draft_causal_attention(
+                queries, old_keys, old_values, getattr(cache.cache, "_idx", held), cache.cache.offset - held, keys, values, mask,
+                mx.concatenate([cache.position + mx.arange(L), cache.cache.offset + mx.arange(S)]), cache.position,
+                self.sliding_window if self.is_sliding else 1 << 30, self.attention_sink_bias, self.scale)
+        elif self.is_causal:
             # By position, as the native mask reads a cache in temporal order: each query sees the window up to itself.
             at = mx.concatenate([cache.position + mx.arange(L), cache.cache.offset + mx.arange(S)])
             if held:
@@ -15849,7 +16122,9 @@ def predraft_attention(model) -> int:
     for attention in attentions:
         attention.__class__ = _predraft_class(module.DFlashAttention)
         attention.__dict__["_unsloth_lane_bindings"] = bindings
-    _draft_attention_on()   # its probe at load, not in a reply's first round
+    # The layers' kernel probe at load, not in a reply's first round.
+    any(a.is_causal for a in attentions) and _draft_causal_attention_on()
+    all(a.is_causal for a in attentions) or _draft_attention_on()
     # Past a sliding layer's window, the native call would trim the rows the predraft masks.
     return min([a.sliding_window - 1 for a in attentions if a.is_sliding] or [1 << 30])
 
@@ -16303,17 +16578,6 @@ def verify_block_attention():
         _VERIFY_STATE.attention = outer
 
 
-@contextmanager
-def deeper_causal_verify(rows: int):
-    """Admit causal verify blocks of up to ``rows`` query rows to `_native_causal_attention` for the forwards built inside."""
-    outer = getattr(_VERIFY_STATE, "causal_rows", _NATIVE_CAUSAL_ROWS)
-    _VERIFY_STATE.causal_rows = rows
-    try:
-        yield
-    finally:
-        _VERIFY_STATE.causal_rows = outer
-
-
 _TREE_HEAD_LAYERS = 1  # layers a sized tree's verify runs over every drafted row while its lattice is read
 
 
@@ -16633,12 +16897,14 @@ _QSA_DECODE_CONTRACT = {
         "_QSA_SPARSE_ATTENTION_SOURCE": None,
     },
 }
-_QSA_DECODE_SOURCE = "15388c560af7468e7c3c9641bdb454ec4991167b94496fec24a7d0685e3292aa"
+# 0.8.5 strides each SIMD group over the whole incomplete tail block.
+_QSA_DECODE_SOURCES = frozenset({"15388c560af7468e7c3c9641bdb454ec4991167b94496fec24a7d0685e3292aa",
+                                 "7360927f2990f9fd5606cc52dbd485a1dca108be1bcd24b08df6059b39c83e1f"})
 
 
 def _qsa_strided_source(source):
     if (mx.__version__ != "0.32.5" or not mx.metal.is_available()
-            or hashlib.sha256(source.encode()).hexdigest() != _QSA_DECODE_SOURCE):
+            or hashlib.sha256(source.encode()).hexdigest() not in _QSA_DECODE_SOURCES):
         return None
     # Keep native arithmetic and geometry; only K/V integer addresses change. Feature views read their strides too.
     for name, pointer in (("keys", "kptr"), ("values", "vptr")):
@@ -16929,15 +17195,16 @@ _QSA_PREFILL_CONTRACT = {
 }
 
 
-def _qsa_prefill_route(native, bindings, plan_of, indexed, supported, attend):
+def _qsa_prefill_route(native, bindings, plan_of, indexed, routes):
     def dispatch_qsa_attention(queries, keys, values, block_indices, query_ends, *, cache, scale, block_size,
                                causal, mask, mask_factory, allow_sparse_decode = False):
         from .utils import mlx_training_patches_active  # training takes native, the training wrapper once installed
         if (not mlx_training_patches_active() and _bindings_intact(bindings)
                 and plan_of(queries, keys, values, block_indices, query_ends, block_size = block_size, causal = causal,
-                            allow_sparse_decode = allow_sparse_decode) is indexed
-                and supported(queries, keys, block_indices, block_size)):
-            return attend(queries, keys, values, block_indices, query_ends, scale)
+                            allow_sparse_decode = allow_sparse_decode) is indexed):
+            for supported, attend in routes:
+                if supported(queries, keys, block_indices, block_size):
+                    return attend(queries, keys, values, block_indices, query_ends, scale)
         return native(queries, keys, values, block_indices, query_ends, cache = cache, scale = scale,
                       block_size = block_size, causal = causal, mask = mask, mask_factory = mask_factory,
                       allow_sparse_decode = allow_sparse_decode)
@@ -17002,8 +17269,8 @@ def fused_qsa_attention(model, *, _modules = None):
 
 
 def fast_qsa_prefill(model, *, _modules = None):
-    """Run mlx-vlm's indexed QSA prefill on the neural accelerators (Qwen3.8 layout), or on GPUs without
-    them on simdgroup matrices, once the kernel passes a probe. Not bitwise, as its fp32 sums run in another
+    """Run mlx-vlm's indexed QSA prefill on the neural accelerators where their kernel covers the layout (Qwen3.8, Qwen4-Exp),
+    else on simdgroup matrices, each once its kernel passes a probe. Not bitwise, as its fp32 sums run in another
     order, but measured no less accurate than stock against fp32 attention. Other calls keep the native
     kernel. `dispatch_qsa_attention` is rebound process-wide while any scope is open.
     `UNSLOTH_MLX_FAST_QSA=0` turns the route off."""
@@ -17011,17 +17278,19 @@ def fast_qsa_prefill(model, *, _modules = None):
         kernels = sys.modules.get("mlx_vlm.models.qwen4_exp.qsa_kernel")
         if kernels is None or os.environ.get("UNSLOTH_MLX_FAST_QSA", "1") == "0":
             return
+        # The tensor-unit kernel covers measured layouts only; other layouts take the simdgroup kernel.
+        routes = []
         if nax.kernel_probe_passed(attention.PREFILL_PROBE_KEY, attention.__name__, "probe_fast_prefill"):
-            supported, attend = attention.fast_prefill_supported, attention.fast_prefill_attention
-        elif nax.kernel_probe_passed(attention.SIMD_PREFILL_PROBE_KEY, attention.__name__, "probe_simd_prefill",
-                                     mx.metal.is_available):
-            supported, attend = attention.simd_prefill_supported, attention.simd_prefill_attention
-        else:
+            routes.append((attention.fast_prefill_supported, attention.fast_prefill_attention))
+        if nax.kernel_probe_passed(attention.SIMD_PREFILL_PROBE_KEY, attention.__name__, "probe_simd_prefill",
+                                   mx.metal.is_available):
+            routes.append((attention.simd_prefill_supported, attention.simd_prefill_attention))
+        if not routes:
             return
         _qsa_enter(entered, "prefill", _QSA_PREFILL_CONTRACT, language, "dispatch_qsa_attention",
                    lambda native, bindings: _qsa_prefill_route(
                        native, bindings, kernels.select_qsa_execution_plan,
-                       kernels.QSAExecutionPlan.INDEXED_SPARSE_PREFILL, supported, attend))
+                       kernels.QSAExecutionPlan.INDEXED_SPARSE_PREFILL, routes))
 
     return _qsa_routes(model, _modules, enter)
 
@@ -18225,7 +18494,8 @@ class InferenceScope(NamedTuple):
     """`serves`: call traits that admit it (empty admits all). `opt_in`: env switch that must be "1".
     `int8_prefill` / `ane_prefill`: pass the generation's Int8 / Neural Engine Prefill decision as the second argument.
     `speculative`: entered only by a call naming that trait, which None does not. `fast_verify`: entered only under the
-    generation's Fast Verify decision. New fields go last: callers build these positionally."""
+    generation's Fast Verify decision. `per_generation`: entered around each generation even on an inference-only
+    model, as it swaps modules the idle model must hold stock. New fields go last: callers build these positionally."""
     enter: Callable
     serves: frozenset = frozenset()
     opt_in: str = None
@@ -18233,6 +18503,7 @@ class InferenceScope(NamedTuple):
     ane_prefill: bool = False
     speculative: bool = False
     fast_verify: bool = False
+    per_generation: bool = False
 
     @property
     def name(self):
@@ -18299,7 +18570,7 @@ INFERENCE_SCOPES = [
     InferenceScope(row_invariant_lane_projections, speculative = True, fast_verify = True),
     InferenceScope(row_invariant_attention, speculative = True, fast_verify = True),
     InferenceScope(row_invariant_tree_verify, speculative = True, fast_verify = True),
-    InferenceScope(target_head_precision, speculative = True, fast_verify = True),
+    InferenceScope(target_head_precision, speculative = True, fast_verify = True, per_generation = True),
     InferenceScope(fast_qwen4_hc, speculative = True, fast_verify = True),
     InferenceScope(fused_verify_attention, serves = frozenset({"speculative"})),
     InferenceScope(fused_decode_attention),
@@ -18329,20 +18600,62 @@ def inference_scopes(model, call = None, *, int8_prefill = None, ane_prefill = N
     while it holds them, each refusing the opposite request; an explicit `pin_fast_verify(model, False)` retires the
     `UNSLOTH_MLX_FAST_VERIFY` default for that model.
     `fast_verify_available(model)` says whether it takes effect here.
+
+    A model marked by `serve_inference_only` keeps the scopes entered between calls (see there).
     """
     if call is not None:
         call = frozenset((call,) if isinstance(call, str) else call)
-    modules = tuple(_fusion_modules(model, _modules))
     decided = _fast_verify_decision(model, fast_verify)
-    if fast_verify is not None and not fast_verify and not decided and repack.holds_repacked(model, modules):
+    if fast_verify is not None and not fast_verify and not decided and repack.holds_repacked(model, _modules):
         raise ValueError("this model was packed for fast_verify = True. "
                          "Call pin_fast_verify(model, False) or reload the model to change that")
-    with ExitStack() as stack:
+    resident = getattr(model, "__dict__", {}).get(_RESIDENT_SCOPES)
+    if resident is None:
+        with ExitStack() as stack:
+            _enter_scopes(stack, model, call, int8_prefill, ane_prefill, decided, on_error, _modules)
+            yield model
+        return
+    with resident.lock:
+        if resident.evaluated != resident.version() and not getattr(model, "training", True) and callable(getattr(model, "eval", None)):
+            # Modules installed since the last change may be training: eval again, as serve_inference_only did.
+            model.eval()
+            resident.evaluated = resident.version()
+        if _modules is None:
+            if resident.modules is None or resident.modules[0] != resident.version():
+                resident.modules = (resident.version(), tuple(_fusion_modules(model, None)))
+            _modules = resident.modules[1]
+    int8_prefill = resident.int8_prefill if int8_prefill is None else int8_prefill
+    ane_prefill = resident.ane_prefill if ane_prefill is None else ane_prefill
+    # A refusal kept for one `on_error` handler is not reused by another handler or by a caller that raises.
+    key = (tuple(_admitted(call, decided)), int8_prefill, ane_prefill, decided, on_error, str(mx.default_device()),
+           tuple(sorted(item for item in os.environ.items() if item[0].startswith("UNSLOTH_MLX"))))
+    # Held per generation, not by the kept scopes: between generations the next one decides afresh.
+    _hold_fast_verify(model, decided)
+    enter = functools.partial(_enter_scopes, model = model, call = call, int8_prefill = int8_prefill,
+                              ane_prefill = ane_prefill, decided = decided, on_error = on_error, modules = _modules)
+    try:
+        with layer_tap_requests(), resident.serving(key, functools.partial(enter, kept = True)), ExitStack() as stack:
+            enter(stack, kept = False)
+            yield model
+    finally:
+        _release_fast_verify(model)
+
+
+def _admitted(call, decided):
+    return (scope for scope in INFERENCE_SCOPES if scope.admits(call) and not (scope.fast_verify and not decided))
+
+
+def _enter_scopes(stack, model, call, int8_prefill, ane_prefill, decided, on_error, modules, kept = None):
+    """`kept`: None enters every scope; True those an inference-only model keeps entered, False the rest."""
+    modules = tuple(_fusion_modules(model, modules))
+    if kept is None:
         # Held before any scope enters, so a scope that steps aside for it sees it.
         _hold_fast_verify(model, decided)
         stack.callback(_release_fast_verify, model)
-        for scope in INFERENCE_SCOPES:
-            if not scope.admits(call) or (scope.fast_verify and not decided):
+    token = _KEPT_ENTRY.set(True) if kept else None
+    try:
+        for scope in _admitted(call, decided):
+            if kept is not None and kept == scope.per_generation:
                 continue
             args = (int8_prefill,) if scope.int8_prefill else (ane_prefill,) if scope.ane_prefill else ()
             try:
@@ -18351,7 +18664,154 @@ def inference_scopes(model, call = None, *, int8_prefill = None, ane_prefill = N
                 if on_error is None:
                     raise
                 on_error(scope.name, error)
-        yield model
+    finally:
+        if token is not None:
+            _KEPT_ENTRY.reset(token)
+
+
+_RESIDENT_SCOPES = "_unsloth_resident_scopes"
+# Set while kept scopes enter, so per-generation guards step aside: kept settings must last across generations.
+_KEPT_ENTRY = contextvars.ContextVar("unsloth_kept_scope_entry", default = False)
+
+
+class _ResidentScopes:
+    def __init__(self, int8_prefill, ane_prefill):
+        self.lock = RLock()
+        self.int8_prefill, self.ane_prefill = int8_prefill, ane_prefill
+        self.stamp, self.depth, self.key, self.stack, self.context, self.held = 0, 0, None, None, None, ()
+        self.model_bytes = None
+        self.modules = None
+        self.evaluated = self.version()
+
+    def version(self):
+        # Repack bumps its epoch on any change to a repacked projection.
+        return self.stamp, repack._live_epoch[0]
+
+    def _leave(self):
+        stack, self.stack, self.key = self.stack, None, None
+        if stack is not None:
+            self.context.run(stack.close)
+
+    def invalidate(self):
+        with self.lock:
+            self.stamp += 1
+            self.modules = None
+            if not self.depth:
+                self._leave()
+
+    @contextmanager
+    def serving(self, key, enter):
+        with self.lock:
+            resident = self.stack is not None and self.key == (key, self.version())
+            if not resident and not self.depth:
+                self._leave()
+                # Entered in an empty context: any thread may leave them, and no caller's values are inherited.
+                stack, context = ExitStack(), contextvars.Context()
+                try:
+                    context.run(enter, stack)
+                except BaseException:
+                    context.run(stack.close)
+                    raise
+                self.stack, self.context, self.key, resident = stack, context, (key, self.version()), True
+                self.held = tuple(context.items())
+            self.depth += resident
+            held = self.held if resident else ()
+        tokens = [var.set(value) for var, value in held]
+        if not resident:
+            with ExitStack() as stack:
+                enter(stack)
+                yield
+            return
+        try:
+            yield
+        except BaseException:
+            with self.lock:
+                self.stamp += 1
+            raise
+        finally:
+            try:
+                for (var, _), token in reversed(tuple(zip(held, tokens))):
+                    var.reset(token)
+            finally:
+                with self.lock:
+                    self.depth -= 1
+                    if not self.depth and self.key is not None and self.key[1] != self.version():
+                        self._leave()
+
+
+_WIRED_LIMIT_BODY = "1ee89cc349d103a9"   # mlx_vlm.generate.common.wired_limit
+
+
+def _sized_wired_limit(wired_limit, model, streams):
+    """mlx-vlm's `wired_limit` sizing an inference-only model once per change, not per call; else None."""
+    resident = getattr(model, "__dict__", {}).get(_RESIDENT_SCOPES)
+    try:
+        if resident is None or _ast_fingerprint(wired_limit.__wrapped__) != _WIRED_LIMIT_BODY:
+            return None
+    except (AttributeError, OSError, TypeError, SyntaxError):
+        return None
+    with resident.lock:
+        if resident.model_bytes is None or resident.model_bytes[0] != resident.version():
+            from mlx.utils import tree_reduce
+
+            resident.model_bytes = (resident.version(), tree_reduce(
+                lambda acc, x: acc + x.nbytes if isinstance(x, mx.array) else acc, model, 0))
+        model_bytes = resident.model_bytes[1]
+    return _wired_limit_of(model_bytes, streams)
+
+
+@contextmanager
+def _wired_limit_of(model_bytes, streams):
+    if not mx.metal.is_available():
+        yield
+        return
+    max_rec_size = mx.device_info()["max_recommended_working_set_size"]
+    if model_bytes > 0.9 * max_rec_size:
+        print(f"[WARNING] Generating with a model that requires {model_bytes // 2**20} MB "
+              f"which is close to the maximum recommended size of {max_rec_size // 2**20} "
+              "MB. This can be slow. See the documentation for possible work-arounds: "
+              "https://github.com/ml-explore/mlx-lm/tree/main#large-models")
+    old_limit = mx.set_wired_limit(max_rec_size)
+    try:
+        yield
+    finally:
+        if streams is not None:
+            for stream in streams:
+                mx.synchronize(stream)
+        else:
+            mx.synchronize()
+        mx.set_wired_limit(old_limit)
+
+
+def serve_inference_only(model, *, int8_prefill = None, ane_prefill = None):
+    """Put `model` in eval mode and mark it as serving generations only, until `release_inference_only(model)`;
+    marking it again replaces the earlier mark. Nothing may change its weights, modules, training mode or routing
+    decisions between generations except after `invalidate_inference_scopes(model)` (zoo's repacking, restores,
+    `pin_fast_verify` and `release_ane_prefill` do so themselves). Generations then keep their scopes entered, and the
+    next one entering the same scopes reuses them; fusions keep their call-time checks. A first generation entered inside
+    a scope held directly on the model (such as `nax_quantized_linear`) keeps that scope's decisions.
+    `int8_prefill` / `ane_prefill` decide Int8 and Neural Engine Prefill for generations that leave them None."""
+    if not hasattr(model, "__dict__"):
+        raise TypeError("serve_inference_only needs a module")
+    release_inference_only(model)
+    model.eval()
+    model.__dict__[_RESIDENT_SCOPES] = _ResidentScopes(int8_prefill, ane_prefill)
+
+
+def invalidate_inference_scopes(model):
+    """Exit the scopes an inference-only model keeps entered (at once, or as the generation holding them ends),
+    so the next generation enters afresh. Call before changing the model outside a generation."""
+    resident = getattr(model, "__dict__", {}).get(_RESIDENT_SCOPES)
+    if resident is not None:
+        resident.invalidate()
+
+
+def release_inference_only(model):
+    """Undo `serve_inference_only`: exit the kept scopes and enter them per generation again."""
+    resident = getattr(model, "__dict__", {}).get(_RESIDENT_SCOPES)
+    if resident is not None:
+        resident.invalidate()
+        model.__dict__.pop(_RESIDENT_SCOPES, None)
 
 
 _WARM_PROMPT = 64  # reaches MoE's sorted route (64 routes) and Int8 Prefill (17 rows)
@@ -18409,6 +18869,20 @@ def warm_inference(model, int8_prefill = None, ane_prefill = None, fast_verify =
                    verify_batch_size = 1, verify_max_width = None):
     """Prepare the target's packed readers and generate two greedy tokens to warm the inference scopes.
     Partial occupancy can still run first-use checks."""
+    # Warmed without the kept scopes, so the checks see the modules' own classes.
+    resident = getattr(model, "__dict__", {}).pop(_RESIDENT_SCOPES, None)
+    if resident is not None:
+        int8_prefill = resident.int8_prefill if int8_prefill is None else int8_prefill
+        ane_prefill = resident.ane_prefill if ane_prefill is None else ane_prefill
+        resident.invalidate()
+    try:
+        _warm_inference(model, int8_prefill, ane_prefill, fast_verify, verify_batch_size, verify_max_width)
+    finally:
+        if resident is not None:
+            model.__dict__[_RESIDENT_SCOPES] = resident
+
+
+def _warm_inference(model, int8_prefill, ane_prefill, fast_verify, verify_batch_size, verify_max_width):
     speculates = getattr(model, "_unsloth_speculates", False)   # set by building a drafter for it
     if _fast_verify_decision(model, fast_verify):
         _hold_fast_verify(model, True)
