@@ -1416,7 +1416,8 @@ class FastCPUModel:
             if fp32_fit is not None and fp32_fit[0] > fp32_fit[1]:
                 _print(f"float32 full finetuning needs about {fp32_fit[0] / 1024 ** 3:.1f} GB for weights, grads and "
                        f"AdamW states, but only {fp32_fit[1] / 1024 ** 3:.1f} GB of RAM is free: training will swap "
-                       "and can be 100x slower. LoRA (get_peft_model) or a smaller model fits.")
+                       "and can be 100x slower. Reload with full_finetuning = False for LoRA (get_peft_model), "
+                       "or use a smaller model.")
 
         quantization_config = None
         extra_skip = []
@@ -1578,6 +1579,8 @@ class FastCPUModel:
         if requested_dtype is not None:
             model._unsloth_cpu_requested_dtype = requested_dtype
         model._unsloth_cpu_4bit_skipped = skipped_4bit if requested_4bit and not use_4bit else None
+        # A reloaded adapter trains only LoRA, so its flag is always False.
+        model._unsloth_full_finetuning = bool(full_finetuning) and adapter_name is None
         if full_finetuning:
             for param in model.parameters():
                 param.requires_grad_(True)
@@ -1662,6 +1665,9 @@ class FastCPUModel:
         # LoRA specifies QAT here. Apply the same CPU check before touching even a reloaded adapter.
         if "qat_scheme" in kwargs:
             _pop_gpu_loader_kwargs({"qat_scheme": kwargs["qat_scheme"]})
+        if getattr(model, "_unsloth_full_finetuning", False):
+            _print("Full finetuning is enabled, so get_peft_model has no effect.")
+            return model
         lora_dtype = _cpu_lora_dtype(kwargs.pop("lora_dtype", None))
         # PEFT 0.18 - 0.20 read the layer index as group(1), so a group in the pattern crashes them.
         layers_pattern = _non_capturing_layers_pattern(layers_pattern)
