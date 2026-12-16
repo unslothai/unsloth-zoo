@@ -3200,8 +3200,7 @@ def _stream_merge_source(model, table_keys = None):
     for path, module in hf.named_modules():
         name = type(module).__name__
         if packed and name == "ModulesToSaveWrapper":
-            # add_new_tokens trains the dense vocabulary tables alongside QLoRA. PEFT
-            # unloads the active copy, not the original or any inactive adapter.
+            # PEFT unloads the active modules_to_save copy, not the original or any inactive adapter.
             from peft.utils.other import ModulesToSaveWrapper
             if type(module) is not ModulesToSaveWrapper or module.disable_adapters:
                 return None
