@@ -2329,7 +2329,7 @@ def _selective_grouped_mm(inputs, weight_provider, plan, transpose):
         chunk, ends = pending.pop(0)
         try:
             part = _selective_chunk_mm(inputs, weight_provider, chunk, plan, transpose)
-        except Exception as exc:   # torch.OutOfMemoryError is torch >= 2.5; cuBLAS reports a failed workspace as a status
+        except Exception as exc:   # cuBLAS / hipBLAS report a failed workspace allocation as a status, not an OOM
             if not _is_out_of_memory(exc) or torch.compiler.is_compiling():
                 raise
             pieces = _split_selective_chunk(chunk, -(-int(chunk[3].numel()) // 2), ends)
