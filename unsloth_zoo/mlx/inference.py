@@ -17402,13 +17402,12 @@ def resident_ple_lookup(model, *, _modules = None):
                     table.__class__ = type(table).__base__
 
 
-_PLE_AHEAD_TOKENS = 256  # a prefill chunk; decode and verify lookups are left alone
+_PLE_AHEAD_TOKENS = 256
 _PLE_AHEAD_PROMPTS = "_unsloth_ple_ahead_prompts"
 
 
 def _ple_host_ids(ngram, tokens, prefix):
-    """`ngram`'s row ids for `tokens` ([1, n]) after the `prefix` ([1, context_len]) history, hashed on the host as the
-    pinned `Qwen4ExpNGramEmbedding.__call__` hashes them on the GPU."""
+    """`ngram`'s row ids for `tokens` after the `prefix` history, hashed on the host as the pinned `Qwen4ExpNGramEmbedding.__call__` hashes them on the GPU."""
     ctx, per, eos = ngram.context_len, ngram.heads_per_ngram, ngram.eos_token_id
     multipliers = np.asarray(ngram.layer_multipliers).astype(np.uint64)
     sizes, offsets = np.asarray(ngram.ngram_heads_vocab_sizes), np.asarray(ngram.ngram_heads_offsets)
@@ -17433,7 +17432,6 @@ def _ple_ahead_pool():
 
 
 def note_prefill_prompt(model, token_ids):
-    """Tell `disk_ple_read_ahead` the whole prompt `model` is about to prefill, so its chunks' rows can be read ahead."""
     prompts = getattr(model, "__dict__", {}).get(_PLE_AHEAD_PROMPTS)
     if prompts is not None:
         prompts.append(np.asarray(token_ids, dtype = np.int64).reshape(-1))
@@ -17464,7 +17462,7 @@ def _ple_read_ahead(ngram, prompts, input_ids):
 def _ple_prefetch(ngram, tokens, prefix):
     try:
         ngram.ngram_embedding.prefetch(_ple_host_ids(ngram, tokens, prefix))
-    except Exception as error:  # a prefetch only warms the row cache; the lookup reads what it lacks
+    except Exception as error:
         logger.debug("reading disk PLE rows ahead failed: %s", error)
 
 
@@ -17483,9 +17481,7 @@ def _ple_ahead_class(base):
 
 @contextmanager
 def disk_ple_read_ahead(model, *, _modules = None):
-    """While a prefill chunk runs, read the next chunk's Qwen4-Exp n-gram rows from disk into the row cache, for prompts
-    `note_prefill_prompt` named. The rows are hashed on the host from the prompt's tokens; lookups still use the ids the
-    model hashes, so outputs are unchanged and a mismatch costs only the reads."""
+    """While a prefill chunk runs, read the next chunk's n-gram rows into the row cache, hashed on the host; lookups still use the model's ids, so a mismatch costs only reads."""
     changed = []
     try:
         with _PLE_LOOKUP_LOCK:

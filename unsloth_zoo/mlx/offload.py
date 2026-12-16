@@ -71,7 +71,7 @@ _TRANSPORT = {np.dtype(np.uint16): mx.uint16, np.dtype(np.float16): mx.float16, 
 # A forward that lists its fills here gets a lookup of at most this many rows staged instead of read at once, and
 # lists in `held` the submissions it defers until they are read.
 STAGED_FILLS = threading.local()
-_STAGED_ROWS = 1024  # a 64-token verify block of Qwen4's 16 n-gram heads
+_STAGED_ROWS = 1024
 _STAGING = threading.local()
 
 
@@ -151,7 +151,6 @@ def read_staged():
     held, STAGED_FILLS.fills, STAGED_FILLS.held = getattr(STAGED_FILLS, "held", None), None, None
     start, spin = time.perf_counter(), None
     try:
-        # A plain step's read already runs beside the step before it.
         spin = None if getattr(STAGED_FILLS, "plain_step", True) else _awake()
         for fill in fills:
             fill()
@@ -205,7 +204,7 @@ def _read_all(fd, view, offset):
         block = getattr(_blocks, "buffer", None)
         if block is None or len(block) < size:
             block = _blocks.buffer = mmap.mmap(-1, size)
-        _pread_into(fd, memoryview(block)[:size], start, need)  # a block past the file's end reads short
+        _pread_into(fd, memoryview(block)[:size], start, need)
         view[:] = block[offset - start:need]
         return
     _pread_into(fd, view, offset, len(view))
@@ -221,8 +220,7 @@ def _pread_into(fd, view, offset, need):
 
 
 def read_ranges(jobs, alongside = ()):
-    """Fill each (fd, offset, writable memoryview) job; positional reads release the GIL, so a batch spread over the pool runs at the storage's queue depth.
-    Meanwhile the calling thread runs ``alongside``: jobs the page cache likely holds, or a callable."""
+    """Fill each (fd, offset, view) job on the pool past _SERIAL_READS; this thread runs ``alongside`` (jobs or a callable) meanwhile or after."""
 
     def run(part):
         for fd, offset, view in part:
@@ -263,7 +261,6 @@ class CheckpointTensors:
         self._lock = threading.RLock()
 
     def map(self, path):
-        """The bytes of file ``path``, mapped once for every tensor read from it."""
         with self._lock:
             if path not in self._maps:
                 self._maps[path] = np.frombuffer(mmap.mmap(self.fd(path), 0, access = mmap.ACCESS_READ), dtype = np.uint8)
@@ -277,7 +274,7 @@ class CheckpointTensors:
                     try:
                         fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
                         fcntl.fcntl(fd, fcntl.F_RDAHEAD, 0)
-                    except (AttributeError, OSError) as error:  # not macOS, or a file system without them
+                    except (AttributeError, OSError) as error:
                         os.close(fd)
                         raise OSError(f"cannot read {path} uncached") from error
                     _UNCACHED.add(fd)
@@ -373,7 +370,6 @@ _mincore = None
 
 
 def _in_core(mapped, row, row_bytes):
-    """Whether ``row`` of ``mapped`` is in the page cache (``True`` without ``mincore``)."""
     global _mincore
     if _mincore is None:
         try:
@@ -393,15 +389,12 @@ def _in_core(mapped, row, row_bytes):
 
 
 _madvise = None
-# Up to this many missed rows are advised here, waking no pool workers after an idle step; more read faster on the pool.
 _ADVISED_READS = 32
-# A decode or verify fill advises up to this many missed rows (8 tokens x Qwen4's 16 n-gram heads) where faster.
 _MAPPED_READS = 128
 _CALIBRATION_ROWS, _CALIBRATION_WARM, _CALIBRATION_REPEATS, _CALIBRATION_GAP, _CALIBRATION_MARGIN = (64, 112), 16, 3, 0.01, 0.85
 
 
 def _advise(mapped, row, row_bytes):
-    """Start the kernel reading ``row`` of ``mapped``; ``False`` without ``madvise`` or when it fails."""
     global _madvise
     if _madvise is None:
         try:
@@ -418,8 +411,7 @@ def _advise(mapped, row, row_bytes):
 
 
 def _prefers_advised(tables):
-    """Whether cold code rows read faster advised and copied from the mapping than on the pool, each batch after a decode
-    step's idle gap (the pool's workers park in it); False when too few on-disk pages are cold or madvise fails."""
+    """Whether cold rows read clearly faster advised than on the pool, each batch after a decode step's idle gap; False when too few are cold or madvise fails."""
     # Unseeded: a fixed sample would find the pages an earlier load advised still cached, and too few cold.
     rng, disk = np.random.default_rng(), [table for table in tables if table.rows > table.resident]
     need, picks, pages = 2 * (_CALIBRATION_REPEATS * sum(_CALIBRATION_ROWS) + _CALIBRATION_WARM), [], set()
@@ -450,7 +442,6 @@ def _prefers_advised(tables):
         return True
 
     try:
-        # Untimed: the pool's threads start, and either path's first-use costs are paid.
         if not (read(True, _CALIBRATION_WARM) and read(False, _CALIBRATION_WARM)):
             return False
         for repeat in range(_CALIBRATION_REPEATS):
@@ -468,8 +459,7 @@ def _prefers_advised(tables):
 
 
 class _RowTable:
-    """A [rows, ...] tensor and its quantization siblings, read by row: the first `resident` rows are held in memory, the
-    rest read with pread, and `seen` marks the rows read before."""
+    """A [rows, ...] tensor and its quantization siblings, read by row: the first `resident` rows are held in memory, the rest with pread."""
 
     def __init__(self, store, names, resident, casts):
         self.store = store  # owns the file descriptors
@@ -511,12 +501,10 @@ def _by_shard(shard):
             yield int(shard[start]), np.arange(start, end)
 
 
-_ROW_CACHE_BYTES = 144 << 20  # rows' pages are committed as rows arrive; their ids take 8 bytes a slot up front
+_ROW_CACHE_BYTES = 144 << 20
 
 
 class _RowCache:
-    """Rows read uncached, each with all its fields, in the slot its id hashes to."""
-
     def __init__(self, row_bytes):
         self.bits = min(21, max(1, (_ROW_CACHE_BYTES // row_bytes).bit_length() - 1))
         self.rows = np.zeros((1 << self.bits, row_bytes), dtype = np.uint8)
@@ -525,7 +513,6 @@ class _RowCache:
 
 
 def _plane_files(tables):
-    """Per field past the first: ``(a file's bytes, each table's offset of that field there or -1)`` per file holding it."""
     planes = []
     for position in range(1, len(tables[0].fields)):
         files = {}
@@ -548,7 +535,6 @@ class DiskEmbedding(nn.Module):
         object.__setattr__(self, "_tables", tuple(tables))
         object.__setattr__(self, "_offsets", offsets)
         object.__setattr__(self, "quantization", quantization)
-        # Rows narrower than a block, as Qwen4's n-gram rows: a cold page-cache read fills a whole page for each.
         cache, widths = None, {tuple(field.row_bytes for field in table.fields) for table in tables}
         if sys.platform == "darwin" and len(widths) == 1 and sum(next(iter(widths))) <= _BLOCK:
             fds = [table.fields[0].fd for table in tables]
@@ -629,10 +615,7 @@ class DiskEmbedding(nn.Module):
         return self._shaped(values, x), fill
 
     def _read(self, shard, local, views, decode = False):
-        """Read row ``local[i]`` of table ``shard[i]`` into ``views[f][i]`` for each field ``f``. With a row cache, few misses
-        (more for a ``decode`` fill where the load found it faster) are advised here, more read uncached on the pool. Otherwise
-        rows read before, which the page cache likely holds, are read on this thread while the pool reads the new ones; when
-        a sampled one has left the page cache, all go to the pool."""
+        """Read row ``local[i]`` of table ``shard[i]`` into ``views[f][i]``; with a row cache, misses are advised or pooled, else rows read before run on this thread."""
         if self._cache is not None:
             return self._read_uncached(shard, local, views, decode)
         new, seen, fresh, sample = [], [], [], None
@@ -686,7 +669,6 @@ class DiskEmbedding(nn.Module):
                 jobs.append((field.fd, field.offset + row * field.row_bytes, memoryview(view[position])))
 
         def gather():
-            # One gather a file, not one a table: a verify block's rows fall in most of a sharded table's tables.
             for view, files in zip(views[1:], self._plane_files):
                 span = np.arange(view.shape[1])
                 for flat, offsets in files:
@@ -701,7 +683,6 @@ class DiskEmbedding(nn.Module):
                 cache.ids[slots[miss]] = ids[miss]
 
     def prefetch(self, ids):
-        """Read the rows of ``ids`` the row cache lacks into it, as a lookup would; nothing without a row cache."""
         if self._cache is None:
             return
         ids = np.unique(np.asarray(ids, dtype = np.int64).reshape(-1))
@@ -871,8 +852,7 @@ _PLANE_CHUNK = 8 << 20
 
 
 def _warm_planes(tables):
-    """Read the on-disk rows' scales and biases once on a background thread, so the page cache holds them: they are a
-    ninth of a 4-bit table, and a new row then costs one storage read instead of three."""
+    """Warm the page cache with the on-disk rows' scales and biases on a background thread: a new row then costs one storage read, not three."""
     spans = [(field.fd, field.offset + table.resident * field.row_bytes, field.offset + table.rows * field.row_bytes)
              for table in tables for field in table.fields if field.name != "weight"]
 
@@ -886,7 +866,7 @@ def _warm_planes(tables):
                         break
                     offset += got
         except OSError:
-            pass  # rows are read on demand either way
+            pass
 
     thread = threading.Thread(target = run, args = ({table.store for table in tables},), name = "unsloth-ple-planes", daemon = True)
     if spans:
@@ -915,7 +895,7 @@ def offload_ple(model, model_dir, fraction, *, cast_dtype = None):
         replacement = DiskEmbedding(tables, quantization, dims, normalize_zero = sharded)
         if replacement._cache is None:  # with a row cache, the first read warms them: the weight load would evict them
             object.__setattr__(replacement, "_planes", _warm_planes(tables))
-        elif _stages_lookups(module) and not any(table.resident for table in tables):  # _staged skips resident rows
+        elif _stages_lookups(module) and not any(table.resident for table in tables):
             object.__setattr__(replacement, "_advised_decode", _prefers_advised(tables))
         _replace_module(model, path, replacement)
         on_disk, resident = replacement.offload_bytes()

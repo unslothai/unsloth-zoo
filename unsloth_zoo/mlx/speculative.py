@@ -566,10 +566,9 @@ class DraftController:
         return self._draft_seconds(self.draft_depth(row.length)) + state.catch_up * self._catch_up_seconds()
 
     def _prefetch_seconds(self, rows: Sequence[RowState], width: int) -> float:
-        """Per drafting row, the next block a trimmed round drafts after its verify, which only its cycle time sees."""
         if not (self.trims and self._cycle_ready(rows)):
             return 0.0
-        bucket, width = _bucket(len(rows)), min(width, self.max_depth + 1)  # cycles are timed only at drafted widths
+        bucket, width = _bucket(len(rows)), min(width, self.max_depth + 1)
         drafting = len(rows) * self._draft_seconds(self.draft_depth(self.max_depth))
         verified = self._verify_seconds(bucket, width) + self._drafting_paid(bucket, drafting)
         return max(self.cycle_cost[bucket].seconds(width) - verified, 0.0) / len(rows)
@@ -958,7 +957,6 @@ class DraftController:
             return
         (bucket, priced), self._priced_round = self._priced_round, None
         if math.isfinite(seconds) and seconds > 0 and priced > 0:
-            # A plan prepared during the round keeps the old scale for one round rather than being planned again.
             self.round_overhead.setdefault(bucket, _Ema()).update(min(max(seconds / priced, 1.0), 2.0), self.cost_alpha)
 
     def record_plain(self, rows: Sequence[RowState], steps: int, seconds: float, step_seconds: float | None = None) -> None:
@@ -1914,7 +1912,7 @@ class SpeculativeEngine:
             self.draft_cache = _join(self.draft_cache, draft_cache, len(self._rows))
         self._cache = _join(self._cache, row.cache, len(self._rows))
         self._rows.append(state)
-        self._prepared_plan = self._round_started = None   # an admission's prefill is no round's cost
+        self._prepared_plan = self._round_started = None
 
     def remove(self, uid) -> None:
         keep = [i for i, row in enumerate(self._rows) if row.uid != uid]
@@ -1979,7 +1977,7 @@ class SpeculativeEngine:
         finished = [row for row in self._rows if row.finished]
         for row in finished:
             self.remove(row.uid)
-        if emitted is not None and not finished:   # retiring rows is no round's cost
+        if emitted is not None and not finished:
             self._round_started = started
 
     def _rounds_allowed(self) -> bool:
