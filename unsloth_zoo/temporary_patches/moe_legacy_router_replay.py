@@ -57,6 +57,10 @@ def _replay_scores_indices_hook(module, args, output):
 
 
 _HOOKS = {"logits": _replay_logits_hook, "topk": _replay_topk_hook, "scores_indices": _replay_scores_indices_hook}
+# Pure in the output and the thread's checkpoint frame, so block swap's window may run them twice.
+for _hook in _HOOKS.values():
+    _hook._unsloth_router_replay = True
+del _hook
 
 
 def install_moe_legacy_router_replay(block, router_path, kind):
