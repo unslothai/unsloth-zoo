@@ -92,6 +92,38 @@ def test_prepacked_rows_cut_their_document_lengths(tmp_path, mode, pad_to_multip
     assert torch.isfinite(torch.tensor(trainer.train().training_loss))
 
 
+@pytest.mark.parametrize("pad_to_multiple_of", [None, 16])
+@pytest.mark.parametrize("mode", _modes())
+def test_prepacked_stream_without_column_names(tmp_path, mode, pad_to_multiple_of):
+    from datasets import Dataset
+    from trl import SFTConfig
+    from trl.trainer import sft_trainer
+    from unsloth_zoo.cpu.trainer import _make_cpu_sft_trainer, _trl_collator_truncates
+
+    # Mapping an existing split to a stream of document packs loses the declared columns.
+    rows = Dataset.from_dict({"input_ids": [list(range(4, 20))], "seq_lengths": [[7, 5, 4]]})
+    stream = rows.to_iterable_dataset().map(lambda row: {"input_ids": row["input_ids"]})
+    assert stream.column_names is None
+    params = {"truncation_mode": mode} if "keep_end" in _modes() else {}
+    args = SFTConfig(output_dir = str(tmp_path), max_length = 10, max_steps = 1, use_cpu = True,
+                     packing = False, report_to = [], pad_to_multiple_of = pad_to_multiple_of, **params)
+    trainer = _make_cpu_sft_trainer(sft_trainer.SFTTrainer)(
+        model = _tiny_llama(), processing_class = _tokenizer(), train_dataset = stream, args = args,
+    )
+    row = next(iter(trainer.train_dataset))
+    if _trl_collator_truncates():
+        assert list(row["seq_lengths"]) == [7, 5, 4]
+        return
+    expected = [1, 5, 4] if mode == "keep_end" else [7, 3]
+    assert list(row["seq_lengths"]) == expected
+    batch = trainer.data_collator([row])
+    if "position_ids" in batch:
+        assert batch["position_ids"][0, :10].tolist() == [i for n in expected for i in range(n)]
+        assert (batch["labels"][0, :10] == -100).nonzero().flatten().tolist() == [
+            sum(expected[:i]) for i in range(len(expected))
+        ]
+
+
 def test_fitting_and_unpacked_rows_are_untouched(monkeypatch):
     from types import SimpleNamespace
     from datasets import Dataset
