@@ -2338,9 +2338,7 @@ def test_cpu_patches_rerun_after_the_model_load_and_before_lora(monkeypatch, tmp
 
 @pytest.mark.parametrize("max_length", [5, 16])
 def test_cpu_sft_bos_and_eos_tokenizer_matches_gpu_route(tmp_path, max_length, monkeypatch):
-    """A tokenizer whose post-processor adds BOS and EOS ("<s> $A </s>", add_eos_token = True): the CPU route used to
-    miss the doubled BOS on the rendered prompt, so it kept two BOS and, at the length limit, masked every completion
-    label, while the GPU route keeps one BOS and supervises the answer."""
+    """BOS + EOS post-processor ("<s> $A </s>"): one BOS on a rendered prompt and supervised answer labels, as on GPU."""
     import sys
     from datasets import Dataset
     from tokenizers import processors
