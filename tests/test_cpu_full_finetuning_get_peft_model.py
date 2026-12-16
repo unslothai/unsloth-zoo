@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A notebook's LoRA cell after a full_finetuning = True load: the GPU loaders return the model unchanged, so every
-weight keeps training. The CPU loader used to wrap it in LoRA and freeze the base weights."""
+"""get_peft_model must leave a full_finetuning = True load unwrapped, as the GPU loaders do."""
 
 import pytest
 import torch

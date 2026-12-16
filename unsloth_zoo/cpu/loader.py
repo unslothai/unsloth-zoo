@@ -1574,7 +1574,7 @@ class FastCPUModel:
         if requested_dtype is not None:
             model._unsloth_cpu_requested_dtype = requested_dtype
         model._unsloth_cpu_4bit_skipped = skipped_4bit if requested_4bit and not use_4bit else None
-        # Per model, as on GPU: get_peft_model must not turn this load into LoRA. A reloaded adapter trains only LoRA.
+        # A reloaded adapter trains only LoRA, so its flag is always False.
         model._unsloth_full_finetuning = bool(full_finetuning) and adapter_name is None
         if full_finetuning:
             for param in model.parameters():
@@ -1661,7 +1661,6 @@ class FastCPUModel:
         if "qat_scheme" in kwargs:
             _pop_gpu_loader_kwargs({"qat_scheme": kwargs["qat_scheme"]})
         if getattr(model, "_unsloth_full_finetuning", False):
-            # As on GPU: a notebook's LoRA cell after a full_finetuning = True load keeps every weight training.
             _print("Full finetuning is enabled, so get_peft_model has no effect.")
             return model
         lora_dtype = _cpu_lora_dtype(kwargs.pop("lora_dtype", None))
