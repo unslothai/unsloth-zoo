@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A tied embed_tokens / lm_head pair both in modules_to_save (or target_modules): PEFT copies each entry, so the two
-copies train apart. The GPU get_peft_model keeps only embed_tokens and lets PEFT rebuild the tied head
-(ensure_weight_tying); the CPU route used to pass both names through."""
-
 import inspect
 
 import pytest

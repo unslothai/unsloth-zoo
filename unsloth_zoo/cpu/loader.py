@@ -1909,8 +1909,7 @@ def _lora_targets(target_modules, name, exclude_modules = None):
 
 
 def _tie_saved_embeddings(model, modules_to_save, ensure_weight_tying):
-    """A tied embed_tokens / lm_head pair both in modules_to_save: PEFT would train two diverging copies. As on GPU,
-    keep only a bare embed_tokens and let PEFT rebuild the head from it (ensure_weight_tying = True)."""
+    """Keep a tied pair from training as two diverging copies: save only a bare embed_tokens and let PEFT re-tie lm_head."""
     if not isinstance(modules_to_save, (list, tuple)) or \
             not {"embed_tokens", "lm_head"} <= set(map(_embedding_leaf, modules_to_save)):
         return modules_to_save, ensure_weight_tying
