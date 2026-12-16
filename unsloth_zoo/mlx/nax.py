@@ -948,14 +948,12 @@ def _sorted_gather_kernel():
 
 
 def sorted_gather_qmm_supported(N, K, group_size, bits, mode):
-    # Upstream gather_qmm_rhs_nax (BK=64) overreads past K when K % 64 != 0, invalidating first-use verification.
+    # Upstream gather_qmm_rhs_nax (BK=64) overreads past K when K % 64 != 0.
     return (mode == "affine" and bits in _SORTED_GATHER_BITS and group_size in _SORTED_GATHER_GROUP_SIZES
             and N > 0 and K > 0 and K % max(64, group_size) == 0)
 
 
 def sorted_gather_qmm(x, w, scales, biases, indices, bits, token_rows = None, swiglu = False):
-    """Sorted transposed `gather_qmm` of 16-bit float x [T, K] by expert indices [T], bit for bit; returns [T, N]
-    (or [T, N // 2] with fused SwiGLU when `swiglu=True`); `token_rows` makes row i read `x[token_rows[i]]` in place."""
     K, groups = x.shape[-1], scales.shape[-1]
     group_size = K // groups if groups and K % groups == 0 else 0
     if not sorted_gather_qmm_supported(w.shape[1], K, group_size, bits, "affine") or (swiglu and w.shape[1] % 2):

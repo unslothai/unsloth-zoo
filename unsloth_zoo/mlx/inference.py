@@ -542,7 +542,6 @@ class _PackedMoEGateUp:
         return mx.split(result, 2, axis = -1)
 
     def project_activated(self, x, indices, sorted_indices, token_rows, activation):
-        """`activation(up, gate)` in one fused sorted gather when eligible, else `project` + `activation`."""
         if "bias" not in self.arrays and _is_plain_swiglu(activation):
             group_size, bits, mode = self.metadata
             call = (self.gate, x, self.arrays["weight"], self.arrays["scales"], self.arrays.get("biases"), indices,
@@ -2185,8 +2184,7 @@ inline T q4_add(T a, T b) { return a + b; }
 def _qwen4_hc_norm_inject_kernels():
     if not mx.metal.is_available():
         return None
-    # One 128-thread threadgroup per token row streams through HC streams in 4 KB TGEM `xs[G]`,
-    # matching `_qwen4_hc_norm` (chunked 128-element partial sums) and MLX `qmv_impl` bit-for-bit.
+    # Chunked 128-element partial sums match `_qwen4_hc_norm` and MLX `qmv_impl` bit for bit.
     base_src = """
     constexpr uint MLX_SG = (G <= 512u) ? 1u : ((G <= 1024u) ? 4u : ((G + 127u) / 128u));
     constexpr uint PASSES = (G + MLX_SG * 128u - 1u) / (MLX_SG * 128u);
@@ -2411,7 +2409,6 @@ def _qwen4_verified(key, fused, native, what):
 
 def _qwen4_hc_eligible(language, module):
     norm, group, streams = module.hc_norm, module.hidden_size, module.hc_count
-    # Kernels repeat MLX's row_reduce_simple (64 < group <= 4096, 8 KB TGEM xs[G]) and small col reduction (<= 8 streams).
     return (not module.training and type(norm).__call__ is language.Qwen4ExpRMSNorm.__call__ and 1 < streams <= 8
             and norm.group_size == group and 64 < group <= 4096 and not group % 4
             and norm.weight.shape == (group * streams,))
@@ -2904,8 +2901,7 @@ def _gdn_norm_prefill_class(base, spec_key = None):
 def fused_qwen4_prefill(model, *, _modules = None):
     """Run hyper-connection reads and GDN prework/gated norm prefill calls as fused kernels.
 
-    Calls of 32 or more token rows take kernels bit-identical to upstream, each layout and dtype compared on
-    its first use; decode, verify, training and any drifted body keep the native calls. Eligibility is
+    Eligibility is
     settled when the scope opens. `UNSLOTH_MLX_QWEN4_PREFILL=0` turns the route off.
     """
     changed = []
@@ -18705,8 +18701,7 @@ def _qsa_tree_meta(tree, past, rows, ratio):
 
 
 def _qsa_tree_attention(queries, keys, values, scale, selection):
-    """Each tree row's indexed QSA attention, as its path's chain row attends with the same picks: bit for bit on mlx-vlm's
-    kernel, or to rounding on the split kernel where admitted."""
+    """Tree rows match their path's chain row, bit-exact on mlx-vlm's kernel and to rounding on the split one."""
     kernels, ratio = _loaded_module(_QSA_KERNELS), selection.block_size
     batch, heads, rows, dim = queries.shape
     topk = selection.selected_blocks.shape[-1]
