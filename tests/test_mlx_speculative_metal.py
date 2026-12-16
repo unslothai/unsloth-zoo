@@ -3674,6 +3674,7 @@ def test_load_warms_a_qwen4_drafters_sized_tree_widths(qwen4, monkeypatch):
         S.warm_speculative_rounds(model)
         budget = drafter.tree_budget
         assert drafter.sized_trees and isinstance(budget, S.SizedTreeBudget) and list(budget.prior_work) == list(range(3, 9)), predrafts
+        assert (budget._tree_tokens is not None) == (inference._verify_nax_gpu() and drafter.fast_verify)
 
 
 @pytest.mark.parametrize("prompt", [58, 2040])

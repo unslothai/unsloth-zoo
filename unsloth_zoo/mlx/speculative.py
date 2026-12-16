@@ -1371,10 +1371,14 @@ class SizedTreeBudget:
     RECENT_ALPHA, YIELD_PROBES = 1 / 4, (3, 48)
     # A round costs about two plain steps.
     MIN_ROUND_TOKENS = 2.0
+    # On tensor units the smallest sized tree costs about 1.5 plain steps.
+    MIN_TREE_TOKENS = 1.5
     pinned = 0
 
-    def __init__(self, tree_work: dict[int, float], *, frontier: bool = False, settle_each_reply: bool = False):
+    def __init__(self, tree_work: dict[int, float], *, frontier: bool = False, settle_each_reply: bool = False,
+                 sample_trees_first: bool = False):
         self.prior_work = dict(tree_work)
+        self._tree_tokens = deque(maxlen = self.PRICE_SAMPLES) if sample_trees_first else None
         self._emitted, self._spent = _Ema(), _Ema()
         self._recent, self._yielded, self._probe_after = (_Ema(), _Ema()), 0, self.YIELD_PROBES[0]
         self.yields = 0
@@ -1399,6 +1403,11 @@ class SizedTreeBudget:
     def yields_to_controller(self, state: RowState, trained: int, plain_seconds: float | None = None) -> bool:
         if state.stats.expected(RowPlan("draft", trained)) >= self.MIN_ROUND_TOKENS:
             return False
+        # Until plain is priced, check the tree's own yield before falling back on a poor chain estimate.
+        if plain_seconds is None and self._tree_tokens is not None:
+            count = len(self._tree_tokens)
+            if count < self.RATE_ROUNDS or sum(self._tree_tokens) >= self.MIN_TREE_TOKENS * count:
+                return False
         rate, (emitted, spent) = self._rate(), self._recent
         if plain_seconds is not None and (rate is not None and rate * plain_seconds >= 1.0
                                           or emitted.count and emitted.value / spent.value * plain_seconds >= 1.0):
@@ -1508,6 +1517,8 @@ class SizedTreeBudget:
 
     def observe(self, rows: int, ranks: Sequence[int], seconds: float, first_use: bool = False) -> None:
         retesting, self._retesting = self._retesting, 0
+        if self._tree_tokens is not None:
+            self._tree_tokens.append(1 + len(ranks))
         if self._spent.count:
             self._recent[0].update(1 + len(ranks), self.RECENT_ALPHA)
             self._recent[1].update(self._cost(rows), self.RECENT_ALPHA)
@@ -4193,7 +4204,8 @@ def _warm_trees(engine: SpeculativeEngine, drafter: ContextDrafter, work: Callab
     trained, drafter.tree_calibration = drafter.trained_depth, TreeCalibration(depths)
     if drafter.sized_trees:
         # Without tensor units the exact widths can cost more than wider tiled verify.
-        drafter.tree_budget = SizedTreeBudget(prior_work, frontier = not tensor_units, settle_each_reply = not tensor_units)
+        drafter.tree_budget = SizedTreeBudget(prior_work, frontier = not tensor_units, settle_each_reply = not tensor_units,
+                                              sample_trees_first = tensor_units and drafter.fast_verify)
     else:
         chains = range(2, trained + 2) if engine._invariant else (trained + 1,)
         drafter.tree_budget = TreeBudget({n: work(n) for n in widths}, {n: work(n) for n in chains}, trained + 1)
