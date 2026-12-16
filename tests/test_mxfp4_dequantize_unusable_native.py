@@ -2,9 +2,6 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Pre-quantized MXFP4 loads dequantize below sm_80, where the native matmul_ogs kernels cannot compile, and for training
-without packed experts, where transformers' native experts have no backward; CPU only."""
-
 import types
 
 import pytest
@@ -34,14 +31,14 @@ def _quantizer(dequantize = False, pre_quantized = True):
 
 
 @pytest.mark.parametrize("capability, expected", [
-    ((7, 5), True),   # T4
-    ((7, 0), True),   # V100
-    ((8, 0), False),  # A100 runs the native kernels
-    ((8, 6), False),  # A10 / RTX 30xx
-    ((8, 9), False),  # L4 / RTX 40xx
-    ((9, 0), False),  # H100
-    ((10, 0), False), # B200
-    ((12, 0), False), # RTX 50xx
+    ((7, 5), True),
+    ((7, 0), True),
+    ((8, 0), False),
+    ((8, 6), False),
+    ((8, 9), False),
+    ((9, 0), False),
+    ((10, 0), False),
+    ((12, 0), False),
 ])
 def test_capability_boundary(monkeypatch, capability, expected):
     _gpu(monkeypatch, capability)
@@ -51,8 +48,8 @@ def test_capability_boundary(monkeypatch, capability, expected):
 
 
 @pytest.mark.parametrize("kwargs", [
-    dict(capability = (7, 5), hip = "6.4"),            # ROCm reports its own arch numbers
-    dict(capability = (7, 5), available = False),      # CPU / XPU loads are transformers' call
+    dict(capability = (7, 5), hip = "6.4"),
+    dict(capability = (7, 5), available = False),
 ])
 def test_non_nvidia_untouched(monkeypatch, kwargs):
     _gpu(monkeypatch, **kwargs)
@@ -88,8 +85,8 @@ def test_validate_environment_dequantizes_on_t4(monkeypatch):
 @pytest.mark.parametrize("env, lacks_backward, expected", [
     ({"UNSLOTH_ENABLE_FULL_FINETUNING": "1"}, True, True),
     ({"UNSLOTH_MXFP4_KEEP_PACKED": "0"}, True, True),
-    ({"UNSLOTH_ENABLE_FULL_FINETUNING": "1"}, False, False),  # Unsloth's differentiable native experts
-    ({}, True, False),                                          # inference / packed LoRA keep native on sm_80+
+    ({"UNSLOTH_ENABLE_FULL_FINETUNING": "1"}, False, False),
+    ({}, True, False),
     ({"UNSLOTH_MXFP4_KEEP_PACKED": "1"}, True, False),
 ])
 def test_training_gate_sm80_plus(monkeypatch, env, lacks_backward, expected):
@@ -122,7 +119,6 @@ def test_lacks_backward_detects_transformers_class(monkeypatch):
 
 
 def test_inference_mxfp4_mlp_falls_back_to_module_forward():
-    # Newer transformers (5.22.2, 5.27.1) have no module level mlp_forward; the inference loop must call Mxfp4GptOssMLP itself.
     import inspect
     from unsloth_zoo.temporary_patches import gpt_oss
     source = inspect.getsource(gpt_oss)
