@@ -32,22 +32,17 @@ def patch_PixtralAttention():
     except Exception as e:
         return raise_error("PixtralAttention", e)
 
-    def __init__(self, config):
-        super(transformers.models.pixtral.modeling_pixtral.PixtralAttention, self).__init__()
-        self.config = config
-        self.embed_dim = config.hidden_size
-        self.num_heads = config.num_attention_heads
-        self.head_dim = self.embed_dim // self.num_heads
+    target_cls = transformers.models.pixtral.modeling_pixtral.PixtralAttention
+    _original_init = target_cls.__init__
 
+    def __init__(self, config):
+        # Run the stock (possibly kernels-decorated) __init__: transformers 5.27 always applies
+        # use_kernelized_func, whose forward reads the per-instance _kernel_funcs its __init__ sets.
+        _original_init(self, config)
+        self.config = config
         self.scale = self.head_dim**-0.5
         self.scaling = self.scale
         self.is_causal = False
-        self.dropout = config.attention_dropout
-
-        self.k_proj = nn.Linear(self.embed_dim, self.embed_dim, bias=False)
-        self.v_proj = nn.Linear(self.embed_dim, self.embed_dim, bias=False)
-        self.q_proj = nn.Linear(self.embed_dim, self.embed_dim, bias=False)
-        self.o_proj = nn.Linear(self.embed_dim, self.embed_dim, bias=False)
     pass
 
     def forward(
@@ -105,7 +100,6 @@ def patch_PixtralAttention():
     # Wrap so check_args_kwargs accepts removed params (e.g. output_attentions in
     # v5), but keep the original __signature__ so inspect.signature (used by
     # transformers._validate_model_kwargs) still sees the real named parameters.
-    target_cls = transformers.models.pixtral.modeling_pixtral.PixtralAttention
     _original_forward = target_cls.forward
     _original_forward_signature = inspect.signature(_original_forward)
     _full_forward = forward
