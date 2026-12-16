@@ -408,7 +408,6 @@ class DraftController:
         self.plain_margin = plain_margin
         self.optimism = optimism
         self.doubt_half_life = doubt_half_life
-        # Plain steps since the last non-probe round: the doubt plain owes fades with them.
         self._unspeculated = 0
         self.probe_margin = probe_margin
         self.probe_every = probe_every

@@ -1151,8 +1151,6 @@ def test_qsa_simd_prefill_covers_query_groups_up_to_16(change):
 
 @pytest.mark.parametrize("heads, dim, dtype", [(16, 256, mx.bfloat16), (4, 128, mx.float16)])
 def test_qsa_split_attention_matches_fp32_attention(heads, dim, dtype):
-    # Shuffled and -1 picks, partial tails, rows with no visible key; keys and queries off their buffers' alignment, values
-    # on an odd row stride or strided along their rows; flat and peaked scores.
     for q, k, v, picks, ends in _probe_cases():
         q, k, v = (x[:, :, :, :dim].astype(dtype) for x in (q[:, :heads], k, v))
         k = mx.pad(k, [(0, 0), (0, 0), (0, 3), (1, 31)])[:, :, : k.shape[2], 1 : dim + 1]
@@ -1165,7 +1163,6 @@ def test_qsa_split_attention_matches_fp32_attention(heads, dim, dtype):
 
 
 def test_qsa_split_attention_rows_read_their_paths_past_the_prefix():
-    # Rows 1-3 fork from row 0: 0 -> 1 -> 2 and 0 -> 3. Each row equals itself in its path laid out as a chain.
     past, paths, scale = 4097, [[0], [0, 1], [0, 1, 2], [0, 3]], 256 ** -0.5
     q = mx.random.normal((1, 16, 4, 256), key = mx.random.key(1)).astype(mx.bfloat16)
     k, v = (mx.random.normal((1, 2, past + 4, 256), key = mx.random.key(i)).astype(mx.bfloat16) for i in (2, 3))
