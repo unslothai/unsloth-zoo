@@ -598,6 +598,13 @@ def _unsloth_get_batch_samples(self, epoch_iterator, num_batches, device = None,
             break
     pass
 
+    # A custom Trainer loss normalizes the whole accumulation window itself. Classification
+    # labels are unshifted: let Trainer count them (including its distributed reduction).
+    if is_non_causal_head and getattr(self, "compute_loss_func", None) is not None:
+        counter = getattr(self, "_get_num_items_in_batch", None)
+        if callable(counter):
+            return batch_samples, counter(batch_samples, device)
+
     # Get num_items_in_batch. Two questions, as in stock transformers:
     #   has a consumer: `model_accepts_loss_kwargs or compute_loss_func is not None`,
     #     same on 4.57.6 and 5.17.0. has_kwargs is our first half, #1217 the second.

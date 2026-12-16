@@ -367,6 +367,87 @@ def test_classification_labels_are_never_run_through_the_causal_counter(
     )
 
 
+@pytest.mark.parametrize("accepts", [True, False])
+def test_custom_classifier_loss_gets_trainers_unshifted_count(accepts):
+    import torch
+    from transformers import Trainer
+
+    counter = getattr(Trainer, "_get_num_items_in_batch", None)
+    if counter is None:
+        pytest.skip("no _get_num_items_in_batch on this transformers")
+    trainer = _fake_trainer(_tiny_sequence_classifier(), accepts, lambda *a, **k: None, shifts = False)
+    trainer._get_num_items_in_batch = counter.__get__(trainer)
+    batches = [_classification_batch(3), _classification_batch(2)]
+    batches[0]["labels"][1] = -100
+    sampled, count = _loss_utils()._unsloth_get_batch_samples(
+        trainer, iter(batches), 2, torch.device("cpu"),
+    )
+    assert len(sampled) == 2
+    assert count is not None and int(count) == 4
+    trainer.compute_loss_func = None
+    assert _loss_utils()._unsloth_get_batch_samples(trainer, iter(batches), 2, torch.device("cpu"))[1] is None
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_custom_classifier_loss_gradient_matches_fp64_full_batch(tmp_path, strict):
+    """A real Trainer step (batch 2, GA 2) with the Unsloth counter and a sum / num_items_in_batch
+    classification loss must give the fp64 mean-over-the-window gradient: without the count the strict
+    loss raises and the numel fallback scales the gradient by GA."""
+    import types
+
+    import torch
+    from transformers import LlamaConfig, LlamaForSequenceClassification, Trainer, TrainingArguments
+
+    if getattr(Trainer, "_get_num_items_in_batch", None) is None:
+        pytest.skip("no _get_num_items_in_batch on this transformers")
+    mod = _loss_utils()
+    mod.ALLOWED_NUM_ITEMS_IN_BATCH.clear()
+    torch.manual_seed(0)
+    config = LlamaConfig(
+        vocab_size = 32, hidden_size = 16, intermediate_size = 32, num_hidden_layers = 1,
+        num_attention_heads = 2, num_key_value_heads = 1, num_labels = 3, pad_token_id = 0,
+    )
+    model = LlamaForSequenceClassification(config).float()
+    reference = LlamaForSequenceClassification(config).double()
+    reference.load_state_dict(model.state_dict())
+    g = torch.Generator().manual_seed(5)
+    ids = torch.randint(1, 32, (4, 6), generator = g)
+    labels = torch.tensor([0, 2, -100, 1])
+    rows = [{"input_ids": ids[i], "labels": labels[i]} for i in range(4)]
+
+    def criterion(outputs, labels, num_items_in_batch = None):
+        total = torch.nn.functional.cross_entropy(outputs.logits.float(), labels, reduction = "sum")
+        if num_items_in_batch is None and not strict:
+            num_items_in_batch = (labels != -100).sum()
+        return total / num_items_in_batch
+
+    grads = {}
+
+    class Grab(__import__("transformers").TrainerCallback):
+        def on_pre_optimizer_step(self, args, state, control, model = None, **kwargs):
+            grads["score"] = model.score.weight.grad.detach().double().clone()
+
+    args = TrainingArguments(
+        output_dir = str(tmp_path), per_device_train_batch_size = 2, gradient_accumulation_steps = 2,
+        max_steps = 1, learning_rate = 0.0, optim = "sgd", max_grad_norm = 0.0, use_cpu = True,
+        report_to = [], save_strategy = "no", logging_strategy = "no", dataloader_num_workers = 0,
+        remove_unused_columns = False,
+    )
+    trainer = Trainer(
+        model = model, args = args, train_dataset = rows, compute_loss_func = criterion,
+        callbacks = [Grab()],
+    )
+    trainer.get_batch_samples = types.MethodType(mod._unsloth_get_batch_samples, trainer)
+    trainer.train()
+
+    logits = reference(input_ids = ids).logits
+    oracle = torch.nn.functional.cross_entropy(logits, labels, reduction = "sum") / (labels != -100).sum()
+    oracle.backward()
+    error = (grads["score"] - reference.score.weight.grad).abs().max().item()
+    scale = reference.score.weight.grad.abs().max().item()
+    assert error <= 1e-5 * max(scale, 1.0), (error, scale)
+
+
 @pytest.mark.parametrize("batch_size", [1, 2, 4])
 def test_a_classifier_the_detector_never_matches_is_not_widened_into(batch_size):
     """An unpatched backbone matches nothing and has_kwargs stays False, so the widened gate (1217) must still not count it, unlike the fixture above."""
