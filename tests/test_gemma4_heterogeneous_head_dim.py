@@ -166,8 +166,6 @@ def test_widest_layer_includes_eager_attention_scores():
 
 
 def test_cpu_estimate_reads_gemma3n_per_layer_intermediate_sizes():
-    # Gemma-3n's intermediate_size is a per-layer list (the long-sequence CPU estimate raised int() on it) and AltUp
-    # carries altup_num_inputs hidden streams through each layer.
     transformers = pytest.importorskip("transformers")
     Gemma3nTextConfig = getattr(transformers, "Gemma3nTextConfig", None)
     if Gemma3nTextConfig is None:

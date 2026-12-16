@@ -668,8 +668,7 @@ def _install_compile_gate(trainer):
 
 def _layer_widths(text, hidden, heads, layers):
     """(kv width, MLP width) per decoder layer, as transformers builds them: per-layer configs (transformers >= 5.15
-    Gemma-4) or intermediate_size lists (Gemma-3n), else Gemma-4's global_head_dim / num_global_key_value_heads on
-    full-attention layers; Gemma-4 KV-shared layers with use_double_wide_mlp have a twice as wide MLP."""
+    Gemma-4) or intermediate_size lists (Gemma-3n); Gemma-4 KV-shared layers get a 2x MLP with use_double_wide_mlp."""
     intermediate = _config_get(text, "intermediate_size") or 4 * hidden
     per_layer_mlp = list(intermediate) if isinstance(intermediate, (list, tuple)) else None
     if per_layer_mlp is not None:
@@ -720,7 +719,6 @@ def _activation_bytes_without_checkpointing(model, batch, length, chunked = Fals
     if not hidden or not layers:
         return None
     heads = _config_get(text, "num_attention_heads") or 1
-    # Gemma-3n's AltUp carries altup_num_inputs hidden streams through every layer.
     try:
         streams = max(1, int(_config_get(text, "altup_num_inputs") or 1))
     except (TypeError, ValueError):
