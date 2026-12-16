@@ -1628,9 +1628,9 @@ class FastCPUModel:
                 _print(f"{model_name} has no tokenizer files, so the tokenizer is read from {kwargs['gguf_file']}.")
                 base_tokenizer_kwargs = dict(tokenizer_kwargs, gguf_file = kwargs["gguf_file"])
             tokenizer = AutoTokenizer.from_pretrained(model_name, **base_tokenizer_kwargs)
-        # pad == EOS masks real stop labels; reuse an existing row only (a quantized / packed base cannot resize).
-        from ..pad_token import fix_pad_token
-        fix_pad_token(tokenizer, model = model, allow_add = False)
+        # A saved pad past the base vocab gets its row from the resize below, so repair after it.
+        if adapter_name is None and resize_model_vocab is None:
+            _fix_cpu_pad_token(model, tokenizer)
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
         # for_inference / for_training flip its padding side, as the GPU path does.
@@ -1682,6 +1682,8 @@ class FastCPUModel:
         )
         if resize_model_vocab is not None:
             model.resize_token_embeddings(resize_model_vocab)
+            if adapter_name is None:
+                _fix_cpu_pad_token(model, tokenizer)
         FastCPUModel._attach(model)
         if adapter_name is not None:
             from peft import PeftModel
@@ -1706,6 +1708,7 @@ class FastCPUModel:
                     resize_model_vocab is None and _saved_trimmed_vocab(model, paths, saved, rows, len(tokenizer))
                 ):
                     model.resize_token_embeddings(rows)
+            _fix_cpu_pad_token(model, tokenizer)
             _install_wrapped_linear_lora(model)
             model = PeftModel.from_pretrained(
                 model, adapter_name, is_trainable = True, token = token, revision = adapter_revision, **adapter_kwargs,
@@ -2644,6 +2647,12 @@ _ADAPTER_VOCAB_SUFFIXES = (
     "embed_tokens.weight", "lm_head.weight", "wte.weight", "word_embeddings.weight", "embed_in.weight",
     "embed_out.weight",
 )
+
+
+def _fix_cpu_pad_token(model, tokenizer):
+    # pad == EOS masks real stop labels; reuse an existing row only (a quantized / packed base cannot resize).
+    from ..pad_token import fix_pad_token
+    fix_pad_token(tokenizer, model = model, allow_add = False)
 
 
 def _restore_gguf_added_rows(model, tokenizer, rows, saved):

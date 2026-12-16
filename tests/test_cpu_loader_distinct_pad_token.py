@@ -76,3 +76,39 @@ def test_no_spare_token_still_pads_with_eos(tmp_path):
     model, tokenizer = FastCPUModel.from_pretrained(str(tmp_path), load_in_4bit = False, dtype = torch.float32)
     assert tokenizer.pad_token == "</s>"
     assert model.get_input_embeddings().weight.shape[0] == len(vocab)
+
+
+def test_adapter_pad_past_the_base_vocab_survives_reopen(tmp_path):
+    pytest.importorskip("peft")
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import AutoTokenizer, LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    vocab = ["<unk>", "<s>", "</s>"] + [f"w{i}" for i in range(29)]
+    backend = Tokenizer(models.WordLevel({t: i for i, t in enumerate(vocab)}, unk_token = "<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object = backend, bos_token = "<s>", eos_token = "</s>",
+                                        unk_token = "<unk>")
+    config = LlamaConfig(vocab_size = len(vocab), hidden_size = 32, intermediate_size = 64, num_attention_heads = 4,
+                         num_key_value_heads = 2, num_hidden_layers = 1, max_position_embeddings = 64,
+                         bos_token_id = 1, eos_token_id = 2, pad_token_id = None)
+    torch.manual_seed(0)
+    base = tmp_path / "base"
+    LlamaForCausalLM(config).save_pretrained(base)
+    tokenizer.save_pretrained(base)
+    # An adapter trained elsewhere with its own new pad row past the base vocabulary.
+    model, tokenizer = FastCPUModel.from_pretrained(str(base), load_in_4bit = False, dtype = torch.float32,
+                                                    use_gradient_checkpointing = False)
+    tokenizer.add_special_tokens({"pad_token": "<|PAD_TOKEN|>"})
+    model.resize_token_embeddings(len(tokenizer))
+    model = FastCPUModel.get_peft_model(model, r = 4, target_modules = ["q_proj"],
+                                        modules_to_save = ["embed_tokens", "lm_head"])
+    adapter = tmp_path / "adapter"
+    model.save_pretrained(adapter)
+    tokenizer.save_pretrained(adapter)
+    saved_pad = AutoTokenizer.from_pretrained(adapter).pad_token_id
+    assert saved_pad == len(vocab)
+
+    model, tokenizer = FastCPUModel.from_pretrained(str(adapter), load_in_4bit = False, dtype = torch.float32,
+                                                    use_gradient_checkpointing = False)
+    assert tokenizer.pad_token == "<|PAD_TOKEN|>" and tokenizer.pad_token_id == saved_pad
+    assert model.get_input_embeddings().weight.shape[0] == len(vocab) + 1
