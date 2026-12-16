@@ -721,7 +721,12 @@ def _activation_bytes_without_checkpointing(model, batch, length, chunked = Fals
     if not hidden or not layers:
         return None
     heads = _config_get(text, "num_attention_heads") or 1
-    widths = [9 * hidden + 3 * kv + 4 * mlp for kv, mlp in _layer_widths(text, hidden, heads, layers)]
+    # Gemma-3n's AltUp carries altup_num_inputs hidden streams through every layer.
+    try:
+        streams = max(1, int(_config_get(text, "altup_num_inputs") or 1))
+    except (TypeError, ValueError):
+        streams = 1
+    widths = [9 * hidden * streams + 3 * kv + 4 * mlp for kv, mlp in _layer_widths(text, hidden, heads, layers)]
     from .loader import _model_dtype
     dtype = _model_dtype(model)
     element = dtype.itemsize if isinstance(dtype, torch.dtype) and dtype.is_floating_point else 4
@@ -751,7 +756,7 @@ def _activation_bytes_without_checkpointing(model, batch, length, chunked = Fals
         widest += scores
     if parts:
         # (total, loss part, layers, bytes a checkpointed layer still keeps: its input hidden state, widest layer)
-        return needed, loss, layers, hidden * element * batch * length, widest
+        return needed, loss, layers, hidden * streams * element * batch * length, widest
     return needed
 
 

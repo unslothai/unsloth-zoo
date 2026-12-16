@@ -166,19 +166,21 @@ def test_widest_layer_includes_eager_attention_scores():
 
 
 def test_cpu_estimate_reads_gemma3n_per_layer_intermediate_sizes():
-    # Gemma-3n's intermediate_size is a per-layer list; the long-sequence CPU estimate raised int() on it.
+    # Gemma-3n's intermediate_size is a per-layer list (the long-sequence CPU estimate raised int() on it) and AltUp
+    # carries altup_num_inputs hidden streams through each layer.
     transformers = pytest.importorskip("transformers")
     Gemma3nTextConfig = getattr(transformers, "Gemma3nTextConfig", None)
     if Gemma3nTextConfig is None:
-        pytest.skip("transformers without Gemma-3n")
+        pytest.skip(reason = "Gemma3nTextConfig needs transformers >= 4.53")
     config = Gemma3nTextConfig(hidden_size = 64, num_hidden_layers = 4, intermediate_size = [128, 256, 128, 256],
                                num_attention_heads = 4, num_key_value_heads = 2, head_dim = 16, vocab_size = 32,
-                               num_kv_shared_layers = 0)
+                               num_kv_shared_layers = 0, altup_num_inputs = 4)
     assert list(config.intermediate_size) == [128, 256, 128, 256]
     model = torch.nn.Linear(2, 2)
     model.config = config
     needed, loss, layers, kept, widest = cpu_trainer._activation_bytes_without_checkpointing(model, 1, 8, parts = True)
-    per_layer = [9 * 64 + 3 * 2 * 16 + 4 * mlp for mlp in (128, 256, 128, 256)]
+    per_layer = [9 * 64 * 4 + 3 * 2 * 16 + 4 * mlp for mlp in (128, 256, 128, 256)]
     assert layers == 4
     assert needed - loss == 2 * sum(per_layer) * 4 * 8
     assert widest == 2 * max(per_layer) * 4 * 8
+    assert kept == 64 * 4 * 4 * 8
