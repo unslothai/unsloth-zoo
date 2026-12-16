@@ -329,6 +329,13 @@ def patch_qwen3_moe():
 
             hidden_states = hidden_states.view(-1, hidden_dim)
             router_scores, selected_experts, router_logits = router_forward(self, hidden_states)
+            # The replay's compiled router can round a top-k tie the other way: take the first pass's experts.
+            try:
+                from unsloth_zoo.gradient_checkpointing import moe_checkpoint_routing
+            except ImportError:
+                moe_checkpoint_routing = None
+            if moe_checkpoint_routing is not None:
+                selected_experts, router_scores = moe_checkpoint_routing(self, selected_experts, router_scores)
             final_hidden_states = torch.zeros(
                 (batch_size * sequence_length, hidden_dim), dtype=torch.float32, device=hidden_states.device
             )
