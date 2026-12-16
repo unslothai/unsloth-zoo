@@ -1240,6 +1240,20 @@ def _cast_lora_adapters(model, dtype):
     return count
 
 
+def _apply_cpu_lora_dtype(peft_model, lora_dtype):
+    """Use the same precision policy for fresh adapters and adapters PEFT upcast on load."""
+    if lora_dtype is None:
+        return
+    model_dtype = _model_dtype(peft_model.get_base_model())
+    if model_dtype != lora_dtype:
+        _print(f"lora_dtype = {lora_dtype} needs a model loaded in that dtype (it is "
+               f"{model_dtype}), keeping float32 adapters.")
+        return
+    _cast_lora_adapters(peft_model, lora_dtype)
+    # The trainer upcasts them again if its optimizer cannot round stochastically.
+    peft_model._unsloth_cpu_lora_dtype = lora_dtype
+
+
 class FastCPUModel:
     """FastLanguageModel for hosts with no accelerator: stock transformers + PEFT on CPU."""
 
@@ -1703,6 +1717,7 @@ class FastCPUModel:
                 layers_to_transform = list(range(total_layers - n, total_layers))
         if isinstance(model, PeftModel):
             # Reloaded LoRA checkpoint: a second get_peft_model would reset the saved adapter weights.
+            _apply_cpu_lora_dtype(model, lora_dtype)
             _print("this model already has LoRA adapters, keeping them.")
             return model
         # The caller's projection names, before any remap: they decide whether stacked experts are trained too.
@@ -1870,15 +1885,7 @@ class FastCPUModel:
         if mlp:
             _warn_frozen_expert_stacks(peft_model, requested_targets)
         _frozen_bf16_for(peft_model, training = True)  # after PEFT froze the base weights
-        if lora_dtype is not None:
-            model_dtype = _model_dtype(model)
-            if model_dtype != lora_dtype:
-                _print(f"lora_dtype = {lora_dtype} needs a model loaded in that dtype (it is "
-                       f"{model_dtype}), keeping float32 adapters.")
-            else:
-                _cast_lora_adapters(peft_model, lora_dtype)
-                # The trainer upcasts them again if its optimizer cannot round stochastically.
-                peft_model._unsloth_cpu_lora_dtype = lora_dtype
+        _apply_cpu_lora_dtype(peft_model, lora_dtype)
         if max_seq_length is not None:
             peft_model.max_seq_length = max_seq_length
         FastCPUModel._attach(peft_model)
