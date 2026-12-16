@@ -248,7 +248,6 @@ def test_reloaded_trainable_token_deltas_keep_the_added_rows(monkeypatch, tmp_pa
 
 
 def _tiny_aya_vision(path, layout, tied):
-    """A tiny Aya Vision (Llava-style) checkpoint, saved in the legacy or the transformers 5 key layout."""
     from safetensors.torch import load_file, save_file
     from transformers import AyaVisionConfig, AyaVisionForConditionalGeneration
     text = dict(model_type = "cohere2", vocab_size = 128, hidden_size = 64, intermediate_size = 128,
@@ -261,7 +260,7 @@ def _tiny_aya_vision(path, layout, tied):
                                                                tie_word_embeddings = tied))
     with torch.no_grad():
         for p in model.parameters():
-            p.normal_(0, 0.2)  # norms too, so a weight left at its init value shows
+            p.normal_(0, 0.2)
     assert (model.get_output_embeddings().weight is model.get_input_embeddings().weight) == tied
     model.save_pretrained(path)
     state = load_file(path / "model.safetensors")
@@ -269,7 +268,7 @@ def _tiny_aya_vision(path, layout, tied):
               "vision_tower.": "vision_tower.", "multi_modal_projector.": "multi_modal_projector."}
     renamed = {}
     for key, value in state.items():
-        key = key.removeprefix("model.")  # whichever layout this transformers saves, canonicalise to the legacy one
+        key = key.removeprefix("model.")
         if key.startswith(("lm_head.", "language_model.lm_head.")):
             key = "language_model.lm_head." + key.split("lm_head.", 1)[1]
         elif key.startswith("language_model.") and not key.startswith("language_model.model."):
@@ -287,7 +286,6 @@ def _tiny_aya_vision(path, layout, tied):
 @pytest.mark.parametrize("tied", [True, False], ids = ["tied", "untied"])
 @pytest.mark.parametrize("layout", ["legacy", "v5"])
 def test_llava_style_checkpoint_loads_its_text_weights(monkeypatch, tmp_path, layout, tied):
-    """Aya Vision has no causal LM class; its text weights sit under language_model and must not load random."""
     import transformers
     from unsloth_zoo.cpu.loader import FastCPUModel
     pytest.importorskip("transformers.models.aya_vision")
@@ -308,7 +306,6 @@ def test_llava_style_checkpoint_loads_its_text_weights(monkeypatch, tmp_path, la
         ours = model(input_ids = ids).logits
         reference = full.eval()(input_ids = ids).logits
     torch.testing.assert_close(ours, reference, rtol = 0, atol = 1e-4, msg = lambda m: f"text logits: {m}")
-    # The text-only save keeps the text class's own names, so it reloads without the mapping.
     model.save_pretrained(tmp_path / "text")
     reloaded = transformers.AutoModelForCausalLM.from_pretrained(tmp_path / "text", dtype = torch.float32)
     for name, value in reloaded.state_dict().items():
