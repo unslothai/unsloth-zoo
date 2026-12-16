@@ -270,7 +270,7 @@ def _tiny_llama_config():
 
 
 def _has_interface_call(forward):
-    """Whether `forward` references ALL_ATTENTION_FUNCTIONS, the check vLLM >= 0.35's fuser makes (fusers/attention.py `interface_call`)."""
+    """Whether `forward` names ALL_ATTENTION_FUNCTIONS, the marker vLLM >= 0.35's fuser checks (fusers/attention.py)."""
     import ast, inspect, textwrap
     tree = ast.parse(textwrap.dedent(inspect.getsource(inspect.unwrap(forward))))
     return "ALL_ATTENTION_FUNCTIONS" in {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}

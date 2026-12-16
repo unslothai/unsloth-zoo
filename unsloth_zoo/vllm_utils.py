@@ -1708,7 +1708,7 @@ _PRISTINE_HF_MODELING_MODULES = {}
 
 
 def _pristine_hf_modeling_module(module):
-    """Unpatched transformers modeling module, executed from its own file and not registered in sys.modules."""
+    """Re-executed unpatched copy of a transformers module, deliberately kept out of sys.modules."""
     name = module.__name__
     pristine = _PRISTINE_HF_MODELING_MODULES.get(name)
     if pristine is None:
@@ -1724,7 +1724,7 @@ pass
 
 @contextlib.contextmanager
 def _vllm_stock_hf_model_class(config):
-    """Point AutoModel at unpatched HF classes only while vLLM builds its model: Unsloth's fast forwards make vLLM refuse it."""
+    """Unpatched HF classes only while vLLM builds: Unsloth's fast forwards make vLLM refuse them."""
     registered = None
     try:
         from transformers import AutoModel
