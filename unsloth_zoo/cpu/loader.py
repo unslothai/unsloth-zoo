@@ -2365,7 +2365,7 @@ def _apply_rope_overrides(resolver, model_name, max_seq_length, kwargs, token, r
         from transformers import AutoModelForCausalLM
         reuse_gguf = (bool(gguf) and kwargs.get("config") is None
                       and type(config) in AutoModelForCausalLM._model_mapping)
-    # VLM RoPE lives on the text config (the GPU route scales it too), so resolve against that.
+    # VLM RoPE lives on the text config (the GPU route scales it too).
     # Composites get no max_seq_length auto-scaling: the GPU vision route applies only the caller's rope_scaling.
     text = config.get_text_config() if hasattr(config, "get_text_config") else config
     composite = text is not config
