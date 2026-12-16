@@ -99,6 +99,9 @@ class _Holder(nn.Module):
         self.experts = _MoELinear(3, 8, 8).to(torch.bfloat16)
         self.proj = FP8Linear(8, 8, block_size = (4, 4))
         self.norm = nn.LayerNorm(8)
+        # transformers 5.26+ reads model.config when updating the weight conversions.
+        from transformers import PretrainedConfig
+        self.config = PretrainedConfig()
 
 
 def test_uncontained_target_is_dequantized_into_its_dtype():
@@ -228,7 +231,10 @@ def test_weight_without_scale_on_a_plain_module_is_untouched():
     op = _make_op(Fp8Dequantize)(_quantizer())
     w = torch.randn(8, dtype = torch.bfloat16)
     out = op.convert({"weight$": [w]}, full_layer_name = "norm.weight", model = model)
-    assert list(out) == ["norm.weight"] and out["norm.weight"] is w
+    assert list(out) == ["norm.weight"]
+    # transformers 5.27 casts a scale-less weight to its parameter's dtype; earlier releases return it as is.
+    got = out["norm.weight"]
+    assert got is w or (got.dtype == model.norm.weight.dtype and torch.equal(got, w.to(got.dtype)))
 
 
 def test_target_owns_scale_predicate():
