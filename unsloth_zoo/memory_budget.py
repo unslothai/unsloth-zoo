@@ -97,8 +97,9 @@ def cuda_usable_bytes(index = None):
 pass
 
 def cuda_reusable_bytes(index = None):
-    """(usable, total) on a CUDA / HIP device: free plus cached-but-unused bytes, held to
-    `set_per_process_memory_fraction`'s `fraction * total - allocated`."""
+    """(usable, total) bytes on a CUDA / HIP device (None = current): the card's free bytes plus blocks the caching
+    allocator holds but has not handed out, held to `set_per_process_memory_fraction`'s `fraction * total - allocated`
+    (Studio caps each training process). Without a fraction below 1 this is exactly free + cached."""
     free, total = torch.cuda.mem_get_info(index)
     allocated = int(torch.cuda.memory_allocated(index))
     usable = int(free) + max(int(torch.cuda.memory_reserved(index)) - allocated, 0)
