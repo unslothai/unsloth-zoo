@@ -320,16 +320,20 @@ class _DriverModel(torch.nn.Module):
 
 
 def _drive(monkeypatch, correction, training = True, should_evaluate = False, loss_type = "dapo", is_mode = None, args_mode = None, use_vllm = True,
-           ratio = None, sampling_shift = 0.1, state = None):
+           ratio = None, sampling_shift = 0.1, state = None, metrics_env = "1", advantages = None, ids = None, mask = None):
     import collections
     import types
 
-    mask = _DRIVER_MASK
+    ids = _DRIVER_IDS if ids is None else ids
+    mask = _DRIVER_MASK if mask is None else mask
 
     monkeypatch.setenv("UNSLOTH_GRPO_SEQ_PACKING", "0")
     monkeypatch.setenv("UNSLOTH_GRPO_PREFIX_GROUPER", "0")
     monkeypatch.setenv("UNSLOTH_RETURN_HIDDEN_STATES", "0")
-    monkeypatch.setenv("UNSLOTH_GRPO_ROLLOUT_METRICS", "1")
+    if metrics_env is None:
+        monkeypatch.delenv("UNSLOTH_GRPO_ROLLOUT_METRICS", raising = False)
+    else:
+        monkeypatch.setenv("UNSLOTH_GRPO_ROLLOUT_METRICS", metrics_env)
     if is_mode is not None:
         monkeypatch.setenv("UNSLOTH_GRPO_VLLM_IS_MODE", is_mode)
 
@@ -337,8 +341,8 @@ def _drive(monkeypatch, correction, training = True, should_evaluate = False, lo
         @staticmethod
         def apply(*args):
             zero = torch.zeros(())
-            # What the real forward returns: empty when the IS correction is off, else ratio * mask.
-            out = (mask.double() if ratio is None else ratio) if correction else torch.tensor([])
+            # What the real forward returns: empty when the IS correction is off, else ratio * mask (of the rows it ran).
+            out = (args[6].double() if ratio is None else ratio) if correction else torch.tensor([])
             return zero, zero, zero, zero, out, zero
 
     monkeypatch.setattr(rr, "UnslothEfficientGRPO", _Loss)
@@ -372,8 +376,8 @@ def _drive(monkeypatch, correction, training = True, should_evaluate = False, lo
         state["trainer"] = trainer
     logps = torch.zeros(mask.shape, dtype = torch.float64)
     rr.grpo_accumulated_loss(
-        trainer, _DRIVER_IDS, (_DRIVER_IDS != 0).long(), 3, mask,
-        torch.zeros(_DRIVER_IDS.shape[0]), logps, None,
+        trainer, ids, (ids != 0).long(), 3, mask,
+        torch.zeros(ids.shape[0]) if advantages is None else advantages, logps, None,
         loss_type = loss_type, sampling_per_token_logps = logps - sampling_shift,
     )
     return metrics
@@ -383,6 +387,39 @@ def test_rollout_metrics_skip_when_is_correction_is_off(monkeypatch):
     metrics = _drive(monkeypatch, correction = False)
     assert not metrics["train"] and not metrics["eval"]
     metrics = _drive(monkeypatch, correction = True)
+    assert "sampling/rollout_kl_k1/mean" in metrics["train"]
+
+
+def test_rollout_metrics_default_on_with_is_correction(monkeypatch):
+    # Unset: the mismatch metrics are logged whenever the vLLM IS correction runs; =0 turns them off.
+    metrics = _drive(monkeypatch, correction = True, metrics_env = None)
+    assert "sampling/rollout_kl_k1/mean" in metrics["train"]
+    assert "sampling/rollout_kl_k3/mean" in metrics["train"]
+    assert "sampling/importance_sampling_ess" in metrics["train"]
+    metrics = _drive(monkeypatch, correction = True, metrics_env = "0")
+    assert not any(k.startswith("sampling/rollout_") for k in metrics["train"])
+    metrics = _drive(monkeypatch, correction = False, metrics_env = None)
+    assert not any(k.startswith("sampling/") for k in list(metrics["train"]) + list(metrics["eval"]))
+
+
+def test_rollout_metrics_default_keeps_zero_advantage_skip(monkeypatch):
+    # The default metrics must not turn off the zero-advantage row skip (a speed path); =1 still forwards every row.
+    # Another module sets UNSLOTH_GRPO_SKIP_ZERO_ADVANTAGE=0 at import: this test needs the default.
+    monkeypatch.delenv("UNSLOTH_GRPO_SKIP_ZERO_ADVANTAGE", raising = False)
+    ids = _DRIVER_IDS.repeat(3, 1)
+    mask = _DRIVER_MASK.repeat(3, 1)
+    rows = ids.shape[0]
+    advantages = torch.zeros(rows)
+    advantages[0] = 1.0
+    advantages[1] = -1.0
+    state = {}
+    metrics = _drive(monkeypatch, correction = True, metrics_env = None, advantages = advantages, state = state, ids = ids, mask = mask)
+    skipped = getattr(state["trainer"], "_unsloth_zero_advantage_rows_skipped", 0)
+    assert skipped == rows - 2, skipped
+    assert "sampling/rollout_kl_k1/mean" in metrics["train"]
+    state = {}
+    metrics = _drive(monkeypatch, correction = True, metrics_env = "1", advantages = advantages, state = state, ids = ids, mask = mask)
+    assert getattr(state["trainer"], "_unsloth_zero_advantage_rows_skipped", 0) == 0
     assert "sampling/rollout_kl_k1/mean" in metrics["train"]
 
 

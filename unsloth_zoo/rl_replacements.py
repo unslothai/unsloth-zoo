@@ -5071,7 +5071,15 @@ def grpo_accumulated_loss(
             _rs_fixed_keep = getattr(old_logps, "_unsloth_rollout_rs_keep", None)
             if _rs_fixed_keep is None:
                 raise ValueError("Unsloth: UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE=retained cannot find this micro-batch among the buffered generation batch.")
-    _rollout_metrics_on = os.environ.get("UNSLOTH_GRPO_ROLLOUT_METRICS", "0") == "1"
+    # Train / rollout mismatch metrics (k1, k3, chi2, ESS, ppl, bitwise-differ count): unset logs them whenever the
+    # vLLM IS correction (or rollout logprobs as pi_old) runs, over the rows the loss forwards. =1 also forwards
+    # zero-advantage rows so every rollout row is measured; =0 logs none.
+    _rollout_metrics_env = os.environ.get("UNSLOTH_GRPO_ROLLOUT_METRICS", "").strip().lower()
+    _rollout_metrics_all_rows = _rollout_metrics_env in ("1", "true", "yes", "on")
+    # The default only logs into a trainer that keeps a metrics dict (every GRPOTrainer does).
+    _rollout_metrics_on = _rollout_metrics_all_rows or (
+        _rollout_metrics_env == "" and isinstance(getattr(trainer, "_metrics", None), dict)
+    )
 
     if not hasattr(trainer, '_autocast_dtype'):
         # "no" is float32 training (a T4 / V100 without bfloat16): autocasting it to bfloat16 raises there.
@@ -5411,7 +5419,7 @@ def grpo_accumulated_loss(
             and kwargs.get("loss_type", "grpo") in ("grpo", "bnpo", "dr_grpo", "dapo", "cispo", "sapo", "vespo")
             and not _need_entropy
             and not _rollout_logps_as_old
-            and not _rollout_metrics_on
+            and not _rollout_metrics_all_rows
             # Retained bnpo counts the skipped rows' kept tokens, which needs their forward.
             and not (_rs_retained and kwargs.get("loss_type", "grpo") == "bnpo")
             and not _collective_forwards
@@ -6780,7 +6788,12 @@ def grpo_accumulated_loss(
             else:
                 _bucket_stats = torch.zeros(10, dtype = torch.float64)
             _rollout_stats = torch.cat([_rollout_stats, _bucket_stats.to(_rollout_stats.device)])
-            _rollout_stats = trainer.accelerator.gather(_rollout_stats.reshape(1, -1)).reshape(-1, _rollout_stats.numel())
+            # Pool over processes; an accelerator without gather is a single process.
+            _rollout_gather = getattr(getattr(trainer, "accelerator", None), "gather", None)
+            if _rollout_gather is not None:
+                _rollout_stats = _rollout_gather(_rollout_stats.reshape(1, -1)).reshape(-1, _rollout_stats.numel())
+            else:
+                _rollout_stats = _rollout_stats.reshape(1, -1)
             _rollout_stats = _grpo_rollout_stats_reduce(_rollout_stats)
             _metrics = trainer._metrics
             _bucket = "train" if _training else "eval"
