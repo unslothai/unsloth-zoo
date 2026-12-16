@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""FastModel.get_peft_model(task_type = ...) on CPU: the GPU route passes the caller's PEFT task to LoraConfig. The CPU
-route also passed its own inferred task_type, so any explicit task raised TypeError (multiple values for task_type)."""
+"""CPU get_peft_model(task_type = ...) used to raise TypeError (task_type passed twice to LoraConfig)."""
 
 import os
 import sys
