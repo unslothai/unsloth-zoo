@@ -3407,7 +3407,8 @@ _LORA_ADAPTER_FILES = ("adapter_config.json", "adapter_model.safetensors", "adap
 
 
 def _move_aside_lora_adapter(save_directory):
-    """Move an earlier LoRA adapter aside, never delete it (may be the only copy): a reload would apply it again."""
+    """Move an earlier LoRA adapter aside, never delete it (may be the only copy): with adapter_config.json present,
+    transformers reloads the folder as base model + adapter and ignores the merged weights."""
     if os.environ.get("RANK", "0").strip() not in ("", "0"):
         return None
     directory = os.fspath(save_directory)
@@ -3424,8 +3425,8 @@ def _move_aside_lora_adapter(save_directory):
         if os.path.isfile(source):
             os.replace(source, os.path.join(target, name))
             moved.append(name)
-    _print(f"{directory} held a LoRA adapter ({', '.join(moved)}), which a reload would apply on top of the merged "
-           f"weights. Moved it to {target}.")
+    _print(f"{directory} held a LoRA adapter ({', '.join(moved)}), so a reload would load the base model plus that "
+           f"adapter instead of the merged weights. Moved it to {target}.")
     return target
 
 

@@ -39,6 +39,7 @@ def test_merged_save_moves_an_earlier_adapter_aside(tmp_path, monkeypatch, strea
     loader.save_pretrained_merged(model, str(reused), save_method = "merged_16bit", dtype = torch.float32)
     merged = AutoModelForCausalLM.from_pretrained(reused, dtype = torch.float32, local_files_only = True)
     assert not getattr(merged, "_hf_peft_config_loaded", False)
+    assert merged.config._name_or_path == str(reused)
     with torch.no_grad():
         torch.testing.assert_close(merged(input_ids = ids).logits, live, rtol = 1e-4, atol = 1e-4)
     assert not (reused / "adapter_config.json").exists()
