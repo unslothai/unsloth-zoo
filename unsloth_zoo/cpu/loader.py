@@ -2172,14 +2172,43 @@ _PARAM_WRAPPER_BLOCKERS = ("use_dora", "lora_bias", "fan_in_fan_out", "velora_co
                            "alora_invocation_tokens", "arrow_config", "monteclora_config", "use_bdlora")
 
 
-def _peft_maps_expert_targets(model):
+def _peft_expert_target_mapping(model):
     try:
         from peft.utils import transformers_weight_conversion as conversion
     except ImportError:
-        return False
+        return {}
     kind = getattr(getattr(model, "config", None), "model_type", None)
     family = getattr(conversion, "_MODEL_TO_CONVERSION_PATTERN", {}).get(kind)
-    return family in getattr(conversion, "_MOE_TARGET_MODULE_MAPPING", {})
+    return getattr(conversion, "_MOE_TARGET_MODULE_MAPPING", {}).get(family, {})
+
+
+def _peft_maps_expert_targets(model):
+    return bool(_peft_expert_target_mapping(model))
+
+
+def _needs_native_expert_regex(model, regex, stacked):
+    # Keep ordinary projection regexes and all-linear on their existing paths.
+    if not stacked or not re.search(r"(?<!\w)experts(?!\w)", regex):
+        return False
+    mapping = _peft_expert_target_mapping(model)
+    if not mapping:
+        return True
+    matches = re.compile(regex).fullmatch
+    # Explicit target_parameters disable PEFT conversion for the whole request.
+    # Keep PEFT's router and pre-fusion remaps (including fused rank and alpha).
+    for old, new in mapping.items():
+        if old == new:
+            continue
+        if any(matches(f"{path}.{old}") for path, _ in stacked.get(new, ())):
+            return False
+        if new.endswith(".weight") and any(
+            path.rsplit(".", 1)[-1] == old and matches(path) for path, _ in model.named_modules()
+        ):
+            return False
+    # Resolve all requested native stacks together. PEFT's string resolution only knows module leaves, so a
+    # stack whose name it keeps (Qwen3-MoE down_proj) or never maps (fused gate_up_proj) is resolved here.
+    return any(mapping.get(leaf, leaf) == leaf and matches(f"{path}.{leaf}")
+               for leaf, entries in stacked.items() for path, _ in entries)
 
 
 def _all_linear_suffixes(model):
@@ -2222,9 +2251,8 @@ def _moe_expert_target_parameters(model, requested, layers = None, pattern = Non
             ):
                 stacked.setdefault(param_name, []).append((module_name, param_name))
     if regex:
-        if layers is None:
+        if layers is None and not _needs_native_expert_regex(model, regex, stacked):
             return None
-        # A layer filter hides the string from PEFT's MoE conversion, so resolve its stacks here, as FastModel does.
         leaves = sorted(_MOE_MLP_LEAVES.intersection(stacked))
     if "gate_up_proj" in leaves and "gate_up_proj" not in stacked:
         leaves.remove("gate_up_proj")
