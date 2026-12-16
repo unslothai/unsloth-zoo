@@ -2012,6 +2012,17 @@ class _ImageSide:
 pass
 
 
+def _array_to_pil(image):
+    """NumPy / torch image (HWC or CHW, uint8 or [0, 1] float) as PIL, via transformers' converter."""
+    from transformers.image_transforms import to_pil_image
+    if torch.is_tensor(image):
+        image = image.detach().cpu()
+    if image.ndim == 2:  # grayscale: give it a channel axis to infer
+        image = image[..., None]
+    return to_pil_image(image)
+pass
+
+
 def _renders_segment_ids(processor):
     """Qwen4VLProcessor: only its tokenize = True ids keep special-token strings in content as plain bytes."""
     import inspect
@@ -2641,8 +2652,10 @@ class UnslothVisionDataCollator:
         vids_kwarg = None
         try:
             msg_list = (p_msgs or []) + (c_msgs or [])
-            if example.get("images"):
-                imgs = self._load_column_images(example["images"])
+            column = example.get("images")
+            # len(), not truthiness: with_format("torch") stacks the column into one (N, C, H, W) tensor.
+            if column is not None and len(column) > 0:
+                imgs = self._load_column_images(column)
                 vids = []
             elif msg_list:
                 imgs, vids, vids_kwarg = process_vision_info(
@@ -2675,6 +2688,9 @@ class UnslothVisionDataCollator:
             factor = self.patch_size * 2
 
         for i, img in enumerate(image):
+            # Arrays and tensors (datasets.with_format("torch"), cv2 frames) have no PIL .size / .resize.
+            if isinstance(img, (np.ndarray, torch.Tensor)):
+                img = image[i] = _array_to_pil(img)
             if is_tuple:
                 image[i] = img.resize(image_size, LANCZOS)
                 continue
