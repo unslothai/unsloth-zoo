@@ -671,7 +671,6 @@ def _layer_widths(text, hidden, heads, layers):
     Gemma-4) or intermediate_size lists (Gemma-3n), else Gemma-4's global_head_dim / num_global_key_value_heads on
     full-attention layers; Gemma-4 KV-shared layers with use_double_wide_mlp have a twice as wide MLP."""
     intermediate = _config_get(text, "intermediate_size") or 4 * hidden
-    # Gemma-3n stores one intermediate_size per layer as a list.
     per_layer_mlp = list(intermediate) if isinstance(intermediate, (list, tuple)) else None
     if per_layer_mlp is not None:
         intermediate = max((int(x) for x in per_layer_mlp if x), default = 4 * hidden)
