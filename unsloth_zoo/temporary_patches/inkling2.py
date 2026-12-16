@@ -224,8 +224,8 @@ def _has_hooks(module):
 
 def _norm_eps(norm):
     # transformers 5.24 stores `eps`; 5.25+ renamed it to `variance_epsilon`.
-    eps = getattr(norm, "eps", None)
-    return getattr(norm, "variance_epsilon", None) if eps is None else eps
+    eps = getattr(norm, "variance_epsilon", None)
+    return getattr(norm, "eps", None) if eps is None else eps
 
 
 def _residual_op_eps(module, args):
