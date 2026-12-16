@@ -77,9 +77,7 @@ def test_eval_generate_keeps_trainable_stored_weights_bf16(switch):
 
 
 def test_disable_adapter_generate_keeps_trainable_bf16():
-    """generate() inside model.disable_adapter() (scoring against the base model): the modules_to_save copies are
-    inactive there, so requires_grad reads False and frozen-only upcasting moved them to float32 too; the next AdamW
-    step then failed on bf16 optimizer state against float32 weights. The GPU route stores nothing upcast."""
+    """disable_adapter() clears the modules_to_save copies' requires_grad; they must still stay bf16 for AdamW."""
     lora = _model()
     saved = _stored(lora, True)
     optimizer = torch.optim.AdamW([p for p in lora.parameters() if p.requires_grad], lr = 1e-3, foreach = False)
