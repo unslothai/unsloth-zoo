@@ -2282,7 +2282,7 @@ class BlockSwap:
                 reclaim = sum(p.data.nbytes for b in self.blocks for p in b.params
                               if p.data.device.type == "cuda" and torch.device(p.data.device) == d)
                 try:
-                    free = torch.cuda.mem_get_info(d)[0] + torch.cuda.memory_reserved(d) - torch.cuda.memory_allocated(d)
+                    free = _free_device_bytes(d)  # held to set_per_process_memory_fraction
                 except Exception:
                     free = None
                 if free is not None and free + reclaim < slots + dec_bytes:
@@ -2326,7 +2326,7 @@ class BlockSwap:
             reclaim = sum(p.data.nbytes for b in self.blocks for p in b.params
                           if p.data.device.type == "cuda" and torch.device(p.data.device) == d)
             try:
-                free = torch.cuda.mem_get_info(d)[0] + torch.cuda.memory_reserved(d) - torch.cuda.memory_allocated(d)
+                free = _free_device_bytes(d)  # held to set_per_process_memory_fraction
             except Exception:
                 free = None
             if free is not None and free + reclaim < slots + dec_bytes:
@@ -4231,19 +4231,13 @@ def usable_device_bytes(device):
 
 
 def _free_device_bytes(device):
-    free, total = torch.cuda.mem_get_info(device)
-    allocated = torch.cuda.memory_allocated(device)
-    # Blocks torch's caching allocator holds but does not use are free to this process.
-    usable = free + torch.cuda.memory_reserved(device) - allocated
-    # torch.cuda.set_per_process_memory_fraction caps this process below what the card has free.
-    get_fraction = getattr(torch.cuda, "get_per_process_memory_fraction", None)
+    """Free plus cached-but-unused bytes on `device`, held to torch.cuda.set_per_process_memory_fraction."""
     try:
-        fraction = get_fraction(device) if get_fraction is not None else 1.0
-    except Exception:
-        fraction = 1.0
-    if fraction < 1.0:
-        usable = min(usable, int(total * fraction) - allocated)
-    return max(0, int(usable))
+        from unsloth_zoo.memory_budget import cuda_reusable_bytes
+    except Exception:  # this file loaded on its own
+        free, total = torch.cuda.mem_get_info(device)
+        return max(0, int(free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)))
+    return cuda_reusable_bytes(device)[0]
 
 
 def _pool_key(block):

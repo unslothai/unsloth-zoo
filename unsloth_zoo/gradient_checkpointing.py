@@ -115,10 +115,10 @@ _KEEP_BUDGET_REFRESH = 256
 
 
 def _device_free_bytes(device_index):
-    free, total = torch.cuda.mem_get_info(device_index)
-    # Blocks torch has cached but not handed out are free for the next activation too.
-    cached = torch.cuda.memory_reserved(device_index) - torch.cuda.memory_allocated(device_index)
-    return int(free) + max(int(cached), 0), int(total)
+    # Free plus cached-but-unused blocks (free for the next activation too), held to the process VRAM budget
+    # (set_per_process_memory_fraction, which Studio's training worker sets).
+    from .memory_budget import cuda_reusable_bytes
+    return cuda_reusable_bytes(device_index)
 
 
 def _keeps_on_device(device_index, nbytes = 0):

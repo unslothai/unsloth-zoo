@@ -1514,7 +1514,13 @@ def autotune_batch_and_chunks(
         final_m = multiplier
 
     if torch.cuda.is_available():
-        free_bytes, _ = torch.cuda.mem_get_info()
+        # Under set_per_process_memory_fraction (Studio's training VRAM budget) the card's free bytes overstate
+        # what this process may allocate; this body is copied into the generated trainer, hence the import here.
+        try:
+            from unsloth_zoo.memory_budget import cuda_usable_bytes
+            free_bytes = cuda_usable_bytes()
+        except Exception:
+            free_bytes, _ = torch.cuda.mem_get_info()
         limit_gb = (free_bytes / (1024**3))*.80
     elif hasattr(torch, "xpu") and torch.xpu.is_available():
         # XPU: estimate free memory as total - reserved.
@@ -4540,8 +4546,9 @@ def grpo_fused_head_fits(lm_head, budget_fraction = None):
     extra = lm_head.numel() * lm_head.element_size() * (3 if half and _fused_grpo.GRPO_FP32_HEAD_GRAD else 1)
     if budget_fraction is None:
         budget_fraction = float(os.environ.get("UNSLOTH_GRPO_FUSED_HEAD_BUDGET", "0.5"))
-    free, _ = torch.cuda.mem_get_info(device)
-    free += torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+    # Free plus cached blocks, held to the process VRAM budget (set_per_process_memory_fraction; Studio sets one).
+    from unsloth_zoo.memory_budget import cuda_reusable_bytes
+    free, _ = cuda_reusable_bytes(device)
     return extra <= budget_fraction * free
 pass
 RL_REPLACEMENTS["grpo_fused_head_fits"] = grpo_fused_head_fits
