@@ -1745,6 +1745,27 @@ def _resize_reference_vocab(model, ref, policy, target):
     return True
 
 
+def _honour_cpu_gradient_checkpointing_off(trainer):
+    """use_gradient_checkpointing = False at load / get_peft_model on the CPU route: TRL's DPO / KTO / GRPO / RLOO /
+    ORPO / CPO configs turn gradient checkpointing on by default, the trainer re-enables it on the model at train(),
+    and TRL's PEFT preparation may already have enabled it. SFT honours the choice in _auto_cpu_gradient_checkpointing;
+    do the same for every other TRL trainer."""
+    training_args = getattr(trainer, "args", None)
+    model = getattr(trainer, "model", None)
+    if training_args is None or not isinstance(model, torch.nn.Module) or not _args_checkpointing(training_args):
+        return
+    if not any(klass.__module__.startswith("trl.") for klass in type(trainer).__mro__):
+        return
+    if not any(
+        vars(candidate).get("_unsloth_cpu_gradient_checkpointing", None) is False
+        for candidate in _chunked_ce_candidates(model)
+    ):
+        return
+    _args_checkpointing_off(training_args)
+    if _is_activation_checkpointing(model) and hasattr(model, "gradient_checkpointing_disable"):
+        model.gradient_checkpointing_disable()
+
+
 def _patch_cpu_preference_trainers(trainer_cls):
     """Trainer.__init__ builds the accelerator once per trainer: the hook that sees every TRL trainer instance without
     importing trl.experimental (which warns on import)."""
@@ -1756,6 +1777,7 @@ def _patch_cpu_preference_trainers(trainer_cls):
     def create_accelerator_and_postprocess(self, *args, **kwargs):
         # Also covers activation_offloading set on the config after it was built (read later in the trainer's init).
         _cpu_activation_offloading_off(self.args)
+        _honour_cpu_gradient_checkpointing_off(self)
         # TRL added its "ref" adapter before this, and hashes / scores it after.
         _complete_reference_adapter(vars(self).pop("_unsloth_new_ref_adapter", None))
         result = original(self, *args, **kwargs)
