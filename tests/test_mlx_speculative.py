@@ -1840,6 +1840,30 @@ def test_a_sized_budget_hands_the_controller_poor_drafts():
         assert next(engine.step()).tokens == [2, 3] and seen == [(*expected, expected[0], 0 if expected[0] else 2)] and bool(calls) == (not expected[0])
 
 
+def test_sized_tree_sampling_checks_tree_yield_until_plain_is_priced():
+    state = RowState(DraftController(max_depth = 7).new_reply())
+    for value in state.stats.draft:
+        value.value = 0.2
+    costs = {3: 1.0, 8: 1.3}
+    assert SizedTreeBudget(costs).yields_to_controller(state, 7)
+    poor = SizedTreeBudget(costs, sample_trees_first = True)
+    for _ in range(poor.RATE_ROUNDS):
+        poor.observe(3, [], 0.02)
+    assert poor.yields_to_controller(state, 7)
+    budget = SizedTreeBudget(costs, sample_trees_first = True)
+    for i in range(budget.RATE_ROUNDS):
+        assert not budget.yields_to_controller(state, 7)
+        budget.observe(3, [] if i % 2 == 0 else [1], 0.02, first_use = i == 1)
+    assert not budget.yields_to_controller(state, 7)
+    assert budget.yields_to_controller(state, 7, 0.005)
+    for _ in range(budget.PRICE_SAMPLES):
+        budget.observe(3, [1, 2], 0.02)
+    for _ in range(budget.PRICE_SAMPLES):
+        budget.observe(3, [], 0.02)
+    assert budget.yields_to_controller(state, 7)
+    assert not budget.yields_to_controller(state, 7, 0.03)
+
+
 def test_a_sized_budget_yields_while_its_trees_emit_slower_than_plain_steps():
     # One import for every name: if unsloth_zoo.mlx.speculative is re-imported after collection, a name bound at
     # collection belongs to an older module than the engine code compares classes against.
