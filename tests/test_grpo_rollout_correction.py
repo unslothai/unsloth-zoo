@@ -341,7 +341,6 @@ def _drive(monkeypatch, correction, training = True, should_evaluate = False, lo
         @staticmethod
         def apply(*args):
             zero = torch.zeros(())
-            # Mirrors the real forward: empty when the IS correction is off.
             out = (args[6].double() if ratio is None else ratio) if correction else torch.tensor([])
             return zero, zero, zero, zero, out, zero
 
