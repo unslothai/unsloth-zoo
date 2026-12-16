@@ -229,7 +229,7 @@ class _CycleCosts:
         by_width = {}
         for key, value in self._samples:
             by_width.setdefault(key, []).append(value)
-        self.points ={key: (median(values), len(values)) for key, values in by_width.items()}
+        self.points = {key: (median(values), len(values)) for key, values in by_width.items()}
 
     @property
     def ready(self):
@@ -497,7 +497,7 @@ class DraftController:
         return ReplyStats(self.draft_acceptance, self.copy_acceptance, self._base_backoff, self.seed_weight)
 
     def plain_seconds(self) -> float | None:
-        cost =self.plain_cost.get(_bucket(1))
+        cost = self.plain_cost.get(_bucket(1))
         return cost.value if cost is not None and cost.count >= 2 else None
 
     def _plain_step(self, bucket: int) -> float:
@@ -979,7 +979,7 @@ class DraftController:
         self.steps += steps
         self._unspeculated += steps
         self._priced_round = None
-        overhead =self.round_overhead.get(bucket)
+        overhead = self.round_overhead.get(bucket)
         if overhead is not None:
             overhead.value = 1.0 + (overhead.value - 1.0) * 0.5 ** (steps / self._OVERHEAD_HALF_LIFE)
         self._overhead_ratios.pop(bucket, None)
@@ -1424,7 +1424,7 @@ class SizedTreeBudget:
             if not self._probe_due:
                 return best
             probe_round = self._probe_due
-            frontier =[rows for rows in self._prices if rows <= offered]
+            frontier = [rows for rows in self._prices if rows <= offered]
         elif not due:
             return best
         stale = min(
@@ -1978,7 +1978,7 @@ class SpeculativeEngine:
         yields = getattr(tree_budget, "yields", None)
         if allowed:
             plan = self._direct_tree_plan(states) if direct else None
-            yielded =yields is not None and tree_budget.yields != yields
+            yielded = yields is not None and tree_budget.yields != yields
             if plan is None:
                 if direct:
                     for row, state in zip(self._rows, states):
