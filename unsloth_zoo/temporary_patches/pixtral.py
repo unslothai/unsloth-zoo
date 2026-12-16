@@ -35,11 +35,12 @@ def patch_PixtralAttention():
     # Re-running the patch must wrap the stock __init__, not our previous wrapper.
     _original_init = getattr(target_cls.__init__, "_unsloth_original_init", target_cls.__init__)
 
-    def __init__(self, config):
+    # (*args, **kwargs): with kernels installed the stock __init__ is use_kernelized_func's
+    # new_init(self, *args, **kwargs), and a (self, config) signature fails patch_function's check.
+    def __init__(self, *args, **kwargs):
         # Run the stock (possibly kernels-decorated) __init__: transformers 5.27 always applies
         # use_kernelized_func, whose forward reads the per-instance _kernel_funcs its __init__ sets.
-        _original_init(self, config)
-        self.config = config
+        _original_init(self, *args, **kwargs)
         self.scale = self.head_dim**-0.5
         self.scaling = self.scale
         self.is_causal = False
