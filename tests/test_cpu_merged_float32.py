@@ -136,9 +136,7 @@ def test_full_finetune_bf16_widens_to_float32(tmp_path):
 
 @pytest.mark.parametrize("path", ["stream", "copy", "push"])
 def test_mixed_dtype_full_model_widens_every_tensor(tmp_path, monkeypatch, path):
-    # A bf16 checkpoint loaded for float32 on CPU keeps its frozen projections as bf16 Bf16StoredLinear while the
-    # embeddings and norms are float32, so model.dtype (the first parameter) reads float32. As on GPU, dtype =
-    # torch.float32 must still write every floating tensor in float32: the copying save and push_to_hub_merged too.
+    # Bf16StoredLinear projections stay bf16 while model.dtype (first parameter) reads float32.
     from unsloth_zoo.cpu import loader
     from unsloth_zoo.cpu.ops import store_frozen_linears_in_bf16
     monkeypatch.setenv("UNSLOTH_CPU_STREAM_MERGE", "1" if path == "stream" else "0")
