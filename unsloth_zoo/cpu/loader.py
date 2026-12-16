@@ -1628,8 +1628,7 @@ class FastCPUModel:
                 _print(f"{model_name} has no tokenizer files, so the tokenizer is read from {kwargs['gguf_file']}.")
                 base_tokenizer_kwargs = dict(tokenizer_kwargs, gguf_file = kwargs["gguf_file"])
             tokenizer = AutoTokenizer.from_pretrained(model_name, **base_tokenizer_kwargs)
-        # An EOS used as padding hides real stop labels from id-based LM collators.
-        # Reuse an existing row, as on GPU, without resizing a quantized or packed base.
+        # pad == EOS masks real stop labels; reuse an existing row only (a quantized / packed base cannot resize).
         from ..pad_token import fix_pad_token
         fix_pad_token(tokenizer, model = model, allow_add = False)
         if tokenizer.pad_token is None:

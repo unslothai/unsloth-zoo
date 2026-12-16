@@ -49,7 +49,6 @@ def test_reserved_pad_keeps_eos_labels(tmp_path, pad_is_eos, full_finetuning):
         _checkpoint(tmp_path, pad_is_eos), load_in_4bit = False, dtype = torch.float32,
         full_finetuning = full_finetuning, use_gradient_checkpointing = False,
     )
-    # The same choice as the GPU route's shared pad_token helper, with no new vocabulary row.
     assert tokenizer.pad_token in ("<|finetune_right_pad_id|>", "<unk>")
     assert tokenizer.pad_token_id != tokenizer.eos_token_id
     assert model.get_input_embeddings().weight.shape[0] == len(VOCAB)
@@ -75,6 +74,5 @@ def test_no_spare_token_still_pads_with_eos(tmp_path):
     LlamaForCausalLM(config).save_pretrained(tmp_path)
     tokenizer.save_pretrained(tmp_path)
     model, tokenizer = FastCPUModel.from_pretrained(str(tmp_path), load_in_4bit = False, dtype = torch.float32)
-    # No new vocabulary row on CPU: the EOS fallback stays.
     assert tokenizer.pad_token == "</s>"
     assert model.get_input_embeddings().weight.shape[0] == len(vocab)
