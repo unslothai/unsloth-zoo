@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Generated logits lines (UNSLOTH_RETURN_LOGITS=1, or no labels): a float16 decoder output into a float32 lm_head (Gemma 3 full finetuning on a
-float16 GPU: float16 final RMSNorm, float32 trainable head) must give logits outside autocast, not a dtype error."""
+"""Gemma 3 full finetune on float16: decoder output into a float32 lm_head must give logits, not a dtype error."""
 
 import inspect
 import os
@@ -47,7 +46,6 @@ def _gemma3():
 
 @pytest.mark.parametrize("head_dtype", [torch.float32, torch.bfloat16])
 def test_logits_lines_cast_decoder_output_to_the_head(monkeypatch, head_dtype):
-    # Every head call the compiler emits for Gemma 3's forward (UNSLOTH_RETURN_LOGITS, no labels, softcap templates).
     lines = _logits_lines("Gemma3ForCausalLM", _gemma3())
     torch.manual_seed(0)
     head = torch.nn.Linear(8, 16, bias = False).to(head_dtype)
@@ -56,7 +54,6 @@ def test_logits_lines_cast_decoder_output_to_the_head(monkeypatch, head_dtype):
     monkeypatch.setenv("UNSLOTH_RETURN_LOGITS", "1")
     want = torch.nn.functional.linear(hidden.to(head_dtype), head.weight)
     for line in lines:
-        # The compiled module's namespace: its header imports lm_head_input.
         scope = dict(vars(compiler), self = module, hidden_states = hidden, slice_indices = slice(-3, None),
                      logits_to_keep = 0, os = os)
         exec(line, scope)
@@ -139,9 +136,9 @@ def test_lm_head_input_follows_the_active_saved_copy_of_a_modules_to_save_head()
     from unsloth_zoo.fused_losses.forward_adapter import lm_head_input
 
     head = peft_other.ModulesToSaveWrapper(torch.nn.Linear(4, 4, bias = False).half(), "default")
-    head.modules_to_save["default"].float()  # upcast saved copy, frozen original stays float16
+    head.modules_to_save["default"].float()
     hidden = torch.randn(2, 4)
     assert lm_head_input(hidden, head) is hidden
     assert head(lm_head_input(hidden, head)).dtype == torch.float32
-    head._disable_adapters = True  # the original module runs
+    head._disable_adapters = True
     assert lm_head_input(hidden, head).dtype == torch.float16
