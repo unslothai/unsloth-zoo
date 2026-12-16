@@ -9912,7 +9912,6 @@ _EXACT_VERIFY_CONTRACT = {
     "mlx_vlm.speculative.ops.linear": {
         "_target_verify_quantized_linear": "539dce1a6026f87e",
         "_target_verify_optimized_affine_linear": "44955d8d8dd32a15",
-        # 0.8.5 admits 2-, 3- and 6-bit affine heads.
         "_target_verify_quantized_linears": ("447c68b85e4e7dda", "bd5aa703a6d29ac1"),
     },
     "mlx_vlm.models.quantized_verifier": {

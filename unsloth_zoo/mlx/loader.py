@@ -3412,7 +3412,6 @@ def _fix_gemma3_multimodal_image_feature_scale(model=None):
     try:
         import mlx.core as mx
         gemma3_module = importlib.import_module("mlx_vlm.models.gemma3.gemma3")
-        # mlx-vlm >= 0.8.5 compensates with the decoder's own bfloat16-rounded scale.
         embedding_scale = getattr(importlib.import_module("mlx_vlm.models.gemma3.language"), "embedding_scale", None)
     except Exception:
         return False
@@ -3933,7 +3932,7 @@ def _from_qwen4_mlx_lm_layout(model, weights, unfold_norms=True):
         if key.startswith(_QWEN4_MTP_PREFIXES):
             continue
         if key.startswith(_QWEN4_VISION_PREFIXES):
-            if hasattr(model, "vision_tower"):   # a text-only model drops them, as mlx-vlm does
+            if hasattr(model, "vision_tower"):
                 out[key.removeprefix("model.") if key.startswith("model.vision_tower.") else key] = value
             continue
         if unfold_norms and key.endswith(_QWEN4_LM_FOLDED_NORMS):
@@ -3961,12 +3960,11 @@ def _from_qwen4_mlx_lm_layout(model, weights, unfold_norms=True):
 
 
 def _qwen4_layout_for_norm_offsets(model, weights):
-    """mlx-vlm >= 0.8.5 unfolds mlx-lm's folded Qwen4 norms in sanitize, which the GGUF export's norm-offset probe
-    would read as an offset; convert that layout without the unfold so sanitize sees mlx-vlm's."""
+    """mlx-vlm >= 0.8.5 unfolds mlx-lm's folded Qwen4 norms in sanitize, which the GGUF export's norm-offset probe would read as an offset; convert without that unfold."""
     family = str(getattr(getattr(model, "config", None), "model_type", "") or "").lower()
     if (family in _QWEN4_MOE_MODEL_TYPES + _QWEN4_EXP_MODEL_TYPES
             and getattr(model, "language_model", None) is not None and _is_qwen4_mlx_lm_layout(weights)):
-        # The probe shares the model's modules, and sanitize rebinds n-gram shards to the tables it is given.
+        # The probe shares the model's modules and sanitize rebinds n-gram shards to the tables it is given, so the n-gram keys are dropped here.
         converted = _from_qwen4_mlx_lm_layout(model, weights, unfold_norms=False)
         return {k: v for k, v in converted.items() if ".ngram_embedding." not in k}
     return weights
@@ -7295,7 +7293,6 @@ def _anchor_conversation_media_to_first_user_turn(
     for i, message in enumerate(messages):
         role = str(message.get("role", "user"))
         content = message.get("content", "")
-        # Roles mlx-vlm formats itself keep their whitespace (dots.ocr system and assistant turns).
         if role_text is None or role_text(model_type, role, content) is None:
             content = prompt_utils_module.extract_text_from_content(content)
         is_target = i == target_idx and role.lower() not in _NON_USER_ROLES
@@ -7512,7 +7509,6 @@ def _prepare_vlm_template_messages(
             kwargs=kwargs,
         )
 
-    # mlx-vlm >= 0.8.5: the dots.ocr template concatenates system and assistant content, so its formatter flattens them.
     role_text = getattr(prompt_utils_module, "_dots_ocr_role_text", None)
     if role_text is not None:
         template_messages = [

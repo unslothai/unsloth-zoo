@@ -56,7 +56,7 @@ def test_gemma3_image_features_leave_the_decoder_scale_at_their_own_value():
     if not hasattr(language, "embedding_scale"):
         pytest.skip("mlx-vlm < 0.8.5 has no bfloat16-rounded decoder scale")
     assert _fix_gemma3_multimodal_image_feature_scale()
-    width = 10   # sqrt(10) is not a bfloat16 value
+    width = 10
     embeds, _ = gemma3.Model.prepare_inputs_for_multimodal(
         9, 0, 99, mx.ones((1, 2, width)), mx.ones((1, 3, width)), mx.array([[1, 99, 99]]), mx.ones((1, 3)))
     assert mx.array_equal(embeds[0, 1:] * language.embedding_scale(width, mx.float32), mx.ones((2, width)))
@@ -85,12 +85,10 @@ def test_gemma3_left_padding_reaches_the_cce_stack_as_it_reaches_the_model_call(
 
     padded = both(dict(input_ids=ids, attention_mask=mask))
     alone = both(dict(input_ids=ids[:1, 3:], attention_mask=mask[:1, 3:]))
-    # Masked, the padded row matches the row alone up to float noise; attending to the pads moves it by ~5.
     matches = [mx.abs(padded[path][0, 3:] - alone[path][0]).max().item() < 1e-3 for path in range(2)]
     import mlx_vlm
     from packaging.version import Version
-    assert matches == [Version(mlx_vlm.__version__) >= Version("0.8.5")] * 2   # before 0.8.5 neither path masks it
-    # Without pixels the model call keeps literal image-token ids causal; the first must not see the one after it.
+    assert matches == [Version(mlx_vlm.__version__) >= Version("0.8.5")] * 2
     first = [mlx_utils._vlm_hidden_states(model, dict(input_ids=mx.array([[5, 299, after, 7]]), attention_mask=mx.ones((1, 4))))[0, 1]
              for after in (299, 6)]
     assert mx.abs(first[0] - first[1]).max().item() < 1e-5

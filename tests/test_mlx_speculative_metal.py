@@ -3491,7 +3491,6 @@ def test_a_qwen4_dflash_drafter_reads_its_layer_taps_off_the_decode_and_verify_f
     prefill = S._prompt_tail_prefill(getattr(ar.SpeculativePrefill, "unsloth_upstream", ar.SpeculativePrefill))
     one_row = lambda **kwargs: lm(mx.array([[block[0]]]), cache = _clone(cache), **kwargs).hidden_states
     with inference.exact_batch_invariant_decode(model):
-        # What each call returns with no tap request live (mlx-vlm < 0.8.5's one-row decode drops captures).
         stock = {"capture": one_row(capture_layer_ids = taps), "mtp": one_row(return_hidden = True)}
         with patch.object(inference, "_qwen4_decode_plan", return_value = object()), inference.fused_qwen4_decode(model):
             assert getattr(forward._hyper_connection, "func", None) is inference._qwen4_decode_read
@@ -3520,7 +3519,7 @@ def test_a_qwen4_dflash_drafter_reads_its_layer_taps_off_the_decode_and_verify_f
         prefilling = prefill("dflash", draft)
         prefill("dflash", draft).finish(SimpleNamespace(hidden_states = []))
         row = lm(mx.array([[block[0]]]), cache = _clone(cache), capture_layer_ids = taps)
-        prefilling._recorded(row)   # as the prefill hands the drafter this call's captures
+        prefilling._recorded(row)
         tapped = mx.concatenate(row.hidden_states, axis = -1)
         prefilling.finish(SimpleNamespace(hidden_states = []))
         mtp = one_row(return_hidden = True)
@@ -4020,13 +4019,13 @@ def test_a_qwen4_moe_checkpoint_in_mlx_lm_layout_loads_as_the_model_it_was_conve
     # mlx-vlm 0.8.5 unfolds this layout's norms in qwen4_exp's own sanitize; the export's measurement must not see it.
     shapes = {k: v.shape for k, v in tree_flatten(model.parameters())}
     assert zoo_utils._mlx_measure_norm_offsets(lambda probe: zoo_utils._mlx_sanitize_probe(model, probe), lm) == {}
-    assert {k: v.shape for k, v in tree_flatten(model.parameters())} == shapes   # the probe shares these modules
+    assert {k: v.shape for k, v in tree_flatten(model.parameters())} == shapes
     tower = {**lm, "model.vision_tower.patch_embed.proj.weight": mx.zeros(1)}
     assert "vision_tower.patch_embed.proj.weight" in loader._from_qwen4_mlx_lm_layout(model, tower)
     text_only = SimpleNamespace(language_model = model.language_model)
     assert not any("vision_tower" in k for k in loader._from_qwen4_mlx_lm_layout(text_only, tower))
     if not hasattr(importlib.import_module("mlx_vlm.models.qwen4_exp.qwen4_exp"), "_is_mlx_lm_layout"):
-        with pytest.raises(Exception):   # mlx-vlm reads this layout itself from 0.8.5
+        with pytest.raises(Exception):
             vlm_utils.load_model(tmp_path)
     loader._ensure_qwen4_mlx_lm_layout(model_type)
     loaded = vlm_utils.load_model(tmp_path)

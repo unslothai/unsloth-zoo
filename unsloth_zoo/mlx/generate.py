@@ -563,7 +563,7 @@ def vlm_batch_adds_special_tokens(model, processor) -> bool:
     """Whether a batched prompt is tokenized with special tokens; Gemma with a chat template writes
     <bos> itself, so this is False; when True, a caller whose prompt opens with BOS strips it."""
     model_type = getattr(getattr(model, "config", None), "model_type", None)
-    try:   # mlx-vlm's own rule, which its single-prompt generation applies
+    try:
         from mlx_vlm.utils import should_add_special_tokens
     except ImportError:
         should_add_special_tokens = None
@@ -1667,15 +1667,12 @@ def _install_arrays_cache_advance_fix():
             _VLM_ARRAYS_CACHE_ADVANCE_RESOLVED = True
 
 
-# mlx_vlm.generate.common.maybe_quantize_kv_cache in 0.8.5, whose uniform path first descends into
-# CacheList entries; deepseek_v32, hy_v4, inkling and zaya1_vl read those sub-caches as plain arrays.
+# mlx_vlm.generate.common.maybe_quantize_kv_cache (0.8.5) has its uniform path descend into CacheList entries; deepseek_v32, hy_v4, inkling and zaya1_vl read those as plain arrays.
 _NESTED_UNIFORM_KV_QUANT_BODY = "a5977b8a5612ec6c"
 _NESTED_KV_QUANT_LOCK = threading.Lock()
 
 
 def _install_nested_kv_quant_guard():
-    """Keep mlx-vlm's uniform KV quantization off nested caches, as before 0.8.5."""
-
     if "mlx_vlm" not in sys.modules:
         return
     with _NESTED_KV_QUANT_LOCK:
@@ -1688,7 +1685,7 @@ def _install_nested_kv_quant_guard():
         try:
             if getattr(stock, "_unsloth_nested_guard", False) or _ast_fingerprint(stock) != _NESTED_UNIFORM_KV_QUANT_BODY:
                 return
-        except (OSError, TypeError):   # source not inspectable: not the implementation this guards
+        except (OSError, TypeError):
             return
         signature = inspect.signature(stock)
         nested = (common.cache.CacheList, list, tuple)

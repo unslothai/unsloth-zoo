@@ -5611,7 +5611,6 @@ def test_uniform_kv_quantization_leaves_nested_caches_whole_and_decodes_deepseek
     public.maybe_quantize_kv_cache(prompt_cache, quantized_kv_start=8, kv_group_size=64, kv_bits=4)
     assert isinstance(prompt_cache[0], cache.QuantizedKVCache)
     assert prompt_cache[1] is nested and all(type(sub) is cache.KVCache for sub in nested.caches)
-    # Turboquant descended into nested caches before 0.8.5 as well, so it still does.
     turbo = cache.CacheList(filled(), filled())
     public.maybe_quantize_kv_cache([turbo], quantized_kv_start=8, kv_group_size=64, kv_bits=3.5,
                                    kv_quant_scheme="turboquant")

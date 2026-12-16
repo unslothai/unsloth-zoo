@@ -3715,8 +3715,7 @@ def _vlm_hidden_states(model, batch_dict, cache=None):
     if shared_kv is not None:
         backbone_kwargs["cache"] = shared_kv
     layout = _PADDING_FREE_LAYOUT.get()
-    # From mlx-vlm 0.8.5 Gemma 3's model call passes its text stack the mask as padding_mask, keeping left padding out
-    # of attention, and whether pixels came with the batch, without which it treats image-token ids as image blocks.
+    # Mirrors mlx-vlm 0.8.5's Gemma 3 call: padding_mask keeps left padding out of attention; has_image_tokens (pixels in batch) says whether image-token ids are image blocks.
     mirrors_model_call = (merged_embeds is not None and "token_type_ids" not in backbone_kwargs
                           and _keeps_forwarded_mask(model))
     backbone_params = inspect.signature(getattr(_get_text_backbone(model), "__call__", None) or (lambda: None)).parameters
