@@ -27,6 +27,7 @@ from __future__ import annotations
 __all__ = [
     "EMPTY_LOGITS",
     "lm_head_fake_quantize",
+    "lm_head_input",
     "lm_head_needs_module_forward",
     "lm_head_weight_meta",
     "unsloth_fused_lm_head_loss",
@@ -59,7 +60,8 @@ def lm_head_on_old_cuda_arch(weight):
 def lm_head_input(hidden_states, lm_head):
     """The logits head input in the head's floating dtype. Gemma 3 on float16 GPUs ends its decoder in a
     float16 RMSNorm while a full finetune keeps lm_head in float32, so a plain forward outside autocast raised
-    `expected mat1 and mat2 to have the same dtype`. Under autocast F.linear recasts anyway; other heads pass as is."""
+    `expected mat1 and mat2 to have the same dtype`. Under autocast F.linear recasts both operands itself, so the
+    input passes as is there (a cast first would add a copy and could round twice); other heads pass as is."""
     weight = getattr(lm_head, "weight", None)
     if (
         weight is None
@@ -67,9 +69,17 @@ def lm_head_input(hidden_states, lm_head):
         or hidden_states.dtype == weight.dtype
         or weight.dtype not in (torch.float16, torch.bfloat16, torch.float32)
         or not hidden_states.is_floating_point()
+        or _autocast_enabled(hidden_states.device.type)
     ):
         return hidden_states
     return hidden_states.to(weight.dtype)
+
+
+def _autocast_enabled(device_type):
+    try:
+        return torch.is_autocast_enabled(device_type)
+    except (TypeError, RuntimeError):  # torch < 2.4 has no device argument; meta and other devices refuse it
+        return torch.is_autocast_enabled() if device_type == "cuda" else False
 
 
 def lm_head_fake_quantize(lm_head, hidden_states):

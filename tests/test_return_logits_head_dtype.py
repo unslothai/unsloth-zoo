@@ -77,3 +77,17 @@ def test_lm_head_input_leaves_matching_and_non_float_heads_alone():
         fp8 = types.SimpleNamespace(weight = torch.zeros(4, 4).to(torch.float8_e4m3fn))
         assert lm_head_input(hidden, fp8) is hidden
     assert lm_head_input(hidden, types.SimpleNamespace()) is hidden
+
+
+def test_lm_head_input_defers_to_autocast_and_compiles():
+    from unsloth_zoo.fused_losses.forward_adapter import lm_head_input
+
+    hidden = torch.randn(2, 4, dtype = torch.float16)
+    head = torch.nn.Linear(4, 4, bias = False)
+    with torch.autocast("cpu", dtype = torch.bfloat16):
+        assert lm_head_input(hidden, head) is hidden
+    meta = torch.empty(2, 4, dtype = torch.float16, device = "meta")
+    assert lm_head_input(meta, head).dtype == torch.float32
+
+    compiled = torch.compile(lambda h: head(lm_head_input(h, head)), fullgraph = True, backend = "eager")
+    torch.testing.assert_close(compiled(hidden), head(hidden.float()))
