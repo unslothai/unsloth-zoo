@@ -782,6 +782,19 @@ def _chunked_ce_candidates(model):
     return [m for m in (model, base, getattr(base, "model", None)) if isinstance(m, torch.nn.Module)]
 
 
+@functools.lru_cache(maxsize = 1)
+def _checkpoint_interval_supported():
+    import inspect
+    from transformers import PreTrainedModel
+    for name in ("activation_checkpointing_enable", "gradient_checkpointing_enable"):
+        try:
+            if "every_n_layers" in inspect.signature(getattr(PreTrainedModel, name)).parameters:
+                return True
+        except (AttributeError, TypeError, ValueError):
+            pass
+    return False
+
+
 def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
     """use_gradient_checkpointing = "unsloth" on CPU means offloading to host RAM, which is where activations already
     live, so it is plain recomputation (one more forward per step). When the activations of a full micro-batch fit in
@@ -856,6 +869,12 @@ def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
             for candidate in _chunked_ce_candidates(model):
                 candidate._unsloth_cpu_ce_chunk_rows = _ce_chunk_rows(vocab or 0, 16)
             estimate = small
+    # Keep the RAM-based CE chunk limit above, but let Trainer apply an explicit layer interval. transformers 4.x
+    # ignores every_n_layers and would checkpoint every layer, so the heuristic still decides there.
+    if _checkpoint_interval_supported():
+        for attr in ("gradient_checkpointing_kwargs", "activation_checkpointing_kwargs"):
+            if (getattr(training_args, attr, None) or {}).get("every_n_layers") is not None:
+                return None
     needed = estimate[0]
     if needed * ranks > (available - states * ranks) // 2:
         return _partial_cpu_gradient_checkpointing(model, training_args, estimate, (available - states * ranks) // 2 // ranks)
@@ -2123,7 +2142,7 @@ def _drop_prompt_without_completion(dataset, processing_class, args, formatting_
     return dataset.remove_columns("prompt")
 
 
-def _tokenize_text_rows(dataset, processing_class, args, formatting_func):
+def _tokenize_text_rows(dataset, processing_class, args, formatting_func, packing = False):
     """Text rows tokenized as the GPU route's sft_prepare_dataset: no second BOS on text starting with one, no EOS
     after a trailing special token (ChatML ends `<|im_end|>\n`). TRL still builds labels, truncates and packs."""
     from datasets import Dataset, IterableDataset
@@ -2137,6 +2156,9 @@ def _tokenize_text_rows(dataset, processing_class, args, formatting_func):
         columns = list(first)
     else:
         first = next(iter(dataset), {}) if isinstance(columns, list) else {}
+    if columns is not None and "input_ids" in columns:
+        # Reuse the row we inspected above. A lazy map can drop the schema even for prepacked streams.
+        return _clip_packed_rows(dataset, args, packing, columns = columns)
     # TRL tokenizes prompt / completion and conversational columns ahead of `text` (completion / assistant masks).
     if (
         formatting_func is not None
@@ -2146,7 +2168,6 @@ def _tokenize_text_rows(dataset, processing_class, args, formatting_func):
         or not isinstance(processing_class, PreTrainedTokenizerBase)
         or not isinstance(columns, list)
         or field not in columns
-        or "input_ids" in columns
         or not isinstance(first.get(field), str)
     ):
         return dataset
@@ -2256,11 +2277,12 @@ def _trl_collator_truncates():
     return "max_length" in getattr(DataCollatorForLanguageModeling, "__dataclass_fields__", {})
 
 
-def _clip_packed_rows(dataset, args, packing):
+def _clip_packed_rows(dataset, args, packing, columns = None):
     """TRL cuts input_ids / labels of a pre-packed row (trl pack_dataset) to max_length but keeps its document
     lengths, so the collator builds position_ids for the uncut row (IndexError, or shifted labels when padded). The
     GPU route leaves such rows uncut; here the lengths are cut with the tokens, keeping max_length."""
-    columns = getattr(dataset, "column_names", None) or ()
+    if columns is None:
+        columns = getattr(dataset, "column_names", None) or ()
     limit = getattr(args, "max_length", None)
     if (
         packing
@@ -2358,9 +2380,8 @@ def _make_cpu_sft_trainer(base):
             from unsloth_zoo.dataset_utils import rank_zero_first
             with rank_zero_first(dataset):
                 dataset = _drop_prompt_without_completion(dataset, processing_class, args, formatting_func)
-                dataset = _tokenize_text_rows(dataset, processing_class, args, formatting_func)
+                dataset = _tokenize_text_rows(dataset, processing_class, args, formatting_func, packing)
                 dataset, args = _completion_eos_beside_text(dataset, processing_class, args, formatting_func)
-                dataset = _clip_packed_rows(dataset, args, packing)
             processing_class = _prompt_tokenizer(dataset, processing_class, formatting_func)
             return super()._prepare_dataset(dataset, processing_class, args, packing, formatting_func, dataset_name)
 

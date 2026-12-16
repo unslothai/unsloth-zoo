@@ -1737,7 +1737,7 @@ class FastCPUModel:
         layers_to_transform = None,
         layers_pattern = None,
         use_gradient_checkpointing = None,
-        random_state = 3407,
+        random_state = None,
         max_seq_length = None,
         use_rslora = False,
         modules_to_save = None,
@@ -1765,6 +1765,8 @@ class FastCPUModel:
         if isinstance(model, PeftModel):
             # Reloaded LoRA checkpoint: a second get_peft_model would reset the saved adapter weights.
             _apply_cpu_lora_dtype(model, lora_dtype)
+            if use_gradient_checkpointing is not None:
+                FastCPUModel.for_training(model, use_gradient_checkpointing = use_gradient_checkpointing)
             _print("this model already has LoRA adapters, keeping them.")
             return model
         # The caller's projection names, before any remap: they decide whether stacked experts are trained too.
@@ -1829,6 +1831,12 @@ class FastCPUModel:
                 blockers.append(f"init_lora_weights = {init_lora_weights!r}")
             if replicated:
                 blockers.append("layer_replication with layers_to_transform")
+            # PEFT recovers pre-fusion projections only for architectures in its conversion map; keep its route there
+            # (fused rank/alpha included), otherwise add the expert stacks it cannot see.
+            if not blockers and layer_filter is None and isinstance(target_modules, str) and \
+                    target_modules.lower() == "all-linear" and not _peft_maps_expert_targets(model):
+                expert_parameters = _moe_expert_target_parameters(
+                    model, sorted(_MOE_MLP_LEAVES), exclude_modules = kwargs.get("exclude_modules"))
             if blockers and isinstance(target_modules, str) and target_modules.lower() == "all-linear" and \
                     _moe_expert_target_parameters(model, sorted(_MOE_MLP_LEAVES)):
                 # PEFT resolves "all-linear" to bare leaf names that its v5 MoE conversion maps onto the
@@ -1887,7 +1895,9 @@ class FastCPUModel:
         for key in ("finetune_vision_layers", "finetune_language_layers", "finetune_attention_modules",
                     "finetune_mlp_modules", "temporary_location", "qat_scheme"):
             kwargs.pop(key, None)
-        torch.manual_seed(random_state)
+        # Match FastLanguageModel and FastModel: an omitted seed uses the caller's RNG stream.
+        if random_state is not None:
+            torch.manual_seed(random_state)
         import inspect
         if ensure_weight_tying is not False and "ensure_weight_tying" in inspect.signature(LoraConfig).parameters:
             modules_to_save, ensure_weight_tying = _tie_saved_embeddings(model, modules_to_save, ensure_weight_tying)
@@ -2153,6 +2163,16 @@ def _cpu_layer_targets(model, targets, layers, pattern, allow_empty = False):
 _MOE_MLP_LEAVES = frozenset(("gate_proj", "up_proj", "down_proj", "gate_up_proj"))
 _PARAM_WRAPPER_BLOCKERS = ("use_dora", "lora_bias", "fan_in_fan_out", "velora_config", "kasa_config",
                            "alora_invocation_tokens", "arrow_config", "monteclora_config", "use_bdlora")
+
+
+def _peft_maps_expert_targets(model):
+    try:
+        from peft.utils import transformers_weight_conversion as conversion
+    except ImportError:
+        return False
+    kind = getattr(getattr(model, "config", None), "model_type", None)
+    family = getattr(conversion, "_MODEL_TO_CONVERSION_PATTERN", {}).get(kind)
+    return family in getattr(conversion, "_MOE_TARGET_MODULE_MAPPING", {})
 
 
 def _all_linear_suffixes(model):

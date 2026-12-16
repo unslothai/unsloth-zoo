@@ -11400,9 +11400,46 @@ def tree_verify_fits(language_model, cache, rows) -> bool:
                if getattr(attention := getattr(layer, "self_attn", None), "indexer", None) is not None)
 
 
-def _tree_attention(queries, keys, values, scale, tree, invariant):
+_TREE_ATTENTION_VERDICTS = {}
+
+
+def _tree_attention_admitted(queries, keys, values, path):
+    if not attention.tree_attention_supported(queries, keys, values, path) or attention._tree_kernels() is None:
+        return False
+    geometry = (queries.dtype, queries.shape[1], keys.shape[1], queries.shape[-1])
+    verdict = _TREE_ATTENTION_VERDICTS.get(geometry)
+    if verdict is None:
+        _staged_ready()
+        try:
+            verdict = _first_use(attention.tree_attention_matches, *geometry)
+        except (RuntimeError, ValueError) as error:   # inside a function transformation, which cannot evaluate
+            _unless_failed_buffer(error)
+            return False
+        if verdict is None:
+            return False
+        _TREE_ATTENTION_VERDICTS[geometry] = verdict = _settled(verdict)
+        if not verdict:
+            logger.warning("the read-once draft tree attention kernel failed its check against its rows' own paths and "
+                           "FP32 for %s; trees attend through MLX's attention there", geometry)
+    return verdict
+
+
+@functools.cache
+def _invariant_trees_ready():
+    return nax.kernel_probe_passed(attention.INVARIANT_PROBE_KEY, attention.__name__, "probe_invariant_attention",
+                                   attention.invariant_attention_available)
+
+
+def _tree_attention(queries, keys, values, scale, tree, invariant, read_once = False):
     if invariant:
         return _verify_invariant_attention(queries.shape[2])(queries, keys, values, scale, tree.depth, tree.path)
+    if read_once and getattr(_VERIFY_STATE, "lane", False):
+        if (_verify_nax_available() and attention.tree_attention_supported(queries, keys, values, tree.path)
+                and attention.invariant_attention_supported(queries, keys, values) and _invariant_trees_ready()):
+            return attention.invariant_attention(queries, keys, values, scale, tree.depth, tree.path)
+        # Read-once rows are their own paths' bits, not one-row decodes'; only Fast Verify accepts that.
+        if _tree_attention_admitted(queries, keys, values, tree.path):
+            return attention.tree_attention(queries, keys, values, scale, tree.depth, tree.path)
     length, gqa, mask = queries.shape[2], queries.shape[1] // keys.shape[1], _tree_mask(tree, keys.shape[2])
     prefix = keys.shape[2] - length
     # The row chunks `_native_causal_attention` takes where it chunks a chain block; elsewhere launches differ.
@@ -13748,7 +13785,8 @@ def _build_exact_verify_class(base, name, *cache_key):
         if padded:
             mask = None
         if tree is not None:
-            output = (_tree_attention(queries, keys, values, attention.scale, tree, invariant) if selection is None
+            output = (_tree_attention(queries, keys, values, attention.scale, tree, invariant,
+                                      getattr(attention, "indexer", None) is not None) if selection is None
                       else _qsa_tree_attention(queries, keys, values, attention.scale, selection))
             _VERIFY_STATE.tree_layers.add(id(cache))
             if prepared is None:
