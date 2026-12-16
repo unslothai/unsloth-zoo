@@ -77,9 +77,8 @@ def _model(seed, case = "llama_linear", scaled = True):
                 mm_tokens_per_image = 4,
             )
         except KeyError as error:
-            # Some transformers releases (5.5.x) validate a per-layer-type yarn block by reading
-            # original_max_position_embeddings from the top level of rope_parameters, so plain
-            # transformers cannot build this config at all.
+            # transformers 5.2 through 5.8 read original_max_position_embeddings from the top level
+            # of a per-layer-type yarn block, so plain transformers cannot build this config at all.
             if "original_max_position_embeddings" not in str(error):
                 raise
             pytest.skip(f"transformers {transformers.__version__} cannot build a Gemma 3 VLM config with per-layer yarn")
