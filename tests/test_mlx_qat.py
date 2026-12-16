@@ -164,9 +164,8 @@ def test_peft_format_adapter_save_matches_plain_lora(tmp_path):
     files = {}
     for scheme in ("auto", None):
         out = tmp_path / str(scheme)
-        # Same seed both calls: an omitted random_state draws 3407 plus a per-process call count.
         save_lora_adapters(_peft(_tiny_llama(), qat_scheme=scheme, random_state=3407), out, adapter_format="peft")
-        # Digests: pytest's diff of two large byte strings runs for tens of minutes.
+        # Digests, not bytes: pytest's diff of two large byte dicts runs for many minutes.
         files[scheme] = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in out.iterdir()}
     assert files["auto"] == files[None]
 

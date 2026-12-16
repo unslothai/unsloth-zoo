@@ -384,3 +384,23 @@ def test_all_linear_with_blocked_stacks_reaches_replicated_layers():
                   layer_replication = [(0, 2), (1, 2)])
     assert not _expert_wrappers(model)
     assert {n.split(".")[2] for n in _lora_linears(model) if n.endswith("q_proj")} == {"0", "1", "2"}
+
+
+_EXPERT_REGEX = r".*\.(self_attn\.(q_proj|v_proj)|experts\.(gate_up_proj|down_proj))$"
+
+
+@pytest.mark.parametrize("arch, parent", [("mixtral", "mlp"), ("gpt_oss", "mlp"),
+                                          ("granitemoe", "block_sparse_moe"), ("qwen3_moe", "mlp")])
+@pytest.mark.parametrize("target, leaves", [
+    (_EXPERT_REGEX, ("down_proj", "gate_up_proj")),
+    (r".*\.experts\.down_proj$", ("down_proj",)),
+], ids = ["attention_and_experts", "down_only"])
+def test_regex_naming_expert_paths_trains_those_stacks(arch, parent, target, leaves):
+    # The GPU route resolves these expert paths into target_parameters, so the CPU route trains the same stacks.
+    model = _peft(_model(arch), target_modules = target)
+    assert sorted(_expert_wrappers(model)) == [
+        f"model.layers.{i}.{parent}.experts.{leaf}" for i in (0, 1) for leaf in leaves]
+    attention = {n.split(".lora_A")[0].replace("base_model.model.", "") for n, _ in model.named_parameters()
+                 if ".lora_A" in n and "experts" not in n}
+    assert attention == ({f"model.layers.{i}.self_attn.{p}" for i in (0, 1) for p in ("q_proj", "v_proj")}
+                         if target == _EXPERT_REGEX else set())
