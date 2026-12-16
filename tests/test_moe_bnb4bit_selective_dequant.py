@@ -601,3 +601,62 @@ def test_one_expert_that_does_not_fit_still_raises(monkeypatch):
     with pytest.raises(torch.OutOfMemoryError), torch.no_grad():
         mu.forward_native_grouped_mm(experts, hidden, top_k_index, top_k_weights)
     assert seen == []
+
+
+def _two_chunk_plan(rows_per_expert = 2):
+    """A selective plan over experts 0..3 in two chunks of 2, with the dense weights a provider slices from."""
+    torch.manual_seed(11)
+    weights = torch.randn(4, H, I, dtype = torch.bfloat16, device = DEVICE)
+    inputs = torch.randn(4 * rows_per_expert, H, dtype = torch.bfloat16, device = DEVICE)
+    ends = [rows_per_expert * (e + 1) for e in range(4)]
+    chunks, host = [], []
+    for lo in (0, 2):
+        row_lo = ends[lo] - rows_per_expert
+        offs = [ends[e] - row_lo for e in (lo, lo + 1)]
+        host.append(offs)
+        chunks.append((slice(lo, lo + 2), row_lo, ends[lo + 1], torch.tensor(offs, dtype = torch.int32, device = DEVICE)))
+    plan = mu._SelectiveDequantPlan(4, inputs.shape[0], chunks, host)
+    return inputs, weights, plan
+
+
+def test_cublas_alloc_failure_splits_and_other_errors_raise(monkeypatch):
+    """A cuBLAS workspace failure is an out-of-memory too and splits; any other error propagates untouched."""
+    monkeypatch.setattr(mu, "_SELECTIVE_CHUNK_FIT", {}, raising = False)
+    inputs, weights, plan = _two_chunk_plan()
+    want = mu._selective_grouped_mm(inputs, lambda ids: weights[ids], plan, False)
+
+    def provider(error):
+        def get(ids):
+            if len(range(*ids.indices(4))) > 1:
+                raise error
+            return weights[ids]
+        return get
+
+    plan.splits = None
+    got = mu._selective_grouped_mm(inputs, provider(RuntimeError("CUBLAS_STATUS_ALLOC_FAILED")), plan, False)
+    assert torch.equal(got, want)
+    mu._SELECTIVE_CHUNK_FIT.clear()
+    plan.splits = None
+    with pytest.raises(ValueError):
+        mu._selective_grouped_mm(inputs, provider(ValueError("not a memory error")), plan, False)
+    assert mu._SELECTIVE_CHUNK_FIT == {}
+
+
+def test_traced_call_keeps_the_plan_and_the_fit_table(monkeypatch):
+    """Under torch.compile the planned chunks run as planned: no host split, no write to the per-device fit."""
+    inputs, weights, plan = _two_chunk_plan()
+    key = (inputs.device.type, inputs.device.index)
+    fit = {key: [1, 5]}
+    monkeypatch.setattr(mu, "_SELECTIVE_CHUNK_FIT", fit, raising = False)
+    seen = []
+
+    def provider(ids):
+        seen.append(len(range(*ids.indices(4))))
+        return weights[ids]
+
+    with monkeypatch.context() as traced:
+        traced.setattr(mu.torch.compiler, "is_compiling", lambda: True)
+        mu._selective_grouped_mm(inputs, provider, plan, False)
+    assert seen == [2, 2]
+    assert fit == {key: [1, 5]}
+    assert plan.splits is None

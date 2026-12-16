@@ -2304,7 +2304,8 @@ def _selective_grouped_mm(inputs, weight_provider, plan, transpose):
     first pass's chunking, with less free memory in backward) is halved and retried, down to one expert, and that
     size is kept for the device's later calls. Pieces give the chunk's values bit for bit."""
     key = (inputs.device.type, inputs.device.index)
-    fit = _SELECTIVE_CHUNK_FIT.get(key)
+    # Traced, keep the plan as is: a split reads offsets on the host and the fit table is a mutable global.
+    fit = None if torch.compiler.is_compiling() else _SELECTIVE_CHUNK_FIT.get(key)
     if fit is not None:
         fit[1] -= 1
         if fit[1] <= 0:
@@ -2328,7 +2329,9 @@ def _selective_grouped_mm(inputs, weight_provider, plan, transpose):
         chunk, ends = pending.pop(0)
         try:
             part = _selective_chunk_mm(inputs, weight_provider, chunk, plan, transpose)
-        except torch.OutOfMemoryError:
+        except Exception as exc:   # torch.OutOfMemoryError is torch >= 2.5; cuBLAS reports a failed workspace as a status
+            if not _is_out_of_memory(exc) or torch.compiler.is_compiling():
+                raise
             pieces = _split_selective_chunk(chunk, -(-int(chunk[3].numel()) // 2), ends)
             if pieces is None:
                 raise
