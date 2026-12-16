@@ -66,3 +66,23 @@ def test_upstream_mlp_calls_only_what_the_experts_define(experts_cls):
         pytest.skip(reason = "transformers < 5.23 has no Mxfp4GptOssMLP; its module level mlp_forward calls experts(...)")
     if "forward_routed" in inspect.getsource(mlp.forward):
         assert callable(getattr(experts_cls, "forward_routed", None))
+
+
+@pytest.mark.parametrize("unsloth_experts", [True, False])
+def test_upstream_mlp_routes_unsloth_experts_itself(experts_cls, monkeypatch, unsloth_experts):
+    # Hub routing objects can come from another triton_kernels API generation than Unsloth's experts run on.
+    mlp_cls = getattr(M, "Mxfp4GptOssMLP", None)
+    if mlp_cls is None or hasattr(M, "mlp_forward"):
+        pytest.skip(reason = "transformers < 5.22 routes through the module level mlp_forward, patched separately")
+    patched = mlp_cls.forward
+    assert patched._unsloth_stock_forward.__module__ == M.__name__
+    calls = []
+    monkeypatch.setattr(patched, "_unsloth_stock_forward", lambda self, h: calls.append("stock"))
+    monkeypatch.setattr(patched, "_unsloth_routed_forward", lambda self, h: calls.append("unsloth"))
+    cfg = GptOssConfig(num_local_experts = 2, intermediate_size = 64, hidden_size = 64, num_hidden_layers = 1)
+    experts = experts_cls(cfg) if unsloth_experts else torch.nn.Module()
+    mlp = mlp_cls(torch.nn.Module(), experts)
+    x = torch.empty(1, 3, 64, device = "meta")
+    mlp.forward(x)
+    mlp.forward(torch.empty(1, 3, 64))
+    assert calls == (["unsloth"] if unsloth_experts else ["stock"]) + ["stock"]
