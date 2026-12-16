@@ -14,10 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The cached CPU NF4 capability probe (cpu_bnb_4bit_supported) runs a real forward + backward on random layers.
-Before, the first CPU load paid for it in the caller's RNG stream and grad mode: a first load under torch.no_grad()
-cached "unsupported" and every later load_in_4bit = True load in the process went 16-bit, and the first seeded load
-initialised a new head differently from every later load with the same seed."""
+"""The cached CPU NF4 probe must not depend on, or change, the first loader's grad mode and RNG."""
 
 import os
 import sys
@@ -36,7 +33,7 @@ def _fresh_probe(monkeypatch):
     monkeypatch.setenv("UNSLOTH_CPU_LOAD_IN_4BIT", "1")  # keep NF4 even though the tiny model fits in RAM
     runtime.cpu_bnb_4bit_supported.cache_clear()
     if not runtime.cpu_bnb_4bit_supported():
-        pytest.skip("bitsandbytes NF4 does not run on this CPU")
+        pytest.skip(reason = "bitsandbytes NF4 forward/backward does not run on this CPU, nothing to isolate")
     runtime.cpu_bnb_4bit_supported.cache_clear()
     yield
     runtime.cpu_bnb_4bit_supported.cache_clear()

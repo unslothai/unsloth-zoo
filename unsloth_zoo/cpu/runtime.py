@@ -496,8 +496,7 @@ def cpu_bnb_4bit_supported():
         return False
     try:
         import torch
-        # A cached capability result must be independent of the first loader's autograd
-        # context. Both Linear4bit constructors also consume CPU RNG before head initialization.
+        # Cached for the process: the first caller's no_grad / inference_mode and RNG must not leak in or out.
         with torch.inference_mode(False), torch.enable_grad(), torch.random.fork_rng(devices = []):
             return _probe_cpu_bnb_4bit(torch)
     except Exception:
