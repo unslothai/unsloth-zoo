@@ -240,8 +240,6 @@ def test_adapter_saved_without_tokenizer_on_a_gguf_only_base(tmp_path, capsys):
 
 @pytest.mark.parametrize("adapter_tokenizer", [False, True])
 def test_adapter_naming_its_gguf_only_base_tokenizer(tmp_path, capsys, adapter_tokenizer):
-    """tokenizer_name = the base (as on GPU, where an adapter's base is the model_name the GGUF tokenizer is read
-    for): the base's GGUF tokenizer, also over a tokenizer saved with the adapter."""
     from peft import LoraConfig, get_peft_model
 
     base = tmp_path / "base"
