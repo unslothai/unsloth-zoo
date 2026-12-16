@@ -19,7 +19,7 @@ if importlib.util.find_spec("triton_kernels") is None:
     except Exception:
         pass
 if importlib.util.find_spec("triton_kernels") is None:
-    pytest.skip("no triton_kernels", allow_module_level = True)
+    pytest.skip(reason = "triton_kernels (or vLLM's vendored copy) is not installed, so patch_gpt_oss keeps the stock experts", allow_module_level = True)
 
 import transformers.integrations.mxfp4 as M
 from transformers import GptOssConfig
@@ -34,7 +34,7 @@ def experts_cls():
         G.patch_gpt_oss()
     cls = M.Mxfp4GptOssExperts
     if cls.__module__ != G.__name__:
-        pytest.skip("patch_gpt_oss did not install its Mxfp4GptOssExperts")
+        pytest.skip(reason = "patch_gpt_oss left the stock Mxfp4GptOssExperts in place on this transformers")
     return cls
 
 
@@ -63,6 +63,6 @@ def test_upstream_mlp_calls_only_what_the_experts_define(experts_cls):
 
     mlp = getattr(M, "Mxfp4GptOssMLP", None)
     if mlp is None:
-        pytest.skip("this transformers routes through the module level mlp_forward")
+        pytest.skip(reason = "transformers < 5.23 has no Mxfp4GptOssMLP; its module level mlp_forward calls experts(...)")
     if "forward_routed" in inspect.getsource(mlp.forward):
         assert callable(getattr(experts_cls, "forward_routed", None))
