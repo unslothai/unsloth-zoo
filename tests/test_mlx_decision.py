@@ -190,6 +190,41 @@ def marker_checkpoint(tmp_path, monkeypatch):
     return tmp_path, lambda text: tokenizer.encode(text, add_special_tokens = False).ids, batches
 
 
+class _CompileOnlyTokenizer:
+    """tokenizers 1.x shape: settings on the Tokenizer, encode / token_to_id only after compile()."""
+
+    def __init__(self, backend):
+        self._backend = backend
+        self.truncation = backend.truncation
+        self.padding = backend.padding
+
+    _real = tokenizers.Tokenizer
+
+    @classmethod
+    def from_file(cls, path):
+        return cls(cls._real.from_file(path))
+
+    def compile(self):
+        if self.truncation is None:
+            self._backend.no_truncation()
+        if self.padding is None:
+            self._backend.no_padding()
+        return self._backend
+
+
+def test_marker_model_loads_a_compile_only_tokenizer(marker_checkpoint, monkeypatch):
+    folder, ids, batches = marker_checkpoint
+    (folder / "rl_agent_config.json").write_text(json.dumps({"head_max_len": 40}))
+    question = {"q": {"type": "noul", "instructions": "w4", "criteria": {"true": "w5 w6"}}}
+    load_decision_model(folder).answer("w1", question)
+    expected = batches[-1]["input_ids"].tolist()
+    monkeypatch.setattr(tokenizers, "Tokenizer", _CompileOnlyTokenizer)
+    model = load_decision_model(folder)
+    assert (model.cls_id, model.sep_id, model.mask_id) == (1, 2, 3)
+    model.answer("w1", question)
+    assert batches[-1]["input_ids"].tolist() == expected
+
+
 def test_marker_prompt_layout_calibration_and_head_budget(marker_checkpoint):
     import mlx.core as mx
 

@@ -607,9 +607,16 @@ class _MarkerModel(DecisionPipeline):
         # A folder holding only the network still loads, for callers that build the batches themselves.
         self.tokenizer = None
         if (folder / "tokenizer" / "tokenizer.json").is_file():
-            self.tokenizer = Tokenizer.from_file(str(folder / "tokenizer" / "tokenizer.json"))
-            self.tokenizer.no_truncation()
-            self.tokenizer.no_padding()
+            tokenizer = Tokenizer.from_file(str(folder / "tokenizer" / "tokenizer.json"))
+            if hasattr(tokenizer, "no_truncation"):
+                tokenizer.no_truncation()
+                tokenizer.no_padding()
+            else:
+                # tokenizers 1.x: settings live on the Tokenizer, encoding on its compile().
+                tokenizer.truncation = None
+                tokenizer.padding = None
+                tokenizer = tokenizer.compile()
+            self.tokenizer = tokenizer
             special = json.loads((folder / "tokenizer" / "tokenizer_config.json").read_text())
             self.mask_text = _special_token(special, "mask_token")
             self.cls_id, self.sep_id, self.mask_id = (
