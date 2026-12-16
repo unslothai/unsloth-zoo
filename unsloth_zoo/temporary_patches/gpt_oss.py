@@ -1141,6 +1141,10 @@ def patch_gpt_oss():
                 intermediate_cache3 = intermediate_cache3.reshape(*leading_shape, intermediate_cache3.shape[-1])
             return intermediate_cache3.to(input_dtype)
 
+        def forward_routed(self, hidden_states, routing_data, gather_idx, scatter_idx):
+            # transformers >= 5.23 Mxfp4GptOssMLP.forward calls this with triton_kernels routing objects.
+            return self.forward(hidden_states, routing_data, gather_idx, scatter_idx)
+
 
     patch_function(transformers.integrations.mxfp4, "Mxfp4GptOssExperts", Mxfp4GptOssExperts)
 

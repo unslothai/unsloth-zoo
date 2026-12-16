@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+
+"""transformers >= 5.23 Mxfp4GptOssMLP.forward calls experts.forward_routed; Unsloth's experts must answer it."""
+import contextlib
+import importlib.util
+import os
+import sys
+
+import pytest
+import torch
+
+if importlib.util.find_spec("triton_kernels") is None:
+    try:
+        import vllm
+
+        sys.path.append(os.path.join(os.path.dirname(vllm.__file__), "third_party"))
+    except Exception:
+        pass
+if importlib.util.find_spec("triton_kernels") is None:
+    pytest.skip("no triton_kernels", allow_module_level = True)
+
+import transformers.integrations.mxfp4 as M
+from transformers import GptOssConfig
+from unsloth_zoo.temporary_patches import gpt_oss as G
+
+
+@pytest.fixture(scope = "module")
+def experts_cls():
+    with pytest.MonkeyPatch.context() as mp:
+        # Install the class even where the hub kernels are unusable (no `kernels`, no GPU).
+        mp.setattr(G, "_mxfp4_hub_kernel_unreachable", lambda: False)
+        G.patch_gpt_oss()
+    cls = M.Mxfp4GptOssExperts
+    if cls.__module__ != G.__name__:
+        pytest.skip("patch_gpt_oss did not install its Mxfp4GptOssExperts")
+    return cls
+
+
+def test_forward_routed_runs_the_routed_forward(experts_cls, monkeypatch):
+    cfg = GptOssConfig(num_local_experts = 2, intermediate_size = 64, hidden_size = 64, num_hidden_layers = 1)
+    ex = experts_cls(cfg)
+    seen = []
+
+    def routing(self, h, routing_data, gather_idx, scatter_idx, *rest):
+        seen.append((routing_data, gather_idx, scatter_idx))
+        return h, routing_data, gather_idx, scatter_idx, None
+
+    monkeypatch.setattr(G, "torch_cuda_device", lambda device: contextlib.nullcontext())
+    monkeypatch.setattr(G, "_mxfp4_experts_routing", routing)
+    monkeypatch.setattr(G, "_ogs_native_inference_ok", lambda device, backend: False)
+    monkeypatch.setattr(G, "mxfp4_ogs_experts_forward", lambda self, h, *a: h * 2)
+    x = torch.randn(3, 64, dtype = torch.bfloat16)
+    rd, gi, si = object(), object(), object()
+    out = ex.forward_routed(x, rd, gi, si)
+    assert seen == [(rd, gi, si)]
+    assert torch.equal(out, x * 2)
+
+
+def test_upstream_mlp_calls_only_what_the_experts_define(experts_cls):
+    import inspect
+
+    mlp = getattr(M, "Mxfp4GptOssMLP", None)
+    if mlp is None:
+        pytest.skip("this transformers routes through the module level mlp_forward")
+    if "forward_routed" in inspect.getsource(mlp.forward):
+        assert callable(getattr(experts_cls, "forward_routed", None))
