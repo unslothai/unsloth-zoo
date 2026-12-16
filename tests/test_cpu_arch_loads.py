@@ -245,3 +245,71 @@ def test_reloaded_trainable_token_deltas_keep_the_added_rows(monkeypatch, tmp_pa
     with torch.no_grad():
         # The added lm_head rows were never saved (random on both sides); the base rows must match exactly.
         assert torch.allclose(model(input_ids = ids).logits[..., :64], expected, atol = 1e-5)
+
+
+def _tiny_aya_vision(path, layout, tied):
+    """A tiny Aya Vision (Llava-style) checkpoint, saved in the legacy or the transformers 5 key layout."""
+    from safetensors.torch import load_file, save_file
+    from transformers import AyaVisionConfig, AyaVisionForConditionalGeneration
+    text = dict(model_type = "cohere2", vocab_size = 128, hidden_size = 64, intermediate_size = 128,
+                num_hidden_layers = 2, num_attention_heads = 4, num_key_value_heads = 2, head_dim = 16,
+                logit_scale = 1.0, tie_word_embeddings = tied, layer_types = ["sliding_attention", "full_attention"], sliding_window = 8)
+    vision = dict(model_type = "siglip_vision_model", hidden_size = 32, intermediate_size = 64,
+                  num_hidden_layers = 1, num_attention_heads = 2, image_size = 32, patch_size = 8)
+    torch.manual_seed(0)
+    model = AyaVisionForConditionalGeneration(AyaVisionConfig(text_config = text, vision_config = vision,
+                                                               tie_word_embeddings = tied))
+    with torch.no_grad():
+        for p in model.parameters():
+            p.normal_(0, 0.2)  # norms too, so a weight left at its init value shows
+    assert (model.get_output_embeddings().weight is model.get_input_embeddings().weight) == tied
+    model.save_pretrained(path)
+    state = load_file(path / "model.safetensors")
+    legacy = {"language_model.model.": "language_model.", "language_model.lm_head.": "lm_head.",
+              "vision_tower.": "vision_tower.", "multi_modal_projector.": "multi_modal_projector."}
+    renamed = {}
+    for key, value in state.items():
+        key = key.removeprefix("model.")  # whichever layout this transformers saves, canonicalise to the legacy one
+        if key.startswith(("lm_head.", "language_model.lm_head.")):
+            key = "language_model.lm_head." + key.split("lm_head.", 1)[1]
+        elif key.startswith("language_model.") and not key.startswith("language_model.model."):
+            key = "language_model.model." + key.removeprefix("language_model.")
+        if layout == "v5":
+            for old, new in legacy.items():
+                if key.startswith(old):
+                    key = ("lm_head." if new == "lm_head." else "model." + new) + key[len(old):]
+                    break
+        renamed[key] = value.contiguous()
+    save_file(renamed, path / "model.safetensors", metadata = {"format": "pt"})
+    return model
+
+
+@pytest.mark.parametrize("tied", [True, False], ids = ["tied", "untied"])
+@pytest.mark.parametrize("layout", ["legacy", "v5"])
+def test_llava_style_checkpoint_loads_its_text_weights(monkeypatch, tmp_path, layout, tied):
+    """Aya Vision has no causal LM class; its text weights sit under language_model and must not load random."""
+    import transformers
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    pytest.importorskip("transformers.models.aya_vision")
+    full = _tiny_aya_vision(tmp_path / "aya", layout, tied)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: _StubTokenizer(128))
+    model, _ = FastCPUModel.from_pretrained(str(tmp_path / "aya"), load_in_4bit = False, dtype = torch.float32)
+    assert type(model).__name__ == "Cohere2ForCausalLM"
+    text = full.get_decoder() if hasattr(full, "get_decoder") else full.model.language_model
+    expected = {"model." + k: v for k, v in text.state_dict().items()}
+    got = model.state_dict()
+    assert set(expected) <= set(got)
+    for name, value in expected.items():
+        assert torch.equal(got[name], value), name
+    assert torch.equal(model.get_output_embeddings().weight, full.get_output_embeddings().weight)
+    assert (model.get_output_embeddings().weight is model.get_input_embeddings().weight) == tied
+    ids = torch.tensor([[1, 5, 9, 13, 17, 21]])
+    with torch.no_grad():
+        ours = model(input_ids = ids).logits
+        reference = full.eval()(input_ids = ids).logits
+    torch.testing.assert_close(ours, reference, rtol = 0, atol = 1e-4, msg = lambda m: f"text logits: {m}")
+    # The text-only save keeps the text class's own names, so it reloads without the mapping.
+    model.save_pretrained(tmp_path / "text")
+    reloaded = transformers.AutoModelForCausalLM.from_pretrained(tmp_path / "text", dtype = torch.float32)
+    for name, value in reloaded.state_dict().items():
+        assert torch.equal(value, got[name]), name

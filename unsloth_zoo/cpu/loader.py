@@ -2360,7 +2360,96 @@ def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
         if quantization_config is not None and getattr(text, "quantization_config", None) is None:
             text.quantization_config = quantization_config
         _print(f"{type(config).__name__} has no causal LM class; loading its text model ({type(text).__name__}).")
-        return AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, config = text, **kwargs)
+        if "key_mapping" in kwargs or "output_loading_info" in kwargs:
+            return AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, config = text, **kwargs)
+        model, info = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, config = text,
+                                                           output_loading_info = True, **kwargs)
+        if not _text_weights_under_language_model(info):
+            return model
+        # Llava-style checkpoints (Aya Vision, Llava, Mistral 3) keep the text weights under language_model, which
+        # the text class has no mapping for: every weight would load randomly initialised.
+        legacy = any(key.startswith("language_model.") for key in info["unexpected_keys"])
+        del model, info
+        import gc
+        gc.collect()
+        from transformers import __version__
+        from packaging.version import Version
+        # transformers 4.x prefixes every key with "model." when no stored key starts with it (the legacy layout),
+        # and refuses a key renamed onto lm_head: strip the prefix there and read lm_head separately.
+        old_prefixing = legacy and Version(__version__) < Version("5.0.0")
+        key_mapping = {r"^language_model\.model\.": ""} if old_prefixing else _TEXT_KEY_MAPPING
+        model, info = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, config = text,
+                                                           key_mapping = key_mapping, output_loading_info = True,
+                                                           **kwargs)
+        _drop_text_key_mapping(model)
+        head = model.get_output_embeddings()
+        if old_prefixing and "lm_head.weight" in info["missing_keys"] and head is not None \
+                and head.weight is not model.get_input_embeddings().weight:
+            config_kwargs = {k: v for k, v in kwargs.items() if k in ("cache_dir", "local_files_only", "subfolder")}
+            weight = _checkpoint_tensor(model_name, "language_model.lm_head.weight", token = load_kwargs.get("token"),
+                                        revision = load_kwargs.get("revision"), **config_kwargs)
+            if weight is None:
+                _print("could not read language_model.lm_head.weight: lm_head keeps its random initialisation.")
+            else:
+                with torch.no_grad():
+                    head.weight.copy_(weight)
+        return model
+
+
+# First match wins on transformers 4.x, so lm_head comes before the broader language_model prefixes.
+_TEXT_KEY_MAPPING = {
+    r"^language_model\.lm_head\.": "lm_head.",
+    r"^model\.language_model\.": "model.",
+    r"^language_model\.model\.": "model.",
+}
+
+
+def _text_weights_under_language_model(info):
+    """True when the text model's missing weights sit in the checkpoint under a language_model prefix."""
+    unexpected = set(info.get("unexpected_keys") or ())
+    for key in info.get("missing_keys") or ():
+        if key.startswith("lm_head."):
+            candidates = ("language_model." + key,)
+        elif key.startswith("model."):
+            rest = key[len("model."):]
+            candidates = ("language_model.model." + rest, "model.language_model." + rest)
+        else:
+            continue
+        if any(candidate in unexpected for candidate in candidates):
+            return True
+    return False
+
+
+def _drop_text_key_mapping(model):
+    """transformers 5.x reverses kept renamings on save: the text checkpoint keeps its own model. / lm_head. names."""
+    conversions = getattr(model, "_weight_conversions", None)
+    if not conversions:
+        return
+    ours = set(_TEXT_KEY_MAPPING) | {r"^language_model\.model\."}
+    def is_ours(conversion):
+        patterns = getattr(conversion, "source_patterns", None)
+        patterns = [patterns] if isinstance(patterns, str) else list(patterns or ())
+        return bool(patterns) and set(patterns) <= ours
+    model._weight_conversions = [conversion for conversion in conversions if not is_ours(conversion)]
+
+
+def _checkpoint_tensor(model_name, key, token = None, revision = None, subfolder = None, **hub_kwargs):
+    """One tensor from a (possibly sharded) safetensors checkpoint, local or on the Hub; None when unreadable."""
+    try:
+        import json
+        from safetensors import safe_open
+        from transformers.utils import cached_file
+
+        def resolve(filename):
+            return cached_file(model_name, filename, subfolder = subfolder or "", token = token, revision = revision,
+                               _raise_exceptions_for_missing_entries = False, **hub_kwargs)
+
+        index = resolve("model.safetensors.index.json")
+        filename = json.load(open(index))["weight_map"][key] if index else "model.safetensors"
+        with safe_open(resolve(filename), framework = "pt") as f:
+            return f.get_tensor(key)
+    except Exception:
+        return None
 
 
 def _adapter_base_model(model_name, token, revision, **hub_kwargs):
