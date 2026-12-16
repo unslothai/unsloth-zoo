@@ -505,6 +505,10 @@ def test_timings_resist_one_off_work():
 
 
 def test_a_trimmed_round_verifies_the_width_its_drafts_pay_for(monkeypatch):
+    # One import for every name (see test_a_sized_budget_yields_while_its_trees_emit_slower_than_plain_steps).
+    from unsloth_zoo.mlx.speculative import (
+        ContextDrafter, ContextRow, DraftController, RoundPlan, RowPlan, RowState, SpeculativeEngine, _CycleCosts, _Ema, mx,
+    )
     controller = DraftController(max_depth = 7, can_copy = False, full_every = 4)
     def costs(values):
         curve = controller.cycle_cost[1] = _CycleCosts()
@@ -533,7 +537,6 @@ def test_a_trimmed_round_verifies_the_width_its_drafts_pay_for(monkeypatch):
 
     if mlx_is_simulated():
         pytest.skip("the engine round below needs real mlx streams and mlx_vlm.speculative; the controller checks above ran")
-    from unsloth_zoo.mlx.speculative import ContextDrafter, ContextRow, mx
     c = DraftController(max_depth = 7, max_copy = 12, min_window = 4, probe_every = 2, probe_backoff = 8)
     c.trims, c.cycle_cost[1], s = True, _CycleCosts(), [RowState(c.new_reply(), remaining = 200)]
     [c.cycle_cost[1].observe(w, 0.02 + 0.002 * w) for w in range(2, 9) for _ in range(2)]
@@ -1666,6 +1669,12 @@ def test_a_sized_budget_hands_the_controller_poor_drafts():
 
 
 def test_a_sized_budget_yields_while_its_trees_emit_slower_than_plain_steps():
+    # One import for every name: if unsloth_zoo.mlx.speculative is re-imported after collection, a name bound at
+    # collection belongs to an older module than the engine code compares classes against.
+    from unsloth_zoo.mlx.speculative import (
+        ContextDrafter, DraftController, RoundPlan, RowPlan, RowState, SizedTreeBudget, SpeculativeEngine, _Ema,
+        _initial_tree_rows,
+    )
     controller = DraftController(max_depth = 7)
     budget = SizedTreeBudget({3: 1.0, 8: 1.3})
     engine = object.__new__(SpeculativeEngine)
@@ -1709,7 +1718,6 @@ def test_a_sized_budget_yields_while_its_trees_emit_slower_than_plain_steps():
     controller.plain_cost[1] = _Ema(0.005, 2)
     assert yields(poor)
     controller.plain_cost[1] = _Ema(0.01, 2)
-    from unsloth_zoo.mlx.speculative import ContextDrafter, _initial_tree_rows
     drafter = object.__new__(ContextDrafter)
     drafter.tree_budget, drafter.trained_depth = budget, 7
     first = SimpleNamespace(drafts = True, sampling = SimpleNamespace(temperature = 0), processors = [], cache = [],
@@ -1753,7 +1761,8 @@ def test_a_sized_budget_yields_while_its_trees_emit_slower_than_plain_steps():
 
 
 def test_plain_steps_count_toward_a_yielded_sized_budgets_next_tree_sample(monkeypatch):
-    from unsloth_zoo.mlx.speculative import SpeculativeEngine
+    # One import for every name (see test_a_sized_budget_yields_while_its_trees_emit_slower_than_plain_steps).
+    from unsloth_zoo.mlx.speculative import DraftController, RoundPlan, RowState, SizedTreeBudget, SpeculativeEngine
     budget, asked, ran = SizedTreeBudget({3: 1.0, 8: 1.3}), [], [None]
     stats = DraftController(max_depth = 7).new_reply()
     for position in range(7):
@@ -1810,6 +1819,7 @@ def test_a_controller_capped_below_the_drafters_trained_depth_keeps_its_chain():
 @pytest.mark.parametrize("mode", ["prime", "long", "no_budget", "sampled", "custom", "short"])
 def test_initial_tree_finishes_before_first_token_only_when_eligible(monkeypatch, mode):
     from unsloth_zoo.mlx import speculative as s
+    from unsloth_zoo.mlx.speculative import DraftController, RoundPlan, RowPlan, RowState, SpeculativeEngine, TreeBudget
     # rounds and the prime path need real mlx arrays and mlx-vlm's generate_step; tests/mlx_simulation stubs neither.
     if not isinstance(s.mx.array([1]).size, int) or not hasattr(pytest.importorskip("mlx_vlm.generate.ar"), "generate_step"):
         pytest.skip("needs real mlx and mlx-vlm; tests/mlx_simulation only stubs them")
