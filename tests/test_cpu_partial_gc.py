@@ -191,7 +191,6 @@ def test_selective_checkpointing_keeps_trainer_checkpointing_on(clean_env):
 @pytest.mark.parametrize("every", [None, 2])
 @pytest.mark.parametrize("supported", [True, False])
 def test_explicit_checkpoint_interval_is_left_to_the_trainer(clean_env, attr, every, supported):
-    # transformers 5.x checkpoints every n-th layer for {"every_n_layers": n}; 4.x ignores it, so the heuristic decides.
     from unsloth_zoo.cpu import trainer
     model = _model(layers = 4)
     args = _GcArgs()
@@ -212,5 +211,24 @@ def test_checkpoint_interval_probe_matches_transformers():
     import inspect
     from transformers import PreTrainedModel
     from unsloth_zoo.cpu import trainer
-    enable = getattr(PreTrainedModel, "activation_checkpointing_enable", PreTrainedModel.gradient_checkpointing_enable)
-    assert trainer._checkpoint_interval_supported() is ("every_n_layers" in inspect.signature(enable).parameters)
+    methods = [getattr(PreTrainedModel, name) for name in ("activation_checkpointing_enable", "gradient_checkpointing_enable")
+               if hasattr(PreTrainedModel, name)]
+    assert trainer._checkpoint_interval_supported() is any(
+        getattr(fn, "_unsloth_gc_kwargs", False) or "every_n_layers" in inspect.signature(fn).parameters
+        for fn in methods
+    )
+
+
+def test_checkpoint_interval_probe_recognizes_core_wrapper(monkeypatch):
+    from transformers import PreTrainedModel
+    from unsloth_zoo.cpu import trainer
+
+    def legacy(self, gradient_checkpointing_kwargs = None):
+        pass
+
+    monkeypatch.delattr(PreTrainedModel, "activation_checkpointing_enable", raising = False)
+    monkeypatch.setattr(PreTrainedModel, "gradient_checkpointing_enable", legacy, raising = False)
+    probe = trainer._checkpoint_interval_supported.__wrapped__  # avoid caching the temporary methods
+    assert not probe()
+    legacy._unsloth_gc_kwargs = True
+    assert probe()
