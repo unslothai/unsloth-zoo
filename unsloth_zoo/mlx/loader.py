@@ -11334,11 +11334,21 @@ class FastMLXModel:
                     "Train the language tower only, or use use_dora=False."
                 )
 
+        # A reloaded adapter, or this call run twice: a second wrap saves a tree that cannot be reloaded. Matched by
+        # wrapper class name, since some base architectures carry lora_a / lora_b layers of their own.
+        from .utils import iter_mlx_lora_modules
+        has_adapters = hasattr(model, "named_modules") and any(
+            type(module).__name__.startswith(("LoRA", "DoRA"))
+            for _name, module in iter_mlx_lora_modules(model)
+        )
+
         # Fast Verify's packed projections are not LoRA bases: wrap the stock layouts.
         repack = sys.modules.get(f"{__package__}.repack")
         if repack is not None:
             repack.restore_model(model)
-        if is_vlm:
+        if has_adapters:
+            print("Unsloth: Already have LoRA adapters! We shall skip this step.")
+        elif is_vlm:
             # Decide, and refuse, before anything is modified.
             _vlm_group_lora(
                 model, lora_config, target_modules, vision_flag=vision_flag,
@@ -11514,7 +11524,8 @@ class FastMLXModel:
                 _unfreeze_dora_magnitudes(model)
             _unfreeze_full_modules(_cpt_full_specs)
 
-        _apply_mlx_lora_initialization(model, init_lora_weights)
+        if not has_adapters:
+            _apply_mlx_lora_initialization(model, init_lora_weights)
         # Adapters are invisible to a cached weight fusion.
         _disable_fused_input_projections(model)
 
