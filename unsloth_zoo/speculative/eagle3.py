@@ -519,8 +519,22 @@ def save_eagle3_drafter(directory, drafter, verifier_name_or_path, speculative_t
     return directory
 
 
-def load_eagle3_drafter(directory, target_model, dtype = None, device = None):
+def _load_eagle3_weights(drafter, directory):
     from safetensors.torch import load_file
+
+    state = load_file(os.path.join(directory, "model.safetensors"))
+    missing, unexpected = drafter.load_state_dict(state, strict = False)
+    missing = [m for m in missing if not m.startswith("rotary_emb.") and m not in ("d2t", "t2d")]
+    if missing or unexpected:
+        raise ValueError(f"Unsloth: EAGLE-3 checkpoint mismatch (missing {missing[:5]}, unexpected {unexpected[:5]}).")
+    if not drafter.uses_draft_vocab:
+        drafter.d2t.zero_()
+        drafter.t2d.fill_(True)
+    drafter.lm_head.weight.requires_grad_(False)
+    return drafter
+
+
+def load_eagle3_drafter(directory, target_model, dtype = None, device = None):
     from transformers import LlamaConfig
 
     with open(os.path.join(directory, "config.json"), encoding = "utf-8") as f:
@@ -534,14 +548,7 @@ def load_eagle3_drafter(directory, target_model, dtype = None, device = None):
     drafter = Eagle3Drafter(layer_config, config["draft_vocab_size"], config["eagle_aux_hidden_state_layer_ids"],
                             target_hidden_size = config.get("target_hidden_size"),
                             norm_before_residual = config.get("norm_before_residual", False))
-    state = load_file(os.path.join(directory, "model.safetensors"))
-    missing, unexpected = drafter.load_state_dict(state, strict = False)
-    missing = [m for m in missing if not m.startswith("rotary_emb.") and m not in ("d2t", "t2d")]
-    if missing or unexpected:
-        raise ValueError(f"Unsloth: EAGLE-3 checkpoint mismatch (missing {missing[:5]}, unexpected {unexpected[:5]}).")
-    if not drafter.uses_draft_vocab:
-        drafter.t2d.fill_(True)
-    drafter.lm_head.weight.requires_grad_(False)
+    _load_eagle3_weights(drafter, directory)
     parts = resolve_text_parts(target_model)
     if device is None:
         device = parts["lm_head"].weight.device
@@ -771,6 +778,17 @@ class UnslothEagle3Trainer(Trainer):
                     logs[f"eagle3_acc_{k}"] = round(sum(s["acc"][k] * s["count"][k] for s in rows) / n, 4)
         self._eagle3_log = []
         return super().log(logs, *args, **kwargs)
+
+    def _load_from_checkpoint(self, resume_from_checkpoint, model = None):
+        if not os.path.isfile(os.path.join(resume_from_checkpoint, "model.safetensors")):
+            return super()._load_from_checkpoint(resume_from_checkpoint, model)
+        _load_eagle3_weights(model or self.model, resume_from_checkpoint)
+
+    def _load_best_model(self):
+        checkpoint = self.state.best_model_checkpoint
+        if not checkpoint or not os.path.isfile(os.path.join(checkpoint, "model.safetensors")):
+            return super()._load_best_model()
+        _load_eagle3_weights(self.model, checkpoint)
 
     def _save(self, output_dir = None, state_dict = None):
         output_dir = output_dir or self.args.output_dir
