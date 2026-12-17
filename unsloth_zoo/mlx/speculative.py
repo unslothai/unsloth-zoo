@@ -89,21 +89,35 @@ class NgramProposer:
         self.min_ngram = int(min_ngram)
         self.max_extension = int(max_extension)
         self.max_candidates = int(max_candidates)
-        self._index: dict[tuple[int, ...], list[int]] = {}
+        # Link offsets instead of retaining a tuple and list per n-gram for cyclic GC to scan.
+        self._index: dict[int, int] = {}
+        self._previous = [0] * len(self.prompt)
         n = self.min_ngram
         for end in range(n, len(self.prompt)):
-            self._index.setdefault(tuple(self.prompt[end - n : end]), []).append(end)
+            key = hash(tuple(self.prompt[end - n : end]))
+            self._previous[end] = self._index.get(key, 0)
+            self._index[key] = end
 
     def propose(self, history: Sequence[int], limit: int) -> list[int]:
         """Up to ``limit`` tokens following the best prompt match of ``history``'s tail."""
         n = self.min_ngram
         if limit <= 0 or len(history) < n:
             return []
-        candidates = self._index.get(tuple(int(token) for token in history[-n:]))
+        tail = [int(token) for token in history[-n:]]
+        end = self._index.get(hash(tuple(tail)), 0)
+        candidates = []
+        while end:
+            if self.prompt[end - n : end] == tail:
+                candidates.append(end)
+                if len(candidates) == self.max_candidates:
+                    break
+            end = self._previous[end]
         if not candidates:
             return []
+        if self.max_candidates < 0:
+            del candidates[self.max_candidates :]
         best, best_extension = None, -1
-        for end in reversed(candidates[-self.max_candidates :]):
+        for end in candidates:
             extension = 0
             while (
                 extension < self.max_extension
@@ -2873,6 +2887,35 @@ def _engine_rounds(upstream: Callable) -> Callable:
     return run_speculative_rounds
 
 
+def _sliding_prompt_chunks(chunks, final, window, positions):
+    if not final or final[0].ndim != 3:
+        return chunks
+    remaining = window - final[0].shape[1]
+    if remaining <= 0:
+        return chunks
+    lengths = []
+    for group in (*chunks, final):
+        if len(group) != len(final) or group[0].ndim != 3:
+            return chunks
+        rows = group[0].shape[1]
+        if any(
+            x.ndim != 3 or x.shape[:2] != (1, rows)
+            or x.dtype != last.dtype or x.shape[2] != last.shape[2]
+            for x, last in zip(group, final)
+        ):
+            return chunks
+        lengths.append(rows)
+    # Expanded prompts can't recover skipped rotary positions from the token count.
+    total = sum(lengths)
+    if not window < total <= positions:
+        return chunks
+    i = len(chunks) - 1
+    while remaining > lengths[i]:
+        remaining -= lengths[i]
+        i -= 1
+    return [[x[:, -remaining:] for x in chunks[i]], *chunks[i + 1:]]
+
+
 def _prompt_tail_prefill(upstream: type) -> type:
     # Chunked prefill keeps hidden states only for dflash/eagle3; MTP keeps a prompt tail.
     class SpeculativePrefill(upstream):
@@ -2884,6 +2927,11 @@ def _prompt_tail_prefill(upstream: type) -> type:
             if self.tail:
                 self.kwargs = {"return_hidden": True}
             context = getattr(drafter, "drafter", None) if isinstance(drafter, SpeculativeDraft) else None
+            self.sliding = None
+            if (isinstance(context, ContextDrafter) and context.context_rows and isinstance(drafter._request, EngineRow)
+                    and context.context_rows >= context.max_lag):
+                # Keeping a whole window preserves both the cache offset and the initial prefetch trigger.
+                self.sliding = context.context_rows, len(drafter._request.prompt)
             if isinstance(context, ContextDrafter) and context.target_language() is not None:
                 from .inference import request_layer_taps
 
@@ -2907,6 +2955,8 @@ def _prompt_tail_prefill(upstream: type) -> type:
 
             self._recorded(output)
             release_layer_taps(self)
+            if self.sliding and self.chunks:
+                self.chunks = _sliding_prompt_chunks(self.chunks, output.hidden_states, *self.sliding)
             if not self.tail or not self.chunks:
                 return super().finish(output)
             output.hidden_states = [*output.hidden_states[:-1], mx.concatenate([*self.chunks, output.hidden_states[-1]], axis = 1)]
@@ -3289,6 +3339,7 @@ class HeadRow:
 
     def __init__(self, head: nn.Module):
         self.head = head
+        self.cache_only = False
         self.tokens: list[int] = []
         self.hidden: list[mx.array] = []
         self.drafted: mx.array | None = None
@@ -3364,6 +3415,7 @@ class HeadDrafter:
 
     # Greedy heads may take their tokens from the target table's shortlist (`_ShortlistHead`) instead of a full pass.
     shortlist_head = False
+    cache_only_priming = False
 
     def __init__(self, model: nn.Module, target: nn.Module, max_lag: int = 128, prompt_tail: int | None = None):
         self.model = model
@@ -3393,6 +3445,7 @@ class HeadDrafter:
             # A tail longer than max_lag primes in max_lag pieces, as MTPDrafter does; EAGLE-3's whole prompt stays one replay.
             piece = self.max_lag if self.prompt_tail > self.max_lag else max(count, 1)
             for begin in range(0, count, piece):
+                row.cache_only = self.cache_only_priming and begin + piece < count
                 self.push(row, tokens[begin : begin + piece], hidden[begin : begin + piece])
                 self.catch_up([], [row])
         return row, []
@@ -3413,7 +3466,11 @@ class HeadDrafter:
             row.head.accept_verified_tokens(hidden, mx.array([tokens[:-1]], mx.int32), len(tokens) - 1, tokens[-1:], None, greedy = True)
             # Left lazy, the head's state would keep every replayed hidden alive.
             head = row.head
-            mx.async_eval(head.draft_eval_state() if hasattr(head, "draft_eval_state") else [head._seed_token, head._seed_hidden, *(entry.state for entry in head._cache)])
+            if row.cache_only:
+                # The next prompt piece supplies its own target hidden states and overwrites the seed.
+                mx.async_eval([entry.state for entry in head._cache])
+            else:
+                mx.async_eval(head.draft_eval_state() if hasattr(head, "draft_eval_state") else [head._seed_token, head._seed_hidden, *(entry.state for entry in head._cache)])
             replayed += len(tokens)
             row.tokens, row.hidden = [], []
         return replayed
@@ -3475,6 +3532,7 @@ def _head_replay_matches(row, replay):
 
 class _Qwen4HeadDrafter(HeadDrafter):
     shortlist_head = True
+    cache_only_priming = True
 
     def prepare_replay(self, row, hidden, tokens, count):
         """Queue a private native replay; resolve with host acceptance, or None to discard it."""
