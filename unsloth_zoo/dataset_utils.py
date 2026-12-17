@@ -3364,13 +3364,14 @@ def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_
     q = pc_ids if type(pc_ids) is list else list(pc_ids)
     n = min(len(p), len(q))
     if q[:n] == p[:n]: return n
-    i = j = _match_len(p, 0, q, 0)
+    i = j = j_lo = _match_len(p, 0, q, 0)
     deleted = False
     while realign and i < len(p) and j < len(q):
         d = _find_run(p, q[j : j + anchor], i + 1, len(p) - anchor + 1) if len(q) - j >= anchor else -1
         if d < 0:
             break
         e = _match_len(p, d, q, j)
+        j_lo = j + e
         if e > anchor and j + e < len(q) and _find_run(p, q[j + e : j + e + 1], d + e + 1, d + 2 * e - anchor + 1) >= 0:
             # A repeated anchor can straddle the span's end and match further into the run: skip to the shift lining up most.
             head = q[j : j + e + 1]
@@ -3386,7 +3387,7 @@ def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_
     kind = "deleted" if deleted else "diverge"
     if deleted and i == len(p):
         # A merged id before a header can match a later turn's end: move there only if it agrees with more of the prompt's tail.
-        ends, r =[], _find_run(q, p[-anchor:], max(j - anchor + 1, 0), len(q) - anchor + 1)
+        ends, r = [], _find_run(q, p[-anchor:], max(j - anchor + 1, 0), len(q) - anchor + 1)
         while r >= 0:
             ends.append(r + anchor)
             r = _find_run(q, p[-anchor:], r + 1, len(q) - anchor + 1)
@@ -3403,7 +3404,8 @@ def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_
     # start after the pc_ids match agreeing with most of the prompt's tail, not an earlier turn or an echo.
     tails = []
     if realign and len(p) - i >= anchor:
-        r = _find_run(q, p[-anchor:], j, len(q) - anchor + 1)
+        # A shifted skip can pass the only tail match: search from where the unshifted skip ended.
+        r = _find_run(q, p[-anchor:], j_lo, len(q) - anchor + 1)
         while r >= 0:
             tails.append(r)
             r = _find_run(q, p[-anchor:], r + 1, len(q) - anchor + 1)
