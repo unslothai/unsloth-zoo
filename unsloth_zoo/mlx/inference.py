@@ -9905,11 +9905,12 @@ _NAX_INT8_QMM_VERIFIED = {}
 _NAX_SORTED_GATHER_VERIFIED = {}
 _INT8_PREFILL_CHECKS = ContextVar("int8_prefill_checks", default = None)
 _CACHE_ONLY_TAIL = ContextVar("cache_only_tail", default = None)
+# Second fingerprints: mlx-vlm 0.8.5, which only narrows hidden-state returns to calls without layer taps.
 _CACHE_ONLY_CONTRACT = {
     "mlx_vlm.models.qwen4_exp.language": {
-        "LanguageModel.__call__": "4d6b4f4dabbc76c7", "Qwen4ExpModel.__call__": "bb8b36bfca046961",
+        "LanguageModel.__call__": ("4d6b4f4dabbc76c7", "9bfcab6f1acfd0b7"), "Qwen4ExpModel.__call__": "bb8b36bfca046961",
         "Qwen4ExpDecoderLayer.__call__": "d723f8e559fc7d10", "Qwen4ExpAttention.__call__": "e77575e6c6882401"},
-    "mlx_vlm.models.qwen3_5.language": {"LanguageModel.__call__": "5e7ac0efd62be85a"}}
+    "mlx_vlm.models.qwen3_5.language": {"LanguageModel.__call__": ("5e7ac0efd62be85a", "37228bca1902cd41")}}
 
 
 class _CacheOnlyTail:

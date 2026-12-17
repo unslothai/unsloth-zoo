@@ -6189,3 +6189,12 @@ def test_uniform_kv_quantization_leaves_nested_caches_whole_and_decodes_deepseek
     public.maybe_quantize_kv_cache([turbo], quantized_kv_start=8, kv_group_size=64, kv_bits=3.5,
                                    kv_quant_scheme="turboquant")
     assert len(turbo.caches) == 2 and all(isinstance(sub, TurboQuantKVCache) for sub in turbo.caches)
+
+
+@metal_only
+def test_prompt_step_contracts_match_the_supported_mlx_vlm():
+    # A missed fingerprint fails open: int8 cache-only declines and host-fed ids silently turn off.
+    for name in ("mlx_vlm.generate.ar", "mlx_vlm.models.qwen3_5.language", "mlx_vlm.models.qwen4_exp.language"):
+        pytest.importorskip(name)
+    assert inference._resolved_bindings(generate._CACHE_ONLY_STEP_CONTRACT, report = False) is not None
+    assert inference._resolved_bindings(inference._CACHE_ONLY_CONTRACT, report = False) is not None
