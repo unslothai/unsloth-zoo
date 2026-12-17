@@ -162,3 +162,27 @@ def test_converter_source_patch_is_idempotent_and_runs(tmp_path):
     out = subprocess.run([sys.executable, str(script)], capture_output = True, text = True, timeout = 120)
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "ok True"
+
+
+def test_piece_normalizer_metaspace_keeps_prepend_scheme(tmp_path):
+    def write(d, version, metaspace_in_pre):
+        d.mkdir()
+        meta = {"type": "Metaspace", "replacement": "\u2581", "prepend_scheme": "first", "split": False}
+        tok = {"version": version, "added_tokens": ADDED, "post_processor": None,
+               "model": {"type": "BPE", "vocab": VOCAB, "merges": []}}
+        if metaspace_in_pre: tok["pre_tokenizer"] = meta
+        else: tok["pre_tokenizer"], tok["piece_normalizer"] = None, meta
+        (d / "tokenizer.json").write_text(json.dumps(tok))
+        return SpecialVocab(d, load_merges = False, n_vocab = len(VOCAB)).metaspace_prepend_scheme \
+            if hasattr(SpecialVocab(d, load_merges = False, n_vocab = len(VOCAB)), "metaspace_prepend_scheme") else "n/a"
+    v1 = write(tmp_path / "v1", "1.0", True)
+    if v1 == "n/a":
+        pytest.skip("this gguf-py does not record metaspace prepend_scheme")
+    assert v1 == "first"
+    assert write(tmp_path / "v2a", "2.0", False) is None
+    install_gguf_tokenizers_v1_compat()
+    assert write(tmp_path / "v2b", "2.0", False) == "first"
+    # A Metaspace already in pre_tokenizer is left alone.
+    import gguf.vocab as vocab
+    tok = {"pre_tokenizer": {"type": "Metaspace", "prepend_scheme": "always"}, "piece_normalizer": {"type": "Metaspace", "prepend_scheme": "first"}}
+    assert vocab.json.loads(json.dumps(tok))["pre_tokenizer"] == tok["pre_tokenizer"]

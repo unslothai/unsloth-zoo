@@ -21,6 +21,7 @@ tokenizer a GGUF export:
   - loses tokenizer.ggml.add_bos_token / add_eos_token / add_sep_token, because TemplateProcessing entries
     are now {"ids": [1], "type_id": 0} / {"seq": "A", "type_id": 0} instead of
     {"SpecialToken": {"id": "<s>", ...}} / {"Sequence": {"id": "A", ...}};
+  - loses tokenizer.ggml.metaspace.prepend_scheme, because Metaspace moved from pre_tokenizer to piece_normalizer;
   - fails outright for SentencePiece-style BPE tokenizers (LlamaHfVocab), which assert tokenizer.is_fast while
     transformers reports is_fast False for a 1.x Rust tokenizer (no offsets).
 
@@ -81,9 +82,23 @@ def _unsloth_gguf_tokenizers_v1_compat():
             out.append(entry)
         return out
 
+    def _metaspaces(node):
+        if isinstance(node, dict):
+            if node.get("type") == "Metaspace" and "prepend_scheme" in node: yield node
+            for value in node.values(): yield from _metaspaces(value)
+        elif isinstance(node, list):
+            for value in node: yield from _metaspaces(value)
+
     def _to_v1(tokenizer):
         try:
             if not isinstance(tokenizer, dict): return tokenizer
+            # 1.x moved Metaspace from pre_tokenizer to piece_normalizer; gguf-py reads prepend_scheme from the former.
+            piece = tokenizer.get("piece_normalizer")
+            if piece and not any(True for _ in _metaspaces(tokenizer.get("pre_tokenizer"))):
+                found = next(_metaspaces(piece), None)
+                if found is not None:
+                    pre = tokenizer.get("pre_tokenizer")
+                    tokenizer["pre_tokenizer"] = {"type": "Sequence", "pretokenizers": ([pre] if isinstance(pre, dict) else []) + [dict(found)]}
             post = tokenizer.get("post_processor")
             if not isinstance(post, dict): return tokenizer
             processors = post.get("processors") if isinstance(post.get("processors"), list) else [post]
