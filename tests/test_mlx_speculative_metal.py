@@ -4735,6 +4735,38 @@ def test_a_qwen4_head_primes_a_long_tail_in_max_lag_pieces_and_holds_only_verifi
     assert len(compared) > 4 and all(compared) and any(prefetched)
 
 
+def test_qwen4_submits_only_cache_until_the_last_prompt_piece(qwen4, monkeypatch):
+    from mlx_vlm.speculative.drafters import qwen4_exp_mtp
+    from unsloth_zoo.mlx.speculative import HeadDrafter, _head_drafter
+    model, ids = qwen4
+    head = qwen4_exp_mtp.Model(qwen4_exp_mtp.ModelConfig(text_config = model.language_model.args))
+    head.set_dtype(mx.bfloat16)
+    drafter = _head_drafter(head, model, max_lag = 4)
+    hidden = mx.random.normal((1, 12, head.args.hidden_size * head.args.hc_count)).astype(mx.bfloat16)
+    submitted, submit = [], mx.async_eval
+    def record(state):
+        if isinstance(state, list):
+            submitted.append(state)
+        submit(state)
+    monkeypatch.setattr(mx, "async_eval", record)
+    for count in (12, 10, 4):
+        submitted.clear()
+        row, _ = drafter.start(ids[0][:15], hidden[:, :count], ids[0][15])
+        assert all(len(state) == len(row.head._cache) for state in submitted[:-1])
+        assert [state[0][0].shape[2] for state in submitted[:-1]] == list(range(4, count, 4))
+        assert len(submitted[-1]) == 2 + len(row.head._cache)
+        assert submitted[-1][2][0].shape[2] == count
+        assert submitted[-1][0] is row.head._seed_token and submitted[-1][1] is row.head._seed_hidden
+        assert row.head._next_position == 15
+    submitted.clear()
+    row, _ = drafter.start([], None, 0)
+    drafter.push(row, ids[0][:4], hidden[0, :4])
+    assert submitted[0][0] is row.head._seed_token
+    submitted.clear()
+    HeadDrafter(head, model, max_lag = 4, prompt_tail = 12).start(ids[0][:12], hidden, ids[0][12])
+    assert len(submitted) == 3 and all(isinstance(state[0], mx.array) for state in submitted)
+
+
 def test_a_qwen4_head_drafts_from_the_target_tables_shortlist(qwen4, monkeypatch):
     from mlx.utils import tree_map
     from mlx_vlm.speculative.drafters.qwen4_exp_mtp.config import Qwen4ExpMTPConfig
@@ -5544,6 +5576,21 @@ def test_a_context_block_projects_only_the_rows_its_sliding_layers_keep(qwen, mo
     assert projected == [23, 40] and mx.array_equal(got, expected).item()
     for a, b in zip(trimmed.cache, full.cache):
         assert a.offset == b.offset == 40 and all(mx.allclose(x, y, rtol = 2e-2, atol = 2e-2).item() for x, y in zip(a.state, b.state))
+
+
+def test_sliding_draft_prompt_capture():
+    from mlx_vlm.speculative.utils import SpeculativePrefill
+    from unsloth_zoo.mlx import speculative as S
+    context = S.ContextDrafter.__new__(S.ContextDrafter)
+    context.model, context.target_language = SimpleNamespace(config = SimpleNamespace(target_layer_ids = [0, 1])), lambda: None
+    draft, x = S.SpeculativeDraft(None, context), mx.arange(40).reshape(1, 20, 2)
+    for context.context_rows, context.max_lag, length, kept in ((8, 8, 20, 8), (8, 9, 20, 20), (8, 8, 19, 20), (None, 8, 20, 20), (8, 4, 32, 8)):
+        draft._request = S.EngineRow([], 0, range(length))
+        prefill = S._prompt_tail_prefill(SpeculativePrefill)("dflash", draft)
+        for part in (x[:, :7], x[:, 7:14], x[:, 14:19]):
+            prefill.append(SimpleNamespace(hidden_states = [part, -part]))
+        out = prefill.finish(SimpleNamespace(hidden_states = [x[:, -1:], -x[:, -1:]]))
+        assert mx.array_equal(mx.stack(out.hidden_states), mx.stack([x, -x])[:, :, -kept:]).item()
 
 
 def test_a_context_started_from_its_windows_last_rows_drafts_as_from_the_whole_prompt(qwen):

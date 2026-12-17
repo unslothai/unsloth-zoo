@@ -2227,6 +2227,12 @@ def _is_bnb_expert_stack(param):
     return get_bnb_param_type(param) == "4bit"
 
 
+def _is_packed_expert_stack(param):
+    # Left out, PEFT's v4 conversion fuses bare gate_proj / up_proj onto gate_up_proj at rank 2r (or freezes it).
+    shape = getattr(param, "_original_shape", None)
+    return getattr(param, "packed_format", None) is not None and shape is not None and len(shape) == 3
+
+
 def _moe_expert_target_parameters(model, requested, layers = None, pattern = None, exclude_modules = None):
     """target_parameters for stacked expert weights named by requested MLP leaves; target_modules cannot reach them."""
     regex = requested if isinstance(requested, str) and requested not in _MOE_MLP_LEAVES else None
@@ -2245,8 +2251,8 @@ def _moe_expert_target_parameters(model, requested, layers = None, pattern = Non
         if isinstance(module, torch.nn.Linear) or module_name.rsplit(".", 1)[-1] != "experts":
             continue
         for param_name, param in module.named_parameters(recurse = False):
-            # Other packed / low-bit stacks (GGUF blocks, fp8) cannot take a ParamWrapper delta.
-            if _is_bnb_expert_stack(param) or (
+            # Other low-bit stacks (plain float8 / float4 tensors) cannot take a ParamWrapper delta.
+            if _is_bnb_expert_stack(param) or _is_packed_expert_stack(param) or (
                 param.dim() >= 3 and param.is_floating_point() and not _is_low_bit_float(param.dtype)
             ):
                 stacked.setdefault(param_name, []).append((module_name, param_name))

@@ -404,3 +404,41 @@ def test_regex_naming_expert_paths_trains_those_stacks(arch, parent, target, lea
                  if ".lora_A" in n and "experts" not in n}
     assert attention == ({f"model.layers.{i}.self_attn.{p}" for i in (0, 1) for p in ("q_proj", "v_proj")}
                          if target == _EXPERT_REGEX else set())
+
+
+def _lora_shapes(model):
+    return {name: (tuple(m.lora_A["default"].weight.shape), tuple(m.lora_B["default"].weight.shape))
+            for name, m in _expert_wrappers(model).items()}
+
+
+@pytest.mark.parametrize("packed_leaves", [("gate_up_proj", "down_proj"), ("gate_up_proj",)])
+def test_packed_expert_stacks_take_the_float_stack_rank(packed_leaves):
+    import transformers
+    from transformers import AutoModelForCausalLM
+    from unsloth_zoo.packed_experts import quantize_experts_mxfp8
+
+    config = transformers.Qwen3MoeConfig(vocab_size = 128, hidden_size = 32, num_attention_heads = 4,
+                                         num_key_value_heads = 2, head_dim = 8, num_hidden_layers = 2,
+                                         max_position_embeddings = 64, tie_word_embeddings = False,
+                                         intermediate_size = 64, moe_intermediate_size = 32, num_experts = 4,
+                                         num_experts_per_tok = 2)
+
+    def model():
+        torch.manual_seed(0)
+        out = AutoModelForCausalLM.from_config(config, dtype = torch.float32)
+        if not any(p.dim() == 3 for n, p in out.named_parameters() if "experts" in n):
+            pytest.skip(reason = "transformers keeps per-expert Linears here, which PEFT reaches by module name")
+        return out
+
+    want = _lora_shapes(_peft(model()))
+    assert sorted(want) == [f"model.layers.{i}.mlp.experts.{leaf}" for i in (0, 1) for leaf in ("down_proj", "gate_up_proj")]
+    packed = model()
+    for layer in packed.model.layers:
+        for leaf in packed_leaves:
+            stack = quantize_experts_mxfp8(getattr(layer.mlp.experts, leaf).detach(), torch.float32)
+            assert stack.packed_format == "mxfp8"
+            setattr(layer.mlp.experts, leaf, stack)
+    packed = _peft(packed)
+    assert _lora_shapes(packed) == want
+    config = packed.peft_config["default"]
+    assert not config.rank_pattern and not config.alpha_pattern
