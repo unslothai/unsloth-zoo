@@ -666,7 +666,6 @@ _PACKED_NVFP4_COMPANION_SUFFIXES = (
 
 
 def _is_packed_nvfp4_linear(module) -> bool:
-    """True for a live packed NVFP4 / on-the-fly FP4 linear (`weight_packed` + `weight_scale` + `weight_global_scale`)."""
     if module is None:
         return False
     params = getattr(module, "_parameters", None)
@@ -1113,7 +1112,6 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
             new_keys = expand_module_keys(name, module, set())
             for key in new_keys:
                 if not key.endswith((".weight", ".bias")):
-                    # Drop quantized sub-keys (".weight.") and packed NVFP4 scale companions; keep gate_tanh, embedding etc
                     if ".weight." in key or (
                         _is_packed_nvfp4_linear(module)
                         and key.endswith(_PACKED_NVFP4_COMPANION_SUFFIXES)

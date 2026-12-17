@@ -29,7 +29,6 @@ def _make_packed_nvfp4_linear(out_features = 32, in_features = 64, mxfp4 = False
         0, 256, (out_features, in_features // 2), generator = g, dtype = torch.uint8
     )
     if mxfp4:
-        # On-the-fly MXFP4 stores E8M0 powers of two as bf16 group scales with global_scale = 1.0.
         exps = torch.randint(-3, 3, (out_features, in_features // 16), generator = g)
         scale = torch.exp2(exps.to(torch.float32)).to(torch.bfloat16)
         global_scale = torch.ones((1,), dtype = torch.float32)
