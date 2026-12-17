@@ -1604,12 +1604,28 @@ def test_a_tree_round_verifies_the_width_its_budget_sizes_from_its_lattice_and_k
     assert all(sorted(nodes[rank - 1][1] for rank in ranks) == list(range(1, len(ranks) + 1)) for nodes, (_, ranks) in zip(seen, observed))
 
 
-def test_load_warms_pending_and_empty_sliding_history():
-    from unsloth_zoo.mlx.speculative import _warm_draft_depths
-    seen, row = [], SimpleNamespace(features = [])
+@pytest.mark.parametrize("context_rows, contexts", [(None, [1]), (12, [1, 12]), (8192, [1, 4096])])
+def test_load_warms_pending_and_empty_sliding_history(context_rows, contexts, monkeypatch):
+    from mlx_vlm.models import cache
+    from unsloth_zoo.mlx import generate, inference, speculative as S
+
+    monkeypatch.setattr(inference, "_verify_nax_gpu", lambda: True)
+    monkeypatch.setattr(inference, "fast_verify_enabled", lambda model: True)
+    monkeypatch.setattr(inference, "lane_tile_rows", lambda model: 0)
+    monkeypatch.setattr(generate, "generation_mode", lambda *args, **kwargs: contextlib.nullcontext())
+    monkeypatch.setattr(cache, "make_prompt_cache", lambda model: [])
+    seen, starts, row = [], [], SimpleNamespace(features = [])
     block = lambda r, n: seen.append((n, bool(r.features))) or r.features.clear() or mx.array(n)
-    _warm_draft_depths(Mock(context_rows = 12, start = lambda *a: (row, []), _block = block), [1], mx.zeros((1, 3, 8)), 2, 3, False)
-    assert seen[-6:] == [(n, pending) for n in range(1, 4) for pending in (True, False)]
+    start = lambda prompt, hidden, pending: starts.append(hidden.shape[1]) or (row, [])
+    drafter = SimpleNamespace(context_rows = context_rows, start = start, _block = block, capture = {},
+                              max_depth = 3, trained_depth = 3, extended_depth = 3, sized_trees = False)
+    lm = Mock(return_value = SimpleNamespace(logits = mx.zeros((1, 1, 8)), hidden_states = [mx.zeros((1, 3, 8))]))
+    lm._unsloth_warm_drafter = lambda: drafter
+    monkeypatch.setattr(S, "SpeculativeEngine", lambda *args: Mock(_exact = True, lm = lm, controller = args[1],
+                                                                  _stream = mx.default_stream(mx.gpu), _round = lambda *a: None))
+    S.warm_speculative_rounds(SimpleNamespace(language_model = lm))
+    assert starts == contexts and seen[:3] == [(n, False) for n in range(1, 4)]
+    assert seen[3:] == ([(n, pending) for n in range(1, 4) for pending in (True, False)] if context_rows else [])
 
 
 def test_load_warms_the_tree_widths_of_a_target_whose_rows_match_their_paths(qwen_4bit, monkeypatch):
