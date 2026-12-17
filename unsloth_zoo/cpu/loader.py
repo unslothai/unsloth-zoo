@@ -1639,9 +1639,7 @@ class FastCPUModel:
             tokenizer.pad_token = tokenizer.eos_token
         # for_inference / for_training flip its padding side, as the GPU path does.
         model._saved_temp_tokenizer = tokenizer
-        # Added tokens can occupy spare vocabulary rows without a resize. PEFT then
-        # saves only the selected token deltas, even on a dense or bitsandbytes base.
-        # Keep the existing tokenizer key for compatibility with GGUF adapters.
+        # Spare-row tokens skip the resize, so sparse adapters lack their init; GGUF keeps its older key.
         model._unsloth_added_rows = []
         model._unsloth_added_rows_key = "unsloth_gguf_added_rows" if kwargs.get("gguf_file") else "unsloth_added_rows"
         if adapter_name is None and isinstance(getattr(tokenizer, "init_kwargs", None), dict):
