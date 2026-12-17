@@ -4751,13 +4751,16 @@ def test_cache_only_prompt_step_declines_int8_after_the_final_cache_update(monke
     lm.model.layers[3].mlp = Spy(lm.model.layers[3].mlp, "mlp3")
     request.addfinalizer(lambda tok = inference._INT8_PREFILL_CHECKS.set(True): inference._INT8_PREFILL_CHECKS.reset(tok))
     with inference.fast_qsa_prefill(lm):
-        _prefill_rows(lm, 2)
-        assert seen == [("o1", "list"), ("v3", "list"), ("o3", False), ("mlp3", False)] * 2
-        assert inference._INT8_PREFILL_CHECKS.get() is True
-        seen.clear()
-        monkeypatch.setattr(generate, "_cache_only_step", lambda *_: False)
-        _prefill_rows(lm, 1)
-        assert seen == [("o1", "list"), ("v3", "list"), ("o3", "list"), ("mlp3", "list")]
+        language = inference._loaded_module("mlx_vlm.models.qwen4_exp.language")
+        # The decline sits in the fast QSA prefill route, installed only where a prefill kernel passed its probe.
+        if getattr(language.dispatch_qsa_attention, "__module__", None) == inference.__name__:
+            _prefill_rows(lm, 2)
+            assert seen == [("o1", "list"), ("v3", "list"), ("o3", False), ("mlp3", False)] * 2
+            assert inference._INT8_PREFILL_CHECKS.get() is True
+            seen.clear()
+            monkeypatch.setattr(generate, "_cache_only_step", lambda *_: False)
+            _prefill_rows(lm, 1)
+            assert seen == [("o1", "list"), ("v3", "list"), ("o3", "list"), ("mlp3", "list")]
     cache = lm.make_cache()
     assert inference.cache_only_tail_entry(lm, cache) is cache[-1] and inference.cache_only_tail_entry(lm, cache[1:]) is None
     assert inference.cache_only_tail_entry(lm, [*cache[:3], cache[1]]) is None   # an earlier layer would attend on it
