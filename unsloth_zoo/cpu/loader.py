@@ -605,7 +605,6 @@ def _drop_reverse_fp8_conversions(model):
 
 
 def _parse_dtype(dtype):
-    """A torch dtype, or None, from a dtype or its name; raises on anything else."""
     if isinstance(dtype, str):
         # torch's dtype names are lowercase, so "Float32" must not fall through to the default.
         resolved = getattr(torch, dtype.strip().lower().removeprefix("torch."), None)

@@ -69,7 +69,6 @@ def _load(dtype, **kwargs):
 
 @pytest.mark.parametrize("dtype", ["Float32", "torch.float32", torch.float32])
 def test_float32_request_loads_and_marks_float32(dtype):
-    # Generated trainers read the marker by presence to keep a float32 request out of autocast.
     model = _load(dtype)
     assert model.dtype == torch.float32
     assert model._unsloth_user_float32 is True
