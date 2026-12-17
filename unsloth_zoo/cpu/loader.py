@@ -3330,7 +3330,14 @@ def _stream_merge_source(model, table_keys = None, token_tables = None):
             table = module.modules_to_save[active[0]]
             # PEFT's SEQ_CLS adapter also saves the trained reward head under its active adapter.
             score_head = _is_sequence_classifier(hf) and path in ("score", "classifier")
-            if not ((module is hf.get_input_embeddings() and type(table) is torch.nn.Embedding)
+            # A trained RMSNorm is a separate copy too. Only accept a stock leaf whose single
+            # scale vector can be written back under the original name without a layout change.
+            norm = (type(table) is type(module.original_module)
+                    and type(table).__module__.startswith("transformers.models.")
+                    and type(table).__name__.endswith("RMSNorm") and not table._modules
+                    and isinstance(getattr(table, "weight", None), torch.nn.Parameter)
+                    and table.weight.ndim == 1 and table.weight.shape == module.original_module.weight.shape)
+            if not (norm or (module is hf.get_input_embeddings() and type(table) is torch.nn.Embedding)
                     or ((score_head or module is hf.get_output_embeddings())
                         and type(table) is torch.nn.Linear and table.bias is None)):
                 return None
