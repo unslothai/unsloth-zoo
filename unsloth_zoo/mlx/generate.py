@@ -3108,11 +3108,28 @@ def _host_ids_forward(model, rows, start, inputs, /, *args, **kwargs):
     return model(inputs, *args, **kwargs)
 
 
+def _qsa_verdict_keys() -> tuple:
+    from .inference import _QSA_FUSED_VERDICTS, _QSA_VERDICTS
+    return frozenset(_QSA_VERDICTS), frozenset(_QSA_FUSED_VERDICTS)
+
+
+def _forget_qsa_verdicts(kept) -> None:
+    """Drop QSA verdicts first recorded after ``kept``: they may have probed a cache a discarded chunk wrote."""
+    from .inference import _QSA_FUSED_VERDICTS, _QSA_LOCK, _QSA_VERDICTS
+
+    with _QSA_LOCK:
+        for table, keys in zip((_QSA_VERDICTS, _QSA_FUSED_VERDICTS), kept):
+            for key in [key for key in table if key not in keys]:
+                table.pop(key, None)
+
+
 def _discard_int8_hold(batch, held = None) -> None:
     held = held or (vars(batch).pop("_unsloth_int8_held", None) if batch is not None else None)
     if held is not None:
         _roll_back_int8(batch.prompt_cache, *held[1:3])
         vars(batch).update(held[3])
+        if len(held) > 4:
+            _forget_qsa_verdicts(held[4])
         batch._unsloth_discards = getattr(batch, "_unsloth_discards", 0) + 1
 
 
@@ -3169,8 +3186,8 @@ def _row_prefill_batch_class(base):
                 host = (ids, ids.tolist(), 0) if _host_ids_step(self, base) else None
             guarded = _INT8_PREFILL_CHECKS.get() is True
             cache_only = guarded and _cache_only_step(self, base)
-            # Prefix-cache bookkeeping and a row's quantized cache are not rolled back; a chunk read late must not be
-            # the first to check the long-prompt kernels (QSA block selection), whose verdicts no rollback undoes.
+            # Prefix-cache bookkeeping and a row's quantized cache are not rolled back; a chunk read late should not be
+            # the first to check the long-prompt kernels (QSA block selection); a discard drops verdicts recorded since.
             unread = [] if (cache_only and getattr(self, "_apc_coordinator", None) is None
                             and getattr(self, "_apc_manager", None) is None
                             and (row is None or row.quantize is None)
@@ -3178,6 +3195,7 @@ def _row_prefill_batch_class(base):
             before = None if unread is None else {
                 name: dict(value) if name == "_prompt_kwargs" else value
                 for name, value in vars(self).items() if name in _PROMPT_STEP_FIELDS}
+            verdicts = None if unread is None else _qsa_verdict_keys()
             if guarded or host is not None:
                 model = self.model
                 if guarded:
@@ -3189,7 +3207,7 @@ def _row_prefill_batch_class(base):
             try:
                 processed = super().prompt_step()
             except BaseException:
-                _discard_int8_hold(self, held or (unread and (*unread[0], before)))
+                _discard_int8_hold(self, held or (unread and (*unread[0], before, verdicts)))
                 raise
             finally:
                 self.prefill_step_size = given
@@ -3204,8 +3222,8 @@ def _row_prefill_batch_class(base):
             self._unsloth_prefilled += processed
             if unread:   # a checkpoint or the turn to decode reads the cache
                 if (row is None or self._unsloth_done + processed not in row.lengths) and self.needs_processing():
-                    self._unsloth_int8_held = (*unread[0], before)
-                elif not self._unsloth_checked((*unread[0], before)):
+                    self._unsloth_int8_held = (*unread[0], before, verdicts)
+                elif not self._unsloth_checked((*unread[0], before, verdicts)):
                     return self._unsloth_native()
             if processed and row is not None:
                 if row.quantize is not None:
