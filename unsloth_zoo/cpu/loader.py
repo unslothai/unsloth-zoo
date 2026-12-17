@@ -1860,11 +1860,7 @@ class FastCPUModel:
                 # The stacks stay frozen, but PEFT's transformers v5 MoE conversion would map the bare MLP
                 # leaves back onto them (a ParamWrapper that rejects lora_dropout / DoRA). Keep only the
                 # real dense / shared projections, as parent-qualified suffixes so layer filters still work.
-                leaves = _MOE_MLP_LEAVES.intersection(target_modules)
-                if leaves:
-                    live = {".".join(name.split(".")[-2:]) for name, _ in model.named_modules()
-                            if name.rsplit(".", 1)[-1] in leaves}
-                    target_modules = [t for t in target_modules if t not in leaves] + sorted(live)
+                target_modules = _qualified_leaves(model, target_modules, _MOE_MLP_LEAVES)
                 if not target_modules:
                     raise ValueError(
                         f"Unsloth: {', '.join(blockers)} cannot apply to the stacked MoE expert weights "
@@ -1882,6 +1878,19 @@ class FastCPUModel:
             # selected layers by full name, as the GPU get_peft_model does.
             kwargs["target_parameters"] = _cpu_layer_parameters(
                 model, kwargs["target_parameters"], layers_to_transform, layers_pattern)
+        mapping = _peft_expert_target_mapping(model) if mlp and layers_to_transform is not None and \
+            isinstance(target_modules, list) and not kwargs.get("layer_replication") else {}
+        # Routers (gate -> gate.weight) are left to PEFT.
+        converted = [t for t in target_modules if isinstance(t, str) and t in mapping and
+                     not mapping[t].endswith(".weight")] if mapping else []
+        if converted and kwargs.get("finetune_language_layers", True):
+            # PEFT's MoE conversion turns these bare names into suffix target_parameters that reach every layer.
+            # Name what they convert to inside the selected layers, and keep the names only on real modules.
+            in_layers = _cpu_layer_parameters(
+                model, sorted({mapping[t] for t in converted}), layers_to_transform, layers_pattern) or []
+            kwargs["target_parameters"] = list(dict.fromkeys([*(kwargs.get("target_parameters") or []), *in_layers])) \
+                or kwargs.get("target_parameters")
+            target_modules = _qualified_leaves(model, target_modules, converted)
         if not attention and not mlp and target_modules != "all-linear":
             raise RuntimeError(
                 "Unsloth: No modules to finetune - please select to finetune the attention and/or the mlp modules!"
@@ -2193,6 +2202,16 @@ def _cpu_layer_parameters(model, targets, layers, pattern):
                     selected.append(name)
                 break
     return selected or None
+
+
+def _qualified_leaves(model, target_modules, leaves):
+    """target_modules with the bare `leaves` replaced by parent-qualified suffixes of the modules that exist, so
+    PEFT's MoE conversion cannot map them onto expert stacks and layers_to_transform still applies."""
+    leaves = set(leaves).intersection(target_modules)
+    if not leaves:
+        return target_modules
+    live = {".".join(name.split(".")[-2:]) for name, _ in model.named_modules() if name.rsplit(".", 1)[-1] in leaves}
+    return [t for t in target_modules if t not in leaves] + sorted(live)
 
 
 _MOE_MLP_LEAVES = frozenset(("gate_proj", "up_proj", "down_proj", "gate_up_proj"))
