@@ -9269,6 +9269,182 @@ def _moe_combine_verified(dtype, top_k, width):
     return True
 
 
+# Below 4 routes per expert, MLX 0.32.5's sorted gather still uses qmv_fast.
+# Reuse each weight read for up to four such dots, without changing their lane sums.
+_SHORT_Q8_VERDICTS = {}
+_SHORT_Q8_MAP = r"""
+  // One workgroup for the whole prompt. Only the work assignment is unordered:
+  // both projections store to the original route, so the weighted sum stays in slot order.
+  threadgroup atomic_uint counts[256];
+  threadgroup atomic_uint tiles;
+  threadgroup uint offsets[256];
+  const uint i = thread_index_in_threadgroup;
+  if (i < 256) atomic_store_explicit(&counts[i], 0, memory_order_relaxed);
+  if (i == 0) atomic_store_explicit(&tiles, 0, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint routes = inds_shape[1] * 8;
+  uint e = 0, rank = 0;
+  if (i < routes) {
+    e = inds[i];
+    rank = atomic_fetch_add_explicit(&counts[e], 1, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (i < 256) {
+    const uint n = atomic_load_explicit(&counts[i], memory_order_relaxed);
+    if (n) offsets[i] = atomic_fetch_add_explicit(&tiles, (n + 3) / 4, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (i == 0) records[0] = atomic_load_explicit(&tiles, memory_order_relaxed);
+  if (i < routes) {
+    const uint h = 1 + (offsets[e] + rank / 4) * 6;
+    if (rank % 4 == 0) {
+      records[h] = e;
+      records[h + 1] = min(4u, atomic_load_explicit(&counts[e], memory_order_relaxed) - rank);
+    }
+    records[h + 2 + rank % 4] = i;
+  }
+"""
+
+_SHORT_Q8_HEADER = r"""
+template <int K, int N, int OUT, int TOP, int ROWS>
+inline void short_q8_rows(const device bfloat* x, const device uint* record, const device uchar* w,
+                          const device bfloat* scales, const device bfloat* biases, device bfloat* y,
+                          uint row, uint lane) {
+  const uint expert = record[0];
+  float acc[ROWS][OUT] = {};
+  for (uint start = lane * 8; start < K; start += 256) {
+    float values[ROWS][8], sums[ROWS] = {};
+    for (int i = 0; i < ROWS; ++i) {
+      const uint offset = record[2 + i] / TOP * K + start;
+      for (int j = 0; j < 8; ++j) {
+        values[i][j] = float(x[offset + j]);
+        sums[i] += values[i][j];
+      }
+    }
+    for (int o = 0; o < OUT; ++o) {
+      const uint offset = ((expert * N + row + o) * K + start);
+      const float scale = float(scales[offset / 64]), bias = float(biases[offset / 64]);
+      float weights[8];
+      for (int j = 0; j < 8; ++j) weights[j] = float(w[offset + j]);
+      for (int i = 0; i < ROWS; ++i) {
+        float dot = 0;
+        for (int j = 0; j < 8; ++j) dot += values[i][j] * weights[j];
+        acc[i][o] += scale * dot + sums[i] * bias;
+      }
+    }
+  }
+  for (int i = 0; i < ROWS; ++i) {
+    for (int o = 0; o < OUT; ++o) {
+      const float sum = simd_sum(acc[i][o]);
+      if (lane == 0) y[record[2 + i] * N + row + o] = bfloat(sum);
+    }
+  }
+}
+"""
+
+
+@functools.cache
+def _short_q8_kernels():
+    mapping = mx.fast.metal_kernel(name = "unsloth_short_q8_map", input_names = ["inds"],
+                                   output_names = ["records"], source = _SHORT_Q8_MAP)
+    source = """
+      const uint tile = thread_position_in_grid.y;
+      if (tile >= records[0]) return;
+      const device uint* record = records + 1 + tile * 6;
+      const uint row = (thread_position_in_grid.x / 32) * OUT;
+    """ + "\n".join(
+        f"if (record[1] == {n}) short_q8_rows<K, N, OUT, TOP, {n}>(x, record, (const device uchar*)w, "
+        "scales, biases, y, row, thread_index_in_simdgroup);" for n in range(1, 5))
+    project = mx.fast.metal_kernel(name = "unsloth_short_q8_project", header = _SHORT_Q8_HEADER, source = source,
+                                   input_names = ["x", "records", "w", "scales", "biases"], output_names = ["y"])
+    return mapping, project
+
+
+def _short_q8_map(inds):
+    mapping, _ = _short_q8_kernels()
+    routes = inds.size
+    threads = max(256, (routes + 31) // 32 * 32)
+    # Each active expert needs one record, then four more routes per additional record.
+    capacity = min(routes, 256 + max(0, routes - 256) // 4)
+    records, = mapping(inputs = [inds], grid = (threads, 1, 1), threadgroup = (threads, 1, 1),
+                       output_shapes = [(1 + 6 * capacity,)], output_dtypes = [mx.uint32])
+    return records, capacity
+
+
+def _short_q8_rows(x, inds, gate_up, down, activation):
+    records, capacity = _short_q8_map(inds)
+    _, project = _short_q8_kernels()
+
+    def linear(a, weights, out, top):
+        n = weights[0].shape[1]
+        return project(inputs = [a, records, *weights], grid = (32 * n // out, capacity, 1), threadgroup = (64, 1, 1),
+                       template = [("K", a.shape[-1]), ("N", n), ("OUT", out), ("TOP", top)],
+                       output_shapes = [(inds.size, 1, n)], output_dtypes = [a.dtype])[0]
+
+    gate, up = mx.split(linear(x, gate_up, 4, 8), 2, axis = -1)
+    return linear(activation(up, gate), down, 2, 1)
+
+
+def _short_q8_probe(mlp, x, inds, run):
+    _staged_ready()
+    native = mlp.sorted_experts(x, inds)
+    if native is None:
+        return False
+    rows, inverse = native
+    try:
+        return _settled(bool(mx.array_equal(rows[inverse].view(mx.uint16), run().view(mx.uint16))))
+    except (AttributeError, RuntimeError, TypeError, ValueError) as error:
+        _unless_failed_buffer(error)
+        return False
+
+
+@functools.cache
+def _short_q8_supported():
+    return (mx.__version__ == "0.32.5" and mx.metal.is_available()
+            and mx.device_info().get("device_name") == "Apple M4 Max")
+
+
+def _short_q8_prefill(block, experts, x, inds, scores):
+    """Short single-prompt Qwen prefill on the measured Metal dispatch only."""
+    if (x.ndim != 3 or x.shape[0] != 1 or not 9 <= x.shape[1] < 128 or x.shape[-1] != 2048
+            or inds.shape != (1, x.shape[1], 8) or inds.dtype != mx.uint32 or scores.shape != inds.shape
+            or x.dtype != mx.bfloat16 or scores.dtype != x.dtype or mx.default_device() != mx.gpu
+            or not _short_q8_supported()
+            or "_unsloth_speculative_call" in vars(block) or _SCOPED_MOE_TRACE.get()):
+        return None
+    mlp = block.switch_mlp
+    pack = _moe_gate_up_pack(mlp)
+    if (pack is None or type(pack) is not _PackedMoEGateUp or not pack.matches(mlp)
+            or type(mlp) not in _MOE_GENERATED_CALLS or not callable(getattr(type(mlp), "sorted_experts", None))
+            or pack.metadata != (64, 8, "affine") or experts.base.__module__ != "mlx_lm.models.switch_layers"):
+        return None
+    down = mlp.down_proj
+    tensors = experts._tensors(block, x)
+    if (tensors is None or type(down) is not experts.projection_type or down.training
+            or down.trainable_parameters() or (down.group_size, down.bits, down.mode) != pack.metadata):
+        return None
+    gate_up, output = _projection_tensors(pack.arrays), tensors[2]
+    if (any(_projection(w, "affine", 64, 8, x.dtype, k) != (n, 1) or w[0].shape[0] != 256
+            for w, k, n in ((gate_up, 2048, 1024), (output, 512, 2048)))
+            or not _moe_combine_verified(x.dtype, 8, 2048)):
+        return None
+
+    def run():
+        return _short_q8_rows(x, inds, gate_up, output, mlp.activation)
+
+    if experts.base not in _SHORT_Q8_VERDICTS:
+        matches = _first_use(_short_q8_probe, mlp, x, inds, run)
+        if matches is None:
+            return None
+        _SHORT_Q8_VERDICTS[experts.base] = matches
+        if not matches:
+            logger.warning("Grouped 8-bit prefill did not match the sorted experts. Keeping the sorted path.")
+    if _SHORT_Q8_VERDICTS[experts.base]:
+        return _run_moe_combine(run(), mx.arange(inds.size, dtype = mx.uint32), scores)
+    return None
+
+
 def _fused_moe_combine(switch_mlp, x, inds, scores):
     """The routed experts' weighted sum read from their sorted rows, or None for the native chain."""
     if (not callable(getattr(type(switch_mlp), "sorted_experts", None))
@@ -9329,6 +9505,10 @@ def _qwen3_5_moe_call(native, scaled_shared, top_k_norm):
             out = experts(self, x, inds, scores, shared_scale, shared_y)
             if out is not None:
                 return out
+        elif experts is not None and logits.shape[-1] == 256:
+            y = _short_q8_prefill(self, experts, x, inds, scores)
+            if y is not None:
+                return y + shared_scale * shared_y
         y = _fused_moe_combine(self.switch_mlp, x, inds, scores)
         if y is None:
             y = (self.switch_mlp(x, inds) * scores[..., None]).sum(axis = -2)

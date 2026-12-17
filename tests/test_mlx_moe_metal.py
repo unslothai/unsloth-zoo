@@ -2562,3 +2562,61 @@ def test_clearing_the_gate_up_kernel_cache_clears_the_strided_variants():
     builder.cache_clear()
     assert fusion._strided_gate_up_kernel.cache_info().currsize == 0
     assert builder.unsloth_upstream.cache_info().currsize == 0
+
+
+def test_short_q8_map_covers_each_slot_once():
+    for rows in (9, 31, 32, 33, 64, 127):
+        routes = rows * 8
+        # Every active expert gets a singleton, then one further tile per four routes.
+        full = list(range(min(routes, 256))) + [i // 4 for i in range(routes - 256)]
+        for ids in (full, [255] * routes, [i % 17 for i in range(routes)]):
+            records, capacity = fusion._short_q8_map(mx.array(ids, mx.uint32).reshape(1, rows, 8))
+            live, *table = records.tolist()
+            assert live == sum((count + 3) // 4 for count in np.bincount(ids)) <= capacity
+            slots = []
+            for h in range(0, live * 6, 6):
+                expert, count = table[h:h + 2]
+                assert 1 <= count <= 4
+                for slot in table[h + 2:h + 2 + count]:
+                    assert ids[slot] == expert
+                    slots.append(slot)
+            assert sorted(slots) == list(range(routes))
+
+
+@pytest.mark.skipif(mx.__version__ != "0.32.5" or fusion._gpu_generation() < 15, reason = "MLX 0.32.5 on M3 or later")
+def test_short_q8_prefill_matches_sorted_experts_and_falls_back(monkeypatch):
+    _skip_unless_gate_up_resolves(lm_qwen)
+    block = _expert_block(lm_qwen, (8, "affine", 64), mx.bfloat16, (2048, 512), 256)
+    block.freeze()
+    xs = [mx.random.normal((1, rows, 2048)).astype(mx.bfloat16) for rows in (8, 9, 63, 127, 128)]
+    calls, run = [], fusion._short_q8_rows
+
+    def counted(x, *args):
+        calls.append(x.shape[1])
+        return run(x, *args)
+
+    monkeypatch.setattr(fusion, "_short_q8_rows", counted)
+    monkeypatch.setattr(fusion, "_short_q8_supported", lambda: True)
+    monkeypatch.setattr(fusion, "_SHORT_Q8_VERDICTS", {})
+    with fusion.fused_moe_gate_up(block), fusion.fused_moe_router(block):
+        expected = [block(x) for x in xs]
+        mx.eval(expected)
+        assert not calls
+        with fusion.fused_moe_routed_experts(block):
+            for x, ref in zip(xs, expected):
+                _identical(block(x), ref)
+            assert calls == [9, 9, 63, 127]  # first use checks every uncombined slot
+            calls.clear()
+            with monkeypatch.context() as unsupported:
+                unsupported.setattr(fusion, "_short_q8_supported", lambda: False)
+                _identical(block(xs[1]), expected[1])
+            with monkeypatch.context() as changed:
+                changed.setattr(block.switch_mlp.down_proj, "_training", True)
+                _identical(block(xs[1]), expected[1])
+            assert not calls
+            fusion._SHORT_Q8_VERDICTS.clear()
+            with monkeypatch.context() as bad:
+                bad.setattr(fusion, "_short_q8_rows", lambda *args: counted(*args) + 1)
+                _identical(block(xs[1]), expected[1])
+            _identical(block(xs[2]), expected[2])
+            assert calls == [9]  # a mismatch disables the kernel for subsequent lengths
