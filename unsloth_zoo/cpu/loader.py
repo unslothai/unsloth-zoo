@@ -1639,8 +1639,11 @@ class FastCPUModel:
             tokenizer.pad_token = tokenizer.eos_token
         # for_inference / for_training flip its padding side, as the GPU path does.
         model._saved_temp_tokenizer = tokenizer
-        if kwargs.get("gguf_file"):
-            model._unsloth_gguf_added_rows = []
+        # Spare-row tokens skip the resize, so sparse adapters lack their init; GGUF keeps its older key.
+        model._unsloth_added_rows = []
+        model._unsloth_added_rows_key = "unsloth_gguf_added_rows" if kwargs.get("gguf_file") else "unsloth_added_rows"
+        if adapter_name is None and isinstance(getattr(tokenizer, "init_kwargs", None), dict):
+            tokenizer.init_kwargs.pop(model._unsloth_added_rows_key, None)
         if getattr(model.config, "pad_token_id", None) is None:
             model.config.pad_token_id = tokenizer.pad_token_id
 
@@ -1705,8 +1708,8 @@ class FastCPUModel:
                                            table_suffixes = tables, saved_tables = saved, **adapter_kwargs)
                 if rows is None:
                     rows = len(tokenizer)
-                elif kwargs.get("gguf_file") and tokenizer_name == adapter_name and resize_model_vocab is None:
-                    _restore_gguf_added_rows(model, tokenizer, rows, saved)
+                elif tokenizer_name == adapter_name and resize_model_vocab is None:
+                    _restore_added_rows(model, tokenizer, rows, saved)
                     embeddings = model.get_input_embeddings()
                 if rows > embeddings.num_embeddings or (
                     resize_model_vocab is None and _saved_trimmed_vocab(model, paths, saved, rows, len(tokenizer))
@@ -1943,11 +1946,11 @@ class FastCPUModel:
             model.enable_input_require_grads()
         _install_wrapped_linear_lora(model)
         peft_model = get_peft_model(model, config)
-        additions = getattr(model, "_unsloth_gguf_added_rows", None)
+        additions = getattr(model, "_unsloth_added_rows", None)
         if additions and kwargs.get("trainable_token_indices"):
             tokenizer = getattr(model, "_saved_temp_tokenizer", None)
             if isinstance(getattr(tokenizer, "init_kwargs", None), dict):
-                tokenizer.init_kwargs["unsloth_gguf_added_rows"] = additions
+                tokenizer.init_kwargs[model._unsloth_added_rows_key] = additions
         _portable_wrapped_linear_targets(peft_model)
         if mlp:
             _warn_frozen_expert_stacks(peft_model, requested_targets)
@@ -2710,9 +2713,9 @@ def _fix_cpu_pad_token(model, tokenizer):
     fix_pad_token(tokenizer, model = model, allow_add = False)
 
 
-def _restore_gguf_added_rows(model, tokenizer, rows, saved):
+def _restore_added_rows(model, tokenizer, rows, saved):
     """Must run before PEFT overlays its deltas; the highest trained ID only lower-bounds the vocab size."""
-    history = (getattr(tokenizer, "init_kwargs", None) or {}).get("unsloth_gguf_added_rows")
+    history = (getattr(tokenizer, "init_kwargs", None) or {}).get(model._unsloth_added_rows_key)
     if not isinstance(history, list) or not history or not rows:
         return
     from unsloth_zoo.tokenizer_utils import _initialize_added_rows, _round_up_vocab
