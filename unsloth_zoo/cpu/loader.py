@@ -3912,7 +3912,7 @@ def _save_gguf(self, save_directory, tokenizer, methods, imatrix):
     merged_directory = os.path.join(save_directory, "merged_16bit")
     # Merged weights stay fp32 so converter casts once; fp16 (no native bf16) clips bf16 range.
     unrounded = [m for m in methods if m in ("f32", "f16")]
-    _save_merged(self, merged_directory, "merged_32bit")
+    _save_merged(self, merged_directory, "merged_float32")
     if tokenizer is not None:
         tokenizer.save_pretrained(merged_directory)
     quantizer, converter = install_llama_cpp(print_output = False)

@@ -176,6 +176,36 @@ def test_dequant_opt_in_exports_dense_merged_weights(tmp_path, monkeypatch, arch
         assert torch.equal(after[key].reshape(-1).view(torch.uint8), value.reshape(-1).view(torch.uint8)), key
 
 
+def test_gguf_stages_the_dequantized_qlora_merge(tmp_path, monkeypatch):
+    from unsloth_zoo import llama_cpp
+
+    _base(tmp_path / "base", "Llama")
+    model, tokenizer = _qlora(tmp_path / "base", "nf4")
+    ref = _reference(model)
+    out = tmp_path / "gguf"
+    staged = out / "merged_16bit"
+
+    class ReachedConverter(Exception):
+        pass
+
+    def stop_before_install(**kwargs):
+        raise ReachedConverter
+
+    monkeypatch.setattr(llama_cpp, "install_llama_cpp", stop_before_install)
+    monkeypatch.delenv("UNSLOTH_QLORA_MERGE_BASE", raising = False)
+    with pytest.raises(NotImplementedError, match = "4-bit"):
+        model.save_pretrained_gguf(str(out), tokenizer)
+    monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
+    with pytest.raises(ReachedConverter):
+        model.save_pretrained_gguf(str(out), tokenizer)
+    assert "quantization_config" not in json.loads((staged / "config.json").read_text())
+    weights = _read(staged)
+    assert weights.keys() == ref.keys()
+    for name, weight in weights.items():
+        assert weight.dtype == torch.float32
+        assert torch.equal(weight, ref[name]), name
+
+
 @pytest.mark.parametrize("tied", [False, True])
 def test_dequant_export_keeps_active_vocabulary_tables(tmp_path, monkeypatch, tied):
     from transformers import AutoModelForCausalLM
