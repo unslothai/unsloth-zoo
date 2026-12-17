@@ -885,6 +885,33 @@ def test_decode_fills_are_advised_past_the_small_limit_where_the_load_timed_it_f
         reads.clear(), advised.clear()
 
 
+def test_decode_advises_each_quantization_field_on_tensor_units(tmp_path, monkeypatch):
+    from unsloth_zoo.mlx import nax
+
+    _skip_without_uncached_reads(tmp_path)
+    name, module = _table("sharded_quantized")
+    monkeypatch.setattr(zoo_offload, "_in_core", lambda *args: True)
+    ids = np.array([11, 401, 999, 22, 35, 300, 507, 95, 603])
+    for tensor_units, calibrated in ((True, True), (False, True), (True, False)):
+        monkeypatch.setattr(nax, "_nax_gpu", lambda: tensor_units)
+        monkeypatch.setattr(zoo_offload, "_prefers_advised", lambda tables: calibrated)
+        model = _lazy_copy(lambda: _holder(name, module), str(tmp_path))
+        offload_ple(model, str(tmp_path), 1.0)
+        table = _site(model, name)
+        for decode, count in ((True, 8), (False, 9), (True, 9)):
+            table._cache.ids.fill(-1)
+            calls = []
+            shards = np.searchsorted(table._offsets[1:], ids[:count], side = "right")
+            rows = ids[:count] - table._offsets[shards]
+            with monkeypatch.context() as patch:
+                patch.setattr(zoo_offload.fcntl, "fcntl", lambda *args: calls.append(args))
+                table._read(shards, rows, table._tables[0].buffers(count), decode)
+            expected = [(t.store.fd(t._first_path) if not j else f.fd, 44,
+                         zoo_offload.struct.pack("qi4x", f.offset + r * f.row_bytes, f.row_bytes))
+                        for k, r in zip(shards, rows) for t in [table._tables[k]] for j, f in enumerate(t.fields)]
+            assert calls == (expected if tensor_units and calibrated and decode and count > 8 else [])
+
+
 def test_prefetched_rows_are_looked_up_from_the_row_cache(tmp_path, monkeypatch):
     _skip_without_uncached_reads(tmp_path)
     monkeypatch.setattr(zoo_offload.sys, "platform", "darwin")
