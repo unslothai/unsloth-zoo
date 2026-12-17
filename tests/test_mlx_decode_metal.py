@@ -3650,7 +3650,7 @@ def test_exact_inkling2_attn_res_edge_cases_and_fallbacks(monkeypatch):
 
 
 def _inkling2_mc_model(hidden = 256, gate_rank = 16):
-    from mlx_vlm.models.inkling2 import language as ink
+    ink = pytest.importorskip("mlx_vlm.models.inkling2.language", reason = "mlx-vlm < 0.8.1 has no Inkling 2")
     mx.random.seed(23)
     cfg = ink.TextConfig(
         model_type = "inkling2_loop", vocab_size = 64, unpadded_vocab_size = 64, hidden_size = hidden,
@@ -3764,7 +3764,7 @@ def test_exact_inkling2_message_controller_matches_stock_and_composes(monkeypatc
 
 
 def test_exact_inkling2_message_controller_single_row_layouts(monkeypatch):
-    from mlx_vlm.models.inkling2 import language as ink
+    ink = pytest.importorskip("mlx_vlm.models.inkling2.language", reason = "mlx-vlm < 0.8.1 has no Inkling 2")
     seen = []
     for name in ("_mc_t1_launch", "_mc_pre_post_launch"):
         launch = getattr(decode, name)
