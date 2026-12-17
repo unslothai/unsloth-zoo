@@ -4685,6 +4685,15 @@ _QWEN4_TILED_HC_NORM_DOWN_SOURCE = """
 
     threadgroup float dots[DOWN_SPLITS][8 * 4];
     const uint first = tile * SLICE;
+    const auto injection_weight = [&](uint j, uint k) {
+        const uint g = j * (K / IGS) + k / IGS;
+        return fma(float(((const device uint8_t*)wi)[j * K + k]), float(si[g]), float(bi[g]));
+    };
+    float injection[4];
+    if (INJECT && SLICE == THREADS) {
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j) injection[j] = injection_weight(j, first + tid);
+    }
     for (uint r = 0; r < rows; ++r) {
         float dot[4] = {};
         for (uint k = first + tid; k < first + SLICE; k += THREADS) {
@@ -4695,10 +4704,8 @@ _QWEN4_TILED_HC_NORM_DOWN_SOURCE = """
             if (INJECT) {
                 const float v = float(nv);
                 #pragma unroll
-                for (uint j = 0; j < 4; ++j) {
-                    const uint g = j * (K / IGS) + k / IGS;
-                    dot[j] += v * fma(float(((const device uint8_t*)wi)[j * K + k]), float(si[g]), float(bi[g]));
-                }
+                for (uint j = 0; j < 4; ++j)
+                    dot[j] += v * (SLICE == THREADS ? injection[j] : injection_weight(j, k));
             }
         }
         if (INJECT) {

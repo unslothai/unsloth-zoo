@@ -339,8 +339,7 @@ _QMV_ROWS_INPUTS = """
 """
 
 # Multiply-add bound on smaller GPUs: a lane decodes its codes once for all rows (half codes are exact) and forms each
-# row's inputs per four outputs, read from `qmv_rows_inputs` or staged per threadgroup; a row count compiles once for
-# all N and K.
+# row's inputs per four outputs, read from `qmv_rows_inputs` or staged per threadgroup.
 _QMV_ROWS_SOURCE = """
     constexpr int VPT = (BITS <= 5) ? 16 : 8;
     constexpr int NP = BITS == 3 ? 20 : BITS == 5 ? 24 : (BITS == 6 ? 12 : VPT);
@@ -360,6 +359,12 @@ _QMV_ROWS_SOURCE = """
     _Pragma("clang loop unroll(full)")
     for (int t = 0; t < ROWS; ++t) _Pragma("clang loop unroll(full)") for (int r = 0; r < 4; ++r) result[t][r] = 0;
     ROW_SHARED
+    uint2 next_codes[4];
+    if (PREFETCH) {
+        // A contiguous slice of uint32 weights may start only four bytes aligned.
+        _Pragma("clang loop unroll(full)")
+        for (int r = 0; r < 4; ++r) next_codes[r] = *(const device packed_uint2*)(ws + r * ROW_BYTES);
+    }
     for (int k = 0; k < K; k += 32 * VPT) {
         ROW_STAGE
         half code[4][NP];
@@ -411,6 +416,10 @@ _QMV_ROWS_SOURCE = """
                 code[r][3] = w1 & 0xf0; code[r][4] = w2 & 0x03; code[r][5] = w2 & 0xfc;
                 code[r][6] = w3 & 0x3f; code[r][7] = w3 & 0xc0; code[r][8] = w4 & 0x0f;
                 code[r][9] = w4 & 0xf0; code[r][10] = w5 & 0x03; code[r][11] = w5 & 0xfc;
+            } else if (PREFETCH) {
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 8; ++j) code[r][j] = as_type<uchar4>(next_codes[r][j / 4])[j % 4];
+                if (k + 32 * VPT < K) next_codes[r] = *(const device packed_uint2*)(wl + 32 * LANE_BYTES);
             } else {
                 _Pragma("clang loop unroll(full)")
                 for (int j = 0; j < 8; ++j) code[r][j] = wl[j];
@@ -586,16 +595,31 @@ def qmv_rows(x, w, scales, biases, group_size, bits, inputs = None, staged = Fal
         return None
     return _qmv_rows_kernel(kind, scales is None)(
         inputs = [*([x] if inputs is None else inputs), w, *(() if scales is None else (scales, biases))],
-        **_qmv_rows_launch(x.shape[:-1], w.shape[0], x.dtype, group_size, bits, staged))[0]
+        **_qmv_rows_launch(x.shape[:-1], w.shape[0], x.dtype, group_size, bits, staged,
+                           kind == "inline" and scales is not None))[0]
+
+
+def _qmv_narrow(dtype, group_size, bits):
+    return bits == 8 and group_size == 64 and dtype == mx.bfloat16 and nax._nax_gpu()
 
 
 @functools.lru_cache(maxsize = 256)
-def _qmv_rows_launch(leading, N, dtype, group_size, bits, staged):
+def _qmv_rows_launch(leading, N, dtype, group_size, bits, staged, inline = True):
     M = math.prod(leading)
     groups = -(-M // QMV_ROWS_MAX)
-    simdgroups = (4 if N % 16 == 0 else 2) if staged else (8 if N % 32 == 0 else 4 if N % 16 == 0 else 2)
+    prefetch = False
+    if N % 16:
+        simdgroups = 2
+    elif staged or N % 32:
+        simdgroups = 4
+    elif M in (3, 4) and _qmv_narrow(dtype, group_size, bits):
+        simdgroups = 2
+        # The larger dense projections benefit from early loads. Keep the vocabulary head on its usual schedule.
+        prefetch = inline and M == 4 and 4096 <= N <= 8192
+    else:
+        simdgroups = 8
     return dict(template = [("T", dtype), ("M", M), ("ROWS", -(-M // groups)), ("GROUPS", groups), ("GS", group_size),
-                            ("BITS", bits)],
+                            ("BITS", bits), ("PREFETCH", prefetch)],
                 grid = (32, N // 4 * groups, 1), threadgroup = (32, simdgroups, 1),
                 output_shapes = [(*leading, N)], output_dtypes = [dtype])
 
@@ -740,6 +764,9 @@ def compile_qmv_rows(dtype, group_size, bits):
     x = mx.zeros((QMV_ROWS_STAGED_MAX, K), dtype = dtype)
     mx.eval([qmv_rows(x[:M], w, scales, biases, group_size, bits, *qmv_rows_args(x[:M], bits, kind))
              for kind in QMV_ROWS_KINDS for M in range(1, qmv_rows_most(kind) + 1)])
+    if _qmv_narrow(dtype, group_size, bits):
+        weight = mx.quantize(mx.zeros((4096, K), dtype = dtype), group_size = group_size, bits = bits)
+        mx.eval(qmv_rows(x[:4], *weight, group_size, bits))
 
 
 def qmv_rows_matches(x, w, scales, biases, group_size, bits, packed = None, *, kinds = QMV_ROWS_KINDS):
@@ -776,6 +803,10 @@ def _probe_qmv_rows(dtype, group_size, bits):
         for M in range(1, QMV_ROWS_STAGED_MAX + 1):
             x = mx.random.normal((M, 1024), key = mx.random.key(M)).astype(dtype)
             assert qmv_rows_matches(x, w, scales, biases, group_size, bits), (dtype, group_size, bits, N, M)
+    if _qmv_narrow(dtype, group_size, bits):
+        values = mx.random.normal((4096, 1024), key = mx.random.key(4))
+        weight = mx.quantize(values.astype(dtype), group_size = group_size, bits = bits)
+        assert qmv_rows_matches(x[:4], *weight, group_size, bits, kinds = ("inline",))
 
 
 def probe_qmv_rows():
@@ -1839,7 +1870,7 @@ def _lane_tensor_kernel(geometry, Ns, K, group_size, bits, dtype, output_dtype, 
     elif variant is not None:
         head = head.replace("const int M = x_shape[XT];", f"constexpr int M = {variant};")
         name += f"_rows{variant}"
-        if reader == "packed":
+        if reader == "packed" or fold:
             loop = loop.replace("* 16 * 32];", "* 8 * 32];")
             reduce = _LANE_PACKED_SHORT_REDUCE
     sums = ("sums", "sums_hi", "sums_lo") if reader == "bias" else ("sums",)
@@ -2157,7 +2188,7 @@ def _lane_qmm_probe_key():
         _LANE_SIMD_ONE, _LANE_SIMD_PROLOGUE, _LANE_GENERIC_LOOP, _LANE_PAIRED_LOOP, _LANE_PAIRED_HALF_LOOP,
         _LANE_TABLE_LOOP, _LANE_GENERIC_TABLE_LOOP, _LANE_G32_CODE_PAIRS, _LANE_G32_PAIR,
         _LANE_GROUP_HEADER, _LANE_TWO_GROUP_HEADER, _LANE_SIMD_EPILOGUE, nax._QMM_HEADER,
-        _LANE_TENSOR_ONE, _LANE_PARTS, _LANE_TENSOR_HEAD, _LANE_TENSOR_REDUCE, _LANE_TENSOR_TAIL,
+        _LANE_TENSOR_ONE, _LANE_PARTS, _LANE_TENSOR_HEAD, _LANE_TENSOR_REDUCE, _LANE_PACKED_SHORT_REDUCE, _LANE_TENSOR_TAIL,
         *(loop for reader, loop in _LANE_TENSOR_LOOPS.items() if reader != "packed"),
         (LANE_QMM_MAX_ROWS, _LANE_BITS, _LANE_GROUP_SIZES, _LANE_SIMDGROUPS, _LANE_SIMD_ROWS, _LANE_TILED_DEPTH, _LANE_TENSOR_ROWS,
          _LANE_TENSOR_BITS, _LANE_TENSOR_COLUMNS, _LANE_TENSOR_WIDE,

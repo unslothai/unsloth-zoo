@@ -4161,6 +4161,18 @@ def test_generation_mode_discovers_fusion_modules_once_per_entry(monkeypatch):
         root.layers[1] = ResidualNormBlock(128)
 
 
+@metal_only
+def test_qmv_rows_prefetch_with_word_offset(monkeypatch):
+    from unsloth_zoo.mlx import matmul
+    monkeypatch.setattr(matmul.nax, "_nax_gpu", lambda: True)
+    monkeypatch.setattr(matmul, "_qmv_rows_launch", matmul._qmv_rows_launch.__wrapped__)
+    x = mx.random.normal((4, 768), key = mx.random.key(4)).astype(mx.bfloat16)
+    w, s, b = _quantized(4096, 768, 64, x.dtype, 8)
+    enabled = lambda n, inline: dict(matmul._qmv_rows_launch((4,), n, x.dtype, 64, 8, False, inline)["template"])["PREFETCH"]
+    assert enabled(4096, True) and enabled(8192, True) and not enabled(4096, False) and not enabled(248320, True)
+    assert matmul.qmv_rows_matches(x, mx.pad(w.flatten(), (1, 0))[1:].reshape(w.shape), s, b, 64, 8, kinds = ("inline",))
+
+
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 @pytest.mark.parametrize("group_size", [32, 64, 128])
 @pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
@@ -4169,7 +4181,9 @@ def test_qmv_rows_gives_each_row_its_one_row_stock_bits(bits, group_size, dtype)
     from unsloth_zoo.mlx import matmul
 
     K = 3 * (512 if bits in (2, 3, 4, 5) else 256)  # three of qmv_fast's K steps
-    # 520 and 544 outputs launch two and eight simdgroups per threadgroup (staged: two and four).
+    groups = lambda m, n = 544, staged = False: matmul._qmv_rows_launch((m,), n, dtype, group_size, bits, staged)["threadgroup"][1]
+    assert [groups(m) for m in range(2, 6)] == ([8, 2, 2, 8] if bits == 8 and group_size == 64 and dtype == mx.bfloat16 and matmul.nax._nax_gpu() else [8] * 4)
+    assert (groups(4, 520), groups(4, 528), groups(4, staged = True)) == (2, 4, 4)
     for N in (520, 544):
         w, scales, biases = _quantized(N, K, group_size, dtype, bits, seed = group_size)
         for M in range(1, matmul.QMV_ROWS_STAGED_MAX + 1):
@@ -4189,6 +4203,19 @@ def test_qmv_rows_gives_each_row_its_one_row_stock_bits(bits, group_size, dtype)
     for args in ((516, 768, 64, 6, "affine"), (520, 640, 64, 6, "affine"), (520, 768, 64, 4, "affine"),
                  (520, 768, 16, 6, "affine"), (520, 768, 64, 3, "affine"), (520, 768, 64, 8, "mxfp8")):
         assert not matmul.qmv_rows_supported(*args)
+
+
+@metal_only
+def test_folded_lane_reduction_is_in_the_generated_kernel_and_probe_key(monkeypatch):
+    from unsloth_zoo.mlx import matmul
+    monkeypatch.setattr(mx.fast, "metal_kernel", lambda **kw: lambda **_: kw["source"])
+    args = 8, (64,), 1024, 64, 8, mx.bfloat16, mx.bfloat16, 16, "bias"
+    for fold in (False, True):
+        source = matmul._lane_tensor_launch.__wrapped__(*args, fold = fold)()
+        assert (matmul._LANE_PACKED_SHORT_REDUCE in source) == fold
+        assert f"partials[(NSG > 1 ? NSG - 1 : 1) * {8 if fold else 16} * 32];" in source
+    monkeypatch.setattr(matmul, "_LANE_PACKED_SHORT_REDUCE", "")
+    assert matmul._lane_qmm_probe_key() != matmul.LANE_QMM_PROBE_KEY
 
 
 @metal_only
