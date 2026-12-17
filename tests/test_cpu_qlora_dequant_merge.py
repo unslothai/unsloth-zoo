@@ -391,3 +391,37 @@ def test_dequant_export_refuses_unsupported_dora(tmp_path, monkeypatch, case):
     else:
         monkeypatch.setattr(layer, "fan_in_fan_out", True, raising = False)
     _assert_refused(model, tokenizer, tmp_path / "out")
+
+
+@pytest.mark.parametrize("arch", ["Llama", "Qwen2"])
+def test_dequant_export_keeps_active_reward_head(tmp_path, monkeypatch, arch):
+    from transformers import AutoModelForSequenceClassification
+    from unsloth_zoo.cpu.loader import FastCPUModel
+
+    base, out = tmp_path / "base", tmp_path / "out"
+    _base(base, arch, tied = arch == "Qwen2")
+    monkeypatch.setenv("UNSLOTH_CPU_LOAD_IN_4BIT", "1")
+    model, tokenizer = FastCPUModel.from_pretrained(
+        str(base), num_labels = 1, max_seq_length = 64, load_in_4bit = True, dtype = torch.float32,
+        local_files_only = True, use_gradient_checkpointing = False,
+    )
+    assert any(isinstance(p, bnb.nn.Params4bit) for p in model.parameters())
+    model = FastCPUModel.get_peft_model(model, r = 4, target_modules = ["q_proj", "v_proj"], random_state = 3)
+    model.eval()
+    ids = torch.arange(4, 36).view(2, 16)
+    with torch.no_grad():
+        active = model.score.modules_to_save["default"].weight
+        active.add_(0.125)
+        expected = model(input_ids = ids).logits
+    monkeypatch.delenv("UNSLOTH_QLORA_MERGE_BASE", raising = False)
+    _assert_refused(model, tokenizer, out)
+    monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
+    with model.disable_adapter():
+        _assert_refused(model, tokenizer, out)
+    model.save_pretrained_merged(str(out), tokenizer, dtype = torch.float32, max_shard_size = "100KB")
+    state = _read(out)
+    assert torch.equal(state["score.weight"], active)
+    assert not any("modules_to_save" in key or "original_module" in key for key in state)
+    dense = AutoModelForSequenceClassification.from_pretrained(out, local_files_only = True)
+    with torch.no_grad():
+        torch.testing.assert_close(dense(input_ids = ids).logits, expected, atol = 1e-5, rtol = 1e-5)

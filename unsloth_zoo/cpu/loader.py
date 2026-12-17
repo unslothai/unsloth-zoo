@@ -3328,8 +3328,11 @@ def _stream_merge_source(model, table_keys = None, token_tables = None):
             if len(active) != 1 or active[0] not in module.modules_to_save:
                 return None
             table = module.modules_to_save[active[0]]
+            # PEFT's SEQ_CLS adapter also saves the trained reward head under its active adapter.
+            score_head = _is_sequence_classifier(hf) and path in ("score", "classifier")
             if not ((module is hf.get_input_embeddings() and type(table) is torch.nn.Embedding)
-                    or (module is hf.get_output_embeddings() and type(table) is torch.nn.Linear and table.bias is None)):
+                    or ((score_head or module is hf.get_output_embeddings())
+                        and type(table) is torch.nn.Linear and table.bias is None)):
                 return None
             if type(table.weight) is not torch.nn.Parameter or table.weight.device.type != "cpu" \
                     or not table.weight.is_floating_point() or set(table.state_dict()) != {"weight"}:
@@ -3372,7 +3375,8 @@ def _stream_merge_source(model, table_keys = None, token_tables = None):
                     return None
                 if type(getattr(module, "lora_variant", {}).get(active[0])) is not DoraLinearVariant:
                     return None
-    if table_keys:
+    # A sequence classifier has no vocabulary output table to check for weight tying.
+    if table_keys and not (_is_sequence_classifier(hf) and hf.get_output_embeddings() is None):
         inputs, outputs = hf.get_input_embeddings(), hf.get_output_embeddings()
         tied = sparse.get(inputs, inputs).weight is sparse.get(outputs, outputs).weight
         if tied and sparse:
