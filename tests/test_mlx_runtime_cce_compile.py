@@ -958,6 +958,9 @@ def test_compiled_label_smoothing_across_chunks(quantized, eps, softcap):
 
 def test_compiled_label_smoothing_softcap_adds_no_memory():
     _skip_torch_shim()
+    if not mx.metal.is_available():
+        # The fused softcap lives in the Metal kernels; off Metal the ops path materialises capped logits per chunk.
+        pytest.skip("requires Metal kernels and memory accounting")
     from unsloth_zoo.mlx.cce import make_chunked_cross_entropy_loss
 
     mx.random.seed(31)
