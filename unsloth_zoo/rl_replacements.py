@@ -5926,6 +5926,7 @@ def grpo_accumulated_loss(
                         _pack_ctgt = (_pack_nz_idx[1:, 1] >= _pack_cstart[_pack_nz_idx[1:, 0]]) & _pack_within
                         _pack_ctgt_idx = grpo_nonzero_static(_pack_ctgt, sum(_pack_ntgt_cpu[_b_lo:_b_hi])).squeeze(1)
                         _fused_bin = None
+                        _sc_both = None
                         with autocaster:
                             # use_cache=False: a KV cache silently disables varlen packing
                             _pack_hidden = unwrapped_model(
@@ -5952,11 +5953,27 @@ def grpo_accumulated_loss(
                                     _pack_sel, _pack_ent = _hidden_logps_and_entropies(_pack_h, _pack_tid, _pack_chunks)
                                     _pack_sel, _pack_ent = _pack_sel[0], _pack_ent[0]
                                 else:
-                                    _pack_sel = chunked_hidden_states_selective_log_softmax(
-                                        _pack_h, lm_head, _pack_tid, _pack_chunks,
-                                        logit_scale_multiply, logit_scale_divide, logit_softcapping, temperature,
-                                        lm_head_bias = lm_head_bias,
-                                    )[0]
+                                    _sc_both = None
+                                    if _sc_ids is not None:
+                                        # Sampled token and centering head from one vocabulary pass
+                                        from unsloth_zoo.score_centering import grpo_fused_logps_and_head as _sc_fused
+                                        _sc_r = _pack_nz_idx[1:, 0][_pack_ctgt_idx]
+                                        _sc_c = _pack_nz_idx[1:, 1][_pack_ctgt_idx] - (_pack_L - _pack_W)
+                                        _sc_ids = _sc_ids.to(_sc_r.device)
+                                        _sc_both = _sc_fused(
+                                            _pack_h, lm_head, _pack_tid, _sc_ids[_sc_r, _sc_c].unsqueeze(0),
+                                            logit_scale_multiply, logit_scale_divide, logit_softcapping, temperature,
+                                            lm_head_bias = lm_head_bias,
+                                        )
+                                    if _sc_both is not None:
+                                        _pack_sel = _sc_both[0][0]
+                                        _sc_pack_parts.append((_sc_r, _sc_c, _sc_both[1][0]))
+                                    else:
+                                        _pack_sel = chunked_hidden_states_selective_log_softmax(
+                                            _pack_h, lm_head, _pack_tid, _pack_chunks,
+                                            logit_scale_multiply, logit_scale_divide, logit_softcapping, temperature,
+                                            lm_head_bias = lm_head_bias,
+                                        )[0]
                             else:
                                 # Raw logits: the forward already applied scale/softcap.
                                 _pack_sel = chunked_selective_log_softmax(
@@ -5965,7 +5982,7 @@ def grpo_accumulated_loss(
                                 )[0]
                                 if _need_entropy:
                                     _pack_ent = _raw_logits_entropies(_pack_h)[0]
-                            if _sc_ids is not None:
+                            if _sc_ids is not None and _sc_both is None:
                                 # The centering head at the same packed rows, at the padded loop's rows per chunk.
                                 from unsloth_zoo.score_centering import grpo_topk_head_logprobs as _sc_head_logprobs
                                 _sc_r = _pack_nz_idx[1:, 0][_pack_ctgt_idx]
@@ -6478,14 +6495,33 @@ def grpo_accumulated_loss(
             # Hidden states -> lm_head matmul path; raw logits -> skip matmul and
             # skip scale/softcap (model forward already applied them).
             chunks = input_ids_chunk.shape[0] * multiplier
+            _sc_chunk_ids = _sc_head_pending = None
             if _sc_ids is not None:
                 from unsloth_zoo.score_centering import grpo_topk_head_logprobs as _sc_head_logprobs
                 _sc_row = sum(_x.shape[0] for _x in _sc_head_list)
+                _sc_chunk_ids = _sc_ids[_sc_row : _sc_row + completion_ids.shape[0]]
+                # The separate head pass projects with the head as bound here (before _fp32_bind)
+                _sc_head_pending = (lm_head, lm_head_bias)
+            if new_hidden_states_chunk.shape[-1] == lm_head.shape[1]:
+                _fp32_bind(_need_entropy)
+                if _sc_chunk_ids is not None and not _need_entropy and not _fused_route:
+                    # Sampled token and centering head from one vocabulary pass (None: the two-pass path below)
+                    from unsloth_zoo.score_centering import grpo_fused_logps_and_head as _sc_fused
+                    _sc_both = _sc_fused(
+                        new_hidden_states_chunk, lm_head, completion_ids, _sc_chunk_ids,
+                        logit_scale_multiply, logit_scale_divide, logit_softcapping, temperature,
+                        lm_head_bias = lm_head_bias,
+                    )
+                    if _sc_both is not None:
+                        _sc_head_list.append(_sc_both[1])
+                        return _sc_both[0]
+            if _sc_head_pending is not None:
                 _sc_head_list.append(_sc_head_logprobs(
-                    new_hidden_states_chunk, lm_head, _sc_ids[_sc_row : _sc_row + completion_ids.shape[0]], chunks,
+                    new_hidden_states_chunk, _sc_head_pending[0], _sc_chunk_ids, chunks,
                     logit_scale_multiply, logit_scale_divide, logit_softcapping, temperature,
-                    lm_head_bias = lm_head_bias,
+                    lm_head_bias = _sc_head_pending[1],
                 ))
+                _sc_head_pending = None
             if new_hidden_states_chunk.shape[-1] == lm_head.shape[1]:
                 _fp32_bind(_need_entropy)
                 if _fused_route:

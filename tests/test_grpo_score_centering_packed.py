@@ -143,9 +143,14 @@ def test_score_centering_keeps_sequence_packing(monkeypatch, bins):
         assert (a - b).abs().max().item() < 1e-6
 
 
-def test_a_packed_centering_oom_falls_back_to_the_padded_term(monkeypatch):
+@pytest.mark.parametrize("fused", [False, True])
+def test_a_packed_centering_oom_falls_back_to_the_padded_term(monkeypatch, fused):
+    # The fused route scores the head with the sampled token (grpo_fused_logps_and_head); the kill switch keeps the
+    # separate head pass (grpo_topk_head_logprobs).
+    monkeypatch.setenv(_sc.SCORE_CENTERING_FUSED_ENV, "1" if fused else "0")
+    name = "grpo_fused_logps_and_head" if fused else "grpo_topk_head_logprobs"
     padded, padded_grads, _ = _run(monkeypatch, packing = False)
-    real, calls = _sc.grpo_topk_head_logprobs, []
+    real, calls = getattr(_sc, name), []
 
     def second_bin_oom(*args, **kwargs):
         calls.append(1)
@@ -153,7 +158,7 @@ def test_a_packed_centering_oom_falls_back_to_the_padded_term(monkeypatch):
             raise torch.cuda.OutOfMemoryError("CUDA out of memory")
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(_sc, "grpo_topk_head_logprobs", second_bin_oom)
+    monkeypatch.setattr(_sc, name, second_bin_oom)
     fallback, fallback_grads, packed_calls = _run(monkeypatch, packing = True, bins = [(0, 2), (2, 4)])
     assert packed_calls == 2 and len(calls) > 2  # both bins ran, then the padded loop scored the heads
     mask = padded["mask"].bool()
