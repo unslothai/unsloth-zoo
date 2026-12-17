@@ -4469,11 +4469,11 @@ _QWEN4_TILED_HC_SOURCE = """
     matmul2d<descriptor, execution_simdgroup> mm;
     auto rhs = mm.template get_right_input_cooperative_tensor<bfloat, half, float>();
     // Not decltype(rhs): macOS 27 adds `thread` to it, which MPP's operand traits reject.
-    using rhs_t = decltype(mm.template get_right_input_cooperative_tensor<bfloat, half, float>());
+    using rhs_t = metal::remove_addrspace_t<decltype(mm.template get_right_input_cooperative_tensor<bfloat, half, float>())>;
     auto lhs = [&](uint offset) {
         return tensor((device bfloat*)x + offset, extents<int, 16, TILE_ROWS>{}, array<int, 2>{1, K});
     };
-    auto result = mm.template get_destination_cooperative_tensor<decltype(lhs(0)), rhs_t, float>();
+    auto result = mm.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(lhs(0))>, rhs_t, float>();
     #pragma unroll
     for (uint i = 0; i < fragment_cols / 2; ++i) result[i] = 0.0f;
 
@@ -4576,13 +4576,13 @@ _QWEN4_TILED_HC_NORM_DOWN_SOURCE = """
     matmul2d<descriptor, execution_simdgroup> mm;
     auto rhs = mm.template get_right_input_cooperative_tensor<bfloat, half, float>();
     // Not decltype(rhs): macOS 27 adds `thread` to it, which MPP's operand traits reject.
-    using rhs_t = decltype(mm.template get_right_input_cooperative_tensor<bfloat, half, float>());
+    using rhs_t = metal::remove_addrspace_t<decltype(mm.template get_right_input_cooperative_tensor<bfloat, half, float>())>;
     threadgroup bfloat staged[DOWN_SPLITS][8 * 64];
     threadgroup bfloat* buf = staged[sg];
     auto lhs = [&](uint k) {
         return tensor(buf + k, extents<int, 16, 8>{}, array<int, 2>{1, 64});
     };
-    auto result = mm.template get_destination_cooperative_tensor<decltype(lhs(0)), rhs_t, float>();
+    auto result = mm.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(lhs(0))>, rhs_t, float>();
     #pragma unroll
     for (uint i = 0; i < fragment_cols / 2; ++i) result[i] = 0.0f;
 

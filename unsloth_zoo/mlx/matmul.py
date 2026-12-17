@@ -1231,7 +1231,7 @@ WEIGHT_TENSOR    constexpr auto desc = matmul2d_descriptor(16, 32, GS, bool(XT),
     matmul2d<desc, execution_simdgroup> op;
     auto a_first = a0.slice(0, 0);
     auto b_first = b.template slice<GS, 32>(0, 0);
-    using P = decltype(op.template get_destination_cooperative_tensor<decltype(a_first), decltype(b_first), float>());
+    using P = decltype(op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a_first)>, metal::remove_addrspace_t<decltype(b_first)>, float>());
     P p;
     float out[RT][16];
     for (int t = 0; t < RT; ++t) for (int i = 0; i < 16; ++i) out[t][i] = 0.0f;
@@ -1361,7 +1361,7 @@ _LANE_BIAS_LOOP = """
         matmul2d<bdesc, execution_simdgroup> bop;
         auto bf = bb.template slice<16, 32>(0, 0);
         auto hf = h0.slice(0, 0);
-        using PB = decltype(bop.template get_destination_cooperative_tensor<decltype(hf), decltype(bf), float>());
+        using PB = decltype(bop.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(hf)>, metal::remove_addrspace_t<decltype(bf)>, float>());
         PB pb;
         for (uint c = simd; c < uint(RG / 16); c += NSG) {
             auto bs = bb.template slice<16, 32>(int(c * 16), 0);
@@ -1479,7 +1479,7 @@ _LANE_PACKED_LOOP = """
     const device ushort* lane_codes = (const device ushort*)(wt + r0 * CB) + c0 / 4;
     for (uint g = simd * RG / NSG; g < (simd + 1) * RG / NSG; ++g) {
         float sv[8], cv[8];
-        auto p = op.template get_destination_cooperative_tensor<decltype(a_first), decltype(bs), float>();   // the fold's, for this operand
+        auto p = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a_first)>, metal::remove_addrspace_t<decltype(bs)>, float>();   // the fold's, for this operand
         const device ushort* cg = lane_codes + g * BLOCK / 2;
         _Pragma("unroll") for (int j = 0; j < 4; ++j)
             _Pragma("unroll") for (int s = 0; s < GS / 16; ++s) {
@@ -1522,7 +1522,7 @@ _LANE_CODE_TILE = """
     matmul2d<desc, execution_simdgroup> op;
     auto bs = b.template slice<GS, NC>(0, 0);
     auto as = a.slice(0, 0);
-    auto p = op.template get_destination_cooperative_tensor<decltype(as), decltype(bs), float>();
+    auto p = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(as)>, metal::remove_addrspace_t<decltype(bs)>, float>();
     float accum[EL] = {};
     constexpr uint LANES_PER_COL = 32 / NC, PER_LANE = GS / LANES_PER_COL;
     constexpr uint WORDS = PER_LANE * BITS / 32;
@@ -1646,7 +1646,7 @@ def _lane_adjacent_code_source(n = _LANE_ADJACENT_GROUPS):
                ("    auto bs = b.template slice<GS, NC>(0, 0);\n", "    auto bs = b.template slice<GS, NC>(0, 0);\n"
                 + "".join(f"    auto b{t} = b.template slice<GS, NC>({t} * GS, 0);\n" for t in range(n))),
                ("    float accum[EL] = {};", "".join(
-                   f"    auto p{t} = op.template get_destination_cooperative_tensor<decltype(as), decltype(bs), float>();\n"
+                   f"    auto p{t} = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(as)>, metal::remove_addrspace_t<decltype(bs)>, float>();\n"
                    for t in range(n)) + "    float accum[EL] = {};"),
                ("PER_LANE = GS / LANES_PER_COL", "PER_LANE = SPAN / LANES_PER_COL"),
                ("index = col * GS + offset * PER_LANE + j", "index = col * SPAN + offset * PER_LANE + j"),
