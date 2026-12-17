@@ -345,6 +345,25 @@ def test_compiled_layers_with_a_grad_mode_standard_forward_bitwise(gc):
         assert torch.equal(base[n], p.grad), n
 
 
+@pytest.mark.parametrize("gc", ["reentrant", "non_reentrant"])
+def test_legacy_router_replay_hooks_run_inside_the_window_bitwise(gc):
+    """transformers 4.x MoE blocks carry Unsloth's router replay forward hook (moe_legacy_router_replay, installed
+    at block init on 4.x only): the window runs with it, bitwise to standard accumulation, on any transformers.
+    An unknown forward hook on a decoder layer is still refused."""
+    replay = pytest.importorskip("unsloth_zoo.temporary_patches.moe_legacy_router_replay")
+    model = _model("mixtral", gc)
+    blocks = [m for m in model.modules() if type(m).__name__ == "MixtralSparseMoeBlock"]
+    routers = [replay.install_moe_legacy_router_replay(block, "gate", "logits") for block in blocks]
+    assert blocks and all(r is not None and r._forward_hooks for r in routers)
+    assert not lm._decoder_forward_hooks(_layers(model), None)
+    _compare(model)
+    handle = routers[0].register_forward_hook(lambda module, args, output: output)
+    try:
+        assert lm._decoder_forward_hooks(_layers(model), None)
+    finally:
+        handle.remove()
+
+
 def test_per_call_router_recorder_hooks_bitwise():
     """A model forward that records router logits with forward hooks it registers per call and removes after
     (Unsloth's gpt-oss forward), each hook recording only its own thread's calls: every micro-batch gets its own

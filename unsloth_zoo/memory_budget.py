@@ -29,6 +29,7 @@ __all__ = [
     "_default_target_gb",
     "_host_target_gb",
     "cuda_usable_bytes",
+    "cuda_reusable_bytes",
     "host_memory_bytes",
 ]
 
@@ -93,6 +94,23 @@ def cuda_usable_bytes(index = None):
         return max(0, min(free, int(total * fraction) - allocated))
     except Exception:
         return free
+pass
+
+def cuda_reusable_bytes(index = None):
+    """(usable, total) bytes on a CUDA / HIP device (None = current): the card's free bytes plus blocks the caching
+    allocator holds but has not handed out, held to `set_per_process_memory_fraction`'s `fraction * total - allocated`
+    (Studio caps each training process). Without a fraction below 1 this is exactly free + cached."""
+    free, total = torch.cuda.mem_get_info(index)
+    allocated = int(torch.cuda.memory_allocated(index))
+    usable = int(free) + max(int(torch.cuda.memory_reserved(index)) - allocated, 0)
+    get_fraction = getattr(torch.cuda, "get_per_process_memory_fraction", None)
+    try:
+        fraction = float(get_fraction(index)) if get_fraction is not None else 1.0
+    except Exception:
+        fraction = 1.0
+    if 0.0 < fraction < 1.0:
+        usable = max(0, min(usable, int(total * fraction) - allocated))
+    return usable, int(total)
 pass
 
 def _host_target_gb():

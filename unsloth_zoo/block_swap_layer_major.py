@@ -2231,7 +2231,9 @@ def _decoder_forward_hooks(layers, swapper, provider = None):
                 return True
             # transformers 5.x output capture records into the calling thread's collector only: the window gives
             # each micro-batch's forward its own and the recompute a private one.
-            if any(not owned(i, h) and not _is_capture_hook(h) for i, h in module._forward_hooks.items()):
+            # 4.x router replay hooks: same as 5.x's inline moe_checkpoint_routing call.
+            if any(not owned(i, h) and not _is_capture_hook(h) and not getattr(h, "_unsloth_router_replay", False)
+                   for i, h in module._forward_hooks.items()):
                 return True
     return False
 

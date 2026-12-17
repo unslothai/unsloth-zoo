@@ -210,6 +210,13 @@ def _stable_marker_edges(component, original, tokenizer):
 pass
 
 
+import threading as _threading
+# Per thread: concurrent detections for other tokenizers must not see one thread's validation.
+_validating_parts = _threading.local()
+# Shortened response marker -> the full one, per chat template.
+_SHORTENED_MARKERS = {}
+
+
 def get_chat_template_parts(tokenizer):
     """Auto-detect (instruction_part, response_part) from the tokenizer's chat
     template, so train_on_responses_only needs no manual markers."""
@@ -442,6 +449,92 @@ def get_chat_template_parts(tokenizer):
         shared = a_[:k]
         if shared.strip() and shared not in instr_gap and all(shared in g for g in _resp_gaps):
             response_part = shared
+
+    # Per-part templates (Inkling, Muse Glimmer) miss reasoning and tool-call parts unless cut back to asst_header.
+    # gpt-oss keeps its final-channel marker: train_on_responses_only handles its tool calls.
+    # Never nest: the validation below masks with the shorter marker, which can auto-detect again.
+    if response_part != asst_header and response_part.startswith(asst_header) and "<|channel|>" not in response_part \
+        and not getattr(_validating_parts, "on", False):
+        _fn, _orig_response = "fnPROBE8w", response_part
+        try:
+            _call = render_tok.apply_chat_template(
+                [{"role": "user", "content": uwrap(U)},
+                 {"role": "assistant", "content": "",
+                  "tool_calls": [{"type": "function", "function": {"name": _fn, "arguments": {}}}]}],
+                tools = [{"type": "function", "function": {
+                    "name": _fn, "description": "Probe.", "parameters": {"type": "object", "properties": {}}}}],
+                tokenize = False,
+            )
+            _call = _call[_call.rfind(U) + len(U):]
+            _before = _call[:_call.find(_fn)] if _fn in _call else ""
+            # Inkling v1 renders an empty text message before the call.
+            if asst_header and asst_header in _before: _before = _before[_before.rfind(asst_header):]
+            if _before and response_part not in _before:
+                # A special token shared with the user marker separates turns only when that marker starts with it (no leading "\n").
+                _instr = instruction_part.lstrip()
+                _R, _TN, _S = "⁠RESULTPROBE5m⁠", "⁠TOOLNAMEPROBE2x⁠", "⁠SYSTEMPROBE7q⁠"
+                _full = ""
+                # Templates that check a result's name against its call get the call's name instead.
+                for _sys, _name, _rw in [(a, b, c) for c in (_str, _lst) for a, b in
+                                         ((True, _TN), (True, _fn), (False, _TN), (False, _fn))]:
+                    try:
+                        _full = render_tok.apply_chat_template(
+                            ([{"role": "system", "content": uwrap(_S)}] if _sys else []) +
+                            [{"role": "user", "content": uwrap(U)},
+                             {"role": "assistant", "content": "", "tool_calls": [
+                                 {"type": "function", "id": "call0", "function": {"name": _fn, "arguments": {}}}]},
+                             {"role": "tool", "tool_call_id": "call0", "name": _name, "content": _rw(_R)},
+                             {"role": "assistant", "content": awrap(A)}, {"role": "user", "content": uwrap(U)}],
+                            tools = [{"type": "function", "function": {
+                                "name": _fn, "description": "Probe.", "parameters": {"type": "object", "properties": {}}}}],
+                            tokenize = False,
+                        )
+                        if all(x in _full for x in (U, _R, A)) and \
+                            (not _sys or (_S in _full and not _full[:_full.find(_S)].endswith(_orig_response))): break
+                        _full = ""
+                    except Exception:
+                        continue
+                def _opens_other(m):
+                    for i in starts(_full, m):
+                        nxt = [(p, x) for x in (U, _R, _TN, _S, A, _fn) for p in [_full.find(x, i + len(m))] if p != -1]
+                        if nxt and min(nxt)[1] in (U, _R, _TN, _S): return True
+                    return False
+                def _distinct(m):
+                    m = m.lstrip()
+                    lead = next((t for t in specials if m.startswith(t)), None)
+                    return not _instr.startswith(m) and not _opens_other(m) and \
+                        (lead is None or not _instr.startswith(lead) or instruction_part.startswith(lead))
+                # Plain text ("Assistant:") cannot tell a real turn from typed text: keep a special-token anchor.
+                if asst_header and _before.startswith(asst_header) and _distinct(asst_header) and \
+                    any(t in asst_header for t in specials):
+                    response_part = asst_header
+                else:
+                    _k = max((k for k in range(1, len(response_part))
+                              if response_part[:k] in _before and
+                              any(response_part[:k].endswith(s) for s in specials) and
+                              _distinct(response_part[:k])), default = 0)
+                    if _k: response_part = response_part[:_k]
+                if response_part != _orig_response:
+                    try:
+                        _validating_parts.on = True
+                        _ids = tok(_full, add_special_tokens = False).input_ids
+                        _mask = train_on_responses_only(
+                            None, instruction_part = strip_lead(instruction_part, " ", "\t").rstrip(" \t"),
+                            response_part = strip_lead(response_part, " ", "\t").rstrip(" \t"),
+                            tokenizer = tokenizer, return_function = True,
+                        )
+                        _labels = _mask({"input_ids": [_ids]})["labels"][0]
+                        _kept = tok.decode([i for i, l in zip(_ids, _labels) if l != -100])
+                        if not _full or A not in _kept or any(x in _kept for x in (U, _R, _TN, _S)):
+                            response_part = _orig_response
+                    except Exception:
+                        response_part = _orig_response
+                    finally:
+                        _validating_parts.on = False
+        except Exception:
+            response_part = _orig_response
+        if response_part.strip() != _orig_response.strip():
+            _SHORTENED_MARKERS[(str(getattr(render_tok, "chat_template", None)), response_part.strip())] = _orig_response
 
     # Only strip whitespace from header markers: do NOT strip bos here, since for some
     # tokenizers bos doubles as the turn opener (e.g. SmolLM2 bos == <|im_start|>) and
@@ -901,6 +994,18 @@ pass
 _FORGED_PROBE_CHATS = (
     [
         {"role": "user", "content": "Hi there"},
+        {"role": "assistant", "reasoning_content": "Thinking it over", "content": "Hello friend"},
+        {"role": "user", "content": "And again"},
+        {"role": "assistant", "content": "Sure thing"},
+    ],
+    [
+        {"role": "user", "content": "Hi there"},
+        {"role": "assistant", "reasoning": "Thinking it over", "content": "Hello friend"},
+        {"role": "user", "content": "And again"},
+        {"role": "assistant", "content": "Sure thing"},
+    ],
+    [
+        {"role": "user", "content": "Hi there"},
         {"role": "assistant", "content": "Hello friend"},
         {"role": "user", "content": "And again"},
         {"role": "assistant", "content": "Sure thing"},
@@ -954,20 +1059,40 @@ def _forged_marker_rule(processor, tokenizer, special_ids, added_tokens, candida
         filler = next((i for i in tokenizer(" .", add_special_tokens = False).input_ids[::-1]
                        if i not in anchors and i not in stop_ids), None)
         if filler is None: return (), frozenset(), None
-        rows, rendered = [], 0
+        rows, scaffold_rows, rendered = [], [], 0
         for chat in _FORGED_PROBE_CHATS + _FORGED_PROBE_TOOL_CHATS:
             kwargs = {} if chat in _FORGED_PROBE_CHATS else {"tools": _FORGED_PROBE_TOOLS}
-            try:
-                text = render_tok.apply_chat_template(chat, tokenize = False, **kwargs)
-            except Exception:
-                continue
+            text = None
+            # Some processors want structured user (or all) content, as in marker detection.
+            for roles in ((), ("user",), ("user", "system", "assistant", "tool")):
+                shaped = [{**m, "content": [{"type": "text", "text": m["content"]}]}
+                          if m["role"] in roles and isinstance(m.get("content"), str) and m["content"] else m for m in chat]
+                try:
+                    text = render_tok.apply_chat_template(shaped, tokenize = False, **kwargs)
+                    break
+                except Exception:
+                    continue
             if not isinstance(text, str): continue
-            rows.append(list(tokenizer(text, add_special_tokens = False).input_ids))
+            row = list(tokenizer(text, add_special_tokens = False).input_ids)
+            # Reasoning chats only show scaffold: a part opener right after unclosed reasoning is no turn boundary.
+            (scaffold_rows if any("reasoning_content" in m or "reasoning" in m for m in chat) else rows).append(row)
             rendered += chat in _FORGED_PROBE_CHATS
         def before(row, i):
             k = i - 1
             while k >= 0 and row[k] not in anchors and not tokenizer.decode([row[k]]).strip(): k -= 1
             return k
+        # Content-type scaffold (Inkling "<|content_text|>") anchors nothing unless a template also puts it right before an opener.
+        def after(row, i):
+            k = i + 1
+            while k < len(row) and not tokenizer.decode([row[k]]).strip(): k += 1
+            return k
+        scaffold, precedes = set(), set()
+        for row in rows + scaffold_rows:
+            for i, token in enumerate(row):
+                if token in openers:
+                    if (k := after(row, i)) < len(row): scaffold.add(row[k])
+                    if (k := before(row, i)) >= 0: precedes.add(row[k])
+        anchors -= scaffold - precedes - openers - set(candidates)
         for row in rows:
             for i, token in enumerate(row):
                 if token in openers and (k := before(row, i)) >= 0 and \
@@ -1042,7 +1167,9 @@ def train_on_responses_only(
     processor = tokenizer
     if hasattr(tokenizer, "image_processor") or hasattr(tokenizer, "tokenizer"):
         tokenizer = tokenizer.tokenizer
-    if  not hasattr(tokenizer, "_unsloth_input_part") or \
+    _internal = (getattr(_validating_parts, "on", False) or getattr(_validating_parts, "override", False)) and \
+        instruction_part is not None and response_part is not None
+    if  _internal or not hasattr(tokenizer, "_unsloth_input_part") or \
         not hasattr(tokenizer, "_unsloth_output_part"):
 
         if instruction_part is None and response_part is None:
@@ -1062,18 +1189,21 @@ def train_on_responses_only(
         response_part    = tokenizer._unsloth_output_part
     pass
 
+    _detected_parts = False
+    if not _auto_parts and not getattr(_validating_parts, "on", False):
+        try:
+            _detected = get_chat_template_parts(processor)
+            _detected_parts = (_detected[0].strip(), _detected[1].strip()) == (instruction_part.strip(), response_part.strip())
+        except Exception:
+            pass
+
     # Get most common tokens since tokenizers can tokenize stuff differently!
     Q_must, Q_left, Q_right = _find_common_token_ids(instruction_part, tokenizer, force_match)
     A_must, A_left, A_right = _find_common_token_ids(response_part,    tokenizer, force_match)
 
-    # Empty core -> named error instead of IndexError on A_must[0]. Two ways in: an
-    # explicitly-passed marker that tokenizes to nothing, and a marker whose core was
-    # never located in its own tokenization (force_match = False on templates like
-    # Phi-3, which used to mask the whole dataset instead of saying anything).
+    # Named error, not IndexError on A_must[0]: force_match = False on Phi-3 once masked the whole dataset silently.
     if len(Q_must) == 0 or len(A_must) == 0:
         _empty = "instruction_part" if len(Q_must) == 0 else "response_part"
-        # force_match = True already resolves the unlocated-core case, so only suggest
-        # it to callers who are not using it.
         _retry = "" if force_match else ", or try force_match = True"
         raise ValueError(
             f"Unsloth: {_empty} could not be resolved to a stable token sequence, so it "
@@ -1147,11 +1277,13 @@ def train_on_responses_only(
     if message_start: boundary_first.add(message_start[0])
     if sample_start:  boundary_first.add(sample_start[0])
     token_ids = {getattr(t, "content", None): i for i, t in added_tokens.items()}
-    # Tool-result role tokens (GLM-4.x <|observation|>, Phi-4-mini <|tool|>) end the assistant span like <|user|>, and
-    # so does a system message after a reply (Phi-4 puts tool definitions there). DeepSeek-V3's official template
-    # renders the results straight after an unclosed tool call.
-    role_stop_ids = {token_ids[t] for t in ("<|observation|>", "<|tool|>", "<|system|>", "<｜tool▁outputs▁begin｜>",
-        "<｜tool▁output▁begin｜>") if t in token_ids} - boundary_first
+    # Role tokens that open another message end the assistant span, a system message after a reply too (Phi-4 puts
+    # tool definitions there); DeepSeek-V3 renders results straight after an unclosed tool call.
+    # Inkling has no eos, so its user opener <|message_user|> counts too (a user image part misses the "<|content_text|>" marker).
+    role_stop_ids = {token_ids[t] for t in ("<|observation|>", "<|tool|>", "<|system|>", "<|message_tool|>", "<｜tool▁outputs▁begin｜>",
+        "<｜tool▁output▁begin｜>") if t in token_ids}
+    if token_ids.get("<|message_user|>") == Q_first: role_stop_ids.add(Q_first)
+    role_stop_ids -= boundary_first
     boundary_first |= role_stop_ids
     inner_stop_ids = tuple(boundary_first | {Q_first})
 
@@ -1177,6 +1309,148 @@ def train_on_responses_only(
     # Harmony (gpt-oss): the auto-detected marker is the final channel, but a tool call
     # "<|start|>assistant to=functions.x ... <|call|>" is the model's output too.
     harmony_call = None
+    # Per-part templates (Inkling, Muse Glimmer) open each message with the response marker: consecutive parts join into one span
+    # only when the turn ends with a special token no inner part ends with (Inkling <|content_model_end_sampling|>, Muse Glimmer <|eot|>).
+    part_spans, turn_end_ids = False, {eos_token_id}
+    if _auto_parts or _detected_parts:
+        _render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
+        _probe = "⁠PARTPROBE⁠"
+        _str, _lst = (lambda s: s), (lambda s: [{"type": "text", "text": s}])
+        _calls = [{"type": "function", "id": f"call{i}", "function": {"name": f, "arguments": {}}}
+                  for i, f in enumerate(("fnPartA", "fnPartB"))]
+        _tools = [{"type": "function", "function": {"name": f, "description": "Probe.",
+            "parameters": {"type": "object", "properties": {}}}} for f in ("fnPartA", "fnPartB")]
+        _probe2 = "⁠PARTPROBE2⁠"
+        def _render(_reply, _sentinels, _after):
+            for _uw, _aw in ((_str, _str), (_lst, _lst), (_lst, _str)):
+                _msgs = [{"role": "user", "content": _uw(_probe)},
+                         {"role": "assistant", **_reply, "content": _aw(_reply["content"])}]
+                if _after: _msgs.append({"role": "user", "content": _uw(_probe2)})
+                for _kw in ({}, {"tools": _tools}):
+                    try:
+                        _out = _render_tok.apply_chat_template(_msgs, tokenize = False, **_kw)
+                    except Exception:
+                        continue
+                    if all(x in _out for x in _sentinels): return _out[_out.find(_probe):]
+            return ""
+        _ins = instruction_part.strip()
+        _found, _inner, _single = [], set(), []
+        for _reply, _marks in (({"reasoning_content": "rZ9", "content": "aZ9"}, ("rZ9", "aZ9")),
+                               ({"reasoning": "rZ9", "content": "aZ9"}, ("rZ9", "aZ9")),
+                               ({"content": "", "tool_calls": _calls}, ("fnPartA", "fnPartB")),
+                               ({"content": "aZ9", "tool_calls": _calls}, ("aZ9", "fnPartA", "fnPartB"))):
+            _text = _render(_reply, (_probe,) + _marks, False)
+            _hist = _render(_reply, (_probe,) + _marks + (_probe2,), True)
+            if not _text or not _hist: continue
+            _last = max(_marks, key = _text.rfind)
+            if _text.count(response_part) < 2:
+                _hist = _hist[_hist.rfind(_last) + len(_last) : _hist.find(_probe2)]
+                if _ins and _ins in _hist: _hist = _hist[:_hist.rfind(_ins)]
+                _single.extend((_text[_text.rfind(_last) + len(_last):], _hist))
+                continue
+            _part_ids = set()
+            for _t in (_text, _hist[:_hist.find(_probe2)]):
+                _at = _t.find(response_part)
+                while (_at := _t.find(response_part, _at + 1)) != -1:
+                    _seg = _t[:_at]
+                    _seg = _seg[max(_seg.rfind(x) + len(x) for x in (_probe, response_part) + _marks if x in _seg):]
+                    _part_ids |= set(tokenizer(_seg, add_special_tokens = False).input_ids) if _seg else set()
+            _hist = _hist[_hist.rfind(_last) + len(_last) : _hist.find(_probe2)]
+            if _ins and _ins in _hist: _hist = _hist[:_hist.rfind(_ins)]
+            _ends = [_text[_text.rfind(_last) + len(_last):], _hist]
+            _found.extend({i for i in (tokenizer(t, add_special_tokens = False).input_ids if t else [])
+                           if i in special_ids} for t in _ends)
+            _inner |= _part_ids
+        if _found:
+            _plain = _render({"content": "aZ9"}, (_probe, "aZ9"), False), _render({"content": "aZ9"}, (_probe, "aZ9", _probe2), True)
+            if all(_plain):
+                _hist = _plain[1][_plain[1].rfind("aZ9") + 3 : _plain[1].find(_probe2)]
+                if _ins and _ins in _hist: _hist = _hist[:_hist.rfind(_ins)]
+                _single.extend((_plain[0][_plain[0].rfind("aZ9") + 3:], _hist))
+            for _end in _single:
+                _found.append({i for i in tokenizer(_end, add_special_tokens = False).input_ids if i in special_ids} if _end else set())
+        _found = [t - _inner for t in _found]
+        if _found and all(_found) and eos_token_id not in _inner:
+            part_spans = True
+            turn_end_ids |= set().union(*_found)
+
+    if getattr(_validating_parts, "nojoin", False): part_spans = False
+    if part_spans and not getattr(_validating_parts, "joincheck", False):
+        _validating_parts.joincheck = True
+        try:
+            _call = lambda names: [{"type": "function", "id": f"call{i}", "function": {"name": n, "arguments": {}}}
+                                   for i, n in enumerate(names)]
+            _schemas = [{"type": "function", "function": {"name": n, "description": "Probe.",
+                         "parameters": {"type": "object", "properties": {}}}} for n in ("fnJoinA", "fnJoinB")]
+            _u = {"role": "user", "content": "⁠JOINQ⁠"}
+            _checks = [
+                ([_u, {"role": "assistant", "content": "", "tool_calls": _call(["fnJoinA"])},
+                  {"role": "assistant", "content": "LASTq"}], ("LASTq",), ("fnJoinA",)),
+                ([_u, {"role": "assistant", "content": "", "tool_calls": _call(["fnJoinA", "fnJoinB"])},
+                  {"role": "assistant", "content": "LASTq"}], ("LASTq",), ("fnJoinA", "fnJoinB")),
+                ([_u, {"role": "assistant", "content": "ONEq"}, {"role": "assistant", "content": "TWOq"}], ("TWOq",), ("ONEq",)),
+                ([_u, {"role": "assistant", "content": "LEADq", "tool_calls": _call(["fnJoinA", "fnJoinB"])}],
+                 ("LEADq", "fnJoinA", "fnJoinB"), ()),
+                ([_u, {"role": "assistant", "content": "LEADq", "tool_calls": _call(["fnJoinA", "fnJoinB"])}, _u],
+                 ("LEADq", "fnJoinA", "fnJoinB"), ()),
+                ([_u, {"role": "assistant", "reasoning_content": "RSNq", "content": "ANSq"}], ("RSNq", "ANSq"), ()),
+                ([_u, {"role": "assistant", "reasoning": "RSNq", "content": "ANSq"}, _u], ("RSNq", "ANSq"), ()),
+            ]
+            _preset = hasattr(tokenizer, "_unsloth_input_part")
+            _masker = lambda: train_on_responses_only(
+                None, tokenizer = processor, return_function = True, last_response_only = True,
+                **({} if _preset else dict(instruction_part = instruction_part, response_part = response_part)))
+            _mask = _masker()
+            _validating_parts.nojoin = True
+            try: _mask_plain = _masker()
+            finally: _validating_parts.nojoin = False
+            _render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
+            def _render(msgs):
+                for _kw in ({}, {"tools": _schemas}):
+                    try: return _render_tok.apply_chat_template(msgs, tokenize = False, **_kw)
+                    except Exception: continue
+            # Multi-call templates end call parts mid-turn: call then reply is one turn there; single-call ones must split them.
+            _multi = str(_render(_checks[3][0])).count("fnJoin") >= 2
+            for _n, (_msgs, _keep, _drop) in enumerate(_checks):
+                if _n < 2 and _multi: _drop = ()
+                _out = _render(_msgs)
+                if not isinstance(_out, str) or not all(x in _out for x in _keep + _drop): continue
+                _ids = tokenizer(_out, add_special_tokens = False).input_ids
+                _kept, _plain = (tokenizer.decode([i for i, l in zip(_ids, m({"input_ids": [_ids]})["labels"][0]) if l != -100])
+                                 for m in (_mask, _mask_plain))
+                if not all(x in _kept for x in _keep) or any(x in _kept and x not in _plain for x in _drop):
+                    part_spans = False
+                    break
+        except Exception:
+            part_spans = False
+        finally:
+            _validating_parts.joincheck = False
+
+    # Unjoinable parts under the shortened marker would leave last_response_only with the turn's last part only.
+    _full_marker = _SHORTENED_MARKERS.get((str(_template), response_part.strip()))
+    if last_response_only and not part_spans and (_auto_parts or _detected_parts) and _full_marker and \
+        _full_marker.strip() != response_part.strip() and not getattr(_validating_parts, "on", False):
+        _was_override, _validating_parts.override = getattr(_validating_parts, "override", False), True
+        try:
+            _result = train_on_responses_only(
+                trainer, instruction_part = instruction_part, response_part = _full_marker, force_match = force_match,
+                tokenizer = processor, return_function = return_function, num_proc = num_proc,
+                last_response_only = last_response_only, mask_out_tokens = mask_out_tokens,
+            )
+        finally:
+            _validating_parts.override = _was_override
+        # Clear the parts the caller did not give: a pickled masker re-detects them (presets reject explicit parts).
+        if isinstance(_result, _ResponseMasker) and _given_response_part is None:
+            _result.arguments.update(instruction_part = None, response_part = None)
+        return _result
+
+    def _ends_turn(row, start, end):
+        # A terminator may sit inside the span's trailing run of added or whitespace tokens.
+        k = end - 1
+        while k >= start and (_forged_is_blank(int(row[k])) or int(row[k]) in special_ids or int(row[k]) in added_tokens):
+            if int(row[k]) in turn_end_ids: return True
+            k -= 1
+        return False
     if _auto_parts and "<|call|>" in token_ids and "<|start|>" in token_ids:
         _assistant = tokenizer("<|start|>assistant", add_special_tokens = False).input_ids
         if _assistant and _assistant[0] == token_ids["<|start|>"] and A_must[:len(_assistant)] == _assistant:
@@ -1335,6 +1609,23 @@ def train_on_responses_only(
     mask_out_firsts  = frozenset(mask_out_lookup) if len(mask_out_lookup) > 4 else None
 
     def _train_on_responses_only(examples):
+        result = _mask_documents(examples)
+        # Pretokenized rows can be padded inside a response: attention_mask 0 is never a target,
+        # while an EOS that doubles as PAD keeps mask 1. Applied after packed rows are rejoined.
+        masks = examples.get("attention_mask") if hasattr(examples, "get") else None
+        if masks is not None and getattr(masks, "ndim", 2) == 2:
+            if hasattr(masks, "tolist"): masks = masks.tolist()
+            for labels, mask in zip(result["labels"], masks):
+                if mask is None: continue
+                if hasattr(mask, "tolist"): mask = mask.tolist()
+                if not isinstance(mask, (list, tuple)) or len(mask) != len(labels) or 0 not in mask:
+                    continue
+                for i, keep in enumerate(mask):
+                    if keep == 0: labels[i] = -100
+        return result
+    pass
+
+    def _mask_documents(examples):
         # Packed rows (TRL's seq_lengths): mask each document alone, as if unpacked.
         seq_lengths_ = examples.get("seq_lengths") if hasattr(examples, "get") else None
         if seq_lengths_ is None:
@@ -1531,6 +1822,18 @@ def train_on_responses_only(
                     if s >= 0 and k < c and list(input_ids[s : k]) == assistant_ids:
                         spans.append((k, c + 1))
                 spans.sort()
+
+            if part_spans and len(spans) > 1:
+                joined = [spans[0]]
+                for start, end in spans[1:]:
+                    prev_start, prev_end = joined[-1]
+                    if prev_end < start <= prev_end + len_A_must + len(A_right_forward) and \
+                        list(input_ids[prev_end : prev_end + len_A_must]) == A_must and \
+                        not _ends_turn(input_ids, prev_start, prev_end):
+                        joined[-1] = (prev_start, end)
+                    else:
+                        joined.append((start, end))
+                spans = joined
 
             # Apply labels (last assistant turn only when last_response_only).
             # spans[-1:] is [] when no assistant turn was found, so such samples
@@ -2727,17 +3030,18 @@ def train_on_responses_only(
             # them, since passing them again hits the "already set" guard.
             coll_proc = getattr(data_collator, "processor", tokenizer)
             coll_tok = coll_proc.tokenizer if hasattr(coll_proc, "tokenizer") else coll_proc
-            parts = {} if hasattr(coll_tok, "_unsloth_input_part") else \
+            # The nested call re-reads auto-detected and preset parts; given ones are passed on.
+            parts = {} if hasattr(coll_tok, "_unsloth_input_part") or _auto_parts else \
                 dict(instruction_part = instruction_part, response_part = response_part)
-            data_collator.train_on_responses_only = train_on_responses_only(
-                None,
-                force_match        = force_match,
-                tokenizer          = coll_proc,
-                return_function    = True,
-                last_response_only = last_response_only,
-                mask_out_tokens    = mask_out_tokens,
-                **parts,
-            )
+            _nested = dict(force_match = force_match, tokenizer = coll_proc, return_function = True,
+                           last_response_only = last_response_only, mask_out_tokens = mask_out_tokens)
+            try:
+                data_collator.train_on_responses_only = train_on_responses_only(None, **_nested, **parts)
+            except ValueError:
+                # The collator's processor may not render text-only probes: keep the parts already resolved.
+                if not _auto_parts or hasattr(coll_tok, "_unsloth_input_part"): raise
+                data_collator.train_on_responses_only = train_on_responses_only(
+                    None, **_nested, instruction_part = instruction_part, response_part = response_part)
             print(f"Unsloth: Enabled response-only masking on your {type(data_collator).__name__} (image handling kept intact).")
             return trainer
     pass
@@ -3910,6 +4214,22 @@ def sft_prepare_dataset(
             if training_chat_template is not None:
                 _shared_template_kwargs["chat_template"] = training_chat_template
 
+            def _clean_messages(messages):
+                # Arrow fills missing keys with None, which `is defined` template checks then index.
+                messages = [
+                    {k: v for k, v in message.items() if v is not None}
+                    if isinstance(message, dict) else message
+                    for message in messages
+                ]
+                if is_vlm:
+                    # Processor templates index content parts, as TRL's prepare_multimodal_messages builds them.
+                    messages = [
+                        {**message, "content": [{"type": "text", "text": message["content"]}]}
+                        if isinstance(message, dict) and isinstance(message.get("content"), str) else message
+                        for message in messages
+                    ]
+                return messages
+
         if do_prompt_completion:
             _eos_token = getattr(tokenizer, 'eos_token', None)
 
@@ -3948,8 +4268,10 @@ def sft_prepare_dataset(
                     if training_chat_template is not None:
                         template_kwargs["chat_template"] = training_chat_template
                     tools = _row_tools(example)
+                    prompt = _clean_messages(example["prompt"])
+                    completion = _clean_messages(example["completion"])
                     prompt_ids = processing_class.apply_chat_template(
-                        example["prompt"], tokenize=True,
+                        prompt, tokenize=True,
                         add_generation_prompt=True, return_dict=False,
                         tools=tools,
                         **template_kwargs,
@@ -3957,7 +4279,7 @@ def sft_prepare_dataset(
                     if prompt_ids and isinstance(prompt_ids[0], list):
                         prompt_ids = prompt_ids[0]
                     pc_processed = processing_class.apply_chat_template(
-                        example["prompt"] + example["completion"],
+                        prompt + completion,
                         return_dict=True, tokenize=True,
                         return_assistant_tokens_mask=assistant_only_loss and not marker_masks,
                         tools=tools,
@@ -3984,24 +4306,29 @@ def sft_prepare_dataset(
 
             def _tokenize_pc_rows(rows):
                 # Rows with per-row tools / template kwargs go row by row.
+                batch_rows, batch_prompts, batch_pcs = [], [], []
                 if _is_conv:
-                    batch_rows = [
-                        i for i, row in enumerate(rows)
-                        if _batch_chat_template and row.get("tools") is None and not row.get("chat_template_kwargs")
-                        and _is_conversation(row["prompt"]) and _is_conversation(row["prompt"] + row["completion"])
-                    ]
+                    if _batch_chat_template:
+                        for i, row in enumerate(rows):
+                            if row.get("tools") is None and not row.get("chat_template_kwargs"):
+                                prompt = _clean_messages(row["prompt"])
+                                pc = prompt + _clean_messages(row["completion"])
+                                if _is_conversation(prompt) and _is_conversation(pc):
+                                    batch_rows.append(i)
+                                    batch_prompts.append(prompt)
+                                    batch_pcs.append(pc)
                 else:
                     batch_rows = list(range(len(rows)))
                 results = [None] * len(rows)
                 if batch_rows:
                     if _is_conv:
                         prompt_ids = processing_class.apply_chat_template(
-                            [rows[i]["prompt"] for i in batch_rows], tokenize=True,
+                            batch_prompts, tokenize=True,
                             add_generation_prompt=True, return_dict=False, tools=None,
                             **_shared_template_kwargs,
                         )
                         pc_processed = processing_class.apply_chat_template(
-                            [rows[i]["prompt"] + rows[i]["completion"] for i in batch_rows],
+                            batch_pcs,
                             return_dict=True, tokenize=True,
                             return_assistant_tokens_mask=assistant_only_loss and not marker_masks, tools=None,
                             **_shared_template_kwargs,
@@ -4069,21 +4396,6 @@ def sft_prepare_dataset(
                 not locals().get("_unsloth_wrapped_packing", False)
             message_cut = slice(-max_seq_length, None) if truncate_messages and \
                 getattr(args, "truncation_mode", "keep_start") == "keep_end" else slice(None, max_seq_length)
-            def _clean_messages(example):
-                # Arrow fills missing keys with None, which `is defined` template checks then index.
-                messages = [
-                    {k: v for k, v in message.items() if v is not None}
-                    if isinstance(message, dict) else message
-                    for message in example["messages"]
-                ]
-                if is_vlm:
-                    # Processor templates index content parts, as TRL's prepare_multimodal_messages builds them.
-                    messages = [
-                        {**message, "content": [{"type": "text", "text": message["content"]}]}
-                        if isinstance(message, dict) and isinstance(message.get("content"), str) else message
-                        for message in messages
-                    ]
-                return messages
 
             def _messages_result(input_ids, masks, labels):
                 result = {"input_ids": list(input_ids)}
@@ -4102,7 +4414,7 @@ def sft_prepare_dataset(
                 template_kwargs = dict(example.get("chat_template_kwargs") or {})
                 if training_chat_template is not None:
                     template_kwargs["chat_template"] = training_chat_template
-                messages = _clean_messages(example)
+                messages = _clean_messages(example["messages"])
                 tools = _row_tools(example)
                 processed = processing_class.apply_chat_template(
                     messages, tools = tools,
@@ -4128,7 +4440,7 @@ def sft_prepare_dataset(
                 if _batch_chat_template:
                     for i, row in enumerate(rows):
                         if row.get("tools") is None and not row.get("chat_template_kwargs"):
-                            messages = _clean_messages(row)
+                            messages = _clean_messages(row["messages"])
                             if _is_conversation(messages):
                                 batch_rows.append(i)
                                 batch_messages.append(messages)

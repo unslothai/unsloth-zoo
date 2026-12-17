@@ -114,4 +114,6 @@ def test_compiled_umt5_does_not_inline_disabled_attention(tmp_path):
     for layer in ("UMT5LayerSelfAttention_forward", "UMT5LayerCrossAttention_forward"):
         assert "fullgraph = True" not in decorators.get(layer, ""), decorators.get(layer)
     if UMT5Config(tie_word_embeddings = False).tie_word_embeddings:
-        assert 'getattr(self.config, "scale_decoder_outputs"' in generated
+        # Unsloth's patch, or transformers 5.27+'s own config flag.
+        assert ('getattr(self.config, "scale_decoder_outputs"' in generated
+                or "if self.config.scale_decoder_outputs:" in generated)

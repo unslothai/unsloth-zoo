@@ -68,6 +68,7 @@ __all__ = [
 
     "patch_unsloth_smart_gradient_checkpointing",
     "unpatch_unsloth_smart_gradient_checkpointing",
+    "patch_checkpoint_function_routing",
     "reset_unsloth_gradient_checkpointing_buffers",
     "NonReentrantActivationOffloader",
     "non_reentrant_offload_hooks",
@@ -114,10 +115,8 @@ _KEEP_BUDGET_REFRESH = 256
 
 
 def _device_free_bytes(device_index):
-    free, total = torch.cuda.mem_get_info(device_index)
-    # Blocks torch has cached but not handed out are free for the next activation too.
-    cached = torch.cuda.memory_reserved(device_index) - torch.cuda.memory_allocated(device_index)
-    return int(free) + max(int(cached), 0), int(total)
+    from .memory_budget import cuda_reusable_bytes
+    return cuda_reusable_bytes(device_index)
 
 
 def _keeps_on_device(device_index, nbytes = 0):
@@ -1268,6 +1267,25 @@ def moe_checkpoint_routing(module, top_k_index, top_k_weights):
     if not grad_mode:
         return index, weights
     return index, _blend_checkpoint_routing(top_k_index, top_k_weights, index, weights)
+
+
+def moe_checkpoint_router_logits(module, logits):
+    """In a checkpoint replay, the first pass's router logits, with the gradient passed straight through."""
+    if not isinstance(logits, torch.Tensor) or not logits.is_floating_point() or logits.dim() < 2 \
+            or not getattr(module, "training", False):
+        return logits
+    grad_mode = torch.is_grad_enabled()
+    empty = logits.new_empty(logits.shape[:-1] + (0,))
+    if not torch.compiler.is_compiling():
+        _, found = _checkpoint_route_found(logits, empty, grad_mode)
+        if found is None:
+            return logits
+        values = found[0]
+    else:
+        values = _moe_checkpoint_route_op(logits.detach(), empty, grad_mode)[0]
+    if not grad_mode:
+        return values
+    return values + (logits - logits.detach())
 
 
 def _detach_checkpoint_args(args):
@@ -3634,6 +3652,35 @@ def patch_unsloth_smart_gradient_checkpointing(dtype = None):
 pass
 
 
+def _routing_checkpoint_function(base):
+    class UnslothRoutingCheckpointFunction(base):
+        _unsloth_routing = True
+
+        @staticmethod
+        def forward(ctx, run_function, preserve_rng_state, *args):
+            ctx._routing_frame = _new_checkpoint_routing_frame(args)
+            with _checkpoint_routing_scope(ctx._routing_frame, False):
+                return base.forward(ctx, run_function, preserve_rng_state, *args)
+
+        @staticmethod
+        def backward(ctx, *args):
+            with _checkpoint_routing_scope(getattr(ctx, "_routing_frame", None), True):
+                return base.backward(ctx, *args)
+
+    UnslothRoutingCheckpointFunction.__qualname__ = UnslothRoutingCheckpointFunction.__name__
+    return UnslothRoutingCheckpointFunction
+
+
+def patch_checkpoint_function_routing():
+    checkpoint_module = torch.utils.checkpoint
+    current = getattr(checkpoint_module, "CheckpointFunction", None)
+    if current is None or getattr(current, "_unsloth_routing", False) \
+            or current.__name__ == "UnslothCheckpointFunction":
+        return
+    checkpoint_module.CheckpointFunction = _routing_checkpoint_function(current)
+pass
+
+
 def unpatch_unsloth_smart_gradient_checkpointing():
     # All Unsloth Zoo code licensed under LGPLv3
     release_saved_attention_host_pool()
@@ -3687,6 +3734,7 @@ def unpatch_unsloth_smart_gradient_checkpointing():
             torch.utils.checkpoint, "_old_checkpoint",
             torch.utils.checkpoint.checkpoint
         )
+    patch_checkpoint_function_routing()
 pass
 
 

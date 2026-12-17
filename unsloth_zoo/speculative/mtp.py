@@ -24,6 +24,7 @@ __all__ = [
     "load_mtp_state_dict",
     "Qwen35MTPHead",
     "build_mtp_head",
+    "cast_mtp_head",
 ]
 
 import json
@@ -442,12 +443,19 @@ def build_mtp_head(target_model_or_config, state_dict = None, dtype = None, devi
                 f"Unsloth: MTP state_dict does not match the head: missing={missing}, unexpected={unexpected}"
             )
     if dtype is not None:
-        # Keep the rope frequencies fp32: a bf16 round trip cannot be undone by .float().
-        frequencies = {
-            name: buffer.detach().clone().float()
-            for name, buffer in head.rotary_emb.named_buffers(recurse = False) if "inv_freq" in name
-        }
-        head = head.to(dtype)
-        for name, buffer in frequencies.items():
-            setattr(head.rotary_emb, name, buffer)
+        head = cast_mtp_head(head, dtype)
+    return head
+
+
+def cast_mtp_head(head, dtype):
+    from .nextn import NextNHead, cast_nextn_head
+    if isinstance(head, NextNHead):
+        return cast_nextn_head(head, dtype)
+    frequencies = {
+        name: buffer.detach().clone().float()
+        for name, buffer in head.rotary_emb.named_buffers(recurse = False) if "inv_freq" in name
+    }
+    head = head.to(dtype)
+    for name, buffer in frequencies.items():
+        setattr(head.rotary_emb, name, buffer)
     return head

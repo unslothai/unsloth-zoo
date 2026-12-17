@@ -621,6 +621,8 @@ def _as_array_mask(q, k, mask):
 # mlx 0.32.5 fused SDPA VJP keeps its P and dS tiles in input dtype; fp32 wins only at 2047+ queries and D64/128.
 _FP32_CAUSAL_HEAD_DIMS = frozenset((64, 128))
 _FP32_CAUSAL_MIN_QUERIES = 2047
+# Set by MLXTrainer under float16 loss scaling: scaled grads no longer underflow, so the fp32 route only costs time.
+_MLX_LOSS_SCALED_TRAINING = contextvars.ContextVar("unsloth_mlx_loss_scaled_training", default=False)
 
 
 def _fp32_runs_stock_kernels():
@@ -680,6 +682,7 @@ def _wrap_training_sdpa(original):
         # Disjoint by head dim, so each call takes at most one: D64/D128 fp32 route, D > 256 query chunks, else stock.
         if (all(value is None for value in kwargs.values()) and isinstance(mask, str) and mask == "causal"
                 and T >= _FP32_CAUSAL_MIN_QUERIES and mlx_training_patches_active()
+                and not _MLX_LOSS_SCALED_TRAINING.get()
                 and _fp32_attention_routes(q, k, v, mask, _FP32_CAUSAL_HEAD_DIMS) and _fp32_runs_stock_kernels()):
             return _fp32_attention(original, q, k, v, scale, mask)
         if (all(value is None for value in kwargs.values()) and mlx_training_patches_active()
@@ -3712,9 +3715,17 @@ def _vlm_hidden_states(model, batch_dict, cache=None):
     if shared_kv is not None:
         backbone_kwargs["cache"] = shared_kv
     layout = _PADDING_FREE_LAYOUT.get()
+    # Mirrors mlx-vlm 0.8.5's Gemma 3 call: padding_mask keeps left padding out of attention; has_image_tokens (pixels in batch) says whether image-token ids are image blocks.
+    mirrors_model_call = (merged_embeds is not None and "token_type_ids" not in backbone_kwargs
+                          and _keeps_forwarded_mask(model))
+    backbone_params = inspect.signature(getattr(_get_text_backbone(model), "__call__", None) or (lambda: None)).parameters
+    if mirrors_model_call and layout is None and fwd_attn_mask is not None and "padding_mask" in backbone_params:
+        backbone_kwargs["padding_mask"] = fwd_attn_mask
     if layout is not None:
         inputs, merged_embeds, backbone_kwargs = _padding_free_vlm_inputs(
             inputs, merged_embeds, backbone_kwargs, layout)
+    if mirrors_model_call and "has_image_tokens" in backbone_params:
+        backbone_kwargs["has_image_tokens"] = pixel_values is not None
 
     return _forward_text_hidden_states(
         model,
@@ -17133,9 +17144,11 @@ def _mlx_constant_1d_value(value):
 def _mlx_sanitize_probe(model, weights):
     """Run model.sanitize on a shallow copy, since phi4mm caches split LoRA weights on the instance and gemma3_text pops
     lm_head for tied checkpoints; an uncopyable model is left unmeasured."""
+    from .loader import _qwen4_layout_for_norm_offsets
+
     probe = copy.copy(model)
     probe._unsloth_measuring_norm_offsets = True
-    return probe.sanitize(weights)
+    return probe.sanitize(_qwen4_layout_for_norm_offsets(probe, weights))
 
 
 def _mlx_sanitizer_norm_offsets(model):

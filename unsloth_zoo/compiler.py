@@ -172,6 +172,7 @@ pass
 from unsloth_zoo.fused_losses import forward_adapter as _forward_adapter
 _forward_adapter.lm_head_on_old_cuda_arch = lm_head_on_old_cuda_arch
 del _forward_adapter
+from unsloth_zoo.fused_losses.forward_adapter import lm_head_input  # the generated logits lines call it
 
 OLD_TRITON_VERSION = triton is None or Version(triton.__version__) < Version("3.0.0")
 
@@ -250,6 +251,7 @@ DISABLE_COMPILE_FUNCTIONS = [
     "get_vision_pixel_shuffle_index",   # muse_glimmer
     "get_vision_frame_index",           # kimi_k25
     "get_vision_temporal_merge_index",  # kimi_k25
+    "get_vision_frame_lengths",         # llava_onevision1_5
 ]
 
 
@@ -300,6 +302,14 @@ MODEL_FUNCTION_SOURCE_REWRITES = {
             "nope, rope = x[..., :-rope_dim], x[..., -rope_dim:]",
             "nope, rope = x.split([x.shape[-1] - rope_dim, rope_dim], dim = -1)",
         ),
+    },
+}
+
+
+# {model_type: {function: source}}: upstream already ships the safe form (5.27 deepseek_v4); compiles unchanged.
+MODEL_FUNCTION_SAFE_SOURCES = {
+    "deepseek_v4": {
+        "apply_rotary_pos_emb": "x_pass, x_rot = x.split([x.shape[-1] - rotary_dim, rotary_dim], dim=-1)",
     },
 }
 
@@ -440,6 +450,15 @@ def model_function_source_rewrites(modeling_file, model_type):
             continue
         if source.count(old) == 1:
             applicable[name] = (old, new)
+    for name, safe in MODEL_FUNCTION_SAFE_SOURCES.get(model_type, {}).items():
+        if name in applicable:
+            continue
+        try:
+            source = inspect.getsource(getattr(modeling_file, name))
+        except Exception:
+            continue
+        if source.count(safe) == 1:
+            applicable[name] = (safe, safe)
     return applicable
 
 
@@ -780,7 +799,7 @@ from unsloth_zoo.loss_utils import (
     fused_linear_cross_entropy,
     unsloth_fused_ce_loss,
 )
-from unsloth_zoo.fused_losses.forward_adapter import lm_head_fake_quantize, lm_head_needs_module_forward, lm_head_weight_meta, unsloth_fused_lm_head_loss
+from unsloth_zoo.fused_losses.forward_adapter import lm_head_fake_quantize, lm_head_input, lm_head_needs_module_forward, lm_head_weight_meta, unsloth_fused_lm_head_loss
 from unsloth_zoo.fused_losses.forward_install import _can_fuse_loss, _fuses_model
 from unsloth_zoo.compiler import lm_head_on_old_cuda_arch
 from unsloth_zoo.fused_losses.cross_entropy_loss import unsloth_count_aware_cross_entropy, unsloth_loss_count_kwargs, unsloth_fsdp_unshard
@@ -1284,6 +1303,14 @@ def get_mask_functions():
 
 
 pass
+
+
+def _dispatches_attention_at_runtime(forward_source):
+    """True when attention goes only through ``ALL_ATTENTION_FUNCTIONS``, with no direct SDPA call."""
+    return (
+        "ALL_ATTENTION_FUNCTIONS" in forward_source
+        and "scaled_dot_product_attention" not in forward_source
+    )
 
 
 def _all_attention_functions_has_sdpa():
@@ -3822,7 +3849,7 @@ if RETURN_HIDDEN_STATES:
     logits = hidden_states\\1
 elif labels is None:
     __DYNAMO__RECOMPILING__
-    logits = self.lm_head(hidden_states\\1)
+    logits = self.lm_head(lm_head_input(hidden_states\\1, self.lm_head))
     # Inference returns these logits to the caller, so they must carry the same
     # scale and softcap transforms the training branches below apply. Leaving
     # them off does not change greedy decoding, since tanh is monotonic, but it
@@ -3924,7 +3951,7 @@ if RETURN_HIDDEN_STATES:
     logits = hidden_states\\1
 elif labels is None:
     __DYNAMO__RECOMPILING__
-    logits = self.lm_head(hidden_states\\1)
+    logits = self.lm_head(lm_head_input(hidden_states\\1, self.lm_head))
     # Inference returns these logits to the caller, so they must carry the same
     # scale and softcap transforms the training branches below apply. Leaving
     # them off does not change greedy decoding, since tanh is monotonic, but it
@@ -3987,7 +4014,7 @@ elif _can_fuse_loss(self.loss_function) and labels is not None and not NOT_RETUR
         logits = logits * (\\4)
     loss = self.loss_function(logits, labels.to(lm_head_weight_meta(self.lm_head).device), vocab_size=\\8, **\\9)
 else:
-    logits = self.lm_head(hidden_states\\1)
+    logits = self.lm_head(lm_head_input(hidden_states\\1, self.lm_head))
     if (\\2) != ():
         logits = logits * (\\2)
     if (\\3) != ():
@@ -4052,7 +4079,7 @@ if RETURN_HIDDEN_STATES:
     logits = hidden_states\\1
 elif labels is None:
     __DYNAMO__RECOMPILING__
-    logits = self.lm_head(hidden_states\\1)
+    logits = self.lm_head(lm_head_input(hidden_states\\1, self.lm_head))
     # Inference returns these logits to the caller, so they must carry the same
     # scale and softcap transforms the training branches below apply. Leaving
     # them off does not change greedy decoding, since tanh is monotonic, but it
@@ -4291,7 +4318,7 @@ def _apply_fused_lm_head(forward, module=None):
             )
             .replace(
                 "$LOGITSCALINGDIVISION$",
-                r"(?:[\n\s]{0,}logits = logits \/ (self\.[^ \n]{1,})[^\n]{0,})?###",
+                r"(?:[\n\s]{0,}logits = logits \/ ((?:getattr\()?self\.[^ \n]{1,})[^\n]{0,})?###",
             )
             .replace(
                 "$LOGITSOFTCAPPING$",
@@ -4473,7 +4500,7 @@ def _apply_fused_lm_head(forward, module=None):
                 )
         if "slice_indices" in forward:
             replacement = (
-                "logits = self.lm_head(hidden_states[:, slice_indices, :]) if os.environ.get('UNSLOTH_RETURN_LOGITS', '0') == '1' else EMPTY_LOGITS\n"
+                "logits = self.lm_head(lm_head_input(hidden_states[:, slice_indices, :], self.lm_head)) if os.environ.get('UNSLOTH_RETURN_LOGITS', '0') == '1' else EMPTY_LOGITS\n"
                 + (len(spaces) - 4) * " "
                 + "loss = None\n"
                 + replacement
@@ -4481,7 +4508,7 @@ def _apply_fused_lm_head(forward, module=None):
             )
         else:
             replacement = (
-                "logits = self.lm_head(hidden_states) if os.environ.get('UNSLOTH_RETURN_LOGITS', '0') == '1' else EMPTY_LOGITS\n"
+                "logits = self.lm_head(lm_head_input(hidden_states, self.lm_head)) if os.environ.get('UNSLOTH_RETURN_LOGITS', '0') == '1' else EMPTY_LOGITS\n"
                 + (len(spaces) - 4) * " "
                 + "loss = None\n"
                 + replacement
@@ -4499,11 +4526,11 @@ def _apply_fused_lm_head(forward, module=None):
         # Return logits back
         if "logits = outputs.logits" in cross_entropy_find:
             forward = forward.replace(
-                "logits = self.lm_head(hidden_states[:, slice_indices, :]) if os.environ.get('UNSLOTH_RETURN_LOGITS', '0') == '1' else EMPTY_LOGITS",
+                "logits = self.lm_head(lm_head_input(hidden_states[:, slice_indices, :], self.lm_head)) if os.environ.get('UNSLOTH_RETURN_LOGITS', '0') == '1' else EMPTY_LOGITS",
                 "logits = outputs.logits",
             )
             forward = forward.replace(
-                "logits = self.lm_head(hidden_states) if os.environ.get('UNSLOTH_RETURN_LOGITS', '0') == '1' else EMPTY_LOGITS",
+                "logits = self.lm_head(lm_head_input(hidden_states, self.lm_head)) if os.environ.get('UNSLOTH_RETURN_LOGITS', '0') == '1' else EMPTY_LOGITS",
                 "logits = outputs.logits",
             )
         # Fix vocab_size = (vocab_size=
@@ -5921,6 +5948,16 @@ def fixup_fused_lm_head(source):
         source,
         flags = re.MULTILINE,
     )
+    # LlavaNext (transformers 5.26): Granite-Vision divides by logits_scaling, other text configs have none. `or()` is
+    # the "no scaling" sentinel every fused branch checks; 1.0 divides exactly.
+    source = re.sub(
+        r"^([ \t]+)(?:#[^\n]*\n[ \t]*)*logits_scaling = getattr\(self\.config\.text_config, \"logits_scaling\", None\)\n"
+        r"[ \t]+if logits_scaling is not None and logits_scaling != 1\.0:\n"
+        r"[ \t]+logits = logits / logits_scaling$",
+        lambda m: f'{m.group(1)}logits = logits / getattr(self.config.text_config,"logits_scaling",None)or()',
+        source,
+        flags = re.MULTILINE,
+    )
     # Gemma 3N
     source = source.replace(
         "if (final_logit_softcapping := self.config.get_text_config().final_logit_softcapping) is not None:",
@@ -6157,6 +6194,29 @@ def _hub_wrapper_nonlocals(obj):
             return nonlocals
         fn = getattr(fn, "__wrapped__", None)
     return {}
+
+
+# Keep scan/conv1d entry points as transformers ships them: unwrapping them changed Falcon Mamba and Nemotron-H logits.
+_KERNELS_FUNC_KEEP = re.compile(r"scan|conv1d")
+
+
+def _kernels_func_original(obj, modeling_file, name):
+    """Unwrap a `kernels` Func module to its plain function (the compiler cannot read the Func's source), else obj."""
+    if not isinstance(obj, torch.nn.Module) or _KERNELS_FUNC_KEEP.search(name):
+        return obj
+    forward = vars(type(obj)).get("forward")
+    try:
+        func = inspect.getclosurevars(forward).nonlocals.get("func") if forward else None
+    except (TypeError, ValueError):
+        return obj
+    if (
+        inspect.isfunction(func)
+        and not hasattr(func, "__wrapped__")
+        and func.__name__ == name
+        and func.__module__ == getattr(modeling_file, "__name__", None)
+    ):
+        return func
+    return obj
 
 
 def _kernelized_now(func):
@@ -6814,6 +6874,17 @@ def _unpatch_modeling_file(modeling_file, model_location = None):
             pass
 
 
+def _unsloth_num_gpus_used(model):
+    """Accelerators holding the model's parameters, for the training banner. Host RAM (16-bit masters an int8 /
+    fp8 LoRA base offloads) and meta tensors are not GPUs; a CPU-only run still reports 1."""
+    devices = set()
+    for p in model.parameters():
+        device = getattr(p, "device", None)
+        if device is not None and device.type not in ("cpu", "meta"):
+            devices.add(device)
+    return max(len(devices), 1)
+
+
 @_compile_versions_scope
 def unsloth_compile_transformers(
     model_type: str = "llama",
@@ -7161,9 +7232,11 @@ def unsloth_compile_transformers(
     # Also check if it's an attention module
     gradient_checkpointed_modules = []
     scaled_dot_product_attention_modules = []
+    sdpa_capable_attention_modules = []
     full_attention_modules = []
     router_logit_cast_modules = []
     rnn_modules = []
+    file_refuses_sdpa = "_supports_sdpa = False" in full_source
 
     for module in torch_modules:
         source = eval(f"modeling_file.{module}")
@@ -7179,8 +7252,15 @@ def unsloth_compile_transformers(
         elif (
             "scaled_dot_product_attention" in source
             or "ALL_ATTENTION_FUNCTIONS" in source
-        ) and ("_supports_sdpa = False" not in full_source):
+        ) and not file_refuses_sdpa:
             # Must add _supports_sdpa check since now all modules use ALL_ATTENTION_FUNCTIONS
+            scaled_dot_product_attention_modules.append(module)
+            sdpa_capable_attention_modules.append(module)
+        elif _dispatches_attention_at_runtime(source) and not any(
+            module.endswith(x) for x in DISABLE_COMPILE_MODULES
+        ):
+            # ALL_ATTENTION_FUNCTIONS follows each module's (sub-)config, so a file-level
+            # `_supports_sdpa = False` must not drop them. They do not vote on supports_sdpa.
             scaled_dot_product_attention_modules.append(module)
         elif (
             "nn.functional.softmax" in source
@@ -7237,7 +7317,7 @@ def unsloth_compile_transformers(
         ):
             if supports_sdpa[0] != False:
                 supports_sdpa[0] = True
-        elif len(scaled_dot_product_attention_modules) != 0:
+        elif len(sdpa_capable_attention_modules) != 0:
             if supports_sdpa[0] != False:
                 supports_sdpa[0] = True
         elif _all_attention_functions_has_sdpa():
@@ -7963,7 +8043,7 @@ def unsloth_compile_transformers(
     front_spaces = re.match(r"([\s\t]{1,})", inner_training_loop).group(0)
 
     debug_info = """debug_info = \\
-        f"==((====))==  Unsloth - 2x faster free finetuning | Num GPUs used = {len(set(p.device for p in model.parameters()))}\\n"\\
+        f"==((====))==  Unsloth - 2x faster free finetuning | Num GPUs used = {_unsloth_num_gpus_used(model)}\\n"\\
         f"   {chr(92)}{chr(92)}   /|    Num examples = {num_examples:,} | Num Epochs = {num_train_epochs:,} | Total steps = {max_steps:,}\\n"\\
         f"O^O/ {chr(92)}_/ {chr(92)}    Batch size per device = {self._train_batch_size:,} | Gradient accumulation steps = {args.gradient_accumulation_steps}\\n"\\
         f"{chr(92)}        /    Data Parallel GPUs = {args.world_size} | Total batch size ({self._train_batch_size} x {args.gradient_accumulation_steps} x {args.world_size}) = {total_train_batch_size:,}\\n"\\
@@ -8023,7 +8103,7 @@ def unsloth_compile_transformers(
         mask_functions = get_mask_functions()
         # Fix up function signatures
         for module in called_functions:
-            function = eval(f"{model_location}.{module}")
+            function = _kernels_func_original(eval(f"{model_location}.{module}"), modeling_file, module)
 
             # This does not always succeed, so need to check:
             if type(function) is ScriptFunction:
@@ -8116,7 +8196,7 @@ def unsloth_compile_transformers(
         for module in called_functions:
             if module in all_standalone_classes:
                 continue
-            function = eval(f"{model_location}.{module}")
+            function = _kernels_func_original(eval(f"{model_location}.{module}"), modeling_file, module)
 
             # This does not always succeed, so need to check:
             if type(function) is ScriptFunction:
@@ -8136,7 +8216,7 @@ def unsloth_compile_transformers(
                 source = source.replace(*function_source_rewrites[module])
 
             # Bool masks are only right for SDPA consumers; eager-only models (LED's Longformer) add them.
-            if sdpa_bool_masks and len(scaled_dot_product_attention_modules) != 0:
+            if sdpa_bool_masks and len(sdpa_capable_attention_modules) != 0:
                 source = convert_attention_masks_to_bool(module, source)
 
             # Fix dict-based attention masks for gpt_oss (transformers 5.x).

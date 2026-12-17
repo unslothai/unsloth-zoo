@@ -1,0 +1,251 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+import glob
+import json
+import os
+
+import pytest
+import torch
+
+bnb = pytest.importorskip("bitsandbytes")
+
+
+def _base(folder, arch, tied = False):
+    import tokenizers
+    import transformers
+    from transformers import PreTrainedTokenizerFast
+
+    torch.manual_seed(0)
+    config = getattr(transformers, arch + "Config")(
+        vocab_size = 256, hidden_size = 128, intermediate_size = 256, num_hidden_layers = 1,
+        num_attention_heads = 4, num_key_value_heads = 2, max_position_embeddings = 128,
+        tie_word_embeddings = tied, bos_token_id = 2, eos_token_id = 2, pad_token_id = 1,
+    )
+    getattr(transformers, arch + "ForCausalLM")(config).save_pretrained(folder)
+    vocab = {"<unk>": 0, "<pad>": 1, "<eos>": 2, **{f"t{i}": i for i in range(3, 256)}}
+    tok = tokenizers.Tokenizer(tokenizers.models.WordLevel(vocab, unk_token = "<unk>"))
+    tok.pre_tokenizer = tokenizers.pre_tokenizers.Whitespace()
+    PreTrainedTokenizerFast(tokenizer_object = tok, unk_token = "<unk>", pad_token = "<pad>",
+                            eos_token = "<eos>").save_pretrained(folder)
+
+
+def _qlora(folder, quant_type, storage = torch.uint8, add_tokens = False, **kwargs):
+    from transformers import BitsAndBytesConfig
+    from unsloth_zoo.cpu.loader import FastCPUModel
+
+    quantization_config = BitsAndBytesConfig(
+        load_in_4bit = True, bnb_4bit_quant_type = quant_type, bnb_4bit_use_double_quant = quant_type == "nf4",
+        bnb_4bit_compute_dtype = torch.float32, bnb_4bit_quant_storage = storage,
+    )
+    model, tokenizer = FastCPUModel.from_pretrained(
+        str(folder), max_seq_length = 64, load_in_4bit = True, dtype = torch.float32, local_files_only = True,
+        quantization_config = quantization_config, use_gradient_checkpointing = False,
+    )
+    if getattr(model, "_unsloth_cpu_4bit_skipped", None) is not None:
+        pytest.skip(reason = f"the CPU loader fell back from 4-bit: {model._unsloth_cpu_4bit_skipped}")
+    if add_tokens:
+        from unsloth_zoo.tokenizer_utils import add_new_tokens
+        add_new_tokens(model, tokenizer, new_tokens = ["<new_a>", "<new_b>"])
+    model = FastCPUModel.get_peft_model(model, r = 8, lora_alpha = 16, target_modules = ["q_proj", "v_proj"],
+                                        lora_dropout = 0, random_state = 3, **kwargs)
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if "lora_B" in name:
+                p.normal_(0, 0.02)  # nonzero B; a zero LoRA delta would make the merge check vacuous
+    return model, tokenizer
+
+
+# bitsandbytes 4-bit code tables, written out so the reference does not reuse bitsandbytes' own decoder.
+_NF4 = [-1.0, -0.6961928009986877, -0.5250730514526367, -0.39491748809814453, -0.28444138169288635,
+        -0.18477343022823334, -0.09105003625154495, 0.0, 0.07958029955625534, 0.16093020141124725,
+        0.24611230194568634, 0.33791524171829224, 0.44070982933044434, 0.5626170039176941,
+        0.7229568362236023, 1.0]
+_FP4 = [x / 12 for x in (0, 0.0625, 8.0, 12.0, 4.0, 6.0, 2.0, 3.0, -0.0, -0.0625, -8.0, -12.0, -4.0, -6.0, -2.0, -3.0)]
+
+
+def _scale_blocks(values, scales, blocksize):
+    return values * scales.float()[torch.arange(values.numel()) // blocksize]
+
+
+def _decode_4bit(packed, state):
+    """Two codes per byte, even index in the high nibble, whatever dtype holds the bytes; trailing padding dropped."""
+    raw = packed.reshape(-1).view(torch.uint8)
+    rows, cols = state.shape
+    codes = torch.stack([raw >> 4, raw & 0xF], 1).reshape(-1)[: rows * cols].long()
+    table = torch.tensor(_NF4 if state.quant_type == "nf4" else _FP4, dtype = torch.float32)
+    absmax = state.absmax.float()
+    if state.nested:
+        absmax = _scale_blocks(state.state2.code.float()[state.absmax.reshape(-1).long()], state.state2.absmax,
+                               state.state2.blocksize) + state.offset
+    return _scale_blocks(table[codes], absmax, state.blocksize).reshape(rows, cols).to(state.dtype)
+
+
+def _reference(model):
+    hf = model.get_base_model()
+    modules = dict(hf.named_modules())
+    ref, decoded, adapted = {}, 0, 0
+    for name, p in hf.named_parameters():
+        if ".lora_" in name:
+            continue
+        key = name.replace(".base_layer.", ".")
+        state = getattr(p, "quant_state", None)
+        if state is not None:
+            decoded += 1
+            value = _decode_4bit(p.data, state).float()
+        else:
+            value = p.detach().float().clone()
+        layer = modules[key.rsplit(".", 1)[0]]
+        if name.endswith(".base_layer.weight"):
+            adapted += 1
+            value = value + (layer.lora_B["default"].weight.float() @ layer.lora_A["default"].weight.float()) \
+                * layer.scaling["default"]
+        ref[key] = value
+    assert decoded > adapted == 2
+    return ref
+
+
+def _read(folder):
+    from safetensors.torch import load_file
+
+    tensors = {}
+    for path in sorted(glob.glob(os.path.join(folder, "*.safetensors"))):
+        tensors.update(load_file(path))
+    return tensors
+
+
+@pytest.mark.parametrize("arch, quant_type, storage", [
+    ("Llama", "nf4", torch.uint8), ("Qwen2", "fp4", torch.uint8),
+    ("Llama", "nf4", torch.bfloat16), ("Qwen2", "fp4", torch.float16), ("Llama", "nf4", torch.float32),
+])
+def test_dequant_opt_in_exports_dense_merged_weights(tmp_path, monkeypatch, arch, quant_type, storage):
+    from transformers import AutoModelForCausalLM
+
+    _base(tmp_path / "base", arch)
+    model, tokenizer = _qlora(tmp_path / "base", quant_type, storage)
+    packed = [p for p in model.parameters() if isinstance(p, bnb.nn.Params4bit)]
+    assert packed and all(p.dtype == storage for p in packed)
+    ref = _reference(model)
+    live = {k: v.clone() for k, v in model.state_dict().items()}
+
+    for choice in (None, "original"):
+        if choice is None:
+            monkeypatch.delenv("UNSLOTH_QLORA_MERGE_BASE", raising = False)
+        else:
+            monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", choice)
+        with pytest.raises(NotImplementedError, match = "4-bit"):
+            model.save_pretrained_merged(str(tmp_path / f"refused_{choice}"), tokenizer, save_method = "merged_16bit")
+
+    monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
+    for name, kwargs in (("fp32", dict(dtype = torch.float32)), ("default", {})):
+        out = tmp_path / name
+        model.save_pretrained_merged(str(out), tokenizer, save_method = "merged_16bit", max_shard_size = "64KB",
+                                     **kwargs)
+        config = json.loads((out / "config.json").read_text())
+        assert "quantization_config" not in config
+        tensors = _read(out)
+        assert set(tensors) == set(ref)
+        dtypes = {t.dtype for t in tensors.values()}
+        assert len(dtypes) == 1
+        dtype = dtypes.pop()
+        assert dtype == torch.float32 if name == "fp32" else dtype in (torch.float16, torch.bfloat16)
+        for key, value in ref.items():
+            assert tensors[key].shape == value.shape, key
+            assert torch.equal(tensors[key], value.to(dtype)), key
+        dense, info = AutoModelForCausalLM.from_pretrained(str(out), dtype = torch.float32, output_loading_info = True)
+        assert not any(info.get(k) for k in ("missing_keys", "unexpected_keys", "mismatched_keys")), info
+        assert not hasattr(dense.config, "quantization_config")
+    after = model.state_dict()
+    # Packed bytes can encode NaNs in the floating storage dtype.
+    assert set(after) == set(live)
+    for key, value in live.items():
+        assert after[key].dtype == value.dtype and after[key].shape == value.shape
+        assert torch.equal(after[key].reshape(-1).view(torch.uint8), value.reshape(-1).view(torch.uint8)), key
+
+
+@pytest.mark.parametrize("tied", [False, True])
+def test_dequant_export_keeps_active_vocabulary_tables(tmp_path, monkeypatch, tied):
+    from transformers import AutoModelForCausalLM
+
+    _base(tmp_path / "base", "Llama", tied = tied)
+    model, tokenizer = _qlora(tmp_path / "base", "nf4", add_tokens = True)
+    inputs, outputs = model.get_input_embeddings(), model.get_output_embeddings()
+    assert (inputs.weight is outputs.weight) == tied
+    with torch.no_grad():
+        inputs.weight[256].add_(1)
+        outputs.weight[257].sub_(2)
+    expected = [module.weight.detach().clone() for module in (inputs, outputs)]
+    assert all(not torch.equal(module.original_module.weight, w)
+               for module, w in zip((inputs, outputs), expected))
+
+    monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
+    out = tmp_path / "merged"
+    model.save_pretrained_merged(str(out), tokenizer, save_method = "merged_16bit",
+                                 max_shard_size = "64KB", dtype = torch.float32)
+    dense, info = AutoModelForCausalLM.from_pretrained(str(out), output_loading_info = True, local_files_only = True)
+    assert not any(info.get(k) for k in ("missing_keys", "unexpected_keys", "mismatched_keys")), info
+    assert (dense.get_input_embeddings().weight is dense.get_output_embeddings().weight) == tied
+    for module, w in zip((dense.get_input_embeddings(), dense.get_output_embeddings()), expected):
+        assert torch.equal(module.weight, w)
+    index = json.loads((out / "model.safetensors.index.json").read_text())
+    assert index["metadata"]["total_parameters"] == sum(p.numel() for p in dense.parameters())
+    assert not any("modules_to_save" in k or "original_module" in k for k in index["weight_map"])
+
+
+@pytest.mark.parametrize("tied", [False, True])
+def test_dequant_export_keeps_sparse_vocabulary_rows(tmp_path, monkeypatch, tied):
+    from transformers import AutoModelForCausalLM
+    from unsloth_zoo.cpu import loader
+
+    _base(tmp_path / "base", "Llama", tied = tied)
+    indices = [257, 7, 256]
+    model, tokenizer = _qlora(tmp_path / "base", "nf4", add_tokens = True, trainable_token_indices = indices)
+    tables = [model.get_input_embeddings(), model.get_output_embeddings()]
+    layers = [table.token_adapter for table in tables]
+    rows = [layer.trainable_tokens_delta["default"] for layer in layers]
+    assert (rows[0] is rows[1]) == tied
+    with torch.no_grad():
+        for i, param in enumerate(rows[:1] if tied else rows):
+            param.copy_(torch.arange(3).view(-1, 1) + 1 + 4 * i)
+    originals = [layer.base_layer.weight.detach().clone() for layer in layers]
+    expected = [w.clone() for w in originals]
+    for ref, values in zip(expected, rows):
+        ref[indices] = values.detach().to(ref)
+
+    monkeypatch.setattr(loader, "_WRITE_CAST_ELEMENTS", 8 * 128)
+    monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
+    calls = []
+    original_merge = type(layers[0]).get_merged_weights
+
+    def record_merge(*args, **kwargs):
+        calls.append(1)
+        return original_merge(*args, **kwargs)
+
+    monkeypatch.setattr(type(layers[0]), "get_merged_weights", record_merge)
+    out = tmp_path / "merged"
+    model.save_pretrained_merged(str(out), tokenizer, save_method = "merged_16bit",
+                                 max_shard_size = "64KB", dtype = torch.float32)
+    dense, info = AutoModelForCausalLM.from_pretrained(str(out), output_loading_info = True, local_files_only = True)
+    assert not any(info.get(k) for k in ("missing_keys", "unexpected_keys", "mismatched_keys")), info
+    assert not calls
+    loaded = [dense.get_input_embeddings(), dense.get_output_embeddings()]
+    assert (loaded[0].weight is loaded[1].weight) == tied
+    for layer, original, ref, module in zip(layers, originals, expected, loaded):
+        assert torch.equal(layer.base_layer.weight, original)
+        assert torch.equal(module.weight, ref)
+    index = json.loads((out / "model.safetensors.index.json").read_text())
+    assert index["metadata"]["total_parameters"] == sum(p.numel() for p in dense.parameters())
+    assert not any("token_adapter" in k or "trainable_tokens" in k for k in index["weight_map"])

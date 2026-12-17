@@ -216,3 +216,28 @@ def test_processor_and_composite_config():
     assert ids == [VOCAB_TOK, VOCAB_TOK + 1]
     out = model(input_ids=torch.tensor([ids]))
     assert torch.isfinite(out.logits).all()
+
+
+@pytest.mark.parametrize("method", ["mean", "interpolation"])
+@pytest.mark.parametrize("rows", [VOCAB_TOK, PADDED])
+def test_add_new_tokens_to_reward_model(method, rows):
+    from transformers import LlamaForSequenceClassification
+
+    lm, tokenizer = _build(VOCAB_TOK, rows)
+    lm.config.num_labels = 1
+    model = LlamaForSequenceClassification(lm.config)
+    assert model.get_output_embeddings() is None
+    before = model.get_input_embeddings().weight.detach().clone()
+    score = model.score.weight.detach().clone()
+    mean = before[before.abs().amax(1) > 1e-16].mean(0)
+    add_new_tokens(model, tokenizer, ["tok3 tok5"], method = method, pad_to_multiple_of = 32)
+    after = model.get_input_embeddings().weight.detach()
+    assert after.shape[0] == model.config.vocab_size == PADDED
+    assert tokenizer.convert_tokens_to_ids("tok3 tok5") == VOCAB_TOK
+    assert torch.equal(before[:VOCAB_TOK], after[:VOCAB_TOK])
+    expected = mean if method == "mean" else (mean + before[[3, 5]].mean(0)) / 2
+    torch.testing.assert_close(after[VOCAB_TOK], expected)
+    tail = after[VOCAB_TOK + 1:]
+    torch.testing.assert_close(tail, before[VOCAB_TOK + 1:] if rows == PADDED else mean.expand_as(tail))
+    assert torch.equal(score, model.score.weight)
+    assert model._need_to_train_embeddings

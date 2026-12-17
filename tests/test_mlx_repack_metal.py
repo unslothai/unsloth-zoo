@@ -678,6 +678,23 @@ def test_repack_setup_repacks_with_int8_prefill(monkeypatch, via, bits, corrupt)
                 assert repack._same_bits(head(x), expected)
 
 
+def test_repacked_int8_prefill_declines_one_token_forwards(monkeypatch):
+    model, head, _ = _setup_compact_head(monkeypatch, fast_verify=True, env=None, bits=3, k=1024)
+    monkeypatch.setattr(inference, "_NAX_INT8_QMM_VERIFIED", {})
+    x = mx.random.normal((32, 1, 1024), key=mx.random.key(3)).astype(mx.bfloat16)
+    launches, kernel = [], nax._int8_qmm
+    monkeypatch.setattr(nax, "_int8_qmm", lambda *a, **kw: launches.append(a[0].shape[0]) or kernel(*a, **kw))
+    with inference.nax_quantized_linear(model, int8_prefill=True):
+        assert inference.prefill_route(head, 32) == "int8"
+        with inference.forward_tokens(1):
+            with inference.forward_tokens(32):
+                mx.eval(head(x))
+                assert launches
+            launches.clear()
+            mx.eval(head(x))
+            assert not launches
+
+
 @pytest.mark.parametrize("enabled,env,expected,via", [
     (True, "0", True, "pin"), (None, "1", True, "pin"), (False, "1", False, "pin"), (None, "0", False, "pin"),
     (None, None, False, "pin"), (True, "0", True, "warm"), (None, "1", True, "warm"), (False, "1", False, "warm"),
@@ -1005,6 +1022,18 @@ def _unwrap_verify():
         for n in names: setattr(mod, n, getattr(getattr(mod, n), "_unsloth_exact_route_of", getattr(mod, n)))
     repack._install_verify.cache_clear()
     return verifier, ops
+
+
+def test_the_verify_repack_accepts_the_installed_verifier_as_loads_leave_it():
+    import mlx_vlm
+    from packaging.version import Version
+    verifier = pytest.importorskip("mlx_vlm.models.quantized_verifier")
+    if Version(mlx_vlm.__version__) < Version("0.8.4"):
+        pytest.skip("older verifiers fall back")
+    if not loader._exact_verify_sums_promoted:
+        assert repack._verify_source_digest(verifier) in repack._NATIVE_DIGESTS
+    loader._ensure_exact_verify_sums_promoted()
+    assert repack._verify_source_digest(verifier) in repack._NATIVE_DIGESTS
 
 
 @nax_only
