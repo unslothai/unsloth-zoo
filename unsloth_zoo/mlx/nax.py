@@ -371,8 +371,8 @@ _INT8_QMM_SOURCE = """
     mpp::tensor_ops::matmul2d<desc_set, metal::execution_simdgroup> op_set;
     auto ct_a = op.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
     auto ct_b = op.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-    auto acc0 = op.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
-    auto acc1 = op.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
+    auto acc0 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ct_a)>, metal::remove_addrspace_t<decltype(ct_b)>, int32_t>();
+    auto acc1 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ct_a)>, metal::remove_addrspace_t<decltype(ct_b)>, int32_t>();
 
     int rows[4];
     _Pragma("clang loop unroll(full)")
@@ -464,8 +464,8 @@ _INT8_QMM_SOURCE = """
         auto bt_a = bop.template get_left_input_cooperative_tensor<bfloat, T, float>();
         auto bt_b = bop.template get_right_input_cooperative_tensor<bfloat, T, float>();
         auto bt_s = bop.template get_right_input_cooperative_tensor<bfloat, T, float>();
-        auto bo0 = bop.template get_destination_cooperative_tensor<decltype(bt_a), decltype(bt_b), float>();
-        auto bo1 = bop.template get_destination_cooperative_tensor<decltype(bt_a), decltype(bt_b), float>();
+        auto bo0 = bop.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(bt_a)>, metal::remove_addrspace_t<decltype(bt_b)>, float>();
+        auto bo1 = bop.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(bt_a)>, metal::remove_addrspace_t<decltype(bt_b)>, float>();
         _Pragma("clang loop unroll(full)")
         for (int e = 0; e < 16; ++e) { bo0[e] = out[0][e]; bo1[e] = out[1][e]; }
         for (int g0 = 0; g0 < GP; g0 += 16) {
@@ -652,8 +652,8 @@ _W8A8_QMM_SOURCE = """
     mpp::tensor_ops::matmul2d<desc_set, metal::execution_simdgroup> op_set;
     auto ct_a = op.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
     auto ct_b = op.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-    auto acc0 = op.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
-    auto acc1 = op.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
+    auto acc0 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ct_a)>, metal::remove_addrspace_t<decltype(ct_b)>, int32_t>();
+    auto acc1 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ct_a)>, metal::remove_addrspace_t<decltype(ct_b)>, int32_t>();
 
     float cf[2][16];
     _Pragma("clang loop unroll(full)")
@@ -968,8 +968,8 @@ _QXA8_GATHER_SOURCE = """
     mpp::tensor_ops::matmul2d<desc_set, metal::execution_simdgroup> op_set;
     auto ct_a = op.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
     auto ct_b = op.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-    auto acc0 = op.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
-    auto acc1 = op.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
+    auto acc0 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ct_a)>, metal::remove_addrspace_t<decltype(ct_b)>, int32_t>();
+    auto acc1 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ct_a)>, metal::remove_addrspace_t<decltype(ct_b)>, int32_t>();
 
     float cf[2][16];
     _Pragma("clang loop unroll(full)")

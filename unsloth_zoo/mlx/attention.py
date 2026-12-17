@@ -2097,7 +2097,7 @@ _INVARIANT_SOURCE = """
     auto st = tensor(sp, dextents<int, 2>{S, FM}, array<int, 2>{1, S});
     auto qf = qt.slice(0, f0);
     auto kf = kt.slice(0, k0 + int(s) * 32);
-    auto sc = qk_op.template get_destination_cooperative_tensor<decltype(qf), decltype(kf), float>();
+    auto sc = qk_op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(qf)>, metal::remove_addrspace_t<decltype(kf)>, float>();
     _Pragma("unroll") for (int i = 0; i < sc.get_capacity(); ++i) if (sc.is_valid_element(i)) sc[i] = 0.0f;
     qk_op.run(qf, kf, sc);
     sc.store(tensor(sp + s * 32, dextents<int, 2>{32, FM}, array<int, 2>{1, S}));
@@ -2130,7 +2130,7 @@ _INVARIANT_SOURCE = """
     if (int(s) < DP) {
         auto pf = st.slice(0, 0);
         auto vf = vt.slice(int(s) * PD, k0);
-        auto o = pv_op.template get_destination_cooperative_tensor<decltype(pf), decltype(vf), float>();
+        auto o = pv_op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(pf)>, metal::remove_addrspace_t<decltype(vf)>, float>();
         _Pragma("unroll") for (int i = 0; i < o.get_capacity(); ++i) if (o.is_valid_element(i)) o[i] = 0.0f;
         pv_op.run(pf, vf, o);
         const ulong base = (ulong((b * Hkv + h) * rows + f0)) * splits + split;
