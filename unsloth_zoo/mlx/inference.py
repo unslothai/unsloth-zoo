@@ -4050,11 +4050,18 @@ def _qwen4_pending_inject(x):
     return None
 
 
+def _qwen4_fold_verify_tail(x):
+    return (getattr(offload.STAGED_FILLS, "submit_after", 0)
+            and getattr(_VERIFY_STATE, "lane", False) and getattr(_VERIFY_STATE, "serving", False)
+            and not getattr(_VERIFY_STATE, "plain_decode", False)
+            and x.ndim == 3 and x.shape[0] == 1 and 3 <= x.shape[1] <= 8 and _verify_nax_gpu())
+
+
 def _qwen4_submit(*arrays):
     queued = getattr(_VERIFY_STATE, "prefix_states", None)
     state = (queued.popleft(),) if queued else ()
-    if (len(arrays) == 1 and getattr(offload.STAGED_FILLS, "plain_step", True)
-            and getattr(offload.STAGED_FILLS, "submit_after", 0)):
+    if len(arrays) == 1 and (getattr(offload.STAGED_FILLS, "plain_step", True) and getattr(offload.STAGED_FILLS, "submit_after", 0)
+                             or _qwen4_fold_verify_tail(arrays[0])):
         pending = _qwen4_pending_inject(arrays[0])
         if pending is not None:
             return _submit(*pending, *state)
@@ -5272,7 +5279,8 @@ def _qwen4_fast_hc_read(forward, module, x):
             or not module.input_mix_weight_down.__dict__.get("_unsloth_lane_verify_scopes")
             or not getattr(plan, "_min_rows", 1) <= rows <= getattr(plan, "_max_rows", 9) or x.dtype != mx.bfloat16):
         return fallback(module, x)
-    pending = _qwen4_pending_inject(x) if exact.fold else None
+    fold = exact.fold or "block_inject_weight" in module and _qwen4_fold_verify_tail(x)
+    pending = _qwen4_pending_inject(x) if fold else None
     folded = ((pending[0], pending[2], pending[1])
               if pending is not None and pending[2].shape[-1] == exact.streams else None)
     try:
@@ -13044,10 +13052,17 @@ def _qwen4_group_norm(norm, x):
     return _qwen4_verified(key, lambda: _qwen4_hc_norm(x, norm.weight, norm.group_size, norm.eps), lambda: norm(x), "group norm")
 
 
+class _SubmittedTreePLE(NamedTuple):
+    ngram: object
+    cache: object
+    context: mx.array
+    windows: mx.array
+    indices: mx.array
+
+
 class _TreePLE:
     def __init__(self, module, tree):
         self._module, self._tree, self._paths = module, tree, None
-        self.ple_embedding = functools.partial(self._ngram, module.ple_embedding)
         for name in ("norm_key", "norm_query", "norm_conv"):
             if _qwen4_group_norm_fits(norm := getattr(module, name, None)):
                 setattr(self, name, functools.partial(_qwen4_group_norm, norm))
@@ -13062,8 +13077,23 @@ class _TreePLE:
             self._paths = _path_window(self._tree, widest)
         return self._paths if width == widest else self._paths[:, widest - width :] - (widest - width)
 
+    def ple_embedding(self, input_ids, cache):
+        return self._ngram(self._module.ple_embedding, input_ids, cache)
+
     def _ngram(self, ngram, input_ids, cache):
         ids, context = input_ids.astype(mx.int64), cache[3]
+        ahead = getattr(_VERIFY_STATE, "tree_ple", None)
+        rows = input_ids.shape[1]
+        if (ahead is not None and ahead.ngram is ngram and ahead.cache is cache and ahead.context is context
+                and _tree_hash_settled(ngram, rows)):
+            fills = getattr(offload.STAGED_FILLS, "fills", None)
+            if fills is not None and rows <= ahead.indices.shape[1]:
+                staged = ngram.ngram_embedding._staged(ahead.indices[:, :rows], submitted = ahead.indices)
+                if staged is not None:
+                    fills.append(staged[1])
+                    self._paths = ahead.windows[:rows]
+                    cache.update_window(3, mx.concatenate([context, ids], axis = 1), ngram.context_len)
+                    return staged[0].reshape(1, rows, -1)
         if context is None:
             context = mx.full((1, ngram.context_len), ngram.eos_token_id, mx.int64)
         history = mx.concatenate([context, ids], axis = 1)
@@ -15148,10 +15178,16 @@ def _build_exact_verify_class(base, name, *cache_key):
         return output
 
     def staged_ple(self, *args, **kwargs):
+        pending = bool(getattr(offload.STAGED_FILLS, "fills", None))
         output = path_ple(self, *args, **kwargs)
         fills = getattr(offload.STAGED_FILLS, "fills", None)
         if fills and isinstance(output, mx.array):
             fills[-1].ready = output
+            # On tensor-unit GPUs, start dequantization before encoding the rest of the tree's PLE.
+            lookup = getattr(fills[-1], "lookup", None)
+            if (not pending and lookup is not None
+                    and getattr(_VERIFY_STATE, "tree", None) is not None and _verify_nax_gpu()):
+                fills[-1].early = lookup
         return output
 
     def verify(self, language_model, inputs, *, cache = None, **kwargs):
@@ -15232,9 +15268,14 @@ def _build_exact_verify_class(base, name, *cache_key):
         offload.STAGED_FILLS.decode = staged and (offload.STAGED_FILLS.plain_step or windowed)
         work = _FIRST_USE_WORK[0]
         tree, outer_layers = getattr(_VERIFY_STATE, "tree", None), getattr(_VERIFY_STATE, "tree_layers", None)
+        outer_ple = getattr(_VERIFY_STATE, "tree_ple", None)
         if tree is not None:
             _VERIFY_STATE.tree_layers = set()
         try:
+            _VERIFY_STATE.tree_ple = None
+            if (staged and windowed and tree is not None and getattr(_VERIFY_STATE, "tree_head", None) is not None
+                    and getattr(_VERIFY_STATE, "lane", False) and _verify_nax_gpu()):
+                _VERIFY_STATE.tree_ple = _submit_tree_ple(language_model.model, inputs, kwargs["cache"], tree)
             output = native_entry(self, language_model, *args, **kwargs)
             if tree is not None and not all(_tree_layer_held(layer, entry, _VERIFY_STATE.tree_layers) for layer, entry
                                             in zip(language_model.model.layers, kwargs.get("cache") or ())):
@@ -15250,6 +15291,7 @@ def _build_exact_verify_class(base, name, *cache_key):
         finally:
             for fill in getattr(offload.STAGED_FILLS, "fills", None) or ():
                 fill.abandon()
+            _VERIFY_STATE.tree_ple = outer_ple
             quiet[0] = _FIRST_USE_WORK[0] == work
             if tree is not None:
                 _VERIFY_STATE.tree_layers = outer_layers
@@ -20125,9 +20167,13 @@ class _PLEHashProbe:
         return indices
 
 
+def _ple_hash_key(module, shape, dtype):
+    return (shape, dtype, module.context_len, module.heads_per_ngram, module.eos_token_id,
+            module.layer_multipliers.dtype, module.ngram_heads_vocab_sizes.dtype, module.ngram_heads_offsets.dtype)
+
+
 def _checked_ple_hash(base, module, ids, prefix):
-    key = (ids.shape, ids.dtype, module.context_len, module.heads_per_ngram, module.eos_token_id,
-           module.layer_multipliers.dtype, module.ngram_heads_vocab_sizes.dtype, module.ngram_heads_offsets.dtype)
+    key = _ple_hash_key(module, ids.shape, ids.dtype)
     verdict = _PLE_HASH_VERDICTS.get(key)
     if verdict is False:
         return None
@@ -20184,8 +20230,45 @@ def _ple_hash_class(base):
     return type(f"_GpuHash{base.__name__}", (base,), {"__call__": __call__})
 
 
+def _ple_hash_shape(ngram):
+    return ("_shift_right_ignore_eos" not in vars(ngram) and ngram.context_len > 0
+            and ngram.ngram_size == ngram.context_len + 1 and ngram.heads_per_ngram > 0)
+
+
+def _tree_hash_settled(ngram, rows):
+    return _ple_hash_ready(ngram) and _PLE_HASH_VERDICTS.get(_ple_hash_key(ngram, (rows, 1), mx.int64)) is True
+
+
+def _submit_tree_ple(model, inputs, caches, tree):
+    if inputs.shape != (1, tree.depth.size) or min(len(model.layers), len(caches)) <= _TREE_HEAD_LAYERS:
+        return None
+    layer, cache = model.layers[_TREE_HEAD_LAYERS], caches[_TREE_HEAD_LAYERS]
+    ple = getattr(layer, "ple", None)
+    ngram = getattr(ple, "ple_embedding", None)
+    if (not isinstance(getattr(ngram, "ngram_embedding", None), offload.DiskEmbedding)
+            or not _tree_hash_settled(ngram, tree.depth.size) or cache is None):
+        return None
+    context, ctx = cache[3], ngram.context_len
+    if (context is None or context.shape != (1, ctx) or context.dtype != mx.int64
+            or not ngram.ngram_embedding._can_stage(tree.depth.size * ctx * ngram.heads_per_ngram)):
+        return None
+    history = mx.concatenate([context, inputs.astype(mx.int64)], axis = 1)
+    module = _TreePLE(ple, tree)
+    paths = mx.take(history[0], module._window(ctx + 1), axis = 0)
+    native = _loaded_module(_PLE_LANGUAGE).Qwen4ExpNGramEmbedding
+    result = _checked_ple_hash(native, ngram, paths[:, -1:], paths[:, :-1])
+    if result is None:
+        return None
+    indices = result[1].reshape(1, tree.depth.size, -1)
+    mx.async_eval(indices)
+    return _SubmittedTreePLE(ngram, cache, context, module._paths, indices)
+
+
 def _tree_ple_hashed(ngram, paths):
-    result = _checked_ple_hash(type(ngram).__base__, ngram, paths[:, -1:], paths[:, :-1]) if _ple_hash_ready(ngram) else None
+    if not _ple_hash_ready(ngram):
+        return None
+    native = _loaded_module(_PLE_LANGUAGE).Qwen4ExpNGramEmbedding
+    result = _checked_ple_hash(native, ngram, paths[:, -1:], paths[:, :-1])
     if result is None:
         return None
     return ngram.ngram_embedding(result[1].reshape(1, paths.shape[0], -1)).reshape(1, paths.shape[0], -1)
@@ -20195,7 +20278,7 @@ def _tree_ple_hashed(ngram, paths):
 def resident_ple_lookup(model, *, _modules = None):
     """Look Qwen4-Exp's resident sharded n-gram rows up on the GPU, without the stock lookup's host read of the ids.
     The same bytes are dequantized, so rows match the stock lookup bit for bit."""
-    changed = []
+    changed, hashed = [], []
     try:
         with _PLE_LOOKUP_LOCK:
             language = _loaded_module(_PLE_LANGUAGE)
@@ -20203,6 +20286,17 @@ def resident_ple_lookup(model, *, _modules = None):
             bindings, hashes = None, ()
             for _, ngram in _fusion_modules(model, _modules) if base is not None and mx.metal.is_available() else ():
                 table = getattr(ngram, "ngram_embedding", None) if isinstance(ngram, ngram_type) else None
+                if (isinstance(table, offload.DiskEmbedding) and type(ngram) in (ngram_type, _ple_ahead_class(ngram_type))
+                        and _ple_hash_shape(ngram)):
+                    # Offloaded rows are read by id on the host: a tree's ids hash in one launch, not the stock chain.
+                    if "_unsloth_ple_hash_scopes" not in vars(ngram):
+                        if "_unsloth_ple_hash" in vars(ngram) or not (bound := _resolved_bindings(_PLE_HASH_CONTRACT)):
+                            continue
+                        vars(ngram)["_unsloth_ple_hash"] = table, bound
+                        ngram._unsloth_ple_hash_scopes = 0
+                    ngram._unsloth_ple_hash_scopes += 1
+                    hashed.append(ngram)
+                    continue
                 if not isinstance(table, base):
                     continue
                 if table.__dict__.get("_unsloth_ple_lookups"):
@@ -20228,9 +20322,7 @@ def resident_ple_lookup(model, *, _modules = None):
                 table.__class__ = _ple_lookup_class(base)
                 table._unsloth_ple_lookups = 1
                 changed.append(table)
-                if (hashes and type(ngram) is ngram_type and "_shift_right_ignore_eos" not in vars(ngram)
-                        and ngram.context_len > 0 and ngram.ngram_size == ngram.context_len + 1
-                        and ngram.heads_per_ngram > 0):
+                if hashes and type(ngram) is ngram_type and _ple_hash_shape(ngram):
                     cls = _ple_hash_class(ngram_type)
                     vars(table)["_unsloth_ple_hash_owner"] = ngram, cls
                     vars(ngram)["_unsloth_ple_hash"] = table, hashes
@@ -20238,6 +20330,11 @@ def resident_ple_lookup(model, *, _modules = None):
         yield model
     finally:
         with _PLE_LOOKUP_LOCK:
+            for ngram in reversed(hashed):
+                ngram._unsloth_ple_hash_scopes -= 1
+                if not ngram._unsloth_ple_hash_scopes:
+                    del ngram._unsloth_ple_hash_scopes
+                    vars(ngram).pop("_unsloth_ple_hash", None)
             for table in reversed(changed):
                 table._unsloth_ple_lookups -= 1
                 if not table._unsloth_ple_lookups:
@@ -20333,7 +20430,7 @@ def disk_ple_read_ahead(model, *, _modules = None):
     changed = []
     try:
         with _PLE_LOOKUP_LOCK:
-            language = sys.modules.get(_PLE_LANGUAGE)
+            language = _loaded_module(_PLE_LANGUAGE)
             ngram_type = getattr(language, "Qwen4ExpNGramEmbedding", None)
             if ngram_type is not None and _resolved_bindings(_PLE_HASH_CONTRACT) is not None:
                 for _, ngram in _fusion_modules(model, _modules):

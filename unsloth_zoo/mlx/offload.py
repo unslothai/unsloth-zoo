@@ -151,7 +151,11 @@ def read_staged():
     held, STAGED_FILLS.fills, STAGED_FILLS.held = getattr(STAGED_FILLS, "held", None), None, None
     start, spin = time.perf_counter(), None
     try:
-        spin = None if getattr(STAGED_FILLS, "plain_step", True) else _awake()
+        plain = getattr(STAGED_FILLS, "plain_step", True)
+        early = None
+        if held and not plain and len(fills) == 1:
+            early = getattr(fills[0], "early", None)
+        spin = None if plain or early is not None else _awake()
         for fill in fills:
             fill()
     except BaseException:
@@ -164,6 +168,8 @@ def read_staged():
             spin[3] = time.perf_counter() - start
     # Start PLE while the host encodes the held layers that consume it.
     if held:
+        if early is not None:
+            mx.async_eval(early)
         ready = []
         for fill in fills:
             output = getattr(fill, "ready", None)
@@ -329,7 +335,7 @@ def _knob(name, value):
 class _Field:
     """One checkpoint tensor read by its leading index (a table row or an expert), or one tensor per expert for experts the checkpoint stores apart."""
 
-    __slots__ = ("name", "fd", "offset", "row_bytes", "transport", "dtype", "shape", "cast", "map", "file", "apart")
+    __slots__ = ("name", "fd", "offset", "row_bytes", "transport", "dtype", "shape", "cast", "map", "base", "file", "apart")
 
     def __init__(self, store, name, tensor, cast, mapped = False):
         tensors = tensor if isinstance(tensor, list) else [tensor]
@@ -338,11 +344,12 @@ class _Field:
         self.name, self.fd, self.offset, self.cast = name, store.fd(path), offset, cast
         self.shape = tuple(shape[1:]) if tensor is tensors[0] else tuple(shape)
         self.row_bytes = int(np.prod(self.shape)) * np.dtype(self.transport).itemsize
-        self.map = self.file = None
+        self.map = self.base = self.file = None
         if mapped:
             # A plain view of the file's one mapping: np.memmap's subclass hooks make each fancy-indexed gather cost a third more.
             self.file = store.map(path)
             self.map = self.file[offset:offset + shape[0] * self.row_bytes].reshape(shape[0], self.row_bytes)
+            self.base = self.map.ctypes.data  # read per advised row; `ctypes.data` builds an object each time
         self.apart = None
         if tensor is not tensors[0]:
             self.apart = [(store.fd(store.specs[t][0]), store.specs[t][3]) for t in tensors]
@@ -391,10 +398,12 @@ def _in_core(mapped, row, row_bytes):
 _madvise = None
 _ADVISED_READS = 32
 _MAPPED_READS = 128
+_F_RDADVISE = getattr(fcntl, "F_RDADVISE", 44)  # Darwin sys/fcntl.h
+_RADVISORY = struct.Struct("qi4x")
 _CALIBRATION_ROWS, _CALIBRATION_WARM, _CALIBRATION_REPEATS, _CALIBRATION_GAP, _CALIBRATION_MARGIN = (64, 112), 16, 3, 0.01, 0.85
 
 
-def _advise(mapped, row, row_bytes):
+def _advise(base, row, row_bytes):
     global _madvise
     if _madvise is None:
         try:
@@ -405,9 +414,25 @@ def _advise(mapped, row, row_bytes):
             _madvise = False
     if not _madvise:
         return False
-    start = mapped.ctypes.data + row * row_bytes
-    first = start // mmap.PAGESIZE * mmap.PAGESIZE
+    start = base + row * row_bytes
+    first = start - start % mmap.PAGESIZE
     return _madvise(first, start + row_bytes - first, mmap.MADV_WILLNEED) == 0
+
+
+def _advise_rows(tables, found, here):
+    # Larger calibrated decode batches can start code reads on the file before faulting the mapping.
+    if here and len(found) > _ADVISED_READS:
+        try:
+            for _, index, row in found:
+                table = tables[index]
+                field = table.fields[0]
+                span = _RADVISORY.pack(field.offset + row * field.row_bytes, field.row_bytes)
+                fcntl.fcntl(table.cached_fd, _F_RDADVISE, span)
+            return True
+        except OSError:
+            pass
+    return all(_advise(field.base, row, field.row_bytes)
+               for _, index, row in found for field in tables[index].fields[:1 if here else None])
 
 
 def _prefers_advised(tables):
@@ -435,7 +460,7 @@ def _prefers_advised(tables):
             read_ranges([(field.fd, field.offset + row * field.row_bytes, memoryview(buffer[position]))
                          for position, (field, row) in enumerate(rows)])
             return True
-        if not all(_advise(field.map, row, field.row_bytes) for field, row in rows):
+        if not all(_advise(field.base, row, field.row_bytes) for field, row in rows):
             return False
         for position, (field, row) in enumerate(rows):
             buffer[position] = field.map[row]
@@ -484,6 +509,7 @@ class _RowTable:
 
     def uncache(self):
         """Read the first field (a quantized table's codes) uncached; scales and biases stay in the page cache."""
+        self.cached_fd = self.fields[0].fd
         self.fields[0].fd = self.store.fd(self._first_path, uncached = True)
 
     def buffers(self, count):
@@ -572,14 +598,17 @@ class DiskEmbedding(nn.Module):
             values = mx.zeros(values.shape, dtype = values.dtype) + values
         return values.reshape(*x.shape, self.dims)
 
-    def _staged(self, x):
+    def _can_stage(self, count):
+        widths = [f.row_bytes for f in self._tables[0].fields]
+        return (count <= _STAGED_ROWS and not any(table.resident for table in self._tables)
+                and not any(f.apart is not None for table in self._tables for f in table.fields)
+                and all([f.row_bytes for f in table.fields] == widths for table in self._tables))
+
+    def _staged(self, x, *, submitted = None):
         """(lookup, fill): fill runs first; None when x is too big or a table is resident."""
-        tables, offsets = self._tables, self._offsets
-        fields = tables[0].fields
-        if (x.size > _STAGED_ROWS or any(table.resident for table in tables)
-                or any(f.apart is not None for table in tables for f in table.fields)
-                or any([f.row_bytes for f in table.fields] != [f.row_bytes for f in fields] for table in tables)):
+        if not self._can_stage(x.size):
             return None
+        fields, offsets = self._tables[0].fields, self._offsets
         # A thread's own slots: their last reader is a graph on that thread's stream.
         slots = _STAGING.__dict__.setdefault("slots", {})
         key = (id(self), x.size, tuple(field.row_bytes for field in fields))
@@ -598,7 +627,9 @@ class DiskEmbedding(nn.Module):
             # Dequantizing writes its own buffer; a bare table's lookup would alias the rows the next fill overwrites.
             rows = slot[0] if self.quantization is not None else [array + 0 for array in slot[0]]
             slot[2] = values = self._dequantized([field.staged(array) for field, array in zip(fields, rows)])
-            staged_ids, decode = _staged_ids(x), bool(getattr(STAGED_FILLS, "decode", False))
+            # A sized tree has already submitted all offered ids. Slice on the host to avoid waiting behind layer zero.
+            staged_ids = _staged_ids(x) if submitted is None else np.asarray(submitted).reshape(-1)[:x.size]
+            decode = bool(getattr(STAGED_FILLS, "decode", False))
         except BaseException:
             slot[3] = False
             raise
@@ -612,7 +643,10 @@ class DiskEmbedding(nn.Module):
             slot[3] = False
 
         fill.abandon = lambda: slot.__setitem__(3, False)
-        return self._shaped(values, x), fill
+        lookup = self._shaped(values, x)
+        if self.quantization is not None:
+            fill.lookup = lookup
+        return lookup, fill
 
     def _read(self, shard, local, views, decode = False):
         """Read row ``local[i]`` of table ``shard[i]`` into ``views[f][i]``; with a row cache, misses are advised or pooled, else rows read before run on this thread."""
@@ -655,9 +689,8 @@ class DiskEmbedding(nn.Module):
         here = (len(first) > 1 and warming is not None and not warming.is_alive()
                 and _in_core(first[1].map, int(rows[0]), first[1].row_bytes))
         found = list(zip(miss.tolist(), shards.tolist(), rows.tolist()))
-        if 0 < len(found) <= (_MAPPED_READS if decode and self._advised_decode else _ADVISED_READS) and all(
-                _advise(field.map, row, field.row_bytes)
-                for _, index, row in found for field in self._tables[index].fields[:1 if here else None]):
+        limit = _MAPPED_READS if decode and self._advised_decode else _ADVISED_READS
+        if 0 < len(found) <= limit and _advise_rows(self._tables, found, here):
             for position, index, row in found:
                 for field, view in zip(self._tables[index].fields, views):
                     view[position] = field.map[row]

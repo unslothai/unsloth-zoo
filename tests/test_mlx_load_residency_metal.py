@@ -576,6 +576,7 @@ def test_staged_rows_match_stock_once_filled(tmp_path, kind, monkeypatch):
         for ids in steps:
             outs.append(table(ids + 0))
             assert len(fills) == 1
+            assert getattr(fills[0], "lookup", None) is (None if kind == "dense" else outs[-1])
             fills.pop()()  # the next lookup reuses these rows: the first result must not read the second's
             # Another thread stages its own rows, never reading this thread's graph or buffers.
             other = []
@@ -766,14 +767,24 @@ def test_offloaded_rows_are_read_uncached_once_then_from_the_row_cache(tmp_path,
     fields = len(table._tables[0].fields)
     assert [len(jobs) for jobs in reads] == [3 * fields, 1, 0, fields, many.size, fields]
     assert [job[0] in zoo_offload._UNCACHED for job in reads[0]] == ([True] + [False] * (fields - 1)) * 3
-    advised, advise = [], zoo_offload._advise
-    monkeypatch.setattr(zoo_offload, "_advise", lambda mapped, row, row_bytes: advised.append(row) or advise(mapped, row, row_bytes))
+    advised, advise, spans = [], zoo_offload._advise, []
+    advise(table._tables[0].fields[0].base, 0, 1)
+    monkeypatch.setattr(zoo_offload, "_madvise", lambda first, length, advice: spans.append((first, length)) or 0)
+    monkeypatch.setattr(zoo_offload, "_advise", lambda base, row, row_bytes: advised.append((base, row, row_bytes)) or advise(base, row, row_bytes))
     for limit, ids in ((32, [[160, 420]]), (1, [[190, 301]])):
         monkeypatch.setattr(zoo_offload, "_ADVISED_READS", limit)
         np.testing.assert_array_equal(_bits(table(mx.array(ids))), _bits(module(mx.array(ids))))
-    monkeypatch.setattr(zoo_offload, "_advise", lambda mapped, row, row_bytes: False)
+    monkeypatch.setattr(zoo_offload, "_advise", lambda base, row, row_bytes: False)
     np.testing.assert_array_equal(_bits(table(mx.array([[180]]))), _bits(module(mx.array([[180]]))))
     assert len(advised) == 2 * fields and [len(jobs) for jobs in reads[-3:]] == [0, 2 * fields, fields]
+    offsets, owned = np.asarray(table._offsets), []
+    for i in (160, 420):
+        shard = int(np.searchsorted(offsets, i, side = "right")) - 1
+        owned += [(field.map.ctypes.data, i - int(offsets[shard]), field.row_bytes) for field in table._tables[shard].fields]
+    starts = [base + row * size for base, row, size in advised]
+    page = zoo_offload.mmap.PAGESIZE   # each advice covers exactly its row's pages
+    assert sorted(advised) == sorted(owned) and spans == [
+        (start // page * page, start + size - start // page * page) for start, (_, _, size) in zip(starts, advised)]
     monkeypatch.setattr(zoo_offload, "_ROW_CACHE_BYTES", 1)
     object.__setattr__(table, "_cache", zoo_offload._RowCache(sum(f.row_bytes for f in table._tables[0].fields)))
     for _ in range(2):
@@ -838,12 +849,17 @@ def test_decode_fills_are_advised_past_the_small_limit_where_the_load_timed_it_f
     monkeypatch.setattr(zoo_inference, "_STAGED_ROWS_OFF", [])
     monkeypatch.setattr(zoo_offload, "_prefers_advised", prefers)
     monkeypatch.delenv("UNSLOTH_MLX_STAGED_PLE_ROWS")
+    timed = []
+    monkeypatch.setattr(zoo_offload, "_advise", lambda *args: timed.append(args) or advise(*args))
     offload_ple(model := _lazy_copy(lambda: _holder(name, module), str(tmp_path)), str(tmp_path), 1.0)
     table, reads, advised = _site(model, name), [], []
+    codes = {t.fields[0].map.ctypes.data: t for t in table._tables}   # calibration times code rows past the resident ones
+    assert timed and all(base in codes and codes[base].resident <= row < codes[base].rows for base, row, _ in timed)
     monkeypatch.setattr(zoo_offload, "_in_core", in_core)
     monkeypatch.setattr(zoo_offload, "read_ranges", lambda jobs, alongside = (): (reads.append(len(jobs)), read(jobs, alongside)))
     monkeypatch.setattr(zoo_offload, "_advise", lambda *args: advised.append(args[1]) or advise(*args))
-    rows = iter(range(11, 1000, 7))
+    monkeypatch.setattr(zoo_offload.fcntl, "fcntl", lambda *args: advised.append(args))
+    rows = iter(range(11, 1000, 29))
     for preferred, decode, staging, misses, pool in ((True, True, True, 5, False), (True, True, True, 6, False),
                                                      (True, True, True, 7, True), (True, False, True, 5, True),
                                                      (False, True, True, 5, True), (True, True, True, 2, False),
@@ -860,6 +876,11 @@ def test_decode_fills_are_advised_past_the_small_limit_where_the_load_timed_it_f
         finally:
             zoo_offload.STAGED_FILLS.fills = zoo_offload.STAGED_FILLS.decode = None
         np.testing.assert_array_equal(_bits(looked_up), _bits(module(ids)))
+        table._planes.join()
+        expected = [(t.store.fd(t._first_path), 44, zoo_offload.struct.pack("qi4x", f.offset + (i - start) * f.row_bytes, f.row_bytes))
+                    for i in ids.tolist()[0] for t, start in zip(table._tables, table._offsets)
+                    if start <= i < start + t.rows for f in t.fields[:1]]
+        assert advised == expected if misses == 6 else not any(isinstance(a, tuple) for a in advised)
         assert (sum(reads) > 0, len(advised) > 0) == (pool, not pool), (preferred, decode, staging, misses)
         reads.clear(), advised.clear()
 
