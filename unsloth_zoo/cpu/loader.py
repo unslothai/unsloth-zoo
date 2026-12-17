@@ -1321,6 +1321,9 @@ class FastCPUModel:
 
         if fast_inference:
             raise NotImplementedError("Unsloth (CPU): fast_inference (vLLM) needs a GPU.")
+        # Read before any compiled MoE block traces, so compiled and eager moe_compute_dtype agree.
+        from unsloth_zoo.packed_experts import CPU_BF16_NATIVE
+        CPU_BF16_NATIVE[0] = bool(cpu_bf16_supported())
         # A quantization config the caller built is a choice of quantization: never swapped for 16-bit weights.
         user_quantization = kwargs.get("quantization_config", None) is not None
         # Read before _pop_gpu_loader_kwargs: a gguf_file GgufConfig is not GPU-only.

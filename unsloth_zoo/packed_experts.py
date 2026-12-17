@@ -64,6 +64,8 @@ _E4M3_MAX = 448.0
 
 # Engagement counters; tests read them.
 PACKED_EXPERT_STATS = {"calls": 0, "chunks": 0, "fused": 0}
+# cpu_bf16_supported(), None until read; here, not in moe_utils, so its compile-cache copy shares it.
+CPU_BF16_NATIVE = [None]
 
 _TORCH_CHUNK_ELEMS = 1 << 24
 
