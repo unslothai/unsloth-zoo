@@ -136,6 +136,31 @@ def test_implicit_reference_is_the_trained_policy(tmp_path, kind):
         assert torch.equal(value, original[key]), key
 
 
+
+@pytest.mark.parametrize("tie", [False, True])
+def test_implicit_reference_takes_the_policy_dtype(tmp_path, tie):
+    """model_init_kwargs dtype reloads TRL's reference in another dtype than the float32 policy: the SFT weights
+    still reach it, cast to the policy dtype, with tied rows kept tied."""
+    import trl
+    from datasets import Dataset
+
+    if not _reloads_reference(trl.DPOTrainer):
+        pytest.skip("this TRL's DPOTrainer copies the policy for its reference")
+    model, tokenizer = _load(_fixture(tmp_path / "tiny", tie = tie))
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(0.01)
+    policy = {k: v.detach().clone() for k, v in model.state_dict().items()}
+    config = _config("DPO", tmp_path, model_init_kwargs = {"dtype": "bfloat16"})
+    trainer = trl.DPOTrainer(model = model, ref_model = None, args = config,
+                             train_dataset = Dataset.from_list(_rows("DPO")), processing_class = tokenizer)
+    reference = trainer.ref_model.state_dict()
+    stale = [k for k, v in policy.items() if reference[k].dtype != v.dtype or not torch.equal(reference[k], v)]
+    assert not stale, stale[:3]
+    if tie:
+        ref = trainer.ref_model
+        assert ref.get_input_embeddings().weight is ref.get_output_embeddings().weight
+
 def _reward(completions, **kwargs):
     return [float(len(c)) for c in completions]
 
