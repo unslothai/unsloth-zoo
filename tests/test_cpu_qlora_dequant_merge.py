@@ -251,7 +251,6 @@ def test_dequant_export_keeps_sparse_vocabulary_rows(tmp_path, monkeypatch, tied
     assert not any("token_adapter" in k or "trainable_tokens" in k for k in index["weight_map"])
 
 
-
 def _dora_qlora(folder, arch, quant_type, targets = ("q_proj", "v_proj")):
     _base(folder, arch)
     model, tokenizer = _qlora(folder, quant_type, use_dora = True, target_modules = list(targets))
@@ -271,7 +270,6 @@ def test_dequant_export_keeps_dora_magnitudes(tmp_path, monkeypatch, arch, quant
 
     model, tokenizer, layers = _dora_qlora(tmp_path / "base", arch, quant_type)
     assert len(layers) == 2
-    # The literal 4-bit decoder gives W + scaling * B @ A; DoRA rescales each output row to its magnitude.
     with torch.no_grad():
         ref = _reference(model)
         for name, layer in layers.items():
@@ -279,7 +277,7 @@ def test_dequant_export_keeps_dora_magnitudes(tmp_path, monkeypatch, arch, quant
             w = ref[name + ".weight"]
             w.mul_((mag / w.norm(dim = 1))[:, None])
             if layer.base_layer.bias is not None:
-                layer.base_layer.bias.fill_(0.125)  # the base bias is added after DoRA's scaling, never scaled
+                layer.base_layer.bias.fill_(0.125)
                 ref[name + ".bias"].fill_(0.125)
     before = {k: v.clone() for k, v in model.state_dict().items()}
     monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
@@ -315,7 +313,7 @@ def test_dequant_dora_export_matches_live_logits(tmp_path, monkeypatch, arch, qu
     with torch.no_grad():
         live = model(input_ids = ids).logits.float()
         for layer in layers.values():
-            layer.lora_magnitude_vector["default"].weight.mul_(0.5)  # control: DoRA must move the logits
+            layer.lora_magnitude_vector["default"].weight.mul_(0.5)
         assert (model(input_ids = ids).logits.float() - live).abs().max() > 1e-2
         for layer in layers.values():
             layer.lora_magnitude_vector["default"].weight.mul_(2)
@@ -324,7 +322,6 @@ def test_dequant_dora_export_matches_live_logits(tmp_path, monkeypatch, arch, qu
         out = tmp_path / name
         model.save_pretrained_merged(str(out), tokenizer, save_method = "merged_16bit", **kwargs)
         dtypes = {t.dtype for t in _read(out).values()}
-        # The default 16-bit dtype is bfloat16, or float16 on CPUs without bfloat16 support.
         assert dtypes == {torch.float32} if name == "fp32" else dtypes in ({torch.bfloat16}, {torch.float16})
         dense = AutoModelForCausalLM.from_pretrained(str(out), local_files_only = True)
         with torch.no_grad():

@@ -3360,8 +3360,7 @@ def _stream_merge_source(model, table_keys = None, token_tables = None):
             active = module.active_adapters
             dora = any(getattr(module, "use_dora", {}).get(name, False) for name in active)
             if dora or (packed and getattr(module, "lora_variant", None)):
-                # Only the packed writer below handles DoRA. Multiple active adapters do not compose by
-                # successively normalizing their sums, and other variants have different forward semantics.
+                # Adapter sums cannot be normalized one adapter at a time; other variants change the forward pass.
                 if not (packed and dora and len(active) == 1 and type(module) is Lora4bit
                         and type(module.get_base_layer()) is Linear4bit
                         and not getattr(module, "fan_in_fan_out", False)
@@ -3418,8 +3417,7 @@ def _merged_bnb_weight(weight, adapter):
                 b = adapter.lora_B[name].weight.float()
                 dense.add_((b @ a) * adapter.scaling[name])
                 if adapter.use_dora.get(name, False):
-                    # Match DoRA on the live dequantized direction, before rounding for export. The base
-                    # bias is separate and must not be scaled. PEFT's 4-bit merge would requantize here.
+                    # Apply DoRA before export rounding; PEFT's 4-bit merge would requantize here.
                     magnitude = adapter.lora_magnitude_vector[name].weight.float()
                     scale = magnitude / torch.linalg.vector_norm(dense, dim = 1)
                     if not torch.isfinite(scale).all():
