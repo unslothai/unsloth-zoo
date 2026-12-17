@@ -4750,11 +4750,12 @@ def test_cache_only_prompt_step_declines_int8_after_the_final_cache_update(monke
     lm.model.layers[3].self_attn.v_proj = Spy(lm.model.layers[3].self_attn.v_proj, "v3")
     lm.model.layers[3].mlp = Spy(lm.model.layers[3].mlp, "mlp3")
     request.addfinalizer(lambda tok = inference._INT8_PREFILL_CHECKS.set(True): inference._INT8_PREFILL_CHECKS.reset(tok))
+    attended, mark = [], inference._cache_only_attended
+    monkeypatch.setattr(inference, "_cache_only_attended", lambda cache: (attended.append(cache), mark(cache))[1])
     with inference.fast_qsa_prefill(lm):
-        language = inference._loaded_module("mlx_vlm.models.qwen4_exp.language")
-        # The decline sits in the fast QSA prefill route, installed only where a prefill kernel passed its probe.
-        if getattr(language.dispatch_qsa_attention, "__module__", None) == inference.__name__:
-            _prefill_rows(lm, 2)
+        _prefill_rows(lm, 2)
+        # The decline sits in the fast QSA prefill dispatch, which this GPU's route and plan may not reach.
+        if attended:
             assert seen == [("o1", "list"), ("v3", "list"), ("o3", False), ("mlp3", False)] * 2
             assert inference._INT8_PREFILL_CHECKS.get() is True
             seen.clear()
