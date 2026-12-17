@@ -3403,7 +3403,7 @@ def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_
     # Short tail = merged token or prompt-only closers (Gemma 4 "<turn|>\n"); long = rewrite (Mistral v0.3 system):
     # start after the pc_ids match agreeing with most of the prompt's tail, not an earlier turn or an echo.
     tails = []
-    if realign and len(p) - i_lo >= anchor:
+    if realign and i < len(p) and len(p) - i_lo >= anchor:
         # A shifted skip can pass the only tail match: search from where the unshifted skip ended.
         r = _find_run(q, p[-anchor:], j_lo, len(q) - anchor + 1)
         while r >= 0:
