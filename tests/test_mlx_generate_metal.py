@@ -4396,15 +4396,19 @@ def test_generation_mode_discovers_fusion_modules_once_per_entry(monkeypatch):
         root.layers[1] = ResidualNormBlock(128)
 
 
+@pytest.mark.parametrize("nax_gpu, groups", [(True, (2, 2)), (False, (8, 2))])
 @metal_only
-def test_qmv_rows_prefetch_with_word_offset(monkeypatch):
+def test_qmv_rows_prefetch_with_word_offset(monkeypatch, nax_gpu, groups):
     from unsloth_zoo.mlx import matmul
-    monkeypatch.setattr(matmul.nax, "_nax_gpu", lambda: True)
+    monkeypatch.setattr(matmul.nax, "_nax_gpu", lambda: nax_gpu)
     monkeypatch.setattr(matmul, "_qmv_rows_launch", matmul._qmv_rows_launch.__wrapped__)
     x = mx.random.normal((4, 768), key = mx.random.key(4)).astype(mx.bfloat16)
     w, s, b = _quantized(4096, 768, 64, x.dtype, 8)
+    assert (":narrow_w4:" in matmul.qmv_rows_probe(x.dtype, 64, 8)[0]) == (not nax_gpu)
+    assert tuple(matmul._qmv_rows_launch((m,), 4096, x.dtype, 64, 8, False)["threadgroup"][1] for m in (3, 4)) == groups
     enabled = lambda n, inline: dict(matmul._qmv_rows_launch((4,), n, x.dtype, 64, 8, False, inline)["template"])["PREFETCH"]
-    assert enabled(4096, True) and enabled(8192, True) and not enabled(4096, False) and not enabled(248320, True)
+    assert enabled(4096, True) == enabled(8192, True) == nax_gpu
+    assert not enabled(4096, False) and not enabled(248320, True)
     assert matmul.qmv_rows_matches(x, mx.pad(w.flatten(), (1, 0))[1:].reshape(w.shape), s, b, 64, 8, kinds = ("inline",))
 
 
@@ -4417,7 +4421,10 @@ def test_qmv_rows_gives_each_row_its_one_row_stock_bits(bits, group_size, dtype)
 
     K = 3 * (512 if bits in (2, 3, 4, 5) else 256)  # three of qmv_fast's K steps
     groups = lambda m, n = 544, staged = False: matmul._qmv_rows_launch((m,), n, dtype, group_size, bits, staged)["threadgroup"][1]
-    assert [groups(m) for m in range(2, 6)] == ([8, 2, 2, 8] if bits == 8 and group_size == 64 and dtype == mx.bfloat16 and matmul.nax._nax_gpu() else [8] * 4)
+    expected = [8] * 4
+    if bits == 8 and group_size == 64 and dtype == mx.bfloat16:
+        expected = [8, 2, 2, 8] if matmul.nax._nax_gpu() else [8, 8, 2, 8]
+    assert [groups(m) for m in range(2, 6)] == expected
     assert (groups(4, 520), groups(4, 528), groups(4, staged = True)) == (2, 4, 4)
     for N in (520, 544):
         w, scales, biases = _quantized(N, K, group_size, dtype, bits, seed = group_size)
