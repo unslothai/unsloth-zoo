@@ -5854,6 +5854,9 @@ def grpo_accumulated_loss(
                 _pg_warm_T = None if _pg_warm is None else int(_pg_warm.flat_ids.shape[1])
                 if _pg_warm_T is not None and _pg_warm_T <= _pg_warm_cap:
                     _pg_warm_dev = [_pg_warm_ids.device] if _pg_warm_ids.device.type == "cuda" else []
+                    # No-grad: the packing probe's eager_on_recompile would still be on, and nothing would compile.
+                    from unsloth_zoo.temporary_patches.utils import unsloth_training_stance
+                    unsloth_training_stance()
                     with torch.no_grad(), torch.random.fork_rng(devices = _pg_warm_dev), autocaster:
                         unwrapped_model(
                             input_ids = _pg_warm.flat_ids,

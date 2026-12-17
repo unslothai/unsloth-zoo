@@ -2203,6 +2203,25 @@ def unsloth_release_stance(current):
     return None if entry is None else entry[1]
 
 
+def unsloth_training_stance():
+    """Release an eager_on_recompile stance Unsloth owns, for a no-grad forward that must still compile."""
+    if torch.compiler.is_compiling():
+        return
+    try:
+        import torch._dynamo.eval_frame as eval_frame
+    except Exception:
+        return
+    current = getattr(eval_frame, "_stance", None)
+    if getattr(current, "stance", None) != "eager_on_recompile" or not unsloth_owns_stance(current):
+        return
+    UNSLOTH_INFERENCE_RUNS[0] = 0
+    previous = unsloth_release_stance(current)
+    if previous is not None and hasattr(eval_frame, "_set_stance"):
+        eval_frame._set_stance(previous)
+    else:
+        torch.compiler.set_stance(stance = "default", skip_guard_eval_unsafe = False)
+
+
 _DECODE_COMPILE_LOCK = threading.Lock()
 _DECODE_COMPILE_STATE = {"depth": 0, "stance": None}
 

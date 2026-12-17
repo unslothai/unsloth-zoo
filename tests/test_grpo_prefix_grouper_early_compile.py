@@ -182,6 +182,39 @@ def test_warmed_only_once_a_prefix_grouper_forward_ran():
     assert len(model.pg_calls) == 1 and model.pg_calls[0][1] is True
 
 
+def _stance_seen_by_the_early_forward(claim):
+    import torch._dynamo.eval_frame as eval_frame
+    from unsloth_zoo.temporary_patches.utils import UNSLOTH_EAGER_STANCE_OWNED, unsloth_claim_eager_stance
+
+    model, calls, seen = _Model(), [], []
+
+    def forward(input_ids = None, prefix_seg_info = None, **kwargs):
+        seen.append(eval_frame._stance.stance)
+        return SimpleNamespace(logits = torch.zeros(1, input_ids.shape[-1], 2))
+    model.forward = forward
+    previous = eval_frame._stance
+    torch.compiler.set_stance("eager_on_recompile")
+    if claim:  # as a generated forward does after an inference run
+        unsloth_claim_eager_stance(eval_frame._stance, previous)
+    try:
+        _run(model, calls, unwrapped_model = model)
+        return seen, eval_frame._stance.stance
+    finally:
+        UNSLOTH_EAGER_STANCE_OWNED.clear()
+        torch.compiler.set_stance("default")
+
+
+@pytest.mark.skipif(not hasattr(torch.compiler, "set_stance"), reason = "torch < 2.6 has no Dynamo stance")
+def test_early_forward_compiles_after_an_inference_forward_left_the_eager_stance():
+    # Under eager_on_recompile Dynamo compiles nothing new, so the kernels' compile check would pass eagerly.
+    assert _stance_seen_by_the_early_forward(claim = True) == (["default"], "default")
+
+
+@pytest.mark.skipif(not hasattr(torch.compiler, "set_stance"), reason = "torch < 2.6 has no Dynamo stance")
+def test_early_forward_leaves_a_user_stance_alone():
+    assert _stance_seen_by_the_early_forward(claim = False) == (["eager_on_recompile"], "eager_on_recompile")
+
+
 def test_early_forward_keeps_the_rng_stream():
     model, calls = _Model(), []
     torch.manual_seed(0)
