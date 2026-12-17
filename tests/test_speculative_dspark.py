@@ -521,3 +521,16 @@ def test_trainer_keeps_one_block_when_no_anchor_is_live(tmp_path):
                                           "dspark_anchors": anchors, "dspark_anchor_keep": keep})
     assert widths == [8] and float(loss) == 0.0
     loss.backward()
+
+
+def test_from_target_without_a_markov_head_keeps_the_confidence_head():
+    """markov_rank = 0 with the default confidence head: the head reads the hidden state alone."""
+    target = _target()
+    drafter = _drafter(target, markov_rank = 0)
+    assert drafter.markov_head is None and drafter.confidence_head is not None
+    ids, lm = _batch()
+    cap, _, out = _run(drafter, target, ids, lm)
+    loss, _ = dspark_loss(drafter, out, teacher_hidden = cap["final"].double())
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in drafter.confidence_head.parameters())
