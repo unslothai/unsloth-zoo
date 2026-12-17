@@ -1390,6 +1390,7 @@ def test_nax_quantized_linear_scope_swaps_a_shared_module_once(monkeypatch):
     model.alias = model.proj   # reachable under two paths, as tied or shared modules are
     monkeypatch.setattr(matmul, "_SIMD_QMM_ROWS", _EVERY_ROW)
     monkeypatch.setattr(nax, "nax_available", lambda: False)
+    monkeypatch.delenv("UNSLOTH_MLX_NAX", raising = False)   # UNSLOTH_MLX_NAX=0 alone still leaves stock running NAX (attention._stock_runs_nax)
     monkeypatch.setattr(matmul, "simd_qmm_available", lambda: True)
     monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
     with inference.nax_quantized_linear(model):
@@ -1510,6 +1511,7 @@ def test_nax_quantized_linear_scope_routes_without_nax(monkeypatch, caplog):
     checked, check = [], inference._nax_small_m_qmm
     monkeypatch.setattr(inference, "_nax_small_m_qmm", lambda *args: checked.append(1) or check(*args))
     monkeypatch.setattr(nax, "nax_available", lambda: False)
+    monkeypatch.delenv("UNSLOTH_MLX_NAX", raising = False)
     monkeypatch.setattr(matmul, "simd_qmm_available", lambda: True)
     monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
     monkeypatch.setattr(matmul, "_SIMD_QMM_ROWS", ((4, None, 0, None, 1, 20), (8, None, 0, None, 1, 20)))
@@ -1589,6 +1591,7 @@ def test_small_row_scope_composes_restores_and_falls_back(monkeypatch, caplog):
     kernel = matmul.simd_qmm
     monkeypatch.setattr(matmul, "simd_qmm", lambda *args: calls.append((len(args[0]), args[5])) or kernel(*args))
     monkeypatch.setattr(nax, "nax_available", lambda: False)
+    monkeypatch.delenv("UNSLOTH_MLX_NAX", raising = False)
     monkeypatch.setattr(matmul, "simd_qmm_available", lambda: True)
     monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
     # The 8-bit projection routes up to 8 rows only, so at 12 only the 4-bit embedding does; `odd` is too small.
@@ -1661,6 +1664,7 @@ def test_small_row_first_use_check_rejects_a_wrong_kernel(monkeypatch):
     kernel = matmul.simd_qmm
     monkeypatch.setattr(matmul, "simd_qmm", lambda *args: kernel(*args) * 1.1)
     monkeypatch.setattr(nax, "nax_available", lambda: False)
+    monkeypatch.delenv("UNSLOTH_MLX_NAX", raising = False)
     monkeypatch.setattr(matmul, "simd_qmm_available", lambda: True)
     monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
     monkeypatch.setattr(matmul, "_SIMD_QMM_ROWS", _EVERY_ROW)
@@ -1690,6 +1694,7 @@ def test_small_row_first_use_check_refuses_a_kernel_that_fails_to_build(monkeypa
         mx.eval(unbuilt(x))
 
     monkeypatch.setattr(nax, "nax_available", lambda: False)
+    monkeypatch.delenv("UNSLOTH_MLX_NAX", raising = False)
     monkeypatch.setattr(matmul, "simd_qmm_available", lambda: True)
     monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
     monkeypatch.setattr(matmul, "_SIMD_QMM_ROWS", _EVERY_ROW)
@@ -2573,6 +2578,7 @@ def test_dense_prefill_linear_matches_native_and_restores(monkeypatch):
     monkeypatch.setattr(inference, "_DENSE_QMM_VERIFIED", {})
     monkeypatch.setattr(inference, "_tiled_prefill_enabled", lambda: False)
     monkeypatch.setattr(nax, "nax_available", lambda: False)
+    monkeypatch.delenv("UNSLOTH_MLX_NAX", raising = False)
     with generation_mode(model):
         with inference.dense_prefill_linear(model):
             pass
@@ -2633,6 +2639,7 @@ def test_dense_prefill_linear_composes_with_the_small_row_scope(monkeypatch):
     mx.eval(native)
     monkeypatch.setattr(matmul, "_SIMD_QMM_ROWS", _EVERY_ROW)
     monkeypatch.setattr(nax, "nax_available", lambda: False)
+    monkeypatch.delenv("UNSLOTH_MLX_NAX", raising = False)
     monkeypatch.setattr(matmul, "simd_qmm_available", lambda: True)
     monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
     small_rows, small = [], inference._nax_small_m_qmm
@@ -2665,6 +2672,7 @@ def test_dense_prefill_linear_composes_with_the_small_row_scope(monkeypatch):
 def test_dense_prefill_linear_first_use_check_rejects_a_different_result(monkeypatch, caplog):
     from unsloth_zoo.mlx import inference, nax
     monkeypatch.setattr(nax, "nax_available", lambda: False)   # dense prefill runs only without NAX
+    monkeypatch.delenv("UNSLOTH_MLX_NAX", raising = False)
 
     model = _PrefillProjections()
     x = mx.random.normal((1, 2048, 512)).astype(mx.bfloat16)
@@ -2976,6 +2984,7 @@ def test_dense_prefill_row_key_splits_at_each_mlx_row_decision(N, K, rows, same)
 def test_dense_prefill_linear_compares_once_per_row_count_decision(monkeypatch, mlx_version, quantized, verdicts):
     from unsloth_zoo.mlx import inference, nax
     monkeypatch.setattr(nax, "nax_available", lambda: False)   # dense prefill runs only without NAX
+    monkeypatch.delenv("UNSLOTH_MLX_NAX", raising = False)
 
     model = _PrefillProjections()
     x = mx.random.normal((1, 1300, 512), key = mx.random.key(4)).astype(mx.bfloat16)
@@ -3075,6 +3084,7 @@ def test_a_first_use_mismatch_from_a_failed_command_buffer_raises_instead_of_rec
     from unsloth_zoo.mlx import inference, nax
     if site == "dense":
         monkeypatch.setattr(nax, "nax_available", lambda: False)   # dense prefill runs only without NAX
+        monkeypatch.delenv("UNSLOTH_MLX_NAX", raising = False)
 
     check, verdicts = _first_use_checks()[site]
     for cached in (inference._moe_router_verified, inference._moe_router_shared_verified, inference._moe_combine_verified):
@@ -3105,6 +3115,7 @@ def test_a_first_use_mismatch_from_a_failed_command_buffer_raises_instead_of_rec
 def test_a_first_use_check_defers_only_what_cannot_evaluate_now(monkeypatch, error, raised):
     from unsloth_zoo.mlx import inference, nax
     monkeypatch.setattr(nax, "nax_available", lambda: False)   # dense prefill runs only without NAX
+    monkeypatch.delenv("UNSLOTH_MLX_NAX", raising = False)
 
     model = _PrefillProjections()
     x = mx.random.normal((1, 2048, 512)).astype(mx.bfloat16)
@@ -4255,6 +4266,7 @@ def test_nax_int8_prefill_available_reports_what_the_route_takes(monkeypatch):
 
     model = _QuantizedMoE()
     monkeypatch.setattr(nax, "nax_available", lambda: False)
+    monkeypatch.delenv("UNSLOTH_MLX_NAX", raising = False)
     assert inference.int8_prefill_available(model) == (False, "nax_unavailable", 0)
     monkeypatch.setattr(nax, "nax_available", lambda: True)
     monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
@@ -4484,6 +4496,7 @@ def test_g32_lane_readers_check_first_use_independently(monkeypatch, rejected):
     from unsloth_zoo.mlx import inference, nax
 
     monkeypatch.setattr(nax, "nax_available", lambda: False)
+    monkeypatch.delenv("UNSLOTH_MLX_NAX", raising = False)
     monkeypatch.setattr(inference, "_NAX_QMM_VERIFIED", {})
     monkeypatch.setattr(inference, "_nax_qmm_matches_native", lambda x, *_: len(x) == 6 - rejected)
     p = nn.QuantizedLinear(2048, 128, bias = False, group_size = 32, bits = 5).eval()
@@ -4738,13 +4751,16 @@ def test_cache_only_prompt_step_declines_int8_after_the_final_cache_update(monke
     lm.model.layers[3].mlp = Spy(lm.model.layers[3].mlp, "mlp3")
     request.addfinalizer(lambda tok = inference._INT8_PREFILL_CHECKS.set(True): inference._INT8_PREFILL_CHECKS.reset(tok))
     with inference.fast_qsa_prefill(lm):
-        _prefill_rows(lm, 2)
-        assert seen == [("o1", "list"), ("v3", "list"), ("o3", False), ("mlp3", False)] * 2
-        assert inference._INT8_PREFILL_CHECKS.get() is True
-        seen.clear()
-        monkeypatch.setattr(generate, "_cache_only_step", lambda *_: False)
-        _prefill_rows(lm, 1)
-        assert seen == [("o1", "list"), ("v3", "list"), ("o3", "list"), ("mlp3", "list")]
+        language = inference._loaded_module("mlx_vlm.models.qwen4_exp.language")
+        # The decline sits in the fast QSA prefill route, installed only where a prefill kernel passed its probe.
+        if getattr(language.dispatch_qsa_attention, "__module__", None) == inference.__name__:
+            _prefill_rows(lm, 2)
+            assert seen == [("o1", "list"), ("v3", "list"), ("o3", False), ("mlp3", False)] * 2
+            assert inference._INT8_PREFILL_CHECKS.get() is True
+            seen.clear()
+            monkeypatch.setattr(generate, "_cache_only_step", lambda *_: False)
+            _prefill_rows(lm, 1)
+            assert seen == [("o1", "list"), ("v3", "list"), ("o3", "list"), ("mlp3", "list")]
     cache = lm.make_cache()
     assert inference.cache_only_tail_entry(lm, cache) is cache[-1] and inference.cache_only_tail_entry(lm, cache[1:]) is None
     assert inference.cache_only_tail_entry(lm, [*cache[:3], cache[1]]) is None   # an earlier layer would attend on it
@@ -6078,6 +6094,7 @@ def test_repacked_resident_call_keeps_serving_snapshot(monkeypatch, write):
     from dataclasses import replace
     from threading import Event
     monkeypatch.setattr(nax, "nax_available", lambda: False)
+    monkeypatch.delenv("UNSLOTH_MLX_NAX", raising = False)
     stock, tile = _packed_pair(bias = True)
     x = mx.ones((1, 1, 512), mx.bfloat16)
     expected = stock(x)
