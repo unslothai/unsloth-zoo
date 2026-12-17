@@ -178,6 +178,7 @@ def test_peft_trainable_bias_float16_gets_float32_master(bias):
     pytest.importorskip("peft")
     from unsloth_zoo.training_utils import prepare_model_for_training
 
+    torch.manual_seed(0)
     model = _lora(_tiny_llama(dtype=torch.float16), bias=bias)
     trainable_before = _trainable_bias_count(model)
     assert trainable_before > 0
@@ -193,7 +194,8 @@ def test_peft_trainable_bias_float16_gets_float32_master(bias):
     assert params[base_w].dtype == torch.float16  # frozen base stays float16
 
     opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-2)
-    scaler = torch.amp.GradScaler("cpu")
+    # Small scale avoids a float16 overflow that would make GradScaler skip the step.
+    scaler = torch.amp.GradScaler("cpu", init_scale=2.0**8)
     input_ids = torch.randint(0, 64, (2, 8))
     with torch.autocast("cpu", dtype=torch.float16):
         logits = model(input_ids=input_ids).logits
@@ -204,7 +206,9 @@ def test_peft_trainable_bias_float16_gets_float32_master(bias):
               if n.endswith(".bias") and p.requires_grad}
     scaler.unscale_(opt)
     scaler.step(opt)
+    scale = scaler.get_scale()
     scaler.update()
+    assert scaler.get_scale() >= scale, "the scaled float16 backward overflowed, so GradScaler skipped the step"
     moved = [n for n, b in biases.items() if not torch.equal(b, params[n].detach())]
     assert moved, "no trainable bias was updated"
 
