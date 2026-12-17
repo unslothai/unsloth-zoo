@@ -176,6 +176,44 @@ def test_dequant_opt_in_exports_dense_merged_weights(tmp_path, monkeypatch, arch
         assert torch.equal(after[key].reshape(-1).view(torch.uint8), value.reshape(-1).view(torch.uint8)), key
 
 
+@pytest.mark.parametrize("quant_type, rs", [("nf4", False), ("fp4", True)])
+def test_dequant_export_keeps_scaled_lora_bias(tmp_path, monkeypatch, quant_type, rs):
+    from transformers import AutoModelForCausalLM
+
+    _base(tmp_path / "base", "Qwen2")
+    model, tokenizer = _qlora(tmp_path / "base", quant_type, lora_bias = True, use_rslora = rs)
+    model.eval()
+    ids = torch.arange(4, 36).view(2, 16)
+    with torch.no_grad():
+        expected = model(input_ids = ids).logits
+    out = tmp_path / "merged"
+    monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
+    model.save_pretrained_merged(str(out), tokenizer, save_method = "merged_16bit", dtype = torch.float32,
+                                 max_shard_size = "64KB")
+    state = _read(out)
+    checked = 0
+    for path, layer in model.get_base_model().named_modules():
+        if not getattr(layer, "lora_bias", {}).get("default", False):
+            continue
+        b = layer.base_layer.bias.detach().float()
+        d = layer.lora_B["default"].bias.detach().float()
+        scale = 16 / (8 ** 0.5 if rs else 8)
+        assert d.count_nonzero() and torch.equal(state[path + ".bias"], b + d * scale)
+        checked += 1
+    assert checked == 2
+    dense = AutoModelForCausalLM.from_pretrained(str(out), local_files_only = True)
+    with torch.no_grad():
+        torch.testing.assert_close(dense.eval()(input_ids = ids).logits, expected, atol = 1e-5, rtol = 0)
+        assert torch.equal(model(input_ids = ids).logits, expected)
+
+
+def test_dequant_export_refuses_lora_bias_without_base_bias(tmp_path, monkeypatch):
+    _base(tmp_path / "base", "Llama")
+    model, tokenizer = _qlora(tmp_path / "base", "nf4", lora_bias = True)
+    monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
+    _assert_refused(model, tokenizer, tmp_path / "merged")
+
+
 def test_gguf_stages_the_dequantized_qlora_merge(tmp_path, monkeypatch):
     from unsloth_zoo import llama_cpp
 
