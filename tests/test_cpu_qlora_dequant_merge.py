@@ -43,7 +43,7 @@ def _base(folder, arch, tied = False):
                             eos_token = "<eos>").save_pretrained(folder)
 
 
-def _qlora(folder, quant_type, storage = torch.uint8, add_tokens = False):
+def _qlora(folder, quant_type, storage = torch.uint8, add_tokens = False, **kwargs):
     from transformers import BitsAndBytesConfig
     from unsloth_zoo.cpu.loader import FastCPUModel
 
@@ -61,7 +61,7 @@ def _qlora(folder, quant_type, storage = torch.uint8, add_tokens = False):
         from unsloth_zoo.tokenizer_utils import add_new_tokens
         add_new_tokens(model, tokenizer, new_tokens = ["<new_a>", "<new_b>"])
     model = FastCPUModel.get_peft_model(model, r = 8, lora_alpha = 16, target_modules = ["q_proj", "v_proj"],
-                                        lora_dropout = 0, random_state = 3)
+                                        lora_dropout = 0, random_state = 3, **kwargs)
     with torch.no_grad():
         for name, p in model.named_parameters():
             if "lora_B" in name:
@@ -203,3 +203,49 @@ def test_dequant_export_keeps_active_vocabulary_tables(tmp_path, monkeypatch, ti
     index = json.loads((out / "model.safetensors.index.json").read_text())
     assert index["metadata"]["total_parameters"] == sum(p.numel() for p in dense.parameters())
     assert not any("modules_to_save" in k or "original_module" in k for k in index["weight_map"])
+
+
+@pytest.mark.parametrize("tied", [False, True])
+def test_dequant_export_keeps_sparse_vocabulary_rows(tmp_path, monkeypatch, tied):
+    from transformers import AutoModelForCausalLM
+    from unsloth_zoo.cpu import loader
+
+    _base(tmp_path / "base", "Llama", tied = tied)
+    indices = [257, 7, 256]
+    model, tokenizer = _qlora(tmp_path / "base", "nf4", add_tokens = True, trainable_token_indices = indices)
+    tables = [model.get_input_embeddings(), model.get_output_embeddings()]
+    layers = [table.token_adapter for table in tables]
+    rows = [layer.trainable_tokens_delta["default"] for layer in layers]
+    assert (rows[0] is rows[1]) == tied
+    with torch.no_grad():
+        for i, param in enumerate(rows[:1] if tied else rows):
+            param.copy_(torch.arange(3).view(-1, 1) + 1 + 4 * i)
+    originals = [layer.base_layer.weight.detach().clone() for layer in layers]
+    expected = [w.clone() for w in originals]
+    for ref, values in zip(expected, rows):
+        ref[indices] = values.detach().to(ref)
+
+    monkeypatch.setattr(loader, "_WRITE_CAST_ELEMENTS", 8 * 128)
+    monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
+    calls = []
+    original_merge = type(layers[0]).get_merged_weights
+
+    def record_merge(*args, **kwargs):
+        calls.append(1)
+        return original_merge(*args, **kwargs)
+
+    monkeypatch.setattr(type(layers[0]), "get_merged_weights", record_merge)
+    out = tmp_path / "merged"
+    model.save_pretrained_merged(str(out), tokenizer, save_method = "merged_16bit",
+                                 max_shard_size = "64KB", dtype = torch.float32)
+    dense, info = AutoModelForCausalLM.from_pretrained(str(out), output_loading_info = True, local_files_only = True)
+    assert not any(info.get(k) for k in ("missing_keys", "unexpected_keys", "mismatched_keys")), info
+    assert not calls
+    loaded = [dense.get_input_embeddings(), dense.get_output_embeddings()]
+    assert (loaded[0].weight is loaded[1].weight) == tied
+    for layer, original, ref, module in zip(layers, originals, expected, loaded):
+        assert torch.equal(layer.base_layer.weight, original)
+        assert torch.equal(module.weight, ref)
+    index = json.loads((out / "model.safetensors.index.json").read_text())
+    assert index["metadata"]["total_parameters"] == sum(p.numel() for p in dense.parameters())
+    assert not any("token_adapter" in k or "trainable_tokens" in k for k in index["weight_map"])

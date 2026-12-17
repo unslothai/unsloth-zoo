@@ -3066,11 +3066,12 @@ _FP8_TABLE_DTYPES = tuple(
 
 def _scaled_fp8_table(module):
     """(weight, scale) of a per-tensor scaled fp8 table (transformers' FP8Embedding, Qwen4 n-gram), else None."""
-    weight = getattr(module, "weight", None)
+    # TrainableTokensWrapper.weight constructs a dense merged vocabulary even on a dtype probe.
     scale = getattr(module, "weight_scale", None)
-    if not isinstance(weight, torch.Tensor) or weight.dtype not in _FP8_TABLE_DTYPES:
-        return None
     if not isinstance(scale, torch.Tensor) or scale.numel() != 1:
+        return None
+    weight = getattr(module, "weight", None)
+    if not isinstance(weight, torch.Tensor) or weight.dtype not in _FP8_TABLE_DTYPES:
         return None
     return weight, scale
 
@@ -3157,7 +3158,26 @@ def _merged_copy(model, save_method):
     return merged, False
 
 
-def _stream_merge_source(model, table_keys = None):
+class _TokenTableSource:
+    def __init__(self, weight, indices, rows):
+        self.weight, self.indices, self.rows = weight, indices, rows
+
+    def write_blocks(self, f, shape, dtype):
+        if tuple(self.weight.shape) != shape:
+            raise RuntimeError("Unsloth (CPU): vocabulary shape changed during merge.")
+        step = max(1, _WRITE_CAST_ELEMENTS // shape[1])
+        indices = torch.tensor(self.indices, dtype = torch.long, device = "cpu")
+        for start in range(0, shape[0], step):
+            block = self.weight.detach()[start:start + step]
+            use = (indices >= start) & (indices < start + step)
+            if use.any():
+                # Cast rows to the base dtype first (PEFT's rounding). Out-of-place: block views the live base.
+                block = block.index_copy(0, indices[use] - start, self.rows.detach()[use].to(block))
+            f.write(memoryview(block.to(dtype).contiguous().view(torch.uint8).numpy()))
+        return True
+
+
+def _stream_merge_source(model, table_keys = None, token_tables = None):
     """The transformers model whose live weights a streamed merge reads, or None when the merge needs the full copy.
     Allowlist: plain LoRA on Linear layers (no DoRA, lora_bias, already merged adapters), no other PEFT tuner,
     plain CPU bitsandbytes 4-bit or dense, no remote code (save_pretrained also copies its modeling files)."""
@@ -3209,8 +3229,41 @@ def _stream_merge_source(model, table_keys = None):
         return None  # transformers 4.x VLMs: save_pretrained renames keys back to the checkpoint layout
     if table_keys is None:
         table_keys = {}
+    if token_tables is None:
+        token_tables = {}
+    sparse, token_layers = {}, set()
     for path, module in hf.named_modules():
         name = type(module).__name__
+        if packed and name == "TrainableTokensWrapper":
+            from peft.utils.other import TrainableTokensWrapper
+            from peft.tuners.trainable_tokens import TrainableTokensLayer
+            if type(module) is not TrainableTokensWrapper or module.disable_adapters:
+                return None
+            layer = module.token_adapter
+            if type(layer) is not TrainableTokensLayer or layer.disable_adapters or layer.merged:
+                return None
+            active = layer.active_adapters
+            if len(active) != 1 or active[0] not in layer.trainable_tokens_delta:
+                return None
+            table = layer.base_layer
+            if not ((module is hf.get_input_embeddings() and type(table) is torch.nn.Embedding)
+                    or (module is hf.get_output_embeddings() and type(table) is torch.nn.Linear and table.bias is None)):
+                return None
+            weight, rows = table.weight, layer.trainable_tokens_delta[active[0]]
+            indices = list(layer.token_indices[active[0]])
+            if (type(weight) is not torch.nn.Parameter or not weight.is_floating_point()
+                    or weight.device.type != "cpu" or rows.device.type != "cpu" or not rows.is_floating_point()
+                    or rows.shape != (len(indices), weight.shape[1]) or len(set(indices)) != len(indices)
+                    or any(i < 0 or i >= weight.shape[0] for i in indices)):
+                return None
+            for key in module.state_dict():
+                table_keys[f"{path}.{key}"] = None
+            table_keys[f"{path}.token_adapter.base_layer.weight"] = f"{path}.weight"
+            sparse[module] = token_tables[f"{path}.weight"] = _TokenTableSource(weight, indices, rows)
+            token_layers.add(layer)
+            continue
+        if module in token_layers:
+            continue
         if packed and name == "ModulesToSaveWrapper":
             # PEFT unloads the active modules_to_save copy, not the original or any inactive adapter.
             from peft.utils.other import ModulesToSaveWrapper
@@ -3252,7 +3305,13 @@ def _stream_merge_source(model, table_keys = None):
             if any(getattr(module, "use_dora", {}).get(name, False) for name in module.active_adapters):
                 return None
     if table_keys:
-        tied = hf.get_input_embeddings().weight is hf.get_output_embeddings().weight
+        inputs, outputs = hf.get_input_embeddings(), hf.get_output_embeddings()
+        tied = sparse.get(inputs, inputs).weight is sparse.get(outputs, outputs).weight
+        if tied and sparse:
+            # Both names must denote the same effective table before deduplicating by base storage.
+            left, right = sparse.get(inputs), sparse.get(outputs)
+            if left is None or right is None or left.rows is not right.rows or left.indices != right.indices:
+                return None
         if tied != bool(getattr(hf.config, "tie_word_embeddings", False)):
             return None  # reloading would silently change the trained tables
     return hf
@@ -3403,7 +3462,7 @@ def _write_safetensors(path, entries, rank = None):
         f.write(struct.pack("<Q", len(encoded)))
         f.write(encoded)
         for out, make, dtype, numel, shape in entries:
-            if isinstance(make, _ScaledTableSource) and make.write_blocks(f, shape, dtype):
+            if isinstance(make, (_ScaledTableSource, _TokenTableSource)) and make.write_blocks(f, shape, dtype):
                 continue
             value = make()
             if tuple(value.shape) != shape:
@@ -3505,8 +3564,8 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
                 or os.environ.get("UNSLOTH_QLORA_MERGE_BASE", "auto").strip().lower()
                 not in ("dequant", "dequantized", "4bit")):
             return False
-    table_keys = {}
-    hf = _stream_merge_source(model, table_keys)
+    table_keys, token_tables = {}, {}
+    hf = _stream_merge_source(model, table_keys, token_tables)
     if hf is None:
         return False
     import copy
@@ -3567,7 +3626,9 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
         seen.add(storage)
         owner = out.rsplit(".", 1)[0]
         stored = owner in bf16_stored and out.endswith(".weight") and tensor.dtype == torch.bfloat16
-        if owner in lora and key.endswith(".base_layer.weight"):
+        if out in token_tables:
+            make, dtype = token_tables[out], tensor.dtype
+        elif owner in lora and key.endswith(".base_layer.weight"):
             to_float = stored or (target == torch.float32 and tensor.dtype in (torch.bfloat16, torch.float16))
             make = functools.partial(_merged_weight, lora[owner], to_float, target == torch.float32)
             dtype = torch.float32 if to_float else tensor.dtype
