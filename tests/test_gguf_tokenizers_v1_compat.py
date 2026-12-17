@@ -167,11 +167,14 @@ def test_converter_source_patch_is_idempotent_and_runs(tmp_path):
 def test_piece_normalizer_metaspace_keeps_prepend_scheme(tmp_path):
     def write(d, version, metaspace_in_pre):
         d.mkdir()
-        meta = {"type": "Metaspace", "replacement": "\u2581", "prepend_scheme": "first", "split": False}
         tok = {"version": version, "added_tokens": ADDED, "post_processor": None,
                "model": {"type": "BPE", "vocab": VOCAB, "merges": []}}
-        if metaspace_in_pre: tok["pre_tokenizer"] = meta
-        else: tok["pre_tokenizer"], tok["piece_normalizer"] = None, meta
+        if metaspace_in_pre:
+            tok["pre_tokenizer"] = {"type": "Metaspace", "replacement": "\u2581", "prepend_scheme": "first", "split": False}
+        else:
+            # What tokenizers 1.0.0 writes for a Mistral v0.2 tokenizer.
+            tok["pre_tokenizer"] = None
+            tok["piece_normalizer"] = {"prepend": "first", "replacement": "\u2581", "type": "Metaspace", "whitespace_match": "only_space"}
         (d / "tokenizer.json").write_text(json.dumps(tok))
         return SpecialVocab(d, load_merges = False, n_vocab = len(VOCAB)).metaspace_prepend_scheme \
             if hasattr(SpecialVocab(d, load_merges = False, n_vocab = len(VOCAB)), "metaspace_prepend_scheme") else "n/a"

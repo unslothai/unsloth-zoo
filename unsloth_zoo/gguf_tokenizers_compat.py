@@ -84,7 +84,7 @@ def _unsloth_gguf_tokenizers_v1_compat():
 
     def _metaspaces(node):
         if isinstance(node, dict):
-            if node.get("type") == "Metaspace" and "prepend_scheme" in node: yield node
+            if node.get("type") == "Metaspace" and ("prepend_scheme" in node or "prepend" in node): yield node
             for value in node.values(): yield from _metaspaces(value)
         elif isinstance(node, list):
             for value in node: yield from _metaspaces(value)
@@ -98,7 +98,10 @@ def _unsloth_gguf_tokenizers_v1_compat():
                 found = next(_metaspaces(piece), None)
                 if found is not None:
                     pre = tokenizer.get("pre_tokenizer")
-                    tokenizer["pre_tokenizer"] = {"type": "Sequence", "pretokenizers": ([pre] if isinstance(pre, dict) else []) + [dict(found)]}
+                    found = dict(found)
+                    # 2.0 spells it "prepend" ({"type": "Metaspace", "prepend": "first", ...}).
+                    if "prepend_scheme" not in found: found["prepend_scheme"] = found.get("prepend")
+                    tokenizer["pre_tokenizer"] = {"type": "Sequence", "pretokenizers": ([pre] if isinstance(pre, dict) else []) + [found]}
             post = tokenizer.get("post_processor")
             if not isinstance(post, dict): return tokenizer
             processors = post.get("processors") if isinstance(post.get("processors"), list) else [post]
