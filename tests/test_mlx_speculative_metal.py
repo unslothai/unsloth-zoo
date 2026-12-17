@@ -6177,13 +6177,17 @@ def test_normalized_tree_argmax_keeps_rounded_ties_and_masked_rows(monkeypatch):
         assert _bits(inference._normalized_tree_argmax(x), target)
         assert inference._normalized_tree_argmax(x[:, :65536]) is not None
     assert all(inference._normalized_tree_argmax(y) is None for y in (x[:, :1024], x.astype(mx.float16)))
+    with monkeypatch.context() as patch:
+        patch.setattr(mx, "default_device", lambda: mx.cpu)
+        assert inference._normalized_tree_argmax(x) is None
     engine = object.__new__(speculative.SpeculativeEngine)
-    for invariant, nax, fast, greedy, normalizes in itertools.product((False, True), repeat = 5):
+    monkeypatch.setattr(inference, "_verify_nax_gpu", lambda: False)
+    for invariant, metal, fast, greedy, normalizes in itertools.product((False, True), repeat = 5):
         engine._invariant, engine.lm = invariant, SimpleNamespace()
-        monkeypatch.setattr(inference, "_verify_nax_gpu", lambda n = nax: n)
+        monkeypatch.setattr(mx.metal, "is_available", lambda m = metal: m)
         monkeypatch.setattr(inference, "_fast_verify_held", lambda _, f = fast: f)
         row = SimpleNamespace(greedy = greedy, normalizes = normalizes)
-        assert (engine._greedy_tree_target(row, x) is not None) == (invariant and nax and fast and greedy and normalizes)
+        assert (engine._greedy_tree_target(row, x) is not None) == (invariant and metal and fast and greedy and normalizes)
 
 
 def test_fused_gdn_reads_split_windows():

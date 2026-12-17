@@ -2358,9 +2358,10 @@ class SpeculativeEngine:
                                              (end - started) / ran if ran > 0 and started is not None else None)
 
     def _greedy_tree_target(self, row, logits):
-        from .inference import _fast_verify_held, _normalized_tree_argmax, _verify_nax_gpu
+        from .inference import _fast_verify_held, _normalized_tree_argmax
 
-        if self._invariant and _fast_verify_held(self.lm) and _verify_nax_gpu() and row.greedy and row.normalizes:
+        if (self._invariant and _fast_verify_held(self.lm)
+                and row.greedy and row.normalizes and mx.metal.is_available()):
             return _normalized_tree_argmax(logits)
         return None
 
