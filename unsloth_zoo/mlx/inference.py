@@ -4050,18 +4050,11 @@ def _qwen4_pending_inject(x):
     return None
 
 
-def _qwen4_fold_verify_tail(x):
-    return (getattr(offload.STAGED_FILLS, "submit_after", 0)
-            and getattr(_VERIFY_STATE, "lane", False) and getattr(_VERIFY_STATE, "serving", False)
-            and not getattr(_VERIFY_STATE, "plain_decode", False)
-            and x.ndim == 3 and x.shape[0] == 1 and 3 <= x.shape[1] <= 8 and _verify_nax_gpu())
-
-
 def _qwen4_submit(*arrays):
     queued = getattr(_VERIFY_STATE, "prefix_states", None)
     state = (queued.popleft(),) if queued else ()
-    if len(arrays) == 1 and (getattr(offload.STAGED_FILLS, "plain_step", True) and getattr(offload.STAGED_FILLS, "submit_after", 0)
-                             or _qwen4_fold_verify_tail(arrays[0])):
+    if (len(arrays) == 1 and getattr(offload.STAGED_FILLS, "plain_step", True)
+            and getattr(offload.STAGED_FILLS, "submit_after", 0)):
         pending = _qwen4_pending_inject(arrays[0])
         if pending is not None:
             return _submit(*pending, *state)
@@ -5279,8 +5272,7 @@ def _qwen4_fast_hc_read(forward, module, x):
             or not module.input_mix_weight_down.__dict__.get("_unsloth_lane_verify_scopes")
             or not getattr(plan, "_min_rows", 1) <= rows <= getattr(plan, "_max_rows", 9) or x.dtype != mx.bfloat16):
         return fallback(module, x)
-    fold = exact.fold or "block_inject_weight" in module and _qwen4_fold_verify_tail(x)
-    pending = _qwen4_pending_inject(x) if fold else None
+    pending = _qwen4_pending_inject(x) if exact.fold else None
     folded = ((pending[0], pending[2], pending[1])
               if pending is not None and pending[2].shape[-1] == exact.streams else None)
     try:
