@@ -11,7 +11,6 @@ from gguf.vocab import SpecialVocab  # noqa: E402
 
 from unsloth_zoo.gguf_tokenizers_compat import (  # noqa: E402
     GGUF_TOKENIZERS_V1_MARKER,
-    GGUF_TOKENIZERS_V1_PRELUDE,
     install_gguf_tokenizers_v1_compat,
     patch_converter_source_for_tokenizers_v1,
 )
@@ -66,8 +65,10 @@ def _restore_gguf_vocab():
     vocab.json, vocab.LlamaHfVocab.__init__ = saved[0], saved[1]
     for obj, value in ((vocab, saved[2]), (vocab.LlamaHfVocab, saved[3])):
         if value is None:
-            try: delattr(obj, "_unsloth_tokenizers_v1_compat")
-            except AttributeError: pass
+            try:
+                delattr(obj, "_unsloth_tokenizers_v1_compat")
+            except AttributeError:
+                pass
         else:
             setattr(obj, "_unsloth_tokenizers_v1_compat", value)
 
@@ -76,7 +77,8 @@ def _restore_gguf_vocab():
 @pytest.mark.parametrize("sequence", [False, True])
 def test_v2_template_matches_v1_after_compat(tmp_path, bos_and_eos, sequence):
     v1_dir, v2_dir = tmp_path / "v1", tmp_path / "v2"
-    v1_dir.mkdir(); v2_dir.mkdir()
+    v1_dir.mkdir()
+    v2_dir.mkdir()
     v1 = _flags(_write(v1_dir, "1.0", _v1_post(bos_and_eos), sequence))
     _write(v2_dir, "2.0", _v2_post(bos_and_eos), sequence)
     assert v1["bos"] is True
@@ -158,7 +160,8 @@ def test_converter_source_patch_is_idempotent_and_runs(tmp_path):
     assert patch_converter_source_for_tokenizers_v1(b"print(1)\n") == b"print(1)\n"
     crlf = patch_converter_source_for_tokenizers_v1(src.replace(b"\n", b"\r\n"))
     assert b"\r\n" in crlf and b"\n" not in crlf.replace(b"\r\n", b"")
-    script = tmp_path / "conv.py"; script.write_bytes(once)
+    script = tmp_path / "conv.py"
+    script.write_bytes(once)
     out = subprocess.run([sys.executable, str(script)], capture_output = True, text = True, timeout = 120)
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "ok True"
@@ -189,3 +192,28 @@ def test_piece_normalizer_metaspace_keeps_prepend_scheme(tmp_path):
     import gguf.vocab as vocab
     tok = {"pre_tokenizer": {"type": "Metaspace", "prepend_scheme": "always"}, "piece_normalizer": {"type": "Metaspace", "prepend_scheme": "first"}}
     assert vocab.json.loads(json.dumps(tok))["pre_tokenizer"] == tok["pre_tokenizer"]
+
+
+@pytest.mark.parametrize("template", [False, True])
+def test_byte_level_post_processor_restored_for_v2(tmp_path, template):
+    # tokenizers 1.x has no ByteLevel post-processor: a Qwen-style file saves post_processor null, a Llama 3 style
+    # Sequence[ByteLevel, TemplateProcessing] saves only the template.
+    decoder = {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False}
+    v1_post = {"type": "Sequence", "processors": [dict(decoder), _v1_post(False)]} if template else dict(decoder)
+    v2_post = _v2_post(False) if template else None
+    flags = {}
+    for name, version, post in (("v1", "1.0", v1_post), ("v2", "2.0", v2_post)):
+        d = tmp_path / name
+        d.mkdir()
+        _write(d, version, post)
+        tok = json.loads((d / "tokenizer.json").read_text())
+        tok["decoder"] = decoder
+        (d / "tokenizer.json").write_text(json.dumps(tok))
+        flags[name] = d
+    v1 = _flags(flags["v1"])
+    if v1["eos"] is False:
+        # gguf-py versions that read the ByteLevel post-processor as add_bos / add_eos False.
+        assert _flags(flags["v2"]) != v1
+    install_gguf_tokenizers_v1_compat()
+    assert _flags(flags["v2"]) == v1
+    assert _flags(flags["v1"]) == v1

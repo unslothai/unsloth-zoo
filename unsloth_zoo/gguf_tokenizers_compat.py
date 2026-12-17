@@ -38,7 +38,6 @@ __all__ = [
     "patch_converter_source_for_tokenizers_v1",
 ]
 
-import os
 import re
 
 GGUF_TOKENIZERS_V1_MARKER = "# unsloth: tokenizers 1.x gguf-py compat"
@@ -89,6 +88,11 @@ def _unsloth_gguf_tokenizers_v1_compat():
         elif isinstance(node, list):
             for value in node: yield from _metaspaces(value)
 
+    def _has_type(node, kind):
+        if isinstance(node, dict):
+            return node.get("type") == kind or any(_has_type(value, kind) for value in node.values())
+        return isinstance(node, list) and any(_has_type(value, kind) for value in node)
+
     def _to_v1(tokenizer):
         try:
             if not isinstance(tokenizer, dict): return tokenizer
@@ -103,6 +107,16 @@ def _unsloth_gguf_tokenizers_v1_compat():
                     if "prepend_scheme" not in found: found["prepend_scheme"] = found.get("prepend")
                     tokenizer["pre_tokenizer"] = {"type": "Sequence", "pretokenizers": ([pre] if isinstance(pre, dict) else []) + [found]}
             post = tokenizer.get("post_processor")
+            # 1.x has no ByteLevel post-processor (only TemplateProcessing), so byte-level BPE files lose the one
+            # gguf-py reads as add_bos / add_eos False; every 0.x byte-level tokenizer.json carried it.
+            if str(tokenizer.get("version", "")).startswith("2") and _has_type(tokenizer.get("decoder"), "ByteLevel") \
+                    and not _has_type(post, "ByteLevel"):
+                byte_level = {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False}
+                if not isinstance(post, dict):
+                    post = byte_level
+                else:
+                    post = {"type": "Sequence", "processors": [byte_level] + (post["processors"] if isinstance(post.get("processors"), list) else [post])}
+                tokenizer["post_processor"] = post
             if not isinstance(post, dict): return tokenizer
             processors = post.get("processors") if isinstance(post.get("processors"), list) else [post]
             names = None
