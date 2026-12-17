@@ -194,7 +194,7 @@ def test_peft_trainable_bias_float16_gets_float32_master(bias):
     assert params[base_w].dtype == torch.float16  # frozen base stays float16
 
     opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-2)
-    # Small scale: a float16 overflow would make GradScaler skip the step and fail the test for an unrelated reason.
+    # Small scale avoids a float16 overflow that would make GradScaler skip the step.
     scaler = torch.amp.GradScaler("cpu", init_scale=2.0**8)
     input_ids = torch.randint(0, 64, (2, 8))
     with torch.autocast("cpu", dtype=torch.float16):
