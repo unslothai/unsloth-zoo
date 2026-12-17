@@ -52,6 +52,7 @@ def _keep_mask_columns(monkeypatch):
 
 
 def _prepare(tokenizer, rows, assistant_only_loss = False, max_length = 4096):
+    dataset = rows if isinstance(rows, (datasets.Dataset, datasets.IterableDataset)) else datasets.Dataset.from_list(rows)
     trainer = SimpleNamespace(
         chat_template = None, _unsloth_assistant_mask_fallback = True, data_collator = None,
         model = None, completion_only_loss = None,
@@ -61,7 +62,7 @@ def _prepare(tokenizer, rows, assistant_only_loss = False, max_length = 4096):
         assistant_only_loss = assistant_only_loss, dataset_num_proc = 1, packing_strategy = "bfd",
         truncation_mode = "keep_start",
     )
-    return sft_prepare_dataset(trainer, datasets.Dataset.from_list(rows), tokenizer, args, False, None, "train")
+    return sft_prepare_dataset(trainer, dataset, tokenizer, args, False, None, "train")
 
 
 class _Counter:
@@ -146,3 +147,27 @@ def test_prompt_completion_rows_decode_json_string_tools():
         )
         assert ids == list(full)
         assert mask == [0] * len(prompt) + [1] * (len(full) - len(prompt))
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_prompt_completion_rows_drop_arrow_none_keys(streaming):
+    """Arrow pads a key one message has (tool_calls) with None in every other message; Llama 3's template tests
+    `'tool_calls' in message` and then takes its length. The messages branch already strips the None keys."""
+    try:
+        tokenizer = transformers.AutoTokenizer.from_pretrained("trl-internal-testing/tiny-LlamaForCausalLM-3.2")
+    except Exception as e:
+        pytest.skip(reason = f"offline runner, tokenizer download failed: {e}")
+    call = {"role": "assistant", "content": "", "tool_calls": [
+        {"type": "function", "function": {"name": "mul", "arguments": {"a": 3}}}]}
+    rows = [
+        {"prompt": [{"role": "user", "content": "Hi there"}], "completion": [{"role": "assistant", "content": "Hello!"}]},
+        {"prompt": [{"role": "user", "content": "3 times 3?"}], "completion": [call]},
+    ]
+    pc = datasets.Dataset.from_list(rows)
+    assert pc[0]["completion"][0]["tool_calls"] is None
+    messages = _prepare(tokenizer, [{"messages": r["prompt"] + r["completion"]} for r in rows])
+    if streaming:
+        pc = pc.to_iterable_dataset()
+    out = list(_prepare(tokenizer, pc))
+    assert [r["input_ids"] for r in out] == list(messages["input_ids"])
+

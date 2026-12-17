@@ -4203,6 +4203,22 @@ def sft_prepare_dataset(
             if training_chat_template is not None:
                 _shared_template_kwargs["chat_template"] = training_chat_template
 
+            def _clean_messages(messages):
+                # Arrow fills missing keys with None, which `is defined` template checks then index.
+                messages = [
+                    {k: v for k, v in message.items() if v is not None}
+                    if isinstance(message, dict) else message
+                    for message in messages
+                ]
+                if is_vlm:
+                    # Processor templates index content parts, as TRL's prepare_multimodal_messages builds them.
+                    messages = [
+                        {**message, "content": [{"type": "text", "text": message["content"]}]}
+                        if isinstance(message, dict) and isinstance(message.get("content"), str) else message
+                        for message in messages
+                    ]
+                return messages
+
         if do_prompt_completion:
             _eos_token = getattr(tokenizer, 'eos_token', None)
 
@@ -4241,8 +4257,10 @@ def sft_prepare_dataset(
                     if training_chat_template is not None:
                         template_kwargs["chat_template"] = training_chat_template
                     tools = _row_tools(example)
+                    prompt = _clean_messages(example["prompt"])
+                    completion = _clean_messages(example["completion"])
                     prompt_ids = processing_class.apply_chat_template(
-                        example["prompt"], tokenize=True,
+                        prompt, tokenize=True,
                         add_generation_prompt=True, return_dict=False,
                         tools=tools,
                         **template_kwargs,
@@ -4250,7 +4268,7 @@ def sft_prepare_dataset(
                     if prompt_ids and isinstance(prompt_ids[0], list):
                         prompt_ids = prompt_ids[0]
                     pc_processed = processing_class.apply_chat_template(
-                        example["prompt"] + example["completion"],
+                        prompt + completion,
                         return_dict=True, tokenize=True,
                         return_assistant_tokens_mask=assistant_only_loss and not marker_masks,
                         tools=tools,
@@ -4277,24 +4295,29 @@ def sft_prepare_dataset(
 
             def _tokenize_pc_rows(rows):
                 # Rows with per-row tools / template kwargs go row by row.
+                batch_rows, batch_prompts, batch_pcs = [], [], []
                 if _is_conv:
-                    batch_rows = [
-                        i for i, row in enumerate(rows)
-                        if _batch_chat_template and row.get("tools") is None and not row.get("chat_template_kwargs")
-                        and _is_conversation(row["prompt"]) and _is_conversation(row["prompt"] + row["completion"])
-                    ]
+                    if _batch_chat_template:
+                        for i, row in enumerate(rows):
+                            if row.get("tools") is None and not row.get("chat_template_kwargs"):
+                                prompt = _clean_messages(row["prompt"])
+                                pc = prompt + _clean_messages(row["completion"])
+                                if _is_conversation(prompt) and _is_conversation(pc):
+                                    batch_rows.append(i)
+                                    batch_prompts.append(prompt)
+                                    batch_pcs.append(pc)
                 else:
                     batch_rows = list(range(len(rows)))
                 results = [None] * len(rows)
                 if batch_rows:
                     if _is_conv:
                         prompt_ids = processing_class.apply_chat_template(
-                            [rows[i]["prompt"] for i in batch_rows], tokenize=True,
+                            batch_prompts, tokenize=True,
                             add_generation_prompt=True, return_dict=False, tools=None,
                             **_shared_template_kwargs,
                         )
                         pc_processed = processing_class.apply_chat_template(
-                            [rows[i]["prompt"] + rows[i]["completion"] for i in batch_rows],
+                            batch_pcs,
                             return_dict=True, tokenize=True,
                             return_assistant_tokens_mask=assistant_only_loss and not marker_masks, tools=None,
                             **_shared_template_kwargs,
@@ -4362,21 +4385,6 @@ def sft_prepare_dataset(
                 not locals().get("_unsloth_wrapped_packing", False)
             message_cut = slice(-max_seq_length, None) if truncate_messages and \
                 getattr(args, "truncation_mode", "keep_start") == "keep_end" else slice(None, max_seq_length)
-            def _clean_messages(example):
-                # Arrow fills missing keys with None, which `is defined` template checks then index.
-                messages = [
-                    {k: v for k, v in message.items() if v is not None}
-                    if isinstance(message, dict) else message
-                    for message in example["messages"]
-                ]
-                if is_vlm:
-                    # Processor templates index content parts, as TRL's prepare_multimodal_messages builds them.
-                    messages = [
-                        {**message, "content": [{"type": "text", "text": message["content"]}]}
-                        if isinstance(message, dict) and isinstance(message.get("content"), str) else message
-                        for message in messages
-                    ]
-                return messages
 
             def _messages_result(input_ids, masks, labels):
                 result = {"input_ids": list(input_ids)}
@@ -4395,7 +4403,7 @@ def sft_prepare_dataset(
                 template_kwargs = dict(example.get("chat_template_kwargs") or {})
                 if training_chat_template is not None:
                     template_kwargs["chat_template"] = training_chat_template
-                messages = _clean_messages(example)
+                messages = _clean_messages(example["messages"])
                 tools = _row_tools(example)
                 processed = processing_class.apply_chat_template(
                     messages, tools = tools,
@@ -4421,7 +4429,7 @@ def sft_prepare_dataset(
                 if _batch_chat_template:
                     for i, row in enumerate(rows):
                         if row.get("tools") is None and not row.get("chat_template_kwargs"):
-                            messages = _clean_messages(row)
+                            messages = _clean_messages(row["messages"])
                             if _is_conversation(messages):
                                 batch_rows.append(i)
                                 batch_messages.append(messages)
