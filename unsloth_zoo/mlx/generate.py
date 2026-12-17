@@ -5036,9 +5036,16 @@ class _SpeculativeBatchSession:
         inputs = adapter._prompt_inputs([request])
         input_ids, mask = inputs["input_ids"], inputs.get("attention_mask")
         extra = {key: value for key, value in inputs.items() if key not in ("input_ids", "pixel_values", "attention_mask")}
+        if request.prompt_token_ids is None:
+            import numpy as np
+
+            # Take the row on the host to avoid submitting an MLX slice just to read the IDs.
+            prompt = np.asarray(input_ids)[0].tolist()
+        else:
+            prompt = list(request.prompt_token_ids)
         row = self._next_row
         pending = EngineRow(
-            cache = None, pending = 0, prompt = input_ids[0].tolist(), sampling = request.sampling or adapter.defaults.sampling,
+            cache = None, pending = 0, prompt = prompt, sampling = request.sampling or adapter.defaults.sampling,
             max_tokens = int(request.max_tokens or adapter.defaults.max_tokens), stop_tokens = self.stop_tokens,
             processors = _row_processors(request), uid = row, drafts = request.drafts, logprobs = request.logprobs,
         )
