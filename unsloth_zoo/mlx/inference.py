@@ -5960,7 +5960,7 @@ def _launch(name, affine, dtype, quant, out_rows, per, projections, experts, sha
         and (5 <= rows <= 8 or wide) and not _prefer_grouped_experts(rows, quant[1])
     )
     if wide and fixed_dimensions:
-        # Reuse each activation load across twice the outputs. Both projections admit multiples of eight.
+        # _one_row_kernel guarantees n % 8 == 0, so doubling the outputs per simdgroup still tiles N.
         out_rows *= 2
         grid = (grid[0] // 2, *grid[1:])
     call = _kernel(name, affine, fixed_dimensions)
