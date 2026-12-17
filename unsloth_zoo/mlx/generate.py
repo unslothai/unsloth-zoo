@@ -3063,7 +3063,8 @@ def _int8_prefill(model, cache_only, unread, args, cache, kwargs):
         _INT8_PREFILL_CHECKS.reset(token)
 
 
-_CACHE_ONLY_STEP_CONTRACT = {"mlx_vlm.generate.ar": {"PromptProcessingBatch.prompt_step": "09adc871ae3fc44f"},
+# mlx-vlm <= 0.8.4, 0.8.5 (checkpoints skip image blocks; padded rows keep more logits: neither reaches one unpadded row).
+_CACHE_ONLY_STEP_CONTRACT = {"mlx_vlm.generate.ar": {"PromptProcessingBatch.prompt_step": ("09adc871ae3fc44f", "37678e231bb0c366")},
                              "mlx_vlm.speculative.utils": {"SpeculativePrefill.append": "100db78da92c9911"}}
 _HOST_IDS_STEP_CONTRACT = {"mlx_vlm.generate.ar": _CACHE_ONLY_STEP_CONTRACT["mlx_vlm.generate.ar"]}
 
