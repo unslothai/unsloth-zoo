@@ -2049,7 +2049,9 @@ def test_early_index_submit_runs_only_on_non_nax_fast_verify_tree_rounds(monkeyp
                            _stream = mx.default_stream(mx.default_device()), _exact = exact, _invariant = True,
                            _cache = [SimpleNamespace(state = [], _unsloth_tree_index = (marker,))],
                            draft_cache = None, _verify = lambda x: (mx.zeros((1, 2, 8)), mx.ones((1, 2, 4)), SimpleNamespace(abort = lambda: None)))
-        eng._tree_round(RoundPlan("round", rows = (RowPlan("draft", 7),), tree = 2), [RowState(ctrl._reply_stats())])
+        if nax_gpu: monkeypatch.setattr(eng, "_greedy_tree_target", lambda *_: mx.array([6, 9], mx.uint32))
+        taken = eng._tree_round(RoundPlan("round", rows = (RowPlan("draft", 7),), tree = 2), [RowState(ctrl._reply_stats())])
+        assert taken == [[6, 9 if nax_gpu else 7]]
         results.append(any(isinstance(a[0], list) and any(x is marker for x in a[0]) for a in evals))
     assert results == [True, False, False]
 

@@ -1428,6 +1428,20 @@ def test_qsa_split_attention_matches_fp32_attention(heads, dim, dtype):
             _assert_rounding_close(split_attention(queries, k, values, picks, ends, dim ** -0.5), want, (heads, sharp))
 
 
+@pytest.mark.parametrize("dim", [96, 256])
+def test_qsa_split_attention_wide_rows_match_individual_rows(dim):
+    q, k, v = (mx.random.normal(shape, key = mx.random.key(i)).astype(mx.bfloat16)
+               for i, shape in enumerate(((1, 8, 8, dim), (1, 1, 67, dim), (1, 1, 67, dim))))
+    ends = mx.array([[64, 65, 66, 67, 64, 67, 66, 65]], mx.int32)
+    picks = mx.broadcast_to(mx.arange(16), (1, 8, 16))
+    picks[:, -1] = -1
+    out = split_attention(q, k, v, picks, ends, dim ** -0.5)
+    assert mx.array_equal(out[:, :, -1], mx.broadcast_to(v[:, :, 64], (1, 8, dim))).item()
+    for i in range(8):
+        single = split_attention(q[:, :, i : i + 1], k, v, picks[:, i : i + 1], ends[:, i : i + 1], dim ** -0.5)
+        assert mx.array_equal(out[:, :, i], single[:, :, 0]).item()
+
+
 def test_qsa_split_attention_rows_read_their_paths_past_the_prefix():
     past, paths, scale = 4097, [[0], [0, 1], [0, 1, 2], [0, 3]], 256 ** -0.5
     q = mx.random.normal((1, 16, 4, 256), key = mx.random.key(1)).astype(mx.bfloat16)
