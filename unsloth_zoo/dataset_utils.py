@@ -3371,10 +3371,8 @@ def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_
         if d < 0:
             break
         e = _match_len(p, d, q, j)
-        # A shift can line up past this run only if pc_ids' next id also follows the run that far into the prompt.
         if e > anchor and j + e < len(q) and _find_run(p, q[j + e : j + e + 1], d + e + 1, d + 2 * e - anchor + 1) >= 0:
-            # An anchor of repeated ids also matches further into the same run when it straddles the span's end: of
-            # the shifts that line up past this run (one Z pass over just the run), skip to the one lining up most.
+            # A repeated anchor can straddle the span's end and match further into the run: skip to the shift lining up most.
             head = q[j : j + e + 1]
             z = _z_function(head + [object()] + p[d + 1 : d + 2 * e + 2])
             best = e
@@ -3387,10 +3385,8 @@ def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_
         i, j, deleted = d + e, j + e, True
     kind = "deleted" if deleted else "diverge"
     if deleted and i == len(p):
-        # A merged or rewritten id just before a turn header can match the end of a later turn, so a skip reaches the
-        # prompt's end too early: move to a later end in pc_ids only if it agrees with more of the prompt's tail.
-        # Only a later end repeating the prompt's last `anchor` ids can agree more, so most rows stop at the C scan.
-        ends, r = [], _find_run(q, p[-anchor:], max(j - anchor + 1, 0), len(q) - anchor + 1)
+        # A merged id before a header can match a later turn's end: move there only if it agrees with more of the prompt's tail.
+        ends, r =[], _find_run(q, p[-anchor:], max(j - anchor + 1, 0), len(q) - anchor + 1)
         while r >= 0:
             ends.append(r + anchor)
             r = _find_run(q, p[-anchor:], r + 1, len(q) - anchor + 1)
@@ -3420,8 +3416,7 @@ def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_
             # Repetitive prompts give O(n) candidates: score all in one linear Z pass, not O(n) each.
             z = _z_function(p_rev + [object()] + q_rev)[len(p) + 1 :]
             tail_match = lambda r: z[len(q) - r - anchor]
-        # The rest of the prompt can't render much longer, so a match past its length must agree by over `anchor`
-        # more ids to win: an answer echoing the prompt stays trained, an earlier split still lines up.
+        # A tail match past the prompt's remaining length must beat the best inside one by over anchor ids (echoing answers stay trained).
         best = max(tails, key = tail_match)
         inside = [r for r in tails if r + anchor <= j + len(p) - i]
         if inside and best not in inside:
