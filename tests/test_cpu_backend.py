@@ -1665,7 +1665,7 @@ def test_store_frozen_linears_in_bf16_keeps_head_and_norms_fp32_and_merges_unrou
     loss = lora(input_ids = ids, labels = ids).loss
     loss.backward()
     assert all(p.grad is not None for n, p in lora.named_parameters() if p.requires_grad)
-    merged, _ = loader._merged_copy(lora, "merged_32bit")
+    merged, _ = loader._merged_copy(lora, "merged_float32")
     assert all(p.dtype == torch.float32 for p in merged.parameters())
     assert not any(type(m) is Bf16StoredLinear and m.weight.dtype == torch.bfloat16 for m in merged.modules())
     assert lora.base_model.model.model.layers[0].mlp.up_proj.weight.dtype == torch.bfloat16

@@ -3751,6 +3751,9 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
 
 def _save_merged(model, save_directory, save_method, **kwargs):
     """Streamed merge when the model allows it, else the full merged copy."""
+    if save_method not in ("lora", "merged_16bit", "merged_float32"):
+        # An unknown name would fall through every dtype branch and silently write a 16-bit merge.
+        raise ValueError(f"Unsloth (CPU): unknown internal save_method {save_method!r}.")
     if kwargs.get("safe_serialization", True) and _stream_merged_save(
         model, save_directory, save_method, kwargs.get("max_shard_size"),
     ):
