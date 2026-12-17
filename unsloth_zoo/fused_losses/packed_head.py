@@ -51,8 +51,6 @@ def packed_lm_head(lm_head):
 
 
 def trainable_tokens_weight_meta(lm_head):
-    """dtype / device / requires_grad of a PEFT TrainableTokensWrapper's merged .weight without building it, else None.
-    Its .weight copies the whole [V, H] head (base weight with the trainable rows written in) on every read."""
     if type(lm_head).__name__ != "TrainableTokensWrapper":
         return None
     adapter = lm_head._modules.get("token_adapter")
@@ -61,13 +59,12 @@ def trainable_tokens_weight_meta(lm_head):
     weight = getattr(base, "weight", None)
     if not isinstance(weight, torch.Tensor) or not callable(getattr(deltas, "keys", None)):
         return None
-    # Disabled or inactive, .weight is the original weight itself (no copy): read it as is.
+    # Disabled or inactive: .weight is the original tensor, not a copy.
     if getattr(lm_head, "disable_adapters", False) or not lm_head.active_adapters:
         return None
     active = [name for name in adapter.active_adapters if name in deltas]
     if not active:
         return None
-    # index_copy keeps the base dtype and device; autograd tracks it when any input needs a gradient.
     requires_grad = torch.is_grad_enabled() and weight.is_floating_point() and (
         weight.requires_grad or any(deltas[name].requires_grad for name in active)
     )
@@ -75,8 +72,7 @@ def trainable_tokens_weight_meta(lm_head):
 
 
 def lm_head_weight_meta(lm_head):
-    """lm_head.weight for dtype / device / requires_grad reads; a packed head answers without decoding its weight,
-    a trainable-tokens head without merging its rows into a copy of the whole head."""
+    """lm_head.weight for dtype / device / requires_grad reads, answered without decoding or merging the head."""
     head = packed_lm_head(lm_head)
     if head is None:
         meta = trainable_tokens_weight_meta(lm_head)

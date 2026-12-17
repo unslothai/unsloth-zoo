@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A PEFT TrainableTokensWrapper builds a merged [V, H] copy of the head on every .weight read. The generated
-forwards read lm_head_weight_meta(self.lm_head) for dtype / device / requires_grad only, so those reads must not
-merge, and must answer exactly what the merged weight would (the requires_grad answer picks the loss path)."""
-
 import contextlib
 
 import pytest
@@ -45,8 +41,7 @@ def _fresh_state(monkeypatch):
 
 @pytest.fixture
 def merges(monkeypatch):
-    """Counts TrainableTokensLayer.get_merged_weights calls on a Linear head (each one a full [V, H] copy);
-    a tied embedding's own merge in its lookup is not a head read."""
+    """Counts merges on a Linear head; a tied embedding's merge in its lookup is not a head read."""
     count = [0]
     real = TrainableTokensLayer.get_merged_weights
 
@@ -69,13 +64,13 @@ def _gemma3(tied, dtype = torch.float32):
             gemma3.Gemma3ForCausalLM(config).to(dtype),
             peft.LoraConfig(r = 4, lora_alpha = 8, target_modules = ["q_proj"], trainable_token_indices = indices),
         ).train()
-    except (TypeError, ValueError) as error:  # a PEFT without trainable tokens on this layer
+    except (TypeError, ValueError) as error:
         pytest.skip(f"PEFT cannot put trainable tokens here: {error}")
     inner = model.base_model.model
     head = inner.lm_head
     if type(head).__name__ != "TrainableTokensWrapper":
         pytest.skip("PEFT did not wrap lm_head in a TrainableTokensWrapper")
-    with torch.no_grad():  # move the trainable rows off the base rows, so the merge shows in the loss
+    with torch.no_grad():  # so a merge that ignores the deltas changes the loss
         for delta in head.token_adapter.trainable_tokens_delta.values():
             delta.add_(torch.randn(delta.shape, generator = torch.Generator().manual_seed(5)).to(delta.dtype))
     inner.loss_function = ForCausalLMLoss
@@ -106,7 +101,7 @@ def test_meta_answers_like_the_merged_weight_without_merging(tied, mode, merges)
         if mode == "disabled":
             assert trainable_tokens_weight_meta(head) is None and meta is weight
         else:
-            assert merges[0] == 1  # the reference read above really merges
+            assert merges[0] == 1
     if mode == "grad":
         assert meta.requires_grad  # frozen base, trainable rows: the merged weight needs a gradient
 
@@ -120,8 +115,6 @@ def test_plain_and_lora_heads_are_untouched():
 
 @pytest.mark.parametrize("tied", [False, True])
 def test_generated_forward_merges_once_and_matches_stock(tied, merges, monkeypatch):
-    """cross_entropy_replacement_2 read lm_head_weight_meta twice before the loss: two extra [V, H] merges per
-    step. Only the head's own forward (the loss) merges now, and loss and gradients still match the stock forward."""
     monkeypatch.setenv("UNSLOTH_RETURN_LOGITS", "0")
     model, inner = _gemma3(tied)
     ids = peft_head_tests._ids()
