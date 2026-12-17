@@ -3007,8 +3007,7 @@ def _checked_int8_cache_state(cache):
 
 
 def _checked_int8_prefill(model, cache_only, /, *args, cache, **kwargs):
-    """`cache_only`: the caller keeps nothing of this forward but its cache, so work past the last cache update need not
-    pass the checks. Positional so that no model kwarg can collide with it."""
+    """`cache_only`: the caller keeps nothing but its cache, so work past the last cache update needs no checks. Positional so no model kwarg can collide with it."""
     from .inference import _INT8_PREFILL_CHECKS, _int8_checks_pass, cache_only_tail, cache_only_tail_entry
     from .nax import _W8A8_ACT_CACHE
 
@@ -3050,8 +3049,6 @@ _CACHE_ONLY_STEP_CONTRACT = {"mlx_vlm.generate.ar": {"PromptProcessingBatch.prom
 
 
 def _cache_only_step(batch, base) -> bool:
-    """Whether this prompt step keeps nothing of its forward but the cache: mlx-vlm's step keeps an output only for a
-    drafter's prefill capture or a right-padded row's logits, and with one row neither is asked for, nor any layer tap."""
     from .inference import _live_tap_request, _loaded_module, _resolved_bindings
 
     batch_module, utils = _loaded_module("mlx_vlm.generate.ar"), _loaded_module("mlx_vlm.speculative.utils")
@@ -3333,8 +3330,7 @@ def _install_row_prefill_batch(batch_module) -> None:
 
 
 def _queued_row_prefill(progress: dict, generator, batches) -> tuple:
-    """``(batch, columns, uids, marker)`` per batch (mlx-vlm empties its uids as it turns to decode); told once the next
-    chunk is queued, the marker waits only for these batches' caches."""
+    """``(batch, columns, uids, marker)`` per batch. mlx-vlm empties its uids as it turns to decode, so they are copied; the marker waits only on these batches' caches."""
     if not progress:
         return ()
     batches = {id(batch): batch for batch in batches if batch is not None
@@ -3352,7 +3348,6 @@ def _queued_row_prefill(progress: dict, generator, batches) -> tuple:
 
 
 def _report_row_prefill(progress: dict, queued) -> None:
-    """Tell each watched row of ``queued`` (from `_queued_row_prefill`) the chunks run since it was last told."""
     if not progress:
         return
     for batch, done, uids, marker in queued:

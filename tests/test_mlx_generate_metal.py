@@ -3437,8 +3437,7 @@ def test_nax_int8_prefill_partial_is_exact(bits, group_size):
     import numpy as np
     from unsloth_zoo.mlx import nax
 
-    # Integer activations peak at 127 per activation group (or per row for rowwise W8A8) and quantize exactly in bf16;
-    # 17 quant groups span a full and a partial block.
+    # Integer activations peak at 127 per activation group (or per row for rowwise W8A8) and quantize exactly in bf16; 17 quant groups span a full and a partial block.
     rng = np.random.default_rng(bits)
     E, N, K, G, span = 3, 320, 17 * group_size, 17, min(group_size, 64)
     assert nax.int8_qmm_supported(N, K, group_size, bits, "affine") and nax.int8_prefill_expert_min_rows(E, bits)
@@ -3457,7 +3456,7 @@ def test_nax_int8_prefill_partial_is_exact(bits, group_size):
     exact = np.einsum("mk,enk->emn", a.astype(np.float64), W.astype(np.float64)).astype(np.float32)
     a, s, b = (mx.array(v).astype(mx.bfloat16) for v in (a, s, b))
     w = _packed_codes(codes, bits)
-    experts_1 = np.repeat([0, 2], [60, 71]).astype(np.uint32)   # a ragged segment and an empty expert
+    experts_1 = np.repeat([0, 2], [60, 71]).astype(np.uint32)
     experts_2, tokens = np.repeat([0, 2], [400, 648]).astype(np.uint32), rng.integers(0, 131, 1048).astype(np.uint32)
     with patch.object(nax, "_int8_qmm", wraps = nax._int8_qmm) as launch:
         dense = nax.int8_qmm(a, w[1], s[1], b[1], bits, fallback = False)
@@ -3514,7 +3513,6 @@ def test_nax_w8a8_rowwise_and_stage_a_cache(monkeypatch, tmp_path):
         try: c1, c2, c3 = (nax.int8_qmm(xi, wi, si, bi, 8, fallback = False, act_cache_key = xi) for xi, wi, si, bi in ((x, w1, s1, b1), (x, w2, s2, b2), (x2, w1, s1, b1)))
         finally: nax._W8A8_ACT_CACHE.reset(tok)
     assert len(act_calls) == 2 and mx.array_equal(c1, y1).item() and inference._nax_int8_qmm_matches_native(x, w2, s2, b2, 64, 8, c2, None) and inference._nax_int8_qmm_matches_native(x2, w1, s1, b1, 64, 8, c3, None)
-    # Packed narrow W8A8 (N=512, K=2048) matches unpacked admission; single-token batched decode stays off A8 while batched prefill hits A8.
     p_src, p_narrow = _packed_pair(512, mx.bfloat16, False, 2048, 8); repack.prepare_repacked_int8(p_narrow, (p_src.weight, p_src.scales, p_src.biases))
     pair = nn.Module(); pair.narrow, pair.wide, pair.packed, pair.moe = nn.QuantizedLinear(2048, 512, bias = False, group_size = 64, bits = 8), nn.QuantizedLinear(2048, 1024, bias = False, group_size = 64, bits = 8), p_narrow, SwitchGLU(2048, 512, 8, bias = False)
     nn.quantize(pair.moe, group_size = 64, bits = 4); pair.set_dtype(mx.bfloat16); pair.eval()
@@ -3568,7 +3566,6 @@ def test_nax_qxa8_gather_swiglu_and_routing(monkeypatch):
             assert got.shape == (131, 64 if sw else 128) and got.dtype == mx.bfloat16 and inference._nax_int8_qmm_matches_native(x[tokens] if sw else x, wq, sq, bq, gs, bits, got, experts, swiglu = sw)
     got = nax.int8_gather_qmm(x, w, s, b, experts, 4, None, fallback = False, swiglu = True)
     assert not inference._nax_int8_qmm_matches_native(x, w, s, b, 64, 4, got * 1.05, experts, swiglu = True)
-    # Non-staged path (K / 64 > 80) and check_finite with empty/padded tiles.
     w_big, s_big, b_big = mx.quantize((mx.random.normal((4, 128, 5184), key = mx.random.key(3)) * 0.02).astype(mx.bfloat16),
                                       group_size = 64, bits = 4)
     x_big = mx.random.normal((64, 5184), key = mx.random.key(4)).astype(mx.bfloat16)
@@ -3585,7 +3582,6 @@ def test_nax_qxa8_gather_swiglu_and_routing(monkeypatch):
     assert bool(mx.all(in_ov).item()) and not bool(mx.all(out_ov).item())
     assert nax.int8_gather_beats_a16(2048, 512, 4, False) and not nax.int8_gather_beats_a16(1024, 512, 4, False)
     assert not nax.int8_gather_beats_a16(2048, 512, 5, False) and nax.int8_gather_beats_a16(2048, 512, 5, True)
-    # Packed 4-bit gate/up routes to fused SwiGLU A8; 5-bit unamortized down_proj stays on exact A16 sorted gather.
     moe = SwitchGLU(256, 128, 8, bias = False)
     nn.quantize(moe, group_size = 64, bits = 4, class_predicate = lambda p, m: p in ("gate_proj", "up_proj"))
     nn.quantize(moe, group_size = 64, bits = 5, class_predicate = lambda p, m: p == "down_proj")
@@ -3603,7 +3599,6 @@ def test_nax_qxa8_gather_swiglu_and_routing(monkeypatch):
     with inference.fused_moe_gate_up(moe), inference.nax_quantized_linear(moe, True):
         out = moe(x_m, idx_m); mx.eval(out)
         assert calls == [(200, 4, True)]
-        # When A16 cannot run (cached rejection, past row cap, or cold first-use failure), fall through to A8 immediately.
         real_a16 = nax.sorted_gather_qmm
         for patch_fn in (
             lambda mp: mp.setattr(inference, "_NAX_SORTED_GATHER_VERIFIED", {inference._nax_sorted_gather_key(8, 256, 128, 64, 5, mx.bfloat16, None, False, 200): False}),
@@ -4092,7 +4087,7 @@ def test_nax_sorted_gather_5bit_and_swiglu_epilogue_bitwise(bits, group_size, N,
         with pytest.raises(ValueError):
             nax.sorted_gather_qmm(mx.zeros((8, bad_k), mx.bfloat16), bw, bs, bb, mx.zeros((8,), mx.uint32), 4)
     for dtype in (mx.bfloat16, mx.float16):
-        counts = [70, 0, 5, 33, 64, 17, 11, 400]   # enough rows for the 96-row tile at K = 2048, ending on a partial one
+        counts = [70, 0, 5, 33, 64, 17, 11, 400]
         indices = mx.array([e for e, c in enumerate(counts) for _ in range(c)], mx.uint32)
         M = indices.shape[0]
         tokens = mx.random.randint(0, M, (M,), key = mx.random.key(7)).astype(mx.uint32)
@@ -4132,9 +4127,9 @@ def test_nax_sorted_gather_routes_sorted_expert_calls_in_its_row_range(monkeypat
         indices = mx.random.randint(0, 8, (1, rows, 2), key = mx.random.key(rows + 1)).astype(mx.uint32)
         return model.moe(x, indices)
 
-    natives = {rows: run(rows) for rows in (40, 100, 600)}   # 2 * rows sorted rows; 8 experts route 128 to 800
+    natives = {rows: run(rows) for rows in (40, 100, 600)}
     packed, down = (100, 256, True), (200, 256, False)
-    for scope, expected in ((generation_mode, [packed, down]),   # the packed gate/up reads its token rows in place
+    for scope, expected in ((generation_mode, [packed, down]),
                             (inference.nax_quantized_linear, [(200, 128, False)] * 2 + [down])):
         with scope(model):
             assert type(model.moe.down_proj).__name__.startswith("_NaxGather")
@@ -4148,7 +4143,7 @@ def test_nax_sorted_gather_routes_sorted_expert_calls_in_its_row_range(monkeypat
         assert type(model.moe.down_proj).__name__ == "QuantizedSwitchLinear"
         assert "_unsloth_nax_sorted_gather" not in model.moe.down_proj.__dict__
     assert len(inference._NAX_SORTED_GATHER_VERIFIED) == 3 and all(inference._NAX_SORTED_GATHER_VERIFIED.values())
-    with generation_mode(model, True):   # int8 keeps priority
+    with generation_mode(model, True):
         monkeypatch.setattr(nax, "_INT8_PREFILL_MIN_N", 0)
         run(100)
         assert calls == [down]
@@ -4629,7 +4624,6 @@ def test_checked_int8_prefill_defers_and_rolls_back_qsa_caches(request):
 
 
 def _tiny_qwen4():
-    """A 4-bit Qwen4-Exp text model whose projections are wide enough for int8 prefill; QSA layers 1 and 3."""
     language = pytest.importorskip("mlx_vlm.models.qwen4_exp.language")
     from mlx_vlm.models.qwen4_exp.config import TextConfig
     config = TextConfig(
@@ -4651,7 +4645,6 @@ def _tiny_qwen4():
 
 
 def _prefill_rows(lm, chunks, cache = None, model = None):
-    """One row prefilled by prompt steps of 64 tokens; its cache states."""
     from mlx_vlm.generate.ar import PromptProcessingBatch
     from mlx.utils import tree_flatten
     ids = [(7 * i) % 500 + 3 for i in range(64 * chunks + 1)]
@@ -4695,13 +4688,12 @@ def test_cache_only_prompt_step_declines_int8_after_the_final_cache_update(monke
     assert inference.cache_only_tail_entry(lm, cache) is cache[-1] and inference.cache_only_tail_entry(lm, cache[1:]) is None
     assert inference.cache_only_tail_entry(lm, [*cache[:3], cache[1]]) is None   # an earlier layer would attend on it
     final, layer = lm.model.layers[3], type(lm.model.layers[3])
-    dense = type("Dense", (layer,), {})   # a sibling family's layer keeps the pinned body
+    dense = type("Dense", (layer,), {})
     for kind in (inference._qwen4_layer_prefill_class(layer), dense, inference._qwen4_layer_prefill_class(dense)):
         final.__class__ = kind
         assert inference.cache_only_tail_entry(lm, cache) is cache[-1]
     final.__class__ = layer
     wide = lambda kind: type("Wide", (kind,), {"__call__": lambda self, *a, **kw: None})
-    # a body writing the cache past the pinned dispatch, directly or under the layer-prefill class
     for owner, kind in ((final, wide(layer)), (final, wide(inference._qwen4_layer_prefill_class(layer))),
                         (final.self_attn, None), (lm.model, None), (lm, None)):
         monkeypatch.setattr(owner, "__class__", kind or wide(type(owner)))
@@ -4714,10 +4706,10 @@ def test_cache_only_prompt_step_declines_int8_after_the_final_cache_update(monke
     token = inference._INT8_PREFILL_CHECKS.set(checks)
     with inference.cache_only_tail(cache[-1]):
         inference._cache_only_attended(cache[1])
-        with inference.cache_only_tail(None):   # an undeclared forward nested in a declared one
+        with inference.cache_only_tail(None):
             inference._cache_only_attended(cache[-1])
         nested = lambda *, cache, entry = cache[-1]: inference._cache_only_attended(entry)
-        generate._checked_int8_prefill(nested, False, cache = [object()])   # one with caches it cannot check
+        generate._checked_int8_prefill(nested, False, cache = [object()])
         assert inference._INT8_PREFILL_CHECKS.get() is checks
         inference._cache_only_attended(cache[-1])
         assert inference._INT8_PREFILL_CHECKS.get() is False
@@ -4761,15 +4753,14 @@ def test_cache_only_prompt_step_prunes_the_int8_tail_and_keeps_rollback(monkeypa
     forward = generate._checked_int8_prefill
     monkeypatch.setattr(generate, "_checked_int8_prefill", lambda *a, **kw: events.append("forward") or forward(*a, **kw))
     split = lambda: [i for i, e in enumerate(events) if not isinstance(e, str)]
-    # int8 launches of each checked forward after its final layer attended
     tail = lambda: [events[i + 1:j].count("a8") for i, j in zip(
         [max(k for k in split() if k < j) for j in [*starts()[1:], len(events)]], [*starts()[1:], len(events)])]
     starts = lambda: [i for i, e in enumerate(events) if e == "forward"]
     with generate.generation_mode(lm, int8_prefill = True, call = ("batch",)):
         assert inference._INT8_PREFILL_CHECKS.get() is True
-        _prefill_rows(lm, 2)   # first use verifies every int8 route
+        _prefill_rows(lm, 2)
         events.clear()
-        pruned = _prefill_rows(lm, 2, model = generate._ForwardWidth(lm))   # as the batch generators wrap it
+        pruned = _prefill_rows(lm, 2, model = generate._ForwardWidth(lm))
         assert tail() == [0, 0] and events.count("a8") > 0
         a8 = events.count("a8")
         events.clear()
@@ -4780,16 +4771,16 @@ def test_cache_only_prompt_step_prunes_the_int8_tail_and_keeps_rollback(monkeypa
         assert all(mx.array_equal(a, b).item() for a, b in zip(pruned, kept)) and len(pruned) == len(kept)
         events.clear()
         int8 = _prefill_rows(lm, 1)
-        last = events.count("a8")   # the last int8 launch checked before the final layer attends: its V projection
+        last = events.count("a8")
         assert tail() == [0] and events[:split()[-1]].count("a8") == last and events[split()[0]:].count("a8") > 0
         token = inference._INT8_PREFILL_CHECKS.set(False)
         native = _prefill_rows(lm, 1)
         inference._INT8_PREFILL_CHECKS.reset(token)
         assert not all(mx.array_equal(a, b).item() for a, b in zip(int8, native))
-        for fail[0] in (1, last):   # a failed check in the first layer, then in the final layer's retained K/V path
+        for fail[0] in (1, last):
             events.clear()
             assert all(mx.array_equal(a, b).item() for a, b in zip(_prefill_rows(lm, 1), native)), fail[0]
-            assert events.count("a8") == last and len(split()) == 4   # the int8 pass, then the native retry
+            assert events.count("a8") == last and len(split()) == 4
 
 
 def _packed_pair(n = 64, dtype = mx.bfloat16, bias = False, k = 512, bits = 4, group_size = 64):
