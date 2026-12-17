@@ -66,6 +66,5 @@ def test_mllama_completion_labels_have_no_bos(with_image):
     eot = tok.convert_tokens_to_ids("<|eot_id|>")
     for j, answer in enumerate(answers):
         ids, labels = batch["input_ids"][j], batch["labels"][j]
-        # Trained on exactly what the model must generate after the assistant header
         assert ids[labels != -100].tolist() == tok(answer, add_special_tokens = False)["input_ids"] + [eot]
         assert int((ids == tok.bos_token_id).sum()) == 1
