@@ -601,6 +601,172 @@ def test_drafter_confidences_are_calibrated_against_acceptance():
     assert fresh.expected([0.9, -0.1]) == pytest.approx(2.53)
 
 
+def test_parallel_trim_prices_plain_before_sampling_a_new_batch():
+    c = DraftController(max_depth = 7)
+    c.trims, c.draft_block_depth = True, 7
+    rows = [RowState(c.new_reply(), remaining = 128) for _ in range(8)]
+    assert c.plan(rows[:1]).trim
+    assert c.plan(rows[:2]).kind == "plain"
+    c.record_plain(rows[:2], 8, 0.16, step_seconds = 0.02)
+    assert c.plan(rows).kind == "plain"
+    c.record_plain(rows, 1, 0.03)
+    assert c.plan(rows).kind == "plain"
+    c.record_plain(rows, 8, 0.24, step_seconds = 0.03)
+    assert c.plan(rows[:5]).trim
+    assert c.plan(rows[:4]).kind == "plain"
+    c.fixed_depth = True
+    assert c.plan(rows[:4]).kind == "round"
+
+
+def test_parallel_trim_charges_calibration_and_defers_new_probes():
+    c = DraftController(max_depth = 7, min_window = 4, max_window = 32)
+    c.trims, c.draft_block_depth = True, 7
+    rows = [RowState(c.new_reply(), remaining = 512) for _ in range(4)]
+    c.record_plain(rows, 8, 0.16, 0.02)
+    for i in (0, 3):
+        batch = rows.copy()
+        batch[i] = RowState(c.new_reply(), remaining = 3)
+        assert c.plan(batch) == RoundPlan("plain", 3)
+    trial = c.plan(rows)
+    assert trial.trim
+    c.record_round(trial, rows, [0] * 4, seconds = 0.08)
+    assert c._parallel_credit == pytest.approx(0.24 * c.explore_fraction / 4 - 0.06)
+    assert c._credit == pytest.approx(0.24 * c.explore_fraction)
+    assert c._unspeculated == 0
+    assert not c._affordable(trial, trial, rows)
+    single = RoundPlan("plain", 1)
+    assert c._affordable(single, single, rows[:1])
+    assert c.plan(rows).trim
+    assert c.plan(rows[:2]).kind == "plain"
+    c.record_plain(rows[:2], 4, 0.08, 0.02)
+    assert c.plan(rows[:2]).trim
+    for width in (4, 8):
+        for _ in range(2):
+            assert c.plan(rows[:2]).trim
+            c.observe_cycle(RoundPlan("round", rows = (RowPlan("draft", width - 1),) * 4, trim = True), rows, 0.08)
+    assert c.plan(rows[:2]) == RoundPlan("plain", 32)
+    c.copy_acceptance = _Ema(0.99, 100)
+    copying = [RowState(c.new_reply(), copy_available = 6) for _ in range(2)]
+    for state in copying:
+        state.stats.tokens = 32
+    assert c.interrupts_plain(copying)
+    winner = c.plan(copying)
+    assert winner.kind == "round" and winner.split and all(row.source == "copy" for row in winner.rows)
+    fresh = [RowState(c.new_reply()) for _ in range(2)]
+    for state in fresh:
+        state.stats.tokens = c.min_window
+    assert c.plan(fresh).trim
+    c.record_round(winner, copying, [row.length for row in winner.rows], seconds = 0.02)
+    repeat = c.plan(copying)
+    assert repeat.kind == "round" and all(row.source == "copy" for row in repeat.rows)
+    c.verify_cost[2] = {w: _Ema(0.025, 5) for w in range(2, 8)}
+    assert c.plan(copying) == RoundPlan("round", rows = (RowPlan("copy", 6),) * 2)
+    c.verify_cost[2][7] = _Ema(0.1, 5)
+    assert c.plan(copying) == RoundPlan("round", rows = (RowPlan("copy", 5),) * 2)
+    c._since_split = c.split_every - 1
+    assert c.plan(copying).split
+    c._since_split = 0
+    for state in copying:
+        state.copy_available = 0
+    assert c.plan(copying) == RoundPlan("plain", 32)
+    sample = RoundPlan("round", rows = (RowPlan("draft", 7),) * 2, trim = True)
+    c.observe_cycle(sample, rows[:2], 0.08)
+    assert c.plan(rows[:2]).trim
+    del c.cycle_cost[2]
+    for _ in range(10):
+        assert c.plan(rows[:2]).kind == "plain"
+        c.record_plain(rows[:2], 32, 0.64, 0.02)
+    assert c.plan(rows[:2]).trim
+    c._parallel_credit = 0.0
+    assert c.plan(rows[:2]).trim
+    for state in copying:
+        state.copy_available = 6
+    assert c.plan(copying).trim
+    c.record_plain(rows[:1], 4, 0.08, 0.02)
+    c.record_round(c.plan(rows[:1]), rows[:1], [0], seconds = 0.08)
+    assert c._parallel_credit == 0.0
+
+
+@pytest.mark.parametrize("seconds,cycle", [(0.015, 0.09), (0.06, 0.09), (0.06, 1.0)])
+def test_parallel_trim_charges_the_completed_calibration_cycle_once(seconds, cycle):
+    c = DraftController(max_depth = 7)
+    c.trims, c.draft_block_depth = True, 7
+    rows = [RowState(c.new_reply()) for _ in range(2)]
+    c.record_plain(rows, 8, 0.16, 0.02)
+    trial = c.plan(rows)
+    charge = min(cycle, c._STALL_RATIO * c.round_seconds(trial, rows)) - 0.02
+    c.record_round(trial, rows, [0, 0], seconds = seconds, cycle_seconds = cycle)
+    assert c._parallel_credit == pytest.approx((0.16 + seconds) * c.explore_fraction / 2 - charge)
+
+
+def test_parallel_trim_finishes_a_short_plain_survivor_without_restarting_calibration():
+    c = DraftController(max_depth = 7)
+    c.trims = True
+    rows = [RowState(c.new_reply(), remaining = n) for n in (9, 8)]
+    c.record_plain(rows, 8, 0.16, 0.02)
+    assert c.plan(rows[:1]).trim
+    assert c.plan(rows[1:]) == RoundPlan("plain", 8)
+    c.record_plain(rows[1:], 1, 0.02)
+    rows[1].remaining = 7
+    assert c.plan(rows[1:]) == RoundPlan("plain", 7)
+    c.verify_cost[1] = {2: _Ema(0.025, 4)}
+    rows[1].stats.copy = _Ema(0.95, 100)
+    rows[1].copy_available = 1
+    copy = c.plan(rows[1:])
+    assert copy.rows == (RowPlan("copy", 1),)
+    c.record_round(copy, rows[1:], [1], seconds = 0.025)
+    rows[1].copy_available, rows[1].remaining = 0, 5
+    assert c.plan(rows[1:]) == RoundPlan("plain", 5)
+    assert c.plan([RowState(c.new_reply(), remaining = 8)]).trim
+    c.record_round(c.plan(rows[:1]), rows[:1], [0], seconds = 0.03)
+    rows[0].remaining = 8
+    assert c.plan(rows[:1]).trim
+
+
+def test_parallel_trim_keeps_a_profitable_round_when_a_reply_joins():
+    c = DraftController(max_depth = 7)
+    c.trims, c.draft_block_depth = True, 7
+    c.draft_acceptance = [_Ema(0.8, 500) for _ in range(7)]
+    c.plain_cost[4] = _Ema(0.02, 5)
+    c.verify_cost[4] = {w: _Ema(0.02 + 0.004 * w, 5) for w in range(2, 9)}
+    c.draft_cost[7] = _Ema(0.002, 5)
+    rows = [RowState(c.new_reply()) for _ in range(4)]
+    c._parallel_credit = -0.05
+    for width in (4, 8):
+        for _ in range(2):
+            c.observe_cycle(RoundPlan("round", rows = (RowPlan("draft", width - 1),) * 4, trim = True), rows, 0.02 + 0.004 * width)
+    for i in (0, 3):
+        c.record_plain(rows, 4, 0.08, 0.02)
+        rows[i] = RowState(c.new_reply())
+        plan = c.plan(rows)
+        assert plan.trim
+        before = c._parallel_credit
+        c.record_round(plan, rows, [3] * 4, seconds = 0.09)
+        assert c._parallel_credit == pytest.approx(before + 0.09 * c.explore_fraction / 4)
+
+
+def test_parallel_trim_unseen_copy_waits_for_probe_credit():
+    c = DraftController(max_depth = 7)
+    c.trims = True
+    rows = [RowState(c.new_reply(), can_draft = False, copy_available = n) for n in (0, 6)]
+    for batch in (1, 2):
+        c.plain_cost[batch] = _Ema(0.02, 4)
+        c.verify_cost[batch] = {7: _Ema(0.2, 4)}
+    c._parallel_credit = -0.01
+    assert not c.interrupts_plain(rows) and c.plan(rows) == RoundPlan("plain", c.max_window)
+    assert c.interrupts_plain(rows[1:])
+    c._parallel_credit = 0.0
+    assert c.interrupts_plain(rows) and c.plan(rows).kind == "round"
+    c.copy_acceptance = _Ema(0.9, 100)
+    c.verify_cost[2] = {7: _Ema(0.03, 5)}
+    c.record_plain(rows, 8, 0.16, 0.02)
+    for i in (0, 1):
+        rows[i] = RowState(c.new_reply(), can_draft = False, copy_available = 6)
+        winner = c.plan(rows)
+        assert winner.kind == "round" and winner.rows[i].source == "copy" and c._reference is None
+        c.record_round(winner, rows, [5, 5], seconds = 0.03)
+
+
 @pytest.mark.parametrize("drafting", [(True,) * 3, (True,) * 4, (True, True, True, False)])
 def test_a_batch_falls_back_to_plain_when_its_trimmed_cycles_cost_more_than_their_verifies(drafting):
     def planned(cycle_seconds):

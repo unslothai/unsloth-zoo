@@ -180,6 +180,7 @@ class ReplyStats:
         self.copy = seed(copy)
         self.load_draft, self.load_copy = draft, copy
         self.tokens = 0
+        self.parallel_plain = False
         # Per source: the doubling back-off, and the token count to retry an unused source at.
         self.backoff = {"copy": backoff, "draft": backoff}
         self.probe_at = {"copy": 0, "draft": 0}
@@ -423,6 +424,8 @@ class DraftController:
         self._max_backoff = max_probe_backoff
         self.explore_fraction = explore_fraction
         self._credit = 0.0
+        self._parallel_credit = 0.0
+        self._calibration_wait: tuple[float, float] | None = None
         # The best candidate's rate while a probe runs: the probe pays its measured shortfall.
         self._reference: float | None = None
         self.draft_acceptance = [_Ema(self._PRIOR_ACCEPTANCE) for _ in range(self.max_depth)]
@@ -722,7 +725,24 @@ class DraftController:
             return RoundPlan("round", rows = exact) if any(row.length for row in exact) else RoundPlan("plain", 1)
         cycle = self.cycle_cost.get(_bucket(len(rows)))
         trimmed_ready = self.trims and cycle is not None and cycle.ready
+        parallel = self.trims and len(rows) > 1
         if self.trims and not trimmed_ready and all(state.can_draft for state in rows) and room > 1:
+            # A short survivor cannot supply a cycle sample after a parallel plain window.
+            if len(rows) == 1 and rows[0].stats.parallel_plain and room <= self.max_depth + 1:
+                return self._winning_copy(rows) or RoundPlan("plain", min(self.max_window, room))
+            if parallel:
+                youngest = min(state.stats.tokens for state in rows)
+                # Admissions can interrupt a plain window before the batch pays for a padded probe.
+                if bucket not in self.plain_cost:
+                    return RoundPlan("plain", min(max(self.min_window, 3), room))
+                arriving = not youngest and any(state.stats.tokens for state in rows)
+                if (arriving or self._parallel_credit < 0) and (copies := self._winning_copy(rows)):
+                    return copies
+                retiring = (self._parallel_credit < 0 and youngest > self.min_window and cycle is None
+                            and any(b > bucket and curve.ready for b, curve in self.cycle_cost.items()))
+                if arriving or retiring:
+                    window = self.max_window if retiring else max(self.min_window, 3)
+                    return RoundPlan("plain", min(window, room))
             return RoundPlan("round", rows = tuple(RowPlan("draft", self._cap(state, self.max_depth)) for state in rows),
                              split = True, trim = True)
         if self._warmup and not self.trims:
@@ -744,12 +764,14 @@ class DraftController:
                 rounds.setdefault(candidate.width, candidate)
         candidates = [plain] + list(rounds.values())
         chosen, probing = self._choose(candidates, rows, bucket)
+        if parallel and not probing and chosen.kind == "plain" and self._parallel_credit < 0:
+            return RoundPlan("plain", max(1, min(self.max_window, room)))
         if not probing:
             # The deepest affordable draft probe: a full-depth one may not fit the credit a reply earns.
             for depth in range(self.max_depth, max(1, floor - 1), -1) or [self.max_depth]:
                 probe, sources = self._source_probe(chosen, rows, depth)
                 probe = self._trimmed_plan(probe, rows, trimmed_ready)
-                if sources and (self._affordable(probe, chosen, rows) or self._unmeasured(sources)):
+                if sources and (self._affordable(probe, chosen, rows) or self._unmeasured(sources, rows)):
                     chosen, self._probing_sources, self._reference = probe, sources, self.score(chosen, rows)
                     break
                 if "draft" not in sources.values() or probe.trim:
@@ -907,17 +929,24 @@ class DraftController:
         return seconds * max(0.0, 1.0 - self.score(probe, rows, planning = False) / self.score(best, rows))
 
     def _affordable(self, probe: RoundPlan, best: RoundPlan, rows: Sequence[RowState], rounds: int = 1) -> bool:
-        return self._regret(probe, best, rows) * rounds <= self._credit
+        credit = self._parallel_credit if self.trims and len(rows) > 1 else self._credit
+        return self._regret(probe, best, rows) * rounds <= credit
 
-    def _unmeasured(self, sources: dict[int, str]) -> bool:
-        # A source the load never measured loses only by its prior, so its first probe waits for no credit.
+    def _unmeasured(self, sources: dict[int, str], rows: Sequence[RowState]) -> bool:
+        if self.trims and len(rows) > 1 and self._parallel_credit < 0:
+            return False
         return any((self.copy_acceptance if source == "copy" else self.draft_acceptance[0]).count <= 1 for source in sources.values())
 
-    def _account(self, emitted: int, seconds: float, charged: float | None = None) -> None:
-        self._credit += self.explore_fraction * seconds
+    def _account(self, batch: int, emitted: int, seconds: float, charged: float | None = None) -> None:
+        earned = self.explore_fraction * seconds
+        spent = 0.0
         if self._reference is not None:
             charged = seconds if charged is None else charged
-            self._credit -= charged * max(0.0, 1.0 - emitted / (charged * self._reference))
+            spent = charged * max(0.0, 1.0 - emitted / (charged * self._reference))
+        self._credit += earned - spent
+        if self.trims and batch > 1:
+            # A probe for one reply delays every row in the batch.
+            self._parallel_credit += earned / batch - spent
 
     def _source_probe(self, plan: RoundPlan, rows: Sequence[RowState], depth: int | None = None) -> tuple[RoundPlan, dict[int, str]]:
         # Losing sources get no samples; each row retries unused ones, exponentially rarer.
@@ -938,18 +967,25 @@ class DraftController:
         """Whether copies now on offer are worth ending a plain window early for."""
         plain_plan = RoundPlan("plain", 1)
         probe, sources = self._source_probe(plain_plan, rows)
-        if "copy" in sources.values() and (self._affordable(probe, plain_plan, rows) or self._unmeasured(sources)):
+        if "copy" in sources.values() and (self._affordable(probe, plain_plan, rows) or self._unmeasured(sources, rows)):
             return True
+        return self._winning_copy(rows, first = True) is not None
+
+    def _winning_copy(self, rows: Sequence[RowState], *, first: bool = False) -> RoundPlan | None:
         if not any(state.copy_available for state in rows):
-            return False
+            return None
         copying = [RowState(state.stats, False, state.copy_available, state.remaining) for state in rows]
-        plain = self.score(plain_plan, rows)
+        best, rate = None, self.score(RoundPlan("plain", 1), rows) * self.plain_margin
         widest = 1 + min(self.max_copy, max(state.copy_available for state in rows))
         for width in range(2, widest + 1):
             copies = self._round_at(width, copying)
-            if copies.width > 1 and self.score(copies, rows) > plain * self.plain_margin:
-                return True
-        return False
+            if copies.width > 1 and (score := self.score(copies, rows)) > rate:
+                if first:
+                    return copies
+                best, rate = copies, score
+        if best is None:
+            return None
+        return self._split_due(best) if self._measured_parts(best, rows) else replace(best, split = True)
 
     def observe_interval(self, seconds: float) -> None:
         if self._priced_round is None:
@@ -970,6 +1006,8 @@ class DraftController:
             self.plain_cost.setdefault(bucket, _Ema()).update_time(step_seconds, self.cost_alpha)
         for state in rows:
             state.stats.tokens += steps
+            if len(rows) > 1:
+                state.stats.parallel_plain = True
         self.tokens += steps * len(rows)
         self.steps += steps
         self._unspeculated += steps
@@ -978,7 +1016,7 @@ class DraftController:
         if overhead is not None:
             overhead.value = 1.0 + (overhead.value - 1.0) * 0.5 ** (steps / self._OVERHEAD_HALF_LIFE)
         self._overhead_ratios.pop(bucket, None)
-        self._account(steps * len(rows), seconds)
+        self._account(len(rows), steps * len(rows), seconds)
         self._reference = None
         self._measured_at[(bucket, "plain")] = self.steps
 
@@ -1014,6 +1052,10 @@ class DraftController:
                       cold: bool = False) -> None:
         """Account the seconds a finished full-draft ``trim`` round took until the next block it drafted was ready. A ``cold``
         round drafted its own block too, as a reply's first does, or read the one that flushed a drafter backlog, as a long prompt's first does: that is no width's cost."""
+        if self._calibration_wait is not None:
+            covered, limit = self._calibration_wait
+            self._calibration_wait = None
+            self._parallel_credit -= max(0.0, min(cycle_seconds, limit) - covered)
         if cold:
             self._priced_round = None
         if not (self.trims and plan.trim and not first_use and all(row.source == "draft" for row in plan.rows)):
@@ -1052,13 +1094,26 @@ class DraftController:
         bucket = _bucket(len(rows))
         alpha = self.acceptance_alpha
         wall = seconds * self._overhead(len(rows))
-        stall_free = None if self._reference is None else min(wall, self._STALL_RATIO * self.round_seconds(plan, rows) * self._overhead(len(rows)))
-        self._account(sum(min(max(0, int(count)), row.length) + 1 for row, count in zip(plan.rows, accepted)), wall, stall_free)
+        emitted = sum(min(max(0, int(count)), row.length) + 1 for row, count in zip(plan.rows, accepted))
+        calibrating = plan.trim and len(rows) > 1 and not self._cycle_ready(rows) and bucket in self.plain_cost
+        self._calibration_wait = None
+        stall_free = None
+        if calibrating or self._reference is not None:
+            limit = self._STALL_RATIO * self.round_seconds(plan, rows) * self._overhead(len(rows))
+            stall_free = min(wall, limit)
+            if calibrating:
+                plain = emitted * self._plain_step(bucket) / len(rows)
+                self._parallel_credit -= max(0.0, stall_free - plain)
+                # The completed cycle can still owe a wait for the next block.
+                self._calibration_wait = (max(wall, plain), limit)
+        self._account(len(rows), emitted, wall, stall_free)
         for i, (row, state, count) in enumerate(zip(plan.rows, rows, accepted)):
             count = max(0, min(int(count), row.length))
             # An engine-deepened round trains only the positions the controller can plan.
             depth = min(row.length, plan.controller_depth) if plan.controller_depth and row.source == "draft" else row.length
             stats = state.stats
+            if row.source == "draft":
+                stats.parallel_plain = False
             for position in range(min(count + 1, depth)):
                 sample = 1.0 if position < count else 0.0
                 if row.source == "draft":
