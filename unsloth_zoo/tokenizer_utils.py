@@ -227,6 +227,9 @@ def add_new_tokens(
     if method == "interpolation":
         pieces = [tokenizer(token, add_special_tokens = False).input_ids for token in new_tokens]
     multiple = _vocab_pad_multiple(pad_to_multiple_of)
+    # Already present tokens need no trainable tables. Still resize if the tokenizer grew separately.
+    if not new_tokens and len(tokenizer) <= model.config.get_text_config().vocab_size:
+        return
     _initialize_added_rows(model, len(tokenizer), None, multiple, pieces, interpolation, tokenizer, new_tokens)
 
 
