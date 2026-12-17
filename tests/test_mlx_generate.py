@@ -711,7 +711,7 @@ def test_a_text_row_hears_each_prompt_chunk_past_what_it_did_not_hear_prefilled(
     queued, batch._unsloth_prefilled = _queued_row_prefill(rows, None, [batch]), 4   # rolled back before its report
     _report_row_prefill(rows, queued)
     assert heard[5] == heard[7] == [(4, 9, 2)] and 3 not in heard
-    assert _queued_row_prefill(rows, None, [types.SimpleNamespace(uids=[5], prompt_cache=[])]) == ()   # a stock batch
+    assert _queued_row_prefill(rows, None, [types.SimpleNamespace(uids=[5], prompt_cache=[])]) == ()
     failing = _PromptProgress(lambda *_: 1 / 0)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
@@ -2297,7 +2297,7 @@ def test_a_vision_row_hears_each_prefill_chunk_once_it_has_run(monkeypatch):
         @property
         def has_work(self):
             return True
-        def next(self):  # decodes the rows past their prompt, then runs one chunk of the next
+        def next(self):
             events = [types.SimpleNamespace(uid=uid, token=1, finish_reason=None if left else "length",
                                             token_logprob=-0.1) for uid, left in self.left.items()]
             self.left = {uid: left - 1 for uid, left in self.left.items() if left}
@@ -2325,7 +2325,6 @@ def test_a_vision_row_hears_each_prefill_chunk_once_it_has_run(monkeypatch):
                 order.append(("token", event.index))
                 finished += [event.index] if event.result else []
     assert finished == [quiet, loud]
-    # Each chunk is waited for, then told once, after the step's tokens; a failing reporter stops alone.
     told = lambda n: [("token", quiet), ("chunk", loud), "wait", ("loud", (n, 14, 0))]
     assert order == [("chunk", quiet)] * 2 + ["wait", ("quiet", (4, 6, 0)), ("chunk", loud), *told(4), *told(8),
                                               *told(12), "wait", ("loud", (13, 14, 0)), *[("token", loud)] * 3]

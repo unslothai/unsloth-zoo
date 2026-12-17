@@ -678,7 +678,7 @@ def _fused_moe_gate_up_class(original_class, projection_type, scatter_unsort, de
                 do_sort = indices.size >= 64
                 idx = indices
                 inv_order = token_rows = None
-                if do_sort:   # `_gather_sort` inlined: projections read the token rows through `token_rows`
+                if do_sort:
                     order = mx.argsort(indices.flatten())
                     inv_order = _inverse_permutation(order)
                     x, idx, token_rows = x.flatten(0, -3), indices.flatten()[order], order // indices.shape[-1]
@@ -714,7 +714,6 @@ def _fused_moe_gate_up_class(original_class, projection_type, scatter_unsort, de
 
 
 def _inverse_permutation(order):
-    # A scatter of the positions, not a second sort.
     return mx.put_along_axis(mx.zeros_like(order), order, mx.arange(order.size, dtype = order.dtype), axis = 0)
 
 
@@ -2080,8 +2079,7 @@ def _qwen4_hc_mix(up, normed, streams, group):
         output_shapes = [(*up.shape[:-1], group)], output_dtypes = [up.dtype])[0]
 
 
-# The up projection and the mix in one pass over 64 rows x 16 coordinates of every stream, bit for bit with MLX's
-# unsplit NAX quantized matmul (same 16 x 32 x 16 steps in K order, FP32 accumulators) followed by the mix kernel.
+# Up projection and mix in one pass, bit for bit with MLX's unsplit NAX matmul (same 16 x 32 x 16 steps in K order, FP32 accumulators) then the mix kernel.
 _QWEN4_HC_UP_MIX_SOURCE = """
     static_assert(sizeof(T) == 2 && STREAMS * 16 == 64, "16-bit floats, a 64-column tile of four 16-column streams");
     constexpr int KW = K * BITS / 32;
@@ -2258,7 +2256,6 @@ def _qwen4_hc_up_mix_kernel():
 
 
 def _qwen4_hc_up_mix_ok(up, down, x, streams, group, dtype):
-    """The (K, bits, group size) the fused up projection and mix specializes on, or None for the two-op path."""
     width, rows = streams * group, _qwen4_rows(x)
     if not (streams == 4 and group % 16 == 0 and x.ndim == 3 and x.shape[1] == rows
             and _qwen4_hc_quant_ok(up, dtype) and _qwen4_hc_quant_ok(down, dtype) and down.weight.ndim == 2):
@@ -2267,8 +2264,7 @@ def _qwen4_hc_up_mix_ok(up, down, x, streams, group, dtype):
     if (up.weight.dtype != mx.uint32 or up.weight.shape != (width, K * up.bits // 32) or up.scales.shape != (width, K // gs)
             or up.biases.shape != up.scales.shape or K % max(64, gs)):
         return None
-    # MLX runs a projection this wide on its unsplit NAX matmul once rows pass its vector limit and its split-K grids
-    # (at most 128 64-row tiles); the fused kernel repeats that matmul, so the call must take MLX's own route.
+    # The fused kernel repeats MLX's unsplit NAX matmul, used only past its 128-tile split-K grid, so the call must take MLX's own route.
     if (rows < 64 or (width // 64) * -(-rows // 64) <= 128 or prefill_route(up, rows) != "stock"
             or not nax.nax_available() or _qwen4_hc_up_mix_kernel() is None):
         return None
@@ -9816,8 +9812,6 @@ class _CacheOnlyTail:
 
 
 def cache_only_tail_entry(model, cache):
-    """The cache entry of `model`'s final layer when that layer is a Qwen4-Exp QSA layer, whose K/V update is then the
-    forward's last cache write; else None."""
     language = _loaded_module("mlx_vlm.models.qwen4_exp.language")
     call = lambda module: getattr(type(module), "__call__", None)
     inner = getattr(model, "model", None)
@@ -9826,7 +9820,6 @@ def cache_only_tail_entry(model, cache):
             or not inner.layers or len(cache) != len(inner.layers) or any(entry is cache[-1] for entry in cache[:-1])
             or _resolved_bindings(_CACHE_ONLY_CONTRACT, report = False) is None):
         return None
-    # A layer calling its attention more than once (expert offload steps a wide call) writes the cache after it.
     final = inner.layers[-1]
     native = getattr(type(final), "_unsloth_qwen4_prefill_native", type(final))
     if (native.__call__ is not language.Qwen4ExpDecoderLayer.__call__ or final.is_linear
@@ -9838,9 +9831,7 @@ def cache_only_tail_entry(model, cache):
 
 @contextmanager
 def cache_only_tail(entry):
-    """For a checked int8 prefill forward whose output reaches nothing but its cache: once the QSA layer owning `entry`
-    has attended, A8 is declined for the rest of the forward, so nothing checks (and so evaluates) the suffix nothing
-    keeps, and MLX prunes it. A None `entry` declares nothing, also for a forward nested in a declared one."""
+    """For a checked int8 prefill whose output reaches only its cache: once the QSA layer owning `entry` has attended, A8 is declined, so MLX prunes the suffix. A None `entry` declares nothing, also when nested."""
     tail = None if entry is None else _CacheOnlyTail(entry)
     token = _CACHE_ONLY_TAIL.set(tail)
     try:

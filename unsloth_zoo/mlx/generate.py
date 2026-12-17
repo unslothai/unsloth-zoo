@@ -3069,8 +3069,6 @@ _HOST_IDS_STEP_CONTRACT = {"mlx_vlm.generate.ar": _CACHE_ONLY_STEP_CONTRACT["mlx
 
 
 def _cache_only_step(batch, base) -> bool:
-    """Whether this prompt step keeps nothing of its forward but the cache: mlx-vlm's step keeps an output only for a
-    drafter's prefill capture or a right-padded row's logits, and with one row neither is asked for, nor any layer tap."""
     from .inference import _live_tap_request, _loaded_module, _resolved_bindings
 
     batch_module, utils = _loaded_module("mlx_vlm.generate.ar"), _loaded_module("mlx_vlm.speculative.utils")
@@ -3449,8 +3447,7 @@ def _qsa_prefill_verified() -> bool:
 
 
 def _queued_row_prefill(progress: dict, generator, batches) -> tuple:
-    """``(batch, columns, uids, marker)`` per batch (mlx-vlm empties its uids as it turns to decode); told once the next
-    chunk is queued, the marker waits only for these batches' caches."""
+    """``(batch, columns, uids, marker)`` per batch. mlx-vlm empties its uids as it turns to decode, so they are copied; the marker waits only on these batches' caches."""
     if not progress:
         return ()
     batches = {id(batch): batch for batch in batches if batch is not None
@@ -3469,7 +3466,6 @@ def _queued_row_prefill(progress: dict, generator, batches) -> tuple:
 
 
 def _report_row_prefill(progress: dict, queued) -> None:
-    """Tell each watched row of ``queued`` (from `_queued_row_prefill`) the chunks run since it was last told."""
     if not progress:
         return
     for batch, done, uids, marker, discards in queued:
