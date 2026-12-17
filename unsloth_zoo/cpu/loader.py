@@ -1877,6 +1877,11 @@ class FastCPUModel:
             elif expert_parameters:
                 kwargs["target_parameters"] = expert_parameters
                 _print(f"MoE model: enabling LoRA on the stacked expert weights {expert_parameters}.")
+        elif kwargs.get("target_parameters") and layers_to_transform is not None:
+            # PEFT applies layers_to_transform to target_modules only; pin explicit parameter targets to the
+            # selected layers by full name, as the GPU get_peft_model does.
+            kwargs["target_parameters"] = _cpu_layer_parameters(
+                model, kwargs["target_parameters"], layers_to_transform, layers_pattern)
         if not attention and not mlp and target_modules != "all-linear":
             raise RuntimeError(
                 "Unsloth: No modules to finetune - please select to finetune the attention and/or the mlp modules!"
@@ -2168,6 +2173,26 @@ def _cpu_layer_targets(model, targets, layers, pattern, allow_empty = False):
     if not selected and not allow_empty:
         raise ValueError("Unsloth: no LoRA targets match the requested layers_to_transform.")
     return selected
+
+
+def _cpu_layer_parameters(model, targets, layers, pattern):
+    """Full names of the parameters `targets` names (exactly or by suffix) inside the selected layers."""
+    layers = [layers] if isinstance(layers, int) else list(layers)
+    targets = [targets] if isinstance(targets, str) else list(targets)
+    patterns = [pattern] if isinstance(pattern, str) else list(pattern or [])
+    selectors = [re.compile(rf"(?:^|.*?\.)(?:{p})\.(?P<idx>\d+)\.") for p in patterns if p] or \
+        [re.compile(r".*?\.[^.]*\.(?P<idx>\d+)\.")]
+    selected = []
+    for name, _ in model.named_parameters():
+        if not _lora_targets(targets, name):
+            continue
+        for selector in selectors:
+            match = selector.match(name)
+            if match:
+                if int(match.group("idx")) in layers:
+                    selected.append(name)
+                break
+    return selected or None
 
 
 _MOE_MLP_LEAVES = frozenset(("gate_proj", "up_proj", "down_proj", "gate_up_proj"))

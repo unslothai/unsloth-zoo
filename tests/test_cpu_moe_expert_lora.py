@@ -202,6 +202,22 @@ def test_explicit_target_parameters_are_kept():
     assert sorted(_expert_wrappers(model)) == ["model.layers.0.mlp.experts.down_proj"]
 
 
+@pytest.mark.parametrize("arch, layers, pattern, kept", [
+    ("mixtral", [1], None, 1),
+    ("qwen3_moe", 0, "layers", 0),
+])
+def test_layers_to_transform_scopes_explicit_target_parameters(arch, layers, pattern, kept):
+    # PEFT applies the layer filter to target_modules only; the suffix would match every layer.
+    model = _peft(_model(arch), target_modules = ["q_proj", "v_proj"], layers_to_transform = layers,
+                  layers_pattern = pattern,
+                  target_parameters = ["mlp.experts.gate_up_proj", "mlp.experts.down_proj"])
+    assert sorted(_expert_wrappers(model)) == [f"model.layers.{kept}.mlp.experts.down_proj",
+                                               f"model.layers.{kept}.mlp.experts.gate_up_proj"]
+    adapted = {n.split(".self_attn")[0].rsplit(".", 1)[-1] for n, _ in model.named_parameters()
+               if "lora_A" in n and "self_attn" in n}
+    assert adapted == {str(kept)}
+
+
 def test_lora_dropout_says_experts_are_not_trained(capsys):
     model = _peft(_model("mixtral"), lora_dropout = 0.1)
     assert not _expert_wrappers(model)
