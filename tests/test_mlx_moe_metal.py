@@ -346,6 +346,15 @@ def test_union_moe_down_serves_fast_verify_blocks_row_by_row(config, broken, mon
         assert unions and not any(unions)
 
 
+def test_verify_moe_qwen4_dispatch_pins_through_stdlib_helpers():
+    # The verifier path reads os.environ.get, i.e. Mapping.get, whose module names itself collections.abc; an
+    # unpinned dispatch sends every verify step down the native graph. Needs no Metal, unlike the plan tests below.
+    language = pytest.importorskip("mlx_vlm.models.qwen4_exp.language")
+    cls = fusion._exact_verify_class(language.Qwen4ExpBatchInvariantForward, "qwen4_exp")
+    dispatch = fusion._MOE_VERIFY_DISPATCH.get(cls)
+    assert dispatch is not None and dispatch.check()
+
+
 def test_verify_moe_qwen4_refuses_strided_native_router():
     block = _plain_qwen4(256)
     block.gate.weight = mx.stack([block.gate.weight] * 2, axis = -1)[..., 0]
