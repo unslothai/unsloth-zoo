@@ -3360,7 +3360,6 @@ def _stream_merge_source(model, table_keys = None, token_tables = None):
                 return None
             active = module.active_adapters
             if any(getattr(module, "lora_bias", {}).get(name, False) for name in active):
-                # The existing base bias supplies both the checkpoint key and its reload semantics.
                 if not (packed and len(active) == 1 and type(module) is Lora4bit
                         and type(module.get_base_layer()) is Linear4bit and not getattr(module, "lora_variant", None)
                         and not module.use_dora.get(active[0], False) and active[0] in module.lora_A
