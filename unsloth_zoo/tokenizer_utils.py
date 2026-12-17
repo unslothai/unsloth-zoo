@@ -74,7 +74,6 @@ def mean_of_trained_tokens(model, eps = 1e-16):
     sum_embedding = torch.sum(embedding_matrix, dtype = torch.float32, axis = 0)
     sum_embedding -= torch.sum(embedding_matrix[where_untrained], dtype = torch.float32, axis = 0)
     mean_embedding = sum_embedding / n_trained
-    # Reward models have a scalar score head and no output vocabulary.
     if head is None:
         return mean_embedding, None
     lm_head_matrix = head.weight
