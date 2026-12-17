@@ -1873,12 +1873,12 @@ class FastCPUModel:
             elif expert_parameters:
                 kwargs["target_parameters"] = expert_parameters
                 _print(f"MoE model: enabling LoRA on the stacked expert weights {expert_parameters}.")
-        elif kwargs.get("target_parameters") and layers_to_transform is not None:
+        elif kwargs.get("target_parameters") and layers_to_transform not in (None, [], ()):
             # PEFT applies layers_to_transform to target_modules only; pin explicit parameter targets to the
             # selected layers by full name, as the GPU get_peft_model does.
             kwargs["target_parameters"] = _cpu_layer_parameters(
                 model, kwargs["target_parameters"], layers_to_transform, layers_pattern)
-        mapping = _peft_expert_target_mapping(model) if mlp and layers_to_transform is not None and \
+        mapping = _peft_expert_target_mapping(model) if mlp and layers_to_transform not in (None, [], ()) and \
             isinstance(target_modules, list) and not kwargs.get("layer_replication") else {}
         # Routers (gate -> gate.weight) are left to PEFT.
         converted = [t for t in target_modules if isinstance(t, str) and t in mapping and

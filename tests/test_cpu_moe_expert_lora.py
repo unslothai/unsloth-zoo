@@ -235,6 +235,13 @@ def test_layers_to_transform_scopes_stacks_peft_converts_from_bare_names(kwargs,
     assert sorted(_expert_wrappers(model)) == sorted(f"model.layers.{layer}.mlp.experts.{p}" for p in kept)
 
 
+@pytest.mark.parametrize("arch", ["mixtral", "qwen3_moe"])
+def test_empty_layer_list_keeps_explicit_target_parameters_on_every_layer(arch):
+    model = _peft(_model(arch), target_modules = ["q_proj", "down_proj"], layers_to_transform = [],
+                  target_parameters = ["mlp.experts.down_proj"])
+    assert sorted(_expert_wrappers(model)) == [f"model.layers.{i}.mlp.experts.down_proj" for i in (0, 1)]
+
+
 def test_layers_to_transform_keeps_dense_mlp_of_a_mixed_moe_model():
     import transformers
     from peft import LoraConfig, get_peft_model
