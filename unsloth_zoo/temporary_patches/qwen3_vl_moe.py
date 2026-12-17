@@ -468,8 +468,7 @@ def patch_qwen3_vl_moe():
                             dim=-1, keepdim=True
                         )
                 routing_weights = routing_weights.to(hidden_states.dtype)
-            # The experts forwards above (grouped_mm, Triton, sonic, loop) skip forward_moe_backend, where
-            # the checkpoint replay takes the first pass's routing: take it here (gradient_checkpointing #2479).
+            # Experts forwards skip forward_moe_backend, so replay the routing here (gradient_checkpointing #2479).
             try:
                 from unsloth_zoo.gradient_checkpointing import moe_checkpoint_routing
             except ImportError:

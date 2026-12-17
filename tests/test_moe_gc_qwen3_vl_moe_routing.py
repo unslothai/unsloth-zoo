@@ -14,10 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Qwen3-VL-MoE's patched sparse MoE block replays the first pass's routing in a gradient checkpoint
-recompute: its experts forwards (grouped_mm, Triton, sonic, loop) never reach forward_moe_backend, so the
-block takes the routing itself. A router that routes differently in grad mode must not move the expert
-gradients under the checkpoint (transformers 4.57 nn.Linear gate and 5.x top-k router alike)."""
+"""Checkpoint recomputes of the patched Qwen3-VL-MoE block reuse the first pass's routing, even if the router swings in grad mode."""
 
 import os
 
@@ -63,10 +60,10 @@ def _block(swing):
         def swing_router(module, args, output):
             if not torch.is_grad_enabled():
                 return output
-            if isinstance(output, tuple):  # 5.x router: (logits, scores, indices)
+            if isinstance(output, tuple):
                 logits, scores, index = output
                 return logits, scores.flip(-1), (index + 1) % E
-            return output + bump.to(output.dtype)  # 4.57 nn.Linear gate: logits
+            return output + bump.to(output.dtype)
 
         block.gate.register_forward_hook(swing_router)
     return block.train()
