@@ -3,7 +3,9 @@
 Build this optional backend on Linux AArch64 in the same environment that runs Unsloth.
 It provides a forward-only, width-2048 BF16 RMSNorm for frozen Qwen3 inference on
 Ascend910_9362. It uses FP32 accumulation and rounds the normalized activations
-to BF16 before multiplying by the BF16 weights.
+to BF16 before multiplying by the BF16 weights. The reduction order for two
+or three rows (the product of all leading dimensions) matches the distinct
+FP32 mean used by eager RMSNorm on the tested stack.
 
 The source build uses the CANN 8.5.0 toolkit, BiSheng targeting dav-c220-vec,
 PyTorch 2.6.0, torch-npu 2.6.0.post3, CPython 3.11 and the PTO-ISA headers from

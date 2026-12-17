@@ -21,8 +21,54 @@ AICORE inline void fold_square(unsigned int offset) {
     }
 }
 
+// On the tested A3 stack, eager mean reduces two- and three-row inputs
+// in 56-column groups. Fold partials 32..36 into 0..4, then sum even
+// partials and odd partials separately before the final addition.
+template <unsigned Offset, unsigned Limit, class Output>
+AICORE inline void sum_short_rows(Output& sum) {
+    constexpr unsigned groups = 40;  // 37 partials padded to a full 32-byte block.
+    constexpr unsigned cols = 56;
+    constexpr unsigned bytes = groups * cols * sizeof(float);
+    constexpr unsigned partials = Offset + 2 * bytes;
+    constexpr unsigned pad = groups * cols - width;
+    // The normalized output tile is unused until after the reduction.
+    static_assert(partials + groups * sizeof(float) <= Limit);
+    using Chunks = Tile<TileType::Vec, float, groups, cols, BLayout::RowMajor, groups, cols>;
+    using Sums = Tile<TileType::Vec, float, groups, 1, BLayout::ColMajor, groups, 1>;
+    using Pad = Tile<TileType::Vec, float, 1, pad, BLayout::RowMajor, 1, pad>;
+    using Block = Tile<TileType::Vec, float, 1, 8, BLayout::RowMajor, 1, 8>;
+    using Half = Tile<TileType::Vec, float, 1, 32, BLayout::RowMajor, 1, 32>;
+    Pad zero;
+    Chunks chunks, scratch;
+    Sums sums;
+    Block head, tail;
+    Half folded, even, odd, work;
+    TASSIGN(zero, Offset + width * sizeof(float));
+    TEXPANDS(zero, 0.0f);
+    pipe_barrier(PIPE_V);
+    TASSIGN(chunks, Offset);
+    TASSIGN(scratch, Offset + bytes);
+    TASSIGN(sums, partials);
+    TROWSUM(sums, chunks, scratch);
+    pipe_barrier(PIPE_V);
+    TASSIGN(head, partials);
+    TASSIGN(tail, partials + 32 * sizeof(float));
+    TADD(head, head, tail);
+    pipe_barrier(PIPE_V);
+    TASSIGN(folded, partials);
+    // Each alternating mask selects 16 elements. Store them consecutively.
+    TASSIGN(even, Offset);
+    TASSIGN(odd, Offset + 16 * sizeof(float));
+    TASSIGN(work, Offset + bytes);
+    TGATHER<Half, Half, MaskPattern::P0101>(even, folded);
+    pipe_barrier(PIPE_V);
+    TGATHER<Half, Half, MaskPattern::P1010>(odd, folded);
+    pipe_barrier(PIPE_V);
+    TROWSUM(sum, even, work);
+}
+
 AICORE inline void norm_row(__gm__ bfloat16_t* x, __gm__ bfloat16_t* weight,
-                            __gm__ bfloat16_t* out, float epsilon) {
+                            __gm__ bfloat16_t* out, float epsilon, uint32_t rows) {
     using BF = Tile<TileType::Vec, bfloat16_t, 1, width, BLayout::RowMajor, 1, width>;
     using FP = Tile<TileType::Vec, float, 1, width, BLayout::RowMajor, 1, width>;
     using Row = Tile<TileType::Vec, float, 1, 8, BLayout::RowMajor, 1, 1>;
@@ -64,12 +110,16 @@ AICORE inline void norm_row(__gm__ bfloat16_t* x, __gm__ bfloat16_t* weight,
     TMULS(square, square, 1.0f / width);
     pipe_barrier(PIPE_V);
     constexpr unsigned square_offset = 3 * bf + 2 * fp;
-    fold_square<width>(square_offset);
-    using Lanes = Tile<TileType::Vec, float, 1, 64, BLayout::RowMajor, 1, 64>;
-    Lanes lanes, tmp;
-    TASSIGN(lanes, square_offset);
-    TASSIGN(tmp, square_offset + fp);
-    TROWSUM(sum_column, lanes, tmp);
+    if (rows == 2 || rows == 3) {
+        sum_short_rows<square_offset, scalars>(sum_column);
+    } else {
+        fold_square<width>(square_offset);
+        using Lanes = Tile<TileType::Vec, float, 1, 64, BLayout::RowMajor, 1, 64>;
+        Lanes lanes, tmp;
+        TASSIGN(lanes, square_offset);
+        TASSIGN(tmp, square_offset + fp);
+        TROWSUM(sum_column, lanes, tmp);
+    }
     pipe_barrier(PIPE_V);
     TADDS(sum, sum, epsilon);
     pipe_barrier(PIPE_V);
@@ -106,7 +156,7 @@ __global__ AICORE void rmsnorm(__gm__ bfloat16_t* x, __gm__ bfloat16_t* weight,
     set_vector_mask(uint64_t(-1), uint64_t(-1));
     for (uint32_t row = get_block_idx(); row < rows; row += blocks) {
         const uint64_t offset = uint64_t(row) * width;
-        norm_row(x + offset, weight, out + offset, epsilon);
+        norm_row(x + offset, weight, out + offset, epsilon, rows);
     }
 #endif
 }
