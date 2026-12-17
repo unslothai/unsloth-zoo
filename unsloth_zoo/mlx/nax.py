@@ -522,9 +522,677 @@ _INT8_QMM_SOURCE = """
 #endif
 """
 
-INT8_QMM_PROBE_KEY = "int8_qmm_v2:" + hashlib.sha256(
-    (repr(_INT8_QMM_BITS) + _INT8_QMM_HEADER + _INT8_ACTIVATION_QUANTIZE_SOURCE
-     + _INT8_QMM_SOURCE).encode()).hexdigest()[:12]
+_W8A8_ACT_CACHE = ContextVar("w8a8_act_cache", default = None)
+_W8A8_CALL_OPTS = ContextVar("w8a8_call_opts", default = (None, None))
+
+
+def _int8_rowwise_default(gather, bits, group_size, swiglu = False):
+    """Single activation-layout predicate shared by every A8 route."""
+    return (gather and swiglu) or (not gather and bits == 8 and group_size in _INT8_QMM_GROUP_SIZES)
+
+_W8A8_ACT_SOURCE = """
+    constexpr int G = K / GS;
+    constexpr int E = GS / 32;
+    const uint simd = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint row = threadgroup_position_in_grid.x;
+    const uint M = x_shape[0];
+    const device T* xr = x + ulong(row) * K;
+    device int8_t* qr = qa + ulong(row) * K;
+    if (ROWWISE) {
+        threadgroup uint tg_max[8];
+        threadgroup bool tg_fin[8];
+        uint amax_bits = 0;
+        bool finite = true;
+        for (uint g = simd; g < G; g += 8) {
+            _Pragma("clang loop unroll(full)")
+            for (int e = 0; e < E; ++e) {
+                const float v = float(xr[g * GS + lane + e * 32]);
+                amax_bits = max(amax_bits, as_type<uint>(v) & 0x7fffffffu);
+                finite = finite && isfinite(v);
+            }
+        }
+        amax_bits = simd_max(amax_bits);
+        finite = !simd_any(!finite);
+        if (lane == 0) { tg_max[simd] = amax_bits; tg_fin[simd] = finite; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        amax_bits = 0;
+        finite = true;
+        _Pragma("clang loop unroll(full)")
+        for (int s = 0; s < 8; ++s) {
+            amax_bits = max(amax_bits, tg_max[s]);
+            finite = finite && tg_fin[s];
+        }
+        const float amax = as_type<float>(amax_bits);
+        const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        const float scale = finite ? amax / 127.0f : NAN;
+        const bool in_range = finite && amax <= LIMIT &&
+            (amax_bits == 0 || (isfinite(scale) && scale > 0.0f && isfinite(inv) && inv > 0.0f));
+        for (uint g = simd; g < G; g += 8) {
+            int sum = 0;
+            _Pragma("clang loop unroll(full)")
+            for (int e = 0; e < E; ++e) {
+                const float v = float(xr[g * GS + lane + e * 32]);
+                const int q = int(clamp(rint(v * inv), -127.0f, 127.0f));
+                qr[g * GS + lane + e * 32] = int8_t(q);
+                sum += q;
+            }
+            const int gsum = simd_sum(sum);
+            if (lane == 0) ra[ulong(g) * M + row] = short(gsum);
+        }
+        if (simd == 0 && lane == 0) sa[row] = scale;
+        if (lane == 0) valid[ulong(row) * 8 + simd] = in_range;
+    } else {
+        bool in_range = true;
+        for (uint g = simd; g < G; g += 8) {
+            float vf[E];
+            uint amax_bits = 0;
+            bool finite = true;
+            _Pragma("clang loop unroll(full)")
+            for (int e = 0; e < E; ++e) {
+                vf[e] = float(xr[g * GS + lane + e * 32]);
+                amax_bits = max(amax_bits, as_type<uint>(vf[e]) & 0x7fffffffu);
+                finite = finite && isfinite(vf[e]);
+            }
+            amax_bits = simd_max(amax_bits);
+            const float amax = as_type<float>(amax_bits);
+            finite = !simd_any(!finite);
+            const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+            int sum = 0;
+            _Pragma("clang loop unroll(full)")
+            for (int e = 0; e < E; ++e) {
+                const int q = int(clamp(rint(vf[e] * inv), -127.0f, 127.0f));
+                qr[g * GS + lane + e * 32] = int8_t(q);
+                sum += q;
+            }
+            const float scale = finite ? amax / 127.0f : NAN;
+            in_range &= finite && amax <= LIMIT &&
+                (amax_bits == 0 || (isfinite(scale) && scale > 0.0f && isfinite(inv) && inv > 0.0f));
+            const int gsum = simd_sum(sum);
+            if (lane == 0) {
+                sa[ulong(g) * M + row] = scale;
+                ra[ulong(g) * M + row] = short(gsum);
+            }
+        }
+        if (lane == 0) valid[ulong(row) * 8 + simd] = in_range;
+    }
+"""
+
+# Transposed W8A8 NAX GEMM (A = 16x16 centered int8 weights, B = 32x16 int8 activations) with in-loop
+# affine correction across all MLX affine group sizes and M-first grid ordering for L2 activation reuse.
+_W8A8_QMM_SOURCE = """
+    static_assert(sizeof(T) == 2, "16-bit activations, scales and biases only");
+    constexpr int G = K / GS;
+    constexpr int WORDS = GS / 4;
+    constexpr int SUBS = GS == 128 ? 2 : 1;
+    constexpr int TSTEPS = GS == 32 ? 2 : 4;
+    constexpr int LANE_K = GS == 32 ? 8 : 16;
+    constexpr int BM = 32 * WM;
+    constexpr int BN = 32 * WN;
+    constexpr uint32_t CENTER = 0x80808080u;
+    const int M = qa_shape[0];
+    const int N = w_shape[0];
+    const uint simd = simdgroup_index_in_threadgroup;
+    const ushort lane = thread_index_in_simdgroup;
+    const int sg_m = int(simd) % WM;
+    const int sg_n = int(simd) / WM;
+    const int tok_base = int(threadgroup_position_in_grid.x) * BM + sg_m * 32;
+    const int n_base = int(threadgroup_position_in_grid.y) * BN + sg_n * 32;
+
+    const short qid = lane >> 2;
+    const short fm = (qid & 4) | ((lane >> 1) & 3);
+    const short fn = ((qid & 2) | (lane & 1)) * 4;
+    const int cx = fn >> 2;
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 16, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc_set = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 16, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    mpp::tensor_ops::matmul2d<desc_set, metal::execution_simdgroup> op_set;
+    auto ct_a = op.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto ct_b = op.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto acc0 = op.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
+    auto acc1 = op.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
+
+    float cf[2][16];
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 2; ++i)
+        _Pragma("clang loop unroll(full)")
+        for (int e = 0; e < 16; ++e) cf[i][e] = 0.0f;
+
+    const int n_lane = n_base + fm;
+    const int w_row = G * WORDS;
+    const device uint* wbase = w + ulong(n_lane) * w_row;
+    const device T* srow = scales + ulong(n_lane) * G;
+    const device T* brow = biases + ulong(n_lane) * G;
+    const bool vec_ok = (M & 3) == 0;
+
+    int arow[4];
+    _Pragma("clang loop unroll(full)")
+    for (int q = 0; q < 4; ++q) arow[q] = min(tok_base + fm + (q & 1) * 8 + (q >> 1) * 16, M - 1);
+
+    for (int g = 0; g < G; ++g) {
+        _Pragma("clang loop unroll(full)")
+        for (int sub = 0; sub < SUBS; ++sub) {
+            uint4 wg[4];
+            _Pragma("clang loop unroll(full)")
+            for (int q = 0; q < 4; ++q) {
+                const device uint* wr = wbase + ulong((q & 1) * 8 + (q >> 1) * 16) * w_row + g * WORDS;
+                if (GS == 32) {
+                    const uint2 w2 = ((const device uint2*)wr)[cx];
+                    wg[q] = uint4(w2.x, w2.y, 0u, 0u);
+                } else {
+                    wg[q] = ((const device uint4*)(wr + sub * 16))[cx];
+                }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int t = 0; t < TSTEPS; ++t) {
+                _Pragma("clang loop unroll(full)")
+                for (int q = 0; q < 4; ++q) {
+                    const int base = (q >> 1) * 8 + (q & 1) * 4;
+                    const char4 quad = as_type<char4>(*(const device uint*)(
+                        qa + ulong(arow[q]) * K + g * GS + sub * 64 + cx * LANE_K + t * 4));
+                    ct_b[base] = quad.x; ct_b[base + 1] = quad.y; ct_b[base + 2] = quad.z; ct_b[base + 3] = quad.w;
+                }
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < 2; ++i) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int r = 0; r < 2; ++r) {
+                        const char4 quad = as_type<char4>(wg[i * 2 + r][t] ^ CENTER);
+                        ct_a[r * 4] = quad.x; ct_a[r * 4 + 1] = quad.y; ct_a[r * 4 + 2] = quad.z; ct_a[r * 4 + 3] = quad.w;
+                    }
+                    if (sub == 0 && t == 0) { if (i == 0) op_set.run(ct_a, ct_b, acc0); else op_set.run(ct_a, ct_b, acc1); }
+                    else if (i == 0) op.run(ct_a, ct_b, acc0);
+                    else op.run(ct_a, ct_b, acc1);
+                }
+            }
+        }
+        const device short* rrow = ra + ulong(g) * M;
+        float r_g[2][4];
+        _Pragma("clang loop unroll(full)")
+        for (int h = 0; h < 2; ++h) {
+            const int t0 = tok_base + h * 16 + fn;
+            if (vec_ok) {
+                const short4 rv = *(const device short4*)(rrow + min(t0, M - 4));
+                _Pragma("clang loop unroll(full)")
+                for (int c = 0; c < 4; ++c) r_g[h][c] = float(rv[c]);
+            } else {
+                _Pragma("clang loop unroll(full)")
+                for (int c = 0; c < 4; ++c) r_g[h][c] = float(rrow[min(t0 + c, M - 1)]);
+            }
+        }
+        float swv[2][2], bwv[2][2], cbv[2][2];
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < 2; ++i)
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < 2; ++r) {
+                const ulong off = ulong(r * 8 + i * 16) * G + g;
+                swv[i][r] = float(srow[off]);
+                bwv[i][r] = float(brow[off]);
+                cbv[i][r] = metal::fma(swv[i][r], 128.0f, bwv[i][r]);
+            }
+        if (ROWWISE) {
+            _Pragma("clang loop unroll(full)")
+            for (int e = 0; e < 16; ++e) {
+                const int h = e >> 3, r = (e & 7) >> 2, c = e & 3;
+                cf[0][e] = metal::fma(swv[0][r], float(acc0[e]), metal::fma(cbv[0][r], r_g[h][c], cf[0][e]));
+                cf[1][e] = metal::fma(swv[1][r], float(acc1[e]), metal::fma(cbv[1][r], r_g[h][c], cf[1][e]));
+            }
+        } else {
+            const device float* arow_s = sa + ulong(g) * M;
+            float s_g[2][4];
+            _Pragma("clang loop unroll(full)")
+            for (int h = 0; h < 2; ++h) {
+                const int t0 = tok_base + h * 16 + fn;
+                if (vec_ok) {
+                    const float4 sv = *(const device float4*)(arow_s + min(t0, M - 4));
+                    _Pragma("clang loop unroll(full)")
+                    for (int c = 0; c < 4; ++c) s_g[h][c] = sv[c];
+                } else {
+                    _Pragma("clang loop unroll(full)")
+                    for (int c = 0; c < 4; ++c) s_g[h][c] = arow_s[min(t0 + c, M - 1)];
+                }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int e = 0; e < 16; ++e) {
+                const int h = e >> 3, r = (e & 7) >> 2, c = e & 3;
+                cf[0][e] = metal::fma(s_g[h][c], metal::fma(swv[0][r], float(acc0[e]), cbv[0][r] * r_g[h][c]), cf[0][e]);
+                cf[1][e] = metal::fma(s_g[h][c], metal::fma(swv[1][r], float(acc1[e]), cbv[1][r] * r_g[h][c]), cf[1][e]);
+            }
+        }
+    }
+#ifdef UNSLOTH_CHECK_INT8_OUTPUT
+    bool finite = true;
+#endif
+    float sr[2][4];
+    if (ROWWISE) {
+        _Pragma("clang loop unroll(full)")
+        for (int h = 0; h < 2; ++h) {
+            const int t0 = tok_base + h * 16 + fn;
+            _Pragma("clang loop unroll(full)")
+            for (int c = 0; c < 4; ++c) sr[h][c] = sa[min(t0 + c, M - 1)];
+        }
+    }
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 2; ++i) {
+        _Pragma("clang loop unroll(full)")
+        for (int e = 0; e < 16; ++e) {
+            const int h = e >> 3, r = (e & 7) >> 2, c = e & 3;
+            const int m = tok_base + h * 16 + fn + c;
+            if (m < M) {
+                const T value = T(ROWWISE ? sr[h][c] * cf[i][e] : cf[i][e]);
+                y[ulong(m) * N + n_base + i * 16 + fm + r * 8] = value;
+#ifdef UNSLOTH_CHECK_INT8_OUTPUT
+                finite &= (as_type<ushort>(value) & EXPONENT) != EXPONENT;
+#endif
+            }
+        }
+    }
+#ifdef UNSLOTH_CHECK_INT8_OUTPUT
+    finite = simd_all(finite);
+    if (lane == 0)
+        valid[ulong(threadgroup_position_in_grid.x) * (N / 32) * WM
+              + threadgroup_position_in_grid.y * (WM * WN) + simd] = finite;
+#endif
+"""
+
+_QXA8_ACT_SOURCE = """
+    constexpr int G = K / GS;
+    constexpr int E = GS / 32;
+    const uint simd = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint row = threadgroup_position_in_grid.x;
+    const uint M = x_shape[0];
+    const device T* xr = x + ulong(row) * K;
+    device int8_t* qr = qa + ulong(row) * K;
+    auto slot = [](uint k) {
+        if (BITS != 4) return k;
+        const uint r = k & 15;
+        return (k & ~15u) | (((r >> 3) * 2 + (r & 1)) * 4 + ((r & 7) >> 1));
+    };
+    if (ROWWISE) {
+        threadgroup uint tg_max[8];
+        threadgroup bool tg_fin[8];
+        uint amax_bits = 0;
+        bool finite = true;
+        for (uint g = simd; g < G; g += 8) {
+            _Pragma("clang loop unroll(full)")
+            for (int e = 0; e < E; ++e) {
+                const float v = float(xr[g * GS + lane + e * 32]);
+                amax_bits = max(amax_bits, as_type<uint>(v) & 0x7fffffffu);
+                finite = finite && isfinite(v);
+            }
+        }
+        amax_bits = simd_max(amax_bits);
+        finite = !simd_any(!finite);
+        if (lane == 0) { tg_max[simd] = amax_bits; tg_fin[simd] = finite; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        amax_bits = 0;
+        finite = true;
+        _Pragma("clang loop unroll(full)")
+        for (int s = 0; s < 8; ++s) {
+            amax_bits = max(amax_bits, tg_max[s]);
+            finite = finite && tg_fin[s];
+        }
+        const float amax = as_type<float>(amax_bits);
+        const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        const float scale = finite ? amax / 127.0f : NAN;
+        const bool in_range = finite && amax <= LIMIT &&
+            (amax_bits == 0 || (isfinite(scale) && scale > 0.0f && isfinite(inv) && inv > 0.0f));
+        for (uint g = simd; g < G; g += 8) {
+            int sum = 0;
+            _Pragma("clang loop unroll(full)")
+            for (int e = 0; e < E; ++e) {
+                const float v = float(xr[g * GS + lane + e * 32]);
+                const int q = int(clamp(rint(v * inv), -127.0f, 127.0f));
+                qr[g * GS + slot(lane + e * 32)] = int8_t(q);
+                sum += q;
+            }
+            const int gsum = simd_sum(sum);
+            if (lane == 0) ra[ulong(g) * M + row] = short(gsum);
+        }
+        if (simd == 0 && lane == 0) sa[row] = scale;
+        if (lane == 0) valid[ulong(row) * 8 + simd] = in_range;
+    } else {
+        bool in_range = true;
+        for (uint g = simd; g < G; g += 8) {
+            float vf[E];
+            uint amax_bits = 0;
+            bool finite = true;
+            _Pragma("clang loop unroll(full)")
+            for (int e = 0; e < E; ++e) {
+                vf[e] = float(xr[g * GS + lane + e * 32]);
+                amax_bits = max(amax_bits, as_type<uint>(vf[e]) & 0x7fffffffu);
+                finite = finite && isfinite(vf[e]);
+            }
+            amax_bits = simd_max(amax_bits);
+            const float amax = as_type<float>(amax_bits);
+            finite = !simd_any(!finite);
+            const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+            int sum = 0;
+            _Pragma("clang loop unroll(full)")
+            for (int e = 0; e < E; ++e) {
+                const int q = int(clamp(rint(vf[e] * inv), -127.0f, 127.0f));
+                qr[g * GS + slot(lane + e * 32)] = int8_t(q);
+                sum += q;
+            }
+            const float scale = finite ? amax / 127.0f : NAN;
+            in_range &= finite && amax <= LIMIT &&
+                (amax_bits == 0 || (isfinite(scale) && scale > 0.0f && isfinite(inv) && inv > 0.0f));
+            const int gsum = simd_sum(sum);
+            if (lane == 0) {
+                sa[ulong(g) * M + row] = scale;
+                ra[ulong(g) * M + row] = short(gsum);
+            }
+        }
+        if (lane == 0) valid[ulong(row) * 8 + simd] = in_range;
+    }
+"""
+
+# Transposed QxA8 NAX sorted gather GEMM (64x64 tiles, 2x2 simdgroups, swizzled grid)
+# with TGEM-staged [G, 64] scales/biases, in-loop affine correction across all MLX affine bits/group sizes, and optional fused SwiGLU.
+_QXA8_GATHER_SOURCE = """
+    static_assert(sizeof(T) == 2, "16-bit activations, scales and biases only");
+    constexpr int G = K / GS;
+    constexpr int W_ROW = K * BITS / 32;
+    constexpr int SUBS = GS == 128 ? 2 : 1;
+    constexpr int TSTEPS = GS == 32 ? 2 : 4;
+    constexpr int LANE_K = GS == 32 ? 8 : 16;
+    constexpr uint MASK = (1u << BITS) - 1u;
+    constexpr uint32_t CENTER8 = 0x80808080u;
+    constexpr int BM = 64;
+    constexpr int BN = 64;
+    constexpr int SG_CAP = STAGED ? G : 1;
+    const int E = w_shape[0];
+    const int N = w_shape[1];
+    const int H = N / 2;
+    const int NB = N / 64;
+    const int M_tok = ra_shape[1];
+    const uint tid = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const ushort lane = thread_index_in_simdgroup;
+    const int tile = int(threadgroup_position_in_grid.y / NB) * GX + int(threadgroup_position_in_grid.x);
+    const int col_tile = int(threadgroup_position_in_grid.y % NB);
+    if (tile >= tiles[E]) {
+#ifdef UNSLOTH_CHECK_INT8_OUTPUT
+        if (lane == 0) valid[ulong(tile) * (NB * 4) + col_tile * 4 + sg] = true;
+#endif
+        return;
+    }
+    int lo = 0, hi = E;
+    while (hi - lo > 1) {
+        const int mid = (lo + hi) / 2;
+        if (tiles[mid] <= tile) lo = mid; else hi = mid;
+    }
+    const int tile_lo = starts[lo] + (tile - tiles[lo]) * BM;
+    const int tile_hi = min(tile_lo + BM, starts[lo + 1]);
+    const device uint* wp = w + ulong(lo) * N * W_ROW;
+    const device T* sp = scales + ulong(lo) * N * G;
+    const device T* bp = biases + ulong(lo) * N * G;
+
+    threadgroup T meta_s[SG_CAP * BN];
+    threadgroup T meta_b[SG_CAP * BN];
+    if (STAGED) {
+        const int c64 = int(tid & 63);
+        const int wrow_t = SWIGLU ? (col_tile * 32 + (c64 & 31) + (c64 >> 5) * H) : (col_tile * BN + c64);
+        for (int g = int(tid >> 6); g < G; g += 2) {
+            meta_s[g * BN + c64] = sp[ulong(wrow_t) * G + g];
+            meta_b[g * BN + c64] = bp[ulong(wrow_t) * G + g];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const int sg_m = int(sg >> 1), sg_n = int(sg & 1);
+    const int row_lo = tile_lo + sg_m * 32;
+    const int row_hi = min(row_lo + 32, tile_hi);
+    if (row_lo >= row_hi) {
+#ifdef UNSLOTH_CHECK_INT8_OUTPUT
+        if (lane == 0) valid[ulong(tile) * (NB * 4) + col_tile * 4 + sg] = true;
+#endif
+        return;
+    }
+
+    const short qid = lane >> 2;
+    const short fm = (qid & 4) | ((lane >> 1) & 3);
+    const short fn = ((qid & 2) | (lane & 1)) * 4;
+    const int cx = fn >> 2;
+    const int col_base = SWIGLU ? (col_tile * 32 + sg_n * 16) : (col_tile * BN + sg_n * 32);
+    const int frag_step = SWIGLU ? H : 16;
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 16, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc_set = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 16, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    mpp::tensor_ops::matmul2d<desc_set, metal::execution_simdgroup> op_set;
+    auto ct_a = op.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto ct_b = op.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto acc0 = op.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
+    auto acc1 = op.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
+
+    float cf[2][16];
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 2; ++i)
+        _Pragma("clang loop unroll(full)")
+        for (int e = 0; e < 16; ++e) cf[i][e] = 0.0f;
+
+    int arow[4];
+    _Pragma("clang loop unroll(full)")
+    for (int q = 0; q < 4; ++q) {
+        const int r = min(row_lo + fm + (q & 1) * 8 + (q >> 1) * 16, row_hi - 1);
+        arow[q] = MAP ? int(rmap[r]) : r;
+    }
+    int carow[2][4];
+    _Pragma("clang loop unroll(full)")
+    for (int h = 0; h < 2; ++h)
+        _Pragma("clang loop unroll(full)")
+        for (int c = 0; c < 4; ++c) {
+            const int r = min(row_lo + h * 16 + fn + c, row_hi - 1);
+            carow[h][c] = MAP ? int(rmap[r]) : r;
+        }
+
+    const device uint* wbase0 = wp + ulong(col_base + fm) * W_ROW;
+    const device uint* wbase1 = wp + ulong(col_base + frag_step + fm) * W_ROW;
+    const int loc0 = SWIGLU ? (sg_n * 16 + fm) : (sg_n * 32 + fm);
+    const int loc1 = SWIGLU ? (32 + sg_n * 16 + fm) : (sg_n * 32 + 16 + fm);
+
+    for (int g = 0; g < G; ++g) {
+        _Pragma("clang loop unroll(full)")
+        for (int sub = 0; sub < SUBS; ++sub) {
+            const int k_sub = g * GS + sub * 64;
+            if (BITS == 4) {
+                uint2 wg[4];
+                if (GS == 32) {
+                    const int w_off = g * 4;
+                    wg[0] = uint2((wbase0 + w_off)[cx], 0u);
+                    wg[1] = uint2((wbase0 + ulong(8) * W_ROW + w_off)[cx], 0u);
+                    wg[2] = uint2((wbase1 + w_off)[cx], 0u);
+                    wg[3] = uint2((wbase1 + ulong(8) * W_ROW + w_off)[cx], 0u);
+                } else {
+                    const int w_off = (k_sub * 4) / 32;
+                    wg[0] = ((const device uint2*)(wbase0 + w_off))[cx];
+                    wg[1] = ((const device uint2*)(wbase0 + ulong(8) * W_ROW + w_off))[cx];
+                    wg[2] = ((const device uint2*)(wbase1 + w_off))[cx];
+                    wg[3] = ((const device uint2*)(wbase1 + ulong(8) * W_ROW + w_off))[cx];
+                }
+                uint4 aq[4];
+                _Pragma("clang loop unroll(full)")
+                for (int q = 0; q < 4; ++q) {
+                    if (GS == 32) {
+                        const uint2 a2 = ((const device uint2*)(qa + ulong(arow[q]) * K + k_sub))[cx];
+                        aq[q] = uint4(a2.x, a2.y, 0u, 0u);
+                    } else {
+                        aq[q] = ((const device uint4*)(qa + ulong(arow[q]) * K + k_sub))[cx];
+                    }
+                }
+                _Pragma("clang loop unroll(full)")
+                for (int t = 0; t < TSTEPS; ++t) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int q = 0; q < 4; ++q) {
+                        const int base = (q >> 1) * 8 + (q & 1) * 4;
+                        const char4 quad = as_type<char4>(aq[q][t]);
+                        ct_b[base] = quad.x; ct_b[base + 1] = quad.y; ct_b[base + 2] = quad.z; ct_b[base + 3] = quad.w;
+                    }
+                    _Pragma("clang loop unroll(full)")
+                    for (int i = 0; i < 2; ++i) {
+                        _Pragma("clang loop unroll(full)")
+                        for (int r = 0; r < 2; ++r) {
+                            const uint word = wg[i * 2 + r][t >> 1];
+                            const char4 quad = as_type<char4>(((t & 1) ? (word >> 4) : word) & 0x0f0f0f0fu);
+                            ct_a[r * 4] = quad.x; ct_a[r * 4 + 1] = quad.y; ct_a[r * 4 + 2] = quad.z; ct_a[r * 4 + 3] = quad.w;
+                        }
+                        if (sub == 0 && t == 0) { if (i == 0) op_set.run(ct_a, ct_b, acc0); else op_set.run(ct_a, ct_b, acc1); }
+                        else if (i == 0) op.run(ct_a, ct_b, acc0);
+                        else op.run(ct_a, ct_b, acc1);
+                    }
+                }
+            } else {
+                _Pragma("clang loop unroll(full)")
+                for (int t = 0; t < TSTEPS; ++t) {
+                    const int k_off = k_sub + cx * LANE_K + t * 4;
+                    _Pragma("clang loop unroll(full)")
+                    for (int q = 0; q < 4; ++q) {
+                        const int base = (q >> 1) * 8 + (q & 1) * 4;
+                        const char4 quad = as_type<char4>(*(const device uint*)(qa + ulong(arow[q]) * K + k_off));
+                        ct_b[base] = quad.x; ct_b[base + 1] = quad.y; ct_b[base + 2] = quad.z; ct_b[base + 3] = quad.w;
+                    }
+                    _Pragma("clang loop unroll(full)")
+                    for (int i = 0; i < 2; ++i) {
+                        const device uint* wb = (i == 0) ? wbase0 : wbase1;
+                        _Pragma("clang loop unroll(full)")
+                        for (int r = 0; r < 2; ++r) {
+                            const device uint* wr = wb + ulong(r * 8) * W_ROW;
+                            if (BITS == 8) {
+                                const char4 quad = as_type<char4>(wr[k_off >> 2] ^ CENTER8);
+                                ct_a[r * 4] = quad.x; ct_a[r * 4 + 1] = quad.y; ct_a[r * 4 + 2] = quad.z; ct_a[r * 4 + 3] = quad.w;
+                            } else {
+                                const int bit0 = k_off * BITS;
+                                const int wi = bit0 >> 5;
+                                const int sh = bit0 & 31;
+                                const uint p = (sh + 4 * BITS <= 32) ? (wr[wi] >> sh)
+                                    : ((wr[wi] >> sh) | (wr[wi + 1] << (32 - sh)));
+                                ct_a[r * 4 + 0] = int8_t(p & MASK);
+                                ct_a[r * 4 + 1] = int8_t((p >> BITS) & MASK);
+                                ct_a[r * 4 + 2] = int8_t((p >> (2 * BITS)) & MASK);
+                                ct_a[r * 4 + 3] = int8_t((p >> (3 * BITS)) & MASK);
+                            }
+                        }
+                        if (sub == 0 && t == 0) { if (i == 0) op_set.run(ct_a, ct_b, acc0); else op_set.run(ct_a, ct_b, acc1); }
+                        else if (i == 0) op.run(ct_a, ct_b, acc0);
+                        else op.run(ct_a, ct_b, acc1);
+                    }
+                }
+            }
+        }
+        const device short* rrow = ra + ulong(g) * M_tok;
+        float r_g[2][4];
+        _Pragma("clang loop unroll(full)")
+        for (int h = 0; h < 2; ++h)
+            _Pragma("clang loop unroll(full)")
+            for (int c = 0; c < 4; ++c)
+                r_g[h][c] = float(rrow[carow[h][c]]);
+        float swv[2][2], bwv[2][2], cbv[2][2];
+        if (STAGED) {
+            const int gbase = g * BN;
+            swv[0][0] = float(meta_s[gbase + loc0]);     bwv[0][0] = float(meta_b[gbase + loc0]);
+            swv[0][1] = float(meta_s[gbase + loc0 + 8]); bwv[0][1] = float(meta_b[gbase + loc0 + 8]);
+            swv[1][0] = float(meta_s[gbase + loc1]);     bwv[1][0] = float(meta_b[gbase + loc1]);
+            swv[1][1] = float(meta_s[gbase + loc1 + 8]); bwv[1][1] = float(meta_b[gbase + loc1 + 8]);
+        } else {
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < 2; ++r) {
+                const ulong o0 = ulong(col_base + fm + r * 8) * G + g;
+                const ulong o1 = ulong(col_base + frag_step + fm + r * 8) * G + g;
+                swv[0][r] = float(sp[o0]); bwv[0][r] = float(bp[o0]);
+                swv[1][r] = float(sp[o1]); bwv[1][r] = float(bp[o1]);
+            }
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < 2; ++i)
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < 2; ++r)
+                cbv[i][r] = (BITS == 8) ? metal::fma(swv[i][r], 128.0f, bwv[i][r]) : bwv[i][r];
+        if (ROWWISE) {
+            _Pragma("clang loop unroll(full)")
+            for (int e = 0; e < 16; ++e) {
+                const int h = e >> 3, r = (e & 7) >> 2, c = e & 3;
+                cf[0][e] = metal::fma(swv[0][r], float(acc0[e]), metal::fma(cbv[0][r], r_g[h][c], cf[0][e]));
+                cf[1][e] = metal::fma(swv[1][r], float(acc1[e]), metal::fma(cbv[1][r], r_g[h][c], cf[1][e]));
+            }
+        } else {
+            const device float* srow_a = sa + ulong(g) * M_tok;
+            float s_g[2][4];
+            _Pragma("clang loop unroll(full)")
+            for (int h = 0; h < 2; ++h)
+                _Pragma("clang loop unroll(full)")
+                for (int c = 0; c < 4; ++c)
+                    s_g[h][c] = srow_a[carow[h][c]];
+            _Pragma("clang loop unroll(full)")
+            for (int e = 0; e < 16; ++e) {
+                const int h = e >> 3, r = (e & 7) >> 2, c = e & 3;
+                cf[0][e] = metal::fma(s_g[h][c], metal::fma(swv[0][r], float(acc0[e]), cbv[0][r] * r_g[h][c]), cf[0][e]);
+                cf[1][e] = metal::fma(s_g[h][c], metal::fma(swv[1][r], float(acc1[e]), cbv[1][r] * r_g[h][c]), cf[1][e]);
+            }
+        }
+    }
+    if (ROWWISE) {
+        float s_tok[2][4];
+        _Pragma("clang loop unroll(full)")
+        for (int h = 0; h < 2; ++h)
+            _Pragma("clang loop unroll(full)")
+            for (int c = 0; c < 4; ++c)
+                s_tok[h][c] = sa[carow[h][c]];
+        _Pragma("clang loop unroll(full)")
+        for (int e = 0; e < 16; ++e) {
+            const int h = e >> 3, c = e & 3;
+            cf[0][e] *= s_tok[h][c];
+            cf[1][e] *= s_tok[h][c];
+        }
+    }
+#ifdef UNSLOTH_CHECK_INT8_OUTPUT
+    bool finite = true;
+#endif
+    if (SWIGLU) {
+        _Pragma("clang loop unroll(full)")
+        for (int e = 0; e < 16; ++e) {
+            const int h = e >> 3, r = (e & 7) >> 2, c = e & 3;
+            const int m = row_lo + h * 16 + fn + c;
+            if (m < row_hi) {
+                const float g = cf[0][e], u = cf[1][e];
+                const float sig = g >= 0.0f ? 1.0f / (1.0f + metal::fast::exp(-g))
+                                            : (metal::fast::exp(g) / (1.0f + metal::fast::exp(g)));
+                const T value = T((g * sig) * u);
+                y[ulong(m) * H + col_base + fm + r * 8] = value;
+#ifdef UNSLOTH_CHECK_INT8_OUTPUT
+                finite &= (as_type<ushort>(value) & EXPONENT) != EXPONENT;
+#endif
+            }
+        }
+    } else {
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < 2; ++i)
+            _Pragma("clang loop unroll(full)")
+            for (int e = 0; e < 16; ++e) {
+                const int h = e >> 3, r = (e & 7) >> 2, c = e & 3;
+                const int m = row_lo + h * 16 + fn + c;
+                if (m < row_hi) {
+                    const T value = T(cf[i][e]);
+                    y[ulong(m) * N + col_base + i * 16 + fm + r * 8] = value;
+#ifdef UNSLOTH_CHECK_INT8_OUTPUT
+                    finite &= (as_type<ushort>(value) & EXPONENT) != EXPONENT;
+#endif
+                }
+            }
+    }
+#ifdef UNSLOTH_CHECK_INT8_OUTPUT
+    finite = simd_all(finite);
+    if (lane == 0)
+        valid[ulong(tile) * (NB * 4) + col_tile * 4 + sg] = finite;
+#endif
+"""
+
+INT8_QMM_PROBE_KEY = _source_probe_key("int8_qmm_v5", __file__, os.path.join(os.path.dirname(__file__), "inference.py"))
 # The dense kernel reading `lane_pack`'s layout: 32 rows of a group's codes, then their scales and biases.
 # A threadgroup's columns start a 32-row block, which `PT` T values per group advance.
 _INT8_QMM_PACKED = (
@@ -574,24 +1242,128 @@ def _int8_quantize_activations(x, group_size, bits, bounded = False):
         output_dtypes = [mx.int8, mx.float32, mx.bfloat16, mx.bfloat16, mx.bool_])
 
 
+_W8A8_QMM_PACKED = (
+    ("constexpr int G = K / GS;",
+     "constexpr int G = K / GS;\n    constexpr ulong CT = 32 * GS / sizeof(T), PT = CT + 64, PW = PT * sizeof(T) / 4;"),
+    ("const device uint* wbase = w + ulong(n_lane) * w_row;\n"
+     "    const device T* srow = scales + ulong(n_lane) * G;\n"
+     "    const device T* brow = biases + ulong(n_lane) * G;",
+     "const device uint* wbase = w + (WG - G) * PW + ulong(n_base / 32) * WG * PW;"),
+    ("const device uint* wr = wbase + ulong((q & 1) * 8 + (q >> 1) * 16) * w_row + g * WORDS;",
+     "const device uint* wr = wbase + ulong(g) * PW + ulong(fm + (q & 1) * 8 + (q >> 1) * 16) * WORDS;"),
+    ("const ulong off = ulong(r * 8 + i * 16) * G + g;\n"
+     "                swv[i][r] = float(srow[off]);\n"
+     "                bwv[i][r] = float(brow[off]);",
+     "const device T* spg = (const device T*)(wbase + ulong(g) * PW) + CT;\n"
+     "                swv[i][r] = float(spg[fm + r * 8 + i * 16]);\n"
+     "                bwv[i][r] = float(spg[32 + fm + r * 8 + i * 16]);"),
+)
+assert all(old in _W8A8_QMM_SOURCE for old, _ in _W8A8_QMM_PACKED)
+
+
+@functools.cache
+def _w8a8_qmm_kernels(packed = False, check_finite = False):
+    source = functools.reduce(lambda text, pair: text.replace(*pair), _W8A8_QMM_PACKED if packed else (), _W8A8_QMM_SOURCE)
+    return (mx.fast.metal_kernel(name = "unsloth_nax_w8a8_act",
+                                 input_names = ["x", "LIMIT"], output_names = ["qa", "sa", "ra", "valid"],
+                                 source = _W8A8_ACT_SOURCE),
+            mx.fast.metal_kernel(name = "unsloth_nax_w8a8_qmm" + "_packed" * packed + "_checked" * check_finite,
+                                 input_names = ["qa", "sa", "ra", "w", *(() if packed else ("scales", "biases"))],
+                                 output_names = ["y", *(("valid",) if check_finite else ())],
+                                 header = "#define UNSLOTH_CHECK_INT8_OUTPUT\n" * check_finite + _INT8_QMM_HEADER,
+                                 source = source))
+
+
+@functools.cache
+def _qxa8_gather_kernels(check_finite = False):
+    return (mx.fast.metal_kernel(name = "unsloth_nax_qxa8_act",
+                                 input_names = ["x", "LIMIT"], output_names = ["qa", "sa", "ra", "valid"],
+                                 source = _QXA8_ACT_SOURCE),
+            mx.fast.metal_kernel(name = "unsloth_nax_qxa8_gather" + "_checked" * check_finite,
+                                 input_names = ["qa", "sa", "ra", "w", "scales", "biases", "starts", "tiles", "rmap"],
+                                 output_names = ["y", *(("valid",) if check_finite else ())],
+                                 header = "#define UNSLOTH_CHECK_INT8_OUTPUT\n" * check_finite + _INT8_QMM_HEADER,
+                                 source = _QXA8_GATHER_SOURCE))
+
+
 def _int8_qmm(x, w, scales, biases, group_size, bits, simdgroups, starts = None, tiles = None, row_tiles = None,
-             token_rows = None, *, check_finite = False, bounded = False):
+             token_rows = None, *, check_finite = False, bounded = False, swiglu = False):
+    if not _int8_dtype_ok(x.dtype):
+        return None
+    gather = starts is not None
     M, K = x.shape if token_rows is None else (token_rows.shape[0], x.shape[1])
     N = w.shape[-2]
     rows_per_simdgroup, columns = simdgroups
+    packed = scales is None
+    if gather and not packed:
+        M_tok = x.shape[0]
+        rowwise = _int8_rowwise_default(True, bits, group_size, swiglu)
+        limit = mx.array(_INT8_BF16_OPERAND_LIMIT if bounded else float("inf"), mx.float32)
+        act_k, qmm_k = _qxa8_gather_kernels(check_finite)
+        qa, sa, ra, valid = act_k(
+            inputs = [x, limit], template = [("T", x.dtype), ("K", K), ("BITS", bits), ("GS", group_size), ("ROWWISE", rowwise)],
+            grid = (M_tok * 256, 1, 1), threadgroup = (256, 1, 1),
+            output_shapes = [(M_tok, K), (M_tok,) if rowwise else (K // group_size, M_tok), (K // group_size, M_tok), (M_tok, 8)],
+            output_dtypes = [mx.int8, mx.float32, mx.int16, mx.bool_])
+        mapped = token_rows is not None
+        staged = (K // group_size) <= 80
+        per_x = _SORTED_GATHER_TILES_PER_X
+        outputs, dtypes = [(M, N // 2 if swiglu else N)], [x.dtype]
+        extra = []
+        if check_finite:
+            outputs.append((-(-row_tiles // per_x) * per_x, (N // 64) * 4))
+            dtypes.append(mx.bool_)
+            extra.append(("EXPONENT", 0x7F80))
+        result = qmm_k(
+            inputs = [qa, sa, ra, w, scales, biases, starts, tiles, token_rows if mapped else starts],
+            template = [("T", x.dtype), ("K", K), ("BITS", bits), ("GS", group_size), ("GX", per_x),
+                        ("MAP", mapped), ("SWIGLU", swiglu), ("STAGED", staged), ("ROWWISE", rowwise), *extra],
+            grid = (per_x * 128, -(-row_tiles // per_x) * (N // 64), 1), threadgroup = (128, 1, 1),
+            output_shapes = outputs, output_dtypes = dtypes)
+        return result[0], (valid, *result[1:])
+    if not gather and bits == 8 and group_size in _INT8_QMM_GROUP_SIZES:
+        opt_rowwise, act_cache_key = _W8A8_CALL_OPTS.get()
+        rowwise = _int8_rowwise_default(False, bits, group_size) if opt_rowwise is None else opt_rowwise
+        row_tiles = -(-M // (32 * rows_per_simdgroup))
+        act_k, qmm_k = _w8a8_qmm_kernels(packed, check_finite)
+        slot = _W8A8_ACT_CACHE.get()
+        cached = slot[0] if slot is not None and act_cache_key is not None else None
+        if (cached is not None and cached[0] is act_cache_key and cached[1] == (M, K, group_size, x.dtype, bounded, rowwise)):
+            qa, sa, ra, valid = cached[2]
+        else:
+            limit = mx.array(_INT8_BF16_OPERAND_LIMIT if bounded else float("inf"), mx.float32)
+            qa, sa, ra, valid = act_k(
+                inputs = [x, limit], template = [("T", x.dtype), ("K", K), ("GS", group_size), ("ROWWISE", rowwise)],
+                grid = (M * 256, 1, 1), threadgroup = (256, 1, 1),
+                output_shapes = [(M, K), (M,) if rowwise else (K // group_size, M), (K // group_size, M), (M, 8)],
+                output_dtypes = [mx.int8, mx.float32, mx.int16, mx.bool_])
+            if slot is not None and act_cache_key is not None:
+                slot[0] = (act_cache_key, (M, K, group_size, x.dtype, bounded, rowwise), (qa, sa, ra, valid))
+        outputs, dtypes = [(M, N)], [x.dtype]
+        extra = [("WG", w.size * w.itemsize // (N * (group_size * bits // 8 + 4)))] if packed else []
+        if check_finite:
+            outputs.append((row_tiles, N // 32 * rows_per_simdgroup))
+            dtypes.append(mx.bool_)
+            extra.append(("EXPONENT", 0x7F80))
+        result = qmm_k(
+            inputs = [qa, sa, ra, w, *(() if packed else (scales, biases))],
+            template = [("T", x.dtype), ("K", K), ("GS", group_size), ("WM", rows_per_simdgroup),
+                        ("WN", columns), ("ROWWISE", rowwise), *extra],
+            grid = (row_tiles * 32 * rows_per_simdgroup * columns, N // (32 * columns), 1),
+            threadgroup = (32 * rows_per_simdgroup * columns, 1, 1),
+            output_shapes = outputs, output_dtypes = dtypes)
+        return result[0], (valid, *result[1:])
     qa, sa, uh, ul, valid = _int8_quantize_activations(x, group_size, bits, bounded)
-    gather = starts is not None
     if not gather:
         starts = tiles = mx.zeros((1,), mx.int32)
         row_tiles = -(-M // (32 * rows_per_simdgroup))
     mapped = token_rows is not None
-    packed = scales is None
     layout = [("WG", w.size * w.itemsize // (N * (group_size * bits // 8 + 4)))] if packed else []
     outputs, dtypes = [(M, N)], [x.dtype]
     if check_finite:
         outputs.append((row_tiles, N // 32 * rows_per_simdgroup))
         dtypes.append(mx.bool_)
-        layout.append(("EXPONENT", 0x7C00 if x.dtype == mx.float16 else 0x7F80))
+        layout.append(("EXPONENT", 0x7F80))
     result = _int8_qmm_kernels(packed, check_finite)[1](
         inputs = [qa, sa, uh, ul, w, *(() if packed else (scales, biases)), starts, tiles, token_rows if mapped else starts],
         template = [("T", x.dtype), ("K", K), ("BITS", bits), ("GS", group_size),
@@ -630,7 +1402,7 @@ def _differentiable_qmm(group_size, bits, gather, int8 = True, swiglu = False):
         if not int8:
             return _sorted_gather_qmm(x, w, scales, biases, group_size, bits, *indices, swiglu = swiglu)
         if gather:
-            return _int8_gather_qmm(x, w, scales, biases, group_size, bits, *indices)
+            return _int8_gather_qmm(x, w, scales, biases, group_size, bits, *indices, swiglu = swiglu)
         return _int8_qmm(x, w, scales, biases, group_size, bits, _INT8_QMM_SIMDGROUPS[bits])
 
     @routed.vjp
@@ -643,29 +1415,43 @@ def _differentiable_qmm(group_size, bits, gather, int8 = True, swiglu = False):
     return routed
 
 
-def _int8_project(x, w, scales, biases, bits, args, fallback):
+def _int8_dtype_ok(dtype):
+    """All int8-activation NAX routes are BF16-only; FP16 activations can overflow representable outputs."""
+    return dtype == mx.bfloat16
+
+
+def _int8_project(x, w, scales, biases, bits, args, fallback, swiglu = False, rowwise = None, act_cache_key = None):
     from .inference import _checked_int8_result
 
     group_size = x.shape[-1] // scales.shape[-1]
-    result = _differentiable_qmm(group_size, bits, bool(args))(x, w, scales, biases, *args)
+    if not _int8_dtype_ok(x.dtype):
+        return _stock_qmm(x, w, scales, biases, group_size, bits, *args, swiglu = swiglu) if fallback else None
+    routed = (_differentiable_qmm(group_size, bits, bool(args), True, True) if swiglu
+              else _differentiable_qmm(group_size, bits, bool(args)))
+    token = _W8A8_CALL_OPTS.set((rowwise, act_cache_key)) if (rowwise is not None or act_cache_key is not None) else None
+    try:
+        result = routed(x, w, scales, biases, *args)
+    finally:
+        if token is not None:
+            _W8A8_CALL_OPTS.reset(token)
     value = _checked_int8_result(result)
     if value is None and fallback:
-        return _stock_qmm(x, w, scales, biases, group_size, bits, *args)
+        return _stock_qmm(x, w, scales, biases, group_size, bits, *args, swiglu = swiglu)
     return value
 
 
-def int8_qmm(x, w, scales, biases, bits, *, fallback = True):
-    """`quantized_matmul(x, w, scales, biases, transpose=True)` for 2-D x with int8 activations; group size is implied
-    by scales; x, scales and biases must be float16 or bfloat16."""
-    return _int8_project(x, w, scales, biases, bits, (), fallback)
+def int8_qmm(x, w, scales, biases, bits, *, fallback = True, rowwise = None, act_cache_key = None):
+    """`quantized_matmul(x, w, scales, biases, transpose=True)` for 2-D bfloat16 x with int8 activations; group size is
+    implied by scales; float16 inputs return stock output when `fallback=True`, else None."""
+    return _int8_project(x, w, scales, biases, bits, (), fallback, rowwise = rowwise, act_cache_key = act_cache_key)
 
 
-def int8_gather_qmm(x, w, scales, biases, indices, bits, token_rows = None, *, fallback = True):
-    """`gather_qmm` with sorted expert indices for x [T, K] and int8 activations, returns [T, N]; x, scales, biases are
-    float16/bfloat16; `token_rows` maps row i to `x[token_rows[i]]`, so each row of x is quantized once however many
-    experts route to it."""
+def int8_gather_qmm(x, w, scales, biases, indices, bits, token_rows = None, *, fallback = True, swiglu = False):
+    """`gather_qmm` with sorted expert indices for bfloat16 x [T, K] and int8 activations, returns [T, N] (or [T, N // 2]
+    with fused SwiGLU across supported affine bits/group sizes); float16 returns stock or None; `token_rows` maps row i
+    to `x[token_rows[i]]`, so each row of x is quantized once however many experts route to it."""
     args = (indices,) if token_rows is None else (indices, token_rows)
-    return _int8_project(x, w, scales, biases, bits, args, fallback)
+    return _int8_project(x, w, scales, biases, bits, args, fallback, swiglu = swiglu)
 
 
 def _expert_tiles(indices, E, rows):
@@ -678,8 +1464,11 @@ def _expert_tiles(indices, E, rows):
     return starts, tiles, indices.shape[0] // rows + min(E, indices.shape[0])
 
 
-def _int8_gather_qmm(x, w, scales, biases, group_size, bits, indices, token_rows = None):
-    starts, tiles, row_tiles = _expert_tiles(indices, w.shape[0], 32 * _INT8_GATHER_QMM_SIMDGROUPS[bits][0])
+def _int8_gather_qmm(x, w, scales, biases, group_size, bits, indices, token_rows = None, *, swiglu = False):
+    starts, tiles, row_tiles = _expert_tiles(indices, w.shape[0], 64)
+    if swiglu:
+        return _int8_qmm(x, w, scales, biases, group_size, bits, _INT8_GATHER_QMM_SIMDGROUPS[bits], starts, tiles,
+                         row_tiles, token_rows, swiglu = True)
     return _int8_qmm(x, w, scales, biases, group_size, bits, _INT8_GATHER_QMM_SIMDGROUPS[bits], starts, tiles,
                      row_tiles, token_rows)
 
@@ -699,45 +1488,77 @@ def int8_prefill_min_rows(N, K):
     return _INT8_PREFILL_MIN_ROWS if _INT8_PREFILL_MIN_N <= N <= _INT8_PREFILL_MAX_N and K >= _INT8_PREFILL_MIN_K else 0
 
 
+_INT8_PREFILL_W8A8_MIN_N = 384
+_INT8_PREFILL_W8A8_MIN_K = _INT8_PREFILL_MIN_K
+
+
+def int8_prefill_dense_min_rows(N, K, bits, group_size = 64):
+    """Row minimum for a dense projection; W8A8 uses the Stage-A amortization product N * K."""
+    low = int8_prefill_min_rows(N, K)
+    if low:
+        return low
+    min_work = _INT8_PREFILL_MIN_N * _INT8_PREFILL_MIN_K
+    if (bits == 8 and group_size in _INT8_QMM_GROUP_SIZES
+            and _INT8_PREFILL_W8A8_MIN_N <= N <= _INT8_PREFILL_MAX_N
+            and K >= _INT8_PREFILL_W8A8_MIN_K and N * K >= min_work):
+        return _INT8_PREFILL_MIN_ROWS
+    return 0
+
+
 def int8_prefill_expert_min_rows(E, bits, per_token = False):
     """Fewest sorted rows per call where the gathered int8 route measured faster (0 if none); `per_token` selects the
     variant whose rows read one quantized copy per token."""
     return _INT8_PREFILL_EXPERT_ROWS.get(bits, (0, 0))[not per_token] * E
 
 
+def int8_gather_beats_a16(N, K, bits, per_token):
+    """Whether QxA8 gather amortizes Stage-A quantization and per-step unpack over A16 sorted gather."""
+    if per_token:
+        return True
+    if bits & 1:
+        return False
+    return N * K >= _INT8_PREFILL_MIN_N * _INT8_PREFILL_MIN_K
+
+
 def probe_int8_qmm():
     """Subprocess probe of the int8 kernels: bit widths, full and ragged row tiles (per expert, with empty experts), two
-    column tile counts, every group size, dense, gathered and token-mapped, bf16 and fp16."""
-    for dtype in (mx.bfloat16, mx.float16):
-        for bits in _INT8_QMM_BITS:
-            for (N, K), group_size in itertools.product(((384, 512), (320, 256)), _INT8_QMM_GROUP_SIZES):
-                w = mx.random.normal((4, N, K), key = mx.random.key(group_size)) * 0.05
-                w, scales, biases = mx.quantize(w.astype(dtype), group_size = group_size, bits = bits)
-                for M in (64, 70):
-                    x = mx.random.normal((M, K), key = mx.random.key(M)).astype(dtype)
-                    indices = mx.array([0] * (M - 6) + [2] * 6, mx.uint32)
-                    tokens = mx.random.randint(0, M, (M,), key = mx.random.key(3)).astype(mx.uint32)
-                    for got, native in (
-                            (int8_qmm(x, w[0], scales[0], biases[0], bits, fallback = False),
-                             mx.quantized_matmul(x, w[0], scales[0], biases[0], transpose = True,
-                                                 group_size = group_size, bits = bits)),
-                            (int8_gather_qmm(x, w, scales, biases, indices, bits, fallback = False),
-                             mx.gather_qmm(x[:, None], w, scales, biases, rhs_indices = indices, transpose = True,
-                                           group_size = group_size, bits = bits, sorted_indices = True)[:, 0]),
-                            (int8_gather_qmm(x, w, scales, biases, indices, bits, tokens, fallback = False),
-                             mx.gather_qmm(x[tokens][:, None], w, scales, biases, rhs_indices = indices,
-                                           transpose = True, group_size = group_size, bits = bits,
-                                           sorted_indices = True)[:, 0])):
-                        assert got is not None, f"int8 probe launch declined for {dtype} q{bits} g{group_size} {M}x{K}x{N}"
-                        native = native.astype(mx.float32)
-                        error = mx.abs(got.astype(mx.float32) - native).max().item()
-                        assert error <= 0.05 * mx.abs(native).max().item(), (bits, group_size, M, error)
+    column tile counts, every group size, dense, gathered and token-mapped, bf16."""
+    dtype = mx.bfloat16
+    for bits in _INT8_QMM_BITS:
+        for (N, K), group_size in itertools.product(((384, 512), (320, 256)), _INT8_QMM_GROUP_SIZES):
+            w = mx.random.normal((4, N, K), key = mx.random.key(group_size)) * 0.05
+            w, scales, biases = mx.quantize(w.astype(dtype), group_size = group_size, bits = bits)
+            for M in (64, 70):
+                x = mx.random.normal((M, K), key = mx.random.key(M)).astype(dtype)
+                indices = mx.array([0] * (M - 6) + [2] * 6, mx.uint32)
+                tokens = mx.random.randint(0, M, (M,), key = mx.random.key(3)).astype(mx.uint32)
+                ref_gu = mx.gather_qmm(x[tokens][:, None], w, scales, biases, rhs_indices = indices,
+                                       transpose = True, group_size = group_size, bits = bits,
+                                       sorted_indices = True)[:, 0]
+                g_ref, u_ref = mx.split(ref_gu, 2, axis = -1)
+                pairs = [
+                    (int8_qmm(x, w[0], scales[0], biases[0], bits, fallback = False),
+                     mx.quantized_matmul(x, w[0], scales[0], biases[0], transpose = True,
+                                         group_size = group_size, bits = bits)),
+                    (int8_gather_qmm(x, w, scales, biases, indices, bits, fallback = False),
+                     mx.gather_qmm(x[:, None], w, scales, biases, rhs_indices = indices, transpose = True,
+                                   group_size = group_size, bits = bits, sorted_indices = True)[:, 0]),
+                    (int8_gather_qmm(x, w, scales, biases, indices, bits, tokens, fallback = False), ref_gu),
+                    (int8_gather_qmm(x, w, scales, biases, indices, bits, tokens, fallback = False, swiglu = True),
+                     (g_ref * mx.sigmoid(g_ref)) * u_ref),
+                ]
+                for got, native in pairs:
+                    assert got is not None, f"int8 probe launch declined for {dtype} q{bits} g{group_size} {M}x{K}x{N}"
+                    native = native.astype(mx.float32)
+                    error = mx.abs(got.astype(mx.float32) - native).max().item()
+                    assert error <= 0.05 * mx.abs(native).max().item(), (bits, group_size, M, error)
 
 
 # Bit-identical to MLX's sorted NAX gather (same ops, same K order), only the schedule differs; MAP reads row i from row `rmap[i]` of x.
 _SORTED_GATHER_BITS = (2, 3, 4, 5, 6, 8)
 _SORTED_GATHER_GROUP_SIZES = (32, 64, 128)
 _SORTED_GATHER_TILE = 64
+_SORTED_GATHER_TALL_TILE = 96
 _SORTED_GATHER_TILES_PER_X = 32
 # What `mx.fast.metal_kernel` already prepends to a kernel.
 _MLX_KERNEL_PREAMBLE = ("utils.h", "bf16.h", "bf16_math.h", "complex.h", "defines.h", "logging.h")
@@ -761,10 +1582,11 @@ _SORTED_GATHER_SOURCE = """
         const int mid = (lo + hi) / 2;
         if (tiles[mid] <= tile) lo = mid; else hi = mid;
     }
-    const int row_lo = starts[lo] + (tile - tiles[lo]) * 64;
-    const int rows = min(64, starts[lo + 1] - row_lo);
+    const int row_lo = starts[lo] + (tile - tiles[lo]) * TR;
+    const int rows = min(TR, starts[lo + 1] - row_lo);
     const int col = int(threadgroup_position_in_grid.y % NB) * (SWIGLU ? 32 : 64);
     const int tm = int(simd / 2) * 32;   // the simdgroup's 32 x 32 block of the tile
+    const bool loads = TR == 64 || simd < 4;   // four simdgroups stage the 64-column weight tile
     const int tn = int(simd % 2) * 32;
 
     // Each thread dequantizes 32 codes of one weight row per K step.
@@ -832,12 +1654,14 @@ _SORTED_GATHER_SOURCE = """
     acc[0].clear();
     acc[1].clear();
 
-    fetch(0);
-    put(0, 0);
+    if (loads) {
+        fetch(0);
+        put(0, 0);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int step = 0; step < STEPS; ++step) {
         const bool more = step + 1 < STEPS;
-        if (more) fetch(step + 1);
+        if (more && loads) fetch(step + 1);
         const threadgroup T* wt = tgw + (step & 1) * (64 * LD) + tn * LD;
         for (int kk = 0; kk < 64; kk += 32) {
             mlx::steel::NAXTile<T, 2, 2> wtile;
@@ -857,7 +1681,7 @@ _SORTED_GATHER_SOURCE = """
                                             metal::bool_constant<true>{});
             }
         }
-        if (more) put(step + 1, (step + 1) & 1);
+        if (more && loads) put(step + 1, (step + 1) & 1);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (SWIGLU) {
@@ -964,19 +1788,26 @@ def sorted_gather_qmm(x, w, scales, biases, indices, bits, token_rows = None, sw
     return routed(x, w, scales, biases, indices, token_rows)
 
 
+def _sorted_gather_tile_rows(K, rows, experts):
+    # A 96-row tile (six simdgroups, four staging the weights) amortizes each dequantized weight tile over more rows;
+    # it pays once K is deep and experts average a full 64-row tile, and loses on short or sparse routing.
+    return _SORTED_GATHER_TALL_TILE if K >= 2048 and rows >= _SORTED_GATHER_TILE * experts else _SORTED_GATHER_TILE
+
+
 def _sorted_gather_qmm(x, w, scales, biases, group_size, bits, indices, token_rows = None, *, swiglu = False):
     N, K = w.shape[1], x.shape[1]
     if not sorted_gather_qmm_supported(N, K, group_size, bits, "affine") or (swiglu and N % 2):
         raise ValueError(f"unsupported sorted_gather_qmm shape: N={N}, K={K}, gs={group_size}, bits={bits}")
-    starts, tiles, row_tiles = _expert_tiles(indices, w.shape[0], _SORTED_GATHER_TILE)
+    rows = _sorted_gather_tile_rows(K, indices.shape[0], w.shape[0])
+    starts, tiles, row_tiles = _expert_tiles(indices, w.shape[0], rows)
     mapped = token_rows is not None
     per_x = _SORTED_GATHER_TILES_PER_X
     nb = -(-N // 64)
     return _sorted_gather_kernel()(
         inputs = [x, w, scales, biases, starts, tiles, token_rows if mapped else starts],
         template = [("T", x.dtype), ("K", K), ("GS", group_size), ("BITS", bits), ("GX", per_x),
-                    ("MAP", mapped), ("SWIGLU", swiglu)],
-        grid = (per_x * 32, -(-row_tiles // per_x) * nb * 2, 2), threadgroup = (32, 2, 2),
+                    ("MAP", mapped), ("SWIGLU", swiglu), ("TR", rows)],
+        grid = (per_x * 32, -(-row_tiles // per_x) * nb * 2, rows // 32), threadgroup = (32, 2, rows // 32),
         output_shapes = [(indices.shape[0], N // 2 if swiglu else N)], output_dtypes = [x.dtype])[0]
 
 
@@ -998,12 +1829,15 @@ def probe_sorted_gather_qmm():
     assert _sorted_gather_kernel(), "the installed MLX ships no kernel headers"
     for dtype in (mx.bfloat16, mx.float16):
         for bits in _SORTED_GATHER_BITS:
-            for (N, K), group_size in itertools.product(((128, 256), (96, 384)), _SORTED_GATHER_GROUP_SIZES):
+            for (N, K), group_size in itertools.product(((128, 256), (96, 384), (128, 2048)), _SORTED_GATHER_GROUP_SIZES):
                 w = mx.random.normal((40, N, K), key = mx.random.key(group_size)) * 0.05
                 w, scales, biases = mx.quantize(w.astype(dtype), group_size = group_size, bits = bits)
                 counts = [70, 0, 5, 33, 64, 17, 140, 11] + [9] * 32
+                if K >= 2048:   # rows enough for the 96-row tile
+                    counts = [5 * count for count in counts]
                 indices = mx.array([e for e, count in enumerate(counts) for _ in range(count)], mx.uint32)
                 M = indices.shape[0]
+                assert (_sorted_gather_tile_rows(K, M, len(counts)) == _SORTED_GATHER_TALL_TILE) == (K >= 2048)
                 x = mx.random.normal((M, K), key = mx.random.key(M)).astype(dtype)
                 tokens = mx.random.randint(0, M, (M,), key = mx.random.key(3)).astype(mx.uint32)
                 for rows, token_rows in ((x, None), (x[tokens], tokens)):

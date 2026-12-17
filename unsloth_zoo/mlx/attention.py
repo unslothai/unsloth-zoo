@@ -683,8 +683,7 @@ _SELECT_KEYS_SOURCE = _SELECT_SOURCE.replace(
 )
 assert "order_keys" in _SELECT_KEYS_SOURCE and "row_scores" not in _SELECT_KEYS_SOURCE and "scratch" not in _SELECT_KEYS_SOURCE
 
-# On long index rows use 12/10/10 bits. Keep the first digit's candidates during the second scan
-# so the last digit usually needs no device reads. Ranking still uses the original block order.
+# 12/10/10-bit digits on long index rows; keeping the first digit's candidates lets the last digit usually skip device reads. Ranking still uses the original block order.
 _SELECT_LONG_KEYS_SOURCE = _SELECT_KEYS_SOURCE[:_SELECT_KEYS_SOURCE.index("    threadgroup atomic_uint hist")] + """
     const device uint* keys = order_keys + size_t(row) * nb;
     threadgroup uint sg_ties[G][NSG], sg_hits[G][NSG];

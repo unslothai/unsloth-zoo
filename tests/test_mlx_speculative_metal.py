@@ -6167,3 +6167,14 @@ def test_the_engine_times_each_round_to_the_next_plan(qwen):
     from unsloth_zoo.mlx.generate import SamplingParams
     _, _, engine = _run(*qwen, 24, controller := _rounds_only(), SamplingParams())
     assert controller.round_overhead and engine._round_started is None
+
+
+def test_qwen4_verify_speculative_engine_keeps_invariant_and_batch_rounds_with_int8_prefill(qwen4, monkeypatch):
+    from unsloth_zoo.mlx import generate as G, inference as I, nax, speculative as S
+    model, lm, native_type = qwen4[0], qwen4[0].language_model, type(qwen4[0].language_model)
+    for k, v in (("nax_available", lambda: True), ("kernel_probe_passed", lambda *a: True), ("_INT8_PREFILL_MIN_N", 0), ("_INT8_PREFILL_MIN_K", 0)): monkeypatch.setattr(nax, k, v)
+    with G.generation_mode(model, call = ("batch", "speculative"), int8_prefill = False): e_off = S.SpeculativeEngine(model, _rounds_only())
+    with G.generation_mode(model, call = ("batch", "speculative"), int8_prefill = True):
+        assert I._INT8_PREFILL_CHECKS.get() is True and type(lm) is native_type and type(lm).__module__ == native_type.__module__
+        e_on = S.SpeculativeEngine(model, _rounds_only())
+    assert (e_off._invariant, e_off._batch_rounds) == (e_on._invariant, e_on._batch_rounds) == (True, True)

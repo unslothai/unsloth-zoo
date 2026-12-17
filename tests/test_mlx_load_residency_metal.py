@@ -1044,7 +1044,7 @@ def test_offloaded_experts_take_the_nax_expert_routes(tmp_path, monkeypatch, int
         monkeypatch.setattr(nax, "sorted_gather_qmm", stand_in)
         monkeypatch.setattr(nax, "int8_gather_qmm", stand_in)
         # The int8 check compares against int8-rounded activations, which the stock stand-in does not use.
-        monkeypatch.setattr(inference, "_nax_int8_qmm_matches_native", lambda *args: True)
+        monkeypatch.setattr(inference, "_nax_int8_qmm_matches_native", lambda *args, **kwargs: True)
     stock = _lazy_copy(lambda: _moe("lm", hidden = 128), str(tmp_path))
     # Within the slots: too few routes per expert for the full table's sorted kernel, then enough; over the slots.
     calls = [(mx.random.normal((1, n, 512), key = mx.random.key(n)).astype(mx.bfloat16), _routes((1, n), n, among))
@@ -1062,6 +1062,7 @@ def test_offloaded_experts_take_the_nax_expert_routes(tmp_path, monkeypatch, int
     monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
     monkeypatch.setattr(nax, "_SORTED_GATHER_ROWS", {4: (4, 1000)})
     monkeypatch.setattr(nax, "_INT8_PREFILL_EXPERT_ROWS", {4: (4, 4)})
+    monkeypatch.setattr(nax, "int8_gather_beats_a16", lambda *args: True)
     for verified in ("_NAX_SORTED_GATHER_VERIFIED", "_NAX_INT8_QMM_VERIFIED"):
         monkeypatch.setattr(inference, verified, {})
     with inference.nax_quantized_linear(model, int8):

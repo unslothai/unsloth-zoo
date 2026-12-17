@@ -2778,6 +2778,8 @@ def _repacked_qmm_staged_start(N, K, group_size):
 
 
 def _repacked_int8_qmm(flat, tile, group_size, bits, *, record = True, check_finite = False, bounded = False):
+    if not nax._int8_dtype_ok(flat.dtype):
+        return None
     weight = tile.reshape(tile.shape[0], -1)
     key = ("dense", weight.shape[0], flat.shape[-1], group_size, bits, flat.dtype)
     if record and not matmul.record_packed_launch(nax._int8_qmm, flat.dtype, group_size, *((bits,) if bits != 4 else ()),
@@ -2792,6 +2794,8 @@ def _repacked_int8_qmm(flat, tile, group_size, bits, *, record = True, check_fin
 def repacked_prefill_qmm(reader, group_size, *, record = True, bits = 4, check_finite = False, bounded = False):
     """A packed prefill product, or None if its stock runtime verdict declined it."""
     def project(x, tile):
+        if reader == "int8" and x.ndim >= 3 and x.shape[-2] == 1:
+            return None
         flat = mx.stop_gradient(x).reshape(-1, x.shape[-1])
         if reader == "int8":
             y = inference._checked_int8_result(_repacked_int8_qmm(flat, tile, group_size, bits, record = record,
@@ -2840,7 +2844,8 @@ def _int8_sample_inputs(k, group_size, bits, dtype, session):
     if session is not None and key in session.int8_inputs:
         return session.int8_inputs[key]
     x = mx.random.normal((_PREFILL_SAMPLE_ROWS, k), key = mx.random.key(k)).astype(dtype)
-    rows, rounded, abs_rounded, quant_ok = inference._nax_int8_quantized_sample(x, group_size, bits)
+    rowwise = nax._int8_rowwise_default(False, bits, group_size)
+    rows, rounded, abs_rounded, quant_ok = inference._nax_int8_quantized_sample(x, group_size, bits, rowwise = rowwise)
     mx.eval(x, rows, rounded, abs_rounded, quant_ok)
     entry = x, rows, rounded, abs_rounded, bool(quant_ok.item())
     if session is not None:
@@ -2849,7 +2854,8 @@ def _int8_sample_inputs(k, group_size, bits, dtype, session):
 
 
 def _int8_check_exprs(tile, stock, n, k, group_size, bits, dtype, mode, session):
-    if (not nax.int8_prefill_min_rows(n, k) or not nax.int8_qmm_supported(n, k, group_size, bits, mode)
+    if (not nax.int8_prefill_dense_min_rows(n, k, bits, group_size) or not nax.int8_qmm_supported(n, k, group_size, bits, mode)
+            or not nax._int8_dtype_ok(dtype)
             or not nax.kernel_probe_passed(nax.INT8_QMM_PROBE_KEY, nax.__name__, "probe_int8_qmm")):
         return None
     x, rows, rounded, abs_rounded, quant_ok = _int8_sample_inputs(k, group_size, bits, dtype, session)
@@ -3813,14 +3819,16 @@ class RepackedLinear(RepackedAffineProjection, nn.QuantizedLinear):
                         if st_got is None or st_ref is None:
                             return None
                         wide_eqs.append(_equal_bits(st_got, st_ref, mx.uint32))
-                i8_got = repacked_prefill_qmm("int8", gs, record = False, bits = bits)(wide, tile)
-                i8_ref = nax.int8_qmm(wide, *arrays, bits)
-                if i8_got is None or i8_ref is None:
-                    return None
-                wide_eqs.append(_equal_bits(i8_got, i8_ref, mx.uint32))
-                mx.eval(*wide_eqs)
-                if not all(eq.item() for eq in wide_eqs):
-                    return None
+                if nax._int8_dtype_ok(scales.dtype):
+                    i8_got = repacked_prefill_qmm("int8", gs, record = False, bits = bits)(wide, tile)
+                    i8_ref = nax.int8_qmm(wide, *arrays, bits)
+                    if i8_got is None or i8_ref is None:
+                        return None
+                    wide_eqs.append(_equal_bits(i8_got, i8_ref, mx.uint32))
+                if wide_eqs:
+                    mx.eval(*wide_eqs)
+                    if not all(eq.item() for eq in wide_eqs):
+                        return None
             if not install_verify():
                 return None
             q = cls(tile, scales.dtype, p.get("bias"), group_size = gs, bits = bits, _evaluated = True)

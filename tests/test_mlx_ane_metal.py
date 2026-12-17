@@ -650,6 +650,11 @@ def test_repacked_ane_gpu_remainder_exact_suffix(group, bits):
             assert mx.array_equal(remainder(x, tile, int8=True).view(mx.uint16), expected.view(mx.uint16)).item()
             with inference.forward_tokens(1):
                 assert mx.array_equal(remainder(x, tile, int8=True).view(mx.uint16), remainder(x, tile).view(mx.uint16)).item()
+            if dtype == mx.bfloat16 and bits == 8:
+                xr = mx.where(mx.arange(k)[None] == 0, mx.array(1024.0, dtype), mx.where(mx.arange(k)[None] == group, mx.array(2.0, dtype), mx.zeros((41, k), dtype)))
+                got_r = remainder(xr, tile, int8=True)
+                assert mx.array_equal(got_r.view(mx.uint16), nax.int8_qmm(xr, w[:, start * bits // 32:], scales[:, start // group:], biases[:, start // group:], bits, rowwise=True).view(mx.uint16)).item()
+                assert not mx.array_equal(got_r.view(mx.uint16), nax.int8_qmm(xr, w[:, start * bits // 32:], scales[:, start // group:], biases[:, start // group:], bits, rowwise=False).view(mx.uint16)).item()
 
 
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
@@ -679,13 +684,13 @@ def test_ane_repacked_int8_remainder_retries_on_unsafe_input(dtype, monkeypatch)
         assert expected[-1, -1].item() == (65472 if dtype == mx.float16 else 2.0 ** -116)
         with inference.nax_quantized_linear(mlp, int8_prefill=True):
             route = ane._route(mlp, tile)
-            assert route == "int8/stock/stock"
+            assert route == ("stock/stock/stock" if dtype == mx.float16 else "int8/stock/stock")
             with patch.object(nax, "_int8_qmm", wraps=nax._int8_qmm) as launch:
                 assert mx.array_equal(split(x, route), expected).item()
-                assert launch.call_count == 1
+                assert launch.call_count == (0 if dtype == mx.float16 else 1)
                 inference._NAX_INT8_QMM_VERIFIED[("dense", k, k, 64, 4, dtype)] = False
                 assert mx.array_equal(split(x / 4, route), split(x / 4, "stock/stock/stock")).item()
-                assert launch.call_count == 1
+                assert launch.call_count == (0 if dtype == mx.float16 else 1)
     finally:
         split.close()
 
