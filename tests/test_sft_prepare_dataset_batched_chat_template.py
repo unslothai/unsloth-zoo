@@ -151,8 +151,7 @@ def test_prompt_completion_rows_decode_json_string_tools():
 
 @pytest.mark.parametrize("streaming", [False, True])
 def test_prompt_completion_rows_drop_arrow_none_keys(streaming):
-    """Arrow pads a key one message has (tool_calls) with None in every other message; Llama 3's template tests
-    `'tool_calls' in message` and then takes its length. The messages branch already strips the None keys."""
+    """Arrow pads tool_calls with None in other messages; Llama 3's template takes len() of any present key."""
     try:
         tokenizer = transformers.AutoTokenizer.from_pretrained("trl-internal-testing/tiny-LlamaForCausalLM-3.2")
     except Exception as e:
@@ -173,8 +172,7 @@ def test_prompt_completion_rows_drop_arrow_none_keys(streaming):
 
 
 def test_prompt_completion_vlm_rows_wrap_string_content():
-    """Processor templates index content parts; prompt / completion rows with plain string content must tokenize
-    like the messages branch, which wraps them into text parts."""
+    """Processor templates index content parts: plain string content must be wrapped, as in the messages branch."""
     try:
         processor = transformers.AutoProcessor.from_pretrained("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration")
     except Exception as e:
