@@ -93,6 +93,7 @@ from transformers.pytorch_utils import Conv1D
 import json
 import ntpath
 import os
+import sys
 import posixpath
 import re
 import stat
@@ -799,10 +800,13 @@ def _dequantize_packed_nvfp4_linear(module: torch.nn.Module) -> torch.Tensor:
         packed = packed.to(target_device)
     if global_scale.device != target_device:
         global_scale = global_scale.to(target_device)
-    try:
-        from unsloth.kernels.nvfp4 import nvfp4_dequantize as _unsloth_nvfp4_dequantize
-    except Exception:
-        _unsloth_nvfp4_dequantize = None
+    _unsloth_nvfp4_dequantize = None
+    # Only once Unsloth is loaded: importing it here would patch transformers mid-save.
+    if "unsloth" in sys.modules:
+        try:
+            from unsloth.kernels.nvfp4 import nvfp4_dequantize as _unsloth_nvfp4_dequantize
+        except Exception:
+            _unsloth_nvfp4_dequantize = None
     if _unsloth_nvfp4_dequantize is not None:
         return _unsloth_nvfp4_dequantize(packed, scale, global_scale, dtype)
     rows, half = packed.shape
