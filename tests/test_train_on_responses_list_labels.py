@@ -191,7 +191,6 @@ def test_prepadded_response_intersects_existing_labels():
 def test_response_mask_preserves_trl_supervision(completion_only, remove_unused):
     from types import SimpleNamespace
 
-    # TRL before masks were folded into labels at prepare time.
     class DataCollatorForLanguageModeling:
         __module__ = "trl.trainer.sft_trainer"
         completion_only_loss = completion_only
