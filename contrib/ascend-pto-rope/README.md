@@ -42,6 +42,10 @@ position IDs. It leaves multi-token prefill, training, and unsupported
 calls on the original function. The default is off. Unset `UNSLOTH_PTO_ROPE`
 and start a fresh process to disable it.
 
+For Transformers builds that wrap RoPE with `kernels`, the patch targets
+only the recognized Python fallback. A kernel selected for an individual
+attention layer still takes precedence. Unknown wrappers are left intact.
+
 ## Tensor contract
 
 Under disabled gradient recording, `unsloth_pto_rope.try_rope(q, k, cos, sin)`

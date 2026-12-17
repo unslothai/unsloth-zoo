@@ -234,3 +234,85 @@ def test_regenerated_attention_uses_its_own_globals(configured, monkeypatch):
     for dim, actual in ((1, fallback), (2, alternate)):
         expected = saved(q, k, cos, sin, dim)
         assert all(torch.equal(x, y) for x, y in zip(expected, actual))
+
+
+@pytest.mark.parametrize("regenerated", [False, True])
+def test_kernel_module_keeps_per_layer_overrides(configured, monkeypatch, regenerated):
+    kernels = pytest.importorskip("kernels", minversion = "0.19.1")
+    from types import MethodType
+
+    modules, backend = configured
+    module = modules["qwen3"]
+    raw = module.apply_rotary_pos_emb
+    exported = kernels.use_kernel_forward_from_hub("rotary_pos_emb")(raw)
+    module.apply_rotary_pos_emb = exported
+
+    if regenerated:
+        generated = ModuleType("unsloth_compiled_module_qwen3")
+        generated.torch = torch
+        generated.apply_rotary_pos_emb = exported
+        generated.rotate_half = FunctionType(rotate_half.__code__, vars(generated))
+        module.rotate_half = generated.rotate_half
+        monkeypatch.setitem(sys.modules, generated.__name__, generated)
+
+    @kernels.use_kernelized_func(exported)
+    class Attention(torch.nn.Module):
+        def forward(self, *args):
+            return module.apply_rotary_pos_emb(*args)
+
+    layer = Attention()
+    other = Attention()
+    calls = []
+    local = other._kernel_funcs["rotary_pos_emb"]
+    local.forward = MethodType(lambda self, *args: "custom", local)
+    handle = exported.register_forward_pre_hook(lambda *args: calls.append(1))
+    try:
+        patch_ascend_pto_rope()
+        first = type(exported).forward
+        patch_ascend_pto_rope()
+        assert type(exported).forward is first
+        assert module.apply_rotary_pos_emb is exported
+        q = torch.randn(1, 4, 1, 64, dtype = torch.bfloat16)
+        cos = sin = torch.ones(1, 1, 64, dtype = q.dtype)
+        args = (q, q[:, :2], cos, sin)
+        sentinel = (q.clone(), q[:, :2].clone())
+        backend.side_effect = [sentinel, None]
+        with torch.inference_mode(), monkeypatch.context() as context:
+            context.setattr(torch.Tensor, "device", property(lambda self: SimpleNamespace(type = "npu")))
+            assert other(*args) == "custom"
+            assert layer(*args) is sentinel
+            result = layer(*args)
+        assert backend.call_count == 2 and len(calls) == 3
+        assert all(torch.equal(x, y) for x, y in zip(result, raw(*args)))
+        module.rotate_half = torch.zeros_like
+        with torch.inference_mode(), monkeypatch.context() as context:
+            context.setattr(torch.Tensor, "device", property(lambda self: SimpleNamespace(type = "npu")))
+            fallback = layer(*args)
+        assert backend.call_count == 2
+        assert all(torch.equal(x, y) for x, y in zip(fallback, args[:2]))
+    finally:
+        handle.remove()
+
+
+@pytest.mark.parametrize("on_instance", [True, False])
+def test_kernel_module_preserves_replaced_forward(configured, monkeypatch, on_instance):
+    kernels = pytest.importorskip("kernels", minversion = "0.19.1")
+    modules, backend = configured
+    module = modules["qwen3"]
+    raw = module.apply_rotary_pos_emb
+    exported = kernels.use_kernel_forward_from_hub("rotary_pos_emb")(raw)
+    module.apply_rotary_pos_emb = exported
+    original = type(exported).forward
+
+    @wraps(original)
+    def override(*args, **kwargs):
+        return "custom"
+
+    owner = exported if on_instance else type(exported)
+    monkeypatch.setattr(owner, "forward", override)
+    before = type(exported).forward
+    patch_ascend_pto_rope()
+    assert type(exported).forward is before
+    assert module.apply_rotary_pos_emb is exported
+    assert exported() == "custom"
+    backend.assert_not_called()

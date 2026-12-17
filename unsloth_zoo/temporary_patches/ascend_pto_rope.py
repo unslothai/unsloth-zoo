@@ -29,23 +29,46 @@ __all__ = ["patch_ascend_pto_rope"]
 
 
 def _install(modeling, try_rope):
-    original = getattr(modeling, "apply_rotary_pos_emb", None)
-    if getattr(original, "_unsloth_pto_rope", False):
+    exported = getattr(modeling, "apply_rotary_pos_emb", None)
+    original = exported
+    wrapped = isinstance(exported, torch.nn.Module)
+    if wrapped:
+        # In recent Transformers, kernels wraps RoPE in a per-function module.
+        # Keep that module, its hooks and the per-layer kernel dispatcher.
+        decorate = getattr(sys.modules.get("kernels"), "use_kernel_forward_from_hub", None)
+        forward = vars(type(exported)).get("forward")
+        if (
+            not inspect.isfunction(decorate) or not inspect.isfunction(forward)
+            or getattr(type(exported), "kernel_layer_name", None) != "rotary_pos_emb"
+            or "forward" in vars(exported) or forward.__globals__ is not decorate.__globals__
+        ):
+            return
+        original = inspect.getclosurevars(forward).nonlocals.get("func")
+    if not inspect.isfunction(original) or getattr(original, "_unsloth_pto_rope", False):
         return
     # Unsloth may regenerate an eager attention module and export its helper
     # back to Transformers. The attention function reads its defining module.
     # Check the actual globals because wraps() can copy a vendor's __module__.
     owner = modeling
     rotate = getattr(modeling, "rotate_half", None)
-    if getattr(original, "__globals__", None) is not vars(modeling):
+    if not inspect.isfunction(rotate):
+        return
+    if original.__globals__ is not vars(modeling) or rotate.__globals__ is not vars(modeling):
         family = modeling.__name__.split(".")[-2]
-        owner = sys.modules.get(f"unsloth_compiled_module_{family}")
-        if owner is None or getattr(owner, "apply_rotary_pos_emb", None) is not original:
+        generated = sys.modules.get(f"unsloth_compiled_module_{family}")
+        if (
+            generated is None
+            or getattr(generated, "apply_rotary_pos_emb", None) is not exported
+            or getattr(generated, "rotate_half", None) is not rotate
+            or rotate.__globals__ is not vars(generated)
+        ):
             return
-    if any(getattr(fn, "__globals__", None) is not vars(owner) for fn in (original, rotate)):
-        return
-    if getattr(owner, "rotate_half", None) is not rotate:
-        return
+        if original.__globals__ is vars(generated):
+            owner = generated
+        elif not wrapped or original.__globals__ is not vars(modeling):
+            return
+        # Older compilers regenerate rotate_half but import the kernels
+        # module unchanged. Its fallback still reads the modeling globals.
     try:
         params = tuple(inspect.signature(original).parameters.values())
     except (TypeError, ValueError):
@@ -92,6 +115,16 @@ def _install(modeling, try_rope):
             return original(q, k, cos, sin, unsqueeze_dim)
 
     apply_rotary_pos_emb._unsloth_pto_rope = True
+    if wrapped:
+        # Rebuild only the fallback. Require the same dispatcher implementation
+        # and never replace an override installed on an individual layer.
+        try:
+            updated = type(decorate("rotary_pos_emb")(apply_rotary_pos_emb)).forward
+        except (AttributeError, TypeError, ValueError):
+            return
+        if getattr(updated, "__code__", None) is forward.__code__:
+            patch_function(type(exported), "forward", updated, store_original = False)
+        return
     name = "apply_rotary_pos_emb"
     if not patch_function(owner, name, apply_rotary_pos_emb, store_original = False):
         return
