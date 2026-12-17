@@ -2177,7 +2177,7 @@ _SFT_TOKEN_COLUMNS = ("input_ids", "attention_mask", "labels", "completion_mask"
 
 
 def _trim_sft_padding(row):
-    """Only trim a single contiguous span of attended tokens. The pad id may also be a real EOS."""
+    """Trim to the single contiguous attended span; return {} to leave the row unchanged."""
     mask = row.get("attention_mask")
     if hasattr(mask, "tolist"):
         mask = mask.tolist()
@@ -2204,7 +2204,6 @@ def _unpad_sft_rows(dataset, args):
         return dataset.map(_trim_sft_padding)
     if not isinstance(dataset, Dataset) or dataset.format["type"] == "custom":
         return dataset
-    # Don't write another dataset for ordinary unpadded tokenizer output.
     import pyarrow as pa
     import pyarrow.compute as pc
     masks = dataset.data.column("attention_mask")
@@ -2213,8 +2212,7 @@ def _unpad_sft_rows(dataset, args):
             pc.min(pc.list_flatten(chunk)).as_py() == 1 for chunk in masks.chunks
         ):
             return dataset
-    # Tokenizers saved with fixed-width features need a variable-length output schema, even
-    # when the first writer batch contains only full rows. Map Python lists, then restore the format.
+    # Fixed-width saved features need a variable-length output schema, even if the first writer batch is all full rows.
     from dataclasses import replace
     features = dataset.features.copy()
     for key in _SFT_TOKEN_COLUMNS:
@@ -2242,8 +2240,7 @@ def _tokenize_text_rows(dataset, processing_class, args, formatting_func, packin
     else:
         first = next(iter(dataset), {}) if isinstance(columns, list) else {}
     if columns is not None and "input_ids" in columns:
-        # TRL's default text collator treats every supplied id as attended. Remove existing padding
-        # before TRL constructs labels, truncates or packs, leaving custom collators in control.
+        # TRL's default collator attends every id, so strip padding before TRL builds labels, truncates or packs.
         if trim_padding and "attention_mask" in columns and "seq_lengths" not in columns:
             return _unpad_sft_rows(dataset, args)
         # Reuse the row we inspected above. A lazy map can drop the schema even for prepacked streams.
