@@ -21,7 +21,7 @@ import pytest
 import torch
 from PIL import Image
 
-from unsloth_zoo.vision_utils import UnslothVisionDataCollator, _ImageSide
+from unsloth_zoo.vision_utils import UnslothVisionDataCollator, _ImageSide, _array_to_pil
 
 W, H = 80, 60
 ARRAY = np.random.RandomState(0).randint(0, 256, (H, W, 3), dtype = np.uint8)
@@ -61,6 +61,24 @@ def test_array_images_resize_like_pil(kind, image_size):
 def test_grayscale_array_resizes():
     got = _resizer(40)._resize_images_inplace([ARRAY[..., 0].copy()])[0]
     assert isinstance(got, Image.Image) and got.mode == "L" and got.size == (40, 30)
+
+
+@pytest.mark.parametrize("shape", [(6, 8, 3), (6, 8, 1), (3, 6, 8), (1, 6, 8), (6, 8), (3, 5, 3), (1, 3, 3), (3, 4, 1)])
+@pytest.mark.parametrize("as_tensor", [False, True])
+def test_uint8_fast_path_matches_transformers(shape, as_tensor):
+    from transformers.image_transforms import to_pil_image
+    array = np.random.RandomState(1).randint(0, 256, shape, dtype = np.uint8)
+    want = to_pil_image(array[..., None] if array.ndim == 2 else array)
+    got = _array_to_pil(torch.from_numpy(array) if as_tensor else array)
+    assert (got.mode, got.size, got.tobytes()) == (want.mode, want.size, want.tobytes())
+
+
+@pytest.mark.parametrize("chw", [False, True])
+def test_rgba_array_resizes(chw):
+    rgba = np.random.RandomState(2).randint(0, 256, (H, W, 4), dtype = np.uint8)
+    want = _resizer(40)._resize_images_inplace([Image.fromarray(rgba)])[0]
+    got = _resizer(40)._resize_images_inplace([rgba.transpose(2, 0, 1) if chw else rgba])[0]
+    assert got.mode == "RGBA" and got.tobytes() == want.tobytes()
 
 
 def test_resize_max_passes_arrays_through():
