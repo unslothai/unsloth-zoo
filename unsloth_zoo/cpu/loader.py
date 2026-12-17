@@ -2225,8 +2225,6 @@ def _is_bnb_expert_stack(param):
 
 
 def _is_packed_expert_stack(param):
-    # Unsloth's packed stacks (GGUF blocks, NVFP4 / MXFP8 codes) run their own expert LoRA forward, as on GPU. Leaving
-    # them out let PEFT's v4 conversion fuse bare gate_proj / up_proj onto gate_up_proj at rank 2r (or froze it).
     shape = getattr(param, "_original_shape", None)
     return getattr(param, "packed_format", None) is not None and shape is not None and len(shape) == 3
 

@@ -413,8 +413,6 @@ def _lora_shapes(model):
 
 @pytest.mark.parametrize("packed_leaves", [("gate_up_proj", "down_proj"), ("gate_up_proj",)])
 def test_packed_expert_stacks_take_the_float_stack_rank(packed_leaves):
-    # Packed stacks (GGUF blocks, NVFP4 / MXFP8 codes) get the same expert LoRA as float ones: rank r on the fused
-    # gate_up_proj. Left to PEFT's v4 conversion it was rank 2r, or frozen beside a float down_proj.
     import transformers
     from transformers import AutoModelForCausalLM
     from unsloth_zoo.packed_experts import quantize_experts_mxfp8
