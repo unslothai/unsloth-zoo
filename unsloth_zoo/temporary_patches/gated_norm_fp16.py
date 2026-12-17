@@ -318,7 +318,8 @@ def _layer_eligible(layer, hidden_states):
 
 def _make_layer_forward(original_forward):
     def forward(self, hidden_states, *args, **kwargs):
-        if not _enabled() or not _layer_eligible(self, hidden_states):
+        # Dtype first: bfloat16 / float32 runs skip the env read on every call.
+        if not _float16_run(hidden_states) or not _enabled() or not _layer_eligible(self, hidden_states):
             return original_forward(self, hidden_states, *args, **kwargs)
         box = _Box()
         norm = self.norm
