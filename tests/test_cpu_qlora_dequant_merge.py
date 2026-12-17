@@ -60,8 +60,8 @@ def _qlora(folder, quant_type, storage = torch.uint8, add_tokens = False, **kwar
     if add_tokens:
         from unsloth_zoo.tokenizer_utils import add_new_tokens
         add_new_tokens(model, tokenizer, new_tokens = ["<new_a>", "<new_b>"])
-    model = FastCPUModel.get_peft_model(model, r = 8, lora_alpha = 16, target_modules = ["q_proj", "v_proj"],
-                                        lora_dropout = 0, random_state = 3, **kwargs)
+    kwargs.setdefault("target_modules", ["q_proj", "v_proj"])
+    model = FastCPUModel.get_peft_model(model, r = 8, lora_alpha = 16, lora_dropout = 0, random_state = 3, **kwargs)
     with torch.no_grad():
         for name, p in model.named_parameters():
             if "lora_B" in name:
@@ -249,3 +249,118 @@ def test_dequant_export_keeps_sparse_vocabulary_rows(tmp_path, monkeypatch, tied
     index = json.loads((out / "model.safetensors.index.json").read_text())
     assert index["metadata"]["total_parameters"] == sum(p.numel() for p in dense.parameters())
     assert not any("token_adapter" in k or "trainable_tokens" in k for k in index["weight_map"])
+
+
+
+def _dora_qlora(folder, arch, quant_type, targets = ("q_proj", "v_proj")):
+    _base(folder, arch)
+    model, tokenizer = _qlora(folder, quant_type, use_dora = True, target_modules = list(targets))
+    layers = {name: layer for name, layer in model.get_base_model().named_modules()
+              if getattr(layer, "use_dora", {}).get("default")}
+    with torch.no_grad():
+        for layer in layers.values():
+            # Trained magnitudes differ from the initial row norms; an export that drops them must fail.
+            mag = layer.lora_magnitude_vector["default"].weight
+            mag.mul_(torch.linspace(0.75, 1.25, mag.numel()))
+    return model, tokenizer, layers
+
+
+@pytest.mark.parametrize("arch, quant_type", [("Llama", "nf4"), ("Qwen2", "fp4")])
+def test_dequant_export_keeps_dora_magnitudes(tmp_path, monkeypatch, arch, quant_type):
+    from transformers import AutoModelForCausalLM
+
+    model, tokenizer, layers = _dora_qlora(tmp_path / "base", arch, quant_type)
+    assert len(layers) == 2
+    # The literal 4-bit decoder gives W + scaling * B @ A; DoRA rescales each output row to its magnitude.
+    with torch.no_grad():
+        ref = _reference(model)
+        for name, layer in layers.items():
+            mag = layer.lora_magnitude_vector["default"].weight.float()
+            w = ref[name + ".weight"]
+            w.mul_((mag / w.norm(dim = 1))[:, None])
+            if layer.base_layer.bias is not None:
+                layer.base_layer.bias.fill_(0.125)  # the base bias is added after DoRA's scaling, never scaled
+                ref[name + ".bias"].fill_(0.125)
+    before = {k: v.clone() for k, v in model.state_dict().items()}
+    monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
+    out = tmp_path / "merged"
+    model.save_pretrained_merged(str(out), tokenizer, save_method = "merged_16bit",
+                                 max_shard_size = "64KB", dtype = torch.float32)
+    tensors = _read(out)
+    assert tensors.keys() == ref.keys()
+    for key, expected in ref.items():
+        torch.testing.assert_close(tensors[key], expected, rtol = 1e-6, atol = 1e-7, msg = key)
+    dense, info = AutoModelForCausalLM.from_pretrained(str(out), output_loading_info = True, local_files_only = True)
+    assert not any(info.get(k) for k in ("missing_keys", "unexpected_keys", "mismatched_keys")), info
+    index = json.loads((out / "model.safetensors.index.json").read_text())
+    assert index["metadata"]["total_parameters"] == sum(p.numel() for p in dense.parameters())
+    assert not any("lora_" in k for k in index["weight_map"])
+    after = model.state_dict()
+    assert before.keys() == after.keys()
+    for key, value in before.items():
+        assert torch.equal(value.reshape(-1).view(torch.uint8), after[key].reshape(-1).view(torch.uint8)), key
+
+
+@pytest.mark.parametrize("arch, quant_type, targets", [
+    ("Llama", "nf4", ("q_proj", "v_proj")),
+    ("Qwen2", "fp4", ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")),
+])
+def test_dequant_dora_export_matches_live_logits(tmp_path, monkeypatch, arch, quant_type, targets):
+    from transformers import AutoModelForCausalLM
+
+    model, tokenizer, layers = _dora_qlora(tmp_path / "base", arch, quant_type, targets)
+    assert len(layers) == len(targets)
+    model.eval()
+    ids = torch.randint(3, 256, (2, 16), generator = torch.Generator().manual_seed(0))
+    with torch.no_grad():
+        live = model(input_ids = ids).logits.float()
+        for layer in layers.values():
+            layer.lora_magnitude_vector["default"].weight.mul_(0.5)  # control: DoRA must move the logits
+        assert (model(input_ids = ids).logits.float() - live).abs().max() > 1e-2
+        for layer in layers.values():
+            layer.lora_magnitude_vector["default"].weight.mul_(2)
+    monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
+    for name, kwargs, atol in (("fp32", dict(dtype = torch.float32), 1e-5), ("default", {}, 5e-2)):
+        out = tmp_path / name
+        model.save_pretrained_merged(str(out), tokenizer, save_method = "merged_16bit", **kwargs)
+        dtypes = {t.dtype for t in _read(out).values()}
+        # The default 16-bit dtype is bfloat16, or float16 on CPUs without bfloat16 support.
+        assert dtypes == {torch.float32} if name == "fp32" else dtypes in ({torch.bfloat16}, {torch.float16})
+        dense = AutoModelForCausalLM.from_pretrained(str(out), local_files_only = True)
+        with torch.no_grad():
+            got = dense.float().eval()(input_ids = ids).logits.float()
+        torch.testing.assert_close(got, live, rtol = 0, atol = atol)
+
+
+def _assert_refused(model, tokenizer, folder):
+    with pytest.raises(NotImplementedError, match = "4-bit"):
+        model.save_pretrained_merged(str(folder), tokenizer, save_method = "merged_16bit", dtype = torch.float32)
+    assert not (folder / "model.safetensors").exists() and not (folder / "model.safetensors.index.json").exists()
+
+
+@pytest.mark.parametrize("case", ["two_active", "disabled", "variant", "fan_in_fan_out"])
+def test_dequant_export_refuses_unsupported_dora(tmp_path, monkeypatch, case):
+    from peft import LoraConfig
+    from peft.tuners.lora.variants import DoraLinearVariant
+
+    model, tokenizer, layers = _dora_qlora(tmp_path / "base", "Llama", "nf4")
+    monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
+    layer = next(iter(layers.values()))
+    if case == "two_active":
+        model.add_adapter("second", LoraConfig(r = 4, lora_alpha = 8, target_modules = ["q_proj", "v_proj"],
+                                               use_dora = True))
+        model.base_model.set_adapter(["default", "second"])
+        assert layer.active_adapters == ["default", "second"]
+        _assert_refused(model, tokenizer, tmp_path / "out")
+        return
+    if case == "disabled":
+        with model.disable_adapter():
+            _assert_refused(model, tokenizer, tmp_path / "out")
+        return
+    if case == "variant":
+        class OtherVariant(DoraLinearVariant):
+            pass
+        monkeypatch.setitem(layer.lora_variant, "default", OtherVariant())
+    else:
+        monkeypatch.setattr(layer, "fan_in_fan_out", True, raising = False)
+    _assert_refused(model, tokenizer, tmp_path / "out")
