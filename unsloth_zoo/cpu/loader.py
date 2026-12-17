@@ -3234,8 +3234,8 @@ class _TokenTableSource:
 
 def _stream_merge_source(model, table_keys = None, token_tables = None):
     """The transformers model whose live weights a streamed merge reads, or None when the merge needs the full copy.
-    Allowlist: plain LoRA on Linear or single-adapter DoRA on bitsandbytes 4-bit (no lora_bias or merged adapters),
-    plain CPU bitsandbytes 4-bit or dense, no remote code (save_pretrained also copies its modeling files)."""
+    Needs plain LoRA, or single-adapter DoRA on bitsandbytes 4-bit, on CPU bitsandbytes 4-bit or dense weights,
+    and no remote code (save_pretrained also copies its modeling files)."""
     try:
         from peft import PeftModel
         from peft.tuners.lora import LoraLayer
