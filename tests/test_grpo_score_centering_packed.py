@@ -145,8 +145,6 @@ def test_score_centering_keeps_sequence_packing(monkeypatch, bins):
 
 @pytest.mark.parametrize("fused", [False, True])
 def test_a_packed_centering_oom_falls_back_to_the_padded_term(monkeypatch, fused):
-    # The fused route scores the head with the sampled token (grpo_fused_logps_and_head); the kill switch keeps the
-    # separate head pass (grpo_topk_head_logprobs).
     monkeypatch.setenv(_sc.SCORE_CENTERING_FUSED_ENV, "1" if fused else "0")
     name = "grpo_fused_logps_and_head" if fused else "grpo_topk_head_logprobs"
     padded, padded_grads, _ = _run(monkeypatch, packing = False)

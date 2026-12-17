@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Score centering scores the sampled token and the k head ids in one fused vocabulary pass
-(UNSLOTH_GRPO_SCORE_CENTERING_FUSED, default on): same loss inputs and gradients as the two-pass path in fp64."""
-
 import pytest
 import torch
 
@@ -43,8 +40,7 @@ def test_fused_head_matches_two_pass_loss_and_grads(monkeypatch, packing, bins):
     assert _score_calls() > before, "the fused score pass did not run"
     mask = ref["mask"].to(torch.bool)
     torch.testing.assert_close(out["mask"], ref["mask"])
-    # Both scorers return float32 log-probs: agreement to float32 rounding (a non-top head id is shifted by its
-    # logit gap from the top one instead of normalized on its own).
+    # Both scorers emit float32 log-probs; a non-top head id is shifted by its logit gap, not normalized on its own.
     torch.testing.assert_close(out["new"].to(D64)[mask], ref["new"].to(D64)[mask], rtol = 2e-6, atol = 2e-6)
     torch.testing.assert_close(out["sc"].to(D64)[mask], ref["sc"].to(D64)[mask], rtol = 2e-6, atol = 2e-6)
     for a, b in zip(out_grads, ref_grads):
@@ -59,8 +55,8 @@ def test_fused_logps_and_head_match_full_softmax(softcap, mult, temp):
     W = torch.randn(V, H, generator = g, dtype = D64)
     tgt = torch.randint(0, V, (R, T), generator = g)
     ids = torch.randint(0, V, (R, T, k), generator = g)
-    ids[0, 1] = -1  # no head at this position
-    ids[1, 2, 2:] = -1  # a short head
+    ids[0, 1] = -1
+    ids[1, 2, 2:] = -1
     got = _sc.grpo_fused_logps_and_head(h, W, tgt, ids, mult, 0.0, softcap, temp)
     assert got is not None
     logps, head = got

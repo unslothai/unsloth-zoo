@@ -5955,7 +5955,6 @@ def grpo_accumulated_loss(
                                 else:
                                     _sc_both = None
                                     if _sc_ids is not None:
-                                        # Sampled token and centering head from one vocabulary pass
                                         from unsloth_zoo.score_centering import grpo_fused_logps_and_head as _sc_fused
                                         _sc_r = _pack_nz_idx[1:, 0][_pack_ctgt_idx]
                                         _sc_c = _pack_nz_idx[1:, 1][_pack_ctgt_idx] - (_pack_L - _pack_W)
@@ -6500,12 +6499,11 @@ def grpo_accumulated_loss(
                 from unsloth_zoo.score_centering import grpo_topk_head_logprobs as _sc_head_logprobs
                 _sc_row = sum(_x.shape[0] for _x in _sc_head_list)
                 _sc_chunk_ids = _sc_ids[_sc_row : _sc_row + completion_ids.shape[0]]
-                # The separate head pass projects with the head as bound here (before _fp32_bind)
+                # Capture the head before _fp32_bind runs below.
                 _sc_head_pending = (lm_head, lm_head_bias)
             if new_hidden_states_chunk.shape[-1] == lm_head.shape[1]:
                 _fp32_bind(_need_entropy)
                 if _sc_chunk_ids is not None and not _need_entropy and not _fused_route:
-                    # Sampled token and centering head from one vocabulary pass (None: the two-pass path below)
                     from unsloth_zoo.score_centering import grpo_fused_logps_and_head as _sc_fused
                     _sc_both = _sc_fused(
                         new_hidden_states_chunk, lm_head, completion_ids, _sc_chunk_ids,

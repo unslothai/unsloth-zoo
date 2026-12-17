@@ -249,8 +249,7 @@ SCORE_CENTERING_FUSED_ENV = "UNSLOTH_GRPO_SCORE_CENTERING_FUSED"
 
 
 def _fused_head_route_ok(lm_head):
-    """The GRPO scorer's own fused-kernel conditions (chunked_hidden_states_selective_log_softmax): the fused linear
-    kernel is on and, when the scorer would want float32 logits, it already scores this head with float32-out logits."""
+    """Mirror chunked_hidden_states_selective_log_softmax's fused-route checks for this lm_head."""
     if os.environ.get(SCORE_CENTERING_FUSED_ENV, "1").strip().lower() in ("0", "false", "off", "no"):
         return False
     if os.environ.get("UNSLOTH_FUSED_LINEAR", "1") == "0" or os.environ.get("UNSLOTH_GRPO_CHUNKED_LOGPROBS", "1") == "0":
@@ -271,14 +270,7 @@ def _fused_head_route_ok(lm_head):
 def grpo_fused_logps_and_head(hidden_states, lm_head, index, head_ids, logit_scale_multiply = 0.0,
                               logit_scale_divide = 0.0, logit_softcapping = 0.0, temperature = 1.0,
                               lm_head_bias = None):
-    """Sampled-token log-probs [R, T] and the centering head's log-probs [R, T, k] from one vocabulary pass.
-
-    The separate head pass (grpo_topk_head_logprobs) projects every row through lm_head again in forward and twice
-    more in its checkpointed backward. Here fused_linear_logprobs(score_ids = head_ids) scores the sampled token and
-    the k head ids together: one projection in forward, one recompute in backward. Missing slots (id < 0) come back
-    as 0 (the caller masks them). Returns None when the scorer would not use the fused kernel for this head, or under
-    UNSLOTH_GRPO_SCORE_CENTERING_FUSED=0; the caller then keeps the two-pass path.
-    """
+    """Sampled-token logps [R, T] and head logps [R, T, k] in one vocab pass; id < 0 gives 0; None: use two-pass path."""
     if lm_head is None or hidden_states.shape[-1] != lm_head.shape[1] or not _fused_head_route_ok(lm_head):
         return None
     from unsloth_zoo.fused_losses.fused_linear import fused_linear_logprobs
