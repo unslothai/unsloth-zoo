@@ -211,7 +211,6 @@ def test_dequant_export_keeps_sparse_vocabulary_rows(tmp_path, monkeypatch, tied
     from unsloth_zoo.cpu import loader
 
     _base(tmp_path / "base", "Llama", tied = tied)
-    # Non-monotone order, including an old token and both new tokens.
     indices = [257, 7, 256]
     model, tokenizer = _qlora(tmp_path / "base", "nf4", add_tokens = True, trainable_token_indices = indices)
     tables = [model.get_input_embeddings(), model.get_output_embeddings()]
@@ -226,7 +225,7 @@ def test_dequant_export_keeps_sparse_vocabulary_rows(tmp_path, monkeypatch, tied
     for ref, values in zip(expected, rows):
         ref[indices] = values.detach().to(ref)
 
-    # Cross several block boundaries. Neither table may be materialized via PEFT's .weight getter.
+    # Small write blocks so the indices land in several blocks.
     monkeypatch.setattr(loader, "_WRITE_CAST_ELEMENTS", 8 * 128)
     monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
     calls = []

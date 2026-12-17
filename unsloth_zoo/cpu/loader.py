@@ -3159,7 +3159,6 @@ def _merged_copy(model, save_method):
 
 
 class _TokenTableSource:
-    """PEFT trainable tokens replace rows, including on a tied head. Avoid materializing wrapper.weight."""
     def __init__(self, weight, indices, rows):
         self.weight, self.indices, self.rows = weight, indices, rows
 
@@ -3172,7 +3171,7 @@ class _TokenTableSource:
             block = self.weight.detach()[start:start + step]
             use = (indices >= start) & (indices < start + step)
             if use.any():
-                # Match PEFT's cast to the live base dtype before the export cast. Never edit the live base.
+                # Cast rows to the base dtype first (PEFT's rounding). Out-of-place: block views the live base.
                 block = block.index_copy(0, indices[use] - start, self.rows.detach()[use].to(block))
             f.write(memoryview(block.to(dtype).contiguous().view(torch.uint8).numpy()))
         return True
