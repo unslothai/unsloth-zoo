@@ -149,23 +149,18 @@ def test_boundary_skips_spans_the_template_deleted_from_the_prompt():
     ) == 11
     # A deleted span, then the prompt's last token merges with the completion.
     assert _prompt_completion_boundary([1, 2, 8, 9, 3, 4, 5, 6, 7], [1, 2, 3, 4, 5, 6, 10, 11]) == 6
-    # The skip alone stops at 13, since [4, 2, 3, 1] also ends the last turn.
     assert _prompt_completion_boundary(
         [21, 28, 22, 12, 19, 2, 8, 20, 10, 11, 34, 2, 3, 1, 11, 38, 14, 4, 2, 3, 1],
         [21, 28, 22, 12, 19, 2, 8, 20, 10, 4, 2, 3, 1, 11, 38, 14, 4, 2, 3, 1, 59, 55, 45],
     ) == 20
-    # Deleted spans next to repeated runs keep the prompt's end (no shift into the run).
     assert _prompt_completion_boundary([0] + [1] * 6 + [2, 3] + [1] * 5 + [2, 3, 4, 5], [1] * 5 + [2, 3, 4, 5, 9]) == 9
     assert _prompt_completion_boundary([0] + [1] * 6 + [2, 3, 4, 5], [1] * 5 + [2, 2, 3, 4, 5, 9]) == 10
     assert _prompt_completion_boundary([1] + [2] * 6 + [1, 2, 1, 2, 1, 1, 1, 1, 3, 4], [2] * 5 + [1, 1, 2, 1, 1, 3, 4, 9]) == 12
-    # A periodic tail already lined up: an end overlapping the matched ids does not mask the answer.
     assert _prompt_completion_boundary([0] + [1, 2] * 3, [2, 1, 2, 1, 2] + [1, 2, 9]) == 5
     assert _prompt_completion_boundary([0] + [1] * 6 + [3, 4] + [2] * 2 + [5] + [2] * 4, [1] * 5 + [3, 4] + [2] * 6 + [9]) == 13
     h = [2, 3, 1]
     assert _prompt_completion_boundary([4] + [5] * 6 + h + [6] + h + [5] * 6 + h + [6] + h, [5] * 5 + h + [6] + h + [9] + h + [6] + h + [99]) == 20
-    # A later tail overlapping the in-length match does not swallow answer ids.
     assert _prompt_completion_boundary([0, 3, 4, 5] + [1, 2] * 3, [6, 7, 8, 3, 4, 5] + [1, 2] * 2 + [1, 2, 99]) == 10
-    # A merged last prompt id and a later rewrite keep the boundary at the prompt's end.
     assert _prompt_completion_boundary([0] + [7] * 6 + [4] + h + [4] + h, [7] * 5 + [4] + h + [4] + h[:-1] + [99]) == 12
     assert _prompt_completion_boundary(
         [0] + [7] * 6 + h + [8] + h + [5] + h + [7] + h, [7] * 5 + h + [5] * 3 + [7] * 3 + h + h + [7] + h + [99]
