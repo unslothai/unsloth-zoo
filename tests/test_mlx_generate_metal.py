@@ -2019,21 +2019,27 @@ def test_greedy_fast_verify_blocks_score_the_8_bit_target_head_at_each_rows_shor
     x = mx.random.normal((1, 6, 512), key = mx.random.key(3)).astype(mx.bfloat16)
     scan = mx.quantize(mx.dequantize(head.weight, head.scales, head.biases, 64, 8)[:, :256], 64, 4)
 
-    def expected(rows):
+    def expected(rows, *, native_scores = False):
         ids = matmul.radix_shortlist(matmul.lane_qmm(rows[:, :256], *scan, 64, 4))
-        values = matmul._lane_indexed(rows.astype(mx.float32), head.weight, head.scales, head.biases, ids, 64, 8)
-        return mx.put_along_axis(mx.full((rows.shape[0], 1536), -mx.inf, mx.float32), ids.astype(mx.int32), values, axis = -1)
+        if native_scores:
+            full = mx.concatenate([nn.QuantizedLinear.__call__(head, row[None]) for row in rows])
+            values = mx.take_along_axis(full, ids, axis = -1)
+        else:
+            values = matmul._lane_indexed(rows.astype(mx.float32), head.weight, head.scales, head.biases, ids, 64, 8)
+        return mx.put_along_axis(mx.full((rows.shape[0], 1536), -mx.inf, values.dtype), ids.astype(mx.int32), values, axis = -1)
 
     state = types.SimpleNamespace(lane = True, serving = True)
     monkeypatch.setattr(inference, "_VERIFY_STATE", state)
+    monkeypatch.setattr(inference, "_LANE_LOW_ROWS", 4)
 
     def verify(inputs, cache, sampler):
-        return None, {}, types.SimpleNamespace(), [verifier._linear(fp32, x[:, rows]) for rows in (slice(0, 3), slice(3, 6), slice(0, 6))]
+        return None, {}, types.SimpleNamespace(), [verifier._linear(fp32, x[:, rows]) for rows in (slice(0, 3), slice(2, 6), slice(0, 6))]
 
     assert verifier._linear(fp32, x[:, :3]).dtype == mx.bfloat16 and "_unsloth_verify_head_scan" not in vars(head)
     blocks = inference._verify_with_lazy_replay(types.SimpleNamespace(speculative_verify_logits = verify), mx.zeros((1, 3)), [], None, [True])[3]
     assert state.greedy_rows == ()
-    assert _same_bits([y[0] for y in blocks], [expected(x[0, :3]), expected(x[0, 3:]), expected(x[0])])
+    assert [y.dtype for y in blocks] == [mx.bfloat16, mx.bfloat16, mx.float32]
+    assert _same_bits([y[0] for y in blocks], [expected(x[0, :3], native_scores = True), expected(x[0, 2:], native_scores = True), expected(x[0])])
     assert all(mx.isfinite(y).sum(axis = -1).tolist() == [[512] * y.shape[1]] for y in blocks)
     held = vars(head)["_unsloth_verify_head_scan"]
     assert _same_bits(list(held[1]), list(scan))
@@ -2042,6 +2048,8 @@ def test_greedy_fast_verify_blocks_score_the_8_bit_target_head_at_each_rows_shor
     assert vars(head)["_unsloth_verify_head_scan"] is held
     pair = mx.concatenate([x[:, 3:], x[:, :3]])
     state.greedy_rows = (True, True)
+    small = pair[:, :2]
+    assert _same_bits([fp32.verify_rows(small).reshape(4, -1)], [expected(small.reshape(4, -1), native_scores = True)])
     assert _same_bits([fp32.verify_rows(pair).reshape(6, -1)], [expected(pair.reshape(6, -1))])
     # A row that samples, has processors or keeps logprobs, or flags not covering the block's rows: the full head.
     for greedy, rows in (((False,), x), ((True, False), pair), ((False, True), pair), ((True,), pair)):
@@ -2050,9 +2058,17 @@ def test_greedy_fast_verify_blocks_score_the_8_bit_target_head_at_each_rows_shor
     state.greedy_rows = (True,)
     assert fp32.verify_rows(mx.zeros((1, matmul.LANE_QMM_MAX_ROWS + 1, 512), mx.bfloat16)) is None
     head.biases = head.biases + 1
+    assert "_unsloth_verify_head_scan" not in vars(head)
     fp32.verify_rows(x)
     rebuilt = mx.quantize(mx.dequantize(head.weight, head.scales, head.biases, 64, 8)[:, :256], 64, 4)
     assert _same_bits(list(vars(head)["_unsloth_verify_head_scan"][1]), list(rebuilt))
+    head.scales[1:] = head.scales[1:] * 0.5
+    scan = mx.quantize(mx.dequantize(head.weight, head.scales, head.biases, 64, 8)[:, :256], 64, 4)
+    assert _same_bits([fp32.verify_rows(x)[0]], [expected(x[0])])
+    original = head.scales, head.biases
+    aliases = tuple(a.view(mx.float16) for a in original)
+    for head.scales, head.biases in (aliases, original):
+        assert inference._verify_head_scan(head, 1536, 512)[1].dtype == head.scales.dtype
     with inference.native_lane_projections():
         assert fp32.verify_rows(x) is None
     state.lane = False

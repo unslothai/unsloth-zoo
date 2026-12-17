@@ -2172,7 +2172,60 @@ def _drop_prompt_without_completion(dataset, processing_class, args, formatting_
     return dataset.remove_columns("prompt")
 
 
-def _tokenize_text_rows(dataset, processing_class, args, formatting_func, packing = False):
+_SFT_TOKEN_COLUMNS = ("input_ids", "attention_mask", "labels", "completion_mask", "assistant_masks",
+                      "token_type_ids", "position_ids", "special_tokens_mask")
+
+
+def _trim_sft_padding(row):
+    """Trim to the single contiguous attended span; return {} to leave the row unchanged."""
+    mask = row.get("attention_mask")
+    if hasattr(mask, "tolist"):
+        mask = mask.tolist()
+    if not isinstance(mask, (list, tuple)) or not mask or len(mask) != len(row["input_ids"]):
+        return {}
+    if mask[0] == mask[-1] == 1 or 1 not in mask:
+        return {}
+    start, end = mask.index(1), len(mask) - mask[::-1].index(1)
+    if any(value != int(start <= i < end) for i, value in enumerate(mask)):
+        return {}
+    trimmed = {}
+    for key in _SFT_TOKEN_COLUMNS:
+        value = row.get(key)
+        if value is not None:
+            if not hasattr(value, "__len__") or len(value) != len(mask):
+                return {}
+            trimmed[key] = value[start:end]
+    return trimmed
+
+
+def _unpad_sft_rows(dataset, args):
+    from datasets import Dataset, IterableDataset
+    if isinstance(dataset, IterableDataset):
+        return dataset.map(_trim_sft_padding)
+    if not isinstance(dataset, Dataset) or dataset.format["type"] == "custom":
+        return dataset
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    masks = dataset.data.column("attention_mask")
+    if pa.types.is_list(masks.type) or pa.types.is_large_list(masks.type) or pa.types.is_fixed_size_list(masks.type):
+        if (pa.types.is_integer(masks.type.value_type) or pa.types.is_boolean(masks.type.value_type)) and all(
+            pc.min(pc.list_flatten(chunk)).as_py() == 1 for chunk in masks.chunks
+        ):
+            return dataset
+    # Fixed-width saved features need a variable-length output schema, even if the first writer batch is all full rows.
+    from dataclasses import replace
+    features = dataset.features.copy()
+    for key in _SFT_TOKEN_COLUMNS:
+        feature = features.get(key)
+        if getattr(feature, "length", -1) > 0:
+            features[key] = replace(feature, length = -1)
+    result = dataset.with_format(None).map(
+        _trim_sft_padding, features = features, num_proc = getattr(args, "dataset_num_proc", None),
+    )
+    return result.with_format(**dataset.format)
+
+
+def _tokenize_text_rows(dataset, processing_class, args, formatting_func, packing = False, trim_padding = False):
     """Text rows tokenized as the GPU route's sft_prepare_dataset: no second BOS on text starting with one, no EOS
     after a trailing special token (ChatML ends `<|im_end|>\n`). TRL still builds labels, truncates and packs."""
     from datasets import Dataset, IterableDataset
@@ -2187,6 +2240,9 @@ def _tokenize_text_rows(dataset, processing_class, args, formatting_func, packin
     else:
         first = next(iter(dataset), {}) if isinstance(columns, list) else {}
     if columns is not None and "input_ids" in columns:
+        # TRL's default collator attends every id, so strip padding before TRL builds labels, truncates or packs.
+        if trim_padding and "attention_mask" in columns and "seq_lengths" not in columns:
+            return _unpad_sft_rows(dataset, args)
         # Reuse the row we inspected above. A lazy map can drop the schema even for prepacked streams.
         return _clip_packed_rows(dataset, args, packing, columns = columns)
     # TRL tokenizes prompt / completion and conversational columns ahead of `text` (completion / assistant masks).
@@ -2362,6 +2418,7 @@ def _make_cpu_sft_trainer(base):
             return wrapped
 
         def __init__(self, *args, **kwargs):
+            self._trim_sft_padding = kwargs.get("data_collator", args[2] if len(args) > 2 else None) is None
             tokenizer = kwargs.pop("tokenizer", None)
             if tokenizer is not None and kwargs.get("processing_class") is None:
                 kwargs["processing_class"] = tokenizer
@@ -2410,7 +2467,8 @@ def _make_cpu_sft_trainer(base):
             from unsloth_zoo.dataset_utils import rank_zero_first
             with rank_zero_first(dataset):
                 dataset = _drop_prompt_without_completion(dataset, processing_class, args, formatting_func)
-                dataset = _tokenize_text_rows(dataset, processing_class, args, formatting_func, packing)
+                dataset = _tokenize_text_rows(dataset, processing_class, args, formatting_func, packing,
+                                              trim_padding = self._trim_sft_padding)
                 dataset, args = _completion_eos_beside_text(dataset, processing_class, args, formatting_func)
             processing_class = _prompt_tokenizer(dataset, processing_class, formatting_func)
             return super()._prepare_dataset(dataset, processing_class, args, packing, formatting_func, dataset_name)
