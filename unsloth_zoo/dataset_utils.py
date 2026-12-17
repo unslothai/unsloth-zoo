@@ -1598,6 +1598,24 @@ def train_on_responses_only(
     mask_out_firsts  = frozenset(mask_out_lookup) if len(mask_out_lookup) > 4 else None
 
     def _train_on_responses_only(examples):
+        result = _mask_documents(examples)
+        # The collator ignores padding it adds, but a pretokenized response can
+        # already include padding before collation. Keep a real EOS even when
+        # it doubles as PAD. Apply the original mask after rejoining packed rows.
+        masks = examples.get("attention_mask") if hasattr(examples, "get") else None
+        if masks is not None and getattr(masks, "ndim", 2) == 2:
+            if hasattr(masks, "tolist"): masks = masks.tolist()
+            for labels, mask in zip(result["labels"], masks):
+                if mask is None: continue
+                if hasattr(mask, "tolist"): mask = mask.tolist()
+                if not isinstance(mask, (list, tuple)) or len(mask) != len(labels) or 0 not in mask:
+                    continue
+                for i, keep in enumerate(mask):
+                    if keep == 0: labels[i] = -100
+        return result
+    pass
+
+    def _mask_documents(examples):
         # Packed rows (TRL's seq_lengths): mask each document alone, as if unpacked.
         seq_lengths_ = examples.get("seq_lengths") if hasattr(examples, "get") else None
         if seq_lengths_ is None:
