@@ -884,3 +884,39 @@ def test_prefix_grouper_keep_costs_the_two_row_floor(monkeypatch):
     groups = _groups([(10, 10, 2), (2000, 10, 3)])
     out = keep(torch.tensor([0.0, 0.0, 1.0, 0.0, 0.0]), 5, prompt_groups = groups)
     assert out is not None and out.tolist() == [2, 3]
+
+
+def test_prefix_grouper_ungroupable_layout_still_skips(monkeypatch):
+    monkeypatch.setattr(rr, "grpo_prompt_groups", lambda *args, **kwargs: None)
+    old = _score_old(_Model())
+    kw = dict(use_vllm = False, correction = False, prefix_grouper = "1")
+    base, base_grads, base_calls, _ = _run(monkeypatch, _ADV, skip = False, old = old, **kw)
+    head, head_grads, head_calls, trainer = _run(monkeypatch, _ADV, skip = True, old = old, **kw)
+    assert base_calls == [6] and head_calls == [2]
+    assert trainer._unsloth_zero_advantage_rows_skipped == 4
+    _assert_loss_close(head[0], base[0])
+    for name in base_grads:
+        torch.testing.assert_close(head_grads[name], base_grads[name], rtol = 1e-5, atol = 1e-9)
+
+
+@pytest.mark.parametrize("excluded", ["softcap", "mamba", "one_generation"])
+def test_prefix_grouper_excluded_model_skips_without_groups(monkeypatch, excluded):
+    seen = []
+    monkeypatch.setattr(rr, "grpo_prompt_groups", lambda *args, **kwargs: seen.append(1))
+    cfg = {
+        "softcap": dict(attn_logit_softcapping = 50.0),
+        "mamba": dict(mamba_d_state = 16),
+        "one_generation": {},
+    }[excluded]
+
+    def model_fn():
+        model = _Model()
+        model.config = types.SimpleNamespace(**cfg)
+        return model
+    attrs = dict(num_generations = 1) if excluded == "one_generation" else None
+    _, _, calls, trainer = _run(monkeypatch, _ADV, use_vllm = False, correction = False, prefix_grouper = "1",
+                                model_fn = model_fn, trainer_attrs = attrs)
+    assert seen == [] and calls == [2]
+    assert trainer._unsloth_zero_advantage_rows_skipped == 4
+    _run(monkeypatch, _ADV, use_vllm = False, correction = False, prefix_grouper = "1")
+    assert seen == [1]

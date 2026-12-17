@@ -4354,6 +4354,26 @@ pass
 RL_REPLACEMENTS["grpo_prompt_groups"] = grpo_prompt_groups
 
 
+_GRPO_PREFIX_GROUPER_MOE_ATTRS = (
+    "num_experts", "num_experts_per_tok", "num_local_experts", "n_routed_experts", "moe_intermediate_size",
+)
+
+def grpo_prefix_grouper_model_ok(model, num_generations):
+    """Excludes softcap (FlexAttention skips it), SSM, and unverified MoE (decoders may not thread prefix_seg_info)."""
+    cfg = getattr(model, "config", None)
+    return (
+        num_generations is not None and num_generations >= 2
+        and not getattr(cfg, "attn_logit_softcapping", None)
+        and not any(getattr(cfg, a, None) is not None for a in ("mamba_d_ssm", "mamba_d_state", "mamba_expand"))
+        and (
+            getattr(model, "_unsloth_prefix_grouper_moe_ok", False)
+            or not any(getattr(cfg, a, None) is not None for a in _GRPO_PREFIX_GROUPER_MOE_ATTRS)
+        )
+    )
+pass
+RL_REPLACEMENTS["grpo_prefix_grouper_model_ok"] = grpo_prefix_grouper_model_ok
+
+
 def _grpo_prefix_grouper_gate():
     try:
         from unsloth.utils.prefix_grouper import tokr_threshold, min_saved
@@ -5442,22 +5462,29 @@ def grpo_accumulated_loss(
         if _row_policy_ok:
             from unsloth_zoo.rl_replacements import grpo_zero_advantage_keep as _grpo_zero_advantage_keep
             # PrefixGrouper (no vLLM) groups rows by prompt content (TRL shuffles them): pass the groups so a
-            # dropped row never makes its forward larger.
+            # dropped row never makes its forward larger; where PrefixGrouper cannot engage, a drop only shrinks it.
+            from unsloth_zoo.rl_replacements import grpo_prefix_grouper_model_ok as _grpo_pg_model_ok
             _row_groups = None
+            _row_any_zero = True
             if (
                 not getattr(trainer, "use_vllm", False)
                 and os.environ.get("UNSLOTH_GRPO_PREFIX_GROUPER", "1").lower() not in ("0", "false", "no", "off")
                 and torch.is_tensor(advantages) and advantages.shape[0] == total_rows
+                and _grpo_pg_model_ok(
+                    trainer.accelerator.unwrap_model(trainer.model, keep_fp32_wrapper = False)
+                    if hasattr(getattr(trainer, "accelerator", None), "unwrap_model") else trainer.model,
+                    getattr(trainer, "num_generations", None),
+                )
             ):
                 # One host read when no row is zero (the common case), as without groups.
-                _row_groups = False
-                if bool((advantages.detach().reshape(total_rows, -1) == 0).all(dim = 1).any()):
+                _row_any_zero = bool((advantages.detach().reshape(total_rows, -1) == 0).all(dim = 1).any())
+                if _row_any_zero:
                     from unsloth_zoo.rl_replacements import grpo_prompt_groups as _grpo_prompt_groups
                     _row_groups = _grpo_prompt_groups(
                         input_ids, attention_mask.to(torch.bool), logits_to_keep, left_pad_tokens_per_prompt,
-                    ) or False
-            _row_keep = None if _row_groups is False else _grpo_zero_advantage_keep(
-                advantages, total_rows, prompt_groups = _row_groups or None,
+                    )
+            _row_keep = None if not _row_any_zero else _grpo_zero_advantage_keep(
+                advantages, total_rows, prompt_groups = _row_groups,
             )
             _row_metrics = getattr(trainer, "_metrics", None)
             if isinstance(_row_metrics, dict):
@@ -5676,36 +5703,18 @@ def grpo_accumulated_loss(
         if _pg_engage and _pg_funcs:
             try:
                 _pg_build_layout, _pg_enabled_fn, _pg_verify_on, _pg_tol_ok, _PG_TOL_KILL = _pg_funcs
-                # Exclusions: softcap (FlexAttention skips it); hybrid SSM and unverified MoE
-                # (decoders may not thread prefix_seg_info).
-                _pg_cfg = getattr(unwrapped_model, "config", None)
                 # Older unsloth takes no argument.
                 try:
                     _pg_model_ok = _pg_enabled_fn(unwrapped_model)
                 except TypeError:
                     _pg_model_ok = _pg_enabled_fn()
+                from unsloth_zoo.rl_replacements import grpo_prefix_grouper_model_ok as _grpo_pg_static_ok
                 _pg_engage = (
                     _pg_model_ok
                     and pixel_values is None
                     and token_type_ids is None
                     and mm_token_type_ids is None
-                    and _pg_num_gen is not None
-                    and _pg_num_gen >= 2
-                    and not getattr(_pg_cfg, "attn_logit_softcapping", None)
-                    and not any(
-                        getattr(_pg_cfg, _pg_a, None) is not None
-                        for _pg_a in ("mamba_d_ssm", "mamba_d_state", "mamba_expand")
-                    )
-                    and (
-                        getattr(unwrapped_model, "_unsloth_prefix_grouper_moe_ok", False)
-                        or not any(
-                            getattr(_pg_cfg, _pg_a, None) is not None
-                            for _pg_a in (
-                                "num_experts", "num_experts_per_tok", "num_local_experts",
-                                "n_routed_experts", "moe_intermediate_size",
-                            )
-                        )
-                    )
+                    and _grpo_pg_static_ok(unwrapped_model, _pg_num_gen)
                 )
             except Exception:
                 _pg_engage = False
