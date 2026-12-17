@@ -15184,10 +15184,10 @@ def _build_exact_verify_class(base, name, *cache_key):
         fills = getattr(offload.STAGED_FILLS, "fills", None)
         if fills and isinstance(output, mx.array):
             fills[-1].ready = output
-            # On tensor-unit GPUs, start dequantization before encoding the rest of the tree's PLE.
+            # Start dequantization before encoding the rest of the tree's PLE.
             lookup = getattr(fills[-1], "lookup", None)
             if (not pending and lookup is not None
-                    and getattr(_VERIFY_STATE, "tree", None) is not None and _verify_nax_gpu()):
+                    and getattr(_VERIFY_STATE, "tree", None) is not None):
                 fills[-1].early = lookup
         return output
 
