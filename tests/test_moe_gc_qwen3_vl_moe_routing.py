@@ -36,7 +36,10 @@ from unsloth_zoo.gradient_checkpointing import (  # noqa: E402
 modeling = pytest.importorskip("transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe")
 config_module = pytest.importorskip("transformers.models.qwen3_vl_moe.configuration_qwen3_vl_moe")
 if not hasattr(modeling, "Qwen3VLMoeTextExperts"):
-    pytest.skip("this transformers keeps Qwen3-VL-MoE experts in an nn.ModuleList", allow_module_level = True)
+    pytest.skip(
+        reason = "patch_qwen3_vl_moe needs the fused Qwen3VLMoeTextExperts, which this transformers lacks",
+        allow_module_level = True,
+    )
 from unsloth_zoo.temporary_patches.qwen3_vl_moe import patch_qwen3_vl_moe  # noqa: E402
 
 patch_qwen3_vl_moe()
