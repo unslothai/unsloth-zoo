@@ -3273,22 +3273,39 @@ def _install_row_prefill_batch(batch_module) -> None:
         public.PromptProcessingBatch = _row_prefill_batch_class(base)
 
 
-def _report_row_prefill(progress: dict, batches) -> None:
-    """Tell each watched row of ``batches`` (``RowPrefillBatch``) the chunks run since it was last told."""
+def _queued_row_prefill(progress: dict, generator, batches) -> tuple:
+    """``(batch, columns, uids, marker)`` per batch (mlx-vlm empties its uids as it turns to decode); told once the next
+    chunk is queued, the marker waits only for these batches' caches."""
+    if not progress:
+        return ()
+    batches = {id(batch): batch for batch in batches if batch is not None
+               and getattr(batch, "_unsloth_prefilled", 0) not in (0, getattr(batch, "_unsloth_reported", 0))
+               and any(uid in progress for uid in batch.uids)}
+    if not batches:
+        return ()
+    import mlx.core as mx
+    from .inference import _on_stream
+
+    with _on_stream(stream) if (stream := getattr(generator, "stream", None)) is not None else ExitStack():
+        marker = mx.zeros((1,))
+        mx.async_eval([entry.state for batch in batches.values() for entry in batch.prompt_cache], marker)
+    return tuple((batch, batch._unsloth_prefilled, list(batch.uids), marker) for batch in batches.values())
+
+
+def _report_row_prefill(progress: dict, queued) -> None:
+    """Tell each watched row of ``queued`` (from `_queued_row_prefill`) the chunks run since it was last told."""
     if not progress:
         return
-    for batch in {id(batch): batch for batch in batches if batch is not None}.values():
-        done = getattr(batch, "_unsloth_prefilled", 0)
+    for batch, done, uids, marker in queued:
         columns = getattr(batch, "_unsloth_columns", None)
-        if not done or columns is None or done == batch._unsloth_reported:
+        if columns is None or done == batch._unsloth_reported:
             continue
-        uids = [uid for uid in batch.uids if uid in progress]
+        uids = [uid for uid in uids if uid in progress]
         if not uids:
             continue
         batch._unsloth_reported = done
         import mlx.core as mx
-        # mlx-vlm only queued the chunk.
-        mx.eval([entry.state for entry in batch.prompt_cache])
+        mx.eval(marker)
         for uid in uids:
             if not progress[uid](done, columns, batch._unsloth_cached):
                 del progress[uid]
@@ -4008,11 +4025,12 @@ class _VLMBatchAdapter:
                     "mlx-vlm ended its event stream before every request "
                     "reported a finish reason."
                 )
-            # Told a step late, as a BatchStream row is, so no step's tokens wait on the chunk it queued.
-            _report_row_prefill(progress, prefilling)
             prompting = getattr(generator, "_prompt_batch", None) if progress else None
-            _, events = _next_vlm_batch(generator)
-            prefilling = (prompting, getattr(generator, "_prompt_batch", None)) if progress else ()
+            try:
+                _, events = _next_vlm_batch(generator)
+            finally:
+                _report_row_prefill(progress, prefilling)
+            prefilling = _queued_row_prefill(progress, generator, (prompting, getattr(generator, "_prompt_batch", None)))
             prompting = None
             if not events:
                 if self._admission_stalled(generator):
@@ -4573,12 +4591,13 @@ class _VLMBatchSession:
                     "reported a finish reason."
                 )
             self._hand_back_rows()
-            # The last step's chunks: waiting there held back its tokens; nothing here ends before them.
-            self._report_prefill(*self._prefilling)
             prompting = getattr(self.generator, "_prompt_batch", None) if self._progress else None
-            _, events = self._cache_materializer.next()
-            # Held only to report (a finished prompt batch still owns its pre-merge cache).
-            self._prefilling = (prompting, getattr(self.generator, "_prompt_batch", None)) if self._progress else ()
+            try:
+                _, events = self._cache_materializer.next()
+            finally:
+                self._report_prefill(*self._prefilling)
+            self._prefilling = _queued_row_prefill(self._progress, self.generator,
+                                                   (prompting, getattr(self.generator, "_prompt_batch", None)))
             prompting = None
             if not events:
                 if self.adapter._admission_stalled(self.generator):
@@ -4590,8 +4609,8 @@ class _VLMBatchSession:
             self.usable = False
             raise
 
-    def _report_prefill(self, *batches) -> None:
-        _report_row_prefill(self._progress, batches)
+    def _report_prefill(self, *queued) -> None:
+        _report_row_prefill(self._progress, queued)
 
     def _schedule_prefill(self) -> None:
         """Run the prefill with the fewest prompt tokens left, queued rows included. Batches park

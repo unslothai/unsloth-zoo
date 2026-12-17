@@ -1096,6 +1096,30 @@ def test_qsa_block_selection_refuses_a_zero_budget():
         select_blocks(scores, complete, 0, 128)
 
 
+def test_qsa_long_index_rows_keep_stable_ties_and_full_buckets(monkeypatch):
+    from unsloth_zoo.mlx import attention
+    if attention._select_threads() != 1024:
+        pytest.skip("needs 1024 threads per group")
+    kernel, widths = attention._select_keys_kernel, []
+    monkeypatch.setattr(attention, "_select_keys_kernel", lambda wide: widths.append(wide) or kernel(wide))
+    complete = mx.array([[7, 2049, 5173, 6143], [6143, 5173, 2049, 7]], mx.int32)
+    for threads, n in ((1024, 6143), (1024, 6144), (1024, 32773), (512, 6144)):
+        monkeypatch.setattr(attention, "_select_threads", lambda: threads)
+        ids = mx.arange(n, dtype = mx.uint32)
+        random = mx.random.randint(0, 1 << 30, (n,), dtype = mx.uint32, key = mx.random.key(n))
+        rows = mx.stack([ids, ids % 71, random, mx.where(ids % 13 == 0, mx.array(0xffffffff, mx.uint32), random)])
+        keys = mx.stack([rows, rows[::-1]])
+        counts = mx.where(complete == 6143, n, complete)
+        monkeypatch.setattr(attention, "_index_order_keys", lambda *args: keys)
+        got = score_and_select_blocks(mx.zeros((2, 1, 4, 128)), mx.zeros((2, 1, n, 128)), counts, 512, 128)
+        for b in range(2):
+            for row in range(4):
+                valid = keys[b, row, :counts[b, row].item()].tolist()
+                picks = sorted(range(len(valid)), key = valid.__getitem__)[-512:]
+                assert got[b, row].tolist() == [-1] * (512 - len(picks)) + sorted(picks)
+    assert widths == [False, True, True, False]
+
+
 def test_qsa_score_and_select_blocks_nax(monkeypatch):
     from unsloth_zoo.mlx import attention as qsa_attn
     q, k = mx.zeros((1, 4, 64, 128), mx.bfloat16), mx.zeros((1, 1, 600, 128), mx.bfloat16)

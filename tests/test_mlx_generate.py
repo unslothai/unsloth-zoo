@@ -701,13 +701,14 @@ def test_a_text_row_hears_each_prompt_chunk_past_what_it_did_not_hear_prefilled(
         "cached": [(1, 1, 3)],
         "prefilled": [(2, 4, 0), (4, 4, 0)],
     }
-    from unsloth_zoo.mlx.generate import _report_row_prefill
+    from unsloth_zoo.mlx.generate import _queued_row_prefill, _report_row_prefill
     batch = types.SimpleNamespace(uids=[3, 5, 7], prompt_cache=[], _unsloth_prefilled=4, _unsloth_columns=9,
                                   _unsloth_reported=0, _unsloth_cached=2)
     rows = {uid: _PromptProgress(tell(uid)) for uid in (5, 7)}
-    _report_row_prefill(rows, [batch, batch])
-    _report_row_prefill(rows, [batch])
+    _report_row_prefill(rows, _queued_row_prefill(rows, None, [batch, batch]))
+    _report_row_prefill(rows, _queued_row_prefill(rows, None, [batch]))
     assert heard[5] == heard[7] == [(4, 9, 2)] and 3 not in heard
+    assert _queued_row_prefill(rows, None, [types.SimpleNamespace(uids=[5], prompt_cache=[])]) == ()   # a stock batch
     failing = _PromptProgress(lambda *_: 1 / 0)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
@@ -2280,13 +2281,14 @@ def test_a_vision_row_hears_each_prefill_chunk_once_it_has_run(monkeypatch):
         def prompt_step(self):
             left = self._inputs_embeds.shape[1]
             n = min(4, left - 1)
+            order.append(("chunk", self.uids[0]))
             self._inputs_embeds = types.SimpleNamespace(shape=(1, left - n, 4))
             return n
 
     public = types.SimpleNamespace(PromptProcessingBatch=Prompt)
     monkeypatch.setitem(sys.modules, "mlx_vlm.generate", public)
     order = []
-    monkeypatch.setattr(mx, "eval", lambda states: order.append(("eval", states[0])))
+    monkeypatch.setattr(mx, "eval", lambda marker: order.append("wait"))
 
     class Generator(_OpenVLMGenerator):
         @property
@@ -2310,14 +2312,9 @@ def test_a_vision_row_hears_each_prefill_chunk_once_it_has_run(monkeypatch):
     session = _vlm_session(Generator, prefill_batch_size=1)
     session.generator.built, session.generator.left, session.generator.completion_batch_size = [], {}, 4
     session.generator._generation_batch = type("Decoding", (), {"uids": [], "__len__": lambda self: len(self.uids)})()
-    session.adapter.batch_module = public
-
-    def loud(*progress):
-        order.append(("loud", progress))
-        if progress[0] == 8:
-            raise OSError("the reply's client went away")
-    quiet = session.add(GenerationRequest(prompt="ab"))
-    loud = session.add(GenerationRequest(prompt="cd", prompt_progress=loud))
+    session.adapter.batch_module = types.SimpleNamespace(PromptProcessingBatch=Prompt)
+    quiet = session.add(GenerationRequest(prompt="ab", prompt_progress=lambda *done: order.append(("quiet", done)) or 1 / 0))
+    loud = session.add(GenerationRequest(prompt="cd", prompt_progress=lambda *done: order.append(("loud", done))))
     finished = []
     with pytest.warns(UserWarning, match="its row reports no more progress"):
         while session.rows_in_flight:
@@ -2326,14 +2323,15 @@ def test_a_vision_row_hears_each_prefill_chunk_once_it_has_run(monkeypatch):
                 finished += [event.index] if event.result else []
     assert finished == [quiet, loud]
     # Each chunk is waited for, then told once, after the step's tokens; a failing reporter stops alone.
-    assert order == [
-        ("token", quiet), ("eval", "cache [1]"), ("loud", (4, 14, 0)),
-        ("token", quiet), ("eval", "cache [1]"), ("loud", (8, 14, 0)),
-        ("token", quiet), *[("token", loud)] * 3,
-    ]
+    told = lambda n: [("token", quiet), ("chunk", loud), "wait", ("loud", (n, 14, 0))]
+    assert order == [("chunk", quiet)] * 2 + ["wait", ("quiet", (4, 6, 0)), ("chunk", loud), *told(4), *told(8),
+                                              *told(12), "wait", ("loud", (13, 14, 0)), *[("token", loud)] * 3]
     assert session._progress == {} and session._prefilling == ()
-    cancelled = session.add(GenerationRequest(prompt="ef", prompt_progress=print))
+    cancelled = session.add(GenerationRequest(prompt="ef", prompt_progress=lambda *progress: order.append(progress)))
     assert list(session.step()) == [] and session._prefilling
+    with monkeypatch.context() as failing, pytest.raises(ZeroDivisionError):   # a failing step still tells the last chunk
+        failing.setattr(session._cache_materializer, "next", lambda: 1 / 0) or list(session.step())
+    assert order[-1] == (4, 9, 0)
     assert session.cancel(cancelled) and session._prefilling == ()
     session.add(GenerationRequest(prompt="gh"))
     assert list(session.step()) == [] and session._prefilling == ()
