@@ -38,11 +38,13 @@ __all__ = [
     "patch_converter_source_for_tokenizers_v1",
 ]
 
+import inspect
 import re
 
 GGUF_TOKENIZERS_V1_MARKER = "# unsloth: tokenizers 1.x gguf-py compat"
 
-_PRELUDE_BODY = GGUF_TOKENIZERS_V1_MARKER + '''
+
+# Self-contained (imports inside): its source is also pasted into the generated converter.
 def _unsloth_gguf_tokenizers_v1_compat():
     import json as _json, os as _os, sys as _sys
     if _os.environ.get("UNSLOTH_GGUF_TOKENIZERS_V1_COMPAT", "1") == "0": return False
@@ -170,17 +172,19 @@ def _unsloth_gguf_tokenizers_v1_compat():
         _cls._unsloth_tokenizers_v1_compat = True
     _vocab._unsloth_tokenizers_v1_compat = True
     return True
-'''
-_PRELUDE_CALL = "try: _unsloth_gguf_tokenizers_v1_compat()\nexcept Exception: pass\n"
-GGUF_TOKENIZERS_V1_PRELUDE = _PRELUDE_BODY + _PRELUDE_CALL
+
+
+try:
+    GGUF_TOKENIZERS_V1_PRELUDE = GGUF_TOKENIZERS_V1_MARKER + "\n" + inspect.getsource(_unsloth_gguf_tokenizers_v1_compat) \
+        + "try: _unsloth_gguf_tokenizers_v1_compat()\nexcept Exception: pass\n"
+except (OSError, TypeError):
+    GGUF_TOKENIZERS_V1_PRELUDE = None
 
 
 def install_gguf_tokenizers_v1_compat():
     """Apply the gguf-py tokenizers 1.x compat to this process. Returns True when active."""
-    namespace = {}
-    exec(compile(_PRELUDE_BODY, "<unsloth gguf tokenizers v1 compat>", "exec"), namespace)
     try:
-        return bool(namespace["_unsloth_gguf_tokenizers_v1_compat"]())
+        return bool(_unsloth_gguf_tokenizers_v1_compat())
     except Exception:
         return False
 
@@ -191,7 +195,7 @@ _IMPORT_GGUF = re.compile(rb"(^import gguf[ \t]*\r?\n)", re.MULTILINE)
 def patch_converter_source_for_tokenizers_v1(content):
     """Insert the prelude after the converter's first `import gguf`. Idempotent; returns the bytes unchanged when
     the marker is already there or there is no `import gguf` line."""
-    if GGUF_TOKENIZERS_V1_MARKER.encode("utf-8") in content:
+    if GGUF_TOKENIZERS_V1_PRELUDE is None or GGUF_TOKENIZERS_V1_MARKER.encode("utf-8") in content:
         return content
     match = _IMPORT_GGUF.search(content)
     if match is None:
