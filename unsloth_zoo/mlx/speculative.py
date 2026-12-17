@@ -1867,8 +1867,8 @@ def _initial_tree_rows(model, controller, drafter, row):
 
 # Wide verifies bind whole expert banks; mlx counts their full extent and would split each layer's command buffer.
 _VERIFY_BUFFER_MB = 256
-# Narrow Fast Verify rounds on SIMD-group GPUs are host-bound; fewer command buffers cut their encoding time.
-_SIMD_ROUND_ROWS, _SIMD_ROUND_BUFFER = 4, 400
+# Narrow Fast Verify rounds use fewer command buffers to reduce encoding time.
+_NARROW_ROUND_ROWS, _NARROW_ROUND_BUFFER = 4, 400
 # mlx's own Metal defaults by architecture suffix; mx.config caches whatever default its first read passes.
 _MLX_BUFFER_DEFAULTS = {"MLX_MAX_OPS_PER_BUFFER": {"p": 20, "s": 50, "d": 50}, "MLX_MAX_MB_PER_BUFFER": {"s": 50, "d": 50}}
 
@@ -1895,11 +1895,9 @@ def _verify_buffer_budget():
 
 
 def _round_buffer_budget(fast_verify, rows):
-    from .inference import _simd_matrix_gpu
-
-    if not (fast_verify and rows <= _SIMD_ROUND_ROWS and _simd_matrix_gpu()):
+    if not (fast_verify and rows <= _NARROW_ROUND_ROWS):
         return nullcontext()
-    return _buffer_budget(MLX_MAX_OPS_PER_BUFFER = _SIMD_ROUND_BUFFER, MLX_MAX_MB_PER_BUFFER = _SIMD_ROUND_BUFFER)
+    return _buffer_budget(MLX_MAX_OPS_PER_BUFFER = _NARROW_ROUND_BUFFER, MLX_MAX_MB_PER_BUFFER = _NARROW_ROUND_BUFFER)
 
 
 class SpeculativeEngine:
