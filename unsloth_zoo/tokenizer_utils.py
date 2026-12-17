@@ -227,7 +227,35 @@ def add_new_tokens(
     if method == "interpolation":
         pieces = [tokenizer(token, add_special_tokens = False).input_ids for token in new_tokens]
     multiple = _vocab_pad_multiple(pad_to_multiple_of)
+    # Already present, trained base vocab tokens need no trainable tables. Added tokens, untrained (all zero) rows
+    # and a tokenizer that grew separately keep the old resize + train path.
+    if not new_tokens and not _existing_tokens_need_training(model, tokenizer, overlapping_tokens):
+        return
     _initialize_added_rows(model, len(tokenizer), None, multiple, pieces, interpolation, tokenizer, new_tokens)
+
+
+def _existing_tokens_need_training(model, tokenizer, tokens, eps = 1e-16):
+    head = model.get_output_embeddings()
+    embedding_matrix = model.get_input_embeddings().weight
+    rows = embedding_matrix.shape[0]
+    if head is not None:
+        rows = min(rows, head.weight.shape[0])
+    if len(tokenizer) > rows:
+        return True
+    # An added token may come from a separate tokenizer.add_tokens into spare padded rows: indistinguishable from a
+    # shipped one, so keep training as before.
+    get_added_vocab = getattr(tokenizer, "get_added_vocab", None)
+    if callable(get_added_vocab) and any(token in get_added_vocab() for token in tokens):
+        return True
+    vocab = tokenizer.get_vocab()
+    ids = [vocab[token] for token in tokens if token in vocab]
+    if not ids:
+        return False
+    with torch.no_grad():
+        picked = embedding_matrix[ids]
+        untrained = (torch.amax(picked, axis = 1) <= eps) & (torch.amin(picked, axis = 1) >= -eps)
+    return bool(untrained.any())
+pass
 
 
 def _initialize_added_rows(model, old_length, new_vocab_length, pad_to_multiple_of, new_token_pieces, interpolation,
