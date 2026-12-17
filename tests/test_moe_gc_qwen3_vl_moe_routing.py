@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Checkpoint recomputes of the patched Qwen3-VL-MoE block reuse the first pass's routing, even if the router swings in grad mode."""
-
 import os
 
 import pytest
