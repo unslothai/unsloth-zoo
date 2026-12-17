@@ -59,7 +59,6 @@ def trainable_tokens_weight_meta(lm_head):
     weight = getattr(base, "weight", None)
     if not isinstance(weight, torch.Tensor) or not callable(getattr(deltas, "keys", None)):
         return None
-    # Disabled or inactive: .weight is the original tensor, not a copy.
     if getattr(lm_head, "disable_adapters", False) or not lm_head.active_adapters:
         return None
     active = [name for name in adapter.active_adapters if name in deltas]

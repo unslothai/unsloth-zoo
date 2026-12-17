@@ -103,7 +103,7 @@ def test_meta_answers_like_the_merged_weight_without_merging(tied, mode, merges)
         else:
             assert merges[0] == 1
     if mode == "grad":
-        assert meta.requires_grad  # frozen base, trainable rows: the merged weight needs a gradient
+        assert meta.requires_grad
 
 
 def test_plain_and_lora_heads_are_untouched():
