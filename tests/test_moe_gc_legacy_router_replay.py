@@ -46,6 +46,8 @@ CONFIGS = {
     "Qwen3NextSparseMoeBlock": ("Qwen3NextConfig", dict(num_experts = E, moe_intermediate_size = 8,
                                                         shared_expert_intermediate_size = 8)),
     "OlmoeSparseMoeBlock": ("OlmoeConfig", dict(num_experts = E)),
+    "Ernie4_5_MoeSparseMoeBlock": ("Ernie4_5_MoeConfig", dict(moe_num_experts = E, moe_k = K, moe_intermediate_size = 8,
+                                                              moe_num_shared_experts = 1)),
     "PhimoeSparseMoeBlock": ("PhimoeConfig", dict(num_local_experts = E)),
     "GraniteMoeMoE": ("GraniteMoeConfig", dict(num_local_experts = E)),
     "GraniteMoeHybridMoE": ("GraniteMoeHybridConfig", dict(num_local_experts = E, mamba_n_heads = 8)),
