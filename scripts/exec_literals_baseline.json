@@ -247,6 +247,13 @@
     {
       "file": "unsloth_zoo/mlx/inference.py",
       "sink": "compile",
+      "digest": "26449bdda2f2c995",
+      "count": 1,
+      "reason": "Recompiles mlx-vlm's SparseMoE.__call__ from its own AST. The tree comes from inspect.getsource on the installed module, only after its live code objects are checked to be the ones that source compiles to; the only edits rename its single `_route(...)` call to a fixed `_unsloth_route` parameter, drop decorators and annotations, and wrap it in a fixed factory spelled out in unsloth_zoo/mlx/inference.py. It is compiled under the original co_filename and executed in that function's own module globals. No caller input, file content or network data reaches the compiled text."
+    },
+    {
+      "file": "unsloth_zoo/mlx/inference.py",
+      "sink": "compile",
       "digest": "bcb6972ff2f41122",
       "count": 1,
       "reason": "Recompiles an mlx-vlm decode method from its own AST. The tree comes from inspect.getsource on the installed module, the only edit swaps two fixed attribute names spelled out in unsloth_zoo/mlx/inference.py, and it is compiled under the original co_filename and executed in that function's own globals. No caller input, file content or network data reaches the compiled text."
@@ -264,6 +271,13 @@
       "digest": "ae8d4def96cf1884",
       "count": 1,
       "reason": "Recompiles an mlx-vlm decode method from its own AST. The tree comes from inspect.getsource on the installed module, the only edit swaps two fixed attribute names spelled out in unsloth_zoo/mlx/inference.py, and it is compiled under the original co_filename and executed in that function's own globals. No caller input, file content or network data reaches the compiled text."
+    },
+    {
+      "file": "unsloth_zoo/mlx/inference.py",
+      "sink": "exec",
+      "digest": "b949f7e0dc018a74",
+      "count": 1,
+      "reason": "Recompiles mlx-vlm's SparseMoE.__call__ from its own AST. The tree comes from inspect.getsource on the installed module, only after its live code objects are checked to be the ones that source compiles to; the only edits rename its single `_route(...)` call to a fixed `_unsloth_route` parameter, drop decorators and annotations, and wrap it in a fixed factory spelled out in unsloth_zoo/mlx/inference.py. It is compiled under the original co_filename and executed in that function's own module globals. No caller input, file content or network data reaches the compiled text."
     },
     {
       "file": "unsloth_zoo/patching_utils.py",
