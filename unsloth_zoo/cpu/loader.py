@@ -3751,6 +3751,9 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
 
 def _save_merged(model, save_directory, save_method, **kwargs):
     """Streamed merge when the model allows it, else the full merged copy."""
+    if save_method not in ("lora", "merged_16bit", "merged_float32"):
+        # An unknown name would fall through every dtype branch and silently save the model's native dtype.
+        raise ValueError(f"Unsloth (CPU): unknown internal save_method {save_method!r}.")
     if kwargs.get("safe_serialization", True) and _stream_merged_save(
         model, save_directory, save_method, kwargs.get("max_shard_size"),
     ):
@@ -3912,7 +3915,7 @@ def _save_gguf(self, save_directory, tokenizer, methods, imatrix):
     merged_directory = os.path.join(save_directory, "merged_16bit")
     # Merged weights stay fp32 so converter casts once; fp16 (no native bf16) clips bf16 range.
     unrounded = [m for m in methods if m in ("f32", "f16")]
-    _save_merged(self, merged_directory, "merged_32bit")
+    _save_merged(self, merged_directory, "merged_float32")
     if tokenizer is not None:
         tokenizer.save_pretrained(merged_directory)
     quantizer, converter = install_llama_cpp(print_output = False)
