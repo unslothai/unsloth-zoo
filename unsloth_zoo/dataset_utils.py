@@ -1606,18 +1606,23 @@ def train_on_responses_only(
     mask_out_groups  = tuple(mask_out_lookup.items())
     mask_out_firsts  = frozenset(mask_out_lookup) if len(mask_out_lookup) > 4 else None
 
+    _response_loss_masks = ("attention_mask",)
     def _train_on_responses_only(examples):
         result = _mask_documents(examples)
         # Pretokenized rows can be padded inside a response: attention_mask 0 is never a target,
         # while an EOS that doubles as PAD keeps mask 1. Applied after packed rows are rejoined.
-        masks = examples.get("attention_mask") if hasattr(examples, "get") else None
-        if masks is not None and getattr(masks, "ndim", 2) == 2:
+        for key in _response_loss_masks:
+            masks = examples.get(key) if hasattr(examples, "get") else None
+            if masks is None: continue
+            if key == "attention_mask" and getattr(masks, "ndim", 2) != 2: continue
             if hasattr(masks, "tolist"): masks = masks.tolist()
             for labels, mask in zip(result["labels"], masks):
                 if mask is None: continue
                 if hasattr(mask, "tolist"): mask = mask.tolist()
-                if not isinstance(mask, (list, tuple)) or len(mask) != len(labels) or 0 not in mask:
-                    continue
+                if not isinstance(mask, (list, tuple)) or len(mask) != len(labels):
+                    if key == "attention_mask": continue
+                    raise ValueError(f"Unsloth: {key} must have one entry per input token.")
+                if 0 not in mask: continue
                 for i, keep in enumerate(mask):
                     if keep == 0: labels[i] = -100
         return result
@@ -3051,6 +3056,18 @@ def train_on_responses_only(
     if _pads_through_a_processor(getattr(trainer, "data_collator", None)):
         _refuse_packing_that_will_not_happen(trainer.data_collator, None)
 
+    # Older TRL collators mask at batch time; the Seq2Seq replacement only pads, so mask before filtering empty rows.
+    _replacing_trl_masks = (
+        not packing_enabled and not is_trl_padding_free_collator(data_collator)
+        and hasattr(data_collator, "completion_only_loss")
+        and any(cls.__name__ == "DataCollatorForLanguageModeling" and cls.__module__.startswith("trl.")
+                for cls in type(data_collator).__mro__)
+    )
+    if _replacing_trl_masks:
+        _response_loss_masks += ("assistant_masks",)
+        if data_collator.completion_only_loss:
+            _response_loss_masks += ("completion_mask",)
+
     def _mask_split(dataset, dataset_name):
         # Arrow rows are pyarrow Tables, unreadable here and by a torch DataLoader: return python format.
         fmt = None if isinstance(dataset, IterableDataset) else getattr(dataset, "format", None)
@@ -3333,6 +3350,9 @@ def train_on_responses_only(
                 # numeric `sample_weight` or auxiliary target still comes through.
                 if _keep_every_column:
                     unusable = _text_columns | _untensorizable_columns(dataset)
+                    if _replacing_trl_masks:
+                        # tokenizer.pad cannot stack ragged masks.
+                        unusable = unusable | {"assistant_masks", "completion_mask"}
                     # `label` is a reserved collator alias, not an extra column:
                     # DataCollatorForSeq2Seq reads `"label" if "label" in
                     # features[0] else "labels"`, so a numeric `label` beside the
