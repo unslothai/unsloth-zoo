@@ -2013,11 +2013,10 @@ pass
 
 
 def _array_to_pil(image):
-    """NumPy / torch image (HWC or CHW, uint8 or [0, 1] float) as PIL, via transformers' converter."""
     from transformers.image_transforms import to_pil_image
     if torch.is_tensor(image):
         image = image.detach().cpu()
-    if image.ndim == 2:  # grayscale: give it a channel axis to infer
+    if image.ndim == 2:
         image = image[..., None]
     return to_pil_image(image)
 pass
@@ -2653,7 +2652,7 @@ class UnslothVisionDataCollator:
         try:
             msg_list = (p_msgs or []) + (c_msgs or [])
             column = example.get("images")
-            # len(), not truthiness: with_format("torch") stacks the column into one (N, C, H, W) tensor.
+            # len(), not truthiness: bool() raises on a with_format("torch") column stacked as (N, C, H, W).
             if column is not None and len(column) > 0:
                 imgs = self._load_column_images(column)
                 vids = []
@@ -2688,7 +2687,6 @@ class UnslothVisionDataCollator:
             factor = self.patch_size * 2
 
         for i, img in enumerate(image):
-            # Arrays and tensors (datasets.with_format("torch"), cv2 frames) have no PIL .size / .resize.
             if isinstance(img, (np.ndarray, torch.Tensor)):
                 img = image[i] = _array_to_pil(img)
             if is_tuple:

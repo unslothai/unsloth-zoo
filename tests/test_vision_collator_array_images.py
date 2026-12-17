@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""NumPy / torch images in an images column resize like PIL ones, and a stacked column is not dropped."""
-
 from __future__ import annotations
 
 import numpy as np
@@ -56,7 +54,7 @@ def test_array_images_resize_like_pil(kind, image_size):
     assert isinstance(got, Image.Image)
     assert got.size == want.size
     diff = np.abs(np.asarray(got, dtype = np.int16) - np.asarray(want, dtype = np.int16))
-    # [0, 1] floats round-trip through uint8 with at most one step of error before resampling.
+    # Float input can be one uint8 step off before resampling; allow 2 after.
     assert diff.max() <= (0 if kind != "numpy_float01" else 2)
 
 
@@ -80,8 +78,6 @@ class _Tokenizer:
 
 
 class _Processor:
-    """Records the images each processor call receives."""
-
     def __init__(self):
         self.tokenizer = _Tokenizer()
         self.image_processor = object()
