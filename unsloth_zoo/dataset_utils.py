@@ -1599,9 +1599,8 @@ def train_on_responses_only(
 
     def _train_on_responses_only(examples):
         result = _mask_documents(examples)
-        # The collator ignores padding it adds, but a pretokenized response can
-        # already include padding before collation. Keep a real EOS even when
-        # it doubles as PAD. Apply the original mask after rejoining packed rows.
+        # Pretokenized rows can be padded inside a response: attention_mask 0 is never a target,
+        # while an EOS that doubles as PAD keeps mask 1. Applied after packed rows are rejoined.
         masks = examples.get("attention_mask") if hasattr(examples, "get") else None
         if masks is not None and getattr(masks, "ndim", 2) == 2:
             if hasattr(masks, "tolist"): masks = masks.tolist()

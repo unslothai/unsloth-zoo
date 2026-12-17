@@ -162,7 +162,7 @@ def test_an_explicit_one_maps_in_process(monkeypatch):
 @pytest.mark.parametrize("tensor", [False, True])
 @pytest.mark.parametrize("packed", [False, True])
 def test_prepadded_response_ignores_only_masked_positions(tensor, packed):
-    # The last visible token also serves as padding. Preserve existing label masks.
+    # Token 21 is both the response's last real token and the padding id.
     row = ROW + [21, 21]
     batch = {"input_ids": [row], "attention_mask": [[1] * len(ROW) + [0, 0]]}
     if packed:
