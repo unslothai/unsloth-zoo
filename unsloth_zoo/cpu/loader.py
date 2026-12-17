@@ -3335,16 +3335,23 @@ def _stream_merge_source(model, table_keys = None, token_tables = None):
                     and type(table).__name__.endswith("RMSNorm") and not table._modules
                     and isinstance(getattr(table, "weight", None), torch.nn.Parameter)
                     and table.weight.ndim == 1 and table.weight.shape == module.original_module.weight.shape)
-            if not (norm or (module is hf.get_input_embeddings() and type(table) is torch.nn.Embedding)
-                    or ((score_head or module is hf.get_output_embeddings())
-                        and type(table) is torch.nn.Linear and table.bias is None)):
+            head = (score_head or module is hf.get_output_embeddings()) and type(table) is torch.nn.Linear
+            if not (norm or head or (module is hf.get_input_embeddings() and type(table) is torch.nn.Embedding)):
                 return None
-            if type(table.weight) is not torch.nn.Parameter or table.weight.device.type != "cpu" \
-                    or not table.weight.is_floating_point() or set(table.state_dict()) != {"weight"}:
+            # Phi and GPT-J train a vocabulary-sized bias along with the saved output weight.
+            fields = ("weight", "bias") if head and table.bias is not None else ("weight",)
+            if set(table.state_dict()) != set(fields):
+                return None
+            for field in fields:
+                tensor = getattr(table, field)
+                if type(tensor) is not torch.nn.Parameter or tensor.device.type != "cpu" or not tensor.is_floating_point():
+                    return None
+            if head and table.bias is not None and table.bias.shape != (table.weight.shape[0],):
                 return None
             for key in module.state_dict():
                 table_keys[f"{path}.{key}"] = None
-            table_keys[f"{path}.modules_to_save.{active[0]}.weight"] = f"{path}.weight"
+            for field in fields:
+                table_keys[f"{path}.modules_to_save.{active[0]}.{field}"] = f"{path}.{field}"
             continue
         if name == "Linear4bit" and (not packed or type(module) not in (Linear4bit, Lora4bit)):
             return None
