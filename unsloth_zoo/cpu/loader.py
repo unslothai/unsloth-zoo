@@ -3721,7 +3721,7 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
         owner = out.rsplit(".", 1)[0]
         stored = owner in bf16_stored and out.endswith(".weight") and tensor.dtype == torch.bfloat16
         if out in bias_updates:
-            # PEFT scales the whole B(A(x)) output. Add its bias once, in fp32, without editing the live base.
+            # PEFT scales the whole B(A(x)) output, bias included.
             delta, scale = bias_updates[out]
             make = lambda b = tensor, d = delta, s = scale: b.detach().float() + d.detach().float() * s
             dtype = tensor.dtype
