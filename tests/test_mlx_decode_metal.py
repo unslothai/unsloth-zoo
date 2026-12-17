@@ -3459,7 +3459,7 @@ def test_folded_lane_projection_matches_separate_preparation(monkeypatch):
 
 
 def _inkling2_loop_model(hidden = 128, normalize_values = True):
-    from mlx_vlm.models.inkling2 import language as ink
+    ink = pytest.importorskip("mlx_vlm.models.inkling2.language", reason = "mlx-vlm < 0.8.1 has no Inkling 2")
     mx.random.seed(17)
     cfg = ink.TextConfig(
         model_type = "inkling2_loop", vocab_size = 64, unpadded_vocab_size = 64, hidden_size = hidden,
@@ -3531,7 +3531,7 @@ def test_exact_inkling2_attn_res_matches_stock_and_fuses_via_inference_scopes(mo
 
 
 def test_exact_inkling2_attn_res_state_limit_and_gemv_boundary(monkeypatch):
-    from mlx_vlm.models.inkling2 import language as ink
+    ink = pytest.importorskip("mlx_vlm.models.inkling2.language", reason = "mlx-vlm < 0.8.1 has no Inkling 2")
     limit, H = decode._ATTN_RES_MAX_STATES, 2304
     edge = H // (16 * limit)
     monkeypatch.setattr(decode, "_ATTN_RES_VERIFIED", {})
