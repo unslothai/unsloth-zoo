@@ -560,7 +560,10 @@ def _merge_lora(W, lora_stats, name, use_dequant_base = False):
     # Merge onto dequant(W4), not W16, for _DEQUANT_MERGE_BASE_MODEL_TYPES only (no-op elsewhere); the W16 error is
     # negligible for most but swamps Falcon-H1; a live 4bit base is taken as QLoRA, so a 16bit-trained adapter reloaded
     # in 4bit also folds onto dequant(W4).
-    if use_dequant_base and _is_bnb_4bit_base(getattr(lora_stats, "module", None)):
+    if use_dequant_base and (
+        _is_bnb_4bit_base(getattr(lora_stats, "module", None))
+        or _is_packed_nvfp4_linear(getattr(lora_stats, "module", None))
+    ):
         try:
             with _swapped_resident(lora_stats.module):
                 W_dq = dequantize_module_weight(lora_stats.module)
@@ -579,7 +582,9 @@ def _merge_lora(W, lora_stats, name, use_dequant_base = False):
     lora_B = lora_stats.lora_B.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking())
     lora_A = lora_stats.lora_A.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking())
     module = getattr(lora_stats, "module", None)
-    if (lora_B.shape[0] != W.shape[0] or getattr(lora_stats, "is_vocab", False)) and not _is_packed_gguf_linear(module):
+    if (lora_B.shape[0] != W.shape[0] or getattr(lora_stats, "is_vocab", False)) and not (
+        _is_packed_gguf_linear(module) or _is_packed_nvfp4_linear(module)
+    ):
         live = getattr(module, "weight", None)
         if live is not None and live.device.type != "meta" and tuple(live.shape) == (lora_B.shape[0], W.shape[1]):
             W = _with_live_vocab_rows(W, live)
@@ -650,9 +655,37 @@ def _has_active_adapter(module):
 pass
 
 
+_PACKED_NVFP4_COMPANION_SUFFIXES = (
+    ".weight_scale",
+    ".weight_global_scale",
+    ".input_global_scale",
+    ".input_scale",
+    ".weight_zero_point",
+)
+
+
+def _is_packed_nvfp4_linear(module) -> bool:
+    """True for a live packed NVFP4 / on-the-fly FP4 linear (`weight_packed` + `weight_scale` + `weight_global_scale`)."""
+    if module is None:
+        return False
+    params = getattr(module, "_parameters", None)
+    if not isinstance(params, dict):
+        return False
+    packed = params.get("weight_packed")
+    scale = params.get("weight_scale")
+    global_scale = params.get("weight_global_scale")
+    return (
+        isinstance(packed, torch.Tensor)
+        and packed.dtype == torch.uint8
+        and packed.dim() == 2
+        and isinstance(scale, torch.Tensor)
+        and isinstance(global_scale, torch.Tensor)
+    )
+
+
 def _is_packed_gguf_linear(module) -> bool:
     """True for a packed GGUF linear or head; reading its `.weight` decodes the whole matrix."""
-    if module is None:
+    if module is None or _is_packed_nvfp4_linear(module):
         return False
     params = getattr(module, "_parameters", None)
     if isinstance(params, dict) and params.get("weight_packed") is not None:
@@ -688,7 +721,7 @@ def _get_modules_to_save_weight(module, attr = "weight"):
 def check_if_quantized(module: torch.nn.Module) -> bool:
     # All Unsloth Zoo code licensed under LGPLv3
     # Adapted from https://github.com/huggingface/peft/blob/main/src/peft/utils/integrations.py
-    if _is_packed_gguf_linear(module):
+    if _is_packed_gguf_linear(module) or _is_packed_nvfp4_linear(module):
         return True
     if not hasattr(module, "weight"): return False
 
@@ -747,6 +780,47 @@ pass
 
 
 from peft.utils.integrations import dequantize_module_weight
+_peft_dequantize_module_weight = dequantize_module_weight
+
+
+def _dequantize_packed_nvfp4_linear(module: torch.nn.Module) -> torch.Tensor:
+    params = module._parameters
+    packed = params["weight_packed"]
+    scale = params["weight_scale"]
+    global_scale = params["weight_global_scale"]
+    dtype = getattr(module, "_unsloth_nvfp4_dtype", None)
+    if not isinstance(dtype, torch.dtype):
+        qs = getattr(getattr(module, "weight", None), "quant_state", None)
+        dtype = getattr(qs, "dtype", None)
+    if not isinstance(dtype, torch.dtype):
+        dtype = torch.bfloat16
+    target_device = scale.device
+    if packed.device != target_device:
+        packed = packed.to(target_device)
+    if global_scale.device != target_device:
+        global_scale = global_scale.to(target_device)
+    try:
+        from unsloth.kernels.nvfp4 import nvfp4_dequantize as _unsloth_nvfp4_dequantize
+    except Exception:
+        _unsloth_nvfp4_dequantize = None
+    if _unsloth_nvfp4_dequantize is not None:
+        return _unsloth_nvfp4_dequantize(packed, scale, global_scale, dtype)
+    rows, half = packed.shape
+    codes = torch.stack((packed & 0x0F, packed >> 4), dim = -1).reshape(rows, half * 2).to(torch.int32)
+    mag = codes & 7
+    e, m = (mag >> 1).to(torch.float32), (mag & 1).to(torch.float32)
+    values = torch.where(mag >= 2, (m + 2.0) * torch.exp2(e - 2.0), m * 0.5)
+    values = values * (1.0 - 2.0 * ((codes >> 3) & 1).to(torch.float32))
+    group_scale = scale.to(torch.float32) / global_scale.to(torch.float32).reshape(-1).narrow(0, 0, 1)
+    groups = group_scale.shape[1]
+    group_scale = group_scale.unsqueeze(-1).expand(rows, groups, 16).reshape(rows, -1).narrow(1, 0, half * 2)
+    return (values * group_scale).to(dtype)
+
+
+def dequantize_module_weight(module: torch.nn.Module) -> torch.Tensor:
+    if _is_packed_nvfp4_linear(module):
+        return _dequantize_packed_nvfp4_linear(module)
+    return _peft_dequantize_module_weight(module)
 import collections
 import numpy as np
 import inspect
@@ -1030,13 +1104,16 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
         elif ".lora_" in name: continue
 
         else:
-            if _is_packed_gguf_linear(module):
+            if _is_packed_gguf_linear(module) or _is_packed_nvfp4_linear(module):
                 _packed_gguf_modules[name + ".weight_packed"] = module
             new_keys = expand_module_keys(name, module, set())
             for key in new_keys:
                 if not key.endswith((".weight", ".bias")):
-                    # Drop quantized sub-keys (".weight."); keep gate_tanh, embedding etc
-                    if ".weight." in key:
+                    # Drop quantized sub-keys (".weight.") and packed NVFP4 scale companions; keep gate_tanh, embedding etc
+                    if ".weight." in key or (
+                        _is_packed_nvfp4_linear(module)
+                        and key.endswith(_PACKED_NVFP4_COMPANION_SUFFIXES)
+                    ):
                         remove_keys.add(key)
                     else:
                         pass
@@ -3808,7 +3885,7 @@ def get_torch_storage_size_new(x, element_size):
         mod = x.module
         # modules_to_save: use the saved weight shape directly
         saved_w = _get_modules_to_save_weight(mod)
-        if saved_w is None and _is_packed_gguf_linear(mod):
+        if saved_w is None and (_is_packed_gguf_linear(mod) or _is_packed_nvfp4_linear(mod)):
             return int(mod.in_features) * int(mod.out_features) * element_size
         if saved_w is None and hasattr(mod, "weight"):
             saved_w = mod.weight
