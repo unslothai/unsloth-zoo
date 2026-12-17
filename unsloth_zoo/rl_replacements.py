@@ -4359,9 +4359,7 @@ _GRPO_PREFIX_GROUPER_MOE_ATTRS = (
 )
 
 def grpo_prefix_grouper_model_ok(model, num_generations):
-    """Static PrefixGrouper exclusions, shared by its gate and the zero-advantage row skip: softcap
-    (FlexAttention skips it), hybrid SSM and unverified MoE (decoders may not thread prefix_seg_info), and fewer
-    than two generations per prompt."""
+    """Excludes softcap (FlexAttention skips it), SSM, and unverified MoE (decoders may not thread prefix_seg_info)."""
     cfg = getattr(model, "config", None)
     return (
         num_generations is not None and num_generations >= 2
@@ -5464,8 +5462,7 @@ def grpo_accumulated_loss(
         if _row_policy_ok:
             from unsloth_zoo.rl_replacements import grpo_zero_advantage_keep as _grpo_zero_advantage_keep
             # PrefixGrouper (no vLLM) groups rows by prompt content (TRL shuffles them): pass the groups so a
-            # dropped row never makes its forward larger. Only where it can engage: on an excluded model, or a
-            # layout grpo_prompt_groups cannot group, every dropped row is a smaller forward.
+            # dropped row never makes its forward larger; where PrefixGrouper cannot engage, a drop only shrinks it.
             from unsloth_zoo.rl_replacements import grpo_prefix_grouper_model_ok as _grpo_pg_model_ok
             _row_groups = None
             _row_any_zero = True

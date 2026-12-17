@@ -887,7 +887,6 @@ def test_prefix_grouper_keep_costs_the_two_row_floor(monkeypatch):
 
 
 def test_prefix_grouper_ungroupable_layout_still_skips(monkeypatch):
-    """grpo_prompt_groups returning None (PrefixGrouper cannot run either) must not turn the row skip off."""
     monkeypatch.setattr(rr, "grpo_prompt_groups", lambda *args, **kwargs: None)
     old = _score_old(_Model())
     kw = dict(use_vllm = False, correction = False, prefix_grouper = "1")
@@ -902,7 +901,6 @@ def test_prefix_grouper_ungroupable_layout_still_skips(monkeypatch):
 
 @pytest.mark.parametrize("excluded", ["softcap", "mamba", "one_generation"])
 def test_prefix_grouper_excluded_model_skips_without_groups(monkeypatch, excluded):
-    """PrefixGrouper never engages on these models, so its cost gate must not hold zero-advantage rows back."""
     seen = []
     monkeypatch.setattr(rr, "grpo_prompt_groups", lambda *args, **kwargs: seen.append(1))
     cfg = {
@@ -920,6 +918,5 @@ def test_prefix_grouper_excluded_model_skips_without_groups(monkeypatch, exclude
                                 model_fn = model_fn, trainer_attrs = attrs)
     assert seen == [] and calls == [2]
     assert trainer._unsloth_zero_advantage_rows_skipped == 4
-    # A plain dense model still gets the groups.
     _run(monkeypatch, _ADV, use_vllm = False, correction = False, prefix_grouper = "1")
     assert seen == [1]
