@@ -3703,9 +3703,24 @@ def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_
         d = _find_run(p, q[j : j + anchor], i + 1, len(p) - anchor + 1) if len(q) - j >= anchor else -1
         if d < 0:
             break
-        k = _match_len(p, d, q, j)
-        i, j, deleted = d + k, j + k, True
+        e = _match_len(p, d, q, j)
+        i, j, deleted = d + e, j + e, True
     kind = "deleted" if deleted else "diverge"
+    if deleted and i == len(p):
+        # A merged id before a header can match a later turn's end: move there only if it agrees with more of the prompt's tail.
+        ends, r = [], _find_run(q, p[-anchor:], j, len(q) - anchor + 1)
+        while r >= 0:
+            ends.append(r + anchor)
+            r = _find_run(q, p[-anchor:], r + 1, len(q) - anchor + 1)
+        if ends:
+            p_rev, q_rev = p[::-1], q[::-1]
+            if len(ends) <= 16:
+                agree = lambda t: _match_len(p_rev, 0, q_rev, len(q) - t)
+            else:
+                z = _z_function(p_rev + [object()] + q_rev)
+                agree = lambda t: z[len(p) + len(q) - t + 1]
+            best = max(ends, key = agree)
+            if agree(best) > agree(j): j = best
     # Short tail = merged token or prompt-only closers (Gemma 4 "<turn|>\n"); long = rewrite (Mistral v0.3 system):
     # start after the pc_ids match agreeing with most of the prompt's tail, not an earlier turn or an echo.
     tails = []
@@ -3714,7 +3729,6 @@ def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_
         while r >= 0:
             tails.append(r)
             r = _find_run(q, p[-anchor:], r + 1, len(q) - anchor + 1)
-    tails = [r for r in tails if r + anchor <= j + len(p) - i] or tails
     if tails:
         p_rev, q_rev = p[::-1], q[::-1]
         # Ids of the prompt's tail that pc_ids repeats just before tails[r] + anchor.
@@ -3724,7 +3738,13 @@ def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_
             # Repetitive prompts give O(n) candidates: score all in one linear Z pass, not O(n) each.
             z = _z_function(p_rev + [object()] + q_rev)[len(p) + 1 :]
             tail_match = lambda r: z[len(q) - r - anchor]
-        kind, j = "unaligned", max(tails, key = tail_match) + anchor
+        # A tail match past the prompt's remaining length must beat the best inside one by over anchor ids (echoing answers stay trained).
+        best = max(tails, key = tail_match)
+        inside = [r for r in tails if r + anchor <= j + len(p) - i]
+        if inside and best not in inside:
+            near = max(inside, key = tail_match)
+            if best < near + anchor or tail_match(best) <= tail_match(near) + anchor: best = near
+        kind, j = "unaligned", best + anchor
     if kind not in _PROMPT_COMPLETION_BOUNDARY_WARNED:
         _PROMPT_COMPLETION_BOUNDARY_WARNED.add(kind)
         if kind == "deleted":
