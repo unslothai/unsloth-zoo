@@ -421,11 +421,11 @@ def _advise(base, row, row_bytes):
 
 def _advise_rows(tables, found, here, planes = False):
     # One resident scale page does not imply the other scales and biases survived eviction.
-    if planes or (here and len(found) > _ADVISED_READS):
+    if planes:
         try:
             for _, index, row in found:
                 table = tables[index]
-                for i, field in enumerate(table.fields if planes else table.fields[:1]):
+                for i, field in enumerate(table.fields):
                     span = _RADVISORY.pack(field.offset + row * field.row_bytes, field.row_bytes)
                     fcntl.fcntl(field.fd if i else table.cached_fd, _F_RDADVISE, span)
             return True
@@ -573,7 +573,6 @@ class DiskEmbedding(nn.Module):
                     table.fields[0].fd = fd
         object.__setattr__(self, "_cache", cache)
         object.__setattr__(self, "_advised_decode", False)
-        object.__setattr__(self, "_advise_planes", False)
         object.__setattr__(self, "_planes", None)
         object.__setattr__(self, "_plane_files", None if cache is None else _plane_files(tables))
         self.dims = dims
@@ -691,7 +690,7 @@ class DiskEmbedding(nn.Module):
                 and _in_core(first[1].map, int(rows[0]), first[1].row_bytes))
         found = list(zip(miss.tolist(), shards.tolist(), rows.tolist()))
         limit = _MAPPED_READS if decode and self._advised_decode else _ADVISED_READS
-        planes = decode and self._advise_planes and len(found) > _SERIAL_READS
+        planes = decode and self._advised_decode and len(found) > _SERIAL_READS
         if 0 < len(found) <= limit and _advise_rows(self._tables, found, here, planes):
             for position, index, row in found:
                 for field, view in zip(self._tables[index].fields, views):
@@ -955,10 +954,6 @@ def offload_ple(model, model_dir, fraction, *, cast_dtype = None):
             object.__setattr__(replacement, "_planes", _warm_planes(tables))
         elif _stages_lookups(module) and not any(table.resident for table in tables):
             object.__setattr__(replacement, "_advised_decode", _prefers_advised(tables))
-            if replacement._advised_decode:
-                from .nax import _nax_gpu
-
-                object.__setattr__(replacement, "_advise_planes", _nax_gpu())
         _replace_module(model, path, replacement)
         on_disk, resident = replacement.offload_bytes()
         report["tables"] += 1
