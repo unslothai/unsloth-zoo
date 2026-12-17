@@ -389,6 +389,39 @@ def test_float16_bias_master_runs_on_data_parallel_replicas():
     assert all(p.grad is not None and p.grad.dtype == torch.float32 for p in masters.values())
 
 
+def _hub_kernel_func_pickle():
+    """pickle, plus the hub `kernels` function modules by reference to their module global.
+
+    With `kernels` installed, transformers turns e.g. `apply_rotary_pos_emb` into one instance of a class local to
+    `_create_func_module`, which every attention holds, so no model pickles there. Every other object pickles as
+    usual."""
+    import importlib
+    import pickle
+    import sys
+    import types
+
+    where = {}
+    for name, module in list(sys.modules.items()):
+        if module is None or not name.startswith("transformers.models."):
+            continue
+        for attr, value in list(vars(module).items()):
+            if isinstance(value, torch.nn.Module) and "<locals>" in type(value).__qualname__:
+                where[id(value)] = (name, attr)
+
+    class Pickler(pickle.Pickler):
+        def reducer_override(self, obj):
+            if id(obj) in where:
+                name, attr = where[id(obj)]
+                return getattr, (importlib.import_module(name), attr)
+            if isinstance(obj, types.ModuleType) and obj.__name__ in {name for name, _ in where.values()}:
+                return importlib.import_module, (obj.__name__,)
+            return NotImplemented
+
+    module = types.ModuleType("pickle")
+    module.Pickler = Pickler
+    return module
+
+
 def test_float16_bias_master_keeps_state_dict_and_pickles():
     """state_dict keys and dtypes unchanged; `.bias` outside forward is the float32 Parameter."""
     pytest.importorskip("peft")
@@ -406,7 +439,7 @@ def test_float16_bias_master_keeps_state_dict_and_pickles():
     with torch.no_grad():
         expected = model(input_ids=input_ids).logits
     buffer = io.BytesIO()
-    torch.save(model, buffer)
+    torch.save(model, buffer, pickle_module=_hub_kernel_func_pickle())
     buffer.seek(0)
     for clone in (copy.deepcopy(model), torch.load(buffer, weights_only=False)):
         with torch.no_grad():
