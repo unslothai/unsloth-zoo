@@ -3364,25 +3364,13 @@ def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_
     q = pc_ids if type(pc_ids) is list else list(pc_ids)
     n = min(len(p), len(q))
     if q[:n] == p[:n]: return n
-    i = j = i_lo = j_lo = _match_len(p, 0, q, 0)
+    i = j = _match_len(p, 0, q, 0)
     deleted = False
     while realign and i < len(p) and j < len(q):
         d = _find_run(p, q[j : j + anchor], i + 1, len(p) - anchor + 1) if len(q) - j >= anchor else -1
         if d < 0:
             break
         e = _match_len(p, d, q, j)
-        if i_lo == i and j_lo == j: i_lo, j_lo = d + e, j + e
-        if e > anchor and j + e < len(q) and _find_run(p, q[j + e : j + e + 1], d + e + 1, d + 2 * e - anchor + 1) >= 0:
-            # A repeated anchor can straddle the span's end and match further into the run: skip to the shift lining up most.
-            head = q[j : j + e + 1]
-            z = _z_function(head + [object()] + p[d + 1 : d + 2 * e + 2])
-            best = e
-            for s in range(d + 1, d + e - anchor + 1):
-                if len(p) - s <= best: break
-                if z[len(head) + s - d] > e:
-                    m = _match_len(p, s, q, j)
-                    if m > best: d, best = s, m
-            e = best
         i, j, deleted = d + e, j + e, True
     kind = "deleted" if deleted else "diverge"
     if deleted and i == len(p):
@@ -3403,14 +3391,11 @@ def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_
     # Short tail = merged token or prompt-only closers (Gemma 4 "<turn|>\n"); long = rewrite (Mistral v0.3 system):
     # start after the pc_ids match agreeing with most of the prompt's tail, not an earlier turn or an echo.
     tails = []
-    if realign and i < len(p) and len(p) - i_lo >= anchor:
-        # A shifted skip can pass the only tail match: then search from where the unshifted skip ended.
-        for start in (j, j_lo) if j_lo < j else (j,):
-            r = _find_run(q, p[-anchor:], start, len(q) - anchor + 1)
-            while r >= 0:
-                tails.append(r)
-                r = _find_run(q, p[-anchor:], r + 1, len(q) - anchor + 1)
-            if tails: break
+    if realign and len(p) - i >= anchor:
+        r = _find_run(q, p[-anchor:], j, len(q) - anchor + 1)
+        while r >= 0:
+            tails.append(r)
+            r = _find_run(q, p[-anchor:], r + 1, len(q) - anchor + 1)
     if tails:
         p_rev, q_rev = p[::-1], q[::-1]
         # Ids of the prompt's tail that pc_ids repeats just before tails[r] + anchor.
