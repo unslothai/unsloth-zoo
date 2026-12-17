@@ -64,8 +64,7 @@ _E4M3_MAX = 448.0
 
 # Engagement counters; tests read them.
 PACKED_EXPERT_STATS = {"calls": 0, "chunks": 0, "fused": 0}
-# Whether the host CPU computes bf16 in hardware (unsloth_zoo.cpu.runtime.cpu_bf16_supported), None until read. Kept here,
-# not in moe_utils, because moe_utils also runs as a compile-cache copy: both copies and the CPU loader share this list.
+# cpu_bf16_supported(), None until read; here, not in moe_utils, so its compile-cache copy shares it.
 CPU_BF16_NATIVE = [None]
 
 _TORCH_CHUNK_ELEMS = 1 << 24

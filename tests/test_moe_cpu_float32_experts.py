@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Quantized MoE experts on a CPU without native bf16 compute in float32: torch emulates bf16 GEMMs there, so the
-bf16 expert path made a 4-expert Qwen3-MoE GGUF LoRA step 100 s against 4 s for the same model dequantized."""
+"""Quantized MoE experts on a CPU without native bf16 compute in float32 (torch emulates bf16 GEMMs there)."""
 
 import sys
 
@@ -44,7 +43,6 @@ def _forget():
 
 @pytest.fixture
 def cpu_bf16(monkeypatch):
-    """Pins whether the CPU computes bf16 in hardware, as the CPU route reads it (unsloth_zoo.cpu.runtime)."""
     runtime = pytest.importorskip("unsloth_zoo.cpu.runtime")
 
     def pin(native):
@@ -89,7 +87,7 @@ def test_trace_reads_the_cached_answer_without_a_graph_break(cpu_bf16):
 
 
 def _oracle(dense_model, x, idx, w):
-    """The dense twin in float64: forward + backward of the same loss, every product exact enough to judge float32."""
+    """The dense twin in float64, forward + backward of the same loss."""
     model = dense_model.double()
     xi = x.double().clone().requires_grad_(True)
     out = model(xi, idx, w.double())
@@ -110,7 +108,6 @@ def test_packed_lora_step_runs_float32_on_a_cpu_without_native_bf16(monkeypatch,
     impl = mse._chunked_grouped_mm
 
     def spy(inputs, param, counts, ends, dtype, transpose, *args, **kwargs):
-        # Every packed format's dequantize + grouped GEMM (GGUF's own op included) comes through here.
         seen.append((inputs.dtype, bool(transpose)))
         return impl(inputs, param, counts, ends, dtype, transpose, *args, **kwargs)
     monkeypatch.setattr(mse, "_chunked_grouped_mm", spy)
@@ -123,7 +120,6 @@ def test_packed_lora_step_runs_float32_on_a_cpu_without_native_bf16(monkeypatch,
         seen.clear()
         out, grads = tp._train_step(packed_model, x, idx, w)
         compute = torch.float32 if not native else torch.bfloat16
-        # Forward (x @ W^T) and dX (grad @ W) of both projections, all in the compute dtype.
         assert {t for _, t in seen} == {True, False}, seen
         assert {d for d, _ in seen} == {compute}, seen
         ref_out, ref_grads = _oracle(dense_model, x, idx, w)

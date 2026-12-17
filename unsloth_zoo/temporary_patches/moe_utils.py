@@ -3268,8 +3268,7 @@ def _read_cpu_bf16_native():
 
 
 def _cpu_float32_experts():
-    """True on a CPU known to lack native bf16. Unknown (no CPU route loaded, or a trace before any eager read: the CPU
-    loader fills it at load) keeps the 16-bit choice, so other hosts and compiled graphs see no change."""
+    """True on a CPU known to lack native bf16; unknown (no CPU route, or a trace before the loader's read) keeps 16-bit."""
     native = _CPU_BF16_NATIVE[0]
     if native is None and not torch.compiler.is_compiling():
         native = _read_cpu_bf16_native()
@@ -3278,8 +3277,7 @@ def _cpu_float32_experts():
 
 def moe_compute_dtype(hidden_states):
     """W8A16 / W4A16 compute dtype: a half activation's own, else autocast's, else bf16 (or fp16). Never float32,
-    except a float32 activation on a CPU without native bf16 (no AMX / AVX512-BF16 / Arm BF16): torch emulates bf16
-    GEMMs there, 25-40x slower than float32 (a 4-expert Qwen3-MoE GGUF LoRA step: 100 s vs 4 s)."""
+    except a float32 activation on a CPU without native bf16, where torch emulates bf16 GEMMs."""
     dtype = hidden_states.dtype
     if dtype in (torch.bfloat16, torch.float16):
         return dtype

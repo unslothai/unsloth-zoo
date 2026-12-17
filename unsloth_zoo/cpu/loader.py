@@ -1321,8 +1321,7 @@ class FastCPUModel:
 
         if fast_inference:
             raise NotImplementedError("Unsloth (CPU): fast_inference (vLLM) needs a GPU.")
-        # Quantized MoE experts compute in float32 here unless bf16 is native (moe_utils.moe_compute_dtype); set it
-        # before any compiled MoE block traces, so compiled and eager calls pick the same dtype.
+        # Read before any compiled MoE block traces, so compiled and eager moe_compute_dtype agree.
         from unsloth_zoo.packed_experts import CPU_BF16_NATIVE
         CPU_BF16_NATIVE[0] = bool(cpu_bf16_supported())
         # A quantization config the caller built is a choice of quantization: never swapped for 16-bit weights.
