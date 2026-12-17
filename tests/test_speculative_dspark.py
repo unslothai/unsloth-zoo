@@ -524,7 +524,6 @@ def test_trainer_keeps_one_block_when_no_anchor_is_live(tmp_path):
 
 
 def test_from_target_without_a_markov_head_keeps_the_confidence_head():
-    """markov_rank = 0 with the default confidence head: the head reads the hidden state alone."""
     target = _target()
     drafter = _drafter(target, markov_rank = 0)
     assert drafter.markov_head is None and drafter.confidence_head is not None
