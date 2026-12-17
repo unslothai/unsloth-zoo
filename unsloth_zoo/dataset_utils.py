@@ -3056,9 +3056,7 @@ def train_on_responses_only(
     if _pads_through_a_processor(getattr(trainer, "data_collator", None)):
         _refuse_packing_that_will_not_happen(trainer.data_collator, None)
 
-    # Older TRL text collators apply these masks at batch time. The Seq2Seq
-    # replacement below only pads, so intersect them before filtering empty rows.
-    # Newer TRL has already folded them into labels. Packed collators stay in use.
+    # Older TRL collators mask at batch time; the Seq2Seq replacement only pads, so mask before filtering empty rows.
     _replacing_trl_masks = (
         not packing_enabled and not is_trl_padding_free_collator(data_collator)
         and hasattr(data_collator, "completion_only_loss")
@@ -3353,7 +3351,7 @@ def train_on_responses_only(
                 if _keep_every_column:
                     unusable = _text_columns | _untensorizable_columns(dataset)
                     if _replacing_trl_masks:
-                        # TRL consumes these columns. tokenizer.pad cannot stack ragged masks.
+                        # tokenizer.pad cannot stack ragged masks.
                         unusable = unusable | {"assistant_masks", "completion_mask"}
                     # `label` is a reserved collator alias, not an extra column:
                     # DataCollatorForSeq2Seq reads `"label" if "label" in
