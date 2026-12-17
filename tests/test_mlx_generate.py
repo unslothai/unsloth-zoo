@@ -161,6 +161,40 @@ def test_text_api_probe_accepts_supported_shape_and_names_gap_on_mismatch():
         _probe_sampler_api(type("Sample", (), {"make_sampler": lambda temp: None}))
     assert _eos_stop_tokens(types.SimpleNamespace(eos_token_ids={2, None})) == [[2]]
 
+
+def test_a_batch_generators_model_scopes_each_forward_by_its_tokens_per_row():
+    from unsloth_zoo.mlx import generate, inference
+
+    seen = []
+    vetoed = lambda result: lambda *args, **kwargs: seen.append(inference._ONE_TOKEN_FORWARD.get()) or result
+
+    class Language:
+        make_cache = lambda self: "cache"
+        language_model = property(lambda self: self)
+        __call__, fused_greedy_decode, speculative_argmax_from_hidden = vetoed("logits"), vetoed("tokens"), vetoed("argmax")
+
+    model = generate._ForwardWidth(Language())
+    rows = lambda width: types.SimpleNamespace(shape = (32, width))
+    assert model(rows(1), cache = None) == "logits"
+    model(rows(7), cache = None)
+    model(rows(0), inputs_embeds = rows(1))   # image features spliced in: more positions than ids
+    assert model.fused_greedy_decode(rows(1), cache = None) == "tokens"
+    assert model.speculative_argmax_from_hidden(rows(1)) == "argmax"
+    assert seen == [True, False, True, True, True] and model.make_cache() == "cache"
+    assert getattr(model, "language_model", model) is model
+
+    class Generator:
+        def __init__(self, model, **kwargs):
+            self.model = model
+
+    adapter = object.__new__(_TextBatchAdapter)
+    adapter.model, adapter.batch_generator_type = Language(), Generator
+    adapter.defaults = GenerationDefaults(stop_token_ids = [2], logits_warp = lambda logits: vetoed(logits)())
+    seen.clear()
+    generate._TextBatchSession(adapter).generator.model(rows(1))
+    assert seen == [True, False]
+
+
 def test_falsey_defaults_are_not_silently_replaced(monkeypatch):
     with pytest.raises(TypeError, match="defaults"):
         generate_batch(object(), None, [], defaults={})
@@ -667,13 +701,17 @@ def test_a_text_row_hears_each_prompt_chunk_past_what_it_did_not_hear_prefilled(
         "cached": [(1, 1, 3)],
         "prefilled": [(2, 4, 0), (4, 4, 0)],
     }
-    from unsloth_zoo.mlx.generate import _report_row_prefill
+    from unsloth_zoo.mlx.generate import _queued_row_prefill, _report_row_prefill
     batch = types.SimpleNamespace(uids=[3, 5, 7], prompt_cache=[], _unsloth_prefilled=4, _unsloth_columns=9,
                                   _unsloth_reported=0, _unsloth_cached=2)
     rows = {uid: _PromptProgress(tell(uid)) for uid in (5, 7)}
-    _report_row_prefill(rows, [batch, batch])
-    _report_row_prefill(rows, [batch])
+    _report_row_prefill(rows, _queued_row_prefill(rows, None, [batch, batch]))
+    _report_row_prefill(rows, _queued_row_prefill(rows, None, [batch]))
+    batch._unsloth_prefilled = 6
+    queued, batch._unsloth_prefilled = _queued_row_prefill(rows, None, [batch]), 4   # rolled back before its report
+    _report_row_prefill(rows, queued)
     assert heard[5] == heard[7] == [(4, 9, 2)] and 3 not in heard
+    assert _queued_row_prefill(rows, None, [types.SimpleNamespace(uids=[5], prompt_cache=[])]) == ()
     failing = _PromptProgress(lambda *_: 1 / 0)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
@@ -2079,6 +2117,9 @@ def test_a_gemma_batch_adds_no_bos_when_either_chat_template_writes_it():
     assert not vlm_batch_adds_special_tokens(model, processor)
     model.config.model_type = "llama"
     assert vlm_batch_adds_special_tokens(model, processor)
+    rule = getattr(importlib.import_module("mlx_vlm.utils"), "should_add_special_tokens", None)
+    for model.config.model_type in ("laguna", "nanbeige") if callable(rule) else ():
+        assert vlm_batch_adds_special_tokens(model, processor) == rule(model.config.model_type, processor)
 
 
 def test_a_vision_stream_runs_the_prefill_with_the_fewest_tokens_left():
@@ -2243,19 +2284,20 @@ def test_a_vision_row_hears_each_prefill_chunk_once_it_has_run(monkeypatch):
         def prompt_step(self):
             left = self._inputs_embeds.shape[1]
             n = min(4, left - 1)
+            order.append(("chunk", self.uids[0]))
             self._inputs_embeds = types.SimpleNamespace(shape=(1, left - n, 4))
             return n
 
     public = types.SimpleNamespace(PromptProcessingBatch=Prompt)
     monkeypatch.setitem(sys.modules, "mlx_vlm.generate", public)
     order = []
-    monkeypatch.setattr(mx, "eval", lambda states: order.append(("eval", states[0])))
+    monkeypatch.setattr(mx, "eval", lambda marker: order.append("wait"))
 
     class Generator(_OpenVLMGenerator):
         @property
         def has_work(self):
             return True
-        def next(self):  # decodes the rows past their prompt, then runs one chunk of the next
+        def next(self):
             events = [types.SimpleNamespace(uid=uid, token=1, finish_reason=None if left else "length",
                                             token_logprob=-0.1) for uid, left in self.left.items()]
             self.left = {uid: left - 1 for uid, left in self.left.items() if left}
@@ -2273,14 +2315,9 @@ def test_a_vision_row_hears_each_prefill_chunk_once_it_has_run(monkeypatch):
     session = _vlm_session(Generator, prefill_batch_size=1)
     session.generator.built, session.generator.left, session.generator.completion_batch_size = [], {}, 4
     session.generator._generation_batch = type("Decoding", (), {"uids": [], "__len__": lambda self: len(self.uids)})()
-    session.adapter.batch_module = public
-
-    def loud(*progress):
-        order.append(("loud", progress))
-        if progress[0] == 8:
-            raise OSError("the reply's client went away")
-    quiet = session.add(GenerationRequest(prompt="ab"))
-    loud = session.add(GenerationRequest(prompt="cd", prompt_progress=loud))
+    session.adapter.batch_module = types.SimpleNamespace(PromptProcessingBatch=Prompt)
+    quiet = session.add(GenerationRequest(prompt="ab", prompt_progress=lambda *done: order.append(("quiet", done)) or 1 / 0))
+    loud = session.add(GenerationRequest(prompt="cd", prompt_progress=lambda *done: order.append(("loud", done))))
     finished = []
     with pytest.warns(UserWarning, match="its row reports no more progress"):
         while session.rows_in_flight:
@@ -2288,16 +2325,19 @@ def test_a_vision_row_hears_each_prefill_chunk_once_it_has_run(monkeypatch):
                 order.append(("token", event.index))
                 finished += [event.index] if event.result else []
     assert finished == [quiet, loud]
-    # Each chunk is waited for, then told once, after the step's tokens; a failing reporter stops alone.
-    assert order == [
-        ("token", quiet), ("eval", "cache [1]"), ("loud", (4, 14, 0)),
-        ("token", quiet), ("eval", "cache [1]"), ("loud", (8, 14, 0)),
-        ("token", quiet), *[("token", loud)] * 3,
-    ]
+    told = lambda n: [("token", quiet), ("chunk", loud), "wait", ("loud", (n, 14, 0))]
+    assert order == [("chunk", quiet)] * 2 + ["wait", ("quiet", (4, 6, 0)), ("chunk", loud), *told(4), *told(8),
+                                              *told(12), "wait", ("loud", (13, 14, 0)), *[("token", loud)] * 3]
     assert session._progress == {} and session._prefilling == ()
-    cancelled = session.add(GenerationRequest(prompt="ef", prompt_progress=print))
+    cancelled = session.add(GenerationRequest(prompt="ef", prompt_progress=lambda *progress: order.append(progress)))
     assert list(session.step()) == [] and session._prefilling
-    assert session.cancel(cancelled) and session._prefilling == ()
+    # A failing step still tells the last chunk; an unread int8 chunk is rolled back as its row fails or leaves.
+    monkeypatch.setattr(generate, "_roll_back_int8", lambda *held: order.append(held[2]))
+    held = lambda: setattr(session.generator._prompt_batch, "_unsloth_int8_held", ("checks", [], "state", {}))
+    with monkeypatch.context() as failing, pytest.raises(ZeroDivisionError):
+        held() or failing.setattr(session._cache_materializer, "next", lambda: 1 / 0) or list(session.step())
+    assert order[-2:] == [(4, 9, 0), "state"] and held() is None
+    assert session.cancel(cancelled) and session._prefilling == () and order.pop() == order.pop() == "state"
     session.add(GenerationRequest(prompt="gh"))
     assert list(session.step()) == [] and session._prefilling == ()
 
@@ -3284,3 +3324,33 @@ def test_batched_draws_match_per_row_samplers_on_either_reduction_route(monkeypa
     for _ in range(20):
         keys, drawn = engine._draw_rows(keys, logprobs, 0.9)
         assert drawn.tolist() == [alone[row](logprobs[row:row + 1]).item() for row in range(3)]
+
+
+def test_overlapped_prefill_leaves_an_mlx_vlm_without_ar_generate_step_alone(monkeypatch):
+    # A generate.ar without generate_step (the Linux mlx simulation's stub) must leave dispatch alone, not raise on load.
+    from unsloth_zoo.mlx import generate as zoo_generate
+
+    own_step = object()
+    dispatch = types.ModuleType("mlx_vlm.generate.dispatch")
+    dispatch.generate_step = own_step
+    monkeypatch.setitem(sys.modules, "mlx_vlm.generate.ar", types.ModuleType("mlx_vlm.generate.ar"))
+    monkeypatch.setitem(sys.modules, "mlx_vlm.generate.dispatch", dispatch)
+    zoo_generate.install_overlapped_prefill()
+    assert dispatch.generate_step is own_step
+
+
+def test_a_discarded_int8_hold_forgets_qsa_verdicts_recorded_since(monkeypatch):
+    inference = pytest.importorskip("unsloth_zoo.mlx.inference")
+    from unsloth_zoo.mlx import generate
+
+    monkeypatch.setattr(inference, "_QSA_VERDICTS", {(8, 64, 16, False): True})
+    monkeypatch.setattr(inference, "_QSA_FUSED_VERDICTS", {(8, 64, 16, "bf16"): True})
+    monkeypatch.setattr(generate, "_roll_back_int8", lambda *_: None)
+    kept = generate._qsa_verdict_keys()
+    inference._QSA_VERDICTS[(4, 128, 32, False)] = True
+    inference._QSA_FUSED_VERDICTS[(8, 64, 16, "fp16")] = False
+    batch = types.SimpleNamespace(prompt_cache = [], _unsloth_prefilled = 5)
+    generate._discard_int8_hold(batch, ("checks", [], [], {"_unsloth_prefilled": 3}, kept))
+    assert inference._QSA_VERDICTS == {(8, 64, 16, False): True}
+    assert inference._QSA_FUSED_VERDICTS == {(8, 64, 16, "bf16"): True}
+    assert batch._unsloth_prefilled == 3 and batch._unsloth_discards == 1

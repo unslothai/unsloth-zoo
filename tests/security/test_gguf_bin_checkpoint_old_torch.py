@@ -15,7 +15,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """convert_to_gguf must not torch.load (MTP inspection) or hand to the converter (which torch.loads it in the same
-interpreter) a `.bin`-only checkpoint on torch < 2.6, where weights_only=True still runs code (CVE-2025-32434)."""
+interpreter) a `.bin`-only checkpoint on torch < 2.6, where weights_only=True still runs code."""
 
 import importlib.util
 import json

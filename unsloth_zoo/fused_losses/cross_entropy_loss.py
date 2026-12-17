@@ -923,6 +923,32 @@ def quantized_head_weight(lm_head):
     return False
 
 
+def _forward_quantized_head(lm_head):
+    """True for torchao linears whose quantization runs inside forward() over plain nn.Parameter weights
+    (Float8Linear, NVFP4FakeQuantizedLinear, MXFakeQuantizedLinear). Reads sys.modules only."""
+    if not isinstance(lm_head, torch.nn.Module):
+        return False
+    classes = []
+    for mod_name, attr_names in (
+        ("torchao.float8.float8_linear", ("Float8Linear",)),
+        ("torchao.prototype.qat", ("NVFP4FakeQuantizedLinear", "MXFakeQuantizedLinear")),
+    ):
+        mod = sys.modules.get(mod_name)
+        if mod is None:
+            continue
+        for attr in attr_names:
+            cls = getattr(mod, attr, None)
+            if isinstance(cls, type):
+                classes.append(cls)
+    if not classes:
+        return False
+    targets = tuple(classes)
+    for module in lm_head.modules():
+        if isinstance(module, targets):
+            return True
+    return False
+
+
 def lm_head_needs_module_forward(lm_head):
     # A packed head has no dense weight for the fused paths to read.
     if packed_lm_head(lm_head) is not None:
@@ -932,6 +958,8 @@ def lm_head_needs_module_forward(lm_head):
     # Only a module can carry a PEFT tuner; a plain Linear, or a head object without submodules, has none.
     if lm_head is None or type(lm_head) is torch.nn.Linear or not isinstance(lm_head, torch.nn.Module):
         return False
+    if _forward_quantized_head(lm_head):
+        return True
     reason = _lm_head_module_reason(lm_head)
     if reason is None:
         return False

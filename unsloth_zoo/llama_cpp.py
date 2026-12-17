@@ -4779,6 +4779,13 @@ def _download_convert_hf_to_gguf_cached(
         except Exception as e: logger.error(f"Unsloth: Error applying gguf attribute patch: {e}", exc_info=True); raise
         _patch_stages.append(("gguf attribute guards", patched_content))
 
+        try:
+            from .gguf_tokenizers_compat import patch_converter_source_for_tokenizers_v1
+            patched_content = patch_converter_source_for_tokenizers_v1(patched_content)
+        except Exception as e:
+            logger.warning(f"Unsloth: tokenizers 1.x gguf-py compat patch skipped: {e}")
+        _patch_stages.append(("tokenizers 1.x gguf-py compat", patched_content))
+
 
 
         # Patch 2: Metadata Branding.
@@ -5217,7 +5224,7 @@ def _reinstall_converter_deps(python_exe, print_output = False):
 
 
 def _require_safe_bin_checkpoint_load(input_folder):
-    # torch < 2.6 runs code from a crafted pickle even with weights_only=True (CVE-2025-32434). Both the MTP inspection
+    # torch < 2.6 runs code from a crafted pickle even with weights_only=True. Both the MTP inspection
     # below and llama.cpp's converter (same interpreter) torch.load a `.bin`-only checkpoint, so refuse it here, once.
     # Safetensors folders (every Unsloth save) and torch >= 2.6 are unaffected.
     input_folder = Path(input_folder)

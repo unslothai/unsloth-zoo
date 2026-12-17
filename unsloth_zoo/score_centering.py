@@ -36,6 +36,7 @@ __all__ = [
     "score_centering_weight_fn",
     "score_centering_correction",
     "grpo_topk_head_logprobs",
+    "grpo_fused_logps_and_head",
     "record_rollout_topk",
     "wrap_vllm_generate_topk",
     "lookup_rollout_topk",
@@ -242,6 +243,50 @@ def grpo_topk_head_logprobs(hidden_states, lm_head, head_ids, chunks = 4, logit_
     if rows is not None:
         out = out.new_zeros((n_rows, k)).index_copy(0, rows, out)
     return out.reshape(R, T, k)
+
+
+SCORE_CENTERING_FUSED_ENV = "UNSLOTH_GRPO_SCORE_CENTERING_FUSED"
+
+
+def _fused_head_route_ok(lm_head):
+    """Mirror chunked_hidden_states_selective_log_softmax's fused-route checks for this lm_head."""
+    if os.environ.get(SCORE_CENTERING_FUSED_ENV, "1").strip().lower() in ("0", "false", "off", "no"):
+        return False
+    if os.environ.get("UNSLOTH_FUSED_LINEAR", "1") == "0" or os.environ.get("UNSLOTH_GRPO_CHUNKED_LOGPROBS", "1") == "0":
+        return False
+    from unsloth_zoo.fused_losses import chunked_logprob as _chunked_logprob
+    from unsloth_zoo.rocm_build import is_rocm_torch
+    if not _chunked_logprob._FUSED_LINEAR:
+        return False
+    flag = os.environ.get("UNSLOTH_VLLM_FP32_LM_HEAD", "").strip().lower()
+    fp32_lm_head = flag in ("1", "true", "on", "yes") or (
+        flag == "" and not is_rocm_torch(torch) and torch.cuda.is_available()
+        and os.environ.get("UNSLOTH_LOGPROB_FP32_LOGITS", "1") == "1"
+        and hasattr(torch.ops.aten.mm, "dtype") and _chunked_logprob.fp32_lm_head_auto_ok(lm_head)
+    )
+    return not fp32_lm_head or _chunked_logprob.fused_fp32_logits_ok(lm_head)
+
+
+def grpo_fused_logps_and_head(hidden_states, lm_head, index, head_ids, logit_scale_multiply = 0.0,
+                              logit_scale_divide = 0.0, logit_softcapping = 0.0, temperature = 1.0,
+                              lm_head_bias = None):
+    """Sampled-token logps [R, T] and head logps [R, T, k] in one vocab pass; id < 0 gives 0; None: use two-pass path."""
+    if lm_head is None or hidden_states.shape[-1] != lm_head.shape[1] or not _fused_head_route_ok(lm_head):
+        return None
+    from unsloth_zoo.fused_losses.fused_linear import fused_linear_logprobs
+    value = os.environ.get("UNSLOTH_GRPO_MAX_ROWS_PER_CHUNK", "0").strip()
+    max_rows = int(value) if value.isdigit() else 0
+    logps, head = fused_linear_logprobs(
+        hidden_states, lm_head, index,
+        bias = lm_head_bias,
+        temperature = temperature,
+        logit_scale_multiply = logit_scale_multiply or 0.0,
+        logit_scale_divide = logit_scale_divide or 0.0,
+        logit_softcapping = logit_softcapping or 0.0,
+        max_rows_per_chunk = max_rows if max_rows > 0 else None,
+        score_ids = head_ids.to(device = index.device, dtype = torch.long),
+    )
+    return logps, head
 
 
 class _TopKState:
@@ -500,14 +545,10 @@ def record_rollout_topk(request_outputs, k, contexts = None):
 def _raise_logprobs(params, k):
     """Raise logprobs to k; returns each params' prior value (False = no logprobs field)."""
     items = params if isinstance(params, (list, tuple)) else [params]
-    asked = []
-    for p in items:
-        if p is None or not hasattr(p, "logprobs"):
-            asked.append(False)
-            continue
-        current = getattr(p, "logprobs", None)
-        asked.append(current)
-        if current is None or current < k:
+    # Read all values before raising: a SamplingParams shared across rows would read back k and never be lowered.
+    asked = [False if p is None or not hasattr(p, "logprobs") else getattr(p, "logprobs", None) for p in items]
+    for p, current in zip(items, asked):
+        if current is not False and (current is None or current < k):
             p.logprobs = k
     return asked
 

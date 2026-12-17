@@ -93,6 +93,7 @@ from transformers.pytorch_utils import Conv1D
 import json
 import ntpath
 import os
+import sys
 import posixpath
 import re
 import stat
@@ -560,7 +561,10 @@ def _merge_lora(W, lora_stats, name, use_dequant_base = False):
     # Merge onto dequant(W4), not W16, for _DEQUANT_MERGE_BASE_MODEL_TYPES only (no-op elsewhere); the W16 error is
     # negligible for most but swamps Falcon-H1; a live 4bit base is taken as QLoRA, so a 16bit-trained adapter reloaded
     # in 4bit also folds onto dequant(W4).
-    if use_dequant_base and _is_bnb_4bit_base(getattr(lora_stats, "module", None)):
+    if use_dequant_base and (
+        _is_bnb_4bit_base(getattr(lora_stats, "module", None))
+        or _is_packed_nvfp4_linear(getattr(lora_stats, "module", None))
+    ):
         try:
             with _swapped_resident(lora_stats.module):
                 W_dq = dequantize_module_weight(lora_stats.module)
@@ -579,10 +583,12 @@ def _merge_lora(W, lora_stats, name, use_dequant_base = False):
     lora_B = lora_stats.lora_B.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking())
     lora_A = lora_stats.lora_A.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking())
     module = getattr(lora_stats, "module", None)
-    live = getattr(module, "weight", None)
-    if live is not None and live.device.type != "meta" and tuple(live.shape) == (lora_B.shape[0], W.shape[1]) \
-            and (live.shape[0] != W.shape[0] or getattr(lora_stats, "is_vocab", False)):
-        W = _with_live_vocab_rows(W, live)
+    if (lora_B.shape[0] != W.shape[0] or getattr(lora_stats, "is_vocab", False)) and not (
+        _is_packed_gguf_linear(module) or _is_packed_nvfp4_linear(module)
+    ):
+        live = getattr(module, "weight", None)
+        if live is not None and live.device.type != "meta" and tuple(live.shape) == (lora_B.shape[0], W.shape[1]):
+            W = _with_live_vocab_rows(W, live)
     # Handle vocab resize: LoRA may have more rows than base safetensors weight
     if lora_B.shape[0] != W.shape[0]:
         new_size = lora_B.shape[0]
@@ -650,6 +656,43 @@ def _has_active_adapter(module):
 pass
 
 
+_PACKED_NVFP4_COMPANION_SUFFIXES = (
+    ".weight_scale",
+    ".weight_global_scale",
+    ".input_global_scale",
+    ".input_scale",
+    ".weight_zero_point",
+)
+
+
+def _is_packed_nvfp4_linear(module) -> bool:
+    if module is None:
+        return False
+    params = getattr(module, "_parameters", None)
+    if not isinstance(params, dict):
+        return False
+    packed = params.get("weight_packed")
+    scale = params.get("weight_scale")
+    global_scale = params.get("weight_global_scale")
+    return (
+        isinstance(packed, torch.Tensor)
+        and packed.dtype == torch.uint8
+        and packed.dim() == 2
+        and isinstance(scale, torch.Tensor)
+        and isinstance(global_scale, torch.Tensor)
+    )
+
+
+def _is_packed_gguf_linear(module) -> bool:
+    """True for a packed GGUF linear or head; reading its `.weight` decodes the whole matrix."""
+    if module is None or _is_packed_nvfp4_linear(module):
+        return False
+    params = getattr(module, "_parameters", None)
+    if isinstance(params, dict) and params.get("weight_packed") is not None:
+        return True
+    return bool(getattr(module, "_unsloth_packed_lm_head", False))
+
+
 def _get_modules_to_save_weight(module, attr = "weight"):
     modules_to_save = getattr(module, "modules_to_save", None)
     if modules_to_save is None:
@@ -678,6 +721,8 @@ def _get_modules_to_save_weight(module, attr = "weight"):
 def check_if_quantized(module: torch.nn.Module) -> bool:
     # All Unsloth Zoo code licensed under LGPLv3
     # Adapted from https://github.com/huggingface/peft/blob/main/src/peft/utils/integrations.py
+    if _is_packed_gguf_linear(module) or _is_packed_nvfp4_linear(module):
+        return True
     if not hasattr(module, "weight"): return False
 
     if hasattr(module, "W_q"):  # For handling HQQ quantized weight
@@ -735,6 +780,50 @@ pass
 
 
 from peft.utils.integrations import dequantize_module_weight
+_peft_dequantize_module_weight = dequantize_module_weight
+
+
+def _dequantize_packed_nvfp4_linear(module: torch.nn.Module) -> torch.Tensor:
+    params = module._parameters
+    packed = params["weight_packed"]
+    scale = params["weight_scale"]
+    global_scale = params["weight_global_scale"]
+    dtype = getattr(module, "_unsloth_nvfp4_dtype", None)
+    if not isinstance(dtype, torch.dtype):
+        qs = getattr(getattr(module, "weight", None), "quant_state", None)
+        dtype = getattr(qs, "dtype", None)
+    if not isinstance(dtype, torch.dtype):
+        dtype = torch.bfloat16
+    target_device = scale.device
+    if packed.device != target_device:
+        packed = packed.to(target_device)
+    if global_scale.device != target_device:
+        global_scale = global_scale.to(target_device)
+    _unsloth_nvfp4_dequantize = None
+    # Only once Unsloth is loaded: importing it here would patch transformers mid-save.
+    if "unsloth" in sys.modules:
+        try:
+            from unsloth.kernels.nvfp4 import nvfp4_dequantize as _unsloth_nvfp4_dequantize
+        except Exception:
+            _unsloth_nvfp4_dequantize = None
+    if _unsloth_nvfp4_dequantize is not None:
+        return _unsloth_nvfp4_dequantize(packed, scale, global_scale, dtype)
+    rows, half = packed.shape
+    codes = torch.stack((packed & 0x0F, packed >> 4), dim = -1).reshape(rows, half * 2).to(torch.int32)
+    mag = codes & 7
+    e, m = (mag >> 1).to(torch.float32), (mag & 1).to(torch.float32)
+    values = torch.where(mag >= 2, (m + 2.0) * torch.exp2(e - 2.0), m * 0.5)
+    values = values * (1.0 - 2.0 * ((codes >> 3) & 1).to(torch.float32))
+    group_scale = scale.to(torch.float32) / global_scale.to(torch.float32).reshape(-1).narrow(0, 0, 1)
+    groups = group_scale.shape[1]
+    group_scale = group_scale.unsqueeze(-1).expand(rows, groups, 16).reshape(rows, -1).narrow(1, 0, half * 2)
+    return (values * group_scale).to(dtype)
+
+
+def dequantize_module_weight(module: torch.nn.Module) -> torch.Tensor:
+    if _is_packed_nvfp4_linear(module):
+        return _dequantize_packed_nvfp4_linear(module)
+    return _peft_dequantize_module_weight(module)
 import collections
 import numpy as np
 import inspect
@@ -760,6 +849,34 @@ class LoraStats:
     fan_in_fan_out : bool = False   # checkpoint stores the weight (in, out): Conv1D, incl. bnb-quantized Conv1D
     experts_module : object = None  # ParamWrapper: the experts module holding the stack (below every wrapper)
     delta_transposed : object = None  # ParamWrapper: True if PEFT's per-expert delta is (B_e @ A_e).T, None if unknown
+    bias_already_merged : bool = False  # active adapter's lora_B_bias was already merged into base_layer.bias
+    merged_other_lora_biases : tuple = ()  # (alpha, lora_B_bias) for other merged adapters with lora_bias=True
+pass
+
+
+def _capture_merged_lora_biases(module, stats):
+    merged = getattr(module, "merged_adapters", None) or ()
+    if not merged:
+        return
+    active = _get_active_adapter(module)
+    lora_B = getattr(module, "lora_B", None)
+    scaling = getattr(module, "scaling", None)
+    lora_bias_flags = getattr(module, "lora_bias", None)
+    other = []
+    for adapter in merged:
+        if lora_B is None or adapter not in lora_B:
+            continue
+        b_bias = getattr(lora_B[adapter], "bias", None)
+        if b_bias is None:
+            continue
+        if isinstance(lora_bias_flags, dict) and not lora_bias_flags.get(adapter, False):
+            continue
+        if adapter == active:
+            stats.bias_already_merged = True
+        elif isinstance(scaling, dict) and adapter in scaling:
+            other.append((scaling[adapter], b_bias))
+    if other:
+        stats.merged_other_lora_biases = tuple(other)
 pass
 
 
@@ -802,6 +919,9 @@ def assert_same_keys(model, new_state_dict):
         )
 
     def _normalize(key: str) -> str:
+        # The export writes a packed GGUF linear's `weight_packed` as `weight`.
+        if key.endswith(".weight_packed"):
+            key = key[:-len("_packed")]
         if not (key.endswith(".weight") or key.endswith(".bias")):
             return ""
         # strip helper wrappers
@@ -870,6 +990,7 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
     _untargeted_keys = set()
     _keep_downloaded_keys = set()
     _composite_weight_keys = {}
+    _packed_gguf_modules = {}
 
     inner_model = find_lora_base_model(model)
     for name, module in inner_model.named_modules():
@@ -907,6 +1028,7 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
             lora_weights[name].alpha = _get_lora_scaling(module)
             lora_weights[name].parameter_name = getattr(module, "parameter_name", None)
             lora_weights[name].fan_in_fan_out = bool(getattr(module, "fan_in_fan_out", False))
+            _capture_merged_lora_biases(module, lora_weights[name])
             if lora_weights[name].parameter_name is not None:
                 # A wrapper over another wrapper gets no `.module` of its own: keep the experts module for the merge.
                 lora_weights[name].experts_module = _innermost_base_layer(module)
@@ -923,6 +1045,7 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
             (hasattr(module, "active_adapters") or hasattr(module, "active_adapter")):
             lora_weights[name].alpha = _get_lora_scaling(module)
             lora_weights[name].parameter_name = getattr(module, "parameter_name", None)
+            _capture_merged_lora_biases(module, lora_weights[name])
             if lora_weights[name].parameter_name is not None:
                 lora_weights[name].experts_module = _innermost_base_layer(module)
                 lora_weights[name].delta_transposed = _paramwrapper_delta_transposed(module)
@@ -931,7 +1054,11 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
             if not _has_active_adapter(module): _untargeted_keys.add(name)
 
         elif name.endswith(".base_layer"):
-            lora_weights[name[:-len(".base_layer")]].module = module
+            # base_layer alone is the untrained table; a TrainableTokensLayer exports its active trained rows instead.
+            tokens = _active_trainable_tokens_weight(inner_model.get_submodule(name[:-len(".base_layer")]))
+            lora_weights[name[:-len(".base_layer")]].module = module if tokens is None else types.SimpleNamespace(
+                weight = tokens, bias = getattr(module, "bias", None),
+            )
             # bnb loads Conv1D as (out, in) Linear4bit/8bitLt and PEFT then drops fan_in_fan_out; the checkpoint stays (in, out).
             if _is_conv1d_layout(module): lora_weights[name[:-len(".base_layer")]].fan_in_fan_out = True
             module_count += 1
@@ -946,7 +1073,10 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
                 remove_keys.add(name)
                 # No saved copy for the active adapter and a quantized original: keep the downloaded tensor.
                 original = getattr(module, "original_module", None)
-                if original is not None and saved_weight is getattr(original, "weight", None) \
+                # `_parameters`, not `.weight`, which would decode a packed GGUF head whole.
+                _orig_params = getattr(original, "_parameters", None)
+                _orig_w = _orig_params.get("weight") if isinstance(_orig_params, dict) else getattr(original, "weight", None)
+                if original is not None and saved_weight is _orig_w \
                     and check_if_quantized(original):
                     _keep_downloaded_keys.add(name)
             else:
@@ -977,11 +1107,15 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
         elif ".lora_" in name: continue
 
         else:
+            if _is_packed_gguf_linear(module) or _is_packed_nvfp4_linear(module):
+                _packed_gguf_modules[name + ".weight_packed"] = module
             new_keys = expand_module_keys(name, module, set())
             for key in new_keys:
                 if not key.endswith((".weight", ".bias")):
-                    # Drop quantized sub-keys (".weight."); keep gate_tanh, embedding etc
-                    if ".weight." in key:
+                    if ".weight." in key or (
+                        _is_packed_nvfp4_linear(module)
+                        and key.endswith(_PACKED_NVFP4_COMPANION_SUFFIXES)
+                    ):
                         remove_keys.add(key)
                     else:
                         pass
@@ -1050,6 +1184,10 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
             if name.endswith(".base_layer.weight"):
                 name = name[:-len(".base_layer.weight")]
 
+            elif name.endswith(".base_layer.weight_packed"):
+                # A LoRA-wrapped packed GGUF linear: without this its bias is dropped and the key check fails.
+                name = name[:-len(".base_layer.weight_packed")]
+
             elif name in _composite_weight_keys:
                 name = _composite_weight_keys[name]
 
@@ -1064,16 +1202,27 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
                 stats = lora_weights[name]
                 state_dict[name + ".weight"]   = stats
                 bias = getattr(stats.module, "bias", None)
+                if bias is not None and stats.merged_other_lora_biases:
+                    bias_f32 = bias.float()
+                    for other_alpha, other_bias in stats.merged_other_lora_biases:
+                        bias_f32 = bias_f32 - other_alpha * other_bias.float()
+                    bias = bias_f32.to(bias.dtype)
                 if stats.lora_B_bias is not None and stats.lora_A is not None:
                     if bias is None:
                         raise RuntimeError(
                             f"Unsloth: cannot merge `{name}` trained with lora_bias=True because its "
                             "base layer has no bias. PEFT's own merge refuses this too."
                         )
-                    bias = (bias.float() + stats.alpha * stats.lora_B_bias.float()).to(bias.dtype)
+                    if not stats.bias_already_merged:
+                        bias = (bias.float() + stats.alpha * stats.lora_B_bias.float()).to(bias.dtype)
                 if bias is not None:
                     state_dict[name + ".bias"] = bias
                 continue
+            elif name.endswith(".weight_packed") and name[:-len("_packed")] in keep_keys:
+                lora_name = name[:-len(".weight_packed")]
+                name = lora_name + ".weight"
+                if lora_name in lora_weights:
+                    param = lora_weights[lora_name]
             elif name in keep_keys:
                 # Quantized modules with no LoRA adapters
                 lora_name = name[:-len(".weight")]
@@ -1082,6 +1231,12 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
                 else:
                     # Bias term
                     pass
+            elif name in _packed_gguf_modules:
+                # Untargeted packed GGUF linear/head: size logically via LoraStats without decoding.
+                state_dict[name[:-len(".weight_packed")] + ".weight"] = LoraStats(
+                    _packed_gguf_modules[name], None, None, 0
+                )
+                continue
             elif name in remove_keys: continue
 
             state_dict[name] = param
@@ -1155,6 +1310,19 @@ def _get_bias_overrides(biases, safetensor_keys, model_class_name):
     return overrides
 pass
 
+def _active_trainable_tokens_weight(module):
+    # PEFT TrainableTokensLayer: base table with active adapters' trained rows; None if none active or already merged.
+    deltas = getattr(module, "trainable_tokens_delta", None)
+    if deltas is None or not callable(getattr(module, "get_merged_weights", None)): return None
+    if getattr(module, "disable_adapters", False) or getattr(module, "merged", False): return None
+    active = getattr(module, "active_adapters", None)
+    active = [active] if isinstance(active, str) else list(active or ())
+    active = [name for name in active if name in deltas]
+    if not active: return None
+    with torch.no_grad():
+        return module.get_merged_weights(active).detach()
+pass
+
 def _untargeted_vocab_modules(base_model, lora_weights, tie_word_embeddings):
     # {name: (weight, bias)} of vocab layers nothing else writes; a LoRA-merged head gives only its bias.
     modules = []
@@ -1170,8 +1338,9 @@ def _untargeted_vocab_modules(base_model, lora_weights, tie_word_embeddings):
         if is_saved: continue
         # A wrapper left here holds only an inactive adapter.
         while hasattr(module, "base_layer"): module = module.base_layer
+        if check_if_quantized(module): continue
         weight = getattr(module, "weight", None)
-        if weight is None or weight.device.type == "meta" or check_if_quantized(module): continue
+        if weight is None or weight.device.type == "meta": continue
         bias = getattr(module, "bias", None)
         bias = bias if isinstance(bias, torch.Tensor) else None
         weight = None if is_merged or skip_weights else weight
@@ -3718,6 +3887,8 @@ def get_torch_storage_size_new(x, element_size):
         mod = x.module
         # modules_to_save: use the saved weight shape directly
         saved_w = _get_modules_to_save_weight(mod)
+        if saved_w is None and (_is_packed_gguf_linear(mod) or _is_packed_nvfp4_linear(mod)):
+            return int(mod.in_features) * int(mod.out_features) * element_size
         if saved_w is None and hasattr(mod, "weight"):
             saved_w = mod.weight
         if saved_w is not None and hasattr(saved_w, "shape"):
@@ -5062,6 +5233,45 @@ def _remove_previous_export_weights(save_directory, filenames):
 pass
 
 
+_REMOTE_ADAPTER_FILES = ("adapter_config.json", "adapter_model.safetensors", "adapter_model.bin")
+
+
+def _remove_previous_remote_weights(hf_api, repo_id, filenames):
+    """Hub side of _remove_previous_export_weights: uploads only add files. An earlier adapter goes too, since
+    transformers would load its base model plus the adapter instead of the merged weights."""
+    keep = set(filenames)
+    if len(keep) > 1 or is_hf_sharded_safetensors(list(keep)) or any(_has_directory_component(f) for f in keep):
+        keep.add("model.safetensors.index.json")
+    try:
+        remote = hf_api.list_repo_files(repo_id = repo_id, repo_type = "model")
+    except Exception as error:
+        print(f"Unsloth: Warning: could not list {repo_id} to remove an earlier upload's weights: {error}")
+        return []
+    stale = sorted(
+        name for name in remote
+        if name not in keep
+        and (name in _EXPORT_WEIGHT_FILES or name in _REMOTE_ADAPTER_FILES or _EXPORT_WEIGHT_SHARD.fullmatch(name))
+    )
+    if not stale:
+        return []
+    from huggingface_hub import CommitOperationDelete
+    try:
+        hf_api.create_commit(
+            repo_id = repo_id, repo_type = "model",
+            operations = [CommitOperationDelete(path_in_repo = name) for name in stale],
+            commit_message = "Remove weights of an earlier upload (Trained with Unsloth)",
+        )
+    except Exception as error:
+        print(
+            f"Unsloth: Warning: {repo_id} still holds {', '.join(stale)} from an earlier upload, which "
+            f"transformers may load instead of the new weights; delete them on the Hub. ({error})"
+        )
+        return []
+    print(f"Unsloth: Removed {len(stale)} file(s) an earlier upload left in {repo_id}: {', '.join(stale)}")
+    return stale
+pass
+
+
 def _resolve_hub_commit(repo_id, token):
     # Resolve one commit for every file an export fetches so a mid-export push cannot mix shards from two commits; offline or unreachable gives None (unpinned).
     try:
@@ -6280,6 +6490,11 @@ def merge_and_overwrite_lora(
         # Upload the saved 4-bit model files
         if push_to_hub:
             upload_items() # Upload the entire directory content
+            if hf_api is not None:
+                _remove_previous_remote_weights(hf_api, repo_id, [
+                    f for f in os.listdir(save_directory)
+                    if f in _EXPORT_WEIGHT_FILES or _EXPORT_WEIGHT_SHARD.fullmatch(f)
+                ])
 
         # Clean up temp file if created
         if cleanup_temp_file and temp_file is not None:
@@ -6834,6 +7049,7 @@ def merge_and_overwrite_lora(
         if getattr(stats.module, "modules_to_save", None) is not None
         or ("lora_only" in bias_modes and stats.lora_A is not None)
         or (stats.lora_B_bias is not None and stats.lora_A is not None)
+        or bool(stats.merged_other_lora_biases)
     }
     biases = defaultdict(lambda: None, {
         key[:-len(".bias")] : value for key, value in state_dict.items()
@@ -6946,8 +7162,8 @@ def merge_and_overwrite_lora(
     # Step 7: Final upload of all shards if not using low disk space mode and pushing
     if not low_disk_space_usage and push_to_hub:
 
-        # Explicitly upload all safetensors files if not already handled
-        for filename in safetensors_list:
+        # final_safetensors_list, not safetensors_list: a T4 re-split removed the original shards.
+        for filename in final_safetensors_list:
             upload_items(filename)
         upload_items()
 
@@ -6999,6 +7215,8 @@ def merge_and_overwrite_lora(
         is_local_path and os.path.isdir(model_name) and os.path.samefile(model_name, save_directory)
     ):
         _remove_previous_export_weights(save_directory, final_safetensors_list)
+    elif push_to_hub and hf_api is not None:
+        _remove_previous_remote_weights(hf_api, repo_id, final_safetensors_list)
 
     # --- Cleanup
     if temp_file is not None:
@@ -9985,18 +10203,19 @@ def renumber_safetensor_files(file_list, save_directory):
     # Create mapping of old -> new names
     rename_pairs = list(zip(file_list, clean_names))
 
-    # Rename files (handle potential conflicts with temp names)
+    # Two passes (temp names, then final): one pass overwrites a shard named as another's target before it moves.
+    staged = []
     for old_name, new_name in rename_pairs:
         old_path = os.path.join(save_directory, old_name)
-        new_path = os.path.join(save_directory, new_name)
-
         if os.path.exists(old_path) and old_name != new_name:
-            # Use temp name to avoid conflicts
             temp_path = os.path.join(save_directory, f"renaming_{new_name}")
             os.rename(old_path, temp_path)
-            os.rename(temp_path, new_path)
-            if UNSLOTH_ENABLE_LOGGING:
-                logger.info(f"Renamed {old_name} -> {new_name}")
+            staged.append((old_name, new_name, temp_path))
+
+    for old_name, new_name, temp_path in staged:
+        os.rename(temp_path, os.path.join(save_directory, new_name))
+        if UNSLOTH_ENABLE_LOGGING:
+            logger.info(f"Renamed {old_name} -> {new_name}")
 
     return clean_names
 pass

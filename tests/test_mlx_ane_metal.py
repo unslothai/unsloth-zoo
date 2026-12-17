@@ -341,6 +341,7 @@ def test_calibration_runs_on_the_most_common_quantization_and_keys_on_every_proj
     calibrated, closed, close = [], [], ane._Split.close
 
     def calibrate(m, mlp, tile, surfaces):
+        assert not inference._ONE_TOKEN_FORWARD.get()
         calibrated.append(ane._Split(mlp, CHANNELS // 2, tile, surfaces))
         return 0.5, 10.0, 6.0, calibrated[-1]
 
@@ -348,7 +349,8 @@ def test_calibration_runs_on_the_most_common_quantization_and_keys_on_every_proj
     monkeypatch.setattr(ane._Split, "close", lambda self: (closed.append(self), close(self)))
     cost = ane._split_bytes(model.layers[0], CHANNELS // 2)   # the dearest layer: every layer fits within it
     monkeypatch.setattr(ane, "_memory_budget", lambda: budget_layers * cost)
-    assert ane.prepare_ane_prefill(model, tile = TILE).layers == budget_layers
+    with inference.forward_tokens(1):
+        assert ane.prepare_ane_prefill(model, tile = TILE).layers == budget_layers
     assert len(calibrated) == 1
     # the layers' banks replace the calibration split, admitted or not
     assert not any(layer.__dict__.get(ane._STATE) is calibrated[0] for layer in model.layers)
@@ -646,6 +648,13 @@ def test_repacked_ane_gpu_remainder_exact_suffix(group, bits):
             tile = repack._tile_view(matmul.lane_pack(*stock, group, bits=bits), dtype, dtype, group, bits)
             remainder = ane._PackedRemainder(repack.WeightSource((tile,), group, bits, "affine", dtype, dtype), None, start)
             assert mx.array_equal(remainder(x, tile, int8=True).view(mx.uint16), expected.view(mx.uint16)).item()
+            with inference.forward_tokens(1):
+                assert mx.array_equal(remainder(x, tile, int8=True).view(mx.uint16), remainder(x, tile).view(mx.uint16)).item()
+            if dtype == mx.bfloat16 and bits == 8:
+                xr = mx.where(mx.arange(k)[None] == 0, mx.array(1024.0, dtype), mx.where(mx.arange(k)[None] == group, mx.array(2.0, dtype), mx.zeros((41, k), dtype)))
+                got_r = remainder(xr, tile, int8=True)
+                assert mx.array_equal(got_r.view(mx.uint16), nax.int8_qmm(xr, w[:, start * bits // 32:], scales[:, start // group:], biases[:, start // group:], bits, rowwise=True).view(mx.uint16)).item()
+                assert not mx.array_equal(got_r.view(mx.uint16), nax.int8_qmm(xr, w[:, start * bits // 32:], scales[:, start // group:], biases[:, start // group:], bits, rowwise=False).view(mx.uint16)).item()
 
 
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
@@ -675,13 +684,13 @@ def test_ane_repacked_int8_remainder_retries_on_unsafe_input(dtype, monkeypatch)
         assert expected[-1, -1].item() == (65472 if dtype == mx.float16 else 2.0 ** -116)
         with inference.nax_quantized_linear(mlp, int8_prefill=True):
             route = ane._route(mlp, tile)
-            assert route == "int8/stock/stock"
+            assert route == ("stock/stock/stock" if dtype == mx.float16 else "int8/stock/stock")
             with patch.object(nax, "_int8_qmm", wraps=nax._int8_qmm) as launch:
                 assert mx.array_equal(split(x, route), expected).item()
-                assert launch.call_count == 1
+                assert launch.call_count == (0 if dtype == mx.float16 else 1)
                 inference._NAX_INT8_QMM_VERIFIED[("dense", k, k, 64, 4, dtype)] = False
                 assert mx.array_equal(split(x / 4, route), split(x / 4, "stock/stock/stock")).item()
-                assert launch.call_count == 1
+                assert launch.call_count == (0 if dtype == mx.float16 else 1)
     finally:
         split.close()
 

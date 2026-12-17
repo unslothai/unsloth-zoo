@@ -302,6 +302,17 @@ class Eagle3Drafter(nn.Module):
         object.__setattr__(self, "_embed_weight", None)
         self.apply(self._init_weights)
 
+    def _apply(self, fn, *args, **kwargs):
+        # .to(dtype) would round the rope frequencies (vLLM and llama.cpp build them fp32); bf16 rounding cannot be undone by .float().
+        frequencies = {name: buffer.float() for name, buffer in self.rotary_emb.named_buffers(recurse = False)
+                       if "inv_freq" in name and buffer.is_floating_point()}
+        module = super()._apply(fn, *args, **kwargs)
+        for name, buffer in frequencies.items():
+            current = getattr(self.rotary_emb, name)
+            if current.dtype != torch.float32 and current.device.type != "meta":
+                setattr(self.rotary_emb, name, buffer.to(current.device))
+        return module
+
     def _init_weights(self, module):
         std = self.config.initializer_range
         if isinstance(module, nn.Linear):
@@ -367,7 +378,7 @@ class Eagle3Drafter(nn.Module):
         out = []
         for k in range(ttt_steps):
             if k > 0:
-                ids = torch.cat([input_ids[:, 1 + k:], input_ids.new_zeros(B, k)], dim = 1)
+                ids = torch.cat([input_ids[:, 1 + k:], input_ids.new_zeros(B, min(k, T))], dim = 1)
             mask = bias[..., :(k + 1) * T]
             hidden = self._run(self.embed(ids), hidden, mask, positions + k, cache)
             out.append(hidden if return_hidden else self.logits(hidden))
@@ -508,8 +519,22 @@ def save_eagle3_drafter(directory, drafter, verifier_name_or_path, speculative_t
     return directory
 
 
-def load_eagle3_drafter(directory, target_model, dtype = None, device = None):
+def _load_eagle3_weights(drafter, directory):
     from safetensors.torch import load_file
+
+    state = load_file(os.path.join(directory, "model.safetensors"))
+    missing, unexpected = drafter.load_state_dict(state, strict = False)
+    missing = [m for m in missing if not m.startswith("rotary_emb.") and m not in ("d2t", "t2d")]
+    if missing or unexpected:
+        raise ValueError(f"Unsloth: EAGLE-3 checkpoint mismatch (missing {missing[:5]}, unexpected {unexpected[:5]}).")
+    if not drafter.uses_draft_vocab:
+        drafter.d2t.zero_()
+        drafter.t2d.fill_(True)
+    drafter.lm_head.weight.requires_grad_(False)
+    return drafter
+
+
+def load_eagle3_drafter(directory, target_model, dtype = None, device = None):
     from transformers import LlamaConfig
 
     with open(os.path.join(directory, "config.json"), encoding = "utf-8") as f:
@@ -523,14 +548,7 @@ def load_eagle3_drafter(directory, target_model, dtype = None, device = None):
     drafter = Eagle3Drafter(layer_config, config["draft_vocab_size"], config["eagle_aux_hidden_state_layer_ids"],
                             target_hidden_size = config.get("target_hidden_size"),
                             norm_before_residual = config.get("norm_before_residual", False))
-    state = load_file(os.path.join(directory, "model.safetensors"))
-    missing, unexpected = drafter.load_state_dict(state, strict = False)
-    missing = [m for m in missing if not m.startswith("rotary_emb.") and m not in ("d2t", "t2d")]
-    if missing or unexpected:
-        raise ValueError(f"Unsloth: EAGLE-3 checkpoint mismatch (missing {missing[:5]}, unexpected {unexpected[:5]}).")
-    if not drafter.uses_draft_vocab:
-        drafter.t2d.fill_(True)
-    drafter.lm_head.weight.requires_grad_(False)
+    _load_eagle3_weights(drafter, directory)
     parts = resolve_text_parts(target_model)
     if device is None:
         device = parts["lm_head"].weight.device
@@ -562,7 +580,7 @@ def eagle3_loss(step_logits, teacher_logits, loss_mask, decay = 1.0):
     stats = {"loss": [], "acc": [], "count": []}
     for k, logits in enumerate(step_logits):
         T = logits.shape[1]
-        s_logits = logits[:, :T - k] if k else logits
+        s_logits = logits[:, :max(T - k, 0)] if k else logits
         s_teacher = teacher_logits[:, k:]
         s_mask = loss_mask[:, k:].to(torch.float32)
         logp = F.log_softmax(s_logits.float(), dim = -1)
@@ -617,7 +635,7 @@ def eagle3_chunked_loss(drafter, step_hidden, final_hidden, lm_head_weight, loss
     stats = {"loss": [], "acc": [], "count": []}
     for k, hidden in enumerate(step_hidden):
         T = hidden.shape[1]
-        h = hidden[:, :T - k] if k else hidden
+        h = hidden[:, :max(T - k, 0)] if k else hidden
         th = final_hidden[:, k:]
         mask = loss_mask[:, k:].bool()
         rows, trows = h[mask], th[mask]
@@ -760,6 +778,17 @@ class UnslothEagle3Trainer(Trainer):
                     logs[f"eagle3_acc_{k}"] = round(sum(s["acc"][k] * s["count"][k] for s in rows) / n, 4)
         self._eagle3_log = []
         return super().log(logs, *args, **kwargs)
+
+    def _load_from_checkpoint(self, resume_from_checkpoint, model = None):
+        if not os.path.isfile(os.path.join(resume_from_checkpoint, "model.safetensors")):
+            return super()._load_from_checkpoint(resume_from_checkpoint, model)
+        _load_eagle3_weights(model or self.model, resume_from_checkpoint)
+
+    def _load_best_model(self):
+        checkpoint = self.state.best_model_checkpoint
+        if not checkpoint or not os.path.isfile(os.path.join(checkpoint, "model.safetensors")):
+            return super()._load_best_model()
+        _load_eagle3_weights(self.model, checkpoint)
 
     def _save(self, output_dir = None, state_dict = None):
         output_dir = output_dir or self.args.output_dir

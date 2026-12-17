@@ -157,3 +157,30 @@ def test_an_explicit_one_maps_in_process(monkeypatch):
     assert all(value is None for value in requested), (
         f"an explicit 1 reached Dataset.map as {requested}, which datasets >= 4.1 pools"
     )
+
+
+@pytest.mark.parametrize("tensor", [False, True])
+@pytest.mark.parametrize("packed", [False, True])
+def test_prepadded_response_ignores_only_masked_positions(tensor, packed):
+    # Token 21 is both the response's last real token and the padding id.
+    row = ROW + [21, 21]
+    batch = {"input_ids": [row], "attention_mask": [[1] * len(ROW) + [0, 0]]}
+    if packed:
+        batch = {key: [values[0] * 2] for key, values in batch.items()}
+        batch["seq_lengths"] = [[len(row), len(row)]]
+    if tensor:
+        batch = {key: torch.tensor(values) for key, values in batch.items()}
+    expected = [-100] * 4 + [20, 21, -100, -100]
+    out = _masker()(batch)["labels"]
+    assert (out.tolist() if tensor else out) == [expected * (2 if packed else 1)]
+
+
+def test_prepadded_response_intersects_existing_labels():
+    batch = {
+        "input_ids": [ROW + [0], ROW],
+        "labels": [ROW[:4] + [-100, 81, 92], ROW],
+        "attention_mask": [[1] * len(ROW) + [0], None],
+    }
+    assert _masker()(batch)["labels"] == [
+        [-100] * 5 + [81, -100], [-100] * 4 + [20, 21],
+    ]

@@ -78,22 +78,28 @@ def test_restore_drops_attributes_for_modules_it_cannot_restore():
     from mlx_simulation import restore_modules, snapshot_modules
 
     saved = snapshot_modules(_owned)
+    # Put every module back afterwards: evicting them for good made later files (test_mlx_speculative.py) re-import
+    # unsloth_zoo.mlx.speculative, so their collection-time names pointed at a different module than the code under test.
+    original = dict(saved)
     fresh = [
         name for name in ("unsloth_zoo.mlx.trainer", "unsloth_zoo.mlx.utils")
         if name not in saved
     ]
-    if not fresh:
-        for name in list(sys.modules):
-            if name.startswith("unsloth_zoo.mlx."):
-                sys.modules.pop(name, None)
-                saved.pop(name, None)
-        fresh = ["unsloth_zoo.mlx.trainer"]
+    try:
+        if not fresh:
+            for name in list(sys.modules):
+                if name.startswith("unsloth_zoo.mlx."):
+                    sys.modules.pop(name, None)
+                    saved.pop(name, None)
+            fresh = ["unsloth_zoo.mlx.trainer"]
 
-    __import__(fresh[0])
-    restore_modules(saved, _owned)
+        __import__(fresh[0])
+        restore_modules(saved, _owned)
 
-    for name in fresh:
-        assert _walk_parent_attributes(name) is sys.modules.get(name), name
+        for name in fresh:
+            assert _walk_parent_attributes(name) is sys.modules.get(name), name
+    finally:
+        restore_modules(original, _owned)
 
 
 def test_the_shim_files_use_the_shared_restore():

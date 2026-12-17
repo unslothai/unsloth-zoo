@@ -159,23 +159,26 @@ def _finalize(tun, path, tokens):
 
 
 def _watch_backward(model, seen):
-    """False with a hook that flips seen["backward"] on the first gradient of the earliest trainable parameter (the
-    last computed in backward); True when there is none to watch, so the second training forward finalizes."""
+    """Starting value of seen["backward"]: False while hooks await a gradient, True when nothing can be watched."""
     try:
-        param = next(p for p in model.parameters() if getattr(p, "requires_grad", False))
+        params = [p for p in model.parameters() if getattr(p, "requires_grad", False)]
     except Exception:
+        return True
+    if not params:
         return True
     hooks = []
 
     def on_grad(grad):
         seen["backward"] = True
-        hooks.pop().remove()
+        while hooks:
+            hooks.pop().remove()
 
-    try:
-        hooks.append(param.register_hook(on_grad))
-    except Exception:
-        return True
-    return False
+    for param in params:
+        try:
+            hooks.append(param.register_hook(on_grad))
+        except Exception:
+            pass
+    return not hooks
 
 
 def install_tunableop(torch_module, model, environ = None):

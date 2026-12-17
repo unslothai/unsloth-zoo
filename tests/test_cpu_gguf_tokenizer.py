@@ -236,3 +236,23 @@ def test_adapter_saved_without_tokenizer_on_a_gguf_only_base(tmp_path, capsys):
     assert len(tokenizer) >= vocab - 1
     assert "the tokenizer is read from tiny.gguf" in capsys.readouterr().out
     _forward(model, tokenizer)
+
+
+@pytest.mark.parametrize("adapter_tokenizer", [False, True])
+def test_adapter_naming_its_gguf_only_base_tokenizer(tmp_path, capsys, adapter_tokenizer):
+    from peft import LoraConfig, get_peft_model
+
+    base = tmp_path / "base"
+    vocab = write_tiny_gguf_repo(base, "qwen3")
+    model, base_tokenizer = _load(str(base))
+    adapter = tmp_path / "adapter"
+    get_peft_model(model, LoraConfig(r = 2, lora_alpha = 2, target_modules = ["q_proj"])).save_pretrained(str(adapter))
+    if adapter_tokenizer:
+        base_tokenizer.save_pretrained(str(adapter))
+    capsys.readouterr()
+    model, tokenizer = _load(str(adapter), tokenizer_name = str(base))
+    assert "the tokenizer is read from tiny.gguf" in capsys.readouterr().out
+    assert len(tokenizer) >= vocab - 1
+    text = "hello there, the test"
+    assert tokenizer(text).input_ids == base_tokenizer(text).input_ids
+    _forward(model, tokenizer)

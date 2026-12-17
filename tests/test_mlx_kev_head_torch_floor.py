@@ -15,7 +15,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Kev's head.pt must not be unpickled by a torch that runs code under weights_only=True
-(CVE-2025-32434); decision.py imports mlx at module level, so its guard is read with ast."""
+(torch < 2.6); decision.py imports mlx at module level, so its guard is read with ast."""
 
 import ast
 import types

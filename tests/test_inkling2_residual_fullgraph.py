@@ -169,7 +169,7 @@ def test_residual_op_follows_the_caller_autocast(monkeypatch, num_queries, attn,
 
     def op_forward(module, block_states, partial):
         return patch.inkling2_block_residual_op(
-            block_states, partial, module.query, module.norm.eps, sdpa = attn == "sdpa").unbind(-2)
+            block_states, partial, module.query, patch._norm_eps(module.norm), sdpa = attn == "sdpa").unbind(-2)
 
     # sdpa: the op matches the stock module bitwise. eager: the stock module scales q.k after the product, the op
     # scales the query first (fp16 overflow), so half precision rounds differently. Both sit equally far from an

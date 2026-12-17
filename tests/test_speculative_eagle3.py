@@ -758,3 +758,93 @@ def test_ttt_bias_traces_without_a_graph_break(mask_dtype):
     with torch._dynamo.config.patch(capture_scalar_outputs = False):
         explained = torch._dynamo.explain(_ttt_bias)(valid, 15, 3, torch.float32, mask_dtype, "cpu")
     assert explained.graph_break_count == 0, explained.break_reasons
+
+
+def test_bf16_drafter_keeps_fp32_rope_frequencies(tmp_path):
+    target = _target()
+    reference = _drafter(target)
+    expected = reference.rotary_emb.inv_freq.clone()
+    assert expected.dtype == torch.float32
+    built = build_eagle3_drafter(target, reference.d2t, reference.t2d, dtype = torch.bfloat16)
+    save_eagle3_drafter(str(tmp_path), built, "verifier")
+    loaded = load_eagle3_drafter(str(tmp_path), target, dtype = torch.bfloat16)
+    for drafter in (built, loaded, reference.half()):
+        assert drafter.fc.weight.dtype in (torch.bfloat16, torch.float16)
+        assert drafter.rotary_emb.inv_freq.dtype == torch.float32
+        assert torch.equal(drafter.rotary_emb.inv_freq, expected)
+
+
+@pytest.mark.parametrize("S,steps", [(2, 3), (3, 5), (4, 7)])
+def test_samples_shorter_than_ttt_steps_train(S, steps):
+    target = _target()
+    drafter = _drafter(target).train()
+    ids = torch.randint(1, VOCAB, (2, S), generator = torch.Generator().manual_seed(S))
+    aux, cap = _aux(target, drafter, ids)
+    mask = torch.ones(2, S - 1, dtype = torch.bool)
+    hidden = drafter(aux, ids, None, steps, return_hidden = True)
+    assert [h.shape[1] for h in hidden] == [S - 1] * steps
+    loss, stats = eagle3_chunked_loss(drafter, hidden, cap["final"][:, 1:], target.lm_head.weight, mask)
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert stats["count"] == [float(2 * max(S - 1 - k, 0)) for k in range(steps)]
+    logits = drafter(aux, ids, None, steps)
+    teacher = drafter.target_logits(cap["final"][:, 1:], target.lm_head.weight)
+    dense, dense_stats = eagle3_loss(logits, teacher, mask)
+    assert torch.isfinite(dense) and dense_stats["count"] == stats["count"]
+
+
+@pytest.mark.parametrize("draft_vocab", [DRAFT_VOCAB, VOCAB], ids = ["draft_vocab", "full_vocab"])
+def test_resume_from_checkpoint_continues_the_run(tmp_path, draft_vocab):
+    """A full-vocab drafter saves no d2t / t2d; Trainer's own checkpoint load then crashed on the nn.Module drafter."""
+    target = _target()
+    gen = torch.Generator().manual_seed(1)
+    d2t, t2d = build_eagle3_vocab_map([torch.randint(0, VOCAB, (2000,), generator = gen).tolist()], VOCAB, draft_vocab)
+    rows = [{"input_ids": torch.randint(0, VOCAB, (24,), generator = gen).tolist()} for _ in range(8)]
+    for r in rows:
+        r["labels"] = [-100] * 6 + r["input_ids"][6:]
+
+    class Tok:
+        pad_token_id = 0
+        eos_token_id = 0
+
+    def run(resume = None):
+        drafter = build_eagle3_drafter(target, d2t, t2d).train()
+        args = Eagle3TrainingArguments(output_dir = str(tmp_path / "out"), per_device_train_batch_size = 4, max_steps = 2,
+                                       learning_rate = 1e-2, report_to = "none", save_strategy = "steps", save_steps = 1,
+                                       logging_steps = 1, use_cpu = True, seed = 0)
+        trainer = UnslothEagle3Trainer(model = drafter, target_model = target, args = args,
+                                       train_dataset = Dataset.from_list(rows), processing_class = Tok())
+        trainer.train(resume_from_checkpoint = resume)
+        return drafter
+
+    full = run()
+    resumed = run(str(tmp_path / "out" / "checkpoint-1"))
+    assert not resumed.lm_head.weight.requires_grad
+    for key, value in full.state_dict().items():
+        torch.testing.assert_close(resumed.state_dict()[key], value, msg = key)
+
+
+def test_load_best_model_at_end_restores_the_best_checkpoint(tmp_path):
+    target = _target()
+    gen = torch.Generator().manual_seed(1)
+    d2t, t2d = build_eagle3_vocab_map([torch.randint(0, VOCAB, (2000,), generator = gen).tolist()], VOCAB, VOCAB)
+    rows = [{"input_ids": torch.randint(0, VOCAB, (24,), generator = gen).tolist()} for _ in range(8)]
+    for r in rows:
+        r["labels"] = [-100] * 6 + r["input_ids"][6:]
+
+    class Tok:
+        pad_token_id = 0
+        eos_token_id = 0
+
+    drafter = build_eagle3_drafter(target, d2t, t2d).train()
+    args = Eagle3TrainingArguments(output_dir = str(tmp_path), per_device_train_batch_size = 4, max_steps = 3,
+                                   learning_rate = 1e-2, report_to = "none", save_strategy = "steps", save_steps = 1,
+                                   eval_strategy = "steps", eval_steps = 1, load_best_model_at_end = True,
+                                   metric_for_best_model = "loss", greater_is_better = False, use_cpu = True, seed = 0)
+    trainer = UnslothEagle3Trainer(model = drafter, target_model = target, args = args, train_dataset = Dataset.from_list(rows),
+                                   eval_dataset = Dataset.from_list(rows[:4]), processing_class = Tok())
+    trainer.train()
+    best = load_eagle3_drafter(trainer.state.best_model_checkpoint, target)
+    assert not drafter.lm_head.weight.requires_grad
+    for key, value in best.state_dict().items():
+        torch.testing.assert_close(drafter.state_dict()[key], value.to(drafter.state_dict()[key].dtype), msg = key)

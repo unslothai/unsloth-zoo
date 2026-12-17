@@ -1409,8 +1409,9 @@ def grpo_prompt_real_mask(
     tokens are counted as padding and moved out of place: prompt turn ends, each completion's EOS, and
     the turn ends inside a multi-turn / tool completion. TRL's prompt_mask and completion_mask know
     which tokens are real, so pad-id tokens they mark as real are kept here, in both sections. Returns
-    None, and so changes nothing, unless some token has the pad id and attention mask 1, and (when
-    eos_token_ids is given) the pad id is an EOS id. Unsloth's old / ref scorer uses the same mask
+    None unless some token has the pad id and attention mask 1. For a distinct non-EOS pad id,
+    only a sampled token before another non-pad completion token is unambiguously inside the
+    response, even with an all-ones mask. Unsloth's old / ref scorer uses the same mask
     (it imports this as grpo_real_token_mask), so both lay rows out alike.
     host_read = False skips the "some token has the pad id and attention mask 1" read and returns the
     mask anyway: with no such token it is input_ids != pad_token_id, which packs, counts prompt padding
@@ -1418,12 +1419,27 @@ def grpo_prompt_real_mask(
     """
     if (
         pad_token_id is None
-        or (eos_token_ids is not None and pad_token_id not in eos_token_ids)
         or not torch.is_tensor(attention_mask)
         or attention_mask.shape != input_ids.shape
         or logits_to_keep >= input_ids.shape[1]
     ):
         return None
+    if eos_token_ids is not None and pad_token_id not in eos_token_ids:
+        # Right padding cannot precede another completion token. A sampled pad id can, and
+        # moving it to the end would also score every later token with the wrong prefix.
+        if logits_to_keep < 2:
+            return None
+        ids = input_ids[:, -logits_to_keep:]
+        keep = attention_mask[:, -logits_to_keep:].to(device = ids.device, dtype = torch.bool)
+        pad = ids == pad_token_id
+        pos = torch.arange(logits_to_keep, device = ids.device)
+        last = torch.where(pad, -1, pos).amax(dim = 1, keepdim = True)
+        inside = pad & keep & (pos < last)
+        if host_read and not bool(inside.any()):
+            return None
+        real = input_ids != pad_token_id
+        real[:, -logits_to_keep:] |= inside
+        return real
     real = input_ids != pad_token_id
     pad_kept = (~real) & attention_mask.to(device = input_ids.device, dtype = torch.bool)
     if host_read and not bool(pad_kept.any()):
@@ -1498,7 +1514,12 @@ def autotune_batch_and_chunks(
         final_m = multiplier
 
     if torch.cuda.is_available():
-        free_bytes, _ = torch.cuda.mem_get_info()
+        # Body is copied into the generated trainer, hence the local import.
+        try:
+            from unsloth_zoo.memory_budget import cuda_usable_bytes
+            free_bytes = cuda_usable_bytes()
+        except Exception:
+            free_bytes, _ = torch.cuda.mem_get_info()
         limit_gb = (free_bytes / (1024**3))*.80
     elif hasattr(torch, "xpu") and torch.xpu.is_available():
         # XPU: estimate free memory as total - reserved.
@@ -1987,7 +2008,8 @@ def grpo_compute_loss(
         loss = loss / current_gradient_accumulation_steps
     elif loss_type == "luspo":
         # loss_i is (B, T) unless sequence level with beta 0, so mask elementwise (TRL >= 1.10).
-        loss = (loss_i * mask).sum(-1).mean()
+        loss = (loss_i * mask).sum(-1)
+        loss = loss.mean() if full_batch_rows is None else loss.sum() / full_batch_rows
         normalizer = current_gradient_accumulation_steps
         loss = loss / normalizer
     else:
@@ -4332,6 +4354,26 @@ pass
 RL_REPLACEMENTS["grpo_prompt_groups"] = grpo_prompt_groups
 
 
+_GRPO_PREFIX_GROUPER_MOE_ATTRS = (
+    "num_experts", "num_experts_per_tok", "num_local_experts", "n_routed_experts", "moe_intermediate_size",
+)
+
+def grpo_prefix_grouper_model_ok(model, num_generations):
+    """Excludes softcap (FlexAttention skips it), SSM, and unverified MoE (decoders may not thread prefix_seg_info)."""
+    cfg = getattr(model, "config", None)
+    return (
+        num_generations is not None and num_generations >= 2
+        and not getattr(cfg, "attn_logit_softcapping", None)
+        and not any(getattr(cfg, a, None) is not None for a in ("mamba_d_ssm", "mamba_d_state", "mamba_expand"))
+        and (
+            getattr(model, "_unsloth_prefix_grouper_moe_ok", False)
+            or not any(getattr(cfg, a, None) is not None for a in _GRPO_PREFIX_GROUPER_MOE_ATTRS)
+        )
+    )
+pass
+RL_REPLACEMENTS["grpo_prefix_grouper_model_ok"] = grpo_prefix_grouper_model_ok
+
+
 def _grpo_prefix_grouper_gate():
     try:
         from unsloth.utils.prefix_grouper import tokr_threshold, min_saved
@@ -4524,8 +4566,8 @@ def grpo_fused_head_fits(lm_head, budget_fraction = None):
     extra = lm_head.numel() * lm_head.element_size() * (3 if half and _fused_grpo.GRPO_FP32_HEAD_GRAD else 1)
     if budget_fraction is None:
         budget_fraction = float(os.environ.get("UNSLOTH_GRPO_FUSED_HEAD_BUDGET", "0.5"))
-    free, _ = torch.cuda.mem_get_info(device)
-    free += torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+    from unsloth_zoo.memory_budget import cuda_reusable_bytes
+    free, _ = cuda_reusable_bytes(device)
     return extra <= budget_fraction * free
 pass
 RL_REPLACEMENTS["grpo_fused_head_fits"] = grpo_fused_head_fits
@@ -5055,7 +5097,13 @@ def grpo_accumulated_loss(
             _rs_fixed_keep = getattr(old_logps, "_unsloth_rollout_rs_keep", None)
             if _rs_fixed_keep is None:
                 raise ValueError("Unsloth: UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE=retained cannot find this micro-batch among the buffered generation batch.")
-    _rollout_metrics_on = os.environ.get("UNSLOTH_GRPO_ROLLOUT_METRICS", "0") == "1"
+    # Unset logs rollout mismatch metrics when the vLLM IS correction or rollout logprobs as pi_old runs;
+    # =1 also forwards zero-advantage rows; =0 logs none.
+    _rollout_metrics_env = os.environ.get("UNSLOTH_GRPO_ROLLOUT_METRICS", "").strip().lower()
+    _rollout_metrics_all_rows = _rollout_metrics_env in ("1", "true", "yes", "on")
+    _rollout_metrics_on = _rollout_metrics_all_rows or (
+        _rollout_metrics_env == "" and isinstance(getattr(trainer, "_metrics", None), dict)
+    )
 
     if not hasattr(trainer, '_autocast_dtype'):
         # "no" is float32 training (a T4 / V100 without bfloat16): autocasting it to bfloat16 raises there.
@@ -5259,11 +5307,18 @@ def grpo_accumulated_loss(
             left_pad_tokens_per_prompt = calculate_pad_tokens_in_prompt(input_ids, logits_to_keep, trainer.processing_class.pad_token_id)
 
             # pad == eos and that id inside the prompt as a real token (a chat turn end): take prompt
-            # padding from TRL's attention mask instead (None otherwise, no change).
+            # padding from TRL's attention mask instead (None otherwise, no change). A distinct pad id
+            # the policy sampled inside a completion stays a real token too. That check adds no host
+            # read: it shares the max_left_pad read below, and with old / ref logps (no read there) the
+            # mask is kept as is, which equals the id rule when no such token exists.
             from unsloth_zoo.rl_replacements import grpo_prompt_real_mask, grpo_trainer_eos_token_ids
+            _pad_id = trainer.processing_class.pad_token_id
+            _eos_ids = grpo_trainer_eos_token_ids(trainer)
+            _distinct_pad = _pad_id not in _eos_ids
+            _defer_pad_check = _distinct_pad and old_logps is None and ref_logps is None
             prompt_real_mask = grpo_prompt_real_mask(
-                input_ids, attention_mask, logits_to_keep, trainer.processing_class.pad_token_id,
-                eos_token_ids = grpo_trainer_eos_token_ids(trainer),
+                input_ids, attention_mask, logits_to_keep, _pad_id,
+                eos_token_ids = _eos_ids, host_read = not _distinct_pad,
             )
             # Old / ref logps must use the same layout. Unsloth's scorer packs by pad id unless it sets
             # _unsloth_grpo_logps_prompt_from_mask; without that keep today's layout so columns line up.
@@ -5274,7 +5329,7 @@ def grpo_accumulated_loss(
                 and (ref_logps is None or _logps_prompt_from_mask)
             ):
                 prompt_real_mask = None
-            if prompt_real_mask is not None:
+            if prompt_real_mask is not None and not _defer_pad_check:
                 left_pad_tokens_per_prompt = (~prompt_real_mask[:, :-logits_to_keep]).sum(dim = 1)
 
             # pad == eos: the rows whose real EOS shares the pad id (None otherwise, no change).
@@ -5300,6 +5355,13 @@ def grpo_accumulated_loss(
                 max_left_pad = old_logps.shape[1] - logits_to_keep
             elif ref_logps is not None:
                 max_left_pad = ref_logps.shape[1] - logits_to_keep
+            elif _defer_pad_check and prompt_real_mask is not None:
+                kept = prompt_real_mask[:, -logits_to_keep:] & (input_ids[:, -logits_to_keep:] == _pad_id)
+                max_left_pad, _has_kept_pad = torch.stack(
+                    [torch.max(left_pad_tokens_per_prompt), kept.any().to(left_pad_tokens_per_prompt.dtype)]
+                ).tolist()
+                if not _has_kept_pad:
+                    prompt_real_mask = None
             elif pad_eos_rows is not None:
                 # One host read for both.
                 max_left_pad, _eos_any = torch.stack(
@@ -5378,10 +5440,10 @@ def grpo_accumulated_loss(
             and float(getattr(trainer, "beta", 0.0) or 0.0) == 0.0
             # The sampler KL, like the reference KL, gives zero-advantage rows a gradient.
             and _sampler_kl_coef == 0.0
-            and kwargs.get("loss_type", "grpo") in ("grpo", "bnpo", "dr_grpo", "dapo", "cispo", "sapo", "vespo")
+            and kwargs.get("loss_type", "grpo") in ("grpo", "bnpo", "dr_grpo", "dapo", "cispo", "sapo", "vespo", "luspo")
             and not _need_entropy
             and not _rollout_logps_as_old
-            and not _rollout_metrics_on
+            and not _rollout_metrics_all_rows
             # Retained bnpo counts the skipped rows' kept tokens, which needs their forward.
             and not (_rs_retained and kwargs.get("loss_type", "grpo") == "bnpo")
             and not _collective_forwards
@@ -5400,22 +5462,29 @@ def grpo_accumulated_loss(
         if _row_policy_ok:
             from unsloth_zoo.rl_replacements import grpo_zero_advantage_keep as _grpo_zero_advantage_keep
             # PrefixGrouper (no vLLM) groups rows by prompt content (TRL shuffles them): pass the groups so a
-            # dropped row never makes its forward larger.
+            # dropped row never makes its forward larger; where PrefixGrouper cannot engage, a drop only shrinks it.
+            from unsloth_zoo.rl_replacements import grpo_prefix_grouper_model_ok as _grpo_pg_model_ok
             _row_groups = None
+            _row_any_zero = True
             if (
                 not getattr(trainer, "use_vllm", False)
                 and os.environ.get("UNSLOTH_GRPO_PREFIX_GROUPER", "1").lower() not in ("0", "false", "no", "off")
                 and torch.is_tensor(advantages) and advantages.shape[0] == total_rows
+                and _grpo_pg_model_ok(
+                    trainer.accelerator.unwrap_model(trainer.model, keep_fp32_wrapper = False)
+                    if hasattr(getattr(trainer, "accelerator", None), "unwrap_model") else trainer.model,
+                    getattr(trainer, "num_generations", None),
+                )
             ):
                 # One host read when no row is zero (the common case), as without groups.
-                _row_groups = False
-                if bool((advantages.detach().reshape(total_rows, -1) == 0).all(dim = 1).any()):
+                _row_any_zero = bool((advantages.detach().reshape(total_rows, -1) == 0).all(dim = 1).any())
+                if _row_any_zero:
                     from unsloth_zoo.rl_replacements import grpo_prompt_groups as _grpo_prompt_groups
                     _row_groups = _grpo_prompt_groups(
                         input_ids, attention_mask.to(torch.bool), logits_to_keep, left_pad_tokens_per_prompt,
-                    ) or False
-            _row_keep = None if _row_groups is False else _grpo_zero_advantage_keep(
-                advantages, total_rows, prompt_groups = _row_groups or None,
+                    )
+            _row_keep = None if not _row_any_zero else _grpo_zero_advantage_keep(
+                advantages, total_rows, prompt_groups = _row_groups,
             )
             _row_metrics = getattr(trainer, "_metrics", None)
             if isinstance(_row_metrics, dict):
@@ -5634,36 +5703,18 @@ def grpo_accumulated_loss(
         if _pg_engage and _pg_funcs:
             try:
                 _pg_build_layout, _pg_enabled_fn, _pg_verify_on, _pg_tol_ok, _PG_TOL_KILL = _pg_funcs
-                # Exclusions: softcap (FlexAttention skips it); hybrid SSM and unverified MoE
-                # (decoders may not thread prefix_seg_info).
-                _pg_cfg = getattr(unwrapped_model, "config", None)
                 # Older unsloth takes no argument.
                 try:
                     _pg_model_ok = _pg_enabled_fn(unwrapped_model)
                 except TypeError:
                     _pg_model_ok = _pg_enabled_fn()
+                from unsloth_zoo.rl_replacements import grpo_prefix_grouper_model_ok as _grpo_pg_static_ok
                 _pg_engage = (
                     _pg_model_ok
                     and pixel_values is None
                     and token_type_ids is None
                     and mm_token_type_ids is None
-                    and _pg_num_gen is not None
-                    and _pg_num_gen >= 2
-                    and not getattr(_pg_cfg, "attn_logit_softcapping", None)
-                    and not any(
-                        getattr(_pg_cfg, _pg_a, None) is not None
-                        for _pg_a in ("mamba_d_ssm", "mamba_d_state", "mamba_expand")
-                    )
-                    and (
-                        getattr(unwrapped_model, "_unsloth_prefix_grouper_moe_ok", False)
-                        or not any(
-                            getattr(_pg_cfg, _pg_a, None) is not None
-                            for _pg_a in (
-                                "num_experts", "num_experts_per_tok", "num_local_experts",
-                                "n_routed_experts", "moe_intermediate_size",
-                            )
-                        )
-                    )
+                    and _grpo_pg_static_ok(unwrapped_model, _pg_num_gen)
                 )
             except Exception:
                 _pg_engage = False
@@ -5884,6 +5935,7 @@ def grpo_accumulated_loss(
                         _pack_ctgt = (_pack_nz_idx[1:, 1] >= _pack_cstart[_pack_nz_idx[1:, 0]]) & _pack_within
                         _pack_ctgt_idx = grpo_nonzero_static(_pack_ctgt, sum(_pack_ntgt_cpu[_b_lo:_b_hi])).squeeze(1)
                         _fused_bin = None
+                        _sc_both = None
                         with autocaster:
                             # use_cache=False: a KV cache silently disables varlen packing
                             _pack_hidden = unwrapped_model(
@@ -5910,11 +5962,26 @@ def grpo_accumulated_loss(
                                     _pack_sel, _pack_ent = _hidden_logps_and_entropies(_pack_h, _pack_tid, _pack_chunks)
                                     _pack_sel, _pack_ent = _pack_sel[0], _pack_ent[0]
                                 else:
-                                    _pack_sel = chunked_hidden_states_selective_log_softmax(
-                                        _pack_h, lm_head, _pack_tid, _pack_chunks,
-                                        logit_scale_multiply, logit_scale_divide, logit_softcapping, temperature,
-                                        lm_head_bias = lm_head_bias,
-                                    )[0]
+                                    _sc_both = None
+                                    if _sc_ids is not None:
+                                        from unsloth_zoo.score_centering import grpo_fused_logps_and_head as _sc_fused
+                                        _sc_r = _pack_nz_idx[1:, 0][_pack_ctgt_idx]
+                                        _sc_c = _pack_nz_idx[1:, 1][_pack_ctgt_idx] - (_pack_L - _pack_W)
+                                        _sc_ids = _sc_ids.to(_sc_r.device)
+                                        _sc_both = _sc_fused(
+                                            _pack_h, lm_head, _pack_tid, _sc_ids[_sc_r, _sc_c].unsqueeze(0),
+                                            logit_scale_multiply, logit_scale_divide, logit_softcapping, temperature,
+                                            lm_head_bias = lm_head_bias,
+                                        )
+                                    if _sc_both is not None:
+                                        _pack_sel = _sc_both[0][0]
+                                        _sc_pack_parts.append((_sc_r, _sc_c, _sc_both[1][0]))
+                                    else:
+                                        _pack_sel = chunked_hidden_states_selective_log_softmax(
+                                            _pack_h, lm_head, _pack_tid, _pack_chunks,
+                                            logit_scale_multiply, logit_scale_divide, logit_softcapping, temperature,
+                                            lm_head_bias = lm_head_bias,
+                                        )[0]
                             else:
                                 # Raw logits: the forward already applied scale/softcap.
                                 _pack_sel = chunked_selective_log_softmax(
@@ -5923,7 +5990,7 @@ def grpo_accumulated_loss(
                                 )[0]
                                 if _need_entropy:
                                     _pack_ent = _raw_logits_entropies(_pack_h)[0]
-                            if _sc_ids is not None:
+                            if _sc_ids is not None and _sc_both is None:
                                 # The centering head at the same packed rows, at the padded loop's rows per chunk.
                                 from unsloth_zoo.score_centering import grpo_topk_head_logprobs as _sc_head_logprobs
                                 _sc_r = _pack_nz_idx[1:, 0][_pack_ctgt_idx]
@@ -6436,14 +6503,32 @@ def grpo_accumulated_loss(
             # Hidden states -> lm_head matmul path; raw logits -> skip matmul and
             # skip scale/softcap (model forward already applied them).
             chunks = input_ids_chunk.shape[0] * multiplier
+            _sc_chunk_ids = _sc_head_pending = None
             if _sc_ids is not None:
                 from unsloth_zoo.score_centering import grpo_topk_head_logprobs as _sc_head_logprobs
                 _sc_row = sum(_x.shape[0] for _x in _sc_head_list)
+                _sc_chunk_ids = _sc_ids[_sc_row : _sc_row + completion_ids.shape[0]]
+                # Capture the head before _fp32_bind runs below.
+                _sc_head_pending = (lm_head, lm_head_bias)
+            if new_hidden_states_chunk.shape[-1] == lm_head.shape[1]:
+                _fp32_bind(_need_entropy)
+                if _sc_chunk_ids is not None and not _need_entropy and not _fused_route:
+                    from unsloth_zoo.score_centering import grpo_fused_logps_and_head as _sc_fused
+                    _sc_both = _sc_fused(
+                        new_hidden_states_chunk, lm_head, completion_ids, _sc_chunk_ids,
+                        logit_scale_multiply, logit_scale_divide, logit_softcapping, temperature,
+                        lm_head_bias = lm_head_bias,
+                    )
+                    if _sc_both is not None:
+                        _sc_head_list.append(_sc_both[1])
+                        return _sc_both[0]
+            if _sc_head_pending is not None:
                 _sc_head_list.append(_sc_head_logprobs(
-                    new_hidden_states_chunk, lm_head, _sc_ids[_sc_row : _sc_row + completion_ids.shape[0]], chunks,
+                    new_hidden_states_chunk, _sc_head_pending[0], _sc_chunk_ids, chunks,
                     logit_scale_multiply, logit_scale_divide, logit_softcapping, temperature,
-                    lm_head_bias = lm_head_bias,
+                    lm_head_bias = _sc_head_pending[1],
                 ))
+                _sc_head_pending = None
             if new_hidden_states_chunk.shape[-1] == lm_head.shape[1]:
                 _fp32_bind(_need_entropy)
                 if _fused_route:
@@ -6750,7 +6835,11 @@ def grpo_accumulated_loss(
             else:
                 _bucket_stats = torch.zeros(10, dtype = torch.float64)
             _rollout_stats = torch.cat([_rollout_stats, _bucket_stats.to(_rollout_stats.device)])
-            _rollout_stats = trainer.accelerator.gather(_rollout_stats.reshape(1, -1)).reshape(-1, _rollout_stats.numel())
+            _rollout_gather = getattr(getattr(trainer, "accelerator", None), "gather", None)
+            if _rollout_gather is not None:
+                _rollout_stats = _rollout_gather(_rollout_stats.reshape(1, -1)).reshape(-1, _rollout_stats.numel())
+            else:
+                _rollout_stats = _rollout_stats.reshape(1, -1)
             _rollout_stats = _grpo_rollout_stats_reduce(_rollout_stats)
             _metrics = trainer._metrics
             _bucket = "train" if _training else "eval"

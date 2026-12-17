@@ -35,6 +35,7 @@ from unsloth_zoo.mlx import is_mlx_available
 from unsloth_zoo.rocm_build import is_rocm_torch
 from unsloth_zoo.mxfp4_dequant import is_mxfp4_expert_param
 from unsloth_zoo.packed_experts import is_new_packed_expert_param, is_packed_expert_param, packed_param_transposed
+from unsloth_zoo.packed_experts import CPU_BF16_NATIVE as _CPU_BF16_NATIVE
 
 UNSLOTH_COMPILE_LOCATION = os.environ.get(
     "UNSLOTH_COMPILE_LOCATION", "unsloth_compiled_cache"
@@ -3253,8 +3254,30 @@ def _unsloth_triton_beats_loop():
         return True
 
 
+@torch.compiler.disable
+def _read_cpu_bf16_native():
+    # Only once the CPU route has loaded unsloth_zoo.cpu (importing it here would pull in its loader): else unknown.
+    runtime = sys.modules.get("unsloth_zoo.cpu.runtime")
+    if runtime is None:
+        return None
+    try:
+        _CPU_BF16_NATIVE[0] = bool(runtime.cpu_bf16_supported())
+    except Exception:
+        _CPU_BF16_NATIVE[0] = False
+    return _CPU_BF16_NATIVE[0]
+
+
+def _cpu_float32_experts():
+    """True on a CPU known to lack native bf16; unknown (no CPU route, or a trace before the loader's read) keeps 16-bit."""
+    native = _CPU_BF16_NATIVE[0]
+    if native is None and not torch.compiler.is_compiling():
+        native = _read_cpu_bf16_native()
+    return native is False
+
+
 def moe_compute_dtype(hidden_states):
-    """W8A16 / W4A16 compute dtype: a half activation's own, else autocast's, else bf16 (or fp16). Never float32."""
+    """W8A16 / W4A16 compute dtype: a half activation's own, else autocast's, else bf16 (or fp16). Never float32,
+    except a float32 activation on a CPU without native bf16, where torch emulates bf16 GEMMs."""
     dtype = hidden_states.dtype
     if dtype in (torch.bfloat16, torch.float16):
         return dtype
@@ -3271,6 +3294,8 @@ def moe_compute_dtype(hidden_states):
                 return autocast_dtype
     except (AttributeError, RuntimeError, TypeError):
         pass
+    if device_type == "cpu" and dtype == torch.float32 and _cpu_float32_experts():
+        return torch.float32
     # The activation's own device; is_bf16_supported() reads the current one and counts sm < 80 emulation.
     if (
         device_type == "cuda"

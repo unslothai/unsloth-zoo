@@ -36,7 +36,13 @@ def _compiled_source(fix):
 
 
 def test_premise_upstream_forward_has_no_logit_scale():
-    assert "logit_scale" not in inspect.getsource(aya.AyaVisionForConditionalGeneration.forward)
+    source = inspect.getsource(aya.AyaVisionForConditionalGeneration.forward)
+    if "logit_scale" in source:
+        # transformers 5.27+ applies the scale itself; the fixup must leave it alone.
+        fixed = compiler.fixup_fused_lm_head(source)
+        assert compiler.fixup_dropped_logit_scale(fixed, NAME) == fixed
+        return
+    assert "logit_scale" not in source
 
 
 def test_fused_loss_and_logits_carry_the_text_logit_scale():
