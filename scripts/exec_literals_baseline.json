@@ -260,6 +260,13 @@
     },
     {
       "file": "unsloth_zoo/mlx/inference.py",
+      "sink": "compile",
+      "digest": "d8330882e049247e",
+      "count": 1,
+      "reason": "Compiles the source file of an already imported mlx-vlm function (inspect.findsource on its own code object, under its original co_filename) only to find the code object that source produces and compare it with the live one; the result is never executed. A live code object that is not the one its file compiles to was replaced at runtime, so the banded-mask route refuses it and keeps the guarded call. No caller input, network data or file the import machinery did not already load reaches the compiled text."
+    },
+    {
+      "file": "unsloth_zoo/mlx/inference.py",
       "sink": "exec",
       "digest": "ae8d4def96cf1884",
       "count": 1,
