@@ -157,6 +157,8 @@ def test_boundary_skips_spans_the_template_deleted_from_the_prompt():
     assert _prompt_completion_boundary([0, 0, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0], [0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1]) == 10
     # The longer shift passes the only tail match [2, 3, 4, 5]: it is still found.
     assert _prompt_completion_boundary([0] + [1] * 6 + [2, 3] + [1] * 5 + [2, 3, 4, 5], [1] * 5 + [2, 3, 4, 5, 9]) == 9
+    # The longer shift leaves under `anchor` prompt ids: the tail is still searched for.
+    assert _prompt_completion_boundary([0] + [1] * 6 + [2, 3, 4, 5], [1] * 5 + [2, 2, 3, 4, 5, 9]) == 10
     assert _prompt_completion_boundary(
         [7, 1, 26, 1, 6, 18, 2, 3, 1, 21, 24, 12, 27, 10, 13, 35, 22, 2, 25, 2, 2, 3, 1]
         + [30, 2, 34, 28, 27, 11, 18, 2, 3, 1],
