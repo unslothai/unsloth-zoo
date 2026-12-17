@@ -1017,7 +1017,6 @@ _FORGED_PROBE_CHATS = (
         {"role": "user", "content": "And again"},
         {"role": "assistant", "content": "Sure thing"},
     ],
-    # A system message after a reply: GLM writes "<|system|>" straight after the answer text, like "<|user|>".
     [
         {"role": "user", "content": "Hi there"},
         {"role": "assistant", "content": "Hello friend"},
@@ -1052,7 +1051,7 @@ def _forged_marker_rule(processor, tokenizer, special_ids, added_tokens, candida
         # Media delimiters ("<|vision_end|>", "<end_of_image>") sit inside a message, never right before a turn.
         anchors -= {i for i, t in added_tokens.items() if any(
             k in str(getattr(t, "content", "")).lower() for k in ("image", "vision", "video", "audio"))}
-        # A role stop can be a plain added token (Phi-4-mini "<|tool|>" has special=False); typed, it is still text.
+        # Role stops can be plain added tokens (Phi-4-mini "<|tool|>", special=False), so they count as openers too.
         openers = {i for i in candidates if i is not None and (i in special_ids or i in role_stops)}
         render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
         if not openers or getattr(render_tok, "chat_template", None) is None: return (), frozenset(), None
@@ -1277,8 +1276,7 @@ def train_on_responses_only(
     if message_start: boundary_first.add(message_start[0])
     if sample_start:  boundary_first.add(sample_start[0])
     token_ids = {getattr(t, "content", None): i for i, t in added_tokens.items()}
-    # Role tokens that open another message end the assistant span, a system message after a reply too (Phi-4 puts
-    # tool definitions there); DeepSeek-V3 renders results straight after an unclosed tool call.
+    # Role openers end the assistant span, incl. a system message after a reply (Phi-4 tool defs) and DeepSeek-V3 results after an unclosed tool call.
     # Inkling has no eos, so its user opener <|message_user|> counts too (a user image part misses the "<|content_text|>" marker).
     role_stop_ids = {token_ids[t] for t in ("<|observation|>", "<|tool|>", "<|system|>", "<|message_tool|>", "<｜tool▁outputs▁begin｜>",
         "<｜tool▁output▁begin｜>") if t in token_ids}

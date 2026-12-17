@@ -209,7 +209,6 @@ def test_cached_tokenizer_tool_conversation(repo, call_text):
     assert "TOOLOUT" not in trained and "USERQ" not in trained, trained
 
 
-# Real Phi-4 tokenizers register "<|tool|>" as a plain added token (special=False), not a special one.
 @pytest.mark.parametrize("tool_special", [True, False])
 def test_phi_tool_typed_in_an_answer_is_trained(tool_special):
     from tokenizers import AddedToken, Tokenizer, decoders, pre_tokenizers
@@ -241,7 +240,6 @@ def test_phi_tool_typed_in_an_answer_is_trained(tool_special):
         {"role": "user", "content": "Q"}, {"role": "assistant", "content": "CALL"},
         {"role": "tool", "content": "RESULT"}, {"role": "assistant", "content": "ANSWER"},
     ]) == "CALL<|end|>ANSWER<|end|>"
-    # A system message after a reply carries Phi-4's tool definitions: neither it nor its "<|tool|>" block is trained.
     assert trained([
         {"role": "user", "content": "Q"}, {"role": "assistant", "content": "A1"},
         {"role": "system", "content": "SYSNOTE <|tool|>DEFS<|/tool|>"},
@@ -261,7 +259,6 @@ def test_glm_system_after_a_reply_is_masked():
         tokenizer_object = backend, eos_token = "<|endoftext|>",
         additional_special_tokens = ["[gMASK]", "<sop>", "<|system|>", "<|user|>", "<|assistant|>", "<|observation|>"],
     )
-    # GLM-4.x: no turn terminator, each role token follows the previous message's text directly.
     tok.chat_template = (
         "[gMASK]<sop>{% for m in messages %}{{ '<|' + m['role'] + '|>' + m['content'] }}{% endfor %}"
         "{% if add_generation_prompt %}{{ '<|assistant|>' }}{% endif %}"
