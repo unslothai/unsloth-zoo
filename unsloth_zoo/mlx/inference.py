@@ -8611,6 +8611,12 @@ class _MoEVerifyDispatch:
             seen.add(id(fn))
             module = fn.__globals__.get("__name__", "")
             owner = _loaded_module(module)
+            spec = getattr(fn.__globals__.get("__spec__"), "name", None)
+            if (owner is None or fn.__globals__ is not vars(owner)) and spec not in (None, module):
+                # _collections_abc names itself collections.abc; os.environ.get resolves to its Mapping.get.
+                alias = _loaded_module(spec)
+                if alias is not None and vars(alias) is fn.__globals__:
+                    module, owner = spec, alias
             # Repack copies the pinned affine bodies with private kernel factories. Walk those globals too.
             if owner is None or (fn.__globals__ is not vars(owner) and repack._ADAPTED_VERIFY.get(fn) is not fn.__code__):
                 raise ValueError("the verifier helper has an unverified namespace")
