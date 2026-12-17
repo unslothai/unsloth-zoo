@@ -136,7 +136,6 @@ def test_implicit_reference_is_the_trained_policy(tmp_path, kind):
         assert torch.equal(value, original[key]), key
 
 
-
 @pytest.mark.parametrize("tie", [False, True])
 def test_implicit_reference_takes_the_policy_dtype(tmp_path, tie):
     """model_init_kwargs dtype reloads TRL's reference in another dtype than the float32 policy: the SFT weights
@@ -160,6 +159,7 @@ def test_implicit_reference_takes_the_policy_dtype(tmp_path, tie):
     if tie:
         ref = trainer.ref_model
         assert ref.get_input_embeddings().weight is ref.get_output_embeddings().weight
+
 
 def _reward(completions, **kwargs):
     return [float(len(c)) for c in completions]
