@@ -171,3 +171,17 @@ def test_prompt_completion_rows_drop_arrow_none_keys(streaming):
     out = list(_prepare(tokenizer, pc))
     assert [r["input_ids"] for r in out] == list(messages["input_ids"])
 
+
+def test_prompt_completion_vlm_rows_wrap_string_content():
+    """Processor templates index content parts; prompt / completion rows with plain string content must tokenize
+    like the messages branch, which wraps them into text parts."""
+    try:
+        processor = transformers.AutoProcessor.from_pretrained("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration")
+    except Exception as e:
+        pytest.skip(reason = f"offline runner, processor download failed: {e}")
+    rows = [{"prompt": [{"role": "user", "content": "Hi there"}], "completion": [{"role": "assistant", "content": "Hello!"}]}]
+    messages = _prepare(processor, [{"messages": r["prompt"] + r["completion"]} for r in rows])
+    out = _prepare(processor, rows)
+    assert list(out["input_ids"]) == list(messages["input_ids"])
+    ids = out[0]["input_ids"]
+    assert processor.tokenizer.decode(ids).endswith("<|im_start|>assistant\nHello!<|im_end|>\n")
