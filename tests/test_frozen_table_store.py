@@ -475,8 +475,6 @@ def test_lookup_compiles_fullgraph_without_recompiles(bf16_table):
 @pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
 def test_lookup_cast_after_compile_recompiles_with_the_new_dtype(bf16_table, backend):
     # The table owns no tensor, so only the op's own arguments can tell a compiled graph its dtype changed.
-    # aot_eager needs no C++ compiler, so the recompile guard is checked on every host; Inductor (C++ on CPU)
-    # also checks that the generated code allocates the cast dtype, and skips only where no compiler exists.
     from torch._dynamo.testing import CompileCounterWithBackend
     if backend == "inductor":
         from _cpu_compiler_skip import skip_without_cpu_inductor
