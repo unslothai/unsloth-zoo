@@ -463,3 +463,44 @@ def test_dequant_export_keeps_active_reward_head(tmp_path, monkeypatch, arch):
     dense = AutoModelForSequenceClassification.from_pretrained(out, local_files_only = True)
     with torch.no_grad():
         torch.testing.assert_close(dense(input_ids = ids).logits, expected, atol = 1e-5, rtol = 1e-5)
+
+
+@pytest.mark.parametrize("arch, quant_type, norms", [
+    ("Llama", "nf4", ["model.norm"]),
+    ("Qwen2", "fp4", ["input_layernorm", "post_attention_layernorm"]),
+])
+def test_dequant_export_keeps_active_rmsnorm(tmp_path, monkeypatch, arch, quant_type, norms):
+    from transformers import AutoModelForCausalLM
+
+    _base(tmp_path / "base", arch)
+    model, tokenizer = _qlora(tmp_path / "base", quant_type, modules_to_save = norms)
+    model.eval()
+    ids = torch.arange(4, 36).view(2, 16)
+    scales = {}
+    with torch.no_grad():
+        for name, wrapper in model.get_base_model().named_modules():
+            if type(wrapper).__name__ != "ModulesToSaveWrapper":
+                continue
+            active = wrapper.modules_to_save["default"].weight
+            active.add_(torch.linspace(-0.25, 0.25, active.numel()))
+            assert not torch.equal(active, wrapper.original_module.weight)
+            scales[name + ".weight"] = active.clone()
+        assert len(scales) == len(norms)
+        expected = model(input_ids = ids).logits
+    out = tmp_path / "merged"
+    monkeypatch.delenv("UNSLOTH_QLORA_MERGE_BASE", raising = False)
+    _assert_refused(model, tokenizer, out)
+    monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
+    with model.disable_adapter():
+        _assert_refused(model, tokenizer, out)
+    model.save_pretrained_merged(str(out), tokenizer, save_method = "merged_16bit", dtype = torch.float32,
+                                 max_shard_size = "64KB")
+    state = _read(out)
+    for key, value in scales.items():
+        assert torch.equal(state[key], value)
+    assert not any("modules_to_save" in k or "original_module" in k for k in state)
+    dense, info = AutoModelForCausalLM.from_pretrained(str(out), local_files_only = True, output_loading_info = True)
+    assert not any(info.get(k) for k in ("missing_keys", "unexpected_keys", "mismatched_keys")), info
+    with torch.no_grad():
+        torch.testing.assert_close(dense.eval()(input_ids = ids).logits, expected, atol = 1e-5, rtol = 0)
+        assert torch.equal(model(input_ids = ids).logits, expected)
