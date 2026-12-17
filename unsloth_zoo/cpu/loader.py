@@ -735,9 +735,18 @@ def _drop_reverse_fp8_conversions(model):
         return 0
 
 
-def _resolve_dtype(dtype):
+def _parse_dtype(dtype):
     if isinstance(dtype, str):
-        dtype = getattr(torch, dtype.replace("torch.", ""), None)
+        resolved = getattr(torch, dtype.strip().lower().removeprefix("torch."), None)
+        if isinstance(resolved, torch.dtype):
+            return resolved
+    elif dtype is None or isinstance(dtype, torch.dtype):
+        return dtype
+    raise ValueError(f"Unsloth: unknown dtype {dtype!r}. Use a torch dtype such as 'bfloat16' or 'float32', or 'auto'.")
+
+
+def _resolve_dtype(dtype):
+    dtype = _parse_dtype(dtype)
     if dtype is None:
         return torch.bfloat16 if cpu_bf16_supported() else torch.float32
     if dtype == torch.float16:
@@ -1368,7 +1377,10 @@ class FastCPUModel:
         master_fp32 = bool(full_finetuning) and float32_mixed_precision is True
         master_choice = "forced" if master_fp32 else "user"
         # "auto" keeps the checkpoint's own dtype (fp16 checkpoints still move off fp16 after loading).
-        auto_dtype = isinstance(dtype, str) and dtype == "auto" and not master_fp32
+        asked_auto = isinstance(dtype, str) and dtype.strip().lower() == "auto"
+        auto_dtype = asked_auto and not master_fp32
+        # Unsloth's own float32 marker compares the name case-sensitively, so a "Float32" request is marked here.
+        user_float32 = not asked_auto and _parse_dtype(dtype) is torch.float32
         # Forced float32 master weights load as float32 straight from the checkpoint, whatever dtype was asked for.
         dtype = torch.float32 if master_fp32 else _resolve_dtype(None if auto_dtype else dtype)
 
@@ -1665,6 +1677,9 @@ class FastCPUModel:
         _disable_bnb_cpu_weight_packing(model)
         model.max_seq_length = max_seq_length
         model._unsloth_cpu_gradient_checkpointing = use_gradient_checkpointing
+        if user_float32:
+            # Read by presence: generated trainers keep float32 instead of autocasting.
+            model._unsloth_user_float32 = True
         # load_in_4bit = True can end up 16-bit on CPU (see skipped_4bit).
         model._unsloth_cpu_load_mode = _cpu_load_mode(model)
         model._unsloth_cpu_load_in_4bit_requested = requested_4bit
