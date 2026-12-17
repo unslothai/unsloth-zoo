@@ -15275,7 +15275,7 @@ def _build_exact_verify_class(base, name, *cache_key):
         try:
             _VERIFY_STATE.tree_ple = None
             if (staged and windowed and tree is not None and getattr(_VERIFY_STATE, "tree_head", None) is not None
-                    and getattr(_VERIFY_STATE, "lane", False) and _verify_nax_gpu()):
+                    and getattr(_VERIFY_STATE, "lane", False)):
                 _VERIFY_STATE.tree_ple = _submit_tree_ple(language_model.model, inputs, kwargs["cache"], tree)
             output = native_entry(self, language_model, *args, **kwargs)
             if tree is not None and not all(_tree_layer_held(layer, entry, _VERIFY_STATE.tree_layers) for layer, entry
