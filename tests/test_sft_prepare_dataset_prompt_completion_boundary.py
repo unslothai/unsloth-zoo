@@ -165,6 +165,11 @@ def test_boundary_skips_spans_the_template_deleted_from_the_prompt():
     assert _prompt_completion_boundary([0] + [1, 2] * 3, [2, 1, 2, 1, 2] + [1, 2, 9]) == 5
     # A later skip matched the whole prompt: the older checkpoint does not move the boundary back.
     assert _prompt_completion_boundary([0] + [1] * 6 + [3, 4] + [2] * 2 + [5] + [2] * 4, [1] * 5 + [3, 4] + [2] * 6 + [9]) == 13
+    # The checkpoint is only a fallback: a tail match from the current alignment wins.
+    h = [2, 3, 1]
+    assert _prompt_completion_boundary([4] + [5] * 6 + h + [6] + h + [5] * 6 + h + [6] + h, [5] * 5 + h + [6] + h + [9] + h + [6] + h + [99]) == 20
+    # A later tail overlapping the in-length match does not swallow answer ids.
+    assert _prompt_completion_boundary([0, 3, 4, 5] + [1, 2] * 3, [6, 7, 8, 3, 4, 5] + [1, 2] * 2 + [1, 2, 99]) == 10
     assert _prompt_completion_boundary(
         [7, 1, 26, 1, 6, 18, 2, 3, 1, 21, 24, 12, 27, 10, 13, 35, 22, 2, 25, 2, 2, 3, 1]
         + [30, 2, 34, 28, 27, 11, 18, 2, 3, 1],

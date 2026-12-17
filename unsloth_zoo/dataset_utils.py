@@ -3404,11 +3404,13 @@ def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_
     # start after the pc_ids match agreeing with most of the prompt's tail, not an earlier turn or an echo.
     tails = []
     if realign and i < len(p) and len(p) - i_lo >= anchor:
-        # A shifted skip can pass the only tail match: search from where the unshifted skip ended.
-        r = _find_run(q, p[-anchor:], j_lo, len(q) - anchor + 1)
-        while r >= 0:
-            tails.append(r)
-            r = _find_run(q, p[-anchor:], r + 1, len(q) - anchor + 1)
+        # A shifted skip can pass the only tail match: then search from where the unshifted skip ended.
+        for start in (j, j_lo) if j_lo < j else (j,):
+            r = _find_run(q, p[-anchor:], start, len(q) - anchor + 1)
+            while r >= 0:
+                tails.append(r)
+                r = _find_run(q, p[-anchor:], r + 1, len(q) - anchor + 1)
+            if tails: break
     if tails:
         p_rev, q_rev = p[::-1], q[::-1]
         # Ids of the prompt's tail that pc_ids repeats just before tails[r] + anchor.
@@ -3423,7 +3425,7 @@ def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_
         inside = [r for r in tails if r + anchor <= j + len(p) - i]
         if inside and best not in inside:
             near = max(inside, key = tail_match)
-            if tail_match(best) <= tail_match(near) + anchor: best = near
+            if best < near + anchor or tail_match(best) <= tail_match(near) + anchor: best = near
         kind, j = "unaligned", best + anchor
     if kind not in _PROMPT_COMPLETION_BOUNDARY_WARNED:
         _PROMPT_COMPLETION_BOUNDARY_WARNED.add(kind)
