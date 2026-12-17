@@ -29,6 +29,9 @@ class BuildPTO(build_py):
         torch_root = Path(torch.__file__).resolve().parent
         npu_root = Path(importlib.util.find_spec("torch_npu").origin).resolve().parent
         cxx = os.environ.get("CXX", "c++")
+        host_standard = os.environ.get("PTO_HOST_CXX_STANDARD", "17")
+        if host_standard not in ("17", "20"):
+            raise ValueError("PTO_HOST_CXX_STANDARD must be 17 or 20")
         sysroot = os.environ.get("PTO_BUILD_SYSROOT")
         host_flags = [f"--sysroot={sysroot}"] if sysroot else []
         device_flags = list(host_flags)
@@ -44,7 +47,7 @@ class BuildPTO(build_py):
             "-o", package / "libunsloth_pto_rope.so",
         ], check=True)
         subprocess.run([
-            cxx, *host_flags, "-O2", "-std=c++17", "-shared", "-fPIC",
+            cxx, *host_flags, "-O2", f"-std=c++{host_standard}", "-shared", "-fPIC",
             f"-D_GLIBCXX_USE_CXX11_ABI={int(torch._C._GLIBCXX_USE_CXX11_ABI)}",
             f"-I{torch_root}/include", f"-I{npu_root}/include", f"-I{cann}/include",
             source / "host.cpp", "-o", package / "ops.so", f"-L{package}",

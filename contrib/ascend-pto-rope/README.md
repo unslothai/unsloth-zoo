@@ -20,6 +20,11 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pip install --no-build-isolation --no-
 python -m pytest --import-mode=importlib -q contrib/ascend-pto-rope/tests
 ```
 
+The host and device compilers default to C++17. If your PyTorch headers
+require C++20, set `PTO_HOST_CXX_STANDARD=20` in the build environment
+before installing. This setting accepts `17` or `20`. BiSheng still compiles
+the device kernel with C++17. The supported hardware is unchanged.
+
 CANN sets `ASCEND_HOME_PATH`. If the build uses a separate sysroot, set
 `CXX` and `PTO_BUILD_SYSROOT` before installation. The wheel contains both
 the host and device libraries. Installing Zoo alone does not build them.
