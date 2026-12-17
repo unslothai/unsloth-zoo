@@ -3358,9 +3358,17 @@ def _stream_merge_source(model, table_keys = None, token_tables = None):
                 return None
             if getattr(module, "merged_adapters", None):
                 return None
-            if any(getattr(module, "lora_bias", {}).get(name, False) for name in module.active_adapters):
-                return None
             active = module.active_adapters
+            if any(getattr(module, "lora_bias", {}).get(name, False) for name in active):
+                if not (packed and len(active) == 1 and type(module) is Lora4bit
+                        and type(module.get_base_layer()) is Linear4bit and not getattr(module, "lora_variant", None)
+                        and not module.use_dora.get(active[0], False) and active[0] in module.lora_A
+                        and active[0] in module.lora_B and type(module.lora_B[active[0]]) is torch.nn.Linear):
+                    return None
+                bias, delta = module.get_base_layer().bias, module.lora_B[active[0]].bias
+                if (bias is None or delta is None or bias.ndim != 1 or bias.shape != delta.shape
+                        or any(p.device.type != "cpu" or not p.is_floating_point() for p in (bias, delta))):
+                    return None
             dora = any(getattr(module, "use_dora", {}).get(name, False) for name in active)
             if dora or (packed and getattr(module, "lora_variant", None)):
                 # Adapter sums cannot be normalized one adapter at a time; other variants change the forward pass.
@@ -3661,8 +3669,15 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
     shared = {}
     for name, module in hf.named_parameters(remove_duplicate = False):
         shared.setdefault(module.untyped_storage().data_ptr(), []).append(name)
+    bias_updates = {}
     for name, module in lora.items():
         weight = module.get_base_layer().weight
+        for adapter in module.active_adapters:
+            if getattr(module, "lora_bias", {}).get(adapter, False):
+                bias = module.get_base_layer().bias
+                if len(shared[bias.untyped_storage().data_ptr()]) > 1:
+                    return False
+                bias_updates[name + ".bias"] = (module.lora_B[adapter].bias, module.scaling[adapter])
         if len(shared.get(weight.untyped_storage().data_ptr(), ())) > 1:
             return False  # a LoRA on a tied weight: merge_and_unload edits the shared tensor, keep its semantics
 
@@ -3705,7 +3720,12 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
         seen.add(storage)
         owner = out.rsplit(".", 1)[0]
         stored = owner in bf16_stored and out.endswith(".weight") and tensor.dtype == torch.bfloat16
-        if out in token_tables:
+        if out in bias_updates:
+            # PEFT scales the whole B(A(x)) output, bias included.
+            delta, scale = bias_updates[out]
+            make = lambda b = tensor, d = delta, s = scale: b.detach().float() + d.detach().float() * s
+            dtype = tensor.dtype
+        elif out in token_tables:
             make, dtype = token_tables[out], tensor.dtype
         elif owner in lora and key.endswith(".base_layer.weight"):
             to_float = stored or (target == torch.float32 and tensor.dtype in (torch.bfloat16, torch.float16))
