@@ -225,7 +225,6 @@ def test_dequant_export_keeps_sparse_vocabulary_rows(tmp_path, monkeypatch, tied
     for ref, values in zip(expected, rows):
         ref[indices] = values.detach().to(ref)
 
-    # Small write blocks so the indices land in several blocks.
     monkeypatch.setattr(loader, "_WRITE_CAST_ELEMENTS", 8 * 128)
     monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
     calls = []
