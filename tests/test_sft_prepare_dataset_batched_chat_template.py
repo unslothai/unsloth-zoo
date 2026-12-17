@@ -176,7 +176,7 @@ def test_prompt_completion_vlm_rows_wrap_string_content():
     try:
         processor = transformers.AutoProcessor.from_pretrained("trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration")
     except Exception as e:
-        pytest.skip(reason = f"offline runner, processor download failed: {e}")
+        pytest.skip(reason = f"processor unavailable (offline or no torchvision): {e!r:.200}")
     rows = [{"prompt": [{"role": "user", "content": "Hi there"}], "completion": [{"role": "assistant", "content": "Hello!"}]}]
     messages = _prepare(processor, [{"messages": r["prompt"] + r["completion"]} for r in rows])
     out = _prepare(processor, rows)
