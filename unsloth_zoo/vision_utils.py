@@ -2995,6 +2995,14 @@ class UnslothVisionDataCollator:
             proc_prompts = self._call_processor(dict(prompt_kwargs, text = prompt_texts), pc_has_images)
             # Encode completions (RIGHT pad) text-only
             proc_completions = self.processor(text=completion_texts, **completion_kwargs)
+            # MllamaProcessor prepends <|begin_of_text|> to every text; drop it so the answer does not train on BOS
+            tokenizer = getattr(self.processor, "tokenizer", None)
+            bos, bos_id = getattr(tokenizer, "bos_token", None), getattr(tokenizer, "bos_token_id", None)
+            c_ids = proc_completions["input_ids"]
+            if bos is not None and bos_id is not None and c_ids.shape[1] > 0 and (c_ids[:, 0] == bos_id).all() \
+                    and not any(t.startswith(bos) for t in completion_texts):
+                proc_completions = {k: v[:, 1:] if torch.is_tensor(v) and v.dim() == 2 and v.shape == c_ids.shape else v
+                                    for k, v in proc_completions.items()}
 
         p_ids, c_ids = proc_prompts["input_ids"], proc_completions["input_ids"]
         p_m, c_m = proc_prompts["attention_mask"], proc_completions["attention_mask"]
