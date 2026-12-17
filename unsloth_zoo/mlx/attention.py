@@ -1498,7 +1498,6 @@ def simd_prefill_attention(queries, keys, values, block_indices, query_ends, sca
 _SPLIT_SOURCE = """
     constexpr int D = D_SIZE;
     constexpr int BK = 32;
-    constexpr int DC = 32;
     const ushort lane = thread_index_in_simdgroup;
     const int split = threadgroup_position_in_grid.x;
     const int r = threadgroup_position_in_grid.y;
@@ -1571,8 +1570,8 @@ _SPLIT_SOURCE = """
           }
           *(threadgroup vec<T, 8>*)(ts + rr * DC + cc) = x;
         }
-        {
-          const int rr = lane / (DC / 8), cc = (lane % (DC / 8)) * 8;
+        UNROLL for (int i = lane; i < DC; i += 32) {
+          const int rr = i / (DC / 8), cc = (i % (DC / 8)) * 8;
           vec<T, 8> x(0);
           if (rr < GQA) {
             const device T* src = qh + size_t(rr) * L * D + c + cc;
@@ -1665,13 +1664,13 @@ _SPLIT_SOURCE = """
 _SPLIT_MERGE_SOURCE = """
     const int d = thread_position_in_threadgroup.x;
     const int at = threadgroup_position_in_grid.y;   // row * heads + head
-    const int splits = part_m_shape[0], L = part_m_shape[1], H = part_m_shape[2];
+    const int L = part_m_shape[1], H = part_m_shape[2];
     const int stride = L * H;
     float M = -INFINITY;
-    for (int s = 0; s < splits; s++) M = metal::max(M, part_m[s * stride + at]);
+    for (int s = 0; s < SPLITS; s++) M = metal::max(M, part_m[s * stride + at]);
     const float mref = M == -INFINITY ? 0.0f : M;
     float den = 0.0f, num = 0.0f;
-    for (int s = 0; s < splits; s++) {
+    for (int s = 0; s < SPLITS; s++) {
       const float w = fast::exp2(part_m[s * stride + at] - mref);
       den += part_l[s * stride + at] * w;
       num += part_o[size_t(s * stride + at) * D_SIZE + d] * w;
@@ -1714,14 +1713,16 @@ def split_attention(queries, keys, values, block_indices, query_ends, scale, row
     if rows is None:
         rows, past = mx.zeros((L, L), mx.int32), mx.array([keys.shape[2]], mx.int32)
     first, merge = _split_kernels()
+    # Wider staging halves the barriers but costs occupancy on short blocks.
+    dc = 64 if L >= 8 and D % 64 == 0 else 32
     o, m, l = first(
         inputs = [mx.contiguous(queries), keys, values, mx.contiguous(block_indices.astype(mx.int32) if ascending else mx.sort(block_indices.astype(mx.int32), axis = -1)),
                   mx.contiguous(query_ends.astype(mx.int32)), mx.contiguous(rows.astype(mx.int32)), past,
                   mx.array([scale], dtype = mx.float32)],
-        template = [("T", queries.dtype), ("D_SIZE", D), ("GQA", H // kv), ("TOPK", topk), ("SPLIT_BLOCKS", SPLIT_BLOCKS)],
+        template = [("T", queries.dtype), ("D_SIZE", D), ("GQA", H // kv), ("TOPK", topk), ("SPLIT_BLOCKS", SPLIT_BLOCKS), ("DC", dc)],
         grid = (32 * splits, L, kv), threadgroup = (32, 1, 1),
         output_shapes = [(splits, L, H, D), (splits, L, H), (splits, L, H)], output_dtypes = [mx.float32] * 3)
-    return merge(inputs = [o, m, l], template = [("T", queries.dtype), ("D_SIZE", D)], grid = (D, L * H, 1),
+    return merge(inputs = [o, m, l], template = [("T", queries.dtype), ("D_SIZE", D), ("SPLITS", splits)], grid = (D, L * H, 1),
                  threadgroup = (D, 1, 1), output_shapes = [queries.shape], output_dtypes = [queries.dtype])[0]
 
 

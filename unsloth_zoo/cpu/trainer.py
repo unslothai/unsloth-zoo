@@ -2580,17 +2580,36 @@ def _patch_cpu_preference_reference(cls):
                 return
             target = ref.state_dict()
         # A tied reference cannot take two different policy rows.
-        policy_first, ref_first = {}, {}
+        policy_first, ref_first, recast = {}, {}, []
         for key, src in policy.items():
             dst = target[key]
             if (
                 type(src) is not torch.Tensor or type(dst) is not torch.Tensor
                     or src.device.type != "cpu" or dst.device.type != "cpu"
-                    or src.shape != dst.shape or src.dtype != dst.dtype
+                    or src.shape != dst.shape
+                    or (src.dtype != dst.dtype and not (src.is_floating_point() and dst.is_floating_point()))
                     or src.layout != torch.strided or dst.layout != torch.strided
                 or policy_first.setdefault(src.data_ptr(), key) != ref_first.setdefault(dst.data_ptr(), key)
             ):
                 return
+            if src.dtype != dst.dtype:
+                recast.append((key, src.dtype))
+        if recast:
+            # TRL reloads the reference in model_init_kwargs' dtype when set: take the policy's, as the GPU route does.
+            ref_tensors = {
+                **dict(ref.named_parameters(remove_duplicate = False)),
+                **dict(ref.named_buffers(remove_duplicate = False)),
+            }
+            to_cast, seen = [], set()
+            for key, src_dtype in recast:
+                tensor = ref_tensors.get(key)
+                if tensor is None:
+                    return
+                if id(tensor) not in seen:
+                    seen.add(id(tensor))
+                    to_cast.append((tensor, src_dtype))
+            for tensor, src_dtype in to_cast:
+                tensor.data = tensor.data.to(src_dtype)
         ref.load_state_dict(policy)
 
     wrapped._unsloth_cpu_reference = True

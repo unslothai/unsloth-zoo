@@ -2354,6 +2354,13 @@ class SpeculativeEngine:
                 self.controller.record_plain(states, completed, end - start,
                                              (end - started) / ran if ran > 0 and started is not None else None)
 
+    def _greedy_tree_target(self, row, logits):
+        from .inference import _fast_verify_held, _normalized_tree_argmax, _verify_nax_gpu
+
+        if self._invariant and _fast_verify_held(self.lm) and _verify_nax_gpu() and row.greedy and row.normalizes:
+            return _normalized_tree_argmax(logits)
+        return None
+
     def _tree_round(self, plan: RoundPlan, states: list[RowState]) -> list[list[int]]:
         """A round verifying a best-first tree as one block: the emitted tokens are the target's along the branch it agrees with."""
         from .inference import _defer_gdn_replay, _verify_nax_gpu, draft_tree_accept, first_use_work, tree_commit, tree_index_rows, tree_verify
@@ -2385,18 +2392,24 @@ class SpeculativeEngine:
             plan = replace(plan, tree = logits.shape[1])
         try:
             with mx.stream(self._stream):
-                if row.processors:
-                    # Off the drafted arrays, which the verify already waits on: a slice would be a new op behind it.
-                    mx.eval(drafted.tokens, drafted.parent)
-                    n = tree.tokens.size
-                    logprobs = row.tree_logprobs(logits[0], drafted.tokens.tolist()[:n], drafted.parent.tolist()[:n])
+                tree_logits = logits.squeeze(0)
+                target = self._greedy_tree_target(row, tree_logits)
+                if target is None:
+                    if row.processors:
+                        # Off the drafted arrays, which the verify already waits on: a slice would be a new op behind it.
+                        mx.eval(drafted.tokens, drafted.parent)
+                        n = tree.tokens.size
+                        logprobs = row.tree_logprobs(tree_logits, drafted.tokens.tolist()[:n], drafted.parent.tolist()[:n])
+                    else:
+                        logprobs = row.logprobs(tree_logits)
+                    target, scores = row.draw(logprobs, row.emitted)
                 else:
-                    logprobs = row.logprobs(logits[0])
-                target, scores = row.draw(logprobs, row.emitted)
+                    scores = None
                 path, walked = draft_tree_accept(tree, target)
             mx.async_eval(target, path, walked, *([] if scores is None else [scores]))
             with mx.stream(self._stream):
-                self.drafter.predraft(draft, mx.take(hidden[0], path, axis = 0), walked[0], target[walked[1]])
+                tree_hidden = hidden.squeeze(0)
+                self.drafter.predraft(draft, mx.take(tree_hidden, path, axis = 0), walked[0], target[walked[1]])
             if not (self._exact or _verify_nax_gpu()):
                 mx.async_eval(tree_index_rows(self._cache))
             mx.eval(target, path, walked, tree.rank, tree.tokens, *([] if scores is None else [scores]))
@@ -2416,7 +2429,7 @@ class SpeculativeEngine:
                 with mx.stream(self._stream):
                     push_hidden = (None if getattr(draft, "predrafted", None) is not None
                                    and type(self.drafter).push is ContextDrafter.push
-                                   else mx.take(hidden[0], mx.array(rows[: len(taken)], mx.int32), axis = 0))
+                                   else mx.take(tree_hidden, mx.array(rows[: len(taken)], mx.int32), axis = 0))
                     self.drafter.push(draft, taken, push_hidden)
             with mx.stream(self._stream), _defer_gdn_replay(deferred):
                 self.drafter.prefetch([None if row.finished else draft])
