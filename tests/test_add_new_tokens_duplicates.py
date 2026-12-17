@@ -88,3 +88,11 @@ def test_existing_token_still_fits_after_tokenizer_only_growth():
     add_new_tokens(model, tokenizer, ["new"])
     assert model.get_input_embeddings().num_embeddings == len(tokenizer)
     assert model._need_to_train_embeddings
+
+
+def test_existing_untrained_token_keeps_training_enabled():
+    model, tokenizer = _build(VOCAB_TOK)
+    with torch.no_grad():
+        model.get_input_embeddings().weight[7] = 0
+    add_new_tokens(model, tokenizer, ["tok7"])
+    assert model._need_to_train_embeddings
