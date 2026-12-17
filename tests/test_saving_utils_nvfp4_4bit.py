@@ -108,5 +108,4 @@ def test_dequantize_and_merge_lora_use_dequant_base_on_packed_nvfp4(mxfp4, monke
     expected = ref_dq.float() + alpha * (lora_B.float() @ lora_A.float())
     torch.testing.assert_close(merged_dequant, expected, rtol = 1e-5, atol = 1e-5)
 
-    # Storage sizing counts logical (out * in * element_size), not packed (out * in // 2 * element_size).
     assert su.get_torch_storage_size_new(stats, element_size = 2) == 32 * 64 * 2
