@@ -900,6 +900,10 @@ def test_prefetched_rows_are_looked_up_from_the_row_cache(tmp_path, monkeypatch)
     reads.clear()
     np.testing.assert_array_equal(_bits(table(ids)), _bits(module(ids)))
     assert sum(reads) == 0
+    many = np.arange(13, 1000, 41)[None, ::-1].repeat(2, axis = 1)
+    held, reads[:] = table.prepare(many), []
+    np.testing.assert_array_equal(_bits(table.prepared(held, many)), _bits(module(mx.array(many))))
+    assert sum(reads) == 0 and table.prepared(held, many[:, ::-1]) is None
 
 
 def test_offloaded_rows_are_never_loaded(tmp_path):
