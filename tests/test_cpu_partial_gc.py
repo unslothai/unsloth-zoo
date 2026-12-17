@@ -185,3 +185,50 @@ def test_selective_checkpointing_keeps_trainer_checkpointing_on(clean_env):
     _budget_ram(clean_env, model, args, 3)
     assert trainer._auto_cpu_gradient_checkpointing(model, args) is None
     assert _flags(model) == [True] * 6 and args.gradient_checkpointing is True
+
+
+@pytest.mark.parametrize("attr", ["gradient_checkpointing_kwargs", "activation_checkpointing_kwargs"])
+@pytest.mark.parametrize("every", [None, 2])
+@pytest.mark.parametrize("supported", [True, False])
+def test_explicit_checkpoint_interval_is_left_to_the_trainer(clean_env, attr, every, supported):
+    from unsloth_zoo.cpu import trainer
+    model = _model(layers = 4)
+    args = _GcArgs()
+    setattr(args, attr, {"use_reentrant": False, **({} if every is None else {"every_n_layers": every})})
+    clean_env.setattr(trainer, "available_ram", lambda: 1 << 50)
+    clean_env.setattr(trainer, "_checkpoint_interval_supported", lambda: supported)
+    result = trainer._auto_cpu_gradient_checkpointing(model, args)
+    if every is None or not supported:
+        assert result is True and args.gradient_checkpointing is False
+    else:
+        assert result is None
+        assert args.gradient_checkpointing is True
+        assert model.is_gradient_checkpointing
+        assert not hasattr(model, "_unsloth_cpu_partial_checkpointing")
+
+
+def test_checkpoint_interval_probe_matches_transformers():
+    import inspect
+    from transformers import PreTrainedModel
+    from unsloth_zoo.cpu import trainer
+    methods = [getattr(PreTrainedModel, name) for name in ("activation_checkpointing_enable", "gradient_checkpointing_enable")
+               if hasattr(PreTrainedModel, name)]
+    assert trainer._checkpoint_interval_supported() is any(
+        getattr(fn, "_unsloth_gc_kwargs", False) or "every_n_layers" in inspect.signature(fn).parameters
+        for fn in methods
+    )
+
+
+def test_checkpoint_interval_probe_recognizes_core_wrapper(monkeypatch):
+    from transformers import PreTrainedModel
+    from unsloth_zoo.cpu import trainer
+
+    def legacy(self, gradient_checkpointing_kwargs = None):
+        pass
+
+    monkeypatch.delattr(PreTrainedModel, "activation_checkpointing_enable", raising = False)
+    monkeypatch.setattr(PreTrainedModel, "gradient_checkpointing_enable", legacy, raising = False)
+    probe = trainer._checkpoint_interval_supported.__wrapped__  # avoid caching the temporary methods
+    assert not probe()
+    legacy._unsloth_gc_kwargs = True
+    assert probe()

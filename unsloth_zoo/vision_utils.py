@@ -2012,6 +2012,26 @@ class _ImageSide:
 pass
 
 
+def _array_to_pil(image):
+    if torch.is_tensor(image):
+        image = image.detach().cpu().numpy()
+    if image.dtype == np.uint8 and image.ndim in (2, 3):
+        # Same channel order as transformers' infer_channel_dimension_format; 4 channels is RGBA, which it rejects.
+        if image.ndim == 3 and (image.shape[0] in (1, 3) or (image.shape[0] == 4 and image.shape[-1] not in (1, 3, 4))):
+            # Merging planes skips the strided CHW -> HWC copy (~18x faster at 1080p).
+            planes = [Image.fromarray(np.ascontiguousarray(plane)) for plane in image]
+            return planes[0] if len(planes) == 1 else Image.merge("RGB" if len(planes) == 3 else "RGBA", planes)
+        if image.ndim == 3 and image.shape[-1] == 1:
+            image = image[..., 0]
+        if image.ndim == 2 or image.shape[-1] in (3, 4):
+            return Image.fromarray(np.ascontiguousarray(image))
+    from transformers.image_transforms import to_pil_image
+    if image.ndim == 2:
+        image = image[..., None]
+    return to_pil_image(image)
+pass
+
+
 def _renders_segment_ids(processor):
     """Qwen4VLProcessor: only its tokenize = True ids keep special-token strings in content as plain bytes."""
     import inspect
@@ -2641,8 +2661,10 @@ class UnslothVisionDataCollator:
         vids_kwarg = None
         try:
             msg_list = (p_msgs or []) + (c_msgs or [])
-            if example.get("images"):
-                imgs = self._load_column_images(example["images"])
+            column = example.get("images")
+            # len(), not truthiness: bool() raises on a with_format("torch") column stacked as (N, C, H, W).
+            if column is not None and len(column) > 0:
+                imgs = self._load_column_images(column)
                 vids = []
             elif msg_list:
                 imgs, vids, vids_kwarg = process_vision_info(
@@ -2675,6 +2697,8 @@ class UnslothVisionDataCollator:
             factor = self.patch_size * 2
 
         for i, img in enumerate(image):
+            if isinstance(img, (np.ndarray, torch.Tensor)):
+                img = image[i] = _array_to_pil(img)
             if is_tuple:
                 image[i] = img.resize(image_size, LANCZOS)
                 continue

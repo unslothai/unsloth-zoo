@@ -19,6 +19,7 @@
 import pytest
 import torch
 
+import unsloth_zoo.packed_experts as packed_experts
 from unsloth_zoo.temporary_patches import moe_utils, moe_utils_bnb4bit, moe_utils_fp8
 
 E, K, FB, T = 4, 2, 128, 32
@@ -27,6 +28,16 @@ needs_cuda_bf16 = pytest.mark.skipif(
     not (torch.cuda.is_available() and torch.cuda.is_bf16_supported(including_emulation = False)),
     reason = "bf16 autocast needs sm >= 80",
 )
+
+
+@pytest.fixture(autouse = True)
+def _native_bf16_cpu():
+    # The 16-bit contract as on a CPU with native bf16; one without it computes in float32
+    # (test_moe_cpu_float32_experts.py). moe_utils holds this list itself: set and restore it in place.
+    cached = packed_experts.CPU_BF16_NATIVE[0]
+    packed_experts.CPU_BF16_NATIVE[0] = True
+    yield
+    packed_experts.CPU_BF16_NATIVE[0] = cached
 
 
 def test_compute_dtype_is_half():

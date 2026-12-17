@@ -397,3 +397,27 @@ def test_recasting_a_built_head_keeps_fp32_rope_and_router_bias():
     buffers = dict(cast.named_buffers())
     for name, value in expected.items():
         assert buffers[name].dtype == torch.float32 and torch.equal(buffers[name], value), name
+
+
+def test_stitch_append_keeps_fp32_router_bias(tmp_path):
+    """A save drops the MTP layer, so the head is appended in the checkpoint's dtype; the router bias the family
+    keeps in fp32 must stay fp32 on disk, or bf16 rounding reorders the top-k experts."""
+    from unsloth_zoo.speculative.mtp import cast_mtp_head
+    from unsloth_zoo.speculative.nextn import _keep_in_fp32_names
+    config = _glm_config()
+    head = cast_mtp_head(_randomise(build_nextn_head(config)), torch.bfloat16)
+    if "e_score_correction_bias" not in _keep_in_fp32_names(head.family):
+        pytest.skip("this transformers keeps the glm4_moe router bias in the model dtype")
+    bias = torch.tensor([1.000, 1.001, 1.002, 1.003])
+    for name, buffer in head.named_buffers():
+        if "e_score_correction_bias" in name:
+            buffer.copy_(bias)
+    bare = _write_target_checkpoint(tmp_path / "bare", config)
+    save_file({k: v.to(torch.bfloat16) for k, v in load_file(str(bare / "model.safetensors")).items()},
+              str(bare / "model.safetensors"))
+    report = write_mtp_tensors(str(bare), head.mtp_state_dict(), **head.stitch_kwargs())
+    assert report["mode"] == "appended"
+    on_disk = load_file(str(bare / "model-mtp.safetensors"))
+    saved = on_disk["model.layers.2.mlp.gate.e_score_correction_bias"]
+    assert saved.dtype == torch.float32 and torch.equal(saved, bias)
+    assert on_disk["model.layers.2.eh_proj.weight"].dtype == torch.bfloat16

@@ -457,7 +457,10 @@ def test_unsloth_get_batch_samples_accepts_4_args():
 
 
 def test_all_modules_all_entries_have_no_concatenated_names():
-    """PR 617: __all__ entries with a snake_case plus CamelCase boundary (e.g. `raise_errorUnpack`) are the missing-comma bug fingerprint."""
+    """PR 617: a missing comma in __all__ glues two names into one (e.g. `raise_errorUnpack`), which the module never defines.
+
+    A snake_case plus CamelCase name is only suspicious when it does not resolve: patch functions are named after
+    the class they patch (`patch_MistralLarge4TextAttention_kv_sharing`) and are real exports."""
     import pathlib
     root = pathlib.Path(
         importlib.import_module("unsloth_zoo").__file__,
@@ -485,7 +488,7 @@ def test_all_modules_all_entries_have_no_concatenated_names():
                 continue
             if "_" not in name:
                 continue
-            if camel_boundary.search(name):
+            if camel_boundary.search(name) and not hasattr(mod, name):
                 suspicious.append(f"{rel_mod}.__all__ -> {name!r}")
     assert not suspicious, (
         "Suspicious __all__ entries -- the snake_case+CamelCase boundary "

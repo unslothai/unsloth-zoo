@@ -791,3 +791,60 @@ def test_samples_shorter_than_ttt_steps_train(S, steps):
     teacher = drafter.target_logits(cap["final"][:, 1:], target.lm_head.weight)
     dense, dense_stats = eagle3_loss(logits, teacher, mask)
     assert torch.isfinite(dense) and dense_stats["count"] == stats["count"]
+
+
+@pytest.mark.parametrize("draft_vocab", [DRAFT_VOCAB, VOCAB], ids = ["draft_vocab", "full_vocab"])
+def test_resume_from_checkpoint_continues_the_run(tmp_path, draft_vocab):
+    """A full-vocab drafter saves no d2t / t2d; Trainer's own checkpoint load then crashed on the nn.Module drafter."""
+    target = _target()
+    gen = torch.Generator().manual_seed(1)
+    d2t, t2d = build_eagle3_vocab_map([torch.randint(0, VOCAB, (2000,), generator = gen).tolist()], VOCAB, draft_vocab)
+    rows = [{"input_ids": torch.randint(0, VOCAB, (24,), generator = gen).tolist()} for _ in range(8)]
+    for r in rows:
+        r["labels"] = [-100] * 6 + r["input_ids"][6:]
+
+    class Tok:
+        pad_token_id = 0
+        eos_token_id = 0
+
+    def run(resume = None):
+        drafter = build_eagle3_drafter(target, d2t, t2d).train()
+        args = Eagle3TrainingArguments(output_dir = str(tmp_path / "out"), per_device_train_batch_size = 4, max_steps = 2,
+                                       learning_rate = 1e-2, report_to = "none", save_strategy = "steps", save_steps = 1,
+                                       logging_steps = 1, use_cpu = True, seed = 0)
+        trainer = UnslothEagle3Trainer(model = drafter, target_model = target, args = args,
+                                       train_dataset = Dataset.from_list(rows), processing_class = Tok())
+        trainer.train(resume_from_checkpoint = resume)
+        return drafter
+
+    full = run()
+    resumed = run(str(tmp_path / "out" / "checkpoint-1"))
+    assert not resumed.lm_head.weight.requires_grad
+    for key, value in full.state_dict().items():
+        torch.testing.assert_close(resumed.state_dict()[key], value, msg = key)
+
+
+def test_load_best_model_at_end_restores_the_best_checkpoint(tmp_path):
+    target = _target()
+    gen = torch.Generator().manual_seed(1)
+    d2t, t2d = build_eagle3_vocab_map([torch.randint(0, VOCAB, (2000,), generator = gen).tolist()], VOCAB, VOCAB)
+    rows = [{"input_ids": torch.randint(0, VOCAB, (24,), generator = gen).tolist()} for _ in range(8)]
+    for r in rows:
+        r["labels"] = [-100] * 6 + r["input_ids"][6:]
+
+    class Tok:
+        pad_token_id = 0
+        eos_token_id = 0
+
+    drafter = build_eagle3_drafter(target, d2t, t2d).train()
+    args = Eagle3TrainingArguments(output_dir = str(tmp_path), per_device_train_batch_size = 4, max_steps = 3,
+                                   learning_rate = 1e-2, report_to = "none", save_strategy = "steps", save_steps = 1,
+                                   eval_strategy = "steps", eval_steps = 1, load_best_model_at_end = True,
+                                   metric_for_best_model = "loss", greater_is_better = False, use_cpu = True, seed = 0)
+    trainer = UnslothEagle3Trainer(model = drafter, target_model = target, args = args, train_dataset = Dataset.from_list(rows),
+                                   eval_dataset = Dataset.from_list(rows[:4]), processing_class = Tok())
+    trainer.train()
+    best = load_eagle3_drafter(trainer.state.best_model_checkpoint, target)
+    assert not drafter.lm_head.weight.requires_grad
+    for key, value in best.state_dict().items():
+        torch.testing.assert_close(drafter.state_dict()[key], value.to(drafter.state_dict()[key].dtype), msg = key)

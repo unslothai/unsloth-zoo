@@ -37,7 +37,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 PYPROJECT = REPO_ROOT / "pyproject.toml"
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 
-TESTED_CEILING = Version("5.18.0")
+TESTED_CEILING = Version("5.27.1")
 
 # Newest torch the matrix was run against, and the exclusive bound that admits it.
 TESTED_TORCH = Version("2.15.0")

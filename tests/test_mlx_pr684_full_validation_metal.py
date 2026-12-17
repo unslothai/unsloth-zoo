@@ -42,7 +42,8 @@ def _make_text_trainer(tmp_path, dataset, **config_overrides):
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
 
     model, tokenizer = FastMLXModel.from_pretrained(TEXT_MODEL, max_seq_length=256)
-    model = FastMLXModel.get_peft_model(model, r=8, lora_alpha=16, lora_dropout=0)
+    # Pinned: an omitted random_state draws a new adapter per call (#3872), and these tests compare runs in one process.
+    model = FastMLXModel.get_peft_model(model, r=8, lora_alpha=16, lora_dropout=0, random_state=3407)
     config = dict(
         per_device_train_batch_size=2,
         gradient_accumulation_steps=1,
@@ -180,6 +181,7 @@ def test_adam_weight_decay_moves_weights_e2e(tmp_path, optim_name):
     noise = _max_diff(base, _final_lora("wd0_again", 0.0))
     decayed = _max_diff(base, _final_lora("wd", 0.1))
     assert base, "no LoRA parameters were trained"
+    # A large noise floor means the two wd = 0 runs did not start from the same adapter or data order.
     assert decayed > max(10 * noise, 1e-6), (optim_name, decayed, noise)
 
 
@@ -268,7 +270,7 @@ def _make_vlm_trainer(tmp_path, dataset, **config_overrides):
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
 
     model, processor = FastMLXModel.from_pretrained(VLM_MODEL, max_seq_length=512)
-    model = FastMLXModel.get_peft_model(model, r=8, lora_alpha=16, lora_dropout=0)
+    model = FastMLXModel.get_peft_model(model, r=8, lora_alpha=16, lora_dropout=0, random_state=3407)
     config = dict(
         per_device_train_batch_size=1,
         gradient_accumulation_steps=1,

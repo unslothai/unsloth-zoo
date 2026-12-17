@@ -1682,6 +1682,107 @@ def patch_vllm_transformers_backend_class_isolation():
 pass
 
 
+def _is_unsloth_core_object(obj):
+    obj = getattr(obj, "__func__", obj)
+    try:
+        obj = inspect.unwrap(obj)
+    except Exception:
+        pass
+    module = getattr(obj, "__module__", None)
+    return isinstance(module, str) and (module == "unsloth" or module.startswith("unsloth."))
+pass
+
+
+def _unsloth_patched_hf_names(module):
+    patched = []
+    for name, value in list(vars(module).items()):
+        if isinstance(value, type) and value.__module__ == module.__name__:
+            patched.extend(f"{name}.{attr}" for attr, item in list(vars(value).items()) if _is_unsloth_core_object(item))
+        elif (isinstance(value, type) or callable(value)) and _is_unsloth_core_object(value):
+            patched.append(name)
+    return patched
+pass
+
+
+_PRISTINE_HF_MODELING_MODULES = {}
+
+
+def _pristine_hf_modeling_module(module):
+    """Re-executed unpatched copy of a transformers module, deliberately kept out of sys.modules."""
+    name = module.__name__
+    pristine = _PRISTINE_HF_MODELING_MODULES.get(name)
+    if pristine is None:
+        spec = getattr(module, "__spec__", None)
+        if spec is None or spec.loader is None or not name.startswith("transformers.models."):
+            return None
+        pristine = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pristine)
+        _PRISTINE_HF_MODELING_MODULES[name] = pristine
+    return pristine
+pass
+
+
+@contextlib.contextmanager
+def _vllm_stock_hf_model_class(config):
+    """Unpatched HF classes only while vLLM builds: Unsloth's fast forwards make vLLM refuse them."""
+    registered = None
+    try:
+        from transformers import AutoModel
+        mapping = AutoModel._model_mapping
+        extra = getattr(mapping, "_extra_content", None)
+        key = type(config)
+        if isinstance(extra, dict) and key not in extra:
+            model_cls = mapping[key]
+            module = sys.modules.get(getattr(model_cls, "__module__", ""))
+            patched = _unsloth_patched_hf_names(module) if module is not None else []
+            if patched:
+                pristine = _pristine_hf_modeling_module(module)
+                stock_cls = getattr(pristine, model_cls.__name__, None) if pristine is not None else None
+                if isinstance(stock_cls, type):
+                    extra[key] = stock_cls
+                    registered = (extra, key)
+                    logger.info(
+                        f"Unsloth: vLLM builds {model_cls.__name__} from unpatched transformers classes "
+                        f"(Unsloth patched {', '.join(patched[:6])}{' ...' if len(patched) > 6 else ''})."
+                    )
+    except Exception as e:
+        logger.info(f"Unsloth: could not give vLLM unpatched transformers classes: {e}")
+    try:
+        yield
+    finally:
+        if registered is not None:
+            registered[0].pop(registered[1], None)
+pass
+
+
+def patch_vllm_transformers_backend_stock_classes():
+    try:
+        from vllm.model_executor.models.transformers import base as _base
+    except Exception:
+        return False
+    Base = getattr(_base, "Base", None)
+    if Base is None:
+        return False
+    if getattr(Base.__init__, "__unsloth_stock_hf_classes__", False):
+        return True
+    original_init = Base.__init__
+
+    @functools.wraps(original_init)
+    def __init__(self, *args, **kwargs):
+        vllm_config = kwargs.get("vllm_config", args[0] if args else None)
+        config = getattr(getattr(vllm_config, "model_config", None), "hf_config", None)
+        trust_remote_code = getattr(getattr(vllm_config, "model_config", None), "trust_remote_code", False)
+        if config is None or trust_remote_code:
+            return original_init(self, *args, **kwargs)
+        with _vllm_stock_hf_model_class(config):
+            return original_init(self, *args, **kwargs)
+
+    __init__.__unsloth_stock_hf_classes__ = True
+    Base.__init__ = __init__
+    return True
+pass
+
+
 def _stacked_moe_lora_class(model_type):
     """vLLM class to mark as 3D MoE LoRA, or None. Only transformers >= 5 stacks the experts into 3D tensors."""
     if model_type == "qwen3_moe":
@@ -3150,6 +3251,7 @@ def patch_vllm(debug = True):
     patch_vllm_untiled_moe_experts()
     patch_vllm_transformers_attention_interface()
     patch_vllm_transformers_backend_class_isolation()
+    patch_vllm_transformers_backend_stock_classes()
     # Match load_vllm's standby check (UNSLOTH_VLLM_STANDBY != "0") so any truthy value installs the sleep and cache-reset patches, not just "1".
     if os.getenv("UNSLOTH_VLLM_STANDBY", "0") != "0":
         if Version("0.10.0") <= Version(vllm_version) < Version("0.11.0"):
@@ -3484,6 +3586,8 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
             offsets = np.cumsum(offsets)
             dim_offsets = offsets
             scale_suffix = '.weight_scale'
+            if weight_scale.ndim < 2 and weight_scale.numel() == 1:
+                weight_scale = weight_scale.reshape(1, 1).expand(qweight.shape[1], 1).contiguous()
             if weight_scale.ndim == 2:
                 # A block scale over in_features <= block is [n, 1] like per-row, so check vLLM's block flag first.
                 is_block_quant = isinstance(getattr(proj, "weight_block_size", None), (list, tuple))
@@ -4362,7 +4466,7 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
     quantization_config = getattr(config, "quantization_config", {})
     quant_method = get_quant_type(config)
     kwargs = dict()
-    ct_channel_fp8 = False
+    row_fp8_config = False
     compute_dtype = dtype  # Do not use config file's dtype!
     _swap_in_fp8_experts(new_model, quant_state_dict, config)
 
@@ -4374,14 +4478,17 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
                 kwargs["quant_type"] = quantization_config["bnb_4bit_quant_type"]
                 kwargs["quant_storage"] = _get_dtype(quantization_config["bnb_4bit_quant_storage"])
             elif quant_method == 'fp8':
-                kwargs['activation_scheme'] = quantization_config['activation_scheme']
-                kwargs['block_size'] = quantization_config['weight_block_size']
+                kwargs['activation_scheme'] = quantization_config.get('activation_scheme', 'dynamic')
+                kwargs['block_size'] = quantization_config.get('weight_block_size')
+                # No block size: per-tensor FP8, rebuilt with the row kernels.
+                row_fp8_config = not kwargs['block_size']
                 try:
                     from transformers.integrations.finegrained_fp8 import FP8Linear # This has patched forward pass for LoRA and training support. Patched in unsloth/kernels/fp8.py
                 except:
                     raise ImportError("Unsloth: FP8 models need importing FP8Linear from `transformers.integrations.finegrained_fp8` but we don't see it.")
             elif quant_method == 'fbgemm_fp8':
                 kwargs['input_scale_ub'] = torch.tensor([quantization_config['activation_scale_ub']], device = get_target_device())
+                row_fp8_config = True
                 try:
                     from transformers.integrations.fbgemm_fp8 import FbgemmFp8Linear # This has patched forward pass for LoRA and training support
                 except:
@@ -4390,15 +4497,18 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
                 kwargs['activation_scheme'] = 'dynamic' # mark it dynamic for now
                 block_size = [128, 128] # The default we override if we find in config
                 config_groups = quantization_config.get('config_groups', None)
-                group_0 = config_groups.get(0, None) if config_groups else None
-                weights = group_0.get('weight', None) if group_0 else None
-                block_size = weights.get('block_size', block_size) if weights else block_size
+                weight_groups = [
+                    group['weights'] for group in (config_groups or {}).values()
+                    if isinstance(group, dict) and isinstance(group.get('weights'), dict)
+                ]
+                for weights in weight_groups:
+                    block_structure = weights.get('block_structure')
+                    if isinstance(block_structure, (list, tuple)) and len(block_structure) == 2:
+                        block_size = [int(block_structure[0]), int(block_structure[1])]
+                        break
                 kwargs['block_size'] = block_size
-                ct_channel_fp8 = any(
-                    isinstance(group, dict) and isinstance(group.get('weights'), dict)
-                    and group['weights'].get('strategy') == 'channel'
-                    for group in (config_groups or {}).values()
-                )
+                # Per-channel and per-tensor scales are one per row after _get_vllm_state_dict.
+                row_fp8_config = any(weights.get('strategy') in ('channel', 'tensor') for weights in weight_groups)
                 try:
                     from transformers.integrations.finegrained_fp8 import FP8Linear # This has patched forward pass for LoRA and training support. Patched in unsloth/kernels/fp8.py
                 except:
@@ -4513,7 +4623,7 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
                     kwargs.setdefault("block_size", [128, 128])
                     # Keep the [N, 1] shape: Unsloth's row kernels (weight_dequant, fp8_linear) key on it.
                     online_row_fp8 = fp8_weight_scale.ndim == 2 and fp8_weight_scale.shape[1] == 1
-                elif ct_channel_fp8 and fp8_weight_scale.ndim == 2 and fp8_weight_scale.shape[1] == 1:
+                elif row_fp8_config and fp8_weight_scale.ndim == 2 and fp8_weight_scale.shape[1] == 1:
                     from transformers.integrations.fbgemm_fp8 import FbgemmFp8Linear
                     kwargs.setdefault("input_scale_ub", None)
                     online_row_fp8 = True
@@ -9112,8 +9222,12 @@ def save_lora(model, save_directory, *args, **kwargs):
             "Call model.save_pretrained(directory) on every rank instead."
         )
     dtype = model.get_input_embeddings().weight.dtype
-    # Cast LoRA to float16 / bfloat16
-    state_dict = {k:v.to(dtype) for k, v in _lora_state_dict(model).items()}
+    # Cast to float16 / bfloat16. Keeps modules_to_save copies, DoRA magnitudes and trainable_token_indices deltas:
+    # PEFT's save_pretrained raises KeyError when a passed state_dict lacks the first two kinds.
+    state_dict = {
+        k: (v.to(dtype) if v.is_floating_point() else v)
+        for k, v in _save_lora_state_dict(model).items()
+    }
     kwargs["state_dict"] = state_dict
     rank, world_size = _distributed_rank_and_world()
     if world_size <= 1 or kwargs.get("push_to_hub", False):
@@ -9191,12 +9305,19 @@ def _lora_adapter_name(model):
 pass
 
 
+_LORA_KEY_RE = re.compile(r"\.lora_(?:embedding_)?[AB](?:\.|$)")
+_SAVE_LORA_KEY_RE = re.compile(
+    r"\.(?:lora_(?:embedding_)?[AB]|lora_magnitude_vector|modules_to_save|trainable_tokens_delta)(?:\.|$)"
+)
+_VLLM_SUPPORTED_MODULES_TO_SAVE = frozenset(("classifier", "score"))
+
+
 def _strip_lora_adapter_name(state_dict, name):
-    """vLLM reads lora_A.weight, PEFT names it lora_A.<adapter>.weight; other adapters' tensors stay out.
-    Same anchored rule for "default": a blind replace kept e.g. DPO's "ref" adapter and renamed module names
-    such as "default_mlp"."""
+    """vLLM reads lora_A.weight / lora_embedding_A, PEFT names it lora_A.<adapter>.weight / lora_embedding_A.<adapter>;
+    other adapters' tensors stay out. Same anchored rule for "default": a blind replace kept e.g. DPO's "ref"
+    adapter and renamed module names such as "default_mlp"."""
     # All Unsloth Zoo code licensed under LGPLv3
-    segment = re.compile(r"\.lora_([AB])\." + re.escape(name) + r"(?=\.|$)")
+    segment = re.compile(r"\.lora_((?:embedding_)?[AB])\." + re.escape(name) + r"(?=\.|$)")
     return {segment.sub(r".lora_\1", k):v for k, v in state_dict.items() if segment.search(k)}
 pass
 
@@ -9481,7 +9602,7 @@ def _saved_adapter_lora_keys(save_directory):
             return []
     else:
         return []
-    return [k for k in keys if ".lora_A." in k or ".lora_B." in k]
+    return [k for k in keys if _LORA_KEY_RE.search(k)]
 
 
 def _saved_adapter_lora_tensors(save_directory):
@@ -9645,6 +9766,7 @@ def _vllm_lora_target_names(vllm_model, manager = None, lora_config = None):
         embedding_modules = getattr(module, "embedding_modules", None)
         if isinstance(embedding_modules, dict):
             embedding_names.update(embedding_modules.keys())
+    embedding_names -= _vllm_disabled_embedding_modules(manager)
 
     # Prefer manager's dict (names activate_adapter looks up): unwrapped modules are absent.
     raw_names = list(getattr(manager, "modules", {}) or {})
@@ -9666,6 +9788,14 @@ def _vllm_lora_target_names(vllm_model, manager = None, lora_config = None):
             names.add(f"{parent}.{sub}" if parent else sub)
     if len(names) == 0: return None
     return names, embedding_names
+pass
+
+
+def _vllm_disabled_embedding_modules(manager):
+    """Embedding / lm_head names vLLM >= 0.35 leaves unwrapped unless enable_lora_embedding_modules is set."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    disabled = getattr(manager, "disabled_embedding_modules", None)
+    return set(disabled) if isinstance(disabled, (set, frozenset, list, tuple)) else set()
 pass
 
 
@@ -9917,6 +10047,8 @@ def _vllm_mla_unread_lora_projections(vllm_model):
 pass
 
 
+_WARNED_TRAINABLE_TOKENS = False
+
 def _check_lora_is_servable(model, keys, source, peft_config):
     """Refuse an adapter vLLM would accept and then silently ignore.
 
@@ -9988,6 +10120,51 @@ def _check_lora_is_servable(model, keys, source, peft_config):
             "shared weights (UNSLOTH_VLLM_MERGED_ROLLOUT unset or 1; not with MoE expert LoRA), or use "
             "fast_inference=False.\nSet UNSLOTH_DISABLE_LORA_NAME_CHECK=1 to load anyway."
         )
+    disabled = _vllm_disabled_embedding_modules(_get_vllm_lora_manager(model, None))
+    embedding_keys = [k for k in keys if _LORA_KEY_RE.split(k)[0].rsplit(".", 1)[-1] in disabled]
+    if embedding_keys:
+        raise NotImplementedError(
+            f"Unsloth: fast_inference=True cannot serve this LoRA on the embeddings ({len(embedding_keys)} adapter "
+            f"tensors in {source}, e.g. '{sorted(embedding_keys)[0]}'). This vLLM skips LoRA on embedding modules "
+            "unless the engine was started with enable_lora_embedding_modules=True, so rollouts would sample the "
+            "base embeddings while training updates the adapter.\n"
+            "Drop the embedding modules from target_modules, or use fast_inference=False.\n"
+            "Set UNSLOTH_DISABLE_LORA_NAME_CHECK=1 to load anyway."
+        )
+    if peft_config is not None:
+        cfg_get = peft_config.get if isinstance(peft_config, dict) else (lambda k, d = None: getattr(peft_config, k, d))
+        trainable_tokens = cfg_get("trainable_token_indices", None)
+        global _WARNED_TRAINABLE_TOKENS
+        if trainable_tokens and not _WARNED_TRAINABLE_TOKENS:
+            # Warn, not refuse: such runs train today, and only the rollouts miss the trained rows.
+            _WARNED_TRAINABLE_TOKENS = True
+            logger.warning(
+                f"Unsloth: fast_inference=True does not serve trainable_token_indices ({trainable_tokens}) in {source}. "
+                "vLLM ignores PEFT's trainable_tokens_delta, so rollouts use the original embeddings for those "
+                "tokens while training updates them. save_lora still saves the trained rows.\n"
+                "Use fast_inference=False if the rollouts must see the trained token rows."
+            )
+        modules_to_save = cfg_get("modules_to_save", None) or ()
+        unsupported_mts = [m for m in modules_to_save if m not in _VLLM_SUPPORTED_MODULES_TO_SAVE]
+        if unsupported_mts:
+            raise NotImplementedError(
+                f"Unsloth: fast_inference=True cannot serve modules_to_save={unsupported_mts} in {source}. "
+                "vLLM only supports modules_to_save for classification heads ('classifier', 'score'), not full-module "
+                "copies such as embed_tokens, lm_head, or norms.\n"
+                "Drop modules_to_save or use fast_inference=False.\nSet UNSLOTH_DISABLE_LORA_NAME_CHECK=1 to load anyway."
+            )
+        bias = cfg_get("bias", "none") or "none"
+        for rejected, setting, fix in (
+            (cfg_get("use_dora", False), "use_dora=True (DoRA)", "use_dora=False"),
+            (cfg_get("lora_bias", False), "lora_bias=True", "lora_bias=False"),
+            (bias != "none", f"bias={bias!r}", "bias='none'"),
+        ):
+            if rejected:
+                raise NotImplementedError(
+                    f"Unsloth: fast_inference=True cannot serve a LoRA adapter with {setting} in {source}; vLLM "
+                    f"rejects it.\nSet {fix} or use fast_inference=False.\n"
+                    "Set UNSLOTH_DISABLE_LORA_NAME_CHECK=1 to load anyway."
+                )
     unmatched = _unmatched_lora_keys(model, keys)
     if not unmatched: return
     examples = "\n".join(f"  {k}  ->  {n}" for k, n in sorted(unmatched)[:5])
@@ -10427,12 +10604,12 @@ def _lora_is_sharded(model):
         return False
     # Any adapter decides; one left out of FSDP2 ignored_params stays plain; slots cached once.
     if not isinstance(model, torch.nn.Module):
-        return any(isinstance(p, DTensor) for n, p in model.named_parameters() if ".lora_A." in n or ".lora_B." in n)
+        return any(isinstance(p, DTensor) for n, p in model.named_parameters() if _LORA_KEY_RE.search(n))
     slots = model.__dict__.get("_unsloth_lora_slots")
     if slots is None:
         slots = []
         for n, _ in model.named_parameters():
-            if ".lora_A." in n or ".lora_B." in n:
+            if _LORA_KEY_RE.search(n):
                 owner, _, key = n.rpartition(".")
                 slots.append((model.get_submodule(owner), key))
         if slots:  # no adapters yet: look again next call
@@ -10443,21 +10620,42 @@ def _lora_is_sharded(model):
 pass
 
 
-def _lora_modules_state_dict(model):
-    """model.state_dict() over the lora_A / lora_B subtrees only: skips each bnb Linear4bit QuantState
+def _lora_modules_state_dict(model, key_re = _LORA_KEY_RE):
+    """model.state_dict() over the adapter subtrees only: skips each bnb Linear4bit QuantState
     pack (a GPU sync), keeps LoRA module hooks (stacked MoE LoRA emits per-expert keys there)."""
     # All Unsloth Zoo code licensed under LGPLv3
     if not isinstance(model, torch.nn.Module): return model.state_dict()
     out = OrderedDict()
     roots = []
     for name, module in model.named_modules(remove_duplicate = False):
-        if not (".lora_A." in name + "." or ".lora_B." in name + "."):
+        if not key_re.search(name):
             continue
         if any(name.startswith(r + ".") for r in roots[-1:]):
             continue
         roots.append(name)
         module.state_dict(destination = out, prefix = name + ".")
     return out
+pass
+
+
+def _save_lora_state_dict(model):
+    """All PEFT adapter tensors for save_lora: LoRA A/B (incl. embeddings), DoRA magnitude,
+    modules_to_save, and trainable_token_indices deltas, without packing bnb Linear4bit base layers."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    def adapter_items(state_dict):
+        return {k: v for k, v in state_dict.items() if _SAVE_LORA_KEY_RE.search(k)}
+    if not _lora_is_sharded(model):
+        return adapter_items(_lora_modules_state_dict(model, key_re = _SAVE_LORA_KEY_RE))
+    _merged_rollout_log_once(
+        "Unsloth: native FSDP2 gathers the LoRA adapters across ranks for save_lora / load_lora, "
+        "so every rank must call them (a call on rank 0 alone waits for the others)."
+    )
+    from .coalesced_gather import coalesced_full_tensors
+    with torch.inference_mode(False), torch.no_grad():
+        items = adapter_items(_lora_modules_state_dict(model, key_re = _SAVE_LORA_KEY_RE))
+        return {
+            k: v.detach() for k, v in zip(items.keys(), coalesced_full_tensors(items.values()))
+        }
 pass
 
 
@@ -10596,7 +10794,7 @@ def _lora_state_dict(model, reuse_gathered = False):
     reuse_gathered: return load_lora's cached gather, no collective (used inside one rank's generate)."""
     # All Unsloth Zoo code licensed under LGPLv3
     def lora_items(state_dict):
-        return {k: v for k, v in state_dict.items() if ".lora_A." in k or ".lora_B." in k}
+        return {k: v for k, v in state_dict.items() if _LORA_KEY_RE.search(k)}
     if not _lora_is_sharded(model):
         return lora_items(_lora_modules_state_dict(model))
     _merged_rollout_log_once(
@@ -11399,11 +11597,11 @@ def _live_lora_versions(model):
     # All Unsloth Zoo code licensed under LGPLv3
     params = tuple(
         (name, id(param), param.data_ptr(), param._version) for name, param in model.named_parameters()
-        if ".lora_A." in name or ".lora_B." in name
+        if _LORA_KEY_RE.search(name)
     )
     scalings = tuple(
         (name, tuple(module.scaling.items())) for name, module in model.named_modules()
-        if hasattr(module, "lora_A") and isinstance(getattr(module, "scaling", None), dict)
+        if (hasattr(module, "lora_A") or hasattr(module, "lora_embedding_A")) and isinstance(getattr(module, "scaling", None), dict)
     )
     return params, scalings
 pass
@@ -11575,7 +11773,7 @@ def _build_lora_request(model, save_directory, load_tensors, lora_request_id, ex
         state_dict = _strip_lora_adapter_name(_lora_tensors_for_vllm(model, reuse_gathered), _lora_adapter_name(model))
         if exclude:
             # Folded into the base weights already: sending them too would apply the delta twice.
-            state_dict = {k: v for k, v in state_dict.items() if re.split(r"\.lora_[AB]\.", k)[0] not in exclude}
+            state_dict = {k: v for k, v in state_dict.items() if _LORA_KEY_RE.split(k)[0] not in exclude}
             if len(state_dict) == 0: return None
         if getattr(getattr(model, "vllm_engine", None), "_unsloth_lora_without_attention", False):
             _merged_rollout_require_attention_folded(state_dict)

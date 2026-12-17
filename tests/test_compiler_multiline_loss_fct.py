@@ -112,7 +112,7 @@ def test_multiline_masked_shift_ce_is_fused(name):
 def test_rebinds_before_loss_are_hoisted_above_the_head():
     new, fused = _fused(QWEN2_AUDIO, "Qwen2AudioForConditionalGeneration")
     assert fused
-    head = new.index("logits = self.lm_head(hidden_states) if os.environ")
+    head = new.index("logits = self.lm_head(lm_head_input(hidden_states, self.lm_head)) if os.environ")
     assert new.index("attention_mask = outputs.attention_mask") < head
     assert new.index("labels = outputs.labels if outputs.labels is not None else labels") < head
 

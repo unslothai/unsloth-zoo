@@ -219,6 +219,7 @@ class NextNHead(nn.Module):
             "config_key": self.family.count_keys[0],
             "num_layers": len(self.heads),
             "append_extra": owned,
+            "keep_fp32_names": _keep_in_fp32_names(self.family),
         }
 
     @property

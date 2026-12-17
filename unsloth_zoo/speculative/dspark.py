@@ -250,7 +250,8 @@ class Qwen3DSparkDrafter(nn.Module):
             num_target_layers = n_target, num_hidden_layers = int(num_draft_layers),
             layer_types = ["full_attention"] * int(num_draft_layers), block_size = int(block_size),
             target_layer_ids = ids, mask_token_id = int(mask_token_id), num_anchors = int(num_anchors),
-            enable_confidence_head = bool(confidence_head), confidence_head_with_markov = bool(confidence_head),
+            enable_confidence_head = bool(confidence_head),
+            confidence_head_with_markov = bool(confidence_head) and int(markov_rank) > 0,
             markov_rank = int(markov_rank), markov_head_type = "vanilla", tie_word_embeddings = False,
             use_sliding_window = False, sliding_window = None,
         )

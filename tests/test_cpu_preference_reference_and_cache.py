@@ -83,13 +83,28 @@ def _config(kind, tmp_path, **extra):
     return config_cls(**{k: v for k, v in values.items() if k in fields})
 
 
-@pytest.mark.parametrize("kind", ["DPO", "KTO"])
+def _reloads_reference(trainer_cls, name = "create_model_from_path"):
+    return any(
+        name in inspect.unwrap(vars(c)["__init__"]).__code__.co_names
+        for c in trainer_cls.__mro__ if c.__module__.startswith("trl.") and "__init__" in vars(c)
+    )
+
+
+@pytest.mark.parametrize("kind", ["DPO", "KTO", "KTO-experimental"])
 def test_implicit_reference_is_the_trained_policy(tmp_path, kind):
     import trl
     from datasets import Dataset
 
-    trainer_cls = getattr(trl, f"{kind}Trainer")
-    if "create_model_from_path" not in inspect.unwrap(trainer_cls.__init__).__code__.co_names:
+    if kind == "KTO-experimental":
+        kind = "KTO"
+        try:
+            import importlib
+            trainer_cls = importlib.import_module("trl.experimental.kto").KTOTrainer
+        except (ImportError, AttributeError):
+            pytest.skip("this TRL has no trl.experimental.kto")
+    else:
+        trainer_cls = getattr(trl, f"{kind}Trainer")
+    if not _reloads_reference(trainer_cls):
         pytest.skip(f"this TRL's {kind}Trainer copies the policy for its reference")
     path = _fixture(tmp_path / "tiny")
     model, tokenizer = _load(path)
@@ -105,8 +120,12 @@ def test_implicit_reference_is_the_trained_policy(tmp_path, kind):
                           train_dataset = dataset, processing_class = tokenizer)
     reference = trainer.ref_model.state_dict()
     assert reference.keys() == policy.keys()
+    stale = [k for k, v in policy.items() if not torch.equal(reference[k], v)]
+    assert not stale, (
+        f"{len(stale)} of {len(policy)} reference tensors are not the in-memory policy ({trainer_cls.__module__}); "
+        f"first {stale[0]}: max gap to the policy {float((reference[stale[0]] - policy[stale[0]]).abs().max()):.4g}"
+    )
     for key, value in policy.items():
-        assert torch.equal(reference[key], value), key
         assert reference[key].data_ptr() != model.state_dict()[key].data_ptr(), key
 
     # An explicit reference is the caller's: the original checkpoint stays as it was.
@@ -115,6 +134,31 @@ def test_implicit_reference_is_the_trained_policy(tmp_path, kind):
                           train_dataset = dataset, processing_class = tokenizer)
     for key, value in trainer.ref_model.state_dict().items():
         assert torch.equal(value, original[key]), key
+
+
+@pytest.mark.parametrize("tie", [False, True])
+def test_implicit_reference_takes_the_policy_dtype(tmp_path, tie):
+    """model_init_kwargs dtype reloads TRL's reference in another dtype than the float32 policy: the SFT weights
+    still reach it, cast to the policy dtype, with tied rows kept tied."""
+    import trl
+    from datasets import Dataset
+
+    if not _reloads_reference(trl.DPOTrainer):
+        pytest.skip("this TRL's DPOTrainer copies the policy for its reference")
+    model, tokenizer = _load(_fixture(tmp_path / "tiny", tie = tie))
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(0.01)
+    policy = {k: v.detach().clone() for k, v in model.state_dict().items()}
+    config = _config("DPO", tmp_path, model_init_kwargs = {"dtype": "bfloat16"})
+    trainer = trl.DPOTrainer(model = model, ref_model = None, args = config,
+                             train_dataset = Dataset.from_list(_rows("DPO")), processing_class = tokenizer)
+    reference = trainer.ref_model.state_dict()
+    stale = [k for k, v in policy.items() if reference[k].dtype != v.dtype or not torch.equal(reference[k], v)]
+    assert not stale, stale[:3]
+    if tie:
+        ref = trainer.ref_model
+        assert ref.get_input_embeddings().weight is ref.get_output_embeddings().weight
 
 
 def _reward(completions, **kwargs):
@@ -246,7 +290,7 @@ def test_reference_adapter_keeps_sft_embedding_rows(tmp_path, kind, adapter):
     from unsloth_zoo.cpu import loader
 
     trainer_cls = getattr(trl, f"{kind}Trainer")
-    if "add_adapter" not in inspect.unwrap(trainer_cls.__init__).__code__.co_names:
+    if not _reloads_reference(trainer_cls, "add_adapter"):
         pytest.skip(f"this TRL's {kind}Trainer uses the base model (adapters off) as its reference")
     path = _fixture(tmp_path / "tiny")
     model, tokenizer = _load(path, full_finetuning = False)
@@ -291,7 +335,7 @@ def test_implicit_reference_after_vocab_resize(tmp_path, kind):
     from datasets import Dataset
 
     trainer_cls = getattr(trl, f"{kind}Trainer")
-    if "create_model_from_path" not in inspect.unwrap(trainer_cls.__init__).__code__.co_names:
+    if not _reloads_reference(trainer_cls):
         pytest.skip(f"this TRL's {kind}Trainer copies the policy for its reference")
     path = _fixture(tmp_path / "tiny")
     model, tokenizer = _load(path, resize_model_vocab = V + 2)
@@ -345,8 +389,9 @@ def test_precomputed_reference_cache_keys_on_rope(tmp_path, subclass):
     first = scores("shared", 10000.0)
     stale = scores("shared", 7.0)
     oracle = scores("fresh", 7.0)
-    assert not torch.equal(first, oracle)  # the setting changes these scores
-    assert torch.equal(stale, oracle)
+    assert (first - oracle).abs().max() > 1e-2  # the setting changes these scores, far above the atol below
+    # Two separately loaded models: a runner's CPU kernels may round them apart in the last bits.
+    torch.testing.assert_close(stale, oracle, rtol = 0, atol = 1e-4)
     assert torch.equal(scores("shared", 10000.0), first)  # a repeat still hits the cache
 
 
@@ -373,3 +418,35 @@ def test_lora_reload_after_trimming_vocab_padding(tmp_path, tie):
     assert reloaded.get_input_embeddings().num_embeddings == rows
     with torch.no_grad():
         torch.testing.assert_close(reloaded(input_ids = ids).logits, trained, rtol = 0, atol = 1e-6)
+
+
+def test_precomputed_implicit_reference_keeps_load_time_rope(tmp_path):
+    """TRL 0.29 - 1.1 DPO reloads the implicit reference and scores it inside __init__ under
+    precompute_ref_log_probs: the scores must use the policy's load-time RoPE scaling."""
+    import copy
+
+    import transformers
+    import trl
+    from datasets import Dataset
+
+    rope = {"rope_type": "linear", "factor": 4.0}
+    if int(transformers.__version__.split(".")[0]) >= 5:
+        rope["rope_theta"] = 10000.0
+    path = _fixture(tmp_path / "tiny")
+    rows = _rows("DPO")
+
+    def scores(folder, explicit):
+        model, tokenizer = _load(path, rope_scaling = dict(rope))
+        trainer = trl.DPOTrainer(
+            model = model, ref_model = copy.deepcopy(model) if explicit else None, processing_class = tokenizer,
+            train_dataset = Dataset.from_list(rows),
+            args = _config("DPO", tmp_path / folder, precompute_ref_log_probs = True, max_length = None),
+        )
+        data = trainer.train_dataset
+        if "ref_chosen_logps" not in data.column_names:
+            pytest.skip("this TRL scores the reference lazily, after the RoPE sync")
+        return torch.tensor([data["ref_chosen_logps"], data["ref_rejected_logps"]])
+
+    # Two separately loaded models: a runner's CPU kernels may round them apart in the last bits (CI saw equal
+    # four-decimal scores fail torch.equal). A dropped RoPE sync moves these scores by ~0.25, far above atol.
+    torch.testing.assert_close(scores("implicit", False), scores("explicit", True), rtol = 0, atol = 1e-4)
