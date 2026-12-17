@@ -9843,7 +9843,7 @@ def _gemma4_router_call(native, base):
 
 
 _ROUTE_TOPK_CONTRACT = {"mlx_vlm.models.inkling2.language": {"_route": "dcf62bde4f0559b4"}}
-_MOE_ROUTER_OWNERS = {}  # id -> (module, patched class), for the modules an open `fused_moe_router` scope patched
+_MOE_ROUTER_OWNERS = {}  # id -> (weakref to module, patched class), for the modules an open `fused_moe_router` scope patched
 
 
 def _inkling_route_call(native, base):
@@ -9891,7 +9891,7 @@ def _inkling_route_call(native, base):
 
     def __call__(self, /, *args, **kwargs):
         owner = owners(id(self))
-        if (owner is not None and owner[0] is self and owner[1] is type(self) and entry("__call__") is native
+        if (owner is not None and owner[0]() is self and owner[1] is type(self) and entry("__call__") is native
                 and native.__code__ is code and native.__defaults__ is defaults and not self.training):
             return body(self, *args, **kwargs)
         # Bind as stock `self(...)` would for an instance of `base`, a staticmethod or classmethod included.
@@ -9988,7 +9988,7 @@ def fused_moe_router(model, *, _modules = None):
                         continue
                     base = type(module)
                     owner = _MOE_ROUTER_OWNERS.get(id(module))
-                    if owner is not None and owner[0] is module:  # an open scope patched it: join only on its class
+                    if owner is not None and owner[0]() is module:  # an open scope patched it: join only on its class
                         if owner[1] is base:
                             module._unsloth_router_scopes += 1
                             changed.append(module)
@@ -10010,7 +10010,7 @@ def fused_moe_router(model, *, _modules = None):
                     module.__class__ = patched
                     module._unsloth_router_scopes = 1
                     changed.append(module)
-                    _MOE_ROUTER_OWNERS[id(module)] = (module, patched)
+                    _MOE_ROUTER_OWNERS[id(module)] = (ref(module), patched)
                     if mode == _GEMMA_ROUTING:
                         module._unsloth_router_norm = _RouterNormScale(module)
         yield model
