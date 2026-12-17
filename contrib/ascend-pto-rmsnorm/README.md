@@ -19,6 +19,11 @@ export PTO_ISA_ROOT=/path/to/pto-isa
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pip install --no-build-isolation --no-deps .
 ```
 
+The host and device compilers default to C++17. If your PyTorch headers
+require C++20, set `PTO_HOST_CXX_STANDARD=20` in the build environment
+before installing. This setting accepts `17` or `20`. BiSheng still compiles
+the device kernel with C++17. The supported hardware is unchanged.
+
 The compiler uses `ASCEND_HOME_PATH` set by CANN. Systems with a separate build
 sysroot may set `CXX` and `PTO_BUILD_SYSROOT`. Both runtime libraries ship in
 the same platform wheel.
