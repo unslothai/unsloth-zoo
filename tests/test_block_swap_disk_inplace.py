@@ -149,6 +149,30 @@ def test_region_reads_mapped_bytes_zero_holes_and_redirects_writes(tmp_path, mon
 
 
 @_linux
+@pytest.mark.parametrize("order", [(0, 1, 2), (2, 1, 0), (1, 0, 2)])
+def test_row_split_fused_tensor_reads_every_slice_in_place(tmp_path, order):
+    # A fused checkpoint tensor (GGUF attn_qkv_gate / ssm_beta_alpha, or a fused qkv) split by rows at load time:
+    # every slice, not only the first, is still in the file and must not be copied to the spill file.
+    torch.manual_seed(2)
+    fused = torch.randn(96, 64, dtype = torch.bfloat16)
+    _save(str(tmp_path / "ck"), {"blk.0.attn_qkv_gate.weight": fused})
+    index = _disk.checkpoint_index(_Named(nn.ModuleList(), str(tmp_path / "ck")))
+    slices = [fused[0:48], fused[48:80], fused[80:96]]
+    params = [nn.Parameter(slices[i].clone(), requires_grad = False) for i in order]
+    layout, at = [], 0
+    for p in params:
+        layout.append(at)
+        at += _disk._round_up(p.nbytes)
+    region = _disk.inplace_region(index, params, layout, at)
+    assert region.ckpt_bytes == fused.nbytes
+    assert region.written == 0
+    out = torch.empty(at, dtype = torch.uint8)
+    region.read(0, out)
+    for p, off in zip(params, layout):
+        assert torch.equal(out[off:off + p.nbytes], p.data.reshape(-1).view(torch.uint8))
+
+
+@_linux
 def test_nothing_in_the_checkpoint_or_switched_off_means_the_usual_spill(tmp_path, monkeypatch):
     _save(str(tmp_path / "ck"), {"x": torch.randn(64, 64)})
     model = _Named(nn.ModuleList(), str(tmp_path / "ck"))
