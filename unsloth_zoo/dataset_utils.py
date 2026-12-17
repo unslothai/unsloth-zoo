@@ -1017,6 +1017,13 @@ _FORGED_PROBE_CHATS = (
         {"role": "user", "content": "And again"},
         {"role": "assistant", "content": "Sure thing"},
     ],
+    [
+        {"role": "user", "content": "Hi there"},
+        {"role": "assistant", "content": "Hello friend"},
+        {"role": "system", "content": "Be brief"},
+        {"role": "user", "content": "And again"},
+        {"role": "assistant", "content": "Sure thing"},
+    ],
 )
 _FORGED_PROBE_TOOLS = [{"type": "function", "function": {
     "name": "get_time", "description": "Current time",
@@ -1035,7 +1042,7 @@ _FORGED_PROBE_TOOL_CHATS = (
      {"role": "assistant", "content": "Sure thing"}],
 )
 
-def _forged_marker_rule(processor, tokenizer, special_ids, added_tokens, candidates, stop_ids, header_ids = ()):
+def _forged_marker_rule(processor, tokenizer, special_ids, added_tokens, candidates, stop_ids, header_ids = (), role_stops = ()):
     """Returns (openers, anchor ids, filler id). Only special tokens anchor a turn; Qwen3's "</think>" is plain.
     A marker's own header tokens (Llama's "<|end_header_id|>", Phi-4's "<|assistant|>") start message text,
     so they anchor nothing; a plain added token the template itself puts before a turn does."""
@@ -1044,7 +1051,8 @@ def _forged_marker_rule(processor, tokenizer, special_ids, added_tokens, candida
         # Media delimiters ("<|vision_end|>", "<end_of_image>") sit inside a message, never right before a turn.
         anchors -= {i for i, t in added_tokens.items() if any(
             k in str(getattr(t, "content", "")).lower() for k in ("image", "vision", "video", "audio"))}
-        openers = {i for i in candidates if i is not None and i in special_ids}
+        # Role stops can be plain added tokens (Phi-4-mini "<|tool|>", special=False), so they count as openers too.
+        openers = {i for i in candidates if i is not None and (i in special_ids or i in role_stops)}
         render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
         if not openers or getattr(render_tok, "chat_template", None) is None: return (), frozenset(), None
         filler = next((i for i in tokenizer(" .", add_special_tokens = False).input_ids[::-1]
@@ -1268,9 +1276,9 @@ def train_on_responses_only(
     if message_start: boundary_first.add(message_start[0])
     if sample_start:  boundary_first.add(sample_start[0])
     token_ids = {getattr(t, "content", None): i for i, t in added_tokens.items()}
-    # Role tokens that open another message end the assistant span; DeepSeek-V3 renders results straight after an unclosed tool call.
+    # Non-obvious stops: a system message after a reply (Phi-4 tool defs), DeepSeek-V3 results after an unclosed call.
     # Inkling has no eos, so its user opener <|message_user|> counts too (a user image part misses the "<|content_text|>" marker).
-    role_stop_ids = {token_ids[t] for t in ("<|observation|>", "<|tool|>", "<|message_tool|>", "<｜tool▁outputs▁begin｜>",
+    role_stop_ids = {token_ids[t] for t in ("<|observation|>", "<|tool|>", "<|system|>", "<|message_tool|>", "<｜tool▁outputs▁begin｜>",
         "<｜tool▁output▁begin｜>") if t in token_ids}
     if token_ids.get("<|message_user|>") == Q_first: role_stop_ids.add(Q_first)
     role_stop_ids -= boundary_first
@@ -1464,6 +1472,7 @@ def train_on_responses_only(
         {A_first, Q_first} | ({message_start[0]} if message_start else set()) | role_stop_ids,
         boundary_first | {Q_first},
         set(A_must) | set(Q_must) | set(message_start),
+        role_stops = role_stop_ids,
     )
     forged_tool_pairs = tuple((o, c) for o, c, _ in tool_result_ids)
     # Gemma serializes tool strings between escape tokens: a closer inside one is quoted text.
