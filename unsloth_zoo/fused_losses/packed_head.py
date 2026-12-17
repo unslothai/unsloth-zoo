@@ -21,6 +21,7 @@ __all__ = [
     "packed_lm_head",
     "lm_head_weight_meta",
     "packed_head_ce_loss",
+    "trainable_tokens_weight_meta",
 ]
 
 import os
@@ -49,11 +50,37 @@ def packed_lm_head(lm_head):
     return lm_head
 
 
+def trainable_tokens_weight_meta(lm_head):
+    """dtype / device / requires_grad of a PEFT TrainableTokensWrapper's merged .weight without building it, else None.
+    Its .weight copies the whole [V, H] head (base weight with the trainable rows written in) on every read."""
+    if type(lm_head).__name__ != "TrainableTokensWrapper":
+        return None
+    adapter = lm_head._modules.get("token_adapter")
+    deltas = getattr(adapter, "trainable_tokens_delta", None)
+    base = getattr(adapter, "base_layer", None)
+    weight = getattr(base, "weight", None)
+    if not isinstance(weight, torch.Tensor) or not callable(getattr(deltas, "keys", None)):
+        return None
+    # Disabled or inactive, .weight is the original weight itself (no copy): read it as is.
+    if getattr(lm_head, "disable_adapters", False) or not lm_head.active_adapters:
+        return None
+    active = [name for name in adapter.active_adapters if name in deltas]
+    if not active:
+        return None
+    # index_copy keeps the base dtype and device; autograd tracks it when any input needs a gradient.
+    requires_grad = torch.is_grad_enabled() and weight.is_floating_point() and (
+        weight.requires_grad or any(deltas[name].requires_grad for name in active)
+    )
+    return weight.detach().requires_grad_(requires_grad)
+
+
 def lm_head_weight_meta(lm_head):
-    """lm_head.weight for dtype / device / requires_grad reads; a packed head answers without decoding its weight."""
+    """lm_head.weight for dtype / device / requires_grad reads; a packed head answers without decoding its weight,
+    a trainable-tokens head without merging its rows into a copy of the whole head."""
     head = packed_lm_head(lm_head)
     if head is None:
-        return lm_head.weight
+        meta = trainable_tokens_weight_meta(lm_head)
+        return lm_head.weight if meta is None else meta
     return head.unsloth_weight_meta()
 
 
