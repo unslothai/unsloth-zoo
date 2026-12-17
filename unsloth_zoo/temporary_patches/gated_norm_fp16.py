@@ -44,7 +44,8 @@ _RECOMPUTE_OK = {}
 
 
 def _enabled():
-    return os.environ.get("UNSLOTH_GATED_NORM_FP16", "0") == "1"
+    # On by default for float16 runs of gated delta net models; UNSLOTH_GATED_NORM_FP16=0 turns it off.
+    return os.environ.get("UNSLOTH_GATED_NORM_FP16", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 class _Box:
