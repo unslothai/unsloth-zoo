@@ -397,6 +397,40 @@ def test_dequant_dora_export_matches_live_logits(tmp_path, monkeypatch, arch, qu
         torch.testing.assert_close(got, live, rtol = 0, atol = atol)
 
 
+@pytest.mark.parametrize("add_tokens", [False, True])
+def test_dequant_export_keeps_active_head_bias(tmp_path, monkeypatch, add_tokens):
+    from transformers import AutoModelForCausalLM
+
+    _base(tmp_path / "base", "Phi")
+    kwargs = {} if add_tokens else {"modules_to_save": ["lm_head"]}
+    model, tokenizer = _qlora(tmp_path / "base", "nf4", add_tokens = add_tokens, **kwargs)
+    model.eval()
+    wrapper = model.get_output_embeddings()
+    active = wrapper.modules_to_save["default"]
+    ids = torch.arange(4, 36).view(2, 16)
+    if add_tokens:
+        ids[:, -1] = 256
+    with torch.no_grad():
+        active.bias.add_(torch.linspace(-0.25, 0.25, active.bias.numel()))
+        active.weight.mul_(0.75)
+        assert not torch.equal(active.bias, wrapper.original_module.bias)
+        expected = model(input_ids = ids).logits
+    out = tmp_path / "merged"
+    monkeypatch.delenv("UNSLOTH_QLORA_MERGE_BASE", raising = False)
+    _assert_refused(model, tokenizer, out)
+    monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
+    with model.disable_adapter():
+        _assert_refused(model, tokenizer, out)
+    model.save_pretrained_merged(str(out), tokenizer, dtype = torch.float32, max_shard_size = "64KB")
+    state = _read(out)
+    assert torch.equal(state["lm_head.bias"], active.bias)
+    assert torch.equal(state["lm_head.weight"], active.weight)
+    assert not any("modules_to_save" in name or "original_module" in name for name in state)
+    dense = AutoModelForCausalLM.from_pretrained(out, local_files_only = True)
+    with torch.no_grad():
+        torch.testing.assert_close(dense(input_ids = ids).logits, expected, rtol = 1e-5, atol = 1e-5)
+
+
 def _assert_refused(model, tokenizer, folder):
     with pytest.raises(NotImplementedError, match = "4-bit"):
         model.save_pretrained_merged(str(folder), tokenizer, save_method = "merged_16bit", dtype = torch.float32)
