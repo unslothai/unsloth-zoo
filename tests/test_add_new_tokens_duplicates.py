@@ -96,3 +96,11 @@ def test_existing_untrained_token_keeps_training_enabled():
         model.get_input_embeddings().weight[7] = 0
     add_new_tokens(model, tokenizer, ["tok7"])
     assert model._need_to_train_embeddings
+
+
+def test_tokenizer_only_growth_into_padded_rows_keeps_training_enabled():
+    model, tokenizer = _build(VOCAB_TOK + 8)
+    tokenizer.add_tokens(["new"])
+    add_new_tokens(model, tokenizer, ["new"])
+    assert model.get_input_embeddings().num_embeddings == VOCAB_TOK + 8
+    assert model._need_to_train_embeddings
