@@ -184,3 +184,37 @@ def test_prepadded_response_intersects_existing_labels():
     assert _masker()(batch)["labels"] == [
         [-100] * 5 + [81, -100], [-100] * 4 + [20, 21],
     ]
+
+
+@pytest.mark.parametrize("completion_only", [True, False])
+@pytest.mark.parametrize("remove_unused", [True, False])
+def test_response_mask_preserves_trl_supervision(completion_only, remove_unused):
+    from types import SimpleNamespace
+
+    # TRL before masks were folded into labels at prepare time.
+    class DataCollatorForLanguageModeling:
+        __module__ = "trl.trainer.sft_trainer"
+        completion_only_loss = completion_only
+
+    ids = ROW + ROW
+    ds = Dataset.from_dict({
+        "input_ids": [ids, ids[:-1]],
+        "completion_mask": [[0] * 6 + [1] * n for n in (6, 5)],
+        "assistant_masks": [[1] * 11 + [0], [1] * 11],
+        "labels": [ROW[:4] + [80, -100] + ROW, ids[:-1]],
+    })
+    trainer = SimpleNamespace(
+        train_dataset = ds,
+        eval_dataset = {"validation": ds},
+        args = SimpleNamespace(packing = False, remove_unused_columns = remove_unused),
+        data_collator = DataCollatorForLanguageModeling(),
+    )
+    train_on_responses_only(
+        trainer, INSTRUCTION_PART, RESPONSE_PART, tokenizer = StubTokenizer(), num_proc = 1,
+    )
+    for split in (trainer.train_dataset, trainer.eval_dataset["validation"]):
+        assert "completion_mask" not in split.column_names
+        assert "assistant_masks" not in split.column_names
+        history = [-100] * 6 if completion_only else [-100] * 4 + [80, -100]
+        assert split[0]["labels"] == history + [-100] * 4 + [20, -100]
+        assert split[1]["labels"][-5:] == [-100] * 4 + [20]
