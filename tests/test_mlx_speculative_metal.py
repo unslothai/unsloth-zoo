@@ -3674,7 +3674,14 @@ def test_load_warms_a_qwen4_drafters_sized_tree_widths(qwen4, monkeypatch):
         S.warm_speculative_rounds(model)
         budget = drafter.tree_budget
         assert drafter.sized_trees and isinstance(budget, S.SizedTreeBudget) and list(budget.prior_work) == list(range(3, 9)), predrafts
-        assert (budget._tree_tokens is not None) == (inference._verify_nax_gpu() and drafter.fast_verify)
+        assert (budget._plain_prior is not None) == drafter.fast_verify
+
+    def fail_plain(*args):
+        raise RuntimeError("plain timing failed")
+
+    monkeypatch.setattr(S.SpeculativeEngine, "_plain", fail_plain)
+    S.warm_speculative_rounds(model)
+    assert isinstance(drafter.tree_budget, S.SizedTreeBudget) and drafter.tree_budget._plain_prior is None
 
 
 @pytest.mark.parametrize("prompt", [58, 2040])
