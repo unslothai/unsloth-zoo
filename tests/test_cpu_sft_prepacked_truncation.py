@@ -42,6 +42,70 @@ def _tokenizer():
                                    bos_token = "<s>", eos_token = "</s>")
 
 
+@pytest.mark.parametrize("left", [True, False])
+@pytest.mark.parametrize("with_labels", [True, False])
+def test_pretokenized_padding_before_truncation(tmp_path, left, with_labels):
+    from datasets import Dataset
+    from trl import SFTConfig, SFTTrainer
+    from unsloth_zoo.cpu.trainer import _make_cpu_sft_trainer
+    # Pad == EOS. The trailing EOS inside the mask must survive.
+    ids, mask = [2, 9, 4, 3], [1] * 4
+    def padded(values, pad):
+        return [pad] * 5 + values if left else values + [pad] * 5
+    data = {"input_ids": [padded(ids, 3)], "attention_mask": [padded(mask, 0)]}
+    labels = [-100, -100, 4, 3]
+    if with_labels:
+        data["labels"] = [padded(labels, -100)]
+    ds = Dataset.from_dict(data)
+    args = SFTConfig(output_dir = str(tmp_path), max_length = 6, report_to = [], use_cpu = True)
+    trainer = _make_cpu_sft_trainer(SFTTrainer)(
+        model = _tiny_llama(), processing_class = _tokenizer(), train_dataset = ds, eval_dataset = ds, args = args,
+    )
+    for dataset in (trainer.train_dataset, trainer.eval_dataset):
+        batch = trainer.data_collator([dataset[0]])
+        assert batch["input_ids"].tolist() == [ids]
+        assert batch["attention_mask"].tolist() == [mask]
+        assert batch["labels"].tolist() == [labels if with_labels else ids]
+    assert len(ds[0]["input_ids"]) == 9
+
+
+def test_sft_mask_alignment_and_unpadded_fast_path():
+    from datasets import Dataset
+    from unsloth_zoo.cpu.trainer import _trim_sft_padding, _unpad_sft_rows
+    row = {"input_ids": [2, 4, 5, 6], "attention_mask": [0, 1, 1, 0], "completion_mask": [0, 0, 1, 0],
+           "assistant_masks": [0, 1, 0, 0]}
+    assert _trim_sft_padding(row) == {key: value[1:3] for key, value in row.items()}
+    for mask in ([0, 1, 0, 1], [0, 1, 2, 0], [0] * 4, [0, 1]):
+        assert _trim_sft_padding(dict(row, attention_mask = mask)) == {}
+    ds = Dataset.from_list([dict(row, attention_mask = [1] * 4)])
+    assert _unpad_sft_rows(ds, None) is ds
+
+
+def test_sft_fixed_width_tensor_features():
+    from datasets import Dataset, Features, Sequence, Value
+    from unsloth_zoo.cpu.trainer import _unpad_sft_rows
+    features = Features({k: Sequence(Value("int32"), length = 4) for k in ("input_ids", "attention_mask")})
+    ds = Dataset.from_dict({"input_ids": [[1, 2, 3, 4], [0, 0, 1, 2]],
+                            "attention_mask": [[1] * 4, [0, 0, 1, 1]]}, features = features).with_format("torch")
+    out = _unpad_sft_rows(ds, None)
+    assert out[0]["input_ids"].tolist() == [1, 2, 3, 4]
+    assert out[1]["input_ids"].tolist() == [1, 2]
+    assert out[1]["attention_mask"].tolist() == [1, 1]
+
+
+def test_sft_custom_collator_keeps_original_width(tmp_path):
+    from datasets import Dataset
+    from trl import SFTConfig, SFTTrainer
+    from unsloth_zoo.cpu.trainer import _make_cpu_sft_trainer
+    ds = Dataset.from_dict({"input_ids": [[0, 0, 1, 2]], "attention_mask": [[0, 0, 1, 1]]})
+    args = SFTConfig(output_dir = str(tmp_path), max_length = 8, report_to = [], use_cpu = True)
+    trainer = _make_cpu_sft_trainer(SFTTrainer)(
+        model = _tiny_llama(), args = args, train_dataset = ds, processing_class = _tokenizer(),
+        data_collator = torch.utils.data.default_collate,
+    )
+    assert list(trainer.train_dataset[0]["input_ids"]) == [0, 0, 1, 2]
+
+
 def _modes():
     from trl import SFTConfig
     fields = {f.name for f in dataclasses.fields(SFTConfig)}
