@@ -606,7 +606,7 @@ def test_row_split_fused_gguf_tensor_maps_every_unchanged_slice_in_place(tmp_pat
         params[changed].data[1, 3] ^= 1
     layout, size = _layout(params)
     region = _disk.inplace_region(index, params, layout, size)
-    # params hold file rows 64:96, 0:48, 48:64: a changed slice hides every later one in the file.
+    # A changed slice hides every slice after it in the file, so those spill too.
     spilled = {None: [], 0: [params[0]], 1: params, 2: [params[2], params[0]]}[changed]
     if len(spilled) == len(params):
         assert region is None

@@ -1821,8 +1821,7 @@ def inplace_region(index, params, layout, region_bytes):
             continue
         for f, foff, n, poff in ext:
             region.map(off + poff, n, f, foff)
-    # Fused checkpoint tensors split at load time (e.g. GGUF attn_qkv_gate -> attn_qkv + attn_gate, or
-    # safetensors qkv_proj -> q/k/v): the first slice left an unmatched tail at offset `take`, where the next starts.
+    # Fused tensors split at load time: a later slice starts where an earlier slice's unmatched tail begins.
     if missing and tails:
         key = torch.empty(_FP_BYTES, dtype = torch.uint8)
         extra, seen = {}, set()

@@ -151,8 +151,6 @@ def test_region_reads_mapped_bytes_zero_holes_and_redirects_writes(tmp_path, mon
 @_linux
 @pytest.mark.parametrize("order", [(0, 1, 2), (2, 1, 0), (1, 0, 2)])
 def test_row_split_fused_tensor_reads_every_slice_in_place(tmp_path, order):
-    # A fused checkpoint tensor (GGUF attn_qkv_gate / ssm_beta_alpha, or a fused qkv) split by rows at load time:
-    # every slice, not only the first, is still in the file and must not be copied to the spill file.
     torch.manual_seed(2)
     fused = torch.randn(96, 64, dtype = torch.bfloat16)
     _save(str(tmp_path / "ck"), {"blk.0.attn_qkv_gate.weight": fused})
