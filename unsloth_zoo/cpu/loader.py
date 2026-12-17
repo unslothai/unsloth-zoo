@@ -3192,8 +3192,8 @@ def _merged_copy(model, save_method):
         raise NotImplementedError(
             "Unsloth (CPU): merging LoRA into a 4-bit model is not supported on CPU yet. "
             "Load with load_in_4bit = False to save merged 16-bit weights, or save_method = 'lora'. "
-            "For plain LoRA on bitsandbytes 4-bit layers, UNSLOTH_QLORA_MERGE_BASE=dequant merges into the "
-            "dequantized 4-bit weights instead."
+            "For plain LoRA, or one active standard DoRA adapter, on bitsandbytes 4-bit layers, "
+            "UNSLOTH_QLORA_MERGE_BASE=dequant merges into the dequantized 4-bit weights instead."
         )
     import copy
     merged = copy.deepcopy(model)
@@ -3234,8 +3234,8 @@ class _TokenTableSource:
 
 def _stream_merge_source(model, table_keys = None, token_tables = None):
     """The transformers model whose live weights a streamed merge reads, or None when the merge needs the full copy.
-    Allowlist: plain LoRA on Linear layers (no DoRA, lora_bias, already merged adapters), no other PEFT tuner,
-    plain CPU bitsandbytes 4-bit or dense, no remote code (save_pretrained also copies its modeling files)."""
+    Needs plain LoRA, or single-adapter DoRA on bitsandbytes 4-bit, on CPU bitsandbytes 4-bit or dense weights,
+    and no remote code (save_pretrained also copies its modeling files)."""
     try:
         from peft import PeftModel
         from peft.tuners.lora import LoraLayer
@@ -3351,14 +3351,27 @@ def _stream_merge_source(model, table_keys = None, token_tables = None):
         if isinstance(module, LoraLayer):
             if type(module) is not LoraLinear and not (packed and type(module) is Lora4bit):
                 return None
-            if packed and (getattr(module, "lora_variant", None) or module.disable_adapters):
+            if packed and module.disable_adapters:
                 return None
             if getattr(module, "merged_adapters", None):
                 return None
             if any(getattr(module, "lora_bias", {}).get(name, False) for name in module.active_adapters):
                 return None
-            if any(getattr(module, "use_dora", {}).get(name, False) for name in module.active_adapters):
-                return None
+            active = module.active_adapters
+            dora = any(getattr(module, "use_dora", {}).get(name, False) for name in active)
+            if dora or (packed and getattr(module, "lora_variant", None)):
+                # Adapter sums cannot be normalized one adapter at a time; other variants change the forward pass.
+                if not (packed and dora and len(active) == 1 and type(module) is Lora4bit
+                        and type(module.get_base_layer()) is Linear4bit
+                        and not getattr(module, "fan_in_fan_out", False)
+                        and active[0] in module.lora_A and active[0] in module.lora_magnitude_vector):
+                    return None
+                try:
+                    from peft.tuners.lora.variants import DoraLinearVariant
+                except Exception:
+                    return None
+                if type(getattr(module, "lora_variant", {}).get(active[0])) is not DoraLinearVariant:
+                    return None
     if table_keys:
         inputs, outputs = hf.get_input_embeddings(), hf.get_output_embeddings()
         tied = sparse.get(inputs, inputs).weight is sparse.get(outputs, outputs).weight
@@ -3403,6 +3416,13 @@ def _merged_bnb_weight(weight, adapter):
                 a = adapter.lora_A[name].weight.float()
                 b = adapter.lora_B[name].weight.float()
                 dense.add_((b @ a) * adapter.scaling[name])
+                if adapter.use_dora.get(name, False):
+                    # Apply DoRA before export rounding; PEFT's 4-bit merge would requantize here.
+                    magnitude = adapter.lora_magnitude_vector[name].weight.float()
+                    scale = magnitude / torch.linalg.vector_norm(dense, dim = 1)
+                    if not torch.isfinite(scale).all():
+                        raise ValueError("Unsloth (CPU): cannot export a non-finite DoRA scale.")
+                    dense.mul_(scale[:, None])
     return dense
 
 
