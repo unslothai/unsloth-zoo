@@ -1276,7 +1276,7 @@ def train_on_responses_only(
     if message_start: boundary_first.add(message_start[0])
     if sample_start:  boundary_first.add(sample_start[0])
     token_ids = {getattr(t, "content", None): i for i, t in added_tokens.items()}
-    # Role openers end the assistant span, incl. a system message after a reply (Phi-4 tool defs) and DeepSeek-V3 results after an unclosed tool call.
+    # Non-obvious stops: a system message after a reply (Phi-4 tool defs), DeepSeek-V3 results after an unclosed call.
     # Inkling has no eos, so its user opener <|message_user|> counts too (a user image part misses the "<|content_text|>" marker).
     role_stop_ids = {token_ids[t] for t in ("<|observation|>", "<|tool|>", "<|system|>", "<|message_tool|>", "<｜tool▁outputs▁begin｜>",
         "<｜tool▁output▁begin｜>") if t in token_ids}
