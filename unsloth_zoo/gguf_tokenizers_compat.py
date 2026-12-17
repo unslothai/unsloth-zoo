@@ -14,22 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Let llama.cpp's gguf-py read tokenizers written by tokenizers 1.x, without changing 0.x behaviour.
-
-tokenizers 1.x saves tokenizer.json as format 2.0. gguf-py only understands the 1.0 layout, so on a 1.x
-tokenizer a GGUF export:
-  - loses tokenizer.ggml.add_bos_token / add_eos_token / add_sep_token, because TemplateProcessing entries
-    are now {"ids": [1], "type_id": 0} / {"seq": "A", "type_id": 0} instead of
-    {"SpecialToken": {"id": "<s>", ...}} / {"Sequence": {"id": "A", ...}};
-  - loses tokenizer.ggml.metaspace.prepend_scheme, because Metaspace moved from pre_tokenizer to piece_normalizer;
-  - fails outright for SentencePiece-style BPE tokenizers (LlamaHfVocab), which assert tokenizer.is_fast while
-    transformers reports is_fast False for a 1.x Rust tokenizer (no offsets).
-
-GGUF_TOKENIZERS_V1_PRELUDE is self-contained source that the generated converter runs right after `import gguf`
-(the converter is a separate process). install_gguf_tokenizers_v1_compat() runs the same code in this process.
-Both only rewrite 2.0-shaped entries and only relax the assert for a tokenizer that still has a Rust backend, so
-tokenizers 0.x files and tokenizers are read exactly as before. UNSLOTH_GGUF_TOKENIZERS_V1_COMPAT=0 turns it off.
-"""
+"""Let llama.cpp's gguf-py read tokenizers written by tokenizers 1.x (format 2.0); 0.x files are read as before."""
 
 __all__ = [
     "GGUF_TOKENIZERS_V1_MARKER",
@@ -105,12 +90,10 @@ def _unsloth_gguf_tokenizers_v1_compat():
                 if found is not None:
                     pre = tokenizer.get("pre_tokenizer")
                     found = dict(found)
-                    # 2.0 spells it "prepend" ({"type": "Metaspace", "prepend": "first", ...}).
                     if "prepend_scheme" not in found: found["prepend_scheme"] = found.get("prepend")
                     tokenizer["pre_tokenizer"] = {"type": "Sequence", "pretokenizers": ([pre] if isinstance(pre, dict) else []) + [found]}
             post = tokenizer.get("post_processor")
-            # 1.x has no ByteLevel post-processor (only TemplateProcessing), so byte-level BPE files lose the one
-            # gguf-py reads as add_bos / add_eos False; every 0.x byte-level tokenizer.json carried it.
+            # 1.x drops the ByteLevel post-processor gguf-py reads as add_bos/add_eos False; 0.x byte-level files all had it.
             if str(tokenizer.get("version", "")).startswith("2") and _has_type(tokenizer.get("decoder"), "ByteLevel") \
                     and not _has_type(post, "ByteLevel"):
                 byte_level = {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False}
@@ -155,8 +138,7 @@ def _unsloth_gguf_tokenizers_v1_compat():
             _bound = _auto.from_pretrained
             def from_pretrained(*a, **k):
                 tok = _bound(*a, **k)
-                # 1.x Rust tokenizers report is_fast False (no offsets) yet serve tokenizer.json, which is all
-                # LlamaHfVocab needs; a real slow tokenizer has no backend and still trips the assert.
+                # 1.x Rust tokenizers report is_fast False but keep a backend_tokenizer; slow ones have none and still trip the assert.
                 if not getattr(tok, "is_fast", True) and getattr(tok, "backend_tokenizer", None) is not None:
                     tok.__class__ = type(tok.__class__.__name__, (tok.__class__,), {"is_fast": property(lambda s: True)})
                 return tok
@@ -182,7 +164,6 @@ except (OSError, TypeError):
 
 
 def install_gguf_tokenizers_v1_compat():
-    """Apply the gguf-py tokenizers 1.x compat to this process. Returns True when active."""
     try:
         return bool(_unsloth_gguf_tokenizers_v1_compat())
     except Exception:
@@ -193,8 +174,7 @@ _IMPORT_GGUF = re.compile(rb"(^import gguf[ \t]*\r?\n)", re.MULTILINE)
 
 
 def patch_converter_source_for_tokenizers_v1(content):
-    """Insert the prelude after the converter's first `import gguf`. Idempotent; returns the bytes unchanged when
-    the marker is already there or there is no `import gguf` line."""
+    """Insert the prelude after the converter's first `import gguf`. Idempotent."""
     if GGUF_TOKENIZERS_V1_PRELUDE is None or GGUF_TOKENIZERS_V1_MARKER.encode("utf-8") in content:
         return content
     match = _IMPORT_GGUF.search(content)

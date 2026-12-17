@@ -95,7 +95,6 @@ def test_v2_template_matches_v1_after_compat(tmp_path, bos_and_eos, sequence):
     v1 = _flags(_write(v1_dir, "1.0", _v1_post(bos_and_eos), sequence))
     _write(v2_dir, "2.0", _v2_post(bos_and_eos), sequence)
     assert v1["bos"] is True
-    # Stock gguf-py cannot read the 2.0 template: add_bos_token goes missing.
     assert _flags(v2_dir) != v1
     assert install_gguf_tokenizers_v1_compat() is True
     assert _flags(v2_dir) == v1
@@ -207,7 +206,6 @@ def test_piece_normalizer_metaspace_keeps_prepend_scheme(tmp_path):
 
 @pytest.mark.parametrize("template", [False, True])
 def test_byte_level_post_processor_restored_for_v2(tmp_path, template):
-    # tokenizers 1.x drops the ByteLevel post-processor: Qwen-style files save null; Llama 3 style saves only the template.
     decoder = {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False}
     v1_post = {"type": "Sequence", "processors": [dict(decoder), _v1_post(False)]} if template else dict(decoder)
     v2_post = _v2_post(False) if template else None
