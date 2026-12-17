@@ -30,6 +30,8 @@ LEGACY_MOE_ROUTERS = (
     # Qwen3-Next: patch_qwen3_next_moe needs 5.x's Qwen3NextExperts, so 4.x keeps the stock forward.
     ("transformers.models.qwen3_next.modeling_qwen3_next", "Qwen3NextSparseMoeBlock", "gate", "logits"),
     ("transformers.models.olmoe.modeling_olmoe", "OlmoeSparseMoeBlock", "gate", "logits"),
+    # ERNIE 4.5 MoE: patch_ernie4_5_moe needs 5.x's experts class, so 4.x keeps the stock forward (fp32 gate).
+    ("transformers.models.ernie4_5_moe.modeling_ernie4_5_moe", "Ernie4_5_MoeSparseMoeBlock", "gate", "logits"),
     ("transformers.models.phimoe.modeling_phimoe", "PhimoeSparseMoeBlock", "gate", "logits"),
     ("transformers.models.granitemoe.modeling_granitemoe", "GraniteMoeMoE", "router.layer", "logits"),
     # Granite 4.0-H (tiny / small) and GraniteMoeShared copy GraniteMoe's TopKGating; 5.x routes them through forward_moe_backend.
