@@ -236,7 +236,8 @@ def test_repack_target_releases_plans_adopted_into_an_open_scope(monkeypatch):
         _equal(experts.plain(block, x, lambda: reference), reference)   # rebuilt as a fresh scope would
 
 
-def test_plain_moe_qwen4_checks_batched_rows_apart_from_a_settled_verify_width():
+def test_plain_moe_qwen4_checks_batched_rows_apart_from_a_settled_verify_width(monkeypatch):
+    monkeypatch.setattr(fusion, "_verify_nax_gpu", lambda: True)
     block, x = _plain_qwen4(256), mx.random.normal((3, 1, 512)).astype(mx.bfloat16)
     reference = mx.concatenate([block(x[i:i + 1]) for i in range(3)])
     mx.eval(reference)
@@ -244,10 +245,13 @@ def test_plain_moe_qwen4_checks_batched_rows_apart_from_a_settled_verify_width()
         experts = block._unsloth_moe_routed
         _equal(experts.verify(block, x.reshape(1, 3, 512), lambda: reference.reshape(1, 3, 512)), reference.reshape(1, 3, 512))
         assert experts.verify_plans[3].verdict is True
+        assert experts.verify_plans[3].first["threadgroup"] == (32, 1, 1)
+        assert experts._width_plan(block, 4, batched = True).first["threadgroup"] == (32, 4, 1)
     with fusion.inference_scopes(block):
         experts, off = block._unsloth_moe_routed, reference + 1   # a native graph that disagrees at the batched shape
         _equal(experts.batch(block, x, lambda: off), off)
         assert experts.batch_plans[3].verdict is False and experts.batch(block, x, lambda: off) is None
+        assert experts.batch_plans[3].first["threadgroup"] == (32, 4, 1)
     with fusion.inference_scopes(block):
         experts = block._unsloth_moe_routed
         _equal(experts.batch(block, x[:2], lambda: reference[:2]), reference[:2])
@@ -638,6 +642,14 @@ def test_plain_moe_qwen4_refuses_cached_contract_drift(target, name, monkeypatch
         monkeypatch.setattr(holder, name, staticmethod(replacement) if isinstance(raw, staticmethod) else replacement)
         assert fusion._plain_moe_plan(block, experts) is None
         assert not fusion._PlainMoE(block, experts, initial.shared_bindings).shared.check()
+
+
+def test_plain_moe_shared_plan_identity():
+    shared, a, b = fusion._PlainMoEShared(), {}, {}
+    prefix, last = (a, "x", a), (b, "y", b)
+    first = shared.add((prefix, last), ())
+    assert shared.version == 1 and shared.add((prefix, last), ()) is first and shared.version == 1
+    assert all(shared.add(row, ()) is row for row in ((prefix,), (prefix, (a, "y", b)), (prefix, (b, "x", b)), (prefix, (b, "y", a))))
 
 
 def test_plain_moe_qwen4_layers_in_one_scope_share_the_binding_walk():
@@ -1138,6 +1150,8 @@ def test_kernel_reproduces_native_routing(dtype, experts, top_k, mode, normalize
     for rows in (0, 1, 8, 4096):
         mx.random.seed(rows + experts + top_k)
         logits, scale = _inputs(dtype, experts, rows, mode)
+        if rows == 8 and mode == QWEN:
+            logits[2, 0] = 2048   # all remaining slots tie at zero probability
         fused = fusion._fused_moe_router(logits, scale, top_k, mode, normalize)
         if rows == 0 or (mode == GEMMA and top_k > 8):
             assert fused is None
@@ -1668,7 +1682,7 @@ def test_a_forwards_contract_checks_live_only_while_it_runs(monkeypatch):
     assert len(seen) == 3 and all(checks == {} and checks is not outer for checks in seen) and state.verify_checks is outer
 
 
-@pytest.mark.parametrize("bits", [2, 4])
+@pytest.mark.parametrize("bits", [2, 4, 5])
 def test_short_moe_fixed_dimensions_match_scalar_readers(monkeypatch, bits):
     block = _expert_block(vlm_qwen, (bits, "affine", 64), mx.bfloat16, (1536, 1024), 48)
     mlp = block.switch_mlp
@@ -1676,11 +1690,18 @@ def test_short_moe_fixed_dimensions_match_scalar_readers(monkeypatch, bits):
     for factory in ("_gate_up_plan", "_down_plan"):
         monkeypatch.setattr(fusion, factory, getattr(fusion, factory).__wrapped__)
     kernel, fixed = fusion._kernel, []
-    monkeypatch.setattr(fusion, "_kernel", lambda name, affine, dims = False: fixed.append(dims) or kernel(name, affine, dims))
+
+    def trace(name, affine, dims = False):
+        def run(**kwargs):
+            fixed.append((dims, dict(kwargs["template"])["out"]))
+            return kernel(name, affine, dims)(**kwargs)
+        return run
+
+    monkeypatch.setattr(fusion, "_kernel", trace)
     quant = (64, bits, "affine")
-    for rows in range(4, 10):
+    for rows, top_k in [*((n, 6) for n in range(4, 10)), (9, 8), (16, 4), (16, 8), (32, 8), (33, 8)]:
         x = mx.random.normal((rows, 1, 1536)).astype(mx.bfloat16)
-        inds = mx.random.randint(0, 48, (rows, 1, 6)).astype(mx.uint32)
+        inds = mx.random.randint(0, 48, (rows, 1, top_k)).astype(mx.uint32)
         scores, shared = (mx.random.uniform(shape = shape).astype(x.dtype) for shape in (inds.shape, (rows, 1, 1)))
         results = []
         for specialize in (False, True):
@@ -1691,11 +1712,14 @@ def test_short_moe_fixed_dimensions_match_scalar_readers(monkeypatch, bits):
             y = fusion._routed_gate_up(x, inds, gate, up, *quant)
             z = fusion._routed_down(y, inds, scores, shared, x, down, *quant)
             results.append((y, z))
-            assert fixed == [specialize and 5 <= rows <= 8] * 2
+            short, wide = specialize and 5 <= rows <= 8, specialize and 9 <= rows <= 32 and rows * top_k > 64
+            assert fixed == [(short or wide and bits == 4, 4 if wide and bits == 4 else 2),
+                             (short or wide and bits == 5, 8 if wide and bits == 5 else 4)]
         for old, new in zip(*results):
             _equal(old, new)
     monkeypatch.setattr(fusion, "_MOE_ROUTED_VERDICTS", {})   # below top-8 the first use also checks the fixed-dimension kernels
-    assert fixed.clear() or fusion._moe_routed_experts(block)._verified(mx.bfloat16, 6) and True in fixed
+    fixed.clear()
+    assert fusion._moe_routed_experts(block)._verified(mx.bfloat16, 6) and (True, 2) in fixed
 
 
 @pytest.mark.parametrize("native", [vlm_qwen, lm_qwen])
@@ -1839,15 +1863,17 @@ def test_wide_grouped_gate_up_serves_fast_verify_blocks_with_each_routes_bits(bi
     assert options(16, 3, 5, True)[0] and not options(17, 3, 5, True)[0]   # half codes through 16 rows
     mlp = _expert_block(vlm_qwen, (bits, "affine", 64), mx.bfloat16, down = down).switch_mlp
     tensors = tuple(map(fusion._projection_tensors, (mlp.gate_proj, mlp.up_proj, mlp.down_proj)))
-    wide, launches = fusion._grouped_gate_up_wide, []
-    monkeypatch.setattr(fusion, "_grouped_gate_up_wide", lambda h: lambda **kw: launches.append(h) or wide(h)(**kw))
+    gate_up, launches = fusion._grouped_gate_up, []
+    monkeypatch.setattr(fusion, "_grouped_gate_up", lambda *opts: lambda **kw: launches.append(opts) or gate_up(*opts)(**kw))
     for rows in (5, 8, 12):   # twelve experts for eight routes a row: tiles of one and two routes
         x = mx.random.normal((rows, 1, 512)).astype(mx.bfloat16)
         inds = mx.argsort(mx.random.uniform(shape = (rows, 1, 12)), axis = -1)[..., :8].astype(mx.uint32)
         scores = mx.softmax(mx.random.normal(inds.shape), axis = -1).astype(mx.bfloat16)
         args = (x, inds, scores, mx.sigmoid(x[..., :1]), x * 0.5, tensors, 64, bits, down and down[::-1], bool(down), bool(down))
-        _identical(fusion._grouped_routed(*args, True), fusion._grouped_routed(*args, False))
-    assert launches == [bool(down)] * 3
+        expected = fusion._grouped_routed(*args[:-2])
+        _identical(fusion._grouped_routed(*args, True), expected)
+        _identical(fusion._grouped_routed(*args, False), expected)
+    assert launches == ([(True, True, True), (True, False, True)] if down else [(False, True, False)]) * 3
 
 
 def test_verify_blocks_run_their_routed_experts_on_the_decode_kernels_bitwise(monkeypatch):

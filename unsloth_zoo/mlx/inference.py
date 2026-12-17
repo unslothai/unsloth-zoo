@@ -6339,7 +6339,23 @@ def _moe_router_kernel(shared = False, wide = False):
                 nan_row = simd_any(nan_row);
                 float sel_val[K];
                 uint sel_idx[K];
-                for (int k = 0; k < K; ++k) {
+                if constexpr (RANKED) {
+                    // Nonnegative bf16 probabilities leave 16 low bits for the tie-break. Zero marks a missing expert.
+                    uint ranked[R];
+                    for (int r = 0; r < R; ++r) {
+                        const uint e = 128 * (r / 4) + 4 * lane + (r % 4);
+                        ranked[r] = e < E ? as_type<uint>(v[r]) | (e + 1) : 0u;
+                    }
+                    #pragma clang loop unroll(disable)
+                    for (int k = K - 1; k >= 0; --k) {
+                        uint best = 0;
+                        for (int r = 0; r < R; ++r) best = max(best, ranked[r]);
+                        const uint win = simd_max(best);
+                        sel_idx[k] = (win & 0xffffu) - 1;
+                        sel_val[k] = as_type<float>(win & 0xffff0000u);
+                        for (int r = 0; r < R; ++r) if (ranked[r] == win) ranked[r] = 0;
+                    }
+                } else for (int k = 0; k < K; ++k) {
                     float best = -INFINITY;
                     int bi = -1;
                     for (int r = 0; r < R; ++r) {
@@ -6401,7 +6417,7 @@ def _run_moe_router(logits, scale, top_k, mode, normalize, out_dtype, shared_log
     outputs = _moe_router_kernel(shared, mode == _QWEN_ROUTING and experts > 256)(
         inputs = [logits.reshape(rows, experts), scale] + ([shared_logit.reshape(rows)] if shared else []),
         template = [("T", logits.dtype), ("OUT_T", out_dtype), ("E", experts), ("K", top_k),
-                    ("MODE", mode), ("NORM", int(normalize))],
+                    ("MODE", mode), ("NORM", int(normalize)), ("RANKED", mode == _QWEN_ROUTING and logits.dtype == mx.bfloat16)],
         grid = ((rows + 7) // 8 * 256, 1, 1), threadgroup = (256, 1, 1),
         output_shapes = [(rows, top_k), (rows, top_k)] + ([(rows,)] if shared else []),
         output_dtypes = [mx.uint32, out_dtype] + ([logits.dtype] if shared else []),
@@ -7152,10 +7168,17 @@ def _projection(t, mode, group_size, bits, dtype, k):
 
 
 def _launch(name, affine, dtype, quant, out_rows, per, projections, experts, shape, grid, threadgroup, k, n, top_k, routes):
+    rows = routes // top_k
+    wide = (8 < rows <= 32 and routes > _MOE_UNSORTED_ROUTES
+            and quant == (64, 4 if name == "gate_up" else 5, 1))
     fixed_dimensions = (
         affine and dtype == mx.bfloat16 and quant[2] == 1
-        and 5 <= routes // top_k <= 8 and not _prefer_grouped_experts(routes // top_k, quant[1])
+        and (5 <= rows <= 8 or wide) and not _prefer_grouped_experts(rows, quant[1])
     )
+    if wide and fixed_dimensions:
+        # _one_row_kernel guarantees n % 8 == 0, so doubling the outputs per simdgroup still tiles N.
+        out_rows *= 2
+        grid = (grid[0] // 2, *grid[1:])
     call = _kernel(name, affine, fixed_dimensions)
     if call is None:
         return None
@@ -7373,12 +7396,23 @@ _GROUPED_MAP = r"""
 """
 
 _GROUPED_DOT = r"""
+template <typename T, int V, int BITS>
+METAL_FUNC float grouped_x(const device T* x, size_t at, thread float* xt, const device float* sums) {
+#ifdef UNSLOTH_GROUPED_SUMS
+  const uint base = uint(at);
+  UNROLL for (int j = 0; j < V; ++j) xt[j] = float(x[base + j]);
+  return sums[base / V];
+#else
+  return load_terms_x<T, float, V, BITS>(x + at, xt);
+#endif
+}
+
 // Each route's dot is the routed kernels' own: lanes accumulate the same K blocks, then simd_sum. A tile's routes
 // share one expert, so each weight block is loaded once for all of them, all of a block's rows before any dot.
 template <typename T, int GS, int BITS, int OUT, int FAST, int ROWS, int P, typename X>
 METAL_FUNC void grouped_dot(thread typename Dots<T, GS, BITS, OUT, FAST>::Proj* proj, const device X* x,
                             thread uint* rr, uint count, int K, int top_k, uint lane,
-                            thread float (&result)[ROWS][P * OUT]) {
+                            thread float (&result)[ROWS][P * OUT], const device float* sums) {
   typedef Dots<T, GS, BITS, OUT, FAST> D;
   constexpr int V = D::values_per_thread;
   Terms<float, V, BITS> terms[P * OUT];
@@ -7411,7 +7445,7 @@ METAL_FUNC void grouped_dot(thread typename Dots<T, GS, BITS, OUT, FAST>::Proj* 
           }
         } else
 #endif
-          sum = load_terms_x<T, float, V, BITS>(x + size_t(rr[r] / top_k) * K + k + lane * V, xt);
+          sum = grouped_x<T, V, BITS>(x, size_t(rr[r] / top_k) * K + k + lane * V, xt, sums);
         UNROLL for (int i = 0; i < P * OUT; ++i) result[r][i] += scale[i] * terms[i].dot(xt) + sum * bias[i];
       }
     }
@@ -7430,7 +7464,7 @@ METAL_FUNC void grouped_dot(thread typename Dots<T, GS, BITS, OUT, FAST>::Proj* 
 template <typename T, int GS, int BITS, int OUT, int FAST, int ROWS, int P, typename X>
 METAL_FUNC void grouped_dot_wide(thread typename Dots<T, GS, BITS, OUT, FAST>::Proj* proj, const device X* x,
                                  thread uint* rr, uint count, int K, int top_k, uint lane,
-                                 thread float (&result)[ROWS][P * OUT]) {
+                                 thread float (&result)[ROWS][P * OUT], const device float* sums) {
   static_assert(8 % BITS == 0, "whole-byte codes");
   typedef Dots<T, GS, BITS, OUT, FAST> D;
   constexpr int V = D::values_per_thread;
@@ -7439,7 +7473,7 @@ METAL_FUNC void grouped_dot_wide(thread typename Dots<T, GS, BITS, OUT, FAST>::P
       thread float xt[ROWS][V];
       float sum[ROWS];
       UNROLL for (int r = 0; r < ROWS; ++r) if (r < count)
-        sum[r] = load_terms_x<T, float, V, BITS>(x + size_t(rr[r] / top_k) * K + k + lane * V, xt[r]);
+        sum[r] = grouped_x<T, V, BITS>(x, size_t(rr[r] / top_k) * K + k + lane * V, xt[r], sums);
       UNROLL for (int p = 0; p < P; ++p) {
         UNROLL for (int o = 0; o < OUT; ++o) {
           Terms<float, V, BITS> terms;
@@ -7495,7 +7529,8 @@ _GROUPED_DOWN_FUSED = r"""
 """
 
 
-def _grouped_projection_source(gate, fused = False):
+def _grouped_projection_source(gate, fused = False, summed = False):
+    sums = "sums" if summed else "nullptr"
     proj = lambda p, w, s, b: (
         f"p[{p}] = D::proj((const device uint8_t*){w} + e * {w}_strides[0] * sizeof(*{w}), "
         f"(const device uint8_t*){s} + e * {s}_strides[0] * sizeof(*{s}), "
@@ -7509,7 +7544,7 @@ def _grouped_projection_source(gate, fused = False):
         + proj(0, "wg", "sg", "bg") + (proj(1, "wu", "su", "bu") if gate else "")
         + "thread float result[TILE][P * OUT] = {};\n"
         "static_assert(TILE == 2, \"a tile that is not a singleton is full\");\n"
-        "if (count == 1) grouped_dot<T, GS, BITS, OUT, FAST, TILE, P>(p, x, rr, 1, K, TOP, lane, result); else grouped_dot<T, GS, BITS, OUT, FAST, TILE, P>(p, x, rr, TILE, K, TOP, lane, result);\n"
+        f"if (count == 1) grouped_dot<T, GS, BITS, OUT, FAST, TILE, P>(p, x, rr, 1, K, TOP, lane, result, {sums}); else grouped_dot<T, GS, BITS, OUT, FAST, TILE, P>(p, x, rr, TILE, K, TOP, lane, result, {sums});\n"
     )
     if fused:
         return _GROUPED_DOWN_FUSED.replace("PROJECT", project)
@@ -7528,10 +7563,12 @@ def _grouped_projection_source(gate, fused = False):
 
 
 @functools.cache
-def _grouped_header(half_codes):
+def _grouped_header(half_codes, summed = False):
     flags = "#define UNSLOTH_AFFINE 1\n"
     if half_codes:
         flags += "#define UNSLOTH_GROUPED_HALF_CODES 1\n"
+    if summed:
+        flags += "#define UNSLOTH_GROUPED_SUMS 1\n"
     return _mlx_headers(True) + flags + _QDOT + _SLOTS + _ROUTED + _GROUPED_DOT
 
 
@@ -7549,17 +7586,33 @@ def _grouped_down_kernel(half_codes):
 
 
 @functools.cache
-def _grouped_gate_up_wide(half_codes):
+def _grouped_gate_up(half_codes, wide, summed):
     try:
+        source = _grouped_projection_source(True, summed = summed)
+        inputs = ["wg", "sg", "bg", "wu", "su", "bu", "x", "experts", "routes", "counts"]
+        if summed:
+            inputs.append("sums")
+        if wide:
+            source = source.replace("grouped_dot<", "grouped_dot_wide<")
         return mx.fast.metal_kernel(
-            name = "unsloth_moe_grouped_gate_up_wide",
-            input_names = ["wg", "sg", "bg", "wu", "su", "bu", "x", "experts", "routes", "counts"],
-            output_names = ["y"], header = _grouped_header(half_codes),
-            source = _grouped_projection_source(True).replace("grouped_dot<", "grouped_dot_wide<"),
+            name = "unsloth_moe_grouped_gate_up" + ("_wide" if wide else "") + ("_summed" if summed else ""),
+            input_names = inputs, output_names = ["y"], header = _grouped_header(half_codes, summed), source = source,
             ensure_row_contiguous = False,
         )
     except (AttributeError, OSError, RuntimeError, TypeError):
         return None
+
+
+@functools.cache
+def _grouped_sums():
+    return mx.fast.metal_kernel(
+        name = "unsloth_grouped_sums", input_names = ["x"], output_names = ["sums"],
+        header = _mlx_headers(True) + "#define UNSLOTH_AFFINE 1\n" + _QDOT,
+        source = """
+        const uint i = thread_position_in_grid.x;
+        float xt[V];
+        sums[i] = load_terms_x<T, float, V, 4>(x + i * V, xt);
+        """)
 
 
 @functools.cache
@@ -7644,10 +7697,25 @@ def _grouped_routed(x, inds, scores, shared, s, tensors, group_size, bits, down_
         k, n = a.shape[-1], weights[0][0].shape[1]
         group_size, bits = quants[not gate]
         fast = _one_row_kernel("affine", group_size, bits, a.dtype, k, n, *weights[0])
-        wide = gate and wide_gate_up and _grouped_gate_up_wide(half_codes)
-        per_simd = _WIDE_GATE_UP_ROWS if wide else _GATE_UP_ROWS if gate else _DOWN_ROWS
-        return (wide or (gate_up if gate else down))(
-            inputs = [*(t for p in weights for t in p), operand(a, bits, fast), owners, routed, counts],
+        data = operand(a, bits, fast)
+        inputs = [*(t for p in weights for t in p), data, owners, routed, counts]
+        kernel, per_simd = (gate_up, _GATE_UP_ROWS) if gate else (down, _DOWN_ROWS)
+        summed = half_codes and bits == 4 and fast == 1 and a.size < 2**32
+        if gate and (wide_gate_up or summed):
+            specialized = _grouped_gate_up(half_codes, wide_gate_up, summed)
+            if specialized is not None:
+                kernel = specialized
+                if wide_gate_up:
+                    per_simd = _WIDE_GATE_UP_ROWS
+                if summed:
+                    v = _values_per_thread("affine", bits, fast)
+                    chunks = a.size // v
+                    inputs.extend(_grouped_sums()(
+                        inputs = [data], template = [("T", a.dtype), ("V", v)],
+                        grid = (chunks, 1, 1), threadgroup = (min(128, chunks), 1, 1),
+                        output_shapes = [(chunks,)], output_dtypes = [mx.float32]))
+        return kernel(
+            inputs = inputs,
             template = [("T", a.dtype), ("GS", group_size), ("BITS", bits), ("OUT", per_simd), ("FAST", fast), ("TILE", tile),
                         ("P", 2 if gate else 1), ("TOP", top_k if gate else 1), ("K", k), ("N", n)],
             grid = (32 * n // per_simd, routes, 1), threadgroup = (32, 1, 1),
@@ -8236,16 +8304,31 @@ class _PlainMoEShared:
     def __init__(self):
         self.entries, self.hierarchies = {}, {}
         self.bindings, self.version = (), 0
+        self.first_bindings = ()
+
+    def _matches_first(self, bindings):
+        return len(bindings) == len(self.first_bindings) and all(
+            space is other and name == key and value is target
+            for (space, name, value), (other, key, target) in zip(bindings, self.first_bindings)
+        )
 
     def add(self, bindings, classes):
         size = len(self.entries), len(self.hierarchies)
-        for space, name, value in bindings:
-            self.entries.setdefault((id(space), name), (space, name, value))
+        # Keep identical plans on one tuple so later scopes can recheck it once per forward.
+        if bindings is not self.first_bindings:
+            if self._matches_first(bindings):
+                bindings = self.first_bindings
+            else:
+                for space, name, value in bindings:
+                    self.entries.setdefault((id(space), name), (space, name, value))
+                if not self.first_bindings:
+                    self.first_bindings = tuple(bindings)
         for cls, hierarchy in classes:
             self.hierarchies.setdefault(cls, hierarchy)
         if size != (len(self.entries), len(self.hierarchies)):
             self.bindings = tuple(self.entries.values())
             self.version += 1
+        return bindings
 
     def check(self):
         return (_bindings_intact(self.bindings)
@@ -8457,7 +8540,7 @@ _PLAIN_MOE_VERDICTS = {}
 
 
 class _PlainMoE:
-    def __init__(self, block, experts, bindings, rows = 1):
+    def __init__(self, block, experts, bindings, rows = 1, *, batched = False):
         self.block, self.mlp = block, experts.mlp
         common = block.shared_expert
         self.projections = (self.mlp.gate_proj, self.mlp.up_proj, self.mlp.down_proj,
@@ -8532,6 +8615,7 @@ class _PlainMoE:
         last_template = [*common_template, ("DBITS", r_down.bits), ("DGS", r_down.group_size), ("DFAST", is_fast(r_down, self.width)),
                          ("CDBITS", c_down.bits), ("CDGS", c_down.group_size), ("CDFAST", is_fast(c_down, self.width))]
         self.tiles = (_PLAIN_MOE_DECODE_TILES, _PLAIN_MOE_VERIFY_TILES)
+        self.single_simd = r_gate.bits == 4 and _verify_nax_gpu()
         router_weight, experts_count = self.weights_router[0], block.num_experts
         tiles = _PLAIN_MOE_ROUTER_TILES
         self.router_tiles = (tiles if tiles is not None and not self.router_quantized and router_weight.dtype == self.dtype
@@ -8544,24 +8628,24 @@ class _PlainMoE:
                          output_shapes = [(1, 1, self.hidden)], output_dtypes = [self.dtype])
         router_quant = (self.router.bits, self.router.group_size, self.router.mode) if self.router_quantized else None
         self.geometry = (tuple(self.first["template"]), tuple(self.last["template"]), self.tiles, self.router_tiles, self.class_ids,
-                         *((t.dtype, t.shape) for t in self.weights_router), router_quant)
+                         *((t.dtype, t.shape) for t in self.weights_router), router_quant, self.single_simd)
         routed = tuple(tuple(t[:self.top_k] for t in group) for group in self.weights[:3])
         mx.eval(routed)
         self.first_weights = (*routed[0], *routed[1], *self.weights[3], *self.weights[4], *self.weights[6])
         self.last_weights = (*routed[2], *self.weights[5])
         self.union_down = (all(p.group_size in (32, 64, 128) for p in (r_down, c_down)) and not self.width % 64
                            and not self.hidden % (8 * _UNION_DOWN_SIMDGROUPS) and _union_down_kernels() is not None)
-        self.configure_rows(rows)
+        self.configure_rows(rows, batched)
 
-    def for_rows(self, rows):
+    def for_rows(self, rows, *, batched = False):
         # Constants and bindings are shared; launch dictionaries and real-input verdicts belong to each width.
         plan = copy.copy(self)
         plan.first, plan.last = dict(self.first), dict(self.last)
         plan.verdict, plan.stale = None, False
-        plan.configure_rows(rows)
+        plan.configure_rows(rows, batched)
         return plan
 
-    def configure_rows(self, rows):
+    def configure_rows(self, rows, batched):
         self.shape = (1, rows, self.hidden)
         self.key = (self.geometry, rows)
         self.gate_up, self.down, self.route = _plain_moe_kernels(rows > 1)
@@ -8581,6 +8665,8 @@ class _PlainMoE:
                             if self.router_quantized else None)
         slots = self.top_k + 1
         rows_per_simdgroup, simdgroups, down_rows = self.tiles[rows > 1]
+        if self.single_simd and not batched and 3 <= rows <= 4:
+            simdgroups = 1
         base = self.geometry[0]
         self.first.update(template = [*base, ("GR", rows_per_simdgroup), ("GSG", simdgroups)],
                           grid = (32 * (self.width // (rows_per_simdgroup * simdgroups)), simdgroups * slots, rows),
@@ -8613,7 +8699,7 @@ class _PlainMoE:
 
     def share(self, shared):
         self.shared = shared
-        shared.add(self.shared_bindings, (*self.classes, self.router_class))
+        self.shared_bindings = shared.add(self.shared_bindings, (*self.classes, self.router_class))
 
     def current(self, block):
         mlp, common = getattr(block, "switch_mlp", None), getattr(block, "shared_expert", None)
@@ -8631,7 +8717,7 @@ class _PlainMoE:
         return (self.current(block) and tuple(map(id, map(type, self.objects))) == self.class_ids
                 and all(cls.__mro__ == mro for cls, mro in (*self.classes, self.router_class))
                 and all(_stock_call(p, self.shape[1]) in stock for p in (*self.projections[3:], self.router))
-                and _bindings_intact(self.bindings) and _bindings_intact(self.shared_bindings)
+                and _bindings_intact(self.bindings) and _verify_bindings_intact(self.shared_bindings)
                 and all(all(map(disjoint, spaces)) or _bindings_intact(bindings) for disjoint, spaces, bindings in self.absent))
 
     def run(self, x, union = False):
@@ -8734,7 +8820,7 @@ def _plain_moe_routes(experts, top_k):
             and experts % 128 == 0 and 0 < top_k < min(32, experts) and experts <= 1024)
 
 
-def _plain_moe_plan(block, experts, rows = 1):
+def _plain_moe_plan(block, experts, rows = 1, *, batched = False):
     if (os.environ.get("UNSLOTH_MLX_PLAIN_MOE", "1") == "0" or _plain_moe_kernels() is None
             or getattr(type(block), "_unsloth_router_native", type(block)).__module__ != "mlx_vlm.models.qwen4_exp.language"
             or not _plain_moe_routes(block.num_experts, block.top_k)
@@ -8832,7 +8918,7 @@ def _plain_moe_plan(block, experts, rows = 1):
                 or (rows > 1 and (not _rows_packed(router.weight)
                                   or esv is None or getattr(esv, "exact_speculative_verify_weight", None) is None))):
             return None
-    return _PlainMoE(block, experts, bindings, rows)
+    return _PlainMoE(block, experts, bindings, rows, batched = batched)
 
 
 @contextmanager
@@ -8988,7 +9074,8 @@ class _RoutedExperts:
                 if existing is not None and any(_stock_call(p, rows) not in stock
                                                 for p in (*existing.projections[3:], existing.router)):
                     existing = None
-                plan = existing.for_rows(rows) if existing is not None else _plain_moe_plan(block, self, rows)
+                plan = (existing.for_rows(rows, batched = batched) if existing is not None else
+                        _plain_moe_plan(block, self, rows, batched = batched))
                 if plan is not None and batched:
                     plan.key += ("batch",)
                 plans[rows] = plan
