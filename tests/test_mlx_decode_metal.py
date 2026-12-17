@@ -47,6 +47,12 @@ def test_staged_prefix_fills_before_releasing_every_root(monkeypatch, after, pen
     for i in range(3):
         decode._submit(i, i + 10)
         assert events == (["fill", *((j, j + 10) for j in range(i + 1))] if pending and after and i + 1 >= after else [] if pending else [(j, j + 10) for j in range(i + 1)])
+    events, fill = [], lambda: events.append("fill")
+    fill.early, fill.ready = "lookup", "ple"
+    monkeypatch.setattr(decode.offload, "_awake", lambda: events.append("spin"))
+    monkeypatch.setattr(decode.offload, "STAGED_FILLS", SimpleNamespace(fills = [fill], held = [(1, 2)], plain_step = not pending))
+    decode.offload.read_staged()
+    assert events == ["fill", *([("lookup",)] if pending else []), ("ple",), (1, 2)]
 
 
 def _model(kernel = 4):
@@ -2591,6 +2597,31 @@ def test_fast_qwen4_hc_rows_fold_and_final_mix(spec, combine, fold, rows, monkey
         assert bool(mx.all(mx.isfinite(got[0] if combine else got)).item())
         if rows > 1:
             assert not bool(mx.array_equal(got[0][:, 0], got[0][:, -1]).item())
+
+
+@_needs_qwen4
+@pytest.mark.parametrize("staged", [False, True])
+def test_fast_qwen4_hc_attention_tail(monkeypatch, staged):
+    if not decode.nax.nax_available():
+        pytest.skip("requires Metal tensor units")
+    # The verify entry must open a staging window here, or the fold below is unreachable.
+    assert decode._staged_submit_window() or decode.mx.__version__ != "0.32.5"
+    module = _stream_read(hidden_size = 2048, lowrank = 256, quant = (8, 64))
+    module.input_mix_weight_down._unsloth_lane_verify_scopes = 1
+    modules, events = [("attn_hyper_connection", module)], []
+    forward = qwen4._QWEN4_BATCH_INVARIANT_FORWARD
+    monkeypatch.setattr(decode, "_fast_verify_held", lambda model: True)
+    monkeypatch.setattr(decode, "_VERIFY_STATE", SimpleNamespace(lane = True, serving = True))
+    monkeypatch.setattr(decode.offload, "STAGED_FILLS", SimpleNamespace(plain_step = False, submit_after = int(staged)))
+    monkeypatch.setattr(decode, "_submit", lambda *args: events.append(args))
+    x, branch, weights = [mx.random.normal((1, 4, n)).astype(mx.bfloat16) for n in (8192, 2048, 4)]
+    with decode.fused_qwen4_decode(module, _modules = modules), decode.fast_qwen4_hc(module, _modules = modules):
+        read = module._unsloth_qwen4_fast_hc_plan
+        monkeypatch.setitem(vars(module), "_unsloth_qwen4_fast_hc_plan", lambda v, f: events.append(f) or read(v, f))
+        injected = forward._inject(branch, x, weights)
+        decode._HELD_MX.async_eval(injected)
+        _assert_same(forward._hyper_connection(module, injected), read(injected, None))
+        assert events == ([(branch, x, weights), (branch, weights, x)] if staged else [(injected,), None])
 
 
 @_needs_qwen4

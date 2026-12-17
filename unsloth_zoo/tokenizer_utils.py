@@ -391,7 +391,7 @@ def _initialize_added_rows(model, old_length, new_vocab_length, pad_to_multiple_
     if is_tied: model.tie_weights()
 
     # Sparse adapters save only selected rows: replay this recipe on load instead of copying full matrices.
-    history = getattr(model, "_unsloth_gguf_added_rows", None)
+    history = getattr(model, "_unsloth_added_rows", None)
     if history is not None and new_vocab_length > old_length:
         history.append([old_rows, old_length, new_vocab_length, pad_to_multiple_of, new_token_pieces, float(interpolation)])
 

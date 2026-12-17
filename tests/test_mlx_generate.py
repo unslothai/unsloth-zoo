@@ -707,6 +707,9 @@ def test_a_text_row_hears_each_prompt_chunk_past_what_it_did_not_hear_prefilled(
     rows = {uid: _PromptProgress(tell(uid)) for uid in (5, 7)}
     _report_row_prefill(rows, _queued_row_prefill(rows, None, [batch, batch]))
     _report_row_prefill(rows, _queued_row_prefill(rows, None, [batch]))
+    batch._unsloth_prefilled = 6
+    queued, batch._unsloth_prefilled = _queued_row_prefill(rows, None, [batch]), 4   # rolled back before its report
+    _report_row_prefill(rows, queued)
     assert heard[5] == heard[7] == [(4, 9, 2)] and 3 not in heard
     assert _queued_row_prefill(rows, None, [types.SimpleNamespace(uids=[5], prompt_cache=[])]) == ()
     failing = _PromptProgress(lambda *_: 1 / 0)
@@ -2328,10 +2331,13 @@ def test_a_vision_row_hears_each_prefill_chunk_once_it_has_run(monkeypatch):
     assert session._progress == {} and session._prefilling == ()
     cancelled = session.add(GenerationRequest(prompt="ef", prompt_progress=lambda *progress: order.append(progress)))
     assert list(session.step()) == [] and session._prefilling
+    # A failing step still tells the last chunk; an unread int8 chunk is rolled back as its row fails or leaves.
+    monkeypatch.setattr(generate, "_roll_back_int8", lambda *held: order.append(held[2]))
+    held = lambda: setattr(session.generator._prompt_batch, "_unsloth_int8_held", ("checks", [], "state", {}))
     with monkeypatch.context() as failing, pytest.raises(ZeroDivisionError):
-        failing.setattr(session._cache_materializer, "next", lambda: 1 / 0) or list(session.step())
-    assert order[-1] == (4, 9, 0)
-    assert session.cancel(cancelled) and session._prefilling == ()
+        held() or failing.setattr(session._cache_materializer, "next", lambda: 1 / 0) or list(session.step())
+    assert order[-2:] == [(4, 9, 0), "state"] and held() is None
+    assert session.cancel(cancelled) and session._prefilling == () and order.pop() == order.pop() == "state"
     session.add(GenerationRequest(prompt="gh"))
     assert list(session.step()) == [] and session._prefilling == ()
 
@@ -3331,3 +3337,20 @@ def test_overlapped_prefill_leaves_an_mlx_vlm_without_ar_generate_step_alone(mon
     monkeypatch.setitem(sys.modules, "mlx_vlm.generate.dispatch", dispatch)
     zoo_generate.install_overlapped_prefill()
     assert dispatch.generate_step is own_step
+
+
+def test_a_discarded_int8_hold_forgets_qsa_verdicts_recorded_since(monkeypatch):
+    inference = pytest.importorskip("unsloth_zoo.mlx.inference")
+    from unsloth_zoo.mlx import generate
+
+    monkeypatch.setattr(inference, "_QSA_VERDICTS", {(8, 64, 16, False): True})
+    monkeypatch.setattr(inference, "_QSA_FUSED_VERDICTS", {(8, 64, 16, "bf16"): True})
+    monkeypatch.setattr(generate, "_roll_back_int8", lambda *_: None)
+    kept = generate._qsa_verdict_keys()
+    inference._QSA_VERDICTS[(4, 128, 32, False)] = True
+    inference._QSA_FUSED_VERDICTS[(8, 64, 16, "fp16")] = False
+    batch = types.SimpleNamespace(prompt_cache = [], _unsloth_prefilled = 5)
+    generate._discard_int8_hold(batch, ("checks", [], [], {"_unsloth_prefilled": 3}, kept))
+    assert inference._QSA_VERDICTS == {(8, 64, 16, False): True}
+    assert inference._QSA_FUSED_VERDICTS == {(8, 64, 16, "bf16"): True}
+    assert batch._unsloth_prefilled == 3 and batch._unsloth_discards == 1
