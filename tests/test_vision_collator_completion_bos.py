@@ -39,8 +39,8 @@ def _collator():
     try:
         processor = AutoProcessor.from_pretrained(TINY)
         config = AutoConfig.from_pretrained(TINY)
-    except OSError as e:  # Hub / network unavailable only; config or API breaks must fail
-        pytest.skip(f"{TINY} not downloadable: {e}")
+    except OSError as e:  # config or API breaks must fail
+        pytest.skip(reason = f"{TINY} not downloadable (Hub or network unavailable): {e}")
     processor.chat_template = CHAT_TEMPLATE
     model = types.SimpleNamespace(
         config = config, max_seq_length = 256,
