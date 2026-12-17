@@ -4359,7 +4359,7 @@ _GRPO_PREFIX_GROUPER_MOE_ATTRS = (
 )
 
 def grpo_prefix_grouper_model_ok(model, num_generations):
-    """The static exclusions of grpo_accumulated_loss's PrefixGrouper gate (keep the two in step): softcap
+    """Static PrefixGrouper exclusions, shared by its gate and the zero-advantage row skip: softcap
     (FlexAttention skips it), hybrid SSM and unverified MoE (decoders may not thread prefix_seg_info), and fewer
     than two generations per prompt."""
     cfg = getattr(model, "config", None)
@@ -5472,7 +5472,6 @@ def grpo_accumulated_loss(
             if (
                 not getattr(trainer, "use_vllm", False)
                 and os.environ.get("UNSLOTH_GRPO_PREFIX_GROUPER", "1").lower() not in ("0", "false", "no", "off")
-                and pixel_values is None and token_type_ids is None and mm_token_type_ids is None
                 and torch.is_tensor(advantages) and advantages.shape[0] == total_rows
                 and _grpo_pg_model_ok(
                     trainer.accelerator.unwrap_model(trainer.model, keep_fp32_wrapper = False)
@@ -5707,36 +5706,18 @@ def grpo_accumulated_loss(
         if _pg_engage and _pg_funcs:
             try:
                 _pg_build_layout, _pg_enabled_fn, _pg_verify_on, _pg_tol_ok, _PG_TOL_KILL = _pg_funcs
-                # Exclusions: softcap (FlexAttention skips it); hybrid SSM and unverified MoE
-                # (decoders may not thread prefix_seg_info).
-                _pg_cfg = getattr(unwrapped_model, "config", None)
                 # Older unsloth takes no argument.
                 try:
                     _pg_model_ok = _pg_enabled_fn(unwrapped_model)
                 except TypeError:
                     _pg_model_ok = _pg_enabled_fn()
+                from unsloth_zoo.rl_replacements import grpo_prefix_grouper_model_ok as _grpo_pg_static_ok
                 _pg_engage = (
                     _pg_model_ok
                     and pixel_values is None
                     and token_type_ids is None
                     and mm_token_type_ids is None
-                    and _pg_num_gen is not None
-                    and _pg_num_gen >= 2
-                    and not getattr(_pg_cfg, "attn_logit_softcapping", None)
-                    and not any(
-                        getattr(_pg_cfg, _pg_a, None) is not None
-                        for _pg_a in ("mamba_d_ssm", "mamba_d_state", "mamba_expand")
-                    )
-                    and (
-                        getattr(unwrapped_model, "_unsloth_prefix_grouper_moe_ok", False)
-                        or not any(
-                            getattr(_pg_cfg, _pg_a, None) is not None
-                            for _pg_a in (
-                                "num_experts", "num_experts_per_tok", "num_local_experts",
-                                "n_routed_experts", "moe_intermediate_size",
-                            )
-                        )
-                    )
+                    and _grpo_pg_static_ok(unwrapped_model, _pg_num_gen)
                 )
             except Exception:
                 _pg_engage = False
