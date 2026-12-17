@@ -1176,7 +1176,7 @@ def _dataset(n=24):
 
 def _train(tmp_path, **config_overrides):
     model, tokenizer = FastMLXModel.from_pretrained(MODEL, max_seq_length=256)
-    model = FastMLXModel.get_peft_model(model, r=8, lora_alpha=16, lora_dropout=0)
+    model = FastMLXModel.get_peft_model(model, random_state=3407, r=8, lora_alpha=16, lora_dropout=0)
     config = dict(
         per_device_train_batch_size=2,
         gradient_accumulation_steps=1,
@@ -2514,7 +2514,7 @@ def _save_lora_adapter(base_path, adapter_path):
         str(base_path), load_in_4bit=False, max_seq_length=64,
     )
     model = FastMLXModel.get_peft_model(
-        model, r=8, lora_alpha=16, target_modules=["q_proj", "v_proj"],
+        model, random_state=3407, r=8, lora_alpha=16, target_modules=["q_proj", "v_proj"],
     )
     save_lora_adapters(model, str(adapter_path))
     return adapter_path
@@ -2654,7 +2654,7 @@ def test_reload_keeps_saved_non_adapter_trainables(tmp_path):
         str(base), load_in_4bit=False, max_seq_length=64,
     )
     model = FastMLXModel.get_peft_model(
-        model, r=8, lora_alpha=16, target_modules=["q_proj", "v_proj"],
+        model, random_state=3407, r=8, lora_alpha=16, target_modules=["q_proj", "v_proj"],
     )
     # Non-adapter tensors a user legitimately trains alongside LoRA.
     aux = set()
@@ -2960,7 +2960,7 @@ def _shrunk_vlm(path, family, train_tower):
     # A zero-initialized gate or norm would cut the path under test.
     mx.save_safetensors(str(path / "model.safetensors"), {name: mx.random.normal(value.shape) * 0.02 if mx.issubdtype(value.dtype, mx.floating) and not value.any().item() else value for name, value in tree_flatten(tiny.parameters())}, {"format": "mlx"})  # noqa: E501
     model, processor = FastMLXModel.from_pretrained(str(path), load_in_4bit=False, max_seq_length=512)
-    model = FastMLXModel.get_peft_model(model, r=4, lora_alpha=8, max_seq_length=512, finetune_vision_layers=train_tower, use_gradient_checkpointing=False)  # noqa: E501
+    model = FastMLXModel.get_peft_model(model, random_state=3407, r=4, lora_alpha=8, max_seq_length=512, finetune_vision_layers=train_tower, use_gradient_checkpointing=False)  # noqa: E501
     model.set_dtype(mx.float32)
     return model.train(), processor
 
@@ -3079,7 +3079,7 @@ def test_grpo_skipped_micro_step_opens_a_window_as_a_zero_gradient(tmp_path, mon
         reward = lambda completion_ids, **_: rewarded.append(1) or [float(c[0]) * (len(rewarded) == 2) for c in completion_ids]  # noqa: E731
         monkeypatch.setattr(grpo.GRPOBatchPlan, "skipped_stats", skip)
         model, tok = FastMLXModel.from_pretrained(str(tmp_path / "tiny"), load_in_4bit=False, max_seq_length=64)
-        model = FastMLXModel.get_peft_model(model, r=4, lora_alpha=8, lora_dropout=0, max_seq_length=64)
+        model = FastMLXModel.get_peft_model(model, random_state=3407, r=4, lora_alpha=8, lora_dropout=0, max_seq_length=64)
         trainer = MLXGRPOTrainer(model, tok, [{"prompt": f"Count apples {i}."} for i in range(4)], reward_funcs=reward, args=MLXGRPOConfig(  # noqa: E501
             output_dir=str(tmp_path / f"run{len(skips)}"), max_steps=2, per_device_train_batch_size=2, num_generations=2, steps_per_generation=2, gradient_accumulation_steps=4,  # noqa: E501
             max_completion_length=2, max_seq_length=64, loss_type="dapo", beta=0.0, learning_rate=1e-3, lr_scheduler_type="constant", warmup_steps=0,  # noqa: E501
@@ -3094,6 +3094,8 @@ def test_grpo_skipped_micro_step_opens_a_window_as_a_zero_gradient(tmp_path, mon
     assert all(mx.array_equal(value, trained[1][key]).item() for key, value in skipped[1].items())
 
 
+# Every get_peft_model here pins random_state: an omitted one draws a new adapter per call in a process (#3872),
+# and these tests compare runs within one process.
 def _kept_old_logps_match_scored(monkeypatch, train, rtol=0.0, atol=0.0):
     """train() with every old log-prob scored by a forward of its own, then with first passes' kept: the same old
     log-probs wherever the second has them, bitwise, and the same losses and model within tolerance. Which deferred."""
@@ -3139,7 +3141,7 @@ def test_grpo_first_passes_keep_the_old_log_probs_a_forward_scores(tmp_path, mon
 
     def train():
         model, tok = FastMLXModel.from_pretrained(str(tmp_path / "tiny"), load_in_4bit=False, max_seq_length=128)
-        model = FastMLXModel.get_peft_model(model, r=4, lora_alpha=8, lora_dropout=0, max_seq_length=128)
+        model = FastMLXModel.get_peft_model(model, random_state=3407, r=4, lora_alpha=8, lora_dropout=0, max_seq_length=128)
         trainer = MLXGRPOTrainer(model, tok, [{"prompt": "apples " * 40 * prefix + f"Count apples {i}."} for i in range(8)], reward_funcs=lambda prompts, completion_ids, **_: [0.0 if dead and p.endswith(("1.", "3.", "5.", "7.")) else float(len(c) + c[0]) for p, c in zip(prompts, completion_ids)], args=MLXGRPOConfig(  # noqa: E501
             output_dir=str(tmp_path / "run"), max_steps=2 * spg * iterations // accum, per_device_train_batch_size=2, num_generations=2, steps_per_generation=spg, gradient_accumulation_steps=accum, num_iterations=iterations,  # noqa: E501
             max_completion_length=6, max_seq_length=128, prefix_grouper=prefix, loss_type="dapo", beta=beta, learning_rate=1e-3, lr_scheduler_type="constant", warmup_steps=0,  # noqa: E501
@@ -3238,7 +3240,7 @@ def test_grpo_first_pass_ratio_is_one_for_image_prompts(tmp_path, monkeypatch, t
             run_tower = type(model.vision_tower).__call__
             monkeypatch.setattr(type(model.vision_tower), "__call__", lambda *args, **kw: not own and calls.append("tower") or (
                 mx.concatenate([out := run_tower(*args, **kw), mx.zeros_like(out)], axis=-2)))
-        model = FastMLXModel.get_peft_model(model, r=4, lora_alpha=8, max_seq_length=1024, finetune_vision_layers=tower != "frozen")
+        model = FastMLXModel.get_peft_model(model, random_state=3407, r=4, lora_alpha=8, max_seq_length=1024, finetune_vision_layers=tower != "frozen")
         if tower == "frozen-lora":
             model.vision_tower.freeze()
         assert any(key.startswith("vision_tower") for key, _ in tree_flatten(model.trainable_parameters())) is (tower == "trained")
@@ -3292,7 +3294,7 @@ def test_compiled_vision_grpo_first_pass_ratio_is_one(tmp_path, monkeypatch, rec
         if not trainers:  # the tower as loading leaves it
             run_tower = type(model.vision_tower).__call__
             monkeypatch.setattr(type(model.vision_tower), "__call__", lambda *args, **kw: calls.append(1) or run_tower(*args, **kw))
-        trainers.append(mlx_trainer.MLXGRPOTrainer(FastMLXModel.get_peft_model(model, r=8, lora_alpha=8, lora_dropout=0, max_seq_length=1024), processor, data, processor=processor, args=mlx_trainer.MLXGRPOConfig(  # noqa: E501
+        trainers.append(mlx_trainer.MLXGRPOTrainer(FastMLXModel.get_peft_model(model, random_state=3407, r=8, lora_alpha=8, lora_dropout=0, max_seq_length=1024), processor, data, processor=processor, args=mlx_trainer.MLXGRPOConfig(  # noqa: E501
             output_dir=str(tmp_path / "out"), max_steps=2, per_device_train_batch_size=4, gradient_accumulation_steps=2, num_generations=4, num_iterations=2, max_completion_length=8, max_seq_length=1024, loss_type="dapo",  # noqa: E501
             beta=0.0, logging_steps=1, seed=3, compile=True, gradient_checkpointing=False, epsilon=1e-7, epsilon_high=1e-7, prefix_grouper=refused),  # noqa: E501
             reward_funcs=lambda completion_ids, **_: [float(len(c) + sum(c) % 7) for c in completion_ids]))
@@ -3380,7 +3382,7 @@ def test_compiled_vision_grpo_steps_match_eager(tmp_path, monkeypatch, beta, lor
     def train(compiled):
         mx.random.seed(11)
         model, processor = FastMLXModel.from_pretrained(str(checkpoint), load_in_4bit=False, max_seq_length=256)
-        model = FastMLXModel.get_peft_model(model, r=4, lora_alpha=8, max_seq_length=256) if lora else model
+        model = FastMLXModel.get_peft_model(model, random_state=3407, r=4, lora_alpha=8, max_seq_length=256) if lora else model
         trainer = mlx_trainer.MLXGRPOTrainer(model, processor, data, processor=processor, args=mlx_trainer.MLXGRPOConfig(  # noqa: E501
             output_dir=str(tmp_path / str(compiled)), max_steps=2 + (beta > 0), per_device_train_batch_size=2, num_generations=2, steps_per_generation=2, gradient_accumulation_steps=2, max_completion_length=8,  # noqa: E501
             max_seq_length=256, logging_steps=1, loss_type="grpo", beta=beta, num_iterations=1 + (beta > 0), max_grad_norm=1.0, compile=compiled, shuffle_dataset=False), reward_funcs=lambda prompts, completion_ids, **_: [float(len(c)) * (str(p).count("picture 1") + str(p).count("picture 3")) for p, c in zip(prompts, completion_ids)])  # noqa: E501
@@ -3507,7 +3509,7 @@ def test_vision_grpo_shared_prefix_matches_each_row_alone(monkeypatch, tmp_path,
     # The trainer's gated-delta kernels: rows given the prompt's state take the ops VJP.
     _undo_gated_delta_patches_after(monkeypatch)
     patch_gated_delta_vlm(), patch_gated_delta_vlm_shared(), patch_gated_delta()
-    model = FastMLXModel.get_peft_model(model, r=4, lora_alpha=8, max_seq_length=512, finetune_vision_layers=image, use_gradient_checkpointing=False)  # noqa: E501
+    model = FastMLXModel.get_peft_model(model, random_state=3407, r=4, lora_alpha=8, max_seq_length=512, finetune_vision_layers=image, use_gradient_checkpointing=False)  # noqa: E501
     for _, adapter in mlx_utils.iter_mlx_lora_modules(model):
         adapter.lora_b = mx.random.normal(adapter.lora_b.shape) * 0.05
     model.set_dtype(mx.float32)
@@ -4024,7 +4026,7 @@ def test_preference_generate_during_eval_samples_through_the_real_engine(tmp_pat
         ]
 
     model, tokenizer = FastMLXModel.from_pretrained(MODEL, max_seq_length=256)
-    model = FastMLXModel.get_peft_model(model, r=8, lora_alpha=16, lora_dropout=0)
+    model = FastMLXModel.get_peft_model(model, random_state=3407, r=8, lora_alpha=16, lora_dropout=0)
     trainer = MLXDPOTrainer(
         model=model, tokenizer=tokenizer,
         train_dataset=pairs(8), eval_dataset=pairs(3),
@@ -4075,7 +4077,7 @@ def test_neftune_noise_is_gated_out_of_the_preference_eval_forward(tmp_path):
                 for i in range(start, stop)]
 
     model, tokenizer = FastMLXModel.from_pretrained(MODEL, max_seq_length=256)
-    model = FastMLXModel.get_peft_model(model, r=8, lora_alpha=16, lora_dropout=0)
+    model = FastMLXModel.get_peft_model(model, random_state=3407, r=8, lora_alpha=16, lora_dropout=0)
     trainer = MLXORPOTrainer(
         model=model, tokenizer=tokenizer,
         train_dataset=pairs(0, 4), eval_dataset=pairs(4, 6),
