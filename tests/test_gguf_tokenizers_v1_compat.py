@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""gguf-py reads tokenizers 1.x (tokenizer.json format 2.0) through Unsloth's converter prelude, and 0.x files
-and tokenizers exactly as before."""
 import json
 import subprocess
 import sys
@@ -48,7 +46,6 @@ def _v1_post(bos_and_eos):
 
 
 def _v2_post(bos_and_eos):
-    # Shape tokenizers 1.0.0 writes (format 2.0): ids instead of SpecialToken names, seq instead of Sequence.
     single = [{"ids": [1], "type_id": 0}, {"seq": "A", "type_id": 0}]
     pair = [{"ids": [1], "type_id": 0}, {"seq": "A", "type_id": 0}, {"ids": [1], "type_id": 1}, {"seq": "B", "type_id": 1}]
     if bos_and_eos:
@@ -164,7 +161,6 @@ def test_llama_hf_vocab_accepts_rust_backend_only(monkeypatch, fast, backend, ok
     else:
         with pytest.raises(AssertionError):
             vocab.LlamaHfVocab.__new__(vocab.LlamaHfVocab).__init__()
-    # Restored after the call.
     assert transformers.AutoTokenizer.__dict__["from_pretrained"] is orig
 
 
@@ -204,7 +200,6 @@ def test_piece_normalizer_metaspace_keeps_prepend_scheme(tmp_path):
     assert write(tmp_path / "v2a", "2.0", False) is None
     install_gguf_tokenizers_v1_compat()
     assert write(tmp_path / "v2b", "2.0", False) == "first"
-    # A Metaspace already in pre_tokenizer is left alone.
     import gguf.vocab as vocab
     tok = {"pre_tokenizer": {"type": "Metaspace", "prepend_scheme": "always"}, "piece_normalizer": {"type": "Metaspace", "prepend_scheme": "first"}}
     assert vocab.json.loads(json.dumps(tok))["pre_tokenizer"] == tok["pre_tokenizer"]
@@ -212,8 +207,7 @@ def test_piece_normalizer_metaspace_keeps_prepend_scheme(tmp_path):
 
 @pytest.mark.parametrize("template", [False, True])
 def test_byte_level_post_processor_restored_for_v2(tmp_path, template):
-    # tokenizers 1.x has no ByteLevel post-processor: a Qwen-style file saves post_processor null, a Llama 3 style
-    # Sequence[ByteLevel, TemplateProcessing] saves only the template.
+    # tokenizers 1.x drops the ByteLevel post-processor: Qwen-style files save null; Llama 3 style saves only the template.
     decoder = {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False}
     v1_post = {"type": "Sequence", "processors": [dict(decoder), _v1_post(False)]} if template else dict(decoder)
     v2_post = _v2_post(False) if template else None

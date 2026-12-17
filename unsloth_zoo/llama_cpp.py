@@ -4779,8 +4779,6 @@ def _download_convert_hf_to_gguf_cached(
         except Exception as e: logger.error(f"Unsloth: Error applying gguf attribute patch: {e}", exc_info=True); raise
         _patch_stages.append(("gguf attribute guards", patched_content))
 
-        # Patch 1b: gguf-py reads tokenizer.json 2.0 (tokenizers 1.x) TemplateProcessing and accepts 1.x Rust
-        # tokenizers in LlamaHfVocab; 1.0-format files and 0.x tokenizers are read exactly as before.
         try:
             from .gguf_tokenizers_compat import patch_converter_source_for_tokenizers_v1
             patched_content = patch_converter_source_for_tokenizers_v1(patched_content)
