@@ -3371,7 +3371,7 @@ def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_
         if d < 0:
             break
         e = _match_len(p, d, q, j)
-        i_lo, j_lo = d + e, j + e
+        if i_lo == i and j_lo == j: i_lo, j_lo = d + e, j + e
         if e > anchor and j + e < len(q) and _find_run(p, q[j + e : j + e + 1], d + e + 1, d + 2 * e - anchor + 1) >= 0:
             # A repeated anchor can straddle the span's end and match further into the run: skip to the shift lining up most.
             head = q[j : j + e + 1]
@@ -3387,7 +3387,7 @@ def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_
     kind = "deleted" if deleted else "diverge"
     if deleted and i == len(p):
         # A merged id before a header can match a later turn's end: move there only if it agrees with more of the prompt's tail.
-        ends, r = [], _find_run(q, p[-anchor:], max(j - anchor + 1, 0), len(q) - anchor + 1)
+        ends, r = [], _find_run(q, p[-anchor:], j, len(q) - anchor + 1)
         while r >= 0:
             ends.append(r + anchor)
             r = _find_run(q, p[-anchor:], r + 1, len(q) - anchor + 1)
