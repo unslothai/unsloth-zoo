@@ -41,11 +41,15 @@ def _clean(monkeypatch):
         monkeypatch.delenv(name, raising = False)
     monkeypatch.setenv("UNSLOTH_MOE_SELECTIVE_DEQUANT", "0")
     monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "0")   # unset is fused auto on sm120 (no fold / kept base there)
+    # The kept base lives on the grouped_mm path; auto picks unsloth_triton on ROCm gfx1151 (no base GEMM to count).
+    monkeypatch.setenv("UNSLOTH_MOE_BACKEND", "grouped_mm")
+    MU.select_moe_backend.cache_clear()
     MU._TRITON_GROUPED_MM_POLICY.clear()
     KB.KEEP_BASE_STATS.clear()
     KB._ORDER.clear()
     GC.MOE_GC_ROUTING_STATS.clear()
     yield
+    MU.select_moe_backend.cache_clear()
     MU._TRITON_GROUPED_MM_POLICY.clear()
     assert getattr(GC._GC_ROUTING_TLS, "frame", None) is None
 
