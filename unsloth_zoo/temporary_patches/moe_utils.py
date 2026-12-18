@@ -7271,13 +7271,65 @@ def _triton_moe_tensors_on_gpu(module, hidden_states) -> bool:
     return True
 
 
+class _TritonGroupedGemmRecompute(torch.autograd.Function):
+    """GroupedGemm recompute for a frozen base: backward (dX only) calls weight_provider() instead of saving W."""
+
+    @staticmethod
+    def forward(ctx, X, W, weight_provider, m_sizes, gather_indices, topk, permute_x, permute_y,
+                config_fwd, config_dX, is_first_gemm):
+        from unsloth.kernels.moe.grouped_gemm.interface import grouped_gemm
+        ctx.weight_provider = weight_provider
+        ctx.topk, ctx.permute_x, ctx.permute_y, ctx.config_dX = topk, permute_x, permute_y, config_dX
+        ctx.rows = X.reshape(-1, X.shape[-1]).shape[0]
+        ctx.save_for_backward(m_sizes, gather_indices)
+        with torch.no_grad():
+            return grouped_gemm(
+                X=X, W=W, m_sizes=m_sizes, topk=topk, gather_indices=gather_indices, permute_x=permute_x,
+                permute_y=permute_y, autotune=False, kernel_config_fwd=config_fwd, kernel_config_bwd_dX=config_dX,
+                kernel_config_bwd_dW=None, is_first_gemm=is_first_gemm, dX_only=True,
+            )
+
+    @staticmethod
+    def backward(ctx, dY):
+        from unsloth.kernels.moe.grouped_gemm.interface import grouped_gemm_dX
+        m_sizes, gather_indices = ctx.saved_tensors
+        config = {}
+        c = ctx.config_dX
+        if c is not None:
+            config = dict(
+                use_tma_load_dy=c.use_tma_load_dy, use_tma_load_w=c.use_tma_load_w, use_tma_store=c.use_tma_store,
+                BLOCK_SIZE_M=c.BLOCK_SIZE_M, BLOCK_SIZE_N=c.BLOCK_SIZE_N, BLOCK_SIZE_K=c.BLOCK_SIZE_K,
+                num_warps=c.num_warps, num_stages=c.num_stages,
+            )
+        with torch.no_grad():
+            dX = grouped_gemm_dX(
+                dY=dY.contiguous(), W=ctx.weight_provider(), m_sizes=m_sizes.view(-1),
+                gather_indices=None if gather_indices is None else gather_indices.view(-1), topk=ctx.topk,
+                permute_x=ctx.permute_x, permute_y=ctx.permute_y, autotune=False, **config,
+            )
+        if ctx.topk > 1 and ctx.permute_x:
+            dX = dX.view(ctx.rows, ctx.topk, -1).sum(dim=1)
+        return (dX,) + (None,) * 10
+
+
+def _triton_base_grouped_gemm(X, W, weight_provider, **kwargs):
+    from unsloth.kernels.moe.grouped_gemm.interface import grouped_gemm
+    if weight_provider is None or not torch.is_grad_enabled() or not X.requires_grad or W.requires_grad:
+        return grouped_gemm(X=X, W=W, **kwargs)
+    return _TritonGroupedGemmRecompute.apply(
+        X, W, weight_provider, kwargs["m_sizes"], kwargs["gather_indices"], kwargs["topk"], kwargs["permute_x"],
+        kwargs["permute_y"], kwargs["kernel_config_fwd"], kwargs["kernel_config_bwd_dX"], kwargs["is_first_gemm"],
+    )
+
+
 def forward_triton_grouped_gemm(
     self,
     hidden_states: torch.Tensor,
     top_k_index: torch.Tensor,
     top_k_weights: torch.Tensor,
+    base_providers=None,
 ) -> torch.Tensor:
-    """Grouped-GEMM MoE forward via Triton kernels (torch.compile-compatible, mode="max-autotune")."""
+    """Triton grouped-GEMM MoE forward (torch.compile-compatible); base_providers rebuild frozen stacks in backward."""
     # This Unsloth Zoo code section is licensed under AGPL3
 
     # Tensors off the GPU run the eager loop. moe_utils.py is installed into the compiled cache as a whole file, so the
@@ -7293,7 +7345,6 @@ def forward_triton_grouped_gemm(
             return forward_native_grouped_mm(self, hidden_states, top_k_index, top_k_weights)
         return forward_native_moe_loop(self, hidden_states, top_k_index, top_k_weights)
 
-    from unsloth.kernels.moe.grouped_gemm.interface import grouped_gemm
     from unsloth.kernels.moe.autotune_cache import get_or_autotune_moe_kernels
     from unsloth_zoo.temporary_patches.moe_weight_transpose import transpose_expert_bank
 
@@ -7387,15 +7438,20 @@ def forward_triton_grouped_gemm(
     with torch.no_grad():
         token_counts_by_expert, gather_indices, offsets = moe_routing_sort(top_k_index, self.num_experts)
 
+    base_providers = base_providers or {}
+    w1_provider = base_providers.get("gate_up_proj")
     if _experts_are_input_major(self, "gate_up_proj", hidden_dim):
         w1 = transpose_expert_bank(self.gate_up_proj)
+        if w1_provider is not None:
+            w1_provider = lambda _p=w1_provider: transpose_expert_bank(_p())
     else:
         w1 = self.gate_up_proj
 
     # First grouped GEMM: gate_up projection.
-    first_gemm_output = grouped_gemm(
+    first_gemm_output = _triton_base_grouped_gemm(
         X=gemm_hidden_states,
         W=w1,
+        weight_provider=w1_provider,
         m_sizes=token_counts_by_expert,
         topk=top_k,
         gather_indices=gather_indices,
@@ -7455,14 +7511,18 @@ def forward_triton_grouped_gemm(
     ):
         down_lora = _extract_lora_weights(self.down_proj, num_experts=self.num_experts)
 
+    w2_provider = base_providers.get("down_proj")
     if _experts_are_input_major(self, "down_proj", intermediate.shape[-1]):
         w2 = transpose_expert_bank(self.down_proj)
+        if w2_provider is not None:
+            w2_provider = lambda _p=w2_provider: transpose_expert_bank(_p())
     else:
         w2 = self.down_proj
 
-    second_gemm_output = grouped_gemm(
+    second_gemm_output = _triton_base_grouped_gemm(
         X=intermediate,
         W=w2,
+        weight_provider=w2_provider,
         m_sizes=token_counts_by_expert,
         topk=top_k,
         gather_indices=gather_indices,
