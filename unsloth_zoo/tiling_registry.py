@@ -632,23 +632,59 @@ def _child(obj, name):
 pass
 
 
-def _join_tile_records(collected, before, rows):
-    """transformers 5.x output capturing records a submodule's output each time it runs, so a tiled MoE block's router
-    added one [tile_rows, E] router_logits entry per tile instead of one [rows, E] per layer. Join each call's
-    per-tile records back in row order (entries that do not split the call's rows are left as they are)."""
-    for key, records in collected.items():
-        start = before.get(key, 0)
-        new = records[start:]
+def _tile_record_sinks(module):
+    """Where a recorded submodule output of this call lands, as [(holder, key)] with holder[key] a list or tuple:
+    transformers 5.x's active collector, transformers 4.x capture wrappers assigned to `module`'s submodules for this
+    model call, and Unsloth's per-call router recorder hooks (gpt-oss) recording this thread."""
+    from unsloth_zoo.block_swap_layer_major import _capture_collector, _capture_wrapper_vars
+    sinks = []
+    collected = _capture_collector()
+    if collected:
+        sinks.extend((collected, key) for key in collected)
+    me = None
+    for mod in module.modules():
+        fn = mod.__dict__.get("forward")
+        for _ in range(8):
+            cv = _capture_wrapper_vars(fn) if fn is not None else None
+            if cv is None:
+                break
+            sinks.append((cv["collected_outputs"], cv["key"]))
+            fn = cv["orig_forward"]
+        for hook in mod._forward_hooks.values():
+            rec = getattr(hook, "_unsloth_router_recorder", None)
+            if rec is not None and isinstance(rec[1], list):
+                me = threading.get_ident() if me is None else me
+                if rec[0] is None or rec[0] == me:
+                    sinks.append(({"router_logits": rec[1]}, "router_logits"))
+    seen, out = set(), []
+    for holder, key in sinks:
+        if (id(holder), key) not in seen:
+            seen.add((id(holder), key))
+            out.append((holder, key, len(holder.get(key, ()))))
+    return out
+
+
+def _join_tile_records(sinks, rows):
+    """Output recording appends a submodule's output each time it runs, so a tiled MoE block's router added one
+    [tile_rows, E] router_logits entry per tile instead of one [rows, E] per layer. Join each call's per-tile records
+    back in row order (entries that do not split the call's rows are left as they are)."""
+    for holder, key, start in sinks:
+        records = holder.get(key, ())
+        new = list(records[start:])
         if len(new) < 2 or not all(torch.is_tensor(t) and t.dim() == 2 for t in new):
             continue
         total = sum(t.shape[0] for t in new)
         per_tile = total // rows if total % rows == 0 else 0
-        if per_tile and len(new) > per_tile and len(new) % per_tile == 0:
-            records[start:] = [torch.cat(new[j::per_tile]) for j in range(per_tile)]
+        if not (per_tile and len(new) > per_tile and len(new) % per_tile == 0):
+            continue
+        joined = [torch.cat(new[j::per_tile]) for j in range(per_tile)]
+        if isinstance(records, list):
+            records[start:] = joined
+        else:
+            holder[key] = tuple(records[:start]) + tuple(joined)
 
 
 def _run_tiled(module, state, x, n_tiles, compile_tile = False):
-    from unsloth_zoo.block_swap_layer_major import _capture_collector
     contract = state.spec.output_contract
     if _is_compiling() and not compile_tile and _floats_may_be_symbolic():
         _realize_float_attrs(module, state)
@@ -657,15 +693,14 @@ def _run_tiled(module, state, x, n_tiles, compile_tile = False):
     fn = functools.partial(_tile_fn, module, x.dim() >= 3, tuple(contract))
     if compile_tile:
         fn = _sequence_tiling._compiled_tile_fn(fn)
-    collected = None if _is_compiling() else _capture_collector()  # dynamo cannot trace ContextVar.get
-    before = {key: len(records) for key, records in collected.items()} if collected else None
+    sinks = None if _is_compiling() else _tile_record_sinks(module)  # dynamo cannot trace ContextVar.get
     out = _sequence_tiling.tiled_call(
         fn, x2,
         n_tiles = n_tiles, needs_rng = needs_rng_replay(module, state.spec),
         output_contract = _engine_contract(contract),
     )
-    if before is not None:
-        _join_tile_records(collected, before, x2.shape[0])
+    if sinks:
+        _join_tile_records(sinks, x2.shape[0])
     if torch.is_tensor(out):
         return _unflat(out, contract[0], lead)
     return tuple(_unflat(o, contract[k] if k < len(contract) else "rows", lead) for k, o in enumerate(out))
