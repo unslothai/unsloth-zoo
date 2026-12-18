@@ -4202,13 +4202,12 @@ def _warm_trees(engine: SpeculativeEngine, drafter: ContextDrafter, work: Callab
 
 
 def _warm_draft_depths(drafter: ContextDrafter, prompt: list[int], hidden: mx.array, pending: int,
-                       widest: int, tensor_units: bool) -> None:
+                       widest: int) -> None:
     context = hidden[:, -1:]
     scratch, _ = drafter.start(prompt, context, pending)
     for depth in range(1, widest + 1):
         mx.eval(drafter._block(scratch, depth))
-    # The sliding-cache stall was seen off NAX. Bound synthetic history to 4096 rows at load.
-    if tensor_units or not drafter.context_rows:
+    if not drafter.context_rows:
         return
     held = min(drafter.context_rows, _WARM_DRAFT_CONTEXT_MAX)
     scratch, _ = drafter.start(prompt, mx.broadcast_to(context, (1, held, context.shape[-1])), pending)
@@ -4254,7 +4253,7 @@ def warm_speculative_rounds(model) -> None:
             return
         # The normal warm rounds can slice a prefetched trained block and skip building the tail's shorter drafts.
         with mx.stream(engine._stream):
-            _warm_draft_depths(drafter, prompt, hidden, pending, widest, tensor_units)
+            _warm_draft_depths(drafter, prompt, hidden, pending, widest)
         for depth in range(1, widest + 1):
             plan = RoundPlan("round", rows = (RowPlan("draft", depth),), controller_depth = trained if depth > trained else 0)
             if engine._round(plan, engine._states()) is None:
