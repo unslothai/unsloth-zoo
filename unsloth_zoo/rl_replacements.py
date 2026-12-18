@@ -1644,6 +1644,8 @@ def grpo_compute_loss(
     full_batch_tokens = kwargs.get("full_batch_tokens", None)
     # Only direct callers see this fallback; the trainer always forwards an explicit value.
     use_bias_correction_kl = kwargs.get("use_bias_correction_kl", False)
+    # UNSLOTH_GRPO_KL_CAP: "clamp" (default) caps k3 at 10; "linear" continues it by its tangent; "none" is TRL (+-20 only).
+    kl_cap = kwargs.get("kl_cap", "clamp")
     # StableReinforce (Tinker): coef * KL(sampler || policy) on the sampled tokens, k1 or k3. 0 is off.
     sampler_kl_coef = kwargs.get("sampler_kl_coef", 0.0)
     sampler_kl_estimator = kwargs.get("sampler_kl_estimator", "k1")
@@ -1825,14 +1827,20 @@ def grpo_compute_loss(
     if beta != 0.0:
         # Keep expm1 finite, then cap the final KL term (TRL does not clamp).
         kl_log_ratio = torch.clamp(ref - new, min = -20.0, max = 20.0)
-        kl_i = torch.expm1(kl_log_ratio) - kl_log_ratio
+        if kl_cap == "linear" and not use_bias_correction_kl:
+            # k3(2.6108686381498756) = 10; with bias correction linear is exactly clamp, so only the plain path takes the tangent.
+            kl_x = torch.clamp(kl_log_ratio, max = 2.6108686381498756)
+            kl_i = torch.expm1(kl_x) - kl_x + 12.61086863814987 * (kl_log_ratio - kl_x)
+        else:
+            kl_i = torch.expm1(kl_log_ratio) - kl_log_ratio
         # TRL #8664: pre-clamp non-detached per-token ratio at any level, before the loss_type dispatch.
         if use_bias_correction_kl:
             # Sequence coef_1 is the mean; clamp the per-token exp (past ~88 nats inf * 0 backprops nan).
             kl_i = kl_i * (coef_1 if importance_sampling_level == "token"
                            else torch.exp(torch.clamp(ratio_log_ratio, min = -20.0, max = 20.0)))
         # Clamp after correction so a saturated KL also stops the ratio's gradient.
-        kl_i = torch.clamp(kl_i, min = -10.0, max = 10.0)
+        if kl_cap == "clamp" or (kl_cap == "linear" and use_bias_correction_kl):
+            kl_i = torch.clamp(kl_i, min = -10.0, max = 10.0)
     else:
         # Zeros with the correct shape.
         if importance_sampling_level == "sequence":
@@ -4553,7 +4561,7 @@ def grpo_fused_route_ok(kwargs, entropy_mask_on = False, rollout_logps_as_old = 
     """True when grpo_compute_loss's per-token loss is a closed form of each token's own log-prob, so the GRPO loss can
     take fused_linear_grpo_loss: every token's gradient is known in the forward. Off for GSPO (sequence-level ratio),
     VESPO, the off-policy and top-entropy-quantile masks (all read every token's log-prob or entropy first), rollout_rs,
-    the StableReinforce sampler KL (a term the fused op does not carry),
+    the StableReinforce sampler KL and a non-default UNSLOTH_GRPO_KL_CAP (terms the fused op does not carry),
     rollout logps as pi_old (clamped log ratio), a truncated support or fp32 head (other scorers), a gathered ZeRO-3
     head, a trainable head unless UNSLOTH_GRPO_FUSED_TRAINABLE_HEAD=1, a frozen head without an entropy
     bonus unless UNSLOTH_GRPO_FUSED_WITHOUT_ENTROPY=1 (nothing to save there), and float16 compute without a
@@ -4570,6 +4578,7 @@ def grpo_fused_route_ok(kwargs, entropy_mask_on = False, rollout_logps_as_old = 
         and kwargs.get("off_policy_mask_threshold", None) is None
         and kwargs.get("entropy_mask", None) is None
         and kwargs.get("rollout_rs", None) is None
+        and kwargs.get("kl_cap", "clamp") == "clamp"
         and not kwargs.get("sampler_kl_coef", 0.0)
         and not entropy_mask_on
         and not rollout_logps_as_old
@@ -5109,6 +5118,10 @@ def grpo_accumulated_loss(
         kwargs["vllm_importance_sampling_clip_min"], kwargs["vllm_importance_sampling_clip_max"] = _grpo_parse_is_clip(
             _is_clip_env, kwargs["vllm_importance_sampling_mode"],
         )
+    _kl_cap = os.environ.get("UNSLOTH_GRPO_KL_CAP", "clamp").strip().lower() or "clamp"
+    if _kl_cap not in ("clamp", "linear", "none"):
+        raise ValueError(f"Unsloth: UNSLOTH_GRPO_KL_CAP must be 'clamp', 'linear' or 'none', not {_kl_cap!r}.")
+    kwargs["kl_cap"] = _kl_cap
     # verl rollout_rs rejection (token_k3, seq_mean_k3, seq_mean_k1, ...), applied with the vLLM IS ratio.
     from unsloth_zoo.rl_replacements import grpo_parse_rollout_rs as _grpo_parse_rollout_rs
     _rollout_rs = _grpo_parse_rollout_rs(
