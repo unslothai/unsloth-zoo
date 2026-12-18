@@ -11168,6 +11168,11 @@ class FastMLXModel:
                 "all model parameters directly."
             )
             return model
+        import numbers
+        if isinstance(r, bool) or not isinstance(r, numbers.Integral) or r < 1:
+            raise ValueError(f"Unsloth: r must be a positive integer, got {r!r}.")
+        # numpy integers (a sweep config) are valid ranks; a plain int keeps the saved adapter config JSON serializable.
+        r = int(r)
         # These PEFT options choose which weights train, or how. Dropping one trains a different adapter.
         from .peft_interop import _PEFT_REJECTED_KEYS
         unsupported = [
