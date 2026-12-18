@@ -3410,8 +3410,7 @@ def _stream_merge_source(model, table_keys = None, token_tables = None):
 
 
 def _prepare_stream_save_layout(hf, entries, allow_rename):
-    """Dry-run the Transformers checkpoint conversion before sharding. A dequantized
-    export can also stream a one-to-one rename (e.g. GPT-NeoX lm_head to embed_out)."""
+    """Dry-run the checkpoint conversion; allow_rename admits one-to-one renames (GPT-NeoX lm_head -> embed_out)."""
     try:
         from transformers.core_model_loading import revert_weight_conversion
     except Exception:
@@ -3425,8 +3424,7 @@ def _prepare_stream_save_layout(hf, entries, allow_rename):
         return all(tuple(reverted[k].shape) == tuple(meta[k].shape) for k in meta)
     if not allow_rename or len(reverted) != len(entries) or len(meta) != len(entries):
         return False
-    # Require every original tensor object exactly once. Splits, fusions and even
-    # same-shaped views need a real conversion outside the streaming writer.
+    # Match by object identity, not shape: a same-shaped view such as .T is a conversion, not a rename.
     names = {id(tensor): key for key, tensor in reverted.items()}
     if any(id(meta[key]) not in names or meta[key].shape != shape or meta[key].dtype != dtype
            for key, _, dtype, _, shape in entries):
