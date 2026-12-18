@@ -158,8 +158,14 @@ _DISK_FULL_ERRNOS = frozenset(
     if code is not None
 )
 # hf_xet reports a full disk as RuntimeError text ("IO Error: No space left on device (os error 28)"), with no errno.
+# Rust's "os error N" is errno on POSIX but a Win32 code on Windows (112 ERROR_DISK_FULL, 39 ERROR_HANDLE_DISK_FULL);
+# macOS spells EDQUOT "Disc quota exceeded".
+_DISK_FULL_OS_ERRORS = frozenset((39, 112)) if sys.platform == "win32" else _DISK_FULL_ERRNOS
 _DISK_FULL_TEXT_RE = re.compile(
-    r"no space left on device|disk quota exceeded|\(os error (?:28|122)\)", re.IGNORECASE
+    r"no space left on device|dis[ck] quota exceeded|not enough space on the disk|\(os error (?:"
+    + "|".join(str(code) for code in sorted(_DISK_FULL_OS_ERRORS))
+    + r")\)",
+    re.IGNORECASE,
 )
 
 # Above allocator noise, below a thin link's per-poll volume; a hung child can't drift past it.

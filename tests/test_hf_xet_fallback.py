@@ -897,6 +897,8 @@ def test_is_retryable_download_error_classification():
         )
         assert f(xet_full, on_xet) is False, on_xet
         assert f(RuntimeError("Task error: IO Error: Disk quota exceeded (os error 122)"), on_xet) is False, on_xet
+        assert f(RuntimeError("IO Error: Disc quota exceeded (os error 69)"), on_xet) is False, on_xet
+        assert f(RuntimeError("IO Error: There is not enough space on the disk. (os error 112)"), on_xet) is False, on_xet
         # A local filesystem failure is not transport-attributable: the other transport writes there too.
         assert f(PermissionError("cache dir is read-only"), on_xet) is False, on_xet
 
