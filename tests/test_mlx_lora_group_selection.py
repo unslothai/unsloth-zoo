@@ -744,9 +744,13 @@ def test_legacy_image_validation_checks_each_row(row):
         validate_legacy_image_batch(batch)
 
 
-def test_kept_language_adapters_refuse_a_new_vision_tower_request():
-    model = _peft(_vlm())
-    with pytest.raises(TypeError, match="train_vision"):
-        _peft(model, train_vision=True)
+@pytest.mark.parametrize("reloaded", [False, True])
+def test_kept_language_adapters_refuse_a_new_tower_request(reloaded):
+    for flag in ("train_vision", "train_projector"):
+        model = _peft(_vlm(tower=_tower(merger=_GLM_MERGER)))
+        if reloaded:
+            object.__delattr__(model, "_unsloth_mlx_peft_request")
+        with pytest.raises(TypeError, match=flag):
+            _peft(model, **{flag: True})
     model = _peft(_vlm(), train_vision=True)
     _peft(model, train_vision=True)

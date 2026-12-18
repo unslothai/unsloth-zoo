@@ -44,6 +44,12 @@ def _lora(model):
     return {k: v for k, v in tree_flatten(model.parameters()) if "lora_" in k}
 
 
+def _as_reloaded(model):
+    # A reloaded adapter carries no record of the call that added it.
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    return model
+
+
 def _train(model):
     model.update(tree_unflatten([(k, mx.full(v.shape, 0.2)) for k, v in _lora(model).items()]))
 
@@ -139,7 +145,7 @@ def test_kept_moe_adapters_with_per_expert_scales_are_accepted():
 
 
 def test_kept_adapters_still_train_requested_full_modules():
-    model = _peft(llama.Model(llama.ModelArgs(**ARGS)))
+    model = _as_reloaded(_peft(llama.Model(llama.ModelArgs(**ARGS))))
     model.freeze()
     model = _peft(model, modules_to_save=["embed_tokens"])
     trainable = dict(tree_flatten(model.trainable_parameters())).keys()
@@ -158,7 +164,7 @@ def test_kept_adapters_refuse_a_qat_scheme_their_base_cannot_simulate():
 def test_kept_adapters_freeze_a_trainable_base_but_keep_earlier_full_modules():
     model = _peft(llama.Model(llama.ModelArgs(**ARGS)), modules_to_save=["embed_tokens"])
     expected = dict(tree_flatten(model.trainable_parameters())).keys()
-    model.unfreeze()
+    _as_reloaded(model).unfreeze()
     model = _peft(model)
     assert dict(tree_flatten(model.trainable_parameters())).keys() == expected
 
@@ -226,7 +232,7 @@ def test_kept_adapters_leave_frozen_full_modules_frozen():
 
 
 def test_kept_adapters_refuse_targets_they_do_not_cover():
-    model = _peft(llama.Model(llama.ModelArgs(**ARGS)), target_modules=["q_proj"])
+    model = _as_reloaded(_peft(llama.Model(llama.ModelArgs(**ARGS)), target_modules=["q_proj"]))
     for targets in (["v_proj"], ["self_attn.v_proj"]):
         with pytest.raises(TypeError, match="v_proj"):
             _peft(model, target_modules=targets)
@@ -255,7 +261,7 @@ def test_kept_adapters_keep_reloaded_auxiliary_tensors_training():
 
 @pytest.mark.parametrize("targets", [["q_proj", "lm_head"], "all-linear"])
 def test_kept_adapters_refuse_uncovered_head_and_all_linear_targets(targets):
-    model = _peft(llama.Model(llama.ModelArgs(**ARGS)), target_modules=["q_proj"])
+    model = _as_reloaded(_peft(llama.Model(llama.ModelArgs(**ARGS)), target_modules=["q_proj"]))
     with pytest.raises(TypeError, match="no adapter yet"):
         _peft(model, target_modules=targets)
 
@@ -268,3 +274,19 @@ def test_kept_adapters_accept_a_layer_local_path_they_cover():
 def test_kept_all_linear_adapters_accept_all_linear_again():
     model = _peft(llama.Model(llama.ModelArgs(**ARGS)), target_modules="all-linear")
     _peft(model, target_modules="all-linear")
+
+
+@pytest.mark.parametrize("change", [
+    dict(finetune_language_layers=False), dict(finetune_mlp_modules=False),
+    dict(target_modules=["q_proj"]), dict(modules_to_save=["embed_tokens"]), dict(finetune_last_n_layers=1),
+])
+def test_kept_adapters_refuse_any_changed_request_from_the_same_session(change):
+    model = _peft(llama.Model(llama.ModelArgs(**ARGS)))
+    with pytest.raises(TypeError, match=next(iter(change))):
+        _peft(model, **change)
+
+
+def test_recorded_request_stays_out_of_the_module_tree():
+    model = _peft(llama.Model(llama.ModelArgs(**ARGS)))
+    assert "_unsloth_mlx_peft_request" not in model.keys()
+    assert model._unsloth_mlx_peft_request["target_modules"] is None

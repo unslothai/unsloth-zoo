@@ -11404,8 +11404,35 @@ class FastMLXModel:
             if type(module).__name__.startswith(("LoRA", "DoRA"))
         ] if hasattr(model, "named_modules") else []
         has_adapters = len(kept) > 0
+        # The call that added the adapters records its request; reuse refuses any difference, like the PEFT path.
+        def _leaves(targets):
+            if isinstance(targets, str):
+                return targets
+            return sorted({str(t).rpartition(".")[2] for t in targets or ()})
+        peft_request = {
+            "target_modules": None if targets_defaulted else _leaves(_requested_target_modules),
+            "modules_to_save": _leaves(modules_to_save),
+            "finetune_language_layers": bool(finetune_language_layers),
+            "finetune_attention_modules": bool(finetune_attention_modules),
+            "finetune_mlp_modules": bool(finetune_mlp_modules),
+            "finetune_last_n_layers": finetune_last_n_layers,
+            "train_vision": bool(train_vision),
+            "train_projector": bool(train_projector),
+        }
         if has_adapters:
             _raise_on_kept_adapter_mismatch([module for _name, module in kept], lora_config)
+            recorded = getattr(model, "_unsloth_mlx_peft_request", None)
+            if isinstance(recorded, dict):
+                changed = {
+                    key: (recorded.get(key), value) for key, value in peft_request.items()
+                    if recorded.get(key) != value
+                }
+                if changed:
+                    raise TypeError(
+                        "Unsloth: Your model already has LoRA adapters. Your new parameters are different: "
+                        + ", ".join(f"{key} was {old!r}, now {new!r}" for key, (old, new) in changed.items())
+                        + ". Pass the same arguments as before, or reload the base model."
+                    )
             missing = []
             if not targets_defaulted and isinstance(target_modules, (list, tuple, set, frozenset)):
                 missing += _uncovered_language_targets(
@@ -11413,8 +11440,12 @@ class FastMLXModel:
                 ) if finetune_language_layers else []
                 missing += sorted(_cpt_lm_head_keys - {name for name, _module in kept})
             if is_vlm and (train_vision or train_projector):
-                vision_path = _resolve_vision_group(model)[2] if train_vision else None
-                projector = _resolve_projector_group(model) if train_projector else []
+                vision_owner, _attr, vision_path, vision_module = _resolve_vision_group(model)
+                projector = (
+                    _resolve_projector_group(model, vision_owner, vision_module, vision_path)
+                    if train_projector else []
+                )
+                vision_path = vision_path if train_vision else None
                 for flag, path in ((vision_flag, vision_path), ("train_projector", projector[0][2] if projector else None)):
                     if path and not any(name == path or name.startswith(f"{path}.") for name, _module in kept):
                         missing.append(f"{flag} ({path})")
@@ -11649,6 +11680,8 @@ class FastMLXModel:
 
         if not has_adapters:
             _apply_mlx_lora_initialization(model, init_lora_weights)
+            # Instance attribute, not a module-tree child: a dict assigned normally joins the parameter tree.
+            object.__setattr__(model, "_unsloth_mlx_peft_request", peft_request)
         # Adapters are invisible to a cached weight fusion.
         _disable_fused_input_projections(model)
 
