@@ -521,25 +521,33 @@ def _raise_on_kept_adapter_mismatch(modules, lora_config):
         # (in, r) for linear / embedding / conv wrappers, (experts, r, in) for switch layers.
         rank = lora_a.shape[-1] if ndim == 2 else lora_a.shape[-2] if ndim == 3 else None
         scale = getattr(module, "scale", None)
+        keep = getattr(getattr(module, "dropout", None), "_p_1", None)
         kept.add((
             rank,
             None if scale is None else _coerce_mlx_lora_scale(scale),
             type(module).__name__.startswith("DoRA"),
+            None if keep is None else 1.0 - float(keep),
         ))
-    requested = (lora_config["rank"], float(lora_config["scale"]), lora_config["use_dora"])
+    requested = (
+        lora_config["rank"], float(lora_config["scale"]), lora_config["use_dora"],
+        float(lora_config["dropout"] or 0.0),
+    )
     if any(
         (rank is not None and rank != requested[0])
         or (scale is not None and not math.isclose(scale, requested[1], rel_tol=1e-5))
         or dora != requested[2]
-        for rank, scale, dora in kept
+        or (dropout is not None and not math.isclose(dropout, requested[3], abs_tol=1e-6))
+        for rank, scale, dora, dropout in kept
     ):
-        found = ", ".join(
-            f"r={rank}, scale={scale}, use_dora={dora}" for rank, scale, dora in sorted(kept, key=str)
+        found = "; ".join(
+            f"r={rank}, scale={scale}, use_dora={dora}, lora_dropout={dropout}"
+            for rank, scale, dora, dropout in sorted(kept, key=str)
         )
         raise TypeError(
             "Unsloth: Your model already has LoRA adapters. Your new parameters are different. "
-            f"Found {found}; requested r={requested[0]}, scale={requested[1]}, use_dora={requested[2]}. "
-            "Pass the adapter's own r, lora_alpha, use_rslora and use_dora, or reload the base model."
+            f"Found {found}; requested r={requested[0]}, scale={requested[1]}, use_dora={requested[2]}, "
+            f"lora_dropout={requested[3]}. Pass the adapter's own r, lora_alpha, use_rslora, use_dora and "
+            "lora_dropout, or reload the base model."
         )
 
 
@@ -11400,25 +11408,29 @@ class FastMLXModel:
                 model._unsloth_cpt_full_module_weight_keys = _full_module_weight_keys(model, _cpt_full_specs)
             kept_full = set(getattr(model, "_unsloth_cpt_full_module_weight_keys", None) or ())
             import mlx.utils
-            trained_before = [k for k, _v in mlx.utils.tree_flatten(model.trainable_parameters())]
+            trained_before = {k for k, _v in mlx.utils.tree_flatten(model.trainable_parameters())}
             model.freeze()
             model.unfreeze(keys=["lora_a", "lora_b"], strict=False)
             _unfreeze_dora_magnitudes(model)
             _unfreeze_full_modules(_cpt_full_specs)
             modules = dict(model.named_modules())
-            if kept_full and not _cpt_full_specs:
-                for key in kept_full:
-                    module = modules.get(key.rpartition(".")[0])
-                    if module is not None:
-                        module.unfreeze(keys=[key.rpartition(".")[2]], recurse=False)
-            # Reloaded PEFT full-state modules: modules_to_save always train, the rest only if they trained before.
+            # Earlier full modules keep their own trainability: a frozen snapshot stays frozen.
+            if not _cpt_full_specs:
+                for key in kept_full & trained_before:
+                    owner, _dot, leaf = key.rpartition(".")
+                    if owner in modules:
+                        modules[owner].unfreeze(keys=[leaf], recurse=False)
+            # Reloaded PEFT full-state modules: modules_to_save always train, the rest only if their base did.
             from .utils import _full_state_base_module
+            names = {id(module): name for name, module in modules.items()}
             for path, origin in dict(getattr(model, "_unsloth_full_state_modules", None) or {}).items():
                 module = modules.get(path)
-                if module is not None and (
-                    origin == "modules_to_save" or any(k.startswith(f"{path}.") for k in trained_before)
-                ):
-                    (module if origin == "modules_to_save" else _full_state_base_module(module)).unfreeze()
+                if module is None:
+                    continue
+                target = module if origin == "modules_to_save" else _full_state_base_module(module)
+                prefix = f"{names.get(id(target), path)}."
+                if origin == "modules_to_save" or any(k.startswith(prefix) for k in trained_before):
+                    target.unfreeze()
         elif is_vlm:
             # Decide, and refuse, before anything is modified.
             _vlm_group_lora(

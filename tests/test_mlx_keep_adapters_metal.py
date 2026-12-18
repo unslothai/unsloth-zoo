@@ -199,3 +199,27 @@ def test_kept_embedding_adapters_refuse_qat():
     model.model.embed_tokens = LoRAEmbedding.from_base(model.model.embed_tokens, r=4, scale=4.0)
     with pytest.raises(ValueError, match="quantized LoRA targets"):
         _peft(model, qat_scheme="int4")
+
+
+@pytest.mark.parametrize("saved, requested", [(0.25, 0.0), (0.0, 0.1)])
+def test_kept_adapters_refuse_a_different_dropout(saved, requested):
+    model = _peft(llama.Model(llama.ModelArgs(**ARGS)), lora_dropout=saved)
+    with pytest.raises(TypeError, match="lora_dropout"):
+        _peft(model, lora_dropout=requested)
+    _peft(model, lora_dropout=saved)
+
+
+def test_kept_adapters_leave_frozen_full_modules_frozen():
+    from mlx_lm.tuner.lora import LoRALinear
+
+    model = _peft(llama.Model(llama.ModelArgs(**ARGS)))
+    model.lm_head = LoRALinear.from_base(model.lm_head, r=4, scale=4.0)
+    model._unsloth_full_state_modules = {"lm_head": "embedding_auto", "model.embed_tokens": "embedding_auto"}
+    model._unsloth_cpt_full_module_weight_keys = {"model.embed_tokens.weight"}
+    model.freeze()
+    model.unfreeze(keys=["lora_a", "lora_b"], strict=False)
+    model = _peft(model)
+    trainable = dict(tree_flatten(model.trainable_parameters()))
+    assert "lm_head.lora_a" in trainable
+    assert "lm_head.linear.weight" not in trainable
+    assert "model.embed_tokens.weight" not in trainable
