@@ -509,6 +509,137 @@ def _unfreeze_dora_magnitudes(model):
     return count
 
 
+def _is_lora_wrapper(module):
+    """An adapter wrapper by class name (LoRALinear, DoRALinear, FusedLoRALinear, ...): some base architectures carry
+    lora_a / lora_b layers of their own."""
+    name = type(module).__name__
+    return "LoRA" in name or "DoRA" in name
+
+
+def _raise_on_kept_adapter_mismatch(modules, lora_config):
+    """A second get_peft_model keeps the adapters it finds, so a different rank, scale or adapter type would be
+    silently ignored; refuse it like the PEFT path does."""
+    import mlx.core as mx
+    from .utils import _coerce_mlx_lora_scale, _infer_mlx_lora_rank
+
+    requested = (
+        lora_config["rank"], float(lora_config["scale"]), lora_config["use_dora"],
+        float(lora_config["dropout"] or 0.0),
+    )
+    kept = set()
+    for module in modules:
+        scale = getattr(module, "scale", None)
+        # An array scale (per-expert switch layers) is compared at its own precision: float16 holds 45.25483 as 45.25.
+        dtype = getattr(scale, "dtype", None)
+        wanted = requested[1] if dtype is None else float(mx.array(requested[1]).astype(dtype))
+        keep = getattr(getattr(module, "dropout", None), "_p_1", None)
+        kept.add((
+            _infer_mlx_lora_rank(module),
+            None if scale is None else _coerce_mlx_lora_scale(scale),
+            type(module).__name__.startswith("DoRA"),
+            None if keep is None else 1.0 - float(keep),
+            wanted,
+        ))
+
+    def same_rank_scale(rank, scale, wanted):
+        return ((rank is None or rank == requested[0])
+                and (scale is None or math.isclose(scale, wanted, rel_tol=1e-5)))
+
+    # An imported adapter with rank_pattern / alpha_pattern keeps several (r, scale) pairs, and none need equal the
+    # top-level pair the request names, so only a single-pair adapter is checked for rank and scale.
+    mixed = len({(rank, scale) for rank, scale, _dora, _dropout, _wanted in kept}) > 1
+    if any(
+        (not mixed and not same_rank_scale(rank, scale, wanted))
+        or dora != requested[2]
+        or (dropout is not None and not math.isclose(dropout, requested[3], abs_tol=1e-6))
+        for rank, scale, dora, dropout, wanted in kept
+    ):
+        found = "; ".join(sorted({
+            f"r={rank}, scale={scale}, use_dora={dora}, lora_dropout={dropout}"
+            for rank, scale, dora, dropout, _wanted in kept
+        }))
+        raise TypeError(
+            "Unsloth: Your model already has LoRA adapters. Your new parameters are different. "
+            f"Found {found}; requested r={requested[0]}, scale={requested[1]}, use_dora={requested[2]}, "
+            f"lora_dropout={requested[3]}. Pass the adapter's own r, lora_alpha, use_rslora, use_dora and "
+            "lora_dropout, or reload the base model."
+        )
+
+
+def _uncovered_language_targets(model, target_modules, finetune_last_n_layers=None, layer_keys=None,
+                                selected_ids=None):
+    """(missing, matched): layer-local paths a fresh wrap would adapt that carry no kept adapter, and how many paths
+    the request selects at all, matched like _resolve_lora_keys (or by each layer's default role paths)."""
+    roots = list(_mlx_language_layers(model))
+    if layer_keys is not None and len(layer_keys) != len(roots):
+        layer_keys = None
+    start = 0
+    if finetune_last_n_layers is not None and roots:
+        start = len(roots) - max(1, min(int(finetune_last_n_layers), len(roots)))
+    missing, matched = [], 0
+    for index in range(start, len(roots)):
+        wanted = set(layer_keys[index]) if layer_keys is not None else target_modules
+        layer_missing, layer_matched = _uncovered_targets(
+            [roots[index]], wanted, exact=layer_keys is not None, with_matched=True, selected_ids=selected_ids,
+        )
+        missing += layer_missing
+        matched += layer_matched
+    return sorted(set(missing)), matched
+
+
+def _uncovered_targets(roots, target_modules, skip_subtrees=(), *, exact=False, with_matched=False,
+                       include_convolutions=False, selected_ids=None):
+    specs = _mlx_lora_type_specs(include_convolutions=include_convolutions)
+    missing, matched = set(), 0
+    for root in roots:
+        modules = dict(root.named_modules())
+        for name, module in modules.items():
+            if _under_any(name, skip_subtrees):
+                continue
+            if not _is_mlx_lora_base(module, specs):
+                continue
+            # A kept wrapper's base is matched under the wrapper's own path.
+            parent_name = name.rpartition(".")[0]
+            parent = modules.get(parent_name) if name else None
+            kept = parent is not None and _is_lora_wrapper(parent)
+            path = parent_name if kept else name
+            selected = (path in target_modules) if exact else _lora_name_matches_target(path, target_modules)
+            if not selected or not _adaptable(root, name):
+                continue
+            matched += 1
+            if not kept:
+                missing.add(name)
+            elif selected_ids is not None:
+                selected_ids.add(id(parent))
+    return (sorted(missing), matched) if with_matched else sorted(missing)
+
+
+def _read_without_kept_wrappers(module, read):
+    """Call ``read(view)`` with every kept wrapper under ``module`` swapped for its base: roles are read from layer names
+    and siblings, and a wrapper hides its projection behind `linear` / `conv`, so a fresh call's view is the bare one."""
+    def base_of(child):
+        if not _is_lora_wrapper(child):
+            return None
+        return next((getattr(child, attr) for attr in ("linear", "conv", "embedding")
+                     if getattr(child, attr, None) is not None), None)
+
+    # A wrapper at the root (a tower that is one projection) is read as its base.
+    view = base_of(module) or module
+    swapped = []
+    try:
+        for name, child in list(view.named_modules()):
+            base = base_of(child) if name else None
+            if base is not None:
+                parent_path, _dot, leaf = name.rpartition(".")
+                parent = _navigate(view, parent_path) if parent_path else view
+                _set_child(parent, leaf, base)
+                swapped.append((parent, leaf, child))
+        return read(view)
+    finally:
+        for parent, leaf, child in reversed(swapped):
+            _set_child(parent, leaf, child)
+
+
 def _mlx_dora_wrapper_type(module, path):
     import mlx.nn as nn
 
@@ -9028,28 +9159,31 @@ def _raise_group_empty(flag, role, module_path, module, target_modules=None):
     )
 
 
+def _warn_text_only_towers(model, vision_flag, train_vision, train_projector, *, stacklevel):
+    """A text-only wrapper's tower still adapts, but its forward never reaches those adapters, so they never train."""
+    if not getattr(model, "_unsloth_text_only_vlm", False):
+        return
+    for flag, requested in ((vision_flag, train_vision), ("train_projector", train_projector)):
+        if requested:
+            warnings.warn(
+                f"Unsloth: {flag}=True, but this model was loaded with "
+                "text_only=True. Its vision tower is still attached, so "
+                "the flag will wrap adapters that the text-only forward "
+                "pass never reaches and never trains. Reload with "
+                f"text_only=False to train the vision path, or set "
+                f"{flag}=False.",
+                stacklevel=stacklevel,   # name `get_peft_model`'s caller
+            )
+
+
 def _vlm_group_lora(model, lora_config, target_modules, *, vision_flag,
                     train_vision, train_projector, targets_defaulted,
                     finetune_attention_modules, finetune_mlp_modules,
                     dry_run):
     """Adapt the vision tower and connector, returning what each flag selected; the `dry_run` pass is the only source of
     refusals and warnings, since raising later would leave adapters for the retry to stack on."""
-    # A text-only wrapper's tower still adapts, but its forward never reaches those adapters, so they never train.
-    if dry_run and getattr(model, "_unsloth_text_only_vlm", False):
-        for flag, requested in (
-            (vision_flag, train_vision),
-            ("train_projector", train_projector),
-        ):
-            if requested:
-                warnings.warn(
-                    f"Unsloth: {flag}=True, but this model was loaded with "
-                    "text_only=True. Its vision tower is still attached, so "
-                    "the flag will wrap adapters that the text-only forward "
-                    "pass never reaches and never trains. Reload with "
-                    f"text_only=False to train the vision path, or set "
-                    f"{flag}=False.",
-                    stacklevel=3,   # name `get_peft_model`'s caller
-                )
+    if dry_run:
+        _warn_text_only_towers(model, vision_flag, train_vision, train_projector, stacklevel=4)
     (vision_owner, vision_attr, vision_path,
      vision_module) = _resolve_vision_group(model)
     projector_path = None
@@ -11348,11 +11482,226 @@ class FastMLXModel:
                     "Train the language tower only, or use use_dora=False."
                 )
 
+        # A reloaded adapter, or this call run twice: a second wrap saves a tree that cannot be reloaded. Matched by
+        # wrapper class name, since some base architectures carry lora_a / lora_b layers of their own.
+        from .utils import iter_mlx_lora_modules
+        kept = [
+            (name, module) for name, module in iter_mlx_lora_modules(model)
+            if _is_lora_wrapper(module)
+        ] if hasattr(model, "named_modules") else []
+        has_adapters = len(kept) > 0
+        # The call that added the adapters records its request; reuse refuses any difference, like the PEFT path.
+        def _leaves(targets):
+            # Qualified names select differently from bare leaves, so they are compared as given.
+            if isinstance(targets, str):
+                return targets
+            return sorted({str(t) for t in targets or ()})
+        peft_request = {
+            "target_modules": None if targets_defaulted else _leaves(_requested_target_modules),
+            "modules_to_save": _leaves(modules_to_save),
+            "finetune_language_layers": bool(finetune_language_layers),
+            "finetune_attention_modules": bool(finetune_attention_modules),
+            "finetune_mlp_modules": bool(finetune_mlp_modules),
+            "finetune_last_n_layers": finetune_last_n_layers,
+            "train_vision": bool(train_vision),
+            "train_projector": bool(train_projector),
+        }
+        if has_adapters:
+            _raise_on_kept_adapter_mismatch([module for _name, module in kept], lora_config)
+            recorded = getattr(model, "_unsloth_mlx_peft_request", None)
+            if isinstance(recorded, dict):
+                changed = {
+                    key: (recorded.get(key), value) for key, value in peft_request.items()
+                    if recorded.get(key) != value
+                }
+                if changed:
+                    raise TypeError(
+                        "Unsloth: Your model already has LoRA adapters. Your new parameters are different: "
+                        + ", ".join(f"{key} was {old!r}, now {new!r}" for key, (old, new) in changed.items())
+                        + ". Pass the same arguments as before, or reload the base model."
+                    )
+            missing, matched = [], 0
+            # Kept wrappers the request selects; one it leaves out would otherwise train anyway.
+            selected_ids, scoped, projector = set(), [], []
+            if not finetune_language_layers:
+                # Language adapters train only when the language group is on.
+                scoped += list(_mlx_language_layers(model.language_model if is_vlm else model))
+            explicit = not targets_defaulted and isinstance(target_modules, (list, tuple, set, frozenset))
+            # On wrapped layers the all-linear walk sees each kept base as `linear`; every kept leaf is linear.
+            requested = set(target_modules or ()) | (
+                {name.rpartition(".")[2] for name, _module in kept} if _expand_all_linear else set()
+            )
+            if finetune_language_layers and (explicit or targets_defaulted):
+                language = model.language_model if is_vlm else model
+                language_missing, language_matched = _uncovered_language_targets(
+                    language, requested, finetune_last_n_layers,
+                    layer_keys=(
+                        _read_without_kept_wrappers(language, lambda view: _language_layer_keys(
+                            view, finetune_attention_modules, finetune_mlp_modules,
+                        ))
+                        if targets_defaulted else None
+                    ),
+                    selected_ids=selected_ids,
+                )
+                scoped += list(_mlx_language_layers(language))
+                missing += language_missing
+                matched += language_matched
+            if explicit:
+                missing += sorted(_cpt_lm_head_keys - {name for name, _module in kept})
+            if is_vlm and (train_vision or train_projector):
+                _warn_text_only_towers(model, vision_flag, train_vision, train_projector, stacklevel=3)
+                vision_owner, _attr, vision_path, vision_module = _resolve_vision_group(model)
+                # The same refusals a fresh call makes for a group it cannot find.
+                if train_vision and vision_module is None:
+                    _raise_vision_unresolved(vision_flag, model)
+                projector = (
+                    _resolve_projector_group(model, vision_owner, vision_module, vision_path)
+                    if train_projector else []
+                )
+                if train_projector and not projector:
+                    _raise_projector_unresolved(model, vision_path, vision_module)
+                # The projector pass adapts every linear in each connector.
+                missing += [
+                    f"{path}.{name}" if name else path
+                    for _owner, _attr, path, module in projector
+                    for name in _uncovered_targets([module], None)
+                ]
+                vision_path = vision_path if train_vision else None
+                # By identity: a tower read through a property is registered under another name.
+                kept_ids = {id(module) for _name, module in kept}
+                for flag, path, group in (
+                    (vision_flag, vision_path, vision_module if vision_path else None),
+                    ("train_projector", projector[0][2] if projector else None, projector[0][3] if projector else None),
+                ):
+                    if group is not None and not any(
+                        id(module) in kept_ids for _name, module in group.named_modules()
+                    ):
+                        missing.append(f"{flag} ({path})")
+                if train_vision and vision_module is not None and (explicit or targets_defaulted):
+                    # The tower pass adapts each named (or, by default, each role-selected) projection.
+                    nested = [attr for owner, attr, _p, _m in projector if owner is vision_module]
+                    wanted = (
+                        set(_read_without_kept_wrappers(vision_module, lambda view: _vision_projection_paths(
+                            view, finetune_attention_modules, finetune_mlp_modules, skip_subtrees=nested,
+                        )))
+                        if targets_defaulted else requested
+                    )
+                    # The default tower walk also adapts pointwise convolutions.
+                    vision_missing, vision_matched = _uncovered_targets(
+                        [vision_module], wanted, nested, exact=targets_defaulted, with_matched=True,
+                        include_convolutions=targets_defaulted, selected_ids=selected_ids,
+                    )
+                    scoped.append(vision_module)
+                    # Each enabled tower must select something, as the fresh tower pass requires.
+                    if vision_matched == 0:
+                        _raise_group_empty(
+                            vision_flag, "vision tower", vision_path, vision_module,
+                            None if targets_defaulted else target_modules,
+                        )
+                    missing += [f"{vision_path}.{name}" for name in vision_missing]
+                    matched += vision_matched
+                matched += len(projector)
+            # A request that selects nothing is refused, as a fresh call refuses it.
+            if ((explicit or targets_defaulted) and matched == 0 and not _cpt_lm_head_keys and not _cpt_full_specs
+                    and (finetune_language_layers or train_vision or train_projector)):
+                _raise_no_lora_targets(target_modules, model, _requested_target_modules)
+            if (not (finetune_language_layers or train_vision or train_projector)
+                    and not _cpt_full_specs and not _cpt_lm_head_keys):
+                if is_vlm:
+                    raise ValueError(
+                        "Unsloth: no trainable LoRA targets — every layer-group flag is off "
+                        "(finetune_language_layers=False, finetune_vision_layers=False, train_projector=False). "
+                        "Enable at least one."
+                    )
+                warnings.warn(
+                    "Unsloth: finetune_language_layers=False on a text-only model — no LoRA will be "
+                    "trained; the model has no trainable parameters.",
+                    stacklevel=2,
+                )
+            # Projectors and an lm_head adapter train whole when requested.
+            selected_ids.update(id(m) for *_rest, group in projector for _n, m in group.named_modules())
+            selected_ids.update(id(module) for name, module in kept if name in _cpt_lm_head_keys)
+            projector_ids = {id(m) for *_rest, group in projector for _n, m in group.named_modules()}
+            scoped_ids = {id(m) for root in scoped for _n, m in root.named_modules()} - projector_ids
+            extra = sorted(
+                name for name, module in kept if id(module) in scoped_ids and id(module) not in selected_ids
+            )
+            if extra:
+                missing.append(f"kept adapters outside the request: {extra[:5]}{' ...' if len(extra) > 5 else ''}")
+            if missing:
+                raise TypeError(
+                    "Unsloth: Your model already has LoRA adapters. Your new parameters are different. "
+                    f"{missing} have no adapter yet, and kept adapters are not extended. "
+                    "Pass the adapter's own target_modules and tower flags, or reload the base model."
+                )
+            if qat_scheme not in (None, False):
+                from .qat import validate_mlx_qat_targets
+                # Every kept wrapper must be one QAT can simulate (a LoRALinear over a quantized linear).
+                from mlx_lm.tuner.lora import LoRALinear
+                validate_mlx_qat_targets(
+                    [(name, module.linear if isinstance(module, LoRALinear) else module) for name, module in kept],
+                    qat_scheme,
+                )
+
         # Fast Verify's packed projections are not LoRA bases: wrap the stock layouts.
         repack = sys.modules.get(f"{__package__}.repack")
         if repack is not None:
             repack.restore_model(model)
-        if is_vlm:
+        if has_adapters:
+            print("Unsloth: Already have LoRA adapters! We shall skip this step.")
+            # The kept adapters train again, even when the model was frozen after they were added.
+            # Only the adapters (and full modules, requested now or by the call that added them) train, as on the
+            # other branches; a stock mlx-lm adapter load leaves the base trainable.
+            kept_full = set(getattr(model, "_unsloth_cpt_full_module_weight_keys", None) or ())
+            if _cpt_full_specs:
+                # Merged, not replaced: a kept full module still needs its scoped learning rate.
+                model._unsloth_cpt_full_module_weight_keys = (
+                    kept_full | _full_module_weight_keys(model, _cpt_full_specs)
+                )
+            _fix_missing_no_grad(model)
+            import mlx.utils
+            trained_before = {k for k, _v in mlx.utils.tree_flatten(model.trainable_parameters())}
+            model.freeze()
+            # Every group flag off trains no adapter, as a fresh text-only call adds none.
+            if finetune_language_layers or train_vision or train_projector or _cpt_lm_head_keys:
+                model.unfreeze(keys=["lora_a", "lora_b"], strict=False)
+                _unfreeze_dora_magnitudes(model)
+            _unfreeze_full_modules(_cpt_full_specs)
+            modules = dict(model.named_modules())
+            # Earlier full modules and reloaded auxiliary tensors keep their own trainability: a frozen snapshot
+            # stays frozen. Dict- or list-held tensors unfreeze through their nearest module ancestor.
+            reloaded = set(getattr(model, "_unsloth_reloaded_parameter_keys", None) or ())
+            owners = {"": model, **modules}
+            for key in (kept_full | reloaded) & trained_before:
+                parts = key.split(".")
+                for split in range(len(parts) - 1, -1, -1):
+                    owner = owners.get(".".join(parts[:split]))
+                    if owner is not None:
+                        owner.unfreeze(keys=[".".join(parts[split:])], recurse=False, strict=False)
+                        break
+            # Reloaded PEFT full-state modules: modules_to_save always train, the rest only if their base did.
+            from .utils import _full_state_base_module
+            names = {id(module): name for name, module in modules.items()}
+            # The base's dtype, not the kept adapters' (a float16 adapter can sit on a float32 base).
+            import mlx.core as mx
+            # Under a kept wrapper only its base (`linear` / `conv` / `embedding`) is base model.
+            wrapper_prefixes = tuple(f"{name}." for name, _module in kept)
+            base_prefixes = tuple(f"{p}{base}." for p in wrapper_prefixes for base in ("linear", "conv", "embedding"))
+            float16_model = any(
+                v.dtype == mx.float16 for k, v in mlx.utils.tree_flatten(model.parameters())
+                if not k.startswith(wrapper_prefixes) or k.startswith(base_prefixes)
+            )
+            for path, origin in dict(getattr(model, "_unsloth_full_state_modules", None) or {}).items():
+                module = modules.get(path)
+                if module is None:
+                    continue
+                target = module if origin == "modules_to_save" else _full_state_base_module(module)
+                prefix = f"{names.get(id(target), path)}."
+                if origin == "modules_to_save" or any(k.startswith(prefix) for k in trained_before):
+                    # Float32 master with a float16 output, as on reload: Adam's eps is 0 in float16.
+                    _restore_float16_full_module(target, float16_model, trainable=True)
+                    target.unfreeze()
+        elif is_vlm:
             # Decide, and refuse, before anything is modified.
             _vlm_group_lora(
                 model, lora_config, target_modules, vision_flag=vision_flag,
@@ -11528,14 +11877,22 @@ class FastMLXModel:
                 _unfreeze_dora_magnitudes(model)
             _unfreeze_full_modules(_cpt_full_specs)
 
-        _apply_mlx_lora_initialization(model, init_lora_weights)
+        if not has_adapters:
+            _apply_mlx_lora_initialization(model, init_lora_weights)
+            # Instance attribute, not a module-tree child: a dict assigned normally joins the parameter tree.
+            object.__setattr__(model, "_unsloth_mlx_peft_request", peft_request)
         # Adapters are invisible to a cached weight fusion.
         _disable_fused_input_projections(model)
 
         if qat_scheme not in (None, False):
-            from .qat import apply_mlx_qat
-            # Text-only VLMs: only the validated language tower is simulated.
-            apply_mlx_qat(model.language_model if is_vlm else model)
+            from .qat import _QAT_FLAG, apply_mlx_qat
+            # Kept adapters a previous call already put under QAT need nothing more.
+            qat_done = has_adapters and all(
+                getattr(module, _QAT_FLAG, False) for _name, module in kept if hasattr(module, "linear")
+            )
+            if not qat_done:
+                # Text-only VLMs: only the validated language tower is simulated.
+                apply_mlx_qat(model.language_model if is_vlm else model)
 
         # Gradient checkpointing: "mlx"/True -> apply; False/"none" -> skip.
         if isinstance(use_gradient_checkpointing, str):
