@@ -301,11 +301,12 @@ def _round_product(w, y) -> bool:
 
 class _WeightedUnpermute(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, y, sorted_indices, w_perm, num_tokens, top_k, out_dtype):
+    def forward(ctx, y, sorted_indices, w_perm, num_tokens, top_k, out_dtype, inv = None):
         triton, _, fwd, _, _ = _get_kernels()
         H = y.shape[1]
-        inv = torch.empty_like(sorted_indices)
-        inv.scatter_(0, sorted_indices, torch.arange(sorted_indices.numel(), device = y.device, dtype = sorted_indices.dtype))
+        if inv is None:
+            inv = torch.empty_like(sorted_indices)
+            inv.scatter_(0, sorted_indices, torch.arange(sorted_indices.numel(), device = y.device, dtype = sorted_indices.dtype))
         out = torch.empty((num_tokens, H), device = y.device, dtype = out_dtype or y.dtype)
         BLOCK_T, BLOCK_H = 8, 512
         with _launch_device(y.device):
@@ -348,10 +349,10 @@ class _WeightedUnpermute(torch.autograd.Function):
                         bwd_dw[(T,)](y, dout, sorted_indices, dw32, H, top_k, 1024,
                                      ROUND_PRODUCT = ctx.round_product, enable_fp_fusion = False)
                         dw = dw32.to(w_perm.dtype)
-                return dy, None, dw, None, None, None
+                return dy, None, dw, None, None, None, None
             except Exception as exc:
                 _disable("weighted_unpermute backward", exc)
-        return _weighted_unpermute_backward_eager(ctx, dout, y, sorted_indices, w_perm, y_dtype, top_k)
+        return _weighted_unpermute_backward_eager(ctx, dout, y, sorted_indices, w_perm, y_dtype, top_k) + (None,)
 
 
 def _weighted_unpermute_backward_eager(ctx, dout, y, sorted_indices, w_perm, y_dtype, top_k):
@@ -363,7 +364,7 @@ def _weighted_unpermute_backward_eager(ctx, dout, y, sorted_indices, w_perm, y_d
     return dy, None, dw, None, None, None
 
 
-def weighted_unpermute(permuted_output, sorted_indices, permuted_weights, num_tokens, top_k, out_dtype = None):
+def weighted_unpermute(permuted_output, sorted_indices, permuted_weights, num_tokens, top_k, out_dtype = None, inv = None):
     """out[t] = sum_k w[i] * y[i] over token t's slots, fp32 accumulate; None if Triton is unavailable."""
     if not moe_triton_kernels_available(permuted_output.device):
         return None
@@ -372,10 +373,13 @@ def weighted_unpermute(permuted_output, sorted_indices, permuted_weights, num_to
     # Odd hidden sizes are not bit-identical to eager (H == 1 reduces in warp-tree order; odd H with top_k 5/6); no MoE uses one.
     if permuted_output.shape[1] % 2 == 1:
         return None
+    if inv is not None and (inv.numel() != sorted_indices.numel() or inv.device != permuted_output.device):
+        inv = None
     try:
         return _WeightedUnpermute.apply(
             permuted_output.contiguous(), sorted_indices.contiguous(),
             permuted_weights.reshape(-1).contiguous(), int(num_tokens), int(top_k), out_dtype,
+            inv.contiguous() if inv is not None else None,
         )
     except Exception as exc:
         _disable("weighted_unpermute", exc)
