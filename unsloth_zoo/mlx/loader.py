@@ -11348,6 +11348,9 @@ class FastMLXModel:
             repack.restore_model(model)
         if has_adapters:
             print("Unsloth: Already have LoRA adapters! We shall skip this step.")
+            # The kept adapters train again, even when the model was frozen after they were added.
+            model.unfreeze(keys=["lora_a", "lora_b"], strict=False)
+            _unfreeze_dora_magnitudes(model)
         elif is_vlm:
             # Decide, and refuse, before anything is modified.
             _vlm_group_lora(

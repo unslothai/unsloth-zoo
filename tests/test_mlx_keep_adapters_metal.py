@@ -80,3 +80,13 @@ def test_base_layers_named_like_lora_still_get_adapters():
     model = _peft(model)
 
     assert "model.layers.0.self_attn.q_proj.lora_a" in _lora(model)
+
+
+@pytest.mark.parametrize("use_dora", [False, True])
+def test_kept_adapters_train_again_after_a_freeze(use_dora):
+    model = _peft(llama.Model(llama.ModelArgs(**ARGS)), use_dora=use_dora)
+    trainable = dict(tree_flatten(model.trainable_parameters())).keys()
+    model.freeze()
+    model = _peft(model, use_dora=use_dora)
+
+    assert dict(tree_flatten(model.trainable_parameters())).keys() == trainable
