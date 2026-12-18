@@ -3629,7 +3629,7 @@ def test_exact_inkling2_attn_res_edge_cases_and_fallbacks(monkeypatch):
         with monkeypatch.context() as mp:
             mp.setattr(mx.fast, "rms_norm", half); _equal(layer(x, list(blks)), ref_half)
         with monkeypatch.context() as mp:
-            mp.setattr(layer, "input_layernorm", None)
+            mp.setitem(layer, "input_layernorm", 0)
             with pytest.raises(TypeError, match = "not callable"):
                 layer(x, list(blks))
         with monkeypatch.context() as mp:
@@ -3937,7 +3937,7 @@ def test_exact_inkling2_message_controller_edge_cases_and_fallbacks(monkeypatch)
         with monkeypatch.context() as mp:
             mp.setattr(mx.fast, "rms_norm", half); _equal(sl_layer(x, list(blks), messages = msgs), ref_half)
         with monkeypatch.context() as mp:
-            mp.setattr(sl_layer, "input_layernorm", None)
+            mp.setitem(sl_layer, "input_layernorm", 0)
             with pytest.raises(TypeError, match = "not callable"):
                 sl_layer(x, list(blks), messages = msgs)
         with monkeypatch.context() as mp:
