@@ -363,11 +363,11 @@ def get_lock(target: str, timeout: Optional[int] = None) -> FileLock:
 def get_quant_type(config):
     quant_config = getattr(config, 'quantization_config', None)
     if quant_config:
-        from transformers.quantizers import AutoQuantizationConfig
         if isinstance(quant_config, dict):
             return quant_config.get('quant_method', None)
-        elif isinstance(quant_config, AutoQuantizationConfig):
-            return getattr(quant_config, 'quant_method', None)
+        # Return the enum's str value, the same string config.json stores.
+        quant_method = getattr(quant_config, 'quant_method', None)
+        return getattr(quant_method, 'value', quant_method)
     return None
 
 # Unsloth Zoo - Utilities for Unsloth
