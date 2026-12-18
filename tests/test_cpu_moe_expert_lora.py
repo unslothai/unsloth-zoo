@@ -296,10 +296,12 @@ def test_exclude_modules_drops_that_expert_stack():
                                                "model.layers.1.mlp.experts.gate_up_proj"]
 
 
-@pytest.mark.parametrize("arch", ["mixtral", "qwen3_moe"])
-def test_modules_to_save_expert_stack_trains_in_full_without_lora(arch):
+@pytest.mark.parametrize("arch,saved", [("mixtral", ["model.layers.0.mlp.experts"]),
+                                        ("qwen3_moe", ["model.layers.0.mlp.experts"]),
+                                        ("mixtral", "model.layers.0.mlp.experts")])
+def test_modules_to_save_expert_stack_trains_in_full_without_lora(arch, saved):
     # The automatic expert LoRA must not wrap a stack the caller asked to train in full (PEFT raises otherwise).
-    model = _peft(_model(arch), modules_to_save = ["model.layers.0.mlp.experts"])
+    model = _peft(_model(arch), modules_to_save = saved)
     assert sorted(_expert_wrappers(model)) == ["model.layers.1.mlp.experts.down_proj",
                                                "model.layers.1.mlp.experts.gate_up_proj"]
     full = [n for n, p in model.named_parameters() if p.requires_grad and "layers.0.mlp.experts" in n]

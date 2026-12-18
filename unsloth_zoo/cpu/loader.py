@@ -1800,6 +1800,9 @@ class FastCPUModel:
             return model
         # The caller's projection names, before any remap: they decide whether stacked experts are trained too.
         requested_targets = _DEFAULT_TARGET_MODULES if target_modules is None else target_modules
+        # PEFT iterates modules_to_save, so a bare name would be read character by character.
+        if isinstance(modules_to_save, str):
+            modules_to_save = [modules_to_save]
         # A model built by the caller (not through from_pretrained) may have imported its modeling module since.
         from . import runtime as _runtime
         _runtime.apply_cpu_security_patches()
