@@ -2413,7 +2413,7 @@ class SpeculativeEngine:
                 self.drafter.predraft(draft, mx.take(tree_hidden, path, axis = 0), walked[0], target[walked[1]])
             if not self._exact and (index_rows := tree_index_rows(self._cache)):
                 mx.async_eval(index_rows)
-            # The lattice has submitted the full rank. Its prefix slice would queue behind predraft.
+            # Full rank, already submitted by the lattice: a prefix slice would queue behind predraft.
             mx.eval(target, path, walked, drafted.rank, tree.tokens, *([] if scores is None else [scores]))
             # Read off the evaluated arrays: indexing one first would be a new op the host then waits on the GPU for.
             tokens, (count, last) = tree.tokens.tolist(), walked.tolist()

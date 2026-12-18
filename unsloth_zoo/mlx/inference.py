@@ -15176,7 +15176,6 @@ def _build_exact_verify_class(base, name, *cache_key):
         fills = getattr(offload.STAGED_FILLS, "fills", None)
         if fills and isinstance(output, mx.array):
             fills[-1].ready = output
-            # Start dequantization before encoding the rest of the tree's PLE.
             lookup = getattr(fills[-1], "lookup", None)
             if (not pending and lookup is not None
                     and getattr(_VERIFY_STATE, "tree", None) is not None):
