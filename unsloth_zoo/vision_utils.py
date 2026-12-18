@@ -2222,8 +2222,7 @@ class UnslothVisionDataCollator:
     def _apply_chat_template(self, messages, example = None, **kwargs):
         # Per-row chat_template_kwargs override the collator's, as in the text path (dataset_utils).
         row_kwargs = example.get("chat_template_kwargs") if isinstance(example, dict) else None
-        # A row's `tools` column (a list of schemas, or its JSON string) renders into the template, as SFTTrainer
-        # does for text rows; without it the model trains on tool calls with no tool definitions in the prompt.
+        # A row's `tools` (schemas or their JSON string) render into the prompt, as text SFT does.
         tools = example.get("tools") if isinstance(example, dict) else None
         if isinstance(tools, str):
             import json
