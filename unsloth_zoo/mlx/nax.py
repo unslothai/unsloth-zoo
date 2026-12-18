@@ -1756,7 +1756,7 @@ def _mlx_kernel_header(name, stop = None):
         return None
     if stop is None:
         return text
-    found = re.search(rf"^\w.*\b{stop}\s*\(", text, re.M)
+    found = re.search(rf"^[\w[].*\b{stop}\s*\(", text, re.M)
     # From the line after the previous top-level closing brace, so a template line goes with its declaration.
     return found and text[: text.index("\n", text.rfind("\n}", 0, found.start()) + 1) + 1]
 

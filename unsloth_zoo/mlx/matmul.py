@@ -599,8 +599,8 @@ def qmv_rows(x, w, scales, biases, group_size, bits, inputs = None, staged = Fal
                            kind == "inline" and scales is not None))[0]
 
 
-def _qmv_narrow(dtype, group_size, bits):
-    return bits == 8 and group_size == 64 and dtype == mx.bfloat16 and nax._nax_gpu()
+def _qmv_narrow(M, dtype, group_size, bits):
+    return bits == 8 and group_size == 64 and dtype == mx.bfloat16 and (M == 4 or nax._nax_gpu())
 
 
 @functools.lru_cache(maxsize = 256)
@@ -612,10 +612,10 @@ def _qmv_rows_launch(leading, N, dtype, group_size, bits, staged, inline = True)
         simdgroups = 2
     elif staged or N % 32:
         simdgroups = 4
-    elif M in (3, 4) and _qmv_narrow(dtype, group_size, bits):
+    elif M in (3, 4) and _qmv_narrow(M, dtype, group_size, bits):
         simdgroups = 2
         # The larger dense projections benefit from early loads. Keep the vocabulary head on its usual schedule.
-        prefetch = inline and M == 4 and 4096 <= N <= 8192
+        prefetch = inline and M == 4 and 4096 <= N <= 8192 and nax._nax_gpu()
     else:
         simdgroups = 8
     return dict(template = [("T", dtype), ("M", M), ("ROWS", -(-M // groups)), ("GROUPS", groups), ("GS", group_size),
@@ -764,7 +764,7 @@ def compile_qmv_rows(dtype, group_size, bits):
     x = mx.zeros((QMV_ROWS_STAGED_MAX, K), dtype = dtype)
     mx.eval([qmv_rows(x[:M], w, scales, biases, group_size, bits, *qmv_rows_args(x[:M], bits, kind))
              for kind in QMV_ROWS_KINDS for M in range(1, qmv_rows_most(kind) + 1)])
-    if _qmv_narrow(dtype, group_size, bits):
+    if _qmv_narrow(4, dtype, group_size, bits):
         weight = mx.quantize(mx.zeros((4096, K), dtype = dtype), group_size = group_size, bits = bits)
         mx.eval(qmv_rows(x[:4], *weight, group_size, bits))
 
@@ -786,7 +786,8 @@ _QMV_ROWS_DTYPES = {"bfloat16": mx.bfloat16, "float16": mx.float16}
 def qmv_rows_probe(dtype, group_size, bits):
     """The (probe key, `probe_qmv_rows_*` name) of one kernel: probing all 24 at once outlasts the probe timeout on M1."""
     name = f"probe_qmv_rows_{next(k for k, v in _QMV_ROWS_DTYPES.items() if v == dtype)}_{group_size}_{bits}"
-    return f"{QMV_ROWS_PROBE_KEY}:{name[len('probe_qmv_rows_'):]}", name
+    layout = ":narrow_w4" if _qmv_narrow(4, dtype, group_size, bits) and not nax._nax_gpu() else ""
+    return f"{QMV_ROWS_PROBE_KEY}{layout}:{name[len('probe_qmv_rows_'):]}", name
 
 
 def qmv_rows_probe_passed(dtype, group_size, bits):
@@ -803,7 +804,7 @@ def _probe_qmv_rows(dtype, group_size, bits):
         for M in range(1, QMV_ROWS_STAGED_MAX + 1):
             x = mx.random.normal((M, 1024), key = mx.random.key(M)).astype(dtype)
             assert qmv_rows_matches(x, w, scales, biases, group_size, bits), (dtype, group_size, bits, N, M)
-    if _qmv_narrow(dtype, group_size, bits):
+    if _qmv_narrow(4, dtype, group_size, bits):
         values = mx.random.normal((4096, 1024), key = mx.random.key(4))
         weight = mx.quantize(values.astype(dtype), group_size = group_size, bits = bits)
         assert qmv_rows_matches(x[:4], *weight, group_size, bits, kinds = ("inline",))
