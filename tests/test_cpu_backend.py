@@ -2378,5 +2378,10 @@ def test_cpu_exports_skip_a_non_main_rank(monkeypatch, tmp_path):
     monkeypatch.setattr(loader, "push_to_hub_merged", lambda *a, **k: wrote.append("hub"))
     assert loader.save_pretrained_merged(model, "user/repo", tokenizer, push_to_hub = True, is_main_process = False) is None
     assert wrote == [] and list(tmp_path.iterdir()) == []
+    monkeypatch.undo()
+    monkeypatch.setattr(loader, "_refuse_public_repo_for_private_push", lambda *a, **k: wrote.append("hub"))
+    monkeypatch.setattr(loader, "_merged_copy", lambda *a, **k: wrote.append("hub"))
+    assert loader.push_to_hub_merged(model, "user/repo", tokenizer, is_main_process = False) is None
+    assert wrote == []
     loader.save_pretrained_merged(model, str(tmp_path / "main"), tokenizer, save_method = "lora")
     assert wrote == ["adapter", "tokenizer"]

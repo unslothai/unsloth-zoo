@@ -3878,6 +3878,8 @@ def _refuse_public_repo_for_private_push(repo_id, token, private):
 def push_to_hub_merged(self, repo_id, tokenizer = None, save_method = "merged_16bit", token = None, private = None, **kwargs):
     _check_save_method(save_method)
     save_method = _merged_save_method(save_method, kwargs)
+    if not kwargs.pop("is_main_process", True):
+        return  # only the main rank uploads, as on GPU
     _refuse_public_repo_for_private_push(repo_id, token, private)
     model, _ = _merged_copy(self, save_method)
     # Branch / PR / message options shared by model and tokenizer push_to_hub on transformers 4.57 and 5.x.
