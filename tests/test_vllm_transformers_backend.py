@@ -170,8 +170,6 @@ def _linear(weight, output_sizes = None):
 
 
 def _vllm_transformers_backend_llama(hf, fused_mlp = True):
-    """vLLM's layout when the QKV fuser does not fire: q / k / v stay separate linears.
-    The GLU fuser rewrites the forward the same way, so on a compiled MLP gate / up stay separate too."""
     sd = hf.state_dict()
     root, model, layers = torch.nn.Module(), torch.nn.Module(), torch.nn.ModuleList()
     model.embed_tokens = _linear(sd["model.embed_tokens.weight"])

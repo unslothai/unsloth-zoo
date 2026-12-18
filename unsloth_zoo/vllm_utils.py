@@ -2890,7 +2890,7 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
         proj = getattr(layer.mlp, "gate_up_proj", None)
         use_fused_gate_up = _is_fused_module("gate_up_proj")
         if proj is None:
-            # Transformers backend: its GLU fuser cannot rewrite a compiled MLP forward, so gate / up stay separate.
+            # Transformers backend: GLU fuser cannot fuse a compiled MLP, so gate / up stay separate.
             get_state_dict(f"{vllm_text_model_prefix}.layers.{kk}.mlp.gate_proj", 0, state_dict, layer.mlp.gate_proj)
             get_state_dict(f"{vllm_text_model_prefix}.layers.{kk}.mlp.up_proj",   0, state_dict, layer.mlp.up_proj)
         elif use_fused_gate_up:
