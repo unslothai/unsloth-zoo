@@ -5032,8 +5032,7 @@ def _fp16_needs_bf16_modules(model):
 
 
 def _mlx_dtype(dtype):
-    """The mx dtype for a name ("float16", "torch.bfloat16", any case), a torch dtype or an mx dtype; None when it is
-    not float16, bfloat16 or float32. Compared by name: an mx dtype's == raises on anything that is not a dtype."""
+    """Compared by name: an mx dtype's == raises on anything that is not a dtype."""
     import mlx.core as mx
     supported = {"float16": mx.float16, "bfloat16": mx.bfloat16, "float32": mx.float32}
     return supported.get(str(dtype).lower().replace("torch.", "").replace("mlx.core.", ""))
@@ -9747,7 +9746,7 @@ class FastMLXModel:
         chip = mx.device_info().get("device_name", "") or ""
         bf16_supported = not chip.startswith(("Apple M1", "Apple M2"))
         target_dtype = None
-        # transformers' spelling of dtype. "auto" means the checkpoint's own, which the default below covers.
+        # "auto" is not a dtype, so the default below applies.
         torch_dtype = kwargs.pop("torch_dtype", None)
         if dtype is None and torch_dtype != "auto":
             dtype = torch_dtype

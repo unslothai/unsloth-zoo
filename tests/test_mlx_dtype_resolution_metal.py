@@ -15,8 +15,6 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
-"""MLX from_pretrained on real MLX: a bad dtype is the intended ValueError, not a TypeError from mx.Dtype.__eq__."""
-
 import pytest
 
 try:

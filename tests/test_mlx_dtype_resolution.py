@@ -15,8 +15,6 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
-"""MLX from_pretrained: dtype takes torch dtypes and any-case names like the GPU loader, and bad input is a ValueError."""
-
 import pytest
 
 
