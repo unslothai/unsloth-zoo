@@ -202,6 +202,25 @@ def test_prepadded_response_ignores_only_masked_positions(tensor, packed):
     assert (out.tolist() if tensor else out) == [expected * (2 if packed else 1)]
 
 
+@pytest.mark.parametrize("packed", [False, True])
+def test_ragged_numpy_attention_mask_keeps_only_visible_response_labels(packed):
+    # Batch-local padding leaves different widths in the next Dataset.map batch.
+    # The last visible id can also be used as padding.
+    rows = [ROW + [21], ROW + [21, 21]]
+    masks = [[1] * len(ROW) + [0], [1] * len(ROW) + [0, 0]]
+    labels = [rows[0], ROW[:4] + [-100, 81, 21, 21]]
+    expected = [[-100] * 4 + [20, 21, -100], [-100] * 5 + [81, -100, -100]]
+    data = {"input_ids": rows, "attention_mask": masks, "labels": labels}
+    if packed:
+        data = {key: [row * 2 for row in values] for key, values in data.items()}
+        data["seq_lengths"] = [[len(row)] * 2 for row in rows]
+        expected = [row * 2 for row in expected]
+    dataset = Dataset.from_dict(data).with_format("numpy")
+    result = dataset.map(_masker(), batched=True)
+    assert result.format["type"] == "numpy"
+    assert result.with_format(None)[:]["labels"] == expected
+
+
 def test_prepadded_response_intersects_existing_labels():
     batch = {
         "input_ids": [ROW + [0], ROW],
