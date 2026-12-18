@@ -120,8 +120,7 @@ def test_rl_kl_is_zero_at_lr_zero(fixture_dir, init, kind, tmp_path):
     data = Dataset.from_list([{"prompt": f"w{10 + k} w{20 + k}"} for k in range(4)])
     trainer = Trainer(model = model, reward_funcs = [_reward], processing_class = tok,
                       args = Config(**{k: v for k, v in kw.items() if k in fields}), train_dataset = data)
-    # Newer TRL copies "default" into a frozen "ref" adapter, which is the initial model by construction.
-    # Drop it so the reference runs through disable_adapter(), the path the residual snapshot fixes.
+    # Newer TRL copies "default" into a frozen "ref" adapter; drop it so the reference uses disable_adapter().
     if "ref" in model.peft_config:
         model.delete_adapter("ref")
     trainer.train()
