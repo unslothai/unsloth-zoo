@@ -1070,7 +1070,7 @@ def _unwrap_optimizer(optimizer):
 
 
 def _has_own_bf16_stochastic_rounding(optimizer, seed):
-    """Optimizers whose own update path rounds bfloat16 weights stochastically on CPU."""
+    """True if the optimizer rounds bfloat16 itself. For Muon this installs the rounding, so it is not a pure check."""
     modules = {getattr(cls, "__module__", "") or "" for cls in type(optimizer).__mro__}
     if "unsloth.optimizers.adamw_4bit" in modules:
         return True

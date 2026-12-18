@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU lora_dtype = torch.bfloat16 with Unsloth's Muon / AdamW4bit: both round bfloat16 updates stochastically
-themselves, so the adapters must stay bfloat16 instead of falling back to float32 (as for torch SGD)."""
+"""Muon and AdamW4bit round bfloat16 updates stochastically themselves, so their bfloat16 LoRA adapters must not fall back to float32."""
 
 import importlib.util
 import os
