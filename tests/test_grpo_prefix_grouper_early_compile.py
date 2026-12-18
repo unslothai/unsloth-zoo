@@ -61,10 +61,12 @@ class _Model(torch.nn.Module):
         return SimpleNamespace(logits = torch.zeros(1, input_ids.shape[-1], 2))
 
 
-def _builder(calls):
+def _builder(calls, real_masks = None):
     def build(input_ids, logits_to_keep, pad_id, num_generations, left_pad, *, apply_tokr_gate = True,
-              max_segment_cap = None):
+              max_segment_cap = None, **kwargs):
         calls.append(apply_tokr_gate)
+        if real_masks is not None:
+            real_masks.append(kwargs.get("real_mask"))
         if apply_tokr_gate:
             return None
         T = P + int((input_ids[:, -logits_to_keep:] != pad_id).sum())
@@ -94,7 +96,7 @@ def _run(model, build_calls, min_saved = 0, **overrides):
         "pixel_values": None, "token_type_ids": None, "mm_token_type_ids": None,
         "input_ids": ids, "logits_to_keep": KEEP, "max_left_pad": 0, "batch_size": G,
         "left_pad_tokens_per_prompt": torch.zeros(G, dtype = torch.long),
-        "_pg_warm_src": (ids, torch.zeros(G, dtype = torch.long), G * ids.shape[1]),
+        "_pg_warm_src": (ids, torch.zeros(G, dtype = torch.long), G * ids.shape[1], None),
         "autocaster": contextlib.nullcontext(), "UNSLOTH_ENABLE_LOGGING": False,
     }
     ns.update(overrides)
@@ -194,3 +196,14 @@ def test_early_forward_keeps_the_rng_stream():
     model.forward = forward
     _run(model, calls, unwrapped_model = model)
     torch.testing.assert_close(torch.rand(3), want)
+
+
+def test_early_forward_layout_keeps_real_pad_id_tokens():
+    model, calls, masks = _Model(), [], []
+    ids = _ids()
+    real = torch.ones(ids.shape, dtype = torch.bool)
+    _run(model, calls, _pg_funcs = (_builder(calls, masks), lambda model = None: True, lambda: True, lambda: 0.7, 5.0),
+         _pg_warm_src = (ids, torch.zeros(G, dtype = torch.long), G * ids.shape[1], real))
+    assert len(masks) == 2 and masks[0] is None
+    assert masks[1] is real
+    assert len(model.pg_calls) == 1

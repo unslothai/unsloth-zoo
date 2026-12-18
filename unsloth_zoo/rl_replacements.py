@@ -5489,7 +5489,11 @@ def grpo_accumulated_loss(
         # Taken before the zero-advantage row skip: the early compile below judges the whole micro-batch.
         _pg_warm_src = None
         if pixel_values is None:   # text only: vision paths have no left-pad counts here
-            _pg_warm_src = (input_ids, left_pad_tokens_per_prompt, -(-total_rows // max(B, 1)) * input_ids.shape[1])
+            # Warm-up needs the real-token mask the main build uses.
+            _pg_warm_real = attention_mask.to(torch.bool) if (pad_eos_rows is not None or prompt_real_mask is not None) \
+                and torch.is_tensor(attention_mask) else None
+            _pg_warm_src = (input_ids, left_pad_tokens_per_prompt, -(-total_rows // max(B, 1)) * input_ids.shape[1],
+                            _pg_warm_real)
         # Skip zero-advantage rows (beta = 0, no entropy). Off for vision, rollout-logps pi_old, DeepSpeed /
         # FSDP (collective forwards), random forwards (masks shift), per-expert MoE layouts (None grads change AdamW).
         # cispo / sapo / vespo: per-token loss is A times a finite weight, so loss and grad are 0 at A = 0.
@@ -5587,6 +5591,7 @@ def grpo_accumulated_loss(
             if pixel_values is None:
                 left_pad_tokens_per_prompt = _rows(left_pad_tokens_per_prompt)
                 pad_eos_rows = _rows(pad_eos_rows)
+                prompt_real_mask = _rows(prompt_real_mask)
             if kwargs.get("sample_weight", None) is not None:
                 kwargs["sample_weight"] = _rows(kwargs["sample_weight"])
             total_rows = input_ids.shape[0]
@@ -5846,10 +5851,11 @@ def grpo_accumulated_loss(
         ):
             _pg_warm = None
             try:
-                _pg_warm_ids, _pg_warm_lp, _pg_warm_cap = _pg_warm_src
+                _pg_warm_ids, _pg_warm_lp, _pg_warm_cap, _pg_warm_real = _pg_warm_src
                 _pg_warm = _pg_build_layout(
                     _pg_warm_ids, logits_to_keep, _pg_pad_id, _pg_num_gen, _pg_warm_lp,
                     apply_tokr_gate = False, max_segment_cap = _pg_sw,
+                    **({} if _pg_warm_real is None else {"real_mask": _pg_warm_real}),
                 )
                 _pg_warm_T = None if _pg_warm is None else int(_pg_warm.flat_ids.shape[1])
                 if _pg_warm_T is not None and _pg_warm_T <= _pg_warm_cap:
@@ -6308,9 +6314,12 @@ def grpo_accumulated_loss(
                         with torch.no_grad():
                             _pg_ref = _pg_grad_forward()
                         _pg_W2 = logits_to_keep + max_left_pad
+                        # Kept pad-id EOS tokens are real: compare them too.
                         _pg_cm = create_completion_attention_mask(
                             input_ids[:, -_pg_W2:], left_pad_tokens_per_prompt, max_left_pad,
                             trainer.processing_class.pad_token_id,
+                            eos_rows = pad_eos_rows,
+                            real_mask = None if prompt_real_mask is None else prompt_real_mask[:, -_pg_W2:],
                         ).float()
                         _pg_a = _pg_ref[:, -_pg_W2:].float()
                         _pg_b = _pack_result.detach()[:, -_pg_W2:].float()
