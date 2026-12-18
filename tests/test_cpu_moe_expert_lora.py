@@ -308,6 +308,17 @@ def test_modules_to_save_expert_stack_trains_in_full_without_lora(arch, saved):
     assert full and all(".modules_to_save." in n for n in full)
 
 
+@pytest.mark.parametrize("arch", ["mixtral", "qwen3_moe"])
+@pytest.mark.parametrize("targets", [ALL, "all-linear"])
+@pytest.mark.parametrize("blocker", [{"lora_dropout": 0.1}, {"use_dora": True}])
+def test_every_expert_stack_saved_with_param_wrapper_blocker(arch, targets, blocker):
+    model = _peft(_model(arch), target_modules = targets, modules_to_save = ["experts"], **blocker)
+    assert not _expert_wrappers(model)
+    full = {n.split(".modules_to_save.")[0] for n, p in model.named_parameters()
+            if p.requires_grad and ".modules_to_save." in n}
+    assert full == {f"base_model.model.model.layers.{i}.mlp.experts" for i in (0, 1)}
+
+
 @pytest.mark.parametrize("init", ["pissa", "olora", "orthogonal"])
 def test_svd_style_inits_keep_experts_frozen_instead_of_raising(init, capsys):
     model = _peft(_model("mixtral"), init_lora_weights = init)

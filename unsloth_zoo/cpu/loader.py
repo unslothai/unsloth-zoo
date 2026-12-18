@@ -1879,7 +1879,11 @@ class FastCPUModel:
                 expert_parameters = expert_parameters or _moe_expert_target_parameters(
                     model, sorted(_MOE_MLP_LEAVES), None if replicated else layer_filter, layers_pattern,
                     kwargs.get("exclude_modules"), modules_to_save)
-            if isinstance(target_modules, list) and expert_parameters and blockers:
+            # Stacks kept out of the automatic LoRA by modules_to_save still need the bare MLP leaves qualified below.
+            frozen_stacks = expert_parameters or (blockers and _moe_expert_target_parameters(
+                model, sorted(_MOE_MLP_LEAVES), None if replicated else layer_filter, layers_pattern,
+                kwargs.get("exclude_modules")))
+            if isinstance(target_modules, list) and frozen_stacks and blockers:
                 # The stacks stay frozen, but PEFT's transformers v5 MoE conversion would map the bare MLP
                 # leaves back onto them (a ParamWrapper that rejects lora_dropout / DoRA). Keep only the
                 # real dense / shared projections, as parent-qualified suffixes so layer filters still work.
@@ -1887,7 +1891,7 @@ class FastCPUModel:
                 if not target_modules:
                     raise ValueError(
                         f"Unsloth: {', '.join(blockers)} cannot apply to the stacked MoE expert weights "
-                        f"{expert_parameters}, and target_modules names nothing else to train. Drop "
+                        f"{frozen_stacks}, and target_modules names nothing else to train. Drop "
                         f"{'it' if len(blockers) == 1 else 'them'} to train the experts, or add attention modules.")
             if expert_parameters and blockers:
                 _print(f"{', '.join(blockers)} cannot apply to the stacked MoE expert weights "
