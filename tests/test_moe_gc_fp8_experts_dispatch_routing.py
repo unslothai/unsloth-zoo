@@ -35,11 +35,11 @@ from unsloth_zoo.gradient_checkpointing import (
 
 modeling = pytest.importorskip("transformers.models.olmoe.modeling_olmoe")
 if not hasattr(modeling, "OlmoeExperts"):
-    pytest.skip("transformers < 5 keeps OLMoE experts in an nn.ModuleList", allow_module_level = True)
+    pytest.skip(reason = "transformers < 5 keeps OLMoE experts in an nn.ModuleList", allow_module_level = True)
 try:
     from transformers.integrations.finegrained_fp8 import ALL_FP8_EXPERTS_FUNCTIONS
 except ImportError:
-    pytest.skip("this transformers has no FP8 experts interface", allow_module_level = True)
+    pytest.skip(reason = "this transformers has no FP8 experts interface", allow_module_level = True)
 from unsloth_zoo.temporary_patches import moe_utils_fp8 as fp8
 
 T, H, I, E, K = 24, 8, 8, 6, 2
