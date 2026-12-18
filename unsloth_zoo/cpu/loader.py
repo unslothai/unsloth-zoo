@@ -1643,8 +1643,6 @@ class FastCPUModel:
     ):
         from peft import LoraConfig, PeftModel, get_peft_model
 
-        # {} is the GPU loader's default for "no LoftQ"; only a real config counts.
-        loftq_config = loftq_config or None
         # LoRA specifies QAT here. Apply the same CPU check before touching even a reloaded adapter.
         if "qat_scheme" in kwargs:
             _pop_gpu_loader_kwargs({"qat_scheme": kwargs["qat_scheme"]})
@@ -1713,7 +1711,8 @@ class FastCPUModel:
                 kwargs.get("exclude_modules"))
             blockers = ([f"lora_dropout = {lora_dropout}"] if lora_dropout else []) + \
                 [f"{key} = {kwargs[key]!r}" for key in _PARAM_WRAPPER_BLOCKERS if kwargs.get(key)]
-            if init_lora_weights not in (True, False, "gaussian") or loftq_config is not None:
+            # PEFT ignores loftq_config unless init_lora_weights = "loftq", so the init alone decides.
+            if init_lora_weights not in (True, False, "gaussian"):
                 blockers.append(f"init_lora_weights = {init_lora_weights!r}")
             if replicated:
                 blockers.append("layer_replication with layers_to_transform")
