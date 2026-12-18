@@ -272,6 +272,24 @@ def test_dora_keeps_experts_frozen_instead_of_raising(capsys):
     assert any(getattr(m, "use_dora", {}).get("default") for m in model.modules())
 
 
+@pytest.mark.parametrize("loftq_config", [{}, {"loftq_bits": 4, "loftq_iter": 1}])
+def test_loftq_config_without_loftq_init_still_trains_experts(loftq_config, capsys):
+    # {} is the GPU default, and PEFT drops any loftq_config unless init_lora_weights = "loftq".
+    model = _peft(_model("mixtral"), loftq_config = loftq_config)
+    assert sorted(_expert_wrappers(model))
+    assert "will NOT be trained" not in capsys.readouterr().out
+
+
+def test_loftq_init_says_experts_are_not_trained(capsys, monkeypatch):
+    pytest.importorskip("scipy")  # LoraConfig refuses init_lora_weights = "loftq" without it
+    from peft.tuners.lora.layer import LoraLayer
+    # Older PEFT runs the dense LoftQ init on CUDA; only the expert blocker is under test.
+    monkeypatch.setattr(LoraLayer, "loftq_init", lambda self, *args, **kwargs: None)
+    model = _peft(_model("mixtral"), init_lora_weights = "loftq", loftq_config = {"loftq_bits": 4, "loftq_iter": 1})
+    assert not _expert_wrappers(model)
+    assert "will NOT be trained" in capsys.readouterr().out
+
+
 def test_exclude_modules_drops_that_expert_stack():
     model = _peft(_model("mixtral"), exclude_modules = ["model.layers.0.mlp.experts"])
     assert sorted(_expert_wrappers(model)) == ["model.layers.1.mlp.experts.down_proj",

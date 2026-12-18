@@ -1856,7 +1856,8 @@ class FastCPUModel:
                 kwargs.get("exclude_modules"))
             blockers = ([f"lora_dropout = {lora_dropout}"] if lora_dropout else []) + \
                 [f"{key} = {kwargs[key]!r}" for key in _PARAM_WRAPPER_BLOCKERS if kwargs.get(key)]
-            if init_lora_weights not in (True, False, "gaussian") or loftq_config is not None:
+            # PEFT ignores loftq_config unless init_lora_weights = "loftq", so the init alone decides.
+            if init_lora_weights not in (True, False, "gaussian"):
                 blockers.append(f"init_lora_weights = {init_lora_weights!r}")
             if replicated:
                 blockers.append("layer_replication with layers_to_transform")
