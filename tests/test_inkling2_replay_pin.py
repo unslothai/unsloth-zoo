@@ -1,3 +1,19 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 """Inkling 2 NF4 experts: the checkpoint replay keeps its dequantized stacks for the backward by default on the GPUs
 listed in INKLING2_REPLAY_PIN_CAPABILITIES (UNSLOTH_MOE_GC_REPLAY_PIN unset), only when the fused NF4 grouped GEMM
 would decline the call; UNSLOTH_MOE_GC_REPLAY_PIN=0 is the kill switch. CPU only: devices, capability and the fused
@@ -58,13 +74,13 @@ def test_inkling2_declares_sm89_only():
 def test_patch_sets_the_class_flag():
     from unsloth_zoo.temporary_patches.inkling2 import patch_inkling2_moe_experts
 
-    try:
-        from transformers.models.inkling2.modeling_inkling2 import Inkling2Experts
-    except Exception:
-        pytest.skip("transformers without Inkling 2")
+    modeling = pytest.importorskip(
+        "transformers.models.inkling2.modeling_inkling2", reason = "Inkling 2 needs transformers >= 5.24"
+    )
+    Inkling2Experts = modeling.Inkling2Experts
     patch_inkling2_moe_experts()
     if not callable(getattr(Inkling2Experts, "_apply_gate", None)):
-        pytest.skip("Inkling 2 experts layout changed upstream (left unpatched)")
+        pytest.skip(reason = "Inkling 2 experts have no _apply_gate, so patch_inkling2_moe_experts leaves them unpatched")
     assert Inkling2Experts._unsloth_replay_pin_capabilities == INKLING2_REPLAY_PIN_CAPABILITIES
 
 
