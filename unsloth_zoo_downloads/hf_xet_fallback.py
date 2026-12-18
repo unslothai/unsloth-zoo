@@ -157,6 +157,10 @@ _DISK_FULL_ERRNOS = frozenset(
     code for code in (getattr(errno, name, None) for name in ("ENOSPC", "EDQUOT"))
     if code is not None
 )
+# hf_xet reports a full disk as RuntimeError text ("IO Error: No space left on device (os error 28)"), with no errno.
+_DISK_FULL_TEXT_RE = re.compile(
+    r"no space left on device|disk quota exceeded|\(os error (?:28|122)\)", re.IGNORECASE
+)
 
 # Above allocator noise, below a thin link's per-poll volume; a hung child can't drift past it.
 _RSS_PROGRESS_EPSILON = 4 * 1024 * 1024
@@ -1725,6 +1729,10 @@ def _is_retryable_download_error(exc: BaseException, *, on_xet: bool) -> bool:
     # Disk full or quota cannot be helped by another transport; errno is read defensively, since an AttributeError here
     # would turn the report into a crashed verdict that spends the budget
     if isinstance(exc, OSError) and getattr(exc, "errno", None) in _DISK_FULL_ERRNOS:
+        return False
+    # The same from hf_xet, which only says so in the message: HTTP would refill the same disk, then the caller's
+    # normal load a third time.
+    if _DISK_FULL_TEXT_RE.search(str(exc)):
         return False
     # 5xx, 408 and 429 are transient; other 4xx such as 401, 403, 404, 416 are deterministic
     status = getattr(getattr(exc, "response", None), "status_code", None)
