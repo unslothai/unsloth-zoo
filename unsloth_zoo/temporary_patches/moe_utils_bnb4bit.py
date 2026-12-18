@@ -22,6 +22,7 @@ and quantize those parameters and route the experts forward through the
 standard backend after on-the-fly dequantization.
 """
 
+import functools
 import os
 import re
 import types
@@ -424,6 +425,22 @@ def forward_moe_backend_bnb4bit(self, hidden_states, top_k_index, top_k_weights)
     elif backend == "unsloth_triton" and not _gate_up_is_interleaved(self):
         _log_moe_bnb4bit_backend_once(self, "Unsloth: MoE bnb4bit using dequantize-plus-Triton grouped GEMM.")
         forward_fn = forward_triton_grouped_gemm
+        # UNSLOTH_MOE_RECOMPUTE=1: backward dequantizes the stacks again instead of saving them, as on grouped_mm. Off
+        # by default here: on gfx1151 it cut 4-bit MoE peak memory 25 to 38% but cost 1 to 5% step time.
+        if (
+            torch.is_grad_enabled()
+            and os.environ.get("UNSLOTH_MOE_RECOMPUTE") == "1"
+            and _moe_recompute_enabled(self.gate_up_proj, dtype=target_dtype)
+            and _moe_recompute_enabled(self.down_proj, dtype=target_dtype)
+        ):
+            gate_up_src, down_src = self.gate_up_proj, self.down_proj
+            forward_fn = functools.partial(
+                forward_triton_grouped_gemm,
+                base_providers={
+                    "gate_up_proj": lambda: _dequantize_bnb4bit_expert_weights(gate_up_src, target_dtype),
+                    "down_proj": lambda: _dequantize_bnb4bit_expert_weights(down_src, target_dtype),
+                },
+            )
     else:
         _log_moe_bnb4bit_backend_once(self, "Unsloth: MoE bnb4bit using dequantize-plus-native_torch loop.")
         forward_fn = forward_native_moe_loop
