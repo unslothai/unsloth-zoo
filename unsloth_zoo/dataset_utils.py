@@ -1614,7 +1614,9 @@ def train_on_responses_only(
         for key in _response_loss_masks:
             masks = examples.get(key) if hasattr(examples, "get") else None
             if masks is None: continue
-            if key == "attention_mask" and getattr(masks, "ndim", 2) != 2: continue
+            if key == "attention_mask" and getattr(masks, "ndim", 2) != 2:
+                # Datasets returns unequal-length NumPy masks as a 1-D object array of token rows.
+                if masks.ndim != 1 or getattr(getattr(masks, "dtype", None), "kind", None) != "O": continue
             if hasattr(masks, "tolist"): masks = masks.tolist()
             for labels, mask in zip(result["labels"], masks):
                 if mask is None: continue
