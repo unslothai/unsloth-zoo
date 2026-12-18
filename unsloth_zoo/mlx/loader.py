@@ -11394,13 +11394,21 @@ class FastMLXModel:
         if has_adapters:
             print("Unsloth: Already have LoRA adapters! We shall skip this step.")
             # The kept adapters train again, even when the model was frozen after they were added.
+            # Only the adapters (and full modules, requested now or by the call that added them) train, as on the
+            # other branches; a stock mlx-lm adapter load leaves the base trainable.
+            if _cpt_full_specs:
+                model._unsloth_cpt_full_module_weight_keys = _full_module_weight_keys(model, _cpt_full_specs)
+            kept_full = set(getattr(model, "_unsloth_cpt_full_module_weight_keys", None) or ())
+            model.freeze()
             model.unfreeze(keys=["lora_a", "lora_b"], strict=False)
             _unfreeze_dora_magnitudes(model)
-            model._unsloth_cpt_full_module_weight_keys = (
-                _full_module_weight_keys(model, _cpt_full_specs)
-                if _cpt_full_specs else set()
-            )
             _unfreeze_full_modules(_cpt_full_specs)
+            if kept_full and not _cpt_full_specs:
+                modules = dict(model.named_modules())
+                for key in kept_full:
+                    module = modules.get(key.rpartition(".")[0])
+                    if module is not None:
+                        module.unfreeze(keys=[key.rpartition(".")[2]], recurse=False)
         elif is_vlm:
             # Decide, and refuse, before anything is modified.
             _vlm_group_lora(
@@ -11583,9 +11591,14 @@ class FastMLXModel:
         _disable_fused_input_projections(model)
 
         if qat_scheme not in (None, False):
-            from .qat import apply_mlx_qat
-            # Text-only VLMs: only the validated language tower is simulated.
-            apply_mlx_qat(model.language_model if is_vlm else model)
+            from .qat import _QAT_FLAG, apply_mlx_qat
+            # Kept adapters a previous call already put under QAT need nothing more.
+            qat_done = has_adapters and all(
+                getattr(module, _QAT_FLAG, False) for _name, module in kept if hasattr(module, "linear")
+            )
+            if not qat_done:
+                # Text-only VLMs: only the validated language tower is simulated.
+                apply_mlx_qat(model.language_model if is_vlm else model)
 
         # Gradient checkpointing: "mlx"/True -> apply; False/"none" -> skip.
         if isinstance(use_gradient_checkpointing, str):

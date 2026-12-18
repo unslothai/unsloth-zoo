@@ -153,3 +153,19 @@ def test_kept_adapters_refuse_a_qat_scheme_their_base_cannot_simulate():
     model = _peft(model)
     with pytest.raises(ValueError, match="requests 8-bit"):
         _peft(model, qat_scheme="int8")
+
+
+def test_kept_adapters_freeze_a_trainable_base_but_keep_earlier_full_modules():
+    model = _peft(llama.Model(llama.ModelArgs(**ARGS)), modules_to_save=["embed_tokens"])
+    expected = dict(tree_flatten(model.trainable_parameters())).keys()
+    model.unfreeze()
+    model = _peft(model)
+    assert dict(tree_flatten(model.trainable_parameters())).keys() == expected
+
+
+def test_kept_qat_adapters_accept_the_same_request_again():
+    model = llama.Model(llama.ModelArgs(**ARGS))
+    nn.quantize(model, group_size=32, bits=4)
+    model = _peft(_peft(model, qat_scheme="int4"), qat_scheme="int4")
+    assert all(getattr(m, "_unsloth_mlx_qat_active", False)
+               for _n, m in model.named_modules() if type(m).__name__ == "LoRALinear")
