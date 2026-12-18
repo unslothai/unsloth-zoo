@@ -157,9 +157,7 @@ _DISK_FULL_ERRNOS = frozenset(
     code for code in (getattr(errno, name, None) for name in ("ENOSPC", "EDQUOT"))
     if code is not None
 )
-# hf_xet reports a full disk as RuntimeError text ("IO Error: No space left on device (os error 28)"), with no errno.
-# Rust's "os error N" is errno on POSIX but a Win32 code on Windows (112 ERROR_DISK_FULL, 39 ERROR_HANDLE_DISK_FULL);
-# macOS spells EDQUOT "Disc quota exceeded".
+# hf_xet gives no errno, only text: on Windows "os error N" is a Win32 code (112, 39); macOS says "Disc quota".
 _DISK_FULL_OS_ERRORS = frozenset((39, 112)) if sys.platform == "win32" else _DISK_FULL_ERRNOS
 _DISK_FULL_TEXT_RE = re.compile(
     r"no space left on device|dis[ck] quota exceeded|not enough space on the disk|\(os error (?:"
@@ -1736,8 +1734,6 @@ def _is_retryable_download_error(exc: BaseException, *, on_xet: bool) -> bool:
     # would turn the report into a crashed verdict that spends the budget
     if isinstance(exc, OSError) and getattr(exc, "errno", None) in _DISK_FULL_ERRNOS:
         return False
-    # The same from hf_xet, which only says so in the message: HTTP would refill the same disk, then the caller's
-    # normal load a third time.
     if _DISK_FULL_TEXT_RE.search(str(exc)):
         return False
     # 5xx, 408 and 429 are transient; other 4xx such as 401, 403, 404, 416 are deterministic

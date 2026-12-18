@@ -891,7 +891,6 @@ def test_is_retryable_download_error_classification():
         assert f(RepositoryNotFoundError("404 Client Error"), on_xet) is False, on_xet
         assert f(_Resp404("not found"), on_xet) is False, on_xet
         assert f(OSError(errno.ENOSPC, "No space left on device"), on_xet) is False, on_xet
-        # hf_xet's disk full: a RuntimeError whose only signal is the message (seen filling a disk on a 61 GB repo).
         xet_full = RuntimeError(
             "Task error: File reconstruction error: IO Error: No space left on device (os error 28)"
         )
