@@ -809,6 +809,14 @@ def _replay_rng(state):
         yield
 
 
+def _recompute_marker():
+    """The checkpoint recompute marker: compiled layers guard on state it sets, so without it the window's recompute
+    misses every graph standard steps built. Looked up at call time so later wrappers on it apply."""
+    gc = sys.modules.get("unsloth_zoo.gradient_checkpointing")
+    marker = getattr(gc, "_gradient_checkpoint_recompute_marker", None)
+    return marker(None) if marker is not None else nullcontext()
+
+
 @contextmanager
 def _checkpointing_off(layer):
     """The window is the checkpoint: the layer's own checkpoint wrapper must pass the call straight through."""
@@ -1820,6 +1828,7 @@ class _Window:
                         def record(module, args, output, sink = sink, owner = owner):
                             if threading.get_ident() == owner:
                                 sink.append(output[0] if isinstance(output, tuple) else output)
+                        record._unsloth_router_recorder = (owner, sink)   # so a tiled router joins its tiles
                         handle = mod.register_forward_hook(record)
                         installed.append((None, handle))
                         continue
@@ -1965,6 +1974,7 @@ class _Window:
                         _set_state(obj, items)
                     with torch.enable_grad(), _autocast(ac), \
                             (nullcontext() if self.through_checkpoint[l] else _checkpointing_off(layer)), _replay_rng(rng), \
+                            (nullcontext() if self.through_checkpoint[l] else _recompute_marker()), \
                             (attention[0](attention[1], True) if attention is not None else nullcontext()), \
                             _routing_replay(routing), self._capture(aux) as sinks:
                         out = orig_call(layer, *args2, **kwargs2)
@@ -2030,6 +2040,7 @@ def _capture_wrapper(fn, sink, index):
         elif output[index] is not None:
             sink.append(output[index])
         return output
+    forward._unsloth_record_sink = sink
     return forward
 
 
@@ -2222,7 +2233,9 @@ def _decoder_forward_hooks(layers, swapper, provider = None):
                 return True
             # transformers 5.x output capture records into the calling thread's collector only: the window gives
             # each micro-batch's forward its own and the recompute a private one.
-            if any(not owned(i, h) and not _is_capture_hook(h) for i, h in module._forward_hooks.items()):
+            # 4.x router replay hooks: same as 5.x's inline moe_checkpoint_routing call.
+            if any(not owned(i, h) and not _is_capture_hook(h) and not getattr(h, "_unsloth_router_replay", False)
+                   for i, h in module._forward_hooks.items()):
                 return True
     return False
 

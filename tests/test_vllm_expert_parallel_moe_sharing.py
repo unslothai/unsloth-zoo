@@ -84,8 +84,6 @@ def test_expert_parallel_engine_args_refuse_what_is_not_proven():
         vu._vllm_expert_parallel_engine_args(None, False, False)
     with pytest.raises(NotImplementedError, match = "torchrun"):
         vu._vllm_expert_parallel_engine_args((0, 0, 1), False, False)
-    with pytest.raises(NotImplementedError, match = "standby"):
-        vu._vllm_expert_parallel_engine_args((0, 0, 2), True, False)
     with pytest.raises(NotImplementedError, match = "max_loras = 2"):
         vu._vllm_expert_parallel_engine_args((0, 0, 2), False, False, 2)
     with pytest.raises(NotImplementedError, match = "synchronous LLM"):
@@ -93,6 +91,19 @@ def test_expert_parallel_engine_args_refuse_what_is_not_proven():
     args = vu._vllm_expert_parallel_engine_args((1, 1, 2), False, False)
     assert args["data_parallel_size"] == 2 and args["enable_expert_parallel"] is True
     assert args["expert_placement_strategy"] == "linear" and args["tensor_parallel_size"] == 1
+
+
+def test_expert_parallel_engine_args_allow_standby(monkeypatch):
+    vu = _vllm_utils()
+    pytest.importorskip("vllm")
+    monkeypatch.delenv("UNSLOTH_VLLM_EP_STANDBY", raising = False)
+    args = vu._vllm_expert_parallel_engine_args((0, 0, 2), True, False)
+    assert args == vu._vllm_expert_parallel_engine_args((0, 0, 2), False, False)
+    assert args["data_parallel_size"] == 2 and args["enable_expert_parallel"] is True
+    monkeypatch.setenv("UNSLOTH_VLLM_EP_STANDBY", "0")
+    with pytest.raises(NotImplementedError, match = "UNSLOTH_VLLM_EP_STANDBY"):
+        vu._vllm_expert_parallel_engine_args((0, 0, 2), True, False)
+    assert vu._vllm_expert_parallel_engine_args((0, 0, 2), False, False)["data_parallel_size"] == 2
 
 
 def test_expert_parallel_save_lora_refuses_rank_local_adapter():

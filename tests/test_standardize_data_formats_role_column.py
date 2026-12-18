@@ -193,6 +193,29 @@ def test_an_unknown_role_beyond_the_sampled_rows_still_raises():
         standardize_data_formats(Dataset.from_list(rows), num_proc = 1)
 
 
+def _rows_with_a_bad_turn(index, key, value):
+    rows = [{"conversations": [{"from": "human", "value": f"q{i}"},
+                               {"from": "gpt", "value": f"a{i}"}]} for i in range(11)]
+    rows[index]["conversations"][0][key] = value
+    return rows
+
+
+@pytest.mark.parametrize("index", [0, 10])
+def test_an_unknown_role_raises_the_same_error_in_any_row(index):
+    """Row 10 is the first row past the ten-row sample (unsloth-zoo#3037)."""
+    rows = _rows_with_a_bad_turn(index, "from", "bot")
+    with pytest.raises(TypeError, match = r"\['bot'\] are not in aliases"):
+        standardize_data_formats(Dataset.from_list(rows), num_proc = 1)
+
+
+@pytest.mark.parametrize("index", [0, 10])
+@pytest.mark.parametrize("key", ["from", "value"])
+def test_a_null_role_or_content_raises_the_same_error_in_any_row(index, key):
+    rows = _rows_with_a_bad_turn(index, key, None)
+    with pytest.raises(RuntimeError, match = "Cannot standardize non text datasets"):
+        standardize_data_formats(Dataset.from_list(rows), num_proc = 1)
+
+
 def test_aliases_that_normalize_into_each_other_are_refused():
     """Aliases "Human" and "human" were distinct keys that both worked; after normalization the later assignment would silently relabel every such message."""
     rows = [

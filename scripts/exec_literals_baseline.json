@@ -247,6 +247,13 @@
     {
       "file": "unsloth_zoo/mlx/inference.py",
       "sink": "compile",
+      "digest": "26449bdda2f2c995",
+      "count": 1,
+      "reason": "Recompiles mlx-vlm's SparseMoE.__call__ from its own AST. The tree comes from inspect.getsource on the installed module, only after its live code objects are checked to be the ones that source compiles to; the only edits rename its single `_route(...)` call to a fixed `_unsloth_route` parameter, drop decorators and annotations, and wrap it in a fixed factory spelled out in unsloth_zoo/mlx/inference.py. It is compiled under the original co_filename and executed in that function's own module globals. No caller input, file content or network data reaches the compiled text."
+    },
+    {
+      "file": "unsloth_zoo/mlx/inference.py",
+      "sink": "compile",
       "digest": "bcb6972ff2f41122",
       "count": 1,
       "reason": "Recompiles an mlx-vlm decode method from its own AST. The tree comes from inspect.getsource on the installed module, the only edit swaps two fixed attribute names spelled out in unsloth_zoo/mlx/inference.py, and it is compiled under the original co_filename and executed in that function's own globals. No caller input, file content or network data reaches the compiled text."
@@ -260,10 +267,24 @@
     },
     {
       "file": "unsloth_zoo/mlx/inference.py",
+      "sink": "compile",
+      "digest": "d8330882e049247e",
+      "count": 1,
+      "reason": "Compiles the source file of an already imported mlx-vlm function (inspect.findsource on its own code object, under its original co_filename) only to find the code object that source produces and compare it with the live one; the result is never executed. A live code object that is not the one its file compiles to was replaced at runtime, so the banded-mask route refuses it and keeps the guarded call. No caller input, network data or file the import machinery did not already load reaches the compiled text."
+    },
+    {
+      "file": "unsloth_zoo/mlx/inference.py",
       "sink": "exec",
       "digest": "ae8d4def96cf1884",
       "count": 1,
       "reason": "Recompiles an mlx-vlm decode method from its own AST. The tree comes from inspect.getsource on the installed module, the only edit swaps two fixed attribute names spelled out in unsloth_zoo/mlx/inference.py, and it is compiled under the original co_filename and executed in that function's own globals. No caller input, file content or network data reaches the compiled text."
+    },
+    {
+      "file": "unsloth_zoo/mlx/inference.py",
+      "sink": "exec",
+      "digest": "b949f7e0dc018a74",
+      "count": 1,
+      "reason": "Recompiles mlx-vlm's SparseMoE.__call__ from its own AST. The tree comes from inspect.getsource on the installed module, only after its live code objects are checked to be the ones that source compiles to; the only edits rename its single `_route(...)` call to a fixed `_unsloth_route` parameter, drop decorators and annotations, and wrap it in a fixed factory spelled out in unsloth_zoo/mlx/inference.py. It is compiled under the original co_filename and executed in that function's own module globals. No caller input, file content or network data reaches the compiled text."
     },
     {
       "file": "unsloth_zoo/patching_utils.py",
@@ -481,6 +502,20 @@
       "digest": "41daf1963df86e7e",
       "count": 1,
       "reason": "Installs the UMT5ForConditionalGeneration.forward compiled from an AST this file built from transformers source, with one literal test swapped."
+    },
+    {
+      "file": "unsloth_zoo/temporary_patches/vl_video_rope_index.py",
+      "sink": "compile",
+      "digest": "f1af1c5e8f8a6539",
+      "count": 1,
+      "reason": "compiles the installed transformers get_rope_index source (inspect.getsource of the class's own method), changed only by one fixed literal replacement in _rewrite_get_rope_index_source; no user input reaches it"
+    },
+    {
+      "file": "unsloth_zoo/temporary_patches/vl_video_rope_index.py",
+      "sink": "exec",
+      "digest": "2b512993290abfda",
+      "count": 1,
+      "reason": "runs that same rewritten transformers get_rope_index source in the transformers module's namespace; the source comes from the installed package and one fixed literal replacement"
     },
     {
       "file": "unsloth_zoo/vllm_gdn_replayssm.py",

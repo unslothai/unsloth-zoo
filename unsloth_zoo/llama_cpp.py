@@ -55,6 +55,8 @@ import tempfile
 import logging
 import shlex
 import shutil
+import site
+import sysconfig
 import stat as stat_module
 import tarfile
 import zipfile
@@ -154,8 +156,10 @@ LLAMA_CPP_TARGETS = [
     "llama-server",
 ]
 
+_RUNNING_PIP = f'"{sys.executable}" -m pip'
+
 PIP_OPTIONS = [
-    f'"{sys.executable}" -m pip',  # Always prefer the running interpreter's pip
+    _RUNNING_PIP,  # Always prefer the running interpreter's pip
     "uv pip", # Astral's uv
     "pip",
     "pip3",
@@ -818,9 +822,59 @@ def check_pip():
         # For non-uv candidates, require pip-like output to avoid selecting arbitrary commands.
         if not pip.startswith("uv pip") and "pip" not in output.lower():
             continue
+        # A bare `pip` / `python3 -m pip` on PATH can belong to another interpreter (the system
+        # Python from inside a uv venv, which has no pip): installing there never reaches us.
+        if pip != _RUNNING_PIP and not pip.startswith("uv pip") and not _pip_is_for_running_python(output):
+            continue
         return pip
     pass
+    # uv-created venvs ship without pip and uv need not be on PATH: bootstrap this interpreter's pip.
+    ensurepip = subprocess.run(
+        [sys.executable, "-m", "ensurepip", "--upgrade"],
+        stdout = subprocess.PIPE,
+        stderr = subprocess.STDOUT,
+        text = True,
+        encoding = "utf-8",
+        errors = "replace",
+    )
+    if ensurepip.returncode == 0:
+        probe = subprocess.run(
+            [sys.executable, "-m", "pip", "--version"],
+            stdout = subprocess.PIPE,
+            stderr = subprocess.STDOUT,
+            text = True,
+            encoding = "utf-8",
+            errors = "replace",
+        )
+        if probe.returncode == 0:
+            return _RUNNING_PIP
     raise RuntimeError(f"[FAIL] Unsloth: Tried all of `{', '.join(PIP_OPTIONS)}` but failed.")
+pass
+
+
+def _pip_is_for_running_python(version_output):
+    # `pip --version` prints "pip X from <site-packages>/pip (python X.Y)"; an unknown format is kept.
+    match = re.search(r" from (.+?) \(python ", version_output or "")
+    if match is None:
+        return True
+    location = os.path.normcase(os.path.realpath(match.group(1)))
+    roots = list(getattr(site, "getsitepackages", lambda: [])())
+    if site.ENABLE_USER_SITE:
+        roots.append(site.getusersitepackages())
+    roots.extend(sysconfig.get_paths()[key] for key in ("purelib", "platlib"))
+    for root in roots:
+        root = os.path.normcase(os.path.realpath(root))
+        if location == root or location.startswith(root.rstrip(os.sep) + os.sep):
+            return True
+    return False
+pass
+
+
+def _pip_install_command(pip, packages):
+    # `uv pip install` targets $VIRTUAL_ENV (and fails without one), not necessarily this interpreter.
+    if pip.startswith("uv pip"):
+        return f'{pip} install --python "{sys.executable}" {packages}'
+    return f"{pip} install {packages}"
 pass
 
 
@@ -2416,7 +2470,7 @@ def _install_llama_cpp_prebuilt(llama_cpp_folder, gpu_support = False, print_out
                 logger.warning("Unsloth: Prebuilt %s failed (%s) - trying next option.", asset_name, e)
                 continue
             try:
-                try_execute(f"{check_pip()} install gguf protobuf sentencepiece mistral_common", print_output = print_output)
+                try_execute(_pip_install_command(check_pip(), "gguf protobuf sentencepiece mistral_common"), print_output = print_output)
             except Exception as e:
                 logger.warning("Unsloth: Converter dependency install failed (%s); conversion self-heals if needed.", e)
             return result
@@ -2511,7 +2565,7 @@ def _ensure_converter_python_deps(print_output = False):
         except (ImportError, ValueError):
             return True
     if _auto_install_enabled() and any(map(_missing, _CONVERTER_PYTHON_IMPORTS)):
-        try_execute(f"{check_pip()} install gguf protobuf sentencepiece mistral_common", print_output = print_output)
+        try_execute(_pip_install_command(check_pip(), "gguf protobuf sentencepiece mistral_common"), print_output = print_output)
 pass
 
 
@@ -2662,7 +2716,7 @@ def install_llama_cpp(
     pip = check_pip()
 
     # Install Python packages (only if not already satisfied)
-    try_execute(f"{pip} install gguf protobuf sentencepiece mistral_common", **kwargs)
+    try_execute(_pip_install_command(pip, "gguf protobuf sentencepiece mistral_common"), **kwargs)
     if just_clone_repo: return llama_cpp_folder
 
     if needs_build:
@@ -4725,6 +4779,13 @@ def _download_convert_hf_to_gguf_cached(
         except Exception as e: logger.error(f"Unsloth: Error applying gguf attribute patch: {e}", exc_info=True); raise
         _patch_stages.append(("gguf attribute guards", patched_content))
 
+        try:
+            from .gguf_tokenizers_compat import patch_converter_source_for_tokenizers_v1
+            patched_content = patch_converter_source_for_tokenizers_v1(patched_content)
+        except Exception as e:
+            logger.warning(f"Unsloth: tokenizers 1.x gguf-py compat patch skipped: {e}")
+        _patch_stages.append(("tokenizers 1.x gguf-py compat", patched_content))
+
 
 
         # Patch 2: Metadata Branding.
@@ -5163,7 +5224,7 @@ def _reinstall_converter_deps(python_exe, print_output = False):
 
 
 def _require_safe_bin_checkpoint_load(input_folder):
-    # torch < 2.6 runs code from a crafted pickle even with weights_only=True (CVE-2025-32434). Both the MTP inspection
+    # torch < 2.6 runs code from a crafted pickle even with weights_only=True. Both the MTP inspection
     # below and llama.cpp's converter (same interpreter) torch.load a `.bin`-only checkpoint, so refuse it here, once.
     # Safetensors folders (every Unsloth save) and torch >= 2.6 are unaffected.
     input_folder = Path(input_folder)
@@ -6838,6 +6899,31 @@ def quant_requires_imatrix(quant_type):
     return str(quant_type).strip().lower() in IMATRIX_REQUIRED_QUANTS
 
 
+# A repackaging suffix names no other model and the imatrix is published against the base, so peel them repeatedly.
+_REPACKAGED_MODEL_SUFFIX = re.compile(
+    r"-(?:\d+-?bit|int\d+|bf16|fp16|f16|fp8|mxfp4|float16|float32|mlx|awq|gptq|hqq|bnb|unsloth)$", re.IGNORECASE,
+)
+
+
+def imatrix_repo_candidates(model_names):
+    """unsloth/<base>-GGUF repo ids that may ship an upstream imatrix; local directories are skipped."""
+    repos = []
+    for raw in model_names:
+        name = str(raw or "").strip()
+        if not name or os.path.isdir(name):
+            continue
+        stems = [name.split("/")[-1]]
+        while not name.endswith("-GGUF"):
+            stripped = _REPACKAGED_MODEL_SUFFIX.sub("", stems[-1])
+            if stripped == stems[-1] or not stripped:
+                break
+            stems.append(stripped)
+        for repo in ([name] if name.endswith("-GGUF") else [f"unsloth/{s}-GGUF" for s in stems]):
+            if repo not in repos:
+                repos.append(repo)
+    return repos
+
+
 def _materialize_imatrix(path, dest_dir):
     """Copy into dest_dir (never mutate the HF cache), renaming *.gguf_file -> *.gguf."""
     os.makedirs(dest_dir, exist_ok = True)
@@ -6951,11 +7037,12 @@ def quantize_gguf(
         return shlex.quote(s)
 
     # Q2_K_L is an Unsloth preset (q2_k base + selective upcasts), not a native
-    # llama.cpp ftype. Recipe: token_embd->Q4_K, output->Q6_K, every
-    # ffn_down/ffn_down_exps->Q3_K. llama-quantize matches --tensor-type via
-    # regex_search first-match-wins, so chain the more-specific MoE pattern
-    # first; the leading `\.` anchors on the GGUF path separator so the
-    # override doesn't leak into other tensors containing "ffn_down".
+    # llama.cpp ftype. Recipe: token_embd->Q6_K, output->Q6_K, every
+    # ffn_down/ffn_down_exps->Q3_K. token_embd must not go below Q6_K: on a
+    # tied-embedding GGUF (no output.weight) --token-embedding-type also sets
+    # the shared LM head, so Q4_K would leave Q2_K_L worse than plain q2_k.
+    # --tensor-type is regex_search first-match-wins: MoE pattern first, and
+    # the leading `\.` keeps it off other tensors containing "ffn_down".
     _display_quant_type = quant_type
     _extra_flags = ""
     _is_q2_k_l_preset = str(quant_type).strip().lower() == "q2_k_l"
@@ -6964,7 +7051,7 @@ def quantize_gguf(
             '--tensor-type "\\.ffn_down_exps=Q3_K" '
             '--tensor-type "\\.ffn_down=Q3_K" '
             '--output-tensor-type Q6_K '
-            '--token-embedding-type Q4_K '
+            '--token-embedding-type Q6_K '
         )
         quant_type = "q2_k"
 
@@ -6990,7 +7077,7 @@ def quantize_gguf(
             print(
                 "Unsloth: Expanding Q2_K_L preset "
                 "(q2_k base, .ffn_down_exps=Q3_K + .ffn_down=Q3_K, "
-                "output=Q6_K, token_embd=Q4_K)."
+                "output=Q6_K, token_embd=Q6_K)."
             )
 
     try:

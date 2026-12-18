@@ -201,6 +201,57 @@ def _gemma3_prepare_compile(prepare):
     return _compile_or_fall_back(prepare, fullgraph = True, dynamic = True, options = options)
 
 
+def _gemma3_norm_offloaded(norm, x):
+    weight = getattr(norm, "weight", None)
+    if not isinstance(weight, torch.Tensor) or weight.device != x.device: return True
+    if norm._forward_pre_hooks: return True
+    if "forward" not in vars(norm): return False
+    # AlignDevicesHook without offload only moves inputs/outputs; weights stay resident, so compiled prepare() is valid.
+    hook = getattr(norm, "_hf_hook", None)
+    hooks = getattr(hook, "hooks", None) or (hook,)
+    return not all(type(h).__name__ == "AlignDevicesHook" and getattr(h, "offload", True) is False for h in hooks)
+
+
+def _gemma3_use_norm_modules(attn, query_states, key_states):
+    # Under an outer compile keep the traced path: these checks would only add guards.
+    if torch.compiler.is_compiling(): return False
+    return _gemma3_norm_offloaded(attn.q_norm, query_states) or _gemma3_norm_offloaded(attn.k_norm, key_states)
+
+
+def _gemma3_prepare_through_norms(
+    attn, apply_rotary_pos_emb, query_states, key_states, value_states,
+    query_hidden_shape, kv_hidden_shape, position_embeddings, attention_mask, forced_float32,
+):
+    """Eager prepare() that calls q_norm / k_norm so their offload hooks onload the weights; same math as prepare()."""
+    if not (isinstance(position_embeddings, tuple) and len(position_embeddings) == 2):
+        raise ValueError("Position embeddings not provided as (cos, sin) tuple to Gemma3Attention")
+    query_states = query_states.view(query_hidden_shape)
+    key_states   = key_states.view(kv_hidden_shape)
+    value_states = value_states.view(kv_hidden_shape)
+    if forced_float32:
+        query_states, key_states, value_states = (t.to(torch.float32) for t in (query_states, key_states, value_states))
+    query_states, key_states, value_states = (t.transpose(1, 2) for t in (query_states, key_states, value_states))
+    query_states = attn.q_norm(query_states)
+    key_states   = attn.k_norm(key_states)
+    cos, sin = position_embeddings
+    if forced_float32:
+        fp16_max = torch.finfo(torch.float16).max
+        query_states = torch.clamp(query_states.to(torch.float32), min = -fp16_max, max = fp16_max).to(torch.float16).to(torch.float32)
+        key_states   = torch.clamp(key_states.to(torch.float32),   min = -fp16_max, max = fp16_max).to(torch.float16).to(torch.float32)
+        cos, sin = cos.to(torch.float32), sin.to(torch.float32)
+    query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos = cos, sin = sin)
+    if isinstance(attention_mask, torch.Tensor) and attention_mask.dtype != torch.bool:
+        attention_mask = attention_mask.to(torch.float32 if forced_float32 else query_states.dtype)
+    return (
+        query_states.contiguous(),
+        key_states.contiguous(),
+        value_states.contiguous(),
+        cos,
+        sin,
+        attention_mask,
+    )
+
+
 def _make_gemma3_attn_forwards(forward_function, has_cache_position):
     """Build the past_key_value / past_key_values forward variants."""
     functions = []
@@ -590,6 +641,30 @@ pass
 TEMPORARY_PATCHES.append(patch_Gemma3TextScaledWordEmbedding)
 
 
+def patch_Gemma3TextConfig_bidirectional_window():
+    # Bidirectional init sets sliding_window = w // 2 + 1; saving that converted value halves the window on
+    # every reload (512 -> 257 -> 129), so serialize the original, as transformers 5 does.
+    try:
+        from transformers.models.gemma3.configuration_gemma3 import Gemma3TextConfig
+    except Exception as e:
+        return raise_error("Gemma3TextConfig", e)
+    if "to_dict" in Gemma3TextConfig.__dict__:
+        return
+    if "use_bidirectional_attention" not in inspect.signature(Gemma3TextConfig.__init__).parameters:
+        return
+
+    def to_dict(self):
+        output = super(Gemma3TextConfig, self).to_dict()
+        window = output.get("sliding_window")
+        if getattr(self, "use_bidirectional_attention", False) and isinstance(window, int):
+            output["sliding_window"] = (window - 1) * 2
+        return output
+    to_dict._unsloth_patched = True
+    Gemma3TextConfig.to_dict = to_dict
+pass
+TEMPORARY_PATCHES.append(patch_Gemma3TextConfig_bidirectional_window)
+
+
 # Module-level so `torch.finfo` stays out of the graph.
 _GEMMA3_FP16_MAX = float(torch.finfo(torch.float16).max)
 _GEMMA3_FP16_MIN = float(torch.finfo(torch.float16).min)
@@ -746,11 +821,9 @@ def patch_Gemma3Attention():
         return raise_error("Gemma3Attention.forward", e)
 
     _publish_boundary_helpers(transformers.models.gemma3.modeling_gemma3)
-    scaled_dot_product_attention = torch.nn.functional.scaled_dot_product_attention
-    scaled_dot_product_attention = torch.compiler.disable(scaled_dot_product_attention, recursive = True)
     torch_jit_is_tracing = torch.jit.is_tracing
     from .sdpa_gqa import make_gqa_sdpa
-    gqa_sdpa = make_gqa_sdpa(scaled_dot_product_attention)
+    gqa_sdpa = make_gqa_sdpa()
 
     def prepare(
         hidden_states,
@@ -864,7 +937,10 @@ def patch_Gemma3Attention():
             cos_fp32,
             sin_fp32,
             attn_mask_for_sdpa,
-        ) = prepare(
+        ) = _gemma3_prepare_through_norms(
+            self, apply_rotary_pos_emb, query_states_fp16, key_states_fp16, value_states_fp16,
+            query_hidden_shape, kv_hidden_shape, position_embeddings, attention_mask, forced_float32 = True,
+        ) if _gemma3_use_norm_modules(self, query_states_fp16, key_states_fp16) else prepare(
             hidden_states,
             query_states_fp16,
             key_states_fp16,
@@ -1001,11 +1077,9 @@ def patch_Gemma3Attention_generic():
         return raise_error("Gemma3Attention.forward", e)
 
     _publish_boundary_helpers(transformers.models.gemma3.modeling_gemma3)
-    scaled_dot_product_attention = torch.nn.functional.scaled_dot_product_attention
-    scaled_dot_product_attention = torch.compiler.disable(scaled_dot_product_attention, recursive = True)
     torch_jit_is_tracing = torch.jit.is_tracing
     from .sdpa_gqa import make_gqa_sdpa
-    gqa_sdpa = make_gqa_sdpa(scaled_dot_product_attention)
+    gqa_sdpa = make_gqa_sdpa()
 
     def prepare(
         hidden_states,
@@ -1118,7 +1192,10 @@ def patch_Gemma3Attention_generic():
             cos_fp32,
             sin_fp32,
             attn_mask_for_sdpa,
-        ) = prepare(
+        ) = _gemma3_prepare_through_norms(
+            self, apply_rotary_pos_emb, query_states_fp16, key_states_fp16, value_states_fp16,
+            query_hidden_shape, kv_hidden_shape, position_embeddings, attention_mask, forced_float32 = False,
+        ) if _gemma3_use_norm_modules(self, query_states_fp16, key_states_fp16) else prepare(
             hidden_states,
             query_states_fp16,
             key_states_fp16,

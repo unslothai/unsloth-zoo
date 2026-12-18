@@ -345,6 +345,25 @@ def test_compiled_layers_with_a_grad_mode_standard_forward_bitwise(gc):
         assert torch.equal(base[n], p.grad), n
 
 
+@pytest.mark.parametrize("gc", ["reentrant", "non_reentrant"])
+def test_legacy_router_replay_hooks_run_inside_the_window_bitwise(gc):
+    """transformers 4.x MoE blocks carry Unsloth's router replay forward hook (moe_legacy_router_replay, installed
+    at block init on 4.x only): the window runs with it, bitwise to standard accumulation, on any transformers.
+    An unknown forward hook on a decoder layer is still refused."""
+    replay = pytest.importorskip("unsloth_zoo.temporary_patches.moe_legacy_router_replay")
+    model = _model("mixtral", gc)
+    blocks = [m for m in model.modules() if type(m).__name__ == "MixtralSparseMoeBlock"]
+    routers = [replay.install_moe_legacy_router_replay(block, "gate", "logits") for block in blocks]
+    assert blocks and all(r is not None and r._forward_hooks for r in routers)
+    assert not lm._decoder_forward_hooks(_layers(model), None)
+    _compare(model)
+    handle = routers[0].register_forward_hook(lambda module, args, output: output)
+    try:
+        assert lm._decoder_forward_hooks(_layers(model), None)
+    finally:
+        handle.remove()
+
+
 def test_per_call_router_recorder_hooks_bitwise():
     """A model forward that records router logits with forward hooks it registers per call and removes after
     (Unsloth's gpt-oss forward), each hook recording only its own thread's calls: every micro-batch gets its own
@@ -509,3 +528,60 @@ def test_a_window_with_the_mirror_pinned_leaves_it_ordered(monkeypatch):
     _compare(model)
     assert _mirror_state(var) == before
     assert not var.__dict__.get("_unsloth_eager_unordered") and var.__dict__.get("_unsloth_eager_single", True)
+
+
+def _tile_mlps(model):
+    from unsloth_zoo.tiled_mlp import patch_tiled_mlp
+    patch_tiled_mlp(model, "rows:4")
+    tiled = [m for m in model.modules() if "_unsloth_forward" in m.__dict__]
+    assert tiled
+    return tiled
+
+
+@pytest.mark.parametrize("arch", sorted(MOE))
+def test_tiled_moe_router_logits_replay_bitwise(arch):
+    """Tiled MoE blocks: forward and recompute both join per-tile router records into one per layer."""
+    model = _model(arch, "none")
+    _tile_mlps(model)
+    _compare(model, zloss = True)
+
+
+def test_tiled_per_call_router_recorder_replay_bitwise():
+    import threading
+    model = _model("gpt_oss", "none")
+    _tile_mlps(model)
+    routers = [layer.mlp.router for layer in _layers(model)]
+
+    def step(batch, items):
+        sink, me = [], threading.get_ident()
+
+        def record(module, args, output):
+            if threading.get_ident() == me:
+                sink.append(output[0] if isinstance(output, tuple) else output)
+        record._unsloth_router_recorder = (me, sink)
+        handles = [r.register_forward_hook(record) for r in routers]
+        try:
+            out = model(**batch, num_items_in_batch = items)
+        finally:
+            for h in handles:
+                h.remove()
+        assert len(sink) == len(routers)
+        loss = out.loss + 1e-2 * sum(torch.logsumexp(r.float(), -1).square().mean() for r in sink)
+        loss.backward()
+        return loss.detach()
+
+    batches, items = _batches()
+    model.zero_grad(set_to_none = True)
+    base = [step(b, items) for b in batches]
+    base_grads = _grads(model)
+    model.zero_grad(set_to_none = True)
+    lm.layer_major_stats(reset = True)
+    results, why = lm.run_layer_major(_layers(model), [functools.partial(step, b, items) for b in batches], model = model)
+    assert why is None, why
+    stats = lm.layer_major_stats()
+    assert (stats["windows"], stats["aborts"]) == (1, 0), stats
+    assert all(torch.equal(a, b) for a, b in zip(base, results))
+    grads = _grads(model)
+    assert base_grads.keys() == grads.keys()
+    for k in base_grads:
+        assert torch.equal(base_grads[k], grads[k]), k

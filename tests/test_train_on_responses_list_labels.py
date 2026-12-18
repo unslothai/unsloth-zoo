@@ -157,3 +157,63 @@ def test_an_explicit_one_maps_in_process(monkeypatch):
     assert all(value is None for value in requested), (
         f"an explicit 1 reached Dataset.map as {requested}, which datasets >= 4.1 pools"
     )
+
+
+@pytest.mark.parametrize("tensor", [False, True])
+@pytest.mark.parametrize("packed", [False, True])
+def test_prepadded_response_ignores_only_masked_positions(tensor, packed):
+    # Token 21 is both the response's last real token and the padding id.
+    row = ROW + [21, 21]
+    batch = {"input_ids": [row], "attention_mask": [[1] * len(ROW) + [0, 0]]}
+    if packed:
+        batch = {key: [values[0] * 2] for key, values in batch.items()}
+        batch["seq_lengths"] = [[len(row), len(row)]]
+    if tensor:
+        batch = {key: torch.tensor(values) for key, values in batch.items()}
+    expected = [-100] * 4 + [20, 21, -100, -100]
+    out = _masker()(batch)["labels"]
+    assert (out.tolist() if tensor else out) == [expected * (2 if packed else 1)]
+
+
+def test_prepadded_response_intersects_existing_labels():
+    batch = {
+        "input_ids": [ROW + [0], ROW],
+        "labels": [ROW[:4] + [-100, 81, 92], ROW],
+        "attention_mask": [[1] * len(ROW) + [0], None],
+    }
+    assert _masker()(batch)["labels"] == [
+        [-100] * 5 + [81, -100], [-100] * 4 + [20, 21],
+    ]
+
+
+@pytest.mark.parametrize("completion_only", [True, False])
+@pytest.mark.parametrize("remove_unused", [True, False])
+def test_response_mask_preserves_trl_supervision(completion_only, remove_unused):
+    from types import SimpleNamespace
+
+    class DataCollatorForLanguageModeling:
+        __module__ = "trl.trainer.sft_trainer"
+        completion_only_loss = completion_only
+
+    ids = ROW + ROW
+    ds = Dataset.from_dict({
+        "input_ids": [ids, ids[:-1]],
+        "completion_mask": [[0] * 6 + [1] * n for n in (6, 5)],
+        "assistant_masks": [[1] * 11 + [0], [1] * 11],
+        "labels": [ROW[:4] + [80, -100] + ROW, ids[:-1]],
+    })
+    trainer = SimpleNamespace(
+        train_dataset = ds,
+        eval_dataset = {"validation": ds},
+        args = SimpleNamespace(packing = False, remove_unused_columns = remove_unused),
+        data_collator = DataCollatorForLanguageModeling(),
+    )
+    train_on_responses_only(
+        trainer, INSTRUCTION_PART, RESPONSE_PART, tokenizer = StubTokenizer(), num_proc = 1,
+    )
+    for split in (trainer.train_dataset, trainer.eval_dataset["validation"]):
+        assert "completion_mask" not in split.column_names
+        assert "assistant_masks" not in split.column_names
+        history = [-100] * 6 if completion_only else [-100] * 4 + [80, -100]
+        assert split[0]["labels"] == history + [-100] * 4 + [20, -100]
+        assert split[1]["labels"][-5:] == [-100] * 4 + [20]

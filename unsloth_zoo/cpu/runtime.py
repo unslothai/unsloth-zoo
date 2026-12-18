@@ -24,6 +24,7 @@ __all__ = [
     "cpu_capabilities",
     "apply_cpu_security_patches",
     "cpu_compute_cores",
+    "cpu_performance_cores",
     "fit_cpu_threads",
     "fit_cpu_allocator",
     "cpu_heap_reuse",
@@ -33,6 +34,7 @@ __all__ = [
 
 import contextlib
 import functools
+import itertools
 import os
 import platform
 import sys
@@ -104,10 +106,24 @@ def cpu_bf16_supported():
         return _bf16_autocast_is_fast()
     machine = platform.machine().lower()
     if machine in ("x86_64", "amd64", "i686", "x86"):
-        return bool(flags & {"amx_bf16", "avx512_bf16"})
-    if machine in ("aarch64", "arm64"):
-        return "bf16" in flags
-    return False
+        native = bool(flags & {"amx_bf16", "avx512_bf16"})
+    elif machine in ("aarch64", "arm64"):
+        native = "bf16" in flags
+    else:
+        return False
+    if native and _onednn_isa_capped():
+        return _bf16_autocast_is_fast()
+    return native
+
+
+_ONEDNN_ISA_CAP_VARS = ("ONEDNN_MAX_CPU_ISA", "DNNL_MAX_CPU_ISA")
+
+
+def _onednn_isa_capped():
+    return any(
+        os.environ.get(name, "").strip().upper() not in ("", "ALL", "DEFAULT")
+        for name in _ONEDNN_ISA_CAP_VARS
+    )
 
 
 # Child interpreter: bf16 matmul on unsupported instructions (exit 132) would kill the user.
@@ -119,23 +135,161 @@ b = torch.randn(512, 512)
 
 def best(dtype):
     times = []
-    for _ in range(3):
+    for _ in range(8):
         start = time.perf_counter()
         with torch.autocast("cpu", dtype = dtype, enabled = dtype is not None):
             a @ b
         times.append(time.perf_counter() - start)
-    return min(times[1:])
+    return min(times[1:])  # each matmul is ~1 ms: the minimum of 7 drops runs a busy host preempted
 
-print("UNSLOTH_BF16_FAST=" + str(int(best(torch.bfloat16) < 1.5 * best(None))))
+ratio = best(torch.bfloat16) / max(best(None), 1e-9)
+print("UNSLOTH_BF16_RATIO=%.4f" % ratio)
+print("UNSLOTH_BF16_FAST=" + str(int(ratio < 1.5)))
 """
+# Native bf16 measures 0.25-0.5x fp32, the fallback 30-200x: a ratio between these bounds is noise and is not cached.
+_PROBE_CACHE_RATIO_BOUNDS = (1.0, 3.0)
 _BF16_PROBE_TIMEOUT = 180
+_ILLEGAL_INSTRUCTION_CODES = (132, -4, 0xC000001D, -1073741795)
+_ILLEGAL_INSTRUCTION_WARNING = (
+    "Unsloth: the bfloat16 matmul probe crashed with an illegal instruction; training in float32."
+)
+_PROBE_CACHE_NAME = "cpu_bf16_probe.json"
+_PROBE_CACHE_MAX = 64
+
+
+def _probe_cache_path():
+    if os.environ.get("UNSLOTH_CPU_PROBE_CACHE", "").strip().lower() in ("0", "false", "no", "off"):
+        return None
+    root = os.path.expanduser(os.environ.get("UNSLOTH_CPU_PROBE_CACHE_DIR", "").strip())
+    if root == "":
+        home = os.path.expanduser("~")
+        # No resolvable home (restricted containers): skip the cache rather than write a literal ~ into the CWD.
+        if home == "~" or not os.path.isdir(home):
+            return None
+        root = os.path.join(home, ".cache", "unsloth")
+    return os.path.join(root, _PROBE_CACHE_NAME)
+
+
+def _probe_cache_key():
+    import hashlib
+    import json
+    import sys
+    torch = sys.modules.get("torch")
+    torch_version = getattr(torch, "__version__", None)
+    if not isinstance(torch_version, str):
+        try:
+            import importlib.metadata
+            torch_version = importlib.metadata.version("torch")
+        except Exception:
+            torch_version = None
+    system = platform.system()
+    cpu = ""
+    if system == "Windows":
+        cpu = os.environ.get("PROCESSOR_IDENTIFIER", "").strip() or platform.processor()
+    elif system == "Darwin":
+        try:
+            import subprocess
+            cpu = subprocess.run(
+                ["sysctl", "-n", "machdep.cpu.brand_string"], capture_output = True, text = True, timeout = 5,
+            ).stdout.strip()
+        except Exception:
+            pass
+    # The child inherits the environment, and oneDNN / ATen read these to pick (or cap) the bf16 kernels:
+    # ONEDNN_MAX_CPU_ISA=AVX2 on an AMX CPU turns a 0.4x bf16 matmul into an 85x one.
+    dispatch_env = sorted(
+        (name, value) for name, value in os.environ.items()
+        if name.startswith(("ONEDNN_", "DNNL_", "TORCH_MKLDNN_")) or name == "ATEN_CPU_CAPABILITY"
+    )
+    # Same version string, different build (a reinstall, conda vs pip variants): torch rewrites version.py on install.
+    torch_stamp = None
+    try:
+        import importlib.util
+        spec = importlib.util.find_spec("torch")
+        if spec is not None and spec.origin:
+            version_file = os.path.join(os.path.dirname(spec.origin), "version.py")
+            torch_stamp = [spec.origin, os.path.getmtime(version_file), os.path.getsize(version_file)]
+    except Exception:
+        pass
+    identity = [
+        sys.executable, list(sys.version_info[:3]), torch_version, system, platform.machine(),
+        platform.node(), cpu, _BF16_PROBE_CODE, dispatch_env, torch_stamp,
+    ]
+    return hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()
+
+
+def _probe_cache_read(path):
+    import json
+    try:
+        with open(path, "r", encoding = "utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _probe_cache_lookup(path, key):
+    entry = _probe_cache_read(path).get(key)
+    if isinstance(entry, dict) and isinstance(entry.get("fast"), bool):
+        return entry["fast"], bool(entry.get("illegal_instruction"))
+    return None
+
+
+def _probe_cache_store(path, key, fast, illegal_instruction):
+    """Atomic via os.replace; concurrent writers may drop each other's entry, which only costs a later probe."""
+    import json
+    import tempfile
+    tmp = None
+    try:
+        data = _probe_cache_read(path)
+        data.pop(key, None)
+        data[key] = {"fast": bool(fast), "illegal_instruction": bool(illegal_instruction)}
+        while len(data) > _PROBE_CACHE_MAX:
+            data.pop(next(iter(data)))
+        directory = os.path.dirname(path)
+        os.makedirs(directory, exist_ok = True)
+        fd, tmp = tempfile.mkstemp(prefix = ".cpu_bf16_probe_", suffix = ".tmp", dir = directory)
+        with os.fdopen(fd, "w", encoding = "utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+        tmp = None
+    except Exception:
+        pass
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def _bf16_autocast_is_fast():
     """Probes bf16 autocast matmul vs fp32: native bf16 (AVX512-BF16, AMX, Arm BF16 via oneDNN or ACL) runs 2-3x faster,
     the reference fallback 30-200x slower; a 1.5x threshold separates them. Only reached where /proc/cpuinfo is
-    unreadable (Windows, macOS). The probe runs in a short child process (once: cpu_bf16_supported is cached), so a
-    crash, a timeout or any failure means bf16 is not fast and training stays fp32."""
+    unreadable, or under a oneDNN ISA cap. Any probe failure means not fast (fp32); settled answers are kept on disk
+    across processes (UNSLOTH_CPU_PROBE_CACHE=0 disables, UNSLOTH_CPU_PROBE_CACHE_DIR moves it)."""
+    try:
+        path = _probe_cache_path()
+        key = _probe_cache_key() if path is not None else None
+    except Exception:
+        path = key = None
+    if path is not None:
+        cached = _probe_cache_lookup(path, key)
+        if cached is not None:
+            fast, illegal_instruction = cached
+            if illegal_instruction:
+                warnings.warn(_ILLEGAL_INSTRUCTION_WARNING)
+            return fast
+    verdict = _run_bf16_probe()
+    if verdict is None:
+        return False
+    fast, illegal_instruction, settled = verdict
+    if settled and path is not None:
+        _probe_cache_store(path, key, fast, illegal_instruction)
+    return fast
+
+
+def _run_bf16_probe():
+    """(fast, illegal_instruction, settled), or None when the child gave no verdict."""
     import subprocess
     import sys
     import tempfile
@@ -152,12 +306,26 @@ def _bf16_autocast_is_fast():
             cwd = tempfile.gettempdir(), creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except Exception:
-        return False
+        return None
     if done.returncode != 0:
-        if done.returncode in (132, -4, 0xC000001D, -1073741795):
-            warnings.warn("Unsloth: the bfloat16 matmul probe crashed with an illegal instruction; training in float32.")
-        return False
-    return "UNSLOTH_BF16_FAST=1" in (done.stdout or "").splitlines()
+        if done.returncode in _ILLEGAL_INSTRUCTION_CODES:
+            warnings.warn(_ILLEGAL_INSTRUCTION_WARNING)
+            return False, True, True
+        return None
+    lines = (done.stdout or "").splitlines()
+    fast = True if "UNSLOTH_BF16_FAST=1" in lines else False if "UNSLOTH_BF16_FAST=0" in lines else None
+    if fast is None:
+        return None
+    ratio = None
+    for line in lines:
+        if line.startswith("UNSLOTH_BF16_RATIO="):
+            try:
+                ratio = float(line.split("=", 1)[1])
+            except ValueError:
+                pass
+    low, high = _PROBE_CACHE_RATIO_BOUNDS
+    settled = ratio is not None and (ratio <= low or ratio >= high)
+    return fast, False, settled
 
 
 @functools.cache
@@ -172,7 +340,8 @@ def cpu_fp16_supported():
         return False
     if override in ("1", "true", "yes", "on"):
         return True
-    return "amx_fp16" in cpu_flags()
+    # No fp16 probe: under a oneDNN ISA cap AMX-FP16 may be excluded and fp16 emulated, so stay fp32.
+    return "amx_fp16" in cpu_flags() and not _onednn_isa_capped()
 
 
 def cpu_autocast_dtype():
@@ -327,29 +496,35 @@ def cpu_bnb_4bit_supported():
         return False
     try:
         import torch
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            import bitsandbytes as bnb
-            patch_bnb_cpu_dequant_4bit()
-            dtype = torch.bfloat16 if cpu_bf16_supported() else torch.float32
-            layer = bnb.nn.Linear4bit(128, 64, bias = False, compute_dtype = dtype, quant_type = "nf4")
-            weight = layer.weight
-            if not getattr(weight, "bnb_quantized", False):
-                layer.weight = weight._quantize("cpu")
-            x = torch.randn(4, 128, dtype = dtype, requires_grad = True)
-            y = layer(x)
-            y.float().sum().backward()
-            if not (bool(torch.isfinite(y).all()) and x.grad is not None and bool(torch.isfinite(x.grad).all())):
-                return False
-        if not _bnb_cpu_dequant_4bit_correct(torch, bnb, dtype):
-            warnings.warn(
-                "Unsloth: bitsandbytes' CPU 4-bit dequant gives wrong weights for layers whose width is not "
-                "a multiple of 64 here; loading 16-bit weights instead. Upgrading bitsandbytes may fix it."
-            )
-            return False
-        return True
+        # Cached for the process: the first caller's no_grad / inference_mode and RNG must not leak in or out.
+        with torch.inference_mode(False), torch.enable_grad(), torch.random.fork_rng(devices = []):
+            return _probe_cpu_bnb_4bit(torch)
     except Exception:
         return False
+
+
+def _probe_cpu_bnb_4bit(torch):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        import bitsandbytes as bnb
+        patch_bnb_cpu_dequant_4bit()
+        dtype = torch.bfloat16 if cpu_bf16_supported() else torch.float32
+        layer = bnb.nn.Linear4bit(128, 64, bias = False, compute_dtype = dtype, quant_type = "nf4")
+        weight = layer.weight
+        if not getattr(weight, "bnb_quantized", False):
+            layer.weight = weight._quantize("cpu")
+        x = torch.randn(4, 128, dtype = dtype, requires_grad = True)
+        y = layer(x)
+        y.float().sum().backward()
+        if not (bool(torch.isfinite(y).all()) and x.grad is not None and bool(torch.isfinite(x.grad).all())):
+            return False
+    if not _bnb_cpu_dequant_4bit_correct(torch, bnb, dtype):
+        warnings.warn(
+            "Unsloth: bitsandbytes' CPU 4-bit dequant gives wrong weights for layers whose width is not "
+            "a multiple of 64 here; loading 16-bit weights instead. Upgrading bitsandbytes may fix it."
+        )
+        return False
+    return True
 
 
 def _linux_physical_cores(cpus, root = "/sys/devices/system/cpu"):
@@ -532,6 +707,162 @@ def cpu_compute_cores():
     return max(1, min(cores, quota) if quota else cores)
 
 
+# Hybrid CPUs: torch's default pool counts every core type (only its Apple build reads hw.perflevel0), so each OpenMP
+# barrier waits on the efficiency cores. Default on for non-x86 only: x86 hybrids (many E cores) are unmeasured, opt in
+# with UNSLOTH_CPU_HYBRID_THREADS=1; =0 turns it off everywhere.
+_HYBRID_ENV = "UNSLOTH_CPU_HYBRID_THREADS"
+# Prime and big Arm cores group together at >= 0.8 of the top capacity / frequency; little cores do not.
+_FAST_CORE_RATIO = 0.8
+# Below this many fast cores (2 P + 8 E laptops) the slow cores add more than their barrier waits cost.
+_MIN_FAST_CORES = 4
+_X86_MACHINES = ("x86_64", "amd64", "i386", "i686", "x86")
+
+
+def _hybrid_threads_enabled():
+    return os.environ.get(_HYBRID_ENV, "").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _hybrid_threads_forced():
+    return os.environ.get(_HYBRID_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _parse_cpu_list(text):
+    """'0-3,8,10-11' -> {0, 1, 2, 3, 8, 10, 11}; empty set when unparseable."""
+    cpus = set()
+    try:
+        for part in text.strip().split(","):
+            if not part:
+                continue
+            low, _, high = part.partition("-")
+            cpus.update(range(int(low), int(high or low) + 1))
+    except ValueError:
+        return set()
+    return cpus
+
+
+def _fast_tier(values):
+    """CPUs whose value is within _FAST_CORE_RATIO of the largest, or None when every CPU is in that tier."""
+    if not values:
+        return None
+    top = max(values.values())
+    if top <= 0:
+        return None
+    fast = {cpu for cpu, value in values.items() if value >= _FAST_CORE_RATIO * top}
+    return fast if len(fast) < len(values) else None
+
+
+def _read_per_cpu(cpus, root, name):
+    values = {}
+    for cpu in cpus:
+        try:
+            with open(f"{root}/cpu{cpu}/{name}") as f:
+                values[cpu] = int(f.read().strip())
+        except (OSError, ValueError):
+            return None
+    return values
+
+
+_SYSFS_CPU, _SYSFS_DEVICES = "/sys/devices/system/cpu", "/sys/devices"
+
+
+def _linux_fast_cpus(cpus, root = None, pmu_root = None, machine = None):
+    """The fast CPUs among ``cpus`` on a hybrid Linux host, None when they are all one class or the topology is
+    unknown. Arm / RISC-V: the scheduler's cpu_capacity. Intel hybrid: the cpu_core PMU's CPUs (E cores are on
+    cpu_atom). Other non-x86: cpufreq max-frequency tiers (not on x86, where Turbo Boost Max favoured cores of a
+    one-class part also read higher)."""
+    root, pmu_root = root or _SYSFS_CPU, pmu_root or _SYSFS_DEVICES
+    cpus = set(cpus)
+    if not cpus:
+        return None
+    capacity = _read_per_cpu(cpus, root, "cpu_capacity")
+    fast = _fast_tier(capacity)
+    if fast:
+        return fast
+    try:
+        with open(f"{pmu_root}/cpu_core/cpus") as f:
+            core = _parse_cpu_list(f.read())
+        with open(f"{pmu_root}/cpu_atom/cpus") as f:
+            atom = _parse_cpu_list(f.read())
+    except OSError:
+        core = atom = set()
+    if core and atom & cpus:
+        fast = core & cpus
+        return fast if fast and fast != cpus else None
+    if (machine or platform.machine()).lower() in _X86_MACHINES:
+        return None
+    return _fast_tier(_read_per_cpu(cpus, root, "cpufreq/cpuinfo_max_freq"))
+
+
+# One PROCESSOR_RELATIONSHIP per physical core; byte 9 is EfficiencyClass (higher = faster, all 0 on one-class CPUs).
+_RELATION_PROCESSOR_CORE = 0
+
+
+def _parse_windows_core_classes(buf):
+    """EfficiencyClass of each physical core in a RelationProcessorCore buffer; None when malformed."""
+    import struct
+    offset, classes = 0, []
+    while offset + 10 <= len(buf):
+        relationship, size = struct.unpack_from("<II", buf, offset)
+        if size <= 0:
+            return None
+        if relationship == _RELATION_PROCESSOR_CORE:
+            classes.append(buf[offset + 9])
+        offset += size
+    return classes or None
+
+
+def _windows_core_classes():
+    import ctypes
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error = True)
+    size = wintypes.DWORD(0)
+    kernel32.GetLogicalProcessorInformationEx(_RELATION_PROCESSOR_CORE, None, ctypes.byref(size))
+    if not size.value:
+        return None
+    buf = ctypes.create_string_buffer(size.value)
+    if not kernel32.GetLogicalProcessorInformationEx(_RELATION_PROCESSOR_CORE, buf, ctypes.byref(size)):
+        return None
+    return _parse_windows_core_classes(buf.raw[:size.value])
+
+
+def _darwin_sysctl_int(name):
+    import ctypes
+    import ctypes.util
+    libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno = True)
+    value, size = ctypes.c_int(0), ctypes.c_size_t(ctypes.sizeof(ctypes.c_int))
+    if libc.sysctlbyname(name.encode(), ctypes.byref(value), ctypes.byref(size), None, ctypes.c_size_t(0)) != 0:
+        return None
+    return int(value.value)
+
+
+def cpu_performance_cores():
+    """Physical performance cores on a hybrid CPU, None on a one-class CPU, unknown topology, below _MIN_FAST_CORES,
+    x86 Linux / Windows unless UNSLOTH_CPU_HYBRID_THREADS=1, or with it =0. Linux counts only the affinity mask."""
+    if not _hybrid_threads_enabled():
+        return None
+    try:
+        if (sys.platform != "darwin" and not _hybrid_threads_forced()
+                and platform.machine().lower() in _X86_MACHINES):
+            return None
+        if sys.platform.startswith("linux"):
+            allowed = sorted(_process_affinity())
+            fast = _linux_fast_cpus(allowed)
+            cores = (_linux_physical_cores(sorted(fast), root = _SYSFS_CPU) or len(fast)) if fast else None
+        elif sys.platform == "win32":
+            classes = _windows_core_classes()
+            cores = classes.count(max(classes)) if classes and len(set(classes)) > 1 else None
+        elif sys.platform == "darwin":
+            levels = _darwin_sysctl_int("hw.nperflevels") or 0
+            cores = _darwin_sysctl_int("hw.perflevel0.physicalcpu") if levels > 1 else None
+        else:
+            cores = None
+    except Exception:
+        return None
+    if not cores or cores < _MIN_FAST_CORES:
+        return None
+    return cores
+
+
 def _affinity_split_per_rank(ranks):
     """True if torchrun --numa-binding or mpirun --bind-to gave the rank a slice; not taskset."""
     if ranks <= 1 or not sys.platform.startswith("linux"):
@@ -578,8 +909,9 @@ _DEFAULT_THREAD_CAP = 16
 def fit_cpu_threads():
     """Sizes torch's intra-op pool for CPU training. Idempotent; returns (threads, reason).
     UNSLOTH_CPU_THREADS wins; a user's OMP_NUM_THREADS / MKL_NUM_THREADS is kept; otherwise one thread per physical
-    core in the affinity mask / cgroup quota, split across the local ranks of torchrun / accelerate, and at most
-    _DEFAULT_THREAD_CAP. Never raises the count above torch's default except to undo a launcher's OMP_NUM_THREADS=1
+    core in the affinity mask / cgroup quota (only the performance cores of a non-x86 hybrid CPU), split across the
+    local ranks of torchrun / accelerate, and at most _DEFAULT_THREAD_CAP. Never raises the count above torch's
+    default except to undo a launcher's OMP_NUM_THREADS=1
     or an OpenMP binding (OMP_PROC_BIND / OMP_PLACES) that sized torch's default from the main thread's one place."""
     global _THREADS_FITTED
     import torch
@@ -605,6 +937,10 @@ def fit_cpu_threads():
             _pin_omp_env(current)
             return _THREADS_FITTED
         cores = cpu_compute_cores()
+        performance = cpu_performance_cores()
+        hybrid = performance is not None and (cores is None or performance < cores)
+        if hybrid:
+            cores = performance
         ranks = _local_world_size()
         if cores is None:
             if launcher:
@@ -629,14 +965,18 @@ def fit_cpu_threads():
                     quota = _cgroup_cpu_limit() if sys.platform.startswith("linux") else None
                 except Exception:
                     quota = None
-                basis = "cgroup CPU quota" if quota is not None and quota <= cores else "physical cores"
+                if hybrid and (quota is None or quota > cores):
+                    basis = "performance cores of a hybrid CPU"
+                else:
+                    basis = "cgroup CPU quota" if quota is not None and quota <= cores else "physical cores"
                 target, reason = fitted, basis + (f" / {ranks} local ranks" if ranks > 1 else "")
                 if capped:
                     reason += f", capped at {_DEFAULT_THREAD_CAP}"
     if target is not None and target != current:
         try:
             torch.set_num_threads(target)
-            print(f"Unsloth (CPU): {current} -> {target} torch threads ({reason}); UNSLOTH_CPU_THREADS overrides.")
+            note = f", {_HYBRID_ENV}=0 uses every core" if "hybrid" in reason else ""
+            print(f"Unsloth (CPU): {current} -> {target} torch threads ({reason}); UNSLOTH_CPU_THREADS overrides{note}.")
         except Exception:
             target = current
     _THREADS_FITTED = (torch.get_num_threads(), reason)
@@ -1077,3 +1417,96 @@ def apply_cpu_security_patches():
             except Exception:
                 pass
     return applied
+
+
+
+_MADV_DONTNEED = 4
+_SMALL_TENSOR_BYTES = 1 << 20
+_PAGE_PRESENT = 1 << 63
+_PAGE_SWAPPED = 1 << 62
+_PAGE_FILE = 1 << 61
+
+
+def _checkpoint_mappings(starts):
+    """Linux: the non-executable file mappings that hold one of ``starts`` (tensor storage addresses), as
+    (start, end). torch maps safetensors files private and writable."""
+    found = []
+    with open("/proc/self/maps") as maps:
+        for line in maps:
+            fields = line.split(None, 5)
+            if len(fields) < 6 or not fields[5].startswith("/") or fields[1][0] != "r" or fields[1][2] != "-":
+                continue
+            start, end = (int(x, 16) for x in fields[0].split("-"))
+            if any(start <= s < end for s in starts):
+                found.append((start, end))
+    return found
+
+
+def _file_page_runs(pagemap, start, end, page):
+    """Runs of pages in [start, end) holding no copy-on-write copy (resident or swapped out): MADV_DONTNEED on
+    them is lossless, the next read faults the file's bytes back in."""
+    import array
+    pagemap.seek(start // page * 8)
+    entries = array.array("Q")
+    entries.frombytes(pagemap.read((end - start) // page * 8))
+    run = None
+    for i, entry in enumerate(entries):
+        clean = bool(entry & _PAGE_FILE) if entry & _PAGE_PRESENT else not (entry & _PAGE_SWAPPED)
+        if clean and run is None:
+            run = start + i * page
+        elif not clean and run is not None:
+            yield run, start + i * page
+            run = None
+    if run is not None:
+        yield run, end
+
+
+def release_checkpoint_pages(model):
+    """Linux: MADV_DONTNEED the clean safetensors mmap pages no tensor of ``model`` still covers; returns the bytes
+    released. A 4-bit load reads the whole file to quantize it, and the 16-bit embeddings keep the mapping alive.
+    Copy-on-write pages are skipped, so no reader of the mapping sees different bytes."""
+    if not sys.platform.startswith("linux"):
+        return 0
+    try:
+        import ctypes
+        def storages():
+            found = {}
+            for tensor in itertools.chain(model.parameters(), model.buffers()):
+                if tensor.device.type == "cpu":
+                    storage = tensor.untyped_storage()
+                    if storage.data_ptr() and storage.nbytes():
+                        found.setdefault(storage.data_ptr(), []).append((tensor, storage.nbytes()))
+            return found
+        spans = storages()
+        mappings = _checkpoint_mappings(list(spans)) if spans else []
+        if not mappings:
+            return 0
+        # Small tensors (norms, biases) between quantized weights would each keep the kernel's fault-around window
+        # of neighbouring pages mapped: copy them out, so only the large 16-bit tensors (embeddings) stay mapped.
+        import torch
+        with torch.no_grad():
+            for pointer, users in spans.items():
+                if len(users) == 1 and users[0][1] < _SMALL_TENSOR_BYTES and \
+                        any(start <= pointer < end for start, end in mappings):
+                    users[0][0].data = users[0][0].data.clone()
+        spans = {pointer: max(size for _, size in users) for pointer, users in storages().items()}
+        page = os.sysconf("SC_PAGE_SIZE")
+        libc = ctypes.CDLL(None, use_errno = True)
+        libc.madvise.argtypes, libc.madvise.restype = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int), ctypes.c_int
+        live = sorted((s, s + n) for s, n in spans.items())
+        released = 0
+        with open("/proc/self/pagemap", "rb", buffering = 0) as pagemap:
+            for start, end in mappings:
+                cursor = start
+                for lo, hi in live + [(end, end)]:
+                    if hi <= start or lo > end:
+                        continue
+                    # Whole pages strictly between live storages: a page shared with a live tensor stays.
+                    a, b = -(-cursor // page) * page, min(lo, end) // page * page
+                    for x, y in (_file_page_runs(pagemap, a, b, page) if b > a else ()):
+                        if libc.madvise(x, y - x, _MADV_DONTNEED) == 0:
+                            released += y - x
+                    cursor = max(cursor, hi)
+        return released
+    except Exception:
+        return 0

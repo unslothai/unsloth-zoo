@@ -454,3 +454,82 @@ def test_context_states_from_layers_on_different_devices():
     cap[LAYERS[1]] = cap[LAYERS[1]].cuda()
     ctx = drafter.context_states(cap)
     assert ctx.device.type == "cuda" and ctx.shape[-1] == 2 * cap[LAYERS[0]].shape[-1]
+
+
+def test_trainer_trims_unused_anchor_blocks_without_changing_loss_or_gradients(tmp_path):
+    target = _target().double()
+    drafter = _drafter(target, num_draft_layers = 2, confidence_head = True).train()
+    gen = torch.Generator().manual_seed(3)
+    ids = torch.randint(0, VOCAB - 1, (2, 24), generator = gen)
+    labels = ids.clone()
+    labels[0, :17] = -100
+    labels[1, :11] = -100
+    mask = torch.ones_like(ids)
+    mask[1, 21:] = 0
+    batch = {"input_ids": ids, "labels": labels, "attention_mask": mask}
+    loss_mask = (labels != -100) & mask.bool()
+    anchors, keep = sample_anchor_positions(loss_mask, 32, torch.Generator().manual_seed(0))
+    live = int(keep.sum(1).max())
+    width = min((live + 7) // 8 * 8, 32)
+    assert 0 < live and width < 32
+    args = DSparkTrainingArguments(output_dir = str(tmp_path), report_to = "none", use_cpu = True,
+                                   dspark_num_anchors = 32, save_strategy = "no")
+    trainer = UnslothDSparkTrainer(model = drafter, target_model = target, args = args,
+                                   train_dataset = Dataset.from_list([{"input_ids": ids[0].tolist()}]),
+                                   data_collator = MTPDataCollator(pad_token_id = 0))
+    widths = []
+    real = drafter.forward_train
+
+    def spy(*a, **k):
+        out = real(*a, **k)
+        widths.append(out["keep"].shape[1])
+        return out
+
+    drafter.forward_train = spy
+    params = [p for p in drafter.parameters() if p.requires_grad]
+    loss = trainer.compute_loss(drafter, dict(batch, dspark_anchors = anchors, dspark_anchor_keep = keep))
+    grads = torch.autograd.grad(loss, params, allow_unused = True)
+    assert widths == [width]
+    # Reference: the untrimmed rectangle through the same drafter and loss.
+    cap = run_frozen_target(target, ids, attention_mask = mask, layer_ids = LAYERS)
+    ref_loss, _ = drafter(drafter.context_states(cap), ids, loss_mask, anchors = (anchors, keep), loss_kwargs = dict(
+        teacher_hidden = cap["final"], teacher_lm_head_weight = target.lm_head.weight))
+    ref = torch.autograd.grad(ref_loss, params, allow_unused = True)
+    assert widths == [width, 32]
+    assert torch.allclose(loss, ref_loss, rtol = 1e-12, atol = 1e-14)
+    for g, r in zip(grads, ref):
+        assert (g is None) == (r is None)
+        if g is not None:
+            assert torch.allclose(g, r, rtol = 1e-10, atol = 1e-13)
+
+
+def test_trainer_keeps_one_block_when_no_anchor_is_live(tmp_path):
+    target = _target().double()
+    drafter = _drafter(target, num_draft_layers = 1).train()
+    ids = torch.randint(0, VOCAB - 1, (2, 12), generator = torch.Generator().manual_seed(4))
+    labels = torch.full_like(ids, -100)
+    args = DSparkTrainingArguments(output_dir = str(tmp_path), report_to = "none", use_cpu = True,
+                                   dspark_num_anchors = 16, save_strategy = "no")
+    trainer = UnslothDSparkTrainer(model = drafter, target_model = target, args = args,
+                                   train_dataset = Dataset.from_list([{"input_ids": ids[0].tolist()}]),
+                                   data_collator = MTPDataCollator(pad_token_id = 0))
+    anchors, keep = sample_anchor_positions(labels != -100, 16, torch.Generator().manual_seed(0))
+    widths = []
+    real = drafter.forward_train
+    drafter.forward_train = lambda *a, **k: (lambda out: (widths.append(out["keep"].shape[1]), out)[1])(real(*a, **k))
+    loss = trainer.compute_loss(drafter, {"input_ids": ids, "labels": labels, "attention_mask": torch.ones_like(ids),
+                                          "dspark_anchors": anchors, "dspark_anchor_keep": keep})
+    assert widths == [8] and float(loss) == 0.0
+    loss.backward()
+
+
+def test_from_target_without_a_markov_head_keeps_the_confidence_head():
+    target = _target()
+    drafter = _drafter(target, markov_rank = 0)
+    assert drafter.markov_head is None and drafter.confidence_head is not None
+    ids, lm = _batch()
+    cap, _, out = _run(drafter, target, ids, lm)
+    loss, _ = dspark_loss(drafter, out, teacher_hidden = cap["final"].double())
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in drafter.confidence_head.parameters())

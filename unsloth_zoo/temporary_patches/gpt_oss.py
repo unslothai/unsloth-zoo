@@ -46,6 +46,7 @@ from importlib.metadata import version as importlib_version
 from unsloth_zoo.decode_graph_state import in_graph_generate as _in_graph_generate
 from unsloth_zoo.utils import Version, _class_source
 from unsloth_zoo.mxfp4_dequant import is_mxfp4_expert_param
+from unsloth_zoo.packed_experts import is_new_packed_expert_param
 try:
     from .moe_router_triton import fused_route_or_none as _fused_route_or_none
 except Exception:
@@ -1140,6 +1141,10 @@ def patch_gpt_oss():
                 intermediate_cache3 = intermediate_cache3.reshape(*leading_shape, intermediate_cache3.shape[-1])
             return intermediate_cache3.to(input_dtype)
 
+        def forward_routed(self, hidden_states, routing_data, gather_idx, scatter_idx):
+            # transformers >= 5.23 Mxfp4GptOssMLP.forward calls this with triton_kernels routing objects.
+            return self.forward(hidden_states, routing_data, gather_idx, scatter_idx)
+
 
     patch_function(transformers.integrations.mxfp4, "Mxfp4GptOssExperts", Mxfp4GptOssExperts)
 
@@ -1162,6 +1167,25 @@ def patch_gpt_oss():
             return routed_out, router_logits
 
         patch_function(transformers.integrations.mxfp4, "mlp_forward", mlp_forward)
+
+        # transformers >= 5.22 folded mlp_forward into Mxfp4GptOssMLP.forward, which routes with its hub
+        # triton_kernels copy; those routing objects need not match the backend Unsloth's experts run on.
+        mxfp4_mlp_cls = getattr(transformers.integrations.mxfp4, "Mxfp4GptOssMLP", None)
+        if mxfp4_mlp_cls is not None and not hasattr(transformers.integrations.mxfp4, "mlp_forward"):
+            stock_mlp_forward = getattr(mxfp4_mlp_cls.forward, "_unsloth_stock_forward", mxfp4_mlp_cls.forward)
+
+            def mxfp4_mlp_forward(self, hidden_states):
+                if (
+                    hidden_states.device.type in ("cpu", "xpu")
+                    or getattr(self.experts, "_is_hooked", False)
+                    or not isinstance(_unwrap_peft_experts(self.experts), Mxfp4GptOssExperts)
+                ):
+                    return mxfp4_mlp_forward._unsloth_stock_forward(self, hidden_states)
+                return mxfp4_mlp_forward._unsloth_routed_forward(self, hidden_states)
+
+            mxfp4_mlp_forward._unsloth_stock_forward = stock_mlp_forward
+            mxfp4_mlp_forward._unsloth_routed_forward = mlp_forward
+            patch_function(mxfp4_mlp_cls, "forward", mxfp4_mlp_forward)
 
     if HAS_TRITON_KERNELS:
         try:
@@ -1364,6 +1388,7 @@ def patch_gpt_oss_compiler_exports():
     m.Version = Version
     m._IS_TRANSFORMERS_V5 = _IS_TRANSFORMERS_V5
     m._checkpoint_routing = _checkpoint_routing
+    m._bnb4bit_training_out = _bnb4bit_training_out
 TEMPORARY_PATCHES.append(patch_gpt_oss_compiler_exports)
 
 
@@ -1698,7 +1723,7 @@ class GptOssExpertsBnb4bit(nn.Module):
                     batch_size, num_tokens, num_experts, top_k,
                 )
                 if grouped is not None:
-                    return grouped if self.training else grouped.to(hidden_states.dtype)
+                    return _bnb4bit_training_out(grouped, hidden_states) if self.training else grouped.to(hidden_states.dtype)
             except Exception as exc:
                 # Checkpoint early-stop is control flow; an OOM should surface, not retry the loop.
                 from torch.utils import checkpoint as _ckpt
@@ -2536,6 +2561,11 @@ def _has_packed_bnb4bit_experts(experts):
     return False
 
 
+def _byte_packed_not_mxfp4(param):
+    """A byte-backed packed expert stack (block FP8, NVFP4, MXFP8); MXFP4 has its own decode below."""
+    return param.dtype == torch.uint8 and is_new_packed_expert_param(param) and not is_mxfp4_expert_param(param)
+
+
 def moe_forward_inference_bf16(self, hidden_states):
     """Wrapper that extracts weights from ParameterModule before calling the compiled kernel."""
     out = _mxfp4_ogs_decode(self, hidden_states)
@@ -2565,6 +2595,11 @@ def moe_forward_inference_bf16(self, hidden_states):
         down_proj = down_proj.get_param()
     elif hasattr(down_proj, "weight"):
         down_proj = down_proj.weight
+
+    if _byte_packed_not_mxfp4(gate_up_proj) or _byte_packed_not_mxfp4(down_proj):
+        # Block FP8 / NVFP4 / MXFP8 stacks hold uint8 codes the bmm kernel cannot read; the module forward dequantizes.
+        out = self(hidden_states)
+        return out[0] if isinstance(out, tuple) else out
 
     if (
         is_mxfp4_expert_param(gate_up_proj) and is_mxfp4_expert_param(down_proj)
@@ -3228,6 +3263,54 @@ TEMPORARY_PATCHES.append(patch_mxfp4_gpt_oss_for_lora)
 
 
 @torch.compiler.disable
+def _bnb4bit_expert_loop(self, hidden_states, router_indices, routing_weights, batch_size, num_tokens, num_experts, top_k):
+    """Per-expert loop of torch_native_forward, opaque to torch.compile: its bincount().tolist() would break the graph and recompile per routing."""
+    with torch.no_grad():
+        flat_experts = router_indices.flatten()
+        token_ids = torch.arange(num_tokens, device=hidden_states.device).repeat_interleave(top_k)
+
+        sorted_idx = flat_experts.argsort(stable=True)
+        sorted_tokens = token_ids[sorted_idx]
+
+        counts = torch.bincount(flat_experts, minlength=num_experts).tolist()
+
+    next_states = torch.zeros_like(hidden_states, dtype=torch.float32, device=hidden_states.device)
+    offset = 0
+
+    for expert_idx in range(num_experts):
+        count = counts[expert_idx]
+        if count == 0:
+            continue
+
+        token_idx = sorted_tokens[offset:offset + count]
+        current_state = hidden_states[token_idx]
+
+        gate_up = self.gate_up_projs[expert_idx](current_state)
+        down_proj = self.down_projs[expert_idx]
+        gated_output = swiglu_torch_forward(gate_up, self.alpha, self.limit, dtype = torch.float32)
+
+        gated_output = gated_output.to(torch.float32)
+        device_type = gated_output.device.type if isinstance(gated_output.device.type, str) and gated_output.device.type != "mps" else "cpu"
+        # Float32 via _pre_set_compute_dtype (forced-float32 path only, else compute dtype incl.
+        # bfloat16), float32 gated_output Linear4bit restores, autocast off for unquantized
+        # F.linear; adapter matmuls are not fp32 (forced-float32 LoRA casts to float16).
+        if not self.training:
+            # Eval also reaches here with unquantized 16-bit experts (llm_int8_skip_modules).
+            w = getattr(getattr(down_proj, "base_layer", down_proj), "weight", None)
+            if w is not None and w.dtype.is_floating_point:
+                gated_output = gated_output.to(w.dtype)
+        with torch.autocast(device_type=device_type, enabled=False):
+            out = down_proj(gated_output)
+
+        weighted_output = out.to(torch.float32) * routing_weights[token_idx, expert_idx, None].to(torch.float32)
+        next_states.index_add_(0, token_idx, weighted_output)
+
+        offset += count
+    next_states = next_states.view(batch_size, -1, self.hidden_size)
+    return _bnb4bit_training_out(next_states, hidden_states) if self.training else next_states.to(hidden_states.dtype)
+
+
+@torch.compiler.disable
 def _try_grouped_bnb4bit(self, hidden_states, router_indices, routing_weights,
                          batch_size, num_tokens, num_experts, top_k):
     """Grouped bnb-4bit forward, or None to fall back; one opaque call, a single graph break."""
@@ -3245,11 +3328,24 @@ def _try_grouped_bnb4bit(self, hidden_states, router_indices, routing_weights,
             c for c in (getattr(_ckpt, "_StopRecomputationError", None), getattr(_ckpt, "CheckpointError", None))
             if c is not None
         )
-        if isinstance(exc, control) or isinstance(exc, torch.OutOfMemoryError):
+        if isinstance(exc, control):
             raise
+        if isinstance(exc, torch.cuda.OutOfMemoryError):
+            # Adapter-free no-grad passes retry on the loop: it dequantizes one expert at a time, not the whole stack.
+            if torch.is_grad_enabled() or getattr(self, "_unsloth_grouped_lora", None) is not None:
+                raise
+            del exc
+            return None
         if UNSLOTH_ENABLE_LOGGING:
             import traceback; traceback.print_exc()
         return None  # fall through to the per-expert loop
+
+
+def _bnb4bit_training_out(out, hidden_states):
+    """bf16 streams return bf16 unless UNSLOTH_GPT_OSS_BNB_FP32_RESIDUAL=1; fp16 keeps float32 to avoid overflow."""
+    if hidden_states.dtype == torch.bfloat16 and os.environ.get("UNSLOTH_GPT_OSS_BNB_FP32_RESIDUAL", "0") != "1":
+        return out.to(torch.bfloat16)
+    return out
 
 
 def torch_native_forward(
@@ -3278,7 +3374,7 @@ def torch_native_forward(
             batch_size, num_tokens, num_experts, top_k,
         )
         if grouped is not None:
-            return grouped
+            return _bnb4bit_training_out(grouped, hidden_states)
 
     # Dense eval is experts x tokens (unsloth issue 3411); keep in step with the class-body forward, which the compiled cache emits standalone.
     eval_routed = (
@@ -3299,51 +3395,9 @@ def torch_native_forward(
                 return grouped.to(hidden_states.dtype)
 
     if self.training or eval_routed:
-        with torch.no_grad():
-            flat_experts = router_indices.flatten()  # [tokens * topk]
-            token_ids = torch.arange(num_tokens, device=hidden_states.device).repeat_interleave(top_k)
-            
-            sorted_idx = flat_experts.argsort(stable=True)
-            sorted_tokens = token_ids[sorted_idx]
-            
-            # bincount on purpose: the .tolist() below already syncs.
-            counts = torch.bincount(flat_experts, minlength=num_experts).tolist()
-        
-        next_states = torch.zeros_like(hidden_states, dtype=torch.float32, device=hidden_states.device)
-        offset = 0
-        
-        for expert_idx in range(num_experts):
-            count = counts[expert_idx]
-            if count == 0:
-                continue
-            
-            # Use pre-computed indices (no torch.where needed)
-            token_idx = sorted_tokens[offset:offset + count]
-            current_state = hidden_states[token_idx]
-            
-            gate_up = self.gate_up_projs[expert_idx](current_state)
-            down_proj = self.down_projs[expert_idx]
-            gated_output = swiglu_torch_forward(gate_up, self.alpha, self.limit, dtype = torch.float32)
-
-            gated_output = gated_output.to(torch.float32)
-            device_type = gated_output.device.type if isinstance(gated_output.device.type, str) and gated_output.device.type != "mps" else "cpu"
-            # Float32 via _pre_set_compute_dtype (forced-float32 path only, else compute dtype incl.
-            # bfloat16), float32 gated_output Linear4bit restores, autocast off for unquantized
-            # F.linear; adapter matmuls are not fp32 (forced-float32 LoRA casts to float16).
-            if not self.training:
-                # Eval also reaches here with unquantized 16-bit experts (llm_int8_skip_modules).
-                w = getattr(getattr(down_proj, "base_layer", down_proj), "weight", None)
-                if w is not None and w.dtype.is_floating_point:
-                    gated_output = gated_output.to(w.dtype)
-            with torch.autocast(device_type=device_type, enabled=False):
-                out = down_proj(gated_output)
-            
-            weighted_output = out.to(torch.float32) * routing_weights[token_idx, expert_idx, None].to(torch.float32)
-            next_states.index_add_(0, token_idx, weighted_output)
-            
-            offset += count
-        next_states = next_states.view(batch_size, -1, self.hidden_size)
-        return next_states.to(torch.float32 if self.training else hidden_states.dtype)
+        return _bnb4bit_expert_loop(
+            self, hidden_states, router_indices, routing_weights, batch_size, num_tokens, num_experts, top_k,
+        )
     elif (
         num_tokens * top_k <= ROUTED_MAX_SLOTS
         and (routed := routed_experts_forward(self, hidden_states, router_indices, routing_weights)) is not None
@@ -3448,6 +3502,10 @@ def patch_GptOssAttention():
         )
 
         assert flex_attention_with_sink is not None
+        try:
+            from unsloth_zoo.flex_attention.flash_sink import flash_attention_with_sink_or_none
+        except Exception:
+            flash_attention_with_sink_or_none = None
         try:
             from torch.nn.attention.flex_attention import BlockMask as _BlockMask
         except Exception:
@@ -3695,13 +3753,17 @@ def patch_GptOssAttention():
             value_states = value_states.to(query_states.dtype)
 
         if self.training:
-            attn_output = flex_attention_with_sink(
-                self,
-                query_states,
-                key_states,
-                value_states,
-                attention_mask = attention_mask,
-            )
+            attn_output = flash_attention_with_sink_or_none(
+                self, query_states, key_states, value_states, attention_mask, getattr(self, "attention_dropout", 0.0),
+            ) if flash_attention_with_sink_or_none is not None else None
+            if attn_output is None:
+                attn_output = flex_attention_with_sink(
+                    self,
+                    query_states,
+                    key_states,
+                    value_states,
+                    attention_mask = attention_mask,
+                )
             attn_weights = None
         elif _BlockMask is not None and isinstance(attention_mask, _BlockMask):
             if attention_mask.kv_num_blocks.device != query_states.device:
@@ -4272,9 +4334,11 @@ def patch_GptOssModel():
                 elif (
                     _actual_experts.__class__.__name__ == "Mxfp4GptOssExperts"
                 ):
-                    if mlp_forward is None:
-                        raise RuntimeError("Unsloth: MXFP4 forward is not found")
-                    hidden_states, _ = mlp_forward(decoder_layer.mlp, hidden_states)
+                    if mlp_forward is not None:
+                        hidden_states, _ = mlp_forward(decoder_layer.mlp, hidden_states)
+                    else:
+                        # Newer transformers (5.22.2 and 5.27.1) moved mlp_forward into Mxfp4GptOssMLP.forward
+                        hidden_states, _ = decoder_layer.mlp(hidden_states)
                 else:
                     hidden_states = moe_forward_inference_bf16(decoder_layer.mlp, hidden_states)
                 if fused_norms:

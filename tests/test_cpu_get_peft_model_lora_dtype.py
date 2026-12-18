@@ -27,6 +27,17 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _tiny_qwen3 import tiny_snapshot  # noqa: E402
 
 
+@pytest.fixture(autouse = True)
+def _native_bf16_cpu(monkeypatch):
+    # Since #3667, CPUs without AMX/AVX512-BF16 load bf16 as float32, so pin native bf16 for host-independent tests.
+    from unsloth_zoo.cpu import runtime
+
+    monkeypatch.setenv("UNSLOTH_CPU_BF16", "1")
+    runtime.cpu_bf16_supported.cache_clear()
+    yield
+    runtime.cpu_bf16_supported.cache_clear()
+
+
 def _load():
     from unsloth_zoo.cpu.loader import FastCPUModel
     model, _ = FastCPUModel.from_pretrained(tiny_snapshot(), load_in_4bit = False, dtype = torch.float32)
@@ -73,6 +84,30 @@ def test_bfloat16_adapters_on_a_bfloat16_model(lora_dtype, monkeypatch):
     assert adapters and all(p.dtype == torch.bfloat16 for p in adapters)
 
 
+def test_reopened_adapter_honors_explicit_bfloat16_without_reinitializing(tmp_path, monkeypatch):
+    monkeypatch.delenv("UNSLOTH_BF16_STOCHASTIC_ROUNDING", raising = False)
+    FastCPUModel, base = _load_bf16()
+    original = FastCPUModel.get_peft_model(base, r = 4, lora_alpha = 4, lora_dtype = "bf16", random_state = 7)
+    expected = [p.detach().clone() for p in _adapters(original)]
+    original.save_pretrained(tmp_path)
+    reopened, _ = FastCPUModel.from_pretrained(
+        str(tmp_path), tokenizer_name = tiny_snapshot(), load_in_4bit = False, dtype = torch.bfloat16,
+    )
+    before = _adapters(reopened)
+    assert before and len(before) == len(expected)
+    assert FastCPUModel.get_peft_model(reopened) is reopened
+    assert all(p.dtype == torch.float32 for p in before), "PEFT reopens the adapters in float32"
+    assert FastCPUModel.get_peft_model(reopened, lora_dtype = "bf16") is reopened
+    after = _adapters(reopened)
+    assert len(after) == len(before)
+    dtypes = sorted({str(p.dtype) for p in after})
+    assert dtypes == ["torch.bfloat16"], f"{len(after)} reopened adapters have dtypes {dtypes} after lora_dtype = bf16"
+    assert getattr(reopened, "_unsloth_cpu_lora_dtype", None) == torch.bfloat16, "no stochastic rounding marker"
+    for old, new, saved in zip(before, after, expected):
+        assert new is old, "the adapter Parameter was replaced"
+        assert torch.equal(new, saved), f"saved adapter changed by {float((new.float() - saved.float()).abs().max())}"
+
+
 @pytest.mark.parametrize("value", ["0", "false"])
 def test_bfloat16_is_refused_before_peft_without_stochastic_rounding(value, monkeypatch):
     from peft import PeftModel
@@ -90,6 +125,21 @@ def test_bfloat16_adapters_need_a_bfloat16_model(monkeypatch, capsys):
     peft_model = FastCPUModel.get_peft_model(model, r = 4, lora_alpha = 4, lora_dtype = torch.bfloat16)
     assert all(p.dtype == torch.float32 for p in _adapters(peft_model))
     assert "keeping float32 adapters" in capsys.readouterr().out
+
+
+def test_bfloat16_adapters_on_a_bfloat16_model_with_an_fp8_table_first(monkeypatch):
+    # An FP8 embedding is the first floating parameter: the model is still bfloat16.
+    fp8 = getattr(torch, "float8_e4m3fn", None)
+    if fp8 is None:
+        pytest.skip(reason = "torch without float8_e4m3fn")
+    monkeypatch.delenv("UNSLOTH_BF16_STOCHASTIC_ROUNDING", raising = False)
+    FastCPUModel, model = _load_bf16()
+    embed = model.get_input_embeddings()
+    embed.weight = torch.nn.Parameter(embed.weight.detach().to(fp8), requires_grad = False)
+    assert next(p for p in model.parameters() if p.is_floating_point()).dtype == fp8
+    peft_model = FastCPUModel.get_peft_model(model, r = 4, lora_alpha = 4, lora_dtype = torch.bfloat16)
+    adapters = _adapters(peft_model)
+    assert adapters and all(p.dtype == torch.bfloat16 for p in adapters)
 
 
 def _train_lora(tmp_path, monkeypatch, optim, steps = 6):

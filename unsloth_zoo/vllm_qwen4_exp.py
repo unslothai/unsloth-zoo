@@ -14,16 +14,21 @@
 # You should have received a copy of the GNU Lesser General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""fast_inference for Qwen3.8-Flash-Next (model_type qwen4_exp).
+"""fast_inference for Qwen3.8-Flash-Next (model_type qwen4_exp) and Qwen4 MoE (model_type qwen4_moe, Qwen4-35B-A3B).
 
 vLLM >= 0.34 serves Qwen4Exp (Gated DeltaNet + QSA sparse attention + hyper-connections + a PLE n-gram table).
 This module maps every vLLM tensor onto the transformers names as views of vLLM's storage, refuses what cannot
 be shared, and carries the one vLLM 0.34.0 load fix the model needs.
+
+Qwen4 MoE is the same network under another model_type; vLLM without its architecture serves it as Qwen4Exp.
 """
 
 __all__ = [
     "is_qwen4_exp_config",
+    "is_qwen4_moe_config",
     "check_vllm_supports_qwen4_exp",
+    "Qwen4MoeAsQwen4ExpConfig",
+    "qwen4_moe_vllm_engine_args",
     "patch_vllm_qwen4_exp",
     "qwen4_exp_layer_templates",
     "qwen4_exp_empty_config_attrs",
@@ -40,10 +45,19 @@ import torch
 from .log import logger
 
 
-def is_qwen4_exp_config(config):
+def _qwen4_model_type(config):
     text_config = getattr(config, "text_config", None) or config
-    model_type = str(getattr(text_config, "model_type", "") or getattr(config, "model_type", "") or "")
-    return model_type.startswith("qwen4_exp")
+    return str(getattr(text_config, "model_type", "") or getattr(config, "model_type", "") or "")
+pass
+
+
+def is_qwen4_exp_config(config):
+    return _qwen4_model_type(config).startswith(("qwen4_exp", "qwen4_moe"))
+pass
+
+
+def is_qwen4_moe_config(config):
+    return _qwen4_model_type(config).startswith("qwen4_moe")
 pass
 
 
@@ -117,12 +131,139 @@ def _vllm_supported_architectures():
 pass
 
 
+_QWEN4_MOE_TO_QWEN4_EXP_ARCH = {
+    "Qwen4MoeForConditionalGeneration": "Qwen4ExpForConditionalGeneration",
+    "Qwen4MoeForCausalLM": "Qwen4ExpForCausalLM",
+}
+
+
+def _qwen4_moe_vllm_archs(config):
+    archs = list(getattr(config, "architectures", None) or [])
+    if archs: return archs
+    return ["Qwen4MoeForConditionalGeneration" if hasattr(config, "text_config") else "Qwen4MoeForCausalLM"]
+pass
+
+
+def _qwen4_moe_needs_alias(config, supported = None):
+    if not is_qwen4_moe_config(config): return False
+    if supported is None: supported = _vllm_supported_architectures()
+    if supported is None: return False
+    archs = _qwen4_moe_vllm_archs(config)
+    if all(a in supported for a in archs): return False
+    return all(_QWEN4_MOE_TO_QWEN4_EXP_ARCH.get(a, a) in supported for a in archs)
+pass
+
+
+def _qwen4_exp_model_type(model_type):
+    return "qwen4_exp" + model_type[len("qwen4_moe"):] if model_type.startswith("qwen4_moe") else model_type
+pass
+
+
+class Qwen4MoeAsQwen4ExpConfig:
+    """hf_overrides callable: qwen4_moe config rebuilt as Qwen4ExpConfig, then the dict `overrides` (vLLM applies a
+    dict or a callable, not both). Module level so a spawned engine core can unpickle it."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    def __init__(self, overrides = None):
+        self.overrides = dict(overrides or {})
+
+    def __call__(self, hf_config):
+        model_type = str(getattr(hf_config, "model_type", "") or "")
+        if model_type.startswith("qwen4_moe"):
+            import transformers
+            config_dict = hf_config.to_dict()
+            config_dict["model_type"] = _qwen4_exp_model_type(model_type)
+            for key in ("text_config", "vision_config"):
+                sub = config_dict.get(key)
+                if isinstance(sub, dict) and str(sub.get("model_type", "")).startswith("qwen4_moe"):
+                    sub["model_type"] = _qwen4_exp_model_type(sub["model_type"])
+            config_dict["architectures"] = [
+                _QWEN4_MOE_TO_QWEN4_EXP_ARCH.get(a, a) for a in _qwen4_moe_vllm_archs(hf_config)
+            ]
+            config_cls = transformers.Qwen4ExpConfig if "text_config" in config_dict else transformers.Qwen4ExpTextConfig
+            name_or_path = getattr(hf_config, "name_or_path", None) or getattr(hf_config, "_name_or_path", "")
+            hf_config = config_cls.from_dict(config_dict, name_or_path = name_or_path)
+        if self.overrides:
+            hf_config.update(self.overrides)
+        return hf_config
+pass
+
+
+def _qwen4_compat_tokenizer(model_name):
+    """tokenizer-compat/ when the root tokenizer is remote code: vLLM loads tokenizers without trust_remote_code."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    import json
+    model_name = str(model_name)
+
+    def fetch(filename):
+        if os.path.isdir(model_name):
+            path = os.path.join(model_name, filename)
+            return path if os.path.isfile(path) else None
+        try:
+            from huggingface_hub import hf_hub_download
+            return hf_hub_download(model_name, filename)
+        except Exception:
+            return None
+
+    root = fetch("tokenizer_config.json")
+    if root is None: return None
+    try:
+        with open(root, "r", encoding = "utf-8") as f:
+            auto_map = json.load(f).get("auto_map") or {}
+    except Exception:
+        return None
+    if not auto_map.get("AutoTokenizer"): return None
+    compat = fetch("tokenizer-compat/tokenizer.json")
+    if compat is None: return None
+    for name in ("tokenizer_config.json", "chat_template.jinja", "vocab.json", "merges.txt"):
+        fetch(f"tokenizer-compat/{name}")
+    return os.path.dirname(compat)
+pass
+
+
+def check_qwen4_moe_speculative(config, speculative_config, supported = None):
+    """MTP needs vLLM's Qwen4ExpMTP draft, but vLLM rewrites the draft config for MTP before the target's
+    hf_overrides callable runs, so through the Qwen4Exp alias the draft would be a second full model."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    if not isinstance(speculative_config, dict): return
+    method = str(speculative_config.get("method", None) or "")
+    if method != "mtp" and not method.endswith("_mtp"): return
+    if not _qwen4_moe_needs_alias(config, supported): return
+    raise NotImplementedError(
+        "Unsloth: MTP speculative decoding for Qwen4 MoE needs a vLLM that registers Qwen4 MoE itself. This vLLM "
+        "serves it through Qwen4Exp, which would load the MTP draft as a second full model. Use another "
+        "speculative method (for example suffix or ngram), or leave speculative_config unset."
+    )
+pass
+
+
+def qwen4_moe_vllm_engine_args(config, model_name, engine_args, supported = None):
+    # All Unsloth Zoo code licensed under LGPLv3
+    if not is_qwen4_moe_config(config): return {}
+    check_qwen4_moe_speculative(config, engine_args.get("speculative_config", None), supported)
+    extra = {}
+    if engine_args.get("tokenizer") in (None, model_name):
+        compat = _qwen4_compat_tokenizer(model_name)
+        if compat is not None: extra["tokenizer"] = compat
+    if _qwen4_moe_needs_alias(config, supported):
+        overrides = engine_args.get("hf_overrides") or {}
+        if callable(overrides):
+            raise NotImplementedError(
+                "Unsloth: fast_inference for Qwen4 MoE on this vLLM rebuilds the config through hf_overrides, "
+                "which is already a callable here. Upgrade vLLM to a release with Qwen4 MoE support."
+            )
+        extra["hf_overrides"] = Qwen4MoeAsQwen4ExpConfig(overrides)
+    return extra
+pass
+
+
 def check_vllm_supports_qwen4_exp(config, supported = None):
     """Refuse before vLLM starts when it has no Qwen4Exp implementation (added in vLLM 0.34)."""
     # All Unsloth Zoo code licensed under LGPLv3
     if supported is None: supported = _vllm_supported_architectures()
     if supported is None: return
     archs = list(getattr(config, "architectures", None) or ["Qwen4ExpForConditionalGeneration"])
+    if is_qwen4_moe_config(config):
+        archs = [a if a in supported else _QWEN4_MOE_TO_QWEN4_EXP_ARCH.get(a, a) for a in _qwen4_moe_vllm_archs(config)]
     missing = [a for a in archs if a not in supported]
     if missing:
         try:

@@ -40,11 +40,16 @@ def _clean(monkeypatch):
     for name in _ENV:
         monkeypatch.delenv(name, raising = False)
     monkeypatch.setenv("UNSLOTH_MOE_SELECTIVE_DEQUANT", "0")
+    monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "0")   # unset is fused auto on sm120 (no fold / kept base there)
+    # The kept base lives on the grouped_mm path; auto picks unsloth_triton on ROCm gfx1151 (no base GEMM to count).
+    monkeypatch.setenv("UNSLOTH_MOE_BACKEND", "grouped_mm")
+    MU.select_moe_backend.cache_clear()
     MU._TRITON_GROUPED_MM_POLICY.clear()
     KB.KEEP_BASE_STATS.clear()
     KB._ORDER.clear()
     GC.MOE_GC_ROUTING_STATS.clear()
     yield
+    MU.select_moe_backend.cache_clear()
     MU._TRITON_GROUPED_MM_POLICY.clear()
     assert getattr(GC._GC_ROUTING_TLS, "frame", None) is None
 
@@ -182,6 +187,74 @@ def test_budget_evicts_oldest_and_stays_exact(monkeypatch):
     KB.KEEP_BASE_STATS.clear()
     _step(layers, x0)
     assert KB.KEEP_BASE_STATS["stored"] == 0
+
+
+def _suspended_step(layers, x0, checkpointer = GC.Unsloth_Gradient_Checkpointer):
+    for p in layers.parameters():
+        p.grad = None
+    x = x0.detach().clone().requires_grad_(True)
+    h = x
+    with KB.keep_base_suspended():
+        for layer in layers:
+            h = checkpointer.apply(layer, h)
+    loss = (h.float() ** 2).mean()
+    loss.backward()
+    return loss.detach(), x.grad.clone(), [p.grad.clone() for p in layers.parameters() if p.grad is not None]
+
+
+@needs_gpu
+@pytest.mark.parametrize("fold", ["0", "1"])
+def test_suspended_keeps_no_16bit_base_and_matches_off(monkeypatch, fold):
+    monkeypatch.setenv("UNSLOTH_MOE_LORA_FOLD", fold)
+    layers = nn.ModuleList([Layer(seed = 0), Layer(seed = 1)]).train()
+    x0 = _x()
+    calls = []
+    real = MU._base_grouped_mm
+    monkeypatch.setattr(MU, "_base_grouped_mm", lambda *a, **k: calls.append(torch.is_grad_enabled()) or real(*a, **k))
+    monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", "0")
+    off = _step(layers, x0)
+    calls_off = list(calls)
+    calls.clear()
+    monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", "1")
+    sus = _suspended_step(layers, x0)
+    for a, b in zip([sus[0], sus[1], *sus[2]], [off[0], off[1], *off[2]]):
+        assert torch.equal(a, b)
+    assert len(sus[2]) == len(off[2])
+    assert calls == calls_off, (calls, calls_off)
+    assert KB.KEEP_BASE_STATS["stored"] == 0 and KB.KEEP_BASE_STATS["reused"] == 0
+    assert KB.KEEP_BASE_STATS["missing"] == 0 and KB.KEEP_BASE_STATS["mismatch"] == 0
+    assert KB.KEEP_BASE_STATS["suspended"] == 4
+    assert KB.kept_base_bytes() == 0
+    _step(layers, x0)
+    assert KB.KEEP_BASE_STATS["stored"] == 4 and KB.KEEP_BASE_STATS["reused"] == 4
+
+
+@needs_gpu
+def test_suspended_still_keeps_a_quantized_base(monkeypatch):
+    pytest.importorskip("bitsandbytes")
+    monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "0")
+    layers = nn.ModuleList([Layer(nf4 = True)]).train()
+    n = []
+    real = MU._dequantize_bnb4bit_full
+    monkeypatch.setattr(MU, "_dequantize_bnb4bit_full", lambda p: n.append(1) or real(p))
+    _suspended_step(layers, _x())
+    assert len(n) == 4 and KB.KEEP_BASE_STATS["suspended"] == 0
+    assert KB.KEEP_BASE_STATS["stored"] == 2 and KB.KEEP_BASE_STATS["reused"] == 2
+
+
+def test_suspended_marks_only_first_pass_frames(monkeypatch):
+    frame_in, frame_out = GC.CheckpointRoutingFrame(), GC.CheckpointRoutingFrame()
+    module = nn.Linear(2, 2).train()
+    with KB.keep_base_suspended():
+        with KB.keep_base_suspended():
+            assert KB.keep_base_slot(module, (frame_in, 0, False)) is not None
+        assert KB._SUSPENDED.depth == 1
+        KB.keep_base_slot(module, (frame_out, 0, True))
+    assert KB._SUSPENDED.depth == 0
+    KB.keep_base_slot(module, (frame_out, 0, False))
+    assert frame_in in KB._DECLINED and frame_out not in KB._DECLINED
+    assert KB._unquantized(torch.zeros(1, dtype = torch.bfloat16))
+    assert not KB._unquantized(torch.zeros(1, dtype = torch.int8))
 
 
 @needs_gpu

@@ -27,7 +27,9 @@ from __future__ import annotations
 __all__ = [
     "EMPTY_LOGITS",
     "lm_head_fake_quantize",
+    "lm_head_input",
     "lm_head_needs_module_forward",
+    "lm_head_weight_meta",
     "unsloth_fused_lm_head_loss",
 ]
 
@@ -38,6 +40,7 @@ import torch
 
 from . import cross_entropy_loss as _ce
 from .cross_entropy_loss import lm_head_needs_module_forward, unsloth_fsdp_unshard, unsloth_fused_ce_loss
+from .packed_head import lm_head_weight_meta, packed_lm_head
 
 
 EMPTY_LOGITS = torch.empty(0)
@@ -52,6 +55,50 @@ _KERNEL_KWARGS = frozenset(_ce._FUSED_LINEAR_CE_KWARGS) | frozenset(("n_chunks",
 def lm_head_on_old_cuda_arch(weight):
     """Replaced by unsloth_zoo.compiler.lm_head_on_old_cuda_arch, which owns the pre-Turing card set."""
     return False
+
+
+def lm_head_input(hidden_states, lm_head):
+    """The logits head input in the head's floating dtype. Gemma 3 on float16 GPUs ends its decoder in a
+    float16 RMSNorm while a full finetune keeps lm_head in float32, so a plain forward outside autocast raised
+    `expected mat1 and mat2 to have the same dtype`. Under autocast F.linear recasts both operands itself, so the
+    input passes as is there (a cast first would add a copy and could round twice); other heads pass as is."""
+    # The module that runs; never .weight of a packed head (decodes) or a TrainableTokensWrapper (merges [V, H]).
+    base = _active_saved_module(lm_head)
+    if base is None:
+        base = getattr(lm_head, "original_module", None)
+    base = lm_head if base is None else base
+    while getattr(base, "base_layer", None) is not None:
+        base = base.base_layer
+    weight = None if packed_lm_head(base) is not None else getattr(base, "weight", None)
+    if (
+        weight is None
+        or not isinstance(hidden_states, torch.Tensor)
+        or type(weight) not in (torch.Tensor, torch.nn.Parameter)
+        or hidden_states.dtype == weight.dtype
+        or weight.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or not hidden_states.is_floating_point()
+        or _autocast_enabled(hidden_states.device.type)
+    ):
+        return hidden_states
+    return hidden_states.to(weight.dtype)
+
+
+def _active_saved_module(lm_head):
+    saved = getattr(lm_head, "modules_to_save", None)
+    if not isinstance(saved, torch.nn.ModuleDict) or getattr(lm_head, "disable_adapters", False):
+        return None
+    active = getattr(lm_head, "active_adapters", None) or ()
+    for name in [active] if isinstance(active, str) else active:
+        if name in saved:
+            return saved[name]
+    return None
+
+
+def _autocast_enabled(device_type):
+    try:
+        return torch.is_autocast_enabled(device_type)
+    except (TypeError, RuntimeError):  # torch < 2.4 has no device argument; meta and other devices refuse it
+        return torch.is_autocast_enabled() if device_type == "cuda" else False
 
 
 def lm_head_fake_quantize(lm_head, hidden_states):
@@ -153,7 +200,7 @@ def unsloth_fused_lm_head_loss(
     unsloth_fsdp_unshard(lm_head)
     # A head on a pre-Turing card skips Inductor. Asked after unshard: FSDP2 CPUOffloadPolicy keeps
     # the shard on CPU until then.
-    if kwargs.get("torch_compile", True) and lm_head_on_old_cuda_arch(lm_head.weight):
+    if kwargs.get("torch_compile", True) and lm_head_on_old_cuda_arch(lm_head_weight_meta(lm_head)):
         kwargs["torch_compile"] = False
     hidden_states, weight = lm_head_fake_quantize(lm_head, hidden_states)
     loss = unsloth_fused_ce_loss(

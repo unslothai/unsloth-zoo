@@ -607,9 +607,16 @@ class _MarkerModel(DecisionPipeline):
         # A folder holding only the network still loads, for callers that build the batches themselves.
         self.tokenizer = None
         if (folder / "tokenizer" / "tokenizer.json").is_file():
-            self.tokenizer = Tokenizer.from_file(str(folder / "tokenizer" / "tokenizer.json"))
-            self.tokenizer.no_truncation()
-            self.tokenizer.no_padding()
+            tokenizer = Tokenizer.from_file(str(folder / "tokenizer" / "tokenizer.json"))
+            if hasattr(tokenizer, "no_truncation"):
+                tokenizer.no_truncation()
+                tokenizer.no_padding()
+            else:
+                # tokenizers 1.x: settings live on the Tokenizer, encoding on its compile().
+                tokenizer.truncation = None
+                tokenizer.padding = None
+                tokenizer = tokenizer.compile()
+            self.tokenizer = tokenizer
             special = json.loads((folder / "tokenizer" / "tokenizer_config.json").read_text())
             self.mask_text = _special_token(special, "mask_token")
             self.cls_id, self.sep_id, self.mask_id = (
@@ -1340,7 +1347,7 @@ def _flatten(value, indent = 0):
 
 
 def _require_safe_torch_load(torch, path):
-    # torch < 2.6 runs code from a crafted file even with weights_only=True (CVE-2025-32434).
+    # torch < 2.6 runs code from a crafted file even with weights_only=True.
     from packaging.version import Version
 
     if Version(str(torch.__version__)).release < (2, 6):
@@ -2663,7 +2670,7 @@ def clef_training_network(
 
 
 def _decoder_for_training(pipeline, full_finetuning, r, lora_alpha, target_modules, **lora):
-    from .loader import FastMLXModel, _lora_name_matches_target, _mlx_language_layers
+    from .loader import FastMLXModel, _freeze_integer_leaves, _lora_name_matches_target, _mlx_language_layers
     from .utils import _get_text_model, describe_output_head
 
     if full_finetuning and any(path.endswith(".scales") for path, _ in tree_flatten(pipeline.model.parameters())):
@@ -2687,6 +2694,7 @@ def _decoder_for_training(pipeline, full_finetuning, r, lora_alpha, target_modul
         # Only what a text prompt reaches: a trainable weight without a gradient would still decay.
         pipeline.model.freeze()
         _get_text_model(pipeline.model).unfreeze()
+        _freeze_integer_leaves(pipeline.model)
         output = describe_output_head(pipeline.model)
         if output.status != "tied":
             # The head reads the output embedding without training it.

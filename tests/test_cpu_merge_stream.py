@@ -23,6 +23,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from _stale_torchao import with_prelude
 import torch
 
 
@@ -67,7 +68,7 @@ def _lora_model(name, dtype, frozen_bf16 = False):
 
 
 @pytest.mark.parametrize("case", ["bf16", "fp32", "fp32_frozen_bf16", "full_ft_fp32", "sharded"])
-@pytest.mark.parametrize("save_method", ["merged_16bit", "merged_32bit"])
+@pytest.mark.parametrize("save_method", ["merged_16bit", "merged_float32"])
 def test_streamed_merge_matches_the_copying_path(tmp_path, monkeypatch, case, save_method):
     from unsloth_zoo.cpu import loader
     if case == "full_ft_fp32":
@@ -254,7 +255,7 @@ def _lora_llama(dtype = torch.float32, vocab = 256, hidden = 64, mixed = False):
 
 
 @pytest.mark.parametrize("case", ["single", "sharded", "mixed_dtype"])
-@pytest.mark.parametrize("save_method", ["merged_16bit", "merged_32bit"])
+@pytest.mark.parametrize("save_method", ["merged_16bit", "merged_float32"])
 def test_streamed_merge_files_are_byte_identical(tmp_path, case, save_method):
     """Not only the tensors: every file (safetensors layout, shard grouping, index) matches save_pretrained's."""
     from unsloth_zoo.cpu import loader
@@ -289,7 +290,7 @@ def test_streamed_merge_default_shard_size_follows_save_pretrained(tmp_path):
     torch.manual_seed(0)
     model = SmallShards(config)
     model.save_pretrained(tmp_path / "copy")
-    assert loader._stream_merged_save(model, str(tmp_path / "stream"), "merged_32bit") is True
+    assert loader._stream_merged_save(model, str(tmp_path / "stream"), "merged_float32") is True
     assert _file_hashes(tmp_path / "stream") == _file_hashes(tmp_path / "copy")
 
 
@@ -318,7 +319,7 @@ print("OK")
 def test_streamed_merge_into_the_directory_the_model_was_loaded_from(tmp_path, dtype):
     """In-place overwrite of mmapped weights destroyed the source (SIGBUS); write aside, move."""
     script = tmp_path / "run.py"
-    script.write_text(_SOURCE_DIR_SCRIPT)
+    script.write_text(with_prelude(_SOURCE_DIR_SCRIPT))
     env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1]) + os.pathsep + os.environ.get("PYTHONPATH", "")}
     result = subprocess.run([sys.executable, str(script), str(tmp_path / "src"), str(tmp_path / "ref"), dtype],
                             capture_output = True, text = True, env = env, timeout = 600)
@@ -347,3 +348,49 @@ def test_streamed_merge_interrupted_keeps_the_previous_export(tmp_path):
     finally:
         loader._merged_weight = original
     assert _file_hashes(out) == before
+
+
+@pytest.mark.parametrize("packed", ["linear", "expert_param"])
+def test_streamed_merge_falls_back_for_packed_gguf_blocks(packed):
+    from unsloth_zoo.cpu import loader
+    from peft import LoraConfig, get_peft_model
+    model = get_peft_model(_tiny_llama(), LoraConfig(r = 4, target_modules = ["q_proj", "v_proj"]))
+    assert loader._stream_merge_source(model) is not None
+    mlp = model.get_base_model().model.layers[0].mlp
+    if packed == "linear":
+        mlp.down_proj.register_buffer("weight_packed", torch.zeros(4, dtype = torch.uint8))
+    else:
+        blocks = torch.nn.Parameter(torch.zeros(4, dtype = torch.uint8), requires_grad = False)
+        blocks.packed_format = "gguf"
+        mlp.register_parameter("experts_packed", blocks)
+    assert loader._stream_merge_source(model) is None
+
+
+@pytest.mark.parametrize("first, second", [(None, "1MB"), ("1MB", None)])
+def test_copying_merge_drops_the_previous_layout(tmp_path, first, second):
+    from peft import LoraConfig, get_peft_model
+    from unsloth_zoo.cpu import loader
+    model = get_peft_model(_tiny_model(), LoraConfig(r = 4, target_modules = ["q_proj"], modules_to_save = ["lm_head"]))
+    assert loader._stream_merge_source(model) is None
+    shard = lambda size: {"max_shard_size": size} if size else {}
+    out, ref = tmp_path / "out", tmp_path / "ref"
+    out.mkdir()
+    (out / "notes.txt").write_text("kept")
+    loader.save_pretrained_merged(model, str(out), save_method = "merged_16bit", **shard(first))
+    with torch.no_grad():
+        model.base_model.model.lm_head.modules_to_save["default"].weight.add_(1.0)
+    loader.save_pretrained_merged(model, str(out), save_method = "merged_16bit", **shard(second))
+    loader.save_pretrained_merged(model, str(ref), save_method = "merged_16bit", **shard(second))
+    weights = lambda d: sorted(f for f in os.listdir(d) if f.startswith("model"))
+    assert weights(out) == weights(ref), (weights(out), weights(ref))
+    assert (out / "notes.txt").read_text() == "kept"
+    tensors, _ = _read_checkpoint(out)
+    expected, _ = _read_checkpoint(ref)
+    assert set(tensors) == set(expected) and all(torch.equal(tensors[k], expected[k]) for k in expected)
+
+
+def test_save_merged_refuses_unknown_method(tmp_path):
+    from unsloth_zoo.cpu import loader
+    with pytest.raises(ValueError, match = "merged_32bit"):
+        loader._save_merged(_tiny_llama(), str(tmp_path / "x"), "merged_32bit")
+    assert not (tmp_path / "x").exists()

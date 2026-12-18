@@ -144,7 +144,7 @@ def _per(layers):
 def _limit_for(layers, ram_layers):
     # BlockSwap keeps the staging ring (two layers) and a layer of release lag out of the host budget.
     per = _per(layers)
-    return 2 * _disk._round_up(per) + per + ram_layers * per + 1024
+    return 2 * _disk.staging_slot_bytes(per) + per + ram_layers * per + 1024
 
 
 def _frozen(layers):

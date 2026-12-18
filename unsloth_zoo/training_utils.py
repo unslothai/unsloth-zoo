@@ -776,6 +776,12 @@ def prepare_model_for_training(
         pass
     pass
 
+    # Last, so the cache key sees final dtypes and the backward watcher a trainable parameter.
+    try:
+        from .rocm_tunableop import install_tunableop
+        install_tunableop(torch, model)
+    except Exception:
+        pass
     return model
 pass
 
@@ -961,17 +967,23 @@ def unsloth_train(trainer):
     leftover_ga = math.ceil(leftover_samples / bsz)
     if leftover_samples == 0: leftover_ga = ga
 
+    # Matches transformers Trainer: fractions below 1 are ratios of total steps.
     logging_steps = training_args.logging_steps
+    if 0 < logging_steps < 1: logging_steps = math.ceil(max_steps * logging_steps)
+    logging_steps = int(logging_steps)
     start_time = time.time()
     with ProgressBar(total = max_steps, dynamic_ncols = True) as progress_bar:
         for epoch in range(num_train_epochs):
 
             # We also need to shuffle the data loader every epoch!
             transformers_set_seed(training_args.seed + epoch)
+            data_seed = training_args.seed if training_args.data_seed is None else training_args.data_seed
             train_dataloader_iterator = iter(torch.utils.data.DataLoader(
                 trainer.train_dataset,
                 batch_size     = bsz,
-                sampler        = torch.utils.data.SequentialSampler(trainer.train_dataset),
+                sampler        = torch.utils.data.RandomSampler(
+                    trainer.train_dataset, generator = torch.Generator().manual_seed(data_seed + epoch),
+                ),
                 num_workers    = training_args.dataloader_num_workers,
                 collate_fn     = data_collator,
                 pin_memory     = training_args.dataloader_pin_memory,
@@ -1021,7 +1033,7 @@ def unsloth_train(trainer):
                     if float16_scaler.get_scale() >= scale: lr_scheduler.step()
                 optimizer.zero_grad()
 
-                if step % logging_steps == 0:
+                if logging_steps > 0 and step % logging_steps == 0:
                     progress_bar.write(f"{step}, {round(accumulated_loss.cpu().item(), 4)}")
                 pass
                 accumulated_loss.zero_()

@@ -155,3 +155,68 @@ def test_one_teacher_projection_per_batch(tmp_path, steps):
     with _CountTargetMatmuls(target_w) as counter:
         mtp_step_losses(draft, parts, final, ids, mask, labels, args)
     assert counter.count == 1, counter.count  # was one per depth
+
+
+class _TargetProjectionRows(TorchDispatchMode):
+    def __init__(self, weight):
+        super().__init__()
+        self.ptr, self.rows = weight.untyped_storage().data_ptr(), []
+
+    def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+        if func in MATMULS and any(
+            isinstance(t, torch.Tensor) and t.untyped_storage().data_ptr() == self.ptr for t in tree_leaves(args)
+        ):
+            self.rows.append(args[0].shape[0])
+        return func(*args, **(kwargs or {}))
+
+
+@pytest.mark.parametrize("prompt", [0, 9, 20])
+def test_trainer_skips_unsupervised_teacher_chunks(tmp_path, monkeypatch, prompt):
+    """Prompt-only projection chunks are skipped; loss and stats stay bitwise equal to projecting every row."""
+    from datasets import Dataset
+    from unsloth_zoo.speculative.trainer import MTPDataCollator, UnslothMTPTrainer
+
+    target = _target()
+    parts = resolve_text_parts(target)
+    torch.manual_seed(1)
+    head = build_mtp_head(parts["config"], device = DEVICE)
+    for p in head.parameters():
+        torch.nn.init.normal_(p, std = 0.2)
+    target_w = parts["lm_head"].weight
+    draft = _OwnDraftHead(head, target_w.detach().clone())
+    monkeypatch.setattr(losses, "LOGITS_BUDGET_BYTES", 4 * VOCAB * target_w.element_size())
+    gen = torch.Generator().manual_seed(2)
+    rows = []
+    for n in (24, 19):
+        ids = torch.randint(1, VOCAB, (n,), generator = gen).tolist()
+        rows.append({"input_ids": ids, "labels": [-100] * min(prompt, n) + ids[prompt:]})
+    args = MTPTrainingArguments(output_dir = str(tmp_path), mtp_num_steps = 3, mtp_label_source = "teacher",
+                                report_to = "none", use_cpu = DEVICE == "cpu")
+    trainer = UnslothMTPTrainer(model = draft, target_model = target, args = args,
+                                train_dataset = Dataset.from_list(rows), data_collator = MTPDataCollator(0))
+    batch = {k: v.to(DEVICE) for k, v in MTPDataCollator(0)(rows).items()}
+    draft.zero_grad(set_to_none = True)
+    with _TargetProjectionRows(target_w) as counter:
+        loss = trainer.compute_loss(draft, batch)
+    loss.backward()
+    grads = [p.grad.clone() for p in draft.parameters() if p.grad is not None]
+    stats = trainer._mtp_log[-1] if trainer._mtp_log else None
+
+    final = run_frozen_target(target, batch["input_ids"], attention_mask = batch["attention_mask"])["final"]
+    ref_loss, ref_stats, ref_grads = _loss_and_grads(
+        mtp_step_losses, draft, parts, final, batch["input_ids"], batch["attention_mask"], batch["labels"], args,
+    )
+    assert torch.equal(loss.detach(), ref_loss)
+    assert stats is None or stats == ref_stats
+    assert len(grads) == len(ref_grads) > 0
+    for a, b in zip(grads, ref_grads):
+        if DEVICE == "cpu":
+            assert torch.equal(a, b)
+        else:  # two identical CUDA backward calls differ by ~1e-8 without deterministic algorithms
+            torch.testing.assert_close(a, b, rtol = 1e-5, atol = 1e-7)
+    # Teacher position j is needed only when label j + 1 is supervised.
+    needed = _shift_window(batch["labels"] != -100, 1, batch["labels"].shape[1], False).flatten()
+    expected = sum(c.numel() for c in needed.split(4) if bool(c.any()))
+    assert sum(counter.rows) == expected, (counter.rows, expected)
+    if prompt:
+        assert expected < needed.numel()

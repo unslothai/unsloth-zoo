@@ -532,6 +532,7 @@ def _mlx_declared_iterable_length(dataset):
 
 from .utils import (
     _config_get,
+    is_mlx_norm_parameter_path,
     _validate_output_token_mask,
     _model_carries_audio_modules,
     _vlm_batch_carries_audio,
@@ -596,6 +597,7 @@ from .utils import (
     acquire_mlx_training_patches,
     pause_mlx_training_patches,
     release_mlx_training_patches,
+    _MLX_LOSS_SCALED_TRAINING,
     resume_mlx_training_patches,
     restore_mlx_norm_output_cast_state,
     set_mlx_norm_output_cast_to_input_dtype,
@@ -879,6 +881,15 @@ def _normalize_mlx_optimizer_name(name):
     return opt_name
 
 
+def _packed_like(optimizer, new, old, shape):
+    """``old`` repacked to ``new``'s layout: a resumed checkpoint may hold the moment unpacked or per-row packed."""
+    if isinstance(old, mx.array):
+        return optimizer._pack(old.reshape(shape))
+    if len(old) != len(new) or any(n.shape != o.shape for n, o in zip(new, old)):
+        return optimizer._pack(optimizer._unpack(old, shape))
+    return old
+
+
 def _donate_optimizer_state(optimizer):
     """Zero-copy reshape of each new state array splits mx.compile's multi-output update kernel, whose inputs MLX never donates, so p, m, v update in place."""
     apply_single = getattr(type(optimizer), "apply_single", None)
@@ -889,12 +900,25 @@ def _donate_optimizer_state(optimizer):
 
     def _apply_single(gradient, parameter, state):
         before = dict(state)
+        # Zero skipped grads so inf/nan never reach the optimizer math.
+        gate = getattr(owner(), "_unsloth_update_gate", None)
+        if gate is not None:
+            gradient = mx.where(gate, gradient, mx.zeros_like(gradient))
         updated = apply_single(owner(), gradient, parameter, state)
+        if gate is not None:
+            updated = mx.where(gate, updated, parameter).astype(updated.dtype)
         for key, value in state.items():
-            if isinstance(value, mx.array) and value is not before.get(key):
+            old = before.get(key)
+            if gate is not None and isinstance(value, (list, tuple)) and old is not None:
+                old = _packed_like(owner(), value, old, parameter.shape)
+                state[key] = type(value)(mx.where(gate, n, o).astype(n.dtype) for n, o in zip(value, old))
+            elif isinstance(value, mx.array) and value is not old:
+                if gate is not None and isinstance(old, mx.array):
+                    value = mx.where(gate, value, old).astype(value.dtype)
                 state[key] = value.reshape((1, *value.shape)).reshape(value.shape)
         return updated
 
+    _apply_single._unsloth_gated = True
     optimizer.apply_single = _apply_single
     return optimizer
 
@@ -1127,6 +1151,85 @@ def _resolve_mlx_grad_clipping(args):
     return 0.0, 0.0, 1.0, "leaf_norm"
 
 
+class _Float16LossScaler:
+    """Dynamic float16 loss scale, as torch.amp.GradScaler; the state is mx arrays so a compiled step carries it."""
+
+    def __init__(self, init_scale=2.0 ** 16, growth_interval=2000, min_scale=2.0 ** -24, max_scale=2.0 ** 24):
+        self.growth_interval = int(growth_interval)
+        self.min_scale, self.max_scale = float(min_scale), float(max_scale)
+        self.state = {
+            "scale": mx.array(float(init_scale), dtype=mx.float32),
+            "good_steps": mx.array(0, dtype=mx.int32),
+            "skipped": mx.array(0, dtype=mx.int32),
+        }
+
+    def state_dict(self):
+        return {"scale": float(self.state["scale"].item()), "good_steps": int(self.state["good_steps"].item()),
+                "skipped": int(self.state["skipped"].item())}
+
+    def load_state_dict(self, saved):
+        self.state["scale"] = mx.array(float(saved["scale"]), dtype=mx.float32)
+        self.state["good_steps"] = mx.array(int(saved.get("good_steps", 0)), dtype=mx.int32)
+        self.state["skipped"] = mx.array(int(saved.get("skipped", 0)), dtype=mx.int32)
+
+    @staticmethod
+    def all_finite(grad):
+        leaves = [mx.isfinite(mx.sum(g.astype(mx.float32))) for _, g in tree_flatten(grad)]
+        return mx.all(mx.stack(leaves)) if leaves else mx.array(True)
+
+    def advance(self, finite):
+        s = self.state
+        good = s["good_steps"] + 1
+        grow = good >= self.growth_interval
+        scale = mx.where(finite, mx.where(grow, s["scale"] * 2.0, s["scale"]), s["scale"] * 0.5)
+        s["scale"] = mx.clip(scale, self.min_scale, self.max_scale)
+        s["good_steps"] = mx.where(finite, mx.where(grow, 0, good), 0).astype(mx.int32)
+        s["skipped"] = s["skipped"] + mx.where(finite, 0, 1).astype(mx.int32)
+
+
+def _model_computes_in_float16(model):
+    # A trained float32 embedding master of a float16 model still feeds the decoder float16 through its output cast.
+    for _, m in model.named_modules():
+        d = getattr(m, "_unsloth_full_module_dtype", None)
+        if d is not None and d == mx.float16 and getattr(type(m).__call__, "_unsloth_output_cast", False):
+            return True
+    # Norms are excluded: training casts them to fp32 first, which would outvote MXFP4/MXFP8 models' fp16 weights.
+    trainable = {name for name, _ in tree_flatten(model.trainable_parameters())}
+    leaves = [(name, v) for name, v in tree_flatten(model.parameters())
+              if isinstance(v, mx.array) and mx.issubdtype(v.dtype, mx.floating)
+              and not is_mlx_norm_parameter_path(name)]
+    frozen = [v for name, v in leaves if name not in trainable] or [v for _, v in leaves]
+    counts = collections.Counter()
+    for v in frozen:
+        counts[v.dtype] += math.prod(v.shape)
+    return bool(counts) and counts.most_common(1)[0][0] == mx.float16
+
+
+def _shallow_tree_copy(tree):
+    if isinstance(tree, dict):
+        return {k: _shallow_tree_copy(v) for k, v in tree.items()}
+    if isinstance(tree, (list, tuple)):
+        return [_shallow_tree_copy(v) for v in tree]
+    return tree
+
+
+def _select_tree_inplace(keep_new, current, old, optimizer=None):
+    """Write where(keep_new, current, old) into ``current``'s own containers (compile captures them)."""
+    items = current.items() if isinstance(current, dict) else enumerate(current)
+    for k, v in list(items):
+        if isinstance(old, dict) and k not in old:
+            continue
+        o = old[k]
+        if (isinstance(v, (list, tuple)) and hasattr(optimizer, "_pack") and isinstance(current, dict)
+                and isinstance(current.get("v"), mx.array)):
+            o = _packed_like(optimizer, v, o, current["v"].shape)
+            current[k] = type(v)(mx.where(keep_new, n, p).astype(n.dtype) for n, p in zip(v, o))
+        elif isinstance(v, (dict, list)):
+            _select_tree_inplace(keep_new, v, o, optimizer)
+        elif isinstance(v, mx.array) and isinstance(o, mx.array):
+            current[k] = mx.where(keep_new, v, o).astype(v.dtype)
+
+
 def _clip_grad_by_value(grad, max_grad_value):
     """Elementwise clamp; preserves the historical max_grad_value contract."""
     return tree_map(lambda g: mx.clip(g, -max_grad_value, max_grad_value), grad)
@@ -1277,8 +1380,8 @@ def _prune_stale_checkpoints(output_dir, save_total_limit, keep_step=None):
     # Protected entry goes last before slicing (as HF); else save_total_limit + 1 dirs survive.
     protected = None if keep_step is None else int(keep_step)
     limit = save_total_limit
-    if limit == 1 and protected is not None:
-        # HF raises the limit to 2 here so the best and the latest both survive.
+    if limit == 1 and protected is not None and protected != checkpoints[-1][0]:
+        # HF raises the limit to 2 here so the best and the latest both survive; one when they are the same.
         limit = 2
     ordered = [child for step, child in checkpoints if step != protected]
     ordered += [child for step, child in checkpoints if step == protected]
@@ -1422,6 +1525,7 @@ _MLX_CONFIG_OPTIONAL_COPY_FIELDS = (
     "length_sorted_microbatches",
     "loss_type",
     "padding_free",
+    "fp16_loss_scaling",
 )
 
 
@@ -1549,6 +1653,8 @@ class MLXTrainingConfig:
     loss_type: str = "nll"
     # TRL SFTConfig.padding_free: SFT runs per-token modules on the real tokens only; appended LAST.
     padding_free: bool = False
+    # Appended LAST (positional binding).
+    fp16_loss_scaling: bool | None = None
 
     def __init__(self, *args, **kwargs):
         config_fields = [field for field in fields(type(self)) if field.init]
@@ -4413,6 +4519,9 @@ class MLXTrainer:
             else:
                 lr = mx.array(lr_value, dtype=mx.float32)
             scale = mx.array(1.0, dtype=mx.float32) - lr * mx.array(wd, dtype=mx.float32)
+            gate = getattr(optimizer, "_unsloth_update_gate", None)
+            if gate is not None:
+                scale = mx.where(gate, scale, mx.array(1.0, dtype=mx.float32))
             decayed.append((name, (parameter.astype(mx.float32) * scale).astype(parameter.dtype)))
         if decayed:
             model.update(tree_unflatten(decayed))
@@ -4864,8 +4973,13 @@ class MLXTrainer:
         if "wandb" in targets:
             try:
                 import wandb
+                # run_name defaults to output_dir; leave wandb to name the run then.
+                run_name = getattr(self.args, "run_name", None)
+                if run_name == getattr(self.args, "output_dir", None):
+                    run_name = None
                 wandb_run = wandb.init(
                     project=os.environ.get("WANDB_PROJECT", "unsloth-mlx"),
+                    name=run_name,
                     config={k: v for k, v in vars(self.args).items()
                             if not k.startswith("_")},
                 )
@@ -4885,7 +4999,8 @@ class MLXTrainer:
             if SummaryWriter is not None:
                 try:
                     tb_writer = SummaryWriter(
-                        log_dir=os.path.join(self.args.output_dir, "runs"))
+                        log_dir=getattr(self.args, "logging_dir", None)
+                        or os.path.join(self.args.output_dir, "runs"))
                 except Exception as e:
                     print(f"Unsloth: tensorboard init failed: {e}")
                     tb_writer = None
@@ -5217,6 +5332,7 @@ class MLXTrainer:
             iter_mlx_norm_output_cast_classes(model)
         )
         _training_patches_held = False
+        self._loss_scaled_token = None
         _unfused_projection_modules = []
         _unfused_mrope_modules = []
         # Save Qwen3-VL vision-block flag so finally restores it (not just False).
@@ -5527,6 +5643,10 @@ class MLXTrainer:
                 from .loader import _fix_qwen35_attention_cache, _disable_fused_mrope
                 _fix_qwen35_attention_cache(model)
                 _unfused_mrope_modules = _disable_fused_mrope(model)
+            from .compile import prepare_sharded_ngram_tables
+            prepare_sharded_ngram_tables(model)
+            if _reference_model is not None:
+                prepare_sharded_ngram_tables(_reference_model)
             # Full fine-tuning updates projections a fusion cached once.
             from .loader import _disable_fused_input_projections
             _unfused_projection_modules = _disable_fused_input_projections(model)
@@ -5594,6 +5714,9 @@ class MLXTrainer:
                     release_mlx_training_patches()
             except Exception:
                 pass
+            if getattr(self, "_loss_scaled_token", None) is not None:
+                _MLX_LOSS_SCALED_TRAINING.reset(self._loss_scaled_token)
+                self._loss_scaled_token = None
             remove_padding_free(getattr(self, "_padding_free_classes", ()))
             self._padding_free_classes = ()
             for _module in _unfused_projection_modules:
@@ -6009,6 +6132,7 @@ class MLXTrainer:
         self._reset_run_state()
 
         _resume_step = 0
+        _resume_loss_scale = None
         _reference = None
         _sync_reference = self._syncs_reference(args)
         _sync_every = int(args.ref_model_sync_steps) if _sync_reference else 0
@@ -6087,6 +6211,7 @@ class MLXTrainer:
                 #    best-model / early-stopping tracking). .get defaults keep
                 #    pre-fix SFT checkpoints resumable.
                 _resume_step = int(ts.get("global_step", 0))
+                _resume_loss_scale = ts.get("loss_scale")
                 # Seed the live step counter from the checkpoint so a no-op
                 # resume (checkpoint already at max_steps, loop body never runs)
                 # still reports the reached step instead of the initial 0. The
@@ -6293,6 +6418,19 @@ class MLXTrainer:
             [] if _sampling_reference is None or preference_kind == "grpo"
             else [_sampling_reference.state]
         )
+        _computes_fp16 = _model_computes_in_float16(model)
+        _fp16_loss_scaling = getattr(args, "fp16_loss_scaling", None)
+        if _fp16_loss_scaling is None:
+            _fp16_loss_scaling = _computes_fp16
+        _loss_scaler = None
+        if _fp16_loss_scaling:
+            _loss_scaler = _Float16LossScaler()
+            if _resume_loss_scale:
+                _loss_scaler.load_state_dict(_resume_loss_scale)
+        self._fp16_loss_scaler = _loss_scaler
+        if _loss_scaler is not None and _computes_fp16:
+            self._loss_scaled_token = _MLX_LOSS_SCALED_TRAINING.set(True)
+        _extra_compile_state = [*_reference_compile_state, *([_loss_scaler.state] if _loss_scaler else [])]
 
         self.callback_handler.optimizer = optimizer
         self.callback_handler.lr_scheduler = getattr(self, "_lr_schedule", None)
@@ -6430,7 +6568,7 @@ class MLXTrainer:
         _compute_report_norm = _report_grad_norm and max_grad_norm <= 0
         state = [
             model.state, optimizer.state, mx.random.state,
-            *_reference_compile_state,
+            *_extra_compile_state,
         ]
         _layer_prefix = _layer_path_prefix(model)
         # State created lazily inside the first compiled step raises that step's peak;
@@ -6505,6 +6643,39 @@ class MLXTrainer:
                 scale = scale.astype(dtype)
             return scale
 
+        # Gate inside the donated update; snapshot/restore if a scoped rescale follows or the optimizer is unwrapped.
+        _ls_fused_gate = (
+            _loss_scaler is not None
+            and getattr(getattr(optimizer, "apply_single", None), "_unsloth_gated", False)
+            and not _needs_step_rescale
+        )
+
+        def _loss_scale_finite(grad):
+            """Check the raw grads before any clipping: value clipping would turn inf into a finite value."""
+            return None if _loss_scaler is None else _Float16LossScaler.all_finite(grad)
+
+        def _loss_scale_begin(finite):
+            if finite is None:
+                return None
+            if _ls_fused_gate:
+                optimizer._unsloth_update_gate = finite
+                return finite, None, optimizer.state["step"]
+            return finite, (_shallow_tree_copy(model.trainable_parameters()), _shallow_tree_copy(optimizer.state)), None
+
+        def _loss_scale_commit(snap):
+            if snap is None:
+                return
+            finite, before, step_before = snap
+            if before is None:
+                optimizer._unsloth_update_gate = None
+                optimizer.state["step"] = mx.where(finite, optimizer.state["step"], step_before)
+            else:
+                params_before, opt_before = before
+                model.update(tree_map(lambda n, o: mx.where(finite, n, o).astype(n.dtype),
+                                      model.trainable_parameters(), params_before))
+                _select_tree_inplace(finite, optimizer.state, opt_before, optimizer)
+            _loss_scaler.advance(finite)
+
         def _apply_update(grad, toks_f):
             """Scale accumulated grads by supervised-token count, apply the
             selected clipping mode, and update. Global-norm clipping reports
@@ -6528,6 +6699,7 @@ class MLXTrainer:
                 )
                 final_items.append((name, scaled))
             final_grad = tree_unflatten(final_items)
+            _ls_finite = _loss_scale_finite(final_grad)
             if max_grad_norm > 0:
                 final_grad, grad_norm = _clip_grad_norm_fp32(
                     final_grad, max_norm=max_grad_norm
@@ -6541,6 +6713,7 @@ class MLXTrainer:
             # Snapshot BEFORE decay so the rescale covers decay + optimizer step.
             _scoped_snap = _snapshot_scoped_params() if _needs_step_rescale else None
             _storage_dtypes = _trainable_storage_dtypes()
+            _ls_snap = _loss_scale_begin(_ls_finite)
             # Coupled (SGD) decay folds into the post-clip grad so it feeds
             # momentum; decoupled (AdamW-family) decay shrinks params directly.
             final_grad = self._apply_coupled_weight_decay(model, final_grad)
@@ -6548,6 +6721,7 @@ class MLXTrainer:
             optimizer.update(model, final_grad)
             if _scoped_snap:
                 _rescale_scoped_params(_scoped_snap)
+            _loss_scale_commit(_ls_snap)
             _restore_trainable_storage_dtypes(_storage_dtypes)
             return grad_norm
 
@@ -6559,6 +6733,7 @@ class MLXTrainer:
             to float32 and spikes peak memory) and clip/update directly.
             """
             grad_norm = None
+            _ls_finite = _loss_scale_finite(grad)
             if max_grad_norm > 0:
                 grad, grad_norm = _clip_grad_norm_fp32(grad, max_norm=max_grad_norm)
             elif _compute_report_norm:
@@ -6583,9 +6758,11 @@ class MLXTrainer:
             if _clip_grad_leaf_norm:
                 grad = _clip_grad_by_leaf_norm(grad, max_grad_leaf_norm)
             _storage_dtypes = _trainable_storage_dtypes()
+            _ls_snap = _loss_scale_begin(_ls_finite)
             grad = self._apply_coupled_weight_decay(model, grad)
             self._apply_manual_weight_decay(model, optimizer, grad)
             optimizer.update(model, grad)
+            _loss_scale_commit(_ls_snap)
             _restore_trainable_storage_dtypes(_storage_dtypes)
             return grad_norm
 
@@ -6599,7 +6776,18 @@ class MLXTrainer:
             # Only trainable parameters are traced: any array argument, the model's frozen weights or the batch, would
             # make mx.compile helpers in a frozen vision tower (Gemma 4's attention) skip their cached graphs, unlike
             # GRPO's old log-probs.
-            return nn.value_and_grad(model, lambda: compute(model, *batch))()
+            if _loss_scaler is None:
+                return nn.value_and_grad(model, lambda: compute(model, *batch))()
+            scale = _loss_scaler.state["scale"]
+
+            def _scaled():
+                out = compute(model, *batch)
+                return (out[0] * scale.astype(out[0].dtype),) + tuple(out[1:])
+
+            out, grad = nn.value_and_grad(model, _scaled)()
+            inv = 1.0 / scale
+            grad = tree_map(lambda g: (g.astype(mx.float32) * inv).astype(g.dtype), grad)
+            return (out[0] / scale.astype(out[0].dtype),) + tuple(out[1:]), grad
 
         def _accumulate_weighted_grad(grad, toks_f, prev_state):
             """Accumulate token-weighted grads without distributed collectives."""
@@ -6802,7 +6990,7 @@ class MLXTrainer:
             _uncompiled_step_fn = step_fn
             if _ddp_compile_local_grad:
                 _compile_state = [
-                    model.state, mx.random.state, *_reference_compile_state,
+                    model.state, mx.random.state, *_extra_compile_state,
                 ]
                 _main_print(
                     "Unsloth: mx.compile enabled for MLX DDP local "
@@ -7469,10 +7657,17 @@ class MLXTrainer:
                 f"Grad: {grad_norm_val:.4f} | "
                 if grad_norm_val is not None else ""
             )
+            scale_text = ""
+            if _loss_scaler is not None:
+                _ls_now = _loss_scaler.state_dict()
+                scale_text = f"Scale: {_ls_now['scale']:g} | " + (
+                    f"Skipped: {_ls_now['skipped']} | " if _ls_now["skipped"] else ""
+                )
             _main_print(
                 f"  Step {current_step}/{total_steps} | "
                 f"Loss: {train_loss:.4f} | "
                 f"{grad_text}"
+                f"{scale_text}"
                 f"LR: {lr_val:.2e} | "
                 f"Tok/s: {tokens_sec:.0f} | "
                 f"Peak: {peak_mem:.2f} GB"
@@ -7909,6 +8104,10 @@ class MLXTrainer:
                                     "best_metric": self._best_metric,
                                     "best_step": self._best_step,
                                     "es_patience_counter": self._es_patience_counter,
+                                    **(
+                                        {"loss_scale": _loss_scaler.state_dict()}
+                                        if _loss_scaler is not None else {}
+                                    ),
                                     # Persist the callback-visible input-token
                                     # counter so a token-budget stopping callback
                                     # does not restart at 0 on resume (HF saves
@@ -8134,7 +8333,7 @@ class MLXTrainer:
                     batch_data = batches[scheduled_index]
                 state = [
                     model.state, optimizer.state, mx.random.state,
-                    *_reference_compile_state,
+                    *_extra_compile_state,
                 ]
                 local_error = None
                 try:
@@ -8375,7 +8574,7 @@ class MLXTrainer:
                 _compile_fallback_reason = "grpo_vision_family_drift"
                 state = [
                     model.state, optimizer.state, mx.random.state,
-                    *_reference_compile_state,
+                    *_extra_compile_state,
                 ]
 
             # A stream is surveyed only by the one batch the peek looked at, so
@@ -8484,7 +8683,7 @@ class MLXTrainer:
                     _stream_policy.armed = False
                     state = [
                         model.state, optimizer.state, mx.random.state,
-                        *_reference_compile_state,
+                        *_extra_compile_state,
                     ]
 
             _step_fn_for_batch = step_fn
@@ -8511,7 +8710,11 @@ class MLXTrainer:
             if do_update:
                 # Keep callable scheduler evaluation outside mx.compile. The
                 # compiled step reads the scalar LR already in optimizer state.
-                self._set_optimizer_lr_for_step(optimizer, self._global_step)
+                # Overflow-skipped updates hold the schedule, as HF Trainer under GradScaler.
+                _lr_step = self._global_step - (
+                    int(_loss_scaler.state["skipped"].item()) if _loss_scaler is not None else 0
+                )
+                self._set_optimizer_lr_for_step(optimizer, _lr_step)
                 # HF fires this between clipping and optimizer.step(). MLX fuses
                 # both into step_fn, so here is the last point with the update
                 # un-applied. Nothing observable is lost: MLX parameters have no
@@ -8572,7 +8775,7 @@ class MLXTrainer:
                         _restore_compile_state(compile_state_before)
                         state = [
                             model.state, optimizer.state, mx.random.state,
-                            *_reference_compile_state,
+                            *_extra_compile_state,
                         ]
                         lvalue, toks, stats, grad_accum_state, grad_norm = step_fn(
                             batch_data, grad_accum_state, do_update,

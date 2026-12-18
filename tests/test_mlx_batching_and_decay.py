@@ -513,10 +513,11 @@ def test_vlm_family_invariant_against_live_mx_compile_traces():
             return iter([])
 
     cases = [
-        ("merge", {"x": [ids, 1]}, {"x": (ids, 1)}),
         ("merge", {"flag": True, "x": ids}, {"flag": 1, "x": ids}),
         ("merge", {"x": ids, "t": _LyingList([1])}, {"x": ids, "t": [1]}),
         ("split", {"x": ids, "y": 1}, {"y": 1, "x": ids}),
+        # Traces differ only on mlx >= 0.33 (ml-explore/mlx#5113).
+        ("kind", {"x": [ids, 1]}, {"x": (ids, 1)}),
         ("split", {"x": mx.zeros((2, 4), dtype=mx.int32)},
                   {"x": mx.zeros((2, 5), dtype=mx.int32)}),
         ("split", {"x": ids.astype(mx.int16)}, {"x": ids}),
@@ -541,6 +542,9 @@ def test_vlm_family_invariant_against_live_mx_compile_traces():
         elif kind == "split":
             # Both must stay plannable while splitting: marking common constants unplannable would regress ordinary batches to eager.
             assert not same_key and fam_left != fam_right
+            assert plannable(fam_left) and plannable(fam_right)
+        elif kind == "kind":
+            assert fam_left != fam_right
             assert plannable(fam_left) and plannable(fam_right)
         else:
             assert not plannable(fam_left) and not plannable(fam_right)
@@ -582,6 +586,22 @@ def test_per_row_audio_spans_stay_plannable():
         # Values must be checked too: the generic conversion is also plannable, stacking equal rows and keeping only the first of ragged ones.
         assert [np.asarray(row).tolist() for row in batch["audio_bounds"]] == expected
         assert plannable(family(batch))
+
+
+def test_clips_of_different_lengths_keep_their_own_patch_positions():
+    """Gemma 4 returns ragged clips as lists; the vision tower reads positions per clip, so they must stay paired."""
+    _skip_if_mlx_core_was_replaced()
+    from unsloth_zoo.mlx.utils import _to_mx_vlm_batch
+
+    frames = (6, 4)
+    batch = _to_mx_vlm_batch({
+        "input_ids": np.zeros((2, 8), dtype=np.int32),
+        "pixel_values_videos": [np.zeros((t, 5, 3), np.float32) for t in frames],
+        "video_position_ids": [np.full((t, 5, 2), i, np.int32) for i, t in enumerate(frames)],
+    })
+    for key in ("pixel_values_videos", "video_position_ids"):
+        assert [entry.shape[0] for entry in batch[key]] == list(frames), key
+    assert [int(entry[0, 0, 0]) for entry in batch["video_position_ids"]] == [0, 1]
 
 
 class _VarWidthProcessor(_CountingProcessor):
@@ -2530,6 +2550,24 @@ HOST_GRID_FAMILIES = [
 ]
 
 
+_UPSTREAM_COPIES = {}
+
+
+def _upstream_member(module, owner_name, name):
+    """mlx-vlm's own member from a private re-exec of the module: installers keep no original, and an earlier VLM
+    load in the session has already patched every family."""
+    import importlib.util
+
+    copy = _UPSTREAM_COPIES.get(module.__name__)
+    if copy is None:
+        package, _, leaf = module.__name__.rpartition(".")
+        spec = importlib.util.spec_from_file_location(f"{package}._unsloth_upstream_{leaf}", module.__file__)
+        copy = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(copy)
+        _UPSTREAM_COPIES[module.__name__] = copy
+    return vars(copy if owner_name is None else getattr(copy, owner_name))[name]
+
+
 @contextlib.contextmanager
 def _installer_patches_restored(arch):
     """Runs an installer and restores both modules afterwards, since installers rebind methods and module names that later tests would otherwise see."""
@@ -2591,6 +2629,9 @@ def test_each_host_grid_family_is_qualified_and_really_patched(arch, bindings, m
 
         owners = [modules[binding[0]] if binding[1] is None
                   else getattr(modules[binding[0]], binding[1]) for binding in bindings]
+        for owner, binding in zip(owners, bindings):
+            setattr(owner, binding[2], _upstream_member(modules[binding[0]], binding[1], binding[2]))
+        mc._PATCHED_ARCHES.discard(arch)
         originals = [getattr(owner, b[2]) for owner, b in zip(owners, bindings)]
 
         mc._runtime_patch_primitive_installers()[installer]()
@@ -2928,7 +2969,7 @@ def test_gemma4_unified_call_hands_image_token_types_to_the_text_model(monkeypat
 
     module = pytest.importorskip("mlx_vlm.models.gemma4_unified.gemma4_unified")
     for name in ("__call__", "_update_chunked_prefill_mode"):
-        monkeypatch.setattr(module.Model, name, getattr(module.Model, name))
+        monkeypatch.setattr(module.Model, name, _upstream_member(module, "Model", name))
     monkeypatch.setattr(module, "_compact_prefix_rows", getattr(module, "_compact_prefix_rows", None))
     monkeypatch.setattr(mc, "_PATCHED_ARCHES", set())
     monkeypatch.setattr(mc, "_PATCH_BINDINGS", set())
@@ -3003,3 +3044,80 @@ def test_vision_preference_plan_is_excluded_from_eager_fallback_refetch():
     assert trainer_module._eager_refetchable(text)
     assert not trainer_module._eager_refetchable(vision)
     assert not trainer_module._eager_refetchable(FiniteVisionKTOBatchPlan.__new__(FiniteVisionKTOBatchPlan))
+
+
+def test_qwen4_ngram_tables_stay_resident(monkeypatch):
+    storage = pytest.importorskip("mlx_vlm.models.qwen4_exp.ple_storage")
+    if not hasattr(storage, "offload_ngram_embeddings"):
+        pytest.skip("this mlx-vlm keeps n-gram tables as parameters")
+    from unsloth_zoo.mlx import loader
+
+    def offload(model, weights, sources):
+        raise AssertionError("n-gram tables offloaded")
+    monkeypatch.setattr(storage, "offload_ngram_embeddings", offload)
+    loader._materialize_mlx_vlm_config_override(None, {"model_type": "qwen3_5"})
+    assert storage.offload_ngram_embeddings is offload
+    loader._materialize_mlx_vlm_config_override(None, {"model_type": "Qwen4_moe"})   # mlx-vlm lowercases it
+    weights = {"key": None}
+    storage.offload_ngram_embeddings(None, weights, {"key": ("key", 0)})
+    assert weights == {"key": None}
+
+
+def test_qwen4_exp_ngram_table_gathers_on_device_while_training_as_upstream(monkeypatch):
+    _skip_if_mlx_core_was_replaced()
+    from types import SimpleNamespace
+    language = pytest.importorskip("mlx_vlm.models.qwen4_exp.language")
+    import unsloth_zoo.mlx.compile as mc
+    from unsloth_zoo.mlx.compile import MLXVLMCompilePolicy, resolve_training_compile
+
+    native = getattr(language.ShardedEmbedding.__call__, "_unsloth_native", language.ShardedEmbedding.__call__)   # an earlier load may have patched it
+    monkeypatch.setattr(language.ShardedEmbedding, "__call__", native)
+    monkeypatch.setattr(mc, "_PATCHED_ARCHES", set(mc._PATCHED_ARCHES))
+    mx.random.seed(0)
+    table = language.ShardedEmbedding(100, 8, 7)
+    mx.eval(table.parameters())   # unevaluated init would be fused into the compiled gather and rounded differently
+    ranges = ((0, 31), (31, 70), (70, 100))
+    edges = [[i for edge in table.shard_offsets for i in (edge - 1, edge) if low <= i < high] for low, high in ranges]
+    ids = mx.stack([mx.concatenate([mx.array(edge), mx.random.randint(low, high, (26 - len(edge),))])
+                    for edge, (low, high) in zip(edges, ranges)], axis=-1).reshape(2, 13, 3).astype(mx.int64)
+    expected = native(table, ids)
+    owner = SimpleNamespace(ngram_embedding=table, ngram_heads_offsets=mx.array([0, 31, 70]),
+                            ngram_heads_vocab_sizes=mx.array([31, 39, 30]))
+    mc.prepare_sharded_ngram_tables(SimpleNamespace(modules=lambda: [owner]))
+    assert vars(table)["_unsloth_column_ranges"] == ranges
+
+    mc._runtime_patch_primitive_installers()["qwen4_exp_ngram_compile_runtime"]()
+    table.train()
+    gathered = mx.compile(lambda indices: table(indices))
+    for _ in range(2):
+        actual = gathered(ids)
+        assert actual.dtype == expected.dtype and mx.array_equal(actual, expected)
+        vars(table).pop("_unsloth_column_ranges", None)
+        gathered = mx.compile(lambda indices: table(indices))
+    table.eval()
+    with pytest.raises(ValueError, match = "eval"):
+        mx.compile(lambda indices: table(indices))(ids)
+
+    # Unsloth Studio may serve oMLX's qwen4_exp instead, whose table takes column ranges and may be fused.
+    from mlx.utils import tree_flatten
+    calls = []
+    class OMLXTable(language.ShardedEmbedding):
+        def __call__(self, indices, column_ranges=None):
+            calls.append(column_ranges)
+            return native(self, indices)
+    monkeypatch.setattr(language, "ShardedEmbedding", OMLXTable)
+    mc._runtime_patch_primitive_installers()["qwen4_exp_ngram_compile_runtime"]()
+    omlx = OMLXTable(100, 8, 7)
+    omlx.load_weights(list(tree_flatten(table.parameters())))
+    omlx.train()
+    assert mx.array_equal(omlx(ids, ranges), expected) and calls == [ranges]
+    omlx.fused = lambda indices: native(table, indices)
+    assert mx.array_equal(omlx(ids), expected) and calls == [ranges, None]
+
+    model = type("Model", (), {"__module__": "mlx_vlm.models.qwen4_exp.qwen4_exp"})()
+    model.config = SimpleNamespace(model_type="qwen4_moe", text_config=SimpleNamespace(ple_storage=None))
+    assert resolve_training_compile(model, policy=MLXVLMCompilePolicy(mode="best_effort")).enabled
+    model.config.text_config.ple_storage = {"manifest": "ple/manifest.json"}
+    assert not resolve_training_compile(model, policy=MLXVLMCompilePolicy(mode="best_effort")).enabled
+    model.config = SimpleNamespace(model_type="qwen4_moe_text", ple_storage={"manifest": "ple/manifest.json"})
+    assert not resolve_training_compile(model, policy=MLXVLMCompilePolicy(mode="best_effort")).enabled

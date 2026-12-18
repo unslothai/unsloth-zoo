@@ -15,7 +15,7 @@ def _install_mlx_shim():
 
 
 class _FakeArray:
-    """Minimal stand-in for an mx.array carrying just .dtype/.astype."""
+    """Minimal stand-in for an mx.array carrying just .dtype/.nbytes/.astype."""
     def __init__(self, dtype):
         import torch
         self._t = torch.zeros((1,), dtype=dtype)
@@ -23,6 +23,10 @@ class _FakeArray:
     @property
     def dtype(self):
         return self._t.dtype
+
+    @property
+    def nbytes(self):
+        return self._t.element_size()
 
     def astype(self, target_dtype):
         return _FakeArray(target_dtype)

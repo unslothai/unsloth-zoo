@@ -63,7 +63,7 @@ def mean_of_trained_tokens(model, eps = 1e-16):
     # All Unsloth Zoo code licensed under LGPLv3
     # Read-only: no vocab x hidden clones.
     embedding_matrix = model.get_input_embeddings ().weight
-    lm_head_matrix   = model.get_output_embeddings().weight
+    head = model.get_output_embeddings()
 
     indicator_untrained = (torch.amax(embedding_matrix, axis = 1) <= eps) & \
         (torch.amin(embedding_matrix, axis = 1) >= -eps)
@@ -72,15 +72,14 @@ def mean_of_trained_tokens(model, eps = 1e-16):
     n_trained = embedding_matrix.shape[0] - n_untrained
 
     sum_embedding = torch.sum(embedding_matrix, dtype = torch.float32, axis = 0)
-    sum_lm_head   = torch.sum(lm_head_matrix,   dtype = torch.float32, axis = 0)
-
     sum_embedding -= torch.sum(embedding_matrix[where_untrained], dtype = torch.float32, axis = 0)
-    sum_lm_head   -= torch.sum(lm_head_matrix  [where_untrained], dtype = torch.float32, axis = 0)
-
-    mean_embedding = (sum_embedding / n_trained)
-    mean_lm_head   = (sum_lm_head   / n_trained)
-
-    return mean_embedding, mean_lm_head
+    mean_embedding = sum_embedding / n_trained
+    if head is None:
+        return mean_embedding, None
+    lm_head_matrix = head.weight
+    sum_lm_head = torch.sum(lm_head_matrix, dtype = torch.float32, axis = 0)
+    sum_lm_head -= torch.sum(lm_head_matrix[where_untrained], dtype = torch.float32, axis = 0)
+    return mean_embedding, sum_lm_head / n_trained
 pass
 
 
@@ -224,36 +223,68 @@ def add_new_tokens(
     new_tokens = list(dict.fromkeys(new_tokens))
 
 
-    # Weirdly be careful reserved tokens can pop out
+    pieces = None
+    if method == "interpolation":
+        pieces = [tokenizer(token, add_special_tokens = False).input_ids for token in new_tokens]
+    multiple = _vocab_pad_multiple(pad_to_multiple_of)
+    # Already present, trained base vocab tokens need no trainable tables. Added tokens, untrained (all zero) rows
+    # and a tokenizer that grew separately keep the old resize + train path.
+    if not new_tokens and not _existing_tokens_need_training(model, tokenizer, overlapping_tokens):
+        return
+    _initialize_added_rows(model, len(tokenizer), None, multiple, pieces, interpolation, tokenizer, new_tokens)
+
+
+def _existing_tokens_need_training(model, tokenizer, tokens, eps = 1e-16):
+    head = model.get_output_embeddings()
+    embedding_matrix = model.get_input_embeddings().weight
+    rows = embedding_matrix.shape[0]
+    if head is not None:
+        rows = min(rows, head.weight.shape[0])
+    if len(tokenizer) > rows:
+        return True
+    # An added token may come from a separate tokenizer.add_tokens into spare padded rows: indistinguishable from a
+    # shipped one, so keep training as before.
+    get_added_vocab = getattr(tokenizer, "get_added_vocab", None)
+    if callable(get_added_vocab) and any(token in get_added_vocab() for token in tokens):
+        return True
+    vocab = tokenizer.get_vocab()
+    ids = [vocab[token] for token in tokens if token in vocab]
+    if not ids:
+        return False
+    with torch.no_grad():
+        picked = embedding_matrix[ids]
+        untrained = (torch.amax(picked, axis = 1) <= eps) & (torch.amin(picked, axis = 1) >= -eps)
+    return bool(untrained.any())
+pass
+
+
+def _initialize_added_rows(model, old_length, new_vocab_length, pad_to_multiple_of, new_token_pieces, interpolation,
+                           tokenizer = None, new_tokens = None):
     mean_embedding, mean_lm_head = mean_of_trained_tokens(model)
     mean_embedding = mean_embedding.to(torch.float32)
-    mean_lm_head   = mean_lm_head  .to(torch.float32)
+    if mean_lm_head is not None:
+        mean_lm_head = mean_lm_head.to(torch.float32)
 
     old_input_embedding  = model.get_input_embeddings ().weight
-    old_output_embedding = model.get_output_embeddings().weight
+    head = model.get_output_embeddings()
+    old_output_embedding = head.weight if head is not None else None
     old_input_length  = old_input_embedding .shape[0]
-    old_output_length = old_output_embedding.shape[0]
+    old_output_length = old_output_embedding.shape[0] if head is not None else old_input_length
     # Composite configs (Gemma3Config) keep vocab_size on text_config.
     text_config       = model.config.get_text_config()
 
     # Check for tied weights as well
-    is_tied = (old_input_embedding.data_ptr() == old_output_embedding.data_ptr()) \
-        or (model.config.tie_word_embeddings)
+    is_tied = head is not None and (
+        old_input_embedding.data_ptr() == old_output_embedding.data_ptr() or model.config.tie_word_embeddings
+    )
 
-    # Tokenize before add_tokens: afterwards each token maps to its own fresh row.
-    if method == "interpolation":
-        new_token_pieces = [
-            tokenizer(token, add_special_tokens = False).input_ids for token in new_tokens
-        ]
-
-    old_length = len(tokenizer)
-    tokenizer.add_tokens(new_tokens)
-    new_vocab_length = len(tokenizer)
+    if tokenizer is not None:
+        tokenizer.add_tokens(new_tokens)
+        new_vocab_length = len(tokenizer)
     # Embedding may be padded past the tokenizer vocab (Gemma3: 262208 rows vs 262145 tokens); never shrink it, grow
     # only on overflow; new_vocab_length already includes the new tokens, so do not add their count again
     resize_target = max(old_input_length, old_output_length, new_vocab_length)
     # Align only when the new tokens overflow the existing rows.
-    pad_to_multiple_of = _vocab_pad_multiple(pad_to_multiple_of)
     old_rows = max(old_input_length, old_output_length)
     if pad_to_multiple_of is not None and resize_target > old_rows:
         resize_target = _round_up_vocab(resize_target, pad_to_multiple_of)
@@ -266,15 +297,22 @@ def add_new_tokens(
     rows_all_overwritten = old_length <= grown_lo and written_hi >= resize_target
     # A biased lm_head (Phi) keeps the default: its new bias entries are never overwritten here, and mean_resizing
     # initialises them from the existing bias distribution.
-    head_bias = getattr(model.get_output_embeddings(), "bias", None)
+    head_bias = getattr(head, "bias", None)
+    del head
     if rows_all_overwritten and head_bias is None and _accepts_mean_resizing(model):
         model.resize_token_embeddings(resize_target, mean_resizing = False)
     else:
         model.resize_token_embeddings(resize_target)
 
+    # A resize within spare vocab rows can keep the packed head; its weight is a fresh decode, so writes would be lost.
+    head = model.get_output_embeddings()
+    if new_vocab_length > old_length and getattr(head, "_unsloth_packed_lm_head", False):
+        del old_output_embedding
+        head.unsloth_densify(reason = "new vocabulary rows need a writable lm_head")
+
     # With method interpolation, new rows blend the mean embedding with the Word2Vec sum of the other vectors.
     embedding_matrix = model.get_input_embeddings ().weight
-    lm_head_matrix   = model.get_output_embeddings().weight
+    lm_head_matrix   = head.weight if head is not None else None
 
     # Compare sizes against resize_target, not new_vocab_length: padded matrices keep their larger row count; the old
     # check either never fired (masking the silent shrink) or fired spuriously on padded models
@@ -282,7 +320,7 @@ def add_new_tokens(
         raise RuntimeError(
             "Unsloth: Embedding matrix size did not get resized properly. Please file a bug report!"
         )
-    if lm_head_matrix.shape[0]   != resize_target:
+    if lm_head_matrix is not None and lm_head_matrix.shape[0] != resize_target:
         raise RuntimeError(
             "Unsloth: LM Head matrix size did not get resized properly. Please file a bug report!"
         )
@@ -292,31 +330,26 @@ def add_new_tokens(
         )
     pass
 
-    if method == "interpolation":
+    if new_token_pieces is not None:
         print(
             "Unsloth: You are using interpolation to add new tokens.\n"\
             f"We shall set new tokens = mean(embeddings)*{1-interpolation} + mean(new_tokens)*{interpolation}"
         )
         for j, input_ids in enumerate(new_token_pieces):
             # T5-style tokenizers split whitespace-only strings into no pieces; a mean of none is NaN.
-            if len(input_ids) == 0:
-                mean_embedding_token, mean_lm_head_token = mean_embedding, mean_lm_head
-            else:
-                mean_embedding_token = embedding_matrix[input_ids].mean(axis = 0, dtype = torch.float32)
-                mean_lm_head_token   = lm_head_matrix  [input_ids].mean(axis = 0, dtype = torch.float32)
-
-            mean_embedding_token = mean_embedding*(1-interpolation) + mean_embedding_token*interpolation
-            mean_lm_head_token   = mean_lm_head  *(1-interpolation) + mean_lm_head_token  *interpolation
-
             with torch.no_grad():
-                embedding_matrix[old_length+j] = mean_embedding_token
-                lm_head_matrix  [old_length+j] = mean_lm_head_token
+                for matrix, mean in ((embedding_matrix, mean_embedding), (lm_head_matrix, mean_lm_head)):
+                    if matrix is None:
+                        continue
+                    piece_mean = matrix[input_ids].mean(axis = 0, dtype = torch.float32) if len(input_ids) else mean
+                    matrix[old_length+j] = mean*(1-interpolation) + piece_mean*interpolation
     else:
         # Set only the new rows [old_length:new_vocab_length] to the mean; rows past new_vocab_length are the model's
         # alignment padding and must stay as shipped (the old [old_length:] slice overwrote them too)
         with torch.no_grad():
             embedding_matrix[old_length:new_vocab_length] = mean_embedding
-            lm_head_matrix  [old_length:new_vocab_length] = mean_lm_head
+            if lm_head_matrix is not None:
+                lm_head_matrix[old_length:new_vocab_length] = mean_lm_head
     pass
 
     # Deterministic mean init for alignment rows (HF mean_resizing samples them randomly).
@@ -325,7 +358,8 @@ def add_new_tokens(
     if padded:
         with torch.no_grad():
             embedding_matrix[pad_start:resize_target] = mean_embedding
-            lm_head_matrix  [pad_start:resize_target] = mean_lm_head
+            if lm_head_matrix is not None:
+                lm_head_matrix[pad_start:resize_target] = mean_lm_head
     # A later call reuses earlier alignment rows for its new tokens: those ids must not stay suppressed.
     _suppress_padded_rows(
         model, pad_start, resize_target if padded else pad_start, range(old_length, new_vocab_length),
@@ -355,6 +389,11 @@ def add_new_tokens(
 
     # Must re-tie lm_head and embed_tokens if they are tied, otherwise saving with save_model raises an error
     if is_tied: model.tie_weights()
+
+    # Sparse adapters save only selected rows: replay this recipe on load instead of copying full matrices.
+    history = getattr(model, "_unsloth_added_rows", None)
+    if history is not None and new_vocab_length > old_length:
+        history.append([old_rows, old_length, new_vocab_length, pad_to_multiple_of, new_token_pieces, float(interpolation)])
 
     # Clear deleted GPU items
     collect_garbage(after = torch.cuda.empty_cache)
@@ -595,8 +634,10 @@ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAME
     # for composite models (Qwen3-Omni), and remote code can declare a signature
     # that cannot be called (stepfun-ai/Step-3.7-Flash).
     embeddings, lm_head = _get_embedding_modules(model)
-    if embeddings is None or lm_head is None or \
-        getattr(embeddings, "weight", None) is None or getattr(lm_head, "weight", None) is None:
+    from unsloth_zoo.fused_losses.packed_head import lm_head_weight_meta, packed_lm_head
+    packed_head = packed_lm_head(lm_head) is not None
+    if embeddings is None or lm_head is None or getattr(embeddings, "weight", None) is None or \
+        (not packed_head and getattr(lm_head, "weight", None) is None):
         # Warning, not info: the logger sits at WARNING by default and this run
         # just lost the NaN guard.
         logger.warning(
@@ -616,7 +657,7 @@ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAME
     # DeepSpeed ZeRO-3 partitioned the weights to empty placeholders: gather them outside inference mode
     # (all-gather writes param.data) and let rank 0's reset reach every partition (unsloth#225).
     partitioned = []
-    for weight in (embeddings.weight, lm_head.weight):
+    for weight in (embeddings.weight, lm_head_weight_meta(lm_head)):
         status = getattr(getattr(weight, "ds_status", None), "name", None)
         if status == "NOT_AVAILABLE" and all(weight is not w for w in partitioned):
             partitioned.append(weight)
@@ -626,12 +667,18 @@ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAME
             deepspeed.zero.GatheredParameters(partitioned, modifier_rank = 0), torch.inference_mode():
             return fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAMES, eps)
     DTensor = _dtensor_type()
-    sharded = [w for w in (embeddings.weight, lm_head.weight) if DTensor is not None and isinstance(w, DTensor)]
+    sharded = [w for w in (embeddings.weight, lm_head_weight_meta(lm_head))
+               if DTensor is not None and isinstance(w, DTensor)]
     if sharded:
         with _gathered_dtensor_weights(model, sharded):
             return fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAMES, eps)
     embedding_matrix = embeddings.weight
-    lm_head_matrix   = lm_head.weight
+    if packed_head:
+        meta = lm_head.unsloth_weight_meta()
+        lm_head_matrix = torch.empty((), dtype = meta.dtype, device = meta.device).expand(
+            int(lm_head.out_features), int(lm_head.in_features))
+    else:
+        lm_head_matrix = lm_head.weight
     chat_template = getattr(tokenizer, "chat_template", None)
     tokenizer = tokenizer.tokenizer if hasattr(tokenizer, "tokenizer") else tokenizer
 
@@ -640,7 +687,13 @@ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAME
     min_size = min(embedding_matrix.shape[0], lm_head_matrix.shape[0])
     embedding_matrix = embedding_matrix[:min_size]
     lm_head_matrix   = lm_head_matrix  [:min_size]
-    embedding_free, lm_head_free = _storage_free(embedding_matrix), _storage_free(lm_head_matrix)
+    embedding_free = _storage_free(embedding_matrix)
+    if packed_head:
+        # lm_head_matrix is a zero-stride stand-in that _storage_free reports as free; check the packed storage.
+        packed_storage = getattr(lm_head, "_parameters", {}).get("weight_packed", None)
+        lm_head_free = packed_storage is not None and _storage_free(packed_storage)
+    else:
+        lm_head_free = _storage_free(lm_head_matrix)
     split = _per_stage_pipeline(model)
     if (embedding_free or lm_head_free) and not split:
         logger.warning(
@@ -658,6 +711,18 @@ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAME
 
     if lm_head_free:
         indicator_untrained2 = torch.ones(min_size, dtype = torch.bool, device = lm_head_matrix.device)
+    elif packed_head:
+        lm_head_where = torch.where(indicator_untrained1)[0]
+        rows = lm_head.unsloth_gather_rows(lm_head_where.to(meta.device)).float() if lm_head_where.numel() else \
+            torch.zeros((0, lm_head_matrix.shape[1]))
+        zero = ((torch.amax(rows, axis = 1) <= eps) & (torch.amin(rows, axis = 1) >= -eps)).cpu()
+        lm_head_bad = rows.cpu().numpy().round(3)
+        del rows
+        from collections import Counter
+        counter = Counter(hash(row.data.tobytes()) for row in lm_head_bad)
+        repeated = torch.tensor([counter[hash(row.data.tobytes())] >= 2 for row in lm_head_bad], dtype = torch.bool)
+        indicator_untrained2 = torch.zeros(min_size, dtype = torch.bool)
+        indicator_untrained2[lm_head_where.cpu()[zero | repeated]] = True
     else:
         # Does NOT work for Llama 3.1!!
         indicator_untrained2 = (torch.amax(lm_head_matrix, axis = 1) <= eps) & \

@@ -61,6 +61,7 @@ from unsloth_zoo.mlx.attention import (
     _probe_cases,
     dequantized_sdpa,
     dequantizing_is_smaller,
+    fast_prefill_attention,
     fast_prefill_supported,
     forced_padding_row_bytes,
     fused_kernel_exists,
@@ -73,11 +74,18 @@ from unsloth_zoo.mlx.attention import (
     probe_draft_attention,
     probe_invariant_attention,
     probe_fast_prefill,
+    probe_index_scores,
     probe_simd_prefill,
     quantized_sdpa_over,
+    score_and_select_blocks,
+    score_and_select_supported,
     select_blocks,
     simd_prefill_attention,
     simd_prefill_supported,
+    split_attention,
+    split_attention_supported,
+    tree_attention_matches,
+    tree_attention_supported,
 )
 
 GS = 64
@@ -174,6 +182,21 @@ def test_a_geometry_with_no_fused_kernel_never_leaves_the_runtime(D, Dv, group_s
     assert taken == [16, 1024, 65536]
     # and the guard is what declined it: on bytes alone the deepest call would have dequantized.
     assert dequantizing_is_smaller(_queries(1, 32, 65536, D), *cache, group_size) is True
+
+
+def test_an_absent_sink_still_fuses_and_a_sink_stays_on_the_runtime():
+    """mlx-vlm 0.8.4 passes `sinks` on every call; only a real sink logit has no fused equivalent."""
+    cache, taken = _cache(1, 8, 512, 128, 4), []
+
+    def unfused(queries, q_keys, q_values, scale, mask, group_size=64, bits=8, sinks=None):
+        taken.append(sinks)
+        return mx.zeros(queries.shape)
+
+    wrapped, queries = quantized_sdpa_over(unfused), _queries(1, 32, 83, 128)
+    sink = mx.zeros((32,), mx.bfloat16)
+    for sinks in (None, sink):
+        mx.eval(wrapped(queries, *cache, 128 ** -0.5, mask="causal", group_size=GS, bits=4, sinks=sinks))
+    assert len(taken) == 1 and taken[0] is sink
 
 
 @pytest.mark.parametrize("case,expected", [
@@ -447,6 +470,22 @@ def test_the_result_dtype_is_the_one_the_runtime_returns(query_dtype, key_dtype,
     call = dict(scale=D ** -0.5, mask="causal", group_size=GS, bits=bits)
     expected = unfused(mx.array(queries), *cache, **call)
     actual = dequantized_sdpa(queries, *cache, **call)
+    assert actual.dtype == expected.dtype
+    assert _divergence(expected, actual) < MAX_DIVERGENCE
+
+
+@pytest.mark.parametrize("runtime", ["mlx_lm", "mlx_vlm"])
+def test_a_fused_call_returns_the_dtype_its_runtime_returns(monkeypatch, runtime):
+    """mlx-vlm 0.8.4 casts to the query dtype where a float32 cache widens the scores."""
+    import unsloth_zoo.mlx.attention as attention
+
+    unfused = _runtime(runtime)
+    monkeypatch.setattr(attention, "runtime_fuses", lambda *args: True)
+    monkeypatch.setattr(attention, "dequantizing_is_smaller", lambda *args: True)
+    cache, queries = _cache(1, 8, 256, 128, 4, dtype=mx.float32), _queries(1, 32, 128, 128)
+    call = dict(scale=128 ** -0.5, mask="causal", group_size=GS, bits=4)
+    expected = unfused(mx.array(queries), *cache, **call)
+    actual = quantized_sdpa_over(unfused)(queries, *cache, **call)
     assert actual.dtype == expected.dtype
     assert _divergence(expected, actual) < MAX_DIVERGENCE
 
@@ -1004,8 +1043,13 @@ def _stock_selection(scores, complete, topk):
     return mx.sort(mx.where(picks < complete[..., None], picks, -1), axis = -1)
 
 
+@pytest.mark.parametrize("threads", [1024, 512])
 @pytest.mark.parametrize("kind", ["normal", "ties", "zeros", "nan", "negzero"])
-def test_qsa_block_selection_picks_argpartitions_set(kind):
+def test_qsa_block_selection_picks_argpartitions_set(kind, threads, monkeypatch):
+    from unsloth_zoo.mlx import attention
+    if threads > attention._select_threads():
+        pytest.skip("this GPU launches fewer selection threads")
+    monkeypatch.setattr(attention, "_select_threads", lambda: threads)
     mx.random.seed(len(kind))
     for B, L, nb in [(1, 1, 1025), (1, 2, 70000), (2, 3, 4096), (1, 300, 1500), (1, 64, 40000)]:
         scores = mx.random.normal((B, 4, L, nb))
@@ -1018,10 +1062,235 @@ def test_qsa_block_selection_picks_argpartitions_set(kind):
         assert mx.array_equal(select_blocks(scores, complete, 512, 128), _stock_selection(scores, complete, 512)).item()
 
 
+@pytest.mark.parametrize("architecture, threads", [("applegpu_g13s", 512), ("applegpu_g14d", 512),
+                                                   ("applegpu_g15s", 1024), ("applegpu_g17p", 1024), ("", 512)])
+def test_qsa_block_selection_fits_the_gpu_family(architecture, threads, monkeypatch):
+    from unsloth_zoo.mlx import attention
+    monkeypatch.setattr(mx, "device_info", lambda: {"architecture": architecture})
+    attention._select_threads.cache_clear()
+    try:
+        assert attention._select_threads() == threads
+    finally:
+        attention._select_threads.cache_clear()
+
+
+@pytest.mark.parametrize("kind", ["normal", "ties"])
+def test_qsa_block_selection_of_a_trees_rows_reads_their_own_path_blocks(kind):
+    mx.random.seed(len(kind))
+    L, nb, extra = 8, 1500, 3
+    scores, own = mx.random.normal((1, 4, L, nb)), mx.random.normal((L, 4, 1, extra))
+    if kind == "ties":
+        scores, own = mx.round(scores * 2) / 2, mx.round(own * 2) / 2
+    own = own + 100 * (mx.arange(L) % 2 == 0)[:, None, None, None] * (mx.arange(4) == 2)[None, :, None, None] * (
+        mx.arange(extra) == 0)
+    whole = mx.concatenate([scores, own.transpose(2, 1, 0, 3)], axis = -1)
+    complete = nb - 1 + mx.arange(L, dtype = mx.int32)[None] % 5
+    assert mx.array_equal(select_blocks(scores, complete, 512, 128, own), _stock_selection(whole, complete, 512)).item()
+    with pytest.raises(ValueError, match = "do not fit"):
+        select_blocks(scores, complete, 512, 128, own[:-1])
+
+
 def test_qsa_block_selection_refuses_a_zero_budget():
     scores, complete = mx.random.normal((1, 4, 2, 64)), mx.full((1, 2), 64, dtype = mx.int32)
     with pytest.raises(ValueError, match = "topk >= 1"):
         select_blocks(scores, complete, 0, 128)
+
+
+def test_qsa_long_index_rows_keep_stable_ties_and_full_buckets(monkeypatch):
+    from unsloth_zoo.mlx import attention
+    if attention._select_threads() != 1024:
+        pytest.skip("needs 1024 threads per group")
+    kernel, widths = attention._select_keys_kernel, []
+    monkeypatch.setattr(attention, "_select_keys_kernel", lambda wide: widths.append(wide) or kernel(wide))
+    complete = mx.array([[7, 2049, 5173, 6143], [6143, 5173, 2049, 7]], mx.int32)
+    for threads, n in ((1024, 6143), (1024, 6144), (1024, 32773), (512, 6144)):
+        monkeypatch.setattr(attention, "_select_threads", lambda: threads)
+        ids = mx.arange(n, dtype = mx.uint32)
+        random = mx.random.randint(0, 1 << 30, (n,), dtype = mx.uint32, key = mx.random.key(n))
+        rows = mx.stack([ids, ids % 71, random, mx.where(ids % 13 == 0, mx.array(0xffffffff, mx.uint32), random)])
+        keys = mx.stack([rows, rows[::-1]])
+        counts = mx.where(complete == 6143, n, complete)
+        monkeypatch.setattr(attention, "_index_order_keys", lambda *args: keys)
+        got = score_and_select_blocks(mx.zeros((2, 1, 4, 128)), mx.zeros((2, 1, n, 128)), counts, 512, 128)
+        for b in range(2):
+            for row in range(4):
+                valid = keys[b, row, :counts[b, row].item()].tolist()
+                picks = sorted(range(len(valid)), key = valid.__getitem__)[-512:]
+                assert got[b, row].tolist() == [-1] * (512 - len(picks)) + sorted(picks)
+    assert widths == [False, True, True, False]
+
+
+def test_qsa_score_and_select_blocks_nax(monkeypatch):
+    from unsloth_zoo.mlx import attention as qsa_attn
+    q, k = mx.zeros((1, 4, 64, 128), mx.bfloat16), mx.zeros((1, 1, 600, 128), mx.bfloat16)
+    assert score_and_select_supported(q, k, 512) == nax.nax_available()
+    assert not score_and_select_supported(q[:, :, :63], k, 512) and not score_and_select_supported(q, k[:, :, :512], 512)
+    assert not score_and_select_supported(mx.zeros((1, 4, 64, 256), mx.bfloat16), mx.zeros((1, 1, 128, 256), mx.bfloat16), 64)
+    assert not qsa_attn.score_and_select_shape_supported(32, 64, 64, 8, mx.bfloat16) and qsa_attn.INDEX_SCORES_PROBE_KEY == nax._source_probe_key("qsa_index_scores", qsa_attn.__file__)
+    with pytest.raises(ValueError, match = "heads"):
+        select_blocks(mx.zeros((1, 32, 2, 16)), mx.full((1, 2), 16, mx.int32), 4, 64)
+    # 12-head 1-ULP tie: MLX col_reduce_small pairs heads 1 and 9 in lane 1 (2^24 + 2 > 2^24), unlike sequential order.
+    q12, k12 = mx.zeros((1, 12, 64, 64), mx.bfloat16), mx.zeros((1, 1, 4, 64), mx.bfloat16)
+    q12 = q12.at[:, 0, :, 0].add(4096.0).at[:, 1, :, 1].add(1.0).at[:, 9, :, 1].add(1.0)
+    k12 = k12.at[:, :, :2, 0].add(4096.0).at[:, :, 0, 1].add(1.0)
+    s12, c12 = q12.astype(mx.float32) @ k12.astype(mx.float32).transpose(0, 1, 3, 2), mx.full((1, 64), 4, mx.int32)
+    stock12 = mx.argpartition(mx.sum(mx.maximum(s12, 0.0), axis = 1) / 8.0, -1, axis = -1)[..., -1:]
+    assert mx.all(stock12 == 0).item() and mx.array_equal(select_blocks(s12, c12, 1, 64), stock12).item()
+    if not nax.nax_available():
+        pytest.skip("needs the neural accelerators")
+    probe_index_scores()
+    assert mx.array_equal(score_and_select_blocks(q12, k12, c12, 1, 64), stock12).item()
+    with pytest.raises(ValueError, match = "heads"):
+        score_and_select_blocks(mx.zeros((1, 32, 64, 64), mx.bfloat16), mx.zeros((1, 1, 16, 64), mx.bfloat16), c12, 4, 64)
+    q2 = mx.random.normal((2, 4, 130, 128), key = mx.random.key(41)).astype(mx.float16)
+    k2 = mx.random.normal((2, 1, 600, 128), key = mx.random.key(42)).astype(mx.float16)
+    comp = mx.stack([mx.linspace(520, 599, 130).astype(mx.int32), mx.linspace(599, 525, 130).astype(mx.int32)])
+    ref = select_blocks(q2.astype(mx.float32) @ k2.astype(mx.float32).transpose(0, 1, 3, 2), comp, 512, 128)
+    with monkeypatch.context() as mp:
+        mp.setattr(qsa_attn, "_INDEX_KEYS_MAX_ELEMS", 64 * 600)
+        got = score_and_select_blocks(q2, k2, comp, 512, 128)
+    assert mx.min(mx.mean((mx.sort(got, axis = -1) == mx.sort(ref, axis = -1)).astype(mx.float32), axis = -1)).item() >= 0.98
+    for B, H, D, L, P, topk, dtype in ((1, 1, 64, 65, 130, 32, mx.bfloat16), (2, 12, 192, 67, 150, 48, mx.float16), (1, 4, 240, 64, 140, 64, mx.bfloat16)):
+        qg, kg = mx.random.normal((B, H, L, D), key = mx.random.key(H + D)).astype(dtype), mx.random.normal((B, 1, P, D), key = mx.random.key(P + D)).astype(dtype)
+        assert score_and_select_supported(qg, kg, topk)
+        cg = mx.broadcast_to(mx.arange(P - L + 1, P + 1, dtype = mx.int32)[None], (B, L))
+        gg, rg = score_and_select_blocks(qg, kg, cg, topk, D), select_blocks(qg.astype(mx.float32) @ kg.astype(mx.float32).transpose(0, 1, 3, 2), cg, topk, D)
+        assert mx.min(mx.mean((mx.sort(gg, axis = -1) == mx.sort(rg, axis = -1)).astype(mx.float32), axis = -1)).item() >= 0.95
+
+
+def _qsa_attn(h = 4, d = 128, budget = 256, dtype = mx.bfloat16):
+    from mlx_vlm.models.qwen4_exp import language as qwen4
+    cfg = qwen4.TextConfig(
+        model_type = "qwen4_exp", hidden_size = 256, num_hidden_layers = 1, num_attention_heads = 4,
+        num_key_value_heads = 2, head_dim = 64, vocab_size = 64, linear_num_value_heads = 4,
+        linear_num_key_heads = 2, linear_key_head_dim = 64, linear_value_head_dim = 64, linear_conv_kernel_dim = 4,
+        num_experts = 2, num_experts_per_tok = 1, shared_expert_intermediate_size = 128, moe_intermediate_size = 128,
+        rms_norm_eps = 1e-6, max_position_embeddings = 4096, indexer_n_heads = h, indexer_kv_heads = 1,
+        indexer_head_dim = d, indexer_budget = budget, indexer_compress_ratio = 4,
+    )
+    attn = qwen4.Qwen4ExpAttention(cfg)
+    attn.set_dtype(dtype); attn.eval()
+    return qwen4, attn
+
+
+def test_qsa_trivial_prefix_skips_scoring_and_uses_causal_sdpa(monkeypatch):
+    from types import SimpleNamespace
+    from unsloth_zoo.mlx import attention as qsa_attn, inference as decode
+    qwen4, attn = _qsa_attn(budget = 512)
+    x = mx.random.normal((1, 80, 256), key = mx.random.key(51)).astype(mx.bfloat16)
+    ref_out, ref_sel = attn(x, mask = "causal", cache = qwen4.QSAKVCache()), attn.indexer.select(x, qwen4.QSAKVCache(), None)
+    sdpa_calls, orig_sdpa = [], mx.fast.scaled_dot_product_attention
+    monkeypatch.setattr(qsa_attn, "select_blocks", lambda *a, **kw: pytest.fail("select_blocks should not run"))
+    monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", lambda *a, **kw: sdpa_calls.append(kw.get("mask")) or orig_sdpa(*a, **kw))
+    monkeypatch.setattr(decode, "_QSA_VERDICTS", {})
+    with decode.fused_qsa_attention(attn), decode.fast_qsa_prefill(attn):
+        got_off = attn(x, mask = "causal", cache = qwen4.QSAKVCache())
+        assert sdpa_calls == []
+        tok = decode._INT8_PREFILL_CHECKS.set([])
+        try: got_out = attn(x, mask = "causal", cache = qwen4.QSAKVCache())
+        finally: decode._INT8_PREFILL_CHECKS.reset(tok)
+        got_sel = attn.indexer.select(x, qwen4.QSAKVCache(), None)
+    assert sdpa_calls == ["causal"] and mx.array_equal(got_sel.selected_blocks, mx.sort(ref_sel.selected_blocks, axis = -1)).item()
+    assert max(mx.abs(g.astype(mx.float32) - ref_out.astype(mx.float32)).max().item() for g in (got_off, got_out)) <= 2e-2
+    x_idx, x_tail = (mx.random.normal((1, n, 256), key = mx.random.key(k)).astype(mx.bfloat16) for n, k in ((496, 52), (16, 53)))
+    def _ahead():
+        c = qwen4.QSAKVCache(); attn.indexer.select(x_idx, c, None); c.offset = 512
+        return c
+    ref_ahead = attn.indexer.select(x_tail, _ahead(), None)
+    assert mx.sort(ref_ahead.selected_blocks[0, -1]).tolist()[:4] == [0, 1, 2, 3]
+    for preset in ({}, {(4, 128, 128, False): True}):
+        monkeypatch.setattr(decode, "_QSA_VERDICTS", dict(preset))
+        with decode.fused_qsa_attention(attn), decode.fast_qsa_prefill(attn):
+            assert mx.array_equal(mx.sort(attn.indexer.select(x_tail, _ahead(), None).selected_blocks, axis = -1), mx.sort(ref_ahead.selected_blocks, axis = -1)).item()
+    x_bp, x_bv = (mx.random.normal((2, n, 256), key = mx.random.key(k)).astype(mx.bfloat16) for n, k in ((32, 56), (4, 57)))
+    for lp in ([0, 0], [0, 4]):
+        bc_ref, bc_got = qwen4.BatchQSAKVCache(lp), qwen4.BatchQSAKVCache(lp)
+        refs = (attn(x_bp, mask = "causal", cache = bc_ref), attn(x_bv, mask = "causal", cache = bc_ref), attn.indexer.select(x_bv, bc_ref, None))
+        monkeypatch.setattr(decode, "_QSA_VERDICTS", {})
+        with decode.fused_qsa_attention(attn), decode.fast_qsa_prefill(attn):
+            gots = (attn(x_bp, mask = "causal", cache = bc_got), attn(x_bv, mask = "causal", cache = bc_got), attn.indexer.select(x_bv, bc_got, None))
+        assert mx.array_equal(mx.sort(gots[2].selected_blocks, axis = -1), mx.sort(refs[2].selected_blocks, axis = -1)).item()
+        assert max(mx.abs(g.astype(mx.float32) - r.astype(mx.float32)).max().item() for g, r in zip(gots[:2], refs[:2])) <= 2e-2
+    _, attn32 = _qsa_attn(h = 32, d = 64, budget = 64)
+    x32 = mx.random.normal((1, 80, 256), key = mx.random.key(58)).astype(mx.bfloat16)
+    monkeypatch.setattr(decode, "_QSA_VERDICTS", {}); monkeypatch.setattr(decode, "_QSA_TREE_VERDICTS", {})
+    with decode.fused_qsa_attention(attn32):
+        assert attn32.indexer.select(x32, qwen4.QSAKVCache(), None).selected_blocks.shape == (1, 80, 16) and not decode._QSA_VERDICTS
+        assert decode._qsa_tree_pick_routes(32) == (False,) and decode._qsa_tree_pick_routes(4) == (False, True) and not decode._qsa_tree_kernel_picks(attn32.indexer)
+        lm32, c32 = SimpleNamespace(model = SimpleNamespace(layers = [SimpleNamespace(self_attn = attn32)])), qwen4.QSAKVCache()
+        c32.keys, c32.offset = mx.zeros((1, 2, 128, 64), mx.bfloat16), 128
+        with monkeypatch.context() as mp:
+            mp.delitem(sys.modules, "mlx_vlm.models.qwen4_exp.language")
+            decode._qsa_tree_admit(lm32, [c32], 4)
+            assert list(decode._QSA_TREE_VERDICTS) == [(decode._qsa_tree_geometry(attn32, mx.bfloat16), 4, False)] and decode.tree_verify_fits(lm32, [c32], 4)
+
+
+def test_qsa_nax_sparse_prefill_settles_multirow_verdict(monkeypatch):
+    if not nax.nax_available():
+        pytest.skip("needs the neural accelerators")
+    from unsloth_zoo.mlx import attention as qsa_attn, inference as decode
+    qwen4, attn = _qsa_attn()
+    x_pre, x_suf = (mx.random.normal((2, n, 256), key = mx.random.key(k)).astype(mx.bfloat16) for n, k in ((240, 54), (80, 55)))
+    def _resumed(mod, xp, xs):
+        c = qwen4.QSAKVCache(); mod(xp, mask = "causal", cache = c)
+        return mod.indexer.select(xs, c, None)
+    ref_sel = _resumed(attn, x_pre, x_suf)
+    eq = lambda a, b: mx.array_equal(mx.sort(a, axis = -1), mx.sort(b, axis = -1)).item()
+    nax_calls, sel_calls, bad_calls = [], [], []
+    orig_fused, orig_sel = qsa_attn.score_and_select_blocks, qsa_attn.select_blocks
+    bad_fused = lambda q, p, c, k, d: (bad_calls.append(1), mx.where(mx.arange(q.shape[2])[None, :, None] == 20, -1, orig_fused(q, p, c, k, d)))[1]
+    def _reset(v = None, fv = None):
+        monkeypatch.setattr(decode, "_QSA_VERDICTS", {} if v is None else dict(v))
+        monkeypatch.setattr(decode, "_QSA_FUSED_VERDICTS", {} if fv is None else dict(fv))
+        nax_calls.clear(); sel_calls.clear(); bad_calls.clear()
+
+    monkeypatch.setattr(qsa_attn, "score_and_select_blocks", lambda *a, **kw: nax_calls.append(1) or orig_fused(*a, **kw))
+    monkeypatch.setattr(qsa_attn, "select_blocks", lambda *a, **kw: sel_calls.append(1) or orig_sel(*a, **kw))
+    _reset()
+    with decode.fused_qsa_attention(attn), decode.fast_qsa_prefill(attn):
+        g1, g2 = _resumed(attn, x_pre, x_suf), _resumed(attn, x_pre, x_suf)
+    assert decode._QSA_VERDICTS[(4, 128, 64, False)] is True and decode._QSA_FUSED_VERDICTS[(4, 128, 64, mx.bfloat16)] is True
+    assert nax_calls == [1, 1] and sel_calls == [1] and eq(g1.selected_blocks, ref_sel.selected_blocks) and eq(g2.selected_blocks, ref_sel.selected_blocks)
+    monkeypatch.setattr(qsa_attn, "score_and_select_blocks", bad_fused); _reset()
+    with decode.fused_qsa_attention(attn), decode.fast_qsa_prefill(attn):
+        fb1, fb2 = _resumed(attn, x_pre, x_suf), _resumed(attn, x_pre, x_suf)
+    assert bad_calls == [1] and sel_calls == [1, 1] and decode._QSA_VERDICTS[(4, 128, 64, False)] is True and decode._QSA_FUSED_VERDICTS[(4, 128, 64, mx.bfloat16)] is False
+    assert eq(fb1.selected_blocks, ref_sel.selected_blocks) and eq(fb2.selected_blocks, ref_sel.selected_blocks)
+    monkeypatch.setattr(qsa_attn, "select_blocks", lambda s, c, k, d: mx.where(mx.arange(s.shape[2])[None, :, None] == 20, -1, orig_sel(s, c, k, d))); _reset()
+    with decode.fused_qsa_attention(attn), decode.fast_qsa_prefill(attn):
+        assert eq(_resumed(attn, x_pre, x_suf).selected_blocks, ref_sel.selected_blocks) and decode._QSA_VERDICTS[(4, 128, 64, False)] is False
+
+    _, attn_f32 = _qsa_attn(dtype = mx.float32)
+    c_mix, c_mix_ref = qwen4.QSAKVCache(), qwen4.QSAKVCache()
+    attn_f32(x_pre.astype(mx.float32), mask = "causal", cache = c_mix); attn_f32(x_pre.astype(mx.float32), mask = "causal", cache = c_mix_ref)
+    ref_mix = attn.indexer.select(x_suf, c_mix_ref, None)
+    monkeypatch.setattr(qsa_attn, "select_blocks", lambda *a, **kw: sel_calls.append(1) or orig_sel(*a, **kw))
+    monkeypatch.setattr(qsa_attn, "score_and_select_blocks", orig_fused); _reset({(4, 128, 64, False): True})
+    with decode.fused_qsa_attention(attn), decode.fast_qsa_prefill(attn):
+        assert eq(attn.indexer.select(x_suf, c_mix, None).selected_blocks, ref_mix.selected_blocks) and sel_calls == [1] and decode._QSA_FUSED_VERDICTS == {}
+    c_pre = qwen4.QSAKVCache(); attn(x_pre, mask = "causal", cache = c_pre); qk_suf = attn.indexer.index_qk_proj(x_suf)
+    mx.eval(c_pre.index_keys, c_pre.index_position_ids, c_pre.index_block_keys, qk_suf); sel_calls.clear()
+    def _compiled(qk_in):
+        c = qwen4.QSAKVCache()
+        c.offset, c.index_keys, c.index_position_ids, c.index_block_keys, c.index_block_ratio = c_pre.offset, c_pre.index_keys, c_pre.index_position_ids, c_pre.index_block_keys, c_pre.index_block_ratio
+        return attn.indexer.select_from_projected(qk_in, c, None).selected_blocks
+    with decode.fused_qsa_attention(attn), decode.fast_qsa_prefill(attn):
+        assert eq(mx.compile(_compiled)(qk_suf), ref_sel.selected_blocks) and decode._QSA_FUSED_VERDICTS == {} and sel_calls == [1]
+
+    monkeypatch.setattr(qsa_attn, "select_blocks", orig_sel); monkeypatch.setattr(qsa_attn, "score_and_select_blocks", bad_fused)
+    for vh, vbud, vdt in ((4, 256, mx.float16), (2, 256, mx.bfloat16), (4, 128, mx.bfloat16)):
+        _, va = _qsa_attn(h = vh, budget = vbud, dtype = vdt); vref = _resumed(va, x_pre.astype(vdt), x_suf.astype(vdt))
+        _reset({(4, 128, 64, False): True}, {(4, 128, 64, mx.bfloat16): True})
+        with decode.fused_qsa_attention(va), decode.fast_qsa_prefill(va):
+            vgot = _resumed(va, x_pre.astype(vdt), x_suf.astype(vdt))
+        assert bad_calls == [1] and decode._QSA_FUSED_VERDICTS[(vh, 128, vbud // 4, vdt)] is False and eq(vgot.selected_blocks, vref.selected_blocks)
+    _, ga = _qsa_attn(h = 12, d = 96, budget = 256); _reset()
+    monkeypatch.setattr(qsa_attn, "score_and_select_blocks", lambda *a, **kw: nax_calls.append(1) or orig_fused(*a, **kw))
+    with decode.fused_qsa_attention(ga), decode.fast_qsa_prefill(ga):
+        _resumed(ga, x_pre, x_suf[:, :32])
+        assert decode._QSA_VERDICTS[(12, 96, 64, False)] is True and (12, 96, 64, mx.bfloat16) not in decode._QSA_FUSED_VERDICTS
+        _resumed(ga, x_pre, x_suf)
+    assert nax_calls == [1] and decode._QSA_FUSED_VERDICTS[(12, 96, 64, mx.bfloat16)] is True
 
 
 def test_qsa_fast_prefill_matches_fp32_attention():
@@ -1030,17 +1299,22 @@ def test_qsa_fast_prefill_matches_fp32_attention():
     probe_fast_prefill()
 
 
-@pytest.mark.parametrize("change", [None, "batch", "heads", "kv_heads", "width", "dtype", "topk", "block", "rows"])
+@pytest.mark.parametrize("change", [None, "qwen4", "batch", "heads", "kv_heads", "width", "dtype", "topk", "block",
+                                    "uneven", "wide_group", "bad_width", "bad_block", "fp32", "rows"])
 def test_qsa_fast_prefill_covers_only_the_measured_layout(change):
     B, H, KV, D, L, topk, block, dtype = 1, 24, 2, 256, 64, 512, 4, mx.bfloat16
-    B, H, KV, D, L, topk, block, dtype = {
+    B, H, KV, D, L, topk, block, dtype = {"qwen4": (B, 16, KV, D, L, topk, block, dtype),
         "batch": (2, H, KV, D, L, topk, block, dtype), "heads": (B, 12, KV, D, L, topk, block, dtype),
         "kv_heads": (B, H, 4, D, L, topk, block, dtype), "width": (B, H, KV, 128, L, topk, block, dtype),
         "dtype": (B, H, KV, D, L, topk, block, mx.float16), "topk": (B, H, KV, D, L, 256, block, dtype),
-        "block": (B, H, KV, D, L, topk, 8, dtype), "rows": (B, H, KV, D, 63, topk, block, dtype),
+        "block": (B, H, KV, D, L, topk, 8, dtype), "uneven": (B, 24, 5, D, L, topk, block, dtype),
+        "wide_group": (B, 34, 2, D, L, topk, block, dtype), "bad_width": (B, H, KV, 96, L, topk, block, dtype),
+        "bad_block": (B, H, KV, D, L, topk, 64, dtype), "fp32": (B, H, KV, D, L, topk, block, mx.float32),
+        "rows": (B, H, KV, D, 63, topk, block, dtype),
     }.get(change, (B, H, KV, D, L, topk, block, dtype))
     queries, keys = mx.zeros((B, H, L, D), dtype), mx.zeros((B, KV, 4096, D), dtype)
-    assert fast_prefill_supported(queries, keys, mx.zeros((B, L, topk), mx.int32), block) == (change is None)
+    covered = change not in ("dtype", "uneven", "wide_group", "bad_width", "bad_block", "fp32", "rows")
+    assert fast_prefill_supported(queries, keys, mx.zeros((B, L, topk), mx.int32), block) == covered
 
 
 def test_qsa_prefill_reference_matches_mlx_vlm():
@@ -1053,6 +1327,63 @@ def test_qsa_prefill_reference_matches_mlx_vlm():
 
 def test_qsa_simd_prefill_matches_fp32_attention():
     probe_simd_prefill()
+
+
+def test_qsa_prefill_paired_odd_and_empty_rows():
+    L, N = 65, 4101
+    q = mx.random.normal((1, 16, L, 256), key = mx.random.key(11)).astype(mx.bfloat16)
+    k = mx.random.normal((1, 2, N, 256), key = mx.random.key(12)).astype(mx.bfloat16)
+    v = mx.random.normal((1, 2, N, 256), key = mx.random.key(13)).astype(mx.bfloat16)
+    ends = mx.arange(N - L + 1, N + 1, dtype = mx.int32)[None]
+    complete = ends // 4
+    scores = mx.random.uniform(shape = (1, L, N // 4), key = mx.random.key(14))
+    picks = mx.argpartition(scores, kth = -512, axis = -1)[..., -512:].astype(mx.int32)
+    picks = mx.where(picks < complete[..., None], picks, -1)
+    row = mx.arange(L)[None, :, None]
+    picks = mx.where((row == 0) | (row == 3), -1, picks)
+    ends = mx.where((mx.arange(L)[None, :] == 0) | (mx.arange(L)[None, :] == 3), 0, ends)
+    ref = _fp32_prefill(q, k, v, picks, ends, 256 ** -0.5)
+    got_simd = simd_prefill_attention(q, k, v, picks, ends, 256 ** -0.5)
+    _assert_rounding_close(got_simd, ref, (16, L, "simd"))
+    if nax.nax_available():
+        got_fast = fast_prefill_attention(q, k, v, picks, ends, 256 ** -0.5)
+        _assert_rounding_close(got_fast, ref, (16, L, "fast"))
+
+
+@pytest.mark.parametrize("B, H, KV, D, bs, topk, dtype", [
+    (2, 4, 4, 64, 1, 32, mx.bfloat16),
+    (2, 16, 4, 128, 2, 48, mx.float16),
+    (1, 24, 2, 192, 4, 64, mx.bfloat16),
+    (1, 16, 4, 128, 8, 32, mx.bfloat16),
+    (1, 8, 2, 128, 8, 32, mx.float16),
+    (1, 32, 2, 128, 16, 24, mx.bfloat16),
+    (2, 8, 2, 64, 32, 16, mx.bfloat16),
+    (1, 8, 2, 128, 64, 8, mx.float16),
+])
+def test_qsa_prefill_generalized_shapes_match_fp32(B, H, KV, D, bs, topk, dtype):
+    L = 65
+    N = max(L + 16, bs * (topk + 20) + (bs // 2 or 1))
+    q = mx.random.normal((B, H, L, D), key = mx.random.key(B + H + D)).astype(dtype)
+    k = mx.random.normal((B, KV, N, D), key = mx.random.key(B + KV + bs)).astype(dtype)
+    v = mx.random.normal((B, KV, N, D), key = mx.random.key(B + topk + D)).astype(dtype)
+    ends = mx.broadcast_to(mx.arange(N - L + 1, N + 1, dtype = mx.int32)[None], (B, L))
+    complete = ends // bs
+    scores = mx.random.uniform(shape = (B, L, N // bs), key = mx.random.key(7))
+    picks = mx.argpartition(scores, kth = -topk, axis = -1)[..., -topk:].astype(mx.int32)
+    picks = mx.where(picks < complete[..., None], picks, -1)
+    ref = _fp32_prefill(q, k, v, picks, ends, D ** -0.5, block_size = bs)
+    assert simd_prefill_supported(q, k, picks, bs, v)
+    _assert_rounding_close(simd_prefill_attention(q, k, v, picks, ends, D ** -0.5, block_size = bs), ref, (B, H, D, bs, "simd"))
+    nax_ok = dtype == mx.bfloat16 and bs in (4, 8, 16, 32)
+    assert fast_prefill_supported(q, k, picks, bs, v) == nax_ok
+    if nax_ok and nax.nax_available():
+        from mlx_vlm.models.qwen4_exp.qsa_kernel import qsa_sparse_attention
+        got_fast = fast_prefill_attention(q, k, v, picks, ends, D ** -0.5, block_size = bs)
+        got_stock = qsa_sparse_attention(q, k, v, picks, ends, scale = D ** -0.5, block_size = bs)
+        _assert_rounding_close(got_fast, ref, (B, H, D, bs, "fast"))
+        err_fast, err_stock = mx.abs(got_fast.astype(mx.float32) - ref), mx.abs(got_stock.astype(mx.float32) - ref)
+        assert mx.sqrt(mx.mean(err_fast * err_fast)).item() <= 1.05 * mx.sqrt(mx.mean(err_stock * err_stock)).item() + 1e-6
+        assert err_fast.max().item() <= 2.0 * err_stock.max().item() + 1e-5
 
 
 @pytest.mark.parametrize("heads, topk", [(4, 512), (32, 512), (24, 256)])
@@ -1068,19 +1399,85 @@ def test_qsa_simd_prefill_matches_other_query_groups(heads, topk):
     assert mx.abs(got - native).max().item() <= 0.02 * mx.abs(native).max().item()
 
 
-@pytest.mark.parametrize("change", [None, "group", "topk", "batch", "uneven", "wide_group", "width", "dtype", "block",
-                                    "rows"])
+@pytest.mark.parametrize("change", [None, "group", "topk", "batch", "width", "dtype", "block",
+                                    "uneven", "wide_group", "bad_width", "bad_block", "fp32", "rows"])
 def test_qsa_simd_prefill_covers_query_groups_up_to_16(change):
     B, H, KV, D, L, topk, block, dtype = {
         "group": (1, 8, 1, 256, 64, 512, 4, mx.bfloat16), "topk": (1, 24, 2, 256, 64, 256, 4, mx.bfloat16),
-        "batch": (2, 24, 2, 256, 64, 512, 4, mx.bfloat16), "uneven": (1, 24, 5, 256, 64, 512, 4, mx.bfloat16),
-        "wide_group": (1, 34, 2, 256, 64, 512, 4, mx.bfloat16), "width": (1, 24, 2, 128, 64, 512, 4, mx.bfloat16),
+        "batch": (2, 24, 2, 256, 64, 512, 4, mx.bfloat16), "width": (1, 24, 2, 128, 64, 512, 4, mx.bfloat16),
         "dtype": (1, 24, 2, 256, 64, 512, 4, mx.float16), "block": (1, 24, 2, 256, 64, 512, 8, mx.bfloat16),
-        "rows": (1, 24, 2, 256, 63, 512, 4, mx.bfloat16),
+        "uneven": (1, 24, 5, 256, 64, 512, 4, mx.bfloat16), "wide_group": (1, 34, 2, 256, 64, 512, 4, mx.bfloat16),
+        "bad_width": (1, 24, 2, 48, 64, 512, 4, mx.bfloat16), "bad_block": (1, 24, 2, 256, 64, 512, 6, mx.bfloat16),
+        "fp32": (1, 24, 2, 256, 64, 512, 4, mx.float32), "rows": (1, 24, 2, 256, 63, 512, 4, mx.bfloat16),
     }.get(change, (1, 24, 2, 256, 64, 512, 4, mx.bfloat16))
     queries, keys = mx.zeros((B, H, L, D), dtype), mx.zeros((B, KV, 4096, D), dtype)
-    covered = change in (None, "group", "topk")
+    covered = change not in ("uneven", "wide_group", "bad_width", "bad_block", "fp32", "rows")
     assert simd_prefill_supported(queries, keys, mx.zeros((B, L, topk), mx.int32), block) == covered
+
+
+@pytest.mark.parametrize("heads, dim, dtype", [(16, 256, mx.bfloat16), (4, 128, mx.float16)])
+def test_qsa_split_attention_matches_fp32_attention(heads, dim, dtype):
+    for q, k, v, picks, ends in _probe_cases():
+        q, k, v = (x[:, :, :, :dim].astype(dtype) for x in (q[:, :heads], k, v))
+        k = mx.pad(k, [(0, 0), (0, 0), (0, 3), (1, 31)])[:, :, : k.shape[2], 1 : dim + 1]
+        v = mx.pad(v, [(0, 0), (0, 0), (0, 3), (0, 33)])[:, :, : v.shape[2], :dim]
+        across = mx.swapaxes(mx.contiguous(mx.swapaxes(v, 2, 3)), 2, 3)
+        for sharp, values in ((1, v), (8, across)):
+            queries = mx.pad((q * sharp).reshape(-1), [(1, 0)])[1:].reshape(q.shape) if sharp > 1 else q
+            want = _fp32_prefill(queries, k, values, picks, ends, dim ** -0.5)
+            _assert_rounding_close(split_attention(queries, k, values, picks, ends, dim ** -0.5), want, (heads, sharp))
+
+
+@pytest.mark.parametrize("dim", [96, 256])
+def test_qsa_split_attention_wide_rows_match_individual_rows(dim):
+    q, k, v = (mx.random.normal(shape, key = mx.random.key(i)).astype(mx.bfloat16)
+               for i, shape in enumerate(((1, 8, 8, dim), (1, 1, 67, dim), (1, 1, 67, dim))))
+    ends = mx.array([[64, 65, 66, 67, 64, 67, 66, 65]], mx.int32)
+    picks = mx.broadcast_to(mx.arange(16), (1, 8, 16))
+    picks[:, -1] = -1
+    out = split_attention(q, k, v, picks, ends, dim ** -0.5)
+    assert mx.array_equal(out[:, :, -1], mx.broadcast_to(v[:, :, 64], (1, 8, dim))).item()
+    for i in range(8):
+        single = split_attention(q[:, :, i : i + 1], k, v, picks[:, i : i + 1], ends[:, i : i + 1], dim ** -0.5)
+        assert mx.array_equal(out[:, :, i], single[:, :, 0]).item()
+
+
+def test_qsa_split_attention_rows_read_their_paths_past_the_prefix():
+    past, paths, scale = 4097, [[0], [0, 1], [0, 1, 2], [0, 3]], 256 ** -0.5
+    q = mx.random.normal((1, 16, 4, 256), key = mx.random.key(1)).astype(mx.bfloat16)
+    k, v = (mx.random.normal((1, 2, past + 4, 256), key = mx.random.key(i)).astype(mx.bfloat16) for i in (2, 3))
+    ends = mx.array([[past + len(path) for path in paths]], mx.int32)
+    shared = mx.argsort(mx.random.uniform(shape = (past // 4,), key = mx.random.key(4)))[:510]
+    picks = mx.stack([mx.sort(mx.concatenate([shared, mx.arange(past // 4, past // 4 + 2)]))] * 4)[None].astype(mx.int32)
+    table = mx.array([path + [0] * (3 - len(path)) for path in paths], mx.int32)
+    out = split_attention(q, k, v, picks, ends, scale, table, mx.array([past], mx.int32))
+    for row, path in enumerate(paths):
+        chain = [mx.concatenate([x[:, :, :past], mx.take(x, past + mx.array(path), axis = 2)], axis = 2) for x in (k, v)]
+        alone = split_attention(q[:, :, path], *chain, picks[:, path], ends[:, path], scale)
+        assert mx.array_equal(alone[:, :, -1], out[:, :, row]).item(), row
+
+
+@pytest.mark.parametrize("change", [None, "group", "width", "batch", "wide_group", "odd_width", "block", "fp32"])
+def test_qsa_split_attention_covers_query_groups_up_to_8(change):
+    B, H, KV, D, block, dtype = {
+        "group": (1, 8, 1, 256, 4, mx.bfloat16), "width": (1, 16, 2, 64, 4, mx.float16), "batch": (2, 16, 2, 256, 4, mx.bfloat16),
+        "wide_group": (1, 24, 2, 256, 4, mx.bfloat16), "odd_width": (1, 16, 2, 80, 4, mx.bfloat16),
+        "block": (1, 16, 2, 256, 8, mx.bfloat16), "fp32": (1, 16, 2, 256, 4, mx.float32),
+    }.get(change, (1, 16, 2, 256, 4, mx.bfloat16))
+    queries, keys = mx.zeros((B, H, 4, D), dtype), mx.zeros((B, KV, 4096, D), dtype)
+    assert split_attention_supported(queries, keys, keys, block) == (change in (None, "group", "width"))
+
+@pytest.mark.parametrize("dtype, heads, kv_heads, dim", [(mx.bfloat16, 16, 2, 256), (mx.bfloat16, 8, 1, 128), (mx.bfloat16, 4, 4, 64)])
+def test_tree_attention_rows_are_their_paths_own_and_near_fp32(dtype, heads, kv_heads, dim):
+    assert tree_attention_matches(dtype, heads, kv_heads, dim)
+
+
+@pytest.mark.parametrize("change", [None, "batch", "rows", "prefix", "group", "dim"])
+def test_tree_attention_covers_one_dense_draft_tree(change):
+    B, H, KV, L, D, prefix = {"batch": (2, 16, 2, 8, 256, 1024), "rows": (1, 16, 2, 17, 256, 1024), "prefix": (1, 16, 2, 8, 256, 4097),
+                              "group": (1, 32, 2, 8, 256, 1024), "dim": (1, 16, 2, 8, 80, 1024)}.get(change, (1, 16, 2, 16, 256, 4096))
+    queries, keys = mx.zeros((B, H, L, D), mx.bfloat16), mx.zeros((B, KV, prefix + L, D), mx.bfloat16)
+    assert tree_attention_supported(queries, keys, keys, mx.zeros((L, L), mx.int32)) == (change is None)
 
 
 def test_invariant_attention_rows_are_their_one_row_calls_and_near_fp32():
@@ -1199,3 +1596,623 @@ def test_inkling_banded_mask_trains_through_its_metal_kernel(kernel, monkeypatch
         utils.release_mlx_training_patches()
     for g, w in zip(got, want):
         assert mx.allclose(g, w, atol=1e-4).item()
+
+
+@pytest.fixture
+def banded_case(monkeypatch, request):
+    from types import SimpleNamespace
+
+    from unsloth_zoo.mlx import attention, compile as patches, inference, utils
+
+    language = pytest.importorskip("mlx_vlm.models.inkling2.language")
+    producer = pytest.importorskip("mlx_vlm.models.inkling.language")
+    if not hasattr(language.Attention, "_attention"):
+        pytest.skip("the banded guard bypass targets mlx-vlm 0.8.5's tiled attention")
+    monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", attention._NATIVE_SDPA)
+    monkeypatch.setattr(mx.fast, "_unsloth_safe_sdpa_mask_patch", False, raising = False)
+    for attr in ("_FUSED_NATIVE_SDPA", "_GUARDED_SDPA", "_FUSED_GUARDED_SDPA"):
+        monkeypatch.setattr(attention, attr, None)
+    monkeypatch.delenv("UNSLOTH_MLX_PROVEN_BANDED_MASK", raising = False)
+    monkeypatch.setenv("UNSLOTH_MLX_INKLING2_ATTN", "0")
+    monkeypatch.setattr(inference, "_RELATIVE_VERDICTS", {})
+
+    head_dim = getattr(request, "param", 32)
+    hidden_size = 2 * head_dim
+    config = language.TextConfig.from_dict(dict(
+        hidden_size = hidden_size, num_attention_heads = 2, num_key_value_heads = 1, head_dim = head_dim,
+        swa_num_attention_heads = 2, swa_num_key_value_heads = 1, swa_head_dim = head_dim,
+        sliding_window_size = 4, rel_extent = 8, d_rel = 4, log_scaling_n_floor = None,
+    ))
+    layer = language.Attention(config, 5)
+    layer.eval()
+    layer.rel_proj = mx.ones((4, 8))
+    layer.sink_proj = lambda x: mx.full((*x.shape[:2], 2), -mx.inf, x.dtype)
+
+    def heads(x, k, v):
+        batch, tokens = x.shape[:2]
+        return (x.reshape(batch, tokens, 2, head_dim), x[..., None, :head_dim], x[..., None, head_dim:],
+                mx.full((batch, tokens, 2, 4), -mx.inf, x.dtype))
+
+    layer._prepare_heads = heads
+    original = vars(type(layer))["_attention"]
+    checks, delegates = [], []
+    isfinite = mx.isfinite
+    select = attention._unmasked_rows_dispatch
+
+    def track_guard(mask):
+        checks.append(mask)
+        return isfinite(mask)
+
+    @functools.cache
+    def tracked(delegate):
+        def run(*args, **kwargs):
+            delegates.append(delegate)
+            return delegate(*args, **kwargs)
+
+        return run
+
+    def track_dispatch(current):
+        return None if (delegate := select(current)) is None else tracked(delegate)
+
+    monkeypatch.setattr(mx, "isfinite", track_guard)
+    monkeypatch.setattr(attention, "_unmasked_rows_dispatch", track_dispatch)
+
+    def install(order = "guard-only"):
+        if order == "fused-first":
+            attention.install_fused_attention()
+        inner = mx.fast.scaled_dot_product_attention
+        patches._install_safe_fused_sdpa_mask_patches()
+        if order == "guard-first":
+            attention.install_fused_attention()
+        return inner
+
+    def inputs(size = 9, dtype = mx.bfloat16, tokens = 2, padding = (1, 0), batch = 2):
+        x = mx.random.normal((batch, tokens, hidden_size), key = mx.random.key(21)).astype(dtype)
+        history = tuple(mx.random.normal((batch, 1, size - tokens, head_dim), key = mx.random.key(seed)).astype(dtype)
+                        for seed in (22, 23))
+        cache = SimpleNamespace(
+            left_padding = None if padding is None else mx.array(padding),
+            update_and_fetch = lambda k, v: tuple(
+                mx.concatenate([past.astype(current.dtype), current], axis = 2) for past, current in zip(history, (k, v))
+            ),
+        )
+        return x, (cache, None)
+
+    def stock(target, x, cache):
+        routed = vars(language.Attention)["_attention"]
+        language.Attention._attention = original
+        try:
+            return target(x, cache = cache)
+        finally:
+            language.Attention._attention = routed
+
+    def exercise(bypass, target = layer, **geometry):
+        # `bypass` is True for every query tile, False for none, or the number of leading tiles proven.
+        x, cache = inputs(**geometry)
+        checks.clear()
+        expected = stock(target, x, cache)
+        tiles = len(checks)
+        delegates.clear()
+        checks.clear()
+        actual = target(x, cache = cache)
+        skipped = tiles if bypass is True else int(bypass)
+        assert len(delegates) == skipped
+        assert len(checks) == tiles - skipped
+        assert actual.dtype == expected.dtype
+        assert mx.array_equal(actual.view(mx.uint8), expected.view(mx.uint8)).item()
+        return actual
+
+    return SimpleNamespace(
+        layer = layer, language = language, producer = producer, inference = inference, attention = attention,
+        utils = utils, install = install, exercise = exercise, inputs = inputs, original = original, stock = stock,
+        guards = checks, delegates = delegates,
+    )
+
+
+_BANDED_SDPA_CASES = (
+    pytest.param(32, 2, id = "d32-short"),
+    pytest.param(128, 2, id = "d128-short"),
+    pytest.param(128, 9, id = "d128-prefill"),
+)
+
+
+@pytest.mark.parametrize("banded_case,tokens", _BANDED_SDPA_CASES, indirect = ["banded_case"])
+@pytest.mark.parametrize("order", ["guard-only", "guard-first", "fused-first"])
+def test_banded_inference_bypasses_the_installed_guard(banded_case, order, tokens):
+    case = banded_case
+    attention = case.attention
+    inner = case.install(order)
+    guarded = mx.fast.scaled_dot_product_attention
+    with case.inference.proven_banded_attention(case.layer):
+        case.exercise(True, tokens = tokens, size = tokens + 7)
+        delegate, = case.delegates
+        if order == "guard-first":
+            assert guarded is attention._FUSED_GUARDED_SDPA[0]
+            assert delegate.__wrapped__ is attention._NATIVE_SDPA
+        else:
+            assert delegate is inner
+            assert (delegate is attention._NATIVE_SDPA if order == "guard-only"
+                    else delegate.__wrapped__ is attention._NATIVE_SDPA)
+    assert mx.fast.scaled_dot_product_attention is guarded
+    case.exercise(False, tokens = tokens, size = tokens + 7)
+
+
+@pytest.mark.parametrize("banded_case,tokens,tiled", [(32, 2, False), (128, 9, False), (128, 9, True)], indirect = ["banded_case"])
+@pytest.mark.parametrize("sink", [-math.inf, math.nan, math.inf])
+@pytest.mark.parametrize("padding", [(1, 0), None])
+def test_banded_inference_proves_the_bound_mask(banded_case, monkeypatch, sink, padding, tokens, tiled):
+    case = banded_case
+    case.install()
+    if tiled:  # four bf16 query rows per tile: 9 rows run as 4, 4 and a one-row last tile
+        monkeypatch.setattr(case.language, "_ATTENTION_TILE_BYTES", 4 * 2 * 2 * (tokens + 8) * 2)
+    case.layer.sink_proj = lambda x: mx.full((*x.shape[:2], 2), sink, x.dtype)
+    with case.inference.proven_banded_attention(case.layer):
+        case.exercise(True, padding = padding, tokens = tokens, size = tokens + 7)
+        assert len(case.delegates) == (3 if tiled else 1)
+        if tokens == 2:
+            case.exercise(True, padding = padding, dtype = mx.float32, tokens = 1)
+        case.layer.sliding = 4
+        case.exercise(True, padding = padding, tokens = tokens, size = max(5, tokens))
+
+
+def test_banded_inference_guarded_fallbacks_match_stock(banded_case, monkeypatch):
+    case = banded_case
+    layer = case.layer
+    case.install()
+    with case.inference.proven_banded_attention(layer):
+        assert (case.exercise(False, size = 8)[1, -1] == 0).all().item()
+        with monkeypatch.context() as patch:
+            # Three rows per tile: only the last of 3, 3, 2 holds the unproven final query.
+            patch.setattr(case.language, "_ATTENTION_TILE_BYTES", 3 * 2 * 2 * 9 * 2)
+            assert (case.exercise(2, tokens = 8, size = 8)[1, -1] == 0).all().item()
+        with monkeypatch.context() as patch:
+            patch.setattr(layer, "sliding", 4)
+            assert (case.exercise(False, dtype = mx.float16)[1, -1] == 0).all().item()
+        case.exercise(False, padding = (1,))
+        layer.train()
+        case.exercise(False)
+        layer.eval()
+        for obj, name in ((case.language, "banded_additive_mask"), (case.producer, "_mask_v2_kernel"),
+                          (mx, "concatenate"), (mx.fast, "scaled_dot_product_attention")):
+            with monkeypatch.context() as patch:
+                calls = []
+                original = getattr(obj, name)
+
+                def rebound(*args, **kwargs):
+                    calls.append(1)
+                    return original(*args, **kwargs)
+
+                patch.setattr(obj, name, rebound)
+                case.exercise(False)
+                assert calls
+        with monkeypatch.context() as patch:
+            patch.setenv("UNSLOTH_MLX_PROVEN_BANDED_MASK", "0")
+            case.exercise(False)
+        with monkeypatch.context() as patch:
+            heads = layer._prepare_heads
+
+            def wider_heads(*args):
+                q, k, v, rel = heads(*args)
+                return q.astype(mx.float32), k.astype(mx.float32), v.astype(mx.float32), rel
+
+            patch.setattr(layer, "_prepare_heads", wider_heads)
+            case.exercise(False)
+            patch.setattr(layer, "sink_proj", lambda x: mx.zeros((*x.shape[:2], 2), mx.float32))
+            case.exercise(False)
+        with monkeypatch.context() as patch:
+            # A cache callback can leave inference mode after the route has admitted the call.
+            class Flipping:
+                def __init__(self, inner):
+                    self.update_and_fetch = inner.update_and_fetch
+                    self.padding = inner.left_padding
+
+                @property
+                def left_padding(self):
+                    layer.train()
+                    return self.padding
+
+            x, (inner, _) = case.inputs()
+            cache = (Flipping(inner), None)
+            expected = case.stock(layer, x, cache)
+            layer.eval()
+            case.guards.clear()
+            case.delegates.clear()
+            actual = layer(x, cache = cache)
+            assert case.guards and not case.delegates
+            assert mx.array_equal(actual.view(mx.uint8), expected.view(mx.uint8)).item()
+            layer.eval()
+
+    training = [False]
+    monkeypatch.setattr(case.utils, "mlx_training_patches_active", lambda: training[0])
+    with case.inference.proven_banded_attention(layer):
+        case.exercise(True)
+        training[0] = True
+        case.exercise(False)
+
+
+@pytest.mark.parametrize("binding", ["builder", "roundup", "caller"])
+def test_banded_inference_refuses_replaced_code(banded_case, monkeypatch, binding):
+    case = banded_case
+    case.install()
+    inference = case.inference
+    functions = {"builder": case.language.banded_additive_mask, "roundup": case.producer._rup, "caller": case.original}
+    live = functions[binding]
+
+    def builder(rel, proj, q_offset, size, sliding, extent, left_padding = None, shape_ref = None):
+        batch, tokens, heads, _ = rel.shape
+        return mx.full((batch, heads, tokens, size), -mx.inf, rel.dtype)
+
+    def roundup(size, multiple):
+        return ((size + multiple - 1) // multiple + 1) * multiple
+
+    def caller(self, q, k, v, r, sinks, kv):
+        return q + 1
+
+    with inference.proven_banded_attention(case.layer):
+        case.exercise(True)
+    for function in functions.values():   # cached fingerprints of the stock code, which a replaced body must not reuse
+        inference._ast_fingerprint(function)
+    stock = live.__code__
+    replacement = locals()[binding].__code__.replace(co_filename = stock.co_filename, co_firstlineno = stock.co_firstlineno)
+    monkeypatch.setattr(live, "__code__", replacement)
+    with inference.proven_banded_attention(case.layer):
+        actual = case.exercise(False)
+        assert vars(type(case.layer))["_attention"] is case.original
+        if binding == "builder":
+            assert (actual == 0).all().item()
+
+
+@pytest.mark.parametrize("change", ["missing-field", "abi", "source"])
+def test_banded_inference_refuses_an_unknown_kernel_export(banded_case, monkeypatch, change):
+    case = banded_case
+    case.install()
+    known = case.inference._known_banded_kernel
+    export = mx.export_function
+
+    def changed_export(callback, *args):
+        def inspect(record):
+            if record.get("name") == "CustomKernel":
+                record = dict(record)
+                if change == "missing-field":
+                    del record["arguments"]
+                else:
+                    record["arguments"] = [*record["arguments"], None]
+            callback(record)
+        export(inspect, *args)
+
+    known.cache_clear()
+    try:
+        if change == "source":
+            source = case.producer._MASK_V2_SRC.replace("(T)(-1e30f)", "(T)(-INFINITY)")
+            kernel = mx.fast.metal_kernel(
+                name = "inkling_banded_mask_v2", input_names = ["rel", "proj", "kshape", "q_offset"],
+                output_names = ["out"], source = source, ensure_row_contiguous = False,
+            )
+            monkeypatch.setattr(case.producer, "_mask_v2_kernel", kernel)
+        else:
+            monkeypatch.setattr(mx, "export_function", changed_export)
+        with case.inference.proven_banded_attention(case.layer):
+            assert vars(type(case.layer))["_attention"] is case.original
+            case.exercise(False)
+    finally:
+        known.cache_clear()
+
+
+def test_banded_inference_serves_only_its_layers_and_compiles_alike(banded_case):
+    import copy
+
+    case = banded_case
+    case.install()
+    layer, original = case.layer, case.original
+    cls = type(layer)
+
+    class Other(cls):
+        def _attention(self, *args):
+            return super()._attention(*args)
+
+    foreign = copy.copy(layer)
+    foreign.__class__ = Other
+    x, _ = case.inputs(tokens = 9)
+    baseline = mx.compile(lambda a: layer(a))(x)
+    mx.eval(baseline)
+    with case.inference.proven_banded_attention(layer):
+        case.exercise(False, target = copy.copy(layer))
+        case.exercise(False, target = foreign)
+        with case.inference.proven_banded_attention(layer):
+            case.exercise(True)
+        case.exercise(True)
+        case.guards.clear()
+        case.delegates.clear()
+        compiled = mx.compile(lambda a: layer(a))(x)
+        assert case.delegates and not case.guards
+        assert mx.array_equal(compiled.view(mx.uint8), baseline.view(mx.uint8)).item()
+    assert vars(cls)["_attention"] is original
+    case.exercise(False)
+
+
+def test_banded_inference_follows_resident_scopes(banded_case):
+    case = banded_case
+    case.install()
+    inference, layer = case.inference, case.layer
+    inference.serve_inference_only(layer)
+    try:
+        with inference.inference_scopes(layer):
+            case.exercise(True)
+        case.exercise(True)  # kept entered between generations
+        inference.invalidate_inference_scopes(layer)
+        case.exercise(False)
+    finally:
+        inference.release_inference_only(layer)
+    assert vars(type(layer))["_attention"] is case.original
+
+
+@pytest.mark.parametrize("banded_case", [128], indirect = True)
+def test_banded_inference_leaves_packed_caches_on_stock(banded_case):
+    from mlx_vlm.models.cache import QuantizedKVCache
+
+    case = banded_case
+    case.install()
+    x, _ = case.inputs(tokens = 9)
+    with case.inference.proven_banded_attention(case.layer):
+        expected = case.stock(case.layer, x, (QuantizedKVCache(group_size = 64, bits = 8), None))
+        case.delegates.clear()
+        actual = case.layer(x, cache = (QuantizedKVCache(group_size = 64, bits = 8), None))
+    assert not case.delegates
+    assert mx.array_equal(actual.view(mx.uint8), expected.view(mx.uint8)).item()
+
+
+def _relative_operands(tokens, history, sliding, extent, *, dtype = mx.bfloat16, heads = 4, kv_heads = 2, head_dim = 128,
+                       d_rel = 16, padding = None, sink = None, strided = False, cast = {}, seed = 0):
+    keys = mx.random.split(mx.random.key(seed), 6)
+    size, batch = history + tokens, 1 if padding is None else len(padding)
+    # A strided operand has the same values behind a non-unit innermost stride.
+    layout = (lambda a: mx.contiguous(a.swapaxes(-1, -2)).swapaxes(-1, -2)) if strided else (lambda a: a)
+    q = mx.random.normal((batch, tokens, heads, head_dim), key = keys[0]).astype(dtype).transpose(0, 2, 1, 3)
+    k, v = (mx.concatenate([mx.random.normal((batch, kv_heads, size, head_dim), key = key).astype(dtype),
+                            mx.zeros((batch, kv_heads, 1, head_dim), dtype)], axis = 2) for key in keys[1:3])
+    rel = (0.3 * mx.random.normal((batch, tokens, heads, d_rel), key = keys[3])).astype(dtype)
+    proj = (0.3 * mx.random.normal((d_rel, extent), key = keys[4])).astype(dtype)
+    sinks = mx.random.normal((batch, heads, tokens, 1), key = keys[5]).astype(dtype)
+    if sink is not None:
+        sinks = mx.full(sinks.shape, sink, dtype)
+    if padding is not None:
+        padding = mx.array([p for p in padding for _ in range(1 + strided)], cast.get("padding", mx.int32))[::1 + strided]
+    operands = dict(q = layout(q), k = layout(k), v = layout(v), rel = layout(rel), proj = proj, sinks = layout(sinks))
+    operands.update({name: operands[name].astype(to) for name, to in cast.items() if name != "padding"})
+    return (*operands.values(), sliding, extent, padding)
+
+
+def _relative_stock(q, k, v, rel, proj, sinks, sliding, extent, padding, offset = None):
+    from mlx_vlm.models.inkling import language
+
+    size, tokens = k.shape[2] - 1, q.shape[2]
+    offset = size - tokens if offset is None else offset
+    mask = language.banded_additive_mask(rel, proj, offset, size, sliding, extent, left_padding = padding,
+                                         shape_ref = k[:, :, :size])
+    mask = mx.concatenate([mask, sinks], axis = -1)
+    return mx.fast.scaled_dot_product_attention(q, k, v, scale = q.shape[-1] ** -0.5, mask = mask)
+
+
+@pytest.mark.parametrize("tokens,history,sliding,extent,options", [
+    (9, 30, 16, 12, {}), (77, 50, 32, 24, {}), (128, 64, 64, 48, {}), (128, 63, 64, 48, {}), (300, 1023, 1024, 1024, {}),
+    (200, 100, 0, 48, {"padding": (150, 3), "sink": math.nan}), (200, 100, 64, 48, {"padding": (37, 0), "sink": -math.inf}),
+    (64, 40, 16, 12, {"padding": (60, 0), "sink": -math.inf}), (130, 70, 0, 40, {"head_dim": 64, "d_rel": 32}),
+    (130, 70, 50, 40, {"head_dim": 96, "d_rel": 5}), (150, 90, 64, 48, {"strided": True, "padding": (0, 70, 5)}),
+    (150, 90, 64, 48, {"strided": True, "head_dim": 64}), (77, 50, 32, 24, {"before": 30}), (128, 64, 64, 48, {"before": 32}),
+    (130, 70, 50, 40, {"head_dim": 96, "d_rel": 5, "before": 9}), (200, 100, 0, 48, {"padding": (150, 3), "before": 64}),
+    (150, 90, 64, 48, {"strided": True, "head_dim": 64, "before": 20}), (300, 1023, 1024, 1024, {"before": 500}),
+])
+def test_relative_attention_matches_the_stock_mask_and_sdpa(tokens, history, sliding, extent, options):
+    pytest.importorskip("mlx_vlm.models.inkling.language")
+    from unsloth_zoo.mlx import attention
+
+    options = dict(options)
+    before = options.pop("before", 0)   # a query tile ending this many rows before the last query
+    operands = _relative_operands(tokens, history, sliding, extent, **options)
+    q, k, v, rel, proj, sinks, sliding, extent, padding = operands
+    offset = k.shape[2] - 1 - tokens - before
+    route = attention.relative_attention_route(q, k, v, rel, proj, sinks, sliding, extent, padding)
+    assert attention._relative_kernel(route.family) is not None, (
+        f"the installed mlx {route.family} attention headers no longer match their pin in _RELATIVE_FAMILIES")
+    actual = attention.relative_attention(route, q, k, v, rel, proj, sinks, padding, q.shape[-1] ** -0.5, offset)
+    expected = _relative_stock(*operands, offset = offset)
+    mx.eval(actual, expected)
+    assert actual.shape == expected.shape and actual.dtype == expected.dtype
+    assert mx.array_equal(actual.view(mx.uint8), expected.view(mx.uint8)).item()
+
+
+@pytest.mark.parametrize("tokens,options", [
+    (1, {}), (4, {}), (8, {}), (40, {"dtype": mx.float16}), (40, {"dtype": mx.float32}), (40, {"head_dim": 32}), (40, {"d_rel": 33}),
+    (40, {"cast": {"sinks": mx.float32}}), (40, {"cast": {"proj": mx.float16}}),
+    (40, {"padding": (0,), "cast": {"padding": mx.int64}}), (40, {"kv_heads": 3}), (40, {"value_dim": 64}),
+])
+def test_relative_attention_refuses_unsupported_calls(tokens, options):
+    from unsloth_zoo.mlx import attention
+
+    options = dict(options)
+    value_dim = options.pop("value_dim", None)
+    q, k, v, rel, proj, sinks, sliding, extent, padding = _relative_operands(tokens, 20, 16, 12, **options)
+    v = v[..., :value_dim]
+    assert attention.relative_attention_route(q, k, v, rel, proj, sinks, sliding, extent, padding) is None
+
+
+@pytest.mark.parametrize("banded_case", [128], indirect = True)
+@pytest.mark.parametrize("order", ["guard-only", "guard-first", "fused-first"])
+def test_relative_inference_replaces_the_mask_after_a_bitwise_probe(banded_case, monkeypatch, tmp_path, order):
+    import mlx.nn as nn
+    from mlx_lm.tuner.lora import LoRALinear
+
+    case = banded_case
+    layer, inference, attention = case.layer, case.inference, case.attention
+    monkeypatch.delenv("UNSLOTH_MLX_INKLING2_ATTN")
+    case.install(order)
+    heads = layer._prepare_heads
+
+    def relative_heads(x, k, v):
+        q, k, v, rel = heads(x, k, v)
+        return q, k, v, (0.3 * mx.random.normal(rel.shape, key = mx.random.key(rel.shape[1]))).astype(rel.dtype)
+
+    layer._prepare_heads = relative_heads
+    layer.sink_proj = sink = lambda x: mx.random.normal((*x.shape[:2], 2), key = mx.random.key(5)).astype(x.dtype)
+    fused, launch = [], attention.relative_attention
+    monkeypatch.setattr(attention, "relative_attention", lambda *args: fused.append(1) or launch(*args))
+
+    def run(delegated, launched, **geometry):
+        x, cache = case.inputs(**geometry)
+        expected = case.stock(layer, x, cache)
+        case.delegates.clear()
+        fused.clear()
+        actual = layer(x, cache = cache)
+        assert (len(case.delegates), len(fused)) == (delegated, launched)
+        assert mx.array_equal(actual.view(mx.uint8), expected.view(mx.uint8)).item()
+        return x
+
+    layer.sliding = 4
+    with inference.proven_banded_attention(layer):
+        with monkeypatch.context() as patch:
+            seen, route = [], attention.relative_attention_route
+            patch.setattr(attention, "relative_attention_route", lambda *args: seen.append(args) or route(*args))
+            patch.setattr(inference, "_RELATIVE_PROBE_BYTES", 0)
+            run(1, 0, tokens = 40, size = 70)
+            # The probe fits exactly in its output, a copy of each operand and a one-byte-per-element tile.
+            q, k, v, rel, proj, sinks, _, _, padding = seen[-1]
+            fits = q.nbytes + sum(a.nbytes for a in (q, k, v, rel, proj, sinks, padding)) + inference._RELATIVE_PROBE_TILE
+            patch.setattr(inference, "_RELATIVE_PROBE_BYTES", fits - 1)
+            run(1, 0, tokens = 40, size = 70)
+            patch.setattr(inference, "_RELATIVE_PROBE_BYTES", fits)
+            run(1, 1, tokens = 40, size = 70)
+            patch.setattr(case.language, "_ATTENTION_TILE_BYTES", 20 * 2 * 2 * 71 * 2)  # two tiles at their own offsets
+            run(0, 2, tokens = 40, size = 70)
+        run(0, 1, tokens = 40, size = 70)
+        run(1, 1, tokens = 40, size = 70, padding = None)
+        base = nn.Linear(case.inputs()[0].shape[-1], 2)
+        base.set_dtype(mx.bfloat16)
+        layer.sink_proj = base.train()  # an unadapted submodule that is training
+        run(1, 0, tokens = 40, size = 70)
+        lora = LoRALinear.from_base(base, r = 4)
+        lora.lora_b = mx.ones_like(lora.lora_b)
+        layer.sink_proj = lora.eval()
+        run(1, 0, tokens = 40, size = 70)
+        layer.sink_proj = sink
+        layer.sliding = 0
+        run(1, 1, tokens = 33, size = 60)
+        run(0, 1, tokens = 33, size = 60)
+        with monkeypatch.context() as patch:
+            patch.setattr(layer, "modules", None)  # a refused call does not walk the layer
+            run(1, 0, tokens = 8, size = 60)
+        with monkeypatch.context() as patch:
+            patch.setenv("UNSLOTH_MLX_INKLING2_ATTN", "0")
+            run(1, 0, tokens = 33, size = 60, batch = 8, padding = (1, 0) * 4)  # stock's libraries; device padding
+        with mx.config.scoped_update(MLX_METAL_RUNTIME_COMPILE = 0):  # needs the fused library for it still unbuilt
+            run(1, 1, tokens = 33, size = 60, batch = 8, padding = (1, 0) * 4)
+            run(1, 0, tokens = 33, size = 60, batch = 8, padding = (1, 0) * 4)
+        with monkeypatch.context() as patch:
+            trace = inference._SCOPED_MOE_TRACE.set(True)
+            try:
+                patch.setattr(inference, "_RELATIVE_VERDICTS", {})
+                run(1, 0, tokens = 33, size = 60)
+            finally:
+                inference._SCOPED_MOE_TRACE.reset(trace)
+        with mx.config.scoped_update(MLX_SDPA_VJP_FALLBACK = 1):
+            run(1, 0, tokens = 33, size = 60)
+        x = run(0, 1, tokens = 33, size = 60)
+        _, cache = case.inputs(tokens = 33, size = 60)
+        fused.clear()
+        compiled = mx.compile(lambda a: layer(a, cache = cache))(x)
+        assert not fused, "a warm call compiled with traced inputs keeps the native path"
+        assert mx.array_equal(compiled.view(mx.uint8), case.stock(layer, x, cache).view(mx.uint8)).item()
+
+        def native(transform):
+            got = transform()
+            with monkeypatch.context() as patch:
+                patch.setenv("UNSLOTH_MLX_INKLING2_ATTN", "0")
+                assert all(mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item() for a, b in zip(got, transform()))
+
+        def through(s):  # sink logits reach the native mask only through its concatenation
+            with monkeypatch.context() as patch:
+                patch.setattr(layer, "sink_proj", lambda _: s)
+                return layer(x, cache = cache)
+
+        # Every transform takes the native path, first on an empty verdict table, then on the warm one.
+        s, warm, saved = sink(x), inference._RELATIVE_VERDICTS, str(tmp_path / "through.mlxfn")
+        for verdicts in ({}, warm):
+            monkeypatch.setattr(inference, "_RELATIVE_VERDICTS", verdicts)
+            fused.clear()
+            known = dict(verdicts)
+            # The second call's operands are not traced; only mlx's own grad-tracing state marks it.
+            native(lambda: [mx.grad(lambda s: (through(s) * through(sink(x))).astype(mx.float32).sum())(s)])
+            native(lambda: mx.jvp(through, [s], [mx.ones_like(s)])[1])
+            native(lambda: [mx.vmap(through)(mx.stack([s, 2 * s]))])
+            native(lambda: (mx.export_function(saved, through, s), mx.import_function(saved)(s))[1])
+            assert not fused and verdicts == known
+        # A warm call allocates less than one copy of the sink-extended mask it no longer builds.
+        tokens, size = 2048, 2100
+        run(1, 1, tokens = tokens, size = size)
+        x, cache = case.inputs(tokens = tokens, size = size)
+        mx.eval(x)
+        mx.synchronize()
+        mx.reset_peak_memory()
+        active = mx.get_active_memory()
+        mx.eval(layer(x, cache = cache))
+        assert mx.get_peak_memory() - active < x.shape[0] * layer.n_heads * tokens * (size + 1) * x.dtype.size
+        layer.train()
+        run(0, 0, tokens = 33, size = 60)
+        layer.eval()
+    run(0, 0, tokens = 33, size = 60)
+
+
+@pytest.mark.parametrize("banded_case", [128], indirect = True)
+@pytest.mark.parametrize("concurrent", [False, True])
+def test_relative_inference_keeps_stock_after_a_mismatch(banded_case, monkeypatch, concurrent):
+    case = banded_case
+    layer, inference, attention = case.layer, case.inference, case.attention
+    monkeypatch.delenv("UNSLOTH_MLX_INKLING2_ATTN")
+    case.install()
+    launch, wrong, settled = attention.relative_attention, [not concurrent], inference._settled
+    # Only the last request's last row differs, and every row is compared as its own tile.
+    monkeypatch.setattr(attention, "relative_attention", lambda *args: launch(*args).at[-1, :, -1].add(wrong[0]))
+    monkeypatch.setattr(inference, "_RELATIVE_PROBE_TILE", 2 * 128)
+
+    def interleaved(verdict):
+        # Another first use of the class finishes its check, on a mismatch, while this one waits in `.item()`.
+        if not wrong[0]:
+            wrong[0] = True
+            x, cache = case.inputs(tokens = 40, size = 70)
+            layer(x, cache = cache)
+        return settled(verdict)
+
+    monkeypatch.setattr(inference, "_settled", interleaved)
+    with inference.proven_banded_attention(layer):
+        for checks in (1 + concurrent, 1):
+            x, cache = case.inputs(tokens = 40, size = 70)
+            case.delegates.clear()
+            actual = layer(x, cache = cache)
+            assert len(case.delegates) == checks
+            assert mx.array_equal(actual.view(mx.uint8), case.stock(layer, x, cache).view(mx.uint8)).item()
+    assert list(inference._RELATIVE_VERDICTS.values()) == [False]
+
+
+@pytest.mark.parametrize("banded_case", [128], indirect = True)
+@pytest.mark.parametrize("change", ["pins", "headers", "compile"])
+def test_relative_inference_stays_native_without_a_verdict(banded_case, monkeypatch, change):
+    case = banded_case
+    layer, inference, attention = case.layer, case.inference, case.attention
+    monkeypatch.delenv("UNSLOTH_MLX_INKLING2_ATTN")
+    case.install()
+    families = {"pins": {"pin": "0" * 16}, "headers": {"reference": "steel/attn/kernels/missing.h"}}.get(change)
+    if families:
+        monkeypatch.setattr(attention, "_RELATIVE_FAMILIES",
+                            {name: family._replace(**families) for name, family in attention._RELATIVE_FAMILIES.items()})
+        attention._relative_kernel.cache_clear()
+    try:
+        with inference.proven_banded_attention(layer):
+            for _ in range(2):
+                x, cache = case.inputs(tokens = 40, size = 70)
+                case.delegates.clear()
+                call = lambda a: layer(a, cache = cache)
+                actual = (mx.compile(call) if change == "compile" else call)(x)
+                assert len(case.delegates) == 1
+                assert mx.array_equal(actual.view(mx.uint8), case.stock(layer, x, cache).view(mx.uint8)).item()
+        assert not inference._RELATIVE_VERDICTS
+    finally:
+        attention._relative_kernel.cache_clear()

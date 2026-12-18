@@ -178,6 +178,7 @@ def test_peft_trainable_bias_float16_gets_float32_master(bias):
     pytest.importorskip("peft")
     from unsloth_zoo.training_utils import prepare_model_for_training
 
+    torch.manual_seed(0)
     model = _lora(_tiny_llama(dtype=torch.float16), bias=bias)
     trainable_before = _trainable_bias_count(model)
     assert trainable_before > 0
@@ -193,7 +194,8 @@ def test_peft_trainable_bias_float16_gets_float32_master(bias):
     assert params[base_w].dtype == torch.float16  # frozen base stays float16
 
     opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-2)
-    scaler = torch.amp.GradScaler("cpu")
+    # Small scale avoids a float16 overflow that would make GradScaler skip the step.
+    scaler = torch.amp.GradScaler("cpu", init_scale=2.0**8)
     input_ids = torch.randint(0, 64, (2, 8))
     with torch.autocast("cpu", dtype=torch.float16):
         logits = model(input_ids=input_ids).logits
@@ -204,7 +206,9 @@ def test_peft_trainable_bias_float16_gets_float32_master(bias):
               if n.endswith(".bias") and p.requires_grad}
     scaler.unscale_(opt)
     scaler.step(opt)
+    scale = scaler.get_scale()
     scaler.update()
+    assert scaler.get_scale() >= scale, "the scaled float16 backward overflowed, so GradScaler skipped the step"
     moved = [n for n, b in biases.items() if not torch.equal(b, params[n].detach())]
     assert moved, "no trainable bias was updated"
 
@@ -385,6 +389,35 @@ def test_float16_bias_master_runs_on_data_parallel_replicas():
     assert all(p.grad is not None and p.grad.dtype == torch.float32 for p in masters.values())
 
 
+def _hub_kernel_func_pickle():
+    """Pickle module: hub-kernel function modules pickle by module global, since their local classes can't pickle."""
+    import importlib
+    import pickle
+    import sys
+    import types
+
+    where = {}
+    for name, module in list(sys.modules.items()):
+        if module is None or not name.startswith("transformers.models."):
+            continue
+        for attr, value in list(vars(module).items()):
+            if isinstance(value, torch.nn.Module) and "<locals>" in type(value).__qualname__:
+                where[id(value)] = (name, attr)
+
+    class Pickler(pickle.Pickler):
+        def reducer_override(self, obj):
+            if id(obj) in where:
+                name, attr = where[id(obj)]
+                return getattr, (importlib.import_module(name), attr)
+            if isinstance(obj, types.ModuleType) and obj.__name__ in {name for name, _ in where.values()}:
+                return importlib.import_module, (obj.__name__,)
+            return NotImplemented
+
+    module = types.ModuleType("pickle")
+    module.Pickler = Pickler
+    return module
+
+
 def test_float16_bias_master_keeps_state_dict_and_pickles():
     """state_dict keys and dtypes unchanged; `.bias` outside forward is the float32 Parameter."""
     pytest.importorskip("peft")
@@ -402,7 +435,7 @@ def test_float16_bias_master_keeps_state_dict_and_pickles():
     with torch.no_grad():
         expected = model(input_ids=input_ids).logits
     buffer = io.BytesIO()
-    torch.save(model, buffer)
+    torch.save(model, buffer, pickle_module=_hub_kernel_func_pickle())
     buffer.seek(0)
     for clone in (copy.deepcopy(model), torch.load(buffer, weights_only=False)):
         with torch.no_grad():

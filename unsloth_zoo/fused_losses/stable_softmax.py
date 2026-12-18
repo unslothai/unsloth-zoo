@@ -132,7 +132,12 @@ def _rows_forward_eager(chunk, target):
 
 
 def _rows_backward_eager(chunk, target, logp, lse_c, m, grad_nll):
-    p = torch.exp((chunk.to(logp.dtype) - m.unsqueeze(-1)) - lse_c.unsqueeze(-1))
+    # One private tile, in place after: a same dtype chunk is the saved logits, so its subtract stays out of place.
+    if chunk.dtype == logp.dtype:
+        p = chunk - m.unsqueeze(-1)
+    else:
+        p = chunk.to(logp.dtype).sub_(m.unsqueeze(-1))
+    p.sub_(lse_c.unsqueeze(-1)).exp_()
     p.scatter_(-1, target.unsqueeze(-1), torch.expm1(logp).unsqueeze(-1))
     return p.mul_(grad_nll.to(logp.dtype).unsqueeze(-1)).to(chunk.dtype)
 
