@@ -1820,6 +1820,7 @@ class _Window:
                         def record(module, args, output, sink = sink, owner = owner):
                             if threading.get_ident() == owner:
                                 sink.append(output[0] if isinstance(output, tuple) else output)
+                        record._unsloth_router_recorder = (owner, sink)   # so a tiled router joins its tiles
                         handle = mod.register_forward_hook(record)
                         installed.append((None, handle))
                         continue
@@ -2030,6 +2031,7 @@ def _capture_wrapper(fn, sink, index):
         elif output[index] is not None:
             sink.append(output[index])
         return output
+    forward._unsloth_record_sink = sink   # so a tiled module joins its tiles
     return forward
 
 

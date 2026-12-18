@@ -634,7 +634,7 @@ pass
 
 def _tile_record_sinks(module):
     """[(holder, key, len)] where this call's recorded outputs land: transformers 5.x's collector, 4.x capture wrappers,
-    Unsloth's gpt-oss router recorder."""
+    Unsloth's gpt-oss router recorder, and their layer-major recompute counterparts."""
     from unsloth_zoo.block_swap_layer_major import _capture_collector, _capture_wrapper_vars
     sinks = []
     collected = _capture_collector()
@@ -644,6 +644,10 @@ def _tile_record_sinks(module):
     for mod in module.modules():
         fn = mod.__dict__.get("forward")
         for _ in range(8):
+            replay_sink = getattr(fn, "_unsloth_record_sink", None)
+            if isinstance(replay_sink, list):
+                sinks.append(({"records": replay_sink}, "records"))
+                break
             cv = _capture_wrapper_vars(fn) if fn is not None else None
             if cv is None:
                 break
