@@ -21,18 +21,19 @@ import sys
 
 import pytest
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _tiny_qwen3 import tiny_snapshot  # noqa: E402
+
 _SCRIPT = r"""
 import os, sys, torch
 os.environ["UNSLOTH_CPU_BF16"] = "1"
 os.environ["UNSLOTH_CPU_COMPILE"] = "0"
 os.environ.pop("UNSLOTH_BF16_STOCHASTIC_ROUNDING", None)
 import unsloth
-sys.path.insert(0, sys.argv[2])
-from _tiny_qwen3 import tiny_snapshot
 from unsloth import FastLanguageModel
 from trl import SFTConfig, SFTTrainer
 from datasets import Dataset
-model, tok = FastLanguageModel.from_pretrained(tiny_snapshot(), load_in_4bit = False, dtype = torch.bfloat16)
+model, tok = FastLanguageModel.from_pretrained(sys.argv[2], load_in_4bit = False, dtype = torch.bfloat16)
 model = FastLanguageModel.get_peft_model(model, r = 4, lora_alpha = 4, lora_dtype = torch.bfloat16)
 before = {n: p.detach().float().clone() for n, p in model.named_parameters() if ".lora_B." in n}
 ids = torch.randint(3, 1000, (8, 16), generator = torch.Generator().manual_seed(0))
@@ -53,10 +54,12 @@ def test_own_rounding_optimizers_keep_bfloat16_adapters(optim, tmp_path):
     if importlib.util.find_spec("unsloth") is None:
         pytest.skip(reason = "needs Unsloth for its Muon / AdamW4bit optimizers")
     tests = os.path.dirname(os.path.abspath(__file__))
+    # Load the local snapshot, not the repo id: the child inherits an empty per-test HF_HOME and maybe HF_HUB_OFFLINE=1.
+    model_dir = tiny_snapshot()
     # The test session's UNSLOTH_ALLOW_CPU makes Unsloth take its GPU path: run the plain CPU backend.
     env = {k: v for k, v in os.environ.items() if k != "UNSLOTH_ALLOW_CPU" and not k.startswith("ACCELERATE_")}
     env["PYTHONPATH"] = os.pathsep.join([os.path.dirname(tests), os.environ.get("PYTHONPATH", "")])
-    run = subprocess.run([sys.executable, "-c", _SCRIPT, optim, tests, str(tmp_path)], capture_output = True,
+    run = subprocess.run([sys.executable, "-c", _SCRIPT, optim, model_dir, str(tmp_path)], capture_output = True,
                          text = True, timeout = 600, env = env)
     out = run.stdout + run.stderr
     if "illegal instruction" in out.lower():
