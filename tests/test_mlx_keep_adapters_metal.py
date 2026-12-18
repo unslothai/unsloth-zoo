@@ -362,3 +362,13 @@ def test_reloaded_adapters_with_per_module_ranks_accept_the_top_level_settings()
     _peft(model, lora_alpha=16)
     with pytest.raises(TypeError, match="already has LoRA adapters"):
         FastMLXModel.get_peft_model(model, r=2, lora_alpha=16, use_gradient_checkpointing=False)
+
+
+@pytest.mark.parametrize("narrower", [
+    dict(target_modules=["q_proj"], finetune_last_n_layers=1), dict(target_modules=["q_proj"]),
+    dict(finetune_language_layers=False),
+])
+def test_reloaded_adapters_refuse_a_narrower_request(narrower):
+    model = _as_reloaded(_peft(llama.Model(llama.ModelArgs(**ARGS)), target_modules=["q_proj", "o_proj"]))
+    with pytest.raises(TypeError, match="outside the request"):
+        _peft(model, **narrower)

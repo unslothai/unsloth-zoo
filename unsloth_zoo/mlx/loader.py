@@ -557,7 +557,8 @@ def _raise_on_kept_adapter_mismatch(modules, lora_config):
         )
 
 
-def _uncovered_language_targets(model, target_modules, finetune_last_n_layers=None, layer_keys=None):
+def _uncovered_language_targets(model, target_modules, finetune_last_n_layers=None, layer_keys=None,
+                                selected_ids=None):
     """(missing, matched): layer-local paths a fresh wrap would adapt that carry no kept adapter, and how many paths
     the request selects at all, matched like _resolve_lora_keys (or by each layer's default role paths)."""
     roots = list(_mlx_language_layers(model))
@@ -570,7 +571,7 @@ def _uncovered_language_targets(model, target_modules, finetune_last_n_layers=No
     for index in range(start, len(roots)):
         wanted = set(layer_keys[index]) if layer_keys is not None else target_modules
         layer_missing, layer_matched = _uncovered_targets(
-            [roots[index]], wanted, exact=layer_keys is not None, with_matched=True,
+            [roots[index]], wanted, exact=layer_keys is not None, with_matched=True, selected_ids=selected_ids,
         )
         missing += layer_missing
         matched += layer_matched
@@ -578,7 +579,7 @@ def _uncovered_language_targets(model, target_modules, finetune_last_n_layers=No
 
 
 def _uncovered_targets(roots, target_modules, skip_subtrees=(), *, exact=False, with_matched=False,
-                       include_convolutions=False):
+                       include_convolutions=False, selected_ids=None):
     specs = _mlx_lora_type_specs(include_convolutions=include_convolutions)
     missing, matched = set(), 0
     for root in roots:
@@ -599,6 +600,8 @@ def _uncovered_targets(roots, target_modules, skip_subtrees=(), *, exact=False, 
             matched += 1
             if not kept:
                 missing.add(name)
+            elif selected_ids is not None:
+                selected_ids.add(id(parent))
     return (sorted(missing), matched) if with_matched else sorted(missing)
 
 
@@ -11495,6 +11498,11 @@ class FastMLXModel:
                         + ". Pass the same arguments as before, or reload the base model."
                     )
             missing, matched = [], 0
+            # Kept wrappers the request selects; one it leaves out would otherwise train anyway.
+            selected_ids, scoped, projector = set(), [], []
+            if not finetune_language_layers:
+                # Language adapters train only when the language group is on.
+                scoped += list(_mlx_language_layers(model.language_model if is_vlm else model))
             explicit = not targets_defaulted and isinstance(target_modules, (list, tuple, set, frozenset))
             # On wrapped layers the all-linear walk sees each kept base as `linear`; every kept leaf is linear.
             requested = set(target_modules or ()) | (
@@ -11510,7 +11518,9 @@ class FastMLXModel:
                         ))
                         if targets_defaulted else None
                     ),
+                    selected_ids=selected_ids,
                 )
+                scoped += list(_mlx_language_layers(language))
                 missing += language_missing
                 matched += language_matched
             if explicit:
@@ -11556,8 +11566,9 @@ class FastMLXModel:
                     # The default tower walk also adapts pointwise convolutions.
                     vision_missing, vision_matched = _uncovered_targets(
                         [vision_module], wanted, nested, exact=targets_defaulted, with_matched=True,
-                        include_convolutions=targets_defaulted,
+                        include_convolutions=targets_defaulted, selected_ids=selected_ids,
                     )
+                    scoped.append(vision_module)
                     # Each enabled tower must select something, as the fresh tower pass requires.
                     if vision_matched == 0:
                         _raise_group_empty(
@@ -11584,6 +11595,16 @@ class FastMLXModel:
                     "trained; the model has no trainable parameters.",
                     stacklevel=2,
                 )
+            # Projectors and an lm_head adapter train whole when requested.
+            selected_ids.update(id(m) for *_rest, group in projector for _n, m in group.named_modules())
+            selected_ids.update(id(module) for name, module in kept if name in _cpt_lm_head_keys)
+            projector_ids = {id(m) for *_rest, group in projector for _n, m in group.named_modules()}
+            scoped_ids = {id(m) for root in scoped for _n, m in root.named_modules()} - projector_ids
+            extra = sorted(
+                name for name, module in kept if id(module) in scoped_ids and id(module) not in selected_ids
+            )
+            if extra:
+                missing.append(f"kept adapters outside the request: {extra[:5]}{' ...' if len(extra) > 5 else ''}")
             if missing:
                 raise TypeError(
                     "Unsloth: Your model already has LoRA adapters. Your new parameters are different. "
