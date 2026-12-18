@@ -11120,12 +11120,10 @@ def _vlm_batch_family(batch, symbolic_axes=None):
             # attribute inspection sees, letting the two walks see different items.
             if issubclass(node_type, tuple) and node_type is not tuple:
                 return ("unstable_const", _vlm_family_type_tag(node_type))
-            walk = (
-                list.__iter__(node)
-                if issubclass(node_type, list)
-                else tuple.__iter__(node)
-            )
-            return ("seq",) + tuple(
+            # mlx >= 0.33 traces [x] and (x,) separately (ml-explore/mlx#5113).
+            is_list = issubclass(node_type, list)
+            walk = list.__iter__(node) if is_list else tuple.__iter__(node)
+            return ("list" if is_list else "tuple",) + tuple(
                 encode(item, path + (position,))
                 for position, item in enumerate(walk)
             )
@@ -11186,7 +11184,7 @@ def _vlm_family_divergence(expected, observed, path="batch"):
         isinstance(expected, tuple)
         and isinstance(observed, tuple)
         and expected[:1] == observed[:1]
-        and expected[:1] and expected[0] in ("dict", "seq")
+        and expected[:1] and expected[0] in ("dict", "list", "tuple")
     ):
         kind = expected[0]
         if len(expected) != len(observed):
