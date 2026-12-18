@@ -1838,9 +1838,23 @@ class FastCPUModel:
             candidates = _with_fused_projections(_DEFAULT_TARGET_MODULES, leaf_names)
             target_modules = [m for m in candidates if m in leaf_names]
             # Only a set that reaches attention counts; a partial match (MPT: Wqkv + up/down_proj) would
-            # leave attention frozen, so hand those architectures to PEFT's own per-model default.
+            # leave attention frozen, so hand those architectures to PEFT's own per-model default. Without one
+            # (MLA: DeepSeek-V2 / V3, Kimi, GLM-4.7-Flash name q_a_proj / kv_b_proj ...) take every attention and
+            # MLP Linear with the GPU get_peft_model's default regex, instead of PEFT's "no target_modules" error
+            # (or, with routed experts, LoRA on the expert stacks alone).
             if not set(target_modules) & {"q_proj", "k_proj", "v_proj", "qkv_proj"}:
+                from peft.utils.constants import TRANSFORMERS_MODELS_TO_LORA_TARGET_MODULES_MAPPING as _peft_defaults
+                model_type = getattr(getattr(model, "config", None), "model_type", None)
                 target_modules = None
+                if model_type is not None and not _peft_defaults.get(model_type):
+                    from ..peft_utils import get_peft_regex
+                    target_modules = get_peft_regex(
+                        model,
+                        finetune_vision_layers = True,
+                        finetune_language_layers = True,
+                        finetune_attention_modules = kwargs.get("finetune_attention_modules", True),
+                        finetune_mlp_modules = kwargs.get("finetune_mlp_modules", True),
+                    )
         elif not isinstance(target_modules, str):
             # As on GPU: embed_tokens / lm_head in target_modules are trained in full (continued pretraining).
             embeddings = [m for m in target_modules if m in ("embed_tokens", "lm_head")]
