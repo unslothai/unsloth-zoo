@@ -37,6 +37,10 @@ from unsloth_zoo.rocm_build import is_rocm_torch
 
 from .formats import GGML_BLOCK, GGMLType as T, TABLE_OFFSETS, ggml_packed_bytes, ggml_row_bytes, ggml_type_id, table_values
 from .reference import dequantize_reference
+from ..triton_fast_launch import launch as _fast_launch
+
+# UNSLOTH_TRITON_FAST_LAUNCH=0 turns every cached launch off, this one included.
+_GGUF_FAST_LAUNCH = os.environ.get("UNSLOTH_GGUF_FAST_LAUNCH", "1").strip().lower() not in ("0", "false", "no", "off")
 
 __all__ = [
     "COMPILE_TRACED_DEQUANTIZE",
@@ -255,12 +259,15 @@ def _dequant_triton(packed, ggml_type, shape, dtype):
     NB = max(1, 256 // qk)
     BLOCK_R = 16
     grid = (-(-rows // BLOCK_R), -(-(K // qk) // NB))
-    with torch.cuda.device(packed.device):
-        _tk.dequantize_kernel[grid](
-            packed, out, _table(packed.device), rows, K, ggml_row_bytes(ggml_type, K),
-            TYPE = ggml_type, QK = qk, BS = bs, BLOCK_R = BLOCK_R, NB = NB, SPLIT = True,
-            num_warps = 4, enable_fp_fusion = False,
-        )
+    args = (packed, out, _table(packed.device), rows, K, ggml_row_bytes(ggml_type, K))
+    constexprs = dict(TYPE = ggml_type, QK = qk, BS = bs, BLOCK_R = BLOCK_R, NB = NB, SPLIT = True)
+    if _GGUF_FAST_LAUNCH:
+        # Skips JITFunction's per-call binding (most of a T4 decode's host time); a device switch falls back to Triton's path.
+        index = packed.device.index if packed.device.index is not None else torch.cuda.current_device()
+        _fast_launch(_tk.dequantize_kernel, grid, args, constexprs, index, (out,), num_warps = 4, enable_fp_fusion = False)
+    else:
+        with torch.cuda.device(packed.device):
+            _tk.dequantize_kernel[grid](*args, **constexprs, num_warps = 4, enable_fp_fusion = False)
     return out if native else out.to(dtype)
 
 

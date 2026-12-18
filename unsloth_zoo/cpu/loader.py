@@ -1878,11 +1878,7 @@ class FastCPUModel:
                 # The stacks stay frozen, but PEFT's transformers v5 MoE conversion would map the bare MLP
                 # leaves back onto them (a ParamWrapper that rejects lora_dropout / DoRA). Keep only the
                 # real dense / shared projections, as parent-qualified suffixes so layer filters still work.
-                leaves = _MOE_MLP_LEAVES.intersection(target_modules)
-                if leaves:
-                    live = {".".join(name.split(".")[-2:]) for name, _ in model.named_modules()
-                            if name.rsplit(".", 1)[-1] in leaves}
-                    target_modules = [t for t in target_modules if t not in leaves] + sorted(live)
+                target_modules = _qualified_leaves(model, target_modules, _MOE_MLP_LEAVES)
                 if not target_modules:
                     raise ValueError(
                         f"Unsloth: {', '.join(blockers)} cannot apply to the stacked MoE expert weights "
@@ -1895,6 +1891,22 @@ class FastCPUModel:
             elif expert_parameters:
                 kwargs["target_parameters"] = expert_parameters
                 _print(f"MoE model: enabling LoRA on the stacked expert weights {expert_parameters}.")
+        elif kwargs.get("target_parameters") and layers_to_transform not in (None, [], ()):
+            # PEFT applies layers_to_transform to target_modules only.
+            kwargs["target_parameters"] = _cpu_layer_parameters(
+                model, kwargs["target_parameters"], layers_to_transform, layers_pattern)
+        mapping = _peft_expert_target_mapping(model) if mlp and layers_to_transform not in (None, [], ()) and \
+            isinstance(target_modules, list) and not kwargs.get("layer_replication") else {}
+        # Routers (gate -> gate.weight) are left to PEFT.
+        converted = [t for t in target_modules if isinstance(t, str) and t in mapping and
+                     not mapping[t].endswith(".weight")] if mapping else []
+        if converted and kwargs.get("finetune_language_layers", True):
+            # PEFT's MoE conversion turns these bare names into suffix target_parameters reaching every layer.
+            in_layers = _cpu_layer_parameters(
+                model, sorted({mapping[t] for t in converted}), layers_to_transform, layers_pattern) or []
+            kwargs["target_parameters"] = list(dict.fromkeys([*(kwargs.get("target_parameters") or []), *in_layers])) \
+                or kwargs.get("target_parameters")
+            target_modules = _qualified_leaves(model, target_modules, converted)
         if not attention and not mlp and target_modules != "all-linear":
             raise RuntimeError(
                 "Unsloth: No modules to finetune - please select to finetune the attention and/or the mlp modules!"
@@ -2186,6 +2198,34 @@ def _cpu_layer_targets(model, targets, layers, pattern, allow_empty = False):
     if not selected and not allow_empty:
         raise ValueError("Unsloth: no LoRA targets match the requested layers_to_transform.")
     return selected
+
+
+def _cpu_layer_parameters(model, targets, layers, pattern):
+    layers = [layers] if isinstance(layers, int) else list(layers)
+    targets = [targets] if isinstance(targets, str) else list(targets)
+    patterns = [pattern] if isinstance(pattern, str) else list(pattern or [])
+    selectors = [re.compile(rf"(?:^|.*?\.)(?:{p})\.(?P<idx>\d+)\.") for p in patterns if p] or \
+        [re.compile(r".*?\.[^.]*\.(?P<idx>\d+)\.")]
+    selected = []
+    for name, _ in model.named_parameters():
+        if not _lora_targets(targets, name):
+            continue
+        for selector in selectors:
+            match = selector.match(name)
+            if match:
+                if int(match.group("idx")) in layers:
+                    selected.append(name)
+                break
+    return selected or None
+
+
+def _qualified_leaves(model, target_modules, leaves):
+    """Bare `leaves` as parent-qualified suffixes of real modules, so layers_to_transform still applies."""
+    leaves = set(leaves).intersection(target_modules)
+    if not leaves:
+        return target_modules
+    live = {".".join(name.split(".")[-2:]) for name, _ in model.named_modules() if name.rsplit(".", 1)[-1] in leaves}
+    return [t for t in target_modules if t not in leaves] + sorted(live)
 
 
 _MOE_MLP_LEAVES = frozenset(("gate_proj", "up_proj", "down_proj", "gate_up_proj"))
@@ -3152,8 +3192,8 @@ def _merged_copy(model, save_method):
         raise NotImplementedError(
             "Unsloth (CPU): merging LoRA into a 4-bit model is not supported on CPU yet. "
             "Load with load_in_4bit = False to save merged 16-bit weights, or save_method = 'lora'. "
-            "For plain LoRA on bitsandbytes 4-bit layers, UNSLOTH_QLORA_MERGE_BASE=dequant merges into the "
-            "dequantized 4-bit weights instead."
+            "For plain LoRA, or one active standard DoRA adapter, on bitsandbytes 4-bit layers, "
+            "UNSLOTH_QLORA_MERGE_BASE=dequant merges into the dequantized 4-bit weights instead."
         )
     import copy
     merged = copy.deepcopy(model)
@@ -3192,10 +3232,10 @@ class _TokenTableSource:
         return True
 
 
-def _stream_merge_source(model, table_keys = None, token_tables = None):
+def _stream_merge_source(model, table_keys = None, token_tables = None, expert_adapters = None):
     """The transformers model whose live weights a streamed merge reads, or None when the merge needs the full copy.
-    Allowlist: plain LoRA on Linear layers (no DoRA, lora_bias, already merged adapters), no other PEFT tuner,
-    plain CPU bitsandbytes 4-bit or dense, no remote code (save_pretrained also copies its modeling files)."""
+    Needs plain LoRA, or single-adapter DoRA on bitsandbytes 4-bit, on CPU bitsandbytes 4-bit or dense weights,
+    and no remote code (save_pretrained also copies its modeling files)."""
     try:
         from peft import PeftModel
         from peft.tuners.lora import LoraLayer
@@ -3238,7 +3278,14 @@ def _stream_merge_source(model, table_keys = None, token_tables = None):
                         or tuple(state.shape) != (layer.out_features, layer.in_features)):
                     return None
                 packed.add(id(w))
-        if not packed or any(id(p) not in packed for p in hf.parameters() if isinstance(p, Params4bit)):
+        banks = set()
+        if expert_adapters is not None:
+            # Stacked 4-bit expert banks (Unsloth quantizes them in place); the export dequantizes one expert at a time.
+            banks = {id(p) for n, p in hf.named_parameters()
+                     if n.replace(".base_layer", "").endswith((".experts.gate_up_proj", ".experts.down_proj"))
+                     and _expert_bank_shape(p, True)}
+        if not packed or any(id(p) not in packed and id(p) not in banks
+                             for p in hf.parameters() if isinstance(p, Params4bit)):
             return None
     if getattr(hf, "_checkpoint_conversion_mapping", None):
         return None  # transformers 4.x VLMs: save_pretrained renames keys back to the checkpoint layout
@@ -3249,6 +3296,33 @@ def _stream_merge_source(model, table_keys = None, token_tables = None):
     sparse, token_layers = {}, set()
     for path, module in hf.named_modules():
         name = type(module).__name__
+        if packed and name == "ParamWrapper" and expert_adapters is not None:
+            from peft.tuners.lora.layer import ParamWrapper
+            if (type(module) is not ParamWrapper or module.disable_adapters or module.merged_adapters
+                    or len(module.active_adapters) != 1 or getattr(module, "lora_variant", None)
+                    or path.split(".base_layer", 1)[0].rsplit(".", 1)[-1] != "experts"
+                    or module.parameter_name not in ("gate_up_proj", "down_proj")
+                    or getattr(module, "_did_swap_in_out_features", None) is not True):
+                return None  # the standard (experts, out, in) bank only
+            # The raw bank: Unsloth's get_param() may hand back a shape proxy for a 4-bit stack.
+            param = getattr(module.get_base_layer(), module.parameter_name, None)
+            shape = _expert_bank_shape(param)
+            adapter = module.active_adapters[0]
+            if (shape is None or shape[0] != getattr(module, "num_experts", None) or shape[0] < 2
+                    or id(param) in expert_adapters or adapter not in module.lora_A or adapter not in module.lora_B
+                    or type(module.lora_A[adapter]) is not torch.nn.Linear
+                    or type(module.lora_B[adapter]) is not torch.nn.Linear
+                    or module.lora_A[adapter].bias is not None or module.lora_B[adapter].bias is not None
+                    or getattr(module, "fan_in_fan_out", False) or module.use_dora.get(adapter, False)):
+                return None
+            a, b = module.lora_A[adapter].weight, module.lora_B[adapter].weight
+            rows, cols = shape[1:]
+            if (a.device.type != "cpu" or b.device.type != "cpu" or not a.is_floating_point()
+                    or not b.is_floating_point() or a.shape != (module.num_experts * module.r[adapter], cols)
+                    or b.shape != (rows, a.shape[0])):
+                return None
+            expert_adapters[id(param)] = module
+            continue
         if packed and name == "TrainableTokensWrapper":
             from peft.utils.other import TrainableTokensWrapper
             from peft.tuners.trainable_tokens import TrainableTokensLayer
@@ -3288,15 +3362,37 @@ def _stream_merge_source(model, table_keys = None, token_tables = None):
             if len(active) != 1 or active[0] not in module.modules_to_save:
                 return None
             table = module.modules_to_save[active[0]]
-            if not ((module is hf.get_input_embeddings() and type(table) is torch.nn.Embedding)
-                    or (module is hf.get_output_embeddings() and type(table) is torch.nn.Linear and table.bias is None)):
+            # PEFT's SEQ_CLS adapter also saves the trained reward head under its active adapter.
+            score_head = _is_sequence_classifier(hf) and path in ("score", "classifier")
+            norm = (type(table) is type(module.original_module)
+                    and type(table).__module__.startswith("transformers.models.")
+                    and type(table).__name__.endswith("RMSNorm") and not table._modules
+                    and isinstance(getattr(table, "weight", None), torch.nn.Parameter)
+                    and table.weight.ndim == 1 and table.weight.shape == module.original_module.weight.shape)
+            head = (score_head or module is hf.get_output_embeddings()) and type(table) is torch.nn.Linear
+            layer_norm = (type(table) is torch.nn.LayerNorm and type(module.original_module) is torch.nn.LayerNorm
+                          and table.elementwise_affine and not table._modules
+                          and len(table.normalized_shape) == 1
+                          and table.normalized_shape == module.original_module.normalized_shape
+                          and isinstance(table.weight, torch.nn.Parameter) and table.weight.shape == table.normalized_shape
+                          and (table.bias is None) == (module.original_module.bias is None))
+            if not (norm or layer_norm or head
+                    or (module is hf.get_input_embeddings() and type(table) is torch.nn.Embedding)):
                 return None
-            if type(table.weight) is not torch.nn.Parameter or table.weight.device.type != "cpu" \
-                    or not table.weight.is_floating_point() or set(table.state_dict()) != {"weight"}:
+            has_bias = (head or layer_norm) and table.bias is not None
+            fields = ("weight", "bias") if has_bias else ("weight",)
+            if set(table.state_dict()) != set(fields):
+                return None
+            for field in fields:
+                tensor = getattr(table, field)
+                if type(tensor) is not torch.nn.Parameter or tensor.device.type != "cpu" or not tensor.is_floating_point():
+                    return None
+            if has_bias and table.bias.shape != (table.weight.shape[0],):
                 return None
             for key in module.state_dict():
                 table_keys[f"{path}.{key}"] = None
-            table_keys[f"{path}.modules_to_save.{active[0]}.weight"] = f"{path}.weight"
+            for field in fields:
+                table_keys[f"{path}.modules_to_save.{active[0]}.{field}"] = f"{path}.{field}"
             continue
         if name == "Linear4bit" and (not packed or type(module) not in (Linear4bit, Lora4bit)):
             return None
@@ -3311,15 +3407,37 @@ def _stream_merge_source(model, table_keys = None, token_tables = None):
         if isinstance(module, LoraLayer):
             if type(module) is not LoraLinear and not (packed and type(module) is Lora4bit):
                 return None
-            if packed and (getattr(module, "lora_variant", None) or module.disable_adapters):
+            if packed and module.disable_adapters:
                 return None
             if getattr(module, "merged_adapters", None):
                 return None
-            if any(getattr(module, "lora_bias", {}).get(name, False) for name in module.active_adapters):
-                return None
-            if any(getattr(module, "use_dora", {}).get(name, False) for name in module.active_adapters):
-                return None
-    if table_keys:
+            active = module.active_adapters
+            if any(getattr(module, "lora_bias", {}).get(name, False) for name in active):
+                if not (packed and len(active) == 1 and type(module) is Lora4bit
+                        and type(module.get_base_layer()) is Linear4bit and not getattr(module, "lora_variant", None)
+                        and not module.use_dora.get(active[0], False) and active[0] in module.lora_A
+                        and active[0] in module.lora_B and type(module.lora_B[active[0]]) is torch.nn.Linear):
+                    return None
+                bias, delta = module.get_base_layer().bias, module.lora_B[active[0]].bias
+                if (bias is None or delta is None or bias.ndim != 1 or bias.shape != delta.shape
+                        or any(p.device.type != "cpu" or not p.is_floating_point() for p in (bias, delta))):
+                    return None
+            dora = any(getattr(module, "use_dora", {}).get(name, False) for name in active)
+            if dora or (packed and getattr(module, "lora_variant", None)):
+                # Adapter sums cannot be normalized one adapter at a time; other variants change the forward pass.
+                if not (packed and dora and len(active) == 1 and type(module) is Lora4bit
+                        and type(module.get_base_layer()) is Linear4bit
+                        and not getattr(module, "fan_in_fan_out", False)
+                        and active[0] in module.lora_A and active[0] in module.lora_magnitude_vector):
+                    return None
+                try:
+                    from peft.tuners.lora.variants import DoraLinearVariant
+                except Exception:
+                    return None
+                if type(getattr(module, "lora_variant", {}).get(active[0])) is not DoraLinearVariant:
+                    return None
+    # A sequence classifier has no vocabulary output table to check for weight tying.
+    if table_keys and not (_is_sequence_classifier(hf) and hf.get_output_embeddings() is None):
         inputs, outputs = hf.get_input_embeddings(), hf.get_output_embeddings()
         tied = sparse.get(inputs, inputs).weight is sparse.get(outputs, outputs).weight
         if tied and sparse:
@@ -3332,10 +3450,133 @@ def _stream_merge_source(model, table_keys = None, token_tables = None):
     return hf
 
 
-def _save_keeps_live_layout(hf, entries):
-    """True when save_pretrained would write the live names / shapes. transformers 5 reverts its checkpoint conversions
-    on save (e.g. Qwen3MoE fused experts back to per-expert weights): dry-run that revert on meta tensors and stream
-    only when it changes nothing."""
+def _expert_bank_shape(param, quantized_only = False):
+    """(experts, rows, cols) of a CPU expert bank: a floating 3D Parameter, or a bitsandbytes 4-bit stack
+    quantized in place with its logical 3D shape kept. None for anything else."""
+    if param is None or getattr(param, "device", None) is None or param.device.type != "cpu":
+        return None
+    if type(param).__name__ == "Params4bit":
+        state = getattr(param, "quant_state", None)
+        shape = getattr(param, "_original_shape", None)
+        if (state is None or shape is None or len(shape) != 3 or tuple(state.shape) != tuple(shape)
+                or state.quant_type not in ("nf4", "fp4") or getattr(state, "packing_format_for_cpu", False)
+                or not getattr(param, "bnb_quantized", False)):
+            return None
+        return tuple(shape)
+    if (quantized_only or type(param) is not torch.nn.Parameter or param.ndim != 3
+            or param.dtype not in (torch.float32, torch.float16, torch.bfloat16)):
+        return None
+    return tuple(param.shape)
+
+
+def _dequantized_expert(weight, expert):
+    """One expert of a 4-bit stack, bit-identical to dequantizing the whole stack."""
+    import bitsandbytes as bnb
+    from bitsandbytes.functional import QuantState
+
+    state = weight.quant_state
+    shape = tuple(weight._original_shape)
+    per_expert = shape[1] * shape[2]
+    flat = weight.data.reshape(-1)
+    per_element = 2 * flat.element_size()
+    if per_expert % state.blocksize or per_expert % per_element:
+        # Experts not on a block boundary: dequantize the stack once and take the slice.
+        return bnb.functional.dequantize_4bit(weight.data, state).reshape(shape)[expert]
+    absmax = state.absmax
+    if getattr(state, "nested", False):
+        absmax = bnb.functional.dequantize_blockwise(state.absmax, state.state2) + state.offset
+    blocks = per_expert // state.blocksize
+    sub = QuantState(
+        absmax = absmax.float()[expert * blocks : (expert + 1) * blocks].contiguous(),
+        shape = torch.Size(shape[1:]), code = state.code, blocksize = state.blocksize,
+        quant_type = state.quant_type, dtype = state.dtype,
+    )
+    count = per_expert // per_element
+    return bnb.functional.dequantize_4bit(flat[expert * count : (expert + 1) * count].unsqueeze(-1), sub)
+
+
+class _ExpertSource:
+    """One dense expert of an (experts, out, in) bank at a time. PEFT packs A by expert and B by rank then expert."""
+    def __init__(self, weight, wrapper):
+        self.weight = weight
+        self.wrapper = wrapper
+        self.shape = _expert_bank_shape(weight)
+
+    def expert(self, index):
+        if type(self.weight).__name__ == "Params4bit":
+            return _dequantized_expert(self.weight, index)
+        return self.weight[index]
+
+    @torch.no_grad()
+    def part(self, expert, part, parts):
+        weight = self.expert(expert).chunk(parts, dim = 0)[part]
+        layer = self.wrapper
+        if layer is None:
+            return weight.detach()
+        adapter = layer.active_adapters[0]
+        rank = layer.r[adapter]
+        a = layer.lora_A[adapter].weight.narrow(0, expert * rank, rank)
+        b = layer.lora_B[adapter].weight[:, expert::layer.num_experts]
+        delta = b.chunk(parts, dim = 0)[part].float() @ a.float()
+        return weight.float() + delta * layer.scaling[adapter]
+
+    def write_blocks(self, f, shape, dtype):
+        if _expert_bank_shape(self.weight) != shape:
+            raise RuntimeError("Unsloth (CPU): expert shape changed during merge.")
+        for i in range(shape[0]):
+            value = self.part(i, 0, 1).to(dtype).contiguous()
+            f.write(memoryview(value.view(torch.uint8).numpy()))
+        return True
+
+
+def _split_expert_entries(hf, entries, meta, reverted, revert):
+    # Only the standard HF unstack and gate/up split. Let HF route small integer
+    # labels through its own key conversion, including prefix and w1/w2/w3 renames.
+    from transformers.core_model_loading import Concatenate, MergeModulelist, WeightConverter, WeightRenaming
+    conversions = getattr(hf, "_weight_conversions", None)
+    if not conversions:
+        return False  # Cannot validate an implicit or custom conversion.
+    for conversion in conversions:
+        if type(conversion) is WeightRenaming:
+            continue
+        if type(conversion) is not WeightConverter:
+            return False
+        ops = [(type(op), getattr(op, "dim", None)) for op in conversion.operations]
+        if ops not in ([(MergeModulelist, 0)], [(MergeModulelist, 0), (Concatenate, 1)]):
+            return False
+    names = {id(t): name for name, t in reverted.items()}
+    result = []
+    for key, make, dtype, size, shape in entries:
+        if id(meta[key]) in names:
+            result.append((names[id(meta[key])], make, dtype, size, shape))
+            continue
+        if not isinstance(make, _ExpertSource):
+            return False
+        count, rows, cols = shape
+        parts = 2 if key.endswith(".gate_up_proj") else 1
+        if rows % parts:
+            return False
+        labels = torch.arange(count * parts, device = "cpu").reshape(count, parts, 1)
+        mapped = revert(hf, {key: labels})
+        if len(mapped) != labels.numel() or any(v.numel() != 1 for v in mapped.values()):
+            return False
+        indices = [v.item() for v in mapped.values()]
+        if sorted(indices) != list(range(labels.numel())):
+            return False
+        expected = (rows // parts, cols)
+        for name, idx in zip(mapped, indices):
+            if name not in reverted or tuple(reverted[name].shape) != expected or reverted[name].dtype != dtype:
+                return False
+            get = functools.partial(make.part, idx // parts, idx % parts, parts)
+            result.append((name, get, dtype, expected[0] * expected[1], expected))
+    if len(result) != len(reverted) or {entry[0] for entry in result} != set(reverted):
+        return False
+    entries[:] = result
+    return True
+
+
+def _prepare_stream_save_layout(hf, entries, allow_rename):
+    """Dry-run HF conversion. For 4-bit exports accept pure renames and verified expert splits."""
     try:
         from transformers.core_model_loading import revert_weight_conversion
     except Exception:
@@ -3345,7 +3586,23 @@ def _save_keeps_live_layout(hf, entries):
         reverted = revert_weight_conversion(hf, dict(meta))
     except Exception:
         return False
-    return set(reverted) == set(meta) and all(tuple(reverted[k].shape) == tuple(meta[k].shape) for k in meta)
+    if set(reverted) == set(meta):
+        return all(tuple(reverted[k].shape) == tuple(meta[k].shape) for k in meta)
+    if allow_rename and len(reverted) > len(entries) == len(meta) and any(isinstance(e[1], _ExpertSource) for e in entries):
+        try:
+            return _split_expert_entries(hf, entries, meta, reverted, revert_weight_conversion)
+        except (ImportError, ValueError, TypeError, RuntimeError, AttributeError, KeyError):
+            return False
+    if not allow_rename or len(reverted) != len(entries) or len(meta) != len(entries):
+        return False
+    # Match by object identity, not shape: a same-shaped view such as .T is a conversion, not a rename.
+    names = {id(tensor): key for key, tensor in reverted.items()}
+    if any(id(meta[key]) not in names or meta[key].shape != shape or meta[key].dtype != dtype
+           for key, _, dtype, _, shape in entries):
+        return False
+    entries[:] = [(names[id(meta[key])], make, dtype, size, shape)
+                  for key, make, dtype, size, shape in entries]
+    return True
 
 
 def _merged_bnb_weight(weight, adapter):
@@ -3363,6 +3620,13 @@ def _merged_bnb_weight(weight, adapter):
                 a = adapter.lora_A[name].weight.float()
                 b = adapter.lora_B[name].weight.float()
                 dense.add_((b @ a) * adapter.scaling[name])
+                if adapter.use_dora.get(name, False):
+                    # Apply DoRA before export rounding; PEFT's 4-bit merge would requantize here.
+                    magnitude = adapter.lora_magnitude_vector[name].weight.float()
+                    scale = magnitude / torch.linalg.vector_norm(dense, dim = 1)
+                    if not torch.isfinite(scale).all():
+                        raise ValueError("Unsloth (CPU): cannot export a non-finite DoRA scale.")
+                    dense.mul_(scale[:, None])
     return dense
 
 
@@ -3477,7 +3741,7 @@ def _write_safetensors(path, entries, rank = None):
         f.write(struct.pack("<Q", len(encoded)))
         f.write(encoded)
         for out, make, dtype, numel, shape in entries:
-            if isinstance(make, (_ScaledTableSource, _TokenTableSource)) and make.write_blocks(f, shape, dtype):
+            if isinstance(make, (_ScaledTableSource, _TokenTableSource, _ExpertSource)) and make.write_blocks(f, shape, dtype):
                 continue
             value = make()
             if tuple(value.shape) != shape:
@@ -3579,15 +3843,17 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
                 or os.environ.get("UNSLOTH_QLORA_MERGE_BASE", "auto").strip().lower()
                 not in ("dequant", "dequantized", "4bit")):
             return False
-    table_keys, token_tables = {}, {}
-    hf = _stream_merge_source(model, table_keys, token_tables)
+    table_keys, token_tables, expert_adapters = {}, {}, {}
+    hf = _stream_merge_source(model, table_keys, token_tables, expert_adapters)
     if hf is None:
         return False
     import copy
     import json
     from peft.tuners.lora import LoraLayer
 
-    lora = {name: module for name, module in hf.named_modules() if isinstance(module, LoraLayer)}
+    expert_layers = set(expert_adapters.values())
+    lora = {name: module for name, module in hf.named_modules()
+            if isinstance(module, LoraLayer) and module not in expert_layers}
     bf16_stored = {name.replace(".base_layer", "") for name, module in hf.named_modules() if isinstance(module, Bf16StoredLinear)}
     model_dtype = _model_dtype(hf)
     target = _merged_16bit_dtype(hf) if save_method == "merged_16bit" and model_dtype == torch.float32 else None
@@ -3597,8 +3863,15 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
     shared = {}
     for name, module in hf.named_parameters(remove_duplicate = False):
         shared.setdefault(module.untyped_storage().data_ptr(), []).append(name)
+    bias_updates = {}
     for name, module in lora.items():
         weight = module.get_base_layer().weight
+        for adapter in module.active_adapters:
+            if getattr(module, "lora_bias", {}).get(adapter, False):
+                bias = module.get_base_layer().bias
+                if len(shared[bias.untyped_storage().data_ptr()]) > 1:
+                    return False
+                bias_updates[name + ".bias"] = (module.lora_B[adapter].bias, module.scaling[adapter])
         if len(shared.get(weight.untyped_storage().data_ptr(), ())) > 1:
             return False  # a LoRA on a tied weight: merge_and_unload edits the shared tensor, keep its semantics
 
@@ -3616,6 +3889,18 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
         if key is None or ".lora_" in key:
             continue
         owner_key = key.rsplit(".", 1)[0]
+        if packed and key.endswith((".gate_up_proj", ".down_proj")):
+            out = ".".join(piece for piece in key.split(".") if piece != "base_layer")
+            shape = _expert_bank_shape(tensor)
+            if out.endswith((".experts.gate_up_proj", ".experts.down_proj")) and (shape is not None or tensor.ndim == 3):
+                owner = hf.get_submodule(owner_key)
+                if (shape is None or getattr(owner, "is_transposed", False)
+                        or len(shared.get(tensor.untyped_storage().data_ptr(), ())) != 1):
+                    return False
+                make = _ExpertSource(tensor, expert_adapters.pop(id(tensor), None))
+                dtype = tensor.dtype if tensor.is_floating_point() else model_dtype
+                entries.append((out, make, target or dtype, shape[0] * shape[1] * shape[2], shape))
+                continue
         if packed and ".weight." in key and key.split(".weight.", 1)[0] in packed:
             continue
         if key.endswith(".weight") and owner_key in packed:
@@ -3641,7 +3926,12 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
         seen.add(storage)
         owner = out.rsplit(".", 1)[0]
         stored = owner in bf16_stored and out.endswith(".weight") and tensor.dtype == torch.bfloat16
-        if out in token_tables:
+        if out in bias_updates:
+            # PEFT scales the whole B(A(x)) output, bias included.
+            delta, scale = bias_updates[out]
+            make = lambda b = tensor, d = delta, s = scale: b.detach().float() + d.detach().float() * s
+            dtype = tensor.dtype
+        elif out in token_tables:
             make, dtype = token_tables[out], tensor.dtype
         elif owner in lora and key.endswith(".base_layer.weight"):
             to_float = stored or (target == torch.float32 and tensor.dtype in (torch.bfloat16, torch.float16))
@@ -3654,7 +3944,7 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
         if target is not None and dtype.is_floating_point:
             dtype = target
         entries.append((out, make, dtype, tensor.numel(), tuple(tensor.shape)))
-    if not _save_keeps_live_layout(hf, entries):
+    if expert_adapters or not _prepare_stream_save_layout(hf, entries, allow_rename = bool(packed)):
         return False
 
     limit = _shard_bytes(max_shard_size or _default_shard_size(hf))
@@ -3711,6 +4001,9 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
 
 def _save_merged(model, save_directory, save_method, **kwargs):
     """Streamed merge when the model allows it, else the full merged copy."""
+    if save_method not in ("lora", "merged_16bit", "merged_float32"):
+        # An unknown name would fall through every dtype branch and silently save the model's native dtype.
+        raise ValueError(f"Unsloth (CPU): unknown internal save_method {save_method!r}.")
     if kwargs.get("safe_serialization", True) and _stream_merged_save(
         model, save_directory, save_method, kwargs.get("max_shard_size"),
     ):
@@ -3872,7 +4165,7 @@ def _save_gguf(self, save_directory, tokenizer, methods, imatrix):
     merged_directory = os.path.join(save_directory, "merged_16bit")
     # Merged weights stay fp32 so converter casts once; fp16 (no native bf16) clips bf16 range.
     unrounded = [m for m in methods if m in ("f32", "f16")]
-    _save_merged(self, merged_directory, "merged_32bit")
+    _save_merged(self, merged_directory, "merged_float32")
     if tokenizer is not None:
         tokenizer.save_pretrained(merged_directory)
     quantizer, converter = install_llama_cpp(print_output = False)
