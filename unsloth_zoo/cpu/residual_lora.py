@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Residual LoRA inits on CPU: disable_adapter() must give the initial model, not the residual base W - s * B0 @ A0.
-Unsloth's GPU wrapper swaps the same way; whichever runs first re-enables the layers and the other skips them."""
+"""Residual LoRA inits on CPU: disable_adapter() must give the initial model, not the residual base W - s * B0 @ A0."""
 
 import contextlib
 import functools
@@ -74,7 +73,6 @@ CONVERT_ON_SAVE_LORA_WEIGHTS = ("lora_ga",)
 
 
 def _configured_scaling(model, module, k):
-    # The scale a reload computes from the saved r / alpha; the live one moves with set_scale / scale_layer.
     r, alpha = module.r[k], module.lora_alpha[k]
     return alpha / (math.sqrt(r) if getattr(model.peft_config.get(k), "use_rslora", False) else r)
 
@@ -121,7 +119,6 @@ def _convertible_adapters(model, selected):
 
 
 def save_lora_relative_to_original_base(model):
-    """Save in PEFT's converted form (rank 2r on the original base); load_adapter slices it back to rank r."""
     import inspect
     import json
     import os
@@ -272,7 +269,7 @@ def _warn_once(reason):
 
 @contextlib.contextmanager
 def swap_in_initial_lora(model):
-    """Call inside disable_adapter(): re-enable the snapshot layers with initial factors, dropout off, never written in place."""
+    """Call inside disable_adapter(): swap in initial factors, dropout off, never written in place."""
     swapped = []
     enabled = []
     dropouts = []

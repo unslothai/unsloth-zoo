@@ -89,7 +89,7 @@ def test_reference_keeps_initial_scale(fixture_dir):
             m.set_scale("default", 3.0)
     assert _gap(_logits(model), initial) > 1e-1
     assert _gap(_logits(model, disabled = True), initial) < 1e-3
-    assert _gap(_logits(model), initial) > 1e-1  # live scale restored on exit
+    assert _gap(_logits(model), initial) > 1e-1
 
 
 def test_default_init_takes_no_snapshot(fixture_dir):
