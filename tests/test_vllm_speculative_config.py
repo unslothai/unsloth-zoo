@@ -516,7 +516,6 @@ def test_hub_draft_config_is_read_per_rank(ns, tmp_path):
 
 
 def test_messages_name_the_routing_replay_env_that_is_read():
-    # A message naming another variable sends users to a switch that does nothing.
     root = os.path.join(os.path.dirname(__file__), "..", "unsloth_zoo")
     defined = set(re.findall(r'"(UNSLOTH_GRPO_ROUTING_REPLAY\w*)"', open(os.path.join(root, "routing_replay.py")).read()))
     named = set(re.findall(r"\b(UNSLOTH_\w*ROUTING_REPLAY\w*)", open(os.path.join(root, "vllm_utils.py")).read()))
