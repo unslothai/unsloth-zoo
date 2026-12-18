@@ -1800,6 +1800,9 @@ class FastCPUModel:
             return model
         # The caller's projection names, before any remap: they decide whether stacked experts are trained too.
         requested_targets = _DEFAULT_TARGET_MODULES if target_modules is None else target_modules
+        # PEFT iterates modules_to_save, so a bare name would be read character by character.
+        if isinstance(modules_to_save, str):
+            modules_to_save = [modules_to_save]
         # A model built by the caller (not through from_pretrained) may have imported its modeling module since.
         from . import runtime as _runtime
         _runtime.apply_cpu_security_patches()
@@ -1853,7 +1856,7 @@ class FastCPUModel:
             replicated = bool(kwargs.get("layer_replication")) and layer_filter is not None
             expert_parameters = _moe_expert_target_parameters(
                 model, requested_targets, None if replicated else layer_filter, layers_pattern,
-                kwargs.get("exclude_modules"))
+                kwargs.get("exclude_modules"), modules_to_save)
             blockers = ([f"lora_dropout = {lora_dropout}"] if lora_dropout else []) + \
                 [f"{key} = {kwargs[key]!r}" for key in _PARAM_WRAPPER_BLOCKERS if kwargs.get(key)]
             # PEFT ignores loftq_config unless init_lora_weights = "loftq", so the init alone decides.
@@ -1866,7 +1869,8 @@ class FastCPUModel:
             if not blockers and layer_filter is None and isinstance(target_modules, str) and \
                     target_modules.lower() == "all-linear" and not _peft_maps_expert_targets(model):
                 expert_parameters = _moe_expert_target_parameters(
-                    model, sorted(_MOE_MLP_LEAVES), exclude_modules = kwargs.get("exclude_modules"))
+                    model, sorted(_MOE_MLP_LEAVES), exclude_modules = kwargs.get("exclude_modules"),
+                    modules_to_save = modules_to_save)
             if blockers and isinstance(target_modules, str) and target_modules.lower() == "all-linear" and \
                     _moe_expert_target_parameters(model, sorted(_MOE_MLP_LEAVES)):
                 # PEFT resolves "all-linear" to bare leaf names that its v5 MoE conversion maps onto the
@@ -1874,8 +1878,12 @@ class FastCPUModel:
                 target_modules = _all_linear_suffixes(model)
                 expert_parameters = expert_parameters or _moe_expert_target_parameters(
                     model, sorted(_MOE_MLP_LEAVES), None if replicated else layer_filter, layers_pattern,
-                    kwargs.get("exclude_modules"))
-            if isinstance(target_modules, list) and expert_parameters and blockers:
+                    kwargs.get("exclude_modules"), modules_to_save)
+            # Stacks kept out of the automatic LoRA by modules_to_save still need the bare MLP leaves qualified below.
+            frozen_stacks = expert_parameters or (blockers and _moe_expert_target_parameters(
+                model, sorted(_MOE_MLP_LEAVES), None if replicated else layer_filter, layers_pattern,
+                kwargs.get("exclude_modules")))
+            if isinstance(target_modules, list) and frozen_stacks and blockers:
                 # The stacks stay frozen, but PEFT's transformers v5 MoE conversion would map the bare MLP
                 # leaves back onto them (a ParamWrapper that rejects lora_dropout / DoRA). Keep only the
                 # real dense / shared projections, as parent-qualified suffixes so layer filters still work.
@@ -1883,7 +1891,7 @@ class FastCPUModel:
                 if not target_modules:
                     raise ValueError(
                         f"Unsloth: {', '.join(blockers)} cannot apply to the stacked MoE expert weights "
-                        f"{expert_parameters}, and target_modules names nothing else to train. Drop "
+                        f"{frozen_stacks}, and target_modules names nothing else to train. Drop "
                         f"{'it' if len(blockers) == 1 else 'them'} to train the experts, or add attention modules.")
             if expert_parameters and blockers:
                 _print(f"{', '.join(blockers)} cannot apply to the stacked MoE expert weights "
@@ -2292,7 +2300,8 @@ def _is_packed_expert_stack(param):
     return getattr(param, "packed_format", None) is not None and shape is not None and len(shape) == 3
 
 
-def _moe_expert_target_parameters(model, requested, layers = None, pattern = None, exclude_modules = None):
+def _moe_expert_target_parameters(model, requested, layers = None, pattern = None, exclude_modules = None,
+                                  modules_to_save = None):
     """target_parameters for stacked expert weights named by requested MLP leaves; target_modules cannot reach them."""
     regex = requested if isinstance(requested, str) and requested not in _MOE_MLP_LEAVES else None
     if isinstance(requested, str):
@@ -2329,8 +2338,13 @@ def _moe_expert_target_parameters(model, requested, layers = None, pattern = Non
         selectors = [re.compile(rf"(?:^|.*?\.)(?:{p})\.(?P<idx>\d+)\.") for p in patterns if p] or \
             [re.compile(r".*?\.[^.]*\.(?P<idx>\d+)\.")]
     kept, skipped = [], False
+    full = [modules_to_save] if isinstance(modules_to_save, str) else list(modules_to_save or ())
     for leaf in leaves:
         for module_name, param_name in stacked.get(leaf, ()):
+            # PEFT excludes modules_to_save (and their children) from target_modules only, then raises on a ParamWrapper.
+            if full and any(isinstance(name, str) and f".{name}." in f".{module_name}." for name in full):
+                skipped = True
+                continue
             if regex and regex.lower() != "all-linear":
                 aliases = [param_name] + (["gate_proj", "up_proj"] if param_name == "gate_up_proj" else [])
                 if not any(re.fullmatch(regex, f"{module_name}.{alias}") for alias in aliases):
