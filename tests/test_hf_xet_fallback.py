@@ -891,6 +891,12 @@ def test_is_retryable_download_error_classification():
         assert f(RepositoryNotFoundError("404 Client Error"), on_xet) is False, on_xet
         assert f(_Resp404("not found"), on_xet) is False, on_xet
         assert f(OSError(errno.ENOSPC, "No space left on device"), on_xet) is False, on_xet
+        # hf_xet's disk full: a RuntimeError whose only signal is the message (seen filling a disk on a 61 GB repo).
+        xet_full = RuntimeError(
+            "Task error: File reconstruction error: IO Error: No space left on device (os error 28)"
+        )
+        assert f(xet_full, on_xet) is False, on_xet
+        assert f(RuntimeError("Task error: IO Error: Disk quota exceeded (os error 122)"), on_xet) is False, on_xet
         # A local filesystem failure is not transport-attributable: the other transport writes there too.
         assert f(PermissionError("cache dir is read-only"), on_xet) is False, on_xet
 
