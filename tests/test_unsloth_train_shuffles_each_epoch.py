@@ -1,16 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present the Unsloth team. All rights reserved.
 
-"""unsloth_train must shuffle the data every epoch, as transformers.Trainer does; it read the rows in stored order on
-every epoch, so a dataset sorted by source or length always trained in that order."""
-
 from __future__ import annotations
 
 from types import SimpleNamespace
 
 import pytest
 
-pytest.importorskip("accelerate")  # TrainingArguments needs it; absent on MLX-only installs
+pytest.importorskip("accelerate")  # MLX-only installs lack accelerate
 import torch
 from transformers import TrainingArguments
 
