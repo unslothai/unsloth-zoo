@@ -3265,6 +3265,19 @@ class _TokenTableSource:
         return True
 
 
+def _cpu_saved_classifier_fields(table, original):
+    if type(table) is not type(original) or not type(table).__module__.startswith("transformers.models."):
+        return ()
+    fields = ("dense.weight", "dense.bias", "out_proj.weight", "out_proj.bias")
+    for head in (table, original):
+        if (set(head.state_dict()) != set(fields) or type(getattr(head, "dense", None)) is not torch.nn.Linear
+                or type(getattr(head, "out_proj", None)) is not torch.nn.Linear):
+            return ()
+    if any(table.get_parameter(key).shape != original.get_parameter(key).shape for key in fields):
+        return ()
+    return fields
+
+
 def _stream_merge_source(model, table_keys = None, token_tables = None, expert_adapters = None):
     """The transformers model whose live weights a streamed merge reads, or None when the merge needs the full copy.
     Needs plain LoRA, or single-adapter DoRA on bitsandbytes 4-bit, on CPU bitsandbytes 4-bit or dense weights,
@@ -3416,17 +3429,18 @@ def _stream_merge_source(model, table_keys = None, token_tables = None, expert_a
                           and table.normalized_shape == module.original_module.normalized_shape
                           and isinstance(table.weight, torch.nn.Parameter) and table.weight.shape == table.normalized_shape
                           and (table.bias is None) == (module.original_module.bias is None))
-            if not (norm or layer_norm or head or projection
+            nested = _cpu_saved_classifier_fields(table, original) if score_head and not head else ()
+            if not (norm or layer_norm or head or projection or nested
                     or (module is hf.get_input_embeddings() and type(table) is torch.nn.Embedding)):
                 return None
-            if projection:
+            if projection or nested:
                 projection_storage.update(p.untyped_storage().data_ptr() for m in (original, table) for p in m.parameters())
             has_bias = (head or projection or layer_norm) and table.bias is not None
-            fields = ("weight", "bias") if has_bias else ("weight",)
+            fields = nested or (("weight", "bias") if has_bias else ("weight",))
             if set(table.state_dict()) != set(fields):
                 return None
             for field in fields:
-                tensor = getattr(table, field)
+                tensor = table.get_parameter(field) if nested else getattr(table, field)
                 if type(tensor) is not torch.nn.Parameter or tensor.device.type != "cpu" or not tensor.is_floating_point():
                     return None
             if has_bias and table.bias.shape != (table.weight.shape[0],):
