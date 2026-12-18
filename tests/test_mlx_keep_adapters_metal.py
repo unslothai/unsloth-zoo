@@ -90,3 +90,19 @@ def test_kept_adapters_train_again_after_a_freeze(use_dora):
     model = _peft(model, use_dora=use_dora)
 
     assert dict(tree_flatten(model.trainable_parameters())).keys() == trainable
+
+
+@pytest.mark.parametrize("change", [dict(r=8), dict(lora_alpha=32), dict(use_rslora=True)])
+def test_kept_adapters_refuse_different_parameters(change):
+    model = _peft(llama.Model(llama.ModelArgs(**ARGS)))
+    before = _lora(model)
+    kwargs = dict(dict(r=4), **change)
+    with pytest.raises(TypeError, match="already has LoRA adapters"):
+        FastMLXModel.get_peft_model(model, use_gradient_checkpointing=False, **kwargs)
+    assert _lora(model).keys() == before.keys()
+
+
+def test_kept_dora_refuses_plain_lora_request():
+    model = _peft(llama.Model(llama.ModelArgs(**ARGS)), use_dora=True)
+    with pytest.raises(TypeError, match="use_dora=False"):
+        _peft(model, use_dora=False)

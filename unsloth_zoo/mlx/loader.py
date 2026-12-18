@@ -509,6 +509,40 @@ def _unfreeze_dora_magnitudes(model):
     return count
 
 
+def _raise_on_kept_adapter_mismatch(modules, lora_config):
+    """A second get_peft_model keeps the adapters it finds, so a different rank, scale or adapter type would be
+    silently ignored; refuse it like the PEFT path does."""
+    kept = set()
+    for module in modules:
+        lora_a = getattr(module, "lora_a", None)
+        ndim = getattr(lora_a, "ndim", None)
+        # (in, r) for linear / embedding / conv wrappers, (experts, r, in) for switch layers.
+        rank = lora_a.shape[-1] if ndim == 2 else lora_a.shape[-2] if ndim == 3 else None
+        scale = getattr(module, "scale", None)
+        kept.add((
+            rank,
+            None if scale is None else round(float(scale), 6),
+            type(module).__name__.startswith("DoRA"),
+        ))
+    requested = (
+        lora_config["rank"], round(float(lora_config["scale"]), 6), lora_config["use_dora"],
+    )
+    if any(
+        (rank is not None and rank != requested[0])
+        or (scale is not None and scale != requested[1])
+        or dora != requested[2]
+        for rank, scale, dora in kept
+    ):
+        found = ", ".join(
+            f"r={rank}, scale={scale}, use_dora={dora}" for rank, scale, dora in sorted(kept, key=str)
+        )
+        raise TypeError(
+            "Unsloth: Your model already has LoRA adapters. Your new parameters are different. "
+            f"Found {found}; requested r={requested[0]}, scale={requested[1]}, use_dora={requested[2]}. "
+            "Pass the adapter's own r, lora_alpha, use_rslora and use_dora, or reload the base model."
+        )
+
+
 def _mlx_dora_wrapper_type(module, path):
     import mlx.nn as nn
 
@@ -11337,10 +11371,13 @@ class FastMLXModel:
         # A reloaded adapter, or this call run twice: a second wrap saves a tree that cannot be reloaded. Matched by
         # wrapper class name, since some base architectures carry lora_a / lora_b layers of their own.
         from .utils import iter_mlx_lora_modules
-        has_adapters = hasattr(model, "named_modules") and any(
-            type(module).__name__.startswith(("LoRA", "DoRA"))
-            for _name, module in iter_mlx_lora_modules(model)
-        )
+        kept = [
+            module for _name, module in iter_mlx_lora_modules(model)
+            if type(module).__name__.startswith(("LoRA", "DoRA"))
+        ] if hasattr(model, "named_modules") else []
+        has_adapters = len(kept) > 0
+        if has_adapters:
+            _raise_on_kept_adapter_mismatch(kept, lora_config)
 
         # Fast Verify's packed projections are not LoRA bases: wrap the stock layouts.
         repack = sys.modules.get(f"{__package__}.repack")
