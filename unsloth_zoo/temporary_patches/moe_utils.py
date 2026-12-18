@@ -1540,9 +1540,8 @@ _MOMENTARY_PIN_FITS_TTL_S = 0.5
 
 def _moe_recompute_enabled(source, dtype = None, replay_pin_default = False) -> bool:
     """Recompute the dequantized base stack in backward (True) or pin it (False); only frozen grouped-mm bases
-    recompute. bnb 4-bit recomputes unless the checkpoint replay pins and the stack fits (pinning then saves a dequant
-    but raises peak memory). The replay pins with UNSLOTH_MOE_GC_REPLAY_PIN=1, never with any other set value, and
-    when it is unset only where the caller passes replay_pin_default (see _replay_pin_default)."""
+    recompute. bnb 4-bit pins only in a checkpoint replay when the stack fits (pinning saves a dequant but raises peak memory).
+    UNSLOTH_MOE_GC_REPLAY_PIN=1 opts in, any other set value opts out, unset defers to replay_pin_default."""
     if not _base_is_recomputable(source):
         return False
     override = os.environ.get("UNSLOTH_MOE_RECOMPUTE")
@@ -1563,9 +1562,7 @@ def _moe_recompute_enabled(source, dtype = None, replay_pin_default = False) -> 
 
 
 def _replay_pin_default(experts_module, top_k_index, device) -> bool:
-    """Default replay pin (UNSLOTH_MOE_GC_REPLAY_PIN unset) for an NF4 experts call: only classes declaring
-    `_unsloth_replay_pin_capabilities` (Inkling 2) on those GPUs, eager and not capturing, and only when the fused NF4
-    grouped GEMM would decline the call (it decodes in its K loop, so a pinned dense stack would replace it)."""
+    """Default replay pin (UNSLOTH_MOE_GC_REPLAY_PIN unset): only where the fused NF4 GEMM declines, since pinning would replace its K-loop decode."""
     if os.environ.get("UNSLOTH_MOE_GC_REPLAY_PIN") is not None:
         return False
     capabilities = getattr(type(experts_module), "_unsloth_replay_pin_capabilities", None)

@@ -14,11 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Inkling 2 NF4 experts: the checkpoint replay keeps its dequantized stacks for the backward by default on the GPUs
-listed in INKLING2_REPLAY_PIN_CAPABILITIES (UNSLOTH_MOE_GC_REPLAY_PIN unset), only when the fused NF4 grouped GEMM
-would decline the call; UNSLOTH_MOE_GC_REPLAY_PIN=0 is the kill switch. CPU only: devices, capability and the fused
-NF4 policy are stubbed."""
-
 import contextlib
 import os
 
@@ -55,7 +50,6 @@ def _top_k(tokens, k = 8):
 
 @pytest.fixture
 def gpu(monkeypatch):
-    """An sm89 CUDA device in a checkpoint replay, eager, not capturing, fused NF4 auto at 64 rows per expert."""
     state = {"cap": (8, 9), "replay": True, "mode": "auto", "rows": 64}
     monkeypatch.delenv(PIN, raising = False)
     monkeypatch.delenv("UNSLOTH_MOE_RECOMPUTE", raising = False)
@@ -85,7 +79,6 @@ def test_patch_sets_the_class_flag():
 
 
 def test_default_pins_inkling_on_sm89_above_the_fused_cap(gpu):
-    # 2048 tokens x top-8 / 128 experts = 128 rows per expert > 64: fused declines, the replay pins.
     assert mu._replay_pin_default(_Inkling2LikeExperts(), _top_k(2048), CUDA) is True
 
 
@@ -136,10 +129,10 @@ def _recompute(monkeypatch, *, default, fits = True, replay = True):
 def test_recompute_policy_with_the_default(monkeypatch):
     monkeypatch.delenv(PIN, raising = False)
     monkeypatch.delenv("UNSLOTH_MOE_RECOMPUTE", raising = False)
-    assert _recompute(monkeypatch, default = False) is True               # as before: recompute
-    assert _recompute(monkeypatch, default = True) is False               # replay pins
-    assert _recompute(monkeypatch, default = True, fits = False) is True  # does not fit: recompute
-    assert _recompute(monkeypatch, default = True, replay = False) is True  # first pass: recompute
+    assert _recompute(monkeypatch, default = False) is True
+    assert _recompute(monkeypatch, default = True) is False
+    assert _recompute(monkeypatch, default = True, fits = False) is True
+    assert _recompute(monkeypatch, default = True, replay = False) is True
 
 
 def test_kill_switch_and_explicit_pin(monkeypatch):
@@ -149,7 +142,7 @@ def test_kill_switch_and_explicit_pin(monkeypatch):
     monkeypatch.setenv(PIN, "1")
     assert _recompute(monkeypatch, default = False) is False   # explicit opt-in for every model, unchanged
     monkeypatch.setenv("UNSLOTH_MOE_RECOMPUTE", "1")
-    assert _recompute(monkeypatch, default = True) is True     # UNSLOTH_MOE_RECOMPUTE still wins
+    assert _recompute(monkeypatch, default = True) is True
 
 
 def _dispatch(monkeypatch, experts, tokens):
@@ -174,7 +167,7 @@ def _dispatch(monkeypatch, experts, tokens):
 
 def test_dispatcher_pins_inkling_replay_and_honours_the_kill_switch(gpu, monkeypatch):
     assert _dispatch(monkeypatch, _Inkling2LikeExperts(), 2048) == ["pin"]
-    assert _dispatch(monkeypatch, _Inkling2LikeExperts(), 1024) == ["recompute"]   # fused cap
+    assert _dispatch(monkeypatch, _Inkling2LikeExperts(), 1024) == ["recompute"]
     assert _dispatch(monkeypatch, _OtherExperts(), 2048) == ["recompute"]
     gpu["replay"] = False
     assert _dispatch(monkeypatch, _Inkling2LikeExperts(), 2048) == ["recompute"]
