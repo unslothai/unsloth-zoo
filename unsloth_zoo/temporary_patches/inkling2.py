@@ -41,8 +41,7 @@ __all__ = [
 # chunks of at most this share (moe_utils._auto_dequant_chunk_experts); the chunks give the whole-stack values bit
 # for bit.
 INKLING2_DEQUANT_SCRATCH_FRACTION = 0.025
-# Replay pin measured on RTX 4090, Inkling-2-Mini QLoRA, 2048/3072 tokens: 4.8%/4.9% faster steps, +0.83/+0.93 GiB peak,
-# bit-equal loss and LoRA grad norm.
+# GPUs where an NF4 checkpoint replay pins its dequantized expert stacks by default (UNSLOTH_MOE_GC_REPLAY_PIN=0: off).
 INKLING2_REPLAY_PIN_CAPABILITIES = ((8, 9),)
 
 INKLING2_EXPERT_CLASSES = (
