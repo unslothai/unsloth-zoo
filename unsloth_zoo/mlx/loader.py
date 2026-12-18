@@ -509,6 +509,13 @@ def _unfreeze_dora_magnitudes(model):
     return count
 
 
+def _is_lora_wrapper(module):
+    """An adapter wrapper by class name (LoRALinear, DoRALinear, FusedLoRALinear, ...): some base architectures carry
+    lora_a / lora_b layers of their own."""
+    name = type(module).__name__
+    return "LoRA" in name or "DoRA" in name
+
+
 def _raise_on_kept_adapter_mismatch(modules, lora_config):
     """A second get_peft_model keeps the adapters it finds, so a different rank, scale or adapter type would be
     silently ignored; refuse it like the PEFT path does."""
@@ -592,7 +599,7 @@ def _uncovered_targets(roots, target_modules, skip_subtrees=(), *, exact=False, 
             # A kept wrapper's base is matched under the wrapper's own path.
             parent_name = name.rpartition(".")[0]
             parent = modules.get(parent_name) if name else None
-            kept = parent is not None and type(parent).__name__.startswith(("LoRA", "DoRA"))
+            kept = parent is not None and _is_lora_wrapper(parent)
             path = parent_name if kept else name
             selected = (path in target_modules) if exact else _lora_name_matches_target(path, target_modules)
             if not selected or not _adaptable(root, name):
@@ -609,7 +616,7 @@ def _read_without_kept_wrappers(module, read):
     """Call ``read(view)`` with every kept wrapper under ``module`` swapped for its base: roles are read from layer names
     and siblings, and a wrapper hides its projection behind `linear` / `conv`, so a fresh call's view is the bare one."""
     def base_of(child):
-        if not type(child).__name__.startswith(("LoRA", "DoRA")):
+        if not _is_lora_wrapper(child):
             return None
         return next((getattr(child, attr) for attr in ("linear", "conv", "embedding")
                      if getattr(child, attr, None) is not None), None)
@@ -11464,7 +11471,7 @@ class FastMLXModel:
         from .utils import iter_mlx_lora_modules
         kept = [
             (name, module) for name, module in iter_mlx_lora_modules(model)
-            if type(module).__name__.startswith(("LoRA", "DoRA"))
+            if _is_lora_wrapper(module)
         ] if hasattr(model, "named_modules") else []
         has_adapters = len(kept) > 0
         # The call that added the adapters records its request; reuse refuses any difference, like the PEFT path.
