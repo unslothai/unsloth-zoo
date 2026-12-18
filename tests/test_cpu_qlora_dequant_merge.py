@@ -78,6 +78,32 @@ _NF4 = [-1.0, -0.6961928009986877, -0.5250730514526367, -0.39491748809814453, -0
 _FP4 = [x / 12 for x in (0, 0.0625, 8.0, 12.0, 4.0, 6.0, 2.0, 3.0, -0.0, -0.0625, -8.0, -12.0, -4.0, -6.0, -2.0, -3.0)]
 
 
+@pytest.mark.parametrize("quant_type", ["nf4", "fp4"])
+def test_dequant_export_embedding_lora(tmp_path, monkeypatch, quant_type):
+    from transformers import AutoModelForCausalLM
+    from unsloth_zoo.cpu import loader
+
+    _base(tmp_path / "base", "Llama")
+    model, tokenizer = _qlora(tmp_path / "base", quant_type, use_rslora = True,
+                              target_modules = ["model.embed_tokens", "q_proj", "v_proj"])
+    layer = model.get_input_embeddings()
+    with torch.no_grad():
+        layer.lora_embedding_A["default"].normal_(0, 0.02)
+        base = layer.base_layer.weight.clone()
+        expected = layer(torch.arange(base.shape[0]))
+    assert not torch.equal(base, expected)
+    monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
+    monkeypatch.setattr(loader, "_WRITE_CAST_ELEMENTS", 37 * base.shape[1])
+    out = tmp_path / "merged"
+    model.save_pretrained_merged(str(out), tokenizer, dtype = torch.float32, max_shard_size = "64KB")
+    dense = AutoModelForCausalLM.from_pretrained(str(out), local_files_only = True)
+    torch.testing.assert_close(dense.get_input_embeddings().weight, expected, atol = 1e-6, rtol = 1e-5)
+    assert torch.equal(dense.get_output_embeddings().weight, model.get_output_embeddings().weight)
+    assert torch.equal(base, layer.base_layer.weight) and not layer.merged
+    with model.disable_adapter():
+        assert loader._stream_merge_source(model) is None
+
+
 def test_dequant_export_checkpoint_rename(tmp_path, monkeypatch):
     from transformers import AutoModelForCausalLM
 
