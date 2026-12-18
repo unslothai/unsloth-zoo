@@ -58,6 +58,11 @@ def test_kill_switch_accepts_false_words(monkeypatch):
     assert _route_on(monkeypatch, (8, 0), env = "auto") is vllm_nf4._a100_route
 
 
+def test_force_accepts_true_words(monkeypatch):
+    for env in ("true", "on", "yes", " TRUE "):
+        assert _route_on(monkeypatch, (8, 9), env = env) is vllm_nf4._a100_route, env
+
+
 def test_no_kernels_no_route(monkeypatch):
     assert _route_on(monkeypatch, (8, 0), kernels = False) is None
 

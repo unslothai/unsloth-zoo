@@ -68,8 +68,11 @@ def _reset():
 
 
 def _env():
+    # Same words as the other tri-state vLLM switches (UNSLOTH_VLLM_REPLAYSSM): off -> "0", on -> "1" (force).
     env = os.environ.get("UNSLOTH_VLLM_NF4_KERNELS", "auto").strip().lower()
-    return "0" if env in ("0", "false", "no", "off") else env
+    if env in ("0", "false", "no", "off"): return "0"
+    if env in ("1", "true", "yes", "on"): return "1"
+    return env
 
 
 def _load_kernels():
