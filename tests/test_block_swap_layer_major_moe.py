@@ -521,15 +521,13 @@ def _tile_mlps(model):
 
 @pytest.mark.parametrize("arch", sorted(MOE))
 def test_tiled_moe_router_logits_replay_bitwise(arch):
-    """Sequence-tiled MoE blocks record one router output per tile; the forward and the window's recompute both join
-    them back into one per layer, so the recompute reproduces the saved router logits."""
+    """Tiled MoE blocks: forward and recompute both join per-tile router records into one per layer."""
     model = _model(arch, "none")
     _tile_mlps(model)
     _compare(model, zloss = True)
 
 
 def test_tiled_per_call_router_recorder_replay_bitwise():
-    """The same with Unsloth's gpt-oss per-call router recorder hooks instead of transformers' capture."""
     import threading
     model = _model("gpt_oss", "none")
     _tile_mlps(model)

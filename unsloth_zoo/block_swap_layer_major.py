@@ -2031,7 +2031,7 @@ def _capture_wrapper(fn, sink, index):
         elif output[index] is not None:
             sink.append(output[index])
         return output
-    forward._unsloth_record_sink = sink   # so a tiled module joins its tiles
+    forward._unsloth_record_sink = sink
     return forward
 
 
