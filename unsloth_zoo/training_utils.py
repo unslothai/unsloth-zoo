@@ -967,7 +967,7 @@ def unsloth_train(trainer):
     leftover_ga = math.ceil(leftover_samples / bsz)
     if leftover_samples == 0: leftover_ga = ga
 
-    # Like Trainer: a value below 1 is a ratio of the total steps, and 0 means never log.
+    # Matches transformers Trainer: fractions below 1 are ratios of total steps.
     logging_steps = training_args.logging_steps
     if 0 < logging_steps < 1: logging_steps = math.ceil(max_steps * logging_steps)
     logging_steps = int(logging_steps)

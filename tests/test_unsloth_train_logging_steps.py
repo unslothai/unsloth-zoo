@@ -15,8 +15,6 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
-"""unsloth_train reads logging_steps like Trainer: below 1 it is a ratio of the total steps, and 0 never logs."""
-
 import contextlib
 import io
 import types
