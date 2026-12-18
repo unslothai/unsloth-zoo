@@ -280,7 +280,7 @@ def _simd_matrix_gpu():
 def _staged_submit_window():
     if mx.__version__ != "0.32.5":
         return 0
-    if not mx.metal.is_available() or nax._gpu_generation() is None:
+    if not mx.metal.is_available() or not callable(getattr(mx, "async_eval", None)):
         return 0
     return _STAGED_SUBMIT_ROOTS
 
@@ -4051,18 +4051,11 @@ def _qwen4_pending_inject(x):
     return None
 
 
-def _qwen4_fold_verify_tail(x):
-    return (getattr(offload.STAGED_FILLS, "submit_after", 0)
-            and getattr(_VERIFY_STATE, "lane", False) and getattr(_VERIFY_STATE, "serving", False)
-            and not getattr(_VERIFY_STATE, "plain_decode", False)
-            and x.ndim == 3 and x.shape[0] == 1 and 3 <= x.shape[1] <= 8 and _verify_nax_gpu())
-
-
 def _qwen4_submit(*arrays):
     queued = getattr(_VERIFY_STATE, "prefix_states", None)
     state = (queued.popleft(),) if queued else ()
-    if len(arrays) == 1 and (getattr(offload.STAGED_FILLS, "plain_step", True) and getattr(offload.STAGED_FILLS, "submit_after", 0)
-                             or _qwen4_fold_verify_tail(arrays[0])):
+    if (len(arrays) == 1 and getattr(offload.STAGED_FILLS, "plain_step", True)
+            and getattr(offload.STAGED_FILLS, "submit_after", 0)):
         pending = _qwen4_pending_inject(arrays[0])
         if pending is not None:
             return _submit(*pending, *state)
@@ -5280,8 +5273,7 @@ def _qwen4_fast_hc_read(forward, module, x):
             or not module.input_mix_weight_down.__dict__.get("_unsloth_lane_verify_scopes")
             or not getattr(plan, "_min_rows", 1) <= rows <= getattr(plan, "_max_rows", 9) or x.dtype != mx.bfloat16):
         return fallback(module, x)
-    fold = exact.fold or "block_inject_weight" in module and _qwen4_fold_verify_tail(x)
-    pending = _qwen4_pending_inject(x) if fold else None
+    pending = _qwen4_pending_inject(x) if exact.fold else None
     folded = ((pending[0], pending[2], pending[1])
               if pending is not None and pending[2].shape[-1] == exact.streams else None)
     try:
@@ -15409,10 +15401,9 @@ def _build_exact_verify_class(base, name, *cache_key):
         fills = getattr(offload.STAGED_FILLS, "fills", None)
         if fills and isinstance(output, mx.array):
             fills[-1].ready = output
-            # On tensor-unit GPUs, start dequantization before encoding the rest of the tree's PLE.
             lookup = getattr(fills[-1], "lookup", None)
             if (not pending and lookup is not None
-                    and getattr(_VERIFY_STATE, "tree", None) is not None and _verify_nax_gpu()):
+                    and getattr(_VERIFY_STATE, "tree", None) is not None):
                 fills[-1].early = lookup
         return output
 
@@ -15500,7 +15491,7 @@ def _build_exact_verify_class(base, name, *cache_key):
         try:
             _VERIFY_STATE.tree_ple = None
             if (staged and windowed and tree is not None and getattr(_VERIFY_STATE, "tree_head", None) is not None
-                    and getattr(_VERIFY_STATE, "lane", False) and _verify_nax_gpu()):
+                    and getattr(_VERIFY_STATE, "lane", False)):
                 _VERIFY_STATE.tree_ple = _submit_tree_ple(language_model.model, inputs, kwargs["cache"], tree)
             output = native_entry(self, language_model, *args, **kwargs)
             if tree is not None and not all(_tree_layer_held(layer, entry, _VERIFY_STATE.tree_layers) for layer, entry

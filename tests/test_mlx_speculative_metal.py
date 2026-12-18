@@ -2412,9 +2412,9 @@ def test_batched_qwen4_decode_rows_run_the_plain_moe_bit_for_bit(monkeypatch):
     assert mx.array_equal(mx.concatenate(alone).view(mx.uint16), batched.view(mx.uint16))
 
 
-@pytest.mark.parametrize("width, seqs, tree, trim, simd, scopes, training, outer, mode, raised", [(4, 1, 0, 0, 1, 1, 0, 0, 2, 1), (5, 1, 0, 0, 1, 1, 0, 0, 0, 0), (2, 2, 0, 0, 1, 1, 0, 0, 2, 1), (3, 2, 0, 0, 1, 1, 0, 0, 0, 0), (2, 1, 2, 0, 1, 1, 0, 0, 0, 0), (3, 1, 0, 1, 1, 1, 0, 0, 0, 1), (4, 1, 0, 0, 0, 1, 0, 0, 0, 0),
+@pytest.mark.parametrize("width, seqs, tree, trim, simd, scopes, training, outer, mode, raised", [(4, 1, 0, 0, 1, 1, 0, 0, 2, 1), (5, 1, 0, 0, 1, 1, 0, 0, 0, 0), (2, 2, 0, 0, 1, 1, 0, 0, 2, 1), (3, 2, 0, 0, 1, 1, 0, 0, 0, 0), (2, 1, 2, 0, 1, 1, 0, 0, 0, 0), (3, 1, 0, 1, 1, 1, 0, 0, 0, 1), (4, 1, 0, 0, 0, 1, 0, 0, 0, 1),
                                                                                                      (4, 1, 0, 0, 1, 0, 0, 0, 0, 0), (4, 1, 0, 0, 1, 2, 0, 0, 0, 1), (4, 1, 0, 0, 1, 3, 0, 0, 0, 0), (4, 1, 0, 0, 1, 1, 1, 0, 0, 0), (4, 1, 0, 0, 1, 1, 0, 1000, 0, 1), (4, 1, 0, 0, 1, 1, 0, 0, 1, 1)])
-def test_narrow_fast_verify_rounds_take_larger_command_buffers_on_simd_matrix_gpus(width, seqs, tree, trim, simd, scopes, training, outer, mode, raised):
+def test_narrow_fast_verify_rounds_take_larger_command_buffers(width, seqs, tree, trim, simd, scopes, training, outer, mode, raised):
     # Fast Verify is asked for and covering, but runs only under the lane scope as installed (scopes 1, 2) at step time, whatever the drafter's flag (set only without it); an adaptive round drafts 8 wide and is trimmed to `width`; mode 0 swaps a cache entry in the verify, 1 raises in it, 2 accepts and fails in the commit.
     I, S, seen = importlib.import_module("unsloth_zoo.mlx.inference"), importlib.import_module("unsloth_zoo.mlx.speculative"), []
     limits, plan = lambda: tuple(map(S._mlx_buffer_setting, ("MLX_MAX_OPS_PER_BUFFER", "MLX_MAX_MB_PER_BUFFER"))), S.RoundPlan("round", rows = (S.RowPlan("draft", 7),), trim = True) if trim else S.RoundPlan("round", rows = (S.RowPlan("copy", width - 1),) * seqs, tree = tree)
@@ -3126,16 +3126,22 @@ def test_resident_ple_lookup_serves_the_stock_rows_of_a_layout_it_cannot_read(qw
     assert lookups.call_count == (layout != "strided")
 
 
-def test_staged_submit_window_opens_on_every_known_gpu(monkeypatch):
+def test_staged_submit_window_requires_the_validated_metal_runtime_and_async_eval(monkeypatch):
     from unsloth_zoo.mlx import inference
     window = inference._staged_submit_window.__wrapped__
-    if window() == 0:
-        pytest.skip("the submit window needs MLX 0.32.5 on a known Apple GPU")
-    for tensor_units in (False, True):
-        monkeypatch.setattr(inference.nax, "_nax_gpu", lambda: tensor_units)
-        assert window() == inference._STAGED_SUBMIT_ROOTS
-    monkeypatch.setattr(inference.nax, "_gpu_generation", lambda: None)
-    assert window() == 0
+    monkeypatch.setattr(inference.nax, "_gpu_generation", lambda: pytest.fail("submission is independent of GPU generation"))
+    for version, metal, submit, enabled in [
+        ("0.32.5", True, mx.async_eval, True),
+        ("0.32.6", True, mx.async_eval, False),
+        ("0.32.5", False, mx.async_eval, False),
+        ("0.32.5", True, None, False),
+        ("0.32.5", True, object(), False),
+    ]:
+        with monkeypatch.context() as patch:
+            patch.setattr(mx, "__version__", version)
+            patch.setattr(mx.metal, "is_available", lambda: metal)
+            patch.setattr(mx, "async_eval", submit)
+            assert window() == (inference._STAGED_SUBMIT_ROOTS if enabled else 0)
     bound = inference._STAGED_FORWARD_ROWS
     assert [inference._staged_forward_rows(mx.zeros((1, n), mx.int32)) for n in (bound, bound + 1)] == [bound, 0]
 

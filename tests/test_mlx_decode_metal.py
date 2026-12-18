@@ -30,13 +30,34 @@ def _equal(a, b):
     assert np.array_equal(np.array(a.view(mx.uint8)), np.array(b.view(mx.uint8)))
 
 
-@pytest.mark.parametrize("mode", ["plain", "off", "absent", "different", "dtype", "shape", "multi"])
+@pytest.mark.parametrize("mode", ["plain", "off", "absent", "different", "dtype", "shape", "multi", "verify"])
 def test_qwen4_pending_tail_submits_each_parent_only_for_matching_plain_root(monkeypatch, mode):
-    x, branch, hidden, weights = [mx.zeros(shape, mx.bfloat16) for shape in ((1, 1, 8), (1, 1, 4), (1, 1, 8), (1, 1, 2))]; events = []; monkeypatch.setattr(decode, "_submit", lambda *roots: events.append(roots))
-    (monkeypatch.delattr(decode.offload.STAGED_FILLS, "submit_after", raising = False) if mode == "absent" else monkeypatch.setattr(decode.offload.STAGED_FILLS, "submit_after", 0 if mode == "off" else 40, raising = False))
+    rows = 4 if mode == "verify" else 1
+    x, branch, hidden, weights = [mx.zeros((1, rows, width), mx.bfloat16) for width in (8, 4, 8, 2)]
+    events = []
+    monkeypatch.setattr(decode, "_submit", lambda *roots: events.append(roots))
+    if mode == "verify":
+        monkeypatch.setattr(decode, "_verify_nax_gpu", lambda: True)
+        monkeypatch.setattr(decode.offload.STAGED_FILLS, "plain_step", False, raising = False)
+        for key, value in (("lane", True), ("serving", True), ("plain_decode", False)):
+            monkeypatch.setattr(decode._VERIFY_STATE, key, value, raising = False)
+    if mode == "absent":
+        monkeypatch.delattr(decode.offload.STAGED_FILLS, "submit_after", raising = False)
+    else:
+        monkeypatch.setattr(decode.offload.STAGED_FILLS, "submit_after", {"off": 0, "verify": 1}.get(mode, 40), raising = False)
     monkeypatch.setattr(decode._QWEN4_LAST_INJECT, "slot", (x, branch.astype(mx.float32) if mode == "dtype" else branch, hidden, weights[..., :1] if mode == "shape" else weights), raising = False)
     roots = (hidden,) if mode == "different" else (x, hidden) if mode == "multi" else (x,); decode._HELD_MX.async_eval(*roots)
     assert events == [(branch, hidden, weights) if mode == "plain" else roots]
+    if mode == "verify":
+        module = nn.Module().eval()
+        module.block_inject_weight = weights
+        module.input_mix_weight_down = nn.Identity()
+        module.input_mix_weight_down._unsloth_lane_verify_scopes = 1
+        module._unsloth_qwen4_decode_plan = SimpleNamespace(width = 8, streams = 2, fold = False)
+        module._unsloth_qwen4_fast_hc_plan = lambda root, fold: events.append((root, fold)) or root
+        forward = SimpleNamespace(_unsloth_qwen4_fast_hc_native = lambda *_: pytest.fail("missed verify read"))
+        assert decode._qwen4_fast_hc_read(forward, module, x) is x
+        assert events[-1][0] is x and events[-1][1] is None
 
 
 @pytest.mark.parametrize("after, pending", [(None, True), (0, True), (2, True), (2, False)])
@@ -47,12 +68,15 @@ def test_staged_prefix_fills_before_releasing_every_root(monkeypatch, after, pen
     for i in range(3):
         decode._submit(i, i + 10)
         assert events == (["fill", *((j, j + 10) for j in range(i + 1))] if pending and after and i + 1 >= after else [] if pending else [(j, j + 10) for j in range(i + 1)])
-    events, fill = [], lambda: events.append("fill")
+    events, flag = [], [0]
+    fill = lambda: events.append(("fill", flag[0]))
     fill.early, fill.ready = "lookup", "ple"
-    monkeypatch.setattr(decode.offload, "_awake", lambda: events.append("spin"))
+    monkeypatch.setattr(decode.offload, "_awake", lambda: events.append("spin") or [None, flag, None, 0.0])
+    monkeypatch.setattr(mx, "async_eval", lambda *roots: events.append((roots, flag[0])))
     monkeypatch.setattr(decode.offload, "STAGED_FILLS", SimpleNamespace(fills = [fill], held = [(1, 2)], plain_step = not pending))
     decode.offload.read_staged()
-    assert events == ["fill", *([("lookup",)] if pending else []), ("ple",), (1, 2)]
+    assert events == [*(["spin"] if pending else []), ("fill", 0), *([(("lookup",), 1)] if pending else []),
+                      (("ple",), int(pending)), ((1, 2), int(pending))]
 
 
 def _model(kernel = 4):

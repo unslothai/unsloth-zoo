@@ -1867,8 +1867,8 @@ def _initial_tree_rows(model, controller, drafter, row):
 
 # Wide verifies bind whole expert banks; mlx counts their full extent and would split each layer's command buffer.
 _VERIFY_BUFFER_MB = 256
-# Narrow Fast Verify rounds on SIMD-group GPUs are host-bound; fewer command buffers cut their encoding time.
-_SIMD_ROUND_ROWS, _SIMD_ROUND_BUFFER = 4, 400
+# Narrow Fast Verify rounds use fewer command buffers to reduce encoding time.
+_NARROW_ROUND_ROWS, _NARROW_ROUND_BUFFER = 4, 400
 # mlx's own Metal defaults by architecture suffix; mx.config caches whatever default its first read passes.
 _MLX_BUFFER_DEFAULTS = {"MLX_MAX_OPS_PER_BUFFER": {"p": 20, "s": 50, "d": 50}, "MLX_MAX_MB_PER_BUFFER": {"s": 50, "d": 50}}
 
@@ -1895,11 +1895,9 @@ def _verify_buffer_budget():
 
 
 def _round_buffer_budget(fast_verify, rows):
-    from .inference import _simd_matrix_gpu
-
-    if not (fast_verify and rows <= _SIMD_ROUND_ROWS and _simd_matrix_gpu()):
+    if not (fast_verify and rows <= _NARROW_ROUND_ROWS):
         return nullcontext()
-    return _buffer_budget(MLX_MAX_OPS_PER_BUFFER = _SIMD_ROUND_BUFFER, MLX_MAX_MB_PER_BUFFER = _SIMD_ROUND_BUFFER)
+    return _buffer_budget(MLX_MAX_OPS_PER_BUFFER = _NARROW_ROUND_BUFFER, MLX_MAX_MB_PER_BUFFER = _NARROW_ROUND_BUFFER)
 
 
 class SpeculativeEngine:
@@ -2367,7 +2365,7 @@ class SpeculativeEngine:
 
     def _tree_round(self, plan: RoundPlan, states: list[RowState]) -> list[list[int]]:
         """A round verifying a best-first tree as one block: the emitted tokens are the target's along the branch it agrees with."""
-        from .inference import _defer_gdn_replay, _verify_nax_gpu, draft_tree_accept, first_use_work, tree_commit, tree_index_rows, tree_verify
+        from .inference import _defer_gdn_replay, draft_tree_accept, first_use_work, tree_commit, tree_index_rows, tree_verify
 
         row, draft = self._rows[0], self._rows[0].draft
         deferred = self.__dict__.get("_deferred")
@@ -2414,9 +2412,10 @@ class SpeculativeEngine:
             with mx.stream(self._stream):
                 tree_hidden = hidden.squeeze(0)
                 self.drafter.predraft(draft, mx.take(tree_hidden, path, axis = 0), walked[0], target[walked[1]])
-            if not (self._exact or _verify_nax_gpu()):
-                mx.async_eval(tree_index_rows(self._cache))
-            mx.eval(target, path, walked, tree.rank, tree.tokens, *([] if scores is None else [scores]))
+            if not self._exact and (index_rows := tree_index_rows(self._cache)):
+                mx.async_eval(index_rows)
+            # Full rank, already submitted by the lattice: a prefix slice would queue behind predraft.
+            mx.eval(target, path, walked, drafted.rank, tree.tokens, *([] if scores is None else [scores]))
             # Read off the evaluated arrays: indexing one first would be a new op the host then waits on the GPU for.
             tokens, (count, last) = tree.tokens.tolist(), walked.tolist()
             if tokens[0] != row.pending:
@@ -2453,10 +2452,10 @@ class SpeculativeEngine:
             mx.async_eval([_committed_eval_state(entry, deferred) for entry in [*self._cache, *(self.draft_cache or [])]])
         seconds, first_use = time.perf_counter() - start, first_use_work() != work
         if isinstance(budget, SizedTreeBudget):
-            ranks = tree.rank.tolist()
+            ranks = drafted.rank.tolist()
             budget.observe(tree.tokens.size, {ranks[r] for r in rows[1:]}, seconds, first_use)
         elif budget is not None:
-            ranks = tree.rank.tolist()
+            ranks = drafted.rank.tolist()
             first_children = next((i for i in range(1, len(rows)) if rows[i] != rows[i - 1] + 1), len(rows)) - 1
             budget.observe(tree.tokens.size, [ranks[r] for r in rows[1:]], first_children, None if first_use else seconds)
         if calibration is not None:
