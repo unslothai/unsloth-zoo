@@ -1844,7 +1844,7 @@ class FastCPUModel:
                 model_type = getattr(getattr(model, "config", None), "model_type", None)
                 target_modules = None
                 if model_type is not None and not _peft_defaults.get(model_type):
-                    from ..peft_utils import get_peft_regex
+                    from unsloth_zoo.peft_utils import get_peft_regex
                     target_modules = get_peft_regex(
                         model,
                         finetune_vision_layers = kwargs.get("finetune_vision_layers", True),
