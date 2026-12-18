@@ -3345,7 +3345,6 @@ def _stream_merge_source(model, table_keys = None, token_tables = None):
             if not (norm or layer_norm or head
                     or (module is hf.get_input_embeddings() and type(table) is torch.nn.Embedding)):
                 return None
-            # A saved LayerNorm learns a shift as well as a scale. A linear head may also have a bias.
             has_bias = (head or layer_norm) and table.bias is not None
             fields = ("weight", "bias") if has_bias else ("weight",)
             if set(table.state_dict()) != set(fields):
