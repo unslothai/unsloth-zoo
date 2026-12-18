@@ -390,11 +390,7 @@ def test_float16_bias_master_runs_on_data_parallel_replicas():
 
 
 def _hub_kernel_func_pickle():
-    """pickle, plus the hub `kernels` function modules by reference to their module global.
-
-    With `kernels` installed, transformers turns e.g. `apply_rotary_pos_emb` into one instance of a class local to
-    `_create_func_module`, which every attention holds, so no model pickles there. Every other object pickles as
-    usual."""
+    """Pickle module: hub-kernel function modules pickle by module global, since their local classes can't pickle."""
     import importlib
     import pickle
     import sys
