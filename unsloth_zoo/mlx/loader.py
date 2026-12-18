@@ -512,6 +512,8 @@ def _unfreeze_dora_magnitudes(model):
 def _raise_on_kept_adapter_mismatch(modules, lora_config):
     """A second get_peft_model keeps the adapters it finds, so a different rank, scale or adapter type would be
     silently ignored; refuse it like the PEFT path does."""
+    from .utils import _coerce_mlx_lora_scale
+
     kept = set()
     for module in modules:
         lora_a = getattr(module, "lora_a", None)
@@ -521,7 +523,7 @@ def _raise_on_kept_adapter_mismatch(modules, lora_config):
         scale = getattr(module, "scale", None)
         kept.add((
             rank,
-            None if scale is None else round(float(scale), 6),
+            None if scale is None else round(_coerce_mlx_lora_scale(scale), 6),
             type(module).__name__.startswith("DoRA"),
         ))
     requested = (
@@ -11372,12 +11374,18 @@ class FastMLXModel:
         # wrapper class name, since some base architectures carry lora_a / lora_b layers of their own.
         from .utils import iter_mlx_lora_modules
         kept = [
-            module for _name, module in iter_mlx_lora_modules(model)
+            (name, module) for name, module in iter_mlx_lora_modules(model)
             if type(module).__name__.startswith(("LoRA", "DoRA"))
         ] if hasattr(model, "named_modules") else []
         has_adapters = len(kept) > 0
         if has_adapters:
-            _raise_on_kept_adapter_mismatch(kept, lora_config)
+            _raise_on_kept_adapter_mismatch([module for _name, module in kept], lora_config)
+            if qat_scheme not in (None, False):
+                from .qat import validate_mlx_qat_targets
+                validate_mlx_qat_targets(
+                    [(name, module.linear) for name, module in kept if hasattr(module, "linear")],
+                    qat_scheme,
+                )
 
         # Fast Verify's packed projections are not LoRA bases: wrap the stock layouts.
         repack = sys.modules.get(f"{__package__}.repack")
@@ -11388,6 +11396,11 @@ class FastMLXModel:
             # The kept adapters train again, even when the model was frozen after they were added.
             model.unfreeze(keys=["lora_a", "lora_b"], strict=False)
             _unfreeze_dora_magnitudes(model)
+            model._unsloth_cpt_full_module_weight_keys = (
+                _full_module_weight_keys(model, _cpt_full_specs)
+                if _cpt_full_specs else set()
+            )
+            _unfreeze_full_modules(_cpt_full_specs)
         elif is_vlm:
             # Decide, and refuse, before anything is modified.
             _vlm_group_lora(

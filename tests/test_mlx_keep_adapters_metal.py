@@ -122,3 +122,34 @@ def test_kept_dora_refuses_plain_lora_request():
     model = _peft(llama.Model(llama.ModelArgs(**ARGS)), use_dora=True)
     with pytest.raises(TypeError, match="use_dora=False"):
         _peft(model, use_dora=False)
+
+
+def test_kept_moe_adapters_with_per_expert_scales_are_accepted():
+    mixtral = pytest.importorskip("mlx_lm.models.mixtral")
+    args = dict(ARGS, model_type="mixtral", num_local_experts=4, num_experts_per_tok=2, num_key_value_heads=4)
+    model = _peft(mixtral.Model(mixtral.ModelArgs(**args)))
+    switch = [m for _n, m in model.named_modules() if type(m).__name__ == "LoRASwitchLinear"]
+    assert switch
+    for module in switch:
+        # Per-expert scales, as some mlx-lm releases and reloads store them.
+        module.scale = mx.full((4, 1, 1), float(module.scale))
+    before = _lora(model)
+    model = _peft(model)
+    assert _lora(model).keys() == before.keys()
+
+
+def test_kept_adapters_still_train_requested_full_modules():
+    model = _peft(llama.Model(llama.ModelArgs(**ARGS)))
+    model.freeze()
+    model = _peft(model, modules_to_save=["embed_tokens"])
+    trainable = dict(tree_flatten(model.trainable_parameters())).keys()
+    assert "model.embed_tokens.weight" in trainable
+    assert model._unsloth_cpt_full_module_weight_keys == {"model.embed_tokens.weight"}
+
+
+def test_kept_adapters_refuse_a_qat_scheme_their_base_cannot_simulate():
+    model = llama.Model(llama.ModelArgs(**ARGS))
+    nn.quantize(model, group_size=32, bits=4)
+    model = _peft(model)
+    with pytest.raises(ValueError, match="requests 8-bit"):
+        _peft(model, qat_scheme="int8")
