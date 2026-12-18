@@ -93,7 +93,6 @@ def test_ragged_formatted_response_rows(fmt, packed):
                 result.input_ids = [ASSISTANT_ID, 20]
             return result
 
-    # Unlike a rectangular batch, each row stays a tensor or ndarray.
     rows = [ROW, ROW + [22, 23]]
     data = {"input_ids": rows, "labels": [ROW, ROW + [-100, 23]]}
     expected = [[-100] * 5 + [21], [-100] * 5 + [21, -100, 23]]

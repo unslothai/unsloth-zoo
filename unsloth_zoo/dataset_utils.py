@@ -1692,8 +1692,7 @@ def train_on_responses_only(
 
         all_labels = []
         for input_ids, old_labels in zip(input_ids_, labels_):
-            # Ragged torch / numpy batches still contain tensors or arrays after the
-            # outer conversion. Marker matching compares slices with Python lists.
+            # Ragged torch / numpy rows stay tensors / arrays; marker matching needs lists.
             if hasattr(input_ids, "tolist"): input_ids = input_ids.tolist()
             if hasattr(old_labels, "tolist"): old_labels = old_labels.tolist()
             n = len(input_ids)
