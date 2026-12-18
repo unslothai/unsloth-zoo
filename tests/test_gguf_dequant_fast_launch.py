@@ -1,3 +1,19 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 """The eager GGUF decode launches through the cached Triton launcher (host time per decode), with the same arguments
 as the plain launch, and UNSLOTH_GGUF_FAST_LAUNCH=0 keeps Triton's own path."""
 import pytest
@@ -5,8 +21,8 @@ import torch
 
 ops = pytest.importorskip("unsloth_zoo.gguf_kernels.ops")
 if ops._tk is None:
-    pytest.skip("needs Triton", allow_module_level = True)
-from unsloth_zoo.gguf_kernels.formats import GGMLType as T, ggml_packed_bytes
+    pytest.skip("the GGUF Triton kernels and the cached launcher need Triton installed", allow_module_level = True)
+from unsloth_zoo.gguf_kernels.formats import GGMLType as T, ggml_packed_bytes  # noqa: E402
 
 
 def _capture(monkeypatch, fast):
