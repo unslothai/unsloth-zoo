@@ -312,3 +312,17 @@ def test_kept_full_module_keys_merge_with_a_new_full_module():
     model._unsloth_cpt_full_module_weight_keys = {"model.embed_tokens.weight"}
     model = _peft(model, modules_to_save=["lm_head"])
     assert model._unsloth_cpt_full_module_weight_keys == {"model.embed_tokens.weight", "lm_head.weight"}
+
+
+def test_reloaded_adapters_refuse_a_target_that_matches_nothing():
+    model = _as_reloaded(_peft(llama.Model(llama.ModelArgs(**ARGS)), target_modules=["q_proj"]))
+    with pytest.raises(ValueError, match="No MLX LoRA target modules"):
+        _peft(model, target_modules=["typo"])
+
+
+def test_reloaded_partial_adapters_refuse_the_default_language_request():
+    model = _as_reloaded(_peft(llama.Model(llama.ModelArgs(**ARGS)), target_modules=["q_proj"]))
+    with pytest.raises(TypeError, match="v_proj"):
+        _peft(model)
+    model = _as_reloaded(_peft(llama.Model(llama.ModelArgs(**ARGS))))
+    _peft(model)

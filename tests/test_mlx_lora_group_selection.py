@@ -783,3 +783,10 @@ def test_reloaded_adapters_refuse_a_vision_tower_they_cannot_find():
     object.__delattr__(model, "_unsloth_mlx_peft_request")
     with pytest.raises(ValueError, match="train_vision=True"):
         _peft(model, train_vision=True)
+
+
+def test_reloaded_vision_only_adapters_refuse_a_default_language_request():
+    model = _peft(_vlm(), train_vision=True, finetune_language_layers=False)
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    with pytest.raises(TypeError, match="no adapter yet"):
+        _peft(model)

@@ -551,17 +551,29 @@ def _raise_on_kept_adapter_mismatch(modules, lora_config):
         )
 
 
-def _uncovered_language_targets(model, target_modules, finetune_last_n_layers=None):
-    """Layer-local paths a fresh wrap would adapt that carry no kept adapter, matched like _resolve_lora_keys."""
+def _uncovered_language_targets(model, target_modules, finetune_last_n_layers=None, layer_keys=None):
+    """(missing, matched): layer-local paths a fresh wrap would adapt that carry no kept adapter, and how many paths
+    the request selects at all, matched like _resolve_lora_keys (or by each layer's default role paths)."""
     roots = list(_mlx_language_layers(model))
+    if layer_keys is not None and len(layer_keys) != len(roots):
+        layer_keys = None
+    start = 0
     if finetune_last_n_layers is not None and roots:
-        roots = roots[-max(1, min(int(finetune_last_n_layers), len(roots))):]
-    return _uncovered_targets(roots, target_modules)
+        start = len(roots) - max(1, min(int(finetune_last_n_layers), len(roots)))
+    missing, matched = [], 0
+    for index in range(start, len(roots)):
+        wanted = set(layer_keys[index]) if layer_keys is not None else target_modules
+        layer_missing, layer_matched = _uncovered_targets(
+            [roots[index]], wanted, exact=layer_keys is not None, with_matched=True,
+        )
+        missing += layer_missing
+        matched += layer_matched
+    return sorted(set(missing)), matched
 
 
-def _uncovered_targets(roots, target_modules, skip_subtrees=()):
+def _uncovered_targets(roots, target_modules, skip_subtrees=(), *, exact=False, with_matched=False):
     specs = _mlx_lora_type_specs()
-    missing = set()
+    missing, matched = set(), 0
     for root in roots:
         modules = dict(root.named_modules())
         for name, module in modules.items():
@@ -569,12 +581,18 @@ def _uncovered_targets(roots, target_modules, skip_subtrees=()):
                 continue
             if not _is_mlx_lora_base(module, specs):
                 continue
-            parent = modules.get(name.rpartition(".")[0]) if name else None
-            if parent is not None and type(parent).__name__.startswith(("LoRA", "DoRA")):
+            # A kept wrapper's base is matched under the wrapper's own path.
+            parent_name = name.rpartition(".")[0]
+            parent = modules.get(parent_name) if name else None
+            kept = parent is not None and type(parent).__name__.startswith(("LoRA", "DoRA"))
+            path = parent_name if kept else name
+            selected = (path in target_modules) if exact else _lora_name_matches_target(path, target_modules)
+            if not selected or not _adaptable(root, name):
                 continue
-            if _lora_name_matches_target(name, target_modules) and _adaptable(root, name):
+            matched += 1
+            if not kept:
                 missing.add(name)
-    return sorted(missing)
+    return (sorted(missing), matched) if with_matched else sorted(missing)
 
 
 def _mlx_dora_wrapper_type(module, path):
@@ -11441,10 +11459,25 @@ class FastMLXModel:
                         + ". Pass the same arguments as before, or reload the base model."
                     )
             missing = []
-            if not targets_defaulted and isinstance(target_modules, (list, tuple, set, frozenset)):
-                missing += _uncovered_language_targets(
-                    model.language_model if is_vlm else model, set(target_modules), finetune_last_n_layers,
-                ) if finetune_language_layers else []
+            explicit = not targets_defaulted and isinstance(target_modules, (list, tuple, set, frozenset))
+            if finetune_language_layers and (explicit or targets_defaulted):
+                language = model.language_model if is_vlm else model
+                # On wrapped layers the all-linear walk sees each kept base as `linear`; every kept leaf is linear.
+                requested = set(target_modules or ()) | (
+                    {name.rpartition(".")[2] for name, _module in kept} if _expand_all_linear else set()
+                )
+                language_missing, language_matched = _uncovered_language_targets(
+                    language, requested, finetune_last_n_layers,
+                    layer_keys=(
+                        _language_layer_keys(language, finetune_attention_modules, finetune_mlp_modules)
+                        if targets_defaulted else None
+                    ),
+                )
+                missing += language_missing
+                # A request that selects nothing is refused, as a fresh call refuses it.
+                if explicit and language_matched == 0 and not _cpt_lm_head_keys and not _cpt_full_specs:
+                    _raise_no_lora_targets(target_modules, model, _requested_target_modules)
+            if explicit:
                 missing += sorted(_cpt_lm_head_keys - {name for name, _module in kept})
             if is_vlm and (train_vision or train_projector):
                 vision_owner, _attr, vision_path, vision_module = _resolve_vision_group(model)
