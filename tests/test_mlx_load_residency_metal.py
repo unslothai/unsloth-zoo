@@ -594,6 +594,56 @@ def test_staged_rows_match_stock_once_filled(tmp_path, kind, monkeypatch):
         np.testing.assert_array_equal(_bits(actual), _bits(reference))
 
 
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_tree_reader_stages_and_recovers(tmp_path, monkeypatch, interrupt):
+    import socket
+
+    from unsloth_zoo.mlx import nax
+
+    name, module = _table("sharded_quantized")
+    model = _lazy_copy(lambda: _holder(name, module), str(tmp_path))
+    monkeypatch.setattr(zoo_offload, "_stages_lookups", lambda _: True)
+    monkeypatch.setattr(zoo_offload, "_prefers_advised", lambda _: True)
+    monkeypatch.setattr(nax, "nax_available", lambda: False)
+    monkeypatch.setattr(zoo_offload.STAGED_FILLS, "decode", True, raising = False)
+    offload_ple(model, str(tmp_path), 1.0)
+    table = _site(model, name)
+    reader = table._tree_reader
+    ids = mx.array([[7, 701, 301, 7, 552, 990, 101, 492, 217, 339, 621, 301]], mx.int64)
+    for shift in (0, 2, 4, 6):
+        x = ids + shift
+        out, fill = table._staged(x[:, :-1], submitted = x)
+        assert reader.lock.locked() == (shift != 6)
+        assert not np.isin(x.tolist(), table._cache.ids).any()
+        if shift == 0:
+            _, busy = table._staged(x[:, :10], submitted = x)
+            assert not np.isin(x.tolist(), table._cache.ids).any()
+            busy.abandon()
+            fill.abandon()
+            assert not np.isin(x.tolist(), table._cache.ids).any()
+        elif shift == 4 and interrupt:
+            def cancel(sock, size):
+                sock.recv(1)
+                raise KeyboardInterrupt
+            monkeypatch.setattr(zoo_offload, "_receive_exactly", cancel)
+            with pytest.raises(KeyboardInterrupt):
+                fill()
+            fill.abandon()
+        else:
+            if shift == 4:
+                reader.sock.shutdown(socket.SHUT_RD)
+            fill()
+            np.testing.assert_array_equal(_bits(out), _bits(module(x[:, :-1])))
+            assert np.isin(x[:, :-1].tolist(), table._cache.ids).all()
+            if shift == 2:
+                mixed = mx.where(mx.arange(x.size)[None, :] % 5 == 1, x, x + 1)
+                out, fill = table._staged(mixed[:, :-1], submitted = mixed)
+                assert reader.lock.locked()
+                fill()
+                np.testing.assert_array_equal(_bits(out), _bits(module(mixed[:, :-1])))
+        assert not reader.lock.locked() and reader.disabled == (shift >= 4)
+
+
 def test_staged_rows_read_before_are_read_on_the_filling_thread(tmp_path, monkeypatch):
     monkeypatch.setattr(zoo_offload.sys, "platform", "linux")
     name, module = _table("sharded_quantized")
