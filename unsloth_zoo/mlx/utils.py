@@ -11120,10 +11120,7 @@ def _vlm_batch_family(batch, symbolic_axes=None):
             # attribute inspection sees, letting the two walks see different items.
             if issubclass(node_type, tuple) and node_type is not tuple:
                 return ("unstable_const", _vlm_family_type_tag(node_type))
-            # mlx >= 0.33 (ml-explore/mlx#5113) gives tuples their own compile
-            # key identifier, so [x] and (x,) trace separately; tag the kind so
-            # one family never spans two traces. Older mlx merged them, where
-            # the finer split only costs a spare planned family.
+            # mlx >= 0.33 traces [x] and (x,) separately (ml-explore/mlx#5113).
             is_list = issubclass(node_type, list)
             walk = list.__iter__(node) if is_list else tuple.__iter__(node)
             return ("list" if is_list else "tuple",) + tuple(

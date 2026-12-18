@@ -516,8 +516,7 @@ def test_vlm_family_invariant_against_live_mx_compile_traces():
         ("merge", {"flag": True, "x": ids}, {"flag": 1, "x": ids}),
         ("merge", {"x": ids, "t": _LyingList([1])}, {"x": ids, "t": [1]}),
         ("split", {"x": ids, "y": 1}, {"y": 1, "x": ids}),
-        # mlx >= 0.33 keys tuples apart from lists (ml-explore/mlx#5113); older
-        # mlx shares one trace, so only the family split is version independent.
+        # Traces differ only on mlx >= 0.33 (ml-explore/mlx#5113).
         ("kind", {"x": [ids, 1]}, {"x": (ids, 1)}),
         ("split", {"x": mx.zeros((2, 4), dtype=mx.int32)},
                   {"x": mx.zeros((2, 5), dtype=mx.int32)}),
