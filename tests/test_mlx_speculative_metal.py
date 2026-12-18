@@ -2133,7 +2133,7 @@ def test_off_the_invariant_hold_warm_up_checks_each_tree_width(monkeypatch, held
     monkeypatch.setattr(S, "_warm_tree_transitions", transitions)
     monkeypatch.setattr(I, "_LANE_LOW_ROWS", 4)
     warm = Mock(lm = lm, _rows = [Mock()], _stream = mx.default_stream(mx.gpu))
-    S._warm_trees(warm, drafter, lambda _: 1.0, False)
+    S._warm_trees(warm, drafter, lambda _: 1.0)
     assert checked == ([4] if held else [3, 8, 16])
     transitions.assert_called_once_with(warm, (3, 8, 16) if held else (3, 8), False)
 
@@ -2166,7 +2166,7 @@ def test_pathsum_tree_budget_keeps_the_widths_that_match(pathsum_engine, monkeyp
     monkeypatch.setattr(S, "_warm_tree_transitions", transitions)
     monkeypatch.setattr(I, "_LANE_LOW_ROWS", cutoff)
     warm = Mock(lm = pathsum_engine.lm, _rows = [row], _stream = pathsum_engine._stream)
-    S._warm_trees(warm, drafter, lambda _: 1.0, I._verify_nax_gpu())
+    S._warm_trees(warm, drafter, lambda _: 1.0)
     transitions.assert_called_once_with(warm, (8,), sized)
     assert checked == ([4, 8, 16] if cutoff == 4 else [4, 16])
     assert {call.args[0].tree for call in warm._round.call_args_list} == {8}
@@ -3658,6 +3658,46 @@ def test_a_sized_qwen4_tree_narrowed_inside_its_verify_verifies_as_the_narrower_
             inference.tree_commit(transaction, run, path)
             inference.tree_commit(narrowed, chain, path)
             assert _qwen4_held_alike(run, chain, 0.0), rows
+
+
+def test_sized_tree_warmup_prices_and_settles_without_device_queries(monkeypatch):
+    from contextlib import nullcontext
+    from mlx_vlm.models import cache
+    from unsloth_zoo.mlx import generate, inference as I, speculative as S
+
+    output = SimpleNamespace(logits=mx.zeros((1, 1, 2)), hidden_states=[None])
+    lm = Mock(return_value=output, _unsloth_tree_verify=True)
+    drafter = SimpleNamespace(max_depth=7, trained_depth=7, extended_depth=7,
+                              tree_widths=(3, 4, 5, 8), sized_trees=True, fast_verify=False)
+    lm._unsloth_warm_drafter = lambda: drafter
+    engine = Mock(lm=lm, _exact=False, _invariant=True, _rows=[Mock()], _stream=mx.default_stream(mx.gpu))
+    monkeypatch.setattr(S, "SpeculativeEngine", lambda *_: engine)
+    monkeypatch.setattr(S, "_warm_tree_transitions", lambda *_: None)
+    monkeypatch.setattr(I, "_tree_rows_exact", lambda _: False)
+    monkeypatch.setattr(I, "tree_verify_matches", lambda *_: True)
+    monkeypatch.setattr(I, "fast_verify_enabled", lambda _: True)
+    forbid = Mock(side_effect=AssertionError("sized tree policy queried the device"))
+    monkeypatch.setattr(I, "_verify_nax_gpu", forbid)
+    monkeypatch.setattr(I, "lane_tile_rows", forbid)
+    monkeypatch.setattr(I.nax, "_gpu_generation", forbid)
+    monkeypatch.setattr(I.nax, "_nax_gpu", forbid)
+    monkeypatch.setattr(I.nax, "nax_available", forbid)
+    monkeypatch.setattr(mx, "device_info", forbid)
+    monkeypatch.setattr(generate, "generation_mode", lambda *_args, **_kwargs: nullcontext())
+    monkeypatch.setattr(cache, "make_prompt_cache", lambda _: [])
+
+    S.warm_speculative_rounds(SimpleNamespace(language_model=lm))
+    budget = drafter.tree_budget
+    expected = {3: 1.0, 4: 1.06, 5: 1.12, 8: 1.30}
+    assert budget.prior_work == pytest.approx(expected)
+    assert budget._prices == pytest.approx(expected)
+    for priced in (1, 2):
+        budget.reply_round(object())
+        budget.observe(4, (), 0.025)
+        assert budget.samples[4] == priced - 1
+        budget.observe(4, (), 0.020)
+        assert budget.samples[4] == priced
+    forbid.assert_not_called()
 
 
 def test_load_warms_a_qwen4_drafters_sized_tree_widths(qwen4, monkeypatch):
