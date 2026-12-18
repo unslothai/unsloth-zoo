@@ -360,8 +360,9 @@ def test_reloaded_adapters_with_per_module_ranks_accept_the_top_level_settings()
     attn = model.model.layers[0].self_attn
     attn.v_proj = LoRALinear.from_base(attn.v_proj.linear, r=8, scale=2.0)
     _peft(model, lora_alpha=16)
+    # Dropout is still checked across modules.
     with pytest.raises(TypeError, match="already has LoRA adapters"):
-        FastMLXModel.get_peft_model(model, r=2, lora_alpha=16, use_gradient_checkpointing=False)
+        _peft(model, lora_dropout=0.1)
 
 
 @pytest.mark.parametrize("narrower", [
@@ -397,3 +398,24 @@ def test_kept_adapters_with_layer_wrapped_tensors_refuse_another_rank():
         wrapper.lora_a, wrapper.lora_b = a, b
     with pytest.raises(TypeError, match="already has LoRA adapters"):
         FastMLXModel.get_peft_model(model, r=8, lora_alpha=32, use_gradient_checkpointing=False)
+
+
+def test_reloaded_patterned_adapters_without_a_top_level_pair_are_accepted():
+    from mlx_lm.tuner.lora import LoRALinear
+
+    model = _as_reloaded(_peft(llama.Model(llama.ModelArgs(**ARGS)), target_modules=["q_proj", "v_proj"]))
+    for layer in model.model.layers:
+        attn = layer.self_attn
+        attn.q_proj = LoRALinear.from_base(attn.q_proj.linear, r=4, scale=4.0)
+        attn.v_proj = LoRALinear.from_base(attn.v_proj.linear, r=8, scale=1.0)
+    FastMLXModel.get_peft_model(
+        model, r=8, lora_alpha=16, target_modules=["q_proj", "v_proj"], use_gradient_checkpointing=False,
+    )
+
+
+def test_kept_float16_scale_arrays_do_not_make_a_float32_base_float16():
+    model = _as_reloaded(_peft(llama.Model(llama.ModelArgs(**ARGS))))
+    model.model.layers[0].self_attn.q_proj.scale = mx.full((1,), 4.0, dtype=mx.float16)
+    model._unsloth_full_state_modules = {"model.embed_tokens": "modules_to_save"}
+    model = _peft(model)
+    assert model.model.embed_tokens(mx.array([[1]])).dtype == mx.float32

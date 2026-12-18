@@ -545,10 +545,10 @@ def _raise_on_kept_adapter_mismatch(modules, lora_config):
         return ((rank is None or rank == requested[0])
                 and (scale is None or math.isclose(scale, wanted, rel_tol=1e-5)))
 
-    # An imported adapter with rank_pattern / alpha_pattern keeps several (r, scale) pairs; the request names the
-    # top-level one, so it need only match one of them.
+    # An imported adapter with rank_pattern / alpha_pattern keeps several (r, scale) pairs, and none need equal the
+    # top-level pair the request names, so only a single-pair adapter is checked for rank and scale.
     mixed = len({(rank, scale) for rank, scale, _dora, _dropout, _wanted in kept}) > 1
-    if (mixed and not any(same_rank_scale(rank, scale, wanted) for rank, scale, _d, _p, wanted in kept)) or any(
+    if any(
         (not mixed and not same_rank_scale(rank, scale, wanted))
         or dora != requested[2]
         or (dropout is not None and not math.isclose(dropout, requested[3], abs_tol=1e-6))
@@ -11670,10 +11670,12 @@ class FastMLXModel:
             names = {id(module): name for name, module in modules.items()}
             # The base's dtype, not the kept adapters' (a float16 adapter can sit on a float32 base).
             import mlx.core as mx
-            from .utils import collect_mlx_lora_adapter_tensors
-            adapter_keys = set(collect_mlx_lora_adapter_tensors(model))
+            # Under a kept wrapper only its base (`linear` / `conv` / `embedding`) is base model.
+            wrapper_prefixes = tuple(f"{name}." for name, _module in kept)
+            base_prefixes = tuple(f"{p}{base}." for p in wrapper_prefixes for base in ("linear", "conv", "embedding"))
             float16_model = any(
-                v.dtype == mx.float16 for k, v in mlx.utils.tree_flatten(model.parameters()) if k not in adapter_keys
+                v.dtype == mx.float16 for k, v in mlx.utils.tree_flatten(model.parameters())
+                if not k.startswith(wrapper_prefixes) or k.startswith(base_prefixes)
             )
             for path, origin in dict(getattr(model, "_unsloth_full_state_modules", None) or {}).items():
                 module = modules.get(path)
