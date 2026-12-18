@@ -686,7 +686,7 @@ def test_dequant_export_refuses_unsupported_expert_layouts(tmp_path, monkeypatch
     model, tokenizer = _qlora(folder, "nf4", target_modules = ["q_proj", "gate_proj", "up_proj", "down_proj"])
     layer = next((m for m in model.modules() if type(m) is ParamWrapper), None)
     if layer is None:
-        pytest.skip("transformers 4.x keeps per-expert Linear layers")
+        pytest.skip(reason = "transformers 4.x keeps per-expert Linear layers, so there is no stacked bank to refuse")
     monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
     if layout == "disabled_adapter":
         layer.enable_adapters(False)
