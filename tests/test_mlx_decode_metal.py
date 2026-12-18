@@ -3458,7 +3458,7 @@ def test_folded_lane_projection_matches_separate_preparation(monkeypatch):
         assert calls.count((rows, group)) == (2 if (rows, group) == bad else 3)
 
 
-def _inkling2_loop_model(looped = True):
+def _inkling2_submit_lm(looped = True):
     cfg_mod = pytest.importorskip("mlx_vlm.models.inkling2.config")
     lang_mod = pytest.importorskip("mlx_vlm.models.inkling2.language")
     cfg = cfg_mod.TextConfig(
@@ -3476,7 +3476,7 @@ def _inkling2_loop_model(looped = True):
 
 
 def test_inkling2_decode_submit_matches_stock_and_cadence(monkeypatch):
-    lm, lang = _inkling2_loop_model(looped = True); model = lm.model
+    lm, lang = _inkling2_submit_lm(looped = True); model = lm.model
     t1, t2 = mx.array([[7]], mx.int32), mx.array([[3, 11]], mx.int32)
     ref_cache = lm.make_cache(); ref_pre = model(t2, cache = ref_cache, skip_final_norm = True)
     ref_t1, ref_caps = model(t1, cache = ref_cache, skip_final_norm = False, capture_layer_ids = [1, 5, 8])
@@ -3500,8 +3500,8 @@ def test_inkling2_decode_submit_matches_stock_and_cadence(monkeypatch):
 
 
 def test_inkling2_decode_submit_scope_guards_and_restore(monkeypatch):
-    looped, lang = _inkling2_loop_model(looped = True)[0].model, _inkling2_loop_model(looped = True)[1]
-    for target in (_inkling2_loop_model(looped = False)[0].model, _inkling2_loop_model(looped = True)[0].model.train()):
+    looped, lang = _inkling2_submit_lm(looped = True)[0].model, _inkling2_submit_lm(looped = True)[1]
+    for target in (_inkling2_submit_lm(looped = False)[0].model, _inkling2_submit_lm(looped = True)[0].model.train()):
         with decode.exact_inkling2_decode_submit(target): assert type(target) is lang.TextModel
     monkeypatch.setenv("UNSLOTH_MLX_INKLING2_DECODE_SUBMIT", "0")
     with decode.exact_inkling2_decode_submit(looped): assert type(looped) is lang.TextModel
