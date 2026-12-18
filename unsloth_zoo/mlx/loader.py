@@ -571,8 +571,9 @@ def _uncovered_language_targets(model, target_modules, finetune_last_n_layers=No
     return sorted(set(missing)), matched
 
 
-def _uncovered_targets(roots, target_modules, skip_subtrees=(), *, exact=False, with_matched=False):
-    specs = _mlx_lora_type_specs()
+def _uncovered_targets(roots, target_modules, skip_subtrees=(), *, exact=False, with_matched=False,
+                       include_convolutions=False):
+    specs = _mlx_lora_type_specs(include_convolutions=include_convolutions)
     missing, matched = set(), 0
     for root in roots:
         modules = dict(root.named_modules())
@@ -595,19 +596,22 @@ def _uncovered_targets(roots, target_modules, skip_subtrees=(), *, exact=False, 
     return (sorted(missing), matched) if with_matched else sorted(missing)
 
 
-def _default_paths_under_kept_bases(module, attention, mlp, skip_subtrees=()):
-    """The tower's role-selected paths as a fresh call sees them: roles are read from layer names, and a kept wrapper
-    hides its projection's name behind `linear`, so each wrapper is swapped for its base while reading."""
+def _read_without_kept_wrappers(module, read):
+    """Call ``read()`` with every kept wrapper under ``module`` swapped for its base: roles are read from layer names
+    and siblings, and a wrapper hides its projection behind `linear` / `conv`, so a fresh call's view is the bare one."""
     swapped = []
     try:
         for name, child in list(module.named_modules()):
-            base = getattr(child, "linear", None) if type(child).__name__.startswith(("LoRA", "DoRA")) else None
-            if name and base is not None:
+            if not name or not type(child).__name__.startswith(("LoRA", "DoRA")):
+                continue
+            base = next((getattr(child, attr) for attr in ("linear", "conv", "embedding")
+                         if getattr(child, attr, None) is not None), None)
+            if base is not None:
                 parent_path, _dot, leaf = name.rpartition(".")
                 parent = _navigate(module, parent_path) if parent_path else module
                 _set_child(parent, leaf, base)
                 swapped.append((parent, leaf, child))
-        return set(_vision_projection_paths(module, attention, mlp, skip_subtrees=skip_subtrees))
+        return read()
     finally:
         for parent, leaf, child in reversed(swapped):
             _set_child(parent, leaf, child)
@@ -11487,7 +11491,9 @@ class FastMLXModel:
                 language_missing, language_matched = _uncovered_language_targets(
                     language, requested, finetune_last_n_layers,
                     layer_keys=(
-                        _language_layer_keys(language, finetune_attention_modules, finetune_mlp_modules)
+                        _read_without_kept_wrappers(language, lambda: _language_layer_keys(
+                            language, finetune_attention_modules, finetune_mlp_modules,
+                        ))
                         if targets_defaulted else None
                     ),
                 )
@@ -11520,13 +11526,15 @@ class FastMLXModel:
                     # The tower pass adapts each named (or, by default, each role-selected) projection.
                     nested = [attr for owner, attr, _p, _m in projector if owner is vision_module]
                     wanted = (
-                        _default_paths_under_kept_bases(
-                            vision_module, finetune_attention_modules, finetune_mlp_modules, nested,
-                        )
+                        set(_read_without_kept_wrappers(vision_module, lambda: _vision_projection_paths(
+                            vision_module, finetune_attention_modules, finetune_mlp_modules, skip_subtrees=nested,
+                        )))
                         if targets_defaulted else requested
                     )
+                    # The default tower walk also adapts pointwise convolutions.
                     vision_missing, vision_matched = _uncovered_targets(
                         [vision_module], wanted, nested, exact=targets_defaulted, with_matched=True,
+                        include_convolutions=targets_defaulted,
                     )
                     # Each enabled tower must select something, as the fresh tower pass requires.
                     if vision_matched == 0:

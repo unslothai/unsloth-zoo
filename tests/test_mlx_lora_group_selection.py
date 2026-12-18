@@ -824,3 +824,24 @@ def test_reloaded_adapters_refuse_targets_that_miss_the_vision_tower():
     object.__delattr__(model, "_unsloth_mlx_peft_request")
     with pytest.raises(ValueError, match="train_vision"):
         _peft(model, target_modules=["q_proj"], train_vision=True)
+
+
+def test_reloaded_pointwise_vision_adapters_accept_the_same_request():
+    import mlx.nn as nn
+
+    tower = _build({"project": nn.Conv2d(4, 8, 1), "spatial": nn.Conv2d(4, 8, 3)})
+    model = _peft(_vlm(tower=tower), finetune_vision_layers=True)
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    _peft(model, finetune_vision_layers=True)
+
+
+def test_reloaded_partial_mixer_adapters_refuse_the_default_language_request():
+    block = {"mixer": {"qkv": (HIDDEN, HIDDEN * 3), "proj": (HIDDEN, HIDDEN)}}
+    assert _adapters(_peft(_vlm(decoder=[block] * 2)), "language_model") == [
+        "model.layers.0.mixer.proj", "model.layers.0.mixer.qkv",
+        "model.layers.1.mixer.proj", "model.layers.1.mixer.qkv",
+    ]
+    model = _peft(_vlm(decoder=[block] * 2), target_modules=["qkv"])
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    with pytest.raises(TypeError, match="mixer.proj"):
+        _peft(model)
