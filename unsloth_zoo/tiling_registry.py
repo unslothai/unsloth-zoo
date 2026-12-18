@@ -633,9 +633,8 @@ pass
 
 
 def _tile_record_sinks(module):
-    """Where a recorded submodule output of this call lands, as [(holder, key)] with holder[key] a list or tuple:
-    transformers 5.x's active collector, transformers 4.x capture wrappers assigned to `module`'s submodules for this
-    model call, and Unsloth's per-call router recorder hooks (gpt-oss) recording this thread."""
+    """[(holder, key, len)] where this call's recorded outputs land: transformers 5.x's collector, 4.x capture wrappers,
+    Unsloth's gpt-oss router recorder."""
     from unsloth_zoo.block_swap_layer_major import _capture_collector, _capture_wrapper_vars
     sinks = []
     collected = _capture_collector()
@@ -665,9 +664,8 @@ def _tile_record_sinks(module):
 
 
 def _join_tile_records(sinks, rows):
-    """Output recording appends a submodule's output each time it runs, so a tiled MoE block's router added one
-    [tile_rows, E] router_logits entry per tile instead of one [rows, E] per layer. Join each call's per-tile records
-    back in row order (entries that do not split the call's rows are left as they are)."""
+    """Recording appends per router call, so a tiled block left one [tile_rows, E] entry per tile: join them back into
+    one [rows, E] per layer, in row order."""
     for holder, key, start in sinks:
         records = holder.get(key, ())
         new = list(records[start:])
