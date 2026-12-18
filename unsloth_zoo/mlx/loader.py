@@ -523,15 +523,13 @@ def _raise_on_kept_adapter_mismatch(modules, lora_config):
         scale = getattr(module, "scale", None)
         kept.add((
             rank,
-            None if scale is None else round(_coerce_mlx_lora_scale(scale), 6),
+            None if scale is None else _coerce_mlx_lora_scale(scale),
             type(module).__name__.startswith("DoRA"),
         ))
-    requested = (
-        lora_config["rank"], round(float(lora_config["scale"]), 6), lora_config["use_dora"],
-    )
+    requested = (lora_config["rank"], float(lora_config["scale"]), lora_config["use_dora"])
     if any(
         (rank is not None and rank != requested[0])
-        or (scale is not None and scale != requested[1])
+        or (scale is not None and not math.isclose(scale, requested[1], rel_tol=1e-5))
         or dora != requested[2]
         for rank, scale, dora in kept
     ):
@@ -11382,8 +11380,10 @@ class FastMLXModel:
             _raise_on_kept_adapter_mismatch([module for _name, module in kept], lora_config)
             if qat_scheme not in (None, False):
                 from .qat import validate_mlx_qat_targets
+                # Every kept wrapper must be one QAT can simulate (a LoRALinear over a quantized linear).
+                from mlx_lm.tuner.lora import LoRALinear
                 validate_mlx_qat_targets(
-                    [(name, module.linear) for name, module in kept if hasattr(module, "linear")],
+                    [(name, module.linear if isinstance(module, LoRALinear) else module) for name, module in kept],
                     qat_scheme,
                 )
 
@@ -11399,16 +11399,26 @@ class FastMLXModel:
             if _cpt_full_specs:
                 model._unsloth_cpt_full_module_weight_keys = _full_module_weight_keys(model, _cpt_full_specs)
             kept_full = set(getattr(model, "_unsloth_cpt_full_module_weight_keys", None) or ())
+            import mlx.utils
+            trained_before = [k for k, _v in mlx.utils.tree_flatten(model.trainable_parameters())]
             model.freeze()
             model.unfreeze(keys=["lora_a", "lora_b"], strict=False)
             _unfreeze_dora_magnitudes(model)
             _unfreeze_full_modules(_cpt_full_specs)
+            modules = dict(model.named_modules())
             if kept_full and not _cpt_full_specs:
-                modules = dict(model.named_modules())
                 for key in kept_full:
                     module = modules.get(key.rpartition(".")[0])
                     if module is not None:
                         module.unfreeze(keys=[key.rpartition(".")[2]], recurse=False)
+            # Reloaded PEFT full-state modules: modules_to_save always train, the rest only if they trained before.
+            from .utils import _full_state_base_module
+            for path, origin in dict(getattr(model, "_unsloth_full_state_modules", None) or {}).items():
+                module = modules.get(path)
+                if module is not None and (
+                    origin == "modules_to_save" or any(k.startswith(f"{path}.") for k in trained_before)
+                ):
+                    (module if origin == "modules_to_save" else _full_state_base_module(module)).unfreeze()
         elif is_vlm:
             # Decide, and refuse, before anything is modified.
             _vlm_group_lora(

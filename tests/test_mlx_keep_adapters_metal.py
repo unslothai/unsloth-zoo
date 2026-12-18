@@ -169,3 +169,33 @@ def test_kept_qat_adapters_accept_the_same_request_again():
     model = _peft(_peft(model, qat_scheme="int4"), qat_scheme="int4")
     assert all(getattr(m, "_unsloth_mlx_qat_active", False)
                for _n, m in model.named_modules() if type(m).__name__ == "LoRALinear")
+
+
+def test_kept_float32_per_expert_scales_match_their_own_settings():
+    mixtral = pytest.importorskip("mlx_lm.models.mixtral")
+    args = dict(ARGS, model_type="mixtral", num_local_experts=4, num_experts_per_tok=2, num_key_value_heads=4)
+    config = dict(r=8, lora_alpha=128, use_rslora=True, use_gradient_checkpointing=False)
+    model = FastMLXModel.get_peft_model(mixtral.Model(mixtral.ModelArgs(**args)), **config)
+    for _n, module in model.named_modules():
+        if type(module).__name__ == "LoRASwitchLinear":
+            module.scale = mx.full((4, 1, 1), float(module.scale), dtype=mx.float32)
+    FastMLXModel.get_peft_model(model, **config)
+
+
+def test_kept_peft_full_state_modules_train_again():
+    model = _peft(llama.Model(llama.ModelArgs(**ARGS)))
+    model._unsloth_full_state_modules = {"lm_head": "modules_to_save"}
+    model.freeze()
+    model = _peft(model)
+    assert "lm_head.weight" in dict(tree_flatten(model.trainable_parameters()))
+
+
+def test_kept_embedding_adapters_refuse_qat():
+    from mlx_lm.tuner.lora import LoRAEmbedding
+
+    model = llama.Model(llama.ModelArgs(**ARGS))
+    nn.quantize(model, group_size=32, bits=4)
+    model = _peft(model)
+    model.model.embed_tokens = LoRAEmbedding.from_base(model.model.embed_tokens, r=4, scale=4.0)
+    with pytest.raises(ValueError, match="quantized LoRA targets"):
+        _peft(model, qat_scheme="int4")
