@@ -169,8 +169,8 @@ def _second_adapter(model):
                                                trainable_token_indices = {"lm_head": [20, 21]}))
 
 
-@pytest.mark.parametrize("case", ["disabled", "two_active", "repeated_rows", "bias", "hook", "merged",
-                                  "label_smoothing"])
+@pytest.mark.parametrize("case", ["disabled", "two_active", "repeated_rows", "bias", "hook", "backward_hook",
+                                  "merged", "label_smoothing"])
 def test_heads_it_cannot_score_exactly_keep_their_forward(case, monkeypatch):
     tokens = [3, 7, 3] if case == "repeated_rows" else TOKENS
     model, head = _model(False, tokens = tokens)
@@ -190,6 +190,8 @@ def test_heads_it_cannot_score_exactly_keep_their_forward(case, monkeypatch):
                                                                 requires_grad = False)
     elif case == "hook":
         head.register_forward_hook(lambda module, args, out: out)
+    elif case == "backward_hook":
+        head.register_full_backward_hook(lambda module, grad_input, grad_output: None)
     elif case == "merged":
         head.token_adapter.merge()
     hidden, labels = _inputs()

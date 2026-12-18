@@ -1338,7 +1338,8 @@ def trainable_tokens_head_parts(lm_head):
     if min(rows) < -weight.shape[0] or max(rows) >= weight.shape[0]:
         return None
     for module in (lm_head, adapter, base):
-        if (module._forward_hooks or module._forward_pre_hooks or "forward" in vars(module)
+        if (module._forward_hooks or module._forward_pre_hooks or module._backward_hooks
+                or module._backward_pre_hooks or "forward" in vars(module)
                 or getattr(module, "_hf_hook", None) is not None or getattr(module, "_is_fsdp_managed_module", False)):
             return None
     index = torch.tensor([r % weight.shape[0] for r in rows], dtype = torch.long, device = weight.device)
