@@ -331,8 +331,7 @@ def get_quant_type(config):
     if quant_config:
         if isinstance(quant_config, dict):
             return quant_config.get('quant_method', None)
-        # A config object (BitsAndBytesConfig, TorchAoConfig, ...) holds the method as an enum; its value is the
-        # same string a checkpoint's config.json stores, and unlike the enum it hashes like that string.
+        # Config objects store an enum; return its str value so set / dict lookups match config.json's string.
         quant_method = getattr(quant_config, 'quant_method', None)
         return getattr(quant_method, 'value', quant_method)
     return None
