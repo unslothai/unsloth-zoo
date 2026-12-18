@@ -763,3 +763,23 @@ def test_reloaded_vision_adapters_refuse_an_uncovered_tower_projection():
     with pytest.raises(TypeError, match="fc1"):
         _peft(model, target_modules=["wqkv", "fc1"], **kwargs)
     _peft(model, target_modules=["wqkv"], **kwargs)
+
+
+def test_reloaded_adapters_refuse_a_partly_covered_projector():
+    from mlx_lm.tuner.lora import LoRALinear
+
+    model = _peft(_vlm(tower=_tower(merger=_GLM_MERGER)), train_vision=True, train_projector=True)
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    _peft(model, train_vision=True, train_projector=True)
+    merger = model.vision_tower.merger
+    merger.gate_proj = merger.gate_proj.linear
+    with pytest.raises(TypeError, match="gate_proj"):
+        _peft(model, train_vision=True, train_projector=True)
+    assert isinstance(merger.proj, LoRALinear)
+
+
+def test_reloaded_adapters_refuse_a_vision_tower_they_cannot_find():
+    model = _peft(_vlm(tower_attr="itok_upsampler"))
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    with pytest.raises(ValueError, match="train_vision=True"):
+        _peft(model, train_vision=True)

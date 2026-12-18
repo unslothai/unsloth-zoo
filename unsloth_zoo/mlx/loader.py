@@ -569,7 +569,7 @@ def _uncovered_targets(roots, target_modules, skip_subtrees=()):
                 continue
             if not _is_mlx_lora_base(module, specs):
                 continue
-            parent = modules.get(name.rpartition(".")[0]) if "." in name else None
+            parent = modules.get(name.rpartition(".")[0]) if name else None
             if parent is not None and type(parent).__name__.startswith(("LoRA", "DoRA")):
                 continue
             if _lora_name_matches_target(name, target_modules) and _adaptable(root, name):
@@ -11448,10 +11448,21 @@ class FastMLXModel:
                 missing += sorted(_cpt_lm_head_keys - {name for name, _module in kept})
             if is_vlm and (train_vision or train_projector):
                 vision_owner, _attr, vision_path, vision_module = _resolve_vision_group(model)
+                # The same refusals a fresh call makes for a group it cannot find.
+                if train_vision and vision_module is None:
+                    _raise_vision_unresolved(vision_flag, model)
                 projector = (
                     _resolve_projector_group(model, vision_owner, vision_module, vision_path)
                     if train_projector else []
                 )
+                if train_projector and not projector:
+                    _raise_projector_unresolved(model, vision_path, vision_module)
+                # The projector pass adapts every linear in each connector.
+                missing += [
+                    f"{path}.{name}" if name else path
+                    for _owner, _attr, path, module in projector
+                    for name in _uncovered_targets([module], None)
+                ]
                 vision_path = vision_path if train_vision else None
                 for flag, path in ((vision_flag, vision_path), ("train_projector", projector[0][2] if projector else None)):
                     if path and not any(name == path or name.startswith(f"{path}.") for name, _module in kept):
