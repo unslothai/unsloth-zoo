@@ -4190,6 +4190,11 @@ def save_pretrained_gguf(self, save_directory, tokenizer = None, quantization_me
             "Export locally, then upload the GGUF files with huggingface_hub."
         )
 
+    if str(kwargs.get("save_method") or "").lower() == "lora":
+        raise NotImplementedError(
+            "Unsloth (CPU): save_pretrained_gguf(save_method = 'lora') is not supported on CPU and would write the merged model. "
+            "Save the adapter with save_pretrained_merged(save_method = 'lora'), then convert it with llama.cpp's convert_lora_to_gguf.py."
+        )
     methods = [quantization_method] if isinstance(quantization_method, str) else list(quantization_method)
     # Unsloth's GGUF aliases, as on the GPU save path.
     aliases = {"not_quantized": "bf16", "fast_quantized": "q8_0", "quantized": "q4_k_m", "none": "q8_0"}
