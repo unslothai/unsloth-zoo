@@ -1012,9 +1012,13 @@ pass
 
 def _isolate_vllm_decorated_class(owner, cls, before, bases, wrapper_cls):
     """Move vLLM's in-place `support_torch_compile` edits of `cls` onto a private subclass, so `cls` stays trainable."""
+    # An assigned `__new__` cannot be deleted again: CPython then hands the class's arguments on to
+    # `object.__new__`, which rejects them. vLLM >= 0.35 `stub_base_model` sets one that builds the class
+    # as usual outside its stub, so it stays on `cls`.
     mutated = {
         key: value for key, value in cls.__dict__.items()
         if key not in _CLASS_DICT_SKIP and (key not in before or before[key] is not value)
+        and not (key == "__new__" and key not in before)
     }
     added_base = cls.__bases__ != bases
     if not mutated and not added_base:

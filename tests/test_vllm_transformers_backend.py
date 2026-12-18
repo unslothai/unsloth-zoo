@@ -150,6 +150,33 @@ def test_isolate_vllm_decorated_class_restores_transformers_class():
     assert private.forward.__code__ is ToyModel.forward.__code__
 
 
+def test_isolate_keeps_a_new_vllm_assigned():
+    # vLLM 0.35 stub_base_model assigns __new__ on the decorated base model class while the engine builds it.
+    vllm_utils = _vllm_utils()
+
+    class ToyModel(torch.nn.Module):
+        def __init__(self, scale = 2.0):
+            super().__init__()
+            self.scale = scale
+
+    class Owner(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = ToyModel(3.0)
+
+    owner = Owner()
+    before, bases = dict(ToyModel.__dict__), ToyModel.__bases__
+    _fake_support_torch_compile(ToyModel)
+
+    def _new(cls, *args, **kwargs):
+        return object.__new__(cls)
+
+    ToyModel.__new__ = _new
+    vllm_utils._isolate_vllm_decorated_class(owner, ToyModel, before, bases, _Wrapper)
+    assert "_ignore_compile" not in ToyModel.__dict__
+    assert ToyModel(4.0).scale == 4.0
+
+
 def test_backend_class_isolation_patch_wraps_base():
     vllm_utils = _vllm_utils()
     base = pytest.importorskip("vllm.model_executor.models.transformers.base")
