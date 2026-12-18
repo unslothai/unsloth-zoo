@@ -14,9 +14,9 @@
 # You should have received a copy of the GNU Lesser General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Mega-cache of torch.compile artifacts (torch >= 2.7), exact torch/Triton/CUDA/GPU/transformers match only; loads
-never raise; UNSLOTH_MEGA_CACHE 0 disables, unset is on for POSIX (untrusted refused, fails closed), opt-in elsewhere
-as artifacts are executable; UNSLOTH_MEGA_CACHE_DIR sets root"""
+"""Mega-cache of torch.compile artifacts (torch >= 2.7), exact torch/Triton/CUDA/GPU/transformers and Unsloth /
+Unsloth Zoo source match only; loads never raise; UNSLOTH_MEGA_CACHE 0 disables, unset is on for POSIX (untrusted
+refused, fails closed), opt-in elsewhere as artifacts are executable; UNSLOTH_MEGA_CACHE_DIR sets root"""
 
 __all__ = [
     "megacache_is_enabled",
@@ -223,7 +223,106 @@ def _environment_fingerprint():
         fingerprint["unsloth_zoo"] = str(zoo_version)
     except Exception:
         pass
+    # Versions alone miss git / source installs that keep the version string: a bundle written by older Unsloth code
+    # would replay its compiles (and shape guards) in the upgraded code.
+    fingerprint["unsloth_source"] = _package_source_fingerprint("unsloth")
+    fingerprint["unsloth_zoo_source"] = _package_source_fingerprint("unsloth_zoo")
     return fingerprint
+pass
+
+
+# Per process: sources do not change under a running interpreter, and the bundle key is built on every load and save.
+_SOURCE_FINGERPRINTS = {}
+
+
+def _package_source_fingerprint(package):
+    """Version plus a digest of an installed package's .py sources, or None if it is not importable; never raises."""
+    if package not in _SOURCE_FINGERPRINTS:
+        try:
+            _SOURCE_FINGERPRINTS[package] = _compute_package_source_fingerprint(package)
+        except Exception:
+            _SOURCE_FINGERPRINTS[package] = None
+    return _SOURCE_FINGERPRINTS[package]
+pass
+
+
+def _package_directory(package):
+    module = sys.modules.get(package)
+    origin = getattr(module, "__file__", None) if module is not None else None
+    if origin is None:
+        # find_spec on a top-level name locates the package without importing it.
+        import importlib.util
+        spec = importlib.util.find_spec(package)
+        origin = getattr(spec, "origin", None) if spec is not None else None
+    if not origin or not os.path.isfile(origin):
+        return None
+    return os.path.dirname(os.path.realpath(origin))
+pass
+
+
+def _record_source_digest(package, directory):
+    """sha256 over the RECORD hashes of the package's .py files: one small read plus a stat per file instead of
+    hashing every source. None for editable installs, when the RECORD belongs to a different copy than the one
+    imported, or when a file's size no longer matches its RECORD entry (edited in place). Each file's mtime is mixed in
+    so a same-size edit in place (RECORD hash now stale) still moves the key."""
+    from importlib import metadata
+    distribution = metadata.distribution(package)
+    located = os.path.realpath(str(distribution.locate_file(f"{package}/__init__.py")))
+    if located != os.path.join(directory, "__init__.py"):
+        return None, None
+    record = distribution.read_text("RECORD") or ""
+    prefix = package + "/"
+    site = os.path.dirname(directory)
+    entries = []
+    for line in record.splitlines():
+        parts = line.rsplit(",", 2)
+        if len(parts) != 3 or not parts[0].startswith(prefix) or not parts[0].endswith(".py") or not parts[1]:
+            continue
+        try:
+            file_stat = os.stat(os.path.join(site, parts[0]))
+            if file_stat.st_size != int(parts[2]):
+                return distribution.version, None
+        except (OSError, ValueError):
+            return distribution.version, None
+        entries.append(f"{parts[0]},{parts[1]},{file_stat.st_mtime_ns}")
+    if not entries:
+        return distribution.version, None
+    return distribution.version, hashlib.sha256("\n".join(sorted(entries)).encode("utf-8")).hexdigest()[:32]
+pass
+
+
+def _walk_source_digest(directory):
+    """Editable / source checkouts: path, size and mtime of every .py (a stat walk; any edit or checkout moves the
+    mtime), not their contents, which would mean reading every source at model load."""
+    digest = hashlib.sha256()
+    for current, directories, files in os.walk(directory):
+        directories[:] = sorted(d for d in directories if d != "__pycache__" and not d.startswith("."))
+        for name in sorted(files):
+            if not name.endswith(".py"):
+                continue
+            path = os.path.join(current, name)
+            try:
+                file_stat = os.stat(path)
+            except OSError:
+                continue
+            relative = os.path.relpath(path, directory).replace(os.sep, "/")
+            digest.update(f"{relative}\0{file_stat.st_size}\0{file_stat.st_mtime_ns}\n".encode("utf-8"))
+    return digest.hexdigest()[:32]
+pass
+
+
+def _compute_package_source_fingerprint(package):
+    directory = _package_directory(package)
+    if directory is None:
+        return None
+    version, source = None, None
+    try:
+        version, source = _record_source_digest(package, directory)
+    except Exception:
+        pass
+    if source is None:
+        source = _walk_source_digest(directory)
+    return {"version": version, "source": source}
 pass
 
 
