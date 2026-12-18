@@ -11386,11 +11386,18 @@ class FastMLXModel:
         has_adapters = len(kept) > 0
         if has_adapters:
             _raise_on_kept_adapter_mismatch([module for _name, module in kept], lora_config)
-            if (not targets_defaulted and not _expand_all_linear
+            # Text models wrap exactly the all-linear expansion; a VLM's towers are chosen by flags instead.
+            if (not targets_defaulted and not (_expand_all_linear and is_vlm)
                     and isinstance(target_modules, (list, tuple, set, frozenset))):
                 kept_leaves = {name.rpartition(".")[2] for name, _module in kept}
-                model_leaves = {name.rpartition(".")[2] for name, _module in model.named_modules()}
+                # Modules inside a kept wrapper (its `linear` base) are not targets of their own.
+                inside = tuple(f"{name}." for name, _module in kept)
+                model_leaves = {
+                    name.rpartition(".")[2] for name, _module in model.named_modules()
+                    if not name.startswith(inside)
+                }
                 missing = sorted(set(target_modules) & model_leaves - kept_leaves)
+                missing += sorted(_cpt_lm_head_keys - {name for name, _module in kept})
                 if missing:
                     raise TypeError(
                         "Unsloth: Your model already has LoRA adapters. Your new parameters are different. "
@@ -11426,12 +11433,13 @@ class FastMLXModel:
             _unfreeze_dora_magnitudes(model)
             _unfreeze_full_modules(_cpt_full_specs)
             modules = dict(model.named_modules())
-            # Earlier full modules keep their own trainability: a frozen snapshot stays frozen.
-            if not _cpt_full_specs:
-                for key in kept_full & trained_before:
-                    owner, _dot, leaf = key.rpartition(".")
-                    if owner in modules:
-                        modules[owner].unfreeze(keys=[leaf], recurse=False)
+            # Earlier full modules and reloaded auxiliary tensors keep their own trainability: a frozen snapshot
+            # stays frozen.
+            reloaded = set(getattr(model, "_unsloth_reloaded_parameter_keys", None) or ())
+            for key in ((set() if _cpt_full_specs else kept_full) | reloaded) & trained_before:
+                owner, _dot, leaf = key.rpartition(".")
+                if owner in modules:
+                    modules[owner].unfreeze(keys=[leaf], recurse=False)
             # Reloaded PEFT full-state modules: modules_to_save always train, the rest only if their base did.
             from .utils import _full_state_base_module
             names = {id(module): name for name, module in modules.items()}

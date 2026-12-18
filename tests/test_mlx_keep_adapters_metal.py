@@ -242,3 +242,23 @@ def test_kept_adapters_repair_modules_built_without_init():
     model.model.layers[0].bare = bare
     model = _peft(model)
     assert hasattr(bare, "_no_grad")
+
+
+def test_kept_adapters_keep_reloaded_auxiliary_tensors_training():
+    model = _peft(llama.Model(llama.ModelArgs(**ARGS)))
+    model._unsloth_reloaded_parameter_keys = {"model.norm.weight"}
+    model.model.norm.unfreeze()
+    model = _peft(model)
+    assert "model.norm.weight" in dict(tree_flatten(model.trainable_parameters()))
+
+
+@pytest.mark.parametrize("targets", [["q_proj", "lm_head"], "all-linear"])
+def test_kept_adapters_refuse_uncovered_head_and_all_linear_targets(targets):
+    model = _peft(llama.Model(llama.ModelArgs(**ARGS)), target_modules=["q_proj"])
+    with pytest.raises(TypeError, match="no adapter yet"):
+        _peft(model, target_modules=targets)
+
+
+def test_kept_all_linear_adapters_accept_all_linear_again():
+    model = _peft(llama.Model(llama.ModelArgs(**ARGS)), target_modules="all-linear")
+    _peft(model, target_modules="all-linear")
