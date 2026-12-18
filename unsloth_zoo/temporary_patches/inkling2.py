@@ -31,6 +31,7 @@ __all__ = [
     "INKLING2_EXPERT_CLASSES",
     "INKLING2_DEQUANT_SCRATCH_FRACTION",
     "INKLING2_REPLAY_PIN_CAPABILITIES",
+    "INKLING2_EXPERT_CACHE_DEFAULT",
     "inkling2_residual_eager_unless_decode",
     "inkling2_block_residual_reference",
     "inkling2_block_residual_op",
@@ -42,6 +43,7 @@ __all__ = [
 # for bit.
 INKLING2_DEQUANT_SCRATCH_FRACTION = 0.025
 INKLING2_REPLAY_PIN_CAPABILITIES = ((8, 9),)
+INKLING2_EXPERT_CACHE_DEFAULT = True
 
 INKLING2_EXPERT_CLASSES = (
     ("transformers.models.inkling2.modeling_inkling2", "Inkling2Experts"),
@@ -64,6 +66,9 @@ def patch_inkling2_moe_experts():
         klass._unsloth_moe_fp32_reference = True
         klass._unsloth_dequant_scratch_fraction = INKLING2_DEQUANT_SCRATCH_FRACTION
         klass._unsloth_replay_pin_capabilities = INKLING2_REPLAY_PIN_CAPABILITIES
+        # 16-bit expert cache by default on Linux CUDA cards over 24 GB, budgeted after the first training steps from
+        # what gradient checkpointing left free (moe_expert_cache); UNSLOTH_MOE_EXPERT_CACHE=0 turns it off.
+        klass._unsloth_expert_cache_default = INKLING2_EXPERT_CACHE_DEFAULT
         if UNSLOTH_ENABLE_LOGGING:
             logger.info(f"Unsloth: {class_name} uses its own softcapped SwiGLU in the MoE backends.")
 
