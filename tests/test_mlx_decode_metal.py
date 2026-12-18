@@ -3742,11 +3742,11 @@ def test_fused_dynamic_conv_parity_and_compact_state(channels, num_heads, hidden
                     *[invoke(is_fused, xm, dm, cache = cache, mask = m, max_cat = mc) for xm, dm, m, mc in mcases]])
         assert not is_fused or (mx.eval(cache[1]) is None and mx.get_array_buffer_size(cache[1]) <= cache[1].nbytes * 2)
         with monkeypatch.context() as mp:
-            mp.setattr(layer, "static_weight", mx.broadcast_to(mx.array([[0.0], [1.0], [1.0 - 2.0 ** -13], [0.0]], mx.float32), (4, channels)))
+            mp.setitem(layer, "static_weight", mx.broadcast_to(mx.array([[0.0], [1.0], [1.0 - 2.0 ** -13], [0.0]], mx.float32), (4, channels)))
             c_cancel = inkling.ArraysCache(2)
             c_cancel[1] = mx.broadcast_to(mx.array([[[0.0], [1.0 + 2.0 ** -13], [-1.0]]], mx.float32), (1, 3, channels))
             res.append(invoke(is_fused, mx.zeros((1, 4, channels), mx.float32), mx.zeros((1, 4, hidden), mx.bfloat16 if quant else mx.float32), c_cancel, None))
-            mp.setattr(layer, "static_weight", mx.broadcast_to(mx.array([[1.0], [-1.0], [-1.0], [-1.0]], mx.bfloat16), (4, channels)))
+            mp.setitem(layer, "static_weight", mx.broadcast_to(mx.array([[1.0], [-1.0], [-1.0], [-1.0]], mx.bfloat16), (4, channels)))
             res.extend(invoke(is_fused, mx.full((1, t, channels), -0.0, mx.bfloat16), mx.zeros((1, t, hidden), mx.bfloat16)) for t in (1, 9))
         return [*res, invoke(is_fused, xs[2], dis[2], cache = cache, mask = mx.array([[0, 2, 0, 0], [1, 0, 1, 0]], mx.int32), want = 0),
                 invoke(is_fused, xs[0], dis[0], cache = cache, max_cat = 0), cache[1]]
@@ -3938,8 +3938,8 @@ def test_fused_dynamic_conv_guards_ownership_and_operand_reads(monkeypatch, tmp_
         _equal(invoke(True, xs, ds, type("ForeignCache", (inkling.ArraysCache,), {})(1), want = 0), expected)
         assert decode._DYN_CONV_VERDICTS[(1, mx.bfloat16, mx.bfloat16, mx.bfloat16, 1, 8, (False,) * 3)]  # the kernel_size = 5 guard below needs a warm verdict
         for setup in (lambda mp: mp.setattr(layer.weight_proj, "_training", True), lambda mp: mp.setitem(layer.weight_proj, "lora_a", mx.zeros((4, 4))),
-                      lambda mp: mp.setattr(layer, "weight_proj", type("CustomLin", (nn.Linear,), {})(64, 16, bias = False)), lambda mp: mp.setattr(inkling, "math", SimpleNamespace(sqrt = lambda v: 1.0)),
-                      lambda mp: mp.setattr(layer, "weight_proj", type("ZooQL", (nn.QuantizedLinear,), {"__module__": decode.__name__, "__call__": lambda s, v: nn.QuantizedLinear.__call__(s, v) + 1.0}).from_linear(layer.weight_proj).eval()),
+                      lambda mp: mp.setitem(layer, "weight_proj", type("CustomLin", (nn.Linear,), {})(64, 16, bias = False)), lambda mp: mp.setattr(inkling, "math", SimpleNamespace(sqrt = lambda v: 1.0)),
+                      lambda mp: mp.setitem(layer, "weight_proj", type("ZooQL", (nn.QuantizedLinear,), {"__module__": decode.__name__, "__call__": lambda s, v: nn.QuantizedLinear.__call__(s, v) + 1.0}).from_linear(layer.weight_proj).eval()),
                       lambda mp: mp.setattr(dc.__call__, "__code__", (lambda self, a, d, **kw: a + 1).__code__), lambda mp: mp.setattr(layer, "__class__", type("ForeignDyn", (type(layer),), {})), lambda mp: mp.setattr(layer, "kernel_size", 5)):
             with monkeypatch.context() as mp:
                 setup(mp)
