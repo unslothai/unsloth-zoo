@@ -513,10 +513,12 @@ def test_vlm_family_invariant_against_live_mx_compile_traces():
             return iter([])
 
     cases = [
-        ("merge", {"x": [ids, 1]}, {"x": (ids, 1)}),
         ("merge", {"flag": True, "x": ids}, {"flag": 1, "x": ids}),
         ("merge", {"x": ids, "t": _LyingList([1])}, {"x": ids, "t": [1]}),
         ("split", {"x": ids, "y": 1}, {"y": 1, "x": ids}),
+        # mlx >= 0.33 keys tuples apart from lists (ml-explore/mlx#5113); older
+        # mlx shares one trace, so only the family split is version independent.
+        ("kind", {"x": [ids, 1]}, {"x": (ids, 1)}),
         ("split", {"x": mx.zeros((2, 4), dtype=mx.int32)},
                   {"x": mx.zeros((2, 5), dtype=mx.int32)}),
         ("split", {"x": ids.astype(mx.int16)}, {"x": ids}),
@@ -541,6 +543,9 @@ def test_vlm_family_invariant_against_live_mx_compile_traces():
         elif kind == "split":
             # Both must stay plannable while splitting: marking common constants unplannable would regress ordinary batches to eager.
             assert not same_key and fam_left != fam_right
+            assert plannable(fam_left) and plannable(fam_right)
+        elif kind == "kind":
+            assert fam_left != fam_right
             assert plannable(fam_left) and plannable(fam_right)
         else:
             assert not plannable(fam_left) and not plannable(fam_right)
