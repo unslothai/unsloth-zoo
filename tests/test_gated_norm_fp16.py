@@ -163,8 +163,14 @@ def test_recompute_check_tolerates_rounding_and_rejects_other_math(monkeypatch):
     assert not gnorm._recompute_matches(norm, x, gate, sigmoid_gate)
 
 
-def test_off_by_default(monkeypatch):
-    monkeypatch.delenv("UNSLOTH_GATED_NORM_FP16")
+def test_on_by_default(monkeypatch):
+    monkeypatch.delenv("UNSLOTH_GATED_NORM_FP16", raising = False)
+    assert gnorm._enabled()
+
+
+@pytest.mark.parametrize("value", ["0", "false", "off", "No"])
+def test_kill_switch_turns_it_off(monkeypatch, value):
+    monkeypatch.setenv("UNSLOTH_GATED_NORM_FP16", value)
     layer = _layer(torch.float16)
     before = gnorm._STATS["engaged"]
     _run(layer, _inputs(torch.float16), 1.0)

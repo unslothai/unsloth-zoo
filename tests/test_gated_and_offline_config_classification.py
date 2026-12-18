@@ -194,12 +194,13 @@ def test_offline_config_download_never_selects_hf_unquantized(monkeypatch, tmp_p
 def test_an_unreadable_local_config_raises_for_every_save_method(
     monkeypatch, tmp_path, save_method,
 ):
-    """Unreadable config must raise, else mxfp4 uses _merge_and_overwrite_lora's in-place path."""
+    """Unreadable config must raise, else mxfp4 takes _merge_and_overwrite_lora's in-place path; the Hub is stubbed absent since a real lookup of `base` hit a 429 on CI."""
     directory = tmp_path / "base"
     directory.mkdir()
     (directory / "model.safetensors").write_bytes(b"")
     (directory / "config.json").write_text("{ not json", encoding = "utf-8")
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(saving_utils, "check_hf_model_exists", lambda model_name, token = None: False)
 
     with pytest.raises(RuntimeError) as excinfo:
         saving_utils.determine_base_model_source("base", None, save_method)

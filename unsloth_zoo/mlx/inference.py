@@ -26,6 +26,7 @@ import functools
 import copy
 import gc
 import hashlib
+import importlib
 import importlib.util
 import inspect
 import itertools
@@ -44,7 +45,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock, local
-from types import FunctionType, MethodType, ModuleType, SimpleNamespace
+from types import CodeType, FunctionType, MethodType, ModuleType, SimpleNamespace
 from typing import Callable, NamedTuple
 from weakref import finalize, ref
 
@@ -6633,7 +6634,7 @@ _MOE_ROUTER_DTYPES = (mx.bfloat16, mx.float16, mx.float32)
 
 
 def _moe_router_shape_ok(experts, top_k, mode):
-    # The 32-bit `taken` mask caps both modes at 1024; Gemma's top-k softmax sums at most two parts.
+    # The 32-bit `taken` mask caps every mode at 1024; Gemma's top-k softmax sums at most two parts, Inkling routes 8.
     return experts % 32 == 0 and experts <= 1024 and 1 <= top_k <= (16 if mode == _QWEN_ROUTING else 8)
 
 
@@ -6733,6 +6734,155 @@ def _fused_moe_router_shared(logits, gate, top_k, normalize):
             or not _moe_router_shared_verified(logits.dtype, logits.shape[-1], top_k, normalize)):
         return None
     return _run_moe_router(logits, _MOE_ROUTER_NO_SCALE, top_k, _QWEN_ROUTING, normalize, logits.dtype, gate)
+
+
+_INKLING_ROUTING = 2  # Inkling 2's `_route`, on its own kernel below
+
+# Stock `_route` takes the first k of a stable merge sort of `-(sigmoid + bias)` (NaN last; a zero key is
+# always -0) and renormalizes their sigmoids with a sequential row sum; the logits stay stock's own product.
+_ROUTE_TOPK_SOURCE = """
+    constexpr int R = E / 32;
+    const uint lane = thread_index_in_simdgroup;
+    const device float* row = logits + size_t(thread_position_in_grid.x / 32) * E;
+    float score[R];
+    uint order[R];
+    for (int r = 0; r < R; ++r) {
+        const float l = row[32 * r + lane];
+        score[r] = unsloth_sigmoid(l);
+        const float k = -(score[r] + float(bias[32 * r + lane]));
+        const uint u = as_type<uint>(k);
+        order[r] = isnan(k) ? 0xFFFFFFFFu : ((u & 0x80000000u) ? ~u : (u | 0x80000000u));
+    }
+    uint taken = 0u, mine = 0u;
+    float mine_score = 0.0f, total = 0.0f;
+    for (int k = 0; k < K; ++k) {
+        uint best = 0xFFFFFFFFu, at = 0xFFFFFFFFu;
+        float s = 0.0f;
+        for (int r = 0; r < R; ++r) {
+            if (!(taken & (1u << r)) && (order[r] < best || at == 0xFFFFFFFFu)) {
+                best = order[r];
+                at = 32 * r + lane;
+                s = score[r];
+            }
+        }
+        const uint m = simd_min(best);
+        const uint win = simd_min(best == m ? at : 0xFFFFFFFFu);
+        s = simd_shuffle(s, ushort(win % 32));
+        if (lane == win % 32) taken |= 1u << (win / 32);
+        if (lane == uint(k)) { mine = win; mine_score = s; }
+        total = s + total;
+    }
+    if (lane < uint(K)) {
+        const size_t out = size_t(thread_position_in_grid.x / 32) * K + lane;
+        inds[out] = mine;
+        weights[out] = mine_score / (total + 1e-20f) * as_type<float>(uint(SCALE));
+    }
+"""
+
+
+@functools.cache
+def _route_topk_kernel():
+    try:
+        if not mx.metal.is_available():
+            return None
+        return mx.fast.metal_kernel(
+            name = "unsloth_route_topk", input_names = ["logits", "bias"], output_names = ["inds", "weights"],
+            header = _MOE_ROUTER_SIGMOID, source = _ROUTE_TOPK_SOURCE, compile_options = {"math_mode": "safe"})
+    except (AttributeError, TypeError):
+        return None
+
+
+_ROUTE_TOPK_FLOATS = (mx.bfloat16, mx.float16, mx.float32)
+_ROUTE_TOPK_SCALES = (float, int)
+_ROUTE_TOPK_OUT = [mx.uint32, mx.float32]
+_ROUTE_TOPK_LAUNCHES = {}
+_ROUTE_TOPK_VERDICTS = {}
+_ROUTE_TOPK_LOCK = RLock()
+_ROUTE_TRACE = local()
+
+
+def _route_topk_graph(top_k, template):
+    def graph(x, weight, bias):
+        # A compiled function reruns its Python body only for a new signature or for inputs being traced.
+        _ROUTE_TRACE.seen = True
+        logits = x.astype(mx.float32) @ weight.astype(mx.float32).T
+        rows, shape = logits.size // logits.shape[-1], (*x.shape[:-1], top_k)
+        return tuple(_route_topk_kernel()(
+            inputs = [logits, bias], template = template, grid = (rows * 32, 1, 1),
+            threadgroup = (min(rows * 32, 256), 1, 1), output_shapes = [shape, shape],
+            output_dtypes = _ROUTE_TOPK_OUT))
+
+    return mx.compile(graph)
+
+
+@functools.lru_cache(maxsize = 64)
+def _route_topk_scale(route_scale):
+    """The FP32 bits of a `route_scale` in (0, 2**24] that FP32 holds exactly, else None; equal values share them."""
+    if not 0 < route_scale <= 2 ** 24:  # MLX's compile cache aliases a larger int with a float of the same bits
+        return None
+    packed = struct.pack("<f", route_scale)
+    return struct.unpack("<i", packed)[0] if struct.unpack("<f", packed)[0] == route_scale else None
+
+
+def _route_topk_launch(key):
+    """The compiled launch for a verdict key. The kernel reads only stock's FP32 logits and the bias, so the key is
+    what MLX keys its library on: the template values and the bias dtype (both inputs exceed 8 elements)."""
+    launch = _ROUTE_TOPK_LAUNCHES.get(key)
+    if launch is None:
+        experts, top_k, scale, bias_dtype = key
+        launch = _route_topk_graph(top_k, [("E", experts), ("K", top_k), ("SCALE", scale), ("BT", bias_dtype)])
+        _ROUTE_TOPK_LAUNCHES[key] = launch
+    return launch
+
+
+def _route_topk_first_use(route, x, weight, bias, top_k, route_scale, routed, key):
+    stock = route(x, weight, bias, top_k, route_scale)
+    _staged_ready()
+    mx.eval(stock)
+    try:
+        mx.eval(routed)
+    except RuntimeError as error:
+        if not str(error).startswith("[metal::Device]"):
+            raise
+        logger.warning("the fused MoE routing does not build (%s); the native `_route` stays in use", error)
+        routed = None
+    matches = routed is not None and all(
+        a.dtype == b.dtype and a.shape == b.shape and mx.array_equal(a.view(mx.uint32), b.view(mx.uint32)).item()
+        for a, b in zip(stock, routed))
+    verdict = _settled(matches)
+    with _ROUTE_TOPK_LOCK:  # a mismatch another thread recorded stands
+        verdict = verdict and _ROUTE_TOPK_VERDICTS.get(key, True)
+        _ROUTE_TOPK_VERDICTS[key] = verdict
+    if routed is not None and not verdict:
+        logger.warning("the fused MoE routing does not reproduce this MLX build's `_route` for %s experts, top-%d; "
+                       "the native `_route` stays in use", key[0], top_k)
+    return stock
+
+
+def _route_topk(route, x, weight, bias, top_k, route_scale):
+    """Stock `_route(x, weight, bias, top_k, route_scale)` from its own logits and one launch, or None.
+
+    A signature's first call compiles the launch and takes stock. A kernel key's first compiled call evaluates stock,
+    checks the launch bitwise against it and returns stock; fused results start with the next call."""
+    if (_SCOPED_MOE_TRACE.get() or type(x) is not mx.array or type(weight) is not mx.array
+            or type(bias) is not mx.array or type(top_k) is not int or type(route_scale) not in _ROUTE_TOPK_SCALES
+            or (scale := _route_topk_scale(route_scale)) is None
+            or x.ndim < 2  # a 1-D input sums its weights with a different reduction
+            or weight.ndim != 2 or x.dtype not in _ROUTE_TOPK_FLOATS or weight.dtype not in _ROUTE_TOPK_FLOATS
+            or bias.dtype not in _ROUTE_TOPK_FLOATS or bias.shape != weight.shape[:1]
+            or x.shape[-1] != weight.shape[1] or x.size == 0 or weight.size == 0 or mx.default_device() != mx.gpu
+            or not _moe_router_shape_ok(weight.shape[0], top_k, _INKLING_ROUTING)
+            or os.environ.get("UNSLOTH_MLX_FUSED_ROUTE_TOPK") == "0"):
+        return None
+    key = (weight.shape[0], top_k, scale, bias.dtype)
+    verdict = _ROUTE_TOPK_VERDICTS.get(key)
+    if verdict is False:
+        return None
+    _ROUTE_TRACE.seen = False
+    routed = _route_topk_launch(key)(x, weight, bias)
+    if _ROUTE_TRACE.seen:  # a new signature, or grad, vjp, jvp, vmap, compile or export tracing this call
+        return None
+    return routed if verdict else _route_topk_first_use(route, x, weight, bias, top_k, route_scale, routed, key)
 
 
 # mlx_vlm 0.7.1+ `_shared_expert_scale`: `mx.sigmoid(self.shared_expert_gate(x))`. qwen4_exp overrides it.
@@ -9613,7 +9763,7 @@ def _fused_moe_combine(switch_mlp, x, inds, scores, shared, scale):
     return _run_moe_combine(y, inv_order, scores, shared, scale)
 
 
-def _qwen3_5_moe_call(native, scaled_shared, top_k_norm):
+def _qwen3_5_moe_call(native, base, scaled_shared, top_k_norm):
     # 0.7.1 scales the shared expert by `_shared_expert_scale`, earlier bodies gate it
     # by a sigmoid. mlx_lm honours `norm_topk_prob`; mlx_vlm always normalizes.
     def fused_call(self, x, target_verify = False):
@@ -9677,7 +9827,7 @@ class _RouterNormScale:
         return module.scale is self.scale
 
 
-def _gemma4_router_call(native):
+def _gemma4_router_call(native, base):
     def fused_call(self, x):
         drifted = _drifted_call(self, native)
         if drifted is not None:
@@ -9691,6 +9841,66 @@ def _gemma4_router_call(native):
         return native(self, x) if routed is None else routed
 
     return fused_call
+
+
+_ROUTE_TOPK_CONTRACT = {"mlx_vlm.models.inkling2.language": {"_route": "dcf62bde4f0559b4"}}
+_MOE_ROUTER_OWNERS = {}  # id -> (weakref to module, patched class), for the modules an open `fused_moe_router` scope patched
+
+
+def _inkling_route_call(native, base):
+    """`native` with its `_route(...)` call routed through `_route_topk`, or None. A module the open scope patched
+    takes it while on that class, in eval mode (`not self.training`), and while `base`'s own `__call__` entry is
+    `native` with its code and defaults; every other call runs what stock binds it to, with the caller's arguments."""
+    namespace = native.__globals__
+    route = namespace.get("_route")
+    codes = _moe_module_codes(native.__module__)
+    name = native.__qualname__ if hasattr(native.__code__, "co_qualname") else native.__name__
+    # The fingerprints read the source, so the code objects must be the ones that source compiles to.
+    if (not _resolved_bindings(_ROUTE_TOPK_CONTRACT) or native.__code__ not in codes.get(name, ())
+            or getattr(route, "__code__", None) not in codes.get("_route", ())):
+        return None
+    tree = copy.deepcopy(_function_ast(native))
+    sites = [node for node in ast.walk(tree)
+             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_route"]
+    if len(sites) != 1:
+        return None
+    sites[0].func.id = "_unsloth_route"
+    tree.decorator_list, tree.returns = [], None
+    for arg in tree.args.args:
+        arg.annotation = None
+    factory = ast.parse("def _unsloth_factory(_unsloth_route):\n    pass").body[0]
+    factory.body = [tree, ast.Return(ast.Name(tree.name, ast.Load()))]
+    built = {}
+    exec(compile(ast.fix_missing_locations(ast.Module(body = [factory], type_ignores = [])),
+                 native.__code__.co_filename, "exec"), namespace, built)
+    code = native.__code__
+    defaults = native.__defaults__
+    route_code = route.__code__
+    owners = _MOE_ROUTER_OWNERS.get
+    entry = vars(base).get
+
+    def fused_route(x, weight, bias, top_k, route_scale):
+        current = namespace.get("_route")
+        if current is route and route.__code__ is route_code:
+            routed = _route_topk(route, x, weight, bias, top_k, route_scale)
+            if routed is not None:
+                return routed
+        return current(x, weight, bias, top_k, route_scale)
+
+    body = built["_unsloth_factory"](fused_route)
+    body.__defaults__ = defaults
+
+    def __call__(self, /, *args, **kwargs):
+        owner = owners(id(self))
+        if (owner is not None and owner[0]() is self and owner[1] is type(self) and entry("__call__") is native
+                and native.__code__ is code and native.__defaults__ is defaults and not self.training):
+            return body(self, *args, **kwargs)
+        # Bind as stock `self(...)` would for an instance of `base`, a staticmethod or classmethod included.
+        raw = next(vars(cls)["__call__"] for cls in base.__mro__ if "__call__" in vars(cls))
+        bind = getattr(type(raw), "__get__", None)
+        return (raw if bind is None else bind(raw, self, base))(*args, **kwargs)
+
+    return __call__
 
 
 # Routing bodies the fused calls reimplement: builder, kernel mode, expert-count and top-k attributes.
@@ -9710,6 +9920,9 @@ _MOE_ROUTER_BODIES = {
     "c64fed4e7e7514ea": (_gemma4_router_call, _GEMMA_ROUTING, "config.num_experts", "config.top_k_experts"),
     "09b6eefdbdfb7f24": (_gemma4_router_call, _GEMMA_ROUTING, "config.num_experts", "config.top_k_experts"),
     "c8835cdceb1c6c95": (_gemma4_router_call, _GEMMA_ROUTING, "config.num_experts", "config.top_k_experts"),
+    # inkling2 SparseMoE in mlx_vlm 0.8.1-0.8.4; 0.8.5 requires a SwitchGLU for the masked nvfp4 path
+    "e5ceda8fa74a1f0c": (_inkling_route_call, _INKLING_ROUTING, "e_score_correction_bias.size", "top_k"),
+    "05cb32d81f3b84bf": (_inkling_route_call, _INKLING_ROUTING, "e_score_correction_bias.size", "top_k"),
 }
 
 
@@ -9730,8 +9943,10 @@ def _moe_router_class(base):
         return None
     bindings += list(_moe_dispatch_bindings((base,), ("__call__",), follow = False))
     build, mode, experts_path, top_k_path = spec
-    patched = type(f"_FusedMoERouter{base.__name__}", (base,),
-                   {"__call__": build(call), "_unsloth_router_native": base})
+    fused = build(call, base)
+    if fused is None:
+        return None
+    patched = type(f"_FusedMoERouter{base.__name__}", (base,), {"__call__": fused, "_unsloth_router_native": base})
     _MOE_GENERATED_CALLS[patched] = (patched.__call__, patched.__mro__)
     _MOE_GENERATED_BINDINGS[patched] = tuple(bindings)
     return patched, mode, experts_path, top_k_path
@@ -9755,6 +9970,8 @@ def fused_moe_router(model, *, _modules = None):
     scope exits, so `scale` must stay fixed while the scope is open, as the gate and up
     packing requires of its own weights: replacing it is detected and takes the native
     call, editing it in place is not detected. Edits between scopes are always picked up.
+    Inkling 2 keeps its stock logits product and fuses the rest of `_route` into one launch;
+    UNSLOTH_MLX_FUSED_ROUTE_TOPK=0, read on every routing call, leaves it native.
 
     Bit-identity covers every index and every finite weight, not the NaN payload of a poisoned
     row: MLX's own payload is not stable across Apple GPU families, so nothing can match it
@@ -9771,10 +9988,13 @@ def fused_moe_router(model, *, _modules = None):
                     if not isinstance(module, dict) or module.training or "__call__" in module:
                         continue
                     base = type(module)
-                    if getattr(base, "_unsloth_router_native", None) is not None:
-                        if getattr(module, "_unsloth_router_scopes", 0):
+                    owner = _MOE_ROUTER_OWNERS.get(id(module))
+                    if owner is not None and owner[0]() is module:  # an open scope patched it: join only on its class
+                        if owner[1] is base:
                             module._unsloth_router_scopes += 1
                             changed.append(module)
+                        continue
+                    if getattr(base, "_unsloth_router_native", None) is not None:
                         continue
                     spec = _moe_router_class(base)
                     if spec is None or _moe_generated_bindings(spec[0]) is None:
@@ -9785,9 +10005,13 @@ def fused_moe_router(model, *, _modules = None):
                     if not (isinstance(experts, int) and isinstance(top_k, int)
                             and _moe_router_shape_ok(experts, top_k, mode)):
                         continue
+                    if mode == _INKLING_ROUTING and (os.environ.get("UNSLOTH_MLX_FUSED_ROUTE_TOPK") == "0"
+                                                     or _route_topk_kernel() is None):
+                        continue
                     module.__class__ = patched
                     module._unsloth_router_scopes = 1
                     changed.append(module)
+                    _MOE_ROUTER_OWNERS[id(module)] = (ref(module), patched)
                     if mode == _GEMMA_ROUTING:
                         module._unsloth_router_norm = _RouterNormScale(module)
         yield model
@@ -9798,8 +10022,9 @@ def fused_moe_router(model, *, _modules = None):
                 if scopes > 1:
                     module._unsloth_router_scopes = scopes - 1
                     continue
+                patched = _MOE_ROUTER_OWNERS.pop(id(module), (None, None))[1]
                 native = getattr(type(module), "_unsloth_router_native", None)
-                if native is not None:
+                if type(module) is patched:  # a class the caller installed stays
                     module.__class__ = native
                 for name in ("_unsloth_router_scopes", "_unsloth_router_norm"):
                     module.__dict__.pop(name, None)
@@ -20838,6 +21063,15 @@ def _conv_tail_update(original):
     return _function_from_ast(original, tree)
 
 
+def _compact_type_matches(module, patched):
+    cls = type(module)
+    if cls is patched:
+        return True
+    fowner = _FUSED_SHORT_CONV_OWNERS.get(id(module))
+    return (fowner is not None and fowner.module is module and cls is fowner.patched
+            and fowner.compact_base is patched)
+
+
 def _conv_tail_class(base):
     call = base.__call__
     if not isinstance(call, FunctionType) or hasattr(call, "__wrapped__"):
@@ -20884,7 +21118,8 @@ def _conv_tail_class(base):
 
     def owns(self):
         owner = _CONV_TAIL_OWNERS.get(id(self))
-        return (owner is not None and owner.module is self and type(self) is patched and owner.patched is patched
+        return (owner is not None and owner.module is self and owner.patched is patched
+                and _compact_type_matches(self, patched)
                 and os.environ.get("UNSLOTH_MLX_COMPACT_CONV_STATE", "1") != "0")
 
     def dispatch(self, native, *args, **kwargs):
@@ -20958,35 +21193,581 @@ def compact_conv_state(model, *, _modules = None):
         return
     changed, classes = [], {}
     try:
-        with _CONV_TAIL_LOCK:
+        with _CONV_TAIL_LOCK, _FUSED_SHORT_CONV_LOCK:
             for _, module in _fusion_modules(model, _modules):
                 if not isinstance(module, nn.Module) or module.training:
                     continue
                 owner = _CONV_TAIL_OWNERS.get(id(module))
                 if owner is None:
-                    if not (hasattr(module, "conv_idx") or hasattr(module, "L_cache")):
-                        continue
+                    fowner = _FUSED_SHORT_CONV_OWNERS.get(id(module))
+                    if fowner is not None and fowner.module is module and type(module) is fowner.patched and fowner.compact_base is None:
+                        base = fowner.native_base
+                        if base not in classes:
+                            classes[base] = _conv_tail_class(base)
+                        patched = classes[base]
+                        if patched is None:
+                            continue
+                        owner = _ConvTailOwner(module, patched)
+                        _CONV_TAIL_OWNERS[id(module)] = owner
+                        fused_patched = _fused_short_conv_class(patched, base)
+                        if fused_patched is not None:
+                            fowner.compact_base, fowner.patched = patched, fused_patched
+                            module.__class__ = fused_patched
+                        else:
+                            module.__class__ = patched
+                    else:
+                        if not (hasattr(module, "conv_idx") or hasattr(module, "L_cache")):
+                            continue
+                        base = type(module)
+                        if base not in classes:
+                            classes[base] = _conv_tail_class(base)
+                        patched = classes[base]
+                        if patched is None:
+                            continue
+                        owner = _ConvTailOwner(module, patched)
+                        module.__class__ = patched
+                        _CONV_TAIL_OWNERS[id(module)] = owner
+                if _compact_type_matches(module, owner.patched):
+                    owner.count += 1
+                    changed.append((module, owner))
+        yield model
+    finally:
+        with _CONV_TAIL_LOCK, _FUSED_SHORT_CONV_LOCK:
+            for module, owner in reversed(changed):
+                owner.count -= 1
+                if owner.count == 0:
+                    if _compact_type_matches(module, owner.patched):
+                        fowner = _FUSED_SHORT_CONV_OWNERS.get(id(module))
+                        if fowner is not None and fowner.module is module and fowner.compact_base is owner.patched:
+                            plain = fowner.plain_patched or _fused_short_conv_class(fowner.native_base, fowner.native_base)
+                            fowner.compact_base = None
+                            if plain is not None:
+                                fowner.plain_patched = fowner.patched = plain
+                                module.__class__ = plain
+                            else:
+                                module.__class__ = fowner.native_base
+                        else:
+                            module.__class__ = owner.patched.__base__
+                    del _CONV_TAIL_OWNERS[id(module)]
+
+
+_SHORT_CONV_DTYPES = (mx.bfloat16, mx.float16, mx.float32)
+_SHORT_CONV_POS = ("x", "cache", "mask", "residual", "output_dtype")
+_SHORT_CONV_KWARGS = frozenset(_SHORT_CONV_POS)
+_SHORT_CONV_MISSING = object()
+_SHORT_CONV_KERNELS = None
+_SHORT_CONV_TEMPLATES = {}
+_SHORT_CONV_OUT_DTYPES = {dt: ([dt], [dt, mx.float32]) for dt in _SHORT_CONV_DTYPES}
+_FUSED_SHORT_CONV_LOCK = RLock()
+_FUSED_SHORT_CONV_OWNERS = {}
+_SHORT_CONV_FALLBACK_STATE = local()
+_FUSED_SHORT_CONV_CONTRACT = {
+    "mlx_vlm.models.inkling2.language": {
+        "ShortConvolution.__call__": "ecc3b07b348927fc",
+        "ShortConvolution": None,
+        "_update_conv_cache": "211b874807bacf2b",
+        "_next_conv_state": "74c90e905196ad79",
+        "_conv_state_history": "5f806a4f6f7f849d",
+        "ArraysCache": None,
+    },
+    "mlx_vlm.models.inkling2.kernels": {
+        "short_convolution": "ca5686e866281112",
+        "_short_convolution": None,
+        "_divisor": None,
+    },
+    "mlx_vlm.models.cache": {
+        "ArraysCache.__getitem__": "9a891bb550d96dd2",
+        "ArraysCache.__setitem__": "b78c7b6d0b6aa031",
+        "ArraysCache.record_speculative_window": "5d1e2ca5ac5b2419",
+        "ArraysCache.record_speculative_states": "81ac8a3d6b32669d",
+        "ArraysCache.is_speculating": None,
+    },
+}
+
+
+class _FusedShortConvOwner:
+    __slots__ = ("module", "patched", "native_base", "compact_base", "plain_patched", "count")
+
+    def __init__(self, module, patched, native_base, compact_base, plain_patched):
+        self.module = module
+        self.patched = patched
+        self.native_base = native_base
+        self.compact_base = compact_base
+        self.plain_patched = plain_patched
+        self.count = 0
+
+
+@functools.cache
+def _short_conv_kernel(has_state, has_res, out_mode, has_mask):
+    inputs = ["x", "weight"]
+    if has_state:
+        inputs.append("state")
+    if has_res:
+        inputs.append("residual")
+    if has_mask:
+        inputs.append("mask")
+    outputs = ["out"]
+    if out_mode == 1:
+        outputs.append("nstate")
+    elif out_mode == 2:
+        outputs.append("window")
+    state_init = (
+        """
+        auto sp0 = state + ((size_t)b * 3) * C + c;
+        auto sp1 = sp0 + C;
+        auto sp2 = sp0 + 2 * C;
+        #pragma unroll
+        for (int k = 0; k < V; ++k) {
+            v0[k] = sp0[k]; v1[k] = sp1[k]; v2[k] = sp2[k];
+        }"""
+        if has_state
+        else """
+        #pragma unroll
+        for (int k = 0; k < V; ++k) {
+            v0[k] = 0.0f; v1[k] = 0.0f; v2[k] = 0.0f;
+        }"""
+    )
+    win_init = (
+        """
+        device float* winp = window + ((size_t)b * (3 + L)) * C + c;
+        #pragma unroll
+        for (int k = 0; k < V; ++k) {
+            winp[k] = v0[k]; winp[C + k] = v1[k]; winp[2 * C + k] = v2[k];
+        }"""
+        if out_mode == 2
+        else ""
+    )
+    mask_ptr = "    auto mp = mask + (size_t)b * L;\n" if has_mask else ""
+    tile_prev_load = (
+        """
+        bool m0 = mp[t0 - 3];
+        bool m1 = mp[t0 - 2];
+        bool m2 = mp[t0 - 1];
+        #pragma unroll
+        for (int k = 0; k < V; ++k) {
+            v0[k] = m0 ? float(p0[k]) : 0.0f;
+            v1[k] = m1 ? float(p1[k]) : 0.0f;
+            v2[k] = m2 ? float(p2[k]) : 0.0f;
+        }"""
+        if has_mask
+        else """
+        #pragma unroll
+        for (int k = 0; k < V; ++k) {
+            v0[k] = float(p0[k]); v1[k] = float(p1[k]); v2[k] = float(p2[k]);
+        }"""
+    )
+    res_ptr = "    auto resp = residual + ((size_t)b * L) * C + c;\n" if has_res else ""
+    win_ptr = "    device float* win_t = window + ((size_t)b * (3 + L) + 3) * C + c;\n" if out_mode == 2 else ""
+    win_step = "            win_t[(size_t)t * C + k] = v3;\n" if out_mode == 2 else ""
+    res_step = "            r += float(resp[(size_t)t * C + k]);\n" if has_res else ""
+    mask_cond = "        bool mt = mp[t];\n" if has_mask else ""
+    v3_expr = "mt ? xraw : 0.0f" if has_mask else "xraw"
+    if out_mode == 1 and has_mask:
+        state_src_row = (
+            """
+                auto sp = state + ((size_t)b * 3 + (size_t)(3 + logical)) * C + c;
+                #pragma unroll
+                for (int k = 0; k < V; ++k) nsp[(size_t)s * C + k] = sp[k];"""
+            if has_state
+            else """
+                #pragma unroll
+                for (int k = 0; k < V; ++k) nsp[(size_t)s * C + k] = 0.0f;"""
+        )
+        nstate_store = f"""
+    if (t1 == L) {{
+        int valid_count = 0, valid_start = 0;
+        for (int t = 0; t < L; ++t) {{
+            if (mp[t]) {{
+                if (valid_count == 0) valid_start = t;
+                ++valid_count;
+            }}
+        }}
+        device float* nsp = nstate + ((size_t)b * 3) * C + c;
+        for (int s = 0; s < 3; ++s) {{
+            int logical = s + valid_count - 3;
+            if (logical < 0) {{{state_src_row}
+            }} else {{
+                int src_t = valid_start + logical;
+                bool keep = UNMASKED_T8_STATE || mp[src_t];
+                auto xsrc = xp + (size_t)src_t * C;
+                #pragma unroll
+                for (int k = 0; k < V; ++k) nsp[(size_t)s * C + k] = keep ? float(xsrc[k]) : 0.0f;
+            }}
+        }}
+    }}"""
+    elif out_mode == 1:
+        nstate_store = """
+    if (t1 == L) {
+        device float* nsp = nstate + ((size_t)b * 3) * C + c;
+        #pragma unroll
+        for (int k = 0; k < V; ++k) {
+            nsp[k] = v0[k]; nsp[C + k] = v1[k]; nsp[2 * C + k] = v2[k];
+        }
+    }"""
+    else:
+        nstate_store = ""
+    source = f"""
+    constexpr float DIV_CONST = 0x1.1e377ap+1f;
+    int c = (int)thread_position_in_grid.x * V;
+    int tb = (int)thread_position_in_grid.y;
+    int b = (int)thread_position_in_grid.z;
+    int B = x_shape[0], L = x_shape[1], C = x_shape[2];
+    if (c >= C || b >= B) return;
+    int t0 = tb * T_TILE;
+    if (t0 >= L) return;
+    int t1 = min(t0 + T_TILE, L);
+    float w0[V], w1[V], w2[V], w3[V], v0[V], v1[V], v2[V];
+    #pragma unroll
+    for (int k = 0; k < V; ++k) {{
+        auto wp = weight + (size_t)(c + k) * 4;
+        w0[k] = float(wp[0]); w1[k] = float(wp[1]); w2[k] = float(wp[2]); w3[k] = float(wp[3]);
+    }}
+    auto xp = x + ((size_t)b * L) * C + c;
+{mask_ptr}    if (t0 == 0) {{{state_init}{win_init}
+    }} else {{
+        auto p0 = xp + (size_t)(t0 - 3) * C;
+        auto p1 = xp + (size_t)(t0 - 2) * C;
+        auto p2 = xp + (size_t)(t0 - 1) * C;{tile_prev_load}
+    }}
+    device OT* outp = out + ((size_t)b * L) * C + c;
+{res_ptr}{win_ptr}    for (int t = t0; t < t1; ++t) {{
+        auto xt = xp + (size_t)t * C;
+{mask_cond}        #pragma unroll
+        for (int k = 0; k < V; ++k) {{
+            float xraw = float(xt[k]);
+            float v3 = {v3_expr};
+{win_step}            float value = 0.0f;
+            value = value + v0[k] * w0[k];
+            value = value + v1[k] * w1[k];
+            value = value + v2[k] * w2[k];
+            value = value + v3 * w3[k];
+            float r = float(T((value + xraw) / DIV_CONST));
+{res_step}            outp[(size_t)t * C + k] = OT(r);
+            v0[k] = v1[k]; v1[k] = v2[k]; v2[k] = v3;
+        }}
+    }}{nstate_store}"""
+    return mx.fast.metal_kernel(
+        name = f"unsloth_short_conv_{int(has_state)}_{int(has_res)}_{out_mode}_{int(has_mask)}",
+        input_names = inputs,
+        output_names = outputs,
+        ensure_row_contiguous = True,
+        compile_options = {"math_mode": "safe"},
+        source = source,
+    )
+
+
+def _fused_short_conv_class(base_cls, native_cls):
+    language = sys.modules.get("mlx_vlm.models.inkling2.language")
+    inkling_lang = sys.modules.get("mlx_vlm.models.inkling.language")
+    cache_mod = sys.modules.get("mlx_vlm.models.cache")
+    if language is None or inkling_lang is None or cache_mod is None or native_cls is not getattr(language, "ShortConvolution", None):
+        return None
+    if sys.modules.get("mlx_vlm.models.inkling2.kernels") is None:
+        try:
+            importlib.import_module("mlx_vlm.models.inkling2.kernels")
+        except ImportError:
+            return None
+    bindings = _resolved_bindings(_FUSED_SHORT_CONV_CONTRACT, report = False)
+    cache_cls = getattr(cache_mod, "ArraysCache", None)
+    kernels_mod = sys.modules.get("mlx_vlm.models.inkling2.kernels")
+    if not bindings or cache_cls is None or kernels_mod is None:
+        return None
+    cache_wrapper_type = type(_short_conv_kernel)
+    sc_wrap = getattr(kernels_mod, "_short_convolution", None)
+    div_wrap = getattr(kernels_mod, "_divisor", None)
+    if type(sc_wrap) is not cache_wrapper_type or type(div_wrap) is not cache_wrapper_type:
+        return None
+    wrapped_pins = (
+        ("_short_convolution", getattr(sc_wrap, "__wrapped__", None), "1ab45a7a59439d3d"),
+        ("_divisor", getattr(div_wrap, "__wrapped__", None), "72fab9ba56160551"),
+    )
+    prop = vars(cache_cls).get("is_speculating")
+    if (type(prop) is not property or prop.fset is not None or prop.fdel is not None
+            or not isinstance(prop.fget, FunctionType)):
+        return None
+    try:
+        if _ast_fingerprint(prop.fget) != "5f92c9578db7c56e":
+            return None
+    except (OSError, TypeError, SyntaxError, AttributeError):
+        return None
+    ns, kns, ins = language.__dict__, kernels_mod.__dict__, inkling_lang.__dict__
+    if (ns.get("mx") is not mx or ns.get("math") is not math or kns.get("mx") is not mx or kns.get("math") is not math
+            or ins.get("mx") is not mx or ns.get("ArraysCache") is not cache_cls or ns.get("ShortConvolution") is not native_cls
+            or ns["_update_conv_cache"].__globals__ is not ns or ns["_conv_state_history"].__globals__ is not ns
+            or ns["_next_conv_state"].__globals__ is not ins):
+        return None
+    try:
+        for _, fn, fp in wrapped_pins:
+            if not isinstance(fn, FunctionType) or _ast_fingerprint(fn) != fp:
+                return None
+    except (OSError, TypeError, SyntaxError, AttributeError):
+        return None
+    expected_defaults = {
+        ("mlx_vlm.models.inkling2.language", "ShortConvolution.__call__"): (None, None, None, None),
+        ("mlx_vlm.models.inkling2.kernels", "short_convolution"): (None, None, False),
+    }
+    dict_pins, cls_pins, seen_pins, code_pins = [], [], set(), []
+    for space, name, target in (*bindings, (ns, "mx", mx), (ns, "math", math),
+                                (kns, "mx", mx), (kns, "math", math), (ins, "mx", mx)):
+        key = (id(space), name)
+        if key in seen_pins:
+            continue
+        seen_pins.add(key)
+        (dict_pins if type(space) is dict else cls_pins).append((space, name, target))
+    for target in (*[t for _, _, t in bindings], *(fn for _, fn, _ in wrapped_pins), prop.fget):
+        if isinstance(target, FunctionType):
+            mod_name = target.__globals__.get("__name__", "")
+            cname = _code_name(target.__code__)
+            if not mod_name or target.__code__ not in _moe_module_codes(mod_name).get(cname, ()):
+                return None
+            exp_def = expected_defaults.get((mod_name, target.__qualname__))
+            defs = target.__defaults__
+            if exp_def is None:
+                defaults_ok = defs is None
+            else:
+                defaults_ok = type(defs) is tuple and len(defs) == len(exp_def) and all(a is b for a, b in zip(defs, exp_def))
+            if not defaults_ok or target.__kwdefaults__ is not None or target.__closure__ is not None:
+                return None
+            code_pins.append((target, target.__code__, defs))
+    dict_pins, cls_pins, code_pins = tuple(dict_pins), tuple(cls_pins), tuple(code_pins)
+
+    owners_get = _FUSED_SHORT_CONV_OWNERS.get
+    tail_owners_get = _CONV_TAIL_OWNERS.get
+    env_get = os.environ.get
+    default_device, gpu_device = mx.default_device, mx.gpu
+    update_cache = ns["_update_conv_cache"]
+    orig_native_call = native_cls.__dict__["__call__"]
+    compact_cls = None if base_cls is native_cls else base_cls
+    kernels = _SHORT_CONV_KERNELS
+    if kernels is None:
+        kernels = tuple(
+            _short_conv_kernel(hs, hr, om, hm)
+            for hm in (False, True) for hs in (False, True) for hr in (False, True) for om in (0, 1, 2)
+        )
+        globals()["_SHORT_CONV_KERNELS"] = kernels
+
+    def _fallback(self, *args, **kwargs):
+        active = getattr(_SHORT_CONV_FALLBACK_STATE, "active", None)
+        if active is None:
+            active = set()
+            _SHORT_CONV_FALLBACK_STATE.active = active
+        key = (id(self), __call__)
+        if key in active:
+            return orig_native_call(self, *args, **kwargs)
+        active.add(key)
+        target = _SHORT_CONV_MISSING
+        in_scope = False
+        try:
+            with _CONV_TAIL_LOCK:
+                owner = owners_get(id(self))
+                in_scope = owner is not None and owner.module is self and owner.patched is patched
+                if in_scope:
+                    tail_owner = tail_owners_get(id(self))
+                    for cls in patched.__mro__[1:]:
+                        entry = cls.__dict__.get("__call__", _SHORT_CONV_MISSING)
+                        if entry is _SHORT_CONV_MISSING:
+                            continue
+                        if cls is compact_cls and not (
+                            tail_owner is not None and tail_owner.module is self
+                            and tail_owner.patched is compact_cls and isinstance(self, compact_cls)
+                        ):
+                            continue
+                        get = _SHORT_CONV_MISSING
+                        for dcls in type(entry).__mro__:
+                            get = dcls.__dict__.get("__get__", _SHORT_CONV_MISSING)
+                            if get is not _SHORT_CONV_MISSING:
+                                break
+                        target = entry if get is _SHORT_CONV_MISSING else get(entry, self, type(self))
+                        break
+            if in_scope:
+                return orig_native_call(self, *args, **kwargs) if target is _SHORT_CONV_MISSING else target(*args, **kwargs)
+        finally:
+            active.discard(key)
+        return orig_native_call(self, *args, **kwargs)
+
+    def __call__(self, *args, **kwargs):
+        owner = owners_get(id(self))
+        if (owner is None or owner.module is not self or type(self) is not patched or owner.patched is not patched
+                or env_get("UNSLOTH_MLX_FUSED_SHORT_CONV", "1") == "0"
+                or self.training or default_device() != gpu_device):
+            return _fallback(self, *args, **kwargs)
+        for space, name, target in dict_pins:
+            if _DICT_GET(space, name) is not target:
+                return _fallback(self, *args, **kwargs)
+        for space, name, target in cls_pins:
+            if space.get(name) is not target:
+                return _fallback(self, *args, **kwargs)
+        for fn, code, defs in code_pins:
+            if (fn.__code__ is not code or fn.__defaults__ is not defs
+                    or fn.__kwdefaults__ is not None or fn.__closure__ is not None):
+                return _fallback(self, *args, **kwargs)
+        nargs = len(args)
+        if nargs == 3 and not kwargs:
+            x, cache, mask = args
+            residual = output_dtype = None
+        elif nargs == 3 and len(kwargs) == 2 and "residual" in kwargs and "output_dtype" in kwargs:
+            x, cache, mask = args
+            residual, output_dtype = kwargs["residual"], kwargs["output_dtype"]
+        else:
+            if nargs > 5:
+                return _fallback(self, *args, **kwargs)
+            if kwargs:
+                for k in kwargs:
+                    if k not in _SHORT_CONV_KWARGS:
+                        return _fallback(self, *args, **kwargs)
+                for k in _SHORT_CONV_POS[:nargs]:
+                    if k in kwargs:
+                        return _fallback(self, *args, **kwargs)
+            x = args[0] if nargs > 0 else kwargs.get("x", _SHORT_CONV_MISSING)
+            if x is _SHORT_CONV_MISSING:
+                return _fallback(self, *args, **kwargs)
+            cache = args[1] if nargs > 1 else kwargs.get("cache")
+            mask = args[2] if nargs > 2 else kwargs.get("mask")
+            residual = args[3] if nargs > 3 else kwargs.get("residual")
+            output_dtype = args[4] if nargs > 4 else kwargs.get("output_dtype")
+        if type(x) is not mx.array or x.ndim != 3:
+            return _fallback(self, *args, **kwargs)
+        B, L, C = x.shape
+        if B <= 0 or L <= 0 or C <= 0 or x.dtype not in _SHORT_CONV_DTYPES:
+            return _fallback(self, *args, **kwargs)
+        output_dtype = x.dtype if output_dtype is None else output_dtype
+        if output_dtype not in _SHORT_CONV_DTYPES:
+            return _fallback(self, *args, **kwargs)
+        if residual is not None and (type(residual) is not mx.array or residual.shape != (B, L, C)
+                                     or residual.dtype not in _SHORT_CONV_DTYPES):
+            return _fallback(self, *args, **kwargs)
+        if mask is not None and (type(mask) is not mx.array or mask.shape != (B, L) or mask.dtype != mx.bool_):
+            return _fallback(self, *args, **kwargs)
+        ksize = self.kernel_size
+        if type(ksize) is not int or ksize != 4:
+            return _fallback(self, *args, **kwargs)
+        conv = self.conv
+        if type(conv) is not nn.Conv1d:
+            return _fallback(self, *args, **kwargs)
+        weight = conv.weight
+        if type(weight) is not mx.array or weight.shape != (C, 4, 1) or weight.dtype not in _SHORT_CONV_DTYPES:
+            return _fallback(self, *args, **kwargs)
+        has_mask = mask is not None
+        speculating = False
+        if cache is None:
+            out_mode, state = 0, None
+        else:
+            if type(cache) is not cache_cls:
+                return _fallback(self, *args, **kwargs)
+            idx, slots = self.conv_idx, cache.cache
+            if type(idx) is not int or type(slots) is not list or not 0 <= idx < len(slots):
+                return _fallback(self, *args, **kwargs)
+            state = slots[idx]
+            if state is not None and (type(state) is not mx.array or state.shape != (B, 3, C)
+                                      or state.dtype != mx.float32):
+                return _fallback(self, *args, **kwargs)
+            speculating = cache.is_speculating
+            out_mode = (0 if has_mask else 2) if speculating else 1
+        t8_unmasked = has_mask and L <= 8 and x.dtype == mx.bfloat16 and B <= 4 and C % 128 == 0
+        vec = 4 if (L > 8 and C % 4 == 0) else 1
+        tile = 8 if L <= 8 else 16
+        grid_x = C // vec
+        tkey = (x.dtype, output_dtype, vec, tile, has_mask, t8_unmasked)
+        template = _SHORT_CONV_TEMPLATES.get(tkey)
+        if template is None:
+            template = [("T", x.dtype), ("OT", output_dtype), ("V", vec), ("T_TILE", tile)]
+            if has_mask:
+                template.append(("UNMASKED_T8_STATE", int(t8_unmasked)))
+            _SHORT_CONV_TEMPLATES[tkey] = template
+        inputs = [x, weight]
+        if state is not None:
+            inputs.append(state)
+        if residual is not None:
+            inputs.append(residual)
+        if has_mask:
+            inputs.append(mask)
+        out_dtypes = _SHORT_CONV_OUT_DTYPES[output_dtype]
+        if out_mode == 0:
+            shapes, dtypes = [x.shape], out_dtypes[0]
+        elif out_mode == 1:
+            shapes, dtypes = [x.shape, (B, 3, C)], out_dtypes[1]
+        else:
+            shapes, dtypes = [x.shape, (B, 3 + L, C)], out_dtypes[1]
+        outputs = kernels[(has_mask * 12) + ((state is not None) * 6) + ((residual is not None) * 3) + out_mode](
+            inputs = inputs,
+            template = template,
+            grid = (grid_x, (L + tile - 1) // tile, B),
+            threadgroup = (min(64 if vec == 4 else 128, grid_x), 1, 1),
+            output_shapes = shapes,
+            output_dtypes = dtypes,
+        )
+        if out_mode == 0:
+            if speculating:
+                st_arg = mx.zeros((B, 3, C), mx.float32) if state is None else state
+                inp_arg = x if t8_unmasked else mx.where(mask[..., None], x.astype(mx.float32), 0)
+                update_cache(cache, idx, st_arg, inp_arg, mask)
+            return outputs[0]
+        if out_mode == 1:
+            cache[idx] = outputs[1]
+            return outputs[0]
+        cache.record_speculative_window(idx, outputs[1], 3)
+        cache[idx] = outputs[1][:, -3:]
+        return outputs[0]
+
+    patched = type("_FusedShortConv", (base_cls,), {"__call__": __call__})
+    return patched
+
+
+@contextmanager
+def fused_short_conv(model, *, _modules = None):
+    """Fuse `ShortConvolution` state shift, depthwise conv, optional residual add, and cache update for all `T >= 1`."""
+    if (os.environ.get("UNSLOTH_MLX_FUSED_SHORT_CONV", "1") == "0" or not mx.metal.is_available()
+            or mx.default_device() != mx.gpu or getattr(model, "_unsloth_mlx_distributed_parallel_mode", None)):
+        yield model
+        return
+    language = sys.modules.get("mlx_vlm.models.inkling2.language")
+    target_cls = getattr(language, "ShortConvolution", None) if language is not None else None
+    if not isinstance(target_cls, type):
+        yield model
+        return
+    changed, classes = [], {}
+    try:
+        with _CONV_TAIL_LOCK, _FUSED_SHORT_CONV_LOCK:
+            for _, module in _fusion_modules(model, _modules):
+                if not isinstance(module, nn.Module) or module.training:
+                    continue
+                owner = _FUSED_SHORT_CONV_OWNERS.get(id(module))
+                if owner is None:
                     base = type(module)
+                    tail_owner = _CONV_TAIL_OWNERS.get(id(module))
+                    if tail_owner is not None and tail_owner.module is module and base is tail_owner.patched:
+                        compact_base, native_base, plain_patched = base, base.__base__, None
+                    else:
+                        compact_base, native_base, plain_patched = None, base, None
+                    if native_base is not target_cls:
+                        continue
                     if base not in classes:
-                        classes[base] = _conv_tail_class(base)
+                        classes[base] = _fused_short_conv_class(base, native_base)
                     patched = classes[base]
                     if patched is None:
                         continue
-                    owner = _ConvTailOwner(module, patched)
+                    if compact_base is None:
+                        plain_patched = patched
+                    owner = _FusedShortConvOwner(module, patched, native_base, compact_base, plain_patched)
                     module.__class__ = patched
-                    _CONV_TAIL_OWNERS[id(module)] = owner
+                    _FUSED_SHORT_CONV_OWNERS[id(module)] = owner
                 if type(module) is owner.patched:
                     owner.count += 1
                     changed.append((module, owner))
         yield model
     finally:
-        with _CONV_TAIL_LOCK:
+        with _CONV_TAIL_LOCK, _FUSED_SHORT_CONV_LOCK:
             for module, owner in reversed(changed):
                 owner.count -= 1
                 if owner.count == 0:
                     if type(module) is owner.patched:
-                        module.__class__ = owner.patched.__base__
-                    del _CONV_TAIL_OWNERS[id(module)]
+                        tail_owner = _CONV_TAIL_OWNERS.get(id(module))
+                        if (owner.compact_base is not None and tail_owner is not None
+                                and tail_owner.module is module and tail_owner.patched is owner.compact_base):
+                            module.__class__ = owner.compact_base
+                        else:
+                            module.__class__ = owner.native_base
+                    del _FUSED_SHORT_CONV_OWNERS[id(module)]
 
 
 @contextmanager
@@ -21215,6 +21996,286 @@ class InferenceScope(NamedTuple):
         return call is None or not self.serves or not self.serves.isdisjoint(call)
 
 
+_BANDED_OWNERS = {}
+_BANDED_LOCK = RLock()
+_BANDED_CALL = None
+_BANDED_CONCAT = mx.concatenate
+_BANDED_MASK_OPS = (mx.where, mx.arange, mx.array)
+
+
+@functools.lru_cache(maxsize = 2)
+def _known_banded_kernel(kernel):
+    # Inspect the bound native kernel's source and ABI. This trace never executes a GPU probe.
+    primitives = []
+
+    def trace(x):
+        return kernel(inputs = [x, x, x, mx.array(0, mx.int32)], template = [("T", mx.bfloat16), ("D_REL", 1),
+                      ("REL_EXTENT", 1), ("SLIDING", 0)], grid = (8, 8, 1), threadgroup = (8, 8, 1),
+                      output_shapes = [x.shape], output_dtypes = [x.dtype])[0]
+
+    def record(node):
+        if node["type"] == "primitive":
+            primitives.append(node)
+
+    try:
+        mx.export_function(record, trace, mx.zeros((1, 1, 1, 1), mx.bfloat16))
+        kernel_node, = primitives
+        if kernel_node["name"] != "CustomKernel":
+            return False
+        _, source, _, *abi = kernel_node["arguments"]
+        source_hash = hashlib.sha256(source.encode()).hexdigest()
+    except (TypeError, ValueError, RuntimeError, AttributeError, KeyError):
+        return False
+    return (source_hash == "f3cb28d33cac17b3bc7782da6b6073a0c69b57b624f5429d40cb70acd72b36bc"
+            and abi == [8, 8, 1, 8, 8, 1, [(True, True, False), (False, True, False), (True, False, False),
+                                           (False, False, False)], False, [], False, 0, 0])
+
+
+@functools.lru_cache(maxsize = 8)
+def _banded_source_matches(code, expected):
+    # Source lookup alone cannot detect a replacement code object at the same file and line.
+    lines, _ = inspect.findsource(code)
+    pending = [compile("".join(lines), code.co_filename, "exec", dont_inherit = True)]
+    while pending:
+        candidate = pending.pop()
+        if candidate == code:
+            return _ast_fingerprint(code) == expected
+        pending.extend(child for child in candidate.co_consts if type(child) is CodeType)
+    return False
+
+
+def _banded_call_sites(original, code):
+    # Route the mask builder, the sink concatenation and SDPA of the per-tile `attend` closure through the helpers.
+    tree = copy.deepcopy(_function_ast(code))
+    tree.args.args[:0] = [ast.arg(arg = name) for name in ("_banded_produce", "_banded_join", "_banded_attend")]
+    inner, = [stmt for stmt in tree.body if isinstance(stmt, ast.FunctionDef) and stmt.name == "attend"]
+    sites = []
+    for index, stmt in reversed(list(enumerate(inner.body))):
+        call = getattr(stmt, "value", None)
+        name = _source_expression(call.func) if isinstance(call, ast.Call) else None
+        if isinstance(stmt, ast.Assign) and name == "banded_additive_mask":
+            stmt.targets = [ast.Tuple(elts = [stmt.targets[0], ast.Name("proven", ast.Store())], ctx = ast.Store())]
+            call.args[:0] = [call.func]
+            call.func = ast.Name("_banded_produce", ast.Load())
+            sites.append(name)
+        elif isinstance(stmt, ast.Return) and name == "mx.fast.scaled_dot_product_attention":
+            mask, = [keyword for keyword in call.keywords if keyword.arg == "mask"]
+            joined = mask.value
+            joined.args[:0] = [joined.func, ast.Name("proven", ast.Load())]
+            joined.func = ast.Name("_banded_join", ast.Load())
+            mask.value = ast.Name("mask", ast.Load())
+            call.args[:0] = [call.func, ast.Name("self", ast.Load()), ast.Name("proven", ast.Load())]
+            call.func = ast.Name("_banded_attend", ast.Load())
+            target = ast.Tuple(elts = [ast.Name("mask", ast.Store()), ast.Name("proven", ast.Store())], ctx = ast.Store())
+            inner.body.insert(index, ast.Assign(targets = [target], value = joined))
+            sites.append(name)
+    assert sites == ["mx.fast.scaled_dot_product_attention", "banded_additive_mask"]
+    return _function_from_ast(original, tree)
+
+
+class _BandedProof(NamedTuple):
+    offset: int
+    rel: mx.array
+    proj: mx.array
+    sliding: int
+    extent: int
+    left_padding: mx.array | None
+    sinks: mx.array | None = None
+
+
+_RELATIVE_VERDICTS = {}
+# A first use adds its output, a copy of each operand and one comparison tile to the native peak.
+_RELATIVE_PROBE_BYTES = 300 << 20
+_RELATIVE_PROBE_TILE = 1 << 24  # elements per comparison tile, whose boolean temporary takes one byte each
+_RELATIVE_BITS = {2: mx.uint16, 4: mx.uint32}
+
+
+def _relative_matches(out, reference):
+    batch, heads, rows, width = out.shape
+    step = max(1, _RELATIVE_PROBE_TILE // (heads * width))
+    out, reference = (a.view(_RELATIVE_BITS[a.dtype.size]) for a in (out, reference))
+    return all(mx.array_equal(out[b, :, r:r + step], reference[b, :, r:r + step]).item()
+               for b in range(batch) for r in range(0, rows, step))
+
+
+_TRACED = local()
+_TRACE_PRIMED = set()
+
+
+@functools.partial(mx.compile, shapeless = True)
+def _trace_probe(*arrays):
+    # A compiled function reruns its Python body only for a new signature or for inputs being traced.
+    _TRACED.seen = True
+    return arrays[0]
+
+
+def _transformed(q, k, v, kwargs):
+    """Whether grad, vjp, jvp, vmap, compile or export is tracing this call."""
+    arrays = (q, k, v, kwargs["mask"])
+    signature = tuple((a.ndim, a.dtype) for a in arrays)
+    if signature not in _TRACE_PRIMED:
+        _trace_probe(*(mx.zeros((1,) * a.ndim, a.dtype) for a in arrays))
+        _TRACE_PRIMED.add(signature)
+    _TRACED.seen = False
+    _trace_probe(*arrays)
+    if _TRACED.seen or attention.mlx_setting("MLX_SDPA_VJP_FALLBACK", 0):
+        return True
+    # Under grad or jvp tracing mlx's own attention has no fused kernel for an array mask, even for untraced inputs.
+    try:
+        attention._NATIVE_SDPA(q, k, v, scale = kwargs["scale"], mask = kwargs["mask"], force_fused = True)
+    except ValueError:
+        return True
+    return False
+
+
+def _relative_attend(dispatch, layer, proof, q, k, v, kwargs):
+    # Past a class's first-use check neither the proven mask nor its sink-extended copy is evaluated.
+    route = attention.relative_attention_route(q, k, v, proof.rel, proof.proj, proof.sinks, proof.sliding,
+                                               proof.extent, proof.left_padding)
+    if route is None:
+        return None
+    verdict = _RELATIVE_VERDICTS.get((route, dispatch))
+    if verdict is False or (verdict is None and _SCOPED_MOE_TRACE.get()):
+        return None
+    # Adapted or training layers keep the native path; the fused kernel serves frozen inference only.
+    if any(module.training or "lora_a" in module for module in layer.modules()) or _transformed(q, k, v, kwargs):
+        return None
+    operands = (q, k, v, proof.rel, proof.proj, proof.sinks, proof.left_padding)
+    if verdict is None and (q.nbytes // q.shape[3] * v.shape[3] + _RELATIVE_PROBE_TILE
+                            + sum(a.nbytes for a in operands if a is not None) > _RELATIVE_PROBE_BYTES):
+        return None
+    out = attention.relative_attention(route, q, k, v, proof.rel, proof.proj, proof.sinks, proof.left_padding,
+                                       kwargs["scale"], proof.offset)
+    if out is None or verdict:
+        return out
+    reference = dispatch(q, k, v, **kwargs)
+    _staged_ready()
+    mx.eval(reference)
+    try:
+        mx.eval(out)
+    except RuntimeError as error:
+        if not str(error).startswith("[metal::Device]"):  # wider than _FAILED_BUILD: also an unloaded library
+            raise
+        # MLX keeps no failed build, so the class records a mismatch rather than rebuild on every call.
+        logger.warning("the fused relative attention does not build for %s (%s); the native path stays in use",
+                       route, error)
+        out = None
+    verdict = _settled(out is not None and _relative_matches(out, reference))
+    with _BANDED_LOCK:  # a concurrent first use may have recorded a mismatch, which stands
+        verdict = _RELATIVE_VERDICTS[route, dispatch] = verdict and _RELATIVE_VERDICTS.get((route, dispatch), True)
+    if not verdict and out is not None:
+        logger.warning("the fused relative attention differs from the native mask and attention for %s; the "
+                       "native path stays in use", route)
+    return out if verdict else reference
+
+
+def _banded_attention_route(cls, language, producer):
+    original = vars(cls).get("_attention")
+    builder = getattr(language, "banded_additive_mask", None)
+    kernel = producer._mask_v2_kernel
+    roundup = producer._rup
+    bindings = ((original, language, "1630b3e2354406bc"), (builder, producer, "f7d2dee70ee79de8"),
+                (roundup, producer, "8e057f2daa501a1f"))
+    if not all(type(fn) is FunctionType and not hasattr(fn, "__wrapped__") and fn.__globals__ is vars(module)
+               for fn, module, _ in bindings):
+        return None
+    call_code, builder_code, roundup_code = (fn.__code__ for fn, _, _ in bindings)
+    try:
+        if (not all(_banded_source_matches(code, expected)
+                    for code, (_, _, expected) in zip((call_code, builder_code, roundup_code), bindings))
+                or type(kernel) is not type(mx.add) or not _known_banded_kernel(kernel)):
+            return None
+    except (OSError, TypeError, SyntaxError):
+        return None
+    adapted = _banded_call_sites(original, call_code)
+    from .utils import mlx_training_patches_active
+
+    def owns(layer):
+        held = _BANDED_OWNERS.get(id(layer))
+        return (held is not None and held[0] is layer and type(layer) is cls and vars(cls).get("_attention") is route
+                and not layer.training and not mlx_training_patches_active()
+                and os.environ.get("UNSLOTH_MLX_PROVEN_BANDED_MASK", "1") != "0")
+
+    def produce(native, rel, proj, offset, size, sliding, extent, *, left_padding, shape_ref):
+        # A query before the last key has that key in its future. A query at the last key has key zero beyond the band.
+        proven = (native is builder and language.mx is producer.mx is mx and producer._mask_v2_kernel is kernel
+                  and producer._rup is roundup and builder.__code__ is builder_code and roundup.__code__ is roundup_code
+                  and (mx.where, mx.arange, mx.array) == _BANDED_MASK_OPS and mx.default_device() == mx.gpu
+                  and mx.metal.is_available() and all(type(a) is mx.array for a in (rel, proj, shape_ref))
+                  and all(type(n) is int for n in (offset, size, sliding, extent))
+                  and rel.dtype in (mx.bfloat16, mx.float32) and rel.ndim == shape_ref.ndim == 4
+                  and proj.shape == (rel.shape[3], extent) and size == shape_ref.shape[2]
+                  and 0 < rel.shape[1] and 0 <= offset and offset + rel.shape[1] <= size < 2**31
+                  and 0 < extent < 2**31 and 0 <= sliding < 2**31
+                  and (left_padding is None or type(left_padding) is mx.array and left_padding.shape == (rel.shape[0],))
+                  and (offset + rel.shape[1] < size or size - 1 >= (min(sliding, extent) if sliding else extent)))
+        result = native(rel, proj, offset, size, sliding, extent, left_padding = left_padding, shape_ref = shape_ref)
+        return result, _BandedProof(offset, rel, proj, sliding, extent, left_padding) if proven else None
+
+    def join(native, proven, columns, *, axis):
+        mask = native(columns, axis = axis)
+        if proven and native is _BANDED_CONCAT and mask.dtype == columns[0].dtype:
+            return mask, proven._replace(sinks = columns[1])
+        return mask, None
+
+    def attend(native, layer, proven, q, k, v, **kwargs):
+        if (proven and owns(layer) and all(type(a) is mx.array and a.ndim == 4 for a in (q, k, v))
+                and kwargs["mask"].shape == (*q.shape[:3], k.shape[2])
+                and q.dtype == k.dtype == v.dtype == kwargs["mask"].dtype):
+            dispatch = attention._unmasked_rows_dispatch(native)
+            if dispatch is not None:
+                if os.environ.get("UNSLOTH_MLX_INKLING2_ATTN", "1") != "0":
+                    out = _relative_attend(dispatch, layer, proven, q, k, v, kwargs)
+                    if out is not None:
+                        return out
+                return dispatch(q, k, v, **kwargs)
+        return native(q, k, v, **kwargs)
+
+    @functools.wraps(original)
+    def route(self, /, *args, **kwargs):
+        if (owns(self) and original.__code__ is call_code and original.__defaults__ is adapted.__defaults__
+                and original.__kwdefaults__ is adapted.__kwdefaults__):
+            return adapted(produce, join, attend, self, *args, **kwargs)
+        return original(self, *args, **kwargs)
+
+    return route
+
+
+@contextmanager
+def proven_banded_attention(model, *, _modules = None):
+    """Omit the fully-masked-row selections when the native relative mask has a finite witness in every row."""
+    global _BANDED_CALL
+    language = sys.modules.get("mlx_vlm.models.inkling2.language")
+    producer = sys.modules.get("mlx_vlm.models.inkling.language")
+    cls = getattr(language, "Attention", None)
+    layers = [m for _, m in _fusion_modules(model, _modules) if type(m) is cls] if cls is not None else []
+    entered = []
+    try:
+        with _BANDED_LOCK:
+            if layers and producer and os.environ.get("UNSLOTH_MLX_PROVEN_BANDED_MASK", "1") != "0":
+                if _BANDED_CALL is None and all(hasattr(producer, key) for key in ("_mask_v2_kernel", "_rup")):
+                    route = _banded_attention_route(cls, language, producer)
+                    if route is not None:
+                        _BANDED_CALL = cls, vars(cls)["_attention"], route
+                        cls._attention = route
+                if _BANDED_CALL and _BANDED_CALL[0] is cls and vars(cls).get("_attention") is _BANDED_CALL[2]:
+                    for layer in layers:
+                        _BANDED_OWNERS.setdefault(id(layer), [layer, 0])[1] += 1
+                        entered.append(id(layer))
+        yield model
+    finally:
+        with _BANDED_LOCK:
+            for key in entered:
+                _BANDED_OWNERS[key][1] -= 1
+                if not _BANDED_OWNERS[key][1]:
+                    del _BANDED_OWNERS[key]
+            if _BANDED_CALL and not _BANDED_OWNERS:
+                cls, original, route = _BANDED_CALL
+                if vars(cls).get("_attention") is route:
+                    cls._attention = original
+                _BANDED_CALL = None
+
+
 # The model families the exact speculative scopes serve.
 SPECULATIVE_FAMILIES = {
     "qwen3_5": SpeculativeFamily(
@@ -21253,6 +22314,7 @@ INFERENCE_SCOPES = [
     InferenceScope(nax_quantized_linear, int8_prefill = True),
     InferenceScope(dense_prefill_linear),
     InferenceScope(native_window_attention),
+    InferenceScope(proven_banded_attention),
     InferenceScope(singleton_quantized_decode, speculative = True),
     InferenceScope(ane_prefill_mlp, ane_prefill = True),
     InferenceScope(fused_packed_gated_delta),
@@ -21280,6 +22342,7 @@ INFERENCE_SCOPES = [
     InferenceScope(exact_dilated_depthwise_conv),
     InferenceScope(compact_conv_state),
     InferenceScope(exact_inkling2_decode_submit),
+    InferenceScope(fused_short_conv),
 ]
 
 
