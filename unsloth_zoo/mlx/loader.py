@@ -519,43 +519,45 @@ def _is_lora_wrapper(module):
 def _raise_on_kept_adapter_mismatch(modules, lora_config):
     """A second get_peft_model keeps the adapters it finds, so a different rank, scale or adapter type would be
     silently ignored; refuse it like the PEFT path does."""
-    from .utils import _coerce_mlx_lora_scale
+    import mlx.core as mx
+    from .utils import _coerce_mlx_lora_scale, _infer_mlx_lora_rank
 
-    kept = set()
-    for module in modules:
-        lora_a = getattr(module, "lora_a", None)
-        ndim = getattr(lora_a, "ndim", None)
-        # (in, r) for linear / embedding / conv wrappers, (experts, r, in) for switch layers.
-        rank = lora_a.shape[-1] if ndim == 2 else lora_a.shape[-2] if ndim == 3 else None
-        scale = getattr(module, "scale", None)
-        keep = getattr(getattr(module, "dropout", None), "_p_1", None)
-        kept.add((
-            rank,
-            None if scale is None else _coerce_mlx_lora_scale(scale),
-            type(module).__name__.startswith("DoRA"),
-            None if keep is None else 1.0 - float(keep),
-        ))
     requested = (
         lora_config["rank"], float(lora_config["scale"]), lora_config["use_dora"],
         float(lora_config["dropout"] or 0.0),
     )
-    def same_rank_scale(rank, scale):
+    kept = set()
+    for module in modules:
+        scale = getattr(module, "scale", None)
+        # An array scale (per-expert switch layers) is compared at its own precision: float16 holds 45.25483 as 45.25.
+        dtype = getattr(scale, "dtype", None)
+        wanted = requested[1] if dtype is None else float(mx.array(requested[1]).astype(dtype))
+        keep = getattr(getattr(module, "dropout", None), "_p_1", None)
+        kept.add((
+            _infer_mlx_lora_rank(module),
+            None if scale is None else _coerce_mlx_lora_scale(scale),
+            type(module).__name__.startswith("DoRA"),
+            None if keep is None else 1.0 - float(keep),
+            wanted,
+        ))
+
+    def same_rank_scale(rank, scale, wanted):
         return ((rank is None or rank == requested[0])
-                and (scale is None or math.isclose(scale, requested[1], rel_tol=1e-5)))
+                and (scale is None or math.isclose(scale, wanted, rel_tol=1e-5)))
 
     # An imported adapter with rank_pattern / alpha_pattern keeps several (r, scale) pairs; the request names the
     # top-level one, so it need only match one of them.
-    mixed = len({(rank, scale) for rank, scale, _dora, _dropout in kept}) > 1
-    if (mixed and not any(same_rank_scale(rank, scale) for rank, scale, _dora, _dropout in kept)) or any(
-        (not mixed and not same_rank_scale(rank, scale))
+    mixed = len({(rank, scale) for rank, scale, _dora, _dropout, _wanted in kept}) > 1
+    if (mixed and not any(same_rank_scale(rank, scale, wanted) for rank, scale, _d, _p, wanted in kept)) or any(
+        (not mixed and not same_rank_scale(rank, scale, wanted))
         or dora != requested[2]
         or (dropout is not None and not math.isclose(dropout, requested[3], abs_tol=1e-6))
-        for rank, scale, dora, dropout in kept
+        for rank, scale, dora, dropout, wanted in kept
     ):
-        found = "; ".join(
+        found = "; ".join(sorted({
             f"r={rank}, scale={scale}, use_dora={dora}, lora_dropout={dropout}"
-            for rank, scale, dora, dropout in sorted(kept, key=str)
-        )
+            for rank, scale, dora, dropout, _wanted in kept
+        }))
         raise TypeError(
             "Unsloth: Your model already has LoRA adapters. Your new parameters are different. "
             f"Found {found}; requested r={requested[0]}, scale={requested[1]}, use_dora={requested[2]}, "

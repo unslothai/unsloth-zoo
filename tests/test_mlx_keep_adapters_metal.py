@@ -372,3 +372,28 @@ def test_reloaded_adapters_refuse_a_narrower_request(narrower):
     model = _as_reloaded(_peft(llama.Model(llama.ModelArgs(**ARGS)), target_modules=["q_proj", "o_proj"]))
     with pytest.raises(TypeError, match="outside the request"):
         _peft(model, **narrower)
+
+
+def test_kept_float16_per_expert_scales_match_their_own_settings():
+    mixtral = pytest.importorskip("mlx_lm.models.mixtral")
+    args = dict(ARGS, model_type="mixtral", num_local_experts=4, num_experts_per_tok=2, num_key_value_heads=4)
+    config = dict(r=8, lora_alpha=128, use_rslora=True, use_gradient_checkpointing=False,
+                  target_modules=["gate_proj", "up_proj", "down_proj"])
+    model = FastMLXModel.get_peft_model(mixtral.Model(mixtral.ModelArgs(**args)), **config)
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    for _n, module in model.named_modules():
+        if type(module).__name__ == "LoRASwitchLinear":
+            module.scale = mx.full((4, 1, 1), float(module.scale), dtype=mx.float16)
+    FastMLXModel.get_peft_model(model, **config)
+
+
+def test_kept_adapters_with_layer_wrapped_tensors_refuse_another_rank():
+    model = _as_reloaded(_peft(llama.Model(llama.ModelArgs(**ARGS))))
+    attn = model.model.layers[0].self_attn
+    for name in ("q_proj", "v_proj"):
+        wrapper = getattr(attn, name)
+        a, b = nn.Linear(32, 4, bias=False), nn.Linear(4, 32, bias=False)
+        a.weight, b.weight = wrapper.lora_a.T, wrapper.lora_b.T
+        wrapper.lora_a, wrapper.lora_b = a, b
+    with pytest.raises(TypeError, match="already has LoRA adapters"):
+        FastMLXModel.get_peft_model(model, r=8, lora_alpha=32, use_gradient_checkpointing=False)
