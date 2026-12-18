@@ -14,7 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Residual LoRA inits on CPU: disable_adapter() must give the initial model, not the residual base W - s * B0 @ A0."""
+"""Residual LoRA inits on CPU: disable_adapter() must give the initial model, not the residual base W - s * B0 @ A0.
+Unsloth's GPU wrapper swaps the same way; whichever runs first re-enables the layers and the other skips them."""
 
 import contextlib
 import functools
@@ -119,6 +120,7 @@ def _convertible_adapters(model, selected):
 
 
 def save_lora_relative_to_original_base(model):
+    """Save in PEFT's converted form (rank 2r on the original base); load_adapter slices it back to rank r."""
     import inspect
     import json
     import os
@@ -269,7 +271,7 @@ def _warn_once(reason):
 
 @contextlib.contextmanager
 def swap_in_initial_lora(model):
-    """Call inside disable_adapter(): swap in initial factors, dropout off, never written in place."""
+    """Call inside disable_adapter(): re-enable the snapshot layers with initial factors, dropout off, never written in place."""
     swapped = []
     enabled = []
     dropouts = []
