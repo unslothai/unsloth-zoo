@@ -3482,6 +3482,63 @@ def test_folded_lane_projection_matches_separate_preparation(monkeypatch):
         assert calls.count((rows, group)) == (2 if (rows, group) == bad else 3)
 
 
+def _inkling2_submit_lm(looped = True):
+    cfg_mod = pytest.importorskip("mlx_vlm.models.inkling2.config")
+    lang_mod = pytest.importorskip("mlx_vlm.models.inkling2.language")
+    cfg = cfg_mod.TextConfig(
+        model_type = "inkling2_loop_text" if looped else "inkling2_text", hidden_size = 32, num_hidden_layers = 6,
+        vocab_size = 64, unpadded_vocab_size = 64, num_attention_heads = 2, num_key_value_heads = 1, head_dim = 16,
+        swa_num_attention_heads = 2, swa_num_key_value_heads = 1, swa_head_dim = 16, d_rel = 4, rel_extent = 8,
+        sliding_window_size = 8, intermediate_size = 32, n_routed_experts = 4, num_experts_per_tok = 2,
+        n_layers_per_attn_res_block = 1,
+        layer_types = ["hybrid_sliding"] * 3 + ["full_attention", "hybrid_sliding", "full_attention"],
+        loop_config = {"core_start": 2, "core_end": 4, "num_passes": 2, "gate_rank": 4} if looped else None)
+    lm = lang_mod.LanguageModel(cfg)
+    lm.update(nn.utils.tree_unflatten([(k, (mx.random.normal(v.shape, key = mx.random.key(i + 1)) * 0.1).astype(v.dtype))
+                                       for i, (k, v) in enumerate(nn.utils.tree_flatten(lm.parameters()))]))
+    lm.set_dtype(mx.bfloat16); lm.eval(); mx.eval(lm.parameters()); return lm, lang_mod
+
+
+def test_inkling2_decode_submit_matches_stock_and_cadence(monkeypatch):
+    lm, lang = _inkling2_submit_lm(looped = True); model = lm.model
+    t1, t2 = mx.array([[7]], mx.int32), mx.array([[3, 11]], mx.int32)
+    ref_cache = lm.make_cache(); ref_pre = model(t2, cache = ref_cache, skip_final_norm = True)
+    ref_t1, ref_caps = model(t1, cache = ref_cache, skip_final_norm = False, capture_layer_ids = [1, 5, 8])
+    ref_nc, ref_ver = model(t1), model(t2, skip_final_norm = True, speculative_verify = True)
+    seen, calls, real_submit = [], [], decode._submit
+    monkeypatch.setattr(decode, "_submit", lambda *a: (seen.append(len(calls)), real_submit(*a)))
+    for layer in model.layers:
+        orig = type(layer).__call__
+        layer.__class__ = type("_CountedLayer", (type(layer),), {"__call__": lambda self, *a, _o = orig, **kw: (calls.append(1), _o(self, *a, **kw))[1]})
+    with decode.exact_inkling2_decode_submit(lm):
+        assert type(model) is not lang.TextModel; cache = lm.make_cache()
+        _equal(model(t2, cache = cache, skip_final_norm = True), ref_pre); assert seen == []
+        calls.clear(); out_t1, out_caps = model(t1, cache = cache, skip_final_norm = False, capture_layer_ids = [1, 5, 8])
+        assert seen == [4, 8] and len(out_caps) == 3; _equal(out_t1, ref_t1); [_equal(g, e) for g, e in zip(out_caps, ref_caps)]
+        seen.clear(); calls.clear(); _equal(model(t2, skip_final_norm = True, speculative_verify = True), ref_ver); assert seen == [4, 8]
+        seen.clear(); calls.clear()
+        with decode.native_lane_projections(): _equal(model(t1), ref_nc)
+        assert seen == []; _equal(mx.compile(lambda inp: model(inp))(t1), ref_nc)
+        with pytest.raises(ValueError, match = "async_eval"): mx.compile(lambda inp: model(inp, speculative_verify = True))(t2)
+    assert type(model) is lang.TextModel and "_unsloth_inkling2_schedule" not in model.__dict__
+
+
+def test_inkling2_decode_submit_scope_guards_and_restore(monkeypatch):
+    looped, lang = _inkling2_submit_lm(looped = True)[0].model, _inkling2_submit_lm(looped = True)[1]
+    for target in (_inkling2_submit_lm(looped = False)[0].model, _inkling2_submit_lm(looped = True)[0].model.train()):
+        with decode.exact_inkling2_decode_submit(target): assert type(target) is lang.TextModel
+    monkeypatch.setenv("UNSLOTH_MLX_INKLING2_DECODE_SUBMIT", "0")
+    with decode.exact_inkling2_decode_submit(looped): assert type(looped) is lang.TextModel
+    monkeypatch.delenv("UNSLOTH_MLX_INKLING2_DECODE_SUBMIT")
+    with decode.exact_inkling2_decode_submit(looped):
+        with decode.exact_inkling2_decode_submit(looped): assert looped._unsloth_inkling2_submit_scopes == 2
+        assert type(looped) is not lang.TextModel and looped._unsloth_inkling2_submit_scopes == 1
+        with pytest.raises(ValueError, match = "capture_layer_ids"): looped(mx.array([[1]], mx.int32), capture_layer_ids = [9])
+        with pytest.raises(ValueError, match = "separate cache"): looped(mx.array([[1]], mx.int32), cache = [None])
+        monkeypatch.setattr(lang.TextModel, "__call__", lambda *a, **k: "rebound"); assert looped(mx.array([[1]], mx.int32)) == "rebound"
+    assert type(looped) is lang.TextModel and decode.exact_inkling2_decode_submit in {s.enter for s in decode.INFERENCE_SCOPES}
+
+
 def _sc_layer(monkeypatch, channels = 128, conv_idx = 0, seed = 11):
     inkling = pytest.importorskip("mlx_vlm.models.inkling2.language", reason = "mlx-vlm < 0.8.1 has no Inkling 2")
     layer = inkling.ShortConvolution(channels, 4, conv_idx)

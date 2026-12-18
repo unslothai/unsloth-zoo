@@ -21805,6 +21805,140 @@ def exact_dilated_depthwise_conv(model, *, _modules = None):
                         module.__class__ = nn.Conv1d
 
 
+_INKLING2_LANGUAGE = "mlx_vlm.models.inkling2.language"
+_INKLING2_DECODE_SUBMIT_CONTRACT = {_INKLING2_LANGUAGE: {"TextModel.__call__": "8be327f5050339de"}}
+_INKLING2_DECODE_SUBMIT_CADENCE = 4
+_INKLING2_DECODE_SUBMIT_LOCK = RLock()
+_INKLING2_DECODE_SUBMIT_CLASSES = {}
+
+
+def _inkling2_visit_schedule(module):
+    layers, indices, loop = tuple(module.layers), tuple(module.layer_indices), module.loop
+    core_start, core_end = loop.core_start, loop.core_end
+    steps = tuple(
+        (
+            visit,
+            layers[index],
+            index == core_start,
+            index == core_start and visit == index,
+            index - core_start if core_start <= index < core_end else -1,
+            (visit + 1) % _INKLING2_DECODE_SUBMIT_CADENCE == 0,
+        )
+        for visit, index in enumerate(indices)
+    )
+    return layers, indices, (loop, core_start, core_end), steps
+
+
+def _inkling2_decode_submit_class(base):
+    cls = _INKLING2_DECODE_SUBMIT_CLASSES.get(base)
+    if cls is None:
+        def __call__(self, inputs, cache = None, input_embeddings = None, skip_final_norm = False,
+                     capture_layer_ids = None, speculative_verify = False):
+            bindings = self.__dict__.get("_unsloth_inkling2_submit_bindings")
+            if self.training or self.loop is None or bindings is None or not _bindings_intact(bindings):
+                return base.__call__(self, inputs, cache = cache, input_embeddings = input_embeddings,
+                                     skip_final_norm = skip_final_norm, capture_layer_ids = capture_layer_ids,
+                                     speculative_verify = speculative_verify)
+            schedule = self.__dict__.get("_unsloth_inkling2_schedule")
+            # Layers are compared by identity: `==` on two modules compares their arrays.
+            if (schedule is None or len(self.layers) != len(schedule[0])
+                    or any(a is not b for a, b in zip(self.layers, schedule[0]))
+                    or tuple(self.layer_indices) != schedule[1]
+                    or (self.loop, self.loop.core_start, self.loop.core_end) != schedule[2]):
+                schedule = _inkling2_visit_schedule(self)
+                self.__dict__["_unsloth_inkling2_schedule"] = schedule
+            _, indices, _, steps = schedule
+            visit_count = len(indices)
+            captures = {}
+            if capture_layer_ids is not None and (
+                len(capture_layer_ids) != len(set(capture_layer_ids))
+                or any(type(i) is not int or not 0 <= i <= visit_count for i in capture_layer_ids)
+            ):
+                raise ValueError("Invalid Inkling 2 capture_layer_ids")
+            requested = set(capture_layer_ids or ())
+            x = self.embed(inputs) if input_embeddings is None else input_embeddings
+            if cache and len(cache) != visit_count:
+                raise ValueError("Inkling 2 requires a separate cache for every layer visit")
+            blocks, bank, message_queries, scale = [], None, self.message_queries, x.shape[-1] ** -0.5
+            verify = bool(speculative_verify)
+            submit_decode = (not verify and not getattr(_LANE_STATE, "native", False)
+                             and x.shape[1] == 1 and mx.default_device() == mx.gpu)
+            for visit, layer, is_core_start, is_first_core_start, msg_slot, submit in steps:
+                if is_core_start:
+                    if is_first_core_start:
+                        prelude, prelude_blocks = x, blocks.copy()
+                    else:
+                        states = mx.stack([*blocks[len(prelude_blocks) + 1 :], x], axis = -2)
+                        bank = mx.fast.rms_norm(states.astype(mx.float32), None, 1e-6)
+                        x, blocks = prelude, prelude_blocks.copy()
+                messages = None
+                if bank is not None and msg_slot >= 0:
+                    scores = (message_queries[msg_slot] @ bank.swapaxes(-1, -2)) * scale
+                    messages = mx.softmax(scores, axis = -1) @ bank
+                if visit in requested:
+                    captures[visit] = x
+                x = layer(x, blocks, cache[visit] if cache else None, messages, speculative_verify = verify)
+                if submit and verify:
+                    _submit(x)
+                elif submit and submit_decode:
+                    try:
+                        _submit(x)
+                    except ValueError:  # not allowed inside a function transformation
+                        pass
+            h = self.final_input(blocks, x)[..., 0, :]
+            normalized = self.norm(h).astype(x.dtype)
+            if visit_count in requested:
+                captures[visit_count] = normalized
+            result = h if skip_final_norm else normalized
+            if capture_layer_ids is not None:
+                return result, [captures[i] for i in capture_layer_ids]
+            return result
+
+        cls = type(f"_Submitted{base.__name__}", (base,), {"__call__": __call__})
+        _INKLING2_DECODE_SUBMIT_CLASSES[base] = cls
+    return cls
+
+
+@contextmanager
+def exact_inkling2_decode_submit(model, *, _modules = None):
+    """Submit looped Inkling 2 plain-decode visits asynchronously every 4 visits with pre-bound visit metadata."""
+    changed = []
+    try:
+        with _INKLING2_DECODE_SUBMIT_LOCK:
+            base = getattr(sys.modules.get(_INKLING2_LANGUAGE), "TextModel", None)
+            if base is not None and os.environ.get("UNSLOTH_MLX_INKLING2_DECODE_SUBMIT", "1") != "0":
+                bindings = None
+                for _, module in _fusion_modules(model, _modules):
+                    if not isinstance(module, base):
+                        continue
+                    if module.__dict__.get("_unsloth_inkling2_submit_scopes"):
+                        module._unsloth_inkling2_submit_scopes += 1
+                        changed.append(module)
+                        continue
+                    if type(module) is not base or module.training or module.loop is None:
+                        continue
+                    if bindings is None:
+                        bindings = _resolved_bindings(_INKLING2_DECODE_SUBMIT_CONTRACT) or ()
+                    if not bindings:
+                        break
+                    module.__dict__["_unsloth_inkling2_submit_bindings"] = bindings
+                    module.__dict__["_unsloth_inkling2_schedule"] = _inkling2_visit_schedule(module)
+                    module.__class__ = _inkling2_decode_submit_class(base)
+                    module._unsloth_inkling2_submit_scopes = 1
+                    changed.append(module)
+        yield model
+    finally:
+        with _INKLING2_DECODE_SUBMIT_LOCK:
+            for module in reversed(changed):
+                module._unsloth_inkling2_submit_scopes -= 1
+                if not module._unsloth_inkling2_submit_scopes:
+                    del module._unsloth_inkling2_submit_scopes
+                    module.__dict__.pop("_unsloth_inkling2_submit_bindings", None)
+                    module.__dict__.pop("_unsloth_inkling2_schedule", None)
+                    if type(module) in _INKLING2_DECODE_SUBMIT_CLASSES.values():
+                        module.__class__ = type(module).__base__
+
+
 @contextmanager
 def speculative_call(model, *, _modules = None):
     """Mark the language models and routed-expert blocks of a call that verifies drafts. What pays only there checks the
@@ -22198,6 +22332,7 @@ INFERENCE_SCOPES = [
     InferenceScope(exact_padded_row_decode),
     InferenceScope(exact_dilated_depthwise_conv),
     InferenceScope(compact_conv_state),
+    InferenceScope(exact_inkling2_decode_submit),
     InferenceScope(fused_short_conv),
 ]
 
