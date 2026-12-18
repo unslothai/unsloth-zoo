@@ -30,6 +30,25 @@ import mlx.core as mx
 from .nax import _source_probe_key
 
 
+_NATIVE_SDPA = mx.fast.scaled_dot_product_attention
+_FUSED_NATIVE_SDPA = None
+_GUARDED_SDPA = None
+_FUSED_GUARDED_SDPA = None
+
+
+def _register_sdpa_guard(guard, stock):
+    global _GUARDED_SDPA
+    if (stock is _NATIVE_SDPA and type(stock) is type(mx.add)) or stock is _FUSED_NATIVE_SDPA:
+        _GUARDED_SDPA = (guard, stock)
+
+
+def _unmasked_rows_dispatch(current):
+    for pair in (_GUARDED_SDPA, _FUSED_GUARDED_SDPA):
+        if pair is not None and current is pair[0]:
+            return pair[1]
+    return None
+
+
 def _result_dtype(queries, q_keys, q_values):
     # `mx.quantized_matmul` widens to float32 when either cache disagrees with the queries.
     same = queries.dtype == q_keys[1].dtype == q_values[1].dtype
@@ -251,10 +270,15 @@ def native_window_supported(q, k, v):
 
 def install_fused_attention():
     """Route eligible calls of every runtime onto the fused kernel, idempotently."""
+    global _FUSED_NATIVE_SDPA, _FUSED_GUARDED_SDPA
     stock = mx.fast.scaled_dot_product_attention
     if not getattr(stock, _FUSED_PATCH_FLAG, False):
         patched = fused_sdpa_over(stock)
         setattr(patched, _FUSED_PATCH_FLAG, True)
+        if stock is _NATIVE_SDPA and type(stock) is type(mx.add):
+            _FUSED_NATIVE_SDPA = patched
+        elif _GUARDED_SDPA is not None and stock is _GUARDED_SDPA[0]:
+            _FUSED_GUARDED_SDPA = (patched, fused_sdpa_over(_GUARDED_SDPA[1]))
         mx.fast.scaled_dot_product_attention = patched
 
 
