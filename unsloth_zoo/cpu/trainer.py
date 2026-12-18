@@ -1877,8 +1877,7 @@ def _count_sft_tokens(trainer, model, inputs):
         if mask is not None:
             trainer._total_train_tokens += trainer.accelerator.gather_for_metrics(mask.sum()).sum().item()
         elif inputs.get("position_ids", None) is not None:
-            # BFD packs can stay as separate rows: count every [batch, seq] position,
-            # not the coordinate planes of [planes, batch, seq] mrope ids.
+            # mrope ids are [planes, batch, seq]: count one plane so each position counts once.
             position_ids = inputs["position_ids"]
             count = position_ids[0].numel() if position_ids.ndim == 3 else position_ids.numel()
             local = torch.tensor(count, device = position_ids.device)
