@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""grpo_compute_loss's reference KL under kl_cap (UNSLOTH_GRPO_KL_CAP) against a float64 k3 oracle."""
-
 import math
 
 import pytest
@@ -28,8 +26,7 @@ XS = (-25.0, -15.0, -11.5, -8.0, -1.0, -1e-3, 0.0, 0.5, 2.0, 2.6, 2.62, 3.0, 4.0
 
 
 def _zoo_kl_grad(x, kl_cap, use_bias_correction_kl = False, old_shift = None):
-    """Per-token KL values and d loss / d new for one row ref - new = x, beta = 1, zero advantages.
-    old_shift: old = new - old_shift, so coef_1 = e^old_shift."""
+    """Returns (sum KL, per-token d loss / d new) for ref - new = x, beta = 1, zero advantages; coef_1 = e^old_shift."""
     ref = torch.zeros(1, len(x), dtype = torch.float64)
     new = (ref - torch.tensor([x], dtype = torch.float64)).requires_grad_(True)
     old = None if old_shift is None else new.detach() - old_shift
@@ -86,7 +83,6 @@ def test_all_caps_agree_below_threshold():
 
 @pytest.mark.parametrize("x", [3.0, 4.0, 6.0, 9.0])
 def test_suppressed_token_keeps_restoring_gradient(x):
-    # ref / pi = e^x: the clamp passes no gradient, linear a constant -(e^C - 1), none the exact -(e^x - 1).
     assert _zoo_kl_grad([x], "clamp")[1].item() == 0.0
     assert _zoo_kl_grad([x], "linear")[1].item() == pytest.approx(-math.expm1(C), rel = 1e-12)
     assert _zoo_kl_grad([x], "none")[1].item() == pytest.approx(-math.expm1(x), rel = 1e-12)
@@ -113,8 +109,7 @@ def test_fused_route_off_for_non_default_cap():
 
 @pytest.mark.parametrize("x", [-11.5, -15.0])
 def test_negative_side_cap_only_under_clamp(x):
-    # ref / pi = e^x < e^-11: k3 = e^x - 1 - x > 10. clamp passes no gradient; linear and none keep k3 and its
-    # bounded gradient d k3 / d new = 1 - e^x.
+    # k3 = e^x - 1 - x > 10 for x < -11: only clamp caps it.
     value, grad = _zoo_kl_grad([x], "clamp")
     assert value == pytest.approx(10.0, rel = 1e-12) and grad.item() == 0.0
     for cap in ("linear", "none"):
