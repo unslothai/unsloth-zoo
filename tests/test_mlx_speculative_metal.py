@@ -573,7 +573,7 @@ def test_a_verify_block_runs_its_rows_together_and_matches_one_token_decode_step
     mx.eval(lm(mx.array([ids[0][:24]]), cache = cache).logits)
     block, calls = mx.array([ids[0][24:35]]), []
     kernel = matmul.qmv_rows
-    kind = lambda inputs, staged: "prepared" if inputs is not None else "staged" if staged else "inline"
+    kind = lambda inputs = None, staged = False: "prepared" if inputs is not None else "staged" if staged else "inline"
     monkeypatch.setattr(matmul, "qmv_rows", lambda x, *args: calls.append((*x.shape, kind(*args[5:]))) or kernel(x, *args))
     matmul.compile_qmv_rows.cache_clear()
     monkeypatch.setattr(inference, "_QMV_ROWS_LAYOUTS", {})
