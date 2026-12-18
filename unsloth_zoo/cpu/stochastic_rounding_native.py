@@ -334,13 +334,15 @@ def _msvc_env():
         return None
     tools = "Microsoft.VisualStudio.Component.VC.Tools." + ("ARM64" if arm else "x86.x64")
     found = subprocess.run([vswhere, "-latest", "-products", "*", "-requires", tools, "-property",
-                            "installationPath"], capture_output = True, text = True, timeout = 60).stdout.strip()
+                            "installationPath", "-utf8"], capture_output = True, encoding = "utf-8", errors = "replace",
+                           timeout = 60).stdout.strip()
     vcvars = os.path.join(found.splitlines()[0], "VC", "Auxiliary", "Build", "vcvarsall.bat") if found else ""
     if not os.path.isfile(vcvars):
         return None
     # cmd pipes `set` in the OEM code page, not the ANSI one Python decodes: /u makes it UTF-16 (as setuptools does).
+    # /d: an AutoRun command printing single bytes (chcp) would misalign that UTF-16 stream.
     # VSCMD_SKIP_SENDTELEMETRY: see loader._load_msvc_environment.
-    run = subprocess.run(f'cmd /u /s /c ""{vcvars}" {"arm64" if arm else "x64"} >nul && set"', capture_output = True,
+    run = subprocess.run(f'cmd /d /u /s /c ""{vcvars}" {"arm64" if arm else "x64"} >nul && set"', capture_output = True,
                          encoding = "utf-16-le", errors = "replace", timeout = 300,
                          env = {**os.environ, "VSCMD_SKIP_SENDTELEMETRY": "1"})
     env = dict(line.split("=", 1) for line in run.stdout.splitlines() if "=" in line and not line.startswith("="))

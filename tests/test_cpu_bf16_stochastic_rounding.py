@@ -489,6 +489,8 @@ def test_vcvars_environment_keeps_a_non_ascii_profile_path(monkeypatch):
         if isinstance(cmd, list):  # vswhere
             return SimpleNamespace(stdout = "C:\\VS\n", returncode = 0)
         raw = f"PATH=C:\\VS\\bin\r\nTEMP={temp}\r\n".encode("utf-16-le" if "/u " in cmd.lower() else "cp850")
+        if "/d " not in cmd.lower():  # an AutoRun `chcp` prints its line as single bytes first
+            raw = b"Active code page: 65001\r\n" + raw
         if kwargs.get("text") or kwargs.get("encoding"):
             raw = raw.decode(kwargs.get("encoding") or "cp1252", kwargs.get("errors") or "strict").replace("\r\n", "\n")
         return SimpleNamespace(stdout = raw, returncode = 0)
