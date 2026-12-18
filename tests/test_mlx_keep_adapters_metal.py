@@ -326,3 +326,9 @@ def test_reloaded_partial_adapters_refuse_the_default_language_request():
         _peft(model)
     model = _as_reloaded(_peft(llama.Model(llama.ModelArgs(**ARGS))))
     _peft(model)
+
+
+def test_reloaded_adapters_refuse_a_default_request_with_every_role_off():
+    model = _as_reloaded(_peft(llama.Model(llama.ModelArgs(**ARGS))))
+    with pytest.raises(ValueError):
+        _peft(model, finetune_attention_modules=False, finetune_mlp_modules=False)

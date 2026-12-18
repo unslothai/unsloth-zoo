@@ -11550,7 +11550,8 @@ class FastMLXModel:
                     matched += vision_matched
                 matched += len(projector)
             # A request that selects nothing is refused, as a fresh call refuses it.
-            if explicit and matched == 0 and not _cpt_lm_head_keys and not _cpt_full_specs:
+            if ((explicit or targets_defaulted) and matched == 0 and not _cpt_lm_head_keys and not _cpt_full_specs
+                    and (finetune_language_layers or train_vision or train_projector)):
                 _raise_no_lora_targets(target_modules, model, _requested_target_modules)
             if missing:
                 raise TypeError(
