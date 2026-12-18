@@ -279,7 +279,7 @@ def _simd_matrix_gpu():
 def _staged_submit_window():
     if mx.__version__ != "0.32.5":
         return 0
-    if not mx.metal.is_available() or nax._gpu_generation() is None:
+    if not mx.metal.is_available() or not callable(getattr(mx, "async_eval", None)):
         return 0
     return _STAGED_SUBMIT_ROOTS
 

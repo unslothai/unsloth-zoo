@@ -3105,16 +3105,22 @@ def test_resident_ple_lookup_serves_the_stock_rows_of_a_layout_it_cannot_read(qw
     assert lookups.call_count == (layout != "strided")
 
 
-def test_staged_submit_window_opens_on_every_known_gpu(monkeypatch):
+def test_staged_submit_window_requires_the_validated_metal_runtime_and_async_eval(monkeypatch):
     from unsloth_zoo.mlx import inference
     window = inference._staged_submit_window.__wrapped__
-    if window() == 0:
-        pytest.skip("the submit window needs MLX 0.32.5 on a known Apple GPU")
-    for tensor_units in (False, True):
-        monkeypatch.setattr(inference.nax, "_nax_gpu", lambda: tensor_units)
-        assert window() == inference._STAGED_SUBMIT_ROOTS
-    monkeypatch.setattr(inference.nax, "_gpu_generation", lambda: None)
-    assert window() == 0
+    monkeypatch.setattr(inference.nax, "_gpu_generation", lambda: pytest.fail("submission is independent of GPU generation"))
+    for version, metal, submit, enabled in [
+        ("0.32.5", True, mx.async_eval, True),
+        ("0.32.6", True, mx.async_eval, False),
+        ("0.32.5", False, mx.async_eval, False),
+        ("0.32.5", True, None, False),
+        ("0.32.5", True, object(), False),
+    ]:
+        with monkeypatch.context() as patch:
+            patch.setattr(mx, "__version__", version)
+            patch.setattr(mx.metal, "is_available", lambda: metal)
+            patch.setattr(mx, "async_eval", submit)
+            assert window() == (inference._STAGED_SUBMIT_ROOTS if enabled else 0)
     bound = inference._STAGED_FORWARD_ROWS
     assert [inference._staged_forward_rows(mx.zeros((1, n), mx.int32)) for n in (bound, bound + 1)] == [bound, 0]
 
