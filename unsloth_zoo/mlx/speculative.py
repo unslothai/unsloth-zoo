@@ -187,9 +187,11 @@ class ReplyStats:
     # A bare prior weighs as a few samples, so it yields to a reply's first rounds but not to one of them.
     PRIOR_SAMPLES = 3
 
-    def __init__(self, draft: list[_Ema], copy: _Ema, backoff: int, weight: int = 1):
+    def __init__(self, draft: list[_Ema], copy: _Ema, backoff: int, weight: int = 1, local_doubt: bool = False):
         seed = lambda ema: _Ema(ema.value, min(weight, max(self.PRIOR_SAMPLES, ema.count)))
         self.draft = [seed(ema) for ema in draft]
+        self.draft_seed_counts = [ema.count for ema in self.draft] if local_doubt else None
+        self.unspeculated = 0
         self.draft_seen = [ema.count > 1 for ema in draft]
         self.copy = seed(copy)
         self.load_draft, self.load_copy = draft, copy
@@ -205,12 +207,14 @@ class ReplyStats:
             return self.draft[position].value
         return min(self.draft[position].value, self.draft_rate(position - 1))
 
-    def expected(self, row: RowPlan, optimism: float = 0.0) -> float:
-        """Expected emitted tokens; ``optimism`` > 0 takes each rate at that many standard errors above, on the load's samples."""
+    def expected(self, row: RowPlan, optimism: float = 0.0, *, local_samples: bool = False) -> float:
+        """Expected emitted tokens, optionally using an upper bound on each acceptance rate."""
         expected, reach = 1.0, 1.0
         for position in range(row.length):
             if row.source == "draft":
                 rate, samples = self.draft_rate(position), self.load_draft[position].count
+                if local_samples and self.draft_seed_counts is not None:
+                    samples = self.draft[position].count - self.draft_seed_counts[position]
             else:
                 rate, samples = self.copy.value, self.load_copy.count
             reach *= _upper(rate, samples, optimism) if optimism else rate
@@ -476,6 +480,7 @@ class DraftController:
         self._probe_left = 0
         # Set by an engine whose drafter reports confidences.
         self.trims = False
+        self.reply_local_doubt = False
         self.draft_block_depth = 0
         # Set by an engine whose drafter names the verify rows below which a draft round gains nothing.
         self.min_rows = 0
@@ -509,7 +514,8 @@ class DraftController:
         return self._reply_stats()
 
     def _reply_stats(self) -> ReplyStats:
-        return ReplyStats(self.draft_acceptance, self.copy_acceptance, self._base_backoff, self.seed_weight)
+        return ReplyStats(self.draft_acceptance, self.copy_acceptance, self._base_backoff, self.seed_weight,
+                          self.reply_local_doubt)
 
     def plain_seconds(self) -> float | None:
         cost = self.plain_cost.get(_bucket(1))
@@ -625,7 +631,11 @@ class DraftController:
               planning: bool = True) -> float:
         if plan.kind == "plain":
             return len(rows) / self._plain_step(_bucket(len(rows)))
-        expected = sum(state.stats.expected(row, optimism) for row, state in zip(plan.rows, rows))
+        if (optimism and self.reply_local_doubt and len(rows) == 1
+                and getattr(rows[0].stats.expected, "__func__", None) is ReplyStats.expected):
+            expected = sum(state.stats.expected(row, optimism, local_samples = True) for row, state in zip(plan.rows, rows))
+        else:
+            expected = sum(state.stats.expected(row, optimism) for row, state in zip(plan.rows, rows))
         return expected / (self.round_seconds(plan, rows, width, expected if planning else None) * self._overhead(len(rows)))
 
     def _overhead(self, rows: int) -> float:
@@ -876,7 +886,11 @@ class DraftController:
                 return self._shorten(probe), True
             self._probe_left = 0
         rounds = [plan for plan in candidates if plan.kind == "round"]
-        optimism = self.optimism * 0.5 ** (self._unspeculated / self.doubt_half_life)
+        unspeculated = self._unspeculated
+        if self.reply_local_doubt and len(rows) == 1 and rows[0].can_draft:
+            # The previous reply's plain run supplies no acceptance evidence for this one.
+            unspeculated = rows[0].stats.unspeculated
+        optimism = self.optimism * 0.5 ** (unspeculated / self.doubt_half_life)
         doubt = 1.0
         if rounds and optimism:
             point = max(rounds, key = lambda plan: self.score(plan, rows))
@@ -1020,6 +1034,7 @@ class DraftController:
             self.plain_cost.setdefault(bucket, _Ema()).update_time(step_seconds, self.cost_alpha)
         for state in rows:
             state.stats.tokens += steps
+            state.stats.unspeculated += steps
             if len(rows) > 1:
                 state.stats.parallel_plain = True
         self.tokens += steps * len(rows)
@@ -1126,6 +1141,8 @@ class DraftController:
             # An engine-deepened round trains only the positions the controller can plan.
             depth = min(row.length, plan.controller_depth) if plan.controller_depth and row.source == "draft" else row.length
             stats = state.stats
+            if self._reference is None:
+                stats.unspeculated = 0
             if row.source == "draft":
                 stats.parallel_plain = False
             for position in range(min(count + 1, depth)):
@@ -1956,6 +1973,7 @@ class SpeculativeEngine:
             controller.calibrated_depth = (controller.max_depth if controller.deepened_profile is None
                                            else max(controller.max_depth, drafter.extended_depth))
         controller.min_rows = getattr(drafter, "min_verify_rows", 0)
+        controller.reply_local_doubt = getattr(drafter, "reply_local_doubt", False)
         controller.copy_profile = getattr(drafter, "copy_work", None)
         self._mrope = hasattr(self.lm, "_rope_deltas")
         self._rows: list[_Row] = []
@@ -4640,4 +4658,7 @@ def native_mtp_drafter(model_path: str | Path, target: nn.Module, *, lazy: bool 
     if (quantization is None and splitter.output_model_type == "qwen4_exp_mtp" and target is not None
             and any(key.endswith(".scales") for key, _ in tree_flatten(target.parameters()))):
         kwargs.setdefault("quantize", True)
-    return _head_drafter(model, target, lazy = lazy, fast_verify = fast_verify, **kwargs)
+    drafter = _head_drafter(model, target, lazy = lazy, fast_verify = fast_verify, **kwargs)
+    if isinstance(drafter, _Qwen4HeadDrafter):
+        drafter.reply_local_doubt = True
+    return drafter

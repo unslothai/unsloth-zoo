@@ -263,6 +263,30 @@ def test_controller_follows_cost_drift():
     assert _run(controller, _Machine(draft_slope = 0.9), [(draft, None)], rounds = 1500, seed = 1) == "plain"
 
 
+def test_reply_local_doubt_uses_current_samples_and_measured_prices():
+    c = DraftController(max_depth = 2)
+    c.reply_local_doubt, c._next_probe = True, float("inf")
+    c.draft_acceptance[:] = [_Ema(0.45, 10_000), _Ema(0.60, 10_000)]
+    c.verify_cost[1] = {2: _Ema(0.018, 2), 3: _Ema(0.020, 2)}
+    c.draft_cost = {1: _Ema(0.002, 2), 2: _Ema(0.003, 2)}
+    c.record_plain([RowState(c.new_reply())], 256, 3.2768, 0.0128)
+    row, plain = RowState(c.new_reply()), RoundPlan("plain", 8)
+    plans = [plain, RoundPlan("round", rows = (RowPlan("draft", 2),))]
+    assert c._choose(plans, [row], 1)[0] == plans[1]
+    c.record_plain([row], 256, 3.2768, 0.0128)
+    c._current, c._reference = None, c.score(plain, [row])
+    c.record_round(plans[1], [row], [0], seconds = 0.023, first_use = True)
+    assert c._choose(plans, [row], 1)[0] == plain
+    for accepted in (2, 0, 0, 0):
+        c.record_round(plans[1], [row], [accepted], seconds = 0.023, first_use = True)
+    assert c._choose(plans, [row], 1)[0] == plans[1]
+    first, second = (_upper(row.stats.draft_rate(i), n, 2) for i, n in enumerate((5, 1)))
+    assert c.score(plans[1], [row], optimism = 2) == pytest.approx((1 + first + first * second) / 0.023)
+    batch, plan = [row, RowState(c.new_reply())], replace(plans[1], rows = plans[1].rows * 2)
+    expected = sum(state.stats.expected(plans[1].rows[0], 2) for state in batch)
+    assert c.score(plan, batch, optimism = 2) == pytest.approx(expected / c.round_seconds(plan, batch))
+
+
 def test_controller_copies_only_while_copies_hold():
     machine = _Machine(draft_slope = 0.3)
     ((source, length),) = _run(DraftController(max_depth = 2, max_copy = 12), machine, [([0.6, 0.3], 0.97)], rounds = 1500)
