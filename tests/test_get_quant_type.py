@@ -25,7 +25,7 @@ from unsloth_zoo.utils import get_quant_type
 @pytest.mark.parametrize("quantization_config, expected", [
     ({"quant_method": "bitsandbytes", "load_in_4bit": True}, "bitsandbytes"),
     ({"quant_method": "fp8"}, "fp8"),
-    (BitsAndBytesConfig(load_in_4bit = True), "bitsandbytes"),
+    (BitsAndBytesConfig(), "bitsandbytes"),
     (FineGrainedFP8Config(), "fp8"),
     (None, None),
     ({}, None),
@@ -38,7 +38,7 @@ def test_get_quant_type_reads_dict_and_config_object(quantization_config, expect
 
 
 @pytest.mark.parametrize("quantization_config", [
-    BitsAndBytesConfig(load_in_4bit = True, bnb_4bit_quant_type = "nf4", bnb_4bit_use_double_quant = True),
+    BitsAndBytesConfig(bnb_4bit_quant_type = "nf4", bnb_4bit_use_double_quant = True),
     FineGrainedFP8Config(),
 ])
 def test_converter_reads_a_config_object_by_key(quantization_config):
