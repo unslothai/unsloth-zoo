@@ -553,14 +553,20 @@ def _raise_on_kept_adapter_mismatch(modules, lora_config):
 
 def _uncovered_language_targets(model, target_modules, finetune_last_n_layers=None):
     """Layer-local paths a fresh wrap would adapt that carry no kept adapter, matched like _resolve_lora_keys."""
-    specs = _mlx_lora_type_specs()
     roots = list(_mlx_language_layers(model))
     if finetune_last_n_layers is not None and roots:
         roots = roots[-max(1, min(int(finetune_last_n_layers), len(roots))):]
+    return _uncovered_targets(roots, target_modules)
+
+
+def _uncovered_targets(roots, target_modules, skip_subtrees=()):
+    specs = _mlx_lora_type_specs()
     missing = set()
     for root in roots:
         modules = dict(root.named_modules())
         for name, module in modules.items():
+            if _under_any(name, skip_subtrees):
+                continue
             if not _is_mlx_lora_base(module, specs):
                 continue
             parent = modules.get(name.rpartition(".")[0]) if "." in name else None
@@ -11406,9 +11412,10 @@ class FastMLXModel:
         has_adapters = len(kept) > 0
         # The call that added the adapters records its request; reuse refuses any difference, like the PEFT path.
         def _leaves(targets):
+            # Qualified names select differently from bare leaves, so they are compared as given.
             if isinstance(targets, str):
                 return targets
-            return sorted({str(t).rpartition(".")[2] for t in targets or ()})
+            return sorted({str(t) for t in targets or ()})
         peft_request = {
             "target_modules": None if targets_defaulted else _leaves(_requested_target_modules),
             "modules_to_save": _leaves(modules_to_save),
@@ -11449,6 +11456,14 @@ class FastMLXModel:
                 for flag, path in ((vision_flag, vision_path), ("train_projector", projector[0][2] if projector else None)):
                     if path and not any(name == path or name.startswith(f"{path}.") for name, _module in kept):
                         missing.append(f"{flag} ({path})")
+                if (train_vision and vision_module is not None and not targets_defaulted
+                        and isinstance(target_modules, (list, tuple, set, frozenset))):
+                    # The tower pass adapts each named projection, so every one needs a kept adapter.
+                    nested = [attr for owner, attr, _p, _m in projector if owner is vision_module]
+                    missing += [
+                        f"{vision_path}.{name}"
+                        for name in _uncovered_targets([vision_module], set(target_modules), nested)
+                    ]
             if missing:
                 raise TypeError(
                     "Unsloth: Your model already has LoRA adapters. Your new parameters are different. "

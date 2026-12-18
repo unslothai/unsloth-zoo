@@ -267,8 +267,14 @@ def test_kept_adapters_refuse_uncovered_head_and_all_linear_targets(targets):
 
 
 def test_kept_adapters_accept_a_layer_local_path_they_cover():
-    model = _peft(llama.Model(llama.ModelArgs(**ARGS)), target_modules=["q_proj"])
+    model = _as_reloaded(_peft(llama.Model(llama.ModelArgs(**ARGS)), target_modules=["q_proj"]))
     _peft(model, target_modules=["self_attn.q_proj"])
+
+
+def test_a_qualified_target_is_a_different_request_in_the_same_session():
+    model = _peft(llama.Model(llama.ModelArgs(**ARGS)), target_modules=["q_proj"])
+    with pytest.raises(TypeError, match="target_modules"):
+        _peft(model, target_modules=["self_attn.q_proj"])
 
 
 def test_kept_all_linear_adapters_accept_all_linear_again():
