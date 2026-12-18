@@ -74,7 +74,7 @@ def test_patch_sets_the_class_flag():
     Inkling2Experts = modeling.Inkling2Experts
     patch_inkling2_moe_experts()
     if not callable(getattr(Inkling2Experts, "_apply_gate", None)):
-        pytest.skip(reason = "Inkling 2 experts have no _apply_gate, so patch_inkling2_moe_experts leaves them unpatched")
+        pytest.skip(reason = "Inkling 2 experts lack _apply_gate, so the patch leaves them alone")
     assert Inkling2Experts._unsloth_replay_pin_capabilities == INKLING2_REPLAY_PIN_CAPABILITIES
 
 
