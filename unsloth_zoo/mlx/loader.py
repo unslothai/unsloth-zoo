@@ -11386,6 +11386,17 @@ class FastMLXModel:
         has_adapters = len(kept) > 0
         if has_adapters:
             _raise_on_kept_adapter_mismatch([module for _name, module in kept], lora_config)
+            if (not targets_defaulted and not _expand_all_linear
+                    and isinstance(target_modules, (list, tuple, set, frozenset))):
+                kept_leaves = {name.rpartition(".")[2] for name, _module in kept}
+                model_leaves = {name.rpartition(".")[2] for name, _module in model.named_modules()}
+                missing = sorted(set(target_modules) & model_leaves - kept_leaves)
+                if missing:
+                    raise TypeError(
+                        "Unsloth: Your model already has LoRA adapters. Your new parameters are different. "
+                        f"target_modules {missing} have no adapter yet, and kept adapters are not extended. "
+                        "Pass the adapter's own target_modules, or reload the base model."
+                    )
             if qat_scheme not in (None, False):
                 from .qat import validate_mlx_qat_targets
                 # Every kept wrapper must be one QAT can simulate (a LoRALinear over a quantized linear).
@@ -11407,6 +11418,7 @@ class FastMLXModel:
             if _cpt_full_specs:
                 model._unsloth_cpt_full_module_weight_keys = _full_module_weight_keys(model, _cpt_full_specs)
             kept_full = set(getattr(model, "_unsloth_cpt_full_module_weight_keys", None) or ())
+            _fix_missing_no_grad(model)
             import mlx.utils
             trained_before = {k for k, _v in mlx.utils.tree_flatten(model.trainable_parameters())}
             model.freeze()

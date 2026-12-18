@@ -223,3 +223,22 @@ def test_kept_adapters_leave_frozen_full_modules_frozen():
     assert "lm_head.lora_a" in trainable
     assert "lm_head.linear.weight" not in trainable
     assert "model.embed_tokens.weight" not in trainable
+
+
+def test_kept_adapters_refuse_targets_they_do_not_cover():
+    model = _peft(llama.Model(llama.ModelArgs(**ARGS)), target_modules=["q_proj"])
+    with pytest.raises(TypeError, match="v_proj"):
+        _peft(model, target_modules=["v_proj"])
+    _peft(model, target_modules=["q_proj"])
+
+
+def test_kept_adapters_repair_modules_built_without_init():
+    class Bare(nn.Module):
+        pass
+
+    model = _peft(llama.Model(llama.ModelArgs(**ARGS)))
+    bare = Bare.__new__(Bare)
+    dict.__init__(bare)
+    model.model.layers[0].bare = bare
+    model = _peft(model)
+    assert hasattr(bare, "_no_grad")
