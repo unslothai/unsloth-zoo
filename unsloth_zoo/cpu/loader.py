@@ -3837,7 +3837,7 @@ def save_pretrained_merged(self, save_directory, tokenizer = None, save_method =
     """UNSLOTH_QLORA_MERGE_BASE=dequant merges into the dequantized 4-bit weights; may differ from the 16-bit original."""
     _check_save_method(save_method)
     if not kwargs.pop("is_main_process", True):
-        return  # only the main rank exports, as on GPU
+        return
     if kwargs.pop("push_to_hub", False):
         # As on GPU, save_directory is then the Hub repo id; push_to_hub_merged reads dtype itself.
         return push_to_hub_merged(self, save_directory, tokenizer, save_method, **kwargs)
@@ -3879,7 +3879,7 @@ def push_to_hub_merged(self, repo_id, tokenizer = None, save_method = "merged_16
     _check_save_method(save_method)
     save_method = _merged_save_method(save_method, kwargs)
     if not kwargs.pop("is_main_process", True):
-        return  # only the main rank uploads, as on GPU
+        return
     _refuse_public_repo_for_private_push(repo_id, token, private)
     model, _ = _merged_copy(self, save_method)
     # Branch / PR / message options shared by model and tokenizer push_to_hub on transformers 4.57 and 5.x.
@@ -3920,7 +3920,7 @@ def save_pretrained_gguf(self, save_directory, tokenizer = None, quantization_me
             "Unsloth imatrix, imatrix_file='/path/to/imatrix' to use your own, or use q4_k_m / q5_k_m / q8_0 / bf16."
         )
     if not kwargs.pop("is_main_process", True):
-        return  # only the main rank exports, as on GPU
+        return
     if imatrix_file and all(m in ("bf16", "f16", "f32", "q8_0") for m in methods):
         _print(f"imatrix_file is ignored: {', '.join(methods)} is written without a llama-quantize pass.")
         imatrix_file = None
