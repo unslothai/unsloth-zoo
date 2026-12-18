@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A trainable_token_indices lm_head scored chunk by chunk from its frozen base weight and delta rows: no merged
-[V, H] weight, and loss / hidden / delta gradients equal to the head's own forward (UNSLOTH_TT_HEAD_CHUNKED_CE=0)."""
-
 import contextlib
 
 import pytest
@@ -82,7 +79,7 @@ def _inputs(dtype = torch.float64):
     g = torch.Generator().manual_seed(1)
     hidden = torch.randn(B, T, H, generator = g).to(dtype)
     labels = torch.randint(0, V, (B, T), generator = g)
-    labels[:, 2] = TOKENS[1]  # targets on trainable rows
+    labels[:, 2] = TOKENS[1]
     labels[1, 5] = TOKENS[3]
     labels[0, :4] = -100
     return hidden, labels
@@ -134,7 +131,6 @@ def test_chunked_tt_head_matches_its_forward_without_merging(tied, rows, kwargs,
     assert got[3] == 1, "the chunked trainable tokens path did not run"
     assert merges[0] == 0, "a merged [V, H] head weight was built"
     _close(got, want)
-    # The delta gradient is nonzero only where a trainable row is a target or carries softmax mass.
     assert got[2].abs().sum() > 0
 
 
@@ -185,7 +181,7 @@ def test_heads_it_cannot_score_exactly_keep_their_forward(case, monkeypatch):
         try:
             _second_adapter(model)
             model.base_model.set_adapter(["default", "other"])
-        except Exception as error:  # older PEFT: one active adapter per model
+        except Exception as error:
             pytest.skip(f"PEFT cannot activate two trainable tokens adapters: {error}")
         if len([n for n in head.token_adapter.active_adapters if n in head.token_adapter.trainable_tokens_delta]) < 2:
             pytest.skip("PEFT kept one adapter active")
@@ -202,7 +198,6 @@ def test_heads_it_cannot_score_exactly_keep_their_forward(case, monkeypatch):
             assert ce.trainable_tokens_head_parts(head) is None
         before = ce._TT_HEAD_CHUNKED_CALLS
         h = hidden.clone().requires_grad_(True)
-        # Callers pass a disabled or merged head's weight (no merge to build); the others go through their forward.
         weight = head.weight if case in ("disabled", "merged") else None
         smoothing = 0.1 if case == "label_smoothing" else 0.0
         extra = {"label_smoothing": smoothing} if smoothing else {}

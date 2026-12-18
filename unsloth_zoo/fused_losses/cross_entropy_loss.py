@@ -997,10 +997,8 @@ _CHUNKED_DROPOUT_HEAD = os.environ.get("UNSLOTH_CHUNKED_DROPOUT_HEAD", "1") != "
 _MODULE_HEAD_DROPOUT_CHUNKED_CALLS = 0  # engagement count (tests)
 # Trainable head tensors up to this many elements accumulate their per-chunk gradients in float32.
 _MODULE_HEAD_FP32_ACCUM_NUMEL = 1 << 26
-# UNSLOTH_TT_HEAD_CHUNKED_CE=0 scores a trainable_token_indices head through its own forward (merged [V, H] weight,
-# all-rows logits, a dense merged-weight gradient) instead of the chunked base-weight path below.
 _TT_HEAD_CHUNKED = os.environ.get("UNSLOTH_TT_HEAD_CHUNKED_CE", "1") != "0"
-_TT_HEAD_CHUNKED_CALLS = 0  # engagement count (tests)
+_TT_HEAD_CHUNKED_CALLS = 0
 
 
 def _fp16_without_scaler(lm_head, hidden_states, scaling):
@@ -1234,13 +1232,8 @@ def _module_head_chunked_ce(lm_head, vocab_size, hidden_states, targets, n_items
 
 
 class _TrainableTokensHeadCE(torch.autograd.Function):
-    """Chunked CE of an active TrainableTokensWrapper head, as UnslothChunkedCE scores a plain head, without the
-    merged weight. PEFT's forward is F.linear(h, W.index_copy(0, rows, delta.to(W))): a [V, H] copy of the head per
-    call, full logits, and in backward a dense [V, H] gradient of that copy of which only the trainable rows are
-    kept. Here each chunk's logits are h @ W.T with the trainable columns overwritten by h @ delta.T; the gradient
-    is taken in forward, for the hidden rows (the trainable columns through delta, the rest through W) and for the
-    delta rows only. The frozen base weight gets none. `scaling` (fp16 GradScaler) multiplies the stored
-    gradients; backward divides it back out."""
+    """Chunked CE of an active TrainableTokensWrapper head with no merged [V, H] weight; grads are taken in forward.
+    `scaling` (fp16 GradScaler) multiplies the stored grads; backward divides it back out."""
 
     @staticmethod
     def forward(ctx, hidden, delta, weight, index, targets, divisor, scaling, rows_per_chunk, mul, div, cap):
@@ -1300,9 +1293,7 @@ class _TrainableTokensHeadCE(torch.autograd.Function):
 
 
 def trainable_tokens_head_parts(lm_head):
-    """(base weight, token rows, delta) of a TrainableTokensWrapper head whose forward is exactly
-    F.linear(h, W.index_copy(0, rows, delta)) with a frozen W, else None: disabled or merged adapters, several
-    active adapters, repeated rows, a bias, a non Linear / quantized / sharded base, hooks, or the opt-out."""
+    """(weight, index, delta) if the head's forward is F.linear(h, W.index_copy(0, rows, delta)) over frozen W, else None."""
     if not _TT_HEAD_CHUNKED or not _CHUNKED_MODULE_HEAD or not isinstance(lm_head, torch.nn.Module):
         return None
     if type(lm_head).__name__ != "TrainableTokensWrapper" or not type(lm_head).__module__.startswith("peft."):
@@ -1332,7 +1323,6 @@ def trainable_tokens_head_parts(lm_head):
             return None
         if hasattr(tensor, "ds_id") or tensor.device.type == "meta":
             return None
-        # A tensor hook would run per chunk on autograd.grad, then again on the returned gradient.
         if tensor.requires_grad and getattr(tensor, "_backward_hooks", None):
             return None
     if weight.requires_grad or weight.dim() != 2 or delta.dim() != 2 or delta.shape[1] != weight.shape[1]:
@@ -1356,12 +1346,9 @@ def trainable_tokens_head_parts(lm_head):
 
 
 def _trainable_tokens_head_ce(lm_head, hidden_states, targets, n_items, scaling, kwargs):
-    """Chunked CE of a trainable_token_indices head from its frozen base weight and delta rows; None if the
-    head or this call does not qualify (the caller then runs the head's own forward)."""
     global _TT_HEAD_CHUNKED_CALLS
     if torch.compiler.is_compiling() or hidden_states.shape[:-1].numel() != targets.numel():
         return None
-    # Label smoothing and a logits bias keep the head's forward; the logit transforms are applied per chunk.
     if float(kwargs.get("label_smoothing", 0.0) or 0.0) != 0.0 or kwargs.get("logits_bias", None) is not None:
         return None
     if any(key not in _TT_HEAD_KWARGS for key in kwargs) or any(torch.is_tensor(v) for v in kwargs.values()):
@@ -1380,7 +1367,6 @@ def _trainable_tokens_head_ce(lm_head, hidden_states, targets, n_items, scaling,
     targets = targets.to(hidden.device)
     _check_ce_targets(targets, weight.shape[0], ignore_index)
     divisor = _chunked_logprob._ce_divisor(n_items, targets, ignore_index, hidden.device)
-    # Only labelled rows are scored: an ignored row adds 0 and gets a zero gradient, as on the all-rows path.
     keep = (targets != ignore_index).nonzero().reshape(-1)
     hidden = hidden.index_select(0, keep)
     scale = _scaler_scale(scaling)
