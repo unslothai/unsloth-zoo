@@ -110,6 +110,31 @@ def test_later_turns_skip_the_recorded_prefix_with_identical_routes(replay, monk
     assert default_llm.starts == [0, 0, 0]
 
 
+def test_dense_layers_do_not_hide_the_recorded_prefix(replay, monkeypatch):
+    # vLLM's buffer has a zero-filled column per decoder layer; a dense (non-MoE) layer's is never written.
+    moe_routes = _routes
+
+    def routes(n, value, dense = (0,)):
+        full = moe_routes(n, value)
+        full[:, list(dense)] = 0
+        return full
+
+    monkeypatch.setitem(globals(), "_routes", routes)
+    llm, rows = _rollout()
+    assert llm.starts == [0, 5, 9]
+    assert (rows[:, 0] < 0).all() and (rows[:-1, 1] >= 0).all()
+    rr.reset_routing_replay()
+    monkeypatch.setenv(START_ENV, "0")
+    _, full_rows = _rollout()
+    assert torch.equal(rows, full_rows)
+    # No layer routed at all: nothing is known, so no start.
+    rr.reset_routing_replay()
+    monkeypatch.setenv(START_ENV, "1")
+    monkeypatch.setitem(globals(), "_routes", lambda n, value: routes(n, value, dense = range(LAYERS)))
+    llm, _ = _rollout()
+    assert llm.starts == [0, 0, 0]
+
+
 def test_no_start_after_a_training_forward(replay):
     llm, _ = _rollout(forward_between = True)
     assert llm.starts == [0, 0, 0]
