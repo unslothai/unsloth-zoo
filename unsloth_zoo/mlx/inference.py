@@ -278,7 +278,7 @@ def _simd_matrix_gpu():
 
 @functools.cache
 def _staged_submit_window():
-    if mx.__version__ != "0.32.5":
+    if mx.__version__ not in nax.MLX_DISPATCH_VERSIONS:
         return 0
     if not mx.metal.is_available() or not callable(getattr(mx, "async_eval", None)):
         return 0
@@ -3256,7 +3256,8 @@ def _qwen4_decode_kernels():
         _inline("mlx/backend/metal/kernels/utils.h", seen)   # already in metal_kernel's preamble
         quantized = _inline("mlx/backend/metal/kernels/quantized.h", seen, "get_pack_factor", "dequantize")
         signature = "template <typename T, typename U, int values_per_thread, int bits>\ninline U "
-        load = quantized[quantized.index(signature + "load_vector("):quantized.index(signature + "load_vector_safe(")]
+        start = quantized.index(signature + "load_vector(")
+        load = quantized[start:quantized.index("\n}", start) + 3]
         load_tg = load.replace("load_vector(const device T* x", "load_vector_tg(const threadgroup T* x")
         if load_tg == load:
             return None
@@ -3431,13 +3432,12 @@ def _qwen4_decode_kernels():
                 bi += block_size / GS;
                 xp += block_size;
             }
-            const int remaining = clamp(static_cast<int>(K - k - lane * values_per_thread), 0, values_per_thread);
-            if (remaining > 0) {
-                float sum = load_vector_safe<T, float, values_per_thread, BITS>(xp, x_thread, remaining);
+            if (k < K && int(lane) * values_per_thread < K - k) {   // K % GS == 0: lanes in range hold full packs
+                float sum = load_vector<T, float, values_per_thread, BITS>(xp, x_thread);
                 for (int r = 0; r < results; r++) {
                     auto wl = (const device uint8_t*)(ws + r * in_vec_size_w);
-                    result[r] += qdot_safe<float, values_per_thread, BITS>(
-                        wl, x_thread, float(sc[r * in_vec_size_g]), float(bi[r * in_vec_size_g]), sum, remaining);
+                    result[r] += qdot<float, values_per_thread, BITS>(
+                        wl, x_thread, float(sc[r * in_vec_size_g]), float(bi[r * in_vec_size_g]), sum);
                 }
             }
             for (int r = 0; r < results; r++) {
@@ -3499,12 +3499,12 @@ def _qwen4_inject_qmv(linear, streams, width, dtype):
             and width * linear.bits % 32 == 0 and linear.weight.shape == (streams, width * linear.bits // 32)
             and streams < 8 and linear.group_size in (32, 64, 128) and width % linear.group_size == 0
             and width % (_values_per_thread("affine", linear.bits) * 32) == 0
-            and mx.__version__ == "0.32.5")
+            and mx.__version__ in nax.MLX_DISPATCH_VERSIONS)
 
 
 @functools.cache
 def _qwen4_ordered_down_kernel():
-    if mx.__version__ != "0.32.5" or not mx.metal.is_available():
+    if mx.__version__ not in nax.MLX_DISPATCH_VERSIONS or not mx.metal.is_available():
         return None
     try:
         seen = set()
@@ -3591,12 +3591,8 @@ def _qwen4_stream_header():
     quantized = _inline("mlx/backend/metal/kernels/quantized.h", seen, "get_pack_factor", "dequantize")
     signature = "template <typename T, typename U, int values_per_thread, int bits>\ninline U "
     start = quantized.index(signature + "load_vector(")
-    stop = quantized.index(signature + "load_vector_safe(")
-    load = quantized[start:stop].replace("load_vector(const device T* x", "load_vector_tg(const threadgroup T* x")
-    end = quantized.index("\n}", stop) + 2
-    safe = quantized[stop:end].replace("load_vector_safe(const device T* x", "load_vector_safe_tg(const threadgroup T* x")
-    header = quantized + load + safe
-    return header
+    load = quantized[start:quantized.index("\n}", start) + 3]
+    return quantized + load.replace("load_vector(const device T* x", "load_vector_tg(const threadgroup T* x")
 
 
 def _qwen4_stream_down_source(reuse = 1, store_normed = True):
@@ -3715,7 +3711,7 @@ _QWEN4_STREAM_UP_RESULTS, _QWEN4_STREAM_UP_GROUPS = 8, 2
 
 @functools.cache
 def _qwen4_stream_kernels():
-    if mx.__version__ != "0.32.5" or not mx.metal.is_available() or nax._gpu_generation() is None:
+    if mx.__version__ not in nax.MLX_DISPATCH_VERSIONS or not mx.metal.is_available() or nax._gpu_generation() is None:
         return None
     try:
         header = _qwen4_stream_header()
@@ -3787,13 +3783,12 @@ def _qwen4_stream_kernels():
                 bi += block_size / GS;
                 xp += block_size;
             }
-            const int remaining = clamp(static_cast<int>(K - k - lane * values_per_thread), 0, values_per_thread);
-            if (remaining > 0) {
-                float sum = load_vector_safe_tg<float, float, values_per_thread, BITS>(xp, x_thread, remaining);
+            if (k < K && int(lane) * values_per_thread < K - k) {   // K % GS == 0: lanes in range hold full packs
+                float sum = load_vector_tg<float, float, values_per_thread, BITS>(xp, x_thread);
                 for (int r = 0; r < results; r++) {
                     auto wl = (const device uint8_t*)(ws + r * in_vec_size_w);
-                    result[r] += qdot_safe<float, values_per_thread, BITS>(
-                        wl, x_thread, float(sc[r * in_vec_size_g]), float(bi[r * in_vec_size_g]), sum, remaining);
+                    result[r] += qdot<float, values_per_thread, BITS>(
+                        wl, x_thread, float(sc[r * in_vec_size_g]), float(bi[r * in_vec_size_g]), sum);
                 }
             }
             for (int r = 0; r < results; r++) {
@@ -8284,17 +8279,13 @@ METAL_FUNC void plain_qmv(const device T* x, const device uint* w, Scales scales
     for (int block = 0; block < K; block += BLOCK) {
         int remaining = min(VPT, max(0, K - block - int(lane) * VPT));
         if (!remaining) continue;
-        // Generic qmv uses safe arithmetic for its final block, including lanes with a full pack.
-        bool tail = !FAST && block + BLOCK >= K;
         thread float xt[VPT];
-        float sum = tail ? load_vector_safe<T, float, VPT, BITS>(x + block + lane * VPT, xt, remaining)
-                         : load_vector<T, float, VPT, BITS>(x + block + lane * VPT, xt);
+        float sum = load_vector<T, float, VPT, BITS>(x + block + lane * VPT, xt);
         for (int r = 0; r < ROWS; ++r) {
             if (row + r >= N) continue;
             const device uint8_t* wp = packed + (row + r) * (K * BP / PF) + (block / PF + lane * (VPT / PF)) * BP;
             int q = (row + r) * (K / GS) + block / GS + lane / STEP;
-            result[r] += tail ? qdot_safe<float, VPT, BITS>(wp, xt, float(scales[q]), float(biases[q]), sum, remaining)
-                              : qdot<float, VPT, BITS>(wp, xt, float(scales[q]), float(biases[q]), sum);
+            result[r] += qdot<float, VPT, BITS>(wp, xt, float(scales[q]), float(biases[q]), sum);
         }
     }
     for (int r = 0; r < ROWS; ++r) result[r] = simd_sum(result[r]);
@@ -8341,7 +8332,7 @@ def _plain_moe_router_kernel():
 
 @functools.cache
 def _plain_moe_kernels(rows = False):
-    if (mx.__version__ != "0.32.5" or not mx.metal.is_available()
+    if (mx.__version__ not in nax.MLX_DISPATCH_VERSIONS or not mx.metal.is_available()
             or nax._gpu_generation() is None):
         return None
     try:
@@ -10209,7 +10200,7 @@ class _SmallRowRoute(NamedTuple):
         return kernel(*args, reader = self.reader) if self.reader and not suffix else kernel(*args)
 
 
-# On 0.32.5 stock handles small rows; this scope still carries int8 prefill and sorted gather.
+# On the pinned MLX stock handles small rows; this scope still carries int8 prefill and sorted gather.
 _NAX_QMM_ROUTE = _SmallRowRoute(nax, None, "Nax", "NAX", None, None, None, True)
 # Leaves single-sequence blocks native: Auto depth drafts those shallow, where a few-row verify gains nothing.
 _SIMD_QMM_ROUTE = _SmallRowRoute(matmul, "simd_qmm", "Simd", "SIMD small-row", "UNSLOTH_MLX_SIMD_QMM",
@@ -11276,7 +11267,7 @@ _DENSE_QMM_MIN_ROWS = 1024
 _DENSE_QMM_MIN_TILES = 4096
 # The dequantized weight is a transient the size of the float layer; a vocabulary head would be gigabytes.
 _DENSE_QMM_MAX_WEIGHTS = 1 << 28
-_DENSE_QMM_DISPATCH_MLX = ("0.32.5",)
+_DENSE_QMM_DISPATCH_MLX = nax.MLX_DISPATCH_VERSIONS
 
 
 def _dense_prefill_serves():
@@ -11285,7 +11276,7 @@ def _dense_prefill_serves():
 
 
 def _dense_qmm_rows(M, N, K):
-    """MLX 0.32.5's row-count decisions past the tile floor (dense steel_matmul_axpby split K, tiles,
+    """Pinned MLX's row-count decisions past the tile floor (dense steel_matmul_axpby split K, tiles,
     K blocks, row alignment; qmm reads rows only in bounds checks): one comparison per distinct tuple."""
     widest = max(M, N)
     return (K >= 3 * widest, M <= 2048 and N <= 2048, K >= 8192 and K > M + N, N > M, M * N >= 1 << 20,
@@ -11310,7 +11301,7 @@ _TILED_QMM_SOURCE = """
 TILED_QMM_PROBE_KEY = "tiled_qmm:" + hashlib.sha256(
     _TILED_QMM_SOURCE.format(template = "", **_TILED_QMM_TILE).encode()).hexdigest()[:12]
 # Releases whose quantized matmul dispatch `_tile_shape_loses` keeps clear of split-K and qmv.
-_TILED_QMM_DISPATCH_MLX = ("0.32.5",)
+_TILED_QMM_DISPATCH_MLX = nax.MLX_DISPATCH_VERSIONS
 # Stock may run qmv up to 32 rows, and fewer rows pad one 64-row tile past stock's 32-row one.
 _TILED_QMM_MIN_ROWS = _TILED_QMM_TILE["BM"] // 2 + 1
 
@@ -13411,7 +13402,7 @@ def _tree_attention(queries, keys, values, scale, tree, invariant, read_once = F
     length, gqa, mask = queries.shape[2], queries.shape[1] // keys.shape[1], _tree_mask(tree, keys.shape[2])
     prefix = keys.shape[2] - length
     # The row chunks `_native_causal_attention` takes where it chunks a chain block; elsewhere launches differ.
-    chunks = _causal_chunks(gqa, queries.shape[-1], prefix, length, min(8, 32 // gqa), attention.mlx_setting("MLX_SDPA_BLOCKS", 0))
+    chunks = _causal_chunks(gqa, queries.shape[-1], prefix, length, _causal_chunk_rows(gqa), attention.mlx_setting("MLX_SDPA_BLOCKS", 0))
     return mx.concatenate([mx.fast.scaled_dot_product_attention(
         queries[:, :, start : start + rows], keys[:, :, : prefix + start + rows], values[:, :, : prefix + start + rows],
         scale = scale, mask = mask[start : start + rows, : prefix + start + rows]) for start, rows in chunks], axis = 2)
@@ -14096,6 +14087,12 @@ _EXACT_ATTENTION_ROWS = """
 
     for (int r = 0; r < 2 && r0 + r < L; r++) {
         const int row = ((b * threadgroups_per_grid.x + h) * G + g) * L + r0 + r;
+        if (half_means) {
+            float inv = s[r] > 0 ? 1.0f / s[r] : 0.0f;
+            for (int j = 0; j < qk; j++) {
+                o[r][j] *= inv;
+            }
+        }
         for (int j = 0; j < qk; j++) {
             partials[(row * BLOCKS + block) * D + lane * qk + j] = static_cast<T>(o[r][j]);
         }
@@ -14134,6 +14131,9 @@ _EXACT_ATTENTION_REDUCE = """
     sum_exp_score = simd_sum(sum_exp_score);
     for (int b = 0; b < BLOCKS / BN; ++b) {
         float factor = fast::exp(maxs[simd_gid] - max_score);
+        if (half_means) {
+            factor *= sums[simd_gid];
+        }
         for (int i = 0; i < elem_per_thread; i++) {
             o[i] += factor * static_cast<float>(partials[i]);
         }
@@ -14364,12 +14364,18 @@ def _verify_projection_rows(native, linears, x):
     return _verify_qmv_rows(native, linears, x)
 
 
+def _half_means():
+    # mlx 0.33.0 (ml-explore/mlx#5127) stores float16 two-pass partials as block means, weighted back by block sums.
+    flag = "true" if tuple(map(int, mx.__version__.split(".")[:2])) >= (0, 33) else "false"
+    return f"constexpr bool half_means = {flag} && metal::is_same_v<T, half>;\n"
+
+
 def _exact_attention_rows_source():
     # Unit feature strides take the source as written without them; other views read through their strides.
     contiguous = _EXACT_ATTENTION_ROWS
     for name in ("q", "k", "v"):
         contiguous = contiguous.replace(f" * {name}_strides[3]", "")
-    return ("if (q_strides[3] == 1 && k_strides[3] == 1 && v_strides[3] == 1) {\n"
+    return (_half_means() + "if (q_strides[3] == 1 && k_strides[3] == 1 && v_strides[3] == 1) {\n"
             + contiguous + "\n} else {\n" + _EXACT_ATTENTION_ROWS + "\n}")
 
 
@@ -14382,7 +14388,7 @@ def _exact_attention_kernels():
                                      output_names = ["partials", "sums", "maxs"], source = _exact_attention_rows_source(),
                                      ensure_row_contiguous = False),
                 mx.fast.metal_kernel(name = "unsloth_exact_attention_reduce", input_names = ["partials", "sums", "maxs"],
-                                     output_names = ["out"], source = _EXACT_ATTENTION_REDUCE))
+                                     output_names = ["out"], source = _half_means() + _EXACT_ATTENTION_REDUCE))
     except (AttributeError, TypeError):
         return None
 
@@ -14416,11 +14422,23 @@ def _exact_attention_rows(queries, keys, values, scale, blocks):
 
 def _vector_launch(gqa, rows, keys, dim):
     """MLX's unmasked vector SDPA launch for `rows` query rows per head: passes, key interleave, one-row GQA kernel."""
+    if rows * gqa > _vector_rows_limit():
+        return 3, rows * gqa, False   # split SDPA, whose key partitions follow the row count
     if not ((_gpu_class() in ("d", "s") and keys >= 1024) or (gqa > 1 and keys >= 4096)):
         return 1, 0, False
     # MLX gives one-row calls of these shapes a GQA kernel that reduces keys in another order.
     grouped = rows == 1 and keys >= 8192 and (gqa == 8 and dim in (64, 128) or gqa in (12, 16) and dim == 128)
     return 2, _vector_blocks(gqa * rows, keys), grouped
+
+
+def _vector_rows_limit():
+    """Query rows across a GQA group that MLX's vector SDPA takes before its split kernel: 32, or 8 on GPUs before
+    generation 15 (M1, M2) from mlx 0.33.0 (ml-explore/mlx#4973)."""
+    return 8 if tuple(map(int, mx.__version__.split(".")[:2])) >= (0, 33) and _gpu_generation() < 15 else 32
+
+
+def _causal_chunk_rows(gqa):
+    return max(1, min(8, _vector_rows_limit() // gqa))
 
 
 @functools.lru_cache(maxsize = 64)
@@ -14486,7 +14504,7 @@ def _native_causal_attention(queries, keys, values, scale, cache, mask, per_row)
     prefix, forced = keys.shape[2] - length, attention.mlx_setting("MLX_SDPA_BLOCKS", 0)
     # The fused kernel serves at most 8 query rows and 32 across a GQA group; each chunk's keys end at its last row,
     # where the lower-right causal mask aligns. A launch other than a row's own reduces it in another order.
-    chunks = _causal_chunks(gqa, dim, prefix, length, min(8, 32 // gqa), forced)
+    chunks = _causal_chunks(gqa, dim, prefix, length, _causal_chunk_rows(gqa), forced)
     chunked = lambda: mx.concatenate([mx.fast.scaled_dot_product_attention(
         queries[:, :, start : start + rows], keys[:, :, : prefix + start + rows], values[:, :, : prefix + start + rows],
         scale = scale, mask = "causal") for start, rows in chunks], axis = 2)
@@ -18281,6 +18299,12 @@ _VECTOR_ATTENTION_PASS1 = """
         maxs[out_row * BLOCKS + block] = max_score;
     }
     device T* op = partials + (out_row * BLOCKS + block) * D + lane * per_thread;
+    if (half_means) {
+        U inv = sum_exp_score > 0 ? 1.0f / sum_exp_score : 0.0f;
+        for (int i = 0; i < per_thread; i++) {
+            o[i] *= inv;
+        }
+    }
     for (int i = 0; i < per_thread; i++) {
         op[i] = static_cast<T>(o[i]);
     }
@@ -18314,6 +18338,9 @@ _VECTOR_ATTENTION_PASS2 = """
     sum_exp_score = simd_sum(sum_exp_score);
     for (int b = 0; b < BLOCKS / BN; ++b) {
         U factor = metal::fast::exp(mp[simd_gid] - max_score);
+        if (half_means) {
+            factor *= sp[simd_gid];
+        }
         for (int i = 0; i < per_thread; i++) {
             o[i] += factor * static_cast<U>(pp[i]);
         }
@@ -18349,7 +18376,7 @@ def _vector_attention_kernels():
                                  source = _vector_attention_source(), ensure_row_contiguous = False),
             mx.fast.metal_kernel(name = "unsloth_vector_attention_pass2",
                                  input_names = ["partials", "sums", "maxs"], output_names = ["out"],
-                                 source = _VECTOR_ATTENTION_PASS2),
+                                 source = _half_means() + _VECTOR_ATTENTION_PASS2),
         )
     except (AttributeError, TypeError):
         return None
@@ -18360,7 +18387,7 @@ def _vector_attention_source():
     contiguous = _VECTOR_ATTENTION_PASS1
     for name in ("queries", "keys", "values"):
         contiguous = contiguous.replace(f" * {name}_strides[3]", "")
-    return ("if (queries_strides[3] == 1 && keys_strides[3] == 1 && values_strides[3] == 1) {\n"
+    return (_half_means() + "if (queries_strides[3] == 1 && keys_strides[3] == 1 && values_strides[3] == 1) {\n"
             + contiguous + "\n} else {\n" + _VECTOR_ATTENTION_PASS1 + "\n}")
 
 
@@ -19115,7 +19142,7 @@ _QSA_DECODE_SOURCES = frozenset({"15388c560af7468e7c3c9641bdb454ec4991167b94496f
 
 
 def _qsa_strided_source(source):
-    if (mx.__version__ != "0.32.5" or not mx.metal.is_available()
+    if (mx.__version__ not in nax.MLX_DISPATCH_VERSIONS or not mx.metal.is_available()
             or hashlib.sha256(source.encode()).hexdigest() not in _QSA_DECODE_SOURCES):
         return None
     # Keep native arithmetic and geometry; only K/V integer addresses change. Feature views read their strides too.
@@ -20825,9 +20852,8 @@ _PADDED_ROW_CONTRACT = {_PADDED_ROW_LANGUAGE: {"_qwen3_5_left_padded_attention":
                                                "_qwen3_5_ragged_decode_attention": "994d122636b02f49"}}
 _PADDED_ROW_LOCK = RLock()
 _PADDED_ROW_HELD = []  # [open scopes, language module, native, route]
-# Metal GPU shapes verified bitwise per row (CPU attention is unfused): past 32 query heads per KV head MLX may decode on its split kernel, whose
+# Metal GPU shapes verified bitwise per row (CPU attention is unfused): past `_vector_rows_limit()` query heads per KV head MLX may decode on its split kernel, whose
 # key blocks depend on the batch size, and head dims like 192 run unfused, batch-folded matmuls.
-_PADDED_ROW_MAX_GQA = 32
 _PADDED_ROW_HEAD_DIMS = (64, 96, 128, 256)
 # Per-row stock attention beats the ragged kernel only once the shared two-pass plan splits keys this finely.
 _PADDED_ROW_SHARED_BLOCKS = 256
@@ -20848,7 +20874,7 @@ def _padded_row_route(language, native, bindings):
                 and queries.ndim == keys.ndim == values.ndim == 4 and queries.shape[2] == 1
                 and len(pads) == queries.shape[0] and 0 <= min(pads) and 0 < max(pads) < keys.shape[2]
                 and keys.shape[1] and queries.shape[1] % keys.shape[1] == 0
-                and queries.shape[1] // keys.shape[1] <= _PADDED_ROW_MAX_GQA
+                and queries.shape[1] // keys.shape[1] <= _vector_rows_limit()
                 and queries.shape[3] == keys.shape[3] == values.shape[3] in _PADDED_ROW_HEAD_DIMS):
             plans = {language._qwen3_5_sdpa_vector_plan(keys.shape[2] - pad, queries.shape[1], keys.shape[1])
                      for pad in pads}

@@ -38,14 +38,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # `pinned` is the gate: the exact MLX set pyproject ships, which is what
-        # users actually install, so it runs on every execution of this job.
+        # `pinned` is the gate: the newest MLX pin (Python 3.11+), run on every execution of this job.
         # `latest` is the detection leg answering "is the next release safe to
         # adopt", added only where nothing is waiting on the answer. Both are
         # needed: with only `pinned` the pin goes stale unnoticed, and with only
         # `latest` the supported combination is never exercised on Apple hardware
         # at all, since PR runs are opt-in behind the `mlx` label.
-        mlx: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["pinned", "latest"]' || '["pinned"]') }}
+        # `pinned-py310` checks the Python 3.10 pin on the daily run, with `latest`.
+        mlx: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["pinned", "pinned-py310", "latest"]' || '["pinned"]') }}
     # The detection leg reports, it does not gate. It deliberately installs
     # combinations nobody supports yet, so letting it fail the workflow would
     # turn every upstream release into a red main until someone bumps the pin.
@@ -63,7 +63,7 @@ jobs:
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
-          python-version: '3.12'
+          python-version: ${{ matrix.mlx == 'pinned-py310' && '3.10' || '3.12' }}
 
       # `.[mlx]` plus a few inline pins; pyproject.toml is what moves.
       - id: pip-cache
@@ -203,7 +203,10 @@ jobs:
 
       - name: tests/test_mlx_speculative_metal.py (qwen4_exp, FP verify rows)
         # Only the random-weight cases: the rest load bf16 checkpoints this runner cannot hold.
-        run: python -m pytest tests/test_mlx_speculative_metal.py -k "qwen4 or fp_verify_rows or nvfp4_verify_rows" -v -rs
+        run: python -m pytest tests/test_mlx_speculative_metal.py -k "qwen4 or fp_verify_rows or nvfp4_verify_rows or one_pass_over_the_kv_prefix or causal_chunk_rows or one_row_sdpa_bits_where_the_vector_kernel_changes" -v -rs
+
+      - name: tests/test_mlx_nax_metal.py
+        run: python -m pytest tests/test_mlx_nax_metal.py -v -rs
 
       - name: tests/test_mlx_generate_metal.py
         # Batched generation on real models: batched-vs-sequential greedy
