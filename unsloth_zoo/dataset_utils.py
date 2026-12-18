@@ -3552,7 +3552,7 @@ def sft_prepare_dataset(
                     batched=_batch_map,
                     remove_columns=source_column_names, **_tokenize_map_kwargs,
                 )
-            # Like TRL, drop rows left without a target: truncation can cut away the whole completion.
+            # Drop rows truncation left without a target, as TRL does.
             # Prompt-history assistant turns are no target while completion_mask applies.
             pc_completion_only = getattr(self, "completion_only_loss", None)
             if pc_completion_only is None:
@@ -3704,7 +3704,6 @@ def sft_prepare_dataset(
 
     # Imported here: this function's source is copied into the compiled trainer module.
     from unsloth_zoo.dataset_utils import trl_collator_applies_masks, trl_collator_ignores_labels
-    # The filters above can leave a split empty.
     column_names = set(next(iter(dataset), {}).keys())
     if "labels" not in column_names and not trl_collator_applies_masks():
         completion_only_loss = getattr(self, "completion_only_loss", None)
