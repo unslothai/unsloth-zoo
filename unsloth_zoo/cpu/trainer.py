@@ -1632,9 +1632,12 @@ def _densify_packed_heads(trainer):
 def _install_cpu_rollout_cache(trainer):
     # Stock CPU TRL bypasses Core's rl_generation_config_use_cache rewrite.
     # TRL temporarily disables checkpointing inside unwrap_model_for_generation.
+    # TRL 0.x has no generation_kwargs, and its GKD samples inside training_step.
     if not getattr(trainer.args, "gradient_checkpointing", False):
         return
-    for method, suffix in (("_generate", ".online_dpo_trainer"), ("_maybe_generate", ".gkd_trainer")):
+    for method, suffix in (
+        ("_generate", ".online_dpo_trainer"), ("_maybe_generate", ".gkd_trainer"), ("training_step", ".gkd_trainer"),
+    ):
         original = getattr(trainer, method, None)
         module = getattr(original, "__module__", "") or ""
         if not module.startswith("trl.") or not module.endswith(suffix):
@@ -1645,25 +1648,28 @@ def _install_cpu_rollout_cache(trainer):
         @functools.wraps(original)
         def generate(*args, **kwargs):
             config = getattr(trainer, "generation_config", None)
-            settings = getattr(trainer, "generation_kwargs", None)
+            has_settings = "generation_kwargs" in vars(trainer)
+            settings = vars(trainer).get("generation_kwargs")
             if (
                 os.environ.get("UNSLOTH_RL_EXPERIMENTAL_FAST_GENERATE", "1") == "0"
                 or getattr(trainer, "use_vllm", False)
                 or not hasattr(trainer.model, "_unsloth_cpu_load_mode")
                 or "use_cache" in (getattr(trainer.args, "generation_kwargs", None) or {})
                 or getattr(config, "use_cache", None) is not False
-                or not isinstance(settings, dict) or settings.get("use_cache") is not False
+                or (has_settings and (not isinstance(settings, dict) or settings.get("use_cache") is not False))
             ):
                 return original(*args, **kwargs)
             from copy import copy
             try:
                 trainer.generation_config = copy(config)
                 trainer.generation_config.use_cache = True
-                trainer.generation_kwargs = dict(settings, use_cache = True)
+                if has_settings:
+                    trainer.generation_kwargs = dict(settings, use_cache = True)
                 return original(*args, **kwargs)
             finally:
                 trainer.generation_config = config
-                trainer.generation_kwargs = settings
+                if has_settings:
+                    trainer.generation_kwargs = settings
 
         generate._unsloth_cpu_rollout_cache = True
         setattr(trainer, method, generate)

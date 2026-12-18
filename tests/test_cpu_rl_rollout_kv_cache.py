@@ -14,7 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU GKD with gradient checkpointing samples its on-policy rollouts with the KV cache, as the GPU route does
+"""CPU GKD / Online DPO with gradient checkpointing sample their rollouts with the KV cache, as the GPU route does
 (TRL sets use_cache = not gradient_checkpointing, yet turns checkpointing off while generating): after the
 prefill each decode step feeds one token, not the whole sequence again. The config is restored afterwards."""
 
@@ -38,9 +38,13 @@ from unsloth import FastLanguageModel
 import tokenizers, transformers
 from transformers import PreTrainedTokenizerFast
 from datasets import Dataset
-import trl.experimental.gkd as gkd
+import trl
 
-path, out = sys.argv[1], sys.argv[2]
+path, out, kind = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    import trl.experimental.gkd as gkd, trl.experimental.online_dpo as odpo
+except ImportError:
+    gkd = odpo = trl
 torch.manual_seed(0)
 cfg = transformers.LlamaConfig(vocab_size = 128, hidden_size = 32, intermediate_size = 64, num_hidden_layers = 1,
                                num_attention_heads = 4, num_key_value_heads = 2, max_position_embeddings = 128,
@@ -61,13 +65,20 @@ model = FastLanguageModel.get_peft_model(model, r = 4, lora_alpha = 8, target_mo
 teacher = transformers.AutoModelForCausalLM.from_pretrained(path, local_files_only = True)
 rows = [[{"role": "user", "content": " ".join(f"t{(5 * i + j) % 120 + 4}" for j in range(20))},
          {"role": "assistant", "content": "t25 t77 t12"}] for i in range(4)]
-args = gkd.GKDConfig(output_dir = out, use_cpu = True, max_steps = 1, per_device_train_batch_size = 2,
-                     max_length = 96, max_new_tokens = 6, temperature = 0.9, lmbda = 1.0, report_to = "none",
-                     save_strategy = "no", gradient_checkpointing = True, disable_tqdm = True,
-                     gradient_checkpointing_kwargs = {"use_reentrant": False})
-trainer = gkd.GKDTrainer(model = model, teacher_model = teacher, processing_class = tok, args = args,
-                         train_dataset = Dataset.from_dict({"messages": rows}))
-config, settings = trainer.generation_config, trainer.generation_kwargs
+common = dict(output_dir = out, use_cpu = True, max_steps = 1, per_device_train_batch_size = 2, max_length = 96,
+              max_new_tokens = 6, temperature = 0.9, report_to = "none", save_strategy = "no",
+              gradient_checkpointing = True, disable_tqdm = True,
+              gradient_checkpointing_kwargs = {"use_reentrant": False})
+if kind == "gkd":
+    args = gkd.GKDConfig(lmbda = 1.0, **common)
+    trainer = gkd.GKDTrainer(model = model, teacher_model = teacher, processing_class = tok, args = args,
+                             train_dataset = Dataset.from_dict({"messages": rows}))
+else:
+    args = odpo.OnlineDPOConfig(**common)
+    trainer = odpo.OnlineDPOTrainer(model = model, reward_funcs = lambda completions, **k: [float(len(str(c))) for c in completions],
+                                    processing_class = tok, args = args,
+                                    train_dataset = Dataset.from_dict({"prompt": [r[:1] for r in rows]}))
+config, settings = trainer.generation_config, getattr(trainer, "generation_kwargs", None)
 before = [config.use_cache, (settings or {}).get("use_cache")]
 widths, generating = [], [False]
 original = model.generate
@@ -86,32 +97,32 @@ trainer.train()
 hook.remove()
 print("PROBE " + json.dumps({
     "device_type": unsloth.DEVICE_TYPE,
-    "has_maybe_generate": hasattr(gkd.GKDTrainer, "_maybe_generate"),
+    "trl": trl.__version__,
     "widths": widths,
     "before": before,
     "after": [config.use_cache, (settings or {}).get("use_cache")],
-    "restored": trainer.generation_config is config and trainer.generation_kwargs is settings,
+    "has_settings": settings is not None,
+    "restored": trainer.generation_config is config and getattr(trainer, "generation_kwargs", None) is settings,
 }))
 """
 
 
-def test_cpu_gkd_rollout_reuses_kv_cache_under_checkpointing(tmp_path):
-    pytest.importorskip("trl.experimental.gkd")
+@pytest.mark.parametrize("kind", ["gkd", "online_dpo"])
+def test_cpu_rollout_reuses_kv_cache_under_checkpointing(tmp_path, kind):
     env = {k: v for k, v in os.environ.items()
            if k not in ("UNSLOTH_ALLOW_CPU", "UNSLOTH_FORCE_CPU", "UNSLOTH_DISABLE_CPU_FALLBACK")}
     env.update(CUDA_VISIBLE_DEVICES = "", HF_HUB_OFFLINE = "1", UNSLOTH_RL_EXPERIMENTAL_FAST_GENERATE = "1")
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(_ROOT), env.get("PYTHONPATH")]))
-    proc = subprocess.run([sys.executable, "-c", _PROBE, str(tmp_path / "m"), str(tmp_path / "out")],
+    proc = subprocess.run([sys.executable, "-c", _PROBE, str(tmp_path / "m"), str(tmp_path / "out"), kind],
                           capture_output = True, text = True, env = env, timeout = 900)
-    lines = [l for l in proc.stdout.splitlines() if l.startswith("PROBE ")]
+    lines = [line for line in proc.stdout.splitlines() if line.startswith("PROBE ")]
     if not lines:
         pytest.fail(proc.stdout[-2000:] + proc.stderr[-4000:])
     res = json.loads(lines[-1][6:])
     if res["device_type"] != "cpu":
-        pytest.skip(f"this host does not select the CPU backend ({res['device_type']})")
-    if not res["has_maybe_generate"]:
-        pytest.skip("this TRL's GKDTrainer has no _maybe_generate")
+        pytest.skip(reason = f"the CPU route is under test; this host selects {res['device_type']}")
     widths = res["widths"]
-    assert res["before"] == [False, False], res  # TRL's choice under gradient checkpointing
+    settings = False if res["has_settings"] else None  # TRL 0.x has no generation_kwargs
+    assert res["before"] == [False, settings], res  # TRL's choice under gradient checkpointing
     assert widths and widths[0] > 1 and set(widths[1:]) == {1}, res  # one prefill, then one token per step
-    assert res["restored"] and res["after"] == [False, False], res
+    assert res["restored"] and res["after"] == [False, settings], res
