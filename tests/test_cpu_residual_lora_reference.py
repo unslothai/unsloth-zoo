@@ -14,7 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import os
 
 import pytest
 import torch
@@ -115,6 +114,27 @@ def test_rl_kl_is_zero_at_lr_zero(fixture_dir, init, kind, tmp_path):
     assert kl, trainer.state.log_history
     assert "ref" not in model.peft_config or init == "default", list(model.peft_config)
     assert max(kl) < 1e-4, (init, kind, kl)
+
+
+@pytest.mark.parametrize("init", ["default", "pissa_niter_4", "olora"])
+def test_dpo_loss_is_log2_at_lr_zero(fixture_dir, init, tmp_path):
+    trl = pytest.importorskip("trl")
+    from datasets import Dataset
+    from unsloth_zoo.cpu.trainer import install_cpu_training_defaults
+
+    install_cpu_training_defaults()
+    model, tok = _load(fixture_dir, True if init == "default" else init)
+    kw = dict(output_dir = str(tmp_path), use_cpu = True, bf16 = False, fp16 = False, learning_rate = 0.0, beta = 0.1,
+              per_device_train_batch_size = 2, max_steps = 2, logging_steps = 1, report_to = "none",
+              save_strategy = "no", disable_tqdm = True, seed = 0, max_length = 16)
+    fields = trl.DPOConfig.__dataclass_fields__
+    data = Dataset.from_list([{"prompt": f"w{10 + k} w{20 + k}", "chosen": f" w{30 + k} w5",
+                               "rejected": f" w{40 + k} w6"} for k in range(4)])
+    trainer = trl.DPOTrainer(model = model, args = trl.DPOConfig(**{k: v for k, v in kw.items() if k in fields}),
+                             processing_class = tok, train_dataset = data)
+    trainer.train()
+    loss = [float(h["loss"]) for h in trainer.state.log_history if "loss" in h]
+    assert loss and max(abs(x - 0.6931) for x in loss) < 1e-3, (init, loss)
 
 
 def test_lora_ga_saves_relative_to_original_base(fixture_dir, tmp_path):
