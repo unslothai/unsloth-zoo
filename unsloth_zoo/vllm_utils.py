@@ -3169,7 +3169,6 @@ pass
 
 
 def _quantization_config_as_dict(quantization_config):
-    # get_quant_type also names the method of a config object, whose fields the converter reads by key.
     if quantization_config is None or isinstance(quantization_config, dict): return quantization_config
     to_dict = getattr(quantization_config, "to_dict", None)
     return to_dict() if callable(to_dict) else quantization_config

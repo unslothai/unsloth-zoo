@@ -14,7 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""get_quant_type reads the method from a config object as well as from a checkpoint's dict."""
 from types import SimpleNamespace
 
 import pytest
@@ -34,7 +33,6 @@ from unsloth_zoo.utils import get_quant_type
 def test_get_quant_type_reads_dict_and_config_object(quantization_config, expected):
     quant_type = get_quant_type(SimpleNamespace(quantization_config = quantization_config))
     assert quant_type == expected
-    # A plain string: it must also hit set and dict lookups, which the enum would miss.
     assert quant_type is None or type(quant_type) is str
     assert get_quant_type(SimpleNamespace()) is None
 

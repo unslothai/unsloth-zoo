@@ -331,7 +331,7 @@ def get_quant_type(config):
     if quant_config:
         if isinstance(quant_config, dict):
             return quant_config.get('quant_method', None)
-        # Config objects store an enum; return its str value so set / dict lookups match config.json's string.
+        # Return the enum's str value, the same string config.json stores.
         quant_method = getattr(quant_config, 'quant_method', None)
         return getattr(quant_method, 'value', quant_method)
     return None
