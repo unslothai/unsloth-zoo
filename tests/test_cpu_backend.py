@@ -2358,3 +2358,30 @@ def test_cpu_sft_bos_and_eos_tokenizer_matches_gpu_route(tmp_path, max_length, m
     gpu = _gpu_route_rows(tmp_path / "gpu", rows(), max_length = max_length)
     assert tuple(cpu) == tuple(gpu), f"max_length = {max_length}: CPU ids / labels {cpu}, GPU route {gpu}"
     assert any(label != -100 for label in cpu[1]), f"max_length = {max_length}: every label masked {cpu[1]}"
+
+
+def test_cpu_exports_skip_a_non_main_rank(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from unsloth_zoo import llama_cpp
+    from unsloth_zoo.cpu import loader
+    wrote = []
+    model = SimpleNamespace(save_pretrained = lambda *a, **k: wrote.append("adapter"))
+    tokenizer = SimpleNamespace(save_pretrained = lambda *a, **k: wrote.append("tokenizer"))
+    monkeypatch.setattr(loader, "_save_merged", lambda *a, **k: wrote.append("merged"))
+    monkeypatch.setattr(llama_cpp, "install_llama_cpp", lambda **k: wrote.append("llama.cpp"))
+    for method in ("lora", "merged_16bit"):
+        out = loader.save_pretrained_merged(
+            model, str(tmp_path / method), tokenizer, save_method = method, is_main_process = False,
+        )
+        assert out is None
+    assert loader.save_pretrained_gguf(model, str(tmp_path / "gguf"), tokenizer, is_main_process = False) is None
+    monkeypatch.setattr(loader, "push_to_hub_merged", lambda *a, **k: wrote.append("hub"))
+    assert loader.save_pretrained_merged(model, "user/repo", tokenizer, push_to_hub = True, is_main_process = False) is None
+    assert wrote == [] and list(tmp_path.iterdir()) == []
+    monkeypatch.undo()
+    monkeypatch.setattr(loader, "_refuse_public_repo_for_private_push", lambda *a, **k: wrote.append("hub"))
+    monkeypatch.setattr(loader, "_merged_copy", lambda *a, **k: wrote.append("hub"))
+    assert loader.push_to_hub_merged(model, "user/repo", tokenizer, is_main_process = False) is None
+    assert wrote == []
+    loader.save_pretrained_merged(model, str(tmp_path / "main"), tokenizer, save_method = "lora")
+    assert wrote == ["adapter", "tokenizer"]
