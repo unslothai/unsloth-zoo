@@ -11605,6 +11605,7 @@ class FastMLXModel:
             # Reloaded PEFT full-state modules: modules_to_save always train, the rest only if their base did.
             from .utils import _full_state_base_module
             names = {id(module): name for name, module in modules.items()}
+            float16_model = _has_float16_parameters(model)
             for path, origin in dict(getattr(model, "_unsloth_full_state_modules", None) or {}).items():
                 module = modules.get(path)
                 if module is None:
@@ -11612,6 +11613,8 @@ class FastMLXModel:
                 target = module if origin == "modules_to_save" else _full_state_base_module(module)
                 prefix = f"{names.get(id(target), path)}."
                 if origin == "modules_to_save" or any(k.startswith(prefix) for k in trained_before):
+                    # Float32 master with a float16 output, as on reload: Adam's eps is 0 in float16.
+                    _restore_float16_full_module(target, float16_model, trainable=True)
                     target.unfreeze()
         elif is_vlm:
             # Decide, and refuse, before anything is modified.

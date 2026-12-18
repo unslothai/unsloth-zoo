@@ -332,3 +332,14 @@ def test_reloaded_adapters_refuse_a_default_request_with_every_role_off():
     model = _as_reloaded(_peft(llama.Model(llama.ModelArgs(**ARGS))))
     with pytest.raises(ValueError):
         _peft(model, finetune_attention_modules=False, finetune_mlp_modules=False)
+
+
+def test_kept_float16_full_state_modules_train_in_float32():
+    model = llama.Model(llama.ModelArgs(**ARGS))
+    model.set_dtype(mx.float16)
+    model = _as_reloaded(_peft(model))
+    model._unsloth_full_state_modules = {"model.embed_tokens": "modules_to_save"}
+    model = _peft(model)
+    assert model.model.embed_tokens.weight.dtype == mx.float32
+    assert "model.embed_tokens.weight" in dict(tree_flatten(model.trainable_parameters()))
+    assert model(mx.array([[1, 2]])).dtype == mx.float16
