@@ -25,6 +25,11 @@ nn = pytest.importorskip("mlx.nn")
 llama = pytest.importorskip("mlx_lm.models.llama")
 tokenizers = pytest.importorskip("tokenizers")
 transformers = pytest.importorskip("transformers")
+from mlx_simulation import mlx_is_simulated  # noqa: E402
+
+pytestmark = pytest.mark.skipif(
+    mlx_is_simulated() or not mx.metal.is_available(), reason = "requires real MLX on Apple Silicon Metal"
+)
 
 from mlx.utils import tree_flatten, tree_unflatten
 
