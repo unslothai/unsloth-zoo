@@ -2405,7 +2405,6 @@ def save_pretrained_gguf(self, save_directory, tokenizer = None, quantization_me
     from unsloth_zoo.llama_cpp import install_llama_cpp, convert_to_gguf, quantize_gguf
 
     if str(kwargs.get("save_method") or "").lower() == "lora":
-        # The GPU path exports the adapter as a GGUF LoRA here; this one would merge and write the full model.
         raise NotImplementedError(
             "Unsloth (CPU): save_pretrained_gguf(save_method = 'lora') is not supported on CPU and would write the merged model. "
             "Save the adapter with save_pretrained_merged(save_method = 'lora'), then convert it with llama.cpp's convert_lora_to_gguf.py."
