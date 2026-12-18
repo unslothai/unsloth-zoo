@@ -1838,8 +1838,7 @@ class FastCPUModel:
             candidates = _with_fused_projections(_DEFAULT_TARGET_MODULES, leaf_names)
             target_modules = [m for m in candidates if m in leaf_names]
             # Only a set that reaches attention counts; a partial match (MPT: Wqkv + up/down_proj) would
-            # leave attention frozen, so hand those architectures to PEFT's own per-model default, or, without
-            # one (MLA: q_a_proj / kv_b_proj), to the GPU get_peft_model's default regex.
+            # leave attention frozen.
             if not set(target_modules) & {"q_proj", "k_proj", "v_proj", "qkv_proj"}:
                 from peft.utils.constants import TRANSFORMERS_MODELS_TO_LORA_TARGET_MODULES_MAPPING as _peft_defaults
                 model_type = getattr(getattr(model, "config", None), "model_type", None)
@@ -1854,8 +1853,7 @@ class FastCPUModel:
                         finetune_mlp_modules = kwargs.get("finetune_mlp_modules", True),
                     )
                     if _peft_maps_expert_targets(model):
-                        # PEFT's transformers 5 MoE conversion rewrites a string target (0.19 reads it as a set of
-                        # characters), so pass the Linears it matches by name.
+                        # PEFT (transformers 5 MoE) breaks string targets (0.19 iterates chars); pass Linear names.
                         default_target_names = True
                         if layers_to_transform in (None, [], ()):
                             matches = re.compile(target_modules).fullmatch
@@ -1909,8 +1907,7 @@ class FastCPUModel:
                 kwargs.get("exclude_modules")))
             if default_target_names and (blockers or layer_filter is not None) and \
                     _moe_expert_target_parameters(model, sorted(_MOE_MLP_LEAVES)):
-                # PEFT would move every gate/up/down_proj name, dense and shared ones included, onto the stacks
-                # of every layer, past the blockers and the layer filter applied to the stacks above.
+                # PEFT would move dense gate/up/down_proj names onto the stacks too, past blockers and layer filter.
                 remapped = _peft_expert_target_mapping(model)
                 target_modules = [t for t in target_modules if t.rsplit(".", 1)[-1] not in remapped]
             if isinstance(target_modules, list) and frozen_stacks and blockers:
