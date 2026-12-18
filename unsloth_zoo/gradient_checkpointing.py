@@ -3218,7 +3218,6 @@ def unpatch_unsloth_smart_gradient_checkpointing():
         if DEVICE_TYPE == "npu": torch.npu.empty_cache()
         elif DEVICE_TYPE == "xpu": torch.xpu.empty_cache()
         else: torch.cuda.empty_cache()
-        # Freed pinned blocks sit in torch's host cache, still page-locked, until it is emptied.
         if dropped_pinned:
             with _PINNED_LOCK: _empty_host_cache()
 
