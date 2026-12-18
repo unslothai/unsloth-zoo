@@ -391,6 +391,7 @@ def forward_moe_backend_bnb4bit(self, hidden_states, top_k_index, top_k_weights)
         swap_moe_weights_for_call,
         _gate_up_is_interleaved,
         _moe_recompute_enabled,
+        _replay_pin_default,
         moe_compute_dtype,
     )
     from .moe_routed import routed_moe_forward
@@ -407,7 +408,10 @@ def forward_moe_backend_bnb4bit(self, hidden_states, top_k_index, top_k_weights)
         select_moe_backend_without_sonic(hidden_states.device) == "grouped_mm"
         and _is_bnb4bit_param(self.gate_up_proj)
         and _is_bnb4bit_param(self.down_proj)
-        and _moe_recompute_enabled(self.gate_up_proj, dtype=target_dtype)
+        and _moe_recompute_enabled(
+            self.gate_up_proj, dtype=target_dtype,
+            replay_pin_default=_replay_pin_default(self, top_k_index, hidden_states.device),
+        )
     ):
         _log_moe_bnb4bit_backend_once(self, "Unsloth: MoE bnb4bit grouped_mm with backward-recompute.")
         output = forward_native_grouped_mm(self, hidden_states.to(target_dtype), top_k_index, top_k_weights)
