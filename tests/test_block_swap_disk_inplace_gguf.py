@@ -593,3 +593,24 @@ def test_rows_the_file_does_not_hold_fall_back_to_the_spill(tmp_path):
         assert region.ckpt_bytes == params[0].data.nbytes
         assert region.written == _disk._round_up(params[1].data.nbytes)
         _check_region(region, params, layout)
+
+
+@_tier
+@pytest.mark.parametrize("changed", [None, 0, 1, 2])
+def test_row_split_fused_gguf_tensor_maps_every_unchanged_slice_in_place(tmp_path, changed):
+    fused = _q4k(96, 512, 3)
+    _write_gguf(str(tmp_path / "m.gguf"), {"blk.0.attn_qkv_gate.weight": (Q4_K, (96, 512), fused)})
+    index = _disk.checkpoint_index(_Named(str(tmp_path), "m.gguf"))
+    params = [nn.Parameter(fused[a:b].clone(), requires_grad = False) for a, b in ((64, 96), (0, 48), (48, 64))]
+    if changed is not None:
+        params[changed].data[1, 3] ^= 1
+    layout, size = _layout(params)
+    region = _disk.inplace_region(index, params, layout, size)
+    # A changed slice hides every slice after it in the file, so those spill too.
+    spilled = {None: [], 0: [params[0]], 1: params, 2: [params[2], params[0]]}[changed]
+    if len(spilled) == len(params):
+        assert region is None
+        return
+    assert region.written == sum(_disk._round_up(p.data.nbytes) for p in spilled)
+    assert region.ckpt_bytes == sum(p.data.nbytes for p in params if not any(p is s for s in spilled))
+    _check_region(region, params, layout)

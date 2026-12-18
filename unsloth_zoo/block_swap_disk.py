@@ -1569,17 +1569,22 @@ class CheckpointIndex:
             done += k
         return True
 
-    def match(self, flat):
+    def match(self, flat, extra = None, tails = None):
         """[(file, file offset, nbytes, offset in flat)] whose bytes are uint8 `flat` exactly, or None. `flat` may
         be one tensor of the file, the first part of one, or several back to back (stacked experts)."""
         fp = self._fingerprints()
         key = torch.empty(_FP_BYTES, dtype = torch.uint8)
-        n, pos, out = flat.numel(), 0, []
+        n, pos, out, matched_tails = flat.numel(), 0, [], []
         while pos < n:
             if n - pos < _FP_BYTES:
                 return None
             key.copy_(flat[pos:pos + _FP_BYTES])
-            cands = fp.get(key.numpy().tobytes())
+            kbytes = key.numpy().tobytes()
+            cands = fp.get(kbytes)
+            if extra:
+                ecands = extra.get(kbytes)
+                if ecands:
+                    cands = list(ecands) + (list(cands) if cands else [])
             if not cands:
                 return None
             if out:
@@ -1589,6 +1594,8 @@ class CheckpointIndex:
             for f, off, m in cands[:_MAX_CANDIDATES]:
                 take = min(m, n - pos)
                 if self._equal(f, off, flat[pos:pos + take]):
+                    if take < m and m - take >= _FP_BYTES:
+                        matched_tails.append((f, off + take, m - take))
                     if out and out[-1][0] is f and out[-1][1] + out[-1][2] == off and out[-1][3] + out[-1][2] == pos:
                         f0, o0, n0, p0 = out.pop()
                         out.append((f0, o0, n0 + take, p0))
@@ -1598,6 +1605,8 @@ class CheckpointIndex:
                     break
             else:
                 return None
+        if tails is not None and matched_tails:
+            tails.extend(matched_tails)
         return out
 
     def _common_rows(self, f, offset, flat, row):
@@ -1797,12 +1806,13 @@ def inplace_region(index, params, layout, region_bytes):
     Weights not found are written to the spill file and mapped in."""
     region = CheckpointRegion(index, region_bytes)
     missing = []
+    tails = []
     for p, off in zip(params, layout):
         data = p.data
         ext = None
         if data.numel() and data.is_contiguous() and data.device.type != "meta":
             flat = data.detach().reshape(-1).view(torch.uint8)
-            ext = index.match(flat)
+            ext = index.match(flat, tails = tails)
             if ext is None and getattr(index, "gguf", False) and data.dtype == torch.uint8 and data.dim() >= 2:
                 # Packed GGUF blocks the load reassembled by rows (gate and up fused per expert): still in the file.
                 ext = index.match_rows(flat, data.shape[-1])
@@ -1811,6 +1821,38 @@ def inplace_region(index, params, layout, region_bytes):
             continue
         for f, foff, n, poff in ext:
             region.map(off + poff, n, f, foff)
+    # Fused tensors split at load time: a later slice starts where an earlier slice's unmatched tail begins.
+    if missing and tails:
+        key = torch.empty(_FP_BYTES, dtype = torch.uint8)
+        extra, seen = {}, set()
+        while missing and tails:
+            added = False
+            for f, foff, m in tails:
+                sig = (id(f), foff, m)
+                if sig in seen or m < _FP_BYTES:
+                    continue
+                seen.add(sig)
+                f.read_into(foff, key)
+                extra.setdefault(key.numpy().tobytes(), []).append((f, foff, m))
+                added = True
+            if not added:
+                break
+            tails = []
+            still = []
+            for p, off in missing:
+                data = p.data
+                ext = None
+                if data.numel() and data.is_contiguous() and data.device.type != "meta":
+                    flat = data.detach().reshape(-1).view(torch.uint8)
+                    ext = index.match(flat, extra = extra, tails = tails)
+                if ext is None:
+                    still.append((p, off))
+                    continue
+                for f, foff, n, poff in ext:
+                    region.map(off + poff, n, f, foff)
+            if len(still) == len(missing):
+                break
+            missing = still
     index.release_scratch()
     if not region.ckpt_bytes:
         return None

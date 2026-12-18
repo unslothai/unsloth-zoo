@@ -68,7 +68,7 @@ def _lora_model(name, dtype, frozen_bf16 = False):
 
 
 @pytest.mark.parametrize("case", ["bf16", "fp32", "fp32_frozen_bf16", "full_ft_fp32", "sharded"])
-@pytest.mark.parametrize("save_method", ["merged_16bit", "merged_32bit"])
+@pytest.mark.parametrize("save_method", ["merged_16bit", "merged_float32"])
 def test_streamed_merge_matches_the_copying_path(tmp_path, monkeypatch, case, save_method):
     from unsloth_zoo.cpu import loader
     if case == "full_ft_fp32":
@@ -255,7 +255,7 @@ def _lora_llama(dtype = torch.float32, vocab = 256, hidden = 64, mixed = False):
 
 
 @pytest.mark.parametrize("case", ["single", "sharded", "mixed_dtype"])
-@pytest.mark.parametrize("save_method", ["merged_16bit", "merged_32bit"])
+@pytest.mark.parametrize("save_method", ["merged_16bit", "merged_float32"])
 def test_streamed_merge_files_are_byte_identical(tmp_path, case, save_method):
     """Not only the tensors: every file (safetensors layout, shard grouping, index) matches save_pretrained's."""
     from unsloth_zoo.cpu import loader
@@ -290,7 +290,7 @@ def test_streamed_merge_default_shard_size_follows_save_pretrained(tmp_path):
     torch.manual_seed(0)
     model = SmallShards(config)
     model.save_pretrained(tmp_path / "copy")
-    assert loader._stream_merged_save(model, str(tmp_path / "stream"), "merged_32bit") is True
+    assert loader._stream_merged_save(model, str(tmp_path / "stream"), "merged_float32") is True
     assert _file_hashes(tmp_path / "stream") == _file_hashes(tmp_path / "copy")
 
 
@@ -387,3 +387,10 @@ def test_copying_merge_drops_the_previous_layout(tmp_path, first, second):
     tensors, _ = _read_checkpoint(out)
     expected, _ = _read_checkpoint(ref)
     assert set(tensors) == set(expected) and all(torch.equal(tensors[k], expected[k]) for k in expected)
+
+
+def test_save_merged_refuses_unknown_method(tmp_path):
+    from unsloth_zoo.cpu import loader
+    with pytest.raises(ValueError, match = "merged_32bit"):
+        loader._save_merged(_tiny_llama(), str(tmp_path / "x"), "merged_32bit")
+    assert not (tmp_path / "x").exists()

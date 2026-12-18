@@ -1606,18 +1606,23 @@ def train_on_responses_only(
     mask_out_groups  = tuple(mask_out_lookup.items())
     mask_out_firsts  = frozenset(mask_out_lookup) if len(mask_out_lookup) > 4 else None
 
+    _response_loss_masks = ("attention_mask",)
     def _train_on_responses_only(examples):
         result = _mask_documents(examples)
         # Pretokenized rows can be padded inside a response: attention_mask 0 is never a target,
         # while an EOS that doubles as PAD keeps mask 1. Applied after packed rows are rejoined.
-        masks = examples.get("attention_mask") if hasattr(examples, "get") else None
-        if masks is not None and getattr(masks, "ndim", 2) == 2:
+        for key in _response_loss_masks:
+            masks = examples.get(key) if hasattr(examples, "get") else None
+            if masks is None: continue
+            if key == "attention_mask" and getattr(masks, "ndim", 2) != 2: continue
             if hasattr(masks, "tolist"): masks = masks.tolist()
             for labels, mask in zip(result["labels"], masks):
                 if mask is None: continue
                 if hasattr(mask, "tolist"): mask = mask.tolist()
-                if not isinstance(mask, (list, tuple)) or len(mask) != len(labels) or 0 not in mask:
-                    continue
+                if not isinstance(mask, (list, tuple)) or len(mask) != len(labels):
+                    if key == "attention_mask": continue
+                    raise ValueError(f"Unsloth: {key} must have one entry per input token.")
+                if 0 not in mask: continue
                 for i, keep in enumerate(mask):
                     if keep == 0: labels[i] = -100
         return result
@@ -3051,6 +3056,18 @@ def train_on_responses_only(
     if _pads_through_a_processor(getattr(trainer, "data_collator", None)):
         _refuse_packing_that_will_not_happen(trainer.data_collator, None)
 
+    # Older TRL collators mask at batch time; the Seq2Seq replacement only pads, so mask before filtering empty rows.
+    _replacing_trl_masks = (
+        not packing_enabled and not is_trl_padding_free_collator(data_collator)
+        and hasattr(data_collator, "completion_only_loss")
+        and any(cls.__name__ == "DataCollatorForLanguageModeling" and cls.__module__.startswith("trl.")
+                for cls in type(data_collator).__mro__)
+    )
+    if _replacing_trl_masks:
+        _response_loss_masks += ("assistant_masks",)
+        if data_collator.completion_only_loss:
+            _response_loss_masks += ("completion_mask",)
+
     def _mask_split(dataset, dataset_name):
         # Arrow rows are pyarrow Tables, unreadable here and by a torch DataLoader: return python format.
         fmt = None if isinstance(dataset, IterableDataset) else getattr(dataset, "format", None)
@@ -3333,6 +3350,9 @@ def train_on_responses_only(
                 # numeric `sample_weight` or auxiliary target still comes through.
                 if _keep_every_column:
                     unusable = _text_columns | _untensorizable_columns(dataset)
+                    if _replacing_trl_masks:
+                        # tokenizer.pad cannot stack ragged masks.
+                        unusable = unusable | {"assistant_masks", "completion_mask"}
                     # `label` is a reserved collator alias, not an extra column:
                     # DataCollatorForSeq2Seq reads `"label" if "label" in
                     # features[0] else "labels"`, so a numeric `label` beside the
@@ -3683,9 +3703,24 @@ def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_
         d = _find_run(p, q[j : j + anchor], i + 1, len(p) - anchor + 1) if len(q) - j >= anchor else -1
         if d < 0:
             break
-        k = _match_len(p, d, q, j)
-        i, j, deleted = d + k, j + k, True
+        e = _match_len(p, d, q, j)
+        i, j, deleted = d + e, j + e, True
     kind = "deleted" if deleted else "diverge"
+    if deleted and i == len(p):
+        # A merged id before a header can match a later turn's end: move there only if it agrees with more of the prompt's tail.
+        ends, r = [], _find_run(q, p[-anchor:], j, len(q) - anchor + 1)
+        while r >= 0:
+            ends.append(r + anchor)
+            r = _find_run(q, p[-anchor:], r + 1, len(q) - anchor + 1)
+        if ends:
+            p_rev, q_rev = p[::-1], q[::-1]
+            if len(ends) <= 16:
+                agree = lambda t: _match_len(p_rev, 0, q_rev, len(q) - t)
+            else:
+                z = _z_function(p_rev + [object()] + q_rev)
+                agree = lambda t: z[len(p) + len(q) - t + 1]
+            best = max(ends, key = agree)
+            if agree(best) > agree(j): j = best
     # Short tail = merged token or prompt-only closers (Gemma 4 "<turn|>\n"); long = rewrite (Mistral v0.3 system):
     # start after the pc_ids match agreeing with most of the prompt's tail, not an earlier turn or an echo.
     tails = []
@@ -3694,7 +3729,6 @@ def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_
         while r >= 0:
             tails.append(r)
             r = _find_run(q, p[-anchor:], r + 1, len(q) - anchor + 1)
-    tails = [r for r in tails if r + anchor <= j + len(p) - i] or tails
     if tails:
         p_rev, q_rev = p[::-1], q[::-1]
         # Ids of the prompt's tail that pc_ids repeats just before tails[r] + anchor.
@@ -3704,7 +3738,13 @@ def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_
             # Repetitive prompts give O(n) candidates: score all in one linear Z pass, not O(n) each.
             z = _z_function(p_rev + [object()] + q_rev)[len(p) + 1 :]
             tail_match = lambda r: z[len(q) - r - anchor]
-        kind, j = "unaligned", max(tails, key = tail_match) + anchor
+        # A tail match past the prompt's remaining length must beat the best inside one by over anchor ids (echoing answers stay trained).
+        best = max(tails, key = tail_match)
+        inside = [r for r in tails if r + anchor <= j + len(p) - i]
+        if inside and best not in inside:
+            near = max(inside, key = tail_match)
+            if best < near + anchor or tail_match(best) <= tail_match(near) + anchor: best = near
+        kind, j = "unaligned", best + anchor
     if kind not in _PROMPT_COMPLETION_BOUNDARY_WARNED:
         _PROMPT_COMPLETION_BOUNDARY_WARNED.add(kind)
         if kind == "deleted":
@@ -4364,31 +4404,33 @@ def sft_prepare_dataset(
                     batched=_batch_map,
                     remove_columns=source_column_names, **_tokenize_map_kwargs,
                 )
-            if assistant_only_loss:
-                # Prompt-history assistant turns are no target while completion_mask applies.
-                pc_completion_only = getattr(self, "completion_only_loss", None)
-                if pc_completion_only is None:
-                    pc_completion_only = getattr(args, "completion_only_loss", None)
-                if pc_completion_only is None or pc_completion_only:
-                    if _batched_columns(dataset):
-                        dataset = dataset.filter(
-                            lambda assistant_masks, completion_mask: [
-                                any(a and c for a, c in zip(row_a, row_c))
-                                for row_a, row_c in zip(assistant_masks, completion_mask)
-                            ],
-                            batched = True, input_columns = ["assistant_masks", "completion_mask"],
-                        )
-                    else:
-                        dataset = dataset.filter(
-                            lambda row: any(a and c for a, c in zip(row["assistant_masks"], row["completion_mask"]))
-                        )
-                elif _batched_columns(dataset):
+            # Drop rows truncation left without a target, as TRL does.
+            # Prompt-history assistant turns are no target while completion_mask applies.
+            pc_completion_only = getattr(self, "completion_only_loss", None)
+            if pc_completion_only is None:
+                pc_completion_only = getattr(args, "completion_only_loss", None)
+            pc_completion_only = pc_completion_only is None or pc_completion_only
+            if assistant_only_loss and pc_completion_only:
+                if _batched_columns(dataset):
                     dataset = dataset.filter(
-                        lambda assistant_masks: [any(row) for row in assistant_masks],
-                        batched = True, input_columns = ["assistant_masks"],
+                        lambda assistant_masks, completion_mask: [
+                            any(a and c for a, c in zip(row_a, row_c))
+                            for row_a, row_c in zip(assistant_masks, completion_mask)
+                        ],
+                        batched = True, input_columns = ["assistant_masks", "completion_mask"],
                     )
                 else:
-                    dataset = dataset.filter(lambda row: any(row["assistant_masks"]))
+                    dataset = dataset.filter(
+                        lambda row: any(a and c for a, c in zip(row["assistant_masks"], row["completion_mask"]))
+                    )
+            elif assistant_only_loss or pc_completion_only:
+                target_mask = "assistant_masks" if assistant_only_loss else "completion_mask"
+                if _batched_columns(dataset):
+                    dataset = dataset.filter(
+                        lambda masks: [any(row) for row in masks], batched = True, input_columns = [target_mask],
+                    )
+                else:
+                    dataset = dataset.filter(lambda row: any(row[target_mask]))
         elif do_messages:
             truncate_messages = do_truncation and isinstance(max_seq_length, int) and max_seq_length > 0 and \
                 not locals().get("_unsloth_wrapped_packing", False)
@@ -4499,7 +4541,7 @@ def sft_prepare_dataset(
 
     # Imported here: this function's source is copied into the compiled trainer module.
     from unsloth_zoo.dataset_utils import trl_collator_applies_masks, trl_collator_ignores_labels
-    column_names = set(next(iter(dataset)).keys())
+    column_names = set(next(iter(dataset), {}).keys())
     if "labels" not in column_names and not trl_collator_applies_masks():
         completion_only_loss = getattr(self, "completion_only_loss", None)
         if completion_only_loss is None:
