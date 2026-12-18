@@ -3167,7 +3167,6 @@ def _dequantize_fp8_tables(model):
 
 
 def _split_saved_vocab(model):
-    """A full PEFT copy of one or both originally tied tables can train independently."""
     config = getattr(model, "config", None)
     if not getattr(config, "tie_word_embeddings", False) or hasattr(config, "text_config"):
         return False
@@ -3370,7 +3369,6 @@ def _stream_merge_source(model, table_keys = None, token_tables = None):
                     and isinstance(getattr(table, "weight", None), torch.nn.Parameter)
                     and table.weight.ndim == 1 and table.weight.shape == module.original_module.weight.shape)
             head = (score_head or module is hf.get_output_embeddings()) and type(table) is torch.nn.Linear
-            # A skipped projection can train as a complete dense layer alongside packed LoRA layers.
             original = module.original_module
             projection = (not head and type(table) is type(original) is torch.nn.Linear
                           and not table._modules and not original._modules
