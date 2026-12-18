@@ -1644,11 +1644,8 @@ def grpo_compute_loss(
     full_batch_tokens = kwargs.get("full_batch_tokens", None)
     # Only direct callers see this fallback; the trainer always forwards an explicit value.
     use_bias_correction_kl = kwargs.get("use_bias_correction_kl", False)
-    # UNSLOTH_GRPO_KL_CAP: "clamp" (default) caps the per-token k3 at 10, which zeroes its gradient wherever
-    # ref / pi > e^2.61 (the KL's whole restoring force on a token the policy has suppressed) and wherever
-    # ref / pi < e^-11; "linear" continues k3 linearly past e^2.61 (value grows, gradient held at e^2.61 - 1) and
-    # leaves the ref / pi < e^-11 side uncapped (k3 up to 19 at the -20 bound, gradient 1 - e^x, at most 1);
-    # "none" keeps only the +-20 log-ratio bound (TRL).
+    # UNSLOTH_GRPO_KL_CAP: "clamp" (default) caps k3 at 10, zeroing its gradient where ref / pi > e^2.61 or < e^-11;
+    # "linear" continues k3 by its tangent past e^2.61; "none" keeps only the +-20 log-ratio bound (TRL).
     kl_cap = kwargs.get("kl_cap", "clamp")
     # StableReinforce (Tinker): coef * KL(sampler || policy) on the sampled tokens, k1 or k3. 0 is off.
     sampler_kl_coef = kwargs.get("sampler_kl_coef", 0.0)
@@ -1832,8 +1829,7 @@ def grpo_compute_loss(
         # Keep expm1 finite, then cap the final KL term (TRL does not clamp).
         kl_log_ratio = torch.clamp(ref - new, min = -20.0, max = 20.0)
         if kl_cap == "linear" and not use_bias_correction_kl:
-            # k3(2.6108686381498756) = 10: the "clamp" value cap. Past it, k3's tangent line, so the gradient stays
-            # e^2.61 - 1 instead of dropping to 0. With the bias correction, linear is exactly clamp (below).
+            # k3(2.6108686381498756) = 10; with the bias correction linear is exactly clamp (no exponential tail).
             kl_x = torch.clamp(kl_log_ratio, max = 2.6108686381498756)
             kl_i = torch.expm1(kl_x) - kl_x + 12.61086863814987 * (kl_log_ratio - kl_x)
         else:

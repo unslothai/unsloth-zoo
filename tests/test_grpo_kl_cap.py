@@ -14,10 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""grpo_compute_loss's reference KL under kl_cap (UNSLOTH_GRPO_KL_CAP) against a float64 k3 oracle:
-clamp (default) caps k3 at 10 and passes no gradient past x = ref - new = 2.6109 or below x = -11; linear keeps
-the value and gradient of k3 below 2.6109 (including x < -11, where k3 = e^x - 1 - x is already linear with a
-gradient of at most 1) and its tangent line above it; none is plain k3 with x clamped to [-20, 20]."""
+"""grpo_compute_loss's reference KL under kl_cap (UNSLOTH_GRPO_KL_CAP) against a float64 k3 oracle."""
 
 import math
 
