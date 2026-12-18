@@ -26,7 +26,7 @@ def _fresh_module():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     if not module._mega_cache_supported():
-        pytest.skip("mega-cache needs torch >= 2.7")
+        pytest.skip(reason = "mega-cache needs torch >= 2.7 (torch.compiler._cache)")
     return module
 
 

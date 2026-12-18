@@ -15,8 +15,8 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Mega-cache of torch.compile artifacts (torch >= 2.7), exact torch/Triton/CUDA/GPU/transformers and Unsloth /
-Unsloth Zoo source match only; loads never raise; UNSLOTH_MEGA_CACHE 0 disables, unset is on for POSIX (untrusted refused, fails closed), opt-in elsewhere
-as artifacts are executable; UNSLOTH_MEGA_CACHE_DIR sets root"""
+Unsloth Zoo source match only; loads never raise; UNSLOTH_MEGA_CACHE 0 disables, unset is on for POSIX (untrusted
+refused, fails closed), opt-in elsewhere as artifacts are executable; UNSLOTH_MEGA_CACHE_DIR sets root"""
 
 __all__ = [
     "megacache_is_enabled",
