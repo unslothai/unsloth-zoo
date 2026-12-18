@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Muon and AdamW4bit round bfloat16 updates stochastically themselves, so their bfloat16 LoRA adapters must not fall back to float32."""
-
 import importlib.util
 import os
 import subprocess
