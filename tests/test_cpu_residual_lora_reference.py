@@ -14,14 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A residual LoRA init (PiSSA, OLoRA, LoRA-GA) on the CPU backend (unsloth_zoo/cpu/residual_lora.py).
-
-get_peft_model takes the `_unsloth_initial_lora` snapshot, as on GPU. Then:
-- disable_adapter(), the reference of GRPO / RLOO / DPO / KTO, gives the initial model, so a real GRPO / RLOO run at
-  learning rate 0 logs KL ~ 0 (it was the residual base before, KL > 1);
-- a LoRA-GA adapter is saved in PEFT's converted form, so it reloads onto the original base;
-- a zero init takes no snapshot."""
-
 import os
 
 import pytest
@@ -43,7 +35,7 @@ def fixture_dir(tmp_path_factory):
         pad_token_id = 0, tie_word_embeddings = False))
     with torch.no_grad():
         for p in model.parameters():
-            p.mul_(8.0)  # spread logits, so the residual base is clearly a different model
+            p.mul_(8.0)
     model.save_pretrained(path)
     vocab = {"<pad>": 0, "<s>": 1, "</s>": 2, "<unk>": 3, **{f"w{i}": i for i in range(4, V)}}
     backend = Tokenizer(models.WordLevel(vocab, unk_token = "<unk>"))
@@ -86,7 +78,7 @@ def test_reference_is_initial_model(fixture_dir, init, monkeypatch):
     policy = _logits(model)
     assert _gap(_logits(model, disabled = True), policy) < 1e-3
     assert _gap(_logits(model), policy) == 0.0
-    monkeypatch.setenv("UNSLOTH_REF_INITIAL_LORA", "0")  # kill switch: the residual base again
+    monkeypatch.setenv("UNSLOTH_REF_INITIAL_LORA", "0")
     assert _gap(_logits(model, disabled = True), policy) > 1e-1
 
 
@@ -148,7 +140,7 @@ def test_lora_ga_saves_relative_to_original_base(fixture_dir, tmp_path):
     with torch.no_grad():
         for n, p in model.named_parameters():
             if "lora_" in n:
-                p.add_(torch.randn_like(p) * 0.05)  # trained adapter
+                p.add_(torch.randn_like(p) * 0.05)
     trained = _logits(model)
     model.save_pretrained(str(tmp_path / "adapter"))
     base = AutoModelForCausalLM.from_pretrained(fixture_dir, dtype = torch.float32)

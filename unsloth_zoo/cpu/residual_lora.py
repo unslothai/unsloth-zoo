@@ -14,16 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Residual LoRA inits (PiSSA, OLoRA, CorDA, LoftQ, LoRA-GA) on the CPU backend, which never imports
-unsloth.models: the same `_unsloth_initial_lora` snapshot the GPU get_peft_model takes, the LoRA-GA save in PEFT's
-converted form (mirrors of unsloth.models._utils), and the RL / preference reference.
-
-A residual init rewrites W into W - s * B0 @ A0, so `disable_adapter()`, the reference of GRPO / RLOO / DPO / KTO /
-Online DPO / distillation, scores the residual base, a model that never existed. Once a snapshot exists,
-`disable_adapter()` re-enables the snapshot layers with A0 / B0 swapped in and LoRA dropout off (the initial model),
-then puts the trained Parameters back, with no in-place write. Unsloth's GPU wrapper does the same swap; whichever
-runs first re-enables the layers and the other then skips them. A zero init takes no snapshot and installs nothing.
-UNSLOTH_REF_INITIAL_LORA=0 keeps the adapters-off reference."""
+"""Residual LoRA inits on CPU: disable_adapter() must give the initial model, not the residual base W - s * B0 @ A0.
+Unsloth's GPU wrapper swaps the same way; whichever runs first re-enables the layers and the other skips them."""
 
 import contextlib
 import functools
@@ -38,8 +30,6 @@ RESIDUAL_INIT_LORA_WEIGHTS = ("pissa", "olora", "corda", "loftq", "lora_ga")
 
 
 def _lora_factors(module):
-    """(adapter, A holder, A attr, B holder, B attr): Linear / Conv keep factors as `.weight` of lora_A / lora_B
-    modules, Embedding as entries of the lora_embedding_A / lora_embedding_B ParameterDicts."""
     lora_A = getattr(module, "lora_A", None)
     if isinstance(lora_A, torch.nn.ModuleDict):
         for k in lora_A:
@@ -55,7 +45,7 @@ def snapshot_residual_lora_init(model, init_lora_weights):
         return
     if init_lora_weights.split("_niter_")[0] not in RESIDUAL_INIT_LORA_WEIGHTS:
         return
-    # The scale the base rewrite used: LoftQ fits B0 @ A0 to W - Q unscaled, the others subtract s * B0 @ A0.
+    # LoftQ fits B0 @ A0 to W - Q unscaled; the others subtract s * B0 @ A0 from W.
     unscaled = init_lora_weights == "loftq"
     seen = False
     for module in model.modules():
@@ -76,14 +66,13 @@ def snapshot_residual_lora_init(model, init_lora_weights):
         save_lora_relative_to_original_base(model)
 
 
-# PEFT cannot rebuild these residual bases when it loads an adapter (LoRA-GA needs the training gradients and
-# silently falls back to a random init), so a native adapter reloads onto the wrong base.
+# PEFT cannot rebuild these bases on load (LoRA-GA silently falls back to random init); save them converted.
 CONVERT_ON_SAVE_LORA_WEIGHTS = ("lora_ga",)
 
 
 
 def _configured_scaling(model, module, k):
-    # What a reload computes from the saved r and alpha; the live scale moves with set_scale / scale_layer.
+    # The scale a reload computes from the saved r / alpha; the live one moves with set_scale / scale_layer.
     r, alpha = module.r[k], module.lora_alpha[k]
     return alpha / (math.sqrt(r) if getattr(model.peft_config.get(k), "use_rslora", False) else r)
 
@@ -94,7 +83,6 @@ def _residual_lora_rows(model, adapters):
         initial = getattr(module, "_unsloth_initial_lora", None)
         if not initial or not isinstance(getattr(module, "lora_A", None), torch.nn.ModuleDict):
             continue
-        # LoRA-GA only rewrites Linear / Conv1D bases; embeddings and convolutions keep PEFT's default init.
         if not isinstance(module.get_base_layer(), (torch.nn.Linear, Conv1D)):
             continue
         for k in initial:
@@ -131,10 +119,7 @@ def _convertible_adapters(model, selected):
 
 
 def save_lora_relative_to_original_base(model):
-    """Saves (and pushes) write PEFT's `path_initial_model_for_weight_conversion` form: a plain rank-2r LoRA on the
-    original base, `c * [B * s / c, -B0 * s0 / c] @ [A; A0]` with c the configured scale, which doubling r and alpha
-    keeps, s the live one and s0 the initial one (1 for LoftQ), loadable anywhere.
-    `load_adapter` into this live model, as Trainer resume and load_best_model_at_end do, slices it back to rank r."""
+    """Save in PEFT's converted form (rank 2r on the original base); load_adapter slices it back to rank r."""
     import inspect
     import json
     import os
@@ -182,7 +167,6 @@ def save_lora_relative_to_original_base(model):
                 path = os.path.join(folder, "adapter_config.json")
                 with open(path, encoding = "utf-8") as f:
                     config = json.load(f)
-                # Same rewrite as PEFT's save_pretrained(path_initial_model_for_weight_conversion = ...).
                 config["init_lora_weights"] = True
                 config["r"] *= 2
                 config["lora_alpha"] *= 2**0.5 if config.get("use_rslora") else 2
@@ -230,8 +214,7 @@ def save_lora_relative_to_original_base(model):
 
 @torch.no_grad()
 def _native_from_converted(model, adapter_name, folder):
-    """Rank-r weights of a converted adapter for the live residual model, or None if `folder` is not one.
-    A differing snapshot (a fresh run re-initialized) has its base re-based onto the saved A0 / B0."""
+    """Rank-r weights of a converted adapter (None if `folder` is not one); a differing snapshot re-bases the base."""
     import os
 
     if not any(
@@ -265,8 +248,7 @@ def _native_from_converted(model, adapter_name, folder):
             delta = scaling0 * (B0_live.float() @ A0_live.float() - B0.float() @ A0.float())
             if getattr(module, "fan_in_fan_out", False):
                 delta = delta.T
-            # In place on the parameter (no_grad), not through .data: the version bump invalidates
-            # anything keyed on it, such as the QAT fake quantized weight cache.
+            # In place, not via .data: the version bump invalidates caches, e.g. the QAT fake-quant weight.
             base.add_(delta.to(base))
             module._unsloth_initial_lora[k] = (A0.clone(), B0.clone(), scaling0)
     return weights
@@ -288,10 +270,10 @@ def _warn_once(reason):
 
 @contextlib.contextmanager
 def swap_in_initial_lora(model):
-    """Call inside disable_adapter(): re-enables the snapshot layers with their initial factors, then undoes it."""
-    swapped = []  # (holder, attr, original Parameter)
-    enabled = []  # layers re-enabled here
-    dropouts = []  # dropout modules put in eval mode here
+    """Call inside disable_adapter(): re-enable the snapshot layers with initial factors, dropout off, never written in place."""
+    swapped = []
+    enabled = []
+    dropouts = []
     try:
         for module in model.modules():
             initial = getattr(module, "_unsloth_initial_lora", None)
@@ -311,7 +293,7 @@ def swap_in_initial_lora(model):
                 _warn_once("lora_bias is not supported")
                 continue
             if all(not initial[k][2] for k in active):
-                continue  # lora_alpha = 0: the base rewrite was a no-op
+                continue
             for k, a, a_name, b, b_name in _lora_factors(module):
                 if k not in active:
                     continue
@@ -338,7 +320,6 @@ def swap_in_initial_lora(model):
 
 
 def install_initial_lora_reference():
-    """Wrap PeftModel.disable_adapter once, on the first residual snapshot: a zero init never pays for it."""
     from peft import PeftModel
 
     original = PeftModel.disable_adapter

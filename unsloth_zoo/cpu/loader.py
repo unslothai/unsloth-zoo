@@ -2013,7 +2013,7 @@ class FastCPUModel:
             model.enable_input_require_grads()
         _install_wrapped_linear_lora(model)
         peft_model = get_peft_model(model, config)
-        # As the GPU get_peft_model: snapshot a residual init's A0 / B0 (RL reference, LoRA-GA save), before any cast.
+        # Snapshot before the dtype casts below, as the GPU get_peft_model does.
         from .residual_lora import snapshot_residual_lora_init
         snapshot_residual_lora_init(peft_model, init_lora_weights)
         additions = getattr(model, "_unsloth_added_rows", None)
