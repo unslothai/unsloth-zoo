@@ -595,6 +595,24 @@ def _uncovered_targets(roots, target_modules, skip_subtrees=(), *, exact=False, 
     return (sorted(missing), matched) if with_matched else sorted(missing)
 
 
+def _default_paths_under_kept_bases(module, attention, mlp, skip_subtrees=()):
+    """The tower's role-selected paths as a fresh call sees them: roles are read from layer names, and a kept wrapper
+    hides its projection's name behind `linear`, so each wrapper is swapped for its base while reading."""
+    swapped = []
+    try:
+        for name, child in list(module.named_modules()):
+            base = getattr(child, "linear", None) if type(child).__name__.startswith(("LoRA", "DoRA")) else None
+            if name and base is not None:
+                parent_path, _dot, leaf = name.rpartition(".")
+                parent = _navigate(module, parent_path) if parent_path else module
+                _set_child(parent, leaf, base)
+                swapped.append((parent, leaf, child))
+        return set(_vision_projection_paths(module, attention, mlp, skip_subtrees=skip_subtrees))
+    finally:
+        for parent, leaf, child in reversed(swapped):
+            _set_child(parent, leaf, child)
+
+
 def _mlx_dora_wrapper_type(module, path):
     import mlx.nn as nn
 
@@ -11460,12 +11478,12 @@ class FastMLXModel:
                     )
             missing, matched = [], 0
             explicit = not targets_defaulted and isinstance(target_modules, (list, tuple, set, frozenset))
+            # On wrapped layers the all-linear walk sees each kept base as `linear`; every kept leaf is linear.
+            requested = set(target_modules or ()) | (
+                {name.rpartition(".")[2] for name, _module in kept} if _expand_all_linear else set()
+            )
             if finetune_language_layers and (explicit or targets_defaulted):
                 language = model.language_model if is_vlm else model
-                # On wrapped layers the all-linear walk sees each kept base as `linear`; every kept leaf is linear.
-                requested = set(target_modules or ()) | (
-                    {name.rpartition(".")[2] for name, _module in kept} if _expand_all_linear else set()
-                )
                 language_missing, language_matched = _uncovered_language_targets(
                     language, requested, finetune_last_n_layers,
                     layer_keys=(
@@ -11502,14 +11520,20 @@ class FastMLXModel:
                     # The tower pass adapts each named (or, by default, each role-selected) projection.
                     nested = [attr for owner, attr, _p, _m in projector if owner is vision_module]
                     wanted = (
-                        set(_vision_projection_paths(
-                            vision_module, finetune_attention_modules, finetune_mlp_modules, skip_subtrees=nested,
-                        ))
-                        if targets_defaulted else set(target_modules)
+                        _default_paths_under_kept_bases(
+                            vision_module, finetune_attention_modules, finetune_mlp_modules, nested,
+                        )
+                        if targets_defaulted else requested
                     )
                     vision_missing, vision_matched = _uncovered_targets(
                         [vision_module], wanted, nested, exact=targets_defaulted, with_matched=True,
                     )
+                    # Each enabled tower must select something, as the fresh tower pass requires.
+                    if vision_matched == 0:
+                        _raise_group_empty(
+                            vision_flag, "vision tower", vision_path, vision_module,
+                            None if targets_defaulted else target_modules,
+                        )
                     missing += [f"{vision_path}.{name}" for name in vision_missing]
                     matched += vision_matched
                 matched += len(projector)

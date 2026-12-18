@@ -809,3 +809,18 @@ def test_reloaded_partial_vision_adapters_refuse_the_default_tower_request():
     model = _peft(_vlm(), **kwargs)
     object.__delattr__(model, "_unsloth_mlx_peft_request")
     _peft(model, **kwargs)
+
+
+def test_kept_vision_only_all_linear_request_is_accepted_again():
+    kwargs = {"target_modules": "all-linear", "train_vision": True, "finetune_language_layers": False}
+    model = _peft(_vlm(), **kwargs)
+    _peft(model, **kwargs)
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    _peft(model, **kwargs)
+
+
+def test_reloaded_adapters_refuse_targets_that_miss_the_vision_tower():
+    model = _peft(_vlm(), target_modules=["q_proj", "wqkv"], train_vision=True)
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    with pytest.raises(ValueError, match="train_vision"):
+        _peft(model, target_modules=["q_proj"], train_vision=True)
