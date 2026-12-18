@@ -64,8 +64,6 @@ def _available():
 
 
 def _cache_room():
-    if _pressure_level() >= _PRESSURE_WARN:
-        return 0
     with _BANK_LOCK:
         wired = sum(_WIRED_FACTOR * bank.bytes for bank in _BANKS)
     limit = min(_working_set(), mx.get_memory_limit())

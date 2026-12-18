@@ -44,6 +44,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from . import _memory
 from ._memory import _available, _cache_room
 
 logger = logging.getLogger(__name__)
@@ -706,7 +707,8 @@ class _RamCache:
         self.copying = threading.Lock()
         self.readers = set()
         self.last = None
-        self.retry = 0
+        self.retry = self.watermark = 0
+        self.pressured = False
 
     def gather(self, shard, local, views):
         global _ram_worker
@@ -755,7 +757,7 @@ class _RamCache:
             return None
         start = len(self.chunks) * self.step
         count = min(self.step, self.total - start)
-        if count <= 0 or count * self.width + _RAM_HYSTERESIS > _ram_room(used):
+        if count <= 0 or count * self.width + _RAM_HYSTERESIS > _ram_room(used, floor = self.watermark):
             return None
         return _RamFill(self, start, count, used, last)
 
@@ -800,14 +802,14 @@ class _RamFill(threading.Thread):
                 _pread_into(field.fd, view, field.offset + row * field.row_bytes, len(view))
             done += n
             cache = self.owner()
-            if cache is None or cache.last != self.last or _ram_room(self.used + done * width) < 0:
+            if cache is None or cache.last != self.last or _ram_room(self.used + done * width, (cache,), cache.watermark) < 0:
                 return
         return fields
 
     def publish(self, used):
         cache = self.owner()
         if (self.fields is not None and cache is not None and self.last == cache.last
-                and cache.size == self.start_row * cache.width and _ram_room(used + self.nbytes) >= 0):
+                and cache.size == self.start_row * cache.width and _ram_room(used + self.nbytes, (cache,), cache.watermark) >= 0):
             cache.chunks += (self.fields,)
             if self.start_row + self.count == cache.total:
                 logger.info("PLE RAM cache holds all %d disk rows (%d MiB)", cache.total, cache.size >> 20)
@@ -815,9 +817,18 @@ class _RamFill(threading.Thread):
         return 0
 
 
-def _ram_room(used):
+def _ram_room(used, caches = (), floor = 0):
     try:
-        return min(_cache_room() - used, _available()) - _TRANSIENT_RESERVE
+        available = _available()
+        if _memory._pressure_level() >= _memory._PRESSURE_WARN:
+            # Releasing our mappings can clear the warning without reducing competing demand.
+            for cache in caches:
+                cache.watermark = max(cache.watermark, available + (1 << 30))
+                cache.pressured = True
+            return -used
+        for cache in caches:
+            cache.pressured = False
+        return min(_cache_room() - used - _TRANSIENT_RESERVE, available - max(floor, _TRANSIENT_RESERVE))
     except (RuntimeError, AttributeError, KeyError, OSError):
         return -used
 
@@ -833,7 +844,7 @@ def _balance_ram(caches, pending = None, *, reserving = False):
         else:
             used += pending.publish(used)
             pending = None
-    room = _ram_room(used)
+    room = _ram_room(used, caches if pending or any(c.chunks or c.pressured for c in caches) else ())
     if room < 0:
         for cache in reversed(caches):
             if not cache.copying.acquire(blocking = reserving):
