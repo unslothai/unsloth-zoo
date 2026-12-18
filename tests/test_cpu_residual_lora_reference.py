@@ -81,6 +81,17 @@ def test_reference_is_initial_model(fixture_dir, init, monkeypatch):
     assert _gap(_logits(model, disabled = True), policy) > 1e-1
 
 
+def test_reference_keeps_initial_scale(fixture_dir):
+    model, _ = _load(fixture_dir, "pissa_niter_4")
+    initial = _logits(model)
+    for m in model.modules():
+        if hasattr(m, "set_scale") and getattr(m, "_unsloth_initial_lora", None):
+            m.set_scale("default", 3.0)
+    assert _gap(_logits(model), initial) > 1e-1
+    assert _gap(_logits(model, disabled = True), initial) < 1e-3
+    assert _gap(_logits(model), initial) > 1e-1  # live scale restored on exit
+
+
 def test_default_init_takes_no_snapshot(fixture_dir):
     model, _ = _load(fixture_dir, True)
     assert not any(getattr(m, "_unsloth_initial_lora", None) for m in model.modules())

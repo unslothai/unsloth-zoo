@@ -59,6 +59,8 @@ def snapshot_residual_lora_init(model, init_lora_weights):
         }
         if initial:
             module._unsloth_initial_lora = initial
+            # The scale the initial model ran at; set_scale / scale_layer may move the live one later.
+            module._unsloth_initial_scaling = {k: module.scaling[k] for k in initial}
             seen = True
     if seen:
         install_initial_lora_reference()
@@ -274,6 +276,7 @@ def swap_in_initial_lora(model):
     swapped = []
     enabled = []
     dropouts = []
+    scales = []
     try:
         for module in model.modules():
             initial = getattr(module, "_unsloth_initial_lora", None)
@@ -307,6 +310,10 @@ def swap_in_initial_lora(model):
                 if dropout is not None and dropout.training:
                     dropout.training = False
                     dropouts.append(dropout)
+                scale = getattr(module, "_unsloth_initial_scaling", {}).get(k)
+                if scale is not None and module.scaling.get(k) != scale:
+                    scales.append((module, k, module.scaling[k]))
+                    module.scaling[k] = scale
             module._disable_adapters = False
             enabled.append(module)
         yield
@@ -315,6 +322,8 @@ def swap_in_initial_lora(model):
             module._disable_adapters = True
         for dropout in dropouts:
             dropout.training = True
+        for module, k, scale in scales:
+            module.scaling[k] = scale
         for holder, attr, live in reversed(swapped):
             setattr(holder, attr, live)
 
