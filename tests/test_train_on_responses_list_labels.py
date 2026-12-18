@@ -202,6 +202,19 @@ def test_prepadded_response_ignores_only_masked_positions(tensor, packed):
     assert (out.tolist() if tensor else out) == [expected * (2 if packed else 1)]
 
 
+@pytest.mark.parametrize("format_type", [None, "numpy", "torch"])
+def test_prepadded_ragged_rows_ignore_padding_in_any_format(format_type):
+    rows = [ROW + [0] * 2, ROW + [0] * 4]
+    dataset = Dataset.from_dict({
+        "input_ids": rows,
+        "attention_mask": [[1] * len(ROW) + [0] * (len(row) - len(ROW)) for row in rows],
+    })
+    mapped = dataset.with_format(format_type).map(_masker(), batched = True)
+    assert list(mapped.with_format(None)["labels"]) == [
+        [-100] * 4 + [20, 21] + [-100] * (len(row) - len(ROW)) for row in rows
+    ]
+
+
 def test_prepadded_response_intersects_existing_labels():
     batch = {
         "input_ids": [ROW + [0], ROW],

@@ -1614,7 +1614,8 @@ def train_on_responses_only(
         for key in _response_loss_masks:
             masks = examples.get(key) if hasattr(examples, "get") else None
             if masks is None: continue
-            if key == "attention_mask" and getattr(masks, "ndim", 2) != 2: continue
+            # Skip 3D / 4D masks. Ragged numpy rows are a 1D object array and still count.
+            if key == "attention_mask" and getattr(masks, "ndim", 2) > 2: continue
             if hasattr(masks, "tolist"): masks = masks.tolist()
             for labels, mask in zip(result["labels"], masks):
                 if mask is None: continue
