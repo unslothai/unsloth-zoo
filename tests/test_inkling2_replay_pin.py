@@ -83,7 +83,7 @@ def test_default_pins_inkling_on_sm89_above_the_fused_cap(gpu):
 
 
 def test_default_keeps_the_fused_path_at_or_below_its_cap(gpu):
-    # 1024 tokens = 64 rows per expert: the fused GEMM takes the call (pinning measured 10% slower there).
+    # 1024 tokens = 64 rows per expert, exactly the fused cap; pinning measured 10% slower there.
     assert mu._replay_pin_default(_Inkling2LikeExperts(), _top_k(1024), CUDA) is False
     gpu["mode"] = "1"
     assert mu._replay_pin_default(_Inkling2LikeExperts(), _top_k(4096), CUDA) is False
@@ -140,7 +140,7 @@ def test_kill_switch_and_explicit_pin(monkeypatch):
     monkeypatch.setenv(PIN, "0")
     assert _recompute(monkeypatch, default = True) is True
     monkeypatch.setenv(PIN, "1")
-    assert _recompute(monkeypatch, default = False) is False   # explicit opt-in for every model, unchanged
+    assert _recompute(monkeypatch, default = False) is False
     monkeypatch.setenv("UNSLOTH_MOE_RECOMPUTE", "1")
     assert _recompute(monkeypatch, default = True) is True
 

@@ -41,7 +41,6 @@ __all__ = [
 # chunks of at most this share (moe_utils._auto_dequant_chunk_experts); the chunks give the whole-stack values bit
 # for bit.
 INKLING2_DEQUANT_SCRATCH_FRACTION = 0.025
-# GPUs where an NF4 checkpoint replay pins its dequantized expert stacks by default (UNSLOTH_MOE_GC_REPLAY_PIN=0: off).
 INKLING2_REPLAY_PIN_CAPABILITIES = ((8, 9),)
 
 INKLING2_EXPERT_CLASSES = (
