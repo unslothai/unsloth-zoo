@@ -1,9 +1,5 @@
-"""A dataloader without a length that runs out mid gradient accumulation window: every window gets its own optimizer
-step and no gradient leaks into the next epoch (transformers before 5.27.1 carried the leftover batches over).
-
-Drives the `_fast_inner_training_loop` that `unsloth_compile_transformers` execs over `Trainer._inner_training_loop`
-(transformers 5.2 and earlier keep the window loop there). CPU only: a one-parameter model whose per-batch gradient
-is the batch value."""
+"""A length-less dataloader ending mid gradient accumulation window: every window steps, nothing leaks into the next
+epoch. Drives the `_fast_inner_training_loop` that `unsloth_compile_transformers` execs (transformers <= 5.2)."""
 
 import json
 import os
@@ -113,7 +109,7 @@ def _train(tmp_path, **env_extra):
         [sys.executable, "-c", _CHILD], cwd = str(tmp_path), env = env,
         capture_output = True, text = True, timeout = 1800,
     )
-    line = next((l for l in result.stdout.splitlines() if l.startswith("@@@")), None)
+    line = next((row for row in result.stdout.splitlines() if row.startswith("@@@")), None)
     assert line is not None, result.stdout[-3000:] + result.stderr[-3000:]
     payload = json.loads(line[3:])
     assert payload["loop"] == "_fast_inner_training_loop", payload
@@ -131,7 +127,7 @@ def test_compiled_training_loop_steps_every_window(tmp_path):
     # Unfixed, the last window's 9.5 is never stepped and leaks into the next epoch's first window: 12.0.
     # On transformers 5.3+ the window loop lives in _run_epoch (patched by Unsloth at import, not here).
     if payload["has_run_epoch"]:
-        pytest.skip(f"transformers {payload['version']} keeps the window loop in _run_epoch")
+        pytest.skip(reason = f"transformers {payload['version']} keeps the window loop in _run_epoch (Unsloth patches it at import)")
     assert payload["grads"] == [2.5, 6.5, 9.5] * 2, payload
 
 
@@ -139,6 +135,6 @@ def test_kill_switch_restores_upstream_loop(tmp_path):
     pytest.importorskip("transformers.models.llama.modeling_llama")
     payload = _train(tmp_path, UNSLOTH_GA_WINDOW_SYNC = "0")
     if payload["has_run_epoch"]:
-        pytest.skip(f"transformers {payload['version']} keeps the window loop in _run_epoch")
+        pytest.skip(reason = f"transformers {payload['version']} keeps the window loop in _run_epoch (Unsloth patches it at import)")
     # Upstream behaviour: each epoch's last two batches (9.5) ride into the next epoch's first window.
     assert payload["grads"] == [2.5, 6.5, 12.0, 6.5, 12.0, 6.5], payload

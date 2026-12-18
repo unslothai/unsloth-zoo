@@ -6885,11 +6885,8 @@ def _unsloth_num_gpus_used(model):
     return max(len(devices), 1)
 
 
-# transformers before 5.27.1 syncs on `(step + 1) % gradient_accumulation_steps == 0 or (step + 1) == steps_in_epoch`
-# only. A dataloader without a length (IterableDataset, streamed dataset) that runs out mid accumulation window never
-# steps or zeroes the leftover batches, so their gradients leak into the next epoch's first window. Step on the last
-# batch of every window, as 5.27.1 does (UNSLOTH_GA_WINDOW_SYNC=0 turns it off). transformers 5.3+ moved the line
-# into `_run_epoch`, which Unsloth patches at import; this covers the `_inner_training_loop` rewritten below.
+# transformers < 5.27.1: a length-less dataloader running out mid window never steps the leftover batches, so their
+# gradients leak into the next epoch. 5.3+ moved the loop into `_run_epoch` (patched by Unsloth at import).
 _GA_SYNC_LINE = re.compile(
     r"do_sync_step = \(step \+ 1\) % (?:self\.)?args\.gradient_accumulation_steps == 0 or \(step \+ 1\) == steps_in_epoch"
 )
