@@ -5233,6 +5233,141 @@ def test_a_specforge_dflash2_export_loads_with_the_target_depth_and_its_causal_b
         DFlash2Config.from_dict({**config, "num_target_layers": 4})
 
 
+def _loop_companion(path, depth, taps, declared = "top"):
+    """A tiny DFlash2 companion of `inkling2` declaring `depth` target layers at the top level or in its dflash_config, or omitting it."""
+    from mlx.utils import tree_flatten
+    from mlx_vlm.speculative.drafters import dflash2
+    dflash = dict(block_size = 8, conv_group_size = 16, conv_kernel_size = 2, final_logit_softcapping = 30.0, mask_token_id = 500,
+                  selector_rank = 16, selector_top_k = 16, target_layer_ids = taps, **({"num_target_layers": depth} if declared == "nested" else {}))
+    config = dict(architectures = ["DFlash2DraftModel"], model_type = "qwen3", hidden_size = 256, intermediate_size = 256, num_hidden_layers = 2,
+                  num_attention_heads = 4, num_key_value_heads = 2, head_dim = 64, vocab_size = 512, layer_types = ["sliding_attention"] * 2,
+                  sliding_window = 64, dflash_config = dflash, **({} if declared == "omitted" else {"num_target_layers": 2 if declared == "nested" else depth}))
+    shape_only = max(taps) + 1   # weights don't depend on it; mlx-vlm < 0.8.3 refuses a null depth
+    model = dflash2.Model(dflash2.ModelConfig.from_dict({**config, "num_target_layers": shape_only,
+                                                         "dflash_config": {**dflash, "num_target_layers": shape_only}}))
+    path.mkdir()
+    (path / "config.json").write_text(json.dumps(config))
+    mx.save_safetensors(str(path / "model.safetensors"), dict(tree_flatten(model.parameters())))
+    return path
+
+
+def _skip_unpinned_dflash2():
+    from importlib.metadata import version
+    from packaging.version import Version
+    if Version(version("mlx-vlm")) < Version("0.8.3"):
+        pytest.skip("mlx-vlm < 0.8.3 has other DFlash2 bodies, so stock's refusal stands")
+
+
+@pytest.mark.parametrize("declared", ["top", "nested", "omitted"])
+def test_a_dflash2_companion_of_a_looped_inkling2_target_taps_its_visits_on_its_normalized_embedding(inkling2, tmp_path, monkeypatch, declared):
+    import dataclasses
+    from mlx_vlm.models.inkling2 import language
+    from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
+    from unsloth_zoo.mlx.generate import SamplingParams
+    from unsloth_zoo.mlx import speculative
+    from unsloth_zoo.mlx.speculative import companion_drafter
+    _skip_unpinned_dflash2()
+    (model, ids), lm = inkling2, inkling2[0].language_model
+    visits, prompt = len(lm.model.layer_indices), mx.array([ids[0][:8]])
+    assert visits > len(lm.model.layers)
+    drafter = companion_drafter(_loop_companion(tmp_path / "companion", visits, [1, 3, visits], declared), lm)
+    draft = drafter.model
+    assert type(draft) is DFlash2DraftModel and draft.config.num_target_layers == visits and drafter.capture == {"capture_layer_ids": [1, 3, visits]}
+    assert draft.argmax_from_hidden is None   # drafts through DFlash2's selector and head, not the target's greedy head
+    embedded = draft._embed_input_tokens(prompt)
+    assert mx.array_equal(embedded, lm.model.embed(prompt)).item() and not mx.array_equal(embedded, lm.model.embed_tokens(prompt)).item()
+    assert _run(model, ids[:1], 24, _script(("draft", 4)), SamplingParams(), drafter = drafter)[1][0][0] > 0
+    if declared == "omitted":   # physical taps bind by the visit rules too, so a physical depth is refused
+        physical = companion_drafter(_loop_companion(tmp_path / "physical", None, [1, 3, 5]), lm).model   # null depth
+        assert physical.config.num_target_layers == visits and mx.array_equal(physical._embed_input_tokens(prompt), lm.model.embed(prompt)).item()
+        with pytest.raises(ValueError, match = "layer-count mismatch"):
+            companion_drafter(_loop_companion(tmp_path / "declared", len(lm.model.layers), [1, 3, 5]), lm)
+
+    other = language.LanguageModel(lm.config)   # as many visits, its own embedding and a greedy head
+    other.speculative_argmax_from_hidden = lambda hidden: hidden
+    draft.bind(target_model = other)   # upstream's keyword
+    assert draft.argmax_from_hidden is None and mx.array_equal(draft._embed_input_tokens(prompt), other.model.embed(prompt)).item()
+    names = ("embed_tokens", "embed_scale", "lm_head", "argmax_from_hidden")
+    previous, third = [getattr(draft, name) for name in names], language.LanguageModel(lm.config)
+    third.speculative_argmax_from_hidden, third.model.embed_scale = (lambda hidden: hidden), 2.0   # so the native bind changes every field
+
+    calls, looped = [], speculative._looped_text_model
+
+    def failing(target_model, bindings):   # validation's lookup passes; the one after the native bind set every field fails
+        calls.append(1)
+        if len(calls) > 1:
+            raise RuntimeError("late")
+        return looped(target_model, bindings)
+    with monkeypatch.context() as patch:
+        patch.setattr(speculative, "_looped_text_model", failing)
+        with pytest.raises(RuntimeError, match = "late"):
+            draft.bind(third)
+    assert all(getattr(draft, name) is value for name, value in zip(names, previous))
+    for changed in (dict(loop_config = None), dict(loop_config = {**vars(lm.config.loop_config), "num_passes": 3}),
+                    dict(vocab_size = 1024, unpadded_vocab_size = 1024)):
+        with pytest.raises(ValueError, match = "mismatch"):
+            draft.bind(language.LanguageModel(dataclasses.replace(lm.config, **changed)))
+        assert mx.array_equal(draft._embed_input_tokens(prompt), other.model.embed(prompt)).item()
+    draft.config.target_layer_ids = [1, 3, visits + 1]
+    with pytest.raises(ValueError, match = "exceed the target depth"):
+        draft.bind(other)
+    draft.config.target_layer_ids = [1, 3, visits]
+    monkeypatch.setattr(DFlash2DraftModel, "bind", lambda self, target, native = DFlash2DraftModel.bind: native(self, target))
+    with pytest.raises(ValueError, match = "layer-count mismatch"):   # an unpinned bind keeps mlx-vlm's physical depth
+        draft.bind(other)
+
+
+def test_a_dflash2_companion_loads_while_another_load_holds_the_adapted_parser(inkling2, tmp_path, monkeypatch):
+    import threading
+    from unsloth_zoo.mlx import speculative
+    _skip_unpinned_dflash2()
+    lm, (arrived, held) = inkling2[0].language_model, (threading.Event(), threading.Event())
+    path, lock = _loop_companion(tmp_path / "companion", visits := len(lm.model.layer_indices), [1, 3, visits]), speculative._DFLASH2_EXPORTS
+    gate = type("Gate", (), {"__enter__": lambda self: (threading.current_thread() is threading.main_thread() and arrived.set(), lock.__enter__())[1],
+                             "__exit__": lambda self, *exc: lock.__exit__(*exc)})
+    monkeypatch.setattr(speculative, "_DFLASH2_EXPORTS", gate())
+
+    def other_load():   # holds the lock with `from_dict` adapted until this thread's load reaches it
+        with speculative._dflash2_exports(lm):
+            held.set()
+            arrived.wait(60)
+    (worker := threading.Thread(target = other_load)).start()
+    try:
+        assert held.wait(60)
+        assert speculative.companion_drafter(path, lm).model.config.num_target_layers == visits
+    finally:
+        arrived.set()
+        worker.join(60)
+
+
+@pytest.mark.parametrize("case", ["unlooped", "single_pass", "past_visits", "other_depth", "own_embed", "parse_contract", "bind_contract"])
+def test_a_dflash2_companion_keeps_physical_taps_unless_a_pinned_loop_visits_them(inkling2, tmp_path, monkeypatch, case):
+    import dataclasses
+    from mlx_vlm.models.inkling2 import language
+    from unsloth_zoo.mlx import speculative
+    lm = target = inkling2[0].language_model
+    depth = len(lm.model.layer_indices)
+    taps = [1, 3, depth + 1 if case == "past_visits" else depth]
+    if case in ("unlooped", "single_pass"):
+        loop = None if case == "unlooped" else {**vars(lm.config.loop_config), "num_passes": 1}
+        target = language.LanguageModel(dataclasses.replace(lm.config, loop_config = loop))
+        depth = taps[-1] = len(target.model.layer_indices)
+    elif case == "other_depth":
+        depth = taps[-1] = depth - 1
+    elif case == "own_embed":
+        target = language.LanguageModel(lm.config)
+        target.model.__class__ = type("TextModel", (language.TextModel,), {"embed": lambda self, inputs: self.embed_tokens(inputs)})
+    path, state = _loop_companion(tmp_path / "companion", depth, taps), set(vars(target))
+    contract = {"parse_contract": speculative._DFLASH2_LOOP_PARSE, "bind_contract": speculative._DFLASH2_LOOP_BIND}.get(case, {})
+    for names, name in [(names, name) for names in contract.values() for name in names] or [({}, None)]:
+        with monkeypatch.context() as patch:
+            if name is not None:
+                patch.setitem(names, name, "0" * 16)
+            with pytest.raises(ValueError, match = "inside the target layer range"):
+                speculative.companion_drafter(path, target)
+    assert set(vars(target)) == state   # refused at parse, before the target is bound or pinned
+
+
 def test_unquantized_companion_mtp_heads_and_dflash_drafters_load_at_4_bits_unless_turned_off(qwen, qwen_mtp, monkeypatch, tmp_path):
     import shutil
     import mlx.nn as nn

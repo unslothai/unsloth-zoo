@@ -37,7 +37,7 @@ from itertools import combinations, product
 from pathlib import Path
 from statistics import median
 from threading import Lock, get_ident
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from typing import Any, Callable, Iterator, Literal, Sequence
 
 import mlx.core as mx
@@ -4298,20 +4298,96 @@ def _dense_table(model: nn.Module) -> nn.Module:
 
 
 _DFLASH2_EXPORTS = Lock()
+# A looped target (Inkling 2) captures each layer visit and, at the visit count, its final normalized state; mlx-vlm's
+# DFlash2 bounds taps by the physical depth when it parses a config, validates a target and binds its embedding.
+_DFLASH2_LOOP_PARSE = {"mlx_vlm.speculative.drafters.dflash2.config": {
+    "DFlash2Config.validate": "f9221cdc370c3626", "DFlash2Config.__post_init__": "472f759e6b8df01f",
+    "DFlash2Config.from_dict": "6a5410b760257246", "DFlash2Config.from_hf_dict": "6a5410b760257246"}}
+_DFLASH2_LOOP_BIND = {
+    "mlx_vlm.speculative.drafters.compatibility": {"validate_dflash_target": "9336c72266b68eaa"},
+    "mlx_vlm.speculative.drafters.dflash2.dflash2": {"DFlash2DraftModel.validate_target_compatibility": "772ee640fb134e78",
+                                                     "DFlash2DraftModel.bind": "7177e609183b5978",
+                                                     "DFlash2DraftModel._embed_input_tokens": "36a9c7511049364f"},
+    "mlx_vlm.speculative.drafters.qwen3_dflash.dflash": {"DFlashDraftModel.bind": "d75373a1f7359aa8"},
+    "mlx_vlm.models.inkling2.language": {"TextModel.__call__": "8be327f5050339de", "TextModel.embed": "fdc950b23f1d786b"},
+}
+
+
+def _class_entry(cls, name):
+    return next((vars(klass)[name] for klass in cls.__mro__ if name in vars(klass)), None)
+
+
+def _looped_text_model(target, bindings):
+    """The text model of a target on the pinned Inkling 2 forward whose schedule revisits a layer; else None."""
+    from .inference import _bindings_intact, _loaded_module
+
+    language = getattr(target, "language_model", target)
+    inner, text = getattr(language, "model", language), _loaded_module("mlx_vlm.models.inkling2.language")
+    if (bindings is None or text is None or not _bindings_intact(bindings)
+            or any(_class_entry(type(inner), name) is not vars(text.TextModel).get(name) for name in ("__call__", "embed"))
+            or len(set(inner.layer_indices)) == len(inner.layer_indices)):
+        return None
+    return inner
+
+
+def _bind_loop_visits(model, bindings):
+    """Validates and binds ``model``, whose taps count a looped target's visits, against each target as mlx-vlm would
+    with taps up to the visit count, on the target's normalized ``embed()`` and its own draft head; others stay stock."""
+    from mlx_vlm.speculative.drafters import compatibility
+
+    def validate_target_compatibility(self, target_model):
+        inner = _looped_text_model(target_model, bindings)
+        if inner is None:
+            return _class_entry(type(self), "validate_target_compatibility")(self, target_model)
+        config, depth = self.config, len(inner.layer_indices)
+        if config.num_target_layers != depth:
+            raise ValueError(f"DFlash2 target layer-count mismatch: draft={config.num_target_layers}, target={depth}.")
+        if any(i > depth for i in config.target_layer_ids):
+            raise ValueError("DFlash2 target layer indices exceed the target depth.")
+        physical = copy.copy(config)
+        physical.num_target_layers, physical.target_layer_ids = None, []
+        compatibility.validate_dflash_target(physical, target_model, "DFlash2")
+
+    def bind(self, target_model):
+        names = ("embed_tokens", "embed_scale", "lm_head", "argmax_from_hidden")
+        previous, embedding = [getattr(self, name) for name in names], vars(self).get("_unsloth_loop_embedding")
+        if embedding is not None and self.embed_tokens is embedding:
+            self.embed_tokens = None   # the previous target's: select this one's
+        try:
+            _class_entry(type(self), "bind")(self, target_model)
+            inner, embedding = _looped_text_model(target_model, bindings), None
+            if inner is not None:
+                self.argmax_from_hidden = None   # its greedy head would skip this model's selector and head
+                if self.embed_tokens is inner.embed_tokens:
+                    self.embed_tokens = embedding = inner.embed
+            vars(self)["_unsloth_loop_embedding"] = embedding
+        except BaseException:
+            for name, value in zip(names, previous):
+                setattr(self, name, value)
+            raise
+        return self
+
+    vars(model).update(validate_target_compatibility = MethodType(validate_target_compatibility, model), bind = MethodType(bind, model))
 
 
 @contextmanager
 def _dflash2_exports(target: nn.Module):
     """SpecForge DFlash2 exports set ``num_target_layers`` to null (the target's depth) and declare causal draft blocks,
-    which mlx-vlm's DFlash2 config refuses though its attention masks them; yields the causal flags it took out."""
+    which mlx-vlm's DFlash2 config refuses though its attention masks them; yields the causal flags it took out, and
+    ``(config, bindings)`` of each config parsed for a looped target, all bound by ``_bind_loop_visits``."""
     try:
         from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
     except ImportError:
-        yield []
+        yield [], []
         return
-    causal, owner, language = [], get_ident(), getattr(target, "language_model", target)
+    from .inference import _resolved_bindings
+
+    causal, looped, owner, language = [], [], get_ident(), getattr(target, "language_model", target)
+    bindings = _resolved_bindings(_DFLASH2_LOOP_BIND, report = False)
 
     with _DFLASH2_EXPORTS:
+        # Inside the lock: another load's adapted `from_dict` would miss the parse pins.
+        inner = _looped_text_model(target, bindings) if _resolved_bindings(_DFLASH2_LOOP_PARSE, report = False) else None
         natives = {name: vars(DFlash2Config)[name] for name in ("from_dict", "from_hf_dict") if name in vars(DFlash2Config)}
 
         def adapted(native):
@@ -4319,17 +4395,33 @@ def _dflash2_exports(target: nn.Module):
                 if get_ident() != owner:
                     return native.__func__(cls, params)
                 params = dict(params)
-                if "num_target_layers" in params and params["num_target_layers"] is None:
-                    params["num_target_layers"] = len(getattr(language, "model", language).layers)
+                depth = None if inner is None else len(inner.layer_indices)
                 if params.get("is_causal") is True:
                     causal.append(params.pop("is_causal"))
-                return native.__func__(cls, params)
+                nested = params.get("dflash_config")
+                declared = nested if isinstance(nested, dict) and nested.get("num_target_layers") is not None else params
+                if depth is None:
+                    if "num_target_layers" in params and params["num_target_layers"] is None:
+                        params["num_target_layers"] = len(getattr(language, "model", language).layers)
+                    return native.__func__(cls, params)
+                if declared is params and params.get("num_target_layers") is None:
+                    params["num_target_layers"] = depth   # a looped target's depth is its visit count
+                if type(declared["num_target_layers"]) is int and declared["num_target_layers"] == depth:
+                    # The stock check, with a tap at the visit count admitted; target validation bounds it per target.
+                    widened = {**declared, "num_target_layers": depth + 1}
+                    config = native.__func__(cls, {**params, "dflash_config": widened} if declared is nested else widened)
+                    config.num_target_layers = depth
+                else:
+                    config = native.__func__(cls, params)
+                # Any depth binds by the visit rules, so a depth other than the visit count is refused at bind.
+                looped.append((config, bindings))
+                return config
             return classmethod(from_dict)
 
         for name, native in natives.items():
             setattr(DFlash2Config, name, adapted(native))
         try:
-            yield causal
+            yield causal, looped
         finally:
             for name, native in natives.items():
                 setattr(DFlash2Config, name, native)
@@ -4348,8 +4440,11 @@ def companion_drafter(model_path: str | Path, target: nn.Module, *, lazy: bool =
         _ensure_mlx_vlm_family_alias(model_type)
     # Loaded lazily whatever ``lazy`` is, so quantizing reads the full-precision weights only as it goes; mlx-vlm
     # reads a head out of a whole model's checkpoint eagerly, so only a drafter's own checkpoint is quantized.
-    with _dflash2_exports(target) as causal:
+    with _dflash2_exports(target) as (causal, looped):
         model, kind = load_drafter(str(model_path), lazy = True)
+    for config, bindings in looped:
+        if model.config is config:
+            _bind_loop_visits(model, bindings)
     if any(causal):
         model.config.is_causal = True
         for layer in model.layers:
