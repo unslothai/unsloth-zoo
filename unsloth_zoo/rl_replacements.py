@@ -1831,9 +1831,9 @@ def grpo_compute_loss(
     if beta != 0.0:
         # Keep expm1 finite, then cap the final KL term (TRL does not clamp).
         kl_log_ratio = torch.clamp(ref - new, min = -20.0, max = 20.0)
-        if kl_cap == "linear":
+        if kl_cap == "linear" and not use_bias_correction_kl:
             # k3(2.6108686381498756) = 10: the "clamp" value cap. Past it, k3's tangent line, so the gradient stays
-            # e^2.61 - 1 instead of dropping to 0.
+            # e^2.61 - 1 instead of dropping to 0. With the bias correction, linear is exactly clamp (below).
             kl_x = torch.clamp(kl_log_ratio, max = 2.6108686381498756)
             kl_i = torch.expm1(kl_x) - kl_x + 12.61086863814987 * (kl_log_ratio - kl_x)
         else:

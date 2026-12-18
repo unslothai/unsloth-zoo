@@ -30,10 +30,12 @@ C = 2.6108686381498756  # expm1(C) - C = 10
 XS = (-25.0, -15.0, -11.5, -8.0, -1.0, -1e-3, 0.0, 0.5, 2.0, 2.6, 2.62, 3.0, 4.0, 6.0, 9.0, 19.0, 25.0)
 
 
-def _zoo_kl_grad(x, kl_cap, use_bias_correction_kl = False):
-    """Per-token KL values and d loss / d new for one row ref - new = x, beta = 1, zero advantages."""
+def _zoo_kl_grad(x, kl_cap, use_bias_correction_kl = False, old_shift = None):
+    """Per-token KL values and d loss / d new for one row ref - new = x, beta = 1, zero advantages.
+    old_shift: old = new - old_shift, so coef_1 = e^old_shift."""
     ref = torch.zeros(1, len(x), dtype = torch.float64)
     new = (ref - torch.tensor([x], dtype = torch.float64)).requires_grad_(True)
+    old = None if old_shift is None else new.detach() - old_shift
     mask = torch.ones(1, len(x), dtype = torch.int64)
     kw = dict(
         loss_type = "bnpo", epsilon_low = 0.2, epsilon_high = 0.2, max_completion_length = len(x),
@@ -42,7 +44,7 @@ def _zoo_kl_grad(x, kl_cap, use_bias_correction_kl = False):
     )
     if kl_cap is not None:
         kw["kl_cap"] = kl_cap
-    out = rr.grpo_compute_loss(ref, new, None, None, torch.zeros_like(mask), mask, 1.0,
+    out = rr.grpo_compute_loss(ref, new, old, None, torch.zeros_like(mask), mask, 1.0,
                                torch.zeros(1, dtype = torch.float64), **kw)
     loss = out[0]
     (grad,) = torch.autograd.grad(loss, new)
@@ -99,8 +101,11 @@ def test_linear_is_continuous_at_threshold():
     assert lo[1].item() == pytest.approx(hi[1].item(), rel = 1e-7)
 
 
-def test_linear_keeps_clamp_with_bias_correction():
-    assert _same(_zoo_kl_grad(XS, "linear", True), _zoo_kl_grad(XS, "clamp", True))
+@pytest.mark.parametrize("old_shift", [None, 0.1, -0.1])
+def test_linear_keeps_clamp_with_bias_correction(old_shift):
+    # coef_1 != 1 too: the tangent line times coef_1 would differ from the clamp.
+    linear, clamp = _zoo_kl_grad(XS, "linear", True, old_shift), _zoo_kl_grad(XS, "clamp", True, old_shift)
+    assert linear[0] == clamp[0] and torch.equal(linear[1], clamp[1])
 
 
 def test_fused_route_off_for_non_default_cap():
