@@ -83,6 +83,33 @@ def test_datasets_map_with_existing_labels_column():
         assert any(label != -100 for label in labels), "every label was masked away"
 
 
+@pytest.mark.parametrize("fmt", ["torch", "numpy"])
+@pytest.mark.parametrize("packed", [False, True])
+def test_ragged_formatted_response_rows(fmt, packed):
+    class MultiTokenTokenizer(StubTokenizer):
+        def __call__(self, text, add_special_tokens=False):
+            result = super().__call__(text, add_special_tokens)
+            if text == RESPONSE_PART:
+                result.input_ids = [ASSISTANT_ID, 20]
+            return result
+
+    rows = [ROW, ROW + [22, 23]]
+    data = {"input_ids": rows, "labels": [ROW, ROW + [-100, 23]]}
+    expected = [[-100] * 5 + [21], [-100] * 5 + [21, -100, 23]]
+    if packed:
+        data = {key: [row + ROW for row in values] for key, values in data.items()}
+        data["seq_lengths"] = [[len(row), len(ROW)] for row in rows]
+        expected = [row + [-100] * 5 + [21] for row in expected]
+    masker = train_on_responses_only(
+        None, INSTRUCTION_PART, RESPONSE_PART, tokenizer=MultiTokenTokenizer(),
+        force_match=True, return_function=True,
+    )
+    dataset = Dataset.from_dict(data).with_format(fmt)
+    result = dataset.map(masker, batched=True)
+    assert result.format["type"] == fmt
+    assert result.with_format(None)[:]["labels"] == expected
+
+
 def test_tensor_labels_still_supported():
     """Guard the pre-existing path: tensor labels must keep working."""
     masker = _masker()
