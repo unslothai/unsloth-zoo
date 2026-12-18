@@ -2400,6 +2400,47 @@ pass
 RL_REPLACEMENTS["grpo_entropy_bonus_weights"] = grpo_entropy_bonus_weights
 
 
+def grpo_adaptive_entropy_coef(trainer):
+    """TRL's adaptive entropy control (GRPOConfig use_adaptive_entropy): the coefficient every micro-batch of this
+    accumulation window applies, fixed at the end of the previous optimizer step. The bonus acts only while the last
+    measured entropy is at or below entropy_target; before any measurement (inf) it is off."""
+    last = getattr(trainer, "_last_world_entropy", float("inf"))
+    target = getattr(trainer.args, "entropy_target", 0.0)
+    return float(getattr(trainer, "entropy_coef", 0.0) or 0.0) if last <= target else 0.0
+pass
+RL_REPLACEMENTS["grpo_adaptive_entropy_coef"] = grpo_adaptive_entropy_coef
+
+
+def grpo_adaptive_entropy_update(trainer, entropies, mask):
+    """Accumulate this micro-batch's entropy sum and token count; at the optimizer-step boundary reduce them over
+    ranks, move entropy_coef by entropy_coef_delta toward more bonus when the window entropy is at or below
+    entropy_target (less otherwise), clamp to [entropy_coef_min, entropy_coef_max], and log it. As TRL >= 1.8."""
+    args = trainer.args
+    with torch.no_grad():
+        m = mask.to(device = entropies.device, dtype = torch.float32)
+        stats = torch.stack([(entropies.detach().to(torch.float32) * m).sum(), m.sum()])
+        window = getattr(trainer, "_entropy_window_stats", None)
+        trainer._entropy_window_stats = stats if window is None else window + stats
+        accelerator = trainer.accelerator
+        if not getattr(accelerator, "sync_gradients", True):
+            return
+        totals = accelerator.reduce(trainer._entropy_window_stats, reduction = "sum")
+        world_entropy = (totals[0] / totals[1].clamp(min = 1.0)).item()
+        coef = float(getattr(trainer, "entropy_coef", 0.0) or 0.0)
+        if world_entropy <= args.entropy_target:
+            coef = min(coef + args.entropy_coef_delta, args.entropy_coef_max)
+        else:
+            coef = max(coef - args.entropy_coef_delta, args.entropy_coef_min)
+        trainer.entropy_coef = coef
+        trainer._last_world_entropy = world_entropy
+        trainer._entropy_window_stats = None
+        metrics = getattr(trainer, "_metrics", None)
+        if isinstance(metrics, dict) and "train" in metrics:
+            metrics["train"]["entropy_coef"].append(coef)
+pass
+RL_REPLACEMENTS["grpo_adaptive_entropy_update"] = grpo_adaptive_entropy_update
+
+
 _HIGH_ENTROPY_MASK_PADS = {}
 def _high_entropy_mask_pads(method):
     # TRL >= 0.24 pads every rank to one length before the gather; TRL 0.22 and 0.23 gather the raw valid tokens and return early on a rank that has none.
@@ -2444,10 +2485,9 @@ pass
 
 def _warn_unsupported_grpo_options(trainer):
     """Warn once per trainer about TRL GRPOConfig options this path ignores, so setting
-    them is not silently dropped. Adaptive entropy control (use_adaptive_entropy) is
-    unimplemented, and with it its entropy bonus; top_entropy_quantile is unsupported only on a
+    them is not silently dropped. top_entropy_quantile is unsupported only on a
     TRL without get_high_entropy_mask. Their TRL defaults are off, so only non-defaults warn.
-    top_entropy_quantile, a fixed entropy_coef and use_bias_correction_kl are supported.
+    top_entropy_quantile, a fixed or adaptive entropy_coef and use_bias_correction_kl are supported.
     """
     if getattr(trainer, "_unsloth_grpo_unsupported_warned", False):
         return
@@ -2457,12 +2497,8 @@ def _warn_unsupported_grpo_options(trainer):
     top_entropy_quantile = getattr(args, "top_entropy_quantile", 1.0)
     if top_entropy_quantile is not None and top_entropy_quantile < 1.0 and not hasattr(trainer, "get_high_entropy_mask"):
         unsupported.append(f"top_entropy_quantile={top_entropy_quantile}")
-    if getattr(args, "use_adaptive_entropy", False):
-        # The adaptive controller's bonus is dropped whole, including its starting entropy_coef.
-        entropy_coef = getattr(args, "entropy_coef", 0.0)
-        if entropy_coef:
-            unsupported.append(f"entropy_coef={entropy_coef}")
-        unsupported.append("use_adaptive_entropy=True")
+    if getattr(args, "use_adaptive_entropy", False) and not hasattr(args, "entropy_target"):
+        unsupported.append("use_adaptive_entropy=True (this TRL has no entropy_target)")
     # These only act on vLLM sampling logprobs, which exist with vllm_importance_sampling_correction.
     if not (getattr(trainer, "use_vllm", False) and getattr(trainer, "vllm_importance_sampling_correction", False)):
         _names = ("UNSLOTH_GRPO_VLLM_IS_MODE", "UNSLOTH_GRPO_VLLM_IS_CLIP", "UNSLOTH_GRPO_ROLLOUT_RS", "UNSLOTH_GRPO_ROLLOUT_METRICS")
@@ -4890,14 +4926,18 @@ def grpo_accumulated_loss(
         from unsloth_zoo.rl_replacements import (
             chunked_hidden_states_selective_log_softmax_recompute as chunked_hidden_states_selective_log_softmax,
         )
-    # Adaptive entropy control is not implemented, so it disables the bonus (and warns).
+    # Adaptive entropy control (TRL use_adaptive_entropy): the bonus stays on, with the coefficient TRL would apply.
     _entropy_quantile = getattr(trainer.args, "top_entropy_quantile", 1.0)
     _entropy_mask_on = (
         _entropy_quantile is not None and _entropy_quantile < 1.0
         and hasattr(trainer, "get_high_entropy_mask")
     )
     _entropy_coef = float(getattr(trainer, "entropy_coef", getattr(trainer.args, "entropy_coef", 0.0)) or 0.0)
-    _entropy_bonus_on = _entropy_coef != 0.0 and not getattr(trainer.args, "use_adaptive_entropy", False)
+    _adaptive_entropy = bool(getattr(trainer.args, "use_adaptive_entropy", False)) and hasattr(trainer.args, "entropy_target")
+    if _adaptive_entropy:
+        from unsloth_zoo.rl_replacements import grpo_adaptive_entropy_coef as _grpo_adaptive_entropy_coef
+        _entropy_coef = _grpo_adaptive_entropy_coef(trainer)
+    _entropy_bonus_on = _entropy_coef != 0.0 or _adaptive_entropy
     _need_entropy = _entropy_mask_on or _entropy_bonus_on
     if _need_entropy:
         from unsloth_zoo.rl_replacements import (
@@ -6748,6 +6788,11 @@ def grpo_accumulated_loss(
                     torch.cuda.empty_cache()
                 new_logprobs, new_entropies = _score_deferred(_fused_items, _entropy_bonus_on)
             _fused_items = _fused_ent_w = None
+        if _adaptive_entropy and _training and new_entropies is not None and new_entropies.shape == completion_mask.shape:
+            from unsloth_zoo.rl_replacements import grpo_adaptive_entropy_update as _grpo_adaptive_entropy_update
+            _grpo_adaptive_entropy_update(
+                trainer, new_entropies, completion_mask if entropy_mask is None else completion_mask * entropy_mask,
+            )
         # TRL's `entropy` metric: masked mean of already-scored entropies, never another vocab pass; compute_loss pops it.
         trainer._unsloth_grpo_entropy_mean = None
         if new_entropies is not None and new_entropies.shape == completion_mask.shape:
