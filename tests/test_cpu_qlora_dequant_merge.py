@@ -499,27 +499,45 @@ def test_dequant_export_keeps_active_reward_head(tmp_path, monkeypatch, arch):
         torch.testing.assert_close(dense(input_ids = ids).logits, expected, atol = 1e-5, rtol = 1e-5)
 
 
+@pytest.mark.parametrize("arch, quant_type, names", [
+    ("Phi", "nf4", ["input_layernorm", "final_layernorm"]),
+    ("Starcoder2", "fp4", ["input_layernorm", "post_attention_layernorm", "model.norm"]),
+])
+def test_dequant_export_keeps_active_layernorm(tmp_path, monkeypatch, arch, quant_type, names):
+    _check_saved_norms(tmp_path, monkeypatch, arch, quant_type, names, with_bias = True)
+
+
 @pytest.mark.parametrize("arch, quant_type, norms", [
     ("Llama", "nf4", ["model.norm"]),
     ("Qwen2", "fp4", ["input_layernorm", "post_attention_layernorm"]),
 ])
 def test_dequant_export_keeps_active_rmsnorm(tmp_path, monkeypatch, arch, quant_type, norms):
+    _check_saved_norms(tmp_path, monkeypatch, arch, quant_type, norms, with_bias = False)
+
+
+def _check_saved_norms(tmp_path, monkeypatch, arch, quant_type, norms, with_bias):
     from transformers import AutoModelForCausalLM
 
     _base(tmp_path / "base", arch)
     model, tokenizer = _qlora(tmp_path / "base", quant_type, modules_to_save = norms)
     model.eval()
     ids = torch.arange(4, 36).view(2, 16)
-    scales = {}
+    saved_norms = {}
     with torch.no_grad():
         for name, wrapper in model.get_base_model().named_modules():
             if type(wrapper).__name__ != "ModulesToSaveWrapper":
                 continue
-            active = wrapper.modules_to_save["default"].weight
+            norm = wrapper.modules_to_save["default"]
+            active = norm.weight
             active.add_(torch.linspace(-0.25, 0.25, active.numel()))
             assert not torch.equal(active, wrapper.original_module.weight)
-            scales[name + ".weight"] = active.clone()
-        assert len(scales) == len(norms)
+            saved_norms[name + ".weight"] = active.clone()
+            if with_bias:
+                assert type(norm) is torch.nn.LayerNorm
+                norm.bias.add_(torch.linspace(-0.2, 0.2, norm.bias.numel()))
+                assert not torch.equal(norm.bias, wrapper.original_module.bias)
+                saved_norms[name + ".bias"] = norm.bias.clone()
+        assert len(saved_norms) == len(norms) * (2 if with_bias else 1)
         expected = model(input_ids = ids).logits
     out = tmp_path / "merged"
     monkeypatch.delenv("UNSLOTH_QLORA_MERGE_BASE", raising = False)
@@ -530,7 +548,7 @@ def test_dequant_export_keeps_active_rmsnorm(tmp_path, monkeypatch, arch, quant_
     model.save_pretrained_merged(str(out), tokenizer, save_method = "merged_16bit", dtype = torch.float32,
                                  max_shard_size = "64KB")
     state = _read(out)
-    for key, value in scales.items():
+    for key, value in saved_norms.items():
         assert torch.equal(state[key], value)
     assert not any("modules_to_save" in k or "original_module" in k for k in state)
     dense, info = AutoModelForCausalLM.from_pretrained(str(out), local_files_only = True, output_loading_info = True)

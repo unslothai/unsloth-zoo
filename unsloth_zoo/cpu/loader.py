@@ -3336,17 +3336,24 @@ def _stream_merge_source(model, table_keys = None, token_tables = None):
                     and isinstance(getattr(table, "weight", None), torch.nn.Parameter)
                     and table.weight.ndim == 1 and table.weight.shape == module.original_module.weight.shape)
             head = (score_head or module is hf.get_output_embeddings()) and type(table) is torch.nn.Linear
-            if not (norm or head or (module is hf.get_input_embeddings() and type(table) is torch.nn.Embedding)):
+            layer_norm = (type(table) is torch.nn.LayerNorm and type(module.original_module) is torch.nn.LayerNorm
+                          and table.elementwise_affine and not table._modules
+                          and len(table.normalized_shape) == 1
+                          and table.normalized_shape == module.original_module.normalized_shape
+                          and isinstance(table.weight, torch.nn.Parameter) and table.weight.shape == table.normalized_shape
+                          and (table.bias is None) == (module.original_module.bias is None))
+            if not (norm or layer_norm or head
+                    or (module is hf.get_input_embeddings() and type(table) is torch.nn.Embedding)):
                 return None
-            # Phi and GPT-J train a vocabulary-sized bias along with the saved output weight.
-            fields = ("weight", "bias") if head and table.bias is not None else ("weight",)
+            has_bias = (head or layer_norm) and table.bias is not None
+            fields = ("weight", "bias") if has_bias else ("weight",)
             if set(table.state_dict()) != set(fields):
                 return None
             for field in fields:
                 tensor = getattr(table, field)
                 if type(tensor) is not torch.nn.Parameter or tensor.device.type != "cpu" or not tensor.is_floating_point():
                     return None
-            if head and table.bias is not None and table.bias.shape != (table.weight.shape[0],):
+            if has_bias and table.bias.shape != (table.weight.shape[0],):
                 return None
             for key in module.state_dict():
                 table_keys[f"{path}.{key}"] = None
