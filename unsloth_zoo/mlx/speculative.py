@@ -1373,8 +1373,10 @@ class SizedTreeBudget:
     MIN_ROUND_TOKENS = 2.0
     pinned = 0
 
-    def __init__(self, tree_work: dict[int, float], *, frontier: bool = False, settle_each_reply: bool = False):
+    def __init__(self, tree_work: dict[int, float], *, frontier: bool = False, settle_each_reply: bool = False,
+                 plain_prior: float | None = None):
         self.prior_work = dict(tree_work)
+        self._plain_prior = plain_prior
         self._emitted, self._spent = _Ema(), _Ema()
         self._recent, self._yielded, self._probe_after = (_Ema(), _Ema()), 0, self.YIELD_PROBES[0]
         self.yields = 0
@@ -1399,6 +1401,11 @@ class SizedTreeBudget:
     def yields_to_controller(self, state: RowState, trained: int, plain_seconds: float | None = None) -> bool:
         if state.stats.expected(RowPlan("draft", trained)) >= self.MIN_ROUND_TOKENS:
             return False
+        if plain_seconds is None and self._plain_prior is not None:
+            # Bound startup sampling even if the initial trees cannot be priced.
+            if self._spent.count < self.PROBE_SAMPLES and self._rounds < self.RATE_ROUNDS:
+                return False
+            plain_seconds = self._plain_prior
         rate, (emitted, spent) = self._rate(), self._recent
         if plain_seconds is not None and (rate is not None and rate * plain_seconds >= 1.0
                                           or emitted.count and emitted.value / spent.value * plain_seconds >= 1.0):
@@ -4093,12 +4100,9 @@ _WARM_DRAFT_CONTEXT_MAX = 4096
 _MIN_SIZED_TREE = 3   # two rows cannot fork
 
 
-def _verify_work(rows: int, tile: int, sparse: bool, tensor_units: bool, exact_rows: int) -> float:
+def _verify_work(rows: int, tile: int, sparse: bool) -> float:
     if sparse:
-        if rows < _MIN_SIZED_TREE:
-            return 1.0 + 0.06 * (rows - _MIN_SIZED_TREE)
-        extra = 0.08 * (rows - _MIN_SIZED_TREE) if tensor_units and rows <= exact_rows else 0
-        return 1.0 + 0.06 * (rows - _MIN_SIZED_TREE) + extra
+        return 1.0 + 0.06 * (rows - _MIN_SIZED_TREE)
     return 1.0 + 0.008 * (rows - 1) + (0.10 * ((rows - 1) // tile) if tile else 0)
 
 
@@ -4152,7 +4156,7 @@ def _warm_tree_transitions(engine: SpeculativeEngine, widths: tuple[int, ...], s
         engine._materialize_deferred()
 
 
-def _warm_trees(engine: SpeculativeEngine, drafter: ContextDrafter, work: Callable[[int], float], tensor_units: bool) -> None:
+def _warm_trees(engine: SpeculativeEngine, drafter: ContextDrafter, work: Callable[[int], float]) -> None:
     from .inference import _LANE_LOW_ROWS, _tree_rows_exact, _unless_failed_buffer, tree_verify_matches
 
     drafter.tree_budget = None
@@ -4192,8 +4196,15 @@ def _warm_trees(engine: SpeculativeEngine, drafter: ContextDrafter, work: Callab
         row.draft.tree_rows, drafter.tree_budget = 0, None
     trained, drafter.tree_calibration = drafter.trained_depth, TreeCalibration(depths)
     if drafter.sized_trees:
-        # Without tensor units the exact widths can cost more than wider tiled verify.
-        drafter.tree_budget = SizedTreeBudget(prior_work, frontier = not tensor_units, settle_each_reply = not tensor_units)
+        plain_prior = None
+        if drafter.fast_verify:
+            try:
+                for _ in range(2):
+                    list(engine._plain(4, engine._states()))
+                plain_prior = engine.controller.plain_seconds()
+            except RuntimeError as error:
+                _unless_failed_buffer(error)
+        drafter.tree_budget = SizedTreeBudget(prior_work, frontier = True, settle_each_reply = True, plain_prior = plain_prior)
     else:
         chains = range(2, trained + 2) if engine._invariant else (trained + 1,)
         drafter.tree_budget = TreeBudget({n: work(n) for n in widths}, {n: work(n) for n in chains}, trained + 1)
@@ -4217,7 +4228,7 @@ def _warm_draft_depths(drafter: ContextDrafter, prompt: list[int], hidden: mx.ar
 
 
 def warm_speculative_rounds(model) -> None:
-    from .inference import _LANE_LOW_ROWS, _verify_nax_gpu, fast_verify_enabled, lane_tile_rows
+    from .inference import _verify_nax_gpu, fast_verify_enabled, lane_tile_rows
 
     reference = vars(getattr(model, "language_model", model)).get("_unsloth_warm_drafter")
     drafter = reference() if reference is not None else None
@@ -4232,8 +4243,8 @@ def warm_speculative_rounds(model) -> None:
     from .generate import generation_mode
 
     trained, widest, lm, controller = drafter.trained_depth, drafter.extended_depth, engine.lm, engine.controller
-    tile, tensor_units = 0 if drafter.sized_trees else lane_tile_rows(model), _verify_nax_gpu()
-    work = lambda width: _verify_work(width, tile, drafter.sized_trees, tensor_units, _LANE_LOW_ROWS)
+    tile = 0 if drafter.sized_trees else lane_tile_rows(model)
+    work = lambda width: _verify_work(width, tile, drafter.sized_trees)
     with generation_mode(model, call = ("batch", "speculative")):
         if not engine._exact:   # the invariant forward serves a drafter's layer taps only inside the verify scope
             engine = SpeculativeEngine(model, DraftController(max_depth = drafter.max_depth), drafter)
@@ -4248,11 +4259,11 @@ def warm_speculative_rounds(model) -> None:
         pending = int(mx.argmax(out.logits[0, -1]).item())
         engine.add(EngineRow(cache, pending, prompt, hidden = hidden))
         if not engine._exact:   # its chain rounds settle their checks as they serve; a tree's need settling first
-            _warm_trees(engine, drafter, work, tensor_units)
+            _warm_trees(engine, drafter, work)
             return
         # The normal warm rounds can slice a prefetched trained block and skip building the tail's shorter drafts.
         with mx.stream(engine._stream):
-            _warm_draft_depths(drafter, prompt, hidden, pending, widest, tensor_units)
+            _warm_draft_depths(drafter, prompt, hidden, pending, widest, _verify_nax_gpu())
         for depth in range(1, widest + 1):
             plan = RoundPlan("round", rows = (RowPlan("draft", depth),), controller_depth = trained if depth > trained else 0)
             if engine._round(plan, engine._states()) is None:
@@ -4262,7 +4273,7 @@ def warm_speculative_rounds(model) -> None:
             if engine._round(RoundPlan("round", rows = (RowPlan("copy", width - 1),)), engine._states()) is None:
                 return
         drafter.copy_work = {width: work(width) for width in widths}
-        _warm_trees(engine, drafter, work, tensor_units)
+        _warm_trees(engine, drafter, work)
         if not drafter.confidences or widest == trained:
             return
 
