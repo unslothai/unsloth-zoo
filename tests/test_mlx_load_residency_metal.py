@@ -595,7 +595,8 @@ def test_staged_rows_match_stock_once_filled(tmp_path, kind, monkeypatch):
 
 
 @pytest.mark.parametrize("interrupt", [False, True])
-def test_tree_reader_stages_and_recovers(tmp_path, monkeypatch, interrupt):
+@pytest.mark.parametrize("wide_advice", [False, True])
+def test_tree_reader_stages_and_recovers(tmp_path, monkeypatch, interrupt, wide_advice):
     import socket
 
     from unsloth_zoo.mlx import nax
@@ -609,16 +610,25 @@ def test_tree_reader_stages_and_recovers(tmp_path, monkeypatch, interrupt):
     offload_ple(model, str(tmp_path), 1.0)
     table = _site(model, name)
     reader = table._tree_reader
+    object.__setattr__(table, "_advised_decode", wide_advice)
+    trials = 0
     ids = mx.array([[7, 701, 301, 7, 552, 990, 101, 492, 217, 339, 621, 301]], mx.int64)
     for shift in (0, 2, 4, 6):
         x = ids + shift
         out, fill = table._staged(x[:, :-1], submitted = x)
         assert reader.lock.locked() == (shift != 6)
+        assert table._cache.small_advice.step == trials
         assert not np.isin(x.tolist(), table._cache.ids).any()
         if shift == 0:
-            _, busy = table._staged(x[:, :10], submitted = x)
+            _, discarded = table._staged(x[:, :10], submitted = x)
+            discarded.abandon()
+            other = x + 1
+            out, busy = table._staged(other[:, :10], submitted = other)
             assert not np.isin(x.tolist(), table._cache.ids).any()
-            busy.abandon()
+            busy()
+            np.testing.assert_array_equal(_bits(out), _bits(module(other[:, :10])))
+            assert reader.lock.locked()
+            trials += not wide_advice
             fill.abandon()
             assert not np.isin(x.tolist(), table._cache.ids).any()
         elif shift == 4 and interrupt:
@@ -641,7 +651,10 @@ def test_tree_reader_stages_and_recovers(tmp_path, monkeypatch, interrupt):
                 assert reader.lock.locked()
                 fill()
                 np.testing.assert_array_equal(_bits(out), _bits(module(mixed[:, :-1])))
+            if shift >= 4 and not wide_advice:
+                trials += 1
         assert not reader.lock.locked() and reader.disabled == (shift >= 4)
+        assert table._cache.small_advice.step == trials
 
 
 def test_staged_rows_read_before_are_read_on_the_filling_thread(tmp_path, monkeypatch):
@@ -961,6 +974,90 @@ def test_decode_advises_each_quantization_field_where_calibrated(tmp_path, monke
                          zoo_offload.struct.pack("qi4x", f.offset + r * f.row_bytes, f.row_bytes))
                         for k, r in zip(shards, rows) for t in [table._tables[k]] for j, f in enumerate(t.fields)]
             assert calls == (expected if calibrated and decode and count > 8 else [])
+
+
+@pytest.mark.parametrize("field_time, preferred", [(1, True), (3, False)])
+def test_small_decode_fills_choose_measured_field_advice(tmp_path, monkeypatch, field_time, preferred):
+    name, module = _table("sharded_quantized")
+    monkeypatch.setattr(zoo_offload, "_prefers_advised", lambda tables: False)
+    model = _lazy_copy(lambda: _holder(name, module), str(tmp_path))
+    offload_ple(model, str(tmp_path), 1.0)
+    table = _site(model, name)
+    clock, advice, times = [0], [], []
+
+    def elapsed():
+        times.append(clock[0])
+        return clock[0]
+
+    def advise(tables, found, here, planes):
+        advice.append(planes)
+        return True
+
+    class TimedRows(np.ndarray):
+        def __setitem__(self, index, value):
+            clock[0] += field_time if advice[-1] else 2
+            super().__setitem__(index, value)
+
+    monkeypatch.setattr(zoo_offload, "time", SimpleNamespace(perf_counter = elapsed))
+    monkeypatch.setattr(zoo_offload, "_advise_rows", advise)
+
+    def gather(count, decode):
+        ids = (np.arange(count) * 97 + 5) % 1000
+        shards = np.searchsorted(table._offsets[1:], ids, side = "right")
+        rows = ids - table._offsets[shards]
+        table._cache.ids.fill(-1)
+        buffers = table._tables[0].buffers(count)
+        buffers[0] = buffers[0].view(TimedRows)
+        table._read(shards, rows, buffers, decode)
+        for position, (index, row) in enumerate(zip(shards, rows)):
+            for field, buffer in zip(table._tables[index].fields, buffers):
+                np.testing.assert_array_equal(buffer[position], field.map[row])
+
+    for count, decode in ((16, False), (8, True), (17, True)):
+        gather(count, decode)
+    object.__setattr__(table, "_advised_decode", True)
+    gather(8, True)
+    gather(16, True)
+    object.__setattr__(table, "_advised_decode", False)
+    assert advice == [False, False, False, False, True] and not times
+    advice.clear()
+    for _ in range(16):
+        gather(16, True)
+    assert advice == [False, True, True, False] * 4 and len(times) == 32
+    gather(9, True)
+    gather(16, True)
+    assert advice[-2:] == [preferred, preferred] and len(times) == 32
+    for _ in range(46):
+        gather(16, True)
+    assert len(times) == 32
+    field_time = 3 if preferred else 1
+    for _ in range(16):
+        gather(16, True)
+    gather(16, True)
+    assert advice[-17:] == [False, True, True, False] * 4 + [not preferred] and len(times) == 64
+
+    def fail_read(*args):
+        raise OSError("read failure")
+
+    table._cache.small_advice = zoo_offload._SmallFieldAdvice()
+    monkeypatch.setattr(zoo_offload, "_advise_rows", lambda *args: False)
+    monkeypatch.setattr(zoo_offload, "read_ranges", fail_read)
+    with pytest.raises(OSError, match = "read failure"):
+        gather(16, True)
+    assert table._cache.small_advice.samples == ([], [])
+
+
+def test_small_field_advice_ignores_samples_from_an_earlier_period():
+    advice = zoo_offload._SmallFieldAdvice()
+    planes, period = advice.choose()
+    for _ in range(62):
+        advice.choose()
+    assert advice.choose() == (False, None)
+    advice.observe(period, planes, 3)
+    assert advice.samples == ([3], [])
+    advice.choose()
+    advice.observe(period, planes, 4)
+    assert advice.samples == ([], [])
 
 
 def test_prefetched_rows_are_looked_up_from_the_row_cache(tmp_path, monkeypatch):

@@ -644,6 +644,34 @@ def _by_shard(shard):
 
 
 _ROW_CACHE_BYTES = 144 << 20
+_SMALL_ADVICE_ROWS = 16
+
+
+class _SmallFieldAdvice:
+    _PERIOD = 64
+    _SAMPLES = 8
+
+    def __init__(self):
+        self.preferred = False
+        self.step = 0
+        self.samples = ([], [])
+
+    def choose(self):
+        period, position = divmod(self.step, self._PERIOD)
+        self.step += 1
+        if position == 0:
+            self.samples = ([], [])
+        if position < 2 * self._SAMPLES:
+            return position % 4 in (1, 2), period
+        return self.preferred, None
+
+    def observe(self, period, planes, elapsed):
+        if period != (self.step - 1) // self._PERIOD:
+            return
+        self.samples[planes].append(elapsed)
+        mapping, fields = self.samples
+        if len(mapping) == len(fields) == self._SAMPLES:
+            self.preferred = bool(np.median(fields) < 0.97 * np.median(mapping))
 
 
 class _RowCache:
@@ -652,6 +680,7 @@ class _RowCache:
         self.rows = np.zeros((1 << self.bits, row_bytes), dtype = np.uint8)
         self.ids = np.full(1 << self.bits, -1, dtype = np.int64)
         self.lock = threading.Lock()
+        self.small_advice = _SmallFieldAdvice()
 
 
 def _plane_files(tables):
@@ -838,17 +867,21 @@ class DiskEmbedding(nn.Module):
                     cache.rows[slots[miss]] = batch
                     cache.ids[slots[miss]] = ids[miss]
             return collect
+        planes = decode and self._advised_decode and len(miss) > _SERIAL_READS
+        trial = None
         with cache.lock:
             warming = self._planes
             if miss.size and warming is None:
                 object.__setattr__(self, "_planes", _warm_planes(self._tables))
+            if decode and not self._advised_decode and _SERIAL_READS < miss.size <= min(_SMALL_ADVICE_ROWS, _ADVISED_READS):
+                planes, trial = cache.small_advice.choose()
         first = self._tables[int(shards[0])].fields if miss.size else ()
         # Warm planes are gathered here while the pool reads the codes: one pool job a row, not three.
         here = (len(first) > 1 and warming is not None and not warming.is_alive()
                 and _in_core(first[1].map, int(rows[0]), first[1].row_bytes))
         found = list(zip(miss.tolist(), shards.tolist(), rows.tolist()))
         limit = _MAPPED_READS if decode and self._advised_decode else _ADVISED_READS
-        planes = decode and self._advised_decode and len(found) > _SERIAL_READS
+        start = time.perf_counter() if trial is not None else None
         if 0 < len(found) <= limit and _advise_rows(self._tables, found, here, planes):
             for position, index, row in found:
                 for field, view in zip(self._tables[index].fields, views):
@@ -870,7 +903,10 @@ class DiskEmbedding(nn.Module):
 
         read_ranges(jobs, gather if here else ())
         if miss.size:
+            elapsed = time.perf_counter() - start if start is not None else None
             with cache.lock:
+                if elapsed is not None:
+                    cache.small_advice.observe(trial, planes, elapsed)
                 cache.rows[slots[miss]] = np.concatenate([view[miss] for view in views], axis = 1)
                 cache.ids[slots[miss]] = ids[miss]
 
