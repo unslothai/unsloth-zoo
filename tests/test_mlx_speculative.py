@@ -1714,7 +1714,7 @@ def test_a_width_its_prior_prices_too_high_is_served_once_timed_cheaper(frontier
     assert chosen.most_common(1)[0][0] == served_most and chosen[served_most] > 270
     assert min(budget.samples.values()) >= budget.PROBE_SAMPLES
     from unsloth_zoo.mlx.speculative import _verify_work
-    assert _verify_work(3, 0, True, False, 4) < _verify_work(4, 0, True, False, 4) < _verify_work(5, 0, True, False, 4)
+    assert _verify_work(3, 0, True) < _verify_work(4, 0, True) < _verify_work(5, 0, True)
 
 
 def test_a_frontier_budget_prices_a_width_by_its_first_timing():
