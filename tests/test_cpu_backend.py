@@ -619,6 +619,9 @@ def test_packed_sft_step_counts_every_ranks_tokens():
     _count_sft_tokens(trainer, model, {"position_ids": positions})
     assert gathered[-1].item() == 10
     assert trainer._total_train_tokens == 56 and trainer._metrics["train"]["num_tokens"] == [56]
+    _count_sft_tokens(trainer, model, {"position_ids": positions.expand(3, 2, 5)})  # batched mrope ids
+    assert gathered[-1].item() == 10
+    assert trainer._total_train_tokens == 76
 
 
 def _sft_trainer_stub(model, loss_type = "nll", accepts = False, **extra):
