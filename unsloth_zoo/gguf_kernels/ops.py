@@ -37,7 +37,7 @@ from unsloth_zoo.rocm_build import is_rocm_torch
 
 from .formats import GGML_BLOCK, GGMLType as T, TABLE_OFFSETS, ggml_packed_bytes, ggml_row_bytes, ggml_type_id, table_values
 from .reference import dequantize_reference
-from ..triton_fast_launch import launch as _fast_launch
+from unsloth_zoo.triton_fast_launch import launch as _fast_launch
 
 # UNSLOTH_TRITON_FAST_LAUNCH=0 turns every cached launch off, this one included.
 _GGUF_FAST_LAUNCH = os.environ.get("UNSLOTH_GGUF_FAST_LAUNCH", "1").strip().lower() not in ("0", "false", "no", "off")
