@@ -3416,10 +3416,8 @@ def _stream_merge_source(model, table_keys = None, token_tables = None):
     return hf
 
 
-def _save_keeps_live_layout(hf, entries):
-    """True when save_pretrained would write the live names / shapes. transformers 5 reverts its checkpoint conversions
-    on save (e.g. Qwen3MoE fused experts back to per-expert weights): dry-run that revert on meta tensors and stream
-    only when it changes nothing."""
+def _prepare_stream_save_layout(hf, entries, allow_rename):
+    """Dry-run the checkpoint conversion; allow_rename admits one-to-one renames (GPT-NeoX lm_head -> embed_out)."""
     try:
         from transformers.core_model_loading import revert_weight_conversion
     except Exception:
@@ -3429,7 +3427,18 @@ def _save_keeps_live_layout(hf, entries):
         reverted = revert_weight_conversion(hf, dict(meta))
     except Exception:
         return False
-    return set(reverted) == set(meta) and all(tuple(reverted[k].shape) == tuple(meta[k].shape) for k in meta)
+    if set(reverted) == set(meta):
+        return all(tuple(reverted[k].shape) == tuple(meta[k].shape) for k in meta)
+    if not allow_rename or len(reverted) != len(entries) or len(meta) != len(entries):
+        return False
+    # Match by object identity, not shape: a same-shaped view such as .T is a conversion, not a rename.
+    names = {id(tensor): key for key, tensor in reverted.items()}
+    if any(id(meta[key]) not in names or meta[key].shape != shape or meta[key].dtype != dtype
+           for key, _, dtype, _, shape in entries):
+        return False
+    entries[:] = [(names[id(meta[key])], make, dtype, size, shape)
+                  for key, make, dtype, size, shape in entries]
+    return True
 
 
 def _merged_bnb_weight(weight, adapter):
@@ -3757,7 +3766,7 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
         if target is not None and dtype.is_floating_point:
             dtype = target
         entries.append((out, make, dtype, tensor.numel(), tuple(tensor.shape)))
-    if not _save_keeps_live_layout(hf, entries):
+    if not _prepare_stream_save_layout(hf, entries, allow_rename = bool(packed)):
         return False
 
     limit = _shard_bytes(max_shard_size or _default_shard_size(hf))
