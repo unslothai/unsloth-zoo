@@ -1506,8 +1506,7 @@ def patch_fp8_experts_interface():
 
     def _dispatch_for(original):
         def _unsloth_fp8_dispatch(self, hidden_states, top_k_index, top_k_weights, *args, **kwargs):
-            # A checkpoint replay must use the experts the forward picked (forward_moe_backend does this for its
-            # callers; this entry is reached from FP8Experts.forward instead).
+            # Entered from FP8Experts.forward, not forward_moe_backend, so checkpoint routing is replayed here.
             try:
                 from unsloth_zoo.gradient_checkpointing import moe_checkpoint_routing
             except ImportError:

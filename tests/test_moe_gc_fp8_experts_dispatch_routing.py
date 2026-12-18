@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""FineGrainedFP8 MoE experts reach Unsloth through ALL_FP8_EXPERTS_FUNCTIONS (_unsloth_fp8_dispatch), not
-forward_moe_backend: under an Unsloth gradient checkpoint the replay must still differentiate the experts the
-first (no grad) pass picked. The FP8 GEMM itself is swapped for the dense eager experts so this runs on CPU."""
+"""Checkpoint replay must reuse the no-grad first pass's routing; the FP8 GEMM is swapped for eager experts (CPU)."""
 
 import inspect
 import os
