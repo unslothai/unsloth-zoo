@@ -162,6 +162,7 @@ def test_loftq_config_without_loftq_init_still_trains_experts(loftq_config, caps
 
 
 def test_loftq_init_says_experts_are_not_trained(capsys, monkeypatch):
+    pytest.importorskip("scipy")  # LoraConfig refuses init_lora_weights = "loftq" without it
     from peft.tuners.lora.layer import LoraLayer
     # Older PEFT runs the dense LoftQ init on CUDA; only the expert blocker is under test.
     monkeypatch.setattr(LoraLayer, "loftq_init", lambda self, *args, **kwargs: None)
