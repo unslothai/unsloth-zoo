@@ -204,7 +204,6 @@ def test_prepadded_response_ignores_only_masked_positions(tensor, packed):
 
 @pytest.mark.parametrize("packed", [False, True])
 def test_ragged_numpy_attention_mask_keeps_only_visible_response_labels(packed):
-    # Batch-local padding leaves different widths in the next Dataset.map batch.
     # The last visible id can also be used as padding.
     rows = [ROW + [21], ROW + [21, 21]]
     masks = [[1] * len(ROW) + [0], [1] * len(ROW) + [0, 0]]
