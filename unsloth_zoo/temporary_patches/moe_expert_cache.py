@@ -472,6 +472,8 @@ def expert_cache_offer(param, weight):
         if cached + need > min(plan["budget"], cap) or free < _margin(m[1]):
             EXPERT_CACHE_STATS["declined"] += 1
             return
+        # A planned stack invalidated by a lookup lost its size entry: restore it, or _fit_to_peak cannot evict it.
+        _SIZES.setdefault(k, (idx, need, len(_SIZES), device))
         _CACHE[k] = (token, _stream_id(weight), weight)
         EXPERT_CACHE_STATS["admits"] += 1
         EXPERT_CACHE_STATS["bytes"] = _cached_bytes()

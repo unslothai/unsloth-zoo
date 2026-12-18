@@ -227,6 +227,21 @@ def test_new_peak_inside_the_margin_gives_memory_back(mem):
     assert ec._cached_bytes() == 6 * GiB
 
 
+def test_readmitted_stack_after_invalidation_still_gives_memory_back(mem):
+    mem["free_base"] = 40 * GiB
+    params = [FakeParam() for _ in range(4)]
+    run(params, [stack(2) for _ in params])
+    params[0].t = torch.empty(8, dtype = torch.uint8)   # storage swapped: the lookup drops the entry
+    assert ec.expert_cache_lookup(params[0]) is None
+    ec.expert_cache_offer(params[0], stack(2))         # still planned: admitted again
+    assert ec.expert_cache_lookup(params[0]) is not None and ec._cached_bytes() == 8 * GiB
+    for p in params[1:]:
+        ec.expert_cache_lookup(p)                     # params[0] is now the least recently used
+    mem["peak"] = 39 * GiB
+    steps(1)
+    assert ec._cached_bytes() == 6 * GiB and ec.expert_cache_lookup(params[0]) is None
+
+
 def test_eviction_when_free_memory_drops(mem):
     mem["free_base"] = 30 * GiB
     params = [FakeParam() for _ in range(4)]
