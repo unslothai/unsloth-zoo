@@ -59,3 +59,9 @@ def test_bad_rank_raises_value_error(base_dir, r, use_rslora):
 def test_positive_rank_still_works(base_dir):
     loader, model = _load(base_dir)
     loader.get_peft_model(model, r = 4)
+
+
+def test_numpy_integer_rank_still_works(base_dir):
+    import numpy as np
+    loader, model = _load(base_dir)
+    loader.get_peft_model(model, r = np.int64(4))
