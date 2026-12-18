@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU GKD / Online DPO with gradient checkpointing sample their rollouts with the KV cache, as the GPU route does
-(TRL sets use_cache = not gradient_checkpointing, yet turns checkpointing off while generating): after the
-prefill each decode step feeds one token, not the whole sequence again. The config is restored afterwards."""
-
 import json
 import os
 import subprocess

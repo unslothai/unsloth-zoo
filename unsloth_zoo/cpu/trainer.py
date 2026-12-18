@@ -1630,8 +1630,7 @@ def _densify_packed_heads(trainer):
 
 
 def _install_cpu_rollout_cache(trainer):
-    # Stock CPU TRL bypasses Core's rl_generation_config_use_cache rewrite.
-    # TRL temporarily disables checkpointing inside unwrap_model_for_generation.
+    # Stock CPU TRL bypasses Core's rl_generation_config_use_cache rewrite, and disables checkpointing only while generating.
     # TRL 0.x has no generation_kwargs, and its GKD samples inside training_step.
     if not getattr(trainer.args, "gradient_checkpointing", False):
         return
