@@ -21054,7 +21054,7 @@ def _inkling2_visit_schedule(module):
         )
         for visit, index in enumerate(indices)
     )
-    return layers, indices, loop, steps
+    return layers, indices, (loop, core_start, core_end), steps
 
 
 def _inkling2_decode_submit_class(base):
@@ -21071,7 +21071,8 @@ def _inkling2_decode_submit_class(base):
             # Layers are compared by identity: `==` on two modules compares their arrays.
             if (schedule is None or len(self.layers) != len(schedule[0])
                     or any(a is not b for a, b in zip(self.layers, schedule[0]))
-                    or tuple(self.layer_indices) != schedule[1] or self.loop != schedule[2]):
+                    or tuple(self.layer_indices) != schedule[1]
+                    or (self.loop, self.loop.core_start, self.loop.core_end) != schedule[2]):
                 schedule = _inkling2_visit_schedule(self)
                 self.__dict__["_unsloth_inkling2_schedule"] = schedule
             _, indices, _, steps = schedule
