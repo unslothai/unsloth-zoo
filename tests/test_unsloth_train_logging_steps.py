@@ -78,10 +78,8 @@ def test_integer_logging_steps(tmp_path):
 
 
 def test_fractional_logging_steps_is_a_ratio_of_total_steps(tmp_path):
-    # 0.5 of 10 steps is every 5th step, not every step.
     assert _logged_steps(tmp_path, 0.5) == [0, 5]
 
 
 def test_zero_logging_steps_never_logs(tmp_path):
-    # logging_steps = 0 is valid with logging_strategy = "no"; it used to raise ZeroDivisionError.
     assert _logged_steps(tmp_path, 0) == []
