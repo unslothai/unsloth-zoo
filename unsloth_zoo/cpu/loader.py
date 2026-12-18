@@ -3294,6 +3294,24 @@ def _merged_copy(model, save_method):
     return merged, False
 
 
+class _EmbeddingLoraSource:
+    """Write the PEFT embedding delta in vocabulary blocks, without touching the live base."""
+    def __init__(self, layer):
+        self.layer = layer
+
+    def write_blocks(self, f, shape, dtype):
+        layer = self.layer
+        name = layer.active_adapters[0]
+        weight = layer.base_layer.weight.detach()
+        a, b = layer.lora_embedding_A[name].detach(), layer.lora_embedding_B[name].detach().float()
+        step = max(1, _WRITE_CAST_ELEMENTS // shape[1])
+        for start in range(0, shape[0], step):
+            delta = a[:, start:start + step].T.float() @ b.T
+            block = delta.mul_(layer.scaling[name]).add_(weight[start:start + step])
+            f.write(memoryview(block.to(dtype).contiguous().view(torch.uint8).numpy()))
+        return True
+
+
 class _TokenTableSource:
     def __init__(self, weight, indices, rows):
         self.weight, self.indices, self.rows = weight, indices, rows
@@ -3511,6 +3529,25 @@ def _stream_merge_source(model, table_keys = None, token_tables = None, expert_a
                 getattr(module, "weight_packed", None) is not None:
             return None  # packed GGUF: state_dict holds raw blocks; merge dequantizes
         if isinstance(module, LoraLayer):
+            if packed and name == "Embedding":
+                from peft.tuners.lora.layer import Embedding as LoraEmbedding
+                # Qualified input targets use low-rank factors, unlike a fully saved embed_tokens.
+                if (type(module) is not LoraEmbedding or module is not hf.get_input_embeddings()
+                        or type(module.base_layer) is not torch.nn.Embedding or module.base_layer.max_norm is not None
+                        or getattr(hf.config, "tie_word_embeddings", False) or module.disable_adapters
+                        or module.merged or getattr(module, "lora_variant", None) or len(module.active_adapters) != 1):
+                    return None
+                adapter = module.active_adapters[0]
+                if (adapter not in module.lora_embedding_A or adapter not in module.lora_embedding_B
+                        or module.use_dora.get(adapter, False)):
+                    return None
+                weight = module.base_layer.weight
+                a, b = module.lora_embedding_A[adapter], module.lora_embedding_B[adapter]
+                if (a.ndim != 2 or b.shape != (weight.shape[1], a.shape[0]) or a.shape[1] != weight.shape[0]
+                        or any(p.device.type != "cpu" or p.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+                               for p in (weight, a, b))):
+                    return None
+                continue
             if type(module) is not LoraLinear and not (packed and type(module) is Lora4bit):
                 return None
             if packed and module.disable_adapters:
@@ -3859,7 +3896,7 @@ def _write_safetensors(path, entries, rank = None):
         f.write(struct.pack("<Q", len(encoded)))
         f.write(encoded)
         for out, make, dtype, numel, shape in entries:
-            if isinstance(make, (_ScaledTableSource, _TokenTableSource, _ExpertSource)) and make.write_blocks(f, shape, dtype):
+            if isinstance(make, (_ScaledTableSource, _TokenTableSource, _EmbeddingLoraSource, _ExpertSource)) and make.write_blocks(f, shape, dtype):
                 continue
             value = make()
             if tuple(value.shape) != shape:
@@ -4051,6 +4088,8 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
             dtype = tensor.dtype
         elif out in token_tables:
             make, dtype = token_tables[out], tensor.dtype
+        elif packed and owner in lora and key.endswith(".base_layer.weight") and type(lora[owner]).__name__ == "Embedding":
+            make, dtype = _EmbeddingLoraSource(lora[owner]), tensor.dtype
         elif owner in lora and key.endswith(".base_layer.weight"):
             to_float = stored or (target == torch.float32 and tensor.dtype in (torch.bfloat16, torch.float16))
             make = functools.partial(_merged_weight, lora[owner], to_float, target == torch.float32)
