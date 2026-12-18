@@ -62,8 +62,7 @@ def test_load_vllm_uses_the_helper():
 
 
 def test_sm70_keeps_speculation_that_routing_replay_cannot_use(monkeypatch, capsys):
-    # Prefix caching off on sm70 turns routing replay off (_routing_replay_model_runner), so the
-    # replay pre-check must not drop speculation for a replay that never runs.
+    # sm70 turns prefix caching off, which turns routing replay off (_routing_replay_model_runner), so the pre-check must keep speculation.
     import types
     from unsloth_zoo import routing_replay
 
