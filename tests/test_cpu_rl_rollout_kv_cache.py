@@ -118,7 +118,7 @@ def test_cpu_rollout_reuses_kv_cache_under_checkpointing(tmp_path, kind):
     if res["device_type"] != "cpu":
         pytest.skip(reason = f"the CPU route is under test; this host selects {res['device_type']}")
     widths = res["widths"]
-    settings = False if res["has_settings"] else None  # TRL 0.x has no generation_kwargs
+    settings = False if res["has_settings"] else None
     assert res["before"] == [False, settings], res  # TRL's choice under gradient checkpointing
-    assert widths and widths[0] > 1 and set(widths[1:]) == {1}, res  # one prefill, then one token per step
+    assert widths and widths[0] > 1 and set(widths[1:]) == {1}, res
     assert res["restored"] and res["after"] == [False, settings], res
