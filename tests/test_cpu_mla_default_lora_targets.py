@@ -79,3 +79,13 @@ def test_default_targets_with_blockers_and_layer_filters():
         if "layers_to_transform" in kwargs:
             assert {n.split("layers.")[1].split(".")[0] for n, _ in model.named_parameters() if ".lora_A." in n} \
                 == {str(kwargs["layers_to_transform"])}, kwargs
+
+
+def test_default_targets_reach_replicated_layers():
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    for kwargs in (dict(), dict(layers_to_transform = [2])):
+        model = FastCPUModel.get_peft_model(_mla_model(), r = 4, use_gradient_checkpointing = False,
+                                            layer_replication = [(0, 2), (1, 2)], **kwargs)
+        layers = {n.split("layers.")[1].split(".")[0] for n, _ in model.named_parameters()
+                  if ".lora_A." in n and "q_b_proj" in n}
+        assert layers == ({"0", "1", "2"} if not kwargs else {"2"}), (kwargs, layers)

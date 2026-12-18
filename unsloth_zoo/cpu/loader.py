@@ -1852,13 +1852,17 @@ class FastCPUModel:
                         finetune_attention_modules = kwargs.get("finetune_attention_modules", True),
                         finetune_mlp_modules = kwargs.get("finetune_mlp_modules", True),
                     )
-                    if _peft_maps_expert_targets(model):
-                        # PEFT (transformers 5 MoE) breaks string targets (0.19 iterates chars); pass Linear names.
+                    if kwargs.get("layer_replication") or _peft_maps_expert_targets(model):
+                        # PEFT (transformers 5 MoE) breaks string targets (0.19 iterates chars); pass Linear names,
+                        # or suffixes when PEFT adds replicated layers later (its layer filter still applies).
                         default_target_names = True
-                        if layers_to_transform in (None, [], ()):
-                            matches = re.compile(target_modules).fullmatch
-                            target_modules = [name for name, module in model.named_modules()
-                                              if isinstance(module, torch.nn.Linear) and matches(name)]
+                        matches = re.compile(target_modules).fullmatch
+                        linears = [name for name, module in model.named_modules()
+                                   if isinstance(module, torch.nn.Linear) and matches(name)]
+                        if kwargs.get("layer_replication"):
+                            target_modules = sorted({".".join(name.split(".")[-2:]) for name in linears})
+                        elif layers_to_transform in (None, [], ()):
+                            target_modules = linears
                         else:
                             target_modules = _cpu_layer_targets(
                                 model, target_modules, [layers_to_transform] if isinstance(layers_to_transform, int)
@@ -1906,7 +1910,7 @@ class FastCPUModel:
                 model, sorted(_MOE_MLP_LEAVES), None if replicated else layer_filter, layers_pattern,
                 kwargs.get("exclude_modules")))
             if default_target_names and (blockers or layer_filter is not None) and \
-                    _moe_expert_target_parameters(model, sorted(_MOE_MLP_LEAVES)):
+                    _peft_maps_expert_targets(model) and _moe_expert_target_parameters(model, sorted(_MOE_MLP_LEAVES)):
                 # PEFT would move dense gate/up/down_proj names onto the stacks too, past blockers and layer filter.
                 remapped = _peft_expert_target_mapping(model)
                 target_modules = [t for t in target_modules if t.rsplit(".", 1)[-1] not in remapped]
