@@ -263,7 +263,8 @@ pass
 def _record_source_digest(package, directory):
     """sha256 over the RECORD hashes of the package's .py files: one small read plus a stat per file instead of
     hashing every source. None for editable installs, when the RECORD belongs to a different copy than the one
-    imported, or when a file's size no longer matches its RECORD entry (edited in place)."""
+    imported, or when a file's size no longer matches its RECORD entry (edited in place). Each file's mtime is mixed in
+    so a same-size edit in place (RECORD hash now stale) still moves the key."""
     from importlib import metadata
     distribution = metadata.distribution(package)
     located = os.path.realpath(str(distribution.locate_file(f"{package}/__init__.py")))
@@ -278,11 +279,12 @@ def _record_source_digest(package, directory):
         if len(parts) != 3 or not parts[0].startswith(prefix) or not parts[0].endswith(".py") or not parts[1]:
             continue
         try:
-            if os.stat(os.path.join(site, parts[0])).st_size != int(parts[2]):
+            file_stat = os.stat(os.path.join(site, parts[0]))
+            if file_stat.st_size != int(parts[2]):
                 return distribution.version, None
         except (OSError, ValueError):
             return distribution.version, None
-        entries.append(f"{parts[0]},{parts[1]}")
+        entries.append(f"{parts[0]},{parts[1]},{file_stat.st_mtime_ns}")
     if not entries:
         return distribution.version, None
     return distribution.version, hashlib.sha256("\n".join(sorted(entries)).encode("utf-8")).hexdigest()[:32]

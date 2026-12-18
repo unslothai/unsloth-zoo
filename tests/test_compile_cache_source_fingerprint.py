@@ -111,6 +111,9 @@ def test_version_change_alone_changes_the_key(env):
     old, new = tmp_path / "old_site", tmp_path / "new_site"
     _install_core(old, "X = 1\n", version = "2099.1.1")
     _install_core(new, "X = 1\n", version = "2099.1.2")
+    for path in (old / "unsloth").rglob("*.py"):
+        stat = path.stat()
+        os.utime(new / path.relative_to(old), ns = (stat.st_atime_ns, stat.st_mtime_ns))
     _, old_key, old_fp = _run(use_site, old, save = True)
     hit, new_key, new_fp = _run(use_site, new, save = False)
     assert old_fp["source"] == new_fp["source"]
@@ -165,6 +168,22 @@ def test_installed_file_edited_in_place_is_not_keyed_by_its_stale_record(env):
     package = _install_core(site, "SLIDING = 'window first'\n")
     _, before_key, before_fp = _run(use_site, site, save = True)
     (package / "models" / "_block_compile.py").write_text("SLIDING = 'flags first, longer'\n")
+    hit, after_key, after_fp = _run(use_site, site, save = False)
+    assert after_fp["version"] == before_fp["version"]
+    assert after_fp["source"] != before_fp["source"]
+    assert after_key != before_key and not hit
+
+
+def test_installed_file_same_size_edit_in_place_moves_the_key(env):
+    """A same-size edit passes the RECORD size check; the file's new mtime must still move the key."""
+    tmp_path, use_site = env
+    site = tmp_path / "site"
+    package = _install_core(site, "LIMIT = 1\n")
+    _, before_key, before_fp = _run(use_site, site, save = True)
+    target = package / "models" / "_block_compile.py"
+    target.write_text("LIMIT = 2\n")
+    stat = target.stat()
+    os.utime(target, ns = (stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
     hit, after_key, after_fp = _run(use_site, site, save = False)
     assert after_fp["version"] == before_fp["version"]
     assert after_fp["source"] != before_fp["source"]
