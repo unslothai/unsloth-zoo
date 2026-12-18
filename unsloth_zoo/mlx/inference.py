@@ -6633,7 +6633,7 @@ _MOE_ROUTER_DTYPES = (mx.bfloat16, mx.float16, mx.float32)
 
 
 def _moe_router_shape_ok(experts, top_k, mode):
-    # The 32-bit `taken` mask caps both modes at 1024; Gemma's top-k softmax sums at most two parts.
+    # The 32-bit `taken` mask caps every mode at 1024; Gemma's top-k softmax sums at most two parts, Inkling routes 8.
     return experts % 32 == 0 and experts <= 1024 and 1 <= top_k <= (16 if mode == _QWEN_ROUTING else 8)
 
 
@@ -6733,6 +6733,155 @@ def _fused_moe_router_shared(logits, gate, top_k, normalize):
             or not _moe_router_shared_verified(logits.dtype, logits.shape[-1], top_k, normalize)):
         return None
     return _run_moe_router(logits, _MOE_ROUTER_NO_SCALE, top_k, _QWEN_ROUTING, normalize, logits.dtype, gate)
+
+
+_INKLING_ROUTING = 2  # Inkling 2's `_route`, on its own kernel below
+
+# Stock `_route` takes the first k of a stable merge sort of `-(sigmoid + bias)` (NaN last; a zero key is
+# always -0) and renormalizes their sigmoids with a sequential row sum; the logits stay stock's own product.
+_ROUTE_TOPK_SOURCE = """
+    constexpr int R = E / 32;
+    const uint lane = thread_index_in_simdgroup;
+    const device float* row = logits + size_t(thread_position_in_grid.x / 32) * E;
+    float score[R];
+    uint order[R];
+    for (int r = 0; r < R; ++r) {
+        const float l = row[32 * r + lane];
+        score[r] = unsloth_sigmoid(l);
+        const float k = -(score[r] + float(bias[32 * r + lane]));
+        const uint u = as_type<uint>(k);
+        order[r] = isnan(k) ? 0xFFFFFFFFu : ((u & 0x80000000u) ? ~u : (u | 0x80000000u));
+    }
+    uint taken = 0u, mine = 0u;
+    float mine_score = 0.0f, total = 0.0f;
+    for (int k = 0; k < K; ++k) {
+        uint best = 0xFFFFFFFFu, at = 0xFFFFFFFFu;
+        float s = 0.0f;
+        for (int r = 0; r < R; ++r) {
+            if (!(taken & (1u << r)) && (order[r] < best || at == 0xFFFFFFFFu)) {
+                best = order[r];
+                at = 32 * r + lane;
+                s = score[r];
+            }
+        }
+        const uint m = simd_min(best);
+        const uint win = simd_min(best == m ? at : 0xFFFFFFFFu);
+        s = simd_shuffle(s, ushort(win % 32));
+        if (lane == win % 32) taken |= 1u << (win / 32);
+        if (lane == uint(k)) { mine = win; mine_score = s; }
+        total = s + total;
+    }
+    if (lane < uint(K)) {
+        const size_t out = size_t(thread_position_in_grid.x / 32) * K + lane;
+        inds[out] = mine;
+        weights[out] = mine_score / (total + 1e-20f) * as_type<float>(uint(SCALE));
+    }
+"""
+
+
+@functools.cache
+def _route_topk_kernel():
+    try:
+        if not mx.metal.is_available():
+            return None
+        return mx.fast.metal_kernel(
+            name = "unsloth_route_topk", input_names = ["logits", "bias"], output_names = ["inds", "weights"],
+            header = _MOE_ROUTER_SIGMOID, source = _ROUTE_TOPK_SOURCE, compile_options = {"math_mode": "safe"})
+    except (AttributeError, TypeError):
+        return None
+
+
+_ROUTE_TOPK_FLOATS = (mx.bfloat16, mx.float16, mx.float32)
+_ROUTE_TOPK_SCALES = (float, int)
+_ROUTE_TOPK_OUT = [mx.uint32, mx.float32]
+_ROUTE_TOPK_LAUNCHES = {}
+_ROUTE_TOPK_VERDICTS = {}
+_ROUTE_TOPK_LOCK = RLock()
+_ROUTE_TRACE = local()
+
+
+def _route_topk_graph(top_k, template):
+    def graph(x, weight, bias):
+        # A compiled function reruns its Python body only for a new signature or for inputs being traced.
+        _ROUTE_TRACE.seen = True
+        logits = x.astype(mx.float32) @ weight.astype(mx.float32).T
+        rows, shape = logits.size // logits.shape[-1], (*x.shape[:-1], top_k)
+        return tuple(_route_topk_kernel()(
+            inputs = [logits, bias], template = template, grid = (rows * 32, 1, 1),
+            threadgroup = (min(rows * 32, 256), 1, 1), output_shapes = [shape, shape],
+            output_dtypes = _ROUTE_TOPK_OUT))
+
+    return mx.compile(graph)
+
+
+@functools.lru_cache(maxsize = 64)
+def _route_topk_scale(route_scale):
+    """The FP32 bits of a `route_scale` in (0, 2**24] that FP32 holds exactly, else None; equal values share them."""
+    if not 0 < route_scale <= 2 ** 24:  # MLX's compile cache aliases a larger int with a float of the same bits
+        return None
+    packed = struct.pack("<f", route_scale)
+    return struct.unpack("<i", packed)[0] if struct.unpack("<f", packed)[0] == route_scale else None
+
+
+def _route_topk_launch(key):
+    """The compiled launch for a verdict key. The kernel reads only stock's FP32 logits and the bias, so the key is
+    what MLX keys its library on: the template values and the bias dtype (both inputs exceed 8 elements)."""
+    launch = _ROUTE_TOPK_LAUNCHES.get(key)
+    if launch is None:
+        experts, top_k, scale, bias_dtype = key
+        launch = _route_topk_graph(top_k, [("E", experts), ("K", top_k), ("SCALE", scale), ("BT", bias_dtype)])
+        _ROUTE_TOPK_LAUNCHES[key] = launch
+    return launch
+
+
+def _route_topk_first_use(route, x, weight, bias, top_k, route_scale, routed, key):
+    stock = route(x, weight, bias, top_k, route_scale)
+    _staged_ready()
+    mx.eval(stock)
+    try:
+        mx.eval(routed)
+    except RuntimeError as error:
+        if not str(error).startswith("[metal::Device]"):
+            raise
+        logger.warning("the fused MoE routing does not build (%s); the native `_route` stays in use", error)
+        routed = None
+    matches = routed is not None and all(
+        a.dtype == b.dtype and a.shape == b.shape and mx.array_equal(a.view(mx.uint32), b.view(mx.uint32)).item()
+        for a, b in zip(stock, routed))
+    verdict = _settled(matches)
+    with _ROUTE_TOPK_LOCK:  # a mismatch another thread recorded stands
+        verdict = verdict and _ROUTE_TOPK_VERDICTS.get(key, True)
+        _ROUTE_TOPK_VERDICTS[key] = verdict
+    if routed is not None and not verdict:
+        logger.warning("the fused MoE routing does not reproduce this MLX build's `_route` for %s experts, top-%d; "
+                       "the native `_route` stays in use", key[0], top_k)
+    return stock
+
+
+def _route_topk(route, x, weight, bias, top_k, route_scale):
+    """Stock `_route(x, weight, bias, top_k, route_scale)` from its own logits and one launch, or None.
+
+    A signature's first call compiles the launch and takes stock. A kernel key's first compiled call evaluates stock,
+    checks the launch bitwise against it and returns stock; fused results start with the next call."""
+    if (_SCOPED_MOE_TRACE.get() or type(x) is not mx.array or type(weight) is not mx.array
+            or type(bias) is not mx.array or type(top_k) is not int or type(route_scale) not in _ROUTE_TOPK_SCALES
+            or (scale := _route_topk_scale(route_scale)) is None
+            or x.ndim < 2  # a 1-D input sums its weights with a different reduction
+            or weight.ndim != 2 or x.dtype not in _ROUTE_TOPK_FLOATS or weight.dtype not in _ROUTE_TOPK_FLOATS
+            or bias.dtype not in _ROUTE_TOPK_FLOATS or bias.shape != weight.shape[:1]
+            or x.shape[-1] != weight.shape[1] or x.size == 0 or weight.size == 0 or mx.default_device() != mx.gpu
+            or not _moe_router_shape_ok(weight.shape[0], top_k, _INKLING_ROUTING)
+            or os.environ.get("UNSLOTH_MLX_FUSED_ROUTE_TOPK") == "0"):
+        return None
+    key = (weight.shape[0], top_k, scale, bias.dtype)
+    verdict = _ROUTE_TOPK_VERDICTS.get(key)
+    if verdict is False:
+        return None
+    _ROUTE_TRACE.seen = False
+    routed = _route_topk_launch(key)(x, weight, bias)
+    if _ROUTE_TRACE.seen:  # a new signature, or grad, vjp, jvp, vmap, compile or export tracing this call
+        return None
+    return routed if verdict else _route_topk_first_use(route, x, weight, bias, top_k, route_scale, routed, key)
 
 
 # mlx_vlm 0.7.1+ `_shared_expert_scale`: `mx.sigmoid(self.shared_expert_gate(x))`. qwen4_exp overrides it.
@@ -9613,7 +9762,7 @@ def _fused_moe_combine(switch_mlp, x, inds, scores, shared, scale):
     return _run_moe_combine(y, inv_order, scores, shared, scale)
 
 
-def _qwen3_5_moe_call(native, scaled_shared, top_k_norm):
+def _qwen3_5_moe_call(native, base, scaled_shared, top_k_norm):
     # 0.7.1 scales the shared expert by `_shared_expert_scale`, earlier bodies gate it
     # by a sigmoid. mlx_lm honours `norm_topk_prob`; mlx_vlm always normalizes.
     def fused_call(self, x, target_verify = False):
@@ -9677,7 +9826,7 @@ class _RouterNormScale:
         return module.scale is self.scale
 
 
-def _gemma4_router_call(native):
+def _gemma4_router_call(native, base):
     def fused_call(self, x):
         drifted = _drifted_call(self, native)
         if drifted is not None:
@@ -9691,6 +9840,66 @@ def _gemma4_router_call(native):
         return native(self, x) if routed is None else routed
 
     return fused_call
+
+
+_ROUTE_TOPK_CONTRACT = {"mlx_vlm.models.inkling2.language": {"_route": "dcf62bde4f0559b4"}}
+_MOE_ROUTER_OWNERS = {}  # id -> (weakref to module, patched class), for the modules an open `fused_moe_router` scope patched
+
+
+def _inkling_route_call(native, base):
+    """`native` with its `_route(...)` call routed through `_route_topk`, or None. A module the open scope patched
+    takes it while on that class, in eval mode (`not self.training`), and while `base`'s own `__call__` entry is
+    `native` with its code and defaults; every other call runs what stock binds it to, with the caller's arguments."""
+    namespace = native.__globals__
+    route = namespace.get("_route")
+    codes = _moe_module_codes(native.__module__)
+    name = native.__qualname__ if hasattr(native.__code__, "co_qualname") else native.__name__
+    # The fingerprints read the source, so the code objects must be the ones that source compiles to.
+    if (not _resolved_bindings(_ROUTE_TOPK_CONTRACT) or native.__code__ not in codes.get(name, ())
+            or getattr(route, "__code__", None) not in codes.get("_route", ())):
+        return None
+    tree = copy.deepcopy(_function_ast(native))
+    sites = [node for node in ast.walk(tree)
+             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_route"]
+    if len(sites) != 1:
+        return None
+    sites[0].func.id = "_unsloth_route"
+    tree.decorator_list, tree.returns = [], None
+    for arg in tree.args.args:
+        arg.annotation = None
+    factory = ast.parse("def _unsloth_factory(_unsloth_route):\n    pass").body[0]
+    factory.body = [tree, ast.Return(ast.Name(tree.name, ast.Load()))]
+    built = {}
+    exec(compile(ast.fix_missing_locations(ast.Module(body = [factory], type_ignores = [])),
+                 native.__code__.co_filename, "exec"), namespace, built)
+    code = native.__code__
+    defaults = native.__defaults__
+    route_code = route.__code__
+    owners = _MOE_ROUTER_OWNERS.get
+    entry = vars(base).get
+
+    def fused_route(x, weight, bias, top_k, route_scale):
+        current = namespace.get("_route")
+        if current is route and route.__code__ is route_code:
+            routed = _route_topk(route, x, weight, bias, top_k, route_scale)
+            if routed is not None:
+                return routed
+        return current(x, weight, bias, top_k, route_scale)
+
+    body = built["_unsloth_factory"](fused_route)
+    body.__defaults__ = defaults
+
+    def __call__(self, /, *args, **kwargs):
+        owner = owners(id(self))
+        if (owner is not None and owner[0]() is self and owner[1] is type(self) and entry("__call__") is native
+                and native.__code__ is code and native.__defaults__ is defaults and not self.training):
+            return body(self, *args, **kwargs)
+        # Bind as stock `self(...)` would for an instance of `base`, a staticmethod or classmethod included.
+        raw = next(vars(cls)["__call__"] for cls in base.__mro__ if "__call__" in vars(cls))
+        bind = getattr(type(raw), "__get__", None)
+        return (raw if bind is None else bind(raw, self, base))(*args, **kwargs)
+
+    return __call__
 
 
 # Routing bodies the fused calls reimplement: builder, kernel mode, expert-count and top-k attributes.
@@ -9710,6 +9919,9 @@ _MOE_ROUTER_BODIES = {
     "c64fed4e7e7514ea": (_gemma4_router_call, _GEMMA_ROUTING, "config.num_experts", "config.top_k_experts"),
     "09b6eefdbdfb7f24": (_gemma4_router_call, _GEMMA_ROUTING, "config.num_experts", "config.top_k_experts"),
     "c8835cdceb1c6c95": (_gemma4_router_call, _GEMMA_ROUTING, "config.num_experts", "config.top_k_experts"),
+    # inkling2 SparseMoE in mlx_vlm 0.8.1-0.8.4; 0.8.5 requires a SwitchGLU for the masked nvfp4 path
+    "e5ceda8fa74a1f0c": (_inkling_route_call, _INKLING_ROUTING, "e_score_correction_bias.size", "top_k"),
+    "05cb32d81f3b84bf": (_inkling_route_call, _INKLING_ROUTING, "e_score_correction_bias.size", "top_k"),
 }
 
 
@@ -9730,8 +9942,10 @@ def _moe_router_class(base):
         return None
     bindings += list(_moe_dispatch_bindings((base,), ("__call__",), follow = False))
     build, mode, experts_path, top_k_path = spec
-    patched = type(f"_FusedMoERouter{base.__name__}", (base,),
-                   {"__call__": build(call), "_unsloth_router_native": base})
+    fused = build(call, base)
+    if fused is None:
+        return None
+    patched = type(f"_FusedMoERouter{base.__name__}", (base,), {"__call__": fused, "_unsloth_router_native": base})
     _MOE_GENERATED_CALLS[patched] = (patched.__call__, patched.__mro__)
     _MOE_GENERATED_BINDINGS[patched] = tuple(bindings)
     return patched, mode, experts_path, top_k_path
@@ -9755,6 +9969,8 @@ def fused_moe_router(model, *, _modules = None):
     scope exits, so `scale` must stay fixed while the scope is open, as the gate and up
     packing requires of its own weights: replacing it is detected and takes the native
     call, editing it in place is not detected. Edits between scopes are always picked up.
+    Inkling 2 keeps its stock logits product and fuses the rest of `_route` into one launch;
+    UNSLOTH_MLX_FUSED_ROUTE_TOPK=0, read on every routing call, leaves it native.
 
     Bit-identity covers every index and every finite weight, not the NaN payload of a poisoned
     row: MLX's own payload is not stable across Apple GPU families, so nothing can match it
@@ -9771,10 +9987,13 @@ def fused_moe_router(model, *, _modules = None):
                     if not isinstance(module, dict) or module.training or "__call__" in module:
                         continue
                     base = type(module)
-                    if getattr(base, "_unsloth_router_native", None) is not None:
-                        if getattr(module, "_unsloth_router_scopes", 0):
+                    owner = _MOE_ROUTER_OWNERS.get(id(module))
+                    if owner is not None and owner[0]() is module:  # an open scope patched it: join only on its class
+                        if owner[1] is base:
                             module._unsloth_router_scopes += 1
                             changed.append(module)
+                        continue
+                    if getattr(base, "_unsloth_router_native", None) is not None:
                         continue
                     spec = _moe_router_class(base)
                     if spec is None or _moe_generated_bindings(spec[0]) is None:
@@ -9785,9 +10004,13 @@ def fused_moe_router(model, *, _modules = None):
                     if not (isinstance(experts, int) and isinstance(top_k, int)
                             and _moe_router_shape_ok(experts, top_k, mode)):
                         continue
+                    if mode == _INKLING_ROUTING and (os.environ.get("UNSLOTH_MLX_FUSED_ROUTE_TOPK") == "0"
+                                                     or _route_topk_kernel() is None):
+                        continue
                     module.__class__ = patched
                     module._unsloth_router_scopes = 1
                     changed.append(module)
+                    _MOE_ROUTER_OWNERS[id(module)] = (ref(module), patched)
                     if mode == _GEMMA_ROUTING:
                         module._unsloth_router_norm = _RouterNormScale(module)
         yield model
@@ -9798,8 +10021,9 @@ def fused_moe_router(model, *, _modules = None):
                 if scopes > 1:
                     module._unsloth_router_scopes = scopes - 1
                     continue
+                patched = _MOE_ROUTER_OWNERS.pop(id(module), (None, None))[1]
                 native = getattr(type(module), "_unsloth_router_native", None)
-                if native is not None:
+                if type(module) is patched:  # a class the caller installed stays
                     module.__class__ = native
                 for name in ("_unsloth_router_scopes", "_unsloth_router_norm"):
                     module.__dict__.pop(name, None)
