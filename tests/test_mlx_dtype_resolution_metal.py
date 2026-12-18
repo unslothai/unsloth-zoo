@@ -20,15 +20,13 @@
 import pytest
 
 try:
-    import mlx.core as mx
-    _METAL = mx.metal.is_available()
+    import mlx.core  # noqa: F401
 except Exception:
-    pytest.skip("requires mlx", allow_module_level = True)
+    pytest.skip("mlx is not installed: these tests need real MLX", allow_module_level = True)
 from mlx_simulation import mlx_is_simulated  # noqa: E402
 
-pytestmark = pytest.mark.skipif(
-    mlx_is_simulated() or not _METAL, reason = "requires real MLX on Apple Silicon Metal"
-)
+# The dtype check runs before any Metal work, so real MLX on CPU (no Metal device) exercises it too.
+pytestmark = pytest.mark.skipif(mlx_is_simulated(), reason = "requires real MLX, not the simulation shim")
 
 
 def test_real_mlx_bad_dtype_is_a_value_error(tmp_path):
