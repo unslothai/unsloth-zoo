@@ -383,6 +383,12 @@ _GENERIC_GEMM = {
         "N": ((32, (16, 16, 256, 4, 4, 0)), (None, (64, 16, 256, 4, 4, 0))),
         "K": ((128, (32, 256, 16, 4, 2, 0)), (None, (64, 256, 16, 8, 2, 0))),
     },
+    "sm86": {
+        # 33-64 rows: (64, 256, 64) mitigates the M-padding dip of sm89's BM=128 tile on RTX 3050 Ti (0.82-0.95x -> 0.935-2.74x, median 1.117x).
+        "big": ((32, (32, 128, 128, 4, 3, 0)), (64, (64, 256, 64, 8, 3, 0)), (128, (128, 128, 64, 4, 3, 8)), (None, (128, 256, 64, 8, 3, 8))),
+        "N": ((None, (32, 16, 256, 4, 4, 0)),),
+        "K": ((32, (32, 256, 16, 4, 2, 0)), (64, (128, 128, 16, 4, 2, 0)), (None, (64, 256, 16, 8, 2, 0))),
+    },
     "sm89": {
         # 33-128 rows: (128, 128, 64) grouped beat (128, 256, 64) ungrouped on L4 by 1.15-1.4x (E 128-256).
         "big": ((32, (32, 128, 128, 4, 3, 0)), (128, (128, 128, 64, 4, 3, 8)), (None, (128, 256, 64, 8, 3, 8))),
@@ -401,6 +407,11 @@ _GENERIC_WGRAD = {
         "N": ((None, (32, 16, 256, 4, 3)),),
         "K": ((None, (32, 256, 16, 4, 3)),),
     },
+    "sm86": {
+        "big": ((None, (32, 128, 256, 8, 3)),),
+        "N": ((None, (32, 16, 256, 8, 3)),),
+        "K": ((None, (32, 256, 16, 8, 3)),),
+    },
     "sm89": {
         "big": ((None, (32, 128, 256, 8, 3)),),
         "N": ((None, (32, 16, 256, 8, 3)),),
@@ -416,12 +427,14 @@ _SMEM = {}
 
 
 def _generic_family(device):
-    """sm86 / sm87 use sm89's table (similar shared memory), sm12x sm120's, sm90+ sm80's; ROCm (64 KB LDS) sm120's."""
+    """sm86 uses its own Ampere-tuned 33-64 bucket; sm87 uses sm89's table, sm12x sm120's, sm90+ sm80's; ROCm (64 KB LDS) sm120's."""
     cap = _capability(device)
     if cap[0] == 12 or is_rocm_torch(torch):
         return "sm120"
     if cap[0] >= 9 or cap == (8, 0):
         return "sm80"
+    if cap == (8, 6):
+        return "sm86"
     return "sm89"
 
 
