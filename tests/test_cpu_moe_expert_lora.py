@@ -161,9 +161,10 @@ def test_loftq_config_without_loftq_init_still_trains_experts(loftq_config, caps
     assert "will NOT be trained" not in capsys.readouterr().out
 
 
-def test_loftq_init_says_experts_are_not_trained(capsys):
-    for package in ("scipy", "bitsandbytes"):  # PEFT's LoftQ init quantizes the dense targets with them
-        pytest.importorskip(package)
+def test_loftq_init_says_experts_are_not_trained(capsys, monkeypatch):
+    from peft.tuners.lora.layer import LoraLayer
+    # Older PEFT runs the dense LoftQ init on CUDA; only the expert blocker is under test.
+    monkeypatch.setattr(LoraLayer, "loftq_init", lambda self, *args, **kwargs: None)
     model = _peft(_model("mixtral"), init_lora_weights = "loftq", loftq_config = {"loftq_bits": 4, "loftq_iter": 1})
     assert not _expert_wrappers(model)
     assert "will NOT be trained" in capsys.readouterr().out
