@@ -101,6 +101,8 @@ def test_dequant_export_checkpoint_rename(tmp_path, monkeypatch):
 
 def test_stream_rename_rejects_conversions(monkeypatch):
     loading = pytest.importorskip("transformers.core_model_loading")
+    if not hasattr(loading, "revert_weight_conversion"):
+        pytest.skip("transformers 4.x: unsloth stubs core_model_loading")
     from unsloth_zoo.cpu.loader import _prepare_stream_save_layout
 
     entries = [(k, None, torch.float32, 4, (2, 2)) for k in ("a", "b")]
