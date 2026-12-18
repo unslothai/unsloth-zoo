@@ -738,6 +738,10 @@ def test_dequant_export_stacked_experts(tmp_path, monkeypatch, arch, kwargs, ada
         targets.extend(["gate_proj", "up_proj", "down_proj"])
     model, tokenizer = _qlora(folder, "nf4", target_modules = targets)
     model.eval()
+    wrappers = [m for m in model.modules() if type(m).__name__ == "ParamWrapper"]
+    if wrappers and not any(getattr(m, "_did_swap_in_out_features", None) is True for m in wrappers):
+        # Older PEFT (0.18) keeps no record of the (experts, out, in) bank orientation; the export refuses it.
+        pytest.skip("this PEFT's ParamWrapper does not record the expert bank orientation")
     moe_utils = sys.modules.get("unsloth_zoo.temporary_patches.moe_utils")
     if moe_utils is not None and hasattr(moe_utils, "_cpu_float32_experts"):
         # The live 4-bit expert forward otherwise runs W4A16 in a half dtype; compare in float32.
