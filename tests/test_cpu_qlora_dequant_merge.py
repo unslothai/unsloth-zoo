@@ -17,6 +17,7 @@
 import glob
 import json
 import os
+import sys
 
 import pytest
 import torch
@@ -24,7 +25,7 @@ import torch
 bnb = pytest.importorskip("bitsandbytes")
 
 
-def _base(folder, arch, tied = False):
+def _base(folder, arch, tied = False, **kwargs):
     import tokenizers
     import transformers
     from transformers import PreTrainedTokenizerFast
@@ -33,7 +34,7 @@ def _base(folder, arch, tied = False):
     config = getattr(transformers, arch + "Config")(
         vocab_size = 256, hidden_size = 128, intermediate_size = 256, num_hidden_layers = 1,
         num_attention_heads = 4, num_key_value_heads = 2, max_position_embeddings = 128,
-        tie_word_embeddings = tied, bos_token_id = 2, eos_token_id = 2, pad_token_id = 1,
+        tie_word_embeddings = tied, bos_token_id = 2, eos_token_id = 2, pad_token_id = 1, **kwargs,
     )
     getattr(transformers, arch + "ForCausalLM")(config).save_pretrained(folder)
     vocab = {"<unk>": 0, "<pad>": 1, "<eos>": 2, **{f"t{i}": i for i in range(3, 256)}}
@@ -596,3 +597,103 @@ def _check_saved_norms(tmp_path, monkeypatch, arch, quant_type, norms, with_bias
     with torch.no_grad():
         torch.testing.assert_close(dense.eval()(input_ids = ids).logits, expected, atol = 1e-5, rtol = 0)
         assert torch.equal(model(input_ids = ids).logits, expected)
+
+
+def _expert_reference(model):
+    """Independent dense experts: the whole bank dequantized by bitsandbytes plus PEFT's own get_delta_weight,
+    renamed to checkpoint keys by transformers' own reverse conversion."""
+    from peft.tuners.lora.layer import ParamWrapper
+
+    hf = model.get_base_model()
+    banks, wrapped = {}, {}
+    for name, module in hf.named_modules():
+        if type(module) is ParamWrapper:
+            param = getattr(module.get_base_layer(), module.parameter_name)
+            wrapped[id(param)] = module
+    for name, param in hf.named_parameters():
+        clean = name.replace(".base_layer", "")
+        if not clean.endswith((".experts.gate_up_proj", ".experts.down_proj")):
+            continue
+        if type(param).__name__ == "Params4bit":
+            dense = bnb.functional.dequantize_4bit(param.data, param.quant_state).reshape(param._original_shape)
+        else:
+            dense = param.detach()
+        dense = dense.float()
+        if id(param) in wrapped:
+            dense = dense + wrapped[id(param)].get_delta_weight("default").float()
+        banks[clean] = dense
+    if not banks:
+        return {}  # transformers 4.x: per-expert Linear layers take the ordinary path
+    from transformers.core_model_loading import revert_weight_conversion
+
+    return revert_weight_conversion(hf, banks)
+
+
+@pytest.mark.parametrize("arch, kwargs", [
+    ("Qwen3Moe", dict(head_dim = 32, num_experts = 4, num_experts_per_tok = 2, moe_intermediate_size = 96)),
+    ("Mixtral", dict(num_local_experts = 4, num_experts_per_tok = 2)),
+])
+@pytest.mark.parametrize("adapt_experts", [False, True])
+def test_dequant_export_stacked_experts(tmp_path, monkeypatch, arch, kwargs, adapt_experts):
+    from transformers import AutoModelForCausalLM
+
+    folder, out = tmp_path / "base", tmp_path / "merged"
+    _base(folder, arch, **kwargs)
+    targets = ["q_proj", "v_proj"]
+    if adapt_experts:
+        targets.extend(["gate_proj", "up_proj", "down_proj"])
+    model, tokenizer = _qlora(folder, "nf4", target_modules = targets)
+    model.eval()
+    moe_utils = sys.modules.get("unsloth_zoo.temporary_patches.moe_utils")
+    if moe_utils is not None and hasattr(moe_utils, "_cpu_float32_experts"):
+        # The live 4-bit expert forward otherwise runs W4A16 in a half dtype; compare in float32.
+        monkeypatch.setattr(moe_utils, "_cpu_float32_experts", lambda: True)
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if "lora_B" in name:
+                param.normal_(0, 0.05, generator = torch.Generator().manual_seed(len(name)))
+    ids = torch.arange(4, 36).view(2, 16)
+    with torch.no_grad():
+        expected = model(input_ids = ids).logits
+    monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
+    model.save_pretrained_merged(str(out), tokenizer, dtype = torch.float32, max_shard_size = "64KB")
+    seed, state = _read(folder), _read(out)
+    assert state.keys() == seed.keys()
+    experts = [k for k in state if ".experts." in k]
+    assert len(experts) == 12
+    reference = _expert_reference(model)
+    from peft.tuners.lora.layer import ParamWrapper
+
+    assert any(type(m) is ParamWrapper for m in model.modules()) == (adapt_experts and bool(reference))
+    if reference:  # stacked banks (transformers 5): exact against the independent reference
+        assert reference.keys() == set(experts)
+        for key in experts:
+            assert torch.equal(state[key], reference[key]), key
+    dense, info = AutoModelForCausalLM.from_pretrained(str(out), local_files_only = True, output_loading_info = True)
+    assert not any(info.get(k) for k in ("missing_keys", "unexpected_keys", "mismatched_keys")), info
+    with torch.no_grad():
+        torch.testing.assert_close(dense.eval()(input_ids = ids).logits, expected, atol = 1e-5, rtol = 1e-5)
+        assert torch.equal(model(input_ids = ids).logits, expected)
+
+
+@pytest.mark.parametrize("layout", ["disabled_adapter", "transposed_bank"])
+def test_dequant_export_refuses_unsupported_expert_layouts(tmp_path, monkeypatch, layout):
+    from peft.tuners.lora.layer import ParamWrapper
+    from unsloth_zoo.cpu.loader import _stream_merged_save
+
+    folder = tmp_path / "base"
+    _base(folder, "Qwen3Moe", head_dim = 32, num_experts = 4, num_experts_per_tok = 2, moe_intermediate_size = 96)
+    model, tokenizer = _qlora(folder, "nf4", target_modules = ["q_proj", "gate_proj", "up_proj", "down_proj"])
+    layer = next((m for m in model.modules() if type(m) is ParamWrapper), None)
+    if layer is None:
+        pytest.skip("transformers 4.x keeps per-expert Linear layers")
+    monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
+    if layout == "disabled_adapter":
+        layer.enable_adapters(False)
+    else:
+        # An (experts, in, out) bank: the per-expert slices would be transposed.
+        monkeypatch.setattr(layer.get_base_layer(), "is_transposed", True, raising = False)
+    assert not _stream_merged_save(model, str(tmp_path / "out"), "merged_float32")
+    assert not (tmp_path / "out").exists()
+    with pytest.raises(NotImplementedError, match = "merging LoRA into a 4-bit model"):
+        model.save_pretrained_merged(str(tmp_path / "out"), tokenizer, dtype = torch.float32)
