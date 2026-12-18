@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Checkpoint replay must reuse the no-grad first pass's routing; the FP8 GEMM is swapped for eager experts (CPU)."""
-
 import inspect
 import os
 
