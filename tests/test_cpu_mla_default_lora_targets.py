@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU get_peft_model with the default target_modules on an MLA model (DeepSeek-V3 layout: q_a_proj, q_b_proj,
-kv_a_proj_with_mqa, kv_b_proj, o_proj; no q/k/v_proj): every attention and MLP Linear gets LoRA, as the GPU
-FastModel.get_peft_model default regex does, instead of PEFT's "No `target_modules` passed" error."""
+"""CPU get_peft_model default targets on an MLA model (DeepSeek-V3 layout: no q/k/v_proj)."""
 
 import torch
 
@@ -32,18 +30,54 @@ def _mla_model():
     return DeepseekV3ForCausalLM(cfg).float()
 
 
+def _lora_leaves(model):
+    return {n.split(".lora_A")[0].rsplit(".", 1)[-1] for n, _ in model.named_parameters() if ".lora_A." in n}
+
+
 def test_default_targets_cover_mla_attention_and_mlp():
-    # main: dense layers -> PEFT NoMatchingPeftModuleError; routed experts -> LoRA on the expert stacks only
-    from unsloth_zoo.cpu.loader import FastCPUModel
-    model = FastCPUModel.get_peft_model(_mla_model(), r = 4, use_gradient_checkpointing = False)
-    lora = {n.split(".lora_A")[0].rsplit(".", 1)[-1] for n, _ in model.named_parameters() if ".lora_A." in n}
-    for name in ("q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "kv_b_proj", "o_proj", "gate_proj", "up_proj",
-                 "down_proj"):
+    from unsloth_zoo.cpu.loader import FastCPUModel, _peft_maps_expert_targets
+    base = _mla_model()
+    stacked = not any(".experts.0." in n for n, _ in base.named_modules())
+    peft_remaps_mlp = stacked and _peft_maps_expert_targets(base)
+    model = FastCPUModel.get_peft_model(base, r = 4, use_gradient_checkpointing = False)
+    lora = _lora_leaves(model)
+    for name in ("q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "kv_b_proj", "o_proj"):
         assert name in lora, (name, sorted(lora))
-    assert "gate" not in lora  # the router stays frozen, as on GPU
-    assert any(".experts." in n for n, p in model.named_parameters() if p.requires_grad)  # stacked experts still trained
+    # PEFT's transformers 5 MoE conversion moves every gate/up/down_proj target onto the expert stacks.
+    if not peft_remaps_mlp:
+        for name in ("gate_proj", "up_proj", "down_proj"):
+            assert name in lora, (name, sorted(lora))
+    assert "gate" not in lora
+    if stacked:
+        assert any(".experts." in n for n, p in model.named_parameters() if p.requires_grad)
     ids = torch.tensor([[1, 5, 9, 13, 2, 7]])
     loss = model(input_ids = ids, labels = ids).loss
     loss.backward()
     grads = [p.grad for n, p in model.named_parameters() if "lora_B" in n and "q_b_proj" in n]
     assert grads and all(g is not None for g in grads)
+
+
+def test_default_targets_honour_family_and_layer_scope():
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    model = FastCPUModel.get_peft_model(_mla_model(), r = 4, use_gradient_checkpointing = False,
+                                        finetune_mlp_modules = False)
+    lora = _lora_leaves(model)
+    assert {"q_a_proj", "kv_b_proj", "o_proj"} <= lora and not lora & {"gate_proj", "up_proj", "down_proj"}, lora
+    model = FastCPUModel.get_peft_model(_mla_model(), r = 4, use_gradient_checkpointing = False,
+                                        layers_to_transform = [1])
+    layers = {n.split("layers.")[1].split(".")[0] for n, _ in model.named_parameters()
+              if ".lora_A." in n and "self_attn" in n}
+    assert layers == {"1"}, layers
+
+
+def test_default_targets_with_blockers_and_layer_filters():
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    for kwargs in (dict(lora_dropout = 0.05), dict(use_dora = True), dict(lora_dropout = 0.05, layers_to_transform = 1),
+                   dict(layers_to_transform = 0)):
+        model = FastCPUModel.get_peft_model(_mla_model(), r = 4, use_gradient_checkpointing = False, **kwargs)
+        lora = _lora_leaves(model)
+        assert {"q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "kv_b_proj", "o_proj"} <= lora, (kwargs, lora)
+        assert "experts" not in lora and "base_layer" not in lora, (kwargs, lora)
+        if "layers_to_transform" in kwargs:
+            assert {n.split("layers.")[1].split(".")[0] for n, _ in model.named_parameters() if ".lora_A." in n} \
+                == {str(kwargs["layers_to_transform"])}, kwargs

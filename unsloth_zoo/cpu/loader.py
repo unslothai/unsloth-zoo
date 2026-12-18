@@ -1814,7 +1814,7 @@ class FastCPUModel:
         # Models with their own projection names (Unsloth's native DeepSeek-V4.1) translate q/k/v/o/gate/up/down_proj,
         # "all-linear" and None into their real Linears, exactly as the GPU get_peft_model does.
         remap = getattr(model, "unsloth_lora_target_modules", None)
-        remapped_targets = False
+        remapped_targets = default_target_names = False
         if callable(remap) and kwargs.get("finetune_language_layers", True):
             embeddings = []
             if target_modules is not None and not isinstance(target_modules, str):
@@ -1838,10 +1838,8 @@ class FastCPUModel:
             candidates = _with_fused_projections(_DEFAULT_TARGET_MODULES, leaf_names)
             target_modules = [m for m in candidates if m in leaf_names]
             # Only a set that reaches attention counts; a partial match (MPT: Wqkv + up/down_proj) would
-            # leave attention frozen, so hand those architectures to PEFT's own per-model default. Without one
-            # (MLA: DeepSeek-V2 / V3, Kimi, GLM-4.7-Flash name q_a_proj / kv_b_proj ...) take every attention and
-            # MLP Linear with the GPU get_peft_model's default regex, instead of PEFT's "no target_modules" error
-            # (or, with routed experts, LoRA on the expert stacks alone).
+            # leave attention frozen, so hand those architectures to PEFT's own per-model default, or, without
+            # one (MLA: q_a_proj / kv_b_proj), to the GPU get_peft_model's default regex.
             if not set(target_modules) & {"q_proj", "k_proj", "v_proj", "qkv_proj"}:
                 from peft.utils.constants import TRANSFORMERS_MODELS_TO_LORA_TARGET_MODULES_MAPPING as _peft_defaults
                 model_type = getattr(getattr(model, "config", None), "model_type", None)
@@ -1850,11 +1848,23 @@ class FastCPUModel:
                     from ..peft_utils import get_peft_regex
                     target_modules = get_peft_regex(
                         model,
-                        finetune_vision_layers = True,
-                        finetune_language_layers = True,
+                        finetune_vision_layers = kwargs.get("finetune_vision_layers", True),
+                        finetune_language_layers = kwargs.get("finetune_language_layers", True),
                         finetune_attention_modules = kwargs.get("finetune_attention_modules", True),
                         finetune_mlp_modules = kwargs.get("finetune_mlp_modules", True),
                     )
+                    if _peft_maps_expert_targets(model):
+                        # PEFT's transformers 5 MoE conversion rewrites a string target (0.19 reads it as a set of
+                        # characters), so pass the Linears it matches by name.
+                        default_target_names = True
+                        if layers_to_transform in (None, [], ()):
+                            matches = re.compile(target_modules).fullmatch
+                            target_modules = [name for name, module in model.named_modules()
+                                              if isinstance(module, torch.nn.Linear) and matches(name)]
+                        else:
+                            target_modules = _cpu_layer_targets(
+                                model, target_modules, [layers_to_transform] if isinstance(layers_to_transform, int)
+                                else layers_to_transform, layers_pattern)
         elif not isinstance(target_modules, str):
             # As on GPU: embed_tokens / lm_head in target_modules are trained in full (continued pretraining).
             embeddings = [m for m in target_modules if m in ("embed_tokens", "lm_head")]
@@ -1897,6 +1907,12 @@ class FastCPUModel:
             frozen_stacks = expert_parameters or (blockers and _moe_expert_target_parameters(
                 model, sorted(_MOE_MLP_LEAVES), None if replicated else layer_filter, layers_pattern,
                 kwargs.get("exclude_modules")))
+            if default_target_names and (blockers or layer_filter is not None) and \
+                    _moe_expert_target_parameters(model, sorted(_MOE_MLP_LEAVES)):
+                # PEFT would move every gate/up/down_proj name, dense and shared ones included, onto the stacks
+                # of every layer, past the blockers and the layer filter applied to the stacks above.
+                remapped = _peft_expert_target_mapping(model)
+                target_modules = [t for t in target_modules if t.rsplit(".", 1)[-1] not in remapped]
             if isinstance(target_modules, list) and frozen_stacks and blockers:
                 # The stacks stay frozen, but PEFT's transformers v5 MoE conversion would map the bare MLP
                 # leaves back onto them (a ParamWrapper that rejects lora_dropout / DoRA). Keep only the
