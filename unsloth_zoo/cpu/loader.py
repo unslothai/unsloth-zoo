@@ -2337,8 +2337,7 @@ def _moe_expert_target_parameters(model, requested, layers = None, pattern = Non
     full = [modules_to_save] if isinstance(modules_to_save, str) else list(modules_to_save or ())
     for leaf in leaves:
         for module_name, param_name in stacked.get(leaf, ()):
-            # PEFT keeps modules_to_save out of target_modules but not out of target_parameters: never put a
-            # ParamWrapper on a stack (or a parent of one) the caller asked to train in full.
+            # PEFT excludes modules_to_save (and their children) from target_modules only, then raises on a ParamWrapper.
             if full and any(isinstance(name, str) and f".{name}." in f".{module_name}." for name in full):
                 skipped = True
                 continue
