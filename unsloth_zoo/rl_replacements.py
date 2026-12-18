@@ -5489,7 +5489,7 @@ def grpo_accumulated_loss(
         # Taken before the zero-advantage row skip: the early compile below judges the whole micro-batch.
         _pg_warm_src = None
         if pixel_values is None:   # text only: vision paths have no left-pad counts here
-            # Pad-id EOS / prompt tokens that are real: the layout below needs them, as the main build gets them.
+            # Warm-up needs the real-token mask the main build uses.
             _pg_warm_real = attention_mask.to(torch.bool) if (pad_eos_rows is not None or prompt_real_mask is not None) \
                 and torch.is_tensor(attention_mask) else None
             _pg_warm_src = (input_ids, left_pad_tokens_per_prompt, -(-total_rows // max(B, 1)) * input_ids.shape[1],
@@ -6314,7 +6314,7 @@ def grpo_accumulated_loss(
                         with torch.no_grad():
                             _pg_ref = _pg_grad_forward()
                         _pg_W2 = logits_to_keep + max_left_pad
-                        # The loss mask's real tokens: a kept EOS that shares the pad id is compared too.
+                        # Kept pad-id EOS tokens are real: compare them too.
                         _pg_cm = create_completion_attention_mask(
                             input_ids[:, -_pg_W2:], left_pad_tokens_per_prompt, max_left_pad,
                             trainer.processing_class.pad_token_id,

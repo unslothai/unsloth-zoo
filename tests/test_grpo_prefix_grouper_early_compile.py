@@ -199,7 +199,6 @@ def test_early_forward_keeps_the_rng_stream():
 
 
 def test_early_forward_layout_keeps_real_pad_id_tokens():
-    # A pad id that is also an EOS id: the early layout gets the real-token mask, as the main layout does.
     model, calls, masks = _Model(), [], []
     ids = _ids()
     real = torch.ones(ids.shape, dtype = torch.bool)
