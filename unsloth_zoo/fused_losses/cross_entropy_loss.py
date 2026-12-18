@@ -25,6 +25,7 @@ __all__ = [
     "unsloth_zero3_gathered",
     "unsloth_label_smoothing_override",
     "lm_head_needs_module_forward",
+    "trainable_tokens_head_parts",
 ]
 
 import torch
@@ -996,6 +997,8 @@ _CHUNKED_DROPOUT_HEAD = os.environ.get("UNSLOTH_CHUNKED_DROPOUT_HEAD", "1") != "
 _MODULE_HEAD_DROPOUT_CHUNKED_CALLS = 0  # engagement count (tests)
 # Trainable head tensors up to this many elements accumulate their per-chunk gradients in float32.
 _MODULE_HEAD_FP32_ACCUM_NUMEL = 1 << 26
+_TT_HEAD_CHUNKED = os.environ.get("UNSLOTH_TT_HEAD_CHUNKED_CE", "1") != "0"
+_TT_HEAD_CHUNKED_CALLS = 0
 
 
 def _fp16_without_scaler(lm_head, hidden_states, scaling):
@@ -1228,6 +1231,165 @@ def _module_head_chunked_ce(lm_head, vocab_size, hidden_states, targets, n_items
     return _ModuleHeadChunkedCE.apply(hidden, *args, scale, int(rows), kwargs, *params)
 
 
+class _TrainableTokensHeadCE(torch.autograd.Function):
+    """Chunked CE of an active TrainableTokensWrapper head with no merged [V, H] weight; grads are taken in forward.
+    `scaling` (fp16 GradScaler) multiplies the stored grads; backward divides it back out."""
+
+    @staticmethod
+    def forward(ctx, hidden, delta, weight, index, targets, divisor, scaling, rows_per_chunk, mul, div, cap):
+        lp = _chunked_logprob
+        device = hidden.device
+        if _autocast_enabled(device.type):
+            compute_dtype = torch.get_autocast_dtype(device.type)
+        else:
+            compute_dtype = weight.dtype if weight.dtype in (torch.float16, torch.bfloat16, torch.float32) else hidden.dtype
+        scalars = lp._device_scalars([1.0, mul, div, cap], device)
+        flags = (mul != 0.0, div != 0.0, cap != 0.0)
+        need_h, need_d = hidden.requires_grad, delta.requires_grad
+        n = hidden.shape[0]
+        divisor = divisor.to(device = device, dtype = torch.float32).reshape(())
+        loss = torch.zeros((), device = device, dtype = torch.float32)
+        grad_hidden = torch.empty_like(hidden) if need_h else None
+        grad_delta = torch.zeros(delta.shape, device = delta.device, dtype = torch.float32) if need_d else None
+        w = weight.to(compute_dtype)
+        # As PEFT: delta.to(W) first, then whatever cast the projection applies.
+        d = delta.detach().to(weight.dtype).to(compute_dtype)
+        g_row = (-float(scaling) / divisor).expand(min(rows_per_chunk, max(n, 1)))
+        with torch.autocast(device.type, enabled = False):
+            for a in range(0, n, rows_per_chunk):
+                b = min(a + rows_per_chunk, n)
+                h = hidden[a:b].detach().to(compute_dtype)
+                logits = lp._project(h, w, None, compute_dtype)
+                logits.index_copy_(1, index, lp._project(h, d, None, compute_dtype).to(logits.dtype))
+                logp, lse, _ = lp._run("fwd", lp._forward_stats, logits, targets[a:b], scalars, *flags, False)
+                loss -= logp.sum()
+                if need_h or need_d:
+                    dz = lp._run("bwd", lp._logits_grad, logits, targets[a:b], lse, logp, g_row[: b - a], scalars,
+                                 *flags, compute_dtype)
+                    del logits
+                    dz_rows = dz.index_select(1, index)
+                    if need_d:
+                        grad_delta.add_(lp._mm_fp32(dz_rows.t().contiguous(), h).float())
+                    if need_h:
+                        dz.index_fill_(1, index, 0)
+                        g = lp._mm_fp32(dz, w).float()
+                        g.add_(lp._mm_fp32(dz_rows, d).float())
+                        grad_hidden[a:b] = g.to(grad_hidden.dtype)
+                        del g
+                    del dz, dz_rows
+        if grad_delta is not None:
+            grad_delta = grad_delta.to(delta.dtype)
+        ctx.save_for_backward(*(x for x in (grad_hidden, grad_delta) if x is not None))
+        ctx.has = (need_h, need_d)
+        ctx.scaling = float(scaling)
+        return loss / divisor
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        saved = iter(ctx.saved_tensors)
+        scale = grad_output.detach().float().mean() / ctx.scaling
+        grads = [next(saved) * scale if has else None for has in ctx.has]
+        return grads[0], grads[1], None, None, None, None, None, None, None, None, None
+
+
+def trainable_tokens_head_parts(lm_head):
+    """(weight, index, delta) if the head's forward is F.linear(h, W.index_copy(0, rows, delta)) over frozen W, else None."""
+    if not _TT_HEAD_CHUNKED or not _CHUNKED_MODULE_HEAD or not isinstance(lm_head, torch.nn.Module):
+        return None
+    if type(lm_head).__name__ != "TrainableTokensWrapper" or not type(lm_head).__module__.startswith("peft."):
+        return None
+    adapter = lm_head._modules.get("token_adapter")
+    if type(adapter).__name__ != "TrainableTokensLayer" or not type(adapter).__module__.startswith("peft."):
+        return None
+    if getattr(lm_head, "disable_adapters", True) or getattr(adapter, "disable_adapters", True):
+        return None
+    if getattr(adapter, "merged_adapters", None) or getattr(adapter, "merged", False):
+        return None
+    deltas = getattr(adapter, "trainable_tokens_delta", None)
+    indices = getattr(adapter, "token_indices", None)
+    if not callable(getattr(deltas, "keys", None)) or not isinstance(indices, dict):
+        return None
+    active = adapter.active_adapters
+    active = [active] if isinstance(active, str) else list(active or ())
+    active = [name for name in active if name in deltas]
+    if len(active) != 1:
+        return None
+    base = adapter._modules.get("base_layer")
+    if type(base) is not torch.nn.Linear or base.bias is not None:
+        return None
+    weight, delta = base.weight, deltas[active[0]]
+    for tensor in (weight, delta):
+        if type(tensor) not in (torch.Tensor, torch.nn.Parameter) or not tensor.is_floating_point():
+            return None
+        if hasattr(tensor, "ds_id") or tensor.device.type == "meta":
+            return None
+        if tensor.requires_grad and getattr(tensor, "_backward_hooks", None):
+            return None
+    if weight.requires_grad or weight.dim() != 2 or delta.dim() != 2 or delta.shape[1] != weight.shape[1]:
+        return None
+    rows = indices.get(active[0])
+    try:
+        rows = [int(r) for r in rows]
+    except (TypeError, ValueError):
+        return None
+    # A repeated row makes index_copy pick a writer nondeterministically; PEFT's own forward keeps it.
+    if len(rows) != delta.shape[0] or len(set(rows)) != len(rows) or not rows:
+        return None
+    if min(rows) < -weight.shape[0] or max(rows) >= weight.shape[0]:
+        return None
+    for module in (lm_head, adapter, base):
+        if (module._forward_hooks or module._forward_pre_hooks or module._backward_hooks
+                or module._backward_pre_hooks or "forward" in vars(module)
+                or getattr(module, "_hf_hook", None) is not None or getattr(module, "_is_fsdp_managed_module", False)):
+            return None
+    index = torch.tensor([r % weight.shape[0] for r in rows], dtype = torch.long, device = weight.device)
+    return weight, index, delta
+
+
+def _trainable_tokens_head_ce(lm_head, hidden_states, targets, n_items, scaling, kwargs):
+    global _TT_HEAD_CHUNKED_CALLS
+    if torch.compiler.is_compiling() or hidden_states.shape[:-1].numel() != targets.numel():
+        return None
+    if float(kwargs.get("label_smoothing", 0.0) or 0.0) != 0.0 or kwargs.get("logits_bias", None) is not None:
+        return None
+    if any(key not in _TT_HEAD_KWARGS for key in kwargs) or any(torch.is_tensor(v) for v in kwargs.values()):
+        return None
+    parts = trainable_tokens_head_parts(lm_head)
+    if parts is None:
+        return None
+    weight, index, delta = parts
+    if hidden_states.device != weight.device or delta.device != weight.device:
+        return None
+    # Float16 grads with no loss scale: per chunk sums underflow where one all-rows sum may not.
+    if _fp16_without_scaler(torch.nn.ParameterList([delta]), hidden_states, scaling):
+        return None
+    ignore_index = int(kwargs.get("ignore_index", -100))
+    hidden = hidden_states.reshape(-1, hidden_states.shape[-1])
+    targets = targets.to(hidden.device)
+    _check_ce_targets(targets, weight.shape[0], ignore_index)
+    divisor = _chunked_logprob._ce_divisor(n_items, targets, ignore_index, hidden.device)
+    keep = (targets != ignore_index).nonzero().reshape(-1)
+    hidden = hidden.index_select(0, keep)
+    scale = _scaler_scale(scaling)
+    scale = 1.0 if scale is None else float(scale)
+    scale = 1.0 if scale == 0 else scale
+    rows = _MODULE_HEAD_ROWS or _chunked_logprob.chunked_logprob_rows(
+        weight.shape[0], n_rows = keep.numel(), device = hidden.device,
+    )
+    if not torch.is_grad_enabled():
+        hidden, delta = hidden.detach(), delta.detach()
+    _TT_HEAD_CHUNKED_CALLS += 1
+    return _TrainableTokensHeadCE.apply(
+        hidden, delta, weight.detach(), index, targets[keep], divisor, scale, int(rows),
+        float(kwargs.get("logit_scale_multiply", 0.0) or 0.0), float(kwargs.get("logit_scale_divide", 0.0) or 0.0),
+        float(kwargs.get("logit_softcapping", 0.0) or 0.0),
+    )
+
+
+_TT_HEAD_KWARGS = frozenset(("ignore_index", "logit_scale_multiply", "logit_scale_divide", "logit_softcapping",
+                             "label_smoothing", "logits_bias", "n_chunks"))
+
+
 _LOGIT_TRANSFORM_KEYS = ("label_smoothing", "logit_scale_multiply", "logit_scale_divide", "logit_softcapping")
 
 
@@ -1279,6 +1441,9 @@ def _module_head_ce_loss(lm_head, hidden_states, labels, mask, n_items, shift_la
     targets = _chunked_logprob._ce_targets(labels.to(torch.long), mask, shift_labels, ignore_index,
                                            hidden_states.device)
     rows = hidden_states.shape[:-1]
+    loss = _trainable_tokens_head_ce(lm_head, hidden_states, targets, n_items, scaling, kwargs)
+    if loss is not None:
+        return loss
     if (_module_head_chunkable(lm_head, base, hidden_states, targets.numel(), scaling)
             or _packed_head_chunkable(lm_head, hidden_states, targets.numel(), scaling, kwargs)):
         return _module_head_chunked_ce(lm_head, base.out_features, hidden_states, targets, n_items, scaling, kwargs)
