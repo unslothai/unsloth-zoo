@@ -70,7 +70,6 @@ def test_rebuilt_model_has_no_inference_tensors_and_keeps_sharing(monkeypatch):
         assert model.get_parameter(name).data_ptr() == quant_state_dict[name].data_ptr(), name
 
 
-
 def test_a_tensor_the_extraction_built_is_cloned_too(monkeypatch):
     # get_vllm_state_dict also runs under inference_mode: a BnB dequantize / torch.cat of GDN shards is new storage.
     from unsloth_zoo import vllm_utils
@@ -87,6 +86,7 @@ def test_a_tensor_the_extraction_built_is_cloned_too(monkeypatch):
     weight = model.get_parameter(key)
     x = torch.randn(3, weight.shape[1], dtype = torch.bfloat16, requires_grad = True)
     torch.nn.functional.linear(x, weight).sum().backward()
+
 
 def test_clone_keeps_ties_and_parameter_attributes():
     from unsloth_zoo.vllm_utils import _normal_tensors_after_rebuild
