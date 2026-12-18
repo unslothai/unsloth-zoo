@@ -114,7 +114,7 @@ def test_plain_and_lora_heads_are_untouched():
 
 
 @pytest.mark.parametrize("tied", [False, True])
-def test_generated_forward_merges_once_and_matches_stock(tied, merges, monkeypatch):
+def test_generated_forward_never_merges_and_matches_stock(tied, merges, monkeypatch):
     monkeypatch.setenv("UNSLOTH_RETURN_LOGITS", "0")
     model, inner = _gemma3(tied)
     ids = peft_head_tests._ids()
@@ -125,7 +125,8 @@ def test_generated_forward_merges_once_and_matches_stock(tied, merges, monkeypat
     forward = peft_head_tests._fused_gemma3_forward()
     merges[0] = 0
     out = forward(inner, input_ids = ids, labels = ids)
-    assert merges[0] == 1
+    # The loss scores the head from its base weight and delta rows (no merged [V, H] weight at all).
+    assert merges[0] == 0
     got_grads = torch.autograd.grad(out.loss, params)
     torch.testing.assert_close(out.loss, want)
     for got, expected in zip(got_grads, want_grads):
