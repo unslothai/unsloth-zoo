@@ -790,3 +790,22 @@ def test_reloaded_vision_only_adapters_refuse_a_default_language_request():
     object.__delattr__(model, "_unsloth_mlx_peft_request")
     with pytest.raises(TypeError, match="no adapter yet"):
         _peft(model)
+
+
+@pytest.mark.parametrize("reloaded", [False, True])
+def test_kept_vision_target_request_is_accepted_again(reloaded):
+    model = _peft(_vlm(), target_modules=["wqkv"], train_vision=True)
+    if reloaded:
+        object.__delattr__(model, "_unsloth_mlx_peft_request")
+    _peft(model, target_modules=["wqkv"], train_vision=True)
+
+
+def test_reloaded_partial_vision_adapters_refuse_the_default_tower_request():
+    kwargs = {"train_vision": True, "finetune_language_layers": False}
+    model = _peft(_vlm(), target_modules=["wqkv"], **kwargs)
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    with pytest.raises(TypeError, match="wo"):
+        _peft(model, **kwargs)
+    model = _peft(_vlm(), **kwargs)
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    _peft(model, **kwargs)

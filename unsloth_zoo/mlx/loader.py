@@ -11458,7 +11458,7 @@ class FastMLXModel:
                         + ", ".join(f"{key} was {old!r}, now {new!r}" for key, (old, new) in changed.items())
                         + ". Pass the same arguments as before, or reload the base model."
                     )
-            missing = []
+            missing, matched = [], 0
             explicit = not targets_defaulted and isinstance(target_modules, (list, tuple, set, frozenset))
             if finetune_language_layers and (explicit or targets_defaulted):
                 language = model.language_model if is_vlm else model
@@ -11474,9 +11474,7 @@ class FastMLXModel:
                     ),
                 )
                 missing += language_missing
-                # A request that selects nothing is refused, as a fresh call refuses it.
-                if explicit and language_matched == 0 and not _cpt_lm_head_keys and not _cpt_full_specs:
-                    _raise_no_lora_targets(target_modules, model, _requested_target_modules)
+                matched += language_matched
             if explicit:
                 missing += sorted(_cpt_lm_head_keys - {name for name, _module in kept})
             if is_vlm and (train_vision or train_projector):
@@ -11500,14 +11498,24 @@ class FastMLXModel:
                 for flag, path in ((vision_flag, vision_path), ("train_projector", projector[0][2] if projector else None)):
                     if path and not any(name == path or name.startswith(f"{path}.") for name, _module in kept):
                         missing.append(f"{flag} ({path})")
-                if (train_vision and vision_module is not None and not targets_defaulted
-                        and isinstance(target_modules, (list, tuple, set, frozenset))):
-                    # The tower pass adapts each named projection, so every one needs a kept adapter.
+                if train_vision and vision_module is not None and (explicit or targets_defaulted):
+                    # The tower pass adapts each named (or, by default, each role-selected) projection.
                     nested = [attr for owner, attr, _p, _m in projector if owner is vision_module]
-                    missing += [
-                        f"{vision_path}.{name}"
-                        for name in _uncovered_targets([vision_module], set(target_modules), nested)
-                    ]
+                    wanted = (
+                        set(_vision_projection_paths(
+                            vision_module, finetune_attention_modules, finetune_mlp_modules, skip_subtrees=nested,
+                        ))
+                        if targets_defaulted else set(target_modules)
+                    )
+                    vision_missing, vision_matched = _uncovered_targets(
+                        [vision_module], wanted, nested, exact=targets_defaulted, with_matched=True,
+                    )
+                    missing += [f"{vision_path}.{name}" for name in vision_missing]
+                    matched += vision_matched
+                matched += len(projector)
+            # A request that selects nothing is refused, as a fresh call refuses it.
+            if explicit and matched == 0 and not _cpt_lm_head_keys and not _cpt_full_specs:
+                _raise_no_lora_targets(target_modules, model, _requested_target_modules)
             if missing:
                 raise TypeError(
                     "Unsloth: Your model already has LoRA adapters. Your new parameters are different. "
