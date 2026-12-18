@@ -155,7 +155,7 @@ def read_staged():
         early = None
         if held and not plain and len(fills) == 1:
             early = getattr(fills[0], "early", None)
-        spin = None if plain or early is not None else _awake()
+        spin = None if plain else _awake()
         for fill in fills:
             fill()
     except BaseException:

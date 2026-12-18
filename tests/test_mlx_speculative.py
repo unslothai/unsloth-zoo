@@ -2019,26 +2019,55 @@ def test_initial_tree_finishes_before_first_token_only_when_eligible(monkeypatch
         assert [(evals.clear(), pushed.clear(), prepped.clear(), (ctrl := DraftController(max_depth=7)), ov and setattr(ctrl, "plan", ctrl.plan), _bare_engine(SpeculativeEngine, _rows=[SimpleNamespace(pending=5, emitted=0, finished=done, processors=[], draft_n=0, draft_n_accepted=0, draft=SimpleNamespace(predrafted=pre), logprobs=lambda l: l, draw=lambda l, e: (mx.array([6, 7], mx.int32), None), take=lambda t, sc: t)], controller=ctrl, drafter=drafter, _stream=mx.default_stream(mx.default_device()), cache=[SimpleNamespace(state=[c_arr])], draft_cache=[SimpleNamespace(state=[c_arr])] if dc else None, _exact=ex, _verify=lambda x: (mx.zeros((1, 2, 8)), mx.ones((1, 2, 4)), SimpleNamespace(abort=lambda: None)), _prepare_next_plan=lambda: prepped.append(1))._tree_round(RoundPlan("round", rows=(RowPlan("draft", 7),), tree=2), [RowState(ctrl._reply_stats())]), (None if pushed[0] is None else pushed[0].shape, any(isinstance(a[0], list) and a[0][0][0] is c_arr for a in evals), len(evals), len(prepped)))[-1] for done, ex, dc, pre, ov in ((False, True, False, object(), False), (True, True, False, object(), False), (False, False, False, None, False), (False, True, True, object(), True))] == [(None, False, 2, 0), (None, True, 3, 0), ((2, 4), True, 3, 0), (None, True, 3, 1)]
 
 
-def test_early_index_submit_runs_only_on_non_nax_fast_verify_tree_rounds(monkeypatch):
+def test_tree_round_reads_full_rank_and_submits_index_after_predraft(monkeypatch):
     import importlib
+    from mlx.utils import tree_flatten
     from unsloth_zoo.mlx import speculative as s
     if not isinstance(s.mx.array([1]).size, int):
         pytest.skip("needs real mlx")
     mx, I = s.mx, importlib.import_module("unsloth_zoo.mlx.inference")
-    marker, evals = mx.zeros((1,)), []
+    marker, evals, readbacks, predrafts = mx.zeros((1,)), [], [], []
+    rank = mx.array([0, 2, 1])
+    sliced_rank = SimpleNamespace(tolist = lambda: pytest.fail("rank readback must use the full lattice output"))
+    narrowed = SimpleNamespace(tokens = mx.array([5, 6]), rank = sliced_rank)
+    tree = SimpleNamespace(tokens = mx.array([5, 6, 8]), rank = rank, score = mx.zeros(3),
+                           block = SimpleNamespace(depth = mx.arange(3)), first = lambda rows: narrowed)
+    wait = mx.eval
+
+    def index_submitted():
+        return any(x is marker for x in evals)
+
+    def predraft(*args):
+        predrafts.append(1)
+        assert not index_submitted()
+        assert not any(x is rank or x is narrowed.rank for x in evals)
+
+    def evaluate(*args):
+        if any(x is rank or x is narrowed.rank for x in args):
+            assert index_submitted() == (not exact)
+            readbacks.extend(x for x in args if x is rank or x is narrowed.rank)
+        return wait(*args)
+
+    monkeypatch.setattr(mx, "eval", evaluate)
     drafter = object.__new__(s.ContextDrafter)
     drafter.__dict__.update(
-        tree_budget = None, tree_calibration = None, trained_depth = 7,
-        tree = lambda d, n: SimpleNamespace(tokens = mx.array([5, 6]), rank = mx.array([0, 1]), block = None),
-        predraft = lambda *a: None, prefetch = lambda *a: None,
+        tree_calibration = None, trained_depth = 7, tree = lambda d, n: tree,
+        predraft = predraft, prefetch = lambda *a: None,
     )
     monkeypatch.setattr(s.ContextDrafter, "push", lambda *a: None)
     monkeypatch.setattr(I, "draft_tree_accept", lambda tr, tgt: (mx.array([0, 1], mx.int32), mx.array([1, 1], mx.int32)))
     monkeypatch.setattr(I, "tree_commit", lambda tx, c, r: None)
-    monkeypatch.setattr(mx, "async_eval", lambda *a: evals.append(a))
+    monkeypatch.setattr(mx, "async_eval", lambda *args: evals.extend(x for _, x in tree_flatten(args)))
     results = []
-    for exact, nax_gpu in ((False, False), (False, True), (True, False)):
+    for exact, nax_gpu, invariant in ((False, False, True), (False, True, True), (True, False, False), (False, True, False)):
         evals.clear()
+        readbacks.clear()
+        predrafts.clear()
+        budget = s.SizedTreeBudget({2: 1.0, 3: 1.1})
+        budget.pinned = 2
+        observed = []
+        budget.observe = lambda w, ranks, *args: observed.append((w, ranks))
+        drafter.tree_budget = budget
         monkeypatch.setattr(I, "_verify_nax_gpu", lambda v = nax_gpu: v)
         ctrl = DraftController(max_depth = 7)
         row = SimpleNamespace(pending = 5, emitted = 0, finished = False, draft_n = 0, draft_n_accepted = 0,
@@ -2046,14 +2075,15 @@ def test_early_index_submit_runs_only_on_non_nax_fast_verify_tree_rounds(monkeyp
                               logprobs = lambda l: l, draw = lambda l, e: (mx.array([6, 7], mx.int32), None),
                               take = lambda t, sc: t)
         eng = _bare_engine(SpeculativeEngine, _rows = [row], controller = ctrl, drafter = drafter,
-                           _stream = mx.default_stream(mx.default_device()), _exact = exact, _invariant = True,
+                           _stream = mx.default_stream(mx.default_device()), _exact = exact, _invariant = invariant,
                            _cache = [SimpleNamespace(state = [], _unsloth_tree_index = (marker,))],
                            draft_cache = None, _verify = lambda x: (mx.zeros((1, 2, 8)), mx.ones((1, 2, 4)), SimpleNamespace(abort = lambda: None)))
         if nax_gpu: monkeypatch.setattr(eng, "_greedy_tree_target", lambda *_: mx.array([6, 9], mx.uint32))
-        taken = eng._tree_round(RoundPlan("round", rows = (RowPlan("draft", 7),), tree = 2), [RowState(ctrl._reply_stats())])
+        taken = eng._tree_round(RoundPlan("round", rows = (RowPlan("draft", 7),), tree = 3), [RowState(ctrl._reply_stats())])
         assert taken == [[6, 9 if nax_gpu else 7]]
-        results.append(any(isinstance(a[0], list) and any(x is marker for x in a[0]) for a in evals))
-    assert results == [True, False, False]
+        assert predrafts == [1] and len(readbacks) == 1 and readbacks[0] is rank and observed == [(2, {2})]
+        results.append(index_submitted())
+    assert results == [True, True, False, True]
 
 
 def test_one_row_steps_position_as_mlx_vlms_decode_step():
