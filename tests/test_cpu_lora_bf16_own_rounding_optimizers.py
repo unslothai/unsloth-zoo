@@ -54,8 +54,7 @@ def test_own_rounding_optimizers_keep_bfloat16_adapters(optim, tmp_path):
     if importlib.util.find_spec("unsloth") is None:
         pytest.skip(reason = "needs Unsloth for its Muon / AdamW4bit optimizers")
     tests = os.path.dirname(os.path.abspath(__file__))
-    # The child loads this snapshot, not the repo id: conftest points HF_HOME at an empty per-test dir that the child
-    # inherits, and an HF_HUB_OFFLINE=1 set earlier in this worker would leave it nothing to load.
+    # Load the local snapshot, not the repo id: the child inherits an empty per-test HF_HOME and maybe HF_HUB_OFFLINE=1.
     model_dir = tiny_snapshot()
     # The test session's UNSLOTH_ALLOW_CPU makes Unsloth take its GPU path: run the plain CPU backend.
     env = {k: v for k, v in os.environ.items() if k != "UNSLOTH_ALLOW_CPU" and not k.startswith("ACCELERATE_")}
