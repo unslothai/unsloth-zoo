@@ -3531,7 +3531,6 @@ def _stream_merge_source(model, table_keys = None, token_tables = None, expert_a
         if isinstance(module, LoraLayer):
             if packed and name == "Embedding":
                 from peft.tuners.lora.layer import Embedding as LoraEmbedding
-                # Qualified input targets use low-rank factors, unlike a fully saved embed_tokens.
                 if (type(module) is not LoraEmbedding or module is not hf.get_input_embeddings()
                         or type(module.base_layer) is not torch.nn.Embedding or module.base_layer.max_norm is not None
                         or getattr(hf.config, "tie_word_embeddings", False) or module.disable_adapters
