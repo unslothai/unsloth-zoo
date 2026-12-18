@@ -1,3 +1,19 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 """smart_resize shrank the short side to 0 for an extreme aspect ratio under a small max_pixels, so fetch_image then failed in PIL."""
 import itertools
 
@@ -7,7 +23,6 @@ from unsloth_zoo.vision_utils import fetch_image, smart_resize
 
 
 def test_extreme_aspect_ratio_keeps_one_factor_on_the_short_side():
-    # Same as the transformers Qwen2-VL processor: the short side stays at one factor, the long side keeps its scale.
     assert smart_resize(28, 5600, max_pixels = 100352) == (28, 4480)
     assert smart_resize(5600, 28, max_pixels = 100352) == (4480, 28)
 
