@@ -155,7 +155,7 @@ def read_staged():
         early = None
         if held and not plain and len(fills) == 1:
             early = getattr(fills[0], "early", None)
-        spin = None if plain or early is not None else _awake()
+        spin = None if plain else _awake()
         for fill in fills:
             fill()
     except BaseException:
@@ -419,15 +419,15 @@ def _advise(base, row, row_bytes):
     return _madvise(first, start + row_bytes - first, mmap.MADV_WILLNEED) == 0
 
 
-def _advise_rows(tables, found, here):
-    # Larger calibrated decode batches can start code reads on the file before faulting the mapping.
-    if here and len(found) > _ADVISED_READS:
+def _advise_rows(tables, found, here, planes = False):
+    # One resident scale page does not imply the other scales and biases survived eviction.
+    if planes:
         try:
             for _, index, row in found:
                 table = tables[index]
-                field = table.fields[0]
-                span = _RADVISORY.pack(field.offset + row * field.row_bytes, field.row_bytes)
-                fcntl.fcntl(table.cached_fd, _F_RDADVISE, span)
+                for i, field in enumerate(table.fields):
+                    span = _RADVISORY.pack(field.offset + row * field.row_bytes, field.row_bytes)
+                    fcntl.fcntl(field.fd if i else table.cached_fd, _F_RDADVISE, span)
             return True
         except OSError:
             pass
@@ -690,7 +690,8 @@ class DiskEmbedding(nn.Module):
                 and _in_core(first[1].map, int(rows[0]), first[1].row_bytes))
         found = list(zip(miss.tolist(), shards.tolist(), rows.tolist()))
         limit = _MAPPED_READS if decode and self._advised_decode else _ADVISED_READS
-        if 0 < len(found) <= limit and _advise_rows(self._tables, found, here):
+        planes = decode and self._advised_decode and len(found) > _SERIAL_READS
+        if 0 < len(found) <= limit and _advise_rows(self._tables, found, here, planes):
             for position, index, row in found:
                 for field, view in zip(self._tables[index].fields, views):
                     view[position] = field.map[row]

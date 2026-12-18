@@ -124,6 +124,8 @@ def test_family_tiled_matches_untiled_with_mlp_lora(family):
     torch.testing.assert_close(out_tiled.logits, out_ref.logits)
     if router and getattr(out_ref, "aux_loss", None) is not None:
         torch.testing.assert_close(out_tiled.aux_loss, out_ref.aux_loss)
+    if router and getattr(out_ref, "router_logits", None) is not None:
+        torch.testing.assert_close(out_tiled.router_logits, out_ref.router_logits)
 
     loss_ref, loss_tiled = out_ref.loss, out_tiled.loss
     if router and getattr(out_ref, "aux_loss", None) is not None:
@@ -145,6 +147,35 @@ def test_family_tiled_matches_untiled_with_mlp_lora(family):
         torch.testing.assert_close(p.grad, q.grad, rtol = 1e-4, atol = 1e-6, msg = name)
         checked += 1
     assert checked > 0
+
+
+def test_unsloth_router_recorder_gets_one_entry_per_layer():
+    # Unsloth's gpt-oss model forward records router logits with its own per-call hook, not transformers'.
+    model = F.build("gpt_oss")
+    if model is None:
+        pytest.skip("gpt_oss not in this transformers")
+    reference = copy.deepcopy(model)
+    patch_tiled_mlp(model, "arctic")
+    assert _tiled(model)
+    torch.manual_seed(2)
+    ids = torch.randint(0, model.config.vocab_size, (BATCH, SEQ))
+
+    def record_routers(m):
+        sink = []
+        def record(module, args, output):
+            sink.append(output[0] if isinstance(output, tuple) else output)
+        record._unsloth_router_recorder = (None, sink)
+        handles = [layer.mlp.router.register_forward_hook(record) for layer in m.model.layers]
+        try:
+            m(input_ids = ids)
+        finally:
+            for h in handles:
+                h.remove()
+        return sink
+
+    ref, tiled = record_routers(reference), record_routers(model)
+    assert len(ref) == model.config.num_hidden_layers
+    torch.testing.assert_close(tiled, ref)
 
 
 @pytest.mark.parametrize("family", ["llama", "qwen3_moe"])

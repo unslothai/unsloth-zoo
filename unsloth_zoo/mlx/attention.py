@@ -30,6 +30,25 @@ import mlx.core as mx
 from .nax import _source_probe_key
 
 
+_NATIVE_SDPA = mx.fast.scaled_dot_product_attention
+_FUSED_NATIVE_SDPA = None
+_GUARDED_SDPA = None
+_FUSED_GUARDED_SDPA = None
+
+
+def _register_sdpa_guard(guard, stock):
+    global _GUARDED_SDPA
+    if (stock is _NATIVE_SDPA and type(stock) is type(mx.add)) or stock is _FUSED_NATIVE_SDPA:
+        _GUARDED_SDPA = (guard, stock)
+
+
+def _unmasked_rows_dispatch(current):
+    for pair in (_GUARDED_SDPA, _FUSED_GUARDED_SDPA):
+        if pair is not None and current is pair[0]:
+            return pair[1]
+    return None
+
+
 def _result_dtype(queries, q_keys, q_values):
     # `mx.quantized_matmul` widens to float32 when either cache disagrees with the queries.
     same = queries.dtype == q_keys[1].dtype == q_values[1].dtype
@@ -251,10 +270,15 @@ def native_window_supported(q, k, v):
 
 def install_fused_attention():
     """Route eligible calls of every runtime onto the fused kernel, idempotently."""
+    global _FUSED_NATIVE_SDPA, _FUSED_GUARDED_SDPA
     stock = mx.fast.scaled_dot_product_attention
     if not getattr(stock, _FUSED_PATCH_FLAG, False):
         patched = fused_sdpa_over(stock)
         setattr(patched, _FUSED_PATCH_FLAG, True)
+        if stock is _NATIVE_SDPA and type(stock) is type(mx.add):
+            _FUSED_NATIVE_SDPA = patched
+        elif _GUARDED_SDPA is not None and stock is _GUARDED_SDPA[0]:
+            _FUSED_GUARDED_SDPA = (patched, fused_sdpa_over(_GUARDED_SDPA[1]))
         mx.fast.scaled_dot_product_attention = patched
 
 
@@ -2538,3 +2562,529 @@ def probe_invariant_attention(invariant_attention = invariant_attention, cases =
                 order = mx.array(list(range(prefix)) + [prefix + i for i in path])
                 one = invariant_attention(q[:, :, row:row + 1], k[:, :, order], v[:, :, order], D ** -0.5)
                 assert mx.array_equal(one.view(mx.uint16), got[:, :, row:row + 1].view(mx.uint16)).item(), (H, KV, D, prefix, row)
+
+
+# Banded relative-bias attention with a per-query sink column (mlx-vlm's inkling2), computed inside mlx's own
+# full-attention kernels: the bodies below transcribe `attention` (steel_attention.h) and `attention_nax`
+# (steel_attention_nax.h) from mlx (Copyright © 2024-26 Apple Inc., MIT) for an additive mask, with each mask read
+# replaced by the value inkling's mask builder writes, so no [B, H, L, S] mask is stored and every reduction is mlx's.
+_RELATIVE_COMMON = r"""
+template <typename T, int D_REL, int REL_EXTENT, int SLIDING, bool HAS_PAD, typename P>
+METAL_FUNC float relative_logit(thread const float* rv, T sink, P proj, const constant int64_t* proj_strides,
+                                int row, int col, int qL, int qoff, int kL, int pad, T pad_value) {
+  const int S = kL - 1;
+  T val = T(0);
+  if (row < qL && col < kL) {
+    if (col == S) {
+      val = sink;
+    } else if (HAS_PAD && col < pad) {
+      val = pad_value;
+    } else {
+      const int dist = (row + qoff) - col;
+      if (dist < 0 || (SLIDING > 0 && dist >= SLIDING)) {
+        val = (T)(-1e30f);
+      } else if (dist < REL_EXTENT) {
+        float acc = 0.0f;
+        for (int d = 0; d < D_REL; ++d)
+          acc += rv[d] * (float)proj[(size_t)d * proj_strides[0] + (size_t)dist * proj_strides[1]];
+        val = (T)acc;
+      }
+    }
+  }
+  return static_cast<float>(val);
+}
+"""
+
+_RELATIVE_PROLOGUE = r"""
+  using namespace mlx::steel;
+  typedef float AccumType;
+  const uint simd_lane_id = thread_index_in_simdgroup;
+  const uint simd_group_id = simdgroup_index_in_threadgroup;
+  const uint3 tid = threadgroup_position_in_grid;
+  const int qL = geo[0], kL = geo[1], gqa_factor = geo[2], NK = geo[3], NQ_aligned = geo[4], NK_aligned = geo[5];
+  const int qL_rem = geo[6], kL_rem = geo[7], H = geo[8], qoff = geo[9];
+  const int pad_b = HAS_PAD ? pad[tid.z] : 0;
+
+  ulong3 tidl{tid.x, tid.y, tid.z};
+  const device T* Q = q + tidl.z * q_strides[0] + tidl.y * q_strides[1] + tidl.x * BQ * q_strides[2];
+  ulong kv_head_idx = int(tid.y) / gqa_factor;
+  const device T* K = k + tidl.z * k_strides[0] + kv_head_idx * k_strides[1];
+  const device T* V = v + tidl.z * v_strides[0] + kv_head_idx * v_strides[1];
+  const int64_t O_str = int64_t(H) * BV;
+  device T* O = out + tidl.z * (int64_t(qL) * O_str) + tidl.y * BV + tidl.x * BQ * O_str;
+"""
+
+
+def _relative_rows(count, first, jump):
+    return f"""
+  float rv[{count}][D_REL];
+  T sink_v[{count}];
+  for (short i = 0; i < {count}; ++i) {{
+    const int r = {first} + i * {jump};
+    const size_t qrow = r < qL ? r : 0;
+    const size_t base = tid.z * rel_strides[0] + qrow * rel_strides[1] + tid.y * rel_strides[2];
+    for (short d = 0; d < D_REL; ++d) rv[i][d] = (float)rel[base + d * rel_strides[3]];
+    sink_v[i] = sink[tid.z * sink_strides[0] + tid.y * sink_strides[1] + qrow * sink_strides[2]];
+  }}
+"""
+
+
+_RELATIVE_STEEL_SOURCE = _RELATIVE_PROLOGUE + r"""
+  constexpr short padQ = 16 / sizeof(T);
+  constexpr short padK = 16 / sizeof(T);
+  constexpr short padV = 16 / sizeof(T);
+  constexpr short LDQ_tgp = BD + padQ;
+  constexpr short LDK_tgp = BK + padK;
+  constexpr short LDV_tgp = BV + padV;
+  constexpr short tgp_mem_0 = (BK + padK) * (BD);
+  constexpr short tgp_mem_1 = BK * (BV + padV);
+  constexpr short tgp_mem_s = tgp_mem_0 > tgp_mem_1 ? tgp_mem_0 : tgp_mem_1;
+  constexpr short kThreads = WM * WN * 32;
+  threadgroup T Q_smem[BQ * (BD + padQ)];
+  threadgroup T KV_smem[tgp_mem_s];
+  threadgroup T* Qs = Q_smem;
+  threadgroup T* Ks = KV_smem;
+  threadgroup T* Vs = KV_smem;
+
+  using QBlockLoader = BlockLoaderT<T, BQ, BD, LDQ_tgp, 1, 1, kThreads>;
+  using KBlockLoader = BlockLoaderT<T, BK, BD, 1, LDK_tgp, 0, kThreads>;
+  using VBlockLoader = BlockLoaderT<T, BK, BV, LDV_tgp, 1, 0, kThreads>;
+  QBlockLoader loader_q(Q, q_strides[2], Qs, simd_group_id, simd_lane_id);
+  KBlockLoader loader_k(K, k_strides[2], Ks, simd_group_id, simd_lane_id);
+  VBlockLoader loader_v(V, v_strides[2], Vs, simd_group_id, simd_lane_id);
+
+  const AccumType scale = scale_in * M_LOG2E_F;
+
+  constexpr short kFragSize = 8;
+  using MMAFrag_acc_t = BaseMMAFrag<AccumType, kFragSize, kFragSize>;
+  constexpr int TQ = BQ / (WM * kFragSize);
+  constexpr int TK = BK / kFragSize;
+  constexpr int TDh = BD / kFragSize / WN;
+  constexpr int BDh = BD / WN;
+  constexpr int TVh = BV / (kFragSize * WN);
+  constexpr int BVh = BV / WN;
+
+  MMATile<AccumType, TQ, 1, MMAFrag_acc_t> Qtile;
+  MMATile<AccumType, 1, TK, MMAFrag_acc_t> Ktile;
+  MMATile<AccumType, TQ, TK, MMAFrag_acc_t> Stile;
+  MMATile<AccumType, 1, 1, MMAFrag_acc_t> Vtile;
+  MMATile<AccumType, TQ, TVh, MMAFrag_acc_t> Otile;
+  Otile.clear();
+
+  const short2 simd_coord = MMAFrag_acc_t::get_coord(simd_lane_id);
+  const short sm = simd_coord.y;
+  const short sn = simd_coord.x;
+  const short row_group = simd_group_id / WN;
+  const short d_half = simd_group_id % WN;
+  const short tm = kFragSize * TQ * row_group;
+  const short Qs_offset = (tm + sm) * LDQ_tgp + d_half * BDh + sn;
+  const short Ks_offset = d_half * BDh * LDK_tgp + sm * LDK_tgp + sn;
+  const short Vs_offset = sm * LDV_tgp + d_half * BVh + sn;
+  constexpr short Qs_tile_stride = kFragSize;
+  constexpr short Ks_tile_stride = kFragSize * LDK_tgp;
+
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const bool last_q = !ALIGNED_Q && int(tid.x) == NQ_aligned;
+  if (last_q) {
+    loader_q.load_safe(short2(BD, qL_rem));
+  } else {
+    loader_q.load_unsafe();
+  }
+
+  constexpr short kRowsPT = decltype(Stile)::kRowsPerThread;
+  AccumType max_score[kRowsPT];
+  AccumType sum_score[kRowsPT] = {0};
+  for (short i = 0; i < kRowsPT; ++i) {
+    max_score[i] = Limits<AccumType>::finite_min;
+  }
+""" + _relative_rows("TQ", "int(tid.x) * BQ + tm + sm", "kFragSize") + r"""
+  for (int kb = 0; kb < NK; kb++) {
+    const bool last_k = !ALIGNED_K && kb == NK_aligned;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (last_k) {
+      loader_k.load_safe(short2(BD, kL_rem));
+    } else {
+      loader_k.load_unsafe();
+    }
+
+    Stile.clear();
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    STEEL_PRAGMA_UNROLL
+    for (short dd = 0; dd < TDh; dd++) {
+      simdgroup_barrier(mem_flags::mem_none);
+      Qtile.template load<T, 1, 1, LDQ_tgp, 1>(&Qs[Qs_offset + dd * Qs_tile_stride]);
+      Ktile.template load<T, 1, 1, LDK_tgp, 1>(&Ks[Ks_offset + dd * Ks_tile_stride]);
+      simdgroup_barrier(mem_flags::mem_none);
+      tile_matmad(Stile, Qtile, Ktile, Stile);
+    }
+
+    STEEL_PRAGMA_UNROLL
+    for (short ii = 0; ii < decltype(Stile)::kElemsPerTile; ii++) {
+      Stile.elems()[ii] *= scale;
+    }
+
+    using stile_t = decltype(Stile);
+    if (last_k) {
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < stile_t::kTileRows; i++) {
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < stile_t::kTileCols; j++) {
+          short col_pos = sn + (j * stile_t::kFragCols);
+          STEEL_PRAGMA_UNROLL
+          for (short jj = 0; jj < stile_t::MMAFrag_t::kElemCols; jj++) {
+            if ((col_pos + jj) >= kL_rem) {
+              Stile.frag_at(i, j)[jj] = Limits<AccumType>::finite_min;
+            }
+          }
+        }
+      }
+    }
+
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < stile_t::kTileRows; i++) {
+      const int row_pos = tid.x * BQ + tm + sm + (i * stile_t::kFragRows);
+      STEEL_PRAGMA_UNROLL
+      for (short j = 0; j < stile_t::kTileCols; j++) {
+        const int col_pos = kb * BK + sn + (j * stile_t::kFragCols);
+        STEEL_PRAGMA_UNROLL
+        for (short jj = 0; jj < stile_t::MMAFrag_t::kElemsPerFrag; jj++) {
+          Stile.frag_at(i, j)[jj] += M_LOG2E_F * relative_logit<T, D_REL, REL_EXTENT, SLIDING, HAS_PAD>(
+              rv[i], sink_v[i], proj, proj_strides, row_pos, col_pos + jj, qL, qoff, kL, pad_b, pad_value);
+        }
+      }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (last_k) {
+      loader_v.load_safe(short2(BV, kL_rem));
+    } else {
+      loader_v.load_unsafe();
+    }
+
+    AccumType new_max[kRowsPT];
+    AccumType factor[kRowsPT];
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < kRowsPT; ++i) {
+      new_max[i] = max_score[i];
+    }
+    Stile.template row_reduce<MaxOp>(new_max);
+    Stile.template row_bin_op<ExpSubOp>(new_max);
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < kRowsPT; ++i) {
+      factor[i] = fast::exp2(max_score[i] - new_max[i]);
+    }
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < kRowsPT; ++i) {
+      max_score[i] = new_max[i];
+    }
+    AccumType sum_score_tmp[kRowsPT] = {0};
+    Stile.template row_reduce<SumOp>(sum_score_tmp);
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < kRowsPT; ++i) {
+      sum_score[i] = sum_score[i] * factor[i] + sum_score_tmp[i];
+    }
+    Otile.template row_bin_op<MulOp>(factor);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    STEEL_PRAGMA_UNROLL
+    for (short iq = 0; iq < TQ; iq++) {
+      STEEL_PRAGMA_UNROLL
+      for (short id = 0; id < TVh; id++) {
+        STEEL_PRAGMA_UNROLL
+        for (short ik = 0; ik < TK; ik++) {
+          if constexpr (BD >= 128) {
+            simdgroup_barrier(mem_flags::mem_none);
+          }
+          const short kk = ik * kFragSize;
+          const short dd = id * kFragSize;
+          Vtile.template load<T, 1, 1, LDV_tgp, 1>(&Vs[Vs_offset + kk * LDV_tgp + dd]);
+          if constexpr (BD >= 128) {
+            simdgroup_barrier(mem_flags::mem_none);
+          }
+          MMAFrag_acc_t::mma(Otile.frag_at(iq, id), Stile.frag_at(iq, ik), Vtile.frag_at(0, 0), Otile.frag_at(iq, id));
+        }
+      }
+    }
+    loader_k.next();
+    loader_v.next();
+  }
+
+  Otile.template row_bin_op<DivOp>(sum_score);
+  threadgroup_barrier(mem_flags::mem_none);
+
+  O += (tm + sm) * O_str + d_half * BVh + sn;
+  if (last_q) {
+    auto dst_tile_dims = short2(BVh - sn, qL_rem - (tm + sm));
+    if (dst_tile_dims.x <= 0 || dst_tile_dims.y <= 0)
+      return;
+    Otile.template store_safe<T, 1, 1>(O, O_str, dst_tile_dims);
+  } else {
+    Otile.template store<T, 1, 1>(O, O_str);
+  }
+"""
+
+_RELATIVE_NAX_SOURCE = _RELATIVE_PROLOGUE + r"""
+  const metal::uniform<float> scale2 = make_uniform(scale_in) * make_uniform(1.44269504089f);
+  constexpr short kU = 16;
+  constexpr int TQ = BQ / (WM * WN * kU);
+  constexpr int TD = BD / kU;
+  constexpr int TV = BV / kU;
+  constexpr short TK = BK / kU;
+  using otile_t = NAXTile<AccumType, TQ, TV>;
+  otile_t Otile;
+  Otile.clear();
+
+  const short tm = kU * TQ * simd_group_id;
+  Q += tm * int(q_strides[2]);
+  const short2 simd_coord = otile_t::NAXFrag_t::get_coord();
+  const short sm = simd_coord.y;
+  const short sn = simd_coord.x;
+
+  constexpr short kRowsPT = otile_t::kRowsPerThread;
+  metal::vec<AccumType, kRowsPT> max_score;
+  metal::vec<AccumType, kRowsPT> sum_score{0};
+  STEEL_PRAGMA_UNROLL
+  for (short i = 0; i < kRowsPT; ++i) {
+    max_score[i] = Limits<AccumType>::finite_min;
+  }
+
+  const bool is_last_q = int(tid.x) == NQ_aligned;
+  const short lim_rows_q = qL_rem - tm;
+  const short lim_rows_k = kL_rem;
+""" + _relative_rows("kRowsPT", "int(tid.x) * BQ + tm + sm", "otile_t::kFragRowsJump") + r"""
+  for (int kb = 0; kb < NK; kb++) {
+    const int is_last_k = (kb == NK_aligned);
+    using stile_t = NAXTile<AccumType, TQ, TK>;
+    stile_t Stile;
+    Stile.clear();
+
+    STEEL_PRAGMA_UNROLL
+    for (short iq = 0; iq < TQ; iq++) {
+      STEEL_PRAGMA_UNROLL
+      for (short ik = 0; ik < TK; ik += 2) {
+#pragma clang loop unroll_count(4)
+        for (short id = 0; id < TD; id++) {
+          NAXTile<T, 1, 1> Qtile;
+          NAXTile<T, 2, 1> Ktile;
+          const int Q_load_off = iq * kU * int(q_strides[2]) + id * kU;
+          const int K_load_off = ik * kU * int(k_strides[2]) + id * kU;
+          if (!ALIGNED_Q && is_last_q) {
+            Qtile.load_rows(Q + Q_load_off, int(q_strides[2]), lim_rows_q - iq * kU);
+          } else {
+            Qtile.load(Q + Q_load_off, int(q_strides[2]));
+          }
+          if (!ALIGNED_K && is_last_k) {
+            Ktile.load_rows(K + K_load_off, int(k_strides[2]), lim_rows_k - ik * kU);
+          } else {
+            Ktile.load(K + K_load_off, int(k_strides[2]));
+          }
+          stile_t::NAXFrag_t::mma(
+              Stile.frag_at(iq, ik), Stile.frag_at(iq, ik + 1), Qtile.frag_at(0, 0), metal::false_type{},
+              Ktile.frag_at(0, 0), Ktile.frag_at(1, 0), metal::true_type{});
+        }
+      }
+    }
+
+    STEEL_PRAGMA_UNROLL
+    for (short ii = 0; ii < stile_t::kElemsPerTile; ii++) {
+      Stile.elems()[ii] *= float(scale2);
+    }
+
+    if (!ALIGNED_K && is_last_k) {
+      STEEL_PRAGMA_UNROLL
+      for (short iq = 0; iq < TQ; iq++) {
+        STEEL_PRAGMA_UNROLL
+        for (short ik = 0; ik < TK; ik++) {
+          const short col_pos = ik * kU + sn;
+          thread auto& fg = Stile.frag_at(iq, ik);
+          STEEL_PRAGMA_UNROLL
+          for (short ii = 0; ii < stile_t::kFragThrRows; ii++) {
+            STEEL_PRAGMA_UNROLL
+            for (short jj = 0; jj < stile_t::kFragThrCols; jj++) {
+              const auto loc = ii * stile_t::kFragThrCols + jj;
+              fg[loc] = ((col_pos + jj) < kL_rem) ? fg[loc] : Limits<AccumType>::finite_min;
+            }
+          }
+        }
+      }
+    }
+
+    STEEL_PRAGMA_UNROLL
+    for (short iq = 0; iq < TQ; iq++) {
+      STEEL_PRAGMA_UNROLL
+      for (short ik = 0; ik < TK; ik++) {
+        thread auto& fg = Stile.frag_at(iq, ik);
+        STEEL_PRAGMA_UNROLL
+        for (short ii = 0; ii < stile_t::kFragThrRows; ii++) {
+          const int row = int(tid.x) * BQ + tm + iq * kU + sm + ii * stile_t::kFragRowsJump;
+          STEEL_PRAGMA_UNROLL
+          for (short jj = 0; jj < stile_t::kFragThrCols; jj++) {
+            fg[ii * stile_t::kFragThrCols + jj] += M_LOG2E_F * relative_logit<T, D_REL, REL_EXTENT, SLIDING, HAS_PAD>(
+                rv[iq * stile_t::kFragThrRows + ii], sink_v[iq * stile_t::kFragThrRows + ii], proj, proj_strides,
+                row, kb * BK + ik * kU + sn + jj, qL, qoff, kL, pad_b, pad_value);
+          }
+        }
+      }
+    }
+
+    metal::vec<AccumType, kRowsPT> new_max;
+    metal::vec<AccumType, kRowsPT> factor;
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < kRowsPT; ++i) {
+      new_max[i] = max_score[i];
+    }
+    Stile.template row_reduce<MaxOp>(new_max);
+    Stile.template row_bin_op<ExpSubOp>(new_max);
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < kRowsPT; ++i) {
+      factor[i] = fast::exp2(max_score[i] - new_max[i]);
+      max_score[i] = new_max[i];
+    }
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < kRowsPT; ++i) {
+      sum_score[i] = sum_score[i] * factor[i];
+    }
+    Stile.template row_reduce<SumOp>(sum_score);
+    Otile.template row_bin_op<MulOp>(factor);
+    simdgroup_barrier(mem_flags::mem_none);
+
+    STEEL_PRAGMA_UNROLL
+    for (short iq = 0; iq < TQ; iq++) {
+      STEEL_PRAGMA_UNROLL
+      for (short id = 0; id < TV; id += 2) {
+        if constexpr (BV == 128) {
+          if (id == 4) {
+            threadgroup_barrier(mem_flags::mem_none);
+          }
+        }
+        STEEL_PRAGMA_UNROLL
+        for (short ik = 0; ik < TK; ik++) {
+          NAXTile<T, 1, 2> Vtile;
+          const int V_load_off = ik * kU * int(v_strides[2]) + id * kU;
+          if (!ALIGNED_K && is_last_k) {
+            Vtile.load_rows(V + V_load_off, int(v_strides[2]), lim_rows_k - ik * kU);
+          } else {
+            Vtile.load(V + V_load_off, int(v_strides[2]));
+          }
+          otile_t::NAXFrag_t::mma(
+              Otile.frag_at(iq, id), Otile.frag_at(iq, id + 1), Stile.frag_at(iq, ik), metal::false_type{},
+              Vtile.frag_at(0, 0), Vtile.frag_at(0, 1), metal::false_type{});
+        }
+      }
+    }
+    K += BK * int(k_strides[2]);
+    V += BK * int(v_strides[2]);
+  }
+
+  threadgroup_barrier(mem_flags::mem_none);
+  metal::vec<AccumType, kRowsPT> rcp;
+  STEEL_PRAGMA_UNROLL
+  for (short i = 0; i < kRowsPT; ++i) {
+    rcp[i] = 1.f / sum_score[i];
+  }
+  Otile.template row_bin_op<MulOp>(rcp);
+
+  O += tm * int(O_str);
+  if (!ALIGNED_Q && is_last_q) {
+    if (lim_rows_q <= 0)
+      return;
+    Otile.store_rows(O, int(O_str), lim_rows_q);
+  } else {
+    Otile.store(O, int(O_str));
+  }
+"""
+
+class _RelativeFamily(NamedTuple):
+    reference: str  # the installed mlx header whose kernel the body transcribes
+    entry: str
+    source: str
+    pin: str  # sha256 prefix of that header with its includes inlined; changed headers stay on stock
+
+
+_RELATIVE_FAMILIES = {
+    "steel": _RelativeFamily("steel/attn/kernels/steel_attention.h", "attention", _RELATIVE_STEEL_SOURCE,
+                             "0286a619def8d4e2"),
+    "nax": _RelativeFamily("steel/attn/kernels/steel_attention_nax.h", "attention_nax", _RELATIVE_NAX_SOURCE,
+                           "8bd82e3c7c3b892a"),
+}
+# mlx serves 8 query rows or fewer with its vector kernels, which are not transcribed.
+_RELATIVE_MIN_ROWS = 9
+_RELATIVE_HEAD_DIMS = frozenset((64, 96, 128))  # full-attention widths both families instantiate
+_RELATIVE_MAX_D_REL = 32  # the per-thread relative rows held in registers
+# mlx binds an input under this many elements as constant memory, which its kernel and library names record.
+_MLX_CONSTANT_ELEMENTS = 8
+
+
+class RelativeRoute(NamedTuple):
+    family: str
+    dtype: mx.Dtype
+    block_q: int
+    block_k: int
+    head_dim: int
+    d_rel: int
+    extent: int
+    sliding: int
+    align_q: bool
+    align_k: bool
+    padded: bool
+    constant: tuple  # names of the kernel inputs mlx binds as constant memory
+
+
+@functools.cache
+def _relative_kernel(family):
+    from .nax import _mlx_kernel_header
+
+    reference, entry, source, pin = _RELATIVE_FAMILIES[family]
+    full, header = _mlx_kernel_header(reference), _mlx_kernel_header(reference, entry)
+    if not (full and header) or hashlib.sha256(full.encode()).hexdigest()[:16] != pin:
+        return None
+    return mx.fast.metal_kernel(
+        name = f"unsloth_relative_attention_{family}",
+        input_names = ["q", "k", "v", "rel", "proj", "sink", "pad", "pad_value", "geo", "scale_in"],
+        output_names = ["out"], header = header + _RELATIVE_COMMON, source = source,
+    )
+
+
+def relative_attention_route(queries, keys, values, rel, proj, sinks, sliding, extent, left_padding):
+    """The dispatch class under which `relative_attention` reproduces mlx's full-attention kernel on inkling2's
+    proven banded mask with its sink column appended, or None. `keys`/`values` hold the zero sink row last."""
+    B, H, L, D = queries.shape
+    S, dtype, d_rel, kv_heads = keys.shape[2], queries.dtype, rel.shape[3], keys.shape[1]
+    # Shapes mlx's attention rejects, or serves with another kernel, keep the native call. FP32's kernel follows
+    # MLX_ENABLE_TF32, which mx.config can change between building this graph and evaluating it.
+    if not (L >= _RELATIVE_MIN_ROWS and D in _RELATIVE_HEAD_DIMS and dtype == mx.bfloat16
+            and keys.shape == values.shape == (B, kv_heads, S, D) and H % kv_heads == 0
+            and keys.dtype == values.dtype == rel.dtype == proj.dtype == sinks.dtype == dtype
+            and d_rel <= _RELATIVE_MAX_D_REL and (left_padding is None or left_padding.dtype == mx.int32)):
+        return None
+    nax = _stock_runs_nax()
+    block_q, block_k = (64, 32) if nax else (32, 32 if D < 128 else 16)
+    # mlx compiles a library per template, input dtype and constant-memory input; the rest follow from the fields above.
+    operands = {"q": queries, "k": keys, "v": values, "rel": rel, "proj": proj, "sink": sinks, "pad": left_padding}
+    constant = tuple(name for name, a in operands.items() if a is not None and a.size < _MLX_CONSTANT_ELEMENTS)
+    return RelativeRoute("nax" if nax else "steel", dtype, block_q, block_k, D, d_rel, extent, sliding,
+                         L % block_q == 0, S % block_k == 0, left_padding is not None, constant)
+
+
+def relative_attention(route, queries, keys, values, rel, proj, sinks, left_padding, scale, offset):
+    """`mx.fast.scaled_dot_product_attention(queries, keys, values, scale=scale, mask=mask)` for the mask inkling2
+    builds from `rel`/`proj` at query offset `offset` plus the `sinks`
+    column, without that mask, on a `relative_attention_route` call.
+    mlx copies any operand that is not row-contiguous, so one dispatch class has one memory layout."""
+    kernel = _relative_kernel(route.family)
+    if kernel is None:
+        return None
+    B, H, L, _ = queries.shape
+    S, bq, bk = keys.shape[2], route.block_q, route.block_k
+    geo = mx.array([L, S, H // keys.shape[1], -(-S // bk), L // bq, S // bk, L % bq, S % bk, H, offset], mx.int32)
+    return kernel(
+        # Without padding the kernel never reads `pad`, so `geo` fills that slot.
+        inputs = [queries, keys, values, rel, proj, sinks, left_padding if route.padded else geo,
+                  mx.array(-1e30, route.dtype), geo, mx.array(scale, mx.float32)],
+        template = [("T", route.dtype), ("BQ", bq), ("BK", bk), ("BD", route.head_dim), ("BV", route.head_dim),
+                    ("WM", 4), ("WN", 1), ("D_REL", route.d_rel), ("REL_EXTENT", route.extent),
+                    ("SLIDING", route.sliding), ("ALIGNED_Q", route.align_q), ("ALIGNED_K", route.align_k),
+                    ("HAS_PAD", route.padded)],
+        grid = (-(-L // bq) * 32, H * 4, B), threadgroup = (32, 4, 1),
+        output_shapes = [(B, L, H, route.head_dim)], output_dtypes = [route.dtype],
+    )[0].transpose(0, 2, 1, 3)

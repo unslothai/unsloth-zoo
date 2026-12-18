@@ -3356,6 +3356,12 @@ def _get_gemma4_bnb_skip_module_aliases(quantization_config):
 pass
 
 
+def _quantization_config_as_dict(quantization_config):
+    if quantization_config is None or isinstance(quantization_config, dict): return quantization_config
+    to_dict = getattr(quantization_config, "to_dict", None)
+    return to_dict() if callable(to_dict) else quantization_config
+
+
 def get_vllm_state_dict(
     llm,
     return_state_dict = False,
@@ -4463,7 +4469,7 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
         quant_state_dict, layer_names, flattened_vision_towers = align_vision_tower_names(
             new_model, quant_state_dict, layer_names,
         )
-    quantization_config = getattr(config, "quantization_config", {})
+    quantization_config = _quantization_config_as_dict(getattr(config, "quantization_config", {}))
     quant_method = get_quant_type(config)
     kwargs = dict()
     row_fp8_config = False
@@ -5200,7 +5206,7 @@ def determine_max_lora_rank(lora_rank = 16):
             return max_lora_rank
     raise RuntimeError(
         f"Unsloth: vLLM does not support LoRA ranks of {lora_rank}.\n"\
-        "Only `{possible_max_ranks}` is supported."
+        f"Only `{possible_max_ranks}` is supported."
     )
 pass
 

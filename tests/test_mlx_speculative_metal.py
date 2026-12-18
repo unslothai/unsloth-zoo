@@ -573,7 +573,7 @@ def test_a_verify_block_runs_its_rows_together_and_matches_one_token_decode_step
     mx.eval(lm(mx.array([ids[0][:24]]), cache = cache).logits)
     block, calls = mx.array([ids[0][24:35]]), []
     kernel = matmul.qmv_rows
-    kind = lambda inputs, staged: "prepared" if inputs is not None else "staged" if staged else "inline"
+    kind = lambda inputs = None, staged = False: "prepared" if inputs is not None else "staged" if staged else "inline"
     monkeypatch.setattr(matmul, "qmv_rows", lambda x, *args: calls.append((*x.shape, kind(*args[5:]))) or kernel(x, *args))
     matmul.compile_qmv_rows.cache_clear()
     monkeypatch.setattr(inference, "_QMV_ROWS_LAYOUTS", {})
@@ -1604,12 +1604,28 @@ def test_a_tree_round_verifies_the_width_its_budget_sizes_from_its_lattice_and_k
     assert all(sorted(nodes[rank - 1][1] for rank in ranks) == list(range(1, len(ranks) + 1)) for nodes, (_, ranks) in zip(seen, observed))
 
 
-def test_load_warms_pending_and_empty_sliding_history():
-    from unsloth_zoo.mlx.speculative import _warm_draft_depths
-    seen, row = [], SimpleNamespace(features = [])
+@pytest.mark.parametrize("context_rows, contexts", [(None, [1]), (12, [1, 12]), (8192, [1, 4096])])
+def test_load_warms_pending_and_empty_sliding_history(context_rows, contexts, monkeypatch):
+    from mlx_vlm.models import cache
+    from unsloth_zoo.mlx import generate, inference, speculative as S
+
+    monkeypatch.setattr(inference, "_verify_nax_gpu", lambda: True)
+    monkeypatch.setattr(inference, "fast_verify_enabled", lambda model: True)
+    monkeypatch.setattr(inference, "lane_tile_rows", lambda model: 0)
+    monkeypatch.setattr(generate, "generation_mode", lambda *args, **kwargs: contextlib.nullcontext())
+    monkeypatch.setattr(cache, "make_prompt_cache", lambda model: [])
+    seen, starts, row = [], [], SimpleNamespace(features = [])
     block = lambda r, n: seen.append((n, bool(r.features))) or r.features.clear() or mx.array(n)
-    _warm_draft_depths(Mock(context_rows = 12, start = lambda *a: (row, []), _block = block), [1], mx.zeros((1, 3, 8)), 2, 3, False)
-    assert seen[-6:] == [(n, pending) for n in range(1, 4) for pending in (True, False)]
+    start = lambda prompt, hidden, pending: starts.append(hidden.shape[1]) or (row, [])
+    drafter = SimpleNamespace(context_rows = context_rows, start = start, _block = block, capture = {},
+                              max_depth = 3, trained_depth = 3, extended_depth = 3, sized_trees = False)
+    lm = Mock(return_value = SimpleNamespace(logits = mx.zeros((1, 1, 8)), hidden_states = [mx.zeros((1, 3, 8))]))
+    lm._unsloth_warm_drafter = lambda: drafter
+    monkeypatch.setattr(S, "SpeculativeEngine", lambda *args: Mock(_exact = True, lm = lm, controller = args[1],
+                                                                  _stream = mx.default_stream(mx.gpu), _round = lambda *a: None))
+    S.warm_speculative_rounds(SimpleNamespace(language_model = lm))
+    assert starts == contexts and seen[:3] == [(n, False) for n in range(1, 4)]
+    assert seen[3:] == ([(n, pending) for n in range(1, 4) for pending in (True, False)] if context_rows else [])
 
 
 def test_load_warms_the_tree_widths_of_a_target_whose_rows_match_their_paths(qwen_4bit, monkeypatch):
@@ -2412,9 +2428,9 @@ def test_batched_qwen4_decode_rows_run_the_plain_moe_bit_for_bit(monkeypatch):
     assert mx.array_equal(mx.concatenate(alone).view(mx.uint16), batched.view(mx.uint16))
 
 
-@pytest.mark.parametrize("width, seqs, tree, trim, simd, scopes, training, outer, mode, raised", [(4, 1, 0, 0, 1, 1, 0, 0, 2, 1), (5, 1, 0, 0, 1, 1, 0, 0, 0, 0), (2, 2, 0, 0, 1, 1, 0, 0, 2, 1), (3, 2, 0, 0, 1, 1, 0, 0, 0, 0), (2, 1, 2, 0, 1, 1, 0, 0, 0, 0), (3, 1, 0, 1, 1, 1, 0, 0, 0, 1), (4, 1, 0, 0, 0, 1, 0, 0, 0, 0),
+@pytest.mark.parametrize("width, seqs, tree, trim, simd, scopes, training, outer, mode, raised", [(4, 1, 0, 0, 1, 1, 0, 0, 2, 1), (5, 1, 0, 0, 1, 1, 0, 0, 0, 0), (2, 2, 0, 0, 1, 1, 0, 0, 2, 1), (3, 2, 0, 0, 1, 1, 0, 0, 0, 0), (2, 1, 2, 0, 1, 1, 0, 0, 0, 0), (3, 1, 0, 1, 1, 1, 0, 0, 0, 1), (4, 1, 0, 0, 0, 1, 0, 0, 0, 1),
                                                                                                      (4, 1, 0, 0, 1, 0, 0, 0, 0, 0), (4, 1, 0, 0, 1, 2, 0, 0, 0, 1), (4, 1, 0, 0, 1, 3, 0, 0, 0, 0), (4, 1, 0, 0, 1, 1, 1, 0, 0, 0), (4, 1, 0, 0, 1, 1, 0, 1000, 0, 1), (4, 1, 0, 0, 1, 1, 0, 0, 1, 1)])
-def test_narrow_fast_verify_rounds_take_larger_command_buffers_on_simd_matrix_gpus(width, seqs, tree, trim, simd, scopes, training, outer, mode, raised):
+def test_narrow_fast_verify_rounds_take_larger_command_buffers(width, seqs, tree, trim, simd, scopes, training, outer, mode, raised):
     # Fast Verify is asked for and covering, but runs only under the lane scope as installed (scopes 1, 2) at step time, whatever the drafter's flag (set only without it); an adaptive round drafts 8 wide and is trimmed to `width`; mode 0 swaps a cache entry in the verify, 1 raises in it, 2 accepts and fails in the commit.
     I, S, seen = importlib.import_module("unsloth_zoo.mlx.inference"), importlib.import_module("unsloth_zoo.mlx.speculative"), []
     limits, plan = lambda: tuple(map(S._mlx_buffer_setting, ("MLX_MAX_OPS_PER_BUFFER", "MLX_MAX_MB_PER_BUFFER"))), S.RoundPlan("round", rows = (S.RowPlan("draft", 7),), trim = True) if trim else S.RoundPlan("round", rows = (S.RowPlan("copy", width - 1),) * seqs, tree = tree)
@@ -2425,6 +2441,27 @@ def test_narrow_fast_verify_rounds_take_larger_command_buffers_on_simd_matrix_gp
                            (mx.zeros(inputs.shape + (1,)), None, SimpleNamespace(abort = lambda: mode or seen.append(limits()), validate = lambda p: None, commit = lambda p: seen.append(limits()) or 1 / 0)))
     with patch.object(I, "_simd_matrix_gpu", lambda: simd), mx.config.scoped_update(MLX_MAX_OPS_PER_BUFFER = outer, MLX_MAX_MB_PER_BUFFER = outer) if outer else contextlib.nullcontext(): before = (limits(), pytest.raises(ZeroDivisionError, list, engine.step()) if mode else list(engine.step()), limits())
     assert before[0] == before[2] and engine._round_budget is None and seen == [(width * seqs, limit := tuple(max(x, 400) for x in before[0]) if raised else before[0]), limit][: 0 if tree else 2 - (mode == 1)]
+
+
+def test_fast_verify_round_limits_cover_one_invariant_reply(monkeypatch):
+    from unsloth_zoo.mlx import inference, speculative as s
+
+    names = ("MLX_MAX_OPS_PER_BUFFER", "MLX_MAX_MB_PER_BUFFER")
+    def limits():
+        return tuple(map(s._mlx_buffer_setting, names))
+
+    engine = object.__new__(s.SpeculativeEngine)
+    engine.lm = SimpleNamespace()
+    engine._tree_round = lambda *_: limits()
+    for fast, nax, invariant, n in ((1, 1, 1, 1), (0, 1, 1, 1), (1, 0, 1, 1), (1, 1, 0, 1), (1, 1, 1, 2)):
+        monkeypatch.setattr(inference, "_verify_nax_gpu", lambda: nax)
+        monkeypatch.setattr(inference, "_fast_verify_held", lambda lm: fast)
+        engine._invariant, engine._rows = invariant, [None] * n
+        with mx.config.scoped_update(MLX_MAX_OPS_PER_BUFFER = 50, MLX_MAX_MB_PER_BUFFER = 256):
+            with contextlib.ExitStack() as engine._round_budget:
+                observed = engine._round(s.RoundPlan("round", tree = 8), [])
+                assert observed == ((512, 4096) if fast and invariant and n == 1 else (50, 256))
+            assert limits() == (50, 256)
 
 
 @pytest.mark.parametrize("simd_matrix", [True, False])
@@ -3105,16 +3142,22 @@ def test_resident_ple_lookup_serves_the_stock_rows_of_a_layout_it_cannot_read(qw
     assert lookups.call_count == (layout != "strided")
 
 
-def test_staged_submit_window_opens_on_every_known_gpu(monkeypatch):
+def test_staged_submit_window_requires_the_validated_metal_runtime_and_async_eval(monkeypatch):
     from unsloth_zoo.mlx import inference
     window = inference._staged_submit_window.__wrapped__
-    if window() == 0:
-        pytest.skip("the submit window needs MLX 0.32.5 on a known Apple GPU")
-    for tensor_units in (False, True):
-        monkeypatch.setattr(inference.nax, "_nax_gpu", lambda: tensor_units)
-        assert window() == inference._STAGED_SUBMIT_ROOTS
-    monkeypatch.setattr(inference.nax, "_gpu_generation", lambda: None)
-    assert window() == 0
+    monkeypatch.setattr(inference.nax, "_gpu_generation", lambda: pytest.fail("submission is independent of GPU generation"))
+    for version, metal, submit, enabled in [
+        ("0.32.5", True, mx.async_eval, True),
+        ("0.32.6", True, mx.async_eval, False),
+        ("0.32.5", False, mx.async_eval, False),
+        ("0.32.5", True, None, False),
+        ("0.32.5", True, object(), False),
+    ]:
+        with monkeypatch.context() as patch:
+            patch.setattr(mx, "__version__", version)
+            patch.setattr(mx.metal, "is_available", lambda: metal)
+            patch.setattr(mx, "async_eval", submit)
+            assert window() == (inference._STAGED_SUBMIT_ROOTS if enabled else 0)
     bound = inference._STAGED_FORWARD_ROWS
     assert [inference._staged_forward_rows(mx.zeros((1, n), mx.int32)) for n in (bound, bound + 1)] == [bound, 0]
 
@@ -6177,13 +6220,17 @@ def test_normalized_tree_argmax_keeps_rounded_ties_and_masked_rows(monkeypatch):
         assert _bits(inference._normalized_tree_argmax(x), target)
         assert inference._normalized_tree_argmax(x[:, :65536]) is not None
     assert all(inference._normalized_tree_argmax(y) is None for y in (x[:, :1024], x.astype(mx.float16)))
+    with monkeypatch.context() as patch:
+        patch.setattr(mx, "default_device", lambda: mx.cpu)
+        assert inference._normalized_tree_argmax(x) is None
     engine = object.__new__(speculative.SpeculativeEngine)
-    for invariant, nax, fast, greedy, normalizes in itertools.product((False, True), repeat = 5):
+    monkeypatch.setattr(inference, "_verify_nax_gpu", lambda: False)
+    for invariant, metal, fast, greedy, normalizes in itertools.product((False, True), repeat = 5):
         engine._invariant, engine.lm = invariant, SimpleNamespace()
-        monkeypatch.setattr(inference, "_verify_nax_gpu", lambda n = nax: n)
+        monkeypatch.setattr(mx.metal, "is_available", lambda m = metal: m)
         monkeypatch.setattr(inference, "_fast_verify_held", lambda _, f = fast: f)
         row = SimpleNamespace(greedy = greedy, normalizes = normalizes)
-        assert (engine._greedy_tree_target(row, x) is not None) == (invariant and nax and fast and greedy and normalizes)
+        assert (engine._greedy_tree_target(row, x) is not None) == (invariant and metal and fast and greedy and normalizes)
 
 
 def test_fused_gdn_reads_split_windows():

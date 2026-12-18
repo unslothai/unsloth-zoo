@@ -859,6 +859,7 @@ def test_decode_fills_are_advised_past_the_small_limit_where_the_load_timed_it_f
     monkeypatch.setattr(zoo_offload, "read_ranges", lambda jobs, alongside = (): (reads.append(len(jobs)), read(jobs, alongside)))
     monkeypatch.setattr(zoo_offload, "_advise", lambda *args: advised.append(args[1]) or advise(*args))
     monkeypatch.setattr(zoo_offload.fcntl, "fcntl", lambda *args: advised.append(args))
+    monkeypatch.setattr(zoo_offload, "_SERIAL_READS", 2)
     rows = iter(range(11, 1000, 29))
     for preferred, decode, staging, misses, pool in ((True, True, True, 5, False), (True, True, True, 6, False),
                                                      (True, True, True, 7, True), (True, False, True, 5, True),
@@ -877,12 +878,39 @@ def test_decode_fills_are_advised_past_the_small_limit_where_the_load_timed_it_f
             zoo_offload.STAGED_FILLS.fills = zoo_offload.STAGED_FILLS.decode = None
         np.testing.assert_array_equal(_bits(looked_up), _bits(module(ids)))
         table._planes.join()
-        expected = [(t.store.fd(t._first_path), 44, zoo_offload.struct.pack("qi4x", f.offset + (i - start) * f.row_bytes, f.row_bytes))
+        expected = [(t.cached_fd if not j else f.fd, 44, zoo_offload.struct.pack("qi4x", f.offset + (i - start) * f.row_bytes, f.row_bytes))
                     for i in ids.tolist()[0] for t, start in zip(table._tables, table._offsets)
-                    if start <= i < start + t.rows for f in t.fields[:1]]
-        assert advised == expected if misses == 6 else not any(isinstance(a, tuple) for a in advised)
+                    if start <= i < start + t.rows for j, f in enumerate(t.fields)]
+        assert advised == expected if preferred and decode and staging and 2 < misses <= 6 else not any(isinstance(a, tuple) for a in advised)
         assert (sum(reads) > 0, len(advised) > 0) == (pool, not pool), (preferred, decode, staging, misses)
         reads.clear(), advised.clear()
+
+
+def test_decode_advises_each_quantization_field_where_calibrated(tmp_path, monkeypatch):
+    from unsloth_zoo.mlx import nax
+
+    _skip_without_uncached_reads(tmp_path)
+    name, module = _table("sharded_quantized")
+    monkeypatch.setattr(zoo_offload, "_in_core", lambda *args: True)
+    ids = np.array([11, 401, 999, 22, 35, 300, 507, 95, 603])
+    for tensor_units, calibrated in ((True, True), (False, True), (True, False), (False, False)):
+        monkeypatch.setattr(nax, "_nax_gpu", lambda: tensor_units)
+        monkeypatch.setattr(zoo_offload, "_prefers_advised", lambda tables: calibrated)
+        model = _lazy_copy(lambda: _holder(name, module), str(tmp_path))
+        offload_ple(model, str(tmp_path), 1.0)
+        table = _site(model, name)
+        for decode, count in ((True, 8), (False, 9), (True, 9)):
+            table._cache.ids.fill(-1)
+            calls = []
+            shards = np.searchsorted(table._offsets[1:], ids[:count], side = "right")
+            rows = ids[:count] - table._offsets[shards]
+            with monkeypatch.context() as patch:
+                patch.setattr(zoo_offload.fcntl, "fcntl", lambda *args: calls.append(args))
+                table._read(shards, rows, table._tables[0].buffers(count), decode)
+            expected = [(t.store.fd(t._first_path) if not j else f.fd, 44,
+                         zoo_offload.struct.pack("qi4x", f.offset + r * f.row_bytes, f.row_bytes))
+                        for k, r in zip(shards, rows) for t in [table._tables[k]] for j, f in enumerate(t.fields)]
+            assert calls == (expected if calibrated and decode and count > 8 else [])
 
 
 def test_prefetched_rows_are_looked_up_from_the_row_cache(tmp_path, monkeypatch):

@@ -472,14 +472,18 @@ def test_lookup_compiles_fullgraph_without_recompiles(bf16_table):
         assert torch.equal(fn(ids, torch.ones(2, n, 20)), F.embedding(ids, full.float()))
 
 
-def test_lookup_cast_after_compile_recompiles_with_the_new_dtype(bf16_table):
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+def test_lookup_cast_after_compile_recompiles_with_the_new_dtype(bf16_table, backend):
     # The table owns no tensor, so only the op's own arguments can tell a compiled graph its dtype changed.
     from torch._dynamo.testing import CompileCounterWithBackend
+    if backend == "inductor":
+        from _cpu_compiler_skip import skip_without_cpu_inductor
+        skip_without_cpu_inductor()
     index, names, full = bf16_table
     emb = UnslothFrozenTableEmbedding(full.shape[0], 20, dtype=torch.float32)
     emb.bind(FrozenTableStore.from_checkpoint(index, {"weight": names}, mode="disk"))
     torch._dynamo.reset()
-    counter = CompileCounterWithBackend("inductor")
+    counter = CompileCounterWithBackend(backend)
     fn = torch.compile(lambda ids: emb(ids) * 1.5, fullgraph=True, backend=counter, dynamic=True)
     ids = torch.randint(0, full.shape[0], (2, 7))
     torch.testing.assert_close(fn(ids), F.embedding(ids, full.float()) * 1.5)

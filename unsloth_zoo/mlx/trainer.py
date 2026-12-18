@@ -1380,8 +1380,8 @@ def _prune_stale_checkpoints(output_dir, save_total_limit, keep_step=None):
     # Protected entry goes last before slicing (as HF); else save_total_limit + 1 dirs survive.
     protected = None if keep_step is None else int(keep_step)
     limit = save_total_limit
-    if limit == 1 and protected is not None:
-        # HF raises the limit to 2 here so the best and the latest both survive.
+    if limit == 1 and protected is not None and protected != checkpoints[-1][0]:
+        # HF raises the limit to 2 here so the best and the latest both survive; one when they are the same.
         limit = 2
     ordered = [child for step, child in checkpoints if step != protected]
     ordered += [child for step, child in checkpoints if step == protected]
@@ -4973,8 +4973,13 @@ class MLXTrainer:
         if "wandb" in targets:
             try:
                 import wandb
+                # run_name defaults to output_dir; leave wandb to name the run then.
+                run_name = getattr(self.args, "run_name", None)
+                if run_name == getattr(self.args, "output_dir", None):
+                    run_name = None
                 wandb_run = wandb.init(
                     project=os.environ.get("WANDB_PROJECT", "unsloth-mlx"),
+                    name=run_name,
                     config={k: v for k, v in vars(self.args).items()
                             if not k.startswith("_")},
                 )
@@ -4994,7 +4999,8 @@ class MLXTrainer:
             if SummaryWriter is not None:
                 try:
                     tb_writer = SummaryWriter(
-                        log_dir=os.path.join(self.args.output_dir, "runs"))
+                        log_dir=getattr(self.args, "logging_dir", None)
+                        or os.path.join(self.args.output_dir, "runs"))
                 except Exception as e:
                     print(f"Unsloth: tensorboard init failed: {e}")
                     tb_writer = None
