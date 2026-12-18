@@ -214,7 +214,7 @@ def test_production_caller_takes_the_default(monkeypatch):
     monkeypatch.delenv("UNSLOTH_MOE_NF4_AUTO_MAX_ROWS", raising = False)
     monkeypatch.setattr(ng, "is_rocm_torch", lambda t = None: False)
     monkeypatch.setattr(mu, "_base_is_recomputable", lambda s: True)
-    monkeypatch.setattr(mu, "_expert_cache_module", lambda: None)
+    monkeypatch.setattr(mu, "_expert_cache_module", lambda *a: None)
     seen = []
     monkeypatch.setattr(ng, "maybe_nf4_grouped_mm", lambda inputs, *a, **k: seen.append(inputs.shape[0]) or "fused")
 
@@ -339,7 +339,7 @@ def test_fp4_stacks_skip_the_nf4_row_cap(monkeypatch):
     monkeypatch.delenv("UNSLOTH_MOE_NF4_FUSED", raising = False)
     monkeypatch.setattr(ng, "is_rocm_torch", lambda t = None: False)
     monkeypatch.setattr(mu, "_base_is_recomputable", lambda s: True)
-    monkeypatch.setattr(mu, "_expert_cache_module", lambda: None)
+    monkeypatch.setattr(mu, "_expert_cache_module", lambda *a: None)
     _cap(monkeypatch, (12, 0))
     asked = []
     monkeypatch.setattr(ng, "nf4_auto_fused", lambda *a: asked.append(a) or True)
