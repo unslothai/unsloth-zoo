@@ -532,9 +532,15 @@ def _raise_on_kept_adapter_mismatch(modules, lora_config):
         lora_config["rank"], float(lora_config["scale"]), lora_config["use_dora"],
         float(lora_config["dropout"] or 0.0),
     )
-    if any(
-        (rank is not None and rank != requested[0])
-        or (scale is not None and not math.isclose(scale, requested[1], rel_tol=1e-5))
+    def same_rank_scale(rank, scale):
+        return ((rank is None or rank == requested[0])
+                and (scale is None or math.isclose(scale, requested[1], rel_tol=1e-5)))
+
+    # An imported adapter with rank_pattern / alpha_pattern keeps several (r, scale) pairs; the request names the
+    # top-level one, so it need only match one of them.
+    mixed = len({(rank, scale) for rank, scale, _dora, _dropout in kept}) > 1
+    if (mixed and not any(same_rank_scale(rank, scale) for rank, scale, _dora, _dropout in kept)) or any(
+        (not mixed and not same_rank_scale(rank, scale))
         or dora != requested[2]
         or (dropout is not None and not math.isclose(dropout, requested[3], abs_tol=1e-6))
         for rank, scale, dora, dropout in kept
@@ -11528,8 +11534,15 @@ class FastMLXModel:
                     for name in _uncovered_targets([module], None)
                 ]
                 vision_path = vision_path if train_vision else None
-                for flag, path in ((vision_flag, vision_path), ("train_projector", projector[0][2] if projector else None)):
-                    if path and not any(name == path or name.startswith(f"{path}.") for name, _module in kept):
+                # By identity: a tower read through a property is registered under another name.
+                kept_ids = {id(module) for _name, module in kept}
+                for flag, path, group in (
+                    (vision_flag, vision_path, vision_module if vision_path else None),
+                    ("train_projector", projector[0][2] if projector else None, projector[0][3] if projector else None),
+                ):
+                    if group is not None and not any(
+                        id(module) in kept_ids for _name, module in group.named_modules()
+                    ):
                         missing.append(f"{flag} ({path})")
                 if train_vision and vision_module is not None and (explicit or targets_defaulted):
                     # The tower pass adapts each named (or, by default, each role-selected) projection.
@@ -11558,6 +11571,19 @@ class FastMLXModel:
             if ((explicit or targets_defaulted) and matched == 0 and not _cpt_lm_head_keys and not _cpt_full_specs
                     and (finetune_language_layers or train_vision or train_projector)):
                 _raise_no_lora_targets(target_modules, model, _requested_target_modules)
+            if (not (finetune_language_layers or train_vision or train_projector)
+                    and not _cpt_full_specs and not _cpt_lm_head_keys):
+                if is_vlm:
+                    raise ValueError(
+                        "Unsloth: no trainable LoRA targets — every layer-group flag is off "
+                        "(finetune_language_layers=False, finetune_vision_layers=False, train_projector=False). "
+                        "Enable at least one."
+                    )
+                warnings.warn(
+                    "Unsloth: finetune_language_layers=False on a text-only model — no LoRA will be "
+                    "trained; the model has no trainable parameters.",
+                    stacklevel=2,
+                )
             if missing:
                 raise TypeError(
                     "Unsloth: Your model already has LoRA adapters. Your new parameters are different. "
@@ -11592,8 +11618,10 @@ class FastMLXModel:
             import mlx.utils
             trained_before = {k for k, _v in mlx.utils.tree_flatten(model.trainable_parameters())}
             model.freeze()
-            model.unfreeze(keys=["lora_a", "lora_b"], strict=False)
-            _unfreeze_dora_magnitudes(model)
+            # Every group flag off trains no adapter, as a fresh text-only call adds none.
+            if finetune_language_layers or train_vision or train_projector or _cpt_lm_head_keys:
+                model.unfreeze(keys=["lora_a", "lora_b"], strict=False)
+                _unfreeze_dora_magnitudes(model)
             _unfreeze_full_modules(_cpt_full_specs)
             modules = dict(model.named_modules())
             # Earlier full modules and reloaded auxiliary tensors keep their own trainability: a frozen snapshot

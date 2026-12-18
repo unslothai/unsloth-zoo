@@ -351,3 +351,14 @@ def test_kept_float16_adapters_leave_a_float32_base_embedding_float32():
     model._unsloth_full_state_modules = {"model.embed_tokens": "modules_to_save"}
     model = _peft(model)
     assert model.model.embed_tokens(mx.array([[1]])).dtype == mx.float32
+
+
+def test_reloaded_adapters_with_per_module_ranks_accept_the_top_level_settings():
+    from mlx_lm.tuner.lora import LoRALinear
+
+    model = _as_reloaded(_peft(llama.Model(llama.ModelArgs(**ARGS)), lora_alpha=16))
+    attn = model.model.layers[0].self_attn
+    attn.v_proj = LoRALinear.from_base(attn.v_proj.linear, r=8, scale=2.0)
+    _peft(model, lora_alpha=16)
+    with pytest.raises(TypeError, match="already has LoRA adapters"):
+        FastMLXModel.get_peft_model(model, r=2, lora_alpha=16, use_gradient_checkpointing=False)

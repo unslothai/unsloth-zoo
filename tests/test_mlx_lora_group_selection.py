@@ -859,3 +859,29 @@ def test_kept_single_projection_tower_accepts_the_same_default_request():
     model = _peft(_vlm(tower=_build((VISION, VISION))), **kwargs)
     object.__delattr__(model, "_unsloth_mlx_peft_request")
     _peft(model, **kwargs)
+
+
+def test_reloaded_vlm_refuses_every_group_flag_off():
+    model = _peft(_vlm())
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    with pytest.raises(ValueError, match="every layer-group flag is off"):
+        _peft(model, finetune_language_layers=False)
+
+
+def test_kept_tower_behind_a_property_is_recognised():
+    import mlx.nn as nn
+
+    class PropertyVLM(nn.Module):
+        @property
+        def vision_tower(self):
+            return self.encoder
+
+    model = _vlm()
+    wrapped = PropertyVLM()
+    wrapped.config = model.config
+    wrapped.encoder = model.vision_tower
+    wrapped.language_model = model.language_model
+    wrapped._is_vlm_model = True
+    wrapped = _peft(wrapped, train_vision=True)
+    object.__delattr__(wrapped, "_unsloth_mlx_peft_request")
+    _peft(wrapped, train_vision=True)
