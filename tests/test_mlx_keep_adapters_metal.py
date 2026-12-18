@@ -290,3 +290,19 @@ def test_recorded_request_stays_out_of_the_module_tree():
     model = _peft(llama.Model(llama.ModelArgs(**ARGS)))
     assert "_unsloth_mlx_peft_request" not in model.keys()
     assert model._unsloth_mlx_peft_request["target_modules"] is None
+
+
+def test_kept_adapters_keep_dict_held_reloaded_tensors_training():
+    model = _as_reloaded(_peft(llama.Model(llama.ModelArgs(**ARGS))))
+    model.model.layers[0].external = {"scale": mx.ones((2,))}
+    model._unsloth_reloaded_parameter_keys = {"model.layers.0.external.scale"}
+    model.model.layers[0].unfreeze(keys=["external.scale"], recurse=False)
+    model = _peft(model)
+    assert "model.layers.0.external.scale" in dict(tree_flatten(model.trainable_parameters()))
+
+
+def test_kept_full_module_keys_merge_with_a_new_full_module():
+    model = _as_reloaded(_peft(llama.Model(llama.ModelArgs(**ARGS))))
+    model._unsloth_cpt_full_module_weight_keys = {"model.embed_tokens.weight"}
+    model = _peft(model, modules_to_save=["lm_head"])
+    assert model._unsloth_cpt_full_module_weight_keys == {"model.embed_tokens.weight", "lm_head.weight"}

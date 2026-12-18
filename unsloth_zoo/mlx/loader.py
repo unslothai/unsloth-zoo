@@ -11473,9 +11473,12 @@ class FastMLXModel:
             # The kept adapters train again, even when the model was frozen after they were added.
             # Only the adapters (and full modules, requested now or by the call that added them) train, as on the
             # other branches; a stock mlx-lm adapter load leaves the base trainable.
-            if _cpt_full_specs:
-                model._unsloth_cpt_full_module_weight_keys = _full_module_weight_keys(model, _cpt_full_specs)
             kept_full = set(getattr(model, "_unsloth_cpt_full_module_weight_keys", None) or ())
+            if _cpt_full_specs:
+                # Merged, not replaced: a kept full module still needs its scoped learning rate.
+                model._unsloth_cpt_full_module_weight_keys = (
+                    kept_full | _full_module_weight_keys(model, _cpt_full_specs)
+                )
             _fix_missing_no_grad(model)
             import mlx.utils
             trained_before = {k for k, _v in mlx.utils.tree_flatten(model.trainable_parameters())}
@@ -11485,12 +11488,16 @@ class FastMLXModel:
             _unfreeze_full_modules(_cpt_full_specs)
             modules = dict(model.named_modules())
             # Earlier full modules and reloaded auxiliary tensors keep their own trainability: a frozen snapshot
-            # stays frozen.
+            # stays frozen. Dict- or list-held tensors unfreeze through their nearest module ancestor.
             reloaded = set(getattr(model, "_unsloth_reloaded_parameter_keys", None) or ())
-            for key in ((set() if _cpt_full_specs else kept_full) | reloaded) & trained_before:
-                owner, _dot, leaf = key.rpartition(".")
-                if owner in modules:
-                    modules[owner].unfreeze(keys=[leaf], recurse=False)
+            owners = {"": model, **modules}
+            for key in (kept_full | reloaded) & trained_before:
+                parts = key.split(".")
+                for split in range(len(parts) - 1, -1, -1):
+                    owner = owners.get(".".join(parts[:split]))
+                    if owner is not None:
+                        owner.unfreeze(keys=[".".join(parts[split:])], recurse=False, strict=False)
+                        break
             # Reloaded PEFT full-state modules: modules_to_save always train, the rest only if their base did.
             from .utils import _full_state_base_module
             names = {id(module): name for name, module in modules.items()}
