@@ -845,3 +845,10 @@ def test_reloaded_partial_mixer_adapters_refuse_the_default_language_request():
     object.__delattr__(model, "_unsloth_mlx_peft_request")
     with pytest.raises(TypeError, match="mixer.proj"):
         _peft(model)
+
+
+def test_kept_tower_adapters_on_a_text_only_model_still_warn():
+    model = _peft(_vlm(), train_vision=True)
+    model._unsloth_text_only_vlm = True
+    with pytest.warns(UserWarning, match="text_only=True"):
+        _peft(model, train_vision=True)

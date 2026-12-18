@@ -9129,28 +9129,31 @@ def _raise_group_empty(flag, role, module_path, module, target_modules=None):
     )
 
 
+def _warn_text_only_towers(model, vision_flag, train_vision, train_projector, *, stacklevel):
+    """A text-only wrapper's tower still adapts, but its forward never reaches those adapters, so they never train."""
+    if not getattr(model, "_unsloth_text_only_vlm", False):
+        return
+    for flag, requested in ((vision_flag, train_vision), ("train_projector", train_projector)):
+        if requested:
+            warnings.warn(
+                f"Unsloth: {flag}=True, but this model was loaded with "
+                "text_only=True. Its vision tower is still attached, so "
+                "the flag will wrap adapters that the text-only forward "
+                "pass never reaches and never trains. Reload with "
+                f"text_only=False to train the vision path, or set "
+                f"{flag}=False.",
+                stacklevel=stacklevel,   # name `get_peft_model`'s caller
+            )
+
+
 def _vlm_group_lora(model, lora_config, target_modules, *, vision_flag,
                     train_vision, train_projector, targets_defaulted,
                     finetune_attention_modules, finetune_mlp_modules,
                     dry_run):
     """Adapt the vision tower and connector, returning what each flag selected; the `dry_run` pass is the only source of
     refusals and warnings, since raising later would leave adapters for the retry to stack on."""
-    # A text-only wrapper's tower still adapts, but its forward never reaches those adapters, so they never train.
-    if dry_run and getattr(model, "_unsloth_text_only_vlm", False):
-        for flag, requested in (
-            (vision_flag, train_vision),
-            ("train_projector", train_projector),
-        ):
-            if requested:
-                warnings.warn(
-                    f"Unsloth: {flag}=True, but this model was loaded with "
-                    "text_only=True. Its vision tower is still attached, so "
-                    "the flag will wrap adapters that the text-only forward "
-                    "pass never reaches and never trains. Reload with "
-                    f"text_only=False to train the vision path, or set "
-                    f"{flag}=False.",
-                    stacklevel=3,   # name `get_peft_model`'s caller
-                )
+    if dry_run:
+        _warn_text_only_towers(model, vision_flag, train_vision, train_projector, stacklevel=4)
     (vision_owner, vision_attr, vision_path,
      vision_module) = _resolve_vision_group(model)
     projector_path = None
@@ -11502,6 +11505,7 @@ class FastMLXModel:
             if explicit:
                 missing += sorted(_cpt_lm_head_keys - {name for name, _module in kept})
             if is_vlm and (train_vision or train_projector):
+                _warn_text_only_towers(model, vision_flag, train_vision, train_projector, stacklevel=3)
                 vision_owner, _attr, vision_path, vision_module = _resolve_vision_group(model)
                 # The same refusals a fresh call makes for a group it cannot find.
                 if train_vision and vision_module is None:
