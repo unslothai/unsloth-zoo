@@ -120,18 +120,17 @@ def test_tools_are_per_row():
 
 def test_real_processor_renders_the_schema():
     transformers = pytest.importorskip("transformers")
-    pytest.importorskip("PIL")
-    from PIL import Image
     try:
         processor = transformers.AutoProcessor.from_pretrained("trl-internal-testing/tiny-Qwen3VLForConditionalGeneration")
-    except Exception as e:  # offline
-        pytest.skip(f"tiny Qwen3-VL processor unavailable: {e}")
+    except Exception as e:
+        pytest.skip(reason = f"no Hub access for the tiny Qwen3-VL processor (offline CI): {e}")
+    if not hasattr(processor, "image_processor"):
+        pytest.skip(reason = "this transformers predates Qwen3-VL: AutoProcessor returned a bare tokenizer")
     collator = _make_collator()
     collator.processor = processor
     collator.padding_token_ids = torch.tensor([processor.tokenizer.pad_token_id])
     messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "zoom"}]},
                 {"role": "assistant", "content": [{"type": "text", "text": CALL}]}]
-    image = Image.new("RGB", (64, 64), (200, 30, 30))
     with_tools = collator._apply_chat_template(messages, example = {"tools": TOOLS}, tokenize = False)
     without = collator._apply_chat_template(messages, example = {}, tokenize = False)
     assert "zoom_image" in with_tools.split(CALL)[0] and "zoom_image" not in without.split(CALL)[0]
