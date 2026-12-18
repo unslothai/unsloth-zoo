@@ -941,3 +941,13 @@ def test_dbrx_nested_configs_refuse_the_skip(monkeypatch, case):
     assert calls == ([2] if case == "plain" else [6])
     assert hasattr(trainer, "_unsloth_zero_advantage_rows_skipped") is (case == "plain")
     assert rr.grpo_policy_has_experts(_DbrxModel())
+
+
+def test_dict_ffn_config_counts_as_experts():
+    # Remote-code DBRX keeps ffn_config as a plain dict.
+    model = torch.nn.Linear(2, 2)
+    model.config = types.SimpleNamespace(ffn_config = {"moe_num_experts": 4})
+    assert rr.grpo_policy_has_experts(model)
+    model.config = types.SimpleNamespace(ffn_config = {"moe_jitter_eps": 0.01})
+    assert not rr.grpo_policy_has_experts(model)
+    assert rr.grpo_policy_is_stochastic(model)
