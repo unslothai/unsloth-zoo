@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The eager GGUF decode launches through the cached Triton launcher (host time per decode), with the same arguments
-as the plain launch, and UNSLOTH_GGUF_FAST_LAUNCH=0 keeps Triton's own path."""
 import pytest
 import torch
 
@@ -57,8 +55,7 @@ def test_decode_launch_route(monkeypatch, fast):
 
 
 def test_constexprs_follow_the_runtime_arguments():
-    # triton_fast_launch caches a plan only when the constexprs are the signature's tail, in order: a reordered
-    # kernel signature would silently fall back to the slow launch.
+    # The cached launch needs constexprs as the signature's tail, in order, or it silently falls back to the slow launch.
     import inspect
     fn = getattr(ops._tk.dequantize_kernel, "fn", None)
     names = list(inspect.signature(fn).parameters) if fn is not None else list(ops._tk.dequantize_kernel.arg_names)
