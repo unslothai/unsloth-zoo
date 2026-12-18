@@ -260,3 +260,31 @@ def test_fla_norm_backward_keeps_float32_intermediates():
     _fla_like_forward(ref_norm, x32, g.float()).backward(torch.full((1, 2), 1e4, device = DEVICE))
     assert torch.isfinite(x.grad).all()
     torch.testing.assert_close(x.grad.float(), x32.grad, rtol = 1e-2, atol = 1e-2)
+
+
+def test_compiled_layers_under_checkpoint_take_the_original_path():
+    """Compiled gated delta net layers under a non-reentrant checkpoint train as with the patch off: on main the
+    traced engagement count recompiled per call and the recompute picked another graph (CheckpointError)."""
+    def run(enabled):
+        torch._dynamo.reset()
+        layers = [_layer(torch.float16, seed = seed) for seed in range(3)]
+        compiled = [torch.compile(layer, backend = "aot_eager") for layer in layers]
+        engaged = gnorm._STATS["engaged"]
+        grads = []
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setenv("UNSLOTH_GATED_NORM_FP16", "1" if enabled else "0")
+            for length in (T, T - 16, T + 16, T):
+                # New lengths, as a training run's batches: the per-call count guards turned dynamic on main.
+                torch.manual_seed(length)
+                h = torch.randn(1, length, 64, device = DEVICE, dtype = torch.float16).requires_grad_(True)
+                for layer in compiled:
+                    h = h + torch.utils.checkpoint.checkpoint(layer, h, use_reentrant = False)
+                h.float().pow(2).mean().backward()
+        grads = [p.grad.clone() for layer in layers for p in layer.parameters() if p.grad is not None]
+        torch._dynamo.reset()
+        return grads, gnorm._STATS["engaged"] - engaged
+
+    on, engaged = run(True)
+    off, _ = run(False)
+    assert engaged == 0
+    assert len(on) == len(off) and all(torch.equal(a, b) for a, b in zip(on, off))
