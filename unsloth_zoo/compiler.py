@@ -6885,6 +6885,27 @@ def _unsloth_num_gpus_used(model):
     return max(len(devices), 1)
 
 
+# transformers < 5.27.1: a length-less dataloader running out mid window never steps the leftover batches, so their
+# gradients leak into the next epoch. 5.3+ moved the loop into `_run_epoch` (patched by Unsloth at import).
+_GA_SYNC_LINE = re.compile(
+    r"do_sync_step = \(step \+ 1\) % (?:self\.)?args\.gradient_accumulation_steps == 0 or \(step \+ 1\) == steps_in_epoch"
+)
+_GA_ALREADY_SYNCED = re.compile(r"if i == len\(batch_samples\) - 1:\s*\n\s*do_sync_step = True")
+_GA_WINDOW_LOOP = "for i, inputs in enumerate(batch_samples):"
+
+
+def sync_short_accumulation_windows(source):
+    """`source` with the window's last batch added to the sync condition; unchanged where it does not apply."""
+    if os.environ.get("UNSLOTH_GA_WINDOW_SYNC", "1").strip().lower() in ("0", "false", "no", "off"):
+        return source
+    if _GA_WINDOW_LOOP not in source or _GA_ALREADY_SYNCED.search(source):
+        return source
+    matches = _GA_SYNC_LINE.findall(source)
+    if len(matches) != 1:
+        return source
+    return source.replace(matches[0], matches[0] + " or i == len(batch_samples) - 1", 1)
+
+
 @_compile_versions_scope
 def unsloth_compile_transformers(
     model_type: str = "llama",
@@ -8067,6 +8088,7 @@ def unsloth_compile_transformers(
     debug_info = debug_info.split("\n")
     debug_info = "\n".join([debug_info[0]] + [spaces + x[8:] for x in debug_info[1:]])
     inner_training_loop = inner_training_loop.replace("debug_info =", debug_info, 1)
+    inner_training_loop = sync_short_accumulation_windows(inner_training_loop)
 
     front_spaces = re.match(r"[\t\s]{1,}", inner_training_loop).group(0)
     inner_training_loop = re.sub(
