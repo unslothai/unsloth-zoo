@@ -3363,8 +3363,8 @@ def _stream_merge_source(model, table_keys = None, token_tables = None, expert_a
                     or len(module.active_adapters) != 1 or getattr(module, "lora_variant", None)
                     or path.split(".base_layer", 1)[0].rsplit(".", 1)[-1] != "experts"
                     or module.parameter_name not in ("gate_up_proj", "down_proj")
-                    or getattr(module, "_did_swap_in_out_features", None) is not True):
-                return None  # the standard (experts, out, in) bank only
+                    or getattr(module, "_did_swap_in_out_features", True) is not True):
+                return None  # the standard (experts, out, in) bank only; PEFT 0.18 has no swap record
             # The raw bank: Unsloth's get_param() may hand back a shape proxy for a 4-bit stack.
             param = getattr(module.get_base_layer(), module.parameter_name, None)
             shape = _expert_bank_shape(param)
@@ -3378,6 +3378,8 @@ def _stream_merge_source(model, table_keys = None, token_tables = None, expert_a
                 return None
             a, b = module.lora_A[adapter].weight, module.lora_B[adapter].weight
             rows, cols = shape[1:]
+            if not hasattr(module, "_did_swap_in_out_features"):
+                rows, cols = cols, rows  # PEFT 0.18: delta[e] = (B_e @ A_e).T
             if (a.device.type != "cpu" or b.device.type != "cpu" or not a.is_floating_point()
                     or not b.is_floating_point() or a.shape != (module.num_experts * module.r[adapter], cols)
                     or b.shape != (rows, a.shape[0])):
@@ -3596,7 +3598,10 @@ class _ExpertSource:
         rank = layer.r[adapter]
         a = layer.lora_A[adapter].weight.narrow(0, expert * rank, rank)
         b = layer.lora_B[adapter].weight[:, expert::layer.num_experts]
-        delta = b.chunk(parts, dim = 0)[part].float() @ a.float()
+        if hasattr(layer, "_did_swap_in_out_features"):
+            delta = b.chunk(parts, dim = 0)[part].float() @ a.float()
+        else:
+            delta = a.t().chunk(parts, dim = 0)[part].float() @ b.t().float()
         return weight.float() + delta * layer.scaling[adapter]
 
     def write_blocks(self, f, shape, dtype):
