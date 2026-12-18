@@ -44,7 +44,7 @@ _RECOMPUTE_OK = {}
 
 
 def _enabled():
-    return os.environ.get("UNSLOTH_GATED_NORM_FP16", "0") == "1"
+    return os.environ.get("UNSLOTH_GATED_NORM_FP16", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 class _Box:
@@ -317,7 +317,7 @@ def _layer_eligible(layer, hidden_states):
 
 def _make_layer_forward(original_forward):
     def forward(self, hidden_states, *args, **kwargs):
-        if not _enabled() or not _layer_eligible(self, hidden_states):
+        if not _float16_run(hidden_states) or not _enabled() or not _layer_eligible(self, hidden_states):
             return original_forward(self, hidden_states, *args, **kwargs)
         box = _Box()
         norm = self.norm

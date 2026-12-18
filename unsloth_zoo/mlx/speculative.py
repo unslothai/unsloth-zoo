@@ -37,7 +37,7 @@ from itertools import combinations, product
 from pathlib import Path
 from statistics import median
 from threading import Lock, get_ident
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from typing import Any, Callable, Iterator, Literal, Sequence
 
 import mlx.core as mx
@@ -1867,8 +1867,8 @@ def _initial_tree_rows(model, controller, drafter, row):
 
 # Wide verifies bind whole expert banks; mlx counts their full extent and would split each layer's command buffer.
 _VERIFY_BUFFER_MB = 256
-# Narrow Fast Verify rounds on SIMD-group GPUs are host-bound; fewer command buffers cut their encoding time.
-_SIMD_ROUND_ROWS, _SIMD_ROUND_BUFFER = 4, 400
+# Narrow Fast Verify rounds use fewer command buffers to reduce encoding time.
+_NARROW_ROUND_ROWS, _NARROW_ROUND_BUFFER = 4, 400
 # mlx's own Metal defaults by architecture suffix; mx.config caches whatever default its first read passes.
 _MLX_BUFFER_DEFAULTS = {"MLX_MAX_OPS_PER_BUFFER": {"p": 20, "s": 50, "d": 50}, "MLX_MAX_MB_PER_BUFFER": {"s": 50, "d": 50}}
 
@@ -1895,11 +1895,9 @@ def _verify_buffer_budget():
 
 
 def _round_buffer_budget(fast_verify, rows):
-    from .inference import _simd_matrix_gpu
-
-    if not (fast_verify and rows <= _SIMD_ROUND_ROWS and _simd_matrix_gpu()):
+    if not (fast_verify and rows <= _NARROW_ROUND_ROWS):
         return nullcontext()
-    return _buffer_budget(MLX_MAX_OPS_PER_BUFFER = _SIMD_ROUND_BUFFER, MLX_MAX_MB_PER_BUFFER = _SIMD_ROUND_BUFFER)
+    return _buffer_budget(MLX_MAX_OPS_PER_BUFFER = _NARROW_ROUND_BUFFER, MLX_MAX_MB_PER_BUFFER = _NARROW_ROUND_BUFFER)
 
 
 class SpeculativeEngine:
@@ -2358,15 +2356,16 @@ class SpeculativeEngine:
                                              (end - started) / ran if ran > 0 and started is not None else None)
 
     def _greedy_tree_target(self, row, logits):
-        from .inference import _fast_verify_held, _normalized_tree_argmax, _verify_nax_gpu
+        from .inference import _fast_verify_held, _normalized_tree_argmax
 
-        if self._invariant and _fast_verify_held(self.lm) and _verify_nax_gpu() and row.greedy and row.normalizes:
+        if (self._invariant and _fast_verify_held(self.lm)
+                and row.greedy and row.normalizes and mx.metal.is_available()):
             return _normalized_tree_argmax(logits)
         return None
 
     def _tree_round(self, plan: RoundPlan, states: list[RowState]) -> list[list[int]]:
         """A round verifying a best-first tree as one block: the emitted tokens are the target's along the branch it agrees with."""
-        from .inference import _defer_gdn_replay, _verify_nax_gpu, draft_tree_accept, first_use_work, tree_commit, tree_index_rows, tree_verify
+        from .inference import _defer_gdn_replay, draft_tree_accept, first_use_work, tree_commit, tree_index_rows, tree_verify
 
         row, draft = self._rows[0], self._rows[0].draft
         deferred = self.__dict__.get("_deferred")
@@ -2413,9 +2412,10 @@ class SpeculativeEngine:
             with mx.stream(self._stream):
                 tree_hidden = hidden.squeeze(0)
                 self.drafter.predraft(draft, mx.take(tree_hidden, path, axis = 0), walked[0], target[walked[1]])
-            if not (self._exact or _verify_nax_gpu()):
-                mx.async_eval(tree_index_rows(self._cache))
-            mx.eval(target, path, walked, tree.rank, tree.tokens, *([] if scores is None else [scores]))
+            if not self._exact and (index_rows := tree_index_rows(self._cache)):
+                mx.async_eval(index_rows)
+            # Full rank, already submitted by the lattice: a prefix slice would queue behind predraft.
+            mx.eval(target, path, walked, drafted.rank, tree.tokens, *([] if scores is None else [scores]))
             # Read off the evaluated arrays: indexing one first would be a new op the host then waits on the GPU for.
             tokens, (count, last) = tree.tokens.tolist(), walked.tolist()
             if tokens[0] != row.pending:
@@ -2452,10 +2452,10 @@ class SpeculativeEngine:
             mx.async_eval([_committed_eval_state(entry, deferred) for entry in [*self._cache, *(self.draft_cache or [])]])
         seconds, first_use = time.perf_counter() - start, first_use_work() != work
         if isinstance(budget, SizedTreeBudget):
-            ranks = tree.rank.tolist()
+            ranks = drafted.rank.tolist()
             budget.observe(tree.tokens.size, {ranks[r] for r in rows[1:]}, seconds, first_use)
         elif budget is not None:
-            ranks = tree.rank.tolist()
+            ranks = drafted.rank.tolist()
             first_children = next((i for i in range(1, len(rows)) if rows[i] != rows[i - 1] + 1), len(rows)) - 1
             budget.observe(tree.tokens.size, [ranks[r] for r in rows[1:]], first_children, None if first_use else seconds)
         if calibration is not None:
@@ -2471,8 +2471,10 @@ class SpeculativeEngine:
         return [taken]
 
     def _round(self, plan: RoundPlan, states: list[RowState]) -> list[list[int]] | None:
-        from .inference import _checked_draft_chain_accept, _defer_gdn_replay, first_use_work
+        from .inference import _checked_draft_chain_accept, _defer_gdn_replay, _fast_verify_held, first_use_work
 
+        if self._round_budget is not None and self._invariant and len(self._rows) == 1 and _fast_verify_held(self.lm):
+            self._round_budget.enter_context(_buffer_budget(MLX_MAX_OPS_PER_BUFFER = 512, MLX_MAX_MB_PER_BUFFER = 4096))
         if plan.tree:
             return self._tree_round(plan, states)
         deferred = self.__dict__.get("_deferred")
@@ -4200,13 +4202,12 @@ def _warm_trees(engine: SpeculativeEngine, drafter: ContextDrafter, work: Callab
 
 
 def _warm_draft_depths(drafter: ContextDrafter, prompt: list[int], hidden: mx.array, pending: int,
-                       widest: int, tensor_units: bool) -> None:
+                       widest: int) -> None:
     context = hidden[:, -1:]
     scratch, _ = drafter.start(prompt, context, pending)
     for depth in range(1, widest + 1):
         mx.eval(drafter._block(scratch, depth))
-    # The sliding-cache stall was seen off NAX. Bound synthetic history to 4096 rows at load.
-    if tensor_units or not drafter.context_rows:
+    if not drafter.context_rows:
         return
     held = min(drafter.context_rows, _WARM_DRAFT_CONTEXT_MAX)
     scratch, _ = drafter.start(prompt, mx.broadcast_to(context, (1, held, context.shape[-1])), pending)
@@ -4252,7 +4253,7 @@ def warm_speculative_rounds(model) -> None:
             return
         # The normal warm rounds can slice a prefetched trained block and skip building the tail's shorter drafts.
         with mx.stream(engine._stream):
-            _warm_draft_depths(drafter, prompt, hidden, pending, widest, tensor_units)
+            _warm_draft_depths(drafter, prompt, hidden, pending, widest)
         for depth in range(1, widest + 1):
             plan = RoundPlan("round", rows = (RowPlan("draft", depth),), controller_depth = trained if depth > trained else 0)
             if engine._round(plan, engine._states()) is None:
@@ -4297,20 +4298,96 @@ def _dense_table(model: nn.Module) -> nn.Module:
 
 
 _DFLASH2_EXPORTS = Lock()
+# A looped target (Inkling 2) captures each layer visit and, at the visit count, its final normalized state; mlx-vlm's
+# DFlash2 bounds taps by the physical depth when it parses a config, validates a target and binds its embedding.
+_DFLASH2_LOOP_PARSE = {"mlx_vlm.speculative.drafters.dflash2.config": {
+    "DFlash2Config.validate": "f9221cdc370c3626", "DFlash2Config.__post_init__": "472f759e6b8df01f",
+    "DFlash2Config.from_dict": "6a5410b760257246", "DFlash2Config.from_hf_dict": "6a5410b760257246"}}
+_DFLASH2_LOOP_BIND = {
+    "mlx_vlm.speculative.drafters.compatibility": {"validate_dflash_target": "9336c72266b68eaa"},
+    "mlx_vlm.speculative.drafters.dflash2.dflash2": {"DFlash2DraftModel.validate_target_compatibility": "772ee640fb134e78",
+                                                     "DFlash2DraftModel.bind": "7177e609183b5978",
+                                                     "DFlash2DraftModel._embed_input_tokens": "36a9c7511049364f"},
+    "mlx_vlm.speculative.drafters.qwen3_dflash.dflash": {"DFlashDraftModel.bind": "d75373a1f7359aa8"},
+    "mlx_vlm.models.inkling2.language": {"TextModel.__call__": "8be327f5050339de", "TextModel.embed": "fdc950b23f1d786b"},
+}
+
+
+def _class_entry(cls, name):
+    return next((vars(klass)[name] for klass in cls.__mro__ if name in vars(klass)), None)
+
+
+def _looped_text_model(target, bindings):
+    """The text model of a target on the pinned Inkling 2 forward whose schedule revisits a layer; else None."""
+    from .inference import _bindings_intact, _loaded_module
+
+    language = getattr(target, "language_model", target)
+    inner, text = getattr(language, "model", language), _loaded_module("mlx_vlm.models.inkling2.language")
+    if (bindings is None or text is None or not _bindings_intact(bindings)
+            or any(_class_entry(type(inner), name) is not vars(text.TextModel).get(name) for name in ("__call__", "embed"))
+            or len(set(inner.layer_indices)) == len(inner.layer_indices)):
+        return None
+    return inner
+
+
+def _bind_loop_visits(model, bindings):
+    """Validates and binds ``model``, whose taps count a looped target's visits, against each target as mlx-vlm would
+    with taps up to the visit count, on the target's normalized ``embed()`` and its own draft head; others stay stock."""
+    from mlx_vlm.speculative.drafters import compatibility
+
+    def validate_target_compatibility(self, target_model):
+        inner = _looped_text_model(target_model, bindings)
+        if inner is None:
+            return _class_entry(type(self), "validate_target_compatibility")(self, target_model)
+        config, depth = self.config, len(inner.layer_indices)
+        if config.num_target_layers != depth:
+            raise ValueError(f"DFlash2 target layer-count mismatch: draft={config.num_target_layers}, target={depth}.")
+        if any(i > depth for i in config.target_layer_ids):
+            raise ValueError("DFlash2 target layer indices exceed the target depth.")
+        physical = copy.copy(config)
+        physical.num_target_layers, physical.target_layer_ids = None, []
+        compatibility.validate_dflash_target(physical, target_model, "DFlash2")
+
+    def bind(self, target_model):
+        names = ("embed_tokens", "embed_scale", "lm_head", "argmax_from_hidden")
+        previous, embedding = [getattr(self, name) for name in names], vars(self).get("_unsloth_loop_embedding")
+        if embedding is not None and self.embed_tokens is embedding:
+            self.embed_tokens = None   # the previous target's: select this one's
+        try:
+            _class_entry(type(self), "bind")(self, target_model)
+            inner, embedding = _looped_text_model(target_model, bindings), None
+            if inner is not None:
+                self.argmax_from_hidden = None   # its greedy head would skip this model's selector and head
+                if self.embed_tokens is inner.embed_tokens:
+                    self.embed_tokens = embedding = inner.embed
+            vars(self)["_unsloth_loop_embedding"] = embedding
+        except BaseException:
+            for name, value in zip(names, previous):
+                setattr(self, name, value)
+            raise
+        return self
+
+    vars(model).update(validate_target_compatibility = MethodType(validate_target_compatibility, model), bind = MethodType(bind, model))
 
 
 @contextmanager
 def _dflash2_exports(target: nn.Module):
     """SpecForge DFlash2 exports set ``num_target_layers`` to null (the target's depth) and declare causal draft blocks,
-    which mlx-vlm's DFlash2 config refuses though its attention masks them; yields the causal flags it took out."""
+    which mlx-vlm's DFlash2 config refuses though its attention masks them; yields the causal flags it took out, and
+    ``(config, bindings)`` of each config parsed for a looped target, all bound by ``_bind_loop_visits``."""
     try:
         from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
     except ImportError:
-        yield []
+        yield [], []
         return
-    causal, owner, language = [], get_ident(), getattr(target, "language_model", target)
+    from .inference import _resolved_bindings
+
+    causal, looped, owner, language = [], [], get_ident(), getattr(target, "language_model", target)
+    bindings = _resolved_bindings(_DFLASH2_LOOP_BIND, report = False)
 
     with _DFLASH2_EXPORTS:
+        # Inside the lock: another load's adapted `from_dict` would miss the parse pins.
+        inner = _looped_text_model(target, bindings) if _resolved_bindings(_DFLASH2_LOOP_PARSE, report = False) else None
         natives = {name: vars(DFlash2Config)[name] for name in ("from_dict", "from_hf_dict") if name in vars(DFlash2Config)}
 
         def adapted(native):
@@ -4318,17 +4395,33 @@ def _dflash2_exports(target: nn.Module):
                 if get_ident() != owner:
                     return native.__func__(cls, params)
                 params = dict(params)
-                if "num_target_layers" in params and params["num_target_layers"] is None:
-                    params["num_target_layers"] = len(getattr(language, "model", language).layers)
+                depth = None if inner is None else len(inner.layer_indices)
                 if params.get("is_causal") is True:
                     causal.append(params.pop("is_causal"))
-                return native.__func__(cls, params)
+                nested = params.get("dflash_config")
+                declared = nested if isinstance(nested, dict) and nested.get("num_target_layers") is not None else params
+                if depth is None:
+                    if "num_target_layers" in params and params["num_target_layers"] is None:
+                        params["num_target_layers"] = len(getattr(language, "model", language).layers)
+                    return native.__func__(cls, params)
+                if declared is params and params.get("num_target_layers") is None:
+                    params["num_target_layers"] = depth   # a looped target's depth is its visit count
+                if type(declared["num_target_layers"]) is int and declared["num_target_layers"] == depth:
+                    # The stock check, with a tap at the visit count admitted; target validation bounds it per target.
+                    widened = {**declared, "num_target_layers": depth + 1}
+                    config = native.__func__(cls, {**params, "dflash_config": widened} if declared is nested else widened)
+                    config.num_target_layers = depth
+                else:
+                    config = native.__func__(cls, params)
+                # Any depth binds by the visit rules, so a depth other than the visit count is refused at bind.
+                looped.append((config, bindings))
+                return config
             return classmethod(from_dict)
 
         for name, native in natives.items():
             setattr(DFlash2Config, name, adapted(native))
         try:
-            yield causal
+            yield causal, looped
         finally:
             for name, native in natives.items():
                 setattr(DFlash2Config, name, native)
@@ -4347,8 +4440,11 @@ def companion_drafter(model_path: str | Path, target: nn.Module, *, lazy: bool =
         _ensure_mlx_vlm_family_alias(model_type)
     # Loaded lazily whatever ``lazy`` is, so quantizing reads the full-precision weights only as it goes; mlx-vlm
     # reads a head out of a whole model's checkpoint eagerly, so only a drafter's own checkpoint is quantized.
-    with _dflash2_exports(target) as causal:
+    with _dflash2_exports(target) as (causal, looped):
         model, kind = load_drafter(str(model_path), lazy = True)
+    for config, bindings in looped:
+        if model.config is config:
+            _bind_loop_visits(model, bindings)
     if any(causal):
         model.config.is_causal = True
         for layer in model.layers:

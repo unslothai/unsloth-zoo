@@ -636,8 +636,9 @@ def smart_resize(
     w_bar = max(factor, round_by_factor(width, factor))
     if h_bar * w_bar > max_pixels:
         beta = math.sqrt((height * width) / max_pixels)
-        h_bar = floor_by_factor(height / beta, factor)
-        w_bar = floor_by_factor(width / beta, factor)
+        # Like the transformers Qwen2-VL processor: an extreme aspect ratio keeps one factor on the short side, not 0.
+        h_bar = max(factor, floor_by_factor(height / beta, factor))
+        w_bar = max(factor, floor_by_factor(width / beta, factor))
     elif h_bar * w_bar < min_pixels:
         beta = math.sqrt(min_pixels / (height * width))
         h_bar = ceil_by_factor(height * beta, factor)
@@ -2222,8 +2223,15 @@ class UnslothVisionDataCollator:
     def _apply_chat_template(self, messages, example = None, **kwargs):
         # Per-row chat_template_kwargs override the collator's, as in the text path (dataset_utils).
         row_kwargs = example.get("chat_template_kwargs") if isinstance(example, dict) else None
+        # A row's `tools` (schemas or their JSON string) render into the prompt, as text SFT does.
+        tools = example.get("tools") if isinstance(example, dict) else None
+        if isinstance(tools, str):
+            import json
+            tools = json.loads(tools) if tools.strip() else None
+        tool_kwargs = {"tools": tools} if tools else {}  # never tools = []: some templates render an empty tool block
         return self.processor.apply_chat_template(
-            messages, **{**(getattr(self, "chat_template_kwargs", None) or {}), **(row_kwargs or {}), **kwargs},
+            messages,
+            **{**(getattr(self, "chat_template_kwargs", None) or {}), **tool_kwargs, **(row_kwargs or {}), **kwargs},
         )
 
     def __call__(self, examples):
@@ -2995,6 +3003,14 @@ class UnslothVisionDataCollator:
             proc_prompts = self._call_processor(dict(prompt_kwargs, text = prompt_texts), pc_has_images)
             # Encode completions (RIGHT pad) text-only
             proc_completions = self.processor(text=completion_texts, **completion_kwargs)
+            # MllamaProcessor prepends <|begin_of_text|> to every text; drop it so the answer does not train on BOS
+            tokenizer = getattr(self.processor, "tokenizer", None)
+            bos, bos_id = getattr(tokenizer, "bos_token", None), getattr(tokenizer, "bos_token_id", None)
+            c_ids = proc_completions["input_ids"]
+            if bos is not None and bos_id is not None and c_ids.shape[1] > 0 and (c_ids[:, 0] == bos_id).all() \
+                    and not any(t.startswith(bos) for t in completion_texts):
+                proc_completions = {k: v[:, 1:] if torch.is_tensor(v) and v.dim() == 2 and v.shape == c_ids.shape else v
+                                    for k, v in proc_completions.items()}
 
         p_ids, c_ids = proc_prompts["input_ids"], proc_completions["input_ids"]
         p_m, c_m = proc_prompts["attention_mask"], proc_completions["attention_mask"]
