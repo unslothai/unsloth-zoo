@@ -3266,7 +3266,6 @@ class _TokenTableSource:
 
 
 def _cpu_saved_classifier_fields(table, original):
-    """Plain two-projection Transformers classifier saved as one PEFT module (e.g. RoBERTa)."""
     if type(table) is not type(original) or not type(table).__module__.startswith("transformers.models."):
         return ()
     fields = ("dense.weight", "dense.bias", "out_proj.weight", "out_proj.bias")
