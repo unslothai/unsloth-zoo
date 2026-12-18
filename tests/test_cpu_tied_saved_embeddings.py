@@ -65,3 +65,17 @@ def test_explicit_opt_out_and_untied_models_keep_two_tables():
     assert gap > 0 and len(model.peft_config["default"].modules_to_save) == 2
     model, gap = _train(_model(False), target_modules = ["q_proj"], modules_to_save = ["embed_tokens", "lm_head"])
     assert gap > 0 and sorted(model.peft_config["default"].modules_to_save) == ["embed_tokens", "lm_head"]
+
+
+@pytest.mark.parametrize("side", ["embed_tokens", "lm_head"])
+def test_merged_copy_preserves_independently_trained_table(tmp_path, side):
+    from transformers import AutoModelForCausalLM
+    from unsloth_zoo.cpu.loader import _save_merged
+
+    model, gap = _train(_model(True), target_modules = ["q_proj"], modules_to_save = [side])
+    assert gap > 0 and model.config.tie_word_embeddings
+    _save_merged(model, str(tmp_path), "merged_float32")
+    dense = AutoModelForCausalLM.from_pretrained(str(tmp_path), local_files_only = True)
+    assert model.config.tie_word_embeddings and not dense.config.tie_word_embeddings
+    assert torch.equal(dense.get_input_embeddings().weight, model.get_input_embeddings().weight)
+    assert torch.equal(dense.get_output_embeddings().weight, model.get_output_embeddings().weight)

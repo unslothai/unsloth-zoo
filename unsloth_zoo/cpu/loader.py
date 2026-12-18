@@ -3166,6 +3166,33 @@ def _dequantize_fp8_tables(model):
     return swapped
 
 
+def _split_saved_vocab(model):
+    config = getattr(model, "config", None)
+    if not getattr(config, "tie_word_embeddings", False) or hasattr(config, "text_config"):
+        return False
+    try:
+        inputs, outputs = model.get_input_embeddings(), model.get_output_embeddings()
+    except (AttributeError, NotImplementedError):
+        return False
+    if not any(type(m).__name__ == "ModulesToSaveWrapper" for m in (inputs, outputs)):
+        return False
+    from peft.utils.other import ModulesToSaveWrapper
+
+    originals, weights = [], []
+    for module, kind in ((inputs, torch.nn.Embedding), (outputs, torch.nn.Linear)):
+        original = module
+        if type(module) is ModulesToSaveWrapper:
+            active = module.active_adapters
+            if module.disable_adapters or len(active) != 1 or active[0] not in module.modules_to_save:
+                return False
+            original, module = module.original_module, module.modules_to_save[active[0]]
+        if type(original) is not kind or type(module) is not kind or module.weight.shape != original.weight.shape:
+            return False
+        originals.append(original.weight)
+        weights.append(module.weight)
+    return originals[0] is originals[1] and weights[0].data_ptr() != weights[1].data_ptr()
+
+
 def _merged_copy(model, save_method):
     if save_method == "lora":
         return model, True
@@ -3205,7 +3232,12 @@ def _merged_copy(model, save_method):
         if isinstance(module, Bf16StoredLinear) and module.weight.dtype == torch.bfloat16:
             module.weight.data = module.weight.data.float()
     target = _merged_16bit_dtype(model)
+    split_vocab = _split_saved_vocab(merged)
     merged = merged.merge_and_unload()
+    # Older PEFT leaves the base config unchanged. A reload would discard one trained table.
+    if (split_vocab and merged.get_input_embeddings().weight.data_ptr()
+            != merged.get_output_embeddings().weight.data_ptr()):
+        merged.config.tie_word_embeddings = False
     if save_method == "merged_16bit" and merged.dtype == torch.float32:
         merged = merged.to(target)
     elif save_method == "merged_float32":
@@ -3294,6 +3326,7 @@ def _stream_merge_source(model, table_keys = None, token_tables = None, expert_a
     if token_tables is None:
         token_tables = {}
     sparse, token_layers = {}, set()
+    projection_storage = set()
     for path, module in hf.named_modules():
         name = type(module).__name__
         if packed and name == "ParamWrapper" and expert_adapters is not None:
@@ -3370,16 +3403,24 @@ def _stream_merge_source(model, table_keys = None, token_tables = None, expert_a
                     and isinstance(getattr(table, "weight", None), torch.nn.Parameter)
                     and table.weight.ndim == 1 and table.weight.shape == module.original_module.weight.shape)
             head = (score_head or module is hf.get_output_embeddings()) and type(table) is torch.nn.Linear
+            original = module.original_module
+            projection = (not head and type(table) is type(original) is torch.nn.Linear
+                          and not table._modules and not original._modules
+                          and table.weight.shape == original.weight.shape
+                          and (table.bias is None) == (original.bias is None)
+                          and _lora_targets(_bnb_4bit_config(quant).llm_int8_skip_modules, path))
             layer_norm = (type(table) is torch.nn.LayerNorm and type(module.original_module) is torch.nn.LayerNorm
                           and table.elementwise_affine and not table._modules
                           and len(table.normalized_shape) == 1
                           and table.normalized_shape == module.original_module.normalized_shape
                           and isinstance(table.weight, torch.nn.Parameter) and table.weight.shape == table.normalized_shape
                           and (table.bias is None) == (module.original_module.bias is None))
-            if not (norm or layer_norm or head
+            if not (norm or layer_norm or head or projection
                     or (module is hf.get_input_embeddings() and type(table) is torch.nn.Embedding)):
                 return None
-            has_bias = (head or layer_norm) and table.bias is not None
+            if projection:
+                projection_storage.update(p.untyped_storage().data_ptr() for m in (original, table) for p in m.parameters())
+            has_bias = (head or projection or layer_norm) and table.bias is not None
             fields = ("weight", "bias") if has_bias else ("weight",)
             if set(table.state_dict()) != set(fields):
                 return None
@@ -3436,6 +3477,15 @@ def _stream_merge_source(model, table_keys = None, token_tables = None, expert_a
                     return None
                 if type(getattr(module, "lora_variant", {}).get(active[0])) is not DoraLinearVariant:
                     return None
+    if projection_storage:
+        # Reload could re-tie a projection whose active PEFT copy trained independently.
+        seen = set()
+        for _, param in hf.named_parameters(remove_duplicate = False):
+            ptr = param.untyped_storage().data_ptr()
+            if ptr in projection_storage:
+                if ptr in seen:
+                    return None
+                seen.add(ptr)
     # A sequence classifier has no vocabulary output table to check for weight tying.
     if table_keys and not (_is_sequence_classifier(hf) and hf.get_output_embeddings() is None):
         inputs, outputs = hf.get_input_embeddings(), hf.get_output_embeddings()
@@ -3445,7 +3495,7 @@ def _stream_merge_source(model, table_keys = None, token_tables = None, expert_a
             left, right = sparse.get(inputs), sparse.get(outputs)
             if left is None or right is None or left.rows is not right.rows or left.indices != right.indices:
                 return None
-        if tied != bool(getattr(hf.config, "tie_word_embeddings", False)):
+        if tied != bool(getattr(hf.config, "tie_word_embeddings", False)) and not _split_saved_vocab(hf):
             return None  # reloading would silently change the trained tables
     return hf
 
@@ -3967,8 +4017,9 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
                 precreate_private_temp(temporary, next((p for p in (staged[-1][1], *earlier) if os.path.isfile(p)), staged[-1][1]))
                 _write_safetensors(temporary, shard, rank)
         if len(shards) > 1:
-            total_parameters = sum(p.numel() for n, p in hf.named_parameters()
-                                   if ".lora_" not in n and table_keys.get(n, n) is not None)
+            # Filter before deduplicating: a hidden original_module may alias the exported head.
+            total_parameters = sum({id(p): p.numel() for n, p in hf.named_parameters(remove_duplicate = False)
+                                    if ".lora_" not in n and table_keys.get(n, n) is not None}.values())
             total_parameters += sum(torch.Size(w.quant_state.shape).numel() - w.numel() for w in packed.values())
             index = {"metadata": {"total_parameters": total_parameters, **split_metadata},
                      "weight_map": {entry[0]: name for name, shard in shards for entry in shard}}
@@ -3987,6 +4038,8 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
     _remove_stale_weights(save_directory, names)
     config = copy.deepcopy(hf.config)
     if packed:
+        if table_keys and _split_saved_vocab(hf):
+            config.tie_word_embeddings = False
         del config.quantization_config
         vars(config).pop("_pre_quantization_dtype", None)
     # save_pretrained records the first floating parameter's dtype under the field this transformers reads.

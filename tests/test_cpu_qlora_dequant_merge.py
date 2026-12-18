@@ -44,13 +44,13 @@ def _base(folder, arch, tied = False, **kwargs):
                             eos_token = "<eos>").save_pretrained(folder)
 
 
-def _qlora(folder, quant_type, storage = torch.uint8, add_tokens = False, **kwargs):
+def _qlora(folder, quant_type, storage = torch.uint8, add_tokens = False, skip = None, **kwargs):
     from transformers import BitsAndBytesConfig
     from unsloth_zoo.cpu.loader import FastCPUModel
 
     quantization_config = BitsAndBytesConfig(
         load_in_4bit = True, bnb_4bit_quant_type = quant_type, bnb_4bit_use_double_quant = quant_type == "nf4",
-        bnb_4bit_compute_dtype = torch.float32, bnb_4bit_quant_storage = storage,
+        bnb_4bit_compute_dtype = torch.float32, bnb_4bit_quant_storage = storage, llm_int8_skip_modules = skip,
     )
     model, tokenizer = FastCPUModel.from_pretrained(
         str(folder), max_seq_length = 64, load_in_4bit = True, dtype = torch.float32, local_files_only = True,
@@ -314,6 +314,30 @@ def test_dequant_export_keeps_active_vocabulary_tables(tmp_path, monkeypatch, ti
     assert not any("modules_to_save" in k or "original_module" in k for k in index["weight_map"])
 
 
+@pytest.mark.parametrize("side", ["embed_tokens", "lm_head"])
+def test_dequant_export_keeps_one_independently_trained_table(tmp_path, monkeypatch, side):
+    from transformers import AutoModelForCausalLM
+
+    _base(tmp_path / "base", "Qwen2", tied = True)
+    model, tokenizer = _qlora(tmp_path / "base", "nf4", modules_to_save = [side])
+    inputs, outputs = model.get_input_embeddings(), model.get_output_embeddings()
+    with torch.no_grad():
+        (inputs if side == "embed_tokens" else outputs).weight[3].add_(1)
+    assert model.config.tie_word_embeddings and not torch.equal(inputs.weight, outputs.weight)
+    expected = [m.weight.detach().clone() for m in (inputs, outputs)]
+
+    monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
+    out = tmp_path / "merged"
+    model.save_pretrained_merged(str(out), tokenizer, save_method = "merged_16bit",
+                                 max_shard_size = "64KB", dtype = torch.float32)
+    dense = AutoModelForCausalLM.from_pretrained(str(out), local_files_only = True)
+    assert model.config.tie_word_embeddings and not dense.config.tie_word_embeddings
+    assert torch.equal(dense.get_input_embeddings().weight, expected[0])
+    assert torch.equal(dense.get_output_embeddings().weight, expected[1])
+    index = json.loads((out / "model.safetensors.index.json").read_text())
+    assert index["metadata"]["total_parameters"] == sum(p.numel() for p in dense.parameters())
+
+
 @pytest.mark.parametrize("tied", [False, True])
 def test_dequant_export_keeps_sparse_vocabulary_rows(tmp_path, monkeypatch, tied):
     from transformers import AutoModelForCausalLM
@@ -554,6 +578,38 @@ def test_dequant_export_keeps_active_layernorm(tmp_path, monkeypatch, arch, quan
 ])
 def test_dequant_export_keeps_active_rmsnorm(tmp_path, monkeypatch, arch, quant_type, norms):
     _check_saved_norms(tmp_path, monkeypatch, arch, quant_type, norms, with_bias = False)
+
+
+@pytest.mark.parametrize("arch,quant_type,projection", [
+    ("Qwen2", "nf4", "k_proj"), ("Llama", "fp4", "gate_proj"),
+])
+def test_dequant_export_keeps_skipped_projection(tmp_path, monkeypatch, arch, quant_type, projection):
+    from transformers import AutoModelForCausalLM
+
+    _base(tmp_path / "base", arch)
+    model, tokenizer = _qlora(tmp_path / "base", quant_type, skip = ["lm_head", projection],
+                               modules_to_save = [projection])
+    expected = {}
+    with torch.no_grad():
+        for path, wrapper in model.get_base_model().named_modules():
+            if not path.endswith("." + projection):
+                continue
+            layer = wrapper.modules_to_save["default"]
+            assert type(layer) is type(wrapper.original_module) is torch.nn.Linear
+            for name, param in layer.named_parameters():
+                param.add_(0.01)
+                expected[path + "." + name] = param.clone()
+    assert len(expected) == (2 if projection == "k_proj" else 1)
+    out = tmp_path / "merged"
+    monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
+    with model.disable_adapter():
+        _assert_refused(model, tokenizer, out)
+    model.save_pretrained_merged(str(out), tokenizer, save_method = "merged_16bit",
+                                 max_shard_size = "64KB", dtype = torch.float32)
+    dense = AutoModelForCausalLM.from_pretrained(str(out), local_files_only = True)
+    for key, value in expected.items():
+        assert torch.equal(dense.state_dict()[key], value)
+    assert not any("modules_to_save" in key or "original_module" in key for key in _read(out))
 
 
 def _check_saved_norms(tmp_path, monkeypatch, arch, quant_type, norms, with_bias):
