@@ -300,3 +300,19 @@ def test_inkling2_class_default_reaches_the_decode_gate(monkeypatch):
     monkeypatch.delenv("UNSLOTH_MOE_EXPERT_CACHE")
     from unsloth_zoo.temporary_patches import moe_nf4_grouped as nf
     assert not nf._dequant_policy_explicit()
+
+
+def test_a_real_optimizer_step_arms_the_cache(mem):
+    """The global optimizer step post hook registered on the first offer is what counts steps."""
+    mem["free_base"] = 40 * GiB
+    p = FakeParam()
+    w = stack(1)
+    ec.expert_cache_offer(p, w)
+    lora = torch.nn.Parameter(torch.zeros(2))
+    opt = torch.optim.AdamW([lora], lr = 1e-3)
+    for _ in range(ec.ARM_AFTER_STEPS):
+        lora.grad = torch.ones(2)
+        opt.step()
+    assert ec._STEPS[0] >= ec.ARM_AFTER_STEPS and -1 in ec._PLAN
+    ec.expert_cache_offer(p, w)
+    assert ec.expert_cache_lookup(p) is w
