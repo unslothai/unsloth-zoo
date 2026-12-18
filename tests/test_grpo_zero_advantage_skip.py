@@ -471,6 +471,7 @@ def test_stochastic_policy_detector():
         (types.SimpleNamespace(router_jitter_noise = 0.0, hidden_dropout = 0), False),
         (types.SimpleNamespace(text_config = types.SimpleNamespace(attention_dropout = 0.2)), True),
         (types.SimpleNamespace(use_dropout = True), False),   # a flag, not a rate
+        (types.SimpleNamespace(attn_config = {"attn_pdrop": 0.1}), True),
     ]:
         model = torch.nn.Sequential(torch.nn.Linear(2, 2))
         model.config = config
@@ -920,3 +921,33 @@ def test_prefix_grouper_excluded_model_skips_without_groups(monkeypatch, exclude
     assert trainer._unsloth_zero_advantage_rows_skipped == 4
     _run(monkeypatch, _ADV, use_vllm = False, correction = False, prefix_grouper = "1")
     assert seen == [1]
+
+
+@pytest.mark.parametrize("case", ["plain", "output_router_logits", "moe_jitter_eps", "attn_pdrop"])
+def test_dbrx_nested_configs_refuse_the_skip(monkeypatch, case):
+    # DBRX keeps its expert count and router jitter in config.ffn_config, attention dropout in config.attn_config.
+    from transformers import DbrxConfig
+
+    class _DbrxModel(_MoEModel):
+        def __init__(self):
+            super().__init__()
+            self.config = DbrxConfig(
+                ffn_config = dict(moe_num_experts = E_EXPERTS, moe_top_k = 1,
+                                  moe_jitter_eps = 0.01 if case == "moe_jitter_eps" else None),
+                attn_config = dict(attn_pdrop = 0.1 if case == "attn_pdrop" else 0.0),
+                output_router_logits = case == "output_router_logits",
+            )
+    _, _, calls, trainer = _run(monkeypatch, _ADV, old = _score_old(_DbrxModel()), model_fn = _DbrxModel)
+    assert calls == ([2] if case == "plain" else [6])
+    assert hasattr(trainer, "_unsloth_zero_advantage_rows_skipped") is (case == "plain")
+    assert rr.grpo_policy_has_experts(_DbrxModel())
+
+
+def test_dict_ffn_config_counts_as_experts():
+    # Remote-code DBRX keeps ffn_config as a plain dict.
+    model = torch.nn.Linear(2, 2)
+    model.config = types.SimpleNamespace(ffn_config = {"moe_num_experts": 4})
+    assert rr.grpo_policy_has_experts(model)
+    model.config = types.SimpleNamespace(ffn_config = {"moe_jitter_eps": 0.01})
+    assert not rr.grpo_policy_has_experts(model)
+    assert rr.grpo_policy_is_stochastic(model)
