@@ -2013,6 +2013,9 @@ class FastCPUModel:
             model.enable_input_require_grads()
         _install_wrapped_linear_lora(model)
         peft_model = get_peft_model(model, config)
+        # Snapshot before the dtype casts below, as the GPU get_peft_model does.
+        from .residual_lora import snapshot_residual_lora_init
+        snapshot_residual_lora_init(peft_model, init_lora_weights)
         additions = getattr(model, "_unsloth_added_rows", None)
         if additions and kwargs.get("trainable_token_indices"):
             tokenizer = getattr(model, "_saved_temp_tokenizer", None)
