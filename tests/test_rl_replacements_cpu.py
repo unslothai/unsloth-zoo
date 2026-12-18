@@ -1559,8 +1559,7 @@ def test_efficient_grpo_backward_applies_upstream_gradient(scaler_scale, upstrea
 
 
 def test_warn_unsupported_grpo_options_fires_for_adaptive_entropy_without_entropy_target(caplog):
-    # Without entropy_target (a TRL lacking adaptive entropy control) only the controller is
-    # dropped; the fixed entropy_coef bonus is still applied, so it must not be named as ignored.
+    # Without entropy_target only the controller is dropped; entropy_coef still applies, so it isn't reported.
     trainer = _make_grpo_trainer(top_entropy_quantile=1.0, entropy_coef=0.5, use_adaptive_entropy=True)
     with caplog.at_level(logging.WARNING, logger="unsloth_zoo.log"):
         rr._warn_unsupported_grpo_options(trainer)
@@ -1571,7 +1570,6 @@ def test_warn_unsupported_grpo_options_fires_for_adaptive_entropy_without_entrop
 
 
 def test_warn_unsupported_grpo_options_silent_for_adaptive_entropy_with_entropy_target(caplog):
-    # With entropy_target the adaptive controller is applied (grpo_adaptive_entropy_coef), so no warning.
     trainer = _make_grpo_trainer(
         top_entropy_quantile=1.0, entropy_coef=0.5, use_adaptive_entropy=True, entropy_target=0.2,
     )
