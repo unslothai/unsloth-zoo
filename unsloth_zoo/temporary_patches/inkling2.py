@@ -30,6 +30,7 @@ __all__ = [
     "patch_inkling2_moe_experts",
     "INKLING2_EXPERT_CLASSES",
     "INKLING2_DEQUANT_SCRATCH_FRACTION",
+    "INKLING2_REPLAY_PIN_CAPABILITIES",
     "inkling2_residual_eager_unless_decode",
     "inkling2_block_residual_reference",
     "inkling2_block_residual_op",
@@ -40,6 +41,7 @@ __all__ = [
 # chunks of at most this share (moe_utils._auto_dequant_chunk_experts); the chunks give the whole-stack values bit
 # for bit.
 INKLING2_DEQUANT_SCRATCH_FRACTION = 0.025
+INKLING2_REPLAY_PIN_CAPABILITIES = ((8, 9),)
 
 INKLING2_EXPERT_CLASSES = (
     ("transformers.models.inkling2.modeling_inkling2", "Inkling2Experts"),
@@ -61,6 +63,7 @@ def patch_inkling2_moe_experts():
         klass._unsloth_own_apply_gate = True
         klass._unsloth_moe_fp32_reference = True
         klass._unsloth_dequant_scratch_fraction = INKLING2_DEQUANT_SCRATCH_FRACTION
+        klass._unsloth_replay_pin_capabilities = INKLING2_REPLAY_PIN_CAPABILITIES
         if UNSLOTH_ENABLE_LOGGING:
             logger.info(f"Unsloth: {class_name} uses its own softcapped SwiGLU in the MoE backends.")
 

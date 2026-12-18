@@ -1538,10 +1538,9 @@ _MOMENTARY_PIN_FITS_CACHE = {}
 _MOMENTARY_PIN_FITS_TTL_S = 0.5
 
 
-def _moe_recompute_enabled(source, dtype = None) -> bool:
+def _moe_recompute_enabled(source, dtype = None, replay_pin_default = False) -> bool:
     """Recompute the dequantized base stack in backward (True) or pin it (False); only frozen grouped-mm bases
-    recompute. bnb 4-bit recomputes unless UNSLOTH_MOE_GC_REPLAY_PIN=1 and the stack fits in a checkpoint replay
-    (pinning then saves a dequant but raises peak memory)."""
+    recompute."""
     if not _base_is_recomputable(source):
         return False
     override = os.environ.get("UNSLOTH_MOE_RECOMPUTE")
@@ -1550,14 +1549,46 @@ def _moe_recompute_enabled(source, dtype = None) -> bool:
     if override == "0":
         return False
     if _source_pins_large_dequant(source):
+        pin = os.environ.get("UNSLOTH_MOE_GC_REPLAY_PIN")
         if (
-            os.environ.get("UNSLOTH_MOE_GC_REPLAY_PIN") == "1"
+            (pin == "1" or (pin is None and replay_pin_default))
             and _in_gc_recompute()
             and _momentary_pin_fits(source, dtype = dtype)
         ):
             return False
         return True
     return _moe_recompute_default()
+
+
+def _replay_pin_default(experts_module, top_k_index, device) -> bool:
+    """UNSLOTH_MOE_GC_REPLAY_PIN unset: pin only where the fused NF4 GEMM declines (pinning would replace its
+    K-loop decode)."""
+    if os.environ.get("UNSLOTH_MOE_GC_REPLAY_PIN") is not None:
+        return False
+    capabilities = getattr(type(experts_module), "_unsloth_replay_pin_capabilities", None)
+    if not capabilities or torch.compiler.is_compiling() or not _in_gc_recompute():
+        return False
+    try:
+        device = torch.device(device)
+        if device.type != "cuda" or _cuda_capturing(device):
+            return False
+        if tuple(torch.cuda.get_device_capability(device)) not in tuple(capabilities):
+            return False
+    except Exception:
+        return False
+    try:
+        from unsloth_zoo.temporary_patches.moe_nf4_grouped import nf4_auto_fused, nf4_fused_mode
+    except Exception:
+        return True
+    mode = nf4_fused_mode(device)
+    if mode in ("1", "force"):
+        return False
+    num_experts = getattr(experts_module, "num_experts", None)
+    if mode == "auto" and (
+        num_experts is None or nf4_auto_fused(int(top_k_index.numel()), int(num_experts), device)
+    ):
+        return False
+    return True
 
 
 class _GroupedMMRecompute(torch.autograd.Function):
