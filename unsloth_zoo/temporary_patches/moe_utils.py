@@ -7272,9 +7272,7 @@ def _triton_moe_tensors_on_gpu(module, hidden_states) -> bool:
 
 
 class _TritonGroupedGemmRecompute(torch.autograd.Function):
-    """Triton grouped GEMM over a frozen base W: the forward uses the dense W it is given, the backward (dX only)
-    rebuilds it with weight_provider(), so the dense stack is not saved for backward (as _GroupedMMRecompute does for
-    grouped_mm). Same kernels and configs as GroupedGemm, so outputs and dX are the same bits."""
+    """GroupedGemm recompute for a frozen base: backward (dX only) calls weight_provider() instead of saving W."""
 
     @staticmethod
     def forward(ctx, X, W, weight_provider, m_sizes, gather_indices, topk, permute_x, permute_y,
@@ -7283,7 +7281,7 @@ class _TritonGroupedGemmRecompute(torch.autograd.Function):
         ctx.weight_provider = weight_provider
         ctx.topk, ctx.permute_x, ctx.permute_y, ctx.config_dX = topk, permute_x, permute_y, config_dX
         ctx.rows = X.reshape(-1, X.shape[-1]).shape[0]
-        ctx.save_for_backward(m_sizes, gather_indices)   # X is unused in backward (frozen base -> dX only)
+        ctx.save_for_backward(m_sizes, gather_indices)
         with torch.no_grad():
             return grouped_gemm(
                 X=X, W=W, m_sizes=m_sizes, topk=topk, gather_indices=gather_indices, permute_x=permute_x,
@@ -7315,7 +7313,6 @@ class _TritonGroupedGemmRecompute(torch.autograd.Function):
 
 
 def _triton_base_grouped_gemm(X, W, weight_provider, **kwargs):
-    """grouped_gemm, or with a weight_provider for a frozen base and an X that needs grad, the recompute form."""
     from unsloth.kernels.moe.grouped_gemm.interface import grouped_gemm
     if weight_provider is None or not torch.is_grad_enabled() or not X.requires_grad or W.requires_grad:
         return grouped_gemm(X=X, W=W, **kwargs)
@@ -7332,10 +7329,7 @@ def forward_triton_grouped_gemm(
     top_k_weights: torch.Tensor,
     base_providers=None,
 ) -> torch.Tensor:
-    """Grouped-GEMM MoE forward via Triton kernels (torch.compile-compatible, mode="max-autotune").
-
-    base_providers: {"gate_up_proj" / "down_proj": callable rebuilding that frozen dense stack} for a dequantized
-    (bnb 4-bit) base swapped in for this call: backward rebuilds it instead of saving it (UNSLOTH_MOE_RECOMPUTE)."""
+    """Triton grouped-GEMM MoE forward (torch.compile-compatible); base_providers rebuild frozen stacks in backward."""
     # This Unsloth Zoo code section is licensed under AGPL3
 
     # Tensors off the GPU run the eager loop. moe_utils.py is installed into the compiled cache as a whole file, so the

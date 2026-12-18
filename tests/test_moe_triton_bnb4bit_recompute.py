@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""unsloth_triton MoE with a dequantized (bnb 4-bit) base under UNSLOTH_MOE_RECOMPUTE=1: backward rebuilds the dense
-expert stacks from their providers instead of saving them, as grouped_mm's recompute does. Same output and dX as the
-saving path; the providers run only in backward; no saved tensor is a dense stack; unset or 0 keeps the saving path."""
-
 import sys
 import types
 
@@ -49,8 +45,7 @@ def _reference_grouped_gemm(X = None, W = None, m_sizes = None, topk = None, gat
 
 def _reference_dX(dY = None, W = None, m_sizes = None, gather_indices = None, topk = None, permute_x = False,
                   permute_y = False, **kwargs):
-    """dX of _reference_grouped_gemm: [rows * topk, K] indexed by gather_indices when permute_x (the caller sums
-    over topk), else in expert-sorted row order."""
+    """dX of _reference_grouped_gemm: original row order if permute_x (caller sums over topk), else expert-sorted."""
     if permute_y:
         dY = dY[gather_indices]
     parts, start = [], 0
@@ -160,18 +155,18 @@ def test_recompute_matches_saving_path_and_saves_no_stack(monkeypatch):
 
     def apply(*args):
         applied.append(1)
-        assert counter == {"gate_up_proj": 0, "down_proj": 0}  # forward uses the swapped-in W, never the provider
+        assert counter == {"gate_up_proj": 0, "down_proj": 0}
         return real_apply(*args)
 
     monkeypatch.setattr(moe_utils._TritonGroupedGemmRecompute, "apply", apply)
     out_rec, dX_rec = _run(experts, X, index, weights, providers = providers, saved = saved_recompute)
     assert len(applied) == 2
     assert calls == {"fwd": 2, "dX": 2}
-    assert counter == {"gate_up_proj": 1, "down_proj": 1}  # rebuilt once each, in backward
+    assert counter == {"gate_up_proj": 1, "down_proj": 1}
     torch.testing.assert_close(out_rec, out_plain, rtol = 0, atol = 0)
     torch.testing.assert_close(dX_rec, dX_plain, rtol = 1e-12, atol = 1e-12)
-    # The reference GEMM saves per-expert slices of W; no activation has these shapes (rows per expert < 48).
-    stacks = {tuple(experts.gate_up_proj.shape[1:])[::-1], tuple(experts.down_proj.shape[1:])[::-1]}  # W[e].T
+    # stacks are the saved W[e].T slices; no activation has their shape here (rows per expert < 48).
+    stacks = {tuple(experts.gate_up_proj.shape[1:])[::-1], tuple(experts.down_proj.shape[1:])[::-1]}
     assert stacks <= set(saved_plain), "the saving path should have saved the dense weights (test tests nothing)"
     assert not stacks & set(saved_recompute), f"recompute path saved a dense stack: {saved_recompute}"
 
@@ -182,7 +177,6 @@ def test_input_major_stacks_rebuild_through_the_transpose(monkeypatch):
     experts = _experts()
     X, index, weights = _inputs(experts)
     out_plain, dX_plain = _run(experts, X, index, weights)
-    # Same experts stored input-major ([E, in, out], grouped_mm layout): the forward transposes them for the kernel.
     experts.gate_up_proj = nn.Parameter(experts.gate_up_proj.detach().transpose(-2, -1).contiguous(),
                                         requires_grad = False)
     experts.down_proj = nn.Parameter(experts.down_proj.detach().transpose(-2, -1).contiguous(), requires_grad = False)
@@ -214,10 +208,10 @@ def test_no_grad_and_trainable_base_keep_the_plain_path(monkeypatch):
 @pytest.mark.parametrize(
     "env, recompute, handed",
     [
-        ("1", True, True),     # UNSLOTH_MOE_RECOMPUTE=1: rebuild in backward
-        (None, True, False),   # default: the stacks stay saved (no extra dequant)
+        ("1", True, True),
+        (None, True, False),
         ("0", False, False),
-        ("1", False, False),   # a base that must pin (trainable) never recomputes
+        ("1", False, False),
     ],
 )
 def test_bnb4bit_dispatcher_hands_providers_to_triton_only_when_recomputing(monkeypatch, env, recompute, handed):
