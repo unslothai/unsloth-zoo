@@ -22327,6 +22327,21 @@ _ATTN_RES_MAX_STATES = 2 * 4
 _ATTN_RES_LOCK = RLock()
 _ATTN_RES_CLASSES = {}
 _ATTN_RES_VERIFIED = {}
+_INKLING2_MC_CONTRACT = {
+    _INKLING2_LANGUAGE: {
+        "MessageController.__call__": "e0a007043e732c29",
+        "DecoderLayer.__call__": "0fb954758b1504db",
+        "_cache_padding_mask": "6df97b7590a46dcb",
+    },
+    "mlx.nn.layers.normalization": {
+        "RMSNorm.__call__": "db2a29e3c13e7ef9",
+    },
+    "mlx.core": {"fast.rms_norm": None},
+}
+_MC_CLASSES = {}
+_MC_PRE_POST_VERIFIED = {}
+_MC_T1_VERIFIED = {}
+_INKLING2_LAYER_CLASSES = {}
 _ATTN_RES_HEADER = """
 template <typename BT, typename PT, typename NWT, typename OUTT, int L, bool NORM_V, bool FUSE_NORM>
 inline void attn_res_q1(
@@ -22625,8 +22640,901 @@ def _try_fused_attn_res(native_fn, ar, blocks, partial, norm = None, out_dtype =
     return _attn_res_launch(blocks, partial, query, normalize_values, norm_weight, norm_eps, out_dtype)
 
 
-def _inkling2_attn_res_classes(ar_base, layer_base, bindings, native_ar_fn, mask_fn):
-    key = (ar_base, layer_base, tuple((id(space), name, id(value)) for space, name, value in bindings))
+_MC_PRE_HEADER = """
+template <typename WT, bool SHARED_X>
+inline void mc_pre_rows(
+    const device float* x0, const device float* x1, const device float* x2,
+    const device float* msgs,
+    device WT* out0, device WT* out1, device WT* out2,
+    threadgroup float* tg_rx, threadgroup float* tg_rm,
+    threadgroup float* tg_invx, threadgroup float* tg_invm,
+    int H, int msg_offset, int msg_slots, float eps,
+    uint row, uint c, uint sg, uint lane) {
+  const int n_simds = ((H + 3) / 4 + 31) / 32;
+  const size_t x_off = size_t(row) * H;
+  const size_t m_off = (size_t(row) * msg_slots + (msg_offset + int(c))) * H;
+  const size_t o_off = size_t(row) * (2 * H);
+  const device float* xp = SHARED_X ? x0 : (c == 0 ? x0 : (c == 1 ? x1 : x2));
+  device WT* op = (c == 0 ? out0 : (c == 1 ? out1 : out2)) + o_off;
+  if (sg == 0) { tg_rx[lane] = 0.0f; tg_rm[lane] = 0.0f; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float xv[4][4], mv[4][4];
+  int it = 0;
+  for (int s = int(sg); s < n_simds; s += 8, ++it) {
+    int base = s * 128 + int(lane) * 4;
+    float ax = 0.0f, am = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      float vx = (base + i < H) ? xp[x_off + base + i] : 0.0f;
+      float vm = (base + i < H) ? msgs[m_off + base + i] : 0.0f;
+      xv[it][i] = vx; mv[it][i] = vm;
+      ax += vx * vx; am += vm * vm;
+    }
+    ax = simd_sum(ax); am = simd_sum(am);
+    if (lane == 0) { tg_rx[s] = ax; tg_rm[s] = am; }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    float tx = simd_sum(tg_rx[lane]), tm = simd_sum(tg_rm[lane]);
+    if (lane == 0) {
+      tg_invx[0] = metal::precise::rsqrt(tx / float(H) + eps);
+      tg_invm[0] = metal::precise::rsqrt(tm / float(H) + eps);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float ix = tg_invx[0], im = tg_invm[0];
+  it = 0;
+  for (int s = int(sg); s < n_simds; s += 8, ++it) {
+    int base = s * 128 + int(lane) * 4;
+    if (base >= H) continue;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      if (base + i < H) { op[base + i] = WT(xv[it][i] * ix); op[H + base + i] = WT(mv[it][i] * im); }
+    }
+  }
+}
+"""
+
+_MC_POST_HEADER = """
+inline float mc_exact_blend(float f, float g, float x, float m) {
+  #pragma clang fp contract(off)
+  float a = (1.0f - f) * x;
+  float b = g * m;
+  return a + b;
+}
+
+template <typename NWT, typename OUTT, bool SHARED_X, bool SHARED_NW, bool FUSE_NORM>
+inline void mc_post_rows(
+    const device float* fd0, const device float* fd1, const device float* fd2,
+    const device float* gd0, const device float* gd1, const device float* gd2,
+    const device float* x0, const device float* x1, const device float* x2,
+    const device float* msgs,
+    const device NWT* nw0, const device NWT* nw1, const device NWT* nw2,
+    device OUTT* out0, device OUTT* out1, device OUTT* out2,
+    threadgroup float* tg_rms, threadgroup float* tg_inv,
+    int H, int msg_offset, int msg_slots, float norm_eps,
+    uint row, uint c, uint sg, uint lane) {
+  const int n_simds = ((H + 3) / 4 + 31) / 32;
+  const size_t x_off = size_t(row) * H;
+  const size_t m_off = (size_t(row) * msg_slots + (msg_offset + int(c))) * H;
+  const device float* fdp = (c == 0 ? fd0 : (c == 1 ? fd1 : fd2)) + x_off;
+  const device float* gdp = (c == 0 ? gd0 : (c == 1 ? gd1 : gd2)) + x_off;
+  const device float* xp = (SHARED_X ? x0 : (c == 0 ? x0 : (c == 1 ? x1 : x2))) + x_off;
+  const device float* mp = msgs + m_off;
+  const device NWT* nwp = SHARED_NW ? nw0 : (c == 0 ? nw0 : (c == 1 ? nw1 : nw2));
+  device OUTT* op = (c == 0 ? out0 : (c == 1 ? out1 : out2)) + x_off;
+  if constexpr (FUSE_NORM) {
+    if (sg == 0) tg_rms[lane] = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  float bl[4][4];
+  int it = 0;
+  for (int s = int(sg); s < n_simds; s += 8, ++it) {
+    int base = s * 128 + int(lane) * 4;
+    float acc = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      float v = 0.0f;
+      if (base + i < H) {
+        v = mc_exact_blend(metal::precise::tanh(fdp[base + i]), metal::precise::tanh(gdp[base + i]),
+                           xp[base + i], mp[base + i]);
+      }
+      if constexpr (FUSE_NORM) { bl[it][i] = v; acc += v * v; }
+      else if (base + i < H) { op[base + i] = OUTT(v); }
+    }
+    if constexpr (FUSE_NORM) {
+      acc = simd_sum(acc);
+      if (lane == 0) tg_rms[s] = acc;
+    }
+  }
+  if constexpr (FUSE_NORM) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      float tot = simd_sum(tg_rms[lane]);
+      if (lane == 0) tg_inv[0] = metal::precise::rsqrt(tot / float(H) + norm_eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = tg_inv[0];
+    it = 0;
+    for (int s = int(sg); s < n_simds; s += 8, ++it) {
+      int base = s * 128 + int(lane) * 4;
+      if (base >= H) continue;
+      #pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        if (base + i < H) op[base + i] = OUTT(float(nwp[base + i]) * (bl[it][i] * inv));
+      }
+    }
+  }
+}
+"""
+
+_MC_T1_DOWN_HEADER = """
+template <typename WT, bool SHARED_X>
+inline void mc_t1_down_dual(
+    const device float* x0, const device float* x1, const device float* x2,
+    const device float* msgs,
+    const device WT* dwT0, const device WT* dwT1, const device WT* dwT2,
+    int64_t s0_0, int64_t s1_0, int64_t s0_1, int64_t s1_1, int64_t s0_2, int64_t s1_2,
+    device float* h0, device float* h1, device float* h2,
+    threadgroup float* tg_rx, threadgroup float* tg_rm,
+    threadgroup float* tg_invx, threadgroup float* tg_invm,
+    threadgroup float* tg_red,
+    int H, int R, int msg_offset, float eps,
+    uint out_blk, uint c, uint sg, uint lane) {
+  const int n_simds = ((H + 3) / 4 + 31) / 32;
+  const device float* xp = SHARED_X ? x0 : (c == 0 ? x0 : (c == 1 ? x1 : x2));
+  const device float* mp = msgs + size_t(msg_offset + int(c)) * H;
+  const device WT* dwT = (c == 0 ? dwT0 : (c == 1 ? dwT1 : dwT2));
+  int64_t s0 = (c == 0 ? s0_0 : (c == 1 ? s0_1 : s0_2));
+  int64_t s1 = (c == 0 ? s1_0 : (c == 1 ? s1_1 : s1_2));
+  device float* hp = (c == 0 ? h0 : (c == 1 ? h1 : h2));
+  if (sg == 0) { tg_rx[lane] = 0.0f; tg_rm[lane] = 0.0f; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int s = int(sg); s < n_simds; s += 8) {
+    int base = s * 128 + int(lane) * 4;
+    float ax = 0.0f, am = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      float vx = (base + i < H) ? xp[base + i] : 0.0f;
+      float vm = (base + i < H) ? mp[base + i] : 0.0f;
+      ax += vx * vx; am += vm * vm;
+    }
+    ax = simd_sum(ax); am = simd_sum(am);
+    if (lane == 0) { tg_rx[s] = ax; tg_rm[s] = am; }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    float tx = simd_sum(tg_rx[lane]), tm = simd_sum(tg_rm[lane]);
+    if (lane == 0) {
+      tg_invx[0] = metal::precise::rsqrt(tx / float(H) + eps);
+      tg_invm[0] = metal::precise::rsqrt(tm / float(H) + eps);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float ix = tg_invx[0], im = tg_invm[0];
+  int K = 2 * H;
+  if (s1 == 1) {
+    if (sg < 4) {
+      int thrM = int(lane) / 4, thrN = int(lane) % 4;
+      int out_col = int(out_blk) * 16 + thrN * 4;
+      if (out_col < R) {
+        out_col = (out_col + 4 < R) ? out_col : (R - 4);
+        int bm = (int(sg) * 8 + thrM) * 4, n_iter = K / 128;
+        float res[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int it = 0; it < n_iter; ++it) {
+          float vc[4];
+          #pragma unroll
+          for (int tm = 0; tm < 4; ++tm) { int k = bm + tm; vc[tm] = float(WT((k < H) ? (xp[k] * ix) : (mp[k - H] * im))); }
+          #pragma unroll
+          for (int tm = 0; tm < 4; ++tm) {
+            const device WT* rowp = dwT + size_t(bm + tm) * s0 + out_col;
+            #pragma unroll
+            for (int tn = 0; tn < 4; ++tn) res[tn] += vc[tm] * float(rowp[tn]);
+          }
+          bm += 128;
+        }
+        if (K - n_iter * 128 > 0) {
+          for (int tm = 0; tm < 4 && bm + tm < K; ++tm) {
+            int k = bm + tm;
+            float vc = float(WT((k < H) ? (xp[k] * ix) : (mp[k - H] * im)));
+            const device WT* rowp = dwT + size_t(bm + tm) * s0 + out_col;
+            #pragma unroll
+            for (int tn = 0; tn < 4; ++tn) res[tn] += vc * float(rowp[tn]);
+          }
+        }
+        #pragma unroll
+        for (int tn = 0; tn < 4; ++tn) {
+          res[tn] += simd_shuffle_down(res[tn], 16);
+          res[tn] += simd_shuffle_down(res[tn], 8);
+          res[tn] += simd_shuffle_down(res[tn], 4);
+        }
+        if (thrM == 0) {
+          #pragma unroll
+          for (int tn = 0; tn < 4; ++tn) tg_red[sg * 20 + thrN * 4 + tn] = res[tn];
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      int thrM = int(lane) / 4, thrN = int(lane) % 4;
+      int out_col = int(out_blk) * 16 + thrN * 4;
+      if (thrM == 0 && out_col < R) {
+        out_col = (out_col + 4 < R) ? out_col : (R - 4);
+        #pragma unroll
+        for (int tn = 0; tn < 4; ++tn) {
+          float sum = tg_red[thrN * 4 + tn];
+          #pragma unroll
+          for (int sgm = 1; sgm < 4; ++sgm) sum += tg_red[sgm * 20 + thrN * 4 + tn];
+          hp[out_col + tn] = float(WT(sum));
+        }
+      }
+    }
+  } else {
+    const uint g = sg * 32 + lane;
+    const int n_iter = K / 1024;
+    for (int sub = 0; sub < 4; ++sub) {
+      int out_row = int(out_blk) * 16 + sub * 4;
+      if (out_row >= R) break;
+      out_row = (out_row + 4 <= R) ? out_row : (R - 4);
+      int bn = int(g) * 4;
+      float res[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      const device WT* mat = dwT + size_t(out_row) * s1;
+      for (int it = 0; it < n_iter; ++it) {
+        float vc[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) { int k = bn + i; vc[i] = float(WT((k < H) ? (xp[k] * ix) : (mp[k - H] * im))); }
+        #pragma unroll
+        for (int tm = 0; tm < 4; ++tm) {
+          const device WT* rowp = mat + size_t(tm) * s1 + bn;
+          #pragma unroll
+          for (int i = 0; i < 4; ++i) res[tm] += float(rowp[i]) * vc[i];
+        }
+        bn += 1024;
+      }
+      if (K - n_iter * 1024 > 0) {
+        float vc[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) { int k = bn + i; vc[i] = (k < K) ? float(WT((k < H) ? (xp[k] * ix) : (mp[k - H] * im))) : 0.0f; }
+        #pragma unroll
+        for (int tm = 0; tm < 4; ++tm) {
+          const device WT* rowp = mat + size_t(tm) * s1;
+          #pragma unroll
+          for (int i = 0; i < 4; ++i) res[tm] += ((bn + i < K) ? float(rowp[bn + i]) : 0.0f) * vc[i];
+        }
+      }
+      #pragma unroll
+      for (int tm = 0; tm < 4; ++tm) {
+        for (ushort sn = 16; sn >= 1; sn >>= 1) res[tm] += simd_shuffle_down(res[tm], sn);
+        if (lane == 0) tg_red[sg * 8 + tm] = res[tm];
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (sg == 0 && lane == 0) {
+        #pragma unroll
+        for (int tm = 0; tm < 4; ++tm) {
+          float sum = tg_red[tm];
+          #pragma unroll
+          for (int sgn = 1; sgn < 8; ++sgn) sum += tg_red[sgn * 8 + tm];
+          hp[out_row + tm] = float(WT(sum));
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+}
+"""
+
+_MC_T1_UP_HEADER = """
+inline float mc_exact_blend(float f, float g, float x, float m) {
+  #pragma clang fp contract(off)
+  float a = (1.0f - f) * x;
+  float b = g * m;
+  return a + b;
+}
+
+template <typename WT, bool SHARED_X, bool WRITE_PRMS>
+inline void mc_t1_up_dual(
+    const device float* h0, const device float* h1, const device float* h2,
+    const device WT* fwT0, const device WT* fwT1, const device WT* fwT2,
+    int64_t fs0_0, int64_t fs1_0, int64_t fs0_1, int64_t fs1_1, int64_t fs0_2, int64_t fs1_2,
+    const device WT* gwT0, const device WT* gwT1, const device WT* gwT2,
+    int64_t gs0_0, int64_t gs1_0, int64_t gs0_1, int64_t gs1_1, int64_t gs0_2, int64_t gs1_2,
+    const device float* x0, const device float* x1, const device float* x2,
+    const device float* msgs,
+    device float* bl0, device float* bl1, device float* bl2,
+    device float* prms0, device float* prms1, device float* prms2,
+    threadgroup float* tg_h, threadgroup float* tg_sq,
+    int H, int R, int msg_offset,
+    uint s, uint c, uint sg, uint lane) {
+  const device float* hp = (c == 0 ? h0 : (c == 1 ? h1 : h2));
+  const device WT* fwT = (c == 0 ? fwT0 : (c == 1 ? fwT1 : fwT2));
+  int64_t fs0 = (c == 0 ? fs0_0 : (c == 1 ? fs0_1 : fs0_2));
+  int64_t fs1 = (c == 0 ? fs1_0 : (c == 1 ? fs1_1 : fs1_2));
+  const device WT* gwT = (c == 0 ? gwT0 : (c == 1 ? gwT1 : gwT2));
+  int64_t gs0 = (c == 0 ? gs0_0 : (c == 1 ? gs0_1 : gs0_2));
+  int64_t gs1 = (c == 0 ? gs1_0 : (c == 1 ? gs1_1 : gs1_2));
+  const device float* xp = SHARED_X ? x0 : (c == 0 ? x0 : (c == 1 ? x1 : x2));
+  const device float* mp = msgs + size_t(msg_offset + int(c)) * H;
+  device float* blp = (c == 0 ? bl0 : (c == 1 ? bl1 : bl2));
+  device float* prp = (c == 0 ? prms0 : (c == 1 ? prms1 : prms2));
+  uint lid = sg * 32 + lane;
+  if (int(lid) < R) tg_h[lid] = hp[lid];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  int thrM = int(lane) / 4, thrN = int(lane) % 4;
+  if (fs1 == 1 && gs1 == 1) {
+    int idx32 = int(sg) * 4 + thrN;
+    int base = int(s) * 128 + idx32 * 4;
+    int out_col = (base + 4 < H) ? base : (H - 4);
+    float rf[4] = {0.0f, 0.0f, 0.0f, 0.0f}, rg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (base < H) {
+      int bm = thrM * 4, n_iter = R / 32;
+      for (int it = 0; it < n_iter; ++it) {
+        float vc[4] = {tg_h[bm], tg_h[bm + 1], tg_h[bm + 2], tg_h[bm + 3]};
+        #pragma unroll
+        for (int tm = 0; tm < 4; ++tm) {
+          const device WT* fr = fwT + size_t(bm + tm) * fs0 + out_col;
+          const device WT* gr = gwT + size_t(bm + tm) * gs0 + out_col;
+          #pragma unroll
+          for (int tn = 0; tn < 4; ++tn) { rf[tn] += vc[tm] * float(fr[tn]); rg[tn] += vc[tm] * float(gr[tn]); }
+        }
+        bm += 32;
+      }
+      if (R - n_iter * 32 > 0) {
+        for (int tm = 0; tm < 4 && bm + tm < R; ++tm) {
+          float vc = tg_h[bm + tm];
+          const device WT* fr = fwT + size_t(bm + tm) * fs0 + out_col;
+          const device WT* gr = gwT + size_t(bm + tm) * gs0 + out_col;
+          #pragma unroll
+          for (int tn = 0; tn < 4; ++tn) { rf[tn] += vc * float(fr[tn]); rg[tn] += vc * float(gr[tn]); }
+        }
+      }
+    }
+    #pragma unroll
+    for (int tn = 0; tn < 4; ++tn) {
+      rf[tn] += simd_shuffle_down(rf[tn], 16); rf[tn] += simd_shuffle_down(rf[tn], 8); rf[tn] += simd_shuffle_down(rf[tn], 4);
+      rg[tn] += simd_shuffle_down(rg[tn], 16); rg[tn] += simd_shuffle_down(rg[tn], 8); rg[tn] += simd_shuffle_down(rg[tn], 4);
+    }
+    if (thrM == 0) {
+      float acc = 0.0f;
+      if (base < H) {
+        #pragma unroll
+        for (int tn = 0; tn < 4; ++tn) {
+          int col = out_col + tn;
+          if (col >= base && col < H) {
+            float v = mc_exact_blend(metal::precise::tanh(rf[tn]), metal::precise::tanh(rg[tn]), xp[col], mp[col]);
+            blp[col] = v;
+            acc += v * v;
+          }
+        }
+      }
+      if constexpr (WRITE_PRMS) tg_sq[idx32] = acc;
+    }
+  } else if (sg < 4) {
+    int idx32 = int(sg) * 8 + thrM;
+    int base = int(s) * 128 + idx32 * 4;
+    int out_row = (base + 4 <= H) ? base : (H - 4);
+    float rf[4] = {0.0f, 0.0f, 0.0f, 0.0f}, rg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (base < H) {
+      int bn = thrN * 4, n_iter = R / 16;
+      const device WT* fm = fwT + size_t(out_row) * fs1;
+      const device WT* gm = gwT + size_t(out_row) * gs1;
+      for (int it = 0; it < n_iter; ++it) {
+        float vc[4] = {tg_h[bn], tg_h[bn + 1], tg_h[bn + 2], tg_h[bn + 3]};
+        #pragma unroll
+        for (int tm = 0; tm < 4; ++tm) {
+          const device WT* fr = fm + size_t(tm) * fs1 + bn;
+          const device WT* gr = gm + size_t(tm) * gs1 + bn;
+          #pragma unroll
+          for (int i = 0; i < 4; ++i) { rf[tm] += float(fr[i]) * vc[i]; rg[tm] += float(gr[i]) * vc[i]; }
+        }
+        bn += 16;
+      }
+      if (R - n_iter * 16 > 0) {
+        float vc[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) vc[i] = (bn + i < R) ? tg_h[bn + i] : 0.0f;
+        #pragma unroll
+        for (int tm = 0; tm < 4; ++tm) {
+          const device WT* fr = fm + size_t(tm) * fs1;
+          const device WT* gr = gm + size_t(tm) * gs1;
+          #pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            if (bn + i < R) { rf[tm] += float(fr[bn + i]) * vc[i]; rg[tm] += float(gr[bn + i]) * vc[i]; }
+          }
+        }
+      }
+    }
+    #pragma unroll
+    for (int tm = 0; tm < 4; ++tm) {
+      rf[tm] += simd_shuffle_down(rf[tm], 2); rf[tm] += simd_shuffle_down(rf[tm], 1);
+      rg[tm] += simd_shuffle_down(rg[tm], 2); rg[tm] += simd_shuffle_down(rg[tm], 1);
+    }
+    if (thrN == 0) {
+      float acc = 0.0f;
+      if (base < H) {
+        #pragma unroll
+        for (int tm = 0; tm < 4; ++tm) {
+          int r = out_row + tm;
+          if (r >= base && r < H) {
+            float v = mc_exact_blend(metal::precise::tanh(rf[tm]), metal::precise::tanh(rg[tm]), xp[r], mp[r]);
+            blp[r] = v;
+            acc += v * v;
+          }
+        }
+      }
+      if constexpr (WRITE_PRMS) tg_sq[idx32] = acc;
+    }
+  }
+  if constexpr (WRITE_PRMS) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      float ssum = simd_sum(tg_sq[lane]);
+      if (lane == 0) prp[s] = ssum;
+    }
+  }
+}
+"""
+
+_MC_T1_FIN_HEADER = """
+template <typename NWT, typename OUTT, bool SHARED_NW>
+inline void mc_t1_fin(
+    const device float* bl0, const device float* bl1, const device float* bl2,
+    float pr_lane,
+    const device NWT* nw0, const device NWT* nw1, const device NWT* nw2,
+    device OUTT* out0, device OUTT* out1, device OUTT* out2,
+    threadgroup float* tg_inv,
+    int H, int n_simds, float norm_eps,
+    uint c, uint sg, uint lane) {
+  const device float* blp = (c == 0 ? bl0 : (c == 1 ? bl1 : bl2));
+  const device NWT* nwp = SHARED_NW ? nw0 : (c == 0 ? nw0 : (c == 1 ? nw1 : nw2));
+  device OUTT* op = (c == 0 ? out0 : (c == 1 ? out1 : out2));
+  if (sg == 0) {
+    float tot = simd_sum(pr_lane);
+    if (lane == 0) tg_inv[0] = metal::precise::rsqrt(tot / float(H) + norm_eps);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float inv = tg_inv[0];
+  for (int s = int(sg); s < n_simds; s += 8) {
+    int base = s * 128 + int(lane) * 4;
+    if (base >= H) continue;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      if (base + i < H) op[base + i] = OUTT(float(nwp[base + i]) * (blp[base + i] * inv));
+    }
+  }
+}
+"""
+
+
+@functools.cache
+def _mc_pre_kernel(n_ctrl, shared_x):
+    inps = (["x0"] if (n_ctrl == 1 or shared_x) else ["x0", "x1", "x2"]) + ["msgs", "cfg"]
+    outs = ["out0"] if n_ctrl == 1 else ["out0", "out1", "out2"]
+    xa = "x0, x0, x0" if (n_ctrl == 1 or shared_x) else "x0, x1, x2"
+    oa = "out0, out0, out0" if n_ctrl == 1 else "out0, out1, out2"
+    sx = "true" if (n_ctrl == 1 or shared_x) else "false"
+    ci = "0" if n_ctrl == 1 else "c"
+    return mx.fast.metal_kernel(
+        name = f"unsloth_inkling2_mc_pre_n{n_ctrl}_sx{int(shared_x)}",
+        input_names = inps, output_names = outs, header = _MC_PRE_HEADER,
+        source = f"""
+        int H = x0_shape[x0_ndim - 1];
+        uint row = threadgroup_position_in_grid.y, c = threadgroup_position_in_grid.z;
+        uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        threadgroup float tg_rx[32], tg_rm[32], tg_invx[1], tg_invm[1];
+        mc_pre_rows<WT, {sx}>({xa}, msgs, {oa}, tg_rx, tg_rm, tg_invx, tg_invm,
+                                        H, int(cfg[1]), int(cfg[2]), cfg[0], row, {ci}, sg, lane);
+        """,
+    )
+
+
+@functools.cache
+def _mc_post_kernel(n_ctrl, shared_x, shared_nw, fuse_norm):
+    inps = (["fd0", "gd0"] if n_ctrl == 1 else ["fd0", "fd1", "fd2", "gd0", "gd1", "gd2"])
+    inps += ["x0"] if (n_ctrl == 1 or shared_x) else ["x0", "x1", "x2"]
+    inps += ["msgs"]
+    if fuse_norm:
+        inps += ["nw0"] if (n_ctrl == 1 or shared_nw) else ["nw0", "nw1", "nw2"]
+    inps += ["cfg"]
+    outs = ["out0"] if n_ctrl == 1 else ["out0", "out1", "out2"]
+    fda = "fd0, fd0, fd0" if n_ctrl == 1 else "fd0, fd1, fd2"
+    gda = "gd0, gd0, gd0" if n_ctrl == 1 else "gd0, gd1, gd2"
+    xa = "x0, x0, x0" if (n_ctrl == 1 or shared_x) else "x0, x1, x2"
+    na = ("static_cast<const device NWT*>(nullptr), static_cast<const device NWT*>(nullptr), static_cast<const device NWT*>(nullptr)"
+          if not fuse_norm else ("nw0, nw0, nw0" if (n_ctrl == 1 or shared_nw) else "nw0, nw1, nw2"))
+    oa = "out0, out0, out0" if n_ctrl == 1 else "out0, out1, out2"
+    sx = "true" if (n_ctrl == 1 or shared_x) else "false"
+    sn = "true" if (n_ctrl == 1 or shared_nw) else "false"
+    ci = "0" if n_ctrl == 1 else "c"
+    return mx.fast.metal_kernel(
+        name = f"unsloth_inkling2_mc_post_n{n_ctrl}_sx{int(shared_x)}_sn{int(shared_nw)}_fn{int(fuse_norm)}",
+        input_names = inps, output_names = outs, header = _MC_POST_HEADER,
+        source = f"""
+        int H = x0_shape[x0_ndim - 1];
+        uint row = threadgroup_position_in_grid.y, c = threadgroup_position_in_grid.z;
+        uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        threadgroup float tg_rms[32], tg_inv[1];
+        mc_post_rows<NWT, OUTT, {sx}, {sn}, {str(fuse_norm).lower()}>(
+            {fda}, {gda}, {xa}, msgs, {na}, {oa}, tg_rms, tg_inv,
+            H, int(cfg[1]), int(cfg[2]), cfg[0], row, {ci}, sg, lane);
+        """,
+    )
+
+
+@functools.cache
+def _mc_t1_down_kernel(n_ctrl, shared_x):
+    inps = (["x0"] if (n_ctrl == 1 or shared_x) else ["x0", "x1", "x2"]) + ["msgs"]
+    inps += ["dwT0"] if n_ctrl == 1 else ["dwT0", "dwT1", "dwT2"]
+    inps += ["cfg"]
+    outs = ["h0"] if n_ctrl == 1 else ["h0", "h1", "h2"]
+    xa = "x0, x0, x0" if (n_ctrl == 1 or shared_x) else "x0, x1, x2"
+    da = "dwT0, dwT0, dwT0" if n_ctrl == 1 else "dwT0, dwT1, dwT2"
+    sa = ("dwT0_strides[0], dwT0_strides[1], dwT0_strides[0], dwT0_strides[1], dwT0_strides[0], dwT0_strides[1]"
+          if n_ctrl == 1 else
+          "dwT0_strides[0], dwT0_strides[1], dwT1_strides[0], dwT1_strides[1], dwT2_strides[0], dwT2_strides[1]")
+    ha = "h0, h0, h0" if n_ctrl == 1 else "h0, h1, h2"
+    sx = "true" if (n_ctrl == 1 or shared_x) else "false"
+    ci = "0" if n_ctrl == 1 else "c"
+    return mx.fast.metal_kernel(
+        name = f"unsloth_inkling2_mc_t1_down_n{n_ctrl}_sx{int(shared_x)}",
+        input_names = inps, output_names = outs, ensure_row_contiguous = False, header = _MC_T1_DOWN_HEADER,
+        source = f"""
+        int H = x0_shape[x0_ndim - 1], R = dwT0_shape[1];
+        uint out_blk = threadgroup_position_in_grid.y, c = threadgroup_position_in_grid.z;
+        uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        threadgroup float tg_rx[32], tg_rm[32], tg_invx[1], tg_invm[1], tg_red[80];
+        mc_t1_down_dual<WT, {sx}>({xa}, msgs, {da}, {sa}, {ha},
+                                            tg_rx, tg_rm, tg_invx, tg_invm, tg_red,
+                                            H, R, int(cfg[1]), cfg[0], out_blk, {ci}, sg, lane);
+        """,
+    )
+
+
+@functools.cache
+def _mc_t1_up_kernel(n_ctrl, shared_x, write_prms):
+    inps = (["h0", "fwT0", "gwT0"] if n_ctrl == 1
+            else ["h0", "h1", "h2", "fwT0", "fwT1", "fwT2", "gwT0", "gwT1", "gwT2"])
+    inps += ["x0"] if (n_ctrl == 1 or shared_x) else ["x0", "x1", "x2"]
+    inps += ["msgs", "cfg"]
+    outs = (["bl0"] if n_ctrl == 1 else ["bl0", "bl1", "bl2"])
+    if write_prms:
+        outs += ["pr0"] if n_ctrl == 1 else ["pr0", "pr1", "pr2"]
+    ha = "h0, h0, h0" if n_ctrl == 1 else "h0, h1, h2"
+    fa = "fwT0, fwT0, fwT0" if n_ctrl == 1 else "fwT0, fwT1, fwT2"
+    ga = "gwT0, gwT0, gwT0" if n_ctrl == 1 else "gwT0, gwT1, gwT2"
+    fsa = ("fwT0_strides[0], fwT0_strides[1], fwT0_strides[0], fwT0_strides[1], fwT0_strides[0], fwT0_strides[1]"
+           if n_ctrl == 1 else
+           "fwT0_strides[0], fwT0_strides[1], fwT1_strides[0], fwT1_strides[1], fwT2_strides[0], fwT2_strides[1]")
+    gsa = ("gwT0_strides[0], gwT0_strides[1], gwT0_strides[0], gwT0_strides[1], gwT0_strides[0], gwT0_strides[1]"
+           if n_ctrl == 1 else
+           "gwT0_strides[0], gwT0_strides[1], gwT1_strides[0], gwT1_strides[1], gwT2_strides[0], gwT2_strides[1]")
+    xa = "x0, x0, x0" if (n_ctrl == 1 or shared_x) else "x0, x1, x2"
+    ba = "bl0, bl0, bl0" if n_ctrl == 1 else "bl0, bl1, bl2"
+    pa = ("static_cast<device float*>(nullptr), static_cast<device float*>(nullptr), static_cast<device float*>(nullptr)"
+          if not write_prms else ("pr0, pr0, pr0" if n_ctrl == 1 else "pr0, pr1, pr2"))
+    sx = "true" if (n_ctrl == 1 or shared_x) else "false"
+    ci = "0" if n_ctrl == 1 else "c"
+    return mx.fast.metal_kernel(
+        name = f"unsloth_inkling2_mc_t1_up_n{n_ctrl}_sx{int(shared_x)}_wp{int(write_prms)}",
+        input_names = inps, output_names = outs, ensure_row_contiguous = False, header = _MC_T1_UP_HEADER,
+        source = f"""
+        int H = x0_shape[x0_ndim - 1], R = fwT0_shape[0];
+        uint s = threadgroup_position_in_grid.y, c = threadgroup_position_in_grid.z;
+        uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        threadgroup float tg_h[64], tg_sq[32];
+        mc_t1_up_dual<WT, {sx}, {str(write_prms).lower()}>(
+            {ha}, {fa}, {fsa}, {ga}, {gsa}, {xa}, msgs, {ba}, {pa}, tg_h, tg_sq,
+            H, R, int(cfg[1]), s, {ci}, sg, lane);
+        """,
+    )
+
+
+@functools.cache
+def _mc_t1_fin_kernel(n_ctrl, shared_nw):
+    inps = (["bl0", "pr0"] if n_ctrl == 1 else ["bl0", "bl1", "bl2", "pr0", "pr1", "pr2"])
+    inps += ["nw0"] if (n_ctrl == 1 or shared_nw) else ["nw0", "nw1", "nw2"]
+    inps += ["cfg"]
+    outs = ["out0"] if n_ctrl == 1 else ["out0", "out1", "out2"]
+    ba = "bl0, bl0, bl0" if n_ctrl == 1 else "bl0, bl1, bl2"
+    pr_expr = "pr0[lane]" if n_ctrl == 1 else "(c == 0 ? pr0[lane] : (c == 1 ? pr1[lane] : pr2[lane]))"
+    na = "nw0, nw0, nw0" if (n_ctrl == 1 or shared_nw) else "nw0, nw1, nw2"
+    oa = "out0, out0, out0" if n_ctrl == 1 else "out0, out1, out2"
+    sn = "true" if (n_ctrl == 1 or shared_nw) else "false"
+    ci = "0" if n_ctrl == 1 else "c"
+    c_decl = "" if n_ctrl == 1 else "uint c = threadgroup_position_in_grid.y;"
+    return mx.fast.metal_kernel(
+        name = f"unsloth_inkling2_mc_t1_fin_n{n_ctrl}_sn{int(shared_nw)}",
+        input_names = inps, output_names = outs, header = _MC_T1_FIN_HEADER,
+        source = f"""
+        int H = bl0_shape[bl0_ndim - 1], n_simds = pr0_shape[pr0_ndim - 1];
+        {c_decl}
+        uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        float pr_lane = (sg == 0 && int(lane) < n_simds) ? {pr_expr} : 0.0f;
+        threadgroup float tg_inv[1];
+        mc_t1_fin<NWT, OUTT, {sn}>({ba}, pr_lane, {na}, {oa}, tg_inv, H, n_simds, cfg[0], {ci}, sg, lane);
+        """,
+    )
+
+
+@functools.cache
+def _mc_cfg(eps, msg_offset, msg_slots):
+    return mx.array([float(eps), float(msg_offset), float(msg_slots)], mx.float32)
+
+
+def _mc_pre_post_launch(ctrls, xs, msgs, msg_offset, msg_slots, norm_weights, norm_eps, out_dtype, shared_x, shared_nw):
+    n_ctrl = len(ctrls)
+    hidden = xs[0].shape[-1]
+    rows = xs[0].size // hidden
+    wt = ctrls[0].down_weight.dtype
+    eps = float(ctrls[0].eps)
+    pshape = (*xs[0].shape[:-1], 2 * hidden)
+    pre_in = ([xs[0]] if (n_ctrl == 1 or shared_x) else list(xs)) + [msgs, _mc_cfg(eps, msg_offset, msg_slots)]
+    pairs = _mc_pre_kernel(n_ctrl, shared_x)(
+        inputs = pre_in, template = [("WT", wt)],
+        grid = (256, rows, n_ctrl), threadgroup = (256, 1, 1),
+        output_shapes = [pshape] * n_ctrl, output_dtypes = [wt] * n_ctrl,
+    )
+    hiddens = [(p @ c.down_weight.T).astype(mx.float32) for p, c in zip(pairs, ctrls)]
+    fds = [h @ c.forget_weight.T for h, c in zip(hiddens, ctrls)]
+    gds = [h @ c.gain_weight.T for h, c in zip(hiddens, ctrls)]
+    fuse_norm = norm_weights is not None
+    nwt = norm_weights[0].dtype if fuse_norm else mx.bfloat16
+    post_in = fds + gds + ([xs[0]] if (n_ctrl == 1 or shared_x) else list(xs)) + [msgs]
+    if fuse_norm:
+        post_in += [norm_weights[0]] if (n_ctrl == 1 or shared_nw) else list(norm_weights)
+    post_in += [_mc_cfg(norm_eps, msg_offset, msg_slots)]
+    return _mc_post_kernel(n_ctrl, shared_x, shared_nw, fuse_norm)(
+        inputs = post_in, template = [("NWT", nwt), ("OUTT", out_dtype)],
+        grid = (256, rows, n_ctrl), threadgroup = (256, 1, 1),
+        output_shapes = [x.shape for x in xs], output_dtypes = [out_dtype] * n_ctrl,
+    )
+
+
+@functools.cache
+def _mc_t1_compiled(out_dtype):
+    return mx.compile(functools.partial(_mc_t1_graph, out_dtype=out_dtype))
+
+
+def _mc_t1_launch(ctrls, xs, msgs, msg_offset, msg_slots, norm_weights, norm_eps, out_dtype, shared_x, shared_nw):
+    return _mc_t1_compiled(out_dtype)(ctrls, xs, msgs, msg_offset, msg_slots, norm_weights, norm_eps, shared_x, shared_nw)
+
+
+def _mc_t1_graph(ctrls, xs, msgs, msg_offset, msg_slots, norm_weights, norm_eps, shared_x, shared_nw, *, out_dtype):
+    n_ctrl = len(ctrls)
+    hidden = xs[0].shape[-1]
+    rank = ctrls[0].down_weight.shape[0]
+    n_simds = ((hidden + 3) // 4 + 31) // 32
+    wt = ctrls[0].down_weight.dtype
+    eps = float(ctrls[0].eps)
+    xs_c = [mx.contiguous(xs[0])] if (n_ctrl == 1 or shared_x) else [mx.contiguous(x) for x in xs]
+    msgs_c = mx.contiguous(msgs)
+    dn_in = xs_c + [msgs_c] + [c.down_weight.T for c in ctrls] + [_mc_cfg(eps, msg_offset, msg_slots)]
+    hiddens = _mc_t1_down_kernel(n_ctrl, shared_x)(
+        inputs = dn_in, template = [("WT", wt)],
+        grid = (256, (rank + 15) // 16, n_ctrl), threadgroup = (256, 1, 1),
+        output_shapes = [(rank,)] * n_ctrl, output_dtypes = [mx.float32] * n_ctrl,
+    )
+    fuse_norm = norm_weights is not None
+    up_in = list(hiddens) + [c.forget_weight.T for c in ctrls] + [c.gain_weight.T for c in ctrls] + xs_c + [msgs_c, _mc_cfg(eps, msg_offset, msg_slots)]
+    up_out = _mc_t1_up_kernel(n_ctrl, shared_x, fuse_norm)(
+        inputs = up_in, template = [("WT", wt)],
+        grid = (256, n_simds, n_ctrl), threadgroup = (256, 1, 1),
+        output_shapes = [x.shape for x in xs] + ([(n_simds,)] * n_ctrl if fuse_norm else []),
+        output_dtypes = [mx.float32] * (2 * n_ctrl if fuse_norm else n_ctrl),
+    )
+    if not fuse_norm:
+        return up_out
+    nwt = norm_weights[0].dtype
+    fin_in = list(up_out) + ([norm_weights[0]] if (n_ctrl == 1 or shared_nw) else list(norm_weights)) + [_mc_cfg(norm_eps, msg_offset, msg_slots)]
+    return _mc_t1_fin_kernel(n_ctrl, shared_nw)(
+        inputs = fin_in, template = [("NWT", nwt), ("OUTT", out_dtype)],
+        grid = (256, n_ctrl, 1), threadgroup = (256, 1, 1),
+        output_shapes = [x.shape for x in xs], output_dtypes = [out_dtype] * n_ctrl,
+    )
+
+
+class _MCStub(NamedTuple):
+    down_weight: mx.array
+    forget_weight: mx.array
+    gain_weight: mx.array
+    eps: float
+
+
+def _mc_ref_out(native_mc_call, ctrl, x, msg, nw, norm_eps, out_dtype):
+    out = native_mc_call(ctrl, x, msg)
+    if nw is not None:
+        out = mx.fast.rms_norm(out, nw, norm_eps).astype(out_dtype)
+    return out
+
+
+def _mc_pre_post_verified(native_mc_call, hidden, rank, wt, nwt, out_dtype, eps, norm_eps):
+    key = (hidden, rank, wt, nwt, out_dtype, float(eps), float(norm_eps))
+    verdict = _MC_PRE_POST_VERIFIED.get(key)
+    if verdict is not None:
+        return verdict
+    with _ATTN_RES_LOCK:
+        verdict = _MC_PRE_POST_VERIFIED.get(key)
+        if verdict is not None:
+            return verdict
+        try:
+            ks = mx.random.split(mx.random.key(hidden ^ (rank * 37)), 6)
+            x = (mx.random.normal((2, 1, hidden), key = ks[0]) * 2.0).astype(mx.float32)
+            msgs = (mx.random.normal((2, 1, 4, hidden), key = ks[1]) * 2.0).astype(mx.float32)
+            stub = _MCStub(
+                down_weight = (mx.random.normal((rank, 2 * hidden), key = ks[2]) * 0.2).astype(wt),
+                forget_weight = (mx.random.normal((hidden, rank), key = ks[3]) * 0.2).astype(wt),
+                gain_weight = (mx.random.normal((hidden, rank), key = ks[4]) * 0.2).astype(wt),
+                eps = eps,
+            )
+            nw = (mx.random.normal((hidden,), key = ks[5]) + 1.0).astype(nwt) if nwt is not None else None
+            native = _mc_ref_out(native_mc_call, stub, x, msgs[..., 2, :], nw, norm_eps, out_dtype)
+            fused = _mc_pre_post_launch((stub,), (x,), msgs, 2, 4, (nw,) if nw is not None else None,
+                                        norm_eps, out_dtype, True, True)[0]
+            verdict = bool(_settled(mx.array_equal(fused.view(mx.uint8), native.view(mx.uint8)).item()))
+        except ValueError:  # inside a graph transformation: fall back without caching failure
+            return False
+        except RuntimeError as error:
+            _unless_failed_buffer(error)
+            return False
+        if not verdict:
+            logger.warning("fused MessageController pre/post differs from stock for H=%d R=%d (%s/%s); using stock",
+                           hidden, rank, wt, nwt)
+        _MC_PRE_POST_VERIFIED[key] = verdict
+        return verdict
+
+
+def _mc_t1_verified(native_mc_call, hidden, rank, wt, nwt, out_dtype, eps, norm_eps):
+    key = (hidden, rank, wt, nwt, out_dtype, float(eps), float(norm_eps))
+    verdict = _MC_T1_VERIFIED.get(key)
+    if verdict is not None:
+        return verdict
+    with _ATTN_RES_LOCK:
+        verdict = _MC_T1_VERIFIED.get(key)
+        if verdict is not None:
+            return verdict
+        try:
+            ks = mx.random.split(mx.random.key((hidden * 7) ^ (rank * 53)), 6)
+            x = (mx.random.normal((1, 1, hidden), key = ks[0]) * 2.0).astype(mx.float32)
+            msgs = (mx.random.normal((1, 1, 4, hidden), key = ks[1]) * 2.0).astype(mx.float32)
+            dw_raw = (mx.random.normal((2, hidden, rank), key = ks[2]) * 0.2).astype(wt)
+            dw_col = dw_raw.transpose(2, 0, 1).reshape(rank, -1)
+            dw_row = mx.contiguous(dw_col)
+            gates_raw = (mx.random.normal((rank, 2 * hidden), key = ks[3]) * 0.2).astype(wt)
+            fw_col, gw_col = gates_raw[:, hidden:].T, gates_raw[:, :hidden].T
+            fw_row, gw_row = mx.contiguous(fw_col), mx.contiguous(gw_col)
+            nw = (mx.random.normal((hidden,), key = ks[5]) + 1.0).astype(nwt) if nwt is not None else None
+            verdict = True
+            for dw, fw, gw in ((dw_col, fw_row, gw_row), (dw_row, fw_row, gw_row), (dw_col, fw_col, gw_col)):
+                stub = _MCStub(down_weight = dw, forget_weight = fw, gain_weight = gw, eps = eps)
+                native = _mc_ref_out(native_mc_call, stub, x, msgs[..., 1, :], nw, norm_eps, out_dtype)
+                fused = _mc_t1_launch((stub,), (x,), msgs, 1, 4, (nw,) if nw is not None else None,
+                                      norm_eps, out_dtype, True, True)[0]
+                if not bool(_settled(mx.array_equal(fused.view(mx.uint8), native.view(mx.uint8)).item())):
+                    verdict = False
+                    break
+        except ValueError:  # inside a graph transformation: fall back without caching failure
+            return False
+        except RuntimeError as error:
+            _unless_failed_buffer(error)
+            return False
+        _MC_T1_VERIFIED[key] = verdict
+        return verdict
+
+
+def _mc_matrix_order(weight, promoted):
+    view = memoryview(weight)
+    row, col = view.strides
+    unit = view.itemsize
+    if col == unit and row >= weight.shape[1] * unit:
+        # A non-dense transpose cast to fp32 is copied row-major, reversing the GEMV tree.
+        if promoted and weight.dtype != mx.float32 and row != weight.shape[1] * unit:
+            return None
+        return "C"
+    return "F" if row == unit and col >= weight.shape[0] * unit else None
+
+
+def _mc_t1_weights(dw, fw, gw, eps):
+    down, forget, gain = dw.__copy__(), fw.__copy__(), gw.__copy__()
+    try:
+        # The buffer-size query rejects unscheduled arrays, including compile tracers, without evaluating them.
+        mx.get_array_buffer_size(down, forget, gain)
+    except ValueError:
+        return None
+    gate = _mc_matrix_order(forget, True)
+    if gate is None or _mc_matrix_order(gain, True) != gate or _mc_matrix_order(down, False) is None:
+        return False
+    return _MCStub(down, forget, gain, eps)
+
+
+def _try_fused_mc_group(native_mc_call, ctrls, xs, msgs, msg_offset, msg_slots, norms, out_dtype):
+    n_ctrl = len(ctrls)
+    if (n_ctrl not in (1, 3) or mx.default_device() != mx.gpu
+            or not isinstance(msgs, mx.array) or msgs.dtype != mx.float32):
+        return None
+    x0 = xs[0]
+    if not isinstance(x0, mx.array) or x0.dtype != mx.float32 or x0.ndim < 2 or x0.size == 0:
+        return None
+    hidden = x0.shape[-1]
+    if hidden <= 64 or hidden > 4096:
+        return None
+    expected_msg_shape = (*x0.shape[:-1], msg_slots, hidden) if msg_slots > 1 else x0.shape
+    if msgs.shape != expected_msg_shape or msg_offset < 0 or msg_offset + n_ctrl > msg_slots:
+        return None
+    if any(not isinstance(x, mx.array) or x.shape != x0.shape or x.dtype != mx.float32 for x in xs[1:]):
+        return None
+    c0 = ctrls[0]
+    dw0 = getattr(c0, "down_weight", None)
+    if not isinstance(dw0, mx.array) or dw0.ndim != 2 or dw0.dtype not in _ATTN_RES_DTYPES:
+        return None
+    rank, wt, eps = dw0.shape[0], dw0.dtype, float(getattr(c0, "eps", 1e-6))
+    if rank <= 0 or dw0.shape[1] != 2 * hidden:
+        return None
+    rows = x0.size // hidden
+    t1 = rows == 1 and 8 <= rank <= 64 and rank % 4 == 0 and 2 * hidden >= 16 * max(rank, 16)
+    weights = []
+    for c in ctrls:
+        dw = dw0 if c is c0 else getattr(c, "down_weight", None)
+        fw, gw = getattr(c, "forget_weight", None), getattr(c, "gain_weight", None)
+        if (not isinstance(dw, mx.array) or not isinstance(fw, mx.array) or not isinstance(gw, mx.array)
+                or dw.shape != (rank, 2 * hidden) or fw.shape != (hidden, rank) or gw.shape != (hidden, rank)
+                or dw.dtype != wt or fw.dtype != wt or gw.dtype != wt or (c is not c0 and float(getattr(c, "eps", 1e-6)) != eps)):
+            return None
+        if t1:
+            prepared = _mc_t1_weights(dw, fw, gw, eps)
+            if prepared is None:
+                return None
+            if prepared:
+                weights.append(prepared)
+            else:
+                t1 = False
+    norm_weights, norm_eps, nwt = None, 1e-6, None
+    if norms is not None:
+        if out_dtype not in _ATTN_RES_DTYPES:
+            return None
+        ws = []
+        for nrm in norms:
+            w = nrm.get("weight")
+            if not isinstance(w, mx.array) or w.shape != (hidden,) or w.dtype not in _ATTN_RES_DTYPES:
+                return None
+            ws.append(w)
+        nwt, norm_eps = ws[0].dtype, float(norms[0].eps)
+        if any(w.dtype != nwt for w in ws[1:]) or any(float(n.eps) != norm_eps for n in norms[1:]):
+            return None
+        norm_weights = tuple(ws)
+    else:
+        out_dtype = mx.float32
+    shared_x = all(x is x0 for x in xs)
+    shared_nw = norm_weights is None or all(w is norm_weights[0] for w in norm_weights)
+    # Stock's down projection splits K over 4 simdgroups (gemv_t) from K >= 256, or takes one simdgroup row
+    # (gemv) from K >= 16 * rank; the up projections reduce over K = rank <= 64 in one simdgroup. Under 8
+    # elements MLX binds the hidden vector in constant memory, which the kernels do not take.
+    if t1 and _mc_t1_verified(native_mc_call, hidden, rank, wt, nwt, out_dtype, eps, norm_eps):
+        return _mc_t1_launch(weights, xs, msgs, msg_offset, msg_slots, norm_weights, norm_eps, out_dtype, shared_x, shared_nw)
+    if not _mc_pre_post_verified(native_mc_call, hidden, rank, wt, nwt, out_dtype, eps, norm_eps):
+        return None
+    return _mc_pre_post_launch(ctrls, xs, msgs, msg_offset, msg_slots, norm_weights, norm_eps, out_dtype, shared_x, shared_nw)
+
+
+class _Inkling2Fusion(NamedTuple):
+    bindings: list
+    native: Callable
+    eligible: Callable
+    mask: Callable
+
+
+def _mc_verify_stock(module):
+    # Under Fast Verify fewer host ops per verify block can lower the CPU clock enough to lose the round.
+    return "_unsloth_mc_fast_verify" in module.__dict__ and getattr(_VERIFY_STATE, "attention", False)
+
+
+def _inkling2_eligible(base, fused_cls, fused_call):
+    # A generated-class module still runs our code only while its class keeps the call it was built with.
+    return lambda mod: ((type(mod) is base or type(mod) is fused_cls and fused_cls.__call__ is fused_call)
+                        and not mod.training and "__call__" not in vars(mod))
+
+
+def _inkling2_ar_fusion(language, ar_base, bindings):
+    native_ar_fn = language._attention_residual
+    key = (ar_base, tuple((id(space), name, id(value)) for space, name, value in bindings))
     if key not in _ATTN_RES_CLASSES:
         def fused_ar_call(self, blocks, partial):
             if not self.training and _bindings_intact(bindings):
@@ -22636,25 +23544,48 @@ def _inkling2_attn_res_classes(ar_base, layer_base, bindings, native_ar_fn, mask
             return ar_base.__call__(self, blocks, partial)
 
         ar_cls = type("_FusedInkling2AttentionResidual", (ar_base,), {"__call__": fused_ar_call})
-        ar_types = (ar_base, ar_cls)
+        _ATTN_RES_CLASSES[key] = (ar_cls, _inkling2_eligible(ar_base, ar_cls, fused_ar_call))
+    ar_cls, eligible = _ATTN_RES_CLASSES[key]
+    return ar_cls, _Inkling2Fusion(bindings, native_ar_fn, eligible, language._cache_padding_mask)
 
-        def _eligible_ar(mod):
-            cls = type(mod)
-            return ((cls is ar_base or cls is ar_cls and cls.__call__ is fused_ar_call)
-                    and not mod.training and "__call__" not in vars(mod))
 
+def _inkling2_mc_fusion(language, mc_base, bindings):
+    native_mc_call = mc_base.__call__
+    key = (mc_base, tuple((id(space), name, id(value)) for space, name, value in bindings))
+    if key not in _MC_CLASSES:
+        def fused_mc_call(self, x, message):
+            if not self.training and not _mc_verify_stock(self) and _bindings_intact(bindings):
+                fused = _try_fused_mc_group(native_mc_call, (self,), (x,), message, 0, 1, None, mx.float32)
+                if fused is not None:
+                    return fused[0]
+            return mc_base.__call__(self, x, message)
+
+        mc_cls = type("_FusedInkling2MessageController", (mc_base,), {"__call__": fused_mc_call})
+        _MC_CLASSES[key] = (mc_cls, _inkling2_eligible(mc_base, mc_cls, fused_mc_call))
+    mc_cls, eligible = _MC_CLASSES[key]
+    return mc_cls, _Inkling2Fusion(bindings, native_mc_call, eligible, language._cache_padding_mask)
+
+
+def _inkling2_layer_class(layer_base):
+    if layer_base not in _INKLING2_LAYER_CLASSES:
         def fused_layer_call(self, x, blocks, cache = None, messages = None, speculative_verify = False):
-            stand_ins = (self.input_layernorm, self.post_attention_layernorm) if self.is_sliding else (self.post_attention_layernorm,)
-            if (self.training or not _bindings_intact(bindings) or mx.default_device() != mx.gpu
-                    or not all(type(n) is nn.RMSNorm and not n.training and "__call__" not in vars(n) for n in stand_ins)):
+            # Without messages the attention-residual fusion owns the call, with them the message controllers'.
+            fusion = self.__dict__.get("_unsloth_attn_res_ctx" if messages is None else "_unsloth_mc_ctx")
+            stand_ins = ((self.input_layernorm,) if self.is_sliding else
+                         (self.q_input_layernorm, self.k_input_layernorm, self.v_input_layernorm) if messages is not None
+                         else ())
+            if (fusion is None or messages is not None and _mc_verify_stock(self) or self.training
+                    or not _bindings_intact(fusion.bindings) or mx.default_device() != mx.gpu
+                    or not all(type(n) is nn.RMSNorm and not n.training and "__call__" not in vars(n)
+                               for n in (*stand_ins, self.post_attention_layernorm))):
                 return layer_base.__call__(self, x, blocks, cache = cache, messages = messages,
                                            speculative_verify = speculative_verify)
             conv = cache[1] if cache is not None else None
-            mask = mask_fn(conv, x.shape[1])
+            mask = fusion.mask(conv, x.shape[1])
             if self.is_sliding and messages is None:
                 normed = None
-                if self.attention_input is not None and _eligible_ar(self.attention_input):
-                    normed = _try_fused_attn_res(native_ar_fn, self.attention_input, blocks, x,
+                if self.attention_input is not None and fusion.eligible(self.attention_input):
+                    normed = _try_fused_attn_res(fusion.native, self.attention_input, blocks, x,
                                                  norm = self.input_layernorm, out_dtype = x.dtype)
                 if normed is None:
                     mixed = self.attention_input(blocks, x) if self.attention_input is not None else x[..., None, :]
@@ -22663,18 +23594,22 @@ def _inkling2_attn_res_classes(ar_base, layer_base, bindings, native_ar_fn, mask
             else:
                 mixed = self.attention_input(blocks, x) if self.attention_input is not None else x[..., None, :]
                 parts = [mixed[..., min(i, mixed.shape[-2] - 1), :] for i in range(3)]
-                if messages is not None:
-                    parts = [
-                        self.controllers[name](part, messages[..., i, :])
-                        for i, (name, part) in enumerate(zip(("attn", "k", "v"), parts))
-                    ]
                 norms = (
                     (self.input_layernorm,) * 3
                     if self.is_sliding
                     else (self.q_input_layernorm, self.k_input_layernorm, self.v_input_layernorm)
                 )
-                parts = [norm(part).astype(x.dtype) for norm, part in zip(norms, parts)]
-                attn = self.self_attn(*parts, cache = cache, conv_mask = mask)
+                normed = None
+                if messages is not None:
+                    ctrls = tuple(self.controllers[name] for name in ("attn", "k", "v"))
+                    if all(fusion.eligible(c) for c in ctrls):
+                        normed = _try_fused_mc_group(fusion.native, ctrls, (parts[0],) * 3 if mixed.shape[-2] == 1 else parts,
+                                                     messages, 0, 4, norms, x.dtype)
+                    if normed is None:
+                        parts = [c(part, messages[..., i, :]) for i, (c, part) in enumerate(zip(ctrls, parts))]
+                if normed is None:
+                    normed = [norm(part).astype(x.dtype) for norm, part in zip(norms, parts)]
+                attn = self.self_attn(*normed, cache = cache, conv_mask = mask)
             residual = self.attn_sconv(
                 attn, conv, mask, residual = None if self.is_block_boundary else x, output_dtype = mx.float32,
             )
@@ -22682,24 +23617,95 @@ def _inkling2_attn_res_classes(ar_base, layer_base, bindings, native_ar_fn, mask
                 blocks.append(x)
             if messages is None:
                 hidden = (
-                    _try_fused_attn_res(native_ar_fn, self.mlp_input, blocks, residual,
+                    _try_fused_attn_res(fusion.native, self.mlp_input, blocks, residual,
                                         norm = self.post_attention_layernorm, out_dtype = x.dtype)
-                    if _eligible_ar(self.mlp_input) else None
+                    if fusion.eligible(self.mlp_input) else None
                 )
                 if hidden is None:
                     hidden = self.post_attention_layernorm(self.mlp_input(blocks, residual)[..., 0, :]).astype(x.dtype)
             else:
-                hidden = self.controllers["mlp"](self.mlp_input(blocks, residual)[..., 0, :], messages[..., 3, :])
-                hidden = self.post_attention_layernorm(hidden).astype(x.dtype)
+                mixed = self.mlp_input(blocks, residual)[..., 0, :]
+                ctrl = self.controllers["mlp"]
+                hidden = (_try_fused_mc_group(fusion.native, (ctrl,), (mixed,), messages, 3, 4,
+                                              (self.post_attention_layernorm,), x.dtype)
+                          if fusion.eligible(ctrl) else None)
+                hidden = (hidden[0] if hidden is not None
+                          else self.post_attention_layernorm(ctrl(mixed, messages[..., 3, :])).astype(x.dtype))
             hidden = self.mlp(hidden, speculative_verify = speculative_verify)
             out = self.mlp_sconv(hidden, conv, mask, residual = residual, output_dtype = x.dtype)
             if conv is not None:
                 conv.advance(x.shape[1])
             return out
 
-        layer_cls = type("_FusedInkling2AttnResDecoderLayer", (layer_base,), {"__call__": fused_layer_call})
-        _ATTN_RES_CLASSES[key] = (ar_cls, layer_cls)
-    return _ATTN_RES_CLASSES[key]
+        _INKLING2_LAYER_CLASSES[layer_base] = type("_FusedInkling2DecoderLayer", (layer_base,), {"__call__": fused_layer_call})
+    return _INKLING2_LAYER_CLASSES[layer_base]
+
+
+_INKLING2_FUSIONS = ("attn_res", "mc")
+
+
+@contextmanager
+def _inkling2_scope(model, modules, tag, switch, contract, leaf_name, leaf_fusion, verify_stock = False):
+    """Patch one Inkling 2 leaf class and the `DecoderLayer` class both Inkling 2 fusions share.
+
+    Owners are counted per fusion in `_unsloth_<tag>_scopes`; a layer keeps the shared class while either
+    fusion holds it, and the last owner restores only a class nobody replaced meanwhile."""
+    prefix = f"_unsloth_{tag}_"
+    changed = []
+    fast_verify = verify_stock and _fast_verify_held(model)
+    try:
+        with _ATTN_RES_LOCK:
+            language = sys.modules.get(_INKLING2_LANGUAGE)
+            leaf_base = getattr(language, leaf_name, None)
+            layer_base = getattr(language, "DecoderLayer", None)
+            rms = mx.fast.rms_norm
+            if (os.environ.get(switch, "1") != "0" and mx.metal.is_available()
+                    and leaf_base is not None and layer_base is not None):
+                resolved = None
+                for _, module in _fusion_modules(model, modules):
+                    if not isinstance(module, (leaf_base, layer_base)):
+                        continue
+                    state = module.__dict__
+                    if state.get(prefix + "scopes"):
+                        state[prefix + "scopes"] += 1
+                        changed.append(module)
+                        continue
+                    if resolved is None:
+                        bindings = _resolved_bindings(contract)
+                        resolved = (() if bindings is None or not (
+                            type(rms) is type(mx.add) and rms.__module__ == "mlx.core.fast" and rms.__name__ == "rms_norm")
+                            else (*leaf_fusion(language, leaf_base, bindings), _inkling2_layer_class(layer_base)))
+                    if not resolved:
+                        break
+                    leaf_cls, fusion, layer_cls = resolved
+                    cls = type(module)
+                    held = any(state.get(f"_unsloth_{t}_scopes") for t in _INKLING2_FUSIONS)
+                    if cls is leaf_base or (cls is layer_base and not held):
+                        module.__class__ = leaf_cls if cls is leaf_base else layer_cls
+                    elif not (cls is layer_cls and held):
+                        continue
+                    state[prefix + "native"] = cls if cls is leaf_base else layer_base
+                    state[prefix + "patched"] = type(module)
+                    state[prefix + "scopes"] = 1
+                    if cls is not leaf_base:
+                        state[prefix + "ctx"] = fusion
+                    if fast_verify:
+                        state[prefix + "fast_verify"] = True
+                    changed.append(module)
+        yield model
+    finally:
+        with _ATTN_RES_LOCK:
+            for module in reversed(changed):
+                state = module.__dict__
+                scopes = state.get(prefix + "scopes", 0)
+                if scopes > 1:
+                    state[prefix + "scopes"] = scopes - 1
+                    continue
+                native, patched = state.get(prefix + "native"), state.get(prefix + "patched")
+                for name in ("scopes", "native", "patched", "ctx", "fast_verify"):
+                    state.pop(prefix + name, None)
+                if type(module) is patched and not any(state.get(f"_unsloth_{t}_scopes") for t in _INKLING2_FUSIONS):
+                    module.__class__ = native
 
 
 @contextmanager
@@ -22709,56 +23715,23 @@ def exact_inkling2_attn_res(model, *, _modules = None):
 
     `UNSLOTH_MLX_INKLING2_ATTN_RES=0` disables this scope.
     """
-    changed = []
-    try:
-        with _ATTN_RES_LOCK:
-            language = sys.modules.get(_INKLING2_LANGUAGE)
-            ar_base = getattr(language, "AttentionResidual", None)
-            layer_base = getattr(language, "DecoderLayer", None)
-            if (os.environ.get("UNSLOTH_MLX_INKLING2_ATTN_RES", "1") != "0"
-                    and mx.metal.is_available() and ar_base is not None and layer_base is not None):
-                resolved = None
-                for _, module in _fusion_modules(model, _modules):
-                    if not isinstance(module, (ar_base, layer_base)):
-                        continue
-                    if module.__dict__.get("_unsloth_attn_res_scopes"):
-                        module._unsloth_attn_res_scopes += 1
-                        changed.append(module)
-                        continue
-                    base = ar_base if type(module) is ar_base else layer_base if type(module) is layer_base else None
-                    if base is None:
-                        continue
-                    if resolved is None:
-                        bindings = _resolved_bindings(_INKLING2_ATTN_RES_CONTRACT)
-                        rms = mx.fast.rms_norm
-                        if bindings is None or not (type(rms) is type(mx.add) and rms.__module__ == "mlx.core.fast"
-                                                    and rms.__name__ == "rms_norm"):
-                            resolved = ()
-                        else:
-                            ar_cls, layer_cls = _inkling2_attn_res_classes(
-                                ar_base, layer_base, bindings, language._attention_residual, language._cache_padding_mask,
-                            )
-                            resolved = (ar_cls, layer_cls)
-                    if not resolved:
-                        break
-                    target_cls = resolved[0] if base is ar_base else resolved[1]
-                    module.__class__ = target_cls
-                    module._unsloth_attn_res_native = base
-                    module._unsloth_attn_res_patched = target_cls
-                    module._unsloth_attn_res_scopes = 1
-                    changed.append(module)
+    with _inkling2_scope(model, _modules, "attn_res", "UNSLOTH_MLX_INKLING2_ATTN_RES",
+                         _INKLING2_ATTN_RES_CONTRACT, "AttentionResidual", _inkling2_ar_fusion):
         yield model
-    finally:
-        with _ATTN_RES_LOCK:
-            for module in reversed(changed):
-                scopes = module.__dict__.get("_unsloth_attn_res_scopes", 0)
-                if scopes > 1:
-                    module._unsloth_attn_res_scopes = scopes - 1
-                    continue
-                if type(module) is module.__dict__.get("_unsloth_attn_res_patched"):
-                    module.__class__ = module._unsloth_attn_res_native
-                for name in ("_unsloth_attn_res_scopes", "_unsloth_attn_res_native", "_unsloth_attn_res_patched"):
-                    module.__dict__.pop(name, None)
+
+
+@contextmanager
+def exact_inkling2_message_controller(model, *, _modules = None):
+    """Fuse Inkling 2 `MessageController` calls (and the downstream `RMSNorm` inside a decoder layer) into
+    bitwise-identical Metal kernels: fused RMS-norm pre and blend post steps around stock projections, or
+    the whole controller in three launches for a single row. Under the generation's Fast Verify decision,
+    speculative verify blocks keep the stock controllers.
+
+    `UNSLOTH_MLX_INKLING2_MESSAGE_CTRL=0` disables this scope.
+    """
+    with _inkling2_scope(model, _modules, "mc", "UNSLOTH_MLX_INKLING2_MESSAGE_CTRL",
+                         _INKLING2_MC_CONTRACT, "MessageController", _inkling2_mc_fusion, verify_stock = True):
+        yield model
 _INKLING2_DECODE_SUBMIT_CONTRACT = {_INKLING2_LANGUAGE: {"TextModel.__call__": "8be327f5050339de"}}
 _INKLING2_DECODE_SUBMIT_CADENCE = 4
 _INKLING2_DECODE_SUBMIT_LOCK = RLock()
@@ -23286,6 +24259,7 @@ INFERENCE_SCOPES = [
     InferenceScope(exact_dilated_depthwise_conv),
     InferenceScope(compact_conv_state),
     InferenceScope(exact_inkling2_attn_res),
+    InferenceScope(exact_inkling2_message_controller),
     InferenceScope(exact_inkling2_decode_submit),
     InferenceScope(fused_short_conv),
     InferenceScope(fused_dynamic_conv),
