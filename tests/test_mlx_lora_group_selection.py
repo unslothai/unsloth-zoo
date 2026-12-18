@@ -852,3 +852,10 @@ def test_kept_tower_adapters_on_a_text_only_model_still_warn():
     model._unsloth_text_only_vlm = True
     with pytest.warns(UserWarning, match="text_only=True"):
         _peft(model, train_vision=True)
+
+
+def test_kept_single_projection_tower_accepts_the_same_default_request():
+    kwargs = {"train_vision": True, "finetune_language_layers": False}
+    model = _peft(_vlm(tower=_build((VISION, VISION))), **kwargs)
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    _peft(model, **kwargs)

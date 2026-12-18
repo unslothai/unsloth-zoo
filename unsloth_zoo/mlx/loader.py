@@ -597,21 +597,26 @@ def _uncovered_targets(roots, target_modules, skip_subtrees=(), *, exact=False, 
 
 
 def _read_without_kept_wrappers(module, read):
-    """Call ``read()`` with every kept wrapper under ``module`` swapped for its base: roles are read from layer names
+    """Call ``read(view)`` with every kept wrapper under ``module`` swapped for its base: roles are read from layer names
     and siblings, and a wrapper hides its projection behind `linear` / `conv`, so a fresh call's view is the bare one."""
+    def base_of(child):
+        if not type(child).__name__.startswith(("LoRA", "DoRA")):
+            return None
+        return next((getattr(child, attr) for attr in ("linear", "conv", "embedding")
+                     if getattr(child, attr, None) is not None), None)
+
+    # A wrapper at the root (a tower that is one projection) is read as its base.
+    view = base_of(module) or module
     swapped = []
     try:
-        for name, child in list(module.named_modules()):
-            if not name or not type(child).__name__.startswith(("LoRA", "DoRA")):
-                continue
-            base = next((getattr(child, attr) for attr in ("linear", "conv", "embedding")
-                         if getattr(child, attr, None) is not None), None)
+        for name, child in list(view.named_modules()):
+            base = base_of(child) if name else None
             if base is not None:
                 parent_path, _dot, leaf = name.rpartition(".")
-                parent = _navigate(module, parent_path) if parent_path else module
+                parent = _navigate(view, parent_path) if parent_path else view
                 _set_child(parent, leaf, base)
                 swapped.append((parent, leaf, child))
-        return read()
+        return read(view)
     finally:
         for parent, leaf, child in reversed(swapped):
             _set_child(parent, leaf, child)
@@ -11494,8 +11499,8 @@ class FastMLXModel:
                 language_missing, language_matched = _uncovered_language_targets(
                     language, requested, finetune_last_n_layers,
                     layer_keys=(
-                        _read_without_kept_wrappers(language, lambda: _language_layer_keys(
-                            language, finetune_attention_modules, finetune_mlp_modules,
+                        _read_without_kept_wrappers(language, lambda view: _language_layer_keys(
+                            view, finetune_attention_modules, finetune_mlp_modules,
                         ))
                         if targets_defaulted else None
                     ),
@@ -11530,8 +11535,8 @@ class FastMLXModel:
                     # The tower pass adapts each named (or, by default, each role-selected) projection.
                     nested = [attr for owner, attr, _p, _m in projector if owner is vision_module]
                     wanted = (
-                        set(_read_without_kept_wrappers(vision_module, lambda: _vision_projection_paths(
-                            vision_module, finetune_attention_modules, finetune_mlp_modules, skip_subtrees=nested,
+                        set(_read_without_kept_wrappers(vision_module, lambda view: _vision_projection_paths(
+                            view, finetune_attention_modules, finetune_mlp_modules, skip_subtrees=nested,
                         )))
                         if targets_defaulted else requested
                     )
@@ -11605,7 +11610,13 @@ class FastMLXModel:
             # Reloaded PEFT full-state modules: modules_to_save always train, the rest only if their base did.
             from .utils import _full_state_base_module
             names = {id(module): name for name, module in modules.items()}
-            float16_model = _has_float16_parameters(model)
+            # The base's dtype, not the kept adapters' (a float16 adapter can sit on a float32 base).
+            import mlx.core as mx
+            from .utils import collect_mlx_lora_adapter_tensors
+            adapter_keys = set(collect_mlx_lora_adapter_tensors(model))
+            float16_model = any(
+                v.dtype == mx.float16 for k, v in mlx.utils.tree_flatten(model.parameters()) if k not in adapter_keys
+            )
             for path, origin in dict(getattr(model, "_unsloth_full_state_modules", None) or {}).items():
                 module = modules.get(path)
                 if module is None:

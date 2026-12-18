@@ -343,3 +343,11 @@ def test_kept_float16_full_state_modules_train_in_float32():
     assert model.model.embed_tokens.weight.dtype == mx.float32
     assert "model.embed_tokens.weight" in dict(tree_flatten(model.trainable_parameters()))
     assert model(mx.array([[1, 2]])).dtype == mx.float16
+
+
+def test_kept_float16_adapters_leave_a_float32_base_embedding_float32():
+    model = _as_reloaded(_peft(llama.Model(llama.ModelArgs(**ARGS))))
+    model.update(tree_unflatten([(k, v.astype(mx.float16)) for k, v in _lora(model).items()]))
+    model._unsloth_full_state_modules = {"model.embed_tokens": "modules_to_save"}
+    model = _peft(model)
+    assert model.model.embed_tokens(mx.array([[1]])).dtype == mx.float32
