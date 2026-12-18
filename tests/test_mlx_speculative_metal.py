@@ -5199,11 +5199,20 @@ def _loop_companion(path, depth, taps, declared = "top"):
     config = dict(architectures = ["DFlash2DraftModel"], model_type = "qwen3", hidden_size = 256, intermediate_size = 256, num_hidden_layers = 2,
                   num_attention_heads = 4, num_key_value_heads = 2, head_dim = 64, vocab_size = 512, layer_types = ["sliding_attention"] * 2,
                   sliding_window = 64, dflash_config = dflash, **({} if declared == "omitted" else {"num_target_layers": 2 if declared == "nested" else depth}))
-    model = dflash2.Model(dflash2.ModelConfig.from_dict({**config, "num_target_layers": None, "dflash_config": {**dflash, "num_target_layers": None}}))
+    shape_only = max(taps) + 1   # weights don't depend on it; mlx-vlm < 0.8.3 refuses a null depth
+    model = dflash2.Model(dflash2.ModelConfig.from_dict({**config, "num_target_layers": shape_only,
+                                                         "dflash_config": {**dflash, "num_target_layers": shape_only}}))
     path.mkdir()
     (path / "config.json").write_text(json.dumps(config))
     mx.save_safetensors(str(path / "model.safetensors"), dict(tree_flatten(model.parameters())))
     return path
+
+
+def _skip_unpinned_dflash2():
+    from importlib.metadata import version
+    from packaging.version import Version
+    if Version(version("mlx-vlm")) < Version("0.8.3"):
+        pytest.skip("mlx-vlm < 0.8.3 has other DFlash2 bodies, so stock's refusal stands")
 
 
 @pytest.mark.parametrize("declared", ["top", "nested", "omitted"])
@@ -5214,6 +5223,7 @@ def test_a_dflash2_companion_of_a_looped_inkling2_target_taps_its_visits_on_its_
     from unsloth_zoo.mlx.generate import SamplingParams
     from unsloth_zoo.mlx import speculative
     from unsloth_zoo.mlx.speculative import companion_drafter
+    _skip_unpinned_dflash2()
     (model, ids), lm = inkling2, inkling2[0].language_model
     visits, prompt = len(lm.model.layer_indices), mx.array([ids[0][:8]])
     assert visits > len(lm.model.layers)
@@ -5267,6 +5277,7 @@ def test_a_dflash2_companion_of_a_looped_inkling2_target_taps_its_visits_on_its_
 def test_a_dflash2_companion_loads_while_another_load_holds_the_adapted_parser(inkling2, tmp_path, monkeypatch):
     import threading
     from unsloth_zoo.mlx import speculative
+    _skip_unpinned_dflash2()
     lm, (arrived, held) = inkling2[0].language_model, (threading.Event(), threading.Event())
     path, lock = _loop_companion(tmp_path / "companion", visits := len(lm.model.layer_indices), [1, 3, visits]), speculative._DFLASH2_EXPORTS
     gate = type("Gate", (), {"__enter__": lambda self: (threading.current_thread() is threading.main_thread() and arrived.set(), lock.__enter__())[1],
