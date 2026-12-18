@@ -5047,6 +5047,13 @@ def _fp16_needs_bf16_modules(model):
     return tuple(modules)
 
 
+def _mlx_dtype(dtype):
+    """Compared by name: an mx dtype's == raises on anything that is not a dtype."""
+    import mlx.core as mx
+    supported = {"float16": mx.float16, "bfloat16": mx.bfloat16, "float32": mx.float32}
+    return supported.get(str(dtype).lower().replace("torch.", "").replace("mlx.core.", ""))
+
+
 def _resolve_full_finetune_dtype(target_dtype, float32_mixed_precision, mx):
     if target_dtype == mx.bfloat16:
         if type(float32_mixed_precision) is not bool:
@@ -9828,14 +9835,15 @@ class FastMLXModel:
         chip = mx.device_info().get("device_name", "") or ""
         bf16_supported = not chip.startswith(("Apple M1", "Apple M2"))
         target_dtype = None
+        # "auto" is not a dtype, so the default below applies.
+        torch_dtype = kwargs.pop("torch_dtype", None)
+        if dtype is None and torch_dtype != "auto":
+            dtype = torch_dtype
         if dtype is None:
             target_dtype = mx.bfloat16 if bf16_supported else mx.float16
         else:
-            if isinstance(dtype, str):
-                target_dtype = getattr(mx, dtype, None)
-            elif dtype in (mx.float16, mx.bfloat16, mx.float32):
-                target_dtype = dtype
-            if target_dtype not in (mx.float16, mx.bfloat16, mx.float32):
+            target_dtype = _mlx_dtype(dtype)
+            if target_dtype is None:
                 raise ValueError(
                     f"Unsloth: Unsupported dtype {dtype!r}. "
                     f"Use 'float16', 'bfloat16', or 'float32'."
