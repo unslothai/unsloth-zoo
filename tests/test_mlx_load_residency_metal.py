@@ -813,6 +813,7 @@ def test_offloaded_rows_are_read_uncached_once_then_from_the_row_cache(tmp_path,
     table._planes.start()
     np.testing.assert_array_equal(_bits(table(mx.array([[150]]))), _bits(module(mx.array([[150]]))))
     gate.set() or table._planes.join()
+    table._planes.complete = True
     many = mx.arange(11, 1000, 37)[None]
     np.testing.assert_array_equal(_bits(table(many)), _bits(module(many)))
     zoo_offload.STAGED_FILLS.fills = fills = []
@@ -1060,6 +1061,90 @@ def test_small_field_advice_ignores_samples_from_an_earlier_period():
     assert advice.samples == ([], [])
 
 
+@pytest.mark.parametrize("kind", ["dense", "quantized"])
+def test_bulk_offload_single_table_first_lookup(tmp_path, monkeypatch, kind):
+    name, module = _table(kind)
+    model = _lazy_copy(lambda: _holder(name, module), str(tmp_path))
+    offload_ple(model, str(tmp_path), 1.0)
+    monkeypatch.setattr(zoo_offload, "_STAGED_ROWS", 32)
+    ids = mx.arange(100)[None]
+    table = _site(model, name)
+    np.testing.assert_array_equal(_bits(table(ids)), _bits(module(ids)))
+    previous = table._planes
+    monkeypatch.setattr(zoo_offload, "_in_core", lambda *args: True)
+    np.testing.assert_array_equal(_bits(table(ids + 100)), _bits(module(ids + 100)))
+    assert table._planes is previous
+
+
+def test_bulk_offload_rewarms_evicted_planes_and_keeps_hit_positions(tmp_path, monkeypatch):
+    name, module = _table("sharded_quantized")
+    model = _lazy_copy(lambda: _holder(name, module), str(tmp_path))
+    offload_ple(model, str(tmp_path), 1.0)
+    table = _site(model, name)
+    monkeypatch.setattr(zoo_offload, "_in_core", lambda *args: False)
+    ids = mx.arange(3, 970, 5)[None]
+    monkeypatch.setattr(zoo_offload, "_STAGED_ROWS", ids[:, ::4].size)
+    table(ids[:, ::4])
+    table._planes.join()
+    previous = table._planes
+    calls, jobs, read = [], [], zoo_offload.read_ranges
+    monkeypatch.setattr(zoo_offload, "read_ranges", lambda batch, alongside = (): (jobs.extend(batch), read(batch, alongside)))
+
+    def record(fd, cmd, arg):
+        calls.append((fd, cmd, zoo_offload._RADVISORY.unpack(arg)))
+
+    monkeypatch.setattr(zoo_offload.fcntl, "fcntl", record)
+    monkeypatch.setattr(zoo_offload.mmap, "PAGESIZE", 16)
+    np.testing.assert_array_equal(_bits(table(ids)), _bits(module(ids)))
+    assert previous is not table._planes and not table._planes.is_alive()
+    expected = []
+    for i, row in enumerate(ids[0].tolist()):
+        if i % 4:
+            shard = np.searchsorted(table._offsets, row, side = "right") - 1
+            t = table._tables[shard]
+            _, offset = t.fields[0].location(row - table._offsets[shard])
+            expected.append((t.cached_fd, zoo_offload._F_RDADVISE, (offset, t.fields[0].row_bytes)))
+    assert not jobs and calls == expected
+
+    existing = table._planes
+    with monkeypatch.context() as active:
+        active.setattr(existing, "is_alive", iter([True, False]).__next__)
+        np.testing.assert_array_equal(_bits(table(ids + 3)), _bits(module(ids + 3)))
+        assert table._planes is existing and not jobs
+
+    with monkeypatch.context() as failed:
+        readv = os.preadv
+        start = table._tables[0].fields[1].offset
+
+        def partial(fd, buffers, at):
+            if threading.current_thread().name == "unsloth-ple-planes" and at != start:
+                return 0
+            return readv(fd, buffers, at)
+
+        failed.setattr(os, "preadv", partial)
+        np.testing.assert_array_equal(_bits(table(ids + 4)), _bits(module(ids + 4)))
+        assert jobs
+        jobs.clear()
+        table._cache.ids.fill(-1)
+        failed.setattr(zoo_offload, "_in_core", lambda *args: True)
+        np.testing.assert_array_equal(_bits(table(ids)), _bits(module(ids)))
+        assert len(jobs) == ids.size * len(table._tables[0].fields)
+    jobs.clear()
+
+    with monkeypatch.context() as small:
+        small.setattr(zoo_offload.mmap, "PAGESIZE", 8)
+        np.testing.assert_array_equal(_bits(table(ids + 2)), _bits(module(ids + 2)))
+        assert jobs
+    jobs.clear()
+
+    def unavailable(*args):
+        raise OSError
+
+    monkeypatch.setattr(zoo_offload.fcntl, "fcntl", unavailable)
+    np.testing.assert_array_equal(_bits(table(ids + 1)), _bits(module(ids + 1)))
+    assert jobs
+
+
 def test_prefetched_rows_are_looked_up_from_the_row_cache(tmp_path, monkeypatch):
     _skip_without_uncached_reads(tmp_path)
     monkeypatch.setattr(zoo_offload.sys, "platform", "darwin")
@@ -1078,6 +1163,13 @@ def test_prefetched_rows_are_looked_up_from_the_row_cache(tmp_path, monkeypatch)
     many = np.arange(13, 1000, 41)[None, ::-1].repeat(2, axis = 1)
     held, reads[:] = table.prepare(many), []
     np.testing.assert_array_equal(_bits(table.prepared(held, many)), _bits(module(mx.array(many))))
+    prefix = many[:, :-2]
+    np.testing.assert_array_equal(_bits(table.prepared(held, prefix)), _bits(module(mx.array(prefix))))
+    changed = prefix.copy()
+    changed[0, -1] += 1
+    assert table.prepared(held, changed) is None
+    distinct = np.array([[401, 11, 150]])
+    np.testing.assert_array_equal(_bits(table.prepared(table.prepare(distinct), distinct)), _bits(module(mx.array(distinct))))
     assert sum(reads) == 0 and table.prepared(held, many[:, ::-1]) is None
 
 

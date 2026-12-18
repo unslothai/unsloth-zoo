@@ -877,12 +877,16 @@ class DiskEmbedding(nn.Module):
                 planes, trial = cache.small_advice.choose()
         first = self._tables[int(shards[0])].fields if miss.size else ()
         # Warm planes are gathered here while the pool reads the codes: one pool job a row, not three.
-        here = (len(first) > 1 and warming is not None and not warming.is_alive()
+        settled = warming if warming is not None and not warming.is_alive() else None
+        here = (len(first) > 1 and settled is not None and settled.complete
                 and _in_core(first[1].map, int(rows[0]), first[1].row_bytes))
         found = list(zip(miss.tolist(), shards.tolist(), rows.tolist()))
         limit = _MAPPED_READS if decode and self._advised_decode else _ADVISED_READS
         start = time.perf_counter() if trial is not None else None
-        if 0 < len(found) <= limit and _advise_rows(self._tables, found, here, planes):
+        if (not here and len(first) > 1 and len(found) > _STAGED_ROWS
+                and self._read_bulk(shards, rows, miss, views, settled)):
+            found = ()
+        elif 0 < len(found) <= limit and _advise_rows(self._tables, found, here, planes):
             for position, index, row in found:
                 for field, view in zip(self._tables[index].fields, views):
                     view[position] = field.map[row]
@@ -910,6 +914,32 @@ class DiskEmbedding(nn.Module):
                 cache.rows[slots[miss]] = np.concatenate([view[miss] for view in views], axis = 1)
                 cache.ids[slots[miss]] = ids[miss]
 
+    def _read_bulk(self, shards, rows, miss, views, settled):
+        # Stream evicted scales and biases again when random faults could read half their pages.
+        fields = self._tables[0].fields[1:]
+        size = sum(t.rows - t.resident for t in self._tables) * sum(f.row_bytes for f in fields)
+        if size > 2 * miss.size * len(fields) * mmap.PAGESIZE:
+            return False
+        with self._cache.lock:
+            if self._planes is settled:
+                object.__setattr__(self, "_planes", _warm_planes(self._tables))
+            warmer = self._planes
+        try:
+            for index, row in zip(shards.tolist(), rows.tolist()):
+                table = self._tables[index]
+                codes = table.fields[0]
+                span = _RADVISORY.pack(codes.offset + row * codes.row_bytes, codes.row_bytes)
+                fcntl.fcntl(table.cached_fd, _F_RDADVISE, span)
+        except OSError:
+            return False
+        warmer.join()
+        if not warmer.complete:
+            return False
+        for index, at in _by_shard(shards):
+            for field, view in zip(self._tables[index].fields, views):
+                view[miss[at]] = field.map[rows[at]]
+        return True
+
     def prefetch(self, ids):
         if self._cache is None:
             return
@@ -935,13 +965,14 @@ class DiskEmbedding(nn.Module):
         return ids, unique, inverse, buffers
 
     def prepared(self, held, ids):
-        """The lookup of ``ids`` (int64, on the host) from `prepare`'s ``held``, as `__call__` returns it; None for other ids."""
-        if held is None or held[0].size != ids.size or not np.array_equal(held[0], ids.reshape(-1)):
+        """Look up a matching prefix of the prepared rows. Prefill can leave the last token for sampling."""
+        flat = ids.reshape(-1)
+        if held is None or not np.array_equal(held[0][:ids.size], flat):
             return None
         _, unique, inverse, buffers = held
         values = self._dequantized([field.to_mx(buffer) for field, buffer in zip(self._tables[0].fields, buffers)])
-        if unique.size != ids.size or not np.array_equal(unique, held[0]):
-            values = values[mx.array(inverse.reshape(-1).astype(np.int32))]
+        if not np.array_equal(unique, flat):
+            values = values[mx.array(inverse.reshape(-1)[:ids.size].astype(np.int32))]
         return self._shaped(values, ids)
 
     def _lookup(self, unique):
@@ -1114,12 +1145,14 @@ def _warm_planes(tables):
                 while offset < end:
                     got = os.preadv(fd, [buffer[:min(len(buffer), end - offset)]], offset)
                     if got <= 0:
-                        break
+                        return
                     offset += got
+            threading.current_thread().complete = True
         except OSError:
             pass
 
     thread = threading.Thread(target = run, args = ({table.store for table in tables},), name = "unsloth-ple-planes", daemon = True)
+    thread.complete = False
     if spans:
         thread.start()
     return thread
