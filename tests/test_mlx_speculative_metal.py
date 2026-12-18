@@ -2427,6 +2427,27 @@ def test_narrow_fast_verify_rounds_take_larger_command_buffers_on_simd_matrix_gp
     assert before[0] == before[2] and engine._round_budget is None and seen == [(width * seqs, limit := tuple(max(x, 400) for x in before[0]) if raised else before[0]), limit][: 0 if tree else 2 - (mode == 1)]
 
 
+def test_fast_verify_round_limits_cover_one_invariant_reply(monkeypatch):
+    from unsloth_zoo.mlx import inference, speculative as s
+
+    names = ("MLX_MAX_OPS_PER_BUFFER", "MLX_MAX_MB_PER_BUFFER")
+    def limits():
+        return tuple(map(s._mlx_buffer_setting, names))
+
+    engine = object.__new__(s.SpeculativeEngine)
+    engine.lm = SimpleNamespace()
+    engine._tree_round = lambda *_: limits()
+    for fast, nax, invariant, n in ((1, 1, 1, 1), (0, 1, 1, 1), (1, 0, 1, 1), (1, 1, 0, 1), (1, 1, 1, 2)):
+        monkeypatch.setattr(inference, "_verify_nax_gpu", lambda: nax)
+        monkeypatch.setattr(inference, "_fast_verify_held", lambda lm: fast)
+        engine._invariant, engine._rows = invariant, [None] * n
+        with mx.config.scoped_update(MLX_MAX_OPS_PER_BUFFER = 50, MLX_MAX_MB_PER_BUFFER = 256):
+            with contextlib.ExitStack() as engine._round_budget:
+                observed = engine._round(s.RoundPlan("round", tree = 8), [])
+                assert observed == ((512, 4096) if fast and invariant and n == 1 else (50, 256))
+            assert limits() == (50, 256)
+
+
 @pytest.mark.parametrize("simd_matrix", [True, False])
 def test_fast_verify_lanes_leave_verify_widths_to_the_plain_moe_plan_on_simd_matrix_gpus(simd_matrix, monkeypatch):
     from unsloth_zoo.mlx import inference, matmul
