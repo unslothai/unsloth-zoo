@@ -77,6 +77,44 @@ _NF4 = [-1.0, -0.6961928009986877, -0.5250730514526367, -0.39491748809814453, -0
 _FP4 = [x / 12 for x in (0, 0.0625, 8.0, 12.0, 4.0, 6.0, 2.0, 3.0, -0.0, -0.0625, -8.0, -12.0, -4.0, -6.0, -2.0, -3.0)]
 
 
+def test_dequant_export_checkpoint_rename(tmp_path, monkeypatch):
+    from transformers import AutoModelForCausalLM
+
+    folder, out = tmp_path / "base", tmp_path / "merged"
+    _base(folder, "GPTNeoX")
+    model, tokenizer = _qlora(folder, "nf4", target_modules = ["query_key_value"])
+    model.eval()
+    ids = torch.arange(4, 36).view(2, 16)
+    with torch.no_grad():
+        expected = model(input_ids = ids).logits
+    monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
+    model.save_pretrained_merged(str(out), tokenizer, dtype = torch.float32, max_shard_size = "64KB")
+    state = _read(out)
+    assert set(state) == set(_read(folder))
+    assert set(json.loads((out / "model.safetensors.index.json").read_text())["weight_map"]) == set(state)
+    dense, info = AutoModelForCausalLM.from_pretrained(str(out), local_files_only = True, output_loading_info = True)
+    assert not info["missing_keys"] and not info["unexpected_keys"]
+    assert torch.equal(dense.get_output_embeddings().weight, model.get_base_model().get_output_embeddings().weight)
+    with torch.no_grad():
+        torch.testing.assert_close(dense(input_ids = ids).logits, expected, atol = 1e-5, rtol = 1e-5)
+
+
+def test_stream_rename_rejects_conversions(monkeypatch):
+    loading = pytest.importorskip("transformers.core_model_loading")
+    from unsloth_zoo.cpu.loader import _prepare_stream_save_layout
+
+    entries = [(k, None, torch.float32, 4, (2, 2)) for k in ("a", "b")]
+    original = list(entries)
+    for convert in (
+        lambda m, s: {"x": s["a"].T, "b": s["b"]},
+        lambda m, s: {"x": s["a"], "y": s["a"]},
+        lambda m, s: {"x": torch.cat(list(s.values()))},
+    ):
+        monkeypatch.setattr(loading, "revert_weight_conversion", convert)
+        assert not _prepare_stream_save_layout(None, entries, allow_rename = True)
+        assert entries == original
+
+
 def _scale_blocks(values, scales, blocksize):
     return values * scales.float()[torch.arange(values.numel()) // blocksize]
 
