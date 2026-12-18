@@ -227,8 +227,9 @@ def test_kept_adapters_leave_frozen_full_modules_frozen():
 
 def test_kept_adapters_refuse_targets_they_do_not_cover():
     model = _peft(llama.Model(llama.ModelArgs(**ARGS)), target_modules=["q_proj"])
-    with pytest.raises(TypeError, match="v_proj"):
-        _peft(model, target_modules=["v_proj"])
+    for targets in (["v_proj"], ["self_attn.v_proj"]):
+        with pytest.raises(TypeError, match="v_proj"):
+            _peft(model, target_modules=targets)
     _peft(model, target_modules=["q_proj"])
 
 
@@ -257,6 +258,11 @@ def test_kept_adapters_refuse_uncovered_head_and_all_linear_targets(targets):
     model = _peft(llama.Model(llama.ModelArgs(**ARGS)), target_modules=["q_proj"])
     with pytest.raises(TypeError, match="no adapter yet"):
         _peft(model, target_modules=targets)
+
+
+def test_kept_adapters_accept_a_layer_local_path_they_cover():
+    model = _peft(llama.Model(llama.ModelArgs(**ARGS)), target_modules=["q_proj"])
+    _peft(model, target_modules=["self_attn.q_proj"])
 
 
 def test_kept_all_linear_adapters_accept_all_linear_again():

@@ -551,6 +551,26 @@ def _raise_on_kept_adapter_mismatch(modules, lora_config):
         )
 
 
+def _uncovered_language_targets(model, target_modules, finetune_last_n_layers=None):
+    """Layer-local paths a fresh wrap would adapt that carry no kept adapter, matched like _resolve_lora_keys."""
+    specs = _mlx_lora_type_specs()
+    roots = list(_mlx_language_layers(model))
+    if finetune_last_n_layers is not None and roots:
+        roots = roots[-max(1, min(int(finetune_last_n_layers), len(roots))):]
+    missing = set()
+    for root in roots:
+        modules = dict(root.named_modules())
+        for name, module in modules.items():
+            if not _is_mlx_lora_base(module, specs):
+                continue
+            parent = modules.get(name.rpartition(".")[0]) if "." in name else None
+            if parent is not None and type(parent).__name__.startswith(("LoRA", "DoRA")):
+                continue
+            if _lora_name_matches_target(name, target_modules) and _adaptable(root, name):
+                missing.add(name)
+    return sorted(missing)
+
+
 def _mlx_dora_wrapper_type(module, path):
     import mlx.nn as nn
 
@@ -11386,24 +11406,24 @@ class FastMLXModel:
         has_adapters = len(kept) > 0
         if has_adapters:
             _raise_on_kept_adapter_mismatch([module for _name, module in kept], lora_config)
-            # Text models wrap exactly the all-linear expansion; a VLM's towers are chosen by flags instead.
-            if (not targets_defaulted and not (_expand_all_linear and is_vlm)
-                    and isinstance(target_modules, (list, tuple, set, frozenset))):
-                kept_leaves = {name.rpartition(".")[2] for name, _module in kept}
-                # Modules inside a kept wrapper (its `linear` base) are not targets of their own.
-                inside = tuple(f"{name}." for name, _module in kept)
-                model_leaves = {
-                    name.rpartition(".")[2] for name, _module in model.named_modules()
-                    if not name.startswith(inside)
-                }
-                missing = sorted(set(target_modules) & model_leaves - kept_leaves)
+            missing = []
+            if not targets_defaulted and isinstance(target_modules, (list, tuple, set, frozenset)):
+                missing += _uncovered_language_targets(
+                    model.language_model if is_vlm else model, set(target_modules), finetune_last_n_layers,
+                ) if finetune_language_layers else []
                 missing += sorted(_cpt_lm_head_keys - {name for name, _module in kept})
-                if missing:
-                    raise TypeError(
-                        "Unsloth: Your model already has LoRA adapters. Your new parameters are different. "
-                        f"target_modules {missing} have no adapter yet, and kept adapters are not extended. "
-                        "Pass the adapter's own target_modules, or reload the base model."
-                    )
+            if is_vlm and (train_vision or train_projector):
+                vision_path = _resolve_vision_group(model)[2] if train_vision else None
+                projector = _resolve_projector_group(model) if train_projector else []
+                for flag, path in ((vision_flag, vision_path), ("train_projector", projector[0][2] if projector else None)):
+                    if path and not any(name == path or name.startswith(f"{path}.") for name, _module in kept):
+                        missing.append(f"{flag} ({path})")
+            if missing:
+                raise TypeError(
+                    "Unsloth: Your model already has LoRA adapters. Your new parameters are different. "
+                    f"{missing} have no adapter yet, and kept adapters are not extended. "
+                    "Pass the adapter's own target_modules and tower flags, or reload the base model."
+                )
             if qat_scheme not in (None, False):
                 from .qat import validate_mlx_qat_targets
                 # Every kept wrapper must be one QAT can simulate (a LoRALinear over a quantized linear).

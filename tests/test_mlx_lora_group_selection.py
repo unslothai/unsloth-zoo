@@ -742,3 +742,11 @@ def test_legacy_image_validation_checks_each_row(row):
     batch["input_ids"][row][1] = 5
     with pytest.raises(ValueError, match="split or removed"):
         validate_legacy_image_batch(batch)
+
+
+def test_kept_language_adapters_refuse_a_new_vision_tower_request():
+    model = _peft(_vlm())
+    with pytest.raises(TypeError, match="train_vision"):
+        _peft(model, train_vision=True)
+    model = _peft(_vlm(), train_vision=True)
+    _peft(model, train_vision=True)
