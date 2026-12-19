@@ -1401,6 +1401,16 @@ _LANE_TENSOR_REDUCE = """
         if (simd != 0) return;
     }
 """
+_LANE_TENSOR_WIDE_REDUCE = """
+    if (simd > 0)
+        for (int t = 0; t < RT; ++t)
+            for (int i = 0; i < 16; ++i) partials[(((simd - 1) * RT + t) * 16 + i) * 32 + lane] = out[t][i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd != 0) return;
+    for (int t = 0; t < RT; ++t)
+        for (int q = 0; q < NSG - 1; ++q)
+            for (int i = 0; i < 16; ++i) out[t][i] += partials[((q * RT + t) * 16 + i) * 32 + lane];
+"""
 _LANE_PACKED_SHORT_REDUCE = """
     if (NSG > 1) {
         if (simd > 0) for (int e = 0; e < 8; ++e)
@@ -1866,6 +1876,13 @@ def _lane_tensor_kernel(geometry, Ns, K, group_size, bits, dtype, output_dtype, 
         name += "_interleaved"
         loop = _LANE_PACKED_INTERLEAVED
     reduce = "" if reader == "scales" else _LANE_TENSOR_REDUCE
+    if reader == "bias" and bits == 8 and row_tiles > 1 and simdgroups > 1 and max(Ns) >= _LANE_WIDE_COLUMNS:
+        folded_bytes = variant * (K // group_size) * 8 if fold else 0
+        partial_bytes = (simdgroups - 1) * row_tiles * 16 * 32 * 4
+        if folded_bytes + partial_bytes <= 32768:
+            loop = loop.replace("* 16 * 32];", "* RT * 16 * 32];")
+            reduce = _LANE_TENSOR_WIDE_REDUCE
+            name += "_wide_reduce"
     if variant == _LANE_TENSOR_ROWS and reader == "packed":
         head = _LANE_PACKED_HEAD_16
         name = "packed_16"
@@ -2202,7 +2219,7 @@ def _lane_qmm_probe_key():
         _LANE_SIMD_ONE, _LANE_SIMD_PROLOGUE, _LANE_GENERIC_LOOP, _LANE_PAIRED_LOOP, _LANE_PAIRED_HALF_LOOP,
         _LANE_TABLE_LOOP, _LANE_GENERIC_TABLE_LOOP, _LANE_G32_CODE_PAIRS, _LANE_G32_PAIR,
         _LANE_GROUP_HEADER, _LANE_TWO_GROUP_HEADER, _LANE_SIMD_EPILOGUE, nax._QMM_HEADER,
-        _LANE_TENSOR_ONE, _LANE_PARTS, _LANE_TENSOR_HEAD, _LANE_TENSOR_REDUCE, _LANE_PACKED_SHORT_REDUCE, _LANE_TENSOR_TAIL,
+        _LANE_TENSOR_ONE, _LANE_PARTS, _LANE_TENSOR_HEAD, _LANE_TENSOR_REDUCE, _LANE_TENSOR_WIDE_REDUCE, _LANE_PACKED_SHORT_REDUCE, _LANE_TENSOR_TAIL,
         *(loop for reader, loop in _LANE_TENSOR_LOOPS.items() if reader != "packed"),
         (LANE_QMM_MAX_ROWS, _LANE_BITS, _LANE_GROUP_SIZES, _LANE_SIMDGROUPS, _LANE_SIMD_ROWS, _LANE_TILED_DEPTH, _LANE_TENSOR_ROWS,
          _LANE_TENSOR_BITS, _LANE_TENSOR_COLUMNS, _LANE_TENSOR_WIDE,

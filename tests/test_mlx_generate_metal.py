@@ -4508,6 +4508,37 @@ def test_folded_tensor_lane_keeps_wide_rows_and_weight_groups():
         matmul.qwen4_verify_operands.reset(scope)
 
 
+@nax_only
+def test_wide_tensor_bias_reduces_row_tiles_together(monkeypatch):
+    from unsloth_zoo.mlx import matmul
+
+    k, gs, bits, dtype = 2048, 64, 8, mx.bfloat16
+    ns = (matmul._LANE_WIDE_COLUMNS, 32)
+    weights = [a for n in ns for a in _quantized(n, k, gs, dtype, bits, seed = n)]
+    x = mx.random.normal((32, k), key = mx.random.key(411)).astype(dtype)
+    build, names = mx.fast.metal_kernel, []
+
+    def traced(**kwargs):
+        names.append(kwargs["name"])
+        return build(**kwargs)
+
+    monkeypatch.setattr(mx.fast, "metal_kernel", traced)
+    for m, groups, fold in ((16, 32, False), (17, 19, True), (20, 32, True), (24, 32, False), (32, 19, False)):
+        args = m, ns, k, gs, bits, dtype, dtype, groups, "bias"
+        launch = matmul._lane_tensor_launch.__wrapped__(*args, fold = fold)
+        assert ("_wide_reduce" in names[-1]) == (m > 16)
+        with monkeypatch.context() as before:
+            before.setattr(matmul, "_LANE_WIDE_COLUMNS", ns[0] + 1)
+            reference = matmul._lane_tensor_launch.__wrapped__(*args)
+        assert "_wide_reduce" not in names[-1]
+        for rows in (x[:m], x[:m][::-1]):
+            operand, sums = matmul._lane_tensor_inputs(rows, gs, bits, "bias", None)
+            inputs = [operand, *weights, *sums]
+            assert _same_bits(launch(inputs = [rows, *weights] if fold else inputs), reference(inputs = inputs))
+    matmul._lane_tensor_launch.__wrapped__(20, ns, 9728, gs, bits, dtype, dtype, 152, "bias", fold = True)
+    assert "_wide_reduce" not in names[-1]
+
+
 @apple_gpu_only
 def test_simd_lane_short_tail_preserves_all_rows(lane_metal_launches):
     from unsloth_zoo.mlx import inference, matmul
