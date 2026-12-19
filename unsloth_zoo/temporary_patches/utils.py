@@ -2204,17 +2204,22 @@ def unsloth_release_stance(current):
 
 
 def unsloth_training_stance():
-    """Release an eager_on_recompile stance Unsloth owns, for a no-grad forward that must still compile."""
+    """Before a training forward, or a no-grad one that must still compile: eager_on_recompile left
+    by generate() or eval forwards would run every new frame eagerly. Releases only a stance Unsloth
+    claimed (a user set_stance installs a new object, which stays) and restores the one it replaced."""
     if torch.compiler.is_compiling():
+        return
+    UNSLOTH_INFERENCE_RUNS[0] = 0
+    if len(UNSLOTH_EAGER_STANCE_OWNED) == 0:
         return
     try:
         import torch._dynamo.eval_frame as eval_frame
     except Exception:
         return
     current = getattr(eval_frame, "_stance", None)
+    # Ownership is dropped only for the object reset: an outer stance scope may restore another of ours.
     if getattr(current, "stance", None) != "eager_on_recompile" or not unsloth_owns_stance(current):
         return
-    UNSLOTH_INFERENCE_RUNS[0] = 0
     previous = unsloth_release_stance(current)
     if previous is not None and hasattr(eval_frame, "_set_stance"):
         eval_frame._set_stance(previous)
