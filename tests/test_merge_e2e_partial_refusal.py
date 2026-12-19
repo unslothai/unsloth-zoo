@@ -383,6 +383,96 @@ def test_accounting_ignores_modules_to_save_without_an_adapter(monkeypatch):
     assert _unresolved(weights, _VL_CLASS) == {}
 
 
+def test_accounting_reports_a_prefix_one_component_short(monkeypatch):
+    """A nested rename the mapping lacks (`vision_tower.` stored as `vision_tower.vision_model.`) refuses even with the
+    language tower placed; it used to write the base vision tower silently."""
+    monkeypatch.setattr(SU, "_get_checkpoint_conversion_mapping", lambda name: {
+        r"^language_model": "model.language_model",
+        r"^vision_tower": "model.vision_tower",
+    })
+    monkeypatch.delenv("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE", raising = False)
+    weights = _fake_lora_weights(
+        [f"model.vision_tower.encoder.layers.{i}.self_attn.q_proj" for i in range(2)], (32, 32),
+    )
+    weights.update(_fake_lora_weights(
+        [f"model.language_model.layers.{i}.self_attn.q_proj" for i in range(2)], (64, 64),
+    ))
+    shapes = {f"vision_tower.vision_model.encoder.layers.{i}.self_attn.q_proj": (32, 32) for i in range(2)}
+    shapes.update({f"language_model.layers.{i}.self_attn.q_proj": (64, 64) for i in range(2)})
+
+    with pytest.raises(PartialLoraMergeError,
+                       match = r"`vision_tower\.` in the adapter is `vision_tower\.vision_model\.` on disk"):
+        SU._check_lora_merge_is_complete(
+            None, [], weights, "Gemma3ForConditionalGeneration",
+            disk = ({f"{module}.weight" for module in shapes}, shapes),
+        )
+
+
+def _tiny_vlm_in_hub_layout(family, base_dir):
+    """Tiny Gemma 3 / LLaVA saved like their Hub checkpoints (unsloth/gemma-3-4b-it, llava-hf/llava-1.5-7b-hf): the
+    vision tower under `vision_tower.vision_model.`, which Transformers 5.6+ loads as `model.vision_tower.`. Only 5.6+
+    `save_pretrained` writes the flat `vision_tower.`; older releases already write this layout."""
+    import transformers as T
+    from safetensors.torch import load_file, save_file
+
+    text = dict(hidden_size = 32, intermediate_size = 64, num_hidden_layers = 2, num_attention_heads = 4,
+                num_key_value_heads = 2, vocab_size = 64, max_position_embeddings = 64, head_dim = 8)
+    vision = dict(hidden_size = 32, intermediate_size = 64, num_hidden_layers = 2, num_attention_heads = 4,
+                  image_size = 16, patch_size = 8, num_channels = 3)
+    if family == "gemma3":
+        config = T.Gemma3Config(text_config = text, vision_config = vision)
+    else:
+        config = T.LlavaConfig(text_config = T.LlamaConfig(**text), vision_config = T.CLIPVisionConfig(**vision))
+    torch.manual_seed(H.SEED)
+    model = T.AutoModelForImageTextToText.from_config(config).to(torch.float32)
+    model.save_pretrained(base_dir, safe_serialization = True)
+    for name in os.listdir(base_dir):
+        if not name.endswith(".safetensors"): continue
+        path = os.path.join(base_dir, name)
+        save_file({
+            ("vision_tower.vision_model." + key[len("vision_tower."):]
+             if key.startswith("vision_tower.") and not key.startswith("vision_tower.vision_model.") else key)
+            : tensor for key, tensor in load_file(path).items()
+        }, path, metadata = {"format": "pt"})
+    # Transformers loads it back to the same weights, so this is a layout it accepts.
+    reloaded = T.AutoModelForImageTextToText.from_pretrained(base_dir).state_dict()
+    assert all(torch.equal(reloaded[key], value) for key, value in model.state_dict().items())
+    model.config._name_or_path = base_dir
+    return model
+
+
+@pytest.mark.parametrize("family", ["gemma3", "llava"])
+def test_vision_tower_lora_merges_from_a_hub_layout_checkpoint(tmp_path, family):
+    """`vision_model.` is renamed on the Siglip / CLIP sub-model, not the composite class: the export kept the base
+    vision tower and printed that the merge was complete."""
+    if not H.family_available(family):
+        pytest.skip(f"{family} unavailable in this transformers")
+    import transformers as T
+    from peft import LoraConfig, get_peft_model
+
+    H.set_offline_cpu_env()
+    base_dir, out_dir = os.path.join(str(tmp_path), "base"), os.path.join(str(tmp_path), "merged")
+    model = _tiny_vlm_in_hub_layout(family, base_dir)
+    expected = {key : value.clone() for key, value in model.state_dict().items()}
+    peft_model = get_peft_model(model, LoraConfig(
+        r = 8, lora_alpha = 16, lora_dropout = 0.0, bias = "none",
+        target_modules = ["q_proj", "k_proj", "v_proj", "o_proj", "out_proj", "fc1", "fc2",
+                          "gate_proj", "up_proj", "down_proj"],
+    ))
+    H.seed_lora(peft_model)
+    adapted = H.extract_adapted(peft_model)
+    assert any(".vision_tower." in key for key in adapted), sorted(adapted)[:5]
+    for key, lora in adapted.items():
+        expected[key] = H._ref_dense(expected[key], lora).to(torch.float32)
+
+    H.run_merge(peft_model, base_dir, out_dir, save_dtype = torch.float32)
+    merged = T.AutoModelForImageTextToText.from_pretrained(out_dir).state_dict()
+
+    wrong = sorted(key for key, value in expected.items()
+                   if not torch.allclose(merged[key], value, atol = 1e-5, rtol = 1e-5))
+    assert not wrong, f"{len(wrong)} of {len(adapted)} adapted weights not merged, e.g. {wrong[:3]}"
+
+
 def test_even_one_unplaced_module_refuses_and_states_its_share(tmp_path, monkeypatch):
     """A size threshold would downgrade a genuine text-encoder under-merge to a notice."""
     if not H.family_available("llama"):
