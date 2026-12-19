@@ -4540,6 +4540,33 @@ def test_wide_tensor_bias_reduces_row_tiles_together(monkeypatch):
 
 
 @apple_gpu_only
+@pytest.mark.parametrize("offset", [0, 1])
+def test_simd_lane_one_row_tail_matches_full_tile(monkeypatch, lane_metal_launches, offset):
+    from unsloth_zoo.mlx import inference, matmul
+
+    monkeypatch.setattr(matmul.nax, "nax_available", lambda: False)
+    n, k, gs, bits, dtype = 48, 512, 64, 8, mx.bfloat16
+    w, scales, biases = _quantized(n, k, gs, dtype, bits, seed = 417)
+    if offset:
+        w = mx.concatenate((mx.zeros((offset,), dtype = w.dtype), w.reshape(-1)))[offset:].reshape(w.shape)
+    weights = (w, scales, biases)
+    x = mx.random.normal((10, k), key = mx.random.key(409)).astype(dtype)
+    keys = [inference._small_m_runtime_key(inference._LANE_QMM_ROUTE, rows, n, k, gs, bits, dtype, False)
+            for rows in (8, 9, 10)]
+    assert len(set(keys)) == len(keys)
+    for rows in (x, x[::-1]):
+        reference = matmul.lane_qmm(rows, *weights, gs, bits)
+        assert "_tail1_" not in lane_metal_launches[-1][0]
+        for m in (8, 9):
+            output = matmul.lane_qmm(rows[:m], *weights, gs, bits)
+            name, _, source = lane_metal_launches[-1]
+            assert ("_tail1_" in name) == (m == 9)
+            if m == 9 and offset:
+                assert "const device packed_uint4*" in source
+            assert _same_bits([output], [reference[:m]])
+
+
+@apple_gpu_only
 def test_simd_lane_short_tail_preserves_all_rows(lane_metal_launches):
     from unsloth_zoo.mlx import inference, matmul
 
