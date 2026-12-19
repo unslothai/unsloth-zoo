@@ -14,13 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The vendored gated delta rule backward must not keep its recomputed intermediates alive (CPU).
-
-u (B*T*Hv*V) is only read by chunk_gated_delta_rule_fwd_h, and w / h / dh / v_new are not read by
-prepare_wy_repr_bwd, but as locals they stayed allocated until the function returned, raising each GDN
-layer's backward peak at long context. The kernels are replaced with fakes that record weak references,
-so the real control flow of chunk_gated_delta_rule_bwd runs without Triton or a GPU."""
-
 import json
 import pathlib
 import subprocess
