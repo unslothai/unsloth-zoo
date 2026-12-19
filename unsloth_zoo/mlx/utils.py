@@ -1058,6 +1058,12 @@ def apply_gradient_checkpointing(model):
         _patch_layer_class_for_gc(type(vt_layers[0]))
 
 
+def gradient_checkpointing_applied(model):
+    """True if the language layers of `model` run under `mx.checkpoint`."""
+    layers = _get_transformer_layers(model)
+    return bool(layers) and getattr(type(layers[0]), "_orig_call", None) is not None
+
+
 def remove_gradient_checkpointing(model):
     """Remove gradient checkpointing, restoring original layer __call__."""
     lm_layers = _get_transformer_layers(model)

@@ -2287,6 +2287,42 @@ def test_reporting_flag_never_changes_update_numerics(tmp_path):
 
 
 @metal_only
+def test_uncheckpointed_compiled_step_traces_with_recompute(tmp_path, monkeypatch):
+    import unsloth_zoo.mlx.trainer as trainer_module
+    compile_, traced = mx.compile, []
+    def recording(fn, **kwargs):
+        return compile_(lambda *a: traced.append(mx.config.get("MLX_COMPILE_RECOMPUTE", 0)) or fn(*a), **kwargs)
+    monkeypatch.setattr(trainer_module.mx, "compile", recording)
+    monkeypatch.delenv("MLX_COMPILE_RECOMPUTE", raising=False)
+
+    def run(name, loader_gc, trainer_gc, env = None):
+        traced.clear()
+        with monkeypatch.context() as patch:
+            if env is not None:
+                patch.setenv("MLX_COMPILE_RECOMPUTE", env)
+            model, tokenizer = FastMLXModel.from_pretrained(MODEL, max_seq_length=256)
+            model = FastMLXModel.get_peft_model(model, random_state=3407, r=8, lora_alpha=16, lora_dropout=0,
+                                                use_gradient_checkpointing="mlx" if loader_gc else False)
+            trainer = MLXTrainer(model=model, tokenizer=tokenizer, train_dataset=_dataset(), args=MLXTrainingConfig(
+                per_device_train_batch_size=2, max_steps=4, learning_rate=5e-4, logging_steps=1, seed=3407,
+                output_dir=str(tmp_path / name), report_to="none", gradient_checkpointing=trainer_gc))
+            try:
+                trainer.train()
+            finally:
+                mlx_utils.remove_gradient_checkpointing(model)   # the loader's class patch outlives the run
+        return set(traced), list(trainer._train_loss_history)
+
+    recompute = tuple(map(int, mx.__version__.split(".")[:2])) >= (0, 33)
+    plain_setting, plain_losses = run("off", False, False)
+    kept_setting, kept_losses = run("kept", False, False, env="0")
+    # Either side alone checkpoints the layers: the loader's patch outlives a trainer flag of False.
+    checkpointed = {sides: run("gc%d%d" % sides, *sides)[0] for sides in ((True, True), (True, False), (False, True))}
+    assert plain_setting == {int(recompute)}
+    assert kept_setting == {0} and all(setting == {0} for setting in checkpointed.values()), checkpointed
+    assert plain_losses == kept_losses   # it changes what the backward keeps, not what it computes
+
+
+@metal_only
 def test_compiled_clip_accum_matches_eager_bitwise(tmp_path, capsys):
     import numpy as np
 

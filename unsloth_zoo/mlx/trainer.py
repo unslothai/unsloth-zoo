@@ -585,6 +585,7 @@ from .utils import (
     collect_mlx_lora_adapter_tensors,
     iter_mlx_lora_modules,
     apply_gradient_checkpointing,
+    gradient_checkpointing_applied,
     remove_gradient_checkpointing,
     install_padding_free,
     padding_free_mixer_classes,
@@ -6986,6 +6987,27 @@ class MLXTrainer:
             )
             return lvalue, toks, stats, local_state, None
 
+        # mlx 0.33 can recompute cheap elementwise forward ops in the backward instead of keeping them
+        # (ml-explore/mlx#4991). Checkpointed layers leave it little to drop, so it is taken only without
+        # them. It changes what the backward keeps, not the forward's values. The opt-out is the
+        # MLX_COMPILE_RECOMPUTE environment variable: mlx caches the default of a config read, so an in-process
+        # setting of 0 cannot be told from unset without leaving a wrong default for its compiler.
+        _compile_recompute = (
+            tuple(map(int, mx.__version__.split(".")[:2])) >= (0, 33)
+            and "MLX_COMPILE_RECOMPUTE" not in os.environ
+            and not gradient_checkpointing_applied(model)
+        )
+
+        def _recomputing(fn):
+            if not _compile_recompute:
+                return fn
+
+            def call(*args, **kwargs):
+                # Read when a call (re)traces the step, so every call carries it.
+                with mx.config.scoped_update(MLX_COMPILE_RECOMPUTE=1):
+                    return fn(*args, **kwargs)
+            return call
+
         if _use_compile:
             _uncompiled_step_fn = step_fn
             if _ddp_compile_local_grad:
@@ -7001,11 +7023,11 @@ class MLXTrainer:
                 _compile_setup_error = None
                 _compile_setup_abort = None
                 try:
-                    _compiled_local_grad_step = mx.compile(
+                    _compiled_local_grad_step = _recomputing(mx.compile(
                         _local_grad_step,
                         inputs=_compile_state,
                         outputs=_compile_state,
-                    )
+                    ))
                 except BaseException as e:
                     # Ordinary failures fall back to eager, but an interrupt
                     # must abort through the consensus instead of silently
@@ -7065,7 +7087,7 @@ class MLXTrainer:
                     _compile_scope = "ddp_local_grad"
             else:
                 try:
-                    step_fn = mx.compile(step_fn, inputs=state, outputs=state)
+                    step_fn = _recomputing(mx.compile(step_fn, inputs=state, outputs=state))
                 except (ValueError, RuntimeError, TypeError) as e:
                     if not _compile_fallback_allowed():
                         _strict_compile_error(e)
@@ -7457,6 +7479,8 @@ class MLXTrainer:
                 if _compile_scope == "full_step"
                 else f"compile={_compile_scope}"
             )
+            if _compile_recompute:
+                features.append("recompute")
         elif _compile_decision is not None:
             features.append(f"compile={_compile_decision.support_state}")
         if use_lora_plus:
