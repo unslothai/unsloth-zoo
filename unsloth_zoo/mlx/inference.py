@@ -24432,11 +24432,6 @@ class _Inkling2Fusion(NamedTuple):
     mask: Callable
 
 
-def _mc_verify_stock(module):
-    # Under Fast Verify fewer host ops per verify block can lower the CPU clock enough to lose the round.
-    return "_unsloth_mc_fast_verify" in module.__dict__ and getattr(_VERIFY_STATE, "attention", False)
-
-
 def _inkling2_eligible(base, fused_cls, fused_call):
     # A generated-class module still runs our code only while its class keeps the call it was built with.
     return lambda mod: ((type(mod) is base or type(mod) is fused_cls and fused_cls.__call__ is fused_call)
@@ -24465,7 +24460,7 @@ def _inkling2_mc_fusion(language, mc_base, bindings):
     key = (mc_base, tuple((id(space), name, id(value)) for space, name, value in bindings))
     if key not in _MC_CLASSES:
         def fused_mc_call(self, x, message):
-            if not self.training and not _mc_verify_stock(self) and _bindings_intact(bindings):
+            if not self.training and _bindings_intact(bindings):
                 fused = _try_fused_mc_group(native_mc_call, (self,), (x,), message, 0, 1, None, mx.float32)
                 if fused is not None:
                     return fused[0]
@@ -24485,7 +24480,7 @@ def _inkling2_layer_class(layer_base):
             stand_ins = ((self.input_layernorm,) if self.is_sliding else
                          (self.q_input_layernorm, self.k_input_layernorm, self.v_input_layernorm) if messages is not None
                          else ())
-            if (fusion is None or messages is not None and _mc_verify_stock(self) or self.training
+            if (fusion is None or self.training
                     or not _bindings_intact(fusion.bindings) or mx.default_device() != mx.gpu
                     or not all(type(n) is nn.RMSNorm and not n.training and "__call__" not in vars(n)
                                for n in (*stand_ins, self.post_attention_layernorm))):
@@ -24556,14 +24551,13 @@ _INKLING2_FUSIONS = ("attn_res", "mc")
 
 
 @contextmanager
-def _inkling2_scope(model, modules, tag, switch, contract, leaf_name, leaf_fusion, verify_stock = False):
+def _inkling2_scope(model, modules, tag, switch, contract, leaf_name, leaf_fusion):
     """Patch one Inkling 2 leaf class and the `DecoderLayer` class both Inkling 2 fusions share.
 
     Owners are counted per fusion in `_unsloth_<tag>_scopes`; a layer keeps the shared class while either
     fusion holds it, and the last owner restores only a class nobody replaced meanwhile."""
     prefix = f"_unsloth_{tag}_"
     changed = []
-    fast_verify = verify_stock and _fast_verify_held(model)
     try:
         with _ATTN_RES_LOCK:
             language = sys.modules.get(_INKLING2_LANGUAGE)
@@ -24600,8 +24594,6 @@ def _inkling2_scope(model, modules, tag, switch, contract, leaf_name, leaf_fusio
                     state[prefix + "scopes"] = 1
                     if cls is not leaf_base:
                         state[prefix + "ctx"] = fusion
-                    if fast_verify:
-                        state[prefix + "fast_verify"] = True
                     changed.append(module)
         yield model
     finally:
@@ -24613,7 +24605,7 @@ def _inkling2_scope(model, modules, tag, switch, contract, leaf_name, leaf_fusio
                     state[prefix + "scopes"] = scopes - 1
                     continue
                 native, patched = state.get(prefix + "native"), state.get(prefix + "patched")
-                for name in ("scopes", "native", "patched", "ctx", "fast_verify"):
+                for name in ("scopes", "native", "patched", "ctx"):
                     state.pop(prefix + name, None)
                 if type(module) is patched and not any(state.get(f"_unsloth_{t}_scopes") for t in _INKLING2_FUSIONS):
                     module.__class__ = native
@@ -24635,13 +24627,12 @@ def exact_inkling2_attn_res(model, *, _modules = None):
 def exact_inkling2_message_controller(model, *, _modules = None):
     """Fuse Inkling 2 `MessageController` calls (and the downstream `RMSNorm` inside a decoder layer) into
     bitwise-identical Metal kernels: fused RMS-norm pre and blend post steps around stock projections, or
-    the whole controller in three launches for a single row. Under the generation's Fast Verify decision,
-    speculative verify blocks keep the stock controllers.
+    the whole controller in three launches for a single row.
 
     `UNSLOTH_MLX_INKLING2_MESSAGE_CTRL=0` disables this scope.
     """
     with _inkling2_scope(model, _modules, "mc", "UNSLOTH_MLX_INKLING2_MESSAGE_CTRL",
-                         _INKLING2_MC_CONTRACT, "MessageController", _inkling2_mc_fusion, verify_stock = True):
+                         _INKLING2_MC_CONTRACT, "MessageController", _inkling2_mc_fusion):
         yield model
 _INKLING2_DECODE_SUBMIT_CONTRACT = {_INKLING2_LANGUAGE: {"TextModel.__call__": "8be327f5050339de"}}
 _INKLING2_DECODE_SUBMIT_CADENCE = 4
