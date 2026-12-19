@@ -24829,6 +24829,10 @@ _BANDED_LOCK = RLock()
 _BANDED_CALL = None
 _BANDED_CONCAT = mx.concatenate
 _BANDED_MASK_OPS = (mx.where, mx.arange, mx.array)
+# Handshake across Attention hooks: `active` in __call__, `clipped` from _prepare_heads, `bound` in _attention->produce.
+_BANDED_REL_STATE = local()
+_BANDED_HOOK_NAMES = ("__call__", "_prepare_heads", "_attention")
+_L2_CLIP_OPS = (mx.sqrt, mx.sum, mx.square, mx.minimum)
 
 
 @functools.lru_cache(maxsize = 2)
@@ -24860,7 +24864,7 @@ def _known_banded_kernel(kernel):
                                            (False, False, False)], False, [], False, 0, 0])
 
 
-@functools.lru_cache(maxsize = 8)
+@functools.lru_cache(maxsize = 32)
 def _banded_source_matches(code, expected):
     # Source lookup alone cannot detect a replacement code object at the same file and line.
     lines, _ = inspect.findsource(code)
@@ -25004,6 +25008,154 @@ def _relative_attend(dispatch, layer, proof, q, k, v, kwargs):
     return out if verdict else reference
 
 
+class _ClippedRel(NamedTuple):
+    layer: object
+    rel: mx.array
+    threshold: float
+
+
+@functools.lru_cache(maxsize = 2)
+def _known_head_kernel_export(kernel):
+    primitives = []
+
+    def trace(q, k, v, r, qs, rs):
+        return kernel(
+            inputs = [q, k, v, r, qs, rs, mx.array([8.0, 8.0, 1e-6], mx.float32)],
+            grid = (32, 8, 1), threadgroup = (32, 1, 1),
+            output_shapes = [q.shape, k.shape, v.shape, r.shape], output_dtypes = [mx.bfloat16] * 4,
+        )[3]
+
+    def record(node):
+        if node["type"] == "primitive":
+            primitives.append(node)
+
+    try:
+        mx.export_function(
+            record, trace,
+            mx.zeros((1, 1, 2, 128), mx.bfloat16), mx.zeros((1, 1, 1, 128), mx.bfloat16),
+            mx.zeros((1, 1, 1, 128), mx.bfloat16), mx.zeros((1, 1, 2, 16), mx.bfloat16),
+            mx.zeros((2, 128), mx.bfloat16), mx.zeros((2, 16), mx.bfloat16),
+        )
+        kernel_node, = [node for node in primitives if node["name"] == "CustomKernel"]
+        _, source, _, *abi = kernel_node["arguments"]
+        source_hash = hashlib.sha256(re.sub(r"\bcustom_kernel_\w+", "custom_kernel", source).encode()).hexdigest()
+    except (TypeError, ValueError, RuntimeError, AttributeError, KeyError):
+        return False
+    return (source_hash == "c20c508ec3799ab506bd0fd4929d590c63f74a9cbefc98c3ae472b69ba1b7554"
+            and abi == [32, 8, 1, 32, 1, 1,
+                        [(True, False, False), (True, False, False), (False, False, False),
+                         (False, False, False), (False, False, False), (False, False, False),
+                         (False, False, False)],
+                        True, [], False, 0, 0])
+
+
+def _head_kernel_module_pinned(kernels):
+    if kernels is None or getattr(kernels, "mx", None) is not mx:
+        return False
+    prepare_fn = getattr(kernels, "prepare_attention_heads", None)
+    params_fn = getattr(kernels, "_head_parameters", None)
+    kernel_fn = getattr(kernels, "_attention_head_kernel", None)
+    params_wrapped = getattr(params_fn, "__wrapped__", None)
+    lru_type = type(_known_head_kernel_export)
+    if not (type(prepare_fn) is FunctionType and not hasattr(prepare_fn, "__wrapped__")
+            and prepare_fn.__globals__ is vars(kernels)
+            and type(params_fn) is lru_type and type(params_wrapped) is FunctionType
+            and params_wrapped.__globals__ is vars(kernels)
+            and type(kernel_fn) is lru_type):
+        return False
+    try:
+        if not (_banded_source_matches(prepare_fn.__code__, "568e330d8148b923")
+                and _banded_source_matches(params_wrapped.__code__, "857a2dbfd3aaf56e")):
+            return False
+        kernel = kernel_fn()
+    except (OSError, TypeError, SyntaxError, ValueError, RuntimeError):
+        return False
+    return type(kernel) is type(mx.add) and _known_head_kernel_export(kernel)
+
+
+def _bounded_proj_col0(proj, d_rel, extent, threshold):
+    if sys.byteorder != "little":
+        return False
+    if d_rel == 0:
+        return True
+    max_p = min(3.0e38, 3.0e38 / max(1.0, 2.0 * d_rel * threshold))
+    limit = struct.unpack("<I", struct.pack("<f", max_p))[0]
+    try:
+        mv = memoryview(proj)
+        if not mv.c_contiguous or mv.ndim != 2:
+            return False
+        if proj.dtype == mx.bfloat16:
+            limit >>= 16
+            return all((v & 0x7FFF) < limit for v in mv.cast("B").cast("H")[::extent])
+        return all((v & 0x7FFFFFFF) < limit for v in mv.cast("B").cast("I")[::extent])
+    except (TypeError, ValueError, RuntimeError, BufferError):
+        return False
+
+
+def _banded_clipped_rel_hooks(cls, language, owns):
+    orig_call = vars(cls).get("__call__")
+    orig_prepare = vars(cls).get("_prepare_heads")
+    orig_l2_clip = getattr(language, "l2_clip", None)
+    if not (type(orig_call) is FunctionType and not hasattr(orig_call, "__wrapped__")
+            and orig_call.__globals__ is vars(language)
+            and type(orig_prepare) is FunctionType and not hasattr(orig_prepare, "__wrapped__")
+            and orig_prepare.__globals__ is vars(language)
+            and type(orig_l2_clip) in (FunctionType, type(_trace_probe))
+            and not hasattr(orig_l2_clip, "__wrapped__") and orig_l2_clip.__globals__ is vars(language)):
+        return ()
+    forward_code, prepare_code, l2_clip_code = orig_call.__code__, orig_prepare.__code__, orig_l2_clip.__code__
+    call_defaults, call_kwdefaults = orig_call.__defaults__, orig_call.__kwdefaults__
+    try:
+        if not (_banded_source_matches(forward_code, "a4dee85b1dac58b0")
+                and _banded_source_matches(prepare_code, "76404b79eccb5fbe")
+                and _banded_source_matches(l2_clip_code, "fd1b3db7ab17e1cc")):
+            return ()
+    except (OSError, TypeError, SyntaxError):
+        return ()
+
+    # Wrap __call__ and refuse instance overrides: object identity alone does not exclude an in-place write to r.
+    @functools.wraps(orig_call)
+    def call_route(self, /, *args, **kwargs):
+        if (owns(self) and not any(name in vars(self) for name in _BANDED_HOOK_NAMES)
+                and vars(cls).get("__call__") is call_route and orig_call.__code__ is forward_code
+                and orig_call.__defaults__ is call_defaults and orig_call.__kwdefaults__ is call_kwdefaults):
+            prev_active = getattr(_BANDED_REL_STATE, "active", None)
+            prev_clipped = getattr(_BANDED_REL_STATE, "clipped", None)
+            _BANDED_REL_STATE.active = self
+            _BANDED_REL_STATE.clipped = None
+            try:
+                return orig_call(self, *args, **kwargs)
+            finally:
+                _BANDED_REL_STATE.active = prev_active
+                _BANDED_REL_STATE.clipped = prev_clipped
+        return orig_call(self, *args, **kwargs)
+
+    @functools.wraps(orig_prepare)
+    def prepare_route(self, x, k, v):
+        cfg = self.config
+        cfg_vars = vars(cfg) if type(cfg) is language.TextConfig else None
+        threshold = cfg_vars.get("rel_l2_clip_threshold") if cfg_vars is not None else None
+        out = orig_prepare(self, x, k, v)
+        if (getattr(_BANDED_REL_STATE, "active", None) is self and owns(self)
+                and not any(name in vars(self) for name in _BANDED_HOOK_NAMES)
+                and vars(cls).get("_prepare_heads") is prepare_route and orig_prepare.__code__ is prepare_code
+                and language.l2_clip is orig_l2_clip and orig_l2_clip.__code__ is l2_clip_code
+                and language.mx is mx and (mx.sqrt, mx.sum, mx.square, mx.minimum) == _L2_CLIP_OPS
+                and self.config is cfg and cfg_vars is not None
+                and cfg_vars.get("rel_l2_clip_threshold") == threshold
+                # Normal floats only: `mx.compile` keys an int and a float with the same bits alike in `l2_clip`.
+                and type(threshold) in (int, float) and math.isfinite(threshold) and 2**-126 <= threshold <= 1e30
+                and type(out) in (tuple, list) and len(out) == 4 and type(out[3]) is mx.array):
+            fused = (cfg_vars.get("loop_config") is not None and self.sharding_group is None
+                     and bool(cfg_vars.get("use_value_norm_no_gamma"))
+                     and type(x) is mx.array and x.dtype == mx.bfloat16)
+            if not fused or _head_kernel_module_pinned(sys.modules.get("mlx_vlm.models.inkling2.kernels")):
+                _BANDED_REL_STATE.clipped = _ClippedRel(self, out[3], float(threshold))
+        return out
+
+    return (("__call__", orig_call, call_route), ("_prepare_heads", orig_prepare, prepare_route))
+
+
 def _banded_attention_route(cls, language, producer):
     original = vars(cls).get("_attention")
     builder = getattr(language, "banded_additive_mask", None)
@@ -25032,7 +25184,11 @@ def _banded_attention_route(cls, language, producer):
                 and os.environ.get("UNSLOTH_MLX_PROVEN_BANDED_MASK", "1") != "0")
 
     def produce(native, rel, proj, offset, size, sliding, extent, *, left_padding, shape_ref):
-        # A query before the last key has that key in its future. A query at the last key has key zero beyond the band.
+        # A query before the last key has that key in its future. A query at the last key has key zero beyond the band,
+        # or its self-key (dist=0) cannot be -inf when `rel` came from bounded clipping and `proj[:, 0]` is bounded.
+        # That last case is sound for any row count but limited to single-row tiles: proving a multi-row tile would
+        # move it onto the fused relative kernel, which is only verified bit-exact on the shapes it already serves.
+        rel_bound = getattr(_BANDED_REL_STATE, "bound", None)
         proven = (native is builder and language.mx is producer.mx is mx and producer._mask_v2_kernel is kernel
                   and producer._rup is roundup and builder.__code__ is builder_code and roundup.__code__ is roundup_code
                   and (mx.where, mx.arange, mx.array) == _BANDED_MASK_OPS and mx.default_device() == mx.gpu
@@ -25043,7 +25199,9 @@ def _banded_attention_route(cls, language, producer):
                   and 0 < rel.shape[1] and 0 <= offset and offset + rel.shape[1] <= size < 2**31
                   and 0 < extent < 2**31 and 0 <= sliding < 2**31
                   and (left_padding is None or type(left_padding) is mx.array and left_padding.shape == (rel.shape[0],))
-                  and (offset + rel.shape[1] < size or size - 1 >= (min(sliding, extent) if sliding else extent)))
+                  and (offset + rel.shape[1] < size or size - 1 >= (min(sliding, extent) if sliding else extent)
+                       or (rel.shape[1] == 1 and rel_bound is not None
+                           and _bounded_proj_col0(proj, rel.shape[3], extent, rel_bound))))
         result = native(rel, proj, offset, size, sliding, extent, left_padding = left_padding, shape_ref = shape_ref)
         return result, _BandedProof(offset, rel, proj, sliding, extent, left_padding) if proven else None
 
@@ -25068,12 +25226,27 @@ def _banded_attention_route(cls, language, producer):
 
     @functools.wraps(original)
     def route(self, /, *args, **kwargs):
+        clipped = getattr(_BANDED_REL_STATE, "clipped", None)
+        _BANDED_REL_STATE.clipped = None
         if (owns(self) and original.__code__ is call_code and original.__defaults__ is adapted.__defaults__
                 and original.__kwdefaults__ is adapted.__kwdefaults__):
-            return adapted(produce, join, attend, self, *args, **kwargs)
+            k_arg = args[1] if len(args) > 1 else kwargs.get("k")
+            rel_arg = args[3] if len(args) > 3 else kwargs.get("r")
+            weight = getattr(self, "rel_proj", None)
+            prev_bound = getattr(_BANDED_REL_STATE, "bound", None)
+            if (clipped is not None and clipped.layer is self and clipped.rel is rel_arg
+                    and not any(name in vars(self) for name in _BANDED_HOOK_NAMES)
+                    and type(k_arg) is mx.array and type(weight) is mx.array and weight.dtype == rel_arg.dtype):
+                _BANDED_REL_STATE.bound = clipped.threshold
+            else:
+                _BANDED_REL_STATE.bound = None
+            try:
+                return adapted(produce, join, attend, self, *args, **kwargs)
+            finally:
+                _BANDED_REL_STATE.bound = prev_bound
         return original(self, *args, **kwargs)
 
-    return route
+    return (("_attention", original, route), *_banded_clipped_rel_hooks(cls, language, owns))
 
 
 @contextmanager
@@ -25089,11 +25262,12 @@ def proven_banded_attention(model, *, _modules = None):
         with _BANDED_LOCK:
             if layers and producer and os.environ.get("UNSLOTH_MLX_PROVEN_BANDED_MASK", "1") != "0":
                 if _BANDED_CALL is None and all(hasattr(producer, key) for key in ("_mask_v2_kernel", "_rup")):
-                    route = _banded_attention_route(cls, language, producer)
-                    if route is not None:
-                        _BANDED_CALL = cls, vars(cls)["_attention"], route
-                        cls._attention = route
-                if _BANDED_CALL and _BANDED_CALL[0] is cls and vars(cls).get("_attention") is _BANDED_CALL[2]:
+                    hooks = _banded_attention_route(cls, language, producer)
+                    if hooks is not None:
+                        _BANDED_CALL = cls, hooks
+                        for attr, _, replacement in hooks:
+                            setattr(cls, attr, replacement)
+                if _BANDED_CALL and _BANDED_CALL[0] is cls and vars(cls).get("_attention") is _BANDED_CALL[1][0][2]:
                     for layer in layers:
                         _BANDED_OWNERS.setdefault(id(layer), [layer, 0])[1] += 1
                         entered.append(id(layer))
@@ -25105,9 +25279,10 @@ def proven_banded_attention(model, *, _modules = None):
                 if not _BANDED_OWNERS[key][1]:
                     del _BANDED_OWNERS[key]
             if _BANDED_CALL and not _BANDED_OWNERS:
-                cls, original, route = _BANDED_CALL
-                if vars(cls).get("_attention") is route:
-                    cls._attention = original
+                cls, hooks = _BANDED_CALL
+                for attr, original, replacement in hooks:
+                    if vars(cls).get(attr) is replacement:
+                        setattr(cls, attr, original)
                 _BANDED_CALL = None
 
 
