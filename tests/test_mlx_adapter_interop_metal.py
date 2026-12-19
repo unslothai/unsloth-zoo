@@ -845,7 +845,7 @@ def test_float16_import_trains_modules_to_save_in_float32(tmp_path, base_dir):
     names = ["model.embed_tokens", "lm_head"]
     peft_dir = str(tmp_path / "peft")
     wrapped, _ = _make_peft_adapter(
-        base_dir, peft_dir, modules_to_save=["embed_tokens", "lm_head"], mutate=_mutate,
+        base_dir, peft_dir, modules_to_save=["embed_tokens", "lm_head", "model.norm"], mutate=_mutate,
     )
     from unsloth_zoo.mlx.loader import FastMLXModel
     model, _ = FastMLXModel.from_pretrained(
@@ -859,7 +859,8 @@ def test_float16_import_trains_modules_to_save_in_float32(tmp_path, base_dir):
             np.array(mods[name].weight),
             saved[f"base_model.model.{name}.modules_to_save.default.weight"].detach().numpy(),
         )
-    assert mods["model.embed_tokens"](mx.array([IDS])).dtype == mx.float16
+    # The decoder still runs in float16.
+    assert model.model(mx.array([IDS])).dtype == mx.float16
     np.testing.assert_allclose(_mlx_logits(model), _peft_logits(wrapped), atol=2e-2)
 
     import mlx.optimizers as optim

@@ -20636,7 +20636,10 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
                 )
                 continue
             # modules_to_save trains in float32 below, so a float16 model does not round its snapshot.
-            keep32 = origin == "modules_to_save" and live.dtype == mx.float16
+            keep32 = (
+                origin == "modules_to_save" and live.dtype == mx.float16
+                and not is_mlx_norm_parameter_path(f"{path}.{tname}")
+            )
             tensor = tensor.astype(mx.float32 if keep32 else live.dtype)
             if bool(mx.array_equal(live, tensor)):
                 continue
@@ -20684,7 +20687,9 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
     model.train(bool(getattr(model, "training", False)))
     for path, origin in applied_full_state.items():
         if origin == "modules_to_save":
-            _restore_float16_full_module(by_name[path], float16_model)
+            # Not norms: the trainer upcasts those, and here they would run the whole decoder in float32.
+            if not is_mlx_norm_parameter_path(f"{path}.weight"):
+                _restore_float16_full_module(by_name[path], float16_model)
             by_name[path].unfreeze()
     model._unsloth_full_state_modules = dict(applied_full_state)
     model._unsloth_peft_converted = True
