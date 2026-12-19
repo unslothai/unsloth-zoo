@@ -8111,8 +8111,7 @@ _GROUPED_THREE_BIT_ROWS_WITH_NAX = 3
 # Fast Verify blocks from this many rows read gate/up through grouped_dot_wide; narrower blocks lose by it.
 _GROUPED_WIDE_GATE_UP_MIN_ROWS = 7
 _WIDE_GATE_UP_ROWS = 4
-# Measured to here: wider Fast Verify blocks keep the half codes and the wide gate/up past the fused down's eight rows.
-_GROUPED_VERIFY_MAX_ROWS = 16
+_GROUPED_VERIFY_MAX_ROWS = 32
 
 
 def _grouped_verify_options(rows, bits, down_bits, fast_verify):
