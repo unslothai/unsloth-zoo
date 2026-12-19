@@ -601,6 +601,7 @@ jobs:
               tests/test_mlx_module_exports.py \
               tests/test_rl_replacements_cpu.py \
               tests/test_temporary_patches_imports.py \
+              tests/test_ascend_pto_rope.py \
               tests/test_zoo_history_regressions.py \
               tests/test_pypi_version_sync.py \
               -v
