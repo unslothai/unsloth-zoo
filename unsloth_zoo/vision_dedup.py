@@ -23,6 +23,7 @@ active. ``UNSLOTH_GRPO_IMAGE_DEDUP=0`` disables it (read per call).
 __all__ = [
     "install_image_dedup",
     "image_dedup_enabled",
+    "pair_lone_images",
     "DEDUP_STATS",
 ]
 
@@ -36,7 +37,7 @@ import torch
 logger = logging.getLogger(__name__)
 
 DEDUP_STATS = {
-    "calls": 0,           # wrapped get_image_features calls with 2+ images and the switch on
+    "calls": 0,           # wrapped get_image_features calls with 2+ images (or a lone one to pair) and the switch on
     "deduped_calls": 0,   # calls that encoded fewer images than they were given
     "images_in": 0,
     "images_encoded": 0,
@@ -50,6 +51,7 @@ _DISABLED = "_unsloth_image_dedup_disabled"
 _VERIFIED = "_unsloth_image_dedup_verified"
 _STOCHASTIC = "_unsloth_image_dedup_stochastic"
 _SCANNED = "_unsloth_image_dedup_scanned"
+_PAIR_LONE = "_unsloth_image_dedup_pair_lone"
 
 # Per-image tensors that may ride along with row-layout pixel_values (one row per image).
 _PER_IMAGE_KWARGS = ("image_position_ids", "pixel_position_ids", "pixel_attention_mask", "image_sizes")
@@ -341,7 +343,9 @@ def _make_wrapper(module, original):
             return original(*args, **kwargs)
         grid = named.get(_GRID_KWARG, None)
         n = int(grid.shape[0]) if torch.is_tensor(grid) else int(pixel_values.shape[0])
-        if n < 2:
+        # A lone image is encoded as a pair too once pair_lone_images() asked for it.
+        lone = n == 1 and torch.is_tensor(grid) and module.__dict__.get(_PAIR_LONE, False)
+        if n < 2 and not lone:
             return original(*args, **kwargs)
         extras = {}
         for key, value in named.items():
@@ -392,7 +396,7 @@ def _make_wrapper(module, original):
                 inverse[i] = slot[j]
             rows_u = [rows[j] for j in reps]
         DEDUP_STATS["images_encoded"] += len(reps)
-        if len(reps) == n:
+        if len(reps) == n and not lone:
             return original(*args, **kwargs)
 
         if len(reps) == 1:
@@ -428,6 +432,9 @@ def _make_wrapper(module, original):
         except _Unmappable as e:
             _fallback(module, f"unmappable output: {e}")
             return original(*args, **kwargs)
+        if lone:
+            # Nothing was deduplicated, and the self-check would encode batch 1.
+            return mapped
         if not module.__dict__.get(_VERIFIED, False) and os.environ.get("UNSLOTH_GRPO_IMAGE_DEDUP_VERIFY", "1") != "0":
             with torch.no_grad():
                 full = original(*args, **kwargs)
@@ -475,4 +482,17 @@ def install_image_dedup(model):
         module.get_image_features = _make_wrapper(module, original)
         module.__dict__[_INSTALLED] = True
         count += 1
+    return count
+
+
+def pair_lone_images(model):
+    """Encode a lone image as a pair too on the towers ``model``'s dedup wraps (grid layouts), so a caller that hands
+    the tower one copy (GRPO PrefixGrouper's image stream) reads the full-row forward's features. Returns the count."""
+    if not isinstance(model, torch.nn.Module):
+        return 0
+    count = 0
+    for module in model.modules():
+        if module.__dict__.get(_INSTALLED, False):
+            module.__dict__[_PAIR_LONE] = True
+            count += 1
     return count

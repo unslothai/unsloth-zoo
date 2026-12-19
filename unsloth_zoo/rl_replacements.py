@@ -5769,6 +5769,7 @@ def grpo_accumulated_loss(
         _pg_skip_pack = False
         _pg_num_gen = getattr(trainer, "num_generations", None)
         # Runtime gate; broad except -> engage False.
+        _pg_vision = False   # image prompts on the stream (unsloth_zoo.grpo_vision_prefix)
         if _pg_engage and _pg_funcs:
             try:
                 _pg_build_layout, _pg_enabled_fn, _pg_verify_on, _pg_tol_ok, _PG_TOL_KILL = _pg_funcs
@@ -5778,15 +5779,20 @@ def grpo_accumulated_loss(
                 except TypeError:
                     _pg_model_ok = _pg_enabled_fn()
                 from unsloth_zoo.rl_replacements import grpo_prefix_grouper_model_ok as _grpo_pg_static_ok
+                # Image prompts need a builder that keys rows on their images and returns its source map.
+                if pixel_values is not None and getattr(_pg_build_layout, "_unsloth_row_key", False):
+                    from unsloth_zoo.grpo_vision_prefix import grpo_vision_prefix_supported
+                    _pg_vision = grpo_vision_prefix_supported(unwrapped_model, vision_inputs, input_ids.shape[0])
                 _pg_engage = (
                     _pg_model_ok
-                    and pixel_values is None
+                    and (pixel_values is None or _pg_vision)
                     and token_type_ids is None
-                    and mm_token_type_ids is None
+                    and (mm_token_type_ids is None or _pg_vision)
                     and _grpo_pg_static_ok(unwrapped_model, _pg_num_gen)
                 )
             except Exception:
                 _pg_engage = False
+                _pg_vision = False
         else:
             _pg_engage = False
         _pg_layout = None
@@ -5801,11 +5807,19 @@ def grpo_accumulated_loss(
                 _pg_sw = getattr(getattr(unwrapped_model, "config", None), "sliding_window", None)
                 if not (isinstance(_pg_sw, int) and _pg_sw > 0):
                     _pg_sw = None
-                _pg_layout = _pg_build_layout(
-                    input_ids, logits_to_keep, _pg_pad_id, _pg_num_gen, left_pad_tokens_per_prompt,
-                    max_segment_cap = _pg_sw,
-                    **({} if _pg_real_mask is None else {"real_mask": _pg_real_mask}),
-                )
+                if _pg_vision:
+                    # Rows share a prefix only when their images are equal too.
+                    from unsloth_zoo.grpo_vision_prefix import grpo_vision_prefix_layout
+                    _pg_layout = grpo_vision_prefix_layout(
+                        unwrapped_model, _pg_build_layout, input_ids, attention_mask, vision_inputs,
+                        logits_to_keep, _pg_pad_id, _pg_num_gen, max_segment_cap = _pg_sw,
+                    )
+                else:
+                    _pg_layout = _pg_build_layout(
+                        input_ids, logits_to_keep, _pg_pad_id, _pg_num_gen, left_pad_tokens_per_prompt,
+                        max_segment_cap = _pg_sw,
+                        **({} if _pg_real_mask is None else {"real_mask": _pg_real_mask}),
+                    )
                 _pg_unsafe = getattr(unwrapped_model, "_unsloth_prefix_grouper_grad_unsafe", None)
                 if _pg_unsafe is None:
                     _pg_unsafe = set()
@@ -5815,7 +5829,8 @@ def grpo_accumulated_loss(
                     # Over one padded mini-batch's tokens: the chunked loop keeps the mini-batch cap.
                     _pg_layout = None
                 elif _pg_layout is not None:
-                    _pg_layout.W = logits_to_keep + max_left_pad
+                    # vision rows are not left-packed, so their window is logits_to_keep
+                    _pg_layout.W = logits_to_keep if _pg_vision else logits_to_keep + max_left_pad
                     _pg_verified = getattr(unwrapped_model, "_unsloth_prefix_grouper_grad_verified", None)
                     # trust only if the verified envelope covers this batch's lengths
                     # (re-verify when T or the longest segment grows)
@@ -6239,7 +6254,8 @@ def grpo_accumulated_loss(
                 with _pg_no_keep():
                     _h = unwrapped_model(
                         input_ids = _pg_layout.flat_ids,
-                        position_ids = _pg_layout.position_ids,
+                        # image prompts: rotary positions and each group's images, set by grpo_vision_prefix_layout
+                        **(getattr(_pg_layout, "forward_kwargs", None) or {"position_ids": _pg_layout.position_ids}),
                         prefix_seg_info = _pg_layout.prefix_seg_info,
                         use_cache = False,
                     ).logits
@@ -6353,6 +6369,35 @@ def grpo_accumulated_loss(
                                 _pg_u.add(_pg_layout.signature)
                                 unwrapped_model._unsloth_prefix_grouper_grad_unsafe = _pg_u
                             _pg_trusted = False
+                    elif _pg_vision:
+                        # Images: packing is off, so the stream is checked against the padded full-row forward itself.
+                        from unsloth_zoo.grpo_vision_prefix import grpo_vision_prefix_verify, grpo_vision_prefix_record
+                        def _pg_vision_score(_pg_h, _pg_ids):
+                            # The scorer _pg_grad_forward uses: both sides of the check go through it.
+                            _refresh_lm_head()
+                            _pg_n = max(1, total_rows * multiplier)
+                            if _pg_h.shape[-1] != lm_head.shape[1]:
+                                return chunked_selective_log_softmax(
+                                    _pg_h, _pg_ids, temperature = temperature, chunks = _pg_n,
+                                )
+                            _fp32_bind(False)
+                            return chunked_hidden_states_selective_log_softmax(
+                                _pg_h, lm_head, _pg_ids, _pg_n, logit_scale_multiply, logit_scale_divide,
+                                logit_softcapping, temperature, lm_head_bias = lm_head_bias,
+                            )
+                        _pg_diff, _pg_diff_mean = grpo_vision_prefix_verify(
+                            unwrapped_model, _pg_layout, input_ids, attention_mask, vision_inputs,
+                            logits_to_keep, batch_size, _pg_vision_score, autocaster,
+                        )
+                        if UNSLOTH_ENABLE_LOGGING:
+                            print(
+                                f"[Unsloth] GRPO PrefixGrouper (grad) verify: sig={_pg_layout.signature} "
+                                f"shared-prefix vs full-row-padded max|d|={_pg_diff:.4f} mean|d|={_pg_diff_mean:.4f}",
+                                flush = True,
+                            )
+                        _pg_trusted = grpo_vision_prefix_record(
+                            unwrapped_model, _pg_layout, _pg_diff, _pg_tol_ok(), _PG_TOL_KILL,
+                        )
                     # else: no packed reference -> cannot verify -> fall back.
                 if _pg_trusted:
                     # free the packed graph BEFORE the grad forward: holding both can OOM when
