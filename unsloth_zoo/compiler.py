@@ -759,28 +759,8 @@ pass
 # every generated module: inference in one model's module, training in another's.
 from unsloth_zoo.temporary_patches.utils import UNSLOTH_EAGER_STANCE_OWNED, unsloth_claim_eager_stance, unsloth_owns_stance, unsloth_release_stance
 from unsloth_zoo.temporary_patches.utils import UNSLOTH_INFERENCE_RUNS, unsloth_reset_inference_runs
-
-def unsloth_training_stance():
-    # eager_on_recompile is global: left on by generate() or eval forwards, every recompile
-    # in a later training step (new sequence length, model.train() without for_training)
-    # would silently run the eager body. Training forwards restore the default stance,
-    # unless the user chose eager_on_recompile themselves. Every set_stance call installs a
-    # fresh stance object, so ours is still active only if the current one `is` it; a user
-    # set_stance since then (even to eager_on_recompile again) is theirs and stays.
-    UNSLOTH_INFERENCE_RUNS[0] = 0
-    if len(UNSLOTH_EAGER_STANCE_OWNED) != 0 and torch_dynamo_eval_frame is not None:
-        current = torch_dynamo_eval_frame._stance
-        # Ownership is only dropped once ours is reset: a temporary stance scope's exit restores
-        # one of our exact objects, which a later training forward must still recognise.
-        if current.stance == "eager_on_recompile" and unsloth_owns_stance(current):
-            # Only the reset object: an outer scope may still restore another one of ours.
-            # Put back what the caller had before Unsloth switched (force_eager, a backend, ...).
-            previous = unsloth_release_stance(current)
-            if previous is not None and hasattr(torch_dynamo_eval_frame, "_set_stance"):
-                torch_dynamo_eval_frame._set_stance(previous)
-            else:
-                torch_compiler_set_stance(stance = "default", skip_guard_eval_unsafe = False)
-pass
+# Training forwards restore the default stance unless the user chose eager_on_recompile themselves.
+from unsloth_zoo.temporary_patches.utils import unsloth_training_stance
 
 from unsloth_zoo import DEVICE_TYPE_TORCH, DEVICE_COUNT
 from unsloth_zoo.temporary_patches.utils import UNSLOTH_DECODE_COMPILE
