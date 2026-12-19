@@ -78,12 +78,16 @@ def _function_ast(function):
     return ast.parse(textwrap.dedent(inspect.getsource(function))).body[0]
 
 
+_UNPARSED_TARGET = r"(?:[^()\n]|\([^()\n]*\))+"   # a tuple target, which may hold one nested tuple
+
+
 @functools.cache
 def _ast_fingerprint(function):
-    # ast.unparse is version-stable once the 3.9/3.10 tuple parentheses are dropped; ast.dump is not.
+    # ast.unparse is version-stable once the 3.9/3.10 tuple parentheses and `lambda :` spacing are dropped; ast.dump is not.
     source = ast.unparse(_function_ast(function))
-    source = re.sub(r"^(\s*)\(([^()\n]+)\) = ", r"\1\2 = ", source, flags = re.M)
-    source = re.sub(r"\bfor \(([^()\n]+)\) in ", r"for \1 in ", source)
+    source = re.sub(rf"^(\s*)\(({_UNPARSED_TARGET})\) = ", r"\1\2 = ", source, flags = re.M)
+    source = re.sub(rf"\bfor \(({_UNPARSED_TARGET})\) in ", r"for \1 in ", source)
+    source = re.sub(r"\blambda :", "lambda:", source)
     return hashlib.sha256(source.encode()).hexdigest()[:16]
 
 
