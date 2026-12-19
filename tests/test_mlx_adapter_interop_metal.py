@@ -836,6 +836,20 @@ def test_full_state_modules_lifecycle(tmp_path, base_dir):
     )
 
 
+def test_trainer_keeps_modules_to_save_norms_trainable(tmp_path, base_dir):
+    from mlx.utils import tree_flatten
+    from unsloth_zoo.mlx.loader import FastMLXModel
+    from unsloth_zoo.mlx.trainer import MLXTrainer
+    peft_dir = str(tmp_path / "peft")
+    _make_peft_adapter(base_dir, peft_dir, modules_to_save=["model.norm"])
+    model, _ = FastMLXModel.from_pretrained(peft_dir, load_in_4bit=False, max_seq_length=64)
+    before = set(dict(tree_flatten(model.trainable_parameters())))
+    assert "model.norm.weight" in before
+    model.model.layers[0].input_layernorm.unfreeze()  # an accident: still frozen
+    MLXTrainer._ensure_lora_frozen(model)
+    assert set(dict(tree_flatten(model.trainable_parameters()))) == before
+
+
 def test_full_state_shape_mismatch_rejected(tmp_path, base_dir):
     peft_dir = str(tmp_path / "peft")
     _make_peft_adapter(
