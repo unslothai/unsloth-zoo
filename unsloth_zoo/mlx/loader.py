@@ -7905,31 +7905,27 @@ def _promote_partial_sums(source):
 
 
 def _ensure_exact_verify_sums_promoted():
-    """MLX 0.32.4 qmv sums its input in float32, but mlx-vlm <= 0.7.8 verify kernels still sum in the input dtype, so
-    verify drifts from decode; rewrite the old-form sums, gated on MLX and source."""
+    """MLX qmv sums its input in float32, but mlx-vlm <= 0.7.8 verify kernels still sum in the input dtype, so
+    verify drifts from decode; rewrite the old-form sums, gated on source."""
     global _exact_verify_sums_promoted
 
     if _exact_verify_sums_promoted:
         return
-    import mlx.core as mx
-    from packaging.version import Version
-
-    if Version(mx.__version__) >= Version("0.32.4"):
-        for module_name, names in _EXACT_VERIFY_SUM_SOURCES.items():
-            try:
-                module = importlib.import_module(module_name)
-            except ImportError:
-                continue
-            for name in names:
-                source = getattr(module, name, None)
-                if isinstance(source, str):
-                    setattr(module, name, _promote_partial_sums(source))
-                elif isinstance(source, types.FunctionType) and _LOW_PRECISION_SUM.search(_safe_getsource(source) or ""):
-                    setattr(module, name, wraps(source)(lambda *a, _build = source, **k: _promote_partial_sums(_build(*a, **k))))
-            # A verify run before this load built kernels from the old sources.
-            for value in list(vars(module).values()):
-                if getattr(value, "__module__", None) == module_name and callable(getattr(value, "cache_clear", None)):
-                    value.cache_clear()
+    for module_name, names in _EXACT_VERIFY_SUM_SOURCES.items():
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        for name in names:
+            source = getattr(module, name, None)
+            if isinstance(source, str):
+                setattr(module, name, _promote_partial_sums(source))
+            elif isinstance(source, types.FunctionType) and _LOW_PRECISION_SUM.search(_safe_getsource(source) or ""):
+                setattr(module, name, wraps(source)(lambda *a, _build = source, **k: _promote_partial_sums(_build(*a, **k))))
+        # A verify run before this load built kernels from the old sources.
+        for value in list(vars(module).values()):
+            if getattr(value, "__module__", None) == module_name and callable(getattr(value, "cache_clear", None)):
+                value.cache_clear()
     _exact_verify_sums_promoted = True
 
 
@@ -10017,8 +10013,7 @@ class FastMLXModel:
                 "Install via: pip install unsloth-zoo[mlx]"
             )
 
-        from .utils import apply_gather_qmm_nax_guard, apply_gelu_approx_finite_grad
-        apply_gather_qmm_nax_guard()
+        from .utils import apply_gelu_approx_finite_grad
         apply_gelu_approx_finite_grad()
 
         chat_template = kwargs.pop("chat_template", None)

@@ -383,7 +383,7 @@ def record_pack(stock, bits, *, group_size=64):
 
 @cache
 def _exact_kernel(n, k, dtype, bits, sg, group_size=64):
-    helpers = nax._mlx_kernel_header("quantized.h", "qdot_safe")
+    helpers = nax._mlx_kernel_header("quantized.h", "qouter")
     return mx.fast.metal_kernel(
         name=f"compact_affine_qmv_{n}_{k}_{bits}_{sg}_{group_size}",
         input_names=["x", "w"],
@@ -1491,6 +1491,16 @@ def repacked_staged_qmm(x, tile, group_size, bits, *, record = True):
         output_shapes = [(M, N)], output_dtypes = [x.dtype])[0]
 
 
+def _float_qmm(probe):
+    # Probes read stock's float qmm routes; an opt-in MLX_ENABLE_INT8_QMM at probe time would be cached as one.
+    @functools.wraps(probe)
+    def run():
+        with mx.config.scoped_update(MLX_ENABLE_INT8_QMM = 0):
+            return probe()
+    return run
+
+
+@_float_qmm
 def _stock_split_budget():
     """The threadgroups stock's NAX split-K route grants a K = 2048 product, read off stock itself: twice the most
     64-column tiles of a 64-row product it still splits (it is unsplit where it matches the staged tile). Probed
@@ -1524,8 +1534,8 @@ def _stock_split_budget():
 
 
 def _native_qmm_splits(M, N, K, group_size):
-    # A negative count denotes the 0.32.5 NAX split kernel, which has no packed reader.
-    if mx.__version__ == "0.32.5":
+    # A negative count denotes the NAX split kernel, which has no packed reader.
+    if nax.stock_qmm_mirrored():
         tiles = (N // 64) * -(-M // (32 if M <= 32 else 64))
         align = max(64, group_size)
         if N % 64 == K % 64 == 0 and tiles * 2 <= 256 and K % (2 * align) == 0:
@@ -1552,7 +1562,7 @@ def _native_simd_qmm_splits(M, N, K, group_size):
 
 def native_qmm_staged(M, N, K, group_size):
     """Whether the pinned MLX dispatch uses a single 64-row NAX tile per output block."""
-    return (mx.__version__ == "0.32.5" and M > 32 and nax.nax_available()
+    return (nax.stock_qmm_mirrored() and M > 32 and nax.nax_available()
             and repacked_staged_supported(N, K, group_size, 4, "affine")
             and _native_qmm_splits(M, N, K, group_size) == 1
             and _repacked_staged_kernel(False) is not None)
@@ -1845,6 +1855,7 @@ def _wide_product(x, tile, bits = 4, group_size = 64):
                          output_shapes = [(x.shape[0], tile.shape[0])], output_dtypes = [x.dtype])[0]
 
 
+@_float_qmm
 def _stock_vector_limits():
     """Stock's qmv batch limit for products whose wider side is at most 2048, at most 4096, or more, read off stock
     itself: the first row count at which it no longer matches the qmv_wide copy. K is an odd number of groups of 64, so
@@ -1886,12 +1897,13 @@ def _prefill_route(rows, n, k, bits = 4, group_size = 64):
     limit = _vector_limit(n, k)
     if limit is None or _stock_split_budget() is None:
         return -1
-    return _stock_route(rows, n, k, limit, bits, group_size)
+    # MLX_ENABLE_INT8_QMM is read per launch, and stock then runs int8 kernels the mirrored routes do not model.
+    return _stock_route(rows, n, k, limit, bits, group_size, nax.stock_qmm_mirrored())
 
 
 @functools.cache
-def _stock_route(rows, n, k, limit, bits = 4, group_size = 64):
-    if mx.__version__ == "0.32.5":
+def _stock_route(rows, n, k, limit, bits = 4, group_size = 64, mirrored = True):
+    if mirrored:
         # Offsets can select either qmv_wide or qmv_nax (from 4 rows at 4 bits, 6 at others) for the same shape.
         if (4 if bits == 4 else 6) <= rows <= 16 and n >= 512 and k >= 1024 and n % 32 == k % 128 == 0:
             return -1
@@ -1936,7 +1948,7 @@ def _resident_wide_kernel(n, k, rows):
     return mx.fast.metal_kernel(name = f"unsloth_resident_wide_{n}_{k}_{rows}",
                                 input_names = ["original", "x", "tile"], output_names = ["y"],
                                 ensure_row_contiguous = False, source = _RESIDENT_PREFILL_WIDE,
-                                header = nax._mlx_kernel_header("quantized.h", "qdot_safe"))
+                                header = nax._mlx_kernel_header("quantized.h", "qouter"))
 
 
 def _resident_wide(x, tile, n, k):
@@ -2089,7 +2101,7 @@ _batched_verified = {}
 
 
 def _probe_available():
-    if mx.__version__ != "0.32.5" or not nax.nax_available():
+    if not nax.stock_qmm_mirrored() or not nax.nax_available():
         return False
     key = _prefill_probe_key()
     return key is not None and nax.kernel_probe_passed(key, __name__, "probe_prefill")
@@ -2163,7 +2175,7 @@ def prefill_ready(module, x):
     n, k = module.logical_shape
     rows, local = x.size // k, x.shape[-2]
     shape = prefill_key(module, x.dtype)
-    if rows < 2 or not nax.nax_available():
+    if rows < 2 or not nax.nax_available() or not nax.stock_qmm_mirrored():
         return False
     parts = _prefill_route(rows, n, k, module.bits, module.group_size)
     verified = rows in _verified.get(shape, ()) or (rows != local and local <= 32 and shape in _verified

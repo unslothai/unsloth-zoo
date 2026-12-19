@@ -696,7 +696,7 @@ def test_ane_repacked_int8_remainder_retries_on_unsafe_input(dtype, monkeypatch)
 
 
 def test_repacked_ane_cold_stock_split_budget_ignores_unsloth_nax_switch(monkeypatch):
-    if not nax.nax_available() or mx.__version__ != "0.32.5":
+    if not nax.nax_available() or not nax.stock_qmm_mirrored():
         pytest.skip("requires stock NAX split-K")
     monkeypatch.setenv("UNSLOTH_MLX_NAX", "0")
     monkeypatch.setattr(repack, "_SPLIT_BUDGET", [])

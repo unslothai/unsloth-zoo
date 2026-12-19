@@ -2471,7 +2471,7 @@ _PACKED_NATIVE_QMV = """
 @functools.cache
 def _packed_native_qmv_kernel():
     return mx.fast.metal_kernel(name = "unsloth_packed_native_qmv", input_names = ["x", "w"], output_names = ["y"],
-                                header = nax._mlx_kernel_header("quantized.h", "qdot_safe"), source = _PACKED_NATIVE_QMV)
+                                header = nax._mlx_kernel_header("quantized.h", "qouter"), source = _PACKED_NATIVE_QMV)
 
 
 def packed_native_qmv(x, tile, encoding, offset = None, *, bits = 4, group_size = 64):

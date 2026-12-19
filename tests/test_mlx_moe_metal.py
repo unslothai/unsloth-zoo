@@ -89,7 +89,7 @@ def _identical(a, b, nan_payload_may_differ = False):
 def _plain_qwen4(width, dtype = mx.bfloat16, quantization = (4, 32), shared_gate = (8, 64), shared = None, router = (8, 64), down = None, **config):
     from mlx_vlm.models.qwen4_exp.language import Qwen4ExpSparseMoeBlock
     if fusion._plain_moe_kernels() is None:
-        pytest.skip("plain MoE kernels require MLX 0.32.5 on a supported Apple GPU")
+        pytest.skip("plain MoE kernels require the pinned MLX on a supported Apple GPU")
     mx.random.seed(21)
     args = SimpleNamespace(hidden_size = 512, moe_intermediate_size = width, shared_expert_intermediate_size = width,
                            num_experts = 512, num_experts_per_tok = 10, norm_topk_prob = True)
@@ -105,7 +105,8 @@ def _plain_qwen4(width, dtype = mx.bfloat16, quantization = (4, 32), shared_gate
     return block
 
 
-@pytest.mark.parametrize("hidden,width,packed,config", [(512, 256, True, {}), (1536, 640, True, {}), (512, 256, False, {}),
+# Hidden 576 leaves the 8-bit shared gate's last 128-value qmv block half full: lanes past K skip it, as stock does.
+@pytest.mark.parametrize("hidden,width,packed,config", [(512, 256, True, {}), (1536, 640, True, {}), (576, 256, True, {}), (512, 256, False, {}),
                                                         (512, 256, True, {"num_experts": 256, "num_experts_per_tok": 8})])
 @pytest.mark.parametrize("rows", [1, 2, 3, 7])
 def test_plain_moe_qwen4_matches_stock_without_gather_graph(hidden, width, packed, config, rows, monkeypatch):

@@ -31,6 +31,11 @@ def _nax_available():
     return nax.nax_available()
 
 
+def _stock_qmm_mirrored():
+    if _METAL: from unsloth_zoo.mlx import nax
+    return _METAL and nax.stock_qmm_mirrored()
+
+
 # NAX needs MetalPerformancePrimitives: not built on macOS 15, not loaded on paravirtual/pre-M5 GPUs.
 nax_only = pytest.mark.skipif(not _nax_available(), reason="requires an Apple GPU with neural accelerators")
 MODEL = "mlx-community/SmolLM-135M-Instruct-4bit"
@@ -5219,14 +5224,14 @@ def test_stock_probe_comparisons_raise_a_failed_command_buffer(monkeypatch):
     for compare in (matmul._settled_equal, repack._same):
         with pytest.raises(RuntimeError, match = "Command buffer execution failed"):
             compare(a, a + 1)
-    if mx.__version__ == "0.32.5":
+    if _stock_qmm_mirrored():
         monkeypatch.setattr(repack, "_stock_split_budget", lambda: 96)
         assert repack._native_qmm_splits(64, 2048, 2048, 64) == -2
         assert repack._native_qmm_splits(192, 2048, 2048, 64) == 1
 
 
 @nax_only
-@pytest.mark.skipif(mx.__version__ != "0.32.5", reason = "MLX 0.32.5 offset dispatch")
+@pytest.mark.skipif(not _stock_qmm_mirrored(), reason = "pinned MLX offset dispatch")
 def test_repacked_staged_first_use_rejects_an_offset_mismatch(monkeypatch):
     import numpy as np
     _, tile = _packed_pair(2048, k = 2048)
@@ -5375,7 +5380,7 @@ def test_repacked_batched_singletons(monkeypatch):
 
 
 @nax_only
-@pytest.mark.skipif(mx.__version__ != "0.32.5", reason = "MLX 0.32.5 local NAX dispatch")
+@pytest.mark.skipif(not _stock_qmm_mirrored(), reason = "pinned MLX local NAX dispatch")
 def test_repacked_strided_batch_uses_local_wide_reader(monkeypatch):
     stock = _qlinear(2048, 4096, freeze = True)
     tile = repack.RepackedLinear.from_stock(stock)
