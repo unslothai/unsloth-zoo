@@ -132,9 +132,60 @@ def test_chunked_orpo_matches_trl_full_logits(tmp_path, monkeypatch, dtype, bf16
             continue  # chosen > rejected flips on bf16 rounding of near-equal random-model log-probs
         assert metrics_c[key] == pytest.approx(metrics_s[key], rel = tol, abs = tol), key
     assert grads_c.keys() == grads_s.keys() and len(grads_s) > 0
-    for name, grad in grads_s.items():
+    if dtype != torch.float32:
+        for name, grad in grads_s.items():
+            scale = float(grad.abs().max()) or 1.0
+            assert float((grads_c[name] - grad).abs().max()) / scale < 0.1, name
+        return
+    # float32: both paths against TRL's full-logits forward in float64, not against each other. TRL's own float32
+    # gradient is up to 9e-5 (relative to the tensor max) off float64 on AMD EPYC CPUs, so a 1e-4 bound on the
+    # difference of two float32 paths sits inside float32 rounding noise and failed on a correct chunked path.
+    grads_64, bound = _fp64_oracle_grads(trainer, model, stock)
+    for name, grad in grads_64.items():
         scale = float(grad.abs().max()) or 1.0
-        assert float((grads_c[name] - grad).abs().max()) / scale < (1e-4 if dtype == torch.float32 else 0.1), name
+        err_c = float((grads_c[name].double() - grad).abs().max()) / scale
+        err_s = float((grads_s[name].double() - grad).abs().max()) / scale
+        assert err_c < bound, (name, err_c, err_s, bound)
+
+
+def _fp64_oracle_grads(trainer, model, stock):
+    """Gradients of TRL's full-logits ORPO loss in float64, and the float32 error bound for them.
+
+    The dominant float32 reduction in either path is the head backward dh = dlogits @ W, a length-V sum per element
+    (V = 151936 here; the others are over H = 8 hidden units or ~82 rows). Higham & Mary (SIAM J. Sci. Comput. 41(5),
+    2019, Thm 3.1): a length-n float32 sum has |error| <= lambda * sqrt(n) * u * sum|terms| (u = 2**-24, first order)
+    with probability >= 1 - 2n exp(-lambda**2 / 2); a union bound over the m elements of dh at failure probability
+    1e-3 gives lambda = sqrt(2 ln(2 n m / 1e-3)). sum|terms| / |dh| is kappa = max(|dlogits| @ |W|) / max|dh|, taken
+    from the float64 pass. Relative error of dh carries to the parameter gradients through the shared body backward."""
+    import math
+    head = _base_head(model)
+    seen = {}
+
+    def keep(module, args, output):
+        args[0].retain_grad()
+        output.retain_grad()
+        seen["x"], seen["y"] = args[0], output
+
+    trainer.concatenated_forward = stock
+    model.double()
+    model.zero_grad(set_to_none = True)
+    handle = head.register_forward_hook(keep)
+    try:
+        loss, _ = trainer.get_batch_loss_metrics(model, trainer._unsloth_test_batch, train_eval = "train")
+        loss.backward()
+    finally:
+        handle.remove()
+        model.float()
+    grads = {n: p.grad.detach().double().clone() for n, p in model.named_parameters() if p.grad is not None}
+    weight = head.weight.detach().double()
+    vocab = weight.shape[0]
+    d_logits = seen["y"].grad.reshape(-1, vocab)
+    d_hidden = seen["x"].grad.reshape(-1, weight.shape[1])
+    rows = d_logits.abs().sum(-1) > 0
+    d_logits, d_hidden = d_logits[rows], d_hidden[rows]
+    kappa = float((d_logits.abs() @ weight.abs()).max() / d_hidden.abs().max())
+    lam = math.sqrt(2 * math.log(2 * vocab * d_hidden.numel() / 1e-3))
+    return grads, lam * math.sqrt(vocab) * 2.0 ** -24 * kappa
 
 
 def test_opt_out_and_subclasses_keep_trl_forward(tmp_path, monkeypatch):
