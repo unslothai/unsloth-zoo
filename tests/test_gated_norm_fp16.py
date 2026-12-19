@@ -273,10 +273,7 @@ def test_compiled_layers_under_checkpoint_take_the_original_path():
         grads = []
         with pytest.MonkeyPatch.context() as mp:
             mp.setenv("UNSLOTH_GATED_NORM_FP16", "1" if enabled else "0")
-            # Two steps at one length: the per-call engagement count guards recompiled on every call before the
-            # fix, so a second step already shows it. New lengths are left out on purpose: each one recompiles the
-            # gated delta net chunk loop with dynamic shapes (~50 s per run on CPU), which pushed this test past the
-            # CI's 300 s timeout without catching anything more.
+            # Two steps catch per-call recompiles; more lengths recompile the chunk loop and blow CI's 300 s timeout.
             for step in range(2):
                 torch.manual_seed(step)
                 h = torch.randn(1, T, 64, device = DEVICE, dtype = torch.float16).requires_grad_(True)
