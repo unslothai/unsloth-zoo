@@ -194,7 +194,7 @@ def _stance_seen_by_the_early_forward(claim):
     model.forward = forward
     previous = eval_frame._stance
     torch.compiler.set_stance("eager_on_recompile")
-    if claim:  # as a generated forward does after an inference run
+    if claim:
         unsloth_claim_eager_stance(eval_frame._stance, previous)
     try:
         _run(model, calls, unwrapped_model = model)

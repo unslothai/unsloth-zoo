@@ -2204,9 +2204,7 @@ def unsloth_release_stance(current):
 
 
 def unsloth_training_stance():
-    """Before a training forward, or a no-grad one that must still compile: eager_on_recompile left
-    by generate() or eval forwards would run every new frame eagerly. Releases only a stance Unsloth
-    claimed (a user set_stance installs a new object, which stays) and restores the one it replaced."""
+    """Before training or must-compile forwards: drop the eager_on_recompile stance Unsloth claimed; user set_stance stays."""
     if torch.compiler.is_compiling():
         return
     UNSLOTH_INFERENCE_RUNS[0] = 0
