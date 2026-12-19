@@ -20635,8 +20635,9 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
                     "restore as module state)"
                 )
                 continue
-            if tensor.dtype != live.dtype:
-                tensor = tensor.astype(live.dtype)
+            # modules_to_save trains in float32 below, so a float16 model does not round its snapshot.
+            keep32 = origin == "modules_to_save" and live.dtype == mx.float16
+            tensor = tensor.astype(mx.float32 if keep32 else live.dtype)
             if bool(mx.array_equal(live, tensor)):
                 continue
             fs_plan.append((module, tname, tensor))
@@ -20671,6 +20672,8 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
             f"map onto the loaded MLX model ({preview}). Refusing a "
             "partial import."
         )
+    from .loader import _has_float16_parameters, _restore_float16_full_module
+    float16_model = _has_float16_parameters(model)
     model.freeze()
     for module, tname, tensor in fs_plan:
         setattr(module, tname, tensor)
@@ -20681,6 +20684,7 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
     model.train(bool(getattr(model, "training", False)))
     for path, origin in applied_full_state.items():
         if origin == "modules_to_save":
+            _restore_float16_full_module(by_name[path], float16_model)
             by_name[path].unfreeze()
     model._unsloth_full_state_modules = dict(applied_full_state)
     model._unsloth_peft_converted = True
