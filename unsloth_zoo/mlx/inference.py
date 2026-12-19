@@ -24913,7 +24913,7 @@ class _BandedProof(NamedTuple):
 
 
 _RELATIVE_VERDICTS = {}
-# A first use adds its output, a copy of each operand and one comparison tile to the native peak.
+# A first use adds its output, a copy of each operand, one comparison tile and the class probe to the native peak.
 _RELATIVE_PROBE_BYTES = 300 << 20
 _RELATIVE_PROBE_TILE = 1 << 24  # elements per comparison tile, whose boolean temporary takes one byte each
 _RELATIVE_BITS = {2: mx.uint16, 4: mx.uint32}
@@ -24963,7 +24963,16 @@ def _transformed(q, k, v, kwargs, *, check_untraced_grad = True):
     return False
 
 
-def _relative_attend(dispatch, layer, proof, q, k, v, kwargs):
+def _relative_reference(dispatch, builder, proof, kwargs):
+    def reference(q, k, v, rel, proj, sinks, offset, left_padding):
+        size = k.shape[2] - 1
+        mask = builder(rel, proj, offset, size, proof.sliding, proof.extent, left_padding = left_padding,
+                       shape_ref = k[:, :, :size])
+        return dispatch(q, k, v, **{**kwargs, "mask": _BANDED_CONCAT([mask, sinks], axis = -1)})
+    return reference
+
+
+def _relative_attend(dispatch, builder, layer, proof, q, k, v, kwargs):
     # Past a class's first-use check neither the proven mask nor its sink-extended copy is evaluated.
     route = attention.relative_attention_route(q, k, v, proof.rel, proof.proj, proof.sinks, proof.sliding,
                                                proof.extent, proof.left_padding)
@@ -24976,8 +24985,12 @@ def _relative_attend(dispatch, layer, proof, q, k, v, kwargs):
     if any(module.training or "lora_a" in module for module in layer.modules()) or _transformed(q, k, v, kwargs):
         return None
     operands = (q, k, v, proof.rel, proof.proj, proof.sinks, proof.left_padding)
+    probe = attention.relative_attention_probe_bytes(route, q.shape[0]) if verdict is None else 0
+    if probe > _RELATIVE_PROBE_BYTES:
+        _RELATIVE_VERDICTS[route, dispatch] = False
+        return None
     if verdict is None and (q.nbytes // q.shape[3] * v.shape[3] + _RELATIVE_PROBE_TILE
-                            + sum(a.nbytes for a in operands if a is not None) > _RELATIVE_PROBE_BYTES):
+                            + sum(a.nbytes for a in operands if a is not None) + probe > _RELATIVE_PROBE_BYTES):
         return None
     out = attention.relative_attention(route, q, k, v, proof.rel, proof.proj, proof.sinks, proof.left_padding,
                                        kwargs["scale"], proof.offset)
@@ -24987,7 +25000,12 @@ def _relative_attend(dispatch, layer, proof, q, k, v, kwargs):
     _staged_ready()
     mx.eval(reference)
     try:
-        mx.eval(out)
+        # Some NAX builds compute wrong values (mlx 0.32.5 and 0.33.0, M5), so before its first use a class must also match
+        # stock on a synthetic call that reaches the code paths this call may not.
+        proven = attention.relative_attention_probe(route, q.shape[0], proof.proj, kwargs["scale"],
+                                                    _relative_reference(dispatch, builder, proof, kwargs))
+        if proven:
+            mx.eval(out)
     except RuntimeError as error:
         if not str(error).startswith("[metal::Device]"):  # wider than _FAILED_BUILD: also an unloaded library
             raise
@@ -24995,7 +25013,7 @@ def _relative_attend(dispatch, layer, proof, q, k, v, kwargs):
         logger.warning("the fused relative attention does not build for %s (%s); the native path stays in use",
                        route, error)
         out = None
-    verdict = _settled(out is not None and _relative_matches(out, reference))
+    verdict = _settled(out is not None and proven and _relative_matches(out, reference))
     with _BANDED_LOCK:  # a concurrent first use may have recorded a mismatch, which stands
         verdict = _RELATIVE_VERDICTS[route, dispatch] = verdict and _RELATIVE_VERDICTS.get((route, dispatch), True)
     if not verdict and out is not None:
@@ -25060,7 +25078,7 @@ def _banded_attention_route(cls, language, producer):
             dispatch = attention._unmasked_rows_dispatch(native)
             if dispatch is not None:
                 if os.environ.get("UNSLOTH_MLX_INKLING2_ATTN", "1") != "0":
-                    out = _relative_attend(dispatch, layer, proven, q, k, v, kwargs)
+                    out = _relative_attend(dispatch, builder, layer, proven, q, k, v, kwargs)
                     if out is not None:
                         return out
                 return dispatch(q, k, v, **kwargs)
