@@ -1614,7 +1614,9 @@ def train_on_responses_only(
         for key in _response_loss_masks:
             masks = examples.get(key) if hasattr(examples, "get") else None
             if masks is None: continue
-            if key == "attention_mask" and getattr(masks, "ndim", 2) != 2: continue
+            if key == "attention_mask" and getattr(masks, "ndim", 2) != 2:
+                # Datasets returns unequal-length NumPy masks as a 1-D object array of token rows.
+                if masks.ndim != 1 or getattr(getattr(masks, "dtype", None), "kind", None) != "O": continue
             if hasattr(masks, "tolist"): masks = masks.tolist()
             for labels, mask in zip(result["labels"], masks):
                 if mask is None: continue
@@ -1692,6 +1694,9 @@ def train_on_responses_only(
 
         all_labels = []
         for input_ids, old_labels in zip(input_ids_, labels_):
+            # Ragged torch / numpy rows stay tensors / arrays; marker matching needs lists.
+            if hasattr(input_ids, "tolist"): input_ids = input_ids.tolist()
+            if hasattr(old_labels, "tolist"): old_labels = old_labels.tolist()
             n = len(input_ids)
             labels = [-100] * n
             # Spans are found on a copy with forged markers made plain; labels copy the real ids.

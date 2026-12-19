@@ -129,15 +129,29 @@ class Gap(NamedTuple):
     closed_on_main: bool
 
 
+# MLX releases whose stock dispatch zoo mirrors were checked against: one per mlx pin in pyproject.toml.
+MLX_DISPATCH_VERSIONS = ("0.32.5", "0.33.0")
+
+
+def stock_qmm_mirrored():
+    """Whether zoo's copies of stock NAX quantized matmul dispatch hold; mlx 0.33.0's opt-in MLX_ENABLE_INT8_QMM sends
+    it through int8 kernels they do not model."""
+    from .attention import mlx_setting
+
+    if mx.__version__ not in MLX_DISPATCH_VERSIONS:
+        return False
+    return mx.__version__ == "0.32.5" or not mlx_setting("MLX_ENABLE_INT8_QMM", 0)   # 0.32.5 has no int8 qmm
+
+
 # A gap stays open only while MLX main has not closed it; releases absent from `open_in`, including the first fixed one
 # and older unmeasured ones, turn the route off.
 _GAPS = {
-    # Without NAX, 0.32.5 runs qmv_mma up to 16 rows on large aligned layers (4787), then qmv_wide or qmm_t_splitk.
-    "small_m_qmm_simd": Gap(open_in = ("0.32.5",), closed_on_main = False),
+    # Without NAX, mlx runs qmv_mma up to 16 rows on large aligned layers (4787), then qmv_wide or qmm_t_splitk.
+    "small_m_qmm_simd": Gap(open_in = MLX_DISPATCH_VERSIONS, closed_on_main = False),
     # MLX's sorted gather kernel runs 32-row tiles below 64 rows per expert, with two barriers per K step.
-    "sorted_gather_qmm": Gap(open_in = ("0.32.5",), closed_on_main = False),
+    "sorted_gather_qmm": Gap(open_in = MLX_DISPATCH_VERSIONS, closed_on_main = False),
     # Without NAX, training-sized qmm runs 32x32 tiles; 64x64 ones (open PR 4826) or a dense GEMM run faster.
-    "dense_train_qmm": Gap(open_in = ("0.32.5",), closed_on_main = False),
+    "dense_train_qmm": Gap(open_in = MLX_DISPATCH_VERSIONS, closed_on_main = False),
 }
 
 
@@ -189,8 +203,9 @@ def _run_probe(module, function):
     code = (f"import sys; sys.path[:] = {paths!r}; import importlib; "
             f"getattr(importlib.import_module({module!r}), {function!r})()")
     try:
-        result = subprocess.run([sys.executable, "-I", "-c", code], capture_output = True,
-                                text = True, timeout = _PROBE_TIMEOUT)
+        # Stored verdicts are about stock's float dispatch, which an inherited opt-in int8 qmm would replace.
+        result = subprocess.run([sys.executable, "-I", "-c", code], capture_output = True, text = True,
+                                timeout = _PROBE_TIMEOUT, env = {**os.environ, "MLX_ENABLE_INT8_QMM": "0"})
     except subprocess.TimeoutExpired:
         return None
     except OSError as error:
@@ -1756,7 +1771,7 @@ def _mlx_kernel_header(name, stop = None):
         return None
     if stop is None:
         return text
-    found = re.search(rf"^[\w[].*\b{stop}\s*\(", text, re.M)
+    found = re.search(rf"^(?:[\w[].*\b)?{stop}\s*\(", text, re.M)   # the name may open its own line
     # From the line after the previous top-level closing brace, so a template line goes with its declaration.
     return found and text[: text.index("\n", text.rfind("\n}", 0, found.start()) + 1) + 1]
 

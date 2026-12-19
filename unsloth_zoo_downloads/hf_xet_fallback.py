@@ -157,6 +157,14 @@ _DISK_FULL_ERRNOS = frozenset(
     code for code in (getattr(errno, name, None) for name in ("ENOSPC", "EDQUOT"))
     if code is not None
 )
+# hf_xet gives no errno, only text: on Windows "os error N" is a Win32 code (112, 39); macOS says "Disc quota".
+_DISK_FULL_OS_ERRORS = frozenset((39, 112)) if sys.platform == "win32" else _DISK_FULL_ERRNOS
+_DISK_FULL_TEXT_RE = re.compile(
+    r"no space left on device|dis[ck] quota exceeded|not enough space on the disk|\(os error (?:"
+    + "|".join(str(code) for code in sorted(_DISK_FULL_OS_ERRORS))
+    + r")\)",
+    re.IGNORECASE,
+)
 
 # Above allocator noise, below a thin link's per-poll volume; a hung child can't drift past it.
 _RSS_PROGRESS_EPSILON = 4 * 1024 * 1024
@@ -1725,6 +1733,8 @@ def _is_retryable_download_error(exc: BaseException, *, on_xet: bool) -> bool:
     # Disk full or quota cannot be helped by another transport; errno is read defensively, since an AttributeError here
     # would turn the report into a crashed verdict that spends the budget
     if isinstance(exc, OSError) and getattr(exc, "errno", None) in _DISK_FULL_ERRNOS:
+        return False
+    if _DISK_FULL_TEXT_RE.search(str(exc)):
         return False
     # 5xx, 408 and 429 are transient; other 4xx such as 401, 403, 404, 416 are deterministic
     status = getattr(getattr(exc, "response", None), "status_code", None)

@@ -83,6 +83,33 @@ def test_datasets_map_with_existing_labels_column():
         assert any(label != -100 for label in labels), "every label was masked away"
 
 
+@pytest.mark.parametrize("fmt", ["torch", "numpy"])
+@pytest.mark.parametrize("packed", [False, True])
+def test_ragged_formatted_response_rows(fmt, packed):
+    class MultiTokenTokenizer(StubTokenizer):
+        def __call__(self, text, add_special_tokens=False):
+            result = super().__call__(text, add_special_tokens)
+            if text == RESPONSE_PART:
+                result.input_ids = [ASSISTANT_ID, 20]
+            return result
+
+    rows = [ROW, ROW + [22, 23]]
+    data = {"input_ids": rows, "labels": [ROW, ROW + [-100, 23]]}
+    expected = [[-100] * 5 + [21], [-100] * 5 + [21, -100, 23]]
+    if packed:
+        data = {key: [row + ROW for row in values] for key, values in data.items()}
+        data["seq_lengths"] = [[len(row), len(ROW)] for row in rows]
+        expected = [row + [-100] * 5 + [21] for row in expected]
+    masker = train_on_responses_only(
+        None, INSTRUCTION_PART, RESPONSE_PART, tokenizer=MultiTokenTokenizer(),
+        force_match=True, return_function=True,
+    )
+    dataset = Dataset.from_dict(data).with_format(fmt)
+    result = dataset.map(masker, batched=True)
+    assert result.format["type"] == fmt
+    assert result.with_format(None)[:]["labels"] == expected
+
+
 def test_tensor_labels_still_supported():
     """Guard the pre-existing path: tensor labels must keep working."""
     masker = _masker()
@@ -173,6 +200,23 @@ def test_prepadded_response_ignores_only_masked_positions(tensor, packed):
     expected = [-100] * 4 + [20, 21, -100, -100]
     out = _masker()(batch)["labels"]
     assert (out.tolist() if tensor else out) == [expected * (2 if packed else 1)]
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_ragged_numpy_attention_mask_keeps_only_visible_response_labels(packed):
+    rows = [ROW + [21], ROW + [21, 21]]
+    masks = [[1] * len(ROW) + [0], [1] * len(ROW) + [0, 0]]
+    labels = [rows[0], ROW[:4] + [-100, 81, 21, 21]]
+    expected = [[-100] * 4 + [20, 21, -100], [-100] * 5 + [81, -100, -100]]
+    data = {"input_ids": rows, "attention_mask": masks, "labels": labels}
+    if packed:
+        data = {key: [row * 2 for row in values] for key, values in data.items()}
+        data["seq_lengths"] = [[len(row)] * 2 for row in rows]
+        expected = [row * 2 for row in expected]
+    dataset = Dataset.from_dict(data).with_format("numpy")
+    result = dataset.map(_masker(), batched=True)
+    assert result.format["type"] == "numpy"
+    assert result.with_format(None)[:]["labels"] == expected
 
 
 def test_prepadded_response_intersects_existing_labels():

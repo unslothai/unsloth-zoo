@@ -1804,7 +1804,7 @@ def _nf4_fused_base_mm(inputs, offsets, source, proj_type, hidden_dim, model_typ
     # Unset means the per-device default (fused auto on sm120), not off.
     if nf4_fused_mode(inputs.device) == "0" or not _base_is_recomputable(source):
         return None
-    cache = _expert_cache_module()
+    cache = _expert_cache_module(param)
     if cache is not None:
         if _expert_cache_get(cache, param, inputs.dtype, count = False) is not None:
             return None   # a cached 16-bit stack makes the dequant path's decode free
@@ -2011,7 +2011,7 @@ def _dequantize_bnb4bit_experts(param, experts, target_dtype = None):
     """Dequantize only `experts` of a packed 4-bit stack: a slice reads views of the packed bytes
     and absmax blocks, an int64 id tensor gathers them in a few pieces. Each piece is a smaller
     QuantState decoded by the same kernels, so every element matches the full-stack read."""
-    cache = _expert_cache_module()
+    cache = _expert_cache_module(param)
     if cache is None:
         return _dequantize_bnb4bit_experts_once(param, experts, target_dtype)
     # The cache may hold the memory this read needs (gather, decode or cast): drop it once and retry.
@@ -2023,7 +2023,7 @@ def _dequantize_bnb4bit_experts_once(param, experts, target_dtype = None):
 
     while hasattr(param, "base_layer"):
         param = param.base_layer
-    cache = _expert_cache_module()
+    cache = _expert_cache_module(param)
     cached = _expert_cache_get(cache, param, target_dtype)
     if cached is not None:
         out = cached[experts] if isinstance(experts, slice) else cached.index_select(0, experts)
@@ -4283,10 +4283,13 @@ except ImportError:
     _parse_expert_cache_mode = None
 
 
-def _expert_cache_module():
-    """moe_expert_cache when UNSLOTH_MOE_EXPERT_CACHE is on and the caller is eager, else None (no traced work)."""
+def _expert_cache_module(param = None):
+    """moe_expert_cache when UNSLOTH_MOE_EXPERT_CACHE is on (or unset and `param` belongs to an experts class that
+    defaults it on for this card) and the caller is eager, else None (no traced work)."""
     global _EXPERT_CACHE_MOD
-    if not _expert_cache_env_on() or torch.compiler.is_compiling():
+    if torch.compiler.is_compiling():
+        return None
+    if not _expert_cache_env_on() and not (param is not None and _expert_cache_default_on(param)):
         return None
     if _EXPERT_CACHE_MOD is None:
         try:
@@ -4295,6 +4298,21 @@ def _expert_cache_module():
         except ImportError:
             _EXPERT_CACHE_MOD = False
     return _EXPERT_CACHE_MOD or None
+
+
+def _expert_cache_default_on(param):
+    """Env unset and the stack's experts class asked for the cache on this card (moe_expert_cache.default_requested)."""
+    if os.environ.get("UNSLOTH_MOE_EXPERT_CACHE") is not None:
+        return False
+    while hasattr(param, "base_layer"):
+        param = param.base_layer
+    if not getattr(param, "_unsloth_expert_cache_default", False):
+        return False
+    try:
+        from unsloth_zoo.temporary_patches.moe_expert_cache import default_allowed
+    except ImportError:
+        return False
+    return default_allowed(param.device)
 
 
 def _expert_cache_env_on():
@@ -4349,7 +4367,7 @@ def _get_bnb4bit_base_weight(param, target_dtype = None):
             "MoE quantizer patch did not fire for this expert. "
             f"data.shape={tuple(param.data.shape)}, device={param.device}."
         )
-    cache = _expert_cache_module()
+    cache = _expert_cache_module(param)
     weight = _expert_cache_get(cache, param, target_dtype)
     if weight is None:
         if cache is None:

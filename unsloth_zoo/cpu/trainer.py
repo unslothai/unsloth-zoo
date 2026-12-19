@@ -1057,8 +1057,30 @@ def _float32_lora_without_sr(model, optimizer):
     target._unsloth_cpu_lora_dtype = None
     if count:
         print(f"Unsloth (CPU): {type(optimizer).__name__} cannot round bfloat16 updates stochastically here, so the "
-              f"{count} LoRA weights train in float32 (lora_dtype = torch.bfloat16 needs torch AdamW).")
+              f"{count} LoRA weights train in float32 (lora_dtype = torch.bfloat16 needs torch AdamW, Muon, or AdamW4bit).")
     return count
+
+
+def _unwrap_optimizer(optimizer):
+    inner, seen = optimizer, set()
+    while hasattr(getattr(inner, "optimizer", None), "param_groups") and id(inner) not in seen:
+        seen.add(id(inner))
+        inner = inner.optimizer
+    return inner
+
+
+def _has_own_bf16_stochastic_rounding(optimizer, seed):
+    """True if the optimizer rounds bfloat16 itself. For Muon this installs the rounding, so it is not a pure check."""
+    modules = {getattr(cls, "__module__", "") or "" for cls in type(optimizer).__mro__}
+    if "unsloth.optimizers.adamw_4bit" in modules:
+        return True
+    if "unsloth.optimizers.muon" in modules:
+        try:
+            from unsloth.optimizers.bf16_stochastic_rounding import enable_bf16_stochastic_rounding
+        except Exception:
+            return False
+        return bool(enable_bf16_stochastic_rounding(optimizer, seed = seed))
+    return False
 
 
 def _patch_cpu_bf16_stochastic_rounding(trainer_cls):
@@ -1073,16 +1095,17 @@ def _patch_cpu_bf16_stochastic_rounding(trainer_cls):
     def create_optimizer(self, *args, **kwargs):
         optimizer = original(self, *args, **kwargs)
         from .stochastic_rounding import cpu_bf16_stochastic_rounding_enabled, enable_cpu_bf16_stochastic_rounding
-        inner = getattr(optimizer, "optimizer", optimizer)  # accelerate's wrapper, when already prepared
-        installed = cpu_bf16_stochastic_rounding_enabled() and enable_cpu_bf16_stochastic_rounding(
-            inner, seed = getattr(self.args, "seed", 3407))
+        inner = _unwrap_optimizer(optimizer)  # accelerate's wrapper, when already prepared
+        sr_enabled = cpu_bf16_stochastic_rounding_enabled()
+        seed = getattr(self.args, "seed", 3407)
+        installed = sr_enabled and enable_cpu_bf16_stochastic_rounding(inner, seed = seed)
         if installed:
             if not getattr(type(self), "_unsloth_cpu_sr_printed", False):
                 type(self)._unsloth_cpu_sr_printed = True
                 print("Unsloth (CPU): bfloat16 weights take stochastically rounded AdamW updates, so updates "
                       "below a weight's bfloat16 spacing are kept on average. "
                       "UNSLOTH_BF16_STOCHASTIC_ROUNDING=0 rounds to nearest.")
-        else:
+        elif not (sr_enabled and _has_own_bf16_stochastic_rounding(inner, seed)):
             _float32_lora_without_sr(getattr(self, "model", None), inner)
         return optimizer
 
@@ -1606,6 +1629,52 @@ def _densify_packed_heads(trainer):
     return decoded
 
 
+def _install_cpu_rollout_cache(trainer):
+    # Stock CPU TRL bypasses Core's rl_generation_config_use_cache rewrite, and disables checkpointing only while generating.
+    # TRL 0.x has no generation_kwargs, and its GKD samples inside training_step.
+    if not getattr(trainer.args, "gradient_checkpointing", False):
+        return
+    for method, suffix in (
+        ("_generate", ".online_dpo_trainer"), ("_maybe_generate", ".gkd_trainer"), ("training_step", ".gkd_trainer"),
+    ):
+        original = getattr(trainer, method, None)
+        module = getattr(original, "__module__", "") or ""
+        if not module.startswith("trl.") or not module.endswith(suffix):
+            continue
+        if getattr(original, "_unsloth_cpu_rollout_cache", False):
+            return
+
+        @functools.wraps(original)
+        def generate(*args, **kwargs):
+            config = getattr(trainer, "generation_config", None)
+            has_settings = "generation_kwargs" in vars(trainer)
+            settings = vars(trainer).get("generation_kwargs")
+            if (
+                os.environ.get("UNSLOTH_RL_EXPERIMENTAL_FAST_GENERATE", "1") == "0"
+                or getattr(trainer, "use_vllm", False)
+                or not hasattr(trainer.model, "_unsloth_cpu_load_mode")
+                or "use_cache" in (getattr(trainer.args, "generation_kwargs", None) or {})
+                or getattr(config, "use_cache", None) is not False
+                or (has_settings and (not isinstance(settings, dict) or settings.get("use_cache") is not False))
+            ):
+                return original(*args, **kwargs)
+            from copy import copy
+            try:
+                trainer.generation_config = copy(config)
+                trainer.generation_config.use_cache = True
+                if has_settings:
+                    trainer.generation_kwargs = dict(settings, use_cache = True)
+                return original(*args, **kwargs)
+            finally:
+                trainer.generation_config = config
+                if has_settings:
+                    trainer.generation_kwargs = settings
+
+        generate._unsloth_cpu_rollout_cache = True
+        setattr(trainer, method, generate)
+        return
+
+
 def _preserve_cpu_rollout_checkpointing(trainer):
     # TRL re-checkpoints every layer after generation and no-grad scoring, dropping a per-layer selection: keep the flags off across both.
     generate = getattr(trainer, "_generate_and_score_completions", None)
@@ -1791,6 +1860,7 @@ def _patch_cpu_preference_trainers(trainer_cls):
         result = original(self, *args, **kwargs)
         _densify_packed_heads(self)
         _preserve_cpu_rollout_checkpointing(self)
+        _install_cpu_rollout_cache(self)
         # Stock TRL's score cache key hashes the reference weights only: LD-DPO's ld_alpha and the RoPE
         # settings (inv_freq is a non-persistent buffer) change the scores too.
         # Keyed on where the scorer is defined: subclasses (trl.experimental.kto's shim, user trainers) inherit it.
@@ -1854,9 +1924,10 @@ def _count_sft_tokens(trainer, model, inputs):
         if mask is not None:
             trainer._total_train_tokens += trainer.accelerator.gather_for_metrics(mask.sum()).sum().item()
         elif inputs.get("position_ids", None) is not None:
-            # Padding-free rows: gathered as TRL does; size(-1) also covers 3D mrope ids.
+            # mrope ids are [planes, batch, seq]: count one plane so each position counts once.
             position_ids = inputs["position_ids"]
-            local = torch.tensor(position_ids.size(-1), device = position_ids.device)
+            count = position_ids[0].numel() if position_ids.ndim == 3 else position_ids.numel()
+            local = torch.tensor(count, device = position_ids.device)
             trainer._total_train_tokens += trainer.accelerator.gather_for_metrics(local).sum().item()
     metrics[mode]["num_tokens"] = [trainer._total_train_tokens]
 

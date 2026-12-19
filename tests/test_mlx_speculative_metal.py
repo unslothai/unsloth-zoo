@@ -69,38 +69,32 @@ def _verify_sources(monkeypatch):
     return modules, before
 
 
-def _assert_promoted(modules, before, promoted):
+def _assert_promoted(modules, before):
     for (module, name), source in before.items():
         after = getattr(modules[module], name)
-        if not promoted:  # MLX before 0.32.4 adds in the input dtype, as the kernels do
-            assert after is source, name
-        else:
-            text = after if isinstance(after, str) else after(4, 64)
-            assert "sum += x[i] + x[i + 1]" not in text and "sum += float(x[i]) + float(x[i + 1])" in text, name
+        text = after if isinstance(after, str) else after(4, 64)
+        assert "sum += x[i] + x[i + 1]" not in text and "sum += float(x[i]) + float(x[i + 1])" in text, name
 
 
 # First in the file: the model fixtures promote the sums for the rest of the session.
-@pytest.mark.parametrize("version", ["0.32.3", "0.32.4"])
-def test_exact_verify_kernels_sum_their_input_as_the_installed_mlx_decode_does(monkeypatch, version):
+def test_exact_verify_kernels_sum_their_input_as_the_installed_mlx_decode_does(monkeypatch):
     from unsloth_zoo.mlx import loader
     modules, before = _verify_sources(monkeypatch)
-    monkeypatch.setattr(mx, "__version__", version)
     built = modules["mlx_vlm.models.quantized_verifier"]._target_verify_qmv_kernel
     built(4, 64, mx.bfloat16, 2, 64, 64)
     loader._ensure_exact_verify_sums_promoted()
-    assert (built.cache_info().currsize > 0) == (version == "0.32.3")  # a kernel built earlier keeps its sums
-    _assert_promoted(modules, before, version == "0.32.4")
+    assert built.cache_info().currsize == 0  # a kernel built from the old sources is dropped
+    _assert_promoted(modules, before)
 
 
 def test_a_fast_mlx_model_load_promotes_the_verify_sums(monkeypatch):
-    from packaging.version import Version
     from unsloth_zoo.mlx import loader
     from unsloth_zoo.mlx.loader import FastMLXModel
     modules, before = _verify_sources(monkeypatch)
     repointed, repoint = [], loader._ensure_verify_qk_norm_matches_decode
     monkeypatch.setattr(loader, "_ensure_verify_qk_norm_matches_decode", lambda: repointed.append(1) or repoint())
     FastMLXModel.from_pretrained(QUANTIZED)
-    _assert_promoted(modules, before, Version(mx.__version__) >= Version("0.32.4"))
+    _assert_promoted(modules, before)
     assert repointed
 
 
@@ -2413,7 +2407,7 @@ def test_batched_qwen4_decode_rows_run_the_plain_moe_bit_for_bit(monkeypatch):
     from mlx_vlm.models.cache import make_prompt_cache
     from unsloth_zoo.mlx import inference
     if inference._plain_moe_kernels(True) is None:
-        pytest.skip("verify-width plain MoE kernels need MLX 0.32.5 on a supported Apple GPU")
+        pytest.skip("verify-width plain MoE kernels need the pinned MLX on a supported Apple GPU")
     model, ids = _qwen4_model(num_experts = 128, num_experts_per_tok = 8)
     monkeypatch.setattr(inference, "_PLAIN_MOE_VERDICTS", {})
     lm = model.language_model
@@ -2527,7 +2521,7 @@ def test_fast_verify_lanes_leave_verify_widths_to_the_plain_moe_plan_on_simd_mat
 def test_warm_inference_settles_each_verify_width_moe_check_for_a_drafted_target(first_raises, low_rows, monkeypatch):
     from unsloth_zoo.mlx import inference
     if inference._plain_moe_kernels(True) is None:
-        pytest.skip("verify-width plain MoE kernels need MLX 0.32.5 on a supported Apple GPU")
+        pytest.skip("verify-width plain MoE kernels need the pinned MLX on a supported Apple GPU")
     model, _ = _qwen4_model(num_experts = 128, num_experts_per_tok = 8)   # routes the plain MoE kernels take
     monkeypatch.setattr(inference, "_PLAIN_MOE_VERDICTS", {})
     if low_rows is not None:   # Fast Verify lanes hold every verify width but verify gives the plan up to 8 rows
@@ -3148,6 +3142,7 @@ def test_staged_submit_window_requires_the_validated_metal_runtime_and_async_eva
     monkeypatch.setattr(inference.nax, "_gpu_generation", lambda: pytest.fail("submission is independent of GPU generation"))
     for version, metal, submit, enabled in [
         ("0.32.5", True, mx.async_eval, True),
+        ("0.33.0", True, mx.async_eval, True),
         ("0.32.6", True, mx.async_eval, False),
         ("0.32.5", False, mx.async_eval, False),
         ("0.32.5", True, None, False),
@@ -4120,6 +4115,17 @@ def test_a_qwen4_dflash_drafter_reads_its_layer_taps_off_the_decode_and_verify_f
     assert rel(tail, native[:, :1]) < 5e-3 and rel(want[..., slots[-1]], native[..., slots[-1]]) < 5e-3 and rel(kept, want) < 5e-3
     assert [rel(want[..., n], native[..., n]) > 5e-3 for n in slots[:-1]] == [read == "next"] * (len(taps) - 1)
     assert [type(layer) for layer in lm.model.layers] == classes and not any("_unsloth_tap_recording" in vars(layer) for layer in lm.model.layers)
+
+
+@pytest.mark.parametrize("version,generation,expected", [
+    ("0.32.5", 13, {1: 8, 4: 8, 8: 4, 16: 2}), ("0.33.0", 15, {1: 8, 4: 8, 8: 4, 16: 2}),
+    ("0.33.0", 13, {1: 8, 4: 2, 8: 1, 16: 1}), ("0.33.0", 14, {1: 8, 4: 2, 8: 1, 16: 1}),
+])
+def test_causal_chunk_rows_stay_under_the_split_sdpa_threshold(version, generation, expected, monkeypatch):
+    from unsloth_zoo.mlx import inference
+    monkeypatch.setattr(inference.mx, "__version__", version); monkeypatch.setattr(inference, "_gpu_generation", lambda: generation)
+    assert {gqa: inference._causal_chunk_rows(gqa) for gqa in expected} == expected
+    assert (inference._vector_launch(16, 1, 9000, 128)[0] == 3) == (expected[16] == 1)
 
 
 @pytest.mark.parametrize("heads", [(24, 4), (16, 2), (8, 2)])

@@ -759,28 +759,8 @@ pass
 # every generated module: inference in one model's module, training in another's.
 from unsloth_zoo.temporary_patches.utils import UNSLOTH_EAGER_STANCE_OWNED, unsloth_claim_eager_stance, unsloth_owns_stance, unsloth_release_stance
 from unsloth_zoo.temporary_patches.utils import UNSLOTH_INFERENCE_RUNS, unsloth_reset_inference_runs
-
-def unsloth_training_stance():
-    # eager_on_recompile is global: left on by generate() or eval forwards, every recompile
-    # in a later training step (new sequence length, model.train() without for_training)
-    # would silently run the eager body. Training forwards restore the default stance,
-    # unless the user chose eager_on_recompile themselves. Every set_stance call installs a
-    # fresh stance object, so ours is still active only if the current one `is` it; a user
-    # set_stance since then (even to eager_on_recompile again) is theirs and stays.
-    UNSLOTH_INFERENCE_RUNS[0] = 0
-    if len(UNSLOTH_EAGER_STANCE_OWNED) != 0 and torch_dynamo_eval_frame is not None:
-        current = torch_dynamo_eval_frame._stance
-        # Ownership is only dropped once ours is reset: a temporary stance scope's exit restores
-        # one of our exact objects, which a later training forward must still recognise.
-        if current.stance == "eager_on_recompile" and unsloth_owns_stance(current):
-            # Only the reset object: an outer scope may still restore another one of ours.
-            # Put back what the caller had before Unsloth switched (force_eager, a backend, ...).
-            previous = unsloth_release_stance(current)
-            if previous is not None and hasattr(torch_dynamo_eval_frame, "_set_stance"):
-                torch_dynamo_eval_frame._set_stance(previous)
-            else:
-                torch_compiler_set_stance(stance = "default", skip_guard_eval_unsafe = False)
-pass
+# Training forwards restore the default stance unless the user chose eager_on_recompile themselves.
+from unsloth_zoo.temporary_patches.utils import unsloth_training_stance
 
 from unsloth_zoo import DEVICE_TYPE_TORCH, DEVICE_COUNT
 from unsloth_zoo.temporary_patches.utils import UNSLOTH_DECODE_COMPILE
@@ -6885,6 +6865,27 @@ def _unsloth_num_gpus_used(model):
     return max(len(devices), 1)
 
 
+# transformers < 5.27.1: a length-less dataloader running out mid window never steps the leftover batches, so their
+# gradients leak into the next epoch. 5.3+ moved the loop into `_run_epoch` (patched by Unsloth at import).
+_GA_SYNC_LINE = re.compile(
+    r"do_sync_step = \(step \+ 1\) % (?:self\.)?args\.gradient_accumulation_steps == 0 or \(step \+ 1\) == steps_in_epoch"
+)
+_GA_ALREADY_SYNCED = re.compile(r"if i == len\(batch_samples\) - 1:\s*\n\s*do_sync_step = True")
+_GA_WINDOW_LOOP = "for i, inputs in enumerate(batch_samples):"
+
+
+def sync_short_accumulation_windows(source):
+    """`source` with the window's last batch added to the sync condition; unchanged where it does not apply."""
+    if os.environ.get("UNSLOTH_GA_WINDOW_SYNC", "1").strip().lower() in ("0", "false", "no", "off"):
+        return source
+    if _GA_WINDOW_LOOP not in source or _GA_ALREADY_SYNCED.search(source):
+        return source
+    matches = _GA_SYNC_LINE.findall(source)
+    if len(matches) != 1:
+        return source
+    return source.replace(matches[0], matches[0] + " or i == len(batch_samples) - 1", 1)
+
+
 @_compile_versions_scope
 def unsloth_compile_transformers(
     model_type: str = "llama",
@@ -8067,6 +8068,7 @@ def unsloth_compile_transformers(
     debug_info = debug_info.split("\n")
     debug_info = "\n".join([debug_info[0]] + [spaces + x[8:] for x in debug_info[1:]])
     inner_training_loop = inner_training_loop.replace("debug_info =", debug_info, 1)
+    inner_training_loop = sync_short_accumulation_windows(inner_training_loop)
 
     front_spaces = re.match(r"[\t\s]{1,}", inner_training_loop).group(0)
     inner_training_loop = re.sub(

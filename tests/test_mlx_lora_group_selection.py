@@ -742,3 +742,146 @@ def test_legacy_image_validation_checks_each_row(row):
     batch["input_ids"][row][1] = 5
     with pytest.raises(ValueError, match="split or removed"):
         validate_legacy_image_batch(batch)
+
+
+@pytest.mark.parametrize("reloaded", [False, True])
+def test_kept_language_adapters_refuse_a_new_tower_request(reloaded):
+    for flag in ("train_vision", "train_projector"):
+        model = _peft(_vlm(tower=_tower(merger=_GLM_MERGER)))
+        if reloaded:
+            object.__delattr__(model, "_unsloth_mlx_peft_request")
+        with pytest.raises(TypeError, match=flag):
+            _peft(model, **{flag: True})
+    model = _peft(_vlm(), train_vision=True)
+    _peft(model, train_vision=True)
+
+
+def test_reloaded_vision_adapters_refuse_an_uncovered_tower_projection():
+    kwargs = {"train_vision": True, "finetune_language_layers": False}
+    model = _peft(_vlm(), target_modules=["wqkv"], **kwargs)
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    with pytest.raises(TypeError, match="fc1"):
+        _peft(model, target_modules=["wqkv", "fc1"], **kwargs)
+    _peft(model, target_modules=["wqkv"], **kwargs)
+
+
+def test_reloaded_adapters_refuse_a_partly_covered_projector():
+    from mlx_lm.tuner.lora import LoRALinear
+
+    model = _peft(_vlm(tower=_tower(merger=_GLM_MERGER)), train_vision=True, train_projector=True)
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    _peft(model, train_vision=True, train_projector=True)
+    merger = model.vision_tower.merger
+    merger.gate_proj = merger.gate_proj.linear
+    with pytest.raises(TypeError, match="gate_proj"):
+        _peft(model, train_vision=True, train_projector=True)
+    assert isinstance(merger.proj, LoRALinear)
+
+
+def test_reloaded_adapters_refuse_a_vision_tower_they_cannot_find():
+    model = _peft(_vlm(tower_attr="itok_upsampler"))
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    with pytest.raises(ValueError, match="train_vision=True"):
+        _peft(model, train_vision=True)
+
+
+def test_reloaded_vision_only_adapters_refuse_a_default_language_request():
+    model = _peft(_vlm(), train_vision=True, finetune_language_layers=False)
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    with pytest.raises(TypeError, match="no adapter yet"):
+        _peft(model)
+
+
+@pytest.mark.parametrize("reloaded", [False, True])
+def test_kept_vision_target_request_is_accepted_again(reloaded):
+    model = _peft(_vlm(), target_modules=["wqkv"], train_vision=True)
+    if reloaded:
+        object.__delattr__(model, "_unsloth_mlx_peft_request")
+    _peft(model, target_modules=["wqkv"], train_vision=True)
+
+
+def test_reloaded_partial_vision_adapters_refuse_the_default_tower_request():
+    kwargs = {"train_vision": True, "finetune_language_layers": False}
+    model = _peft(_vlm(), target_modules=["wqkv"], **kwargs)
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    with pytest.raises(TypeError, match="wo"):
+        _peft(model, **kwargs)
+    model = _peft(_vlm(), **kwargs)
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    _peft(model, **kwargs)
+
+
+def test_kept_vision_only_all_linear_request_is_accepted_again():
+    kwargs = {"target_modules": "all-linear", "train_vision": True, "finetune_language_layers": False}
+    model = _peft(_vlm(), **kwargs)
+    _peft(model, **kwargs)
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    _peft(model, **kwargs)
+
+
+def test_reloaded_adapters_refuse_targets_that_miss_the_vision_tower():
+    model = _peft(_vlm(), target_modules=["q_proj", "wqkv"], train_vision=True)
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    with pytest.raises(ValueError, match="train_vision"):
+        _peft(model, target_modules=["q_proj"], train_vision=True)
+
+
+def test_reloaded_pointwise_vision_adapters_accept_the_same_request():
+    import mlx.nn as nn
+
+    tower = _build({"project": nn.Conv2d(4, 8, 1), "spatial": nn.Conv2d(4, 8, 3)})
+    model = _peft(_vlm(tower=tower), finetune_vision_layers=True)
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    _peft(model, finetune_vision_layers=True)
+
+
+def test_reloaded_partial_mixer_adapters_refuse_the_default_language_request():
+    block = {"mixer": {"qkv": (HIDDEN, HIDDEN * 3), "proj": (HIDDEN, HIDDEN)}}
+    assert _adapters(_peft(_vlm(decoder=[block] * 2)), "language_model") == [
+        "model.layers.0.mixer.proj", "model.layers.0.mixer.qkv",
+        "model.layers.1.mixer.proj", "model.layers.1.mixer.qkv",
+    ]
+    model = _peft(_vlm(decoder=[block] * 2), target_modules=["qkv"])
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    with pytest.raises(TypeError, match="mixer.proj"):
+        _peft(model)
+
+
+def test_kept_tower_adapters_on_a_text_only_model_still_warn():
+    model = _peft(_vlm(), train_vision=True)
+    model._unsloth_text_only_vlm = True
+    with pytest.warns(UserWarning, match="text_only=True"):
+        _peft(model, train_vision=True)
+
+
+def test_kept_single_projection_tower_accepts_the_same_default_request():
+    kwargs = {"train_vision": True, "finetune_language_layers": False}
+    model = _peft(_vlm(tower=_build((VISION, VISION))), **kwargs)
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    _peft(model, **kwargs)
+
+
+def test_reloaded_vlm_refuses_every_group_flag_off():
+    model = _peft(_vlm())
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    with pytest.raises(ValueError, match="every layer-group flag is off"):
+        _peft(model, finetune_language_layers=False)
+
+
+def test_kept_tower_behind_a_property_is_recognised():
+    import mlx.nn as nn
+
+    class PropertyVLM(nn.Module):
+        @property
+        def vision_tower(self):
+            return self.encoder
+
+    model = _vlm()
+    wrapped = PropertyVLM()
+    wrapped.config = model.config
+    wrapped.encoder = model.vision_tower
+    wrapped.language_model = model.language_model
+    wrapped._is_vlm_model = True
+    wrapped = _peft(wrapped, train_vision=True)
+    object.__delattr__(wrapped, "_unsloth_mlx_peft_request")
+    _peft(wrapped, train_vision=True)

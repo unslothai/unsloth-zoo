@@ -78,6 +78,32 @@ _NF4 = [-1.0, -0.6961928009986877, -0.5250730514526367, -0.39491748809814453, -0
 _FP4 = [x / 12 for x in (0, 0.0625, 8.0, 12.0, 4.0, 6.0, 2.0, 3.0, -0.0, -0.0625, -8.0, -12.0, -4.0, -6.0, -2.0, -3.0)]
 
 
+@pytest.mark.parametrize("quant_type", ["nf4", "fp4"])
+def test_dequant_export_embedding_lora(tmp_path, monkeypatch, quant_type):
+    from transformers import AutoModelForCausalLM
+    from unsloth_zoo.cpu import loader
+
+    _base(tmp_path / "base", "Llama")
+    model, tokenizer = _qlora(tmp_path / "base", quant_type, use_rslora = True,
+                              target_modules = ["model.embed_tokens", "q_proj", "v_proj"])
+    layer = model.get_input_embeddings()
+    with torch.no_grad():
+        layer.lora_embedding_A["default"].normal_(0, 0.02)
+        base = layer.base_layer.weight.clone()
+        expected = layer(torch.arange(base.shape[0]))
+    assert not torch.equal(base, expected)
+    monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
+    monkeypatch.setattr(loader, "_WRITE_CAST_ELEMENTS", 37 * base.shape[1])
+    out = tmp_path / "merged"
+    model.save_pretrained_merged(str(out), tokenizer, dtype = torch.float32, max_shard_size = "64KB")
+    dense = AutoModelForCausalLM.from_pretrained(str(out), local_files_only = True)
+    torch.testing.assert_close(dense.get_input_embeddings().weight, expected, atol = 1e-6, rtol = 1e-5)
+    assert torch.equal(dense.get_output_embeddings().weight, model.get_output_embeddings().weight)
+    assert torch.equal(base, layer.base_layer.weight) and not layer.merged
+    with model.disable_adapter():
+        assert loader._stream_merge_source(model) is None
+
+
 def test_dequant_export_checkpoint_rename(tmp_path, monkeypatch):
     from transformers import AutoModelForCausalLM
 
@@ -559,6 +585,44 @@ def test_dequant_export_keeps_active_reward_head(tmp_path, monkeypatch, arch):
     state = _read(out)
     assert torch.equal(state["score.weight"], active)
     assert not any("modules_to_save" in key or "original_module" in key for key in state)
+    dense = AutoModelForSequenceClassification.from_pretrained(out, local_files_only = True)
+    with torch.no_grad():
+        torch.testing.assert_close(dense(input_ids = ids).logits, expected, atol = 1e-5, rtol = 1e-5)
+
+
+def test_dequant_export_composite_reward_head(tmp_path, monkeypatch):
+    from transformers import RobertaConfig, RobertaForSequenceClassification, AutoModelForSequenceClassification
+    from unsloth_zoo.cpu.loader import FastCPUModel
+
+    base, out = tmp_path / "base", tmp_path / "out"
+    _base(base, "Roberta", is_decoder = True)
+    config = RobertaConfig.from_pretrained(base, is_decoder = False, num_labels = 1)
+    RobertaForSequenceClassification(config).save_pretrained(base)
+    monkeypatch.setenv("UNSLOTH_CPU_LOAD_IN_4BIT", "1")
+    model, tokenizer = FastCPUModel.from_pretrained(
+        str(base), num_labels = 1, max_seq_length = 64, load_in_4bit = True, dtype = torch.float32,
+        local_files_only = True, use_gradient_checkpointing = False,
+    )
+    assert any(isinstance(p, bnb.nn.Params4bit) for p in model.parameters())
+    model = FastCPUModel.get_peft_model(model, r = 4, target_modules = ["query", "value"], random_state = 3)
+    model.eval()
+    active = model.classifier.modules_to_save["default"]
+    ids = torch.arange(4, 36).view(2, 16)
+    with torch.no_grad():
+        for p in active.parameters():
+            p.add_(0.025)
+        expected = model(input_ids = ids).logits
+    monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
+    with model.disable_adapter():
+        _assert_refused(model, tokenizer, out)
+    active.register_buffer("unexpected", torch.ones(1))
+    _assert_refused(model, tokenizer, out)
+    del active.unexpected
+    model.save_pretrained_merged(str(out), tokenizer, dtype = torch.float32, max_shard_size = "100KB")
+    state = _read(out)
+    assert not any("modules_to_save" in key or "original_module" in key for key in state)
+    for key, value in active.state_dict().items():
+        assert torch.equal(state["classifier." + key], value)
     dense = AutoModelForSequenceClassification.from_pretrained(out, local_files_only = True)
     with torch.no_grad():
         torch.testing.assert_close(dense(input_ids = ids).logits, expected, atol = 1e-5, rtol = 1e-5)

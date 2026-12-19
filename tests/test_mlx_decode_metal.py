@@ -2309,7 +2309,8 @@ def test_qwen4_stream_mixer_declines_activations_past_threadgroup_memory(monkeyp
     assert decode._qwen4_stream_plan(_stream_read(combine = False, lowrank = 8160, hidden_size = 1536), None, False) is None
 
 
-@pytest.mark.skipif(mx.__version__ != "0.32.5" or not mx.metal.is_available() or decode.nax._gpu_generation() is None,
+@pytest.mark.skipif(mx.__version__ not in decode.nax.MLX_DISPATCH_VERSIONS or not mx.metal.is_available()
+                    or decode.nax._gpu_generation() is None,
                     reason = "requires the pinned MLX on a known GPU")
 def test_qwen4_stream_kernels_build_on_tensor_unit_gpus_without_fast_verify_hc(monkeypatch):
     cached = (decode._qwen4_stream_kernels, decode._qwen4_fast_hc_kernel, decode._qwen4_fast_hc_down)
@@ -2447,7 +2448,7 @@ def test_qwen4_decode_read_matches_mlx_vlm_bitwise(dtype, bits, group_size, lowr
 
 
 @_needs_qwen4
-@pytest.mark.skipif(mx.__version__ != "0.32.5", reason = "the ordered route pins MLX 0.32.5")
+@pytest.mark.skipif(mx.__version__ not in decode.nax.MLX_DISPATCH_VERSIONS, reason = "the ordered route pins MLX")
 @pytest.mark.parametrize("dtype, bits, group_size", [(mx.bfloat16, 4, 32), (mx.float16, 8, 64)])
 def test_qwen4_ordered_decode_projects_each_row_and_partial_tile_bitwise(dtype, bits, group_size):
     mx.random.seed(0)
@@ -2629,7 +2630,7 @@ def test_fast_qwen4_hc_attention_tail(monkeypatch, staged):
     if not decode.nax.nax_available():
         pytest.skip("requires Metal tensor units")
     # The verify entry must open a staging window here, or the fold below is unreachable.
-    assert decode._staged_submit_window() or decode.mx.__version__ != "0.32.5"
+    assert decode._staged_submit_window() or decode.mx.__version__ not in decode.nax.MLX_DISPATCH_VERSIONS
     module = _stream_read(hidden_size = 2048, lowrank = 256, quant = (8, 64))
     module.input_mix_weight_down._unsloth_lane_verify_scopes = 1
     modules, events = [("attn_hyper_connection", module)], []

@@ -81,9 +81,49 @@ def test_every_gap_names_the_pinned_mlx_release():
 
     pyproject = (Path(__file__).parents[1] / "pyproject.toml").read_text()
     pinned = set(re.findall(r'"mlx==([0-9.]+)', pyproject))
-    assert len(pinned) == 1
+    assert pinned == set(nax.MLX_DISPATCH_VERSIONS)
+    # Each Apple Silicon Python / macOS gets exactly the pin that has a wheel there (0.33.0: cp311+, macOS 15+).
+    from packaging.requirements import Requirement
+    base, extra = pyproject.split("[project.optional-dependencies]")
+    for section in (base, extra[:extra.index("\n[")]):   # the base pins, then the [mlx] extra's
+        lines = [Requirement(line) for line in re.findall(r'"(mlx==[^"]+)"', section)]
+        for python, darwin, want in (("3.10", "25.5.0", "0.32.5"), ("3.12", "23.6.0", "0.32.5"),
+                                     ("3.12", "24.6.0", "0.33.0"), ("3.13", "25.5.0", "0.33.0")):
+            env = {"sys_platform": "darwin", "platform_machine": "arm64", "python_version": python, "platform_release": darwin}
+            assert [str(r.specifier) for r in lines if r.marker.evaluate(env)] == [f"=={want}"], (python, darwin)
     for name, gap in nax._GAPS.items():
         assert gap.closed_on_main or pinned <= set(gap.open_in), f"re-measure {name} for mlx {pinned}"
+
+
+def test_int8_qmm_turns_off_stock_mirrors_adoption_and_probe_int8(monkeypatch):
+    from types import SimpleNamespace
+    from unsloth_zoo.mlx import attention, nax, repack
+
+    int8 = lambda: nax.mx.config.scoped_update(MLX_ENABLE_INT8_QMM = 1)
+    for version in nax.MLX_DISPATCH_VERSIONS:
+        monkeypatch.setattr(nax.mx, "__version__", version)
+        with int8():
+            assert nax.stock_qmm_mirrored() == (version == "0.32.5")   # 0.32.5 ignores the setting
+    probes = repack._stock_split_budget, repack._stock_vector_limits
+    monkeypatch.setattr(nax, "nax_available", lambda: True)
+    monkeypatch.setattr(repack, "_vector_limit", lambda n, k: 64)
+    monkeypatch.setattr(repack, "_stock_split_budget", lambda: 96)
+    module, x = SimpleNamespace(logical_shape = (2048, 2048), bits = 4, group_size = 64), nax.mx.zeros((1, 100, 2048), nax.mx.bfloat16)
+    monkeypatch.setitem(repack._verified, repack.prefill_key(module, x.dtype), frozenset({100}))
+    assert repack._prefill_route(8, 2048, 2048) == -1 and repack._prefill_route(100, 2048, 2048) >= 0 and repack.prefill_ready(module, x)
+    with int8():   # still routed (published readers call it), past the declines that mirror stock's float dispatch
+        assert repack._prefill_route(8, 2048, 2048) == 0 and not repack.prefill_ready(module, x)
+        assert repack._prefill_route(100, 2048, 2048) == repack._native_simd_qmm_splits(100, 2048, 2048, 64) >= 1
+    seen = []
+    monkeypatch.setattr(attention, "_stock_runs_nax", lambda: seen.append(attention.mlx_setting("MLX_ENABLE_INT8_QMM", 0)))
+    monkeypatch.setattr(repack, "_SPLIT_BUDGET", []); monkeypatch.setattr(repack, "_VECTOR_LIMITS", [])
+    monkeypatch.setenv("MLX_ENABLE_INT8_QMM", "1")
+    monkeypatch.setattr(nax.subprocess, "run", lambda *a, env, **k: seen.append(int(env["MLX_ENABLE_INT8_QMM"])) or SimpleNamespace(returncode = 0))
+    with int8():
+        assert [probe() for probe in probes] == [None, None] and nax._run_probe("unsloth_zoo.mlx.repack", "probe_prefill") == ""
+    assert seen == [0, 0, 0]
+    monkeypatch.setattr(nax.mx, "__version__", "0.33.1")
+    assert not nax.stock_qmm_mirrored()
 
 
 @pytest.mark.parametrize("version,closed_on_main,expected", [

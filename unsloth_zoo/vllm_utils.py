@@ -1595,9 +1595,13 @@ pass
 
 def _isolate_vllm_decorated_class(owner, cls, before, bases, wrapper_cls):
     """Move vLLM's in-place `support_torch_compile` edits of `cls` onto a private subclass, so `cls` stays trainable."""
+    # An assigned `__new__` cannot be deleted again: CPython then hands the class's arguments on to
+    # `object.__new__`, which rejects them. vLLM >= 0.35 `stub_base_model` sets one that builds the class
+    # as usual outside its stub, so it stays on `cls`.
     mutated = {
         key: value for key, value in cls.__dict__.items()
         if key not in _CLASS_DICT_SKIP and (key not in before or before[key] is not value)
+        and not (key == "__new__" and key not in before)
     }
     added_base = cls.__bases__ != bases
     if not mutated and not added_base:
@@ -3933,9 +3937,13 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
             )
             continue
 
-        proj = layer.mlp.gate_up_proj
+        proj = getattr(layer.mlp, "gate_up_proj", None)
         use_fused_gate_up = _is_fused_module("gate_up_proj")
-        if use_fused_gate_up:
+        if proj is None:
+            # Transformers backend: GLU fuser cannot fuse a compiled MLP, so gate / up stay separate.
+            get_state_dict(f"{vllm_text_model_prefix}.layers.{kk}.mlp.gate_proj", 0, state_dict, layer.mlp.gate_proj)
+            get_state_dict(f"{vllm_text_model_prefix}.layers.{kk}.mlp.up_proj",   0, state_dict, layer.mlp.up_proj)
+        elif use_fused_gate_up:
             # phi3 family keeps gate_up_proj fused; splitting breaks the adapter.
             # https://github.com/vllm-project/vllm/blob/9b693d023cf595e60b5346fdeeb41cf2a6eda838/vllm/model_executor/models/phi3.py
             get_state_dict(f"{vllm_text_model_prefix}.layers.{kk}.mlp.gate_up_proj", 0, state_dict, proj, slice_weights=False)
