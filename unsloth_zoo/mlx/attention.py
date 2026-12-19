@@ -3403,6 +3403,68 @@ def relative_attention(route, queries, keys, values, rel, proj, sinks, left_padd
     builds from `rel`/`proj` at query offset `offset` plus the `sinks`
     column, without that mask, on a `relative_attention_route` call.
     mlx copies any operand that is not row-contiguous, so one dispatch class has one memory layout."""
+    return _relative_launch(route, queries, keys, values, rel, proj, sinks, left_padding, scale, offset)
+
+
+class _RelativeProbeGeometry(NamedTuple):
+    batch: int
+    heads: int
+    kv_heads: int
+    rows: int
+    keys: int  # the sink column included
+    offset: int
+    padding: tuple
+
+
+def _relative_probe_geometry(route, batch):
+    """The synthetic call `relative_attention_probe` makes for `route`, called with `batch` requests."""
+    bq, bk = route.block_q, route.block_k
+    # Whole key blocks follow the first query block; an unaligned query tail spans both register-row halves.
+    rows = max(2 * bq, bq + 2 * bk) + (0 if route.align_q else bq // 2 + 9)
+    keys = (-(-(max(route.extent, route.sliding) + bk + rows + 1) // bk) * bk
+            + (0 if route.align_k else bk // 2 + 3))  # an unaligned key tail ends mid block
+    # Whole key blocks precede every band, and the last query sees the final key block's real keys.
+    offset = keys - 1 - rows
+    # `pad` keeps its memory space; one padding edge falls mid way through the first key block, the next inside the band.
+    n = _MLX_CONSTANT_ELEMENTS if route.padded and batch >= _MLX_CONSTANT_ELEMENTS else 2
+    padding = tuple(bk // 2 if b % 2 == 0 else offset + rows // 2 + 3 for b in range(n)) if route.padded else ()
+    return _RelativeProbeGeometry(n, 4, 2, rows, keys, offset, padding)
+
+
+def relative_attention_probe_bytes(route, batch):
+    B, H, KV, L, S, _, _ = _relative_probe_geometry(route, batch)
+    queries = B * H * L * route.head_dim   # q, the fused output and the stock output each
+    keys = B * KV * S * route.head_dim     # k and v each
+    mask = B * H * L * S                   # the stock mask and its sink-extended copy each
+    rel, sinks = B * L * H * route.d_rel, B * H * L
+    return route.dtype.size * (3 * queries + 2 * keys + 2 * mask + rel + sinks)
+
+
+def relative_attention_probe(route, batch, proj, scale, reference):
+    """Whether `route`'s build matches `reference(q, k, v, rel, proj, sinks, offset, left_padding)`, the stock mask
+    and attention, bitwise on the `_relative_probe_geometry` call; None when it has no kernel. That call covers key
+    blocks before, across and after the band, every row of a fragment, the query and key tails of an unaligned
+    build, padded columns inside the band, two requests, and two query heads per KV head."""
+    if _relative_kernel(route.family) is None:
+        return None
+    B, H, KV, L, S, offset, padding = _relative_probe_geometry(route, batch)
+    dtype, D = route.dtype, route.head_dim
+    keys = mx.random.split(mx.random.key(0), 5)
+    q = mx.random.normal((B, H, L, D), key = keys[0]).astype(dtype)
+    k, v = (mx.concatenate([mx.random.normal((B, KV, S - 1, D), key = key).astype(dtype),
+                            mx.zeros((B, KV, 1, D), dtype)], axis = 2) for key in keys[1:3])
+    rel = (0.3 * mx.random.normal((B, L, H, route.d_rel), key = keys[3])).astype(dtype)
+    sinks = mx.random.normal((B, H, L, 1), key = keys[4]).astype(dtype)
+    pad = mx.array(padding, mx.int32) if route.padded else None
+    if relative_attention_route(q, k, v, rel, proj, sinks, route.sliding, route.extent, pad) != route:
+        return False
+    # Through `_relative_launch`, so a wrapper of `relative_attention` sees only real calls.
+    out = _relative_launch(route, q, k, v, rel, proj, sinks, pad, scale, offset)
+    expected = reference(q, k, v, rel, proj, sinks, offset, pad)
+    return mx.array_equal(out.view(mx.uint16), expected.view(mx.uint16)).item()
+
+
+def _relative_launch(route, queries, keys, values, rel, proj, sinks, left_padding, scale, offset):
     kernel = _relative_kernel(route.family)
     if kernel is None:
         return None
