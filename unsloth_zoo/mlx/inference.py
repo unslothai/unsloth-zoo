@@ -17020,7 +17020,7 @@ def _lane_verify_class(base):
                                   and _lane_low(language_model, inputs.size))
         operands = matmul.qwen4_verify_operands.set(
             qwen4 and _VERIFY_STATE.lane and isinstance(inputs, mx.array) and inputs.ndim == 2
-            and inputs.shape[0] == 1 and 5 <= inputs.shape[1] <= 8)
+            and 5 <= inputs.size <= matmul._LANE_TENSOR_FOLD_ROWS and (inputs.size > 8 or inputs.shape[0] == 1))
         try:
             return getattr(base, entry)(self, language_model, *args, **kwargs)
         finally:

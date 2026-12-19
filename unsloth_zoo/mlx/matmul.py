@@ -1745,6 +1745,7 @@ _LANE_PARTS = """
 _LANE_TENSOR_BITS = (4, 8)
 _LANE_SIMD_ROWS, _LANE_TENSOR_ROWS, _LANE_TENSOR_COLUMNS = 8, 16, 32
 _LANE_TENSOR_SHORT_ROWS = range(5, _LANE_TENSOR_ROWS // 2 + 1)
+_LANE_TENSOR_FOLD_ROWS = 20
 _LANE_TENSOR_WIDE = 16384   # outputs from which 8-bit fp16 weights read K slices, and 4-bit bf16 ones outside `scales` fold the bias term
 _LANE_STAGED_GROUPS = 16
 _LANE_DEEP_GROUPS = 256
@@ -1865,13 +1866,13 @@ def _lane_tensor_kernel(geometry, Ns, K, group_size, bits, dtype, output_dtype, 
         name += "_interleaved"
         loop = _LANE_PACKED_INTERLEAVED
     reduce = "" if reader == "scales" else _LANE_TENSOR_REDUCE
-    if variant == _LANE_TENSOR_ROWS:
+    if variant == _LANE_TENSOR_ROWS and reader == "packed":
         head = _LANE_PACKED_HEAD_16
         name = "packed_16"
     elif variant is not None:
         head = head.replace("const int M = x_shape[XT];", f"constexpr int M = {variant};")
         name += f"_rows{variant}"
-        if reader == "packed" or fold:
+        if reader == "packed" or fold and halves == 1:
             loop = loop.replace("* 16 * 32];", "* 8 * 32];")
             reduce = _LANE_PACKED_SHORT_REDUCE
     sums = ("sums", "sums_hi", "sums_lo") if reader == "bias" else ("sums",)
@@ -1890,7 +1891,9 @@ def _lane_tensor_kernel(geometry, Ns, K, group_size, bits, dtype, output_dtype, 
 @functools.cache
 def _lane_tensor_launch(M, Ns, K, group_size, bits, dtype, output_dtype, groups, reader, *, interleaved = False,
                         simdgroups = None, fold = False):
-    kernel, simdgroups = _lane_tensor_kernel(_lane_tensor_geometry(M, reader), Ns, K, group_size, bits, dtype,
+    row_tiles, halves, variant = _lane_tensor_geometry(M, reader)
+    geometry = (row_tiles, halves, M if fold else variant)
+    kernel, simdgroups = _lane_tensor_kernel(geometry, Ns, K, group_size, bits, dtype,
                                              output_dtype, groups, reader, interleaved, simdgroups, fold)
     return functools.partial(kernel, grid = (32 * simdgroups, sum(Ns) // _LANE_TENSOR_COLUMNS, 1), threadgroup = (32 * simdgroups, 1, 1),
                              output_shapes = [(M, N) for N in Ns], output_dtypes = [output_dtype] * len(Ns))
@@ -2025,9 +2028,10 @@ class _LaneSimdLayout(NamedTuple):
     simdgroups: int
     variant: str
     nax_on: bool
+    short_tail: bool
 
 
-def _lane_simd_layout(M, N, K, group_size, bits, nax_on, *, columns = None, table = False, packed = False):
+def _lane_simd_layout(M, N, K, group_size, bits, nax_on, *, columns = None, table = False, packed = False, residual = False):
     pairs32 = group_size == 32 and bits in (3, 5, 6) and 5 <= M <= 2 * _LANE_SIMD_ROWS and not nax_on
     column_tiles = columns if columns is not None else _lane_column_tiles(N, K, group_size, bits, rows = M, nax_on = nax_on)
     if pairs32 and columns is None and N >= _LANE_WIDE_COLUMNS and N % 32 == 0:
@@ -2036,7 +2040,8 @@ def _lane_simd_layout(M, N, K, group_size, bits, nax_on, *, columns = None, tabl
     simdgroups = _lane_simdgroups(N, K, group_size, nax_on)
     variant = ("pairs32" if pairs32 else "paired" if _lane_paired(group_size, bits) else
                "paired_half" if not table and not packed and _lane_paired_half(group_size, bits, nax_on) else "generic")
-    return _LaneSimdLayout(rows, column_tiles, simdgroups, variant, nax_on)
+    short_tail = rows == 16 and 16 < M <= 24 and not (packed or table or residual)
+    return _LaneSimdLayout(rows, column_tiles, simdgroups, variant, nax_on, short_tail)
 
 
 def _lane_simd_launch(M, Ns, K, group_size, bits, dtype, output_dtype, groups, reader, *, columns = None, table = False,
@@ -2045,14 +2050,14 @@ def _lane_simd_launch(M, Ns, K, group_size, bits, dtype, output_dtype, groups, r
     packed = reader == "packed"
     if layout is None:
         layout = _lane_simd_layout(M, Ns[0], K, group_size, bits, bool(nax.nax_available()),
-                                   columns = columns, table = table, packed = packed)
+                                   columns = columns, table = table, packed = packed, residual = residual)
     return _lane_simd_kernel(M, Ns, K, group_size, bits, dtype, output_dtype, groups, layout, packed, reader != "slices",
                              table, residual)
 
 
 @functools.cache
 def _lane_simd_kernel(M, Ns, K, group_size, bits, dtype, output_dtype, groups, layout, packed, two_groups, table, residual):
-    rows, column_tiles, simdgroups, variant, _ = layout
+    rows, column_tiles, simdgroups, variant, _, short_tail = layout
     paired, paired_half, pairs32 = variant == "paired", variant == "paired_half", variant == "pairs32"
     span_bits = group_size // 4 * bits   # a lane's span starts at a multiple of its length: load it this wide
     operand, operand_bits, shift, offset_bits, offset = _lane_operand(bits, dtype)
@@ -2086,11 +2091,17 @@ def _lane_simd_kernel(M, Ns, K, group_size, bits, dtype, output_dtype, groups, l
     kind = ("residual" if residual else "table" if table else "packed" if packed else
             "paired" if paired else "paired_half" if paired_half else "generic")
     inputs = ["table", "sums"] if table else ["x"]
-    kernel = mx.fast.metal_kernel(name = "_".join(map(str, ("unsloth_lane_qmm", kind, *(["pairs32"] if pairs32 else []),
+    body = prologue + loop + epilogue
+    if short_tail:
+        tail = prologue.replace("(8 * RT)", "16") + loop + epilogue
+        body = ("    if (threadgroup_position_in_grid.z == 1) {\n        constexpr int RT = 1;\n" + tail
+                + "    } else {\n" + body + "    }\n")
+    kernel = mx.fast.metal_kernel(name = "_".join(map(str, ("unsloth_lane_qmm_tail8" if short_tail else "unsloth_lane_qmm",
+                                                            kind, *(["pairs32"] if pairs32 else []),
                                                             *(["twogroups"] if two_groups else []),
                                                             *types.values(), *constants.values(), *(Ns if len(Ns) > 1 else ()), *((M,) if table else ())))),
                                   input_names = [*inputs, *weights, *(["skip"] if residual else [])], output_names = outputs,
-                                  header = parts, source = header + (prelude or _LANE_SIMD_ONE) + prologue + loop + epilogue)
+                                  header = parts, source = header + (prelude or _LANE_SIMD_ONE) + body)
     return functools.partial(kernel, grid = (32 * simdgroups, sum(Ns) // (8 * column_tiles), -(-M // rows)),
                              threadgroup = (32 * simdgroups, 1, 1), output_shapes = [(M, N) for N in Ns],
                              output_dtypes = [output_dtype] * len(Ns))
@@ -2111,7 +2122,7 @@ def _lane_sums_launch(M, K, group_size, dtype, split = False):
                              output_dtypes = [mx.float32, *(dtype,) * (2 * split)])
 
 
-# The bias reader's operands at 5-8 rows, made by each threadgroup in the separate preparation's order: the group sums
+# The bias reader's operands made by each threadgroup in the separate preparation's order: the group sums
 # and their high and low halves in threadgroup memory, x read in place.
 _LANE_FOLD_SUMS = """
     threadgroup float sums[ROWS * (K / GS)];
@@ -2145,7 +2156,9 @@ def _lane_folded(x, weights, group_size, output_dtype, groups):
     from .inference import _settled, _staged_ready
 
     (M, K), Ns = x.shape, tuple(w.shape[0] for w, _, _ in weights)
-    if not (qwen4_verify_operands.get() and M in _LANE_TENSOR_SHORT_ROWS and x.dtype == mx.bfloat16 and K // group_size >= 8):
+    weight_groups = K // group_size
+    if not (qwen4_verify_operands.get() and 5 <= M <= _LANE_TENSOR_FOLD_ROWS and x.dtype == mx.bfloat16
+            and weight_groups >= 8 and M * weight_groups * 8 + 3 * 16 * 32 * 4 <= 32768):
         return None
     key = (M, Ns, K, group_size, output_dtype, groups)
     verdict = _LANE_FOLD_VERDICTS.get(key)

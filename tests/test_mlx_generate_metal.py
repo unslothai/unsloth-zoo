@@ -4472,6 +4472,61 @@ def test_lane_qmm_probe_key_tracks_generated_source(monkeypatch):
     assert matmul._lane_qmm_probe_key() != matmul.LANE_QMM_PROBE_KEY
 
 
+@nax_only
+def test_folded_tensor_lane_keeps_wide_rows_and_weight_groups():
+    from unsloth_zoo.mlx import inference, matmul
+
+    language = pytest.importorskip("mlx_vlm.models.qwen4_exp.language")
+
+    class Probe(language.Qwen4ExpBatchInvariantForward):
+        _unsloth_verify_native = language.Qwen4ExpBatchInvariantForward
+
+        def __call__(self, model, tokens):
+            return matmul.qwen4_verify_operands.get()
+
+    verify = inference._lane_verify_class(Probe)()
+    model = types.SimpleNamespace(_unsloth_lane_verify_scopes = 1, training = False)
+    assert verify(model, mx.zeros((3, 4))) and verify(model, mx.zeros((4, 5)))
+    assert not verify(model, mx.zeros((4, 2))) and not verify(model, mx.zeros((4, 6)))
+
+    group_size, k, dtype = 64, 2048, mx.bfloat16
+    weights = [mx.quantize(mx.random.normal((n, k), key = mx.random.key(n)).astype(dtype),
+                           group_size = group_size, bits = 8) for n in (32, 64)]
+    x = mx.random.normal((32, k), key = mx.random.key(5)).astype(dtype)
+    scope = matmul.qwen4_verify_operands.set(True)
+    try:
+        for m in (9, 16, 17, 20):
+            for rows in (x[:m], x[:m][::-1]):
+                native = matmul._lane_tensor_launch(m, (32, 64), k, group_size, 8, dtype, dtype, k // group_size, "bias")
+                operand, sums = matmul._lane_tensor_inputs(rows, group_size, 8, "bias", None)
+                expected = native(inputs = [operand, *(a for weight in weights for a in weight), *sums])
+                got = matmul._lane_folded(rows, weights, group_size, dtype, k // group_size)
+                assert got is not None
+                assert all(mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item() for a, b in zip(got, expected, strict = True))
+        assert matmul._lane_folded(x[:21], weights, group_size, dtype, k // group_size) is None
+    finally:
+        matmul.qwen4_verify_operands.reset(scope)
+
+
+@apple_gpu_only
+def test_simd_lane_short_tail_preserves_all_rows(lane_metal_launches):
+    from unsloth_zoo.mlx import inference, matmul
+
+    k, group_size, bits = 512, 64, 8
+    weights = _quantized(48, k, group_size, mx.bfloat16, bits, seed = 17)
+    x = mx.random.normal((32, k), key = mx.random.key(10)).astype(mx.bfloat16)
+    keys = [inference._small_m_runtime_key(inference._LANE_QMM_ROUTE, count, 48, k, group_size, bits, x.dtype, False)
+            for count in (17, 24, 25)]
+    assert keys[0] == keys[1] and keys[1] != keys[2]
+    for rows in (x, x[::-1]):
+        full = matmul.lane_qmm(rows, *weights, group_size, bits)
+        for count in (16, 17, 24, 25):
+            start = len(lane_metal_launches)
+            part = matmul.lane_qmm(rows[:count], *weights, group_size, bits)
+            assert mx.array_equal(part.view(mx.uint8), full[:count].view(mx.uint8)).item()
+            assert any("_tail8_" in name for name, _, _ in lane_metal_launches[start:]) == (16 < count <= 24)
+
+
 @apple_gpu_only
 def test_lane_qmm_probe_covers_and_specializes_short_tensor_rows():
     from unittest.mock import patch
