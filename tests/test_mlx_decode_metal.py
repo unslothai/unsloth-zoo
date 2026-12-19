@@ -4104,6 +4104,18 @@ def test_inkling2_decode_submit_matches_stock_and_cadence(monkeypatch):
         with decode.native_lane_projections(): _equal(model(t1), ref_nc)
         assert seen == []; _equal(mx.compile(lambda inp: model(inp))(t1), ref_nc)
         with pytest.raises(ValueError, match = "async_eval"): mx.compile(lambda inp: model(inp, speculative_verify = True))(t2)
+        # A plain decode step's floor covers the decode submits; verify submits keep the speculative engine's caps.
+        from unsloth_zoo.mlx import generate as engine, speculative
+        mb, stock = [], speculative._mlx_buffer_setting("MLX_MAX_MB_PER_BUFFER")
+        cap = lambda: speculative._mlx_buffer_setting("MLX_MAX_MB_PER_BUFFER")
+        monkeypatch.setattr(decode, "_submit", lambda *a: mb.append(cap()))
+        scope = engine._DECODE_BUFFER_FLOOR.set([1000])
+        try:
+            with mx.config.scoped_update(MLX_MAX_MB_PER_BUFFER = 40):  # a stock cap below the floor
+                model(t1); model(t2, skip_final_norm = True, speculative_verify = True)
+        finally:
+            engine._DECODE_BUFFER_FLOOR.reset(scope)
+        assert mb == [1000, 1000, 40, 40] and cap() == stock
     assert type(model) is lang.TextModel and "_unsloth_inkling2_schedule" not in model.__dict__
 
 

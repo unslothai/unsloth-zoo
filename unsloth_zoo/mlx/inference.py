@@ -56,6 +56,7 @@ import numpy as np
 
 from . import ane, attention, matmul, nax, offload, repack
 from .ane import ane_prefill_available, ane_prefill_checkpoint_available, ane_prefill_mlp, release_ane_prefill
+from .generate import _DECODE_BUFFER_FLOOR
 from .nax import _SCOPED_MOE_TRACE, _cache_first_use, _first_use
 
 
@@ -299,6 +300,20 @@ def _submit(*arrays):
             _staged_ready()
     else:
         mx.async_eval(*arrays)
+
+
+def _decode_submit(*arrays):
+    """`_submit` under the expert-bank floor in a settled plain decode forward. Only a forward that reads all its cached
+    state every step may use it: rows are settled by the first forward after a change, so deferred or threshold-gated
+    cache work (a backlog projected later) would still be encoded under the floor."""
+    cell = _DECODE_BUFFER_FLOOR.get()
+    floor = cell[0] if cell else None
+    if floor is None:
+        return _submit(*arrays)
+    from .speculative import _buffer_budget
+
+    with _buffer_budget(MLX_MAX_MB_PER_BUFFER = floor):
+        return _submit(*arrays)
 
 
 class _HeldMx(ModuleType):
@@ -24719,7 +24734,7 @@ def _inkling2_decode_submit_class(base):
                     _submit(x)
                 elif submit and submit_decode:
                     try:
-                        _submit(x)
+                        _decode_submit(x)
                     except ValueError:  # not allowed inside a function transformation
                         pass
             h = self.final_input(blocks, x)[..., 0, :]

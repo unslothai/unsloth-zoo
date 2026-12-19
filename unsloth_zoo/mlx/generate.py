@@ -4352,6 +4352,28 @@ def generate_batch(
 # mlx-vlm flushes cache states every 50 steps and each flush idles the GPU for about a step; mlx-lm uses 256.
 _VLM_CACHE_EVAL_INTERVAL = 256
 _PACKED_DECODE_BYTES = ContextVar("packed_decode_bytes", default = None)
+# The expert-bank floor cell inference._decode_submit reads; cleared as the step ends, so a copied context drops it.
+_DECODE_BUFFER_FLOOR = ContextVar("decode_buffer_floor", default = None)
+
+
+class _DecodeForward(_Delegate):
+    """A generation batch's own forward (prompts call the model directly), armed only for rows that ran the previous
+    one together: a joining row's lazy state (inputs, a quantized or reopened cache) is encoded at mlx's caps."""
+
+    def __init__(self, target, cell, batch, generator):
+        super().__init__(target)
+        self._cell, self._batch, self._generator = cell, batch, generator
+
+    def __call__(self, *args, **kwargs):
+        rows = tuple(self._batch.uids)
+        settled = getattr(self._generator, "_unsloth_decode_rows", None) == rows
+        scope = _DECODE_BUFFER_FLOOR.set(self._cell if settled else None)
+        try:
+            output = self._target(*args, **kwargs)
+        finally:
+            _DECODE_BUFFER_FLOOR.reset(scope)
+        self._generator._unsloth_decode_rows = rows
+        return output
 
 
 _TERMINAL_STEP_FINGERPRINT = "d5ab35a07f7873e5"
@@ -4434,13 +4456,33 @@ def _next_vlm_batch(generator):
 
         batch._step = _terminal_step
         batch.filter = _terminal_filter
+    cell, scope, forward = [None], None, None
     try:
+        from .speculative import _decode_buffer_floor
+
+        # Disarmed for the step, so a stream that code in this forward advances runs its prompt path at mlx's caps.
+        scope = _DECODE_BUFFER_FLOOR.set(None)
+        if not getattr(batch, "is_speculative", False) and callable(getattr(batch, "_language_model", None)):
+            cell[0] = _decode_buffer_floor(getattr(generator, "model", None)) or None
+        if cell[0]:
+            wrapped = _DecodeForward(batch._language_model, cell, batch, generator)
+            batch._language_model, forward = wrapped, wrapped._target
+        else:  # the speculative engine budgets its own rounds; the next plain forward starts unsettled
+            generator._unsloth_decode_rows = None
         return generator.next()
+    except BaseException:
+        generator._unsloth_decode_rows = None
+        raise
     finally:
         if terminal:
             batch.__dict__.pop("_step", None)
             batch.__dict__.pop("filter", None)
         _PACKED_DECODE_BYTES.reset(token)
+        cell[0] = None
+        if forward is not None:
+            batch._language_model = forward
+        if scope is not None:
+            _DECODE_BUFFER_FLOOR.reset(scope)
 
 
 _MLX_CACHE_CLEAR_MIN_BYTES = 512 * 1024 * 1024
