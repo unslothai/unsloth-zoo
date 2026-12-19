@@ -410,7 +410,8 @@ def test_accounting_reports_a_prefix_one_component_short(monkeypatch):
 
 def _tiny_vlm_in_hub_layout(family, base_dir):
     """Tiny Gemma 3 / LLaVA saved like their Hub checkpoints (unsloth/gemma-3-4b-it, llava-hf/llava-1.5-7b-hf): the
-    vision tower under `vision_tower.vision_model.`, which Transformers 5 loads as `model.vision_tower.`."""
+    vision tower under `vision_tower.vision_model.`, which Transformers 5.6+ loads as `model.vision_tower.`. Only 5.6+
+    `save_pretrained` writes the flat `vision_tower.`; older releases already write this layout."""
     import transformers as T
     from safetensors.torch import load_file, save_file
 
@@ -429,7 +430,8 @@ def _tiny_vlm_in_hub_layout(family, base_dir):
         if not name.endswith(".safetensors"): continue
         path = os.path.join(base_dir, name)
         save_file({
-            ("vision_tower.vision_model." + key[len("vision_tower."):] if key.startswith("vision_tower.") else key)
+            ("vision_tower.vision_model." + key[len("vision_tower."):]
+             if key.startswith("vision_tower.") and not key.startswith("vision_tower.vision_model.") else key)
             : tensor for key, tensor in load_file(path).items()
         }, path, metadata = {"format": "pt"})
     # Transformers loads it back to the same weights, so this is a layout it accepts.
