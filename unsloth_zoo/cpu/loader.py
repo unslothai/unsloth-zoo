@@ -1910,7 +1910,8 @@ class FastCPUModel:
                 model, sorted(_MOE_MLP_LEAVES), None if replicated else layer_filter, layers_pattern,
                 kwargs.get("exclude_modules")))
             if default_target_names and (blockers or layer_filter is not None) and \
-                    _peft_maps_expert_targets(model) and _moe_expert_target_parameters(model, sorted(_MOE_MLP_LEAVES)):
+                    _peft_maps_expert_targets(model) and not _peft_keeps_linear_targets() and \
+                    _moe_expert_target_parameters(model, sorted(_MOE_MLP_LEAVES)):
                 # PEFT would move dense gate/up/down_proj names onto the stacks too, past blockers and layer filter.
                 remapped = _peft_expert_target_mapping(model)
                 target_modules = [t for t in target_modules if t.rsplit(".", 1)[-1] not in remapped]
@@ -2284,6 +2285,16 @@ def _peft_expert_target_mapping(model):
     kind = getattr(getattr(model, "config", None), "model_type", None)
     family = getattr(conversion, "_MODEL_TO_CONVERSION_PATTERN", {}).get(kind)
     return getattr(conversion, "_MOE_TARGET_MODULE_MAPPING", {}).get(family, {})
+
+
+def _peft_keeps_linear_targets():
+    """True once unsloth has patched PEFT's MoE conversion to leave live Linear names alone."""
+    try:
+        from peft.utils import transformers_weight_conversion as conversion
+    except ImportError:
+        return False
+    convert = getattr(conversion, "convert_peft_config_for_transformers", None)
+    return getattr(convert, "_unsloth_keeps_linear_targets", False)
 
 
 def _peft_maps_expert_targets(model):
