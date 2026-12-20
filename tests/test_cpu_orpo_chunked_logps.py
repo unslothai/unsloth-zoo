@@ -137,9 +137,7 @@ def test_chunked_orpo_matches_trl_full_logits(tmp_path, monkeypatch, dtype, bf16
             scale = float(grad.abs().max()) or 1.0
             assert float((grads_c[name] - grad).abs().max()) / scale < 0.1, name
         return
-    # float32: both paths against TRL's full-logits forward in float64, not against each other. TRL's own float32
-    # gradient is up to 9e-5 (relative to the tensor max) off float64 on AMD EPYC CPUs, so a 1e-4 bound on the
-    # difference of two float32 paths sits inside float32 rounding noise and failed on a correct chunked path.
+    # float32: compare to a float64 oracle, not each other: TRL's float32 grads are up to 9e-5 off float64 (AMD EPYC).
     grads_64, bound = _fp64_oracle_grads(trainer, model, stock)
     for name, grad in grads_64.items():
         scale = float(grad.abs().max()) or 1.0
@@ -149,14 +147,7 @@ def test_chunked_orpo_matches_trl_full_logits(tmp_path, monkeypatch, dtype, bf16
 
 
 def _fp64_oracle_grads(trainer, model, stock):
-    """Gradients of TRL's full-logits ORPO loss in float64, and the float32 error bound for them.
-
-    The dominant float32 reduction in either path is the head backward dh = dlogits @ W, a length-V sum per element
-    (V = 151936 here; the others are over H = 8 hidden units or ~82 rows). Higham & Mary (SIAM J. Sci. Comput. 41(5),
-    2019, Thm 3.1): a length-n float32 sum has |error| <= lambda * sqrt(n) * u * sum|terms| (u = 2**-24, first order)
-    with probability >= 1 - 2n exp(-lambda**2 / 2); a union bound over the m elements of dh at failure probability
-    1e-3 gives lambda = sqrt(2 ln(2 n m / 1e-3)). sum|terms| / |dh| is kappa = max(|dlogits| @ |W|) / max|dh|, taken
-    from the float64 pass. Relative error of dh carries to the parameter gradients through the shared body backward."""
+    """fp64 grads of TRL's full-logits ORPO loss, and a float32 summation error bound (Higham & Mary 2019, Thm 3.1)."""
     import math
     head = _base_head(model)
     seen = {}
