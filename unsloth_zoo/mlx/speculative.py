@@ -1913,6 +1913,10 @@ class SpeculativeEngine:
     _taps: list[int] | None = None
     _round_budget: ExitStack | None = None
     _round_started: float | None = None
+    _step_started: float | None = None
+    _step_resumed: float | None = None
+    _step_work: int = 0
+    _plain_pipelined: bool = False
 
     def __init__(self, model, controller: DraftController, drafter = None, logprobs: bool = False):
         from mlx_vlm.speculative.common import generation_stream, verify_forward
@@ -1966,6 +1970,7 @@ class SpeculativeEngine:
         self.retiring: dict = {}
         self._extension_streak = False
         self._prepared_plan = None
+        self.token_wall_cost = _Ema()
 
     @property
     def cache(self) -> list | None:
@@ -1991,21 +1996,83 @@ class SpeculativeEngine:
     def rows(self) -> list[Any]:
         return [row.uid for row in self._rows]
 
+    def _reset_scan_timing(self) -> None:
+        self._step_started = self._step_resumed = None
+        self._plain_pipelined = False
+        self.token_wall_cost = _Ema()
+        for state in self._rows:
+            if (scan := getattr(getattr(state, "draft", None), "scan", None)) is not None:
+                scan.miss_budget = 0.0
+
+    def _observe_step_commit(self, taken: Sequence[Sequence[int]]) -> None:
+        from .inference import first_use_work
+
+        started, resumed, start_work = self._step_started, self._step_resumed, self._step_work
+        self._step_started = self._step_resumed = None
+        if started is None:
+            return
+        now, work = time.perf_counter(), first_use_work()
+        committed = sum(len(tokens) for tokens in taken)
+        if resumed is not None and (now - resumed) <= (resumed - started):
+            return
+        if work == start_work and committed > 0 and now > started:
+            cost = self.__dict__.get("token_wall_cost")
+            if cost is None:
+                cost = self.token_wall_cost = _Ema()
+            cost.update_time((now - started) / committed, self.controller.cost_alpha)
+            # An already-prefetched block keeps its prior budget; the EMA updates subsequent drafts.
+            self._update_scan_budget()
+
+    def _scan_miss_budget(self, scan = None) -> float | None:
+        draft = getattr(self.drafter, "_draft", None)
+        head_seconds = getattr(draft, "head_seconds", None)
+        if not callable(head_seconds):
+            return None
+        if scan is not None and callable(getattr(scan, "below_coverage_cap", None)) and not scan.below_coverage_cap():
+            return None
+        cost = self.__dict__.get("token_wall_cost")
+        token_wall_s = None if cost is None else cost.value
+        if token_wall_s is None or token_wall_s <= 0:
+            return 0.0
+        head_s = head_seconds()
+        if head_s is None:
+            return None
+        lost, prob = 0.0, 1.0
+        for k, ema in enumerate(self.controller.draft_acceptance, 1):
+            prob *= ema.value
+            lost += k * prob
+        return None if lost <= 0 else head_s / (lost * token_wall_s)
+
+    def _update_scan_budget(self) -> None:
+        scans = [
+            scan for state in self._rows
+            if not state.finished and (scan := getattr(getattr(state, "draft", None), "scan", None)) is not None
+        ]
+        eligible = [s for s in scans if not callable(getattr(s, "below_coverage_cap", None)) or s.below_coverage_cap()]
+        if not eligible or (budget := self._scan_miss_budget(eligible[0])) is None:
+            return
+        for scan in eligible:
+            scan.miss_budget = budget
+
     def add(self, row: EngineRow, *, initial_tree_rows=0) -> None:
         if any(existing.uid == row.uid for existing in self._rows):
             raise ValueError(f"row {row.uid!r} is already in the engine")
         self._materialize_deferred()
+        self._reset_scan_timing()
         state = _Row(row, self.controller, self.logprobs and row.logprobs, self.logprobs)
         if self.drafter is not None:
             if not state.speculates or (getattr(self.drafter, "reads_target_kv", False) and _packed_kv(row.cache)):
                 draft_cache = self.drafter.new_cache()
+            elif isinstance(self.drafter, ContextDrafter):
+                head_scan = getattr(self.drafter._draft, "head_scan", None)
+                scan = head_scan(row.prompt) if row.hidden is not None and head_scan is not None else None
+                if scan is not None and (budget := self._scan_miss_budget(scan)) is not None:
+                    scan.miss_budget = budget
+                kwargs = {k: v for k, v in (("tree_rows", initial_tree_rows), ("scan", scan)) if v}
+                with mx.stream(self._stream) if initial_tree_rows else nullcontext():
+                    state.draft, draft_cache = self.drafter.start(row.prompt, row.hidden, state.pending, **kwargs)
             else:
-                if initial_tree_rows:
-                    with mx.stream(self._stream):
-                        state.draft, draft_cache = self.drafter.start(row.prompt, row.hidden, state.pending,
-                                                                     tree_rows=initial_tree_rows)
-                else:
-                    state.draft, draft_cache = self.drafter.start(row.prompt, row.hidden, state.pending)
+                state.draft, draft_cache = self.drafter.start(row.prompt, row.hidden, state.pending)
             self.draft_cache = _join(self.draft_cache, draft_cache, len(self._rows))
         self._cache = _join(self._cache, row.cache, len(self._rows))
         self._rows.append(state)
@@ -2025,45 +2092,49 @@ class SpeculativeEngine:
         self._cache = _split(self._cache, keep)
         if self.drafter is not None:
             self.draft_cache = _split(self.draft_cache, keep)
+        self._reset_scan_timing()
         self._prepared_plan = self._round_started = None
 
     def step(self, waiting: Callable[[], bool] | None = None) -> Iterator[StepOutput]:
         """One round or plain window, each row's tokens as they are decoded. Finished rows leave once it is consumed."""
+        from .inference import first_use_work
+
         started = time.perf_counter()
         if self._round_started is not None:
             self.controller.observe_interval(started - self._round_started)
             self._round_started = None
         if not self._rows:
             return
-        allowed = self._rounds_allowed()
-        direct = allowed and type(self.controller).plan is DraftController.plan and "plan" not in self.controller.__dict__
-        states = self._states(skip_copy = direct)
-        prepared, self._prepared_plan = self._prepared_plan, None
-        tree_budget = getattr(self.drafter, "tree_budget", None)
-        yields = getattr(tree_budget, "yields", None)
-        if allowed:
-            plan = self._direct_tree_plan(states) if direct else None
-            yielded = yields is not None and tree_budget.yields != yields
-            if plan is None:
-                if direct:
-                    for row, state in zip(self._rows, states):
-                        state.copy_available = (
-                            len(row.proposer.propose(row.tokens, self.controller.max_copy)) if row.speculates else 0
-                        )
-                plan = self.controller.plan(states) if prepared is None else self.controller.plan(states, prepared)
-                plan = self._extend(plan, states)
-                if not direct:
-                    plan = self._tree_plan(plan, states)
-                elif plan.kind == "plain" and yielded:
-                    plan = replace(plan, length = tree_budget.plain_window(plan.length))
-        else:
-            yielded = False
-            room = min((row.remaining for row in self._rows if row.remaining is not None), default = None)
-            plan = RoundPlan("plain", self.controller.max_window if room is None else min(room, self.controller.max_window))
-        if plan.kind != "round":
-            self._extension_streak = False
-            self._materialize_deferred()
         try:
+            self._step_started, self._step_resumed, self._step_work = started, None, first_use_work()
+            allowed = self._rounds_allowed()
+            direct = allowed and type(self.controller).plan is DraftController.plan and "plan" not in self.controller.__dict__
+            states = self._states(skip_copy = direct)
+            prepared, self._prepared_plan = self._prepared_plan, None
+            tree_budget = getattr(self.drafter, "tree_budget", None)
+            yields = getattr(tree_budget, "yields", None)
+            if allowed:
+                plan = self._direct_tree_plan(states) if direct else None
+                yielded = yields is not None and tree_budget.yields != yields
+                if plan is None:
+                    if direct:
+                        for row, state in zip(self._rows, states):
+                            state.copy_available = (
+                                len(row.proposer.propose(row.tokens, self.controller.max_copy)) if row.speculates else 0
+                            )
+                    plan = self.controller.plan(states) if prepared is None else self.controller.plan(states, prepared)
+                    plan = self._extend(plan, states)
+                    if not direct:
+                        plan = self._tree_plan(plan, states)
+                    elif plan.kind == "plain" and yielded:
+                        plan = replace(plan, length = tree_budget.plain_window(plan.length))
+            else:
+                yielded = False
+                room = min((row.remaining for row in self._rows if row.remaining is not None), default = None)
+                plan = RoundPlan("plain", self.controller.max_window if room is None else min(room, self.controller.max_window))
+            if plan.kind != "round":
+                self._extension_streak = False
+                self._materialize_deferred()
             with ExitStack() as budget:
                 self._round_budget = budget
                 try:
@@ -2073,14 +2144,24 @@ class SpeculativeEngine:
             plain = 0
             for taken in [emitted] if emitted is not None else self._plain(max(1, plan.length), states, waiting):
                 plain += emitted is None
+                self._observe_step_commit(taken)
                 if yielded and plain > 1:   # credited as decoded: a consumer may stop at EOS without resuming the window
                     tree_budget.plain_step()
+                yielded_at = time.perf_counter() if emitted is None else None
+                yielded_work = first_use_work() if emitted is None else 0
                 for row, tokens in zip(self._rows, taken):
                     if tokens or emitted is not None:
                         yield StepOutput(row.uid, tokens, row.finished, row.draft_n, row.draft_n_accepted, row.scores and row.scores[len(row.scores) - len(tokens) :])
+                if emitted is None:
+                    resumed_at = time.perf_counter()
+                    self._step_started = yielded_at if self._plain_pipelined else resumed_at
+                    self._step_resumed = resumed_at if self._plain_pipelined else None
+                    self._step_work = yielded_work if self._plain_pipelined else first_use_work()
         except BaseException:
+            self._reset_scan_timing()
             self._materialize_deferred()
             raise
+        self._step_started = self._step_resumed = None
         finished = [row for row in self._rows if row.finished]
         for row in finished:
             self.remove(row.uid)
@@ -2342,6 +2423,7 @@ class SpeculativeEngine:
                         mx.async_eval(*(array for array in upcoming if array is not None))
                     except Exception as error:
                         failure = error
+                self._plain_pipelined = upcoming is not None
                 yield emitted
                 if failure is not None:
                     raise failure
@@ -2356,6 +2438,7 @@ class SpeculativeEngine:
                     length = steps + 1
                 tokens, scores, hidden = upcoming
         finally:
+            self._plain_pipelined = False
             if completed:
                 end = time.perf_counter()
                 ran = completed - (2 if pipelined and upcoming is None else 1)
@@ -3794,7 +3877,8 @@ class ContextDrafter:
     def new_cache(self) -> list:
         return []
 
-    def start(self, prompt: Sequence[int], hidden: mx.array | None, pending: int, *, tree_rows: int = 0) -> tuple[ContextRow | None, list]:
+    def start(self, prompt: Sequence[int], hidden: mx.array | None, pending: int, *, tree_rows: int = 0,
+              scan = None) -> tuple[ContextRow | None, list]:
         """``hidden`` holds the features of every prefilled position; without them the row does not draft."""
         if hidden is None:
             return None, []
@@ -3804,7 +3888,9 @@ class ContextDrafter:
             for entry in row.cache:
                 entry.offset += len(prompt) - int(hidden.shape[1])
         row.tree_rows = tree_rows
-        if (head_scan := getattr(self._draft, "head_scan", None)) is not None:
+        if scan is not None:
+            row.scan = scan
+        elif (head_scan := getattr(self._draft, "head_scan", None)) is not None:
             row.scan = head_scan(prompt)
         self.push(row, [pending], hidden[0])
         if tree_rows:

@@ -39,6 +39,7 @@ import re
 import struct
 import sys
 import textwrap
+import time
 from collections import deque
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
@@ -16203,16 +16204,31 @@ def _draft_selector(selector, previous, hidden, candidates, unary):
 
 
 def _top_candidates(logits, k):
-    # Metal's argpartition sorts the whole vocabulary; each chunk's top k, then theirs, select the same entries in the
-    # same order, as its sort is stable. A vocabulary no chunk divides keeps the one call, which padding could change.
-    chunk = next((c for c in (512, 256) if logits.shape[-1] % c == 0 and logits.shape[-1] > 2 * c and k <= c), None)
-    if chunk is None:
+    # Metal's argpartition sorts stably; each chunk's top k (plus any tail), then theirs, match the full call.
+    n = logits.shape[-1]
+    chunk = next((c for c in (512, 256) if n % c == 0 and n > 2 * c and k <= c), None)
+    if chunk is None and n > 2 * 512 and 0 < k <= 512:
+        chunk = 512
+    if chunk is None or k <= 0:
         return mx.argpartition(logits, -k, axis = -1)[..., -k:]
-    blocks = logits.reshape(*logits.shape[:-1], -1, chunk)
+    full = (n // chunk) * chunk
+    blocks = (logits if full == n else logits[..., :full]).reshape(*logits.shape[:-1], -1, chunk)
     local = mx.argpartition(blocks, -k, axis = -1)[..., -k:]
     offsets = (mx.arange(blocks.shape[-2]) * chunk).astype(local.dtype)
     index = (local + offsets[:, None]).reshape(*logits.shape[:-1], -1)
-    pick = mx.argpartition(mx.take_along_axis(blocks, local, axis = -1).reshape(index.shape), -k, axis = -1)[..., -k:]
+    values = mx.take_along_axis(blocks, local, axis = -1).reshape(index.shape)
+    if full < n:
+        tail = logits[..., full:]
+        if n - full > k:
+            tail_local = mx.argpartition(tail, -k, axis = -1)[..., -k:]
+            tail_index = tail_local + mx.array(full, dtype = local.dtype)
+            tail_values = mx.take_along_axis(tail, tail_local, axis = -1)
+        else:
+            tail_index = mx.broadcast_to(mx.arange(full, n, dtype = local.dtype), tail.shape)
+            tail_values = tail
+        index = mx.concatenate([index, tail_index], axis = -1)
+        values = mx.concatenate([values, tail_values], axis = -1)
+    pick = mx.argpartition(values, -k, axis = -1)[..., -k:]
     return mx.take_along_axis(index, pick, axis = -1)
 
 
@@ -17719,10 +17735,24 @@ def lane_drafter_head(model, head) -> bool:
     return True
 
 
-_SPARSE_DFLASH2_CONTRACT = {_DFLASH2: {
-    "DFlash2DraftModel.draft_block": "412f77b881193fc9",
-    "DFlash2DraftModel._logits": "bb52b6838eb6afe7",
-}}
+_SPARSE_DFLASH2_CONTRACTS = (
+    {_DFLASH2: {
+        "DFlash2DraftModel.draft_block": "412f77b881193fc9",
+        "DFlash2DraftModel._logits": "bb52b6838eb6afe7",
+    }},
+    {_DFLASH2: {
+        "DFlash2DraftModel.draft_block": "e18a87591d11fc3d",
+        "DFlash2DraftModel._logits": "bb52b6838eb6afe7",
+        "DFlash2DraftModel._window_context": "fafbf8e41e3a06fb",
+    }},
+)
+
+
+def _sparse_dflash2_bindings(*, report = True):
+    contracts = tuple({**contract, **_NAX_QMM_CONTRACT} for contract in _SPARSE_DFLASH2_CONTRACTS)
+    if not report:
+        return next(filter(None, (_resolved_bindings(contract, report = False) for contract in contracts)), None)
+    return _first_resolved(contracts)
 
 
 def _shared_vocabulary_class(base, bindings):
@@ -17754,7 +17784,7 @@ def share_drafter_vocabulary(model, target):
     language = getattr(target, "language_model", target)
     head = language.get("lm_head")
     module = _loaded_module(_DFLASH2)
-    bindings = _resolved_bindings({**_SPARSE_DFLASH2_CONTRACT, **_NAX_QMM_CONTRACT}, report = False)
+    bindings = _sparse_dflash2_bindings(report = False)
     if (module is None or type(model) is not module.DFlash2DraftModel or model.get("lm_head") is not head
             or not bindings or not nax.nax_available() or not fast_verify_requested(target)
             or getattr(target, "_unsloth_mlx_distributed_parallel_mode", None)
@@ -17813,23 +17843,49 @@ _HEAD_SCAN_BLOCK, _HEAD_SCAN_BASE = 2048, 98304
 
 class _HeadScan:
     """The ids one reply's coarse shortlist reads: those below `_HEAD_SCAN_BASE`, the last block, and each block of
-    `_HEAD_SCAN_BLOCK` ids holding a token the reply has seen. A token of another block is drafted only once the reply
-    holds one of that block: a round's drafts lost once per block, for most of the head spared in most replies."""
+    `_HEAD_SCAN_BLOCK` ids holding a token the reply has seen. Past three quarters of the head, or once
+    `singletons / _tokens >= miss_budget * ((N - scanned) / N)`, `runs` and `packed_spans` return None to read it all."""
 
-    def __init__(self, N, tokens = ()):
+    def __init__(self, N, tokens = (), *, miss_budget = None):
         self.N, self.blocks, self._runs, self._packed_spans = N, {(N - 1) // _HEAD_SCAN_BLOCK}, None, None
+        self._tokens, self._counts, self.miss_budget = 0, {}, miss_budget
         self.note(tokens)
 
     def note(self, tokens):
-        seen = {int(token) // _HEAD_SCAN_BLOCK for token in tokens if _HEAD_SCAN_BASE <= token < self.N} - self.blocks
+        tail = (self.N - 1) // _HEAD_SCAN_BLOCK
+        seen = set()
+        for token in tokens:
+            t = int(token)
+            if not 0 <= t < self.N:
+                continue
+            self._tokens += 1
+            if t >= _HEAD_SCAN_BASE:
+                block = t // _HEAD_SCAN_BLOCK
+                if block < tail:
+                    self._counts[block] = self._counts.get(block, 0) + 1
+                if block not in self.blocks:
+                    seen.add(block)
         if seen:
             self.blocks |= seen
             self._runs = self._packed_spans = None
 
+    def below_coverage_cap(self):
+        return 4 * (_HEAD_SCAN_BASE + len(self.blocks) * _HEAD_SCAN_BLOCK) < 3 * self.N
+
+    def _skips(self):
+        # Skip rows only while the Good-Turing unseen-block miss rate stays below the token-wall budget.
+        scanned = _HEAD_SCAN_BASE + len(self.blocks) * _HEAD_SCAN_BLOCK
+        if 4 * scanned >= 3 * self.N:
+            return False
+        if self.miss_budget is None or self._tokens <= 0:
+            return True
+        singletons = sum(1 for count in self._counts.values() if count == 1)
+        return singletons / self._tokens < self.miss_budget * ((self.N - scanned) / self.N)
+
     def runs(self, head, source = None):
         """(each scanned position's id, each scanned span's (weight, scales, biases)); None to read the whole head,
         as past three quarters of it the spans' launches cost what the skipped rows save."""
-        if 4 * (_HEAD_SCAN_BASE + len(self.blocks) * _HEAD_SCAN_BLOCK) >= 3 * self.N:
+        if not self._skips():
             return None
         if source is None:
             source = head.weight, head.scales, head.biases
@@ -17844,7 +17900,7 @@ class _HeadScan:
                                        for block in sorted(self.blocks))]
 
     def packed_spans(self):
-        if 4 * (_HEAD_SCAN_BASE + len(self.blocks) * _HEAD_SCAN_BLOCK) >= 3 * self.N:
+        if not self._skips():
             return None
         if self._packed_spans is None:
             spans = self.spans()
@@ -17912,6 +17968,9 @@ class _SparseDrafter:
         self.model, self.target, self.original, self.bindings = model, target, original, bindings
         self.head, self.selector = model.lm_head, model.candidate_selector
         self.hidden, self.logits, self.select = model._hidden, model._logits, self.selector.select
+        self.window_context = model._window_context if any(name == "_window_context" for _, name, _ in bindings) else None
+        self.sparse_calls = 0
+        self._head_seconds = None
 
     def _eligible(self, batch, length, sampler, hidden):
         model, head, selector = self.model, self.head, self.selector
@@ -17919,6 +17978,7 @@ class _SparseDrafter:
         return not (model.draft_block != self.original or not _lane_kernel_on() or getattr(_LANE_STATE, "native", False)
                 or model.training or model.lm_head is not head or model.candidate_selector is not selector
                 or selector.training or model._hidden != self.hidden or model._logits != self.logits or selector.select != self.select
+                or (self.window_context is not None and getattr(model, "_window_context", None) != self.window_context)
                 or not _bindings_intact(self.bindings) or not _fused_dflash2_serves(selector)
                 or getattr(self.target, "_unsloth_mlx_distributed_parallel_mode", None)
                 or getattr(model, "_unsloth_mlx_distributed_parallel_mode", None)
@@ -17940,6 +18000,24 @@ class _SparseDrafter:
         shape = _sparse_head_shape(self.head)
         return None if shape is None else _HeadScan(shape[0], tokens)
 
+    def head_seconds(self):
+        if self._head_seconds is not None:
+            return self._head_seconds
+        shape = _sparse_head_shape(self.head)
+        if shape is None or mx.default_device() != mx.gpu:
+            return None
+        rows = min(max(1, int(getattr(self.model.config, "block_size", 2)) - 1), matmul.LANE_QMM_MAX_ROWS)
+        probe = mx.random.normal((1, rows, shape[1]), key = mx.random.key(0)).astype(shape[2])
+        out = _sparse_head_candidates(self.head, probe, shape, None)
+        if out is None:
+            return None
+        mx.eval(out[0])
+        started = time.perf_counter()
+        for _ in range(2):
+            mx.eval(_sparse_head_candidates(self.head, probe, shape, None)[0])
+        self._head_seconds = (time.perf_counter() - started) / 2
+        return self._head_seconds
+
     def __call__(self, last_bonus, hidden, cache, block_size, sampler, token_dtype = mx.int32, scan = None):
         model, selector, original = self.model, self.selector, self.model.draft_block
         length = int(block_size) - 1
@@ -17951,11 +18029,14 @@ class _SparseDrafter:
         anchor = (mx.array([last_bonus], dtype = token_dtype) if isinstance(last_bonus, int)
                   else last_bonus.reshape(-1).astype(token_dtype))
         masks = mx.full((batch, length), int(model.config.mask_token_id), dtype = token_dtype)
+        if self.window_context is not None:
+            hidden = self.window_context(hidden, cache)
         proposed = model._hidden(mx.concatenate([anchor[:, None], masks], axis = 1), hidden, cache)[:, 1:]
         shortlist = _sparse_head_candidates(head, proposed, shape, scan) if proposed.shape == (batch, length, shape[1]) else None
         if shortlist is None:
             return selector.select(proposed, model._logits(proposed), anchor, sampler).astype(token_dtype)
         ids, values = shortlist
+        self.sparse_calls += 1
         return _sparse_candidate_walk(selector, proposed, anchor, ids, values, multiplier, ascending = True).astype(token_dtype)
 
     def tree(self, last_bonus, hidden, cache, block_size, rows, scan = None, taken = False, calibration = None):
@@ -17970,6 +18051,8 @@ class _SparseDrafter:
                 raise RuntimeError("a draft tree needs the sparse head's lane kernel")
             anchor = mx.array([last_bonus], mx.int32) if isinstance(last_bonus, int) else last_bonus.reshape(-1).astype(mx.int32)
             masks = mx.full((1, length), int(model.config.mask_token_id), dtype = mx.int32)
+            if self.window_context is not None:
+                hidden = self.window_context(hidden, cache)
             proposed = model._hidden(mx.concatenate([anchor[:, None], masks], axis = 1), hidden, cache)[:, 1:]
             shortlist = None if shape is None else _sparse_head_candidates(self.head, proposed, shape, scan)
             if shortlist is None:
@@ -17977,6 +18060,7 @@ class _SparseDrafter:
                 candidates = mx.argpartition(values, -selector.top_k, axis = -1)[..., -selector.top_k:]
                 unary = mx.take_along_axis(values, candidates, axis = -1)
             else:
+                self.sparse_calls += 1
                 ids, values = shortlist
                 values = values * model.config.output_multiplier
                 chosen = mx.argpartition(values, -selector.top_k, axis = -1)[:, -selector.top_k:]
@@ -17993,10 +18077,11 @@ def sparse_drafter(model, target, original):
     if (not _lane_kernel_on() or module is None or base is not module.DFlash2DraftModel
             or type(model.candidate_selector) is not _fused_dflash2_class(module.CandidateSelector)):
         return original
-    bindings = _resolved_bindings({**_SPARSE_DFLASH2_CONTRACT, **_NAX_QMM_CONTRACT})
+    bindings = _sparse_dflash2_bindings()
     if bindings is None or not nax.kernel_probe_passed(
             matmul.LANE_QMM_PROBE_KEY, matmul.__name__, "probe_lane_qmm", matmul.lane_qmm_available):
         return original
+    logger.info("sparse DFlash2 draft head enabled")
     return _SparseDrafter(model, target, original, bindings)
 
 
