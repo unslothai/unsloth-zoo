@@ -1188,6 +1188,7 @@ def train_on_responses_only(
         response_part    = tokenizer._unsloth_output_part
     pass
 
+    _detected = None
     _detected_parts = False
     if not _auto_parts and not getattr(_validating_parts, "on", False):
         try:
@@ -1291,14 +1292,25 @@ def train_on_responses_only(
     resume_stop_ids = frozenset(inner_stop_ids) | {token_ids.get(t) for t in
         ("[TOOL_RESULTS]", "<｜tool▁outputs▁begin｜>", "<｜tool▁output▁begin｜>", "<｜tool▁outputs▁end｜>")}
     # A response marker inside the answer (response_part="</think>") owns the post-tool answer too, even when
-    # truncation cut it off, so resume only when the marker is the template's own assistant opener.
-    if resume_ids and not _auto_parts:
-        try:
-            _auto_A = get_chat_template_parts(processor)[1].strip()
-            _given_A = response_part.strip()
-            if not (_auto_A.startswith(_given_A) or _given_A.startswith(_auto_A)): resume_ids = []
-        except Exception:
-            pass
+    # truncation cut it off, and is not a turn-boundary opener (so it must not be filtered as a forged turn opener).
+    _response_is_opener = True
+    if not _auto_parts and _detected is not None:
+        _auto_Q, _auto_A = _detected[0].strip(), _detected[1].strip()
+        _given_Q, _given_A = instruction_part.strip(), response_part.strip()
+        _eos = getattr(tokenizer, "eos_token", None) or getattr(added_tokens.get(eos_token_id), "content", None) or ""
+        if _eos and _auto_A.startswith(_eos):
+            _auto_A = _auto_A[len(_eos):].strip()
+        if _eos and _auto_Q.startswith(_eos):
+            _auto_Q = _auto_Q[len(_eos):].strip()
+        _response_is_opener = _auto_A.startswith(_given_A) or _given_A.startswith(_auto_A)
+        # When the tokenizer has no eos set, get_chat_template_parts keeps the previous turn's
+        # closer at the start of both parts (e.g. "<|end|><|user|>", "<|end|><|assistant|>").
+        if not _response_is_opener and _given_Q and _auto_Q.endswith(_given_Q):
+            _closer = _auto_Q[:-len(_given_Q)]
+            if _closer and _auto_A.startswith(_closer):
+                _auto_A = _auto_A[len(_closer):].strip()
+                _response_is_opener = _auto_A.startswith(_given_A) or _given_A.startswith(_auto_A)
+    if resume_ids and not _response_is_opener: resume_ids = []
     # R1 wraps all results once: a row holding its opener resumes only after the outer closer. R1 and V3.1 share
     # a vocab, so a packed chunk with neither wrapper marker follows the tokenizer's template.
     r1_outputs = (token_ids.get("<｜tool▁outputs▁begin｜>"), token_ids.get("<｜tool▁outputs▁end｜>"))
@@ -1469,7 +1481,7 @@ def train_on_responses_only(
     # only at row start or after a special token (blanks ok), never after text or inside a closed tool result.
     forged_openers, forged_anchor_ids, forged_filler = _forged_marker_rule(
         processor, tokenizer, special_ids, added_tokens,
-        {A_first, Q_first} | ({message_start[0]} if message_start else set()) | role_stop_ids,
+        ({A_first} if _response_is_opener else set()) | {Q_first} | ({message_start[0]} if message_start else set()) | role_stop_ids,
         boundary_first | {Q_first},
         set(A_must) | set(Q_must) | set(message_start),
         role_stops = role_stop_ids,
