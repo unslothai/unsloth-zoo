@@ -7220,14 +7220,35 @@ _ROUTE_TOPK_SOURCE = """
 """
 
 
+# A one-threadgroup launch also ranks its N = rows * K routes by expert, ties in route order: the stable argsort of
+# mlx-vlm's `grouped_expert_projections`, with the sorted experts, their token rows and the identity it derives.
+_ROUTE_GROUP_SOURCE = """
+    threadgroup uint grouped[N];
+    if (lane < uint(K)) grouped[(thread_position_in_grid.x / 32) * K + lane] = mine;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint i = thread_position_in_grid.x;
+    if (i < uint(N)) {
+        const uint e = grouped[i];
+        uint rank = 0;
+        for (uint j = 0; j < uint(N); ++j) rank += grouped[j] < e || (grouped[j] == e && j < i);
+        experts[rank] = e;
+        perm[rank] = i;
+        source[rank] = i / uint(K);
+        identity[i] = i;
+    }
+"""
+
+
 @functools.cache
-def _route_topk_kernel():
+def _route_topk_kernel(grouped = False):
     try:
         if not mx.metal.is_available():
             return None
         return mx.fast.metal_kernel(
-            name = "unsloth_route_topk", input_names = ["logits", "bias"], output_names = ["inds", "weights"],
-            header = _MOE_ROUTER_SIGMOID, source = _ROUTE_TOPK_SOURCE, compile_options = {"math_mode": "safe"})
+            name = "unsloth_route_topk_grouped" if grouped else "unsloth_route_topk", input_names = ["logits", "bias"],
+            output_names = ["inds", "weights"] + (["experts", "source", "identity", "perm"] if grouped else []),
+            header = _MOE_ROUTER_SIGMOID, source = _ROUTE_TOPK_SOURCE + (_ROUTE_GROUP_SOURCE if grouped else ""),
+            compile_options = {"math_mode": "safe"})
     except (AttributeError, TypeError):
         return None
 
@@ -7241,16 +7262,16 @@ _ROUTE_TOPK_LOCK = RLock()
 _ROUTE_TRACE = local()
 
 
-def _route_topk_graph(top_k, template):
+def _route_topk_graph(top_k, template, routes = 0):
     def graph(x, weight, bias):
         # A compiled function reruns its Python body only for a new signature or for inputs being traced.
         _ROUTE_TRACE.seen = True
         logits = x.astype(mx.float32) @ weight.astype(mx.float32).T
         rows, shape = logits.size // logits.shape[-1], (*x.shape[:-1], top_k)
-        return tuple(_route_topk_kernel()(
-            inputs = [logits, bias], template = template, grid = (rows * 32, 1, 1),
-            threadgroup = (min(rows * 32, 256), 1, 1), output_shapes = [shape, shape],
-            output_dtypes = _ROUTE_TOPK_OUT))
+        return tuple(_route_topk_kernel(bool(routes))(
+            inputs = [logits, bias], template = template + ([("N", routes)] if routes else []), grid = (rows * 32, 1, 1),
+            threadgroup = (min(rows * 32, 256), 1, 1), output_shapes = [shape, shape] + [(routes,)] * (4 if routes else 0),
+            output_dtypes = _ROUTE_TOPK_OUT + [mx.uint32] * (4 if routes else 0)))
 
     return mx.compile(graph)
 
@@ -7269,14 +7290,18 @@ def _route_topk_launch(key):
     what MLX keys its library on: the template values and the bias dtype (both inputs exceed 8 elements)."""
     launch = _ROUTE_TOPK_LAUNCHES.get(key)
     if launch is None:
-        experts, top_k, scale, bias_dtype = key
-        launch = _route_topk_graph(top_k, [("E", experts), ("K", top_k), ("SCALE", scale), ("BT", bias_dtype)])
+        experts, top_k, scale, bias_dtype, *routes = key
+        launch = _route_topk_graph(top_k, [("E", experts), ("K", top_k), ("SCALE", scale), ("BT", bias_dtype)], *routes)
         _ROUTE_TOPK_LAUNCHES[key] = launch
     return launch
 
 
 def _route_topk_first_use(route, x, weight, bias, top_k, route_scale, routed, key):
     stock = route(x, weight, bias, top_k, route_scale)
+    if len(key) > 4:  # as `grouped_expert_projections` groups stock's routes
+        flat = stock[0].reshape(-1)
+        order = mx.argsort(flat)
+        stock = (*stock, flat[order], order // top_k, mx.arange(flat.size, dtype = order.dtype), order)
     _staged_ready()
     mx.eval(stock)
     try:
@@ -7286,7 +7311,7 @@ def _route_topk_first_use(route, x, weight, bias, top_k, route_scale, routed, ke
             raise
         logger.warning("the fused MoE routing does not build (%s); the native `_route` stays in use", error)
         routed = None
-    matches = routed is not None and all(
+    matches = routed is not None and len(routed) == len(stock) and all(
         a.dtype == b.dtype and a.shape == b.shape and mx.array_equal(a.view(mx.uint32), b.view(mx.uint32)).item()
         for a, b in zip(stock, routed))
     verdict = _settled(matches)
@@ -7299,8 +7324,11 @@ def _route_topk_first_use(route, x, weight, bias, top_k, route_scale, routed, ke
     return stock
 
 
-def _route_topk(route, x, weight, bias, top_k, route_scale):
+def _route_topk(route, x, weight, bias, top_k, route_scale, grouped = False):
     """Stock `_route(x, weight, bias, top_k, route_scale)` from its own logits and one launch, or None.
+
+    `grouped` adds `grouped_expert_projections`'s (experts, source, identity, order); the caller keeps it to the
+    batch-of-one 2-8-row inputs `_grouped_accepts`, which one threadgroup ranks.
 
     A signature's first call compiles the launch and takes stock. A kernel key's first compiled call evaluates stock,
     checks the launch bitwise against it and returns stock; fused results start with the next call."""
@@ -7315,6 +7343,8 @@ def _route_topk(route, x, weight, bias, top_k, route_scale):
             or os.environ.get("UNSLOTH_MLX_FUSED_ROUTE_TOPK") == "0"):
         return None
     key = (weight.shape[0], top_k, scale, bias.dtype)
+    if grouped:
+        key += (x.size // x.shape[-1] * top_k,)
     verdict = _ROUTE_TOPK_VERDICTS.get(key)
     if verdict is False:
         return None
@@ -10285,6 +10315,7 @@ def _gemma4_router_call(native, base):
 
 _ROUTE_TOPK_CONTRACT = {"mlx_vlm.models.inkling2.language": {"_route": "dcf62bde4f0559b4"}}
 _COMBINE_ROUTES_CONTRACT = {"mlx_vlm.models.inkling2.language": {"_combine_routes": "4343541c38068f2b"}}
+_GROUPED_EXPERTS_CONTRACT = {"mlx_vlm.models.inkling2.grouped_experts": {"grouped_expert_projections": "4f361bf6caf1f7a7"}}
 _COMBINE_ROUTES_FLOATS = (mx.bfloat16, mx.float16, mx.float32)
 _COMBINE_ROUTES_LAUNCHES = {}
 _COMBINE_ROUTES_VERDICTS = {}
@@ -10402,8 +10433,39 @@ def _combine_routes_fused(combine, out, weights):
     return fused if verdict else _combine_routes_first_use(combine, out, weights, fused, key)
 
 
+def _grouped_experts_module():
+    try:  # the Inkling 2 MoE imports it only at its first verify call
+        return importlib.import_module("mlx_vlm.models.inkling2.grouped_experts")
+    except ImportError:
+        return None
+
+
+def _grouped_accepts(module, mlp, x, top_k):
+    """Whether stock `grouped_expert_projections(mlp, x, indices)` projects rather than returns None; the fused route
+    runs on the GPU, which settles stock's device checks."""
+    if (x.dtype != mx.bfloat16 or x.ndim != 3 or x.shape[0] != 1 or not 2 <= x.shape[1] <= 8 or top_k >= 64
+            or type(mlp) is not module.SwitchGLU or mlp.training):
+        return False
+    hidden, intermediate, supported = x.shape[-1], getattr(mlp.up_proj, "output_dims", None), module._supports_projection
+    return intermediate is not None and (supported(mlp.up_proj, mlp.num_experts, hidden, intermediate)
+                                         and supported(mlp.gate_proj, mlp.num_experts, hidden, intermediate)
+                                         and supported(mlp.down_proj, mlp.num_experts, intermediate, hidden))
+
+
+def _grouped_projections(module, mlp, x, indices, grouping):
+    """Stock `grouped_expert_projections(mlp, x, indices)` on the (experts, source, identity, order) of the routing
+    launch, for an `x` and `mlp` that `_grouped_accepts`."""
+    experts, source, identity, order = grouping
+    x = x.reshape(x.shape[1:])
+    up = module._project(x, mlp.up_proj, experts, source, identity)
+    gate = module._project(x, mlp.gate_proj, experts, source, identity)
+    down = module._project(mlp.activation(up, gate), mlp.down_proj, experts, identity, order)
+    return down.reshape(*indices.shape, x.shape[-1])
+
+
 def _inkling_route_call(native, base):
-    """`native` with its `_route(...)` and `_combine_routes(...)` calls routed through fused kernels, or None.
+    """`native` with its `_route(...)` and `_combine_routes(...)` calls routed through fused kernels, and its
+    `grouped_expert_projections(...)` call reading the expert order from the routing launch, or None.
     A module the open scope patched takes it while on that class, in eval mode (`not self.training`), and while
     `base`'s own `__call__` entry is `native` with its code and defaults; every other call runs what stock binds
     it to, with the caller's arguments."""
@@ -10429,10 +10491,22 @@ def _inkling_route_call(native, base):
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_combine_routes":
                 node.func.id = "_unsloth_combine"
+    grouped_sites = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                     and node.func.id == "grouped_expert_projections"]
+    experts_module = _grouped_experts_module()
+    grouped = getattr(experts_module, "grouped_expert_projections", None)
+    grouped_code = getattr(grouped, "__code__", None)
+    grouped_ok = (len(grouped_sites) == 1 and "speculative_verify" in native.__code__.co_varnames[:native.__code__.co_argcount]
+                  and bool(_resolved_bindings(_GROUPED_EXPERTS_CONTRACT, report = False))
+                  and grouped_code in _moe_module_codes(experts_module.__name__).get("grouped_expert_projections", ()))
+    if grouped_ok:  # the route also learns which experts the grouped call will receive, and whether it is reached
+        grouped_sites[0].args.insert(0, ast.Name("grouped_expert_projections", ast.Load()))
+        grouped_sites[0].func.id = "_unsloth_grouped"
+        sites[0].args += ast.parse("_(self.switch_mlp, speculative_verify)").body[0].value.args
     tree.decorator_list, tree.returns = [], None
     for arg in tree.args.args:
         arg.annotation = None
-    factory = ast.parse("def _unsloth_factory(_unsloth_route, _unsloth_combine):\n    pass").body[0]
+    factory = ast.parse("def _unsloth_factory(_unsloth_route, _unsloth_combine, _unsloth_grouped):\n    pass").body[0]
     factory.body = [tree, ast.Return(ast.Name(tree.name, ast.Load()))]
     built = {}
     exec(compile(ast.fix_missing_locations(ast.Module(body = [factory], type_ignores = [])),
@@ -10442,14 +10516,25 @@ def _inkling_route_call(native, base):
     route_code = route.__code__
     owners = _MOE_ROUTER_OWNERS.get
     entry = vars(base).get
+    pending = local()
 
-    def fused_route(x, weight, bias, top_k, route_scale):
+    def fused_route(x, weight, bias, top_k, route_scale, mlp = None, verify = False):
+        pending.routed = None
         current = namespace.get("_route")
         if current is route and route.__code__ is route_code:
-            routed = _route_topk(route, x, weight, bias, top_k, route_scale)
+            routed = _route_topk(route, x, weight, bias, top_k, route_scale,
+                                 bool(verify) and _grouped_accepts(experts_module, mlp, x, top_k))
             if routed is not None:
-                return routed
+                pending.routed = (routed, mlp) if len(routed) > 2 else None
+                return routed[:2]
         return current(x, weight, bias, top_k, route_scale)
+
+    def fused_grouped(native_grouped, mlp, x, indices):
+        (routed, routed_mlp), pending.routed = getattr(pending, "routed", None) or (None, None), None
+        if (routed is not None and routed[0] is indices and routed_mlp is mlp and native_grouped is grouped
+                and grouped.__code__ is grouped_code):
+            return _grouped_projections(experts_module, mlp, x, indices, routed[2:])
+        return native_grouped(mlp, x, indices)
 
     def fused_combine(out, weights):
         current = namespace.get("_combine_routes")
@@ -10459,7 +10544,7 @@ def _inkling_route_call(native, base):
                 return combined
         return current(out, weights)
 
-    body = built["_unsloth_factory"](fused_route, fused_combine)
+    body = built["_unsloth_factory"](fused_route, fused_combine, fused_grouped)
     body.__defaults__ = defaults
 
     def __call__(self, /, *args, **kwargs):
