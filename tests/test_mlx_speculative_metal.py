@@ -5742,6 +5742,19 @@ def test_a_dflash2_companion_keeps_physical_taps_unless_a_pinned_loop_visits_the
     assert set(vars(target)) == state   # refused at parse, before the target is bound or pinned
 
 
+def _reference_walk(selector, hidden, candidates, unary, anchors, fp32 = True):
+    """Drafts and their probabilities, each edge summed in FP32 and rounded once as the kernel does, or as stock if not `fp32`."""
+    projected, choice, path, confidence = selector.hidden_projection(hidden), anchors, [], []
+    for position in range(candidates.shape[1]):
+        product = (selector.predecessor_codebook(choice) * projected[:, position])[:, None] * selector.successor_codebook(candidates[:, position])
+        score = unary[:, position] + (mx.sum(product.astype(mx.float32), axis = -1).astype(product.dtype) if fp32 else mx.sum(product, axis = -1))
+        best = mx.argmax(score, axis = -1)[:, None]
+        confidence.append(mx.take_along_axis(mx.softmax(score.astype(mx.float32), axis = -1), best, axis = -1)[:, 0])
+        choice = mx.take_along_axis(candidates[:, position], best, axis = -1)[:, 0]
+        path.append(choice)
+    return mx.stack(path, axis = 1), mx.stack(confidence, axis = 1)
+
+
 def test_unquantized_companion_mtp_heads_and_dflash_drafters_load_at_4_bits_unless_turned_off(qwen, qwen_mtp, monkeypatch, tmp_path):
     import shutil
     import mlx.nn as nn
@@ -5768,13 +5781,15 @@ def test_unquantized_companion_mtp_heads_and_dflash_drafters_load_at_4_bits_unle
     assert type(kept.model.fc) is type(native.model.fc) is type(whole.model.fc) is nn.Linear and kept.model.layers[0].mlp.up_proj.bits == 4
 
 
-def test_a_dflash2_drafter_convolves_and_selects_its_drafts_bit_for_bit_in_fewer_kernels(qwen, monkeypatch):
+def test_a_dflash2_drafter_convolves_bit_for_bit_and_selects_with_fp32_edges_in_fewer_kernels(qwen, monkeypatch):
     from mlx_vlm.speculative.drafters.dflash2.dflash2 import CandidateSelector, GroupedDynamicCausalConv
     from unsloth_zoo.mlx import inference, speculative
     model, _ = qwen
     ran, convolve, walk = [], inference._draft_convolution, inference._draft_selector
-    monkeypatch.setattr(inference, "_draft_convolution", lambda *args: ran.append("conv") or convolve(*args))
-    monkeypatch.setattr(inference, "_draft_selector", lambda *args: ran.append("walk") or walk(*args))
+    record = lambda name, result: ran.append(name if result is not None else "declined") or result
+    monkeypatch.setattr(inference, "_draft_convolution", lambda *args: record("conv", convolve(*args)))
+    monkeypatch.setattr(inference, "_draft_selector", lambda *args: record("walk", walk(*args)))
+    mx.random.seed(0)
     companion = _tiny_companion(model, "incoai/Qwen3.8-27B-DFlash2")
     companion.set_dtype(mx.bfloat16)
     drafter = speculative._built(speculative.ContextDrafter, companion, model.language_model, quantize = True)
@@ -5782,7 +5797,6 @@ def test_a_dflash2_drafter_convolves_and_selects_its_drafts_bit_for_bit_in_fewer
     selector, size = drafter.model.candidate_selector, companion.config.hidden_size
     assert convs and {type(m)._unsloth_fused_native for m in convs} == {GroupedDynamicCausalConv}
     assert type(selector)._unsloth_fused_native is CandidateSelector
-    mx.random.seed(0)
     conv = convs[-1]
     conv.base_kernel = (mx.random.normal(conv.base_kernel.shape) * 0.1).astype(mx.bfloat16)   # loaded kernels are not zero
     # Two rows of five positions, so a result that read the first row or position for all would differ.
@@ -5799,8 +5813,21 @@ def test_a_dflash2_drafter_convolves_and_selects_its_drafts_bit_for_bit_in_fewer
     top, expected = inference._top_candidates(logits, selector.top_k), mx.argpartition(logits, -selector.top_k, axis = -1)[..., -selector.top_k:]
     assert mx.array_equal(top, expected) and top.dtype == expected.dtype
     greedy, anchors = lambda scores: mx.argmax(scores, axis = -1), mx.array([3, 7])
-    drafts, expected = selector.select(hidden, logits, anchors, greedy), CandidateSelector.select(selector, hidden, logits, anchors, greedy)
-    assert mx.array_equal(drafts, expected) and drafts.dtype == expected.dtype and ran[-1] == "walk"
+    selector.__dict__["_unsloth_wants_confidence"], separated = True, False
+    for key in range(6):
+        states = mx.random.normal((2, 5, size), key = mx.random.key(1000 + key)).astype(mx.bfloat16)
+        grid = (mx.round(mx.random.normal((2, 5, logits.shape[-1]), key = mx.random.key(2000 + key)) * 2) / 2).astype(mx.bfloat16)
+        candidates = mx.argpartition(grid, -selector.top_k, axis = -1)[..., -selector.top_k:]
+        expected, probability = _reference_walk(selector, states, candidates, mx.take_along_axis(grid, candidates, axis = -1), anchors)
+        stock = CandidateSelector.select(selector, states, grid, anchors, greedy)
+        separated |= not mx.array_equal(expected, stock).item()
+        drafts = selector.select(states, grid, anchors, greedy)
+        assert mx.array_equal(drafts, expected) and drafts.dtype == expected.dtype and ran[-1] == "walk"
+        assert mx.allclose(selector.__dict__["_unsloth_confidence"], probability, atol = 2e-5, rtol = 0).item()
+        with monkeypatch.context() as patch:
+            patch.setattr(inference, "_draft_selector", lambda *args: None)
+            assert mx.array_equal(selector.select(states, grid, anchors, greedy), stock)
+    assert separated
     # A k past every chunk keeps the one argpartition.
     assert mx.array_equal(inference._top_candidates(logits, 600), mx.argpartition(logits, -600, axis = -1)[..., -600:])
     # On the CPU, whose argpartition does not sort, the native methods run.
@@ -6050,9 +6077,11 @@ def test_context_rows_pass_their_reply_tokens_to_the_head_scan():
 def test_sparse_draft_selection_preserves_canonical_ties_and_call_ownership():
     from mlx_vlm.speculative.drafters.dflash2.dflash2 import CandidateSelector
     from unsloth_zoo.mlx import inference
+    mx.random.seed(11)
     selector = CandidateSelector(SimpleNamespace(vocab_size = 1024, hidden_size = 16, selector_rank = 8, selector_top_k = 8))
     selector.set_dtype(mx.bfloat16)
-    hidden = mx.random.normal((2, 3, 16), key = mx.random.key(11)).astype(mx.bfloat16)
+    # Left in training mode, so the compiled walk serves; key 163 near-ties edges, so a sum other than stock's drafts apart.
+    hidden = mx.random.normal((2, 3, 16), key = mx.random.key(163)).astype(mx.bfloat16)
     ids = (mx.arange(512)[None] + mx.arange(6)[:, None] * 71) % 1024
     values = (mx.arange(512)[None] % 7 + mx.arange(6)[:, None] % 3).astype(mx.bfloat16)
     anchors, greedy = mx.array([3, 7]), lambda logits: mx.argmax(logits, axis = -1)
@@ -6848,6 +6877,7 @@ def test_draft_convolution_reads_strides_and_rounds_before_residual(monkeypatch,
 def test_draft_selector_walks_each_batch_and_position(monkeypatch, dtype):
     from mlx_vlm.speculative.drafters.dflash2.dflash2 import CandidateSelector
     from unsloth_zoo.mlx import inference
+    mx.random.seed(26)
     selector = CandidateSelector(SimpleNamespace(hidden_size = 64, vocab_size = 97, selector_rank = 256, selector_top_k = 16)).eval()
     selector.set_dtype(dtype)
     hidden = mx.random.normal((2, 7, 64), key = mx.random.key(26)).astype(dtype)
@@ -6857,11 +6887,21 @@ def test_draft_selector_walks_each_batch_and_position(monkeypatch, dtype):
     selector.__dict__["_unsloth_wants_confidence"] = True
     for sign in (-1, 1):
         changed = mx.concatenate([hidden[:1], hidden[1:] * sign])
-        expected, confidence = inference._candidate_walk(selector.predecessor_codebook(previous), selector.hidden_projection(changed),
-            selector.successor_codebook(candidates), unary, candidates, True)
+        expected, confidence = _reference_walk(selector, changed, candidates, unary, previous[:, 0, 0])
         actual = inference._draft_selector(selector, previous, changed, candidates, unary)
-        assert mx.array_equal(actual, expected)
-        assert mx.allclose(selector.__dict__["_unsloth_confidence"], confidence, atol = 2e-6, rtol = 2 * mx.finfo(dtype).eps)
+        assert actual is not None and mx.array_equal(actual, expected)
+        assert mx.allclose(selector.__dict__["_unsloth_confidence"], confidence, atol = 2e-6, rtol = 0)
+    # Zero unary, so edges alone decide, over stock's candidate order; keys picked per dtype for a near tie the sums break apart.
+    tie, zero = mx.random.normal((2, 7, 64), key = mx.random.key(545 if dtype == mx.bfloat16 else 653)).astype(dtype), mx.zeros_like(unary)
+    logits = mx.put_along_axis(mx.full((2, 7, 97), -float("inf"), dtype), candidates.astype(mx.int32), zero, axis = -1)
+    ordered = mx.argpartition(logits, -16, axis = -1)[..., -16:]
+    after = mx.concatenate([previous[:, :1], ordered[:, :-1]], axis = 1)
+    fp32 = _reference_walk(selector, tie, ordered, zero, previous[:, 0, 0])[0]
+    stock = CandidateSelector.select(selector, tie, logits, previous[:, 0, 0], lambda scores: mx.argmax(scores, axis = -1))
+    tables = (selector.predecessor_codebook(after), selector.hidden_projection(tie), selector.successor_codebook(ordered), zero, ordered)
+    assert not mx.array_equal(fp32, stock).item()
+    assert mx.array_equal(inference._draft_selector(selector, after, tie, ordered, zero), fp32)
+    assert mx.array_equal(inference._candidate_walk(*tables), stock)
     selector.predecessor_codebook.weight = mx.zeros_like(selector.predecessor_codebook.weight)
     assert mx.array_equal(inference._draft_selector(selector, previous, hidden, candidates, mx.zeros_like(unary)), candidates[:, :, 0])
     assert mx.allclose(selector.__dict__["_unsloth_confidence"], mx.full((2, 7), 1 / 16))

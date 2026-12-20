@@ -16915,7 +16915,8 @@ def _fused_dflash2_class(base):
 
 def fused_drafter_ops(model) -> int:
     """Run a DFlash2 drafter's grouped dynamic convolutions and greedy candidate selection in a few kernels instead of
-    hundreds; returns how many modules now do. Each produces the drafts mlx-vlm's methods do, bit for bit."""
+    hundreds; returns how many modules now do. Convolutions match mlx-vlm's bit for bit. Where its kernel serves, selection
+    sums edges in FP32 (lower max and mean edge error over live drafts; near ties may draft apart), else as mlx-vlm sums them."""
     module = _loaded_module(_DFLASH2)
     bindings = _resolved_bindings(_DFLASH2_CONTRACT) if module is not None else None
     if bindings is None:
