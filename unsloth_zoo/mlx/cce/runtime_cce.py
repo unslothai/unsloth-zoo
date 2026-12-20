@@ -35,7 +35,7 @@ def _get_memory_budget() -> int:
     (128 MB if device info is unavailable); the cap keeps at least 16 chunks for 128K vocab at batch size 4 or less."""
     try:
         import mlx.core as _mx
-        info = _mx.device_info()
+        info = _mx.device_info(_mx.gpu)
         recommended = info.get("max_recommended_working_set_size", 0)
         if recommended > 0:
             hw_budget = int(recommended * 0.001)
@@ -89,7 +89,7 @@ def _recomputes_logits(n_tokens: int, vocab_size: int, bytes_per_element: int) -
     global _RECOMPUTE_LOGITS_BYTES
     if _RECOMPUTE_LOGITS_BYTES is None:
         try:
-            recommended = mx.device_info().get("max_recommended_working_set_size", 0)
+            recommended = mx.device_info(mx.gpu).get("max_recommended_working_set_size", 0)
         except Exception:
             recommended = 0
         _RECOMPUTE_LOGITS_BYTES = recommended // 10 if recommended > 0 else 100 * 128 * 1024 * 1024

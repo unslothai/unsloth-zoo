@@ -2952,7 +2952,7 @@ def test_context_bytes(tmp_path):
 def test_auto_offload(tmp_path, monkeypatch):
     # The rule keeps 4 GiB of margin and reserve, so a small runner's own budget fits nothing.
     device_info = mx.device_info
-    monkeypatch.setattr(mx, "device_info", lambda *args: {**device_info(*args), "max_recommended_working_set_size": 64 << 30})
+    monkeypatch.setattr(mx, "device_info", lambda d = None: {**device_info(), "max_recommended_working_set_size": (64 << 30) * (d is mx.gpu)})
     model = _lazy_copy(lambda: _moe("lm"), str(tmp_path))
     (tmp_path / "config.json").write_text(json.dumps({"num_experts_per_tok": 4, "vocab_size": 16, "num_hidden_layers": 2, "num_key_value_heads": 2, "head_dim": 8}))
     with warnings.catch_warnings():

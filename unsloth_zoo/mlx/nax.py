@@ -83,7 +83,7 @@ _GPU_ARCHITECTURE_PATTERN = re.compile(r"applegpu_g(\d+)([a-z])")
 
 def _gpu_architecture():
     try:
-        info = mx.device_info()
+        info = mx.device_info(mx.gpu)
     except RuntimeError:
         return ""
     return str(info.get("architecture", ""))

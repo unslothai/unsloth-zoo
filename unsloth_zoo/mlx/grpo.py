@@ -806,7 +806,7 @@ def _rollout_rows(model, rows, tokens):
     if per_row is None:
         return floor
     try:
-        free = int(mx.device_info()["max_recommended_working_set_size"]) - int(mx.get_active_memory())
+        free = int(mx.device_info(mx.gpu)["max_recommended_working_set_size"]) - int(mx.get_active_memory())
     except Exception:
         return floor
     return max(floor, min(rows, free // 2 // per_row))

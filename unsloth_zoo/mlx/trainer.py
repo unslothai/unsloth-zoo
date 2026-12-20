@@ -4913,7 +4913,7 @@ class MLXTrainer:
         if getattr(args, "disable_memory_limits", False):
             return {}
 
-        info = mx.device_info()
+        info = mx.device_info(mx.gpu)
         recommended_gb = self._bytes_to_gb(
             info.get("max_recommended_working_set_size")
         )

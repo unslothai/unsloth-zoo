@@ -4592,7 +4592,7 @@ def test_grpo_rollout_warper_matches_hf_sampling_processors(settings):
 def test_grpo_rollouts_decode_the_whole_generation_when_its_cache_fits(monkeypatch, rows, active, expected):
     from unsloth_zoo.mlx import grpo
 
-    monkeypatch.setattr(grpo.mx, "device_info", lambda: {"max_recommended_working_set_size": 16384 * 2 * 48}, raising=False)
+    monkeypatch.setattr(grpo.mx, "device_info", lambda *_: {"max_recommended_working_set_size": 16384 * 2 * 48}, raising=False)
     monkeypatch.setattr(grpo.mx, "get_active_memory", lambda: active, raising=False)
     config = types.SimpleNamespace(num_hidden_layers=2, num_key_value_heads=2, num_attention_heads=4, hidden_size=16)
     assert grpo._rollout_rows(types.SimpleNamespace(args=config), rows, 10) == expected  # one 256-position block, 16384 bytes

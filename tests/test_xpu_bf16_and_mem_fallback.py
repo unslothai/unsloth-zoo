@@ -493,12 +493,12 @@ def test_vllm_cuda_dtype_never_asks_the_xpu_check(vu, monkeypatch):
     ],
 )
 def test_mlx_bf16_matches_unsloth_apple_answer(monkeypatch, info, expected):
-    def device_info():
+    def device_info(*_):
         if isinstance(info, Exception):
             raise info
         return info
     core = types.ModuleType("mlx.core")
-    core.device_info = device_info
+    core.device_info, core.gpu = device_info, "gpu"
     mlx = types.ModuleType("mlx")
     mlx.core = core
     monkeypatch.setitem(sys.modules, "mlx", mlx)

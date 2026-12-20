@@ -4452,7 +4452,7 @@ def _should_clear_mlx_cache() -> bool:
     import mlx.core as mx
 
     try:
-        limit = mx.device_info().get("max_recommended_working_set_size", 0)
+        limit = mx.device_info(mx.gpu).get("max_recommended_working_set_size", 0)
         if not limit:
             return True
         cache_mem = mx.get_cache_memory()

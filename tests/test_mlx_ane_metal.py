@@ -504,7 +504,7 @@ def test_pressure_releases_a_whole_program_wherever_its_layers_sit(monkeypatch):
 
 
 def test_the_budget_is_half_of_what_the_model_leaves(monkeypatch):
-    monkeypatch.setattr(ane.mx, "device_info", lambda: {"memory_size": 1000})
+    monkeypatch.setattr(ane.mx, "device_info", lambda *_: {"memory_size": 1000})
     monkeypatch.setattr(ane.mx, "get_active_memory", lambda: 250)
     assert ane._memory_budget() == 300
 

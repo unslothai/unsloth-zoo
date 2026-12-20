@@ -686,7 +686,7 @@ def _select_kernel(own = False):
 @functools.cache
 def _select_threads():
     # M1/M2 GPUs (g13/g14) cap a pipeline at 896 threads or fewer; the picks do not depend on the size.
-    info = mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
+    info = mx.device_info(mx.gpu) if hasattr(mx, "device_info") else mx.metal.device_info()
     family = re.match(r"applegpu_g(\d+)", str(info.get("architecture", "")))
     return 1024 if family is not None and int(family.group(1)) >= 15 else 512
 

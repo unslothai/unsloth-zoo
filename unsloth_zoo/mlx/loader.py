@@ -223,7 +223,7 @@ def _auto_offload(model, model_dir, offload, max_seq_length, target_dtype):
         return {key: None if value == "auto" else value for key, value in offload.items()}
     # The checkpoint's size, and what this model's offload can actually take from it.
     inventory = {**offload_inventory(model_dir, dtype_bytes), **offloadable(model, model_dir, cast_dtype=target_dtype)}
-    budget = mx.device_info()["max_recommended_working_set_size"]
+    budget = mx.device_info(mx.gpu)["max_recommended_working_set_size"]
     plan = plan_offload(
         budget=budget,
         resident=inventory["total_bytes"] - inventory["ple_bytes"] - inventory["expert_bytes"],
@@ -10269,7 +10269,7 @@ class FastMLXModel:
             load_in_nvfp4 = False
             load_in_16bit = True
         import mlx.core as mx
-        chip = mx.device_info().get("device_name", "") or ""
+        chip = mx.device_info(mx.gpu).get("device_name", "") or ""
         bf16_supported = not chip.startswith(("Apple M1", "Apple M2"))
         target_dtype = None
         # "auto" is not a dtype, so the default below applies.
