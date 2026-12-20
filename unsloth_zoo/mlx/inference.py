@@ -16717,6 +16717,47 @@ def submitted_drafter_layers(model) -> int:
     return len(layers)
 
 
+def _submitting_write(write):
+    def call(*args, **kwargs):
+        if not getattr(_LANE_STATE, "native", False):
+            arrays = [a for a in (*args, *kwargs.values()) if isinstance(a, mx.array)]
+            try:
+                _submit(*arrays)
+            except ValueError:  # not allowed inside a function transformation
+                pass
+        return write(*args, **kwargs)
+
+    return call
+
+
+def submitting_cache_writes(language_model):
+    """`language_model` as a callable whose verify block submits each sliding-window layer's keys and values as the
+    layer writes them, so a GPU left idle while the host waited on the drafts starts on the earlier layers while the
+    host builds the rest. Only the `update` of mlx-vlm's per-call rotating-cache transaction is wrapped, for that call."""
+    try:
+        from mlx_vlm.speculative.cache_state import _RotatingCacheTransaction, iter_leaf_caches
+    except ImportError:
+        return language_model
+
+    def call(*args, cache = None, **kwargs):
+        if language_model.training:
+            return language_model(*args, cache = cache, **kwargs)
+        hooked = []
+        try:
+            for leaf in iter_leaf_caches(cache or ()):
+                transaction = vars(leaf).get("update_and_fetch") if hasattr(leaf, "__dict__") else None
+                if isinstance(transaction, _RotatingCacheTransaction) and callable(getattr(transaction, "update", None)):
+                    if all(held is not transaction for held, _ in hooked):
+                        hooked.append((transaction, transaction.update))
+                        transaction.update = _submitting_write(transaction.update)
+            return language_model(*args, cache = cache, **kwargs)
+        finally:
+            for transaction, update in reversed(hooked):
+                transaction.update = update
+
+    return call
+
+
 _LANE_STATE = local()
 
 
