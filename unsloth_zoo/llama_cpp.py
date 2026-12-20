@@ -5992,6 +5992,46 @@ def _probe_child_gguf(python_exe, env, requirements, converter_location = None, 
     return None
 
 
+def preserve_sentencepiece_tokenizer_assets(tokenizer, directory, *, token = None, copy_model = True):
+    """Transformers 5 can omit both tokenizer.model and the decoder llama.cpp uses to mark CONTROL tokens."""
+    try:
+        tokenizer = getattr(tokenizer, "tokenizer", tokenizer)  # VLM processor
+        model = Path(directory) / "tokenizer.model"
+        config = Path(directory) / "tokenizer_config.json"
+        if not model.is_file():
+            source = getattr(tokenizer, "name_or_path", None)
+            if not copy_model or not source:
+                return
+            options = getattr(tokenizer, "_unsloth_tokenizer_source_kwargs", {})
+            if os.path.isdir(source):
+                path = Path(source) / (options.get("subfolder") or "") / model.name
+                if not path.is_file():
+                    return
+            elif isinstance(source, str) and not os.path.isabs(source) and not source.startswith("."):
+                from huggingface_hub import hf_hub_download
+                from huggingface_hub.errors import EntryNotFoundError
+                try:
+                    path = Path(hf_hub_download(repo_id = source, filename = model.name, token = token, **options))
+                except EntryNotFoundError:
+                    return  # Most tokenizers don't have a SentencePiece file.
+            else:
+                return
+            _atomic_write_bytes(model, path.read_bytes())
+
+        if not config.is_file():
+            return
+        # Use the live AddedTokens, just as transformers does before dropping this field for fast tokenizers.
+        decoder = {str(i): t.__getstate__() for i, t in getattr(tokenizer, "added_tokens_decoder", {}).items()}
+        if not decoder:
+            return
+        data = json.loads(config.read_text(encoding = "utf-8"))
+        if data.get("added_tokens_decoder") != decoder:
+            data["added_tokens_decoder"] = decoder
+            _atomic_write_bytes(config, (json.dumps(data, indent = 2, ensure_ascii = False) + "\n").encode("utf-8"))
+    except Exception as exc:
+        logger.warning("Unsloth: Could not restore SentencePiece tokenizer assets in %s: %s", directory, exc)
+
+
 def loaded_remote_code(*objects):
     """True when a model / tokenizer class comes from transformers_modules: the load ran (and so approved) auto_map
     code, or the model carries the loader's `_unsloth_trust_remote_code` stamp."""
