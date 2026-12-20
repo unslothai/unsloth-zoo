@@ -4379,6 +4379,8 @@ class ContextRow:
         self.features: list[mx.array] = []
         self.prefetched: mx.array | None = None
         self.prefetched_confidence: mx.array | None = None
+        # `prefetched`'s columns, each its own lazy step, where the drafter drafts its block a token at a time.
+        self.prefetched_steps: list[mx.array] | None = None
         # The block a tree round reads, drafted ahead like `prefetched`, for a next round of `tree_rows` rows.
         self.prefetched_tree = self.lattice = None
         self.tree_rows = 0
@@ -4402,6 +4404,7 @@ class ContextDrafter:
     kind = "dflash"
     context_rows = tree_budget = None
     fast_verify = False
+    _stepwise = False
 
     def __init__(self, model: nn.Module, target: nn.Module, max_lag: int = 512):
         from mlx_vlm.speculative.drafters import DFlashDraftModel
@@ -4422,8 +4425,9 @@ class ContextDrafter:
         self.extended_depth = self.max_depth
         # The greedy shortcut would bypass an overridden draft_block (DFlash2's selector, DSpark's Markov head).
         self._draft = model.draft_block_greedy if type(model).draft_block is DFlashDraftModel.draft_block else model.draft_block
-        from .inference import fast_verify_requested, predraft_attention
+        from .inference import drafts_by_step, fast_verify_requested, predraft_attention
 
+        self._stepwise = drafts_by_step(model)
         self.fast_verify = fast_verify_requested(target)
         self.predraft_rows = predraft_attention(model)
         # When every layer slides, rows before the widest window would be projected only to be dropped.
@@ -4514,13 +4518,16 @@ class ContextDrafter:
             return {"retain": lambda lattice: setattr(row, "lattice", lattice)}
         return {}
 
-    def _drafted(self, *args, scan = None, row = None) -> tuple[mx.array, mx.array | None]:
+    def _drafted(self, *args, scan = None, row = None) -> tuple[mx.array, mx.array | None, list[mx.array] | None]:
         if self._selector is not None:
             # A draft whose walk leaves none (a native select) must not read an earlier draft's.
             self._selector.__dict__.pop("_unsloth_confidence", None)
-        extras = {} if scan is None else {"scan": scan}
-        block = self._draft(*args, lambda logits: mx.argmax(logits, axis = -1), mx.int32, **extras, **self._retain_lattice(row))
-        return block, None if self._selector is None else self._selector.__dict__.pop("_unsloth_confidence", None)
+        extras, steps = {} if scan is None else {"scan": scan}, []
+        block = self._draft(*args, lambda logits: steps.append(mx.argmax(logits, axis = -1)) or steps[-1], mx.int32,
+                            **extras, **self._retain_lattice(row))
+        stepwise = self._stepwise and self._draft == self.model.draft_block
+        return (block, None if self._selector is None else self._selector.__dict__.pop("_unsloth_confidence", None),
+                [step.reshape(-1, 1).astype(mx.int32) for step in steps] if stepwise else None)
 
     def _context(self, row: ContextRow) -> mx.array:
         if row.features:
@@ -4546,9 +4553,15 @@ class ContextDrafter:
                 confidence = self._selector.__dict__.pop("_unsloth_confidence", None)
                 row.prefetched_confidence = None if confidence is None else confidence[:, :depth]
             return block
-        block, row.prefetched_confidence = self._drafted(row.pending, self._context(row), row.cache, depth + 1,
-                                                        scan = row.scan, row = row)
+        block, row.prefetched_confidence, row.prefetched_steps = self._drafted(
+            row.pending, self._context(row), row.cache, depth + 1, scan = row.scan, row = row)
         return block
+
+    @staticmethod
+    def _submit(row: ContextRow) -> None:
+        # Of a block drafted a step at a time, only the steps the last round read: `draft` extends the chain if asked for more.
+        steps, read = row.prefetched_steps, row.requested_depth
+        mx.async_eval(row.prefetched if steps is None or not read else steps[:read])
 
     def tree(self, row: ContextRow, rows: int):
         """Reuse a tree drafted ahead at the scheduled width."""
@@ -4595,7 +4608,7 @@ class ContextDrafter:
             elif row is not None and row.features:
                 depth = self._prepared_depth(row)
                 row.prefetched = self._block(row, depth).reshape(1, depth)
-                mx.async_eval(row.prefetched)
+                self._submit(row)
 
     def predraft(self, row: ContextRow, hidden: mx.array, accepted: mx.array, anchor: mx.array, *, short = False) -> bool:
         """Prepares the next block before acceptance reaches the host, from the first ``accepted +
@@ -4617,10 +4630,10 @@ class ContextDrafter:
                                             row = row, short = short)
             mx.async_eval(row.prefetched_tree.tokens)
             return True
-        block, row.prefetched_confidence = self._drafted(anchor.reshape(1), hidden[None], row.predrafted, depth + 1,
-                                                        scan = row.scan, row = row)
+        block, row.prefetched_confidence, row.prefetched_steps = self._drafted(
+            anchor.reshape(1), hidden[None], row.predrafted, depth + 1, scan = row.scan, row = row)
         row.prefetched = block.reshape(1, depth)
-        mx.async_eval(row.prefetched)
+        self._submit(row)
         return True
 
     def discard(self, row: ContextRow) -> None:
@@ -4640,13 +4653,15 @@ class ContextDrafter:
             if row is None or not (row.ready or stale_tree or retry):
                 blocks.append(mx.zeros((1, depth), mx.int32))
             elif row.prefetched is not None:
-                block = row.prefetched if depth <= row.prefetched.shape[-1] else self._block(row, depth).reshape(1, depth)
+                steps = row.prefetched_steps if depth < row.prefetched.shape[-1] else None
+                block = (mx.concatenate(steps[:depth], axis = 1) if steps is not None else row.prefetched
+                         if depth <= row.prefetched.shape[-1] else self._block(row, depth).reshape(1, depth))
                 # A slice of a finished block is a kernel the host would wait on, so a block of exactly this depth is used as is.
                 blocks.append(block if block.shape[-1] == depth else block[:, :depth])
                 if row.prefetched_confidence is not None:
                     confidence = row.prefetched_confidence
                     confidence = confidence if confidence.shape[-1] == depth else confidence[:, :depth]
-                row.prefetched = row.prefetched_confidence = None
+                row.prefetched = row.prefetched_confidence = row.prefetched_steps = None
                 row.flushed = False
             else:
                 block = self._block(row, depth)
