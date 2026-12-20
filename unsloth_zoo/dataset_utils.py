@@ -1189,10 +1189,14 @@ def train_on_responses_only(
     pass
 
     _detected_parts = False
+    reasoning_header = []
     if not _auto_parts and not getattr(_validating_parts, "on", False):
         try:
             _detected = get_chat_template_parts(processor)
             _detected_parts = (_detected[0].strip(), _detected[1].strip()) == (instruction_part.strip(), response_part.strip())
+            if response_part.strip() == "</think>" and _detected[1].strip().endswith("<think>"):
+                header = _detected[1].strip().removesuffix("<think>").rstrip()
+                reasoning_header = tokenizer(header, add_special_tokens = False).input_ids
         except Exception:
             pass
 
@@ -1467,9 +1471,16 @@ def train_on_responses_only(
 
     # Typed marker text tokenizes to the real special id and would end the reply early. A turn opens
     # only at row start or after a special token (blanks ok), never after text or inside a closed tool result.
+    candidates = {A_first, Q_first} | ({message_start[0]} if message_start else set()) | role_stop_ids
+    think_id = token_ids.get("<think>")
+    if reasoning_header and think_id is not None and A_first == token_ids.get("</think>") and A_first in special_ids:
+        # Even a short instruction_part ("user\n") needs the template's role opener to identify assistant turns.
+        candidates.add(reasoning_header[0])
+    else:
+        reasoning_header = []
     forged_openers, forged_anchor_ids, forged_filler = _forged_marker_rule(
         processor, tokenizer, special_ids, added_tokens,
-        {A_first, Q_first} | ({message_start[0]} if message_start else set()) | role_stop_ids,
+        candidates,
         boundary_first | {Q_first},
         set(A_must) | set(Q_must) | set(message_start),
         role_stops = role_stop_ids,
@@ -1546,6 +1557,8 @@ def train_on_responses_only(
         return brace
     forged_stop_ids = frozenset(inner_stop_ids) | frozenset(forged_openers)
     forged_blank = {}
+    check_think_closer = reasoning_header and A_first in forged_openers and reasoning_header[0] in forged_openers
+    turn_anchors = {bos_token_id, eos_token_id, getattr(tokenizer, "pad_token_id", None)}
 
     def _forged_is_blank(token):
         blank = forged_blank.get(token)
@@ -1554,6 +1567,10 @@ def train_on_responses_only(
             except Exception: blank = False
             forged_blank[token] = blank
         return blank
+
+    def _inline_closer(row, i):
+        # Qwen4 trims both fields. A space next to </think> indicates a quote in the text.
+        return tokenizer.decode(row[i - 1:i])[-1:].isspace() or tokenizer.decode(row[i + 1:i + 2])[:1].isspace()
 
     def _forged_positions(row, tool_ranges):
         hits = []
@@ -1565,14 +1582,39 @@ def train_on_responses_only(
                 hits.append(i)
         forged = set()
         for i in hits:
+            # A tool delimiter in a quoted log cannot introduce a real assistant turn.
+            anchors = turn_anchors if check_think_closer and row[i] == reasoning_header[0] else forged_anchor_ids
             k = i - 1
             while k >= 0:
                 token = row[k]
-                if token in forged_anchor_ids: break
+                if token in anchors: break
                 if not _forged_is_blank(token):
                     forged.add(i)
                     break
                 k -= 1
+        # Qwen4's special </think> can follow ordinary text, but only within assistant reasoning.
+        if check_think_closer:
+            turn_end = None
+            for i in sorted(hits):
+                if row[i] == reasoning_header[0]:
+                    if i in forged: continue
+                    turn_end, closer = i, None
+                    j = i + len(reasoning_header)
+                    if row[i:j] != reasoning_header: continue
+                    while j < len(row) and _forged_is_blank(row[j]): j += 1
+                    if j == len(row) or row[j] != think_id: continue
+                    try: turn_end = row.index(eos_token_id, j)
+                    except ValueError: turn_end = len(row)
+                elif row[i] == A_first and turn_end is not None:
+                    forged.add(i)
+                    if i >= turn_end: continue
+                    # With multiple plausible closers, prefer masking through the last one.
+                    # An empty prefilled block already ended immediately after <think>.
+                    if closer is not None:
+                        if closer == j + 1 or _inline_closer(row, i): continue
+                        forged.add(closer)
+                    closer = i
+                    forged.discard(i)
         for start, end in tool_ranges.items():
             # A closed tool result is the tool's text: no turn starts or ends inside it.
             for stop_id in forged_stop_ids:
