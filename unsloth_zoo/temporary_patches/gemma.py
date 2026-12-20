@@ -824,6 +824,10 @@ def patch_Gemma3Attention():
     torch_jit_is_tracing = torch.jit.is_tracing
     from .sdpa_gqa import make_gqa_sdpa
     gqa_sdpa = make_gqa_sdpa()
+    from .gemma4_banded_attention import _packed_document_sdpa
+    # Eager: the mask check syncs to host.
+    packed_document_sdpa = torch.compiler.disable(_packed_document_sdpa, recursive = True)
+    packed_documents = os.environ.get("UNSLOTH_GEMMA3_PACKED_DOCUMENTS", "1") != "0"
 
     def prepare(
         hidden_states,
@@ -998,16 +1002,36 @@ def patch_Gemma3Attention():
             is_causal = query_states_fp32.shape[2] > 1 and attn_mask_for_sdpa is None and getattr(self, "is_causal", True)
             # During jit tracing shapes are tensors, so is_causal may be a tensor; SDPA needs a bool.
             if torch_jit_is_tracing() and isinstance(is_causal, torch.Tensor): is_causal = is_causal.item()
-            attn_output_fp32 = gqa_sdpa(
-                query_states_fp32.contiguous(),
-                key_states_fp32.contiguous(),
-                value_states_fp32.contiguous(),
-                attn_mask_for_sdpa,
-                self.attention_dropout if self.training else 0.0,
-                is_causal,
-                getattr(self, "scaling", None),
-                getattr(self, "num_key_value_groups", 1) or 1,
-            )
+            attn_output_fp32 = None
+            # A packed row runs one SDPA per document instead of one over its dense (T, T) block-causal mask.
+            if (
+                kwargs.get("packed_seq_lengths", None) is not None
+                and attn_mask_for_sdpa is not None
+                and not (self.training and self.attention_dropout)
+                and getattr(self, "is_causal", True)
+                and packed_documents
+            ):
+                attn_output_fp32 = packed_document_sdpa(
+                    query_states_fp32,
+                    key_states_fp32,
+                    value_states_fp32,
+                    attn_mask_for_sdpa,
+                    kwargs["packed_seq_lengths"],
+                    getattr(self, "sliding_window", None),
+                    getattr(self, "scaling", None),
+                    getattr(self, "num_key_value_groups", 1) or 1,
+                )
+            if attn_output_fp32 is None:
+                attn_output_fp32 = gqa_sdpa(
+                    query_states_fp32.contiguous(),
+                    key_states_fp32.contiguous(),
+                    value_states_fp32.contiguous(),
+                    attn_mask_for_sdpa,
+                    self.attention_dropout if self.training else 0.0,
+                    is_causal,
+                    getattr(self, "scaling", None),
+                    getattr(self, "num_key_value_groups", 1) or 1,
+                )
             attn_weights = None # Defaulting to None
 
         # 7. Reshape and downcast for output projection.
@@ -1080,6 +1104,10 @@ def patch_Gemma3Attention_generic():
     torch_jit_is_tracing = torch.jit.is_tracing
     from .sdpa_gqa import make_gqa_sdpa
     gqa_sdpa = make_gqa_sdpa()
+    from .gemma4_banded_attention import _packed_document_sdpa
+    # Eager: the mask check syncs to host.
+    packed_document_sdpa = torch.compiler.disable(_packed_document_sdpa, recursive = True)
+    packed_documents = os.environ.get("UNSLOTH_GEMMA3_PACKED_DOCUMENTS", "1") != "0"
 
     def prepare(
         hidden_states,
@@ -1253,16 +1281,36 @@ def patch_Gemma3Attention_generic():
             is_causal = query_states_fp32.shape[2] > 1 and attn_mask_for_sdpa is None and getattr(self, "is_causal", True)
             # During jit tracing shapes are tensors, so is_causal may be a tensor; SDPA needs a bool.
             if torch_jit_is_tracing() and isinstance(is_causal, torch.Tensor): is_causal = is_causal.item()
-            attn_output_fp32 = gqa_sdpa(
-                query_states_fp32.contiguous(),
-                key_states_fp32.contiguous(),
-                value_states_fp32.contiguous(),
-                attn_mask_for_sdpa,
-                self.attention_dropout if self.training else 0.0,
-                is_causal,
-                getattr(self, "scaling", None),
-                getattr(self, "num_key_value_groups", 1) or 1,
-            )
+            attn_output_fp32 = None
+            # A packed row runs one SDPA per document instead of one over its dense (T, T) block-causal mask.
+            if (
+                kwargs.get("packed_seq_lengths", None) is not None
+                and attn_mask_for_sdpa is not None
+                and not (self.training and self.attention_dropout)
+                and getattr(self, "is_causal", True)
+                and packed_documents
+            ):
+                attn_output_fp32 = packed_document_sdpa(
+                    query_states_fp32,
+                    key_states_fp32,
+                    value_states_fp32,
+                    attn_mask_for_sdpa,
+                    kwargs["packed_seq_lengths"],
+                    getattr(self, "sliding_window", None),
+                    getattr(self, "scaling", None),
+                    getattr(self, "num_key_value_groups", 1) or 1,
+                )
+            if attn_output_fp32 is None:
+                attn_output_fp32 = gqa_sdpa(
+                    query_states_fp32.contiguous(),
+                    key_states_fp32.contiguous(),
+                    value_states_fp32.contiguous(),
+                    attn_mask_for_sdpa,
+                    self.attention_dropout if self.training else 0.0,
+                    is_causal,
+                    getattr(self, "scaling", None),
+                    getattr(self, "num_key_value_groups", 1) or 1,
+                )
             attn_weights = None # Defaulting to None
 
         # 7. Reshape and downcast for output projection.
