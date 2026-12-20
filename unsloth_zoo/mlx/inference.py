@@ -26446,7 +26446,7 @@ def _banded_call_sites(original, code):
         name = _source_expression(call.func) if isinstance(call, ast.Call) else None
         if isinstance(stmt, ast.Assign) and name == "banded_additive_mask":
             stmt.targets = [ast.Tuple(elts = [stmt.targets[0], ast.Name("proven", ast.Store())], ctx = ast.Store())]
-            call.args[:0] = [call.func]
+            call.args[:0] = [call.func, ast.Name("packed", ast.Load())]
             call.func = ast.Name("_banded_produce", ast.Load())
             sites.append(name)
         elif isinstance(stmt, ast.Return) and name == "mx.fast.scaled_dot_product_attention":
@@ -26465,6 +26465,7 @@ def _banded_call_sites(original, code):
 
 
 class _BandedProof(NamedTuple):
+    # Holds either the non-deferred proof inputs, or a deferred single-row mask recipe (proven or not) for join.
     offset: int
     rel: mx.array
     proj: mx.array
@@ -26472,6 +26473,9 @@ class _BandedProof(NamedTuple):
     extent: int
     left_padding: mx.array | None
     sinks: mx.array | None = None
+    size: int = 0
+    unmasked: bool = True
+    shape_ref: mx.array | None = None
 
 
 _RELATIVE_VERDICTS = {}
@@ -26499,21 +26503,23 @@ def _trace_probe(*arrays):
     return arrays[0]
 
 
-def _transformed(q, k, v, kwargs, *, check_untraced_grad = True):
-    """Whether grad, vjp, jvp, vmap, compile or export is tracing this call."""
-    arrays = (q, k, v)
-    for operand in (kwargs["mask"], kwargs.get("sinks")):
-        if isinstance(operand, mx.array):
-            arrays += (operand,)
+def _any_traced(*arrays):
     _TRACED.seen = False
     _trace_probe(*arrays)
     if _TRACED.seen:
         # A cold cache also runs the probe body once, including on a new thread.
         _TRACED.seen = False
         _trace_probe(*arrays)
-        if _TRACED.seen:
-            return True
-    if attention.mlx_setting("MLX_SDPA_VJP_FALLBACK", 0):
+    return _TRACED.seen
+
+
+def _transformed(q, k, v, kwargs, *, check_untraced_grad = True):
+    """Whether grad, vjp, jvp, vmap, compile or export is tracing this call."""
+    arrays = (q, k, v)
+    for operand in (kwargs["mask"], kwargs.get("sinks")):
+        if isinstance(operand, mx.array):
+            arrays += (operand,)
+    if _any_traced(*arrays) or attention.mlx_setting("MLX_SDPA_VJP_FALLBACK", 0):
         return True
     if not check_untraced_grad:
         return False
@@ -26741,29 +26747,47 @@ def _banded_attention_route(cls, language, producer):
                 and not layer.training and not mlx_training_patches_active()
                 and os.environ.get("UNSLOTH_MLX_PROVEN_BANDED_MASK", "1") != "0")
 
-    def produce(native, rel, proj, offset, size, sliding, extent, *, left_padding, shape_ref):
+    def produce(native, packed, rel, proj, offset, size, sliding, extent, *, left_padding, shape_ref):
         # A query before the last key has that key in its future. A query at the last key has key zero beyond the band,
         # or its self-key (dist=0) cannot be -inf when `rel` came from bounded clipping and `proj[:, 0]` is bounded.
         # That last case is sound for any row count but limited to single-row tiles: proving a multi-row tile would
         # move it onto the fused relative kernel, which is only verified bit-exact on the shapes it already serves.
         rel_bound = getattr(_BANDED_REL_STATE, "bound", None)
-        proven = (native is builder and language.mx is producer.mx is mx and producer._mask_v2_kernel is kernel
-                  and producer._rup is roundup and builder.__code__ is builder_code and roundup.__code__ is roundup_code
-                  and (mx.where, mx.arange, mx.array) == _BANDED_MASK_OPS and mx.default_device() == mx.gpu
-                  and mx.metal.is_available() and all(type(a) is mx.array for a in (rel, proj, shape_ref))
-                  and all(type(n) is int for n in (offset, size, sliding, extent))
-                  and rel.dtype in (mx.bfloat16, mx.float32) and rel.ndim == shape_ref.ndim == 4
-                  and proj.shape == (rel.shape[3], extent) and size == shape_ref.shape[2]
-                  and 0 < rel.shape[1] and 0 <= offset and offset + rel.shape[1] <= size < 2**31
-                  and 0 < extent < 2**31 and 0 <= sliding < 2**31
-                  and (left_padding is None or type(left_padding) is mx.array and left_padding.shape == (rel.shape[0],))
+        matched = (native is builder and language.mx is producer.mx is mx and producer._mask_v2_kernel is kernel
+                   and producer._rup is roundup and builder.__code__ is builder_code and roundup.__code__ is roundup_code
+                   and (mx.where, mx.arange, mx.array) == _BANDED_MASK_OPS and mx.default_device() == mx.gpu
+                   and mx.metal.is_available() and all(type(a) is mx.array for a in (rel, proj, shape_ref))
+                   and all(type(n) is int for n in (offset, size, sliding, extent))
+                   and rel.dtype in (mx.bfloat16, mx.float32) and rel.ndim == shape_ref.ndim == 4
+                   and proj.shape == (rel.shape[3], extent) and size == shape_ref.shape[2]
+                   and 0 < rel.shape[1] and 0 <= offset and offset + rel.shape[1] <= size < 2**31
+                   and 0 < extent < 2**31 and 0 <= sliding < 2**31
+                   and (left_padding is None or type(left_padding) is mx.array and left_padding.shape == (rel.shape[0],)))
+        proven = (matched
                   and (offset + rel.shape[1] < size or size - 1 >= (min(sliding, extent) if sliding else extent)
                        or (rel.shape[1] == 1 and rel_bound is not None
                            and _bounded_proj_col0(proj, rel.shape[3], extent, rel_bound))))
+        # Defer T=1 mask creation to join; packed caches skip join and pass mask straight to SDPA.
+        if (matched and not packed and rel.shape[1] == 1 and 0 < rel.shape[0] and 0 < rel.shape[2]
+                and 0 < rel.shape[3] <= attention._BANDED_MASK_T1_MAX_D_REL
+                and size < 2**31 - 1 and (left_padding is None or left_padding.dtype == mx.int32)):
+            return None, _BandedProof(offset, rel, proj, sliding, extent, left_padding,
+                                      size = size, unmasked = proven, shape_ref = shape_ref)
         result = native(rel, proj, offset, size, sliding, extent, left_padding = left_padding, shape_ref = shape_ref)
         return result, _BandedProof(offset, rel, proj, sliding, extent, left_padding) if proven else None
 
     def join(native, proven, columns, *, axis):
+        if columns[0] is None:
+            rel, proj, sink = proven.rel, proven.proj, columns[1] if len(columns) == 2 else None
+            if (native is _BANDED_CONCAT and axis in (-1, 3) and type(sink) is mx.array
+                    and sink.shape == (rel.shape[0], rel.shape[2], rel.shape[1], 1) and sink.dtype == rel.dtype
+                    and not _any_traced(*(a for a in (rel, proj, sink, proven.shape_ref, proven.left_padding) if a is not None))):
+                mask = attention.banded_mask_with_sink(rel, proj, sink, proven.offset, proven.size,
+                                                       proven.sliding, proven.extent, proven.left_padding)
+                return mask, proven._replace(sinks = sink) if proven.unmasked else None
+            raw = builder(rel, proj, proven.offset, proven.size, proven.sliding, proven.extent,
+                          left_padding = proven.left_padding, shape_ref = proven.shape_ref)
+            columns, proven = [raw, *columns[1:]], proven if proven.unmasked else None
         mask = native(columns, axis = axis)
         if proven and native is _BANDED_CONCAT and mask.dtype == columns[0].dtype:
             return mask, proven._replace(sinks = columns[1])
