@@ -3077,3 +3077,199 @@ def test_split_verify_transforms_use_stock(split_verify_env, tmp_path, T, S, win
         got, want = [mx.grad(lambda q: call(q, k, v, None).sum())(q) for call in (routed, stock)]
     assert mx.array_equal(got, want).item()
     assert not split_verify_env.calls
+
+
+@pytest.mark.parametrize("size,sliding,extent,opts", [
+    (255, 0, 8, {"heads": 6, "padding": (0, 260)}),
+    (256, 0, 8, {"heads": 6, "padding": (0, 261), "strided": True}),
+    (257, 0, 8, {"heads": 6, "padding": (3, 120)}),
+    (263, 0, 8, {"heads": 6, "padding": (0, 270), "strided": True}),
+    (264, 0, 8, {"heads": 6}),
+    (300, 0, 8, {"heads": 6, "dtype": mx.float32, "padding": (5, 305), "strided": True}),
+    (513, 0, 8, {"heads": 6}),
+    (519, 0, 8, {"heads": 6}),
+    (300, 260, 260, {"heads": 6, "padding": (0, 180)}),
+    (300, 260, 8, {"heads": 6, "padding": (10, 0)}),
+    (263, 8, 16, {"heads": 6}),
+    (260, 0, 8, {"heads": 6, "before": 5}),
+    (300, 0, 8, {"heads": 6, "d_rel": 17}),
+    (300, 0, 8, {"heads": 6, "d_rel": 32, "padding": (4, 150)}),
+    (10, 0, 4, {"heads": 1, "kv_heads": 1, "d_rel": 1, "padding": (2,)}),
+])
+def test_banded_mask_t1_matches_stock_mask_bitwise(size, sliding, extent, opts):
+    producer = pytest.importorskip("mlx_vlm.models.inkling.language")
+    from unsloth_zoo.mlx import attention
+
+    opts = dict(opts)
+    before = opts.pop("before", 0)
+    strided = bool(opts.get("strided", False))
+    _, k, _, rel, proj, sinks, sliding, extent, padding = _relative_operands(
+        1, size - 1, sliding, extent, head_dim = 32, d_rel = opts.pop("d_rel", 4), **opts)
+    if strided:
+        proj = mx.contiguous(proj.T).T
+        sinks = mx.contiguous(mx.concatenate([sinks, sinks + 1], axis = 1))[:, ::2]
+    offset = size - 1 - before
+    expected = mx.concatenate([
+        producer.banded_additive_mask(rel, proj, offset, size, sliding, extent,
+                                      left_padding = padding, shape_ref = k[:, :, :size]),
+        sinks,
+    ], axis = -1)
+    actual = attention.banded_mask_with_sink(rel, proj, sinks, offset, size, sliding, extent, padding)
+    mx.eval(actual, expected)
+    assert actual.shape == expected.shape and actual.dtype == expected.dtype
+    assert mx.array_equal(actual.view(mx.uint8), expected.view(mx.uint8)).item()
+
+
+def test_banded_mask_t1_fuses_sink_and_respects_fallbacks(banded_case, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from mlx_vlm.models.cache import QuantizedKVCache
+
+    case = banded_case
+    language, inference, attention = case.language, case.inference, case.attention
+    case.install()
+    layer = case.layer
+    layer.rel_proj = (0.3 * mx.random.normal((4, 8), key = mx.random.key(31))).astype(mx.bfloat16)
+    layer.sink_proj = lambda x: (0.4 * mx.random.normal((*x.shape[:2], layer.n_heads), key = mx.random.key(32))).astype(x.dtype)
+    base_heads = layer._prepare_heads
+    layer._prepare_heads = lambda x, k, v: (
+        *base_heads(x, k, v)[:3],
+        (0.3 * mx.random.normal((*x.shape[:2], layer.n_heads, 4), key = mx.random.key(41))).astype(x.dtype),
+    )
+
+    fused_calls = []
+    fused_fn = attention.banded_mask_with_sink
+    monkeypatch.setattr(attention, "banded_mask_with_sink", lambda *a: fused_calls.append(1) or fused_fn(*a))
+
+    def run(target, x, cache, *, expect_fused, expect_delegated, expect_guards):
+        expected = case.stock(target, x, cache)
+        fused_calls.clear(); case.delegates.clear(); case.guards.clear()
+        actual = target(x, cache = cache)
+        assert (len(fused_calls), len(case.delegates), len(case.guards)) == (expect_fused, expect_delegated, expect_guards)
+        assert actual.dtype == expected.dtype
+        assert mx.array_equal(actual.view(mx.uint8), expected.view(mx.uint8)).item()
+        return actual
+
+    with inference.proven_banded_attention(layer):
+        for size in (257, 263, 300):
+            run(layer, *case.inputs(size = size, tokens = 1), expect_fused = 1, expect_delegated = 1, expect_guards = 0)
+        run(layer, *case.inputs(size = 300, tokens = 1, dtype = mx.float32), expect_fused = 1, expect_delegated = 1, expect_guards = 0)
+        with monkeypatch.context() as patch:
+            patch.setattr(language, "_ATTENTION_TILE_BYTES", 2 * 2 * 15 * 2)
+            run(layer, *case.inputs(size = 14, tokens = 2), expect_fused = 2, expect_delegated = 2, expect_guards = 0)
+        # Clipped sliding T=1 (guard bypassed) and unproven sliding T=1 (guard active) both fuse mask+sink.
+        clipped = language.Attention(layer.config, 0)
+        clipped.set_dtype(mx.bfloat16)
+        clipped.rel_proj = mx.contiguous(layer.rel_proj[:, :clipped.rel_extent])
+        clipped.eval()
+        mx.eval(clipped.rel_proj)
+        with inference.proven_banded_attention(clipped):
+            run(clipped, *case.inputs(size = 4, tokens = 1, padding = None), expect_fused = 1, expect_delegated = 1, expect_guards = 0)
+        layer.sliding = 4
+        with monkeypatch.context() as patch:
+            patch.setattr(layer, "rel_proj", mx.ones((4, 8), mx.bfloat16))
+            patch.setattr(layer, "_prepare_heads", base_heads)
+            patch.setattr(layer, "sink_proj", lambda x: mx.full((*x.shape[:2], layer.n_heads), -mx.inf, x.dtype))
+            out = run(layer, *case.inputs(size = 4, tokens = 1, padding = None), expect_fused = 1, expect_delegated = 0, expect_guards = 1)
+            assert (out == 0).all().item()
+            # Unproven sliding T=1 hitting join's builder fallback must keep the SDPA guard active.
+            patch.setattr(layer, "sink_proj", lambda x: mx.full((*x.shape[:2], layer.n_heads), -mx.inf, mx.bfloat16))
+            out_fb = run(layer, *case.inputs(size = 4, tokens = 1, dtype = mx.float32, padding = None),
+                         expect_fused = 0, expect_delegated = 0, expect_guards = 1)
+            assert (out_fb == 0).all().item()
+        layer.sliding = 0
+        # Fallbacks: T>=2, packed cache, int64 padding, float16, mismatched sink dtype, replaced concat, d_rel>32, train, env switch.
+        run(layer, *case.inputs(size = 20, tokens = 2), expect_fused = 0, expect_delegated = 1, expect_guards = 0)
+        x_pack, _ = case.inputs(size = 1, tokens = 1, batch = 1, padding = None)
+        expected_pack = case.stock(layer, x_pack, (QuantizedKVCache(group_size = 32, bits = 8), None))
+        fused_calls.clear(); case.delegates.clear(); case.guards.clear()
+        actual_pack = layer(x_pack, cache = (QuantizedKVCache(group_size = 32, bits = 8), None))
+        assert (len(fused_calls), len(case.delegates), len(case.guards)) == (0, 0, 0)
+        assert mx.array_equal(actual_pack.view(mx.uint8), expected_pack.view(mx.uint8)).item()
+        x_pad, (c_pad, _) = case.inputs(size = 20, tokens = 1, padding = (1, 2))
+        c_pad.left_padding = c_pad.left_padding.astype(mx.int64)
+        run(layer, x_pad, (c_pad, None), expect_fused = 0, expect_delegated = 1, expect_guards = 0)
+        run(layer, *case.inputs(size = 20, tokens = 1, dtype = mx.float16), expect_fused = 0, expect_delegated = 0, expect_guards = 1)
+        with monkeypatch.context() as patch:
+            patch.setattr(layer, "sink_proj", lambda x: mx.ones((*x.shape[:2], layer.n_heads), mx.bfloat16))
+            run(layer, *case.inputs(size = 20, tokens = 1, dtype = mx.float32), expect_fused = 0, expect_delegated = 1, expect_guards = 0)
+        with monkeypatch.context() as patch:
+            cat = mx.concatenate
+            patch.setattr(mx, "concatenate", lambda cols, axis = 0: cat(cols, axis = axis))
+            run(layer, *case.inputs(size = 20, tokens = 1), expect_fused = 0, expect_delegated = 0, expect_guards = 1)
+        for d_rel, fused in ((32, 1), (33, 0)):
+            rel_layer = language.Attention(language.TextConfig.from_dict({**vars(layer.config), "d_rel": d_rel}), 5)
+            rel_layer.set_dtype(mx.bfloat16)
+            rel_layer.eval()
+            with inference.proven_banded_attention(rel_layer):
+                run(rel_layer, *case.inputs(size = 20, tokens = 1), expect_fused = fused, expect_delegated = 1, expect_guards = 0)
+        # Sink-only and key-only (shape_ref) transforms decline BM and match stock (same error type or bitwise output).
+        x1, c1 = case.inputs(size = 20, tokens = 1)
+        s1 = layer.sink_proj(x1)
+        k1 = mx.random.normal((2, 1, 20, 32), key = mx.random.key(81)).astype(mx.bfloat16)
+        v1 = mx.random.normal((2, 1, 20, 32), key = mx.random.key(82)).astype(mx.bfloat16)
+        mx.eval(x1, s1, k1, v1)
+        def through_s(s):
+            with monkeypatch.context() as patch:
+                patch.setattr(layer, "sink_proj", lambda _: s)
+                return layer(x1, cache = c1)
+        def through_k(ka):
+            return layer(x1, cache = (SimpleNamespace(left_padding = None, update_and_fetch = lambda k, v: (ka, v1)), None))
+        def eval_transform(fn):
+            try:
+                out = fn()
+                mx.eval(*out)
+                return None, out
+            except Exception as err:
+                return type(err), None
+        saved_s, saved_k = str(tmp_path / "bm_t1_s.mlxfn"), str(tmp_path / "bm_t1_k.mlxfn")
+        for fn in (
+            lambda: [mx.grad(lambda s: through_s(s).astype(mx.float32).sum())(s1)],
+            lambda: mx.jvp(through_s, [s1], [mx.ones_like(s1)])[1],
+            lambda: [mx.vmap(through_s)(mx.stack([s1, 2 * s1]))],
+            lambda: [mx.compile(through_s)(s1)],
+            lambda: (mx.export_function(saved_s, through_s, s1), mx.import_function(saved_s)(s1))[1],
+            lambda: [mx.grad(lambda ka: through_k(ka).astype(mx.float32).sum())(k1)],
+            lambda: [mx.vmap(through_k)(mx.stack([k1, 2 * k1]))],
+            lambda: [mx.compile(through_k)(k1)],
+            lambda: (mx.export_function(saved_k, through_k, k1), mx.import_function(saved_k)(k1))[1],
+        ):
+            fused_calls.clear()
+            got_err, got = eval_transform(fn)
+            assert not fused_calls
+            with monkeypatch.context() as patch:
+                patch.setenv("UNSLOTH_MLX_PROVEN_BANDED_MASK", "0")
+                ref_err, ref = eval_transform(fn)
+            assert got_err is ref_err
+            if ref_err is None:
+                assert all(mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item() for a, b in zip(got, ref))
+        layer.train()
+        run(layer, *case.inputs(size = 20, tokens = 1), expect_fused = 0, expect_delegated = 0, expect_guards = 1)
+        layer.eval()
+        with monkeypatch.context() as patch:
+            patch.setenv("UNSLOTH_MLX_PROVEN_BANDED_MASK", "0")
+            run(layer, *case.inputs(size = 20, tokens = 1), expect_fused = 0, expect_delegated = 0, expect_guards = 1)
+    run(layer, *case.inputs(size = 20, tokens = 1), expect_fused = 0, expect_delegated = 0, expect_guards = 1)
+
+
+def test_banded_mask_t1_trace_probe_primes_per_thread():
+    import threading
+    from unsloth_zoo.mlx import inference
+
+    sample = (mx.zeros((1, 1, 1, 1, 1), mx.int16),)
+    mx.eval(*sample)
+    first_done = threading.Event()
+    results = []
+
+    def worker(wait):
+        if wait:
+            first_done.wait()
+        results.append(inference._any_traced(*sample))
+        if not wait:
+            first_done.set()
+
+    threads = [threading.Thread(target = worker, args = (wait,)) for wait in (False, True)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert results == [False, False]
