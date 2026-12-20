@@ -147,7 +147,14 @@ def test_chunked_orpo_matches_trl_full_logits(tmp_path, monkeypatch, dtype, bf16
 
 
 def _fp64_oracle_grads(trainer, model, stock):
-    """fp64 grads of TRL's full-logits ORPO loss, and a float32 summation error bound (Higham & Mary 2019, Thm 3.1)."""
+    """Gradients of TRL's full-logits ORPO loss in float64, and the float32 error bound for them.
+
+    The dominant float32 reduction in either path is the head backward dh = dlogits @ W, a length-V sum per element
+    (V = 151936 here; the others are over H = 8 hidden units or ~82 rows). Higham & Mary (SIAM J. Sci. Comput. 41(5),
+    2019, Thm 3.1): a length-n float32 sum has |error| <= lambda * sqrt(n) * u * sum|terms| (u = 2**-24, first order)
+    with probability >= 1 - 2n exp(-lambda**2 / 2); a union bound over the m elements of dh at failure probability
+    1e-3 gives lambda = sqrt(2 ln(2 n m / 1e-3)). sum|terms| / |dh| is kappa = max(|dlogits| @ |W|) / max|dh|, taken
+    from the float64 pass. Relative error of dh carries to the parameter gradients through the shared body backward."""
     import math
     head = _base_head(model)
     seen = {}
