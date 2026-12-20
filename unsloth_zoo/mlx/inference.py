@@ -16774,6 +16774,10 @@ def _draft_selector_kernel():
                     for (uint j = 1; j < TOP; ++j) if (scores[j] > scores[best]) best = j;
                     previous = ids[(b * LENGTH + p) * TOP + best];
                     path[b * LENGTH + p] = previous;
+                    if (SOFTCAP) {
+                        const float cap = as_type<float>(uint(SOFTCAP));
+                        for (uint j = 0; j < TOP; ++j) scores[j] = cap * metal::precise::tanh(scores[j] / cap);
+                    }
                     float denominator = 0.0f;
                     for (uint j = 0; j < TOP; ++j) denominator += exp(scores[j] - scores[best]);
                     confidence[b * LENGTH + p] = 1.0f / denominator;
@@ -16783,7 +16787,7 @@ def _draft_selector_kernel():
         """)
 
 
-def _draft_selector(selector, previous, hidden, candidates, unary):
+def _draft_selector(selector, previous, hidden, candidates, unary, softcap = None):
     pred, succ = selector.predecessor_codebook, selector.successor_codebook
     if (mx.default_device() != mx.gpu or selector.training or hidden.dtype not in _HALF
             or hidden.ndim != 3 or candidates.ndim != 3 or candidates.shape[:2] != hidden.shape[:2]
@@ -16799,7 +16803,8 @@ def _draft_selector(selector, previous, hidden, candidates, unary):
         return None
     path, confidence = _draft_selector_kernel()(
         inputs = [pred.weight, projected, succ.weight, unary, candidates, previous[:, 0, 0]],
-        template = [("T", hidden.dtype), ("TOP", candidates.shape[-1]), ("LENGTH", hidden.shape[1]), ("RANK", projected.shape[-1])],
+        template = [("T", hidden.dtype), ("TOP", candidates.shape[-1]), ("LENGTH", hidden.shape[1]), ("RANK", projected.shape[-1]),
+                    ("SOFTCAP", 0 if softcap is None else struct.unpack("<i", struct.pack("<f", softcap))[0])],
         grid = (32 * candidates.shape[-1] * hidden.shape[0], 1, 1), threadgroup = (32 * candidates.shape[-1], 1, 1),
         output_shapes = [hidden.shape[:2], hidden.shape[:2]], output_dtypes = [candidates.dtype, mx.float32])
     if selector.__dict__.get("_unsloth_wants_confidence"):
@@ -16843,8 +16848,8 @@ def _candidate_scores(predecessors, hidden, successors, unary):
 
 
 @mx.compile
-def _candidate_walk(predecessors, hidden, successors, unary, candidates, with_confidence = False):
-    # The greedy walk over the edge tables.
+def _candidate_walk(predecessors, hidden, successors, unary, candidates, with_confidence = False, softcap = None):
+    # The greedy walk over the edge tables; a softcap, monotone, changes only the confidences.
     scores = _candidate_scores(predecessors, hidden, successors, unary)
     choice, path, confidence = mx.zeros((candidates.shape[0],), mx.int32), [], []
     for position in range(candidates.shape[1]):
@@ -16852,20 +16857,21 @@ def _candidate_walk(predecessors, hidden, successors, unary, candidates, with_co
         selected = mx.argmax(row, axis = -1)
         path.append(mx.take_along_axis(candidates[:, position], selected[:, None], axis = -1)[:, 0])
         if with_confidence:
-            confidence.append(mx.take_along_axis(mx.softmax(row.astype(mx.float32), axis = -1), selected[:, None], axis = -1)[:, 0])
+            row = row.astype(mx.float32) if softcap is None else softcap * mx.tanh(row.astype(mx.float32) / softcap)
+            confidence.append(mx.take_along_axis(mx.softmax(row, axis = -1), selected[:, None], axis = -1)[:, 0])
         choice = selected.astype(mx.int32)
     path = mx.stack(path, axis = 1)
     return (path, mx.stack(confidence, axis = 1)) if with_confidence else path
 
 
-def _selector_walk(selector, previous, hidden, candidates, unary):
+def _selector_walk(selector, previous, hidden, candidates, unary, softcap = None):
     """The selector's greedy walk; a selector asked for confidences also leaves each drafted position's probability."""
-    if (path := _draft_selector(selector, previous, hidden, candidates, unary)) is not None:
+    if (path := _draft_selector(selector, previous, hidden, candidates, unary, softcap)) is not None:
         return path
     tables = (selector.predecessor_codebook(previous), selector.hidden_projection(hidden),
               selector.successor_codebook(candidates), unary)
     if selector.__dict__.get("_unsloth_wants_confidence"):
-        path, selector.__dict__["_unsloth_confidence"] = _candidate_walk(*tables, candidates, True)
+        path, selector.__dict__["_unsloth_confidence"] = _candidate_walk(*tables, candidates, True, softcap)
         return path
     return _candidate_walk(*tables, candidates)
 
@@ -16887,11 +16893,15 @@ def _fused_dflash2_class(base):
         def select(self, hidden, logits, anchor_ids, sampler):
             if callable(getattr(sampler, "sample_proposal", None)) or not _fused_dflash2_serves(self):
                 return base.select(self, hidden, logits, anchor_ids, sampler)
+            if (corrected := _corrected_selection(self, hidden)) is not None:
+                logits, softcap = corrected
+            else:
+                softcap = None
             candidates = _top_candidates(logits, self.top_k)
             # Position 0 follows the anchor, each later one every candidate before it.
             previous = mx.concatenate([mx.broadcast_to(anchor_ids.reshape(-1, 1, 1), (candidates.shape[0], 1, self.top_k)),
                                        candidates[:, :-1]], axis = 1)
-            return _selector_walk(self, previous, hidden, candidates, mx.take_along_axis(logits, candidates, axis = -1))
+            return _selector_walk(self, previous, hidden, candidates, mx.take_along_axis(logits, candidates, axis = -1), softcap)
         return type(f"_Fused{base.__name__}", (base,), {"select": select, "_unsloth_fused_native": base})
 
     def prepare(self, hidden):
@@ -16916,7 +16926,8 @@ def _fused_dflash2_class(base):
 def fused_drafter_ops(model) -> int:
     """Run a DFlash2 drafter's grouped dynamic convolutions and greedy candidate selection in a few kernels instead of
     hundreds; returns how many modules now do. Convolutions match mlx-vlm's bit for bit. Where its kernel serves, selection
-    sums edges in FP32 (lower max and mean edge error over live drafts; near ties may draft apart), else as mlx-vlm sums them."""
+    sums edges in FP32 (lower max and mean edge error over live drafts; near ties may draft apart), else as mlx-vlm sums them;
+    each over the after_correction logits while that softcap correction is active, else over stock's."""
     module = _loaded_module(_DFLASH2)
     bindings = _resolved_bindings(_DFLASH2_CONTRACT) if module is not None else None
     if bindings is None:
@@ -18442,8 +18453,12 @@ def _shared_vocabulary_class(base, bindings):
     project.func = ast.parse("self._unsloth_vocabulary_project", mode = "eval").body
     routed = _function_from_ast(native, tree)
 
+    def head(self):
+        # The projection `_logits` applies to the hidden states, or None where it falls back to the base's.
+        return self._unsloth_vocabulary_project if _bindings_intact(bindings) else None
+
     def logits(self, hidden):
-        return routed(self, hidden) if _bindings_intact(bindings) else base._logits(self, hidden)
+        return base._logits(self, hidden) if self._unsloth_vocabulary_head() is None else routed(self, hidden)
 
     def project(self, x):
         head = self.lm_head
@@ -18456,7 +18471,8 @@ def _shared_vocabulary_class(base, bindings):
         return head(x) if output is None else output
 
     return type(f"_SharedVocabulary{base.__name__}", (base,), {
-        "_logits": logits, "_unsloth_vocabulary_project": project, "_unsloth_vocabulary_native": base,
+        "_logits": logits, "_unsloth_vocabulary_head": head, "_unsloth_vocabulary_project": project,
+        "_unsloth_vocabulary_native": base,
     })
 
 
@@ -18479,6 +18495,52 @@ def share_drafter_vocabulary(model, target):
         model.lm_head = head
         model.__class__ = shared
         return True
+
+
+_CORRECTED_LINKS = ("_logits", "draft_block", "draft_batch")
+
+
+def _corrected_selection(selector, hidden):
+    # The drafter's raw head logits over the target's real vocabulary and its softcap, while the logits it hands this
+    # select are stock's: its class and that class's links as at load, no instance override, and this selector its own.
+    # The bindings alone guard a subclass whose `_logits` delegates to a rebound base.
+    record = selector.__dict__.get("_unsloth_selection_correction")
+    if record is None:
+        return None
+    model, owner, cls, links, rows, bindings = record[0](), record[1](), *record[2:]
+    softcap = getattr(getattr(model, "config", None), "final_logit_softcapping", None)
+    if (model is None or owner is not selector or model.candidate_selector is not selector or type(model) is not cls
+            or any(inspect.getattr_static(cls, name, None) is not link for name, link in zip(_CORRECTED_LINKS, links))
+            or any(name in vars(model) for name in _CORRECTED_LINKS) or not _bindings_intact(bindings)
+            or not isinstance(softcap, (float, int)) or not 0 < softcap < math.inf):
+        return None
+    project = getattr(model, "_unsloth_vocabulary_head", lambda: None)() or model.lm_head
+    logits = project(hidden) * model.config.output_multiplier
+    return (logits if rows is None else logits[..., :rows]), float(softcap)
+
+
+def correct_drafter_selection(model, target, mode) -> bool:
+    """A DFlash2 drafter whose config asks for `selector_softcap_mode: after_correction`, which mlx-vlm drops, selects
+    from its head's raw logits over the target's real vocabulary and caps unary plus edge; whether it now does. Its
+    `_logits` stay stock: the fused select recomputes the head from the hidden states it is given."""
+    module = _loaded_module(_DFLASH2)
+    selector = getattr(model, "candidate_selector", None)
+    softcap = getattr(getattr(model, "config", None), "final_logit_softcapping", None)
+    if (mode != "after_correction" or module is None
+            or vars(type(model)).get("_unsloth_vocabulary_native", type(model)) is not module.DFlash2DraftModel
+            or type(selector) is not _fused_dflash2_class(module.CandidateSelector)
+            or not isinstance(softcap, (float, int)) or not 0 < softcap < math.inf):
+        return False
+    # Without `_sparse_dflash2_bindings`' pins on MLX's quantized layers: this projects through the head's own call.
+    bindings = next(filter(None, (_resolved_bindings(contract, report = False) for contract in _SPARSE_DFLASH2_CONTRACTS)), None)
+    if bindings is None:
+        return False
+    from .utils import _kept_head_rows
+
+    rows = _kept_head_rows(target, model.config.vocab_size)
+    links = tuple(inspect.getattr_static(type(model), name, None) for name in _CORRECTED_LINKS)
+    selector.__dict__["_unsloth_selection_correction"] = (ref(model), ref(selector), type(model), links, rows, bindings)
+    return True
 
 
 def _sparse_head_shape(head):
