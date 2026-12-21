@@ -272,19 +272,60 @@ def test_glm_system_after_a_reply_is_masked():
     assert tok.decode([i for i, label in zip(ids, labels) if label != -100]) == "AONEATWO"
 
 
-@pytest.mark.parametrize("last_response_only", [False, True])
-def test_mistral_common_uses_native_chat_ids(last_response_only):
+@pytest.fixture
+def native_tokenizer():
     from types import SimpleNamespace
 
     tokenizer = _Tokenizer(("[OTHER]",))
     tokenizer.tokenizer = SimpleNamespace(instruct_tokenizer = object())
     tokenizer.eos_token_id = 2
-    tokenizer.all_special_tokens = ["</s>", "[INST]", "[/INST]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]"]
-    tokenizer.all_special_ids = [2, 3, 4, 7, 8]
+    tokenizer.all_special_tokens = ["</s>", "[INST]", "[/INST]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[TOOL_CALLS]"]
+    tokenizer.all_special_ids = [2, 3, 4, 7, 8, 9]
     tokenizer.added_tokens_decoder = None
+    return tokenizer
+
+
+@pytest.mark.parametrize("last_response_only", [False, True])
+def test_mistral_common_uses_native_chat_ids(native_tokenizer, last_response_only):
+    tokenizer = native_tokenizer
     mask = train_on_responses_only(None, tokenizer = tokenizer, return_function = True, last_response_only = last_response_only)
     row = [3, 101, 4, 102, 2, 7, 103, 8, 104, 2]
     expected = [-100] * 8 + [104, 2]
     if not last_response_only:
         expected[3:5] = [102, 2]
     assert mask({"input_ids": [row]})["labels"] == [expected]
+
+
+def test_native_exclusion_preserves_literal_text(native_tokenizer):
+    literal = native_tokenizer("[TOOL_CALLS]").input_ids
+    mask = train_on_responses_only(None, tokenizer = native_tokenizer, return_function = True,
+                                   mask_out_tokens = ["[TOOL_CALLS]"])
+    row = [3, 101, 4, 9, 102] + literal + [2]
+    assert mask({"input_ids": [row]})["labels"] == [[-100] * 4 + [102] + literal + [2]]
+
+
+def test_flexible_native_markers(native_tokenizer):
+    mask = train_on_responses_only(None, " [INST]", "[/INST] ", force_match = False,
+                                   tokenizer = native_tokenizer, return_function = True)
+    assert mask({"input_ids": [[3, 101, 4, 102, 2]]})["labels"] == [[-100] * 3 + [102, 2]]
+
+
+def test_native_processor_preserves_control_ids(native_tokenizer):
+    from types import SimpleNamespace
+
+    processor = SimpleNamespace(tokenizer = native_tokenizer, chat_template = "native",
+                                apply_chat_template = lambda *a, **kw: "[INST]Q[/INST]A")
+    mask = train_on_responses_only(None, tokenizer = processor, return_function = True)
+    assert mask({"input_ids": [[3, 101, 4, 102, 2]]})["labels"] == [[-100] * 3 + [102, 2]]
+
+
+def test_native_pretokenized_sft_preserves_wrapper(native_tokenizer):
+    from types import SimpleNamespace
+    from datasets import Dataset
+    from unsloth_zoo.dataset_utils import sft_prepare_dataset
+
+    native_tokenizer.pad = lambda *args: None
+    trainer = SimpleNamespace()
+    dataset = Dataset.from_dict({"input_ids": [[3, 101, 4, 102, 2]]})
+    sft_prepare_dataset(trainer, dataset, native_tokenizer, SimpleNamespace(max_length = 64), False, None, "train")
+    assert trainer.data_collator.tokenizer is native_tokenizer
