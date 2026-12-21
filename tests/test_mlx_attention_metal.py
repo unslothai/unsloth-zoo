@@ -661,6 +661,228 @@ def test_native_window_scope_owns_only_causal_unpadded_masks(fused_attention, mo
     assert [type(layer) for layer in model.layers] == layer_types
 
 
+@pytest.fixture
+def window_spy(fused_attention, monkeypatch):
+    """The fused wrapper, flagged as installed, over a spy recording each stock call's keyword arguments."""
+    from unsloth_zoo.mlx import attention
+    if "window_size" not in (fused_attention.__doc__ or "") or not mx.metal.is_available():
+        pytest.skip("requires MLX native window support")
+    calls = []
+    def spy(*args, **kwargs): calls.append(kwargs); return fused_attention(*args, **kwargs)
+    spy.__doc__ = fused_attention.__doc__
+    fused = attention.fused_sdpa_over(spy)
+    setattr(fused, attention._FUSED_PATCH_FLAG, True)
+    monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", fused)
+    return calls
+
+
+def _band_prefill(runtime, W=300, rows=1024, D=128, batch=1, before=437, decode_steps=0):
+    """Queries, the cache's keys and values, and the band mask the rotating cache builds for one prefill chunk."""
+    import importlib
+    cache = importlib.import_module(f"{runtime}.models.cache").RotatingKVCache(max_size=W)
+    q, k, v, k2, v2 = (mx.random.normal(shape, key=mx.random.key(i)).astype(mx.bfloat16) for i, shape in enumerate(
+        [(batch, 4, rows, D), (batch, 1, max(before, 1), D), (batch, 1, max(before, 1), D), (batch, 1, rows, D), (batch, 1, rows, D)]))
+    if before:
+        cache.update_and_fetch(k, v)
+    for i in range(decode_steps):   # one token at a time, wrapping the ring
+        cache.update_and_fetch(k[..., i:i + 1, :], v[..., i:i + 1, :])
+    mask = cache.make_mask(rows, window_size=W)
+    keys, values = cache.update_and_fetch(k2, v2)
+    assert mask.shape == (rows, keys.shape[-2]) and keys.shape[-2] == (W - 1 + rows if before else rows)
+    return q, keys, values, mask
+
+
+def _bitwise(a, b):
+    return mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)).item()
+
+
+_ACCEPTED_BANDS = {
+    "after_an_uneven_first_chunk": {},
+    "head_dim_256": {"D": 256},
+    "first_chunk_longer_than_the_window": {"before": 0},
+    "almost_full_window": {"W": 1023, "before": 0},
+    "after_the_ring_wraps": {"decode_steps": 200},
+    "window_as_wide_as_the_chunk": {"W": 2048, "rows": 2048, "before": 2048},
+    "shorter_last_chunk": {"W": 2048, "rows": 1602, "before": 4096},
+    # 2048 square rows: a geometry the training wrapper tiles, were the mask registered with it.
+    "under_another_threads_training_wrapper": {"rows": 2048, "before": 0},
+    "captured_by_a_compiled_closure": {},
+    "over_the_safe_mask_wrapper": {},
+}
+
+
+@pytest.mark.parametrize("runtime", ["mlx_vlm", "mlx_lm"])
+@pytest.mark.parametrize("case", list(_ACCEPTED_BANDS))
+def test_band_masks_take_the_native_window(window_spy, fused_attention, monkeypatch, runtime, case):
+    from unsloth_zoo.mlx import utils
+    geometry = {"W": 300, **_ACCEPTED_BANDS[case]}
+    q, keys, values, mask = _band_prefill(runtime, **geometry)
+    W, D = geometry["W"], q.shape[-1]
+    call = lambda: mx.fast.scaled_dot_product_attention(q, keys, values, scale=D ** -0.5, mask=mask)
+    if case == "under_another_threads_training_wrapper":
+        monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", utils._wrap_training_sdpa(mx.fast.scaled_dot_product_attention))
+    if case == "over_the_safe_mask_wrapper":   # a patched VLM load installs it first, then the fused wrapper on top
+        from unsloth_zoo.mlx import attention, compile as patches
+        monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", mx.fast.scaled_dot_product_attention.__wrapped__)
+        monkeypatch.setattr(mx.fast, "_unsloth_safe_sdpa_mask_patch", False, raising=False)
+        patches._install_safe_fused_sdpa_mask_patches()
+        fused = attention.fused_sdpa_over(mx.fast.scaled_dot_product_attention)
+        setattr(fused, attention._FUSED_PATCH_FLAG, True)
+        monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", fused)
+    if case == "captured_by_a_compiled_closure":   # read at trace time; the compiled function keeps that route
+        call = functools.partial(mx.compile(lambda x: mx.fast.scaled_dot_product_attention(x, keys, values, scale=D ** -0.5, mask=mask)), q)
+    got = call()
+    ordinary = fused_attention(q, keys, values, scale=D ** -0.5, mask=mask)
+    assert len(window_spy) == 1 and window_spy[0]["mask"] == "causal" and window_spy[0]["window_size"] == W
+    scores = (q.astype(mx.float32) * D ** -0.5) @ mx.repeat(keys.astype(mx.float32), 4, axis=1).swapaxes(-1, -2)
+    ref = mx.softmax(mx.where(mask, scores, -mx.inf), axis=-1, precise=True) @ mx.repeat(values.astype(mx.float32), 4, axis=1)
+    for reduce in (mx.max, mx.mean):
+        assert reduce(mx.abs(got.astype(mx.float32) - ref)).item() <= reduce(mx.abs(ordinary.astype(mx.float32) - ref)).item()
+    # Head dim 256 is held to the FP32 bar only, as the WindowMask route is: its masked kernel tiles differently.
+    assert nax.nax_available() or D != 128 or _bitwise(got, ordinary)
+    if case == "captured_by_a_compiled_closure":
+        assert _bitwise(call(), got) and len(window_spy) == 1
+
+
+def _edit(index, value):
+    def edit(mask):
+        mask[index] = value
+        return mask
+    return edit
+
+
+_REJECTED_BANDS = {
+    # Values that are no band: each keeps the last row, so the window read from it is still 300.
+    "first_allowed_key_cleared": {"mask": _edit((0, 0), False)},
+    "middle_allowed_key_cleared": {"mask": _edit((512, 299 + 512), False)},
+    "extra_key_before_the_window": {"mask": _edit((512, 0), True)},
+    "future_key": {"mask": _edit((0, 1322), True)},
+    "no_key_at_all": {"mask": mx.zeros_like},
+    "full_causal_mask": {"mask": lambda mask: mx.tril(mx.ones(mask.shape, mx.bool_), k=mask.shape[1] - mask.shape[0])},
+    "below_the_row_floor": {"geometry": {"rows": 1023}},
+    "head_dim_64": {"geometry": {"D": 64}},
+    "batched_left_padded_mask": {"geometry": {"batch": 2}},
+    "sinks": {},
+    "traced_mask": {},
+    "training": {},
+    "switched_off": {},
+}
+
+
+@pytest.mark.parametrize("runtime", ["mlx_vlm", "mlx_lm"])
+@pytest.mark.parametrize("case", list(_REJECTED_BANDS))
+def test_other_masks_keep_the_masked_kernel(window_spy, fused_attention, monkeypatch, runtime, case):
+    import importlib
+    from unsloth_zoo.mlx import utils
+    spec = _REJECTED_BANDS[case]
+    q, keys, values, mask = _band_prefill(runtime, **spec.get("geometry", {}))
+    D = q.shape[-1]
+    mask = spec.get("mask", lambda mask: mask)(mask)
+    if case == "batched_left_padded_mask":
+        mask = importlib.import_module(f"{runtime}.models.cache").create_causal_mask(
+            1024, 299, window_size=300, left_padding=mx.array([0, 3]))
+    monkeypatch.setattr(utils, "mlx_training_patches_active", lambda: case == "training")
+    if case == "switched_off":
+        monkeypatch.setenv("UNSLOTH_MLX_NATIVE_WINDOW", "0")
+    extra = {"sinks": mx.zeros((4,), mx.bfloat16)} if case == "sinks" else {}
+    call = lambda: mx.fast.scaled_dot_product_attention(q, keys, values, scale=D ** -0.5, mask=mask, **extra)
+    if case == "traced_mask":
+        call = lambda: mx.compile(lambda m: mx.fast.scaled_dot_product_attention(q, keys, values, scale=D ** -0.5, mask=m))(mask)
+    got = call()
+    assert "window_size" not in window_spy[-1]
+    if case == "no_key_at_all":
+        assert window_spy[-1]["mask"] is mask
+    else:
+        assert len(window_spy) == 1
+    assert _bitwise(got, fused_attention(q, keys, values, scale=D ** -0.5, mask=mask, **extra))
+
+
+@pytest.mark.parametrize("case", ["full_causal", "empty", "missing_final_key"])
+def test_non_band_endpoints_skip_the_scan(window_spy, monkeypatch, case):
+    from mlx_lm.models.cache import create_causal_mask
+
+    q, keys, values, band = _band_prefill("mlx_lm")
+    if case == "full_causal":
+        mask = create_causal_mask(q.shape[-2], keys.shape[-2] - q.shape[-2])
+    else:
+        mask = mx.zeros_like(band) if case == "empty" else band
+        mask[-1, -1] = False
+
+    def compare(*args, **kwargs):
+        pytest.fail("a rejected mask should bypass the full comparison")
+
+    monkeypatch.setattr(mx, "array_equal", compare)
+    mx.eval(mx.fast.scaled_dot_product_attention(q, keys, values, scale=128 ** -0.5, mask=mask))
+    assert window_spy[-1]["mask"] is mask
+
+
+def test_editing_a_materialized_mask_rechecks_its_endpoints(window_spy):
+    from mlx_lm.models.cache import create_causal_mask
+
+    q, keys, values, band = _band_prefill("mlx_lm")
+    causal = create_causal_mask(q.shape[-2], keys.shape[-2] - q.shape[-2])
+    mask = mx.stack((causal, ~causal), axis=-1)[..., 0]
+    mx.eval(mask)
+    call = lambda: mx.fast.scaled_dot_product_attention(q, keys, values, scale=128 ** -0.5, mask=mask)
+    call()
+    assert window_spy[-1]["mask"] is mask
+    mask[:, :] = band
+    call()
+    assert window_spy[-1]["window_size"] == 300
+    mask[-1, 0] = True
+    call()
+    assert window_spy[-1]["mask"] is mask
+
+
+def test_a_gradient_through_a_band_keeps_the_masked_kernel(window_spy, fused_attention):
+    q, keys, values, mask = _band_prefill("mlx_lm")
+    loss = lambda sdpa: lambda q, k, v: (sdpa(q, k, v, scale=128 ** -0.5, mask=mask).astype(mx.float32) ** 2).sum()
+    got = mx.grad(loss(mx.fast.scaled_dot_product_attention), argnums=(0, 1, 2))(q, keys, values)
+    want = mx.grad(loss(fused_attention), argnums=(0, 1, 2))(q, keys, values)
+    assert window_spy[0]["window_size"] == 300 and "window_size" not in window_spy[-1]
+    assert all(_bitwise(a, b) for a, b in zip(got, want))
+
+
+def test_a_mask_wider_than_its_keys_keeps_the_ordinary_error(window_spy):
+    q, keys, values, mask = _band_prefill("mlx_lm")
+    with pytest.raises(ValueError):
+        mx.fast.scaled_dot_product_attention(q, keys[..., 1:, :], values[..., 1:, :], scale=128 ** -0.5, mask=mask)
+    assert "window_size" not in window_spy[-1]
+
+
+def test_window_mask_descriptor_keeps_head_dim_256(window_spy):
+    from unsloth_zoo.mlx import attention
+    q, k, v = (mx.random.normal((1, 2, 1024, 128), key=mx.random.key(i)).astype(mx.bfloat16) for i in range(3))
+    rows, cols = mx.arange(1024)[:, None], mx.arange(1024)[None]
+    mask = (cols <= rows) & (cols > rows - 512)
+    mx.fast.scaled_dot_product_attention(q, k, v, scale=1.0, mask=attention.WindowMask(mask, 512))
+    assert window_spy[-1]["mask"] is mask
+
+
+def test_sliding_prefill_chunks_run_on_the_native_window(window_spy, monkeypatch):
+    language = pytest.importorskip("mlx_vlm.models.muse_glimmer.language")
+    from mlx_vlm.models.muse_glimmer.config import TextConfig
+    model = language.LanguageModel(TextConfig(
+        vocab_size=64, hidden_size=64, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4,
+        num_key_value_heads=1, head_dim=128, sliding_window=256, layer_types=["sliding_attention", "full_attention"]))
+    model.set_dtype(mx.bfloat16)
+    ids = mx.random.randint(0, 64, (1, 2624), key=mx.random.key(0))
+
+    def prefill(native):
+        monkeypatch.setenv("UNSLOTH_MLX_NATIVE_WINDOW", "1" if native else "0")
+        window_spy.clear()
+        cache = model.make_cache()
+        logits = [model(ids[:, start:stop], cache=cache).logits for start, stop in ((0, 1600), (1600, 2624))]
+        mx.eval(logits)
+        return logits, [call.get("window_size") for call in window_spy]
+
+    (native, windows), (ordinary, none) = prefill(True), prefill(False)
+    assert windows.count(256) == 2 and not any(none)   # the sliding layer, in both chunks
+    for got, want in zip(native, ordinary):
+        assert nax.nax_available() or mx.array_equal(got.view(mx.uint16), want.view(mx.uint16)).item()
+        assert _divergence(got, want) < MAX_DIVERGENCE
+
+
 def test_safe_sdpa_patch_installed_during_training_survives_its_release(monkeypatch):
     from unsloth_zoo.mlx import compile as patches, utils
     monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", mx.fast.scaled_dot_product_attention)
