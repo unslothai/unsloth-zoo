@@ -274,9 +274,10 @@ def test_glm_system_after_a_reply_is_masked():
 
 @pytest.mark.parametrize("last_response_only", [False, True])
 def test_mistral_common_uses_native_chat_ids(last_response_only):
+    from types import SimpleNamespace
+
     tokenizer = _Tokenizer(("[OTHER]",))
-    tokenizer.backend = "mistral_common"
-    tokenizer.tokenizer = object()
+    tokenizer.tokenizer = SimpleNamespace(instruct_tokenizer = object())
     tokenizer.eos_token_id = 2
     tokenizer.all_special_tokens = ["</s>", "[INST]", "[/INST]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]"]
     tokenizer.all_special_ids = [2, 3, 4, 7, 8]

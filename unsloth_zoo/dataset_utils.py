@@ -218,15 +218,16 @@ _SHORTENED_MARKERS = {}
 
 
 def _response_tokenizer(processor):
-    tok = processor
-    if getattr(tok, "backend", None) != "mistral_common" and type(tok).__name__ != "MistralCommonTokenizer":
-        tok = getattr(processor, "tokenizer", processor)
-    if getattr(tok, "backend", None) == "mistral_common":
+    inner = getattr(processor, "tokenizer", processor)
+    # The Mistral wrapper owns apply_chat_template. Its inner engine does not.
+    tok = processor if hasattr(inner, "instruct_tokenizer") else inner
+    instruct = getattr(getattr(tok, "tokenizer", None), "instruct_tokenizer", None)
+    if instruct is None:
+        return tok, {}
+    if hasattr(tok, "all_special_tokens"):
         return tok, dict(zip(tok.all_special_tokens, tok.all_special_ids))
-    if type(tok).__name__ == "MistralCommonTokenizer":
-        vocab = tok.tokenizer.instruct_tokenizer.tokenizer
-        return tok, {vocab.id_to_piece(i): i for i in vocab.special_ids}
-    return tok, {}
+    vocab = instruct.tokenizer
+    return tok, {vocab.id_to_piece(i): i for i in vocab.special_ids}
 
 
 def get_chat_template_parts(tokenizer, *, _contextual = None):
