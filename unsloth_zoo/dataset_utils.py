@@ -226,7 +226,6 @@ def get_chat_template_parts(tokenizer, *, _contextual = None):
     from os.path import commonprefix
 
     tok = tokenizer.tokenizer if hasattr(tokenizer, "tokenizer") else tokenizer
-    # A native renderer such as Qwen4 can work without a Jinja template.
     render_tok = tokenizer if getattr(tokenizer, "chat_template", None) is not None else tok
 
     # Sentinels survive Jinja |trim and never collide with real tokens
@@ -367,7 +366,6 @@ def get_chat_template_parts(tokenizer, *, _contextual = None):
             instruction_part = strip_lead(instr_gap, " ", "\t", eos)
 
     _first_user = full[:full.find(U)]
-    # The final assistant suffix can contain plain text as well as special tokens.
     suffix = full[full.rfind(A) + len(A):]
     if suffix.strip() and instr_gap.startswith(suffix):
         user_header = instr_gap[len(suffix):]
@@ -399,7 +397,6 @@ def get_chat_template_parts(tokenizer, *, _contextual = None):
         except Exception:
             pass
 
-    # Probe both inline reasoning and separate message fields.
     mt = re.search(r"<([^\s/>]+)>\s*</\1>\s*$", response_part) or \
          re.search(r"</([^\s/>]+)>\s*$", response_part)
     if mt and mt.start() > 0:
@@ -459,7 +456,6 @@ def get_chat_template_parts(tokenizer, *, _contextual = None):
             not instruction_part.startswith(asst_header):
             response_part = asst_header
 
-    # Validate shorter part headers on a rendered exchange. Harmony uses separate channels.
     if response_part != asst_header and response_part.startswith(asst_header) and "<|channel|>" not in response_part \
         and not getattr(_validating_parts, "on", False):
         _fn, _orig_response = "fnPROBE8w", response_part
@@ -1326,7 +1322,6 @@ def train_on_responses_only(
         ):
             if closing.strip() in token_ids or closing.strip() not in str(_template or ""):
                 continue
-            # Adjacent XML tags can merge into one token at either edge.
             prefix = tokenizer(opening, add_special_tokens = False).input_ids[:-1]
             tail = tokenizer(closing, add_special_tokens = False).input_ids[1:]
             if len(prefix) >= 3 and len(tail) >= 3:
@@ -1363,7 +1358,6 @@ def train_on_responses_only(
                     if all(x in _out for x in _sentinels): return _out[_out.find(_probe):]
             return ""
         _ins = instruction_part.strip()
-        # Some templates close the message with a different token than the document EOS.
         for closing in ("</assistant>", "<|end_of_msg|>"):
             if closing not in token_ids or closing not in str(_template):
                 continue
