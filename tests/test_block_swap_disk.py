@@ -58,14 +58,14 @@ def _spill_dir(tmp_path, monkeypatch):
 
 @pytest.mark.skipif(sys.platform != "win32" and not sys.platform.startswith("linux"),
                     reason = "requires the Linux or Windows disk backend")
-@pytest.mark.parametrize("room, expected", [(10, 0), (3.5, 2), (1.5, 4)])
-def test_revisit_load_spills_after_packing(monkeypatch, room, expected):
+@pytest.mark.parametrize("room, count, expected", [(10, 8, 0), (3.5, 4, 2), (1.5, 4, 4)])
+def test_revisit_load_spills_after_packing(monkeypatch, room, count, expected):
     from unsloth_zoo import integrated_device
 
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
-    layers = nn.ModuleList(nn.Linear(512, 512, bias = False) for _ in range(4)).requires_grad_(False)
+    layers = nn.ModuleList(nn.Linear(512, 512, bias = False) for _ in range(count)).requires_grad_(False)
     weights = [layer.weight.clone() for layer in layers]
-    for layer in layers:
+    for layer in layers[-4:]:
         _mod._spill_layer_weights(layer, set(), lambda n: n)
     monkeypatch.setattr(torch.cuda, "Stream", lambda **kw: None)
     monkeypatch.setattr(torch.cuda, "Event", lambda **kw: None)
@@ -74,12 +74,17 @@ def test_revisit_load_spills_after_packing(monkeypatch, room, expected):
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda i: type("Props", (), {"total_memory": 1}))
     monkeypatch.setattr(integrated_device, "device_is_integrated_part", lambda i: False)
     monkeypatch.setattr(BlockSwap, "_arm", lambda self, forward: None)
-    monkeypatch.setattr(_mod, "_can_register", lambda: False)
+    monkeypatch.setattr(_mod, "_can_register", lambda: True)
+    monkeypatch.setattr(_mod, "_Registered", lambda buf, n: n)
+    monkeypatch.setattr(_mod, "_host_swaps", lambda: True)
+    monkeypatch.setattr(integrated_device, "_windows_memory_status", lambda: None)
+    monkeypatch.setattr(_mod, "_pin_budget", lambda: 4 << 20)
     monkeypatch.setattr(_mod, "_host_free", lambda: (64 << 30, int(room * 2**20)))
     monkeypatch.setenv("UNSLOTH_DISABLE_PINNED_MEMORY", "1")
-    sw = BlockSwap(layers, 4, device = "cpu")
+    sw = BlockSwap(layers, count, device = "cpu")
     try:
         assert sw.disk_bytes() == expected * 2**20
+        assert sw.pinned_bytes == (count - expected) * 2**20
         assert (sw._disk_tier is None) == (expected == 0)
         assert all(torch.equal(b.host_views()[0], w) for b, w in zip(sw.blocks, weights))
     finally:

@@ -2732,11 +2732,11 @@ class BlockSwap:
 
     def _pin_blocks(self, bufs):
         global _PINNED_MEMORY_AVAILABLE
-        budget = _registration_budget(self.pinned_bytes + sum(buf.numel() for buf in bufs))
+        budget = _registration_budget(sum(buf.numel() for buf in bufs))
         for buf in bufs:
             if buf.numel() == 0:
                 continue
-            if self.pinned_bytes + buf.numel() > budget:
+            if buf.numel() > budget:
                 break
             try:
                 self._chunks.append(_Registered(buf, buf.numel()))
@@ -2744,6 +2744,7 @@ class BlockSwap:
                 _PINNED_MEMORY_AVAILABLE = False
                 break
             self.pinned_bytes += buf.numel()
+            budget -= buf.numel()
 
     def _pack_registered(self):
         # One exact-size pageable arena, page-locked in place up to the budget (cudaHostRegister).
