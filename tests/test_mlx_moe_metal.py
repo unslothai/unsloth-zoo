@@ -1912,7 +1912,7 @@ def test_grouped_fast_verify_blocks_through_32_rows_match_routed_kernels(bits, d
     tensors = tuple(map(fusion._projection_tensors, (mlp.gate_proj, mlp.up_proj, mlp.down_proj)))
     quant = lambda p: (p.group_size, p.bits, p.mode)
     with _routed_speculative(block):
-        experts = block._unsloth_moe_routed   # the verifier passes every row of a block at once
+        experts = block._unsloth_moe_routed
         for rows in (17, 32):
             x = mx.random.normal((rows, 1, 512)).astype(mx.bfloat16)
             inds = mx.argsort(mx.random.uniform(shape = (rows, 1, 32)), axis = -1)[..., :8].astype(mx.uint32)
@@ -1938,7 +1938,7 @@ def test_wide_grouped_gate_up_serves_fast_verify_blocks_with_each_routes_bits(bi
     with monkeypatch.context() as no_tensor_units:
         no_tensor_units.setattr(fusion, "_verify_nax_available", lambda: False)
         assert options(17, 4, 5, True) == (False, False, False)
-    assert options(32, 3, 5, True)[0] and not options(33, 3, 5, True)[0]   # half codes through 32 rows
+    assert options(32, 3, 5, True)[0] and not options(33, 3, 5, True)[0]
     mlp = _expert_block(vlm_qwen, (bits, "affine", 64), mx.bfloat16, down = down).switch_mlp
     tensors = tuple(map(fusion._projection_tensors, (mlp.gate_proj, mlp.up_proj, mlp.down_proj)))
     gate_up, launches = fusion._grouped_gate_up, []
