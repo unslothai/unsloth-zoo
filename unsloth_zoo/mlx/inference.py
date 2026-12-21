@@ -78,12 +78,16 @@ def _function_ast(function):
     return ast.parse(textwrap.dedent(inspect.getsource(function))).body[0]
 
 
+_UNPARSED_TARGET = r"(?:[^()\n]|\([^()\n]*\))+"
+
+
 @functools.cache
 def _ast_fingerprint(function):
-    # ast.unparse is version-stable once the 3.9/3.10 tuple parentheses are dropped; ast.dump is not.
+    # ast.unparse (after the normalizations below) is version-stable; ast.dump is not.
     source = ast.unparse(_function_ast(function))
-    source = re.sub(r"^(\s*)\(([^()\n]+)\) = ", r"\1\2 = ", source, flags = re.M)
-    source = re.sub(r"\bfor \(([^()\n]+)\) in ", r"for \1 in ", source)
+    source = re.sub(rf"^(\s*)\(({_UNPARSED_TARGET})\) = ", r"\1\2 = ", source, flags = re.M)
+    source = re.sub(rf"\bfor \(({_UNPARSED_TARGET})\) in ", r"for \1 in ", source)
+    source = re.sub(r"\blambda :", "lambda:", source)
     return hashlib.sha256(source.encode()).hexdigest()[:16]
 
 
@@ -23973,10 +23977,11 @@ def _known_banded_kernel(kernel):
         if kernel_node["name"] != "CustomKernel":
             return False
         _, source, _, *abi = kernel_node["arguments"]
-        source_hash = hashlib.sha256(source.encode()).hexdigest()
+        # mlx 0.33.0 spells template parameters into MLX's generated kernel name.
+        source_hash = hashlib.sha256(re.sub(r"\bcustom_kernel_\w+", "custom_kernel", source).encode()).hexdigest()
     except (TypeError, ValueError, RuntimeError, AttributeError, KeyError):
         return False
-    return (source_hash == "f3cb28d33cac17b3bc7782da6b6073a0c69b57b624f5429d40cb70acd72b36bc"
+    return (source_hash == "b2ebf395af40bd33230bbbc263d96a8035c44b4ba47ecf5154978a61a620b580"
             and abi == [8, 8, 1, 8, 8, 1, [(True, True, False), (False, True, False), (True, False, False),
                                            (False, False, False)], False, [], False, 0, 0])
 

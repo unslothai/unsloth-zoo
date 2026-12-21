@@ -1,6 +1,7 @@
 import contextlib
 from contextvars import ContextVar
 import functools
+from importlib import metadata
 import re
 import sys
 import time
@@ -440,9 +441,13 @@ def test_rows_sharing_a_prompt_prefill_it_once_and_decode_as_if_each_prefilled_i
         results = generate_batch(model, tokenizer, requests, defaults=GenerationDefaults(  # rows of a prompt join in waves
             max_tokens=12, share_prompt_prefill=share, prefill_batch_size=2, completion_batch_size=2))
         monkeypatch.undo()
-        return [result.token_ids for result in results], sum(width > 1 for width in widths), seen == dict(enumerate(rows))
-    (shared, prefills, own), (alone, _, _) = run(True), run(False)
-    assert shared == alone and prefills == 2 and own
+        return [result.token_ids for result in results], sum(width > 1 for width in widths), seen
+    (shared, prefills, seen), (alone, _, seen_alone) = run(True), run(False)
+    rows = [prompts[0]] * 3 + [prompts[1]] * 3
+    # mlx-lm 0.32.0+ passes the whole prompt to logits processors; 0.31.x passes only the last token.
+    whole = tuple(map(int, metadata.version("mlx-lm").split(".")[:2])) >= (0, 32)
+    assert shared == alone and prefills == 2 and seen == seen_alone == {
+        row: ids if whole else ids[-1:] for row, ids in enumerate(rows)}
 
 
 @metal_only

@@ -2104,6 +2104,21 @@ def test_the_row_invariant_attention_contract_takes_each_release_extract(tmp_pat
     assert inference._ast_fingerprint(module.BatchKVCache.extract) in accepted
 
 
+def test_contract_fingerprints_ignore_how_python_3_10_unparses(monkeypatch):
+    from unsloth_zoo.mlx import inference
+
+    texts = ("def f(x):\n    a, (b, c) = x\n    for i, (j, k) in x:\n        g = lambda: i",
+             "def f(x):\n    (a, (b, c)) = x\n    for (i, (j, k)) in x:\n        g = lambda : i",
+             "def f(x):\n    a, (b, c) = x\n    for i, (j, k) in x:\n        g = lambda: j")
+    fingerprints = []
+    for text in texts:
+        monkeypatch.setattr(inference.ast, "unparse", lambda node, text = text: text)
+        inference._ast_fingerprint.cache_clear()
+        fingerprints.append(inference._ast_fingerprint(test_contract_fingerprints_ignore_how_python_3_10_unparses))
+    inference._ast_fingerprint.cache_clear()
+    assert fingerprints[0] == fingerprints[1] != fingerprints[2]
+
+
 def test_a_gemma_batch_adds_no_bos_when_either_chat_template_writes_it():
     from unsloth_zoo.mlx.generate import vlm_batch_adds_special_tokens
 

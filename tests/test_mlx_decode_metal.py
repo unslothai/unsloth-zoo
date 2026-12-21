@@ -2057,7 +2057,8 @@ def test_qwen4_prefill_scope_steps_aside(reason, monkeypatch, caplog):
         for _ in range(2):
             _assert_same(hc(x), expected)
     assert patched == (reason in ("short", "differs", "wide", "sliced"))
-    assert ("differs from the version" in caplog.text) == (reason in ("body", "wrapped", "rebound"))
+    assert any("differs from the version" in r.getMessage() and not r.getMessage().startswith("mlx_lm.")
+               for r in caplog.records) == (reason in ("body", "wrapped", "rebound"))
     assert caplog.text.count("differs from mlx-vlm's") == (reason == "differs")
     assert type(hc) is cls
 
@@ -2145,14 +2146,18 @@ def test_qwen4_gdn_prefill_kernels_match_mlx_vlm_bitwise(dtype, activation, monk
             cf_ref, cf_got = cache_cls(2), cache_cls(2)
             yf_ref = mod(xf, cache = cf_ref)
             before = list(counts)
+            contract, = (c for spec, c in decode._GDN_PREFILL_SPECS
+                         if (spec.module, spec.cls_name) == (cls.__module__, cls.__name__))
+            fused = decode._resolved_bindings(contract, report = False) is not None
+            assert fused or cls.__module__.startswith("mlx_lm.")   # mlx-lm 0.31.x bodies predate the contracts
             with decode.fused_qwen4_prefill(mod):
-                assert hasattr(type(mod), "_unsloth_qwen4_prefill_native")
-                assert hasattr(type(mod.norm), "_unsloth_qwen4_prefill_native")
+                assert hasattr(type(mod), "_unsloth_qwen4_prefill_native") == fused
+                assert hasattr(type(mod.norm), "_unsloth_qwen4_prefill_native") == fused
                 yf_got = mod(xf, cache = cf_got)
                 yf_got2 = mod(xf, cache = cf_got)
             yf_ref2 = mod(xf, cache = cf_ref)
             mx.eval(yf_ref, yf_ref2, yf_got, yf_got2, cf_ref[0], cf_ref[1], cf_got[0], cf_got[1])
-            assert counts[0] >= before[0] + 2 and counts[1] >= before[1] + 2
+            assert (counts[0] >= before[0] + 2 and counts[1] >= before[1] + 2) == fused
             _assert_same((yf_got, yf_got2, cf_got[0], cf_got[1]), (yf_ref, yf_ref2, cf_ref[0], cf_ref[1]))
             assert type(mod) is cls
 
@@ -3202,7 +3207,7 @@ def test_padded_row_decode_matches_the_gather_fallback_bitwise(heads, kv_heads, 
     with decode.exact_padded_row_decode(_text_model(True)):
         gathers.clear()
         out = native._qwen3_5_left_padded_attention(queries, keys, values, cache = cache, scale = dim ** -0.5, mask = None)
-    assert not gathers
+    assert bool(gathers) == (heads // kv_heads > decode._vector_rows_limit())   # past it, the ragged kernel serves
     _equal(out, stock)
 
 
