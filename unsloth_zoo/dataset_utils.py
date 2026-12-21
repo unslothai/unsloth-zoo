@@ -1614,11 +1614,14 @@ def train_on_responses_only(
                 elif row[i] == A_first and turn_end is not None:
                     forged.add(i)
                     if i >= turn_end: continue
-                    # Keep an empty prefilled block. Otherwise prefer the last plausible closer.
                     if closer == j + 1: continue
-                    # Truncation can leave a quoted tag as the only closer in unfinished reasoning.
                     if i != j + 1 and (closer is not None or turn_end == len(row)) and _inline_closer(row, i): continue
-                    if closer is not None: forged.add(closer)
+                    if closer is not None:
+                        # A new <think> after the boundary starts an example in the answer.
+                        if think_id in row[closer + 1:i] and not _inline_closer(row, closer):
+                            turn_end = i
+                            continue
+                        forged.add(closer)
                     closer = i
                     forged.discard(i)
         for start, end in tool_ranges.items():
