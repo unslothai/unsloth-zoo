@@ -1330,7 +1330,11 @@ def train_on_responses_only(
             prefix = tokenizer(opening, add_special_tokens = False).input_ids[:-1]
             tail = tokenizer(closing, add_special_tokens = False).input_ids[1:]
             if len(prefix) >= 3 and len(tail) >= 3:
-                result_wrappers.append((prefix, tail))
+                joins = [tokenizer(closing + opening, add_special_tokens = False).input_ids[1:-1]]
+                if closing.endswith("\n\n"):
+                    joins.append(tokenizer(closing.rstrip() + opening, add_special_tokens = False).input_ids[1:-1])
+                merged = tokenizer(closing + "<", add_special_tokens = False).input_ids[1:]
+                result_wrappers.append((prefix, tail, joins, merged))
     # Harmony (gpt-oss): the auto-detected marker is the final channel, but a tool call
     # "<|start|>assistant to=functions.x ... <|call|>" is the model's output too.
     harmony_call = None
@@ -1933,23 +1937,24 @@ def train_on_responses_only(
 
             if result_wrappers:
                 row = input_ids if is_list else list(input_ids)
-                for _, end in spans.copy():
+                # A resumed answer can itself be a tool call. Each new span ends strictly later.
+                for _, end in spans:
                     if not end or row[end - 1] != eos_token_id:
                         continue
-                    match = next(((p, t) for p, t in result_wrappers if row[end:end+len(p)] == p), None)
+                    match = next((w for w in result_wrappers if row[end:end+len(w[0])] == w[0]), None)
                     if not match:
                         continue
-                    prefix, tail = match
+                    prefix, tail, joins, merged = match
                     limit = end
                     while limit < n and row[limit] not in resume_stop_ids:
                         limit += 1
-                    start = _find_run(row, tail, end + len(prefix), limit - len(tail) + 1)
+                    start = _after_tool_results(row, end + len(prefix), limit, tail, joins, merged)
                     if start < 0:
                         continue
                     if limit < n and row[limit] == eos_token_id:
                         limit += 1
-                    if start + len(tail) < limit:
-                        spans.append((start + len(tail), limit))
+                    if start < limit:
+                        spans.append((start, limit))
                 spans.sort()
 
             if not resume_ids: resume_id = None
@@ -3819,6 +3824,23 @@ def _z_function(s):
         if k + z[k] > r: l, r = k, k + z[k]
     return z
 pass
+
+
+def _after_tool_results(row, start, stop, tail, joins, merged):
+    while start < stop:
+        pos = _find_run(row, tail[:-1], start, stop - len(tail) + 1)
+        if pos < 0:
+            break
+        join = next((j for j in joins if j and pos + len(j) <= stop and row[pos:pos+len(j)] == j), None)
+        if join:
+            start = pos + len(join)
+        elif row[pos:pos+len(tail)] == tail:
+            return pos + len(tail)
+        elif len(merged) == len(tail) and row[pos:pos+len(merged)] == merged:
+            return pos + len(merged) - 1
+        else:
+            start = pos + 1
+    return -1
 
 
 def _find_run(seq, run, start, stop):
