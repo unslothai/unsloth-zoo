@@ -1021,6 +1021,23 @@ def test_create_pr_puts_the_tokenizer_in_the_model_pr():
     assert calls[1][1]["create_pr"] is False and calls[1][1]["revision"] == "refs/pr/7"
 
 
+@pytest.mark.parametrize("save_method", ["lora", "merged_16bit"])
+def test_saved_and_pushed_tokenizers_pad_left_and_training_keeps_right(monkeypatch, tmp_path, save_method):
+    from types import SimpleNamespace
+    from unsloth_zoo.cpu import loader
+    seen = []
+    tokenizer = SimpleNamespace(padding_side = "right")
+    tokenizer.save_pretrained = lambda directory: seen.append(tokenizer.padding_side)
+    tokenizer.push_to_hub = lambda repo, **kw: seen.append(tokenizer.padding_side)
+    model = SimpleNamespace(save_pretrained = lambda *a, **k: None, push_to_hub = lambda repo, **kw: None)
+    monkeypatch.setattr(loader, "_save_merged", lambda *a, **k: None)
+    loader.save_pretrained_merged(model, str(tmp_path), tokenizer, save_method = save_method)
+    loader.push_to_hub_merged(model, "user/repo", tokenizer, save_method = "lora")
+    # As the GPU save: batched generate() on the saved model needs left padding.
+    assert seen == ["left", "left"]
+    assert tokenizer.padding_side == "right"
+
+
 def test_gguf_imatrix_quants_fail_before_the_merge(monkeypatch, tmp_path):
     from unsloth_zoo.cpu import loader
     merged = []
