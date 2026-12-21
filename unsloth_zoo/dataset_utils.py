@@ -1196,6 +1196,10 @@ def train_on_responses_only(
             _detected_parts = (_detected[0].strip(), _detected[1].strip()) == (instruction_part.strip(), response_part.strip())
             if response_part.strip() == "</think>" and _detected[1].strip().endswith("<think>"):
                 header = _detected[1].strip().removesuffix("<think>").rstrip()
+                # Without eos_token or get_added_vocab the detected header can include the previous turn's EOS.
+                eos_id = getattr(tokenizer, "eos_token_id", None)
+                if eos_id is not None and not getattr(tokenizer, "eos_token", None):
+                    header = header.removeprefix(tokenizer.decode([eos_id])).lstrip()
                 reasoning_header = tokenizer(header, add_special_tokens = False).input_ids
         except Exception:
             pass
@@ -1569,8 +1573,10 @@ def train_on_responses_only(
         return blank
 
     def _inline_closer(row, i):
-        # Qwen4 trims both fields. A space next to </think> indicates a quote in the text.
-        return tokenizer.decode(row[i - 1:i])[-1:].isspace() or tokenizer.decode(row[i + 1:i + 2])[:1].isspace()
+        # Qwen4 trims both fields. Whitespace or paired quotes suggest a literal tag.
+        left = tokenizer.decode(row[i - 1:i])[-1:]
+        right = tokenizer.decode(row[i + 1:i + 2])[:1] if i + 1 < len(row) else ""
+        return left.isspace() or right.isspace() or (left in ("`", '"', "'") and right in (left, ""))
 
     def _forged_positions(row, tool_ranges):
         hits = []
@@ -1608,11 +1614,11 @@ def train_on_responses_only(
                 elif row[i] == A_first and turn_end is not None:
                     forged.add(i)
                     if i >= turn_end: continue
-                    # With multiple plausible closers, prefer masking through the last one.
-                    # An empty prefilled block already ended immediately after <think>.
-                    if closer is not None:
-                        if closer == j + 1 or _inline_closer(row, i): continue
-                        forged.add(closer)
+                    # Keep an empty prefilled block. Otherwise prefer the last plausible closer.
+                    if closer == j + 1: continue
+                    # Truncation can leave a quoted tag as the only closer in unfinished reasoning.
+                    if i != j + 1 and (closer is not None or turn_end == len(row)) and _inline_closer(row, i): continue
+                    if closer is not None: forged.add(closer)
                     closer = i
                     forged.discard(i)
         for start, end in tool_ranges.items():

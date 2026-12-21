@@ -243,11 +243,45 @@ def test_explicit_think_closer_quoted_in_reasoning_or_answer():
     for reason, answer in [
         ("The user asks about </think> and I need to check my notes.", "Four."),
         ("Checking", "Use </think> to close the tag."),
+        ("Checking", "Use `</think>` to close the tag."),
     ]:
         chat = [{"role": "assistant", "reasoning_content": reason, "content": answer}]
         ids = tok(tok.apply_chat_template(chat)).input_ids
         labels = mask({"input_ids": [ids]})["labels"][0]
         assert tok.decode([t for t in labels if t != -100]) == answer + "<|im_end|>"
+
+
+@pytest.mark.parametrize("quote", ["", "`", '"', "'"])
+def test_explicit_think_closer_truncated_before_or_after_real_marker(quote):
+    tok = _Qwen4Tokenizer()
+    mask = train_on_responses_only(
+        None, tokenizer = tok, return_function = True,
+        instruction_part = "<|im_start|>user\n", response_part = "</think>",
+    )
+    prefix = f"<|im_start|>assistant\n<think>The user asks about {quote}</think>{quote} so I should check my notes."
+    reasoning = tok(prefix).input_ids
+    # Cut the answer immediately after the literal tag, before any closing quote.
+    answer = f"Use {quote}</think>"
+    partial = tok(prefix + "</think>" + answer).input_ids
+    before, after = mask({"input_ids": [reasoning, partial]})["labels"]
+    assert before == [-100] * len(reasoning)
+    assert after == [-100] * (len(reasoning) + 1) + tok(answer).input_ids
+
+
+def test_explicit_think_closer_with_only_eos_id():
+    tok = _Qwen4Tokenizer()
+    tok.eos_token = tok.get_added_vocab = None
+    mask = train_on_responses_only(
+        None, tokenizer = tok, return_function = True,
+        instruction_part = "<|im_start|>user\n", response_part = "</think>",
+    )
+    chat = [
+        {"role": "user", "content": "Question"},
+        {"role": "assistant", "reasoning_content": "Checking", "content": "REAL"},
+    ]
+    ids = tok(tok.apply_chat_template(chat)).input_ids
+    labels = mask({"input_ids": [ids]})["labels"][0]
+    assert tok.decode([t for t in labels if t != -100]) == "REAL<|im_end|>"
 
 
 def test_explicit_think_closer_with_extra_whitespace_before_opener():
