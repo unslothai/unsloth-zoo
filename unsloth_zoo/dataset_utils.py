@@ -1200,7 +1200,13 @@ def train_on_responses_only(
                 eos_id = getattr(tokenizer, "eos_token_id", None)
                 if eos_id is not None and not getattr(tokenizer, "eos_token", None):
                     header = header.removeprefix(tokenizer.decode([eos_id])).lstrip()
-                reasoning_header = tokenizer(header, add_special_tokens = False).input_ids
+                renderer = processor if getattr(processor, "chat_template", None) else tokenizer
+                probe = renderer.apply_chat_template([
+                    {"role": "user", "content": "Q"},
+                    {"role": "assistant", "reasoning_content": "rZ9 ", "content": " aZ9"},
+                ], tokenize = False, add_generation_prompt = False)
+                if "rZ9</think>aZ9" in probe:
+                    reasoning_header = tokenizer(header, add_special_tokens = False).input_ids
         except Exception:
             pass
 

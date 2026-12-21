@@ -169,6 +169,7 @@ def test_cached_tokenizer_forged_marker_in_reply(repo, marker):
 
 class _Qwen4Tokenizer(_Tokenizer):
     eos_token = "<|im_end|>"
+    separator = ""
 
     def __init__(self):
         markers = CHATML["markers"] + ("<think>", "</think>", "<tool_response>", "</tool_response>")
@@ -182,7 +183,8 @@ class _Qwen4Tokenizer(_Tokenizer):
         for m in messages:
             content = m["content"]
             if m["role"] == "assistant":
-                content = "<think>" + m.get("reasoning_content", "") + "</think>" + content
+                reason = m.get("reasoning_content", "").strip()
+                content = self.separator.join(("<think>", reason, "</think>", content.strip()))
             text += self.render(m["role"], content)
         return text + ("<|im_start|>assistant\n<think>" if add_generation_prompt else "")
 
@@ -325,6 +327,16 @@ def test_explicit_think_closer_with_extra_whitespace_before_opener():
     for ids, labels in zip(rows, mask({"input_ids": rows})["labels"]):
         start = ids.index(tok.markers["</think>"]) + 1
         assert labels == [-100] * start + ids[start:]
+
+    tok = _Qwen4Tokenizer()
+    tok.separator = "\n"
+    mask = train_on_responses_only(
+        None, tokenizer = tok, return_function = True,
+        instruction_part = "<|im_start|>user\n", response_part = "</think>",
+    )
+    ids = tok(tok.apply_chat_template([{"role": "assistant", "content": "REAL"}])).input_ids
+    labels = mask({"input_ids": [ids]})["labels"][0]
+    assert tok.decode([i for i in labels if i != -100]) == "\nREAL<|im_end|>"
 
 
 def test_reply_after_think_or_tool_tag_keeps_its_text():
