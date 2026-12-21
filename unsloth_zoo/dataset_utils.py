@@ -1189,10 +1189,24 @@ def train_on_responses_only(
     pass
 
     _detected_parts = False
+    reasoning_header = []
     if not _auto_parts and not getattr(_validating_parts, "on", False):
         try:
             _detected = get_chat_template_parts(processor)
             _detected_parts = (_detected[0].strip(), _detected[1].strip()) == (instruction_part.strip(), response_part.strip())
+            if response_part.strip() == "</think>" and _detected[1].strip().endswith("<think>"):
+                header = _detected[1].strip().removesuffix("<think>").rstrip()
+                # Without eos_token or get_added_vocab the detected header can include the previous turn's EOS.
+                eos_id = getattr(tokenizer, "eos_token_id", None)
+                if eos_id is not None and not getattr(tokenizer, "eos_token", None):
+                    header = header.removeprefix(tokenizer.decode([eos_id])).lstrip()
+                renderer = processor if getattr(processor, "chat_template", None) else tokenizer
+                probe = renderer.apply_chat_template([
+                    {"role": "user", "content": "Q"},
+                    {"role": "assistant", "reasoning_content": "rZ9 ", "content": " aZ9"},
+                ], tokenize = False, add_generation_prompt = False)
+                if "rZ9</think>aZ9" in probe:
+                    reasoning_header = tokenizer(header, add_special_tokens = False).input_ids
         except Exception:
             pass
 
@@ -1467,9 +1481,16 @@ def train_on_responses_only(
 
     # Typed marker text tokenizes to the real special id and would end the reply early. A turn opens
     # only at row start or after a special token (blanks ok), never after text or inside a closed tool result.
+    candidates = {A_first, Q_first} | ({message_start[0]} if message_start else set()) | role_stop_ids
+    think_id = token_ids.get("<think>")
+    if reasoning_header and think_id is not None and A_first == token_ids.get("</think>") and A_first in special_ids:
+        # Even a short instruction_part ("user\n") needs the template's role opener to identify assistant turns.
+        candidates.add(reasoning_header[0])
+    else:
+        reasoning_header = []
     forged_openers, forged_anchor_ids, forged_filler = _forged_marker_rule(
         processor, tokenizer, special_ids, added_tokens,
-        {A_first, Q_first} | ({message_start[0]} if message_start else set()) | role_stop_ids,
+        candidates,
         boundary_first | {Q_first},
         set(A_must) | set(Q_must) | set(message_start),
         role_stops = role_stop_ids,
@@ -1546,6 +1567,9 @@ def train_on_responses_only(
         return brace
     forged_stop_ids = frozenset(inner_stop_ids) | frozenset(forged_openers)
     forged_blank = {}
+    check_think_closer = reasoning_header and A_first in forged_openers and reasoning_header[0] in forged_openers
+    think_marker = A_must + A_right if check_think_closer and force_match else A_must
+    turn_anchors = {bos_token_id, eos_token_id, getattr(tokenizer, "pad_token_id", None)}
 
     def _forged_is_blank(token):
         blank = forged_blank.get(token)
@@ -1555,7 +1579,7 @@ def train_on_responses_only(
             forged_blank[token] = blank
         return blank
 
-    def _forged_positions(row, tool_ranges):
+    def _forged_positions(row, tool_ranges, visible):
         hits = []
         for opener in forged_openers:
             i = -1
@@ -1565,14 +1589,68 @@ def train_on_responses_only(
                 hits.append(i)
         forged = set()
         for i in hits:
+            # A tool delimiter in a quoted log cannot introduce a real assistant turn.
+            anchors = turn_anchors if check_think_closer and row[i] == reasoning_header[0] else forged_anchor_ids
             k = i - 1
             while k >= 0:
                 token = row[k]
-                if token in forged_anchor_ids: break
+                if token in anchors: break
                 if not _forged_is_blank(token):
                     forged.add(i)
                     break
                 k -= 1
+        # Qwen4's special </think> can follow ordinary text, but only within assistant reasoning.
+        if check_think_closer:
+            turn_end = None
+            for i in sorted(hits):
+                if row[i] == reasoning_header[0]:
+                    if i in forged:
+                        continue
+                    turn_end, closer = i, None
+                    j = i + len(reasoning_header)
+                    if row[i:j] != reasoning_header:
+                        continue
+                    while j < len(row) and _forged_is_blank(row[j]):
+                        j += 1
+                    if j == len(row) or row[j] != think_id:
+                        continue
+                    try:
+                        turn_end = row.index(eos_token_id, j, visible)
+                    except ValueError:
+                        turn_end = visible
+                    cursor, depth, unquoted_outer = j + 1, 0, False
+                elif row[i] == A_first and turn_end is not None:
+                    forged.add(i)
+                    if i >= turn_end or row[i : i + len_A_must] != A_must:
+                        continue
+                    if closer == j + 1:
+                        continue
+                    after = i + len_A_must
+                    if len(think_marker) > len_A_must:
+                        if row[i : i + len(think_marker)] == think_marker:
+                            after = i + len(think_marker)
+                        elif closer is not None and row[closer : closer + len(think_marker)] == think_marker:
+                            continue
+                    depth += row[cursor:i].count(think_id)
+                    cursor = i + 1
+                    nested = depth > 0
+                    if nested:
+                        depth -= 1
+                    quoted = False
+                    if i != j + 1:
+                        # Qwen4 trims both fields. Matching quotes can still straddle the real delimiter.
+                        left = tokenizer.decode(row[i - 1:i])[-1:]
+                        right = tokenizer.decode(row[after:after + 1])[:1] if after < visible else ""
+                        if left.isspace() or right.isspace():
+                            continue
+                        quoted = left in ("`", '"', "'") and right in (left, "")
+                        if (quoted or nested) and (unquoted_outer or turn_end == visible):
+                            continue
+                    unquoted_outer = not (quoted or nested)
+                    if closer is not None:
+                        forged.add(closer)
+                    closer = i
+                    forged.discard(i)
         for start, end in tool_ranges.items():
             # A closed tool result is the tool's text: no turn starts or ends inside it.
             for stop_id in forged_stop_ids:
@@ -1630,6 +1708,15 @@ def train_on_responses_only(
         return result
     pass
 
+    def _row_attention(examples, r, n):
+        masks = examples.get("attention_mask")
+        if masks is None or getattr(masks, "ndim", 2) not in (1, 2) or r >= len(masks):
+            return None
+        mask = masks[r]
+        if hasattr(mask, "tolist"):
+            mask = mask.tolist()
+        return mask if isinstance(mask, (list, tuple)) and len(mask) == n else None
+
     def _mask_documents(examples):
         # Packed rows (TRL's seq_lengths): mask each document alone, as if unpacked.
         seq_lengths_ = examples.get("seq_lengths") if hasattr(examples, "get") else None
@@ -1641,7 +1728,7 @@ def train_on_responses_only(
         old_ = examples.get("labels")
         if old_ is not None and hasattr(old_, "tolist"):
             old_ = old_.tolist()
-        docs, doc_labels, splits = [], [], []
+        docs, doc_labels, splits, doc_masks = [], [], [], []
         for r, (row, lengths) in enumerate(zip(rows_, seq_lengths_)):
             # None: an unpacked row beside packed ones (concatenate_datasets fills the column).
             if lengths is None:
@@ -1650,13 +1737,18 @@ def train_on_responses_only(
             if sum(lengths) != len(row):
                 lengths = [len(row)]
             start = 0
+            mask = _row_attention(examples, r, len(row)) if check_think_closer else None
             for length in lengths:
                 docs.append(row[start : start + length])
+                if check_think_closer:
+                    doc_masks.append(None if mask is None else mask[start : start + length])
                 if old_ is not None:
                     doc_labels.append(None if old_[r] is None else old_[r][start : start + length])
                 start += length
             splits.append(len(lengths))
         batch = {"input_ids": docs}
+        if doc_masks:
+            batch["attention_mask"] = doc_masks
         if old_ is not None:
             batch["labels"] = doc_labels
         masked = _train_on_rows(batch)["labels"]
@@ -1693,7 +1785,7 @@ def train_on_responses_only(
             labels_ = [None]*len(input_ids_)
 
         all_labels = []
-        for input_ids, old_labels in zip(input_ids_, labels_):
+        for r, (input_ids, old_labels) in enumerate(zip(input_ids_, labels_)):
             # Ragged torch / numpy rows stay tensors / arrays; marker matching needs lists.
             if hasattr(input_ids, "tolist"): input_ids = input_ids.tolist()
             if hasattr(old_labels, "tolist"): old_labels = old_labels.tolist()
@@ -1705,7 +1797,13 @@ def train_on_responses_only(
             if forged_openers:
                 source_list = input_ids if type(input_ids) is list else list(input_ids)
                 if forged_tool_pairs: tool_ranges = _tool_ranges(source_list)
-                forged = _forged_positions(source_list, tool_ranges)
+                visible = n
+                if check_think_closer:
+                    mask = _row_attention(examples, r, n)
+                    if mask is not None:
+                        while visible and mask[visible - 1] == 0:
+                            visible -= 1
+                forged = _forged_positions(source_list, tool_ranges, visible)
                 if forged:
                     input_ids = list(input_ids)
                     for i in forged: input_ids[i] = forged_filler
