@@ -72,7 +72,7 @@ def test_pins_until_the_cap_then_goes_pageable(monkeypatch, gc_module, pin_reque
 
 
 @pytest.mark.usefixtures("checkpoint_streams")
-@pytest.mark.parametrize("cap", [0, 4, 6])
+@pytest.mark.parametrize("cap", [0, 16, 24])
 def test_legacy_cuda_checkpoint_reuses_compact_pinned_slots(gc_module, pin_requests, monkeypatch, cap):
     G = gc_module
     monkeypatch.setattr(G, "DEVICE_TYPE", "cuda")
@@ -84,7 +84,7 @@ def test_legacy_cuda_checkpoint_reuses_compact_pinned_slots(gc_module, pin_reque
     monkeypatch.setattr(G, "_synchronize_used_devices", lambda: None)
     monkeypatch.delenv("UNSLOTH_GC_PINNED_EXACT", raising = False)
     G.GC_PINNED_CAP = cap * MIB + 64
-    G.CPU_BUFFERS = [] if cap == 6 else [G._new_host_buffer(16, torch.float32)]
+    G.CPU_BUFFERS = [] if cap == 24 else [G._new_host_buffer(16, torch.float32)]
     pin_requests.clear()
     original = G._new_host_buffer
 
@@ -92,7 +92,7 @@ def test_legacy_cuda_checkpoint_reuses_compact_pinned_slots(gc_module, pin_reque
         assert tail() is None
         return original(numel, dtype)
 
-    for i, size in enumerate((5, 5, 3, 5, 6, 6, 8)):
+    for i, size in enumerate((20, 20, 12, 20, 24, 24, 32)):
         G.FIRST_PASS = True
         x = torch.randn(size, 256, 1024, requires_grad = True)
         if i == 4: monkeypatch.setattr(G, "_new_host_buffer", replace)
@@ -106,16 +106,16 @@ def test_legacy_cuda_checkpoint_reuses_compact_pinned_slots(gc_module, pin_reque
             assert slot.numel() == x.numel()
             break
         if i == 0:
-            assert G._storage_bytes(slot) == 4 * MIB
+            assert G._storage_bytes(slot) == 16 * MIB
             tail = weakref.ref(slot._gc_tail)
-            assert G._storage_bytes(tail()) == MIB
-            assert getattr(tail(), G.HOST_PINNED_ATTR) == (cap == 6)
-            assert sum(sum(blocks) for blocks in G._PINNED_LIVE.values()) == min(5, cap) * MIB
+            assert G._storage_bytes(tail()) == 4 * MIB
+            assert getattr(tail(), G.HOST_PINNED_ATTR) == (cap == 24)
+            assert sum(sum(blocks) for blocks in G._PINNED_LIVE.values()) == min(20, cap) * MIB
         elif i < 4:
             assert slot._gc_tail is tail()
         elif i == 4:
-            assert G._storage_bytes(slot._gc_tail) == 2 * MIB
-            assert getattr(slot._gc_tail, G.HOST_PINNED_ATTR) == (cap == 6)
+            assert G._storage_bytes(slot._gc_tail) == 8 * MIB
+            assert getattr(slot._gc_tail, G.HOST_PINNED_ATTR) == (cap == 24)
         else:
             assert not hasattr(slot, "_gc_tail")
     G._release_pool_pinned()

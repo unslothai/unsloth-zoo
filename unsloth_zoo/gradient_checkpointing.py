@@ -757,10 +757,10 @@ def _view_bytes_as(buffer, nbytes, dtype, shape):
 def _grow_slot(x, numel, dtype, arg):
     global _EXACT_OUTGROWN
     head = 1 << (numel.bit_length() - 1)
-    # Only split when two allocator blocks save at least 25% and flattening needs no GPU copy.
+    # Below 16 MiB the second transfer can noticeably slow down training.
     split = (
         DEVICE_TYPE == "cuda" and _TORCH_MINOR < (2, 14) and not torch.version.hip
-        and numel * dtype.itemsize > 4 << 20 and head < numel <= head + head // 2
+        and numel * dtype.itemsize > 16 << 20 and head < numel <= head + head // 2
         and (x is None or (x.numel() <= head and getattr(x, HOST_PINNED_ATTR, False)))
         and arg.is_contiguous() and not _host_alloc_settings_active()
         and os.environ.get("UNSLOTH_GC_PINNED_EXACT", "1") != "0"
