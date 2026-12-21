@@ -2452,17 +2452,25 @@ def test_a_prefill_chunk_charges_the_columns_its_media_was_spliced_into(spliced)
     assert [event.result for event in adapter._run_chunk([GenerationRequest(prompt = "p")], [0])] == [3 + spliced]
 
 
-@pytest.mark.parametrize("spliced, prefix", [(0, 0), (255, 0), (0, 2)])
-def test_a_speculative_row_charges_the_columns_its_media_was_spliced_into(spliced, prefix):
+@pytest.mark.parametrize("spliced, prefix, prepared", [(0, 0, False), (255, 0, False), (0, 2, True)])
+def test_a_speculative_row_charges_the_columns_its_media_was_spliced_into(spliced, prefix, prepared):
     import numpy as np
     from unsloth_zoo.mlx import generate
 
     adapter = _vlm_adapter()
     adapter.model.get_input_embeddings = _splicing_embeddings(spliced)
-    adapter._prompt_inputs = lambda rows: {"input_ids": np.array([[1, 2, 3]])}
+
+    class ProcessorIDs(np.ndarray):
+        def tolist(self):
+            pytest.fail("prompt admission must use a bulk host conversion")
+
+    ids = [7, 2, 9]
+    adapter._prompt_inputs = lambda rows: {"input_ids": np.array([ids]).view(ProcessorIDs)}
 
     def admit(model, pending, input_ids, *a, **k):
-        model.get_input_embeddings(input_ids)
+        assert pending.prompt == ids
+        np.testing.assert_array_equal(input_ids, [ids[prefix:]])
+        model.get_input_embeddings(np.asarray(input_ids))
         return types.SimpleNamespace(pending = 7, max_tokens = 1, cache = []), -0.1
 
     session = object.__new__(generate._SpeculativeBatchSession)
@@ -2470,7 +2478,8 @@ def test_a_speculative_row_charges_the_columns_its_media_was_spliced_into(splice
         adapter = adapter, speculative = types.SimpleNamespace(admit = admit),
         tokenizer = adapter.processor.tokenizer, stop_tokens = frozenset(), _next_row = 0,
         _pending = {}, _drawn = {}, _resume = lambda *a: prefix)
-    assert session.add(GenerationRequest(prompt = "abc")) == 0
+    request = GenerationRequest(prompt_token_ids = ids) if prepared else GenerationRequest(prompt = "abc")
+    assert session.add(request) == 0
     assert session._pending[0].prompt_token_count == 3 + spliced
 
 
