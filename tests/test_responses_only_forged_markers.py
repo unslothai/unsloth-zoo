@@ -248,6 +248,7 @@ def test_explicit_think_closer_quoted_in_reasoning_or_answer():
         ("Review <think>text</think>.", "Done."),
         ("Compare </think> and <think> in the prompt.", "Done."),
         ("Review <think>x</think>. Then review <think>y</think>.", "REAL"),
+        ("Review <think>x</think>. I should say 'yes'", "'yes'"),
     ]:
         chat = [{"role": "assistant", "reasoning_content": reason, "content": answer}]
         ids = tok(tok.apply_chat_template(chat)).input_ids

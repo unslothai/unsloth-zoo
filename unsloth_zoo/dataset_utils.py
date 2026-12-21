@@ -1640,7 +1640,7 @@ def train_on_responses_only(
                         depth -= 1
                         if turn_end == visible or (outer and not _inline_closer(row, closer, visible)):
                             continue
-                    if i != j + 1 and (closer is not None or turn_end == visible) and _inline_closer(row, i, visible):
+                    if i != j + 1 and (outer or turn_end == visible) and _inline_closer(row, i, visible):
                         continue
                     outer = not nested
                     if closer is not None:
