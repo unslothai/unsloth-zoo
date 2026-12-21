@@ -1562,6 +1562,7 @@ def train_on_responses_only(
     forged_stop_ids = frozenset(inner_stop_ids) | frozenset(forged_openers)
     forged_blank = {}
     check_think_closer = reasoning_header and A_first in forged_openers and reasoning_header[0] in forged_openers
+    think_marker = A_must + A_right if check_think_closer and force_match else A_must
     turn_anchors = {bos_token_id, eos_token_id, getattr(tokenizer, "pad_token_id", None)}
 
     def _forged_is_blank(token):
@@ -1603,29 +1604,47 @@ def train_on_responses_only(
             turn_end = None
             for i in sorted(hits):
                 if row[i] == reasoning_header[0]:
-                    if i in forged: continue
+                    if i in forged:
+                        continue
                     turn_end, closer = i, None
                     j = i + len(reasoning_header)
-                    if row[i:j] != reasoning_header: continue
-                    while j < len(row) and _forged_is_blank(row[j]): j += 1
-                    if j == len(row) or row[j] != think_id: continue
-                    try: turn_end = row.index(eos_token_id, j, visible)
-                    except ValueError: turn_end = visible
+                    if row[i:j] != reasoning_header:
+                        continue
+                    while j < len(row) and _forged_is_blank(row[j]):
+                        j += 1
+                    if j == len(row) or row[j] != think_id:
+                        continue
+                    try:
+                        turn_end = row.index(eos_token_id, j, visible)
+                    except ValueError:
+                        turn_end = visible
                     cursor, depth, outer = j + 1, 0, False
                 elif row[i] == A_first and turn_end is not None:
                     forged.add(i)
-                    if i >= turn_end: continue
-                    if closer == j + 1: continue
+                    if i >= turn_end or row[i : i + len_A_must] != A_must:
+                        continue
+                    if closer == j + 1:
+                        continue
+                    # BPE can make the requested trailing newlines optional.
+                    if (
+                        closer is not None and len(think_marker) > len_A_must
+                        and row[closer : closer + len(think_marker)] == think_marker
+                        and row[i : i + len(think_marker)] != think_marker
+                    ):
+                        continue
                     # Match literal pairs inside either field before choosing the outer closer.
                     depth += row[cursor:i].count(think_id)
                     cursor = i + 1
                     nested = depth > 0
                     if nested:
                         depth -= 1
-                        if turn_end == visible or (outer and not _inline_closer(row, closer, visible)): continue
-                    if i != j + 1 and (closer is not None or turn_end == visible) and _inline_closer(row, i, visible): continue
+                        if turn_end == visible or (outer and not _inline_closer(row, closer, visible)):
+                            continue
+                    if i != j + 1 and (closer is not None or turn_end == visible) and _inline_closer(row, i, visible):
+                        continue
                     outer = not nested
-                    if closer is not None: forged.add(closer)
+                    if closer is not None:
+                        forged.add(closer)
                     closer = i
                     forged.discard(i)
         for start, end in tool_ranges.items():
@@ -1687,9 +1706,11 @@ def train_on_responses_only(
 
     def _row_attention(examples, r, n):
         masks = examples.get("attention_mask")
-        if masks is None or getattr(masks, "ndim", 2) not in (1, 2) or r >= len(masks): return None
+        if masks is None or getattr(masks, "ndim", 2) not in (1, 2) or r >= len(masks):
+            return None
         mask = masks[r]
-        if hasattr(mask, "tolist"): mask = mask.tolist()
+        if hasattr(mask, "tolist"):
+            mask = mask.tolist()
         return mask if isinstance(mask, (list, tuple)) and len(mask) == n else None
 
     def _mask_documents(examples):
@@ -1722,7 +1743,8 @@ def train_on_responses_only(
                 start += length
             splits.append(len(lengths))
         batch = {"input_ids": docs}
-        if doc_masks: batch["attention_mask"] = doc_masks
+        if doc_masks:
+            batch["attention_mask"] = doc_masks
         if old_ is not None:
             batch["labels"] = doc_labels
         masked = _train_on_rows(batch)["labels"]
@@ -1775,7 +1797,8 @@ def train_on_responses_only(
                 if check_think_closer:
                     mask = _row_attention(examples, r, n)
                     if mask is not None:
-                        while visible and mask[visible - 1] == 0: visible -= 1
+                        while visible and mask[visible - 1] == 0:
+                            visible -= 1
                 forged = _forged_positions(source_list, tool_ranges, visible)
                 if forged:
                     input_ids = list(input_ids)

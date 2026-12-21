@@ -282,6 +282,19 @@ def test_explicit_think_closer_truncated_before_or_after_real_marker(quote):
     assert packed["labels"] == [labels[0] + after]
 
 
+def test_explicit_think_closer_with_required_newlines():
+    tok = _Qwen4Tokenizer()
+    mask = train_on_responses_only(
+        None, tokenizer = tok, return_function = True,
+        instruction_part = "<|im_start|>user\n", response_part = "</think>\n\n",
+    )
+    answer = "The closing tag is:</think>.<|im_end|>"
+    for reason in ("Checking.", "The opening tag is <think>"):
+        ids = tok(f"<|im_start|>assistant\n<think>{reason}</think>\n\n" + answer).input_ids
+        labels = mask({"input_ids": [ids]})["labels"][0]
+        assert tok.decode([i for i in labels if i != -100]) == answer
+
+
 def test_explicit_think_closer_with_only_eos_id():
     tok = _Qwen4Tokenizer()
     tok.eos_token = tok.get_added_vocab = None
