@@ -1897,8 +1897,7 @@ def test_grouped_codes_preserve_finite_exponents(gate_exp, down_exp, x_exp, spik
     _identical(fusion._grouped_routed(*args, True), expected)
 
 
-@pytest.mark.parametrize("bits, down", [(2, None), (3, None), (4, None), (5, None), (6, None), (8, None),
-                                        (3, (5, 64)), (4, (5, 64))])
+@pytest.mark.parametrize("bits, down", [(2, None), (3, None), (4, None), (5, None), (3, (5, 64)), (4, (5, 64))])
 def test_grouped_fast_verify_blocks_through_32_rows_match_routed_kernels(bits, down, monkeypatch):
     monkeypatch.setattr(fusion.nax, "_nax_gpu", lambda: True)
     monkeypatch.setattr(fusion.nax, "nax_available", lambda: True)
@@ -1910,7 +1909,7 @@ def test_grouped_fast_verify_blocks_through_32_rows_match_routed_kernels(bits, d
     monkeypatch.setattr(fusion, "_MOE_GROUPED_CHOICES", {})
     mlp = block.switch_mlp
     tensors = tuple(map(fusion._projection_tensors, (mlp.gate_proj, mlp.up_proj, mlp.down_proj)))
-    quant = lambda p: (p.group_size, p.bits, p.mode)
+    gate_quant, _, down_quant = fusion._projection_quants((mlp.gate_proj, mlp.up_proj, mlp.down_proj))
     with _routed_speculative(block):
         experts = block._unsloth_moe_routed
         for rows in (17, 32):
@@ -1918,8 +1917,8 @@ def test_grouped_fast_verify_blocks_through_32_rows_match_routed_kernels(bits, d
             inds = mx.argsort(mx.random.uniform(shape = (rows, 1, 32)), axis = -1)[..., :8].astype(mx.uint32)
             scores = mx.softmax(mx.random.normal(inds.shape), axis = -1).astype(mx.bfloat16)
             shared, s = mx.sigmoid(x[..., :1]), x * 0.5
-            activations = fusion._routed_gate_up(x, inds, *tensors[:2], *quant(mlp.gate_proj))
-            routed = fusion._routed_down(activations, inds, scores, shared, s, tensors[2], *quant(mlp.down_proj))
+            activations = fusion._routed_gate_up(x, inds, *tensors[:2], *gate_quant)
+            routed = fusion._routed_down(activations, inds, scores, shared, s, tensors[2], *down_quant)
             served.clear()
             _identical(experts(block, x, inds, scores, shared, s), routed)
             assert served and all(out is not None and any(options) for options, out in served)
@@ -1932,7 +1931,10 @@ def test_wide_grouped_gate_up_serves_fast_verify_blocks_with_each_routes_bits(bi
     options = fusion._grouped_verify_options
     down_bits = down[0] if down else bits
     assert [options(rows, bits, down_bits, True)[2] for rows in (6, 7, 8, 16, 17, 32, 33)] == [
-        False, True, True, True, True, True, False]
+        False, True, True, True, bits != 8, bits != 8, False]
+    assert options(16, 6, 6, True)[0]
+    for rows in (17, 32):
+        assert options(rows, 6, 6, True) == (False, False, False)
     assert not options(8, bits, bits, False)[2] and not options(8, 3, 5, True)[2]
     assert options(17, 4, 5, False) == (False, False, False)
     with monkeypatch.context() as no_tensor_units:
