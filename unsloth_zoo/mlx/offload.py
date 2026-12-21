@@ -15,7 +15,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Serves per-layer embedding tables and quantized MoE experts from checkpoint safetensors on disk; offload_ple replaces
-tables before the load evaluates anything; offloaded bytes never loaded, converted or written; plan_offload prices
+tables before the load evaluates anything; disk rows can be cached without conversion; plan_offload prices
 splits from safetensors headers first."""
 
 import contextlib
@@ -38,10 +38,14 @@ import threading
 import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor, wait
+from time import monotonic, sleep
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+
+from . import _memory
+from ._memory import _available, _cache_room
 
 logger = logging.getLogger(__name__)
 
@@ -395,7 +399,7 @@ class CheckpointTensors:
                 if uncached:
                     try:
                         fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
-                        fcntl.fcntl(fd, fcntl.F_RDAHEAD, 0)
+                        fcntl.fcntl(fd, _F_RDAHEAD, 0)
                     except (AttributeError, OSError) as error:
                         os.close(fd)
                         raise OSError(f"cannot read {path} uncached") from error
@@ -515,6 +519,7 @@ _madvise = None
 _ADVISED_READS = 32
 _MAPPED_READS = 128
 _F_RDADVISE = getattr(fcntl, "F_RDADVISE", 44)  # Darwin sys/fcntl.h
+_F_RDAHEAD = getattr(fcntl, "F_RDAHEAD", 45)  # CPython exposes the Darwin constant from 3.13.
 _RADVISORY = struct.Struct("qi4x")
 _CALIBRATION_ROWS, _CALIBRATION_WARM, _CALIBRATION_REPEATS, _CALIBRATION_GAP, _CALIBRATION_MARGIN = (64, 112), 16, 3, 0.01, 0.85
 
@@ -683,6 +688,213 @@ class _RowCache:
         self.small_advice = _SmallFieldAdvice()
 
 
+_RAM_CHUNK = 512 << 20
+_RAM_HYSTERESIS = 256 << 20
+_RAM_IDLE = 0.25
+_ram_caches = weakref.WeakSet()
+_ram_lock = threading.Lock()
+_ram_worker = None
+
+
+class _RamCache:
+    def __init__(self, tables):
+        self.tables = tables
+        self.width = tables[0].bytes(1)
+        self.step = _RAM_CHUNK // self.width
+        self.ends = np.cumsum([t.rows - t.resident for t in tables])
+        self.offsets = self.ends - [t.rows for t in tables]
+        self.total = int(self.ends[-1])
+        self.chunks = ()
+        self.copying = threading.Lock()
+        self.readers = set()
+        self.last = None
+        self.retry = self.watermark = 0
+        self.pressured = False
+
+    def gather(self, shard, local, views):
+        global _ram_worker
+        if self.last is None:
+            with _ram_lock:
+                _ram_caches.add(self)
+                if _ram_worker is None:
+                    try:
+                        worker = threading.Thread(target = _maintain_ram, name = "unsloth-ple-cache", daemon = True)
+                        worker.start()
+                    except (RuntimeError, MemoryError):
+                        return None
+                    _ram_worker = worker
+        self.last = monotonic()
+        if not self.chunks or not self.copying.acquire(blocking = False):
+            return None
+        try:
+            return self._copy(shard, local, views)
+        finally:
+            self.copying.release()
+
+    def finished(self, ticket):
+        if self.last is not None:
+            self.last = monotonic()
+        self.readers.remove(ticket)
+
+    def _copy(self, shard, local, views):
+        chunks = self.chunks
+        ids = self.offsets[shard] + local
+        groups, rows = np.divmod(ids, self.step)
+        for index, fields in enumerate(chunks):
+            at = np.flatnonzero(groups == index)
+            if at.size:
+                take = rows[at]
+                for view, field in zip(views, fields):
+                    view[at] = field[take]
+        return groups < len(chunks)
+
+    @property
+    def size(self):
+        return min(len(self.chunks) * self.step, self.total) * self.width
+
+    def next_chunk(self, used):
+        last = self.last
+        if last is None or self.readers or monotonic() < max(self.retry, last + _RAM_IDLE):
+            return None
+        start = len(self.chunks) * self.step
+        count = min(self.step, self.total - start)
+        if count <= 0 or count * self.width + _RAM_HYSTERESIS > _ram_room(used, floor = self.watermark):
+            return None
+        return _RamFill(self, start, count, used, last)
+
+
+class _RamFill(threading.Thread):
+    def __init__(self, cache, start, count, used, last):
+        super().__init__(name = "unsloth-ple-fill", daemon = True)
+        self.owner = weakref.ref(cache)
+        self.start_row, self.count, self.used = start, count, used
+        self.last, self.fields = last, None
+        self.nbytes = count * cache.width
+
+    def run(self):
+        try:
+            self.fields = self._read()
+        except (MemoryError, OSError):
+            logger.warning("Could not warm disk PLE rows", exc_info = True)
+            if (cache := self.owner()) is not None:
+                cache.retry = monotonic() + 30
+
+    def _read(self):
+        cache = self.owner()
+        if cache is None or self.last != cache.last:
+            return
+        start, count, width = self.start_row, self.count, cache.width
+        # malloc can retain gigabytes of discarded rows. Unmap each chunk on its last reader.
+        data = mmap.mmap(-1, self.nbytes, flags = mmap.MAP_PRIVATE)
+        fields, offset = [], 0
+        for field in cache.tables[0].fields:
+            fields.append(np.ndarray((count, field.row_bytes), np.uint8, buffer = data, offset = offset))
+            offset += count * field.row_bytes
+        done = 0
+        while done < count:
+            index = int(np.searchsorted(cache.ends, start + done, side = "right"))
+            row = start + done - int(cache.offsets[index])
+            table = cache.tables[index]
+            n = min(table.rows - row, count - done, (32 << 20) // width)
+            source, store = table.fields, table.store  # keep descriptors open without retaining resident prefixes
+            del cache, table
+            for field, buffer in zip(source, fields):
+                view = memoryview(buffer[done:done + n]).cast("B")
+                _pread_into(field.fd, view, field.offset + row * field.row_bytes, len(view))
+            done += n
+            cache = self.owner()
+            if cache is None or cache.last != self.last or _ram_room(self.used + done * width, (cache,), cache.watermark) < 0:
+                return
+        return fields
+
+    def publish(self, used):
+        cache = self.owner()
+        if (self.fields is not None and cache is not None and self.last == cache.last
+                and cache.size == self.start_row * cache.width and _ram_room(used + self.nbytes, (cache,), cache.watermark) >= 0):
+            cache.chunks += (self.fields,)
+            if self.start_row + self.count == cache.total:
+                logger.info("PLE RAM cache holds all %d disk rows (%d MiB)", cache.total, cache.size >> 20)
+            return self.nbytes
+        return 0
+
+
+def _ram_room(used, caches = (), floor = 0):
+    try:
+        available = _available()
+        if _memory._pressure_level() >= _memory._PRESSURE_WARN:
+            # Releasing our mappings can clear the warning without reducing competing demand.
+            for cache in caches:
+                cache.watermark = max(cache.watermark, available + (1 << 30))
+                cache.pressured = True
+            return -used
+        for cache in caches:
+            cache.pressured = False
+        return min(_cache_room() - used - _TRANSIENT_RESERVE, available - max(floor, _TRANSIENT_RESERVE))
+    except (RuntimeError, AttributeError, KeyError, OSError):
+        return -used
+
+
+def _balance_ram(caches, pending = None, *, reserving = False):
+    # Leave room for the fixed row cache and bitmaps as well as prefill transients.
+    used = sum(cache.size + (256 << 20) for cache in caches)
+    if reserving:
+        used += _RAM_CHUNK  # a fill may still be writing its mapping
+    if pending is not None:
+        if pending.is_alive():
+            used += pending.nbytes
+        else:
+            used += pending.publish(used)
+            pending = None
+    room = _ram_room(used, caches if pending or any(c.chunks or c.pressured for c in caches) else ())
+    if room < 0:
+        for cache in reversed(caches):
+            if not cache.copying.acquire(blocking = reserving):
+                continue
+            before = cache.size
+            try:
+                while cache.chunks and room < 0:
+                    size = cache.size
+                    cache.chunks = cache.chunks[:-1]
+                    room += size - cache.size
+            finally:
+                cache.copying.release()
+            if before != cache.size:
+                logger.info("PLE RAM cache reduced from %d to %d MiB", before >> 20, cache.size >> 20)
+        return pending
+    if pending is not None or reserving:
+        return pending
+    for cache in caches:
+        try:
+            if (fill := cache.next_chunk(used)) is not None:
+                fill.start()
+                return fill
+        except (RuntimeError, MemoryError):
+            cache.retry = monotonic() + 30
+
+
+def _reserve_ane_memory():
+    with _ram_lock:
+        if _ram_caches:
+            _balance_ram(list(_ram_caches), reserving = True)
+
+
+def _maintain_ram():
+    global _ram_worker
+    pending = None
+    while True:
+        with _ram_lock:
+            caches = list(_ram_caches)
+            if not caches and (pending is None or not pending.is_alive()):
+                _ram_worker = None
+                return
+            pending = _balance_ram(caches, pending)
+        del caches
+        if pending is None:
+            sleep(0.1)
+        else:
+            pending.join(0.1)
+
+
 def _plane_files(tables):
     planes = []
     for position in range(1, len(tables[0].fields)):
@@ -717,9 +929,12 @@ class DiskEmbedding(nn.Module):
                 for table, fd in zip(tables, fds):
                     table.fields[0].fd = fd
         object.__setattr__(self, "_cache", cache)
+        ram = _RamCache(tuple(tables)) if cache is not None else None
+        object.__setattr__(self, "_ram", ram)
         object.__setattr__(self, "_advised_decode", False)
         object.__setattr__(self, "_tree_reader", None)
         object.__setattr__(self, "_planes", None)
+        object.__setattr__(self, "_plane_start", 0)
         object.__setattr__(self, "_plane_files", None if cache is None else _plane_files(tables))
         self.dims = dims
         self.normalize_zero = normalize_zero
@@ -837,6 +1052,29 @@ class DiskEmbedding(nn.Module):
             table.seen[row >> 3] |= 1 << (row & 7)
 
     def _read_uncached(self, shard, local, views, decode = False, reader = None):
+        ram = self._ram
+        if ram is None:
+            return self._read_rows(shard, local, views, decode, reader)
+        ticket = object()
+        ram.readers.add(ticket)
+        collect = None
+        try:
+            collect = self._read_rows(shard, local, views, decode, reader)
+        finally:
+            if collect is None:
+                ram.finished(ticket)
+        if collect is not None:
+            def finish(abandon):
+                try:
+                    collect(abandon)
+                finally:
+                    ram.finished(ticket)
+            return finish
+
+    def _read_rows(self, shard, local, views, decode, reader):
+        cached = self._ram.gather(shard, local, views) if self._ram is not None else None
+        if cached is not None and cached.all():
+            return None if reader is None else lambda abandon: None
         cache, ids = self._cache, self._offsets[shard] + local
         slots = ((ids.astype(np.uint64) * np.uint64(0x9E3779B97F4A7C15)) >> np.uint64(64 - cache.bits)).astype(np.int64)
         ends = np.cumsum([field.row_bytes for field in self._tables[0].fields]).tolist()
@@ -846,6 +1084,8 @@ class DiskEmbedding(nn.Module):
                 at, rows = np.flatnonzero(hit), cache.rows[slots[hit]]
                 for view, start, end in zip(views, [0] + ends, ends):
                     view[at] = rows[:, start:end]
+        if cached is not None:
+            hit |= cached
         miss = np.flatnonzero(~hit)
         shards, rows = shard[miss], local[miss]
         if reader is not None:
@@ -871,6 +1111,7 @@ class DiskEmbedding(nn.Module):
         trial = None
         with cache.lock:
             warming = self._planes
+            plane_start = self._plane_start
             if miss.size and warming is None:
                 object.__setattr__(self, "_planes", _warm_planes(self._tables))
             if decode and not self._advised_decode and _SERIAL_READS < miss.size <= min(_SMALL_ADVICE_ROWS, _ADVISED_READS):
@@ -879,6 +1120,7 @@ class DiskEmbedding(nn.Module):
         # Warm planes are gathered here while the pool reads the codes: one pool job a row, not three.
         settled = warming if warming is not None and not warming.is_alive() else None
         here = (len(first) > 1 and settled is not None and settled.complete
+                and (not plane_start or shards.min() >= plane_start)
                 and _in_core(first[1].map, int(rows[0]), first[1].row_bytes))
         found = list(zip(miss.tolist(), shards.tolist(), rows.tolist()))
         limit = _MAPPED_READS if decode and self._advised_decode else _ADVISED_READS
@@ -917,12 +1159,15 @@ class DiskEmbedding(nn.Module):
     def _read_bulk(self, shards, rows, miss, views, settled):
         # Stream evicted scales and biases again when random faults could read half their pages.
         fields = self._tables[0].fields[1:]
-        size = sum(t.rows - t.resident for t in self._tables) * sum(f.row_bytes for f in fields)
+        start = int(shards.min())
+        tables = self._tables[start:]
+        size = sum(t.rows - t.resident for t in tables) * sum(f.row_bytes for f in fields)
         if size > 2 * miss.size * len(fields) * mmap.PAGESIZE:
             return False
         with self._cache.lock:
-            if self._planes is settled:
-                object.__setattr__(self, "_planes", _warm_planes(self._tables))
+            if self._planes is settled or start < self._plane_start:
+                object.__setattr__(self, "_planes", _warm_planes(tables))
+                object.__setattr__(self, "_plane_start", start)
             warmer = self._planes
         try:
             for index, row in zip(shards.tolist(), rows.tolist()):
