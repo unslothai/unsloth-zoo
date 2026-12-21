@@ -2107,8 +2107,8 @@ def test_the_row_invariant_attention_contract_takes_each_release_extract(tmp_pat
 def test_contract_fingerprints_ignore_how_python_3_10_unparses(monkeypatch):
     from unsloth_zoo.mlx import inference
 
-    texts = ("def f(x):\n    a, (b, c) = x\n    for i, (j, k) in x:\n        g = lambda: i",   # Python 3.11+
-             "def f(x):\n    (a, (b, c)) = x\n    for (i, (j, k)) in x:\n        g = lambda : i",   # Python 3.10
+    texts = ("def f(x):\n    a, (b, c) = x\n    for i, (j, k) in x:\n        g = lambda: i",
+             "def f(x):\n    (a, (b, c)) = x\n    for (i, (j, k)) in x:\n        g = lambda : i",
              "def f(x):\n    a, (b, c) = x\n    for i, (j, k) in x:\n        g = lambda: j")
     fingerprints = []
     for text in texts:
