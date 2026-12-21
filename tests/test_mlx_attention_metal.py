@@ -2525,6 +2525,9 @@ def split_verify_kernel():
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 @pytest.mark.parametrize("D,H,HKV", [(64, 16, 4), (128, 32, 2), (256, 16, 2)])
 def test_split_verify_attention_matches_fp32_and_per_row_window(split_verify_kernel, dtype, D, H, HKV):
+    if D == 128 and dtype == mx.bfloat16:
+        from unsloth_zoo.mlx import attention
+        attention.probe_split_tree_attention()
     split = split_verify_kernel
     scale = D ** -0.5
     cases = ((2, 65, 64, False, False), (4, 67, 64, True, True), (8, 71, 64, False, False),
