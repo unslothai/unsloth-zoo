@@ -1021,7 +1021,7 @@ def _skip_without_uncached_reads(tmp_path):
     fd = os.open(probe, os.O_RDONLY)
     try:
         fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
-        fcntl.fcntl(fd, fcntl.F_RDAHEAD, 0)
+        fcntl.fcntl(fd, getattr(fcntl, "F_RDAHEAD", 45), 0)
     except (AttributeError, OSError):
         pytest.skip("this file system cannot read uncached (F_NOCACHE)")
     finally:

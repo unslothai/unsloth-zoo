@@ -399,7 +399,7 @@ class CheckpointTensors:
                 if uncached:
                     try:
                         fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
-                        fcntl.fcntl(fd, fcntl.F_RDAHEAD, 0)
+                        fcntl.fcntl(fd, _F_RDAHEAD, 0)
                     except (AttributeError, OSError) as error:
                         os.close(fd)
                         raise OSError(f"cannot read {path} uncached") from error
@@ -519,6 +519,7 @@ _madvise = None
 _ADVISED_READS = 32
 _MAPPED_READS = 128
 _F_RDADVISE = getattr(fcntl, "F_RDADVISE", 44)  # Darwin sys/fcntl.h
+_F_RDAHEAD = getattr(fcntl, "F_RDAHEAD", 45)  # CPython exposes the Darwin constant from 3.13.
 _RADVISORY = struct.Struct("qi4x")
 _CALIBRATION_ROWS, _CALIBRATION_WARM, _CALIBRATION_REPEATS, _CALIBRATION_GAP, _CALIBRATION_MARGIN = (64, 112), 16, 3, 0.01, 0.85
 
