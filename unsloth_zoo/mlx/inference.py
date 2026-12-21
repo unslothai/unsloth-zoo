@@ -40,7 +40,7 @@ import struct
 import sys
 import textwrap
 import time
-from collections import deque
+from collections import deque, namedtuple
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -607,21 +607,28 @@ def _nvfp4_t1_kernels():
         return None
 
 
-@mx.compile
-def _nvfp4_compile_probe(arr):
-    _NVFP4_T1_TRACE.probe = True
-    return arr
+_COMPILE_PROBE_ARR = None
 
 
 def _nvfp4_compile_disabled():
-    arr = _nvfp4_t1_kernels().dummy
-    _NVFP4_T1_TRACE.probe = False
-    _nvfp4_compile_probe(arr)
-    if not _NVFP4_T1_TRACE.probe:
+    global _COMPILE_PROBE_ARR
+    if _COMPILE_PROBE_ARR is None:
+        _COMPILE_PROBE_ARR = mx.zeros((1,), mx.float32)
+    seen = False
+
+    def _probe(arr):
+        nonlocal seen
+        seen = True
+        return arr
+
+    # Ephemeral compiled wrapper so its native compile-cache entry is erased on return.
+    compiled = mx.compile(_probe)
+    compiled(_COMPILE_PROBE_ARR)
+    if not seen:
         return False
-    _NVFP4_T1_TRACE.probe = False
-    _nvfp4_compile_probe(arr)
-    return _NVFP4_T1_TRACE.probe
+    seen = False
+    compiled(_COMPILE_PROBE_ARR)
+    return seen
 
 
 def _nvfp4_t1_graph(spec):
@@ -760,6 +767,37 @@ def _nvfp4_proj_parts(proj, *, scaled, allow_training = False):
     return _NVFP4ProjParts(w, s, g, scale_name == "weight_global_scale", g.size == 1, ws[0], k, n)
 
 
+def _nvfp4_dual_spec(gate, up, dtype, k_size, top_k, scaled_type, idx_dtype, dummy):
+    is_scaled = scaled_type is not None
+    if is_scaled and (_native_type(gate) is not scaled_type or _native_type(up) is not scaled_type):
+        return None
+    gp = _nvfp4_proj_parts(gate, scaled = is_scaled)
+    up_p = _nvfp4_proj_parts(up, scaled = is_scaled) if gp is not None else None
+    if up_p is None or gp.k != up_p.k or gp.n != up_p.n or gp.experts != up_p.experts or k_size != gp.k:
+        return None
+    gg, ug = (gp.gscale, up_p.gscale) if is_scaled else (dummy, dummy)
+    spec = _NVFP4DualSpec(
+        dtype, gp.k, gp.n, top_k, is_scaled,
+        gp.inv, up_p.inv, gp.scalar, up_p.scalar, gg.size < 8, ug.size < 8, gg.dtype, ug.dtype, idx_dtype,
+    )
+    return spec, (gp.weight, gp.scales, up_p.weight, up_p.scales, gg, ug), gp.n
+
+
+def _nvfp4_down_spec(down, dtype, k_size, top_k, scaled_type, projection_type, idx_dtype, dummy):
+    down_type = _native_type(down)
+    down_scaled = scaled_type is not None and down_type is scaled_type
+    if not (down_scaled or down_type is projection_type):
+        return None
+    dp = _nvfp4_proj_parts(down, scaled = down_scaled)
+    if dp is None or k_size != dp.k:
+        return None
+    dg = dp.gscale if down_scaled else dummy
+    spec = _NVFP4DownSpec(
+        dtype, dp.k, dp.n, top_k, down_scaled, dp.inv, dp.scalar, dg.size < 8, dg.dtype, idx_dtype,
+    )
+    return spec, (dp.weight, dp.scales, dg)
+
+
 def _nvfp4_t1_forward(module, x, indices, projection_type, scaled_type = None, scaled_bindings = None):
     if scaled_type is not None and (scaled_bindings is None or not _bindings_intact(scaled_bindings)):
         return None
@@ -772,44 +810,31 @@ def _nvfp4_t1_forward(module, x, indices, projection_type, scaled_type = None, s
             or indices.dtype not in _NVFP4_IDX_DTYPES):
         return None
     gate, up, down = module.gate_proj, module.up_proj, module.down_proj
-    is_scaled = scaled_type is not None
-    if is_scaled and (_native_type(gate) is not scaled_type or _native_type(up) is not scaled_type):
-        return None
-    gp = _nvfp4_proj_parts(gate, scaled = is_scaled)
-    up_p = _nvfp4_proj_parts(up, scaled = is_scaled) if gp is not None else None
-    if up_p is None or gp.k != up_p.k or gp.n != up_p.n or gp.experts != up_p.experts or x.shape[2] != gp.k:
-        return None
     top_k, dummy = indices.shape[2], kernels.dummy
-    gg, ug = (gp.gscale, up_p.gscale) if is_scaled else (dummy, dummy)
-    dual_spec = _NVFP4DualSpec(
-        x.dtype, gp.k, gp.n, top_k, is_scaled,
-        gp.inv, up_p.inv, gp.scalar, up_p.scalar, gg.size < 8, ug.size < 8, gg.dtype, ug.dtype, indices.dtype,
-    )
+    dual_built = _nvfp4_dual_spec(gate, up, x.dtype, x.shape[2], top_k, scaled_type, indices.dtype, dummy)
+    if dual_built is None:
+        return None
+    dual_spec, dual_arrs, _ = dual_built
 
     def dual_stock():
         x4 = mx.expand_dims(x, (-2, -3))
         return gate(x4, indices, sorted_indices = False), up(x4, indices, sorted_indices = False)
 
-    dual = _nvfp4_t1_run(dual_spec, (x, gp.weight, gp.scales, up_p.weight, up_p.scales, gg, ug, indices), dual_stock)
+    dual = _nvfp4_t1_run(dual_spec, (x, *dual_arrs, indices), dual_stock)
     if dual is None:
         return None
     act = module.activation(dual[1], dual[0])
     out = None
-    if type(act) is mx.array and act.dtype in _NVFP4_ACT_DTYPES:
-        down_type = _native_type(down)
-        down_scaled = scaled_type is not None and down_type is scaled_type
-        if down_scaled or down_type is projection_type:
-            dp = _nvfp4_proj_parts(down, scaled = down_scaled)
-            if dp is not None and act.shape == (1, 1, top_k, 1, dp.k):
-                dg = dp.gscale if down_scaled else dummy
-                down_spec = _NVFP4DownSpec(
-                    act.dtype, dp.k, dp.n, top_k, down_scaled,
-                    dp.inv, dp.scalar, dg.size < 8, dg.dtype, indices.dtype,
-                )
-                out = _nvfp4_t1_run(
-                    down_spec, (act, dp.weight, dp.scales, dg, indices),
-                    lambda: down(act, indices, sorted_indices = False).squeeze(-2),
-                )
+    if type(act) is mx.array and act.dtype in _NVFP4_ACT_DTYPES and act.ndim == 5 and act.shape[:4] == (1, 1, top_k, 1):
+        down_built = _nvfp4_down_spec(
+            down, act.dtype, act.shape[4], top_k, scaled_type, projection_type, indices.dtype, dummy,
+        )
+        if down_built is not None:
+            down_spec, down_arrs = down_built
+            out = _nvfp4_t1_run(
+                down_spec, (act, *down_arrs, indices),
+                lambda: down(act, indices, sorted_indices = False).squeeze(-2),
+            )
     if out is not None:
         return out
     return down(act, indices, sorted_indices = False).squeeze(-2)
@@ -11888,16 +11913,22 @@ def _inkling_route_call(native, base):
     body = built["_unsloth_factory"](fused_route, fused_combine, fused_grouped)
     body.__defaults__ = defaults
 
+    def _call_ok():
+        return entry("__call__") is native and native.__code__ is code and native.__defaults__ is defaults
+
     def __call__(self, /, *args, **kwargs):
         owner = owners(id(self))
-        if (owner is not None and owner[0]() is self and owner[1] is type(self) and entry("__call__") is native
-                and native.__code__ is code and native.__defaults__ is defaults and not self.training):
+        if owner is not None and owner[0]() is self and owner[1] is type(self) and _call_ok() and not self.training:
             return body(self, *args, **kwargs)
         # Bind as stock `self(...)` would for an instance of `base`, a staticmethod or classmethod included.
         raw = next(vars(cls)["__call__"] for cls in base.__mro__ if "__call__" in vars(cls))
         bind = getattr(type(raw), "__get__", None)
         return (raw if bind is None else bind(raw, self, base))(*args, **kwargs)
 
+    __call__._unsloth_pins_ok = lambda: (
+        _call_ok() and namespace.get("_route") is route and route.__code__ is route_code
+        and combine_ok and namespace.get("_combine_routes") is combine and combine.__code__ is combine_code
+    )
     return __call__
 
 
@@ -24073,22 +24104,29 @@ def _fused_short_conv_class(base_cls, native_cls):
         _SHORT_CONV_FALLBACK_STATE, owners_get, tail_owners_get, compact_cls, orig_native_call,
     )
 
+    def _pins_ok(check_attrs = False):
+        for space, name, target in dict_pins:
+            if _DICT_GET(space, name) is not target:
+                return False
+        for space, name, target in cls_pins:
+            if space.get(name) is not target:
+                return False
+        for fn, code, defs in code_pins:
+            if (fn.__code__ is not code or fn.__defaults__ is not defs
+                    or fn.__kwdefaults__ is not None or fn.__closure__ is not None):
+                return False
+        if not check_attrs:
+            return True
+        nns = native_cls.__dict__
+        return ("conv" not in nns and "kernel_size" not in nns and "conv_idx" not in nns
+                and "weight" not in nn.Conv1d.__dict__ and patched.__dict__.get("__call__") is __call__)
+
     def __call__(self, /, *args, **kwargs):
         owner = owners_get(id(self))
         if (owner is None or owner.module is not self or type(self) is not patched or owner.patched is not patched
                 or env_get("UNSLOTH_MLX_FUSED_SHORT_CONV", "1") == "0"
-                or self.training or default_device() != gpu_device):
+                or self.training or default_device() != gpu_device or not _pins_ok()):
             return _fallback(self, *args, **kwargs)
-        for space, name, target in dict_pins:
-            if _DICT_GET(space, name) is not target:
-                return _fallback(self, *args, **kwargs)
-        for space, name, target in cls_pins:
-            if space.get(name) is not target:
-                return _fallback(self, *args, **kwargs)
-        for fn, code, defs in code_pins:
-            if (fn.__code__ is not code or fn.__defaults__ is not defs
-                    or fn.__kwdefaults__ is not None or fn.__closure__ is not None):
-                return _fallback(self, *args, **kwargs)
         nargs = len(args)
         if nargs == 3 and not kwargs:
             x, cache, mask = args
@@ -24197,7 +24235,7 @@ def _fused_short_conv_class(base_cls, native_cls):
         cache[idx] = outputs[1][:, -3:]
         return outputs[0]
 
-    patched = type("_FusedShortConv", (base_cls,), {"__call__": __call__})
+    patched = type("_FusedShortConv", (base_cls,), {"__call__": __call__, "_unsloth_pins_ok": staticmethod(lambda: _pins_ok(True))})
     fb_slot[:] = (patched, __call__)
     return patched
 
@@ -24483,22 +24521,29 @@ def _fused_dyn_conv_class(base_cls, native_cls):
         _DYN_CONV_FALLBACK_STATE, owners_get, tail_owners_get, compact_cls, orig_native_call,
     )
 
+    def _pins_ok(check_attrs = False):
+        for space, name, target in dict_pins:
+            if _DICT_GET(space, name, _CONV_MISSING) is not target:
+                return False
+        for space, name, target in cls_pins:
+            if space.get(name, _CONV_MISSING) is not target:
+                return False
+        for fn, code, defs in code_pins:
+            if (fn.__code__ is not code or fn.__defaults__ is not defs
+                    or fn.__kwdefaults__ is not None or fn.__closure__ is not None):
+                return False
+        if not check_attrs:
+            return True
+        return ("kernel_size" not in native_ns and "num_heads" not in native_ns
+                and "static_weight" not in native_ns and "weight_proj" not in native_ns
+                and "conv_idx" not in native_ns and patched.__dict__.get("__call__") is __call__)
+
     def __call__(self, /, *args, **kwargs):
         owner = owners_get(id(self))
         if (owner is None or owner.module is not self or type(self) is not patched or owner.patched is not patched
                 or env_get("UNSLOTH_MLX_FUSED_DYNAMIC_CONV", "1") == "0"
-                or self.training or default_device() != gpu_device or _SCOPED_MOE_TRACE.get()):
+                or self.training or default_device() != gpu_device or _SCOPED_MOE_TRACE.get() or not _pins_ok()):
             return _fallback(self, *args, **kwargs)
-        for space, name, target in dict_pins:
-            if _DICT_GET(space, name, _CONV_MISSING) is not target:
-                return _fallback(self, *args, **kwargs)
-        for space, name, target in cls_pins:
-            if space.get(name, _CONV_MISSING) is not target:
-                return _fallback(self, *args, **kwargs)
-        for fn, code, defs in code_pins:
-            if (fn.__code__ is not code or fn.__defaults__ is not defs
-                    or fn.__kwdefaults__ is not None or fn.__closure__ is not None):
-                return _fallback(self, *args, **kwargs)
         nargs = len(args)
         if nargs == 4 and not kwargs:
             x, dynamic_input, cache, mask = args
@@ -24665,7 +24710,7 @@ def _fused_dyn_conv_class(base_cls, native_cls):
         cache[idx] = outputs[1][:, -3:]
         return outputs[0]
 
-    patched = type("_FusedDynamicConv", (base_cls,), {"__call__": __call__})
+    patched = type("_FusedDynamicConv", (base_cls,), {"__call__": __call__, "_unsloth_pins_ok": staticmethod(lambda: _pins_ok(True))})
     fb_slot[:] = (patched, __call__)
     return patched
 
@@ -26106,7 +26151,9 @@ def _inkling2_layer_class(layer_base):
                 conv.advance(x.shape[1])
             return out
 
-        _INKLING2_LAYER_CLASSES[layer_base] = type("_FusedInkling2DecoderLayer", (layer_base,), {"__call__": fused_layer_call})
+        _INKLING2_LAYER_CLASSES[layer_base] = type("_FusedInkling2DecoderLayer", (layer_base,), {
+            "__call__": fused_layer_call, "_unsloth_layer_call": fused_layer_call,
+        })
     return _INKLING2_LAYER_CLASSES[layer_base]
 
 
@@ -26202,9 +26249,844 @@ def exact_inkling2_message_controller(model, *, _modules = None):
                          _INKLING2_MC_CONTRACT, "MessageController", _inkling2_mc_fusion, verify_stock = True):
         yield model
 _INKLING2_DECODE_SUBMIT_CONTRACT = {_INKLING2_LANGUAGE: {"TextModel.__call__": "8be327f5050339de"}}
+_INKLING2_COMPILE_CONTRACT = {_INKLING2_LANGUAGE: {"_softcapped_swiglu": "1528604139261e66"}}
+_INKLING2_COMPILE_PIN_SPEC = {
+    "mlx.nn.layers.linear": {
+        "Linear.__call__": "370500b0748add3e",
+        "QuantizedLinear.__call__": "ca5cafb6d038d955",
+    },
+    "mlx.nn.layers.normalization": {"RMSNorm.__call__": "db2a29e3c13e7ef9"},
+    _INKLING2_LANGUAGE: {
+        "SoftcappedSwiGLU.__call__": "618eeb0fc2d944de",
+        "Attention._project": "edb558bd551a3e43",
+        "Attention._gather_features": "cafffa3186e23088",
+    },
+    "mlx_vlm.models.switch_layers": {
+        "SwitchGLU.__call__": _MOE_SWITCH_GLU_CALLS["mlx_vlm.models.switch_layers"],
+        "SwitchGLU._combine": "fe6e29351fdc9b1e",
+        "SwitchLinear.__call__": "210e9c90475d2caf",
+        "QuantizedSwitchLinear.__call__": _QUANTIZED_SWITCH_CALLS,
+    },
+    "mlx_vlm.models.cache": {
+        "CacheList.__getitem__": "a36446becc3e56b5",
+        "AttentionSinkKVCache.update_and_fetch": "3f29a7738c191345",
+        "AttentionSinkKVCache.with_sink": "2d35c4c1e27aa3b1",
+        "AttentionSinkKVCache._temporal_order": "e3c6ee1f1711cfc3",
+        "ArraysCache.__getitem__": "9a891bb550d96dd2",
+        "ArraysCache.__setitem__": "b78c7b6d0b6aa031",
+        "ArraysCache.is_speculating": "5f92c9578db7c56e",
+        "ArraysCache.advance": "f636f00bee827a1f",
+        "ArraysCache.record_speculative_window": "5d1e2ca5ac5b2419",
+    },
+}
+_INKLING2_NVFP4_PIN_SPEC = {
+    "mlx_vlm.quantization.nvfp4": {
+        "ScaledQuantizedLinear.apply_scale": "a7006f525fe7cd8d",
+        "ScaledQuantizedLinear.global_scale": "747308774c0d685e",
+        "ScaledQuantizedSwitchLinear.__call__": "62650f5d3736cdbb",
+    },
+}
+# Fixed kernel dimensions: upstream `prepare_attention_heads` requires head_dim=128 and d_rel=16,
+# and the fused short/dynamic convolution kernels implement 4-tap convolutions.
+_INKLING2_HEAD_DIM = 128
+_INKLING2_D_REL = 16
+_INKLING2_CONV_KERNEL = 4
+_INKLING2_COMPILE_PINS = None
+_INKLING2_NVFP4_PINS = None
 _INKLING2_DECODE_SUBMIT_CADENCE = 4
 _INKLING2_DECODE_SUBMIT_LOCK = RLock()
 _INKLING2_DECODE_SUBMIT_CLASSES = {}
+_INKLING2_COMPILED_LOCK = RLock()
+_INKLING2_COMPILED_VERIFIED = {}
+_INKLING2_COMPILED_BUNDLES = {}
+_INKLING2_COMPILE_TRACE = local()
+_INKLING2_COMPILE_DISABLED_SEEN = False
+_MODULE_TRAINING_PROP = getattr(getattr(nn, "Module", None), "__dict__", {}).get("training")
+_NATIVE_RMS_NORM = getattr(getattr(mx, "fast", None), "rms_norm", None)
+_NB_FUNC_TYPE = type(getattr(mx, "add", None))
+_NATIVE_MX_OPS = tuple(
+    (name, getattr(mx, name))
+    for name in ("quantized_matmul", "gather_mm", "gather_qmm", "sigmoid", "tanh", "softmax",
+                 "stack", "split", "expand_dims", "arange", "log", "maximum", "contiguous", "concatenate",
+                 "zeros")
+    if hasattr(mx, name)
+)
+_NATIVE_MX_OK = (_NB_FUNC_TYPE.__name__ == "nb_func" and type(_NATIVE_RMS_NORM) is _NB_FUNC_TYPE
+                 and len(_NATIVE_MX_OPS) == 15 and all(type(fn) is _NB_FUNC_TYPE for _, fn in _NATIVE_MX_OPS))
+_ATTN_PROJ_NAMES = ("q_proj", "k_proj", "v_proj", "r_proj", "sink_proj", "gate_proj", "o_proj")
+
+
+_Inkling2VisitCfg = namedtuple("_Inkling2VisitCfg", (
+    "is_sliding", "is_boundary", "has_messages", "has_attn_in", "has_tau", "attn_norm_v", "mlp_norm_v", "mc_eps",
+    "rkey", "ckey", "hidden", "dtype", "n_heads", "n_kv", "in_eps", "post_eps", "qk_clip", "rel_clip", "rms_eps",
+    "gate_cap", "up_cap", "pre_specs", "post_specs",
+))
+_Inkling2PreW = namedtuple("_Inkling2PreW", ("aq", "nws", "mc_ws", "k", "v", "q", "r", "sink", "gate", "ck_w", "cv_w", "wpk", "wpv"))
+_Inkling2PostW = namedtuple("_Inkling2PostW", ("o", "aw", "mq", "post_nw", "mc_w", "pack", "up", "gate_sw", "down", "mw"))
+_Inkling2Visit = namedtuple("_Inkling2Visit", (
+    "cfg", "sig", "pre_w", "post_w", "attn", "slots", "gate_w", "e_bias", "q_scale", "rel_scale", "tau_floor", "tau_alpha",
+))
+
+
+def _inkling2_resolve_fn_pins(spec):
+    pins = []
+    for mod_name, attrs in spec.items():
+        mod = sys.modules.get(mod_name)
+        if mod is None:
+            return None
+        for path, expected in attrs.items():
+            owner, _, name = path.rpartition(".")
+            holder = _resolve_dotted(mod, owner) if owner else mod
+            ns = getattr(holder, "__dict__", None)
+            if ns is None:
+                return None
+            raw = ns.get(name)
+            fn = raw.__func__ if type(raw) is staticmethod else (raw.fget if type(raw) is property else raw)
+            if type(fn) is not FunctionType or hasattr(fn, "__wrapped__"):
+                return None
+            try:
+                accepted = (expected,) if isinstance(expected, str) else expected
+                if _ast_fingerprint(fn) not in accepted:
+                    return None
+            except (OSError, TypeError, SyntaxError):
+                return None
+            pins.append((ns, name, raw, fn, fn.__code__, fn.__defaults__, fn.__kwdefaults__, fn.__closure__))
+    return tuple(pins)
+
+
+def _inkling2_fn_pins_intact(pins):
+    for ns, name, raw, fn, code, defs, kwdefs, closure in pins:
+        if (ns.get(name) is not raw or fn.__code__ is not code or fn.__defaults__ is not defs
+                or fn.__kwdefaults__ is not kwdefs or fn.__closure__ is not closure):
+            return False
+    return True
+
+
+def _inkling2_proj_ok(p):
+    if "bias" in p:
+        return False
+    s = _DICT_GET(p, "scales")
+    if s is not None:
+        if type(s) is not mx.array:
+            return False
+        if s.dtype != mx.bfloat16 and not (s.dtype == mx.uint8 and getattr(p, "mode", None) in ("nvfp4", "mxfp8")):
+            return False
+        qb = _DICT_GET(p, "biases")
+        return qb is None or (type(qb) is mx.array and qb.dtype == mx.bfloat16)
+    w = _DICT_GET(p, "weight")
+    return type(w) is mx.array and w.dtype == mx.bfloat16
+
+
+def _inkling2_lin_ok(p, lin_ok_cache):
+    if not isinstance(p, nn.Module) or p._training or "lora_a" in p or "__call__" in vars(p):
+        return False
+    pt = type(p)
+    ok = lin_ok_cache.get(pt)
+    if ok is None:
+        ok = lin_ok_cache[pt] = (
+            pt in (nn.Linear, nn.QuantizedLinear)
+            or (issubclass(pt, nn.QuantizedLinear) and pt.__dict__.get("__module__") == __name__)
+        )
+    return ok and not (p.__dict__.get("_unsloth_lane_qmm") and not _lane_low(p, 1)) and _inkling2_proj_ok(p)
+
+
+def _inkling2_enter_compile(model, cache, x):
+    # Env switches, known SDPA dispatches, pinned functions, and layer classes are snapshotted once at forward entry.
+    if cache is None or type(x) is not mx.array or x.ndim != 3 or x.shape[1] != 1 or not _NATIVE_MX_OK:
+        return None
+    global _INKLING2_COMPILE_DISABLED_SEEN, _INKLING2_COMPILE_PINS, _INKLING2_NVFP4_PINS
+    if _INKLING2_COMPILE_DISABLED_SEEN:
+        if _nvfp4_compile_disabled():
+            return None
+        _INKLING2_COMPILE_DISABLED_SEEN = False
+    env_get = os.environ.get
+    if (env_get("UNSLOTH_MLX_INKLING2_COMPILE", "1") == "0"
+            or env_get("UNSLOTH_MLX_FUSED_SHORT_CONV", "1") == "0"
+            or env_get("UNSLOTH_MLX_PROVEN_BANDED_MASK", "1") == "0"
+            or env_get("UNSLOTH_MLX_FUSED_ROUTE_TOPK") == "0"
+            or env_get("UNSLOTH_MLX_FUSED_COMBINE_ROUTES") == "0"
+            or _combine_routes_kernel() is None
+            or mx.default_device() != mx.gpu or not mx.metal.is_available()
+            or getattr(_LANE_STATE, "native", False) or _SCOPED_MOE_TRACE.get()):
+        return None
+    from .utils import mlx_training_patches_active
+    if mlx_training_patches_active():
+        return None
+    cur_sdpa = mx.fast.scaled_dot_product_attention
+    sdpa_unmasked = attention._unmasked_rows_dispatch(cur_sdpa)
+    if sdpa_unmasked is None:
+        if ((cur_sdpa is attention._NATIVE_SDPA and type(cur_sdpa) is _NB_FUNC_TYPE)
+                or (attention._FUSED_NATIVE_SDPA is not None and cur_sdpa is attention._FUSED_NATIVE_SDPA)):
+            sdpa_unmasked = cur_sdpa
+        else:
+            return None
+    if (mx.fast.rms_norm is not _NATIVE_RMS_NORM or type(mx.fast.rms_norm) is not _NB_FUNC_TYPE
+            or any(getattr(mx, n, None) is not fn for n, fn in _NATIVE_MX_OPS)
+            or getattr(nn.Module, "__dict__", {}).get("training") is not _MODULE_TRAINING_PROP):
+        return None
+    language_mod = sys.modules.get(_INKLING2_LANGUAGE)
+    cache_mod = sys.modules.get("mlx_vlm.models.cache")
+    switch_mod = sys.modules.get("mlx_vlm.models.switch_layers")
+    kernels_mod = sys.modules.get("mlx_vlm.models.inkling2.kernels")
+    compile_bindings = model.__dict__.get("_unsloth_inkling2_compile_bindings")
+    if None in (language_mod, cache_mod, switch_mod, kernels_mod, compile_bindings):
+        return None
+    if _INKLING2_COMPILE_PINS is None:
+        _INKLING2_COMPILE_PINS = _inkling2_resolve_fn_pins(_INKLING2_COMPILE_PIN_SPEC)
+    if (_INKLING2_COMPILE_PINS is None or not _bindings_intact(compile_bindings)
+            or not _inkling2_fn_pins_intact(_INKLING2_COMPILE_PINS)):
+        return None
+    lns, cns, sns = language_mod.__dict__, cache_mod.__dict__, switch_mod.__dict__
+    if lns.get("kv_sequence_length") is not sys.modules["mlx_vlm.models.base"].__dict__.get("kv_sequence_length"):
+        return None
+    layer_base, attn_cls, text_cfg_cls = lns.get("DecoderLayer"), lns.get("Attention"), lns.get("TextConfig")
+    act_cls, ar_fn, swiglu_fn = lns.get("SoftcappedSwiGLU"), lns.get("_attention_residual"), lns.get("_softcapped_swiglu")
+    prep_heads = kernels_mod.__dict__.get("prepare_attention_heads")
+    switch_glu_cls, qswitch_cls, switch_lin_cls = sns.get("SwitchGLU"), sns.get("QuantizedSwitchLinear"), sns.get("SwitchLinear")
+    cache_cls, cache_list_cls, sink_kv_cls = cns.get("ArraysCache"), cns.get("CacheList"), cns.get("AttentionSinkKVCache")
+    if (None in (layer_base, attn_cls, text_cfg_cls, act_cls, ar_fn, swiglu_fn, prep_heads,
+                 switch_glu_cls, cache_cls, sink_kv_cls)
+            or cache_cls.__getattribute__ is not object.__getattribute__
+            or sink_kv_cls.__getattribute__ is not object.__getattribute__):
+        return None
+    decoder_call = vars(layer_base).get("__call__")
+    if type(decoder_call) is not FunctionType:
+        return None
+    nvfp4_mod = sys.modules.get("mlx_vlm.quantization.nvfp4")
+    scaled_sw = nvfp4_mod.__dict__.get("ScaledQuantizedSwitchLinear") if nvfp4_mod is not None else None
+    stock_sw = tuple(c for c in (qswitch_cls, switch_lin_cls) if c is not None)
+    for entry in cache:
+        et = type(entry)
+        if cache_list_cls is not None and et is cache_list_cls:
+            if "__getitem__" in vars(entry) or type(entry.caches) is not tuple or len(entry.caches) != 2:
+                return None
+            kv, conv = entry.caches
+        elif et is tuple and len(entry) == 2:
+            kv, conv = entry
+        else:
+            return None
+        if type(conv) is not cache_cls or type(kv) is not sink_kv_cls:
+            return None
+        cv, kv_vars = vars(conv), vars(kv)
+        if (any(a in cv for a in ("__setitem__", "__getitem__", "is_speculating", "advance", "record_speculative_window"))
+                or conv._speculation is not None or conv._left_padding is not None or getattr(conv, "lengths", None) is not None
+                or any(a in kv_vars for a in ("update_and_fetch", "with_sink", "_temporal_order"))
+                or getattr(kv, "left_padding", None) is not None):
+            return None
+    layer_cls = _INKLING2_LAYER_CLASSES.get(layer_base)
+    if layer_cls is not None and vars(layer_cls).get("__call__") is not layer_cls._unsloth_layer_call:
+        return None
+    ar_ctx = mc_ctx = sc_cls = dc_cls = router_cls = None
+    has_global = has_scaled = False
+    dyn_conv_env_ok = env_get("UNSLOTH_MLX_FUSED_DYNAMIC_CONV", "1") != "0"
+    lin_ok_cache = {}
+    for layer in model.layers:
+        lt = type(layer)
+        if (lt is not layer_base and lt is not layer_cls) or layer._training or "__call__" in vars(layer):
+            return None
+        lvars = layer.__dict__
+        la, lm = lvars.get("_unsloth_attn_res_ctx"), lvars.get("_unsloth_mc_ctx")
+        if la is None or (ar_ctx is not None and ar_ctx is not la):
+            return None
+        ar_ctx = la
+        if lm is not None:
+            if mc_ctx is not None and mc_ctx is not lm:
+                return None
+            mc_ctx = lm
+        is_sliding = getattr(layer, "is_sliding", None)
+        if type(is_sliding) is not bool:
+            return None
+        if not is_sliding:
+            if not dyn_conv_env_ok:
+                return None
+            has_global = True
+        norm_names = (("input_layernorm", "post_attention_layernorm") if is_sliding
+                      else ("q_input_layernorm", "k_input_layernorm", "v_input_layernorm", "post_attention_layernorm"))
+        for nname in norm_names:
+            n = _DICT_GET(layer, nname)
+            if type(n) is not nn.RMSNorm or n._training or "__call__" in vars(n) or "weight" in vars(n):
+                return None
+        attn_in, mlp_in = _DICT_GET(layer, "attention_input"), _DICT_GET(layer, "mlp_input")
+        if attn_in is None and lvars.get("attention_input") is not None:
+            return None
+        if attn_in is not None and (not ar_ctx.eligible(attn_in) or "query" in vars(attn_in)):
+            return None
+        if mlp_in is None or not ar_ctx.eligible(mlp_in) or "query" in vars(mlp_in):
+            return None
+        ctrls_map = _DICT_GET(layer, "controllers")
+        if ctrls_map is not None:
+            if type(ctrls_map) is not dict or lm is None:
+                return None
+            for k in ("attn", "k", "v", "mlp"):
+                c = ctrls_map.get(k)
+                if c is None or not mc_ctx.eligible(c) or any(a in vars(c) for a in ("down_weight", "forget_weight", "gain_weight")):
+                    return None
+        attn = _DICT_GET(layer, "self_attn")
+        if type(attn) is not attn_cls or attn._training or attn.sharding_group is not None:
+            return None
+        av = vars(attn)
+        if (any(a in av for a in ("__call__", "_prepare_heads", "_attention", "rel_proj", "_project", "_gather_features"))
+                or type(attn.config) is not text_cfg_cls):
+            return None
+        held = _BANDED_OWNERS.get(id(attn))
+        if held is None or held[0] is not attn:
+            return None
+        for pname in _ATTN_PROJ_NAMES:
+            if not _inkling2_lin_ok(_DICT_GET(attn, pname), lin_ok_cache):
+                return None
+        sconvs = ((_DICT_GET(layer, "attn_sconv"), _DICT_GET(layer, "mlp_sconv"),
+                   _DICT_GET(attn, "k_sconv"), _DICT_GET(attn, "v_sconv"))
+                  if is_sliding else (_DICT_GET(layer, "attn_sconv"), _DICT_GET(layer, "mlp_sconv")))
+        for sc in sconvs:
+            sct = type(sc)
+            own = _FUSED_SHORT_CONV_OWNERS.get(id(sc))
+            conv_m = _DICT_GET(sc, "conv") if isinstance(sc, nn.Module) else None
+            if (own is None or own.module is not sc or own.patched is not sct or sc._training
+                    or "__call__" in vars(sc) or "conv" in vars(sc) or getattr(sct, "_unsloth_pins_ok", None) is None
+                    or type(conv_m) is not nn.Conv1d or "weight" in vars(conv_m)
+                    or (sc_cls is not None and sc_cls is not sct)):
+                return None
+            sc_cls = sct
+        if not is_sliding:
+            for dc in (_DICT_GET(attn, "k_sconv"), _DICT_GET(attn, "v_sconv")):
+                dct = type(dc)
+                own = _FUSED_DYN_CONV_OWNERS.get(id(dc))
+                if (own is None or own.module is not dc or own.patched is not dct or dc._training
+                        or "__call__" in vars(dc) or "static_weight" in vars(dc) or "weight_proj" in vars(dc)
+                        or getattr(dct, "_unsloth_pins_ok", None) is None
+                        or not _inkling2_lin_ok(_DICT_GET(dc, "weight_proj"), lin_ok_cache)
+                        or (dc_cls is not None and dc_cls is not dct)):
+                    return None
+                dc_cls = dct
+        mlp = _DICT_GET(layer, "mlp")
+        mt = type(mlp)
+        own = _MOE_ROUTER_OWNERS.get(id(mlp))
+        if (not isinstance(mlp, nn.Module) or mlp._training or "__call__" in vars(mlp) or mlp.sharding_group is not None
+                or getattr(mt, "_unsloth_router_native", None) is None or own is None or own[0]() is not mlp or own[1] is not mt
+                or (router_cls is not None and router_cls is not mt)):
+            return None
+        router_cls = mt
+        sm = _DICT_GET(mlp, "switch_mlp")
+        smt = type(sm)
+        act = _DICT_GET(sm, "activation") if isinstance(sm, nn.Module) else None
+        is_gen_sm = smt in _MOE_GATE_UP_CLASSES.values()
+        if ((smt is not switch_glu_cls and not is_gen_sm) or sm._training or "__call__" in vars(sm)
+                or (is_gen_sm and smt.__call__ is not _MOE_GENERATED_CALLS[smt][0])
+                or "_combine" in vars(sm) or type(act) is not act_cls or act._training or "__call__" in vars(act)):
+            return None
+        for pname in ("up_proj", "gate_proj", "down_proj"):
+            p = _DICT_GET(sm, pname)
+            if not isinstance(p, nn.Module) or p._training or "__call__" in vars(p) or not _inkling2_proj_ok(p):
+                return None
+            pt = type(p)
+            if scaled_sw is not None and pt is scaled_sw:
+                if not is_gen_sm or "apply_scale" in vars(p) or "global_scale" in vars(p):
+                    return None
+                has_scaled = True
+            elif (pt not in stock_sw
+                  and not (qswitch_cls is not None and pt.__dict__.get("_unsloth_nax_qmm_native") is qswitch_cls
+                           and pt.__dict__.get("__module__") == __name__)):
+                return None
+    if (sc_cls is None or not sc_cls._unsloth_pins_ok()
+            or (has_global and (dc_cls is None or not dc_cls._unsloth_pins_ok()))
+            or ar_ctx is None or not _bindings_intact(ar_ctx.bindings)
+            or (mc_ctx is not None and not _bindings_intact(mc_ctx.bindings))
+            or router_cls is None or _BANDED_CALL is None or _BANDED_CALL[0] is not attn_cls):
+        return None
+    banded_pins_fn = getattr(_BANDED_CALL[1][0][2], "_unsloth_pins_ok", None)
+    router_pins_fn = getattr(router_cls.__call__, "_unsloth_pins_ok", None)
+    if banded_pins_fn is None or not banded_pins_fn() or router_pins_fn is None or not router_pins_fn():
+        return None
+    if has_scaled:
+        if _INKLING2_NVFP4_PINS is None:
+            _INKLING2_NVFP4_PINS = _inkling2_resolve_fn_pins(_INKLING2_NVFP4_PIN_SPEC)
+        if (_INKLING2_NVFP4_PINS is None or not _inkling2_fn_pins_intact(_INKLING2_NVFP4_PINS)
+                or (scaled_sw is not None and ("apply_scale" in vars(scaled_sw) or "global_scale" in vars(scaled_sw)))):
+            return None
+    return SimpleNamespace(
+        sdpa_raw = cur_sdpa, sdpa_unmasked = sdpa_unmasked,
+        nvfp4_gate_up_ok = env_get("UNSLOTH_MLX_FUSED_NVFP4_GATE_UP") != "0",
+        prep_heads = prep_heads, ar_fn = ar_fn, swiglu_fn = swiglu_fn, decoder_call = decoder_call,
+        scaled_sw = scaled_sw, qswitch_cls = qswitch_cls,
+        compile_disabled = False, bounded_col0 = {}, mc_t1_weights = {}, taus = {},
+    )
+
+
+def _inkling2_extract_proj(p, is_switch):
+    w, s = _DICT_GET(p, "weight"), _DICT_GET(p, "scales")
+    if s is not None:
+        qb = _DICT_GET(p, "biases")
+        arrs = (w, s) + ((qb,) if qb is not None else ())
+        arr_sig = (w.shape, w.dtype, s.shape, s.dtype, None if qb is None else (qb.shape, qb.dtype))
+        return ("qsw" if is_switch else "ql", qb is not None, p.group_size, p.bits, p.mode, arr_sig), arrs
+    return ("sw" if is_switch else "l", (w.shape, w.dtype)), (w,)
+
+
+def _inkling2_apply_proj(spec, arrs, x, indices = None, lhs_indices = None):
+    kind = spec[0]
+    if kind == "l":
+        return x @ arrs[0].T
+    if kind == "ql":
+        has_qb, gs, bits, mode = spec[1:5]
+        return mx.quantized_matmul(x, arrs[0], scales = arrs[1], biases = arrs[2] if has_qb else None,
+                                   transpose = True, group_size = gs, bits = bits, mode = mode)
+    if kind == "sw":
+        return mx.gather_mm(x, arrs[0].swapaxes(-1, -2), rhs_indices = indices, sorted_indices = False)
+    has_qb, gs, bits, mode = spec[1:5]
+    return mx.gather_qmm(x, arrs[0], arrs[1], arrs[2] if has_qb else None, lhs_indices = lhs_indices,
+                         rhs_indices = indices, transpose = True, group_size = gs, bits = bits, mode = mode,
+                         sorted_indices = False)
+
+
+def _inkling2_build_visit_compiled(cfg, prep_heads, ar_fn, swiglu_fn):
+    c_kv, H = cfg.n_kv * _INKLING2_HEAD_DIM, cfg.hidden
+    # Kernel-table indices: stateful, unmasked, out_mode 1; the short convolution without and with a residual.
+    sc_k_nores, sc_k_res, dc_idx = _SHORT_CONV_KERNELS[7], _SHORT_CONV_KERNELS[10], 4
+    sc_tpl_dt = [("T", cfg.dtype), ("OT", cfg.dtype), ("V", 1), ("T_TILE", 8)]
+    sc_tpl_f32 = [("T", cfg.dtype), ("OT", mx.float32), ("V", 1), ("T_TILE", 8)]
+    sc_dt_out, sc_f32_out = _FUSED_CONV_OUT_DTYPES[cfg.dtype][1], _FUSED_CONV_OUT_DTYPES[mx.float32][1]
+    dc_kernels, dc_tpl = _DYN_CONV_KERNELS, [("T", cfg.dtype), ("V", 1), ("T_TILE", 8)]
+    k_spec, v_spec, q_spec, r_spec, sink_spec, gate_spec, wpk_spec, wpv_spec = cfg.pre_specs
+
+    def _sc(kernel, inputs, tpl, dim, out_dtypes):
+        return kernel(inputs = inputs, template = tpl, grid = (dim, 1, 1), threadgroup = (min(128, dim), 1, 1),
+                      output_shapes = [(1, 1, dim), (1, 3, dim)], output_dtypes = out_dtypes)
+
+    def _pre(x, blocks_pre, conv_k, conv_v, messages, tau, q_scale, rel_scale, w):
+        _INKLING2_COMPILE_TRACE.pre = True
+        if cfg.is_sliding and not cfg.has_messages:
+            normed = (_attn_res_launch(blocks_pre, x, w.aq, cfg.attn_norm_v, w.nws[0], cfg.in_eps, cfg.dtype)
+                      if cfg.has_attn_in else mx.fast.rms_norm(x, w.nws[0], cfg.in_eps).astype(cfg.dtype))
+            xq = xk = xv = normed
+        else:
+            if cfg.is_sliding:
+                mixed0 = _attn_res_launch(blocks_pre, x, w.aq, cfg.attn_norm_v, None, cfg.in_eps, mx.float32)[..., 0, :]
+                parts, shared_x = (mixed0, mixed0, mixed0), True
+            else:
+                mixed = ar_fn(mx.stack([*blocks_pre, x], axis = -2), w.aq, cfg.attn_norm_v)
+                parts, shared_x = (mixed[..., 0, :], mixed[..., 1, :], mixed[..., 2, :]), False
+            if cfg.has_messages:
+                stubs = (_MCStub(w.mc_ws[0], w.mc_ws[1], w.mc_ws[2], cfg.mc_eps),
+                         _MCStub(w.mc_ws[3], w.mc_ws[4], w.mc_ws[5], cfg.mc_eps),
+                         _MCStub(w.mc_ws[6], w.mc_ws[7], w.mc_ws[8], cfg.mc_eps))
+                xq, xk, xv = _mc_t1_graph(stubs, parts, messages, 0, 4, (w.nws[0],) * 3 if cfg.is_sliding else w.nws,
+                                          cfg.in_eps, shared_x, cfg.is_sliding, out_dtype = cfg.dtype)
+            else:
+                xq = mx.fast.rms_norm(parts[0], w.nws[0], cfg.in_eps).astype(cfg.dtype)
+                xk = mx.fast.rms_norm(parts[1], w.nws[1], cfg.in_eps).astype(cfg.dtype)
+                xv = mx.fast.rms_norm(parts[2], w.nws[2], cfg.in_eps).astype(cfg.dtype)
+        k, v = _inkling2_apply_proj(k_spec, w.k, xk), _inkling2_apply_proj(v_spec, w.v, xv)
+        if cfg.is_sliding:
+            k, new_ck = _sc(sc_k_nores, [k, w.ck_w, conv_k], sc_tpl_dt, c_kv, sc_dt_out)
+            v, new_cv = _sc(sc_k_nores, [v, w.cv_w, conv_v], sc_tpl_dt, c_kv, sc_dt_out)
+        else:
+            dk = _inkling2_apply_proj(wpk_spec, w.wpk, xk).reshape(1, 1, cfg.n_kv, _INKLING2_CONV_KERNEL)
+            dv = _inkling2_apply_proj(wpv_spec, w.wpv, xv).reshape(1, 1, cfg.n_kv, _INKLING2_CONV_KERNEL)
+            k, new_ck = _dyn_conv_launch(dc_kernels, dc_idx, [k, w.ck_w, dk, conv_k], dc_tpl, c_kv, 1, 8, 1, 1,
+                                         [(1, 1, c_kv), (1, 3, c_kv)], sc_dt_out)
+            v, new_cv = _dyn_conv_launch(dc_kernels, dc_idx, [v, w.cv_w, dv, conv_v], dc_tpl, c_kv, 1, 8, 1, 1,
+                                         [(1, 1, c_kv), (1, 3, c_kv)], sc_dt_out)
+        q = _inkling2_apply_proj(q_spec, w.q, xq).reshape(1, 1, cfg.n_heads, _INKLING2_HEAD_DIM)
+        k, v = k.reshape(1, 1, cfg.n_kv, _INKLING2_HEAD_DIM), v.reshape(1, 1, cfg.n_kv, _INKLING2_HEAD_DIM)
+        r = _inkling2_apply_proj(r_spec, w.r, xq).reshape(1, 1, cfg.n_heads, _INKLING2_D_REL)
+        q, k, v, r = prep_heads(q, k, v, r, q_scale, rel_scale, cfg.qk_clip, cfg.rel_clip, cfg.rms_eps)
+        if cfg.has_tau:
+            q = (q.astype(mx.float32) * tau).astype(cfg.dtype)
+            r = (r.astype(mx.float32) * tau).astype(cfg.dtype)
+        sinks = _inkling2_apply_proj(sink_spec, w.sink, xq).transpose(0, 2, 1)[..., None]
+        gate = _inkling2_apply_proj(gate_spec, w.gate, xq)
+        return q.transpose(0, 2, 1, 3), k.transpose(0, 2, 1, 3), v.transpose(0, 2, 1, 3), r, sinks, gate, new_ck, new_cv
+
+    route_launch, combine_launch = _route_topk_launch(cfg.rkey), _combine_routes_launch(cfg.ckey)
+    o_spec, packed_spec, up_spec, gate_sw_spec, down_spec, use_down_lhs = cfg.post_specs
+    nv_dual_launch = _nvfp4_t1_launch(packed_spec[1]) if packed_spec is not None and packed_spec[0] == "nvfp4_dual" else None
+    nv_down_launch = _nvfp4_t1_launch(down_spec[1]) if down_spec is not None and down_spec[0] == "nvfp4_down" else None
+    gu_lhs, down_lhs = _gather_lhs_indices((1, 1, 1)), (_gather_lhs_indices((1, 1, cfg.rkey[1])) if use_down_lhs else None)
+
+    def _post(attn_out, gate, x, blocks_pre, conv_attn, conv_mlp, messages, gate_w, e_bias, w):
+        _INKLING2_COMPILE_TRACE.post = True
+        out = attn_out.transpose(0, 2, 1, 3).reshape(1, 1, -1)
+        out = (out.astype(mx.float32) * mx.sigmoid(gate.astype(mx.float32))).astype(cfg.dtype)
+        attn_res_in = _inkling2_apply_proj(o_spec, w.o, out)
+        if cfg.is_boundary:
+            residual, new_ca = _sc(sc_k_nores, [attn_res_in, w.aw, conv_attn], sc_tpl_f32, H, sc_f32_out)
+            blocks_post = (*blocks_pre, x)
+        else:
+            residual, new_ca = _sc(sc_k_res, [attn_res_in, w.aw, conv_attn, x], sc_tpl_f32, H, sc_f32_out)
+            blocks_post = blocks_pre
+        if not cfg.has_messages:
+            mlp_x = _attn_res_launch(blocks_post, residual, w.mq, cfg.mlp_norm_v, w.post_nw, cfg.post_eps, cfg.dtype)
+        else:
+            mixed = _attn_res_launch(blocks_post, residual, w.mq, cfg.mlp_norm_v, None, cfg.post_eps, mx.float32)[..., 0, :]
+            stub = _MCStub(w.mc_w[0], w.mc_w[1], w.mc_w[2], cfg.mc_eps)
+            mlp_x = _mc_t1_graph((stub,), (mixed,), messages, 3, 4, (w.post_nw,), cfg.post_eps,
+                                 True, True, out_dtype = cfg.dtype)[0]
+        indices, weights = route_launch(mlp_x, gate_w, e_bias)
+        if nv_dual_launch is not None:
+            x_gate, x_up = nv_dual_launch(mlp_x, *w.pack, indices)
+        elif packed_spec is not None:
+            x_exp = mx.expand_dims(mlp_x, (-2, -3))
+            p_gs, p_bits, p_mode, p_has_qb = packed_spec[:4]
+            gu = mx.gather_qmm(x_exp, w.pack[0], w.pack[1], w.pack[2] if p_has_qb else None, lhs_indices = gu_lhs,
+                               rhs_indices = indices, transpose = True, group_size = p_gs, bits = p_bits, mode = p_mode,
+                               sorted_indices = False)
+            x_gate, x_up = mx.split(gu, 2, axis = -1)
+        else:
+            x_exp = mx.expand_dims(mlp_x, (-2, -3))
+            x_up = _inkling2_apply_proj(up_spec, w.up, x_exp, indices)
+            x_gate = _inkling2_apply_proj(gate_sw_spec, w.gate_sw, x_exp, indices)
+        act_out = swiglu_fn(x_up, x_gate, cfg.gate_cap, cfg.up_cap)
+        routed = (nv_down_launch(act_out, *w.down, indices) if nv_down_launch is not None
+                  else _inkling2_apply_proj(down_spec, w.down, act_out, indices, down_lhs).squeeze(-2))
+        hidden = combine_launch(routed, weights)
+        final_out, new_cm = _sc(sc_k_res, [hidden, w.mw, conv_mlp, residual], sc_tpl_dt, H, sc_dt_out)
+        return final_out, new_ca, new_cm
+
+    return mx.compile(_pre), mx.compile(_post)
+
+
+def _inkling2_arr_ok(a, shape, dtypes):
+    return type(a) is mx.array and a.shape == shape and a.dtype in dtypes
+
+
+def _inkling2_collect_visit(layer, step, x, blocks, kv, conv, messages):
+    B, L, H = x.shape
+    dt = x.dtype
+    if B != 1 or L != 1 or dt != mx.bfloat16:
+        return None
+    slots = conv.cache
+    if type(slots) is not list or len(slots) != 4 or any(type(c) is not mx.array or c.dtype != mx.float32 for c in slots):
+        return None
+    attn = _DICT_GET(layer, "self_attn")
+    n_heads, n_kv, head_dim, cfg = attn.n_heads, attn.n_kv, attn.head_dim, attn.config
+    cfg_vars = vars(cfg)
+    q_scale, rel_scale, proj = _DICT_GET(attn, "q_scale"), _DICT_GET(attn, "rel_scale"), _DICT_GET(attn, "rel_proj")
+    c_kv = n_kv * _INKLING2_HEAD_DIM
+    if (head_dim != _INKLING2_HEAD_DIM or cfg.d_rel != _INKLING2_D_REL or not cfg_vars.get("use_value_norm_no_gamma")
+            or not _inkling2_arr_ok(q_scale, (n_heads, _INKLING2_HEAD_DIM), (mx.bfloat16,))
+            or not _inkling2_arr_ok(rel_scale, (n_heads, _INKLING2_D_REL), (mx.bfloat16,))
+            or type(proj) is not mx.array or proj.shape != (_INKLING2_D_REL, attn.rel_extent)
+            or slots[0].shape != (1, 3, c_kv) or slots[1].shape != (1, 3, c_kv)
+            or slots[2].shape != (1, 3, H) or slots[3].shape != (1, 3, H)):
+        return None
+    rel_clip = cfg_vars.get("rel_l2_clip_threshold")
+    if type(rel_clip) not in (int, float) or not math.isfinite(rel_clip) or not (2**-126 <= rel_clip <= 1e30):
+        return None
+    is_sliding, is_boundary = layer.is_sliding, layer.is_block_boundary
+    if attn.is_sliding != is_sliding:
+        return None
+    k_sconv, v_sconv = _DICT_GET(attn, "k_sconv"), _DICT_GET(attn, "v_sconv")
+    attn_sconv, mlp_sconv = _DICT_GET(layer, "attn_sconv"), _DICT_GET(layer, "mlp_sconv")
+    if any(sc.kernel_size != _INKLING2_CONV_KERNEL or sc.conv_idx != i
+           for i, sc in enumerate((k_sconv, v_sconv, attn_sconv, mlp_sconv))):
+        return None
+    aw, mw = _DICT_GET(_DICT_GET(attn_sconv, "conv"), "weight"), _DICT_GET(_DICT_GET(mlp_sconv, "conv"), "weight")
+    if (not _inkling2_arr_ok(aw, (H, _INKLING2_CONV_KERNEL, 1), _FUSED_CONV_DTYPES)
+            or not _inkling2_arr_ok(mw, (H, _INKLING2_CONV_KERNEL, 1), _FUSED_CONV_DTYPES)):
+        return None
+    has_messages = messages is not None
+    if has_messages and not _inkling2_arr_ok(messages, (1, 1, 4, H), (mx.float32,)):
+        return None
+    n_blocks = len(blocks)
+    bt = blocks[0].dtype if n_blocks else dt
+    if bt not in _ATTN_RES_DTYPES or any(not _inkling2_arr_ok(b, x.shape, (bt,)) for b in blocks):
+        return None
+    attn_in, mlp_in = _DICT_GET(layer, "attention_input"), _DICT_GET(layer, "mlp_input")
+    if attn_in is None and (not is_sliding or has_messages):
+        return None
+    attn_norm_v, mlp_norm_v = (bool(attn_in.normalize_values) if attn_in is not None else False), bool(mlp_in.normalize_values)
+    mq = _DICT_GET(mlp_in, "query")
+    if type(mq) is not mx.array or mq.dtype != mx.float32 or mq.shape not in ((H,), (1, H)):
+        return None
+    aq = None
+    if attn_in is not None:
+        aq = _DICT_GET(attn_in, "query")
+        if (type(aq) is not mx.array or (is_sliding and (aq.dtype != mx.float32 or aq.shape not in ((H,), (1, H))))
+                or (not is_sliding and aq.shape != (3, H))):
+            return None
+    post_norm = _DICT_GET(layer, "post_attention_layernorm")
+    post_nw, post_eps = _DICT_GET(post_norm, "weight"), float(post_norm.eps)
+    if not _inkling2_arr_ok(post_nw, (H,), _ATTN_RES_DTYPES):
+        return None
+    if is_sliding:
+        in_norm = _DICT_GET(layer, "input_layernorm")
+        in_nw, in_eps = _DICT_GET(in_norm, "weight"), float(in_norm.eps)
+        if not _inkling2_arr_ok(in_nw, (H,), _ATTN_RES_DTYPES):
+            return None
+        in_nwt, pre_nws = in_nw.dtype, (in_nw,)
+    else:
+        qn, kn, vn = _DICT_GET(layer, "q_input_layernorm"), _DICT_GET(layer, "k_input_layernorm"), _DICT_GET(layer, "v_input_layernorm")
+        qw, kw, vw = _DICT_GET(qn, "weight"), _DICT_GET(kn, "weight"), _DICT_GET(vn, "weight")
+        in_eps = float(qn.eps)
+        if (not _inkling2_arr_ok(qw, (H,), _ATTN_RES_DTYPES) or not _inkling2_arr_ok(kw, (H,), (qw.dtype,))
+                or not _inkling2_arr_ok(vw, (H,), (qw.dtype,)) or float(kn.eps) != in_eps or float(vn.eps) != in_eps):
+            return None
+        in_nwt, pre_nws = qw.dtype, (qw, kw, vw)
+    mlp_count = n_blocks + (2 if is_boundary else 1)
+    bt_post = bt if (n_blocks or is_boundary) else mx.float32
+    ar_out = mx.float32 if has_messages else dt
+    if not _ATTN_RES_VERIFIED.get((mlp_count, H, bt_post, mx.float32, None if has_messages else post_nw.dtype,
+                                   ar_out, mlp_norm_v, 1e-6 if has_messages else post_eps)):
+        return None
+    if (is_sliding and attn_in is not None
+            and not _ATTN_RES_VERIFIED.get((n_blocks + 1, H, bt, dt, None if has_messages else in_nwt,
+                                            ar_out, attn_norm_v, 1e-6 if has_messages else in_eps))):
+        return None
+    mc_eps, mc_pre_ws, mc_post_ws, mc_wt, mc_rank = 0.0, None, None, None, 0
+    if has_messages:
+        cmap = _DICT_GET(layer, "controllers")
+        if type(cmap) is not dict:
+            return None
+        c_list = (cmap["attn"], cmap["k"], cmap["v"], cmap["mlp"])
+        dw0 = _DICT_GET(c_list[0], "down_weight")
+        if type(dw0) is not mx.array or dw0.ndim != 2 or dw0.dtype not in _ATTN_RES_DTYPES:
+            return None
+        mc_rank, mc_wt, mc_eps = dw0.shape[0], dw0.dtype, float(getattr(c_list[0], "eps", 1e-6))
+        if (not _MC_T1_VERIFIED.get((H, mc_rank, mc_wt, in_nwt, dt, mc_eps, in_eps))
+                or not _MC_T1_VERIFIED.get((H, mc_rank, mc_wt, post_nw.dtype, dt, mc_eps, post_eps))):
+            return None
+        c_arrs = []
+        for c in c_list:
+            dw, fw, gw = _DICT_GET(c, "down_weight"), _DICT_GET(c, "forget_weight"), _DICT_GET(c, "gain_weight")
+            if (id(c), mc_rank, mc_wt, mc_eps) not in step.mc_t1_weights:
+                if (not _inkling2_arr_ok(dw, (mc_rank, 2 * H), (mc_wt,))
+                        or not _inkling2_arr_ok(fw, (H, mc_rank), (mc_wt,))
+                        or not _inkling2_arr_ok(gw, (H, mc_rank), (mc_wt,))
+                        or float(getattr(c, "eps", 1e-6)) != mc_eps or not _mc_t1_weights(dw, fw, gw, mc_eps)):
+                    return None
+                step.mc_t1_weights[id(c), mc_rank, mc_wt, mc_eps] = True
+            c_arrs.append((dw, fw, gw))
+        mc_pre_ws, mc_post_ws = (*c_arrs[0], *c_arrs[1], *c_arrs[2]), c_arrs[3]
+    if is_sliding:
+        ck_w, cv_w = _DICT_GET(_DICT_GET(k_sconv, "conv"), "weight"), _DICT_GET(_DICT_GET(v_sconv, "conv"), "weight")
+        if (not _inkling2_arr_ok(ck_w, (c_kv, _INKLING2_CONV_KERNEL, 1), _FUSED_CONV_DTYPES)
+                or not _inkling2_arr_ok(cv_w, (c_kv, _INKLING2_CONV_KERNEL, 1), _FUSED_CONV_DTYPES)):
+            return None
+    else:
+        for dc in (k_sconv, v_sconv):
+            sw = _DICT_GET(dc, "static_weight")
+            if (dc.num_heads != n_kv or not _inkling2_arr_ok(sw, (_INKLING2_CONV_KERNEL, c_kv), _FUSED_CONV_DTYPES)
+                    or not _DYN_CONV_VERDICTS.get((4, dt, sw.dtype, dt, 1, 8, (c_kv < 8, 4 * c_kv < 8, n_kv * 4 < 8, 3 * c_kv < 8)))):
+                return None
+        ck_w, cv_w = _DICT_GET(k_sconv, "static_weight"), _DICT_GET(v_sconv, "static_weight")
+    mlp = _DICT_GET(layer, "mlp")
+    gate_w, e_bias = _DICT_GET(mlp, "gate_weight"), _DICT_GET(mlp, "e_score_correction_bias")
+    top_k, scale_bits = mlp.top_k, _route_topk_scale(mlp.route_scale)
+    if (scale_bits is None or top_k >= 64 or type(gate_w) is not mx.array or type(e_bias) is not mx.array
+            or gate_w.ndim != 2 or gate_w.shape[1] != H or e_bias.shape != (gate_w.shape[0],)):
+        return None
+    if kv.keys is not None:
+        if type(kv.keys) is not mx.array or type(kv.values) is not mx.array or kv.keys.dtype != kv.values.dtype:
+            return None
+        kv_dt = kv.keys.dtype
+    else:
+        kv_dt = dt
+    rkey, ckey = (gate_w.shape[0], top_k, scale_bits, e_bias.dtype), (dt, mx.float32, top_k, H)
+    if not _ROUTE_TOPK_VERDICTS.get(rkey) or not _COMBINE_ROUTES_VERDICTS.get(ckey):
+        return None
+    sm = _DICT_GET(mlp, "switch_mlp")
+    smt, packed = type(sm), _moe_gate_up_pack(sm)
+    packed_spec = pack_a = down_spec = down_a = None
+    use_down_lhs = False
+    scaled_sw, qswitch_cls = step.scaled_sw, step.qswitch_cls
+    if smt in _MOE_GATE_UP_CLASSES.values():
+        gen_bindings = _MOE_GENERATED_BINDINGS.get(smt)
+        if (packed is None or type(packed) not in (_PackedMoEGateUp, _NVFP4GateUp)
+                or gen_bindings is None or not _bindings_intact(gen_bindings)):
+            return None
+        gate_p, up_p_m, down_p_m = _DICT_GET(sm, "gate_proj"), _DICT_GET(sm, "up_proj"), _DICT_GET(sm, "down_proj")
+        is_scaled_nv = type(packed) is _NVFP4GateUp
+        if is_scaled_nv and (scaled_sw is None or packed.scaled_type is not scaled_sw):
+            return None
+        use_nvfp4 = is_scaled_nv or (
+            packed.metadata == (16, 4, "nvfp4") and getattr(gate_p, "input_dims", 0) % 512 != 0 and step.nvfp4_gate_up_ok
+        )
+        if use_nvfp4:
+            nv_kernels = _nvfp4_t1_kernels() if step.nvfp4_gate_up_ok else None
+            if nv_kernels is None:
+                return None
+            nv_st = scaled_sw if is_scaled_nv else None
+            dual_built = _nvfp4_dual_spec(gate_p, up_p_m, dt, H, top_k, nv_st, mx.uint32, nv_kernels.dummy)
+            if dual_built is None or _NVFP4_T1_VERDICTS.get(dual_built[0]) is not True:
+                return None
+            dual_spec, pack_a, inter_n = dual_built
+            packed_spec = ("nvfp4_dual", dual_spec, tuple(a.shape for a in pack_a))
+            down_built = _nvfp4_down_spec(down_p_m, dt, inter_n, top_k, nv_st, qswitch_cls, mx.uint32, nv_kernels.dummy)
+            if down_built is not None and down_built[0].n_size == H:
+                if _NVFP4_T1_VERDICTS.get(down_built[0]) is not True:
+                    return None
+                down_spec = ("nvfp4_down", down_built[0], tuple(a.shape for a in down_built[1]))
+                down_a = down_built[1]
+        else:
+            pa = packed.arrays
+            ps, pqb = pa.get("scales"), pa.get("biases")
+            if ("bias" in pa or not packed.matches(sm) or type(ps) is not mx.array
+                    or (ps.dtype != mx.bfloat16 and not (ps.dtype == mx.uint8 and packed.metadata[2] in ("nvfp4", "mxfp8")))
+                    or (pqb is not None and (type(pqb) is not mx.array or pqb.dtype != mx.bfloat16))):
+                return None
+            packed_spec = (*packed.metadata, pqb is not None, pa["weight"].shape, pa["weight"].dtype,
+                           ps.shape, ps.dtype, None if pqb is None else (pqb.shape, pqb.dtype))
+            pack_a = (pa["weight"], ps) + ((pqb,) if pqb is not None else ())
+            use_down_lhs = (qswitch_cls is not None and _native_type(down_p_m) is qswitch_cls
+                            and down_p_m._no_grad.issuperset(down_p_m) and _DICT_GET(down_p_m, "global_scale") is None)
+    elif packed is not None:
+        return None
+    pre_p = [_inkling2_extract_proj(_DICT_GET(attn, n), False) for n in ("k_proj", "v_proj", "q_proj", "r_proj", "sink_proj", "gate_proj")]
+    wpk_spec, wpk_a = (None, None) if is_sliding else _inkling2_extract_proj(_DICT_GET(k_sconv, "weight_proj"), False)
+    wpv_spec, wpv_a = (None, None) if is_sliding else _inkling2_extract_proj(_DICT_GET(v_sconv, "weight_proj"), False)
+    o_spec, o_a = _inkling2_extract_proj(_DICT_GET(attn, "o_proj"), False)
+    up_spec, up_a = (None, None) if packed_spec is not None else _inkling2_extract_proj(_DICT_GET(sm, "up_proj"), True)
+    gate_sw_spec, gate_sw_a = (None, None) if packed_spec is not None else _inkling2_extract_proj(_DICT_GET(sm, "gate_proj"), True)
+    if down_spec is None:
+        down_p = _DICT_GET(sm, "down_proj")
+        if scaled_sw is not None and type(down_p) is scaled_sw:
+            return None  # the plain gather would drop its scales
+        down_spec, down_a = _inkling2_extract_proj(down_p, True)
+    has_tau = not is_sliding and cfg.log_scaling_n_floor is not None
+    act = _DICT_GET(sm, "activation")
+    visit_cfg = _Inkling2VisitCfg(
+        is_sliding, is_boundary, has_messages, attn_in is not None, has_tau, attn_norm_v, mlp_norm_v, mc_eps,
+        rkey, ckey, H, dt, n_heads, n_kv, in_eps, post_eps,
+        float(cfg.qk_l2_clip_threshold), float(rel_clip), float(cfg.rms_norm_eps), float(act.gate_cap), float(act.up_cap),
+        (*(p[0] for p in pre_p), wpk_spec, wpv_spec),
+        (o_spec, packed_spec, up_spec, gate_sw_spec, down_spec, use_down_lhs),
+    )
+    sig = (visit_cfg, bt, n_blocks, mc_rank, kv_dt, in_nwt, post_nw.dtype, mc_wt, ck_w.dtype, cv_w.dtype,
+           aw.dtype, mw.dtype, gate_w.dtype, mq.shape, None if aq is None else (aq.shape, aq.dtype))
+    return _Inkling2Visit(
+        visit_cfg, sig,
+        _Inkling2PreW(aq, pre_nws, mc_pre_ws, *(p[1] for p in pre_p), ck_w, cv_w, wpk_a, wpv_a),
+        _Inkling2PostW(o_a, aw, mq, post_nw, mc_post_ws, pack_a, up_a, gate_sw_a, down_a, mw),
+        attn, slots, gate_w, e_bias, q_scale, rel_scale, cfg.log_scaling_n_floor, cfg.log_scaling_alpha,
+    )
+
+
+def _inkling2_verify_visit(layer, step, x, blocks, kv, conv, messages, kv_state):
+    snap_k, snap_v, off, end, wr = kv_state
+    ref_kv = type(kv)(max_size = kv.max_size)
+    ref_kv.step = kv.step
+    ref_kv.keys = None if snap_k is None else mx.array(snap_k)
+    ref_kv.values = None if snap_v is None else mx.array(snap_v)
+    ref_kv.offset, ref_kv._end, ref_kv._written = off, end, wr
+    ref_conv = type(conv)(len(conv.cache))
+    ref_conv.cache = list(conv.cache)
+    ref_conv._left_padding, ref_conv._speculation = conv._left_padding, conv._speculation
+    # Stock DecoderLayer.__call__ runs with fused submodules; its residuals/controllers are already bit-exact verified.
+    ref_out = step.decoder_call(layer, x, list(blocks), (ref_kv, ref_conv), messages, speculative_verify = False)
+    _staged_ready()
+    ref_arrs = (ref_out, ref_conv.cache[0], ref_conv.cache[1], ref_conv.cache[2], ref_conv.cache[3],
+                ref_kv.keys[..., ref_kv._end - 1 : ref_kv._end, :], ref_kv.values[..., ref_kv._end - 1 : ref_kv._end, :])
+    mx.eval(*ref_arrs)
+    return ref_arrs, (ref_kv.offset, ref_kv._end, ref_kv._written)
+
+
+def _inkling2_try_compiled_visit(layer, step, x, blocks, kv, conv, messages):
+    visit = _inkling2_collect_visit(layer, step, x, blocks, kv, conv, messages)
+    if visit is None:
+        return None
+    cfg = visit.cfg
+    bundle_key = (visit.sig, id(step.prep_heads), id(step.ar_fn), id(step.swiglu_fn))
+    verdict = _INKLING2_COMPILED_VERIFIED.get(bundle_key)
+    if verdict is False:
+        return None
+    tau = None
+    if cfg.has_tau:
+        tkey = (kv.offset, visit.tau_floor, visit.tau_alpha)
+        tau = step.taus.get(tkey)
+        if tau is None:
+            positions = mx.arange(1) + mx.array(kv.offset)[..., None] + 1
+            tau = step.taus[tkey] = (
+                1 + visit.tau_alpha * mx.log(mx.maximum(positions / visit.tau_floor, 1))
+            )[..., None, None]
+    bundle = _INKLING2_COMPILED_BUNDLES.get(bundle_key)
+    if bundle is None:
+        with _INKLING2_COMPILED_LOCK:
+            bundle = _INKLING2_COMPILED_BUNDLES.get(bundle_key)
+            if bundle is None:
+                # Never evict: MLX 0.32.5 keys its compile cache by callable address across workers.
+                if len(_INKLING2_COMPILED_BUNDLES) >= 256:
+                    return None
+                bundle = _INKLING2_COMPILED_BUNDLES[bundle_key] = _inkling2_build_visit_compiled(
+                    cfg, step.prep_heads, step.ar_fn, step.swiglu_fn,
+                )
+    pre_fn, post_fn = bundle
+    blocks_tuple = tuple(blocks)
+    slots = visit.slots
+    _INKLING2_COMPILE_TRACE.pre = False
+    q, k, v, r, sinks, gate, new_ck, new_cv = pre_fn(
+        x, blocks_tuple, slots[0], slots[1], messages, tau, visit.q_scale, visit.rel_scale, visit.pre_w,
+    )
+    pre_traced = _INKLING2_COMPILE_TRACE.pre
+    if pre_traced and _nvfp4_compile_disabled():
+        global _INKLING2_COMPILE_DISABLED_SEEN
+        _INKLING2_COMPILE_DISABLED_SEEN = True
+        step.compile_disabled = True
+        return None
+    snap_k = None if kv.keys is None else mx.array(kv.keys)
+    snap_v = None if kv.values is None else mx.array(kv.values)
+    kv_state = (snap_k, snap_v, kv.offset, kv._end, kv._written)
+    eval_got, unchecked = False, verdict is None or pre_traced
+    try:
+        k, v = kv.update_and_fetch(k, v)
+        size = k.shape[2]
+        # Sliding compaction moves newest key to size - 1, so query offset is always size - 1.
+        mask_offset = size - 1
+        k_s, v_s = kv.with_sink(size)
+        attn = visit.attn
+        proj = _DICT_GET(attn, "rel_proj")
+        if proj.dtype != r.dtype:
+            proj = proj.astype(r.dtype)
+        sliding, extent = attn.sliding, attn.rel_extent
+        if size - 1 >= (min(sliding, extent) if sliding else extent):
+            proven = True
+        elif cfg.has_tau:
+            # Log-scaling tau scales r beyond rel_clip, so bounded-col0 proof does not hold.
+            proven = False
+        else:
+            bkey = (id(attn), proj.dtype, r.shape[3], extent, cfg.rel_clip)
+            proven = step.bounded_col0.get(bkey)
+            if proven is None:
+                proven = step.bounded_col0[bkey] = _bounded_proj_col0(proj, r.shape[3], extent, cfg.rel_clip)
+        mask = attention.banded_mask_with_sink(r, proj, sinks, mask_offset, size, sliding, extent, None)
+        sdpa_fn = step.sdpa_unmasked if proven else step.sdpa_raw
+        attn_out = sdpa_fn(q, k_s, v_s, scale = _INKLING2_HEAD_DIM ** -0.5, mask = mask)
+        _INKLING2_COMPILE_TRACE.post = False
+        final_out, new_ca, new_cm = post_fn(
+            attn_out, gate, x, blocks_tuple, slots[2], slots[3], messages, visit.gate_w, visit.e_bias, visit.post_w,
+        )
+        # Treat any MLX retrace as a first use so a new worker, stream, or specialization verifies before commit.
+        if unchecked := unchecked or _INKLING2_COMPILE_TRACE.post:
+            got_arrs = (final_out, new_ck, new_cv, new_ca, new_cm,
+                        kv.keys[..., kv._end - 1 : kv._end, :], kv.values[..., kv._end - 1 : kv._end, :])
+            ref_arrs, ref_meta = _inkling2_verify_visit(layer, step, x, blocks, kv, conv, messages, kv_state)
+            eval_got = True
+            mx.eval(*got_arrs)
+            eval_got = False
+            ok = ((kv.offset, kv._end, kv._written) == ref_meta
+                  and all(type(a) is mx.array and type(b) is mx.array and a.dtype == b.dtype and a.shape == b.shape
+                          and bool(mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item())
+                          for a, b in zip(got_arrs, ref_arrs)))
+            settled = _settled(ok)
+            with _INKLING2_COMPILED_LOCK:
+                settled = _INKLING2_COMPILED_VERIFIED[bundle_key] = settled and _INKLING2_COMPILED_VERIFIED.get(bundle_key, True)
+            if not settled:
+                kv.keys, kv.values, kv.offset, kv._end, kv._written = kv_state
+                return None
+    except BaseException as error:
+        kv.keys, kv.values, kv.offset, kv._end, kv._written = kv_state
+        if isinstance(error, ValueError) and "transformation" in str(error):
+            return None  # eval and async_eval word the refusal inside an outer transform differently
+        if unchecked:  # MLX keeps the unchecked trace, so no thread or stream may use this graph again
+            with _INKLING2_COMPILED_LOCK:
+                _INKLING2_COMPILED_VERIFIED[bundle_key] = False
+        if eval_got and isinstance(error, RuntimeError) and str(error).startswith("[metal::Device]"):
+            return None
+        raise
+    if cfg.is_boundary:
+        blocks.append(x)
+    slots[0], slots[1], slots[2], slots[3] = new_ck, new_cv, new_ca, new_cm
+    conv.advance(1)
+    return final_out
 
 
 def _inkling2_visit_schedule(module):
@@ -26258,6 +27140,7 @@ def _inkling2_decode_submit_class(base):
             verify = bool(speculative_verify)
             submit_decode = (not verify and not getattr(_LANE_STATE, "native", False)
                              and x.shape[1] == 1 and mx.default_device() == mx.gpu)
+            cstep = None if verify or not cache or x.shape[1] != 1 else _inkling2_enter_compile(self, cache, x)
             for visit, layer, is_core_start, is_first_core_start, msg_slot, submit in steps:
                 if is_core_start:
                     if is_first_core_start:
@@ -26272,7 +27155,12 @@ def _inkling2_decode_submit_class(base):
                     messages = mx.softmax(scores, axis = -1) @ bank
                 if visit in requested:
                     captures[visit] = x
-                x = layer(x, blocks, cache[visit] if cache else None, messages, speculative_verify = verify)
+                entry = cache[visit] if cache else None
+                out = None
+                if cstep is not None and not cstep.compile_disabled:
+                    kv, conv = entry.caches if hasattr(entry, "caches") else entry
+                    out = _inkling2_try_compiled_visit(layer, cstep, x, blocks, kv, conv, messages)
+                x = out if out is not None else layer(x, blocks, entry, messages, speculative_verify = verify)
                 if submit and verify:
                     _submit(x)
                 elif submit and submit_decode:
@@ -26317,6 +27205,7 @@ def exact_inkling2_decode_submit(model, *, _modules = None):
                     if not bindings:
                         break
                     module.__dict__["_unsloth_inkling2_submit_bindings"] = bindings
+                    module.__dict__["_unsloth_inkling2_compile_bindings"] = _resolved_bindings(_INKLING2_COMPILE_CONTRACT, report = False)
                     module.__dict__["_unsloth_inkling2_schedule"] = _inkling2_visit_schedule(module)
                     module.__class__ = _inkling2_decode_submit_class(base)
                     module._unsloth_inkling2_submit_scopes = 1
@@ -26329,6 +27218,7 @@ def exact_inkling2_decode_submit(model, *, _modules = None):
                 if not module._unsloth_inkling2_submit_scopes:
                     del module._unsloth_inkling2_submit_scopes
                     module.__dict__.pop("_unsloth_inkling2_submit_bindings", None)
+                    module.__dict__.pop("_unsloth_inkling2_compile_bindings", None)
                     module.__dict__.pop("_unsloth_inkling2_schedule", None)
                     if type(module) in _INKLING2_DECODE_SUBMIT_CLASSES.values():
                         module.__class__ = type(module).__base__
@@ -26677,12 +27567,19 @@ def _banded_clipped_rel_hooks(cls, language, owns):
     except (OSError, TypeError, SyntaxError):
         return ()
 
+    def _call_pins_ok():
+        return (vars(cls).get("__call__") is call_route and orig_call.__code__ is forward_code
+                and orig_call.__defaults__ is call_defaults and orig_call.__kwdefaults__ is call_kwdefaults)
+
+    def _prepare_pins_ok():
+        return (vars(cls).get("_prepare_heads") is prepare_route and orig_prepare.__code__ is prepare_code
+                and language.l2_clip is orig_l2_clip and orig_l2_clip.__code__ is l2_clip_code
+                and language.mx is mx and (mx.sqrt, mx.sum, mx.square, mx.minimum) == _L2_CLIP_OPS)
+
     # Wrap __call__ and refuse instance overrides: object identity alone does not exclude an in-place write to r.
     @functools.wraps(orig_call)
     def call_route(self, /, *args, **kwargs):
-        if (owns(self) and not any(name in vars(self) for name in _BANDED_HOOK_NAMES)
-                and vars(cls).get("__call__") is call_route and orig_call.__code__ is forward_code
-                and orig_call.__defaults__ is call_defaults and orig_call.__kwdefaults__ is call_kwdefaults):
+        if owns(self) and not any(name in vars(self) for name in _BANDED_HOOK_NAMES) and _call_pins_ok():
             prev_active = getattr(_BANDED_REL_STATE, "active", None)
             prev_clipped = getattr(_BANDED_REL_STATE, "clipped", None)
             _BANDED_REL_STATE.active = self
@@ -26701,10 +27598,7 @@ def _banded_clipped_rel_hooks(cls, language, owns):
         threshold = cfg_vars.get("rel_l2_clip_threshold") if cfg_vars is not None else None
         out = orig_prepare(self, x, k, v)
         if (getattr(_BANDED_REL_STATE, "active", None) is self and owns(self)
-                and not any(name in vars(self) for name in _BANDED_HOOK_NAMES)
-                and vars(cls).get("_prepare_heads") is prepare_route and orig_prepare.__code__ is prepare_code
-                and language.l2_clip is orig_l2_clip and orig_l2_clip.__code__ is l2_clip_code
-                and language.mx is mx and (mx.sqrt, mx.sum, mx.square, mx.minimum) == _L2_CLIP_OPS
+                and not any(name in vars(self) for name in _BANDED_HOOK_NAMES) and _prepare_pins_ok()
                 and self.config is cfg and cfg_vars is not None
                 and cfg_vars.get("rel_l2_clip_threshold") == threshold
                 # Normal floats only: `mx.compile` keys an int and a float with the same bits alike in `l2_clip`.
@@ -26717,6 +27611,7 @@ def _banded_clipped_rel_hooks(cls, language, owns):
                 _BANDED_REL_STATE.clipped = _ClippedRel(self, out[3], float(threshold))
         return out
 
+    call_route._unsloth_pins_ok = lambda: _call_pins_ok() and _prepare_pins_ok()
     return (("__call__", orig_call, call_route), ("_prepare_heads", orig_prepare, prepare_route))
 
 
@@ -26747,15 +27642,22 @@ def _banded_attention_route(cls, language, producer):
                 and not layer.training and not mlx_training_patches_active()
                 and os.environ.get("UNSLOTH_MLX_PROVEN_BANDED_MASK", "1") != "0")
 
+    def _mask_pins_ok(native):
+        return (native is builder and language.mx is producer.mx is mx and producer._mask_v2_kernel is kernel
+                and producer._rup is roundup and builder.__code__ is builder_code and roundup.__code__ is roundup_code
+                and (mx.where, mx.arange, mx.array) == _BANDED_MASK_OPS)
+
+    def _route_pins_ok():
+        return (vars(cls).get("_attention") is route and original.__code__ is call_code
+                and original.__defaults__ is adapted.__defaults__ and original.__kwdefaults__ is adapted.__kwdefaults__)
+
     def produce(native, packed, rel, proj, offset, size, sliding, extent, *, left_padding, shape_ref):
         # A query before the last key has that key in its future. A query at the last key has key zero beyond the band,
         # or its self-key (dist=0) cannot be -inf when `rel` came from bounded clipping and `proj[:, 0]` is bounded.
         # That last case is sound for any row count but limited to single-row tiles: proving a multi-row tile would
         # move it onto the fused relative kernel, which is only verified bit-exact on the shapes it already serves.
         rel_bound = getattr(_BANDED_REL_STATE, "bound", None)
-        matched = (native is builder and language.mx is producer.mx is mx and producer._mask_v2_kernel is kernel
-                   and producer._rup is roundup and builder.__code__ is builder_code and roundup.__code__ is roundup_code
-                   and (mx.where, mx.arange, mx.array) == _BANDED_MASK_OPS and mx.default_device() == mx.gpu
+        matched = (_mask_pins_ok(native) and mx.default_device() == mx.gpu
                    and mx.metal.is_available() and all(type(a) is mx.array for a in (rel, proj, shape_ref))
                    and all(type(n) is int for n in (offset, size, sliding, extent))
                    and rel.dtype in (mx.bfloat16, mx.float32) and rel.ndim == shape_ref.ndim == 4
@@ -26810,8 +27712,7 @@ def _banded_attention_route(cls, language, producer):
     def route(self, /, *args, **kwargs):
         clipped = getattr(_BANDED_REL_STATE, "clipped", None)
         _BANDED_REL_STATE.clipped = None
-        if (owns(self) and original.__code__ is call_code and original.__defaults__ is adapted.__defaults__
-                and original.__kwdefaults__ is adapted.__kwdefaults__):
+        if owns(self) and _route_pins_ok():
             k_arg = args[1] if len(args) > 1 else kwargs.get("k")
             rel_arg = args[3] if len(args) > 3 else kwargs.get("r")
             weight = getattr(self, "rel_proj", None)
@@ -26828,7 +27729,14 @@ def _banded_attention_route(cls, language, producer):
                 _BANDED_REL_STATE.bound = prev_bound
         return original(self, *args, **kwargs)
 
-    return (("_attention", original, route), *_banded_clipped_rel_hooks(cls, language, owns))
+    clipped_hooks = _banded_clipped_rel_hooks(cls, language, owns)
+    clipped_pins_fn = getattr(clipped_hooks[0][2], "_unsloth_pins_ok", None) if clipped_hooks else None
+    route._unsloth_pins_ok = lambda: (
+        _route_pins_ok() and _mask_pins_ok(getattr(language, "banded_additive_mask", None))
+        and clipped_pins_fn is not None and clipped_pins_fn()
+        and _head_kernel_module_pinned(sys.modules.get("mlx_vlm.models.inkling2.kernels"))
+    )
+    return (("_attention", original, route), *clipped_hooks)
 
 
 @contextmanager

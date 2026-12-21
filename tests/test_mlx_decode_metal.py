@@ -4985,3 +4985,425 @@ def test_centered_decoder_nests_and_turns_off(monkeypatch):
     monkeypatch.setenv("UNSLOTH_MLX_CENTERED_DECODER", "0")
     with decode.fused_centered_decoder(model):
         assert type(layer) is glimmer.DecoderLayer and type(layer.self_attn) is glimmer.Attention
+
+
+def _inkling2_compile_lm(quant = False, seed = 101):
+    cfg_mod = pytest.importorskip("mlx_vlm.models.inkling2.config")
+    lang_mod = pytest.importorskip("mlx_vlm.models.inkling2.language")
+    if not hasattr(lang_mod.Attention, "_attention"):
+        pytest.skip("compiled visits need mlx-vlm 0.8.5's tiled attention")
+    cfg = cfg_mod.TextConfig(
+        model_type = "inkling2_loop_text", hidden_size = 256, num_hidden_layers = 7, vocab_size = 64,
+        unpadded_vocab_size = 64, num_attention_heads = 2, num_key_value_heads = 1, head_dim = 128,
+        swa_num_attention_heads = 2, swa_num_key_value_heads = 1, swa_head_dim = 128, d_rel = 16, rel_extent = 8,
+        sliding_window_size = 4, intermediate_size = 64, n_routed_experts = 32, num_experts_per_tok = 2,
+        n_layers_per_attn_res_block = 3, log_scaling_n_floor = 2, log_scaling_alpha = 0.1,
+        layer_types = ["hybrid_sliding"] * 4 + ["full_attention"] * 2 + ["hybrid_sliding"],
+        loop_config = {"core_start": 3, "core_end": 6, "num_passes": 2, "gate_rank": 8},
+    )
+    lm = lang_mod.LanguageModel(cfg)
+    lm.update(nn.utils.tree_unflatten([
+        (k, (mx.random.normal(v.shape, key = mx.random.key(seed + i)) * 0.08).astype(v.dtype))
+        for i, (k, v) in enumerate(nn.utils.tree_flatten(lm.parameters()))
+    ]))
+    lm.set_dtype(mx.bfloat16)
+    for _, m in lm.named_modules():
+        if isinstance(m, lang_mod.AttentionResidual):
+            m.query = m.query.astype(mx.float32)
+    if quant:
+        nn.quantize(lm, 64, 4, class_predicate = lambda _, m: hasattr(m, "to_quantized") and m.weight.shape[-1] % 64 == 0)
+    lm.eval()
+    mx.eval(lm.parameters())
+    return lm
+
+
+def _clone_inkling2_cache(lm, src):
+    dst = lm.make_cache()
+    for d, s in zip(dst, src):
+        dk = d.caches[0]
+        sk = s.caches[0]
+        if sk.keys is not None:
+            dk.keys = mx.array(sk.keys)
+            dk.values = mx.array(sk.values)
+            dk.offset = sk.offset
+            for attr in ("_end", "_written"):
+                setattr(dk, attr, getattr(sk, attr))
+        d.caches[1].cache[:] = [None if a is None else mx.array(a) for a in s.caches[1].cache]
+    return dst
+
+
+def _assert_inkling2_caches_equal(got, ref):
+    for g, r in zip(got, ref):
+        assert (g.caches[0].offset, g.caches[0]._written) == (r.caches[0].offset, r.caches[0]._written)
+        _equal(g.caches[0].keys, r.caches[0].keys)
+        _equal(g.caches[0].values, r.caches[0].values)
+        for a, b in zip(g.caches[1].cache, r.caches[1].cache):
+            _equal(a, b)
+
+
+_INKLING2_COMPILE_TABLES = (
+    "_INKLING2_COMPILED_VERIFIED", "_INKLING2_COMPILED_BUNDLES", "_NVFP4_T1_VERDICTS", "_NVFP4_T1_LAUNCHES",
+)
+
+
+@contextlib.contextmanager
+def _saved_compile_env(monkeypatch, seed, quant = False, clear = False):
+    from unsloth_zoo.mlx import attention, compile as mlx_compile
+    monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", mx.fast.scaled_dot_product_attention)
+    monkeypatch.setattr(mx.fast, "_unsloth_safe_sdpa_mask_patch", False, raising = False)
+    monkeypatch.setattr(attention, "_GUARDED_SDPA", attention._GUARDED_SDPA)
+    mlx_compile._install_safe_fused_sdpa_mask_patches()
+    for name in _INKLING2_COMPILE_TABLES:
+        monkeypatch.setattr(decode, name, {} if clear else dict(getattr(decode, name)))
+    monkeypatch.setattr(decode, "_INKLING2_COMPILE_DISABLED_SEEN", False)
+    yield _inkling2_compile_lm(quant = quant, seed = seed)
+
+
+def _prime_compile_cache(lm):
+    t_next = mx.array([[12]], mx.int32)
+    base = lm.make_cache()
+    lm.model(mx.array([[2, 4, 6]], mx.int32), cache = base)
+    lm.model(mx.array([[9]], mx.int32), cache = base)
+    mx.eval(base)
+    ref = lm.model(t_next, cache = _clone_inkling2_cache(lm, base))
+    mx.eval(ref)
+    return (base, ref, lambda: lm.model(t_next, cache = _clone_inkling2_cache(lm, base)))
+
+
+def _rec_calls(mp, attr):
+    log = []
+    orig = getattr(decode, attr)
+    mp.setattr(decode, attr, lambda *a, _o = orig, **kw: (r := _o(*a, **kw), log.append(r))[0])
+    return log
+
+
+def _fail_compiled(*a, **kw):
+    pytest.fail("compiled")
+
+
+@contextlib.contextmanager
+def _no_compiled(monkeypatch):
+    with monkeypatch.context() as mp:
+        mp.setattr(decode, "_inkling2_try_compiled_visit", _fail_compiled)
+        yield mp
+
+
+def _assert_eager_eq(monkeypatch, run_fn, got):
+    with monkeypatch.context() as mp:
+        mp.setenv("UNSLOTH_MLX_INKLING2_COMPILE", "0")
+        _equal(got, run_fn())
+
+
+@pytest.mark.parametrize("quant", [False, True])
+def test_inkling2_compiled_visit_parity(monkeypatch, quant):
+    import threading
+    with _saved_compile_env(monkeypatch, 101, quant = quant) as lm:
+        model = lm.model
+        prefill = mx.array([[3, 7, 11]], mx.int32)
+        toks = [mx.array([[5 + i]], mx.int32) for i in range(6)]
+        t1 = mx.array([[19]], mx.int32)
+        ref_cache = lm.make_cache()
+        ref_pre = model(prefill, cache = ref_cache)
+        ref_outs = [model(t, cache = ref_cache) for t in toks]
+        mx.eval(ref_pre, *ref_outs)
+        hits = _rec_calls(monkeypatch, "_inkling2_try_compiled_visit")
+        verifies = _rec_calls(monkeypatch, "_inkling2_verify_visit")
+        with decode.inference_scopes(lm):
+            cache = lm.make_cache()
+            _equal(model(prefill, cache = cache), ref_pre)
+            for t, ref_out in zip(toks, ref_outs):
+                _equal(model(t, cache = cache), ref_out)
+            _assert_inkling2_caches_equal(cache, ref_cache)
+            n_visits = len(model.layer_indices)
+            assert len(hits) == len(toks) * n_visits and all(h is not None for h in hits[-n_visits:]) and verifies
+            v_warm = len(decode._INKLING2_COMPILED_VERIFIED)
+            with monkeypatch.context() as mp:
+                visits = _rec_calls(mp, "_inkling2_collect_visit")
+                ref_t1 = model(t1, cache = _clone_inkling2_cache(lm, cache))
+            mx.eval(ref_t1)
+            n_graphs = len({v.sig for v in visits})
+            assert n_graphs < n_visits  # two layers run through one graph
+            verifies.clear()
+            hits.clear()
+            with mx.stream(mx.new_stream(mx.gpu)):
+                _equal(model(t1, cache = _clone_inkling2_cache(lm, cache)), ref_t1)
+            assert {type(h) for h in hits} == {mx.array} and len(verifies) == n_graphs
+            assert len(decode._INKLING2_COMPILED_VERIFIED) == v_warm
+            verifies.clear()
+            hits.clear()
+            t_out = []
+
+            def _run_th():
+                o1 = model(t1, cache = _clone_inkling2_cache(lm, cache))
+                mx.eval(o1)
+                v1 = len(verifies)
+                o2 = model(t1, cache = _clone_inkling2_cache(lm, cache))
+                mx.eval(o2)
+                t_out.extend((o1, o2, v1))
+
+            th = threading.Thread(target = _run_th)
+            th.start()
+            th.join()
+            _equal(t_out[0], ref_t1)
+            _equal(t_out[1], ref_t1)
+            assert {type(h) for h in hits} == {mx.array} and t_out[2] == n_graphs and len(verifies) == n_graphs
+            with _no_compiled(monkeypatch):
+                model(t1, cache = _clone_inkling2_cache(lm, cache), skip_final_norm = True, speculative_verify = True)
+        hits.clear()
+        with monkeypatch.context() as mp_re, decode.inference_scopes(lm):
+            mp_re.setattr(decode, "_inkling2_build_visit_compiled", _fail_compiled)
+            mp_re.setattr(mx, "eval", _fail_compiled)
+            _equal(model(t1, cache = _clone_inkling2_cache(lm, cache)), ref_t1)
+        assert len(hits) == n_visits and {type(h) for h in hits} == {mx.array}
+
+
+def test_inkling2_compiled_visit_nvfp4_and_mxfp8(monkeypatch):
+    nv_mod = pytest.importorskip("mlx_vlm.quantization.nvfp4")
+    sw_mod = pytest.importorskip("mlx_vlm.models.switch_layers")
+    with _saved_compile_env(monkeypatch, 271, clear = True) as lm:
+        model = lm.model
+        switches = [layer.mlp.switch_mlp for layer in model.layers]
+        scaled_sm = switches[1]
+        dense_sm = switches[6]
+        nvfp4 = dict(group_size = 16, bits = 4, mode = "nvfp4")
+        for i, sm in enumerate(switches[:6]):
+            for attr in ("gate_proj", "up_proj", "down_proj"):
+                q = getattr(sm, attr).to_quantized(**(dict(group_size = 32, bits = 8, mode = "mxfp8") if i == 3 else nvfp4))
+                if i in (1, 2, 4):
+                    q = nv_mod.ScaledQuantizedSwitchLinear(q, mx.array(2.5 + i), "weight_scale_2")
+                sm[attr] = q.eval()
+        mx.eval(lm.parameters())
+        base, ref, run = _prime_compile_cache(lm)
+        with decode.inference_scopes(lm):
+            assert isinstance(decode._moe_gate_up_pack(scaled_sm), decode._NVFP4GateUp)
+            with monkeypatch.context() as mp:
+                hits = _rec_calls(mp, "_inkling2_try_compiled_visit")
+                for cold in (True, False):
+                    hits.clear()
+                    _equal(run(), ref)
+                    assert (hits[0] is None) is cold and (hits[1] is None) is cold
+                assert hits[3] is not None
+                decode._INKLING2_COMPILED_BUNDLES.clear()
+                hits.clear()
+                ng_specs = []
+                orig_launch = decode._nvfp4_t1_launch
+                mp.setattr(decode, "_nvfp4_t1_launch", lambda s: (ng_specs.append(s), orig_launch(s))[1])
+                _equal(run(), ref)
+                assert {type(h) for h in hits} == {mx.array}
+                nv_cls = (decode._NVFP4DualSpec, decode._NVFP4DownSpec)
+                assert {(type(s), s.has_scale) for s in ng_specs} >= {
+                    (c, hs) for c in nv_cls for hs in (True, False)
+                }
+
+                def _decline(patch, both = True):
+                    with monkeypatch.context() as mp2:
+                        patch(mp2)
+                        hits.clear()
+                        _equal(run(), ref)
+                        assert hits[1] is None and (not both or hits[0] is None)
+
+                ng_specs.clear()
+                _decline(lambda m: m.setenv("UNSLOTH_MLX_FUSED_NVFP4_GATE_UP", "0"), both = False)
+                assert not ng_specs
+                for cls in nv_cls:
+                    _decline(lambda m, c = cls: [m.setitem(decode._NVFP4_T1_VERDICTS, k, False)
+                                                 for k in list(decode._NVFP4_T1_VERDICTS) if isinstance(k, c)])
+                fake_pack = SimpleNamespace(owner = lambda: scaled_sm, active_scopes = 1, matches = lambda m: False)
+                _decline(lambda m: m.setitem(decode._MOE_GATE_UP_PACKS, id(scaled_sm), fake_pack), both = False)
+            down = dense_sm.down_proj.to_quantized(**nvfp4)
+            for i, scale in ((1, mx.array(2.5)), (0, mx.array(2.5)), (0, mx.ones((32,)))):
+                with monkeypatch.context() as mp:
+                    scaled = nv_mod.ScaledQuantizedSwitchLinear(down, scale, "weight_scale_2", mx.ones((64,))).eval()
+                    mp.setitem(switches[i], "down_proj", scaled)
+                    visits = _rec_calls(mp, "_inkling2_collect_visit")
+                    _assert_eager_eq(monkeypatch, run, run())
+                    assert visits[i] is None and visits[3] is not None
+                    assert i == 1 or visits[1].sig == visits[2].sig  # two scaled layers share one graph
+            assert decode._INKLING2_NVFP4_PINS is not None
+            for owner, attr, val in (
+                (nv_mod.ScaledQuantizedLinear, "apply_scale", lambda s, o, sc: o * sc),
+                (nv_mod.ScaledQuantizedLinear, "global_scale", property(lambda s: s[s._scale_name] * 2.0)),
+                (sw_mod.SwitchGLU, "_combine", staticmethod(lambda y, *a: y * 0.5)),
+                (type(scaled_sm), "__call__", lambda s, x, idx: sw_mod.SwitchGLU.__call__(s, x, idx) * 0.5),
+            ):
+                with _no_compiled(monkeypatch) as mp2:
+                    mp2.setattr(owner, attr, val)
+                    _assert_eager_eq(monkeypatch, run, run())
+            with _no_compiled(monkeypatch) as mp:
+                comb_hits = []
+                mp.setitem(vars(dense_sm), "_combine", lambda y, *a: (comb_hits.append(1), y * 0.5)[1])
+                _assert_eager_eq(monkeypatch, run, run())
+                assert comb_hits
+            with _no_compiled(monkeypatch) as mp:
+                custom_hits = []
+                sw_call = sw_mod.SwitchGLU.__call__
+                f_cls = type("_ForeignSwitch", (sw_mod.SwitchGLU,), {
+                    "__call__": lambda s, x, idx: (custom_hits.append(1), sw_call(s, x, idx) * 0.5)[1],
+                })
+                foreign = f_cls(256, 64, 32, activation = dense_sm.activation).eval()
+                foreign.update(dense_sm.parameters())
+                mp.setitem(model.layers[6].mlp, "switch_mlp", foreign)
+                _assert_eager_eq(monkeypatch, run, run())
+                assert custom_hits
+
+
+def test_inkling2_compiled_visit_guards(monkeypatch):
+    lang = pytest.importorskip("mlx_vlm.models.inkling2.language")
+    k_mod = pytest.importorskip("mlx_vlm.models.inkling2.kernels")
+    with _saved_compile_env(monkeypatch, 251) as lm:
+        model = lm.model
+        model.layers[3].input_layernorm.eps = 2e-6
+        model.layers[3].post_attention_layernorm.eps = 3e-6
+        base, ref, run = _prime_compile_cache(lm)
+
+        def _probe(mp = None):
+            with (contextlib.nullcontext(mp) if mp is not None else monkeypatch.context()) as m:
+                ch = _rec_calls(m, "_inkling2_try_compiled_visit")
+                _equal(run(), ref)
+            return ch
+
+        with decode.inference_scopes(lm):
+            _equal(run(), ref)
+            assert {type(h) for h in _probe()} == {mx.array}
+            with _no_compiled(monkeypatch) as mp:
+                mp.setenv("UNSLOTH_MLX_INKLING2_COMPILE", "0")
+                _equal(run(), ref)
+            with _no_compiled(monkeypatch) as mp:
+                mp.setattr(lang.SoftcappedSwiGLU.__call__, "__code__", (lambda s, up, gate: mx.zeros_like(up)).__code__)
+                assert not bool(mx.array_equal(run().view(mx.uint16), ref.view(mx.uint16)).item())
+            with monkeypatch.context() as mp:
+                snap_hits = []
+                orig_try = decode._inkling2_try_compiled_visit
+
+                def _mid_try(*a, **kw):
+                    if len(snap_hits) == 1:
+                        mp.setattr(lang, "_softcapped_swiglu", lambda u, g, gc, uc: mx.zeros_like(u))
+                    snap_hits.append(res := orig_try(*a, **kw))
+                    return res
+
+                mp.setattr(decode, "_inkling2_try_compiled_visit", _mid_try)
+                _equal(run(), ref)
+                assert {type(h) for h in snap_hits} == {mx.array}
+                mp.setattr(decode, "_inkling2_try_compiled_visit", _fail_compiled)
+                assert not bool(mx.array_equal(run().view(mx.uint16), ref.view(mx.uint16)).item())
+            for obj, attr in (
+                (lang, "_route"), (k_mod, "short_convolution"), (lang.DynamicShortConvolution, "__call__"),
+                (lang, "l2_clip"), (lang, "banded_additive_mask"),
+                (lang, "kv_sequence_length"), *((mx, n) for n in ("quantized_matmul", "concatenate", "where", "sum", "zeros")),
+                (type(model.layers[0]), "__call__"), (type(model.layers[0].attn_sconv), "__call__"),
+                (type(model.layers[4].self_attn.k_sconv), "__call__"),
+            ):
+                orig = getattr(obj, attr)
+                with _no_compiled(monkeypatch) as mp:
+                    mp.setattr(obj, attr, lambda *a, _o = orig, **kw: _o(*a, **kw))
+                    _equal(run(), ref)
+            with _no_compiled(monkeypatch) as mp:
+                decode._INKLING2_COMPILED_VERIFIED.clear()
+                sdpa_log = []
+                orig_sdpa = mx.fast.scaled_dot_product_attention
+                sdpa_b = lambda *ba, **bkw: (sdpa_log.append("b"), orig_sdpa(*ba, **bkw))[1]
+
+                def _sdpa_a(*a, **kw):
+                    sdpa_log.append("a")
+                    mx.fast.scaled_dot_product_attention = sdpa_b
+                    return orig_sdpa(*a, **kw)
+
+                mp.setattr(mx.fast, "scaled_dot_product_attention", _sdpa_a)
+                _equal(run(), ref)
+                assert sdpa_log == ["a"] + ["b"] * (len(model.layer_indices) - 1)
+            _equal(run(), ref)
+            tr = decode._INKLING2_COMPILE_TRACE
+            mx.disable_compile()
+            try:
+                tr.post = False
+                assert _probe() == [None] and tr.pre and not tr.post
+                assert _probe() == []
+            finally:
+                mx.enable_compile()
+            _equal(mx.compile(lambda t: model(t, cache = _clone_inkling2_cache(lm, base)))(mx.array([[12]], mx.int32)), ref)
+            assert {type(h) for h in _probe()} == {mx.array}
+            for tbl, pred in (
+                (decode._ATTN_RES_VERIFIED, lambda k: k[1] == 256 and k[3] == mx.float32),
+                (decode._ATTN_RES_VERIFIED, lambda k: k[1] == 256 and k[3] == mx.bfloat16),
+                (decode._MC_T1_VERIFIED, lambda k: k[0] == 256 and k[6] == 2e-6),
+                (decode._MC_T1_VERIFIED, lambda k: k[0] == 256 and k[6] == 3e-6),
+                (decode._DYN_CONV_VERDICTS, None),
+                (decode._ROUTE_TOPK_VERDICTS, None),
+                (decode._COMBINE_ROUTES_VERDICTS, None),
+            ):
+                keys = list(tbl) if pred is None else [k for k in tbl if pred(k)]
+                with monkeypatch.context() as mp:
+                    for k in keys:
+                        mp.setitem(tbl, k, False)
+                    assert keys and any(h is None for h in _probe(mp))
+            with monkeypatch.context() as mp:
+                mp.setattr(decode, "_INKLING2_COMPILED_BUNDLES", {("cap", i): None for i in range(256)})
+                assert {type(h) for h in _probe(mp)} == {type(None)}
+            with _no_compiled(monkeypatch):
+                padded = _clone_inkling2_cache(lm, base)
+                padded[-1].caches[1]._left_padding = mx.array([0])
+                _equal(model(mx.array([[12]], mx.int32), cache = padded), ref)
+
+
+def test_inkling2_compiled_visit_retrace_and_rollback(monkeypatch):
+    with _saved_compile_env(monkeypatch, 293, clear = True) as lm:
+        model, t_after = lm.model, mx.array([[15]], mx.int32)
+        primed = _prime_compile_cache(lm)
+        for kv in (c.caches[0] for c in primed[0]):  # a rejected draft leaves nonzero rows behind
+            kv._written += 3
+            kv.keys[..., kv._end :, :] = kv.values[..., kv._end :, :] = 1
+        c_ref_after = _clone_inkling2_cache(lm, primed[0])
+        ref_next = model(mx.array([[12]], mx.int32), cache = c_ref_after)
+        ref_after = model(t_after, cache = c_ref_after)
+        mx.eval(ref_next, ref_after)
+        bad_kernel = mx.fast.metal_kernel(name = "test_inkling2_bad_m", input_names = ["x"], output_names = ["y"], source = "bad")
+        with decode.inference_scopes(lm):
+            _equal(primed[2](), ref_next)
+            warmed_v, warmed_b = dict(decode._INKLING2_COMPILED_VERIFIED), dict(decode._INKLING2_COMPILED_BUNDLES)
+            orig_build = decode._inkling2_build_visit_compiled
+            step = decode._inkling2_enter_compile(model, _clone_inkling2_cache(lm, primed[0]), mx.zeros((1, 1, 256), mx.bfloat16))
+            rebuild = lambda bk: orig_build(bk[0][0], step.prep_heads, step.ar_fn, step.swiglu_fn)
+            for part, cut in (("pre", False), ("post", False), ("pre", True), ("post", True)):
+                with monkeypatch.context() as mp:
+                    verifies = _rec_calls(mp, "_inkling2_verify_visit")
+                    hits = _rec_calls(mp, "_inkling2_try_compiled_visit")
+                    mp.setattr(decode, "_INKLING2_COMPILED_VERIFIED", dict(warmed_v))
+                    mp.setattr(decode, "_INKLING2_COMPILED_BUNDLES", {
+                        bk: (rebuild(bk)[0], fn[1]) if part == "pre" else (fn[0], rebuild(bk)[1]) for bk, fn in warmed_b.items()
+                    })
+                    c_cut = _clone_inkling2_cache(lm, primed[0])
+                    if cut:  # an interrupted check restores its cache and refuses its graph for good
+                        with monkeypatch.context() as mp2, pytest.raises(pytest.fail.Exception):
+                            mp2.setattr(decode, "_inkling2_verify_visit", _fail_compiled)
+                            model(mx.array([[12]], mx.int32), cache = c_cut)
+                    _equal(model(mx.array([[12]], mx.int32), cache = c_cut), ref_next)
+                    assert {type(h) for h in hits} == ({mx.array, type(None)} if cut else {mx.array})
+                    assert (hits[0] is None) is cut and len(verifies) == len(warmed_b) - cut
+            for part, mode in (("pre", "mismatch"), ("post", "mismatch"), ("pre", "metal"), ("post", "metal")):
+                with monkeypatch.context() as mp:
+                    mp.setattr(decode, "_INKLING2_COMPILED_VERIFIED", dict(warmed_v) if mode == "metal" else {})
+                    decode._INKLING2_COMPILED_BUNDLES.clear()
+                    bad_calls = []
+
+                    def _wrap(fn, idx, _m = mode, _c = bad_calls):
+                        def _inner(*pa):
+                            _c.append(1)
+                            out = fn(*pa)
+                            if _m == "mismatch":
+                                return (out[0] + 1.0, *out[1:])
+                            bad = bad_kernel(inputs = [out[idx]], grid = (1, 1, 1), threadgroup = (1, 1, 1),
+                                             output_shapes = [out[idx].shape], output_dtypes = [out[idx].dtype])[0]
+                            return tuple(bad if i == idx else v for i, v in enumerate(out))
+                        return _inner
+
+                    mp.setattr(decode, "_inkling2_build_visit_compiled", lambda *a, _p = part, **kw: (
+                        (_wrap(p[0], 1), p[1]) if _p == "pre" else (p[0], _wrap(p[1], 0))
+                    ) if (p := orig_build(*a, **kw)) else None)
+                    c_fail = _clone_inkling2_cache(lm, primed[0])
+                    _equal(model(mx.array([[12]], mx.int32), cache = c_fail), ref_next)
+                    mx.eval(c_fail[0].caches[0].keys, c_fail[0].caches[0].values)
+                    assert bad_calls and any(v is False for v in decode._INKLING2_COMPILED_VERIFIED.values())
+                    before = len(bad_calls)
+                    _equal(model(t_after, cache = c_fail), ref_after)
+                    _assert_inkling2_caches_equal(c_fail, c_ref_after)
+                    assert len(bad_calls) == before
