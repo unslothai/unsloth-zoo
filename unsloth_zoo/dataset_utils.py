@@ -217,6 +217,18 @@ _validating_parts = _threading.local()
 _SHORTENED_MARKERS = {}
 
 
+def _response_tokenizer(processor):
+    tok = processor
+    if getattr(tok, "backend", None) != "mistral_common" and type(tok).__name__ != "MistralCommonTokenizer":
+        tok = getattr(processor, "tokenizer", processor)
+    if getattr(tok, "backend", None) == "mistral_common":
+        return tok, dict(zip(tok.all_special_tokens, tok.all_special_ids))
+    if type(tok).__name__ == "MistralCommonTokenizer":
+        vocab = tok.tokenizer.instruct_tokenizer.tokenizer
+        return tok, {vocab.id_to_piece(i): i for i in vocab.special_ids}
+    return tok, {}
+
+
 def get_chat_template_parts(tokenizer, *, _contextual = None):
     """Auto-detect (instruction_part, response_part) from the tokenizer's chat
     template, so train_on_responses_only needs no manual markers."""
@@ -225,7 +237,9 @@ def get_chat_template_parts(tokenizer, *, _contextual = None):
     from collections import Counter
     from os.path import commonprefix
 
-    tok = tokenizer.tokenizer if hasattr(tokenizer, "tokenizer") else tokenizer
+    tok, native_tokens = _response_tokenizer(tokenizer)
+    if "[INST]" in native_tokens and "[/INST]" in native_tokens:
+        return "[INST]", "[/INST]"
     render_tok = tokenizer if getattr(tokenizer, "chat_template", None) is not None else tok
 
     # Sentinels survive Jinja |trim and never collide with real tokens
@@ -1167,8 +1181,7 @@ def train_on_responses_only(
     # Keep the original object (may be a VLM processor) so auto-detect can read a
     # chat template that lives only on the processor; the matcher uses the inner one.
     processor = tokenizer
-    if hasattr(tokenizer, "image_processor") or hasattr(tokenizer, "tokenizer"):
-        tokenizer = tokenizer.tokenizer
+    tokenizer, native_tokens = _response_tokenizer(processor)
     _internal = (getattr(_validating_parts, "on", False) or getattr(_validating_parts, "override", False)) and \
         instruction_part is not None and response_part is not None
     if  _internal or not hasattr(tokenizer, "_unsloth_input_part") or \
@@ -1212,7 +1225,11 @@ def train_on_responses_only(
         except Exception:
             pass
 
-    # Get most common tokens since tokenizers can tokenize stuff differently!
+    # mistral-common encodes typed special tokens as ordinary text.
+    if native_tokens:
+        for part in (instruction_part, response_part):
+            if part in native_tokens:
+                contextual[part] = ([native_tokens[part]], [], [])
     Q_must, Q_left, Q_right = contextual.get(instruction_part) or _find_common_token_ids(instruction_part, tokenizer, force_match)
     A_must, A_left, A_right = contextual.get(response_part) or _find_common_token_ids(response_part, tokenizer, force_match)
 
@@ -1252,7 +1269,7 @@ def train_on_responses_only(
     for q, a in zip(Q_must, A_must):
         if q != a: break
         message_start.append(q)
-    added_tokens = getattr(tokenizer, "added_tokens_decoder", None) or {}
+    added_tokens = {} if native_tokens else getattr(tokenizer, "added_tokens_decoder", None) or {}
     special_ids  = {i for i, t in added_tokens.items() if getattr(t, "special", False)}
     special_ids.update(getattr(tokenizer, "all_special_ids", None) or [])
     if not all(i in special_ids for i in message_start) or \
@@ -1288,7 +1305,7 @@ def train_on_responses_only(
     if eos_token_id is not None: boundary_first.add(eos_token_id)
     if message_start: boundary_first.add(message_start[0])
     if sample_start:  boundary_first.add(sample_start[0])
-    token_ids = {getattr(t, "content", None): i for i, t in added_tokens.items()}
+    token_ids = native_tokens or {getattr(t, "content", None): i for i, t in added_tokens.items()}
     role_stop_ids = {token_ids[t] for t in ("<|observation|>", "<|tool|>", "<|system|>", "<|im_system|>", "<|message_tool|>", "[TOOL_RESULTS]", "<｜tool▁outputs▁begin｜>",
         "<｜tool▁output▁begin｜>") if t in token_ids}
     if token_ids.get("<|message_user|>") == Q_first: role_stop_ids.add(Q_first)
@@ -1336,7 +1353,7 @@ def train_on_responses_only(
     # Per-part templates (Inkling, Muse Glimmer) open each message with the response marker: consecutive parts join into one span
     # only when the turn ends with a special token no inner part ends with (Inkling <|content_model_end_sampling|>, Muse Glimmer <|eot|>).
     part_spans, turn_end_ids = False, {eos_token_id}
-    if _auto_parts or _detected_parts:
+    if not native_tokens and (_auto_parts or _detected_parts):
         _render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
         _probe = "⁠PARTPROBE⁠"
         _str, _lst = (lambda s: s), (lambda s: [{"type": "text", "text": s}])

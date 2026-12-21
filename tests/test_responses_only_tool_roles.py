@@ -192,15 +192,14 @@ TOOL_CHAT = [
 def test_cached_tokenizer_tool_conversation(repo, call_text):
     transformers = pytest.importorskip("transformers")
     try:
-        tokenizer = transformers.AutoTokenizer.from_pretrained(repo)
+        tokenizer = transformers.AutoTokenizer.from_pretrained(repo, **({"mode": "finetuning"} if "Mistral" in repo else {}))
     except Exception as e:  # offline runner
         pytest.skip(f"cannot load {repo}: {e}")
     chat = TOOL_CHAT
     if "DeepSeek" in repo:  # these templates concatenate the arguments as a JSON string
         function = {"name": "multiply", "arguments": '{"a": 77, "b": 88}'}
         chat = [TOOL_CHAT[0], TOOL_CHAT[1] | {"tool_calls": [CALL | {"function": function}]}, *TOOL_CHAT[2:]]
-    text = tokenizer.apply_chat_template(chat, tools = TOOLS, tokenize = False)
-    input_ids = tokenizer(text, add_special_tokens = False).input_ids
+    input_ids = tokenizer.apply_chat_template(chat, tools = TOOLS, tokenize = True, return_dict = False)
     labels = train_on_responses_only(None, tokenizer = tokenizer, return_function = True)(
         {"input_ids": [input_ids]}
     )["labels"][0]
@@ -271,3 +270,20 @@ def test_glm_system_after_a_reply_is_masked():
     ], tokenize = False), add_special_tokens = False).input_ids
     labels = fn({"input_ids": [ids]})["labels"][0]
     assert tok.decode([i for i, label in zip(ids, labels) if label != -100]) == "AONEATWO"
+
+
+@pytest.mark.parametrize("last_response_only", [False, True])
+def test_mistral_common_uses_native_chat_ids(last_response_only):
+    tokenizer = _Tokenizer(("[OTHER]",))
+    tokenizer.backend = "mistral_common"
+    tokenizer.tokenizer = object()
+    tokenizer.eos_token_id = 2
+    tokenizer.all_special_tokens = ["</s>", "[INST]", "[/INST]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]"]
+    tokenizer.all_special_ids = [2, 3, 4, 7, 8]
+    tokenizer.added_tokens_decoder = None
+    mask = train_on_responses_only(None, tokenizer = tokenizer, return_function = True, last_response_only = last_response_only)
+    row = [3, 101, 4, 102, 2, 7, 103, 8, 104, 2]
+    expected = [-100] * 8 + [104, 2]
+    if not last_response_only:
+        expected[3:5] = [102, 2]
+    assert mask({"input_ids": [row]})["labels"] == [expected]
