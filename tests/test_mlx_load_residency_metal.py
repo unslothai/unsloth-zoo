@@ -818,6 +818,7 @@ def test_ple_ram_budget(tmp_path, monkeypatch):
     monkeypatch.setattr(_memory, "_BANKS", banks)
     monkeypatch.setattr(ane, "_BANKS", banks)
     monkeypatch.setattr(_memory, "_pressure_level", lambda: 1)
+    monkeypatch.setattr(mx, "device_info", lambda device = mx.cpu: {"memory_size": 8 << 30} if device == mx.gpu else {})
     monkeypatch.setattr(mx, "get_memory_limit", lambda: 6 << 30)
     monkeypatch.setattr(mx, "get_cache_memory", lambda: 400)
     monkeypatch.setattr(mx, "get_active_memory", lambda: 500)
