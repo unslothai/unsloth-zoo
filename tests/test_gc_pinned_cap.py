@@ -72,7 +72,7 @@ def test_pins_until_the_cap_then_goes_pageable(monkeypatch, gc_module, pin_reque
 
 
 @pytest.mark.usefixtures("checkpoint_streams")
-@pytest.mark.parametrize("cap", [4, 6])
+@pytest.mark.parametrize("cap", [0, 4, 6])
 def test_legacy_cuda_checkpoint_reuses_compact_pinned_slots(gc_module, pin_requests, monkeypatch, cap):
     G = gc_module
     monkeypatch.setattr(G, "DEVICE_TYPE", "cuda")
@@ -84,7 +84,8 @@ def test_legacy_cuda_checkpoint_reuses_compact_pinned_slots(gc_module, pin_reque
     monkeypatch.setattr(G, "_synchronize_used_devices", lambda: None)
     monkeypatch.delenv("UNSLOTH_GC_PINNED_EXACT", raising = False)
     G.GC_PINNED_CAP = cap * MIB + 64
-    G.CPU_BUFFERS = [G._new_host_buffer(16, torch.float32)]
+    G.CPU_BUFFERS = [] if cap == 6 else [G._new_host_buffer(16, torch.float32)]
+    pin_requests.clear()
     original = G._new_host_buffer
 
     def replace(numel, dtype):
@@ -100,6 +101,10 @@ def test_legacy_cuda_checkpoint_reuses_compact_pinned_slots(gc_module, pin_reque
         out.sum().backward()
         assert torch.equal(x.grad, x.detach() * 2)
         slot = G.CPU_BUFFERS[0]
+        if cap == 0:
+            assert pin_requests == [False]
+            assert slot.numel() == x.numel()
+            break
         if i == 0:
             assert G._storage_bytes(slot) == 4 * MIB
             tail = weakref.ref(slot._gc_tail)

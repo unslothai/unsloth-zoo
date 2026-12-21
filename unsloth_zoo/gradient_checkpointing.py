@@ -206,7 +206,7 @@ def _mark_host_buffer(buffer):
     return buffer
 
 
-def _new_host_buffer(numel, dtype):
+def _new_host_buffer(numel, dtype, *, pageable_numel = None):
     nbytes = numel * dtype.itemsize
     if PINNED_MEMORY_AVAILABLE and not _pinned_memory_disabled():
         with _PINNED_LOCK:  # held through allocation: no double-spent headroom
@@ -217,10 +217,10 @@ def _new_host_buffer(numel, dtype):
                     _release_pinned(nbytes)
                     if not _is_host_alloc_oom(e): raise
                     _warn_pinned_unavailable(e)
-    return _mark_host_buffer(torch.empty(numel, dtype = dtype, device = "cpu"))
+    return _mark_host_buffer(torch.empty(pageable_numel or numel, dtype = dtype, device = "cpu"))
 
 
-def _grow_host_buffer(buffer, new_size):
+def _grow_host_buffer(buffer, new_size, *, pageable_numel = None):
     """resize_ on a pinned buffer issues a fresh, larger cudaHostAlloc, which can fail."""
     if new_size <= buffer.numel(): return _mark_host_buffer(buffer)
     new_size = _exact_growth_numel(new_size, buffer.element_size())
@@ -238,7 +238,7 @@ def _grow_host_buffer(buffer, new_size):
     with _PINNED_LOCK:  # held through allocation: no double-spent headroom
         if pinned and not _reserve_pinned(new_bytes):
             _release_pinned(old_bytes)
-            replacement = _mark_host_buffer(torch.empty(new_size, dtype = buffer.dtype, device = "cpu"))
+            replacement = _mark_host_buffer(torch.empty(pageable_numel or new_size, dtype = buffer.dtype, device = "cpu"))
             if GC_PINNED_CAP == _PIN_PER_BLOCK:
                 # Free the old block rather than leave it cached beside the pageable copy.
                 try:
@@ -257,7 +257,7 @@ def _grow_host_buffer(buffer, new_size):
             if not _is_host_alloc_oom(e) or not buffer.is_pinned(): raise
             _release_pinned(old_bytes)
             _warn_pinned_unavailable(e)
-            return _mark_host_buffer(torch.empty(new_size, dtype = buffer.dtype, device = "cpu"))
+            return _mark_host_buffer(torch.empty(pageable_numel or new_size, dtype = buffer.dtype, device = "cpu"))
 
 
 # Host allocator rounds pinned blocks to powers of two and keeps freed ones pinned until
@@ -754,14 +754,14 @@ def _view_bytes_as(buffer, nbytes, dtype, shape):
     return buffer.view(torch.uint8)[:nbytes].view(dtype).view(shape)
 
 
-def _grow_slot(x, numel, arg):
+def _grow_slot(x, numel, dtype, arg):
     global _EXACT_OUTGROWN
     head = 1 << (numel.bit_length() - 1)
     # Only split when two allocator blocks save at least 25% and flattening needs no GPU copy.
     split = (
         DEVICE_TYPE == "cuda" and _TORCH_MINOR < (2, 14) and not torch.version.hip
-        and numel * x.element_size() > 4 << 20 and head < numel <= head + head // 2
-        and x.numel() <= head and getattr(x, HOST_PINNED_ATTR, False)
+        and numel * dtype.itemsize > 4 << 20 and head < numel <= head + head // 2
+        and (x is None or (x.numel() <= head and getattr(x, HOST_PINNED_ATTR, False)))
         and arg.is_contiguous() and not _host_alloc_settings_active()
         and os.environ.get("UNSLOTH_GC_PINNED_EXACT", "1") != "0"
     )
@@ -769,13 +769,16 @@ def _grow_slot(x, numel, arg):
         _release_slot(x._gc_tail)
         del x._gc_tail
         _EXACT_OUTGROWN = True
-    if split:
-        if x.numel() < head: x = _grow_host_buffer(x, head)
-        if getattr(x, HOST_PINNED_ATTR, False):
-            length = max(head // 8, 1 << (numel - head - 1).bit_length())
-            x._gc_tail = _new_host_buffer(length, x.dtype)
-            return x
-    return _grow_host_buffer(x, numel)
+    if not split:
+        return _new_host_buffer(numel, dtype) if x is None else _grow_host_buffer(x, numel)
+    if x is None:
+        x = _new_host_buffer(head, dtype, pageable_numel = numel)
+    elif x.numel() < head:
+        x = _grow_host_buffer(x, head, pageable_numel = numel)
+    if getattr(x, HOST_PINNED_ATTR, False):
+        length = max(head // 8, 1 << (numel - head - 1).bit_length())
+        x._gc_tail = _new_host_buffer(length, dtype)
+    return x
 
 
 def _copy_slot(host, device, nbytes, dtype, to_host):
@@ -2371,24 +2374,21 @@ class UnslothCheckpointFunction(torch.autograd.Function):
 
                         lease = _CpuSlotLease(device_index, EXTRA_STREAM)
                         CPU_INDEX = lease.index
-                        # Extend buffer size
                         while CPU_INDEX >= len(CPU_BUFFERS):
                             with _no_inference_mode():
-                                x = _new_host_buffer(-(-new_size // GPU_BUFFER.element_size()), GPU_BUFFER.dtype)
+                                x = _grow_slot(None, -(-new_size // GPU_BUFFER.element_size()), GPU_BUFFER.dtype, arg)
                             CPU_BUFFERS.append(x)
                         pass
 
                         x = CPU_BUFFERS[CPU_INDEX]
                         shape = arg.shape
-                        # Elements of each buffer's own dtype needed for new_size bytes, rounded up.
                         host_numel = -(-new_size // x.element_size())
                         if host_numel > x.numel() and (
                             not hasattr(x, "_gc_tail") or host_numel > x.numel() + x._gc_tail.numel()
                             or not arg.is_contiguous()
                         ):
                             with _no_inference_mode():
-                                x = _grow_slot(x, host_numel, arg)
-                            # Backward reads this slot by index, so store the replacement back.
+                                x = _grow_slot(x, host_numel, x.dtype, arg)
                             CPU_BUFFERS[CPU_INDEX] = x
                         gpu_numel = -(-new_size // GPU_BUFFER.element_size())
                         if gpu_numel > GPU_BUFFER.numel():
