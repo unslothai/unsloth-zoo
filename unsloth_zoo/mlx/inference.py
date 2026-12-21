@@ -78,12 +78,16 @@ def _function_ast(function):
     return ast.parse(textwrap.dedent(inspect.getsource(function))).body[0]
 
 
+_UNPARSED_TARGET = r"(?:[^()\n]|\([^()\n]*\))+"
+
+
 @functools.cache
 def _ast_fingerprint(function):
-    # ast.unparse is version-stable once the 3.9/3.10 tuple parentheses are dropped; ast.dump is not.
+    # ast.unparse (after the normalizations below) is version-stable; ast.dump is not.
     source = ast.unparse(_function_ast(function))
-    source = re.sub(r"^(\s*)\(([^()\n]+)\) = ", r"\1\2 = ", source, flags = re.M)
-    source = re.sub(r"\bfor \(([^()\n]+)\) in ", r"for \1 in ", source)
+    source = re.sub(rf"^(\s*)\(({_UNPARSED_TARGET})\) = ", r"\1\2 = ", source, flags = re.M)
+    source = re.sub(rf"\bfor \(({_UNPARSED_TARGET})\) in ", r"for \1 in ", source)
+    source = re.sub(r"\blambda :", "lambda:", source)
     return hashlib.sha256(source.encode()).hexdigest()[:16]
 
 
@@ -5165,7 +5169,7 @@ def _qwen4_fast_hc_plan(module):
     wide_norm_template = [("T", mx.bfloat16), ("G", g), ("STREAMS", streams),
                           ("INJECT", inject), ("IBITS", ibits), ("IGS", igs)]
     wide_up_template = [("T", mx.bfloat16), ("G", g), ("STREAMS", streams), ("K", lr),
-                        ("GS", up.group_size), ("BITS", up.bits), ("INJECT", inject), ("NSG", 8)]
+                        ("GS", up.group_size), ("BITS", up.bits), ("INJECT", inject)]
     tiles = (g * streams) // out
 
     def launch(x, folded):
@@ -5215,10 +5219,13 @@ def _qwen4_fast_hc_plan(module):
             else:
                 down_out = mx.quantized_matmul(
                     normed, d.weight, d.scales, d.biases, transpose = True, group_size = d.group_size, bits = d.bits)
+                # Sixteen SIMD groups leave 20 KiB for the shared activation rows.
+                wide_simdgroups = 16 if rows >= 24 and bm * 16 * lr <= 20480 else 8
+                wide_threads = 32 * wide_simdgroups
                 mixed, injection = up_mat(
                     inputs = [down_out, inj_parts if inject else unused_f32, normed, u.weight, u.scales, u.biases],
-                    template = [*wide_up_template, ("BM", bm), ("ROWS_TOTAL", rows)],
-                    grid = (256 * (g // 16), 1, 1), threadgroup = (256, 1, 1),
+                    template = [*wide_up_template, ("NSG", wide_simdgroups), ("BM", bm), ("ROWS_TOTAL", rows)],
+                    grid = (wide_threads * (g // (2 * wide_simdgroups)), 1, 1), threadgroup = (wide_threads, 1, 1),
                     output_shapes = [(*x.shape[:-1], g), (*x.shape[:-1], streams) if inject else (1,)],
                     output_dtypes = [x.dtype] * 2)
         else:
@@ -8111,12 +8118,16 @@ _GROUPED_THREE_BIT_ROWS_WITH_NAX = 3
 # Fast Verify blocks from this many rows read gate/up through grouped_dot_wide; narrower blocks lose by it.
 _GROUPED_WIDE_GATE_UP_MIN_ROWS = 7
 _WIDE_GATE_UP_ROWS = 4
-# Measured to here: wider Fast Verify blocks keep the half codes and the wide gate/up past the fused down's eight rows.
-_GROUPED_VERIFY_MAX_ROWS = 16
+_GROUPED_VERIFY_MAX_ROWS = 32
 
 
 def _grouped_verify_options(rows, bits, down_bits, fast_verify):
-    if not (fast_verify and 4 < rows <= _GROUPED_VERIFY_MAX_ROWS and _verify_nax_available()):
+    if not (fast_verify and 4 < rows <= _GROUPED_VERIFY_MAX_ROWS):
+        return False, False, False
+    # Wider blocks slow down 6-bit experts and give no consistent win at 8 bits.
+    if rows > 16 and (bits, down_bits) not in ((2, 2), (3, 3), (4, 4), (5, 5), (3, 5), (4, 5)):
+        return False, False, False
+    if not _verify_nax_available():
         return False, False, False
     half_codes = 8 % bits != 0 or 8 % down_bits != 0
     combine = down_bits in (4, 5, 6)
@@ -17020,7 +17031,7 @@ def _lane_verify_class(base):
                                   and _lane_low(language_model, inputs.size))
         operands = matmul.qwen4_verify_operands.set(
             qwen4 and _VERIFY_STATE.lane and isinstance(inputs, mx.array) and inputs.ndim == 2
-            and inputs.shape[0] == 1 and 5 <= inputs.shape[1] <= 8)
+            and 5 <= inputs.size <= matmul._LANE_TENSOR_FOLD_ROWS and (inputs.size > 8 or inputs.shape[0] == 1))
         try:
             return getattr(base, entry)(self, language_model, *args, **kwargs)
         finally:
@@ -23966,10 +23977,11 @@ def _known_banded_kernel(kernel):
         if kernel_node["name"] != "CustomKernel":
             return False
         _, source, _, *abi = kernel_node["arguments"]
-        source_hash = hashlib.sha256(source.encode()).hexdigest()
+        # mlx 0.33.0 spells template parameters into MLX's generated kernel name.
+        source_hash = hashlib.sha256(re.sub(r"\bcustom_kernel_\w+", "custom_kernel", source).encode()).hexdigest()
     except (TypeError, ValueError, RuntimeError, AttributeError, KeyError):
         return False
-    return (source_hash == "f3cb28d33cac17b3bc7782da6b6073a0c69b57b624f5429d40cb70acd72b36bc"
+    return (source_hash == "b2ebf395af40bd33230bbbc263d96a8035c44b4ba47ecf5154978a61a620b580"
             and abi == [8, 8, 1, 8, 8, 1, [(True, True, False), (False, True, False), (True, False, False),
                                            (False, False, False)], False, [], False, 0, 0])
 

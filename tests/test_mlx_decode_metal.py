@@ -2057,7 +2057,8 @@ def test_qwen4_prefill_scope_steps_aside(reason, monkeypatch, caplog):
         for _ in range(2):
             _assert_same(hc(x), expected)
     assert patched == (reason in ("short", "differs", "wide", "sliced"))
-    assert ("differs from the version" in caplog.text) == (reason in ("body", "wrapped", "rebound"))
+    assert any("differs from the version" in r.getMessage() and not r.getMessage().startswith("mlx_lm.")
+               for r in caplog.records) == (reason in ("body", "wrapped", "rebound"))
     assert caplog.text.count("differs from mlx-vlm's") == (reason == "differs")
     assert type(hc) is cls
 
@@ -2145,14 +2146,18 @@ def test_qwen4_gdn_prefill_kernels_match_mlx_vlm_bitwise(dtype, activation, monk
             cf_ref, cf_got = cache_cls(2), cache_cls(2)
             yf_ref = mod(xf, cache = cf_ref)
             before = list(counts)
+            contract, = (c for spec, c in decode._GDN_PREFILL_SPECS
+                         if (spec.module, spec.cls_name) == (cls.__module__, cls.__name__))
+            fused = decode._resolved_bindings(contract, report = False) is not None
+            assert fused or cls.__module__.startswith("mlx_lm.")   # mlx-lm 0.31.x bodies predate the contracts
             with decode.fused_qwen4_prefill(mod):
-                assert hasattr(type(mod), "_unsloth_qwen4_prefill_native")
-                assert hasattr(type(mod.norm), "_unsloth_qwen4_prefill_native")
+                assert hasattr(type(mod), "_unsloth_qwen4_prefill_native") == fused
+                assert hasattr(type(mod.norm), "_unsloth_qwen4_prefill_native") == fused
                 yf_got = mod(xf, cache = cf_got)
                 yf_got2 = mod(xf, cache = cf_got)
             yf_ref2 = mod(xf, cache = cf_ref)
             mx.eval(yf_ref, yf_ref2, yf_got, yf_got2, cf_ref[0], cf_ref[1], cf_got[0], cf_got[1])
-            assert counts[0] >= before[0] + 2 and counts[1] >= before[1] + 2
+            assert (counts[0] >= before[0] + 2 and counts[1] >= before[1] + 2) == fused
             _assert_same((yf_got, yf_got2, cf_got[0], cf_got[1]), (yf_ref, yf_ref2, cf_ref[0], cf_ref[1]))
             assert type(mod) is cls
 
@@ -2785,6 +2790,36 @@ def test_fast_qwen4_hc_wide_rows_fold_and_reverse(spec, combine, fold, rows, mon
 
 
 @_needs_qwen4
+@_needs_wide_hc
+def test_fast_qwen4_hc_wide_up_keeps_batch_rows(monkeypatch):
+    module = _stream_read(hidden_size = 2048, lowrank = 256, down = (8, 64), up = (8, 64), inject = (8, 64))
+    norm, up = decode._qwen4_wide_hc_kernels()
+    calls = []
+
+    def compare_up(**options):
+        simdgroups = dict(options["template"])["NSG"]
+        calls.append(simdgroups)
+        actual = up(**options)
+        template = [(name, 8 if name == "NSG" else value) for name, value in options["template"]]
+        baseline = up(**dict(options, template = template, threadgroup = (256, 1, 1)))
+        _assert_same(actual, baseline)
+        return actual
+
+    monkeypatch.setattr(decode, "_qwen4_wide_hc_kernels", lambda: (norm, compare_up))
+    monkeypatch.setattr(decode, "_QWEN4_SG_HC_ROWS", ())
+    monkeypatch.setattr(decode, "_QWEN4_FAST_HC_VERDICTS", {})
+    with decode.fused_qwen4_decode(module, _modules = [("mlp_hyper_connection", module)]):
+        launch = decode._qwen4_fast_hc_plan(module)
+        for width in (5, 6, 8):
+            x, branch, gates = [mx.random.normal((4, width, size), key = mx.random.key(size + width)).astype(mx.bfloat16)
+                                for size in (8192, 2048, 4)]
+            got = launch(x, (branch, gates, x))
+            reverse = launch(x[::-1, ::-1], (branch[::-1, ::-1], gates[::-1, ::-1], x[::-1, ::-1]))
+            _assert_same(got, tuple(value[::-1, ::-1] for value in reverse))
+    assert calls == [8, 8, 16, 16, 16, 16]
+
+
+@_needs_qwen4
 # Width 3072 gives each fused tile a 768-wide K slice, two passes of its normalize loop.
 @pytest.mark.parametrize("rows,combine,g", [(3, True, 2048), (3, False, 2048), (4, True, 2048), (8, True, 2048), (5, False, 2048), (6, True, 3072)])
 def test_fast_qwen4_hc_tiled_rows(rows, combine, g, monkeypatch):
@@ -3172,7 +3207,7 @@ def test_padded_row_decode_matches_the_gather_fallback_bitwise(heads, kv_heads, 
     with decode.exact_padded_row_decode(_text_model(True)):
         gathers.clear()
         out = native._qwen3_5_left_padded_attention(queries, keys, values, cache = cache, scale = dim ** -0.5, mask = None)
-    assert not gathers
+    assert bool(gathers) == (heads // kv_heads > decode._vector_rows_limit())   # past it, the ragged kernel serves
     _equal(out, stock)
 
 
