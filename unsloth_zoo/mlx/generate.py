@@ -2977,16 +2977,18 @@ def _queued_tokens_left(sequence) -> int:
 def _checked_int8_cache_state(cache):
     import mlx.core as mx
     from mlx.utils import tree_map
+    from mlx_vlm.models import cache as caches
     from mlx_vlm.models.cache import ArraysCache, BatchKVCache, KVCache, QuantizedKVCache
     from .inference import _loaded_module
 
     if type(cache) is not list:
         return None
+    ragged = (getattr(caches, name, None) for name in ("RaggedKVCache", "RaggedBatchKVCache"))  # mlx-vlm >= 0.8.6
     qwen4 = _loaded_module("mlx_vlm.models.qwen4_exp.language")
     qsa_kv = getattr(qwen4, "QSAKVCache", None)
     qsa_qkv = getattr(qwen4, "QSAQuantizedKVCache", None)
     qsa_batch = getattr(qwen4, "BatchQSAKVCache", None)
-    kv_types = tuple(t for t in (BatchKVCache, KVCache, QuantizedKVCache, qsa_kv, qsa_qkv) if t is not None)
+    kv_types = tuple(t for t in (BatchKVCache, KVCache, QuantizedKVCache, qsa_kv, qsa_qkv, *ragged) if t is not None)
     copy = lambda value: mx.array(value) if isinstance(value, mx.array) else value
     state = []
     for entry in cache:
@@ -3064,8 +3066,9 @@ def _int8_prefill(model, cache_only, unread, args, cache, kwargs):
 
 
 # mlx-vlm <= 0.8.4, 0.8.5 (checkpoints skip image blocks; padded rows keep more logits: neither reaches one unpadded row).
+# SpeculativePrefill.append: mlx-vlm <= 0.8.5, 0.8.6 (crops kept features to a sliding drafter's context_limit).
 _CACHE_ONLY_STEP_CONTRACT = {"mlx_vlm.generate.ar": {"PromptProcessingBatch.prompt_step": ("09adc871ae3fc44f", "37678e231bb0c366")},
-                             "mlx_vlm.speculative.utils": {"SpeculativePrefill.append": "100db78da92c9911"}}
+                             "mlx_vlm.speculative.utils": {"SpeculativePrefill.append": ("100db78da92c9911", "7a2fd221e76fbd67")}}
 _HOST_IDS_STEP_CONTRACT = {"mlx_vlm.generate.ar": _CACHE_ONLY_STEP_CONTRACT["mlx_vlm.generate.ar"]}
 
 
@@ -3280,10 +3283,11 @@ def _row_view(entry, index: int):
     keys = getattr(entry, "keys", None)
     if keys is None or isinstance(keys, (tuple, list)) or keys.shape[0] != 1:
         return None
-    if name == "KVCache":
-        view, start, end = module.KVCache(), 0, entry.offset
-    elif name == "BatchKVCache":
-        view, start, end = module.KVCache(), int(entry.left_padding[index].item()), entry._idx
+    if name in ("KVCache", "RaggedKVCache"):
+        view, start, end = type(entry)(), 0, entry.offset
+    elif name in ("BatchKVCache", "RaggedBatchKVCache") and not getattr(entry, "_ragged", False):
+        view = getattr(entry, "single_type", module.KVCache)()
+        start, end = int(entry.left_padding[index].item()), entry._idx
     elif name == "BatchRotatingKVCache" and not entry.rotated:
         view, start, end = module.RotatingKVCache(entry.max_size), max(0, int(entry.left_padding[index].item())), entry._idx
     else:
