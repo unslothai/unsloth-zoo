@@ -2376,6 +2376,9 @@ def test_relative_probe_reaches_every_key_block_and_tail():
     (130, 70, 50, 40, {"head_dim": 96, "d_rel": 5, "before": 9}), (200, 100, 0, 48, {"padding": (150, 3), "before": 64}),
     (150, 90, 64, 48, {"strided": True, "head_dim": 64, "before": 20}), (300, 1023, 1024, 1024, {"before": 500}),
     (130, 70, 512, 512, {}), (150, 90, 0, 1024, {}),
+    (2048, 0, 1024, 1024, {"own": True}), (2048, 0, 0, 1024, {"own": True}), (72, 2902, 1024, 1024, {"own": True}),
+    (1879, 1095, 1024, 1024, {"before": 72, "own": True}), (1398, 2601, 0, 1024, {"before": 553, "own": True}),
+    (553, 3446, 0, 1024, {"own": True}), (64, 40, 16, 12, {"before": -40, "sink": -math.inf}),
 ])
 def test_relative_attention_matches_the_stock_mask_and_sdpa(tokens, history, sliding, extent, options):
     pytest.importorskip("mlx_vlm.models.inkling.language")
@@ -2383,6 +2386,7 @@ def test_relative_attention_matches_the_stock_mask_and_sdpa(tokens, history, sli
 
     options = dict(options)
     before = options.pop("before", 0)   # a query tile ending this many rows before the last query
+    own = options.pop("own", False)
     route = None
     # A build its probe accepts must match on calls that keep the build: more queries, more history, an earlier tile.
     for more, extra, earlier in ((0, 0, 0), (64, 32, 0), (0, 0, 7)):
@@ -2398,6 +2402,7 @@ def test_relative_attention_matches_the_stock_mask_and_sdpa(tokens, history, sli
                 f"the installed mlx {route.family} attention headers no longer match their pin in _RELATIVE_FAMILIES")
             if not attention.relative_attention_probe(route, q.shape[0], proj, q.shape[-1] ** -0.5,
                                                       _relative_reference(sliding, extent)):
+                assert not own, route
                 assert route.family == "nax"   # some NAX builds compute wrong values; a refused build keeps the stock call
                 return
         assert call == route

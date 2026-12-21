@@ -2936,6 +2936,11 @@ _RELATIVE_PROLOGUE = r"""
   const int qL = geo[0], kL = geo[1], gqa_factor = geo[2], NK = geo[3], NQ_aligned = geo[4], NK_aligned = geo[5];
   const int qL_rem = geo[6], kL_rem = geo[7], H = geo[8], qoff = geo[9];
   const int pad_b = HAS_PAD ? pad[tid.z] : 0;
+  // When each row sees its own key, skip blocks no row sees: a row's first visible block zeroes their sums. Last: sink.
+  const int row_lo = int(tid.x) * BQ + qoff, row_hi = min(int(tid.x) * BQ + BQ, qL) - 1 + qoff;
+  const bool banded = pad_b <= row_lo && row_hi < kL - 1;
+  const int kb_lo = banded && SLIDING > 0 ? max(0, row_lo - SLIDING + 1) / BK : 0;
+  const int kb_hi = banded ? row_hi / BK + 1 : NK;
 
   ulong3 tidl{tid.x, tid.y, tid.z};
   const device T* Q = q + tidl.z * q_strides[0] + tidl.y * q_strides[1] + tidl.x * BQ * q_strides[2];
@@ -3031,6 +3036,11 @@ _RELATIVE_STEEL_SOURCE = _RELATIVE_PROLOGUE + r"""
   }
 """ + _relative_rows("TQ", "int(tid.x) * BQ + tm + sm", "kFragSize") + r"""
   for (int kb = 0; kb < NK; kb++) {
+    if (kb < kb_lo || (kb >= kb_hi && kb < NK - 1)) {
+      loader_k.next();
+      loader_v.next();
+      continue;
+    }
     const bool last_k = !ALIGNED_K && kb == NK_aligned;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (last_k) {
@@ -3185,6 +3195,11 @@ _RELATIVE_NAX_SOURCE = _RELATIVE_PROLOGUE + r"""
   const short lim_rows_k = kL_rem;
 """ + _relative_rows("kRowsPT", "int(tid.x) * BQ + tm + sm", "otile_t::kFragRowsJump") + r"""
   for (int kb = 0; kb < NK; kb++) {
+    if (kb < kb_lo || (kb >= kb_hi && kb < NK - 1)) {
+      K += BK * int(k_strides[2]);
+      V += BK * int(v_strides[2]);
+      continue;
+    }
     const int is_last_k = (kb == NK_aligned);
     using stile_t = NAXTile<AccumType, TQ, TK>;
     stile_t Stile;
