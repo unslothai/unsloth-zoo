@@ -4,9 +4,11 @@
 
 """Buffers past the pinned cap go pageable, not raise; CPU only, torch.empty is spied."""
 import types
+import weakref
 
 import pytest
 import torch
+from test_gc_interleaved_schedules import G as checkpoint_streams  # noqa: F401
 
 
 @pytest.fixture
@@ -67,6 +69,52 @@ def test_pins_until_the_cap_then_goes_pageable(monkeypatch, gc_module, pin_reque
     assert pin_requests == [True, False]
     assert getattr(a, gc_module.HOST_PINNED_ATTR) and not getattr(b, gc_module.HOST_PINNED_ATTR)
     assert gc_module.GC_PINNED_BYTES == 2048
+
+
+@pytest.mark.usefixtures("checkpoint_streams")
+@pytest.mark.parametrize("cap", [4, 6])
+def test_legacy_cuda_checkpoint_reuses_compact_pinned_slots(gc_module, pin_requests, monkeypatch, cap):
+    G = gc_module
+    monkeypatch.setattr(G, "DEVICE_TYPE", "cuda")
+    monkeypatch.setattr(G, "_TORCH_MINOR", (2, 10))
+    monkeypatch.setattr(G, "_GC_PINNED_EXACT", False)
+    monkeypatch.setattr(G, "_EXACT_OUTGROWN", False)
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch._C, "_host_emptyCache", lambda: None, raising = False)
+    monkeypatch.setattr(G, "_synchronize_used_devices", lambda: None)
+    monkeypatch.delenv("UNSLOTH_GC_PINNED_EXACT", raising = False)
+    G.GC_PINNED_CAP = cap * MIB + 64
+    G.CPU_BUFFERS = [G._new_host_buffer(16, torch.float32)]
+    original = G._new_host_buffer
+
+    def replace(numel, dtype):
+        assert tail() is None
+        return original(numel, dtype)
+
+    for i, size in enumerate((5, 5, 3, 5, 6, 6, 8)):
+        G.FIRST_PASS = True
+        x = torch.randn(size, 256, 1024, requires_grad = True)
+        if i == 4: monkeypatch.setattr(G, "_new_host_buffer", replace)
+        if i == 5: x = x.transpose(1, 2).detach().requires_grad_()
+        out = G.UnslothCheckpointFunction.apply(torch.square, True, x)
+        out.sum().backward()
+        assert torch.equal(x.grad, x.detach() * 2)
+        slot = G.CPU_BUFFERS[0]
+        if i == 0:
+            assert G._storage_bytes(slot) == 4 * MIB
+            tail = weakref.ref(slot._gc_tail)
+            assert G._storage_bytes(tail()) == MIB
+            assert getattr(tail(), G.HOST_PINNED_ATTR) == (cap == 6)
+            assert sum(sum(blocks) for blocks in G._PINNED_LIVE.values()) == min(5, cap) * MIB
+        elif i < 4:
+            assert slot._gc_tail is tail()
+        elif i == 4:
+            assert G._storage_bytes(slot._gc_tail) == 2 * MIB
+            assert getattr(slot._gc_tail, G.HOST_PINNED_ATTR) == (cap == 6)
+        else:
+            assert not hasattr(slot, "_gc_tail")
+    G._release_pool_pinned()
+    assert not G._PINNED_LIVE
 
 
 def test_growth_past_the_cap_swaps_to_pageable(monkeypatch, gc_module, pin_requests):
