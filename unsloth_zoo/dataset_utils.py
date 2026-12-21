@@ -234,7 +234,10 @@ def _response_tokenizer(processor):
     if hasattr(tok, "all_special_tokens"):
         return tok, dict(zip(tok.all_special_tokens, tok.all_special_ids))
     vocab = instruct.tokenizer
-    return tok, {vocab.id_to_piece(i): i for i in vocab.special_ids}
+    ids = getattr(vocab, "special_ids", None)
+    if ids is None:
+        ids = getattr(vocab, "_control_tokens", None) or tok._all_special_ids()
+    return tok, {vocab.id_to_piece(i): i for i in ids}
 
 
 def get_chat_template_parts(tokenizer, *, _contextual = None):

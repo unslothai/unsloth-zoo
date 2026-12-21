@@ -191,8 +191,15 @@ TOOL_CHAT = [
 ])
 def test_cached_tokenizer_tool_conversation(repo, call_text):
     transformers = pytest.importorskip("transformers")
+    kwargs = {}
+    if "Mistral" in repo:
+        try:
+            from mistral_common.protocol.instruct.validator import ValidationMode
+            kwargs["mode"] = ValidationMode.finetuning
+        except ImportError:
+            kwargs["mode"] = "finetuning"
     try:
-        tokenizer = transformers.AutoTokenizer.from_pretrained(repo, **({"mode": "finetuning"} if "Mistral" in repo else {}))
+        tokenizer = transformers.AutoTokenizer.from_pretrained(repo, **kwargs)
     except Exception as e:  # offline runner
         pytest.skip(f"cannot load {repo}: {e}")
     chat = TOOL_CHAT
@@ -302,6 +309,22 @@ def test_native_exclusion_preserves_literal_text(native_tokenizer):
                                    mask_out_tokens = ["[TOOL_CALLS]"])
     row = [3, 101, 4, 9, 102] + literal + [2]
     assert mask({"input_ids": [row]})["labels"] == [[-100] * 4 + [102] + literal + [2]]
+
+
+@pytest.mark.parametrize("tekken", [False, True])
+def test_legacy_native_token_ids(native_tokenizer, tekken):
+    from types import SimpleNamespace
+
+    names = dict(zip(native_tokenizer.all_special_ids, native_tokenizer.all_special_tokens))
+    del native_tokenizer.all_special_tokens
+    vocab = SimpleNamespace(id_to_piece = names.__getitem__)
+    native_tokenizer.tokenizer.instruct_tokenizer = SimpleNamespace(tokenizer = vocab)
+    if tekken:
+        native_tokenizer._all_special_ids = lambda: set(names)
+    else:
+        vocab._control_tokens = set(names)
+    mask = train_on_responses_only(None, tokenizer = native_tokenizer, return_function = True)
+    assert mask({"input_ids": [[3, 101, 4, 102, 2]]})["labels"] == [[-100] * 3 + [102, 2]]
 
 
 def test_flexible_native_markers(native_tokenizer):
