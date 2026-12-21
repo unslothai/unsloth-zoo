@@ -159,7 +159,7 @@ def _find_common_token_ids(component, tokenizer, force_match = False):
 
     # [0] sentinel: substring may not be a sublist, so track the match in where (loop j can be
     # unbound).
-    original = _without_dummy_prefix(tokenizer(component, add_special_tokens = False).input_ids, component, tokenizer)
+    original = all_input_ids[0] if force_match else _without_dummy_prefix(tokenizer(component, add_special_tokens = False).input_ids, component, tokenizer)
     where = -1
     for j in range(len(original)):
         if original[j : j + len(substring)] == substring:
@@ -553,10 +553,11 @@ def get_chat_template_parts(tokenizer, *, _contextual = None):
         if not core: return 0
         return sum(probe_ids[i : i + len(core)] == core for i in range(len(probe_ids) - len(core) + 1))
     def validate(part, part_name):
-        counts = [(cand, count_matches(_find_common_token_ids(cand, tok, True)[0]))
-                  for cand in (part, " " + part, "\n" + part)]
-        for cand, n in counts:
+        counts = []
+        for cand in (part, " " + part, "\n" + part):
+            n = count_matches(_find_common_token_ids(cand, tok, True)[0])
             if n >= 2: return cand
+            counts.append((cand, n))
         # SentencePiece may fuse a dummy space into the first piece only at text start.
         prefix = tok("\n", add_special_tokens = False).input_ids
         joined = tok("\n" + part, add_special_tokens = False).input_ids
@@ -1706,6 +1707,9 @@ def train_on_responses_only(
 
     _response_loss_masks = ("attention_mask",)
     def _train_on_responses_only(examples):
+        # Leave the original LazyBatch unread so Dataset.map can reuse its Arrow columns.
+        if hasattr(examples, "keys_to_format") and hasattr(examples, "pa_table"):
+            examples = examples.copy()
         result = _mask_documents(examples)
         # Pretokenized rows can be padded inside a response: attention_mask 0 is never a target,
         # while an EOS that doubles as PAD keeps mask 1. Applied after packed rows are rejoined.
@@ -1722,9 +1726,15 @@ def train_on_responses_only(
                 if not isinstance(mask, (list, tuple)) or len(mask) != len(labels):
                     if key == "attention_mask": continue
                     raise ValueError(f"Unsloth: {key} must have one entry per input token.")
-                if 0 not in mask: continue
-                for i, keep in enumerate(mask):
-                    if keep == 0: labels[i] = -100
+                width = mask.count(0)
+                if not width: continue
+                first = mask.index(0)
+                stop = first + width
+                if stop == len(mask) or mask[first:stop].count(0) == width:
+                    labels[first:stop] = -100 if type(labels) is torch_Tensor else [-100] * width
+                else:
+                    for i in range(first, len(mask)):
+                        if mask[i] == 0: labels[i] = -100
         return result
     pass
 
@@ -1835,7 +1845,9 @@ def train_on_responses_only(
             n_minus_1 = n - 1
             j = 0
             is_list = type(input_ids) is list
-            stops = None
+            # Cache only the next hit per ID. Padding can contain thousands of EOS tokens.
+            stops = {}
+            last_search = -1
 
             spans = []
             while j < n:
@@ -1862,23 +1874,20 @@ def train_on_responses_only(
                     assistant_k = k
 
                     j = assistant_k
-                    if is_list and stops is None:
-                        # j can step back, so bisect, not a cursor.
-                        stops = []
-                        for stop_id in inner_stop_ids:
-                            i = -1
-                            while True:
-                                try: i = input_ids.index(stop_id, i + 1)
-                                except ValueError: break
-                                stops.append(i)
-                        stops.sort()
-                        n_stops = len(stops)
                     # Keep the assistant's EOS, but never span another message/sample.
                     while j < n:
                         if is_list:
-                            # Between stops a step only does j += 1; the last token always acts.
-                            s = _bisect_left(stops, j)
-                            j = stops[s] if s < n_stops else n_minus_1
+                            if j < last_search: stops.clear()
+                            last_search = j
+                            best = n_minus_1
+                            for stop_id in inner_stop_ids:
+                                i = stops.get(stop_id, -1)
+                                if i < j:
+                                    try: i = input_ids.index(stop_id, j)
+                                    except ValueError: i = n
+                                    stops[stop_id] = i
+                                if i < best: best = i
+                            j = best
                         token = input_ids[j]
                         if token in boundary_first:
                             if token in response_ends:
@@ -2094,11 +2103,11 @@ def train_on_responses_only(
     # (skip_prepare_dataset=True when _is_vlm), so tokenize before masking.
     def _maybe_tokenize_dataset(dataset):
         if dataset is None:
-            return dataset
+            return dataset, False
         # An empty split has no row to peek at and nothing to tokenize.
         sample = next(iter(dataset), None)
         if sample is None or "input_ids" in sample:
-            return dataset  # Empty, or already tokenized
+            return dataset, False
         # The already-unwrapped text tokenizer, and the `tokenizer =` override
         # when the caller gave one: the response markers were tokenized with it,
         # so encoding here with anything else yields IDs they can never match.
@@ -2125,6 +2134,11 @@ def train_on_responses_only(
         # or a custom auxiliary target, which the tokenizer does not recreate and
         # which the later model-input keep-list never gets the chance to save.
         _raw_columns = getattr(dataset, "column_names", None) or list(sample.keys())
+        # For plain text there are no pre-existing labels or masks to merge from Arrow.
+        fuse = type(dataset) is Dataset and _raw_columns == [text_field] and dataset.format["type"] is None
+        def _tokenize_and_mask(examples):
+            batch = _tokenize_fn(examples)
+            return {**batch, **_train_on_responses_only(batch)}
         if not isinstance(_raw_columns, dict):
             _keep = _model_forward_parameter_names(getattr(trainer, "model", None))
             # The label names too, as the keep-lists further down already do:
@@ -2166,7 +2180,7 @@ def train_on_responses_only(
         import warnings as _w
         with _w.catch_warnings():
             _w.filterwarnings("ignore", message=".*couldn't be hashed properly.*")
-            return dataset.map(_tokenize_fn, **_map_kwargs)
+            return dataset.map(_tokenize_and_mask if fuse else _tokenize_fn, **_map_kwargs), fuse
     pass
 
     # Drop samples with all labels -100 (no training signal). Happens when
@@ -3227,7 +3241,9 @@ def train_on_responses_only(
             )
         # Rank 0 first on a file-backed split: the other ranks then load its cached maps.
         with rank_zero_first(dataset):
-            dataset = _maybe_tokenize_dataset(dataset)
+            dataset, masked = _maybe_tokenize_dataset(dataset)
+            if masked:
+                return _filter_fully_masked(dataset, dataset_name)
             if isinstance(dataset, IterableDataset):
                 dataset = dataset.map(_train_on_responses_only, batch_size = _iterable_batch_size(dataset), batched = True)
             else:

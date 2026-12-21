@@ -251,6 +251,22 @@ def _raw_text_rows(n = 2):
     })
 
 
+def test_plain_text_is_masked_in_one_pass(monkeypatch):
+    trainer = StubTrainer(None, _raw_text_rows())
+    trainer.processing_class = StubTokenizer()
+    original = Dataset.map
+    mapped = []
+
+    def record(dataset, *args, **kwargs):
+        mapped.append(dataset.column_names)
+        return original(dataset, *args, **kwargs)
+
+    monkeypatch.setattr(Dataset, "map", record)
+    out = train_on_responses_only(trainer, INSTRUCTION_PART, RESPONSE_PART, num_proc = 1)
+    assert mapped == [["text"]]
+    assert out.train_dataset["labels"][:] == [[-100] * 4 + [ord("a"), ord(i)] for i in "01"]
+
+
 def test_a_raw_text_only_eval_split_is_allowed_through():
     """A raw text-only eval split is tokenized and masked by the text path with the inner tokenizer, so users need not pretokenize it by hand."""
     trainer = _text_only_trainer()
