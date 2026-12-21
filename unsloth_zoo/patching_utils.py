@@ -632,6 +632,27 @@ def _attach_tower_input_hooks(model):
         pass
 
 
+def _protect_muse_glimmer_vision(model):
+    if getattr(getattr(model, "config", None), "model_type", None) != "muse_glimmer":
+        return
+    tower = getattr(getattr(model, "model", None), "vision_tower", None)
+    if not getattr(getattr(tower, "patch_embedder", None), "use_ij_pos_encoding", False):
+        return
+    projection = tower.layers[-1].mlp.fc2
+    if projection.weight.dtype != torch.float16:
+        return
+
+    # Muse 1.5 exceeds FP16 range before the last residual and post-norm.
+    project = projection.float().forward
+
+    def project_fp32(input):
+        with torch.autocast(input.device.type, enabled = False):
+            return project(input.float())
+
+    projection.forward = project_fp32
+    tower.ln_post.float().register_forward_hook(lambda module, args, output: output.half())
+
+
 def patch_model_and_tokenizer(
     model,
     tokenizer,
@@ -884,6 +905,7 @@ def patch_model_and_tokenizer(
         pass
     pass
 
+    _protect_muse_glimmer_vision(model)
     if not fix_embeddings: return model, tokenizer
 
     # Check if torch.nn.Embedding seen
