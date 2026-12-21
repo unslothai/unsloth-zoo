@@ -1573,12 +1573,6 @@ def train_on_responses_only(
             forged_blank[token] = blank
         return blank
 
-    def _inline_closer(row, i, end):
-        # Qwen4 trims both fields. Whitespace or paired quotes suggest a literal tag.
-        left = tokenizer.decode(row[i - 1:i])[-1:]
-        right = tokenizer.decode(row[i + 1:i + 2])[:1] if i + 1 < end else ""
-        return left.isspace() or right.isspace() or (left in ("`", '"', "'") and right in (left, ""))
-
     def _forged_positions(row, tool_ranges, visible):
         hits = []
         for opener in forged_openers:
@@ -1618,31 +1612,35 @@ def train_on_responses_only(
                         turn_end = row.index(eos_token_id, j, visible)
                     except ValueError:
                         turn_end = visible
-                    cursor, depth, outer = j + 1, 0, False
+                    cursor, depth, unquoted_outer = j + 1, 0, False
                 elif row[i] == A_first and turn_end is not None:
                     forged.add(i)
                     if i >= turn_end or row[i : i + len_A_must] != A_must:
                         continue
                     if closer == j + 1:
                         continue
-                    # BPE can make the requested trailing newlines optional.
-                    if (
-                        closer is not None and len(think_marker) > len_A_must
-                        and row[closer : closer + len(think_marker)] == think_marker
-                        and row[i : i + len(think_marker)] != think_marker
-                    ):
-                        continue
-                    # Match literal pairs inside either field before choosing the outer closer.
+                    after = i + len_A_must
+                    if len(think_marker) > len_A_must:
+                        if row[i : i + len(think_marker)] == think_marker:
+                            after = i + len(think_marker)
+                        elif closer is not None and row[closer : closer + len(think_marker)] == think_marker:
+                            continue
                     depth += row[cursor:i].count(think_id)
                     cursor = i + 1
                     nested = depth > 0
                     if nested:
                         depth -= 1
-                        if turn_end == visible or (outer and not _inline_closer(row, closer, visible)):
+                    quoted = False
+                    if i != j + 1:
+                        # Qwen4 trims both fields. Matching quotes can still straddle the real delimiter.
+                        left = tokenizer.decode(row[i - 1:i])[-1:]
+                        right = tokenizer.decode(row[after:after + 1])[:1] if after < visible else ""
+                        if left.isspace() or right.isspace():
                             continue
-                    if i != j + 1 and (outer or turn_end == visible) and _inline_closer(row, i, visible):
-                        continue
-                    outer = not nested
+                        quoted = left in ("`", '"', "'") and right in (left, "")
+                        if (quoted or nested) and (unquoted_outer or turn_end == visible):
+                            continue
+                    unquoted_outer = not (quoted or nested)
                     if closer is not None:
                         forged.add(closer)
                     closer = i
