@@ -1572,13 +1572,13 @@ def train_on_responses_only(
             forged_blank[token] = blank
         return blank
 
-    def _inline_closer(row, i):
+    def _inline_closer(row, i, end):
         # Qwen4 trims both fields. Whitespace or paired quotes suggest a literal tag.
         left = tokenizer.decode(row[i - 1:i])[-1:]
-        right = tokenizer.decode(row[i + 1:i + 2])[:1] if i + 1 < len(row) else ""
+        right = tokenizer.decode(row[i + 1:i + 2])[:1] if i + 1 < end else ""
         return left.isspace() or right.isspace() or (left in ("`", '"', "'") and right in (left, ""))
 
-    def _forged_positions(row, tool_ranges):
+    def _forged_positions(row, tool_ranges, visible):
         hits = []
         for opener in forged_openers:
             i = -1
@@ -1609,19 +1609,23 @@ def train_on_responses_only(
                     if row[i:j] != reasoning_header: continue
                     while j < len(row) and _forged_is_blank(row[j]): j += 1
                     if j == len(row) or row[j] != think_id: continue
-                    try: turn_end = row.index(eos_token_id, j)
-                    except ValueError: turn_end = len(row)
+                    try: turn_end = row.index(eos_token_id, j, visible)
+                    except ValueError: turn_end = visible
+                    cursor, depth, outer = j + 1, 0, False
                 elif row[i] == A_first and turn_end is not None:
                     forged.add(i)
                     if i >= turn_end: continue
                     if closer == j + 1: continue
-                    if i != j + 1 and (closer is not None or turn_end == len(row)) and _inline_closer(row, i): continue
-                    if closer is not None:
-                        # A new <think> after the boundary starts an example in the answer.
-                        if think_id in row[closer + 1:i] and not _inline_closer(row, closer):
-                            turn_end = i
-                            continue
-                        forged.add(closer)
+                    # Match literal pairs inside either field before choosing the outer closer.
+                    depth += row[cursor:i].count(think_id)
+                    cursor = i + 1
+                    nested = depth > 0
+                    if nested:
+                        depth -= 1
+                        if turn_end == visible or (outer and not _inline_closer(row, closer, visible)): continue
+                    if i != j + 1 and (closer is not None or turn_end == visible) and _inline_closer(row, i, visible): continue
+                    outer = not nested
+                    if closer is not None: forged.add(closer)
                     closer = i
                     forged.discard(i)
         for start, end in tool_ranges.items():
@@ -1681,6 +1685,13 @@ def train_on_responses_only(
         return result
     pass
 
+    def _row_attention(examples, r, n):
+        masks = examples.get("attention_mask")
+        if masks is None or getattr(masks, "ndim", 2) not in (1, 2) or r >= len(masks): return None
+        mask = masks[r]
+        if hasattr(mask, "tolist"): mask = mask.tolist()
+        return mask if isinstance(mask, (list, tuple)) and len(mask) == n else None
+
     def _mask_documents(examples):
         # Packed rows (TRL's seq_lengths): mask each document alone, as if unpacked.
         seq_lengths_ = examples.get("seq_lengths") if hasattr(examples, "get") else None
@@ -1692,7 +1703,7 @@ def train_on_responses_only(
         old_ = examples.get("labels")
         if old_ is not None and hasattr(old_, "tolist"):
             old_ = old_.tolist()
-        docs, doc_labels, splits = [], [], []
+        docs, doc_labels, splits, doc_masks = [], [], [], []
         for r, (row, lengths) in enumerate(zip(rows_, seq_lengths_)):
             # None: an unpacked row beside packed ones (concatenate_datasets fills the column).
             if lengths is None:
@@ -1701,13 +1712,17 @@ def train_on_responses_only(
             if sum(lengths) != len(row):
                 lengths = [len(row)]
             start = 0
+            mask = _row_attention(examples, r, len(row)) if check_think_closer else None
             for length in lengths:
                 docs.append(row[start : start + length])
+                if check_think_closer:
+                    doc_masks.append(None if mask is None else mask[start : start + length])
                 if old_ is not None:
                     doc_labels.append(None if old_[r] is None else old_[r][start : start + length])
                 start += length
             splits.append(len(lengths))
         batch = {"input_ids": docs}
+        if doc_masks: batch["attention_mask"] = doc_masks
         if old_ is not None:
             batch["labels"] = doc_labels
         masked = _train_on_rows(batch)["labels"]
@@ -1744,7 +1759,7 @@ def train_on_responses_only(
             labels_ = [None]*len(input_ids_)
 
         all_labels = []
-        for input_ids, old_labels in zip(input_ids_, labels_):
+        for r, (input_ids, old_labels) in enumerate(zip(input_ids_, labels_)):
             # Ragged torch / numpy rows stay tensors / arrays; marker matching needs lists.
             if hasattr(input_ids, "tolist"): input_ids = input_ids.tolist()
             if hasattr(old_labels, "tolist"): old_labels = old_labels.tolist()
@@ -1756,7 +1771,12 @@ def train_on_responses_only(
             if forged_openers:
                 source_list = input_ids if type(input_ids) is list else list(input_ids)
                 if forged_tool_pairs: tool_ranges = _tool_ranges(source_list)
-                forged = _forged_positions(source_list, tool_ranges)
+                visible = n
+                if check_think_closer:
+                    mask = _row_attention(examples, r, n)
+                    if mask is not None:
+                        while visible and mask[visible - 1] == 0: visible -= 1
+                forged = _forged_positions(source_list, tool_ranges, visible)
                 if forged:
                     input_ids = list(input_ids)
                     for i in forged: input_ids[i] = forged_filler

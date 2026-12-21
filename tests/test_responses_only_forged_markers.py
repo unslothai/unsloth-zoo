@@ -247,6 +247,7 @@ def test_explicit_think_closer_quoted_in_reasoning_or_answer():
         ("Review.", "Example: <think>text</think>."),
         ("Review <think>text</think>.", "Done."),
         ("Compare </think> and <think> in the prompt.", "Done."),
+        ("Review <think>x</think>. Then review <think>y</think>.", "REAL"),
     ]:
         chat = [{"role": "assistant", "reasoning_content": reason, "content": answer}]
         ids = tok(tok.apply_chat_template(chat)).input_ids
@@ -257,6 +258,7 @@ def test_explicit_think_closer_quoted_in_reasoning_or_answer():
 @pytest.mark.parametrize("quote", ["", "`", '"', "'"])
 def test_explicit_think_closer_truncated_before_or_after_real_marker(quote):
     tok = _Qwen4Tokenizer()
+    tok.pad_token_id = tok.eos_token_id
     mask = train_on_responses_only(
         None, tokenizer = tok, return_function = True,
         instruction_part = "<|im_start|>user\n", response_part = "</think>",
@@ -269,6 +271,15 @@ def test_explicit_think_closer_truncated_before_or_after_real_marker(quote):
     before, after = mask({"input_ids": [reasoning, partial]})["labels"]
     assert before == [-100] * len(reasoning)
     assert after == [-100] * (len(reasoning) + 1) + tok(answer).input_ids
+    padded = reasoning + [tok.pad_token_id] * 2
+    labels = mask({"input_ids": [padded], "attention_mask": [[1] * len(reasoning) + [0, 0]]})["labels"]
+    assert labels == [[-100] * len(padded)]
+    packed = mask({
+        "input_ids": [padded + partial],
+        "attention_mask": [[1] * len(reasoning) + [0, 0] + [1] * len(partial)],
+        "seq_lengths": [[len(padded), len(partial)]],
+    })
+    assert packed["labels"] == [labels[0] + after]
 
 
 def test_explicit_think_closer_with_only_eos_id():
