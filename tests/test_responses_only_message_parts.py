@@ -852,5 +852,67 @@ def test_whitespace_only_shortening_does_not_recurse():
     assert "LAST" in trained and "Q" not in trained, trained
 
 
+def _auto_loss(tok, messages, **kwargs):
+    text = tok.apply_chat_template(messages, tokenize = False, add_generation_prompt = False)
+    ids = tok(text, add_special_tokens = False).input_ids
+    mask = train_on_responses_only(None, tokenizer = tok, return_function = True, **kwargs)
+    labels = mask({"input_ids": [ids]})["labels"][0]
+    return tok.decode([i for i in labels if i != -100])
+
+
+def test_text_and_special_terminator_stays_in_every_answer():
+    tok = _tokenizer(("<turn>", "<user>", "<bot>", "<end>"))
+    tok.eos_token = "<end>"
+    tok.chat_template = (
+        "{% for m in messages %}{{ '<turn><user>' if m.role == 'user' else '<turn><bot>' }}"
+        "{{ m.content }}{{ '<end>' if m.role == 'user' else '</reply><end>' }}{% endfor %}"
+        "{% if add_generation_prompt %}{{ '<turn><bot>' }}{% endif %}"
+    )
+    pair = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "A"}]
+    assert _auto_loss(tok, pair * 2) == "A</reply><end>" * 2
+
+
+def test_generation_prompt_and_reply_can_open_different_parts():
+    tok = _tokenizer(("<turn>", "<user>", "<bot>", "<text>", "<think>", "<call>", "<end>", "<tool>"))
+    tok.eos_token = "<end>"
+    tok.chat_template = (
+        "{% for m in messages %}<turn>"
+        "{% if m.role == 'user' %}<user><text>{{ m.content }}"
+        "{% elif m.role == 'tool' %}<tool>{{ m.content }}"
+        "{% elif m.tool_calls %}<bot><call>{{ m.tool_calls[0].function.name }}"
+        "{% else %}<bot>{% if m.reasoning_content %}<think>{{ m.reasoning_content }}{% endif %}"
+        "<text>{{ m.content }}{% endif %}<end>{% endfor %}"
+        "{% if add_generation_prompt %}<turn><bot><think>{% endif %}"
+    )
+    messages = [
+        {"role": "user", "content": "Q"},
+        {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "lookup"}}]},
+        {"role": "tool", "content": "Result"},
+        {"role": "assistant", "content": "Final", "reasoning_content": "Reason"},
+    ]
+    assert _auto_loss(tok, messages) == "<call>lookup<end><think>Reason<text>Final<end>"
+
+
+@pytest.mark.parametrize("last", [False, True])
+def test_text_tool_wrapper_after_assistant_eos(last):
+    tok = _tokenizer(("<user>", "<bot>", "<end>"))
+    tok.eos_token = "<end>"
+    tok.chat_template = (
+        "{% for m in messages %}"
+        "{% if m.role == 'user' %}<user>{{ m.content }}"
+        "{% elif m.role == 'tool' %}<｜tool▁outputs▁begin｜>{{ m.content }}<｜tool▁outputs▁end｜>"
+        "{% elif messages[loop.index0 - 1].role == 'tool' %}{{ m.content }}<end>"
+        "{% else %}<bot>{{ m.content }}<end>{% endif %}{% endfor %}"
+        "{% if add_generation_prompt %}<bot>{% endif %}"
+    )
+    messages = [
+        {"role": "user", "content": "Q"},
+        {"role": "assistant", "content": "Call"},
+        {"role": "tool", "content": "Result"},
+        {"role": "assistant", "content": "Final"},
+    ]
+    assert _auto_loss(tok, messages, last_response_only = last) == ("" if last else "Call<end>") + "Final<end>"
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v", "-s"]))
