@@ -316,6 +316,38 @@ def _pin_budget():
         return 0
 
 
+def _discrete_host():
+    if _local_world_size() != 1 or _disk().host_limit_bytes() is not None:
+        return False
+    try:
+        from unsloth_zoo.integrated_device import device_is_integrated_part
+        count = torch.cuda.device_count()
+        return count > 0 and all(torch.cuda.get_device_properties(i).total_memory > 0
+                                 and not device_is_integrated_part(i) for i in range(count))
+    except Exception:
+        return False
+
+
+def _registration_budget(used):
+    budget = _pin_budget()
+    if not _host_swaps():
+        return budget + used
+    if os.name != "nt" or budget <= 0 or budget >= used or not _discrete_host():
+        return budget
+    try:
+        from unsloth_zoo.integrated_device import _windows_memory_status
+        status = _windows_memory_status()
+        if status is None or not status.ullTotalPageFile or status.ullTotalPhys < _SMALL_HOST_MAX_BYTES:
+            return budget
+        reserve = _host_reserve(status.ullTotalPhys)
+        if status.ullAvailPageFile <= reserve:
+            return 0
+        # The buffer is committed. Budget physical RAM even if every page has to be faulted back in.
+        return min(used, max(0, status.ullAvailPhys - reserve))
+    except Exception:
+        return budget
+
+
 def _host_share(free):
     """This local rank's share of the host's free RAM: every local rank reads the same `free`."""
     return free // _local_world_size()
@@ -1270,16 +1302,16 @@ class _Block:
         c = next((c for c in self.codec.values() if c is not None), None) if self.codec else None
         return c.nbytes if c is not None else self.nbytes()
 
-    def promote(self, region):
-        """Serve this disk block from host RAM from now on: its stored bytes (encoded or raw, unchanged) are read
-        into `region`, a view of the host arena."""
+    def promote(self, region = None):
         mod = _disk()
         d = next(iter(self.sizes))
         c = self.codec.get(d)
         n = self.stored_bytes()
-        # Copies run in the caller's mode: the arena is an inference tensor when installed under inference_mode.
         with torch.no_grad():
-            mod.read_into(self.disk_store, self.disk["base"], n, region)
+            if region is None:
+                region, _ = mod.read_bytes(self.disk_store, self.disk["base"], n)
+            else:
+                mod.read_into(self.disk_store, self.disk["base"], n, region)
         self.host_buf = {d: region[:n]}
         self.host = [None if c is not None else
                      region[off:off + torch.Size(shape).numel() * torch.empty(0, dtype = dt).element_size()]
@@ -2034,12 +2066,13 @@ class BlockSwap:
                 if self._prespilled and getattr(self, "_host_own", None) is not None:
                     _publish_host_pending(self._host_walk.pending(-1))
             self._pack()
+            if self._disk_tier is not None and not self._compress and _discrete_host():
+                self._recover_disk_layers()
             # After packing freed the originals, so setup never holds both on the card.
             for b in self.blocks:
                 for p, d in zip(b.params, b.devices):
                     _place_companions(p, torch.device(d))
             if self._disk_tier is not None and not any(b.disk is not None for b in self.blocks):
-                # Every disk block moved into the host RAM the encoded blocks freed: no reads, no staging ring.
                 self._disk_tier.close()
                 self._disk_tier = None
             if self._disk_decoders and not any(b.compressed() and b.disk is not None for b in self.blocks):
@@ -2392,6 +2425,37 @@ class BlockSwap:
             ends.append(used)
         return used
 
+    def _recover_disk_layers(self):
+        disk = [k for k, b in enumerate(self.blocks) if b.disk is not None and not b.compressed()]
+        mod = _disk()
+        left = None
+        moved = []
+        for k in _promotion_order(disk, len(self.blocks), self.depth):
+            b = self.blocks[k]
+            need = mod._round_up(b.nbytes()) + mod.ALIGN
+            try:
+                total, free = _host_free()
+            except Exception:
+                break
+            if total < _SMALL_HOST_MAX_BYTES:
+                break
+            # The counters can lag. A composite checkpoint can also read through a second aligned buffer.
+            left = free if left is None else min(free, left)
+            if 2 * need + mod.ALIGN > left:
+                continue
+            try:
+                b.promote()
+            except (MemoryError, OSError, RuntimeError):
+                break
+            self._to_spill.discard(k)
+            left -= need
+            moved.append(next(iter(b.host_buf.values())))
+        if moved:
+            self._recovered = len(moved)
+            if _can_register():
+                self._pin_blocks(moved)
+            print(f"Unsloth: offload_layers moved {len(moved)} disk layers into RAM after packing.")
+
     def promote_disk_to_vram(self, budgets, reversible = False):
         """Serve raw disk-tier layers from spare card memory (`budgets`: card -> bytes it may give); encoded ones keep
         the disk tier's decoders. `reversible` layers keep their disk bytes, so demote_vram_promotions can restore them."""
@@ -2646,7 +2710,6 @@ class BlockSwap:
             _publish_host_pending(walk.pending(k) + scratch)
 
     def _pack_per_block(self):
-        global _PINNED_MEMORY_AVAILABLE
         bufs = []
         for k, b in enumerate(self.blocks):
             if k in self._vram or self._to_disk(k, b):
@@ -2661,9 +2724,14 @@ class BlockSwap:
             self._chunks.append(buf)
             bufs.append(buf)
             self._publish_packed(k)
-        budget = _pin_budget()
-        if not _host_swaps():
-            budget += sum(buf.numel() for buf in bufs)
+        self._pin_blocks(bufs)
+        owner = self._owner() if getattr(self, "_owner", None) is not None else None
+        if owner is not None:
+            owner.__dict__["_unsloth_block_swap_per_block"] = True
+
+    def _pin_blocks(self, bufs):
+        global _PINNED_MEMORY_AVAILABLE
+        budget = _registration_budget(self.pinned_bytes + sum(buf.numel() for buf in bufs))
         for buf in bufs:
             if buf.numel() == 0:
                 continue
@@ -2675,10 +2743,6 @@ class BlockSwap:
                 _PINNED_MEMORY_AVAILABLE = False
                 break
             self.pinned_bytes += buf.numel()
-        owner = self._owner() if getattr(self, "_owner", None) is not None else None
-        if owner is not None:
-            # Read by Unsloth's automatic int8 LoRA base, which stays off for a model packed this way.
-            owner.__dict__["_unsloth_block_swap_per_block"] = True
 
     def _pack_registered(self):
         # One exact-size pageable arena, page-locked in place up to the budget (cudaHostRegister).
@@ -2727,11 +2791,7 @@ class BlockSwap:
                 self._to_disk(k, b)
         if self._compress and self._disk_tier is not None:
             used = self._promote(arena, used, ends)
-        # Pin whole blocks only: a copy from half-pinned memory is staged synchronously.
-        budget = _pin_budget()
-        if not _host_swaps():
-            # Without swap the written arena pages are already counted as used and unreclaimable: pinning is free.
-            budget += used
+        budget = _registration_budget(used)
         pin = max([e for e in ends if e <= budget], default = 0)
         self._chunks.append(arena)
         if pin > 0:
@@ -4033,8 +4093,7 @@ class BlockSwap:
                # Bytes read in place from the checkpoint files, and bytes this process wrote to its spill file.
                "disk_inplace_bytes": sum(getattr(b.disk_store, "ckpt_bytes", 0) for b in disk),
                "disk_spill_written": getattr(getattr(_disk(), "live_spill", lambda: None)(), "written", 0),
-               # Planned for disk but held in the host RAM the encoded host blocks freed.
-               "disk_promoted": getattr(self, "_promoted", 0),
+               "disk_promoted": getattr(self, "_promoted", 0) + getattr(self, "_recovered", 0),
                # Disk layers moved into spare card memory after the adapters were attached.
                "disk_vram_promoted": getattr(self, "_vram_promoted", 0),
                "disk_vram_promoted_bytes": getattr(self, "_vram_promoted_bytes", 0),

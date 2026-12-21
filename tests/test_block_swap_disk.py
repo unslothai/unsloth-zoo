@@ -56,7 +56,66 @@ def _spill_dir(tmp_path, monkeypatch):
     _disk._SPILL[:] = []
 
 
-# CPU -------------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("room, expected", [(10, 0), (3.5, 2), (1.5, 4)])
+def test_revisit_load_spills_after_packing(monkeypatch, room, expected):
+    from unsloth_zoo import integrated_device
+
+    if _disk.disk_tier_reason() is not None:
+        pytest.skip(_disk.disk_tier_reason())
+    layers = nn.ModuleList(nn.Linear(512, 512, bias = False) for _ in range(4)).requires_grad_(False)
+    weights = [layer.weight.clone() for layer in layers]
+    for layer in layers:
+        _mod._spill_layer_weights(layer, set(), lambda n: n)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kw: None)
+    monkeypatch.setattr(torch.cuda, "Event", lambda **kw: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda dev: None)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda i: type("Props", (), {"total_memory": 1}))
+    monkeypatch.setattr(integrated_device, "device_is_integrated_part", lambda i: False)
+    monkeypatch.setattr(BlockSwap, "_arm", lambda self, forward: None)
+    monkeypatch.setattr(_mod, "_can_register", lambda: False)
+    monkeypatch.setattr(_mod, "_host_free", lambda: (64 << 30, int(room * 2**20)))
+    monkeypatch.setenv("UNSLOTH_DISABLE_PINNED_MEMORY", "1")
+    sw = BlockSwap(layers, 4, device = "cpu")
+    try:
+        assert sw.disk_bytes() == expected * 2**20
+        assert (sw._disk_tier is None) == (expected == 0)
+        assert all(torch.equal(b.host_views()[0], w) for b, w in zip(sw.blocks, weights))
+    finally:
+        sw.remove()
+    assert all(torch.equal(layer.weight, w) for layer, w in zip(layers, weights))
+
+
+def test_windows_registration_keeps_commit_for_new_allocations(monkeypatch):
+    from types import SimpleNamespace
+    from unsloth_zoo import integrated_device
+
+    gib = 1 << 30
+    s = SimpleNamespace(ullTotalPhys = 96 * gib, ullAvailPhys = 40 * gib,
+                        ullTotalPageFile = 115 * gib, ullAvailPageFile = 21 * gib)
+    monkeypatch.setattr(_mod, "os", SimpleNamespace(name = "nt", environ = os.environ))
+    monkeypatch.setattr(integrated_device, "_windows_memory_status", lambda: s)
+    monkeypatch.setattr(integrated_device, "device_is_integrated_part", lambda i: False)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda i: SimpleNamespace(total_memory = 16 * gib))
+    monkeypatch.setattr(_mod, "_host_swaps", lambda: True)
+    monkeypatch.setattr(_mod, "_host_memory", lambda: (s.ullTotalPhys, min(s.ullAvailPageFile, s.ullAvailPhys)))
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
+    sw = BlockSwap.__new__(BlockSwap)
+    sw._chunks, sw._vram, sw._to_spill = [], set(), set()
+    sw._compress, sw.pinned_bytes, sw.depth = False, 0, 1
+    sw._release = lambda b: None
+    monkeypatch.setattr(_mod, "_can_register", lambda: True)
+    monkeypatch.setattr(_mod, "_lazy_host_empty", lambda n: torch.empty(n, device = "meta", dtype = torch.uint8))
+    monkeypatch.setattr(_mod, "_Registered", lambda buf, n: n)
+    sw.blocks = [SimpleNamespace(nbytes = lambda: gib, sizes = {"cpu": gib}, disk = None,
+                                 pack = lambda regions: None) for _ in range(28)]
+    for cap, shared, want in ((None, False, 25), ("28GiB", False, 6), (None, True, 6)):
+        monkeypatch.setenv("UNSLOTH_OFFLOAD_HOST_LIMIT", cap or "")
+        monkeypatch.setattr(integrated_device, "device_is_integrated_part", lambda i: shared)
+        assert sw._pack_registered()
+        assert sw.pinned_bytes == want * gib
+        assert _mod._pin_budget() // gib == 6
 
 def test_spill_file_round_trips_any_dtype_at_any_offset(tmp_path):
     if _disk.disk_tier_reason() is not None:
