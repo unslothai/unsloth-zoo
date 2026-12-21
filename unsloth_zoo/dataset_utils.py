@@ -1708,7 +1708,7 @@ def train_on_responses_only(
     _response_loss_masks = ("attention_mask",)
     def _train_on_responses_only(examples):
         # Leave the original LazyBatch unread so Dataset.map can reuse its Arrow columns.
-        if hasattr(examples, "keys_to_format") and hasattr(examples, "pa_table"):
+        if isinstance(examples, LazyBatch):
             examples = examples.copy()
         result = _mask_documents(examples)
         # Pretokenized rows can be padded inside a response: attention_mask 0 is never a target,
@@ -1818,6 +1818,7 @@ def train_on_responses_only(
         for r, (input_ids, old_labels) in enumerate(zip(input_ids_, labels_)):
             # Ragged torch / numpy rows stay tensors / arrays; marker matching needs lists.
             if hasattr(input_ids, "tolist"): input_ids = input_ids.tolist()
+            elif isinstance(input_ids, tuple): input_ids = list(input_ids)
             if hasattr(old_labels, "tolist"): old_labels = old_labels.tolist()
             n = len(input_ids)
             labels = [-100] * n
@@ -3748,6 +3749,7 @@ pass
 
 
 from datasets import (Dataset, IterableDataset,)
+from datasets.formatting.formatting import LazyBatch
 try:
     from trl.trainer.utils import ConstantLengthDataset
 except:

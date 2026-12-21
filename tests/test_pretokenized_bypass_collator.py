@@ -251,9 +251,17 @@ def _raw_text_rows(n = 2):
     })
 
 
-def test_plain_text_is_masked_in_one_pass(monkeypatch):
+@pytest.mark.parametrize("immutable", [False, True])
+def test_plain_text_is_masked_in_one_pass(monkeypatch, immutable):
+    class TupleTokenizer(StubTokenizer):
+        def __call__(self, text, **kwargs):
+            result = super().__call__(text, **kwargs)
+            if isinstance(text, list):
+                result["input_ids"] = list(map(tuple, result.input_ids))
+            return result
+
     trainer = StubTrainer(None, _raw_text_rows())
-    trainer.processing_class = StubTokenizer()
+    trainer.processing_class = TupleTokenizer() if immutable else StubTokenizer()
     original = Dataset.map
     mapped = []
 
