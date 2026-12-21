@@ -2785,6 +2785,36 @@ def test_fast_qwen4_hc_wide_rows_fold_and_reverse(spec, combine, fold, rows, mon
 
 
 @_needs_qwen4
+@_needs_wide_hc
+def test_fast_qwen4_hc_wide_up_keeps_batch_rows(monkeypatch):
+    module = _stream_read(hidden_size = 2048, lowrank = 256, down = (8, 64), up = (8, 64), inject = (8, 64))
+    norm, up = decode._qwen4_wide_hc_kernels()
+    calls = []
+
+    def compare_up(**options):
+        simdgroups = dict(options["template"])["NSG"]
+        calls.append(simdgroups)
+        actual = up(**options)
+        template = [(name, 8 if name == "NSG" else value) for name, value in options["template"]]
+        baseline = up(**dict(options, template = template, threadgroup = (256, 1, 1)))
+        _assert_same(actual, baseline)
+        return actual
+
+    monkeypatch.setattr(decode, "_qwen4_wide_hc_kernels", lambda: (norm, compare_up))
+    monkeypatch.setattr(decode, "_QWEN4_SG_HC_ROWS", ())
+    monkeypatch.setattr(decode, "_QWEN4_FAST_HC_VERDICTS", {})
+    with decode.fused_qwen4_decode(module, _modules = [("mlp_hyper_connection", module)]):
+        launch = decode._qwen4_fast_hc_plan(module)
+        for width in (5, 6, 8):
+            x, branch, gates = [mx.random.normal((4, width, size), key = mx.random.key(size + width)).astype(mx.bfloat16)
+                                for size in (8192, 2048, 4)]
+            got = launch(x, (branch, gates, x))
+            reverse = launch(x[::-1, ::-1], (branch[::-1, ::-1], gates[::-1, ::-1], x[::-1, ::-1]))
+            _assert_same(got, tuple(value[::-1, ::-1] for value in reverse))
+    assert calls == [8, 8, 16, 16, 16, 16]
+
+
+@_needs_qwen4
 # Width 3072 gives each fused tile a 768-wide K slice, two passes of its normalize loop.
 @pytest.mark.parametrize("rows,combine,g", [(3, True, 2048), (3, False, 2048), (4, True, 2048), (8, True, 2048), (5, False, 2048), (6, True, 3072)])
 def test_fast_qwen4_hc_tiled_rows(rows, combine, g, monkeypatch):

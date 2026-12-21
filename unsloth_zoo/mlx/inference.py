@@ -5165,7 +5165,7 @@ def _qwen4_fast_hc_plan(module):
     wide_norm_template = [("T", mx.bfloat16), ("G", g), ("STREAMS", streams),
                           ("INJECT", inject), ("IBITS", ibits), ("IGS", igs)]
     wide_up_template = [("T", mx.bfloat16), ("G", g), ("STREAMS", streams), ("K", lr),
-                        ("GS", up.group_size), ("BITS", up.bits), ("INJECT", inject), ("NSG", 8)]
+                        ("GS", up.group_size), ("BITS", up.bits), ("INJECT", inject)]
     tiles = (g * streams) // out
 
     def launch(x, folded):
@@ -5215,10 +5215,13 @@ def _qwen4_fast_hc_plan(module):
             else:
                 down_out = mx.quantized_matmul(
                     normed, d.weight, d.scales, d.biases, transpose = True, group_size = d.group_size, bits = d.bits)
+                # Sixteen SIMD groups leave 20 KiB for the shared activation rows.
+                wide_simdgroups = 16 if rows >= 24 and bm * 16 * lr <= 20480 else 8
+                wide_threads = 32 * wide_simdgroups
                 mixed, injection = up_mat(
                     inputs = [down_out, inj_parts if inject else unused_f32, normed, u.weight, u.scales, u.biases],
-                    template = [*wide_up_template, ("BM", bm), ("ROWS_TOTAL", rows)],
-                    grid = (256 * (g // 16), 1, 1), threadgroup = (256, 1, 1),
+                    template = [*wide_up_template, ("NSG", wide_simdgroups), ("BM", bm), ("ROWS_TOTAL", rows)],
+                    grid = (wide_threads * (g // (2 * wide_simdgroups)), 1, 1), threadgroup = (wide_threads, 1, 1),
                     output_shapes = [(*x.shape[:-1], g), (*x.shape[:-1], streams) if inject else (1,)],
                     output_dtypes = [x.dtype] * 2)
         else:
