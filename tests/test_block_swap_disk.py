@@ -56,12 +56,13 @@ def _spill_dir(tmp_path, monkeypatch):
     _disk._SPILL[:] = []
 
 
+@pytest.mark.skipif(sys.platform != "win32" and not sys.platform.startswith("linux"),
+                    reason = "requires the Linux or Windows disk backend")
 @pytest.mark.parametrize("room, expected", [(10, 0), (3.5, 2), (1.5, 4)])
 def test_revisit_load_spills_after_packing(monkeypatch, room, expected):
     from unsloth_zoo import integrated_device
 
-    if _disk.disk_tier_reason() is not None:
-        pytest.skip(_disk.disk_tier_reason())
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
     layers = nn.ModuleList(nn.Linear(512, 512, bias = False) for _ in range(4)).requires_grad_(False)
     weights = [layer.weight.clone() for layer in layers]
     for layer in layers:
@@ -95,7 +96,6 @@ def test_windows_registration_keeps_commit_for_new_allocations(monkeypatch):
                         ullTotalPageFile = 115 * gib, ullAvailPageFile = 21 * gib)
     monkeypatch.setattr(_mod, "os", SimpleNamespace(name = "nt", environ = os.environ))
     monkeypatch.setattr(integrated_device, "_windows_memory_status", lambda: s)
-    monkeypatch.setattr(integrated_device, "device_is_integrated_part", lambda i: False)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda i: SimpleNamespace(total_memory = 16 * gib))
     monkeypatch.setattr(_mod, "_host_swaps", lambda: True)
@@ -116,6 +116,7 @@ def test_windows_registration_keeps_commit_for_new_allocations(monkeypatch):
         assert sw._pack_registered()
         assert sw.pinned_bytes == want * gib
         assert _mod._pin_budget() // gib == 6
+
 
 def test_spill_file_round_trips_any_dtype_at_any_offset(tmp_path):
     if _disk.disk_tier_reason() is not None:

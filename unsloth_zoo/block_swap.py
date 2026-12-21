@@ -1312,10 +1312,10 @@ class _Block:
                 region, _ = mod.read_bytes(self.disk_store, self.disk["base"], n)
             else:
                 mod.read_into(self.disk_store, self.disk["base"], n, region)
-        self.host_buf = {d: region[:n]}
-        self.host = [None if c is not None else
-                     region[off:off + torch.Size(shape).numel() * torch.empty(0, dtype = dt).element_size()]
-                     .view(dt).view(shape) for shape, dt, _, off in self.sig]
+        views = [None if c is not None else
+                 region[off:off + torch.Size(shape).numel() * torch.empty(0, dtype = dt).element_size()]
+                 .view(dt).view(shape) for shape, dt, _, off in self.sig]
+        self.host_buf, self.host = {d: region[:n]}, views
         for p in self.params:
             p.__dict__.pop("_unsloth_disk", None)
         self.disk, self.disk_store, self.disk_runs, self.disk_state = None, None, (), 0
@@ -2426,7 +2426,8 @@ class BlockSwap:
         return used
 
     def _recover_disk_layers(self):
-        disk = [k for k, b in enumerate(self.blocks) if b.disk is not None and not b.compressed()]
+        disk = [k for k, b in enumerate(self.blocks)
+                if b.disk is not None and len(b.sizes) == 1 and not b.compressed()]
         mod = _disk()
         left = None
         moved = []
