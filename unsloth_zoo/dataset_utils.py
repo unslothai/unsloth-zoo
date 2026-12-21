@@ -217,7 +217,7 @@ _validating_parts = _threading.local()
 _SHORTENED_MARKERS = {}
 
 
-def get_chat_template_parts(tokenizer):
+def get_chat_template_parts(tokenizer, *, _contextual = None):
     """Auto-detect (instruction_part, response_part) from the tokenizer's chat
     template, so train_on_responses_only needs no manual markers."""
     # All Unsloth Zoo code licensed under LGPLv3
@@ -226,12 +226,8 @@ def get_chat_template_parts(tokenizer):
     from os.path import commonprefix
 
     tok = tokenizer.tokenizer if hasattr(tokenizer, "tokenizer") else tokenizer
-    # Render with the processor's template when it has one (that is what VLM batching renders
-    # through, and it can differ from the inner tokenizer's text template); validate token ids
-    # with the inner tokenizer. Fall back to the inner template for plain / processor-less cases.
+    # A native renderer such as Qwen4 can work without a Jinja template.
     render_tok = tokenizer if getattr(tokenizer, "chat_template", None) is not None else tok
-    if getattr(render_tok, "chat_template", None) is None:
-        raise ValueError("Unsloth: No chat_template to auto-detect from - pass instruction_part and response_part.")
 
     # Sentinels survive Jinja |trim and never collide with real tokens
     U, A = "⁠USERPROBE7q⁠", "⁠ASSTPROBE4z⁠"
@@ -277,10 +273,6 @@ def get_chat_template_parts(tokenizer):
             if nxt: out.append(full[e : min(nxt)])
         return Counter(out).most_common(1)[0][0] if out else ""
 
-    # Render a 3-turn probe; read markers off the gaps between content blocks. VLM processors
-    # differ on content shape: some want plain strings, some structured parts, and some want the
-    # user as parts but the assistant collapsed to a string. Probe those shapes (per-role) and
-    # keep whichever renders our sentinels, matching what VLM batching would render.
     _str, _lst = (lambda s: s), (lambda s: [{"type": "text", "text": s}])
     def _convo(uwrap, awrap):
         return [{"role": "user", "content": uwrap(U)}, {"role": "assistant", "content": awrap(A)}] * 3
@@ -291,6 +283,8 @@ def get_chat_template_parts(tokenizer):
         if starts(rendered, U) and starts(rendered, A):
             uwrap, awrap, full = _uw, _aw, rendered; break
     if uwrap is None:
+        if getattr(render_tok, "chat_template", None) is None:
+            raise ValueError("Unsloth: No chat_template to auto-detect from - pass instruction_part and response_part.")
         raise ValueError("Unsloth: Could not auto-detect chat template structure - pass instruction_part and response_part.")
     convo = _convo(uwrap, awrap)
     instr_gap = gap_mode(ends(full, A), starts(full, U))
@@ -547,7 +541,8 @@ def get_chat_template_parts(tokenizer):
         except Exception:
             response_part = _orig_response
         if response_part.strip() != _orig_response.strip():
-            _SHORTENED_MARKERS[(str(getattr(render_tok, "chat_template", None)), response_part.strip())] = _orig_response
+            key = getattr(render_tok, "chat_template", None) or type(render_tok)
+            _SHORTENED_MARKERS[(str(key), response_part.strip())] = _orig_response
 
     # Only strip whitespace from header markers: do NOT strip bos here, since for some
     # tokenizers bos doubles as the turn opener (e.g. SmolLM2 bos == <|im_start|>) and
@@ -558,18 +553,24 @@ def get_chat_template_parts(tokenizer):
         raise ValueError("Unsloth: Auto-detection produced an empty marker - pass instruction_part and response_part.")
 
     probe_ids = tok(full, add_special_tokens = False).input_ids
-    def count_matches(cand, exact = True):
-        core = _find_common_token_ids(cand, tok, exact)[0]
+    def count_matches(core):
         if not core: return 0
         return sum(probe_ids[i : i + len(core)] == core for i in range(len(probe_ids) - len(core) + 1))
     def validate(part, part_name):
-        counts = [(cand, count_matches(cand)) for cand in (part, " " + part, "\n" + part)]
+        counts = [(cand, count_matches(_find_common_token_ids(cand, tok, True)[0]))
+                  for cand in (part, " " + part, "\n" + part)]
         for cand, n in counts:
             if n >= 2: return cand
+        # SentencePiece may fuse a dummy space into the first piece only at text start.
+        prefix = tok("\n", add_special_tokens = False).input_ids
+        joined = tok("\n" + part, add_special_tokens = False).input_ids
+        core = joined[len(prefix):]
+        if joined[:len(prefix)] == prefix and count_matches(core) >= 2:
+            if _contextual is not None:
+                _contextual[part] = (core, [], [])
+            return part
         for cand, n in counts[:2]:
             if n >= 1: return cand
-        # SentencePiece can fuse the dummy space into the first piece after BOS.
-        if count_matches(part, False) >= 2: return part
         raise ValueError(f"Unsloth: Could not reliably auto-detect {part_name} (detected {repr(part)}) - pass instruction_part and response_part.")
     return validate(instruction_part, "instruction_part"), validate(response_part, "response_part")
 pass
@@ -1141,6 +1142,7 @@ def train_on_responses_only(
     """
     # All Unsloth Zoo code licensed under LGPLv3
     _auto_parts = False
+    contextual = {}
     if trainer is not None:
         try:
             from unsloth_zoo.mlx.trainer import (
@@ -1177,8 +1179,7 @@ def train_on_responses_only(
         not hasattr(tokenizer, "_unsloth_output_part"):
 
         if instruction_part is None and response_part is None:
-            # Neither given: auto-detect both from the chat template
-            instruction_part, response_part = get_chat_template_parts(processor)
+            instruction_part, response_part = get_chat_template_parts(processor, _contextual = contextual)
             _auto_parts = True
             print(f"Unsloth: Auto-detected instruction_part = {repr(instruction_part)} and response_part = {repr(response_part)}")
         elif instruction_part is None or response_part is None:
@@ -1216,8 +1217,8 @@ def train_on_responses_only(
             pass
 
     # Get most common tokens since tokenizers can tokenize stuff differently!
-    Q_must, Q_left, Q_right = _find_common_token_ids(instruction_part, tokenizer, force_match)
-    A_must, A_left, A_right = _find_common_token_ids(response_part,    tokenizer, force_match)
+    Q_must, Q_left, Q_right = contextual.get(instruction_part) or _find_common_token_ids(instruction_part, tokenizer, force_match)
+    A_must, A_left, A_right = contextual.get(response_part) or _find_common_token_ids(response_part, tokenizer, force_match)
 
     if len(Q_must) == 0 or len(A_must) == 0:
         _empty = "instruction_part" if len(Q_must) == 0 else "response_part"
@@ -1323,7 +1324,8 @@ def train_on_responses_only(
             ("<｜tool▁outputs▁begin｜>", "<｜tool▁outputs▁end｜>"),
             ("\n\n<function_results>", "\n</function_results>\n\n"),
         ):
-            if closing.strip() in token_ids or closing.strip() not in str(_template or ""): continue
+            if closing.strip() in token_ids or closing.strip() not in str(_template or ""):
+                continue
             # Adjacent XML tags can merge into one token at either edge.
             prefix = tokenizer(opening, add_special_tokens = False).input_ids[:-1]
             tail = tokenizer(closing, add_special_tokens = False).input_ids[1:]
@@ -1359,7 +1361,8 @@ def train_on_responses_only(
         _ins = instruction_part.strip()
         # Some templates close the message with a different token than the document EOS.
         for closing in ("</assistant>", "<|end_of_msg|>"):
-            if closing not in token_ids or closing not in str(_template): continue
+            if closing not in token_ids or closing not in str(_template):
+                continue
             plain = _render({"content": "aZ9"}, (_probe, "aZ9"), False)
             if plain.rstrip().endswith(closing):
                 response_ends.add(token_ids[closing])
@@ -1458,7 +1461,7 @@ def train_on_responses_only(
             _validating_parts.joincheck = False
 
     # Unjoinable parts under the shortened marker would leave last_response_only with the turn's last part only.
-    _full_marker = _SHORTENED_MARKERS.get((str(_template), response_part.strip()))
+    _full_marker = _SHORTENED_MARKERS.get((str(_template or type(tokenizer)), response_part.strip()))
     if last_response_only and not part_spans and (_auto_parts or _detected_parts) and _full_marker and \
         _full_marker.strip() != response_part.strip() and not getattr(_validating_parts, "on", False):
         _was_override, _validating_parts.override = getattr(_validating_parts, "override", False), True
@@ -1931,16 +1934,22 @@ def train_on_responses_only(
             if result_wrappers:
                 row = input_ids if is_list else list(input_ids)
                 for _, end in spans.copy():
-                    if not end or row[end - 1] != eos_token_id: continue
+                    if not end or row[end - 1] != eos_token_id:
+                        continue
                     match = next(((p, t) for p, t in result_wrappers if row[end:end+len(p)] == p), None)
-                    if not match: continue
+                    if not match:
+                        continue
                     prefix, tail = match
                     limit = end
-                    while limit < n and row[limit] not in resume_stop_ids: limit += 1
+                    while limit < n and row[limit] not in resume_stop_ids:
+                        limit += 1
                     start = _find_run(row, tail, end + len(prefix), limit - len(tail) + 1)
-                    if start < 0: continue
-                    if limit < n and row[limit] == eos_token_id: limit += 1
-                    if start + len(tail) < limit: spans.append((start + len(tail), limit))
+                    if start < 0:
+                        continue
+                    if limit < n and row[limit] == eos_token_id:
+                        limit += 1
+                    if start + len(tail) < limit:
+                        spans.append((start + len(tail), limit))
                 spans.sort()
 
             if not resume_ids: resume_id = None

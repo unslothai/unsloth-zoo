@@ -22,7 +22,6 @@ from unsloth_zoo.dataset_utils import get_chat_template_parts, train_on_response
 
 
 def _tokenizer(specials):
-    # Byte-level BPE without merges: offline, and every character keeps its own offsets.
     from tokenizers import Tokenizer, decoders, pre_tokenizers
     from tokenizers.models import BPE
     from transformers import PreTrainedTokenizerFast
@@ -115,6 +114,21 @@ def test_reasoning_and_tool_call_parts_are_trained(template, specials, header):
     trained, masked = _trained(tok, ins, res)
     assert trained("lookupfn") and trained("REASONTWO") and trained("ANSWERONE") and trained("ANSWERTWO")
     assert masked("Q1 alpha") and masked("Q2 bravo") and masked("TOOLRESULT")
+
+
+def test_native_renderer_without_jinja():
+    tok = _tokenizer(["<|user|>", "<|assistant|>", "<|end|>"])
+    tok.eos_token = "<|end|>"
+
+    def render(messages, tokenize, add_generation_prompt = False, **kwargs):
+        text = "".join(f"<|{m['role']}|>{m['content']}<|end|>" for m in messages)
+        return text + ("<|assistant|>" if add_generation_prompt else "")
+
+    tok.apply_chat_template = render
+    fn = train_on_responses_only(None, tokenizer = tok, return_function = True)
+    ids = tok("<|user|>question<|end|><|assistant|>answer<|end|>", add_special_tokens = False).input_ids
+    kept = [i for i in fn({"input_ids": [ids]})["labels"][0] if i != -100]
+    assert tok.decode(kept) == "answer<|end|>"
 
 
 def test_message_tool_typed_in_an_answer_is_trained():
@@ -858,6 +872,22 @@ def _auto_loss(tok, messages, **kwargs):
     mask = train_on_responses_only(None, tokenizer = tok, return_function = True, **kwargs)
     labels = mask({"input_ids": [ids]})["labels"][0]
     return tok.decode([i for i in labels if i != -100])
+
+
+def test_marker_with_fused_initial_prefix():
+    from tokenizers import Tokenizer, models, normalizers
+    from transformers import PreTrainedTokenizerFast
+
+    pieces = list(dict.fromkeys("User:Assistant:QANSWER\n_")) + ["_A", "_U", "_ "]
+    backend = Tokenizer(models.BPE({c: i for i, c in enumerate(pieces + [" "])}, [("_", c) for c in "AU "]))
+    backend.normalizer = normalizers.Prepend("_")
+    tok = PreTrainedTokenizerFast(tokenizer_object = backend)
+    tok.chat_template = (
+        "{% for m in messages %}{{ 'User:' if m.role == 'user' else 'Assistant:' }}{{ m.content }}{% endfor %}"
+        "{% if add_generation_prompt %}Assistant:{% endif %}"
+    )
+    pair = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "ANSWER"}]
+    assert _auto_loss(tok, pair * 2).replace(" ", "") == "ANSWERANSWER"
 
 
 def test_text_and_special_terminator_stays_in_every_answer():
