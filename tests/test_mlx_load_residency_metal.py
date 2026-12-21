@@ -875,13 +875,13 @@ def test_ple_ram_budget(tmp_path, monkeypatch):
     assert not cache.size and cache.watermark == 11 << 30 and not cache.next_chunk(0)
     monkeypatch.setattr(_memory, "_pressure_level", lambda: 2)
     monkeypatch.setattr(zoo_offload, "_available", lambda: 11 << 30)
-    zoo_offload._balance_ram([cache])  # the warning outlasts the emptied tier
+    zoo_offload._balance_ram([cache])
     assert cache.watermark == 12 << 30
     monkeypatch.setattr(_memory, "_pressure_level", lambda: 1)
     assert not zoo_offload._balance_ram([cache])
     monkeypatch.setattr(_memory, "_pressure_level", lambda: 2)
     monkeypatch.setattr(zoo_offload, "_available", lambda: 20 << 30)
-    zoo_offload._balance_ram([cache])  # a later warning while nothing is cached
+    zoo_offload._balance_ram([cache])
     assert cache.watermark == 12 << 30
     monkeypatch.setattr(_memory, "_pressure_level", lambda: 1)
     monkeypatch.setattr(zoo_offload, "_available", lambda: 13 << 30)
