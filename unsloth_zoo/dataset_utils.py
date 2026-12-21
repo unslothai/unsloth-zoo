@@ -175,7 +175,7 @@ def _find_common_token_ids(component, tokenizer, force_match = False):
     start, end = _stable_marker_edges(component, original, tokenizer)
     new_start, new_end = max(where, start), min(where + len(substring), end)
     if new_end > new_start and (new_start, new_end) != (where, where + len(substring)):
-        added = getattr(tokenizer, "added_tokens_decoder", None) or {}
+        added = _added_tokens(tokenizer)
         if any(str(added.get(i, "")).strip() for i in original[new_start:new_end]):
             substring      = original[new_start:new_end]
             optional_left  = original[:new_start]
@@ -217,6 +217,29 @@ _validating_parts = _threading.local()
 _SHORTENED_MARKERS = {}
 
 
+def _added_tokens(tokenizer):
+    try:
+        return getattr(tokenizer, "added_tokens_decoder", None) or {}
+    except NotImplementedError:
+        return {}
+
+
+def _response_tokenizer(processor):
+    inner = getattr(processor, "tokenizer", processor)
+    # The Mistral wrapper owns apply_chat_template. Its inner engine does not.
+    tok = processor if hasattr(inner, "instruct_tokenizer") else inner
+    instruct = getattr(getattr(tok, "tokenizer", None), "instruct_tokenizer", None)
+    if instruct is None:
+        return tok, {}
+    if hasattr(tok, "all_special_tokens"):
+        return tok, dict(zip(tok.all_special_tokens, tok.all_special_ids))
+    vocab = instruct.tokenizer
+    ids = getattr(vocab, "special_ids", None)
+    if ids is None:
+        ids = getattr(vocab, "_control_tokens", None) or tok._all_special_ids()
+    return tok, {vocab.id_to_piece(i): i for i in ids}
+
+
 def get_chat_template_parts(tokenizer, *, _contextual = None):
     """Auto-detect (instruction_part, response_part) from the tokenizer's chat
     template, so train_on_responses_only needs no manual markers."""
@@ -225,7 +248,9 @@ def get_chat_template_parts(tokenizer, *, _contextual = None):
     from collections import Counter
     from os.path import commonprefix
 
-    tok = tokenizer.tokenizer if hasattr(tokenizer, "tokenizer") else tokenizer
+    tok, native_tokens = _response_tokenizer(tokenizer)
+    if "[INST]" in native_tokens and "[/INST]" in native_tokens:
+        return "[INST]", "[/INST]"
     render_tok = tokenizer if getattr(tokenizer, "chat_template", None) is not None else tok
 
     # Sentinels survive Jinja |trim and never collide with real tokens
@@ -1168,8 +1193,7 @@ def train_on_responses_only(
     # Keep the original object (may be a VLM processor) so auto-detect can read a
     # chat template that lives only on the processor; the matcher uses the inner one.
     processor = tokenizer
-    if hasattr(tokenizer, "image_processor") or hasattr(tokenizer, "tokenizer"):
-        tokenizer = tokenizer.tokenizer
+    tokenizer, native_tokens = _response_tokenizer(processor)
     _internal = (getattr(_validating_parts, "on", False) or getattr(_validating_parts, "override", False)) and \
         instruction_part is not None and response_part is not None
     if  _internal or not hasattr(tokenizer, "_unsloth_input_part") or \
@@ -1213,7 +1237,12 @@ def train_on_responses_only(
         except Exception:
             pass
 
-    # Get most common tokens since tokenizers can tokenize stuff differently!
+    # mistral-common encodes typed special tokens as ordinary text.
+    if native_tokens:
+        for part in (instruction_part, response_part):
+            key = part if force_match else part.strip()
+            if key in native_tokens:
+                contextual[part] = ([native_tokens[key]], [], [])
     Q_must, Q_left, Q_right = contextual.get(instruction_part) or _find_common_token_ids(instruction_part, tokenizer, force_match)
     A_must, A_left, A_right = contextual.get(response_part) or _find_common_token_ids(response_part, tokenizer, force_match)
 
@@ -1253,7 +1282,7 @@ def train_on_responses_only(
     for q, a in zip(Q_must, A_must):
         if q != a: break
         message_start.append(q)
-    added_tokens = getattr(tokenizer, "added_tokens_decoder", None) or {}
+    added_tokens = {} if native_tokens else _added_tokens(tokenizer)
     special_ids  = {i for i, t in added_tokens.items() if getattr(t, "special", False)}
     special_ids.update(getattr(tokenizer, "all_special_ids", None) or [])
     if not all(i in special_ids for i in message_start) or \
@@ -1289,7 +1318,7 @@ def train_on_responses_only(
     if eos_token_id is not None: boundary_first.add(eos_token_id)
     if message_start: boundary_first.add(message_start[0])
     if sample_start:  boundary_first.add(sample_start[0])
-    token_ids = {getattr(t, "content", None): i for i, t in added_tokens.items()}
+    token_ids = native_tokens or {getattr(t, "content", None): i for i, t in added_tokens.items()}
     role_stop_ids = {token_ids[t] for t in ("<|observation|>", "<|tool|>", "<|system|>", "<|im_system|>", "<|message_tool|>", "[TOOL_RESULTS]", "<｜tool▁outputs▁begin｜>",
         "<｜tool▁output▁begin｜>") if t in token_ids}
     if token_ids.get("<|message_user|>") == Q_first: role_stop_ids.add(Q_first)
@@ -1337,7 +1366,7 @@ def train_on_responses_only(
     # Per-part templates (Inkling, Muse Glimmer) open each message with the response marker: consecutive parts join into one span
     # only when the turn ends with a special token no inner part ends with (Inkling <|content_model_end_sampling|>, Muse Glimmer <|eot|>).
     part_spans, turn_end_ids = False, {eos_token_id}
-    if _auto_parts or _detected_parts:
+    if not native_tokens and (_auto_parts or _detected_parts):
         _render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
         _probe = "⁠PARTPROBE⁠"
         _str, _lst = (lambda s: s), (lambda s: [{"type": "text", "text": s}])
@@ -1509,6 +1538,8 @@ def train_on_responses_only(
         candidates.add(reasoning_header[0])
     else:
         reasoning_header = []
+    # Native controls cannot be forged by typing their spelling into a message.
+    if native_tokens: candidates.difference_update(native_tokens.values())
     forged_openers, forged_anchor_ids, forged_filler = _forged_marker_rule(
         processor, tokenizer, special_ids, added_tokens,
         candidates,
@@ -1689,6 +1720,9 @@ def train_on_responses_only(
     if mask_out_tokens:
         if isinstance(mask_out_tokens, str): mask_out_tokens = [mask_out_tokens]
         for token_string in mask_out_tokens:
+            if token_string in native_tokens:
+                mask_out_sequences.append([native_tokens[token_string]])
+                continue
             bare   = tokenizer(token_string,       add_special_tokens = False).input_ids
             spaced = tokenizer(" " + token_string, add_special_tokens = False).input_ids
             # Qwen3 " </think>" = [220, 151668]: matching it would also mask the space.
@@ -3194,7 +3228,7 @@ def train_on_responses_only(
             # Parts already on the collator's tokenizer: let the nested call read
             # them, since passing them again hits the "already set" guard.
             coll_proc = getattr(data_collator, "processor", tokenizer)
-            coll_tok = coll_proc.tokenizer if hasattr(coll_proc, "tokenizer") else coll_proc
+            coll_tok, _ = _response_tokenizer(coll_proc)
             # The nested call re-reads auto-detected and preset parts; given ones are passed on.
             parts = {} if hasattr(coll_tok, "_unsloth_input_part") or _auto_parts else \
                 dict(instruction_part = instruction_part, response_part = response_part)
@@ -4177,10 +4211,9 @@ def sft_prepare_dataset(
     map_kwargs = {}
     use_desc = isinstance(dataset, Dataset)
     # Imported here: this function's source is copied into the compiled trainer module.
-    from unsloth_zoo.dataset_utils import _batched_columns, _iterable_batch_size, _row_tools
-    is_vlm = hasattr(processing_class, "tokenizer")
-    tokenizer = processing_class
-    if is_vlm: tokenizer = processing_class.tokenizer
+    from unsloth_zoo.dataset_utils import _batched_columns, _iterable_batch_size, _row_tools, _response_tokenizer, _added_tokens
+    tokenizer, _ = _response_tokenizer(processing_class)
+    is_vlm = tokenizer is not processing_class
 
     # Detect whether the model's module needs token_type_ids when training
     import sys as _sys
@@ -4335,7 +4368,7 @@ def sft_prepare_dataset(
         _text_eos = getattr(tokenizer, "eos_token", None)
         _text_ends = tuple(t for t in (getattr(tokenizer, "all_special_tokens", None) or []) if isinstance(t, str) and t)
         _text_ends += tuple(
-            str(t) for t in (getattr(tokenizer, "added_tokens_decoder", None) or {}).values()
+            str(t) for t in _added_tokens(tokenizer).values()
             if getattr(t, "special", False) and str(t)
         )
         if _text_eos: _text_ends += (_text_eos,)
