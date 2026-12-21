@@ -1243,6 +1243,17 @@ def patch_transformers_masks():
                 kwargs.pop("_compile", None)
                 return torch_create_block_mask(*args, **kwargs)
             masking_utils.create_block_mask = create_block_mask_wrapper
+        else:
+            from unsloth_zoo.flex_attention import utils as flex_utils
+            if flex_utils.HAS_FLEX_ATTENTION and flex_utils._ONE_BLOCK_MISCOMPILE:
+                compiled_create_block_mask = masking_utils.create_block_mask
+                # transformers asks for the compiled builder: same one-block eager rule as compiled_create_block_mask.
+                @functools.wraps(compiled_create_block_mask)
+                def create_block_mask_one_block(mask_mod, B, H, Q_LEN, KV_LEN, device = None, **kwargs):
+                    if "BLOCK_SIZE" in kwargs or flex_utils._compile_block_mask(B, H, Q_LEN, KV_LEN):
+                        return compiled_create_block_mask(mask_mod, B, H, Q_LEN, KV_LEN, device, **kwargs)
+                    return flex_utils._eager_create_block_mask(mask_mod, B, H, Q_LEN, KV_LEN, device)
+                masking_utils.create_block_mask = create_block_mask_one_block
 
     original_create_causal_mask = getattr(
         masking_utils,
