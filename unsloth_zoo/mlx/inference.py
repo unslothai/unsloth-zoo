@@ -354,6 +354,9 @@ def _moe_generated_bindings(cls):
 # taken, so that one name is hashed per package and mlx-vlm accepts either body. mlx-lm 0.32
 # passes an nvfp4 per-expert `global_scale`, which `_moe_gate_up_packable` refuses.
 _QUANTIZED_SWITCH_CALLS = ("59bbb193612cbe06", "dc4bcc9ffe32ef12")
+_SCALED_SWITCH_CONTRACT = {
+    "mlx_vlm.quantization.nvfp4": {"ScaledQuantizedSwitchLinear.__call__": ("62650f5d3736cdbb",)},
+}
 _MOE_GATE_UP_FUNCTIONS = {
     "QuantizedSwitchLinear.__call__": _QUANTIZED_SWITCH_CALLS,
     "_gather_sort": "75657d7fb03060c6",
@@ -363,6 +366,471 @@ _MOE_SWITCH_GLU_CALLS = {
     "mlx_lm.models.switch_layers": ("ed00798a68bad37d", "3a412610c5b9c112"),
     "mlx_vlm.models.switch_layers": ("ed00798a68bad37d", "4e3d80f1396fb265", "b3f8c684857eb8fe"),
 }
+_NVFP4_T1_LAUNCHES = {}
+_NVFP4_T1_VERDICTS = {}
+_NVFP4_T1_LOCK = RLock()
+_NVFP4_T1_TRACE = local()
+_NVFP4_ACT_DTYPES = (mx.bfloat16, mx.float16)
+_NVFP4_IDX_DTYPES = (mx.uint32, mx.int32)
+_NVFP4_SCALE_DTYPES = (mx.float32, mx.bfloat16, mx.float16)
+
+
+class _NVFP4Kernels(NamedTuple):
+    dual: Callable
+    down: Callable
+    dummy: mx.array
+
+
+class _NVFP4ProjParts(NamedTuple):
+    weight: mx.array
+    scales: mx.array
+    gscale: mx.array | None
+    inv: bool
+    scalar: bool
+    experts: int
+    k: int
+    n: int
+
+
+# MLX binds metal_kernel inputs with size < 8 as constant instead of device; x/w/s are >= 8 and rhs is keyed by top_k.
+class _NVFP4DualSpec(NamedTuple):
+    dtype: mx.Dtype
+    k_size: int
+    n_size: int
+    top_k: int
+    has_scale: bool
+    g_inv: bool
+    u_inv: bool
+    g_scalar: bool
+    u_scalar: bool
+    g_const: bool
+    u_const: bool
+    g_dtype: mx.Dtype
+    u_dtype: mx.Dtype
+    idx_dtype: mx.Dtype
+
+
+class _NVFP4DownSpec(NamedTuple):
+    dtype: mx.Dtype
+    k_size: int
+    n_size: int
+    top_k: int
+    has_scale: bool
+    inv_scale: bool
+    scalar_scale: bool
+    scale_const: bool
+    scale_dtype: mx.Dtype
+    idx_dtype: mx.Dtype
+
+
+_NVFP4_T1_HEADER = r"""
+#include <metal_simdgroup>
+#include <metal_stdlib>
+using namespace metal;
+
+constant constexpr float F8E4M3_MAX = 448.0f;
+constant constexpr float F4E2M1_MAX = 6.0f;
+
+inline float nvfp4_val(uint8_t bits) {
+    half c = as_type<half>(ushort((bits & 7u) << 9));
+    c *= 16384.0h;
+    return float((bits & 8u) ? -c : c);
+}
+
+inline float nvfp8_scale(uint8_t bits) {
+    uint16_t v = bits & 127u;
+    uint16_t sign_bit = uint16_t((bits >> 7) & 1u) << 15;
+    uint16_t u = (v << 7) | (((v + 1u) >> 7) << 14) | sign_bit;
+    return float(as_type<half>(u) * 256.0h);
+}
+
+template <typename T>
+inline void load_x8(const device T* xp, bool aligned, thread float* out) {
+    if constexpr (sizeof(T) == 2) {
+        if (aligned) {
+            uint4 raw = *reinterpret_cast<const device uint4*>(xp);
+            out[0] = float(as_type<T>(ushort(raw.x)));
+            out[1] = float(as_type<T>(ushort(raw.x >> 16)));
+            out[2] = float(as_type<T>(ushort(raw.y)));
+            out[3] = float(as_type<T>(ushort(raw.y >> 16)));
+            out[4] = float(as_type<T>(ushort(raw.z)));
+            out[5] = float(as_type<T>(ushort(raw.z >> 16)));
+            out[6] = float(as_type<T>(ushort(raw.w)));
+            out[7] = float(as_type<T>(ushort(raw.w >> 16)));
+            return;
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) out[i] = float(xp[i]);
+}
+
+inline float qdot4_lo(uint32_t w16, const thread float* xv) {
+    return (xv[0] * nvfp4_val(uint8_t(w16))
+          + xv[1] * nvfp4_val(uint8_t(w16 >> 4))
+          + xv[2] * nvfp4_val(uint8_t(w16 >> 8))
+          + xv[3] * nvfp4_val(uint8_t(w16 >> 12)));
+}
+
+template <int P_STEP>
+inline void nvfp4_step4(
+    const device uint32_t* wp, int64_t w_s1, int64_t w_s2,
+    const device uint8_t* sp, int64_t s_s1,
+    const thread float* xv, thread float acc[4]) {
+    #pragma clang fp contract(off)
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        float sc = nvfp8_scale(sp[int64_t(r) * s_s1]);
+        uint32_t w0 = wp[int64_t(r) * w_s1];
+        float a = qdot4_lo(w0, xv);
+        a += qdot4_lo(w0 >> 16, xv + 4);
+        if constexpr (P_STEP == 16) {
+            uint32_t w1 = wp[int64_t(r) * w_s1 + w_s2];
+            a += qdot4_lo(w1, xv + 8);
+            a += qdot4_lo(w1 >> 16, xv + 12);
+        }
+        acc[r] += sc * a;
+    }
+}
+
+template <typename T, int K_SIZE, int P>
+inline void nvfp4_rows4(
+    const device T* x_base,
+    const device uint32_t* w_base, int64_t w_s1, int64_t w_s2,
+    const device uint8_t* s_base, int64_t s_s1, int64_t s_s2,
+    uint out_row, uint lane, thread float acc[4]) {
+    constexpr int STEP = 32 * P;
+    constexpr int K_FULL = (K_SIZE / STEP) * STEP;
+    constexpr int K_REM = K_SIZE - K_FULL;
+    const bool aligned = (reinterpret_cast<uintptr_t>(x_base) & 15u) == 0u;
+    const device uint32_t* wp = w_base + int64_t(out_row) * w_s1 + int64_t(lane * (P / 8)) * w_s2;
+    const device uint8_t* sp = s_base + int64_t(out_row) * s_s1 + int64_t(P == 16 ? lane : (lane >> 1)) * s_s2;
+    const device T* xp = x_base + lane * P;
+    const int64_t w_step = int64_t(32 * (P / 8)) * w_s2;
+    const int64_t s_step = int64_t(STEP / 16) * s_s2;
+    for (int k = 0; k < K_FULL; k += STEP) {
+        float xv[P];
+        load_x8<T>(xp, aligned, xv);
+        if constexpr (P == 16) load_x8<T>(xp + 8, aligned, xv + 8);
+        nvfp4_step4<P>(wp, w_s1, w_s2, sp, s_s1, xv, acc);
+        wp += w_step;
+        sp += s_step;
+        xp += STEP;
+    }
+    if constexpr (K_REM > 0) {
+        if (int(lane) * P < K_REM) {
+            float xv[8];
+            load_x8<T>(xp, aligned, xv);
+            nvfp4_step4<8>(wp, w_s1, w_s2, sp, s_s1, xv, acc);
+        }
+    }
+}
+
+template <bool INV_SCALE>
+inline float nvfp4_global_scale(float s) {
+    float f = INV_SCALE ? (2688.0f / s) : (2688.0f * s);
+    return f / (F8E4M3_MAX * F4E2M1_MAX);
+}
+
+template <typename T, bool HAS_SCALE>
+inline void nvfp4_store4(const thread float acc[4], float gval, uint lane, device T* dst) {
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        float v = simd_sum(acc[r]);
+        if constexpr (HAS_SCALE) v *= gval;
+        if (lane == 0) dst[r] = T(v);
+    }
+}
+"""
+
+
+@functools.cache
+def _nvfp4_t1_kernels():
+    try:
+        if not mx.metal.is_available():
+            return None
+        opts = dict(header = _NVFP4_T1_HEADER, ensure_row_contiguous = False, compile_options = {"math_mode": "safe"})
+        dual = mx.fast.metal_kernel(
+            name = "unsloth_nvfp4_t1_dual",
+            input_names = ["x", "gw", "gs", "uw", "us", "gg", "ug", "rhs"],
+            output_names = ["gy", "uy"],
+            **opts,
+            source = r"""
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint route = threadgroup_position_in_grid.z;
+            const uint ty = threadgroup_position_in_grid.y;
+            constexpr uint N_TILES = N_SIZE / 8u;
+            const bool is_up = ty >= N_TILES;
+            const uint out_row = (is_up ? ty - N_TILES : ty) * 8u + sg * 4u;
+            const int64_t expert = int64_t(rhs[route]);
+            const device uint32_t* w_base = is_up ? (uw + expert * uw_strides[0]) : (gw + expert * gw_strides[0]);
+            const device uint8_t* s_base = is_up ? (us + expert * us_strides[0]) : (gs + expert * gs_strides[0]);
+            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            nvfp4_rows4<T, K_SIZE, P>(
+                x, w_base, is_up ? uw_strides[1] : gw_strides[1], is_up ? uw_strides[2] : gw_strides[2],
+                s_base, is_up ? us_strides[1] : gs_strides[1], is_up ? us_strides[2] : gs_strides[2],
+                out_row, lane, acc);
+            float gval = 1.0f;
+            if constexpr (HAS_SCALE) {
+                gval = is_up ? nvfp4_global_scale<U_INV>(float(ug[U_SCALAR ? 0 : expert]))
+                             : nvfp4_global_scale<G_INV>(float(gg[G_SCALAR ? 0 : expert]));
+            }
+            nvfp4_store4<T, HAS_SCALE>(acc, gval, lane, (is_up ? uy : gy) + size_t(route) * N_SIZE + out_row);
+            """,
+        )
+        down = mx.fast.metal_kernel(
+            name = "unsloth_nvfp4_t1_down",
+            input_names = ["x", "w", "s", "g", "rhs"],
+            output_names = ["y"],
+            **opts,
+            source = r"""
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint route = threadgroup_position_in_grid.z;
+            const uint out_row = threadgroup_position_in_grid.y * 8u + sg * 4u;
+            const int64_t expert = int64_t(rhs[route]);
+            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            nvfp4_rows4<T, K_SIZE, P>(
+                x + size_t(route) * K_SIZE,
+                w + expert * w_strides[0], w_strides[1], w_strides[2],
+                s + expert * s_strides[0], s_strides[1], s_strides[2],
+                out_row, lane, acc);
+            float gval = 1.0f;
+            if constexpr (HAS_SCALE) {
+                gval = nvfp4_global_scale<INV_SCALE>(float(g[SCALAR_SCALE ? 0 : expert]));
+            }
+            nvfp4_store4<T, HAS_SCALE>(acc, gval, lane, y + size_t(route) * N_SIZE + out_row);
+            """,
+        )
+        return _NVFP4Kernels(dual, down, mx.zeros((1,), mx.float32))
+    except (AttributeError, TypeError):
+        return None
+
+
+@mx.compile
+def _nvfp4_compile_probe(arr):
+    _NVFP4_T1_TRACE.probe = True
+    return arr
+
+
+def _nvfp4_compile_disabled():
+    arr = _nvfp4_t1_kernels().dummy
+    _NVFP4_T1_TRACE.probe = False
+    _nvfp4_compile_probe(arr)
+    if not _NVFP4_T1_TRACE.probe:
+        return False
+    _NVFP4_T1_TRACE.probe = False
+    _nvfp4_compile_probe(arr)
+    return _NVFP4_T1_TRACE.probe
+
+
+def _nvfp4_t1_graph(spec):
+    p = 16 if spec.k_size % 512 == 0 else 8
+    base = [("T", spec.dtype), ("K_SIZE", spec.k_size), ("N_SIZE", spec.n_size), ("P", p), ("HAS_SCALE", spec.has_scale)]
+    kernels = _nvfp4_t1_kernels()
+    if isinstance(spec, _NVFP4DualSpec):
+        template = base + [("G_INV", spec.g_inv), ("U_INV", spec.u_inv),
+                           ("G_SCALAR", spec.g_scalar), ("U_SCALAR", spec.u_scalar)]
+        kernel = kernels.dual
+        grid = (32, 2 * (2 * spec.n_size // 8), spec.top_k)
+        out_shapes = [(1, 1, spec.top_k, 1, spec.n_size), (1, 1, spec.top_k, 1, spec.n_size)]
+        out_dtypes = [spec.dtype, spec.dtype]
+
+        def graph(x, gw, gs, uw, us, gg, ug, rhs):
+            _NVFP4_T1_TRACE.seen = True
+            return kernel(
+                inputs = [mx.contiguous(x.reshape(spec.k_size)), gw, gs, uw, us,
+                          mx.contiguous(gg.reshape(-1)), mx.contiguous(ug.reshape(-1)),
+                          mx.contiguous(rhs.reshape(spec.top_k).astype(mx.uint32))],
+                template = template, grid = grid, threadgroup = (32, 2, 1),
+                output_shapes = out_shapes, output_dtypes = out_dtypes,
+            )
+    else:
+        template = base + [("INV_SCALE", spec.inv_scale), ("SCALAR_SCALE", spec.scalar_scale)]
+        kernel = kernels.down
+        grid = (32, 2 * (spec.n_size // 8), spec.top_k)
+        out_shapes = [(1, 1, spec.top_k, spec.n_size)]
+        out_dtypes = [spec.dtype]
+
+        def graph(x, w, s, g, rhs):
+            _NVFP4_T1_TRACE.seen = True
+            return kernel(
+                inputs = [mx.contiguous(x.reshape(spec.top_k, spec.k_size)), w, s,
+                          mx.contiguous(g.reshape(-1)),
+                          mx.contiguous(rhs.reshape(spec.top_k).astype(mx.uint32))],
+                template = template, grid = grid, threadgroup = (32, 2, 1),
+                output_shapes = out_shapes, output_dtypes = out_dtypes,
+            )[0]
+    return mx.compile(graph)
+
+
+def _nvfp4_t1_launch(spec):
+    launch = _NVFP4_T1_LAUNCHES.get(spec)
+    if launch is None:
+        launch = _nvfp4_t1_graph(spec)
+        _NVFP4_T1_LAUNCHES[spec] = launch
+    return launch
+
+
+def _nvfp4_eval_fused(fn, spec):
+    try:
+        return True, fn()
+    except (RuntimeError, ValueError) as error:
+        _unless_failed_buffer(error)
+        if isinstance(error, ValueError) and "graph transformation" in str(error):
+            return False, None
+        _FIRST_USE_WORK[0] += 1  # the failed eval was this call's one-off cost
+        logger.warning("the fused NVFP4 decode check failed (%s); the native path stays in use", error)
+        with _NVFP4_T1_LOCK:
+            _NVFP4_T1_VERDICTS[spec] = False
+        return False, None
+
+
+def _nvfp4_t1_first_use(stock_fn, fused, spec):
+    stock = stock_fn()
+    _staged_ready()
+    mx.eval(stock)
+
+    def check():
+        mx.eval(fused)
+        if isinstance(stock, tuple):
+            stocks = stock
+            fuseds = fused if isinstance(fused, (list, tuple)) else ()
+        else:
+            stocks = (stock,)
+            fuseds = (fused,) if type(fused) is mx.array else ()
+        return len(fuseds) == len(stocks) and all(
+            f.dtype == s.dtype and f.shape == s.shape
+            and bool(mx.array_equal(s.view(mx.uint16), f.view(mx.uint16)).item())
+            for s, f in zip(stocks, fuseds))
+
+    ok, matches = _nvfp4_eval_fused(check, spec)
+    if not ok:
+        return stock
+    verdict = _settled(matches)
+    with _NVFP4_T1_LOCK:
+        verdict = verdict and _NVFP4_T1_VERDICTS.get(spec, True)
+        _NVFP4_T1_VERDICTS[spec] = verdict
+    if not verdict:
+        logger.warning("the fused NVFP4 decode kernel does not reproduce stock for %s; native path stays in use", spec)
+    return stock
+
+
+def _nvfp4_t1_run(spec, inputs, stock_fn):
+    verdict = _NVFP4_T1_VERDICTS.get(spec)
+    if verdict is False:
+        return None
+    _NVFP4_T1_TRACE.seen = False
+    fused = _nvfp4_t1_launch(spec)(*inputs)
+    # _NVFP4_T1_TRACE.seen fires on compile first-trace, outer transforms, and mx.disable_compile().
+    # Two probe calls identify compile-disabled; _nvfp4_eval_fused separates tracers from eval failures.
+    if _NVFP4_T1_TRACE.seen:
+        if not _nvfp4_compile_disabled() or not _nvfp4_eval_fused(lambda: mx.async_eval(fused), spec)[0]:
+            return None
+    if verdict:
+        return fused
+    return _nvfp4_t1_first_use(stock_fn, fused, spec)
+
+
+def _nvfp4_proj_parts(proj, *, scaled, allow_training = False):
+    if (not allow_training and proj._training) or not proj._no_grad.issuperset(proj):
+        return None
+    if getattr(proj, "mode", None) != "nvfp4" or getattr(proj, "bits", None) != 4 or getattr(proj, "group_size", None) != 16:
+        return None
+    w, s = proj.get("weight"), proj.get("scales")
+    if type(w) is not mx.array or type(s) is not mx.array or w.dtype != mx.uint32 or s.dtype != mx.uint8:
+        return None
+    ws, ss = w.shape, s.shape
+    if len(ws) != 3 or len(ss) != 3 or ws[0] < 1 or ws[0] != ss[0] or ws[1] != ss[1] or ws[2] != ss[2] * 2:
+        return None
+    k, n = ss[2] * 16, ws[1]
+    if k < 16 or n < 8 or n % 8:
+        return None
+    if not scaled:
+        if len(proj) != 2:
+            return None
+        return _NVFP4ProjParts(w, s, None, False, True, ws[0], k, n)
+    scale_name = getattr(proj, "_scale_name", None)
+    if (len(proj) != 3 or not isinstance(scale_name, str) or scale_name in ("weight", "scales")
+            or getattr(proj, "_quantize_activations", False)):
+        return None
+    g = proj.get(scale_name)
+    if type(g) is not mx.array or g.dtype not in _NVFP4_SCALE_DTYPES or g.size not in (1, ws[0]):
+        return None
+    return _NVFP4ProjParts(w, s, g, scale_name == "weight_global_scale", g.size == 1, ws[0], k, n)
+
+
+def _nvfp4_t1_forward(module, x, indices, projection_type, scaled_type = None, scaled_bindings = None):
+    if scaled_type is not None and (scaled_bindings is None or not _bindings_intact(scaled_bindings)):
+        return None
+    kernels = _nvfp4_t1_kernels()
+    if (kernels is None or os.environ.get("UNSLOTH_MLX_FUSED_NVFP4_GATE_UP") == "0"
+            or _SCOPED_MOE_TRACE.get() or mx.default_device() != mx.gpu
+            or type(x) is not mx.array or type(indices) is not mx.array
+            or x.dtype not in _NVFP4_ACT_DTYPES or x.ndim != 3 or x.shape[:2] != (1, 1)
+            or indices.ndim != 3 or indices.shape[:2] != (1, 1) or not 1 <= indices.shape[2] < 64
+            or indices.dtype not in _NVFP4_IDX_DTYPES):
+        return None
+    gate, up, down = module.gate_proj, module.up_proj, module.down_proj
+    is_scaled = scaled_type is not None
+    if is_scaled and (_native_type(gate) is not scaled_type or _native_type(up) is not scaled_type):
+        return None
+    gp = _nvfp4_proj_parts(gate, scaled = is_scaled)
+    up_p = _nvfp4_proj_parts(up, scaled = is_scaled) if gp is not None else None
+    if up_p is None or gp.k != up_p.k or gp.n != up_p.n or gp.experts != up_p.experts or x.shape[2] != gp.k:
+        return None
+    top_k, dummy = indices.shape[2], kernels.dummy
+    gg, ug = (gp.gscale, up_p.gscale) if is_scaled else (dummy, dummy)
+    dual_spec = _NVFP4DualSpec(
+        x.dtype, gp.k, gp.n, top_k, is_scaled,
+        gp.inv, up_p.inv, gp.scalar, up_p.scalar, gg.size < 8, ug.size < 8, gg.dtype, ug.dtype, indices.dtype,
+    )
+
+    def dual_stock():
+        x4 = mx.expand_dims(x, (-2, -3))
+        return gate(x4, indices, sorted_indices = False), up(x4, indices, sorted_indices = False)
+
+    dual = _nvfp4_t1_run(dual_spec, (x, gp.weight, gp.scales, up_p.weight, up_p.scales, gg, ug, indices), dual_stock)
+    if dual is None:
+        return None
+    act = module.activation(dual[1], dual[0])
+    out = None
+    if type(act) is mx.array and act.dtype in _NVFP4_ACT_DTYPES:
+        down_type = _native_type(down)
+        down_scaled = scaled_type is not None and down_type is scaled_type
+        if down_scaled or down_type is projection_type:
+            dp = _nvfp4_proj_parts(down, scaled = down_scaled)
+            if dp is not None and act.shape == (1, 1, top_k, 1, dp.k):
+                dg = dp.gscale if down_scaled else dummy
+                down_spec = _NVFP4DownSpec(
+                    act.dtype, dp.k, dp.n, top_k, down_scaled,
+                    dp.inv, dp.scalar, dg.size < 8, dg.dtype, indices.dtype,
+                )
+                out = _nvfp4_t1_run(
+                    down_spec, (act, dp.weight, dp.scales, dg, indices),
+                    lambda: down(act, indices, sorted_indices = False).squeeze(-2),
+                )
+    if out is not None:
+        return out
+    return down(act, indices, sorted_indices = False).squeeze(-2)
+
+
+@functools.lru_cache(maxsize = 32)
+def _gather_lhs_indices(shape):
+    total = math.prod(shape)
+    if total > 64:
+        return None
+    return mx.array(np.arange(total, dtype = np.uint32).reshape(shape))
+
+
+def _scaled_switch_spec():
+    nvfp4 = _loaded_module("mlx_vlm.quantization.nvfp4")
+    if nvfp4 is None or not hasattr(nvfp4, "ScaledQuantizedSwitchLinear"):
+        return None, None
+    bindings = _resolved_bindings(_SCALED_SWITCH_CONTRACT, report = False)
+    if bindings is None:
+        return None, None
+    return nvfp4.ScaledQuantizedSwitchLinear, bindings
 
 
 def _moe_switch_specs():
@@ -386,16 +854,24 @@ def _native_type(projection):
     return getattr(type(projection), "_unsloth_nax_qmm_native", type(projection))
 
 
-def _moe_gate_up_eligible(module, projection_type):
-    return (_moe_gate_up_packable(module, projection_type)
+def _moe_gate_up_eligible(module, projection_type, scaled_type = None):
+    return (_moe_gate_up_packable(module, projection_type, scaled_type)
             and not (module.training or module.gate_proj.training or module.up_proj.training))
 
 
-def _moe_gate_up_packable(module, projection_type):
+def _moe_gate_up_packable(module, projection_type, scaled_type = None):
     """`_moe_gate_up_eligible` in any training mode."""
     gate, up = getattr(module, "gate_proj", None), getattr(module, "up_proj", None)
-    if _native_type(gate) is not projection_type or _native_type(up) is not projection_type:
+    gate_type, up_type = _native_type(gate), _native_type(up)
+    is_scaled = scaled_type is not None and gate_type is scaled_type and up_type is scaled_type
+    if not is_scaled and (gate_type is not projection_type or up_type is not projection_type):
         return False
+    if is_scaled:
+        gp = _nvfp4_proj_parts(gate, scaled = True, allow_training = True)
+        up_p = _nvfp4_proj_parts(up, scaled = True, allow_training = True) if gp is not None else None
+        if up_p is None or gp.k != up_p.k or gp.n != up_p.n or gp.experts != up_p.experts:
+            return False
+        return getattr(module, "num_experts", gp.experts) == gp.experts
     if gate.trainable_parameters() or up.trainable_parameters():
         return False
     if gate.get("global_scale") is not None or up.get("global_scale") is not None:
@@ -438,6 +914,17 @@ def _moe_view_storages(arrays):
     views = [array.view(mx.uint16) if array.dtype == mx.bfloat16 else array for array in arrays]
     mx.eval(views)
     return [_moe_view_storage(view) for view in views]
+
+
+class _NVFP4GateUp:
+    """Scope-counted marker for T=1 NVFP4 SwitchGLU layers (no weight copies, no cached scales)."""
+
+    def __init__(self, module, scaled_type):
+        key = id(module)
+        self.owner = ref(module, lambda _: _MOE_GATE_UP_PACKS.pop(key, None))
+        self.original_class = type(module)
+        self.scaled_type = scaled_type
+        self.active_scopes = 0
 
 
 class _PackedMoEGateUp:
@@ -525,15 +1012,20 @@ class _PackedMoEGateUp:
     def project(self, x, indices, sorted_indices, token_rows = None):
         """`x` holds one row per token when `token_rows` maps each sorted row to its token."""
         group_size, bits, mode = self.metadata
-        call = (self.gate, x, self.arrays["weight"], self.arrays["scales"], self.arrays.get("biases"), indices,
+        arrays = dict(self.arrays)  # a closing scope may empty the table during this call
+        call = (self.gate, x, arrays["weight"], arrays["scales"], arrays.get("biases"), indices,
                 sorted_indices, group_size, bits, mode, None, token_rows)
         result = _nax_gather(*call)
         if result is None:
+            x_in = x if token_rows is None else x[token_rows]
+            # MLX selects sorted gather only when `sorted_indices && !lhs_indices`.
+            lhs = None if sorted_indices else _gather_lhs_indices(x_in.shape[:-2])
             result = mx.gather_qmm(
-                x if token_rows is None else x[token_rows],
-                self.arrays["weight"],
-                self.arrays["scales"],
-                self.arrays.get("biases"),
+                x_in,
+                arrays["weight"],
+                arrays["scales"],
+                arrays.get("biases"),
+                lhs_indices = lhs,
                 rhs_indices = indices,
                 transpose = True,
                 group_size = group_size,
@@ -541,9 +1033,21 @@ class _PackedMoEGateUp:
                 mode = mode,
                 sorted_indices = sorted_indices,
             )
-        if "bias" in self.arrays:
-            result = result + mx.expand_dims(self.arrays["bias"][indices], -2)
+        if "bias" in arrays:
+            result = result + mx.expand_dims(arrays["bias"][indices], -2)
         return mx.split(result, 2, axis = -1)
+
+    def project_down(self, down, x, indices, sorted_indices, projection_type):
+        if not sorted_indices and _native_type(down) is projection_type and not down._training and down._no_grad.issuperset(down):
+            lhs = _gather_lhs_indices(x.shape[:-2])
+            if lhs is not None and down.get("global_scale") is None:
+                out = mx.gather_qmm(
+                    x, down["weight"], down["scales"], down.get("biases"),
+                    lhs_indices = lhs, rhs_indices = indices, transpose = True,
+                    group_size = down.group_size, bits = down.bits, mode = down.mode, sorted_indices = False,
+                )
+                return out + mx.expand_dims(down["bias"][indices], -2) if "bias" in down else out
+        return down(x, indices, sorted_indices = sorted_indices)
 
     def project_activated(self, x, indices, sorted_indices, token_rows, activation):
         if "bias" not in self.arrays and _is_plain_swiglu(activation):
@@ -605,7 +1109,7 @@ def _strided_gate_up_kernel(bits, dtype, length, k_size, n_size, top_k, group_si
 def _holds_gate_up_views(switch):
     """Whether every gate/up array is a view of the switch's pack with contiguous rows, as the strided kernel reads."""
     pack = _MOE_GATE_UP_PACKS.get(id(switch))
-    if pack is None or pack.owner() is not switch:
+    if type(pack) is not _PackedMoEGateUp or pack.owner() is not switch:
         return False
     gate, views = pack.gate, dict(pack.views)   # a scope closing on another thread may clear these
     views = {name: tuple(v() if isinstance(v, ref) else v for v in pair) for name, pair in views.items()}
@@ -648,6 +1152,50 @@ def _strided_switch_gate_up(upstream, build, bindings):
     return exact_affine_switch_gate_up, _affine_switch_gate_up_kernel
 
 
+def _is_nvfp4_switch(mlp, switch_cls):
+    return (type(mlp) is not switch_cls
+            and _switch_base(type(mlp), {switch_cls: None}) is switch_cls
+            and isinstance(_moe_gate_up_pack(mlp), _NVFP4GateUp))
+
+
+_NVFP4_GROUPED_WRAPPERS = {}
+
+
+def _install_nvfp4_grouped_wrapper():
+    experts = _grouped_experts_module()
+    if experts is None:
+        return True
+    upstream = getattr(experts, "grouped_expert_projections", None)
+    if upstream is None:
+        return False
+    if upstream is _NVFP4_GROUPED_WRAPPERS.get(experts):
+        return upstream._unsloth_exact_route_of.__code__ is upstream._unsloth_upstream_code
+    if (not _resolved_bindings(_GROUPED_EXPERTS_CONTRACT, report = False)
+            or getattr(upstream, "__code__", None) not in _moe_module_codes(experts.__name__).get("grouped_expert_projections", ())):
+        return False
+
+    upstream_code = upstream.__code__
+
+    def grouped_expert_projections(mlp, x, indices):
+        if upstream.__code__ is upstream_code and _is_nvfp4_switch(mlp, experts.SwitchGLU):
+            if (not mx.metal.is_available() or mx.default_device() != mx.gpu
+                    or not _stock_grouped_accepts(experts, mlp, x, indices.shape[-1])):
+                return None
+            routes = indices.reshape(-1)
+            order = mx.argsort(routes)
+            return _grouped_projections(
+                experts, mlp, x, indices,
+                (routes[order], order // indices.shape[-1], mx.arange(routes.size, dtype = order.dtype), order),
+            )
+        return upstream(mlp, x, indices)
+
+    grouped_expert_projections._unsloth_exact_route_of = upstream
+    grouped_expert_projections._unsloth_upstream_code = upstream_code
+    _NVFP4_GROUPED_WRAPPERS[experts] = grouped_expert_projections
+    experts.grouped_expert_projections = grouped_expert_projections
+    return True
+
+
 def _install_strided_gate_up():
     try:
         fast_ops = importlib.import_module("mlx_vlm.models.fast_ops")  # mlx-vlm imports it only at the first short call
@@ -663,18 +1211,32 @@ def _install_strided_gate_up():
             fast_ops.exact_affine_switch_gate_up, fast_ops._affine_switch_gate_up_kernel, kept)
 
 
-def _fused_moe_gate_up_class(original_class, projection_type, scatter_unsort, decode_block, bindings):
-    key = (original_class, projection_type, scatter_unsort, decode_block)  # each class guards its own resolution
+def _fused_moe_gate_up_class(original_class, projection_type, scatter_unsort, decode_block, bindings, *,
+                             scaled_bindings = None):
+    key = (original_class, projection_type, scatter_unsort, decode_block, scaled_bindings is not None)
     if key not in _MOE_GATE_UP_CLASSES:
 
         def fused_call(self, x, indices, *args, **kwargs):
             packed = _moe_gate_up_pack(self)
             # Short sequences reach a separate upstream decode path, and routing weights, shared
             # expert output and residuals are combined by one this body does not reimplement.
-            if (packed is None or self.training or not packed.matches(self) or not _bindings_intact(bindings)
-                    or (x.ndim == 3 and 1 < x.shape[1] <= decode_block)
-                    or any(extra is not None for extra in (*args, *kwargs.values()))):
+            if (packed is None or self._training
+                    or ((args or kwargs) and any(extra is not None for extra in (*args, *kwargs.values())))
+                    or not _bindings_intact(bindings)):
                 return original_class.__call__(self, x, indices, *args, **kwargs)
+            if isinstance(packed, _NVFP4GateUp):
+                out = _nvfp4_t1_forward(self, x, indices, projection_type, packed.scaled_type, scaled_bindings)
+                return original_class.__call__(self, x, indices, *args, **kwargs) if out is None else out
+            if not packed.matches(self) or (x.ndim == 3 and 1 < x.shape[1] <= decode_block):
+                return original_class.__call__(self, x, indices, *args, **kwargs)
+            if (packed.metadata == (16, 4, "nvfp4") and x.ndim == 3 and x.shape[:2] == (1, 1)
+                    # Stock gather_qmv_fast already handles unscaled K % 512 == 0; only scaled layers save the global-scale multiply.
+                    and self.gate_proj.input_dims % 512 and "bias" not in self.gate_proj):
+                out = _nvfp4_t1_forward(self, x, indices, projection_type)
+                if out is not None:
+                    return out
+                if not packed.matches(self):  # retired while the attempt ran
+                    return original_class.__call__(self, x, indices, *args, **kwargs)
             single_token = (_INT8_PREFILL_CHECKS.set(False)
                             if (_INT8_PREFILL_CHECKS.get() not in (None, False)
                                 and isinstance(x, mx.array) and x.ndim >= 3 and x.shape[-2] == 1)
@@ -688,8 +1250,9 @@ def _fused_moe_gate_up_class(original_class, projection_type, scatter_unsort, de
                     order = mx.argsort(indices.flatten())
                     inv_order = _inverse_permutation(order)
                     x, idx, token_rows = x.flatten(0, -3), indices.flatten()[order], order // indices.shape[-1]
-                x = self.down_proj(packed.project_activated(x, idx, do_sort, token_rows, self.activation), idx,
-                                   sorted_indices = do_sort)
+                down = self.down_proj
+                activated = packed.project_activated(x, idx, do_sort, token_rows, self.activation)
+                x = packed.project_down(down, activated, idx, do_sort, projection_type)
                 if do_sort:
                     x = scatter_unsort(x, inv_order, indices.shape)
                 return x.squeeze(-2)
@@ -700,8 +1263,9 @@ def _fused_moe_gate_up_class(original_class, projection_type, scatter_unsort, de
         def sorted_experts(self, x, indices):
             """Expert outputs in expert-sorted route order and the inverse order, or None for the native call."""
             packed = _moe_gate_up_pack(self)
-            if (packed is None or self.training or not packed.matches(self) or not _bindings_intact(bindings)
-                    or x.ndim != 3 or x.shape[1] <= max(decode_block, 1) or indices.size < 64):
+            if (packed is None or isinstance(packed, _NVFP4GateUp) or self.training or not packed.matches(self)
+                    or not _bindings_intact(bindings) or x.ndim != 3
+                    or x.shape[1] <= max(decode_block, 1) or indices.size < 64):
                 return None
             order = mx.argsort(indices.flatten())
             x, idx, token_rows = mx.expand_dims(x, (-2, -3)).flatten(0, -3), indices.flatten()[order], order // indices.shape[-1]
@@ -741,6 +1305,10 @@ def _close_moe_gate_up(module, fused, pack):
             return
         key = id(module)
         del _MOE_GATE_UP_PACKS[key]
+        if isinstance(pack, _NVFP4GateUp):
+            if type(module) is fused:
+                module.__class__ = pack.original_class
+            return
         try:
             if type(module) is fused:
                 module.__class__ = pack.original_class
@@ -764,6 +1332,8 @@ def fused_moe_gate_up(model, *, _modules = None):
         with _MOE_GATE_UP_LOCK, _uncached_allocations():
             if not getattr(model, "_unsloth_mlx_distributed_parallel_mode", None):
                 specs = _moe_switch_specs()
+                scaled_type, scaled_bindings = _scaled_switch_spec()
+                grouped_wrapper_ok = None
                 modules = _fusion_modules(model, _modules)
                 for _, module in modules:
                     fused = type(module)
@@ -775,16 +1345,30 @@ def fused_moe_gate_up(model, *, _modules = None):
                         if fused in _MOE_GATE_UP_CLASSES.values():
                             module.__class__ = original = _MOE_GENERATED_CALLS[fused][1][1]
                         spec = specs.get(original)
-                        if spec is None or not _moe_gate_up_eligible(module, spec[0]):
+                        if spec is None:
                             continue
-                        fused = _fused_moe_gate_up_class(original, *spec)
+                        scaled_cls = scaled_type if original.__module__ == "mlx_vlm.models.switch_layers" else None
+                        if not _moe_gate_up_eligible(module, spec[0], scaled_cls):
+                            continue
+                        is_scaled = scaled_cls is not None and _native_type(module.gate_proj) is scaled_cls
+                        if is_scaled:
+                            if grouped_wrapper_ok is None:
+                                grouped_wrapper_ok = _install_nvfp4_grouped_wrapper()
+                            if not grouped_wrapper_ok:
+                                continue
+                        fused = _fused_moe_gate_up_class(
+                            original, *spec, scaled_bindings = scaled_bindings if is_scaled else None,
+                        )
                         if fused is None:
                             continue
-                        if (packed is None or packed.original_class is not original
-                                or not packed.reopen(module)):
-                            packed = _PackedMoEGateUp(module)
-                            packed.attach()
-                        _install_strided_gate_up()
+                        if is_scaled:
+                            packed = _NVFP4GateUp(module, scaled_cls)
+                        else:
+                            if (packed is None or type(packed) is not _PackedMoEGateUp
+                                    or packed.original_class is not original or not packed.reopen(module)):
+                                packed = _PackedMoEGateUp(module)
+                                packed.attach()
+                            _install_strided_gate_up()
                         _MOE_GATE_UP_PACKS[id(module)] = packed
                     packed.active_scopes += 1
                     restore.callback(_close_moe_gate_up, module, fused, packed)
@@ -10957,7 +11541,7 @@ def _verify_experts_key(module, mlp, hidden, intermediate, routes, rows):
     spec = _VerifyExpertsSpec(routes < 8, routes + 1 < 8, rows > 4)
     if up.mode == "nvfp4":
         scaled = module.ScaledQuantizedSwitchLinear
-        return ("nvfp4", 4, 16, type(mlp) is module.SwitchGLU,
+        return ("nvfp4", 4, 16, _is_grouped_switch(module, mlp),
                 isinstance(up, scaled), isinstance(gate, scaled), isinstance(down, scaled),
                 hidden, intermediate, spec)
     return ("affine", up.bits, down.bits, 64, hidden, intermediate, spec)
@@ -11110,10 +11694,14 @@ def _verify_experts_probe_inputs(num_experts, rows, top_k, hidden):
     return x_probe, idx_probe, grouping
 
 
+def _is_grouped_switch(module, mlp):
+    return type(mlp) is module.SwitchGLU or _is_nvfp4_switch(mlp, module.SwitchGLU)
+
+
 def _stock_grouped_accepts(module, mlp, x, top_k):
     """Whether stock `grouped_expert_projections` accepts `mlp` and `x`."""
     if (x.dtype != mx.bfloat16 or x.ndim != 3 or x.shape[0] != 1 or not 2 <= x.shape[1] <= 8 or top_k >= 64
-            or type(mlp) is not module.SwitchGLU or mlp.training):
+            or not _is_grouped_switch(module, mlp) or mlp.training):
         return False
     hidden, intermediate, supported = x.shape[-1], getattr(mlp.up_proj, "output_dims", None), module._supports_projection
     return intermediate is not None and (supported(mlp.up_proj, mlp.num_experts, hidden, intermediate)
@@ -11133,7 +11721,7 @@ def _stock_grouped_projections(module, mlp, x, indices, grouping):
 
 def _verify_experts_stock(module, mlp, x, indices, grouping, nvfp4):
     if nvfp4:
-        if type(mlp) is module.SwitchGLU:
+        if _is_grouped_switch(module, mlp):
             return _stock_grouped_projections(module, mlp, x, indices, grouping)
         return mlp.masked(x, indices.astype(mx.int32))
     return mlp(x, indices)
@@ -11245,7 +11833,8 @@ def _inkling_route_call(native, base):
                      and node.func.id == "grouped_expert_projections"]
     experts_module = _grouped_experts_module()
     grouped = getattr(experts_module, "grouped_expert_projections", None)
-    grouped_code = getattr(grouped, "__code__", None)
+    grouped_native = _exact_route_native(grouped) or grouped
+    grouped_code = getattr(grouped_native, "__code__", None)
     grouped_ok = (len(grouped_sites) == 1 and "speculative_verify" in native.__code__.co_varnames[:native.__code__.co_argcount]
                   and bool(_resolved_bindings(_GROUPED_EXPERTS_CONTRACT, report = False))
                   and grouped_code in _moe_module_codes(experts_module.__name__).get("grouped_expert_projections", ()))
@@ -11282,8 +11871,9 @@ def _inkling_route_call(native, base):
 
     def fused_grouped(native_grouped, mlp, x, indices):
         (routed, routed_mlp), pending.routed = getattr(pending, "routed", None) or (None, None), None
-        if (routed is not None and routed[0] is indices and routed_mlp is mlp and native_grouped is grouped
-                and grouped.__code__ is grouped_code):
+        if (routed is not None and routed[0] is indices and routed_mlp is mlp
+                and (_exact_route_native(native_grouped) or native_grouped) is grouped_native
+                and grouped_native.__code__ is grouped_code):
             return _grouped_projections(experts_module, mlp, x, indices, routed[2:])
         return native_grouped(mlp, x, indices)
 
