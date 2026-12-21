@@ -4606,3 +4606,219 @@ def test_fused_dynamic_conv_guards_ownership_and_operand_reads(monkeypatch, tmp_
         _check([None], cache_over = lambda cf, cs: ((cf, "_speculation", tx[0]), (cs, "_speculation", tx[1])))
         _equal(tx[0]["records"][0][1], tx[1]["records"][0][1])
         _check([st1], cache_over = lambda cf, cs: ((c, "is_speculating", AttributeError("no is_speculating")) for c in (cf, cs)))
+
+
+def _glimmer(dtype = mx.bfloat16, heads = 4, kv_heads = 2, head_dim = 64):
+    glimmer = pytest.importorskip("mlx_vlm.models.muse_glimmer.language")
+    from mlx_vlm.models.muse_glimmer.config import TextConfig
+    mx.random.seed(0)
+    model = glimmer.LanguageModel(TextConfig(
+        hidden_size = 320, intermediate_size = 128, num_hidden_layers = 3, num_attention_heads = heads,
+        num_key_value_heads = kv_heads, head_dim = head_dim, vocab_size = 64, sliding_window = 8, layer_rope_theta = [10000.0, 0, 10000.0],
+        layer_types = ["sliding_attention", "full_attention", "sliding_attention"]))
+    model.set_dtype(dtype)
+    for _, module in model.named_modules():
+        if type(module) is glimmer.CenteredRMSNorm:
+            module.weight = (mx.random.normal(module.weight.shape, key = mx.random.key(7)) * 0.3).astype(dtype)
+    model.eval()
+    return glimmer, model
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_centered_decoder_is_native_bitwise_and_writes_through_each_cache(dtype, monkeypatch):
+    glimmer, model = _glimmer(dtype)
+    tokens = mx.random.randint(0, 64, (2, 18), key = mx.random.key(3))
+    vlm_cache = importlib.import_module("mlx_vlm.models.cache")
+    # Left-padded rows, so each row of a layer has its own offset.
+    padded = lambda: [vlm_cache.BatchRotatingKVCache(8, [0, 3]) if layer.is_sliding else vlm_cache.BatchKVCache([0, 3])
+                      for layer in model.model.layers]
+
+    def run(make = model.make_cache):
+        cache, writes = make(), []
+        for c in cache:   # an instance attribute, as a speculative transaction installs it
+            c.update_and_fetch = (lambda update: lambda k, v: writes.append(k.shape) or update(k, v))(c.update_and_fetch)
+        logits = [model(tokens[:, a:b], cache = cache).logits for a, b in ((0, 11), (11, 12), (12, 15), (15, 16))]
+        return logits + [x for c in cache for x in (c.keys, c.values)], writes
+
+    expected, native_writes = run()
+    expected_padded, _ = run(padded)
+    launched = {}
+    for name in ("_scaled_rope", "_query_scale", "_attention_gate", "_centered_tail", "_centered_add"):
+        monkeypatch.setattr(decode, name, functools.partial(
+            lambda name, kernel, *args: launched.update({name: launched.get(name, 0) + 1}) or kernel(*args), name, getattr(decode, name)))
+    with decode.inference_scopes(model):
+        assert {type(layer).__name__ for layer in model.model.layers} == {"_CenteredDecoderLayer"}
+        run()   # settles the first-use checks
+        launched.clear()
+        actual, writes = run()
+        counts = dict(launched)
+        run(padded)
+        launched.clear()
+        actual_padded, _ = run(padded)
+        assert launched["_scaled_rope"] == counts["_scaled_rope"]
+        launched = counts
+    for a, b in zip(actual_padded, expected_padded):
+        _equal(a, b)
+    assert all(type(layer) is glimmer.DecoderLayer and type(layer.self_attn) is glimmer.Attention for layer in model.model.layers)
+    for a, b in zip(actual, expected):
+        _equal(a, b)
+    assert writes == native_writes and len(writes) == 4 * 3
+    # Per forward: queries and keys of the two sliding layers, the full layer's queries, three gates, and per layer
+    # two norm tails and the residual finish.
+    assert {name: count / 4 for name, count in launched.items()} == {
+        "_scaled_rope": 4, "_query_scale": 1, "_attention_gate": 3, "_centered_tail": 6, "_centered_add": 3}
+
+
+@pytest.mark.parametrize("warm_pins", [False, True], ids = ["cold", "warm"])
+def test_centered_attention_defers_before_reading_module_or_cache_state(warm_pins, monkeypatch):
+    glimmer, model = _glimmer()
+    attention, x = model.model.layers[0].self_attn, mx.random.normal((1, 1, 320), key = mx.random.key(5)).astype(mx.bfloat16)
+
+    class Unreadable:
+        @property
+        def offset(self):
+            raise RuntimeError("offset read")
+
+    class Counted(type(model.make_cache()[0])):
+        reads = 0
+        offset = property(lambda self: setattr(self, "reads", self.reads + 1) or self.__dict__["_offset"],
+                          lambda self, value: self.__dict__.__setitem__("_offset", value))
+
+    def run(scoped):
+        cache = Counted(8)
+        with decode.fused_centered_decoder(model) if scoped else contextlib.nullcontext():
+            output = attention(x, cache = cache)
+            mx.eval(output)
+        return output, cache.reads
+
+    rope_utils = importlib.import_module(type(attention.rope).__module__)
+    rope = rope_utils._compiled_eager_rope
+    monkeypatch.setattr(decode, "_EAGER_ROPE_PINS", {})
+    if warm_pins:
+        run(True)
+    with monkeypatch.context() as patch:   # an unpinned RoPE sends the call to stock, which reads the offset itself
+        patch.setattr(rope_utils, "_compiled_eager_rope", lambda *args: rope(*args))
+        patch.setattr(decode, "_gated_prologue", lambda *args: pytest.fail("took the fused prologue"))
+        actual, reads = run(True)
+        expected, native_reads = run(False)
+        assert reads == native_reads
+        _equal(actual, expected)
+    class Listed:   # a per-row offset as a list, which EagerRoPE accepts
+        reads = 0
+        update_and_fetch = staticmethod(lambda keys, values: (keys, values))
+
+        def __init__(self, offset):
+            self.value = offset
+
+        @property
+        def offset(self):
+            self.reads += 1
+            return self.value
+
+    rows, native_cache, cache, launched = mx.concatenate([x, x * 2]), Listed([5, 9]), Listed([5, 9]), []
+    expected, scaled_rope = attention(rows, cache = native_cache), decode._scaled_rope
+    with decode.fused_centered_decoder(model), monkeypatch.context() as patch:
+        patch.setattr(decode, "_scaled_rope", lambda q, *args: launched.append(q.shape[:2]) or scaled_rope(q, *args))
+        _equal(attention(rows, cache = cache), expected)
+        assert launched.count((2, 1)) == 2
+        ranked = Listed([[5], [9]])   # stock's RoPE broadcasts this offset to a rank its attention refuses
+        with pytest.raises(ValueError, match = "rank 4"):
+            attention(rows, cache = ranked)
+    assert cache.reads == native_cache.reads == ranked.reads == 1 and launched
+    native = attention.__call__
+    with decode.fused_centered_decoder(model):
+        monkeypatch.setattr(glimmer.Attention, "__call__", lambda self, x, mask = None, cache = None, **kwargs: native(x))
+        _equal(attention(x, cache = Unreadable()), native(x))
+
+
+def test_centered_decoder_runs_what_stock_would_run_now(monkeypatch, caplog):
+    glimmer, model = _glimmer()
+    layer, x = model.model.layers[0], mx.random.normal((1, 3, 320), key = mx.random.key(5)).astype(mx.bfloat16)
+    modules = {"layer": layer, "attention": layer.self_attn, "norm": layer.input_layernorm}
+    attention = modules["attention"]
+    rope_utils = importlib.import_module(type(attention.rope).__module__)
+    native = lambda module, *args, **kwargs: type(module)._unsloth_centered_native.__call__(module, *args, **kwargs)
+    fused = ("_centered_tail", "_centered_add", "_centered_add_square", "_gated_prologue", "_attention_gate")
+    verify = "verify_block" in inspect.signature(glimmer.Attention.__call__).parameters
+
+    def native_only(patch):
+        for name in fused:
+            patch.setattr(decode, name, lambda *args: pytest.fail("took the fused chain"))
+
+    with decode.fused_centered_decoder(model):
+        expected = {name: native(module, x) for name, module in modules.items()}
+        mx.eval(layer(x))
+        # Rebinding a reproduced helper, directly read or reached only through another helper, or a class's call.
+        for owner, name, module in ((glimmer, "_finish_mlp", "layer"), (glimmer, "_centered_rms_norm", "layer"),
+                                    (rope_utils, "_compiled_eager_rope", "attention"), (glimmer.DecoderLayer, "__call__", "layer"),
+                                    (glimmer.Attention, "__call__", "attention"), (glimmer.CenteredRMSNorm, "__call__", "norm")):
+            with monkeypatch.context() as patch:
+                calls, original = [], getattr(owner, name)
+                patch.setattr(owner, name, lambda *args, **kwargs: calls.append(1) or original(*args, **kwargs))
+                native_only(patch)
+                _equal(modules[module](x), expected[module])
+                assert calls, name
+        # Replacing a body in place leaves every binding as it was.
+        for function, module in ((glimmer.Attention.__call__, "attention"), (glimmer.DecoderLayer.__call__, "layer"),
+                                 (glimmer.CenteredRMSNorm.__call__, "norm"), (rope_utils._eager_rope_rotate, "attention")):
+            with monkeypatch.context() as patch:
+                patch.setattr(function, "__code__", function.__code__.replace())
+                native_only(patch)
+                _equal(modules[module](x), expected[module])
+        verified = {name: native(modules[name], x, verify_block = True) for name in ("layer", "attention") if verify}
+        with monkeypatch.context() as patch:
+            native_only(patch)
+            layer.train()
+            _equal(layer(x), expected["layer"])
+            _equal(attention(x), expected["attention"])
+            layer.eval()
+            for name, output in verified.items():   # a verify forward runs natively throughout, keyword or positional
+                _equal(modules[name](x, verify_block = True), output)
+                _equal(modules[name](x, None, None, True), output)
+        with monkeypatch.context() as patch:
+            patch.setattr(decode, "_CENTERED_VERDICTS", {})
+            patch.setattr(decode, "_scaled_rope", lambda x, cos, sin, factor: mx.zeros_like(x).transpose(0, 2, 1, 3))
+            _equal(attention(x), expected["attention"])
+            assert "attention prologue differs" in caplog.text
+            patch.setattr(decode, "_centered_add", lambda residual, *args: residual)
+            _equal(layer(x), expected["layer"])
+            assert "centered RMS norms differ" in caplog.text
+    changed = type("ChangedAttention", (glimmer.Attention,), {"__call__": lambda self, x, mask = None, cache = None: x})
+    assert decode._gated_attention_class(changed) is None
+
+
+def test_centered_decoder_is_bitwise_on_quantized_16_to_1_attention(monkeypatch):
+    # The grouping and head size upstream's specialized verify attention needs, with mixed 4- and 6-bit projections.
+    glimmer, model = _glimmer(heads = 16, kv_heads = 1, head_dim = 128)
+    nn.quantize(model, 64, 4, class_predicate = lambda path, module: isinstance(module, nn.Linear) and (
+        {"group_size": 64, "bits": 6} if path.endswith(("v_proj", "o_proj")) else True))
+    tokens, verified = mx.random.randint(0, 64, (2, 13), key = mx.random.key(4)), []
+    verify = "verify_block" in inspect.signature(glimmer.Attention.__call__).parameters
+    sdpa = mx.fast.scaled_dot_product_attention
+
+    def attend(q, *args, **kwargs):
+        if q.shape == (2, 2, 32, 128):
+            verified.append(1)
+        return sdpa(q, *args, **kwargs)
+
+    def run():
+        cache = model.make_cache()
+        logits = [model(tokens[:, :8], cache = cache).logits, model(tokens[:, 8:9], cache = cache).logits]
+        if verify:
+            with monkeypatch.context() as patch:
+                patch.setattr(mx.fast, "scaled_dot_product_attention", attend)
+                logits.append(model(tokens[:, 9:13], cache = cache, verify_block = True).logits)
+                x = model.model.embed_tokens(tokens[:, 9:13])
+                logits.append(model.model.layers[0].self_attn(x, verify_block = True))
+        return logits + [x for c in cache for x in (c.keys, c.values)]
+
+    expected, launched = run(), set()
+    with decode.inference_scopes(model):
+        run()
+        for name in ("_query_scale", "_scaled_rope"):
+            monkeypatch.setattr(decode, name, functools.partial(
+                lambda name, kernel, *args: launched.add(name) or kernel(*args), name, getattr(decode, name)))
+        actual = run()
+    assert launched == {"_query_scale", "_scaled_rope"} and len(verified) == 3 * (3 + 1) * verify
+    for a, b in zip(actual, expected):
+        _equal(a, b)
