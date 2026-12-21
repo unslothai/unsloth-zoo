@@ -63,6 +63,17 @@ def test_one_block_lengths_build_eagerly(monkeypatch):
     assert utils._compile_block_mask(8, 64, 1, 32768)
 
 
+def test_one_block_follows_an_explicit_block_size(monkeypatch):
+    """The miscompile hits one block of the BLOCK_SIZE in use; a (Q, KV) pair counts each side."""
+    utils = _utils()
+    monkeypatch.setattr(utils, "_ONE_BLOCK_MISCOMPILE", True, raising = False)
+    assert not utils._compile_block_mask(4, 64, 64, 64, 64)
+    assert utils._compile_block_mask(4, 64, 65, 65, 64)
+    assert not utils._compile_block_mask(4, 64, 200, 200, 256)
+    assert not utils._compile_block_mask(4, 64, 100, 1000, (128, 64))
+    assert utils._compile_block_mask(4, 64, 129, 65, (128, 64))
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "flex attention block masks need CUDA")
 def test_compiled_block_mask_matches_eager_after_going_dynamic():
     utils = _utils()
@@ -178,6 +189,42 @@ def test_transformers_one_block_masks_skip_the_compiled_builder(transformers_mas
     assert compiled_lengths == [L for L in LONG_THEN_SHORT if L > utils.FLEX_ATTENTION_BLOCK_SIZE]
 
 
+TORCH_ARGUMENTS = ("mask_mod", "B", "H", "Q_LEN", "KV_LEN", "device", "BLOCK_SIZE", "_compile")
+
+
+@pytest.mark.parametrize("positional", [False, True])
+@pytest.mark.parametrize(
+    "length, block_size, compiled",
+    [(300, 128, True), (64, 128, False), (100, 64, True), (64, 64, False), (200, 256, False)],
+)
+def test_transformers_create_block_mask_keeps_torch_arguments(transformers_masks, positional, length, block_size, compiled):
+    """Calls in torch's create_block_mask(mask_mod, B, H, Q_LEN, KV_LEN, device, BLOCK_SIZE, _compile) form keep working,
+    reach the compiled builder unchanged, and build one block of the given BLOCK_SIZE eagerly."""
+    masking_utils, _, patch = transformers_masks
+    from torch.nn.attention.flex_attention import create_block_mask as eager_create_block_mask
+    calls = []
+
+    def compiled_create_block_mask(*args, **kwargs):
+        calls.append((args, kwargs))
+        call = {**dict(zip(TORCH_ARGUMENTS, args)), **kwargs}
+        call.pop("_compile", None)
+        return eager_create_block_mask(**call)
+
+    masking_utils.create_block_mask = compiled_create_block_mask
+    patch()
+    causal = masking_utils.causal_mask_function
+    if positional:
+        args, kwargs = (causal, 2, None, length, length, "cpu", block_size, True), {}
+    else:
+        args = (causal,)
+        kwargs = dict(B = 2, H = None, Q_LEN = length, KV_LEN = length, device = "cpu", BLOCK_SIZE = block_size, _compile = True)
+    got = masking_utils.create_block_mask(*args, **kwargs)
+    ref = eager_create_block_mask(causal, 2, None, length, length, device = "cpu", BLOCK_SIZE = block_size)
+    assert got.BLOCK_SIZE == ref.BLOCK_SIZE
+    _assert_same_block_counts(got, ref, length)
+    assert calls == ([(args, kwargs)] if compiled else [])
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "flex attention block masks need CUDA")
 def test_transformers_block_mask_matches_eager_after_a_long_batch(transformers_masks):
     """Gemma 3 on flex: a batch of 128 tokens or fewer after a longer one got block counts read past the buffer."""
@@ -189,6 +236,25 @@ def test_transformers_block_mask_matches_eager_after_a_long_batch(transformers_m
         for L in LONG_THEN_SHORT:
             got = masking_utils.flex_attention_mask(batch_size = 2, q_length = L, kv_length = L, device = "cuda")
             ref = eager_create_block_mask(masking_utils.causal_mask_function, 2, None, L, L, device = "cuda")
+            _assert_same_block_counts(got, ref, L)
+    finally:
+        torch._dynamo.reset()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason = "flex attention block masks need CUDA")
+@pytest.mark.parametrize("block_size", [64, 256, (128, 64)])
+def test_transformers_block_mask_with_a_block_size_matches_eager(transformers_masks, block_size):
+    """With an explicit BLOCK_SIZE the compiled builder goes wrong on one block of that size (64 at 40 and 64 tokens,
+    256 at every length up to 256)."""
+    masking_utils, _, patch = transformers_masks
+    from torch.nn.attention.flex_attention import create_block_mask as eager_create_block_mask
+    patch()
+    causal = masking_utils.causal_mask_function
+    torch._dynamo.reset()
+    try:
+        for L in (512, 700, 40, 64, 65, 100, 128, 200, 256, 300):
+            got = masking_utils.create_block_mask(causal, 2, None, L, L, "cuda", block_size, True)
+            ref = eager_create_block_mask(causal, 2, None, L, L, device = "cuda", BLOCK_SIZE = block_size)
             _assert_same_block_counts(got, ref, L)
     finally:
         torch._dynamo.reset()
