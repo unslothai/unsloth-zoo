@@ -1235,8 +1235,10 @@ def patch_transformers_masks():
 
     if torch_create_block_mask is not None:
         try:
-            supports_compile = "_compile" in inspect.signature(torch_create_block_mask).parameters
+            create_block_mask_parameters = inspect.signature(torch_create_block_mask).parameters
+            supports_compile = "_compile" in create_block_mask_parameters
         except Exception:
+            create_block_mask_parameters = None
             supports_compile = True
         if not supports_compile:
             def create_block_mask_wrapper(*args, **kwargs):
@@ -1245,14 +1247,23 @@ def patch_transformers_masks():
             masking_utils.create_block_mask = create_block_mask_wrapper
         else:
             from unsloth_zoo.flex_attention import utils as flex_utils
-            if flex_utils.HAS_FLEX_ATTENTION and flex_utils._ONE_BLOCK_MISCOMPILE:
+            if create_block_mask_parameters is not None and flex_utils.HAS_FLEX_ATTENTION and flex_utils._ONE_BLOCK_MISCOMPILE:
                 compiled_create_block_mask = masking_utils.create_block_mask
+                argument_names = tuple(create_block_mask_parameters)
+                default_device = create_block_mask_parameters["device"].default
                 # transformers asks for the compiled builder: same one-block eager rule as compiled_create_block_mask.
                 @functools.wraps(compiled_create_block_mask)
-                def create_block_mask_one_block(mask_mod, B, H, Q_LEN, KV_LEN, device = None, **kwargs):
-                    if "BLOCK_SIZE" in kwargs or flex_utils._compile_block_mask(B, H, Q_LEN, KV_LEN):
-                        return compiled_create_block_mask(mask_mod, B, H, Q_LEN, KV_LEN, device, **kwargs)
-                    return flex_utils._eager_create_block_mask(mask_mod, B, H, Q_LEN, KV_LEN, device)
+                def create_block_mask_one_block(*args, **kwargs):
+                    call = {**dict(zip(argument_names, args)), **kwargs}
+                    if flex_utils._compile_block_mask(
+                        call["B"], call["H"], call["Q_LEN"], call["KV_LEN"], call.get("BLOCK_SIZE"),
+                    ):
+                        return compiled_create_block_mask(*args, **kwargs)
+                    call.pop("_compile", None)
+                    return flex_utils._eager_create_block_mask(
+                        call.pop("mask_mod"), call.pop("B"), call.pop("H"), call.pop("Q_LEN"), call.pop("KV_LEN"),
+                        call.pop("device", default_device), **call,
+                    )
                 masking_utils.create_block_mask = create_block_mask_one_block
 
     original_create_causal_mask = getattr(
