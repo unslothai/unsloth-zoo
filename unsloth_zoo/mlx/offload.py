@@ -30,10 +30,13 @@ import math
 import mmap
 import os
 import re
+import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor, wait
 
 import mlx.core as mx
@@ -193,6 +196,119 @@ def _reader_pool():
         if _pool is None:
             _pool = ThreadPoolExecutor(_READ_THREADS, thread_name_prefix = "unsloth-offload-read")
         return _pool
+
+
+def _receive_exactly(sock, size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = sock.recv(size - len(data))
+        if not chunk:
+            raise EOFError
+        data.extend(chunk)
+    return data
+
+
+def _serve_rows(sock):
+    size, = struct.unpack("I", _receive_exactly(sock, 4))
+    tables = json.loads(_receive_exactly(sock, size))
+    files = {fd: mmap.mmap(fd, 0, access = mmap.ACCESS_READ) for fd in {f for table in tables for f, _, _ in table}}
+    span = struct.Struct("qi4x")
+    advise = getattr(fcntl, "F_RDADVISE", 44)
+    while batch := sock.recv(1):
+        rows = list(struct.iter_unpack("qq", _receive_exactly(sock, batch[0] * 16)))
+        ranges = [(fd, offset + width * row, width) for shard, row in rows for fd, offset, width in tables[shard]]
+        for fd, offset, width in ranges:
+            fcntl.fcntl(fd, advise, span.pack(offset, width))
+        sock.sendall(b"".join(files[fd][offset:offset + width] for fd, offset, width in ranges))
+
+
+def _row_reader_source():
+    # The reader runs isolated, without site-packages, so it gets only these stdlib functions.
+    return "\n".join((
+        "import fcntl, json, mmap, socket, struct, sys",
+        inspect.getsource(_receive_exactly),
+        inspect.getsource(_serve_rows),
+        "with socket.socket(fileno = int(sys.argv[1])) as channel:\n"
+        "    try:\n"
+        "        _serve_rows(channel)\n"
+        "    except (EOFError, OSError):\n"
+        "        pass  # The host retries on EOF.\n",
+    ))
+
+
+def _stop_row_reader(sock, process):
+    sock.close()
+    try:
+        process.wait(timeout = 1)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
+class _RowReader:
+    """A single outstanding batch of mapped PLE rows, read in a separate process outside this one's GIL."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.sock = None
+        self.disabled = False
+
+    def _start(self, tables):
+        fields = [[(field.fd if i else table.cached_fd, field.offset, field.row_bytes)
+                   for i, field in enumerate(table.fields)] for table in tables]
+        fds = {fd for table in fields for fd, _, _ in table}
+        info = json.dumps(fields).encode()
+        source = _row_reader_source()
+        parent, child = socket.socketpair()
+        try:
+            with child:
+                process = subprocess.Popen([sys.executable, "-I", "-S", "-c", source, str(child.fileno())],
+                                           pass_fds = (*fds, child.fileno()), stdin = subprocess.DEVNULL)
+        except BaseException:
+            parent.close()
+            raise
+        self.close = weakref.finalize(self, _stop_row_reader, parent, process)
+        self.sock = parent
+        parent.settimeout(5)
+        parent.sendall(struct.pack("I", len(info)) + info)
+
+    def _release(self, complete):
+        # A partial message would shift every subsequent reply, even after an interrupt.
+        try:
+            if not complete:
+                self.disabled = True
+                if self.sock is not None:
+                    self.close()
+        finally:
+            self.lock.release()
+
+    def submit(self, tables, pairs):
+        if self.disabled or not self.lock.acquire(blocking = False):
+            return False
+        sent = False
+        try:
+            if self.disabled:
+                return False
+            if self.sock is None:
+                self._start(tables)
+            self.sock.sendall(bytes([len(pairs)]) + pairs.tobytes())
+            sent = True
+            return True
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return False
+        finally:
+            if not sent:
+                self._release(False)
+
+    def receive(self, size):
+        data = None
+        try:
+            data = _receive_exactly(self.sock, size)
+            return data
+        except (OSError, EOFError):
+            return None
+        finally:
+            self._release(data is not None)
 
 
 # F_NOCACHE descriptors, read in whole 4 KiB blocks: on macOS a cold block read skips the page cache's 16 KiB page
@@ -528,6 +644,34 @@ def _by_shard(shard):
 
 
 _ROW_CACHE_BYTES = 144 << 20
+_SMALL_ADVICE_ROWS = 16
+
+
+class _SmallFieldAdvice:
+    _PERIOD = 64
+    _SAMPLES = 8
+
+    def __init__(self):
+        self.preferred = False
+        self.step = 0
+        self.samples = ([], [])
+
+    def choose(self):
+        period, position = divmod(self.step, self._PERIOD)
+        self.step += 1
+        if position == 0:
+            self.samples = ([], [])
+        if position < 2 * self._SAMPLES:
+            return position % 4 in (1, 2), period
+        return self.preferred, None
+
+    def observe(self, period, planes, elapsed):
+        if period != (self.step - 1) // self._PERIOD:
+            return
+        self.samples[planes].append(elapsed)
+        mapping, fields = self.samples
+        if len(mapping) == len(fields) == self._SAMPLES:
+            self.preferred = bool(np.median(fields) < 0.97 * np.median(mapping))
 
 
 class _RowCache:
@@ -536,6 +680,7 @@ class _RowCache:
         self.rows = np.zeros((1 << self.bits, row_bytes), dtype = np.uint8)
         self.ids = np.full(1 << self.bits, -1, dtype = np.int64)
         self.lock = threading.Lock()
+        self.small_advice = _SmallFieldAdvice()
 
 
 def _plane_files(tables):
@@ -573,6 +718,7 @@ class DiskEmbedding(nn.Module):
                     table.fields[0].fd = fd
         object.__setattr__(self, "_cache", cache)
         object.__setattr__(self, "_advised_decode", False)
+        object.__setattr__(self, "_tree_reader", None)
         object.__setattr__(self, "_planes", None)
         object.__setattr__(self, "_plane_files", None if cache is None else _plane_files(tables))
         self.dims = dims
@@ -634,16 +780,38 @@ class DiskEmbedding(nn.Module):
             slot[3] = False
             raise
 
-        def fill():
+        def read(reader = None):
             ids = np.asarray(staged_ids)
             if ids.size and (ids.min() < 0 or ids.max() >= offsets[-1]):
                 raise IndexError("embedding index is outside the table")
             shard = np.searchsorted(offsets, ids, side = "right") - 1
+            if reader is not None:
+                return self._read_uncached(shard, ids - offsets[shard], slot[1], decode, reader)
             self._read(shard, ids - offsets[shard], slot[1], decode)
-            slot[3] = False
 
-        fill.abandon = lambda: slot.__setitem__(3, False)
-        lookup = self._shaped(values, x)
+        reader = self._tree_reader if decode and submitted is not None and _SERIAL_READS < x.size <= _MAPPED_READS else None
+        try:
+            lookup = self._shaped(values, x)
+            pending = read(reader) if reader is not None and not reader.disabled else None
+        except BaseException:
+            slot[3] = False
+            raise
+
+        def release(abandon):
+            nonlocal pending
+            try:
+                if pending is not None:
+                    collect, pending = pending, None
+                    collect(abandon)
+                elif not abandon:
+                    read()
+            finally:
+                slot[3] = False
+
+        def fill():
+            release(False)
+
+        fill.abandon = lambda: release(True)
         if self.quantization is not None:
             fill.lookup = lookup
         return lookup, fill
@@ -668,7 +836,7 @@ class DiskEmbedding(nn.Module):
         for table, row in fresh:
             table.seen[row >> 3] |= 1 << (row & 7)
 
-    def _read_uncached(self, shard, local, views, decode = False):
+    def _read_uncached(self, shard, local, views, decode = False, reader = None):
         cache, ids = self._cache, self._offsets[shard] + local
         slots = ((ids.astype(np.uint64) * np.uint64(0x9E3779B97F4A7C15)) >> np.uint64(64 - cache.bits)).astype(np.int64)
         ends = np.cumsum([field.row_bytes for field in self._tables[0].fields]).tolist()
@@ -680,18 +848,45 @@ class DiskEmbedding(nn.Module):
                     view[at] = rows[:, start:end]
         miss = np.flatnonzero(~hit)
         shards, rows = shard[miss], local[miss]
+        if reader is not None:
+            if miss.size <= _SERIAL_READS or not reader.submit(
+                self._tables, np.column_stack((shards, rows)).astype(np.int64, copy = False)
+            ):
+                return None  # leave ordinary reads for the fill
+
+            def collect(abandon):
+                data = reader.receive(len(miss) * ends[-1])
+                if abandon:
+                    return
+                if data is None:
+                    return self._read_uncached(shard, local, views, decode)
+                batch = np.frombuffer(data, np.uint8).reshape(len(miss), ends[-1])
+                for view, start, end in zip(views, [0] + ends, ends):
+                    view[miss] = batch[:, start:end]
+                with cache.lock:
+                    cache.rows[slots[miss]] = batch
+                    cache.ids[slots[miss]] = ids[miss]
+            return collect
+        planes = decode and self._advised_decode and len(miss) > _SERIAL_READS
+        trial = None
         with cache.lock:
             warming = self._planes
             if miss.size and warming is None:
                 object.__setattr__(self, "_planes", _warm_planes(self._tables))
+            if decode and not self._advised_decode and _SERIAL_READS < miss.size <= min(_SMALL_ADVICE_ROWS, _ADVISED_READS):
+                planes, trial = cache.small_advice.choose()
         first = self._tables[int(shards[0])].fields if miss.size else ()
         # Warm planes are gathered here while the pool reads the codes: one pool job a row, not three.
-        here = (len(first) > 1 and warming is not None and not warming.is_alive()
+        settled = warming if warming is not None and not warming.is_alive() else None
+        here = (len(first) > 1 and settled is not None and settled.complete
                 and _in_core(first[1].map, int(rows[0]), first[1].row_bytes))
         found = list(zip(miss.tolist(), shards.tolist(), rows.tolist()))
         limit = _MAPPED_READS if decode and self._advised_decode else _ADVISED_READS
-        planes = decode and self._advised_decode and len(found) > _SERIAL_READS
-        if 0 < len(found) <= limit and _advise_rows(self._tables, found, here, planes):
+        start = time.perf_counter() if trial is not None else None
+        if (not here and len(first) > 1 and len(found) > _STAGED_ROWS
+                and self._read_bulk(shards, rows, miss, views, settled)):
+            found = ()
+        elif 0 < len(found) <= limit and _advise_rows(self._tables, found, here, planes):
             for position, index, row in found:
                 for field, view in zip(self._tables[index].fields, views):
                     view[position] = field.map[row]
@@ -712,9 +907,38 @@ class DiskEmbedding(nn.Module):
 
         read_ranges(jobs, gather if here else ())
         if miss.size:
+            elapsed = time.perf_counter() - start if start is not None else None
             with cache.lock:
+                if elapsed is not None:
+                    cache.small_advice.observe(trial, planes, elapsed)
                 cache.rows[slots[miss]] = np.concatenate([view[miss] for view in views], axis = 1)
                 cache.ids[slots[miss]] = ids[miss]
+
+    def _read_bulk(self, shards, rows, miss, views, settled):
+        # Stream evicted scales and biases again when random faults could read half their pages.
+        fields = self._tables[0].fields[1:]
+        size = sum(t.rows - t.resident for t in self._tables) * sum(f.row_bytes for f in fields)
+        if size > 2 * miss.size * len(fields) * mmap.PAGESIZE:
+            return False
+        with self._cache.lock:
+            if self._planes is settled:
+                object.__setattr__(self, "_planes", _warm_planes(self._tables))
+            warmer = self._planes
+        try:
+            for index, row in zip(shards.tolist(), rows.tolist()):
+                table = self._tables[index]
+                codes = table.fields[0]
+                span = _RADVISORY.pack(codes.offset + row * codes.row_bytes, codes.row_bytes)
+                fcntl.fcntl(table.cached_fd, _F_RDADVISE, span)
+        except OSError:
+            return False
+        warmer.join()
+        if not warmer.complete:
+            return False
+        for index, at in _by_shard(shards):
+            for field, view in zip(self._tables[index].fields, views):
+                view[miss[at]] = field.map[rows[at]]
+        return True
 
     def prefetch(self, ids):
         if self._cache is None:
@@ -741,13 +965,14 @@ class DiskEmbedding(nn.Module):
         return ids, unique, inverse, buffers
 
     def prepared(self, held, ids):
-        """The lookup of ``ids`` (int64, on the host) from `prepare`'s ``held``, as `__call__` returns it; None for other ids."""
-        if held is None or held[0].size != ids.size or not np.array_equal(held[0], ids.reshape(-1)):
+        """Look up a matching prefix of the prepared rows. Prefill can leave the last token for sampling."""
+        flat = ids.reshape(-1)
+        if held is None or not np.array_equal(held[0][:ids.size], flat):
             return None
         _, unique, inverse, buffers = held
         values = self._dequantized([field.to_mx(buffer) for field, buffer in zip(self._tables[0].fields, buffers)])
-        if unique.size != ids.size or not np.array_equal(unique, held[0]):
-            values = values[mx.array(inverse.reshape(-1).astype(np.int32))]
+        if not np.array_equal(unique, flat):
+            values = values[mx.array(inverse.reshape(-1)[:ids.size].astype(np.int32))]
         return self._shaped(values, ids)
 
     def _lookup(self, unique):
@@ -920,12 +1145,14 @@ def _warm_planes(tables):
                 while offset < end:
                     got = os.preadv(fd, [buffer[:min(len(buffer), end - offset)]], offset)
                     if got <= 0:
-                        break
+                        return
                     offset += got
+            threading.current_thread().complete = True
         except OSError:
             pass
 
     thread = threading.Thread(target = run, args = ({table.store for table in tables},), name = "unsloth-ple-planes", daemon = True)
+    thread.complete = False
     if spans:
         thread.start()
     return thread
@@ -954,6 +1181,8 @@ def offload_ple(model, model_dir, fraction, *, cast_dtype = None):
             object.__setattr__(replacement, "_planes", _warm_planes(tables))
         elif _stages_lookups(module) and not any(table.resident for table in tables):
             object.__setattr__(replacement, "_advised_decode", _prefers_advised(tables))
+            if replacement._advised_decode and quantization is not None:
+                object.__setattr__(replacement, "_tree_reader", _RowReader())
         _replace_module(model, path, replacement)
         on_disk, resident = replacement.offload_bytes()
         report["tables"] += 1
