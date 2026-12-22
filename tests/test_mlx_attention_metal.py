@@ -52,7 +52,7 @@ if mlx_is_simulated():
         allow_module_level = True,
     )
 
-from unsloth_zoo.mlx import nax
+from unsloth_zoo.mlx import attention, nax
 from unsloth_zoo.mlx.attention import (
     _PATCH_FLAG,
     _PATCH_TARGETS,
@@ -695,6 +695,7 @@ def test_long_head_dim_256_prefill_holds_no_scores_and_stays_close_to_fp32(fused
 def test_only_the_measured_call_shape_is_forced(fused_attention, monkeypatch, change):
     from unsloth_zoo.mlx import utils
 
+    monkeypatch.setenv("UNSLOTH_MLX_SPLIT_VERIFY_ATTENTION", "0")
     L, S, dtype, mask = 16, 8192, mx.bfloat16, "causal"
     extra = {}
     if change == "queries":
@@ -736,6 +737,7 @@ def test_only_the_measured_call_shape_is_forced(fused_attention, monkeypatch, ch
 ])
 def test_each_width_is_forced_at_the_width_measured_to_help(fused_attention, monkeypatch, head_dim, value_dim, on_nax,
                                                             widths):
+    monkeypatch.setenv("UNSLOTH_MLX_SPLIT_VERIFY_ATTENTION", "0")
     monkeypatch.setattr(nax, "nax_available", lambda: on_nax)
     q = mx.zeros((1, 8, 16, head_dim), dtype=mx.bfloat16)
     k = mx.zeros((1, 2, 8192, head_dim), dtype=mx.bfloat16)
@@ -2216,3 +2218,299 @@ def test_relative_inference_stays_native_without_a_verdict(banded_case, monkeypa
         assert not inference._RELATIVE_VERDICTS
     finally:
         attention._relative_kernel.cache_clear()
+
+
+def _sliding_mask(qL, kL, W):
+    r, c = (mx.arange(qL) + (kL - qL))[:, None], mx.arange(kL)[None, :]
+    return (c <= r) if W <= 0 else ((c <= r) & ((r - c) < W))
+
+
+def _fp32_sliding_ref(q, k, v, scale, window_size=-1, sinks=None):
+    with mx.stream(mx.cpu):
+        B, H, qL, _ = q.shape
+        gqa = H // k.shape[1]
+        kf, vf = (mx.repeat(x.astype(mx.float32), gqa, axis=1) for x in (k, v))
+        scores = mx.where(_sliding_mask(qL, k.shape[2], window_size),
+                          (q.astype(mx.float32) @ kf.swapaxes(-1, -2)) * float(scale), -mx.inf)
+        if sinks is not None:
+            sink_col = mx.broadcast_to(sinks.astype(mx.float32)[None, :, None, None], (B, H, qL, 1))
+            return mx.softmax(mx.concatenate([scores, sink_col], axis=-1), axis=-1)[..., :-1] @ vf
+        return mx.softmax(scores, axis=-1) @ vf
+
+
+def _assert_no_worse_than_stock(got, q, k, v, scale, window_size=-1, sinks=None, rows=()):
+    mask = "causal" if window_size <= 0 else _sliding_mask(q.shape[2], k.shape[2], window_size)
+    stock = attention._NATIVE_SDPA(q, k, v, scale=scale, mask=mask, **({"sinks": sinks} if sinks is not None else {}))
+    ref = _fp32_sliding_ref(q, k, v, scale, window_size=window_size, sinks=sinks)
+    mx.eval(got, stock, ref)
+    ge, se = mx.abs(got.astype(mx.float32) - ref), mx.abs(stock.astype(mx.float32) - ref)
+    slack = 1e-5
+    assert float(ge.max().item()) <= float(se.max().item()) + slack, (q.dtype, q.shape, k.shape, window_size)
+    for row in rows:
+        assert float(ge[:, :, row].mean().item()) <= float(se[:, :, row].mean().item()) + slack, (q.dtype, row)
+
+
+def _split_rn(shape, seed=0, dtype=mx.bfloat16):
+    return mx.random.normal(shape, key=mx.random.key(seed)).astype(dtype)
+
+
+def _split_rot(cls, W, HKV, D, keep=0, wrap=False):
+    c = cls(max_size=W, keep=keep)
+    n = W if wrap else W + 8
+    c.update_and_fetch(_split_rn((1, HKV, n, D), 1), _split_rn((1, HKV, n, D), 2))
+    if wrap:
+        for step in range(3):
+            c.update_and_fetch(_split_rn((1, HKV, 1, D), 30 + step), _split_rn((1, HKV, 1, D), 40 + step))
+        assert c._idx < c.offset
+    return c
+
+
+def _split_kv(cls, n, HKV, D):
+    c = cls()
+    c.update_and_fetch(_split_rn((1, HKV, n, D), 3), _split_rn((1, HKV, n, D), 4))
+    return c
+
+
+@pytest.fixture
+def split_verify_env(monkeypatch):
+    from types import SimpleNamespace
+    from mlx_lm.models import cache as lm
+    from mlx_vlm.models import cache as vlm
+    from unsloth_zoo.mlx import attention, inference
+
+    if not attention.split_verify_attention_available():
+        pytest.skip("requires Metal split verify attention")
+    for c in (lm, vlm):
+        for cls in (c.KVCache, c.RotatingKVCache):
+            monkeypatch.setattr(cls, "make_mask", cls.make_mask)
+    monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", attention._NATIVE_SDPA)
+    attention.install_fused_attention()
+    calls, split = [], attention.split_verify_attention
+
+    def spy(q, k, v, sc, *, window_size=-1, sinks=None):
+        calls.append((q.shape[2], k.shape[2], window_size))
+        return split(q, k, v, sc, window_size=window_size, sinks=sinks)
+
+    monkeypatch.setattr(attention, "split_verify_attention", spy)
+    return SimpleNamespace(attention=attention, inference=inference, calls=calls)
+
+
+@pytest.fixture
+def split_verify_kernel():
+    from unsloth_zoo.mlx import attention
+
+    if not attention.split_verify_attention_available():
+        pytest.skip("requires Metal split verify attention")
+    return attention.split_verify_attention
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("D,H,HKV", [(64, 16, 4), (128, 32, 2), (256, 16, 2)])
+def test_split_verify_attention_matches_fp32_and_per_row_window(split_verify_kernel, dtype, D, H, HKV):
+    split = split_verify_kernel
+    scale = D ** -0.5
+    cases = ((2, 65, 64, False, False), (4, 67, 64, True, True), (8, 71, 64, False, False),
+             (12, 140, 64, False, True), (16, 144, 128, True, False),
+             (12, 300, -1, False, False), (16, 305, -1, True, False), (4, 95, 61, False, False))
+    for T, S, W, use_sinks, sentinels in cases:
+        seed = D + T * 31 + S + int(use_sinks) * 7
+        q = _split_rn((1, H, T, D), seed, dtype)
+        k, v = _split_rn((1, HKV, S, D), seed + 1, dtype), _split_rn((1, HKV, S, D), seed + 2, dtype)
+        if W > 0 and sentinels:
+            v[:, :, : max(0, S - W - 1) + 1, :] = mx.array(40.0, dtype)
+            v[:, :, -1:, :] = mx.array(-40.0, dtype)
+        sinks = _split_rn((H,), seed + 3, dtype) if use_sinks else None
+        got = split(q, k, v, scale, window_size=W, sinks=sinks)
+        _assert_no_worse_than_stock(got, q, k, v, scale, window_size=W, sinks=sinks, rows=(0, T - 1))
+
+
+def test_split_verify_attention_supported_guards(split_verify_env, monkeypatch):
+    env, z = split_verify_env, lambda *s, dt=mx.bfloat16: mx.zeros(s, dt)
+    q, k, v = z(1, 32, 4, 128), z(1, 2, 2051, 128), z(1, 2, 2051, 128)
+    q16, k16, v16 = (x.astype(mx.float16) for x in (q, k, v))
+    sup = env.attention.split_verify_attention_supported
+    assert sup(q, k, v, window_size=2048) and sup(q, k, v, window_size=-1)
+    assert sup(q16, k16, v16, window_size=2048)
+    assert not sup(q[:, :, :1], k, v, window_size=2048) and not sup(z(1, 32, 17, 128), k, v, window_size=2048)
+    partial = (z(1, 32, 4, 80), z(1, 2, 2051, 80), z(1, 2, 2051, 80))
+    monkeypatch.setattr(env.attention, "_SPLIT_VERIFY_HEAD_DIMS", env.attention._SPLIT_VERIFY_HEAD_DIMS | {80})
+    assert not sup(*partial, window_size=2048)
+    assert not sup(q.astype(mx.float32), k.astype(mx.float32), v.astype(mx.float32))
+    assert not sup(q, k, v, window_size=0) and not sup(q, k, v, sinks=z(16))
+    assert not sup(q, k, v, sinks=z(32, dt=mx.float32)) and not sup(q16, k16, v16, sinks=z(32, dt=mx.float32))
+    assert not sup(q, z(1, 3, 2051, 128), z(1, 3, 2051, 128)) and not sup(q[:, :0], k, v)
+    with pytest.raises(ValueError, match="sinks"):
+        mx.fast.scaled_dot_product_attention(q16, k16, v16, scale=128 ** -0.5, mask="causal",
+                                             sinks=z(32, dt=mx.float32))
+
+
+def test_split_verify_routes_sliding_caches_and_prefill_tails(split_verify_env):
+    from mlx_lm.models import cache as lm
+    from mlx_vlm.models import cache as vlm
+
+    env, W, D, H, HKV, scale = split_verify_env, 64, 128, 32, 2, 128 ** -0.5
+    wrapper = vlm.RotatingKVCache.make_mask
+    rot_contract = {"mlx_vlm.models.cache": {
+        "RotatingKVCache.make_mask": env.inference._ast_fingerprint(wrapper._unsloth_exact_route_of),
+    }}
+    assert env.inference._bindings_intact(env.inference._resolved_bindings(rot_contract, report=False))
+    env.attention.install_fused_attention()
+    assert vlm.RotatingKVCache.make_mask is wrapper
+
+    def check(cache, rows, keys):
+        q = _split_rn((1, H, rows, D), 5)
+        mask = cache.make_mask(rows, return_array=False, window_size=W)
+        k, v = cache.update_and_fetch(*(_split_rn((1, HKV, rows, D), i) for i in (6, 7)))
+        env.calls.clear()
+        out = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
+        assert env.calls == [(rows, keys, W)]
+        _assert_no_worse_than_stock(out, q, k, v, scale, window_size=W, rows=(0, rows - 1))
+        return q, k, v, mask
+
+    for cls in (vlm.RotatingKVCache, lm.RotatingKVCache):
+        q, k, v, mask = check(_split_rot(cls, W, HKV, D, wrap=True), 4, W + 3)
+    env.calls.clear()
+    bad_mask = env.attention._VerifyWindowMask(mask[:, :-1], W, W - 1, 4)
+    mx.eval(mx.fast.scaled_dot_product_attention(q, k[:, :, :-1], v[:, :, :-1], scale=scale, mask=bad_mask))
+    assert env.calls == []
+
+    for cls in (vlm.KVCache, lm.KVCache, getattr(vlm, "RaggedKVCache", vlm.KVCache)):
+        check(_split_kv(cls, 300, HKV, D), 4, 304)
+    for rows in (2, 8, 16):
+        check(_split_rot(vlm.RotatingKVCache, W, HKV, D), rows, W - 1 + rows)
+
+
+@pytest.mark.parametrize("cell,B,D,H,HKV,T,S,use_sinks,want_routed", [
+    ("t4_native_mlx_split", 1, 128, 32, 2, 4, 304, False, False),
+    ("t12_short_k_native", 1, 128, 32, 2, 12, 200, False, False),
+    ("t9_below_min_stock", 1, 128, 32, 2, 9, 255, False, False),
+    ("t9_at_min_routed", 1, 128, 32, 2, 9, 256, False, True),
+    ("t16_wide_routed", 1, 128, 32, 2, 16, 316, False, True),
+    ("t16_one_split_stock", 4, 128, 32, 32, 16, 256, False, False),
+    ("t16_two_splits_routed", 3, 128, 32, 32, 16, 256, False, True),
+    ("t4_sinks_routed", 1, 128, 32, 2, 4, 304, True, True),
+    ("t4_short_k_routed", 1, 128, 32, 2, 4, 64, False, True),
+    ("t4_short_k_fp16", 1, 128, 32, 2, 4, 64, False, True),
+    ("t8_rows_gqa_gt_128_routed", 1, 128, 48, 2, 8, 304, False, True),
+    ("t4_hkv1_off_nax_routed", 1, 128, 16, 1, 4, 304, False, None),
+    ("gpt_oss_sinks", 1, 64, 64, 8, 8, 128, True, True),
+    ("long_d256_mqa_stock", 1, 256, 16, 1, 8, 8192, False, False),
+    ("long_d256_mqa_two_tiles", 1, 256, 16, 1, 4, 8192, False, None),
+    ("d256_mqa_at_key_limit", 1, 256, 16, 1, 8, 1024, False, None),
+    ("long_d256_mqa_sinks", 1, 256, 16, 1, 8, 8192, True, True),
+    ("long_d128_mqa", 1, 128, 16, 1, 8, 8192, False, None),
+    ("long_d256_grouped", 1, 256, 64, 2, 8, 8192, False, True),
+])
+def test_split_verify_full_causal_dispatch_cells(split_verify_env, cell, B, D, H, HKV, T, S, use_sinks, want_routed):
+    dtype = mx.float16 if cell == "t4_short_k_fp16" else mx.bfloat16
+    q = _split_rn((B, H, T, D), 10, dtype)
+    k, v = (_split_rn((B, HKV, S, D), seed, dtype) for seed in (11, 12))
+    sinks = mx.linspace(-4, 4, H).astype(dtype) if use_sinks else None
+    expected = not split_verify_env.attention._stock_runs_nax() if want_routed is None else want_routed
+    out = mx.fast.scaled_dot_product_attention(q, k, v, scale=D ** -0.5, mask="causal", sinks=sinks)
+    mx.eval(out)
+    if cell in ("gpt_oss_sinks", "t16_two_splits_routed"):
+        for batch in zip(out, q, k, v):
+            _assert_no_worse_than_stock(*(x[None] for x in batch), D ** -0.5, sinks=sinks, rows=(0, T - 1))
+    assert split_verify_env.calls == ([(T, S, -1)] if expected else []), cell
+
+
+def test_split_verify_runtime_compile_disabled(split_verify_env, monkeypatch):
+    q, k = mx.zeros((1, 2, 15, 64), mx.bfloat16), mx.ones((1, 2, 320, 64), mx.bfloat16)
+    for _ in range(2):
+        with mx.config.scoped_update(MLX_METAL_RUNTIME_COMPILE=0), monkeypatch.context() as patch:
+            patch.setattr(split_verify_env.inference, "_transformed", lambda *a, **kw: pytest.fail("disabled runtime traced"))
+            patch.setattr(attention, "split_verify_attention_ready", lambda: pytest.fail("disabled runtime probed"))
+            out = mx.fast.scaled_dot_product_attention(q, k, k, scale=0.125, mask="causal")
+            assert mx.array_equal(out, mx.ones_like(q)).item() and not split_verify_env.calls
+        mx.eval(mx.fast.scaled_dot_product_attention(q, k, k, scale=0.125, mask="causal"))
+        assert split_verify_env.calls.pop() == (15, 320, -1)
+
+
+def test_split_verify_guards_and_cached_probe(split_verify_env, monkeypatch):
+    from mlx_vlm.models.cache import RotatingKVCache
+    from unsloth_zoo.mlx import nax, utils
+
+    env, W, D, H, HKV, scale = split_verify_env, 64, 128, 32, 2, 128 ** -0.5
+    q4 = _split_rn((1, H, 4, D), 5)
+    k, v = (_split_rn((1, HKV, 67, D), i) for i in (11, 12))
+
+    def sdpa(q, k, v, mask):
+        mx.eval(mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask))
+
+    for keep, padding in ((4, None), (0, "left_padding"), (0, "right_padding")):
+        cache = _split_rot(RotatingKVCache, W, HKV, D, keep=keep)
+        if padding:
+            setattr(cache, padding, mx.array([1]))
+        mask = cache.make_mask(4, window_size=W)
+        kb, vb = cache.update_and_fetch(*(_split_rn((1, HKV, 4, D), i) for i in (6, 7)))
+        sdpa(q4, kb, vb, mask)
+    probes = []
+    monkeypatch.setattr(env.attention, "_SPLIT_VERIFY_PROBE", None)
+    monkeypatch.setattr(nax, "kernel_probe_passed", lambda *a: probes.append(a[2]) or False)
+    with monkeypatch.context() as patch:
+        patch.setenv("UNSLOTH_MLX_SPLIT_VERIFY_ATTENTION", "0")
+        sdpa(q4, k, v, "causal")
+    with monkeypatch.context() as patch:
+        patch.setattr(utils, "mlx_training_patches_active", lambda: True)
+        sdpa(q4, k, v, "causal")
+    assert not probes
+    for _ in range(2):
+        sdpa(q4, k, v, "causal")
+    assert env.calls == [] and probes == ["probe_split_verify_steel"]
+
+
+def test_split_verify_mask_tag_invalidated(split_verify_env, monkeypatch):
+    from mlx_vlm.models import cache as caches
+
+    A, W = split_verify_env.attention, 64
+    def mask(cache):
+        return cache.make_mask(4, window_size=W, return_array=False)
+
+    rot = caches.RotatingKVCache
+    tagged = mask(_split_rot(rot, W, 2, 64))
+    assert isinstance(tagged, A._VerifyWindowMask)
+    tagged[1, -1] = True
+    assert tagged._unsloth_window is None
+    tagged = mask(_split_rot(rot, W, 2, 64))
+    tagged &= mx.ones_like(tagged)
+    assert getattr(tagged, "_unsloth_window", None) is None
+    overridden = type("OtherCache", (rot,), {"make_mask": lambda self, *a, **kw: rot.make_mask(self, *a, **kw)})
+    assert type(mask(_split_rot(overridden, W, 2, 64))) is mx.array
+    for cls, make in ((rot, lambda t: _split_rot(t, W, 2, 64)), (caches.KVCache, lambda t: _split_kv(t, 300, 2, 64))):
+        def fetch(self, k, v):
+            return cls.update_and_fetch(self, k, v)
+        subclass = type("OverrideFetch", (cls,), {"update_and_fetch": fetch})
+        assert type(mask(make(subclass))) is mx.array
+    with monkeypatch.context() as patch:
+        helper = caches.create_causal_mask
+        patch.setattr(caches, "create_causal_mask", lambda *a, **kw: helper(*a, **kw))
+        assert type(mask(_split_rot(rot, W, 2, 64))) is mx.array
+    helper = caches.create_attention_mask
+    monkeypatch.setattr(caches, "create_attention_mask", lambda *a, **kw: helper(*a, **kw))
+    assert type(mask(_split_kv(caches.KVCache, 300, 2, 64))) is mx.array
+
+
+@pytest.mark.parametrize("T,S,window,sink_grad", [(4, 67, -1, False), (4, 67, 64, False), (16, 316, -1, False), (4, 67, 64, True)])
+def test_split_verify_transforms_use_stock(split_verify_env, tmp_path, T, S, window, sink_grad):
+    q, k, v = (_split_rn(shape, i) for i, shape in enumerate(((1, 32, T, 64), (1, 2, S, 64), (1, 2, S, 64))))
+    mask = "causal" if window < 0 else split_verify_env.attention._VerifyWindowMask(_sliding_mask(4, 67, window), window, 63, 4)
+    inputs = q, k, v, _split_rn((32,), 3)
+    def bind(sdpa):
+        return lambda q, k, v, s: sdpa(q, k, v, scale=0.125, mask=mask, sinks=s)
+    routed, stock = map(bind, (mx.fast.scaled_dot_product_attention, split_verify_env.attention._NATIVE_SDPA))
+    mx.eval(routed(*inputs))
+    assert split_verify_env.calls == [(T, S, window)]
+    split_verify_env.calls.clear()
+    for shapeless in (False, True):
+        args = (q, k, v, None) if shapeless else inputs
+        assert mx.array_equal(mx.compile(routed, shapeless=shapeless)(*args), stock(*args)).item()
+    path = str(tmp_path / "sdpa.mlx")
+    mx.export_function(path, routed, *inputs)
+    assert mx.array_equal(mx.import_function(path)(*inputs)[0], stock(*inputs)).item()
+    if sink_grad:
+        got, want = [mx.grad(lambda s: call(q, k, v, s).sum())(inputs[-1]) for call in (routed, stock)]
+    else:
+        got, want = [mx.grad(lambda q: call(q, k, v, None).sum())(q) for call in (routed, stock)]
+    assert mx.array_equal(got, want).item()
+    assert not split_verify_env.calls
