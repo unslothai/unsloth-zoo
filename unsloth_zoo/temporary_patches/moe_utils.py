@@ -6723,8 +6723,10 @@ def _inkling2_gate_modules(module):
             return None
         return (act_fn, up_cap), act_fn, up_cap, "beta"
     gate_cap, up_cap = act_fn._modules.get("gate_softcap"), act_fn._modules.get("up_softcap")
-    if not type(act_fn).__name__.endswith("SoftcappedSwiGLU") or not all(
-        type(cap).__name__.endswith("Softcap") for cap in (gate_cap, up_cap)
+    if (
+        not type(act_fn).__name__.endswith("SoftcappedSwiGLU")
+        or not type(gate_cap).__name__.endswith("Softcap")
+        or not type(up_cap).__name__.endswith("Softcap")
     ):
         return None
     return (act_fn, gate_cap, up_cap), gate_cap, up_cap, "softcap"
@@ -6775,10 +6777,10 @@ def _autodiff_transform_active() -> bool:
 def _inkling2_gate_probe(module, gate_up, caps) -> bool:
     """module._apply_gate equals the fused kernel's eager reference bit for bit on this device / dtype, so a class
     level patch or a changed upstream formula keeps the eager path. Cached per class set and caps."""
-    classes = tuple(type(part) for part in _inkling2_gate_modules(module)[0])
+    classes = tuple([type(part) for part in _inkling2_gate_modules(module)[0]])
     key = (
         type(module), classes, caps, gate_up.dtype, str(gate_up.device), type(module)._apply_gate,
-        tuple(cls.forward for cls in classes), tuple(_cache_delegate(cls) for cls in classes),
+        tuple([cls.forward for cls in classes]), tuple([_cache_delegate(cls) for cls in classes]),
     )
     hit = _INKLING2_PROBE.get(key)
     if hit is not None:
