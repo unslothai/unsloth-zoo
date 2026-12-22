@@ -6014,6 +6014,7 @@ def _find_tokenizer_model(source, options, token, sentencepiece):
 
 
 def preserve_sentencepiece_tokenizer_assets(tokenizer, directory, *, token = None, copy_model = True, base_source = None):
+    # Transformers 5 saves neither file; without both, llama.cpp stores chat tokens as NORMAL and splits them.
     try:
         tokenizer = getattr(tokenizer, "tokenizer", tokenizer)
         model = Path(directory) / "tokenizer.model"
