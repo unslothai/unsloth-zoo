@@ -4254,7 +4254,7 @@ def _warn_plain_text_without_bos(processing_class, tokenizer, text, dataset_name
     if dataset_name != "train" or not isinstance(text, str) or not bos or text.startswith(bos): return False
     if not isinstance(template, str) or "<|turn>" not in template or "bos_token" not in template: return False
     try:
-        if list(tokenizer("a")["input_ids"])[:1] == [bos_id]: return False
+        if list(tokenizer.encode("a"))[:1] == [bos_id]: return False  # MLX's tokenizer wrapper is not callable
     except Exception:
         return False
     print(f"Unsloth: Your plain-text rows have no {bos}, but GGUF runtimes always add one and will "

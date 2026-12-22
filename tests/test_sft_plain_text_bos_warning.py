@@ -71,3 +71,11 @@ def test_warns_only_for_plain_gemma4_text(route, case, capsys):
     kwargs, expected = CASES[case]
     route(kwargs["data"], kwargs.get("tokenizer") or _tokenizer(), kwargs.get("func"), kwargs.get("name", "train"))
     assert capsys.readouterr().out.count("plain-text rows have no <bos>") == int(expected)
+
+
+def test_cpu_sharegpt_rows_get_the_template_not_the_formatted_text(capsys):
+    turns = [[{"from": "human", "value": "w1"}, {"from": "gpt", "value": "w2"}]] * 2
+    _cpu({"conversations": turns, "x": TEXT}, _tokenizer(), lambda batch: batch["x"], "train")
+    assert "plain-text rows have no" not in capsys.readouterr().out
+    _cpu({"conversations": turns, "text": TEXT}, _tokenizer(), None, "train")  # text wins without a formatting_func
+    assert "plain-text rows have no" in capsys.readouterr().out

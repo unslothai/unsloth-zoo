@@ -2226,7 +2226,11 @@ def _warn_first_text_without_bos(dataset, processing_class, args, formatting_fun
     first = next(iter(dataset), None) or {}
     if "input_ids" in first or "messages" in first or (getattr(args, "dataset_kwargs", None) or {}).get("skip_prepare_dataset"):
         return
-    if formatting_func is not None: text = formatting_func(first)
+    if formatting_func is not None:
+        turns = first.get("conversations")
+        # TRL turns ShareGPT rows into messages and ignores the formatted text.
+        if isinstance(turns, list) and turns and isinstance(turns[0], dict) and "from" in turns[0]: return
+        text = formatting_func(first)
     elif "completion" in first: text = first.get("prompt")
     else: text = first.get(getattr(args, "dataset_text_field", None) or "text")
     _warn_plain_text_without_bos(processing_class, _response_tokenizer(processing_class)[0], text, dataset_name)
