@@ -27,7 +27,7 @@ import torch
 transformers = pytest.importorskip("transformers")
 peft = pytest.importorskip("peft")
 if not hasattr(transformers, "Gemma4TextConfig"):
-    pytest.skip("this transformers has no Gemma 4", allow_module_level = True)
+    pytest.skip(reason = "Gemma 4 needs transformers >= 5.5", allow_module_level = True)
 
 from safetensors.torch import load_file  # noqa: E402
 
@@ -94,6 +94,19 @@ def test_shrinking_and_same_size_resizes_keep_the_rows(tmp_path):
     assert torch.equal(_table(model), before)
     model.resize_token_embeddings(VOCAB - 8)
     assert torch.equal(_table(model), before[: VOCAB - 8])
+
+
+def test_growing_never_computes_the_mean_of_the_per_layer_table(tmp_path, monkeypatch):
+    model = _base(tmp_path / "base")
+    widths = []
+    original = transformers.PreTrainedModel._init_added_embeddings_weights_with_mean
+    def record(self, old_embeddings, *args, **kwargs):
+        widths.append(old_embeddings.weight.shape[1])
+        return original(self, old_embeddings, *args, **kwargs)
+    monkeypatch.setattr(transformers.PreTrainedModel, "_init_added_embeddings_weights_with_mean", record)
+    model.resize_token_embeddings(GROWN)  # mean_resizing = True, as the loader calls it
+    assert set(widths) == {model.get_input_embeddings().weight.shape[1]}
+    assert not _table(model).isnan().any() and _logits(model).isfinite().all()
 
 
 def test_adapter_reload_scores_added_tokens_as_trained(tmp_path):

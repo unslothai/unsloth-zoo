@@ -901,6 +901,44 @@ pass
 TEMPORARY_PATCHES.append(patch_Gemma4ClippableLinear_peft_reload)
 
 
+def _add_per_layer_table_resize(cls):
+    """transformers 5.5 grows only the main embedding, so an added token indexes past the per-layer table."""
+    def owner(self):
+        for module in self.modules():
+            if isinstance(getattr(module, "embed_tokens_per_layer", None), torch.nn.Embedding): return module
+        raise AttributeError(f"{type(self).__name__} has no per-layer embeddings")
+
+    def get_per_layer_input_embeddings(self):
+        return owner(self).embed_tokens_per_layer
+
+    def set_per_layer_input_embeddings(self, value):
+        owner(self).embed_tokens_per_layer = value
+
+    def _resize_per_layer_embeddings(self, new_num_tokens = None, pad_to_multiple_of = None, mean_resizing = True):
+        config = self.config.get_text_config()
+        config.vocab_size_per_layer_input = config.vocab_size
+        if not getattr(config, "hidden_size_per_layer_input", None): return
+        table = self.get_per_layer_input_embeddings()
+        trainable, hook = table.weight.requires_grad, getattr(table, "_hf_hook", None)
+        resized = self._get_resized_embeddings(table, new_num_tokens, pad_to_multiple_of, mean_resizing)
+        if hook is not None and getattr(resized, "_hf_hook", None) is None:
+            from accelerate.hooks import add_hook_to_module
+            add_hook_to_module(resized, hook)
+        resized.requires_grad_(trainable)
+        self.set_per_layer_input_embeddings(resized)
+
+    def resize_token_embeddings(self, new_num_tokens = None, pad_to_multiple_of = None, mean_resizing = True):
+        embeddings = super(cls, self).resize_token_embeddings(new_num_tokens, pad_to_multiple_of, mean_resizing)
+        if new_num_tokens is not None or pad_to_multiple_of is not None:
+            self._resize_per_layer_embeddings(new_num_tokens, pad_to_multiple_of, mean_resizing)
+        return embeddings
+
+    for function in (get_per_layer_input_embeddings, set_per_layer_input_embeddings, _resize_per_layer_embeddings,
+                     resize_token_embeddings):
+        setattr(cls, function.__name__, function)
+pass
+
+
 def patch_added_token_per_layer_rows():
     """Gemma 4 E2B / E4B and Gemma 3n look tokens up in a frozen per-layer table too. transformers fills the rows of
     added tokens with noise, which no adapter or merge saves. Give them the pad row, as image and audio tokens use."""
@@ -911,17 +949,22 @@ def patch_added_token_per_layer_rows():
             module = importlib.import_module(f"transformers.models.{family}.modeling_{family}")
         except ImportError:
             continue
+        # Gemma 3n without the resize needs nothing: its forward sends ids past the table to row 0.
+        base = getattr(module, "Gemma4PreTrainedModel", None)
+        if base is not None and not hasattr(base, "_resize_per_layer_embeddings"):
+            _add_per_layer_table_resize(base)
         for cls in vars(module).values():
             original = vars(cls).get("_resize_per_layer_embeddings") if isinstance(cls, type) else None
             if original is None or getattr(original, "_unsloth_pad_rows", False):
                 continue
 
-            def resize(self, *args, _original = original, **kwargs):
+            def resize(self, new_num_tokens = None, pad_to_multiple_of = None, mean_resizing = True, _original = original):
                 config = self.config.get_text_config()
                 if not getattr(config, "hidden_size_per_layer_input", None):
-                    return _original(self, *args, **kwargs)
+                    return _original(self, new_num_tokens, pad_to_multiple_of, mean_resizing)
                 rows = self.get_per_layer_input_embeddings().weight.shape[0]
-                result = _original(self, *args, **kwargs)
+                # The new rows are overwritten: mean_resizing would copy gigabytes to float32 for nothing.
+                result = _original(self, new_num_tokens, pad_to_multiple_of, False)
                 weight = self.get_per_layer_input_embeddings().weight
                 if weight.shape[0] > rows and not weight.is_meta:
                     pad = getattr(config, "pad_token_id", None)
