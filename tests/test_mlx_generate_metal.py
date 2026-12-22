@@ -715,13 +715,16 @@ def test_vlm_stream_rows_hand_their_own_cache_back_as_they_leave():
 
 
 @real_mlx_only
-def test_a_batch_s_last_leaving_row_hands_its_cache_back_without_a_copy():
+@pytest.mark.parametrize("kind", ["BatchKVCache", "RaggedBatchKVCache"])
+def test_a_batch_s_last_leaving_row_hands_its_cache_back_without_a_copy(kind):
     import gc
-    from mlx_vlm.models.cache import BatchKVCache
+    from mlx_vlm.models import cache as caches
     from unsloth_zoo.mlx.generate import _row_cache
+    if not hasattr(caches, kind):
+        pytest.skip("mlx-vlm < 0.8.6 has no ragged KV cache")
 
     def copied(rows):
-        cache = BatchKVCache([0] * rows)
+        cache = getattr(caches, kind)([0] * rows)
         keys = mx.random.normal((rows, 8, 8192, 64)).astype(mx.float16)
         cache.update_and_fetch(keys, keys + 1)
         for _ in range(3):  # decoded past the prompt, so a row's slice is strided
@@ -732,6 +735,7 @@ def test_a_batch_s_last_leaving_row_hands_its_cache_back_without_a_copy():
         mx.clear_cache()
         start = mx.get_active_memory()
         (taken,) = _row_cache([cache], rows - 1)
+        assert type(taken) is getattr(caches, kind.replace("Batch", ""))
         mx.eval(taken.keys, taken.values)
         # Read before comparing: array_equal's bool temp is a quarter row and may still be resident after it.
         grown = mx.get_active_memory() - start
@@ -739,6 +743,33 @@ def test_a_batch_s_last_leaving_row_hands_its_cache_back_without_a_copy():
         return round(grown / (2 * 8 * cache._idx * 64 * 2), 2)
 
     assert copied(1) == 0 and copied(2) == 1
+    if kind == "RaggedBatchKVCache":  # a rolled-back row ends before the batch's cursor
+        cache = caches.RaggedBatchKVCache([0])
+        cache.update_and_fetch(mx.ones((1, 1, 8, 4)), mx.ones((1, 1, 8, 4)))
+        cache.trim_right([3])
+        (taken,) = _row_cache([cache], 0)
+        assert taken.offset == taken.keys.shape[2] == 5
+
+
+@real_mlx_only
+def test_int8_prefill_can_roll_back_every_kv_cache_mlx_vlm_builds():
+    from mlx_vlm.models import cache as caches
+    from unsloth_zoo.mlx.generate import _checked_int8_cache_state, _roll_back_int8
+
+    rows = lambda start, n: mx.arange(start, start + n, dtype=mx.float32)[None, None, :, None] * mx.ones(4)
+    for name in ("KVCache", "BatchKVCache", "RaggedKVCache", "RaggedBatchKVCache"):
+        if not hasattr(caches, name):
+            continue
+        entry = getattr(caches, name)(*([[0]] if "Batch" in name else []))
+        entry.update_and_fetch(rows(1, 8), rows(1, 8))
+        cache = [entry]
+        state = ((saved, fields),) = _checked_int8_cache_state(cache)
+        assert saved is entry and "offset" in fields and not {"keys", "values"} & set(fields)
+        entry.update_and_fetch(rows(100, 3), rows(100, 3))  # the rejected prefill
+        _roll_back_int8(cache, [entry], state)
+        assert mx.array_equal(mx.array(entry.offset).reshape(-1), mx.array([8])).item(), name
+        keys, values = entry.update_and_fetch(rows(9, 2), rows(9, 2))
+        assert mx.array_equal(keys, rows(1, 10)).item() and mx.array_equal(values, keys).item(), name
 
 
 @metal_only
@@ -3405,7 +3436,7 @@ def test_terminal_vlm_batch_skips_discarded_forward_and_preserves_multistep_rows
     gen.apc = object()  # BatchGenerator keeps its prefix cache manager as `apc`
     assert not _is_terminal_vlm_batch(gen, b)
     gen.apc = None
-    pinned = Version("0.7.12") <= Version(mlx_vlm.__version__) <= Version("0.8.5")
+    pinned = Version("0.7.12") <= Version(mlx_vlm.__version__) <= Version("0.8.6")
     _, r2 = _next_vlm_batch(gen)
     assert lm.call_count == (1 if pinned else 2) and len(r2) == 1 and r2[0].finish_reason == "length" and len(b) == 0
     assert "_step" not in b.__dict__ and "filter" not in b.__dict__
