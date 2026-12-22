@@ -4463,8 +4463,64 @@ def _install_kimi_k3_compile_patches():
     _PATCHED_ARCHES.add("kimi_k3")
 
 
+_MUSE_GLIMMER_VISION_MAX_PATCHES = 16384
+
+
+def _muse_glimmer_encode_chunked(tower, pixel_values, grid, pool):
+    """mlx-vlm >= 0.8.6's VisionModel.__call__ on a host grid: a long clip encodes a few temporal groups at a time."""
+
+    import mlx.core as mx
+
+    if pixel_values.shape[0] <= _MUSE_GLIMMER_VISION_MAX_PATCHES:
+        return tower._encode(pixel_values, grid, pool)
+    outputs, offset = [], 0
+    for temporal, height, width in grid:
+        step = max(1, _MUSE_GLIMMER_VISION_MAX_PATCHES // (height * width))
+        for start in range(0, temporal, step):
+            groups = min(step, temporal - start)
+            end = offset + groups * height * width
+            features = tower._encode(pixel_values[offset:end], [(groups, height, width)], pool)
+            try:  # bounds eager peak memory; mx.compile and mx.vmap refuse eval inside a trace
+                mx.eval(features)
+            except ValueError:
+                pass
+            outputs.append(features)
+            offset = end
+    return mx.concatenate(outputs)
+
+
+def _merged_muse_glimmer_modalities(model, input_ids, inputs_embeds, pixel_values, kwargs):
+    """mlx-vlm >= 0.8.6's Muse Glimmer merge, which encodes and inserts images and videos apart; its placeholder counts
+    go unchecked under a trace."""
+
+    config = model.config
+    video_values = kwargs.get("pixel_values_videos")
+    image_grid, video_grid = kwargs.get("image_grid_thw"), kwargs.get("video_grid_thw")
+    if video_values is None and video_grid is not None and image_grid is None:
+        video_values, pixel_values = pixel_values, None
+
+    def insert(embeds, mask, rows):
+        rows = rows.astype(embeds.dtype)
+        _raise_on_feature_count_mismatch(mask, rows, embeds)
+        return _merge_sequence_mask_features(mask, rows, embeds)[0]
+
+    features = kwargs.get("cached_image_features")
+    if features is not None and video_values is None:
+        # A cached stream can hold both modalities in token order.
+        mask = (input_ids == config.image_token_id) | (input_ids == config.video_token_id)
+        return insert(inputs_embeds, mask, features)
+    if features is None and pixel_values is not None:
+        features = model._encode_vision(pixel_values, image_grid)
+    if features is not None:
+        inputs_embeds = insert(inputs_embeds, input_ids == config.image_token_id, features)
+    if video_values is not None:
+        video = model._encode_vision(video_values, video_grid, is_video=True)
+        inputs_embeds = insert(inputs_embeds, input_ids == config.video_token_id, video)
+    return inputs_embeds
+
+
 def _install_muse_glimmer_compile_patches():
-    """Install compile-safe muse_glimmer patches: the tower reads the grid on the host, and the merge counts placeholders on the device before scattering."""
+    """Install compile-safe muse_glimmer patches: the tower reads the grid on the host, and the merge skips its placeholder count check under a trace."""
 
     module = _try_import_module("mlx_vlm.models.muse_glimmer.muse_glimmer")
     vision_module = _try_import_module("mlx_vlm.models.muse_glimmer.vision")
@@ -4473,10 +4529,12 @@ def _install_muse_glimmer_compile_patches():
 
     InputEmbeddingsFeatures = module.InputEmbeddingsFeatures
 
-    def patched_vision_call(self, pixel_values, grid_thw):
+    def patched_vision_call(self, pixel_values, grid_thw, *, is_video=False):
         import mlx.core as mx
 
         grid = [list(row) for row in _grid_to_tuple(grid_thw)]
+        if hasattr(self, "_encode"):
+            return _muse_glimmer_encode_chunked(self, pixel_values, grid, self.video_pool_factor if is_video else 1)
         full_split_points = vision_module._cu_seqlens(grid)[1:-1]
         window_index, window_cu = vision_module._window_index(
             grid, self.config.pos_emb_height
@@ -4505,6 +4563,9 @@ def _install_muse_glimmer_compile_patches():
     def patched_get_input_embeddings(self, input_ids=None, pixel_values=None, **kwargs):
         language_model = self.language_model.model
         inputs_embeds = language_model.embed_norm(language_model.embed_tokens(input_ids))
+        if hasattr(self, "_encode_vision"):
+            return InputEmbeddingsFeatures(inputs_embeds=_merged_muse_glimmer_modalities(
+                self, input_ids, inputs_embeds, pixel_values, kwargs))
         if pixel_values is None:
             pixel_values = kwargs.get("pixel_values_videos")
         if pixel_values is None:
