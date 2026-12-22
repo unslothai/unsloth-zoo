@@ -13,7 +13,6 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""An expert LoRA saved by Unsloth beside LoRA on shared experts / dense layers must load in plain transformers + PEFT."""
 
 import json
 import os
@@ -69,7 +68,7 @@ def tiny(name):
         vocab_size = 99, hidden_size = 32, intermediate_size = 48, moe_intermediate_size = 24, num_hidden_layers = 2,
         num_attention_heads = 4, num_key_value_heads = 2, max_position_embeddings = 128,
     )
-    if name == "glm4_moe":  # first layer dense, second MoE with a shared expert
+    if name == "glm4_moe":
         config = transformers.Glm4MoeConfig(
             **shape, head_dim = 8, n_routed_experts = 4, num_experts_per_tok = 2, n_shared_experts = 1,
             first_k_dense_replace = 1,
@@ -119,7 +118,7 @@ def saved(path):
         dict(task_type = None),
         dict(targets = r".*(self_attn\.q_proj|mlp\.shared_experts?\.(gate|up)_proj)"),
         dict(rank_pattern = {"gate_proj": 2, "layers.1.self_attn.q_proj": 3}, alpha_pattern = {"up_proj": 16}),
-        dict(rank_pattern = {"down_proj": 2}, alpha_pattern = {"down_proj": 32}),  # Linears and the expert stack
+        dict(rank_pattern = {"down_proj": 2}, alpha_pattern = {"down_proj": 32}),
     ],
     ids = ["names", "no_task_type", "regex", "patterns", "down_proj_patterns"],
 )
@@ -129,7 +128,7 @@ def test_plain_peft_gives_the_trained_logits(patched, monkeypatch, tmp_path, nam
     elif name == "qwen3_moe" and "gate_proj" in kwargs.get("rank_pattern", ()):
         kwargs = dict(rank_pattern = {"layers.1.self_attn.q_proj": 3})
     _, base, path, want = train(tmp_path, monkeypatch, name, **kwargs)
-    env = dict(os.environ, PYTHONPATH = os.path.dirname(os.path.dirname(peft.__file__)))  # this PEFT, no Unsloth
+    env = dict(os.environ, PYTHONPATH = os.path.dirname(os.path.dirname(peft.__file__)))
     run = subprocess.run([sys.executable, "-c", LOAD, base, path], capture_output = True, text = True, env = env)
     assert run.returncode == 0, run.stderr[-1500:]
     torch.testing.assert_close(torch.load(path + "/plain.pt"), want, atol = 1e-5, rtol = 0)
@@ -138,14 +137,13 @@ def test_plain_peft_gives_the_trained_logits(patched, monkeypatch, tmp_path, nam
 def test_unsloth_reads_the_trained_targets_back(patched, monkeypatch, tmp_path):
     model, _, path, _ = train(tmp_path, monkeypatch, "glm4_moe", rank_pattern = {"up_proj": 2})
     live = model.peft_config["default"]
-    assert live.target_modules == set(NAMES) and list(live.target_parameters) == STACKS  # training is untouched
+    assert live.target_modules == set(NAMES) and list(live.target_parameters) == STACKS
     assert any(name.endswith("shared_experts.gate_proj.weight") for name in saved(path)["target_parameters"])
-    # Short names stay where they mean the same modules; some servers look for the last part of the trained names.
     assert saved(path)["target_modules"] == ["experts.down_proj", "gate_up_proj", "q_proj"]
     config = PeftConfig.from_pretrained(path)
     assert config.target_modules == set(NAMES) and list(config.target_parameters) == STACKS
     assert config.rank_pattern == {"up_proj": 2} and not config.auto_mapping
-    model.save_pretrained(path)  # saved again over itself
+    model.save_pretrained(path)
     assert PeftConfig.from_pretrained(path).target_modules == set(NAMES)
 
 

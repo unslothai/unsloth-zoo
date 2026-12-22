@@ -13,12 +13,7 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Save expert LoRA next to LoRA on shared experts / dense layers so that plain transformers + PEFT loads it.
-
-PEFT rewrites gate_proj / up_proj / down_proj in target_modules to the fused expert stacks of a transformers 5 MoE, at
-twice the rank for gate_up_proj. In GLM-4 MoE, DeepSeek-V3 or Qwen3-Next these names are also ordinary Linears, so
-the adapter could not be loaded (size mismatch). The saved config names these Linears in target_parameters, which PEFT
-takes literally; the targets as trained stay beside it and Unsloth restores them on load."""
+"""PEFT maps gate/up/down_proj in target_modules to expert stacks, so same-named Linears go in target_parameters."""
 
 import functools
 import json
@@ -44,7 +39,6 @@ def _peft_rewrites_targets(model):
 
 
 def _portable_config(peft_model, adapter_name, config):
-    """The saved adapter_config.json as plain PEFT needs it, or None when it is fine already."""
     base = peft_model.get_base_model()
     if not _peft_rewrites_targets(base):
         return None
@@ -63,10 +57,9 @@ def _portable_config(peft_model, adapter_name, config):
     out = dict(config, layers_to_transform = None, layers_pattern = None)
     out["auto_mapping"] = {**(config.get("auto_mapping") or {}), _TRAINED: {k: config.get(k) for k in _FIELDS}}
     others = set(modules) - set(linears)
-    whole = {leaf for leaf, names in leaves.items() if names <= others}  # the short name means the same modules
+    whole = {leaf for leaf, names in leaves.items() if names <= others}
     trained = set(stacks.values()) | {name.rsplit(".", 1)[-1] for name in linears}
-    # Some servers skip LoRA whose name is not in target_modules, going by the last part of each entry. PEFT finds no
-    # module for the first one and maps the second to the expert stack, which is a target already.
+    # Some servers match on each entry's last part; PEFT skips gate_up_proj and maps experts.down_proj onto the stack.
     listed = {"gate_up_proj"} if trained & {"gate_proj", "up_proj", "gate_up_proj"} else set()
     listed |= {"experts.down_proj"} if "down_proj" in trained else set()
     out["target_modules"] = sorted(
@@ -100,7 +93,7 @@ def write_portable_expert_configs(peft_model, save_directory, selected_adapters 
             with open(path, encoding = "utf-8") as f:
                 config = json.load(f)
             if _TRAINED in (config.get("auto_mapping") or {}):
-                continue  # already done
+                continue
             config = _portable_config(peft_model, adapter_name, config)
             if config is not None:
                 with open(path + ".tmp", "w", encoding = "utf-8") as f:
@@ -141,8 +134,6 @@ def _wrap_config_load(original):
 
 
 def patch_portable_expert_adapters(save = True):
-    """Read the trained targets back on every load; `save` also rewrites after PeftModel.save_pretrained (the GPU route
-    does that in its own save step, moe_utils)."""
     try:
         from peft import PeftModel
         from peft.config import PeftConfigMixin
