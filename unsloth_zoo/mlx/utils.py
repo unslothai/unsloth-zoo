@@ -19817,6 +19817,12 @@ def _is_same_file(a, b):
         return norm(a) == norm(b)
 
 
+def _gguf_file_stem(model):
+    # A stem of "", "." or ".." would write files beside save_directory, or mangle the name for "..".
+    stem = str(getattr(model, "_hf_repo", None) or "").rstrip("/").split("/")[-1]
+    return "model" if stem in ("", ".", "..") else stem
+
+
 def _gguf_imatrix_repo_candidates(model):
     """unsloth/<base>-GGUF repo ids that may ship an upstream imatrix for this model."""
     repos = []
@@ -20013,7 +20019,7 @@ def save_pretrained_gguf(
     # export succeeds having eaten the caller's input. Refuse rather than relocate; where their
     # file belongs is their call. Checked even if the drop guard cleared imatrix_file: same loss.
     if imatrix_source is not None:
-        base = save_directory / (getattr(model, "_hf_repo", None) or "model").split("/")[-1]
+        base = save_directory / _gguf_file_stem(model)
         for out in (f"{base}.{t.upper()}.gguf" for t in dict.fromkeys([first_conversion, *quant_types])):
             if _is_same_file(imatrix_source, out):
                 raise RuntimeError(
@@ -20149,13 +20155,7 @@ def save_pretrained_gguf(
         elif isinstance(result, str):
             converter = result
 
-        hf_repo = getattr(model, "_hf_repo", None)
-        if hf_repo:
-            model_name = hf_repo.split("/")[-1]
-        else:
-            model_name = "model"
-
-        output_base = str(save_directory / model_name)
+        output_base = str(save_directory / _gguf_file_stem(model))
 
         print(f"Unsloth: Converting to GGUF format...")
         kwargs = dict(
