@@ -209,6 +209,45 @@ def test_a_tied_parameter_is_cast_once_for_both_modules():
     assert torch.equal(head.weight.detach(), expected)
 
 
+class _ParameterOnTheGPU:
+    """All that the choice of a cast reads, so a CPU runner can ask it."""
+    dtype = torch.bfloat16
+    device = torch.device("cuda", 0)
+
+    def __init__(self, *shape):
+        self.shape = shape
+
+    def numel(self):
+        return self.shape[0] * self.shape[1]
+
+    def element_size(self):
+        return 2
+
+
+@pytest.mark.parametrize("rows, width, staged", [
+    (248320, 2048, True),   # Qwen3.5 2B: 970 MiB
+    (262144, 1152, True),   # Gemma 3 1B: 576 MiB
+    (2048, 8192, False),    # a projection: 32 MiB
+])
+def test_the_embeddings_of_small_models_are_not_doubled(monkeypatch, rows, width, staged):
+    from unsloth_zoo import patching_utils
+    monkeypatch.setattr(patching_utils, "_FORCED_FLOAT32_STAGE_BYTES", _FORCED_FLOAT32_STAGE_BYTES)
+    cast = []
+    monkeypatch.setattr(patching_utils, "_cast_large_param", lambda param, dtype: cast.append(param))
+    monkeypatch.setattr(patching_utils, "_cast_storage_free", lambda module, dtype: None)
+    param = _ParameterOnTheGPU(rows, width)
+
+    class Module:
+        def parameters(self, recurse = True):
+            return [param]
+
+        def to(self, dtype):
+            pass
+
+    patching_utils._bounded_cast_module(Module(), torch.float16)
+    assert cast == ([param] if staged else [])
+
+
 def _rss_anon():
     with open("/proc/self/status") as f:
         for line in f:
