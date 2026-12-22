@@ -1654,6 +1654,35 @@ def test_mtp_times_a_backlog_before_pricing_drafts_out_of_a_plain_reply():
     assert c.catch_up_cost.value == pytest.approx(0.010 / 512)
 
 
+@pytest.mark.parametrize("stale, actual, accepted", [
+    ([0.030, 0.032, 0.034], [0.010, 0.012, 0.014], 1),
+    ([0.016, 0.060, 0.070], [0.016, 0.018, 0.020], 3),
+    ([0.020, 0.036, None], [0.020, 0.036, 0.036], 3),
+])
+def test_mtp_refreshes_stale_and_missing_depth_prices(stale, actual, accepted):
+    c, row = _native_mtp([[price] * 8 if price else [] for price in stale], plain = 0.040)
+    row.remaining, used = None, []
+    row.stats.draft[:] = [_Ema(0.99, 10) for _ in range(3)]
+    while row.stats.tokens < 4096:
+        plan = c.plan([row])
+        if plan.kind == "plain":
+            c.record_plain([row], plan.length, plan.length * 0.040, 0.040)
+            continue
+        depth = plan.rows[0].length
+        c.record_round(plan, [row], [min(depth, accepted)], seconds = actual[depth - 1])
+        c.observe_interval(actual[depth - 1])
+        used.append(depth)
+    assert Counter(used[-64:]).most_common(1)[0][0] == accepted
+
+
+def test_mtp_tries_an_unpriced_depth_while_copies_win():
+    c, row = _native_mtp([[0.030] * 4, [0.032] * 4], plain = 0.050)
+    row.stats.draft[:], row.stats.copy = [_Ema(0.99, 100) for _ in range(3)], _Ema(0.99, 100)
+    row.copy_available, c.verify_cost[1], c._credit = 1, {2: _Ema(0.018, 2)}, 0.1
+    plan = c.plan([row])
+    assert plan.rows == (RowPlan("draft", 3),) and plan.mtp_probe
+
+
 def test_mtp_copy_probes_back_off_without_mutating_shared_backoff():
     c, row = _native_mtp([[0.008] * 3], depth = 1, plain = 0.020)
     c._credit, row.copy_available = 1.0, 6
