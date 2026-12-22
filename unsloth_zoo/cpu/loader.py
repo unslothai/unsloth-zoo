@@ -1732,9 +1732,12 @@ class FastCPUModel:
                     model.resize_token_embeddings(rows)
             _fix_cpu_pad_token(model, tokenizer)
             _install_wrapped_linear_lora(model)
-            model = PeftModel.from_pretrained(
-                model, adapter_name, is_trainable = True, token = token, revision = adapter_revision, **adapter_kwargs,
-            )
+            from unsloth_zoo.peft_utils import adapter_layout_kwargs, report_unplaced_adapter_tensors
+            hub = dict(adapter_kwargs, token = token, revision = adapter_revision)
+            with report_unplaced_adapter_tensors():
+                model = PeftModel.from_pretrained(
+                    model, adapter_name, is_trainable = True, **hub, **adapter_layout_kwargs(model, adapter_name, **hub),
+                )
             _portable_wrapped_linear_targets(model)
             model.max_seq_length = max_seq_length
             FastCPUModel._attach(model)
@@ -3235,7 +3238,8 @@ def _split_saved_vocab(model):
             if module.disable_adapters or len(active) != 1 or active[0] not in module.modules_to_save:
                 return False
             original, module = module.original_module, module.modules_to_save[active[0]]
-        if type(original) is not kind or type(module) is not kind or module.weight.shape != original.weight.shape:
+        plain = _is_word_table(module, original) if kind is torch.nn.Embedding else type(module) is kind
+        if not plain or type(original) is not type(module) or module.weight.shape != original.weight.shape:
             return False
         originals.append(original.weight)
         weights.append(module.weight)
@@ -3329,6 +3333,17 @@ class _TokenTableSource:
                 block = block.index_copy(0, indices[use] - start, self.rows.detach()[use].to(block))
             f.write(memoryview(block.to(dtype).contiguous().view(torch.uint8).numpy()))
         return True
+
+
+def _is_word_table(table, original):
+    """nn.Embedding, or the scaled one of Gemma and others: it saves the raw weight, the config gives the scale back."""
+    kind = type(table)
+    if kind is torch.nn.Embedding:
+        return True
+    return (kind is type(original) and issubclass(kind, torch.nn.Embedding) and not table._modules
+            and kind.__module__.startswith("transformers.models.") and kind.__name__.endswith("ScaledWordEmbedding")
+            and table.weight.shape == original.weight.shape
+            and torch.equal(*(torch.as_tensor(getattr(m, "embed_scale", 1.0)) for m in (table, original))))
 
 
 def _cpu_saved_classifier_fields(table, original):
@@ -3450,7 +3465,7 @@ def _stream_merge_source(model, table_keys = None, token_tables = None, expert_a
             if len(active) != 1 or active[0] not in layer.trainable_tokens_delta:
                 return None
             table = layer.base_layer
-            if not ((module is hf.get_input_embeddings() and type(table) is torch.nn.Embedding)
+            if not ((module is hf.get_input_embeddings() and _is_word_table(table, table))
                     or (module is hf.get_output_embeddings() and type(table) is torch.nn.Linear and table.bias is None)):
                 return None
             weight, rows = table.weight, layer.trainable_tokens_delta[active[0]]
@@ -3499,7 +3514,7 @@ def _stream_merge_source(model, table_keys = None, token_tables = None, expert_a
                           and (table.bias is None) == (module.original_module.bias is None))
             nested = _cpu_saved_classifier_fields(table, original) if score_head and not head else ()
             if not (norm or layer_norm or head or projection or nested
-                    or (module is hf.get_input_embeddings() and type(table) is torch.nn.Embedding)):
+                    or (module is hf.get_input_embeddings() and _is_word_table(table, original))):
                 return None
             if projection or nested:
                 projection_storage.update(p.untyped_storage().data_ptr() for m in (original, table) for p in m.parameters())
