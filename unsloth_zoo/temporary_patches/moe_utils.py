@@ -384,7 +384,7 @@ def grouped_mm_backend_reads_host_offsets(inputs, weight) -> bool:
     if _triton_grouped_mm_wanted(inputs, weight):
         if _sm75_takes(inputs, *weight.shape):
             from unsloth_zoo.temporary_patches import moe_grouped_sm75
-            if moe_grouped_sm75.sm75_ready(inputs, weight):
+            if moe_grouped_sm75.sm75_ready(inputs, weight):   # also loads the kernel, which a capture cannot
                 return False
         from unsloth_zoo.temporary_patches import moe_grouped_fp16
         if moe_grouped_fp16.triton_grouped_available(device):
@@ -849,13 +849,21 @@ def _sm75_grouped_mm_on(inputs):
     return inputs.dtype == torch.float16 and inputs.device.type == "cuda" and _sm75_grouped_on(inputs.device.index)
 
 
+@_assume_constant_result
+def _sm75_worth_traced(E, K, N):
+    from unsloth_zoo.temporary_patches import moe_grouped_sm75
+    return moe_grouped_sm75.sm75_worth(0, E, K, N)
+
+
 def _sm75_takes(inputs, E, K, N):
-    """Policy for one GEMM. A traced row count is symbolic: the op's body decides then, at run time."""
+    """Policy for one GEMM. A traced row count is symbolic: the shapes alone decide there (no rows: the most favourable
+    case), and the op's body looks at the rows at run time."""
     if not _sm75_grouped_mm_on(inputs):
         return False
     M = inputs.shape[0]
-    if torch.compiler.is_compiling() or not isinstance(M, int):
-        return True
+    traced = torch.compiler.is_compiling() or not isinstance(M, int)
+    if traced:
+        return _sm75_worth_traced(int(E), int(K), int(N))
     from unsloth_zoo.temporary_patches import moe_grouped_sm75
     return moe_grouped_sm75.sm75_worth(M, E, K, N)
 
@@ -875,10 +883,10 @@ def _sm75_wgrad(inputs, grad, offsets):
 
 
 def _sm75_loops(device, M, E, K, N):
-    """The op was picked for the sm75 kernel, which then declined or is slower for this shape: whether the previous path here is the per-expert loop,
-    not Triton."""
+    """The op was picked for the sm75 kernel, which then declined: whether the previous path for this shape is the
+    per-expert loop, not Triton. A capture keeps Triton: the loop reads the offsets on the host."""
     return device.type == "cuda" and _triton_grouped_mm_capability(device.index) == (7, 5) \
-        and not _triton_grouped_mm_rows_ok(device, M, E, K, N)
+        and not _triton_grouped_mm_rows_ok(device, M, E, K, N) and not _cuda_capturing(device)
 
 
 def _triton_grouped_mm_wanted(inputs, weight) -> bool:

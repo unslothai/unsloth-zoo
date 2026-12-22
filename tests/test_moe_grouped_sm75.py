@@ -104,6 +104,24 @@ def test_routing_policy(monkeypatch, E, K, N, rows, takes):
     assert not MU._sm75_grouped_mm_on(_Operand((E * rows, K), torch.bfloat16))
 
 
+def test_traced_expert_weights_keep_mains_op(monkeypatch):
+    _card(monkeypatch)
+    monkeypatch.setattr(MU, "_PLAIN_TENSOR_TYPES", (_Operand,))
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    monkeypatch.setattr(MU, "_triton_grouped_mm_class_on", lambda *a: False)
+    assert MU._triton_grouped_mm_wanted(_Operand((4096, 2048)), _Operand((64, 2048, 16)))
+    assert not MU._triton_grouped_mm_wanted(_Operand((4096, 2048)), _Operand((64, 2048, 1024)))
+    assert not MU._triton_grouped_mm_wanted(_Operand((4096, 2048)), _Operand((8, 2048, 16)))
+
+
+def test_declined_call_in_a_capture_never_reads_the_host(monkeypatch):
+    _card(monkeypatch)
+    monkeypatch.setattr(MU, "_triton_grouped_mm_rows_ok", lambda *a: False)
+    for capturing in (False, True):
+        monkeypatch.setattr(MU, "_cuda_capturing", lambda device: capturing)
+        assert MU._sm75_loops(torch.device("cuda", 0), 4096, 64, 2048, 16) is not capturing
+
+
 def _loop(x, w, ends):
     out, start = x.new_zeros(x.shape[0], w.shape[-1]), 0
     for e, end in enumerate(ends.tolist()):
@@ -297,6 +315,27 @@ def test_torch_compile_forward_and_backward():
             assert SG.SM75_CALLS["gemm"] == before + 2
             outs.append((y.detach(), x.grad, w.grad))
         assert all(torch.equal(a, b) for a, b in zip(*outs))
+
+
+@gpu
+def test_torch_compile_with_the_default_policy():
+    """One compiled function, rows on both sides of the size limit and an expert-sized weight: eager and compiled agree."""
+    def f(x, a, w, ends):
+        return MU._grouped_mm_with_backward_fix(x, a, ends).sum(1) + MU._grouped_mm_with_backward_fix(x, w, ends).sum(1)
+    compiled = torch.compile(f, fullgraph = True, dynamic = True)
+    a, w = torch.randn(16, 512, 16, device = "cuda", dtype = torch.float16), torch.randn(16, 512, 256, device = "cuda", dtype = torch.float16)
+    launches = []
+    for rows in (32, 2500):
+        ends, x0 = _ends([rows] * 16), torch.randn(16 * rows, 512, device = "cuda", dtype = torch.float16)
+        got = []
+        for fn in (f, compiled):
+            x, before = x0.clone().requires_grad_(), SG.SM75_CALLS["gemm"]
+            y = fn(x, a, w, ends)
+            y.float().square().mean().backward()
+            got.append((y.detach(), x.grad))
+            launches.append(SG.SM75_CALLS["gemm"] - before)
+        assert all(torch.allclose(p.float(), q.float(), rtol = 1e-2, atol = 1e-2) for p, q in zip(*got))
+    assert launches == [2, 2, 0, 0]
 
 
 @gpu
