@@ -241,6 +241,41 @@ def _off_default_stream(device):
         return torch.cuda.current_stream(index) != torch.cuda.default_stream(index)
 
 
+_MASK_STATS = [None, -1, None]
+
+
+def _mask_stats(attention_mask):
+    """(shortest, longest, most real-token runs, most pad-to-token steps) over the rows of a 2D mask: one host read per
+    mask, shared by the model forward's mask drop and the packed layout below."""
+    # Inference tensors have no version counter.
+    cacheable = not attention_mask.is_inference()
+    if cacheable:
+        ref, version, stats = _MASK_STATS
+        if ref is not None and ref() is attention_mask and version == attention_mask._version:
+            return stats
+    mask = attention_mask.to(torch.bool)
+    lengths = mask.sum(1)
+    steps = (mask[:, 1:] & ~mask[:, :-1]).sum(1)
+    stats = torch.stack([lengths.min(), lengths.max(), (steps + mask[:, 0]).max(), steps.max()]).tolist()
+    if cacheable:
+        try:
+            _MASK_STATS[:] = [weakref.ref(attention_mask), attention_mask._version, stats]
+        except TypeError:
+            _MASK_STATS[:] = [None, -1, None]
+    return stats
+
+
+@torch.compiler.disable
+def has_padding_before_tokens(attention_mask, device):
+    """True if a causal forward needs this 2D mask: a pad precedes a real token, so real tokens would attend to it."""
+    if not isinstance(attention_mask, torch.Tensor) or attention_mask.dim() != 2 or attention_mask.numel() == 0:
+        return False
+    # A CUDA graph cannot read the mask on the host, nor may it replay one batch's answer: keep the mask, as below.
+    if _off_default_stream(device):
+        return True
+    return _mask_stats(attention_mask)[3] > 0
+
+
 @torch.compiler.disable
 def _padding_layout(attention_mask, q_len, device = None):
     """Returns None (no padding), False (stay on flex: gaps, empty rows, side stream), or (keep, cu_seqlens, max_seqlen)
@@ -261,20 +296,16 @@ def _padding_layout(attention_mask, q_len, device = None):
     if mask.dim() != 2 or mask.shape[-1] != q_len:
         result = False
     else:
-        mask = mask.to(torch.bool)
-        lengths = mask.sum(1, dtype = torch.int32)
-        bsz = mask.shape[0]
-        edges = (mask[:, 1:] & ~mask[:, :-1]).sum(1) + mask[:, 0].to(torch.int64)
-        stats = torch.stack([lengths.min().to(torch.int64), lengths.max().to(torch.int64), edges.max()]).tolist()
-        min_len, max_len, max_runs = stats
+        min_len, max_len, max_runs, _ = _mask_stats(attention_mask)
         if min_len == q_len:
             result = None
         elif max_runs > 1 or min_len == 0:
             result = False
         else:
+            mask = mask.to(torch.bool)
             keep = mask.reshape(-1).nonzero().squeeze(-1)
-            cu = torch.zeros(bsz + 1, dtype = torch.int32, device = mask.device)
-            torch.cumsum(lengths, 0, out = cu[1:])
+            cu = torch.zeros(mask.shape[0] + 1, dtype = torch.int32, device = mask.device)
+            torch.cumsum(mask.sum(1, dtype = torch.int32), 0, out = cu[1:])
             result = (keep, cu, int(max_len))
     if cacheable:
         try:
