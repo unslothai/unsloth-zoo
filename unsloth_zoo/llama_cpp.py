@@ -6042,6 +6042,8 @@ def _tokenizer_model_differs(path, tokenizer):
         proto.ParseFromString(Path(path).read_bytes())
         ids = list(range(len(proto.pieces)))
         added = tokenizer.added_tokens_decoder  # get_chat_template renames these in place.
+        if any(i not in added for i in range(len(ids), len(tokenizer))):
+            return True  # Ordinary tokens the file lacks.
         # Gemma 2's tokenizer.json spells one byte piece as a literal tab.
         return any(token != p.piece and i not in added and p.type != p.BYTE
                    for i, token, p in zip(ids, tokenizer.convert_ids_to_tokens(ids), proto.pieces))

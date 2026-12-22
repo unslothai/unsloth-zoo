@@ -1164,6 +1164,19 @@ def test_cpu_sentencepiece_reused_folder_and_foreign_base(monkeypatch, tmp_path)
     assert saved() is None
 
 
+def test_cpu_sentencepiece_base_must_cover_an_extended_vocabulary(monkeypatch, tmp_path):
+    loader, model, _ = _stub_gguf_export(monkeypatch, tmp_path)
+    base, tokenizer = _sentencepiece_pair(tmp_path / "base", ["a", "b"])
+    _, extended = _sentencepiece_pair(tmp_path / "extended", ["a", "b", "c"])
+    model._unsloth_tokenizer_base_source = (str(tmp_path / "base"), {})
+    tokenizer.name_or_path = extended.name_or_path = ""
+    tokenizer.add_tokens(["<added>"], special_tokens = True)
+    loader.save_pretrained_merged(model, tmp_path / "one", tokenizer)
+    assert (tmp_path / "one" / "tokenizer.model").read_bytes() == base
+    loader.save_pretrained_merged(model, tmp_path / "two", extended)
+    assert not (tmp_path / "two" / "tokenizer.model").exists()
+
+
 def test_cpu_sentencepiece_link_out_of_the_source_is_not_copied(monkeypatch, tmp_path):
     loader, model, _ = _stub_gguf_export(monkeypatch, tmp_path)
     source, out = tmp_path / "source", tmp_path / "out"
