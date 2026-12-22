@@ -382,6 +382,10 @@ def grouped_mm_backend_reads_host_offsets(inputs, weight) -> bool:
     if inputs.dim() != 2 or weight.dim() != 3:
         return True
     if _triton_grouped_mm_wanted(inputs, weight):
+        if _sm75_grouped_mm_on(inputs):
+            from unsloth_zoo.temporary_patches import moe_grouped_sm75
+            if moe_grouped_sm75.sm75_ready(inputs, weight):
+                return False
         from unsloth_zoo.temporary_patches import moe_grouped_fp16
         if moe_grouped_fp16.triton_grouped_available(device):
             return False
@@ -831,12 +835,48 @@ def _raw_triton_launch_traced():
     return any(not isinstance(_FUNCTION_STACK_AT(i), _DeviceContext) for i in range(n))
 
 
+@_assume_constant_result
+def _sm75_grouped_on(index):
+    if _GROUPED_MM_TRITON_OP is None or index is None or _triton_grouped_mm_capability(index) != (7, 5):
+        return False
+    from unsloth_zoo.temporary_patches import moe_grouped_sm75
+    return moe_grouped_sm75.sm75_on(index)
+
+
+def _sm75_grouped_mm_on(inputs):
+    """fp16 grouped GEMMs on T4 / RTX 20 GPUs take moe_grouped_sm75's one-launch tensor-core kernel (Triton has no MMA
+    there and torch._grouped_mm is one launch per expert), through the same op and autograd function as Triton's."""
+    return inputs.dtype == torch.float16 and inputs.device.type == "cuda" and _sm75_grouped_on(inputs.device.index)
+
+
+def _sm75_mm(inputs, weight, offsets):
+    if not _sm75_grouped_mm_on(inputs):
+        return None
+    from unsloth_zoo.temporary_patches import moe_grouped_sm75
+    return moe_grouped_sm75.sm75_mm_or_none(inputs, weight, offsets)
+
+
+def _sm75_wgrad(inputs, grad, offsets):
+    if not _sm75_grouped_mm_on(inputs):
+        return None
+    from unsloth_zoo.temporary_patches import moe_grouped_sm75
+    return moe_grouped_sm75.sm75_wgrad_or_none(inputs, grad, offsets)
+
+
+def _sm75_loops(device, M, E, K, N):
+    """The op was picked for the sm75 kernel, which then declined: whether the previous path here is the per-expert loop,
+    not Triton."""
+    return device.type == "cuda" and _triton_grouped_mm_capability(device.index) == (7, 5) \
+        and not _triton_grouped_mm_rows_ok(device, M, E, K, N)
+
+
 def _triton_grouped_mm_wanted(inputs, weight) -> bool:
     """Static gate (never reads offsets' values): use Triton when M <= limit * E for the GEMM's class."""
     device = inputs.device
     if device.type != "cuda":
         return False
-    if _triton_grouped_mm_max_rows(device.index, "lora") == 0 or inputs.dim() != 2 or weight.dim() != 3 \
+    sm75 = _sm75_grouped_mm_on(inputs)
+    if (not sm75 and _triton_grouped_mm_max_rows(device.index, "lora") == 0) or inputs.dim() != 2 or weight.dim() != 3 \
             or weight.device != device:
         return False
     dtype = inputs.dtype
@@ -848,10 +888,11 @@ def _triton_grouped_mm_wanted(inputs, weight) -> bool:
     E, K, N = weight.shape
     if E == 0 or inputs.shape[1] != K or N == 0:
         return False
-    if _triton_grouped_mm_layout_declines(device, weight):
-        return False
-    if not _triton_grouped_mm_rows_ok(device, inputs.shape[0], E, K, N):
-        return False
+    if not sm75:
+        if _triton_grouped_mm_layout_declines(device, weight):
+            return False
+        if not _triton_grouped_mm_rows_ok(device, inputs.shape[0], E, K, N):
+            return False
     return torch.compiler.is_compiling() or not _raw_triton_launch_traced()
 
 
@@ -902,6 +943,9 @@ def _triton_grouped_mm_rows_ok_at_run(inputs, E, K, N, rows = None):
 
 
 def _grouped_mm_triton_op_impl(inputs, weight, offsets):
+    out = _sm75_mm(inputs, weight, offsets)
+    if out is not None:
+        return out
     E, K, N = weight.shape
     # Under CUDA graph capture keep the kernel: the eager route may read offsets on the host (ops are not cudagraph_unsafe).
     if not _triton_grouped_mm_rows_ok_at_run(inputs, E, K, N) and not _cuda_capturing(inputs.device):
@@ -910,6 +954,9 @@ def _grouped_mm_triton_op_impl(inputs, weight, offsets):
 
 
 def _grouped_mm_triton_wgrad_op_impl(inputs, grad, offsets):
+    out = _sm75_wgrad(inputs, grad, offsets)
+    if out is not None:
+        return out
     if not _triton_grouped_mm_rows_ok_at_run(inputs, offsets.shape[0], inputs.shape[1], grad.shape[1]) \
             and not _cuda_capturing(inputs.device):
         return _grouped_mm_fp16_wgrad_eager(inputs, grad, offsets).contiguous()
@@ -917,6 +964,11 @@ def _grouped_mm_triton_wgrad_op_impl(inputs, grad, offsets):
 
 
 def _grouped_mm_triton_impl(inputs, weight, offsets):
+    out = _sm75_mm(inputs, weight, offsets)
+    if out is not None:
+        return out
+    if _sm75_loops(inputs.device, inputs.shape[0], *weight.shape):
+        return _grouped_mm_eager_all_rows(inputs, weight, offsets)
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
     if not mg.triton_grouped_available(inputs.device):
         mg.GENERIC_CALLS["fallback"] += 1
@@ -938,6 +990,11 @@ def _grouped_mm_eager_all_rows(inputs, weight, offsets):
 
 
 def _grouped_mm_triton_wgrad_impl(inputs, grad, offsets):
+    out = _sm75_wgrad(inputs, grad, offsets)
+    if out is not None:
+        return out
+    if _sm75_loops(inputs.device, inputs.shape[0], offsets.shape[0], inputs.shape[1], grad.shape[1]):
+        return _grouped_mm_fp16_wgrad_eager(inputs, grad, offsets).contiguous()
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
     if not mg.triton_grouped_available(inputs.device):
         mg.GENERIC_CALLS["fallback"] += 1
@@ -2223,6 +2280,10 @@ def _grouped_mm_slice(inputs, weight, offsets, plan):
         return mg.generic_grouped_mm(
             inputs.contiguous(), weight, offsets, config_rows = (plan.num_rows, plan.num_experts),
         )
+    if weight.dtype == inputs.dtype and not torch.compiler.is_compiling() and not _raw_triton_launch_traced():
+        out = _sm75_mm(inputs, weight, offsets)
+        if out is not None:
+            return out
     return _grouped_mm_eager(inputs, weight, offsets)
 
 

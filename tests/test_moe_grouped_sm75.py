@@ -1,0 +1,358 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""fp16 grouped GEMMs on T4 / RTX 20 GPUs run as one tensor-core launch (moe_grouped_sm75), with the loop's results."""
+
+import pytest
+import torch
+import torch.utils.checkpoint
+
+from unsloth_zoo.temporary_patches import moe_grouped_fp16 as MG
+from unsloth_zoo.temporary_patches import moe_grouped_sm75 as SG
+from unsloth_zoo.temporary_patches import moe_utils as MU
+
+SM75 = torch.cuda.is_available() and torch.version.cuda is not None and torch.cuda.get_device_capability(0) == (7, 5)
+gpu = pytest.mark.skipif(not SM75, reason = "needs a T4 or RTX 20 GPU")
+
+
+@pytest.fixture(autouse = True)
+def _env(monkeypatch):
+    for name in ("UNSLOTH_MOE_SM75_GROUPED", "UNSLOTH_MOE_GROUPED_TRITON", "UNSLOTH_DISABLE_MOE_TRITON",
+                 "UNSLOTH_MOE_GROUPED_TRITON_MAX_ROWS", "UNSLOTH_GPTOSS_FP16_GEMM"):
+        monkeypatch.delenv(name, raising = False)
+    monkeypatch.setattr(SG, "_OFF_REASON", None)
+
+
+# ---- CPU: routing, fallbacks, tile arithmetic, source ----
+
+def _card(monkeypatch, name = "Tesla T4", cap = (7, 5)):
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: cap)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda *a: name)
+    monkeypatch.setattr(torch.cuda, "_compile_kernel", lambda *a, **k: None, raising = False)
+    monkeypatch.setattr(SG, "_DEVICE_OK", {})
+    monkeypatch.setattr(MU, "_TRITON_GROUPED_MM_CAPABILITY", {})
+    monkeypatch.setattr(MU, "_TRITON_GROUPED_MM_POLICY", {})
+    monkeypatch.setattr(MU, "_GROUPED_MM_TRITON_OP", object())
+
+
+@pytest.mark.parametrize("name, cap, on", [
+    ("Tesla T4", (7, 5), True), ("NVIDIA GeForce RTX 2080 Ti", (7, 5), True), ("Quadro RTX 6000", (7, 5), True),
+    ("NVIDIA T4G", (7, 5), True), ("NVIDIA GeForce GTX 1660 Ti", (7, 5), False), ("NVIDIA T400", (7, 5), False),
+    ("NVIDIA T1000", (7, 5), False), ("Tesla V100-SXM2-16GB", (7, 0), False), ("NVIDIA GeForce RTX 3060", (8, 6), False),
+])
+def test_only_sm75_cards_with_tensor_cores(monkeypatch, name, cap, on):
+    _card(monkeypatch, name, cap)
+    assert SG.sm75_on(0) is on
+    assert MU._sm75_grouped_on(0) is on
+
+
+def test_kill_switch(monkeypatch):
+    _card(monkeypatch)
+    for off in ("0", "false", "off"):
+        monkeypatch.setenv("UNSLOTH_MOE_SM75_GROUPED", off)
+        assert not SG.sm75_on(0)
+    monkeypatch.setenv("UNSLOTH_MOE_SM75_GROUPED", "1")
+    assert SG.sm75_on(0)
+
+
+def test_torch_without_kernel_compiler_says_so_once(monkeypatch, capsys):
+    _card(monkeypatch)
+    monkeypatch.delattr(torch.cuda, "_compile_kernel")
+    assert not SG.sm75_on(0) and not SG.sm75_on(0)
+    said = capsys.readouterr().out
+    assert said.count("Unsloth:") == 1 and "newer torch" in said
+
+
+class _Operand:
+    def __init__(self, shape, dtype = torch.float16):
+        self.shape, self.dtype, self.device = shape, dtype, torch.device("cuda", 0)
+
+    def dim(self):
+        return len(self.shape)
+
+
+@pytest.mark.parametrize("E, K, N, rows", [(128, 2048, 768, 8), (32, 2880, 2880, 1024), (128, 2048, 16, 512), (8, 4096, 14336, 64)])
+def test_every_fp16_expert_shape_is_routed(monkeypatch, E, K, N, rows):
+    _card(monkeypatch)
+    monkeypatch.setattr(MU, "_PLAIN_TENSOR_TYPES", (_Operand,))
+    x, w = _Operand((E * rows, K)), _Operand((E, K, N))
+    assert MU._triton_grouped_mm_wanted(x, w)
+    monkeypatch.setenv("UNSLOTH_DISABLE_MOE_TRITON", "1")   # Triton's switch does not turn the CUDA kernel off
+    assert MU._triton_grouped_mm_wanted(x, w)
+    monkeypatch.setenv("UNSLOTH_MOE_SM75_GROUPED", "0")     # its own does, and main's policy is back
+    assert not MU._triton_grouped_mm_wanted(x, w)
+    monkeypatch.delenv("UNSLOTH_MOE_SM75_GROUPED")
+    assert not MU._sm75_grouped_mm_on(_Operand((E * rows, K), torch.bfloat16))
+
+
+def _loop(x, w, ends):
+    out, start = x.new_zeros(x.shape[0], w.shape[-1]), 0
+    for e, end in enumerate(ends.tolist()):
+        out[start:end] = x[start:end] @ w[e]
+        start = end
+    return out
+
+
+@pytest.mark.parametrize("err", [OSError("CUDA_HOME environment variable is not set"), RuntimeError("CUDA error")])
+def test_failed_kernel_keeps_the_previous_path_and_says_why_once(monkeypatch, capsys, err):
+    def fail(*a, **k):
+        raise err
+    monkeypatch.setattr(MU, "_sm75_grouped_mm_on", lambda t: SG._OFF_REASON is None)
+    monkeypatch.setattr(SG, "_CHECKED", {None: True})
+    monkeypatch.setattr(SG, "_launch", fail)
+    before = SG.SM75_CALLS["fallback"]
+    x, w = torch.randn(20, 24, dtype = torch.float16), torch.randn(3, 40, 24, dtype = torch.float16).transpose(-2, -1)
+    ends = torch.tensor([7, 7, 18], dtype = torch.int32)
+    for _ in range(2):
+        y = MU._grouped_mm_triton_op_impl(x, w, ends)
+        assert torch.allclose(y.float(), _loop(x, w, ends).float(), atol = 1e-2)
+    said = capsys.readouterr().out
+    assert said.count("Unsloth: the fast MoE expert kernel") == 1 and str(err) in said
+    assert SG.SM75_CALLS["fallback"] == before + 1
+
+
+def test_out_of_memory_is_not_a_reason_to_turn_off(monkeypatch):
+    def oom(*a, **k):
+        raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+    monkeypatch.setattr(SG, "_CHECKED", {None: True})
+    with pytest.raises(torch.cuda.OutOfMemoryError):
+        SG._guarded(oom, torch.device("cpu"))
+    assert SG._OFF_REASON is None
+
+
+def test_compile_needs_no_cuda_toolkit(monkeypatch):
+    from torch.utils import cpp_extension
+    monkeypatch.setattr(cpp_extension, "CUDA_HOME", None)
+    seen = []
+    monkeypatch.setattr(torch.cuda, "_compile_kernel", lambda *a, **k: seen.append(cpp_extension.CUDA_HOME), raising = False)
+    SG._compile("", "k")
+    assert seen[0] is not None and cpp_extension.CUDA_HOME is None
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_row_ends_place_every_tile_once(seed):
+    """The kernel's block -> (expert, rows) map, over every block of the grid: each row once, no expert mixed."""
+    g = torch.Generator().manual_seed(seed)
+    BM, E = (32, 64, 128)[seed % 3], 12
+    counts = [int(c) for c in torch.randint(0, 5, (E,), generator = g) ** 4]
+    ends = torch.tensor(counts).cumsum(0).tolist()
+    for e_lo, e_hi, M in ((0, E, ends[-1] + 37), (0, E, ends[-1]), (5, 9, ends[-1])):
+        n, start = e_hi - e_lo, lambda e: min(ends[e + e_lo - 1], M) if e + e_lo else 0
+        seen = [0] * M
+        for slot in range(M // BM + n + 1):
+            e = max(i for i in range(n + 1) if (start(i) - start(0)) // BM + i <= slot)
+            stop = start(e + 1) if e < n else M
+            r0 = start(e) + (slot - ((start(e) - start(0)) // BM + e)) * BM
+            for r in range(r0, min(stop, r0 + BM)):
+                seen[r] += e < n or e_lo == 0
+        want = [int(start(0) <= r < start(n) or (e_lo == 0 and e_hi == E)) for r in range(M)]
+        assert [s for s, w in zip(seen, want) if w] == [1] * sum(want)
+
+
+def test_sources_compile_for_sm75():
+    from torch.utils import cpp_extension
+    try:
+        from torch.cuda import _utils
+        _utils._get_gpu_rtc_library()
+    except (ImportError, AttributeError, OSError):
+        pytest.skip("no NVRTC in this torch")
+    home = cpp_extension.CUDA_HOME
+    cpp_extension.CUDA_HOME = home or "/"
+    try:
+        for K, N in ((2048, 768), (2048, 16), (16, 2048)):
+            for source, name in ((SG.gemm_source(SG.gemm_config(512, 8, K, N), True, True), "sm75_gemm"),
+                                 (SG.wgrad_source(SG.wgrad_config(512, 8, K, N), True), "sm75_wgrad")):
+                assert "mma.sync.aligned.m16n8k8" in source
+                assert len(_utils._nvrtc_compile(source, name, "75")[0]) > 1000
+    finally:
+        cpp_extension.CUDA_HOME = home
+
+
+# ---- GPU ----
+
+def _ends(counts, device = "cuda"):
+    return torch.tensor(counts, dtype = torch.int32, device = device).cumsum(0).to(torch.int32)
+
+
+COUNTS = {"even": [64] * 8, "empty_and_one": [0, 1, 130, 0, 0, 7, 1, 0], "skewed": [2000, 3, 0, 1, 5, 0, 64, 65], "none": [0] * 8}
+
+
+def _rel(y, ref):
+    return ((y.double() - ref).norm() / ref.norm().clamp_min(1e-30)).item()
+
+
+@gpu
+@pytest.mark.parametrize("routing", COUNTS)
+@pytest.mark.parametrize("K, N", [(256, 128), (512, 16), (16, 512), (250, 131), (37, 300), (64, 4), (5, 48)])
+@pytest.mark.parametrize("transposed", [True, False])
+@pytest.mark.parametrize("rest", [0, 9])
+def test_forward_backward_parity_with_fp64(routing, K, N, transposed, rest):
+    torch.manual_seed(0)
+    ends, E = _ends(COUNTS[routing]), 8
+    M = int(ends[-1]) + rest
+    base = torch.randn(E, *((N, K) if transposed else (K, N)), device = "cuda", dtype = torch.float16, requires_grad = True)
+    w = base.transpose(-2, -1) if transposed else base
+    x = torch.randn(M, K, device = "cuda", dtype = torch.float16, requires_grad = True)
+    g = torch.randn(M, N, device = "cuda", dtype = torch.float16) * 0.1
+    calls = dict(SG.SM75_CALLS)
+    y = MU._grouped_mm_with_backward_fix(x, w, ends)
+    y.backward(g)
+    assert not M or SG.SM75_CALLS["gemm"] == calls["gemm"] + 2
+    assert SG.SM75_CALLS["fallback"] == calls["fallback"]
+    rows = int(ends[-1])
+    ref = _loop(x.detach().double(), w.detach().double(), ends)
+    refx = _loop(g.double(), w.detach().double().transpose(-2, -1), ends)
+    refw, loopw, start = torch.zeros(E, K, N, device = "cuda", dtype = torch.float64), torch.zeros(E, K, N, device = "cuda"), 0
+    for e, end in enumerate(ends.tolist()):
+        refw[e] = x[start:end].detach().double().T @ g[start:end].double()
+        loopw[e] = x[start:end].detach().T @ g[start:end]
+        start = end
+    gw = base.grad.transpose(-2, -1) if transposed else base.grad
+    for got, want, loop in (
+        (y.detach(), ref, _loop(x.detach(), w.detach(), ends)),
+        (x.grad, refx, _loop(g, w.detach().transpose(-2, -1), ends)),
+        (gw, refw, loopw),
+    ):
+        assert got.dtype == torch.float16 and got.shape == want.shape
+        assert _rel(got, want) <= 1.05 * _rel(loop, want) + 1e-7
+    assert not y[rows:].any() and not x.grad[rows:].any()
+
+
+@gpu
+def test_fp16_overflow_matches_the_loop():
+    # Partial sums pass 65504 and come back: fp32 accumulation keeps them finite; a total above it is inf as in the loop.
+    x = torch.full((40, 64), 200.0, device = "cuda", dtype = torch.float16)
+    w = torch.full((2, 64, 32), 100.0, device = "cuda", dtype = torch.float16)
+    w[0, 32:] = -100.0
+    ends = _ends([17, 23])
+    y = MU._grouped_mm_with_backward_fix(x, w, ends)
+    assert torch.equal(y, _loop(x, w, ends)) and not y[:17].any() and y[17:].isinf().all()
+
+
+@gpu
+def test_no_host_read_and_kill_switch(monkeypatch):
+    x, w, ends = torch.randn(512, 256, device = "cuda", dtype = torch.float16), \
+        torch.randn(8, 256, 128, device = "cuda", dtype = torch.float16), _ends(COUNTS["even"])
+    MU._grouped_mm_with_backward_fix(x, w, ends)
+    before, syncs = SG.SM75_CALLS["gemm"], sum(MU.grouped_mm_sync_calls().values())
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        y = MU._grouped_mm_with_backward_fix(x, w, ends)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    assert SG.SM75_CALLS["gemm"] == before + 1 and sum(MU.grouped_mm_sync_calls().values()) == syncs
+    monkeypatch.setenv("UNSLOTH_MOE_SM75_GROUPED", "0")
+    loop = MU._grouped_mm_with_backward_fix(x, w, ends)
+    assert SG.SM75_CALLS["gemm"] == before + 1
+    assert torch.allclose(y.float(), loop.float(), atol = 0.1)
+
+
+@gpu
+def test_torch_compile_forward_and_backward():
+    def f(x, w, ends):
+        return MU._grouped_mm_with_backward_fix(x, w, ends) * 2
+    compiled = torch.compile(f, fullgraph = True)
+    for counts in (COUNTS["even"], COUNTS["skewed"]):
+        ends = _ends(counts)
+        outs = []
+        w0 = torch.randn(8, 128, 256, device = "cuda", dtype = torch.float16)
+        x0 = torch.randn(int(ends[-1]), 256, device = "cuda", dtype = torch.float16)
+        for fn in (f, compiled):
+            x, w = x0.clone().requires_grad_(), w0.clone().requires_grad_()
+            before = SG.SM75_CALLS["gemm"]
+            y = fn(x, w.transpose(-2, -1), ends)
+            y.float().square().mean().backward()
+            assert SG.SM75_CALLS["gemm"] == before + 2
+            outs.append((y.detach(), x.grad, w.grad))
+        assert all(torch.equal(a, b) for a, b in zip(*outs))
+
+
+@gpu
+def test_gradient_checkpointing():
+    x0, w, ends = torch.randn(512, 256, device = "cuda", dtype = torch.float16), \
+        torch.randn(8, 128, 256, device = "cuda", dtype = torch.float16, requires_grad = True), _ends(COUNTS["even"])
+    grads = []
+    for reentrant in (None, True, False):
+        x = x0.clone().requires_grad_()
+        run = lambda t: MU._grouped_mm_with_backward_fix(t, w.transpose(-2, -1), ends)
+        y = run(x) if reentrant is None else torch.utils.checkpoint.checkpoint(run, x, use_reentrant = reentrant)
+        grads.append(torch.autograd.grad(y.float().square().mean(), x)[0] if reentrant is not True else
+                     (y.float().square().mean().backward(), x.grad)[1])
+    assert torch.equal(grads[0], grads[1]) and torch.equal(grads[0], grads[2])
+
+
+@gpu
+def test_cuda_graph_capture():
+    x, w, ends = torch.randn(512, 256, device = "cuda", dtype = torch.float16), \
+        torch.randn(8, 256, 128, device = "cuda", dtype = torch.float16), _ends(COUNTS["even"])
+    want = MU._grouped_mm_with_backward_fix(x, w, ends)
+    assert not MU.grouped_mm_backend_reads_host_offsets(x, w)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        y = MU._grouped_mm_with_backward_fix(x, w, ends)
+    graph.replay()
+    assert torch.equal(y, want)
+    # A kernel that is not loaded yet is not loaded inside a capture: the call declines.
+    odd = torch.randn(512, 250, device = "cuda", dtype = torch.float16)
+    SG._KERNELS.clear()
+    before = SG.SM75_CALLS["fallback"]
+    with torch.cuda.graph(torch.cuda.CUDAGraph()):
+        assert SG.sm75_mm_or_none(odd, w[:, :250].contiguous(), ends) is None
+    assert SG.SM75_CALLS["fallback"] == before + 1 and SG._OFF_REASON is None
+
+
+@gpu
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason = "needs two GPUs")
+def test_second_gpu_while_the_first_is_current():
+    torch.cuda.set_device(0)
+    x = torch.randn(512, 256, device = "cuda:1", dtype = torch.float16, requires_grad = True)
+    w, ends = torch.randn(8, 256, 128, device = "cuda:1", dtype = torch.float16), _ends(COUNTS["even"], "cuda:1")
+    before = SG.SM75_CALLS["gemm"]
+    y = MU._grouped_mm_with_backward_fix(x, w, ends)
+    y.float().square().sum().backward()
+    assert SG.SM75_CALLS["gemm"] == before + 2 and SG._OFF_REASON is None and torch.cuda.current_device() == 0
+    assert _rel(y.detach(), _loop(x.detach().double(), w.double(), ends)) < 1e-3
+
+
+@gpu
+@pytest.mark.parametrize("out_dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize("window", [(0, 8), (2, 5)])
+def test_gpt_oss_epilogue_matches_the_loop(monkeypatch, out_dtype, window):
+    """grouped_gemm's windows, fp32 output, bias and per-row scale: same operands through both paths."""
+    lo, hi = window
+    counts = torch.tensor(COUNTS["skewed"], dtype = torch.int32, device = "cuda")
+    M, K, N = int(counts.sum()), 120, 144
+    x = torch.randn(M, K, device = "cuda") * 100
+    w = torch.randn(hi - lo, N, K, device = "cuda", dtype = torch.float16)
+    bias = torch.randn(8, N, device = "cuda")
+    def run(**kw):
+        out = torch.full((M, N), 7.0, dtype = out_dtype, device = "cuda")
+        MG.grouped_gemm(x, w, counts, out_dtype, b_trans = True, e_lo = lo, e_hi = hi, num_experts = 8, out = out, **kw)
+        return out
+    for kw in (dict(bias = bias), dict(row_scale = 2.0 ** torch.randint(-4, 4, (M,), device = "cuda").float()), {}):
+        before = SG.SM75_CALLS["gemm"]
+        got = run(**kw)
+        assert SG.SM75_CALLS["gemm"] == before + 1
+        monkeypatch.setenv("UNSLOTH_MOE_SM75_GROUPED", "0")
+        want = run(**kw)
+        monkeypatch.delenv("UNSLOTH_MOE_SM75_GROUPED")
+        assert SG.SM75_CALLS["gemm"] == before + 1
+        assert (got.double() - want.double()).norm() <= 2e-3 * want.double().norm()
+        rows = counts.cumsum(0)
+        outside = torch.ones(M, dtype = torch.bool, device = "cuda")
+        outside[(rows[lo - 1] if lo else 0):rows[hi - 1]] = False
+        assert (got[outside] == 7).all()
