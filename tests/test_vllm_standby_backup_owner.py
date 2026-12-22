@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""vLLM > 0.35 frees a sleeping allocation's host backup with cudaFreeHost. Standby must give it a backup vLLM
-allocated: freeing torch's pinned memory that way leaves torch handing out an unmapped block (segfault)."""
-
 import dataclasses
 import sys
 import types
@@ -29,7 +26,7 @@ import torch
 def vllm_utils():
     try:
         import unsloth_zoo.vllm_utils as m
-    except Exception as e:  # no accelerator on this host
+    except Exception as e:
         pytest.skip(f"unsloth_zoo.vllm_utils unavailable: {e}")
     return m
 
@@ -43,8 +40,6 @@ class _Data:
 
 
 class _Host:
-    """Stand-in for cudaHostAlloc / cudaFreeHost: knows which blocks it allocated."""
-
     def __init__(self):
         self.owned, self.created, self.freed_foreign = {}, 0, 0
 
@@ -60,7 +55,6 @@ class _Host:
 
 
 def _install(vllm_utils, monkeypatch, vllm):
-    """vllm: "0.33" (no backup calls), "0.35" (own backups, host registered), "main" (own backups, cudaFreeHost)."""
     for key in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
         monkeypatch.delenv(key, raising = False)
     host, copies = _Host(), []
@@ -143,7 +137,7 @@ def test_stale_backup_is_not_restored(vllm_utils, monkeypatch):
     alloc.sleep(TAGS)
     alloc.wake_up()
     del copies[:]
-    alloc.sleep(("weights",))  # runtime is discarded this time
+    alloc.sleep(("weights",))
     alloc.wake_up()
     assert copies == [] and not host.owned and host.freed_foreign == 0
 
