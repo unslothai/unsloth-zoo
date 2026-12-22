@@ -6020,9 +6020,9 @@ def _tokenizer_model_differs(path, tokenizer):
         pieces = SentencePieceProcessor(model_file = os.fspath(path))
         ids = list(range(pieces.vocab_size()))
         added = tokenizer.added_tokens_decoder  # get_chat_template renames these in place.
-        wrong = sum(a != b and i not in added
-                    for i, a, b in zip(ids, tokenizer.convert_ids_to_tokens(ids), pieces.id_to_piece(ids)))
-        return wrong > len(ids) // 100  # Gemma 2 stores one byte piece differently.
+        # Gemma 2's tokenizer.json spells one byte piece as a literal tab.
+        return any(a != b and i not in added and not byte for i, a, b, byte in zip(
+            ids, tokenizer.convert_ids_to_tokens(ids), pieces.id_to_piece(ids), pieces.is_byte(ids)))
     except Exception:
         return False
 
