@@ -13,7 +13,7 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""patch_function skips a patch whose parameters differ from the original's; transformers 5.28 renamed Gemma3RMSNorm's `x` to `hidden_states` and added `source_key` to HfQuantizer.get_new_dtype."""
+"""transformers 5.28 renamed Gemma3RMSNorm's `x` to `hidden_states` and added `source_key` to HfQuantizer.get_new_dtype."""
 import inspect
 import types
 
@@ -80,7 +80,6 @@ def test_gemma3_rms_norm_is_patched_under_either_name(norm_cls, monkeypatch, for
     x = torch.randn(2, 3, 16).to(dtype) * 100
     out = norm(**{names[1]: x})
     assert out.dtype == dtype and out.shape == x.shape
-    # The compiled kernel may round the last bit differently.
     torch.testing.assert_close(out, _expected(x, norm.weight, norm.eps).to(dtype), rtol = 2e-2, atol = 1e-2)
 
 
@@ -125,7 +124,6 @@ def test_prequantized_plain_weights_keep_the_planned_dtype(new):
 
 
 class _InlinedNorm(torch.nn.Module):
-    """Gemma 3n / 4 RMSNorm of transformers 5.28: no `_norm` method."""
     def __init__(self, with_scale):
         super().__init__()
         self.variance_epsilon, self.with_scale = 1e-6, with_scale

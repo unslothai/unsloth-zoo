@@ -701,7 +701,7 @@ def _match_gemma3_norm_param(norm_cls, _gemma3_rms_norm_forward):
     """transformers 5.28 renamed Gemma3RMSNorm.forward's `x` to `hidden_states`; patch_function refuses another name."""
     if "hidden_states" not in inspect.signature(norm_cls.forward).parameters:
         return _gemma3_rms_norm_forward
-    # Compiled cache copies this source: publish the closure under its name; keep transformers' signature verbatim.
+    # Compiled cache copies this source, so publish the closure under its name.
     publish_to_modeling_module(
         sys.modules[norm_cls.__module__], _gemma3_rms_norm_forward = _gemma3_rms_norm_forward
     )
