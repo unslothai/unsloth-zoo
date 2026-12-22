@@ -1114,28 +1114,32 @@ def test_cpu_sentencepiece_falls_back_to_the_base_model(monkeypatch, tmp_path, n
 
 def _sentencepiece_pair(folder, words):
     """A real tokenizer.model in `folder` and the fast tokenizer holding the same vocabulary."""
-    import io
-    import sentencepiece as spm
     from tokenizers import Tokenizer, models
     from transformers import PreTrainedTokenizerFast
+    from transformers.convert_slow_tokenizer import import_protobuf
 
-    buffer = io.BytesIO()
-    spm.SentencePieceTrainer.train(sentence_iterator = iter(words * 20), model_writer = buffer, vocab_size = 20,
-                                   model_type = "bpe", hard_vocab_limit = False, minloglevel = 2)
+    proto = import_protobuf().ModelProto()
+    vocab = {word: i for i, word in enumerate(["<unk>", *words])}
+    for word in vocab:
+        proto.pieces.add(piece = word, score = 0.0)
     folder.mkdir()
-    (folder / "tokenizer.model").write_bytes(buffer.getvalue())
-    pieces = spm.SentencePieceProcessor(model_proto = buffer.getvalue())
-    vocab = {pieces.id_to_piece(i): i for i in range(pieces.vocab_size())}
+    (folder / "tokenizer.model").write_bytes(proto.SerializeToString())
     tokenizer = PreTrainedTokenizerFast(
         tokenizer_object = Tokenizer(models.BPE(vocab = vocab, merges = [], unk_token = "<unk>", byte_fallback = True)))
     tokenizer.name_or_path = str(folder)
-    return buffer.getvalue(), tokenizer
+    return proto.SerializeToString(), tokenizer
 
 
-def test_cpu_sentencepiece_reused_folder_and_foreign_base(monkeypatch, tmp_path):
+@pytest.mark.parametrize("blocked", [False, True])
+def test_cpu_sentencepiece_reused_folder_and_foreign_base(monkeypatch, tmp_path, blocked):
+    import sys
+
+    if blocked:  # As unsloth does on Windows.
+        monkeypatch.setitem(sys.modules, "sentencepiece", None)
+        monkeypatch.setattr("transformers.convert_slow_tokenizer.is_sentencepiece_available", lambda: False)
     loader, model, _ = _stub_gguf_export(monkeypatch, tmp_path)
-    first, first_tokenizer = _sentencepiece_pair(tmp_path / "first", ["hello world", "held low"])
-    second, second_tokenizer = _sentencepiece_pair(tmp_path / "second", ["quick brown fox", "jumps"])
+    first, first_tokenizer = _sentencepiece_pair(tmp_path / "first", ["a", "b", "c"])
+    second, second_tokenizer = _sentencepiece_pair(tmp_path / "second", ["b", "a", "c"])
     out = tmp_path / "out"
     saved = lambda: (out / "tokenizer.model").read_bytes() if (out / "tokenizer.model").is_file() else None
 

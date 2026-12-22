@@ -6016,13 +6016,15 @@ def _find_tokenizer_model(source, options, token, sentencepiece):
 def _tokenizer_model_differs(path, tokenizer):
     """True only when the pieces are readable and are not this tokenizer's vocabulary."""
     try:
-        from sentencepiece import SentencePieceProcessor
-        pieces = SentencePieceProcessor(model_file = os.fspath(path))
-        ids = list(range(pieces.vocab_size()))
+        # Protobuf, not sentencepiece: unsloth blocks that import on Windows.
+        from transformers.convert_slow_tokenizer import import_protobuf
+        proto = import_protobuf().ModelProto()
+        proto.ParseFromString(Path(path).read_bytes())
+        ids = list(range(len(proto.pieces)))
         added = tokenizer.added_tokens_decoder  # get_chat_template renames these in place.
         # Gemma 2's tokenizer.json spells one byte piece as a literal tab.
-        return any(a != b and i not in added and not byte for i, a, b, byte in zip(
-            ids, tokenizer.convert_ids_to_tokens(ids), pieces.id_to_piece(ids), pieces.is_byte(ids)))
+        return any(token != p.piece and i not in added and p.type != p.BYTE
+                   for i, token, p in zip(ids, tokenizer.convert_ids_to_tokens(ids), proto.pieces))
     except Exception:
         return False
 
