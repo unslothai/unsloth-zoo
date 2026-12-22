@@ -15,6 +15,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import inspect
+import itertools
 import types
 
 import pytest
@@ -286,6 +287,9 @@ def test_decode_steps_never_reach_the_stream_routing(monkeypatch):
     assert fs.flash_attention_with_sink_or_none(_attn_stub(), q, kv, kv, _padded_mask(9)) is None
 
 
+_PROBE_IDS = itertools.count()
+
+
 def _flex_modules_on_cpu(monkeypatch):
     """Fresh copies of flex_attention.utils / attention_sink loaded on a CPU host (utils reads every GPU's memory at
     import, and with no GPU the shared modules turn flex off)."""
@@ -299,7 +303,8 @@ def _flex_modules_on_cpu(monkeypatch):
         importlib.import_module("torch.nn.attention.flex_attention")
     except Exception:
         pytest.skip("FlexAttention needs torch 2.5+")
-    package = "unsloth_zoo.flex_attention._cpu_probe"
+    # A new name per probe: Dynamo caches modules by name, so torch 2.16 would trace an earlier probe's copy.
+    package = f"unsloth_zoo.flex_attention._cpu_probe_{next(_PROBE_IDS)}"
     pkg = types.ModuleType(package)
     pkg.__path__ = [os.path.dirname(FA.__file__)]
     names = [package, package + ".utils", package + ".attention_sink"]
