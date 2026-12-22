@@ -3836,6 +3836,26 @@ def _apply_branding_patch_to_base(conv_base_path):
 pass
 
 
+_GRANITE_ATTENTION_PATTERN = re.compile(rb"""\btyp == (["'])attention\1""")
+
+
+def _patch_granite_layer_types(llama_cpp_dir):
+    """Let conversion/granite.py read transformers 5's layer_types name "full_attention" as an attention layer.
+    Without it every Granite 4 / Bamba layer counts as Mamba. Returns 'applied' / 'already-applied' / 'pattern-missing'."""
+    path = os.path.join(llama_cpp_dir, "conversion", "granite.py")
+    try:
+        with open(path, "rb") as f:
+            content = f.read()
+        new_content, n = _GRANITE_ATTENTION_PATTERN.subn(b'typ in ("attention", "full_attention")', content)
+        if n == 0:
+            return "already-applied" if b"full_attention" in content else "pattern-missing"
+        _atomic_write_bytes(path, new_content)
+    except OSError:
+        return "pattern-missing"
+    return "applied"
+pass
+
+
 _NUM_EXPERTS_PATTERN = re.compile(
     rb'^([ \t]*)n_experts = self\.hparams\[(["\'])num_experts\2\]'
     rb'([ \t]*(?:\#[^\r\n]*)?)(\r?\n|$)',
@@ -4863,6 +4883,9 @@ def _download_convert_hf_to_gguf_cached(
             logger.error(f"Unsloth: Error applying Qwen2MoE num_experts patch: {e}", exc_info=True)
             raise
         _patch_stages.append(("Qwen2MoE num_experts alias", patched_content))
+
+        if _layout == "package" and _patch_granite_layer_types(_llama_cpp_dir) == "applied":
+            logger.info("Unsloth: Granite hybrid layer_types patch applied to conversion/granite.py.")
 
         # Patch 4: architectures whose converter reads the checkpoint's own config.json keys.
         try:
