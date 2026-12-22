@@ -1288,14 +1288,12 @@ def _blend_checkpoint_routing(top_k_index, top_k_weights, index, weights):
     return weights + torch.where(same_set, delta, torch.zeros_like(delta))
 
 
-# True only around a compiled call no checkpoint will replay (moe_routing_op_unused): the trace leaves the routing op
-# out, which is the identity there. The op runs on the host, so with it a block records one CUDA graph more.
+# True only around a compiled call no checkpoint will replay: the trace then omits the routing op.
 MOE_ROUTING_OP_UNUSED = [False]
 
 
 def moe_routing_op_unused():
-    """No checkpoint frame is active for this grad-mode call, so nothing stores or replays its routing.
-    False on torch < 2.8, which cannot tell its own non-reentrant checkpoint."""
+    """False on torch < 2.8, which cannot tell its own non-reentrant checkpoint."""
     return (
         torch.is_grad_enabled()
         and hasattr(torch._C._autograd, "_top_saved_tensors_default_hooks")

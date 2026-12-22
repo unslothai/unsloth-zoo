@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""The MoE routing op leaves a compiled trace only while MOE_ROUTING_OP_UNUSED is set, which no code here sets."""
 import pytest
 import torch
 import torch.utils.checkpoint as ck
@@ -16,7 +15,6 @@ class _Routed(torch.nn.Module):
 
 def _inputs():
     logits = torch.rand(6, 4, requires_grad = True)
-    # Distinct ids, as top-k gives.
     return logits, logits.detach().topk(2, dim = -1).indices, torch.rand(6, 2, requires_grad = True)
 
 
@@ -28,7 +26,6 @@ def flag():
 
 @pytest.fixture
 def compiled():
-    """The compiled module and, for every call, how many routing ops the graph it ran holds."""
     traced, ran = [], []
 
     def backend(gm, example_inputs):
@@ -54,7 +51,7 @@ def test_the_flag_selects_a_trace_without_the_op(flag, compiled):
     flag[0] = True
     got = torch.autograd.grad(fn(logits, index, weights).sum(), (logits, weights))
     assert traced == [2, 0] and all(map(torch.equal, got, want))
-    # A later call that needs the op gets it back: the flag is part of what the compiled code checks.
+    # The flag is a compile guard: flipping it back reuses the trace that holds the op.
     flag[0] = False
     fn(logits, index, weights)
     assert traced == [2, 0] and ran == [2, 0, 2]
@@ -69,7 +66,6 @@ def test_a_no_grad_trace_keeps_the_op(flag, compiled):
 
 
 def test_unused_only_in_a_grad_call_without_a_checkpoint():
-    # torch < 2.8 cannot tell its non-reentrant checkpoint: never unused there.
     assert gc.moe_routing_op_unused() is hasattr(torch._C._autograd, "_top_saved_tensors_default_hooks")
     with torch.no_grad():
         assert not gc.moe_routing_op_unused()
@@ -78,7 +74,7 @@ def test_unused_only_in_a_grad_call_without_a_checkpoint():
         lambda x: inside.append(gc.moe_routing_op_unused()) or x * x,
         torch.rand(2, requires_grad = True), use_reentrant = False,
     ).sum().backward()
-    assert inside == [False, False]   # the forward and its recompute
+    assert inside == [False, False]
 
 
 def test_unused_is_false_in_an_unsloth_checkpoint_replay():
