@@ -570,6 +570,7 @@ from .utils import (
     _restore_mlx_rng_key,
     _compile_state_snapshot,
     _restore_compile_state,
+    recompute_in_backward,
     iterate_vlm_training_batches,
     normalize_mlx_chat_template,
     normalize_vlm_processor_chat_template,
@@ -6995,26 +6996,7 @@ class MLXTrainer:
             and not gradient_checkpointing_applied(model)
         )
 
-        def _recomputing(fn, captured):
-            if not _compile_recompute:
-                return fn
-
-            def call(*args, **kwargs):
-                nonlocal _compile_recompute
-                # mlx reads the setting whenever a call (re)traces.
-                if _compile_recompute:
-                    rng_before, captured_before = _mlx_rng_key(), _compile_state_snapshot(captured)
-                    try:
-                        with mx.config.scoped_update(MLX_COMPILE_RECOMPUTE=1):
-                            return fn(*args, **kwargs)
-                    except IndexError as e:
-                        # mlx 0.33.0 fails on an output that is a stop_gradient of a recomputed value (ml-explore/mlx#5186).
-                        _main_print(f"Unsloth: MLX_COMPILE_RECOMPUTE failed ({e}); compiling without it.")
-                        _restore_mlx_rng_key(rng_before)
-                        _restore_compile_state(captured_before)
-                        _compile_recompute = False
-                return fn(*args, **kwargs)
-            return call
+        _recomputing = recompute_in_backward if _compile_recompute else (lambda fn, captured: fn)
 
         if _use_compile:
             _uncompiled_step_fn = step_fn

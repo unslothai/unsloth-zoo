@@ -11132,6 +11132,29 @@ def _restore_compile_state(snapshot):
             list.__setitem__(node, slice(None), contents)
 
 
+def recompute_in_backward(fn, captured):
+    """Run a compiled step whose captured state is `captured` with mlx 0.33's MLX_COMPILE_RECOMPUTE pass, dropping the
+    pass if it raises."""
+    enabled = True
+
+    def call(*args, **kwargs):
+        nonlocal enabled
+        # mlx reads the setting whenever a call (re)traces.
+        if enabled:
+            rng_before, captured_before = _mlx_rng_key(), _compile_state_snapshot(captured)
+            try:
+                with mx.config.scoped_update(MLX_COMPILE_RECOMPUTE=1):
+                    return fn(*args, **kwargs)
+            except IndexError as e:
+                # mlx 0.33.0 fails on an output that is a stop_gradient of a recomputed value (ml-explore/mlx#5186).
+                warnings.warn(f"Unsloth: MLX_COMPILE_RECOMPUTE failed ({e}); compiling without it.", RuntimeWarning)
+                _restore_mlx_rng_key(rng_before)
+                _restore_compile_state(captured_before)
+                enabled = False
+        return fn(*args, **kwargs)
+    return call
+
+
 @contextlib.contextmanager
 def _preserved_preprocessing_rng():
     """Restore process-global RNG state after the block, so the descriptor survey's augmenting processor does not shift
