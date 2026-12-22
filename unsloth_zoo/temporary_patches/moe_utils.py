@@ -2363,10 +2363,14 @@ def _mxfp4_layout_transpose(param, proj_type, hidden_dim, model_type, transposed
     return None
 
 
+# Fused MXFP4 GEMM auto cutoff, rows per expert, per capability: dequantize + grouped GEMM from here on. Whole
+# gpt-oss-20b LoRA steps: RTX 5090 (sm_120); RTX 4090 (sm_89: 17% faster at 320 rows, 5% at 384, 2% slower at 448).
+# Other cards keep the B200 kernel timing.
+_MXFP4_AUTO_MAX_ROWS = {(12, 0): 768, (8, 9): 384}
+
+
 def _mxfp4_default_max_rows(capability):
-    """Fused MXFP4 GEMM auto cutoff, rows per expert: dequant + cuBLAS wins from 192 on B200, from 768 on sm_120
-    (measured on RTX 5090 only; sm_121 unmeasured)."""
-    return 768 if tuple(capability) == (12, 0) else 192
+    return _MXFP4_AUTO_MAX_ROWS.get(tuple(capability), 192)
 
 
 @_assume_constant_result
@@ -2390,8 +2394,8 @@ def _mxfp4_fused_max_rows(device):
 
 
 def _mxfp4_fused_enabled(param, dtype, rows = None) -> bool:
-    """UNSLOTH_MXFP4_FUSED_GEMM: auto fuses below UNSLOTH_MXFP4_FUSED_MAX_ROWS rows per expert (192, 768 on
-    sm_120: _mxfp4_default_max_rows); 1 always, dequant never, 0 never plus legacy decode path."""
+    """UNSLOTH_MXFP4_FUSED_GEMM: auto fuses below UNSLOTH_MXFP4_FUSED_MAX_ROWS rows per expert (192 unless
+    _MXFP4_AUTO_MAX_ROWS has the card); 1 always, dequant never, 0 never plus legacy decode path."""
     if dtype != torch.bfloat16 or param.device.type != "cuda":
         return False
     mode = os.environ.get("UNSLOTH_MXFP4_FUSED_GEMM", "auto")

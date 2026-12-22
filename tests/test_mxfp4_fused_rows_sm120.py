@@ -2,7 +2,7 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Auto cutoff for the fused MXFP4 expert GEMM: 768 rows per expert on sm_120, 192 elsewhere (no GPU needed)."""
+"""Auto cutoff for the fused MXFP4 expert GEMM: 768 rows per expert on sm_120, 384 on sm_89, 192 elsewhere (no GPU needed)."""
 
 import os
 import subprocess
@@ -44,12 +44,17 @@ def test_sm120_dequantizes_from_768(arch, rows):
     assert not fused(arch((12, 0)), rows)
 
 
-@pytest.mark.parametrize("capability", [(8, 0), (8, 9), (9, 0), (10, 0), (12, 1)])
+@pytest.mark.parametrize("capability", [(8, 0), (8, 6), (9, 0), (10, 0), (12, 1)])
 def test_other_archs_keep_192(arch, capability):
     param = arch(capability)
     assert fused(param, 191)
     assert not fused(param, 192)
     assert not fused(param, 512)
+
+
+@pytest.mark.parametrize("rows, want", [(128, True), (192, True), (320, True), (383, True), (384, False), (1024, False)])
+def test_sm89_fuses_below_384(arch, rows, want):
+    assert fused(arch((8, 9)), rows) is want
 
 
 def test_rocm_keeps_192(arch):
