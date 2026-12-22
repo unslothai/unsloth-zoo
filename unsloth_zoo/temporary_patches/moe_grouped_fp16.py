@@ -296,14 +296,15 @@ def _host(counts):
     return counts.host() if isinstance(counts, Groups) else [int(c) for c in counts.tolist()]
 
 
-def _sm75(device, backend, *tensors):
-    """moe_grouped_sm75 where auto would run one cuBLAS GEMM per expert on a T4 / RTX 20 and every operand is fp16."""
+def _sm75(device, backend, shape, *tensors):
+    """moe_grouped_sm75 where auto would run one cuBLAS GEMM per expert on a T4 / RTX 20, every operand is fp16 and the
+    kernel is the faster path for ``shape`` = (rows, experts, K, N)."""
     if backend is not None or device.type != "cuda" or _capability(device) != (7, 5) \
             or os.environ.get("UNSLOTH_GPTOSS_FP16_GEMM", "auto") == "cublas" \
             or any(t.dtype != torch.float16 for t in tensors):
         return None
     from unsloth_zoo.temporary_patches import moe_grouped_sm75
-    return moe_grouped_sm75 if moe_grouped_sm75.sm75_on(device.index) else None
+    return moe_grouped_sm75 if moe_grouped_sm75.sm75_on(device.index) and moe_grouped_sm75.sm75_worth(*shape) else None
 
 
 def _row_ends(counts, ends):
@@ -565,7 +566,7 @@ def grouped_gemm(a, b, counts, out_dtype, *, b_trans, e_lo = 0, e_hi = None, num
         ):
             raise ValueError("grouped_gemm: lora / acc_in need backend = 'triton', no row_scale / split, and out")
     if _cublas_backend(a.device, backend):
-        sm75 = _sm75(a.device, backend, b) if a_mode != A_SPLIT and out_dtype in (torch.float16, torch.float32) else None
+        sm75 = _sm75(a.device, backend, (M, E, K, N), b) if a_mode != A_SPLIT and out_dtype in (torch.float16, torch.float32) else None
         if sm75 is not None:
             with torch.autocast(device_type = a.device.type, enabled = False):
                 x = a if a.dtype == b.dtype else (a if row_scale is None else a * row_scale[:, None]).to(b.dtype)
@@ -629,7 +630,7 @@ def grouped_wgrad(g, x, counts, out_dtype, num_experts = None, backend = None, c
         if ends:
             counts = torch.diff(_counts_tensor(counts), prepend = _counts_tensor(counts).new_zeros(1))
         CALLS["wgrad"] += 1
-        sm75 = _sm75(g.device, backend, g, x) if out_dtype == torch.float16 else None
+        sm75 = _sm75(g.device, backend, (M, E, K, N), g, x) if out_dtype == torch.float16 else None
         if sm75 is not None:
             dw = sm75.sm75_wgrad_or_none(g, x, _counts_tensor(counts) if ends else _row_ends(counts, ends))
             if dw is not None:

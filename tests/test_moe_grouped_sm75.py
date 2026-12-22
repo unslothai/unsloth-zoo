@@ -88,6 +88,8 @@ class _Operand:
 @pytest.mark.parametrize("E, K, N, rows", [(128, 2048, 768, 8), (32, 2880, 2880, 1024), (128, 2048, 16, 512), (8, 4096, 14336, 64)])
 def test_every_fp16_expert_shape_is_routed(monkeypatch, E, K, N, rows):
     _card(monkeypatch)
+    if min(K, N) > 32:
+        monkeypatch.setattr(SG, "_BASE_MAX_ROWS", 4096)
     monkeypatch.setattr(MU, "_PLAIN_TENSOR_TYPES", (_Operand,))
     x, w = _Operand((E * rows, K)), _Operand((E, K, N))
     assert MU._triton_grouped_mm_wanted(x, w)
@@ -97,6 +99,18 @@ def test_every_fp16_expert_shape_is_routed(monkeypatch, E, K, N, rows):
     assert not MU._triton_grouped_mm_wanted(x, w)
     monkeypatch.delenv("UNSLOTH_MOE_SM75_GROUPED")
     assert not MU._sm75_grouped_mm_on(_Operand((E * rows, K), torch.bfloat16))
+
+
+def test_base_weights_above_the_row_limit_keep_the_previous_path(monkeypatch):
+    _card(monkeypatch)
+    monkeypatch.setattr(MU, "_PLAIN_TENSOR_TYPES", (_Operand,))
+    monkeypatch.setattr(SG, "_BASE_MAX_ROWS", 16)
+    w = _Operand((64, 2048, 1024))
+    assert MU._triton_grouped_mm_wanted(_Operand((64 * 16, 2048)), w)
+    assert not MU._triton_grouped_mm_wanted(_Operand((64 * 16 + 1, 2048)), w)
+    assert MU._triton_grouped_mm_wanted(_Operand((64 * 4096, 2048)), _Operand((64, 2048, 16)))
+    monkeypatch.setenv("UNSLOTH_MOE_SM75_GROUPED", "force")
+    assert MU._triton_grouped_mm_wanted(_Operand((64 * 4096, 2048)), w)
 
 
 def _loop(x, w, ends):
@@ -184,6 +198,13 @@ def test_sources_compile_for_sm75():
 
 # ---- GPU ----
 
+@pytest.fixture
+def _force(monkeypatch):
+    monkeypatch.setenv("UNSLOTH_MOE_SM75_GROUPED", "force")
+
+
+force = pytest.mark.usefixtures("_force")
+
 def _ends(counts, device = "cuda"):
     return torch.tensor(counts, dtype = torch.int32, device = device).cumsum(0).to(torch.int32)
 
@@ -196,6 +217,7 @@ def _rel(y, ref):
 
 
 @gpu
+@force
 @pytest.mark.parametrize("routing", COUNTS)
 @pytest.mark.parametrize("K, N", [(256, 128), (512, 16), (16, 512), (250, 131), (37, 300), (64, 4), (5, 48)])
 @pytest.mark.parametrize("transposed", [True, False])
@@ -233,6 +255,7 @@ def test_forward_backward_parity_with_fp64(routing, K, N, transposed, rest):
 
 
 @gpu
+@force
 def test_fp16_overflow_matches_the_loop():
     # Partial sums pass 65504 and come back: fp32 accumulation keeps them finite; a total above it is inf as in the loop.
     x = torch.full((40, 64), 200.0, device = "cuda", dtype = torch.float16)
@@ -244,6 +267,7 @@ def test_fp16_overflow_matches_the_loop():
 
 
 @gpu
+@force
 def test_no_host_read_and_kill_switch(monkeypatch):
     x, w, ends = torch.randn(512, 256, device = "cuda", dtype = torch.float16), \
         torch.randn(8, 256, 128, device = "cuda", dtype = torch.float16), _ends(COUNTS["even"])
@@ -262,6 +286,7 @@ def test_no_host_read_and_kill_switch(monkeypatch):
 
 
 @gpu
+@force
 def test_torch_compile_forward_and_backward():
     def f(x, w, ends):
         return MU._grouped_mm_with_backward_fix(x, w, ends) * 2
@@ -282,6 +307,7 @@ def test_torch_compile_forward_and_backward():
 
 
 @gpu
+@force
 def test_gradient_checkpointing():
     x0, w, ends = torch.randn(512, 256, device = "cuda", dtype = torch.float16), \
         torch.randn(8, 128, 256, device = "cuda", dtype = torch.float16, requires_grad = True), _ends(COUNTS["even"])
@@ -296,6 +322,7 @@ def test_gradient_checkpointing():
 
 
 @gpu
+@force
 def test_cuda_graph_capture():
     x, w, ends = torch.randn(512, 256, device = "cuda", dtype = torch.float16), \
         torch.randn(8, 256, 128, device = "cuda", dtype = torch.float16), _ends(COUNTS["even"])
@@ -316,6 +343,7 @@ def test_cuda_graph_capture():
 
 
 @gpu
+@force
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason = "needs two GPUs")
 def test_second_gpu_while_the_first_is_current():
     torch.cuda.set_device(0)
@@ -329,6 +357,7 @@ def test_second_gpu_while_the_first_is_current():
 
 
 @gpu
+@force
 @pytest.mark.parametrize("out_dtype", [torch.float16, torch.float32])
 @pytest.mark.parametrize("window", [(0, 8), (2, 5)])
 def test_gpt_oss_epilogue_matches_the_loop(monkeypatch, out_dtype, window):
@@ -349,7 +378,7 @@ def test_gpt_oss_epilogue_matches_the_loop(monkeypatch, out_dtype, window):
         assert SG.SM75_CALLS["gemm"] == before + 1
         monkeypatch.setenv("UNSLOTH_MOE_SM75_GROUPED", "0")
         want = run(**kw)
-        monkeypatch.delenv("UNSLOTH_MOE_SM75_GROUPED")
+        monkeypatch.setenv("UNSLOTH_MOE_SM75_GROUPED", "force")
         assert SG.SM75_CALLS["gemm"] == before + 1
         assert (got.double() - want.double()).norm() <= 2e-3 * want.double().norm()
         rows = counts.cumsum(0)

@@ -27,7 +27,7 @@ import threading
 
 import torch
 
-__all__ = ["sm75_on", "sm75_ready", "sm75_mm_or_none", "sm75_wgrad_or_none", "SM75_CALLS"]
+__all__ = ["sm75_on", "sm75_worth", "sm75_ready", "sm75_mm_or_none", "sm75_wgrad_or_none", "SM75_CALLS"]
 
 # Launches of each kernel; "fallback" counts calls that kept the previous path (a failure, or an unprepared capture).
 SM75_CALLS = {"gemm": 0, "wgrad": 0, "fallback": 0}
@@ -96,7 +96,9 @@ _GEMM_SOURCE = r"""
 #define A_PER ((A_UNITS + NT - 1) / NT)
 #define B_PER ((B_UNITS + NT - 1) / NT)
 #define IN_UNITS (2 * (A_UNITS + B_UNITS))
-#define S_UNITS (IN_UNITS > BM * NU ? IN_UNITS : BM * NU)
+// The outputs leave through the memory of the tiles, in as many row bands as they need to fit.
+#define BANDS ((BM * NU + IN_UNITS - 1) / IN_UNITS)
+#define BAND (BM / BANDS)
 #if OUT32
 typedef float out_t;
 #else
@@ -142,16 +144,23 @@ extern "C" __global__ __launch_bounds__(NT) void sm75_gemm(
     // Row tile t of expert e sits in slot start_e / BM + e + t: those ranges never overlap, so the row ends alone place
     // every tile and no second prefix sum is needed. Slots without rows exit. ``weight`` holds the E experts from e_lo
     // on. With ZERO_REST, expert E stands for the rows past the last end, which are zero as in the per-expert loop.
-    const int ncols = (outer + BN - 1) / BN, slot = blockIdx.x / ncols, n0 = (blockIdx.x % ncols) * BN;
+    const int ncols = (outer + BN - 1) / BN;
     #define START(e) ((e) + e_lo ? min(ends[(e) + e_lo - 1], M) : 0)
-    const int first = START(0);
-    int lo = 0, hi = E;  // last expert whose first slot is <= slot
+    const int first = START(0), at = blockIdx.x / ncols;
+    int lo = 0, hi = E;  // last expert whose first slot is <= at
     while (lo < hi) {
         const int mid = (lo + hi + 1) >> 1;
-        if ((START(mid) - first) / BM + mid <= slot) lo = mid; else hi = mid - 1;
+        if ((START(mid) - first) / BM + mid <= at) lo = mid; else hi = mid - 1;
     }
-    const int e = lo, start = START(e), stop = e < E ? START(e + 1) : M;
-    const int r0 = start + (slot - ((start - first) / BM + e)) * BM, nrows = min(BM, stop - r0);
+    const int e = lo, start = START(e), stop = e < E ? START(e + 1) : M, s0 = (start - first) / BM + e;
+#if BY_COLUMN
+    // The row tiles of one output column run next to each other, so they read the same weights while those are cached.
+    const int slots = (e < E ? (stop - first) / BM + e + 1 : M / BM + E + 1) - s0, id0 = blockIdx.x - s0 * ncols;
+    const int slot = id0 % slots, n0 = (id0 / slots) * BN;
+#else
+    const int slot = at - s0, n0 = (blockIdx.x % ncols) * BN;
+#endif
+    const int r0 = start + slot * BM, nrows = min(BM, stop - r0);
 #if ZERO_REST
     if (nrows <= 0) return;
 #else
@@ -170,7 +179,7 @@ extern "C" __global__ __launch_bounds__(NT) void sm75_gemm(
     const u16* w = weight + (long long)e * w_expert;
 
     // Two stages of both tiles; the outputs reuse the memory after the loop.
-    __shared__ __align__(16) unit S[S_UNITS];
+    __shared__ __align__(16) unit S[IN_UNITS];
     unit* const SA[2] = {S, S + A_UNITS};
     unit* const SB[2] = {S + 2 * A_UNITS, S + 2 * A_UNITS + B_UNITS};
     float c[WM / 16][WN / 8][4];
@@ -257,16 +266,26 @@ extern "C" __global__ __launch_bounds__(NT) void sm75_gemm(
     // The accumulators cross shared memory once, so every store to global memory is a full 16-byte unit.
     u32* sc = (u32*)S;
     #pragma unroll
-    for (int i = 0; i < WM / 16; i++)
+    for (int band = 0; band < BANDS; band++) {
+        const int top = band * BAND;
         #pragma unroll
-        for (int j = 0; j < WN / 8; j++) {
-            const int row = wm * WM + i * 16 + (lane >> 2), col = (wn * WN + j * 8) / 2 + (lane & 3);
-            sc[row * (BN / 2) + col] = F2H(c[i][j][0]) | (F2H(c[i][j][1]) << 16);
-            sc[(row + 8) * (BN / 2) + col] = F2H(c[i][j][2]) | (F2H(c[i][j][3]) << 16);
+        for (int i = 0; i < WM / 16; i++) {
+            const int row = wm * WM + i * 16 + (lane >> 2) - top;
+            if (wm * WM + i * 16 < top || wm * WM + i * 16 >= top + BAND) continue;
+            #pragma unroll
+            for (int j = 0; j < WN / 8; j++) {
+                const int col = (wn * WN + j * 8) / 2 + (lane & 3);
+                sc[row * (BN / 2) + col] = F2H(c[i][j][0]) | (F2H(c[i][j][1]) << 16);
+                sc[(row + 8) * (BN / 2) + col] = F2H(c[i][j][2]) | (F2H(c[i][j][3]) << 16);
+            }
         }
-    __syncthreads();
-    for (int id = tid; id < BM * NU; id += NT)
-        if (id / NU < nrows) store(o + (long long)(id / NU) * out_stride + (id % NU) * 8, S[id], outer - n0 - (id % NU) * 8);
+        __syncthreads();
+        for (int id = tid; id < BAND * NU; id += NT) {
+            const int row = top + id / NU;
+            if (row < nrows) store(o + (long long)row * out_stride + (id % NU) * 8, S[id], outer - n0 - (id % NU) * 8);
+        }
+        if (band + 1 < BANDS) __syncthreads();
+    }
 #endif
 }
 """
@@ -337,7 +356,9 @@ extern "C" __global__ __launch_bounds__(NT) void sm75_wgrad(
                 #pragma unroll
                 for (int i = 0; i < WM / 32; i++) ldmt4(a + 4 * i, pa + 16 * swz<MU>(row, (wm * WM + i * 32) / 8 + (lane >> 3)));
 #else
-                if (lane < 16) ldmt2(a, pa + 16 * swz<MU>(row, wm * WM / 8 + (lane >> 3))); else ldmt2(a, pa);
+                // One ldmatrix for the whole warp: lanes 16 to 31 pass an unused address. ".aligned" in a branch that only
+                // some lanes take hangs the GPU.
+                ldmt2(a, lane < 16 ? pa + 16 * swz<MU>(row, wm * WM / 8 + (lane >> 3)) : pa);
 #endif
 #if WN >= 32
                 #pragma unroll
@@ -380,9 +401,9 @@ def _defines(config, **more):
     return "".join(f"#define {n} {int(v)}\n" for n, v in (*zip(names, config), *more.items()))
 
 
-def gemm_source(config, trans_b, aligned, out32 = False, bias = False, row_scale = False, zero_rest = True):
+def gemm_source(config, trans_b, aligned, out32 = False, bias = False, row_scale = False, zero_rest = True, by_column = True):
     return _defines(config, TRANS_B = trans_b, ALIGNED = aligned, OUT32 = out32, BIAS = bias, ROW_SCALE = row_scale,
-                    ZERO_REST = zero_rest) + _COMMON_SOURCE + _GEMM_SOURCE
+                    ZERO_REST = zero_rest, BY_COLUMN = by_column) + _COMMON_SOURCE + _GEMM_SOURCE
 
 
 def wgrad_source(config, aligned):
@@ -470,7 +491,7 @@ def sm75_grouped_mm(inputs, weight, offsets, config = None, out = None, bias = N
     config = config or gemm_config(M, E, K, N)
     flags = (trans_b, aligned, out.dtype == torch.float32, bias is not None, row_scale is not None, not window)
     if not _launch(
-        inputs.device.index, ("gemm", config, flags), lambda: gemm_source(config, *flags), "sm75_gemm",
+        inputs.device.index, ("gemm", config, flags), lambda: gemm_source(config[:5], *flags, *config[5:]), "sm75_gemm",
         (M // config[0] + E + 1) * -(-N // config[1]), 32 * config[3] * config[4],
         [inputs, weight, out, _int32_ends(offsets), out if bias is None else bias, out if row_scale is None else row_scale,
          M, E, e_lo or 0, K, N, inputs.stride(0), weight.stride(0), row, out.stride(0)],
@@ -537,6 +558,19 @@ def sm75_on(index):
         _turn_off(f"torch {torch.__version__} cannot compile CUDA kernels at run time, a newer torch can")
         return False
     return True
+
+
+# Rows per expert up to which a base-sized expert GEMM takes the kernel (0: never). Its launches are free on the CPU side,
+# but cuBLAS multiplies large tiles faster, so with enough rows one GEMM per expert wins. LoRA-sized GEMMs always take it.
+_BASE_MAX_ROWS = 0
+_LORA_MAX_RANK = 128
+
+
+def sm75_worth(rows, E, K, N):
+    """Whether the kernel is the faster path for this GEMM. UNSLOTH_MOE_SM75_GROUPED=force takes it for every shape."""
+    if min(K, N) <= _LORA_MAX_RANK or os.environ.get("UNSLOTH_MOE_SM75_GROUPED", "").strip().lower() == "force":
+        return True
+    return rows <= _BASE_MAX_ROWS * E
 
 
 def _self_check(device):

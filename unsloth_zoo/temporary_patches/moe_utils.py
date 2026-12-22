@@ -382,7 +382,7 @@ def grouped_mm_backend_reads_host_offsets(inputs, weight) -> bool:
     if inputs.dim() != 2 or weight.dim() != 3:
         return True
     if _triton_grouped_mm_wanted(inputs, weight):
-        if _sm75_grouped_mm_on(inputs):
+        if _sm75_takes(inputs, *weight.shape):
             from unsloth_zoo.temporary_patches import moe_grouped_sm75
             if moe_grouped_sm75.sm75_ready(inputs, weight):
                 return False
@@ -849,22 +849,33 @@ def _sm75_grouped_mm_on(inputs):
     return inputs.dtype == torch.float16 and inputs.device.type == "cuda" and _sm75_grouped_on(inputs.device.index)
 
 
-def _sm75_mm(inputs, weight, offsets):
+def _sm75_takes(inputs, E, K, N):
+    """Policy for one GEMM. A traced row count is symbolic: the op's body decides then, at run time."""
     if not _sm75_grouped_mm_on(inputs):
+        return False
+    M = inputs.shape[0]
+    if torch.compiler.is_compiling() or not isinstance(M, int):
+        return True
+    from unsloth_zoo.temporary_patches import moe_grouped_sm75
+    return moe_grouped_sm75.sm75_worth(M, E, K, N)
+
+
+def _sm75_mm(inputs, weight, offsets):
+    if not _sm75_takes(inputs, *weight.shape):
         return None
     from unsloth_zoo.temporary_patches import moe_grouped_sm75
     return moe_grouped_sm75.sm75_mm_or_none(inputs, weight, offsets)
 
 
 def _sm75_wgrad(inputs, grad, offsets):
-    if not _sm75_grouped_mm_on(inputs):
+    if not _sm75_takes(inputs, offsets.shape[0], inputs.shape[1], grad.shape[1]):
         return None
     from unsloth_zoo.temporary_patches import moe_grouped_sm75
     return moe_grouped_sm75.sm75_wgrad_or_none(inputs, grad, offsets)
 
 
 def _sm75_loops(device, M, E, K, N):
-    """The op was picked for the sm75 kernel, which then declined: whether the previous path here is the per-expert loop,
+    """The op was picked for the sm75 kernel, which then declined or is slower for this shape: whether the previous path here is the per-expert loop,
     not Triton."""
     return device.type == "cuda" and _triton_grouped_mm_capability(device.index) == (7, 5) \
         and not _triton_grouped_mm_rows_ok(device, M, E, K, N)
@@ -875,7 +886,7 @@ def _triton_grouped_mm_wanted(inputs, weight) -> bool:
     device = inputs.device
     if device.type != "cuda":
         return False
-    sm75 = _sm75_grouped_mm_on(inputs)
+    sm75 = weight.dim() == 3 and _sm75_takes(inputs, *weight.shape)
     if (not sm75 and _triton_grouped_mm_max_rows(device.index, "lora") == 0) or inputs.dim() != 2 or weight.dim() != 3 \
             or weight.device != device:
         return False
