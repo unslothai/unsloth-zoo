@@ -4083,6 +4083,7 @@ def patch_GptOssModel():
         is_flex_attention_decoding,
         flex_attention_with_sink_decoding,
     )
+    from unsloth_zoo.flex_attention.flash_sink import has_padding_before_tokens
 
     _modeling = transformers.models.gpt_oss.modeling_gpt_oss
     _layer_cache_kwarg = cache_kwarg_name(_modeling.GptOssDecoderLayer.forward)
@@ -4354,12 +4355,12 @@ def patch_GptOssModel():
                 hidden_states = rms_layernorm_forward(self.norm, hidden_states)
         else:
             # Dropping the mask keeps the shared causal BlockMask and avoids an
-            # O(seq_len^2) dense one. Left-padded callers (distillation, PPO) set
-            # _unsloth_keep_padding_mask so flex_attention_with_sink masks the padding.
+            # O(seq_len^2) dense one. Not when a pad precedes a real token: the sink attention must mask it.
             if (
                 self.training
                 and _GPT_OSS_FLEX_SINK_ATTENTION_INSTALLED
                 and not getattr(self, "_unsloth_keep_padding_mask", False)
+                and not has_padding_before_tokens(attention_mask, hidden_states.device)
             ):
                 attention_mask = None
 
