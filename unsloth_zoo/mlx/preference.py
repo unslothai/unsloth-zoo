@@ -3738,6 +3738,12 @@ def _reference_adapter_overrides(
         raise ValueError(
             f"Unsloth MLX {objective_name}: ref_adapter_name={str(path)!r} is not a saved "
             "adapter directory: it has no adapters.safetensors."
+            + (
+                " It holds a PEFT adapter: load it and pass the path of a "
+                "model.save_pretrained(path) made before training."
+                if (path / "adapter_model.safetensors").is_file()
+                or (path / "adapter_model.bin").is_file() else ""
+            )
         )
     tensors = mx.load(str(weights_file))
     config_file = path / "adapter_config.json"
@@ -3997,8 +4003,9 @@ def build_reference_policy(
                 f"Unsloth MLX {objective_name}: the model carries trained tensors no "
                 f"adapter owns (starting with {trained[0]!r}), so disabling the "
                 "adapter does not recover the base model. Pass ref_adapter_name="
-                "<a saved copy of this adapter, such as the directory it was "
-                "loaded from> to score against the loaded policy"
+                "<an MLX copy of this adapter: the directory it was loaded from, "
+                "or for a PEFT adapter the path of a model.save_pretrained(path) "
+                "made before training> to score against the loaded policy"
                 + (", or reference_free=True" if objective_name == "DPO" else "")
                 + ". A resumed run constructs the model from its base and lets "
                 "the checkpoint hydrate it."
