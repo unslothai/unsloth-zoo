@@ -5993,7 +5993,6 @@ def _probe_child_gguf(python_exe, env, requirements, converter_location = None, 
 
 
 def _find_tokenizer_model(source, options, token, sentencepiece):
-    """tokenizer.model beside `source` (a folder or Hub repo), or None when it has none."""
     if not source or not isinstance(source, (str, os.PathLike)):
         return None
     source = os.fspath(source)
@@ -6015,10 +6014,8 @@ def _find_tokenizer_model(source, options, token, sentencepiece):
 
 
 def preserve_sentencepiece_tokenizer_assets(tokenizer, directory, *, token = None, copy_model = True, base_source = None):
-    """Transformers 5 can omit both tokenizer.model and the decoder llama.cpp uses to mark CONTROL tokens.
-    `base_source` = (base model, load options), used when the tokenizer's own source lacks tokenizer.model."""
     try:
-        tokenizer = getattr(tokenizer, "tokenizer", tokenizer)  # VLM processor
+        tokenizer = getattr(tokenizer, "tokenizer", tokenizer)
         model = Path(directory) / "tokenizer.model"
         config = Path(directory) / "tokenizer_config.json"
         if not model.is_file():
@@ -6036,7 +6033,6 @@ def preserve_sentencepiece_tokenizer_assets(tokenizer, directory, *, token = Non
 
         if not config.is_file():
             return
-        # Use the live AddedTokens, just as transformers does before dropping this field for fast tokenizers.
         decoder = {str(i): t.__getstate__() for i, t in getattr(tokenizer, "added_tokens_decoder", {}).items()}
         if not decoder:
             return

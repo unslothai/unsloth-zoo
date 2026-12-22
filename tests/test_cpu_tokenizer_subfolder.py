@@ -64,7 +64,6 @@ def test_same_repo_tokenizer_keeps_the_subfolder(tmp_path):
                                                     load_in_4bit = False, max_seq_length = 64)
     ids = tokenizer("a b c")["input_ids"]
     assert ids[:3] == [5, 4, 3], ids
-    # The same lookup applies to SentencePiece assets recovered at export.
     (tmp_path / "repo" / "tokenizer.model").write_bytes(b"root")
     (tmp_path / "repo" / "checkpoint-200" / "tokenizer.model").write_bytes(b"checkpoint")
     model.save_pretrained_merged(str(tmp_path / "merged"), tokenizer)

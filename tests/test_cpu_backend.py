@@ -1102,7 +1102,6 @@ def _byte_fallback_tokenizer(name_or_path, byte_fallback = True):
 @pytest.mark.parametrize("name", ["adapter", ""])
 @pytest.mark.parametrize("byte_fallback", [True, False])
 def test_cpu_sentencepiece_falls_back_to_the_base_model(monkeypatch, tmp_path, name, byte_fallback):
-    # An adapter folder saved by Transformers 5, or a tokenizer rebuilt by get_chat_template, has no tokenizer.model.
     loader, model, _ = _stub_gguf_export(monkeypatch, tmp_path)
     base, adapter, out = tmp_path / "base" / "sub", tmp_path / "adapter", tmp_path / "out"
     base.mkdir(parents = True)

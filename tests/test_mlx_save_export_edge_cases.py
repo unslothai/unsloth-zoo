@@ -923,7 +923,6 @@ def test_merged_sentencepiece_keeps_live_tokens_for_gguf(monkeypatch, tmp_path, 
         _capture_save_config(monkeypatch, "mlx_vlm.utils")
 
     def save(path):
-        # Transformers 5 writes neither the SentencePiece file nor the decoder.
         (Path(path) / "tokenizer_config.json").write_text('{"chat_template":"edited"}')
 
     tokens = {105: AddedToken("<start_of_turn>", special=True), 106: AddedToken("<end_of_turn>", special=True),
