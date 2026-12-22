@@ -111,10 +111,15 @@ def _jsd_chunk_kernel(beta, temperature):
             r = student_log_probs - mixture_log_probs
             grad = (1 - beta) * p * (r - (p * r).sum(axis=-1, keepdims=True))
         value = (per_token.sum(axis=-1) * weights).sum()
-        grad = grad * (weights.astype(mx.float32) / temperature)[..., None]
+        # Not yet times weights / temperature: that puts most entries below float16's smallest step (6e-8), and the loss
+        # scale that would lift them only arrives in the vjp.
         return value, grad.astype(student_logits.dtype)
 
     return chunk_value_and_grad
+
+
+def _scale_positions(grad, scale):
+    return (grad.astype(mx.float32) * scale[..., None]).astype(grad.dtype)
 
 
 def _spans(chunk_size, sequence_length):
@@ -129,7 +134,7 @@ def _chunked_jsd_sum(beta, temperature, chunk_size):
 
     @mx.custom_function
     def forward(student_logits, teacher_logits, weights):
-        # (loss, d loss / d student_logits); the gradient stays lazy unless backward asks.
+        # (loss, its gradient before weights / temperature); the gradient stays lazy unless backward asks.
         total, grads = mx.zeros((), dtype=mx.float32), []
         for start, end in _spans(chunk_size, student_logits.shape[1]):
             chunk = student_logits[:, start:end]
@@ -145,7 +150,7 @@ def _chunked_jsd_sum(beta, temperature, chunk_size):
     def backward(primals, cotangents, outputs):
         student_logits, teacher_logits, weights = primals
         return (
-            (outputs[1] * cotangents[0]).astype(student_logits.dtype),
+            _scale_positions(outputs[1], weights * cotangents[0] / temperature),
             mx.zeros_like(teacher_logits),
             mx.zeros_like(weights),
         )
@@ -263,7 +268,8 @@ def _hidden_chunked_jsd_sum(beta, temperature, chunk_size, student, teacher):
                 grad = (grad.astype(mx.float32) * (1 - mx.square(cap.astype(mx.float32)))).astype(grad.dtype)
             grads.append(_project_back(grad, student_head, student))
             if student.trainable:
-                part = (grad.reshape((-1, grad.shape[-1])).T @ rows.reshape((-1, rows.shape[-1]))).astype(mx.float32)
+                part = grad.astype(mx.float32) * (weights[:, start:end] / temperature)[..., None]
+                part = part.reshape((-1, part.shape[-1])).T @ rows.reshape((-1, rows.shape[-1])).astype(mx.float32)
                 weight_grad = part if weight_grad is None else weight_grad + part
             total = total + value
         hidden_grad = grads[0] if len(grads) == 1 else mx.concatenate(grads, axis = 1)
@@ -276,7 +282,7 @@ def _hidden_chunked_jsd_sum(beta, temperature, chunk_size, student, teacher):
         if student.trainable:
             head_grads[0] = (outputs[2] * cotangents[0]).astype(student_head[0].dtype)
         return (
-            (outputs[1] * cotangents[0]).astype(student_hidden.dtype),
+            _scale_positions(outputs[1], weights * cotangents[0] / temperature).astype(student_hidden.dtype),
             mx.zeros_like(teacher_hidden),
             mx.zeros_like(weights),
             tuple(head_grads),
