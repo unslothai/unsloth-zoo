@@ -4581,20 +4581,44 @@ def _omlx_nextn_key(key: str, text_config: dict) -> str | None:
     return f"layers.{text_config['num_hidden_layers'] + int(match[1])}.{rest}"
 
 
+def _omlx_mistral5_splitter():
+    """mlx-vlm's Mistral 5 splitter, reading the head omlx stores in its own layout under ``language_model.mtp.``."""
+    from mlx_vlm.models.mistral5.weights import partition_experts
+    from mlx_vlm.speculative.drafters.mistral5_mtp import Mistral5MTPSplitter
+    from .loader import _global_quant_params, _split_omlx_mistral5
+
+    class Splitter(Mistral5MTPSplitter):
+        def select_keys(self, key, text_config):
+            return key.startswith("language_model.mtp.")
+
+        def run_sanitize(self, weights, text_config):
+            weights = _split_omlx_mistral5(weights, text_config)
+            return partition_experts({key.removeprefix("language_model.mtp."): value for key, value in weights.items()}, text_config["moe"])
+
+        def quantization_from_source(self, tensors, source_config):
+            # Per-module formats are read off the packed tensors.
+            return _global_quant_params(source_config.get("quantization"))
+
+    return Splitter()
+
+
 def _native_mtp_head(path: Path) -> tuple | None:
     """Returns (splitter, source_config, text_config, rename, [(file, keys)]) or None; head sits at
     top level or under a model. or language_model. wrapper (VLM MLX keeps language_model.mtp.*),
     or in omlx nextn layout (_omlx_nextn_key, already sanitized); rename maps stored keys."""
     from mlx_vlm.speculative.drafters.mtp_split import get_mtp_splitter
 
+    from .loader import _ensure_mlx_vlm_family_alias, _mistral5_params_config, _omlx_mistral5_config
+
     try:
-        source_config = json.loads((path / "config.json").read_text())
+        source_config = _mistral5_params_config(path) or json.loads((path / "config.json").read_text())
     except (OSError, ValueError):
         return None
-    from .loader import _ensure_mlx_vlm_family_alias
-
     _ensure_mlx_vlm_family_alias(source_config.get("model_type"))
-    splitter = get_mtp_splitter(source_config = source_config)
+    if (mistral5 := _omlx_mistral5_config(source_config)) is not None:
+        source_config, splitter = mistral5, _omlx_mistral5_splitter()
+    else:
+        splitter = get_mtp_splitter(source_config = source_config)
     if splitter is None:
         return None
     text_config = splitter.read_text_config(source_config)
@@ -4718,6 +4742,10 @@ def native_mtp_drafter(model_path: str | Path, target: nn.Module, *, lazy: bool 
 
     if quantization is not None:
         nn.quantize(model, class_predicate = stored)
+    if splitter.output_model_type == "mistral5_mtp":
+        from .loader import _match_mistral5_expert_formats
+
+        weights = _match_mistral5_expert_formats(model, weights)
     model.load_weights(list(weights.items()), strict = True)
     from mlx_vlm.speculative.drafters import DRAFTER_KIND_BY_MODEL_TYPE
 
