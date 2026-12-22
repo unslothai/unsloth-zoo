@@ -810,7 +810,7 @@ def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False, 
     """use_gradient_checkpointing = "unsloth" on CPU means offloading to host RAM, which is where activations already
     live, so it is plain recomputation (one more forward per step). When the activations of a full micro-batch fit in
     half of the RAM left free after gradients and AdamW states of the trainable weights, train without it.
-    """
+    True / False from the user, or UNSLOTH_CPU_AUTO_GC=0, keep theirs."""
     if not isinstance(model, torch.nn.Module) or not _args_checkpointing(training_args):
         return None
     # Each trainer decides partial checkpointing and CE chunk rows for its own lengths.
