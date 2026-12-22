@@ -68,6 +68,7 @@ def _batch(proc, prompts = 2):
 
 
 def _logps(model, inputs, positions = 32):
+    # Head in position slices: whole-batch logits over Gemma 3's 262k vocab peak at 7 GB, too much for a 16 GB CI runner.
     base = model.get_base_model()
     head, hidden = base.get_output_embeddings(), []
     handle = base.model.register_forward_hook(lambda m, a, o: hidden.append(o.last_hidden_state))
