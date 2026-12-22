@@ -43,6 +43,7 @@ import subprocess
 import sys
 import os
 import time
+import functools
 import re
 import ast
 import requests
@@ -2569,6 +2570,18 @@ def _ensure_converter_python_deps(print_output = False):
 pass
 
 
+def _with_granite_layer_types_patch(install):
+    """LoRA export runs convert_lora_to_gguf.py straight from the installed folder, without _download_convert_hf_to_gguf."""
+    @functools.wraps(install)
+    def wrapped(llama_cpp_folder = LLAMA_CPP_DEFAULT_DIR, *args, **kwargs):
+        result = install(llama_cpp_folder, *args, **kwargs)
+        _patch_granite_layer_types(llama_cpp_folder)
+        return result
+    return wrapped
+pass
+
+
+@_with_granite_layer_types_patch
 def install_llama_cpp(
     llama_cpp_folder = LLAMA_CPP_DEFAULT_DIR,
     llama_cpp_targets = LLAMA_CPP_TARGETS,

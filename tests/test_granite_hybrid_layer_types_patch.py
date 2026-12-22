@@ -90,3 +90,22 @@ def test_idempotent(tmp_path):
 def test_missing_target_is_left_alone(tmp_path, source):
     root = tmp_path if source is None else _tree(tmp_path, source)
     assert _llama_cpp()._patch_granite_layer_types(str(root)) == "pattern-missing"
+
+
+@pytest.mark.parametrize("just_clone_repo", [True, False])
+def test_reused_install_is_patched_for_lora_export(tmp_path, monkeypatch, just_clone_repo):
+    llama_cpp = _llama_cpp()
+    root = _tree(tmp_path)
+    for name in ("src", "ggml", "common"):
+        (root / name).mkdir()
+    (root / "convert_lora_to_gguf.py").write_text("")
+
+    def check(llama_cpp_folder):
+        if just_clone_repo:
+            raise RuntimeError("no binaries")
+        return "quantizer", "converter"
+
+    monkeypatch.setattr(llama_cpp, "check_llama_cpp", check)
+    monkeypatch.setattr(llama_cpp, "_ensure_converter_python_deps", lambda **kwargs: None)
+    llama_cpp.install_llama_cpp(llama_cpp_folder = str(root), just_clone_repo = just_clone_repo)
+    assert _attn_layers(root, {"layer_types": ["linear_attention", "full_attention"]}) == [1]
