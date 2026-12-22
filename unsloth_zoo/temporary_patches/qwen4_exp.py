@@ -993,6 +993,7 @@ def patch_qwen4_qsa_dense_causal(modeling, prefix):
 # Kill switches UNSLOTH_QWEN4_QSA_CHUNKED=0 / UNSLOTH_QWEN4_QSA_TOPK_SPARSE=0.
 _TOPK_SCORE_BYTES = 256 << 20
 _TOPK_REFERENCE = {}
+_TOPK_MODELING = {}
 
 
 def _topk_reference(module, kind):
@@ -1001,6 +1002,15 @@ def _topk_reference(module, kind):
         if function is not None:
             return function
     raise RuntimeError(f"Unsloth: no stock {kind} forward recorded for {type(module).__name__}")
+
+
+def _topk_modeling(module):
+    """The modeling module the stock forwards came from. Recorded, not read from the forward's `__module__`: under
+    torch.compile, torch 2.15 names the decorator's module for a decorated forward."""
+    for cls in type(module).__mro__:
+        if cls.__name__ in _TOPK_MODELING:
+            return _TOPK_MODELING[cls.__name__]
+    return None
 
 
 QWEN4_QSA_TOPK_STATS = {"chunked": 0, "sparse": 0, "reference": 0}
@@ -1112,15 +1122,15 @@ def _topk_compiled_indexer(module, reference):
 
 def qwen4_topk_indexer_forward(self, hidden_states, position_embeddings, attention_mask, cache=None, **kwargs):
     # Compiler copies this source into its cache: use only `torch`, `self`, the arguments, the lazy imports.
-    import sys
     from unsloth_zoo.temporary_patches.qwen4_exp import (
-        _topk_reference, _qsa_topk_rows, _qsa_topk_select_rows, QWEN4_QSA_TOPK_STATS, _topk_compiled_indexer,
+        _topk_reference, _topk_modeling, _qsa_topk_rows, _qsa_topk_select_rows, QWEN4_QSA_TOPK_STATS,
+        _topk_compiled_indexer,
     )
     reference = _topk_reference(self, "indexer")
     batch_size, seq_length, _ = hidden_states.shape
     groups_total = -(-seq_length // self.compress_ratio)
     rows = 0 if cache is not None else _qsa_topk_rows(batch_size, seq_length, self.index_n_heads, groups_total)
-    modeling = sys.modules.get(reference.__module__)
+    modeling = _topk_modeling(self)
     if rows == 0 or modeling is None or not hasattr(modeling, "prepare_compression_groups"):
         reference = _topk_compiled_indexer(self, reference)
         return reference(self, hidden_states, position_embeddings, attention_mask, cache=cache, **kwargs)
@@ -1521,10 +1531,9 @@ def _qsa_doc_flex_attend(module, query, key, value, attention_mask, scaling, car
 def qwen4_topk_attention_forward(self, hidden_states, position_embeddings, attention_mask=None, cache=None, **kwargs):
     # Compiler copies this source into its cache: use only `torch`, `self`, the arguments, the lazy imports.
     from unsloth_zoo.temporary_patches.qwen4_exp import (
-        _topk_reference, _qsa_topk_sparse_ok, _qsa_topk_sparse_attend, QWEN4_QSA_TOPK_STATS,
+        _topk_reference, _topk_modeling, _qsa_topk_sparse_ok, _qsa_topk_sparse_attend, QWEN4_QSA_TOPK_STATS,
         _qsa_doc_flex_ok, _qsa_doc_flex_attend,
     )
-    import sys
     reference = _topk_reference(self, "attention")
     if cache is None:
         cache = kwargs.pop("past_key_values", None)
@@ -1542,7 +1551,7 @@ def qwen4_topk_attention_forward(self, hidden_states, position_embeddings, atten
         key_states = self.k_norm(self.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
         value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
         cos, sin = position_embeddings
-        rope = sys.modules[reference.__module__].apply_rotary_pos_emb
+        rope = _topk_modeling(self).apply_rotary_pos_emb
         query_states, key_states = rope(query_states, key_states, cos, sin)
         if query_states.dtype != value_states.dtype:
             query_states = query_states.to(value_states.dtype)
@@ -1569,7 +1578,7 @@ def qwen4_topk_attention_forward(self, hidden_states, position_embeddings, atten
     key_states = self.k_norm(self.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
     value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
     cos, sin = position_embeddings
-    rope = sys.modules[reference.__module__].apply_rotary_pos_emb
+    rope = _topk_modeling(self).apply_rotary_pos_emb
     query_states, key_states = rope(query_states, key_states, cos, sin)
     if query_states.dtype != value_states.dtype:
         query_states = query_states.to(value_states.dtype)
@@ -1635,6 +1644,7 @@ def _patch_qwen4_topk_qsa(modeling, prefix):
             continue
         try:
             _TOPK_REFERENCE[(name, suffix)] = cls.forward
+            _TOPK_MODELING[name] = modeling
             cls.forward = wanted
         except Exception as e:
             if UNSLOTH_ENABLE_LOGGING:
