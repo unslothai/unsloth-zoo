@@ -4224,7 +4224,6 @@ def _move_aside_lora_adapter(save_directory):
 
 @contextlib.contextmanager
 def _left_padding_side(tokenizer, model):
-    """A saved tokenizer pads left for batched generate(), as the GPU save writes it; training keeps its side."""
     source = getattr(tokenizer, "tokenizer", tokenizer)
     # BERT classifiers pool the first token and BART positions are absolute: left pads would change their outputs.
     can_generate = getattr(model, "can_generate", None)
