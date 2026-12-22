@@ -2288,7 +2288,6 @@ def _peft_expert_target_mapping(model):
 
 
 def _peft_keeps_linear_targets():
-    """True once unsloth has patched PEFT's MoE conversion to leave live Linear names alone."""
     try:
         from peft.utils import transformers_weight_conversion as conversion
     except ImportError:
