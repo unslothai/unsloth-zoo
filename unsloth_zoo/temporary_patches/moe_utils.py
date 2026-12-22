@@ -6132,6 +6132,10 @@ def _patched_peft_model_save_pretrained(self, save_directory, *args, **kwargs):
                     f"adapter_config.json ({type(exception).__name__}: {exception}). The "
                     f"adapter itself saved correctly."
                 )
+        from unsloth_zoo.portable_expert_adapters import write_portable_expert_configs
+        write_portable_expert_configs(
+            self, save_directory, _save_pretrained_argument("selected_adapters", None, args, kwargs),
+        )
     return result
 
 
@@ -6156,6 +6160,8 @@ def _patch_peft_save_pretrained_for_moe_layout():
     )
     patched._unsloth_moe_layout_patched = True
     PeftModel.save_pretrained = patched
+    from unsloth_zoo.portable_expert_adapters import patch_portable_expert_adapters
+    patch_portable_expert_adapters(save = False)  # saved by the step above
     return True
 
 
