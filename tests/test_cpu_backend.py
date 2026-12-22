@@ -1112,6 +1112,46 @@ def test_cpu_sentencepiece_falls_back_to_the_base_model(monkeypatch, tmp_path, n
     assert (out / "tokenizer.model").is_file() is byte_fallback
 
 
+def _sentencepiece_pair(folder, words):
+    """A real tokenizer.model in `folder` and the fast tokenizer holding the same vocabulary."""
+    import io
+    import sentencepiece as spm
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+
+    buffer = io.BytesIO()
+    spm.SentencePieceTrainer.train(sentence_iterator = iter(words * 20), model_writer = buffer, vocab_size = 20,
+                                   model_type = "bpe", hard_vocab_limit = False, minloglevel = 2)
+    folder.mkdir()
+    (folder / "tokenizer.model").write_bytes(buffer.getvalue())
+    pieces = spm.SentencePieceProcessor(model_proto = buffer.getvalue())
+    vocab = {pieces.id_to_piece(i): i for i in range(pieces.vocab_size())}
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object = Tokenizer(models.BPE(vocab = vocab, merges = [], unk_token = "<unk>", byte_fallback = True)))
+    tokenizer.name_or_path = str(folder)
+    return buffer.getvalue(), tokenizer
+
+
+def test_cpu_sentencepiece_reused_folder_and_foreign_base(monkeypatch, tmp_path):
+    loader, model, _ = _stub_gguf_export(monkeypatch, tmp_path)
+    first, first_tokenizer = _sentencepiece_pair(tmp_path / "first", ["hello world", "held low"])
+    second, second_tokenizer = _sentencepiece_pair(tmp_path / "second", ["quick brown fox", "jumps"])
+    out = tmp_path / "out"
+    saved = lambda: (out / "tokenizer.model").read_bytes() if (out / "tokenizer.model").is_file() else None
+
+    loader.save_pretrained_merged(model, out, first_tokenizer)
+    assert saved() == first
+    loader.save_pretrained_merged(model, out, second_tokenizer)
+    assert saved() == second
+    second_tokenizer.name_or_path = ""
+    loader.save_pretrained_merged(model, out, second_tokenizer)
+    assert saved() == second
+    model._unsloth_tokenizer_base_source = (str(tmp_path / "second"), {})
+    first_tokenizer.name_or_path = ""
+    loader.save_pretrained_merged(model, out, first_tokenizer)
+    assert saved() is None
+
+
 @pytest.mark.parametrize("byte_fallback", [True, False])
 def test_cpu_sentencepiece_warns_when_the_lookup_is_offline(monkeypatch, tmp_path, caplog, byte_fallback):
     from huggingface_hub.errors import LocalEntryNotFoundError

@@ -6013,26 +6013,43 @@ def _find_tokenizer_model(source, options, token, sentencepiece):
     return None
 
 
+def _tokenizer_model_differs(path, tokenizer):
+    """True only when the pieces are readable and are not this tokenizer's vocabulary."""
+    try:
+        from sentencepiece import SentencePieceProcessor
+        pieces = SentencePieceProcessor(model_file = os.fspath(path))
+        ids = list(range(pieces.vocab_size()))
+        added = tokenizer.added_tokens_decoder  # get_chat_template renames these in place.
+        wrong = sum(a != b and i not in added
+                    for i, a, b in zip(ids, tokenizer.convert_ids_to_tokens(ids), pieces.id_to_piece(ids)))
+        return wrong > len(ids) // 100  # Gemma 2 stores one byte piece differently.
+    except Exception:
+        return False
+
+
 def preserve_sentencepiece_tokenizer_assets(tokenizer, directory, *, token = None, copy_model = True, base_source = None):
     # Transformers 5 saves neither file; without both, llama.cpp stores chat tokens as NORMAL and splits them.
     try:
         tokenizer = getattr(tokenizer, "tokenizer", tokenizer)
         model = Path(directory) / "tokenizer.model"
         config = Path(directory) / "tokenizer_config.json"
-        if not model.is_file():
-            if not copy_model:
-                return
+        # A reused export folder can hold another model's tokenizer.model.
+        stale = copy_model and model.is_file() and _tokenizer_model_differs(model, tokenizer)
+        if copy_model and (stale or not model.is_file()):
             backend = getattr(getattr(tokenizer, "backend_tokenizer", None), "model", None)
             sentencepiece = bool(getattr(backend, "byte_fallback", False))
             options = getattr(tokenizer, "_unsloth_tokenizer_source_kwargs", {})
             path = _find_tokenizer_model(getattr(tokenizer, "name_or_path", None), options, token, sentencepiece)
             if path is None and base_source is not None and sentencepiece:
                 path = _find_tokenizer_model(*base_source, token, sentencepiece)
-            if path is None:
-                return
-            _atomic_write_bytes(model, path.read_bytes())
+                if path is not None and _tokenizer_model_differs(path, tokenizer):
+                    path = None
+            if path is not None:
+                _atomic_write_bytes(model, path.read_bytes())
+            elif stale:
+                model.unlink()
 
-        if not config.is_file():
+        if not model.is_file() or not config.is_file():
             return
         decoder = {str(i): t.__getstate__() for i, t in getattr(tokenizer, "added_tokens_decoder", {}).items()}
         if not decoder:
