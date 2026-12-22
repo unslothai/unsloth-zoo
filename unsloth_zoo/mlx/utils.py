@@ -20664,7 +20664,7 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
                     "restore as module state)"
                 )
                 continue
-            # modules_to_save trains in float32 below, so a float16 model does not round its snapshot.
+            # modules_to_save trains in float32, so a float16 model must not round its snapshot.
             keep32 = (
                 origin == "modules_to_save" and live.dtype == mx.float16
                 and not is_mlx_norm_parameter_path(f"{path}.{tname}")

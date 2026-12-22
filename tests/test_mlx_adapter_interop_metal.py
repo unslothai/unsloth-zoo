@@ -859,7 +859,6 @@ def test_float16_import_trains_modules_to_save_in_float32(tmp_path, base_dir):
             np.array(mods[name].weight),
             saved[f"base_model.model.{name}.modules_to_save.default.weight"].detach().numpy(),
         )
-    # The decoder still runs in float16.
     assert model.model(mx.array([IDS])).dtype == mx.float16
     np.testing.assert_allclose(_mlx_logits(model), _peft_logits(wrapped), atol=2e-2)
 
