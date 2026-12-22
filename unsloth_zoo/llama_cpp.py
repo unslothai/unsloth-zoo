@@ -5993,8 +5993,7 @@ def _probe_child_gguf(python_exe, env, requirements, converter_location = None, 
 
 
 def asset_link_stays_in_the_model(file, source):
-    """Refuse sidecar symlinks pointing outside the model, since a writable dir could aim generation_config.json at a
-    credential file; for snapshots/<sha> sources the root is the cache repo dir, so blobs/ links pass."""
+    """Refuse sidecar symlinks that resolve outside the model: a writable dir could aim one at a credential file."""
     try:
         if not file.is_symlink():
             return True
@@ -6027,24 +6026,22 @@ def _find_tokenizer_model(source, options, token, sentencepiece):
         return Path(hf_hub_download(repo_id = source, filename = "tokenizer.model", token = token, **options))
     except LocalEntryNotFoundError:
         if sentencepiece:
-            raise  # Offline: unknown, not absent.
+            raise
     except EntryNotFoundError:
         pass
     return None
 
 
 def _tokenizer_model_differs(path, tokenizer):
-    """True only when the pieces are readable and are not this tokenizer's vocabulary."""
     try:
         # Protobuf, not sentencepiece: unsloth blocks that import on Windows.
         from transformers.convert_slow_tokenizer import import_protobuf
         proto = import_protobuf().ModelProto()
         proto.ParseFromString(Path(path).read_bytes())
         ids = list(range(len(proto.pieces)))
-        added = tokenizer.added_tokens_decoder  # get_chat_template renames these in place.
+        added = tokenizer.added_tokens_decoder
         if any(i not in added for i in range(len(ids), len(tokenizer))):
-            return True  # Ordinary tokens the file lacks.
-        # Gemma 2's tokenizer.json spells one byte piece as a literal tab.
+            return True
         return any(token != p.piece and i not in added and p.type != p.BYTE
                    for i, token, p in zip(ids, tokenizer.convert_ids_to_tokens(ids), proto.pieces))
     except Exception:
@@ -6057,7 +6054,6 @@ def preserve_sentencepiece_tokenizer_assets(tokenizer, directory, *, token = Non
         tokenizer = getattr(tokenizer, "tokenizer", tokenizer)
         model = Path(directory) / "tokenizer.model"
         config = Path(directory) / "tokenizer_config.json"
-        # A reused export folder can hold another model's tokenizer.model.
         if copy_model and model.is_file() and _tokenizer_model_differs(model, tokenizer):
             model.unlink()
         if copy_model and not model.is_file():

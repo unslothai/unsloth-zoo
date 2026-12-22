@@ -1113,7 +1113,6 @@ def test_cpu_sentencepiece_falls_back_to_the_base_model(monkeypatch, tmp_path, n
 
 
 def _sentencepiece_pair(folder, words):
-    """A real tokenizer.model in `folder` and the fast tokenizer holding the same vocabulary."""
     from tokenizers import Tokenizer, models
     from transformers import PreTrainedTokenizerFast
     from transformers.convert_slow_tokenizer import import_protobuf
@@ -1150,7 +1149,7 @@ def test_cpu_sentencepiece_reused_folder_and_foreign_base(monkeypatch, tmp_path)
     first_tokenizer.name_or_path = ""
     loader.save_pretrained_merged(model, out, first_tokenizer)
     assert saved() is None
-    first_tokenizer.name_or_path = str(tmp_path / "second")  # Retrained in memory.
+    first_tokenizer.name_or_path = str(tmp_path / "second")
     loader.save_pretrained_merged(model, out, first_tokenizer)
     assert saved() is None
 
