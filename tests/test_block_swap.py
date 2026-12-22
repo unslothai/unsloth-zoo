@@ -798,7 +798,7 @@ def test_reserve_estimate_scales_with_tokens():
     from types import SimpleNamespace
     import functools
     cfg = SimpleNamespace(hidden_size = 4096, vocab_size = 128256)
-    est = functools.partial(estimate_training_reserve_bytes, flash_attention = False)
+    est = functools.partial(estimate_training_reserve_bytes, flash_attention = False, logit_rows = 2048)
     one = est(cfg, 2048, safety_bytes = 0, fragmentation = 0)
     four = est(cfg, 2048, batch_size = 4, safety_bytes = 0, fragmentation = 0)
     eight = est(cfg, 2048, batch_size = 8, safety_bytes = 0, fragmentation = 0)

@@ -4137,6 +4137,41 @@ _ACTIVATION_BYTES_PER_TOKEN_HIDDEN = 48
 _FLASH_BACKWARD_BYTES_PER_QUERY_CHANNEL = 16
 
 
+# Room kept above the smaller logits charge below, plus a quarter of the activations. It covers what the allocator reserves
+# beyond a step's use (0.10 to 0.47 GiB on Gemma-3 and Qwen3 QLoRA) and the 16-bit vision tower of the Gemma-3 4-bit
+# uploads, which the size table counts as 4-bit (0.57 GiB too low, part of it hidden by the quantizer's 10%).
+_SMALL_LOGITS_MARGIN_BYTES = 512 << 20
+
+
+def _has_experts(text):
+    names = ("num_experts", "num_local_experts", "n_routed_experts", "moe_num_experts")
+    return any((_config_get(text, name) or 0) > 1 for name in names)
+
+
+def _step_peak_bytes(text, tokens, hidden, vocab, activations, batch_size):
+    """max(activations, fp32 logits). Unsloth's fused loss builds one chunk of logits at a time, not 2048 rows, so a
+    large vocabulary is charged that chunk plus a margin, never more than the 2048 rows. A MoE keeps the 2048 rows (they
+    also cover a layer's decoded 4-bit expert stacks), as does a DDP rank (its batch 1 plan is never redone)."""
+    wide = max(activations, min(tokens, 2048) * vocab * 4)
+    try:
+        if _has_experts(text) or int(os.environ.get("WORLD_SIZE", "1") or 1) > 1:
+            return wide
+        from unsloth_zoo.fused_losses.chunked_logprob import _FUSED_LINEAR
+        from unsloth_zoo.fused_losses.fused_linear import fused_linear_rows
+        if not _FUSED_LINEAR:
+            return wide
+        # 0 bytes per logit: the chunk before its free memory cap, which only shrinks it.
+        chunk = fused_linear_rows(tokens, hidden, vocab, bytes_per_logit = 0) * vocab * 4
+    except Exception:  # this file loaded on its own
+        return wide
+    if os.environ.get("UNSLOTH_FORCE_FLOAT32", "0") == "1":
+        activations = activations * 2  # measured in 16-bit; the loader sets this where the model trains in float32
+    # The load plans batch 1 before the trainer's batch is known, and swapped layers that no longer fit back on the card
+    # keep that plan: always leave room for the notebooks' 2 rows.
+    activations = activations * max(2, batch_size) // batch_size
+    return min(wide, max(activations, chunk) + _SMALL_LOGITS_MARGIN_BYTES + activations // 4)
+
+
 def _flash_attention_backward(device = None):
     try:
         return torch.cuda.is_available() and torch.cuda.get_device_capability(device)[0] >= 8
@@ -4195,11 +4230,12 @@ def residual_streams(text):
 
 
 def estimate_training_reserve_bytes(config, seq_len, batch_size = 1, extra_bytes = 0,
-                                    logit_rows = 2048, safety_bytes = 256 << 20, fragmentation = 1 / 16,
+                                    logit_rows = None, safety_bytes = 256 << 20, fragmentation = 1 / 16,
                                     flash_attention = None, device = None):
     """max(activations, fp32 logits of `logit_rows` rows) + `extra_bytes`, plus `fragmentation` for split allocator
     blocks. The loss runs at the end of forward and the activation peak is in backward, so they never coexist.
-    `flash_attention` (None: whether `device` is sm80+) adds the flash attention backward workspaces."""
+    `logit_rows` (None: the rows Unsloth's loss builds at once, see _step_peak_bytes). `flash_attention` (None: whether
+    `device` is sm80+) adds the flash attention backward workspaces."""
     text = _text_config(config)
     hidden = (getattr(text, "hidden_size", None) or getattr(text, "n_embd", None)
               or getattr(text, "d_model", None) or 0)
@@ -4215,10 +4251,13 @@ def estimate_training_reserve_bytes(config, seq_len, batch_size = 1, extra_bytes
         # Gemma-4 full-attention layers before transformers 5.15, where the global head_dim is the sliding one.
         head_dim = max(int(head_dim), int(_config_get(text, "global_head_dim") or 0))
         activations += tokens * int(heads) * int(head_dim) * _FLASH_BACKWARD_BYTES_PER_QUERY_CHANNEL
-    logits = min(tokens, int(logit_rows)) * int(vocab) * 4
+    if logit_rows is None:
+        peak = _step_peak_bytes(text, tokens, int(hidden), int(vocab), activations, max(1, int(batch_size)))
+    else:
+        peak = max(activations, min(tokens, int(logit_rows)) * int(vocab) * 4)
     # fla's kernel memory sits outside torch's allocator: no fragmentation on it.
     kernel, states = _linear_attention_bytes(text, seq_len, batch_size)
-    base = max(activations, logits) + int(extra_bytes) + states
+    base = peak + int(extra_bytes) + states
     return int(base + base * fragmentation + int(safety_bytes) + kernel)
 
 

@@ -63,7 +63,8 @@ class _MoE(nn.Module):
 
     def __init__(self):
         super().__init__()
-        self.config = SimpleNamespace(hidden_size = _HIDDEN, vocab_size = _VOCAB, tie_word_embeddings = False)
+        self.config = SimpleNamespace(hidden_size = _HIDDEN, vocab_size = _VOCAB, num_local_experts = _EXPERTS,
+                                      tie_word_embeddings = False)
         self.embed_tokens = nn.Embedding(_VOCAB, _HIDDEN, dtype = torch.bfloat16)
         self.layers = nn.ModuleList([_Layer(k) for k in _PATTERN])
         self.norm = nn.LayerNorm(_HIDDEN)
