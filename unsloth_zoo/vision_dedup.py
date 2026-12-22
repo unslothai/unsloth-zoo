@@ -165,18 +165,38 @@ def _stochastic_vision(module):
     return any(sub.training and float(getattr(sub, attr, 0) or 0) > 0 for sub, attr in cached)
 
 
-def _map_rows(obj, inverse, n_unique):
+def _image_tokens(obj, n_unique):
+    """Tokens per image when the output lists one [tokens, dim] tensor per image (Ministral 3), else None."""
+    if isinstance(obj, (tuple, list)):
+        if len(obj) == n_unique and all(torch.is_tensor(x) and x.ndim == 2 for x in obj):
+            return [x.shape[0] for x in obj]
+        return None
+    if hasattr(obj, "keys") and hasattr(obj, "values"):
+        for x in obj.values():
+            sizes = _image_tokens(x, n_unique)
+            if sizes is not None:
+                return sizes
+    return None
+
+
+def _map_rows(obj, inverse, n_unique, tokens = None):
     if obj is None or isinstance(obj, (bool, int, float, str)):
         return obj
     if torch.is_tensor(obj):
-        if obj.ndim == 0 or obj.shape[0] != n_unique:
-            raise _Unmappable(f"tensor {tuple(obj.shape)} with {n_unique} unique images")
-        return _expand(obj, [1] * n_unique, inverse)
+        if obj.ndim > 0 and obj.shape[0] == n_unique:
+            return _expand(obj, [1] * n_unique, inverse)
+        if tokens and obj.ndim == 3 and obj.shape[0] == 1 and obj.shape[1] % sum(tokens) == 0:
+            # Pixtral runs every image as one sequence: [1, all patches, dim].
+            k = obj.shape[1] // sum(tokens)
+            return _expand(obj[0], [k * n for n in tokens], inverse)[None]
+        raise _Unmappable(f"tensor {tuple(obj.shape)} with {n_unique} unique images")
     if isinstance(obj, (tuple, list)):
-        return type(obj)(_map_rows(x, inverse, n_unique) for x in obj)
+        if tokens and _image_tokens(obj, n_unique) == tokens:
+            return type(obj)(obj[u] for u in inverse)
+        return type(obj)(_map_rows(x, inverse, n_unique, tokens) for x in obj)
     if hasattr(obj, "keys") and hasattr(obj, "__setitem__"):
         for key in list(obj.keys()):
-            obj[key] = _map_rows(obj[key], inverse, n_unique)
+            obj[key] = _map_rows(obj[key], inverse, n_unique, tokens)
         return obj
     raise _Unmappable(f"{type(obj).__name__}")
 
@@ -315,6 +335,11 @@ def _make_wrapper(module, original):
         signature = inspect.signature(original)
     except (TypeError, ValueError):
         signature = None
+    if signature is not None and any(
+        p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.VAR_POSITIONAL)
+        for p in signature.parameters.values()
+    ):
+        signature = None  # the shared call below passes every argument by name
 
     # transformers >= 5.23 generate pops encoder inputs by this signature; (*args, **kwargs) breaks vision generate.
     @functools.wraps(original)
@@ -417,12 +442,13 @@ def _make_wrapper(module, original):
         else:
             _set("pixel_values", torch.cat([pixel_values[starts[j] : starts[j + 1]] for j in reps]))
             _set(_GRID_KWARG, grid.index_select(0, reps_t.to(grid.device)))
-        bound.arguments.clear()
-        bound.arguments.update(new)
-        out = original(*bound.args, **bound.kwargs)
+        # By name: transformers fills vision_feature_layer (Ministral 3, LLaVA) by keyword, which clashes with one passed by position.
+        if var_kw is not None:
+            new.update(new.pop(var_kw))
+        out = original(**new)
         try:
             if grid is None:
-                mapped = _map_rows(out, inverse, len(reps))
+                mapped = _map_rows(out, inverse, len(reps), _image_tokens(out, len(reps)))
             else:
                 mapped = _map_grid(out, inverse, rows_u)
         except _Unmappable as e:
