@@ -94,8 +94,6 @@ def test_chunked_indexer_selects_like_stock(patched, monkeypatch, packed):
 
 
 def test_compiled_indexer_keeps_the_chunked_path(patched, monkeypatch):
-    # torch 2.15 traces a decorated forward's __module__ as the decorator's module: looked up that way, the modeling
-    # module has no helpers and a compiled indexer silently scored every row at once.
     indexer, hidden, pe, mask = _indexer_inputs(_config(), seq = 203)
     select, calls = zoo._qsa_topk_select_rows, []
     monkeypatch.setattr(zoo, "_TOPK_SCORE_BYTES", 1)

@@ -1005,8 +1005,7 @@ def _topk_reference(module, kind):
 
 
 def _topk_modeling(module):
-    """The modeling module the stock forwards came from. Recorded, not read from the forward's `__module__`: under
-    torch.compile, torch 2.15 names the decorator's module for a decorated forward."""
+    """Modeling module, recorded at patch time: torch 2.15 gives a compiled forward its decorator's `__module__`."""
     for cls in type(module).__mro__:
         if cls.__name__ in _TOPK_MODELING:
             return _TOPK_MODELING[cls.__name__]
