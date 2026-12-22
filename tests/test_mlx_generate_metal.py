@@ -1,6 +1,7 @@
 import contextlib
 from contextvars import ContextVar
 import functools
+from importlib import metadata
 import re
 import sys
 import time
@@ -440,9 +441,13 @@ def test_rows_sharing_a_prompt_prefill_it_once_and_decode_as_if_each_prefilled_i
         results = generate_batch(model, tokenizer, requests, defaults=GenerationDefaults(  # rows of a prompt join in waves
             max_tokens=12, share_prompt_prefill=share, prefill_batch_size=2, completion_batch_size=2))
         monkeypatch.undo()
-        return [result.token_ids for result in results], sum(width > 1 for width in widths), seen == dict(enumerate(rows))
-    (shared, prefills, own), (alone, _, _) = run(True), run(False)
-    assert shared == alone and prefills == 2 and own
+        return [result.token_ids for result in results], sum(width > 1 for width in widths), seen
+    (shared, prefills, seen), (alone, _, seen_alone) = run(True), run(False)
+    rows = [prompts[0]] * 3 + [prompts[1]] * 3
+    # mlx-lm 0.32.0+ passes the whole prompt to logits processors; 0.31.x passes only the last token.
+    whole = tuple(map(int, metadata.version("mlx-lm").split(".")[:2])) >= (0, 32)
+    assert shared == alone and prefills == 2 and seen == seen_alone == {
+        row: ids if whole else ids[-1:] for row, ids in enumerate(rows)}
 
 
 @metal_only
@@ -710,13 +715,16 @@ def test_vlm_stream_rows_hand_their_own_cache_back_as_they_leave():
 
 
 @real_mlx_only
-def test_a_batch_s_last_leaving_row_hands_its_cache_back_without_a_copy():
+@pytest.mark.parametrize("kind", ["BatchKVCache", "RaggedBatchKVCache"])
+def test_a_batch_s_last_leaving_row_hands_its_cache_back_without_a_copy(kind):
     import gc
-    from mlx_vlm.models.cache import BatchKVCache
+    from mlx_vlm.models import cache as caches
     from unsloth_zoo.mlx.generate import _row_cache
+    if not hasattr(caches, kind):
+        pytest.skip("mlx-vlm < 0.8.6 has no ragged KV cache")
 
     def copied(rows):
-        cache = BatchKVCache([0] * rows)
+        cache = getattr(caches, kind)([0] * rows)
         keys = mx.random.normal((rows, 8, 8192, 64)).astype(mx.float16)
         cache.update_and_fetch(keys, keys + 1)
         for _ in range(3):  # decoded past the prompt, so a row's slice is strided
@@ -727,6 +735,7 @@ def test_a_batch_s_last_leaving_row_hands_its_cache_back_without_a_copy():
         mx.clear_cache()
         start = mx.get_active_memory()
         (taken,) = _row_cache([cache], rows - 1)
+        assert type(taken) is getattr(caches, kind.replace("Batch", ""))
         mx.eval(taken.keys, taken.values)
         # Read before comparing: array_equal's bool temp is a quarter row and may still be resident after it.
         grown = mx.get_active_memory() - start
@@ -734,6 +743,33 @@ def test_a_batch_s_last_leaving_row_hands_its_cache_back_without_a_copy():
         return round(grown / (2 * 8 * cache._idx * 64 * 2), 2)
 
     assert copied(1) == 0 and copied(2) == 1
+    if kind == "RaggedBatchKVCache":  # a rolled-back row ends before the batch's cursor
+        cache = caches.RaggedBatchKVCache([0])
+        cache.update_and_fetch(mx.ones((1, 1, 8, 4)), mx.ones((1, 1, 8, 4)))
+        cache.trim_right([3])
+        (taken,) = _row_cache([cache], 0)
+        assert taken.offset == taken.keys.shape[2] == 5
+
+
+@real_mlx_only
+def test_int8_prefill_can_roll_back_every_kv_cache_mlx_vlm_builds():
+    from mlx_vlm.models import cache as caches
+    from unsloth_zoo.mlx.generate import _checked_int8_cache_state, _roll_back_int8
+
+    rows = lambda start, n: mx.arange(start, start + n, dtype=mx.float32)[None, None, :, None] * mx.ones(4)
+    for name in ("KVCache", "BatchKVCache", "RaggedKVCache", "RaggedBatchKVCache"):
+        if not hasattr(caches, name):
+            continue
+        entry = getattr(caches, name)(*([[0]] if "Batch" in name else []))
+        entry.update_and_fetch(rows(1, 8), rows(1, 8))
+        cache = [entry]
+        state = ((saved, fields),) = _checked_int8_cache_state(cache)
+        assert saved is entry and "offset" in fields and not {"keys", "values"} & set(fields)
+        entry.update_and_fetch(rows(100, 3), rows(100, 3))  # the rejected prefill
+        _roll_back_int8(cache, [entry], state)
+        assert mx.array_equal(mx.array(entry.offset).reshape(-1), mx.array([8])).item(), name
+        keys, values = entry.update_and_fetch(rows(9, 2), rows(9, 2))
+        assert mx.array_equal(keys, rows(1, 10)).item() and mx.array_equal(values, keys).item(), name
 
 
 @metal_only
@@ -3400,7 +3436,7 @@ def test_terminal_vlm_batch_skips_discarded_forward_and_preserves_multistep_rows
     gen.apc = object()  # BatchGenerator keeps its prefix cache manager as `apc`
     assert not _is_terminal_vlm_batch(gen, b)
     gen.apc = None
-    pinned = Version("0.7.12") <= Version(mlx_vlm.__version__) <= Version("0.8.5")
+    pinned = Version("0.7.12") <= Version(mlx_vlm.__version__) <= Version("0.8.6")
     _, r2 = _next_vlm_batch(gen)
     assert lm.call_count == (1 if pinned else 2) and len(r2) == 1 and r2[0].finish_reason == "length" and len(b) == 0
     assert "_step" not in b.__dict__ and "filter" not in b.__dict__
@@ -4470,6 +4506,119 @@ def test_lane_qmm_probe_key_tracks_generated_source(monkeypatch):
     from unsloth_zoo.mlx import matmul
     monkeypatch.setattr(matmul._lane_tensor_launch, "__wrapped__", matmul._lane_parts)
     assert matmul._lane_qmm_probe_key() != matmul.LANE_QMM_PROBE_KEY
+
+
+@nax_only
+def test_folded_tensor_lane_keeps_wide_rows_and_weight_groups():
+    from unsloth_zoo.mlx import inference, matmul
+
+    language = pytest.importorskip("mlx_vlm.models.qwen4_exp.language")
+
+    class Probe(language.Qwen4ExpBatchInvariantForward):
+        _unsloth_verify_native = language.Qwen4ExpBatchInvariantForward
+
+        def __call__(self, model, tokens):
+            return matmul.qwen4_verify_operands.get()
+
+    verify = inference._lane_verify_class(Probe)()
+    model = types.SimpleNamespace(_unsloth_lane_verify_scopes = 1, training = False)
+    assert verify(model, mx.zeros((3, 4))) and verify(model, mx.zeros((4, 5)))
+    assert not verify(model, mx.zeros((4, 2))) and not verify(model, mx.zeros((4, 6)))
+
+    group_size, k, dtype = 64, 2048, mx.bfloat16
+    weights = [mx.quantize(mx.random.normal((n, k), key = mx.random.key(n)).astype(dtype),
+                           group_size = group_size, bits = 8) for n in (32, 64)]
+    x = mx.random.normal((32, k), key = mx.random.key(5)).astype(dtype)
+    scope = matmul.qwen4_verify_operands.set(True)
+    try:
+        for m in (9, 16, 17, 20):
+            for rows in (x[:m], x[:m][::-1]):
+                native = matmul._lane_tensor_launch(m, (32, 64), k, group_size, 8, dtype, dtype, k // group_size, "bias")
+                operand, sums = matmul._lane_tensor_inputs(rows, group_size, 8, "bias", None)
+                expected = native(inputs = [operand, *(a for weight in weights for a in weight), *sums])
+                got = matmul._lane_folded(rows, weights, group_size, dtype, k // group_size)
+                assert got is not None
+                assert all(mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item() for a, b in zip(got, expected, strict = True))
+        assert matmul._lane_folded(x[:21], weights, group_size, dtype, k // group_size) is None
+    finally:
+        matmul.qwen4_verify_operands.reset(scope)
+
+
+@nax_only
+def test_wide_tensor_bias_reduces_row_tiles_together(monkeypatch):
+    from unsloth_zoo.mlx import matmul
+
+    k, gs, bits, dtype = 2048, 64, 8, mx.bfloat16
+    ns = (matmul._LANE_WIDE_COLUMNS, 32)
+    weights = [a for n in ns for a in _quantized(n, k, gs, dtype, bits, seed = n)]
+    x = mx.random.normal((32, k), key = mx.random.key(411)).astype(dtype)
+    build, names = mx.fast.metal_kernel, []
+
+    def traced(**kwargs):
+        names.append(kwargs["name"])
+        return build(**kwargs)
+
+    monkeypatch.setattr(mx.fast, "metal_kernel", traced)
+    for m, groups, fold in ((16, 32, False), (17, 19, True), (20, 32, True), (24, 32, False), (32, 19, False)):
+        args = m, ns, k, gs, bits, dtype, dtype, groups, "bias"
+        launch = matmul._lane_tensor_launch.__wrapped__(*args, fold = fold)
+        assert ("_wide_reduce" in names[-1]) == (m > 16)
+        with monkeypatch.context() as before:
+            before.setattr(matmul, "_LANE_WIDE_COLUMNS", ns[0] + 1)
+            reference = matmul._lane_tensor_launch.__wrapped__(*args)
+        assert "_wide_reduce" not in names[-1]
+        for rows in (x[:m], x[:m][::-1]):
+            operand, sums = matmul._lane_tensor_inputs(rows, gs, bits, "bias", None)
+            inputs = [operand, *weights, *sums]
+            assert _same_bits(launch(inputs = [rows, *weights] if fold else inputs), reference(inputs = inputs))
+    matmul._lane_tensor_launch.__wrapped__(20, ns, 9728, gs, bits, dtype, dtype, 152, "bias", fold = True)
+    assert "_wide_reduce" not in names[-1]
+
+
+@apple_gpu_only
+@pytest.mark.parametrize("offset", [0, 1])
+def test_simd_lane_one_row_tail_matches_full_tile(monkeypatch, lane_metal_launches, offset):
+    from unsloth_zoo.mlx import inference, matmul
+
+    monkeypatch.setattr(matmul.nax, "nax_available", lambda: False)
+    n, k, gs, bits, dtype = 48, 512, 64, 8, mx.bfloat16
+    w, scales, biases = _quantized(n, k, gs, dtype, bits, seed = 417)
+    if offset:
+        w = mx.concatenate((mx.zeros((offset,), dtype = w.dtype), w.reshape(-1)))[offset:].reshape(w.shape)
+    weights = (w, scales, biases)
+    x = mx.random.normal((10, k), key = mx.random.key(409)).astype(dtype)
+    keys = [inference._small_m_runtime_key(inference._LANE_QMM_ROUTE, rows, n, k, gs, bits, dtype, False)
+            for rows in (8, 9, 10)]
+    assert len(set(keys)) == len(keys)
+    for rows in (x, x[::-1]):
+        reference = matmul.lane_qmm(rows, *weights, gs, bits)
+        assert "_tail1_" not in lane_metal_launches[-1][0]
+        for m in (8, 9):
+            output = matmul.lane_qmm(rows[:m], *weights, gs, bits)
+            name, _, source = lane_metal_launches[-1]
+            assert ("_tail1_" in name) == (m == 9)
+            if m == 9 and offset:
+                assert "const device packed_uint4*" in source
+            assert _same_bits([output], [reference[:m]])
+
+
+@apple_gpu_only
+def test_simd_lane_short_tail_preserves_all_rows(lane_metal_launches):
+    from unsloth_zoo.mlx import inference, matmul
+
+    k, group_size, bits = 512, 64, 8
+    weights = _quantized(48, k, group_size, mx.bfloat16, bits, seed = 17)
+    x = mx.random.normal((32, k), key = mx.random.key(10)).astype(mx.bfloat16)
+    keys = [inference._small_m_runtime_key(inference._LANE_QMM_ROUTE, count, 48, k, group_size, bits, x.dtype, False)
+            for count in (17, 24, 25)]
+    assert keys[0] == keys[1] and keys[1] != keys[2]
+    for rows in (x, x[::-1]):
+        full = matmul.lane_qmm(rows, *weights, group_size, bits)
+        for count in (16, 17, 24, 25):
+            start = len(lane_metal_launches)
+            part = matmul.lane_qmm(rows[:count], *weights, group_size, bits)
+            assert mx.array_equal(part.view(mx.uint8), full[:count].view(mx.uint8)).item()
+            assert any("_tail8_" in name for name, _, _ in lane_metal_launches[start:]) == (16 < count <= 24)
 
 
 @apple_gpu_only

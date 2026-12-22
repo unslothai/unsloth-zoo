@@ -1145,6 +1145,153 @@ def test_only_the_verify_forward_is_built_as_a_verify_block():
     assert seen == ([(True, max(before, 256)), (True, 512)] if raised else [(True, None)]) and not marked() and budget() == before
 
 
+def _cache_writing_world(monkeypatch):
+    """A 3-layer text model whose layers write distinct keys and values to their caches, a verify of it through the
+    engine and mlx-vlm's verify_forward, and each submit as (thread name, layers the thread had built, arrays)."""
+    from mlx_simulation import mlx_is_simulated
+
+    if mlx_is_simulated():
+        pytest.skip("needs real mlx-vlm caches and verify_forward")
+    import threading
+    import mlx.core as mx
+    import mlx.nn as nn
+    cache_types = pytest.importorskip("mlx_vlm.models.cache")
+    cache_state = pytest.importorskip("mlx_vlm.speculative.cache_state")
+    verify_forward = getattr(pytest.importorskip("mlx_vlm.speculative.common"), "verify_forward", None)
+    if verify_forward is None or not all(hasattr(cache_types, name) for name in ("KVCache", "PoolingCache", "RotatingKVCache")) \
+            or not hasattr(cache_state, "_RotatingCacheTransaction"):
+        pytest.skip("needs mlx-vlm's verify_forward and rotating cache transactions")
+    KVCache, PoolingCache, RotatingKVCache = cache_types.KVCache, cache_types.PoolingCache, cache_types.RotatingKVCache
+    from unsloth_zoo.mlx import inference
+    from unsloth_zoo.mlx.speculative import SpeculativeEngine
+
+    class Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = nn.Linear(4, 4)
+
+        def __call__(self, x, cache):
+            if isinstance(cache, PoolingCache):
+                cache.update_and_fetch(x)
+            elif cache is not None:
+                mine.written.append((x[:, None], -x[:, None]))
+                cache.update_and_fetch(*mine.written[-1])
+            return self.proj(x)
+
+    class LM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = nn.Module()
+            self.model.layers = [Layer() for _ in range(3)]
+
+        def __call__(self, x, cache = None):
+            mine.built, mine.written = [], []
+            for i, layer in enumerate(self.model.layers):
+                x = layer(x, cache[i] if cache else None)
+                mine.built.append(x)
+                if i == 0 and cache:
+                    lm.during(cache)
+            return SimpleNamespace(logits = x)
+
+    lm, mine, submitted = LM(), threading.local(), []
+    lm.eval()
+    lm.during = lambda cache: None
+    monkeypatch.setattr(inference.mx, "async_eval", lambda *arrays: submitted.append(
+        (threading.current_thread().name, len(getattr(mine, "built", ())), arrays)))
+    caches = lambda middle = KVCache: [RotatingKVCache(max_size = 8), middle(), RotatingKVCache(max_size = 8)]
+
+    def verify(cache):
+        engine = _bare_engine(SpeculativeEngine, lm = lm, _cache = cache, _kwargs = dict, _hidden = lambda out: None,
+                              _verify_forward = verify_forward)
+        return engine._verify(mx.ones((1, 2, 4)))
+
+    return lm, Layer, caches, verify, submitted, mine, PoolingCache
+
+
+def test_a_verify_block_submits_each_rotating_cache_write_before_building_the_next_layer(monkeypatch):
+    import mlx.core as mx
+
+    lm, _, caches, verify, submitted, mine, _ = _cache_writing_world(monkeypatch)
+    expected = lm(mx.ones((1, 2, 4)), caches()).logits
+    assert submitted == []
+    cache = caches()
+    logits, _, transaction = verify(cache)
+    # The full-attention cache has no transaction to hook; each rotating write goes before the next layer is built.
+    assert [(built, [id(a) for a in arrays]) for _, built, arrays in submitted] == [
+        (i, [id(a) for a in mine.written[i]]) for i in (0, 2)]
+    assert mx.array_equal(logits, expected).item()
+    assert "update_and_fetch" not in vars(cache[1])
+    for leaf in (cache[0], cache[2]):
+        assert vars(leaf)["update_and_fetch"].update == type(leaf).update_and_fetch.__get__(leaf)
+    transaction.commit(1)
+    assert all("update_and_fetch" not in vars(c) for c in cache)
+    del submitted[:]
+    lm(mx.ones((1, 1, 4)), cache)
+    assert submitted == []
+
+
+def test_a_verify_hook_is_invisible_to_the_cache_transactions_and_other_caches(monkeypatch):
+    lm, _, caches, verify, submitted, _, PoolingCache = _cache_writing_world(monkeypatch)
+    from mlx_vlm.speculative import common
+    from mlx_vlm.speculative.cache_state import start_speculative_cache
+
+    started, seen, hooked = [], [], []
+    monkeypatch.setattr(common, "start_speculative_cache", lambda *a: started.append(start_speculative_cache(*a)) or started[-1])
+
+    def during(cache):
+        try:
+            start_speculative_cache([cache[0]], 1)
+        except RuntimeError as error:
+            seen.append(str(error))
+        hooked.extend((leaf, vars(leaf)["update_and_fetch"]) for leaf in (cache[0], cache[2]))
+        end(started[-1])
+
+    class Failed(Exception):
+        pass
+
+    def fail(transaction):
+        raise Failed
+
+    lm.during = during
+    for end in (lambda transaction: transaction.abort(), lambda transaction: transaction.commit(2), fail):
+        cache = caches(lambda: PoolingCache(4))
+        if end is fail:
+            with pytest.raises(Failed):
+                verify(cache)
+        else:
+            verify(cache)
+            assert cache[1].pooled.shape == (1, 2, 4)
+        assert all("update_and_fetch" not in vars(c) for c in cache)
+    assert seen == ["A rotating cache transaction is already active."] * 3
+    assert [built for _, built, _ in submitted] == [0, 0, 0]
+    assert len(hooked) == 6 and all(transaction.update == type(leaf).update_and_fetch.__get__(leaf) for leaf, transaction in hooked)
+
+
+def test_plain_forwards_and_tap_scopes_are_untouched_by_a_verify(monkeypatch):
+    import threading
+    import mlx.core as mx
+    from unsloth_zoo.mlx import inference
+
+    lm, Layer, caches, verify, submitted, _, _ = _cache_writing_world(monkeypatch)
+    layers, seen = lm.model.layers, []
+
+    def during(cache):
+        lm.during = lambda cache: None
+        seen.append([type(layer) for layer in layers])
+        plain = threading.Thread(target = lambda: lm(mx.ones((1, 2, 4)), caches()), name = "plain")
+        plain.start()
+        plain.join(10)
+        seen.append(plain.is_alive())
+        inference._hold_tap_recording(layers, True)
+        inference._hold_tap_recording(layers, False)
+
+    lm.during = during
+    verify(caches())
+    assert seen == [[Layer] * 3, False]
+    assert [name for name, _, _ in submitted] == ["MainThread"] * 2
+    assert all(type(layer) is Layer for layer in layers)
+
+
 def test_an_invariant_verify_block_tells_the_head_which_rows_draw_greedily(monkeypatch):
     import importlib
     from types import SimpleNamespace
@@ -1714,7 +1861,7 @@ def test_a_width_its_prior_prices_too_high_is_served_once_timed_cheaper(frontier
     assert chosen.most_common(1)[0][0] == served_most and chosen[served_most] > 270
     assert min(budget.samples.values()) >= budget.PROBE_SAMPLES
     from unsloth_zoo.mlx.speculative import _verify_work
-    assert _verify_work(3, 0, True, False, 4) < _verify_work(4, 0, True, False, 4) < _verify_work(5, 0, True, False, 4)
+    assert _verify_work(3, 0, True) < _verify_work(4, 0, True) < _verify_work(5, 0, True)
 
 
 def test_a_frontier_budget_prices_a_width_by_its_first_timing():
@@ -1838,6 +1985,29 @@ def test_a_sized_budget_hands_the_controller_poor_drafts():
         row.proposer.propose = lambda toks, n, c=calls: c.append(1) or [7, 8]
         engine._round = lambda plan, states: seen.append((plan.tree, plan.tree or plan.width, row.draft.tree_rows, states[0].copy_available)) or [row.take([2, 3])]
         assert next(engine.step()).tokens == [2, 3] and seen == [(*expected, expected[0], 0 if expected[0] else 2)] and bool(calls) == (not expected[0])
+
+
+def test_sized_tree_sampling_compares_timed_trees_against_plain():
+    state = RowState(DraftController(max_depth = 7).new_reply())
+    for value in state.stats.draft:
+        value.value = 0.2
+    costs = {3: 1.0, 8: 1.3}
+    assert SizedTreeBudget(costs).yields_to_controller(state, 7)
+    for seconds, should_yield in ((0.02, False), (0.04, True)):
+        budget = SizedTreeBudget(costs, plain_prior = 0.015)
+        for _ in range(budget.PROBE_SAMPLES):
+            assert not budget.yields_to_controller(state, 7)
+            budget.observe(8, [2], seconds)
+        assert budget.yields_to_controller(state, 7) == should_yield
+        assert budget.yields_to_controller(state, 7, 0.005)
+        assert not budget.yields_to_controller(state, 7, 0.03)
+
+    budget = SizedTreeBudget(costs, plain_prior = 0.015)
+    for _ in range(budget.RATE_ROUNDS):
+        assert not budget.yields_to_controller(state, 7)
+        width = budget.size([(0.4, 1)] * 7)
+        budget.observe(width, (), 0.2, first_use = True)
+    assert budget.yields_to_controller(state, 7)
 
 
 def test_a_sized_budget_yields_while_its_trees_emit_slower_than_plain_steps():
