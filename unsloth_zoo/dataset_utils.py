@@ -4199,8 +4199,7 @@ def _starts_with_bos(text, bos_token):
 
 
 def _tokenize_one_bos(tokenizer, texts, bos_token, add_special_tokens, **kwargs):
-    """tokenizer(texts), where a row that already starts with BOS text is not given a second one. Decided per row:
-    one flag for the whole dataset left two BOS, or none, on the other rows of a mix of rendered and plain text."""
+    """No second BOS on a row already starting with one, decided per row: a dataset-wide flag left two BOS, or none, on mixed rows."""
     has_bos = [_starts_with_bos(x, bos_token) for x in ([texts] if isinstance(texts, str) else texts)] \
         if add_special_tokens else []
     if not any(has_bos) or all(has_bos):
@@ -4373,7 +4372,7 @@ def sft_prepare_dataset(
         if chat_template is None:
             chat_template = ''
 
-        # A template with a literal BOS: no BOS for any row. Else _tokenize_one_bos drops the duplicate row by row.
+        # Literal BOS in the template: add none. Else _tokenize_one_bos drops duplicates per row.
         add_special_tokens = True
         bos_token_1 = getattr(processing_class, 'bos_token', None)
         bos_token_2 = getattr(tokenizer, 'bos_token', None)
@@ -4397,7 +4396,6 @@ def sft_prepare_dataset(
         if _text_eos: _text_ends += (_text_eos,)
         _auto_eos = False
         if _text_eos:
-            # A tokenizer that appends EOS itself (add_eos_token = True) needs none from us, unless special tokens are off.
             try:
                 _probe = tokenizer("a", add_special_tokens = add_special_tokens)["input_ids"]
                 _auto_eos = bool(_probe) and _probe[-1] == getattr(tokenizer, "eos_token_id", None)

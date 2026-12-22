@@ -178,7 +178,6 @@ def _one_bos_tokenizer(auto_eos = False):
 
 
 def _mixed(rows, layout, tokenizer, **args):
-    """rows: (prompt, completion) pairs, through the text column, formatting_func or prompt / completion."""
     settings = Args()
     for key, value in args.items(): setattr(settings, key, value)
     trainer, formatting_func = DummyTrainer(), None
@@ -196,7 +195,7 @@ def _mixed(rows, layout, tokenizer, **args):
 PLAIN, RENDERED, TWICE = ("hi ", "there"), ("<s> hi ", "you"), ("<s><s> hi ", "you")
 
 
-# A prompt / completion row gets its EOS from the completion, so auto_eos applies to the other two layouts only.
+# prompt / completion rows get EOS from the completion, so auto_eos only varies for the other layouts.
 @pytest.mark.parametrize("layout, auto_eos", [("text", False), ("text", True), ("formatting_func", False),
                                               ("formatting_func", True), ("prompt_completion", False)])
 @pytest.mark.parametrize("order", [(PLAIN, RENDERED, PLAIN, TWICE), (RENDERED, PLAIN, TWICE, PLAIN)], ids = ["plain_first", "rendered_first"])
@@ -205,7 +204,7 @@ def test_mixed_rows_get_one_bos_each(order, layout, auto_eos):
     ids = {PLAIN: [0, 3, 4, 1], RENDERED: [0, 3, 5, 1], TWICE: [0, 0, 3, 5, 1]}
     assert [row["input_ids"] for row in rows] == [ids[x] for x in order]
     if layout == "prompt_completion":
-        # Some TRL versions get labels built from the mask.
+        # Some TRL versions have no completion_mask, only labels.
         masks = [row.get("completion_mask") or [int(x != -100) for x in row["labels"]] for row in rows]
         assert masks == [[0] * (len(ids[x]) - 2) + [1, 1] for x in order]
     else:
