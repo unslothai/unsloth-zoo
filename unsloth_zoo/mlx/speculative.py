@@ -150,6 +150,7 @@ class RoundPlan:
     controller_depth: int = 0
     trim: bool = False
     tree: int = 0
+    mtp_probe: bool = False
 
     @property
     def width(self) -> int:
@@ -200,6 +201,7 @@ class ReplyStats:
         # Per source: the doubling back-off, and the token count to retry an unused source at.
         self.backoff = {"copy": backoff, "draft": backoff}
         self.probe_at = {"copy": 0, "draft": 0}
+        self.mtp: _MTPReply | None = None
 
     def draft_rate(self, position: int) -> float:
         # A position nobody has reached is assumed no better than the one before it.
@@ -266,6 +268,28 @@ class _CycleCosts:
                 blocks.append((previous + keys, other + total, samples + weight))
         points = [(key, total / weight) for keys, total, weight in blocks for key in keys]
         return DraftController._extrapolate(points, width, 0.0) if points else float("inf")
+
+
+def _lower_quartile(durations: deque[float], recent_samples: int) -> float:
+    ordered = sorted(durations)
+    recent = sorted(list(durations)[-recent_samples:])
+    return min(ordered[len(ordered) // 4], recent[len(recent) // 4])
+
+
+@dataclass
+class _MTPReply:
+    rounds: int = 0
+    depth: int | None = None
+    depth_since: int = 0
+    check_at: int = 0
+    trial: int = 0
+    attempts: int = 0
+    reference: float | None = None
+    plain_retry_at: float = 0.0
+    copy_retry_at: float = 0.0
+    copy_backoff: int = 0
+    rechecked: dict[int, int] = field(default_factory = dict)
+    trials: dict[int, int] = field(default_factory = dict)
 
 
 class _Calibration:
@@ -365,6 +389,7 @@ class RowState:
     catch_up: int = 0
     folded_replay: bool = False
     priming: int = 0
+    mtp_backlog: int | None = None
 
 
 @dataclass
@@ -443,6 +468,14 @@ class DraftController:
         self.explore_fraction = explore_fraction
         self._credit = 0.0
         self._parallel_credit = 0.0
+        self._mtp_costs: dict[int, deque[float]] | None = None
+        self._mtp_plain_cost = _Ema()
+        self._mtp_debt = 0.0
+        self._mtp_plain_at = 0.0
+        self._mtp_probe_plain = False
+        self._mtp_previous: tuple[_MTPReply, int] | None = None
+        self._mtp_interval: tuple[_MTPReply, int, float] | None = None
+        self._mtp_charge: tuple[float, float, float] | None = None
         self._calibration_wait: tuple[float, float] | None = None
         # The best candidate's rate while a probe runs: the probe pays its measured shortfall.
         self._reference: float | None = None
@@ -514,8 +547,11 @@ class DraftController:
         return self._reply_stats()
 
     def _reply_stats(self) -> ReplyStats:
-        return ReplyStats(self.draft_acceptance, self.copy_acceptance, self._base_backoff, self.seed_weight,
+        stats = ReplyStats(self.draft_acceptance, self.copy_acceptance, self._base_backoff, self.seed_weight,
                           self.reply_local_doubt)
+        if self._mtp_costs is not None:
+            stats.mtp = _MTPReply()
+        return stats
 
     def plain_seconds(self) -> float | None:
         cost = self.plain_cost.get(_bucket(1))
@@ -713,11 +749,14 @@ class DraftController:
     def prepare_plan(self, rows: Sequence[RowState]) -> _PreparedPlan:
         """Choose without publishing probe/window changes while the next draft is running."""
         planner = copy.copy(self)
-        for name in self._PLANNING_FIELDS:
+        fields = self._PLANNING_FIELDS
+        if self._mtp_costs is not None and len(rows) == 1:
+            fields += ("_mtp_plain_at", "_mtp_probe_plain")
+        for name in fields:
             setattr(planner, name, copy.copy(getattr(self, name)))
         plan = planner.plan(rows)
         return _PreparedPlan(self, self._plan_epoch, tuple(replace(row) for row in rows), self._cycle_ready(rows),
-                             plan, {name: getattr(planner, name) for name in self._PLANNING_FIELDS})
+                             plan, {name: getattr(planner, name) for name in fields})
 
     @staticmethod
     def _all_draft(plan: RoundPlan) -> bool:
@@ -728,6 +767,123 @@ class DraftController:
             deepened = tuple(RowPlan("draft", self._cap(state, self.max_depth)) for state in rows)
             return RoundPlan("round", rows = deepened, split = True, trim = True)
         return plan
+
+    def _mtp_plain_step(self) -> float:
+        return self._mtp_plain_cost.value or self._plain_step(1)
+
+    def _mtp_plain_recheck(self, room: int, rate: float) -> RoundPlan | None:
+        length = min(room, self.max_window, 4)
+        if room <= self.max_depth + 1 or length < 3:
+            return None
+        loss = length * max(0.0, self._mtp_plain_step() - 1 / rate)
+        # A stale estimate cannot veto its own refresh. Charge the measured loss after the window.
+        reserve = min(loss, self.probe_every * self.explore_fraction / rate)
+        cadence = min(self.stale_after, self.probe_every * (1 if loss <= reserve else 2))
+        if self.steps - self._mtp_plain_at < cadence or reserve > self._credit - self._mtp_debt:
+            return None
+        self._mtp_plain_at = self.steps
+        self._mtp_probe_plain, self._reference = True, rate
+        return RoundPlan("plain", length)
+
+    def _mtp_plan(self, rows: Sequence[RowState], room: int) -> RoundPlan | None:
+        state, = rows
+        if state.mtp_backlog is not None:
+            state = replace(state, catch_up = state.mtp_backlog, folded_replay = state.mtp_backlog <= self.max_depth + 1)
+            rows = (state,)
+        reply, costs = state.stats.mtp, self._mtp_costs
+        widest = min(self.max_depth, room - 1)
+        if widest < 1:
+            return RoundPlan("plain", 1)
+        anchor = max(1, (self.max_depth + 1) // 2 - 1)
+        samples = SizedTreeBudget.PROBE_SAMPLES
+
+        def round_at(depth: int, probe: bool = False) -> RoundPlan:
+            return RoundPlan("round", rows = (RowPlan("draft", depth),), mtp_probe = probe)
+
+        prices = {depth: _lower_quartile(window, samples) for depth, window in costs.items() if len(window) >= 2}
+        expected = lambda depth: state.stats.expected(RowPlan("draft", depth))
+        credit = self._credit - self._mtp_debt
+        plain_rate = 1 / self._mtp_plain_step() if 1 in self.plain_cost else 0.0
+        plain_worth = plain_rate * self.plain_margin
+        pairs = self._replay_pairs(rows)
+        replay_per_token = self._replay_seconds(pairs, rows, room) / min(room, SizedTreeBudget.PROBE_SETTLED_EVERY)
+        rates = {0: plain_rate}
+        for depth, price in prices.items():
+            if depth <= widest:
+                emitted = expected(depth)
+                seconds = price + replay_per_token * emitted
+                rates[depth] = emitted / seconds
+        best = max(rates, key = lambda depth: rates[depth] if depth else plain_worth)
+        anchored = ((best or not pairs) and anchor in rates and
+                    (reply.rounds < samples or reply.depth == anchor and reply.rounds < SizedTreeBudget.PROBE_EVERY
+                     and rates[anchor] * self.probe_margin >= rates[best]))
+        threshold = max(rates[best], plain_worth)
+        if anchored:
+            best = anchor
+        elif (best or not pairs) and reply.depth in rates and (reply.rounds < reply.check_at
+                                                      or rates[reply.depth] * (1 + self.explore_fraction / 2) >= threshold):
+            best = reply.depth
+        threshold = max(rates[best], plain_worth)
+        if threshold and (copies := self._winning_copy(rows, minimum_rate = threshold)):
+            if (plain_price := self.plain_cost.get(1)) and plain_price.count >= 2:
+                return self._mtp_plain_recheck(room, self.score(copies, rows)) or copies
+            return copies
+        if 0 < reply.trial <= widest and reply.attempts < samples:
+            self._reference = reply.reference
+            return round_at(reply.trial, True)
+        if (best or not pairs or not prices) and room > self.max_depth + 1:
+            for depth in (anchor, 1, 2):
+                if depth <= widest and depth not in prices and reply.trials.get(depth, 0) < samples:
+                    return round_at(depth, True)
+        plain_price = self.plain_cost.get(1)
+        if (plain_price is None or plain_price.count < 2) and (pairs or room > self.max_depth + 1):
+            return RoundPlan("plain", min(room, self.max_window, 3))
+        if not prices or not rates[best]:
+            return None
+        if anchored:
+            return round_at(anchor)
+        incumbent = round_at(best) if best else RoundPlan("plain", min(room, self.max_window, SizedTreeBudget.PROBE_EVERY))
+        if best and (retry := self._mtp_plain_recheck(room, rates[best])):
+            return retry
+
+        def affordable(depth: int, price: float) -> bool:
+            loss = price - expected(depth) / rates[best]
+            regret = (2 if costs.get(depth) else 3) * max(0.0, loss)
+            if state.catch_up > self.max_depth + 1:
+                regret += max(0.0, loss + self._replay_seconds(state.catch_up, rows))
+            return regret <= credit
+
+        if (not best or reply.rounds >= reply.check_at) and room > self.max_depth + 1 and credit >= 0:
+            if not best and state.stats.unspeculated >= self.probe_every and self.steps >= reply.plain_retry_at:
+                rival = max((depth for depth in rates if depth), key = rates.get, default = None)
+                if rival is not None and room > self.max_depth + rival + 2 and affordable(rival, prices[rival]):
+                    self._reference = plain_rate
+                    return round_at(rival, True)
+            elif best and best == reply.depth:
+                rivals = [depth for depth in rates if depth > best and
+                          reply.rounds - reply.rechecked.get(depth, -SizedTreeBudget.PROBE_EVERY) >= SizedTreeBudget.PROBE_EVERY]
+                rival = max(rivals, key = rates.get, default = None)
+                if (rival is not None and rates[rival] * self.probe_margin >= rates[best]
+                        and affordable(rival, prices[rival])):
+                    self._reference = rates[best]
+                    return round_at(rival, True)
+            points = sorted(prices.items())
+            for depth in range(1, widest + 1):
+                if depth in prices or reply.trials.get(depth, 0) >= samples:
+                    continue
+                cost = self._extrapolate(points, depth, self._VERIFY_SLOPE / plain_rate if plain_rate else 0.0)
+                if expected(depth) > cost * rates[best] * self.hysteresis and affordable(depth, cost):
+                    self._reference = rates[best] or None
+                    return round_at(depth, True)
+        if state.copy_available and self.steps >= reply.copy_retry_at:
+            probe, sources = self._source_probe(incumbent, [replace(state, can_draft = False)])
+            if sources:
+                regret = self.round_seconds(probe, rows) * self._overhead(1) - state.stats.expected(probe.rows[0]) / rates[best]
+                if regret <= credit or self._unmeasured(sources, rows):
+                    self._reference = rates[best]
+                    probe = replace(probe, mtp_probe = True)
+                    return self._split_due(probe) if self._measured_parts(probe, rows) else replace(probe, split = True)
+        return incumbent
 
     def plan(self, rows: Sequence[RowState], prepared: _PreparedPlan | None = None) -> RoundPlan:
         """The next round for these rows, or a plain window."""
@@ -747,6 +903,10 @@ class DraftController:
         if self.fixed_depth:
             exact = tuple(self._exact_row(state) for state in rows)
             return RoundPlan("round", rows = exact) if any(row.length for row in exact) else RoundPlan("plain", 1)
+        if self._mtp_costs is not None and len(rows) == 1 and rows[0].stats.mtp is not None and rows[0].can_draft:
+            self._mtp_probe_plain = False
+            if mtp := self._mtp_plan(rows, room):
+                return mtp
         cycle = self.cycle_cost.get(_bucket(len(rows)))
         trimmed_ready = self.trims and cycle is not None and cycle.ready
         parallel = self.trims and len(rows) > 1
@@ -965,13 +1125,15 @@ class DraftController:
             return False
         return any((self.copy_acceptance if source == "copy" else self.draft_acceptance[0]).count <= 1 for source in sources.values())
 
-    def _account(self, batch: int, emitted: int, seconds: float, charged: float | None = None) -> None:
+    def _account(self, batch: int, emitted: int, seconds: float, charged: float | None = None, *, native: bool = False) -> None:
         earned = self.explore_fraction * seconds
         spent = 0.0
         if self._reference is not None:
             charged = seconds if charged is None else charged
             spent = charged * max(0.0, 1.0 - emitted / (charged * self._reference))
-        self._credit += earned - spent
+        if native:
+            self._mtp_debt += spent
+        self._credit += earned - (0.0 if native else spent)
         if self.trims and batch > 1:
             # A probe for one reply delays every row in the batch.
             self._parallel_credit += earned / batch - spent
@@ -999,11 +1161,12 @@ class DraftController:
             return True
         return self._winning_copy(rows, first = True) is not None
 
-    def _winning_copy(self, rows: Sequence[RowState], *, first: bool = False) -> RoundPlan | None:
+    def _winning_copy(self, rows: Sequence[RowState], *, first: bool = False, minimum_rate: float | None = None) -> RoundPlan | None:
         if not any(state.copy_available for state in rows):
             return None
         copying = [RowState(state.stats, False, state.copy_available, state.remaining) for state in rows]
-        best, rate = None, self.score(RoundPlan("plain", 1), rows) * self.plain_margin
+        best = None
+        rate = minimum_rate if minimum_rate is not None else self.score(RoundPlan("plain", 1), rows) * self.plain_margin
         widest = 1 + min(self.max_copy, max(state.copy_available for state in rows))
         for width in range(2, widest + 1):
             copies = self._round_at(width, copying)
@@ -1016,6 +1179,17 @@ class DraftController:
         return self._split_due(best) if self._measured_parts(best, rows) else replace(best, split = True)
 
     def observe_interval(self, seconds: float) -> None:
+        if self._mtp_charge is not None:
+            (equivalent, charged, limit), self._mtp_charge = self._mtp_charge, None
+            if math.isfinite(seconds):
+                self._mtp_debt += max(0.0, min(seconds, limit) - equivalent - charged)
+        if self._mtp_interval is not None:
+            (reply, depth, inner), self._mtp_interval = self._mtp_interval, None
+            if 0 < seconds <= self._STALL_RATIO * inner:
+                window = self._mtp_costs.setdefault(depth, deque(maxlen = SizedTreeBudget.PRICE_SAMPLES))
+                window.append(seconds)
+                if reply.trial == depth and len(window) >= 2:
+                    reply.trial, reply.attempts, reply.check_at = 0, 0, reply.rounds
         if self._priced_round is None:
             return
         (bucket, priced), self._priced_round = self._priced_round, None
@@ -1030,6 +1204,20 @@ class DraftController:
             return
         self._plan_epoch += 1
         bucket = _bucket(len(rows))
+        native = len(rows) == 1 and rows[0].can_draft and rows[0].stats.mtp is not None
+        paid = native and self._mtp_probe_plain
+        if self._mtp_costs is not None:
+            self._mtp_previous = self._mtp_interval = self._mtp_charge = None
+            if len(rows) == 1 and (reply := rows[0].stats.mtp) is not None:
+                reply.depth, reply.trial, reply.attempts = None, 0, 0
+                if native and step_seconds is not None and math.isfinite(step_seconds) and step_seconds > 0:
+                    self._mtp_plain_at = self.steps + steps
+                    price = self.plain_cost.get(1)
+                    if self._mtp_probe_plain and price is not None and step_seconds < self._mtp_plain_step():
+                        self._mtp_plain_cost = _Ema(step_seconds, price.count + 1)
+                    elif self._mtp_plain_cost.count:
+                        self._mtp_plain_cost.update_time(step_seconds, self.cost_alpha)
+                self._mtp_probe_plain = False
         if step_seconds is not None:
             self.plain_cost.setdefault(bucket, _Ema()).update_time(step_seconds, self.cost_alpha)
         for state in rows:
@@ -1045,7 +1233,7 @@ class DraftController:
         if overhead is not None:
             overhead.value = 1.0 + (overhead.value - 1.0) * 0.5 ** (steps / self._OVERHEAD_HALF_LIFE)
         self._overhead_ratios.pop(bucket, None)
-        self._account(len(rows), steps * len(rows), seconds)
+        self._account(len(rows), steps * len(rows), seconds, native = paid)
         self._reference = None
         self._measured_at[(bucket, "plain")] = self.steps
 
@@ -1122,6 +1310,9 @@ class DraftController:
         self._plan_epoch += 1
         bucket = _bucket(len(rows))
         alpha = self.acceptance_alpha
+        native = plan.mtp_probe and len(rows) == 1 and rows[0].can_draft and rows[0].stats.mtp is not None
+        if self._mtp_costs is not None:
+            self._record_mtp_round(plan, rows, seconds, first_use)
         wall = seconds * self._overhead(len(rows))
         emitted = sum(min(max(0, int(count)), row.length) + 1 for row, count in zip(plan.rows, accepted))
         calibrating = plan.trim and len(rows) > 1 and not self._cycle_ready(rows) and bucket in self.plain_cost
@@ -1135,7 +1326,15 @@ class DraftController:
                 self._parallel_credit -= max(0.0, stall_free - plain)
                 # The completed cycle can still owe a wait for the next block.
                 self._calibration_wait = (max(wall, plain), limit)
-        self._account(len(rows), emitted, wall, stall_free)
+        if native and plan.rows[0].source == "draft" and self._reference is not None:
+            equivalent = emitted / self._reference
+            window = self._mtp_costs.get(plan.rows[0].length)
+            if window:
+                limit = max(limit, self._STALL_RATIO * _lower_quartile(window, SizedTreeBudget.PROBE_SAMPLES))
+            self._mtp_charge = equivalent, max(0.0, stall_free - equivalent), limit
+        self._account(len(rows), emitted, wall, stall_free, native = native)
+        if native:
+            self._probing_sources, self._reference = {}, None
         for i, (row, state, count) in enumerate(zip(plan.rows, rows, accepted)):
             count = max(0, min(int(count), row.length))
             # An engine-deepened round trains only the positions the controller can plan.
@@ -1228,6 +1427,48 @@ class DraftController:
         self._measured_at[self._identity(plan, bucket)] = self.steps
         if verify.count >= 2 and (self._cycle_ready(rows) if plan.trim else not plan.split):
             self._priced_round = (bucket, self.round_seconds(plan, rows))
+
+    def _record_mtp_round(self, plan: RoundPlan, rows: Sequence[RowState], seconds: float, first_use: bool) -> None:
+        previous, self._mtp_previous, self._mtp_interval = self._mtp_previous, None, None
+        self._mtp_charge = None
+        if len(rows) != 1 or not rows[0].can_draft or (reply := rows[0].stats.mtp) is None:
+            return
+        state, depth = rows[0], plan.rows[0].length
+        if plan.rows[0].source != "draft":
+            reply.trial, reply.attempts = 0, 0
+            if plan.rows[0].source == "copy":
+                if plan.mtp_probe:
+                    reply.copy_backoff = min(2 * (reply.copy_backoff or self._base_backoff), self._max_backoff)
+                    reply.copy_retry_at = self.steps + reply.copy_backoff
+                else:
+                    reply.copy_retry_at, reply.copy_backoff = 0, 0
+            return
+        checked = reply.rounds >= reply.check_at
+        reply.rounds += 1
+        if plan.mtp_probe:
+            reply.plain_retry_at = self.steps + self.probe_every
+            reply.attempts = reply.attempts + 1 if reply.trial == depth else 1
+            reply.trial = depth
+            reply.reference = self._reference
+            reply.trials[depth] = reply.trials.get(depth, 0) + 1
+            if len(self._mtp_costs.get(depth, ())) >= 2:
+                reply.rechecked[depth] = reply.rounds
+        else:
+            changed = reply.depth != depth
+            if changed:
+                reply.depth_since = reply.rounds
+            reply.trial, reply.attempts, reply.depth = 0, 0, depth
+            if reply.rounds > SizedTreeBudget.PROBE_SAMPLES and (checked or changed):
+                cadence = (SizedTreeBudget.PROBE_EVERY if reply.rounds - reply.depth_since < SizedTreeBudget.RATE_ROUNDS
+                           else SizedTreeBudget.PROBE_SETTLED_EVERY)
+                reply.check_at = reply.rounds + cadence
+        backlog = state.catch_up if state.mtp_backlog is None else state.mtp_backlog
+        if (first_use or plan.split or backlog > self.max_depth + 1
+                or state.remaining is not None and state.remaining <= self.max_depth + 1):
+            return
+        self._mtp_previous = reply, depth
+        if previous is not None and previous[0] is reply and previous[1] == depth:
+            self._mtp_interval = reply, depth, seconds
 
 
 class TreeBudget:
@@ -1975,6 +2216,9 @@ class SpeculativeEngine:
         controller.min_rows = getattr(drafter, "min_verify_rows", 0)
         controller.reply_local_doubt = getattr(drafter, "reply_local_doubt", False)
         controller.copy_profile = getattr(drafter, "copy_work", None)
+        if (getattr(drafter, "_native_mtp", False) and controller.max_depth and not controller.fixed_depth
+                and controller._mtp_costs is None):
+            controller._mtp_costs = {}
         self._mrope = hasattr(self.lm, "_rope_deltas")
         self._rows: list[_Row] = []
         self._deferred: dict = {}
@@ -2028,6 +2272,7 @@ class SpeculativeEngine:
         self._cache = _join(self._cache, row.cache, len(self._rows))
         self._rows.append(state)
         self._prepared_plan = self._round_started = None
+        self._interrupt_mtp_trial()
 
     def remove(self, uid) -> None:
         keep = [i for i, row in enumerate(self._rows) if row.uid != uid]
@@ -2044,6 +2289,16 @@ class SpeculativeEngine:
         if self.drafter is not None:
             self.draft_cache = _split(self.draft_cache, keep)
         self._prepared_plan = self._round_started = None
+        self._interrupt_mtp_trial()
+
+    def _interrupt_mtp_trial(self) -> None:
+        controller = self.controller
+        if controller._mtp_costs is not None:
+            controller._mtp_previous = controller._mtp_interval = controller._mtp_charge = None
+            controller._mtp_probe_plain = False
+            for row in self._rows:
+                if (reply := row.state.stats.mtp) is not None:
+                    reply.trial, reply.attempts = 0, 0
 
     def step(self, waiting: Callable[[], bool] | None = None) -> Iterator[StepOutput]:
         """One round or plain window, each row's tokens as they are decoded. Finished rows leave once it is consumed."""
@@ -2089,6 +2344,8 @@ class SpeculativeEngine:
                 finally:
                     self._round_budget = None
             plain = 0
+            if emitted is None and plan.mtp_probe:
+                self.controller._mtp_probe_plain = True
             for taken in [emitted] if emitted is not None else self._plain(max(1, plan.length), states, waiting):
                 plain += emitted is None
                 if yielded and plain > 1:   # credited as decoded: a consumer may stop at EOS without resuming the window
@@ -2110,6 +2367,7 @@ class SpeculativeEngine:
 
     def _states(self, snapshot: bool = False, *, skip_copy: bool = False) -> list[RowState]:
         states = []
+        solo_mtp = self.controller._mtp_costs is not None and len(self._rows) == 1
         for row in self._rows:
             state = replace(row.state) if snapshot else row.state
             state.remaining = row.remaining
@@ -2117,6 +2375,7 @@ class SpeculativeEngine:
                 0 if skip_copy else (len(row.proposer.propose(row.tokens, self.controller.max_copy)) if row.speculates else 0)
             )
             state.can_draft = row.draft is not None and row.draft.ready
+            state.mtp_backlog = len(row.draft.tokens) if solo_mtp and isinstance(row.draft, HeadRow) else None
             state.catch_up = getattr(row.draft, "pending_pairs", 0)
             state.folded_replay = state.catch_up <= self.controller.max_depth + 1
             prefix = getattr(row.draft, "prefix", None)
@@ -4659,6 +4918,8 @@ def native_mtp_drafter(model_path: str | Path, target: nn.Module, *, lazy: bool 
             and any(key.endswith(".scales") for key, _ in tree_flatten(target.parameters()))):
         kwargs.setdefault("quantize", True)
     drafter = _head_drafter(model, target, lazy = lazy, fast_verify = fast_verify, **kwargs)
+    if isinstance(drafter, (MTPDrafter, _Qwen4HeadDrafter)):
+        drafter._native_mtp = True
     if isinstance(drafter, _Qwen4HeadDrafter):
         drafter.reply_local_doubt = True
     return drafter

@@ -2,7 +2,7 @@
 
 import itertools
 import random
-from collections import Counter
+from collections import Counter, deque
 from math import prod
 from dataclasses import replace
 from types import SimpleNamespace
@@ -1464,6 +1464,119 @@ def test_shortlist_construction_is_not_learned_as_recurring_draft_work(monkeypat
     table.weight = mx.ones((128, 64))
     head.prepare()
     assert inference.first_use_work() == before + 2
+
+
+def _native_mtp(prices, depth = 3, plain = 0.014):
+    c = DraftController(max_depth = depth)
+    c._mtp_costs = {i: deque(samples) for i, samples in enumerate(prices, 1)}
+    c.plain_cost[1] = _Ema(plain, 2)
+    row = RowState(c.new_reply(), remaining = 256)
+    row.stats.mtp.rounds = SizedTreeBudget.PROBE_SAMPLES
+    return c, row
+
+
+@pytest.mark.parametrize("depth", [1, 3])
+def test_mtp_depth_settles_on_local_acceptance_and_steady_price(depth):
+    c, row = _native_mtp([[0.018] * 3, [0.0215] * 3, [0.0245] * 3 + [0.160]])
+    low, high = (0.55, 0.45, 0.30), (0.95, 0.95, 0.95)
+    row.stats.draft[:] = [_Ema(value, 32) for value in (low if depth == 1 else high)]
+    chosen = c.plan([row])
+    assert chosen.width == depth + 1 and not chosen.split
+    c.record_round(chosen, [row], [0], seconds = 0.020)
+    row.stats.draft[:] = [_Ema(value, 32) for value in (high if depth == 1 else low)]
+    for _ in range(SizedTreeBudget.PROBE_EVERY):
+        held = c.plan([row])
+        assert held.width == depth + 1
+        c.record_round(held, [row], [int(depth == 1)], seconds = 0.020)
+    assert c.plan([row]).width == 5 - depth
+
+@pytest.mark.parametrize("priced", [False, True])
+def test_mtp_continuing_probe_keeps_its_incumbent_reference(priced):
+    c, row = _native_mtp([[0.018] * 2, [0.021] * 2] + ([[0.0245] * 2] if priced else []))
+    row.stats.draft[:] = [_Ema(value, 32) for value in (0.95, 0.95, 0.45 if priced else 0.95)]
+    if priced:
+        row.stats.mtp.depth, c._credit = 2, 0.050
+    plan = c.plan([row])
+    reference, credit = c._reference, c._credit
+    assert plan.width == 4 and plan.mtp_probe
+    c.round_seconds = lambda *_: 0.040
+    c._unspeculated = row.stats.unspeculated = 20
+    c.record_round(plan, [row], [0], seconds = 0.020, first_use = True)
+    assert c._unspeculated == row.stats.unspeculated == 0
+    c.observe_interval(1.0 if priced else 0.040)
+    assert c._credit - c._mtp_debt == pytest.approx(credit + 0.020 * c.explore_fraction - ((0.080 if priced else 0.040) - 1 / reference))
+    assert c._credit == pytest.approx(credit + 0.020 * c.explore_fraction)
+    assert c.plan([row]) == plan and c._reference == reference
+    if not priced:
+        for _ in range(SizedTreeBudget.PROBE_SAMPLES + 1):
+            fresh = replace(row, stats = c.new_reply())
+            fresh.stats.draft[:] = [_Ema(0.95, 32) for _ in range(3)]
+            fresh.stats.mtp.rounds, c._credit = SizedTreeBudget.PROBE_SAMPLES, 0.3
+            assert c.plan([fresh]) == plan
+            c.record_round(plan, [fresh], [0], seconds = 0.020, first_use = True)
+        c.plain_cost.clear()
+        tail = RowState(c.new_reply(), remaining = 4, catch_up = 2048, priming = 2048)
+        assert c.plan([tail]) == RoundPlan("plain", 3)
+
+@pytest.mark.parametrize("price, warm, accepted", [(0.020, False, 0), (0.060, False, 0), (0.020, True, 0), (0.020, False, 1)])
+def test_mtp_reprices_plain_while_drafting(price, warm, accepted):
+    c, _ = _native_mtp([[0.016] * 5], depth = 1, plain = price)
+    for actual in ([0.020, 0.005] if warm else [0.005]):
+        row = RowState(c.new_reply(), remaining = 256)
+        row.stats.draft[0] = _Ema(0.999 if accepted else 0.001, 100)
+        while row.remaining > 64:
+            if (plan := c.plan([row])).kind == "plain":
+                c.record_plain([row], plan.length, plan.length * actual, actual)
+                row.remaining -= plan.length
+                if actual < 0.020:
+                    break
+            else:
+                c.record_round(plan, [row], [accepted], seconds = 0.016)
+                c.observe_interval(0.016)
+                row.remaining -= accepted + 1
+    assert c._mtp_plain_step() == pytest.approx(0.005) and c.plan([row]).kind == "plain"
+    assert c.plain_seconds() > c._mtp_plain_step()
+
+
+def test_mtp_moves_off_plain_when_its_cost_rises():
+    c, row = _native_mtp([[0.016] * 5], depth = 1, plain = 0.005)
+    c._mtp_plain_cost = _Ema(0.005, 2)
+    row.stats.draft[0] = _Ema(0.001, 100)
+    for _ in range(16):
+        plan = c.plan([row])
+        if plan.kind == "round":
+            break
+        c.record_plain([row], plan.length, plan.length * 0.020, 0.020)
+    assert plan.rows == (RowPlan("draft", 1),) and c._mtp_plain_step() > 0.016
+
+
+def test_mtp_retries_a_priced_depth_after_a_plain_run():
+    c, row = _native_mtp([[0.015] * 3], depth = 1, plain = 0.010)
+    row.stats.mtp.rounds, row.stats.mtp.check_at, row.catch_up = 10, 18, 6
+    c.catch_up_cost = _Ema(0.0001)
+    row.stats.draft[0] = _Ema(0.2, 10)
+    assert c.plan([row]).kind == "plain"
+    c.record_plain([row], c.probe_every, 0.64, 0.010)
+    assert c.plan([row]).mtp_probe
+
+
+def test_mtp_copy_probes_back_off_without_mutating_shared_backoff():
+    c, row = _native_mtp([[0.008] * 3], depth = 1, plain = 0.020)
+    c._credit, row.copy_available = 1.0, 6
+    row.stats.copy = _Ema(0.02, 10)
+    c.verify_cost[1] = {5: _Ema(0.100, 2), 7: _Ema(0.100, 2)}
+    probe = c.plan([row])
+    assert probe.mtp_probe and probe.rows[0].source == "copy"
+    c.record_round(probe, [row], [0], seconds = 0.100)
+    assert row.stats.mtp.copy_retry_at == 2 * c._base_backoff and row.stats.backoff["copy"] == c._base_backoff
+
+
+def test_mtp_short_tail_without_an_eligible_price_uses_plain():
+    c, row = _native_mtp([[], [], [0.010] * 2])
+    c.plain_cost.clear()
+    c._warmup.clear()
+    row.remaining, row.copy_available = 3, 1
+    assert c.plan([row]) == RoundPlan("plain", 3)
 
 
 def test_mtp_defers_prompt_replay_without_losing_ragged_prefixes_or_tail_gaps(monkeypatch):

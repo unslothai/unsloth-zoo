@@ -4428,6 +4428,7 @@ def test_a_head_whose_overrides_name_its_checkpoint_paths_is_built_at_its_stored
         controller = DraftController(max_depth = 2)
         SpeculativeEngine(qwen4[0], controller, head)
         assert controller.reply_local_doubt is builtin
+        assert (controller._mtp_costs is not None) is builtin
 
 
 
