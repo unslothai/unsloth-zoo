@@ -8338,10 +8338,11 @@ def load_vllm(
 
                 # Flashinfer sampler maybe makes it somewhat faster on newer GPUs
                 # Tesla T4 is 280 tok/s vs 330 tok/s
-                if major_version >= 8:
+                if major_version >= 8 and Version(vllm_version) < Version("0.21.0"):
                     os.environ["VLLM_USE_FLASHINFER_SAMPLER"] = "1"
                 elif Version(vllm_version) >= Version("0.21.0"):
-                    # vLLM 0.21+ defaults it on where supported; forcing it raises on sm_75 from 0.24.
+                    # vLLM 0.21+ defaults it on where supported. Forcing it raises where vLLM's own checks say no: sm_75,
+                    # GPUs with 16 or fewer SMs, or (0.35+) no nvcc under CUDA_HOME / ninja when vLLM was imported.
                     os.environ.pop("VLLM_USE_FLASHINFER_SAMPLER", None)
                 elif Version(vllm_version) >= Version("0.11.0"):
                     # On 0.11.0, Flashinfer also works!
