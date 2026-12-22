@@ -196,11 +196,11 @@ def _mixed(rows, layout, tokenizer, **args):
 PLAIN, RENDERED, TWICE = ("hi ", "there"), ("<s> hi ", "you"), ("<s><s> hi ", "you")
 
 
-@pytest.mark.parametrize("auto_eos", [False, True])
-@pytest.mark.parametrize("layout", ["text", "formatting_func", "prompt_completion"])
+# A prompt / completion row gets its EOS from the completion, so auto_eos applies to the other two layouts only.
+@pytest.mark.parametrize("layout, auto_eos", [("text", False), ("text", True), ("formatting_func", False),
+                                              ("formatting_func", True), ("prompt_completion", False)])
 @pytest.mark.parametrize("order", [(PLAIN, RENDERED, PLAIN, TWICE), (RENDERED, PLAIN, TWICE, PLAIN)], ids = ["plain_first", "rendered_first"])
 def test_mixed_rows_get_one_bos_each(order, layout, auto_eos):
-    if auto_eos and layout == "prompt_completion": pytest.skip("a prompt / completion row gets its EOS from the completion")
     rows = _mixed(order, layout, _one_bos_tokenizer(auto_eos))
     ids = {PLAIN: [0, 3, 4, 1], RENDERED: [0, 3, 5, 1], TWICE: [0, 0, 3, 5, 1]}
     assert [row["input_ids"] for row in rows] == [ids[x] for x in order]
