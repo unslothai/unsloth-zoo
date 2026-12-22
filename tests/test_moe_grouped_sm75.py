@@ -33,6 +33,7 @@ def _env(monkeypatch):
                  "UNSLOTH_MOE_GROUPED_TRITON_MAX_ROWS", "UNSLOTH_GPTOSS_FP16_GEMM"):
         monkeypatch.delenv(name, raising = False)
     monkeypatch.setattr(SG, "_OFF_REASON", None)
+    torch._dynamo.reset()   # compiled code bakes the switches in
 
 
 # ---- CPU: routing, fallbacks, tile arithmetic, source ----
@@ -111,6 +112,35 @@ def test_traced_expert_weights_keep_mains_op(monkeypatch):
     assert MU._triton_grouped_mm_wanted(_Operand((4096, 2048)), _Operand((64, 2048, 16)))
     assert not MU._triton_grouped_mm_wanted(_Operand((4096, 2048)), _Operand((64, 2048, 1024)))
     assert not MU._triton_grouped_mm_wanted(_Operand((4096, 2048)), _Operand((8, 2048, 16)))
+
+
+@pytest.mark.parametrize("mode", ["default", "force"])
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_compiled_routing_with_a_stand_in_launch(monkeypatch, mode, dynamic):
+    """Policy, custom op, autograd and torch.compile for real, the kernel replaced by the loop: rows on both sides of the
+    size limit and an expert-sized weight in one compiled function."""
+    launches = []
+    monkeypatch.setenv("UNSLOTH_MOE_SM75_GROUPED", mode)
+    monkeypatch.setattr(SG, "_MAX_VALUES_PER_EXPERT", 100 * (256 + 16))
+    monkeypatch.setattr(SG, "sm75_mm_or_none", lambda x, w, ends: launches.append(1) or _loop(x, w, ends))
+    monkeypatch.setattr(MU, "_sm75_grouped_mm_on", lambda t: t.dtype == torch.float16)
+    monkeypatch.setattr(MU, "_grouped_mm_supported_on", lambda device: False)
+    monkeypatch.setattr(MU, "_triton_grouped_mm_wanted", lambda x, w: MU._sm75_takes(x, *w.shape))
+    def f(x, a, w, ends):
+        return MU._grouped_mm_with_backward_fix(x, a, ends).sum(1) + MU._grouped_mm_with_backward_fix(x, w, ends).sum(1)
+    compiled = torch.compile(f, fullgraph = True, dynamic = dynamic, backend = "aot_eager")
+    a, w = torch.randn(16, 256, 16, dtype = torch.float16), torch.randn(16, 256, 160, dtype = torch.float16)
+    for rows in (32, 120):
+        ends, x0 = torch.arange(1, 17, dtype = torch.int32) * rows, torch.randn(16 * rows, 256, dtype = torch.float16)
+        got = []
+        for fn in (f, compiled):
+            launches.clear()
+            x = x0.clone().requires_grad_()
+            y = fn(x, a, w, ends)
+            y.float().square().mean().backward()
+            assert len(launches) == (4 if mode == "force" else 2 if rows == 32 else 0)
+            got.append((y.detach(), x.grad))
+        assert all(torch.allclose(p.float(), q.float(), rtol = 1e-2, atol = 1e-2) for p, q in zip(*got))
 
 
 def test_declined_call_in_a_capture_never_reads_the_host(monkeypatch):

@@ -564,6 +564,24 @@ def _record_grouped_mm_sync(kind):
         )
 
 
+class _ContiguousGrad(torch.autograd.Function):
+    """Identity whose backward hands on a contiguous gradient."""
+    @staticmethod
+    def forward(ctx, x):
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad.contiguous()
+
+
+def _torch_grouped_mm(inputs, weight, offsets):
+    """torch._grouped_mm whose backward takes any gradient: its own feeds the gradient back into itself, which raises
+    "Invalid strides/sizes" for an expanded one, e.g. from y.sum(1)."""
+    out = torch._grouped_mm(inputs, weight, offs=offsets)
+    return _ContiguousGrad.apply(out) if torch.is_grad_enabled() and out.requires_grad else out
+
+
 def _grouped_mm_native(inputs, weight, offsets):
     _count_grouped_mm_sync("torch_fallback", inputs, weight, offsets.shape[0])
     pad = _native_backward_pad(inputs, weight)
@@ -575,7 +593,7 @@ def _grouped_mm_native(inputs, weight, offsets):
         else:
             padded = F.pad(weight, (0, pad))
         try:
-            return torch._grouped_mm(inputs, padded, offs=offsets)[:, :weight.shape[-1]]
+            return _torch_grouped_mm(inputs, padded, offsets)[:, :weight.shape[-1]]
         except RuntimeError as exc:
             if "strides should be multiple of 16 bytes" not in str(exc):
                 raise
@@ -583,13 +601,13 @@ def _grouped_mm_native(inputs, weight, offsets):
     if not _transposed_view_safe_on(inputs.device):
         weight = weight.contiguous()   # view path unproven on this device -> safe copy
     try:
-        return torch._grouped_mm(inputs, weight, offs=offsets)
+        return _torch_grouped_mm(inputs, weight, offsets)
     except RuntimeError as exc:
         if "strides should be multiple of 16 bytes" not in str(exc):
             raise
     weight = weight.contiguous()
     try:
-        return torch._grouped_mm(inputs, weight, offs=offsets)
+        return _torch_grouped_mm(inputs, weight, offsets)
     except RuntimeError as exc:
         if "strides should be multiple of 16 bytes" not in str(exc):
             raise
@@ -851,20 +869,20 @@ def _sm75_grouped_mm_on(inputs):
 
 
 @_assume_constant_result
-def _sm75_worth_traced(E, K, N):
+def _sm75_traced_limits():
     from unsloth_zoo.temporary_patches import moe_grouped_sm75
-    return moe_grouped_sm75.sm75_worth(0, E, K, N)
+    return moe_grouped_sm75.sm75_limits()
 
 
 def _sm75_takes(inputs, E, K, N):
-    """Policy for one GEMM. A traced row count is symbolic: the shapes alone decide there (no rows: the most favourable
-    case), and the op's body looks at the rows at run time."""
+    """Policy for one GEMM. Traced sizes can be symbolic: rank and expert count alone decide there, compared in the graph
+    like the Triton gate's, and the op's body looks at the rows at run time."""
     if not _sm75_grouped_mm_on(inputs):
         return False
     M = inputs.shape[0]
-    traced = torch.compiler.is_compiling() or not isinstance(M, int)
-    if traced:
-        return _sm75_worth_traced(int(E), int(K), int(N))
+    if torch.compiler.is_compiling() or not isinstance(M, int):
+        max_rank, min_experts = _sm75_traced_limits()
+        return E >= min_experts and (K <= max_rank or N <= max_rank)
     from unsloth_zoo.temporary_patches import moe_grouped_sm75
     return moe_grouped_sm75.sm75_worth(M, E, K, N)
 

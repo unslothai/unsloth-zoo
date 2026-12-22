@@ -27,7 +27,7 @@ import threading
 
 import torch
 
-__all__ = ["sm75_on", "sm75_worth", "sm75_ready", "sm75_mm_or_none", "sm75_wgrad_or_none", "SM75_CALLS"]
+__all__ = ["sm75_on", "sm75_worth", "sm75_limits", "sm75_ready", "sm75_mm_or_none", "sm75_wgrad_or_none", "SM75_CALLS"]
 
 # Launches of each kernel; "fallback" counts calls that kept the previous path (a failure, or an unprepared capture).
 SM75_CALLS = {"gemm": 0, "wgrad": 0, "fallback": 0}
@@ -529,9 +529,18 @@ _MIN_EXPERTS = 16
 _MAX_VALUES_PER_EXPERT = 1 << 20
 
 
+def _forced():
+    return os.environ.get("UNSLOTH_MOE_SM75_GROUPED", "").strip().lower() == "force"
+
+
+def sm75_limits():
+    """(largest rank, fewest experts) the kernel takes: what a traced call can check without the row count."""
+    return (1 << 30, 0) if _forced() else (_LORA_MAX_RANK, _MIN_EXPERTS)
+
+
 def sm75_worth(rows, E, K, N):
     """Whether the kernel is the faster path for this GEMM. UNSLOTH_MOE_SM75_GROUPED=force takes it for every shape."""
-    if os.environ.get("UNSLOTH_MOE_SM75_GROUPED", "").strip().lower() == "force":
+    if _forced():
         return True
     return min(K, N) <= _LORA_MAX_RANK and E >= _MIN_EXPERTS and rows * (K + N) <= _MAX_VALUES_PER_EXPERT * E
 
