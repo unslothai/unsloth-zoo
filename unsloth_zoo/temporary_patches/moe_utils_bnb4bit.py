@@ -1798,8 +1798,8 @@ def _patch_prequantized_plain_weight_dtype(quantizer_cls, deserialize_cls):
         return  # transformers < 5.21 casts plain weights itself
     if not getattr(original_get_new_dtype, "_unsloth_plain_dtype_patched", False):
 
-        def patched_get_new_dtype(self, converter, param, dtype):
-            new_dtype = original_get_new_dtype(self, converter, param, dtype)
+        def patched_get_new_dtype(self, converter, param, dtype, *args, **kwargs):
+            new_dtype = original_get_new_dtype(self, converter, param, dtype, *args, **kwargs)
             if new_dtype is None and isinstance(dtype, torch.dtype) and dtype.is_floating_point:
                 for op in getattr(converter, "operations", None) or ():
                     if isinstance(op, deserialize_cls):
