@@ -44,7 +44,7 @@ _bs = _load("block_swap_adapter_save_under_test", "block_swap.py")
 def _patched_peft():
     saved = [(m, m.get_peft_model_state_dict) for n, m in list(sys.modules.items())
              if (n == "peft" or n.startswith("peft.")) and hasattr(m, "get_peft_model_state_dict")]
-    # An earlier test file may have left peft wrapped by the real module, and the once-only patch would then keep it.
+    # An earlier test file may have left peft wrapped; the once-only patch would then keep that wrapper.
     for m, f in saved:
         while getattr(f, "_unsloth_block_swap", False):
             f = f.__wrapped__
