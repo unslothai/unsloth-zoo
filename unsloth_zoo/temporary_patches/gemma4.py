@@ -940,8 +940,7 @@ pass
 
 
 def patch_added_token_per_layer_rows():
-    """Gemma 4 E2B / E4B and Gemma 3n look tokens up in a frozen per-layer table too. transformers fills the rows of
-    added tokens with noise, which no adapter or merge saves. Give them the pad row, as image and audio tokens use."""
+    """Added tokens get the pad row of the per-layer table, as image and audio tokens do: transformers' noise there is never saved."""
     import functools
     import importlib
     for family in ("gemma4", "gemma3n"):

@@ -1349,7 +1349,6 @@ def _untargeted_vocab_modules(base_model, lora_weights, tie_word_embeddings, per
         try: table = base_model.get_per_layer_input_embeddings()
         except Exception: table = None
         weight = getattr(table, "weight", None)
-        # Only a resized table: its other rows are frozen, and comparing gigabytes would slow every merge.
         if weight is not None and weight.device.type != "meta" and weight.shape[0] != per_layer_rows:
             out.update((n, (weight, None)) for n, m in base_model.named_modules() if m is table)
     return out
@@ -4691,7 +4690,6 @@ def _carry_over_vocab_size(base_config, trained_config):
         try: holder.vocab_size = trained_vocab_size
         except Exception: pass  # read-only on some composite configs
     pass
-    # Gemma 4 E2B / E4B and Gemma 3n: the merge writes the resized per-layer table too.
     per_layer_rows = _per_layer_vocab_size(trained_config)
     for holder in _text_configs(base_config):
         if per_layer_rows is not None and getattr(holder, "vocab_size_per_layer_input", None) is not None:
