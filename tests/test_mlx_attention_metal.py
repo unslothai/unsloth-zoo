@@ -785,16 +785,16 @@ def test_other_masks_keep_the_masked_kernel(window_spy, fused_attention, monkeyp
     if case == "switched_off":
         monkeypatch.setenv("UNSLOTH_MLX_NATIVE_WINDOW", "0")
     extra = {"sinks": mx.zeros((4,), mx.bfloat16)} if case == "sinks" else {}
-    call = lambda: mx.fast.scaled_dot_product_attention(q, keys, values, scale=D ** -0.5, mask=mask, **extra)
-    if case == "traced_mask":
-        call = lambda: mx.compile(lambda m: mx.fast.scaled_dot_product_attention(q, keys, values, scale=D ** -0.5, mask=m))(mask)
-    got = call()
+    def call(sdpa):
+        attend = lambda m: sdpa(q, keys, values, scale=D ** -0.5, mask=m, **extra)
+        return (mx.compile(attend) if case == "traced_mask" else attend)(mask)
+    got = call(mx.fast.scaled_dot_product_attention)
     assert "window_size" not in window_spy[-1]
     if case == "no_key_at_all":
         assert window_spy[-1]["mask"] is mask
     else:
         assert len(window_spy) == 1
-    assert _bitwise(got, fused_attention(q, keys, values, scale=D ** -0.5, mask=mask, **extra))
+    assert _bitwise(got, call(fused_attention))
 
 
 @pytest.mark.parametrize("case", ["full_causal", "empty", "missing_final_key"])
