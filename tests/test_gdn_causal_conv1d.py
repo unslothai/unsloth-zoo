@@ -853,7 +853,8 @@ x = (torch.randn(2, 40, 64, generator = gen) * 4).half()
 w = torch.zeros(64, 4, dtype = torch.float16)
 w[:, -1] = torch.randn(64, generator = gen).half()
 acc = x.float() * w[:, -1].float()
-want = (acc / (1 + torch.exp(-acc))).half()
+# fp64: the first multi-threaded fp32 torch.exp of a process is now and then hundreds of ulps off.
+want = (acc.double() * torch.sigmoid(acc.double())).half()
 got = gcc._launch_fwd(x, w, None, "silu")
 out["mismatch"] = int((got != want).sum()) / got.numel()
 out["max_ulps"] = int((got.view(torch.int16).int() - want.view(torch.int16).int()).abs().max())
@@ -875,8 +876,8 @@ def test_silu_runs_on_the_fp32_accumulator():
     result = json.loads(line[len("RESULT "):])
     assert result.pop("file") == gcc.__file__
     assert result["nonfinite"] == [0, 0, 0], result
-    # fp32 sigmoid formulas may differ in the last bit; rounding the accumulator first misses ~25%.
-    assert result["mismatch"] < 0.01 and result["max_ulps"] <= 1, result
+    # An fp32 sigmoid is off in the last bit, which moves 1 of 5120 values; rounding the accumulator first misses ~25%.
+    assert result["mismatch"] < 0.002 and result["max_ulps"] <= 1, result
 
 
 def _kernels_func_layer(func):
