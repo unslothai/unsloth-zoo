@@ -703,6 +703,7 @@ _GROUPED_MM_FP16_OP = _register_grouped_mm_fp16_op()
 # to 2048 rows; few ties or loses above 32 on the 3060. sm75 has no Triton MMA, so only LoRA
 # GEMMs go there (one launch instead of one per expert); a LoRA limit counts rows at rank 16, a wider rank r as r / 16.
 # sm75 LoRA up to 128 rows/expert: -17%/step on OLMoE-1B-7B QLoRA r16 (1024 tokens, T4); 256 a tie (+1.5%).
+# On sm75 fp16 LoRA GEMMs try moe_grouped_sm75's tensor-core kernel first (sm75_worth); this limit is for the rest.
 # Mid: Triton vs the per-expert loop, timed on A100, L4 and sm120 (gpt-oss-20b, Qwen1.5-MoE, granite).
 # Few: Mixtral and Phi-3.5-MoE tie on A100 above 512 rows, lose on L4 and sm120. sm121 unmeasured (mid = few).
 _TRITON_GROUPED_MM_AUTO_ROWS = {
