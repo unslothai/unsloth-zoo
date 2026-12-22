@@ -5993,7 +5993,8 @@ def _probe_child_gguf(python_exe, env, requirements, converter_location = None, 
 
 
 def asset_link_stays_in_the_model(file, source):
-    """Refuse sidecar symlinks that resolve outside the model: a writable dir could aim one at a credential file."""
+    """Refuse sidecar symlinks pointing outside the model, since a writable dir could aim generation_config.json at a
+    credential file; for snapshots/<sha> sources the root is the cache repo dir, so blobs/ links pass."""
     try:
         if not file.is_symlink():
             return True
@@ -6033,6 +6034,7 @@ def _find_tokenizer_model(source, options, token, sentencepiece):
 
 
 def _tokenizer_model_differs(path, tokenizer):
+    """True only when the pieces are readable and are not this tokenizer's vocabulary."""
     try:
         # Protobuf, not sentencepiece: unsloth blocks that import on Windows.
         from transformers.convert_slow_tokenizer import import_protobuf
