@@ -141,33 +141,39 @@ class TestTheFallbackLadder:
             )
 
 
-class TestOneSafeConfigInsteadOfTheLadder:
-    """Without max_autotune a GeForce card compiles one or two backward kernels per attention, not nine."""
+class TestFewConfigsInsteadOfTheLadder:
+    """Without max_autotune a GeForce card compiles one or three backward kernels per attention, not nine."""
 
     LIMIT = 101376
     C = TestTheFallbackLadder.FakeConfig
 
     def _pick(self, head_dim, block, stages, limit = LIMIT):
         given = self.C(block, block, block, block, stages, 4)
-        out = flex._one_safe_config(self.C, [given], limit, head_dim, torch.bfloat16, block)
+        out = flex._few_configs(self.C, [given], limit, head_dim, torch.bfloat16, block)
         return given, out
 
     def test_a_config_that_cannot_compile_is_replaced(self):
         _, out = self._pick(256, 64, 2)
         assert out == [self.C(32, 32, 32, 32, 1, 4)]
 
-    def test_a_config_that_may_compile_is_kept_beside_the_safe_one(self):
-        given, out = self._pick(128, 64, 3)
-        assert out == [given, self.C(64, 64, 64, 64, 1, 4)]
+    @pytest.mark.parametrize("head_dim, stages", [(128, 3), (192, 2)])
+    def test_a_config_that_may_compile_is_timed_against_two_safe_blocks(self, head_dim, stages):
+        given, out = self._pick(head_dim, 64, stages)
+        assert out == [given, self.C(64, 64, 64, 64, 1, 4), self.C(32, 32, 32, 32, 1, 4)]
+
+    def test_the_smallest_block_is_not_halved(self):
+        given, out = self._pick(256, 16, 8, limit = 65536)
+        assert out == [given, self.C(16, 16, 16, 16, 1, 4)]
 
     @pytest.mark.parametrize("head_dim", [64, 128, 192, 256, 512])
     @pytest.mark.parametrize("limit", [65536, 101376, 166912])
-    def test_the_added_config_always_fits(self, head_dim, limit):
+    def test_the_added_configs_always_fit(self, head_dim, limit):
         for block in (32, 64, 128):
-            _, out = self._pick(head_dim, block, 3, limit)
-            if out is not None:
-                last = out[-1]
-                assert flex._estimate_shmem(last.block_m1, 1, head_dim, torch.bfloat16) <= limit
+            given, out = self._pick(head_dim, block, 3, limit)
+            added = [c for c in out if c != given]
+            assert added
+            for c in added:
+                assert flex._estimate_shmem(c.block_m1, 1, head_dim, torch.bfloat16) <= limit
 
     def test_nothing_fits_leaves_the_ladder(self):
         assert self._pick(4096, 64, 2)[1] is None
@@ -175,7 +181,7 @@ class TestOneSafeConfigInsteadOfTheLadder:
     def test_the_heuristic_returns_one_config(self, monkeypatch):
         triton = pytest.importorskip("torch._inductor.template_heuristics.triton")
         if not hasattr(triton, "FlexBwDConfig"):
-            pytest.skip("this torch has no backward configs")
+            pytest.skip(reason = "FlexBwDConfig only exists on torch >= 2.10")
         Config = triton.FlexBwDConfig
 
         class Heuristic:

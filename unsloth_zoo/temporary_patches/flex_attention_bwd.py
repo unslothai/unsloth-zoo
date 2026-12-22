@@ -45,7 +45,7 @@ def _staged_dtype_size(dtype):
 
 
 def _linear_shmem(block_size, head_dim, dtype):
-    """What Triton reported it needs for one stage: a config above the limit here cannot compile."""
+    """Lower bound: a config above the limit here cannot compile."""
     return _SHMEM_TILE_FACTOR * block_size * head_dim * _dtype_size(dtype)
 
 
@@ -83,16 +83,14 @@ def _generate_safe_configs(FlexBwDConfig, shmem_limit, head_dim, dtype, worst_bl
 
 
 def _full_search():
-    """Time the whole ladder: when max_autotune was asked for, or with UNSLOTH_FLEX_BWD_FULL_SEARCH=1."""
     if os.environ.get("UNSLOTH_FLEX_BWD_FULL_SEARCH", "0").strip().lower() in ("1", "true"):
         return True
     import torch._inductor.config as inductor_config
     return bool(getattr(inductor_config, "max_autotune", False))
 
 
-def _one_safe_config(FlexBwDConfig, configs, shmem_limit, head_dim, dtype, worst_block):
-    """The configs that may still compile plus the largest one-stage block that fits. Every choice is a Triton
-    compile, per attention kind and shape class: the ladder's 8 took minutes on a cold cache and this one won."""
+def _few_configs(FlexBwDConfig, configs, shmem_limit, head_dim, dtype, worst_block):
+    """The configs that may compile plus the largest one-stage block that fits: each choice costs a Triton compile."""
     keep = [
         c for c in configs
         if _linear_shmem(max(c.block_m1, c.block_n1, c.block_m2, c.block_n2), head_dim, dtype) <= shmem_limit
@@ -102,8 +100,13 @@ def _one_safe_config(FlexBwDConfig, configs, shmem_limit, head_dim, dtype, worst
         block //= 2
     if _estimate_shmem(block, 1, head_dim, dtype) > shmem_limit:
         return None
-    safe = FlexBwDConfig(block, block, block, block, 1, 4)
-    return keep if safe in keep else keep + [safe]
+    # Timed against each other anyway once one is kept, and past head_dim 128 the smaller block can be the faster one.
+    blocks = [block, block // 2] if keep and block > 16 else [block]
+    for b in blocks:
+        safe = FlexBwDConfig(b, b, b, b, 1, 4)
+        if safe not in keep:
+            keep.append(safe)
+    return keep
 
 
 def patch_flex_attention_bwd_configs():
@@ -161,7 +164,7 @@ def patch_flex_attention_bwd_configs():
                     return configs
 
                 if configs and not _full_search():
-                    few = _one_safe_config(
+                    few = _few_configs(
                         FlexBwDConfig, configs, shmem_limit, head_dim, dtype, worst_block,
                     )
                     if few is not None:
