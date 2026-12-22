@@ -2287,6 +2287,60 @@ def test_reporting_flag_never_changes_update_numerics(tmp_path):
 
 
 @metal_only
+def test_uncheckpointed_compiled_step_traces_with_recompute(tmp_path, monkeypatch):
+    import unsloth_zoo.mlx.trainer as trainer_module
+    compile_, traced = mx.compile, []
+    def recording(fn, **kwargs):
+        return compile_(lambda *a: traced.append(mx.config.get("MLX_COMPILE_RECOMPUTE", 0)) or fn(*a), **kwargs)
+    monkeypatch.setattr(trainer_module.mx, "compile", recording)
+    monkeypatch.delenv("MLX_COMPILE_RECOMPUTE", raising=False)
+
+    class KeepsActivation(nn.Module):
+        def __init__(self, inner):
+            super().__init__()
+            self.inner, self.drop, self._last = inner, nn.Dropout(0.2), mx.zeros((1,))
+
+        def __call__(self, x):
+            hidden = mx.tanh(self.inner(self.drop(x)))
+            self._last = mx.stop_gradient(hidden)
+            return hidden * hidden
+
+    def run(name, loader_gc, trainer_gc, env = None, keeps_activation = False):
+        traced.clear()
+        with monkeypatch.context() as patch:
+            if env is not None:
+                patch.setenv("MLX_COMPILE_RECOMPUTE", env)
+            model, tokenizer = FastMLXModel.from_pretrained(MODEL, max_seq_length=256)
+            model = FastMLXModel.get_peft_model(model, random_state=3407, r=8, lora_alpha=16, lora_dropout=0,
+                                                use_gradient_checkpointing="mlx" if loader_gc else False)
+            if keeps_activation:
+                for layer in model.layers:
+                    layer.mlp = KeepsActivation(layer.mlp)
+            trainer = MLXTrainer(model=model, tokenizer=tokenizer, train_dataset=_dataset(), args=MLXTrainingConfig(
+                per_device_train_batch_size=2, max_steps=4, learning_rate=5e-4, logging_steps=1, seed=3407,
+                output_dir=str(tmp_path / name), report_to="none", gradient_checkpointing=trainer_gc))
+            try:
+                trainer.train()
+            finally:
+                mlx_utils.remove_gradient_checkpointing(model)   # the loader's class patch outlives the run
+        return set(traced), list(trainer._train_loss_history)
+
+    recompute = tuple(map(int, mx.__version__.split(".")[:2])) >= (0, 33)
+    plain_setting, plain_losses = run("off", False, False)
+    kept_setting, kept_losses = run("kept", False, False, env="0")
+    # Either side alone checkpoints the layers: the loader's patch outlives a trainer flag of False.
+    checkpointed = {sides: run("gc%d%d" % sides, *sides)[0] for sides in ((True, True), (True, False), (False, True))}
+    assert plain_setting == {int(recompute)}
+    assert kept_setting == {0} and all(setting == {0} for setting in checkpointed.values()), checkpointed
+    assert plain_losses == kept_losses
+    # ml-explore/mlx#5186: the pass raises on this model in mlx 0.33.0, and the step compiles again without it.
+    retried_setting, retried_losses = run("retried", False, False, keeps_activation=True)
+    if mx.__version__ == "0.33.0":
+        assert retried_setting == {0, 1}
+    assert retried_losses == run("retried_off", False, False, env="0", keeps_activation=True)[1]
+
+
+@metal_only
 def test_compiled_clip_accum_matches_eager_bitwise(tmp_path, capsys):
     import numpy as np
 
