@@ -1131,6 +1131,7 @@ def _patch_cpu_heap_reuse(trainer_cls):
     @functools.wraps(original)
     def train(self, *args, **kwargs):
         from .runtime import cpu_heap_reuse, trim_heap_when_freed
+        _auto_preference_gradient_checkpointing(self)
         with cpu_heap_reuse() as (engaged, _):
             try:
                 return original(self, *args, **kwargs)
@@ -1849,27 +1850,50 @@ def _honour_cpu_gradient_checkpointing_off(trainer):
         model.gradient_checkpointing_disable()
 
 
-# TRL trainers whose policy forward is [rows per example x batch, at most max_length].
+# TRL trainers whose policy forward is [rows per example x batch, longest row].
 _AUTO_GC_ROWS = {"dpo_trainer": 2, "orpo_trainer": 2, "cpo_trainer": 2, "reward_trainer": 2, "kto_trainer": 1}
+# Those that can keep a long prompt whole, so max_length does not bound their rows (KTO: only without a truncating collator).
+_AUTO_GC_ROW_COLUMNS = {
+    "orpo_trainer": ("chosen_input_ids", "rejected_input_ids"), "cpo_trainer": ("chosen_input_ids", "rejected_input_ids"),
+    "kto_trainer": ("completion_input_ids",),
+}
 
 
-def _auto_preference_gradient_checkpointing(trainer, chunked):
-    """use_gradient_checkpointing = "unsloth" for TRL's DPO / KTO / ORPO / CPO / reward trainers: SFT turns the
-    recomputation off when the activations fit in RAM (_auto_cpu_gradient_checkpointing), these always recomputed the
-    policy forward. chunked: Unsloth's chunked forward is installed; TRL 1.x's fused LM head keeps no full logits
-    either. UNSLOTH_CPU_PREFERENCE_AUTO_GC=0 keeps checkpointing on."""
+def _longest_preference_row(trainer, name):
+    """Upper bound on the tokens per row, or None when unknown."""
+    length = getattr(trainer.args, "max_length", None)
+    if isinstance(length, bool) or not isinstance(length, int) or length <= 0:
+        return None
+    columns = _AUTO_GC_ROW_COLUMNS.get(name)
+    if columns is None or getattr(getattr(trainer, "data_collator", None), "max_length", None):
+        return length
+    try:
+        import pyarrow.compute as pc
+        table = trainer.train_dataset.data
+        return max(length, *(pc.max(pc.list_value_length(table.column(column))).as_py() or 0 for column in columns))
+    except Exception:
+        return None  # streamed or custom dataset
+
+
+def _auto_preference_gradient_checkpointing(trainer):
+    """use_gradient_checkpointing = "unsloth" for TRL's DPO / KTO / ORPO / CPO / reward trainers, as SFT: no recomputation
+    when the activations fit in RAM. Runs at train(): the reference model is loaded and the rows are tokenized by then.
+    UNSLOTH_CPU_PREFERENCE_AUTO_GC=0 keeps checkpointing on."""
     import sys
     if os.environ.get("UNSLOTH_CPU_PREFERENCE_AUTO_GC", "1").strip().lower() in ("0", "false", "no", "off"):
         return None
     training_args, model = getattr(trainer, "args", None), getattr(trainer, "model", None)
     owner = next((klass for klass in type(trainer).__mro__ if klass.__module__.startswith("trl.")), None)
     name = owner.__module__.rsplit(".", 1)[-1] if owner is not None else ""
-    length = getattr(training_args, "max_length", None)
     if name not in _AUTO_GC_ROWS or not isinstance(model, torch.nn.Module) or getattr(trainer, "is_encoder_decoder", False):
         return None
-    if isinstance(length, bool) or not isinstance(length, int) or length <= 0:
-        return None  # rows are not truncated: their length is unknown here
-    chunked = chunked or name == "reward_trainer" or hasattr(sys.modules.get(owner.__module__), "add_fused_lm_head")
+    length = _longest_preference_row(trainer, name)
+    if length is None:
+        return None
+    # No full logits: Unsloth's chunked forward, a reward head, or TRL 1.x's fused LM head.
+    method = _CHUNKED_PREFERENCE_FORWARDS.get(name, (None,))[0]
+    chunked = name == "reward_trainer" or hasattr(sys.modules.get(owner.__module__), "add_fused_lm_head") or \
+        (method is not None and getattr(getattr(trainer, method, None), "_unsloth_cpu", False))
     batch = getattr(training_args, "per_device_train_batch_size", None) or 1
     return _auto_cpu_gradient_checkpointing(
         model, training_args, shape = (_AUTO_GC_ROWS[name] * batch, length), chunked = bool(chunked),
@@ -1935,12 +1959,10 @@ def _patch_cpu_preference_trainers(trainer_cls):
 
                 precompute_ld._unsloth_ld_alpha_key = True
                 self._precompute_ref_logps = precompute_ld
-        chunked = False
         try:
-            chunked = _install_chunked_preference_forward(self)
+            _install_chunked_preference_forward(self)
         except Exception:
             pass
-        _auto_preference_gradient_checkpointing(self, chunked)
         return result
 
     create_accelerator_and_postprocess._unsloth_cpu = getattr(original, "_unsloth_cpu", False)

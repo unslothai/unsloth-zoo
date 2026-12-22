@@ -49,7 +49,9 @@ def test_dpo_honours_gradient_checkpointing_choice(tmp_path, choice, expected):
     args = trl.DPOConfig(output_dir = str(tmp_path / "out"), use_cpu = True, per_device_train_batch_size = 2,
                          max_steps = 1, max_length = 32, report_to = "none", save_strategy = "no",
                          bf16 = False, fp16 = False, gradient_checkpointing = True)
-    trl.DPOTrainer(model = model, ref_model = None, args = args, train_dataset = rows, processing_class = tok)
+    trainer = trl.DPOTrainer(model = model, ref_model = None, args = args, train_dataset = rows, processing_class = tok)
+    if choice == "unsloth":
+        trainer.train()  # decided there
     assert bool(args.gradient_checkpointing) is expected, (choice, args.gradient_checkpointing)
 
 

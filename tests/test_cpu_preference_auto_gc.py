@@ -11,7 +11,7 @@ pytest.importorskip("transformers")
 trl = pytest.importorskip("trl")
 peft = pytest.importorskip("peft")
 
-from test_cpu_rl_gc_off import _tiny
+from test_cpu_rl_gc_off import _tiny  # noqa: E402
 
 
 def _train(tmp_path, task = "DPO", max_length = 32, steps = 2):
@@ -66,3 +66,66 @@ def test_checkpointing_stays_on(tmp_path, monkeypatch, case):
     elif case.startswith("UNSLOTH"):
         monkeypatch.setenv("UNSLOTH_CPU_AUTO_GC", "0")
     assert _train(tmp_path, max_length = None if case.startswith("rows") else 32, steps = 1)[3]
+
+
+def test_reference_model_is_loaded_before_deciding(tmp_path, monkeypatch):
+    """TRL 0.29+ loads the implicit reference model after Trainer.__init__: free RAM must be read once it is there."""
+    from datasets import Dataset
+
+    from unsloth_zoo.cpu import trainer as cpu_trainer
+
+    cpu_trainer.install_cpu_training_defaults()
+    model, tok = _tiny(tmp_path)
+    model._unsloth_cpu_gradient_checkpointing = "unsloth"
+    rows = [{"prompt": f"w{5 + i} w6", "chosen": f" w{20 + i} </s>", "rejected": f" w{40 + i} </s>"} for i in range(4)]
+    args = trl.DPOConfig(output_dir = str(tmp_path / "out"), use_cpu = True, per_device_train_batch_size = 2, max_steps = 1,
+                         max_length = 32, report_to = "none", save_strategy = "no", bf16 = False, fp16 = False,
+                         gradient_checkpointing = True)
+    reads, holder = [], {}
+
+    def available_ram():
+        reads.append(getattr(holder.get("trainer"), "ref_model", None) is not None)
+        return 1 << 40
+
+    monkeypatch.setattr(cpu_trainer, "available_ram", available_ram)
+    holder["trainer"] = trl.DPOTrainer(model = model, args = args, train_dataset = Dataset.from_list(rows),
+                                       processing_class = tok)
+    holder["trainer"].train()
+    assert reads and all(reads) and not args.gradient_checkpointing
+
+
+@pytest.mark.parametrize("task", ["KTO", "ORPO"])
+def test_estimate_covers_prompts_longer_than_max_length(tmp_path, monkeypatch, task):
+    """TRL's ORPO / CPO and older KTO keep a long prompt whole, so rows can be longer than max_length."""
+    import importlib
+
+    from datasets import Dataset
+
+    from unsloth_zoo.cpu import trainer as cpu_trainer
+
+    monkeypatch.setenv("TRL_EXPERIMENTAL_SILENCE", "1")
+    cpu_trainer.install_cpu_training_defaults()
+    module = trl if hasattr(trl, task + "Trainer") else importlib.import_module("trl.experimental." + task.lower())
+    model, tok = _tiny(tmp_path)
+    model = peft.get_peft_model(model, peft.LoraConfig(r = 4, target_modules = ["q_proj", "v_proj"]))
+    model._unsloth_cpu_gradient_checkpointing = "unsloth"
+    prompts = [" ".join(["w6"] * (50 if i == 3 else 2)) for i in range(8)]
+    if task == "KTO":
+        rows = [{"prompt": p, "completion": f" w{20 + i} w9", "label": i % 2 == 0} for i, p in enumerate(prompts)]
+    else:
+        rows = [{"prompt": p, "chosen": f" w{20 + i} w9", "rejected": f" w{40 + i} w9"} for i, p in enumerate(prompts)]
+    args = getattr(module, task + "Config")(
+        output_dir = str(tmp_path / "out"), use_cpu = True, per_device_train_batch_size = 2, num_train_epochs = 1,
+        max_length = 32, report_to = "none", save_strategy = "no", bf16 = False, fp16 = False,
+        gradient_checkpointing = True,
+    )
+    seen, sized = [], []
+    model.get_input_embeddings().register_forward_hook(
+        lambda _, inputs, __: seen.append(inputs[0].shape[1]) if torch.is_grad_enabled() else None)
+    original = cpu_trainer._activation_bytes_without_checkpointing
+    monkeypatch.setattr(cpu_trainer, "_activation_bytes_without_checkpointing",
+                        lambda model, batch, length, *a, **k: sized.append(length) or original(model, batch, length, *a, **k))
+    trainer = getattr(module, task + "Trainer")(model = model, args = args, train_dataset = Dataset.from_list(rows),
+                                                processing_class = tok)
+    trainer.train()
+    assert seen and sized and max(seen) <= max(sized)
