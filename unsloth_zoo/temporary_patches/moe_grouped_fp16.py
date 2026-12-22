@@ -375,8 +375,8 @@ def _gemm_config(M, E, N, K, device, split):
     return BM, max(16, min(BN, _pow2(N))), max(16, min(BK if BM == 128 else 64, _pow2(K))), 4 if BM < 128 else 8, 3
 
 
-# Best-geomean tiles per rows-per-expert bucket, swept on A100 / L4 / RTX PRO 6000; keys "big" (N, K > 32), "N" (N <=
-# 32), "K" (K <= 32); rows are (max rows per expert or None, tile).
+# Best-geomean tiles per rows-per-expert bucket, swept on A100 / L4 / RTX PRO 6000 / RTX 3060 and 3090; keys "big"
+# (N, K > 32), "N" (N <= 32), "K" (K <= 32); rows are (max rows per expert or None, tile).
 _GENERIC_GEMM = {
     "sm80": {
         "big": ((16, (32, 256, 64, 8, 3, 0)), (128, (64, 256, 64, 8, 3, 0)), (None, (128, 128, 64, 4, 3, 8))),
@@ -412,17 +412,22 @@ _GENERIC_WGRAD = {
         "K": ((None, (32, 128, 16, 4, 3)),),
     },
 }
+# sm86 (RTX 30, A10, A40): sm89's tiles, except smaller row tiles for big operands.
+_GENERIC_GEMM["sm86"] = {
+    **_GENERIC_GEMM["sm89"], "big": ((1024, (64, 128, 64, 8, 3, 8)), (None, (128, 128, 32, 4, 3, 8))),
+}
+_GENERIC_WGRAD["sm86"] = _GENERIC_WGRAD["sm89"]
 _SMEM = {}
 
 
 def _generic_family(device):
-    """sm86 / sm87 use sm89's table (similar shared memory), sm12x sm120's, sm90+ sm80's; ROCm (64 KB LDS) sm120's."""
+    """sm87 uses sm89's table (similar shared memory), sm12x sm120's, sm90+ sm80's; ROCm (64 KB LDS) sm120's."""
     cap = _capability(device)
     if cap[0] == 12 or is_rocm_torch(torch):
         return "sm120"
     if cap[0] >= 9 or cap == (8, 0):
         return "sm80"
-    return "sm89"
+    return "sm86" if cap == (8, 6) else "sm89"
 
 
 def _smem_limit(device):
