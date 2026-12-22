@@ -1367,6 +1367,22 @@ def _apply_vocab_override(W, vocab_overrides, lora_key, lora_stats):
     return _with_live_vocab_rows(W, live)
 pass
 
+def _expert_lora(lora_weights, prefix, down):
+    """(key, stats) of the LoRA on a fused expert stack, down_proj or gate_up_proj, else (None, None). PEFT nests one
+    wrapper per trained parameter: with both, down_proj is on `experts` and gate_up_proj on its .base_layer, but a
+    lone gate_up_proj is on `experts` too, told apart by the parameter it wraps."""
+    inner = prefix + ".base_layer"
+    usual, other, leaf = (prefix, inner, ".down_proj") if down else (inner, prefix, ".gate_up_proj")
+    for key in (usual, other, prefix + leaf):
+        stats = lora_weights.get(key)
+        if stats is None or stats.lora_A is None:
+            continue
+        name = getattr(stats, "parameter_name", None)
+        if key != other if name is None else (name == "down_proj") == down:
+            return key, stats
+    return None, None
+pass
+
 @torch.inference_mode
 def _merge_and_overwrite_lora(
     save_directory,
@@ -1548,22 +1564,11 @@ def _merge_and_overwrite_lora(
                     # Fallback count only: the merge helpers re-resolve num_experts from the
                     # wrapped module (lora_stats), so a shard-local value here is corrected.
                     num_experts = available_experts
+                    fused_key, lora_stats = _expert_lora(converted_lora_weights, base_prefix, w_name == "w2")
                     if w_name == "w2":
-                        # down_proj LoRA: experts module, else fused .down_proj when unwrapped.
-                        fused_key = base_prefix
-                        lora_stats = converted_lora_weights.get(fused_key)
-                        if lora_stats is None:
-                            fused_key = base_prefix + ".down_proj"
-                            lora_stats = converted_lora_weights.get(fused_key)
                         merge_role = "down"
                         merge_fn = _merge_moe_down_proj_expert
                     else:
-                        # gate_up_proj LoRA: experts.base_layer, else .gate_up_proj when unwrapped.
-                        fused_key = base_prefix + ".base_layer"
-                        lora_stats = converted_lora_weights.get(fused_key)
-                        if lora_stats is None:
-                            fused_key = base_prefix + ".gate_up_proj"
-                            lora_stats = converted_lora_weights.get(fused_key)
                         merge_role = "gate" if w_name == "w1" else "up"
                         merge_fn = _merge_moe_gate_expert if w_name == "w1" else _merge_moe_up_expert
                     if lora_stats is not None and lora_stats.lora_A is not None and lora_stats.lora_B is not None:
@@ -1593,12 +1598,7 @@ def _merge_and_overwrite_lora(
                     if available_experts is not None and expert_idx >= available_experts:
                         continue
 
-                    # PEFT stores gate_up_proj LoRA on experts.base_layer
-                    fused_key = base_prefix + ".base_layer"
-                    lora_stats = converted_lora_weights.get(fused_key)
-                    if lora_stats is None:
-                        fused_key = base_prefix + ".gate_up_proj"
-                        lora_stats = converted_lora_weights.get(fused_key)
+                    fused_key, lora_stats = _expert_lora(converted_lora_weights, base_prefix, down = False)
 
                     if lora_stats is not None and lora_stats.lora_A is not None and lora_stats.lora_B is not None:
                         num_experts = moe_num_experts.get(base_prefix, None)
@@ -1630,8 +1630,7 @@ def _merge_and_overwrite_lora(
                     available_experts = moe_num_experts.get(base_prefix, None)
                     if available_experts is not None and expert_idx >= available_experts:
                         continue
-                    fused_key = base_prefix  # down_proj LoRA stored on experts module
-                    lora_stats = converted_lora_weights.get(fused_key)
+                    fused_key, lora_stats = _expert_lora(converted_lora_weights, base_prefix, down = True)
                     if lora_stats is None and len(processed_moe_gate) < 3:
                         if UNSLOTH_ENABLE_LOGGING:
                             logger.info(f"[merge_debug] No LoRA found for down_proj prefix {base_prefix}")
