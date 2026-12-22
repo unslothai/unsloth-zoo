@@ -6481,9 +6481,8 @@ def fused_residual_norm_handoff(model, *, _modules = None):
                     module.__class__ = base
 
 
-# Decoder layers built like mlx-vlm's Muse Glimmer: centered RMS norms in fp32, and a gated attention that rescales
-# its queries in fp32 before an eager RoPE. MLX compiles these chains but splits them at every materialized
-# intermediate, reduction and concatenation. The fused chains below run the same operations on the same dtypes.
+# mlx-vlm's Muse Glimmer decoder layers. mx.compile splits their fp32 chains at every materialized intermediate,
+# reduction and concatenation; the chains below run the same operations on the same dtypes in fewer launches.
 _CENTERED_HELPERS = {"_centered_rms_norm": "8e171d4e7bb37b2f", "_prepare_mlp_input": "b036724984ca77f8",
                      "_finish_mlp": "fa201d204bbc6cc9"}
 _GATED_ATTENTION_CALLS = ("eeccac5059960a38", "a86a033d416f6010")   # without and with mlx-vlm PR 3022's verify_block
@@ -6513,7 +6512,7 @@ def _pins_of(base, call, extra = ()):
 
 
 def _pinned(bindings):
-    # The bodies too, as captured now: a function's __code__ can be replaced in place without rebinding it.
+    # A function's __code__ can be replaced in place without rebinding it.
     return bindings, tuple((f, f.__code__) for _, _, f in bindings if isinstance(f, FunctionType))
 
 
@@ -6645,8 +6644,7 @@ def _centered_routed_class(base):
     routes = {name: _centered_route(current[name], *_CENTERED_FUSED[name], natives) for name in names}
     routed = FunctionType(call.__code__, {**namespace, **routes}, call.__name__, call.__defaults__, call.__closure__)
     routed.__kwdefaults__ = call.__kwdefaults__
-    # The routed copy holds today's globals, so it runs only while every pinned object, the helpers reached through
-    # another helper included, is still the one it was built from.
+    # The routed copy holds today's globals, so it runs only while all of them are still bound.
     pins = _pinned(_pins_of(base, call, _CENTERED_HELPERS))
     params = call.__code__.co_varnames[1:call.__code__.co_argcount]
     verify_at = params.index("verify_block") if "verify_block" in params else len(params)
@@ -6775,7 +6773,7 @@ def _gated_attention_class(base):
     keywords = allowed - {params[0]}
 
     def invoke(self, *args, **kwargs):
-        if len(args) == 1 and kwargs.keys() <= keywords:   # the decoder layer's call: x, then keywords
+        if len(args) == 1 and kwargs.keys() <= keywords:
             x, mask, cache, verify = args[0], kwargs.get("mask"), kwargs.get("cache"), kwargs.get("verify_block")
         else:
             bound = dict(zip(params, args))
@@ -6799,9 +6797,9 @@ def _gated_attention_class(base):
         queries = self.qk_norm(self.q_proj(x).reshape(batch, length, self.n_heads, head_dim))
         keys = self.qk_norm(self.k_proj(x).reshape(batch, length, self.n_kv_heads, head_dim))
         values = self.v_proj(x).reshape(batch, length, self.n_kv_heads, head_dim).transpose(0, 2, 1, 3)
-        if queries.dtype != dtype or keys.dtype != dtype:   # unverified dtype: stock reprojects; nothing was evaluated
+        if queries.dtype != dtype or keys.dtype != dtype:   # unverified dtype
             return _run_native(base, self, args, kwargs)
-        # Read once, where stock reads it, and converted as EagerRoPE converts it.
+        # Read once, where stock reads it.
         offset = None if rope is None else mx.array(0 if cache is None else cache.offset, dtype = mx.float32)
         queries, keys = _gated_prologue(self, queries, keys, rope, offset)
         if cache is not None:
@@ -6818,16 +6816,11 @@ def _gated_attention_class(base):
 
 @contextmanager
 def fused_centered_decoder(model, *, _modules = None):
-    """Run the elementwise chains of decoder layers built like mlx-vlm's Muse Glimmer in fewer launches, bit for bit.
+    """Run the norm, query rescale, RoPE and output gate chains of Muse Glimmer decoder layers in fewer launches.
 
-    Each centered RMS norm runs as a square, a row sum and one tail that also adds the residual and squares the sum
-    for the next norm. A gated attention's fp32 query rescale and eager RoPE run as one launch for the queries and
-    one for the keys, from one cos/sin table per layer, and its output gate as one. Layers are matched by the pinned
-    bodies they run, and each chain is compared bit for bit with the native one on first use per dtype and shape.
-    Keys and values still go through the cache's own `update_and_fetch`. Training, distributed models and
-    `verify_block` forwards run natively, as does any call after a method or helper the fused path reproduces is
-    rebound or has its code replaced, with every module inside it.
-    `UNSLOTH_MLX_CENTERED_DECODER=0` turns it off.
+    Layers match by the pinned bodies they run, and each chain must equal the native one bit for bit on first use per
+    dtype and shape. Training, distributed models, `verify_block` forwards and any call after a reproduced method or
+    helper is rebound run natively. `UNSLOTH_MLX_CENTERED_DECODER=0` turns it off.
     """
     changed = []
     try:
@@ -6835,7 +6828,6 @@ def fused_centered_decoder(model, *, _modules = None):
             if (os.environ.get("UNSLOTH_MLX_CENTERED_DECODER", "1") != "0"
                     and not getattr(model, "_unsloth_mlx_distributed_parallel_mode", None)):
                 for _, module in _fusion_modules(model, _modules):
-                    # Type first, as in fused_residual_norm: named_modules() may yield plain stand-ins.
                     if not isinstance(module, nn.Module) or module.training:
                         continue
                     if getattr(type(module), "_unsloth_centered_native", None) is not None:

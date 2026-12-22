@@ -4635,7 +4635,7 @@ def test_centered_decoder_is_native_bitwise_and_writes_through_each_cache(dtype,
 
     def run(make = model.make_cache):
         cache, writes = make(), []
-        for c in cache:   # an instance attribute, as a speculative transaction installs it
+        for c in cache:
             c.update_and_fetch = (lambda update: lambda k, v: writes.append(k.shape) or update(k, v))(c.update_and_fetch)
         logits = [model(tokens[:, a:b], cache = cache).logits for a, b in ((0, 11), (11, 12), (12, 15), (15, 16))]
         return logits + [x for c in cache for x in (c.keys, c.values)], writes
@@ -4663,8 +4663,7 @@ def test_centered_decoder_is_native_bitwise_and_writes_through_each_cache(dtype,
     for a, b in zip(actual, expected):
         _equal(a, b)
     assert writes == native_writes and len(writes) == 4 * 3
-    # Per forward: queries and keys of the two sliding layers, the full layer's queries, three gates, and per layer
-    # two norm tails and the residual finish.
+    # Per forward: the two sliding layers' queries and keys, the full layer's queries, three gates.
     assert {name: count / 4 for name, count in launched.items()} == {
         "_scaled_rope": 4, "_query_scale": 1, "_attention_gate": 3, "_centered_tail": 6, "_centered_add": 3}
 
@@ -4703,7 +4702,7 @@ def test_centered_attention_defers_before_reading_module_or_cache_state(warm_pin
         expected, native_reads = run(False)
         assert reads == native_reads
         _equal(actual, expected)
-    class Listed:   # a per-row offset as a list, which EagerRoPE accepts
+    class Listed:
         reads = 0
         update_and_fetch = staticmethod(lambda keys, values: (keys, values))
 
@@ -4748,7 +4747,6 @@ def test_centered_decoder_runs_what_stock_would_run_now(monkeypatch, caplog):
     with decode.fused_centered_decoder(model):
         expected = {name: native(module, x) for name, module in modules.items()}
         mx.eval(layer(x))
-        # Rebinding a reproduced helper, directly read or reached only through another helper, or a class's call.
         for owner, name, module in ((glimmer, "_finish_mlp", "layer"), (glimmer, "_centered_rms_norm", "layer"),
                                     (rope_utils, "_compiled_eager_rope", "attention"), (glimmer.DecoderLayer, "__call__", "layer"),
                                     (glimmer.Attention, "__call__", "attention"), (glimmer.CenteredRMSNorm, "__call__", "norm")):
@@ -4758,7 +4756,6 @@ def test_centered_decoder_runs_what_stock_would_run_now(monkeypatch, caplog):
                 native_only(patch)
                 _equal(modules[module](x), expected[module])
                 assert calls, name
-        # Replacing a body in place leaves every binding as it was.
         for function, module in ((glimmer.Attention.__call__, "attention"), (glimmer.DecoderLayer.__call__, "layer"),
                                  (glimmer.CenteredRMSNorm.__call__, "norm"), (rope_utils._eager_rope_rotate, "attention")):
             with monkeypatch.context() as patch:
@@ -4772,7 +4769,7 @@ def test_centered_decoder_runs_what_stock_would_run_now(monkeypatch, caplog):
             _equal(layer(x), expected["layer"])
             _equal(attention(x), expected["attention"])
             layer.eval()
-            for name, output in verified.items():   # a verify forward runs natively throughout, keyword or positional
+            for name, output in verified.items():
                 _equal(modules[name](x, verify_block = True), output)
                 _equal(modules[name](x, None, None, True), output)
         with monkeypatch.context() as patch:
@@ -4822,3 +4819,39 @@ def test_centered_decoder_is_bitwise_on_quantized_16_to_1_attention(monkeypatch)
     assert launched == {"_query_scale", "_scaled_rope"} and len(verified) == 3 * (3 + 1) * verify
     for a, b in zip(actual, expected):
         _equal(a, b)
+
+
+def test_centered_decoder_chains_match_native_in_fp32():
+    # bf16 outputs hide a one-ulp fp32 drift, so compare fp32 outputs over many magnitudes.
+    glimmer, model = _glimmer(mx.float32)
+    keys = mx.random.split(mx.random.key(11), 6)
+    scales = 10.0 ** mx.random.uniform(-12, 12, (4, 2048, 1), key = keys[0])
+    scales[0, :3, 0] = mx.array([0.0, 1e-40, 1e25])   # zero, subnormal, and a square that overflows
+    x, residual = (mx.random.normal((4, 2048, 320), key = k) * scales for k in keys[1:3])
+    w1, w2 = (mx.random.normal((320,), key = k) * 0.5 for k in keys[3:5])
+    pairs = [(decode._centered_norm(x, w1, 1e-5), glimmer._centered_rms_norm(x, w1, 1e-5)),
+             *zip(decode._centered_mlp_input(residual, x, w1, w2, 1e-8, 1e-5),
+                  glimmer._prepare_mlp_input(residual, x, w1, w2, 1e-8, 1e-5)),
+             (decode._centered_finish(residual, x, w1, 1e-8), glimmer._finish_mlp(residual, x, w1, 1e-8))]
+    attention = model.model.layers[0].self_attn
+    rope, q = attention.rope, mx.random.normal((2, 1024, 4, 64), key = keys[5])
+    offset = mx.array([3, 70000])
+    cos, sin = decode._rope_tables(offset.astype(mx.float32), rope._frequencies, rope._scale, 1024, "float32")
+    for factor in (None, 1.7):
+        scaled = q if factor is None else q * factor
+        pairs.append((decode._scaled_rope(q, cos, sin, factor), rope(scaled.transpose(0, 2, 1, 3), offset = offset)))
+    for actual, expected in pairs:
+        _equal(actual, expected)
+
+
+def test_centered_decoder_nests_and_turns_off(monkeypatch):
+    glimmer, model = _glimmer()
+    layer = model.model.layers[0]
+    with decode.fused_centered_decoder(model):
+        with decode.fused_centered_decoder(model):
+            pass
+        assert type(layer) is not glimmer.DecoderLayer
+    assert type(layer) is glimmer.DecoderLayer and type(layer.self_attn) is glimmer.Attention
+    monkeypatch.setenv("UNSLOTH_MLX_CENTERED_DECODER", "0")
+    with decode.fused_centered_decoder(model):
+        assert type(layer) is glimmer.DecoderLayer and type(layer.self_attn) is glimmer.Attention
