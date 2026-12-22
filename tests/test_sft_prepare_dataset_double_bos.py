@@ -161,3 +161,67 @@ def test_no_bos_token_on_tokenizer_is_a_noop():
     for ids in rows:
         assert _leading_bos_count(ids) == 0, ids
         assert ids == CONTENT_IDS, ids
+
+
+def _one_bos_tokenizer(auto_eos = False):
+    from tokenizers import Tokenizer, models, pre_tokenizers, processors
+    from transformers import PreTrainedTokenizerFast
+    vocab = {"<s>": 0, "</s>": 1, "<unk>": 2, "hi": 3, "there": 4, "you": 5}
+    backend = Tokenizer(models.WordLevel(vocab, unk_token = "<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    backend.post_processor = processors.TemplateProcessing(
+        single = "<s> $A </s>" if auto_eos else "<s> $A", special_tokens = [("<s>", 0), ("</s>", 1)],
+    )
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object = backend, bos_token = "<s>", eos_token = "</s>", unk_token = "<unk>")
+    tokenizer.chat_template = JINJA_BOS_TEMPLATE
+    return tokenizer
+
+
+def _mixed(rows, layout, tokenizer, **args):
+    """rows: (prompt, completion) pairs, through the text column, formatting_func or prompt / completion."""
+    settings = Args()
+    for key, value in args.items(): setattr(settings, key, value)
+    trainer, formatting_func = DummyTrainer(), None
+    if layout == "prompt_completion":
+        trainer.completion_only_loss = True
+        data = {"prompt": [a for a, _ in rows], "completion": [b for _, b in rows]}
+    else:
+        data = {"text" if layout == "text" else "raw": [a + b for a, b in rows]}
+        if layout == "formatting_func": formatting_func = lambda x: x["raw"] if isinstance(x["raw"], list) else [x["raw"]]
+    out = sft_prepare_dataset(trainer, Dataset.from_dict(data), tokenizer, settings, packing = False,
+                              formatting_func = formatting_func, dataset_name = "train")
+    return [{k: list(v) for k, v in row.items()} for row in out]
+
+
+PLAIN, RENDERED, TWICE = ("hi ", "there"), ("<s> hi ", "you"), ("<s><s> hi ", "you")
+
+
+@pytest.mark.parametrize("auto_eos", [False, True])
+@pytest.mark.parametrize("layout", ["text", "formatting_func", "prompt_completion"])
+@pytest.mark.parametrize("order", [(PLAIN, RENDERED, PLAIN, TWICE), (RENDERED, PLAIN, TWICE, PLAIN)], ids = ["plain_first", "rendered_first"])
+def test_mixed_rows_get_one_bos_each(order, layout, auto_eos):
+    if auto_eos and layout == "prompt_completion": pytest.skip("a prompt / completion row gets its EOS from the completion")
+    rows = _mixed(order, layout, _one_bos_tokenizer(auto_eos))
+    ids = {PLAIN: [0, 3, 4, 1], RENDERED: [0, 3, 5, 1], TWICE: [0, 0, 3, 5, 1]}
+    assert [row["input_ids"] for row in rows] == [ids[x] for x in order]
+    if layout == "prompt_completion":
+        # Some TRL versions get labels built from the mask.
+        masks = [row.get("completion_mask") or [int(x != -100) for x in row["labels"]] for row in rows]
+        assert masks == [[0] * (len(ids[x]) - 2) + [1, 1] for x in order]
+    else:
+        assert [row["attention_mask"] for row in rows] == [[1] * len(ids[x]) for x in order]
+
+
+@pytest.mark.parametrize("mode", ["keep_start", "keep_end"])
+def test_mixed_rows_are_truncated_like_single_kind_rows(mode):
+    args = dict(max_length = 3, truncation_mode = mode)
+    mixed = _mixed((RENDERED, PLAIN), "text", _one_bos_tokenizer(), **args)
+    assert mixed == _mixed((RENDERED,), "text", _one_bos_tokenizer(), **args) + _mixed((PLAIN,), "text", _one_bos_tokenizer(), **args)
+
+
+@pytest.mark.parametrize("texts, special", [(["hi", "you"], True), (["<s> hi", "<s> you"], False), ("hi", True), ("<s> hi", False)])
+def test_rows_of_one_kind_take_one_tokenizer_call(texts, special):
+    from unsloth_zoo.dataset_utils import _tokenize_one_bos
+    calls = []
+    out = _tokenize_one_bos(lambda x, **kw: calls.append((x, kw)) or "out", texts, "<s>", True, truncation = True)
+    assert out == "out" and calls == [(texts, {"truncation": True, "add_special_tokens": special})]
