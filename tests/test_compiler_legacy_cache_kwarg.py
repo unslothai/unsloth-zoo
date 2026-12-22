@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A standalone class keeps transformers 5.24's `past_key_values` alias: `model(..., past_key_values=cache)` must not run without the cache."""
-
 import importlib.util
 import sys
 import textwrap
@@ -29,7 +27,7 @@ pytest.importorskip("transformers.utils.deprecation")
 from unsloth_zoo import compiler
 from unsloth_zoo.temporary_patches.utils import torch_compiler_disable_unless_decode
 
-# The forwards as transformers 5.24+ declares them: `cache`, with the old name kept by a decorator.
+# Mirrors transformers 5.24+ forward signatures.
 _FAKE = """
     import torch
     from torch import nn
@@ -104,7 +102,6 @@ def test_standalone_forward_passes_a_legacy_past_key_values_on(tmp_path, monkeyp
         warnings.simplefilter("always")
         out, seen = layer(x, past_key_values = cache, use_cache = True)
     assert seen is cache, "the cache of a manual decode step must reach the forward"
-    # "Both `past_key_values` and `cache` are set ... ignoring deprecated `past_key_values`"
     assert not [w for w in caught if "ignoring deprecated" in str(w.message)]
     torch.testing.assert_close(out, stock(x, past_key_values = cache, use_cache = True)[0])
 
@@ -118,7 +115,7 @@ def test_standalone_forward_keeps_every_deprecated_alias(tmp_path, monkeypatch):
     layer, x, cache = generated_cls(), torch.randn(1, 1, 4), object()
     assert layer(x, past_key_values = cache)[1] is cache
     assert layer(x, cache_params = cache)[1] is cache
-    # Once on the standalone function, once on the method, in the stock order.
+    # Twice each: standalone function and method, in stock order.
     assert source.count('@deprecate_kwarg("cache_params"') == 2
     assert source.count('@deprecate_kwarg("past_key_values"') == 2
     assert source.index('@deprecate_kwarg("cache_params"') < source.index(

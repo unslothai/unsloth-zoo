@@ -3164,11 +3164,7 @@ pass
 
 
 def _keep_deprecate_kwarg_decorators(definition, forward_source):
-    """
-    Put `forward_source`'s `@deprecate_kwarg(...)` lines back on top of `definition`. The generated
-    method forwards `cache=cache` by name, so without them a caller's `past_key_values=` reaches the
-    standalone function next to `cache=None` and is dropped there.
-    """
+    """Re-add `forward_source`'s `@deprecate_kwarg` lines above `definition`, else a `past_key_values=` cache is dropped."""
     head = re.split(
         r"^[ \t]*(?:async[ \t]+)?def\s", forward_source, maxsplit = 1, flags = re.MULTILINE
     )[0]
