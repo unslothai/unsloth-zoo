@@ -1988,6 +1988,8 @@ def _install_safe_fused_sdpa_mask_patches():
 
     # wraps copies the training wrapper's teardown marker, whose release would drop this wrapper.
     safe_scaled_dot_product_attention.__dict__.pop("_unsloth_original", None)
+    from . import attention
+    attention._register_sdpa_guard(safe_scaled_dot_product_attention, current)
     fast_ns.scaled_dot_product_attention = safe_scaled_dot_product_attention
     fast_ns._unsloth_safe_sdpa_mask_patch = True
 

@@ -35,6 +35,7 @@ from unsloth_zoo.mlx import is_mlx_available
 from unsloth_zoo.rocm_build import is_rocm_torch
 from unsloth_zoo.mxfp4_dequant import is_mxfp4_expert_param
 from unsloth_zoo.packed_experts import is_new_packed_expert_param, is_packed_expert_param, packed_param_transposed
+from unsloth_zoo.packed_experts import CPU_BF16_NATIVE as _CPU_BF16_NATIVE
 
 UNSLOTH_COMPILE_LOCATION = os.environ.get(
     "UNSLOTH_COMPILE_LOCATION", "unsloth_compiled_cache"
@@ -1537,10 +1538,9 @@ _MOMENTARY_PIN_FITS_CACHE = {}
 _MOMENTARY_PIN_FITS_TTL_S = 0.5
 
 
-def _moe_recompute_enabled(source, dtype = None) -> bool:
+def _moe_recompute_enabled(source, dtype = None, replay_pin_default = False) -> bool:
     """Recompute the dequantized base stack in backward (True) or pin it (False); only frozen grouped-mm bases
-    recompute. bnb 4-bit recomputes unless UNSLOTH_MOE_GC_REPLAY_PIN=1 and the stack fits in a checkpoint replay
-    (pinning then saves a dequant but raises peak memory)."""
+    recompute."""
     if not _base_is_recomputable(source):
         return False
     override = os.environ.get("UNSLOTH_MOE_RECOMPUTE")
@@ -1549,14 +1549,46 @@ def _moe_recompute_enabled(source, dtype = None) -> bool:
     if override == "0":
         return False
     if _source_pins_large_dequant(source):
+        pin = os.environ.get("UNSLOTH_MOE_GC_REPLAY_PIN")
         if (
-            os.environ.get("UNSLOTH_MOE_GC_REPLAY_PIN") == "1"
+            (pin == "1" or (pin is None and replay_pin_default))
             and _in_gc_recompute()
             and _momentary_pin_fits(source, dtype = dtype)
         ):
             return False
         return True
     return _moe_recompute_default()
+
+
+def _replay_pin_default(experts_module, top_k_index, device) -> bool:
+    """UNSLOTH_MOE_GC_REPLAY_PIN unset: pin only where the fused NF4 GEMM declines (pinning would replace its
+    K-loop decode)."""
+    if os.environ.get("UNSLOTH_MOE_GC_REPLAY_PIN") is not None:
+        return False
+    capabilities = getattr(type(experts_module), "_unsloth_replay_pin_capabilities", None)
+    if not capabilities or torch.compiler.is_compiling() or not _in_gc_recompute():
+        return False
+    try:
+        device = torch.device(device)
+        if device.type != "cuda" or _cuda_capturing(device):
+            return False
+        if tuple(torch.cuda.get_device_capability(device)) not in tuple(capabilities):
+            return False
+    except Exception:
+        return False
+    try:
+        from unsloth_zoo.temporary_patches.moe_nf4_grouped import nf4_auto_fused, nf4_fused_mode
+    except Exception:
+        return True
+    mode = nf4_fused_mode(device)
+    if mode in ("1", "force"):
+        return False
+    num_experts = getattr(experts_module, "num_experts", None)
+    if mode == "auto" and (
+        num_experts is None or nf4_auto_fused(int(top_k_index.numel()), int(num_experts), device)
+    ):
+        return False
+    return True
 
 
 class _GroupedMMRecompute(torch.autograd.Function):
@@ -1772,7 +1804,7 @@ def _nf4_fused_base_mm(inputs, offsets, source, proj_type, hidden_dim, model_typ
     # Unset means the per-device default (fused auto on sm120), not off.
     if nf4_fused_mode(inputs.device) == "0" or not _base_is_recomputable(source):
         return None
-    cache = _expert_cache_module()
+    cache = _expert_cache_module(param)
     if cache is not None:
         if _expert_cache_get(cache, param, inputs.dtype, count = False) is not None:
             return None   # a cached 16-bit stack makes the dequant path's decode free
@@ -1979,7 +2011,7 @@ def _dequantize_bnb4bit_experts(param, experts, target_dtype = None):
     """Dequantize only `experts` of a packed 4-bit stack: a slice reads views of the packed bytes
     and absmax blocks, an int64 id tensor gathers them in a few pieces. Each piece is a smaller
     QuantState decoded by the same kernels, so every element matches the full-stack read."""
-    cache = _expert_cache_module()
+    cache = _expert_cache_module(param)
     if cache is None:
         return _dequantize_bnb4bit_experts_once(param, experts, target_dtype)
     # The cache may hold the memory this read needs (gather, decode or cast): drop it once and retry.
@@ -1991,7 +2023,7 @@ def _dequantize_bnb4bit_experts_once(param, experts, target_dtype = None):
 
     while hasattr(param, "base_layer"):
         param = param.base_layer
-    cache = _expert_cache_module()
+    cache = _expert_cache_module(param)
     cached = _expert_cache_get(cache, param, target_dtype)
     if cached is not None:
         out = cached[experts] if isinstance(experts, slice) else cached.index_select(0, experts)
@@ -3253,8 +3285,30 @@ def _unsloth_triton_beats_loop():
         return True
 
 
+@torch.compiler.disable
+def _read_cpu_bf16_native():
+    # Only once the CPU route has loaded unsloth_zoo.cpu (importing it here would pull in its loader): else unknown.
+    runtime = sys.modules.get("unsloth_zoo.cpu.runtime")
+    if runtime is None:
+        return None
+    try:
+        _CPU_BF16_NATIVE[0] = bool(runtime.cpu_bf16_supported())
+    except Exception:
+        _CPU_BF16_NATIVE[0] = False
+    return _CPU_BF16_NATIVE[0]
+
+
+def _cpu_float32_experts():
+    """True on a CPU known to lack native bf16; unknown (no CPU route, or a trace before the loader's read) keeps 16-bit."""
+    native = _CPU_BF16_NATIVE[0]
+    if native is None and not torch.compiler.is_compiling():
+        native = _read_cpu_bf16_native()
+    return native is False
+
+
 def moe_compute_dtype(hidden_states):
-    """W8A16 / W4A16 compute dtype: a half activation's own, else autocast's, else bf16 (or fp16). Never float32."""
+    """W8A16 / W4A16 compute dtype: a half activation's own, else autocast's, else bf16 (or fp16). Never float32,
+    except a float32 activation on a CPU without native bf16, where torch emulates bf16 GEMMs."""
     dtype = hidden_states.dtype
     if dtype in (torch.bfloat16, torch.float16):
         return dtype
@@ -3271,6 +3325,8 @@ def moe_compute_dtype(hidden_states):
                 return autocast_dtype
     except (AttributeError, RuntimeError, TypeError):
         pass
+    if device_type == "cpu" and dtype == torch.float32 and _cpu_float32_experts():
+        return torch.float32
     # The activation's own device; is_bf16_supported() reads the current one and counts sm < 80 emulation.
     if (
         device_type == "cuda"
@@ -4227,10 +4283,13 @@ except ImportError:
     _parse_expert_cache_mode = None
 
 
-def _expert_cache_module():
-    """moe_expert_cache when UNSLOTH_MOE_EXPERT_CACHE is on and the caller is eager, else None (no traced work)."""
+def _expert_cache_module(param = None):
+    """moe_expert_cache when UNSLOTH_MOE_EXPERT_CACHE is on (or unset and `param` belongs to an experts class that
+    defaults it on for this card) and the caller is eager, else None (no traced work)."""
     global _EXPERT_CACHE_MOD
-    if not _expert_cache_env_on() or torch.compiler.is_compiling():
+    if torch.compiler.is_compiling():
+        return None
+    if not _expert_cache_env_on() and not (param is not None and _expert_cache_default_on(param)):
         return None
     if _EXPERT_CACHE_MOD is None:
         try:
@@ -4239,6 +4298,21 @@ def _expert_cache_module():
         except ImportError:
             _EXPERT_CACHE_MOD = False
     return _EXPERT_CACHE_MOD or None
+
+
+def _expert_cache_default_on(param):
+    """Env unset and the stack's experts class asked for the cache on this card (moe_expert_cache.default_requested)."""
+    if os.environ.get("UNSLOTH_MOE_EXPERT_CACHE") is not None:
+        return False
+    while hasattr(param, "base_layer"):
+        param = param.base_layer
+    if not getattr(param, "_unsloth_expert_cache_default", False):
+        return False
+    try:
+        from unsloth_zoo.temporary_patches.moe_expert_cache import default_allowed
+    except ImportError:
+        return False
+    return default_allowed(param.device)
 
 
 def _expert_cache_env_on():
@@ -4293,7 +4367,7 @@ def _get_bnb4bit_base_weight(param, target_dtype = None):
             "MoE quantizer patch did not fire for this expert. "
             f"data.shape={tuple(param.data.shape)}, device={param.device}."
         )
-    cache = _expert_cache_module()
+    cache = _expert_cache_module(param)
     weight = _expert_cache_get(cache, param, target_dtype)
     if weight is None:
         if cache is None:
@@ -7246,13 +7320,65 @@ def _triton_moe_tensors_on_gpu(module, hidden_states) -> bool:
     return True
 
 
+class _TritonGroupedGemmRecompute(torch.autograd.Function):
+    """GroupedGemm recompute for a frozen base: backward (dX only) calls weight_provider() instead of saving W."""
+
+    @staticmethod
+    def forward(ctx, X, W, weight_provider, m_sizes, gather_indices, topk, permute_x, permute_y,
+                config_fwd, config_dX, is_first_gemm):
+        from unsloth.kernels.moe.grouped_gemm.interface import grouped_gemm
+        ctx.weight_provider = weight_provider
+        ctx.topk, ctx.permute_x, ctx.permute_y, ctx.config_dX = topk, permute_x, permute_y, config_dX
+        ctx.rows = X.reshape(-1, X.shape[-1]).shape[0]
+        ctx.save_for_backward(m_sizes, gather_indices)
+        with torch.no_grad():
+            return grouped_gemm(
+                X=X, W=W, m_sizes=m_sizes, topk=topk, gather_indices=gather_indices, permute_x=permute_x,
+                permute_y=permute_y, autotune=False, kernel_config_fwd=config_fwd, kernel_config_bwd_dX=config_dX,
+                kernel_config_bwd_dW=None, is_first_gemm=is_first_gemm, dX_only=True,
+            )
+
+    @staticmethod
+    def backward(ctx, dY):
+        from unsloth.kernels.moe.grouped_gemm.interface import grouped_gemm_dX
+        m_sizes, gather_indices = ctx.saved_tensors
+        config = {}
+        c = ctx.config_dX
+        if c is not None:
+            config = dict(
+                use_tma_load_dy=c.use_tma_load_dy, use_tma_load_w=c.use_tma_load_w, use_tma_store=c.use_tma_store,
+                BLOCK_SIZE_M=c.BLOCK_SIZE_M, BLOCK_SIZE_N=c.BLOCK_SIZE_N, BLOCK_SIZE_K=c.BLOCK_SIZE_K,
+                num_warps=c.num_warps, num_stages=c.num_stages,
+            )
+        with torch.no_grad():
+            dX = grouped_gemm_dX(
+                dY=dY.contiguous(), W=ctx.weight_provider(), m_sizes=m_sizes.view(-1),
+                gather_indices=None if gather_indices is None else gather_indices.view(-1), topk=ctx.topk,
+                permute_x=ctx.permute_x, permute_y=ctx.permute_y, autotune=False, **config,
+            )
+        if ctx.topk > 1 and ctx.permute_x:
+            dX = dX.view(ctx.rows, ctx.topk, -1).sum(dim=1)
+        return (dX,) + (None,) * 10
+
+
+def _triton_base_grouped_gemm(X, W, weight_provider, **kwargs):
+    from unsloth.kernels.moe.grouped_gemm.interface import grouped_gemm
+    if weight_provider is None or not torch.is_grad_enabled() or not X.requires_grad or W.requires_grad:
+        return grouped_gemm(X=X, W=W, **kwargs)
+    return _TritonGroupedGemmRecompute.apply(
+        X, W, weight_provider, kwargs["m_sizes"], kwargs["gather_indices"], kwargs["topk"], kwargs["permute_x"],
+        kwargs["permute_y"], kwargs["kernel_config_fwd"], kwargs["kernel_config_bwd_dX"], kwargs["is_first_gemm"],
+    )
+
+
 def forward_triton_grouped_gemm(
     self,
     hidden_states: torch.Tensor,
     top_k_index: torch.Tensor,
     top_k_weights: torch.Tensor,
+    base_providers=None,
 ) -> torch.Tensor:
-    """Grouped-GEMM MoE forward via Triton kernels (torch.compile-compatible, mode="max-autotune")."""
+    """Triton grouped-GEMM MoE forward (torch.compile-compatible); base_providers rebuild frozen stacks in backward."""
     # This Unsloth Zoo code section is licensed under AGPL3
 
     # Tensors off the GPU run the eager loop. moe_utils.py is installed into the compiled cache as a whole file, so the
@@ -7268,7 +7394,6 @@ def forward_triton_grouped_gemm(
             return forward_native_grouped_mm(self, hidden_states, top_k_index, top_k_weights)
         return forward_native_moe_loop(self, hidden_states, top_k_index, top_k_weights)
 
-    from unsloth.kernels.moe.grouped_gemm.interface import grouped_gemm
     from unsloth.kernels.moe.autotune_cache import get_or_autotune_moe_kernels
     from unsloth_zoo.temporary_patches.moe_weight_transpose import transpose_expert_bank
 
@@ -7362,15 +7487,20 @@ def forward_triton_grouped_gemm(
     with torch.no_grad():
         token_counts_by_expert, gather_indices, offsets = moe_routing_sort(top_k_index, self.num_experts)
 
+    base_providers = base_providers or {}
+    w1_provider = base_providers.get("gate_up_proj")
     if _experts_are_input_major(self, "gate_up_proj", hidden_dim):
         w1 = transpose_expert_bank(self.gate_up_proj)
+        if w1_provider is not None:
+            w1_provider = lambda _p=w1_provider: transpose_expert_bank(_p())
     else:
         w1 = self.gate_up_proj
 
     # First grouped GEMM: gate_up projection.
-    first_gemm_output = grouped_gemm(
+    first_gemm_output = _triton_base_grouped_gemm(
         X=gemm_hidden_states,
         W=w1,
+        weight_provider=w1_provider,
         m_sizes=token_counts_by_expert,
         topk=top_k,
         gather_indices=gather_indices,
@@ -7430,14 +7560,18 @@ def forward_triton_grouped_gemm(
     ):
         down_lora = _extract_lora_weights(self.down_proj, num_experts=self.num_experts)
 
+    w2_provider = base_providers.get("down_proj")
     if _experts_are_input_major(self, "down_proj", intermediate.shape[-1]):
         w2 = transpose_expert_bank(self.down_proj)
+        if w2_provider is not None:
+            w2_provider = lambda _p=w2_provider: transpose_expert_bank(_p())
     else:
         w2 = self.down_proj
 
-    second_gemm_output = grouped_gemm(
+    second_gemm_output = _triton_base_grouped_gemm(
         X=intermediate,
         W=w2,
+        weight_provider=w2_provider,
         m_sizes=token_counts_by_expert,
         topk=top_k,
         gather_indices=gather_indices,

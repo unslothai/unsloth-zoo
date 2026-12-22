@@ -4,6 +4,7 @@ import functools
 import gc
 import inspect
 import sys
+import textwrap
 import threading
 import weakref
 from copy import copy
@@ -33,6 +34,10 @@ from mlx_vlm.models import switch_layers as vlm
 from mlx_vlm.models.gemma4 import language as vlm_gemma
 from mlx_vlm.models.gemma4.language import GeGLU
 from mlx_vlm.models.qwen3_5_moe import language as vlm_qwen
+try:
+    from mlx_vlm.models.inkling2 import language as vlm_inkling
+except ImportError:  # mlx-vlm without Inkling 2
+    vlm_inkling = None
 from unsloth_zoo.mlx import inference as fusion
 from unsloth_zoo.mlx.generate import generation_mode
 from unsloth_zoo.mlx.inference import fused_moe_gate_up
@@ -40,10 +45,13 @@ from unsloth_zoo.mlx.inference import fused_moe_gate_up
 
 QWEN, GEMMA = fusion._QWEN_ROUTING, fusion._GEMMA_ROUTING
 _requires_tensor = pytest.mark.skipif(not fusion.nax.nax_available(), reason = "requires the tensor reader")
+_requires_inkling = pytest.mark.skipif(vlm_inkling is None, reason = "Requires mlx-vlm with Inkling 2")
 
 @pytest.fixture(autouse = True)
 def _fresh_plain_moe_verdicts(monkeypatch):
     monkeypatch.setattr(fusion, "_PLAIN_MOE_VERDICTS", {})   # a forced mismatch must not leak into later tests
+    monkeypatch.setattr(fusion, "_ROUTE_TOPK_VERDICTS", {})  # as must Inkling's routing verdicts and launches
+    monkeypatch.setattr(fusion, "_ROUTE_TOPK_LAUNCHES", {})
 
 
 QUANTIZATIONS = [(8, "affine", 64), (4, "affine", 64), (4, "affine", 32), (6, "affine", 32),
@@ -81,7 +89,7 @@ def _identical(a, b, nan_payload_may_differ = False):
 def _plain_qwen4(width, dtype = mx.bfloat16, quantization = (4, 32), shared_gate = (8, 64), shared = None, router = (8, 64), down = None, **config):
     from mlx_vlm.models.qwen4_exp.language import Qwen4ExpSparseMoeBlock
     if fusion._plain_moe_kernels() is None:
-        pytest.skip("plain MoE kernels require MLX 0.32.5 on a supported Apple GPU")
+        pytest.skip("plain MoE kernels require the pinned MLX on a supported Apple GPU")
     mx.random.seed(21)
     args = SimpleNamespace(hidden_size = 512, moe_intermediate_size = width, shared_expert_intermediate_size = width,
                            num_experts = 512, num_experts_per_tok = 10, norm_topk_prob = True)
@@ -97,7 +105,8 @@ def _plain_qwen4(width, dtype = mx.bfloat16, quantization = (4, 32), shared_gate
     return block
 
 
-@pytest.mark.parametrize("hidden,width,packed,config", [(512, 256, True, {}), (1536, 640, True, {}), (512, 256, False, {}),
+# Hidden 576 leaves the 8-bit shared gate's last 128-value qmv block half full: lanes past K skip it, as stock does.
+@pytest.mark.parametrize("hidden,width,packed,config", [(512, 256, True, {}), (1536, 640, True, {}), (576, 256, True, {}), (512, 256, False, {}),
                                                         (512, 256, True, {"num_experts": 256, "num_experts_per_tok": 8})])
 @pytest.mark.parametrize("rows", [1, 2, 3, 7])
 def test_plain_moe_qwen4_matches_stock_without_gather_graph(hidden, width, packed, config, rows, monkeypatch):
@@ -236,7 +245,8 @@ def test_repack_target_releases_plans_adopted_into_an_open_scope(monkeypatch):
         _equal(experts.plain(block, x, lambda: reference), reference)   # rebuilt as a fresh scope would
 
 
-def test_plain_moe_qwen4_checks_batched_rows_apart_from_a_settled_verify_width():
+def test_plain_moe_qwen4_checks_batched_rows_apart_from_a_settled_verify_width(monkeypatch):
+    monkeypatch.setattr(fusion, "_verify_nax_gpu", lambda: True)
     block, x = _plain_qwen4(256), mx.random.normal((3, 1, 512)).astype(mx.bfloat16)
     reference = mx.concatenate([block(x[i:i + 1]) for i in range(3)])
     mx.eval(reference)
@@ -244,10 +254,13 @@ def test_plain_moe_qwen4_checks_batched_rows_apart_from_a_settled_verify_width()
         experts = block._unsloth_moe_routed
         _equal(experts.verify(block, x.reshape(1, 3, 512), lambda: reference.reshape(1, 3, 512)), reference.reshape(1, 3, 512))
         assert experts.verify_plans[3].verdict is True
+        assert experts.verify_plans[3].first["threadgroup"] == (32, 1, 1)
+        assert experts._width_plan(block, 4, batched = True).first["threadgroup"] == (32, 4, 1)
     with fusion.inference_scopes(block):
         experts, off = block._unsloth_moe_routed, reference + 1   # a native graph that disagrees at the batched shape
         _equal(experts.batch(block, x, lambda: off), off)
         assert experts.batch_plans[3].verdict is False and experts.batch(block, x, lambda: off) is None
+        assert experts.batch_plans[3].first["threadgroup"] == (32, 4, 1)
     with fusion.inference_scopes(block):
         experts = block._unsloth_moe_routed
         _equal(experts.batch(block, x[:2], lambda: reference[:2]), reference[:2])
@@ -340,6 +353,15 @@ def test_union_moe_down_serves_fast_verify_blocks_row_by_row(config, broken, mon
         unions.clear()
         _equal(block._unsloth_moe_routed.verify(block, x, lambda: expected), exact)
         assert unions and not any(unions)
+
+
+def test_verify_moe_qwen4_dispatch_pins_through_stdlib_helpers():
+    # The verifier path reads os.environ.get, i.e. Mapping.get, whose module names itself collections.abc; an
+    # unpinned dispatch sends every verify step down the native graph. Needs no Metal, unlike the plan tests below.
+    language = pytest.importorskip("mlx_vlm.models.qwen4_exp.language")
+    cls = fusion._exact_verify_class(language.Qwen4ExpBatchInvariantForward, "qwen4_exp")
+    dispatch = fusion._MOE_VERIFY_DISPATCH.get(cls)
+    assert dispatch is not None and dispatch.check()
 
 
 def test_verify_moe_qwen4_refuses_strided_native_router():
@@ -640,6 +662,14 @@ def test_plain_moe_qwen4_refuses_cached_contract_drift(target, name, monkeypatch
         assert not fusion._PlainMoE(block, experts, initial.shared_bindings).shared.check()
 
 
+def test_plain_moe_shared_plan_identity():
+    shared, a, b = fusion._PlainMoEShared(), {}, {}
+    prefix, last = (a, "x", a), (b, "y", b)
+    first = shared.add((prefix, last), ())
+    assert shared.version == 1 and shared.add((prefix, last), ()) is first and shared.version == 1
+    assert all(shared.add(row, ()) is row for row in ((prefix,), (prefix, (a, "y", b)), (prefix, (b, "x", b)), (prefix, (b, "y", a))))
+
+
 def test_plain_moe_qwen4_layers_in_one_scope_share_the_binding_walk():
     model, x = nn.Module(), mx.ones((1, 1, 512), mx.bfloat16)
     model.layers = [_plain_qwen4(256), _plain_qwen4(256)]
@@ -780,6 +810,13 @@ def test_fusion_preserves_outputs_parameters_and_native_class(native, dtype, dim
     assert type(model) is native.SwitchGLU
     assert {name for name, _ in tree_flatten(model.parameters())} == names
     assert clears == []  # the scope never clears the allocator other models share
+
+
+def test_inverse_route_permutation_matches_the_argsort_it_replaces():
+    for size, seed in ((64, 0), (2048 * 8, 1), (1000, 2)):
+        order = mx.argsort(mx.random.randint(0, 256, (size,), key = mx.random.key(seed)))
+        inverse = fusion._inverse_permutation(order)
+        assert inverse.dtype == order.dtype and mx.array_equal(inverse, mx.argsort(order)).item()
 
 
 def test_each_contract_resolution_gets_its_own_bindings():
@@ -1093,6 +1130,7 @@ def test_routing_bodies_cover_the_installed_packages():
     for router in (vlm_qwen.Qwen3_5MoeSparseMoeBlock, vlm_next.Qwen3NextSparseMoeBlock,
                    lm_qwen.Qwen3NextSparseMoeBlock, vlm_gemma.Router, vlm_gemma_text.Router, lm_gemma.Router):
         assert fusion._moe_router_class(router) is not None, router.__module__
+    assert vlm_inkling is None or fusion._moe_router_class(vlm_inkling.SparseMoE) is not None
 
 
 @pytest.mark.skipif("weights" not in vlm.SwitchGLU.__call__.__code__.co_varnames,
@@ -1138,6 +1176,8 @@ def test_kernel_reproduces_native_routing(dtype, experts, top_k, mode, normalize
     for rows in (0, 1, 8, 4096):
         mx.random.seed(rows + experts + top_k)
         logits, scale = _inputs(dtype, experts, rows, mode)
+        if rows == 8 and mode == QWEN:
+            logits[2, 0] = 2048   # all remaining slots tie at zero probability
         fused = fusion._fused_moe_router(logits, scale, top_k, mode, normalize)
         if rows == 0 or (mode == GEMMA and top_k > 8):
             assert fused is None
@@ -1254,9 +1294,26 @@ def test_combine_kernel_reproduces_the_native_weighted_sum(dtype, top_k, width):
         scores = mx.softmax(mx.random.normal((1, tokens, top_k)) * 2, axis = -1).astype(dtype)
         y[..., 0] = -0.0
         inv_order = mx.random.permutation(tokens * top_k)
-        _identical(fusion._run_moe_combine(y, inv_order, scores), _native_combine(y, inv_order, scores))
+        routed = _native_combine(y, inv_order, scores)
+        shared = mx.random.normal(routed.shape).astype(dtype)
+        scale = mx.random.uniform(shape = (1, tokens, 1)).astype(dtype)
+        _identical(fusion._run_moe_combine(y, inv_order, scores, mx.zeros_like(shared), scale), routed)
+        _identical(fusion._run_moe_combine(y, inv_order, scores, shared, scale), routed + scale * shared)
     assert not fusion._moe_combine_verified(dtype, 1, width)  # one route is not summed, so its zero keeps its sign
     fusion._moe_combine_verified.cache_clear()
+
+
+def test_sorted_combine_leaves_broadcast_and_promoted_shared_terms_to_mlx():
+    x = mx.ones((1, 70, 64), mx.bfloat16)
+    inds = mx.zeros((1, 70, 8), mx.uint32)
+    scores = mx.ones(inds.shape, x.dtype)
+    scale = x[..., :1]
+    class Switch:
+        def sorted_experts(self, x, inds):
+            return mx.ones((inds.size, 1, 64), x.dtype), mx.arange(inds.size)
+    for shared, gate in ((x, scale[:, :1]), (x[:, :1], scale), (x, scale.astype(mx.float32)),
+                         (x.astype(mx.float32), scale), (x[..., :1], scale), (x, 1.0)):
+        assert fusion._fused_moe_combine(Switch(), x, inds, scores, shared, gate) is None
 
 
 @pytest.mark.parametrize("native", [vlm_qwen, lm_qwen])
@@ -1668,7 +1725,7 @@ def test_a_forwards_contract_checks_live_only_while_it_runs(monkeypatch):
     assert len(seen) == 3 and all(checks == {} and checks is not outer for checks in seen) and state.verify_checks is outer
 
 
-@pytest.mark.parametrize("bits", [2, 4])
+@pytest.mark.parametrize("bits", [2, 4, 5])
 def test_short_moe_fixed_dimensions_match_scalar_readers(monkeypatch, bits):
     block = _expert_block(vlm_qwen, (bits, "affine", 64), mx.bfloat16, (1536, 1024), 48)
     mlp = block.switch_mlp
@@ -1676,11 +1733,18 @@ def test_short_moe_fixed_dimensions_match_scalar_readers(monkeypatch, bits):
     for factory in ("_gate_up_plan", "_down_plan"):
         monkeypatch.setattr(fusion, factory, getattr(fusion, factory).__wrapped__)
     kernel, fixed = fusion._kernel, []
-    monkeypatch.setattr(fusion, "_kernel", lambda name, affine, dims = False: fixed.append(dims) or kernel(name, affine, dims))
+
+    def trace(name, affine, dims = False):
+        def run(**kwargs):
+            fixed.append((dims, dict(kwargs["template"])["out"]))
+            return kernel(name, affine, dims)(**kwargs)
+        return run
+
+    monkeypatch.setattr(fusion, "_kernel", trace)
     quant = (64, bits, "affine")
-    for rows in range(4, 10):
+    for rows, top_k in [*((n, 6) for n in range(4, 10)), (9, 8), (16, 4), (16, 8), (32, 8), (33, 8)]:
         x = mx.random.normal((rows, 1, 1536)).astype(mx.bfloat16)
-        inds = mx.random.randint(0, 48, (rows, 1, 6)).astype(mx.uint32)
+        inds = mx.random.randint(0, 48, (rows, 1, top_k)).astype(mx.uint32)
         scores, shared = (mx.random.uniform(shape = shape).astype(x.dtype) for shape in (inds.shape, (rows, 1, 1)))
         results = []
         for specialize in (False, True):
@@ -1691,11 +1755,14 @@ def test_short_moe_fixed_dimensions_match_scalar_readers(monkeypatch, bits):
             y = fusion._routed_gate_up(x, inds, gate, up, *quant)
             z = fusion._routed_down(y, inds, scores, shared, x, down, *quant)
             results.append((y, z))
-            assert fixed == [specialize and 5 <= rows <= 8] * 2
+            short, wide = specialize and 5 <= rows <= 8, specialize and 9 <= rows <= 32 and rows * top_k > 64
+            assert fixed == [(short or wide and bits == 4, 4 if wide and bits == 4 else 2),
+                             (short or wide and bits == 5, 8 if wide and bits == 5 else 4)]
         for old, new in zip(*results):
             _equal(old, new)
     monkeypatch.setattr(fusion, "_MOE_ROUTED_VERDICTS", {})   # below top-8 the first use also checks the fixed-dimension kernels
-    assert fixed.clear() or fusion._moe_routed_experts(block)._verified(mx.bfloat16, 6) and True in fixed
+    fixed.clear()
+    assert fusion._moe_routed_experts(block)._verified(mx.bfloat16, 6) and (True, 2) in fixed
 
 
 @pytest.mark.parametrize("native", [vlm_qwen, lm_qwen])
@@ -1830,24 +1897,71 @@ def test_grouped_codes_preserve_finite_exponents(gate_exp, down_exp, x_exp, spik
     _identical(fusion._grouped_routed(*args, True), expected)
 
 
+@pytest.mark.parametrize("bits, down", [(2, None), (3, None), (4, None), (5, None), (3, (5, 64)), (4, (5, 64))])
+def test_grouped_fast_verify_blocks_through_32_rows_match_routed_kernels(bits, down, monkeypatch):
+    monkeypatch.setattr(fusion.nax, "_nax_gpu", lambda: True)
+    monkeypatch.setattr(fusion.nax, "nax_available", lambda: True)
+    monkeypatch.setattr(fusion._VERIFY_STATE, "lane", True, raising = False)
+    block = _expert_block(vlm_qwen, (bits, "affine", 64), mx.bfloat16, down = down)
+    grouped, served = fusion._grouped_routed, []
+    monkeypatch.setattr(fusion, "_grouped_routed", lambda *a: served.append((a[-3:], out := grouped(*a))) or out)
+    monkeypatch.setattr(fusion, "_MOE_ROUTED_VERDICTS", {})
+    monkeypatch.setattr(fusion, "_MOE_GROUPED_CHOICES", {})
+    mlp = block.switch_mlp
+    tensors = tuple(map(fusion._projection_tensors, (mlp.gate_proj, mlp.up_proj, mlp.down_proj)))
+    gate_quant, _, down_quant = fusion._projection_quants((mlp.gate_proj, mlp.up_proj, mlp.down_proj))
+    with _routed_speculative(block):
+        experts = block._unsloth_moe_routed
+        for rows in (17, 32):
+            x = mx.random.normal((rows, 1, 512)).astype(mx.bfloat16)
+            inds = mx.argsort(mx.random.uniform(shape = (rows, 1, 32)), axis = -1)[..., :8].astype(mx.uint32)
+            scores = mx.softmax(mx.random.normal(inds.shape), axis = -1).astype(mx.bfloat16)
+            shared, s = mx.sigmoid(x[..., :1]), x * 0.5
+            activations = fusion._routed_gate_up(x, inds, *tensors[:2], *gate_quant)
+            routed = fusion._routed_down(activations, inds, scores, shared, s, tensors[2], *down_quant)
+            served.clear()
+            _identical(experts(block, x, inds, scores, shared, s), routed)
+            assert served and all(out is not None and any(options) for options, out in served)
+    assert fusion._MOE_GROUPED_CHOICES and all(fusion._MOE_GROUPED_CHOICES.values())
+
+
 @pytest.mark.parametrize("bits, down", [(4, (5, 64)), (8, None)])
 def test_wide_grouped_gate_up_serves_fast_verify_blocks_with_each_routes_bits(bits, down, monkeypatch):
     monkeypatch.setattr(fusion, "_verify_nax_available", lambda: True)
     options = fusion._grouped_verify_options
-    assert [options(rows, bits, (down or (bits,))[0], True)[2] for rows in (6, 7, 8, 16, 17)] == [False, True, True, True, False]
+    down_bits = down[0] if down else bits
+    assert [options(rows, bits, down_bits, True)[2] for rows in (6, 7, 8, 16, 17, 32, 33)] == [
+        False, True, True, True, bits != 8, bits != 8, False]
+    assert options(16, 6, 6, True)[0]
+    for rows in (17, 32):
+        assert options(rows, 6, 6, True) == (False, False, False)
     assert not options(8, bits, bits, False)[2] and not options(8, 3, 5, True)[2]
-    assert options(16, 3, 5, True)[0] and not options(17, 3, 5, True)[0]   # half codes through 16 rows
+    assert options(17, 4, 5, False) == (False, False, False)
+    with monkeypatch.context() as no_tensor_units:
+        no_tensor_units.setattr(fusion, "_verify_nax_available", lambda: False)
+        assert options(17, 4, 5, True) == (False, False, False)
+    assert options(32, 3, 5, True)[0] and not options(33, 3, 5, True)[0]
     mlp = _expert_block(vlm_qwen, (bits, "affine", 64), mx.bfloat16, down = down).switch_mlp
     tensors = tuple(map(fusion._projection_tensors, (mlp.gate_proj, mlp.up_proj, mlp.down_proj)))
-    wide, launches = fusion._grouped_gate_up_wide, []
-    monkeypatch.setattr(fusion, "_grouped_gate_up_wide", lambda h: lambda **kw: launches.append(h) or wide(h)(**kw))
-    for rows in (5, 8, 12):   # twelve experts for eight routes a row: tiles of one and two routes
+    gate_up, launches = fusion._grouped_gate_up, []
+    monkeypatch.setattr(fusion, "_grouped_gate_up", lambda *opts: lambda **kw: launches.append(opts) or gate_up(*opts)(**kw))
+    for rows in (5, 8, 12, 17, 32) if down else (5, 8, 12):
         x = mx.random.normal((rows, 1, 512)).astype(mx.bfloat16)
         inds = mx.argsort(mx.random.uniform(shape = (rows, 1, 12)), axis = -1)[..., :8].astype(mx.uint32)
         scores = mx.softmax(mx.random.normal(inds.shape), axis = -1).astype(mx.bfloat16)
         args = (x, inds, scores, mx.sigmoid(x[..., :1]), x * 0.5, tensors, 64, bits, down and down[::-1], bool(down), bool(down))
-        _identical(fusion._grouped_routed(*args, True), fusion._grouped_routed(*args, False))
-    assert launches == [bool(down)] * 3
+        expected = fusion._grouped_routed(*args[:-2])
+        if rows <= 16:
+            _identical(fusion._grouped_routed(*args, True), expected)
+            _identical(fusion._grouped_routed(*args, False), expected)
+        else:
+            policy = options(rows, bits, down_bits, True)
+            _identical(fusion._grouped_routed(*args[:-2], *policy), expected)
+            _identical(fusion._grouped_routed(*(v[::-1] for v in args[:5]), *args[5:-2], *policy), expected[::-1])
+    if down:
+        assert launches == [(True, True, True), (True, False, True)] * 3 + [(True, True, True)] * 4
+    else:
+        assert launches == [(False, True, False)] * 3
 
 
 def test_verify_blocks_run_their_routed_experts_on_the_decode_kernels_bitwise(monkeypatch):
@@ -2562,3 +2676,351 @@ def test_clearing_the_gate_up_kernel_cache_clears_the_strided_variants():
     builder.cache_clear()
     assert fusion._strided_gate_up_kernel.cache_info().currsize == 0
     assert builder.unsloth_upstream.cache_info().currsize == 0
+
+
+def _inkling_moe(monkeypatch):
+    mx.random.seed(23)
+    config = SimpleNamespace(num_experts_per_tok = 8, route_scale = 8.0, n_routed_experts = 128, hidden_size = 256,
+                             intermediate_size = 32, mlp_gate_softcap = 10.0, mlp_up_softcap = 10.0)
+    moe = vlm_inkling.SparseMoE(config)
+    moe.gate_weight = mx.random.normal((128, 256)) * 0.05
+    moe.e_score_correction_bias = mx.random.normal((128,)) * 0.01
+    moe.eval()
+    mx.eval(moe.parameters())
+    monkeypatch.setattr(fusion, "_moe_router_class", functools.cache(fusion._moe_router_class.__wrapped__))
+    launches, _ = _counting_route_topk(monkeypatch)
+    return moe, launches
+
+
+# A signature's first call compiles the launch and a kernel key's first compiled call checks it; both return stock.
+_ROUTE_TOPK_WARM_CALLS = 2
+
+
+def _warm_route_topk(*args):
+    for _ in range(_ROUTE_TOPK_WARM_CALLS):
+        fusion._route_topk(vlm_inkling._route, *args)
+
+
+def _counting_route_topk(monkeypatch):
+    """The shapes `_route_topk` served from its launch, and the keys first uses checked, which return stock."""
+    launches, checked = [], []
+    route_topk, first_use = fusion._route_topk, fusion._route_topk_first_use
+
+    def checking(*args):
+        checked.append(args[-1])
+        return first_use(*args)
+
+    def counting(route, x, *args):
+        before = len(checked)
+        routed = route_topk(route, x, *args)
+        if routed is not None and len(checked) == before:
+            launches.append(x.shape)
+        return routed
+
+    monkeypatch.setattr(fusion, "_route_topk_first_use", checking)
+    monkeypatch.setattr(fusion, "_route_topk", counting)
+    return launches, checked
+
+
+def _route_case(case, rows, experts = 128, hidden = 2304):
+    key = mx.random.key(rows)
+    x = mx.random.normal((1, rows, hidden), key = key).astype(mx.bfloat16)
+    w = mx.random.normal((experts, hidden), key = mx.random.key(1)) * 0.02
+    b = mx.random.normal((experts,), key = mx.random.key(2)) * 0.01
+    ids = mx.arange(experts)
+    if case not in ("random", "ties", "zero_scores"):  # integer logits and quarter-step biases tie many keys
+        x = mx.random.randint(-2, 3, x.shape, key = key).astype(mx.bfloat16)
+        w = mx.random.randint(-1, 2, w.shape, key = mx.random.key(3)).astype(mx.float32) * 2 ** -8
+        b = mx.random.randint(0, 3, b.shape, key = mx.random.key(4)).astype(mx.float32) * 0.25
+    if case == "ties":  # equal gate rows in groups of 4 per 32 experts: each tie includes experts sharing a lane
+        w = (ids % 32 // 4 - 3.5)[:, None] * w[:1]
+        b = mx.zeros((experts,))
+    elif case == "zero_scores":  # every sigmoid is 0, so each weight is 0 / (0 + 1e-20)
+        x = mx.ones(x.shape, mx.bfloat16)
+        w = -mx.ones(w.shape)
+    elif case == "nan_bias":  # NaN keys sort last, so none is routed
+        b = mx.where(ids % 7 == 0, float("nan"), b)
+    elif case == "nan_routes":  # fewer finite keys than routes, so NaN keys are routed too
+        b = mx.where(ids > 4, float("nan"), b)
+    elif case == "nan_logits":
+        x = mx.where(mx.arange(hidden) == 3, float("nan"), x).astype(mx.bfloat16)
+    return x, w, b
+
+
+@_requires_inkling
+@pytest.mark.parametrize("case", ["random", "ties", "zero_scores", "nan_bias", "nan_routes", "nan_logits"])
+@pytest.mark.parametrize("rows", [1, 2, 3, 4, 5, 6, 7, 8, 16, 17, 512, 2048])
+def test_inkling_routing_reproduces_route_bitwise(case, rows, monkeypatch):
+    launches, _ = _counting_route_topk(monkeypatch)
+    shapes = [(128, 8, 8.0), (128, 3, 2.5)]
+    if case in ("ties", "nan_bias", "nan_routes"):
+        shapes += [(32, 1, 1.0), (256, 5, 3)]
+    for experts, top_k, scale in shapes:
+        x, w, b = _route_case(case, rows, experts)
+        first = x[:, ::-1] if rows > 1 else -x
+        for batch in (x, mx.concatenate([first, x])):  # x again on a second batch row
+            expected = vlm_inkling._route(batch, w, b, top_k, scale)
+            _warm_route_topk(batch, w, b, top_k, scale)
+            launches.clear()
+            routed = fusion._route_topk(vlm_inkling._route, batch, w, b, top_k, scale)
+            assert launches == [batch.shape]
+            for got, want in zip(routed, expected):
+                _identical(got, want)
+
+
+def _route_args(rows = 1):
+    x, w, b = _route_case("random", rows, hidden = 64)
+    return [x, w, b, 8, 8.0]
+
+
+@_requires_inkling
+def test_inkling_routing_checks_each_kernel_key_once(monkeypatch):
+    launches, checked = _counting_route_topk(monkeypatch)
+    route = vlm_inkling._route
+    x, w, b, top_k, scale = _route_args(rows = 4)
+    assert [fusion._route_topk(route, x, w, b, top_k, scale) is None for _ in range(3)] == [True, False, False]
+    assert launches == [x.shape]
+    assert fusion._ROUTE_TOPK_VERDICTS == {checked[0]: True}
+    for changed, checks in (((x, w, b.astype(mx.bfloat16), top_k, scale), 1),
+                            ((x, w, b, 7, scale), 1),
+                            ((x, w[:64], b[:64], top_k, scale), 1),
+                            ((x, w, b, top_k, float(2 ** 24)), 1),
+                            ((x, w, b, top_k, 8), 0),  # the same FP32 scale bits as 8.0
+                            ((x.astype(mx.float16), w, b, top_k, scale), 0)):  # the kernel never reads x
+        checked.clear()
+        _warm_route_topk(*changed)
+        [_identical(got, want) for got, want in zip(fusion._route_topk(route, *changed), route(*changed), strict = True)]
+        assert len(checked) == checks
+    assert list(fusion._ROUTE_TOPK_VERDICTS.values()) == [True] * 5
+
+
+@_requires_inkling
+@pytest.mark.parametrize("failure", ["mismatch", "build", "other"])
+def test_inkling_routing_failed_first_use_stays_stock(failure, monkeypatch):
+    args = _route_args()
+    expected = vlm_inkling._route(*args)
+    graph, evaluate, _Unbuildable = fusion._route_topk_graph, mx.eval, type("_Unbuildable", (tuple,), {})
+
+    def broken_graph(top_k, template):
+        launch = graph(top_k, template)
+
+        def broken(x, weight, bias):
+            inds, weights = launch(x, weight, bias)
+            return (inds, weights + 1) if failure == "mismatch" else _Unbuildable((inds, weights))
+
+        return broken
+
+    def failing_eval(*arrays):
+        if arrays and isinstance(arrays[0], _Unbuildable):
+            raise RuntimeError(fusion._FAILED_BUILD if failure == "build" else "[METAL] Command buffer execution failed")
+        evaluate(*arrays)
+
+    monkeypatch.setattr(fusion, "_route_topk_graph", broken_graph)
+    monkeypatch.setattr(mx, "eval", failing_eval)
+    assert fusion._route_topk(vlm_inkling._route, *args) is None  # the signature compiles
+    if failure == "other":
+        with pytest.raises(RuntimeError, match = "METAL"):
+            fusion._route_topk(vlm_inkling._route, *args)
+        return
+    for got, want in zip(fusion._route_topk(vlm_inkling._route, *args), expected):
+        _identical(got, want)
+    assert list(fusion._ROUTE_TOPK_VERDICTS.values()) == [False]
+    assert fusion._route_topk(vlm_inkling._route, *args) is None
+
+
+# Admitted route scales lie in (0, 2**24] and are exact in FP32.
+_REFUSED_SCALES = {"scale_bool": True, "scale_int_zero": 0, "scale_zero": 0.0, "scale_negative_zero": -0.0,
+                   "scale_negative": -8.0, "scale_inexact": 0.1, "scale_nan": float("nan"), "scale_inf": float("inf"),
+                   "scale_next_fp32_past_bound": float(2 ** 24 + 2), "scale_fp64_bits_of_8": 0x4020000000000000,
+                   "scale_inexact_int": 2 ** 60 + 2 ** 36 + 1}
+
+
+@_requires_inkling
+@pytest.mark.parametrize("change", ["one_dim", "empty", "cpu", "experts", "no_experts", "top_k", "bias_shape",
+                                    "int_input", "scoped_trace", "kill_switch", *_REFUSED_SCALES])
+def test_inkling_routing_outside_its_domain_is_stock(change, monkeypatch):
+    x, w, b, top_k, scale = args = _route_args()
+    _warm_route_topk(*args)
+    assert fusion._route_topk(vlm_inkling._route, *args) is not None
+    _, checked = _counting_route_topk(monkeypatch)
+    if change in _REFUSED_SCALES:
+        scale = _REFUSED_SCALES[change]
+    elif change == "one_dim":
+        x = x[0, 0]
+    elif change == "empty":
+        x = x[:, :0]
+    elif change == "experts":
+        w, b = w[:48], b[:48]
+    elif change == "no_experts":
+        w, b = w[:0], b[:0]
+    elif change == "top_k":
+        top_k = 9
+    elif change == "bias_shape":
+        b = b[None]
+    elif change == "int_input":
+        x = x.astype(mx.int32)
+    elif change == "cpu":
+        monkeypatch.setattr(mx, "default_device", lambda: mx.cpu)
+    elif change == "scoped_trace":
+        monkeypatch.setattr(fusion, "_SCOPED_MOE_TRACE", SimpleNamespace(get = lambda: True))
+    elif change == "kill_switch":
+        monkeypatch.setenv("UNSLOTH_MLX_FUSED_ROUTE_TOPK", "0")
+    else:
+        pytest.fail(f"unknown change {change!r}")
+    for _ in range(_ROUTE_TOPK_WARM_CALLS + 1):
+        assert fusion._route_topk(vlm_inkling._route, x, w, b, top_k, scale) is None
+    assert not checked
+
+
+@_requires_inkling
+@pytest.mark.parametrize("transform", ["grad", "jvp", "vmap", "compile", "export"])
+@pytest.mark.parametrize("verified", [True, False])
+def test_inkling_routing_is_stock_under_transforms(transform, verified, tmp_path, monkeypatch):
+    x, w, b, top_k, scale = _route_args(rows = 2)
+    x = x.astype(mx.float32)
+    route = vlm_inkling._route
+    if verified:
+        _warm_route_topk(x, w, b, top_k, scale)
+        assert fusion._route_topk(route, x, w, b, top_k, scale) is not None
+    else:  # the signature is compiled, so only the transform can retrace it
+        mx.eval(fusion._route_topk_launch((w.shape[0], top_k, fusion._route_topk_scale(scale), b.dtype))(x, w, b))
+    _, checked = _counting_route_topk(monkeypatch)
+    taken = []
+
+    def f(x):
+        taken.append(fusion._route_topk(route, x, w, b, top_k, scale) is None)
+        return route(x, w, b, top_k, scale)[1].sum() * x.sum()
+
+    if transform == "grad":
+        mx.eval(mx.grad(f)(x))
+    elif transform == "jvp":
+        mx.eval(mx.jvp(f, [x], [x]))
+    elif transform == "vmap":
+        mx.eval(mx.vmap(f)(x[None]))
+    elif transform == "compile":
+        mx.eval(mx.compile(f)(x))
+    else:
+        mx.export_function(str(tmp_path / "route.mlxfn"), f, x)
+    assert taken == [True]
+    assert not checked
+
+
+@_requires_inkling
+def test_inkling_moe_routes_in_one_launch_and_restores(monkeypatch):
+    moe, launches = _inkling_moe(monkeypatch)
+    xs = [mx.random.normal(shape).astype(mx.bfloat16) for shape in ((1, 1, 256), (2, 3, 256), (1, 70, 256))]
+    expected = [moe(x) for x in xs]
+    with fusion.fused_moe_router(moe):
+        saved = moe.__call__
+        with fusion.fused_moe_router(moe):
+            assert type(moe)._unsloth_router_native is vlm_inkling.SparseMoE
+            mx.eval([moe(x) for x in xs for _ in range(_ROUTE_TOPK_WARM_CALLS)])
+            launches.clear()
+            for x, out in zip(xs, expected):
+                _identical(moe(x), out)
+            assert launches == [x.shape for x in xs]
+        assert type(moe) is not vlm_inkling.SparseMoE
+    assert type(moe) is vlm_inkling.SparseMoE and "_unsloth_router_scopes" not in moe.__dict__
+    launches.clear()
+    _identical(saved(xs[0]), expected[0])  # a bound method saved in the scope runs stock after it
+    assert not launches
+    with fusion.fused_moe_router(moe):  # and the next scope patches the module again
+        assert type(moe) is not vlm_inkling.SparseMoE
+        installed = type("Installed", (type(moe),), {})
+        moe.__class__ = installed
+    assert type(moe) is installed  # a class the caller installed in the scope survives its exit
+    assert id(moe) not in fusion._MOE_ROUTER_OWNERS
+
+
+def _recording_call(self, *args, **kwargs):
+    return tuple(id(a) for a in args), kwargs
+
+
+def _top_one_code():
+    # SparseMoE.__call__ routing one expert, compiled at its own file and lines, so its source reads unchanged
+    native = vlm_inkling.SparseMoE.__call__
+    source = textwrap.dedent(inspect.getsource(native)).replace("self.top_k,", "1,")
+    module = compile("\n" * (native.__code__.co_firstlineno - 1) + source, native.__code__.co_filename, "exec")
+    return next(code for code in module.co_consts if inspect.iscode(code))
+
+
+@_requires_inkling
+@pytest.mark.parametrize("change", ["kill_switch", "contract", "code_before_build"])
+def test_inkling_moe_takes_the_stock_call_when_changed_before_the_scope(change, monkeypatch):
+    moe, launches = _inkling_moe(monkeypatch)
+    x = mx.random.normal((1, 2, 256)).astype(mx.bfloat16)
+    if change == "kill_switch":
+        monkeypatch.setenv("UNSLOTH_MLX_FUSED_ROUTE_TOPK", "0")
+    elif change == "contract":
+        monkeypatch.setitem(fusion._ROUTE_TOPK_CONTRACT, "mlx_vlm.models.inkling2.language", {"_route": "0" * 16})
+    elif change == "code_before_build":
+        monkeypatch.setattr(vlm_inkling.SparseMoE.__call__, "__code__", _top_one_code())
+    else:
+        pytest.fail(f"unknown change {change!r}")
+    native = vlm_inkling.SparseMoE.__call__
+    with fusion.fused_moe_router(moe):
+        assert type(moe) is vlm_inkling.SparseMoE
+        mx.eval([moe(x) for _ in range(_ROUTE_TOPK_WARM_CALLS)])
+        with fusion.fused_moe_router(moe):
+            launches.clear()
+            _identical(moe(x), native(moe, x))
+            assert not launches
+
+
+@_requires_inkling
+@pytest.mark.parametrize("change", ["training", "route_rebound", "static_rebound", "static_native", "code_replaced",
+                                    "defaults", "copy", "restored"])
+def test_inkling_moe_takes_the_stock_call_when_changed_in_the_scope(change, monkeypatch):
+    moe, launches = _inkling_moe(monkeypatch)
+    x = mx.random.normal((1, 2, 256)).astype(mx.bfloat16)
+    native = vlm_inkling.SparseMoE.__call__
+    with fusion.fused_moe_router(moe):
+        assert type(moe) is not vlm_inkling.SparseMoE
+        mx.eval([moe(x) for _ in range(_ROUTE_TOPK_WARM_CALLS)])
+        launches.clear()
+        _identical(moe(x), native(moe, x))  # unchanged, the call is fused
+        assert launches == [x.shape]
+        launches.clear()
+        if change == "training":
+            moe.train()
+            with fusion.fused_moe_router(moe):
+                _identical(moe(x), native(moe, x))
+        elif change == "route_rebound":
+            rebound = []
+            recorded = functools.partial(lambda route, *args: rebound.append(args) or route(*args), vlm_inkling._route)
+            monkeypatch.setattr(vlm_inkling, "_route", recorded)
+            with fusion.fused_moe_router(moe):
+                routed = moe(x)
+                assert len(rebound) == 1  # the call ran the rebound `_route`, not the one the scope captured
+                _identical(routed, native(moe, x))
+        elif change == "static_rebound":  # stock passes no instance, so `self` is a caller's argument
+            monkeypatch.setattr(vlm_inkling.SparseMoE, "__call__", staticmethod(_recording_call))
+            with fusion.fused_moe_router(moe):
+                assert moe(x) == ((), {})
+                assert moe(self = x) == ((), {})
+        elif change == "static_native":
+            monkeypatch.setattr(vlm_inkling.SparseMoE, "__call__", staticmethod(native))
+            with fusion.fused_moe_router(moe):
+                with pytest.raises(TypeError):
+                    moe(x)
+        elif change == "code_replaced":
+            monkeypatch.setattr(native, "__code__", _recording_call.__code__)
+            with fusion.fused_moe_router(moe):
+                assert moe(x) == ((id(x),), {})
+                assert moe(x, speculative_verify = True) == ((id(x),), {"speculative_verify": True})
+        elif change == "defaults":
+            monkeypatch.setattr(native, "__defaults__", (True,))
+            with fusion.fused_moe_router(moe):
+                _identical(moe(x), native(moe, x))
+        elif change == "copy":  # keeps the patched class and scope count, but no open scope patched it
+            copied = copy(moe)
+            with fusion.fused_moe_router(moe):
+                _identical(copied(x), native(moe, x))
+        elif change == "restored":  # the saved method, after its module is put back on its class in the scope
+            saved = moe.__call__
+            moe.__class__ = vlm_inkling.SparseMoE
+            with fusion.fused_moe_router(moe):
+                _identical(saved(x), native(moe, x))
+        else:
+            pytest.fail(f"unknown change {change!r}")
+        assert not launches

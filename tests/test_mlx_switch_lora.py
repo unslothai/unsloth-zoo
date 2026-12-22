@@ -785,3 +785,18 @@ def test_dora_request_refusals_and_positional_compatibility():
         positional, 4, ["proj"], 8, 0.0, "none", False, True,
     )
     assert type(positional.model.layers[0].proj).__name__ == "LoRALinear"
+
+
+def test_kept_fused_and_plain_adapters_accept_the_same_request():
+    import mlx.nn as nn
+    from mlx_lm.models.afm7 import FusedLinear
+    from unsloth_zoo.mlx.loader import FastMLXModel
+
+    model = _TinyModel([FusedLinear(64, [8, 8]), nn.Linear(64, 64)])
+    kwargs = dict(r=2, lora_alpha=2, target_modules=["proj"], use_gradient_checkpointing=False)
+    FastMLXModel.get_peft_model(model, **kwargs)
+    FastMLXModel.get_peft_model(model, **kwargs)
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    FastMLXModel.get_peft_model(model, **kwargs)
+    assert type(model.model.layers[0].proj).__name__ == "FusedLoRALinear"
+    assert type(model.model.layers[1].proj).__name__ == "LoRALinear"

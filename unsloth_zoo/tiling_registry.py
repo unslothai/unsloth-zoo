@@ -632,6 +632,60 @@ def _child(obj, name):
 pass
 
 
+def _tile_record_sinks(module):
+    """[(holder, key, len)] where this call's recorded outputs land: transformers 5.x's collector, 4.x capture wrappers,
+    Unsloth's gpt-oss router recorder, and their layer-major recompute counterparts."""
+    from unsloth_zoo.block_swap_layer_major import _capture_collector, _capture_wrapper_vars
+    sinks = []
+    collected = _capture_collector()
+    if collected:
+        sinks.extend((collected, key) for key in collected)
+    me = None
+    for mod in module.modules():
+        fn = mod.__dict__.get("forward")
+        for _ in range(8):
+            replay_sink = getattr(fn, "_unsloth_record_sink", None)
+            if isinstance(replay_sink, list):
+                sinks.append(({"records": replay_sink}, "records"))
+                break
+            cv = _capture_wrapper_vars(fn) if fn is not None else None
+            if cv is None:
+                break
+            sinks.append((cv["collected_outputs"], cv["key"]))
+            fn = cv["orig_forward"]
+        for hook in mod._forward_hooks.values():
+            rec = getattr(hook, "_unsloth_router_recorder", None)
+            if rec is not None and isinstance(rec[1], list):
+                me = threading.get_ident() if me is None else me
+                if rec[0] is None or rec[0] == me:
+                    sinks.append(({"router_logits": rec[1]}, "router_logits"))
+    seen, out = set(), []
+    for holder, key in sinks:
+        if (id(holder), key) not in seen:
+            seen.add((id(holder), key))
+            out.append((holder, key, len(holder.get(key, ()))))
+    return out
+
+
+def _join_tile_records(sinks, rows):
+    """Recording appends per router call, so a tiled block left one [tile_rows, E] entry per tile: join them back into
+    one [rows, E] per layer, in row order."""
+    for holder, key, start in sinks:
+        records = holder.get(key, ())
+        new = list(records[start:])
+        if len(new) < 2 or not all(torch.is_tensor(t) and t.dim() == 2 for t in new):
+            continue
+        total = sum(t.shape[0] for t in new)
+        per_tile = total // rows if total % rows == 0 else 0
+        if not (per_tile and len(new) > per_tile and len(new) % per_tile == 0):
+            continue
+        joined = [torch.cat(new[j::per_tile]) for j in range(per_tile)]
+        if isinstance(records, list):
+            records[start:] = joined
+        else:
+            holder[key] = tuple(records[:start]) + tuple(joined)
+
+
 def _run_tiled(module, state, x, n_tiles, compile_tile = False):
     contract = state.spec.output_contract
     if _is_compiling() and not compile_tile and _floats_may_be_symbolic():
@@ -641,11 +695,14 @@ def _run_tiled(module, state, x, n_tiles, compile_tile = False):
     fn = functools.partial(_tile_fn, module, x.dim() >= 3, tuple(contract))
     if compile_tile:
         fn = _sequence_tiling._compiled_tile_fn(fn)
+    sinks = None if _is_compiling() else _tile_record_sinks(module)  # dynamo cannot trace ContextVar.get
     out = _sequence_tiling.tiled_call(
         fn, x2,
         n_tiles = n_tiles, needs_rng = needs_rng_replay(module, state.spec),
         output_contract = _engine_contract(contract),
     )
+    if sinks:
+        _join_tile_records(sinks, x2.shape[0])
     if torch.is_tensor(out):
         return _unflat(out, contract[0], lead)
     return tuple(_unflat(o, contract[k] if k < len(contract) else "rows", lead) for k, o in enumerate(out))

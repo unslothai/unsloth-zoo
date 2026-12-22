@@ -133,11 +133,7 @@ def _token_rows(n, seed):
 
 def _mask(dataset):
     trainer = types.SimpleNamespace(train_dataset = dataset, eval_dataset = None, args = types.SimpleNamespace(packing = False))
-    try:
-        train_on_responses_only(trainer, "<|user|>", "<|assistant|>", tokenizer = _StubTokenizer())
-    except ValueError as error:
-        # Torch-formatted ragged rows are refused on main too; the refusal must not change.
-        return str(error)
+    train_on_responses_only(trainer, "<|user|>", "<|assistant|>", tokenizer = _StubTokenizer())
     out = trainer.train_dataset.with_format(None)
     return out["input_ids"], out["labels"]
 
@@ -162,6 +158,5 @@ def test_masked_split_matches_the_row_by_row_scan(monkeypatch, fmt, capsys):
     slow = _mask(dataset)
     assert fast == slow
     assert fast_log == capsys.readouterr().out
-    if fmt == "torch" and isinstance(fast, str): return
     assert "Removed" in fast_log
     assert all(ASSISTANT_ID in row for row in fast[0])

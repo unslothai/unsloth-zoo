@@ -22,6 +22,7 @@ and quantize those parameters and route the experts forward through the
 standard backend after on-the-fly dequantization.
 """
 
+import functools
 import os
 import re
 import types
@@ -375,6 +376,28 @@ def _in_caller_dtype(output, hidden_states):
     return output
 
 
+def _tag_expert_cache_default(experts_module):
+    """Mark the packed stacks of an experts class declaring `_unsloth_expert_cache_default` (once per module), so the
+    expert cache can default on for them alone (moe_expert_cache.default_requested; env unset only)."""
+    if not getattr(type(experts_module), "_unsloth_expert_cache_default", False):
+        return
+    if getattr(experts_module, "_unsloth_expert_cache_tagged", False):
+        return
+    for name in ("gate_up_proj", "down_proj"):
+        param = getattr(experts_module, name, None)
+        while hasattr(param, "base_layer"):
+            param = param.base_layer
+        if param is not None and _is_bnb4bit_param(param):
+            try:
+                param._unsloth_expert_cache_default = True
+            except Exception:
+                return
+    try:
+        experts_module._unsloth_expert_cache_tagged = True
+    except Exception:
+        pass
+
+
 def forward_moe_backend_bnb4bit(self, hidden_states, top_k_index, top_k_weights):
     """bnb 4-bit MoE forward: dequantize experts to the half compute dtype (W4A16), then
     dispatch to the standard MoE backend (grouped_mm / triton / native).
@@ -390,9 +413,12 @@ def forward_moe_backend_bnb4bit(self, hidden_states, top_k_index, top_k_weights)
         swap_moe_weights_for_call,
         _gate_up_is_interleaved,
         _moe_recompute_enabled,
+        _replay_pin_default,
         moe_compute_dtype,
     )
     from .moe_routed import routed_moe_forward
+
+    _tag_expert_cache_default(self)
 
     # Decode-sized no-grad calls: only the routed experts (moe_routed.py).
     routed = routed_moe_forward(self, hidden_states, top_k_index, top_k_weights)
@@ -406,7 +432,10 @@ def forward_moe_backend_bnb4bit(self, hidden_states, top_k_index, top_k_weights)
         select_moe_backend_without_sonic(hidden_states.device) == "grouped_mm"
         and _is_bnb4bit_param(self.gate_up_proj)
         and _is_bnb4bit_param(self.down_proj)
-        and _moe_recompute_enabled(self.gate_up_proj, dtype=target_dtype)
+        and _moe_recompute_enabled(
+            self.gate_up_proj, dtype=target_dtype,
+            replay_pin_default=_replay_pin_default(self, top_k_index, hidden_states.device),
+        )
     ):
         _log_moe_bnb4bit_backend_once(self, "Unsloth: MoE bnb4bit grouped_mm with backward-recompute.")
         output = forward_native_grouped_mm(self, hidden_states.to(target_dtype), top_k_index, top_k_weights)
@@ -424,6 +453,21 @@ def forward_moe_backend_bnb4bit(self, hidden_states, top_k_index, top_k_weights)
     elif backend == "unsloth_triton" and not _gate_up_is_interleaved(self):
         _log_moe_bnb4bit_backend_once(self, "Unsloth: MoE bnb4bit using dequantize-plus-Triton grouped GEMM.")
         forward_fn = forward_triton_grouped_gemm
+        # Off by default: lowers peak memory but adds a dequant per projection in backward.
+        if (
+            torch.is_grad_enabled()
+            and os.environ.get("UNSLOTH_MOE_RECOMPUTE") == "1"
+            and _moe_recompute_enabled(self.gate_up_proj, dtype=target_dtype)
+            and _moe_recompute_enabled(self.down_proj, dtype=target_dtype)
+        ):
+            gate_up_src, down_src = self.gate_up_proj, self.down_proj
+            forward_fn = functools.partial(
+                forward_triton_grouped_gemm,
+                base_providers={
+                    "gate_up_proj": lambda: _dequantize_bnb4bit_expert_weights(gate_up_src, target_dtype),
+                    "down_proj": lambda: _dequantize_bnb4bit_expert_weights(down_src, target_dtype),
+                },
+            )
     else:
         _log_moe_bnb4bit_backend_once(self, "Unsloth: MoE bnb4bit using dequantize-plus-native_torch loop.")
         forward_fn = forward_native_moe_loop

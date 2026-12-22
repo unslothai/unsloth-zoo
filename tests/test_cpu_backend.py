@@ -614,6 +614,13 @@ def test_packed_sft_step_counts_every_ranks_tokens():
     assert trainer._total_train_tokens == 18 and trainer._metrics["train"]["num_tokens"] == [18]
     _count_sft_tokens(trainer, model, {"position_ids": torch.arange(9).expand(3, 1, 9)})  # mrope ids
     assert trainer._total_train_tokens == 36
+    positions = torch.tensor([[0, 1, 0, 1, 2], [0, 1, 2, 0, 1]])
+    _count_sft_tokens(trainer, model, {"position_ids": positions})
+    assert gathered[-1].item() == 10
+    assert trainer._total_train_tokens == 56 and trainer._metrics["train"]["num_tokens"] == [56]
+    _count_sft_tokens(trainer, model, {"position_ids": positions.expand(3, 2, 5)})
+    assert gathered[-1].item() == 10
+    assert trainer._total_train_tokens == 76
 
 
 def _sft_trainer_stub(model, loss_type = "nll", accepts = False, **extra):
@@ -1408,6 +1415,16 @@ def test_gguf_on_a_cpu_without_native_bf16_is_not_rounded_through_fp16(monkeypat
     assert staged["dtype"] == "float32"
 
 
+@pytest.mark.parametrize("save_method", ["lora", "LoRA"])
+def test_gguf_lora_save_method_is_refused_before_the_merge(monkeypatch, tmp_path, save_method):
+    from unsloth_zoo.cpu import loader
+    merged = []
+    monkeypatch.setattr(loader, "_save_merged", lambda *a, **k: merged.append(1))
+    with pytest.raises(NotImplementedError, match = "save_method"):
+        loader.save_pretrained_gguf(None, str(tmp_path / "m"), save_method = save_method)
+    assert merged == [] and not (tmp_path / "m").exists()
+
+
 @pytest.mark.parametrize("softcap, temperature, scale, bias", [(None, 1.0, 1.0, False), (30.0, 0.7, 0.5, True)])
 def test_cpu_fused_lm_head_matches_an_fp64_reference(softcap, temperature, scale, bias):
     """The torch twin of TRL's fused LM head kernel: log-probs, extras and gradients."""
@@ -1665,7 +1682,7 @@ def test_store_frozen_linears_in_bf16_keeps_head_and_norms_fp32_and_merges_unrou
     loss = lora(input_ids = ids, labels = ids).loss
     loss.backward()
     assert all(p.grad is not None for n, p in lora.named_parameters() if p.requires_grad)
-    merged, _ = loader._merged_copy(lora, "merged_32bit")
+    merged, _ = loader._merged_copy(lora, "merged_float32")
     assert all(p.dtype == torch.float32 for p in merged.parameters())
     assert not any(type(m) is Bf16StoredLinear and m.weight.dtype == torch.bfloat16 for m in merged.modules())
     assert lora.base_model.model.model.layers[0].mlp.up_proj.weight.dtype == torch.bfloat16
@@ -2358,3 +2375,30 @@ def test_cpu_sft_bos_and_eos_tokenizer_matches_gpu_route(tmp_path, max_length, m
     gpu = _gpu_route_rows(tmp_path / "gpu", rows(), max_length = max_length)
     assert tuple(cpu) == tuple(gpu), f"max_length = {max_length}: CPU ids / labels {cpu}, GPU route {gpu}"
     assert any(label != -100 for label in cpu[1]), f"max_length = {max_length}: every label masked {cpu[1]}"
+
+
+def test_cpu_exports_skip_a_non_main_rank(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from unsloth_zoo import llama_cpp
+    from unsloth_zoo.cpu import loader
+    wrote = []
+    model = SimpleNamespace(save_pretrained = lambda *a, **k: wrote.append("adapter"))
+    tokenizer = SimpleNamespace(save_pretrained = lambda *a, **k: wrote.append("tokenizer"))
+    monkeypatch.setattr(loader, "_save_merged", lambda *a, **k: wrote.append("merged"))
+    monkeypatch.setattr(llama_cpp, "install_llama_cpp", lambda **k: wrote.append("llama.cpp"))
+    for method in ("lora", "merged_16bit"):
+        out = loader.save_pretrained_merged(
+            model, str(tmp_path / method), tokenizer, save_method = method, is_main_process = False,
+        )
+        assert out is None
+    assert loader.save_pretrained_gguf(model, str(tmp_path / "gguf"), tokenizer, is_main_process = False) is None
+    monkeypatch.setattr(loader, "push_to_hub_merged", lambda *a, **k: wrote.append("hub"))
+    assert loader.save_pretrained_merged(model, "user/repo", tokenizer, push_to_hub = True, is_main_process = False) is None
+    assert wrote == [] and list(tmp_path.iterdir()) == []
+    monkeypatch.undo()
+    monkeypatch.setattr(loader, "_refuse_public_repo_for_private_push", lambda *a, **k: wrote.append("hub"))
+    monkeypatch.setattr(loader, "_merged_copy", lambda *a, **k: wrote.append("hub"))
+    assert loader.push_to_hub_merged(model, "user/repo", tokenizer, is_main_process = False) is None
+    assert wrote == []
+    loader.save_pretrained_merged(model, str(tmp_path / "main"), tokenizer, save_method = "lora")
+    assert wrote == ["adapter", "tokenizer"]

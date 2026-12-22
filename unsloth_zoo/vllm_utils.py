@@ -1595,9 +1595,13 @@ pass
 
 def _isolate_vllm_decorated_class(owner, cls, before, bases, wrapper_cls):
     """Move vLLM's in-place `support_torch_compile` edits of `cls` onto a private subclass, so `cls` stays trainable."""
+    # An assigned `__new__` cannot be deleted again: CPython then hands the class's arguments on to
+    # `object.__new__`, which rejects them. vLLM >= 0.35 `stub_base_model` sets one that builds the class
+    # as usual outside its stub, so it stays on `cls`.
     mutated = {
         key: value for key, value in cls.__dict__.items()
         if key not in _CLASS_DICT_SKIP and (key not in before or before[key] is not value)
+        and not (key == "__new__" and key not in before)
     }
     added_base = cls.__bases__ != bases
     if not mutated and not added_base:
@@ -3356,6 +3360,12 @@ def _get_gemma4_bnb_skip_module_aliases(quantization_config):
 pass
 
 
+def _quantization_config_as_dict(quantization_config):
+    if quantization_config is None or isinstance(quantization_config, dict): return quantization_config
+    to_dict = getattr(quantization_config, "to_dict", None)
+    return to_dict() if callable(to_dict) else quantization_config
+
+
 def get_vllm_state_dict(
     llm,
     return_state_dict = False,
@@ -3927,9 +3937,13 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
             )
             continue
 
-        proj = layer.mlp.gate_up_proj
+        proj = getattr(layer.mlp, "gate_up_proj", None)
         use_fused_gate_up = _is_fused_module("gate_up_proj")
-        if use_fused_gate_up:
+        if proj is None:
+            # Transformers backend: GLU fuser cannot fuse a compiled MLP, so gate / up stay separate.
+            get_state_dict(f"{vllm_text_model_prefix}.layers.{kk}.mlp.gate_proj", 0, state_dict, layer.mlp.gate_proj)
+            get_state_dict(f"{vllm_text_model_prefix}.layers.{kk}.mlp.up_proj",   0, state_dict, layer.mlp.up_proj)
+        elif use_fused_gate_up:
             # phi3 family keeps gate_up_proj fused; splitting breaks the adapter.
             # https://github.com/vllm-project/vllm/blob/9b693d023cf595e60b5346fdeeb41cf2a6eda838/vllm/model_executor/models/phi3.py
             get_state_dict(f"{vllm_text_model_prefix}.layers.{kk}.mlp.gate_up_proj", 0, state_dict, proj, slice_weights=False)
@@ -4407,7 +4421,8 @@ def _normal_tensors_after_rebuild(new_model, quant_state_dict):
     shared = set()
     for value in quant_state_dict.values():
         value = getattr(value, "data", value)
-        if isinstance(value, torch.Tensor):
+        # vLLM's weights are normal tensors; one the extraction built (BnB dequantize, torch.cat) is not shared.
+        if isinstance(value, torch.Tensor) and not value.is_inference():
             try: shared.add(value.untyped_storage().data_ptr())
             except Exception: pass
     replaced = {}  # id -> (original, clone): tied tensors stay tied; holding the original keeps ids unique
@@ -4463,7 +4478,7 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
         quant_state_dict, layer_names, flattened_vision_towers = align_vision_tower_names(
             new_model, quant_state_dict, layer_names,
         )
-    quantization_config = getattr(config, "quantization_config", {})
+    quantization_config = _quantization_config_as_dict(getattr(config, "quantization_config", {}))
     quant_method = get_quant_type(config)
     kwargs = dict()
     row_fp8_config = False
@@ -5200,7 +5215,7 @@ def determine_max_lora_rank(lora_rank = 16):
             return max_lora_rank
     raise RuntimeError(
         f"Unsloth: vLLM does not support LoRA ranks of {lora_rank}.\n"\
-        "Only `{possible_max_ranks}` is supported."
+        f"Only `{possible_max_ranks}` is supported."
     )
 pass
 
@@ -8065,14 +8080,17 @@ def load_vllm(
     if return_args and (speculative_config not in (None, False) or os.environ.get(_SPECULATIVE_CONFIG_ENV, "").strip()):
         print("Unsloth: speculative_config is not passed on with return_args = True; give it to `vllm serve` directly.")
     user_speculative_config = None if return_args else _vllm_speculative_config(speculative_config, training = training)
+    # Resolved first: prefix caching off turns routing replay off, which keeps the speculation.
+    enable_prefix_caching = _vllm_prefix_caching(enable_prefix_caching)
     # Routing replay drops speculation Model Runner V2 cannot run; decide that before the draft is charged below.
     if _routing_replay_will_drop_speculation(config, user_speculative_config, enable_prefix_caching) \
             and not (use_async or use_engine):
         method = _speculative_method(user_speculative_config)
         what = "suffix decoding" if method == "suffix" else f"speculative method {method!r}"
+        from .routing_replay import ROUTING_REPLAY_ENV
         print(
             f"Unsloth: {what} is off for this engine: vLLM Model Runner V2 does not run it, and "
-            "routing replay (UNSLOTH_ROUTING_REPLAY=1) needs V2 on this vLLM."
+            f"routing replay ({ROUTING_REPLAY_ENV}=1) needs V2 on this vLLM."
         )
         user_speculative_config = None
     if user_speculative_config is not None and (use_async or use_engine) and _padded_vocab_ids(config):
@@ -8337,8 +8355,6 @@ def load_vllm(
             if os.environ.get("VLLM_ATTENTION_BACKEND", "") == "FLASHINFER":
                 del os.environ["VLLM_ATTENTION_BACKEND"]
         pass
-
-        enable_prefix_caching = _vllm_prefix_caching(enable_prefix_caching)
 
         # Use VLLM_USE_V1 for vllm >= 0.7.4 and CUDA >= 8.0
         # [FAILS] for bitsandbytes - https://github.com/unslothai/unsloth/issues/2102

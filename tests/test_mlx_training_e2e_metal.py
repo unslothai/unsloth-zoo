@@ -23,11 +23,8 @@ except Exception:
 
 if not _METAL:
     print("NOTICE: Metal unavailable; all MLX e2e training tests will be skipped.")
-    _U, _CPU = lambda *s: None, None   # parametrization evaluates before the skip
 
 metal_only = pytest.mark.skipif(not _METAL, reason="requires Apple Silicon Metal")
-_K_REM, _ROW_OVF = "k_remainder", "row_overflow"
-_UNTRANSPOSED = dict(k=192, rows=1, out_width=128, transpose=False, rhs_indices=None)
 
 if _METAL:
     # Module scope: leaked mlx-simulation shims must not hijack test-time imports.
@@ -43,7 +40,6 @@ if _METAL:
         FiniteTextBatchPlan, _FiniteTextRow, collect_mlx_lora_adapter_tensors,
         make_baseline_loss_fn,
     )
-    _U, _CPU = lambda *s: mx.zeros(s, dtype=mx.uint32), mx.default_stream(mx.cpu)
 
 MODEL = "mlx-community/SmolLM-135M-Instruct-4bit"
 
@@ -1176,7 +1172,7 @@ def _dataset(n=24):
 
 def _train(tmp_path, **config_overrides):
     model, tokenizer = FastMLXModel.from_pretrained(MODEL, max_seq_length=256)
-    model = FastMLXModel.get_peft_model(model, r=8, lora_alpha=16, lora_dropout=0)
+    model = FastMLXModel.get_peft_model(model, random_state=3407, r=8, lora_alpha=16, lora_dropout=0)
     config = dict(
         per_device_train_batch_size=2,
         gradient_accumulation_steps=1,
@@ -2514,7 +2510,7 @@ def _save_lora_adapter(base_path, adapter_path):
         str(base_path), load_in_4bit=False, max_seq_length=64,
     )
     model = FastMLXModel.get_peft_model(
-        model, r=8, lora_alpha=16, target_modules=["q_proj", "v_proj"],
+        model, random_state=3407, r=8, lora_alpha=16, target_modules=["q_proj", "v_proj"],
     )
     save_lora_adapters(model, str(adapter_path))
     return adapter_path
@@ -2654,7 +2650,7 @@ def test_reload_keeps_saved_non_adapter_trainables(tmp_path):
         str(base), load_in_4bit=False, max_seq_length=64,
     )
     model = FastMLXModel.get_peft_model(
-        model, r=8, lora_alpha=16, target_modules=["q_proj", "v_proj"],
+        model, random_state=3407, r=8, lora_alpha=16, target_modules=["q_proj", "v_proj"],
     )
     # Non-adapter tensors a user legitimately trains alongside LoRA.
     aux = set()
@@ -2960,7 +2956,7 @@ def _shrunk_vlm(path, family, train_tower):
     # A zero-initialized gate or norm would cut the path under test.
     mx.save_safetensors(str(path / "model.safetensors"), {name: mx.random.normal(value.shape) * 0.02 if mx.issubdtype(value.dtype, mx.floating) and not value.any().item() else value for name, value in tree_flatten(tiny.parameters())}, {"format": "mlx"})  # noqa: E501
     model, processor = FastMLXModel.from_pretrained(str(path), load_in_4bit=False, max_seq_length=512)
-    model = FastMLXModel.get_peft_model(model, r=4, lora_alpha=8, max_seq_length=512, finetune_vision_layers=train_tower, use_gradient_checkpointing=False)  # noqa: E501
+    model = FastMLXModel.get_peft_model(model, random_state=3407, r=4, lora_alpha=8, max_seq_length=512, finetune_vision_layers=train_tower, use_gradient_checkpointing=False)  # noqa: E501
     model.set_dtype(mx.float32)
     return model.train(), processor
 
@@ -3079,7 +3075,7 @@ def test_grpo_skipped_micro_step_opens_a_window_as_a_zero_gradient(tmp_path, mon
         reward = lambda completion_ids, **_: rewarded.append(1) or [float(c[0]) * (len(rewarded) == 2) for c in completion_ids]  # noqa: E731
         monkeypatch.setattr(grpo.GRPOBatchPlan, "skipped_stats", skip)
         model, tok = FastMLXModel.from_pretrained(str(tmp_path / "tiny"), load_in_4bit=False, max_seq_length=64)
-        model = FastMLXModel.get_peft_model(model, r=4, lora_alpha=8, lora_dropout=0, max_seq_length=64)
+        model = FastMLXModel.get_peft_model(model, random_state=3407, r=4, lora_alpha=8, lora_dropout=0, max_seq_length=64)
         trainer = MLXGRPOTrainer(model, tok, [{"prompt": f"Count apples {i}."} for i in range(4)], reward_funcs=reward, args=MLXGRPOConfig(  # noqa: E501
             output_dir=str(tmp_path / f"run{len(skips)}"), max_steps=2, per_device_train_batch_size=2, num_generations=2, steps_per_generation=2, gradient_accumulation_steps=4,  # noqa: E501
             max_completion_length=2, max_seq_length=64, loss_type="dapo", beta=0.0, learning_rate=1e-3, lr_scheduler_type="constant", warmup_steps=0,  # noqa: E501
@@ -3094,6 +3090,8 @@ def test_grpo_skipped_micro_step_opens_a_window_as_a_zero_gradient(tmp_path, mon
     assert all(mx.array_equal(value, trained[1][key]).item() for key, value in skipped[1].items())
 
 
+# Every get_peft_model here pins random_state: an omitted one draws a new adapter per call in a process (#3872),
+# and these tests compare runs within one process.
 def _kept_old_logps_match_scored(monkeypatch, train, rtol=0.0, atol=0.0):
     """train() with every old log-prob scored by a forward of its own, then with first passes' kept: the same old
     log-probs wherever the second has them, bitwise, and the same losses and model within tolerance. Which deferred."""
@@ -3139,7 +3137,7 @@ def test_grpo_first_passes_keep_the_old_log_probs_a_forward_scores(tmp_path, mon
 
     def train():
         model, tok = FastMLXModel.from_pretrained(str(tmp_path / "tiny"), load_in_4bit=False, max_seq_length=128)
-        model = FastMLXModel.get_peft_model(model, r=4, lora_alpha=8, lora_dropout=0, max_seq_length=128)
+        model = FastMLXModel.get_peft_model(model, random_state=3407, r=4, lora_alpha=8, lora_dropout=0, max_seq_length=128)
         trainer = MLXGRPOTrainer(model, tok, [{"prompt": "apples " * 40 * prefix + f"Count apples {i}."} for i in range(8)], reward_funcs=lambda prompts, completion_ids, **_: [0.0 if dead and p.endswith(("1.", "3.", "5.", "7.")) else float(len(c) + c[0]) for p, c in zip(prompts, completion_ids)], args=MLXGRPOConfig(  # noqa: E501
             output_dir=str(tmp_path / "run"), max_steps=2 * spg * iterations // accum, per_device_train_batch_size=2, num_generations=2, steps_per_generation=spg, gradient_accumulation_steps=accum, num_iterations=iterations,  # noqa: E501
             max_completion_length=6, max_seq_length=128, prefix_grouper=prefix, loss_type="dapo", beta=beta, learning_rate=1e-3, lr_scheduler_type="constant", warmup_steps=0,  # noqa: E501
@@ -3238,7 +3236,7 @@ def test_grpo_first_pass_ratio_is_one_for_image_prompts(tmp_path, monkeypatch, t
             run_tower = type(model.vision_tower).__call__
             monkeypatch.setattr(type(model.vision_tower), "__call__", lambda *args, **kw: not own and calls.append("tower") or (
                 mx.concatenate([out := run_tower(*args, **kw), mx.zeros_like(out)], axis=-2)))
-        model = FastMLXModel.get_peft_model(model, r=4, lora_alpha=8, max_seq_length=1024, finetune_vision_layers=tower != "frozen")
+        model = FastMLXModel.get_peft_model(model, random_state=3407, r=4, lora_alpha=8, max_seq_length=1024, finetune_vision_layers=tower != "frozen")
         if tower == "frozen-lora":
             model.vision_tower.freeze()
         assert any(key.startswith("vision_tower") for key, _ in tree_flatten(model.trainable_parameters())) is (tower == "trained")
@@ -3292,7 +3290,7 @@ def test_compiled_vision_grpo_first_pass_ratio_is_one(tmp_path, monkeypatch, rec
         if not trainers:  # the tower as loading leaves it
             run_tower = type(model.vision_tower).__call__
             monkeypatch.setattr(type(model.vision_tower), "__call__", lambda *args, **kw: calls.append(1) or run_tower(*args, **kw))
-        trainers.append(mlx_trainer.MLXGRPOTrainer(FastMLXModel.get_peft_model(model, r=8, lora_alpha=8, lora_dropout=0, max_seq_length=1024), processor, data, processor=processor, args=mlx_trainer.MLXGRPOConfig(  # noqa: E501
+        trainers.append(mlx_trainer.MLXGRPOTrainer(FastMLXModel.get_peft_model(model, random_state=3407, r=8, lora_alpha=8, lora_dropout=0, max_seq_length=1024), processor, data, processor=processor, args=mlx_trainer.MLXGRPOConfig(  # noqa: E501
             output_dir=str(tmp_path / "out"), max_steps=2, per_device_train_batch_size=4, gradient_accumulation_steps=2, num_generations=4, num_iterations=2, max_completion_length=8, max_seq_length=1024, loss_type="dapo",  # noqa: E501
             beta=0.0, logging_steps=1, seed=3, compile=True, gradient_checkpointing=False, epsilon=1e-7, epsilon_high=1e-7, prefix_grouper=refused),  # noqa: E501
             reward_funcs=lambda completion_ids, **_: [float(len(c) + sum(c) % 7) for c in completion_ids]))
@@ -3380,7 +3378,7 @@ def test_compiled_vision_grpo_steps_match_eager(tmp_path, monkeypatch, beta, lor
     def train(compiled):
         mx.random.seed(11)
         model, processor = FastMLXModel.from_pretrained(str(checkpoint), load_in_4bit=False, max_seq_length=256)
-        model = FastMLXModel.get_peft_model(model, r=4, lora_alpha=8, max_seq_length=256) if lora else model
+        model = FastMLXModel.get_peft_model(model, random_state=3407, r=4, lora_alpha=8, max_seq_length=256) if lora else model
         trainer = mlx_trainer.MLXGRPOTrainer(model, processor, data, processor=processor, args=mlx_trainer.MLXGRPOConfig(  # noqa: E501
             output_dir=str(tmp_path / str(compiled)), max_steps=2 + (beta > 0), per_device_train_batch_size=2, num_generations=2, steps_per_generation=2, gradient_accumulation_steps=2, max_completion_length=8,  # noqa: E501
             max_seq_length=256, logging_steps=1, loss_type="grpo", beta=beta, num_iterations=1 + (beta > 0), max_grad_norm=1.0, compile=compiled, shuffle_dataset=False), reward_funcs=lambda prompts, completion_ids, **_: [float(len(c)) * (str(p).count("picture 1") + str(p).count("picture 3")) for p, c in zip(prompts, completion_ids)])  # noqa: E501
@@ -3507,7 +3505,7 @@ def test_vision_grpo_shared_prefix_matches_each_row_alone(monkeypatch, tmp_path,
     # The trainer's gated-delta kernels: rows given the prompt's state take the ops VJP.
     _undo_gated_delta_patches_after(monkeypatch)
     patch_gated_delta_vlm(), patch_gated_delta_vlm_shared(), patch_gated_delta()
-    model = FastMLXModel.get_peft_model(model, r=4, lora_alpha=8, max_seq_length=512, finetune_vision_layers=image, use_gradient_checkpointing=False)  # noqa: E501
+    model = FastMLXModel.get_peft_model(model, random_state=3407, r=4, lora_alpha=8, max_seq_length=512, finetune_vision_layers=image, use_gradient_checkpointing=False)  # noqa: E501
     for _, adapter in mlx_utils.iter_mlx_lora_modules(model):
         adapter.lora_b = mx.random.normal(adapter.lora_b.shape) * 0.05
     model.set_dtype(mx.float32)
@@ -4024,7 +4022,7 @@ def test_preference_generate_during_eval_samples_through_the_real_engine(tmp_pat
         ]
 
     model, tokenizer = FastMLXModel.from_pretrained(MODEL, max_seq_length=256)
-    model = FastMLXModel.get_peft_model(model, r=8, lora_alpha=16, lora_dropout=0)
+    model = FastMLXModel.get_peft_model(model, random_state=3407, r=8, lora_alpha=16, lora_dropout=0)
     trainer = MLXDPOTrainer(
         model=model, tokenizer=tokenizer,
         train_dataset=pairs(8), eval_dataset=pairs(3),
@@ -4075,7 +4073,7 @@ def test_neftune_noise_is_gated_out_of_the_preference_eval_forward(tmp_path):
                 for i in range(start, stop)]
 
     model, tokenizer = FastMLXModel.from_pretrained(MODEL, max_seq_length=256)
-    model = FastMLXModel.get_peft_model(model, r=8, lora_alpha=16, lora_dropout=0)
+    model = FastMLXModel.get_peft_model(model, random_state=3407, r=8, lora_alpha=16, lora_dropout=0)
     trainer = MLXORPOTrainer(
         model=model, tokenizer=tokenizer,
         train_dataset=pairs(0, 4), eval_dataset=pairs(4, 6),
@@ -4253,139 +4251,6 @@ def test_post_head_multiplier_reaches_the_fused_cce_loss(softcap):
 
     assert float(scaled) == pytest.approx(reference, rel=2e-2)
     assert abs(float(scaled) - float(unscaled)) > 1e-3
-
-
-def _gather_qmm_call(k=96, rows=64, m=1, out_width=64, pack_bits=4, **overrides):
-    """One sorted call; an untransposed one is judged on `out_width`."""
-    kw = {"rhs_indices": _U(rows), "transpose": True, "sorted_indices": True,
-          "bits": 4, **overrides}
-    w = ((8, 64, k * pack_bits // 32) if kw["transpose"]
-         else (8, k, out_width * pack_bits // 32))
-    return mx.zeros((rows, m, k), dtype=mx.bfloat16), _U(*w), kw
-
-
-@pytest.fixture
-def raw_gather_qmm(monkeypatch):
-    raw = mlx_utils._MLX_GATHER_QMM_ORIGINAL or mx.gather_qmm
-    monkeypatch.setattr(mx, "gather_qmm", raw)
-    monkeypatch.setattr(mlx_utils, "_MLX_GATHER_QMM_ORIGINAL", raw)
-    monkeypatch.setattr(mlx_utils, "_MLX_GATHER_QMM_CANARIES", {})
-    return raw
-
-
-@metal_only
-@pytest.mark.parametrize("case, expected", [
-    (dict(k=96), (_K_REM,)),
-    (dict(k=64, rows=32769), (_ROW_OVF,)),
-    (dict(k=96, rows=32769), (_K_REM, _ROW_OVF)),
-    (dict(k=96, sorted_indices=False), ()),
-    (dict(k=96, lhs_indices=_U(64, 1)), ()),
-    (dict(k=96, rhs_indices=None, lhs_indices=_U(64, 1)), ()),
-    (dict(k=96, m=2), ()),
-    (dict(k=96, stream=_CPU), ()),
-    (dict(k=192, out_width=96, transpose=False), (_K_REM,)),
-    (dict(k=192, out_width=96, pack_bits=8, bits=None, mode="mxfp8", transpose=False),
-     (_K_REM,)),
-    ({**_UNTRANSPOSED, "rows": 32769, "rhs_indices": _U(1)}, (_ROW_OVF,)),
-    ({**_UNTRANSPOSED, "lhs_indices": _U(4097, 1)}, (_ROW_OVF,)),
-    ({**_UNTRANSPOSED, "lhs_indices": _U(4096, 8)}, ()),
-])
-def test_gather_qmm_guard_predicate(case, expected):
-    """4097 lhs indices over 8 experts broadcast to 32776 rows; 4096 x 8 is 32768."""
-    assert (mlx_utils._MLX_MAX_SORTED_ROWS, mlx_utils._MLX_K_REMAINDER) == (32768, _K_REM)
-    x, w, kw = _gather_qmm_call(**case)
-    assert mlx_utils._gather_qmm_conditions(x, w, (), kw) == expected
-
-
-@metal_only
-@pytest.mark.parametrize("mode, group_size",
-                         [("affine", 32), ("mxfp4", 32), ("mxfp8", 32), ("nvfp4", 16)])
-def test_gather_qmm_canary_probes_the_real_kernel(mode, group_size, monkeypatch, raw_gather_qmm):
-    """Magnitude alone is no oracle: the unsorted path measures just as small."""
-    probe_k, rows = mlx_utils._gather_qmm_probe_k, mlx_utils._MLX_PROBE_ROWS
-    k, row_k = probe_k(_K_REM, group_size), probe_k(_ROW_OVF, group_size)
-    assert k % 64 and k % group_size == 0 and k >= 96 and probe_k(_K_REM, 64) is None
-    assert row_k % 64 == 0 and rows[_ROW_OVF] % 2 and rows[_ROW_OVF] > 32768
-    seen = {}
-    monkeypatch.setattr(mlx_utils, "_MLX_GATHER_QMM_ORIGINAL",
-                        lambda *a, **kw: seen.update(kw) or raw_gather_qmm(*a, **kw))
-    dev = mx.default_device()
-    error = mlx_utils._gather_qmm_canary_error(_K_REM, group_size, None, mode, dev)
-    assert (seen["mode"], seen["bits"], seen["sorted_indices"]) == (mode, None, True)
-    assert mx.array_equal(seen["rhs_indices"], mx.sort(seen["rhs_indices"])).item()
-    assert (error < 0.25 or error > 4.0) and mlx_utils._MLX_CANARY_ERROR_LIMIT == 1.0
-    monkeypatch.setattr(mlx_utils, "_gather_qmm_canary_error", lambda *a: float("nan"))
-    assert mlx_utils._gather_qmm_canary_defective(_K_REM, group_size, None, mode, dev)
-    assert [*mlx_utils._MLX_GATHER_QMM_CANARIES] == [(_K_REM, group_size, None, mode, str(dev))]
-
-
-@metal_only
-@pytest.mark.parametrize("defective", [False, True])
-def test_gather_qmm_reroutes_only_when_defective(defective, monkeypatch, raw_gather_qmm):
-    """Injects the verdict, not corruption."""
-    seen = {}
-    monkeypatch.setattr(mlx_utils, "_MLX_GATHER_QMM_ORIGINAL", lambda *a, **kw: seen.update(kw))
-    monkeypatch.setattr(mlx_utils, "_gather_qmm_canary_error",
-                        lambda c, *a: 99.0 if defective and c == _ROW_OVF else 0.0)
-    scales = mx.zeros((8, 64, 3), dtype=mx.bfloat16)
-    x, w, kw = _gather_qmm_call(k=96, rows=32769)
-    mlx_utils._gather_qmm_guarded(x, w, scales, None, group_size=32, **kw)
-    assert seen["sorted_indices"] is not defective
-    monkeypatch.setattr(mlx_utils, "_gather_qmm_quantization", lambda *a: pytest.fail("probed"))
-    x, w, kw = _gather_qmm_call(k=64)
-    mlx_utils._gather_qmm_guarded(x, w, scales, None, group_size=32, **kw)
-    assert seen["sorted_indices"] is True
-
-
-@metal_only
-def test_gather_qmm_guard_install(monkeypatch, raw_gather_qmm):
-    """The guard must end up beneath the index-stop wrapper, even mid-training."""
-    monkeypatch.setenv("UNSLOTH_MLX_GATHER_QMM_GUARD", "0")
-    monkeypatch.setattr(mx, "__version__", "0.32.2")
-    assert mlx_utils.apply_gather_qmm_nax_guard() is False
-    monkeypatch.delenv("UNSLOTH_MLX_GATHER_QMM_GUARD")
-    monkeypatch.setattr(mx, "__version__", "0.32.3")
-    assert mlx_utils.apply_gather_qmm_nax_guard() is False
-    assert mx.gather_qmm is raw_gather_qmm
-    monkeypatch.setenv("UNSLOTH_MLX_GATHER_QMM_GUARD", "1")
-    assert mlx_utils.apply_gather_qmm_nax_guard() is True
-    monkeypatch.setattr(mx, "gather_qmm", raw_gather_qmm)
-    monkeypatch.delenv("UNSLOTH_MLX_GATHER_QMM_GUARD")
-    monkeypatch.setattr(mx, "__version__", "0.32.2")
-    mlx_utils.acquire_mlx_training_patches()
-    try:
-        assert mlx_utils.apply_gather_qmm_nax_guard() is True
-        assert mlx_utils.apply_gather_qmm_nax_guard() is False
-        assert mx.gather_qmm._unsloth_index_original._unsloth_gather_qmm_guard
-    finally:
-        mlx_utils.release_mlx_training_patches()
-    assert mx.gather_qmm._unsloth_gather_qmm_guard
-    import inspect   # the only production install site
-    assert "apply_gather_qmm_nax_guard()" in inspect.getsource(FastMLXModel.from_pretrained)
-
-
-@metal_only
-@pytest.mark.parametrize("failing", ["_gather_qmm_conditions",
-                                     "_gather_qmm_quantization",
-                                     "_gather_qmm_target_device"])
-def test_gather_qmm_guard_never_breaks_a_working_call(failing, monkeypatch,
-                                                      raw_gather_qmm):
-    """Not worth failing a call: the mlx that raises here predates the NAX kernels."""
-    monkeypatch.setattr(mlx_utils, "_MLX_GATHER_QMM_UNREADABLE", False)
-    seen = {}
-    monkeypatch.setattr(mlx_utils, "_MLX_GATHER_QMM_ORIGINAL",
-                        lambda *a, **kw: seen.update(kw) or "result")
-
-    def boom(*args, **kwargs):
-        raise TypeError("quantize(): incompatible function arguments")
-
-    monkeypatch.setattr(mlx_utils, failing, boom)
-    x, w, kw = _gather_qmm_call(k=96)
-    assert mlx_utils._gather_qmm_guarded(
-        x, w, mx.zeros((8, 64, 3), dtype=mx.bfloat16), None, group_size=32,
-        **kw) == "result"
-    assert seen["sorted_indices"] is True
-    assert mlx_utils._MLX_GATHER_QMM_UNREADABLE is True   # warns once, not per call
 
 
 @metal_only

@@ -4779,6 +4779,13 @@ def _download_convert_hf_to_gguf_cached(
         except Exception as e: logger.error(f"Unsloth: Error applying gguf attribute patch: {e}", exc_info=True); raise
         _patch_stages.append(("gguf attribute guards", patched_content))
 
+        try:
+            from .gguf_tokenizers_compat import patch_converter_source_for_tokenizers_v1
+            patched_content = patch_converter_source_for_tokenizers_v1(patched_content)
+        except Exception as e:
+            logger.warning(f"Unsloth: tokenizers 1.x gguf-py compat patch skipped: {e}")
+        _patch_stages.append(("tokenizers 1.x gguf-py compat", patched_content))
+
 
 
         # Patch 2: Metadata Branding.

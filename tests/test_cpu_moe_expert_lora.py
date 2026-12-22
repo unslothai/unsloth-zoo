@@ -202,6 +202,63 @@ def test_explicit_target_parameters_are_kept():
     assert sorted(_expert_wrappers(model)) == ["model.layers.0.mlp.experts.down_proj"]
 
 
+@pytest.mark.parametrize("arch, layers, pattern, kept", [
+    ("mixtral", [1], None, 1),
+    ("qwen3_moe", 0, "layers", 0),
+])
+def test_layers_to_transform_scopes_explicit_target_parameters(arch, layers, pattern, kept):
+    # PEFT applies the layer filter to target_modules only; the suffix would match every layer.
+    model = _peft(_model(arch), target_modules = ["q_proj", "v_proj"], layers_to_transform = layers,
+                  layers_pattern = pattern,
+                  target_parameters = ["mlp.experts.gate_up_proj", "mlp.experts.down_proj"])
+    assert sorted(_expert_wrappers(model)) == [f"model.layers.{kept}.mlp.experts.down_proj",
+                                               f"model.layers.{kept}.mlp.experts.gate_up_proj"]
+    adapted = {n.split(".self_attn")[0].rsplit(".", 1)[-1] for n, _ in model.named_parameters()
+               if "lora_A" in n and "self_attn" in n}
+    assert adapted == {str(kept)}
+
+
+@pytest.mark.parametrize("kwargs, kept", [
+    (dict(target_modules = ["q_proj", "down_proj"], layers_to_transform = [1]), {"down_proj"}),
+    (dict(layers_to_transform = 0), {"down_proj", "gate_up_proj"}),
+    (dict(target_modules = ["q_proj", "gate_proj"], layers_to_transform = [1],
+          target_parameters = ["mlp.experts.down_proj"]), {"down_proj"}),
+])
+def test_layers_to_transform_scopes_stacks_peft_converts_from_bare_names(kwargs, kept):
+    # PEFT's MoE conversion maps bare Qwen3-MoE MLP names onto the stacks of every layer.
+    from unsloth_zoo.cpu.loader import _peft_maps_expert_targets
+    layer = 0 if kwargs["layers_to_transform"] == 0 else 1
+    model = _model("qwen3_moe")
+    if "gate_proj" in kwargs.get("target_modules", ()) and _peft_maps_expert_targets(model):
+        kept = kept | {"gate_up_proj"}
+    model = _peft(model, **kwargs)
+    assert sorted(_expert_wrappers(model)) == sorted(f"model.layers.{layer}.mlp.experts.{p}" for p in kept)
+
+
+@pytest.mark.parametrize("arch", ["mixtral", "qwen3_moe"])
+def test_empty_layer_list_keeps_explicit_target_parameters_on_every_layer(arch):
+    model = _peft(_model(arch), target_modules = ["q_proj", "down_proj"], layers_to_transform = [],
+                  target_parameters = ["mlp.experts.down_proj"])
+    assert sorted(_expert_wrappers(model)) == [f"model.layers.{i}.mlp.experts.down_proj" for i in (0, 1)]
+
+
+def test_layers_to_transform_keeps_dense_mlp_of_a_mixed_moe_model():
+    import transformers
+    from peft import LoraConfig, get_peft_model
+    config = _config("qwen3_moe")
+    config.mlp_only_layers = [0]
+    _model("qwen3_moe")  # skips where experts are per-expert Linears
+    probe = get_peft_model(transformers.AutoModelForCausalLM.from_config(config),
+                           LoraConfig(r = 4, target_modules = ["model.layers.0.mlp.down_proj"]))
+    if _expert_wrappers(probe):
+        pytest.skip(reason = "this PEFT maps a dense down_proj target onto the expert stacks too")
+    model = transformers.AutoModelForCausalLM.from_config(config, dtype = torch.float32)
+    model = _peft(model, target_modules = ["q_proj", "down_proj"], layers_to_transform = [0])
+    assert not _expert_wrappers(model)
+    assert {n.split(".lora_A")[0].replace("base_model.model.", "") for n, _ in model.named_parameters()
+            if ".lora_A" in n} == {"model.layers.0.self_attn.q_proj", "model.layers.0.mlp.down_proj"}
+
+
 def test_lora_dropout_says_experts_are_not_trained(capsys):
     model = _peft(_model("mixtral"), lora_dropout = 0.1)
     assert not _expert_wrappers(model)
@@ -215,10 +272,51 @@ def test_dora_keeps_experts_frozen_instead_of_raising(capsys):
     assert any(getattr(m, "use_dora", {}).get("default") for m in model.modules())
 
 
+@pytest.mark.parametrize("loftq_config", [{}, {"loftq_bits": 4, "loftq_iter": 1}])
+def test_loftq_config_without_loftq_init_still_trains_experts(loftq_config, capsys):
+    # {} is the GPU default, and PEFT drops any loftq_config unless init_lora_weights = "loftq".
+    model = _peft(_model("mixtral"), loftq_config = loftq_config)
+    assert sorted(_expert_wrappers(model))
+    assert "will NOT be trained" not in capsys.readouterr().out
+
+
+def test_loftq_init_says_experts_are_not_trained(capsys, monkeypatch):
+    pytest.importorskip("scipy")  # LoraConfig refuses init_lora_weights = "loftq" without it
+    from peft.tuners.lora.layer import LoraLayer
+    # Older PEFT runs the dense LoftQ init on CUDA; only the expert blocker is under test.
+    monkeypatch.setattr(LoraLayer, "loftq_init", lambda self, *args, **kwargs: None)
+    model = _peft(_model("mixtral"), init_lora_weights = "loftq", loftq_config = {"loftq_bits": 4, "loftq_iter": 1})
+    assert not _expert_wrappers(model)
+    assert "will NOT be trained" in capsys.readouterr().out
+
+
 def test_exclude_modules_drops_that_expert_stack():
     model = _peft(_model("mixtral"), exclude_modules = ["model.layers.0.mlp.experts"])
     assert sorted(_expert_wrappers(model)) == ["model.layers.1.mlp.experts.down_proj",
                                                "model.layers.1.mlp.experts.gate_up_proj"]
+
+
+@pytest.mark.parametrize("arch,saved", [("mixtral", ["model.layers.0.mlp.experts"]),
+                                        ("qwen3_moe", ["model.layers.0.mlp.experts"]),
+                                        ("mixtral", "model.layers.0.mlp.experts")])
+def test_modules_to_save_expert_stack_trains_in_full_without_lora(arch, saved):
+    # The automatic expert LoRA must not wrap a stack the caller asked to train in full (PEFT raises otherwise).
+    model = _peft(_model(arch), modules_to_save = saved)
+    assert sorted(_expert_wrappers(model)) == ["model.layers.1.mlp.experts.down_proj",
+                                               "model.layers.1.mlp.experts.gate_up_proj"]
+    full = [n for n, p in model.named_parameters() if p.requires_grad and "layers.0.mlp.experts" in n]
+    assert full and all(".modules_to_save." in n for n in full)
+
+
+@pytest.mark.parametrize("arch", ["mixtral", "qwen3_moe"])
+@pytest.mark.parametrize("targets", [ALL, "all-linear"])
+@pytest.mark.parametrize("blocker", [{"lora_dropout": 0.1}, {"use_dora": True}])
+def test_every_expert_stack_saved_with_param_wrapper_blocker(arch, targets, blocker):
+    model = _peft(_model(arch), target_modules = targets, modules_to_save = ["experts"], **blocker)
+    assert not _expert_wrappers(model)
+    full = {n.split(".modules_to_save.")[0] for n, p in model.named_parameters()
+            if p.requires_grad and ".modules_to_save." in n}
+    assert full == {f"base_model.model.model.layers.{i}.mlp.experts" for i in (0, 1)}
 
 
 @pytest.mark.parametrize("init", ["pissa", "olora", "orthogonal"])
@@ -404,3 +502,41 @@ def test_regex_naming_expert_paths_trains_those_stacks(arch, parent, target, lea
                  if ".lora_A" in n and "experts" not in n}
     assert attention == ({f"model.layers.{i}.self_attn.{p}" for i in (0, 1) for p in ("q_proj", "v_proj")}
                          if target == _EXPERT_REGEX else set())
+
+
+def _lora_shapes(model):
+    return {name: (tuple(m.lora_A["default"].weight.shape), tuple(m.lora_B["default"].weight.shape))
+            for name, m in _expert_wrappers(model).items()}
+
+
+@pytest.mark.parametrize("packed_leaves", [("gate_up_proj", "down_proj"), ("gate_up_proj",)])
+def test_packed_expert_stacks_take_the_float_stack_rank(packed_leaves):
+    import transformers
+    from transformers import AutoModelForCausalLM
+    from unsloth_zoo.packed_experts import quantize_experts_mxfp8
+
+    config = transformers.Qwen3MoeConfig(vocab_size = 128, hidden_size = 32, num_attention_heads = 4,
+                                         num_key_value_heads = 2, head_dim = 8, num_hidden_layers = 2,
+                                         max_position_embeddings = 64, tie_word_embeddings = False,
+                                         intermediate_size = 64, moe_intermediate_size = 32, num_experts = 4,
+                                         num_experts_per_tok = 2)
+
+    def model():
+        torch.manual_seed(0)
+        out = AutoModelForCausalLM.from_config(config, dtype = torch.float32)
+        if not any(p.dim() == 3 for n, p in out.named_parameters() if "experts" in n):
+            pytest.skip(reason = "transformers keeps per-expert Linears here, which PEFT reaches by module name")
+        return out
+
+    want = _lora_shapes(_peft(model()))
+    assert sorted(want) == [f"model.layers.{i}.mlp.experts.{leaf}" for i in (0, 1) for leaf in ("down_proj", "gate_up_proj")]
+    packed = model()
+    for layer in packed.model.layers:
+        for leaf in packed_leaves:
+            stack = quantize_experts_mxfp8(getattr(layer.mlp.experts, leaf).detach(), torch.float32)
+            assert stack.packed_format == "mxfp8"
+            setattr(layer.mlp.experts, leaf, stack)
+    packed = _peft(packed)
+    assert _lora_shapes(packed) == want
+    config = packed.peft_config["default"]
+    assert not config.rank_pattern and not config.alpha_pattern

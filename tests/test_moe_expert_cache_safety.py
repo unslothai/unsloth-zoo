@@ -52,9 +52,16 @@ def mem(monkeypatch):
     ec.clear_expert_cache()
 
 
+def _measure_then_offer(p, w):
+    """A decode in the measured steps, the arming steps, then a decode the plan may admit."""
+    ec.expert_cache_offer(p, w)
+    for _ in range(ec.ARM_AFTER_STEPS):
+        ec.note_training_step()
+    ec.expert_cache_offer(p, w)
+
+
 def _admit(p, w):
-    for _ in range(ec.ADMIT_AFTER):
-        ec.expert_cache_offer(p, w)
+    _measure_then_offer(p, w)
     assert ec.expert_cache_lookup(p) is w
 
 
@@ -153,8 +160,7 @@ def test_inference_tensor_not_admitted(mem):
     p = _qparam()
     with torch.inference_mode():
         w = torch.zeros(4, dtype = torch.bfloat16)
-    for _ in range(ec.ADMIT_AFTER + 1):
-        ec.expert_cache_offer(p, w)
+    _measure_then_offer(p, w)
     assert ec.expert_cache_lookup(p) is None
 
 
@@ -171,21 +177,22 @@ def test_offer_does_not_count_the_offered_stack_twice(mem):
     p = _qparam()
     w = _stack(1)
     mem["free_base"] = int(2.5 * GiB)
-    for _ in range(ec.ADMIT_AFTER):
-        ec.expert_cache_offer(p, w)
+    _measure_then_offer(p, w)
     assert ec.EXPERT_CACHE_STATS["admits"] == 1 and ec.EXPERT_CACHE_STATS["declined"] == 0
 
 
-def test_oom_clear_keeps_the_uncached_baseline(mem):
+def test_oom_clear_stops_admitting(mem):
     p = _qparam()
     _admit(p, _stack(10))
-    mem["peak"] = 20 * GiB + 10 * GiB    # the allocator peak now includes the cache
     ec.clear_expert_cache(oom = True)
-    q = _qparam()
+    assert ec.expert_cache_lookup(p) is None
     w = _stack(10)
-    for _ in range(ec.ADMIT_AFTER):
-        ec.expert_cache_offer(q, w)
-    assert ec.expert_cache_lookup(q) is w   # budget 40 - 20 - 2 = 18 GiB, not 40 - 30 - 2 = 8
+    for _ in range(3):
+        ec.expert_cache_offer(p, w)
+        ec.note_training_step()
+    assert ec.expert_cache_lookup(p) is None and ec._cached_bytes() == 0
+    ec.clear_expert_cache()     # an explicit clear measures again
+    _admit(p, w)
 
 
 def test_oom_retry_clears_then_retries(mem):
@@ -225,6 +232,8 @@ def test_selective_decode_and_cast_recover_from_oom(mem, monkeypatch):
     assert mu._dequantize_bnb4bit_experts(p, slice(0, 1)) is not None
     assert n["sel"] == 2 and ec.EXPERT_CACHE_STATS["oom_clears"] == 1
 
+    # After an OOM clear nothing is admitted until an explicit clear_expert_cache() measures again.
+    ec.clear_expert_cache()
     q = _qparam()
     _admit(q, _stack())
 

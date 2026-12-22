@@ -636,8 +636,9 @@ def smart_resize(
     w_bar = max(factor, round_by_factor(width, factor))
     if h_bar * w_bar > max_pixels:
         beta = math.sqrt((height * width) / max_pixels)
-        h_bar = floor_by_factor(height / beta, factor)
-        w_bar = floor_by_factor(width / beta, factor)
+        # Like the transformers Qwen2-VL processor: an extreme aspect ratio keeps one factor on the short side, not 0.
+        h_bar = max(factor, floor_by_factor(height / beta, factor))
+        w_bar = max(factor, floor_by_factor(width / beta, factor))
     elif h_bar * w_bar < min_pixels:
         beta = math.sqrt(min_pixels / (height * width))
         h_bar = ceil_by_factor(height * beta, factor)
@@ -2012,6 +2013,26 @@ class _ImageSide:
 pass
 
 
+def _array_to_pil(image):
+    if torch.is_tensor(image):
+        image = image.detach().cpu().numpy()
+    if image.dtype == np.uint8 and image.ndim in (2, 3):
+        # Same channel order as transformers' infer_channel_dimension_format; 4 channels is RGBA, which it rejects.
+        if image.ndim == 3 and (image.shape[0] in (1, 3) or (image.shape[0] == 4 and image.shape[-1] not in (1, 3, 4))):
+            # Merging planes skips the strided CHW -> HWC copy (~18x faster at 1080p).
+            planes = [Image.fromarray(np.ascontiguousarray(plane)) for plane in image]
+            return planes[0] if len(planes) == 1 else Image.merge("RGB" if len(planes) == 3 else "RGBA", planes)
+        if image.ndim == 3 and image.shape[-1] == 1:
+            image = image[..., 0]
+        if image.ndim == 2 or image.shape[-1] in (3, 4):
+            return Image.fromarray(np.ascontiguousarray(image))
+    from transformers.image_transforms import to_pil_image
+    if image.ndim == 2:
+        image = image[..., None]
+    return to_pil_image(image)
+pass
+
+
 def _renders_segment_ids(processor):
     """Qwen4VLProcessor: only its tokenize = True ids keep special-token strings in content as plain bytes."""
     import inspect
@@ -2202,8 +2223,15 @@ class UnslothVisionDataCollator:
     def _apply_chat_template(self, messages, example = None, **kwargs):
         # Per-row chat_template_kwargs override the collator's, as in the text path (dataset_utils).
         row_kwargs = example.get("chat_template_kwargs") if isinstance(example, dict) else None
+        # A row's `tools` (schemas or their JSON string) render into the prompt, as text SFT does.
+        tools = example.get("tools") if isinstance(example, dict) else None
+        if isinstance(tools, str):
+            import json
+            tools = json.loads(tools) if tools.strip() else None
+        tool_kwargs = {"tools": tools} if tools else {}  # never tools = []: some templates render an empty tool block
         return self.processor.apply_chat_template(
-            messages, **{**(getattr(self, "chat_template_kwargs", None) or {}), **(row_kwargs or {}), **kwargs},
+            messages,
+            **{**(getattr(self, "chat_template_kwargs", None) or {}), **tool_kwargs, **(row_kwargs or {}), **kwargs},
         )
 
     def __call__(self, examples):
@@ -2641,8 +2669,10 @@ class UnslothVisionDataCollator:
         vids_kwarg = None
         try:
             msg_list = (p_msgs or []) + (c_msgs or [])
-            if example.get("images"):
-                imgs = self._load_column_images(example["images"])
+            column = example.get("images")
+            # len(), not truthiness: bool() raises on a with_format("torch") column stacked as (N, C, H, W).
+            if column is not None and len(column) > 0:
+                imgs = self._load_column_images(column)
                 vids = []
             elif msg_list:
                 imgs, vids, vids_kwarg = process_vision_info(
@@ -2675,6 +2705,8 @@ class UnslothVisionDataCollator:
             factor = self.patch_size * 2
 
         for i, img in enumerate(image):
+            if isinstance(img, (np.ndarray, torch.Tensor)):
+                img = image[i] = _array_to_pil(img)
             if is_tuple:
                 image[i] = img.resize(image_size, LANCZOS)
                 continue
@@ -2971,6 +3003,14 @@ class UnslothVisionDataCollator:
             proc_prompts = self._call_processor(dict(prompt_kwargs, text = prompt_texts), pc_has_images)
             # Encode completions (RIGHT pad) text-only
             proc_completions = self.processor(text=completion_texts, **completion_kwargs)
+            # MllamaProcessor prepends <|begin_of_text|> to every text; drop it so the answer does not train on BOS
+            tokenizer = getattr(self.processor, "tokenizer", None)
+            bos, bos_id = getattr(tokenizer, "bos_token", None), getattr(tokenizer, "bos_token_id", None)
+            c_ids = proc_completions["input_ids"]
+            if bos is not None and bos_id is not None and c_ids.shape[1] > 0 and (c_ids[:, 0] == bos_id).all() \
+                    and not any(t.startswith(bos) for t in completion_texts):
+                proc_completions = {k: v[:, 1:] if torch.is_tensor(v) and v.dim() == 2 and v.shape == c_ids.shape else v
+                                    for k, v in proc_completions.items()}
 
         p_ids, c_ids = proc_prompts["input_ids"], proc_completions["input_ids"]
         p_m, c_m = proc_prompts["attention_mask"], proc_completions["attention_mask"]

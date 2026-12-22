@@ -64,6 +64,12 @@ def test_ngram_prefers_longer_then_newer_match():
     assert proposer.propose([2, 3, 4], 3) == []
     assert proposer.propose([7, 1, 2, 3, 4], 0) == []
     assert NgramProposer([1, 2, 3, 4], min_ngram = 4).propose([1, 2, 3, 4], 5) == []
+    assert NgramProposer([]).propose([1, 2, 3, 4], 1) == []
+    collisions = [9, -1, 50, 7, -1, 60, 8, -2, 70]
+    assert hash((-1,)) == hash((-2,))
+    for bound, token in ((1, 60), (0, 50), (-1, 60)):
+        proposer = NgramProposer(collisions, min_ngram = 1, max_candidates = bound)
+        assert proposer.propose([9, -1], 1) == [token]
 
 
 class _Machine:
@@ -601,6 +607,172 @@ def test_drafter_confidences_are_calibrated_against_acceptance():
     assert fresh.expected([0.9, -0.1]) == pytest.approx(2.53)
 
 
+def test_parallel_trim_prices_plain_before_sampling_a_new_batch():
+    c = DraftController(max_depth = 7)
+    c.trims, c.draft_block_depth = True, 7
+    rows = [RowState(c.new_reply(), remaining = 128) for _ in range(8)]
+    assert c.plan(rows[:1]).trim
+    assert c.plan(rows[:2]).kind == "plain"
+    c.record_plain(rows[:2], 8, 0.16, step_seconds = 0.02)
+    assert c.plan(rows).kind == "plain"
+    c.record_plain(rows, 1, 0.03)
+    assert c.plan(rows).kind == "plain"
+    c.record_plain(rows, 8, 0.24, step_seconds = 0.03)
+    assert c.plan(rows[:5]).trim
+    assert c.plan(rows[:4]).kind == "plain"
+    c.fixed_depth = True
+    assert c.plan(rows[:4]).kind == "round"
+
+
+def test_parallel_trim_charges_calibration_and_defers_new_probes():
+    c = DraftController(max_depth = 7, min_window = 4, max_window = 32)
+    c.trims, c.draft_block_depth = True, 7
+    rows = [RowState(c.new_reply(), remaining = 512) for _ in range(4)]
+    c.record_plain(rows, 8, 0.16, 0.02)
+    for i in (0, 3):
+        batch = rows.copy()
+        batch[i] = RowState(c.new_reply(), remaining = 3)
+        assert c.plan(batch) == RoundPlan("plain", 3)
+    trial = c.plan(rows)
+    assert trial.trim
+    c.record_round(trial, rows, [0] * 4, seconds = 0.08)
+    assert c._parallel_credit == pytest.approx(0.24 * c.explore_fraction / 4 - 0.06)
+    assert c._credit == pytest.approx(0.24 * c.explore_fraction)
+    assert c._unspeculated == 0
+    assert not c._affordable(trial, trial, rows)
+    single = RoundPlan("plain", 1)
+    assert c._affordable(single, single, rows[:1])
+    assert c.plan(rows).trim
+    assert c.plan(rows[:2]).kind == "plain"
+    c.record_plain(rows[:2], 4, 0.08, 0.02)
+    assert c.plan(rows[:2]).trim
+    for width in (4, 8):
+        for _ in range(2):
+            assert c.plan(rows[:2]).trim
+            c.observe_cycle(RoundPlan("round", rows = (RowPlan("draft", width - 1),) * 4, trim = True), rows, 0.08)
+    assert c.plan(rows[:2]) == RoundPlan("plain", 32)
+    c.copy_acceptance = _Ema(0.99, 100)
+    copying = [RowState(c.new_reply(), copy_available = 6) for _ in range(2)]
+    for state in copying:
+        state.stats.tokens = 32
+    assert c.interrupts_plain(copying)
+    winner = c.plan(copying)
+    assert winner.kind == "round" and winner.split and all(row.source == "copy" for row in winner.rows)
+    fresh = [RowState(c.new_reply()) for _ in range(2)]
+    for state in fresh:
+        state.stats.tokens = c.min_window
+    assert c.plan(fresh).trim
+    c.record_round(winner, copying, [row.length for row in winner.rows], seconds = 0.02)
+    repeat = c.plan(copying)
+    assert repeat.kind == "round" and all(row.source == "copy" for row in repeat.rows)
+    c.verify_cost[2] = {w: _Ema(0.025, 5) for w in range(2, 8)}
+    assert c.plan(copying) == RoundPlan("round", rows = (RowPlan("copy", 6),) * 2)
+    c.verify_cost[2][7] = _Ema(0.1, 5)
+    assert c.plan(copying) == RoundPlan("round", rows = (RowPlan("copy", 5),) * 2)
+    c._since_split = c.split_every - 1
+    assert c.plan(copying).split
+    c._since_split = 0
+    for state in copying:
+        state.copy_available = 0
+    assert c.plan(copying) == RoundPlan("plain", 32)
+    sample = RoundPlan("round", rows = (RowPlan("draft", 7),) * 2, trim = True)
+    c.observe_cycle(sample, rows[:2], 0.08)
+    assert c.plan(rows[:2]).trim
+    del c.cycle_cost[2]
+    for _ in range(10):
+        assert c.plan(rows[:2]).kind == "plain"
+        c.record_plain(rows[:2], 32, 0.64, 0.02)
+    assert c.plan(rows[:2]).trim
+    c._parallel_credit = 0.0
+    assert c.plan(rows[:2]).trim
+    for state in copying:
+        state.copy_available = 6
+    assert c.plan(copying).trim
+    c.record_plain(rows[:1], 4, 0.08, 0.02)
+    c.record_round(c.plan(rows[:1]), rows[:1], [0], seconds = 0.08)
+    assert c._parallel_credit == 0.0
+
+
+@pytest.mark.parametrize("seconds,cycle", [(0.015, 0.09), (0.06, 0.09), (0.06, 1.0)])
+def test_parallel_trim_charges_the_completed_calibration_cycle_once(seconds, cycle):
+    c = DraftController(max_depth = 7)
+    c.trims, c.draft_block_depth = True, 7
+    rows = [RowState(c.new_reply()) for _ in range(2)]
+    c.record_plain(rows, 8, 0.16, 0.02)
+    trial = c.plan(rows)
+    charge = min(cycle, c._STALL_RATIO * c.round_seconds(trial, rows)) - 0.02
+    c.record_round(trial, rows, [0, 0], seconds = seconds, cycle_seconds = cycle)
+    assert c._parallel_credit == pytest.approx((0.16 + seconds) * c.explore_fraction / 2 - charge)
+
+
+def test_parallel_trim_finishes_a_short_plain_survivor_without_restarting_calibration():
+    c = DraftController(max_depth = 7)
+    c.trims = True
+    rows = [RowState(c.new_reply(), remaining = n) for n in (9, 8)]
+    c.record_plain(rows, 8, 0.16, 0.02)
+    assert c.plan(rows[:1]).trim
+    assert c.plan(rows[1:]) == RoundPlan("plain", 8)
+    c.record_plain(rows[1:], 1, 0.02)
+    rows[1].remaining = 7
+    assert c.plan(rows[1:]) == RoundPlan("plain", 7)
+    c.verify_cost[1] = {2: _Ema(0.025, 4)}
+    rows[1].stats.copy = _Ema(0.95, 100)
+    rows[1].copy_available = 1
+    copy = c.plan(rows[1:])
+    assert copy.rows == (RowPlan("copy", 1),)
+    c.record_round(copy, rows[1:], [1], seconds = 0.025)
+    rows[1].copy_available, rows[1].remaining = 0, 5
+    assert c.plan(rows[1:]) == RoundPlan("plain", 5)
+    assert c.plan([RowState(c.new_reply(), remaining = 8)]).trim
+    c.record_round(c.plan(rows[:1]), rows[:1], [0], seconds = 0.03)
+    rows[0].remaining = 8
+    assert c.plan(rows[:1]).trim
+
+
+def test_parallel_trim_keeps_a_profitable_round_when_a_reply_joins():
+    c = DraftController(max_depth = 7)
+    c.trims, c.draft_block_depth = True, 7
+    c.draft_acceptance = [_Ema(0.8, 500) for _ in range(7)]
+    c.plain_cost[4] = _Ema(0.02, 5)
+    c.verify_cost[4] = {w: _Ema(0.02 + 0.004 * w, 5) for w in range(2, 9)}
+    c.draft_cost[7] = _Ema(0.002, 5)
+    rows = [RowState(c.new_reply()) for _ in range(4)]
+    c._parallel_credit = -0.05
+    for width in (4, 8):
+        for _ in range(2):
+            c.observe_cycle(RoundPlan("round", rows = (RowPlan("draft", width - 1),) * 4, trim = True), rows, 0.02 + 0.004 * width)
+    for i in (0, 3):
+        c.record_plain(rows, 4, 0.08, 0.02)
+        rows[i] = RowState(c.new_reply())
+        plan = c.plan(rows)
+        assert plan.trim
+        before = c._parallel_credit
+        c.record_round(plan, rows, [3] * 4, seconds = 0.09)
+        assert c._parallel_credit == pytest.approx(before + 0.09 * c.explore_fraction / 4)
+
+
+def test_parallel_trim_unseen_copy_waits_for_probe_credit():
+    c = DraftController(max_depth = 7)
+    c.trims = True
+    rows = [RowState(c.new_reply(), can_draft = False, copy_available = n) for n in (0, 6)]
+    for batch in (1, 2):
+        c.plain_cost[batch] = _Ema(0.02, 4)
+        c.verify_cost[batch] = {7: _Ema(0.2, 4)}
+    c._parallel_credit = -0.01
+    assert not c.interrupts_plain(rows) and c.plan(rows) == RoundPlan("plain", c.max_window)
+    assert c.interrupts_plain(rows[1:])
+    c._parallel_credit = 0.0
+    assert c.interrupts_plain(rows) and c.plan(rows).kind == "round"
+    c.copy_acceptance = _Ema(0.9, 100)
+    c.verify_cost[2] = {7: _Ema(0.03, 5)}
+    c.record_plain(rows, 8, 0.16, 0.02)
+    for i in (0, 1):
+        rows[i] = RowState(c.new_reply(), can_draft = False, copy_available = 6)
+        winner = c.plan(rows)
+        assert winner.kind == "round" and winner.rows[i].source == "copy" and c._reference is None
+        c.record_round(winner, rows, [5, 5], seconds = 0.03)
+
+
 @pytest.mark.parametrize("drafting", [(True,) * 3, (True,) * 4, (True, True, True, False)])
 def test_a_batch_falls_back_to_plain_when_its_trimmed_cycles_cost_more_than_their_verifies(drafting):
     def planned(cycle_seconds):
@@ -984,7 +1156,7 @@ def test_an_invariant_verify_block_tells_the_head_which_rows_draw_greedily(monke
         processors = list(processors), sample = SimpleNamespace(temperature = temperature), scores = scores, speculates = speculates)
     rows = (row(), row(processors = [object()]), row(temperature = 0.7), row(scores = []), row(speculates = False))
     assert [_Row.greedy.fget(r) for r in rows] == [True, False, False, False, False]
-    seen, transaction = [], SimpleNamespace(commit = lambda *args: None)
+    seen, transaction = [], SimpleNamespace(caches = (), commit = lambda *args: None)
     monkeypatch.setattr(inference, "_verify_with_lazy_replay",
                         lambda lm, inputs, cache, sampler, greedy_rows = (): seen.append(list(greedy_rows)) or ("hidden", None, transaction, "logits"))
     engine = _bare_engine(SpeculativeEngine, _invariant = True, _exact = False, _mrope = False, _cache = [], _hidden = lambda out: None,
@@ -1542,7 +1714,7 @@ def test_a_width_its_prior_prices_too_high_is_served_once_timed_cheaper(frontier
     assert chosen.most_common(1)[0][0] == served_most and chosen[served_most] > 270
     assert min(budget.samples.values()) >= budget.PROBE_SAMPLES
     from unsloth_zoo.mlx.speculative import _verify_work
-    assert _verify_work(3, 0, True, False, 4) < _verify_work(4, 0, True, False, 4) < _verify_work(5, 0, True, False, 4)
+    assert _verify_work(3, 0, True) < _verify_work(4, 0, True) < _verify_work(5, 0, True)
 
 
 def test_a_frontier_budget_prices_a_width_by_its_first_timing():
@@ -1666,6 +1838,29 @@ def test_a_sized_budget_hands_the_controller_poor_drafts():
         row.proposer.propose = lambda toks, n, c=calls: c.append(1) or [7, 8]
         engine._round = lambda plan, states: seen.append((plan.tree, plan.tree or plan.width, row.draft.tree_rows, states[0].copy_available)) or [row.take([2, 3])]
         assert next(engine.step()).tokens == [2, 3] and seen == [(*expected, expected[0], 0 if expected[0] else 2)] and bool(calls) == (not expected[0])
+
+
+def test_sized_tree_sampling_compares_timed_trees_against_plain():
+    state = RowState(DraftController(max_depth = 7).new_reply())
+    for value in state.stats.draft:
+        value.value = 0.2
+    costs = {3: 1.0, 8: 1.3}
+    assert SizedTreeBudget(costs).yields_to_controller(state, 7)
+    for seconds, should_yield in ((0.02, False), (0.04, True)):
+        budget = SizedTreeBudget(costs, plain_prior = 0.015)
+        for _ in range(budget.PROBE_SAMPLES):
+            assert not budget.yields_to_controller(state, 7)
+            budget.observe(8, [2], seconds)
+        assert budget.yields_to_controller(state, 7) == should_yield
+        assert budget.yields_to_controller(state, 7, 0.005)
+        assert not budget.yields_to_controller(state, 7, 0.03)
+
+    budget = SizedTreeBudget(costs, plain_prior = 0.015)
+    for _ in range(budget.RATE_ROUNDS):
+        assert not budget.yields_to_controller(state, 7)
+        width = budget.size([(0.4, 1)] * 7)
+        budget.observe(width, (), 0.2, first_use = True)
+    assert budget.yields_to_controller(state, 7)
 
 
 def test_a_sized_budget_yields_while_its_trees_emit_slower_than_plain_steps():
@@ -1847,26 +2042,55 @@ def test_initial_tree_finishes_before_first_token_only_when_eligible(monkeypatch
         assert [(evals.clear(), pushed.clear(), prepped.clear(), (ctrl := DraftController(max_depth=7)), ov and setattr(ctrl, "plan", ctrl.plan), _bare_engine(SpeculativeEngine, _rows=[SimpleNamespace(pending=5, emitted=0, finished=done, processors=[], draft_n=0, draft_n_accepted=0, draft=SimpleNamespace(predrafted=pre), logprobs=lambda l: l, draw=lambda l, e: (mx.array([6, 7], mx.int32), None), take=lambda t, sc: t)], controller=ctrl, drafter=drafter, _stream=mx.default_stream(mx.default_device()), cache=[SimpleNamespace(state=[c_arr])], draft_cache=[SimpleNamespace(state=[c_arr])] if dc else None, _exact=ex, _verify=lambda x: (mx.zeros((1, 2, 8)), mx.ones((1, 2, 4)), SimpleNamespace(abort=lambda: None)), _prepare_next_plan=lambda: prepped.append(1))._tree_round(RoundPlan("round", rows=(RowPlan("draft", 7),), tree=2), [RowState(ctrl._reply_stats())]), (None if pushed[0] is None else pushed[0].shape, any(isinstance(a[0], list) and a[0][0][0] is c_arr for a in evals), len(evals), len(prepped)))[-1] for done, ex, dc, pre, ov in ((False, True, False, object(), False), (True, True, False, object(), False), (False, False, False, None, False), (False, True, True, object(), True))] == [(None, False, 2, 0), (None, True, 3, 0), ((2, 4), True, 3, 0), (None, True, 3, 1)]
 
 
-def test_early_index_submit_runs_only_on_non_nax_fast_verify_tree_rounds(monkeypatch):
+def test_tree_round_reads_full_rank_and_submits_index_after_predraft(monkeypatch):
     import importlib
+    from mlx.utils import tree_flatten
     from unsloth_zoo.mlx import speculative as s
     if not isinstance(s.mx.array([1]).size, int):
         pytest.skip("needs real mlx")
     mx, I = s.mx, importlib.import_module("unsloth_zoo.mlx.inference")
-    marker, evals = mx.zeros((1,)), []
+    marker, evals, readbacks, predrafts = mx.zeros((1,)), [], [], []
+    rank = mx.array([0, 2, 1])
+    sliced_rank = SimpleNamespace(tolist = lambda: pytest.fail("rank readback must use the full lattice output"))
+    narrowed = SimpleNamespace(tokens = mx.array([5, 6]), rank = sliced_rank)
+    tree = SimpleNamespace(tokens = mx.array([5, 6, 8]), rank = rank, score = mx.zeros(3),
+                           block = SimpleNamespace(depth = mx.arange(3)), first = lambda rows: narrowed)
+    wait = mx.eval
+
+    def index_submitted():
+        return any(x is marker for x in evals)
+
+    def predraft(*args):
+        predrafts.append(1)
+        assert not index_submitted()
+        assert not any(x is rank or x is narrowed.rank for x in evals)
+
+    def evaluate(*args):
+        if any(x is rank or x is narrowed.rank for x in args):
+            assert index_submitted() == (not exact)
+            readbacks.extend(x for x in args if x is rank or x is narrowed.rank)
+        return wait(*args)
+
+    monkeypatch.setattr(mx, "eval", evaluate)
     drafter = object.__new__(s.ContextDrafter)
     drafter.__dict__.update(
-        tree_budget = None, tree_calibration = None, trained_depth = 7,
-        tree = lambda d, n: SimpleNamespace(tokens = mx.array([5, 6]), rank = mx.array([0, 1]), block = None),
-        predraft = lambda *a: None, prefetch = lambda *a: None,
+        tree_calibration = None, trained_depth = 7, tree = lambda d, n: tree,
+        predraft = predraft, prefetch = lambda *a: None,
     )
     monkeypatch.setattr(s.ContextDrafter, "push", lambda *a: None)
     monkeypatch.setattr(I, "draft_tree_accept", lambda tr, tgt: (mx.array([0, 1], mx.int32), mx.array([1, 1], mx.int32)))
     monkeypatch.setattr(I, "tree_commit", lambda tx, c, r: None)
-    monkeypatch.setattr(mx, "async_eval", lambda *a: evals.append(a))
+    monkeypatch.setattr(mx, "async_eval", lambda *args: evals.extend(x for _, x in tree_flatten(args)))
     results = []
-    for exact, nax_gpu in ((False, False), (False, True), (True, False)):
+    for exact, nax_gpu, invariant in ((False, False, True), (False, True, True), (True, False, False), (False, True, False)):
         evals.clear()
+        readbacks.clear()
+        predrafts.clear()
+        budget = s.SizedTreeBudget({2: 1.0, 3: 1.1})
+        budget.pinned = 2
+        observed = []
+        budget.observe = lambda w, ranks, *args: observed.append((w, ranks))
+        drafter.tree_budget = budget
         monkeypatch.setattr(I, "_verify_nax_gpu", lambda v = nax_gpu: v)
         ctrl = DraftController(max_depth = 7)
         row = SimpleNamespace(pending = 5, emitted = 0, finished = False, draft_n = 0, draft_n_accepted = 0,
@@ -1874,12 +2098,15 @@ def test_early_index_submit_runs_only_on_non_nax_fast_verify_tree_rounds(monkeyp
                               logprobs = lambda l: l, draw = lambda l, e: (mx.array([6, 7], mx.int32), None),
                               take = lambda t, sc: t)
         eng = _bare_engine(SpeculativeEngine, _rows = [row], controller = ctrl, drafter = drafter,
-                           _stream = mx.default_stream(mx.default_device()), _exact = exact, _invariant = True,
+                           _stream = mx.default_stream(mx.default_device()), _exact = exact, _invariant = invariant,
                            _cache = [SimpleNamespace(state = [], _unsloth_tree_index = (marker,))],
                            draft_cache = None, _verify = lambda x: (mx.zeros((1, 2, 8)), mx.ones((1, 2, 4)), SimpleNamespace(abort = lambda: None)))
-        eng._tree_round(RoundPlan("round", rows = (RowPlan("draft", 7),), tree = 2), [RowState(ctrl._reply_stats())])
-        results.append(any(isinstance(a[0], list) and any(x is marker for x in a[0]) for a in evals))
-    assert results == [True, False, False]
+        if nax_gpu: monkeypatch.setattr(eng, "_greedy_tree_target", lambda *_: mx.array([6, 9], mx.uint32))
+        taken = eng._tree_round(RoundPlan("round", rows = (RowPlan("draft", 7),), tree = 3), [RowState(ctrl._reply_stats())])
+        assert taken == [[6, 9 if nax_gpu else 7]]
+        assert predrafts == [1] and len(readbacks) == 1 and readbacks[0] is rank and observed == [(2, {2})]
+        results.append(index_submitted())
+    assert results == [True, True, False, True]
 
 
 def test_one_row_steps_position_as_mlx_vlms_decode_step():

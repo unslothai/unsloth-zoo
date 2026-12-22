@@ -5002,6 +5002,18 @@ def test_best_checkpoint_survives_save_total_limit_rotation(tmp_path):
     ]
 
 
+def test_save_total_limit_one_keeps_a_single_checkpoint_when_best_is_the_latest(tmp_path):
+    # HF protects {latest, best} as a set, so one checkpoint survives when they coincide (eval loss improving at every save).
+    from unsloth_zoo.mlx.trainer import _prune_stale_checkpoints
+
+    for step in (1, 2, 3):
+        (tmp_path / f"checkpoint-{step}").mkdir()
+
+    _prune_stale_checkpoints(str(tmp_path), 1, keep_step=3)
+
+    assert [p.name for p in tmp_path.iterdir()] == ["checkpoint-3"]
+
+
 def test_final_metrics_separate_sample_and_token_throughput(monkeypatch):
     # train_samples_per_second is HF's sample-throughput key and reaches integration callbacks, so tokens/s must not be published under it.
     _patch_value_and_grad_with_aux(monkeypatch)

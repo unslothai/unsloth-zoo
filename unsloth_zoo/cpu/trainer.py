@@ -1057,8 +1057,30 @@ def _float32_lora_without_sr(model, optimizer):
     target._unsloth_cpu_lora_dtype = None
     if count:
         print(f"Unsloth (CPU): {type(optimizer).__name__} cannot round bfloat16 updates stochastically here, so the "
-              f"{count} LoRA weights train in float32 (lora_dtype = torch.bfloat16 needs torch AdamW).")
+              f"{count} LoRA weights train in float32 (lora_dtype = torch.bfloat16 needs torch AdamW, Muon, or AdamW4bit).")
     return count
+
+
+def _unwrap_optimizer(optimizer):
+    inner, seen = optimizer, set()
+    while hasattr(getattr(inner, "optimizer", None), "param_groups") and id(inner) not in seen:
+        seen.add(id(inner))
+        inner = inner.optimizer
+    return inner
+
+
+def _has_own_bf16_stochastic_rounding(optimizer, seed):
+    """True if the optimizer rounds bfloat16 itself. For Muon this installs the rounding, so it is not a pure check."""
+    modules = {getattr(cls, "__module__", "") or "" for cls in type(optimizer).__mro__}
+    if "unsloth.optimizers.adamw_4bit" in modules:
+        return True
+    if "unsloth.optimizers.muon" in modules:
+        try:
+            from unsloth.optimizers.bf16_stochastic_rounding import enable_bf16_stochastic_rounding
+        except Exception:
+            return False
+        return bool(enable_bf16_stochastic_rounding(optimizer, seed = seed))
+    return False
 
 
 def _patch_cpu_bf16_stochastic_rounding(trainer_cls):
@@ -1073,16 +1095,17 @@ def _patch_cpu_bf16_stochastic_rounding(trainer_cls):
     def create_optimizer(self, *args, **kwargs):
         optimizer = original(self, *args, **kwargs)
         from .stochastic_rounding import cpu_bf16_stochastic_rounding_enabled, enable_cpu_bf16_stochastic_rounding
-        inner = getattr(optimizer, "optimizer", optimizer)  # accelerate's wrapper, when already prepared
-        installed = cpu_bf16_stochastic_rounding_enabled() and enable_cpu_bf16_stochastic_rounding(
-            inner, seed = getattr(self.args, "seed", 3407))
+        inner = _unwrap_optimizer(optimizer)  # accelerate's wrapper, when already prepared
+        sr_enabled = cpu_bf16_stochastic_rounding_enabled()
+        seed = getattr(self.args, "seed", 3407)
+        installed = sr_enabled and enable_cpu_bf16_stochastic_rounding(inner, seed = seed)
         if installed:
             if not getattr(type(self), "_unsloth_cpu_sr_printed", False):
                 type(self)._unsloth_cpu_sr_printed = True
                 print("Unsloth (CPU): bfloat16 weights take stochastically rounded AdamW updates, so updates "
                       "below a weight's bfloat16 spacing are kept on average. "
                       "UNSLOTH_BF16_STOCHASTIC_ROUNDING=0 rounds to nearest.")
-        else:
+        elif not (sr_enabled and _has_own_bf16_stochastic_rounding(inner, seed)):
             _float32_lora_without_sr(getattr(self, "model", None), inner)
         return optimizer
 
@@ -1606,6 +1629,52 @@ def _densify_packed_heads(trainer):
     return decoded
 
 
+def _install_cpu_rollout_cache(trainer):
+    # Stock CPU TRL bypasses Core's rl_generation_config_use_cache rewrite, and disables checkpointing only while generating.
+    # TRL 0.x has no generation_kwargs, and its GKD samples inside training_step.
+    if not getattr(trainer.args, "gradient_checkpointing", False):
+        return
+    for method, suffix in (
+        ("_generate", ".online_dpo_trainer"), ("_maybe_generate", ".gkd_trainer"), ("training_step", ".gkd_trainer"),
+    ):
+        original = getattr(trainer, method, None)
+        module = getattr(original, "__module__", "") or ""
+        if not module.startswith("trl.") or not module.endswith(suffix):
+            continue
+        if getattr(original, "_unsloth_cpu_rollout_cache", False):
+            return
+
+        @functools.wraps(original)
+        def generate(*args, **kwargs):
+            config = getattr(trainer, "generation_config", None)
+            has_settings = "generation_kwargs" in vars(trainer)
+            settings = vars(trainer).get("generation_kwargs")
+            if (
+                os.environ.get("UNSLOTH_RL_EXPERIMENTAL_FAST_GENERATE", "1") == "0"
+                or getattr(trainer, "use_vllm", False)
+                or not hasattr(trainer.model, "_unsloth_cpu_load_mode")
+                or "use_cache" in (getattr(trainer.args, "generation_kwargs", None) or {})
+                or getattr(config, "use_cache", None) is not False
+                or (has_settings and (not isinstance(settings, dict) or settings.get("use_cache") is not False))
+            ):
+                return original(*args, **kwargs)
+            from copy import copy
+            try:
+                trainer.generation_config = copy(config)
+                trainer.generation_config.use_cache = True
+                if has_settings:
+                    trainer.generation_kwargs = dict(settings, use_cache = True)
+                return original(*args, **kwargs)
+            finally:
+                trainer.generation_config = config
+                if has_settings:
+                    trainer.generation_kwargs = settings
+
+        generate._unsloth_cpu_rollout_cache = True
+        setattr(trainer, method, generate)
+        return
+
+
 def _preserve_cpu_rollout_checkpointing(trainer):
     # TRL re-checkpoints every layer after generation and no-grad scoring, dropping a per-layer selection: keep the flags off across both.
     generate = getattr(trainer, "_generate_and_score_completions", None)
@@ -1791,6 +1860,7 @@ def _patch_cpu_preference_trainers(trainer_cls):
         result = original(self, *args, **kwargs)
         _densify_packed_heads(self)
         _preserve_cpu_rollout_checkpointing(self)
+        _install_cpu_rollout_cache(self)
         # Stock TRL's score cache key hashes the reference weights only: LD-DPO's ld_alpha and the RoPE
         # settings (inv_freq is a non-persistent buffer) change the scores too.
         # Keyed on where the scorer is defined: subclasses (trl.experimental.kto's shim, user trainers) inherit it.
@@ -1854,9 +1924,10 @@ def _count_sft_tokens(trainer, model, inputs):
         if mask is not None:
             trainer._total_train_tokens += trainer.accelerator.gather_for_metrics(mask.sum()).sum().item()
         elif inputs.get("position_ids", None) is not None:
-            # Padding-free rows: gathered as TRL does; size(-1) also covers 3D mrope ids.
+            # mrope ids are [planes, batch, seq]: count one plane so each position counts once.
             position_ids = inputs["position_ids"]
-            local = torch.tensor(position_ids.size(-1), device = position_ids.device)
+            count = position_ids[0].numel() if position_ids.ndim == 3 else position_ids.numel()
+            local = torch.tensor(count, device = position_ids.device)
             trainer._total_train_tokens += trainer.accelerator.gather_for_metrics(local).sum().item()
     metrics[mode]["num_tokens"] = [trainer._total_train_tokens]
 
@@ -2172,7 +2243,60 @@ def _drop_prompt_without_completion(dataset, processing_class, args, formatting_
     return dataset.remove_columns("prompt")
 
 
-def _tokenize_text_rows(dataset, processing_class, args, formatting_func, packing = False):
+_SFT_TOKEN_COLUMNS = ("input_ids", "attention_mask", "labels", "completion_mask", "assistant_masks",
+                      "token_type_ids", "position_ids", "special_tokens_mask")
+
+
+def _trim_sft_padding(row):
+    """Trim to the single contiguous attended span; return {} to leave the row unchanged."""
+    mask = row.get("attention_mask")
+    if hasattr(mask, "tolist"):
+        mask = mask.tolist()
+    if not isinstance(mask, (list, tuple)) or not mask or len(mask) != len(row["input_ids"]):
+        return {}
+    if mask[0] == mask[-1] == 1 or 1 not in mask:
+        return {}
+    start, end = mask.index(1), len(mask) - mask[::-1].index(1)
+    if any(value != int(start <= i < end) for i, value in enumerate(mask)):
+        return {}
+    trimmed = {}
+    for key in _SFT_TOKEN_COLUMNS:
+        value = row.get(key)
+        if value is not None:
+            if not hasattr(value, "__len__") or len(value) != len(mask):
+                return {}
+            trimmed[key] = value[start:end]
+    return trimmed
+
+
+def _unpad_sft_rows(dataset, args):
+    from datasets import Dataset, IterableDataset
+    if isinstance(dataset, IterableDataset):
+        return dataset.map(_trim_sft_padding)
+    if not isinstance(dataset, Dataset) or dataset.format["type"] == "custom":
+        return dataset
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    masks = dataset.data.column("attention_mask")
+    if pa.types.is_list(masks.type) or pa.types.is_large_list(masks.type) or pa.types.is_fixed_size_list(masks.type):
+        if (pa.types.is_integer(masks.type.value_type) or pa.types.is_boolean(masks.type.value_type)) and all(
+            pc.min(pc.list_flatten(chunk)).as_py() == 1 for chunk in masks.chunks
+        ):
+            return dataset
+    # Fixed-width saved features need a variable-length output schema, even if the first writer batch is all full rows.
+    from dataclasses import replace
+    features = dataset.features.copy()
+    for key in _SFT_TOKEN_COLUMNS:
+        feature = features.get(key)
+        if getattr(feature, "length", -1) > 0:
+            features[key] = replace(feature, length = -1)
+    result = dataset.with_format(None).map(
+        _trim_sft_padding, features = features, num_proc = getattr(args, "dataset_num_proc", None),
+    )
+    return result.with_format(**dataset.format)
+
+
+def _tokenize_text_rows(dataset, processing_class, args, formatting_func, packing = False, trim_padding = False):
     """Text rows tokenized as the GPU route's sft_prepare_dataset: no second BOS on text starting with one, no EOS
     after a trailing special token (ChatML ends `<|im_end|>\n`). TRL still builds labels, truncates and packs."""
     from datasets import Dataset, IterableDataset
@@ -2187,6 +2311,9 @@ def _tokenize_text_rows(dataset, processing_class, args, formatting_func, packin
     else:
         first = next(iter(dataset), {}) if isinstance(columns, list) else {}
     if columns is not None and "input_ids" in columns:
+        # TRL's default collator attends every id, so strip padding before TRL builds labels, truncates or packs.
+        if trim_padding and "attention_mask" in columns and "seq_lengths" not in columns:
+            return _unpad_sft_rows(dataset, args)
         # Reuse the row we inspected above. A lazy map can drop the schema even for prepacked streams.
         return _clip_packed_rows(dataset, args, packing, columns = columns)
     # TRL tokenizes prompt / completion and conversational columns ahead of `text` (completion / assistant masks).
@@ -2362,6 +2489,7 @@ def _make_cpu_sft_trainer(base):
             return wrapped
 
         def __init__(self, *args, **kwargs):
+            self._trim_sft_padding = kwargs.get("data_collator", args[2] if len(args) > 2 else None) is None
             tokenizer = kwargs.pop("tokenizer", None)
             if tokenizer is not None and kwargs.get("processing_class") is None:
                 kwargs["processing_class"] = tokenizer
@@ -2410,7 +2538,8 @@ def _make_cpu_sft_trainer(base):
             from unsloth_zoo.dataset_utils import rank_zero_first
             with rank_zero_first(dataset):
                 dataset = _drop_prompt_without_completion(dataset, processing_class, args, formatting_func)
-                dataset = _tokenize_text_rows(dataset, processing_class, args, formatting_func, packing)
+                dataset = _tokenize_text_rows(dataset, processing_class, args, formatting_func, packing,
+                                              trim_padding = self._trim_sft_padding)
                 dataset, args = _completion_eos_beside_text(dataset, processing_class, args, formatting_func)
             processing_class = _prompt_tokenizer(dataset, processing_class, formatting_func)
             return super()._prepare_dataset(dataset, processing_class, args, packing, formatting_func, dataset_name)
@@ -2522,17 +2651,36 @@ def _patch_cpu_preference_reference(cls):
                 return
             target = ref.state_dict()
         # A tied reference cannot take two different policy rows.
-        policy_first, ref_first = {}, {}
+        policy_first, ref_first, recast = {}, {}, []
         for key, src in policy.items():
             dst = target[key]
             if (
                 type(src) is not torch.Tensor or type(dst) is not torch.Tensor
                     or src.device.type != "cpu" or dst.device.type != "cpu"
-                    or src.shape != dst.shape or src.dtype != dst.dtype
+                    or src.shape != dst.shape
+                    or (src.dtype != dst.dtype and not (src.is_floating_point() and dst.is_floating_point()))
                     or src.layout != torch.strided or dst.layout != torch.strided
                 or policy_first.setdefault(src.data_ptr(), key) != ref_first.setdefault(dst.data_ptr(), key)
             ):
                 return
+            if src.dtype != dst.dtype:
+                recast.append((key, src.dtype))
+        if recast:
+            # TRL reloads the reference in model_init_kwargs' dtype when set: take the policy's, as the GPU route does.
+            ref_tensors = {
+                **dict(ref.named_parameters(remove_duplicate = False)),
+                **dict(ref.named_buffers(remove_duplicate = False)),
+            }
+            to_cast, seen = [], set()
+            for key, src_dtype in recast:
+                tensor = ref_tensors.get(key)
+                if tensor is None:
+                    return
+                if id(tensor) not in seen:
+                    seen.add(id(tensor))
+                    to_cast.append((tensor, src_dtype))
+            for tensor, src_dtype in to_cast:
+                tensor.data = tensor.data.to(src_dtype)
         ref.load_state_dict(policy)
 
     wrapped._unsloth_cpu_reference = True

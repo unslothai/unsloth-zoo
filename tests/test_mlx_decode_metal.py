@@ -30,13 +30,34 @@ def _equal(a, b):
     assert np.array_equal(np.array(a.view(mx.uint8)), np.array(b.view(mx.uint8)))
 
 
-@pytest.mark.parametrize("mode", ["plain", "off", "absent", "different", "dtype", "shape", "multi"])
+@pytest.mark.parametrize("mode", ["plain", "off", "absent", "different", "dtype", "shape", "multi", "verify"])
 def test_qwen4_pending_tail_submits_each_parent_only_for_matching_plain_root(monkeypatch, mode):
-    x, branch, hidden, weights = [mx.zeros(shape, mx.bfloat16) for shape in ((1, 1, 8), (1, 1, 4), (1, 1, 8), (1, 1, 2))]; events = []; monkeypatch.setattr(decode, "_submit", lambda *roots: events.append(roots))
-    (monkeypatch.delattr(decode.offload.STAGED_FILLS, "submit_after", raising = False) if mode == "absent" else monkeypatch.setattr(decode.offload.STAGED_FILLS, "submit_after", 0 if mode == "off" else 40, raising = False))
+    rows = 4 if mode == "verify" else 1
+    x, branch, hidden, weights = [mx.zeros((1, rows, width), mx.bfloat16) for width in (8, 4, 8, 2)]
+    events = []
+    monkeypatch.setattr(decode, "_submit", lambda *roots: events.append(roots))
+    if mode == "verify":
+        monkeypatch.setattr(decode, "_verify_nax_gpu", lambda: True)
+        monkeypatch.setattr(decode.offload.STAGED_FILLS, "plain_step", False, raising = False)
+        for key, value in (("lane", True), ("serving", True), ("plain_decode", False)):
+            monkeypatch.setattr(decode._VERIFY_STATE, key, value, raising = False)
+    if mode == "absent":
+        monkeypatch.delattr(decode.offload.STAGED_FILLS, "submit_after", raising = False)
+    else:
+        monkeypatch.setattr(decode.offload.STAGED_FILLS, "submit_after", {"off": 0, "verify": 1}.get(mode, 40), raising = False)
     monkeypatch.setattr(decode._QWEN4_LAST_INJECT, "slot", (x, branch.astype(mx.float32) if mode == "dtype" else branch, hidden, weights[..., :1] if mode == "shape" else weights), raising = False)
     roots = (hidden,) if mode == "different" else (x, hidden) if mode == "multi" else (x,); decode._HELD_MX.async_eval(*roots)
     assert events == [(branch, hidden, weights) if mode == "plain" else roots]
+    if mode == "verify":
+        module = nn.Module().eval()
+        module.block_inject_weight = weights
+        module.input_mix_weight_down = nn.Identity()
+        module.input_mix_weight_down._unsloth_lane_verify_scopes = 1
+        module._unsloth_qwen4_decode_plan = SimpleNamespace(width = 8, streams = 2, fold = False)
+        module._unsloth_qwen4_fast_hc_plan = lambda root, fold: events.append((root, fold)) or root
+        forward = SimpleNamespace(_unsloth_qwen4_fast_hc_native = lambda *_: pytest.fail("missed verify read"))
+        assert decode._qwen4_fast_hc_read(forward, module, x) is x
+        assert events[-1][0] is x and events[-1][1] is None
 
 
 @pytest.mark.parametrize("after, pending", [(None, True), (0, True), (2, True), (2, False)])
@@ -47,6 +68,15 @@ def test_staged_prefix_fills_before_releasing_every_root(monkeypatch, after, pen
     for i in range(3):
         decode._submit(i, i + 10)
         assert events == (["fill", *((j, j + 10) for j in range(i + 1))] if pending and after and i + 1 >= after else [] if pending else [(j, j + 10) for j in range(i + 1)])
+    events, flag = [], [0]
+    fill = lambda: events.append(("fill", flag[0]))
+    fill.early, fill.ready = "lookup", "ple"
+    monkeypatch.setattr(decode.offload, "_awake", lambda: events.append("spin") or [None, flag, None, 0.0])
+    monkeypatch.setattr(mx, "async_eval", lambda *roots: events.append((roots, flag[0])))
+    monkeypatch.setattr(decode.offload, "STAGED_FILLS", SimpleNamespace(fills = [fill], held = [(1, 2)], plain_step = not pending))
+    decode.offload.read_staged()
+    assert events == [*(["spin"] if pending else []), ("fill", 0), *([(("lookup",), 1)] if pending else []),
+                      (("ple",), int(pending)), ((1, 2), int(pending))]
 
 
 def _model(kernel = 4):
@@ -1864,15 +1894,87 @@ def test_qwen4_hc_prefill_quantized_matches_mlx_vlm_bitwise(dtype, bits, group_s
         for n in (96, 97, 40)
     ]
     expected = [hc(x) for x in chunks]
-    calls = []
-    orig = decode._qwen4_hc_norm_inject
+    calls, fused = [], []
+    orig, up_mix = decode._qwen4_hc_norm_inject, decode._qwen4_hc_up_mix
     monkeypatch.setattr(decode, "_qwen4_hc_norm_inject", lambda *a, **kw: calls.append(1) or orig(*a, **kw))
+    monkeypatch.setattr(decode, "_qwen4_hc_up_mix", lambda *a: fused.append(a[1].shape[1]) or up_mix(*a))
     monkeypatch.setattr(decode, "_QWEN4_PREFILL_VERDICTS", {})
     with decode.fused_qwen4_prefill(hc):
         for x, reference in zip(chunks, expected):
             _assert_same(hc(x), reference)
     assert len(calls) == (3 if combine else 0)
     assert all(decode._QWEN4_PREFILL_VERDICTS.values()) and decode._QWEN4_PREFILL_VERDICTS
+    # Fused only past MLX's 128-tile split-K grid: 96 or 97 rows (two 64-row tiles) at a width over 4096.
+    wide = streams == 4 and streams * hidden_size > 4096 and _hc_up_mix_runs()
+    assert fused == ([96, 97] if wide else [])
+    assert len(decode._QWEN4_PREFILL_VERDICTS) == (2 if fused else 1)
+
+
+def _hc_up_mix_runs():
+    return nax.nax_available()
+
+
+def _hc_projections(bits = 8, group_size = 64, group = 2048, lowrank = 256, dtype = mx.bfloat16):
+    up = nn.QuantizedLinear(lowrank, 4 * group, bias = False, group_size = group_size, bits = bits)
+    down = nn.QuantizedLinear(4 * group, lowrank, bias = False, group_size = 64, bits = 8)
+    up.set_dtype(dtype)
+    down.set_dtype(dtype)
+    return up, down
+
+
+def test_qwen4_hc_up_mix_admits_only_calls_mlx_runs_unsplit_and_stock(monkeypatch):
+    up, down = _hc_projections()
+    rows = lambda n, batch = 1: mx.zeros((batch, n // batch, 4 * 2048), mx.bfloat16)
+    ok = lambda x, dtype = mx.bfloat16, streams = 4, group = 2048, down = down: decode._qwen4_hc_up_mix_ok(up, down, x, streams, group, dtype)
+    spec = (256, 8, 64) if _hc_up_mix_runs() else None
+    # 64 rows of an 8192-wide projection fit MLX's 128-tile split-K grid; 65 do not.
+    assert [ok(rows(64)), ok(rows(65)), ok(rows(2048))] == [None, spec, spec]
+    assert ok(rows(2048), streams = 2, group = 4096) is None
+    assert ok(rows(2048), mx.float16, down = _hc_projections(dtype = mx.float16)[1]) is None
+    assert ok(rows(65, batch = 65)) is None and ok(rows(130, batch = 65)) is None
+    if spec is None:
+        return
+    monkeypatch.setattr(up, "_unsloth_nax_int8_prefill_rows", 1, raising = False)
+    assert decode.prefill_route(up, 2048) == "int8" and ok(rows(2048)) is None
+    monkeypatch.delattr(up, "_unsloth_nax_int8_prefill_rows")
+    monkeypatch.setenv("UNSLOTH_MLX_NAX", "0")
+    assert ok(rows(2048)) is None
+    monkeypatch.delenv("UNSLOTH_MLX_NAX")
+    assert ok(rows(2048)) == spec
+    up.weight = up.weight.view(mx.int32)
+    assert ok(rows(2048)) is None
+    up.weight = up.weight.view(mx.uint32)
+    up.biases = up.biases[:, :-1]
+    assert ok(rows(2048)) is None
+
+
+@_needs_qwen4
+@pytest.mark.parametrize("bits, group_size", [(2, 32), (3, 64), (5, 128), (6, 64), (4, 32)])
+def test_qwen4_hc_up_mix_kernel_matches_projection_then_mix_bitwise(bits, group_size):
+    up, down = _hc_projections(bits, group_size, group = 1280)
+    normed = mx.random.normal((1, 97, 4 * 1280), key = mx.random.key(bits + 1)).astype(mx.bfloat16)
+    if not _hc_up_mix_runs():
+        pytest.skip("needs the NAX matmul")
+    assert decode._qwen4_hc_up_mix_ok(up, down, normed, 4, 1280, mx.bfloat16) == (256, bits, group_size)
+    x = mx.random.normal((1, 97, 256), key = mx.random.key(bits)).astype(mx.bfloat16)
+    fused, split = (decode._qwen4_hc_mix_up(up, x, normed, 4, 1280, None, fuse) for fuse in (True, False))
+    _equal(fused, split)
+
+
+@_needs_qwen4
+def test_qwen4_hc_up_mix_verdict_follows_the_up_projection_format(monkeypatch):
+    monkeypatch.setattr(decode, "_QWEN4_PREFILL_VERDICTS", {})
+    for bits, group_size in ((8, 64), (4, 32)):
+        hc = _qwen4_hc(True, streams = 4, lowrank = 256)
+        nn.quantize(hc, group_size = group_size, bits = bits, class_predicate = lambda path, m: path == "input_mix_weight_up")
+        nn.quantize(hc, group_size = 64, bits = 8, class_predicate = lambda path, m: isinstance(m, nn.Linear))
+        hc.eval()
+        x = mx.random.normal((1, 96, 4 * 1280), key = mx.random.key(bits)).astype(mx.bfloat16)
+        expected = hc(x)
+        with decode.fused_qwen4_prefill(hc):
+            _assert_same(hc(x), expected)
+    fused = {key[-1]: verdict for key, verdict in decode._QWEN4_PREFILL_VERDICTS.items() if key[-1] is not None}
+    assert fused == ({(256, 8, 64): True, (256, 4, 32): True} if _hc_up_mix_runs() else {})
 
 
 @_needs_qwen4
@@ -1955,7 +2057,8 @@ def test_qwen4_prefill_scope_steps_aside(reason, monkeypatch, caplog):
         for _ in range(2):
             _assert_same(hc(x), expected)
     assert patched == (reason in ("short", "differs", "wide", "sliced"))
-    assert ("differs from the version" in caplog.text) == (reason in ("body", "wrapped", "rebound"))
+    assert any("differs from the version" in r.getMessage() and not r.getMessage().startswith("mlx_lm.")
+               for r in caplog.records) == (reason in ("body", "wrapped", "rebound"))
     assert caplog.text.count("differs from mlx-vlm's") == (reason == "differs")
     assert type(hc) is cls
 
@@ -2043,14 +2146,18 @@ def test_qwen4_gdn_prefill_kernels_match_mlx_vlm_bitwise(dtype, activation, monk
             cf_ref, cf_got = cache_cls(2), cache_cls(2)
             yf_ref = mod(xf, cache = cf_ref)
             before = list(counts)
+            contract, = (c for spec, c in decode._GDN_PREFILL_SPECS
+                         if (spec.module, spec.cls_name) == (cls.__module__, cls.__name__))
+            fused = decode._resolved_bindings(contract, report = False) is not None
+            assert fused or cls.__module__.startswith("mlx_lm.")   # mlx-lm 0.31.x bodies predate the contracts
             with decode.fused_qwen4_prefill(mod):
-                assert hasattr(type(mod), "_unsloth_qwen4_prefill_native")
-                assert hasattr(type(mod.norm), "_unsloth_qwen4_prefill_native")
+                assert hasattr(type(mod), "_unsloth_qwen4_prefill_native") == fused
+                assert hasattr(type(mod.norm), "_unsloth_qwen4_prefill_native") == fused
                 yf_got = mod(xf, cache = cf_got)
                 yf_got2 = mod(xf, cache = cf_got)
             yf_ref2 = mod(xf, cache = cf_ref)
             mx.eval(yf_ref, yf_ref2, yf_got, yf_got2, cf_ref[0], cf_ref[1], cf_got[0], cf_got[1])
-            assert counts[0] >= before[0] + 2 and counts[1] >= before[1] + 2
+            assert (counts[0] >= before[0] + 2 and counts[1] >= before[1] + 2) == fused
             _assert_same((yf_got, yf_got2, cf_got[0], cf_got[1]), (yf_ref, yf_ref2, cf_ref[0], cf_ref[1]))
             assert type(mod) is cls
 
@@ -2207,7 +2314,8 @@ def test_qwen4_stream_mixer_declines_activations_past_threadgroup_memory(monkeyp
     assert decode._qwen4_stream_plan(_stream_read(combine = False, lowrank = 8160, hidden_size = 1536), None, False) is None
 
 
-@pytest.mark.skipif(mx.__version__ != "0.32.5" or not mx.metal.is_available() or decode.nax._gpu_generation() is None,
+@pytest.mark.skipif(mx.__version__ not in decode.nax.MLX_DISPATCH_VERSIONS or not mx.metal.is_available()
+                    or decode.nax._gpu_generation() is None,
                     reason = "requires the pinned MLX on a known GPU")
 def test_qwen4_stream_kernels_build_on_tensor_unit_gpus_without_fast_verify_hc(monkeypatch):
     cached = (decode._qwen4_stream_kernels, decode._qwen4_fast_hc_kernel, decode._qwen4_fast_hc_down)
@@ -2345,7 +2453,7 @@ def test_qwen4_decode_read_matches_mlx_vlm_bitwise(dtype, bits, group_size, lowr
 
 
 @_needs_qwen4
-@pytest.mark.skipif(mx.__version__ != "0.32.5", reason = "the ordered route pins MLX 0.32.5")
+@pytest.mark.skipif(mx.__version__ not in decode.nax.MLX_DISPATCH_VERSIONS, reason = "the ordered route pins MLX")
 @pytest.mark.parametrize("dtype, bits, group_size", [(mx.bfloat16, 4, 32), (mx.float16, 8, 64)])
 def test_qwen4_ordered_decode_projects_each_row_and_partial_tile_bitwise(dtype, bits, group_size):
     mx.random.seed(0)
@@ -2522,6 +2630,31 @@ def test_fast_qwen4_hc_rows_fold_and_final_mix(spec, combine, fold, rows, monkey
 
 
 @_needs_qwen4
+@pytest.mark.parametrize("staged", [False, True])
+def test_fast_qwen4_hc_attention_tail(monkeypatch, staged):
+    if not decode.nax.nax_available():
+        pytest.skip("requires Metal tensor units")
+    # The verify entry must open a staging window here, or the fold below is unreachable.
+    assert decode._staged_submit_window() or decode.mx.__version__ not in decode.nax.MLX_DISPATCH_VERSIONS
+    module = _stream_read(hidden_size = 2048, lowrank = 256, quant = (8, 64))
+    module.input_mix_weight_down._unsloth_lane_verify_scopes = 1
+    modules, events = [("attn_hyper_connection", module)], []
+    forward = qwen4._QWEN4_BATCH_INVARIANT_FORWARD
+    monkeypatch.setattr(decode, "_fast_verify_held", lambda model: True)
+    monkeypatch.setattr(decode, "_VERIFY_STATE", SimpleNamespace(lane = True, serving = True))
+    monkeypatch.setattr(decode.offload, "STAGED_FILLS", SimpleNamespace(plain_step = False, submit_after = int(staged)))
+    monkeypatch.setattr(decode, "_submit", lambda *args: events.append(args))
+    x, branch, weights = [mx.random.normal((1, 4, n)).astype(mx.bfloat16) for n in (8192, 2048, 4)]
+    with decode.fused_qwen4_decode(module, _modules = modules), decode.fast_qwen4_hc(module, _modules = modules):
+        read = module._unsloth_qwen4_fast_hc_plan
+        monkeypatch.setitem(vars(module), "_unsloth_qwen4_fast_hc_plan", lambda v, f: events.append(f) or read(v, f))
+        injected = forward._inject(branch, x, weights)
+        decode._HELD_MX.async_eval(injected)
+        _assert_same(forward._hyper_connection(module, injected), read(injected, None))
+        assert events == ([(branch, x, weights), (branch, weights, x)] if staged else [(injected,), None])
+
+
+@_needs_qwen4
 @_needs_fast_hc
 @pytest.mark.parametrize("batch,rows,streams", [(1, 1, 4), (1, 3, 4), (1, 3, 2), (4, 1, 2)])
 def test_fast_qwen4_hc_scope_owns_only_lane_calls(monkeypatch, batch, rows, streams):
@@ -2654,6 +2787,36 @@ def test_fast_qwen4_hc_wide_rows_fold_and_reverse(spec, combine, fold, rows, mon
             _equal(got[1], expected_hidden); _equal(rev[1][:, ::-1], got[1]); _equal(rev[2][:, ::-1], got[2])
             assert bool(mx.allclose(got[2].astype(mx.float32), 2 * mx.sigmoid(fp32(module.block_inject_weight, normed) / 4), atol = 0.008, rtol = 0.008).item())
             assert bool(mx.all((got[2] >= 0) & (got[2] <= 2)).item())
+
+
+@_needs_qwen4
+@_needs_wide_hc
+def test_fast_qwen4_hc_wide_up_keeps_batch_rows(monkeypatch):
+    module = _stream_read(hidden_size = 2048, lowrank = 256, down = (8, 64), up = (8, 64), inject = (8, 64))
+    norm, up = decode._qwen4_wide_hc_kernels()
+    calls = []
+
+    def compare_up(**options):
+        simdgroups = dict(options["template"])["NSG"]
+        calls.append(simdgroups)
+        actual = up(**options)
+        template = [(name, 8 if name == "NSG" else value) for name, value in options["template"]]
+        baseline = up(**dict(options, template = template, threadgroup = (256, 1, 1)))
+        _assert_same(actual, baseline)
+        return actual
+
+    monkeypatch.setattr(decode, "_qwen4_wide_hc_kernels", lambda: (norm, compare_up))
+    monkeypatch.setattr(decode, "_QWEN4_SG_HC_ROWS", ())
+    monkeypatch.setattr(decode, "_QWEN4_FAST_HC_VERDICTS", {})
+    with decode.fused_qwen4_decode(module, _modules = [("mlp_hyper_connection", module)]):
+        launch = decode._qwen4_fast_hc_plan(module)
+        for width in (5, 6, 8):
+            x, branch, gates = [mx.random.normal((4, width, size), key = mx.random.key(size + width)).astype(mx.bfloat16)
+                                for size in (8192, 2048, 4)]
+            got = launch(x, (branch, gates, x))
+            reverse = launch(x[::-1, ::-1], (branch[::-1, ::-1], gates[::-1, ::-1], x[::-1, ::-1]))
+            _assert_same(got, tuple(value[::-1, ::-1] for value in reverse))
+    assert calls == [8, 8, 16, 16, 16, 16]
 
 
 @_needs_qwen4
@@ -3044,7 +3207,7 @@ def test_padded_row_decode_matches_the_gather_fallback_bitwise(heads, kv_heads, 
     with decode.exact_padded_row_decode(_text_model(True)):
         gathers.clear()
         out = native._qwen3_5_left_padded_attention(queries, keys, values, cache = cache, scale = dim ** -0.5, mask = None)
-    assert not gathers
+    assert bool(gathers) == (heads // kv_heads > decode._vector_rows_limit())   # past it, the ragged kernel serves
     _equal(out, stock)
 
 
@@ -3353,3 +3516,1093 @@ def test_folded_lane_projection_matches_separate_preparation(monkeypatch):
             _equal(m.lane_qmm(x, *weights[0], group, 8), stock[0])
         assert m._LANE_FOLD_VERDICTS[(rows, (64, 96), 1024, group, mx.bfloat16, 1024 // group)] is ((rows, group) != bad)
         assert calls.count((rows, group)) == (2 if (rows, group) == bad else 3)
+
+
+def _inkling2_loop_model(hidden = 128, normalize_values = True):
+    ink = pytest.importorskip("mlx_vlm.models.inkling2.language", reason = "mlx-vlm < 0.8.1 has no Inkling 2")
+    mx.random.seed(17)
+    cfg = ink.TextConfig(
+        model_type = "inkling2_loop", vocab_size = 64, unpadded_vocab_size = 64, hidden_size = hidden,
+        num_hidden_layers = 6, num_attention_heads = 4, num_key_value_heads = 2, head_dim = hidden // 4,
+        swa_num_attention_heads = 4, swa_num_key_value_heads = 2, swa_head_dim = hidden // 4,
+        intermediate_size = hidden // 2, n_routed_experts = 4, num_experts_per_tok = 2,
+        sliding_window_size = 16, local_layer_ids = [0, 1, 2, 3, 4],
+        n_layers_per_attn_res_block = 2, attn_res_normalize_values = normalize_values,
+        loop_config = {"core_start": 2, "core_end": 4, "num_passes": 3, "gate_rank": 16},
+    )
+    model = ink.TextModel(cfg)
+    model.set_dtype(mx.bfloat16)
+    for _, module in model.named_modules():
+        if isinstance(module, ink.AttentionResidual):
+            module.query = (mx.random.normal(module.query.shape) * 0.5).astype(mx.float32)
+        elif isinstance(module, nn.RMSNorm) and isinstance(module.get("weight"), mx.array):
+            module.weight = (mx.random.normal(module.weight.shape) * 0.25 + 1.0).astype(mx.bfloat16)
+    model.eval()
+    mx.eval(model.parameters())
+    return ink, cfg, model
+
+
+def test_exact_inkling2_attn_res_matches_stock_and_fuses_via_inference_scopes(monkeypatch):
+    ink, cfg, model = _inkling2_loop_model(hidden = 256, normalize_values = True)
+    ids_b2 = mx.array([[1, 5], [3, 7]], mx.int32)
+    ids_t1, ids_t4 = mx.array([[4]], mx.int32), mx.array([[2, 6, 8, 10]], mx.int32)
+    ref_b2, ref_caps = model(ids_b2, capture_layer_ids = [0, 4, len(model.layer_indices)])
+    ref_t1, ref_t4 = model(ids_t1), model(ids_t4)
+    mx.eval(ref_b2, ref_caps, ref_t1, ref_t4)
+    monkeypatch.setattr(decode, "_ATTN_RES_VERIFIED", {})
+    seen = []
+    orig_launch = decode._attn_res_launch
+    monkeypatch.setattr(decode, "_attn_res_launch", lambda *a, **k: seen.append(a[4] is not None) or orig_launch(*a, **k))
+    with decode.inference_scopes(model):
+        got_b2, got_caps = model(ids_b2, capture_layer_ids = [0, 4, len(model.layer_indices)])
+        got_t4 = model(ids_t4)
+        mx.eval(got_b2, got_caps, got_t4)
+        seen.clear()  # verdicts are cached: count only launches from real calls
+        got_t1 = model(ids_t1)
+        mx.eval(got_t1)
+    _equal(got_b2, ref_b2); _equal(got_t1, ref_t1); _equal(got_t4, ref_t4)
+    assert len(got_caps) == len(ref_caps)
+    for g, r in zip(got_caps, ref_caps): _equal(g, r)
+    assert not bool(mx.array_equal(got_b2[0], got_b2[1]).item())
+    assert not bool(mx.array_equal(got_b2[:, 0], got_b2[:, -1]).item())
+    assert seen.count(True) > 0 and seen.count(False) > 0
+    assert decode._ATTN_RES_VERIFIED and all(decode._ATTN_RES_VERIFIED.values())
+    for normalize_values, p_dtype, n_blocks in [(False, mx.float32, 0), (True, mx.float16, 4), (False, mx.bfloat16, 5)]:
+        ar = ink.AttentionResidual(cfg, 1)
+        ar.normalize_values = normalize_values
+        ar.query = mx.random.normal((1, 256)).astype(mx.float32)
+        ar.eval()
+        blks = [mx.random.normal((1, 2, 512)).astype(mx.bfloat16)[..., ::2] for _ in range(n_blocks)]
+        part = mx.random.normal((1, 2, 256)).astype(p_dtype)
+        ref = ar(blks, part)
+        before = len(decode._ATTN_RES_VERIFIED)
+        with decode.exact_inkling2_attn_res(ar):
+            got = ar(blks, part)
+        mx.eval(ref, got); _equal(got, ref)
+        assert len(decode._ATTN_RES_VERIFIED) == before + 1
+    assert all(decode._ATTN_RES_VERIFIED.values())
+    caches = [ink.LanguageModel.make_cache(SimpleNamespace(config = cfg, model = model)) for _ in range(2)]
+    for entry in caches[0] + caches[1]: entry[1].left_padding = mx.array([1])
+    run = lambda c: [model(ids_t4, cache = c), model(mx.array([[3, 9]], mx.int32), cache = c, speculative_verify = True)]
+    ref_c = run(caches[0])
+    with decode.inference_scopes(model):
+        got_c = run(caches[1])
+    for g, r in zip(got_c, ref_c): _equal(g, r)
+
+
+def test_exact_inkling2_attn_res_state_limit_and_gemv_boundary(monkeypatch):
+    ink = pytest.importorskip("mlx_vlm.models.inkling2.language", reason = "mlx-vlm < 0.8.1 has no Inkling 2")
+    limit, H = decode._ATTN_RES_MAX_STATES, 2304
+    edge = H // (16 * limit)
+    monkeypatch.setattr(decode, "_ATTN_RES_VERIFIED", {})
+    launched = []
+    orig_launch = decode._attn_res_launch
+    monkeypatch.setattr(decode, "_attn_res_launch", lambda *a, **k: launched.append(len(a[0]) + 1) or orig_launch(*a, **k))
+    ar = ink.AttentionResidual(SimpleNamespace(hidden_size = H, attn_res_normalize_values = False), 1)
+    ar.eval()
+    for seed, (count, rows) in enumerate([(limit, edge), (limit, 2), (limit, edge), (limit + 1, 1), (limit, edge + 1)]):
+        mx.random.seed(seed)
+        ar.query = mx.random.normal((H,))
+        blks = [mx.random.normal((1, rows, H)).astype(mx.bfloat16) for _ in range(count - 1)]
+        part = mx.random.normal((1, rows, H)) * 4.0
+        ref = ar(blks, part)
+        with decode.exact_inkling2_attn_res(ar):
+            got = ar(blks, part)
+        mx.eval(ref, got); _equal(got, ref)
+    wide = ink.AttentionResidual(SimpleNamespace(hidden_size = 2 * H, attn_res_normalize_values = False), 1)
+    wide.eval()
+    with decode.exact_inkling2_attn_res(wide):
+        mx.eval(wide([], mx.ones((1, 1, 2 * H))))
+    assert launched == [limit] * 4 and list(decode._ATTN_RES_VERIFIED.values()) == [True]
+
+
+def test_exact_inkling2_attn_res_edge_cases_and_fallbacks(monkeypatch):
+    ink, _, model = _inkling2_loop_model(hidden = 256)
+    layer = model.layers[1]
+    x = mx.random.normal((1, 3, 256)).astype(mx.bfloat16)
+    blks = [mx.random.normal((1, 3, 256)).astype(mx.bfloat16)]
+    ref = layer(x, list(blks))
+    mx.eval(ref)
+    half = lambda *a, _f = mx.fast.rms_norm: _f(*a) * 0.5
+    with monkeypatch.context() as mp:
+        mp.setattr(mx.fast, "rms_norm", half); ref_half = layer(x, list(blks)); mx.eval(ref_half)
+    monkeypatch.setenv("UNSLOTH_MLX_INKLING2_ATTN_RES", "0")
+    with decode.exact_inkling2_attn_res(layer):
+        assert type(layer) is ink.DecoderLayer and type(layer.mlp_input) is ink.AttentionResidual
+    monkeypatch.setenv("UNSLOTH_MLX_INKLING2_ATTN_RES", "1")
+    with pytest.raises(RuntimeError):
+        with decode.exact_inkling2_attn_res(layer):
+            with decode.exact_inkling2_attn_res(layer):
+                assert layer._unsloth_attn_res_scopes == 2
+                raise RuntimeError("boom")
+    assert type(layer) is ink.DecoderLayer and "_unsloth_attn_res_scopes" not in vars(layer)
+    assert type(layer.mlp_input) is ink.AttentionResidual and "_unsloth_attn_res_scopes" not in vars(layer.mlp_input)
+    outer, inner = decode.exact_inkling2_attn_res(layer), decode.exact_inkling2_attn_res(layer)
+    outer.__enter__(); inner.__enter__(); inner.__exit__(None, None, None)
+    assert type(layer) is not ink.DecoderLayer and layer._unsloth_attn_res_scopes == 1
+    outer.__exit__(None, None, None)
+    class _Replacement(ink.DecoderLayer): pass
+    outer, inner = decode.exact_inkling2_attn_res(layer), decode.exact_inkling2_attn_res(layer)
+    outer.__enter__(); layer.__class__ = _Replacement; inner.__enter__()
+    outer.__exit__(None, None, None); inner.__exit__(None, None, None)
+    assert type(layer) is _Replacement and not any(k.startswith("_unsloth_attn_res") for k in vars(layer))
+    layer.__class__ = ink.DecoderLayer
+    with monkeypatch.context() as mp:
+        mp.setitem(decode._INKLING2_ATTN_RES_CONTRACT[decode._INKLING2_LANGUAGE], "_attention_residual", "0" * 16)
+        with decode.exact_inkling2_attn_res(layer):
+            assert type(layer) is ink.DecoderLayer and type(layer.mlp_input) is ink.AttentionResidual
+    with decode.exact_inkling2_attn_res(layer):
+        layer.train()
+        called = []
+        orig_launch = decode._attn_res_launch
+        with monkeypatch.context() as mp:
+            mp.setattr(decode, "_attn_res_launch", lambda *a, **k: called.append(a[4] is not None) or orig_launch(*a, **k))
+            _equal(layer(x, list(blks)), ref); assert called == []
+            for sub in (layer.attention_input, layer.input_layernorm, layer.mlp_input, layer.post_attention_layernorm):
+                sub.eval()
+            _equal(layer(x, list(blks)), ref); assert not any(called)
+        layer.eval()
+        for attr in ("input_layernorm", "post_attention_layernorm", "attention_input", "mlp_input"):
+            orig_sub = getattr(layer, attr)
+            hits = []
+            base_sub = ink.AttentionResidual if isinstance(orig_sub, ink.AttentionResidual) else nn.RMSNorm
+            class _Wrapped(base_sub):
+                def __init__(self, _o = orig_sub):
+                    nn.Module.__init__(self)
+                    for k, v in _o.items(): self[k] = v
+                    for k, v in vars(_o).items():
+                        if k not in ("_unsloth_attn_res_scopes",): setattr(self, k, v)
+                def __call__(self, *a, _o = orig_sub, _h = hits, **k):
+                    _h.append(1); return _o(*a, **k)
+            setattr(layer, attr, _Wrapped())
+            try:
+                _equal(layer(x, list(blks)), ref); assert hits == [1]
+            finally:
+                setattr(layer, attr, orig_sub)
+        for target_mod, name in [(ink, "_attention_residual"), (ink, "_cache_padding_mask"), (nn.RMSNorm, "__call__"),
+                                 (ink.AttentionResidual, "__call__"), (ink.DecoderLayer, "__call__"),
+                                 (type(layer.mlp_input), "__call__")]:
+            orig_fn = getattr(target_mod, name); hits = []
+            with monkeypatch.context() as mp:
+                mp.setattr(target_mod, name, lambda *a, _f = orig_fn, _h = hits, **k: _h.append(1) or _f(*a, **k))
+                _equal(layer(x, list(blks)), ref); assert hits
+        with monkeypatch.context() as mp:
+            mp.setattr(mx.fast, "rms_norm", half); _equal(layer(x, list(blks)), ref_half)
+        with monkeypatch.context() as mp:
+            mp.setitem(layer, "input_layernorm", 0)
+            with pytest.raises(TypeError, match = "not callable"):
+                layer(x, list(blks))
+        with monkeypatch.context() as mp:
+            mp.setattr(decode, "_ATTN_RES_VERIFIED", {})
+            compiled = mx.compile(lambda inp, b0: layer(inp, [b0]))
+            _equal(compiled(x, blks[0]), ref)
+            assert decode._ATTN_RES_VERIFIED and all(decode._ATTN_RES_VERIFIED.values())
+            _equal(compiled(x, blks[0]), ref)
+        with monkeypatch.context() as mp:
+            mp.setattr(decode, "_ATTN_RES_VERIFIED", {})
+            mp.setattr(decode, "_attn_res_launch", lambda *a, **k: mx.full((*a[1].shape[:-1], a[1].shape[-1]) if a[4] is not None else (*a[1].shape[:-1], 1, a[1].shape[-1]), float("nan"), a[6]))
+            _equal(layer(x, list(blks)), ref)
+            assert decode._ATTN_RES_VERIFIED and not any(decode._ATTN_RES_VERIFIED.values())
+    with monkeypatch.context() as mp:
+        mp.setattr(mx.fast, "rms_norm", half)
+        with decode.exact_inkling2_attn_res(layer):
+            _equal(layer(x, list(blks)), ref_half)
+
+
+def _inkling2_mc_model(hidden = 256, gate_rank = 16):
+    ink = pytest.importorskip("mlx_vlm.models.inkling2.language", reason = "mlx-vlm < 0.8.1 has no Inkling 2")
+    mx.random.seed(23)
+    cfg = ink.TextConfig(
+        model_type = "inkling2_loop", vocab_size = 64, unpadded_vocab_size = 64, hidden_size = hidden,
+        num_hidden_layers = 6, num_attention_heads = 4, num_key_value_heads = 2, head_dim = hidden // 4,
+        swa_num_attention_heads = 4, swa_num_key_value_heads = 2, swa_head_dim = hidden // 4,
+        intermediate_size = hidden // 2, n_routed_experts = 4, num_experts_per_tok = 2,
+        sliding_window_size = 16, local_layer_ids = [0, 1, 2, 4],
+        n_layers_per_attn_res_block = 2, attn_res_normalize_values = True,
+        loop_config = {"core_start": 2, "core_end": 4, "num_passes": 3, "gate_rank": gate_rank},
+    )
+    model = ink.TextModel(cfg)
+    model.set_dtype(mx.bfloat16)
+    model.message_queries = (mx.random.normal(model.message_queries.shape) * 0.5).astype(mx.float32)
+    for path, module in model.named_modules():
+        if isinstance(module, ink.AttentionResidual):
+            module.query = (mx.random.normal(module.query.shape) * 0.5).astype(mx.float32)
+        elif isinstance(module, nn.RMSNorm) and isinstance(module.get("weight"), mx.array):
+            module.weight = (mx.random.normal(module.weight.shape) * 0.25 + 1.0).astype(mx.bfloat16)
+        elif isinstance(module, ink.MessageController):
+            dw = (mx.random.normal((2, hidden, gate_rank)) * 0.2).astype(mx.bfloat16).transpose(2, 0, 1).reshape(gate_rank, -1)
+            gates = (mx.random.normal((gate_rank, 2 * hidden)) * 0.2).astype(mx.bfloat16)
+            if "layers.2." in path:
+                module.down_weight = dw
+                module.forget_weight = mx.contiguous(gates[:, hidden:].T)
+                module.gain_weight = mx.contiguous(gates[:, :hidden].T)
+            else:
+                module.down_weight = mx.contiguous(dw)
+                module.forget_weight = gates[:, hidden:].T
+                module.gain_weight = gates[:, :hidden].T
+    model.eval()
+    mx.eval(model.parameters())
+    return ink, cfg, model
+
+
+def test_exact_inkling2_message_controller_matches_stock_and_composes(monkeypatch):
+    ink, cfg, model = _inkling2_mc_model(hidden = 256, gate_rank = 16)
+    ids_t1, ids_t4 = mx.array([[4]], mx.int32), mx.array([[2, 6, 8, 10]], mx.int32)
+    ids_b2 = mx.array([[1, 5], [3, 7]], mx.int32)
+    ref_t1, ref_t4 = model(ids_t1), model(ids_t4)
+    ref_b2, ref_caps = model(ids_b2, capture_layer_ids = [2, 4, len(model.layer_indices)])
+    mx.eval(ref_t1, ref_t4, ref_b2, ref_caps)
+    monkeypatch.setattr(decode, "_MC_T1_VERIFIED", {})
+    monkeypatch.setattr(decode, "_MC_PRE_POST_VERIFIED", {})
+    seen_t1, seen_pp, seen_ar = [], [], []
+    def count(launch, seen):
+        def counted(*args):
+            seen.append((len(args[0]), args[5] is not None, args[8]))
+            return launch(*args)
+        return counted
+    monkeypatch.setattr(decode, "_mc_t1_launch", count(decode._mc_t1_launch, seen_t1))
+    monkeypatch.setattr(decode, "_mc_pre_post_launch", count(decode._mc_pre_post_launch, seen_pp))
+    launch_ar = decode._attn_res_launch
+    monkeypatch.setattr(decode, "_attn_res_launch", lambda *a: seen_ar.append(a[4] is not None) or launch_ar(*a))
+    with decode.inference_scopes(model):
+        mx.eval(model(ids_t1), model(ids_t4))
+        for ids, ref, seen in ((ids_t1, ref_t1, seen_t1), (ids_t4, ref_t4, seen_pp), (ids_b2, ref_b2, seen_pp)):
+            seen.clear()
+            if ids is ids_b2:
+                got, caps = model(ids, capture_layer_ids = [2, 4, len(model.layer_indices)])
+                for g, r in zip(caps, ref_caps): _equal(g, r)
+            else:
+                got = model(ids)
+            _equal(got, ref)
+            assert {(3, True, True), (3, True, False), (1, True, True)} <= set(seen)
+    assert not mx.array_equal(ref_b2[0], ref_b2[1]).item()
+    assert not mx.array_equal(ref_b2[:, 0], ref_b2[:, -1]).item()
+    assert decode._MC_T1_VERIFIED and all(decode._MC_T1_VERIFIED.values())
+    assert decode._MC_PRE_POST_VERIFIED and all(decode._MC_PRE_POST_VERIFIED.values())
+    layer, held = model.layers[2], ("_unsloth_attn_res", "_unsloth_mc_")
+    scopes = (decode.exact_inkling2_attn_res, decode.exact_inkling2_message_controller)
+    x, block = (mx.random.normal((1, 1, 256)).astype(mx.bfloat16) for _ in range(2))
+    messages = mx.random.normal((1, 1, 4, 256))
+    refs = [layer(x, [block], messages=m, speculative_verify=True) for m in (None, messages)]
+    verify_args = []
+    mlp_call = type(layer.mlp).__call__
+    def record_verify(self, *args, **kwargs):
+        verify_args.append(kwargs.get("speculative_verify"))
+        return mlp_call(self, *args, **kwargs)
+    monkeypatch.setattr(type(layer.mlp), "__call__", record_verify)
+    for first, second in (scopes, scopes[::-1]):
+        a, b, b2 = first(model), second(model), second(model)
+        a.__enter__(); b.__enter__(); b.__exit__(None, None, None)
+        for scope in (first, second):
+            controller = scope is scopes[1]
+            m = messages if controller else None
+            mx.eval(layer(x, [block], messages=m))
+            seen_t1.clear(); seen_ar.clear(); verify_args.clear()
+            _equal(layer(x, [block], messages=m, speculative_verify=True), refs[controller])
+            assert verify_args == [True]
+            assert type(layer) is not ink.DecoderLayer
+            assert ((3, True, True) in seen_t1 if scope is scopes[1] else True in seen_ar)
+            if scope is first:
+                b2.__enter__(); a.__exit__(None, None, None)
+        b2.__exit__(None, None, None)
+        assert type(layer) is ink.DecoderLayer and not any(k.startswith(held) for k in vars(layer))
+        class _Swap(ink.DecoderLayer): pass
+        for replacement in (ink.DecoderLayer, _Swap):
+            with first(model):
+                layer.__class__ = replacement
+                with second(model):
+                    assert type(layer) is replacement
+                    assert ("_unsloth_mc_ctx" if second is scopes[1] else "_unsloth_attn_res_ctx") not in vars(layer)
+            assert type(layer) is replacement and not any(k.startswith(held) for k in vars(layer))
+            layer.__class__ = ink.DecoderLayer
+    with monkeypatch.context() as mp:
+        mp.setenv("UNSLOTH_MLX_INKLING2_ATTN_RES", "0")
+        seen_t1.clear()
+        with decode.inference_scopes(model):
+            _equal(model(ids_t1), ref_t1)
+        assert seen_t1
+
+
+def test_exact_inkling2_message_controller_single_row_layouts(monkeypatch):
+    ink = pytest.importorskip("mlx_vlm.models.inkling2.language", reason = "mlx-vlm < 0.8.1 has no Inkling 2")
+    seen = []
+    for name in ("_mc_t1_launch", "_mc_pre_post_launch"):
+        launch = getattr(decode, name)
+        monkeypatch.setattr(decode, name, lambda *a, n=name, f=launch: seen.append(n) or f(*a))
+    for hidden, rank in ((256, 32), (248, 32), (96, 8), (256, 4)):
+        cfg = SimpleNamespace(loop_config = SimpleNamespace(gate_rank = rank), hidden_size = hidden, rms_norm_eps = 1e-6)
+        mc = ink.MessageController(cfg).eval()
+        for dtype in (mx.bfloat16, mx.float16):
+            def weight(shape):
+                return (mx.random.normal(shape) * 0.2).astype(dtype)
+            dw = weight((rank, 2 * hidden))
+            wide = weight((hidden, 2 * rank))
+            col = weight((rank, 2 * hidden))[:, :hidden].T
+            row, padded, strided = mx.contiguous(col), wide[:, :rank], wide[:, ::2]
+            mx.eval(dw, col, row, padded, strided)
+            x, m = (mx.random.normal((1, 3, 2 * hidden))[..., i::2] for i in (0, 1))
+            mc.down_weight = dw
+            with decode.exact_inkling2_message_controller(mc):
+                for fw, gw, admit in ((row, row, True), (col, col, True), (col, row, False), (row, col, False),
+                                      (padded, padded, False), (strided, strided, False)):
+                    mc.forget_weight, mc.gain_weight = fw, gw
+                    for rows in (1, 3):
+                        xx, mm = x[:, :rows], m[:, :rows]
+                        ref = ink.MessageController.__call__(mc, xx, mm)
+                        mx.eval(mc(xx, mm))
+                        seen.clear()
+                        _equal(mc(xx, mm), ref)
+                        expect_t1 = admit and rows == 1 and (hidden, rank) == (256, 32)
+                        assert seen == ["_mc_t1_launch" if expect_t1 else "_mc_pre_post_launch"]
+                if (hidden, rank) == (256, 32):
+                    other = weight((rank, hidden)).T
+                    mx.eval(other)
+                    mc.forget_weight, mc.gain_weight = col, other
+                    xx, mm = x[:, :1], m[:, :1]
+                    mx.eval(mc(xx, mm))
+                    other[:] = row
+                    mx.eval(other)
+                    seen.clear()
+                    _equal(mc(xx, mm), ink.MessageController.__call__(mc, xx, mm))
+                    assert seen == ["_mc_pre_post_launch"]
+            if (hidden, rank) != (256, 32):
+                break
+
+
+def test_exact_inkling2_message_controller_reuses_graph_with_updated_weight(monkeypatch):
+    ink, _, model = _inkling2_mc_model()
+    mc = model.layers[2].controllers["attn"]
+    x, m = mx.random.normal((1, 1, 256)), mx.random.normal((1, 1, 256))
+    fields, parameters = set(vars(mc)), set(mc)
+    builds, calls = [], []
+    kernel, launch = decode._mc_t1_down_kernel, decode._mc_t1_launch
+    monkeypatch.setattr(decode, "_mc_t1_down_kernel", lambda *a: builds.append(1) or kernel(*a))
+    monkeypatch.setattr(decode, "_mc_t1_launch", lambda *a: calls.append(1) or launch(*a))
+    decode._mc_t1_compiled.cache_clear()
+    with decode.exact_inkling2_message_controller(mc):
+        with decode.exact_inkling2_message_controller(mc):
+            before = mc(x, m)
+            mx.eval(before)
+            assert builds and calls
+        gate = mc.gain_weight
+        strides = memoryview(gate).strides
+        gate[:] = -gate
+        mx.eval(gate)
+        assert mc.gain_weight is gate and memoryview(gate).strides == strides
+        ref = ink.MessageController.__call__(mc, x, m)
+        assert not mx.array_equal(before, ref).item()
+        calls.clear()
+        builds.clear()
+        for _ in range(2):
+            _equal(mc(x, m), ref)
+        assert calls == [1, 1] and builds == []
+    assert "_unsloth_mc_layout" not in vars(mc)
+    assert set(vars(mc)) == fields and set(mc) == parameters
+
+
+def test_exact_inkling2_message_controller_compiled_weight_inputs(monkeypatch):
+    ink, _, model = _inkling2_mc_model()
+    mc = model.layers[2].controllers["attn"]
+    x, m = mx.random.normal((1, 1, 256)), mx.random.normal((1, 1, 256))
+    weights = mc.down_weight, mc.forget_weight, mc.gain_weight
+    def call(x, m, dw, fw, gw):
+        with monkeypatch.context() as mp:
+            for name, w in zip(("down_weight", "forget_weight", "gain_weight"), (dw, fw, gw)):
+                mp.setitem(mc, name, w)
+            return mc(x, m)
+    ref = mx.compile(call)(x, m, *weights)
+    with decode.exact_inkling2_message_controller(mc):
+        mx.eval(mc(x, m))
+        monkeypatch.setattr(decode, "_mc_matrix_order", lambda *a: pytest.fail("inspected an opaque weight"))
+        _equal(mx.compile(lambda *args: call(*args))(x, m, *weights), ref)
+        lazy = weights[1] + 1
+        _equal(call(x, m, weights[0], lazy, weights[2]),
+               ink.MessageController.__call__(SimpleNamespace(down_weight=weights[0], forget_weight=lazy,
+                                                             gain_weight=weights[2], eps=mc.eps), x, m))
+
+
+def test_exact_inkling2_message_controller_edge_cases_and_fallbacks(monkeypatch):
+    ink, _, model = _inkling2_mc_model(hidden = 256, gate_rank = 16)
+    sl_layer, gl_layer = model.layers[2], model.layers[3]
+    x = mx.random.normal((1, 3, 256)).astype(mx.bfloat16)
+    x1 = x[:, :1, :]
+    blks = [mx.random.normal((1, 3, 256)).astype(mx.bfloat16)]
+    blks1 = [b[:, :1, :] for b in blks]
+    msgs = mx.random.normal((1, 3, 4, 256)).astype(mx.float32)
+    msgs1 = msgs[:, :1, :, :]
+    ref_sl, ref_sl1 = sl_layer(x, list(blks), messages = msgs), sl_layer(x1, list(blks1), messages = msgs1)
+    ref_gl = gl_layer(x, list(blks), messages = msgs)
+    mx.eval(ref_sl, ref_sl1, ref_gl)
+    half = lambda *a, _f = mx.fast.rms_norm: _f(*a) * 0.5
+    with monkeypatch.context() as mp:
+        mp.setattr(mx.fast, "rms_norm", half); ref_half = sl_layer(x, list(blks), messages = msgs); mx.eval(ref_half)
+    monkeypatch.setenv("UNSLOTH_MLX_INKLING2_MESSAGE_CTRL", "0")
+    with decode.exact_inkling2_message_controller(sl_layer):
+        assert type(sl_layer) is ink.DecoderLayer and type(sl_layer.controllers["attn"]) is ink.MessageController
+    monkeypatch.setenv("UNSLOTH_MLX_INKLING2_MESSAGE_CTRL", "1")
+    with pytest.raises(RuntimeError):
+        with decode.exact_inkling2_message_controller(sl_layer):
+            with decode.exact_inkling2_message_controller(sl_layer):
+                assert sl_layer._unsloth_mc_scopes == 2
+                raise RuntimeError("boom")
+    assert type(sl_layer) is ink.DecoderLayer and "_unsloth_mc_scopes" not in vars(sl_layer)
+    assert type(sl_layer.controllers["mlp"]) is ink.MessageController and "_unsloth_mc_scopes" not in vars(sl_layer.controllers["mlp"])
+    with decode.exact_inkling2_message_controller(sl_layer), decode.exact_inkling2_message_controller(gl_layer):
+        sl_layer.train()
+        called = []
+        orig_pp, orig_t1 = decode._mc_pre_post_launch, decode._mc_t1_launch
+        with monkeypatch.context() as mp:
+            mp.setattr(decode, "_mc_pre_post_launch", lambda *a, **k: called.append(a[5] is not None) or orig_pp(*a, **k))
+            mp.setattr(decode, "_mc_t1_launch", lambda *a, **k: called.append(a[5] is not None) or orig_t1(*a, **k))
+            _equal(sl_layer(x, list(blks), messages = msgs), ref_sl); assert called == []
+            for sub in (*sl_layer.controllers.values(), sl_layer.input_layernorm, sl_layer.post_attention_layernorm):
+                sub.eval()
+            _equal(sl_layer(x, list(blks), messages = msgs), ref_sl); assert not any(called)
+        sl_layer.eval()
+        for key in ("k", "mlp"):
+            orig_c = sl_layer.controllers[key]; hits = []
+            class _WrappedMC(ink.MessageController):
+                def __init__(self, _o = orig_c):
+                    nn.Module.__init__(self)
+                    for k, v in _o.items(): self[k] = v
+                    for k, v in vars(_o).items():
+                        if not k.startswith("_unsloth_mc_"): setattr(self, k, v)
+                def __call__(self, *a, _o = orig_c, _h = hits, **k):
+                    _h.append(1); return _o(*a, **k)
+            sl_layer.controllers[key] = _WrappedMC()
+            try:
+                _equal(sl_layer(x, list(blks), messages = msgs), ref_sl); assert hits == [1]
+            finally:
+                sl_layer.controllers[key] = orig_c
+        for lyr, attr, ref_out in [(sl_layer, "input_layernorm", ref_sl), (sl_layer, "post_attention_layernorm", ref_sl), (gl_layer, "q_input_layernorm", ref_gl)]:
+            orig_n = getattr(lyr, attr); hits = []
+            class _WrappedNorm(nn.RMSNorm):
+                def __init__(self, _o = orig_n):
+                    nn.Module.__init__(self)
+                    for k, v in _o.items(): self[k] = v
+                    for k, v in vars(_o).items(): setattr(self, k, v)
+                def __call__(self, *a, _o = orig_n, _h = hits, **k):
+                    _h.append(1); return _o(*a, **k)
+            setattr(lyr, attr, _WrappedNorm())
+            try:
+                _equal(lyr(x, list(blks), messages = msgs), ref_out); assert hits
+            finally:
+                setattr(lyr, attr, orig_n)
+        for target_mod, name in [(ink.MessageController, "__call__"), (ink, "_cache_padding_mask"), (nn.RMSNorm, "__call__"),
+                                 (ink.DecoderLayer, "__call__"), (type(sl_layer.controllers["attn"]), "__call__")]:
+            orig_fn = getattr(target_mod, name); hits = []
+            with monkeypatch.context() as mp:
+                mp.setattr(target_mod, name, lambda *a, _f = orig_fn, _h = hits, **k: _h.append(1) or _f(*a, **k))
+                _equal(sl_layer(x, list(blks), messages = msgs), ref_sl); assert hits
+        with monkeypatch.context() as mp:
+            mp.setattr(mx.fast, "rms_norm", half); _equal(sl_layer(x, list(blks), messages = msgs), ref_half)
+        with monkeypatch.context() as mp:
+            mp.setitem(sl_layer, "input_layernorm", 0)
+            with pytest.raises(TypeError, match = "not callable"):
+                sl_layer(x, list(blks), messages = msgs)
+        with monkeypatch.context() as mp:
+            mp.setattr(decode, "_MC_PRE_POST_VERIFIED", {})
+            compiled = mx.compile(lambda inp, b0, ms: sl_layer(inp, [b0], messages = ms))
+            _equal(compiled(x, blks[0], msgs), ref_sl)
+            assert decode._MC_PRE_POST_VERIFIED and all(decode._MC_PRE_POST_VERIFIED.values())
+            _equal(compiled(x, blks[0], msgs), ref_sl)
+        with monkeypatch.context() as mp:
+            mp.setattr(decode, "_MC_PRE_POST_VERIFIED", {})
+            mp.setattr(decode, "_MC_T1_VERIFIED", {})
+            mp.setattr(decode, "_mc_pre_post_launch", lambda *a, **k: [mx.full(xi.shape, float("nan"), a[7]) for xi in a[1]])
+            mp.setattr(decode, "_mc_t1_launch", lambda *a, **k: [mx.full(xi.shape, float("nan"), a[7]) for xi in a[1]])
+            _equal(sl_layer(x, list(blks), messages = msgs), ref_sl)
+            _equal(sl_layer(x1, list(blks1), messages = msgs1), ref_sl1)
+            assert decode._MC_PRE_POST_VERIFIED and not any(decode._MC_PRE_POST_VERIFIED.values())
+            assert decode._MC_T1_VERIFIED and not any(decode._MC_T1_VERIFIED.values())
+    with monkeypatch.context() as mp:
+        mp.setattr(mx.fast, "rms_norm", half)
+        with decode.exact_inkling2_message_controller(sl_layer):
+            _equal(sl_layer(x, list(blks), messages = msgs), ref_half)
+
+
+def test_exact_inkling2_message_controller_fast_verify_blocks_keep_stock(monkeypatch):
+    _, _, model = _inkling2_mc_model()
+    calls = [mx.array([[4]], mx.int32), mx.array([[2, 6, 8, 10]], mx.int32)]
+    refs = [model(ids) for ids in calls]
+    mx.eval(refs)
+    with decode.inference_scopes(model):   # first-use kernel checks launch too: run them before counting
+        mx.eval([model(ids) for ids in calls])
+    seen, fused = [], {}
+    for name in ("_mc_t1_launch", "_mc_pre_post_launch", "_attn_res_launch"):
+        launch = getattr(decode, name)
+        monkeypatch.setattr(decode, name, lambda *a, f = launch, n = name: seen.append((n, len(a[0]))) or f(*a))
+    for resident in (False, True):
+        if resident:
+            decode.serve_inference_only(model)
+        for fast_verify in (True, False, True):
+            for verify in (False, True):
+                with decode.inference_scopes(model, fast_verify = fast_verify):
+                    with decode.verify_block_attention() if verify else contextlib.nullcontext():
+                        for i, (ids, ref) in enumerate(zip(calls, refs)):
+                            seen.clear()
+                            _equal(model(ids), ref)
+                            # Every other call fuses each controller group as plain decode does; the attention-residual fusion stays.
+                            baseline = fused.setdefault(i, list(seen))
+                            assert any(n != "_attn_res_launch" for n, _ in baseline)
+                            assert seen == ([s for s in baseline if s[0] == "_attn_res_launch"]
+                                            if fast_verify and verify else baseline)
+    decode.release_inference_only(model)
+    assert not any(k.startswith("_unsloth_mc_") for _, m in model.named_modules() for k in vars(m))
+
+
+def _inkling2_submit_lm(looped = True):
+    cfg_mod = pytest.importorskip("mlx_vlm.models.inkling2.config")
+    lang_mod = pytest.importorskip("mlx_vlm.models.inkling2.language")
+    cfg = cfg_mod.TextConfig(
+        model_type = "inkling2_loop_text" if looped else "inkling2_text", hidden_size = 32, num_hidden_layers = 6,
+        vocab_size = 64, unpadded_vocab_size = 64, num_attention_heads = 2, num_key_value_heads = 1, head_dim = 16,
+        swa_num_attention_heads = 2, swa_num_key_value_heads = 1, swa_head_dim = 16, d_rel = 4, rel_extent = 8,
+        sliding_window_size = 8, intermediate_size = 32, n_routed_experts = 4, num_experts_per_tok = 2,
+        n_layers_per_attn_res_block = 1,
+        layer_types = ["hybrid_sliding"] * 3 + ["full_attention", "hybrid_sliding", "full_attention"],
+        loop_config = {"core_start": 2, "core_end": 4, "num_passes": 2, "gate_rank": 4} if looped else None)
+    lm = lang_mod.LanguageModel(cfg)
+    lm.update(nn.utils.tree_unflatten([(k, (mx.random.normal(v.shape, key = mx.random.key(i + 1)) * 0.1).astype(v.dtype))
+                                       for i, (k, v) in enumerate(nn.utils.tree_flatten(lm.parameters()))]))
+    lm.set_dtype(mx.bfloat16); lm.eval(); mx.eval(lm.parameters()); return lm, lang_mod
+
+
+def test_inkling2_decode_submit_matches_stock_and_cadence(monkeypatch):
+    lm, lang = _inkling2_submit_lm(looped = True); model = lm.model
+    t1, t2 = mx.array([[7]], mx.int32), mx.array([[3, 11]], mx.int32)
+    ref_cache = lm.make_cache(); ref_pre = model(t2, cache = ref_cache, skip_final_norm = True)
+    ref_t1, ref_caps = model(t1, cache = ref_cache, skip_final_norm = False, capture_layer_ids = [1, 5, 8])
+    ref_nc, ref_ver = model(t1), model(t2, skip_final_norm = True, speculative_verify = True)
+    seen, calls, real_submit = [], [], decode._submit
+    monkeypatch.setattr(decode, "_submit", lambda *a: (seen.append(len(calls)), real_submit(*a)))
+    for layer in model.layers:
+        orig = type(layer).__call__
+        layer.__class__ = type("_CountedLayer", (type(layer),), {"__call__": lambda self, *a, _o = orig, **kw: (calls.append(1), _o(self, *a, **kw))[1]})
+    with decode.exact_inkling2_decode_submit(lm):
+        assert type(model) is not lang.TextModel; cache = lm.make_cache()
+        _equal(model(t2, cache = cache, skip_final_norm = True), ref_pre); assert seen == []
+        calls.clear(); out_t1, out_caps = model(t1, cache = cache, skip_final_norm = False, capture_layer_ids = [1, 5, 8])
+        assert seen == [4, 8] and len(out_caps) == 3; _equal(out_t1, ref_t1); [_equal(g, e) for g, e in zip(out_caps, ref_caps)]
+        seen.clear(); calls.clear(); _equal(model(t2, skip_final_norm = True, speculative_verify = True), ref_ver); assert seen == [4, 8]
+        seen.clear(); calls.clear()
+        with decode.native_lane_projections(): _equal(model(t1), ref_nc)
+        assert seen == []; _equal(mx.compile(lambda inp: model(inp))(t1), ref_nc)
+        with pytest.raises(ValueError, match = "async_eval"): mx.compile(lambda inp: model(inp, speculative_verify = True))(t2)
+    assert type(model) is lang.TextModel and "_unsloth_inkling2_schedule" not in model.__dict__
+
+
+def test_inkling2_decode_submit_scope_guards_and_restore(monkeypatch):
+    looped, lang = _inkling2_submit_lm(looped = True)[0].model, _inkling2_submit_lm(looped = True)[1]
+    for target in (_inkling2_submit_lm(looped = False)[0].model, _inkling2_submit_lm(looped = True)[0].model.train()):
+        with decode.exact_inkling2_decode_submit(target): assert type(target) is lang.TextModel
+    monkeypatch.setenv("UNSLOTH_MLX_INKLING2_DECODE_SUBMIT", "0")
+    with decode.exact_inkling2_decode_submit(looped): assert type(looped) is lang.TextModel
+    monkeypatch.delenv("UNSLOTH_MLX_INKLING2_DECODE_SUBMIT")
+    with decode.exact_inkling2_decode_submit(looped):
+        with decode.exact_inkling2_decode_submit(looped): assert looped._unsloth_inkling2_submit_scopes == 2
+        assert type(looped) is not lang.TextModel and looped._unsloth_inkling2_submit_scopes == 1
+        with pytest.raises(ValueError, match = "capture_layer_ids"): looped(mx.array([[1]], mx.int32), capture_layer_ids = [9])
+        with pytest.raises(ValueError, match = "separate cache"): looped(mx.array([[1]], mx.int32), cache = [None])
+        monkeypatch.setattr(lang.TextModel, "__call__", lambda *a, **k: "rebound"); assert looped(mx.array([[1]], mx.int32)) == "rebound"
+    assert type(looped) is lang.TextModel and decode.exact_inkling2_decode_submit in {s.enter for s in decode.INFERENCE_SCOPES}
+
+
+def _sc_layer(monkeypatch, channels = 128, conv_idx = 0, seed = 11):
+    inkling = pytest.importorskip("mlx_vlm.models.inkling2.language", reason = "mlx-vlm < 0.8.1 has no Inkling 2")
+    layer = inkling.ShortConvolution(channels, 4, conv_idx)
+    layer.set_dtype(mx.bfloat16)
+    layer.conv.weight = (mx.random.normal((channels, 4, 1), key = mx.random.key(seed)) * 0.4).astype(mx.bfloat16)
+    layer.eval()
+    with decode.fused_short_conv(layer):
+        pass
+    calls = []
+    trapped = tuple(lambda *a, k = k, **kw: calls.append(1) or k(*a, **kw) for k in decode._SHORT_CONV_KERNELS)
+    monkeypatch.setattr(decode, "_SHORT_CONV_KERNELS", trapped)
+    def _call(fused, *a, want = 1, **kw):
+        before = len(calls)
+        with monkeypatch.context() as mp:
+            mp.setattr(mx, "conv1d", (lambda *x, **y: pytest.fail("mx.conv1d called on fused call")) if fused and want else mx.conv1d)
+            try:
+                return layer(*a, **kw)
+            finally:
+                assert len(calls) - before == (want if fused else 0)
+    return inkling, layer, calls, _call
+
+
+@pytest.mark.parametrize("channels", [10, 128])
+def test_fused_short_conv_parity_and_compact_state(channels, monkeypatch):
+    inkling, layer, _, invoke = _sc_layer(monkeypatch, channels, 1, 11)
+    k0, k1 = mx.random.split(mx.random.key(29), 2)
+    cases = [(1, mx.bfloat16, mx.bfloat16, None), (4, mx.bfloat16, mx.float32, mx.bfloat16),
+             (5, mx.float16, mx.bfloat16, mx.float16), (8, mx.bfloat16, mx.bfloat16, mx.float32),
+             (9, mx.bfloat16, mx.float32, mx.float32), (17, mx.float32, mx.float16, mx.float32), (128, mx.bfloat16, mx.bfloat16, None)]
+    rk = lambda t, k, dt: (mx.random.normal((2, t * 2, channels), key = k) * 1.5).astype(dt)[:, ::2, :]
+    xs = [rk(t, k0, xdt) for t, xdt, _, _ in cases]
+    rs = [None if rdt is None else rk(t, k1, rdt) for t, _, _, rdt in cases]
+    m_hole = mx.array([[0, 0, 0, 1, 0, 0, 0, 1, 0], [0, 1, 1, 1, 0, 1, 1, 1, 1]], mx.bool_)
+    m_int, orig_w = mx.array([[0, 2, 0, 0], [1, 0, 1, 0]], mx.int32), layer.conv.weight
+    m_long = mx.array([[False] * 127 + [True], [False] * 40 + [True] * 80 + [False] * 8])
+    mcases = [(xs[4][:, :9], m_hole, rs[4][:, :9], mx.bfloat16), (xs[4][:, :9], m_hole[::-1], rs[4][:, :9], mx.float32),
+              (xs[1], m_hole[:, :4], rs[1], mx.bfloat16), (xs[6], m_long, None, mx.bfloat16)]
+    sz_w = mx.broadcast_to(mx.array([[[-1], [-1], [-1], [1]]], mx.bfloat16), (channels, 4, 1))
+    sz_xs = [mx.full((1, t, channels), -0.0, mx.bfloat16) for t in (1, 8, 9, 17)]
+    def _run(cache, is_fused = False):
+        outs = [invoke(is_fused, x, cache, None, r, odt) for x, (_, _, odt, _), r in zip(xs, cases, rs)]
+        if is_fused:
+            mx.eval(cache[1])
+            assert mx.get_array_buffer_size(cache[1]) <= cache[1].nbytes * 2
+        nocache = invoke(is_fused, xs[3], residual = rs[3], output_dtype = mx.float32)
+        masks = [invoke(is_fused, xm, cache = cache, mask = m, residual = rm, output_dtype = odt) for xm, m, rm, odt in mcases]
+        if is_fused:
+            mx.eval(cache[1])
+            assert mx.get_array_buffer_size(cache[1]) <= cache[1].nbytes * 2
+        layer.conv.weight = sz_w
+        sz = [invoke(is_fused, sx, residual = None, output_dtype = mx.float32) for sx in sz_xs]
+        layer.conv.weight = orig_w
+        int_out = invoke(is_fused, xs[1], cache = cache, mask = m_int, residual = rs[1], output_dtype = mx.bfloat16, want = 0)
+        cont = invoke(is_fused, xs[0], cache = cache, residual = rs[0], output_dtype = mx.float32)
+        return [*outs, *masks, *sz, nocache, int_out, cont, cache[1]]
+    stock_res = _run(inkling.ArraysCache(2))
+    with decode.inference_scopes(layer):
+        assert type(layer).__name__ == "_FusedShortConv"
+        fused_res = _run(inkling.ArraysCache(2), True)
+    for ys, yf in zip(stock_res, fused_res):
+        _equal(ys, yf)
+
+
+@pytest.mark.parametrize(("commit", "widths"), [([12, 5], (6, 4, 8)), ([0, 3], (6, 4, 8)), (None, (6, 4, 8)),
+                                             ([18, 9], (0, 9, 10)), (None, (0, 17, 0))])
+def test_fused_short_conv_speculative_window_and_rollback(commit, widths, monkeypatch):
+    inkling, layer, _, invoke = _sc_layer(monkeypatch, 128, 0, 41)
+    w0, w1, w2 = widths
+    x0, x1, x2, x3 = [(mx.random.normal((2, w, 128), key = mx.random.key(s)) * 1.5).astype(mx.bfloat16) if w else None
+                      for w, s in ((w0, 42), (w1, 43), (w2, 44), (2, 45))]
+    mc, ms = None, None
+    if commit == [12, 5]:
+        mc, ms = [4, 3], mx.array([[False, True, False, True], [True, False, True, True]])
+    elif commit is None and w1 == 17:
+        mc, ms = [12, 12], mx.array([[False] * 5 + [True, False] + [True] * 10, [True, False] * 8 + [True]])
+    def _run(cache, is_fused = False):
+        if x0 is not None:
+            invoke(is_fused, x0, cache = cache)
+        cache.start_speculation(w1 + w2)
+        o1 = invoke(is_fused, x1, cache = cache, output_dtype = mx.float32)
+        o2 = invoke(is_fused, x2, cache = cache, residual = x2) if x2 is not None else o1
+        if is_fused:
+            with pytest.raises(ValueError, match = "exceeds the cache history capacity"):
+                invoke(True, x1[:, :1], cache = cache)
+        cache.abort_speculation() if commit is None else cache.commit_speculation(commit)
+        cont = invoke(is_fused, x3, cache = cache)
+        res = [o1, o2, cont]
+        if ms is not None:
+            cache.start_speculation(w1)
+            res.append(invoke(is_fused, x1, cache = cache, mask = ms))
+            cache.commit_speculation(mc)
+        return [*res, cache[0]]
+    stock_res = _run(inkling.ArraysCache(1))
+    with decode.fused_short_conv(layer):
+        fused_res = _run(inkling.ArraysCache(1), is_fused = True)
+    for a, b in zip(stock_res, fused_res):
+        _equal(a, b)
+
+
+def test_fused_short_conv_guards_fallbacks_and_ownership(monkeypatch):
+    import copy, threading
+    from unittest.mock import MagicMock
+    inkling, layer, calls, _ = _sc_layer(monkeypatch, 128, 0, 71)
+    sc, kernels = inkling.ShortConvolution, pytest.importorskip("mlx_vlm.models.inkling2.kernels")
+    x = (mx.random.normal((2, 128, 128), key = mx.random.key(72)) * 1.5).astype(mx.bfloat16)
+    expected = layer(x)
+    def _pop(batch):
+        c = inkling.ArraysCache(1)
+        c[0] = mx.zeros((batch, 3, 128))
+        return c
+    def _check_compact():
+        c = _pop(2)
+        _equal(layer(x, cache = c), expected)
+        mx.eval(c[0])
+        assert mx.get_array_buffer_size(c[0]) <= c[0].nbytes * 2
+    def _rebound_once(fn):
+        seen = []
+        with monkeypatch.context() as mp:
+            mp.setattr(sc, "__call__", lambda self, *a, **kw: seen.append(1) or fn(*a, **kw))
+            _equal(layer(x), expected)
+        assert seen == [1]
+    def _exit_conv(self):
+        if decode._CONV_TAIL_OWNERS:
+            s1.__exit__(None, None, None)
+        return SimpleNamespace(weight = layer["conv"].weight)
+    s1 = decode.compact_conv_state(layer)
+    s1.__enter__()
+    with decode.fused_short_conv(layer):
+        saved_fused = layer.__call__
+        with monkeypatch.context() as mp:
+            mp.setenv("UNSLOTH_MLX_FUSED_SHORT_CONV", "0")
+            _check_compact()
+        with monkeypatch.context() as mp:
+            mp.setattr(sc, "conv", property(_exit_conv), raising = False)
+            _equal(layer(x), expected)
+        assert type(layer).__name__ == "_FusedShortConv"
+    tr = []
+    with monkeypatch.context() as mp:
+        mp.setattr(layer, "__class__", type("_Tracer", (sc,), {"__call__": lambda self, *a, **kw: tr.append(1) or saved_fused(*a, **kw)}))
+        _equal(layer(x), expected)
+    assert tr == [1]
+    _rebound_once(saved_fused)
+    s2, s1 = decode.fused_short_conv(layer), decode.compact_conv_state(layer)
+    s2.__enter__()
+    s1.__enter__()
+    assert type(layer).__name__ == "_FusedShortConv"
+    saved_s2 = layer.__call__
+    s2.__exit__(None, None, None)
+    assert type(layer).__name__ == "_CompactConvState"
+    _check_compact()
+    _rebound_once(saved_s2)
+    s1.__exit__(None, None, None)
+    assert type(layer) is sc and not decode._CONV_TAIL_OWNERS
+    with decode.fused_short_conv(layer):
+        s_comp = decode.compact_conv_state(layer)
+        with monkeypatch.context() as mp:
+            mp.delattr(kernels, "_divisor")
+            s_comp.__enter__()
+    _check_compact()
+    with decode.fused_short_conv(layer):
+        saved_race, bw_cls = layer.__call__, type(type(layer).__base__.__dict__["__call__"])
+        orig_get, ready, err = bw_cls.__get__, threading.Event(), []
+        def _exit_race():
+            try:
+                decode._CONV_TAIL_LOCK.release() if decode._CONV_TAIL_LOCK.acquire(blocking = False) else ready.set()
+                s_comp.__exit__(None, None, None)
+            except BaseException as exc:
+                err.append(exc)
+            finally:
+                ready.set()
+        race_t = threading.Thread(target = _exit_race)
+        def _race_get(desc, inst, owner):
+            race_t.start()
+            assert ready.wait(5)
+            return orig_get(desc, inst, owner)
+        with monkeypatch.context() as mp:
+            mp.setattr(bw_cls, "__get__", _race_get)
+            _equal(saved_race(x, residual = x[:, :, :1]), sc.__call__(layer, x, residual = x[:, :, :1]))
+        race_t.join(5)
+        assert not race_t.is_alive()
+        assert not err
+        assert id(layer) not in decode._CONV_TAIL_OWNERS
+    calls.clear()
+    alt = sc(128, 4, 0).conv
+    alt.weight = layer.conv.weight * 2.0
+    with decode.fused_short_conv(layer):
+        _equal(layer(x = x[:1]), expected[:1])
+        _equal(mx.compile(lambda a: layer(a))(x), expected)
+        with monkeypatch.context() as mp:
+            mp.setattr(sc, "conv", property(lambda self: alt), raising = False)
+            _equal(layer(x), sc.__call__(layer, x))
+        assert len(calls) == 3
+        calls.clear()
+        saved = layer.__call__
+        _equal(copy.copy(layer)(x), expected)
+        _equal(layer(x, residual = x[:, :, :1]), sc.__call__(layer, x, residual = x[:, :, :1]))
+        _equal(layer(x[:, :9], mask = mx.array([[True], [False]])), sc.__call__(layer, x[:, :9], mask = mx.array([[True], [False]])))
+        _equal(layer(x, cache = type("ForeignCache", (inkling.ArraysCache,), {})(1)), expected)
+        for setup in (lambda mp: mp.setenv("UNSLOTH_MLX_FUSED_SHORT_CONV", "0"), lambda mp: mp.setattr(layer, "_training", True),
+                      lambda mp: mp.setitem(layer.__dict__, "conv", SimpleNamespace(weight = alt.weight)),
+                      lambda mp: mp.setattr(layer, "kernel_size", 5),
+                      lambda mp: mp.setattr(inkling, "math", SimpleNamespace(sqrt = lambda v: 1.0)),
+                      lambda mp: mp.setattr(sc.__call__, "__code__", (lambda self, a, **kw: a + 1).__code__)):
+            with monkeypatch.context() as mp:
+                setup(mp)
+                _equal(layer(x[:1, :4], cache = _pop(1)), sc.__call__(layer, x[:1, :4], cache = _pop(1)))
+        g0, g1, mm = [], [], MagicMock(return_value = x + 3)
+        def _gs(self, log, probe = False):
+            log.append(1)
+            if probe:
+                _equal(saved(x), expected)
+            return saved
+        for target, out in ((property(functools.partial(_gs, log = g0)), expected), (mm, x + 3), (None, None),
+                            (property(functools.partial(_gs, log = g1, probe = True)), expected), (property(lambda self: None), None),
+                            (type("_CallableObj", (), {"__call__": lambda self, a: a + 4})(), x + 4),
+                            (type("_NoneGet", (), {"__get__": None, "__call__": lambda self, a: a + 5})(), None)):
+            with monkeypatch.context() as mp:
+                mp.setattr(sc, "__call__", target)
+                with pytest.raises(TypeError, match = "'NoneType' object is not callable") if out is None else contextlib.nullcontext():
+                    _equal(layer(x), out)
+        assert g0 == [1] and g1 == [1] and mm.call_args.args == (x,) and mm.call_count == 1
+        mx.set_default_device(mx.cpu)
+        try:
+            _equal(layer(x), expected)
+        finally:
+            mx.set_default_device(mx.gpu)
+        layer.__class__ = type("ForeignShort", (type(layer),), {})
+        _equal(layer(x), expected)
+        layer.__class__ = sc
+        _equal(saved(x), expected)
+        assert not calls
+    assert type(layer) is sc and not decode._FUSED_SHORT_CONV_OWNERS
+    for mod_obj, attr, val in ((kernels, "_divisor", None), (sc.__call__, "__defaults__", (None, None, None, mx.float32)),
+                               (inkling.ArraysCache, "is_speculating", property(lambda self: False))):
+        with monkeypatch.context() as mp:
+            mp.delattr(mod_obj, attr) if val is None else mp.setattr(mod_obj, attr, val)
+            with decode.fused_short_conv(layer):
+                assert type(layer) is sc and (attr != "__defaults__" or layer(x).dtype == mx.float32)
+    with pytest.raises(RuntimeError), decode.fused_short_conv(layer):
+        raise RuntimeError("boom")
+    assert type(layer) is sc and not decode._FUSED_SHORT_CONV_OWNERS
+
+
+def _dc_layer(monkeypatch, channels = 128, num_heads = 4, hidden = 64, conv_idx = 0, seed = 11, quant = False, dt = mx.bfloat16):
+    inkling = pytest.importorskip("mlx_vlm.models.inkling2.language", reason = "mlx-vlm < 0.8.1 has no Inkling 2")
+    layer = inkling.DynamicShortConvolution(SimpleNamespace(sconv_kernel_size = 4, hidden_size = hidden), channels, num_heads, conv_idx)
+    layer.static_weight = (mx.random.normal((4, channels), key = mx.random.key(seed)) * 0.4).astype(dt)
+    layer.weight_proj.weight = (mx.random.normal((num_heads * 4, hidden), key = mx.random.key(seed + 1)) * 0.2).astype(dt)
+    if quant:
+        nn.quantize(layer, group_size = 64, bits = 8)
+    layer.eval()
+    monkeypatch.setattr(decode, "_DYN_CONV_VERDICTS", {})
+    decode._fused_dyn_conv_class(inkling.DynamicShortConvolution, inkling.DynamicShortConvolution)
+    events = []
+    logged = lambda fn, tag: lambda *a, **kw: events.append(tag) or fn(*a, **kw)
+    monkeypatch.setattr(decode, "_DYN_CONV_KERNELS", tuple(logged(k, "cand") for k in decode._DYN_CONV_KERNELS))
+    def _call(fused, *a, fn = None, want = 1, max_cat = None, **kw):
+        start = len(events)
+        with monkeypatch.context() as mp:
+            mp.setattr(mx, "concatenate", logged(mx.concatenate, "stock"))
+            out = (layer if fn is None else fn)(*a, **kw)
+        assert events[start:].count("cand") == (want if fused else 0)
+        assert not fused or max_cat is None or events[start:].count("stock") <= max_cat
+        return out
+    return inkling, layer, events, _call
+
+
+@pytest.mark.parametrize(("channels", "num_heads", "hidden", "quant"), [(12, 2, 64, False), (128, 4, 64, False), (1024, 8, 128, True)])
+def test_fused_dynamic_conv_parity_and_compact_state(channels, num_heads, hidden, quant, monkeypatch):
+    inkling, layer, _, invoke = _dc_layer(monkeypatch, channels, num_heads, hidden, 1, 11, quant)
+    cases = [(1, mx.bfloat16), (2, mx.bfloat16), (4, mx.bfloat16), (5, mx.float16), (8, mx.bfloat16), (9, mx.bfloat16), (17, mx.float32), (128, mx.bfloat16)]
+    rk = lambda t, c, s, dt: (mx.random.normal((2, t * 2, c), key = mx.random.key(s)) * 1.5).astype(dt)[:, ::2, :]
+    xs = [rk(t, channels, 29, dt) for t, dt in cases]
+    dis = [rk(t, hidden, 30, mx.bfloat16 if quant else dt) for t, dt in cases]
+    m_hole = mx.array([[0, 0, 0, 1, 0, 0, 0, 1, 0], [0, 1, 1, 1, 0, 1, 1, 1, 1]], mx.bool_)
+    mcases = [(xs[1], dis[1], mx.array([[True, False], [False, True]], mx.bool_), None), (xs[5], dis[5], m_hole, None),
+              (xs[5], dis[5], m_hole[::-1], 0), (xs[7], dis[7], mx.array([[False] * 127 + [True], [False] * 40 + [True] * 80 + [False] * 8], mx.bool_), None)]
+    def _run(cache, is_fused = False):
+        res = [invoke(is_fused, x, di, cache, None, max_cat = 0 if i == 7 else None) for i, (x, di) in enumerate(zip(xs, dis))]
+        assert not is_fused or (mx.eval(cache[1]) is None and mx.get_array_buffer_size(cache[1]) <= cache[1].nbytes * 2)
+        res.extend([invoke(is_fused, xs[4], dis[4], cache, None, max_cat = 0), invoke(is_fused, xs[2], dis[2]),
+                    *[invoke(is_fused, xm, dm, cache = cache, mask = m, max_cat = mc) for xm, dm, m, mc in mcases]])
+        assert not is_fused or (mx.eval(cache[1]) is None and mx.get_array_buffer_size(cache[1]) <= cache[1].nbytes * 2)
+        with monkeypatch.context() as mp:
+            mp.setitem(layer, "static_weight", mx.broadcast_to(mx.array([[0.0], [1.0], [1.0 - 2.0 ** -13], [0.0]], mx.float32), (4, channels)))
+            c_cancel = inkling.ArraysCache(2)
+            c_cancel[1] = mx.broadcast_to(mx.array([[[0.0], [1.0 + 2.0 ** -13], [-1.0]]], mx.float32), (1, 3, channels))
+            res.append(invoke(is_fused, mx.zeros((1, 4, channels), mx.float32), mx.zeros((1, 4, hidden), mx.bfloat16 if quant else mx.float32), c_cancel, None))
+            mp.setitem(layer, "static_weight", mx.broadcast_to(mx.array([[1.0], [-1.0], [-1.0], [-1.0]], mx.bfloat16), (4, channels)))
+            res.extend(invoke(is_fused, mx.full((1, t, channels), -0.0, mx.bfloat16), mx.zeros((1, t, hidden), mx.bfloat16)) for t in (1, 9))
+        return [*res, invoke(is_fused, xs[2], dis[2], cache = cache, mask = mx.array([[0, 2, 0, 0], [1, 0, 1, 0]], mx.int32), want = 0),
+                invoke(is_fused, xs[0], dis[0], cache = cache, max_cat = 0), cache[1]]
+    stock_res = _run(inkling.ArraysCache(2))
+    with decode.inference_scopes(layer):
+        fused_res = _run(inkling.ArraysCache(2), True)
+    assert decode._DYN_CONV_VERDICTS and all(decode._DYN_CONV_VERDICTS.values())
+    for ys, yf in zip(stock_res, fused_res):
+        _equal(ys, yf)
+
+
+@pytest.mark.parametrize(("commit", "widths"), [([12, 5], (6, 4, 8)), ([0, 3], (6, 4, 8)), (None, (6, 4, 8)), ([18, 9], (0, 9, 10)), (None, (0, 17, 0))])
+def test_fused_dynamic_conv_speculative_window_and_rollback(commit, widths, monkeypatch):
+    inkling, layer, events, invoke = _dc_layer(monkeypatch, 128, 4, 64, 0, 37)
+    w0, w1, w2 = widths
+    x = (mx.random.normal((2, w0 + w1 + w2 + 2, 128), key = mx.random.key(41)) * 0.9).astype(mx.bfloat16)
+    di = (mx.random.normal((2, w0 + w1 + w2 + 2, 64), key = mx.random.key(42)) * 0.5).astype(mx.bfloat16)
+    m = mx.array([[True, False, True, True] if w1 == 4 else [False] * 3 + [True, False] + [True] * 12,
+                  [True, True, False, True] if w1 == 4 else [True] * 8 + [False] + [True] * 5 + [False] * 3], mx.bool_) if w1 in (4, 17) else None
+    def _run(fused = False):
+        c = inkling.ArraysCache(1)
+        if w0:
+            invoke(fused, x[:, :w0], di[:, :w0], c)
+        c.start_speculation(w1 + w2)
+        o1 = invoke(fused, x[:, w0 : w0 + w1], di[:, w0 : w0 + w1], c, max_cat = 3)
+        o2 = invoke(fused, x[:, w0 + w1 : w0 + w1 + w2], di[:, w0 + w1 : w0 + w1 + w2], c, max_cat = 1 if w0 and w1 <= 8 and w2 <= 8 else 4) if w2 else o1
+        over_before = len(events)
+        with pytest.raises(ValueError, match = "exceeds the cache history capacity"):
+            layer(x[:, w0 + w1 + w2 :], di[:, w0 + w1 + w2 :], c)
+        assert events[over_before:].count("cand") == (1 if fused else 0)
+        if commit is None:
+            c.abort_speculation()
+        else:
+            c.commit_speculation(commit)
+        res = [o1, o2, c[0], invoke(fused, x[:, w0 + w1 + w2 : w0 + w1 + w2 + 1], di[:, w0 + w1 + w2 : w0 + w1 + w2 + 1], c), c[0]]
+        if m is not None:
+            cm = inkling.ArraysCache(1)
+            cm.start_speculation(w1)
+            res.append(invoke(fused, x[:, w0 : w0 + w1], di[:, w0 : w0 + w1], cm, m, max_cat = 2))
+            cm.commit_speculation([3, 4] if w1 == 4 else [12, 11])
+            res.append(cm[0])
+        return res
+    s_res = _run(False)
+    with decode.fused_dynamic_conv(layer):
+        f_res = _run(True)
+    assert decode._DYN_CONV_VERDICTS and all(decode._DYN_CONV_VERDICTS.values())
+    for ys, yf in zip(s_res, f_res):
+        assert (ys is None) == (yf is None)
+        if ys is not None:
+            _equal(ys, yf)
+
+
+def test_fused_dynamic_conv_probe_and_transforms(monkeypatch, tmp_path):
+    import contextvars
+    inkling, layer, events, invoke = _dc_layer(monkeypatch, 16, 2, 32, 0, 53, dt = mx.float32)
+    x = mx.random.normal((2, 4, 16), key = mx.random.key(61)).astype(mx.float32)
+    di = mx.random.normal((2, 4, 32), key = mx.random.key(62)).astype(mx.float32)
+    expected = layer(x, di)
+    with decode.fused_dynamic_conv(layer):
+        for n, t in ((1, 2), (2, 4)):
+            _equal(invoke(True, x[:, :t], di[:, :t], None, mx.ones((2, t), mx.bool_)), layer.__class__.__base__.__call__(layer, x[:, :t], di[:, :t], None, mx.ones((2, t), mx.bool_)))
+            assert len(decode._DYN_CONV_VERDICTS) == n and events == ["stock", "cand"] * n
+        with monkeypatch.context() as mp:
+            mp.setattr(decode, "_DYN_CONV_PROBE_BYTES", 0)
+            _equal(invoke(True, x, di, want = 0), expected)
+            assert len(decode._DYN_CONV_VERDICTS) == 2
+        _equal(invoke(True, x, di, want = 1), expected)
+        with mx.stream(mx.new_stream(mx.gpu)):
+            _equal(invoke(True, x, di, want = 1, max_cat = 0), expected)
+    for kind in ("metal", "other", "mismatch_out", "mismatch_state", "mismatch_win"):
+        seen = []
+        def _bad(k, *a, **kw):
+            seen.append(1)
+            if kind in ("metal", "other"):
+                raise RuntimeError("[metal::Device] build failed" if kind == "metal" else "boom")
+            out = k(*a, **kw)
+            return [out[0] + 1.0] if kind == "mismatch_out" else [out[0], out[1] + 1.0]
+        with monkeypatch.context() as mp:
+            mp.setattr(decode, "_DYN_CONV_VERDICTS", {})
+            mp.setattr(decode, "_DYN_CONV_KERNELS", tuple(functools.partial(_bad, k) for k in decode._DYN_CONV_KERNELS))
+            with pytest.raises(RuntimeError, match = "boom") if kind == "other" else contextlib.nullcontext(), decode.fused_dynamic_conv(layer):
+                for _ in (0, 1):
+                    c = inkling.ArraysCache(1) if kind in ("mismatch_state", "mismatch_win") else None
+                    if kind == "mismatch_win":
+                        c.start_speculation(4)
+                    _equal(layer(x, di, c), expected)
+                    assert list(decode._DYN_CONV_VERDICTS.values()) == [False] and len(seen) == 1
+            assert len(seen) == 1 and type(layer) is inkling.DynamicShortConvolution and not decode._FUSED_DYN_CONV_OWNERS and (kind != "other" or not decode._DYN_CONV_VERDICTS)
+    def _run_tr():
+        mx.export_function(str(tmp_path / "f.mlxfn"), lambda a, d: layer(a, d), x, di)
+        tr = contextvars.copy_context().run(lambda: decode.nax._SCOPED_MOE_TRACE.set(True) and layer(x, di))
+        return (mx.grad(lambda a: layer(a, di).sum())(x), mx.grad(lambda d: layer(x, d).sum())(di), mx.vjp(lambda a: layer(a, di), [x], [mx.ones_like(x)])[1][0],
+                mx.jvp(lambda a: layer(a, di), [x], [mx.ones_like(x)])[1][0], mx.vmap(lambda a, d: layer(a, d))(mx.stack([x, x * 0.5]), mx.stack([di, di * 0.5])), mx.compile(lambda a, d: layer(a, d))(x, di), tr)
+    stock_tr = _run_tr()
+    for warm in (False, True):
+        monkeypatch.setattr(decode, "_DYN_CONV_VERDICTS", {})
+        monkeypatch.setattr(decode, "_DYN_CONV_PRIMED", set())
+        with decode.fused_dynamic_conv(layer):
+            if warm:
+                _equal(invoke(True, x, di, want = 1), expected)
+            before, got_tr = len(events), _run_tr()
+            assert mx.eval(*got_tr) is None and "cand" not in events[before:]
+            _equal(invoke(True, x, di, want = 1), expected)
+        for a, b in zip(got_tr, stock_tr):
+            _equal(a, b)
+
+
+def test_fused_dynamic_conv_guards_ownership_and_operand_reads(monkeypatch, tmp_path):
+    import linecache, sys
+    inkling, layer, _, invoke = _dc_layer(monkeypatch, 128, 4, 64, 0, 71)
+    dc = inkling.DynamicShortConvolution
+    xs = (mx.random.normal((1, 4, 128), key = mx.random.key(73)) * 0.8).astype(mx.bfloat16)
+    ds = (mx.random.normal((1, 4, 64), key = mx.random.key(74)) * 0.4).astype(mx.bfloat16)
+    expected = layer(xs, ds)
+    for first, second in ((decode.compact_conv_state, decode.fused_dynamic_conv), (decode.fused_dynamic_conv, decode.compact_conv_state)):
+        s1 = first(layer)
+        s1.__enter__()
+        with second(layer):
+            _equal(invoke(True, xs, ds, want = 1), expected)
+            c_fb = inkling.ArraysCache(1)
+            with monkeypatch.context() as mp:
+                mp.setenv("UNSLOTH_MLX_FUSED_DYNAMIC_CONV", "0")
+                _equal(invoke(True, mx.tile(xs, (1, 32, 1)), mx.tile(ds, (1, 32, 1)), c_fb, want = 0), dc.__call__(layer, mx.tile(xs, (1, 32, 1)), mx.tile(ds, (1, 32, 1))))
+            assert mx.eval(c_fb[0]) is None and mx.get_array_buffer_size(c_fb[0]) <= c_fb[0].nbytes * 2
+            saved_both, patched_both = layer.__call__, type(layer)
+            layer.__class__ = dc
+            _equal(invoke(True, xs, ds, fn = saved_both, want = 0), expected)
+            layer.__class__ = patched_both
+            s1.__exit__(None, None, None)
+            assert type(layer).__name__ == ("_FusedDynamicConv" if second is decode.fused_dynamic_conv else "_CompactConvState")
+            if second is decode.fused_dynamic_conv:
+                _equal(invoke(True, xs, ds, want = 1, max_cat = 0), expected)
+            else:
+                with monkeypatch.context() as mp:
+                    mp.setattr(dc, "__call__", lambda s, *a, **kw: pytest.fail("rebound __call__ used"))
+                    _equal(invoke(True, xs, ds, fn = saved_both, want = 0), expected)
+        assert type(layer) is dc and not decode._CONV_TAIL_OWNERS and not decode._FUSED_DYN_CONV_OWNERS
+    with decode.fused_dynamic_conv(layer), monkeypatch.context() as mp:
+        mp.setattr(dc, "__call__", staticmethod(lambda *, self: self))
+        assert invoke(True, self = 71, want = 0) == 71
+    mut_code = dc.__call__.__code__.replace(co_consts = (*dc.__call__.__code__.co_consts, "mut"))
+    for mod_obj, attr, val in ((dc.__call__, "__code__", inkling.ShortConvolution.__call__.__code__), (dc.__call__, "__code__", mut_code),
+                               (dc.__call__, "__defaults__", (None, mx.ones((1, 1), mx.bool_))), (inkling.ArraysCache, "is_speculating", property(lambda self: False))):
+        with monkeypatch.context() as mp:
+            mp.setattr(mod_obj, attr, val)
+            with decode.fused_dynamic_conv(layer):
+                assert type(layer) is dc
+    with monkeypatch.context() as mp:
+        mp.setattr(decode, "_code_name", lambda c: c.co_name)
+        mp.setattr(decode, "_moe_module_codes", functools.cache(decode._moe_module_codes.__wrapped__))
+        with decode.fused_dynamic_conv(layer):
+            assert type(layer).__name__ == "_FusedDynamicConv"
+    p, ns, fns = tmp_path / "m.py", {"__name__": "_pin_tmp_mod"}, []
+    monkeypatch.setitem(sys.modules, "_pin_tmp_mod", SimpleNamespace(__file__ = str(p)))
+    for v in (1, 2):
+        p.write_text(f"def f():\n    return {v}\n")
+        linecache.cache.pop(str(p), None)
+        exec(compile(p.read_text(), str(p), "exec"), ns)
+        fns.append((ns["f"], decode._ast_fingerprint(ns["f"])))
+    fns[0][0].__code__ = fns[1][0].__code__
+    assert decode._pin_function_code(fns[0][0], "_pin_tmp_mod", "f", fns[0][1], None) is None
+    st0, st1 = mx.zeros((1, 3, 128), mx.float32), mx.full((1, 3, 128), 0.75, mx.float32)
+    def _hook(mp, cls, table):
+        orig = cls.__getattribute__
+        def _ga(self, name):
+            v = table.get((id(self), name), table)
+            if isinstance(v, AttributeError):
+                raise v
+            return orig(self, name) if v is table else v
+        mp.setattr(cls, "__getattribute__", _ga)
+    def _check(slots, layer_over = {}, cache_over = lambda cf, cs: (), spec = False, want = 1):
+        cf, cs = inkling.ArraysCache(len(slots)), inkling.ArraysCache(len(slots))
+        for c in (cf, cs):
+            c.cache[:] = slots
+            if spec:
+                c.start_speculation(4)
+        with monkeypatch.context() as mp:
+            _hook(mp, dc, {(id(layer), k): v for k, v in layer_over.items()})
+            _hook(mp, inkling.ArraysCache, {(id(c), k): v for c, k, v in cache_over(cf, cs)})
+            _equal(invoke(True, x = xs, dynamic_input = ds, cache = cf, want = want), dc.__call__(layer, xs, ds, cs))
+            for i in range(len(slots)):
+                _equal(cf[i], cs[i])
+        return cf, cs
+    with decode.fused_dynamic_conv(layer):
+        for slots, spec in (([None], False), ([st1], False), ([None], True)):
+            _check(slots, spec = spec)
+        with mx.stream(mx.cpu):
+            _equal(invoke(True, xs, ds, want = 0), expected)
+        _equal(invoke(True, xs, ds, type("ForeignCache", (inkling.ArraysCache,), {})(1), want = 0), expected)
+        assert decode._DYN_CONV_VERDICTS[(1, mx.bfloat16, mx.bfloat16, mx.bfloat16, 1, 8, (False,) * 3)]  # the kernel_size = 5 guard below needs a warm verdict
+        for setup in (lambda mp: mp.setattr(layer.weight_proj, "_training", True), lambda mp: mp.setitem(layer.weight_proj, "lora_a", mx.zeros((4, 4))),
+                      lambda mp: mp.setitem(layer, "weight_proj", type("CustomLin", (nn.Linear,), {})(64, 16, bias = False)), lambda mp: mp.setattr(inkling, "math", SimpleNamespace(sqrt = lambda v: 1.0)),
+                      lambda mp: mp.setitem(layer, "weight_proj", type("ZooQL", (nn.QuantizedLinear,), {"__module__": decode.__name__, "__call__": lambda s, v: nn.QuantizedLinear.__call__(s, v) + 1.0}).from_linear(layer.weight_proj).eval()),
+                      lambda mp: mp.setattr(dc.__call__, "__code__", (lambda self, a, d, **kw: a + 1).__code__), lambda mp: mp.setattr(layer, "__class__", type("ForeignDyn", (type(layer),), {})), lambda mp: mp.setattr(layer, "kernel_size", 5)):
+            with monkeypatch.context() as mp:
+                setup(mp)
+                with pytest.raises(ValueError) if layer.kernel_size == 5 else contextlib.nullcontext():
+                    _equal(invoke(True, xs, ds, cache = inkling.ArraysCache(1), want = 0), dc.__call__(layer, xs, ds, cache = inkling.ArraysCache(1)))
+        with monkeypatch.context() as mp:
+            mp.setitem(layer.__dict__, "kernel_size", 5)
+            mp.setitem(layer.__dict__, "num_heads", 3)
+            _check([st0, st1], {"kernel_size": 4, "num_heads": 4, "conv_idx": 1, "static_weight": layer.static_weight * 2.0, "weight_proj": nn.QuantizedLinear.from_linear(layer.weight_proj).eval()})
+        _check([st1], {"training": True}, want = 0)
+        _check([st0], cache_over = lambda cf, cs: ((cf, "cache", [st1]), (cs, "cache", [st1])))
+        tx = [c.__dict__["_speculation"] for c in _check([None], cache_over = lambda cf, cs: ((c, "is_speculating", False) for c in (cf, cs)), spec = True)]
+        assert tx[0]["records"] == {} and tx[1]["records"] == {}
+        _check([None], cache_over = lambda cf, cs: ((cf, "_speculation", tx[0]), (cs, "_speculation", tx[1])))
+        _equal(tx[0]["records"][0][1], tx[1]["records"][0][1])
+        _check([st1], cache_over = lambda cf, cs: ((c, "is_speculating", AttributeError("no is_speculating")) for c in (cf, cs)))

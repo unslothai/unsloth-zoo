@@ -576,6 +576,7 @@ def test_staged_rows_match_stock_once_filled(tmp_path, kind, monkeypatch):
         for ids in steps:
             outs.append(table(ids + 0))
             assert len(fills) == 1
+            assert getattr(fills[0], "lookup", None) is (None if kind == "dense" else outs[-1])
             fills.pop()()  # the next lookup reuses these rows: the first result must not read the second's
             # Another thread stages its own rows, never reading this thread's graph or buffers.
             other = []
@@ -591,6 +592,310 @@ def test_staged_rows_match_stock_once_filled(tmp_path, kind, monkeypatch):
     for actual, reference in zip(outs, expected):
         assert actual.dtype == reference.dtype and actual.shape == reference.shape
         np.testing.assert_array_equal(_bits(actual), _bits(reference))
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+@pytest.mark.parametrize("wide_advice", [False, True])
+def test_tree_reader_stages_and_recovers(tmp_path, monkeypatch, interrupt, wide_advice):
+    import socket
+
+    from unsloth_zoo.mlx import nax
+
+    name, module = _table("sharded_quantized")
+    model = _lazy_copy(lambda: _holder(name, module), str(tmp_path))
+    monkeypatch.setattr(zoo_offload, "_stages_lookups", lambda _: True)
+    monkeypatch.setattr(zoo_offload, "_prefers_advised", lambda _: True)
+    monkeypatch.setattr(nax, "nax_available", lambda: False)
+    monkeypatch.setattr(zoo_offload.STAGED_FILLS, "decode", True, raising = False)
+    offload_ple(model, str(tmp_path), 1.0)
+    table = _site(model, name)
+    reader = table._tree_reader
+    object.__setattr__(table, "_advised_decode", wide_advice)
+    trials = 0
+    ids = mx.array([[7, 701, 301, 7, 552, 990, 101, 492, 217, 339, 621, 301]], mx.int64)
+    for shift in (0, 2, 4, 6):
+        x = ids + shift
+        out, fill = table._staged(x[:, :-1], submitted = x)
+        assert reader.lock.locked() == (shift != 6)
+        assert table._cache.small_advice.step == trials
+        assert not np.isin(x.tolist(), table._cache.ids).any()
+        if shift == 0:
+            _, discarded = table._staged(x[:, :10], submitted = x)
+            discarded.abandon()
+            other = x + 1
+            out, busy = table._staged(other[:, :10], submitted = other)
+            assert not np.isin(x.tolist(), table._cache.ids).any()
+            busy()
+            np.testing.assert_array_equal(_bits(out), _bits(module(other[:, :10])))
+            assert reader.lock.locked()
+            trials += not wide_advice
+            fill.abandon()
+            assert not np.isin(x.tolist(), table._cache.ids).any()
+        elif shift == 4 and interrupt:
+            def cancel(sock, size):
+                sock.recv(1)
+                raise KeyboardInterrupt
+            monkeypatch.setattr(zoo_offload, "_receive_exactly", cancel)
+            with pytest.raises(KeyboardInterrupt):
+                fill()
+            fill.abandon()
+        else:
+            if shift == 4:
+                reader.sock.shutdown(socket.SHUT_RD)
+            fill()
+            np.testing.assert_array_equal(_bits(out), _bits(module(x[:, :-1])))
+            assert np.isin(x[:, :-1].tolist(), table._cache.ids).all()
+            if shift == 2:
+                mixed = mx.where(mx.arange(x.size)[None, :] % 5 == 1, x, x + 1)
+                out, fill = table._staged(mixed[:, :-1], submitted = mixed)
+                assert reader.lock.locked()
+                fill()
+                np.testing.assert_array_equal(_bits(out), _bits(module(mixed[:, :-1])))
+            if shift >= 4 and not wide_advice:
+                trials += 1
+        assert not reader.lock.locked() and reader.disabled == (shift >= 4)
+        assert table._cache.small_advice.step == trials
+
+
+def _ram_table(tmp_path, kind = "sharded_quantized", fraction = 1.0):
+    name, module = _table(kind)
+    model = _lazy_copy(lambda: _holder(name, module), str(tmp_path))
+    offload_ple(model, str(tmp_path), fraction)
+    return _site(model, name), module
+
+
+def _warm_chunk(cache):
+    chunk = cache.next_chunk(0)
+    chunk.run()
+    assert chunk.publish(0)
+
+
+def test_ple_ram_eviction_during_staged_read(tmp_path, monkeypatch):
+    monkeypatch.setattr(zoo_offload, "_stages_lookups", lambda _: True)
+    monkeypatch.setattr(zoo_offload, "_prefers_advised", lambda _: True)
+    monkeypatch.setattr(zoo_offload.STAGED_FILLS, "decode", True, raising = False)
+    monkeypatch.setattr(zoo_offload, "_ram_room", lambda *args, **kw: 1 << 30)
+    table, module = _ram_table(tmp_path)
+    cache = table._ram
+    cache.step, cache.last = 317, 0
+    _warm_chunk(cache)
+    x = mx.array([[301, 701, 0, 440, 555, 704, 906, 650, 321, 916, 863, 301]], mx.int64)
+    out, fill = table._staged(x, submitted = x)
+    assert table._tree_reader.lock.locked()
+    cache.last = 0
+    assert cache.next_chunk(0) is None
+    cache.chunks = ()
+    fill()
+    assert not cache.readers and cache.last > 0
+    np.testing.assert_array_equal(_bits(out), _bits(module(x)))
+    table._cache.ids.fill(-1)
+    table._staged(x, submitted = x)[1].abandon()
+    assert not cache.readers
+    cache.last = 0
+    for _ in range(4):
+        _warm_chunk(cache)
+    assert cache.next_chunk(0) is None
+    table._cache.ids.fill(-1)
+    out, fill = table._staged(x, submitted = x)
+    assert not table._tree_reader.lock.locked()
+    cache.chunks = ()
+    fill()
+    assert (table._cache.ids == -1).all()
+    np.testing.assert_array_equal(_bits(out), _bits(module(x)))
+
+
+@pytest.mark.parametrize("active", [True, False])
+def test_ple_ram_bulk_misses(tmp_path, monkeypatch, active):
+    table, module = _ram_table(tmp_path)
+    cache = table._ram
+    cache.step, cache.last = int(table._offsets[-2]), 0
+    monkeypatch.setattr(zoo_offload, "_ram_room", lambda *args, **kw: 1 << 30)
+    _warm_chunk(cache)
+    table.prefetch([999])
+    table._planes.join()
+    monkeypatch.setattr(zoo_offload, "_in_core", lambda *args: False)
+    monkeypatch.setattr(zoo_offload, "_STAGED_ROWS", 32)
+    monkeypatch.setattr(zoo_offload.mmap, "PAGESIZE", 16)
+    warmed, warm = [], zoo_offload._warm_planes
+    monkeypatch.setattr(zoo_offload, "_warm_planes", lambda tables: warmed.extend(tables) or warm(tables))
+    ids = mx.arange(0, 999, 2)[None]
+    np.testing.assert_array_equal(_bits(table(ids)), _bits(module(ids)))
+    assert warmed == [table._tables[-1]]
+    warmed.clear()
+    cache.chunks = ()
+    table._cache.ids.fill(-1)
+    monkeypatch.setattr(zoo_offload, "_in_core", lambda *args: True)
+    monkeypatch.setattr(table._planes, "is_alive", lambda: active)
+    np.testing.assert_array_equal(_bits(table(ids)), _bits(module(ids)))
+    assert warmed == list(table._tables)
+
+
+def test_ple_ram_warmer(tmp_path, monkeypatch):
+    table, module = _ram_table(tmp_path, "quantized")
+    table._ram.step = 200
+    started, resume, released, unloaded = (threading.Event() for _ in range(4))
+    owner = weakref.ref(table._ram)
+    read, balance = zoo_offload._pread_into, zoo_offload._balance_ram
+
+    def block(*args):
+        thread = threading.current_thread()
+        if isinstance(thread, zoo_offload._RamFill) and thread.start_row and not resume.is_set():
+            started.set()
+            assert resume.wait(10)
+        return read(*args)
+
+    def observe(caches, pending):
+        result = balance(caches, pending)
+        if started.is_set():
+            if (cache := owner()) is None:
+                unloaded.set()
+            elif not cache.size:
+                released.set()
+        return result
+
+    limit = (256 << 20) + table._ram.step * table._ram.width
+    monkeypatch.setattr(zoo_offload, "_ram_room", lambda used, *a, **kw: limit - used if started.is_set() else 1 << 30)
+    monkeypatch.setattr(zoo_offload, "_pread_into", block)
+    monkeypatch.setattr(zoo_offload, "_balance_ram", observe)
+    x = mx.array([[3, 91, 200]])
+    np.testing.assert_array_equal(_bits(table(x)), _bits(module(x)))
+    worker = zoo_offload._ram_worker
+    assert worker is not None and worker.daemon and started.wait(5)
+    try:
+        assert released.wait(3)
+        del table
+        assert unloaded.wait(3)
+        assert zoo_offload._ram_worker is worker and worker.is_alive()
+    finally:
+        resume.set()
+    worker.join(5)
+    assert not worker.is_alive() and zoo_offload._ram_worker is None
+
+
+@pytest.mark.parametrize("physical", [True, False])
+def test_ple_ram_ane_reservation(tmp_path, monkeypatch, physical):
+    from unsloth_zoo.mlx import _memory, ane
+
+    table, _ = _ram_table(tmp_path, "quantized")
+    cache = table._ram
+    banks = weakref.WeakSet()
+    monkeypatch.setattr(_memory, "_BANKS", banks)
+    monkeypatch.setattr(ane, "_BANKS", banks)
+    monkeypatch.setattr(_memory, "_pressure_level", lambda: 1)
+    monkeypatch.setattr(_memory, "_sysctl", lambda name: (8 << 30) // zoo_offload.mmap.PAGESIZE)
+    monkeypatch.setattr(mx, "get_memory_limit", lambda: 6 << 30)
+    monkeypatch.setattr(mx, "get_cache_memory", lambda: 0)
+    monkeypatch.setattr(mx, "get_active_memory", lambda: 0)
+    cache.last = 0
+    _warm_chunk(cache)
+    monkeypatch.setattr(zoo_offload, "_ram_caches", weakref.WeakSet([cache]))
+    free = zoo_offload._TRANSIENT_RESERVE + (256 << 20) + zoo_offload._RAM_CHUNK + cache.size
+    if physical:
+        pages = zoo_offload._TRANSIENT_RESERVE // zoo_offload.mmap.PAGESIZE
+        monkeypatch.setattr(_memory, "_sysctl", lambda name: pages if name == b"vm.page_free_count" else 0)
+    else:
+        monkeypatch.setattr(mx, "get_active_memory", lambda: (6 << 30) - free)
+    proj = nn.QuantizedLinear(64, 64)
+    mlp = SimpleNamespace(gate_proj = proj, up_proj = proj, down_proj = proj)
+    def build(*args):
+        assert not cache.size and len(banks) == 1
+        raise OSError
+    monkeypatch.setattr(ane, "_bank_program", build)
+    with pytest.raises(OSError) as error:
+        ane._Bank([(mlp, 32)], 64)
+    assert error.value and not banks
+
+
+def test_ple_ram_budget(tmp_path, monkeypatch):
+    from unsloth_zoo.mlx import _memory, ane
+
+    table, module = _ram_table(tmp_path, fraction = 0.5)
+    cache = table._ram
+    cache.step = 200
+    bank = ane._Bank.__new__(ane._Bank)
+    bank.bytes, bank.users, bank.program = 100, 1, SimpleNamespace(close = lambda: None)
+    banks = weakref.WeakSet([bank])
+    monkeypatch.setattr(_memory, "_BANKS", banks)
+    monkeypatch.setattr(ane, "_BANKS", banks)
+    monkeypatch.setattr(_memory, "_pressure_level", lambda: 1)
+    monkeypatch.setattr(mx, "device_info", lambda device = mx.cpu: {"memory_size": 8 << 30} if device == mx.gpu else {})
+    monkeypatch.setattr(mx, "get_memory_limit", lambda: 6 << 30)
+    monkeypatch.setattr(mx, "get_cache_memory", lambda: 400)
+    monkeypatch.setattr(mx, "get_active_memory", lambda: 500)
+    monkeypatch.setattr(zoo_offload, "_available", lambda: 8 << 30)
+    with mx.stream(mx.cpu):
+        assert _memory._cache_room() == (6 << 30) - 1200
+    monkeypatch.setattr(_memory, "_sysctl", lambda name: 0)
+    assert _memory._available() == 0
+    bank.release()
+    assert _memory._cache_room() == (6 << 30) - 900
+    bank.users = 1
+    banks.add(bank)
+    with monkeypatch.context() as patch:
+        patch.setattr(ane, "_ABANDONED", [SimpleNamespace(bank = bank)])
+        bank.release()
+        assert _memory._cache_room() == (6 << 30) - 1200
+    banks.clear()
+    cache.last = time.monotonic()
+    assert not zoo_offload._balance_ram([cache])
+    cache.last = 0
+    pending = None
+    for _ in range(3):
+        pending = zoo_offload._balance_ram([cache], pending)
+        pending.join(5)
+    assert not zoo_offload._balance_ram([cache], pending)
+    assert cache.size == table.offload_bytes()[0]
+    x = mx.array([[99, 825, 302, 77, 449, 999, 834]])
+    np.testing.assert_array_equal(_bits(table(x)), _bits(module(x)))
+    monkeypatch.setattr(mx, "get_active_memory", lambda: (6 << 30) - zoo_offload._TRANSIENT_RESERVE - (256 << 20) - 400 - 200 * cache.width)
+    with cache.copying:
+        zoo_offload._balance_ram([cache])
+        assert cache.size == table.offload_bytes()[0]
+    zoo_offload._balance_ram([cache])
+    assert len(cache.chunks) == 1
+    cache.last = 0
+    monkeypatch.setattr(mx, "get_active_memory", lambda: (6 << 30) - zoo_offload._TRANSIENT_RESERVE - (257 << 20))
+    assert not zoo_offload._balance_ram([cache])
+    monkeypatch.setattr(zoo_offload, "_available", lambda: zoo_offload._TRANSIENT_RESERVE - 1)
+    zoo_offload._balance_ram([cache])
+    assert cache.size == 0
+    monkeypatch.setattr(mx, "get_active_memory", lambda: 500)
+    monkeypatch.setattr(zoo_offload, "_available", lambda: 8 << 30)
+    cache.last = 0
+    pending = zoo_offload._balance_ram([cache])
+    pending.join(5)
+    monkeypatch.setattr(_memory, "_pressure_level", lambda: 2)
+    assert not pending.publish(0)
+    monkeypatch.setattr(_memory, "_pressure_level", lambda: 1)
+    assert not pending.publish(0) and not cache.next_chunk(0)
+    monkeypatch.setattr(zoo_offload, "_available", lambda: 10 << 30)
+    assert pending.publish(0)
+    monkeypatch.setattr(_memory, "_pressure_level", lambda: 2)
+    zoo_offload._balance_ram([cache])
+    monkeypatch.setattr(_memory, "_pressure_level", lambda: 1)
+    assert not cache.size and cache.watermark == 11 << 30 and not cache.next_chunk(0)
+    monkeypatch.setattr(_memory, "_pressure_level", lambda: 2)
+    monkeypatch.setattr(zoo_offload, "_available", lambda: 11 << 30)
+    zoo_offload._balance_ram([cache])
+    assert cache.watermark == 12 << 30
+    monkeypatch.setattr(_memory, "_pressure_level", lambda: 1)
+    assert not zoo_offload._balance_ram([cache])
+    monkeypatch.setattr(_memory, "_pressure_level", lambda: 2)
+    monkeypatch.setattr(zoo_offload, "_available", lambda: 20 << 30)
+    zoo_offload._balance_ram([cache])
+    assert cache.watermark == 12 << 30
+    monkeypatch.setattr(_memory, "_pressure_level", lambda: 1)
+    monkeypatch.setattr(zoo_offload, "_available", lambda: 13 << 30)
+    assert cache.next_chunk(0) and pending.publish(0)
+    monkeypatch.setattr(mx, "get_active_memory", lambda: 8 << 30)
+    zoo_offload._balance_ram([cache])
+    assert cache.size == 0
+    monkeypatch.setattr(mx, "get_active_memory", lambda: 500)
+    def failed_start(fill):
+        raise RuntimeError("could not start thread")
+    monkeypatch.setattr(zoo_offload._RamFill, "start", failed_start)
+    assert zoo_offload._balance_ram([cache]) is None
+    assert cache.retry > time.monotonic()
 
 
 def test_staged_rows_read_before_are_read_on_the_filling_thread(tmp_path, monkeypatch):
@@ -717,7 +1022,7 @@ def _skip_without_uncached_reads(tmp_path):
     fd = os.open(probe, os.O_RDONLY)
     try:
         fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
-        fcntl.fcntl(fd, fcntl.F_RDAHEAD, 0)
+        fcntl.fcntl(fd, getattr(fcntl, "F_RDAHEAD", 45), 0)
     except (AttributeError, OSError):
         pytest.skip("this file system cannot read uncached (F_NOCACHE)")
     finally:
@@ -749,6 +1054,7 @@ def test_offloaded_rows_are_read_uncached_once_then_from_the_row_cache(tmp_path,
     table._planes.start()
     np.testing.assert_array_equal(_bits(table(mx.array([[150]]))), _bits(module(mx.array([[150]]))))
     gate.set() or table._planes.join()
+    table._planes.complete = True
     many = mx.arange(11, 1000, 37)[None]
     np.testing.assert_array_equal(_bits(table(many)), _bits(module(many)))
     zoo_offload.STAGED_FILLS.fills = fills = []
@@ -766,14 +1072,24 @@ def test_offloaded_rows_are_read_uncached_once_then_from_the_row_cache(tmp_path,
     fields = len(table._tables[0].fields)
     assert [len(jobs) for jobs in reads] == [3 * fields, 1, 0, fields, many.size, fields]
     assert [job[0] in zoo_offload._UNCACHED for job in reads[0]] == ([True] + [False] * (fields - 1)) * 3
-    advised, advise = [], zoo_offload._advise
-    monkeypatch.setattr(zoo_offload, "_advise", lambda mapped, row, row_bytes: advised.append(row) or advise(mapped, row, row_bytes))
+    advised, advise, spans = [], zoo_offload._advise, []
+    advise(table._tables[0].fields[0].base, 0, 1)
+    monkeypatch.setattr(zoo_offload, "_madvise", lambda first, length, advice: spans.append((first, length)) or 0)
+    monkeypatch.setattr(zoo_offload, "_advise", lambda base, row, row_bytes: advised.append((base, row, row_bytes)) or advise(base, row, row_bytes))
     for limit, ids in ((32, [[160, 420]]), (1, [[190, 301]])):
         monkeypatch.setattr(zoo_offload, "_ADVISED_READS", limit)
         np.testing.assert_array_equal(_bits(table(mx.array(ids))), _bits(module(mx.array(ids))))
-    monkeypatch.setattr(zoo_offload, "_advise", lambda mapped, row, row_bytes: False)
+    monkeypatch.setattr(zoo_offload, "_advise", lambda base, row, row_bytes: False)
     np.testing.assert_array_equal(_bits(table(mx.array([[180]]))), _bits(module(mx.array([[180]]))))
     assert len(advised) == 2 * fields and [len(jobs) for jobs in reads[-3:]] == [0, 2 * fields, fields]
+    offsets, owned = np.asarray(table._offsets), []
+    for i in (160, 420):
+        shard = int(np.searchsorted(offsets, i, side = "right")) - 1
+        owned += [(field.map.ctypes.data, i - int(offsets[shard]), field.row_bytes) for field in table._tables[shard].fields]
+    starts = [base + row * size for base, row, size in advised]
+    page = zoo_offload.mmap.PAGESIZE   # each advice covers exactly its row's pages
+    assert sorted(advised) == sorted(owned) and spans == [
+        (start // page * page, start + size - start // page * page) for start, (_, _, size) in zip(starts, advised)]
     monkeypatch.setattr(zoo_offload, "_ROW_CACHE_BYTES", 1)
     object.__setattr__(table, "_cache", zoo_offload._RowCache(sum(f.row_bytes for f in table._tables[0].fields)))
     for _ in range(2):
@@ -838,12 +1154,18 @@ def test_decode_fills_are_advised_past_the_small_limit_where_the_load_timed_it_f
     monkeypatch.setattr(zoo_inference, "_STAGED_ROWS_OFF", [])
     monkeypatch.setattr(zoo_offload, "_prefers_advised", prefers)
     monkeypatch.delenv("UNSLOTH_MLX_STAGED_PLE_ROWS")
+    timed = []
+    monkeypatch.setattr(zoo_offload, "_advise", lambda *args: timed.append(args) or advise(*args))
     offload_ple(model := _lazy_copy(lambda: _holder(name, module), str(tmp_path)), str(tmp_path), 1.0)
     table, reads, advised = _site(model, name), [], []
+    codes = {t.fields[0].map.ctypes.data: t for t in table._tables}   # calibration times code rows past the resident ones
+    assert timed and all(base in codes and codes[base].resident <= row < codes[base].rows for base, row, _ in timed)
     monkeypatch.setattr(zoo_offload, "_in_core", in_core)
     monkeypatch.setattr(zoo_offload, "read_ranges", lambda jobs, alongside = (): (reads.append(len(jobs)), read(jobs, alongside)))
     monkeypatch.setattr(zoo_offload, "_advise", lambda *args: advised.append(args[1]) or advise(*args))
-    rows = iter(range(11, 1000, 7))
+    monkeypatch.setattr(zoo_offload.fcntl, "fcntl", lambda *args: advised.append(args))
+    monkeypatch.setattr(zoo_offload, "_SERIAL_READS", 2)
+    rows = iter(range(11, 1000, 29))
     for preferred, decode, staging, misses, pool in ((True, True, True, 5, False), (True, True, True, 6, False),
                                                      (True, True, True, 7, True), (True, False, True, 5, True),
                                                      (False, True, True, 5, True), (True, True, True, 2, False),
@@ -860,8 +1182,208 @@ def test_decode_fills_are_advised_past_the_small_limit_where_the_load_timed_it_f
         finally:
             zoo_offload.STAGED_FILLS.fills = zoo_offload.STAGED_FILLS.decode = None
         np.testing.assert_array_equal(_bits(looked_up), _bits(module(ids)))
+        table._planes.join()
+        expected = [(t.cached_fd if not j else f.fd, 44, zoo_offload.struct.pack("qi4x", f.offset + (i - start) * f.row_bytes, f.row_bytes))
+                    for i in ids.tolist()[0] for t, start in zip(table._tables, table._offsets)
+                    if start <= i < start + t.rows for j, f in enumerate(t.fields)]
+        assert advised == expected if preferred and decode and staging and 2 < misses <= 6 else not any(isinstance(a, tuple) for a in advised)
         assert (sum(reads) > 0, len(advised) > 0) == (pool, not pool), (preferred, decode, staging, misses)
         reads.clear(), advised.clear()
+
+
+def test_decode_advises_each_quantization_field_where_calibrated(tmp_path, monkeypatch):
+    from unsloth_zoo.mlx import nax
+
+    _skip_without_uncached_reads(tmp_path)
+    name, module = _table("sharded_quantized")
+    monkeypatch.setattr(zoo_offload, "_in_core", lambda *args: True)
+    ids = np.array([11, 401, 999, 22, 35, 300, 507, 95, 603])
+    for tensor_units, calibrated in ((True, True), (False, True), (True, False), (False, False)):
+        monkeypatch.setattr(nax, "_nax_gpu", lambda: tensor_units)
+        monkeypatch.setattr(zoo_offload, "_prefers_advised", lambda tables: calibrated)
+        model = _lazy_copy(lambda: _holder(name, module), str(tmp_path))
+        offload_ple(model, str(tmp_path), 1.0)
+        table = _site(model, name)
+        for decode, count in ((True, 8), (False, 9), (True, 9)):
+            table._cache.ids.fill(-1)
+            calls = []
+            shards = np.searchsorted(table._offsets[1:], ids[:count], side = "right")
+            rows = ids[:count] - table._offsets[shards]
+            with monkeypatch.context() as patch:
+                patch.setattr(zoo_offload.fcntl, "fcntl", lambda *args: calls.append(args))
+                table._read(shards, rows, table._tables[0].buffers(count), decode)
+            expected = [(t.store.fd(t._first_path) if not j else f.fd, 44,
+                         zoo_offload.struct.pack("qi4x", f.offset + r * f.row_bytes, f.row_bytes))
+                        for k, r in zip(shards, rows) for t in [table._tables[k]] for j, f in enumerate(t.fields)]
+            assert calls == (expected if calibrated and decode and count > 8 else [])
+
+
+@pytest.mark.parametrize("field_time, preferred", [(1, True), (3, False)])
+def test_small_decode_fills_choose_measured_field_advice(tmp_path, monkeypatch, field_time, preferred):
+    name, module = _table("sharded_quantized")
+    monkeypatch.setattr(zoo_offload, "_prefers_advised", lambda tables: False)
+    model = _lazy_copy(lambda: _holder(name, module), str(tmp_path))
+    offload_ple(model, str(tmp_path), 1.0)
+    table = _site(model, name)
+    clock, advice, times = [0], [], []
+
+    def elapsed():
+        times.append(clock[0])
+        return clock[0]
+
+    def advise(tables, found, here, planes):
+        advice.append(planes)
+        return True
+
+    class TimedRows(np.ndarray):
+        def __setitem__(self, index, value):
+            clock[0] += field_time if advice[-1] else 2
+            super().__setitem__(index, value)
+
+    monkeypatch.setattr(zoo_offload, "time", SimpleNamespace(perf_counter = elapsed))
+    monkeypatch.setattr(zoo_offload, "_advise_rows", advise)
+
+    def gather(count, decode):
+        ids = (np.arange(count) * 97 + 5) % 1000
+        shards = np.searchsorted(table._offsets[1:], ids, side = "right")
+        rows = ids - table._offsets[shards]
+        table._cache.ids.fill(-1)
+        buffers = table._tables[0].buffers(count)
+        buffers[0] = buffers[0].view(TimedRows)
+        table._read(shards, rows, buffers, decode)
+        for position, (index, row) in enumerate(zip(shards, rows)):
+            for field, buffer in zip(table._tables[index].fields, buffers):
+                np.testing.assert_array_equal(buffer[position], field.map[row])
+
+    for count, decode in ((16, False), (8, True), (17, True)):
+        gather(count, decode)
+    object.__setattr__(table, "_advised_decode", True)
+    gather(8, True)
+    gather(16, True)
+    object.__setattr__(table, "_advised_decode", False)
+    assert advice == [False, False, False, False, True] and not times
+    advice.clear()
+    for _ in range(16):
+        gather(16, True)
+    assert advice == [False, True, True, False] * 4 and len(times) == 32
+    gather(9, True)
+    gather(16, True)
+    assert advice[-2:] == [preferred, preferred] and len(times) == 32
+    for _ in range(46):
+        gather(16, True)
+    assert len(times) == 32
+    field_time = 3 if preferred else 1
+    for _ in range(16):
+        gather(16, True)
+    gather(16, True)
+    assert advice[-17:] == [False, True, True, False] * 4 + [not preferred] and len(times) == 64
+
+    def fail_read(*args):
+        raise OSError("read failure")
+
+    table._cache.small_advice = zoo_offload._SmallFieldAdvice()
+    monkeypatch.setattr(zoo_offload, "_advise_rows", lambda *args: False)
+    monkeypatch.setattr(zoo_offload, "read_ranges", fail_read)
+    with pytest.raises(OSError, match = "read failure"):
+        gather(16, True)
+    assert table._cache.small_advice.samples == ([], [])
+
+
+def test_small_field_advice_ignores_samples_from_an_earlier_period():
+    advice = zoo_offload._SmallFieldAdvice()
+    planes, period = advice.choose()
+    for _ in range(62):
+        advice.choose()
+    assert advice.choose() == (False, None)
+    advice.observe(period, planes, 3)
+    assert advice.samples == ([3], [])
+    advice.choose()
+    advice.observe(period, planes, 4)
+    assert advice.samples == ([], [])
+
+
+@pytest.mark.parametrize("kind", ["dense", "quantized"])
+def test_bulk_offload_single_table_first_lookup(tmp_path, monkeypatch, kind):
+    name, module = _table(kind)
+    model = _lazy_copy(lambda: _holder(name, module), str(tmp_path))
+    offload_ple(model, str(tmp_path), 1.0)
+    monkeypatch.setattr(zoo_offload, "_STAGED_ROWS", 32)
+    ids = mx.arange(100)[None]
+    table = _site(model, name)
+    np.testing.assert_array_equal(_bits(table(ids)), _bits(module(ids)))
+    previous = table._planes
+    monkeypatch.setattr(zoo_offload, "_in_core", lambda *args: True)
+    np.testing.assert_array_equal(_bits(table(ids + 100)), _bits(module(ids + 100)))
+    assert table._planes is previous
+
+
+def test_bulk_offload_rewarms_evicted_planes_and_keeps_hit_positions(tmp_path, monkeypatch):
+    name, module = _table("sharded_quantized")
+    model = _lazy_copy(lambda: _holder(name, module), str(tmp_path))
+    offload_ple(model, str(tmp_path), 1.0)
+    table = _site(model, name)
+    monkeypatch.setattr(zoo_offload, "_in_core", lambda *args: False)
+    ids = mx.arange(3, 970, 5)[None]
+    monkeypatch.setattr(zoo_offload, "_STAGED_ROWS", ids[:, ::4].size)
+    table(ids[:, ::4])
+    table._planes.join()
+    previous = table._planes
+    calls, jobs, read = [], [], zoo_offload.read_ranges
+    monkeypatch.setattr(zoo_offload, "read_ranges", lambda batch, alongside = (): (jobs.extend(batch), read(batch, alongside)))
+
+    def record(fd, cmd, arg):
+        calls.append((fd, cmd, zoo_offload._RADVISORY.unpack(arg)))
+
+    monkeypatch.setattr(zoo_offload.fcntl, "fcntl", record)
+    monkeypatch.setattr(zoo_offload.mmap, "PAGESIZE", 16)
+    np.testing.assert_array_equal(_bits(table(ids)), _bits(module(ids)))
+    assert previous is not table._planes and not table._planes.is_alive()
+    expected = []
+    for i, row in enumerate(ids[0].tolist()):
+        if i % 4:
+            shard = np.searchsorted(table._offsets, row, side = "right") - 1
+            t = table._tables[shard]
+            _, offset = t.fields[0].location(row - table._offsets[shard])
+            expected.append((t.cached_fd, zoo_offload._F_RDADVISE, (offset, t.fields[0].row_bytes)))
+    assert not jobs and calls == expected
+
+    existing = table._planes
+    with monkeypatch.context() as active:
+        active.setattr(existing, "is_alive", iter([True, False]).__next__)
+        np.testing.assert_array_equal(_bits(table(ids + 3)), _bits(module(ids + 3)))
+        assert table._planes is existing and not jobs
+
+    with monkeypatch.context() as failed:
+        readv = os.preadv
+        start = table._tables[0].fields[1].offset
+
+        def partial(fd, buffers, at):
+            if threading.current_thread().name == "unsloth-ple-planes" and at != start:
+                return 0
+            return readv(fd, buffers, at)
+
+        failed.setattr(os, "preadv", partial)
+        np.testing.assert_array_equal(_bits(table(ids + 4)), _bits(module(ids + 4)))
+        assert jobs
+        jobs.clear()
+        table._cache.ids.fill(-1)
+        failed.setattr(zoo_offload, "_in_core", lambda *args: True)
+        np.testing.assert_array_equal(_bits(table(ids)), _bits(module(ids)))
+        assert len(jobs) == ids.size * len(table._tables[0].fields)
+    jobs.clear()
+
+    with monkeypatch.context() as small:
+        small.setattr(zoo_offload.mmap, "PAGESIZE", 8)
+        np.testing.assert_array_equal(_bits(table(ids + 2)), _bits(module(ids + 2)))
+        assert jobs
+    jobs.clear()
+
+    def unavailable(*args):
+        raise OSError
+
+    monkeypatch.setattr(zoo_offload.fcntl, "fcntl", unavailable)
+    np.testing.assert_array_equal(_bits(table(ids + 1)), _bits(module(ids + 1)))
+    assert jobs
 
 
 def test_prefetched_rows_are_looked_up_from_the_row_cache(tmp_path, monkeypatch):
@@ -879,6 +1401,17 @@ def test_prefetched_rows_are_looked_up_from_the_row_cache(tmp_path, monkeypatch)
     reads.clear()
     np.testing.assert_array_equal(_bits(table(ids)), _bits(module(ids)))
     assert sum(reads) == 0
+    many = np.arange(13, 1000, 41)[None, ::-1].repeat(2, axis = 1)
+    held, reads[:] = table.prepare(many), []
+    np.testing.assert_array_equal(_bits(table.prepared(held, many)), _bits(module(mx.array(many))))
+    prefix = many[:, :-2]
+    np.testing.assert_array_equal(_bits(table.prepared(held, prefix)), _bits(module(mx.array(prefix))))
+    changed = prefix.copy()
+    changed[0, -1] += 1
+    assert table.prepared(held, changed) is None
+    distinct = np.array([[401, 11, 150]])
+    np.testing.assert_array_equal(_bits(table.prepared(table.prepare(distinct), distinct)), _bits(module(mx.array(distinct))))
+    assert sum(reads) == 0 and table.prepared(held, many[:, ::-1]) is None
 
 
 def test_offloaded_rows_are_never_loaded(tmp_path):
@@ -1044,7 +1577,7 @@ def test_offloaded_experts_take_the_nax_expert_routes(tmp_path, monkeypatch, int
         monkeypatch.setattr(nax, "sorted_gather_qmm", stand_in)
         monkeypatch.setattr(nax, "int8_gather_qmm", stand_in)
         # The int8 check compares against int8-rounded activations, which the stock stand-in does not use.
-        monkeypatch.setattr(inference, "_nax_int8_qmm_matches_native", lambda *args: True)
+        monkeypatch.setattr(inference, "_nax_int8_qmm_matches_native", lambda *args, **kwargs: True)
     stock = _lazy_copy(lambda: _moe("lm", hidden = 128), str(tmp_path))
     # Within the slots: too few routes per expert for the full table's sorted kernel, then enough; over the slots.
     calls = [(mx.random.normal((1, n, 512), key = mx.random.key(n)).astype(mx.bfloat16), _routes((1, n), n, among))
@@ -1062,6 +1595,7 @@ def test_offloaded_experts_take_the_nax_expert_routes(tmp_path, monkeypatch, int
     monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
     monkeypatch.setattr(nax, "_SORTED_GATHER_ROWS", {4: (4, 1000)})
     monkeypatch.setattr(nax, "_INT8_PREFILL_EXPERT_ROWS", {4: (4, 4)})
+    monkeypatch.setattr(nax, "int8_gather_beats_a16", lambda *args: True)
     for verified in ("_NAX_SORTED_GATHER_VERIFIED", "_NAX_INT8_QMM_VERIFIED"):
         monkeypatch.setattr(inference, verified, {})
     with inference.nax_quantized_linear(model, int8):

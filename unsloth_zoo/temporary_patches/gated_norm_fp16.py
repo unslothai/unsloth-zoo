@@ -44,7 +44,7 @@ _RECOMPUTE_OK = {}
 
 
 def _enabled():
-    return os.environ.get("UNSLOTH_GATED_NORM_FP16", "0") == "1"
+    return os.environ.get("UNSLOTH_GATED_NORM_FP16", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 class _Box:
@@ -208,6 +208,7 @@ def _make_norm_forward(original_forward, round_product = True):
         box = self.__dict__.get(_BOX)
         if (
             box is None
+            or torch.compiler.is_compiling()
             or args or kwargs
             or gate is None
             or hidden_states.dtype != torch.float16
@@ -317,7 +318,9 @@ def _layer_eligible(layer, hidden_states):
 
 def _make_layer_forward(original_forward):
     def forward(self, hidden_states, *args, **kwargs):
-        if not _enabled() or not _layer_eligible(self, hidden_states):
+        # Eager only: traced, the box / unscale hooks never rescale (grads still overflow), and the guards on the
+        # engagement count recompile per call, so a checkpoint recompute picks another graph (CheckpointError).
+        if torch.compiler.is_compiling() or not _float16_run(hidden_states) or not _enabled() or not _layer_eligible(self, hidden_states):
             return original_forward(self, hidden_states, *args, **kwargs)
         box = _Box()
         norm = self.norm

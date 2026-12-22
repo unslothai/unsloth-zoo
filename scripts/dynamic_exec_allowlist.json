@@ -258,6 +258,14 @@
       "reason": "`model_location` is built from `model_type`, re-validated against [a-z0-9_]+ at the top of this function (see PR #1083); `module` / `check` / `key` come from dir() of the imported modeling file or from class and dict regexes over its inspect.getsource. Nothing here is read from a downloaded config or checkpoint."
     },
     {
+      "path": "unsloth_zoo/mlx/inference.py",
+      "qualname": "_banded_source_matches",
+      "sink": "compile",
+      "kind": ".join()",
+      "hash": "d8330882e049247e",
+      "reason": "Compiles the source file of an already imported mlx-vlm function (inspect.findsource on its own code object, under its original co_filename) only to find the code object that source produces and compare it with the live one; the result is never executed. A live code object that is not the one its file compiles to was replaced at runtime, so the banded-mask route refuses it and keeps the guarded call. No caller input, network data or file the import machinery did not already load reaches the compiled text."
+    },
+    {
       "path": "unsloth_zoo/patching_utils.py",
       "qualname": "<module>",
       "sink": "exec",
