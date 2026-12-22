@@ -810,7 +810,17 @@ class DraftController:
         plain_worth = plain_rate * self.plain_margin
         pairs = self._replay_pairs(rows)
         replay_per_token = self._replay_seconds(pairs, rows, room) / min(room, SizedTreeBudget.PROBE_SETTLED_EVERY)
+        def affordable(depth: int, price: float, rate: float) -> bool:
+            loss = price - expected(depth) / rate
+            regret = (2 if costs.get(depth) else 3) * max(0.0, loss)
+            if state.catch_up > self.max_depth + 1:
+                # Untimed, a backlog is assumed to replay in chunks: priced as single pairs it would outgrow the budget unmeasured.
+                per_pair = self.catch_up_cost.value or self._mtp_plain_step() * self._BACKLOG_CATCH_UP
+                regret += max(0.0, loss + state.catch_up * per_pair)
+            return regret <= credit
+
         rates = {0: plain_rate}
+        bound = lambda depth: rates[depth] * upper(depth) / expected(depth)
         for depth, price in prices.items():
             if depth <= widest:
                 emitted = expected(depth)
@@ -826,12 +836,6 @@ class DraftController:
         elif (best or not pairs) and reply.depth in rates and (reply.rounds < reply.check_at
                                                       or rates[reply.depth] * (1 + self.explore_fraction / 2) >= threshold):
             best = reply.depth
-        threshold = max(rates[best], plain_worth)
-        uncalibrated = self.plain_seconds() is None
-        if threshold and (copies := self._winning_copy(rows, minimum_rate = threshold)):
-            if uncalibrated and room > self.max_depth + 1:
-                return RoundPlan("plain", min(room, 3))
-            return self._mtp_plain_recheck(reply, room, self.score(copies, rows)) or copies
         if 0 < reply.trial <= widest and reply.attempts < samples:
             self._reference = reply.reference
             return round_at(reply.trial, True)
@@ -839,25 +843,28 @@ class DraftController:
             for depth in (anchor, 1, 2):
                 if depth <= widest and depth not in prices and reply.trials.get(depth, 0) < samples:
                     return round_at(depth, True)
-        if uncalibrated and (pairs or room > self.max_depth + 1):
+        if self.plain_seconds() is None and (pairs or room > self.max_depth + 1):
             return RoundPlan("plain", min(room, 3))
+        if threshold and (copies := self._winning_copy(rows, minimum_rate = threshold)):
+            rate = self.score(copies, rows)
+            if retry := self._mtp_plain_recheck(reply, room, rate):
+                return retry
+            rival = max((depth for depth in rates if depth), key = bound, default = None)
+            if (rival is not None and room > self.max_depth + 1 and bound(rival) > rate and self._due(state, "draft")
+                    and affordable(rival, prices[rival], rate)):
+                self._reference = rate
+                return round_at(rival, True)
+            return copies
         if not prices or not rates[best]:
             return None
         if anchored:
             return round_at(anchor)
         incumbent = round_at(best) if best else RoundPlan("plain", min(room, self.max_window, SizedTreeBudget.PROBE_EVERY))
 
-        def affordable(depth: int, price: float) -> bool:
-            loss = price - expected(depth) / rates[best]
-            regret = (2 if costs.get(depth) else 3) * max(0.0, loss)
-            if state.catch_up > self.max_depth + 1:
-                regret += max(0.0, loss + self._replay_seconds(state.catch_up, rows))
-            return regret <= credit
-
         if (not best or reply.rounds >= reply.check_at) and room > self.max_depth + 1 and credit >= 0:
             if not best and state.stats.unspeculated >= self.probe_every and self.steps >= reply.plain_retry_at:
                 rival = max((depth for depth in rates if depth), key = rates.get, default = None)
-                if rival is not None and room > self.max_depth + rival + 2 and affordable(rival, prices[rival]):
+                if rival is not None and room > self.max_depth + rival + 2 and affordable(rival, prices[rival], rates[best]):
                     self._reference = plain_rate
                     return round_at(rival, True)
             elif best and best == reply.depth:
@@ -865,10 +872,9 @@ class DraftController:
                           reply.rounds - reply.rechecked.get(depth, -SizedTreeBudget.PROBE_EVERY) >= SizedTreeBudget.PROBE_EVERY]
                 rival = max(rivals, key = rates.get, default = None)
                 if rival is not None and rates[rival] * self.probe_margin < rates[best]:
-                    hopeful = {depth: rates[depth] * upper(depth) / expected(depth) for depth in rivals}
-                    rival = max(hopeful, key = hopeful.get)
-                    rival = rival if hopeful[rival] > rates[best] else None
-                if rival is not None and affordable(rival, prices[rival]):
+                    rival = max(rivals, key = bound)
+                    rival = rival if bound(rival) > rates[best] else None
+                if rival is not None and affordable(rival, prices[rival], rates[best]):
                     self._reference = rates[best]
                     return round_at(rival, True)
             points = sorted(prices.items())
@@ -876,7 +882,7 @@ class DraftController:
                 if depth in prices or reply.trials.get(depth, 0) >= samples:
                     continue
                 cost = self._extrapolate(points, depth, self._VERIFY_SLOPE / plain_rate if plain_rate else 0.0)
-                if upper(depth) > cost * rates[best] * self.hysteresis and affordable(depth, cost):
+                if upper(depth) > cost * rates[best] * self.hysteresis and affordable(depth, cost, rates[best]):
                     self._reference = rates[best] or None
                     return round_at(depth, True)
         if best and (retry := self._mtp_plain_recheck(reply, room, rates[best])):
@@ -1398,6 +1404,8 @@ class DraftController:
                   for row, state in zip(plan.rows, rows) if row.source == "draft" and row.length]
         draft_rows = [state for row, state in zip(plan.rows, rows) if row.source == "draft"]
         catch_up = self._replay_pairs(draft_rows)
+        if catch_up and catch_up_seconds > 0 and (plan.split or len(rows) == 1 and rows[0].stats.mtp is not None):
+            self.catch_up_cost.update_time(catch_up_seconds / catch_up, self.cost_alpha)
         verify = self.verify_cost.setdefault(bucket, {}).setdefault(plan.width, _Ema())
         if plan.split:
             self._since_split = 0
@@ -1418,8 +1426,6 @@ class DraftController:
                     rate = max(self.cost_alpha, 1.0 / (cost.count + 1))
                     self.draft_replay_pairs[depth] += rate * (pairs - self.draft_replay_pairs[depth])
                 cost.update_time(sample, self.cost_alpha)
-            if catch_up and catch_up_seconds > 0:
-                self.catch_up_cost.update_time(catch_up_seconds / catch_up, self.cost_alpha)
         else:
             self._since_split += 1
             drafting = sum(self._draft_seconds(depth) for depth in depths)
@@ -1455,10 +1461,11 @@ class DraftController:
         reply.rounds += 1
         if plan.mtp_probe:
             reply.plain_retry_at = self.steps + self.probe_every
-            reply.attempts = reply.attempts + 1 if reply.trial == depth else 1
+            timed = int(not first_use)
+            reply.attempts = timed + (reply.attempts if reply.trial == depth else 0)
             reply.trial = depth
             reply.reference = self._reference
-            reply.trials[depth] = reply.trials.get(depth, 0) + 1
+            reply.trials[depth] = reply.trials.get(depth, 0) + timed
             if len(self._mtp_costs.get(depth, ())) >= 2:
                 reply.rechecked[depth] = reply.rounds
         else:

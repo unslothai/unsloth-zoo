@@ -1609,6 +1609,51 @@ def test_mtp_retries_deeper_positions_an_earlier_load_rejected(priced):
     assert set(used[-32:]) == {3}
 
 
+def test_mtp_copies_must_beat_the_best_depth_not_the_startup_anchor():
+    c, row = _native_mtp([[0.030] * 4, [0.032] * 4, [0.034] * 4], plain = 0.020)
+    row.stats.mtp.rounds, row.copy_available = 0, 1
+    row.stats.draft[:], row.stats.copy = [_Ema(0.99, 100) for _ in range(3)], _Ema(0.99, 100)
+    c.verify_cost[1] = {2: _Ema(0.024, 2)}
+    assert c.plan([row]).rows == (RowPlan("draft", 1),)
+    row.stats.draft[:] = [_Ema(0.1, 100) for _ in range(3)]
+    assert c.plan([row]).rows[0].source == "copy"
+
+
+def test_mtp_first_use_rounds_do_not_exhaust_a_depths_trials():
+    c, row = _native_mtp([[]], depth = 1)
+    row.stats.mtp.rounds = 0
+    c._mtp_costs.clear()
+    for index in range(6):
+        plan = c.plan([row])
+        assert plan.rows == (RowPlan("draft", 1),) and plan.mtp_probe
+        c.record_round(plan, [row], [1], seconds = 0.016, first_use = index < 3)
+        c.observe_interval(0.016)
+        if len(c._mtp_costs.get(1, ())) >= 2:
+            break
+    assert len(c._mtp_costs[1]) == 2
+
+
+def test_mtp_retries_drafts_while_copies_win():
+    c, _ = _native_mtp([[0.018] * 4], depth = 1, plain = 0.020)
+    c.draft_acceptance[0] = _Ema(0.05, 10_000)
+    row = RowState(c.new_reply(), copy_available = 1)
+    row.stats.mtp.rounds, row.stats.copy, c.verify_cost[1] = 4, _Ema(0.5, 100), {2: _Ema(0.024, 2)}
+    assert c.plan([row]).rows[0].source == "copy"
+    c._credit = 0.1
+    plan = c.plan([row])
+    assert plan.rows == (RowPlan("draft", 1),) and plan.mtp_probe
+
+
+def test_mtp_times_a_backlog_before_pricing_drafts_out_of_a_plain_reply():
+    c, row = _native_mtp([[0.016] * 4], depth = 1, plain = 0.014)
+    row.remaining, row.catch_up, row.stats.draft[0], c._credit = None, 512, _Ema(0.1, 100), 0.1
+    c.record_plain([row], 512, 512 * 0.014, 0.014)
+    plan = c.plan([row])
+    assert plan.rows == (RowPlan("draft", 1),) and plan.mtp_probe
+    c.record_round(plan, [row], [1], seconds = 0.026, catch_up_seconds = 0.010)
+    assert c.catch_up_cost.value == pytest.approx(0.010 / 512)
+
+
 def test_mtp_copy_probes_back_off_without_mutating_shared_backoff():
     c, row = _native_mtp([[0.008] * 3], depth = 1, plain = 0.020)
     c._credit, row.copy_available = 1.0, 6
