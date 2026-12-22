@@ -1677,6 +1677,24 @@ def test_mtp_refreshes_stale_and_missing_depth_prices(stale, actual, accepted):
     assert Counter(used[-64:]).most_common(1)[0][0] == accepted
 
 
+def test_mtp_retries_a_depth_whose_trial_was_stalled():
+    c, row = _native_mtp([[0.018] * 8, [0.021] * 8])
+    row.remaining, row.stats.draft[:], stalls, used = None, [_Ema(0.97, 100) for _ in range(3)], 3, []
+    while row.stats.tokens < 4096:
+        plan = c.plan([row])
+        if plan.kind == "plain":
+            c.record_plain([row], plan.length, plan.length * 0.014, 0.014)
+            continue
+        depth = plan.rows[0].length
+        seconds = (0.018, 0.021, 0.0245)[depth - 1]
+        c.record_round(plan, [row], [depth], seconds = seconds)
+        stalled = depth == 3 and stalls > 0
+        stalls -= stalled
+        c.observe_interval(1.0 if stalled else seconds)
+        used.append(depth)
+    assert Counter(used[-64:]).most_common(1)[0][0] == 3
+
+
 def test_mtp_tries_an_unpriced_depth_while_copies_win():
     c, row = _native_mtp([[0.030] * 4, [0.032] * 4], plain = 0.050)
     row.stats.draft[:], row.stats.copy = [_Ema(0.99, 100) for _ in range(3)], _Ema(0.99, 100)

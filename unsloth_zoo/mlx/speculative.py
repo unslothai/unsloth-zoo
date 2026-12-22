@@ -842,8 +842,7 @@ class DraftController:
 
         def stale(rate: float) -> int | None:
             # Gated at a known price: a slow or guessed estimate cannot veto its own refresh.
-            others = [depth for depth in range(1, widest + 1) if depth != reply.depth
-                      and (depth in prices or reply.trials.get(depth, 0) < samples)]
+            others = [depth for depth in range(1, widest + 1) if depth != reply.depth]
             oldest = min(others, key = lambda depth: self._mtp_priced_at.get(depth, 0.0), default = None)
             if (oldest is None or not prices
                     or self.steps - self._mtp_priced_at.get(oldest, 0.0) < 4 * self.probe_every * len(others)):
