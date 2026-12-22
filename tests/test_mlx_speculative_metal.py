@@ -5958,7 +5958,8 @@ def test_head_scan_gates_row_skipping_on_measured_miss_budget(qwen_4bit, monkeyp
         run_plain_pause(True, [0.10, 0.10, 0.0002], 0.50, 0.10, 2)
         run_plain_pause(True, [0.10, 0.06], 0.02, 0.08, 2)
         run_plain_pause(False, [0.10, 0.04], 5.0, 0.04, 2)
-    del orig_push, timed_round, orig_round, run_plain_pause, eng2, drafter2   # a live drafter keeps Fast Verify, and so trees, off
+    del timed_round, run_plain_pause, eng2
+    orig_push = orig_round = drafter2 = None   # a live drafter keeps Fast Verify, and so trees, off
     gc.collect()
     assert inference._FAST_VERIFY_PIN not in inference._fast_verify_state(model)
     # 3) Tree-only reply (_tree_round on fresh engine): proves tree_commit ran and live tree scan skips.
