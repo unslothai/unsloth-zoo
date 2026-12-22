@@ -3235,7 +3235,8 @@ def _split_saved_vocab(model):
             if module.disable_adapters or len(active) != 1 or active[0] not in module.modules_to_save:
                 return False
             original, module = module.original_module, module.modules_to_save[active[0]]
-        if type(original) is not kind or type(module) is not kind or module.weight.shape != original.weight.shape:
+        plain = _is_word_table(module, original) if kind is torch.nn.Embedding else type(module) is kind
+        if not plain or type(original) is not type(module) or module.weight.shape != original.weight.shape:
             return False
         originals.append(original.weight)
         weights.append(module.weight)
@@ -3461,7 +3462,7 @@ def _stream_merge_source(model, table_keys = None, token_tables = None, expert_a
             if len(active) != 1 or active[0] not in layer.trainable_tokens_delta:
                 return None
             table = layer.base_layer
-            if not ((module is hf.get_input_embeddings() and type(table) is torch.nn.Embedding)
+            if not ((module is hf.get_input_embeddings() and _is_word_table(table, table))
                     or (module is hf.get_output_embeddings() and type(table) is torch.nn.Linear and table.bias is None)):
                 return None
             weight, rows = table.weight, layer.trainable_tokens_delta[active[0]]
