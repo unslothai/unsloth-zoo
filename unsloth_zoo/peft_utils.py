@@ -1013,6 +1013,7 @@ _TEXT_DECODER_NAMES = (
     # The full model itself, as transformers before 4.52 named it.
     (("language_model.model.", "model.language_model."), ("language_model.lm_head", "lm_head"),
      ("vision_tower.", "model.vision_tower."), ("multi_modal_projector.", "model.multi_modal_projector.")),
+    (("visual.", "model.visual."), ("model.", "model.language_model.")),  # the same for Qwen2-VL and Qwen2.5-VL
 )
 
 
@@ -1063,7 +1064,17 @@ def adapter_layout_kwargs(model, adapter_name, config = None, **hub_kwargs):
         return {}
     paths = {key.split(".lora_", 1)[0].split(".base_layer", 1)[0] for key in keys if ".lora_" in key}
     modules = dict(model.named_modules())
-    lost = [path for path in paths if path not in modules]
+    own_mapping = getattr(model, "_checkpoint_conversion_mapping", None) or {}
+
+    def converted(path):
+        """The name PEFT itself gives a saved path: the first matching entry of the class's mapping."""
+        for pattern, new in own_mapping.items():
+            name, count = re.subn(pattern, new, path)
+            if count:
+                return name
+        return path
+
+    lost = [path for path in paths if path not in modules and converted(path) not in modules]
     names = [pairs for full in _TEXT_DECODER_NAMES for pairs in (full, tuple((b, a) for a, b in full))]
 
     def rename(name, pairs = None):
@@ -1082,8 +1093,8 @@ def adapter_layout_kwargs(model, adapter_name, config = None, **hub_kwargs):
         if config is None:
             from peft import PeftConfig
             config = PeftConfig.from_pretrained(adapter_name, **hub_kwargs)
-        renamed = {path: path if path in modules else rename(path) for path in paths}
-        renamed = {path: name for path, name in renamed.items() if name in modules}
+        renamed = {path: next((n for n in (path, rename(path), converted(path)) if n in modules), None) for path in paths}
+        renamed = {path: name for path, name in renamed.items() if name}
         config = copy.deepcopy(config)
         config.target_parameters = [rename(t) for t in getattr(config, "target_parameters", None) or ()] or None
         stacks = tuple(config.target_parameters or ())
@@ -1107,7 +1118,7 @@ def adapter_layout_kwargs(model, adapter_name, config = None, **hub_kwargs):
     print(f"Unsloth: This LoRA was saved with other layer names. Mapped {len(renamed)} layers to "
           f"{type(model).__name__}.")
     mapping = {"^" + re.escape(old): new for old, new in renames}
-    mapping.update(getattr(model, "_checkpoint_conversion_mapping", None) or {})
+    mapping.update(own_mapping)
     return {"config": config, "key_mapping": mapping}
 
 

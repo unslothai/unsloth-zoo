@@ -188,6 +188,28 @@ def test_adapter_with_the_names_of_transformers_before_4_52(tmp_path, kind):
         assert lora and all(float(v.abs().max()) > 0 for v in lora.values())
 
 
+def test_old_qwen2_5_vl_names_keep_the_vision_lora(tmp_path):
+    """Before transformers 4.52: model.layers beside visual.blocks, in the full model."""
+    text = dict(TEXT, rope_parameters = None, rope_scaling = {"type": "mrope", "mrope_section": [1, 1, 2]})
+    config = transformers.Qwen2_5_VLConfig(
+        text_config = {k: v for k, v in text.items() if v is not None and k != "head_dim"},
+        vision_config = dict(depth = 1, hidden_size = 16, intermediate_size = 24, num_heads = 2, out_hidden_size = 32),
+    )
+    model = transformers.Qwen2_5_VLForConditionalGeneration(config).float()
+    weights = {k: v.clone() for k, v in model.state_dict().items()}
+    train(model, tmp_path, NAMES + ["qkv"])
+    file = tmp_path / "adapter_model.safetensors"
+    saved = load_file(file)
+    assert any("visual" in key for key in saved)
+    save_file({k.replace("model.language_model.", "model.").replace("model.visual.", "visual."): v
+               for k, v in saved.items()}, file)
+    base = transformers.Qwen2_5_VLForConditionalGeneration(config).float()
+    base.load_state_dict(weights)
+    loaded = load(base, tmp_path).state_dict()
+    for key, value in saved.items():
+        torch.testing.assert_close(loaded[key.replace(".weight", ".default.weight")], value, atol = 0, rtol = 0)
+
+
 def test_missing_adapter_is_left_to_peft(build, tmp_path):
     assert adapter_layout_kwargs(build("text"), str(tmp_path / "nothing")) == {}
 
