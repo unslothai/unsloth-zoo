@@ -1644,9 +1644,10 @@ class FastCPUModel:
                 own_kwargs = dict(tokenizer_kwargs, gguf_file = kwargs["gguf_file"])
             tokenizer = AutoTokenizer.from_pretrained(model_name, **own_kwargs)
         # Transformers drops these load options. A later tokenizer.model lookup must use the same source.
-        tokenizer._unsloth_tokenizer_source_kwargs = {
-            k: own_kwargs[k] for k in ("revision", "cache_dir", "subfolder", "local_files_only") if k in own_kwargs
-        }
+        source_keys = ("revision", "cache_dir", "subfolder", "local_files_only")
+        tokenizer._unsloth_tokenizer_source_kwargs = {k: own_kwargs[k] for k in source_keys if k in own_kwargs}
+        model._unsloth_tokenizer_base_source = (
+            model_name, {k: tokenizer_kwargs[k] for k in source_keys if k in tokenizer_kwargs})
         # A saved pad past the base vocab gets its row from the resize below, so repair after it.
         if adapter_name is None and resize_model_vocab is None:
             _fix_cpu_pad_token(model, tokenizer)
@@ -4244,7 +4245,8 @@ def save_pretrained_merged(self, save_directory, tokenizer = None, save_method =
         _move_aside_lora_adapter(save_directory)
     if tokenizer is not None:
         tokenizer.save_pretrained(save_directory)
-        preserve_sentencepiece_tokenizer_assets(tokenizer, save_directory, token = kwargs.get("token"))
+        preserve_sentencepiece_tokenizer_assets(tokenizer, save_directory, token = kwargs.get("token"),
+                                                base_source = getattr(self, "_unsloth_tokenizer_base_source", None))
     return save_directory
 
 
@@ -4343,7 +4345,8 @@ def _save_gguf(self, save_directory, tokenizer, methods, imatrix, token = None):
     _save_merged(self, merged_directory, "merged_float32")
     if tokenizer is not None:
         tokenizer.save_pretrained(merged_directory)
-        preserve_sentencepiece_tokenizer_assets(tokenizer, merged_directory, token = token)
+        preserve_sentencepiece_tokenizer_assets(tokenizer, merged_directory, token = token,
+                                                base_source = getattr(self, "_unsloth_tokenizer_base_source", None))
     quantizer, converter = install_llama_cpp(print_output = False)
     base_name = os.path.basename(os.path.normpath(save_directory)) or "model"
     direct = {"bf16", "f16", "q8_0", "f32"}

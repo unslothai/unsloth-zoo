@@ -1089,6 +1089,44 @@ def test_cpu_sentencepiece_save_and_reload(monkeypatch, tmp_path, method):
     loader.save_pretrained_gguf(model, str(tmp_path / "out"), tokenizer)
 
 
+def _byte_fallback_tokenizer(name_or_path, byte_fallback = True):
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+
+    backend = Tokenizer(models.BPE(vocab = {"<unk>": 0, "a": 1}, merges = [], unk_token = "<unk>", byte_fallback = byte_fallback))
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object = backend, unk_token = "<unk>")
+    tokenizer.name_or_path = str(name_or_path)
+    return tokenizer
+
+
+@pytest.mark.parametrize("name", ["adapter", ""])
+@pytest.mark.parametrize("byte_fallback", [True, False])
+def test_cpu_sentencepiece_falls_back_to_the_base_model(monkeypatch, tmp_path, name, byte_fallback):
+    # An adapter folder saved by Transformers 5, or a tokenizer rebuilt by get_chat_template, has no tokenizer.model.
+    loader, model, _ = _stub_gguf_export(monkeypatch, tmp_path)
+    base, adapter, out = tmp_path / "base" / "sub", tmp_path / "adapter", tmp_path / "out"
+    base.mkdir(parents = True)
+    adapter.mkdir()
+    (base / "tokenizer.model").write_bytes(b"base")
+    model._unsloth_tokenizer_base_source = (str(base.parent), {"subfolder": "sub"})
+    loader.save_pretrained_merged(model, out, _byte_fallback_tokenizer(adapter if name else "", byte_fallback))
+    assert (out / "tokenizer.model").is_file() is byte_fallback
+
+
+@pytest.mark.parametrize("byte_fallback", [True, False])
+def test_cpu_sentencepiece_warns_when_the_lookup_is_offline(monkeypatch, tmp_path, caplog, byte_fallback):
+    from huggingface_hub.errors import LocalEntryNotFoundError
+    from unsloth_zoo import llama_cpp
+
+    def offline(*args, **kwargs):
+        raise LocalEntryNotFoundError("offline")
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", offline)
+    with caplog.at_level("WARNING", logger = llama_cpp.logger.name):
+        llama_cpp.preserve_sentencepiece_tokenizer_assets(_byte_fallback_tokenizer("org/model", byte_fallback), tmp_path)
+    assert ("Could not restore SentencePiece" in caplog.text) is byte_fallback
+
+
 @pytest.mark.parametrize("case", ["missing", "no_model", "correct", "stale", "write_error"])
 def test_cpu_sentencepiece_restore_is_selective(monkeypatch, tmp_path, case):
     import json
