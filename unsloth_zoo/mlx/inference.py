@@ -13943,7 +13943,7 @@ def _split_tree_attention(queries, keys, values, scale, mask):
     if (_split_tree_cell(rows, heads, keys.shape[1], dim, queries.dtype)
             and attention.split_verify_attention_supported(queries, keys, values)
             and attention.split_tree_attention_ready(rows)):
-        return attention.split_verify_attention(queries, keys, values, scale, mask = mask)
+        return attention.split_tree_attention(queries, keys, values, scale, mask)
     return None
 
 
