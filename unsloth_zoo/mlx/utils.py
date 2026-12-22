@@ -19789,8 +19789,7 @@ def _is_same_file(a, b):
 
 
 def _gguf_file_stem(model):
-    """Leaf of the loaded repo id or local path; "model" when that leaf cannot name a file inside save_directory."""
-    # "/models/Foo/" or "." would leave an empty name, and the files would land beside save_directory.
+    # A stem of "", "." or ".." would write files beside save_directory, or mangle the name for "..".
     stem = str(getattr(model, "_hf_repo", None) or "").rstrip("/").split("/")[-1]
     return "model" if stem in ("", ".", "..") else stem
 

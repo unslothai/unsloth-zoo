@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""MLX GGUF files stay inside save_directory whatever form the model path took; runs on the torch shim."""
-
 import types
 from pathlib import Path
 
@@ -34,7 +32,7 @@ def _install_mlx_torch_shim():
 def _export(monkeypatch, tmp_path, repo, **kwargs):
     import test_mlx_save_export_regressions as regressions
     import unsloth_zoo.mlx.utils as mutils
-    assert Path(mutils.__file__).resolve() == ROOT / "unsloth_zoo" / "mlx" / "utils.py"  # this arm's own tree
+    assert Path(mutils.__file__).resolve() == ROOT / "unsloth_zoo" / "mlx" / "utils.py"
     regressions._stub_gguf_export(monkeypatch, tmp_path)
     out = tmp_path / "exports" / "out"
     kwargs.setdefault("quantization_method", ["q4_k_m", "bf16"])
@@ -52,13 +50,13 @@ def _export(monkeypatch, tmp_path, repo, **kwargs):
     ("..", "model"),
 ])
 def test_gguf_stays_inside_save_directory(monkeypatch, tmp_path, repo, stem):
-    for _ in range(2):  # a repeated export writes the same files
+    for _ in range(2):
         with monkeypatch.context() as patch:
             run = tmp_path / str(len(list(tmp_path.iterdir())))
             run.mkdir()
             out, result = _export(patch, run, repo)
         expected = [f"{stem}.BF16.gguf", f"{stem}.Q4_K_M.gguf"]
-        assert [p.name for p in out.parent.iterdir()] == ["out"]  # nothing written beside it
+        assert [p.name for p in out.parent.iterdir()] == ["out"]
         assert sorted(p.name for p in out.iterdir()) == expected
         assert sorted(Path(f).name for f in result["gguf_files"]) == expected
 
