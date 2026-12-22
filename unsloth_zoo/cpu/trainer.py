@@ -2220,6 +2220,18 @@ def _tokenize_text_row(example, tokenizer, field, eos, ends, auto_eos):
     return {"input_ids": tokenizer(text, add_special_tokens = add_special_tokens)["input_ids"]}
 
 
+def _warn_first_text_without_bos(dataset, processing_class, args, formatting_func, dataset_name):
+    """The GPU route's warning, on the text TRL will tokenize."""
+    from unsloth_zoo.dataset_utils import _response_tokenizer, _warn_plain_text_without_bos
+    first = next(iter(dataset), None) or {}
+    if "input_ids" in first or "messages" in first or (getattr(args, "dataset_kwargs", None) or {}).get("skip_prepare_dataset"):
+        return
+    if formatting_func is not None: text = formatting_func(first)
+    elif "completion" in first: text = first.get("prompt")
+    else: text = first.get(getattr(args, "dataset_text_field", None) or "text")
+    _warn_plain_text_without_bos(processing_class, _response_tokenizer(processing_class)[0], text, dataset_name)
+
+
 def _drop_prompt_without_completion(dataset, processing_class, args, formatting_func):
     """Drop an unpaired `prompt` beside messages/text: TRL would read it as half a pair (KeyError 'completion')."""
     from transformers import PreTrainedTokenizerBase
@@ -2536,6 +2548,7 @@ def _make_cpu_sft_trainer(base):
 
         def _prepare_dataset(self, dataset, processing_class, args, packing, formatting_func, dataset_name):
             from unsloth_zoo.dataset_utils import rank_zero_first
+            _warn_first_text_without_bos(dataset, processing_class, args, formatting_func, dataset_name)
             with rank_zero_first(dataset):
                 dataset = _drop_prompt_without_completion(dataset, processing_class, args, formatting_func)
                 dataset = _tokenize_text_rows(dataset, processing_class, args, formatting_func, packing,
