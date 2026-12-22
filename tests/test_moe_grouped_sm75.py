@@ -347,22 +347,25 @@ def test_torch_compile_forward_and_backward():
 
 @gpu
 def test_torch_compile_with_the_default_policy():
-    """One compiled function, rows on both sides of the size limit and an expert-sized weight: eager and compiled agree."""
+    """One compiled function, rows on both sides of the size limit and an expert-sized weight: eager and compiled each stay
+    within fp16 error of fp64. They are not compared value by value: sums that cancel to near 0 differ with the fp16 rounding order."""
     def f(x, a, w, ends):
         return MU._grouped_mm_with_backward_fix(x, a, ends).sum(1) + MU._grouped_mm_with_backward_fix(x, w, ends).sum(1)
     compiled = torch.compile(f, fullgraph = True, dynamic = True)
     a, w = torch.randn(16, 512, 16, device = "cuda", dtype = torch.float16), torch.randn(16, 512, 256, device = "cuda", dtype = torch.float16)
-    launches = []
+    launches, errors = [], {}
     for rows in (32, 2500):
         ends, x0 = _ends([rows] * 16), torch.randn(16 * rows, 512, device = "cuda", dtype = torch.float16)
-        got = []
-        for fn in (f, compiled):
+        ref = x0.double().requires_grad_()
+        want = _loop(ref, a.double(), ends).sum(1) + _loop(ref, w.double(), ends).sum(1)
+        want.square().mean().backward()
+        for name, fn in (("eager", f), ("compiled", compiled)):
             x, before = x0.clone().requires_grad_(), SG.SM75_CALLS["gemm"]
             y = fn(x, a, w, ends)
             y.float().square().mean().backward()
-            got.append((y.detach(), x.grad))
+            errors[rows, name, "out"], errors[rows, name, "grad"] = _rel(y.detach(), want.detach()), _rel(x.grad, ref.grad)
             launches.append(SG.SM75_CALLS["gemm"] - before)
-        assert all(torch.allclose(p.float(), q.float(), rtol = 1e-2, atol = 1e-2) for p, q in zip(*got))
+    assert max(errors.values()) < 1e-3, errors
     assert launches == [2, 2, 0, 0]
 
 
