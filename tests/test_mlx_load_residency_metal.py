@@ -1730,6 +1730,50 @@ def test_offloaded_experts_match_stock(tmp_path, lib, fraction):
         np.testing.assert_array_equal(_bits(got), _bits(want))
 
 
+@pytest.mark.parametrize("mode, hidden", [("mxfp4", 256), ("affine", 256), ("mxfp4", 7168), ("affine", 7168)])
+def test_offloaded_mistral5_experts_match_stock(tmp_path, mode, hidden):
+    """omlx's names on disk; at 7168 mlx-vlm splits each expert's down projection in four."""
+    language = pytest.importorskip("mlx_vlm.models.mistral5.language")
+    from mlx_vlm.models.mistral5.config import TextConfig, from_consolidated
+
+    params = json.loads(json.dumps(MISTRAL5_PARAMS))
+    params["moe"].update(num_experts = 64, num_experts_per_tok = 4, expert_hidden_dim = hidden, expert_latent_dim = 128)
+    config = TextConfig.from_dict(from_consolidated(params)["text_config"])
+    spec = MISTRAL5_EXPERT_FORMATS[mode]
+    arrays = _mistral5_experts(params["moe"], spec)
+    disk = {f"language_model.model.layers.0.mlp.switch_mlp.{fc.replace('fc', 'w')}.{leaf}": stored for (fc, leaf), (stored, _) in arrays.items()}
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), disk)
+
+    def build():
+        layer = nn.Module()
+        layer.ffn = language.ShortcutMoE(config)
+        for (fc, leaf), (_, array) in arrays.items():
+            linear = layer.ffn.experts[fc]
+            linear[leaf], linear.group_size, linear.bits, linear.mode = array, *spec.values()
+        model = _holder("layers", [layer])
+        model.eval()
+        return model
+
+    calls = []
+    for i, (batch, length, among) in enumerate(((1, 1, 64), (1, 4, 64), (20, 2, 64), (1, 10, 64), (1, 12, 12), (1, 30, 64), (2, 100, 64), (1, 100, 12))):
+        x = mx.random.normal((batch, length, 128), key = mx.random.key(i)).astype(mx.bfloat16)
+        calls.append((x, _routes((batch, length), 100 + i, among), mx.random.uniform(shape = (batch, length, 4), key = mx.random.key(i))))
+    for fraction, cast in ((1.0, None), (0.75, None), (0.75, mx.float32)):
+        stock = build()
+        if cast is not None:
+            _convert_mlx_dtype(stock, cast)
+        expected = [stock.language_model.model.layers[0].ffn.experts.weighted(*call) for call in calls]
+        model = build()
+        found = offloadable(model, str(tmp_path), cast_dtype = cast)
+        report = offload_experts(model, str(tmp_path), fraction, cast_dtype = cast)
+        experts = model.language_model.model.layers[0].ffn.experts
+        assert report["on_disk_bytes"] == sum(array.nbytes for array in disk.values())
+        assert cast is not None or report["on_disk_bytes"] == found["expert_bytes"]
+        assert report["resident_bytes"] == found["expert_bytes"] * (8 if fraction == 1.0 else 16) // 64
+        for got, want in zip([experts.weighted(*call) * 1 for call in calls], expected):
+            np.testing.assert_array_equal(_bits(got), _bits(want))
+
+
 @pytest.mark.parametrize("int8", [False, True])
 def test_offloaded_experts_take_the_nax_expert_routes(tmp_path, monkeypatch, int8):
     from unsloth_zoo.mlx import inference, nax
@@ -2548,20 +2592,26 @@ def test_offload_inventory(tmp_path):
     assert offload_inventory(str(partial))["experts"] == "its routed experts are not quantized"
 
 
-def test_mistral5_context_is_priced_from_any_config(tmp_path):
+def test_mistral5_offload_is_priced_from_any_config(tmp_path):
     pytest.importorskip("mlx_vlm.models.mistral5")
+    stack = mx.zeros((512, 32, 4), mx.uint32)
     text = {"num_key_value_heads": 1, "head_dim": 256, "vocab_size": 8, "hybrid_layer_pattern": "M-MEM*E*-"}
-    forms = {  # config, cache values a token
-        "omlx": ({**text, "num_hidden_layers": 5, "num_experts_per_tok": 10, "index_head_dim": 128}, 2 * (2 * 256 + 128)),
-        "mlx-vlm": ({**text, "moe": {"num_experts_per_tok": 10}, "dsa": {"head_dim": 128}}, 2 * (2 * 256 + 128)),
-        "release": (MISTRAL5_PARAMS, 2 * 128 + 32),
-        "mimo": ({"num_hidden_layers": 2, "num_attention_heads": 2, "head_dim": 8, "hybrid_layer_pattern": [0, 1], "index_head_dim": 4}, 2 * 2 * 2 * 8),  # a list
+    forms = {  # config, experts' names, cache values a token
+        "omlx": ({**text, "num_hidden_layers": 5, "num_experts_per_tok": 10, "index_head_dim": 128}, "mlp.switch_mlp.w", 2 * (2 * 256 + 128)),
+        "mlx-vlm": ({**text, "moe": {"num_experts_per_tok": 10}, "dsa": {"head_dim": 128}}, "ffn.experts.fc", 2 * (2 * 256 + 128)),
+        "release": (MISTRAL5_PARAMS, None, 2 * 128 + 32),
+        "mimo": ({"num_hidden_layers": 2, "num_attention_heads": 2, "head_dim": 8, "hybrid_layer_pattern": [0, 1], "index_head_dim": 4}, None, 2 * 2 * 2 * 8),  # a list
     }
-    for form, (config, values) in forms.items():
+    for form, (config, name, values) in forms.items():
         folder = tmp_path / form
         folder.mkdir()
         (folder / ("params.json" if form == "release" else "config.json")).write_text(json.dumps(config))
         assert zoo_offload.context_bytes(str(folder), 1000) - zoo_offload.context_bytes(str(folder), 0) == 2 * 2 * 1000 * values
+        if name is not None:
+            mx.save_safetensors(str(folder / "model.safetensors"), {
+                f"language_model.model.layers.1.{name}{i}.{leaf}": stack for i in (1, 2) for leaf in ("weight", "scales")})
+            inventory = offload_inventory(str(folder))
+            assert (inventory["experts"], inventory["expert_bytes"], inventory["expert_floor_bytes"]) == (None, 4 * stack.nbytes, 4 * stack.nbytes * 10 // 512)
 
 
 def test_plan_offload_rule(units):
