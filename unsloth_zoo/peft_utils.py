@@ -1004,8 +1004,6 @@ def requires_grad_for_gradient_checkpointing(model):
                 embedding.register_forward_hook(requires_grad_post_hook_eager)
         pass
 
-# A vision model holds its text decoder under one of these, the decoder loaded alone (every CPU load, text_only = True)
-# under `model.`.
 _TEXT_DECODER_NAMES = (
     (("model.language_model.", "model."),),
     (("model.text_model.", "model."),),
@@ -1018,7 +1016,6 @@ _TEXT_DECODER_NAMES = (
 
 
 def _saved_adapter_keys(adapter_name, subfolder = None, **hub_kwargs):
-    """Tensor names of a saved adapter without PEFT's prefix; the tensors are not read."""
     folder = os.path.join(adapter_name, subfolder or "")
     for filename in ("adapter_model.safetensors", "adapter_model.bin"):
         if os.path.isdir(folder):
@@ -1055,9 +1052,7 @@ def _pattern_per_layer(patterns, renamed, rename):
 
 
 def adapter_layout_kwargs(model, adapter_name, config = None, **hub_kwargs):
-    """PeftModel.from_pretrained kwargs for a LoRA trained on a vision model and loaded into its text decoder, or the
-    other way round: the same layers have other names there, so PEFT would leave the LoRA untrained.
-    {} when the saved names already fit, or nothing can be read."""
+    """PeftModel.from_pretrained kwargs when the saved LoRA names differ (vision vs text decoder); {} otherwise."""
     try:
         keys = _saved_adapter_keys(adapter_name, **hub_kwargs)
     except Exception:
@@ -1067,7 +1062,6 @@ def adapter_layout_kwargs(model, adapter_name, config = None, **hub_kwargs):
     own_mapping = getattr(model, "_checkpoint_conversion_mapping", None) or {}
 
     def converted(path):
-        """The name PEFT itself gives a saved path: the first matching entry of the class's mapping."""
         for pattern, new in own_mapping.items():
             name, count = re.subn(pattern, new, path)
             if count:
@@ -1079,7 +1073,7 @@ def adapter_layout_kwargs(model, adapter_name, config = None, **hub_kwargs):
 
     def rename(name, pairs = None):
         for old, new in renames if pairs is None else pairs:
-            for a, b in ((old, new), (re.escape(old), re.escape(new))):  # a name, or the same name inside a regex
+            for a, b in ((old, new), (re.escape(old), re.escape(new))):
                 if name.startswith(a):
                     return b + name[len(a):]
         return name

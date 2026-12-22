@@ -13,8 +13,6 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""A LoRA trained on a vision model must work in its text decoder and the other way round: a GPU load trains the full
-Qwen3.5, a CPU load (or text_only = True) its text decoder, and their layer names differ by `language_model.`."""
 
 import os
 import sys
@@ -99,7 +97,7 @@ def test_adapter_of_the_other_class_keeps_its_effect(build, tmp_path, capsys, tr
     kwargs = {
         "names": {},
         "regex": dict(targets = prefix + r"layers.*\.(q_proj|down_proj)"),
-        "with_head": dict(targets = NAMES + ["lm_head"]),  # the head has one name in both classes
+        "with_head": dict(targets = NAMES + ["lm_head"]),
         "saved_table": dict(modules_to_save = [table]),
         "token_rows": dict(trainable_token_indices = {table: [6, 7]}),
     }[what]
@@ -108,7 +106,7 @@ def test_adapter_of_the_other_class_keeps_its_effect(build, tmp_path, capsys, tr
     model = load(build(loaded), tmp_path)
     torch.testing.assert_close(logits(model), want, atol = 1e-5, rtol = 0)
     assert not any("visual" in name for name, param in model.named_parameters() if param.requires_grad)
-    model.save_pretrained(tmp_path / "again")  # now in the names of the class it is in
+    model.save_pretrained(tmp_path / "again")
     torch.testing.assert_close(logits(load(build(loaded), tmp_path / "again")), want, atol = 1e-5, rtol = 0)
     assert "Warning" not in capsys.readouterr().out
 
