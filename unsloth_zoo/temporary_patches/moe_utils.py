@@ -695,8 +695,8 @@ _GROUPED_MM_FP16_OP = _register_grouped_mm_fp16_op()
 
 # Max avg rows per expert for Triton grouped-MM, per arch; off sm90/sm100 torch._grouped_mm is a per-expert cuBLAS loop
 # that Triton beats for small experts; sm121 follows sm120 (unsloth-zoo issue 1661) except for dw. sm89 (L4, E 64-256,
-# rows 8-1024 per expert) wins on every base GEMM with its retuned tiles. sm86 (RTX 3060 and 3090, rows 16-2048) wins on
-# both cards for many and mid, few ties or loses on the 3060 above 32 rows. sm75 has no Triton MMA, so only LoRA
+# rows 8-1024 per expert) wins on every base GEMM with its retuned tiles. sm86 (RTX 3060 / 3090) wins on many and mid
+# to 2048 rows; few ties or loses above 32 on the 3060. sm75 has no Triton MMA, so only LoRA
 # GEMMs go there (one launch instead of one per expert); a LoRA limit counts rows at rank 16, a wider rank r as r / 16.
 # sm75 LoRA up to 128 rows/expert: -17%/step on OLMoE-1B-7B QLoRA r16 (1024 tokens, T4); 256 a tie (+1.5%).
 # Mid: Triton vs the per-expert loop, timed on A100, L4 and sm120 (gpt-oss-20b, Qwen1.5-MoE, granite).

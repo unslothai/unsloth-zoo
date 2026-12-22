@@ -412,8 +412,7 @@ _GENERIC_WGRAD = {
         "K": ((None, (32, 128, 16, 4, 3)),),
     },
 }
-# sm86 (RTX 30): 64-row tiles beat sm89's 128-row ones on both cards, 1.3-1.6x at 64-128 rows per expert. LoRA-sized
-# operands and dW keep sm89's tiles.
+# sm86 (RTX 30, A10, A40): sm89's tiles, except smaller row tiles for big operands.
 _GENERIC_GEMM["sm86"] = {
     **_GENERIC_GEMM["sm89"], "big": ((1024, (64, 128, 64, 8, 3, 8)), (None, (128, 128, 32, 4, 3, 8))),
 }

@@ -144,8 +144,7 @@ def test_device_chunks_vs_fp64_and_host_chunks(ggml_type, transpose_b, dtype, ch
     assert err.max() <= stock_err.max() + 2 * torch.finfo(dtype).eps * scale
     # Negative control: a 2^-7 relative error must fail the mean bound.
     assert ((y.double() * (1 + 2 ** -7) - ref).abs().mean() > 1.5 * stock_err.mean() + 1e-6)
-    # The host-counts chunks may sum in another order (RTX 30): agree within the output's rounding plus
-    # half an eps of the magnitudes summed.
+    # The host-counts chunks may sum in another order: allow half an eps of the magnitudes summed on top of rounding.
     monkeypatch.setenv("UNSLOTH_GGUF_GROUPED_DEVICE", "0")
     host = gguf_grouped_mm(x, packed, ggml_type, shape, counts, transpose_b = transpose_b).double()
     eps, summed = torch.finfo(dtype).eps, _oracle(x.abs(), w.abs(), counts, transpose_b)
