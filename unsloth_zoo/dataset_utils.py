@@ -4225,6 +4225,27 @@ def _pack_cache_store(packed, key):
         shutil.rmtree(temp, ignore_errors = True)
 
 
+def _starts_with_bos(text, bos_token):
+    if isinstance(text, (list, tuple)): text = text[0] if len(text) != 0 else None
+    return bool(bos_token) and isinstance(text, str) and text.startswith(bos_token)
+
+
+def _tokenize_one_bos(tokenizer, texts, bos_token, add_special_tokens, **kwargs):
+    """No second BOS on a row already starting with one, decided per row: a dataset-wide flag left two BOS, or none, on mixed rows."""
+    has_bos = [_starts_with_bos(x, bos_token) for x in ([texts] if isinstance(texts, str) else texts)] \
+        if add_special_tokens else []
+    if not any(has_bos) or all(has_bos):
+        return tokenizer(texts, add_special_tokens = add_special_tokens and not any(has_bos), **kwargs)
+    merged = {}
+    for flag in (True, False):
+        index = [i for i, x in enumerate(has_bos) if x is flag]
+        part = tokenizer([texts[i] for i in index], add_special_tokens = not flag, **kwargs)
+        for key, rows in part.items():
+            column = merged.setdefault(key, [None] * len(texts))
+            for i, row in zip(index, rows): column[i] = row
+    return merged
+
+
 def sft_prepare_dataset(
     self,
     dataset: Union[Dataset, IterableDataset],
@@ -4244,6 +4265,7 @@ def sft_prepare_dataset(
     use_desc = isinstance(dataset, Dataset)
     # Imported here: this function's source is copied into the compiled trainer module.
     from unsloth_zoo.dataset_utils import _batched_columns, _iterable_batch_size, _row_tools, _response_tokenizer, _added_tokens
+    from unsloth_zoo.dataset_utils import _starts_with_bos, _tokenize_one_bos
     tokenizer, _ = _response_tokenizer(processing_class)
     is_vlm = tokenizer is not processing_class
 
@@ -4382,15 +4404,15 @@ def sft_prepare_dataset(
         if chat_template is None:
             chat_template = ''
 
-        # Detect double BOS so we can drop the duplicate
+        # Literal BOS in the template: add none. Else _tokenize_one_bos drops duplicates per row.
         add_special_tokens = True
         bos_token_1 = getattr(processing_class, 'bos_token', None)
         bos_token_2 = getattr(tokenizer, 'bos_token', None)
         bos_token = bos_token_1 or bos_token_2
 
         if bos_token is not None:
-            if (test_text is not None and test_text.startswith(bos_token)) or bos_token in chat_template:
-                add_special_tokens = False
+            add_special_tokens = bos_token not in chat_template
+            if (test_text is not None and test_text.startswith(bos_token)) or not add_special_tokens:
                 print("Unsloth: We found double BOS tokens - we shall remove one automatically.")
         pass
 
@@ -4404,17 +4426,18 @@ def sft_prepare_dataset(
             if getattr(t, "special", False) and str(t)
         )
         if _text_eos: _text_ends += (_text_eos,)
+        _auto_eos = False
         if _text_eos:
-            # A tokenizer that appends EOS itself (add_eos_token = True) needs none from us.
             try:
                 _probe = tokenizer("a", add_special_tokens = add_special_tokens)["input_ids"]
-                if _probe and _probe[-1] == getattr(tokenizer, "eos_token_id", None):
-                    _text_eos = None
+                _auto_eos = bool(_probe) and _probe[-1] == getattr(tokenizer, "eos_token_id", None)
             except Exception:
                 pass
 
         def _with_eos(text):
             if not _text_eos or not isinstance(text, str) or text.rstrip().endswith(_text_ends):
+                return text
+            if _auto_eos and not _starts_with_bos(text, bos_token):
                 return text
             return text + _text_eos
 
@@ -4428,18 +4451,17 @@ def sft_prepare_dataset(
             texts = example[dataset_text_field] if not do_formatting_func else formatting_func(example)
             texts = [_with_eos(t) for t in texts] if isinstance(texts, (list, tuple)) else _with_eos(texts)
             if text_keep_end:
-                full = tokenizer(
-                    texts, return_token_type_ids = _needs_token_type_ids, add_special_tokens = add_special_tokens,
+                full = _tokenize_one_bos(
+                    tokenizer, texts, bos_token, add_special_tokens, return_token_type_ids = _needs_token_type_ids,
                 )
                 if isinstance(texts, str):
                     return {k: v[text_cut] for k, v in full.items()}
                 return {k: [row[text_cut] for row in v] for k, v in full.items()}
-            return tokenizer(
-                texts,
+            return _tokenize_one_bos(
+                tokenizer, texts, bos_token, add_special_tokens,
                 truncation = do_truncation,
                 max_length = max_seq_length,
                 return_token_type_ids = _needs_token_type_ids,
-                add_special_tokens = add_special_tokens,
             )
         pass
 
@@ -4577,12 +4599,11 @@ def sft_prepare_dataset(
                         pc_masks = pc_processed["assistant_masks"]
                 else:
                     _completion = _pc_completion(example)
-                    prompt_ids = tokenizer(
-                        example["prompt"], add_special_tokens=add_special_tokens,
+                    prompt_ids = _tokenize_one_bos(
+                        tokenizer, example["prompt"], bos_token, add_special_tokens,
                     )["input_ids"]
-                    pc_ids = tokenizer(
-                        example["prompt"] + _completion,
-                        add_special_tokens=add_special_tokens,
+                    pc_ids = _tokenize_one_bos(
+                        tokenizer, example["prompt"] + _completion, bos_token, add_special_tokens,
                     )["input_ids"]
                 labels = None
                 if assistant_only_loss and marker_masks:
@@ -4622,12 +4643,12 @@ def sft_prepare_dataset(
                         pc_masks = pc_processed["assistant_masks"] if assistant_only_loss and not marker_masks \
                             else [None] * len(batch_rows)
                     else:
-                        prompt_ids = tokenizer(
-                            [rows[i]["prompt"] for i in batch_rows], add_special_tokens=add_special_tokens,
+                        prompt_ids = _tokenize_one_bos(
+                            tokenizer, [rows[i]["prompt"] for i in batch_rows], bos_token, add_special_tokens,
                         )["input_ids"]
-                        pc_ids = tokenizer(
-                            [rows[i]["prompt"] + _pc_completion(rows[i]) for i in batch_rows],
-                            add_special_tokens=add_special_tokens,
+                        pc_ids = _tokenize_one_bos(
+                            tokenizer, [rows[i]["prompt"] + _pc_completion(rows[i]) for i in batch_rows],
+                            bos_token, add_special_tokens,
                         )["input_ids"]
                         pc_masks = [None] * len(batch_rows)
                     _check_batch_lengths(batch_rows, prompt_ids, pc_ids, pc_masks)
