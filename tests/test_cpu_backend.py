@@ -1044,6 +1044,39 @@ def test_saved_and_pushed_tokenizers_pad_left_and_training_keeps_right(monkeypat
         assert seen == ["right", "right"], other
 
 
+def test_repo_code_model_with_its_own_generate_saves_left_padded(tmp_path):
+    import torch
+    from types import SimpleNamespace
+    from peft import LoraConfig, get_peft_model
+    from transformers import PretrainedConfig, PreTrainedModel
+    from unsloth_zoo.cpu import loader
+
+    class NoGenerate(PreTrainedModel):
+        config_class = PretrainedConfig
+
+        def __init__(self, config):
+            super().__init__(config)
+            self.proj = torch.nn.Linear(4, 4)
+
+    class OwnGenerate(NoGenerate):
+        def generate(self, *args, **kwargs):
+            pass
+
+    for cls, side in ((OwnGenerate, "left"), (NoGenerate, "right")):
+        for lora in (False, True):
+            seen = []
+            tokenizer = SimpleNamespace(padding_side = "right")
+            tokenizer.save_pretrained = lambda directory: seen.append(tokenizer.padding_side)
+            model = cls(PretrainedConfig())
+            assert not model.can_generate()
+            if lora:
+                model = get_peft_model(model, LoraConfig(target_modules = ["proj"]))
+            with loader._left_padding_side(tokenizer, model):
+                tokenizer.save_pretrained(str(tmp_path))
+            assert seen == [side], (cls.__name__, lora)
+            assert tokenizer.padding_side == "right"
+
+
 def test_gguf_imatrix_quants_fail_before_the_merge(monkeypatch, tmp_path):
     from unsloth_zoo.cpu import loader
     merged = []

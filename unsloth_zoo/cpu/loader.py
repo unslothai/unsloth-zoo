@@ -4228,7 +4228,9 @@ def _left_padding_side(tokenizer, model):
     source = getattr(tokenizer, "tokenizer", tokenizer)
     # BERT classifiers pool the first token and BART positions are absolute: left pads would change their outputs.
     can_generate = getattr(model, "can_generate", None)
-    if (callable(can_generate) and not can_generate()) or \
+    # Repo-code models may define generate() without GenerationMixin; PeftModel always has one, so look at the wrapped model.
+    inner = model.get_base_model() if hasattr(model, "get_base_model") else model
+    if (callable(can_generate) and not can_generate() and not hasattr(type(inner), "generate")) or \
             getattr(getattr(model, "config", None), "is_encoder_decoder", False) or \
             getattr(source, "_unsloth_keep_padding_side", False) or not hasattr(source, "padding_side"):
         yield
