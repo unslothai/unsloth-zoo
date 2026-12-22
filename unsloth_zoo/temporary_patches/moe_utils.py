@@ -5925,6 +5925,12 @@ def _portable_regex_target_modules(base_model, adapter_name, regex):
     issue 6930)."""
     import re
     wrapped, has_param_lora = _lora_wrapped_module_names(base_model, adapter_name)
+    # Unsloth's regex names Gemma 4 E2B / E4B's vision and audio wrappers, but the LoRA sits on their inner .linear.
+    try:
+        if any(re.fullmatch(regex, n[: -len(".linear")]) for n in wrapped if n.endswith(".linear")):
+            return _target_regex_for(wrapped, _all_target_names(base_model))
+    except re.error:
+        return None
     if not has_param_lora:
         return None
     containers = set()
