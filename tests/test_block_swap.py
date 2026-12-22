@@ -1038,16 +1038,17 @@ def _tiny_e_model(path):
     return model
 
 
-def _loads_straight_to_host():
-    if not getattr(_mod, "_host_tables_core", lambda: None)():
+def _transformers_5_loader():
+    core = _core_model_loading_or_none()
+    # On transformers 4 unsloth registers a stand-in module without the loader functions.
+    if not hasattr(core, "get_device"):
         __import__("pytest").skip("transformers 4 moves a table after its shard has loaded")
+    return core
 
 
 def test_transformers_5_reads_a_token_table_in_host_ram(tmp_path, monkeypatch):
     # The device every tensor is read on: the table must never be sent to the card, the rest must follow the map.
-    if _core_model_loading_or_none() is None:
-        __import__("pytest").skip("needs transformers 5")
-    core = _core_model_loading_or_none()
+    core = _transformers_5_loader()
     want = _tiny_e_model(tmp_path).state_dict()
     name = next(k for k in want if "per_layer" in k and "embed" in k)
     monkeypatch.setattr(_mod, "EXTRA_EMBEDDING_MIN_BYTES", want[name].nbytes)
@@ -1070,9 +1071,7 @@ def test_transformers_5_reads_a_token_table_in_host_ram(tmp_path, monkeypatch):
 
 
 def test_reading_tables_on_host_restores_the_loader():
-    core = _core_model_loading_or_none()
-    if core is None:
-        __import__("pytest").skip("needs transformers 5")
+    core = _transformers_5_loader()
     mu = importlib.import_module("transformers.modeling_utils")
     before = core.get_device, mu.convert_and_load_state_dict_in_model
     with _mod.load_layers_to_host(0, embeddings = True):
@@ -1085,7 +1084,7 @@ def test_reading_tables_on_host_restores_the_loader():
 def test_a_token_table_never_touches_the_card(tmp_path, monkeypatch):
     if not torch.cuda.is_available():
         __import__("pytest").skip("needs CUDA")
-    _loads_straight_to_host()
+    _transformers_5_loader()
     from transformers import Gemma3nForCausalLM
     want = _tiny_e_model(tmp_path).state_dict()
     table = max(v.nbytes for v in want.values())
