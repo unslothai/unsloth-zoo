@@ -93,6 +93,22 @@ def test_chunked_indexer_selects_like_stock(patched, monkeypatch, packed):
     torch.testing.assert_close(got.sort(-1).values, want.sort(-1).values, rtol = 0, atol = 0)
 
 
+def test_compiled_indexer_keeps_the_chunked_path(patched, monkeypatch):
+    indexer, hidden, pe, mask = _indexer_inputs(_config(), seq = 203)
+    select, calls = zoo._qsa_topk_select_rows, []
+    monkeypatch.setattr(zoo, "_TOPK_SCORE_BYTES", 1)
+    monkeypatch.setattr(zoo, "_qsa_topk_select_rows",
+                        torch.compiler.disable(lambda *args: calls.append(args[6]) or select(*args)))
+    torch._dynamo.reset()
+    with torch.no_grad():
+        want = indexer(hidden, pe, mask)
+        assert calls == [64]
+        got = torch.compile(indexer, backend = "eager")(hidden, pe, mask)
+    torch._dynamo.reset()
+    assert calls == [64, 64]
+    torch.testing.assert_close(got.sort(-1).values, want.sort(-1).values, rtol = 0, atol = 0)
+
+
 def test_chunked_rows_bound_the_score_tensor(patched):
     # 32K tokens, 4 heads x 8192 groups: 2048-row blocks (256 MiB) instead of 4 GiB; 2K stays stock.
     assert zoo._qsa_topk_rows(1, 32768, 4, 8192) == 2048
