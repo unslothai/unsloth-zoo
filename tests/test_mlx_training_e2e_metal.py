@@ -502,6 +502,40 @@ def test_a_checkpointed_layer_hands_its_shared_dict_writes_to_later_layers():
 
 
 @metal_only
+@pytest.mark.parametrize("compiled", [False, True])
+def test_a_checkpointed_layer_repeats_its_dropout_masks_in_the_backward(compiled):
+    class Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = LoRALinear.from_base(nn.Linear(8, 8), r=4, dropout=0.5)
+            self.proj.lora_b = mx.random.normal(self.proj.lora_b.shape)
+
+        def __call__(self, x):
+            own = mx.random.bernoulli(0.9, x.shape, mx.random.key(7))  # a key of the layer's own is left alone
+            return x + self.proj(x * own)
+
+    mx.random.seed(0)
+    model, x = nn.Sequential(Layer(), Layer()), mx.random.normal((4, 8))
+
+    def run():
+        step = nn.value_and_grad(model, lambda x: (model(x) ** 2).mean())
+        if compiled:
+            state = [model.state, mx.random.state]
+            step = mx.compile(step, inputs=state, outputs=state)
+        mx.random.seed(1)
+        return [step(x) for _ in range(2)]  # the second step sees where the first left the global key
+
+    expected = run()
+    mlx_utils._patch_layer_class_for_gc(Layer)
+    try:
+        got = run()
+    finally:
+        mlx_utils._unpatch_layer_class_gc(Layer)
+    for (_, value), (key, ref) in zip(tree_flatten(got), tree_flatten(expected)):
+        assert mx.allclose(value, ref, atol=1e-5), key
+
+
+@metal_only
 @pytest.mark.parametrize("appends", ["input", "output"])
 @pytest.mark.parametrize("keyword", [False, True])
 def test_a_checkpointed_layer_hands_its_list_appends_to_later_layers(appends, keyword):
