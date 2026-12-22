@@ -5138,6 +5138,43 @@ def _ensure_qwen3_omni_audio_per_clip(model_type: str) -> None:
     )
 
 
+def _protect_muse_glimmer_vision(model, config_data):
+    from .utils import _mlx_vlm_canonical_model_type
+
+    # Released mlx-vlm drops this field when constructing VisionConfig.
+    if not (config_data.get("vision_config") or {}).get("use_ij_pos_encoding"):
+        return
+    if _mlx_vlm_canonical_model_type(config_data.get("model_type")) != "muse_glimmer":
+        return
+    tower = getattr(model, "vision_tower", None)
+    if tower is None:
+        return
+
+    import mlx.core as mx
+    from mlx_vlm.models.muse_glimmer.vision import gelu
+
+    mlp = tower.layers[-1].mlp
+
+    class WideOutputMLP(type(mlp)):
+        def __call__(self, x):
+            if x.dtype != mx.float16:
+                return super().__call__(x)
+            return self.fc2(gelu(self.fc1(x)).astype(mx.float32))
+
+    class SafeVisionTower(type(tower)):
+        def _pixel_shuffle(self, hidden_states, grid, *args, **kwargs):
+            if (
+                hidden_states.dtype == mx.float32
+                and self.patch_embedder.patch_embedding.weight.dtype == mx.float16
+            ):
+                hidden_states = hidden_states.astype(mx.float16)
+            return super()._pixel_shuffle(hidden_states, grid, *args, **kwargs)
+
+    # LoRA fusion replaces fc2. Keep the precision boundary in its callers.
+    mlp.__class__ = WideOutputMLP
+    tower.__class__ = SafeVisionTower
+
+
 def _fp16_needs_bf16_modules(model):
     """Modules that should stay bf16 under fp16 training.
 
@@ -11026,6 +11063,7 @@ class FastMLXModel:
             model._unsloth_vision_freed = _run_with_vlm_config_view(
                 _settle_detached_vision, model, detached_vision, target_dtype, model_type
             )
+            _protect_muse_glimmer_vision(model, config_data)
             if full_finetuning and getattr(model, "_unsloth_vision_released", False):
                 raise ValueError(
                     "Unsloth: drop_vision_weights=True cannot be combined with "
