@@ -84,7 +84,7 @@ def test_default_targets_with_blockers_and_layer_filters():
 
 def test_default_targets_keep_dense_mlp_with_unsloths_peft_patch():
     from unsloth_zoo.cpu.loader import FastCPUModel
-    from peft.utils import transformers_weight_conversion as conversion
+    conversion = pytest.importorskip("peft.utils.transformers_weight_conversion")  # PEFT 0.18.0 has none
     convert = getattr(conversion, "convert_peft_config_for_transformers", None)
     if not getattr(convert, "_unsloth_keeps_linear_targets", False):
         pytest.skip("needs unsloth's PEFT MoE patch")
