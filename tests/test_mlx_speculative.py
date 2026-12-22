@@ -2817,6 +2817,93 @@ def test_attention_tree_switches_routes_on_the_prefetched_lattice(monkeypatch):
     lattice.tree.assert_called_with(drafter._draft.selector, 16, True, None, True)
 
 
+@pytest.mark.parametrize("compare_chain, prices, offered, expected", [
+    (True, {4: 0.070, 8: 0.072}, 8, 8),
+    (True, {4: 0.070, 8: 0.070 * (1 + SizedTreeBudget.PRICE_CHANGE)}, 8, 8),
+    (True, {4: 0.070, 8: 0.090}, 8, 4),
+    (True, {4: 0.070, 8: 0.072}, 7, 4),
+    (True, {5: 0.068, 7: 0.070, 8: 0.072}, 8, 7),
+    (False, {4: 0.070, 8: 0.072}, 8, 4),
+])
+def test_attention_tree_prefers_the_widest_comparable_price(compare_chain, prices, offered, expected):
+    budget = SizedTreeBudget(prices, frontier=True, compare_chain=compare_chain)
+    nodes = [(0.40, 1), (0.18, 2), (0.08, 3), *[(0.001, 4)] * (offered - 4)]
+    assert budget.size(nodes) == expected
+    assert budget._best == expected
+
+
+@pytest.mark.parametrize("width", [5, 8, 15])
+def test_attention_tree_predraft_uses_the_rows_it_can_verify(width):
+    drafter = object.__new__(S.ContextDrafter)
+    drafter.trained_depth = drafter.extended_depth = 15
+    drafter.tree_calibration = None
+    drafter.sized_trees = drafter.attention_tree = True
+    drafter._draft = Mock()
+    budget = drafter.tree_budget = SizedTreeBudget({width: 0.070}, compare_chain=True)
+    engine = _attention_steps(drafter)
+    row = engine._rows[0]
+    budget.reply_round(row.state.stats)
+    row.max_tokens = row.emitted + 2 * width
+    context, cache = object(), []
+
+    def block_size(expected):
+        before = budget._choices, budget._probe_chain
+        short = engine._short_tree_predraft(budget, width, width, context)
+        drafter._tree(31, context, cache, width, short=short)
+        assert drafter._draft.tree.call_args.args[:5] == (31, context, cache, expected, width)
+        assert (budget._choices, budget._probe_chain) == before
+
+    block_size(16)
+    for kind, emitted in ((False, 2), (True, 3)):
+        for _ in range(budget.PROBE_SAMPLES + 1):
+            budget.observe_kind(kind, emitted, 0.070)
+    block_size(width)
+    drafter._draft.head_shape.assert_called_with(1, width - 1, None, context)
+    row.max_tokens -= 1
+    block_size(16)
+    row.max_tokens += 1
+    drafter._draft.head_shape.return_value = None
+    block_size(16)
+    drafter._draft.head_shape.return_value = object()
+    budget._choices = 2 * budget.PROBE_EVERY - 1
+    block_size(16)
+    budget.yields_to_controller(row.state, 15)
+    block_size(16)
+    budget.yields_to_controller(row.state, 15)
+    block_size(width)
+
+
+@pytest.mark.parametrize("remaining, short", [(13, True), (12, False)])
+def test_attention_tree_round_predrafts_the_offered_width(remaining, short):
+    mx = S.mx
+    indices, zeros = mx.arange(8), mx.zeros((8,), dtype=mx.int32)
+    block = I.TreeBlock(indices, mx.zeros((8, 8), dtype=mx.int32), zeros - 1, zeros - 1)
+    tree = I.DraftTree(indices + 1, indices - 1, block, indices, zeros, zeros)
+    budget = SizedTreeBudget({5: 0.070, 8: 0.070}, compare_chain=True)
+    budget.pinned = 5
+    drafter = SimpleNamespace(attention_tree=True, trained_depth=15, tree_budget=budget, tree_calibration=None,
+                              tree=Mock(return_value=tree), _draft=Mock(), predraft=Mock(), push=Mock(), prefetch=Mock())
+    engine = _attention_steps(drafter)
+    engine._cache = []
+    row = engine._rows[0]
+    row.draft, row.max_tokens = S.ContextRow([]), row.emitted + remaining
+    row.draft.tree_rows = 8
+    budget.reply_round(row.state.stats)
+    budget._rates[0][0] = _Ema(2.0, budget.PROBE_SAMPLES)
+    hidden = mx.zeros((1, 5, 2))
+
+    def verify(inputs, block, size):
+        assert inputs.shape[1] == 8 and size() == 5
+        return mx.zeros((1, 5, 9)), hidden, Mock()
+
+    engine._verify_tree = verify
+    assert engine._tree_round(RoundPlan("round", rows=(RowPlan("draft", 15),), tree=8), [row.state]) == [[0]]
+    assert row.draft_n == 4
+    assert drafter.predraft.call_args.kwargs == {"short": short}
+    if short:
+        drafter._draft.head_shape.assert_called_once_with(1, 7, None, hidden)
+
+
 @pytest.mark.parametrize("fast_verify, ready, widths, remaining, expected, compare", [
     (False, True, (4, 8), 64, 8, True),
     (False, True, (8, 12), 64, 0, True),

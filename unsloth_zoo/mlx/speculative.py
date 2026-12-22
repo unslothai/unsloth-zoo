@@ -1706,24 +1706,25 @@ class SizedTreeBudget:
         """The rows to draft, every width being a prefix of the widest."""
         return max(self.prior_work)
 
+    def _chain_choice(self, choice: int) -> tuple[bool, bool | None]:
+        (chain, chain_time), (tree, tree_time) = self._rates
+        if chain.count < self.PROBE_SAMPLES:
+            return True, self._probe_chain
+        if tree.count < self.PROBE_SAMPLES:
+            return False, self._probe_chain
+        chain_wins = chain.value / chain_time.value >= tree.value / tree_time.value
+        phase = choice % (2 * self.PROBE_EVERY)
+        if phase == 0:
+            return not chain_wins, not chain_wins
+        if phase == 1 and self._probe_chain is not None:
+            return self._probe_chain, self._probe_chain
+        return chain_wins, None
+
     def yields_to_controller(self, state: RowState, trained: int, plain_seconds: float | None = None) -> bool:
         if self.compare_chain:
             self.reply_round(state.stats)
             self._choices += 1
-            (chain, chain_time), (tree, tree_time) = self._rates
-            if chain.count < self.PROBE_SAMPLES:
-                yield_chain = True
-            elif tree.count < self.PROBE_SAMPLES:
-                yield_chain = False
-            else:
-                yield_chain = chain.value / chain_time.value >= tree.value / tree_time.value
-                probe = self._choices % (2 * self.PROBE_EVERY)
-                if probe == 0:
-                    self._probe_chain = not yield_chain
-                elif probe != 1:
-                    self._probe_chain = None
-                if self._probe_chain is not None:
-                    yield_chain = self._probe_chain
+            yield_chain, self._probe_chain = self._chain_choice(self._choices)
             self.yields += int(yield_chain)
             return yield_chain
         if state.stats.expected(RowPlan("draft", trained)) >= self.MIN_ROUND_TOKENS:
@@ -1794,6 +1795,10 @@ class SizedTreeBudget:
                 value = tokens / cost if rate is None else tokens - rate * cost
                 if value > most:
                     best, most = rows, value
+        if self.compare_chain:
+            ceiling = self._cost(best) * (1 + self.PRICE_CHANGE)
+            best = max((rows for rows in self.prior_work
+                        if best < rows <= len(nodes) + 1 and self._cost(rows) <= ceiling), default = best)
         self._rounds += 1
         probe_round = self._rounds
         offered = len(nodes) + 1
@@ -2660,6 +2665,13 @@ class SpeculativeEngine:
             return plan
         return replace(plan, tree = rows)
 
+    def _short_tree_predraft(self, budget: SizedTreeBudget, rows: int, verified: int, hidden: mx.array) -> bool:
+        remaining = self._rows[0].remaining
+        return (1 < rows <= self.drafter.trained_depth
+                and (remaining is None or rows <= remaining - verified)
+                and not budget._chain_choice(budget._choices + 1)[0]
+                and self.drafter._draft.head_shape(1, rows - 1, None, hidden) is not None)
+
     def _observe_extension(self, plan: RoundPlan, states: list[RowState], accepted: Sequence[int]) -> None:
         # A wider verify only repays its rows while rounds keep accepting at least the trained depth; a shorter one ends the run.
         trained = getattr(self.drafter, "trained_depth", 0)
@@ -2918,7 +2930,10 @@ class SpeculativeEngine:
             mx.async_eval(target, path, walked, *([] if scores is None else [scores]))
             with mx.stream(self._stream):
                 tree_hidden = hidden.squeeze(0)
-                self.drafter.predraft(draft, mx.take(tree_hidden, path, axis = 0), walked[0], target[walked[1]])
+                extras = {}
+                if attention_only and isinstance(budget, SizedTreeBudget) and budget.compare_chain:
+                    extras["short"] = self._short_tree_predraft(budget, draft.tree_rows, tree.tokens.size, hidden)
+                self.drafter.predraft(draft, mx.take(tree_hidden, path, axis = 0), walked[0], target[walked[1]], **extras)
             if not self._exact and (index_rows := tree_index_rows(self._cache)):
                 mx.async_eval(index_rows)
             # Full rank, already submitted by the lattice: a prefix slice would queue behind predraft.
@@ -4403,9 +4418,11 @@ class ContextDrafter:
                                 None if calibration is None else calibration.parameters, True)
         return self._tree(row.pending, self._context(row), row.cache, rows, row.scan, row = row)
 
-    def _tree(self, anchor, context: mx.array, cache: list, rows: int, scan = None, *, row = None):
+    def _tree(self, anchor, context: mx.array, cache: list, rows: int, scan = None, *, row = None, short = False):
         # Rows within the trained block read its lattice, which accepts a little more than a deeper block's first rows.
         depth = self.trained_depth if rows <= self.trained_depth + 1 else self.extended_depth
+        if short:
+            depth = rows - 1
         # A sized round verifies the first rows of its tree, so its rows go out in the order they were taken.
         calibration = self.tree_calibration
         extras = {"attention_only": True} if getattr(self, "attention_tree", False) else {}
@@ -4434,12 +4451,12 @@ class ContextDrafter:
                 row.prefetched = self._block(row, depth).reshape(1, depth)
                 mx.async_eval(row.prefetched)
 
-    def predraft(self, row: ContextRow, hidden: mx.array, accepted: mx.array, anchor: mx.array) -> bool:
+    def predraft(self, row: ContextRow, hidden: mx.array, accepted: mx.array, anchor: mx.array, *, short = False) -> bool:
         """Prepares the next block before acceptance reaches the host, from the first ``accepted +
         1`` (device scalar) rows; ``push`` appends their context, ``discard`` drops it."""
-        return self._predraft_retained(row, hidden, accepted + 1, anchor)
+        return self._predraft_retained(row, hidden, accepted + 1, anchor, short = short)
 
-    def _predraft_retained(self, row: ContextRow, hidden: mx.array, retained: mx.array, anchor: mx.array) -> bool:
+    def _predraft_retained(self, row: ContextRow, hidden: mx.array, retained: mx.array, anchor: mx.array, *, short = False) -> bool:
         if row.features or row.prefetched is not None or row.prefetched_tree is not None or not 0 < hidden.shape[0] <= self.predraft_rows:
             return False
         from .inference import PredraftCache
@@ -4450,7 +4467,8 @@ class ContextDrafter:
         depth = self._prepared_depth(row)
         row.empty_context = mx.zeros((1, 0, hidden.shape[-1]), hidden.dtype)
         if row.tree_rows:
-            row.prefetched_tree = self._tree(anchor.reshape(1), hidden[None], row.predrafted, row.tree_rows, row.scan, row = row)
+            row.prefetched_tree = self._tree(anchor.reshape(1), hidden[None], row.predrafted, row.tree_rows, row.scan,
+                                            row = row, short = short)
             mx.async_eval(row.prefetched_tree.tokens)
             return True
         block, row.prefetched_confidence = self._drafted(anchor.reshape(1), hidden[None], row.predrafted, depth + 1,
