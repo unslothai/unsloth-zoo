@@ -110,7 +110,7 @@ def test_default_regex_target_reloads_in_plain_peft(tmp_path):
     config["target_modules"] = regex
     path.write_text(json.dumps(config))
     code, err, _ = _reload_in_plain_peft(tmp_path, state, torch.randn(3, 6))
-    assert code != 0 and "is not supported" in err  # what users got
+    assert code != 0 and "is not supported" in err
 
     assert MU.write_portable_target_modules(model, str(tmp_path)) == [str(path)]
     saved = json.loads(path.read_text())["target_modules"]
