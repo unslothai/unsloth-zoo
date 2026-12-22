@@ -32,6 +32,8 @@ from unsloth_zoo import gpt_oss_decode_fused as F  # noqa: E402
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+# transformers' ring buffer window: one update for a filling, full and wrapping window.
+RING = hasattr(cache_utils.StaticSlidingWindowLayer(12, 4), "slots")
 verified = pytest.mark.skipif(not F._static_classes(), reason = "transformers' static cache update is not a verified one")
 
 
@@ -72,9 +74,11 @@ def test_decode_updates_match_transformers(device, dtype):
                 assert int(a.cumulative_length) == int(b.cumulative_length)
                 assert getattr(a, "cumulative_length_int", None) == getattr(b, "cumulative_length_int", None)
                 assert a.get_seq_length() == b.get_seq_length() or torch.equal(a.get_seq_length(), b.get_seq_length())
-                assert a.get_mask_sizes(1) == b.get_mask_sizes(1)
+                (a_length, a_offset), (b_length, b_offset) = a.get_mask_sizes(1), b.get_mask_sizes(1)
+                assert a_length == b_length and torch.equal(torch.as_tensor(a_offset), torch.as_tensor(b_offset))
+                assert getattr(a, "is_empty", None) == getattr(b, "is_empty", None)
     # The full layer every step; the sliding one once full (3 prefilled of 4 slots: from the second step).
-    assert hits == 8 + 7
+    assert hits == 8 + (8 if RING else 7)
 
 
 @verified
@@ -87,7 +91,8 @@ def test_uncovered_calls_return_none(monkeypatch):
             cache.update(k, v, i, {"cache_position": torch.arange(3)})
         k1, v1 = _kv(g, 1, "cpu", torch.float32)
         assert F.static_cache_update(cache, k, v, 0) is None  # more than one token
-        assert F.static_cache_update(cache, k1, v1, 1) is None  # sliding layer not full yet
+        if not RING:
+            assert F.static_cache_update(cache, k1, v1, 1) is None  # sliding layer not full yet
         assert F.static_cache_update(cache, k1, v1, 2) is None  # no such layer
         assert F.static_cache_update(cache, k1.double(), v1.double(), 0) is None  # dtype differs from the cache
         assert F.static_cache_update(cache, k1[:1], v1[:1], 0) is None  # batch differs
@@ -118,6 +123,11 @@ def test_uncovered_calls_return_none(monkeypatch):
 def test_cache_update_digests_cover_5_20_and_5_21():
     # transformers 5.20 / 5.21 change Cache.update only inside its offloading branch, which the fast path declines.
     assert "f5c3ba02bbf4c5f4" in F._VERIFIED_UPDATE["Cache"]
+
+
+def test_ring_buffer_window_update_is_verified():
+    if RING:
+        assert F._static_classes()
 
 
 def test_unverified_source_is_rejected(monkeypatch):

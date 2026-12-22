@@ -269,7 +269,8 @@ _CACHE_ENABLED = (
 _VERIFIED_UPDATE = {
     "Cache": ("035177fec467f485", "f5c3ba02bbf4c5f4"),
     "StaticLayer": ("6a9b8de193e7b639",),
-    "StaticSlidingWindowLayer": ("c114eb5d4cfb9a71",),
+    # The second is a ring buffer: position p is written to slot p % window.
+    "StaticSlidingWindowLayer": ("c114eb5d4cfb9a71", "52cff6641a11876a"),
 }
 _STATIC_CLASSES = None
 
@@ -301,7 +302,7 @@ def _static_classes():
 
 def static_cache_update(cache, key_states, value_states, layer_idx):
     """cache.update(key_states, value_states, layer_idx) for one new token on an initialized StaticLayer or a
-    full StaticSlidingWindowLayer, with the same results and state; None when the call is not covered (callers
+    StaticSlidingWindowLayer (full, when it rolls), with the same results and state; None when the call is not covered (callers
     then run cache.update)."""
     if (
         not _CACHE_ENABLED or key_states.shape[-2] != 1 or key_states.device.type not in ("cuda", "cpu")
@@ -332,7 +333,8 @@ def static_cache_update(cache, key_states, value_states, layer_idx):
         or value_states.shape[:2] != values.shape[:2] or value_states.shape[-1] != values.shape[-1]
     ):
         return None
-    if kind is sliding:
+    window = getattr(layer, "max_cache_len_tensor", None) if kind is sliding else None
+    if kind is sliding and window is None:
         # transformers: is_full -> roll(-1), write the last slot through a host-built index, copy back.
         if layer.cumulative_length_int < layer.max_cache_len:
             return None
@@ -345,6 +347,12 @@ def static_cache_update(cache, key_states, value_states, layer_idx):
         position = layer.cumulative_length
         if position.dim() != 0 or position.device != keys.device:
             return None
+        if window is not None:
+            if window.device != keys.device:
+                return None
+            # transformers' ring buffer: the same copies at the position's slot.
+            position = position % window
+            layer.is_empty = False
         position = position.view(1)
         keys.index_copy_(2, position, key_states)
         values.index_copy_(2, position, value_states)
