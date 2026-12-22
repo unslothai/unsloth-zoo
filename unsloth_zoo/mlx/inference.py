@@ -11634,6 +11634,21 @@ def dense_prefill_linear(model, *, _modules = None):
                     module.__dict__.pop("_unsloth_tiled_qmm", None)
 
 
+_CAUSAL_MASK_FP = "f1b52d364f9131c5"
+_ATTN_MASK_FP = "d0911edba4906b0d"
+_ROTATING_CACHE_FPS = {
+    "RotatingKVCache.make_mask": ("7868d53d8c02ff7c", "3761f99978a62836"),
+    "RotatingKVCache.update_and_fetch": "7a59166cc2b5aa39",
+    "RotatingKVCache._update_concat": "fa642883e696d809",
+    "RotatingKVCache._update_in_place": ("6f3e71619a2f37a3", "27d8204d319c9bfc"),
+    "RotatingKVCache._trim": "d7e33b6fefc66bde",
+    "RotatingKVCache._temporal_order": "a83d18372d17df76",
+}
+_KV_CACHE_FPS = {
+    "KVCache.make_mask": "1aedc1b76eeb91f0",
+    "KVCache.update_and_fetch": ("c169611f253ecb9b", "3a1c4bf46de0fa9a"),
+}
+
 _WINDOW_MASK_LOCK = RLock()
 _WINDOW_MASK_MODULE = "mlx_vlm.models.gemma4.language"
 _WINDOW_MASK_CONTRACT = {
@@ -11641,13 +11656,13 @@ _WINDOW_MASK_CONTRACT = {
         "Gemma4TextModel._make_masks": ("d02d670a2d988a1d", "1aa47525d32da822"),
         "Gemma4TextModel.__call__": "bad1bb823b9aa527",
         "create_attention_mask": "a5e4c86965a3c8dc",
-        "RotatingKVCache.make_mask": "7868d53d8c02ff7c",
-        "RotatingKVCache.update_and_fetch": "7a59166cc2b5aa39",
-        "RotatingKVCache._update_concat": "fa642883e696d809",
-        "RotatingKVCache._trim": "d7e33b6fefc66bde",
-        "RotatingKVCache._temporal_order": "a83d18372d17df76",
+        "RotatingKVCache.make_mask": _ROTATING_CACHE_FPS["RotatingKVCache.make_mask"][0],
+        "RotatingKVCache.update_and_fetch": _ROTATING_CACHE_FPS["RotatingKVCache.update_and_fetch"],
+        "RotatingKVCache._update_concat": _ROTATING_CACHE_FPS["RotatingKVCache._update_concat"],
+        "RotatingKVCache._trim": _ROTATING_CACHE_FPS["RotatingKVCache._trim"],
+        "RotatingKVCache._temporal_order": _ROTATING_CACHE_FPS["RotatingKVCache._temporal_order"],
     },
-    "mlx_vlm.models.cache": {"create_causal_mask": "f1b52d364f9131c5"},
+    "mlx_vlm.models.cache": {"create_causal_mask": _CAUSAL_MASK_FP},
 }
 
 
@@ -16717,6 +16732,47 @@ def submitted_drafter_layers(model) -> int:
     return len(layers)
 
 
+def _submitting_write(write):
+    def call(*args, **kwargs):
+        if not getattr(_LANE_STATE, "native", False):
+            arrays = [a for a in (*args, *kwargs.values()) if isinstance(a, mx.array)]
+            try:
+                _submit(*arrays)
+            except ValueError:  # not allowed inside a function transformation
+                pass
+        return write(*args, **kwargs)
+
+    return call
+
+
+def submitting_cache_writes(language_model):
+    """`language_model` as a callable whose verify block submits each sliding-window layer's keys and values as the
+    layer writes them, so a GPU left idle while the host waited on the drafts starts on the earlier layers while the
+    host builds the rest. Only the `update` of mlx-vlm's per-call rotating-cache transaction is wrapped, for that call."""
+    try:
+        from mlx_vlm.speculative.cache_state import _RotatingCacheTransaction, iter_leaf_caches
+    except ImportError:
+        return language_model
+
+    def call(*args, cache = None, **kwargs):
+        if language_model.training:
+            return language_model(*args, cache = cache, **kwargs)
+        hooked = []
+        try:
+            for leaf in iter_leaf_caches(cache or ()):
+                transaction = vars(leaf).get("update_and_fetch") if hasattr(leaf, "__dict__") else None
+                if isinstance(transaction, _RotatingCacheTransaction) and callable(getattr(transaction, "update", None)):
+                    if all(held is not transaction for held, _ in hooked):
+                        hooked.append((transaction, transaction.update))
+                        transaction.update = _submitting_write(transaction.update)
+            return language_model(*args, cache = cache, **kwargs)
+        finally:
+            for transaction, update in reversed(hooked):
+                transaction.update = update
+
+    return call
+
+
 _LANE_STATE = local()
 
 
@@ -18708,6 +18764,73 @@ def verify_block_attention():
         yield
     finally:
         _VERIFY_STATE.attention = outer
+
+
+_VERIFY_CACHE_MODULES = ("mlx_vlm.models.cache", "mlx_lm.models.cache")
+_ROTATING_PINNED_ATTRS = tuple(name.split(".", 1)[1] for name in _ROTATING_CACHE_FPS)
+_KV_PINNED_ATTRS = tuple(name.split(".", 1)[1] for name in _KV_CACHE_FPS)
+
+
+def _cache_methods_inherited(self, cls, attrs):
+    return type(self) is cls or all(getattr(type(self), attr, None) is getattr(cls, attr, None) for attr in attrs)
+
+
+def _wrap_rotating_make_mask(original, cls, bindings):
+    def make_mask(self, N, window_size = None, return_array = False):
+        result = original(self, N, window_size = window_size, return_array = return_array)
+        if (type(N) is int and 2 <= N <= attention._SPLIT_VERIFY_MAX_ROWS
+                and isinstance(result, mx.array) and result.dtype == mx.bool_
+                and _bindings_intact(bindings) and _cache_methods_inherited(self, cls, _ROTATING_PINNED_ATTRS)
+                and getattr(self, "keep", 0) == 0
+                and getattr(self, "left_padding", None) is None and getattr(self, "right_padding", None) is None
+                and type(self.offset) is int and type(self.max_size) is int):
+            win = self.max_size if window_size is None else window_size
+            offset = min(self.max_size - 1, self.offset)
+            if type(win) is int and win > 0 and offset + N > win and result.ndim == 2 and result.shape == (N, offset + N):
+                return attention._VerifyWindowMask(result, win, offset, N)
+        return result
+    make_mask._unsloth_exact_route_of = original
+    make_mask._unsloth_split_verify_mask = True
+    return make_mask
+
+
+def _wrap_kv_make_mask(original, cls, bindings):
+    def make_mask(self, *args, **kwargs):
+        result = original(self, *args, **kwargs)
+        N = args[0] if args else kwargs.get("N")
+        win = kwargs.get("window_size")
+        if (type(N) is int and 2 <= N <= attention._SPLIT_VERIFY_MAX_ROWS
+                and isinstance(result, mx.array) and result.dtype == mx.bool_
+                and type(win) is int and win > 0 and type(self.offset) is int
+                and getattr(self, "left_padding", None) is None and getattr(self, "right_padding", None) is None
+                and self.offset + N > win and result.ndim == 2 and result.shape == (N, self.offset + N)
+                and _bindings_intact(bindings) and _cache_methods_inherited(self, cls, _KV_PINNED_ATTRS)):
+            return attention._VerifyWindowMask(result, win, self.offset, N)
+        return result
+    make_mask._unsloth_exact_route_of = original
+    make_mask._unsloth_split_verify_mask = True
+    return make_mask
+
+
+def install_split_verify_masks():
+    specs = (
+        ("RotatingKVCache", _wrap_rotating_make_mask, {"create_causal_mask": _CAUSAL_MASK_FP, **_ROTATING_CACHE_FPS}),
+        ("KVCache", _wrap_kv_make_mask, {"create_causal_mask": _CAUSAL_MASK_FP, "create_attention_mask": _ATTN_MASK_FP,
+                                         **_KV_CACHE_FPS}),
+    )
+    with _VERIFY_ATTENTION_LOCK:
+        for path in _VERIFY_CACHE_MODULES:
+            module = _loaded_module(path)
+            if module is None:
+                continue
+            for cls_name, wrap, entries in specs:
+                cls = getattr(module, cls_name, None)
+                original = vars(cls).get("make_mask") if cls is not None else None
+                if original is None or getattr(original, "_unsloth_split_verify_mask", False):
+                    continue
+                bindings = _resolved_bindings({path: entries}, report = False)
+                if bindings is not None:
+                    cls.make_mask = wrap(original, cls, bindings)
 
 
 _TREE_HEAD_LAYERS = 1  # layers a sized tree's verify runs over every drafted row while its lattice is read
@@ -24054,7 +24177,6 @@ def _relative_matches(out, reference):
 
 
 _TRACED = local()
-_TRACE_PRIMED = set()
 
 
 @functools.partial(mx.compile, shapeless = True)
@@ -24064,17 +24186,24 @@ def _trace_probe(*arrays):
     return arrays[0]
 
 
-def _transformed(q, k, v, kwargs):
+def _transformed(q, k, v, kwargs, *, check_untraced_grad = True):
     """Whether grad, vjp, jvp, vmap, compile or export is tracing this call."""
-    arrays = (q, k, v, kwargs["mask"])
-    signature = tuple((a.ndim, a.dtype) for a in arrays)
-    if signature not in _TRACE_PRIMED:
-        _trace_probe(*(mx.zeros((1,) * a.ndim, a.dtype) for a in arrays))
-        _TRACE_PRIMED.add(signature)
+    arrays = (q, k, v)
+    for operand in (kwargs["mask"], kwargs.get("sinks")):
+        if isinstance(operand, mx.array):
+            arrays += (operand,)
     _TRACED.seen = False
     _trace_probe(*arrays)
-    if _TRACED.seen or attention.mlx_setting("MLX_SDPA_VJP_FALLBACK", 0):
+    if _TRACED.seen:
+        # A cold cache also runs the probe body once, including on a new thread.
+        _TRACED.seen = False
+        _trace_probe(*arrays)
+        if _TRACED.seen:
+            return True
+    if attention.mlx_setting("MLX_SDPA_VJP_FALLBACK", 0):
         return True
+    if not check_untraced_grad:
+        return False
     # Under grad or jvp tracing mlx's own attention has no fused kernel for an array mask, even for untraced inputs.
     try:
         attention._NATIVE_SDPA(q, k, v, scale = kwargs["scale"], mask = kwargs["mask"], force_fused = True)
@@ -24605,6 +24734,9 @@ def warm_inference(model, int8_prefill = None, ane_prefill = None, fast_verify =
 
 def _warm_inference(model, int8_prefill, ane_prefill, fast_verify, verify_batch_size, verify_max_width):
     speculates = getattr(model, "_unsloth_speculates", False)   # set by building a drafter for it
+    if (speculates and os.environ.get("UNSLOTH_MLX_SPLIT_VERIFY_ATTENTION", "1") != "0"
+            and attention.split_verify_attention_available()):
+        attention.split_verify_attention_ready()
     if _fast_verify_decision(model, fast_verify):
         _hold_fast_verify(model, True)
         try:
