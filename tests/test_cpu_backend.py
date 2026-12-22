@@ -1036,6 +1036,14 @@ def test_saved_and_pushed_tokenizers_pad_left_and_training_keeps_right(monkeypat
     # As the GPU save: batched generate() on the saved model needs left padding.
     assert seen == ["left", "left"]
     assert tokenizer.padding_side == "right"
+    # A classifier (BERT pools its first token) and an encoder-decoder keep right padding.
+    for other in (dict(can_generate = lambda: False), dict(config = SimpleNamespace(is_encoder_decoder = True))):
+        seen.clear()
+        vars(model).pop("can_generate", None)
+        vars(model).update(other)
+        loader.save_pretrained_merged(model, str(tmp_path), tokenizer, save_method = save_method)
+        loader.push_to_hub_merged(model, "user/repo", tokenizer, save_method = "lora")
+        assert seen == ["right", "right"], other
 
 
 def test_gguf_imatrix_quants_fail_before_the_merge(monkeypatch, tmp_path):
