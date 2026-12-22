@@ -860,7 +860,7 @@ GROUPED_DEVICE_CHUNK_STATS = {"calls": 0, "chunks": 0}
 # sm120 x @ W 256-value blocks stays at 224 (batch-4 loss parity was measured there). No entry = the caps above.
 _GROUPED_CAP_DEVICE = {
     (8, 0): {True: (40, 8, 48, 16), False: (80, 24, 48, 40)},
-    (8, 6): {True: (48, 24, 64, 40), False: (128, 48, 64, 112)},
+    (8, 6): {True: (72, 24, 64, 48), False: (160, 48, 64, 144)},
     (8, 9): {True: (96, 64, 128, 80), False: (320, 160, 112, 256)},
     (12, 0): {True: (96, 64, 96, 64), False: (224, 96, 96, 224)},
 }
