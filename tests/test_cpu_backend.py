@@ -1131,6 +1131,8 @@ def _sentencepiece_pair(folder, words):
 
 
 def test_cpu_sentencepiece_reused_folder_and_foreign_base(monkeypatch, tmp_path):
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
     loader, model, _ = _stub_gguf_export(monkeypatch, tmp_path)
     first, first_tokenizer = _sentencepiece_pair(tmp_path / "first", ["a", "b", "c"])
     second, second_tokenizer = _sentencepiece_pair(tmp_path / "second", ["b", "a", "c"])
@@ -1151,6 +1153,28 @@ def test_cpu_sentencepiece_reused_folder_and_foreign_base(monkeypatch, tmp_path)
     first_tokenizer.name_or_path = str(tmp_path / "second")  # Retrained in memory.
     loader.save_pretrained_merged(model, out, first_tokenizer)
     assert saved() is None
+
+    def offline(*args, **kwargs):
+        raise LocalEntryNotFoundError("offline")
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", offline)
+    (out / "tokenizer.model").write_bytes(second)
+    first_tokenizer.name_or_path = "org/first"
+    loader.save_pretrained_merged(model, out, first_tokenizer)
+    assert saved() is None
+
+
+def test_cpu_sentencepiece_link_out_of_the_source_is_not_copied(monkeypatch, tmp_path):
+    loader, model, _ = _stub_gguf_export(monkeypatch, tmp_path)
+    source, out = tmp_path / "source", tmp_path / "out"
+    source.mkdir()
+    (tmp_path / "secret").write_bytes(b"secret")
+    try:
+        (source / "tokenizer.model").symlink_to(tmp_path / "secret")
+    except OSError:
+        pytest.skip("symlinks need a privilege here")
+    loader.save_pretrained_merged(model, out, _byte_fallback_tokenizer(source))
+    assert not (out / "tokenizer.model").exists()
 
 
 @pytest.mark.parametrize("byte_fallback", [True, False])
