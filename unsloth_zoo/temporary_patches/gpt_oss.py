@@ -382,9 +382,8 @@ def _gpt_oss_flex_mask(
     if device is None:
         device = cache_position.device if cache_position is not None else attention_mask.device
     # Copy: StaticLayer passes its live cumulative_length, bumped in place before attention reads this mask.
-    def offset(x):
-        return int(x) if not isinstance(x, torch.Tensor) else x.to(torch.int64).reshape(()).clone()
-    q_off, kv_off = offset(q_offset), offset(kv_offset)
+    from unsloth_zoo.flex_attention.decode import _make_mask_mod, _offset
+    q_off, kv_off = _offset(q_offset), _offset(kv_offset)
     padding = None
     if attention_mask is not None and attention_mask.dim() == 2:
         # One column per KV slot (slot j holds position kv_offset + j): a fixed [B, kv_length] whatever the offset,
@@ -395,15 +394,6 @@ def _gpt_oss_flex_mask(
     q_length, kv_length = int(q_length), int(kv_length)
     # Per-row blocks even without padding: packed documents make mask_function row dependent.
     bsz = batch_size
-
-    def make_mask_mod(q_o, kv_o, pad = None):
-        if pad is not None:
-            def mask_mod(batch_idx, head_idx, q_idx, kv_idx):
-                return mask_function(batch_idx, head_idx, q_idx + q_o, kv_idx + kv_o) & pad[batch_idx, kv_idx]
-        else:
-            def mask_mod(batch_idx, head_idx, q_idx, kv_idx):
-                return mask_function(batch_idx, head_idx, q_idx + q_o, kv_idx + kv_o)
-        return mask_mod
 
     def build(device):
         if q_length == 1:
@@ -421,7 +411,7 @@ def _gpt_oss_flex_mask(
                 for x in (q_off, kv_off)
             )
             pad = padding.to(device) if padding is not None else None
-            block_mask = compiled_create_block_mask(make_mask_mod(q_o, kv_o, pad), bsz, None, q_length, kv_length, device = device)
+            block_mask = compiled_create_block_mask(_make_mask_mod(mask_function, q_o, kv_o, pad), bsz, None, q_length, kv_length, device = device)
         return block_mask
 
     # BlockMask.to() does not move mask_mod's captured tensors: rebuild per device. Weakref avoids a cycle.
