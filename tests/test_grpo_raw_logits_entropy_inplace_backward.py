@@ -109,3 +109,13 @@ def test_backward_peak_drops_to_two_fp32_tiles():
     tile = rows * vocab * 4
     # grad_logits + log_p + exp(log_p); the out of place product held two more fp32 tiles.
     assert peak <= 3 * tile + (1 << 16), (peak, tile)
+
+
+def test_forward_peak_drops_to_two_fp32_tiles():
+    rows, vocab = 64, 8192
+    x = torch.randn(rows, vocab, dtype = torch.bfloat16, requires_grad = True)
+    rr.grpo_raw_logits_entropy(x, 0.7)
+    peak = _peak_bytes(lambda: rr.grpo_raw_logits_entropy(x, 0.7))
+    tile = rows * vocab * 4
+    # log_p and its exponential; the product should not allocate a third fp32 tile.
+    assert peak <= 2 * tile + (1 << 16), (peak, tile)

@@ -2300,7 +2300,11 @@ def _raw_entropy_rows(flat, temperature, clamp):
         log_p = torch.log_softmax(flat[lo : lo + step].to(torch.float32) / temperature, dim = -1)
         if clamp:
             log_p.clamp_(min = _FP32_MIN)
-        out[lo : lo + step] = -(log_p.exp() * log_p).sum(-1)
+        if log_p.requires_grad:
+            out[lo : lo + step] = -(log_p.exp() * log_p).sum(-1)
+        else:
+            # The custom forward and mask-only path can reuse the exponential instead of a third fp32 tile.
+            out[lo : lo + step] = -log_p.exp().mul_(log_p).sum(-1)
         del log_p
     return out
 pass
