@@ -226,18 +226,25 @@ def fused_sdpa_over(stock):
     def sdpa(q, k, v, *, scale, mask=None, sinks=None, **kwargs):
         from .utils import mlx_training_patches_active
 
+        window = None
         if isinstance(mask, WindowMask):
             original, window = mask
-            if (native_window_supported(q, k, v) and not kwargs and sinks is None
+            if not (native_window_supported(q, k, v) and not kwargs and sinks is None
                     and not mlx_training_patches_active()):
-                try:
-                    return stock(q, k, v, scale=scale, mask="causal", window_size=window, force_fused=True)
-                except ValueError:   # mlx has no fused windowed backward, so a gradient trace refuses it
-                    pass
+                window = None
             # The model slices only array masks to the queries it keeps, so a descriptor arrives untrimmed.
             mask = original
             if isinstance(mask, mx.array) and mask.shape[-2] != q.shape[-2]:
                 mask = mask[..., -q.shape[-2]:, :]
+        elif (isinstance(mask, mx.array) and mask.dtype == mx.bool_
+                and mask.shape == (q.shape[-2], k.shape[-2]) and sinks is None and not kwargs
+                and native_window_supported(q, k, v, (128, 256)) and not mlx_training_patches_active()):
+            window = _band_window(mask)
+        if window is not None:
+            try:
+                return stock(q, k, v, scale=scale, mask="causal", window_size=window, force_fused=True)
+            except ValueError:   # mlx has no fused windowed backward
+                pass
         if (not kwargs and (isinstance(mask, _VerifyWindowMask) or (isinstance(mask, str) and mask == "causal"))
                 and q.ndim == 4 and 2 <= q.shape[-2] <= _SPLIT_VERIFY_MAX_ROWS):
             out = _split_verify_sdpa(q, k, v, scale, mask, sinks)
@@ -267,12 +274,28 @@ def native_window_available():
             and mx.metal.is_available() and mx.default_device() == mx.gpu)
 
 
-def native_window_supported(q, k, v):
-    """The large-row, head-dimension256 prefill cases qualified against FP32."""
+def native_window_supported(q, k, v, head_dims=(256,)):
     return (native_window_available() and q.dtype == k.dtype == v.dtype
             and q.dtype in (mx.bfloat16, mx.float16) and q.ndim == k.ndim == v.ndim == 4
             and _SPLIT_MIN_QUERIES <= q.shape[-2] <= k.shape[-2]
-            and q.shape[-1] == k.shape[-1] == v.shape[-1] == 256)
+            and q.shape[-1] == k.shape[-1] == v.shape[-1] and q.shape[-1] in head_dims)
+
+
+def _band_window(mask):
+    try:
+        mx.eval(mask)   # refuses a traced mask, whose buffer cannot be read
+        with memoryview(mask) as view:
+            # A proper band ends at the final key and starts after the first.
+            if view[-1, 0] or not view[-1, -1]:
+                return None
+        N, K = mask.shape
+        rows, cols = mx.arange(K - N, K)[:, None], mx.arange(K)[None]
+        window = mask[-1].astype(mx.int32).sum()
+        same = mx.array_equal(mask, (rows >= cols) & (rows < cols + window))
+        mx.eval(window, same)
+    except ValueError:   # a mask traced inside a function transformation
+        return None
+    return window.item() if same.item() else None
 
 
 def install_fused_attention():
