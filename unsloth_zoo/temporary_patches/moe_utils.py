@@ -6601,6 +6601,8 @@ def _moe_fp32_reference(module) -> bool:
 
 _INKLING2_SOFTCAP_EXPERTS = ("Inkling2Experts", "Inkling2LoopExperts")
 _INKLING2_STOCK_SOURCE = {}
+# transformers 5.28 builds the experts' activation from its shared activation classes.
+_SHARED_SOFTCAP_ACTIVATIONS = ("SiTUActivation", "SoftcapActivation")
 
 
 def _normalized_function_source(func):
@@ -6628,7 +6630,9 @@ def _normalized_function_source(func):
 
 def _transformers_inkling2_class(class_name):
     try:
-        if class_name.startswith("Inkling2Loop"):
+        if class_name in _SHARED_SOFTCAP_ACTIVATIONS:
+            from transformers import activations as module
+        elif class_name.startswith("Inkling2Loop"):
             from transformers.models.inkling2_loop import modeling_inkling2_loop as module
         else:
             from transformers.models.inkling2 import modeling_inkling2 as module
@@ -6718,6 +6722,28 @@ def _global_module_hooks() -> bool:
     )
 
 
+def _inkling2_gate_modules(module):
+    """(modules to check, gate cap module, up cap module, cap attribute): one softcapped SwiGLU module holding both caps,
+    or (transformers 5.28) a SiTU `act_fn` for the gate beside an `up_softcap`. None for any other layout."""
+    modules = module._modules
+    act_fn = modules.get("act_fn")
+    if act_fn is None:
+        return None
+    if type(act_fn).__name__ == "SiTUActivation":
+        up_cap = modules.get("up_softcap")
+        if type(up_cap).__name__ != "SoftcapActivation":
+            return None
+        return (act_fn, up_cap), act_fn, up_cap, "beta"
+    gate_cap, up_cap = act_fn._modules.get("gate_softcap"), act_fn._modules.get("up_softcap")
+    if (
+        not type(act_fn).__name__.endswith("SoftcappedSwiGLU")
+        or not type(gate_cap).__name__.endswith("Softcap")
+        or not type(up_cap).__name__.endswith("Softcap")
+    ):
+        return None
+    return (act_fn, gate_cap, up_cap), gate_cap, up_cap, "softcap"
+
+
 def _inkling2_softcap_caps(module):
     """(gate cap, up cap) when module._apply_gate is transformers' Inkling 2 chunk + softcapped SwiGLU, untouched;
     else None. Hot path: the source checks are cached per class, the rest are plain dict reads."""
@@ -6726,25 +6752,16 @@ def _inkling2_softcap_caps(module):
         return None
     if not _matches_transformers_inkling2(klass, "_apply_gate"):
         return None
-    act_fn = module._modules.get("act_fn")
-    if (
-        act_fn is None
-        or not type(act_fn).__name__.endswith("SoftcappedSwiGLU")
-        or not _unhooked(act_fn)
-        or not _matches_transformers_inkling2(type(act_fn), "forward")
-    ):
+    gate = _inkling2_gate_modules(module)
+    if gate is None:
         return None
-    caps = []
-    for name in ("gate_softcap", "up_softcap"):
-        cap = act_fn._modules.get(name)
-        if (
-            cap is None
-            or not type(cap).__name__.endswith("Softcap")
-            or not _unhooked(cap)
-            or not _matches_transformers_inkling2(type(cap), "forward")
-        ):
+    checked, gate_cap, up_cap, cap_attr = gate
+    for part in checked:
+        if not _unhooked(part) or not _matches_transformers_inkling2(type(part), "forward"):
             return None
-        value = cap.__dict__.get("softcap")
+    caps = []
+    for cap in (gate_cap, up_cap):
+        value = cap.__dict__.get(cap_attr)
         if type(value) not in (int, float) or not value or not math.isfinite(value):
             return None
         caps.append(float(value))
@@ -6772,13 +6789,10 @@ def _autodiff_transform_active() -> bool:
 def _inkling2_gate_probe(module, gate_up, caps) -> bool:
     """module._apply_gate equals the fused kernel's eager reference bit for bit on this device / dtype, so a class
     level patch or a changed upstream formula keeps the eager path. Cached per class set and caps."""
-    act_fn = module._modules["act_fn"]
-    act_cls = type(act_fn)
-    gate_cap, up_cap = type(act_fn._modules["gate_softcap"]), type(act_fn._modules["up_softcap"])
+    classes = tuple([type(part) for part in _inkling2_gate_modules(module)[0]])
     key = (
-        type(module), act_cls, gate_cap, up_cap, caps, gate_up.dtype, str(gate_up.device),
-        type(module)._apply_gate, act_cls.forward, gate_cap.forward, up_cap.forward,
-        _cache_delegate(act_cls), _cache_delegate(gate_cap), _cache_delegate(up_cap),
+        type(module), classes, caps, gate_up.dtype, str(gate_up.device), type(module)._apply_gate,
+        tuple([cls.forward for cls in classes]), tuple([_cache_delegate(cls) for cls in classes]),
     )
     hit = _INKLING2_PROBE.get(key)
     if hit is not None:
