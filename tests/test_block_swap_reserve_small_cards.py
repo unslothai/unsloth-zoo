@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import pytest
 
-from unsloth_zoo.block_swap import estimate_training_reserve_bytes
+from unsloth_zoo.block_swap import estimate_training_reserve_bytes, training_step_bytes
 from unsloth_zoo.fused_losses import chunked_logprob, fused_linear
 
 GiB = 2**30
@@ -104,3 +104,47 @@ def test_a_moe_keeps_the_old_charge(monkeypatch):
     monkeypatch.delenv("WORLD_SIZE", raising = False)
     moe = types.SimpleNamespace(hidden_size = 2560, vocab_size = 262208, num_local_experts = 32)
     assert estimate_training_reserve_bytes(moe, 2048, **BARE) == 2048 * 262208 * 4
+
+
+def _shape(kind, hidden, mlp, heads, head_dim, vocab):
+    return types.SimpleNamespace(model_type = kind, hidden_size = hidden, intermediate_size = mlp, vocab_size = vocab,
+                                 num_attention_heads = heads, head_dim = head_dim)
+
+
+GEMMA3 = {
+    "1B": _shape("gemma3_text", 1152, 6912, 4, 256, 262144),
+    "4B": _shape("gemma3_text", 2560, 10240, 8, 256, 262208),
+    "12B": _shape("gemma3_text", 3840, 15360, 16, 256, 262208),
+}
+QWEN3_8B = _shape("qwen3", 4096, 12288, 32, 128, 151936)
+
+
+# Memory a QLoRA step (rank 16, 2048 tokens, 8-bit Adam) took besides the weights, in GiB: Gemma-3 on RTX 4090, Qwen3-8B
+# on L4 (flash attention backward) and T4.
+@pytest.mark.parametrize("config, batch, lora, flash, measured", [
+    (GEMMA3["1B"], 4, 13.0e6, True, 1.06),
+    (GEMMA3["4B"], 1, 29.8e6, True, 0.62), (GEMMA3["4B"], 2, 29.8e6, True, 1.06), (GEMMA3["4B"], 4, 29.8e6, True, 1.94),
+    (GEMMA3["12B"], 2, 65.5e6, True, 1.78), (GEMMA3["12B"], 4, 65.5e6, True, 3.07),
+    (QWEN3_8B, 16, 43.6e6, True, 8.30), (QWEN3_8B, 24, 43.6e6, True, 12.77), (QWEN3_8B, 16, 43.6e6, False, 6.36),
+])
+def test_a_known_batch_is_charged_what_its_step_took(config, batch, lora, flash, measured):
+    extra = int(lora) * 6  # gradient and 8-bit Adam state: the weights are on the card already
+    need = training_step_bytes(config, 2048, batch, extra, flash_attention = flash)
+    assert measured * 0.995 * GiB < need < (measured * 1.1 + 0.2) * GiB
+    kept = estimate_training_reserve_bytes(config, 2048, batch, extra_bytes = extra, flash_attention = flash,
+                                           known_batch = True)
+    assert kept == need + (256 << 20)
+
+
+def test_a_known_batch_follows_the_step_not_the_loader_margins(monkeypatch):
+    kw = dict(flash_attention = False, known_batch = True)
+    # More rows, more memory: the loader's charge stops at 2048 rows of logits, below what 8 rows need.
+    assert estimate_training_reserve_bytes(GEMMA3["4B"], 2048, 8, **kw) > 1.7 * estimate_training_reserve_bytes(
+        GEMMA3["4B"], 2048, 4, **kw)
+    moe = types.SimpleNamespace(hidden_size = 2560, vocab_size = 262208, num_local_experts = 32, model_type = "gpt_oss")
+    # A MoE plans with 2048 rows of logits (room for decoded expert stacks) but is refused only on what a step needs.
+    assert estimate_training_reserve_bytes(moe, 2048, 1, **kw) > training_step_bytes(
+        moe, 2048, 1, flash_attention = False) + GiB
+    half = training_step_bytes(QWEN3_8B, 2048, 8, flash_attention = True)
+    monkeypatch.setenv("UNSLOTH_FORCE_FLOAT32", "1")
+    assert training_step_bytes(QWEN3_8B, 2048, 8, flash_attention = True) > 1.9 * half
