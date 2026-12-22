@@ -857,7 +857,8 @@ _SDPA_THREADS = [1]  # torch.get_num_threads() breaks the graph under torch.comp
 
 
 def _gqa_backward_starves(key):
-    """torch's CPU attention backward splits work by batch x key heads: with too few for the threads, repeating K / V heads is faster."""
+    """torch's CPU attention backward splits work by batch x key heads: with too few for the threads, repeating the K / V
+    heads (split by query heads) is faster. The forward splits by query blocks: no-grad calls keep the shared heads."""
     if not (key.requires_grad and torch.is_grad_enabled()):
         return False
     if os.environ.get("UNSLOTH_CPU_SDPA_REPEAT_KV", "1").strip().lower() in ("0", "false", "no", "off"):
@@ -865,10 +866,12 @@ def _gqa_backward_starves(key):
     if not torch.compiler.is_compiling():
         _SDPA_THREADS[0] = torch.get_num_threads()
     tasks = key.shape[0] * key.shape[1]
+    # Measured: repeating loses from three tasks per four threads, and for one task, whose GEMMs are threaded instead.
     return tasks > 1 and 2 * tasks <= _SDPA_THREADS[0]
 
 
 def patch_cpu_sdpa_gqa():
+    """CPU SDPA takes enable_gqa masks (torch >= 2.5) to skip K/V repeats; CUDA rejects them."""
     try:
         from transformers.integrations import sdpa_attention
     except Exception:
