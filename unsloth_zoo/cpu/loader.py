@@ -2730,6 +2730,7 @@ def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
 _TEXT_KEY_MAPPING = {
     r"^language_model\.lm_head\.": "lm_head.",
     r"^model\.language_model\.": "model.",
+    r"^model\.text_model\.": "model.",  # SmolVLM, Idefics 2 / 3
     r"^language_model\.model\.": "model.",
 }
 
@@ -2741,7 +2742,7 @@ def _text_weights_under_language_model(info):
             candidates = ("language_model." + key,)
         elif key.startswith("model."):
             rest = key[len("model."):]
-            candidates = ("language_model.model." + rest, "model.language_model." + rest)
+            candidates = ("language_model.model." + rest, "model.language_model." + rest, "model.text_model." + rest)
         else:
             continue
         if any(candidate in unexpected for candidate in candidates):

@@ -283,6 +283,36 @@ def _tiny_aya_vision(path, layout, tied):
     return model
 
 
+@pytest.mark.parametrize("name", ["SmolVLM", "Idefics3", "Idefics2"])
+def test_text_model_checkpoint_loads_its_text_weights(monkeypatch, tmp_path, name):
+    import transformers
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    text = dict(
+        model_type = "mistral" if name == "Idefics2" else "llama", vocab_size = 128, hidden_size = 32,
+        intermediate_size = 48, num_hidden_layers = 2, num_attention_heads = 4, num_key_value_heads = 2, pad_token_id = 0,
+    )
+    vision = dict(
+        hidden_size = 32, intermediate_size = 48, num_hidden_layers = 1, num_attention_heads = 2, image_size = 28,
+        patch_size = 14,
+    )
+    config = getattr(transformers, name + "Config")(
+        text_config = text, vision_config = vision, image_token_id = 100, tie_word_embeddings = False
+    )
+    torch.manual_seed(0)
+    full = getattr(transformers, name + "ForConditionalGeneration")(config).float().eval()
+    full.save_pretrained(tmp_path / "full")
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: _StubTokenizer(128))
+    model, _ = FastCPUModel.from_pretrained(str(tmp_path / "full"), load_in_4bit = False, dtype = torch.float32)
+    assert type(model).__name__ == ("MistralForCausalLM" if name == "Idefics2" else "LlamaForCausalLM")
+    ids = torch.tensor([[1, 5, 9, 13, 17, 21]])
+    with torch.no_grad():
+        torch.testing.assert_close(model.eval()(input_ids = ids).logits, full(input_ids = ids).logits, rtol = 0, atol = 1e-4)
+    model.save_pretrained(tmp_path / "text")
+    reloaded = transformers.AutoModelForCausalLM.from_pretrained(tmp_path / "text", dtype = torch.float32)
+    for key, value in reloaded.state_dict().items():
+        assert torch.equal(value, model.state_dict()[key]), key
+
+
 @pytest.mark.parametrize("tied", [True, False], ids = ["tied", "untied"])
 @pytest.mark.parametrize("layout", ["legacy", "v5"])
 def test_llava_style_checkpoint_loads_its_text_weights(monkeypatch, tmp_path, layout, tied):
