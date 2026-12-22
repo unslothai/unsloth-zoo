@@ -3165,15 +3165,9 @@ pass
 
 def _keep_deprecate_kwarg_decorators(definition, forward_source):
     """
-    `definition` (a forward's `def ...:` header) with the `@deprecate_kwarg(...)` lines
-    `forward_source` carries above its `def` put back on top.
-
-    transformers 5.24 renamed `past_key_values` to `cache` and kept the old name alive
-    with `@deprecate_kwarg("past_key_values", ..., new_name="cache")` on every forward.
-    The standalone class's method forwards each parameter by name, `cache=cache`
-    included, so an undecorated method hands a caller's `past_key_values=` to the
-    standalone function together with `cache=None`: the decorator there sees both
-    names, keeps `cache=None` and drops the caller's cache.
+    Put `forward_source`'s `@deprecate_kwarg(...)` lines back on top of `definition`. The generated
+    method forwards `cache=cache` by name, so without them a caller's `past_key_values=` reaches the
+    standalone function next to `cache=None` and is dropped there.
     """
     head = re.split(
         r"^[ \t]*(?:async[ \t]+)?def\s", forward_source, maxsplit = 1, flags = re.MULTILINE
@@ -3540,8 +3534,6 @@ def create_standalone_class(
     source = f"{compile}\n{source}\n"
     # Use patched function name if forward was replaced by temporary patch
     forward_func_name = patched_forward_info[0] if patched_forward_info else f"{module}_forward"
-    # The method forwards `cache=cache` by name, so without its own @deprecate_kwarg a caller's
-    # `past_key_values=` reaches the standalone function next to `cache=None` and is dropped there.
     decorated_definition = _keep_deprecate_kwarg_decorators(definition, definition_source)
     if add_loss_kwargs and patched_forward_info is None and full_class.find(definition) == -1:
         # Inherited forward (deprecated aliases): nothing to replace, so append an override.
