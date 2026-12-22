@@ -1732,9 +1732,12 @@ class FastCPUModel:
                     model.resize_token_embeddings(rows)
             _fix_cpu_pad_token(model, tokenizer)
             _install_wrapped_linear_lora(model)
-            model = PeftModel.from_pretrained(
-                model, adapter_name, is_trainable = True, token = token, revision = adapter_revision, **adapter_kwargs,
-            )
+            from unsloth_zoo.peft_utils import adapter_layout_kwargs, report_unplaced_adapter_tensors
+            hub = dict(adapter_kwargs, token = token, revision = adapter_revision)
+            with report_unplaced_adapter_tensors():
+                model = PeftModel.from_pretrained(
+                    model, adapter_name, is_trainable = True, **hub, **adapter_layout_kwargs(model, adapter_name, **hub),
+                )
             _portable_wrapped_linear_targets(model)
             model.max_seq_length = max_seq_length
             FastCPUModel._attach(model)
