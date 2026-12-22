@@ -1927,11 +1927,9 @@ def test_block_swap_plan_streams_extra_token_tables_of_a_tied_model(monkeypatch)
     assert plan.offload_embedding and plan.layers == 0 and plan.embedding_bytes == extra
     plan = plan_block_swap(model = model, max_memory = {0: budget}, reserve_bytes = extra)
     assert not plan.offload_embedding and plan.layers > 0
-    # Transformers 4 puts the whole table on the card before it moves: the load still needs room for it.
     short = dict(model = model, max_memory = {0: total + 100 - extra // 2}, reserve_bytes = 100, offload_embedding = True)
     monkeypatch.setattr(block_swap, "tables_load_straight_to_host", lambda: False)
     assert plan_block_swap(**short).layers > 0
-    # Transformers 5 reads it in host RAM: a table larger than the card is no obstacle (Gemma 4 E4B, 5.25 GiB).
     monkeypatch.setattr(block_swap, "tables_load_straight_to_host", lambda: True)
     plan = plan_block_swap(**short)
     assert plan.offload_embedding and plan.layers == 0

@@ -5068,7 +5068,6 @@ def host_bytes_to_come():
 
 
 def _host_tables_core():
-    """transformers' loader module when it asks `get_device` where each tensor goes (transformers 5), else None."""
     try:
         core = importlib.import_module("transformers.core_model_loading")
         mu = importlib.import_module("transformers.modeling_utils")
@@ -5080,13 +5079,10 @@ def _host_tables_core():
 
 
 def tables_load_straight_to_host():
-    """Whether load_layers_to_host(embeddings = True) reads the extra token tables into host RAM without a stop on the
-    card, so a table larger than the free GPU memory still loads."""
     return _host_tables_core() is not None
 
 
 def _read_tables_on_host(state):
-    """Patch transformers' loader so `state`'s token tables are read in host RAM. Returns what to restore."""
     core = _host_tables_core()
     if core is None:
         return []

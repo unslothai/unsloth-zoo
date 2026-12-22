@@ -1040,14 +1040,12 @@ def _tiny_e_model(path):
 
 def _transformers_5_loader():
     core = _core_model_loading_or_none()
-    # On transformers 4 unsloth registers a stand-in module without the loader functions.
     if not hasattr(core, "get_device"):
         __import__("pytest").skip("transformers 4 moves a table after its shard has loaded")
     return core
 
 
 def test_transformers_5_reads_a_token_table_in_host_ram(tmp_path, monkeypatch):
-    # The device every tensor is read on: the table must never be sent to the card, the rest must follow the map.
     core = _transformers_5_loader()
     want = _tiny_e_model(tmp_path).state_dict()
     name = next(k for k in want if "per_layer" in k and "embed" in k)
