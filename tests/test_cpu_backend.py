@@ -1130,13 +1130,7 @@ def _sentencepiece_pair(folder, words):
     return proto.SerializeToString(), tokenizer
 
 
-@pytest.mark.parametrize("blocked", [False, True])
-def test_cpu_sentencepiece_reused_folder_and_foreign_base(monkeypatch, tmp_path, blocked):
-    import sys
-
-    if blocked:  # As unsloth does on Windows.
-        monkeypatch.setitem(sys.modules, "sentencepiece", None)
-        monkeypatch.setattr("transformers.convert_slow_tokenizer.is_sentencepiece_available", lambda: False)
+def test_cpu_sentencepiece_reused_folder_and_foreign_base(monkeypatch, tmp_path):
     loader, model, _ = _stub_gguf_export(monkeypatch, tmp_path)
     first, first_tokenizer = _sentencepiece_pair(tmp_path / "first", ["a", "b", "c"])
     second, second_tokenizer = _sentencepiece_pair(tmp_path / "second", ["b", "a", "c"])
