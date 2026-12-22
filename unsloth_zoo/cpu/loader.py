@@ -1643,6 +1643,7 @@ class FastCPUModel:
                 _print(f"{model_name} has no tokenizer files, so the tokenizer is read from {kwargs['gguf_file']}.")
                 own_kwargs = dict(tokenizer_kwargs, gguf_file = kwargs["gguf_file"])
             tokenizer = AutoTokenizer.from_pretrained(model_name, **own_kwargs)
+        # Transformers drops these, and the export looks tokenizer.model up again.
         source_keys = ("revision", "cache_dir", "subfolder", "local_files_only")
         tokenizer._unsloth_tokenizer_source_kwargs = {k: own_kwargs[k] for k in source_keys if k in own_kwargs}
         model._unsloth_tokenizer_base_source = (

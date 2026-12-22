@@ -6026,7 +6026,7 @@ def _find_tokenizer_model(source, options, token, sentencepiece):
         return Path(hf_hub_download(repo_id = source, filename = "tokenizer.model", token = token, **options))
     except LocalEntryNotFoundError:
         if sentencepiece:
-            raise
+            raise  # Offline: unknown, not absent.
     except EntryNotFoundError:
         pass
     return None
@@ -6042,6 +6042,7 @@ def _tokenizer_model_differs(path, tokenizer):
         added = tokenizer.added_tokens_decoder
         if any(i not in added for i in range(len(ids), len(tokenizer))):
             return True
+        # Gemma 2's tokenizer.json spells one byte piece as a literal tab.
         return any(token != p.piece and i not in added and p.type != p.BYTE
                    for i, token, p in zip(ids, tokenizer.convert_ids_to_tokens(ids), proto.pieces))
     except Exception:
@@ -6054,6 +6055,7 @@ def preserve_sentencepiece_tokenizer_assets(tokenizer, directory, *, token = Non
         tokenizer = getattr(tokenizer, "tokenizer", tokenizer)
         model = Path(directory) / "tokenizer.model"
         config = Path(directory) / "tokenizer_config.json"
+        # A reused export folder can hold another model's file.
         if copy_model and model.is_file() and _tokenizer_model_differs(model, tokenizer):
             model.unlink()
         if copy_model and not model.is_file():

@@ -19314,6 +19314,7 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
     src_path = _get_src_path(model)
     if src_path is not None:
         _copy_source_sidecars(src_path, path)
+    # copy_model: never retry a local link the sidecar copy refused.
     from unsloth_zoo.llama_cpp import preserve_sentencepiece_tokenizer_assets
     preserve_sentencepiece_tokenizer_assets(tokenizer, path, copy_model=not (src_path and os.path.isdir(src_path)))
 
