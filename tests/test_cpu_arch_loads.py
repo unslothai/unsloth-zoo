@@ -340,3 +340,44 @@ def test_llava_style_checkpoint_loads_its_text_weights(monkeypatch, tmp_path, la
     reloaded = transformers.AutoModelForCausalLM.from_pretrained(tmp_path / "text", dtype = torch.float32)
     for name, value in reloaded.state_dict().items():
         assert torch.equal(value, got[name]), name
+
+
+def _small_llama(path, tied = False):
+    from safetensors.torch import load_file
+    from transformers import LlamaConfig, LlamaForCausalLM
+    config = LlamaConfig(
+        vocab_size = 64, hidden_size = 32, intermediate_size = 48, num_hidden_layers = 2, num_attention_heads = 4,
+        num_key_value_heads = 2, tie_word_embeddings = tied,
+    )
+    LlamaForCausalLM(config).save_pretrained(path)
+    return load_file(path / "model.safetensors")
+
+
+@pytest.mark.parametrize("case", ["renamed", "one_tensor"])
+def test_missing_base_weights_stop_the_load(monkeypatch, tmp_path, case):
+    import transformers
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    from safetensors.torch import save_file
+    state = _small_llama(tmp_path)
+    if case == "renamed":
+        state = {key.replace("model.", "model.other_name.", 1): value for key, value in state.items()}
+    else:
+        del state["model.layers.1.mlp.up_proj.weight"]
+    save_file(state, tmp_path / "model.safetensors", metadata = {"format": "pt"})
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: _StubTokenizer(64))
+    with pytest.raises(ValueError, match = "was not loaded"):
+        FastCPUModel.from_pretrained(str(tmp_path), load_in_4bit = False, dtype = torch.float32)
+
+
+@pytest.mark.parametrize("case", ["tied", "no_head", "reward_head"])
+def test_a_tied_or_new_head_still_loads(monkeypatch, tmp_path, case):
+    import transformers
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    from safetensors.torch import save_file
+    state = _small_llama(tmp_path, tied = case == "tied")
+    state.pop("lm_head.weight", None)
+    save_file(state, tmp_path / "model.safetensors", metadata = {"format": "pt"})
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: _StubTokenizer(64))
+    kwargs = dict(num_labels = 1) if case == "reward_head" else {}
+    model, _ = FastCPUModel.from_pretrained(str(tmp_path), load_in_4bit = False, dtype = torch.float32, **kwargs)
+    assert torch.equal(model.model.layers[1].mlp.up_proj.weight, state["model.layers.1.mlp.up_proj.weight"])

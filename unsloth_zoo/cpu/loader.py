@@ -2666,9 +2666,9 @@ def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
             for key in ("num_labels", "id2label", "label2id", "problem_type"):
                 if key in kwargs:
                     setattr(kwargs["config"], key, kwargs.pop(key))
-        return AutoModelForSequenceClassification.from_pretrained(model_name, **load_kwargs, **kwargs)
+        return _load_with_its_weights(AutoModelForSequenceClassification, model_name, **load_kwargs, **kwargs)
     try:
-        return AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, **kwargs)
+        return _load_with_its_weights(AutoModelForCausalLM, model_name, **load_kwargs, **kwargs)
     except ValueError as error:
         from transformers import PretrainedConfig
         passed = kwargs.get("config")
@@ -2697,6 +2697,7 @@ def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
         model, info = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, config = text,
                                                            output_loading_info = True, **kwargs)
         if not _text_weights_under_language_model(info):
+            _refuse_missing_weights(model, info, model_name)
             return model
         # Llava-style checkpoints nest text weights under language_model; unmapped, they would load random.
         legacy = any(key.startswith("language_model.") for key in info["unexpected_keys"])
@@ -2723,7 +2724,42 @@ def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
             else:
                 with torch.no_grad():
                     head.weight.copy_(weight)
+        _refuse_missing_weights(model, info, model_name)
         return model
+
+
+def _load_with_its_weights(auto_class, model_name, **kwargs):
+    if kwargs.get("output_loading_info"):
+        return auto_class.from_pretrained(model_name, **kwargs)
+    loaded = auto_class.from_pretrained(model_name, **{**kwargs, "output_loading_info": True})
+    if not isinstance(loaded, tuple):  # a model class of its own that knows no loading info
+        return loaded
+    _refuse_missing_weights(*loaded, model_name)
+    return loaded[0]
+
+
+def _refuse_missing_weights(model, info, model_name):
+    """transformers fills a weight it does not find with random values and goes on. Fine for a new head, not for the
+    model itself: it would answer nonsense and train from scratch."""
+    quantized = getattr(getattr(model, "config", None), "quantization_config", None)
+    method = quantized.get("quant_method") if isinstance(quantized, dict) else getattr(quantized, "quant_method", None)
+    if quantized is not None and getattr(method, "value", method) != "bitsandbytes":
+        return  # packed formats store other tensors than the parameters they fill
+    missing = set(info.get("missing_keys") or ())
+    parameters = dict(model.named_parameters(remove_duplicate = False)) if missing else {}
+    found = {id(parameter) for name, parameter in parameters.items() if name not in missing}  # tied to a loaded one
+    prefix = getattr(model, "base_model_prefix", "") + "."
+    lost = [name for name in parameters
+            if name in missing and name.startswith(prefix) and id(parameters[name]) not in found]
+    if not lost:
+        return
+    unused = sorted(info.get("unexpected_keys") or ())
+    raise ValueError(
+        f"Unsloth: {model_name} was not loaded: {len(lost)} of the {type(model).__name__} weights are not in the "
+        f"checkpoint and would be random, for example {lost[0]}."
+        + (f" The checkpoint has {len(unused)} tensors the model does not use, for example {unused[0]}."
+           if unused else "")
+    )
 
 
 # Order matters: transformers 4.x takes the first match, so lm_head precedes the language_model prefixes.
