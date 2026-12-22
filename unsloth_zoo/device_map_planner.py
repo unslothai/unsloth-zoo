@@ -2969,7 +2969,7 @@ def plan_block_swap(
     """
     from .block_swap import (
         find_decoder_layers, estimate_training_reserve_bytes, lora_param_count, _pool_bytes, _layer_signature,
-        extra_input_embeddings, swap_indices,
+        extra_input_embeddings, swap_indices, tables_load_straight_to_host,
     )
 
     config = None
@@ -3075,6 +3075,8 @@ def plan_block_swap(
             embedding = sizes.get(name, 0)
         tables = [sizes.get(n, 0) for n, _ in extra_input_embeddings(model)]
         streamed, largest_table = sum(tables), max(tables, default = 0)
+        if tables_load_straight_to_host():
+            largest_table = 0  # read in host RAM: never on the card
     use_embedding = False
 
     def fits(n):
@@ -3083,7 +3085,8 @@ def plan_block_swap(
         if len(devices) == 1:
             resident = total - sum(out) - (streamed if use_embedding else 0)
             off = embedding if use_embedding else 0
-            # Peaks: training (reserve), attach (pool beside the embedding), load (a whole streamed table in flight).
+            # Peaks: training (reserve), attach (pool beside the embedding), load (transformers 4: a whole streamed
+            # table passes through the card).
             in_flight = largest_table if use_embedding else 0
             ok = (
                 resident - off + pool + reserve_bytes <= budgets[devices[0]]
