@@ -16,7 +16,7 @@
 
 """One-token flex decoding: a BlockMask CUDA-graph decode can refill in place, and the attention call.
 
-mask_mod reads only device offsets and a fixed [B, kv_length] padding tensor (slot j = position kv_offset + j), published
+mask_mod reads only device offsets and a fixed [B, kv_length] padding tensor, published
 as `_unsloth_graph_closure`; `_unsloth_mask_identity` names mask_function and keys the graph. Sliding window: q - W < k <= q.
 Sinks enter the softmax denominator only (float32). A row with no visible key returns zeros."""
 
@@ -89,8 +89,7 @@ def causal_window_mask_function(window = None):
 
 
 def _offset(x):
-    """int, or a private copy as a 0-d tensor, or [kv_length] for one offset per slot (slot j = position j + x[j], negative:
-    unwritten), which transformers' ring buffer sliding cache returns."""
+    """int, a private 0-d tensor copy, or [kv_length] for one offset per slot (slot j = position j + x[j], negative: unwritten)."""
     if not isinstance(x, torch.Tensor):
         return int(x)
     return x.to(torch.int64).reshape(() if x.numel() == 1 else (-1,)).clone()
@@ -140,7 +139,7 @@ def _make_mask_mod(mask_function, q_o, kv_o, pad = None):
 
 
 def _make_slot_mask_mod(mask_function, q_o, kv_o, pad = None):
-    """_make_mask_mod with one kv offset per slot; clamped since mask_function may index with the position."""
+    """Position is clamped because mask_function may index with it."""
     if pad is not None:
         def mask_mod(batch_idx, head_idx, q_idx, kv_idx):
             position = kv_idx + kv_o[kv_idx]

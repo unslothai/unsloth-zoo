@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""transformers' static sliding cache as a ring buffer: kv_offset is a [kv_length] tensor, slot j holds position
-j + kv_offset[j] (negative: not written yet)."""
+"""transformers' static sliding cache as a ring buffer: slot j holds position j + kv_offset[j] (negative: unwritten)."""
 
 import os
 
@@ -43,7 +42,6 @@ def _offsets(q, q_len, window):
 
 
 def _written(q, q_len, window):
-    """Position of every slot by replaying the writes, -1 where nothing was written."""
     if q_len > 1:
         return torch.arange(q - window, q + q_len).clamp(min = -1)
     slots = torch.full((window,), -1)
@@ -69,7 +67,6 @@ def _expected(q, q_len, window, padding):
 
 
 def _effective(block_mask, q_len, kv_length):
-    """[B, Q, KV] flex attends to: a listed block (full, or partial and mask_mod)."""
     rows = len(PADS)
     dense = flex.create_mask(block_mask.mask_mod, rows, 1, q_len, kv_length, device = "cpu")[:, 0]
     block_q, block_kv = block_mask.BLOCK_SIZE
@@ -167,7 +164,6 @@ def test_transformers_flex_mask_takes_one_offset_per_key():
 
 
 def test_ring_buffer_cache_layer_through_the_mask_interface():
-    """The installed transformers' own cache layer and flex mask."""
     import inspect
     from transformers import cache_utils, masking_utils
     from unsloth_zoo.temporary_patches.misc import patch_transformers_masks
