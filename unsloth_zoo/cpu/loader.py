@@ -2731,7 +2731,14 @@ def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
 def _load_with_its_weights(auto_class, model_name, **kwargs):
     if kwargs.get("output_loading_info"):
         return auto_class.from_pretrained(model_name, **kwargs)
-    loaded = auto_class.from_pretrained(model_name, **{**kwargs, "output_loading_info": True})
+    loaded = None
+    try:
+        loaded = auto_class.from_pretrained(model_name, **{**kwargs, "output_loading_info": True})
+    except (AttributeError, TypeError):
+        if not kwargs.get("trust_remote_code"):
+            raise
+    if loaded is None:  # remote code whose own from_pretrained expects a model back, not a (model, info) pair
+        return auto_class.from_pretrained(model_name, **kwargs)
     if not isinstance(loaded, tuple):  # a model class of its own that knows no loading info
         return loaded
     _refuse_missing_weights(*loaded, model_name)
@@ -2750,7 +2757,8 @@ def _refuse_missing_weights(model, info, model_name):
     found = {id(parameter) for name, parameter in parameters.items() if name not in missing}  # tied to a loaded one
     prefix = getattr(model, "base_model_prefix", "") + "."
     lost = [name for name in parameters
-            if name in missing and name.startswith(prefix) and id(parameters[name]) not in found]
+            if name in missing and name.startswith(prefix) and id(parameters[name]) not in found
+            and "pooler" not in name.split(".")]  # part of a new classifier head: masked LM checkpoints have none
     if not lost:
         return
     unused = sorted(info.get("unexpected_keys") or ())
