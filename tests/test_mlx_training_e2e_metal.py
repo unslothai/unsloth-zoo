@@ -2287,6 +2287,60 @@ def test_reporting_flag_never_changes_update_numerics(tmp_path):
 
 
 @metal_only
+def test_uncheckpointed_compiled_step_traces_with_recompute(tmp_path, monkeypatch):
+    import unsloth_zoo.mlx.trainer as trainer_module
+    compile_, traced = mx.compile, []
+    def recording(fn, **kwargs):
+        return compile_(lambda *a: traced.append(mx.config.get("MLX_COMPILE_RECOMPUTE", 0)) or fn(*a), **kwargs)
+    monkeypatch.setattr(trainer_module.mx, "compile", recording)
+    monkeypatch.delenv("MLX_COMPILE_RECOMPUTE", raising=False)
+
+    class KeepsActivation(nn.Module):
+        def __init__(self, inner):
+            super().__init__()
+            self.inner, self.drop, self._last = inner, nn.Dropout(0.2), mx.zeros((1,))
+
+        def __call__(self, x):
+            hidden = mx.tanh(self.inner(self.drop(x)))
+            self._last = mx.stop_gradient(hidden)
+            return hidden * hidden
+
+    def run(name, loader_gc, trainer_gc, env = None, keeps_activation = False):
+        traced.clear()
+        with monkeypatch.context() as patch:
+            if env is not None:
+                patch.setenv("MLX_COMPILE_RECOMPUTE", env)
+            model, tokenizer = FastMLXModel.from_pretrained(MODEL, max_seq_length=256)
+            model = FastMLXModel.get_peft_model(model, random_state=3407, r=8, lora_alpha=16, lora_dropout=0,
+                                                use_gradient_checkpointing="mlx" if loader_gc else False)
+            if keeps_activation:
+                for layer in model.layers:
+                    layer.mlp = KeepsActivation(layer.mlp)
+            trainer = MLXTrainer(model=model, tokenizer=tokenizer, train_dataset=_dataset(), args=MLXTrainingConfig(
+                per_device_train_batch_size=2, max_steps=4, learning_rate=5e-4, logging_steps=1, seed=3407,
+                output_dir=str(tmp_path / name), report_to="none", gradient_checkpointing=trainer_gc))
+            try:
+                trainer.train()
+            finally:
+                mlx_utils.remove_gradient_checkpointing(model)   # the loader's class patch outlives the run
+        return set(traced), list(trainer._train_loss_history)
+
+    recompute = tuple(map(int, mx.__version__.split(".")[:2])) >= (0, 33)
+    plain_setting, plain_losses = run("off", False, False)
+    kept_setting, kept_losses = run("kept", False, False, env="0")
+    # Either side alone checkpoints the layers: the loader's patch outlives a trainer flag of False.
+    checkpointed = {sides: run("gc%d%d" % sides, *sides)[0] for sides in ((True, True), (True, False), (False, True))}
+    assert plain_setting == {int(recompute)}
+    assert kept_setting == {0} and all(setting == {0} for setting in checkpointed.values()), checkpointed
+    assert plain_losses == kept_losses
+    # ml-explore/mlx#5186: the pass raises on this model in mlx 0.33.0, and the step compiles again without it.
+    retried_setting, retried_losses = run("retried", False, False, keeps_activation=True)
+    if mx.__version__ == "0.33.0":
+        assert retried_setting == {0, 1}
+    assert retried_losses == run("retried_off", False, False, env="0", keeps_activation=True)[1]
+
+
+@metal_only
 def test_compiled_clip_accum_matches_eager_bitwise(tmp_path, capsys):
     import numpy as np
 
@@ -4702,8 +4756,15 @@ def test_gemma4_unified_reorder_moves_padding_past_the_prefix():
 
 @metal_only
 def test_gemma4_unified_reorder_scatters_the_same_embeddings():
-    from mlx_vlm.models.gemma4.gemma4 import masked_scatter
     from unsloth_zoo.mlx.compile import _static_shape_prefix_rows
+
+    try:
+        from mlx_vlm.models.gemma4.gemma4 import masked_scatter
+    except ImportError:  # mlx-vlm >= 0.8.6 scatters with the shared helper on a token mask
+        from mlx_vlm.models.base import masked_scatter_mlx
+
+        def masked_scatter(embeds, mask, rows):
+            return masked_scatter_mlx(embeds, mask[..., 0], rows, cycle_features=True)
 
     counts = (5, 3)
     features, valid = _padded_features(counts)
@@ -5106,3 +5167,54 @@ def test_padding_free_vlm_matches_padded_loss_and_grads(family, bidirectional, c
     ref_grads = dict(tree_flatten(ref_grads))
     for name, grad in tree_flatten(grads):
         assert mx.allclose(grad, ref_grads[name], rtol=1e-4, atol=1e-5).item(), name
+
+
+@metal_only
+def test_muse_glimmer_compile_patches_merge_images_and_pooled_videos_as_mlx_vlm_does(monkeypatch):
+    glimmer = pytest.importorskip("mlx_vlm.models.muse_glimmer.muse_glimmer")
+    vision = pytest.importorskip("mlx_vlm.models.muse_glimmer.vision")
+    if not hasattr(glimmer.Model, "_encode_vision"):
+        pytest.skip("mlx-vlm < 0.8.6 encodes Muse Glimmer images and videos as one stream")
+    import unsloth_zoo.mlx.compile as mc
+
+    text = dict(vocab_size=64, hidden_size=64, intermediate_size=128, num_hidden_layers=2, num_attention_heads=2,
+                num_key_value_heads=1, head_dim=32, layer_types=["sliding_attention", "full_attention"],
+                layer_rope_theta=[10000.0, 0], sliding_window=16)
+    visual = dict(hidden_size=32, intermediate_size=64, num_attention_heads=2, num_hidden_layers=2, patch_size=2,
+                  pos_emb_height=4, pos_emb_width=4, layer_types=["window_attention", "full_attention"],
+                  use_ij_pos_encoding=True, video_compression_ratio=4)
+    config = glimmer.ModelConfig.from_dict(dict(text_config=text, vision_config=visual, image_token_id=5,
+                                                video_token_id=6, out_hidden_size=128, projector_hidden_size=64))
+    model = glimmer.Model(config)
+    patch_dim = 3 * config.vision_config.patch_temporal * 2 * 2
+    image, video = mx.random.normal((16, patch_dim)), mx.random.normal((128, patch_dim))
+    # A 4x4 image grid merges 2x2 into 4 tokens; each of two 8x8 video groups pools 2x2, then merges, into 4.
+    ids = mx.array([[1, 5, 5, 5, 5, 2] + [6] * 8 + [3]])
+    kwargs = dict(pixel_values_videos=video, image_grid_thw=mx.array([[1, 4, 4]]), video_grid_thw=mx.array([[2, 8, 8]]))
+    stock = model.get_input_embeddings(ids, image, **kwargs).inputs_embeds
+    for owner, name in ((vision.VisionModel, "__call__"), (glimmer.Model, "get_input_embeddings")):
+        monkeypatch.setattr(owner, name, vars(owner)[name])
+    monkeypatch.setattr(mc, "_PATCHED_ARCHES", set(mc._PATCHED_ARCHES))
+    mc._install_muse_glimmer_compile_patches()
+    assert "muse_glimmer" in mc._PATCHED_ARCHES
+    patched = model.get_input_embeddings(ids, image, **kwargs).inputs_embeds
+    assert mx.array_equal(patched, stock).item()
+    def traced():
+        return mx.compile(lambda i, p, v: model.get_input_embeddings(
+            i, p, pixel_values_videos=v, image_grid_thw=kwargs["image_grid_thw"], video_grid_thw=kwargs["video_grid_thw"],
+        ).inputs_embeds)(ids, image, video)
+
+    assert mx.allclose(traced(), stock, atol=1e-5).item()
+    # Two 64-patch groups past the cap encode one at a time, eagerly and under a trace.
+    monkeypatch.setattr(mc, "_MUSE_GLIMMER_VISION_MAX_PATCHES", 64)
+    encoded, encode = [], vision.VisionModel._encode
+    monkeypatch.setattr(vision.VisionModel, "_encode", lambda self, pixels, *a: encoded.append(pixels.shape[0]) or encode(self, pixels, *a))
+    assert mx.allclose(model.get_input_embeddings(ids, image, **kwargs).inputs_embeds, stock, atol=1e-5).item()
+    assert mx.allclose(traced(), stock, atol=1e-5).item()
+    assert encoded == [16, 64, 64] * 2
+    # One medium alone; a lone video may arrive as pixel_values.
+    image_only = model.get_input_embeddings(ids[:, :6], image, image_grid_thw=kwargs["image_grid_thw"]).inputs_embeds
+    video_only = model.get_input_embeddings(ids[:, 6:], video, video_grid_thw=kwargs["video_grid_thw"]).inputs_embeds
+    assert mx.allclose(mx.concatenate([image_only, video_only], axis=1), stock, atol=1e-5).item()
+    with pytest.raises(ValueError, match="do not match"):
+        model.get_input_embeddings(ids[:, :4], image, image_grid_thw=kwargs["image_grid_thw"])

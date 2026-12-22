@@ -43,6 +43,9 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from ._memory import (_BANKS, _BANK_LOCK, _PRESSURE_CRITICAL, _PRESSURE_WARN, _WIRED_FACTOR, _libc,
+                      _pressure_level, _working_set)
+
 __all__ = ["AneError", "available", "Surface", "Program", "Blob", "Function",
            "AnePrefillStatus", "prepare_ane_prefill", "release_ane_prefill", "ane_prefill_mlp"]
 
@@ -466,8 +469,6 @@ _ACT_SCALE = 1 / 16     # keeps the fp16 activation and its down projection in r
 _MIN_GAIN = 0.05        # below this the split is not worth its approximation
 _WATCHDOG = 5.0         # seconds a Neural Engine evaluation may take before the split is abandoned
 _MEMORY_SHARE = 0.5     # of the memory the model leaves free; the rest stays for the KV cache and activations
-_PRESSURE_WARN, _PRESSURE_CRITICAL = 2, 4   # kern.memorystatus_vm_pressure_level
-_WIRED_FACTOR = 3       # the Neural Engine wires 1.85x (M3 Max) to 2.7x (M5 Pro) a program's int8 weights in prefill
 _BANK_BYTES = 2 << 30   # int8 weights per program; 1-4 GB banks load on M3 Max, and 2 GB ones on M5 Pro
 _STATE = "_unsloth_ane_split"
 _PREPARED = "_unsloth_ane_status"   # the model's last prepare
@@ -664,13 +665,6 @@ class _VMStatistics(ctypes.Structure):
                 ("wire", ctypes.c_uint32), ("rest", ctypes.c_uint8 * 256)]
 
 
-@functools.cache
-def _libc():
-    libc = ctypes.CDLL(None)
-    libc.mach_host_self.restype = ctypes.c_uint32
-    return libc
-
-
 def _wired_bytes():
     """System-wide wired memory (Neural Engine buffers show); None if the kernel is silent."""
     libc = _libc()
@@ -678,20 +672,6 @@ def _wired_bytes():
     if libc.host_statistics64(libc.mach_host_self(), 4, ctypes.byref(stats), ctypes.byref(count)):   # HOST_VM_INFO64
         return None
     return stats.wire * ctypes.c_size_t.in_dll(libc, "vm_kernel_page_size").value
-
-
-def _pressure_level():
-    """The kernel's memory pressure level (1 normal, 2 warn, 4 critical); 1 when it does not answer."""
-    level, size = ctypes.c_int(1), ctypes.c_size_t(ctypes.sizeof(ctypes.c_int))
-    if _libc().sysctlbyname(b"kern.memorystatus_vm_pressure_level", ctypes.byref(level), ctypes.byref(size), None,
-                            ctypes.c_size_t(0)):
-        return 1
-    return level.value
-
-
-def _working_set():
-    info = mx.device_info()
-    return 0.85 * info["memory_size"]
 
 
 def _memory_budget():
@@ -790,9 +770,6 @@ def _weak_source(p, weight):
     return weakref.ref(p), weight._replace(arrays=tuple(weakref.ref(a) for a in weight.arrays))
 
 
-_BANKS = weakref.WeakSet()
-
-
 def prepared_source(p):
     with _LOCK:
         return any(id(p) in bank.source_ids for bank in _BANKS if bank.users)
@@ -807,18 +784,26 @@ class _Bank:
     """One program per run of layers, since the system loads at most 127; unloads with its last split."""
 
     def __init__(self, layers, tile):
+        from .offload import _reserve_ane_memory
         from .repack import publication_lock
         with publication_lock:
             sources = [_sources(mlp) for mlp, _ in layers]
         self.sources = [tuple(_weak_source(*group) for group in layer) for layer in sources]
         self.source_ids = {id(group[0]) for layer in sources for group in layer}
-        source, before = _bank_program(layers, tile, sources), _wired_bytes()
-        self.program = Program(*source)
-        after = _wired_bytes()
-        self.wired = None if before is None or after is None else after - before
         self.bytes = sum(3 * k * source[2][1].arrays[0].shape[0] for (_, k), source in zip(layers, sources))
         self.users = 0
-        _BANKS.add(self)
+        with _BANK_LOCK:
+            _BANKS.add(self)
+        try:
+            _reserve_ane_memory()
+            source, before = _bank_program(layers, tile, sources), _wired_bytes()
+            self.program = Program(*source)
+        except BaseException:
+            with _BANK_LOCK:
+                _BANKS.discard(self)
+            raise
+        after = _wired_bytes()
+        self.wired = None if before is None or after is None else after - before
 
     def matches(self, mlp, procedure):
         from .repack import publication_lock
@@ -834,8 +819,10 @@ class _Bank:
 
     def release(self):
         self.users -= 1
-        if not self.users:
+        if not self.users and not any(split.bank is self for split in _ABANDONED):
             self.program.close()
+            with _BANK_LOCK:
+                _BANKS.discard(self)
 
 
 class _Split:

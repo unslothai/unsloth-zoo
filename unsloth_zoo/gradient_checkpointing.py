@@ -206,7 +206,7 @@ def _mark_host_buffer(buffer):
     return buffer
 
 
-def _new_host_buffer(numel, dtype):
+def _new_host_buffer(numel, dtype, *, pageable_numel = None):
     nbytes = numel * dtype.itemsize
     if PINNED_MEMORY_AVAILABLE and not _pinned_memory_disabled():
         with _PINNED_LOCK:  # held through allocation: no double-spent headroom
@@ -217,10 +217,10 @@ def _new_host_buffer(numel, dtype):
                     _release_pinned(nbytes)
                     if not _is_host_alloc_oom(e): raise
                     _warn_pinned_unavailable(e)
-    return _mark_host_buffer(torch.empty(numel, dtype = dtype, device = "cpu"))
+    return _mark_host_buffer(torch.empty(pageable_numel or numel, dtype = dtype, device = "cpu"))
 
 
-def _grow_host_buffer(buffer, new_size):
+def _grow_host_buffer(buffer, new_size, *, pageable_numel = None):
     """resize_ on a pinned buffer issues a fresh, larger cudaHostAlloc, which can fail."""
     if new_size <= buffer.numel(): return _mark_host_buffer(buffer)
     new_size = _exact_growth_numel(new_size, buffer.element_size())
@@ -238,7 +238,7 @@ def _grow_host_buffer(buffer, new_size):
     with _PINNED_LOCK:  # held through allocation: no double-spent headroom
         if pinned and not _reserve_pinned(new_bytes):
             _release_pinned(old_bytes)
-            replacement = _mark_host_buffer(torch.empty(new_size, dtype = buffer.dtype, device = "cpu"))
+            replacement = _mark_host_buffer(torch.empty(pageable_numel or new_size, dtype = buffer.dtype, device = "cpu"))
             if GC_PINNED_CAP == _PIN_PER_BLOCK:
                 # Free the old block rather than leave it cached beside the pageable copy.
                 try:
@@ -257,7 +257,7 @@ def _grow_host_buffer(buffer, new_size):
             if not _is_host_alloc_oom(e) or not buffer.is_pinned(): raise
             _release_pinned(old_bytes)
             _warn_pinned_unavailable(e)
-            return _mark_host_buffer(torch.empty(new_size, dtype = buffer.dtype, device = "cpu"))
+            return _mark_host_buffer(torch.empty(pageable_numel or new_size, dtype = buffer.dtype, device = "cpu"))
 
 
 # Host allocator rounds pinned blocks to powers of two and keeps freed ones pinned until
@@ -557,12 +557,17 @@ def _storage_bytes(buffer):
     except Exception: return buffer.numel() * buffer.element_size()
 
 
+def _release_slot(x):
+    for part in (x, getattr(x, "_gc_tail", None)):
+        if getattr(part, HOST_PINNED_ATTR, False):
+            _release_pinned(_storage_bytes(part))
+
+
 def _release_pool_pinned(start = 0):
     """Release every pinned CPU_BUFFERS slot from `start` on; call before freeing them."""
     if not CPU_BUFFERS: return
     for x in CPU_BUFFERS[start:]:
-        if x is not None and getattr(x, HOST_PINNED_ATTR, False):
-            _release_pinned(_storage_bytes(x))
+        _release_slot(x)
 
 
 def _reset_pinned_cap():
@@ -747,6 +752,45 @@ def _view_bytes_as(buffer, nbytes, dtype, shape):
     """Reinterpret raw buffer bytes, never cast: the init dtype can differ from the activation's."""
     if buffer.dtype == dtype: return buffer[:nbytes // dtype.itemsize].view(shape)
     return buffer.view(torch.uint8)[:nbytes].view(dtype).view(shape)
+
+
+def _grow_slot(x, numel, dtype, arg):
+    global _EXACT_OUTGROWN
+    head = 1 << (numel.bit_length() - 1)
+    # Below 16 MiB the second transfer can noticeably slow down training.
+    split = (
+        DEVICE_TYPE == "cuda" and _TORCH_MINOR < (2, 14) and not torch.version.hip
+        and numel * dtype.itemsize > 16 << 20 and head < numel <= head + head // 2
+        and (x is None or (x.numel() <= head and getattr(x, HOST_PINNED_ATTR, False)))
+        and arg.is_contiguous() and not _host_alloc_settings_active()
+        and os.environ.get("UNSLOTH_GC_PINNED_EXACT", "1") != "0"
+    )
+    if hasattr(x, "_gc_tail"):
+        _release_slot(x._gc_tail)
+        del x._gc_tail
+        _EXACT_OUTGROWN = True
+    if not split:
+        return _new_host_buffer(numel, dtype) if x is None else _grow_host_buffer(x, numel)
+    if x is None:
+        x = _new_host_buffer(head, dtype, pageable_numel = numel)
+    elif x.numel() < head:
+        x = _grow_host_buffer(x, head, pageable_numel = numel)
+    if getattr(x, HOST_PINNED_ATTR, False):
+        length = max(head // 8, 1 << (numel - head - 1).bit_length())
+        x._gc_tail = _new_host_buffer(length, dtype)
+    return x
+
+
+def _copy_slot(host, device, nbytes, dtype, to_host):
+    tail = getattr(host, "_gc_tail", None)
+    if tail is not None and nbytes > (first := host.numel() * host.element_size()):
+        cut = first // dtype.itemsize
+        flat = device.view(-1)
+        _copy_slot(tail, flat[cut:], nbytes - first, dtype, to_host)
+        device, nbytes = flat[:cut], first
+    view = _view_bytes_as(host, nbytes, dtype, device.shape)
+    dst, src = (view, device) if to_host else (device, view)
+    dst.copy_(src, non_blocking = getattr(host, HOST_PINNED_ATTR, False))
 
 
 # UNSLOTH_OFFLOAD_FP32=exact|bf16 forces; auto stores autocast fp32 offloads as bf16 (fp16 overflows
@@ -1839,19 +1883,22 @@ def _prefetch_offloaded_input(cpu_index, device_index, generation, current_slot)
     if buffer_slot == current_slot: return False
     if PREFETCHED.get(device_index) == (generation, cpu_index, buffer_slot): return False
     host_buffer = CPU_BUFFERS[cpu_index] if cpu_index < len(CPU_BUFFERS) else None
-    if host_buffer is None or not getattr(host_buffer, HOST_PINNED_ATTR, False): return False
+    if not getattr(host_buffer, HOST_PINNED_ATTR, False): return False
     gpu_staging = GPU_BUFFERS_B[device_index] if buffer_slot == 1 else GPU_BUFFERS[device_index]
     if gpu_staging.numel() * gpu_staging.element_size() < new_size: return False
-    if host_buffer.numel() * host_buffer.element_size() < new_size: return False
+    head_bytes = host_buffer.numel() * host_buffer.element_size()
+    if head_bytes < new_size:
+        tail = getattr(host_buffer, "_gc_tail", None)
+        if not getattr(tail, HOST_PINNED_ATTR, False): return False
+        if head_bytes + tail.numel() * tail.element_size() < new_size: return False
     PREFETCHED.pop(device_index, None)
     try:
         buffer = _view_bytes_as(gpu_staging, new_size, store_dtype, shape)
-        x = _view_bytes_as(host_buffer, new_size, store_dtype, shape)
         EXTRA_STREAM = EXTRA_STREAMS[device_index]
         event_buffer = BUFFER_EVENTS_B if buffer_slot == 1 else BUFFER_EVENTS_A
         EXTRA_STREAM.wait_event(event_buffer[device_index])
         with torch_gpu_stream(EXTRA_STREAM):
-            buffer.copy_(x, non_blocking = True)
+            _copy_slot(host_buffer, buffer, new_size, store_dtype, to_host = False)
             _copy_event(device_index, buffer_slot).record(EXTRA_STREAM)
     except RuntimeError:
         GC_PREFETCH_STATS["dropped"] += 1
@@ -2327,21 +2374,21 @@ class UnslothCheckpointFunction(torch.autograd.Function):
 
                         lease = _CpuSlotLease(device_index, EXTRA_STREAM)
                         CPU_INDEX = lease.index
-                        # Extend buffer size
                         while CPU_INDEX >= len(CPU_BUFFERS):
                             with _no_inference_mode():
-                                x = _new_host_buffer(-(-new_size // GPU_BUFFER.element_size()), GPU_BUFFER.dtype)
+                                x = _grow_slot(None, -(-new_size // GPU_BUFFER.element_size()), GPU_BUFFER.dtype, arg)
                             CPU_BUFFERS.append(x)
                         pass
 
                         x = CPU_BUFFERS[CPU_INDEX]
                         shape = arg.shape
-                        # Elements of each buffer's own dtype needed for new_size bytes, rounded up.
                         host_numel = -(-new_size // x.element_size())
-                        if host_numel > x.numel():
+                        if host_numel > x.numel() and (
+                            not hasattr(x, "_gc_tail") or host_numel > x.numel() + x._gc_tail.numel()
+                            or not arg.is_contiguous()
+                        ):
                             with _no_inference_mode():
-                                x = _grow_host_buffer(x, host_numel)
-                            # Backward reads this slot by index, so store the replacement back.
+                                x = _grow_slot(x, host_numel, x.dtype, arg)
                             CPU_BUFFERS[CPU_INDEX] = x
                         gpu_numel = -(-new_size // GPU_BUFFER.element_size())
                         if gpu_numel > GPU_BUFFER.numel():
@@ -2370,18 +2417,9 @@ class UnslothCheckpointFunction(torch.autograd.Function):
                                     _free_gpu_buffers_b()
                                     print("Unsloth: Disabled double buffering due to insufficient VRAM.")
 
-                        # Read the cached flag off the slot itself, before the view is
-                        # taken: a view is a fresh object and does not carry the attribute.
-                        host_is_pinned = getattr(x, HOST_PINNED_ATTR, False)
-                        # See https://pytorch.org/docs/stable/notes/cuda.html#cuda-streams
                         EXTRA_STREAM.wait_stream(MAIN_STREAM)
-                        # Casting to the buffer dtype on reload made the recompute see it (LLVM abort on ROCm gfx10),
-                        # so the bytes are viewed as store_dtype here and cast back to arg.dtype in backward.
-                        x = _view_bytes_as(x, new_size, store_dtype, shape)
-                        # x is a normal (non-inference) buffer, so copy_ is safe (unsloth#3828).
                         with torch_gpu_stream(EXTRA_STREAM):
-                            # Only a pinned destination gives a genuinely async copy.
-                            x.copy_(arg, non_blocking = host_is_pinned)
+                            _copy_slot(x, arg, new_size, store_dtype, to_host = True)
 
                         global NEXT_BUFFER_SLOT
                         buffer_slot = NEXT_BUFFER_SLOT[device_index]
@@ -2457,8 +2495,6 @@ class UnslothCheckpointFunction(torch.autograd.Function):
             gpu_staging = GPU_BUFFERS_B[device_index] if (USE_DOUBLE_BUFFER and buffer_slot == 1) else GPU_BUFFERS[device_index]
             buffer = _view_bytes_as(gpu_staging, new_size, store_dtype, shape)
             host_buffer = CPU_BUFFERS[CPU_INDEX]
-            host_is_pinned = getattr(host_buffer, HOST_PINNED_ATTR, False)
-            x = _view_bytes_as(host_buffer, new_size, store_dtype, shape)
 
             MAIN_STREAM = _compute_stream(device_index)
             generation = getattr(ctx, "_offload_generation", None)
@@ -2475,9 +2511,8 @@ class UnslothCheckpointFunction(torch.autograd.Function):
                     # Single buffer mode: wait for the compute stream
                     EXTRA_STREAM.wait_stream(MAIN_STREAM)
 
-                # buffer is a normal (non-inference) buffer, so this reload copy_ is safe (unsloth#3828).
                 with torch_gpu_stream(EXTRA_STREAM):
-                    buffer.copy_(x, non_blocking = host_is_pinned)
+                    _copy_slot(host_buffer, buffer, new_size, store_dtype, to_host = False)
                     if use_prefetch: _copy_event(device_index, buffer_slot).record(EXTRA_STREAM)
             pass
             if use_prefetch:
@@ -3779,7 +3814,7 @@ def reset_unsloth_gradient_checkpointing_buffers():
         if i < INITIAL_CPU_BUFFER_COUNT and buffer is not None and hasattr(buffer, "resize_"):
             if _storage_bytes(buffer) > INITIAL_CPU_BUFFER_SIZE * buffer.element_size():
                 pinned = getattr(buffer, HOST_PINNED_ATTR, False)
-                if pinned: _release_pinned(_storage_bytes(buffer))
+                _release_slot(buffer)
                 dropped_pinned = dropped_pinned or pinned
                 dtype = buffer.dtype
                 CPU_BUFFERS[i] = buffer = None
