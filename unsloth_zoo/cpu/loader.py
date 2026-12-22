@@ -1709,6 +1709,8 @@ class FastCPUModel:
         FastCPUModel._attach(model)
         if adapter_name is not None:
             from peft import PeftModel
+            from unsloth_zoo.portable_expert_adapters import patch_portable_expert_adapters
+            patch_portable_expert_adapters()
             FastCPUModel._prepare(model, use_gradient_checkpointing)
             if use_gradient_checkpointing in (True, "unsloth") and hasattr(model, "enable_input_require_grads"):
                 model.enable_input_require_grads()
@@ -2012,6 +2014,8 @@ class FastCPUModel:
         if use_gradient_checkpointing in (True, "unsloth") and hasattr(model, "enable_input_require_grads"):
             model.enable_input_require_grads()
         _install_wrapped_linear_lora(model)
+        from unsloth_zoo.portable_expert_adapters import patch_portable_expert_adapters
+        patch_portable_expert_adapters()
         peft_model = get_peft_model(model, config)
         # Snapshot before the dtype casts below, as the GPU get_peft_model does.
         from .residual_lora import snapshot_residual_lora_init
