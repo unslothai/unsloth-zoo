@@ -117,7 +117,7 @@ def test_free_while_asleep_never_frees_torch_memory(vllm_utils, monkeypatch):
     alloc.sleep(TAGS)
     for ptr in list(alloc.pointer_to_data): alloc._python_free_callback(ptr)
     assert host.freed_foreign == 0
-    assert host.created == 1 and not host.owned  # the runtime backup went back to vLLM
+    assert host.created == 1 and not host.owned
 
 
 def test_backup_is_reused_and_freed_once_awake(vllm_utils, monkeypatch):
