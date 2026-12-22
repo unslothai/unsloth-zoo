@@ -2842,6 +2842,13 @@ def test_fast_qwen4_hc_tiled_rows(rows, combine, g, monkeypatch):
             return project(x, *args)
 
     monkeypatch.setattr(decode, "_qwen4_tiled_hc_fused_project", counted_project)
+    kernels, launches = decode._qwen4_tiled_hc_kernels(), []
+    def up_kernel(**kw):
+        template = dict(kw["template"])
+        launches.append((template["COLUMNS"], template["TILE_ROWS"], kw["grid"][0] // 128))
+        return kernels[1](**kw)
+
+    monkeypatch.setattr(decode, "_qwen4_tiled_hc_kernels", lambda: (kernels[0], up_kernel, *kernels[2:]))
     monkeypatch.setattr(decode, "_QWEN4_FAST_HC_VERDICTS", {})
     with decode.fused_qwen4_decode(module, _modules = [("mlp_hyper_connection", module)]):
         run = decode._qwen4_fast_hc_plan(module)
@@ -2864,13 +2871,19 @@ def test_fast_qwen4_hc_tiled_rows(rows, combine, g, monkeypatch):
                 inject = 2 * mx.sigmoid(affine(module.block_inject_weight, normed) / 4)
                 assert out[2].shape == (1, rows, 4)
                 assert mx.allclose(out[2].astype(mx.float32), inject, atol = 0.008, rtol = 0.008).item()
-        if rows <= 4:
-            with monkeypatch.context() as original:
-                original.setattr(decode, "_qwen4_tiled_hc_padded_rows", lambda rows: 16)
-                original.setattr(decode, "_qwen4_tiled_hc_fused_project", project)
-                baseline = run(x, (branch, weights, x) if combine else None)
-            for got, expected in zip(outs[0], baseline if combine else (baseline,), strict = True):
-                _equal(got, expected)
+        assert launches == [(16, 8, g // 16)] * 2   # one 8-row tile through eight rows, 16-column up tiles
+        with monkeypatch.context() as original:
+            original.setattr(decode, "_qwen4_tiled_hc_padded_rows", lambda rows: 16)
+            original.setattr(decode, "_qwen4_tiled_hc_fused_project", project)
+            baseline = run(x, (branch, weights, x) if combine else None)
+        for got, expected in zip(outs[0], baseline if combine else (baseline,), strict = True):
+            _equal(got, expected)
+        with monkeypatch.context() as wide:   # 16-column up tiles keep each output's dot product: the 32-column bits
+            wide.setattr(decode, "_QWEN4_TILED_HC_UP_COLUMNS", 32)
+            wide.setattr(decode, "_qwen4_tiled_hc_fused_project", project)
+            columns32 = run(x, (branch, weights, x) if combine else None)
+        for got, expected in zip(outs[0], columns32 if combine else (columns32,), strict = True):
+            _equal(got, expected)
     assert fired == [rows, rows]
     for got, rev in zip(*outs):
         _equal(rev[:, ::-1], got)
