@@ -857,8 +857,7 @@ _SDPA_THREADS = [1]  # torch.get_num_threads() breaks the graph under torch.comp
 
 
 def _gqa_backward_starves(key):
-    """torch's CPU attention backward splits work by batch x key heads: with too few for the threads, repeating the K / V
-    heads (split by query heads) is faster. The forward splits by query blocks: no-grad calls keep the shared heads."""
+    """torch's CPU attention backward splits by batch x key heads: when those are too few for the threads, repeating K/V is faster."""
     if not (key.requires_grad and torch.is_grad_enabled()):
         return False
     if os.environ.get("UNSLOTH_CPU_SDPA_REPEAT_KV", "1").strip().lower() in ("0", "false", "no", "off"):
