@@ -1893,7 +1893,8 @@ def _auto_preference_gradient_checkpointing(trainer):
     # No full logits: Unsloth's chunked forward, a reward head, or TRL 1.x's fused LM head.
     method = _CHUNKED_PREFERENCE_FORWARDS.get(name, (None,))[0]
     chunked = name == "reward_trainer" or hasattr(sys.modules.get(owner.__module__), "add_fused_lm_head") or \
-        (method is not None and getattr(getattr(trainer, method, None), "_unsloth_cpu", False))
+        (method is not None and getattr(getattr(trainer, method, None), "_unsloth_cpu", False)
+         and _chunked_head_target(trainer, model) is not None)  # without it the chunked forward runs TRL's
     batch = getattr(training_args, "per_device_train_batch_size", None) or 1
     return _auto_cpu_gradient_checkpointing(
         model, training_args, shape = (_AUTO_GC_ROWS[name] * batch, length), chunked = bool(chunked),

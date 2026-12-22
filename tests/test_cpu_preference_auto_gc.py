@@ -94,9 +94,11 @@ def test_reference_model_is_loaded_before_deciding(tmp_path, monkeypatch):
     assert reads and all(reads) and not args.gradient_checkpointing
 
 
+@pytest.mark.parametrize("chunked_ce", [True, False])
 @pytest.mark.parametrize("task", ["KTO", "ORPO"])
-def test_estimate_covers_prompts_longer_than_max_length(tmp_path, monkeypatch, task):
-    """TRL's ORPO / CPO and older KTO keep a long prompt whole, so rows can be longer than max_length."""
+def test_estimate_covers_long_prompts_and_full_logits(tmp_path, monkeypatch, task, chunked_ce):
+    """TRL's ORPO / CPO and older KTO keep a long prompt whole, so rows can be longer than max_length. Without the
+    chunked CE patch, Unsloth's chunked forward falls back to TRL's full logits."""
     import importlib
 
     from datasets import Dataset
@@ -107,6 +109,9 @@ def test_estimate_covers_prompts_longer_than_max_length(tmp_path, monkeypatch, t
     cpu_trainer.install_cpu_training_defaults()
     module = trl if hasattr(trl, task + "Trainer") else importlib.import_module("trl.experimental." + task.lower())
     model, tok = _tiny(tmp_path)
+    if chunked_ce:
+        from unsloth_zoo.cpu.ops import patch_chunked_causal_lm_loss
+        assert patch_chunked_causal_lm_loss(model)
     model = peft.get_peft_model(model, peft.LoraConfig(r = 4, target_modules = ["q_proj", "v_proj"]))
     model._unsloth_cpu_gradient_checkpointing = "unsloth"
     prompts = [" ".join(["w6"] * (50 if i == 3 else 2)) for i in range(8)]
@@ -124,8 +129,14 @@ def test_estimate_covers_prompts_longer_than_max_length(tmp_path, monkeypatch, t
         lambda _, inputs, __: seen.append(inputs[0].shape[1]) if torch.is_grad_enabled() else None)
     original = cpu_trainer._activation_bytes_without_checkpointing
     monkeypatch.setattr(cpu_trainer, "_activation_bytes_without_checkpointing",
-                        lambda model, batch, length, *a, **k: sized.append(length) or original(model, batch, length, *a, **k))
+                        lambda model, batch, length, chunked = False, **k: sized.append((length, chunked))
+                        or original(model, batch, length, chunked, **k))
     trainer = getattr(module, task + "Trainer")(model = model, args = args, train_dataset = Dataset.from_list(rows),
                                                 processing_class = tok)
     trainer.train()
-    assert seen and sized and max(seen) <= max(sized)
+    owner = next(c for c in type(trainer).__mro__ if c.__module__.startswith("trl."))
+    fused = hasattr(importlib.import_module(owner.__module__), "add_fused_lm_head")
+    assert seen and sized and max(seen) <= max(length for length, _ in sized)
+    forward = getattr(trainer, "forward" if task == "KTO" else "concatenated_forward", None)
+    installed = getattr(forward, "_unsloth_cpu", False)  # not on TRL 1.x KTO before the fused head: full logits
+    assert all(chunked == (fused or (installed and chunked_ce)) for _, chunked in sized)
