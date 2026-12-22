@@ -272,15 +272,10 @@ def use_cublas(device) -> bool:
 class Groups:
     """Per-expert row counts on device, with the host copy read at most once (cuBLAS backend)."""
 
-    __slots__ = ("t", "_host", "_ends")
+    __slots__ = ("t", "_host")
 
     def __init__(self, t, host = None):
-        self.t, self._host, self._ends = t, host, None
-
-    def ends(self):
-        if self._ends is None:
-            self._ends = self.t.cumsum(0, dtype = torch.int32)
-        return self._ends
+        self.t, self._host = t, host
 
     def host(self):
         if self._host is None:
@@ -294,23 +289,6 @@ def _counts_tensor(counts):
 
 def _host(counts):
     return counts.host() if isinstance(counts, Groups) else [int(c) for c in counts.tolist()]
-
-
-def _sm75(device, backend, shape, *tensors):
-    """moe_grouped_sm75 where auto would run one cuBLAS GEMM per expert on a T4 / RTX 20, every operand is fp16 and the
-    kernel is the faster path for ``shape`` = (rows, experts, K, N)."""
-    if backend is not None or device.type != "cuda" or _capability(device) != (7, 5) \
-            or os.environ.get("UNSLOTH_GPTOSS_FP16_GEMM", "auto") == "cublas" \
-            or any(t.dtype != torch.float16 for t in tensors):
-        return None
-    from unsloth_zoo.temporary_patches import moe_grouped_sm75
-    return moe_grouped_sm75 if moe_grouped_sm75.sm75_on(device.index) and moe_grouped_sm75.sm75_worth(*shape) else None
-
-
-def _row_ends(counts, ends):
-    if ends:
-        return _counts_tensor(counts)
-    return counts.ends() if isinstance(counts, Groups) else counts.cumsum(0, dtype = torch.int32)
 
 
 _MM_OUT_DTYPE = {}
@@ -566,17 +544,6 @@ def grouped_gemm(a, b, counts, out_dtype, *, b_trans, e_lo = 0, e_hi = None, num
         ):
             raise ValueError("grouped_gemm: lora / acc_in need backend = 'triton', no row_scale / split, and out")
     if _cublas_backend(a.device, backend):
-        sm75 = _sm75(a.device, backend, (M, E, K, N), b) if a_mode != A_SPLIT and out_dtype in (torch.float16, torch.float32) else None
-        if sm75 is not None:
-            with torch.autocast(device_type = a.device.type, enabled = False):
-                x = a if a.dtype == b.dtype else (a if row_scale is None else a * row_scale[:, None]).to(b.dtype)
-                w = b[:e_hi - int(e_lo)]
-                done = sm75.sm75_mm_or_none(x, w.transpose(-2, -1) if b_trans else w, _row_ends(counts, ends), out = out,
-                                            bias = bias, row_scale = row_scale, e_lo = int(e_lo))
-                del x
-            if done is not None:
-                CALLS["gemm"] += 1
-                return out
         if ends:
             counts = torch.diff(_counts_tensor(counts), prepend = _counts_tensor(counts).new_zeros(1))
         with torch.autocast(device_type = a.device.type, enabled = False):
@@ -630,11 +597,6 @@ def grouped_wgrad(g, x, counts, out_dtype, num_experts = None, backend = None, c
         if ends:
             counts = torch.diff(_counts_tensor(counts), prepend = _counts_tensor(counts).new_zeros(1))
         CALLS["wgrad"] += 1
-        sm75 = _sm75(g.device, backend, (M, E, K, N), g, x) if out_dtype == torch.float16 else None
-        if sm75 is not None:
-            dw = sm75.sm75_wgrad_or_none(g, x, _counts_tensor(counts) if ends else _row_ends(counts, ends))
-            if dw is not None:
-                return dw
         with torch.autocast(device_type = g.device.type, enabled = False):
             return _wgrad_cublas(g, x, counts, out_dtype, E)
     counts = _counts_tensor(counts)

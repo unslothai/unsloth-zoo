@@ -20,7 +20,6 @@ import pytest
 import torch
 import torch.utils.checkpoint
 
-from unsloth_zoo.temporary_patches import moe_grouped_fp16 as MG
 from unsloth_zoo.temporary_patches import moe_grouped_sm75 as SG
 from unsloth_zoo.temporary_patches import moe_utils as MU
 
@@ -175,17 +174,16 @@ def test_row_ends_place_every_tile_once(seed):
     BM, E = (32, 64, 128)[seed % 3], 12
     counts = [int(c) for c in torch.randint(0, 5, (E,), generator = g) ** 4]
     ends = torch.tensor(counts).cumsum(0).tolist()
-    for e_lo, e_hi, M in ((0, E, ends[-1] + 37), (0, E, ends[-1]), (5, 9, ends[-1])):
-        n, start = e_hi - e_lo, lambda e: min(ends[e + e_lo - 1], M) if e + e_lo else 0
+    start = lambda e: min(ends[e - 1], M) if e else 0
+    for M in (ends[-1] + 37, ends[-1]):
         seen = [0] * M
-        for slot in range(M // BM + n + 1):
-            e = max(i for i in range(n + 1) if (start(i) - start(0)) // BM + i <= slot)
-            stop = start(e + 1) if e < n else M
-            r0 = start(e) + (slot - ((start(e) - start(0)) // BM + e)) * BM
+        for at in range(M // BM + E + 1):
+            e = max(i for i in range(E + 1) if start(i) // BM + i <= at)
+            stop = start(e + 1) if e < E else M
+            r0 = start(e) + (at - (start(e) // BM + e)) * BM
             for r in range(r0, min(stop, r0 + BM)):
-                seen[r] += e < n or e_lo == 0
-        want = [int(start(0) <= r < start(n) or (e_lo == 0 and e_hi == E)) for r in range(M)]
-        assert [s for s, w in zip(seen, want) if w] == [1] * sum(want)
+                seen[r] += 1
+        assert seen == [1] * M
 
 
 def test_sources_compile_for_sm75():
@@ -386,34 +384,3 @@ def test_second_gpu_while_the_first_is_current():
     y.float().square().sum().backward()
     assert SG.SM75_CALLS["gemm"] == before + 2 and SG._OFF_REASON is None and torch.cuda.current_device() == 0
     assert _rel(y.detach(), _loop(x.detach().double(), w.double(), ends)) < 1e-3
-
-
-@gpu
-@force
-@pytest.mark.parametrize("out_dtype", [torch.float16, torch.float32])
-@pytest.mark.parametrize("window", [(0, 8), (2, 5)])
-def test_gpt_oss_epilogue_matches_the_loop(monkeypatch, out_dtype, window):
-    """grouped_gemm's windows, fp32 output, bias and per-row scale: same operands through both paths."""
-    lo, hi = window
-    counts = torch.tensor(COUNTS["skewed"], dtype = torch.int32, device = "cuda")
-    M, K, N = int(counts.sum()), 120, 144
-    x = torch.randn(M, K, device = "cuda") * 100
-    w = torch.randn(hi - lo, N, K, device = "cuda", dtype = torch.float16)
-    bias = torch.randn(8, N, device = "cuda")
-    def run(**kw):
-        out = torch.full((M, N), 7.0, dtype = out_dtype, device = "cuda")
-        MG.grouped_gemm(x, w, counts, out_dtype, b_trans = True, e_lo = lo, e_hi = hi, num_experts = 8, out = out, **kw)
-        return out
-    for kw in (dict(bias = bias), dict(row_scale = 2.0 ** torch.randint(-4, 4, (M,), device = "cuda").float()), {}):
-        before = SG.SM75_CALLS["gemm"]
-        got = run(**kw)
-        assert SG.SM75_CALLS["gemm"] == before + 1
-        monkeypatch.setenv("UNSLOTH_MOE_SM75_GROUPED", "0")
-        want = run(**kw)
-        monkeypatch.setenv("UNSLOTH_MOE_SM75_GROUPED", "force")
-        assert SG.SM75_CALLS["gemm"] == before + 1
-        assert (got.double() - want.double()).norm() <= 2e-3 * want.double().norm()
-        rows = counts.cumsum(0)
-        outside = torch.ones(M, dtype = torch.bool, device = "cuda")
-        outside[(rows[lo - 1] if lo else 0):rows[hi - 1]] = False
-        assert (got[outside] == 7).all()

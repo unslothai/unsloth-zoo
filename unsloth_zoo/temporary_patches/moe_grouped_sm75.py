@@ -102,11 +102,6 @@ _GEMM_SOURCE = r"""
 #endif
 #define BANDS (BM * NU <= IN_UNITS ? 1 : BM * NU <= 2 * IN_UNITS ? 2 : 4)
 #define BAND (BM / BANDS)
-#if OUT32
-typedef float out_t;
-#else
-typedef u16 out_t;
-#endif
 
 DEV void load_a(unit* ra, const u16* x, int stride, int nrows, int k, int inner, int tid) {
     #pragma unroll
@@ -142,42 +137,35 @@ DEV void put(unit* sa, unit* sb, const unit* ra, const unit* rb, int tid) {
 }
 
 extern "C" __global__ __launch_bounds__(NT) void sm75_gemm(
-    const u16* x, const u16* weight, out_t* out, const int* ends, const float* bias, const float* row_scale,
-    int M, int E, int e_lo, int inner, int outer, int x_stride, int w_expert, int w_stride, int out_stride) {
+    const u16* x, const u16* weight, u16* out, const int* ends, int M, int E, int inner, int outer, int x_stride, int w_expert, int w_stride, int out_stride) {
     // Row tile t of expert e sits in slot start_e / BM + e + t: those ranges never overlap, so the row ends alone place
-    // every tile and no second prefix sum is needed. Slots without rows exit. ``weight`` holds the E experts from e_lo
-    // on. With ZERO_REST, expert E stands for the rows past the last end, which are zero as in the per-expert loop.
+    // every tile and no second prefix sum is needed. Slots without rows exit. Expert E stands for the rows past the last
+    // end, which are zero as in the per-expert loop.
     const int ncols = (outer + BN - 1) / BN;
-    #define START(e) ((e) + e_lo ? min(ends[(e) + e_lo - 1], M) : 0)
-    const int first = START(0), at = blockIdx.x / ncols;
+    #define START(e) ((e) ? min(ends[(e) - 1], M) : 0)
+    const int at = blockIdx.x / ncols;
     int lo = 0, hi = E;  // last expert whose first slot is <= at
     while (lo < hi) {
         const int mid = (lo + hi + 1) >> 1;
-        if ((START(mid) - first) / BM + mid <= at) lo = mid; else hi = mid - 1;
+        if (START(mid) / BM + mid <= at) lo = mid; else hi = mid - 1;
     }
-    const int e = lo, start = START(e), stop = e < E ? START(e + 1) : M, s0 = (start - first) / BM + e;
+    const int e = lo, start = START(e), stop = e < E ? START(e + 1) : M, s0 = start / BM + e;
 #if BY_COLUMN
     // The row tiles of one output column run next to each other, so they read the same weights while those are cached.
-    const int slots = (e < E ? (stop - first) / BM + e + 1 : M / BM + E + 1) - s0, id0 = blockIdx.x - s0 * ncols;
+    const int slots = (e < E ? stop / BM + e + 1 : M / BM + E + 1) - s0, id0 = blockIdx.x - s0 * ncols;
     const int slot = id0 % slots, n0 = (id0 / slots) * BN;
 #else
     const int slot = at - s0, n0 = (blockIdx.x % ncols) * BN;
 #endif
     const int r0 = start + slot * BM, nrows = min(BM, stop - r0);
-#if ZERO_REST
     if (nrows <= 0) return;
-#else
-    if (nrows <= 0 || e == E) return;
-#endif
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wm = warp / WARPS_N, wn = warp % WARPS_N;
-    out_t* const o = out + (long long)r0 * out_stride + n0;
-#if ZERO_REST
+    u16* const o = out + (long long)r0 * out_stride + n0;
     if (e == E) {
         for (int id = tid; id < BM * BN; id += NT)
             if (id / BN < nrows && id % BN < outer - n0) o[(long long)(id / BN) * out_stride + id % BN] = 0;
         return;
     }
-#endif
     const u16* xa = x + (long long)r0 * x_stride;
     const u16* w = weight + (long long)e * w_expert;
 
@@ -240,32 +228,6 @@ extern "C" __global__ __launch_bounds__(NT) void sm75_gemm(
         }
         __syncthreads();
     }
-    #pragma unroll
-    for (int i = 0; i < WM / 16; i++)
-        #pragma unroll
-        for (int h = 0; h < 2; h++) {
-            const int row = wm * WM + i * 16 + h * 8 + (lane >> 2);
-#if ROW_SCALE
-            const float scale = row < nrows ? row_scale[r0 + row] : 1.0f;
-#endif
-            #pragma unroll
-            for (int j = 0; j < WN / 8; j++)
-                #pragma unroll
-                for (int q = 0; q < 2; q++) {
-                    const int col = wn * WN + j * 8 + (lane & 3) * 2 + q;
-                    float& v = c[i][j][2 * h + q];
-#if ROW_SCALE
-                    v = v / scale;
-#endif
-#if BIAS
-                    if (n0 + col < outer) v += bias[(long long)(e + e_lo) * outer + n0 + col];
-#endif
-#if OUT32
-                    if (row < nrows && n0 + col < outer) o[(long long)row * out_stride + col] = v;
-#endif
-                }
-        }
-#if !OUT32
     // The accumulators cross shared memory once, so every store to global memory is a full 16-byte unit.
     u32* sc = (u32*)S;
     #pragma unroll
@@ -289,7 +251,6 @@ extern "C" __global__ __launch_bounds__(NT) void sm75_gemm(
         }
         if (band + 1 < BANDS) __syncthreads();
     }
-#endif
 }
 """
 
@@ -404,9 +365,8 @@ def _defines(config, **more):
     return "".join(f"#define {n} {int(v)}\n" for n, v in (*zip(names, config), *more.items()))
 
 
-def gemm_source(config, trans_b, aligned, out32 = False, bias = False, row_scale = False, zero_rest = True, by_column = True):
-    return _defines(config, TRANS_B = trans_b, ALIGNED = aligned, OUT32 = out32, BIAS = bias, ROW_SCALE = row_scale,
-                    ZERO_REST = zero_rest, BY_COLUMN = by_column) + _COMMON_SOURCE + _GEMM_SOURCE
+def gemm_source(config, trans_b, aligned, by_column = True):
+    return _defines(config, TRANS_B = trans_b, ALIGNED = aligned, BY_COLUMN = by_column) + _COMMON_SOURCE + _GEMM_SOURCE
 
 
 def wgrad_source(config, aligned):
@@ -473,18 +433,15 @@ def _int32_ends(offsets):
     return offsets if offsets.dtype == torch.int32 and offsets.is_contiguous() else offsets.to(torch.int32).contiguous()
 
 
-def sm75_grouped_mm(inputs, weight, offsets, config = None, out = None, bias = None, row_scale = None, e_lo = None):
+def sm75_grouped_mm(inputs, weight, offsets, config = None):
     """torch._grouped_mm(inputs [M, K], weight [E, K, N] view, offs = cumulative row ends) in one launch; rows past the
-    last end are zero. With ``e_lo`` the weight holds only the experts from e_lo on, ``out`` (fp16 or fp32) gets their
-    rows and no others. Each row is divided by row_scale [M] and gets bias [experts, N] added before the one rounding."""
+    last end are zero. None: the kernel is not loaded and cannot be loaded now (a CUDA graph capture)."""
     M, K = inputs.shape
     E, _, N = weight.shape
-    window = e_lo is not None
-    if out is None:
-        out = inputs.new_empty((M, N))
-    if M == 0 or N == 0 or (window and E == 0):
+    out = inputs.new_empty((M, N))
+    if M == 0 or N == 0:
         return out
-    if (K == 0 or E == 0) and not window:
+    if K == 0 or E == 0:
         return out.zero_()
     if inputs.stride(1) != 1:
         inputs = inputs.contiguous()
@@ -492,20 +449,14 @@ def sm75_grouped_mm(inputs, weight, offsets, config = None, out = None, bias = N
     if not trans_b and weight.stride(2) != 1:
         weight = weight.contiguous()
     row = weight.stride(2) if trans_b else weight.stride(1)
-    layout = (K, N, inputs.stride(0), weight.stride(0), row, out.stride(0), inputs.data_ptr() // 2, weight.data_ptr() // 2,
-              out.data_ptr() // 2)
+    layout = (K, N, inputs.stride(0), weight.stride(0), row, inputs.data_ptr() // 2, weight.data_ptr() // 2)
     aligned = not any(s % 8 for s in layout)
-    if bias is not None:
-        bias = bias.to(torch.float32).contiguous()
-    if row_scale is not None:
-        row_scale = row_scale.to(torch.float32).contiguous()
     config = config or gemm_config(M, E, K, N)
-    flags = (trans_b, aligned, out.dtype == torch.float32, bias is not None, row_scale is not None, not window)
     if not _launch(
-        inputs.device.index, ("gemm", config, flags), lambda: gemm_source(config[:5], *flags, *config[5:]), "sm75_gemm",
+        inputs.device.index, ("gemm", config, trans_b, aligned),
+        lambda: gemm_source(config[:5], trans_b, aligned, *config[5:]), "sm75_gemm",
         (M // config[0] + E + 1) * -(-N // config[1]), 32 * config[3] * config[4],
-        [inputs, weight, out, _int32_ends(offsets), out if bias is None else bias, out if row_scale is None else row_scale,
-         M, E, e_lo or 0, K, N, inputs.stride(0), weight.stride(0), row, out.stride(0)],
+        [inputs, weight, out, _int32_ends(offsets), M, E, K, N, inputs.stride(0), weight.stride(0), row, N],
     ):
         return None
     SM75_CALLS["gemm"] += 1
@@ -586,7 +537,7 @@ def sm75_worth(rows, E, K, N):
 
 
 def _self_check(device):
-    """Forward, dX, dW and the gpt-oss epilogue against fp64 on a small ragged problem (an empty expert, tails, rows past
+    """Forward, dX and dW against fp64 on a small ragged problem (an empty expert, tails, rows past
     the last end), once per GPU."""
     g = torch.Generator().manual_seed(0)
     counts = [5, 0, 70, 3]
@@ -599,11 +550,9 @@ def _self_check(device):
             raise RuntimeError(f"self-check of the {what} failed")
     for K, N in ((40, 136), (36, 20)):
         x, w, y = rand(M, K), rand(E, N, K), rand(M, N)
-        bias, scale = torch.randn(E, N, generator = g).to(device), 2.0 ** torch.randint(-3, 4, (M,), generator = g).to(device)
         fwd = torch.zeros(M, N, dtype = torch.float64, device = device)
         dx = torch.zeros(M, K, dtype = torch.float64, device = device)
         dw = torch.zeros(E, K, N, dtype = torch.float64, device = device)
-        ep = torch.zeros(M, N, dtype = torch.float64, device = device)
         start = 0
         for e, c in enumerate(counts):
             rows = slice(start, start + c)
@@ -611,13 +560,9 @@ def _self_check(device):
             fwd[rows] = x[rows].double() @ w[e].double().T
             dx[rows] = y[rows].double() @ w[e].double()
             dw[e] = x[rows].double().T @ y[rows].double()
-            if e:
-                ep[rows] = fwd[rows] / scale[rows, None].double() + bias[e].double()
         close(sm75_grouped_mm(x, w.transpose(-2, -1), offsets), fwd, "forward")
         close(sm75_grouped_mm(y, w, offsets), dx, "input gradient")
         close(sm75_grouped_wgrad(x, y, offsets), dw, "weight gradient")
-        out = torch.zeros(M, N, device = device)
-        close(sm75_grouped_mm(x, w[1:].transpose(-2, -1), offsets, out = out, bias = bias, row_scale = scale, e_lo = 1), ep, "epilogue")
 
 
 def _capturing(device):
@@ -625,7 +570,7 @@ def _capturing(device):
         return torch.cuda.is_current_stream_capturing()
 
 
-def _guarded(fn, device, *args, **kwargs):
+def _guarded(fn, device, *args):
     index = device.index
     try:
         if index not in _CHECKED:
@@ -637,7 +582,7 @@ def _guarded(fn, device, *args, **kwargs):
                 _self_check(device)
             SM75_CALLS.update(calls)
             _CHECKED[index] = True
-        out = fn(*args, **kwargs)
+        out = fn(*args)
         if out is None:
             SM75_CALLS["fallback"] += 1
         return out
@@ -649,9 +594,9 @@ def _guarded(fn, device, *args, **kwargs):
         return None
 
 
-def sm75_mm_or_none(inputs, weight, offsets, **kwargs):
+def sm75_mm_or_none(inputs, weight, offsets):
     """sm75_grouped_mm, or None when the caller has to take its previous path."""
-    return _guarded(sm75_grouped_mm, inputs.device, inputs, weight, offsets, **kwargs)
+    return _guarded(sm75_grouped_mm, inputs.device, inputs, weight, offsets)
 
 
 def sm75_wgrad_or_none(inputs, grad, offsets):
