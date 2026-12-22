@@ -1801,11 +1801,15 @@ def _stacked_moe_lora_class(model_type):
         from transformers.models.deepseek_v3.modeling_deepseek_v3 import DeepseekV3Experts  # noqa: F401
         from vllm.model_executor.models.deepseek_v2 import DeepseekV3ForCausalLM
         return DeepseekV3ForCausalLM
+    if model_type == "lfm2_moe":
+        from transformers.models.lfm2_moe.modeling_lfm2_moe import Lfm2MoeExperts  # noqa: F401
+        from vllm.model_executor.models.lfm2_moe import Lfm2MoeForCausalLM
+        return Lfm2MoeForCausalLM
     return None
 pass
 
 
-_STACKED_MOE_LORA_MODEL_TYPES = ("qwen3_moe", "deepseek_v2", "deepseek_v3")
+_STACKED_MOE_LORA_MODEL_TYPES = ("qwen3_moe", "deepseek_v2", "deepseek_v3", "lfm2_moe")
 
 
 def _vllm_moe_lora_layout(config):

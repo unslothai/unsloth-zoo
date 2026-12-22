@@ -174,7 +174,8 @@ def test_layout_reads_the_registered_class(monkeypatch):
 
 @pytest.mark.parametrize("model_type, arch", [("qwen3_moe", "Qwen3MoeForCausalLM"),
                                               ("deepseek_v2", "DeepseekV2ForCausalLM"),
-                                              ("deepseek_v3", "DeepseekV3ForCausalLM")])
+                                              ("deepseek_v3", "DeepseekV3ForCausalLM"),
+                                              ("lfm2_moe", "Lfm2MoeForCausalLM")])
 @pytest.mark.parametrize("stacked", [True, False])
 def test_stacked_types_follow_the_patch(monkeypatch, model_type, arch, stacked):
     import types
