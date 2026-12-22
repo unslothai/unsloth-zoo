@@ -50,8 +50,61 @@ def _a100_route(N, K, M):
     return None
 
 
+_ROWS = (1, 2, 4, 8, 16)
+# RTX 4090: every shard of a layer in the 4-bit notebook models (Llama 3, Mistral, Qwen2.5 / 3, Phi-4) and three widths
+# between them. Per shape, the kernel at 1, 2, 4, 8 and 16 rows that took at most 0.97x of bitsandbytes' time, else 0.
+_RTX_4090_KERNELS = {
+    (4096, 4096): (0, 1, 1, 2, 3),
+    (1024, 4096): (1, 1, 1, 1, 3),
+    (14336, 4096): (0, 1, 1, 2, 0),
+    (4096, 14336): (0, 1, 1, 2, 0),
+    (12288, 4096): (0, 1, 1, 2, 0),
+    (4096, 12288): (0, 1, 1, 2, 0),
+    (2048, 2048): (0, 1, 1, 2, 3),
+    (256, 2048): (1, 1, 1, 1, 3),
+    (11008, 2048): (0, 1, 1, 2, 3),
+    (2048, 11008): (0, 1, 1, 2, 3),
+    (5120, 5120): (0, 0, 1, 2, 3),
+    (1280, 5120): (0, 1, 1, 2, 3),
+    (17920, 5120): (0, 0, 1, 2, 0),
+    (5120, 17920): (1, 1, 1, 2, 0),
+    (3584, 3584): (0, 1, 1, 2, 3),
+    (512, 3584): (1, 1, 1, 1, 3),
+    (18944, 3584): (0, 1, 1, 2, 0),
+    (3584, 18944): (0, 1, 1, 2, 0),
+    (4096, 2560): (0, 0, 1, 2, 3),
+    (1024, 2560): (0, 1, 1, 1, 0),
+    (2560, 4096): (0, 0, 0, 1, 3),
+    (9728, 2560): (0, 0, 0, 3, 0),
+    (2560, 9728): (0, 1, 0, 1, 3),
+    (3072, 3072): (0, 0, 0, 2, 3),
+    (1024, 3072): (1, 1, 1, 1, 0),
+    (3072, 8192): (0, 0, 1, 1, 3),
+    (2304, 2304): (0, 0, 0, 0, 3),
+    (1024, 2304): (0, 1, 1, 1, 3),
+    (9216, 2304): (0, 0, 0, 3, 3),
+    (2304, 9216): (0, 0, 0, 1, 3),
+    (1536, 1536): (1, 1, 1, 2, 3),
+    (256, 1536): (1, 1, 1, 1, 3),
+    (8960, 1536): (1, 1, 1, 3, 3),
+    (1536, 8960): (0, 1, 1, 2, 3),
+    (6144, 6144): (0, 0, 1, 2, 3),
+    (1024, 6144): (1, 1, 1, 1, 3),
+    (16384, 6144): (0, 1, 1, 2, 0),
+    (6144, 16384): (0, 0, 1, 2, 0),
+}
+
+
+def _rtx_4090_route(N, K, M):
+    """Measured shapes and row counts only: no simple rule kept every one of them ahead of bitsandbytes."""
+    kernels = _RTX_4090_KERNELS.get((N, K))
+    return (kernels[_ROWS.index(M)] or None) if kernels and M in _ROWS else None
+
+
 _ARCH_ROUTES = {(8, 0): _a100_route}
 _FORCE_ARCH = (8, 0)
+# By full name: an L4 or a smaller RTX 40 shares the architecture, not the speeds.
+_CARD_ROUTES = {"NVIDIA GeForce RTX 4090": _rtx_4090_route}
 # Calls per kernel, counted in eager Python (CUDA graph captures count once, replays do not).
 STATS = {"gemv": 0, "dequant": 0, "bnb": 0}
 
@@ -104,11 +157,13 @@ def _route(device):
         route = None
         env = _env()
         if env != "0" and device.type == "cuda" and _load_kernels():
+            arch = name = None
             try:
                 arch = torch.cuda.get_device_capability(device)
+                name = torch.cuda.get_device_name(device)
             except Exception:
-                arch = None
-            route = _ARCH_ROUTES.get(_FORCE_ARCH if env == "1" else arch)
+                pass
+            route = _ARCH_ROUTES.get(_FORCE_ARCH if env == "1" else arch) or _CARD_ROUTES.get(name)
         _DEVICE_ROUTES[index] = route
     return route
 
