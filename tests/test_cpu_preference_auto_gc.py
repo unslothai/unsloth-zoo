@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""CPU route: use_gradient_checkpointing = "unsloth" must stop recomputing the policy forward of DPO / KTO when its
-activations fit in RAM, as SFT does, with bit-equal training."""
-
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -69,7 +66,6 @@ def test_checkpointing_stays_on(tmp_path, monkeypatch, case):
 
 
 def test_reference_model_is_loaded_before_deciding(tmp_path, monkeypatch):
-    """TRL 0.29+ loads the implicit reference model after Trainer.__init__: free RAM must be read once it is there."""
     from datasets import Dataset
 
     from unsloth_zoo.cpu import trainer as cpu_trainer
@@ -97,8 +93,7 @@ def test_reference_model_is_loaded_before_deciding(tmp_path, monkeypatch):
 @pytest.mark.parametrize("chunked_ce", [True, False])
 @pytest.mark.parametrize("task", ["KTO", "ORPO"])
 def test_estimate_covers_long_prompts_and_full_logits(tmp_path, monkeypatch, task, chunked_ce):
-    """TRL's ORPO / CPO and older KTO keep a long prompt whole, so rows can be longer than max_length. Without the
-    chunked CE patch, Unsloth's chunked forward falls back to TRL's full logits."""
+    """Without the chunked CE patch, Unsloth's chunked forward falls back to TRL's full logits."""
     import importlib
 
     from datasets import Dataset
