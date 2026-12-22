@@ -4433,10 +4433,11 @@ def _qwen4_fast_hc_kernel():
 
 
 _QWEN4_TILED_HC_DOWN_COLUMNS = 16
+_QWEN4_TILED_HC_UP_COLUMNS = 16
 
 
 def _qwen4_tiled_hc_padded_rows(rows):
-    if rows <= 4:
+    if rows <= 8:
         return 8
     return 16
 
@@ -4448,7 +4449,7 @@ _QWEN4_TILED_HC_SOURCE = """
     const uint col_in_lane = ((lane >> 2 & 2) | (lane & 1)) * 4;
     const uint rows = active_rows;
     const uint tile = threadgroup_position_in_grid.x;
-    const uint first_col = DOWN ? tile * COLUMNS : tile * 32 + sg * WIDTH;
+    const uint first_col = tile * COLUMNS + (DOWN ? 0 : sg * WIDTH);
     constexpr uint groups = K / 64, splits = DOWN ? 8 : 1;
     const auto metadata_at = [&](uint j, uint g) {
         const uint col = row_in_lane + j * 8;
@@ -4456,7 +4457,7 @@ _QWEN4_TILED_HC_SOURCE = """
     };
     const uint first_group = DOWN ? sg : 0;
 
-    constexpr uint fragment_cols = DOWN && TILE_ROWS == 8 ? COLUMNS : 32;
+    constexpr uint fragment_cols = DOWN && TILE_ROWS != 8 ? 32 : COLUMNS;
     constexpr auto descriptor = matmul2d_descriptor(
         TILE_ROWS, fragment_cols, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<descriptor, execution_simdgroup> mm;
@@ -4492,7 +4493,7 @@ _QWEN4_TILED_HC_SOURCE = """
             mm.run(a, rhs, result);
         }
     }
-    threadgroup float tile_out[(DOWN ? 8 * COLUMNS : 4 * 32) * 8];
+    threadgroup float tile_out[(DOWN ? 8 : 4) * COLUMNS * 8];
     const uint row_stride = COLUMNS;
     #pragma unroll
     for (uint i = 0; i < TILE_ROWS * fragment_cols / 32; ++i) {
@@ -4519,12 +4520,12 @@ _QWEN4_TILED_HC_DOWN_SOURCE = _QWEN4_TILED_HC_SOURCE + """
 
 _QWEN4_TILED_HC_UP_SOURCE = _QWEN4_TILED_HC_SOURCE + """
     const uint tid = thread_index_in_threadgroup;
-    for (uint i = tid; i < rows * 32; i += 128) {
-        const uint row = i / 32, feature = tile * 32 + i % 32;
+    for (uint i = tid; i < rows * COLUMNS; i += 128) {
+        const uint row = i / COLUMNS, feature = tile * COLUMNS + i % COLUMNS;
         float sum = 0.0f;
         #pragma unroll
         for (uint stream = 0; stream < 4; ++stream) {
-            const float gate = tile_out[(stream * 8 + row) * 32 + i % 32];
+            const float gate = tile_out[(stream * 8 + row) * COLUMNS + i % COLUMNS];
             const float norm = float(normed[(row * 4 + stream) * WIDTH + feature]);
             sum += norm / (1.0f + fast::exp(-gate));
         }
@@ -4777,9 +4778,9 @@ def _qwen4_tiled_hc_up(low_rows, normed, inj_parts, up, inject, kernels, rows, p
     rank, width = low_rows.shape[-1], normed.shape[-1] // 4
     return kernels[1](
         inputs = [low_rows, up.weight, up.scales, up.biases, rows, normed, inj_parts],
-        template = [("K", rank), ("WIDTH", width), ("COLUMNS", 32), ("DOWN", False), ("TILE_ROWS", padded_rows),
-                    ("INJECT", inject), ("PARTS", parts)],
-        grid = (128 * (width // 32), 1, 1), threadgroup = (128, 1, 1),
+        template = [("K", rank), ("WIDTH", width), ("COLUMNS", _QWEN4_TILED_HC_UP_COLUMNS), ("DOWN", False),
+                    ("TILE_ROWS", padded_rows), ("INJECT", inject), ("PARTS", parts)],
+        grid = (128 * (width // _QWEN4_TILED_HC_UP_COLUMNS), 1, 1), threadgroup = (128, 1, 1),
         output_shapes = [(1, rows, width), (1, rows, 4) if inject else (1,)],
         output_dtypes = [mx.bfloat16, mx.bfloat16],
     )
