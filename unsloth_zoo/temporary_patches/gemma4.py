@@ -901,6 +901,41 @@ pass
 TEMPORARY_PATCHES.append(patch_Gemma4ClippableLinear_peft_reload)
 
 
+def patch_added_token_per_layer_rows():
+    """Gemma 4 E2B / E4B and Gemma 3n look tokens up in a frozen per-layer table too. transformers fills the rows of
+    added tokens with noise, which no adapter or merge saves. Give them the pad row, as image and audio tokens use."""
+    import functools
+    import importlib
+    for family in ("gemma4", "gemma3n"):
+        try:
+            module = importlib.import_module(f"transformers.models.{family}.modeling_{family}")
+        except ImportError:
+            continue
+        for cls in vars(module).values():
+            original = vars(cls).get("_resize_per_layer_embeddings") if isinstance(cls, type) else None
+            if original is None or getattr(original, "_unsloth_pad_rows", False):
+                continue
+
+            def resize(self, *args, _original = original, **kwargs):
+                config = self.config.get_text_config()
+                if not getattr(config, "hidden_size_per_layer_input", None):
+                    return _original(self, *args, **kwargs)
+                rows = self.get_per_layer_input_embeddings().weight.shape[0]
+                result = _original(self, *args, **kwargs)
+                weight = self.get_per_layer_input_embeddings().weight
+                if weight.shape[0] > rows and not weight.is_meta:
+                    pad = getattr(config, "pad_token_id", None)
+                    pad = pad if isinstance(pad, int) and 0 <= pad < rows else 0
+                    with torch.no_grad():
+                        weight[rows:] = weight[pad].clone()
+                return result
+            resize = functools.wraps(original)(resize)
+            resize._unsloth_pad_rows = True
+            cls._resize_per_layer_embeddings = resize
+pass
+TEMPORARY_PATCHES.append(patch_added_token_per_layer_rows)
+
+
 # Gemma-4 float16 MLP overflow fix.
 #
 # `down_proj(act_fn(gate_proj(x)) * up_proj(x))` overflows fp16 at layers.0
