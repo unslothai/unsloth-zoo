@@ -2439,6 +2439,23 @@ def _resolve_moe_num_experts_with_header(prefix, resolution_stats, moe_num_exper
     return num_experts
 
 
+# GraniteMoe (granite-4.0-h-tiny / h-small) keeps its stacks on disk as `block_sparse_moe.input_linear.weight`
+# [E, 2I, H] and `.output_linear.weight` [E, H, I]; transformers 5 loads them as block_sparse_moe.experts.
+_GRANITEMOE_STACKS = {"gate_up_proj": "input_linear.weight", "down_proj": "output_linear.weight"}
+
+
+def _fused_stack_key(prefix, name, keys):
+    """On-disk key of the fused stack `name` ("gate_up_proj" / "down_proj") of experts module `prefix`, or None."""
+    key = f"{prefix}.{name}"
+    if key in keys:
+        return key
+    if prefix.endswith(".block_sparse_moe.experts"):
+        key = prefix[: -len("experts")] + _GRANITEMOE_STACKS[name]
+        if key in keys:
+            return key
+    return None
+
+
 def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, converted_lora_weights, moe_num_experts, output_dtype, counted_lora_modules, processed_mxfp4_keys, weight_block_size = None, use_dequant_base = False):
     count = 0
     debug_logged = 0
@@ -2472,6 +2489,11 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                 if len(shape) == 3:
                     _is_transposed_format = shape[2] > shape[1]
                 break
+    if not is_gpt_oss_format and any(
+        key.endswith(".block_sparse_moe." + leaf) and len(meta.get("shape", ())) == 3
+        for key, meta in header_metadata.items() for leaf in _GRANITEMOE_STACKS.values()
+    ):
+        is_gpt_oss_format, _is_transposed_format = True, False   # [E, out, in] whatever the sizes
 
     if is_gpt_oss_format and UNSLOTH_ENABLE_LOGGING:
         try:
@@ -2536,8 +2558,8 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
             base = lora_key.replace(".base_layer", "")
             # Try direct match first (standard models)
             if (
-                f"{base}.gate_up_proj" in header_metadata
-                or f"{base}.down_proj" in header_metadata
+                _fused_stack_key(base, "gate_up_proj", header_metadata) is not None
+                or _fused_stack_key(base, "down_proj", header_metadata) is not None
                 or _detect_moe_perexpert_scheme(base, header_metadata) is not None
             ):
                 _moe_lora_to_shard_prefix[lora_key] = base
@@ -2573,8 +2595,8 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
 
             if is_gate:
                 # gate_up_proj is stored as 3D tensor: (num_experts, 2*intermediate_dim, hidden_dim)
-                gate_up_key = f"{shard_prefix}.gate_up_proj"
-                if gate_up_key in header_metadata:
+                gate_up_key = _fused_stack_key(shard_prefix, "gate_up_proj", header_metadata)
+                if gate_up_key is not None:
                     gate_up_W = file.get_tensor(gate_up_key)
                     if gate_up_W.dtype in _FP8_WEIGHT_DTYPES:
                         raise RuntimeError(
@@ -2607,8 +2629,8 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                             pass
             else:
                 # down_proj is stored as 3D tensor: (num_experts, hidden_dim, intermediate_dim)
-                down_key = f"{shard_prefix}.down_proj"
-                if down_key in header_metadata:
+                down_key = _fused_stack_key(shard_prefix, "down_proj", header_metadata)
+                if down_key is not None:
                     down_W = file.get_tensor(down_key)
                     if down_W.dtype in _FP8_WEIGHT_DTYPES:
                         raise RuntimeError(
@@ -7206,6 +7228,17 @@ def merge_and_overwrite_lora(
         )
     pass
 
+    _lost_experts = _unbacked_expert_loras(
+        lora_weights, safetensor_keys_seen, _base.__class__.__name__, count_packed_mxfp4 = _count_packed_mxfp4,
+    )
+    if _lost_experts:
+        raise PartialLoraMergeError(
+            f"Unsloth: the LoRA on {len(_lost_experts)} expert stacks (first: {_lost_experts[0]}) matches no tensor of "
+            "the base checkpoint, so the merged model would miss it. Save the adapter with model.save_pretrained and "
+            "please file a bug report!"
+        )
+    pass
+
     if _MOE_MERGE_STATE["fallback"] > 0:  # #5410: never claim success on a partial merge
         err = _MOE_MERGE_STATE.get("first_error") or {}
         raise RuntimeError(
@@ -7990,8 +8023,8 @@ def _lora_key_has_backing(key, keys_set, count_packed_mxfp4 = True, valid_prefix
                 if b.endswith(suf):
                     cands.add(b[: -len(suf)])
         for cand in cands:
-            if (cand + ".gate_up_proj") in keys_set or (cand + ".down_proj") in keys_set:
-                return True                                  # fused 3D (GPT-OSS / Gemma4)
+            if _fused_stack_key(cand, "gate_up_proj", keys_set) or _fused_stack_key(cand, "down_proj", keys_set):
+                return True                                  # fused 3D (GPT-OSS / Gemma4 / GraniteMoe)
             if valid_prefixes is not None:
                 # O(1): cand is a parent prefix of some per-expert .weight (or packed) tensor.
                 if cand in valid_prefixes:
@@ -8478,6 +8511,21 @@ def _backed_lora_keys(converted, safetensor_keys_seen, tie_word_embeddings,
         return False
 
     return {key for key in converted if _backed(key)}
+pass
+
+
+def _unbacked_expert_loras(lora_weights, safetensor_keys_seen, model_class_name, count_packed_mxfp4 = True):
+    """Trained expert-stack LoRAs no saved tensor backs. They cancel out of the module count, so an experts layout
+    the merge does not know (GraniteMoe's) was exported untrained without an error."""
+    converted = _convert_lora_keys_to_safetensor_format(
+        lora_weights, safetensor_keys_seen, model_class_name = model_class_name,
+    )
+    backed = _backed_lora_keys(converted, safetensor_keys_seen, False, count_packed_mxfp4 = count_packed_mxfp4)
+    return sorted(
+        key for key, stats in converted.items()
+        if isinstance(key, str) and ".experts" in key and key not in backed
+        and getattr(stats, "lora_B", None) is not None and bool(stats.lora_B.any())
+    )
 pass
 
 
