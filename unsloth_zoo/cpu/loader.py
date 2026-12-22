@@ -2737,28 +2737,26 @@ def _load_with_its_weights(auto_class, model_name, **kwargs):
     except (AttributeError, TypeError):
         if not kwargs.get("trust_remote_code"):
             raise
-    if loaded is None:  # remote code whose own from_pretrained expects a model back, not a (model, info) pair
+    if loaded is None:  # remote code whose own from_pretrained breaks on a (model, info) pair
         return auto_class.from_pretrained(model_name, **kwargs)
-    if not isinstance(loaded, tuple):  # a model class of its own that knows no loading info
+    if not isinstance(loaded, tuple):
         return loaded
     _refuse_missing_weights(*loaded, model_name)
     return loaded[0]
 
 
 def _refuse_missing_weights(model, info, model_name):
-    """transformers fills a weight it does not find with random values and goes on. Fine for a new head, not for the
-    model itself: it would answer nonsense and train from scratch."""
     quantized = getattr(getattr(model, "config", None), "quantization_config", None)
     method = quantized.get("quant_method") if isinstance(quantized, dict) else getattr(quantized, "quant_method", None)
     if quantized is not None and getattr(method, "value", method) != "bitsandbytes":
         return  # packed formats store other tensors than the parameters they fill
     missing = set(info.get("missing_keys") or ())
     parameters = dict(model.named_parameters(remove_duplicate = False)) if missing else {}
-    found = {id(parameter) for name, parameter in parameters.items() if name not in missing}  # tied to a loaded one
+    found = {id(parameter) for name, parameter in parameters.items() if name not in missing}
     prefix = getattr(model, "base_model_prefix", "") + "."
     lost = [name for name in parameters
             if name in missing and name.startswith(prefix) and id(parameters[name]) not in found
-            and "pooler" not in name.split(".")]  # part of a new classifier head: masked LM checkpoints have none
+            and "pooler" not in name.split(".")]  # masked LM checkpoints have none
     if not lost:
         return
     unused = sorted(info.get("unexpected_keys") or ())
@@ -2774,7 +2772,7 @@ def _refuse_missing_weights(model, info, model_name):
 _TEXT_KEY_MAPPING = {
     r"^language_model\.lm_head\.": "lm_head.",
     r"^model\.language_model\.": "model.",
-    r"^model\.text_model\.": "model.",  # SmolVLM, Idefics 2 / 3
+    r"^model\.text_model\.": "model.",
     r"^language_model\.model\.": "model.",
 }
 
