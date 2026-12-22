@@ -268,7 +268,6 @@ def native_window_available():
 
 
 def native_window_supported(q, k, v, head_dims=(256,)):
-    """The large-row prefill cases qualified against FP32."""
     return (native_window_available() and q.dtype == k.dtype == v.dtype
             and q.dtype in (mx.bfloat16, mx.float16) and q.ndim == k.ndim == v.ndim == 4
             and _SPLIT_MIN_QUERIES <= q.shape[-2] <= k.shape[-2]
@@ -277,8 +276,7 @@ def native_window_supported(q, k, v, head_dims=(256,)):
 
 def _band_window(mask):
     try:
-        # Reject traced masks before exporting the buffer, which cannot read them.
-        mx.eval(mask)
+        mx.eval(mask)   # refuses a traced mask, whose buffer cannot be read
         with memoryview(mask) as view:
             # A proper band ends at the final key and starts after the first.
             if view[-1, 0] or not view[-1, -1]:

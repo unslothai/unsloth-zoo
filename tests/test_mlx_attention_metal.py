@@ -663,7 +663,6 @@ def test_native_window_scope_owns_only_causal_unpadded_masks(fused_attention, mo
 
 @pytest.fixture
 def window_spy(fused_attention, monkeypatch):
-    """The fused wrapper, flagged as installed, over a spy recording each stock call's keyword arguments."""
     from unsloth_zoo.mlx import attention
     if "window_size" not in (fused_attention.__doc__ or "") or not mx.metal.is_available():
         pytest.skip("requires MLX native window support")
@@ -677,14 +676,13 @@ def window_spy(fused_attention, monkeypatch):
 
 
 def _band_prefill(runtime, W=300, rows=1024, D=128, batch=1, before=437, decode_steps=0):
-    """Queries, the cache's keys and values, and the band mask the rotating cache builds for one prefill chunk."""
     import importlib
     cache = importlib.import_module(f"{runtime}.models.cache").RotatingKVCache(max_size=W)
     q, k, v, k2, v2 = (mx.random.normal(shape, key=mx.random.key(i)).astype(mx.bfloat16) for i, shape in enumerate(
         [(batch, 4, rows, D), (batch, 1, max(before, 1), D), (batch, 1, max(before, 1), D), (batch, 1, rows, D), (batch, 1, rows, D)]))
     if before:
         cache.update_and_fetch(k, v)
-    for i in range(decode_steps):   # one token at a time, wrapping the ring
+    for i in range(decode_steps):
         cache.update_and_fetch(k[..., i:i + 1, :], v[..., i:i + 1, :])
     mask = cache.make_mask(rows, window_size=W)
     keys, values = cache.update_and_fetch(k2, v2)
@@ -704,7 +702,6 @@ _ACCEPTED_BANDS = {
     "after_the_ring_wraps": {"decode_steps": 200},
     "window_as_wide_as_the_chunk": {"W": 2048, "rows": 2048, "before": 2048},
     "shorter_last_chunk": {"W": 2048, "rows": 1602, "before": 4096},
-    # 2048 square rows: a geometry the training wrapper tiles, were the mask registered with it.
     "under_another_threads_training_wrapper": {"rows": 2048, "before": 0},
     "captured_by_a_compiled_closure": {},
     "over_the_safe_mask_wrapper": {},
@@ -721,7 +718,7 @@ def test_band_masks_take_the_native_window(window_spy, fused_attention, monkeypa
     call = lambda: mx.fast.scaled_dot_product_attention(q, keys, values, scale=D ** -0.5, mask=mask)
     if case == "under_another_threads_training_wrapper":
         monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", utils._wrap_training_sdpa(mx.fast.scaled_dot_product_attention))
-    if case == "over_the_safe_mask_wrapper":   # a patched VLM load installs it first, then the fused wrapper on top
+    if case == "over_the_safe_mask_wrapper":
         from unsloth_zoo.mlx import attention, compile as patches
         monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", mx.fast.scaled_dot_product_attention.__wrapped__)
         monkeypatch.setattr(mx.fast, "_unsloth_safe_sdpa_mask_patch", False, raising=False)
@@ -738,7 +735,7 @@ def test_band_masks_take_the_native_window(window_spy, fused_attention, monkeypa
     ref = mx.softmax(mx.where(mask, scores, -mx.inf), axis=-1, precise=True) @ mx.repeat(values.astype(mx.float32), 4, axis=1)
     for reduce in (mx.max, mx.mean):
         assert reduce(mx.abs(got.astype(mx.float32) - ref)).item() <= reduce(mx.abs(ordinary.astype(mx.float32) - ref)).item()
-    # Head dim 256 is held to the FP32 bar only, as the WindowMask route is: its masked kernel tiles differently.
+    # Bitwise only off nax and at head dim 128: other dims tile the masked kernel differently.
     assert nax.nax_available() or D != 128 or _bitwise(got, ordinary)
     if case == "captured_by_a_compiled_closure":
         assert _bitwise(call(), got) and len(window_spy) == 1
@@ -752,7 +749,6 @@ def _edit(index, value):
 
 
 _REJECTED_BANDS = {
-    # Values that are no band: each keeps the last row, so the window read from it is still 300.
     "first_allowed_key_cleared": {"mask": _edit((0, 0), False)},
     "middle_allowed_key_cleared": {"mask": _edit((512, 299 + 512), False)},
     "extra_key_before_the_window": {"mask": _edit((512, 0), True)},
@@ -877,7 +873,7 @@ def test_sliding_prefill_chunks_run_on_the_native_window(window_spy, monkeypatch
         return logits, [call.get("window_size") for call in window_spy]
 
     (native, windows), (ordinary, none) = prefill(True), prefill(False)
-    assert windows.count(256) == 2 and not any(none)   # the sliding layer, in both chunks
+    assert windows.count(256) == 2 and not any(none)
     for got, want in zip(native, ordinary):
         assert nax.nax_available() or mx.array_equal(got.view(mx.uint16), want.view(mx.uint16)).item()
         assert _divergence(got, want) < MAX_DIVERGENCE
