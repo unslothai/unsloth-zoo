@@ -18,6 +18,7 @@
 
 import pytest
 import torch
+from torch.utils.checkpoint import checkpoint
 
 transformers = pytest.importorskip("transformers")
 peft = pytest.importorskip("peft")
@@ -66,10 +67,23 @@ def _batch(proc, prompts = 2):
     return proc(text = texts, images = images, padding = True, return_tensors = "pt")
 
 
-def _logps(model, inputs):
-    logits = model(**inputs).logits[:, :-1].float()
-    target = inputs["input_ids"][:, 1:]
-    lp = torch.log_softmax(logits, -1).gather(-1, target.unsqueeze(-1)).squeeze(-1)
+def _logps(model, inputs, positions = 32):
+    # Every row and position is scored, but the 262k vocab head runs over 32 positions at a time: whole-batch
+    # logits, their log-softmax and both gradients held 7 GB, too much beside three xdist workers on a 16 GB runner.
+    base = model.get_base_model()
+    head, hidden = base.get_output_embeddings(), []
+    handle = base.model.register_forward_hook(lambda m, a, o: hidden.append(o.last_hidden_state))
+    try:
+        model(**inputs, logits_to_keep = 1)
+    finally:
+        handle.remove()
+    (hidden,), target = hidden, inputs["input_ids"][:, 1:]
+
+    def score(h, t):
+        return torch.log_softmax(head(h).float(), -1).gather(-1, t.unsqueeze(-1)).squeeze(-1)
+
+    lp = torch.cat([checkpoint(score, h, t, use_reentrant = False)
+                    for h, t in zip(hidden[:, :-1].split(positions, 1), target.split(positions, 1))], 1)
     return lp * inputs["attention_mask"][:, 1:]
 
 
@@ -155,11 +169,11 @@ def test_dropout_gate(key, monkeypatch):
     monkeypatch.setenv("UNSLOTH_GRPO_IMAGE_DEDUP_VERIFY", "0")
     before = vision_dedup.DEDUP_STATS["deduped_calls"]
     with torch.no_grad():
-        model(**inputs)
+        model(**inputs, logits_to_keep = 1)  # the encode count is what matters, not 262k-wide logits
     assert vision_dedup.DEDUP_STATS["deduped_calls"] == before  # gated in train mode
     model.eval()
     with torch.no_grad():
-        model(**inputs)
+        model(**inputs, logits_to_keep = 1)
     assert vision_dedup.DEDUP_STATS["deduped_calls"] == before + 1
 
 

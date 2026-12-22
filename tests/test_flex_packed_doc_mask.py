@@ -154,7 +154,21 @@ def test_random_packed_rows(patched, shape):
     _assert_same(ours, reference)
 
 
-def test_long_row_tiles(patched):
+def _sliced_create_block_mask(mask_mod, B, H, Q_LEN, KV_LEN, device = None, BLOCK_SIZE = 128, queries = 1024, **kwargs):
+    # create_block_mask materializes int64 B x Q x KV intermediates: 5 GB for 2 x 16384 x 16384, too much beside
+    # three xdist workers on a 16 GB runner. Its tile lists are per query tile, so build them a query slice at a time.
+    parts = [
+        flex.create_block_mask(lambda b, h, q, kv, start = start: mask_mod(b, h, q + start, kv), B, H,
+                               min(queries, Q_LEN - start), KV_LEN, device = device, BLOCK_SIZE = BLOCK_SIZE)
+        for start in range(0, Q_LEN, queries)
+    ]
+    lists = [torch.cat([getattr(p, name) for p in parts], 2)
+             for name in ("kv_num_blocks", "kv_indices", "full_kv_num_blocks", "full_kv_indices")]
+    return flex.BlockMask.from_kv_blocks(*lists, BLOCK_SIZE = BLOCK_SIZE, mask_mod = mask_mod, seq_lengths = (Q_LEN, KV_LEN))
+
+
+def test_long_row_tiles(patched, monkeypatch):
+    monkeypatch.setattr(masking_utils, "create_block_mask", _sliced_create_block_mask)
     position_ids = _random_positions(2, 16384, 200, torch.Generator().manual_seed(0))
     reference = patched._unsloth_original_create_causal_mask(config = _config(), **_kwargs(position_ids))
     _assert_same(packed_causal_block_mask(position_ids), reference, elementwise = False)
