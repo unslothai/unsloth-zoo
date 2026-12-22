@@ -1323,7 +1323,7 @@ def _active_trainable_tokens_weight(module):
         return module.get_merged_weights(active).detach()
 pass
 
-def _untargeted_vocab_modules(base_model, lora_weights, tie_word_embeddings):
+def _untargeted_vocab_modules(base_model, lora_weights, tie_word_embeddings, per_layer_rows = None):
     # {name: (weight, bias)} of vocab layers nothing else writes; a LoRA-merged head gives only its bias.
     modules = []
     for getter in ("get_input_embeddings", "get_output_embeddings"):
@@ -1345,6 +1345,13 @@ def _untargeted_vocab_modules(base_model, lora_weights, tie_word_embeddings):
         bias = bias if isinstance(bias, torch.Tensor) else None
         weight = None if is_merged or skip_weights else weight
         if weight is not None or bias is not None: out[name] = (weight, bias)
+    if per_layer_rows is not None:
+        try: table = base_model.get_per_layer_input_embeddings()
+        except Exception: table = None
+        weight = getattr(table, "weight", None)
+        # Only a resized table: comparing gigabytes of frozen rows would slow every merge.
+        if weight is not None and weight.device.type != "meta" and weight.shape[0] != per_layer_rows:
+            out.update((n, (weight, None)) for n, m in base_model.named_modules() if m is table)
     return out
 pass
 
@@ -4635,6 +4642,12 @@ def _config_vocab_size(config):
 pass
 
 
+def _per_layer_vocab_size(config):
+    sizes = (getattr(holder, "vocab_size_per_layer_input", None) for holder in _text_configs(config))
+    return next((size for size in sizes if size is not None), None)
+pass
+
+
 def _carry_over_vocab_pad_records(base_config, trained_config):
     # Runs on every merged export, so must not raise; without records nothing moves.
     sources = _text_configs(trained_config) + [trained_config]
@@ -4674,6 +4687,11 @@ def _carry_over_vocab_size(base_config, trained_config):
         if getattr(holder, "vocab_size", None) is None: continue
         try: holder.vocab_size = trained_vocab_size
         except Exception: pass  # read-only on some composite configs
+    pass
+    per_layer_rows = _per_layer_vocab_size(trained_config)
+    for holder in _text_configs(base_config):
+        if per_layer_rows is not None and getattr(holder, "vocab_size_per_layer_input", None) is not None:
+            holder.vocab_size_per_layer_input = per_layer_rows
     pass
     # Alignment rows from add_new_tokens(pad_to_multiple_of = ...) are recorded on the text config;
     # vLLM only biases recorded rows, so the records go with the resized vocab.
@@ -6522,6 +6540,7 @@ def merge_and_overwrite_lora(
             f"`output_dtype = None` for the default 16-bit merge."
         )
     _ct_int_schemes = _compressed_int_pack_schemes(model_name, token, _config_commit) if _ct_packed_format == "pack-quantized" else None
+    _per_layer_rows = None
     # Step 1: Save base model config/architecture (no weights needed here)
     if save_method == "merged_16bit":
         # `config` is `model.config`, already the nested text config under `text_only = True`,
@@ -6543,6 +6562,7 @@ def merge_and_overwrite_lora(
             base_config = config
             carried_rope_keys = ()
         else:
+            _per_layer_rows = _per_layer_vocab_size(base_config)
             _carry_over_vocab_size(base_config, config)
             carried_rope_keys = _carry_over_rope_scaling(base_config, config, model)
         # Read before saving: an in-place export overwrites the source config.json.
@@ -7054,7 +7074,7 @@ def merge_and_overwrite_lora(
         and ("all" in bias_modes or key[:-len(".bias")] in bias_modules)
     })
     _vocab_modules = _untargeted_vocab_modules(
-        _merge_base_model, lora_weights, _merge_tie_word_embeddings,
+        _merge_base_model, lora_weights, _merge_tie_word_embeddings, _per_layer_rows,
     ) if save_method == "merged_16bit" else {}
     _widened_total_size = 0
     _fp8_header_cache = {}
