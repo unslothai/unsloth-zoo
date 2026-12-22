@@ -99,6 +99,30 @@ def test_window_is_token_weighted_and_reset_at_the_boundary():
     assert trainer.entropy_coef == pytest.approx(0.015)  # 0.25 <= 0.5: one delta up
 
 
+def test_excluded_rows_do_not_switch_off_the_next_entropy_bonus():
+    trainer = _trainer(target = 1.0)
+    mask = torch.tensor([[1, 1], [1, 0]])
+    # An entirely excluded micro-batch must contribute neither entropy nor tokens.
+    rr.grpo_adaptive_entropy_update(trainer, torch.full((2, 2), 4.0), mask, sample_weight = torch.zeros(2))
+    trainer.accelerator.sync_gradients = True
+    rr.grpo_adaptive_entropy_update(
+        trainer, torch.tensor([[3.0, 3.0], [0.5, 4.0]]), mask, sample_weight = torch.tensor([0.0, 0.25]),
+    )
+    assert trainer._last_world_entropy == pytest.approx(0.5)
+    assert rr.grpo_adaptive_entropy_coef(trainer) == pytest.approx(0.015)
+    assert trainer._entropy_window_stats is None
+
+
+def test_positive_sample_weights_do_not_reweight_controller_tokens():
+    trainer = _trainer()
+    trainer.accelerator.sync_gradients = True
+    rr.grpo_adaptive_entropy_update(
+        trainer, torch.tensor([[0.5, 0.5], [2.0, 2.0]]), torch.tensor([[1, 1], [1, 0]]),
+        sample_weight = torch.tensor([0.1, 0.5]),
+    )
+    assert trainer._last_world_entropy == pytest.approx(1.0)
+
+
 def test_adaptive_entropy_is_no_longer_reported_unsupported(monkeypatch):
     seen = []
     monkeypatch.setattr(rr.logger, "warning", lambda message, *a, **k: seen.append(str(message)))
