@@ -286,6 +286,7 @@ class _MTPReply:
     attempts: int = 0
     reference: float | None = None
     plain_retry_at: float = 0.0
+    plain_gap: int = 1
     copy_retry_at: float = 0.0
     copy_backoff: int = 0
     rechecked: dict[int, int] = field(default_factory = dict)
@@ -548,7 +549,7 @@ class DraftController:
 
     def _reply_stats(self) -> ReplyStats:
         stats = ReplyStats(self.draft_acceptance, self.copy_acceptance, self._base_backoff, self.seed_weight,
-                          self.reply_local_doubt)
+                          self.reply_local_doubt or self._mtp_costs is not None)
         if self._mtp_costs is not None:
             stats.mtp = _MTPReply()
         return stats
@@ -771,14 +772,14 @@ class DraftController:
     def _mtp_plain_step(self) -> float:
         return self._mtp_plain_cost.value or self._plain_step(1)
 
-    def _mtp_plain_recheck(self, room: int, rate: float) -> RoundPlan | None:
-        length = min(room, self.max_window, 4)
-        if room <= self.max_depth + 1 or length < 3:
+    def _mtp_plain_recheck(self, reply: _MTPReply, room: int, rate: float) -> RoundPlan | None:
+        if room <= self.max_depth + 1 or room < 3:
             return None
+        length = min(room, 4)
         loss = length * max(0.0, self._mtp_plain_step() - 1 / rate)
         # A stale estimate cannot veto its own refresh. Charge the measured loss after the window.
         reserve = min(loss, self.probe_every * self.explore_fraction / rate)
-        cadence = min(self.stale_after, self.probe_every * (1 if loss <= reserve else 2))
+        cadence = min(self.stale_after, self.probe_every * (1 if loss <= reserve else 2) * reply.plain_gap)
         if self.steps - self._mtp_plain_at < cadence or reserve > self._credit - self._mtp_debt:
             return None
         self._mtp_plain_at = self.steps
@@ -802,6 +803,8 @@ class DraftController:
 
         prices = {depth: _lower_quartile(window, samples) for depth, window in costs.items() if len(window) >= 2}
         expected = lambda depth: state.stats.expected(RowPlan("draft", depth))
+        # Shallower rounds never test the deeper positions, so this reply's own samples bound them.
+        upper = lambda depth: state.stats.expected(RowPlan("draft", depth), self.optimism, local_samples = True)
         credit = self._credit - self._mtp_debt
         plain_rate = 1 / self._mtp_plain_step() if 1 in self.plain_cost else 0.0
         plain_worth = plain_rate * self.plain_margin
@@ -824,10 +827,11 @@ class DraftController:
                                                       or rates[reply.depth] * (1 + self.explore_fraction / 2) >= threshold):
             best = reply.depth
         threshold = max(rates[best], plain_worth)
+        uncalibrated = self.plain_seconds() is None
         if threshold and (copies := self._winning_copy(rows, minimum_rate = threshold)):
-            if (plain_price := self.plain_cost.get(1)) and plain_price.count >= 2:
-                return self._mtp_plain_recheck(room, self.score(copies, rows)) or copies
-            return copies
+            if uncalibrated and room > self.max_depth + 1:
+                return RoundPlan("plain", min(room, 3))
+            return self._mtp_plain_recheck(reply, room, self.score(copies, rows)) or copies
         if 0 < reply.trial <= widest and reply.attempts < samples:
             self._reference = reply.reference
             return round_at(reply.trial, True)
@@ -835,16 +839,13 @@ class DraftController:
             for depth in (anchor, 1, 2):
                 if depth <= widest and depth not in prices and reply.trials.get(depth, 0) < samples:
                     return round_at(depth, True)
-        plain_price = self.plain_cost.get(1)
-        if (plain_price is None or plain_price.count < 2) and (pairs or room > self.max_depth + 1):
-            return RoundPlan("plain", min(room, self.max_window, 3))
+        if uncalibrated and (pairs or room > self.max_depth + 1):
+            return RoundPlan("plain", min(room, 3))
         if not prices or not rates[best]:
             return None
         if anchored:
             return round_at(anchor)
         incumbent = round_at(best) if best else RoundPlan("plain", min(room, self.max_window, SizedTreeBudget.PROBE_EVERY))
-        if best and (retry := self._mtp_plain_recheck(room, rates[best])):
-            return retry
 
         def affordable(depth: int, price: float) -> bool:
             loss = price - expected(depth) / rates[best]
@@ -863,8 +864,11 @@ class DraftController:
                 rivals = [depth for depth in rates if depth > best and
                           reply.rounds - reply.rechecked.get(depth, -SizedTreeBudget.PROBE_EVERY) >= SizedTreeBudget.PROBE_EVERY]
                 rival = max(rivals, key = rates.get, default = None)
-                if (rival is not None and rates[rival] * self.probe_margin >= rates[best]
-                        and affordable(rival, prices[rival])):
+                if rival is not None and rates[rival] * self.probe_margin < rates[best]:
+                    hopeful = {depth: rates[depth] * upper(depth) / expected(depth) for depth in rivals}
+                    rival = max(hopeful, key = hopeful.get)
+                    rival = rival if hopeful[rival] > rates[best] else None
+                if rival is not None and affordable(rival, prices[rival]):
                     self._reference = rates[best]
                     return round_at(rival, True)
             points = sorted(prices.items())
@@ -872,9 +876,11 @@ class DraftController:
                 if depth in prices or reply.trials.get(depth, 0) >= samples:
                     continue
                 cost = self._extrapolate(points, depth, self._VERIFY_SLOPE / plain_rate if plain_rate else 0.0)
-                if expected(depth) > cost * rates[best] * self.hysteresis and affordable(depth, cost):
+                if upper(depth) > cost * rates[best] * self.hysteresis and affordable(depth, cost):
                     self._reference = rates[best] or None
                     return round_at(depth, True)
+        if best and (retry := self._mtp_plain_recheck(reply, room, rates[best])):
+            return retry
         if state.copy_available and self.steps >= reply.copy_retry_at:
             probe, sources = self._source_probe(incumbent, [replace(state, can_draft = False)])
             if sources:
@@ -1213,6 +1219,8 @@ class DraftController:
                 if native and step_seconds is not None and math.isfinite(step_seconds) and step_seconds > 0:
                     self._mtp_plain_at = self.steps + steps
                     price = self.plain_cost.get(1)
+                    if paid and self._reference is not None:
+                        reply.plain_gap = 2 * reply.plain_gap if step_seconds * self._reference > 1 else 1
                     if self._mtp_probe_plain and price is not None and step_seconds < self._mtp_plain_step():
                         self._mtp_plain_cost = _Ema(step_seconds, price.count + 1)
                     elif self._mtp_plain_cost.count:

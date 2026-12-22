@@ -1560,6 +1560,55 @@ def test_mtp_retries_a_priced_depth_after_a_plain_run():
     assert c.plan([row]).mtp_probe
 
 
+def test_mtp_plain_rechecks_back_off_while_plain_keeps_losing():
+    c, row = _native_mtp([[0.016] * 5], depth = 1, plain = 0.020)
+    row.remaining, row.stats.draft[0], at = None, _Ema(0.999, 100), []
+    while c.steps < 2048:
+        if (plan := c.plan([row])).kind == "plain":
+            at.append(c.steps)
+            c.record_plain([row], plan.length, plan.length * 0.020, 0.020)
+        else:
+            c.record_round(plan, [row], [1], seconds = 0.016)
+            c.observe_interval(0.016)
+    gaps = [after - before for before, after in zip(at, at[1:])]
+    assert len(gaps) >= 2 and all(after > 1.5 * before for before, after in zip(gaps, gaps[1:]))
+
+
+def test_mtp_finishes_plain_calibration_before_copying():
+    c, row = _native_mtp([[0.030] * 3], depth = 1)
+    c.plain_cost[1], row.copy_available = _Ema(0.020, 1), 6
+    c.verify_cost[1] = {width: _Ema(0.012, 2) for width in range(2, 8)}
+    assert c.plan([row]) == RoundPlan("plain", 3)
+    c.record_plain([row], 3, 0.060, 0.020)
+    assert c.plan([row]).rows[0].source == "copy"
+
+
+@pytest.mark.parametrize("max_window", [1, 2])
+def test_mtp_plain_calibration_is_long_enough_to_time(max_window):
+    c, row = _native_mtp([[0.018] * 3] * 3)
+    c.max_window = max_window
+    c.plain_cost.clear()
+    assert c.plan([row]) == RoundPlan("plain", 3)
+
+
+@pytest.mark.parametrize("priced", [False, True])
+def test_mtp_retries_deeper_positions_an_earlier_load_rejected(priced):
+    c, row = _native_mtp([[0.016] * 5] + ([[0.020] * 5, [0.024] * 5] if priced else []))
+    c.draft_acceptance[:] = [_Ema(0.99, 10_000), _Ema(0.01, 10_000), _Ema(0.01, 10_000)]
+    row, used = RowState(c.new_reply()), []
+    while row.stats.tokens < 4096:
+        plan = c.plan([row])
+        if plan.kind == "plain":
+            c.record_plain([row], plan.length, plan.length * 0.014, 0.014)
+            continue
+        depth = plan.rows[0].length
+        seconds = 0.012 + 0.004 * depth
+        c.record_round(plan, [row], [depth], seconds = seconds, draft_seconds = 0.002 * depth)
+        c.observe_interval(seconds)
+        used.append(depth)
+    assert set(used[-32:]) == {3}
+
+
 def test_mtp_copy_probes_back_off_without_mutating_shared_backoff():
     c, row = _native_mtp([[0.008] * 3], depth = 1, plain = 0.020)
     c._credit, row.copy_available = 1.0, 6
