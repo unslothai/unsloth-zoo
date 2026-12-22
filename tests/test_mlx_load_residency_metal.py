@@ -1123,25 +1123,28 @@ def test_decode_fills_are_advised_past_the_small_limit_where_the_load_timed_it_f
         monkeypatch.setattr(zoo_offload, key, value)
     read, advise, in_core = zoo_offload.read_ranges, zoo_offload._advise, zoo_offload._in_core
     monkeypatch.setattr(np.random, "default_rng", lambda seed = None, rng = np.random.default_rng: rng(0))
-    # Only the slow paths move this clock; a batch's first advise after the idle sleep costs what a pool read does.
-    clock, batch = [0.0], []
-    monkeypatch.setattr(zoo_offload, "time", SimpleNamespace(perf_counter = lambda: clock[0], sleep = lambda gap: batch.append(1)))
-    slow_pool = lambda jobs: (clock.append(clock.pop() + 1), read(jobs))[1]
-    slow_first = lambda *args: (batch and (batch.clear(), clock.append(clock.pop() + 1)), advise(*args))[1]
+    # Reading this clock moves it 1 ms, as a slow path does; an advise after a gap of 5 ms or longer costs what a pool read does.
+    clock, gap = [0.0], [0]
+    tick = lambda: (gap.append(gap.pop() + 1), clock.append(clock.pop() + 0.001), clock[0])[-1]
+    monkeypatch.setattr(zoo_offload, "time", SimpleNamespace(perf_counter = tick))
+    slow_pool = lambda jobs: (clock.append(clock.pop() + 0.001), read(jobs))[1]
+    slow_first = lambda *args: (clock.append(clock.pop() + 0.001 * (gap.pop() >= 5)), gap.append(0), advise(*args))[2]
     failing = lambda jobs: (_ for _ in ()).throw(OSError(5, "Input/output error"))
     chosen = []
-    for pool, advising, cold, rows, fraction in ((slow_pool, advise, True, (1,), 1.0), (read, slow_first, True, (1,), 1.0),
+    # cold None asks the real page cache, which holds the file just written until its sampled pages are dropped.
+    for pool, advising, cold, rows, fraction in ((slow_pool, advise, None, (1,), 1.0),
+                                                 (slow_pool, advise, True, (1,), 1.0), (read, slow_first, True, (1,), 1.0),
                                                  (slow_pool, slow_first, True, (1,), 1.0), (slow_pool, advise, False, (1,), 1.0),
                                                  (slow_pool, lambda *args: False, True, (1,), 1.0),
                                                  (slow_pool, advise, True, (2,), 1.0), (failing, advise, True, (1,), 1.0),
                                                  (slow_pool, advise, True, (1,), 0.5)):
         monkeypatch.setattr(zoo_offload, "read_ranges", pool)
         monkeypatch.setattr(zoo_offload, "_advise", advising)
-        monkeypatch.setattr(zoo_offload, "_in_core", lambda mapped, row, row_bytes: not cold)
+        monkeypatch.setattr(zoo_offload, "_in_core", in_core if cold is None else lambda mapped, row, row_bytes: not cold)
         monkeypatch.setattr(zoo_offload, "_CALIBRATION_ROWS", rows)
         offload_ple(model := _lazy_copy(lambda: _holder(name, module), str(tmp_path)), str(tmp_path), fraction)
         chosen.append(_site(model, name)._advised_decode)
-    assert chosen == [True, False, False, False, False, False, False, False]
+    assert chosen == [True, True, False, False, False, False, False, False, False]
     calibrated, prefers, contract = [], zoo_offload._prefers_advised, zoo_inference._STAGED_ROWS_CONTRACT
     monkeypatch.setattr(zoo_offload, "_prefers_advised", lambda tables: calibrated.append(1) or prefers(tables))
     for env, off, staged in (("0", [], contract), ("1", [True], contract), ("1", [], {})):

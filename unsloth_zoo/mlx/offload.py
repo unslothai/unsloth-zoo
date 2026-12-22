@@ -521,6 +521,7 @@ _MAPPED_READS = 128
 _F_RDADVISE = getattr(fcntl, "F_RDADVISE", 44)  # Darwin sys/fcntl.h
 _F_RDAHEAD = getattr(fcntl, "F_RDAHEAD", 45)  # CPython exposes the Darwin constant from 3.13.
 _RADVISORY = struct.Struct("qi4x")
+_MS_INVALIDATE = 2  # Darwin sys/mman.h
 _CALIBRATION_ROWS, _CALIBRATION_WARM, _CALIBRATION_REPEATS, _CALIBRATION_GAP, _CALIBRATION_MARGIN = (64, 112), 16, 3, 0.01, 0.85
 
 
@@ -557,19 +558,29 @@ def _advise_rows(tables, found, here, planes = False):
 
 
 def _prefers_advised(tables):
-    """Whether cold rows read clearly faster advised than on the pool, each batch after a decode step's idle gap; False when too few are cold or madvise fails."""
-    # Unseeded: a fixed sample would find the pages an earlier load advised still cached, and too few cold.
+    """Whether uncached rows read clearly faster advised than on the pool, each batch after a decode step's gap; False when madvise fails."""
+    try:
+        msync = ctypes.CDLL(None).msync
+        msync.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    except (OSError, AttributeError):
+        return False
     rng, disk = np.random.default_rng(), [table for table in tables if table.rows > table.resident]
     need, picks, pages = 2 * (_CALIBRATION_REPEATS * sum(_CALIBRATION_ROWS) + _CALIBRATION_WARM), [], set()
     for _ in range(4 * need if disk else 0):
         table = disk[int(rng.integers(len(disk)))]
         field, row = table.fields[0], int(rng.integers(table.resident, table.rows))
-        page = (field.map.ctypes.data + row * field.row_bytes) // mmap.PAGESIZE
-        if page not in pages and not _in_core(field.map, row, field.row_bytes):
-            pages.add(page)
-            picks.append((field, row))
-            if len(picks) == need:
-                break
+        start = field.base + row * field.row_bytes
+        page, at = divmod(start, mmap.PAGESIZE)
+        if page in pages or at + field.row_bytes > mmap.PAGESIZE:  # a row across two pages could share one with another sample
+            continue
+        if _in_core(field.map, row, field.row_bytes):
+            msync(page * mmap.PAGESIZE, mmap.PAGESIZE, _MS_INVALIDATE)  # drops the sampled page from the page cache
+            if _in_core(field.map, row, field.row_bytes):
+                continue
+        pages.add(page)
+        picks.append((field, row))
+        if len(picks) == need:
+            break
     if len(picks) < need:
         return False
     picks, times = iter(picks), {}
@@ -593,8 +604,10 @@ def _prefers_advised(tables):
         for repeat in range(_CALIBRATION_REPEATS):
             for count in _CALIBRATION_ROWS:
                 for advised in (repeat % 2 == 0, repeat % 2 == 1):
-                    time.sleep(_CALIBRATION_GAP)
-                    start = time.perf_counter()
+                    # Asleep, an idle machine slows down and hides the difference a decoding one sees.
+                    gap = time.perf_counter() + _CALIBRATION_GAP
+                    while (start := time.perf_counter()) < gap:
+                        pass
                     if not read(advised, count):
                         return False
                     times.setdefault((advised, count), []).append(time.perf_counter() - start)
