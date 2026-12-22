@@ -13,8 +13,7 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""patch_function skips a patch whose parameters differ from the original's. transformers 5.28 renamed Gemma3RMSNorm's `x`
-to `hidden_states` and added `source_key` to HfQuantizer.get_new_dtype, so both patches were skipped without a message."""
+"""patch_function skips a patch whose parameters differ from the original's; transformers 5.28 renamed Gemma3RMSNorm's `x` to `hidden_states` and added `source_key` to HfQuantizer.get_new_dtype."""
 import inspect
 import types
 
