@@ -1288,6 +1288,22 @@ def _blend_checkpoint_routing(top_k_index, top_k_weights, index, weights):
     return weights + torch.where(same_set, delta, torch.zeros_like(delta))
 
 
+# True only around a compiled call no checkpoint will replay (moe_routing_op_unused): the trace leaves the routing op
+# out, which is the identity there. The op runs on the host, so with it a block records one CUDA graph more.
+MOE_ROUTING_OP_UNUSED = [False]
+
+
+def moe_routing_op_unused():
+    """No checkpoint frame is active for this grad-mode call, so nothing stores or replays its routing.
+    False on torch < 2.8, which cannot tell its own non-reentrant checkpoint."""
+    return (
+        torch.is_grad_enabled()
+        and hasattr(torch._C._autograd, "_top_saved_tensors_default_hooks")
+        and getattr(_GC_ROUTING_TLS, "frame", None) is None
+        and _torch_checkpoint_frame() is None
+    )
+
+
 def moe_checkpoint_routing(module, top_k_index, top_k_weights):
     """The (top-k ids, routing weights) an MoE experts call must use.
 
@@ -1298,6 +1314,8 @@ def moe_checkpoint_routing(module, top_k_index, top_k_weights):
             or not getattr(module, "training", False):
         return top_k_index, top_k_weights
     grad_mode = torch.is_grad_enabled()
+    if grad_mode and torch.compiler.is_compiling() and MOE_ROUTING_OP_UNUSED[0]:
+        return top_k_index, top_k_weights
     if not torch.compiler.is_compiling():
         frame, found = _checkpoint_route_found(top_k_index, top_k_weights, grad_mode)
         if found is None:
@@ -1319,6 +1337,8 @@ def moe_checkpoint_router_logits(module, logits):
             or not getattr(module, "training", False):
         return logits
     grad_mode = torch.is_grad_enabled()
+    if grad_mode and torch.compiler.is_compiling() and MOE_ROUTING_OP_UNUSED[0]:
+        return logits
     empty = logits.new_empty(logits.shape[:-1] + (0,))
     if not torch.compiler.is_compiling():
         _, found = _checkpoint_route_found(logits, empty, grad_mode)
