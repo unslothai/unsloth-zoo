@@ -1644,9 +1644,11 @@ def test_mtp_retries_drafts_while_copies_win():
     assert plan.rows == (RowPlan("draft", 1),) and plan.mtp_probe
 
 
-def test_mtp_times_a_backlog_before_pricing_drafts_out_of_a_plain_reply():
+@pytest.mark.parametrize("source", ["catch_up", "mtp_backlog"])
+def test_mtp_times_a_backlog_before_pricing_drafts_out_of_a_plain_reply(source):
     c, row = _native_mtp([[0.016] * 4], depth = 1, plain = 0.014)
-    row.remaining, row.catch_up, row.stats.draft[0], c._credit = None, 512, _Ema(0.1, 100), 0.1
+    row.remaining, row.stats.draft[0], c._credit = None, _Ema(0.1, 100), 0.1
+    setattr(row, source, 512)
     c.record_plain([row], 512, 512 * 0.014, 0.014)
     plan = c.plan([row])
     assert plan.rows == (RowPlan("draft", 1),) and plan.mtp_probe

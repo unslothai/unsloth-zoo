@@ -1432,8 +1432,10 @@ class DraftController:
                   for row, state in zip(plan.rows, rows) if row.source == "draft" and row.length]
         draft_rows = [state for row, state in zip(plan.rows, rows) if row.source == "draft"]
         catch_up = self._replay_pairs(draft_rows)
-        if catch_up and catch_up_seconds > 0 and (plan.split or len(rows) == 1 and rows[0].stats.mtp is not None):
-            self.catch_up_cost.update_time(catch_up_seconds / catch_up, self.cost_alpha)
+        solo = len(rows) == 1 and rows[0].stats.mtp is not None
+        replayed = rows[0].mtp_backlog if solo and rows[0].mtp_backlog is not None else catch_up
+        if replayed and catch_up_seconds > 0 and (plan.split or solo):
+            self.catch_up_cost.update_time(catch_up_seconds / replayed, self.cost_alpha)
         verify = self.verify_cost.setdefault(bucket, {}).setdefault(plan.width, _Ema())
         if plan.split:
             self._since_split = 0
