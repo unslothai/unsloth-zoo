@@ -102,7 +102,6 @@ def test_gemma4_style_adapter_reloads_in_plain_peft(tmp_path):
 
 
 def test_default_regex_target_reloads_in_plain_peft(tmp_path):
-    """get_peft_model(target_modules = None / "all-linear") stores Unsloth's regex, which also names the wrapper."""
     model, state = _unsloth_style_gemma4_adapter(tmp_path)
     path = tmp_path / "adapter_config.json"
     config = json.loads(path.read_text())
