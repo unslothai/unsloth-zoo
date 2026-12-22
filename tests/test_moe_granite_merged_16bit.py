@@ -25,9 +25,9 @@ import pytest
 os.environ.setdefault("UNSLOTH_IS_PRESENT", "1")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 transformers = pytest.importorskip("transformers")
-from packaging.version import Version
-if Version(transformers.__version__).major < 5:
-    pytest.skip("GraniteMoe has an experts module from transformers 5 on", allow_module_level = True)
+from transformers.models.granitemoe import modeling_granitemoe
+if not hasattr(modeling_granitemoe, "GraniteMoeExperts"):
+    pytest.skip(reason = "this transformers has no experts module for GraniteMoe, so there is no expert LoRA to merge", allow_module_level = True)
 
 import torch
 from peft import LoraConfig, get_peft_model
@@ -98,10 +98,37 @@ def test_one_stack_alone(tmp_path, target, moved, still):
     torch.testing.assert_close(got, want, atol = 1e-4, rtol = 0)
 
 
-def test_an_unknown_expert_layout_is_refused(tmp_path):
+def unknown_layout(tmp_path):
     _, base, model, _ = trained(tmp_path, "GraniteMoe", 48, 16, STACKS)
     (path,) = glob.glob(str(base / "*.safetensors"))
     save_file({k.replace("input_linear", "in_stack").replace("output_linear", "out_stack"): v for k, v in load_file(path).items()},
               path, metadata = {"format": "pt"})
+    return base, model
+
+
+def test_an_unknown_expert_layout_is_refused_before_any_weight_is_merged(tmp_path, monkeypatch):
+    monkeypatch.delenv("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE", raising = False)
+    base, model = unknown_layout(tmp_path)
+    merged = []
+    monkeypatch.setattr(saving_utils, "_merge_and_overwrite_lora", lambda **kwargs: merged.append(kwargs))
     with pytest.raises(saving_utils.PartialLoraMergeError, match = "4 expert stacks"):
         export(model, base, tmp_path / "merged")
+    assert not merged
+
+
+def test_an_unknown_expert_layout_can_be_written_on_request(tmp_path, monkeypatch):
+    monkeypatch.setenv("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE", "1")
+    base, model = unknown_layout(tmp_path)
+    export(model, base, tmp_path / "merged")
+    before, after = tensors(base), tensors(tmp_path / "merged")
+    q_proj, stack = "model.layers.0.self_attn.q_proj.weight", "model.layers.0.block_sparse_moe.in_stack.weight"
+    assert not torch.equal(after[q_proj], before[q_proj]) and torch.equal(after[stack], before[stack])
+
+
+def test_an_untrained_expert_lora_does_not_block_the_export(tmp_path):
+    base, model = unknown_layout(tmp_path)
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if ".experts." in name and "lora_B" in name:
+                param.zero_()
+    export(model, base, tmp_path / "merged")

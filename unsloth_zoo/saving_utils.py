@@ -2440,7 +2440,7 @@ def _resolve_moe_num_experts_with_header(prefix, resolution_stats, moe_num_exper
 
 
 # GraniteMoe (granite-4.0-h-tiny / h-small) keeps its stacks on disk as `block_sparse_moe.input_linear.weight`
-# [E, 2I, H] and `.output_linear.weight` [E, H, I]; transformers 5 loads them as block_sparse_moe.experts.
+# [E, 2I, H] and `.output_linear.weight` [E, H, I]; newer transformers 5 loads them as block_sparse_moe.experts.
 _GRANITEMOE_STACKS = {"gate_up_proj": "input_linear.weight", "down_proj": "output_linear.weight"}
 
 
@@ -7228,17 +7228,6 @@ def merge_and_overwrite_lora(
         )
     pass
 
-    _lost_experts = _unbacked_expert_loras(
-        lora_weights, safetensor_keys_seen, _base.__class__.__name__, count_packed_mxfp4 = _count_packed_mxfp4,
-    )
-    if _lost_experts:
-        raise PartialLoraMergeError(
-            f"Unsloth: the LoRA on {len(_lost_experts)} expert stacks (first: {_lost_experts[0]}) matches no tensor of "
-            "the base checkpoint, so the merged model would miss it. Save the adapter with model.save_pretrained and "
-            "please file a bug report!"
-        )
-    pass
-
     if _MOE_MERGE_STATE["fallback"] > 0:  # #5410: never claim success on a partial merge
         err = _MOE_MERGE_STATE.get("first_error") or {}
         raise RuntimeError(
@@ -8515,8 +8504,7 @@ pass
 
 
 def _unbacked_expert_loras(lora_weights, safetensor_keys_seen, model_class_name, count_packed_mxfp4 = True):
-    """Trained expert-stack LoRAs no saved tensor backs. They cancel out of the module count, so an experts layout
-    the merge does not know (GraniteMoe's) was exported untrained without an error."""
+    """Trained expert-stack LoRAs no saved tensor backs: they cancel out of the module count, so nothing else reports them."""
     converted = _convert_lora_keys_to_safetensor_format(
         lora_weights, safetensor_keys_seen, model_class_name = model_class_name,
     )
@@ -8770,6 +8758,20 @@ def _check_lora_merge_is_complete(save_directory, safetensors_list, lora_weights
             "your `transformers` version and this message. UNSLOTH_ALLOW_PARTIAL_LORA_MERGE=1 writes it anyway."
         )
         unresolved = {("", ""): dict.fromkeys(lora_keys)}
+    elif disk_keys and (lost_experts := _unbacked_expert_loras(
+        lora_weights, disk_keys, model_class_name, count_packed_mxfp4 = count_packed_mxfp4,
+    )):
+        message = (
+            f"Unsloth: Refusing to write a partially merged model: the LoRA on {len(lost_experts)} expert stacks of "
+            f"{model_class_name} (first: `{lost_experts[0]}`) has no weight in this checkpoint it can be merged into, "
+            "so the export would miss that training. "
+            + ("The checkpoint names its expert weights in a way Unsloth does not know. Please report it at "
+               "https://github.com/unslothai/unsloth-zoo/issues with your model name and `transformers` version. "
+               if count_packed_mxfp4 else
+               'save_method = "mxfp4" keeps the packed experts as they are: use save_method = "merged_16bit". ')
+            + "model.save_pretrained still saves the adapter. UNSLOTH_ALLOW_PARTIAL_LORA_MERGE=1 writes it anyway."
+        )
+        unresolved = {("", ""): dict.fromkeys(lost_experts)}
     else:
         return unresolved
     if os.environ.get("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE") == "1":
