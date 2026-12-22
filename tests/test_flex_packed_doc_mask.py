@@ -155,8 +155,7 @@ def test_random_packed_rows(patched, shape):
 
 
 def _sliced_create_block_mask(mask_mod, B, H, Q_LEN, KV_LEN, device = None, BLOCK_SIZE = 128, queries = 1024, **kwargs):
-    # create_block_mask materializes int64 B x Q x KV intermediates: 5 GB for 2 x 16384 x 16384, too much beside
-    # three xdist workers on a 16 GB runner. Its tile lists are per query tile, so build them a query slice at a time.
+    # Query slices: create_block_mask's int64 B x Q x KV intermediates (5 GB at 2 x 16384^2) overflow 16 GB shared by three xdist workers.
     parts = [
         flex.create_block_mask(lambda b, h, q, kv, start = start: mask_mod(b, h, q + start, kv), B, H,
                                min(queries, Q_LEN - start), KV_LEN, device = device, BLOCK_SIZE = BLOCK_SIZE)

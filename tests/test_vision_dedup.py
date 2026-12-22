@@ -68,8 +68,6 @@ def _batch(proc, prompts = 2):
 
 
 def _logps(model, inputs, positions = 32):
-    # Every row and position is scored, but the 262k vocab head runs over 32 positions at a time: whole-batch
-    # logits, their log-softmax and both gradients held 7 GB, too much beside three xdist workers on a 16 GB runner.
     base = model.get_base_model()
     head, hidden = base.get_output_embeddings(), []
     handle = base.model.register_forward_hook(lambda m, a, o: hidden.append(o.last_hidden_state))
@@ -169,7 +167,7 @@ def test_dropout_gate(key, monkeypatch):
     monkeypatch.setenv("UNSLOTH_GRPO_IMAGE_DEDUP_VERIFY", "0")
     before = vision_dedup.DEDUP_STATS["deduped_calls"]
     with torch.no_grad():
-        model(**inputs, logits_to_keep = 1)  # the encode count is what matters, not 262k-wide logits
+        model(**inputs, logits_to_keep = 1)
     assert vision_dedup.DEDUP_STATS["deduped_calls"] == before  # gated in train mode
     model.eval()
     with torch.no_grad():
