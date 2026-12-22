@@ -104,6 +104,38 @@ def test_dequant_export_embedding_lora(tmp_path, monkeypatch, quant_type):
         assert loader._stream_merge_source(model) is None
 
 
+@pytest.mark.parametrize("arch", ["Gemma", "Gemma2", "Gemma3", "Gemma4"])
+@pytest.mark.parametrize("tied", [True, False], ids = ["tied", "untied"])
+def test_dequant_export_scaled_vocabulary(tmp_path, monkeypatch, arch, tied):
+    import transformers
+    from unsloth_zoo.cpu import loader
+
+    text = arch if arch in ("Gemma", "Gemma2") else arch + "Text"
+    if not hasattr(transformers, text + "Config"):
+        pytest.skip(f"this transformers has no {arch}")
+    monkeypatch.setattr(transformers, arch + "Config", getattr(transformers, text + "Config"), raising = False)
+    _base(tmp_path / "base", arch, tied = tied, head_dim = 32)
+    model, tokenizer = _qlora(tmp_path / "base", "nf4", add_tokens = True)
+    inputs = model.get_input_embeddings()
+    with torch.no_grad():
+        inputs.weight[256:].add_(1)
+    ids = torch.tensor([[4, 256, 257, 9]])
+    with torch.no_grad():
+        expected = model.eval()(input_ids = ids).logits
+    monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
+    out = tmp_path / "merged"
+    model.save_pretrained_merged(str(out), tokenizer, dtype = torch.float32, max_shard_size = "64KB")
+    dense = transformers.AutoModelForCausalLM.from_pretrained(str(out), local_files_only = True, dtype = torch.float32)
+    assert torch.equal(dense.get_input_embeddings().weight, inputs.weight)
+    assert torch.equal(dense.get_output_embeddings().weight, model.get_output_embeddings().weight)
+    with torch.no_grad():
+        torch.testing.assert_close(dense(input_ids = ids).logits, expected, atol = 1e-4, rtol = 1e-4)
+    table = inputs.modules_to_save["default"]
+    if type(table) is not torch.nn.Embedding:
+        table.register_buffer("extra_state", torch.tensor(1.0))
+        assert loader._stream_merge_source(model) is None
+
+
 def test_dequant_export_checkpoint_rename(tmp_path, monkeypatch):
     from transformers import AutoModelForCausalLM
 

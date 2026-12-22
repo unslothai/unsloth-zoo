@@ -3331,6 +3331,17 @@ class _TokenTableSource:
         return True
 
 
+def _is_word_table(table, original):
+    """nn.Embedding, or the scaled one of Gemma and others: it saves the raw weight, the config gives the scale back."""
+    kind = type(table)
+    if kind is torch.nn.Embedding:
+        return True
+    return (kind is type(original) and issubclass(kind, torch.nn.Embedding) and not table._modules
+            and kind.__module__.startswith("transformers.models.") and kind.__name__.endswith("ScaledWordEmbedding")
+            and table.weight.shape == original.weight.shape
+            and torch.equal(*(torch.as_tensor(getattr(m, "embed_scale", 1.0)) for m in (table, original))))
+
+
 def _cpu_saved_classifier_fields(table, original):
     if type(table) is not type(original) or not type(table).__module__.startswith("transformers.models."):
         return ()
@@ -3499,7 +3510,7 @@ def _stream_merge_source(model, table_keys = None, token_tables = None, expert_a
                           and (table.bias is None) == (module.original_module.bias is None))
             nested = _cpu_saved_classifier_fields(table, original) if score_head and not head else ()
             if not (norm or layer_norm or head or projection or nested
-                    or (module is hf.get_input_embeddings() and type(table) is torch.nn.Embedding)):
+                    or (module is hf.get_input_embeddings() and _is_word_table(table, original))):
                 return None
             if projection or nested:
                 projection_storage.update(p.untyped_storage().data_ptr() for m in (original, table) for p in m.parameters())
