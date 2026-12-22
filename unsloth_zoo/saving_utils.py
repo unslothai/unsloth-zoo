@@ -1368,9 +1368,7 @@ def _apply_vocab_override(W, vocab_overrides, lora_key, lora_stats):
 pass
 
 def _expert_lora(lora_weights, prefix, down):
-    """(key, stats) of the LoRA on a fused expert stack, down_proj or gate_up_proj, else (None, None). PEFT nests one
-    wrapper per trained parameter: with both, down_proj is on `experts` and gate_up_proj on its .base_layer, but a
-    lone gate_up_proj is on `experts` too, told apart by the parameter it wraps."""
+    """(key, stats) of the down_proj or gate_up_proj LoRA on a fused expert stack, else (None, None); a lone gate_up_proj also sits on `experts`, so parameter_name tells them apart."""
     inner = prefix + ".base_layer"
     usual, other, leaf = (prefix, inner, ".down_proj") if down else (inner, prefix, ".gate_up_proj")
     for key in (usual, other, prefix + leaf):

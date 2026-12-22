@@ -123,7 +123,6 @@ def test_up_only_expert_lora_lands_on_up_proj_not_down_proj(tmp_path):
 @pytest.mark.parametrize("gated", (True, False), ids = ("gated", "ungated"))
 @pytest.mark.parametrize("wrapped", (("up",), ("down",), ("up", "down")), ids = "+".join)
 def test_expert_lora_lands_on_the_parameter_it_wraps(tmp_path, legacy, gated, wrapped):
-    """Down_proj took the LoRA of a lone gate_up_proj wrapper: a refused merge, or wrong weights on ungated experts."""
     from collections import defaultdict
     from safetensors.torch import load_file, save_file
 
@@ -138,7 +137,7 @@ def test_expert_lora_lands_on_the_parameter_it_wraps(tmp_path, legacy, gated, wr
               metadata = {"format": "pt"})
     expected = {k: W.clone() for k, W in base.items()}
     lora = defaultdict(lambda: LoraStats(None, None, None, 0))
-    for depth, part in enumerate(reversed(wrapped)):  # down_proj is the outer wrapper
+    for depth, part in enumerate(reversed(wrapped)):
         rows, cols = (H, I) if part == "down" else (2 * I if gated else I, H)
         A, B = torch.randn(E * r, cols), torch.randn(rows, E * r)
         name = "down_proj" if part == "down" else "gate_up_proj" if gated else "up_proj"
@@ -156,7 +155,7 @@ def test_expert_lora_lands_on_the_parameter_it_wraps(tmp_path, legacy, gated, wr
         save_directory = str(tmp_path), filename = "model.safetensors", lora_weights = lora,
         output_dtype = torch.float32, model_class_name = "Qwen3MoeForCausalLM",
     )
-    assert SU._MOE_MERGE_STATE["fallback"] == 0  # the export raises on any
+    assert SU._MOE_MERGE_STATE["fallback"] == 0
     merged = load_file(str(shard))
     for (e, role), W in expected.items():
         torch.testing.assert_close(merged[f"{disk}.{e}.{names[role]}.weight"], W, atol = 1e-4, rtol = 1e-4)
