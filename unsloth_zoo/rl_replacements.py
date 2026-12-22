@@ -4945,7 +4945,7 @@ def grpo_accumulated_loss(
         from unsloth_zoo.rl_replacements import (
             chunked_hidden_states_selective_log_softmax_recompute as chunked_hidden_states_selective_log_softmax,
         )
-    # Adaptive entropy control (TRL use_adaptive_entropy): the bonus stays on, with the coefficient TRL would apply.
+    # Adaptive entropy control (TRL use_adaptive_entropy): apply the coefficient from the previous window.
     _entropy_quantile = getattr(trainer.args, "top_entropy_quantile", 1.0)
     _entropy_mask_on = (
         _entropy_quantile is not None and _entropy_quantile < 1.0
@@ -4956,8 +4956,9 @@ def grpo_accumulated_loss(
     if _adaptive_entropy:
         from unsloth_zoo.rl_replacements import grpo_adaptive_entropy_coef as _grpo_adaptive_entropy_coef
         _entropy_coef = _grpo_adaptive_entropy_coef(trainer)
-    _entropy_bonus_on = _entropy_coef != 0.0 or _adaptive_entropy
-    _need_entropy = _entropy_mask_on or _entropy_bonus_on
+    # A gated-off bonus still needs an entropy measurement, but not its backward pass.
+    _entropy_bonus_on = _entropy_coef != 0.0
+    _need_entropy = _entropy_mask_on or _entropy_bonus_on or _adaptive_entropy
     if _need_entropy:
         from unsloth_zoo.rl_replacements import (
             chunked_hidden_states_selective_log_softmax_recompute as _entropy_log_softmax,
@@ -5631,7 +5632,7 @@ def grpo_accumulated_loss(
         _fused_route = _grpo_fused_route_ok(
             kwargs, entropy_mask_on = _entropy_mask_on, rollout_logps_as_old = _rollout_logps_as_old,
             support_kwargs = _support_kwargs, pixel_values = pixel_values, zero3_head = _zero3_head, lm_head = lm_head,
-            entropy_bonus_on = _entropy_bonus_on,
+            entropy_bonus_on = _entropy_bonus_on or _adaptive_entropy,
             # A GradScaler backed off below 2^7 counts as unscaled: the op's float16 gradients lose to the log-prob op
             # there (fp64 check: 7.6e-2 vs 2.6e-2 relative grad error at scale 1, level from 128 up).
             fp16_unscaled = (
@@ -5674,7 +5675,7 @@ def grpo_accumulated_loss(
                 # Recomputed in backward: autograd would keep two fp32 [rows, V] tensors for the bonus gradient.
                 from unsloth_zoo.rl_replacements import grpo_raw_logits_entropy
                 return grpo_raw_logits_entropy(logits, temperature)
-            # Mask only (top_entropy_quantile): TRL scores entropies under no_grad, so no graph is kept.
+            # A quantile mask or controller measurement needs no entropy graph.
             from unsloth_zoo.rl_replacements import grpo_raw_entropy_rows
             with torch.no_grad():
                 out = grpo_raw_entropy_rows(logits.reshape(-1, logits.shape[-1]), temperature)[0]
@@ -6800,7 +6801,8 @@ def grpo_accumulated_loss(
         if _fused_items:
             from unsloth_zoo.rl_replacements import grpo_fused_policy_loss as _grpo_fused_policy_loss
             _fused_ent_w = None
-            if _entropy_bonus_on:
+            # The fused op returns controller measurements only when given entropy weights.
+            if _entropy_bonus_on or _adaptive_entropy:
                 _fused_ent_w = _grpo_entropy_bonus_weights(
                     completion_mask, None, _entropy_coef, kwargs, training = _training,
                 )
@@ -6822,7 +6824,7 @@ def grpo_accumulated_loss(
             if not _fused_done:
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
-                new_logprobs, new_entropies = _score_deferred(_fused_items, _entropy_bonus_on)
+                new_logprobs, new_entropies = _score_deferred(_fused_items, _need_entropy)
             _fused_items = _fused_ent_w = None
         if _adaptive_entropy and _training and new_entropies is not None and new_entropies.shape == completion_mask.shape:
             from unsloth_zoo.rl_replacements import grpo_adaptive_entropy_update as _grpo_adaptive_entropy_update
