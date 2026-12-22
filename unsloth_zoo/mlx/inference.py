@@ -6480,6 +6480,378 @@ def fused_residual_norm_handoff(model, *, _modules = None):
                 if base is not None and getattr(type(module), "_unsloth_residual_norm_base", None) is base:
                     module.__class__ = base
 
+
+# mlx-vlm's Muse Glimmer decoder layers. mx.compile splits their fp32 chains at every materialized intermediate,
+# reduction and concatenation; the chains below run the same operations on the same dtypes in fewer launches.
+_CENTERED_HELPERS = {"_centered_rms_norm": "8e171d4e7bb37b2f", "_prepare_mlp_input": "b036724984ca77f8",
+                     "_finish_mlp": "fa201d204bbc6cc9"}
+_GATED_ATTENTION_CALLS = ("eeccac5059960a38", "a86a033d416f6010")   # without and with mlx-vlm PR 3022's verify_block
+_EAGER_ROPE_BODIES = {"__call__": "e412913318a32838", "_compiled_eager_rope": "cd827c45062283c9",
+                      "_eager_rope_angles": "25625f0778d04e3e", "_eager_rope_apply": "570c9438c0d5dc30",
+                      "_eager_rope_rotate": "61faf7fa6fd9da7f"}
+_CENTERED_LOCK = RLock()
+_CENTERED_VERDICTS = {}
+_EAGER_ROPE_PINS = {}
+_CENTERED_NATIVE = local()   # set while a module runs natively, so every module inside it does too
+
+
+def _pinned_body(function, accepted):
+    accepted = (accepted,) if isinstance(accepted, str) else accepted
+    try:
+        return (not hasattr(function, "__wrapped__") and _ast_fingerprint(function) in accepted
+                and all(function.__globals__.get(alias, module) is module for alias, module in _ALIASES))
+    except (OSError, TypeError, SyntaxError, AttributeError):
+        return False
+
+
+def _pins_of(base, call, extra = ()):
+    """Bindings of the class's call, each global its body reads, and `extra`: what the fused path stands in for."""
+    namespace = call.__globals__
+    names = {name for name in call.__code__.co_names if name in namespace} | {"mx", *extra}
+    return ((vars(base), "__call__", call), *((namespace, name, namespace.get(name)) for name in sorted(names)))
+
+
+def _pinned(bindings):
+    # A function's __code__ can be replaced in place without rebinding it.
+    return bindings, tuple((f, f.__code__) for _, _, f in bindings if isinstance(f, FunctionType))
+
+
+def _holds(pinned):
+    bindings, codes = pinned
+    if not _bindings_intact(bindings):
+        return False
+    for function, code in codes:
+        if function.__code__ is not code:
+            return False
+    return True
+
+
+def _run_native(base, module, args, kwargs):
+    depth = getattr(_CENTERED_NATIVE, "depth", 0)
+    _CENTERED_NATIVE.depth = depth + 1
+    try:
+        return base.__call__(module, *args, **kwargs)   # looked up now, so a wrapper installed since is honored
+    finally:
+        _CENTERED_NATIVE.depth = depth
+
+
+def _same_bits(pairs):
+    return all(a.dtype == b.dtype and a.shape == b.shape and mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item()
+               for a, b in pairs)
+
+
+@mx.compile
+def _centered_square(x):
+    return mx.square(x.astype(mx.float32))
+
+
+def _centered_tail_body(x, total, weight, eps, inverse):
+    # mx.mean multiplies the sum by float32(1 / n).
+    y = x.astype(mx.float32) * mx.rsqrt(total * inverse + eps)
+    return (y * (1.0 + weight.astype(mx.float32))).astype(x.dtype)
+
+
+_centered_tail = mx.compile(_centered_tail_body)
+
+
+@mx.compile
+def _centered_add_square(residual, x, total, weight, eps, inverse):
+    h = residual + _centered_tail_body(x, total, weight, eps, inverse)
+    return h, mx.square(h.astype(mx.float32))
+
+
+@mx.compile
+def _centered_add(residual, x, total, weight, eps, inverse):
+    return residual + _centered_tail_body(x, total, weight, eps, inverse)
+
+
+def _row_sum(x):
+    return mx.sum(x, axis = -1, keepdims = True)
+
+
+def _centered_norm(x, weight, eps):
+    return _centered_tail(x, _row_sum(_centered_square(x)), weight, eps, 1.0 / x.shape[-1])
+
+
+def _centered_mlp_input(residual, attention, post_weight, pre_weight, post_eps, pre_eps):
+    inverse = 1.0 / attention.shape[-1]
+    h, square = _centered_add_square(residual, attention, _row_sum(_centered_square(attention)), post_weight, post_eps, inverse)
+    return h, _centered_tail(h, _row_sum(square), pre_weight, pre_eps, inverse)
+
+
+def _centered_finish(residual, output, weight, eps):
+    return _centered_add(residual, output, _row_sum(_centered_square(output)), weight, eps, 1.0 / output.shape[-1])
+
+
+_CENTERED_FUSED = {"_centered_rms_norm": (_centered_norm, 0), "_prepare_mlp_input": (_centered_mlp_input, 1),
+                   "_finish_mlp": (_centered_finish, 1)}
+
+
+def _centered_verified(dtype, width, natives):
+    key = (dtype, width, natives)
+    verdict = _CENTERED_VERDICTS.get(key)
+    if verdict is None:
+        norm, prepare, finish = natives
+        with _CENTERED_LOCK:
+            _staged_ready()
+            keys = mx.random.split(mx.random.key(width), 5)
+            w1, w2 = ((mx.random.normal((width,), key = k) * 0.5).astype(dtype) for k in keys[3:5])
+            pairs = []
+            for shape in ((1, 1, width), (2, 9, width)):
+                x, r, m = ((mx.random.normal(shape, key = k) * 4).astype(dtype) for k in keys[:3])
+                pairs += [(_centered_norm(x, w1, 1e-5), norm(x, w1, 1e-5)),
+                          *zip(_centered_mlp_input(r, x, w1, w2, 1e-8, 1e-5), prepare(r, x, w1, w2, 1e-8, 1e-5)),
+                          (_centered_finish(r, m, w2, 1e-8), finish(r, m, w2, 1e-8))]
+            try:
+                verdict = _settled(_same_bits(pairs))
+            except (RuntimeError, ValueError) as error:
+                _unless_failed_buffer(error)
+                return False   # inside a function transformation, which cannot evaluate; checked later
+            _CENTERED_VERDICTS[key] = verdict
+        if not verdict:
+            logger.warning("the fused centered RMS norms differ from the native ones for %s rows of %d; "
+                           "the native norms stay in use", dtype, width)
+    return verdict
+
+
+def _centered_route(native, fused, position, natives):
+    def route(*args, **kwargs):
+        x = args[position] if len(args) > position else None
+        if (not kwargs and isinstance(x, mx.array) and x.ndim and x.shape[-1] and mx.default_device() == mx.gpu
+                and _centered_verified(x.dtype, x.shape[-1], natives)):
+            return fused(*args)
+        return native(*args, **kwargs)
+    return route
+
+
+def _centered_natives(namespace):
+    natives = tuple(namespace.get(name) for name in _CENTERED_HELPERS)
+    return natives if all(_pinned_body(f, _CENTERED_HELPERS[n]) for n, f in zip(_CENTERED_HELPERS, natives)) else None
+
+
+@functools.cache
+def _centered_routed_class(base):
+    """`base` with its call's centered-norm helpers routed to the fused chains, or None."""
+    call = vars(base).get("__call__")
+    if not isinstance(call, FunctionType) or call.__closure__ or hasattr(call, "__wrapped__"):
+        return None
+    namespace = call.__globals__
+    natives = _centered_natives(namespace)
+    names = [name for name in call.__code__.co_names if name in _CENTERED_HELPERS]
+    if natives is None or not names:
+        return None
+    current = dict(zip(_CENTERED_HELPERS, natives))
+    routes = {name: _centered_route(current[name], *_CENTERED_FUSED[name], natives) for name in names}
+    routed = FunctionType(call.__code__, {**namespace, **routes}, call.__name__, call.__defaults__, call.__closure__)
+    routed.__kwdefaults__ = call.__kwdefaults__
+    # The routed copy holds today's globals, so it runs only while all of them are still bound.
+    pins = _pinned(_pins_of(base, call, _CENTERED_HELPERS))
+    params = call.__code__.co_varnames[1:call.__code__.co_argcount]
+    verify_at = params.index("verify_block") if "verify_block" in params else len(params)
+
+    def invoke(self, *args, **kwargs):
+        if (self.training or getattr(_CENTERED_NATIVE, "depth", 0) or kwargs.get("verify_block")
+                or len(args) > verify_at and args[verify_at] or not _holds(pins)):
+            return _run_native(base, self, args, kwargs)
+        return routed(self, *args, **kwargs)
+
+    return type(f"_Centered{base.__name__}", (base,), {"__call__": invoke, "_unsloth_centered_native": base})
+
+
+def _rope_tables_body(offset, frequencies, scale, length, dtype):
+    # EagerRoPE's angles and dtype rounding, as (batch, 1, length, half, frequency); the sine carries the rotation's sign.
+    dtype = getattr(mx, dtype)
+    positions = mx.arange(length, dtype = mx.float32).reshape(1, 1, length, 1, 1) + offset.reshape(-1, 1, 1, 1, 1)
+    angles = positions * scale * frequencies
+    sin = mx.sin(angles).astype(dtype) * mx.array([-1.0, 1.0], dtype = dtype).reshape(2, 1)
+    return mx.broadcast_to(mx.cos(angles).astype(dtype), sin.shape), sin
+
+
+_rope_tables = mx.compile(_rope_tables_body)
+
+
+def _scaled_rope_body(x, cos, sin, factor):
+    # x (batch, length, heads, dim) -> (batch, heads, length, dim); a rescale before RoPE commutes with the half swap.
+    b, length, heads, dim = x.shape
+    halves = x.reshape(b, length, heads, 2, dim // 2).transpose(0, 2, 1, 3, 4)
+    swapped = halves[..., ::-1, :]
+    if factor is not None:
+        halves, swapped = ((h.astype(mx.float32) * factor).astype(x.dtype) for h in (halves, swapped))
+    return (halves * cos + swapped * sin).reshape(b, heads, length, dim)
+
+
+_scaled_rope = mx.compile(_scaled_rope_body)
+
+
+@mx.compile
+def _query_scale(x, factor):
+    return (x.astype(mx.float32) * factor).astype(x.dtype)
+
+
+@mx.compile
+def _attention_gate(output, gate):
+    return output * mx.sigmoid(gate)
+
+
+def _eager_rope_pins(cls):
+    cached = _EAGER_ROPE_PINS.get(cls)
+    if cached is not None:
+        return cached
+    call = vars(cls).get("__call__")
+    if not _pinned_body(call, _EAGER_ROPE_BODIES["__call__"]):
+        return None
+    pins = list(_pins_of(cls, call))
+    for owner, name in (("__call__", "_compiled_eager_rope"), ("_compiled_eager_rope", "_eager_rope_angles"),
+                        ("_compiled_eager_rope", "_eager_rope_apply"), ("_eager_rope_apply", "_eager_rope_rotate")):
+        namespace = getattr(next(value for _, n, value in pins if n == owner), "__globals__", {})
+        if not _pinned_body(namespace.get(name), _EAGER_ROPE_BODIES[name]):
+            return None
+        pins += [(namespace, name, namespace[name]), (namespace, "mx", namespace.get("mx"))]
+    pinned = _pinned(tuple({(id(mapping), name): (mapping, name, value) for mapping, name, value in pins}.values()))
+    return _EAGER_ROPE_PINS.setdefault(cls, pinned)
+
+
+def _gated_prologue_verified(layer, dtype, rope):
+    factor = layer.qk_scale_factor
+    key = (dtype, layer.n_heads, layer.n_kv_heads, layer.head_dim, factor,
+           None if rope is None else (type(rope), rope.base, rope.scale))
+    verdict = _CENTERED_VERDICTS.get(key)
+    if verdict is None:
+        with _CENTERED_LOCK:
+            _staged_ready()
+            keys = mx.random.split(mx.random.key(layer.head_dim), 4)
+            pairs = []
+            for batch, length, offset in ((1, 1, 70000), (2, 9, mx.array([2047, 70000])), (3, 4, 5)):
+                q, k = ((mx.random.normal((batch, length, heads, layer.head_dim), key = k) * 3).astype(dtype)
+                        for k, heads in zip(keys, (layer.n_heads, layer.n_kv_heads)))
+                out, gate = ((mx.random.normal((batch, length, layer.n_heads * layer.head_dim), key = k) * 4).astype(dtype)
+                             for k in keys[2:])
+                native_q = (q.astype(mx.float32) * factor).astype(dtype).transpose(0, 2, 1, 3)
+                pairs += [(_attention_gate(out, gate), out * mx.sigmoid(gate)),
+                          (_query_scale(q, factor).transpose(0, 2, 1, 3), native_q)]
+                if rope is not None:
+                    cos, sin = _rope_tables(mx.array(offset, dtype = mx.float32), rope._frequencies, rope._scale, length,
+                                            _dtype_name(dtype))
+                    pairs += [(_scaled_rope(q, cos, sin, factor), rope(native_q, offset = offset)),
+                              (_scaled_rope(k, cos, sin, None), rope(k.transpose(0, 2, 1, 3), offset = offset))]
+            try:
+                verdict = _settled(_same_bits(pairs))
+            except (RuntimeError, ValueError) as error:
+                _unless_failed_buffer(error)
+                return False   # inside a function transformation, which cannot evaluate; checked later
+            _CENTERED_VERDICTS[key] = verdict
+        if not verdict:
+            logger.warning("the fused attention prologue differs from the native one for %s; the native attention "
+                           "stays in use", key)
+    return verdict
+
+
+@functools.cache
+def _dtype_name(dtype):
+    return str(dtype).rsplit(".", 1)[-1]
+
+
+def _gated_prologue(layer, queries, keys, rope, offset):
+    """The native body's rescaled, rotated (batch, heads, length, dim) queries and keys."""
+    if rope is None or offset.ndim > 1:   # an offset of no cache's shape goes to the native RoPE as is
+        queries, keys = _query_scale(queries, layer.qk_scale_factor).transpose(0, 2, 1, 3), keys.transpose(0, 2, 1, 3)
+        return (queries, keys) if rope is None else (rope(queries, offset = offset), rope(keys, offset = offset))
+    cos, sin = _rope_tables(offset, rope._frequencies, rope._scale, queries.shape[1], _dtype_name(queries.dtype))
+    return _scaled_rope(queries, cos, sin, layer.qk_scale_factor), _scaled_rope(keys, cos, sin, None)
+
+
+@functools.cache
+def _gated_attention_class(base):
+    """`base` with the query rescale, RoPE and output gate each in one launch, or None if its call is not pinned."""
+    call = vars(base).get("__call__")
+    if not isinstance(call, FunctionType) or not _pinned_body(call, _GATED_ATTENTION_CALLS):
+        return None
+    pins = _pinned(_pins_of(base, call))
+    attend = call.__globals__.get("scaled_dot_product_attention")
+    params = call.__code__.co_varnames[1:call.__code__.co_argcount]
+    allowed = frozenset(params)
+    keywords = allowed - {params[0]}
+
+    def invoke(self, *args, **kwargs):
+        if len(args) == 1 and kwargs.keys() <= keywords:
+            x, mask, cache, verify = args[0], kwargs.get("mask"), kwargs.get("cache"), kwargs.get("verify_block")
+        else:
+            bound = dict(zip(params, args))
+            bound.update(kwargs)
+            if len(bound) != len(args) + len(kwargs) or not bound.keys() <= allowed:
+                return _run_native(base, self, args, kwargs)
+            x, mask, cache, verify = bound.get("x"), bound.get("mask"), bound.get("cache"), bound.get("verify_block")
+        # Every decision that can hand the call to stock comes before the projections and the cache read.
+        if (verify or getattr(_CENTERED_NATIVE, "depth", 0) or not _holds(pins) or self.training
+                or not isinstance(x, mx.array) or x.ndim != 3 or mx.default_device() != mx.gpu):
+            return _run_native(base, self, args, kwargs)
+        rope = self.rope if self.use_rope else None
+        rope_pins = None if rope is None else _eager_rope_pins(type(rope))
+        head_dim, dtype = self.head_dim, x.dtype
+        if (not isinstance(self.qk_scale_factor, (int, float))
+                or rope is not None and not (rope_pins and _holds(rope_pins) and not rope.traditional and head_dim % 2 == 0
+                                             and rope._frequencies.shape == (head_dim // 2,))
+                or not _gated_prologue_verified(self, dtype, rope)):
+            return _run_native(base, self, args, kwargs)
+        batch, length, _ = x.shape
+        queries = self.qk_norm(self.q_proj(x).reshape(batch, length, self.n_heads, head_dim))
+        keys = self.qk_norm(self.k_proj(x).reshape(batch, length, self.n_kv_heads, head_dim))
+        values = self.v_proj(x).reshape(batch, length, self.n_kv_heads, head_dim).transpose(0, 2, 1, 3)
+        if queries.dtype != dtype or keys.dtype != dtype:   # unverified dtype
+            return _run_native(base, self, args, kwargs)
+        # Read once, where stock reads it.
+        offset = None if rope is None else mx.array(0 if cache is None else cache.offset, dtype = mx.float32)
+        queries, keys = _gated_prologue(self, queries, keys, rope, offset)
+        if cache is not None:
+            keys, values = cache.update_and_fetch(keys, values)
+        output = attend(queries, keys, values, cache = cache, scale = self.scale, mask = mask)
+        output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
+        gate = self.gate_proj(x)
+        if output.dtype == gate.dtype == dtype:
+            return self.o_proj(_attention_gate(output, gate))
+        return self.o_proj(output * mx.sigmoid(gate))
+
+    return type(f"_Centered{base.__name__}", (base,), {"__call__": invoke, "_unsloth_centered_native": base})
+
+
+@contextmanager
+def fused_centered_decoder(model, *, _modules = None):
+    """Run the norm, query rescale, RoPE and output gate chains of Muse Glimmer decoder layers in fewer launches.
+
+    Layers match by the pinned bodies they run, and each chain must equal the native one bit for bit on first use per
+    dtype and shape. Training, distributed models, `verify_block` forwards and any call after a reproduced method or
+    helper is rebound run natively. `UNSLOTH_MLX_CENTERED_DECODER=0` turns it off.
+    """
+    changed = []
+    try:
+        with _CENTERED_LOCK:
+            if (os.environ.get("UNSLOTH_MLX_CENTERED_DECODER", "1") != "0"
+                    and not getattr(model, "_unsloth_mlx_distributed_parallel_mode", None)):
+                for _, module in _fusion_modules(model, _modules):
+                    if not isinstance(module, nn.Module) or module.training:
+                        continue
+                    if getattr(type(module), "_unsloth_centered_native", None) is not None:
+                        module._unsloth_centered_scopes += 1
+                        changed.append(module)
+                        continue
+                    patched = _gated_attention_class(type(module)) or _centered_routed_class(type(module))
+                    if patched is not None:
+                        module.__class__ = patched
+                        module._unsloth_centered_scopes = 1
+                        changed.append(module)
+        yield model
+    finally:
+        with _CENTERED_LOCK:
+            for module in reversed(changed):
+                scopes = module.__dict__.get("_unsloth_centered_scopes", 0)
+                if scopes > 1:
+                    module._unsloth_centered_scopes = scopes - 1
+                    continue
+                module.__dict__.pop("_unsloth_centered_scopes", None)
+                native = getattr(type(module), "_unsloth_centered_native", None)
+                if native is not None:
+                    module.__class__ = native
+
 _QWEN_ROUTING, _GEMMA_ROUTING = 0, 1  # kernel MODE
 
 # The kernel emulates the chain's rounding: softmax partials and reciprocal, stable tie order,
@@ -24393,6 +24765,7 @@ INFERENCE_SCOPES = [
     InferenceScope(fused_moe_gate_up),
     InferenceScope(fused_decode_conv_silu),
     InferenceScope(fused_residual_norm),
+    InferenceScope(fused_centered_decoder),
     InferenceScope(fused_moe_router),
     InferenceScope(fused_moe_routed_experts),
     InferenceScope(nax_quantized_linear, int8_prefill = True),
