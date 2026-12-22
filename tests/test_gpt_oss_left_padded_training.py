@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""gpt-oss in train() must not attend to padding that precedes real tokens (RLOO, SDFT left-pad prompts), and must keep
-dropping the mask for right-padded batches (SFT, DPO, GRPO). CPU only."""
-
 import importlib
 import sys
 
@@ -34,7 +31,7 @@ def backbone(monkeypatch):
     monkeypatch.setenv("UNSLOTH_MODEL_NAME", "unsloth/gpt-oss-20b")
     monkeypatch.setattr(torch, "compile", lambda model = None, *a, **k: (lambda f: f) if model is None else model)
     if not torch.cuda.is_available():
-        # The flex attention module reads a device's VRAM at import: load it again with one stub device.
+        # flex_attention reads a device's VRAM at import: reload it with one stub device.
         monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
         monkeypatch.setattr(unsloth_zoo, "flex_attention", None, raising = False)
         for name in [n for n in sys.modules if n.startswith("unsloth_zoo.flex_attention")]:
@@ -79,9 +76,9 @@ def _layer_masks(model):
 
 
 @pytest.mark.parametrize("spans, kept", [
-    ([(0, 10), (6, 10)], True),    # left padding
-    ([(0, 7), (5, 10)], True),     # left-padded prompt and right-padded completion
-    ([(0, 10), (0, 6)], False),    # right padding
+    ([(0, 10), (6, 10)], True),
+    ([(0, 7), (5, 10)], True),
+    ([(0, 10), (0, 6)], False),
     ([(0, 10), (0, 10)], False),
 ])
 @torch.no_grad()

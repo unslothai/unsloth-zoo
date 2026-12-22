@@ -4355,8 +4355,7 @@ def patch_GptOssModel():
                 hidden_states = rms_layernorm_forward(self.norm, hidden_states)
         else:
             # Dropping the mask keeps the shared causal BlockMask and avoids an
-            # O(seq_len^2) dense one. Not when a pad precedes a real token (RLOO and other
-            # left-padded prompts): the sink attention must mask it.
+            # O(seq_len^2) dense one. Not when a pad precedes a real token: the sink attention must mask it.
             if (
                 self.training
                 and _GPT_OSS_FLEX_SINK_ATTENTION_INSTALLED

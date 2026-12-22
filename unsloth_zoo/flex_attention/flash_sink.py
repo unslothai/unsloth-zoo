@@ -245,8 +245,7 @@ _MASK_STATS = [None, -1, None]
 
 
 def _mask_stats(attention_mask):
-    """(shortest, longest, most real-token runs, most pad-to-token steps) over the rows of a 2D mask: one host read per
-    mask, shared by the model forward's mask drop and the packed layout below."""
+    """(shortest, longest, most real-token runs, most pad-to-token steps) of a 2D mask's rows, from one host read."""
     # Inference tensors have no version counter.
     cacheable = not attention_mask.is_inference()
     if cacheable:
@@ -267,10 +266,9 @@ def _mask_stats(attention_mask):
 
 @torch.compiler.disable
 def has_padding_before_tokens(attention_mask, device):
-    """True if a causal forward needs this 2D mask: a pad precedes a real token, so real tokens would attend to it."""
     if not isinstance(attention_mask, torch.Tensor) or attention_mask.dim() != 2 or attention_mask.numel() == 0:
         return False
-    # A CUDA graph cannot read the mask on the host, nor may it replay one batch's answer: keep the mask, as below.
+    # Off the default stream (e.g. graph capture) the host can't read the mask, and a replay reuses one answer: keep it.
     if _off_default_stream(device):
         return True
     return _mask_stats(attention_mask)[3] > 0
