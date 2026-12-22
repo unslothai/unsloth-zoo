@@ -1162,6 +1162,9 @@ def test_cpu_sentencepiece_reused_folder_and_foreign_base(monkeypatch, tmp_path)
     first_tokenizer.name_or_path = "org/first"
     loader.save_pretrained_merged(model, out, first_tokenizer)
     assert saved() is None
+    model._unsloth_tokenizer_base_source = (str(tmp_path / "first"), {})
+    loader.save_pretrained_merged(model, out, first_tokenizer)
+    assert saved() == first
 
 
 def test_cpu_sentencepiece_base_must_cover_an_extended_vocabulary(monkeypatch, tmp_path):

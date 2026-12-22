@@ -6064,11 +6064,22 @@ def preserve_sentencepiece_tokenizer_assets(tokenizer, directory, *, token = Non
             backend = getattr(getattr(tokenizer, "backend_tokenizer", None), "model", None)
             sentencepiece = bool(getattr(backend, "byte_fallback", False))
             options = getattr(tokenizer, "_unsloth_tokenizer_source_kwargs", {})
-            path = _find_tokenizer_model(getattr(tokenizer, "name_or_path", None), options, token, sentencepiece)
-            if path is None and base_source is not None and sentencepiece:
-                path = _find_tokenizer_model(*base_source, token, sentencepiece)
-            if path is not None and not _tokenizer_model_differs(path, tokenizer):
-                _atomic_write_bytes(model, path.read_bytes())
+            sources = [(getattr(tokenizer, "name_or_path", None), options)]
+            if base_source is not None and sentencepiece:
+                sources.append(base_source)
+            error = None
+            for source in sources:
+                try:
+                    path = _find_tokenizer_model(*source, token, sentencepiece)
+                except Exception as exc:
+                    error = exc
+                    continue
+                if path is not None and not _tokenizer_model_differs(path, tokenizer):
+                    _atomic_write_bytes(model, path.read_bytes())
+                    break
+            else:
+                if error is not None:
+                    raise error
 
         if not model.is_file() or not config.is_file():
             return
