@@ -6133,7 +6133,9 @@ def _patched_peft_model_save_pretrained(self, save_directory, *args, **kwargs):
                     f"adapter itself saved correctly."
                 )
         from unsloth_zoo.portable_expert_adapters import write_portable_expert_configs
-        write_portable_expert_configs(self, save_directory)
+        write_portable_expert_configs(
+            self, save_directory, _save_pretrained_argument("selected_adapters", None, args, kwargs),
+        )
     return result
 
 

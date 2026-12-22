@@ -48,12 +48,12 @@ def _portable_config(peft_model, adapter_name, config):
     base = peft_model.get_base_model()
     if not _peft_rewrites_targets(base):
         return None
-    modules, stacks, leaves = [], set(), {}
+    modules, stacks, leaves = [], {}, {}
     for name, module in base.named_modules():
         leaves.setdefault(name.rsplit(".", 1)[-1], set()).add(name)
         if any(adapter_name in (getattr(module, key, None) or ()) for key in ("lora_A", "lora_embedding_A")):
             if getattr(module, "parameter_name", None):
-                stacks.add(module.parameter_name)
+                stacks[f"{name.replace('.base_layer', '')}.{module.parameter_name}"] = module.parameter_name
             elif hasattr(module, "base_layer"):
                 modules.append(name)
     linears = [name for name in modules if name.rsplit(".", 1)[-1] in _EXPERT_NAMES]
@@ -64,9 +64,9 @@ def _portable_config(peft_model, adapter_name, config):
     out["auto_mapping"] = {**(config.get("auto_mapping") or {}), _TRAINED: {k: config.get(k) for k in _FIELDS}}
     others = set(modules) - set(linears)
     whole = {leaf for leaf, names in leaves.items() if names <= others}  # the short name means the same modules
-    trained = stacks | {name.rsplit(".", 1)[-1] for name in linears}
-    # Servers such as SGLang skip LoRA whose name is not in target_modules, going by the last part of each entry. PEFT
-    # finds no module for the first one and maps the second to the expert stack, which is a target already.
+    trained = set(stacks.values()) | {name.rsplit(".", 1)[-1] for name in linears}
+    # Some servers skip LoRA whose name is not in target_modules, going by the last part of each entry. PEFT finds no
+    # module for the first one and maps the second to the expert stack, which is a target already.
     listed = {"gate_up_proj"} if trained & {"gate_proj", "up_proj", "gate_up_proj"} else set()
     listed |= {"experts.down_proj"} if "down_proj" in trained else set()
     out["target_modules"] = sorted(
@@ -76,7 +76,7 @@ def _portable_config(peft_model, adapter_name, config):
     for field in ("rank_pattern", "alpha_pattern"):
         patterns = config.get(field) or {}
         exact, used, kept = {}, set(), set()
-        for name in modules:
+        for name in [*modules, *stacks]:  # a down_proj pattern also sets the expert stack
             key = next((key for key in patterns if re.match(rf"(.*\.)?({key})$", name)), None)
             if key is None or name not in linears:
                 kept.add(key)
@@ -87,9 +87,11 @@ def _portable_config(peft_model, adapter_name, config):
     return out
 
 
-def write_portable_expert_configs(peft_model, save_directory):
+def write_portable_expert_configs(peft_model, save_directory, selected_adapters = None):
     """Rewrite the adapter_config.json files PEFT has just written; never fails the save."""
-    for adapter_name in list(getattr(peft_model, "peft_config", None) or ()):
+    if selected_adapters is None:
+        selected_adapters = list(getattr(peft_model, "peft_config", None) or ())
+    for adapter_name in selected_adapters:
         folder = save_directory if adapter_name == "default" else os.path.join(save_directory, adapter_name)
         path = os.path.join(folder, "adapter_config.json")
         try:
@@ -98,7 +100,7 @@ def write_portable_expert_configs(peft_model, save_directory):
             with open(path, encoding = "utf-8") as f:
                 config = json.load(f)
             if _TRAINED in (config.get("auto_mapping") or {}):
-                continue  # already done, or an adapter this save did not write
+                continue  # already done
             config = _portable_config(peft_model, adapter_name, config)
             if config is not None:
                 with open(path + ".tmp", "w", encoding = "utf-8") as f:
@@ -113,7 +115,8 @@ def _wrap_save(original):
     def save_pretrained(self, save_directory, *args, **kwargs):
         result = original(self, save_directory, *args, **kwargs)
         if kwargs.get("is_main_process", args[3] if len(args) > 3 else True):
-            write_portable_expert_configs(self, save_directory)
+            selected = kwargs.get("selected_adapters", args[1] if len(args) > 1 else None)
+            write_portable_expert_configs(self, save_directory, selected)
         return result
 
     save_pretrained._unsloth_portable_experts = True

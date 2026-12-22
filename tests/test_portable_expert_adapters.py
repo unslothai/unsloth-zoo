@@ -119,13 +119,14 @@ def saved(path):
         dict(task_type = None),
         dict(targets = r".*(self_attn\.q_proj|mlp\.shared_experts?\.(gate|up)_proj)"),
         dict(rank_pattern = {"gate_proj": 2, "layers.1.self_attn.q_proj": 3}, alpha_pattern = {"up_proj": 16}),
+        dict(rank_pattern = {"down_proj": 2}, alpha_pattern = {"down_proj": 32}),  # Linears and the expert stack
     ],
-    ids = ["names", "no_task_type", "regex", "patterns"],
+    ids = ["names", "no_task_type", "regex", "patterns", "down_proj_patterns"],
 )
 def test_plain_peft_gives_the_trained_logits(patched, monkeypatch, tmp_path, name, kwargs):
     if name == "qwen3_moe" and "targets" in kwargs:
         kwargs = dict(targets = r".*self_attn\.q_proj")
-    elif name == "qwen3_moe" and "rank_pattern" in kwargs:
+    elif name == "qwen3_moe" and "gate_proj" in kwargs.get("rank_pattern", ()):
         kwargs = dict(rank_pattern = {"layers.1.self_attn.q_proj": 3})
     _, base, path, want = train(tmp_path, monkeypatch, name, **kwargs)
     env = dict(os.environ, PYTHONPATH = os.path.dirname(os.path.dirname(peft.__file__)))  # this PEFT, no Unsloth
@@ -139,7 +140,7 @@ def test_unsloth_reads_the_trained_targets_back(patched, monkeypatch, tmp_path):
     live = model.peft_config["default"]
     assert live.target_modules == set(NAMES) and list(live.target_parameters) == STACKS  # training is untouched
     assert any(name.endswith("shared_experts.gate_proj.weight") for name in saved(path)["target_parameters"])
-    # Short names stay where they mean the same modules; servers look for the last part of the trained names.
+    # Short names stay where they mean the same modules; some servers look for the last part of the trained names.
     assert saved(path)["target_modules"] == ["experts.down_proj", "gate_up_proj", "q_proj"]
     config = PeftConfig.from_pretrained(path)
     assert config.target_modules == set(NAMES) and list(config.target_parameters) == STACKS
@@ -158,3 +159,14 @@ def test_other_adapters_are_written_as_before(patched, monkeypatch, tmp_path, ca
         get_peft_model(tiny("glm4_moe"), LoraConfig(r = 4, target_modules = ["q_proj"])).save_pretrained(path)
         assert saved(path)["target_modules"] == ["q_proj"] and not saved(path)["target_parameters"]
     assert P._TRAINED not in (saved(path)["auto_mapping"] or {})
+
+
+def test_a_save_leaves_the_config_of_unselected_adapters_alone(patched, monkeypatch, tmp_path):
+    model, _, path, _ = train(tmp_path, monkeypatch, "glm4_moe")
+    config = saved(path)
+    config["auto_mapping"] = None
+    with open(os.path.join(path, "adapter_config.json"), "w", encoding = "utf-8") as f:
+        json.dump(config, f)
+    model.add_adapter("other", LoraConfig(r = 4, target_modules = ["q_proj"], task_type = "CAUSAL_LM"))
+    model.save_pretrained(path, selected_adapters = ["other"])
+    assert saved(path) == config
