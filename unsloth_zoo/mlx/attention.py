@@ -3576,31 +3576,33 @@ def split_verify_attention_ready():
     return _SPLIT_VERIFY_PROBE
 
 
-_SPLIT_TREE_PROBE = None
+_SPLIT_TREE_PROBES = {}
 
 
-def split_tree_attention_ready():
-    global _SPLIT_TREE_PROBE
+def split_tree_attention_ready(rows = 8):
     if (os.environ.get("UNSLOTH_MLX_SPLIT_VERIFY_ATTENTION", "1") == "0"
             or not mlx_setting("MLX_METAL_RUNTIME_COMPILE", 1)
             or not split_verify_attention_available() or not split_verify_attention_ready()):
         return False
-    if _SPLIT_TREE_PROBE is None:
+    key, probe = (":tree", "probe_split_tree_attention") if rows <= 8 else (":tree16", "probe_wide_split_tree_attention")
+    if key not in _SPLIT_TREE_PROBES:
         with _SPLIT_VERIFY_PROBE_LOCK:
-            if _SPLIT_TREE_PROBE is None:
-                _SPLIT_TREE_PROBE = nax.kernel_probe_passed(
-                    SPLIT_VERIFY_PROBE_KEY + ":tree", __name__, "probe_split_tree_attention", lambda: True,
-                )
-    return _SPLIT_TREE_PROBE
+            if key not in _SPLIT_TREE_PROBES:
+                _SPLIT_TREE_PROBES[key] = nax.kernel_probe_passed(SPLIT_VERIFY_PROBE_KEY + key, __name__, probe, lambda: True)
+    return _SPLIT_TREE_PROBES[key]
 
 
-def probe_split_tree_attention():
+def probe_wide_split_tree_attention():
+    probe_split_tree_attention(_SPLIT_VERIFY_MAX_ROWS)
+
+
+def probe_split_tree_attention(rows = 8):
     for dtype in (mx.bfloat16, mx.float16):
-        shapes = ((1, 32, 8, 128), (1, 2, 279, 128), (1, 2, 279, 128))
+        shapes = ((1, 32, rows, 128), (1, 2, 271 + rows, 128), (1, 2, 271 + rows, 128))
         q, k, v = [mx.random.normal(shape, key = key).astype(dtype)
                    for shape, key in zip(shapes, mx.random.split(mx.random.key(99), 3))]
-        prefix = mx.arange(271)[None] > mx.arange(8)[:, None] + 235
-        mask = mx.concatenate([prefix, mx.eye(8, dtype = mx.bool_) | (mx.arange(8)[None] == 0)], axis = -1)
+        prefix = mx.arange(271)[None] > mx.arange(rows)[:, None] + 235
+        mask = mx.concatenate([prefix, mx.eye(rows, dtype = mx.bool_) | (mx.arange(rows)[None] == 0)], axis = -1)
         scale = 128 ** -0.5
         got = split_verify_attention(q, k, v, scale, mask = mask)
         with mx.stream(mx.cpu):
