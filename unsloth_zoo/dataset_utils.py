@@ -3597,6 +3597,8 @@ pass
 # Only ever used to break a tie no value can break, so unconventional names are unaffected.
 _ROLE_KEY_NAMES = ("role", "from")
 _CONTENT_KEY_NAMES = ("content", "value", "text")
+# Reasoning text that chat templates read next to the content of an assistant turn.
+_REASONING_KEY_NAMES = ("reasoning_content", "reasoning", "thinking")
 
 
 def standardize_data_formats(
@@ -3611,6 +3613,7 @@ def standardize_data_formats(
     """Standardize ShareGPT and similar formats to user/assistant HF format.
 
     The alias lists map source role names onto "system"/"user"/"assistant".
+    Text conversations keep reasoning_content / reasoning / thinking strings for the chat template.
     """
     import collections
     import itertools
@@ -3631,6 +3634,24 @@ def standardize_data_formats(
         for message in example["conversations"]:
             for key, value in message.items():
                 uniques[key].append(value)
+    pass
+
+    # Reasoning is null on user turns and may start after the sample: the declared type decides, not the ten rows.
+    reasoning_keys = ()
+    turn_features  = None
+    names = set(str(key).strip().lower() for key in uniques)
+    if not is_vlm and not names.isdisjoint(_ROLE_KEY_NAMES) and not names.isdisjoint(_CONTENT_KEY_NAMES):
+        turns = (getattr(dataset, "features", None) or {}).get("conversations")
+        turn_features = turns[0] if isinstance(turns, list) else getattr(turns, "feature", None)
+        reasoning_keys = _REASONING_KEY_NAMES
+        if isinstance(turn_features, dict):
+            reasoning_keys = tuple(
+                key for key in reasoning_keys
+                if getattr(turn_features.get(key), "dtype", None) in ("string", "large_string")
+            )
+        for key in reasoning_keys:
+            if all(value is None or type(value) is str for value in uniques.get(key, ())):
+                uniques.pop(key, None)
     pass
 
     # Null / numeric per-turn metadata (SlimOrca, OpenHermes-2.5 "weight") is never the role or the text.
@@ -3751,6 +3772,12 @@ def standardize_data_formats(
             pass
             all_convos.append(new_convo)
         pass
+        # A separate pass, so data without reasoning pays nothing per turn.
+        for key in reasoning_keys:
+            for convo, new_convo in zip(convos, all_convos):
+                for message, x in zip(convo, new_convo):
+                    value = message.get(key)
+                    if type(value) is str: x[key] = value
         return { "conversations" : all_convos, }
     pass
 
@@ -3774,6 +3801,11 @@ def standardize_data_formats(
         else:
             dataset_map_kwargs['num_proc'] = get_dataset_num_proc(num_proc)
         dataset_map_kwargs['desc'] = "Unsloth: Standardizing formats"
+        if reasoning_keys and isinstance(turn_features, dict):
+            # Else the first batch fixes the type, and one without reasoning drops it from all later batches.
+            turn = {"role" : Value("string"), "content" : Value("string")}
+            turn.update((key, turn_features[key]) for key in reasoning_keys)
+            dataset_map_kwargs['features'] = Features({**dataset.features, "conversations" : [turn]})
 
     return dataset.map(
         _standardize_dataset,
@@ -3782,7 +3814,7 @@ def standardize_data_formats(
 pass
 
 
-from datasets import (Dataset, IterableDataset,)
+from datasets import (Dataset, Features, IterableDataset, Value,)
 from datasets.formatting.formatting import LazyBatch
 try:
     from trl.trainer.utils import ConstantLengthDataset
