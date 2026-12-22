@@ -6042,8 +6042,8 @@ def preserve_sentencepiece_tokenizer_assets(tokenizer, directory, *, token = Non
             path = _find_tokenizer_model(getattr(tokenizer, "name_or_path", None), options, token, sentencepiece)
             if path is None and base_source is not None and sentencepiece:
                 path = _find_tokenizer_model(*base_source, token, sentencepiece)
-                if path is not None and _tokenizer_model_differs(path, tokenizer):
-                    path = None
+            if path is not None and _tokenizer_model_differs(path, tokenizer):
+                path = None
             if path is not None:
                 _atomic_write_bytes(model, path.read_bytes())
             elif stale:

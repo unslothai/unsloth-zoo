@@ -1150,6 +1150,9 @@ def test_cpu_sentencepiece_reused_folder_and_foreign_base(monkeypatch, tmp_path)
     first_tokenizer.name_or_path = ""
     loader.save_pretrained_merged(model, out, first_tokenizer)
     assert saved() is None
+    first_tokenizer.name_or_path = str(tmp_path / "second")  # Retrained in memory.
+    loader.save_pretrained_merged(model, out, first_tokenizer)
+    assert saved() is None
 
 
 @pytest.mark.parametrize("byte_fallback", [True, False])
