@@ -85,32 +85,23 @@ class _Operand:
         return len(self.shape)
 
 
-@pytest.mark.parametrize("E, K, N, rows", [(128, 2048, 768, 8), (32, 2880, 2880, 1024), (128, 2048, 16, 512), (8, 4096, 14336, 64)])
-def test_every_fp16_expert_shape_is_routed(monkeypatch, E, K, N, rows):
+@pytest.mark.parametrize("E, K, N, rows, takes", [
+    (128, 2048, 16, 8, True), (128, 16, 768, 256, True), (64, 2048, 16, 500, True), (32, 2880, 64, 128, True),
+    (64, 2048, 1024, 8, False), (32, 2880, 2880, 1024, False),   # expert weights: cuBLAS per expert is faster
+    (8, 4096, 16, 64, False), (32, 2880, 16, 1024, False),       # few experts, many values per expert
+])
+def test_routing_policy(monkeypatch, E, K, N, rows, takes):
     _card(monkeypatch)
-    if min(K, N) > 32:
-        monkeypatch.setattr(SG, "_BASE_MAX_ROWS", 4096)
     monkeypatch.setattr(MU, "_PLAIN_TENSOR_TYPES", (_Operand,))
-    x, w = _Operand((E * rows, K)), _Operand((E, K, N))
-    assert MU._triton_grouped_mm_wanted(x, w)
     monkeypatch.setenv("UNSLOTH_DISABLE_MOE_TRITON", "1")   # Triton's switch does not turn the CUDA kernel off
+    x, w = _Operand((E * rows, K)), _Operand((E, K, N))
+    assert MU._triton_grouped_mm_wanted(x, w) is takes
+    monkeypatch.setenv("UNSLOTH_MOE_SM75_GROUPED", "force")
     assert MU._triton_grouped_mm_wanted(x, w)
-    monkeypatch.setenv("UNSLOTH_MOE_SM75_GROUPED", "0")     # its own does, and main's policy is back
+    monkeypatch.setenv("UNSLOTH_MOE_SM75_GROUPED", "0")
     assert not MU._triton_grouped_mm_wanted(x, w)
     monkeypatch.delenv("UNSLOTH_MOE_SM75_GROUPED")
     assert not MU._sm75_grouped_mm_on(_Operand((E * rows, K), torch.bfloat16))
-
-
-def test_base_weights_above_the_row_limit_keep_the_previous_path(monkeypatch):
-    _card(monkeypatch)
-    monkeypatch.setattr(MU, "_PLAIN_TENSOR_TYPES", (_Operand,))
-    monkeypatch.setattr(SG, "_BASE_MAX_ROWS", 16)
-    w = _Operand((64, 2048, 1024))
-    assert MU._triton_grouped_mm_wanted(_Operand((64 * 16, 2048)), w)
-    assert not MU._triton_grouped_mm_wanted(_Operand((64 * 16 + 1, 2048)), w)
-    assert MU._triton_grouped_mm_wanted(_Operand((64 * 4096, 2048)), _Operand((64, 2048, 16)))
-    monkeypatch.setenv("UNSLOTH_MOE_SM75_GROUPED", "force")
-    assert MU._triton_grouped_mm_wanted(_Operand((64 * 4096, 2048)), w)
 
 
 def _loop(x, w, ends):
@@ -126,6 +117,7 @@ def test_failed_kernel_keeps_the_previous_path_and_says_why_once(monkeypatch, ca
     def fail(*a, **k):
         raise err
     monkeypatch.setattr(MU, "_sm75_grouped_mm_on", lambda t: SG._OFF_REASON is None)
+    monkeypatch.setenv("UNSLOTH_MOE_SM75_GROUPED", "force")
     monkeypatch.setattr(SG, "_CHECKED", {None: True})
     monkeypatch.setattr(SG, "_launch", fail)
     before = SG.SM75_CALLS["fallback"]
@@ -133,7 +125,8 @@ def test_failed_kernel_keeps_the_previous_path_and_says_why_once(monkeypatch, ca
     ends = torch.tensor([7, 7, 18], dtype = torch.int32)
     for _ in range(2):
         y = MU._grouped_mm_triton_op_impl(x, w, ends)
-        assert torch.allclose(y.float(), _loop(x, w, ends).float(), atol = 1e-2)
+        # that path leaves the rows past the last end unwritten
+        assert y.shape == (20, 40) and torch.allclose(y[:18].float(), _loop(x, w, ends)[:18].float(), atol = 1e-2)
     said = capsys.readouterr().out
     assert said.count("Unsloth: the fast MoE expert kernel") == 1 and str(err) in said
     assert SG.SM75_CALLS["fallback"] == before + 1

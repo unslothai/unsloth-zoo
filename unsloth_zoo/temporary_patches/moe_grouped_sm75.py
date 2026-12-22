@@ -97,7 +97,10 @@ _GEMM_SOURCE = r"""
 #define B_PER ((B_UNITS + NT - 1) / NT)
 #define IN_UNITS (2 * (A_UNITS + B_UNITS))
 // The outputs leave through the memory of the tiles, in as many row bands as they need to fit.
-#define BANDS ((BM * NU + IN_UNITS - 1) / IN_UNITS)
+#if WM % 32 || WN % 8
+#error "a warp needs a multiple of 32 rows and of 8 outputs"
+#endif
+#define BANDS (BM * NU <= IN_UNITS ? 1 : BM * NU <= 2 * IN_UNITS ? 2 : 4)
 #define BAND (BM / BANDS)
 #if OUT32
 typedef float out_t;
@@ -411,12 +414,20 @@ def wgrad_source(config, aligned):
 
 
 def gemm_config(M, E, inner, outer):
-    """(BM, BN, BK, warps along the rows, warps along the outputs) from the shapes alone."""
+    """(BM, BN, BK, warps along the rows, warps along the outputs) from the shapes alone, timed on T4 and TITAN RTX."""
     if outer <= 32:
-        return (128, 16 if outer <= 16 else 32, 32, 4, 1)
+        # 64 inner values per step: few sums per value read, so the reads in flight set the speed.
+        return (64, 16 if outer <= 16 else 32, 64, 2, 1)
     if inner <= 32:
-        return (64, 128 if outer > 64 else 64, 16 if inner <= 16 else 32, 2, 2)
-    return (64, 128 if outer > 64 else 64, 32, 2, 2)
+        BK = 16 if inner <= 16 else 32
+        if M <= 32 * E:
+            return (32, 128 if outer > 64 else 64, BK, 1, 4 if outer > 64 else 2)
+        return (64, 128 if outer > 64 else 64, BK, 2, 2)
+    if outer <= 128:
+        return (64, 64, 64, 2, 2)
+    if outer <= 1024 and M <= 64 * E:
+        return (64, 128, 64, 2, 2)
+    return (128, 256, 32, 4, 2)
 
 
 def wgrad_config(M, E, K, N):
@@ -560,17 +571,18 @@ def sm75_on(index):
     return True
 
 
-# Rows per expert up to which a base-sized expert GEMM takes the kernel (0: never). Its launches are free on the CPU side,
-# but cuBLAS multiplies large tiles faster, so with enough rows one GEMM per expert wins. LoRA-sized GEMMs always take it.
-_BASE_MAX_ROWS = 0
+# Where the one launch beats cuBLAS's launch per expert on both a T4 and a TITAN RTX. cuBLAS multiplies large blocks
+# faster, so it wins with few experts, with many values per expert, and for expert weights themselves (rank > 128).
 _LORA_MAX_RANK = 128
+_MIN_EXPERTS = 16
+_MAX_VALUES_PER_EXPERT = 1 << 20
 
 
 def sm75_worth(rows, E, K, N):
     """Whether the kernel is the faster path for this GEMM. UNSLOTH_MOE_SM75_GROUPED=force takes it for every shape."""
-    if min(K, N) <= _LORA_MAX_RANK or os.environ.get("UNSLOTH_MOE_SM75_GROUPED", "").strip().lower() == "force":
+    if os.environ.get("UNSLOTH_MOE_SM75_GROUPED", "").strip().lower() == "force":
         return True
-    return rows <= _BASE_MAX_ROWS * E
+    return min(K, N) <= _LORA_MAX_RANK and E >= _MIN_EXPERTS and rows * (K + N) <= _MAX_VALUES_PER_EXPERT * E
 
 
 def _self_check(device):
