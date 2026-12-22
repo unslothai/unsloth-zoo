@@ -25,7 +25,6 @@ from unsloth_zoo.cpu import ops
 
 @pytest.fixture(autouse = True)
 def _native_bf16(monkeypatch):
-    # The bf16 GEMM path is for CPUs with native bf16; pretend this host is one, whatever runs the test.
     monkeypatch.setattr(ops, "_native_bf16_gemm", lambda: True)
 
 
@@ -159,7 +158,7 @@ def test_cpus_without_native_bf16_keep_the_fp32_gemm(monkeypatch):
 @pytest.mark.parametrize("supported", [True, False])
 def test_windows_follows_the_bf16_probe(monkeypatch, supported):
     from unsloth_zoo.cpu import runtime
-    monkeypatch.undo()  # the autouse stub
+    monkeypatch.undo()
     monkeypatch.setattr(ops.sys, "platform", "win32")
     monkeypatch.setattr(runtime, "cpu_bf16_supported", lambda: supported)
     assert ops._native_bf16_gemm() is supported
