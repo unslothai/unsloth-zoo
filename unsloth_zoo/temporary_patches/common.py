@@ -659,6 +659,12 @@ def unwrap_norm_weight(weight):
     return weight.reshape(-1)
 pass
 
+def gemma_rms_normalize(norm, x):
+    """Gemma 3n / 4 RMSNorm without its scale; transformers 5.28 inlined the `_norm` method into forward."""
+    if hasattr(norm, "_norm"): return norm._norm(x)
+    return x * torch.pow(x.pow(2).mean(-1, keepdim = True) + norm.variance_epsilon, -0.5)
+pass
+
 def publish_to_modeling_module(modeling_module, **names):
     """Make helper names used by a patched forward importable from the modeling module.
 

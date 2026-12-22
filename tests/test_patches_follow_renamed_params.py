@@ -22,7 +22,7 @@ import pytest
 import torch
 
 modeling = pytest.importorskip("transformers.models.gemma3.modeling_gemma3")
-from unsloth_zoo.temporary_patches import gemma, moe_utils_bnb4bit
+from unsloth_zoo.temporary_patches import gemma, gemma3n, gemma4, moe_utils_bnb4bit
 
 
 def _norm_class(param):
@@ -122,3 +122,24 @@ def test_prequantized_plain_weights_keep_the_planned_dtype(new):
     assert quantizer.get_new_dtype(converter, torch.ones(2), torch.bfloat16, *args) is None
     assert quantizer.seen == (args[0] if new else None)
     assert op.convert({"weight": torch.ones(2, dtype = torch.float32)})["weight"].dtype == torch.bfloat16
+
+
+class _InlinedNorm(torch.nn.Module):
+    """Gemma 3n / 4 RMSNorm of transformers 5.28: no `_norm` method."""
+    def __init__(self, with_scale):
+        super().__init__()
+        self.variance_epsilon, self.with_scale = 1e-6, with_scale
+        if with_scale:
+            self.weight = torch.nn.Parameter(torch.linspace(0.5, 1.5, 16))
+
+
+class _MethodNorm(_InlinedNorm):
+    def _norm(self, x):
+        return x * torch.pow(x.pow(2).mean(-1, keepdim = True) + self.variance_epsilon, -0.5)
+
+
+@pytest.mark.parametrize("with_scale", [False, True])
+@pytest.mark.parametrize("forward", [gemma3n.Gemma3nRMSNorm_forward, gemma4._Gemma4MultimodalEmbedder_RMSNorm_forward])
+def test_gemma3n_and_gemma4_norms_run_without_the_norm_method(forward, with_scale):
+    x = torch.randn(2, 3, 16, generator = torch.Generator().manual_seed(0))
+    torch.testing.assert_close(forward(_InlinedNorm(with_scale), x), forward(_MethodNorm(with_scale), x), rtol = 0, atol = 0)

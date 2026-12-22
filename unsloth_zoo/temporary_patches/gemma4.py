@@ -21,7 +21,7 @@ import linecache
 import sys
 
 import torch
-from .common import TEMPORARY_PATCHES, logger, torch_compile
+from .common import TEMPORARY_PATCHES, gemma_rms_normalize, logger, torch_compile
 from .utils import raise_error, patch_function
 
 
@@ -1141,7 +1141,7 @@ TEMPORARY_PATCHES.append(patch_Gemma4VisionPoolerFP16)
 
 @torch_compile
 def _Gemma4MultimodalEmbedder_RMSNorm_forward(self, x: torch.Tensor) -> torch.Tensor:
-    output = self._norm(x.float())
+    output = gemma_rms_normalize(self, x.float())
     if getattr(self, "with_scale", True) and hasattr(self, "weight"):
         output = output * self.weight.float()
     # Stay in float32: the caller casts next, and a bfloat16 hop here costs
