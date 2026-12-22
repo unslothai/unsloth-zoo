@@ -14,7 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""transformers 5 writes Granite hybrid layer_types as linear_attention / full_attention; the converter knew "attention" only."""
 import importlib.util
 import sys
 from pathlib import Path

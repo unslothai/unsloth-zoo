@@ -3853,8 +3853,7 @@ _GRANITE_ATTENTION_PATTERN = re.compile(rb"""\btyp == (["'])attention\1""")
 
 
 def _patch_granite_layer_types(llama_cpp_dir):
-    """Let conversion/granite.py read transformers 5's layer_types name "full_attention" as an attention layer.
-    Without it every Granite 4 / Bamba layer counts as Mamba. Returns 'applied' / 'already-applied' / 'pattern-missing'."""
+    """Make conversion/granite.py count transformers 5's "full_attention" layer_type as attention; without it every Granite 4 / Bamba layer reads as Mamba."""
     path = os.path.join(llama_cpp_dir, "conversion", "granite.py")
     try:
         with open(path, "rb") as f:
