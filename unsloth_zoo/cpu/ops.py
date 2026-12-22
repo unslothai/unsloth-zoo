@@ -853,8 +853,29 @@ def patch_trl_fused_lm_head():
     return True
 
 
+_SDPA_THREADS = [1]  # torch.get_num_threads() breaks the graph under torch.compile: compiled layers read this copy
+
+
+def _gqa_backward_starves(key):
+    """torch's CPU attention backward splits its work by batch x key heads, so with few key heads most cores idle: a
+    Gemma 3 1B layer (1 key head, batch 2, 512 tokens, 16 threads) took 15.4 ms against 5.0 ms with the K / V heads
+    repeated, which splits it by query heads. Repeating won up to one key head task per two threads (1.3-3x at the
+    median, 4 to 16 threads) and lost from three per four. A single task (batch 1, one key head) threads its GEMMs
+    instead: left alone. The forward splits by query blocks, so no-grad calls keep the shared heads.
+    UNSLOTH_CPU_SDPA_REPEAT_KV=0 never repeats."""
+    if not (key.requires_grad and torch.is_grad_enabled()):
+        return False
+    if os.environ.get("UNSLOTH_CPU_SDPA_REPEAT_KV", "1").strip().lower() in ("0", "false", "no", "off"):
+        return False
+    if not torch.compiler.is_compiling():
+        _SDPA_THREADS[0] = torch.get_num_threads()
+    tasks = key.shape[0] * key.shape[1]
+    return tasks > 1 and 2 * tasks <= _SDPA_THREADS[0]
+
+
 def patch_cpu_sdpa_gqa():
-    """CPU SDPA takes enable_gqa masks (torch >= 2.5) to skip K/V repeats; CUDA rejects them."""
+    """CPU SDPA takes enable_gqa masks (torch >= 2.5) to skip K/V repeats; CUDA rejects them. A backward with too few
+    key heads for the threads repeats them (_gqa_backward_starves)."""
     try:
         from transformers.integrations import sdpa_attention
     except Exception:
@@ -862,6 +883,7 @@ def patch_cpu_sdpa_gqa():
     original = getattr(sdpa_attention, "use_gqa_in_sdpa", None)
     if original is None:
         return False
+    _SDPA_THREADS[0] = torch.get_num_threads()
     if getattr(original, "_unsloth_cpu", False):
         return True
     from packaging.version import Version
@@ -870,6 +892,9 @@ def patch_cpu_sdpa_gqa():
 
     @functools.wraps(original)
     def use_gqa_in_sdpa(attention_mask, key, *args, **kwargs):
+        if (isinstance(key, torch.Tensor) and not isinstance(key, torch.fx.Proxy) and key.device.type == "cpu"
+                and key.dim() == 4 and os.environ.get("TRANSFORMERS_SDPA_FORCE_GQA", "0") != "1" and _gqa_backward_starves(key)):
+            return False
         if original(attention_mask, key, *args, **kwargs):
             return True
         value = args[0] if args else kwargs.get("value", key)
