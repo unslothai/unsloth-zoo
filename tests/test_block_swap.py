@@ -1025,6 +1025,77 @@ def test_transformers_4_load_streams_tables_shard_by_shard(monkeypatch):
         assert state.embeddings == [model.per_layer]
 
 
+def _tiny_e_model(path):
+    from transformers import Gemma3nForCausalLM, Gemma3nTextConfig
+    torch.manual_seed(0)
+    cfg = Gemma3nTextConfig(
+        hidden_size = 32, intermediate_size = 64, num_hidden_layers = 4, num_attention_heads = 2, num_key_value_heads = 1,
+        head_dim = 16, vocab_size = 128, vocab_size_per_layer_input = 4096, hidden_size_per_layer_input = 64,
+        laurel_rank = 4, num_kv_shared_layers = 0, activation_sparsity_pattern = [0.0] * 4,
+        layer_types = ["full_attention"] * 4, max_position_embeddings = 64)
+    model = Gemma3nForCausalLM(cfg)
+    model.save_pretrained(path)
+    return model
+
+
+def _transformers_5_loader():
+    core = _core_model_loading_or_none()
+    if not hasattr(core, "get_device"):
+        __import__("pytest").skip("transformers 4 moves a table after its shard has loaded")
+    return core
+
+
+def test_transformers_5_reads_a_token_table_in_host_ram(tmp_path, monkeypatch):
+    core = _transformers_5_loader()
+    want = _tiny_e_model(tmp_path).state_dict()
+    name = next(k for k in want if "per_layer" in k and "embed" in k)
+    monkeypatch.setattr(_mod, "EXTRA_EMBEDDING_MIN_BYTES", want[name].nbytes)
+    from transformers import Gemma3nForCausalLM
+    seen, original = {}, core.spawn_materialize
+
+    def spawn_materialize(pool, tensor, device = None, *args, **kwargs):
+        seen.setdefault(str(device), []).append(tuple(tensor.get_shape() if hasattr(tensor, "get_shape") else tensor.shape))
+        return original(pool, tensor, "cpu", *args, **kwargs)
+
+    monkeypatch.setattr(core, "spawn_materialize", spawn_materialize)
+    # "cpu:0" stands in for the card: the same memory, another name.
+    with _mod.load_layers_to_host(0, embeddings = True) as state:
+        model = Gemma3nForCausalLM.from_pretrained(tmp_path, device_map = {"": "cpu:0"})
+    assert seen["cpu"] == [tuple(want[name].shape)]
+    assert len(seen["cpu:0"]) > 4
+    assert [m.weight.shape for m in state.embeddings] == [want[name].shape]
+    got = model.state_dict()
+    assert all(torch.equal(got[k], v) for k, v in want.items())
+
+
+def test_reading_tables_on_host_restores_the_loader():
+    core = _transformers_5_loader()
+    mu = importlib.import_module("transformers.modeling_utils")
+    before = core.get_device, mu.convert_and_load_state_dict_in_model
+    with _mod.load_layers_to_host(0, embeddings = True):
+        assert core.get_device is not before[0]
+    assert (core.get_device, mu.convert_and_load_state_dict_in_model) == before
+    with _mod.load_layers_to_host(1):
+        assert core.get_device is before[0]
+
+
+def test_a_token_table_never_touches_the_card(tmp_path, monkeypatch):
+    if not torch.cuda.is_available():
+        __import__("pytest").skip("needs CUDA")
+    _transformers_5_loader()
+    from transformers import Gemma3nForCausalLM
+    want = _tiny_e_model(tmp_path).state_dict()
+    table = max(v.nbytes for v in want.values())
+    monkeypatch.setattr(_mod, "EXTRA_EMBEDDING_MIN_BYTES", table)
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    start = torch.cuda.memory_allocated()
+    with _mod.load_layers_to_host(0, embeddings = True) as state:
+        Gemma3nForCausalLM.from_pretrained(tmp_path, device_map = {"": 0})
+    assert [m.weight.device.type for m in state.embeddings] == ["cpu"]
+    assert torch.cuda.max_memory_allocated() - start < table
+
+
 def test_reserve_reads_the_decoder_width_when_the_text_config_is_the_outer_one():
     import types
     decoder = types.SimpleNamespace(hidden_size = 64, vocab_size = 100)
