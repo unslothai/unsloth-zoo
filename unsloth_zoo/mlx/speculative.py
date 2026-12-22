@@ -2298,12 +2298,12 @@ class SpeculativeEngine:
                     raise
             return logits, self._hidden(out), _rows_trimmed(transaction)
         self._materialize_deferred()
-        from .inference import verify_block_attention
+        from .inference import submitting_cache_writes, verify_block_attention
         with verify_block_attention():
             if self._marked_rows and inputs.shape[1] <= self._marked_rows:
                 out = self.lm(inputs, cache = self._cache, speculative_verify = True, **self._kwargs())
                 return out.logits, self._hidden(out), out.gdn_states
-            out, transaction = self._verify_forward(self.lm, inputs, self._cache, **self._kwargs())
+            out, transaction = self._verify_forward(submitting_cache_writes(self.lm), inputs, self._cache, **self._kwargs())
         return out.logits, self._hidden(out), transaction
 
     def _plain(self, length: int, states: list[RowState], waiting: Callable[[], bool] | None = None) -> Iterator[list[list[int]]]:
