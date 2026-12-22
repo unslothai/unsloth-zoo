@@ -4294,6 +4294,26 @@ def _move_aside_lora_adapter(save_directory):
     return target
 
 
+@contextlib.contextmanager
+def _left_padding_side(tokenizer, model):
+    """A saved tokenizer pads left for batched generate(), as the GPU save writes it; training keeps its side."""
+    source = getattr(tokenizer, "tokenizer", tokenizer)
+    # BERT classifiers pool the first token and BART positions are absolute: left pads would change their outputs.
+    can_generate = getattr(model, "can_generate", None)
+    # Repo-code models may define generate() without GenerationMixin; PeftModel always has one, so look at the wrapped model.
+    inner = model.get_base_model() if hasattr(model, "get_base_model") else model
+    if (callable(can_generate) and not can_generate() and not hasattr(type(inner), "generate")) or \
+            getattr(getattr(model, "config", None), "is_encoder_decoder", False) or \
+            getattr(source, "_unsloth_keep_padding_side", False) or not hasattr(source, "padding_side"):
+        yield
+        return
+    padding_side, source.padding_side = source.padding_side, "left"
+    try:
+        yield
+    finally:
+        source.padding_side = padding_side
+
+
 def save_pretrained_merged(self, save_directory, tokenizer = None, save_method = "merged_16bit", **kwargs):
     """UNSLOTH_QLORA_MERGE_BASE=dequant merges into the dequantized 4-bit weights; may differ from the 16-bit original."""
     _check_save_method(save_method)
@@ -4312,7 +4332,8 @@ def save_pretrained_merged(self, save_directory, tokenizer = None, save_method =
         # Runs after the merged write, so a failed save keeps the adapter in place.
         _move_aside_lora_adapter(save_directory)
     if tokenizer is not None:
-        tokenizer.save_pretrained(save_directory)
+        with _left_padding_side(tokenizer, self):
+            tokenizer.save_pretrained(save_directory)
     return save_directory
 
 
@@ -4351,7 +4372,8 @@ def push_to_hub_merged(self, repo_id, tokenizer = None, save_method = "merged_16
         if hub.get("create_pr") and pr_revision:
             # Add the tokenizer to the model's PR instead of opening a second, model-less one.
             hub = {**hub, "create_pr": False, "revision": pr_revision}
-        tokenizer.push_to_hub(repo_id, token = token, private = private, **hub)
+        with _left_padding_side(tokenizer, self):
+            tokenizer.push_to_hub(repo_id, token = token, private = private, **hub)
     return repo_id
 
 
@@ -4409,7 +4431,8 @@ def _save_gguf(self, save_directory, tokenizer, methods, imatrix):
     unrounded = [m for m in methods if m in ("f32", "f16")]
     _save_merged(self, merged_directory, "merged_float32")
     if tokenizer is not None:
-        tokenizer.save_pretrained(merged_directory)
+        with _left_padding_side(tokenizer, self):
+            tokenizer.save_pretrained(merged_directory)
     quantizer, converter = install_llama_cpp(print_output = False)
     base_name = os.path.basename(os.path.normpath(save_directory)) or "model"
     direct = {"bf16", "f16", "q8_0", "f32"}
