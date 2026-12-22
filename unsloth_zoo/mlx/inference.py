@@ -17186,8 +17186,13 @@ def _lane_exact_width(rows):
     return rows <= (_LANE_LOW_ROWS if low is None else low)
 
 
-def _lane_low(module, rows):
+def _lane_verify_exact(module, rows):
     return _lane_exact_width(rows) and bool(module.__dict__.get("_unsloth_lane_verify_scopes"))
+
+
+def _lane_low(module, rows):
+    """Whether a whole call of `rows` rows, not a block of one, stays native."""
+    return _lane_verify_exact(module, rows) or module.__dict__.get("_unsloth_draft_stock_rows", 17) <= rows <= 16
 
 
 def _lanes_project(modules, rows):
@@ -17236,7 +17241,7 @@ def _lane_rows(module, x, bindings, *, packed = False, prepared = None, draft_he
         # Every block is gated and launched, so each still gets verified when an earlier one falls back.
         flat = x.reshape(-1, x.shape[-1])
         parts = [product(block) if not getattr(_LANE_STATE, "native", False)
-                 and (draft_head or module.__dict__.get("_unsloth_lane_qmm") and not _lane_low(module, block.shape[0])) else None
+                 and (draft_head or module.__dict__.get("_unsloth_lane_qmm") and not _lane_verify_exact(module, block.shape[0])) else None
                  for block in (flat[start:start + most] for start in range(0, flat.shape[0], most))]
         if any(part is None for part in parts):
             return None
@@ -18127,7 +18132,8 @@ def lane_drafter_projections(model) -> int:
     """Run a speculative drafter's covered projections on the `matmul.lane_qmm` kernel from now on; returns how many.
 
     A drafter only proposes tokens, which verification accepts or rejects, so its rows' fp32 reordering cannot change
-    the output. `UNSLOTH_MLX_LANE_QMM=0` keeps the native calls.
+    the output. Row counts stock serves with its own NAX kernel, which is faster, stay native.
+    `UNSLOTH_MLX_LANE_QMM=0` keeps every call native.
     """
     if not _lane_kernel_on():
         return 0
@@ -18143,6 +18149,9 @@ def lane_drafter_projections(model) -> int:
             vars(module)["_unsloth_draft_stock_class"] = _lane_module_class(nn.QuantizedLinear)
         else:
             module.__class__ = _lane_module_class(type(module))
+            few = nax.stock_few_rows(module.weight.shape[0], module.scales.shape[1] * module.group_size, module.group_size, module.bits)
+            if few is not None:
+                module._unsloth_draft_stock_rows = few
     return len(covered)
 
 

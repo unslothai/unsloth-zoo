@@ -6417,23 +6417,52 @@ def test_draft_layer_folds_convolution_residual_and_keeps_context_cache(monkeypa
     assert folds == [(1, 7, 128)] * 8
 
 
-def test_draft_projections_keep_their_arrays_and_read_as_their_targets_do(monkeypatch):
+@pytest.mark.parametrize("few", [None, 4, 6])
+def test_draft_projections_keep_their_arrays_and_read_as_their_targets_do(monkeypatch, few):
     import mlx.nn as nn
-    from unsloth_zoo.mlx import inference, matmul
+    from unsloth_zoo.mlx import inference, matmul, nax
     if not matmul.lane_qmm_available():
         pytest.skip("the lane kernel needs an Apple GPU")
+    monkeypatch.setattr(nax, "stock_few_rows", lambda N, K, group_size, bits: few if (N, K, group_size, bits) == (16384, 1024, 64, 4) else None)
     model = nn.Module()
     model.layers = [nn.QuantizedLinear(1024, n, bias = False, bits = 4, group_size = 64) for n in (128, 16384)]
     model.eval().set_dtype(mx.bfloat16)
-    hidden = mx.random.normal((17, 1024), key = mx.random.key(31)).astype(mx.bfloat16)
+    hidden = mx.random.normal((40, 1024), key = mx.random.key(31)).astype(mx.bfloat16)
     arrays = [(layer.weight, layer.scales, layer.biases) for layer in model.layers]
-    expected = [[matmul.lane_qmm(hidden[:rows], *weights, 64, 4, reader = "slices") for rows in (1, 7, 17)] for weights in arrays]
-    mx.eval(expected)
+    # Batches past 32 rows run in blocks, whose short last one is not a few-row call.
+    calls = [(hidden[:rows], [rows]) for rows in (1, 3, 4, 5, 6, 16, 17)] + [
+        (hidden[:batch * rows].reshape(batch, rows, -1), [32, batch * rows - 32]) for batch, rows in ((3, 12), (2, 20))]
+    lanes, lane = [], matmul.lane_qmm
+    def expect(x, blocks, weights, stock):
+        if stock:
+            return mx.quantized_matmul(x, *weights, group_size = 64, bits = 4)
+        flat = x.reshape(-1, 1024)
+        return mx.concatenate([lane(flat[start:start + 32], *weights, 64, 4, reader = "slices")
+                               for start in range(0, sum(blocks), 32)]).reshape(*x.shape[:-1], -1)
     assert inference.lane_drafter_projections(model) == 2
-    for layer, weights, reference in zip(model.layers, arrays, expected):
+    monkeypatch.setattr(matmul, "lane_qmm", lambda x, *a, **k: lanes.append(x.shape[0]) or lane(x, *a, **k))
+    for layer, weights, threshold in zip(model.layers, arrays, (None, few)):
         assert all(layer[name] is a for name, a in zip(("weight", "scales", "biases"), weights))
-        for rows, value in zip((1, 7, 17), reference):
-            assert mx.array_equal(layer(hidden[:rows]).view(mx.uint16), value.view(mx.uint16))
+        for x, blocks in calls:
+            stock = threshold is not None and threshold <= sum(blocks) <= 16
+            lanes.clear()
+            assert mx.array_equal(layer(x).view(mx.uint16), expect(x, blocks, weights, stock).view(mx.uint16)), blocks
+            assert lanes == ([] if stock else blocks)
+
+
+@pytest.mark.parametrize("weights, few", [
+    ((512, 1024, 64, 4), 4), ((512, 1024, 32, 5), 6), ((512, 1024, 64, 6), 6), ((512, 1024, 64, 8), 6), ((512, 1024, 64, 3), None),
+    ((512, 1024, 128, 4), None), ((480, 1024, 64, 4), None), ((528, 1024, 64, 4), None), ((512, 896, 64, 4), None), ((512, 1088, 64, 4), None),
+])
+def test_stock_few_rows_follow_mlx_dispatch(monkeypatch, weights, few):
+    from unsloth_zoo.mlx import nax
+    for name in ("_nax_gpu", "_stock_nax_kernels", "stock_qmm_mirrored"):
+        monkeypatch.setattr(nax, name, lambda: True)
+    assert nax.stock_few_rows(*weights) == few
+    for name in ("_nax_gpu", "_stock_nax_kernels", "stock_qmm_mirrored"):
+        with monkeypatch.context() as patch:
+            patch.setattr(nax, name, lambda: False)
+            assert nax.stock_few_rows(*weights) is None
 
 
 def test_a_long_prompts_first_round_reads_its_backlog_flush_and_prices_no_width(qwen_4bit, monkeypatch):
