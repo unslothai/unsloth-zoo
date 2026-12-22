@@ -849,9 +849,9 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
 _GROUPED_TORCH_MM_FAILED = set()
 # Above the fused row cap: decode fixed expert chunks, one Triton grouped GEMM per chunk window, rows found on the device
 # (no counts.tolist(), no per-chunk upload, no torch._grouped_mm, which is a syncing per-expert mm loop on sm_120).
-# UNSLOTH_GGUF_GROUPED_DEVICE: auto = sm80 / sm89 / sm_12x, 1 = any sm80+ device whose Triton grouped GEMM self-checks,
-# 0 = the host-counts loop. sm86 / sm87 unmeasured; sm90 / sm100 keep torch's native grouped GEMM, ROCm the fused kernel.
-_DEVICE_CHUNK_ARCHS = frozenset(((8, 0), (8, 9)))
+# UNSLOTH_GGUF_GROUPED_DEVICE: auto = sm80 / sm86 / sm89 / sm_12x, 1 = any sm80+ device whose Triton grouped GEMM self-checks,
+# 0 = the host-counts loop. sm87 unmeasured; sm90 / sm100 keep torch's native grouped GEMM, ROCm the fused kernel.
+_DEVICE_CHUNK_ARCHS = frozenset(((8, 0), (8, 6), (8, 9)))
 _DEVICE_CHUNKS_FAILED = set()
 _DEVICE_CHUNKS_DEFAULT = {}
 GROUPED_DEVICE_CHUNK_STATS = {"calls": 0, "chunks": 0}
@@ -860,6 +860,7 @@ GROUPED_DEVICE_CHUNK_STATS = {"calls": 0, "chunks": 0}
 # sm120 x @ W 256-value blocks stays at 224 (batch-4 loss parity was measured there). No entry = the caps above.
 _GROUPED_CAP_DEVICE = {
     (8, 0): {True: (40, 8, 48, 16), False: (80, 24, 48, 40)},
+    (8, 6): {True: (48, 24, 64, 40), False: (128, 48, 64, 112)},
     (8, 9): {True: (96, 64, 128, 80), False: (320, 160, 112, 256)},
     (12, 0): {True: (96, 64, 96, 64), False: (224, 96, 96, 224)},
 }

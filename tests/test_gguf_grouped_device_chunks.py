@@ -55,10 +55,10 @@ def _fake_cuda_x(monkeypatch, cap, rocm = False, dtype = torch.bfloat16):
     return X()
 
 
-@pytest.mark.parametrize("cap, want", [((12, 0), True), ((12, 1), True), ((8, 9), True), ((8, 0), True), ((8, 6), False),
+@pytest.mark.parametrize("cap, want", [((12, 0), True), ((12, 1), True), ((8, 9), True), ((8, 0), True), ((8, 6), True),
                                        ((8, 7), False), ((9, 0), False), ((10, 0), False), ((7, 5), False)])
 def test_default_archs(cap, want, fresh, monkeypatch):
-    # sm90 / sm100 keep torch's native grouped GEMM, below sm80 the mm loop; sm86 / sm87 unchanged until measured.
+    # sm90 / sm100 keep torch's native grouped GEMM, below sm80 the mm loop; sm87 unchanged until measured.
     assert gguf_ops._device_chunks_ok(_fake_cuda_x(monkeypatch, cap)) is want
 
 
@@ -144,10 +144,12 @@ def test_device_chunks_vs_fp64_and_host_chunks(ggml_type, transpose_b, dtype, ch
     assert err.max() <= stock_err.max() + 2 * torch.finfo(dtype).eps * scale
     # Negative control: a 2^-7 relative error must fail the mean bound.
     assert ((y.double() * (1 + 2 ** -7) - ref).abs().mean() > 1.5 * stock_err.mean() + 1e-6)
-    # The host-counts chunks give the same rows within one rounding of the output.
+    # The host-counts chunks may sum in another order (RTX 30): agree within the output's rounding plus
+    # half an eps of the magnitudes summed.
     monkeypatch.setenv("UNSLOTH_GGUF_GROUPED_DEVICE", "0")
-    host = gguf_grouped_mm(x, packed, ggml_type, shape, counts, transpose_b = transpose_b)
-    assert ((y.float() - host.float()).abs() <= 2 * torch.finfo(dtype).eps * host.float().abs() + 1e-6).all()
+    host = gguf_grouped_mm(x, packed, ggml_type, shape, counts, transpose_b = transpose_b).double()
+    eps, summed = torch.finfo(dtype).eps, _oracle(x.abs(), w.abs(), counts, transpose_b)
+    assert ((y.double() - host).abs() <= 2 * eps * host.abs() + eps / 2 * summed + 1e-6).all()
 
 
 @cuda
