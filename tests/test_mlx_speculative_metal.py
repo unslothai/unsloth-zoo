@@ -6242,6 +6242,7 @@ def test_a_context_block_projects_only_the_rows_its_sliding_layers_keep(qwen, mo
     projected, fc = [], drafter.model.fc
     monkeypatch.setattr(drafter.model, "fc", lambda x: projected.append(x.shape[1]) or fc(x))
     rows = []
+    monkeypatch.setattr(drafter.model, "prefill_context_limit", None, raising = False)   # mlx-vlm 0.8.6 trims the context itself
     for context_rows in (23, None):
         drafter.context_rows, row = context_rows, ContextRow(drafter.model.make_cache())
         drafter.push(row, [5], hidden)
