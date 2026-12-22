@@ -2222,7 +2222,8 @@ def _tokenize_text_row(example, tokenizer, field, eos, ends, auto_eos):
 
 def _warn_first_text_without_bos(dataset, processing_class, args, formatting_func, dataset_name):
     """The GPU route's warning, on the text TRL will tokenize."""
-    from unsloth_zoo.dataset_utils import _response_tokenizer, _warn_plain_text_without_bos
+    from unsloth_zoo.dataset_utils import _response_tokenizer
+    from unsloth_zoo.plain_text_bos import _warn_plain_text_without_bos
     first = next(iter(dataset), None) or {}
     if "input_ids" in first or "messages" in first or (getattr(args, "dataset_kwargs", None) or {}).get("skip_prepare_dataset"):
         return

@@ -393,7 +393,7 @@ class _MLXTokenizedDatasetView:
 
     def _warn_plain_text_without_bos(self):
         """The CUDA route's Gemma 4 warning; a row that cannot be rendered raises in train(), not here."""
-        from unsloth_zoo.dataset_utils import _warn_plain_text_without_bos
+        from unsloth_zoo.plain_text_bos import _warn_plain_text_without_bos
         try:
             row = self._dataset[0]
             if isinstance(row, dict) and "input_ids" in row: return

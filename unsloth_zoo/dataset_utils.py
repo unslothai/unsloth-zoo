@@ -4246,23 +4246,6 @@ def _tokenize_one_bos(tokenizer, texts, bos_token, add_special_tokens, **kwargs)
     return merged
 
 
-def _warn_plain_text_without_bos(processing_class, tokenizer, text, dataset_name):
-    """Gemma 4 instruct: the chat template writes BOS, tokenizer("text") does not, and GGUF runtimes always add one.
-    A LoRA trained on plain rows without BOS reads worse there. Adding it here alone would hurt every prompt without BOS."""
-    bos, bos_id = getattr(tokenizer, "bos_token", None), getattr(tokenizer, "bos_token_id", None)
-    template = getattr(processing_class, "chat_template", None) or getattr(tokenizer, "chat_template", None)
-    if dataset_name != "train" or not isinstance(text, str) or not bos or text.startswith(bos): return False
-    if not isinstance(template, str) or "<|turn>" not in template or "bos_token" not in template: return False
-    try:
-        if list(tokenizer.encode("a"))[:1] == [bos_id]: return False  # MLX's tokenizer wrapper is not callable
-    except Exception:
-        return False
-    print(f"Unsloth: Your plain-text rows have no {bos}, but GGUF runtimes always add one and will "
-          f"read this model worse. Before GGUF export, start each training row with {bos}, and each prompt outside GGUF too, "
-          "or train on messages.")
-    return True
-
-
 def sft_prepare_dataset(
     self,
     dataset: Union[Dataset, IterableDataset],
@@ -4282,7 +4265,8 @@ def sft_prepare_dataset(
     use_desc = isinstance(dataset, Dataset)
     # Imported here: this function's source is copied into the compiled trainer module.
     from unsloth_zoo.dataset_utils import _batched_columns, _iterable_batch_size, _row_tools, _response_tokenizer, _added_tokens
-    from unsloth_zoo.dataset_utils import _starts_with_bos, _tokenize_one_bos, _warn_plain_text_without_bos
+    from unsloth_zoo.dataset_utils import _starts_with_bos, _tokenize_one_bos
+    from unsloth_zoo.plain_text_bos import _warn_plain_text_without_bos
     tokenizer, _ = _response_tokenizer(processing_class)
     is_vlm = tokenizer is not processing_class
 

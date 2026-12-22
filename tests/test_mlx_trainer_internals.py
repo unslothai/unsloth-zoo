@@ -8991,9 +8991,12 @@ def test_train_refuses_dft_when_the_cce_head_falls_back(monkeypatch):
     ([{"x": "w1"}], lambda row: row["missing"], False),
     ([], None, False),
 ])
-def test_gemma4_plain_text_without_bos_warns_once(rows, func, warns, capsys):
+def test_gemma4_plain_text_without_bos_warns_once(rows, func, warns, capsys, monkeypatch):
+    import sys
     from test_sft_plain_text_bos_warning import _tokenizer
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
+
+    monkeypatch.setitem(sys.modules, "unsloth_zoo.dataset_utils", None)  # needs torch, absent on Apple Silicon
 
     class Wrapper:  # mlx-lm's TokenizerWrapper forwards attributes but is not callable
         def __init__(self, inner): self._inner = inner
