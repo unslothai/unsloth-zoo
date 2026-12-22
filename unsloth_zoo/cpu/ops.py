@@ -89,10 +89,11 @@ def _chunked_ce_forward_impl(hidden: torch.Tensor, weight: torch.Tensor, labels:
 
 
 def _native_bf16_gemm():
-    """bf16 GEMMs run in hardware (AMX / AVX512-BF16 on x86, BF16 on Arm), off Windows. Emulated bf16 GEMMs are far
-    slower than fp32 ones (EPYC 7763: 4.4 s vs 0.14 s for a 48-row head gradient). Windows keeps the fp32 path: no
-    gain measured there (EPYC 9V74)."""
-    if sys.platform == "win32":
+    """bf16 GEMMs run in hardware (AMX / AVX512-BF16 on x86, BF16 on Arm). Emulated bf16 GEMMs are far slower than fp32
+    ones (EPYC 7763: 4.4 s vs 0.14 s for a 48-row head gradient). cpu_bf16_supported reads the CPU flags on Linux and
+    times a bf16 GEMM against an fp32 one where there are none (Windows, macOS), so a CPU without bf16 keeps the fp32
+    path on every OS. UNSLOTH_CPU_HEAD_BF16=0 takes the fp32 path everywhere."""
+    if os.environ.get("UNSLOTH_CPU_HEAD_BF16", "1").strip().lower() in ("0", "false", "no", "off"):
         return False
     from .runtime import cpu_bf16_supported
     return cpu_bf16_supported()
