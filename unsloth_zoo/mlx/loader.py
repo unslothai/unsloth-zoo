@@ -4885,6 +4885,72 @@ def _keep_mistral5_router_biases(model_type) -> None:
         model.cast_predicate = property(lambda self: lambda name: not name.endswith(".router_biases"))
 
 
+def _ensure_mistral5_gradients(model_type) -> None:
+    """Gradients for the Mistral 5 functions mlx-vlm evaluates without any; their values stay mlx-vlm's."""
+    if model_type != "mistral5":
+        return
+    try:
+        attention, gdp, language = (importlib.import_module(f"mlx_vlm.models.mistral5.{name}") for name in ("attention", "gdp", "language"))
+    except ImportError:
+        return
+    if getattr(attention.round_fp8, "_unsloth_gradient", False):
+        return
+    import mlx.core as mx
+
+    stock_round, stock_inverse, stock_reduce = attention.round_fp8, gdp._unit_lower_inverse, language.reduce_experts
+    stock_kernel, stock_ops = attention.gated_delta_kernel, attention.gated_delta_ops
+
+    def round_fp8(x, group_size=32, scale=None):
+        rounded = mx.custom_function(lambda x: stock_round(x, group_size, scale))
+        rounded.vjp(lambda x, cotangent, _output: cotangent)  # straight-through
+        return rounded(x)
+
+    @mx.custom_function
+    def inverse(lower):
+        return stock_inverse(lower)
+
+    @inverse.vjp
+    def inverse_vjp(_lower, cotangent, output):
+        transposed = output.swapaxes(-1, -2)
+        return -(transposed @ cotangent @ transposed)
+
+    @mx.custom_function
+    def reduced(values, weights, order):
+        return stock_reduce(values, weights, order)
+
+    @reduced.vjp
+    def reduced_vjp(primals, cotangent, _output):
+        values, weights, order = primals
+        # float32 values take mlx-vlm's own differentiable path instead of its bfloat16 kernel.
+        _, (values_grad, weights_grad) = mx.vjp(
+            lambda v, w: stock_reduce(v, w, order), [values.astype(mx.float32), weights], [cotangent.astype(mx.float32)])
+        return values_grad.astype(values.dtype), weights_grad, mx.zeros_like(order)
+
+    def reduce_experts(values, weights, order=None):
+        return reduced(values, weights, mx.arange(weights.size, dtype=mx.uint32) if order is None else order)
+
+    # Calls of up to 8 tokens run this kernel instead of the tiled update.
+    @mx.custom_function
+    def kernel(*inputs):
+        return stock_kernel(*inputs)
+
+    @kernel.vjp
+    def kernel_vjp(primals, cotangents, _outputs):
+        arrays, mask = primals[:6], primals[6:]
+        y, state = cotangents
+        if mask:  # the kernel's output is zero at a masked step, unlike the ops'
+            y = mx.where(mask[0][..., None, None], y, 0)
+        _, grads = mx.vjp(lambda *arrays: stock_ops(*arrays, *mask), list(arrays), [y, state])
+        return (*grads, *(mx.zeros_like(m) for m in mask))
+
+    def gated_delta_kernel(q, k, v, g, beta, state, mask=None):
+        return kernel(q, k, v, g, beta, state, *(() if mask is None else (mask,)))
+
+    round_fp8._unsloth_gradient = True
+    attention.gated_delta_kernel = gated_delta_kernel
+    attention.round_fp8, gdp._unit_lower_inverse, language.reduce_experts = round_fp8, inverse, reduce_experts
+
+
 def _ensure_xing4_0_sliced_hyper_connection_base(model_type) -> None:
     """Slice Xing4.0's hyper-connection base where the installed forward splits it."""
 
@@ -11067,6 +11133,7 @@ class FastMLXModel:
             _ensure_verify_qk_norm_matches_decode()
             _ensure_xing4_0_sliced_hyper_connection_base(model_type)
             _keep_mistral5_router_biases(model_type)
+            _ensure_mistral5_gradients(model_type)
             _ensure_minicpmo_mlx_sanitize(model_type)
             _ensure_minicpmv4_7_text_positions(model_type)
             _ensure_audio_conv_sanitize(model_type)
