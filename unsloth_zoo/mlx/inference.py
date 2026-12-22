@@ -18772,7 +18772,6 @@ def _wrap_kv_make_mask(original, cls, bindings):
 
 
 def install_split_verify_masks():
-    """Tag short window masks from already loaded, pinned stock cache classes."""
     specs = (
         ("RotatingKVCache", _wrap_rotating_make_mask, {"create_causal_mask": _CAUSAL_MASK_FP, **_ROTATING_CACHE_FPS}),
         ("KVCache", _wrap_kv_make_mask, {"create_causal_mask": _CAUSAL_MASK_FP, "create_attention_mask": _ATTN_MASK_FP,

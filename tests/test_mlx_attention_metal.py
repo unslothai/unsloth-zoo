@@ -2244,7 +2244,7 @@ def _assert_no_worse_than_stock(got, q, k, v, scale, window_size=-1, sinks=None,
     ref = _fp32_sliding_ref(q, k, v, scale, window_size=window_size, sinks=sinks)
     mx.eval(got, stock, ref)
     ge, se = mx.abs(got.astype(mx.float32) - ref), mx.abs(stock.astype(mx.float32) - ref)
-    slack = 1e-5  # FP32 reduction order
+    slack = 1e-5
     assert float(ge.max().item()) <= float(se.max().item()) + slack, (q.dtype, q.shape, k.shape, window_size)
     for row in rows:
         assert float(ge[:, :, row].mean().item()) <= float(se[:, :, row].mean().item()) + slack, (q.dtype, row)
