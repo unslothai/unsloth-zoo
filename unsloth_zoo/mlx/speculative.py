@@ -1683,6 +1683,8 @@ class SizedTreeBudget:
         self._plain_prior = plain_prior
         self.compare_chain = compare_chain
         self._emitted, self._spent = _Ema(), _Ema()
+        # Tree rounds run where a copy was on offer: a drafter also does best where the text repeats its prompt.
+        self._copyable = _Ema(), _Ema()
         self._recent, self._yielded, self._probe_after = (_Ema(), _Ema()), 0, self.YIELD_PROBES[0]
         self.yields = 0
         self._rounds, self._reply = 0, None
@@ -1728,8 +1730,13 @@ class SizedTreeBudget:
     def plain_step(self) -> None:
         self._yielded = min(self._yielded + 1, self._probe_after)
 
-    def _rate(self) -> float | None:
-        return self._emitted.value / self._spent.value if self._emitted.count >= self.RATE_ROUNDS else None
+    def _rate(self, copyable: bool = False) -> float | None:
+        emitted, spent = self._copyable if copyable else (self._emitted, self._spent)
+        return emitted.value / spent.value if emitted.count >= (self.PROBE_SAMPLES if copyable else self.RATE_ROUNDS) else None
+
+    def observe_copyable(self, rows: int, emitted: int) -> None:
+        for ema, sample in zip(self._copyable, (emitted, self._cost(rows))):
+            ema.update(sample, self.RATE_ALPHA)
 
     def _cost(self, rows: int) -> float:
         if self._prices is not None:
@@ -2690,6 +2697,12 @@ class SpeculativeEngine:
                              plain: float | None = None) -> RoundPlan | None:
         if not state.copy_available or (tree_rate := budget._rate()) is None:
             return None
+        # A plain window's alternative is a plain step, and it runs no trees to compare with.
+        if plain is None:
+            if (beside := budget._rate(copyable = True)) is None:
+                return None
+            # Copies that win stop refreshing the rate beside them; the overall one keeps moving.
+            tree_rate = max(tree_rate, beside)
         from mlx_vlm.speculative.common import DECODE_BLOCK_SIZE
 
         measured = self.controller.verify_cost.get(1, {})
@@ -3042,6 +3055,8 @@ class SpeculativeEngine:
             # Off the drafted arrays, whose first rows the verified ones are: a slice would be a new op to wait on.
             verified = (values.tolist()[: tree.tokens.size] for values in (drafted.block.depth, drafted.parent, drafted.logq))
             calibration.observe(*verified, rows)
+        if copy:
+            budget.observe_copyable(tree.tokens.size, len(taken))
         for proposed, actual in zip(copy, taken):
             states[0].stats.copy.update(float(proposed == actual), self.controller.acceptance_alpha)
             if proposed != actual:
