@@ -2714,9 +2714,8 @@ class SpeculativeEngine:
         from mlx_vlm.speculative.common import DECODE_BLOCK_SIZE
 
         measured = self.controller.verify_cost.get(1, {})
-        best, best_rate = None, tree_rate * self.controller.hysteresis
-        if plain is not None:
-            best_rate = max(best_rate, 1 / plain)
+        # A plain window's alternative is a plain step: the slower tree rate can still hold a better past.
+        best, best_rate = None, tree_rate * self.controller.hysteresis if plain is None else 1 / plain
         for count in range(1, self.controller._cap(state, state.copy_available) + 1):
             copy = RowPlan("copy", count)
             prior = budget._cost(rows) * math.ceil((count + 1) / DECODE_BLOCK_SIZE)
