@@ -22,6 +22,18 @@ from unsloth_zoo.mlx.speculative import (
 )
 
 
+@pytest.fixture(autouse = True)
+def _simulated_attention_tree_imports(request, monkeypatch):
+    from mlx_simulation import mlx_is_simulated
+
+    # The simulation hides this package so that nothing reports the engine as available; these tests build one anyway.
+    if mlx_is_simulated() and request.node.name.startswith("test_attention_"):
+        common = SimpleNamespace(DECODE_BLOCK_SIZE = 8, generation_stream = None, verify_forward = None)
+        monkeypatch.setitem(sys.modules, "mlx_vlm.speculative", SimpleNamespace(common = common))
+        monkeypatch.setitem(sys.modules, "mlx_vlm.speculative.common", common)
+        monkeypatch.setattr(S.mx, "stream", nullcontext)
+
+
 @pytest.mark.parametrize("entrypoint", ["engine", "batch"])
 def test_quantized_decode_keeps_each_rows_padding_mask(entrypoint, monkeypatch):
     import mlx.core as mx
@@ -2747,22 +2759,17 @@ def test_a_close_plain_rival_is_probed_only_once_its_price_is_stale():
 
 
 def _attention_steps(drafter):
-    from mlx_simulation import mlx_is_simulated
-
-    # The simulation hides this package so that nothing reports the engine as available. Its constructor only
-    # stores these two, and the callers here replace the verify step.
-    with pytest.MonkeyPatch.context() as patched:
-        if mlx_is_simulated():
-            common = SimpleNamespace(generation_stream=None, verify_forward=None)
-            patched.setitem(sys.modules, "mlx_vlm.speculative", SimpleNamespace(common=common))
-            patched.setitem(sys.modules, "mlx_vlm.speculative.common", common)
-        engine = SpeculativeEngine(SimpleNamespace(), DraftController(max_depth=7), drafter)
+    engine = SpeculativeEngine(SimpleNamespace(), DraftController(max_depth=7), drafter)
     engine._rows = [S._Row(S.EngineRow([], 1, []), engine.controller)]
     return engine
 
 
 @pytest.mark.parametrize("recover", [False, True])
 def test_attention_tree_plain_fallback_recovers(monkeypatch, recover):
+    from mlx_simulation import mlx_is_simulated
+
+    if mlx_is_simulated():
+        pytest.skip("needs real mlx arrays: torch's Tensor.size is a method")
     mx = S.mx
     budget = SizedTreeBudget({8: 0.068}, plain_prior=0.2, compare_chain=True)
     budget.pinned = 8
@@ -2969,6 +2976,10 @@ def test_attention_tree_prices_a_wide_copy_as_one_pass():
     ((8, 16), (2, 12), True, [8, 4]), ((4, 8), (1, 12), True, [8, 4]), ((8, 16), (1, 12), False, [8, 4]),
 ])
 def test_attention_chain_verifies_an_offered_width_in_one_pass(monkeypatch, widths, shape, compare, calls):
+    from mlx_simulation import mlx_is_simulated
+
+    if mlx_is_simulated():
+        pytest.skip("needs real mlx-vlm caches")
     from mlx_vlm.models.cache import KVCache, RotatingKVCache
 
     mx, ran, window, kept = S.mx, [], 2048, shape[1] - 1
@@ -3048,6 +3059,7 @@ def test_attention_tree_warmup_keeps_a_wide_round_only_at_a_low_price(monkeypatc
 @pytest.mark.parametrize("on_nax, nax_passes", [(False, False), (True, False), (True, True)])
 def test_wide_split_tree_masks_need_a_probe_of_their_own(monkeypatch, on_nax, nax_passes):
     attention, asked = I.attention, []
+    monkeypatch.setattr(attention, "mlx_setting", lambda name, default: default)
     monkeypatch.setattr(attention, "_SPLIT_TREE_PROBES", {})
     monkeypatch.setattr(attention.nax, "nax_available", lambda: on_nax)
     monkeypatch.setattr(attention, "split_verify_attention_available", lambda: True)

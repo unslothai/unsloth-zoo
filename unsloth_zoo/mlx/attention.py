@@ -3815,9 +3815,9 @@ _SPLIT_TREE_NAX_SOURCE = r"""
   const device T* V = v + batch * v_strides[0] + kv_head * v_strides[1];
   auto keys = rows_of(K, k_strides[2], 0);
   auto Q = score_op.template get_left_input_cooperative_tensor<T, T, float>();
-  auto S = score_op.template get_destination_cooperative_tensor<decltype(Q), decltype(keys), float>();
+  auto S = score_op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(Q)>, metal::remove_addrspace_t<decltype(keys)>, float>();
   auto P = value_op.template get_left_input_cooperative_tensor<half, T, float>();
-  auto O = value_op.template get_destination_cooperative_tensor<decltype(P), decltype(keys), float>();
+  auto O = value_op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(P)>, metal::remove_addrspace_t<decltype(keys)>, float>();
 
   const device T* q_head = q + batch * q_strides[0] + kv_head * gqa * q_strides[1];
   STEEL_PRAGMA_UNROLL
