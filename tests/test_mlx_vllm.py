@@ -118,7 +118,7 @@ def test_load_vllm_starts_an_in_process_metal_engine_on_the_loaded_checkpoint(mo
     engine = vllm_utils.load_vllm(model, max_seq_length=512, gpu_memory_utilization=0.3, max_lora_rank=32, seed=7)
     assert engine.kwargs == dict(
         model="/snap/qwen", max_model_len=512, gpu_memory_utilization=0.3, seed=7, trust_remote_code=False,
-        enable_lora=True, max_lora_rank=32, max_loras=1,
+        logprobs_mode="processed_logprobs", enable_lora=True, max_lora_rank=32, max_loras=1,
     )
     # trust_remote_code=True at from_pretrained reaches vLLM and the model_file guard of the engine's own load.
     from unsloth_zoo.mlx.loader import _MLX_MODEL_FILE_TRUST
@@ -136,6 +136,31 @@ def test_load_vllm_starts_an_in_process_metal_engine_on_the_loaded_checkpoint(mo
     assert "enable_lora" not in full.kwargs and len(created) == 3
     vllm_utils.attach_vllm_engine(model, engine)
     assert model.vllm_engine is engine and model.fast_generate("hi")[0] == "generated"
+
+
+def test_untruncated_logprobs_report_the_row_before_the_filters(monkeypatch):
+    import torch
+
+    class Sampler:  # vllm-metal's, in the parts that matter: every step edits the logits in place
+        @staticmethod
+        def apply_temperature(logits, temperature):
+            return logits.div_(temperature)
+
+        def sample(self, logits, temperature, logprobs=True):
+            logits = self.apply_temperature(logits, temperature)
+            logits[:, 0] = -float("inf")
+            return logits.argmax(-1), logits.log_softmax(-1) if logprobs else None
+    original = dict(vars(Sampler))
+    for name in ("vllm_metal", "vllm_metal.v1"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "vllm_metal.v1.model_runner", types.SimpleNamespace(Sampler=Sampler))
+    rows, sampler = torch.tensor([[3.0, 1.0, 2.0], [0.0, 5.0, 1.0]]), Sampler()
+    with vllm_utils.untruncated_logprobs():
+        sampled, logprobs = sampler.sample(rows.clone(), 2.0)
+        assert sampler.sample(rows.clone(), 2.0, logprobs=False)[1] is None
+    assert sampled.tolist() == [2, 1] and torch.equal(logprobs, (rows / 2).log_softmax(-1))
+    assert vars(Sampler)["sample"] is original["sample"] and type(vars(Sampler)["apply_temperature"]) is staticmethod
+    assert torch.isinf(sampler.sample(rows.clone(), 2.0)[1][:, 0]).all()
 
 
 def _tiny(seed, width=128, dtype="bfloat16"):

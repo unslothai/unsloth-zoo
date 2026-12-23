@@ -665,6 +665,8 @@ from .grpo import (
     grpo_scores_old_apart,
     grpo_stochastic_forward,
     grpo_truncated_support,
+    grpo_vllm_bans_tokens,
+    grpo_warn_unreplayed_penalties,
     grpo_untruncated_logprobs,
     grpo_warn_full_vocabulary_scoring,
     make_grpo_cce_loss_fn,
@@ -1979,7 +1981,9 @@ class MLXGRPOConfig(MLXTrainingConfig):
     # Shared-prompt training forward (CUDA Unsloth's PrefixGrouper); None reads UNSLOTH_GRPO_PREFIX_GROUPER, off if unset.
     prefix_grouper: bool | None = field(default=None, kw_only=True)
     rollout_logprobs_as_old: bool | None = field(default=None, kw_only=True)
-    # Importance sampling correction against the MLX engine's own sampler: opt-in (None is off), unlike TRL's vLLM default.
+    # Importance sampling correction against the rollout engine's own sampler: None is on for a run with a vLLM engine, as
+    # in TRL and CUDA Unsloth (its image prompts may still sample on MLX, and are corrected against that), unless
+    # vllm_sampling_params bans or biases tokens; it is off without one.
     # The mode and clips below weight it, and REINFORCE under rollout_logprobs_as_old; None mode is token_truncate.
     vllm_importance_sampling_correction: bool | None = field(default=None, kw_only=True)
     vllm_importance_sampling_mode: str | None = field(default=None, kw_only=True)
@@ -10296,13 +10300,9 @@ class MLXGRPOTrainer(MLXTrainer):
                 "differs from the one being trained and GRPO samples on MLX."
             )
         self._grpo_vllm = engine is not None and adapted and shared
-        if self._grpo_vllm and (grpo_objective(args).sampler_kl_coef or args.vllm_importance_sampling_correction):
-            import warnings
-            warnings.warn(
-                "Unsloth MLX GRPO: vLLM's sampling log-probs are not captured, so importance sampling correction is "
-                "off and the sampler KL compares the policy with pi_old, or with itself when no old log-probs are scored.",
-                stacklevel=2,
-            )
+        if self._grpo_vllm and args.vllm_importance_sampling_correction is None:
+            args.vllm_importance_sampling_correction = not grpo_vllm_bans_tokens(args)
+        grpo_warn_unreplayed_penalties(args, self._grpo_vllm)
         max_tokens = grpo_sampling(args).max_tokens
         if max_tokens >= args.max_seq_length:
             raise ValueError(
@@ -10325,7 +10325,7 @@ class MLXGRPOTrainer(MLXTrainer):
         """Rollout SamplingParams kwargs when this GRPO run samples through the model's vLLM engine, else None."""
         if not getattr(self, "_grpo_vllm", False):
             return None
-        return vllm_rollout_params(grpo_sampling(self.args), plan.eos_id, self.args.vllm_sampling_params)
+        return vllm_rollout_params(plan.sampling, plan.eos_id, self.args.vllm_sampling_params, captures=plan.captures)
 
     def _syncs_reference(self, args):
         adapted = next(iter_mlx_lora_modules(self.model), None) is not None
@@ -10340,14 +10340,12 @@ class MLXGRPOTrainer(MLXTrainer):
         objective = grpo_objective(args)
         reads = objective.sampler_kl_coef != 0.0 or bool(args.vllm_importance_sampling_correction)
         # The off-policy mask reads the native engine's log-probs only where centering already records them.
-        reads = reads or bool(centering) and objective.off_policy_mask_threshold is not None
-        return reads and not self._grpo_vllm  # vLLM rollouts return no MLX log-prob arrays
+        return reads or (self._grpo_vllm or bool(centering)) and objective.off_policy_mask_threshold is not None
 
     def _grpo_rollout_options(self, args, centering, support):
         return dict(
-            sampling=grpo_sampling(args), score_temperature=args.temperature,
-            # vLLM rollouts return no MLX log-prob arrays.
-            rollout_logprobs_as_old=args.rollout_logprobs_as_old and not self._grpo_vllm,
+            sampling=grpo_sampling(args, self._grpo_vllm), score_temperature=args.temperature,
+            rollout_logprobs_as_old=args.rollout_logprobs_as_old,
             sampler_logprobs=self._grpo_reads_sampler(args, centering), sampler_head=centering,
             untruncated_logprobs=grpo_untruncated_logprobs(args), truncated_support=support,
         )

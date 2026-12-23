@@ -243,6 +243,8 @@ def load_vllm(model, *, max_seq_length, gpu_memory_utilization=0.5, max_lora_ran
         max_model_len=int(max_seq_length),
         gpu_memory_utilization=float(gpu_memory_utilization),
         seed=seed,
+        # The sampler's own distribution, as CUDA Unsloth's training engine reports it; vLLM's default is raw_logprobs.
+        logprobs_mode="processed_logprobs",
         # Consent from_pretrained recorded; its loader scope has ended by now.
         trust_remote_code=bool(getattr(model, "_unsloth_trust_remote_code", False)),
     )
@@ -265,6 +267,32 @@ def load_vllm(model, *, max_seq_length, gpu_memory_utilization=0.5, max_lora_ran
         _MLX_MODEL_FILE_TRUST.reset(token)
     engine._unsloth_in_memory_lora = _serve_in_memory_loras(engine)
     return engine
+
+
+@contextlib.contextmanager
+def untruncated_logprobs():
+    """While active, vllm-metal's Torch sampler reports log_softmax(logits / T) from before min-p / top-k / top-p, as
+    CUDA Unsloth's patched vLLM; its draws are unchanged."""
+    from vllm_metal.v1.model_runner import Sampler
+
+    sample, apply_temperature = Sampler.sample, Sampler.apply_temperature
+    scaled = []
+
+    def record(*args, **kwargs):
+        logits = apply_temperature(*args, **kwargs)
+        scaled.append(logits.log_softmax(-1))  # before the filters edit logits in place
+        return logits
+
+    def reported(self, *args, **kwargs):
+        scaled.clear()
+        sampled, logprobs = sample(self, *args, **kwargs)
+        return sampled, scaled.pop() if scaled and logprobs is not None else logprobs
+
+    Sampler.sample, Sampler.apply_temperature = reported, staticmethod(record)
+    try:
+        yield
+    finally:
+        Sampler.sample, Sampler.apply_temperature = sample, staticmethod(apply_temperature)
 
 
 def _serve_in_memory_loras(engine):

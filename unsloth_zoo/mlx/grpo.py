@@ -190,40 +190,74 @@ def _is_conversational_prompt(prompt):
 
 
 class _VLLMRollout:
-    """A vLLM completion for cut_completion: vLLM keeps its stop token in token_ids, so only an EOS ends it untruncated."""
+    """A vLLM completion as the MLX engine reports one: vLLM keeps its stop token in token_ids, so only an EOS, or a
+    stop string below the length limit, ends it untruncated; head is the top-k size of its flat log-probs."""
 
     finish_reason = None
 
-    def __init__(self, completion):
-        self.token_ids = list(completion.token_ids)
+    def __init__(self, completion, eos_id=None, limit=0, head=None):
+        ids = list(completion.token_ids)
+        self.token_ids = ids[:ids.index(eos_id) + 1] if eos_id in ids else ids
+        # Or the engine's own context, or a request it gave up on.
+        self.capped = len(ids) >= limit or getattr(completion, "finish_reason", "stop") != "stop"
+        if head is not None:  # per token: the sampled one, then the top-k
+            rows = lambda values, kind: mx.array(np.array(values, kind).reshape(-1, head + 1)[:len(self.token_ids)])  # noqa: E731
+            ids, logps = rows(completion.logprobs.token_ids, np.int32), rows(completion.logprobs.logprobs, np.float32)
+            self.logprob_array, self.logprob_head = logps[:, 0], (ids[:, 1:], logps[:, 1:])
 
 
 # GRPOConfig owns these, so vllm_sampling_params never overrides them (CUDA Unsloth's rule).
 _VLLM_CONFIG_OWNED = ("seed", "n", "temperature", "max_tokens", "logprobs")
+_VLLM_FILTERS = ("top_p", "top_k", "min_p", "repetition_penalty")
+# vLLM applies these before top-k / top-p / min-p, and the trainer replays none of them.
+_VLLM_UNREPLAYED = ("presence_penalty", "frequency_penalty", "logit_bias", "min_tokens", "bad_words", "allowed_token_ids",
+                    "logits_processors", "structured_outputs")
 
 
-def vllm_rollout_params(sampling, eos_id, vllm_sampling_params=None):
-    """SamplingParams kwargs for GRPO rollouts: the config's sampling, then the fields vllm_sampling_params sets
-    (``_set_kwargs``, else what differs from vLLM's defaults) except those GRPOConfig owns."""
+def grpo_vllm_bans_tokens(config):
+    """Whether the rollouts' log-probs may be normalised over a set of allowed tokens (any unreplayed option but the
+    penalties). CUDA Unsloth scores the policy over vLLM's own sets (``return_sampling_mask``); vllm-metal reports none."""
+    user = _vllm_overrides(config.vllm_sampling_params)
+    return any(user.get(name) for name in _VLLM_UNREPLAYED[2:])
+
+
+def _vllm_overrides(vllm_sampling_params):
+    """The fields a SamplingParams sets (``_set_kwargs``, else what differs from vLLM's defaults) but GRPOConfig's."""
     import inspect
 
+    if vllm_sampling_params is None:
+        return {}
+    kind = type(vllm_sampling_params)
+    names = inspect.signature(kind).parameters
+    overrides = getattr(vllm_sampling_params, "_set_kwargs", None)
+    if overrides is None:
+        default = kind()
+        overrides = {
+            name: getattr(vllm_sampling_params, name) for name in names
+            if not name.startswith("_") and hasattr(vllm_sampling_params, name)
+            and getattr(vllm_sampling_params, name) != getattr(default, name, None)
+        }
+    return {name: value for name, value in overrides.items() if name in names and name not in _VLLM_CONFIG_OWNED}
+
+
+def vllm_rollout_params(sampling, eos_id, vllm_sampling_params=None, *, captures=False):
+    """SamplingParams kwargs for GRPO rollouts: the config's sampling, then _vllm_overrides; a rollout that captures its
+    log-probs owns their format too."""
     params = dict(
         temperature=sampling.temperature, top_p=sampling.top_p, top_k=sampling.top_k or -1,
         min_p=sampling.min_p or 0.0, repetition_penalty=sampling.repetition_penalty, stop_token_ids=[eos_id],
     )
-    if vllm_sampling_params is not None:
-        kind = type(vllm_sampling_params)
-        names = inspect.signature(kind).parameters
-        overrides = getattr(vllm_sampling_params, "_set_kwargs", None)
-        if overrides is None:
-            default = kind()
-            overrides = {
-                name: getattr(vllm_sampling_params, name) for name in names
-                if not name.startswith("_") and hasattr(vllm_sampling_params, name)
-                and getattr(vllm_sampling_params, name) != getattr(default, name, None)
-            }
-        params.update((name, value) for name, value in overrides.items()
-                      if name in names and name not in _VLLM_CONFIG_OWNED)
+    overrides = _vllm_overrides(vllm_sampling_params)
+    if sampling.min_p_first:  # grpo_sampling merged these already
+        overrides = {name: value for name, value in overrides.items() if name not in _VLLM_FILTERS}
+    params.update(overrides)
+    if captures:
+        params.pop("flat_logprobs", None)
+        if params.pop("logprob_token_ids", None):
+            warnings.warn(
+                "Unsloth MLX GRPO: ignoring vllm_sampling_params.logprob_token_ids, which would replace the rollout "
+                "log-probs the loss reads.", stacklevel=2,
+            )
     if params["top_p"] == 0:  # keeps only the most likely token (HF's min_tokens_to_keep=1); vLLM wants 0 < top_p <= 1
         params.update(top_p=1.0, top_k=1)
     return params
@@ -358,13 +392,10 @@ def completion_logps(model, batch, temperature, entropy=None, head=None, support
 def kept_set_logps(logits, targets, support):
     """Log-probs of targets renormalised over support's kept set of the detached logits, the target always kept; a tied
     target top-p's sort dropped replaces a kept boundary token, so the set keeps its size (CUDA's _truncated_support_keep)."""
-    detached = mx.stop_gradient(logits)
-    keep = hf_logits_filter(support, detached) > -mx.inf
-    index = targets[..., None]
-    selected = mx.take_along_axis(detached, index, axis=-1)
+    detached, index, vocab = mx.stop_gradient(logits), targets[..., None], mx.arange(logits.shape[-1])
+    keep, selected = hf_logits_filter(support, detached) > -mx.inf, mx.take_along_axis(detached, index, axis=-1)
     smallest = mx.min(mx.where(keep, detached, mx.inf), axis=-1, keepdims=True)
     tied = ~mx.take_along_axis(keep, index, axis=-1) & (selected == smallest)
-    vocab = mx.arange(logits.shape[-1])
     boundary = vocab == mx.argmax((keep & (detached == smallest)).astype(mx.int32), axis=-1, keepdims=True)
     keep = (keep & ~(boundary & tied)) | (vocab == index)
     kept = mx.where(keep, logits, -mx.inf)
@@ -909,6 +940,7 @@ class GRPOSampling:
     top_k: int | None = None
     min_p: float | None = None
     repetition_penalty: float = 1.0
+    min_p_first: bool = False  # vLLM's order: min-p before top-k and top-p
 
     def __post_init__(self):
         valid = {
@@ -957,11 +989,18 @@ def hf_logits_warper(sampling, prompt_ids):
 
 
 def hf_logits_filter(sampling, logits):
-    """HF's temperature, top-k, top-p and min-p over the last axis of float32 logits, each row on its own."""
+    """HF's temperature, top-k, top-p and min-p (or vLLM's order) over the last axis of float32 logits, each row on its own."""
     if sampling.temperature != 1.0:
         logits = logits / sampling.temperature
     removed = mx.array(-float("inf"), mx.float32)
     vocab = logits.shape[-1]
+
+    def min_p(logits):
+        probs = mx.softmax(logits, axis=-1)
+        floor = sampling.min_p * mx.max(probs, axis=-1, keepdims=True)
+        return mx.where(probs < floor, removed, logits)
+    if sampling.min_p and sampling.min_p_first:
+        logits = min_p(logits)
     if sampling.top_k:
         kept = vocab - min(int(sampling.top_k), vocab)
         cutoff = mx.sort(logits, axis=-1)[..., kept:kept + 1]
@@ -974,11 +1013,7 @@ def hf_logits_filter(sampling, logits):
         below = mx.logical_and(below, mx.arange(vocab) < vocab - 1)
         dropped = mx.take_along_axis(below, mx.argsort(order, axis=-1), axis=-1)
         logits = mx.where(dropped, removed, logits)
-    if sampling.min_p:
-        probs = mx.softmax(logits, axis=-1)
-        floor = sampling.min_p * mx.max(probs, axis=-1, keepdims=True)
-        logits = mx.where(probs < floor, removed, logits)
-    return logits
+    return min_p(logits) if sampling.min_p and not sampling.min_p_first else logits
 
 
 def _rollout_sampling(sampling, prompt_ids, always_float32=False):
@@ -1571,9 +1606,9 @@ class GRPOBatchPlan:
             return self._finish_generation(visit, prompts, read, encoded, self._generate_vllm(visit, prompts))
         engine = None if images else generate_module.text_engine_model(self._model)
         text = engine is not None
-        recorded, draw = _rollout_draw(self.sampling, self.untruncated_logps and self._captures)
+        recorded, draw = _rollout_draw(self.sampling, self.untruncated_logps and self.captures)
         # mlx-vlm records, and the kept set is rebuilt from, the float32 rows its logits processors make.
-        processed = not text and (self._captures or self.truncated_support is not None)
+        processed = not text and (self.captures or self.truncated_support is not None)
         requests = [
             GenerationRequest(
                 prompt_token_ids=self._prompt_ids[prompt],
@@ -1593,8 +1628,8 @@ class GRPOBatchPlan:
         share = rows >= len(requests) and not (native and _length_dependent_ropes(self._model))
         defaults = GenerationDefaults(
             max_tokens=self.sampling.max_tokens, stop_token_ids=(self.eos_id,),
-            logits_warp=None if processed else _rollout_sampling(recorded, (), self._captures)[1], batched_draws=True,
-            logprob_arrays=self._captures, logprob_top_k=self.sampler_head, draw_filter=draw,
+            logits_warp=None if processed else _rollout_sampling(recorded, (), self.captures)[1], batched_draws=True,
+            logprob_arrays=self.captures, logprob_top_k=self.sampler_head, draw_filter=draw,
             token_ids_only=True,  # completions are decoded once, after the cut
             completion_batch_size=rows, share_prompt_prefill=share,
             # Rows prefilled already start decoding at once; full prompts keep the ordinary prefill width.
@@ -1612,25 +1647,32 @@ class GRPOBatchPlan:
         """Rollouts from the model's vLLM engine with a snapshot of the live adapter."""
         from vllm import SamplingParams as VLLMSamplingParams
 
-        from .vllm_utils import load_lora, release_lora
+        from ..score_centering import _lift_engine_max_logprobs
+        from .vllm_utils import load_lora, release_lora, untruncated_logprobs
 
+        head = self.sampler_head if self.captures else None
+        captured = {} if head is None else {"logprobs": head, "flat_logprobs": True}
+        _lift_engine_max_logprobs(self._model.vllm_engine, head or 0)
         request = load_lora(self._model, load_tensors=True)
         params = [
             VLLMSamplingParams(
                 **self._vllm_params, max_tokens=self._max_tokens[prompt],
-                seed=_derived_seed(self.seed, visit, 0, row),
+                seed=_derived_seed(self.seed, visit, 0, row), **captured,
             )
             for row, prompt in enumerate(prompts)
         ]
+        untruncated = bool(captured) and self.untruncated_logps and _filtered(self.sampling)
         try:
-            with self._rollout_context():  # an in-process engine runs its MLX layers on this thread
+            # An in-process engine runs its MLX layers on this thread.
+            with self._rollout_context(), untruncated_logprobs() if untruncated else nullcontext():
                 outputs = self._model.vllm_engine.generate(
                     [{"prompt_token_ids": list(self._prompt_ids[prompt])} for prompt in prompts],
                     params, lora_request=request, use_tqdm=False,
                 )
         finally:
             release_lora(self._model, request)
-        return [_VLLMRollout(output.outputs[0]) for output in outputs]
+        return [_VLLMRollout(output.outputs[0], self.eos_id, self._max_tokens[prompt], head)
+                for output, prompt in zip(outputs, prompts)]
 
     def _finish_generation(self, visit, prompts, read, encoded, results):
         cut = [
@@ -1640,7 +1682,7 @@ class GRPOBatchPlan:
         completion_ids = [ids for ids, _ in cut]
         rollout = self._rollout_logps(prompts, results, completion_ids) if self.rollout_old or self.sampler_logps else None
         heads = self._rollout_heads(prompts, results) if self.sampler_head else None
-        truncated = np.array([flag for _, flag in cut], dtype=bool)
+        truncated = np.array([flag and getattr(result, "capped", True) for (_, flag), result in zip(cut, results)], dtype=bool)
         rows = [read[prompt] for prompt in prompts]
         texts = [self._decode(ids) for ids in completion_ids]
         lengths = np.array([len(ids) for ids in completion_ids])
@@ -1792,7 +1834,7 @@ class GRPOBatchPlan:
         return rows
 
     @property
-    def _captures(self):
+    def captures(self):
         return self.rollout_old or self.sampler_logps or bool(self.sampler_head)
 
     def _rollout_heads(self, prompts, results):
@@ -2169,8 +2211,9 @@ _GENERATION_KWARGS = (
 )
 
 
-def grpo_sampling(config):
-    """Rollout sampling a GRPO config asks for; generation_kwargs override the named fields, as TRL updates its GenerationConfig with them."""
+def grpo_sampling(config, vllm=False):
+    """Rollout sampling a GRPO config asks for; generation_kwargs override the named fields, as TRL updates its GenerationConfig with them;
+    vllm is a run whose vLLM engine also reads vllm_sampling_params."""
     kwargs = dict(config.generation_kwargs or {})
     unsupported = sorted(set(kwargs) - set(_GENERATION_KWARGS))
     if unsupported:
@@ -2180,12 +2223,20 @@ def grpo_sampling(config):
         )
     if kwargs.pop("do_sample", True) is not True:
         raise ValueError("Unsloth MLX GRPO: GRPO samples its completions, so do_sample must be True.")
-    return GRPOSampling(
+    sampling = GRPOSampling(
         max_tokens=kwargs.pop("max_new_tokens", config.max_completion_length),
         **{
             name: kwargs.get(name, getattr(config, name))
             for name in ("temperature", "top_p", "top_k", "min_p", "repetition_penalty")
         },
+    )
+    if not vllm:
+        return sampling
+    params = vllm_rollout_params(sampling, None, config.vllm_sampling_params)
+    return dataclasses.replace(
+        sampling, temperature=sampling.temperature and max(sampling.temperature, 0.01),  # vLLM's floor
+        top_p=params["top_p"], top_k=max(params["top_k"], 0) or None, min_p=params["min_p"] or None,
+        repetition_penalty=params["repetition_penalty"], min_p_first=True,
     )
 
 
@@ -2280,15 +2331,20 @@ def grpo_importance_sampling(config):
     }
 
 
-def _replay_blockers(config, sampling):
-    return [f"repetition_penalty={sampling.repetition_penalty}"] * (sampling.repetition_penalty != 1.0) + [
-        f"rollout temperature={sampling.temperature} != trainer temperature={config.temperature}"
-    ] * (sampling.temperature != config.temperature)
+def _replay_blockers(config, sampling, vllm):
+    """What a rollout sampled with that the trainer's scoring does not replay."""
+    user = _vllm_overrides(config.vllm_sampling_params) if vllm else {}
+    blockers = [f"vllm_sampling_params.{name}" for name in _VLLM_UNREPLAYED if user.get(name)]
+    if sampling.repetition_penalty != 1.0:
+        blockers.append(f"repetition_penalty={sampling.repetition_penalty}")
+    if sampling.temperature != config.temperature:
+        blockers.append(f"rollout temperature={sampling.temperature} != trainer temperature={config.temperature}")
+    return blockers
 
 
 def grpo_score_centering_k(config, *, vllm=False, kept_set=False, warn=True):
     """Head size k UNSLOTH_GRPO_SCORE_CENTERING asks for (0 / off, 1 / on = 32, an integer >= 2 = k), 0 where it cannot
-    center the loss's own score, as CUDA Unsloth: REINFORCE only, on the MLX engine's rollouts of the sampler's own
+    center the loss's own score, as CUDA Unsloth: REINFORCE only, on rollouts of the sampler's own
     distribution (the processed rows, or unfiltered sampling), and with an IS weight only under the bypass, where the
     head and the sampled token share one weight."""
     value = os.environ.get("UNSLOTH_GRPO_SCORE_CENTERING", "0").strip().lower()
@@ -2300,13 +2356,12 @@ def grpo_score_centering_k(config, *, vllm=False, kept_set=False, warn=True):
         k = 0
     if k < 2:
         raise ValueError(f"Unsloth MLX GRPO: UNSLOTH_GRPO_SCORE_CENTERING must be 0, 1 or a head size k >= 2, got {value!r}.")
-    sampling = grpo_sampling(config)
-    blockers = _replay_blockers(config, sampling)
+    sampling = grpo_sampling(config, vllm)
+    blockers = _replay_blockers(config, sampling, vllm)
     reason = (
         "needs loss_type='reinforce'" if config.loss_type != "reinforce"
         else "needs full-vocabulary trainer log-probs, but kept-set scoring is on (set UNSLOTH_GRPO_TRUNCATED_SUPPORT=0, "
              "or sample without top-k / top-p / min-p)" if kept_set
-        else "needs the MLX engine's own log-probs, which vLLM rollouts do not return" if vllm
         else "with importance sampling correction needs rollout_logprobs_as_old, so the head and the sampled token "
              "share one weight" if config.vllm_importance_sampling_correction and not config.rollout_logprobs_as_old
         else "needs the sampler's own log-probs, but the rollouts record them from before top-k / top-p / min-p (set "
@@ -2329,18 +2384,16 @@ def _truncated_support_setting():
 def grpo_truncated_support(config, *, vllm=False):
     """The rollouts' filters UNSLOTH_GRPO_TRUNCATED_SUPPORT=1 scores the policy and pi_old over, else None (unset is off,
     as CUDA Unsloth's off NVIDIA); where the trainer cannot rebuild the sampler's kept set, None with a warning."""
-    sampling = grpo_sampling(config)
+    sampling = grpo_sampling(config, vllm)
     if _truncated_support_setting() != "on" or not _filtered(sampling) or grpo_untruncated_logprobs(config):
         return None
     repeats = config.steps_per_generation * config.num_iterations
-    blockers = _replay_blockers(config, sampling) + [f"beta={config.beta} scores a reference model"] * (
+    blockers = _replay_blockers(config, sampling, vllm) + [f"beta={config.beta} scores a reference model"] * (
         float(config.beta) != 0.0
     ) + [
         f"num_iterations={config.num_iterations} / steps_per_generation={config.steps_per_generation} reuse rollouts "
         "across optimizer steps"
-    ] * (config.gradient_accumulation_steps % repeats != 0) + [
-        "vLLM rollouts filter in vLLM's own order"
-    ] * bool(vllm)
+    ] * (config.gradient_accumulation_steps % repeats != 0)
     if blockers:
         warnings.warn(
             f"Unsloth MLX GRPO: ignoring UNSLOTH_GRPO_TRUNCATED_SUPPORT=1 because {', '.join(blockers)}, so the trainer "
@@ -2348,7 +2401,7 @@ def grpo_truncated_support(config, *, vllm=False):
             stacklevel=2,
         )
         return None
-    return GRPOSampling(top_k=sampling.top_k, top_p=sampling.top_p, min_p=sampling.min_p)
+    return GRPOSampling(top_k=sampling.top_k, top_p=sampling.top_p, min_p=sampling.min_p, min_p_first=sampling.min_p_first)
 
 
 def grpo_warn_full_vocabulary_scoring(config, plan):
@@ -2366,6 +2419,27 @@ def grpo_warn_full_vocabulary_scoring(config, plan):
         "renormalised policy, whose gradient is zero where one token is kept), or =0 to silence this.",
         stacklevel=2,
     )
+
+
+def grpo_warn_unreplayed_penalties(config, vllm=False):
+    """CUDA Unsloth's warning for penalties the sampler applies before it records its log-probs; here for banned tokens
+    too, and for every option that compares those log-probs with the trainer's."""
+    penalty = grpo_sampling(config, vllm).repetition_penalty
+    user = _vllm_overrides(config.vllm_sampling_params) if vllm else {}
+    found = [f"repetition_penalty={penalty}"] * (penalty != 1.0) + [name for name in _VLLM_UNREPLAYED if user.get(name)]
+    reads = [name for name, value in (
+        ("importance sampling correction", config.vllm_importance_sampling_correction),
+        ("rollout_logprobs_as_old", config.rollout_logprobs_as_old),
+        ("off_policy_mask_threshold", _optional_float(config.off_policy_mask_threshold) is not None),
+        ("unsloth_sampler_kl_coef", config.unsloth_sampler_kl_coef),
+    ) if value]
+    if reads and found:
+        warnings.warn(
+            f"Unsloth MLX GRPO: rollouts use {', '.join(found)} with {', '.join(reads)} "
+            "requested. The sampler applies it before it records its log-probs and the trainer does not replay it, so "
+            "an importance ratio also corrects for it, and the off-policy mask and sampler KL count it as drift.",
+            stacklevel=2,
+        )
 
 
 _SAPO_VESPO_FIELDS = (
@@ -2788,14 +2862,7 @@ def resolve_grpo_config(config):
     _resolve_scalerl_options(config)
     _resolve_prefix_grouper(config)
     grpo_objective(config)
-    penalty = grpo_sampling(config).repetition_penalty
-    if config.vllm_importance_sampling_correction and penalty != 1.0:
-        warnings.warn(
-            f"Unsloth MLX GRPO: rollouts use repetition_penalty={penalty} with importance sampling correction "
-            "requested. The sampler applies it before it records its log-probs and the trainer does not replay it, so "
-            "wherever the correction runs, the importance ratio also corrects for the penalty itself, as on CUDA Unsloth.",
-            stacklevel=3,
-        )
+    grpo_sampling(config)
 
 
 def format_completions(sample, step, limit=None):

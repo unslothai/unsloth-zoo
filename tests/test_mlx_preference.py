@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import math
 import re
@@ -5277,13 +5278,17 @@ def test_grpo_old_logps_come_from_the_rollout_only_when_asked(monkeypatch, tmp_p
     with pytest.warns(UserWarning, match="score centering scores the full logits"): assert not grpo.grpo_prefix_grouping(reinforce(prefix_grouper=True), score_centering=k)  # noqa: E501, E701
     refused = reinforce(prefix_grouper=True, per_device_train_batch_size=8, num_generations=4, gradient_accumulation_steps=1, steps_per_generation=1, repetition_penalty=1.1)  # noqa: E501
     assert grpo.grpo_prefix_grouping(refused, score_centering=grpo.grpo_score_centering_k(refused, warn=False))  # a refused request decides nothing  # noqa: E501
-    for config, kw in ((_grpo_config(tmp_path), {}), (reinforce(), dict(vllm=True)), (reinforce(vllm_importance_sampling_correction=True), {}), (reinforce(repetition_penalty=1.1), {}), (reinforce(generation_kwargs={"temperature": 0.5}), {}), (reinforce(vllm_importance_sampling_correction=True, rollout_logprobs_as_old=True, top_p=0.9), {})):  # noqa: E501
+    for config, kw in ((_grpo_config(tmp_path), {}), (reinforce(vllm_importance_sampling_correction=True), {}), (reinforce(repetition_penalty=1.1), {}), (reinforce(generation_kwargs={"temperature": 0.5}), {}), (reinforce(vllm_importance_sampling_correction=True, rollout_logprobs_as_old=True, top_p=0.9), {})):  # noqa: E501
         with pytest.warns(UserWarning, match="score centering"): assert grpo.grpo_score_centering_k(config, **kw) == 0  # noqa: E701
     assert grpo.grpo_score_centering_k(reinforce(top_k=5, min_p=0.1)) == k  # the processed rows: the sampler's own q, as CUDA
     monkeypatch.setenv("UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS", "0")
     assert grpo.grpo_score_centering_k(reinforce(vllm_importance_sampling_correction=True, rollout_logprobs_as_old=True, top_p=0.9)) == k  # noqa: E501
     assert not grpo.grpo_untruncated_logprobs(reinforce(vllm_importance_sampling_correction=True)) and monkeypatch.delenv("UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS") is None and grpo.grpo_untruncated_logprobs(reinforce(vllm_importance_sampling_correction=True))  # noqa: E501
-    with pytest.warns(UserWarning, match="corrects for the penalty"): reinforce(vllm_importance_sampling_correction=True, repetition_penalty=1.2)  # noqa: E701
+    assert grpo.grpo_score_centering_k(reinforce(), vllm=True) == k
+    for kw, vllm in ((dict(repetition_penalty=1.2), False), (dict(vllm_sampling_params=VLLMSamplingParams(repetition_penalty=1.2)), True), (dict(vllm_sampling_params=VLLMSamplingParams(bad_words=["no"])), True)):  # noqa: E501
+        for read in (dict(vllm_importance_sampling_correction=True), dict(off_policy_mask_threshold=0.5), dict(unsloth_sampler_kl_coef=0.1)):  # noqa: E501
+            with pytest.warns(UserWarning, match="also corrects for it, and"): grpo.grpo_warn_unreplayed_penalties(reinforce(**read, **kw), vllm)  # noqa: E501, E701
+        with pytest.warns(UserWarning, match="score centering"): assert grpo.grpo_score_centering_k(reinforce(**kw), vllm=vllm) == 0  # noqa: E701
     with pytest.raises(ValueError, match="head size k >= 2"): grpo.grpo_score_centering_k(monkeypatch.setenv("UNSLOTH_GRPO_SCORE_CENTERING", "-3") or reinforce())  # noqa: E501, E701
     monkeypatch.delenv("UNSLOTH_GRPO_SCORE_CENTERING")
     monkeypatch.setenv("UNSLOTH_GRPO_ROLLOUT_LOGPROBS_AS_OLD", "1")
@@ -5305,13 +5310,19 @@ def test_grpo_kept_set_scoring_follows_unsloth_cuda(monkeypatch, tmp_path):
     mlx_value, mlx_grad = grpo.mx.value_and_grad(lambda z: grpo.kept_set_logps(z, grpo.mx.array(targets)[:, None], support).sum())(grpo.mx.array(rows)[:, None])  # noqa: E501
     (torch_logits := torch.tensor(rows, requires_grad=True)), (cuda := _truncated_support_logps(torch_logits, torch.tensor(targets), 0, 0.5, 0.0)).sum().backward()  # noqa: E501
     assert keep.sum(-1).tolist() == [2, 1] and np.allclose(float(mlx_value), float(cuda.sum()), atol=1e-6) and np.allclose(np.array(mlx_grad)[:, 0], torch_logits.grad.numpy(), atol=1e-6)  # noqa: E501
+    # vLLM's rollouts apply min-p first, which leaves top-p another set.
+    logits, picks = np.random.default_rng(0).normal(size=(64, 12)).astype(np.float32), np.arange(64) % 12
+    ours = lambda first: np.array(grpo.kept_set_logps(grpo.mx.array(logits)[:, None], grpo.mx.array(picks)[:, None], grpo.GRPOSampling(top_k=6, top_p=0.7, min_p=0.2, min_p_first=first)))[:, 0]  # noqa: E501, E731
+    vllm = _truncated_support_logps(torch.tensor(logits), torch.tensor(picks), 6, 0.7, 0.2).numpy()
+    assert np.allclose(ours(True), vllm, atol=1e-5) and not np.allclose(ours(False), vllm, atol=1e-2)
     monkeypatch.delenv("UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS", raising=False), monkeypatch.delenv("UNSLOTH_GRPO_SCORE_CENTERING", raising=False)  # noqa: E501
     config = lambda **kw: _grpo_config(tmp_path, **{"beta": 0.0, "top_k": 5, **kw})  # noqa: E731
     assert all(monkeypatch.setenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT", value) or grpo.grpo_truncated_support(config()) is None for value in ("", "0"))  # noqa: E501
     monkeypatch.setenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT", "1")
     assert grpo.grpo_truncated_support(config(top_p=0.9)) == grpo.GRPOSampling(top_k=5, top_p=0.9) and grpo.grpo_truncated_support(config(top_k=None)) is None  # noqa: E501
     assert grpo.grpo_truncated_support(config(vllm_importance_sampling_correction=True)) is None  # rows from before the filters  # noqa: E501
-    for kw, extra in ((dict(repetition_penalty=1.1), {}), (dict(generation_kwargs={"temperature": 0.5}), {}), (dict(beta=0.1), {}), (dict(gradient_accumulation_steps=2, steps_per_generation=2, num_iterations=2), {}), ({}, dict(vllm=True))):  # noqa: E501
+    assert grpo.grpo_truncated_support(config(vllm_sampling_params=VLLMSamplingParams(min_p=0.1)), vllm=True) == grpo.GRPOSampling(top_k=5, min_p=0.1, min_p_first=True)  # noqa: E501
+    for kw, extra in ((dict(repetition_penalty=1.1), {}), (dict(generation_kwargs={"temperature": 0.5}), {}), (dict(beta=0.1), {}), (dict(gradient_accumulation_steps=2, steps_per_generation=2, num_iterations=2), {}), (dict(vllm_sampling_params=VLLMSamplingParams(logit_bias={3: 1.0})), dict(vllm=True))):  # noqa: E501
         with pytest.warns(UserWarning, match="ignoring UNSLOTH_GRPO_TRUNCATED_SUPPORT=1"): assert grpo.grpo_truncated_support(config(**kw), **extra) is None  # noqa: E701, E501
     with pytest.warns(UserWarning, match="kept-set scoring is on"): assert grpo.grpo_score_centering_k(monkeypatch.setenv("UNSLOTH_GRPO_SCORE_CENTERING", "4") or config(loss_type="reinforce"), kept_set=True) == 0  # noqa: E701, E501
     with pytest.warns(UserWarning, match="kept-set scoring scores the full logits"): assert not grpo.grpo_prefix_grouping(config(prefix_grouper=True, loss_type="dapo", per_device_train_batch_size=8, num_generations=4, gradient_accumulation_steps=1, steps_per_generation=1), truncated_support=support)  # noqa: E701, E501
@@ -5633,21 +5644,23 @@ def test_grpo_config_refuses_what_trl_refuses(overrides, match):
         MLXGRPOConfig(**overrides)
 
 
-def test_vllm_rollout_params_let_vllm_sampling_params_override_all_but_what_grpo_config_owns():
-    from unsloth_zoo.mlx.grpo import GRPOSampling, vllm_rollout_params
+class VLLMSamplingParams:
+    def __init__(self, temperature=1.0, top_p=1.0, top_k=-1, min_p=0.0, seed=None, max_tokens=16, n=1, stop=None,
+                 include_stop_str_in_output=False, repetition_penalty=1.0, logit_bias=None, logprobs=None, logprob_token_ids=None,
+                 bad_words=None, allowed_token_ids=None, min_tokens=0):
+        vars(self).update(locals())
+        del self.self
 
-    class SamplingParams:
-        def __init__(self, temperature=1.0, top_p=1.0, top_k=-1, min_p=0.0, seed=None, max_tokens=16, n=1,
-                     stop=None, include_stop_str_in_output=False):
-            vars(self).update(temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p, seed=seed,
-                              max_tokens=max_tokens, n=n, stop=stop, include_stop_str_in_output=include_stop_str_in_output)
+
+def test_vllm_rollout_params_let_vllm_sampling_params_override_all_but_what_grpo_config_owns(tmp_path):
+    from unsloth_zoo.mlx.grpo import GRPOSampling, grpo_sampling, vllm_rollout_params
 
     sampling = GRPOSampling(max_tokens=8, temperature=0.9, top_p=0.95)
     base = dict(temperature=0.9, top_p=0.95, top_k=-1, min_p=0.0, repetition_penalty=1.0, stop_token_ids=[5])
     assert vllm_rollout_params(sampling, 5) == base
     # A notebook's vllm_sampling_params: top_p=1.0 and top_k=-1 are vLLM's defaults, so the config's stay.
-    user = SamplingParams(temperature=0.1, top_p=1.0, min_p=0.1, seed=3407, max_tokens=99, n=4,
-                          stop=["</s>"], include_stop_str_in_output=True)
+    user = VLLMSamplingParams(temperature=0.1, top_p=1.0, min_p=0.1, seed=3407, max_tokens=99, n=4,
+                              stop=["</s>"], include_stop_str_in_output=True)
     assert vllm_rollout_params(sampling, 5, user) == {
         **base, "min_p": 0.1, "stop": ["</s>"], "include_stop_str_in_output": True,
     }
@@ -5658,6 +5671,15 @@ def test_vllm_rollout_params_let_vllm_sampling_params_override_all_but_what_grpo
     zero = GRPOSampling(max_tokens=8, top_p=0.0, top_k=5)
     assert vllm_rollout_params(zero, 5) == {**base, "temperature": 1.0, "top_p": 1.0, "top_k": 1}
     assert vllm_rollout_params(zero, 5, user)["top_k"] == 5  # unless vllm_sampling_params sets its own top_p
+    # The loss sees the sampling vLLM ran; captured log-probs keep the format the loss reads.
+    config = _grpo_config(tmp_path, top_k=7, vllm_sampling_params=VLLMSamplingParams(top_p=0.5, min_p=0.1, logprob_token_ids=[4]))
+    assert grpo_sampling(config, True) == GRPOSampling(max_tokens=4, top_k=7, top_p=0.5, min_p=0.1, min_p_first=True)
+    greedy = grpo_sampling(_grpo_config(tmp_path, top_p=0.0, vllm_sampling_params=(user := VLLMSamplingParams(top_k=50))), True)
+    assert greedy.top_k == 1 == vllm_rollout_params(greedy, 5, user)["top_k"]  # merged once: the loss and vLLM agree
+    assert grpo_sampling(_grpo_config(tmp_path, temperature=0.001), True).temperature == 0.01  # as vLLM raises it
+    assert grpo_sampling(config) == GRPOSampling(max_tokens=4, top_k=7) and vllm_rollout_params(sampling, 5, config.vllm_sampling_params)["logprob_token_ids"] == [4]  # noqa: E501
+    with pytest.warns(UserWarning, match="ignoring vllm_sampling_params.logprob_token_ids"):
+        assert "logprob_token_ids" not in vllm_rollout_params(sampling, 5, config.vllm_sampling_params, captures=True)
 
 
 def test_grpo_plan_samples_through_the_vllm_engine_with_the_live_adapter(monkeypatch):
@@ -5682,8 +5704,12 @@ def test_grpo_plan_samples_through_the_vllm_engine_with_the_live_adapter(monkeyp
         def generate(self, prompts, params, *, lora_request, use_tqdm):
             events.append(("generate", lora_request))
             self.prompts, self.params = prompts, params
-            return [types.SimpleNamespace(outputs=[types.SimpleNamespace(token_ids=ids, finish_reason=reason, stop_reason=stop)])
-                    for reason, stop, ids in finishes]
+            flat = lambda ids, k: types.SimpleNamespace(  # each token's own entry, then a head of k  # noqa: E731
+                token_ids=[token for i in ids for token in (i, *range(10, 10 + k))],
+                logprobs=[value for step, _ in enumerate(ids) for value in (-1.0 - sum(ids) - step, *(-0.5 - n for n in range(k)))])
+            return [types.SimpleNamespace(outputs=[types.SimpleNamespace(
+                token_ids=ids, finish_reason=reason, stop_reason=stop, logprobs=flat(ids, param.kwargs.get("logprobs", 0)))])
+                for (reason, stop, ids), param in zip(finishes, params)]
 
     def reward(completion_ids, **_):
         seen["ids"] = completion_ids
@@ -5703,8 +5729,28 @@ def test_grpo_plan_samples_through_the_vllm_engine_with_the_live_adapter(monkeyp
     assert [param.kwargs["max_tokens"] for param in model.vllm_engine.params] == [3, 3, 2, 2]
     assert len({param.kwargs["seed"] for param in model.vllm_engine.params}) == 4
     assert all(param.kwargs.items() >= params.items() for param in model.vllm_engine.params)
-    assert seen["ids"] == [[1, 2], [1, 1, 1], [1, 1], [1, 77]]
+    assert seen["ids"] == [[1, 2], [1, 1, 1], [1, 1], [1, 77]] and "logprobs" not in model.vllm_engine.params[0].kwargs
     assert plan.pop_metrics()["completions/clipped_ratio"] == 0.75
+    # With its log-probs: the untruncated rows only under a filter; a stop string below the limits ends a row (as CUDA), and nothing after an EOS counts.
+    # A row vLLM ends below the limit without a stop (its own context, or a failed request) counts as truncated.
+    finishes[1:], rows = [("error", None, [1, 1]), ("stop", "\n", [1]), ("length", None, [2, 9])], []
+    monkeypatch.setattr(vllm_utils, "untruncated_logprobs", lambda: rows.append("untruncated") or contextlib.nullcontext())
+    model.vllm_engine.llm_engine = types.SimpleNamespace(model_config=types.SimpleNamespace(max_logprobs=1))
+    for head, filters in ((0, {}), (2, dict(top_p=0.9))):
+        plan = create_grpo_batch_plan(
+            [{"prompt": "a"}, {"prompt": "aaaa"}], DecodingTokenizer(), num_generations=2, batch_size=4, steps_per_generation=1,
+            num_iterations=1, grad_accum=1, sampling=GRPOSampling(max_tokens=3, **filters), max_seq_length=6, shuffle=False,
+            num_batches=1, sampler_logprobs=True, sampler_head=head, untruncated_logprobs=True)
+        plan.bind(model, [reward], trainer_state=types.SimpleNamespace(num_input_tokens_seen=0), vllm_params=vllm_rollout_params(plan.sampling, plan.eos_id, captures=plan.captures))  # noqa: E501
+        ids, lengths, *_, sampled = plan.materialize(0)[:11]
+        assert {(p.kwargs["logprobs"], p.kwargs["flat_logprobs"]) for p in model.vllm_engine.params} == {(head, True)}
+        assert plan.pop_metrics()["completions/clipped_ratio"] == 0.25 and rows == ["untruncated"] * bool(filters)
+        for row, scored, (start, end) in zip(ids.tolist(), sampled.tolist(), lengths.tolist()):
+            first = {(1, 2): -4.0, (1, 1): -3.0, (1,): -2.0, (2,): -12.0}[tuple(row[start:end])]  # each row its own
+            assert scored[start - 1:end - 1] == [first - step for step in range(end - start)] and not any(scored[:start - 1])  # noqa: E501
+    (head_ids, head_logps), (start, end) = plan.materialize(0)[-1], lengths.tolist()[0]
+    assert head_ids[0].tolist()[start - 1:end - 1] == [[10, 11]] * (end - start) and head_logps[0].tolist()[end - 2] == [-0.5, -1.5]
+    assert model.vllm_engine.llm_engine.model_config.max_logprobs == 2 and [2] in seen["ids"]
 
 
 @pytest.mark.parametrize("engine, adapted, use_vllm, outcome", [
@@ -5725,23 +5771,25 @@ def test_grpo_samples_through_a_vllm_engine_only_with_lora(tmp_path, monkeypatch
     if engine:
         model.vllm_engine, model._unsloth_vllm_shared = object(), engine is True
 
-    def build(sampler_kl=0.1):
-        config = _grpo_config(tmp_path, compile=False, use_vllm=use_vllm, unsloth_sampler_kl_coef=sampler_kl)
+    def build(**overrides):
+        config = _grpo_config(tmp_path, compile=False, use_vllm=use_vllm, **overrides)
         return MLXGRPOTrainer(model, DecodingTokenizer(), _grpo_rows(), args=config,
                               reward_funcs=lambda completions, **_: [0.0] * len(completions))
     if isinstance(outcome, str):
         with pytest.raises(ValueError, match=outcome):
             build()
         return
-    def warned(sampler_kl):
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            build(sampler_kl)
-        return any("sampling log-probs are not captured" in str(w.message) for w in caught)
-    assert warned(0.1) is outcome and not warned(0.0)
+    # As in TRL and CUDA Unsloth, vLLM rollouts are corrected unless asked not to be; the MLX engine's only when asked.
+    settings = lambda **kw: (lambda t: t._create_grpo_plan(t.train_dataset, None, 1))(build(**kw))  # noqa: E731
+    assert settings().sampler_logps is outcome and not settings(vllm_importance_sampling_correction=False).sampler_logps
+    assert settings(vllm_importance_sampling_correction=False, off_policy_mask_threshold=0.5).sampler_logps is outcome
+    # Rows over an allowed set are not the trainer's full vocabulary, so they correct nothing unasked.
+    for ban in (dict(allowed_token_ids=[1]), dict(logit_bias={1: -math.inf}), dict(min_tokens=2)):
+        assert not settings(vllm_sampling_params=VLLMSamplingParams(**ban)).sampler_logps
+    assert settings(rollout_logprobs_as_old=True).rollout_old and settings(unsloth_sampler_kl_coef=0.1).sampler_logps
     trainer = build()
     assert trainer._grpo_vllm is outcome
-    params = trainer._grpo_vllm_params(types.SimpleNamespace(eos_id=2))
+    params = trainer._grpo_vllm_params(settings())
     assert (params is not None) is outcome and (not params or params["stop_token_ids"] == [2])
 
 
@@ -5753,7 +5801,8 @@ def test_grpo_trains_and_evaluates_through_the_vllm_engine(tmp_path, monkeypatch
 
     def fake_vllm(self, visit, prompts):
         plans.append(id(self))
-        return [grpo_module._VLLMRollout(types.SimpleNamespace(token_ids=[1, 2])) for _ in prompts]
+        return [grpo_module._VLLMRollout(types.SimpleNamespace(token_ids=[1, 2], logprobs=types.SimpleNamespace(
+            token_ids=[1, 2], logprobs=[-1.0, -2.0])), head=0) for _ in prompts]
     monkeypatch.setattr(grpo_module.GRPOBatchPlan, "_generate_vllm", fake_vllm)
     monkeypatch.setattr(vllm_utils, "plain_lora", lambda model: True)  # the stand-in LoRA module is not mlx-lm's LoRALinear
     model, calls = _tiny_model(lora=True), []
@@ -5764,6 +5813,8 @@ def test_grpo_trains_and_evaluates_through_the_vllm_engine(tmp_path, monkeypatch
     _run_generation_trainer(trainer, monkeypatch, calls)
     # Training and evaluation both sample through vLLM; nothing reaches MLX generation.
     assert calls == [] and len(set(plans)) == 2
+    logged = {name for entry in trainer.state.log_history for name in entry}  # the rollouts correct the loss by default
+    assert {"sampling/importance_sampling_ratio/mean", "eval_sampling/importance_sampling_ratio/mean"} <= logged
 
 
 def _grpo_config(tmp_path, **overrides):
