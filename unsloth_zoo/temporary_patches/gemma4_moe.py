@@ -109,7 +109,7 @@ def patch_gemma4_grpo_hidden_states():
         _cache = kwargs.pop("cache", None)
         if past_key_values is None:
             past_key_values = _cache
-        # Transformers reads them from the start of the sequence, so with a cache the marks of this chunk alone would be misplaced.
+        # Transformers reads the marks from the start of the sequence, so with a cache the marks of this chunk alone would be misplaced.
         _has_vision = past_key_values is None and (pixel_values is not None or pixel_values_videos is not None)
         if mm_token_type_ids is None and (self.training or _has_vision):
             if input_ids is not None:
