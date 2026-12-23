@@ -74,6 +74,12 @@ def test_embeddings_with_images_are_not_marked_as_text(forward):
     assert forward(inputs_embeds = torch.zeros(1, 7, 4), pixel_values = torch.zeros(1)) is None
 
 
+def test_a_chunk_after_a_cache_is_not_marked(forward):
+    # Marks of the chunk alone would sit at the wrong positions and let text see the image after it.
+    assert forward(False, input_ids = IDS, past_key_values = object(), pixel_values = torch.zeros(1)) is None
+    assert forward(input_ids = IDS, past_key_values = object(), pixel_values = torch.zeros(1)).tolist() == [[0] * 7]
+
+
 def _tiny():
     from transformers import Gemma4Config, Gemma4ForConditionalGeneration
 
