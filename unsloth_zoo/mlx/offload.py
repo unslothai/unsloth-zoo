@@ -644,7 +644,7 @@ class _RowTable:
             from .generate import shared_wired_limit
 
             # Copied from the map, a field at a time: a staging buffer would hold the prefix twice.
-            with shared_wired_limit():
+            with shared_wired_limit(), hold_ram_fills():
                 for field in self.fields:
                     self.held.append(field.to_mx(field.map[:self.resident]))
                     mx.eval(self.held[-1])
@@ -712,9 +712,25 @@ class _RowCache:
 _RAM_CHUNK = 512 << 20
 _RAM_HYSTERESIS = 256 << 20
 _RAM_IDLE = 0.25
+_RAM_BACKOFF = 30
+_SQUEEZE = 64 << 20  # bytes compressed within a second that take the cache back
 _ram_caches = weakref.WeakSet()
 _ram_lock = threading.Lock()
 _ram_worker = None
+_ram_holds = 0
+
+
+@contextlib.contextmanager
+def hold_ram_fills():
+    """Keep the RAM row cache from growing while a model loads or warms up."""
+    global _ram_holds
+    with _ram_lock:
+        _ram_holds += 1
+    try:
+        yield
+    finally:
+        with _ram_lock:
+            _ram_holds -= 1
 
 
 class _RamCache:
@@ -775,7 +791,7 @@ class _RamCache:
 
     def next_chunk(self, used):
         last = self.last
-        if last is None or self.readers or monotonic() < max(self.retry, last + _RAM_IDLE):
+        if last is None or _ram_holds or self.readers or monotonic() < max(self.retry, last + _RAM_IDLE):
             return None
         start = len(self.chunks) * self.step
         count = min(self.step, self.total - start)
@@ -798,7 +814,7 @@ class _RamFill(threading.Thread):
         except (MemoryError, OSError):
             logger.warning("Could not warm disk PLE rows", exc_info = True)
             if (cache := self.owner()) is not None:
-                cache.retry = monotonic() + 30
+                cache.retry = monotonic() + _RAM_BACKOFF
 
     def _read(self):
         cache = self.owner()
@@ -824,13 +840,14 @@ class _RamFill(threading.Thread):
                 _pread_into(field.fd, view, field.offset + row * field.row_bytes, len(view))
             done += n
             cache = self.owner()
-            if cache is None or cache.last != self.last or _ram_room(self.used + done * width, (cache,), cache.watermark) < 0:
+            if cache is None or cache.last != self.last or monotonic() < cache.retry or _ram_room(self.used + done * width, (cache,), cache.watermark) < 0:
                 return
         return fields
 
     def publish(self, used):
         cache = self.owner()
-        if (self.fields is not None and cache is not None and self.last == cache.last
+        # A fill starts only once `retry` has passed, so a later one means the rows were given back meanwhile.
+        if (self.fields is not None and cache is not None and self.last == cache.last and monotonic() >= cache.retry
                 and cache.size == self.start_row * cache.width and _ram_room(used + self.nbytes, (cache,), cache.watermark) >= 0):
             cache.chunks += (self.fields,)
             if self.start_row + self.count == cache.total:
@@ -890,7 +907,18 @@ def _balance_ram(caches, pending = None, *, reserving = False):
                 fill.start()
                 return fill
         except (RuntimeError, MemoryError):
-            cache.retry = monotonic() + 30
+            cache.retry = monotonic() + _RAM_BACKOFF
+
+
+def _yield_ram(caches, filling):
+    """Give every row back once macOS compresses, long before it reports pressure."""
+    floor = _available() + (1 << 30)
+    for cache in caches:
+        cache.retry = monotonic() + _RAM_BACKOFF
+        if cache.chunks or filling:
+            cache.watermark = max(cache.watermark, floor)
+            with cache.copying:
+                cache.chunks = ()
 
 
 def _reserve_ane_memory():
@@ -902,12 +930,19 @@ def _reserve_ane_memory():
 def _maintain_ram():
     global _ram_worker
     pending = None
+    since, before = monotonic(), _memory._squeezed_bytes()
     while True:
+        now = _memory._squeezed_bytes()
+        squeezed = now - before >= _SQUEEZE
+        if squeezed or monotonic() - since >= 1:
+            since, before = monotonic(), now
         with _ram_lock:
             caches = list(_ram_caches)
             if not caches and (pending is None or not pending.is_alive()):
                 _ram_worker = None
                 return
+            if squeezed:
+                _yield_ram(caches, pending is not None)
             pending = _balance_ram(caches, pending)
         del caches
         if pending is None:

@@ -10030,8 +10030,9 @@ def _eval_in_chunks(tree):
     from mlx.utils import tree_flatten
 
     from .generate import shared_wired_limit
+    from .offload import hold_ram_fills
 
-    with shared_wired_limit():
+    with shared_wired_limit(), hold_ram_fills():
         chunk, size = [], 0
         for _, value in tree_flatten(tree):
             if chunk and size + value.nbytes > _EVAL_CHUNK_BYTES:
