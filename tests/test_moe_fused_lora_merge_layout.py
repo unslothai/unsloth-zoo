@@ -441,6 +441,8 @@ def test_unfused_expert_parameters_keep_pefts_own_packing(moe_param_wrapper_patc
 
 @requires_target_parameters
 def test_the_patches_are_idempotent(moe_param_wrapper_patch):
+    import inspect
+
     from peft import PeftModel
     from peft.tuners.lora.layer import ParamWrapper
 
@@ -453,10 +455,11 @@ def test_the_patches_are_idempotent(moe_param_wrapper_patch):
     assert not getattr(
         _pristine_get_delta_weight(), "_unsloth_moe_layout_patched", False,
     ), "the patch wrapped itself, so the original is no longer reachable"
-    assert not getattr(
-        getattr(PeftModel.save_pretrained, "__wrapped__", PeftModel.save_pretrained),
-        "_unsloth_moe_layout_patched", False,
-    ), "save_pretrained wrapped itself"
+    # Matched by code name: identity fails on the compiled cache copy; functools.wraps copies the marker onto outer patches.
+    names = []
+    inspect.unwrap(PeftModel.save_pretrained, stop=lambda function: names.append(function.__code__.co_name))
+    own = MU._patched_peft_model_save_pretrained.__code__.co_name
+    assert names.count(own) == 1, f"save_pretrained wrapped itself: {names}"
 
 
 # ---------------------------------------------------------------------------------------

@@ -9422,8 +9422,8 @@ def _resolve_embedding_module(model):
 
 
 def _is_lora_capable_head(module):
-    """Whether a LoRA wrapper can wrap this head; conversion raises otherwise."""
-    return hasattr(module, "to_lora") or _mlx_lora_spec_for_module(
+    """Whether a LoRA wrapper can wrap this head (or already does); conversion raises otherwise."""
+    return _is_lora_wrapper(module) or hasattr(module, "to_lora") or _mlx_lora_spec_for_module(
         module, _mlx_lora_type_specs()) is not None
 
 

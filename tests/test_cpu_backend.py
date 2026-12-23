@@ -1021,6 +1021,62 @@ def test_create_pr_puts_the_tokenizer_in_the_model_pr():
     assert calls[1][1]["create_pr"] is False and calls[1][1]["revision"] == "refs/pr/7"
 
 
+@pytest.mark.parametrize("save_method", ["lora", "merged_16bit"])
+def test_saved_and_pushed_tokenizers_pad_left_and_training_keeps_right(monkeypatch, tmp_path, save_method):
+    from types import SimpleNamespace
+    from unsloth_zoo.cpu import loader
+    seen = []
+    tokenizer = SimpleNamespace(padding_side = "right")
+    tokenizer.save_pretrained = lambda directory: seen.append(tokenizer.padding_side)
+    tokenizer.push_to_hub = lambda repo, **kw: seen.append(tokenizer.padding_side)
+    model = SimpleNamespace(save_pretrained = lambda *a, **k: None, push_to_hub = lambda repo, **kw: None)
+    monkeypatch.setattr(loader, "_save_merged", lambda *a, **k: None)
+    loader.save_pretrained_merged(model, str(tmp_path), tokenizer, save_method = save_method)
+    loader.push_to_hub_merged(model, "user/repo", tokenizer, save_method = "lora")
+    assert seen == ["left", "left"]
+    assert tokenizer.padding_side == "right"
+    for other in (dict(can_generate = lambda: False), dict(config = SimpleNamespace(is_encoder_decoder = True))):
+        seen.clear()
+        vars(model).pop("can_generate", None)
+        vars(model).update(other)
+        loader.save_pretrained_merged(model, str(tmp_path), tokenizer, save_method = save_method)
+        loader.push_to_hub_merged(model, "user/repo", tokenizer, save_method = "lora")
+        assert seen == ["right", "right"], other
+
+
+def test_repo_code_model_with_its_own_generate_saves_left_padded(tmp_path):
+    import torch
+    from types import SimpleNamespace
+    from peft import LoraConfig, get_peft_model
+    from transformers import PretrainedConfig, PreTrainedModel
+    from unsloth_zoo.cpu import loader
+
+    class NoGenerate(PreTrainedModel):
+        config_class = PretrainedConfig
+
+        def __init__(self, config):
+            super().__init__(config)
+            self.proj = torch.nn.Linear(4, 4)
+
+    class OwnGenerate(NoGenerate):
+        def generate(self, *args, **kwargs):
+            pass
+
+    for cls, side in ((OwnGenerate, "left"), (NoGenerate, "right")):
+        for lora in (False, True):
+            seen = []
+            tokenizer = SimpleNamespace(padding_side = "right")
+            tokenizer.save_pretrained = lambda directory: seen.append(tokenizer.padding_side)
+            model = cls(PretrainedConfig())
+            assert not model.can_generate()
+            if lora:
+                model = get_peft_model(model, LoraConfig(target_modules = ["proj"]))
+            with loader._left_padding_side(tokenizer, model):
+                tokenizer.save_pretrained(str(tmp_path))
+            assert seen == [side], (cls.__name__, lora)
+            assert tokenizer.padding_side == "right"
+
+
 def test_gguf_imatrix_quants_fail_before_the_merge(monkeypatch, tmp_path):
     from unsloth_zoo.cpu import loader
     merged = []

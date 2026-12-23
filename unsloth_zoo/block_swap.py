@@ -5067,6 +5067,48 @@ def host_bytes_to_come():
     return total
 
 
+def _host_tables_core():
+    try:
+        core = importlib.import_module("transformers.core_model_loading")
+        mu = importlib.import_module("transformers.modeling_utils")
+    except ImportError:
+        return None
+    needed = (getattr(core, "get_device", None), getattr(core, "set_param_for_module", None),
+              getattr(mu, "convert_and_load_state_dict_in_model", None))
+    return core if all(callable(f) for f in needed) else None
+
+
+def tables_load_straight_to_host():
+    return _host_tables_core() is not None
+
+
+def _read_tables_on_host(state):
+    core = _host_tables_core()
+    if core is None:
+        return []
+    mu = importlib.import_module("transformers.modeling_utils")
+    load, get_device = mu.convert_and_load_state_dict_in_model, core.get_device
+
+    @functools.wraps(load)
+    def convert_and_load_state_dict_in_model(*args, **kwargs):
+        model = kwargs.get("model", args[0] if args else None)
+        if model is not None:
+            # The first tensor is placed before the first set_param_for_module: learn the table names here.
+            state.bind(model)
+        return load(*args, **kwargs)
+
+    @functools.wraps(get_device)
+    def table_device(*args, **kwargs):
+        name = kwargs.get("param_name", args[1] if len(args) > 1 else None)
+        if isinstance(name, str) and any(name.startswith(prefix) for prefix in state.embedding_prefixes):
+            return "cpu"
+        return get_device(*args, **kwargs)
+
+    mu.convert_and_load_state_dict_in_model = convert_and_load_state_dict_in_model
+    core.get_device = table_device
+    return [(mu, "convert_and_load_state_dict_in_model", load), (core, "get_device", get_device)]
+
+
 @contextmanager
 def load_layers_to_host(n, placement = "spread", embeddings = False):
     """Wrap `from_pretrained`: each chosen layer moves to host RAM once its last (quantized) weight lands.
@@ -5097,6 +5139,8 @@ def load_layers_to_host(n, placement = "spread", embeddings = False):
             return out
         core.set_param_for_module = set_param_for_module
         patched.append((core, "set_param_for_module", original))
+        if embeddings:
+            patched += _read_tables_on_host(state)
     else:
         # transformers 4: weights load shard by shard; sweep after each shard.
         mu = importlib.import_module("transformers.modeling_utils")

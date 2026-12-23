@@ -89,6 +89,7 @@ def test_tp_seed_is_shared_within_a_tp_group(tmp_path):
         engine_args = {"seed": 3, "tensor_parallel_size": 2}
         vu._setup_vllm_external_launcher(engine_args, info)
         json.dump(engine_args, open(os.path.join(sys.argv[1], "r%d.json" % dist.get_rank()), "w"))
+        dist.barrier()  # a rank that leaves first can close the group while its peer is still joining
         dist.destroy_process_group()
     """)
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
