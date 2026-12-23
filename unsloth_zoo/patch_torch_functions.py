@@ -21,6 +21,7 @@ __all__ = [
 
 import os
 from unsloth_zoo.temporary_patches.common import torch_compile, UNSLOTH_ENABLE_LOGGING
+from .fake_tensors import is_cpp_fake_tensor
 from .log import logger
 from torch import Tensor
 import torch
@@ -89,8 +90,6 @@ try:
     _TRACING_MODE_KEYS = (torch._C._TorchDispatchModeKey.FAKE, torch._C._TorchDispatchModeKey.PROXY)
 except Exception:
     _FakeTensor, _TRACING_MODE_KEYS = (), ()
-# torch 2.16's opt-in C++ fake tensors (CPP_FAKETENSOR=1) are plain torch.Tensor objects; absent on older torch.
-_is_cpp_fake = getattr(torch._C, "_is_fake_tensor", None)
 try:
     from torch.compiler import is_dynamo_compiling as _is_dynamo_compiling
 except Exception:
@@ -99,9 +98,7 @@ except Exception:
 
 def _in_fake_or_proxy_mode(input) -> bool:
     # vLLM's init_process_group resets Dynamo rules; compiled callee aborts on fake tensors (symbolic numel).
-    if isinstance(input, _FakeTensor):
-        return True
-    if _is_cpp_fake is not None and isinstance(input, Tensor) and _is_cpp_fake(input):
+    if isinstance(input, _FakeTensor) or is_cpp_fake_tensor(input):
         return True
     # Dynamo inlining this cannot trace _get_dispatch_mode and would break the graph.
     if _is_dynamo_compiling():

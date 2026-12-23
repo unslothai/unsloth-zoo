@@ -230,9 +230,13 @@ class TestFewConfigsInsteadOfTheLadder:
         assert out == [Config(32, 32, 32, 32, 1, 4)] and seen == [256]
 
     def test_the_lowering_call_of_the_installed_torch_works(self, monkeypatch):
+        import importlib.util
         import inspect
+        import sys
 
         triton = pytest.importorskip("torch._inductor.template_heuristics.triton")
+        if importlib.util.find_spec("torch._inductor.heuristics") is not None:
+            monkeypatch.setitem(sys.modules, "torch._inductor.template_heuristics.triton", None)  # alias torch will drop
         choices = pytest.importorskip("torch._inductor.choices").InductorChoices()
         if not hasattr(choices, "get_flex_attention_bwd_configs"):
             pytest.skip(reason = "no flex backward configs on this torch")

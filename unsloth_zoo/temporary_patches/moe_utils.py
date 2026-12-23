@@ -32,6 +32,7 @@ import importlib.util
 from typing import Optional, Tuple
 from torch.autograd import Function
 from unsloth_zoo.mlx import is_mlx_available
+from unsloth_zoo.fake_tensors import dispatch_modes_active, is_cpp_fake_tensor
 from unsloth_zoo.rocm_build import is_rocm_torch
 from unsloth_zoo.mxfp4_dequant import is_mxfp4_expert_param
 from unsloth_zoo.packed_experts import is_new_packed_expert_param, is_packed_expert_param, packed_param_transposed
@@ -805,7 +806,7 @@ _PLAIN_TENSOR_TYPES = (torch.Tensor, torch.nn.Parameter)
 _FUNCTION_STACK_LEN = getattr(torch._C, "_len_torch_function_stack", None)
 _FUNCTION_STACK_AT = getattr(torch._C, "_get_function_stack_at", None)
 _DISPATCH_STACK_LENS = tuple(probe for probe in (
-    getattr(torch._C, "_len_torch_dispatch_stack", None),
+    dispatch_modes_active,
     getattr(getattr(torch, "_ops", None), "_len_torch_dispatch_stack_pre_dispatch", None),
 ) if probe is not None)
 
@@ -844,6 +845,8 @@ def _triton_grouped_mm_wanted(inputs, weight) -> bool:
         return False
     # Tensor subclasses (DTensor, float8 / quantized wrappers) keep torch._grouped_mm's own dispatch.
     if type(inputs) not in _PLAIN_TENSOR_TYPES or type(weight) not in _PLAIN_TENSOR_TYPES:
+        return False
+    if is_cpp_fake_tensor(inputs):
         return False
     E, K, N = weight.shape
     if E == 0 or inputs.shape[1] != K or N == 0:
