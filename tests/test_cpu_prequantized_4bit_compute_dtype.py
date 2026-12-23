@@ -56,12 +56,12 @@ def bnb():
     return bitsandbytes
 
 
-def _checkpoint(path, compute_dtype = torch.bfloat16, storage = torch.uint8):
+def _checkpoint(path, compute_dtype = torch.bfloat16, storage = torch.uint8, tied = False):
     from transformers import BitsAndBytesConfig, LlamaConfig, LlamaForCausalLM
     torch.manual_seed(0)
     config = LlamaConfig(vocab_size = 64, hidden_size = 128, intermediate_size = 256, num_hidden_layers = 1,
                          num_attention_heads = 2, num_key_value_heads = 2, max_position_embeddings = 32,
-                         tie_word_embeddings = False)
+                         tie_word_embeddings = tied)
     LlamaForCausalLM(config).to(torch.bfloat16).save_pretrained(path / "dense")
     quantized = LlamaForCausalLM.from_pretrained(
         path / "dense", torch_dtype = torch.bfloat16, device_map = "cpu", quantization_config = BitsAndBytesConfig(
@@ -102,9 +102,10 @@ def test_prequantized_4bit_trains_in_float32_without_native_bf16(bnb, monkeypatc
     assert seen.dtypes == {torch.float32}
 
 
-def test_backward_uses_the_forward_weights(bnb, monkeypatch, tmp_path):
+@pytest.mark.parametrize("compute_dtype", [torch.bfloat16, torch.float32], ids = str)
+def test_backward_uses_the_forward_weights(bnb, monkeypatch, tmp_path, compute_dtype):
     """The backward decodes in quant_state.dtype: bfloat16 there rounded the weights the float32 forward used."""
-    _, _, layers = _load(monkeypatch, _checkpoint(tmp_path), False)
+    _, _, layers = _load(monkeypatch, _checkpoint(tmp_path, compute_dtype), False)
     x = torch.eye(128).requires_grad_()
     out = layers[0](x)
     grad = torch.randn(out.shape, generator = torch.Generator().manual_seed(0))
@@ -131,9 +132,20 @@ def test_native_bf16_keeps_bfloat16(bnb, monkeypatch, tmp_path):
     assert _dense_dtypes(model) == {torch.bfloat16}
 
 
-def test_float16_checkpoint_computes_in_bfloat16_on_a_bf16_cpu(bnb, monkeypatch, tmp_path):
-    _, _, layers = _load(monkeypatch, _checkpoint(tmp_path, compute_dtype = torch.float16), True)
-    assert {m.compute_dtype for m in layers} == {torch.bfloat16}
+@pytest.mark.parametrize("dtype", [None, torch.float32, "auto"], ids = str)
+def test_native_bf16_leaves_a_float16_checkpoint_alone(bnb, monkeypatch, tmp_path, dtype):
+    _, _, layers = _load(monkeypatch, _checkpoint(tmp_path, compute_dtype = torch.float16), True, dtype)
+    assert {m.compute_dtype for m in layers} == {torch.float16}
+
+
+@pytest.mark.parametrize("dtype", [None, "auto"], ids = str)
+def test_tied_lm_head_stays_tied(bnb, monkeypatch, tmp_path, dtype):
+    _, model, _ = _load(monkeypatch, _checkpoint(tmp_path, tied = True), False, dtype)
+    embedding, head = model.get_input_embeddings().weight, model.get_output_embeddings().weight
+    assert head is embedding and head.dtype == torch.float32
+    with torch.no_grad():
+        embedding.zero_()
+    assert not model(input_ids = torch.arange(2, 18)[None]).logits.any()
 
 
 def test_requested_bfloat16_stays_when_forced(monkeypatch):

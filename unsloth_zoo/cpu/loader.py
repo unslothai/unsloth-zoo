@@ -1243,31 +1243,31 @@ def _non_reentrant_checkpointing_on(model):
 
 
 def _emulated_dtype(dtype):
-    """16-bit dtypes whose matmuls this CPU emulates."""
-    return (dtype == torch.bfloat16 and not cpu_bf16_supported()) or (dtype == torch.float16 and not cpu_fp16_supported())
+    """16-bit dtypes to move to float32. None on a native bf16 CPU, whose loads keep the checkpoint's dtypes."""
+    if cpu_bf16_supported():
+        return False
+    return dtype == torch.bfloat16 or (dtype == torch.float16 and not cpu_fp16_supported())
 
 
 def _compute_4bit_model_in(model, dtype):
-    """Run a bitsandbytes 4-bit model in `dtype`. A pre-quantized checkpoint (-bnb-4bit) brings its own compute dtype,
-    bfloat16, and transformers 5 also leaves its unquantized weights in the stored dtype whatever dtype was asked for:
-    without native bf16 every matmul was then emulated (Qwen3-0.6B LoRA on an EPYC 7763: 405 s per step, 6.4 s
-    in float32). The packed weights are not touched. Emulated dtypes only, so a caller's float32 compute dtype on a bf16
-    CPU stays."""
-    if _emulated_dtype(dtype):  # UNSLOTH_CPU_BF16=1 / UNSLOTH_CPU_FP16=1 count as native
+    """Run a bitsandbytes 4-bit model in `dtype` where the CPU emulates its own: a -bnb-4bit checkpoint brings a bfloat16
+    compute dtype, and transformers 5 keeps its unquantized weights in the stored dtype whatever dtype was asked for."""
+    if _emulated_dtype(dtype):
         return 0
     count = 0
     for module in model.modules():
-        if type(module).__name__ != "Linear4bit" or not _emulated_dtype(getattr(module, "compute_dtype", None)):
+        if type(module).__name__ != "Linear4bit":
             continue
-        module.compute_dtype = dtype
+        # The backward decodes the weight in quant_state.dtype, which can be 16-bit under a float32 compute dtype.
         state = getattr(module.weight, "quant_state", None)
-        if state is not None:
-            state.dtype = dtype  # the backward decodes the weight in this dtype
-        count += 1
+        for owner, name in ((module, "compute_dtype"), (state, "dtype")):
+            if _emulated_dtype(getattr(owner, name, None)):
+                setattr(owner, name, dtype)
+                count += 1
     for tensor in itertools.chain(model.parameters(), model.buffers()):
         # Not the packed weights: bnb_4bit_quant_storage = bfloat16 keeps their bytes in a 16-bit float tensor.
         if tensor.dtype != dtype and _emulated_dtype(tensor.dtype) and type(tensor).__name__ != "Params4bit":
-            tensor.data = tensor.data.to(dtype)
+            tensor.data = tensor.data.to(dtype)  # same Parameter object, so a tied lm_head stays tied
             count += 1
     return count
 
