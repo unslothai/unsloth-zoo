@@ -2325,6 +2325,176 @@ def _pipelined_gated_delta(q, k, v, g, beta, state):
         output_shapes = [(B, T, Hv, Dv), state.shape], output_dtypes = [q.dtype, state.dtype])
 
 
+# Tensor units run the recurrence 16 tokens at a time: with the block's keys and gates, each token's update is a fixed
+# combination of the 16 residuals against the state before the block.
+_GATED_DELTA_BLOCK_PACK_SOURCE = r"""
+    // steps: a key head's 16 keys, then its 16 queries. coef: each value head's update and output coefficients, rounded,
+    // then what rounding left.
+    constexpr int B = 16;
+    const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    const int hk = threadgroup_position_in_grid.x, block = threadgroup_position_in_grid.y, batch = threadgroup_position_in_grid.z;
+    const int first = block * B, live = min(B, T - first), blocks = (T + B - 1) / B;
+    const size_t row = size_t(Hk) * Dk, cell = size_t(batch) * blocks + block;
+    threadgroup float gram[B][2 * B];
+    if (sg == 0) {
+        const short2 at = Frag::get_coord();
+        const size_t base = (size_t(batch) * T + first) * row + size_t(hk) * Dk;
+        device InT* to = steps + (cell * Hk + hk) * (2 * B * Dk);
+        Frag::dtype_frag_t<float> kk(0.0f), kq(0.0f);
+        for (int c = 0; c < Dk; c += 16) {
+            Frag::dtype_frag_t<InT> kf(InT(0)), qf(InT(0));
+            Frag::load_rows(kf, k + base + c, row, Int<1>{}, live);
+            Frag::load_rows(qf, q + base + c, row, Int<1>{}, live);
+            Frag::store(kf, to + c, Dk, Int<1>{});
+            Frag::store(qf, to + B * Dk + c, Dk, Int<1>{});
+            Frag::mma(kk, kq, kf, metal::bool_constant<false>{}, kf, qf, metal::bool_constant<true>{});
+        }
+        for (int i = 0; i < 2; ++i) for (int j = 0; j < 4; ++j) {
+            gram[at.y + 8 * i][at.x + j] = kk[4 * i + j];
+            gram[at.y + 8 * i][B + at.x + j] = kq[4 * i + j];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane >= B) return;
+    // Lane j follows a unit residual at token j: its share of token s's update is u[s], of output t y[t].
+    const int hv = hk * (Hv / Hk) + sg;
+    const size_t gate = (size_t(batch) * T + first) * Hv + hv;
+    device InT* out = coef + (cell * Hv + hv) * (4 * B * B);
+    float u[B], y[B];
+    float reach = 1.0f;
+    for (int t = 0; t < B; ++t) {
+        const float d = t < live ? g[gate + size_t(t) * Hv] : 1.0f;
+        const float b = t < live ? float(beta[gate + size_t(t) * Hv]) : 0.0f;
+        reach *= d;
+        if (int(lane) == t) decay[(cell * Hv + hv) * B + t] = reach;
+        float seen = 0.0f, read = 0.0f;
+        for (int s = 0; s < t; ++s) {
+            u[s] *= d;
+            seen = fma(gram[t][s], u[s], seen);
+            read = fma(gram[s][B + t], u[s], read);
+        }
+        u[t] = b * ((int(lane) == t ? 1.0f : 0.0f) - seen);
+        y[t] = fma(gram[t][B + t], u[t], read);
+    }
+    for (int t = 0; t < B; ++t) {
+        const InT uh = InT(u[t]), yh = InT(y[t]);
+        out[t * B + lane] = uh; out[(B + t) * B + lane] = yh;
+        out[(2 * B + t) * B + lane] = InT(u[t] - float(uh)); out[(3 * B + t) * B + lane] = InT(y[t] - float(yh));
+    }
+"""
+_GATED_DELTA_BLOCK_SCAN_SOURCE = r"""
+    // Each simdgroup holds 16 rows of a value head's state in cooperative tensors. An fp32 operand enters as its rounded
+    // value and the remainder, so the state keeps fp32 accuracy.
+    using namespace mpp::tensor_ops;
+    constexpr int B = 16;
+    constexpr auto add = matmul2d_descriptor::mode::multiply_accumulate;
+    matmul2d<matmul2d_descriptor(16, 32, 16, false, true, true, add), execution_simdgroup> outer;
+    matmul2d<matmul2d_descriptor(16, 32, 16, false, false, true, add), execution_simdgroup> update;
+    const int hv = threadgroup_position_in_grid.y, batch = threadgroup_position_in_grid.z, hk = hv / (Hv / Hk);
+    const int dv0 = int(thread_position_in_grid.x / 32) * B;
+    const short2 at = Frag::get_coord();
+    const size_t blocks = (T + B - 1) / B, vrow = size_t(Hv) * Dv;
+    const auto rows_of = [&](const device InT* p) { return tensor((device InT*)p, extents<int, 16, 2 * B>(), array<int, 2>{1, Dk}); };
+    const auto keys_of = [&](const device InT* p) { return tensor((device InT*)p, extents<int, 32, B>(), array<int, 2>{1, Dk}); };
+    const auto solved_by = [&](const device InT* p) { return tensor((device InT*)p, extents<int, B, 2 * B>(), array<int, 2>{1, B}); };
+    auto high = outer.template get_left_input_cooperative_tensor<InT, InT, float>();
+    auto low = outer.template get_left_input_cooperative_tensor<InT, InT, float>();
+    auto grown = update.template get_left_input_cooperative_tensor<InT, InT, float>();
+    auto grown_low = update.template get_left_input_cooperative_tensor<InT, InT, float>();
+    #define STATE update.template get_destination_cooperative_tensor<decltype(grown), decltype(keys_of(steps)), float>()
+    auto s0 = STATE, s1 = STATE, s2 = STATE, s3 = STATE;
+    #undef STATE
+    const auto each = [&](auto fn) __attribute__((always_inline)) { fn(0, s0); fn(1, s1); fn(2, s2); fn(3, s3); };
+    const size_t home = ((size_t(batch) * Hv + hv) * Dv + dv0 + at.y) * Dk + at.x;
+    each([&](int g, thread auto& s) __attribute__((always_inline)) {
+        for (int h = 0; h < 2; ++h) for (int i = 0; i < 2; ++i) for (int j = 0; j < 4; ++j) s[8 * h + 4 * i + j] = state_in[home + 8 * i * Dk + 32 * g + 16 * h + j];
+    });
+    for (int t0 = 0; t0 < T; t0 += B) {
+        const size_t cell = size_t(batch) * blocks + t0 / B;
+        const device InT* block = steps + (cell * Hk + hk) * (2 * B * Dk);
+        const device InT* part = coef + (cell * Hv + hv) * (4 * B * B);
+        const device float* reach = decay + (cell * Hv + hv) * B;
+        auto sums = outer.template get_destination_cooperative_tensor<decltype(high), decltype(rows_of(steps)), float>();
+        for (int e = 0; e < 16; ++e) sums[e] = 0.0f;
+        each([&](int g, thread auto& s) __attribute__((always_inline)) {
+            for (int h = 0; h < 2; ++h) {
+                for (int e = 0; e < 8; ++e) { const float x = s[8 * h + e]; const InT top = InT(x); high[e] = top; low[e] = InT(x - float(top)); }
+                auto right = rows_of(block + 32 * g + 16 * h);
+                outer.run(low, right, sums);
+                outer.run(high, right, sums);
+            }
+        });
+        // Residuals against the state before the block.
+        const float4 a = *(const device float4*)(reach + at.x);
+        auto solved = outer.template get_destination_cooperative_tensor<decltype(high), decltype(solved_by(coef)), float>();
+        for (int e = 0; e < 16; ++e) solved[e] = 0.0f;
+        for (int i = 0; i < 2; ++i) for (int j = 0; j < 4; ++j) {
+            const int t = t0 + at.x + j;
+            const float x = (t < T ? float(v[(size_t(batch) * T + t) * vrow + hv * Dv + dv0 + at.y + 8 * i]) : 0.0f) - a[j] * sums[4 * i + j];
+            const InT top = InT(x);
+            high[4 * i + j] = top; low[4 * i + j] = InT(x - float(top));
+        }
+        auto fine = solved_by(part + 2 * B * B), main = solved_by(part);
+        outer.run(high, fine, solved);
+        outer.run(low, main, solved);
+        outer.run(high, main, solved);
+        for (int i = 0; i < 2; ++i) for (int j = 0; j < 4; ++j) {
+            const int t = t0 + at.x + j;
+            if (t < T) y[(size_t(batch) * T + t) * vrow + hv * Dv + dv0 + at.y + 8 * i] = InT(fma(a[j], sums[8 + 4 * i + j], solved[8 + 4 * i + j]));
+            const float x = solved[4 * i + j];
+            const InT top = InT(x);
+            grown[4 * i + j] = top; grown_low[4 * i + j] = InT(x - float(top));
+        }
+        const float end = reach[B - 1];
+        each([&](int g, thread auto& s) __attribute__((always_inline)) {
+            for (int e = 0; e < 16; ++e) s[e] *= end;
+            auto right = keys_of(block + 32 * g);
+            update.run(grown_low, right, s);
+            update.run(grown, right, s);
+        });
+    }
+    each([&](int g, thread auto& s) __attribute__((always_inline)) {
+        for (int h = 0; h < 2; ++h) for (int i = 0; i < 2; ++i) for (int j = 0; j < 4; ++j) state_out[home + 8 * i * Dk + 32 * g + 16 * h + j] = s[8 * h + 4 * i + j];
+    });
+"""
+
+
+@functools.cache
+def _block_gated_delta_kernels():
+    header = nax._mlx_kernel_header("steel/gemm/nax.h")
+    if not header:
+        return None
+    header += "\nusing namespace mlx::steel;\nusing Frag = BaseNAXFrag;\n"
+    return (mx.fast.metal_kernel(
+        name = "unsloth_gated_delta_block_pack", input_names = ["q", "k", "g", "beta", "T"],
+        output_names = ["steps", "coef", "decay"], header = header, source = _GATED_DELTA_BLOCK_PACK_SOURCE),
+            mx.fast.metal_kernel(
+        name = "unsloth_gated_delta_block_scan", input_names = ["v", "steps", "coef", "decay", "state_in", "T"],
+        output_names = ["y", "state_out"], header = header, source = _GATED_DELTA_BLOCK_SCAN_SOURCE))
+
+
+def _block_gated_delta_supported(q, k, v):
+    Hk, Dk = k.shape[2:]
+    Hv, Dv = v.shape[2:]
+    return (q.dtype == k.dtype == v.dtype == mx.bfloat16 and Dk == 128 and Dv % 16 == 0 and Hv % Hk == 0
+            and Hv // Hk <= 8 and nax.nax_available() and _block_gated_delta_kernels() is not None)
+
+
+def _block_gated_delta(q, k, v, g, beta, state):
+    B, T, Hk, Dk = k.shape
+    Hv, Dv = v.shape[2:]
+    blocks, group = -(-T // 16), 32 * (Hv // Hk)
+    pack, scan = _block_gated_delta_kernels()
+    template = [("InT", q.dtype), ("Dk", Dk), ("Dv", Dv), ("Hk", Hk), ("Hv", Hv)]
+    steps, coef, decay = pack(
+        inputs = [q, k, g, beta, T], template = template, grid = (group * Hk, blocks, B), threadgroup = (group, 1, 1),
+        output_shapes = [(B, blocks, Hk, 32, Dk), (B, blocks, Hv, 64, 16), (B, blocks, Hv, 16)],
+        output_dtypes = [q.dtype, q.dtype, mx.float32])
+    return scan(
+        inputs = [v, steps, coef, decay, state, T], template = template, grid = (2 * Dv, Hv, B), threadgroup = (128, 1, 1),
+        output_shapes = [(B, T, Hv, Dv), state.shape], output_dtypes = [q.dtype, state.dtype])
+
+
 def _packed_gated_delta(q, k, v, g, beta, state):
     B, T, Hk, Dk = k.shape
     Hv, Dv = v.shape[2:]
@@ -2351,30 +2521,36 @@ def _packed_gated_delta_route(native, bindings, use_packed = True):
                 and v.shape[2] % k.shape[2] == 0
                 and os.environ.get("UNSLOTH_MLX_PIPELINED_GATED_DELTA", "1") != "0"
                 and _pipelined_gated_delta_kernel() is not None):
-            pkey = ("pipe", k.shape[2], k.shape[3], *v.shape[2:], q.dtype, beta.dtype)
-            pverdict = _GATED_DELTA_VERDICTS.get(pkey)
-            if pverdict:
-                return _pipelined_gated_delta(q, k, v, g, beta, state)
-            if pverdict is None:
-                stock = native(q, k, v, g, beta, state, mask)
-                cand = _pipelined_gated_delta(q, k, v, g, beta, state)
-                _staged_ready()
-                try:
-                    ok = True
-                    for a, b, rtol, atol in ((cand[0], stock[0], 0.02, 1e-3), (cand[1], stock[1], 1e-4, 1e-4)):
-                        af, bf = a.astype(mx.float32), b.astype(mx.float32)
-                        ok = ok and bool(mx.all(mx.isfinite(af)).item()) and (
-                            mx.abs(af - bf).max().item() <= rtol * mx.abs(bf).max().item() + atol)
-                    pverdict = _settled(ok)
-                except (RuntimeError, ValueError) as error:
-                    _unless_failed_buffer(error)
-                    return stock
-                _GATED_DELTA_VERDICTS[pkey] = pverdict
+            forms = [("pipe", _pipelined_gated_delta)]
+            if _block_gated_delta_supported(q, k, v):
+                forms.insert(0, ("block", _block_gated_delta))
+            for name, form in forms:
+                pkey = (name, k.shape[2], k.shape[3], *v.shape[2:], q.dtype, beta.dtype)
+                pverdict = _GATED_DELTA_VERDICTS.get(pkey)
                 if pverdict:
-                    return cand
-                logger.warning("the pipelined gated-delta kernel disagrees with the generic one for %s; "
-                               "the packed kernel stays in use", pkey)
-                return stock
+                    return form(q, k, v, g, beta, state)
+                if pverdict is None:
+                    stock = native(q, k, v, g, beta, state, mask)
+                    cand = form(q, k, v, g, beta, state)
+                    _staged_ready()
+                    try:
+                        ok = True
+                        for a, b, rtol, atol in ((cand[0], stock[0], 0.02, 1e-3), (cand[1], stock[1], 1e-4, 1e-4)):
+                            af, bf = a.astype(mx.float32), b.astype(mx.float32)
+                            ok = ok and bool(mx.all(mx.isfinite(af)).item()) and (
+                                mx.abs(af - bf).max().item() <= rtol * mx.abs(bf).max().item() + atol)
+                        pverdict = _settled(ok)
+                    except (RuntimeError, ValueError) as error:
+                        _unless_failed_buffer(error)
+                        if str(error).startswith(_FAILED_BUILD):   # MLX keeps no failed build and would compile it again
+                            _GATED_DELTA_VERDICTS[pkey] = False
+                        continue
+                    _GATED_DELTA_VERDICTS[pkey] = pverdict
+                    if pverdict:
+                        return cand
+                    logger.warning("the %s gated-delta kernel disagrees with the generic one for %s; a slower kernel "
+                                   "stays in use", name, pkey[1:])
+                    return stock
         if not use_packed or k.shape[3] != 128 or v.shape[3] % 8:
             return native(q, k, v, g, beta, state, mask)
         key = (k.shape[2], *v.shape[2:], q.dtype, k.dtype, v.dtype, beta.dtype)
@@ -3226,7 +3402,9 @@ def _qwen4_verified(key, fused, native, what):
                 for a, b in zip(*outputs)))
         except (RuntimeError, ValueError) as error:
             _unless_failed_buffer(error)
-            return reference  # inside a function transformation, which cannot evaluate; checked later
+            if str(error).startswith(_FAILED_BUILD):   # MLX keeps no failed build and would compile it again
+                _QWEN4_PREFILL_VERDICTS[key] = False
+            return reference  # any other error: inside a function transformation, which cannot evaluate; checked later
         _QWEN4_PREFILL_VERDICTS[key] = verdict
         if not verdict:
             logger.warning("the fused Qwen4-Exp %s differs from mlx-vlm's for %s; the native path stays in use",

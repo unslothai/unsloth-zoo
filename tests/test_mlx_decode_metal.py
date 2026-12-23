@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 import ast
 import contextlib
+import contextvars
 import functools
 import gc
 import importlib
@@ -555,8 +556,9 @@ def test_pipelined_gated_delta_kernel_matches_generic_and_routes_long_prefill(dt
     from mlx_lm.models.cache import ArraysCache as LmArraysCache
 
     monkeypatch.setattr(decode, "_GATED_DELTA_VERDICTS", {})
-    pipe_calls, orig_pipe = [], decode._pipelined_gated_delta
-    monkeypatch.setattr(decode, "_pipelined_gated_delta", lambda *a: pipe_calls.append(a[1].shape[1]) or orig_pipe(*a))
+    pipe_calls = []
+    for name in ("_pipelined_gated_delta", "_block_gated_delta"):
+        monkeypatch.setattr(decode, name, lambda *a, _run = getattr(decode, name): pipe_calls.append(a[1].shape[1]) or _run(*a))
     cfg = SimpleNamespace(
         hidden_size = 512, linear_num_key_heads = 2, linear_num_value_heads = 4,
         linear_key_head_dim = 128, linear_value_head_dim = 128, linear_conv_kernel_dim = 4,
@@ -621,6 +623,35 @@ def test_pipelined_gated_delta_kernel_matches_generic_and_routes_long_prefill(dt
     _equal(y_q35_same, other_refs[0]); _equal(thread_out[0], other_refs[0])
     for got_o, ref_o in zip(other_scoped, other_refs):
         _equal(got_o, ref_o)
+
+
+@pytest.mark.skipif(not decode.nax.nax_available(), reason = "needs tensor units")
+def test_block_gated_delta_matches_the_generic_kernel_and_serves_long_bf16_prefill(monkeypatch):
+    def close(got, ref):
+        for a, b, tol in zip(got, ref, (2e-2, 1e-4)):
+            a, b = a.astype(mx.float32), b.astype(mx.float32)
+            assert mx.abs(a - b).max().item() <= tol * mx.abs(b).max().item()
+
+    for shape in (dict(B = 2, T = 77, Hk = 4, Hv = 8, Dv = 128), dict(B = 1, T = 300, Hk = 2, Hv = 2, Dv = 48)):
+        args = _recurrence(mx.bfloat16, **shape)
+        close(decode._block_gated_delta(*args), vlm_gated_delta.gated_delta_kernel(*args))
+
+    calls, block = [], decode._block_gated_delta
+    for name in ("_block_gated_delta", "_pipelined_gated_delta"):
+        monkeypatch.setattr(decode, name, lambda *a, _name = name, _run = getattr(decode, name): calls.append(_name) or _run(*a))
+    monkeypatch.setattr(decode, "_GATED_DELTA_VERDICTS", {})
+    monkeypatch.setattr(decode, "_PIPELINED_GATED_DELTA_CALLER", contextvars.ContextVar("caller", default = True))
+    route = decode._packed_gated_delta_route(vlm_gated_delta.gated_delta_kernel, [])
+    half, brain = (_recurrence(dtype, B = 1, T = 70, Hk = 2, Hv = 4, Dv = 32) for dtype in (mx.float16, mx.bfloat16))
+    route(*brain), route(*brain), route(*half)
+    assert calls == ["_block_gated_delta"] * 2 + ["_pipelined_gated_delta"]
+    # A block kernel that fails its check or does not build leaves the token-by-token one in use.
+    unbuilt = mx.fast.metal_kernel(name = "unsloth_test_unbuilt", input_names = ["x"], output_names = ["y"], source = "missing;")
+    for broken in (lambda x: 2 * x, lambda x: unbuilt(inputs = [x], grid = (1, 1, 1), threadgroup = (1, 1, 1), output_shapes = [x.shape], output_dtypes = [x.dtype])[0]):
+        decode._GATED_DELTA_VERDICTS.clear(), calls.clear(), monkeypatch.setattr(decode, "_block_gated_delta", lambda *a: [broken(x) for x in block(*a)])
+        [close(route(*brain), vlm_gated_delta.gated_delta_kernel(*brain)) for _ in range(2)]
+        assert calls and set(calls) == {"_pipelined_gated_delta"} and sorted(decode._GATED_DELTA_VERDICTS.values()) == [False, True]
+    assert decode._qwen4_verified("unbuilt", lambda: broken(half[0]), lambda: half[0], "") is half[0] and decode._QWEN4_PREFILL_VERDICTS.pop("unbuilt") is False
 
 
 @pytest.mark.parametrize("consumer, source, layer, cache_type", _PACKED_SOURCES)
