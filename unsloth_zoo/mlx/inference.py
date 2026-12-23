@@ -23012,6 +23012,14 @@ def _qsa_decode_kernel(source):
 
 
 @functools.cache
+def _qsa_rows_kernel(source):
+    """mlx-vlm's indexed kernel with its row count read from `queries`: prompts end on any length, which would each
+    build a pipeline."""
+    kernel = _qsa_metal_kernel("unsloth_qsa_rows", "const int Q_LEN = queries_shape[2];\n" + source, _QSA_KERNEL_INPUTS)
+    return lambda *, template, **kwargs: kernel(template = [entry for entry in template if entry[0] != "Q_LEN"], **kwargs)
+
+
+@functools.cache
 def _qsa_tree_kernel(source):
     """Reads keys at or past `tree_past` from the path's block rows: `tree_rows` has `Q_LEN` entries per query row."""
     source = _qsa_strided_source(source)
@@ -23616,10 +23624,14 @@ def _qsa_decode_compiled(native):
 
 
 def _qsa_decode_route(native, bindings, kernel):
-    fused = _qsa_decode_compiled(native)   # once: a scope reopens per reply; globals are read at each entry
-    fused = FunctionType(fused.__code__, {**native.__globals__, "_qsa_sparse_attention_kernel": lambda *args: kernel},
-                         fused.__name__, native.__defaults__)
-    fused.__kwdefaults__ = native.__kwdefaults__
+    def through(function, kernel):
+        function = FunctionType(function.__code__, {**native.__globals__, "_qsa_sparse_attention_kernel": lambda *args: kernel},
+                                function.__name__, native.__defaults__)
+        function.__kwdefaults__ = native.__kwdefaults__
+        return function
+
+    fused = through(_qsa_decode_compiled(native), kernel)   # once: a scope reopens per reply; globals are read at each entry
+    any_rows = through(native, _qsa_rows_kernel(native.__globals__["_QSA_SPARSE_ATTENTION_SOURCE"]))
 
     def qsa_sparse_attention(queries, keys, values, block_indices, query_ends, *, scale, block_size,
                              allow_sparse_decode = False, _plan = None):
@@ -23628,8 +23640,11 @@ def _qsa_decode_route(native, bindings, kernel):
         kwargs = dict(scale = scale, block_size = block_size, allow_sparse_decode = allow_sparse_decode, _plan = _plan)
         reference = lambda: native(*args, **kwargs)
         if (mlx_training_patches_active() or not _bindings_intact(bindings) or not isinstance(queries, mx.array)
-                or queries.ndim != 4 or not 1 <= queries.shape[2] <= 8):
+                or queries.ndim != 4 or queries.shape[2] < 1):
             return reference()
+        if queries.shape[2] > 8:
+            key = ("indexed rows", queries.dtype, queries.shape[:2], keys.shape[:2], keys.shape[3], block_size, block_indices.shape[2])
+            return _qwen4_verified(key, lambda: any_rows(*args, **kwargs), reference, "indexed attention of any length")
         key = ("indexed decode strides", queries.dtype, queries.shape, keys.shape[:2], keys.shape[3], block_size, block_indices.shape)
         return _qwen4_verified(key, lambda: fused(*args, **kwargs), reference, "indexed decode strides")
 

@@ -1474,16 +1474,21 @@ def test_qsa_decode_reads_strided_cache_rows_and_features_bitwise(dtype, stride,
 
 
 @pytest.mark.skipif(qwen4 is None, reason = "mlx-vlm without qwen4_exp")
-def test_qsa_decode_stride_route_leaves_blocks_past_eight_rows_native(monkeypatch):
+def test_qsa_indexed_blocks_past_eight_rows_share_one_pipeline_bitwise(monkeypatch):
     from mlx_vlm.models.qwen4_exp import qsa_kernel
-    queries, keys, values = (mx.random.normal((1, 4, n, 64)).astype(mx.bfloat16) for n in (9, 103, 103))
-    blocks, ends = mx.array([[[0, 2, 5]]], mx.int32) + mx.arange(9)[None, :, None], mx.array([[39]], mx.int32) + mx.arange(9)[None]
-    calls = []
-    monkeypatch.setattr(decode, "_qsa_decode_kernel", lambda source: lambda **kw: calls.append(kw))
+    native, metal_kernel, calls = qsa_kernel.qsa_sparse_attention, decode._qsa_metal_kernel, []
+    monkeypatch.setattr(decode, "_QWEN4_PREFILL_VERDICTS", {})
+    monkeypatch.setattr(decode, "_qsa_decode_kernel", lambda source: lambda **kw: calls.append("strided"))
+    monkeypatch.setattr(decode, "_qsa_rows_kernel", decode._qsa_rows_kernel.__wrapped__)
+    monkeypatch.setattr(decode, "_qsa_metal_kernel", lambda *args, kernel = metal_kernel: (
+        lambda run: lambda **kw: calls.append(kw["template"]) or run(**kw))(kernel(*args)))
     with decode.fused_qsa_attention(_qsa_layer()):
-        qsa_kernel.qsa_sparse_attention(queries, keys[:, :2], values[:, :2], blocks, ends, scale = 0.125, block_size = 4,
-                                        allow_sparse_decode = True)
-    assert calls == []
+        for rows in (9, 9, 37):
+            queries, keys, values = (mx.random.normal((2, 4, n, 64)).astype(mx.bfloat16) for n in (rows, 203, 203))
+            blocks = mx.array([[[0, 2, 5]], [[1, 3, 7]]], mx.int32) + mx.arange(rows)[None, :, None]
+            args = queries, keys[:, :2], values[:, :2], blocks, mx.array([[39], [45]], mx.int32) + mx.arange(rows)[None]
+            _equal(*(run(*args, scale = 0.125, block_size = 4, allow_sparse_decode = True) for run in (qsa_kernel.qsa_sparse_attention, native)))
+    assert len(calls) == 3 and calls[0] == calls[1] == calls[2] and list(decode._QWEN4_PREFILL_VERDICTS.values()) == [True]
 
 
 @pytest.mark.skipif(qwen4 is None, reason = "mlx-vlm without qwen4_exp")
