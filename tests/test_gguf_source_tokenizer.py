@@ -214,6 +214,17 @@ def test_an_existing_word_made_special_is_control(tmp_path):
     assert _read(out)["token_type"] == [3, 3, 1, 3, 4, 4, 5]
 
 
+@pytest.mark.parametrize("special, want", [(True, 3), (False, 4)])
+def test_a_user_defined_token_is_control_only_if_the_tokenizer_says_so(tmp_path, special, want):
+    # The converter also writes control for a token that only looks special.
+    written = _written()
+    written["token_type"][4] = 3
+    source = _source(tmp_path)
+    (tmp_path / "tokenizer.json").write_text(json.dumps({"added_tokens": [{"id": 4, "special": special}]}))
+    _, out = _convert(tmp_path, written, "out.gguf", source)
+    assert _read(out)["token_type"][4] == want
+
+
 @pytest.mark.parametrize("index", [3, 5])
 def test_a_hole_in_the_rebuilt_tokenizer_is_not_a_replaced_token(tmp_path, index):
     # Gemma 3: transformers drops <0x09>, the converter writes [PAD247].

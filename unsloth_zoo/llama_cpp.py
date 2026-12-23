@@ -3985,8 +3985,8 @@ def _unsloth_read_gguf_tokenizer(path):
     return fields
 
 
-def _unsloth_merge_gguf_tokenizer(source, written):
-    # Both: {key: (type, element type, value)}. Returns the fields to write.
+def _unsloth_merge_gguf_tokenizer(source, written, special = ()):
+    # Both: {key: (type, element type, value)}; special: ids the saved tokenizer marks. Returns the fields to write.
     prefix = "tokenizer.ggml."
     listed = lambda fields, key: fields[prefix + key][2] if prefix + key in fields else None
     old, new = listed(source, "tokens"), listed(written, "tokens")
@@ -4010,8 +4010,8 @@ def _unsloth_merge_gguf_tokenizer(source, written):
         tokens[index], types[index] = new[index], new_types[index]
     changed = {written[k][2] for k in written if k.endswith("_token_id") and k in source and source[k][2] != written[k][2]}
     for index, (a, b) in enumerate(zip(old_types, new_types)):
-        # An existing token the user made special: llama.cpp has to see it as control.
-        if b == 3 and (a == 1 or a == 4 and index in changed):
+        # An existing token the user made special is control. From 4 to 3 can also be the converter's guess by name.
+        if b == 3 and (a == 1 or a == 4 and (index in changed or index in special)):
             types[index] = 3
     merged[prefix + "tokens"] = (*source[prefix + "tokens"][:2], tokens)
     merged[prefix + "token_type"] = (*source[prefix + "token_type"][:2], types)
@@ -4065,6 +4065,19 @@ def _unsloth_source_tokenizer():
         finally:
             logging.disable(level)
     TextModel.get_vocab_base_pre = get_vocab_base_pre
+    models, init = [], TextModel.__init__
+    def __init__(self, *args, **kwargs):
+        models.append(self)
+        init(self, *args, **kwargs)
+    if source:
+        TextModel.__init__ = __init__
+    def special_ids():
+        import json
+        try:
+            with open(os.path.join(str(models[-1].dir_model), "tokenizer.json"), "r", encoding = "utf-8") as f:
+                return {token["id"] for token in json.load(f)["added_tokens"] if token.get("special")}
+        except Exception:
+            return set()
     try:
         from conversion.phi import Phi3MiniModel
     except ImportError:
@@ -4100,7 +4113,7 @@ def _unsloth_source_tokenizer():
                 for k, v in fields.items() if k.startswith("tokenizer.")
             }
             try:
-                merged = _unsloth_merge_gguf_tokenizer(source, written)
+                merged = _unsloth_merge_gguf_tokenizer(source, written, special_ids())
             except Exception as error:
                 print(f"Unsloth: WARNING: the tokenizer of {path} was not taken over ({error}).")
                 merged = None
