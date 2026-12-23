@@ -5539,6 +5539,90 @@ def test_sparse_draft_head_refines_each_shortlisted_row(monkeypatch, bits, dtype
     assert inference._sparse_head_candidates(head, hidden[:, :1], shape) and readers[-1] == matmul.lane_shortlist_reader(2, bits)
 
 
+def test_draft_mlp_shares_sums_in_the_lane_kernels_order(monkeypatch):
+    from functools import partial
+    from unsloth_zoo.mlx import matmul, nax
+
+    monkeypatch.setattr(nax, "nax_available", lambda: False)
+    N, K = 64, 512
+    weights = mx.quantize(mx.random.normal((N, K), key = mx.random.key(84)).astype(mx.bfloat16), group_size = 64, bits = 4)
+    # Magnitudes spread over 2^20 make a group's fp32 sum depend on the order it is added in.
+    spread = 2.0 ** mx.random.randint(-10, 11, (16, K), key = mx.random.key(83))
+    x = (mx.random.normal((16, K), key = mx.random.key(82)) * spread).astype(mx.bfloat16)
+    launch = partial(matmul._lane_simd_launch, 16, (N,), K, 64, 4, mx.bfloat16, mx.float32, K // 64, None)
+    own = launch()(inputs = [x, *weights])[0]
+    paired, in_order = (launch(input_sums = True)(inputs = [x, *weights, matmul._lane_sums_launch(
+        16, K, 64, mx.bfloat16, paired = order)(inputs = [x])[0]])[0] for order in (True, False))
+    assert mx.array_equal(paired, own) and not mx.array_equal(in_order, own)
+
+
+@pytest.mark.parametrize("bits", [None, 4, 5, 6, 8])
+def test_draft_mlp_shares_affine_input_sums(monkeypatch, bits):
+    import mlx.nn as nn
+    from unsloth_zoo.mlx import inference, matmul, nax
+
+    if bits == 4 and not matmul.lane_qmm_available():
+        pytest.skip("the lane kernel needs an Apple GPU")
+    monkeypatch.setattr(nax, "nax_available", lambda: False)
+    monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
+    monkeypatch.setenv("UNSLOTH_MLX_LANE_QMM", "1")
+    mlp = nn.Module()
+    mlp.gate = nn.Linear(128, 512, bias = False)
+    mlp.up = nn.Linear(128, 512, bias = False)
+    if bits is not None:
+        nn.quantize(mlp, group_size = 64, bits = bits)
+    mlp.set_dtype(mx.bfloat16)
+    mlp.eval()
+    inference.lane_drafter_projections(mlp)
+    inputs = mx.random.normal((1, 16, 128), key = mx.random.key(82)).astype(mx.bfloat16)
+    apply = lambda x: (mlp.gate(x), mlp.up(x))
+    expected = apply(inputs)
+    mx.eval(expected)
+    sums, products = [], []
+    original_sums, original_product = matmul._lane_sums_launch, matmul._lane_simd_launch
+
+    def count_sums(*args, **kwargs):
+        sums.append(args[0])
+        return original_sums(*args, **kwargs)
+
+    def count_product(*args, **kwargs):
+        if kwargs.get("input_sums"):
+            products.append(args[0])
+        return original_product(*args, **kwargs)
+
+    monkeypatch.setattr(matmul, "_lane_sums_launch", count_sums)
+    monkeypatch.setattr(matmul, "_lane_simd_launch", count_product)
+    for source in (inputs, -inputs):
+        expected = apply(source)
+        with inference.native_lane_projections():
+            mx.eval(inference._draft_mlp(apply, source))
+        assert not sums and not products
+        actual = inference._draft_mlp(apply, source)
+        for a, b in zip(actual, expected):
+            assert mx.array_equal(a.view(mx.uint16), b.view(mx.uint16))
+        assert sums == ([16] if bits == 4 else [])
+        assert products == ([16, 16] if bits == 4 else [])
+        sums.clear()
+        products.clear()
+        mx.eval(apply(source))
+        assert not sums and not products
+
+
+@pytest.mark.parametrize("bits", [4, 5, 6, 8])
+def test_grouped_draft_head_rescore_matches_each_candidate(bits):
+    from unsloth_zoo.mlx import matmul
+
+    weights = mx.random.normal((64, 128), key = mx.random.key(101)).astype(mx.bfloat16)
+    rows = mx.random.normal((3, 128), key = mx.random.key(103)).astype(mx.bfloat16)
+    arrays = mx.quantize(weights, group_size = 64, bits = bits)
+    ids = ((mx.arange(33).reshape(3, 11) * 19) % 64).astype(mx.uint32)
+    expected = matmul._lane_indexed(rows, *arrays, ids, 64, bits)
+    assert mx.array_equal(matmul._lane_indexed(rows, *arrays, ids, 64, bits, simdgroups = 4).view(mx.uint16),
+                          expected.view(mx.uint16))
+    assert mx.array_equal(matmul._lane_indexed(rows[::-1], *arrays, ids[::-1, ::-1], 64, bits,
+                                              simdgroups = 4).view(mx.uint16), expected[::-1, ::-1].view(mx.uint16))
+
+
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 def test_radix_shortlist_keeps_the_top_columns_and_the_lowest_tied_ones(dtype):
     from unsloth_zoo.mlx import matmul
@@ -5765,6 +5849,49 @@ def test_sparse_drafter_engages_and_matches_stock_draft_block(monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(DFlash2DraftModel, "draft_block", lambda self, *args, **kwargs: mx.zeros((1, 4), mx.int32))
         assert inference.sparse_drafter(model, target, model.draft_block) == model.draft_block
+
+
+def test_a_sixteen_row_draft_shares_mlp_sums_and_groups_its_rescore(monkeypatch):
+    import mlx.nn as nn
+    from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
+    from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
+    from unsloth_zoo.mlx import inference, matmul, nax
+    if not matmul.lane_qmm_available():
+        pytest.skip("the lane kernel needs an Apple GPU")
+    monkeypatch.setattr(nax, "nax_available", lambda: False)
+    monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
+    monkeypatch.setenv("UNSLOTH_MLX_LANE_QMM", "1")
+    N, K, layers = 8224, 256, 2
+    extra = {"layer_types": ["full_attention"] * layers} if hasattr(DFlash2DraftModel, "_window_context") else {}
+    model = DFlash2DraftModel(DFlash2Config(hidden_size = K, intermediate_size = 512, num_hidden_layers = layers,
+        num_attention_heads = 4, num_key_value_heads = 2, head_dim = 64, vocab_size = N, block_size = 16,
+        mask_token_id = 0, target_layer_ids = [0], num_target_layers = 1, conv_kernel_size = 3, conv_group_size = 64,
+        selector_rank = 16, selector_top_k = 16, **extra))
+    for layer in model.layers:
+        nn.quantize(layer.mlp, group_size = 64, bits = 4)
+    model.set_dtype(mx.bfloat16)
+    model.embed_tokens = nn.Embedding(N, K)
+    model.embed_tokens.set_dtype(mx.bfloat16)
+    model.lm_head = nn.QuantizedLinear(K, N, bias = False, group_size = 64, bits = 6)
+    model.lm_head.set_dtype(mx.bfloat16)
+    model.eval()
+    target = nn.Module()
+    target.lm_head = model.lm_head
+    assert (inference.fused_drafter_ops(model) and inference.fused_drafter_layers(model) == layers
+            and inference.lane_drafter_projections(model))
+    sparse = inference.sparse_drafter(model, target, model.draft_block)
+    assert isinstance(sparse, inference._SparseDrafter)
+    sums, groups, launch_sums, indexed = [], [], matmul._lane_sums_launch, matmul._lane_indexed
+    monkeypatch.setattr(matmul, "_lane_sums_launch", lambda *a, **kw: sums.append(a[0]) or launch_sums(*a, **kw))
+    monkeypatch.setattr(matmul, "_lane_indexed",
+                        lambda *a, **kw: groups.append((a[0].shape[0], kw["simdgroups"])) or indexed(*a, **kw))
+    greedy = lambda logits: mx.argmax(logits, axis = -1)
+    hidden = mx.random.normal((1, 4, K), key = mx.random.key(5)).astype(mx.bfloat16)
+    for block, shared, grouped in ((16, [16] * layers, 4), (8, [], 1)):
+        mx.eval(sparse(mx.array([3], mx.int32), hidden, model.make_cache(), block, greedy, mx.int32))
+        assert sums == shared and [count for _, count in groups] == [grouped], (block, sums, groups)
+        sums.clear()
+        groups.clear()
 
 
 def test_head_scan_gates_row_skipping_on_measured_miss_budget(qwen_4bit, monkeypatch):

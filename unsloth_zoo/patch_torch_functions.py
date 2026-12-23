@@ -21,6 +21,7 @@ __all__ = [
 
 import os
 from unsloth_zoo.temporary_patches.common import torch_compile, UNSLOTH_ENABLE_LOGGING
+from .fake_tensors import is_cpp_fake_tensor
 from .log import logger
 from torch import Tensor
 import torch
@@ -97,7 +98,7 @@ except Exception:
 
 def _in_fake_or_proxy_mode(input) -> bool:
     # vLLM's init_process_group resets Dynamo rules; compiled callee aborts on fake tensors (symbolic numel).
-    if isinstance(input, _FakeTensor):
+    if isinstance(input, _FakeTensor) or is_cpp_fake_tensor(input):
         return True
     # Dynamo inlining this cannot trace _get_dispatch_mode and would break the graph.
     if _is_dynamo_compiling():
