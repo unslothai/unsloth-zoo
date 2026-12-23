@@ -2791,6 +2791,8 @@ def install_cpu_training_defaults():
         from .ops import patch_peft_lora_rank_side_scaling
         patch_peft_lora_rank_side_scaling()
     from transformers import Trainer, TrainingArguments
+    from .runtime import apply_cpu_security_patches
+    apply_cpu_security_patches()  # Trainer imported modeling_utils, which fp8_unscaled_guard patches
     _patch_post_init(TrainingArguments)
     if hasattr(Trainer, "create_accelerator_and_postprocess"):
         _patch_cpu_fp16_accelerator(Trainer)
@@ -2805,6 +2807,8 @@ def install_cpu_training_defaults():
         from trl.trainer import sft_trainer
     except Exception:
         return
+    from unsloth_zoo.datasets_video_reader import patch_datasets_missing_video_reader
+    patch_datasets_missing_video_reader()
     for name in ("SFTConfig", "DPOConfig", "GRPOConfig", "ORPOConfig", "KTOConfig", "RewardConfig"):
         cls = getattr(trl, name, None)
         if cls is not None and "__post_init__" in vars(cls):

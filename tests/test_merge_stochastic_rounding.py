@@ -162,3 +162,93 @@ def test_sub_ulp_delta_vanishes_with_nearest_and_survives_by_default(tmp_path, m
     for key in base:
         if key not in deltas:
             assert torch.equal(sr[key].view(torch.int16), base[key].view(torch.int16))
+
+
+def _flat_lora(shape_a, shape_b):
+    return torch.full(shape_a, DELTA / 4), torch.ones(shape_b)
+
+
+def _kept(got, base):
+    base, got = base.float(), got.float()
+    big = base.abs() >= 2.0 ** -7
+    assert int(big.sum()) >= 1000
+    return float((got - base)[big].double().mean()) / DELTA
+
+
+@pytest.mark.parametrize("model_dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("family", ["qwen3_moe", "gpt_oss", "gemma4", "qwen3_5_moe"])
+def test_expert_weights_keep_a_sub_ulp_delta(family, model_dtype, tmp_path, monkeypatch):
+    """float16: a model loaded on a GPU without bf16 (T4) saves into a bf16 checkpoint."""
+    if not H.family_available(family):
+        pytest.skip(reason=f"the installed transformers has no {family} model type")
+    H.set_offline_cpu_env()
+    spec = H.make_spec(family)
+    base_dir = os.path.join(str(tmp_path), "base")
+    model = H.attach_lora(H.build_and_save_base(spec, base_dir, dtype=torch.bfloat16), spec, "expert_only", r=4, lora_alpha=4)
+    with torch.no_grad():
+        for _, mod in H._iter_lora_modules(model):
+            a, b = mod.lora_A["default"].weight, mod.lora_B["default"].weight
+            per_expert = a.shape[0] // (H._EXPERTS if getattr(mod, "parameter_name", None) else 1)
+            a.fill_(DELTA / per_expert / mod.scaling["default"]); b.fill_(1.0)
+    base, saved = H.read_safetensors_dir(base_dir), {}
+    for mode in ("nearest", "stochastic", "again"):
+        monkeypatch.setenv("UNSLOTH_MERGE_ROUNDING", "nearest" if mode == "nearest" else "stochastic")
+        out = os.path.join(str(tmp_path), mode)
+        H.run_merge(model, base_dir, out, save_dtype=model_dtype)
+        saved[mode] = H.read_safetensors_dir(out)
+    experts = [k for k in base if "experts." in k and base[k].dim() >= 2 and "bias" not in k]
+    assert experts
+    for key in experts:
+        assert saved["stochastic"][key].dtype == torch.bfloat16
+        assert _kept(saved["nearest"][key], base[key]) == 0.0, key
+        assert abs(_kept(saved["stochastic"][key], base[key]) - 1.0) < 0.35, key
+        assert torch.equal(saved["stochastic"][key].view(torch.int16), saved["again"][key].view(torch.int16)), key
+
+
+@pytest.mark.parametrize("writer", ["mxfp4", "fp8"])
+def test_16bit_layers_of_a_quantized_checkpoint_keep_a_sub_ulp_delta(writer, tmp_path, monkeypatch):
+    from collections import defaultdict
+    from safetensors.torch import load_file, save_file
+    monkeypatch.delenv("UNSLOTH_MERGE_ROUNDING", raising=False)
+    name = "model.layers.0.self_attn.q_proj"
+    base = (torch.randn(256, 256) * 0.05).to(torch.bfloat16)
+    save_file({name + ".weight": base}, str(tmp_path / "model.safetensors"), metadata={"format": "pt"})
+    a, b = _flat_lora((4, 256), (256, 4))
+    lora = defaultdict(lambda: None, {name: S.LoraStats(module=None, lora_A=a, lora_B=b, alpha=1.0)})
+    getattr(S, f"_merge_and_overwrite_lora_{writer}")(
+        str(tmp_path), "model.safetensors", lora, torch.bfloat16, "GptOssForCausalLM")
+    got = load_file(str(tmp_path / "model.safetensors"))[name + ".weight"]
+    assert got.dtype == torch.bfloat16
+    assert abs(_kept(got, base) - 1.0) < 0.1
+
+
+@pytest.mark.parametrize("scale_kind", ["power_of_two", "bfloat16", "float32"])
+def test_fp8_layers_keep_a_sub_ulp_delta(scale_kind, tmp_path, monkeypatch):
+    """Power-of-two (e8m0) and bf16 scales decode onto the bf16 grid, where round to nearest drops the delta."""
+    from collections import defaultdict
+    from safetensors.torch import load_file, save_file
+    monkeypatch.delenv("UNSLOTH_MERGE_ROUNDING", raising=False)
+    name = "model.layers.0.self_attn.q_proj"
+    raw = torch.randn(256, 256) * 0.05
+    scale = raw.abs().amax(1, keepdim=True) / 448
+    if scale_kind == "power_of_two":
+        scale = 2.0 ** torch.ceil(torch.log2(scale))
+    elif scale_kind == "bfloat16":
+        scale = scale.to(torch.bfloat16)
+    packed = (raw / scale.float()).to(torch.float8_e4m3fn)
+    save_file({name + ".weight": packed, name + ".weight_scale": scale}, str(tmp_path / "model.safetensors"), metadata={"format": "pt"})
+    a, b = _flat_lora((4, 256), (256, 4))
+    lora = defaultdict(lambda: None, {name: S.LoraStats(module=None, lora_A=a, lora_B=b, alpha=1.0)})
+    S._merge_and_overwrite_lora_fp8(str(tmp_path), "model.safetensors", lora, torch.bfloat16, "LlamaForCausalLM")
+    got = load_file(str(tmp_path / "model.safetensors"))[name + ".weight"]
+    assert abs(_kept(got, packed.float() * scale.float()) - 1.0) < 0.15
+
+
+def test_per_expert_lora_on_packed_experts_keeps_a_sub_ulp_delta(monkeypatch):
+    monkeypatch.delenv("UNSLOTH_MERGE_ROUNDING", raising=False)
+    base = (torch.randn(2, 96, 128) * 0.05).to(torch.bfloat16)
+    a, b = _flat_lora((4, 96), (128, 4))
+    lora = {f"model.layers.0.mlp.experts.down_projs.{i}": S.LoraStats(module=None, lora_A=a, lora_B=b, alpha=1.0) for i in range(2)}
+    got = base.clone()
+    assert S._fold_perexpert_lora_into_fused(got, "model.layers.0.mlp.experts.down_proj", lora) == 2
+    assert abs(_kept(got, base) - 1.0) < 0.1

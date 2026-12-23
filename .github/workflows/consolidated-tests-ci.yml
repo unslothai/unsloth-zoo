@@ -159,6 +159,14 @@ jobs:
                 crc=0
                 "$venv/bin/python" -m pytest tests/ --collect-only -q >> "$log" 2>&1 || crc=$?
                 echo "$crc" > ".lanes/$version.collect"
+                # A process that trained on the CPU must also end. Up to Python 3.11 it once hung at exit, so these
+                # run here; the whole file runs on Python 3.12 in unsloth's Core CI.
+                if [ "$version" = 3.10 ]; then
+                  trc=0
+                  timeout 300 "$venv/bin/python" -m pytest tests/test_cpu_heap_reuse.py -v -rs --durations=5 \
+                    -k "process_ends or shuts_down or scope_end" >> "$log" 2>&1 || trc=$?
+                  echo "$trc" > ".lanes/$version.tests"
+                fi
               else
                 echo "skipped" > ".lanes/$version.collect"
               fi
@@ -206,6 +214,10 @@ jobs:
               # collection failure is reported, and does not fail the job. Changing
               # that is a real decision and does not belong in a CI-shape change.
               echo "::warning::python $version: pytest --collect-only exited $collect"
+            fi
+            if [ "$version" = 3.10 ] && [ "$install" = 0 ] && [ "$(cat .lanes/3.10.tests 2>/dev/null)" != 0 ]; then
+              echo "::error::python 3.10: tests/test_cpu_heap_reuse.py exited $(cat .lanes/3.10.tests), 124 is a hang"
+              failed=1
             fi
           done
           [ "$failed" -eq 0 ] || exit 1
@@ -463,6 +475,7 @@ jobs:
           behavioral() {
             run_gate behavioral python -m pytest \
               tests/test_ci_cpu_gate_results.py \
+              tests/test_ci_affected_tests.py \
               tests/test_flex_rocm_static_compile.py \
               tests/test_compile_cache_concurrency.py \
               tests/test_top_level_imports_are_declared.py \
@@ -1089,6 +1102,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+          # Merge commit and base, for affected_tests.py.
+          fetch-depth: 2
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
@@ -1296,6 +1311,7 @@ jobs:
                   tests/test_moe_merge_e2e_cpu.py \
                   tests/test_merge_e2e_hub_unreachable.py \
                   tests/test_merge_e2e_partial_refusal.py \
+                  tests/test_merge_e2e_csm_codec_lora.py \
                   tests/test_fix_untrained_tokens_composite_models.py \
                   tests/test_gemma4_dtype_drift_guards.py \
                   tests/test_gemma4_unified_forced_float32.py \
@@ -1349,3 +1365,19 @@ jobs:
           done
           [ "$failed" -eq 0 ] || exit 1
 
+      # The other zoo tests run in unsloth's Core CI, which sees this change only after the merge. This gives the
+      # tests that name what the pull request changes five minutes here, in an environment that is already built.
+      - name: Tests this pull request can affect
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        run: |
+          if [ "$(cat .lanes/pyproject.install 2>/dev/null)" != 0 ]; then
+            echo "no environment to run in; the step above says why"
+            exit 0
+          fi
+          files="$(python scripts/affected_tests.py)"
+          if [ -z "$files" ]; then
+            echo "no other test names what this pull request changes"
+            exit 0
+          fi
+          .lanes/venv-pyproject/bin/pip install -q gguf compressed-tensors "torch>=2.4.0,<2.11.0"
+          python scripts/affected_tests.py --python "$PWD/.lanes/venv-pyproject/bin/python"

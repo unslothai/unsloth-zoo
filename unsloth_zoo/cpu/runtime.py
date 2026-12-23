@@ -1139,8 +1139,9 @@ def _trim_if_idle():
 
 def _schedule_heap_trim():
     # Weakref callback, run mid-dealloc, maybe from gc under _HEAP_REUSE_LOCK: take no lock, trim later on a timer.
+    # Never at interpreter shutdown (its last gc runs _gc_trim): Python 3.10 / 3.11 wait forever for the thread to start.
     global _TRIM_PENDING
-    if _TRIM_PENDING:
+    if _TRIM_PENDING or sys.is_finalizing():
         return
     _TRIM_PENDING = True
     try:
@@ -1384,8 +1385,11 @@ def apply_cpu_security_patches():
     root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "temporary_patches")
     applied = []
     # Guards: deepseek_v41 (DeepSeek-V4.1 port fixes; no-op without it), fp8_partial_block_dequant
-    # (CPU FP8 edge blocks), hybrid_sliding_masks (StaticCache on Inkling past sliding window).
-    for name in ("datasets_folder_metadata", "deepseek_v41", "fp8_partial_block_dequant", "hybrid_sliding_masks"):
+    # and hybrid_sliding_masks, fp8_unscaled_guard (only once modeling_utils is imported: it patches it).
+    names = ["datasets_folder_metadata", "deepseek_v41", "fp8_partial_block_dequant", "hybrid_sliding_masks"]
+    if "transformers.modeling_utils" in sys.modules:
+        names.append("fp8_unscaled_guard")
+    for name in names:
         module_name = f"{__package__}._guard_{name}"
         module = sys.modules.get(module_name)
         if module is None:
