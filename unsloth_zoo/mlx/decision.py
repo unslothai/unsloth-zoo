@@ -381,7 +381,10 @@ def _decode_audio(urls):
     clips, total = [], 0
     for url in urls:
         try:
-            with av.open(io.BytesIO(base64.b64decode(url.partition(",")[2], validate = True))) as container:
+            data = io.BytesIO(base64.b64decode(url.partition(",")[2], validate = True))
+            # FFmpeg also reads playlists: a clip that is one must not open what it names. DASH ignores the protocol list.
+            options = {"protocol_whitelist": "none", "format_whitelist": ",".join(av.formats_available - {"dash"})}
+            with av.open(data, container_options = options) as container:
                 resampler, chunks = av.AudioResampler(format = "flt", layout = "mono", rate = _AUDIO_RATE), []
                 # A last empty frame hands over what the resampler still holds.
                 for frame in itertools.chain(container.decode(audio = 0), (None,)):

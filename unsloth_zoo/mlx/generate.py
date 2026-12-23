@@ -124,6 +124,9 @@ class _GenerationModeLock:
 _GENERATION_MODE_LOCK = _GenerationModeLock()
 _GENERATION_MODE_DEPTH = 0
 _GENERATION_LIMIT_SNAPSHOT: dict[str, int] | None = None
+_LIMIT_LOCK = threading.Lock()
+_WIRED_USERS = 0
+_WIRED_BEFORE = 0
 
 
 _KV_QUANT_CONTROLS = ("kv_bits", "kv_group_size", "kv_quant_scheme", "quantized_kv_start")
@@ -1378,6 +1381,37 @@ def _restore_metal_limits(snapshot: dict[str, int] | None):
         raise first_error
 
 
+def _raised_wired_limit():
+    import mlx.core as mx
+
+    return int(mx.device_info(mx.gpu)["max_recommended_working_set_size"])
+
+
+@contextmanager
+def shared_wired_limit():
+    """Keep memory wired inside. Loads and replies on other threads share the raise: the last to finish restores it.
+    Unwired, weights a load read but the GPU has not used yet are compressed to make room for the file cache's copy."""
+    global _WIRED_USERS, _WIRED_BEFORE
+    import mlx.core as mx
+
+    if not mx.metal.is_available():
+        yield
+        return
+    limit = _raised_wired_limit()
+    with _LIMIT_LOCK:
+        found = mx.set_wired_limit(limit)
+        if not _WIRED_USERS:
+            _WIRED_BEFORE = _GENERATION_LIMIT_SNAPSHOT["wired"] if _GENERATION_LIMIT_SNAPSHOT else found
+        _WIRED_USERS += 1
+    try:
+        yield
+    finally:
+        with _LIMIT_LOCK:
+            _WIRED_USERS -= 1
+            if not _WIRED_USERS and not _GENERATION_LIMIT_SNAPSHOT:
+                mx.set_wired_limit(_WIRED_BEFORE)
+
+
 def _already_evaluating(model, modules, states) -> bool:
     """Whether `model.eval()` would change nothing: every walked module reports `training` off, and neither the model's
     walk and switches nor any module's mode setter is overridden."""
@@ -1415,7 +1449,10 @@ def generation_mode(model, int8_prefill = None, call = None, ane_prefill = None,
     active_error = None
     try:
         if _GENERATION_MODE_DEPTH == 0:
-            _GENERATION_LIMIT_SNAPSHOT = _snapshot_metal_limits()
+            with _LIMIT_LOCK:
+                _GENERATION_LIMIT_SNAPSHOT = _snapshot_metal_limits()
+                if _WIRED_USERS:
+                    _GENERATION_LIMIT_SNAPSHOT["wired"] = _WIRED_BEFORE
         from .inference import _RESIDENT_SCOPES, _fusion_modules, inference_scopes
         from .utils import gradient_checkpointing_bypassed
         switch = _require_evaluable(model)
@@ -1444,10 +1481,13 @@ def generation_mode(model, int8_prefill = None, call = None, ane_prefill = None,
             _GENERATION_MODE_DEPTH -= 1
         try:
             if _GENERATION_MODE_DEPTH == 0:
-                snapshot = _GENERATION_LIMIT_SNAPSHOT
-                _GENERATION_LIMIT_SNAPSHOT = None
                 try:
-                    _restore_metal_limits(snapshot)
+                    with _LIMIT_LOCK:
+                        snapshot = _GENERATION_LIMIT_SNAPSHOT
+                        _GENERATION_LIMIT_SNAPSHOT = None
+                        if _WIRED_USERS and snapshot:
+                            snapshot["wired"] = _raised_wired_limit()
+                        _restore_metal_limits(snapshot)
                 except BaseException as exc:
                     if restoration_error is None:
                         restoration_error = exc
