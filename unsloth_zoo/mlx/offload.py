@@ -1156,19 +1156,29 @@ class DiskEmbedding(nn.Module):
                 cache.rows[slots[miss]] = np.concatenate([view[miss] for view in views], axis = 1)
                 cache.ids[slots[miss]] = ids[miss]
 
+    def _rewarm(self, start, settled):
+        with self._cache.lock:
+            if self._planes is settled or start < self._plane_start:
+                object.__setattr__(self, "_planes", _warm_planes(self._tables[start:]))
+                object.__setattr__(self, "_plane_start", start)
+            return self._planes
+
     def _read_bulk(self, shards, rows, miss, views, settled):
-        # Stream evicted scales and biases again when random faults could read half their pages.
+        # The sharded pipeline advises only requested ranges. Price a whole-plane scan separately.
         fields = self._tables[0].fields[1:]
         start = int(shards.min())
         tables = self._tables[start:]
         size = sum(t.rows - t.resident for t in tables) * sum(f.row_bytes for f in fields)
-        if size > 2 * miss.size * len(fields) * mmap.PAGESIZE:
+        scan = size <= 2 * miss.size * len(fields) * mmap.PAGESIZE
+        spans = list(_by_shard(shards))
+        if len(spans) > _READ_THREADS:
+            gathered = self._pipeline_rows(spans, rows, miss, views)
+            if gathered and scan:
+                self._rewarm(start, settled)
+            return gathered
+        if not scan:
             return False
-        with self._cache.lock:
-            if self._planes is settled or start < self._plane_start:
-                object.__setattr__(self, "_planes", _warm_planes(tables))
-                object.__setattr__(self, "_plane_start", start)
-            warmer = self._planes
+        warmer = self._rewarm(start, settled)
         try:
             for index, row in zip(shards.tolist(), rows.tolist()):
                 table = self._tables[index]
@@ -1180,9 +1190,43 @@ class DiskEmbedding(nn.Module):
         warmer.join()
         if not warmer.complete:
             return False
-        for index, at in _by_shard(shards):
+        for index, at in spans:
             for field, view in zip(self._tables[index].fields, views):
                 view[miss[at]] = field.map[rows[at]]
+        return True
+
+    def _pipeline_rows(self, spans, rows, miss, views):
+        # Advise small nearby plane ranges together. Gather earlier shards while the SSD reads the next ones.
+        def gather(index, at):
+            for field, view in zip(self._tables[index].fields, views):
+                view[miss[at]] = field.map[rows[at]]
+
+        pool = _reader_pool()
+        reads = []
+        try:
+            for pos, (index, at) in enumerate(spans):
+                table = self._tables[index]
+                local = rows[at]
+                for i, field in enumerate(table.fields):
+                    offsets = field.offset + field.row_bytes * local
+                    last = offsets + field.row_bytes - 1
+                    page_gap = 4 if i else 1
+                    gaps = np.flatnonzero(offsets[1:] // mmap.PAGESIZE - last[:-1] // mmap.PAGESIZE > page_gap)
+                    starts = [int(offsets[0])] + offsets[gaps + 1].tolist()
+                    stops = last[gaps].tolist() + [int(last[-1])]
+                    fd = field.fd if i else table.cached_fd
+                    for start, end in zip(starts, stops):
+                        fcntl.fcntl(fd, _F_RDADVISE, _RADVISORY.pack(start, end - start + 1))
+                if pos >= _READ_THREADS:
+                    reads.append(pool.submit(gather, *spans[pos - _READ_THREADS]))
+            for index, at in spans[-_READ_THREADS:]:
+                gather(index, at)
+        except (OSError, struct.error):
+            return False
+        finally:
+            wait(reads)
+        for task in reads:
+            task.result()
         return True
 
     def prefetch(self, ids):

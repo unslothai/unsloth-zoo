@@ -1386,6 +1386,87 @@ def test_bulk_offload_rewarms_evicted_planes_and_keeps_hit_positions(tmp_path, m
     assert jobs
 
 
+def test_cold_shard_pipeline_preserves_hits_and_fallback(tmp_path, monkeypatch):
+    _skip_without_uncached_reads(tmp_path)
+    name, module = _table("sharded_quantized")
+    model = _lazy_copy(lambda: _holder(name, module), str(tmp_path))
+    offload_ple(model, str(tmp_path), 1.0)
+    table = _site(model, name)
+    ids = mx.arange(int(table._offsets[1]) + 3, 990, 3)[None]
+    table(ids[:, ::5])
+    table._planes.join()
+    monkeypatch.setattr(zoo_offload, "_STAGED_ROWS", 64)
+    monkeypatch.setattr(zoo_offload, "_READ_THREADS", 2)
+    monkeypatch.setattr(zoo_offload, "_in_core", lambda *args: False)
+    monkeypatch.setattr(zoo_offload, "_ram_room", lambda used, *args, **kw: -used)
+    commands, warmed = [], []
+    warm_planes = zoo_offload._warm_planes
+
+    def warm(tables):
+        warmed.append(tables)
+        return warm_planes(tables)
+
+    def advise(fd, cmd, span):
+        commands.append((fd, *zoo_offload._RADVISORY.unpack(span)))
+
+    monkeypatch.setattr(zoo_offload.fcntl, "fcntl", advise)
+    monkeypatch.setattr(zoo_offload, "_warm_planes", warm)
+    prior = table._planes
+    np.testing.assert_array_equal(_bits(table(ids)), _bits(module(ids)))
+    assert table._planes is not prior
+    assert warmed == [table._tables[1:]] and table._plane_start == 1
+    assert commands and all(width > table._tables[0].fields[0].row_bytes for _, _, width in commands)
+    table._planes.join()
+    commands.clear()
+
+    # A read reaching before the shards still being warmed widens the warming; one inside them does not.
+    for start, widened in ((2, True), (1, False)):
+        table._cache.ids.fill(-1)
+        busy = SimpleNamespace(is_alive = lambda: True)
+        object.__setattr__(table, "_planes", busy)
+        object.__setattr__(table, "_plane_start", start)
+        np.testing.assert_array_equal(_bits(table(ids)), _bits(module(ids)))
+        assert (table._planes is not busy) == widened and table._plane_start == 1
+    object.__setattr__(table, "_planes", prior)
+    commands.clear()
+
+    with monkeypatch.context() as sparse:
+        sparse.setattr(zoo_offload, "_STAGED_ROWS", 8)
+        sparse.setattr(zoo_offload.mmap, "PAGESIZE", 128)
+        table._cache.ids.fill(-1)
+        prior = table._planes
+        sparse_ids = mx.array([[int(start) + row for start in table._offsets[:-1] for row in (5, 6)]])
+        np.testing.assert_array_equal(_bits(table(sparse_ids)), _bits(module(sparse_ids)))
+        assert table._planes is prior
+        for shard in table._tables:
+            for fd, field in zip([shard.cached_fd, *(f.fd for f in shard.fields[1:])], shard.fields):
+                assert (fd, field.offset + 5 * field.row_bytes, 2 * field.row_bytes) in commands
+    table._planes.join()
+    commands.clear()
+
+    def fail_late(*args):
+        advise(*args)
+        if len(commands) == 10:
+            raise OSError
+
+    drained = []
+    wait, read = zoo_offload.wait, zoo_offload.read_ranges
+
+    def drain(tasks):
+        wait(tasks)
+        drained.extend(tasks)
+
+    def fallback(*args):
+        assert drained and all(task.done() for task in drained)
+        return read(*args)
+
+    monkeypatch.setattr(zoo_offload, "wait", drain)
+    monkeypatch.setattr(zoo_offload, "read_ranges", fallback)
+    monkeypatch.setattr(zoo_offload.fcntl, "fcntl", fail_late)
+    np.testing.assert_array_equal(_bits(table(ids + 1)), _bits(module(ids + 1)))
+    assert len(commands) == 10
+
+
 def test_prefetched_rows_are_looked_up_from_the_row_cache(tmp_path, monkeypatch):
     _skip_without_uncached_reads(tmp_path)
     monkeypatch.setattr(zoo_offload.sys, "platform", "darwin")
