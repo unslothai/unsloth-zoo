@@ -2695,8 +2695,10 @@ class BlockSwap:
         self._vram_promoted_bytes = max(0, getattr(self, "_vram_promoted_bytes", 0) - nbytes)
         return moved, nbytes
 
-    def promote_host_to_vram(self, budgets):
-        """Copy host RAM layers to card memory (`budgets`: card -> bytes); schedule and slot pool are unchanged."""
+    def promote_host_to_vram(self, budgets, reversible = False):
+        """Copy host RAM layers to card memory (`budgets`: card -> bytes); schedule and slot pool are unchanged.
+        `reversible` copies serve one generate: listed apart from the training step's, so
+        demote_host_promotions(reversible = True) gives back only them, and the caller does the printing."""
         if not budgets or os.environ.get("UNSLOTH_OFFLOAD_HOST_TO_VRAM", "1").strip().lower() in (
                 "0", "false", "no", "off"):
             return 0, 0
@@ -2742,7 +2744,7 @@ class BlockSwap:
             b.ram_copy = (b.host_buf, b.host)
             b.host_buf = {key: region}
             b.host = views
-            self.__dict__.setdefault("_host_promoted", []).append(k)
+            self.__dict__.setdefault("_host_decode_promoted" if reversible else "_host_promoted", []).append(k)
             if isinstance(self._to_spill, set):
                 self._to_spill.discard(k)
             left[d] -= need
@@ -2751,21 +2753,24 @@ class BlockSwap:
         if moved:
             self._host_vram_promoted = getattr(self, "_host_vram_promoted", 0) + moved
             self._host_vram_promoted_bytes = getattr(self, "_host_vram_promoted_bytes", 0) + nbytes
-            still = sum(1 for b in self.blocks if getattr(b, "disk", None) is None and not b.in_vram())
-            print(f"Unsloth: offload_layers copied {moved} host RAM layers ({nbytes / 2**30:.2f} GiB) into GPU memory "
-                  f"the training step does not need, so they no longer cross PCIe ({still} still stream from host "
-                  "RAM). UNSLOTH_OFFLOAD_HOST_TO_VRAM=0 turns this off.")
+            if not reversible:
+                still = sum(1 for b in self.blocks if getattr(b, "disk", None) is None and not b.in_vram())
+                print(f"Unsloth: offload_layers copied {moved} host RAM layers ({nbytes / 2**30:.2f} GiB) into GPU "
+                      f"memory the training step does not need, so they no longer cross PCIe ({still} still stream "
+                      "from host RAM). UNSLOTH_OFFLOAD_HOST_TO_VRAM=0 turns this off.")
         return moved, nbytes
 
-    def demote_host_promotions(self):
-        if not self.__dict__.get("_host_promoted"):
+    def demote_host_promotions(self, reversible = False):
+        """Give card copies of host RAM layers back: all of them, or only a generate's (`reversible`)."""
+        lists = ("_host_decode_promoted",) if reversible else ("_host_promoted", "_host_decode_promoted")
+        if not any(self.__dict__.get(name) for name in lists):
             return 0, 0
         # Queued fetches may still read the card copies: a failed drain raises and keeps every promotion.
         for dev in self.streams:
             if torch.device(dev).type == "cuda":
                 torch.cuda.synchronize(dev)
         # A concurrent demotion may have taken the list while this one drained.
-        promoted = self.__dict__.pop("_host_promoted", None)
+        promoted = [k for name in lists for k in self.__dict__.pop(name, None) or ()]
         if not promoted:
             return 0, 0
         moved = nbytes = 0
@@ -2782,6 +2787,95 @@ class BlockSwap:
         self._host_vram_promoted = max(0, getattr(self, "_host_vram_promoted", 0) - moved)
         self._host_vram_promoted_bytes = max(0, getattr(self, "_host_vram_promoted_bytes", 0) - nbytes)
         return moved, nbytes
+
+    def lift(self, budgets):
+        """Every swapped layer in card memory for one generate (`budgets`: card -> bytes beside the slot pool, may be negative): the pool goes back
+        first, then each layer is copied once and its weights point at the copy, so hooks and enter() / leave() do
+        nothing and the decode loops may treat the model as not offloaded (`lifted`). All or nothing: (0, 0) and no
+        change when a layer is not a plain host RAM copy or they do not all fit. unlift() ends it."""
+        if not self.blocks or self.lifted or os.environ.get("UNSLOTH_OFFLOAD_HOST_TO_VRAM", "1").strip().lower() in (
+                "0", "false", "no", "off"):
+            return 0, 0
+
+        def card(d):
+            d = torch.device(d)
+            return torch.device(d.type, torch.cuda.current_device()) if d.type == "cuda" and d.index is None else d
+
+        if (getattr(self, "_disk_tier", None) is not None or self.__dict__.get("_held")
+                or any(b.disk is not None or b.disk_state or b.pending or b.compressed() or len(b.sizes) != 1
+                       or len(b.host_buf) != 1 or len(b.host) != len(b.params) or card(b.home).type != "cuda"
+                       for b in self.blocks)):
+            return 0, 0
+        need, slots = {}, {}
+        for b in self.blocks:
+            if not b.in_vram():
+                need[card(b.home)] = need.get(card(b.home), 0) + b.nbytes()
+        for slot in self._pool_slots():
+            for d, t in (slot if isinstance(slot, _Slab) else slot[0]).items():
+                slots[card(d)] = slots.get(card(d), 0) + t.numel()
+        room = {}
+        for d, n in budgets.items():
+            room[card(d)] = room.get(card(d), 0) + int(n)
+        if any(n > room.get(d, 0) + slots.get(d, 0) for d, n in need.items()):
+            return 0, 0
+        for dev in self.streams:
+            torch.cuda.synchronize(dev)
+        self._harvest()
+        self._drop_pool()
+        views, nbytes = [], 0
+        try:
+            with _no_inference_mode():
+                for b in self.blocks:
+                    if b.in_vram():
+                        views.append(b.host)
+                        continue
+                    src = next(iter(b.host_buf.values()))
+                    region = torch.empty(src.numel(), dtype = torch.uint8, device = b.home)
+                    region.copy_(src, non_blocking = True)
+                    views.append([region[off:off + torch.Size(shape).numel() * torch.empty(0, dtype = dt).element_size()]
+                                  .view(dt).view(shape) for shape, dt, _, off in b.sig])
+                    nbytes += src.numel()
+        except torch.cuda.OutOfMemoryError:
+            views = None
+        for dev in self.streams:
+            torch.cuda.synchronize(dev)
+        if views is None:
+            region = None
+            torch.cuda.empty_cache()
+            self._new_pools()
+            self._arm(forward = True)
+            return 0, 0
+        for b, v in zip(self.blocks, views):
+            for p, t in zip(b.params, v):
+                p.data = t
+            b.resident = True
+        self._lifted = True
+        return len(self.blocks), nbytes
+
+    @property
+    def lifted(self):
+        return self.__dict__.get("_lifted", False)
+
+    def unlift(self):
+        """Back to layers streamed from host RAM; the frozen host copies never left, so nothing is copied."""
+        if not self.__dict__.pop("_lifted", False):
+            return 0
+        for dev in self.streams:
+            torch.cuda.synchronize(dev)
+        for b in self.blocks:
+            b.evict()
+        self._new_pools()
+        self._arm(forward = True)
+        return len(self.blocks)
+
+    def _pool_slots(self):
+        return ([getattr(b.slot, "raw", b.slot) for b in self.blocks if b.slot is not None]
+                + [slot for slots in self.free.values() for slot in slots])
+
+    def _drop_pool(self):
+        for b in self.blocks:
+            b.evict()
+        self.free, self._slab_views = {}, {}
 
     def _decodes_here(self, b):
         """A raw block, or an encoded one the host-tier decoders have buffers for."""
@@ -3288,6 +3382,8 @@ class BlockSwap:
 
     @_opaque
     def _enter(self, i, args, kwargs):
+        if self.lifted:
+            return None
         b = self.blocks[i]
         self.current = self.indices[i]
         tier = getattr(self, "_disk_tier", None)
@@ -3366,6 +3462,8 @@ class BlockSwap:
 
     @_opaque
     def _leave(self, i, module, output):
+        if self.lifted:
+            return output
         b = self.blocks[i]
         use = self.__dict__.get("_open_use", {}).pop(i, None) if self._input_hooked[i] else None
         if getattr(b, "mark_open", 0) == 1:
@@ -3626,7 +3724,7 @@ class BlockSwap:
     @_opaque
     def enter(self, idx):
         """Make layer `idx` resident for code that bypasses the forward hooks (fast decode)."""
-        i = self.pos.get(idx, -1)
+        i = -1 if self.lifted else self.pos.get(idx, -1)
         if 0 <= i < len(self.blocks):
             tier = getattr(self, "_disk_tier", None)
             if tier is not None:
@@ -3640,13 +3738,14 @@ class BlockSwap:
 
     @_opaque
     def leave(self, idx):
-        i = self.pos.get(idx, -1)
+        i = -1 if self.lifted else self.pos.get(idx, -1)
         if 0 <= i < len(self.blocks):
             self._release(self.blocks[i])
             if i == len(self.blocks) - 1:
                 self._arm(forward = True)
 
     def reset(self):
+        self.unlift()
         self.__dict__.pop("_held", None)
         for b in self.blocks:
             self._release_owned(b)
@@ -3656,6 +3755,8 @@ class BlockSwap:
         owner = self._owner() if getattr(self, "_owner", None) is not None else None
         if owner is not None and getattr(self, "_per_block_pack", False):
             owner.__dict__.pop("_unsloth_block_swap_per_block", None)
+        if self.__dict__.get("_lifted", False):
+            BlockSwap.unlift(self)
         try:
             _LIVE_SWAPS.discard(self)
         except TypeError:   # not weak-referenceable (a stand-in object), so never registered
@@ -3821,9 +3922,7 @@ class BlockSwap:
         }
 
     def pool_bytes(self):
-        held = [getattr(b.slot, "raw", b.slot) for b in self.blocks if b.slot is not None]
-        free = [slot for slots in self.free.values() for slot in slots]
-        return sum(t.numel() for s in held + free for t in (s if isinstance(s, _Slab) else s[0]).values())
+        return sum(t.numel() for s in self._pool_slots() for t in (s if isinstance(s, _Slab) else s[0]).values())
 
     def signatures(self):
         return len(self.free)

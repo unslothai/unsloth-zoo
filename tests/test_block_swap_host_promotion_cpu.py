@@ -142,3 +142,93 @@ def test_concurrent_demotions_one_moves_the_other_is_a_no_op():
     with patch.object(torch.cuda, "synchronize", side_effect = nested_demote):
         results.append(sw.demote_host_promotions())
     assert sorted(results) == [(0, 0), (1, 512)] and b.ram_copy is None
+
+
+def _promote_for_generate(sw):
+    with torch.inference_mode(), _card_on_cpu(), patch.object(torch.cuda, "synchronize"):
+        return sw.promote_host_to_vram({"cuda:0": 1 << 20}, reversible = True)
+
+
+def test_a_generates_copies_are_given_back_apart_from_the_training_steps(capsys):
+    layer, sw, b = _swap(False)
+    ram = b.host_buf
+    assert _promote_for_generate(sw) == (1, 512) and b.ram_copy is not None
+    assert capsys.readouterr().out == ""   # every rollout copies again: the caller prints once
+    with patch.object(torch.cuda, "synchronize"):
+        assert sw.demote_host_promotions(reversible = True) == (1, 512)
+        assert b.ram_copy is None and b.host_buf is ram
+        assert sw.demote_host_promotions(reversible = True) == (0, 0)
+
+
+def test_giving_a_generates_copies_back_keeps_the_training_steps():
+    _, sw, b = _swap(False)
+    _promote(sw)
+    with patch.object(torch.cuda, "synchronize"):
+        assert sw.demote_host_promotions(reversible = True) == (0, 0)
+    assert b.ram_copy is not None
+    assert _demote(sw)[0] == 1
+
+
+def test_evaluation_gives_both_kinds_back():
+    _, sw, b = _swap(False)
+    assert _promote_for_generate(sw)[0] == 1
+    assert _demote(sw)[0] == 1 and b.ram_copy is None and _demote(sw) == (0, 0)
+
+
+def _lift(sw, budget, oom = False):
+    def full(*args, **kwargs):
+        raise torch.cuda.OutOfMemoryError("card full")
+
+    with torch.inference_mode(), _card_on_cpu(), patch.object(torch.cuda, "synchronize"), \
+            patch.object(torch.cuda, "empty_cache"), patch.object(mod.BlockSwap, "_arm"):
+        if not sw.__dict__.get("free"):
+            sw.free, sw._slab_views, sw.pos = {}, {}, {0: 0}
+            sw._new_pools()
+        if oom:
+            with patch.object(mod.BlockSwap, "_new_pools"), patch.object(torch, "empty", full):
+                return sw.lift({"cuda:0": budget})
+        return sw.lift({"cuda:0": budget})
+
+
+def _unlift(sw):
+    with _card_on_cpu(), patch.object(torch.cuda, "synchronize"), patch.object(mod.BlockSwap, "_arm"):
+        return sw.unlift()
+
+
+def test_lift_keeps_every_layer_on_the_card_until_unlift():
+    layer, sw, b = _swap(False)
+    ram = b.host[0]
+    # The slot pool's 512 bytes are the room: nothing beside it is free.
+    assert _lift(sw, 0) == (1, 512) and sw.lifted and sw.pool_bytes() == 0
+    assert _lift(sw, 0) == (0, 0)
+    card = layer.weight.data
+    assert torch.equal(card, torch.ones(2, 2)) and card.data_ptr() != ram.data_ptr()
+    for _ in range(2):   # tokens: the decode loop's calls and the forward hooks leave the weights alone
+        sw.enter(0)
+        assert sw._enter(0, (), {}) is None and sw._leave(0, layer, "out") == "out"
+        sw.leave(0)
+        assert layer.weight.data.data_ptr() == card.data_ptr()
+    assert _unlift(sw) == 1 and not sw.lifted
+    assert layer.weight.numel() == 0 and sw.pool_bytes() == 512 and b.host[0] is ram
+    assert _unlift(sw) == 0
+    assert torch.equal(layer.state_dict()["weight"], torch.ones(2, 2))
+
+
+def test_a_weight_loaded_while_lifted_survives_unlift():
+    layer, sw, b = _swap(False)
+    assert _lift(sw, 1 << 20) == (1, 512)
+    _load(layer, 5.0)
+    assert torch.equal(layer.weight.data, torch.full((2, 2), 5.0))
+    _unlift(sw)
+    assert torch.equal(b.host[0], torch.full((2, 2), 5.0))
+
+
+@pytest.mark.parametrize("case", ["no_room", "oom", "disk", "switch"])
+def test_lift_is_all_or_nothing(monkeypatch, case):
+    layer, sw, b = _swap(False)
+    if case == "disk":
+        sw._disk_tier = object()
+    if case == "switch":
+        monkeypatch.setenv("UNSLOTH_OFFLOAD_HOST_TO_VRAM", "0")
+    assert _lift(sw, -1 if case == "no_room" else 1 << 20, oom = case == "oom") == (0, 0)
+    assert not sw.lifted and not b.resident and layer.weight.numel() == 0
