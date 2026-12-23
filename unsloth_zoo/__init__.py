@@ -226,6 +226,11 @@ from importlib.util import find_spec
 from unsloth_zoo.mlx.runtime import is_mlx_available
 from .model_lists import FORCE_FLOAT32
 
+if os.environ.get("UNSLOTH_ZOO_DISABLE_GPU_INIT", "0") != "1":
+    from .version_check import warn_about_versions
+    warn_about_versions(__version__)
+    del warn_about_versions
+
 # Import-time fixes live in unsloth/import_fixes.py and run at import unsloth; zoo's GPU init needs find_spec for unsloth, so they are always in place.
 
 # Detect Apple Silicon MLX mode: torch absent (pure MLX) or unsloth detected MLX
