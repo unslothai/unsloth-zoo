@@ -26,8 +26,8 @@ import pytest
 
 torch = pytest.importorskip("torch")
 modeling_gemma3 = pytest.importorskip("transformers.models.gemma3.modeling_gemma3")
-_STOCK = getattr(modeling_gemma3, "create_causal_mask_mapping", None)
-_STOCK = getattr(_STOCK, "_unsloth_original", _STOCK)  # another test may have loaded the patches already
+_CURRENT = getattr(modeling_gemma3, "create_causal_mask_mapping", None)
+_STOCK = getattr(_CURRENT, "_unsloth_original", _CURRENT)  # another test may have loaded the patches already
 _REFUSES = _STOCK is not None and "`token_type_ids` is required" in inspect.getsource(_STOCK)
 refusing = pytest.mark.skipif(not _REFUSES, reason = "this Transformers version accepts text rows itself")
 
