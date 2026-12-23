@@ -3424,7 +3424,7 @@ def relative_attention(route, queries, keys, values, rel, proj, sinks, left_padd
 
 # Adapted from MLX Steel `attention_split` and `sdpa_split_reduce` (Copyright © 2024-26 Apple Inc., MIT).
 _SPLIT_VERIFY_STEEL_HELPER = r"""
-template <typename T, int BQ, int BK, int BD, int WM, int WN, bool ALIGNED_K, bool HAS_WINDOW, bool UNIT_KV>
+template <typename T, int BQ, int BK, int BD, int WM, int WN, bool ALIGNED_K, bool HAS_WINDOW, bool UNIT_KV, bool HAS_MASK = false>
 static void _unsloth_sv_steel_run(
     threadgroup T* KV_smem,
     const device T* q, const constant int* q_shape, const constant int64_t* q_strides,
@@ -3432,7 +3432,8 @@ static void _unsloth_sv_steel_run(
     const device T* v, const constant int* v_shape, const constant int64_t* v_strides,
     const constant float& scale_in, const constant int& split_blocks, const constant int& win_size,
     device float* partials, device float* sums, device float* maxs,
-    uint3 tid, uint3 tpg, uint simd_lane_id, uint simd_group_id) {
+    uint3 tid, uint3 tpg, uint simd_lane_id, uint simd_group_id,
+    const device bool* tree_mask = nullptr) {
   using namespace mlx::steel;
   typedef float AccumType;
   constexpr short kFragSize = 8;
@@ -3600,13 +3601,15 @@ static void _unsloth_sv_steel_run(
       }
     }
 
-    if ((kb + 1) * BK > qL_off + 1) {
+    if (HAS_MASK || (kb + 1) * BK > qL_off + 1) {
       STEEL_PRAGMA_UNROLL
       for (short j = 0; j < stile_t::kTileCols; j++) {
         const int col_pos = kb * BK + sn + (j * stile_t::kFragCols);
         STEEL_PRAGMA_UNROLL
         for (short jj = 0; jj < stile_t::MMAFrag_t::kElemCols; jj++) {
-          if (q_pos < (col_pos + jj)) {
+          const int column = col_pos + jj;
+          const bool masked = HAS_MASK ? (column >= kL || !tree_mask[r * kL + column]) : q_pos < column;
+          if (masked) {
             Stile.frag_at(0, j)[jj] = neg_inf;
           }
         }
@@ -3701,7 +3704,7 @@ static void _unsloth_sv_steel_run(
 }
 
 // Kept noinline outside the UNIT_KV=true hot loop so strided loads do not inflate unit-stride register pressure.
-template <typename T, int BQ, int BK, int BD, int WM, int WN, bool ALIGNED_K, bool HAS_WINDOW>
+template <typename T, int BQ, int BK, int BD, int WM, int WN, bool ALIGNED_K, bool HAS_WINDOW, bool HAS_MASK = false>
 __attribute__((noinline)) static void _unsloth_sv_steel_strided(
     threadgroup T* KV_smem,
     const device T* q, const constant int* q_shape, const constant int64_t* q_strides,
@@ -3709,10 +3712,11 @@ __attribute__((noinline)) static void _unsloth_sv_steel_strided(
     const device T* v, const constant int* v_shape, const constant int64_t* v_strides,
     const constant float& scale_in, const constant int& split_blocks, const constant int& win_size,
     device float* partials, device float* sums, device float* maxs,
-    uint3 tid, uint3 tpg, uint simd_lane_id, uint simd_group_id) {
-  _unsloth_sv_steel_run<T, BQ, BK, BD, WM, WN, ALIGNED_K, HAS_WINDOW, false>(
+    uint3 tid, uint3 tpg, uint simd_lane_id, uint simd_group_id,
+    const device bool* tree_mask = nullptr) {
+  _unsloth_sv_steel_run<T, BQ, BK, BD, WM, WN, ALIGNED_K, HAS_WINDOW, false, HAS_MASK>(
       KV_smem, q, q_shape, q_strides, k, k_shape, k_strides, v, v_shape, v_strides,
-      scale_in, split_blocks, win_size, partials, sums, maxs, tid, tpg, simd_lane_id, simd_group_id);
+      scale_in, split_blocks, win_size, partials, sums, maxs, tid, tpg, simd_lane_id, simd_group_id, tree_mask);
 }
 """
 
@@ -3724,18 +3728,18 @@ _SPLIT_VERIFY_STEEL_SOURCE = r"""
   constexpr short tgp_mem_s = tgp_mem_0 > tgp_mem_1 ? tgp_mem_0 : tgp_mem_1;
   threadgroup T KV_smem[tgp_mem_s];
   if (k_strides[3] != 1 || v_strides[3] != 1) {
-    _unsloth_sv_steel_strided<T, BQ, BK, BD, WM, WN, ALIGNED_K, HAS_WINDOW>(
+    _unsloth_sv_steel_strided<T, BQ, BK, BD, WM, WN, ALIGNED_K, HAS_WINDOW@MASK_TEMPLATE@>(
         KV_smem, q, q_shape, q_strides, k, k_shape, k_strides, v, v_shape, v_strides,
         scale_in, split_blocks, win_size, partials, sums, maxs,
         threadgroup_position_in_grid, threadgroups_per_grid,
-        thread_index_in_simdgroup, simdgroup_index_in_threadgroup);
+        thread_index_in_simdgroup, simdgroup_index_in_threadgroup@MASK_INPUT@);
     return;
   }
-  _unsloth_sv_steel_run<T, BQ, BK, BD, WM, WN, ALIGNED_K, HAS_WINDOW, true>(
+  _unsloth_sv_steel_run<T, BQ, BK, BD, WM, WN, ALIGNED_K, HAS_WINDOW, true@MASK_TEMPLATE@>(
       KV_smem, q, q_shape, q_strides, k, k_shape, k_strides, v, v_shape, v_strides,
       scale_in, split_blocks, win_size, partials, sums, maxs,
       threadgroup_position_in_grid, threadgroups_per_grid,
-      thread_index_in_simdgroup, simdgroup_index_in_threadgroup);
+      thread_index_in_simdgroup, simdgroup_index_in_threadgroup@MASK_INPUT@);
 """
 
 _SPLIT_VERIFY_REDUCE_SOURCE = r"""
@@ -3823,7 +3827,7 @@ SPLIT_VERIFY_PROBE_KEY = "split_verify_steel:" + hashlib.sha256(
 
 
 @functools.cache
-def _split_verify_kernels():
+def _split_verify_kernels(masked = False):
     from .nax import _mlx_kernel_header
 
     if not mx.metal.is_available():
@@ -3831,12 +3835,14 @@ def _split_verify_kernels():
     header = _mlx_kernel_header("steel/attn/kernels/steel_attention.h", "attention")
     if not header:
         return None
+    source = _SPLIT_VERIFY_STEEL_SOURCE.replace("@MASK_TEMPLATE@", ", true" if masked else "")
+    source = source.replace("@MASK_INPUT@", ", tree_mask" if masked else "")
     return (
         mx.fast.metal_kernel(
             name = "unsloth_split_verify_attention_steel",
-            input_names = ["q", "k", "v", "scale_in", "split_blocks", "win_size"],
+            input_names = ["q", "k", "v", "scale_in", "split_blocks", "win_size"] + (["tree_mask"] if masked else []),
             output_names = ["partials", "sums", "maxs"],
-            header = header + _SPLIT_VERIFY_STEEL_HELPER, source = _SPLIT_VERIFY_STEEL_SOURCE,
+            header = header + _SPLIT_VERIFY_STEEL_HELPER, source = source,
             ensure_row_contiguous = False,
         ),
         mx.fast.metal_kernel(
@@ -3867,6 +3873,38 @@ def split_verify_attention_ready():
                     SPLIT_VERIFY_PROBE_KEY, __name__, "probe_split_verify_steel", lambda: True,
                 )
     return _SPLIT_VERIFY_PROBE
+
+
+_SPLIT_TREE_PROBE = None
+
+
+def split_tree_attention_ready():
+    global _SPLIT_TREE_PROBE
+    if (os.environ.get("UNSLOTH_MLX_SPLIT_VERIFY_ATTENTION", "1") == "0"
+            or not mlx_setting("MLX_METAL_RUNTIME_COMPILE", 1)
+            or not split_verify_attention_available() or not split_verify_attention_ready()):
+        return False
+    if _SPLIT_TREE_PROBE is None:
+        with _SPLIT_VERIFY_PROBE_LOCK:
+            if _SPLIT_TREE_PROBE is None:
+                _SPLIT_TREE_PROBE = nax.kernel_probe_passed(
+                    SPLIT_VERIFY_PROBE_KEY + ":tree", __name__, "probe_split_tree_attention", lambda: True,
+                )
+    return _SPLIT_TREE_PROBE
+
+
+def probe_split_tree_attention():
+    for dtype in (mx.bfloat16, mx.float16):
+        shapes = ((1, 32, 8, 128), (1, 2, 279, 128), (1, 2, 279, 128))
+        q, k, v = [mx.random.normal(shape, key = key).astype(dtype)
+                   for shape, key in zip(shapes, mx.random.split(mx.random.key(99), 3))]
+        prefix = mx.arange(271)[None] > mx.arange(8)[:, None] + 235
+        mask = mx.concatenate([prefix, mx.eye(8, dtype = mx.bool_) | (mx.arange(8)[None] == 0)], axis = -1)
+        scale = 128 ** -0.5
+        got = split_verify_attention(q, k, v, scale, mask = mask)
+        with mx.stream(mx.cpu):
+            ref = _NATIVE_SDPA(q.astype(mx.float32), k.astype(mx.float32), v.astype(mx.float32), scale = scale, mask = mask)
+        assert mx.allclose(got.astype(mx.float32), ref, atol = 0.008, rtol = 0.012).item(), dtype
 
 
 def _needs_full_causal_split(queries, keys, sinks):
@@ -3918,9 +3956,11 @@ def _split_verify_tiles(q_shape, k_shape, window_size):
     return min_k, bk, wm, row_blocks, split_blocks, blocks
 
 
-def split_verify_attention(queries, keys, values, scale, *, window_size = -1, sinks = None):
+def split_verify_attention(queries, keys, values, scale, *, window_size = -1, sinks = None, mask = None):
     """Fused split-K multi-row causal or causal-sliding-window attention."""
-    first, reduce = _split_verify_kernels()
+    if mask is not None:
+        window_size = -1
+    first, reduce = _split_verify_kernels() if mask is None else _split_verify_kernels(True)
     B, H, qL, D = queries.shape
     HKV = keys.shape[1]
     min_k, bk, wm, row_blocks, split_blocks, blocks = _split_verify_tiles(queries.shape, keys.shape, window_size)
@@ -3929,8 +3969,11 @@ def split_verify_attention(queries, keys, values, scale, *, window_size = -1, si
     kL = keys.shape[2]
     has_window = window_size > 0 and kL > window_size
     bq, wn = wm * 8, (1 if D == 64 else 2)
+    inputs = [queries, keys, values, float(scale), split_blocks, window_size if has_window else 0]
+    if mask is not None:
+        inputs.append(mx.contiguous(mask))
     partials, sums, maxs = first(
-        inputs = [queries, keys, values, float(scale), split_blocks, window_size if has_window else 0],
+        inputs = inputs,
         template = [("T", queries.dtype), ("BQ", bq), ("BK", bk), ("BD", D), ("WM", wm), ("WN", wn),
                     ("ALIGNED_K", kL % bk == 0), ("HAS_WINDOW", has_window)],
         grid = (blocks * row_blocks * 32, HKV * wm, B * wn), threadgroup = (32, wm, wn),
