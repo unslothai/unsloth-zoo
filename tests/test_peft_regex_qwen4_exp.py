@@ -129,7 +129,6 @@ def test_mlp_off_keeps_ple_out():
 
 @pytest.mark.parametrize("cls,model_type", [(TextOnly, "qwen3_5_moe_text"), (Composite, "qwen3_5_moe")])
 def test_other_model_types_get_no_ple_or_mixer(cls, model_type):
-    # Same tree under another model_type: the indexer stays out there too, and no PLE / mixer branches.
     got = selected(cls(model_type))
     assert not any(".indexer." in n for n in got)
     assert not any(".ple." in n for n in got)

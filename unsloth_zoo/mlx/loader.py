@@ -795,13 +795,10 @@ def linear_to_lora_layers(model, num_layers, config, *, dry_run=False):
 
 
 def _in_token_selector(path):
-    """Whether path sits in a sparse attention indexer, which picks tokens with a top-k and so never gets a gradient."""
     return "indexer" in str(path).split(".")
 
 
 def _collect_all_linear_target_names(model):
-    """Leaf-suffix names of every dense or routed linear in model, as PEFT's all-linear target_modules; numeric list
-    indices and sparse attention indexers are skipped, and both mlx-lm and mlx-vlm switch types count when loaded."""
     names = set()
     try:
         specs = _mlx_lora_type_specs()
@@ -9616,8 +9613,7 @@ def _resolve_lora_keys(model, target_modules):
             if _lora_name_matches_target(name, target_modules) and _adaptable(root, name):
                 keys.add(name)
 
-    # MiniMax-M3 and DeepSeek V4 name indexer projections like learning ones (q_proj, gate_proj): keep an indexer's only
-    # for a target that names the indexer or a leaf nothing else has.
+    # MiniMax-M3 and DeepSeek V4 reuse learning leaf names: unless a target names the indexer, keep leaves no learning key has.
     if not any("indexer" in str(target) for target in target_modules):
         learning = {name.rsplit(".", 1)[-1] for name in keys if not _in_token_selector(name)}
         keys = {name for name in keys if not _in_token_selector(name) or name.rsplit(".", 1)[-1] not in learning}

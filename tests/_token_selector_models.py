@@ -14,7 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Tiny random models whose sparse attention has an indexer. Plain helper module, shared by a test and its ranks."""
 import torch
 from torch import nn
 
@@ -58,7 +57,6 @@ REAL = {"glm_moe_dsa": _glm_moe_dsa, "deepseek_v4": _deepseek_v4, "minimax_m3_vl
 
 
 def real_model(name):
-    """The transformers model, or None where the installed transformers does not have it."""
     try:
         cls, config = REAL[name]()
     except ImportError:
@@ -68,8 +66,6 @@ def real_model(name):
 
 
 class _Indexer(nn.Module):
-    """MiniMax-M3's names: q_proj / k_proj, like the attention around it."""
-
     def __init__(self):
         super().__init__()
         self.q_proj = nn.Linear(16, 16, bias = False)
@@ -114,7 +110,7 @@ class _Decoder(nn.Module):
 
 
 def own_model():
-    """The same shape without transformers' classes, so every supported transformers runs it."""
+    """Same shape on transformers' base classes, not a model class, so any transformers version runs it."""
     from transformers import GenerationMixin, LlamaConfig, PreTrainedModel
 
     class SparseForCausalLM(PreTrainedModel, GenerationMixin):
@@ -151,7 +147,7 @@ def build(name):
 
 
 def plain_lora(model, targets):
-    """PEFT's own get_peft_model. PEFT 0.18 cannot import a newer torchao, which nothing here uses."""
+    """Plain PEFT LoRA with its torchao probe off: PEFT 0.18 cannot import a newer torchao."""
     import peft.tuners.lora.torchao as peft_torchao
     from peft import LoraConfig, get_peft_model
     peft_torchao.is_torchao_available = lambda: False

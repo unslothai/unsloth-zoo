@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""LoRA stays off sparse attention indexers: they pick tokens with an integer top-k, so an adapter there gets no
-gradient, and DDP without unused-parameter search stops on step 2 waiting for it."""
+"""LoRA stays off sparse attention indexers: top-k picks give them no gradient, and DDP without unused-parameter search stops on step 2."""
 import os
 import re
 import subprocess
@@ -117,7 +116,6 @@ def test_naming_the_indexer_keeps_it_with_a_warning(route, targets, expected, mo
 
 
 def test_all_linear_is_read_in_any_case():
-    # PEFT lowercases it too.
     wrapped = _wrapped(_cpu_lora(_model("own"), "All-Linear"))
     assert wrapped and not _indexers(wrapped), sorted(wrapped)
 
@@ -178,7 +176,7 @@ def test_two_rank_ddp_passes_step_2(tmp_path):
     env.update(CUDA_VISIBLE_DEVICES = "", OMP_NUM_THREADS = "1", UNSLOTH_IS_PRESENT = "1")
     command = [sys.executable, "-m", "torch.distributed.run", "--nproc_per_node", "2", "--master_addr", "127.0.0.1",
                "--master_port", str(free_port()), str(script), here]
-    # Its own session: a rank left waiting for its peer must not outlive the test.
+    # Own session, so killpg below reaches every rank torchrun started.
     child = subprocess.Popen(command, stdout = subprocess.PIPE, stderr = subprocess.STDOUT, text = True, env = env,
                              start_new_session = True)
     try:

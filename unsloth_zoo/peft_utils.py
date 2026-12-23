@@ -49,8 +49,7 @@ SHARED_EXPERT_GATE_MODULES = frozenset((
 ))
 
 
-# Qwen4Exp (Qwen3.8-Flash-Next): its PLE key_proj / value_proj and the model-level hyper_connection_mixer carry no
-# attention / mlp tag on a text-only load, so they get named branches.
+# Qwen4Exp's PLE key_proj / value_proj and hyper_connection_mixer carry no attention / mlp tag on a text-only load: named branches.
 # Qwen4-35B-A3B (qwen4_moe) is the same architecture under its own model_type.
 QWEN4_EXP_MODEL_TYPES = frozenset(("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"))
 
@@ -123,14 +122,11 @@ def _mamba_scope(model):
     return None
 
 
-# Attribute and class name of the part of sparse attention (DSA, CSA, MSA, QSA) that picks tokens or key blocks.
 TOKEN_SELECTOR_NAME = "indexer"
 
 
 def token_selector_linears(model):
-    """Linears inside a sparse attention indexer. It returns integer top-k indices, so no gradient reaches them.
-    DeepSeek V4's outer compressor is not one: its output is attended to, so it learns."""
-    # All Unsloth Zoo code licensed under LGPLv3
+    """Linears inside a sparse attention indexer, which gets no gradient; DeepSeek V4's outer compressor is not one (it learns)."""
     prefixes, linears = [], []
     for name, module in model.named_modules():
         if not name:
@@ -149,8 +145,6 @@ def _target_selects(target, name, is_regex):
 
 
 def _split_token_selectors(model, target_modules):
-    """(left out, asked for) indexer Linears. Asked for = a target names the indexer or a leaf only an indexer has
-    (index_qk_proj, wq_b); MiniMax-M3 and DeepSeek V4 reuse q_proj / k_proj / gate_proj, which mean the learning ones."""
     selectors = token_selector_linears(model)
     if not selectors or target_modules is None:
         return selectors, []
@@ -189,8 +183,7 @@ def _report_token_selectors(left_out, asked_for):
 
 
 def exclude_token_selectors(model, requested, target_modules, exclude_modules = None):
-    """PEFT exclude_modules that also leaves out the indexer Linears target_modules would reach, for callers that do
-    not go through get_peft_regex. requested = the caller's own targets, which decide what was asked for by name."""
+    """exclude_modules that also drop indexer Linears, for callers not using get_peft_regex. requested = the caller's targets."""
     left_out, asked_for = _split_token_selectors(model, requested)
     if not left_out and not asked_for:
         return exclude_modules
@@ -208,8 +201,7 @@ def exclude_token_selectors(model, requested, target_modules, exclude_modules = 
 
 
 def _scoped_regex(pattern):
-    """pattern as a group that keeps its meaning mid-expression: global flags must lead, and a verbose comment would
-    swallow the closing parenthesis."""
+    """pattern as a group, keeping its meaning: global flags must lead, and a verbose '#' comment must not swallow the ')'."""
     def lead_flags(lead_regex):
         lead = re.match(lead_regex, pattern).group()
         return lead, "".join(dict.fromkeys("".join(re.findall(r"\(\?([aiLmsux]+)\)", lead))))
@@ -221,13 +213,11 @@ def _scoped_regex(pattern):
 
 
 def merge_excluded_modules(model, dropped, kept, exclude_modules = None):
-    """The caller's PEFT exclude_modules plus the module names in dropped, as one regex that spares kept."""
     # Layer indices generalised so layers added by layer_replication are excluded too.
     regex = "|".join(sorted({re.sub(r"\\\.\d+(?=\\\.|$)", r"\\.\\d+", re.escape(n)) for n in dropped}))
     if any(re.fullmatch(regex, n) for n in kept):
         regex = "|".join(re.escape(n) for n in dropped)
     if exclude_modules and not isinstance(exclude_modules, str):
-        # PEFT's list form: an exact path or a dotted suffix.
         exclude_modules = "|".join(rf"(?:.*\.)?{re.escape(m)}" for m in exclude_modules)
     if exclude_modules:
         try:
@@ -235,7 +225,6 @@ def merge_excluded_modules(model, dropped, kept, exclude_modules = None):
             re.compile(merged)
             return merged
         except re.error:
-            # A caller regex that cannot be embedded: exclude the modules it names today instead.
             regex += "".join("|" + re.escape(n) for n, _ in model.named_modules()
                              if n and re.fullmatch(exclude_modules, n))
     return f"(?:{regex})"
@@ -554,7 +543,6 @@ def get_peft_regex(
             f"Unsloth: leaving {len(router_gates)} MoE router gate(s) out of the LoRA targets, "
             f"e.g. {router_gates[0]}. Add \"gate\" to target_modules to train them."
         )
-    # Sparse attention indexers pick tokens with an integer top-k, so the LM loss never trains them.
     left_out, asked_for = _split_token_selectors(model, target_modules)
     selectors, asked_for = (
         [name for name in names if re.fullmatch(regex_matcher, name, flags = re.DOTALL)]

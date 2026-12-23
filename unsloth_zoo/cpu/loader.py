@@ -1807,7 +1807,6 @@ class FastCPUModel:
                 FastCPUModel.for_training(model, use_gradient_checkpointing = use_gradient_checkpointing)
             _print("this model already has LoRA adapters, keeping them.")
             return model
-        # The caller's projection names, before any remap: they decide whether stacked experts are trained too.
         caller_targets = target_modules
         requested_targets = _DEFAULT_TARGET_MODULES if target_modules is None else target_modules
         # PEFT iterates modules_to_save, so a bare name would be read character by character.
@@ -1975,7 +1974,6 @@ class FastCPUModel:
                     kwargs.get("target_parameters"))
                 if "target_parameters" in kwargs:
                     kwargs["target_parameters"] = target_parameters
-        # Sparse attention indexers get no gradient, so an adapter there would not train.
         from unsloth_zoo.peft_utils import exclude_token_selectors
         exclude_modules = exclude_token_selectors(
             model, caller_targets, target_modules, kwargs.get("exclude_modules"))
