@@ -2578,8 +2578,7 @@ def _make_cpu_sft_trainer(base):
             if training_args is None or (
                 not isinstance(training_args, SFTConfig) and (legacy or isinstance(training_args, TrainingArguments))
             ):
-                # TRL builds the SFTConfig itself in these cases, after the defaults below ran: rows were cut to TRL's
-                # 1024 tokens instead of the load's max_seq_length. Build it here, as the GPU trainer does.
+                # Built here: else TRL makes its SFTConfig after the defaults below and cuts rows to 1024 tokens.
                 args = list(args)
                 if training_args is None:
                     training_args = SFTConfig(output_dir = "outputs" if legacy else _default_sft_output_dir(model))
