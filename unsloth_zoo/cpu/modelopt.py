@@ -17,6 +17,7 @@
 """Decodes ModelOpt weights under their checkpoint names as transformers reads them, since transformers has no ModelOpt quantizer."""
 
 import contextlib
+import glob
 import json
 import os
 import re
@@ -103,18 +104,22 @@ def _decode_nvfp4(codes, scale, scale_2):
     return out.view(*codes.shape[:-1], codes.shape[-1] * 2)
 
 
-class _Folder:
+def _shards_of(file):
+    """All files of the checkpoint `file` belongs to; its folder may hold other variants with the same tensor names."""
+    path, name = os.path.split(file)
+    for index in sorted(glob.glob(os.path.join(glob.escape(path), "*.safetensors.index*.json"))):
+        with open(index, encoding = "utf-8") as f:
+            names = set(json.load(f)["weight_map"].values())
+        if name in names:
+            return [os.path.join(path, n) for n in sorted(names)]
+    return [file]
 
-    def __init__(self, path, opener):
+
+class _Checkpoint:
+
+    def __init__(self, files, opener):
         self.opener, self.files, self.tensors = opener, {}, {}
-        index = os.path.join(path, "model.safetensors.index.json")
-        if os.path.isfile(index):
-            with open(index, encoding = "utf-8") as f:
-                names = sorted(set(json.load(f)["weight_map"].values()))
-        else:
-            names = sorted(n for n in os.listdir(path) if n.endswith(".safetensors"))
-        for name in names:
-            file = os.path.join(path, name)
+        for file in files:
             with open(file, "rb") as f:
                 header = json.loads(f.read(int.from_bytes(f.read(8), "little")))
             header.pop("__metadata__", None)
@@ -163,23 +168,23 @@ class _Folder:
 
 
 class _DecodedSlice:
-    def __init__(self, folder, key):
-        self.folder, self.key = folder, key
+    def __init__(self, checkpoint, key):
+        self.checkpoint, self.key = checkpoint, key
 
     def get_dtype(self):
         return "F32"
 
     def get_shape(self):
-        return self.folder.shape(self.key)
+        return self.checkpoint.shape(self.key)
 
     def __getitem__(self, index):
-        return self.folder.decode(self.key)[index]
+        return self.checkpoint.decode(self.key)[index]
 
 
 class _DecodedFile:
 
-    def __init__(self, handle, folder):
-        self._handle, self._folder = handle, folder
+    def __init__(self, handle, checkpoint):
+        self._handle, self._checkpoint = handle, checkpoint
 
     def __getattr__(self, name):
         return getattr(self._handle, name)
@@ -192,42 +197,44 @@ class _DecodedFile:
         return self._handle.__exit__(*args)
 
     def keys(self):
-        return [key for key in self._handle.keys() if not self._folder.is_companion(key)]
+        return [key for key in self._handle.keys() if not self._checkpoint.is_companion(key)]
 
     def offset_keys(self):
-        return [key for key in self._handle.offset_keys() if not self._folder.is_companion(key)]
+        return [key for key in self._handle.offset_keys() if not self._checkpoint.is_companion(key)]
 
     def get_slice(self, key):
-        return _DecodedSlice(self._folder, key) if self._folder.is_stored(key) else self._handle.get_slice(key)
+        return _DecodedSlice(self._checkpoint, key) if self._checkpoint.is_stored(key) else self._handle.get_slice(key)
 
     def get_tensor(self, key):
-        return self._folder.decode(key) if self._folder.is_stored(key) else self._handle.get_tensor(key)
+        return self._checkpoint.decode(key) if self._checkpoint.is_stored(key) else self._handle.get_tensor(key)
 
 
 def _install():
     from transformers import modeling_utils
 
-    original, folders = modeling_utils.safe_open, {}
+    original, checkpoints = modeling_utils.safe_open, {}
     original_shards = modeling_utils.get_checkpoint_shard_files
 
-    def folder_of(filename):
-        path = os.path.dirname(os.path.abspath(os.fspath(filename)))
+    def checkpoint_of(filename):
+        file = os.path.abspath(os.fspath(filename))
         with _LOCK:
-            if path not in folders:
-                folders[path] = _Folder(path, original) if modelopt_format(path) is not None else None
-            return folders[path]
+            if file not in checkpoints:
+                files = _shards_of(file)
+                decoded = modelopt_format(os.path.dirname(file)) is not None
+                checkpoints.update(dict.fromkeys(files, _Checkpoint(files, original) if decoded else None))
+            return checkpoints[file]
 
     def safe_open(filename, *args, **kwargs):
-        handle, folder = original(filename, *args, **kwargs), folder_of(filename)
-        return handle if folder is None else _DecodedFile(handle, folder)
+        handle, checkpoint = original(filename, *args, **kwargs), checkpoint_of(filename)
+        return handle if checkpoint is None else _DecodedFile(handle, checkpoint)
 
     def get_checkpoint_shard_files(*args, **kwargs):
         # transformers 4 takes the key names of a sharded checkpoint from its index: hide the scales there too.
         files, metadata = original_shards(*args, **kwargs)
-        folder = folder_of(files[0]) if files and str(files[0]).endswith(".safetensors") else None
-        if folder is not None:
+        checkpoint = checkpoint_of(files[0]) if files and str(files[0]).endswith(".safetensors") else None
+        if checkpoint is not None:
             metadata["all_checkpoint_keys"] = [
-                key for key in metadata["all_checkpoint_keys"] if key not in folder.tensors or not folder.is_companion(key)
+                key for key in metadata["all_checkpoint_keys"] if key not in checkpoint.tensors or not checkpoint.is_companion(key)
             ]
         return files, metadata
 

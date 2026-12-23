@@ -276,3 +276,22 @@ def test_a_scale_beside_a_dense_weight_is_ignored(load, tmp_path):
     save_file({**load_file(path), "model.norm.weight_scale": torch.tensor(2.0)}, path, metadata = {"format": "pt"})
     model = load(tmp_path / "in", load_in_4bit = False, dtype = torch.float32)
     assert torch.equal(model.model.norm.weight, decoded["model.norm.weight"])
+
+
+@pytest.mark.parametrize("sharded", [True, False])
+def test_another_variant_in_the_folder_is_not_read(sharded, load, tmp_path):
+    folder = tmp_path / "in"
+    decoded = _checkpoint(folder)
+    paths = [str(folder / shard) for shard in _SHARDS]
+    tensors = {k: v for path in paths for k, v in load_file(path).items()}
+    if not sharded:
+        for path in (*paths, str(folder / "model.safetensors.index.json")):
+            os.remove(path)
+        save_file(tensors, str(folder / "model.safetensors"), metadata = {"format": "pt"})
+    other = {k: v * 2 if k.endswith("weight_scale") else v for k, v in tensors.items()}
+    save_file(other, str(folder / "model.test.safetensors"), metadata = {"format": "pt"})
+    for variant, factor in ((None, 1), ("test", 2)):
+        kwargs = {} if variant is None else {"variant": variant}
+        model = load(folder, load_in_4bit = False, dtype = torch.float32, **kwargs)
+        key = "model.layers.0.mlp.up_proj.weight"
+        torch.testing.assert_close(model.state_dict()[key], decoded[key] * factor, rtol = 1e-6, atol = 0)
