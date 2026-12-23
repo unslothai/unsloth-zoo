@@ -361,8 +361,25 @@ def inspect_unwrap(fn):
     return inspect.unwrap(fn)
 
 
+def _forget_dynamo_modules():
+    from torch._dynamo import symbolic_convert
+
+    torch._dynamo.reset()
+    getattr(getattr(symbolic_convert, "_import_module", None), "cache_clear", lambda: None)()
+    for alias in [name for name in globals() if name.startswith("__import_transformers_dot_models")]:
+        del globals()[alias]
+
+
+@pytest.fixture
+def fresh_dynamo_modules():
+    """Request before monkeypatch so the second clear runs after its undo."""
+    _forget_dynamo_modules()
+    yield
+    _forget_dynamo_modules()
+
+
 @pytest.mark.parametrize("entry", ["chunk_gated_delta_rule", "fused_recurrent_gated_delta_rule"])
-def test_gpu_host_cold_reference_first_call_compiles_fullgraph(monkeypatch, entry):
+def test_gpu_host_cold_reference_first_call_compiles_fullgraph(fresh_dynamo_modules, monkeypatch, entry):
     """A GPU host defers the reference to the first CPU call. When that first call is a fullgraph compile and no
     Qwen modeling module is imported, resolving it must not call importlib.import_module, which Dynamo refuses."""
     package, chunk, recurrent, modeling, calls = _install_fake_fla(monkeypatch)

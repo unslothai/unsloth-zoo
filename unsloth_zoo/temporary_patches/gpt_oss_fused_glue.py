@@ -29,6 +29,7 @@ import os
 import warnings
 
 import torch
+from unsloth_zoo.fake_tensors import is_cpp_fake_tensor
 from unsloth_zoo.rocm_build import is_rocm_torch
 
 try:
@@ -51,7 +52,7 @@ def fused_glue_enabled(t) -> bool:
         and os.environ.get("UNSLOTH_GPTOSS_FUSED_GLUE", "1") != "0"
         and t.is_cuda
         and not is_rocm_torch(torch)
-        and type(t) is torch.Tensor
+        and type(t) is torch.Tensor and not is_cpp_fake_tensor(t)
     )
 
 
