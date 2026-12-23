@@ -3599,6 +3599,8 @@ _ROLE_KEY_NAMES = ("role", "from")
 _CONTENT_KEY_NAMES = ("content", "value", "text")
 # Reasoning text that chat templates read next to the content of an assistant turn.
 _REASONING_KEY_NAMES = ("reasoning_content", "reasoning", "thinking")
+# Dataset columns that hold a row's system prompt beside its turns, first present wins (Studio reads the same three).
+_SYSTEM_COLUMN_NAMES = ("system", "system_prompt", "system_instruction")
 
 
 def standardize_data_formats(
@@ -3609,11 +3611,14 @@ def standardize_data_formats(
     aliases_for_assistant = ["gpt", "assistant", "output",],
     batch_size            = 1000,
     num_proc              = None,
+    include_system_column = True,
 ):
     """Standardize ShareGPT and similar formats to user/assistant HF format.
 
     The alias lists map source role names onto "system"/"user"/"assistant".
     Text conversations keep reasoning_content / reasoning / thinking strings for the chat template.
+    A system, system_prompt or system_instruction column beside the turns becomes the system turn of each
+    conversation that has none. include_system_column = False leaves it out. The column itself is kept.
     """
     import collections
     import itertools
@@ -3737,6 +3742,19 @@ def standardize_data_formats(
                 )
             aliases_mapping[key] = role
 
+    system_column = None
+    if include_system_column:
+        system_column = next((name for name in _SYSTEM_COLUMN_NAMES if name in column_names), None)
+        declared = (getattr(dataset, "features", None) or {}).get(system_column)
+        if declared is not None and getattr(declared, "dtype", None) not in ("string", "large_string"):
+            system_column = None
+    if system_column is not None:
+        print(
+            f"Unsloth: Text in column `{system_column}` becomes the system turn of each conversation that has none. "
+            f"If your own code already adds it, or your chat template has no system role, "
+            f"pass `include_system_column = False`."
+        )
+
     # Normalise only on a miss; memo capped at _ALIAS_MEMO_LIMIT so a dataset cannot grow it.
     _ALIAS_MEMO_LIMIT = 64
 
@@ -3778,6 +3796,19 @@ def standardize_data_formats(
                 for message, x in zip(convo, new_convo):
                     value = message.get(key)
                     if type(value) is str: x[key] = value
+        # Last, since the reasoning pass above pairs old and new turns by position.
+        if system_column is not None and system_column in examples:
+            for convo, system in zip(all_convos, examples[system_column]):
+                if not isinstance(system, str) or not system.strip() or not convo:
+                    continue
+                if any(x["role"] == "system" for x in convo):
+                    continue
+                # `to_sharegpt(merged_prompt = "{system}...", remove_unused_columns = False)` already put it here.
+                first = convo[0]["content"][0]["text"] if is_vlm else convo[0]["content"]
+                if first.lstrip().startswith(system.strip()):
+                    continue
+                if is_vlm: system = [ {"type" : "text", "text" : system} ]
+                convo.insert(0, {"role" : "system", "content" : system})
         return { "conversations" : all_convos, }
     pass
 
